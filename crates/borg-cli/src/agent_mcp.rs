@@ -617,6 +617,7 @@ fn modern_result(mut result: Value) -> Value {
 const MAX_RESULT_IMAGES: usize = 18;
 /// Count of images lifted out of the metadata, matching the native harness.
 const ATTACHED_IMAGES_KEY: &str = "attached_images";
+const ATTACHED_IMAGES_VISIBILITY_KEY: &str = "attached_images_visibility";
 const DROPPED_ATTACHMENTS_KEY: &str = "dropped_attachments";
 /// Original and sent size of each lifted image, with the exact scale.
 const SENT_IMAGES_KEY: &str = "sent_images";
@@ -779,6 +780,12 @@ fn lift_result_images(value: &mut Value, images: &mut Vec<Value>, depth: usize) 
             }
         }
         object.insert(ATTACHED_IMAGES_KEY.to_string(), json!(lifted));
+        if lifted > 0 {
+            object.insert(
+                ATTACHED_IMAGES_VISIBILITY_KEY.to_string(),
+                json!("model_only (call show_image to show the human)"),
+            );
+        }
         if !sizes.is_empty() {
             object.insert(SENT_IMAGES_KEY.to_string(), Value::Array(sizes));
         }

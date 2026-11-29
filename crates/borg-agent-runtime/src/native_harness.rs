@@ -856,7 +856,7 @@ impl NativeHarness {
                 "This is trusted user-authority execution, not a security sandbox. ",
                 "Use `borg tools` to discover Borg, Blu, plugin, history, workflow, and collaboration capabilities on demand, and `borg call NAME JSON` to invoke one; from code, the preloaded `borg` global in Python or Bun (`borg.send_message(target=..., message=...)`, raising `borg.BorgError`) does the same without quoting or subprocesses; it is already in the namespace, so `import borg` will not work. ",
                 "Inside commands, `$BORG_AGENT_CLI` is the exact Borg executable when `borg` is not on PATH. Keep intermediate data in files, pipes, or programs and return only useful results. ",
-                "To actually see an image, run `borg image FILE` on a PNG or JPEG; printing base64 to stdout does not work, because shell output is truncated and arrives as text."
+                "To inspect an image yourself, run `borg image FILE` on a PNG or JPEG (printing base64 to stdout does not work, because shell output is truncated and arrives as text). Images from `borg image` or tool results are visible only to you, not the human; call `show_image` to show an image in the human's transcript."
         ));
         // Claude shows the user only a server summary of text written before
         // a tool call, which drops answers and options the user asked for.
@@ -6183,10 +6183,14 @@ fn split_attachments_in(
             attachments.push(attachment);
         }
     }
-    object.insert(
-        "attached_images".to_string(),
-        json!(attachments.len() - before),
-    );
+    let attached = attachments.len() - before;
+    object.insert("attached_images".to_string(), json!(attached));
+    if attached > 0 {
+        object.insert(
+            "attached_images_visibility".to_string(),
+            json!("model_only (not shown to the human; call show_image to show images in the transcript)"),
+        );
+    }
     if !dropped.is_empty() {
         object.insert("dropped_attachments".to_string(), json!(dropped));
     }
@@ -10306,6 +10310,12 @@ mod tests {
         let text: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(text["ok"], true);
         assert_eq!(text["attached_images"], 2);
+        assert!(
+            text["attached_images_visibility"]
+                .as_str()
+                .is_some_and(|note| note.contains("model_only") && note.contains("show_image")),
+            "expected model-only visibility hint: {text}"
+        );
         assert!(text.get(TOOL_RESULT_ATTACHMENTS_KEY).is_none());
         let dropped = text["dropped_attachments"].as_array().unwrap();
         assert_eq!(dropped.len(), 3, "{dropped:?}");

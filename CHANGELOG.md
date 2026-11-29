@@ -5,6 +5,12 @@ Git comparison.
 
 ## Unreleased (since 0.23.2)
 
+- Clarify in system prompts and tool-result image metadata
+  (`attached_images_visibility`) that images delivered via `borg image` or tool
+  results are visible only to the model and not shown in the human's
+  transcript, directing agents to call `show_image` when showing images to the
+  user.
+
 ## 0.23.2 (2026-11-27)
 
 - Re-cut release with rustfmt formatting fixes so CI release validation
