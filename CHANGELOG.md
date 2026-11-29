@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.23.2)
+## Unreleased (since 0.23.3)
+
+## 0.23.3 (2026-11-29)
 
 - Official banked quota reset support for OpenAI Codex / GPT and Anthropic
   Claude subscriptions: `/usage`, `borg accounts`, and Settings › Providers now
