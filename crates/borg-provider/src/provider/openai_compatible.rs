@@ -1634,20 +1634,6 @@ async fn read_compatible_model_stream(
                     message,
                 });
             }
-            if let Some(delta) = chunk
-                .pointer("/choices/0/delta/content")
-                .and_then(Value::as_str)
-            {
-                content.push_str(delta);
-                // An empty content delta is not prose. Forwarding it would
-                // tell the harness that writing began and close the reasoning
-                // block that is still streaming.
-                if let Some(sender) = progress
-                    && !delta.is_empty()
-                {
-                    let _ = sender.send(ProviderProgress::stdout(delta.as_bytes().to_vec()));
-                }
-            }
             let mut emitted_reasoning_delta = false;
             if let Some(delta) = chunk
                 .pointer("/choices/0/delta/reasoning_content")
@@ -1675,6 +1661,20 @@ async fn read_compatible_model_stream(
                         .join("\n");
                     reasoning_content.push_str(&detail_text);
                     emit_compatible_reasoning_progress(progress, model, effort, &detail_text);
+                }
+            }
+            if let Some(delta) = chunk
+                .pointer("/choices/0/delta/content")
+                .and_then(Value::as_str)
+            {
+                content.push_str(delta);
+                // An empty content delta is not prose. Forwarding it would
+                // tell the harness that writing began and close the reasoning
+                // block that is still streaming.
+                if let Some(sender) = progress
+                    && !delta.is_empty()
+                {
+                    let _ = sender.send(ProviderProgress::stdout(delta.as_bytes().to_vec()));
                 }
             }
             if let Some(deltas) = chunk
@@ -3360,6 +3360,56 @@ mod tests {
             r#"{"path":"src/lib.rs","action":"edit","offset":1}"#
         );
         assert_eq!(streamed.raw["usage"]["prompt_tokens"], 10);
+    }
+
+    #[tokio::test]
+    async fn combined_sse_chunk_emits_reasoning_before_content() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let address = listener.local_addr().expect("test server address");
+        let body = [
+            r#"data: {"choices":[{"delta":{"content":"Hi!","reasoning_content":"Think first."},"finish_reason":"stop"}]}"#,
+            "data: [DONE]",
+            "",
+        ]
+        .join("\n");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept request");
+            let mut request = [0_u8; 4096];
+            let _ = socket.read(&mut request).await.expect("read request");
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .expect("write response");
+        });
+        let response = reqwest::get(format!("http://{address}"))
+            .await
+            .expect("request test stream");
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
+        let streamed =
+            read_compatible_model_stream(response, Some(&progress_tx), "local-model", Some("high"))
+                .await
+                .expect("parse stream");
+        server.await.expect("test server task");
+        assert!(matches!(
+            progress_rx.try_recv(),
+            Ok(ProviderProgress::ProviderEvent { kind, content_text, .. })
+                if kind == "reasoning_delta" && content_text.as_deref() == Some("Think first.")
+        ));
+        assert!(matches!(
+            progress_rx.try_recv(),
+            Ok(ProviderProgress::Bytes { stream: crate::provider::ProviderProgressStream::Stdout, chunk })
+                if chunk == b"Hi!"
+        ));
+        assert_eq!(streamed.finish_reason, "stop");
     }
 
     #[test]

@@ -4397,73 +4397,166 @@ mod parallel_preparation_tests {
     }
 
     #[test]
-    fn late_reasoning_is_placed_above_the_current_answer() {
+    fn reasoning_after_assistant_message_stays_after_it_and_never_joins_previous_group() {
         let session_id = Uuid::new_v4();
+        let sender_id = Uuid::new_v4();
+        let first_message_id = Uuid::new_v4();
+        let next_turn_id = Uuid::new_v4();
         let reasoning_id = Uuid::new_v4();
-        let message_id = Uuid::new_v4();
         let started_at = Utc::now();
         let mut transcript = Transcript::default();
-        let mut apply = |sequence, created_at, kind| {
+        let apply = |transcript: &mut Transcript, sequence, offset_secs, kind| {
             let mut event = SessionEvent::new(session_id, sequence, kind);
-            event.created_at = created_at;
+            event.created_at = started_at + chrono::Duration::seconds(offset_secs);
             transcript.apply(&event);
         };
-        for (sequence, status, text) in [
-            (1, MessageStatus::InProgress, "Hi! How can I help?"),
-            (2, MessageStatus::Complete, "Hi! How can I help?"),
-        ] {
-            apply(
-                sequence,
-                started_at,
-                SessionEventKind::Message {
-                    message_id,
-                    actor: EventActor::Assistant,
-                    text: text.into(),
-                    attachments: Vec::new(),
-                    status,
-                    delivery: None,
-                },
-            );
-        }
         apply(
-            3,
-            started_at + chrono::Duration::seconds(1),
-            SessionEventKind::ReasoningBlockStarted { reasoning_id },
-        );
-        apply(
-            4,
-            started_at + chrono::Duration::seconds(1),
-            SessionEventKind::ProviderEvent {
-                provider: CodingProvider::OpenCode,
-                kind: "reasoning_snapshot".into(),
-                payload: serde_json::json!({
-                    "reasoning_id": reasoning_id,
-                    "reasoning_block": true,
-                    "started_at": started_at + chrono::Duration::seconds(1),
-                    "text": "I should answer briefly.",
-                    "complete": true,
-                }),
+            &mut transcript,
+            1,
+            0,
+            SessionEventKind::ToolStarted {
+                tool_call_id: "wait-1".into(),
+                name: "wait_agent".into(),
+                input: serde_json::json!({"timeout_ms": 900_000}),
+                input_ref: None,
+                parent_tool_call_id: None,
             },
         );
         apply(
-            5,
-            started_at + chrono::Duration::seconds(1),
-            SessionEventKind::ReasoningBlockCompleted { reasoning_id },
+            &mut transcript,
+            2,
+            253,
+            SessionEventKind::AgentMessageReceived {
+                message_id: Uuid::new_v4(),
+                sender_id,
+                sender_name: "/root/worker".into(),
+                text: "Wave 5 profiling complete".into(),
+                from_child: Some(true),
+                sender_role: None,
+            },
         );
-        let rendered = transcript
-            .lines(80)
+        apply(
+            &mut transcript,
+            3,
+            253,
+            SessionEventKind::ToolCompleted {
+                tool_call_id: "wait-1".into(),
+                output: "child settled".into(),
+                output_ref: None,
+                is_error: false,
+                input: None,
+                input_ref: None,
+                parent_tool_call_id: None,
+            },
+        );
+        apply(
+            &mut transcript,
+            4,
+            300,
+            SessionEventKind::Message {
+                message_id: first_message_id,
+                actor: EventActor::Assistant,
+                text: "Receiving worker breakdown now.".into(),
+                attachments: Vec::new(),
+                status: MessageStatus::InProgress,
+                delivery: None,
+            },
+        );
+        apply(
+            &mut transcript,
+            5,
+            300,
+            SessionEventKind::Message {
+                message_id: first_message_id,
+                actor: EventActor::Assistant,
+                text: "Receiving worker breakdown now.".into(),
+                attachments: Vec::new(),
+                status: MessageStatus::Complete,
+                delivery: None,
+            },
+        );
+        // Autonomous continuation (for example `/goal`) starts the next turn
+        // without a user message row in between.
+        apply(
+            &mut transcript,
+            6,
+            301,
+            SessionEventKind::TurnCompleted {
+                message_id: first_message_id,
+                final_text: "Receiving worker breakdown now.".into(),
+                provider_session_id: None,
+                error: None,
+            },
+        );
+        apply(
+            &mut transcript,
+            7,
+            301,
+            SessionEventKind::TurnStarted {
+                message_id: next_turn_id,
+                provider: CodingProvider::Gemini,
+                model: Some("gemini-4-neon".into()),
+                effort: Some("high".into()),
+                fast: false,
+                ultrafast: false,
+            },
+        );
+        apply(
+            &mut transcript,
+            8,
+            301,
+            SessionEventKind::ReasoningBlockStarted { reasoning_id },
+        );
+        apply(
+            &mut transcript,
+            9,
+            302,
+            SessionEventKind::ReasoningBlockDelta {
+                reasoning_id,
+                delta: "Applying hierarchical Z-buffer occlusion culling.".into(),
+            },
+        );
+
+        let live = transcript
+            .lines(100)
             .into_iter()
             .map(|line| line.to_string())
             .collect::<Vec<_>>();
-        let reasoning = rendered
+        let group = live
+            .iter()
+            .find(|line| line.contains("actions"))
+            .expect("prior action group");
+        assert!(group.contains("2 actions"), "{live:#?}");
+        let answer = live
+            .iter()
+            .position(|line| line.contains("Receiving worker breakdown now."))
+            .expect("assistant message");
+        let reasoning = live
+            .iter()
+            .position(|line| line.contains("Applying hierarchical Z-buffer"))
+            .expect("live reasoning row");
+        assert!(answer < reasoning, "{live:#?}");
+
+        apply(
+            &mut transcript,
+            10,
+            313,
+            SessionEventKind::ReasoningBlockCompleted { reasoning_id },
+        );
+        let done = transcript
+            .lines(100)
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>();
+        let answer = done
+            .iter()
+            .position(|line| line.contains("Receiving worker breakdown now."))
+            .expect("assistant message");
+        let reasoning = done
             .iter()
             .position(|line| line.contains("Reasoned"))
-            .expect("reasoning row");
-        let answer = rendered
-            .iter()
-            .position(|line| line.contains("Hi! How can I help?"))
-            .expect("answer row");
-        assert!(reasoning < answer, "{rendered:#?}");
+            .expect("completed reasoning row");
+        assert!(answer < reasoning, "{done:#?}");
     }
 
     #[test]

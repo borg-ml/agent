@@ -5,6 +5,13 @@ Git comparison.
 
 ## Unreleased (since 0.23.2)
 
+- Preserve canonical transcript ordering for reasoning blocks: new reasoning
+  rows always append in event order instead of jumping above a trailing
+  assistant message and merging into the previous action group during `/goal`
+  continuations, queued steers, or interleaved prose-then-thinking rounds.
+  OpenAI-compatible SSE chunks containing both reasoning and content now emit
+  reasoning before prose at the source.
+
 - Clarify in system prompts and tool-result image metadata
   (`attached_images_visibility`) that images delivered via `borg image` or tool
   results are visible only to the model and not shown in the human's

@@ -3931,40 +3931,23 @@ impl TranscriptCore {
             }
             self.active_reasoning = None;
         }
-        // A provider may deliver a coalesced thinking snapshot after the
-        // answer's first text has already been displayed. The reasoning still
-        // belongs above the current trailing answer, regardless of which one
-        // the provider timestamped first. A new turn starts with a user row
-        // after that answer, which opts out.
-        let index = self
-            .order
-            .last()
-            .filter(|entry| {
-                matches!(
-                    entry,
-                    TranscriptEntry::Message {
-                        actor: EventActor::Assistant,
-                        ..
-                    }
-                )
-            })
-            .map_or(self.order.len(), |_| self.order.len() - 1);
-        if index < self.order.len() {
-            self.reindex_after_insertion(index);
-        }
-        self.order.insert(
-            index,
-            TranscriptEntry::Operation(Operation {
-                expanded: self.auto_expand_thinking,
-                ..Operation::reasoning(
-                    "Reasoning",
-                    "",
-                    String::new(),
-                    time,
-                    Execution::new(started_at, ExecutionState::Running),
-                )
-            }),
-        );
+        // Keep canonical event order: never move a new reasoning block above an
+        // existing assistant message. Goal continuations, queued steers, and
+        // interleaved prose-then-thinking rounds legitimately start reasoning
+        // after an assistant message without a user row in between, and
+        // inserting above that message folds the new reasoning into the
+        // preceding action group.
+        let index = self.order.len();
+        self.order.push(TranscriptEntry::Operation(Operation {
+            expanded: self.auto_expand_thinking,
+            ..Operation::reasoning(
+                "Reasoning",
+                "",
+                String::new(),
+                time,
+                Execution::new(started_at, ExecutionState::Running),
+            )
+        }));
         self.active_reasoning = Some(index);
         self.reasoning_has_preview = false;
     }
