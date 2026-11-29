@@ -1,3 +1,4 @@
+pub mod banked_resets;
 #[cfg(feature = "claude")]
 pub mod claude_subscription;
 pub mod credentials;

@@ -434,6 +434,87 @@ pub async fn usage(auth_file: Option<PathBuf>) -> Result<Value> {
     unreachable!("the second usage attempt always returns")
 }
 
+/// List banked ChatGPT/Codex rate-limit reset credits for one subscription login.
+pub async fn list_rate_limit_reset_credits(auth_file: Option<PathBuf>) -> Result<Value> {
+    let mut credentials = access_from(auth_file.clone(), None).await?;
+    let account_id = credentials.account_id.clone();
+    let client = client()?;
+    for attempt in 0..2 {
+        let response = client
+            .get("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits")
+            .bearer_auth(&credentials.token)
+            .header("ChatGPT-Account-Id", &credentials.account_id)
+            .header("originator", "borg")
+            .send()
+            .await
+            .context("ChatGPT reset credits connection failed")?;
+        if attempt == 0 && response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            drop(response);
+            credentials = access_from(auth_file.clone(), Some(credentials.token)).await?;
+            ensure!(
+                credentials.account_id == account_id,
+                "ChatGPT account changed during reset credit recovery; retry for the selected account"
+            );
+            continue;
+        }
+        ensure!(
+            response.status().is_success(),
+            "ChatGPT reset credits unavailable (HTTP {})",
+            response.status()
+        );
+        return response_json(response).await;
+    }
+    unreachable!("the second reset credits attempt always returns")
+}
+
+/// Redeem one banked ChatGPT/Codex rate-limit reset credit with an idempotent
+/// `redeem_request_id` (reused on 401 token refresh retry).
+pub async fn consume_rate_limit_reset_credit(
+    auth_file: Option<PathBuf>,
+    credit_id: Option<&str>,
+    redeem_request_id: &str,
+) -> Result<Value> {
+    ensure!(
+        !redeem_request_id.trim().is_empty(),
+        "redeem_request_id must not be empty"
+    );
+    let mut credentials = access_from(auth_file.clone(), None).await?;
+    let account_id = credentials.account_id.clone();
+    let client = client()?;
+    let body = match credit_id {
+        Some(id) => json!({ "redeem_request_id": redeem_request_id, "credit_id": id }),
+        None => json!({ "redeem_request_id": redeem_request_id }),
+    };
+    for attempt in 0..2 {
+        let response = client
+            .post("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume")
+            .bearer_auth(&credentials.token)
+            .header("ChatGPT-Account-Id", &credentials.account_id)
+            .header("originator", "borg")
+            .header("Content-Type", "application/json")
+            .json(&body)
+            .send()
+            .await
+            .context("ChatGPT reset redemption connection failed")?;
+        if attempt == 0 && response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            drop(response);
+            credentials = access_from(auth_file.clone(), Some(credentials.token)).await?;
+            ensure!(
+                credentials.account_id == account_id,
+                "ChatGPT account changed during reset redemption; retry for the selected account"
+            );
+            continue;
+        }
+        ensure!(
+            response.status().is_success(),
+            "ChatGPT reset redemption failed (HTTP {})",
+            response.status()
+        );
+        return response_json(response).await;
+    }
+    unreachable!("the second reset redemption attempt always returns")
+}
+
 /// Device approval details are displayed only by the login UI, never journaled as credentials.
 pub struct DeviceLogin {
     pub user_code: String,

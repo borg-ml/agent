@@ -3744,6 +3744,8 @@ async fn subagent_admission_rejects_an_exhausted_subscription() {
         }],
         detail: Some("Claude subscription usage is exhausted".to_string()),
         plan: None,
+        banked_reset_count: 0,
+        banked_resets: Vec::new(),
     });
     let coordinator = SubagentCoordinator::new_with_store_and_executor(
         directory.path(),
@@ -3800,6 +3802,8 @@ async fn free_opencode_go_model_spawns_when_subscription_quota_is_exhausted() {
                 }],
                 detail: Some("OpenCode Go subscription usage is exhausted".to_string()),
                 plan: None,
+                banked_reset_count: 0,
+                banked_resets: Vec::new(),
             }),
             billing: Some(crate::BillingLane::Subscription),
             accounts: Vec::new(),

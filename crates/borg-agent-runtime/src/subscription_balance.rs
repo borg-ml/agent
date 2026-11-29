@@ -245,6 +245,8 @@ mod tests {
                 ],
                 detail: None,
                 plan: None,
+                banked_reset_count: 0,
+                banked_resets: Vec::new(),
             }),
             detail: None,
         }

@@ -1603,6 +1603,19 @@ pub(crate) enum AccountsCommand {
         #[arg(value_enum)]
         strategy: AccountStrategyArg,
     },
+    /// Inspect or redeem a banked quota reset on a connected subscription login.
+    Reset {
+        #[arg(value_enum)]
+        provider: SubscriptionProviderArg,
+        /// Account name as shown by `borg accounts` (defaults to the active login).
+        account: Option<String>,
+        /// Specific banked reset credit or grant id to redeem (defaults to the next usable reset).
+        #[arg(long)]
+        id: Option<String>,
+        /// Redeem the banked reset immediately (irreversible). Without --confirm, previews available resets.
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

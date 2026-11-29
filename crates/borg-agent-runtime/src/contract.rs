@@ -590,6 +590,19 @@ pub enum ProviderUsageAvailability {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
+pub struct ProviderBankedReset {
+    pub id: String,
+    pub label: String,
+    pub resets_left: u32,
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub clears: Vec<String>,
+    pub usable_now: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct ProviderUsage {
     pub availability: ProviderUsageAvailability,
     #[serde(default)]
@@ -600,6 +613,13 @@ pub struct ProviderUsage {
     /// report one or the usage probe has not run yet.
     #[serde(default)]
     pub plan: Option<String>,
+    /// Total banked resets available on this account (including grants that
+    /// may only be usable once a limit is reached).
+    #[serde(default)]
+    pub banked_reset_count: u32,
+    /// Per-credit / per-grant details when the provider exposes them.
+    #[serde(default)]
+    pub banked_resets: Vec<ProviderBankedReset>,
 }
 
 /// One connected subscription login for a provider. Several can be connected
@@ -3597,6 +3617,8 @@ mod tests {
             windows: Vec::new(),
             detail: None,
             plan: Some(" Max ".to_string()),
+            banked_reset_count: 0,
+            banked_resets: Vec::new(),
         });
         assert_eq!(capability.billing_label().as_deref(), Some("max sub"));
         capability.provider = CodingProvider::Codex;
@@ -3646,6 +3668,8 @@ mod tests {
                     }],
                     detail: None,
                     plan: None,
+                    banked_reset_count: 0,
+                    banked_resets: Vec::new(),
                 }),
                 billing: Some(BillingLane::Subscription),
                 accounts: Vec::new(),
@@ -3682,6 +3706,8 @@ mod tests {
                     }],
                     detail: Some("Claude subscription usage is exhausted".to_string()),
                     plan: None,
+                    banked_reset_count: 0,
+                    banked_resets: Vec::new(),
                 }),
                 billing: Some(BillingLane::Subscription),
                 accounts: Vec::new(),
@@ -3738,6 +3764,8 @@ mod tests {
                         }],
                         detail: None,
                         plan: Some("max".to_string()),
+                        banked_reset_count: 0,
+                        banked_resets: Vec::new(),
                     }),
                     detail: None,
                 },

@@ -14,8 +14,8 @@ use chrono::{DateTime, Utc};
 use borg_provider::key_accounts::KeyLane;
 
 use crate::{
-    CodingProvider, ProviderAccount, ProviderAuthMethod, ProviderCapability, ProviderUsage,
-    ProviderUsageAvailability, ProviderUsageWindow,
+    CodingProvider, ProviderAccount, ProviderAuthMethod, ProviderBankedReset, ProviderCapability,
+    ProviderUsage, ProviderUsageAvailability, ProviderUsageWindow,
 };
 
 pub const PROVIDER_CAPABILITIES_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -57,6 +57,9 @@ async fn cached_claude_subscription_status() -> Option<bool> {
 /// connection looks like it failed.
 pub async fn clear_login_dependent_usage_caches() {
     if let Some(cache) = PROVIDER_USAGE_CACHE.get() {
+        cache.lock().await.clear();
+    }
+    if let Some(cache) = PROVIDER_ACCOUNT_USAGE_CACHE.get() {
         cache.lock().await.clear();
     }
     if let Some(cache) = CLAUDE_LOGIN_STATUS_CACHE.get() {
@@ -615,8 +618,31 @@ fn bounded_usage_error(error: &anyhow::Error) -> String {
     first.chars().take(160).collect()
 }
 
+fn map_banked_resets(
+    summary: Option<borg_provider::banked_resets::BankedResetSummary>,
+) -> (u32, Vec<ProviderBankedReset>) {
+    let Some(summary) = summary else {
+        return (0, Vec::new());
+    };
+    let resets = summary
+        .resets
+        .into_iter()
+        .map(|reset| ProviderBankedReset {
+            id: reset.id,
+            label: reset.label,
+            resets_left: reset.resets_left,
+            expires_at: reset.expires_at,
+            clears: reset.clears,
+            usable_now: reset.usable_now,
+            reason: reset.reason,
+        })
+        .collect();
+    (summary.available_count, resets)
+}
+
 fn codex_provider_usage(limits: borg_provider::provider::CodexAccountRateLimits) -> ProviderUsage {
     let plan = limits.plan_type.clone();
+    let (banked_reset_count, banked_resets) = map_banked_resets(limits.banked_resets);
     let windows = [limits.primary, limits.secondary]
         .into_iter()
         .flatten()
@@ -639,6 +665,8 @@ fn codex_provider_usage(limits: borg_provider::provider::CodexAccountRateLimits)
         windows,
         detail: exhausted.then(|| "Codex subscription usage is exhausted".to_string()),
         plan,
+        banked_reset_count,
+        banked_resets,
     }
 }
 
@@ -646,6 +674,7 @@ fn claude_provider_usage(
     limits: borg_provider::provider::ClaudeAccountRateLimits,
 ) -> ProviderUsage {
     let plan = limits.subscription_type.clone();
+    let (banked_reset_count, banked_resets) = map_banked_resets(limits.banked_resets);
     let exhausted = limits.rate_limits_available
         && limits
             .windows
@@ -678,6 +707,8 @@ fn claude_provider_usage(
             None
         },
         plan,
+        banked_reset_count,
+        banked_resets,
     }
 }
 
@@ -719,6 +750,8 @@ fn gemini_provider_usage(quota: borg_provider::gemini_subscription::Quota) -> Pr
         windows,
         detail: exhausted.then(|| "Gemini subscription usage is exhausted".to_string()),
         plan: quota.tier,
+        banked_reset_count: 0,
+        banked_resets: Vec::new(),
     }
 }
 
@@ -755,6 +788,8 @@ fn opencode_provider_usage(
             .collect(),
         detail: exhausted.then(|| "OpenCode Go subscription usage is exhausted".to_string()),
         plan: None,
+        banked_reset_count: 0,
+        banked_resets: Vec::new(),
     }
 }
 
@@ -849,6 +884,8 @@ mod tests {
                 windows: Vec::new(),
                 detail: Some("base allowance exhausted".into()),
                 plan: None,
+                banked_reset_count: 0,
+                banked_resets: Vec::new(),
             }),
             billing: Some(crate::BillingLane::Subscription),
             accounts: Vec::new(),
@@ -909,6 +946,8 @@ mod tests {
                 }],
                 detail: None,
                 plan: None,
+                banked_reset_count: 0,
+                banked_resets: Vec::new(),
             }),
             detail: None,
         }

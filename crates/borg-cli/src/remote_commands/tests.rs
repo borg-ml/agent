@@ -677,6 +677,42 @@ fn status_is_an_alias_for_usage() {
     assert!(is_usage_command("/usage"));
     assert!(is_usage_command("/status"));
     assert!(!is_usage_command("/status extra"));
+    assert_eq!(
+        parse_usage_reset_command("/usage reset"),
+        Some(UsageResetCommand::Prepare {
+            lane: None,
+            account: None,
+        })
+    );
+    assert_eq!(
+        parse_usage_reset_command("/usage reset confirm"),
+        Some(UsageResetCommand::Confirm)
+    );
+    assert_eq!(
+        parse_usage_reset_command("/usage reset cancel"),
+        Some(UsageResetCommand::Cancel)
+    );
+    assert_eq!(
+        parse_usage_reset_command("/usage reset gpt work"),
+        Some(UsageResetCommand::Prepare {
+            lane: Some(borg_provider::subscriptions::Lane::Codex),
+            account: Some("work".to_string()),
+        })
+    );
+    assert_eq!(
+        parse_usage_reset_command("/usage reset claude thesdd"),
+        Some(UsageResetCommand::Prepare {
+            lane: Some(borg_provider::subscriptions::Lane::Claude),
+            account: Some("thesdd".to_string()),
+        })
+    );
+    assert_eq!(
+        parse_usage_reset_command("/usage reset gemini"),
+        Some(UsageResetCommand::Prepare {
+            lane: Some(borg_provider::subscriptions::Lane::Gemini),
+            account: None,
+        })
+    );
 }
 
 #[cfg(unix)]
@@ -3705,6 +3741,21 @@ fn usage_screen_keeps_account_limits_and_session_usage_distinct() {
             resets_at: None,
         }),
         secondary: None,
+        banked_resets: Some(borg_provider::banked_resets::BankedResetSummary {
+            available_count: 1,
+            usable_count: 1,
+            next_expires_at: None,
+            resets: vec![borg_provider::banked_resets::BankedReset {
+                id: "credit-1".to_string(),
+                program: borg_provider::banked_resets::BankedResetProgram::CodexRateLimitCredit,
+                label: "Full reset (Weekly + 5-hour)".to_string(),
+                resets_left: 1,
+                expires_at: None,
+                clears: vec!["5-hour".to_string(), "Weekly".to_string()],
+                usable_now: true,
+                reason: None,
+            }],
+        }),
     };
 
     let limits = AccountRateLimits::Codex(limits);
@@ -3716,6 +3767,9 @@ fn usage_screen_keeps_account_limits_and_session_usage_distinct() {
     assert!(summary.contains("Uncached input   12,345"));
     assert!(summary.contains("Cache writes     56"));
     assert!(summary.contains("Processed tokens 14,313"));
+    assert!(summary.contains("Banked resets    1 available"));
+    assert!(summary.contains("Full reset (Weekly + 5-hour)"));
+    assert!(summary.contains("/usage reset"));
     assert!(summary.contains("Account allowance is reported separately"));
     assert!(!summary.contains("Session ·"));
 
@@ -3742,6 +3796,7 @@ fn usage_screen_keeps_account_limits_and_session_usage_distinct() {
         }],
         extra_usage_available: false,
         last_known_at: None,
+        banked_resets: None,
     });
     let claude_summary = format_usage_summary(
         CodingProvider::Claude,
@@ -3778,6 +3833,8 @@ fn usage_screen_keeps_account_limits_and_session_usage_distinct() {
         ],
         detail: None,
         plan: None,
+        banked_reset_count: 0,
+        banked_resets: Vec::new(),
     });
     let opencode_summary = format_usage_summary(
         CodingProvider::OpenCode,
@@ -3799,6 +3856,8 @@ fn usage_screen_keeps_account_limits_and_session_usage_distinct() {
         windows: Vec::new(),
         detail: Some("this plan reports no quota; turns rotate between its logins".to_string()),
         plan: None,
+        banked_reset_count: 0,
+        banked_resets: Vec::new(),
     });
     let glm_summary = format_usage_summary(
         CodingProvider::Glm,

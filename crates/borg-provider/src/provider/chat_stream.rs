@@ -395,6 +395,7 @@ pub struct CodexAccountRateLimits {
     pub plan_type: Option<String>,
     pub primary: Option<CodexRateLimitWindow>,
     pub secondary: Option<CodexRateLimitWindow>,
+    pub banked_resets: Option<crate::banked_resets::BankedResetSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -414,6 +415,9 @@ pub struct ClaudeAccountRateLimits {
     /// Set when Claude answered from its persisted usage cache instead of a
     /// fresh fetch; the value is when that cache was last refreshed.
     pub last_known_at: Option<DateTime<Utc>>,
+    /// Banked resets (`cedar_ember`) and weekly 5-hour wall reset (`juniper_tide`).
+    #[serde(default)]
+    pub banked_resets: Option<crate::banked_resets::BankedResetSummary>,
 }
 
 /// Read native ChatGPT subscription usage without starting a provider process.
@@ -422,11 +426,28 @@ pub async fn read_codex_account_rate_limits(
 ) -> Result<CodexAccountRateLimits> {
     let response = tokio::time::timeout(
         Duration::from_secs(10),
-        crate::openai_subscription::usage(auth_file),
+        crate::openai_subscription::usage(auth_file.clone()),
     )
     .await
     .context("timed out reading ChatGPT account limits")??;
-    parse_codex_account_rate_limits(&response)
+    let mut parsed = parse_codex_account_rate_limits(&response)?;
+    if parsed
+        .banked_resets
+        .as_ref()
+        .is_some_and(|summary| summary.available_count > 0)
+        && let Ok(Ok(details)) = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::openai_subscription::list_rate_limit_reset_credits(auth_file),
+        )
+        .await
+    {
+        let detailed =
+            crate::banked_resets::parse_codex_reset_credits_details(&details, Utc::now());
+        if !detailed.is_empty() {
+            parsed.banked_resets = Some(detailed);
+        }
+    }
+    Ok(parsed)
 }
 
 /// Read subscription usage directly. No provider process or model turn is started.
@@ -599,6 +620,7 @@ fn mark_claude_usage_attempt(account: &str) {
                     windows: Vec::new(),
                     extra_usage_available: false,
                     last_known_at: None,
+                    banked_resets: None,
                 },
             },
         }
@@ -623,6 +645,30 @@ fn remember_claude_usage(account: &str, limits: ClaudeAccountRateLimits, fetched
             },
         }
     });
+}
+
+/// Forget the persisted Claude usage cache for `account` (for example right
+/// after redeeming a banked reset) so the next read fetches fresh windows.
+pub fn clear_claude_usage_cache(account: &str) {
+    let Some(path) = claude_usage_path() else {
+        return;
+    };
+    let _guard = CLAUDE_USAGE_FILE_LOCK.lock();
+    let mut entries = load_claude_usage();
+    let before = entries.len();
+    entries.retain(|entry| entry.account != account);
+    if entries.len() == before {
+        return;
+    }
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    let written = path
+        .parent()
+        .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+        && serde_json::to_vec(&entries)
+            .is_ok_and(|bytes| std::fs::write(&temporary, bytes).is_ok());
+    if written && std::fs::rename(&temporary, &path).is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
 }
 
 /// Update an account's known usage from the unified rate-limit headers Claude
@@ -661,6 +707,7 @@ pub(crate) fn record_claude_usage_headers(account: &str, headers: &reqwest::head
             windows: Vec::new(),
             extra_usage_available: false,
             last_known_at: None,
+            banked_resets: None,
         },
         |known| known.limits,
     );
@@ -746,6 +793,8 @@ fn parse_claude_account_rate_limits(value: &Value) -> Result<ClaudeAccountRateLi
             .and_then(|usage| usage.get("spend_limit_reached"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+    let banked_resets = limits
+        .and_then(|limits| crate::banked_resets::parse_claude_usage_resets(limits, Utc::now()));
     Ok(ClaudeAccountRateLimits {
         subscription_type: value
             .get("subscription_type")
@@ -755,6 +804,7 @@ fn parse_claude_account_rate_limits(value: &Value) -> Result<ClaudeAccountRateLi
         windows,
         extra_usage_available,
         last_known_at: None,
+        banked_resets,
     })
 }
 
@@ -801,6 +851,7 @@ fn parse_codex_account_rate_limits(response: &Value) -> Result<CodexAccountRateL
             .map(str::to_owned),
         primary: parse_codex_rate_limit_window(limits.get("primary_window"))?,
         secondary: parse_codex_rate_limit_window(limits.get("secondary_window"))?,
+        banked_resets: crate::banked_resets::parse_codex_usage_reset_summary(response),
     })
 }
 

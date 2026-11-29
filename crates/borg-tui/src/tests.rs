@@ -13862,6 +13862,8 @@ fn billing_status_follows_the_configured_provider_and_capability_refresh() {
             windows: Vec::new(),
             detail: None,
             plan: Some(plan.to_string()),
+            banked_reset_count: 0,
+            banked_resets: Vec::new(),
         }),
         billing: Some(billing),
         accounts: Vec::new(),

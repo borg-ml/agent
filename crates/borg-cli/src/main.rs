@@ -210,6 +210,14 @@ async fn run() -> Result<()> {
             Some(AccountsCommand::Strategy { provider, strategy }) => {
                 remote_commands::strategy_account_command(provider, strategy).await
             }
+            Some(AccountsCommand::Reset {
+                provider,
+                account,
+                id,
+                confirm,
+            }) => {
+                remote_commands::reset_account_command(provider, account, id, confirm, json).await
+            }
             None => remote_commands::accounts_command(json).await,
         },
         Command::Config { command } => agent_config::run_config(command),

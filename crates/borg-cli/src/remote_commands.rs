@@ -3489,6 +3489,8 @@ async fn run_local_agent_session(
         None;
     let mut dictation_start_task: Option<DictationStartTask> = None;
     let mut usage_summary_task: Option<tokio::task::JoinHandle<String>> = None;
+    let mut banked_reset_task: Option<tokio::task::JoinHandle<BankedResetTaskOutcome>> = None;
+    let mut pending_banked_reset: Option<PendingBankedReset> = None;
     let mut subscription_login: Option<SubscriptionLogin> = None;
     let mut subscription_login_output: Option<mpsc::UnboundedReceiver<String>> = None;
     let mut resume_lookup_task: Option<tokio::task::JoinHandle<ResumeLookupResult>> = None;
@@ -4010,6 +4012,36 @@ async fn run_local_agent_session(
                             match result {
                                 Ok(summary) => terminal.show_info("Usage", summary),
                                 Err(error) => terminal.set_notice(format!("Usage lookup failed: {error}")),
+                            }
+                            terminal_dirty = true;
+                        }
+                    }
+                    result = async {
+                        banked_reset_task
+                            .as_mut()
+                            .expect("banked reset branch is guarded")
+                            .await
+                    }, if banked_reset_task.is_some() => {
+                        banked_reset_task = None;
+                        if let Some(terminal) = terminal.as_mut() {
+                            match result {
+                                Ok(BankedResetTaskOutcome::Prepared { pending, card, notice }) => {
+                                    pending_banked_reset = pending;
+                                    terminal.show_info("Banked resets", card);
+                                    if let Some(notice) = notice {
+                                        terminal.set_notice(notice);
+                                    }
+                                }
+                                Ok(BankedResetTaskOutcome::Redeemed { notice, card }) => {
+                                    pending_banked_reset = None;
+                                    terminal.set_notice(notice);
+                                    if let Some(card) = card {
+                                        terminal.show_info("Banked reset", card);
+                                    }
+                                }
+                                Err(error) => {
+                                    terminal.set_notice(format!("Banked reset failed: {error}"));
+                                }
                             }
                             terminal_dirty = true;
                         }
@@ -5419,6 +5451,51 @@ async fn run_local_agent_session(
                             }
                             continue;
                         }
+                        if let Some(reset_cmd) = parse_usage_reset_command(line) {
+                            match reset_cmd {
+                                UsageResetCommand::Cancel => {
+                                    if pending_banked_reset.take().is_some() {
+                                        println!("\n  Cancelled pending banked reset.\n");
+                                    } else {
+                                        println!("\n  No banked reset is waiting for confirmation.\n");
+                                    }
+                                }
+                                UsageResetCommand::Confirm => {
+                                    if let Some(pending) = pending_banked_reset.take() {
+                                        let outcome = execute_banked_reset_redemption(
+                                            pending.lane,
+                                            pending.account,
+                                            pending.reset_id,
+                                        )
+                                        .await;
+                                        if let BankedResetTaskOutcome::Redeemed { notice, card } = outcome {
+                                            println!("\n  {notice}");
+                                            if let Some(card) = card {
+                                                println!("{}\n", indent_usage_summary(&card));
+                                            }
+                                        }
+                                    } else {
+                                        println!("\n  Run /usage reset first to inspect available banked resets.\n");
+                                    }
+                                }
+                                UsageResetCommand::Prepare { lane, account } => {
+                                    let target_lane = lane.or_else(|| {
+                                        borg_remote::provider_usage::provider_lane(provider)
+                                    });
+                                    match target_lane {
+                                        Some(lane) => {
+                                            let outcome = prepare_banked_reset(lane, account).await;
+                                            if let BankedResetTaskOutcome::Prepared { pending, card, .. } = outcome {
+                                                pending_banked_reset = pending;
+                                                println!("\n  Banked resets\n{}\n", indent_usage_summary(&card));
+                                            }
+                                        }
+                                        None => println!("\n  {} does not offer redeemable banked resets.\n", provider.label()),
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         if is_usage_command(line) {
                             let summary = usage_summary(provider, &session_usage, None).await;
                             println!(
@@ -6394,6 +6471,23 @@ async fn run_local_agent_session(
                                     ),
                                 };
                                 terminal.as_mut().expect("terminal").set_notice(notice);
+                                terminal_dirty = true;
+                            }
+                            UiAction::RedeemBankedReset { lane, account } => {
+                                if banked_reset_task.is_some() {
+                                    terminal
+                                        .as_mut()
+                                        .expect("terminal")
+                                        .set_notice("A banked reset request is already running.".to_string());
+                                } else {
+                                    banked_reset_task = Some(tokio::spawn(async move {
+                                        execute_banked_reset_redemption(lane, account, None).await
+                                    }));
+                                    terminal
+                                        .as_mut()
+                                        .expect("terminal")
+                                        .set_notice(format!("Redeeming {} banked reset…", lane.label()));
+                                }
                                 terminal_dirty = true;
                             }
                             UiAction::AddKeyAccount {
@@ -7773,6 +7867,78 @@ async fn run_local_agent_session(
                                         .as_mut()
                                         .expect("terminal")
                                         .set_notice("Type the assistant transcript label and press Enter");
+                                } else if let Some(reset_cmd) = parse_usage_reset_command(line)
+                                    && attachments.is_empty()
+                                {
+                                    match reset_cmd {
+                                        UsageResetCommand::Cancel => {
+                                            let notice = if pending_banked_reset.take().is_some() {
+                                                "Cancelled pending banked reset."
+                                            } else {
+                                                "No banked reset is waiting for confirmation."
+                                            };
+                                            terminal.as_mut().expect("terminal").set_notice(notice);
+                                        }
+                                        UsageResetCommand::Confirm => {
+                                            if banked_reset_task.is_some() {
+                                                terminal
+                                                    .as_mut()
+                                                    .expect("terminal")
+                                                    .set_notice("A banked reset request is already running.");
+                                            } else if let Some(pending) = pending_banked_reset.take() {
+                                                let lane_label = pending.lane.label();
+                                                banked_reset_task = Some(tokio::spawn(async move {
+                                                    execute_banked_reset_redemption(
+                                                        pending.lane,
+                                                        pending.account,
+                                                        pending.reset_id,
+                                                    )
+                                                    .await
+                                                }));
+                                                terminal
+                                                    .as_mut()
+                                                    .expect("terminal")
+                                                    .set_notice(format!("Redeeming {lane_label} banked reset…"));
+                                            } else {
+                                                terminal.as_mut().expect("terminal").set_notice(
+                                                    "Run /usage reset first to inspect available banked resets.",
+                                                );
+                                            }
+                                        }
+                                        UsageResetCommand::Prepare { lane, account } => {
+                                            if banked_reset_task.is_some() {
+                                                terminal
+                                                    .as_mut()
+                                                    .expect("terminal")
+                                                    .set_notice("A banked reset request is already running.");
+                                            } else {
+                                                let active_provider = terminal
+                                                    .as_ref()
+                                                    .and_then(BorgTerminal::session_provider)
+                                                    .unwrap_or(provider);
+                                                let target_lane = lane.or_else(|| {
+                                                    borg_remote::provider_usage::provider_lane(active_provider)
+                                                });
+                                                match target_lane {
+                                                    Some(lane) => {
+                                                        banked_reset_task = Some(tokio::spawn(async move {
+                                                            prepare_banked_reset(lane, account).await
+                                                        }));
+                                                        terminal
+                                                            .as_mut()
+                                                            .expect("terminal")
+                                                            .set_notice(format!("Checking {} banked resets…", lane.label()));
+                                                    }
+                                                    None => {
+                                                        terminal.as_mut().expect("terminal").show_info(
+                                                            "Banked resets",
+                                                            format!("{} does not offer redeemable banked resets.", active_provider.label()),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 } else if is_usage_command(line) && attachments.is_empty() {
                                     if usage_summary_task.is_some() {
                                         terminal
@@ -9022,6 +9188,9 @@ async fn run_local_agent_session(
     if let Some(task) = usage_summary_task.take() {
         task.abort();
     }
+    if let Some(task) = banked_reset_task.take() {
+        task.abort();
+    }
     if let Some(task) = resume_lookup_task.take() {
         task.abort();
     }
@@ -9534,6 +9703,113 @@ pub(crate) async fn strategy_account_command(
     Ok(())
 }
 
+/// `borg accounts reset`: inspect or redeem a banked quota reset on a
+/// connected subscription login. Without `--confirm`, only previews available
+/// resets so a reset is never spent accidentally.
+pub(crate) async fn reset_account_command(
+    provider: crate::cli::SubscriptionProviderArg,
+    account: Option<String>,
+    id: Option<String>,
+    confirm: bool,
+    json: bool,
+) -> Result<()> {
+    let lane: borg_provider::subscriptions::Lane = provider.into();
+    if !borg_provider::banked_resets::supports_banked_resets(lane) {
+        let message = borg_provider::banked_resets::unsupported_banked_resets_reason(lane);
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "supported": false,
+                    "lane": lane.id(),
+                    "message": message,
+                }))?
+            );
+            return Ok(());
+        }
+        anyhow::bail!("{message}");
+    }
+    let (account_name, summary) =
+        borg_provider::banked_resets::inspect_lane_resets(lane, account.as_deref()).await?;
+    if !confirm {
+        let selected = if summary.is_empty() {
+            None
+        } else {
+            borg_provider::banked_resets::select_reset_to_redeem(&summary, id.as_deref())
+                .ok()
+                .flatten()
+        };
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "dry_run": true,
+                    "supported": true,
+                    "lane": lane.id(),
+                    "account": account_name,
+                    "banked_resets": summary,
+                    "selected": selected,
+                }))?
+            );
+            return Ok(());
+        }
+        println!("{} · {} banked resets", lane.label(), account_name);
+        if summary.is_empty() {
+            println!("  No banked resets available on this account.");
+            return Ok(());
+        }
+        let mut lines = Vec::new();
+        append_banked_reset_summary_lines(&mut lines, &summary, false);
+        for line in lines {
+            println!("{line}");
+        }
+        println!();
+        let id_flag = id
+            .as_deref()
+            .or_else(|| selected.as_ref().map(|r| r.id.as_str()))
+            .map(|id| format!(" --id {id}"))
+            .unwrap_or_default();
+        println!(
+            "Dry run only — redeeming consumes one reset and cannot be undone.\nRe-run with: borg accounts reset {} {}{id_flag} --confirm",
+            lane.id(),
+            account_name,
+        );
+        return Ok(());
+    }
+    let (account_name, chosen, result) =
+        borg_provider::banked_resets::redeem_lane_reset(lane, Some(&account_name), id.as_deref())
+            .await?;
+    borg_remote::provider_usage::clear_login_dependent_usage_caches().await;
+    let accounts = borg_remote::provider_usage::subscription_accounts(lane_provider(lane)).await;
+    if json {
+        let updated = accounts
+            .iter()
+            .find(|candidate| candidate.name == account_name);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "dry_run": false,
+                "lane": lane.id(),
+                "account": account_name,
+                "reset": chosen,
+                "result": result,
+                "updated_account": updated,
+            }))?
+        );
+        return Ok(());
+    }
+    println!("{}", result.message);
+    if !accounts.is_empty() {
+        println!();
+        print_account_rows(
+            lane,
+            &accounts,
+            borg_provider::subscriptions::strategy(lane),
+        );
+    }
+    Ok(())
+}
+
 fn print_account_rows(
     lane: borg_provider::subscriptions::Lane,
     accounts: &[borg_remote::ProviderAccount],
@@ -9566,7 +9842,7 @@ fn print_account_rows(
 }
 
 fn account_window_text(usage: &borg_remote::ProviderUsage) -> String {
-    usage
+    let mut parts: Vec<String> = usage
         .windows
         .iter()
         .map(|window| {
@@ -9580,8 +9856,16 @@ fn account_window_text(usage: &borg_remote::ProviderUsage) -> String {
                 None => format!("{} {left}% left", window.label),
             }
         })
-        .collect::<Vec<_>>()
-        .join(" · ")
+        .collect();
+    if usage.banked_reset_count > 0 {
+        let noun = if usage.banked_reset_count == 1 {
+            "banked reset"
+        } else {
+            "banked resets"
+        };
+        parts.push(format!("{} {noun}", usage.banked_reset_count));
+    }
+    parts.join(" · ")
 }
 
 /// The coding plan a provider is served by, if it is a plan provider.
@@ -11868,6 +12152,8 @@ async fn usage_summary(
                                 .unwrap_or_else(|| "no quota reported".to_string()),
                         ),
                         plan: None,
+                        banked_reset_count: 0,
+                        banked_resets: Vec::new(),
                     }
                 }))
             }))
@@ -11928,6 +12214,9 @@ fn format_usage_summary(
             if limits.primary.is_none() && limits.secondary.is_none() {
                 lines.push("  No active account limit reported.".to_string());
             }
+            if let Some(resets) = limits.banked_resets.as_ref().filter(|r| !r.is_empty()) {
+                append_banked_reset_summary_lines(&mut lines, resets, true);
+            }
         }
         (CodingProvider::Claude, Some(AccountRateLimits::Claude(limits))) => {
             if let Some(plan) = limits.subscription_type.as_deref() {
@@ -11966,6 +12255,9 @@ fn format_usage_summary(
             if limits.extra_usage_available {
                 lines.push("  Extra usage      Available after plan limits.".to_string());
             }
+            if let Some(resets) = limits.banked_resets.as_ref().filter(|r| !r.is_empty()) {
+                append_banked_reset_summary_lines(&mut lines, resets, true);
+            }
         }
         (_, Some(AccountRateLimits::Host(usage))) => {
             let width = usage
@@ -11984,6 +12276,38 @@ fn format_usage_summary(
                     window.used_percent,
                     window.resets_at,
                 );
+            }
+            if usage.banked_reset_count > 0 {
+                let summary = borg_provider::banked_resets::BankedResetSummary {
+                    available_count: usage.banked_reset_count,
+                    usable_count: usage
+                        .banked_resets
+                        .iter()
+                        .filter(|r| r.usable_now)
+                        .map(|r| r.resets_left)
+                        .sum::<u32>()
+                        .max(if usage.banked_resets.is_empty() {
+                            usage.banked_reset_count
+                        } else {
+                            0
+                        }),
+                    next_expires_at: usage.banked_resets.iter().filter_map(|r| r.expires_at).min(),
+                    resets: usage
+                        .banked_resets
+                        .iter()
+                        .map(|r| borg_provider::banked_resets::BankedReset {
+                            id: r.id.clone(),
+                            program: borg_provider::banked_resets::BankedResetProgram::CodexRateLimitCredit,
+                            label: r.label.clone(),
+                            resets_left: r.resets_left,
+                            expires_at: r.expires_at,
+                            clears: r.clears.clone(),
+                            usable_now: r.usable_now,
+                            reason: r.reason.clone(),
+                        })
+                        .collect(),
+                };
+                append_banked_reset_summary_lines(&mut lines, &summary, true);
             }
             if let Some(detail) = usage.detail.as_deref() {
                 lines.push(format!("  {:<16} {detail}", ""));
@@ -12149,6 +12473,252 @@ fn format_count(value: u64) -> String {
 
 fn is_usage_command(line: &str) -> bool {
     matches!(line, "/usage" | "/status")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingBankedReset {
+    lane: borg_provider::subscriptions::Lane,
+    account: String,
+    reset_id: Option<String>,
+}
+
+enum BankedResetTaskOutcome {
+    Prepared {
+        pending: Option<PendingBankedReset>,
+        card: String,
+        notice: Option<String>,
+    },
+    Redeemed {
+        notice: String,
+        card: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UsageResetCommand {
+    Prepare {
+        lane: Option<borg_provider::subscriptions::Lane>,
+        account: Option<String>,
+    },
+    Confirm,
+    Cancel,
+}
+
+fn parse_banked_reset_lane(token: &str) -> Option<borg_provider::subscriptions::Lane> {
+    use borg_provider::subscriptions::Lane;
+    match token.trim().to_ascii_lowercase().as_str() {
+        "codex" | "gpt" | "openai" | "chatgpt" => Some(Lane::Codex),
+        "claude" | "anthropic" => Some(Lane::Claude),
+        "gemini" | "google" | "antigravity" | "agy" => Some(Lane::Gemini),
+        "opencode" | "opencode-go" => Some(Lane::OpenCode),
+        "glm" => Some(Lane::Glm),
+        "kimi" => Some(Lane::Kimi),
+        "qwen" => Some(Lane::Qwen),
+        "grok" => Some(Lane::Grok),
+        "muse" => Some(Lane::Muse),
+        _ => None,
+    }
+}
+
+fn parse_usage_reset_command(line: &str) -> Option<UsageResetCommand> {
+    let trimmed = line.trim();
+    let rest = trimmed
+        .strip_prefix("/usage reset")
+        .or_else(|| trimmed.strip_prefix("/status reset"))?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    match parts.as_slice() {
+        [] => Some(UsageResetCommand::Prepare {
+            lane: None,
+            account: None,
+        }),
+        ["confirm"] => Some(UsageResetCommand::Confirm),
+        ["cancel"] => Some(UsageResetCommand::Cancel),
+        [first, rest @ ..] => {
+            if let Some(lane) = parse_banked_reset_lane(first) {
+                let account = (!rest.is_empty()).then(|| rest.join(" "));
+                Some(UsageResetCommand::Prepare {
+                    lane: Some(lane),
+                    account,
+                })
+            } else {
+                Some(UsageResetCommand::Prepare {
+                    lane: None,
+                    account: Some(parts.join(" ")),
+                })
+            }
+        }
+    }
+}
+
+fn append_banked_reset_summary_lines(
+    lines: &mut Vec<String>,
+    summary: &borg_provider::banked_resets::BankedResetSummary,
+    include_hint: bool,
+) {
+    let count_label = if summary.available_count == 1 {
+        "1 available".to_string()
+    } else {
+        format!("{} available", summary.available_count)
+    };
+    let expiry_note = summary
+        .next_expires_at
+        .map(|exp| {
+            format!(
+                " (next expires {})",
+                exp.with_timezone(&Local).format("%d %b")
+            )
+        })
+        .unwrap_or_default();
+    lines.push(format!(
+        "  {:<16} {count_label}{expiry_note}",
+        "Banked resets"
+    ));
+    for reset in &summary.resets {
+        let mut details = Vec::new();
+        if reset.resets_left > 1 {
+            details.push(format!("{} left", reset.resets_left));
+        }
+        if !reset.clears.is_empty() {
+            details.push(format!("clears {}", reset.clears.join(" + ")));
+        }
+        if let Some(exp) = reset.expires_at {
+            details.push(format!(
+                "expires {}",
+                exp.with_timezone(&Local).format("%H:%M on %d %b")
+            ));
+        }
+        if let Some(reason) = &reset.reason {
+            details.push(reason.clone());
+        }
+        let suffix = if details.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", details.join(" · "))
+        };
+        lines.push(format!("  {:<16} • {}{suffix}", "", reset.label));
+    }
+    if include_hint {
+        lines.push(format!(
+            "  {:<16} Run /usage reset or open Settings › Providers to redeem.",
+            ""
+        ));
+    }
+}
+
+async fn prepare_banked_reset(
+    lane: borg_provider::subscriptions::Lane,
+    account: Option<String>,
+) -> BankedResetTaskOutcome {
+    if !borg_provider::banked_resets::supports_banked_resets(lane) {
+        return BankedResetTaskOutcome::Prepared {
+            pending: None,
+            card: borg_provider::banked_resets::unsupported_banked_resets_reason(lane),
+            notice: None,
+        };
+    }
+    match borg_provider::banked_resets::inspect_lane_resets(lane, account.as_deref()).await {
+        Ok((account_name, summary)) => {
+            if summary.is_empty() {
+                return BankedResetTaskOutcome::Prepared {
+                    pending: None,
+                    card: format!(
+                        "{} · {account_name}\n  No banked resets are available on this account.",
+                        lane.label()
+                    ),
+                    notice: None,
+                };
+            }
+            let mut lines = vec![format!("{} · {account_name}", lane.label())];
+            append_banked_reset_summary_lines(&mut lines, &summary, false);
+            match borg_provider::banked_resets::select_reset_to_redeem(&summary, None) {
+                Ok(chosen) => {
+                    lines.push(String::new());
+                    if let Some(reset) = &chosen {
+                        lines.push(format!("  Next to redeem   {}", reset.label));
+                    }
+                    lines.push(
+                        "  Confirm          Run /usage reset confirm to spend one reset (cannot be undone), or /usage reset cancel."
+                            .to_string(),
+                    );
+                    BankedResetTaskOutcome::Prepared {
+                        pending: Some(PendingBankedReset {
+                            lane,
+                            account: account_name,
+                            reset_id: chosen.map(|r| r.id),
+                        }),
+                        card: lines.join("\n"),
+                        notice: Some(
+                            "Run /usage reset confirm to redeem, or /usage reset cancel."
+                                .to_string(),
+                        ),
+                    }
+                }
+                Err(reason) => {
+                    lines.push(String::new());
+                    lines.push(format!("  Status           {reason}"));
+                    BankedResetTaskOutcome::Prepared {
+                        pending: None,
+                        card: lines.join("\n"),
+                        notice: None,
+                    }
+                }
+            }
+        }
+        Err(error) => BankedResetTaskOutcome::Prepared {
+            pending: None,
+            card: format!("Could not read {} banked resets: {error:#}", lane.label()),
+            notice: None,
+        },
+    }
+}
+
+async fn execute_banked_reset_redemption(
+    lane: borg_provider::subscriptions::Lane,
+    account: String,
+    reset_id: Option<String>,
+) -> BankedResetTaskOutcome {
+    match borg_provider::banked_resets::redeem_lane_reset(lane, Some(&account), reset_id.as_deref())
+        .await
+    {
+        Ok((account_name, _chosen, result)) => {
+            borg_remote::provider_usage::clear_login_dependent_usage_caches().await;
+            let accounts =
+                borg_remote::provider_usage::subscription_accounts(lane_provider(lane)).await;
+            let mut lines = vec![
+                format!("{} · {account_name}", lane.label()),
+                format!("  Result           {}", result.message),
+            ];
+            if let Some(updated) = accounts.iter().find(|a| a.name == account_name)
+                && let Some(usage) = updated.usage.as_ref()
+            {
+                let width = usage
+                    .windows
+                    .iter()
+                    .map(|w| w.label.chars().count())
+                    .fold(16, usize::max);
+                for window in &usage.windows {
+                    append_usage_window(
+                        &mut lines,
+                        width,
+                        &window.label,
+                        window.used_percent,
+                        window.resets_at,
+                    );
+                }
+            }
+            BankedResetTaskOutcome::Redeemed {
+                notice: result.message,
+                card: Some(lines.join("\n")),
+            }
+        }
+        Err(error) => BankedResetTaskOutcome::Redeemed {
+            notice: format!("{} banked reset failed: {error:#}", lane.label()),
+            card: None,
+        },
+    }
 }
 
 fn parse_todo_action(line: &str, items: &[PlanItem]) -> Result<TodoAction> {

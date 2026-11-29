@@ -5,6 +5,17 @@ Git comparison.
 
 ## Unreleased (since 0.23.2)
 
+- Official banked quota reset support for OpenAI Codex / GPT and Anthropic
+  Claude subscriptions: `/usage`, `borg accounts`, and Settings › Providers now
+  display available banked resets (Codex `wham/rate-limit-reset-credits`,
+  Claude `cedar_ember` banked grants and `juniper_tide` weekly 5-hour session
+  resets) with cleared windows and expiry dates. Redeem resets directly inside
+  Borg with explicit confirmation via `/usage reset`, Settings › Providers, or
+  `borg accounts reset <provider> [account] [--id ID] --confirm`, using
+  idempotent request identifiers and automatic post-reset usage refresh.
+  Providers without redeemable banked resets (such as Google Gemini /
+  Antigravity) report that clearly.
+
 - Preserve canonical transcript ordering for reasoning blocks: new reasoning
   rows always append in event order instead of jumping above a trailing
   assistant message and merging into the previous action group during `/goal`

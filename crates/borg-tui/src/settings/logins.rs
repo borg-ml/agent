@@ -108,15 +108,18 @@ pub(crate) fn capacity(account: &AccountView) -> String {
             .clone()
             .unwrap_or_else(|| "no quota reported".to_string());
     }
-    usage
+    let mut parts: Vec<String> = usage
         .windows
         .iter()
         .map(|window| {
             let left = 100_u8.saturating_sub(window.used_percent.min(100));
             format!("{} {left}%", window.label)
         })
-        .collect::<Vec<_>>()
-        .join(" · ")
+        .collect();
+    if usage.banked_reset_count > 0 {
+        parts.push(plural(usage.banked_reset_count as usize, "banked reset"));
+    }
+    parts.join(" · ")
 }
 
 /// The focused row's description: the full picture for one login, including
@@ -141,6 +144,25 @@ fn detail(account: &AccountView) -> String {
         }
     } else {
         text.push_str(&capacity(account));
+    }
+    if let Some(usage) = &account.usage
+        && usage.banked_reset_count > 0
+    {
+        text.push_str(&format!(
+            " · {}",
+            plural(usage.banked_reset_count as usize, "banked reset")
+        ));
+        if let Some(expiry) = usage
+            .banked_resets
+            .iter()
+            .filter_map(|reset| reset.expires_at)
+            .min()
+        {
+            text.push_str(&format!(
+                " (next expires {})",
+                expiry.with_timezone(&Local).format("%d %b")
+            ));
+        }
     }
     if let Some(detail) = &account.detail
         && !text.contains(detail)
@@ -202,6 +224,7 @@ pub(crate) fn detail_rows(
     view: &LaneView,
     editor: &AccountEditor,
     confirm_remove: Option<SettingId>,
+    confirm_redeem: Option<SettingId>,
 ) -> Vec<SettingRow> {
     use SettingId as Id;
     let lane = view.lane;
@@ -261,6 +284,60 @@ pub(crate) fn detail_rows(
                 capacity(account)
             }),
         ));
+        if account.kind == AccountKind::Subscription
+            && borg_provider::banked_resets::supports_banked_resets(lane)
+            && let Some(usage) = &account.usage
+            && usage.banked_reset_count > 0
+        {
+            let redeem_id = Id::LaneRedeemReset(position, index);
+            let usable = usage.banked_resets.is_empty()
+                || usage.banked_resets.iter().any(|reset| reset.usable_now);
+            let next = usage
+                .banked_resets
+                .iter()
+                .find(|reset| reset.usable_now)
+                .or_else(|| usage.banked_resets.first());
+            let mut desc = format!(
+                "{} · {} available.",
+                account.name,
+                plural(usage.banked_reset_count as usize, "banked reset")
+            );
+            if let Some(reset) = next {
+                if !reset.clears.is_empty() {
+                    desc.push_str(&format!(" Clears {}.", reset.clears.join(" + ")));
+                }
+                if let Some(expiry) = reset.expires_at {
+                    desc.push_str(&format!(
+                        " Expires {}.",
+                        expiry.with_timezone(&Local).format("%H:%M on %d %b")
+                    ));
+                }
+                if let Some(reason) = &reset.reason {
+                    desc.push_str(&format!(" Currently {reason}."));
+                }
+            }
+            if usable {
+                desc.push_str(" Redeeming consumes one reset and cannot be undone.");
+            }
+            let control = if !usable {
+                next.and_then(|reset| reset.reason.clone())
+                    .unwrap_or_else(|| "Not currently usable".to_string())
+            } else if confirm_redeem == Some(redeem_id) {
+                "Press Enter again to redeem (cannot be undone)".to_string()
+            } else if usage.banked_reset_count == 1 {
+                "Redeem reset".to_string()
+            } else {
+                format!("Redeem reset ({} left)", usage.banked_reset_count)
+            };
+            let mut redeem_row = row(
+                redeem_id,
+                format!("  Redeem banked reset · {}", account.name),
+                desc,
+                SettingControl::Action(control),
+            );
+            redeem_row.enabled = usable;
+            rows.push(redeem_row);
+        }
     }
     let subscriptions = view
         .accounts
@@ -458,6 +535,21 @@ pub(crate) fn action(
                 account: account.name.clone(),
             })
         }
+        SettingId::LaneRedeemReset(position, index) => {
+            let view = view(lanes, position)?;
+            let account = view.accounts.get(index)?;
+            let usable = account.usage.as_ref().is_some_and(|usage| {
+                usage.banked_reset_count > 0
+                    && (usage.banked_resets.is_empty()
+                        || usage.banked_resets.iter().any(|reset| reset.usable_now))
+            });
+            (account.kind == AccountKind::Subscription && usable).then(|| {
+                UiAction::RedeemBankedReset {
+                    lane: view.lane,
+                    account: account.name.clone(),
+                }
+            })
+        }
         SettingId::LaneSignIn(position) | SettingId::LaneReSignIn(position) => {
             let view = view(lanes, position)?;
             if let Some(sign_in) = &view.sign_in {
@@ -554,6 +646,8 @@ mod tests {
             }],
             detail: None,
             plan: None,
+            banked_reset_count: 0,
+            banked_resets: Vec::new(),
         }
     }
 
@@ -591,7 +685,7 @@ mod tests {
     // spends, what each one has left, and whether it bills per use.
     #[test]
     fn the_page_lists_subscriptions_and_keys_with_what_they_cost() {
-        let rows = detail_rows(&claude(), &AccountEditor::default(), None);
+        let rows = detail_rows(&claude(), &AccountEditor::default(), None, None);
         let accounts: Vec<_> = rows
             .iter()
             .filter(|row| matches!(row.id, SettingId::LaneAccount(..)))
@@ -655,7 +749,7 @@ mod tests {
         let mut editor = AccountEditor::default();
         editor.names[lane_index(Lane::Codex)] = "work".to_string();
         let claude = SettingId::LaneSignIn(lane_index(Lane::Claude));
-        let row = detail_rows(&lanes[0], &editor, None)
+        let row = detail_rows(&lanes[0], &editor, None, None)
             .into_iter()
             .find(|row| row.id == claude)
             .unwrap();
@@ -711,7 +805,7 @@ mod tests {
             Some(UiAction::AddKeyAccount { account, key, .. }) if account == "home" && key == "sk-or"
         ));
         // OpenRouter has no subscription, so it offers no sign-in or switching.
-        let rows = detail_rows(&lanes[0], &editor, None);
+        let rows = detail_rows(&lanes[0], &editor, None, None);
         assert!(!rows.iter().any(|row| matches!(
             row.id,
             SettingId::LaneSignIn(_) | SettingId::LaneStrategy(_)
@@ -726,5 +820,44 @@ mod tests {
             default_name(["Profile 1", "profile 2"].into_iter()),
             "Profile 3"
         );
+    }
+
+    #[test]
+    fn banked_resets_show_on_account_and_emit_redeem_action() {
+        let mut lane = claude();
+        let usage = lane.accounts[0].usage.as_mut().expect("usage");
+        usage.banked_reset_count = 1;
+        usage.banked_resets.push(borg_remote::ProviderBankedReset {
+            id: "grant-1".to_string(),
+            label: "Full reset".to_string(),
+            resets_left: 1,
+            expires_at: None,
+            clears: vec!["5-hour".to_string(), "Weekly".to_string()],
+            usable_now: true,
+            reason: None,
+        });
+        let position = lane_index(Lane::Claude);
+        let redeem_id = SettingId::LaneRedeemReset(position, 0);
+        let rows = detail_rows(&lane, &AccountEditor::default(), None, None);
+        assert!(
+            control(
+                rows.iter()
+                    .find(|r| r.id == SettingId::LaneAccount(position, 0))
+                    .unwrap()
+            )
+            .contains("1 banked reset")
+        );
+        let redeem_row = rows.iter().find(|r| r.id == redeem_id).expect("redeem row");
+        assert!(redeem_row.enabled);
+        assert_eq!(control(redeem_row), "Redeem reset");
+
+        let confirm_rows = detail_rows(&lane, &AccountEditor::default(), None, Some(redeem_id));
+        let confirm_row = confirm_rows.iter().find(|r| r.id == redeem_id).unwrap();
+        assert!(control(confirm_row).contains("Press Enter again"));
+
+        assert!(matches!(
+            action(redeem_id, &[lane], &AccountEditor::default()),
+            Some(UiAction::RedeemBankedReset { lane: Lane::Claude, account }) if account == "default"
+        ));
     }
 }

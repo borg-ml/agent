@@ -29,7 +29,10 @@ const PROFILE_ENDPOINT: &str = "https://api.anthropic.com/api/oauth/profile";
 #[cfg(not(test))]
 const FAST_ENDPOINT: &str = "https://api.anthropic.com/api/claude_code_penguin_mode";
 #[cfg(not(test))]
-const USAGE_ENDPOINT: &str = "https://api.anthropic.com/api/oauth/usage";
+const USAGE_ENDPOINT: &str =
+    "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&at_wall=1&skip_spend=1";
+#[cfg(not(test))]
+const CLAUDE_USAGE_CLI_USER_AGENT: &str = "claude-cli/2.1.332 (external, cli)";
 const MAX_BYTES: usize = 1024 * 1024;
 const REFRESH_SKEW_MS: i64 = 300_000;
 const SCOPES: &[&str] = &[
@@ -458,6 +461,42 @@ pub async fn usage(
         expected,
     )
 }
+
+/// Redeem a Claude rate-limit reset grant (`cedar_ember`) or weekly 5-hour
+/// wall reset (`juniper_tide`) through Anthropic's official CLI endpoint.
+pub async fn reset_rate_limits(
+    access: &SubscriptionAccess,
+    expected: &AccountIdentity,
+    program: &str,
+    grant_id: Option<&str>,
+    request_id: Option<&str>,
+) -> Result<Value> {
+    expected.check(&access.profile.identity)?;
+    let org = access.profile.identity.organization_uuid.as_str();
+    ensure!(
+        !org.is_empty()
+            && org
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "invalid Claude organization identifier"
+    );
+    let mut payload = serde_json::Map::new();
+    payload.insert("program".to_string(), json!(program));
+    if let Some(grant_id) = grant_id {
+        payload.insert("grant_id".to_string(), json!(grant_id));
+    }
+    if let Some(request_id) = request_id {
+        payload.insert("request_id".to_string(), json!(request_id));
+    }
+    let body = Value::Object(payload);
+    fetch_at_org(
+        Operation::ResetRateLimits,
+        Some(&body),
+        Some(access.token.bearer()),
+        Some(org),
+    )
+    .await
+}
 fn usage_from(raw: Value, identity: &AccountIdentity) -> Result<SubscriptionUsage> {
     ensure!(raw.is_object(), "invalid Claude usage response");
     let mut windows = Vec::new();
@@ -661,27 +700,45 @@ enum Operation {
     Profile,
     Usage,
     Fast,
+    ResetRateLimits,
 }
 impl Operation {
     #[cfg(not(test))]
-    fn endpoint(self) -> &'static str {
-        match self {
-            Self::Refresh | Self::Exchange => TOKEN_ENDPOINT,
-            Self::Profile => PROFILE_ENDPOINT,
-            Self::Usage => USAGE_ENDPOINT,
-            Self::Fast => FAST_ENDPOINT,
-        }
+    fn endpoint(self, org_uuid: Option<&str>) -> Result<String> {
+        Ok(match self {
+            Self::Refresh | Self::Exchange => TOKEN_ENDPOINT.to_string(),
+            Self::Profile => PROFILE_ENDPOINT.to_string(),
+            Self::Usage => USAGE_ENDPOINT.to_string(),
+            Self::Fast => FAST_ENDPOINT.to_string(),
+            Self::ResetRateLimits => {
+                let org = org_uuid.context("Claude organization identifier missing")?;
+                format!("https://api.anthropic.com/api/organizations/{org}/reset_rate_limits")
+            }
+        })
     }
 }
-#[cfg(test)]
 async fn fetch(operation: Operation, body: Option<&Value>, bearer: Option<&str>) -> Result<Value> {
+    fetch_at_org(operation, body, bearer, None).await
+}
+#[cfg(test)]
+async fn fetch_at_org(
+    operation: Operation,
+    body: Option<&Value>,
+    bearer: Option<&str>,
+    _org_uuid: Option<&str>,
+) -> Result<Value> {
     tests::injected_fetch(operation, body, bearer)
         .await
         .unwrap_or_else(|| Err(anyhow::anyhow!("offline auth test context missing")))
 }
 
 #[cfg(not(test))]
-async fn fetch(operation: Operation, body: Option<&Value>, bearer: Option<&str>) -> Result<Value> {
+async fn fetch_at_org(
+    operation: Operation,
+    body: Option<&Value>,
+    bearer: Option<&str>,
+    org_uuid: Option<&str>,
+) -> Result<Value> {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     let client = match CLIENT.get() {
         Some(client) => client.clone(),
@@ -705,20 +762,28 @@ async fn fetch(operation: Operation, body: Option<&Value>, bearer: Option<&str>)
     // Claude throttles these account endpoints per client. A throttled or
     // briefly failing check is retried, honouring Retry-After, before the turn
     // is handed to the reconnection loop; it never means the plan is exhausted.
+    let endpoint = operation.endpoint(org_uuid)?;
     let mut attempt = 0;
     let response = loop {
         let mut request = match body {
-            Some(value) => client.post(operation.endpoint()).json(value),
-            None => client.get(operation.endpoint()),
+            Some(value) => client.post(&endpoint).json(value),
+            None => client.get(&endpoint),
         };
         request = request.header("Content-Type", "application/json");
         // Native posts token grants through bare axios; the token endpoint
         // answers a `claude-code/*` agent with HTTP 429, so a login code is
-        // wasted and the grant can never rotate. Account reads use its own UA.
+        // wasted and the grant can never rotate. Usage and reset calls identify
+        // as Claude Code's CLI surface so Anthropic includes `cedar_ember` and
+        // `juniper_tide` banked reset entitlements.
         request = match operation {
             Operation::Refresh | Operation::Exchange => request
                 .header("User-Agent", "axios/1.15.2")
                 .header("Accept", "application/json, text/plain, */*"),
+            Operation::Usage | Operation::ResetRateLimits => request
+                .header("User-Agent", CLAUDE_USAGE_CLI_USER_AGENT)
+                .header("x-app", "cli")
+                .header("anthropic-client-platform", "cli")
+                .header("Cache-Control", "no-cache"),
             _ => request
                 .header("User-Agent", "claude-code/2.1.296")
                 .header("Cache-Control", "no-cache"),
@@ -726,7 +791,10 @@ async fn fetch(operation: Operation, body: Option<&Value>, bearer: Option<&str>)
         if let Some(token) = bearer {
             request = request.bearer_auth(token);
         }
-        if matches!(operation, Operation::Usage | Operation::Fast) {
+        if matches!(
+            operation,
+            Operation::Usage | Operation::Fast | Operation::ResetRateLimits
+        ) {
             request = request.header("anthropic-beta", "oauth-2025-04-20");
         }
         let response = request.send().await.map_err(|_| {

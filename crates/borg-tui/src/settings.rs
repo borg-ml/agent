@@ -125,6 +125,7 @@ pub(crate) enum SettingId {
     Lane(usize),
     LaneBack,
     LaneAccount(usize, usize),
+    LaneRedeemReset(usize, usize),
     LaneStrategy(usize),
     LaneName(usize),
     LaneKey(usize),
@@ -943,6 +944,7 @@ pub(crate) struct SettingsScreen {
     open_lane: Option<usize>,
     /// A login row armed for removal by one Delete; a second removes it.
     confirm_remove: Option<SettingId>,
+    confirm_redeem: Option<SettingId>,
     section: usize,
     /// Index into the visible rows.
     selected: usize,
@@ -1015,6 +1017,7 @@ impl SettingsScreen {
                 view,
                 &self.login_editor,
                 self.confirm_remove,
+                self.confirm_redeem,
             ));
         } else {
             let at = rows
@@ -1070,6 +1073,7 @@ impl SettingsScreen {
         self.section = section % SettingsSection::ALL.len();
         self.open_lane = None;
         self.confirm_remove = None;
+        self.confirm_redeem = None;
         self.query.clear();
         self.selected = 0;
         self.scroll = 0;
@@ -1085,6 +1089,7 @@ impl SettingsScreen {
             self.scroll = 0;
         }
         self.confirm_remove = None;
+        self.confirm_redeem = None;
     }
 
     fn move_selection(&mut self, rows: &[SettingRow], delta: isize) {
@@ -1095,6 +1100,7 @@ impl SettingsScreen {
         self.selected = self.selected.saturating_add_signed(delta).min(count - 1);
         self.error = None;
         self.confirm_remove = None;
+        self.confirm_redeem = None;
     }
 
     fn choose(&mut self, row: &SettingRow, index: usize) -> SettingsEffect {
@@ -1200,6 +1206,14 @@ impl SettingsScreen {
         if matches!(row.control, SettingControl::Action(_))
             && let Some(action) = logins::action(row.id, &self.lanes, &self.login_editor)
         {
+            if matches!(row.id, SettingId::LaneRedeemReset(..)) {
+                if self.confirm_redeem == Some(row.id) {
+                    self.confirm_redeem = None;
+                    return SettingsEffect::Apply(Box::new(action));
+                }
+                self.confirm_redeem = Some(row.id);
+                return SettingsEffect::None;
+            }
             // The name and key have been handed to the action; keeping them in
             // the fields would risk connecting the same login twice.
             if let UiAction::ConnectAccount { lane, .. } | UiAction::AddKeyAccount { lane, .. } =
@@ -1454,6 +1468,7 @@ impl SettingsScreen {
                 {
                     if self.confirm_remove == Some(row.id) {
                         self.confirm_remove = None;
+                        self.confirm_redeem = None;
                         return SettingsEffect::Apply(Box::new(action));
                     }
                     self.confirm_remove = Some(row.id);

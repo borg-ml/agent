@@ -690,6 +690,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/lsp", "view language server support"),
     ("/extensions", "view the live Blu extension runtime"),
     ("/usage", "view account limits and session usage"),
+    ("/usage reset", "inspect or redeem a banked quota reset"),
     ("/status", "alias for /usage"),
     ("/clear", "clear conversation context"),
     ("/compact", "compact the current conversation context"),
@@ -1087,6 +1088,10 @@ pub enum UiAction {
     RemoveAccount {
         lane: borg_provider::subscriptions::Lane,
         kind: borg_provider::subscriptions::AccountKind,
+        account: String,
+    },
+    RedeemBankedReset {
+        lane: borg_provider::subscriptions::Lane,
         account: String,
     },
     /// Choose whether turns may switch between a provider's logins.
