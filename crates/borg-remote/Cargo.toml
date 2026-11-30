@@ -22,7 +22,7 @@ required-features = ["subscription-adapters"]
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 async-trait.workspace = true
 axum = { version = "0.8", features = ["ws", "http1"] }
 axum-server = { version = "0.7", features = ["tls-rustls"] }
