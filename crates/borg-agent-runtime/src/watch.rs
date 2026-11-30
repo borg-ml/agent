@@ -23,6 +23,13 @@ pub(crate) fn action_tool_call_id() -> Option<String> {
     ACTION_TOOL_CALL_ID.try_with(Clone::clone).ok()
 }
 
+pub(crate) fn with_action_tool_call_id<F: std::future::Future>(
+    tool_call_id: String,
+    execution: F,
+) -> impl std::future::Future<Output = F::Output> {
+    ACTION_TOOL_CALL_ID.scope(tool_call_id, execution)
+}
+
 const MAX_BACKGROUND_JOBS: usize = 64;
 
 /// How long a wait may hear nothing before the session takes it back.
@@ -133,9 +140,14 @@ struct WatchEntry {
 /// A background job and the notice announcing its completion.
 type JobNotice = (Uuid, String);
 
+struct ForegroundHandle {
+    background: std::sync::Weak<tokio::sync::Notify>,
+    keep_foreground: std::sync::Weak<CancellationToken>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Watches {
-    foreground: Arc<std::sync::Mutex<BTreeMap<String, std::sync::Weak<tokio::sync::Notify>>>>,
+    foreground: Arc<std::sync::Mutex<BTreeMap<String, ForegroundHandle>>>,
     processes: ProcessManager,
     session_id: Uuid,
     entries: Arc<Mutex<BTreeMap<Uuid, WatchEntry>>>,
@@ -343,9 +355,26 @@ impl Watches {
             .lock()
             .unwrap()
             .get(tool_call_id)
-            .and_then(std::sync::Weak::upgrade)
+            .and_then(|handle| handle.background.upgrade())
         {
             signal.notify_one();
+        }
+    }
+
+    /// Disarm automatic foreground-grace backgrounding for `tool_call_id` and
+    /// any enclosing parent calls (e.g. a `runtime_exec` running a nested
+    /// `wait_agent`). Explicit manual/steer backgrounding still works.
+    pub fn disable_auto_background(&self, tool_call_id: &str) {
+        let actions = self.foreground.lock().unwrap();
+        let mut cursor = Some(tool_call_id);
+        while let Some(id) = cursor {
+            if let Some(keep) = actions
+                .get(id)
+                .and_then(|handle| handle.keep_foreground.upgrade())
+            {
+                keep.cancel();
+            }
+            cursor = id.rsplit_once('/').map(|(parent, _)| parent);
         }
     }
 
@@ -360,10 +389,17 @@ impl Watches {
         foreground: Option<Duration>,
     ) -> Result<Value> {
         let signal = Arc::new(tokio::sync::Notify::new());
+        let keep_foreground = Arc::new(CancellationToken::new());
         {
             let mut actions = self.foreground.lock().unwrap();
-            actions.retain(|_, signal| signal.strong_count() > 0);
-            actions.insert(tool_call_id.to_owned(), Arc::downgrade(&signal));
+            actions.retain(|_, handle| handle.background.strong_count() > 0);
+            actions.insert(
+                tool_call_id.to_owned(),
+                ForegroundHandle {
+                    background: Arc::downgrade(&signal),
+                    keep_foreground: Arc::downgrade(&keep_foreground),
+                },
+            );
         }
         let result = self
             .run_job_controlled(
@@ -374,6 +410,7 @@ impl Watches {
                 execution_cancel,
                 foreground,
                 Some(signal),
+                Some(keep_foreground),
             )
             .await;
         self.foreground.lock().unwrap().remove(tool_call_id);
@@ -417,6 +454,7 @@ impl Watches {
             execution_cancel,
             Some(foreground),
             None,
+            None,
         )
         .await
     }
@@ -431,18 +469,35 @@ impl Watches {
         execution_cancel: CancellationToken,
         foreground: Option<Duration>,
         background: Option<Arc<tokio::sync::Notify>>,
+        keep_foreground: Option<Arc<CancellationToken>>,
     ) -> Result<Value> {
         let cancel_on_drop = execution_cancel.clone().drop_guard();
         ensure!(!self.cancel.is_cancelled(), "session watchers have stopped");
         let started_at = chrono::Utc::now();
         let mut execution = Box::pin(ACTION_JOB_ID.scope(job_id, execution));
+        let auto_background = async {
+            let Some(duration) = foreground else {
+                std::future::pending::<()>().await;
+                return;
+            };
+            match keep_foreground.as_ref() {
+                Some(keep) => {
+                    tokio::select! {
+                        biased;
+                        _ = keep.cancelled() => std::future::pending::<()>().await,
+                        _ = tokio::time::sleep(duration) => {},
+                    }
+                }
+                None => tokio::time::sleep(duration).await,
+            }
+        };
         tokio::select! {
             biased;
             result = &mut execution => {
                 cancel_on_drop.disarm();
                 return result;
             },
-            _ = async { match foreground { Some(duration) => tokio::time::sleep(duration).await, None => std::future::pending().await } } => {},
+            _ = auto_background => {},
             _ = async { match background { Some(signal) => signal.notified().await, None => std::future::pending().await } } => {},
         }
         let mut entries = self.entries.lock().await;
@@ -2521,5 +2576,31 @@ mod tests {
         );
         assert!(watches.list_for(&[Uuid::new_v4()]).await.is_empty());
         assert_eq!(watches.list().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn disable_auto_background_keeps_enclosing_action_in_foreground() {
+        let (tx, _rx) = mpsc::channel(8);
+        let watches = Watches::new(ProcessManager::default(), tx, Uuid::new_v4());
+        let nested_watches = watches.clone();
+        let cancel = CancellationToken::new();
+        let result = watches
+            .run_action(
+                "outer-runtime",
+                "run python",
+                "runtime_exec",
+                async move {
+                    // Simulate a nested child call disarming its parent's grace timer.
+                    nested_watches.disable_auto_background("outer-runtime/child-wait");
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    Ok(json!({"completed": true}))
+                },
+                cancel,
+                Some(Duration::from_millis(20)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, json!({"completed": true}));
+        assert!(watches.list().await.is_empty());
     }
 }

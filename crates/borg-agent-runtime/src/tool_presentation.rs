@@ -159,7 +159,7 @@ fn edit_result_presentation(name: &str, output: &str) -> Option<EditResultPresen
 fn edit_value_presentation(name: &str, value: &Value) -> Option<EditResultPresentation> {
     let is_edit_tool = matches!(
         tool_leaf_name(name).as_str(),
-        "edit" | "apply_patch" | "write" | "write_file"
+        "edit" | "edit_file" | "apply_patch" | "write" | "write_file"
     );
     let entries = if is_edit_tool {
         value

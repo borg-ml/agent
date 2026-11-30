@@ -1066,6 +1066,7 @@ async fn workspace_mutations_preserve_authorization_and_file_contents_on_failure
         allow_effects: false,
         dispatcher: dispatcher.clone(),
         host_calls: Arc::new(AtomicUsize::new(0)),
+        staged_attachments: Arc::new(std::sync::Mutex::new(Vec::new())),
         session_store: None,
         runtime_worker_id: Uuid::new_v4(),
         process_cancellation: CancellationToken::new(),
@@ -1980,6 +1981,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text
         allow_effects: false,
         dispatcher: dispatcher.clone(),
         host_calls: Arc::new(AtomicUsize::new(0)),
+        staged_attachments: Arc::new(std::sync::Mutex::new(Vec::new())),
         session_store: None,
         runtime_worker_id: runtime.worker_id(),
         process_cancellation: CancellationToken::new(),
@@ -12764,4 +12766,127 @@ async fn one_reply_answers_one_of_several_followups() {
     assert!(!coordinator.is_awaiting_reply(worker));
     assert!(!coordinator.take_awaiting_reply(worker, Uuid::new_v4()));
     scratch.discard().await;
+}
+
+#[tokio::test]
+async fn runtime_exec_propagates_outer_tool_call_id_and_sdk_helpers() {
+    let root = tempfile::tempdir().unwrap();
+    let img_path = root.path().join("dot.png");
+    // Minimal valid 1x1 PNG.
+    let mut png = Vec::new();
+    let image = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
+    image
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(&img_path, &png).unwrap();
+
+    let dispatcher = AgentToolDispatcher::new(
+        crate::session::SessionGoalTools::disconnected(),
+        crate::session::SessionTodoTools::disconnected(),
+        None,
+        crate::LspService::new(root.path()),
+        crate::CodingProvider::Codex,
+        Uuid::new_v4(),
+        false,
+        None,
+        None,
+        root.path().to_path_buf(),
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+        crate::native_process::ProcessManager::default(),
+        crate::PermissionMode::FullAccess,
+    );
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+    dispatcher.set_turn_events(&event_tx);
+
+    let outer_id = "call_runtime_outer_123";
+    let result = dispatcher
+        .call_action(
+            outer_id,
+            "runtime_exec",
+            json!({
+                "code": r#"
+w1 = borg.write("demo.txt", "line1\nline2\n")
+w2 = borg.write("demo.txt", "line1\nupdated\n")
+e1 = borg.edit("demo.txt", "updated", "final")
+batch_out = borg.batch([("read", {"path": "demo.txt"}), ("sh", "echo ok")])
+img = borg.image("dot.png")
+{"w2_changes": w2.get("changes"), "text": batch_out[0]["text"], "sh": batch_out[1]["stdout"].strip(), "img": img}
+"#
+            }),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Staged image attachment lifted onto the runtime_exec result without leaking base64 in value/stdout.
+    let attachments = result[crate::native_harness::TOOL_RESULT_ATTACHMENTS_KEY]
+        .as_array()
+        .expect("borg.image must stage model attachments");
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0]["media_type"], "image/png");
+    assert!(
+        !result["stdout"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("data_base64")
+    );
+
+    // Overwrite produced a unified diff in changes that tool_presentation turns into a diff view.
+    let val = &result["value"];
+    assert_eq!(val["text"], "line1\nfinal\n");
+    assert_eq!(val["sh"], "ok");
+    let changes = val["w2_changes"]
+        .as_array()
+        .expect("overwrite must include changes");
+    assert_eq!(changes[0]["path"], "demo.txt");
+    let diff = changes[0]["diff"].as_str().unwrap();
+    assert!(
+        diff.contains("-line2") && diff.contains("+updated"),
+        "{diff}"
+    );
+    let presented = crate::project_tool_presentation(
+        "write_file",
+        &json!({"path": "demo.txt", "content": "line1\nupdated\n", "overwrite": true}),
+        Some(&json!({"changes": changes}).to_string()),
+        false,
+    );
+    assert_eq!(
+        presented.output.as_ref().map(|b| b.language.as_str()),
+        Some("diff:txt")
+    );
+
+    // Every nested ToolStarted/ToolCompleted emitted during the script carries the real outer_id.
+    drop(event_tx);
+    let mut started = Vec::new();
+    let mut completed = Vec::new();
+    while let Some(event) = event_rx.recv().await {
+        match event {
+            crate::SessionEventKind::ToolStarted {
+                name,
+                parent_tool_call_id,
+                ..
+            } => {
+                assert_eq!(parent_tool_call_id.as_deref(), Some(outer_id));
+                started.push(name);
+            }
+            crate::SessionEventKind::ToolCompleted {
+                parent_tool_call_id,
+                ..
+            } => {
+                assert_eq!(parent_tool_call_id.as_deref(), Some(outer_id));
+                completed.push(());
+            }
+            _ => {}
+        }
+    }
+    assert!(started.contains(&"write_file".to_string()), "{started:?}");
+    assert!(started.contains(&"edit_file".to_string()), "{started:?}");
+    assert!(started.contains(&"read_file".to_string()), "{started:?}");
+    assert!(started.contains(&"exec".to_string()), "{started:?}");
+    assert_eq!(started.len(), completed.len());
 }

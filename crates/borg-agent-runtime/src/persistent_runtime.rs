@@ -1147,8 +1147,12 @@ class _AsyncBorg:
         arguments = {"cmd": command} if isinstance(command, str) else command
         return self.tool("exec", _tool_arguments(arguments, kwargs))
 
+    sh = exec
+
     def list(self, path=".", limit=200):
         return self.call("list_files", {"path": path, "limit": limit})
+
+    ls = list
 
     def read(self, path, **kwargs):
         arguments = {"path": path}
@@ -1160,8 +1164,8 @@ class _AsyncBorg:
         arguments.update(kwargs)
         return self.call("search_files", arguments)
 
-    def write(self, path, content, **kwargs):
-        arguments = {"path": path, "content": content}
+    def write(self, path, content, overwrite=True, **kwargs):
+        arguments = {"path": path, "content": content, "overwrite": overwrite}
         arguments.update(kwargs)
         return self.call("write_file", arguments)
 
@@ -1169,6 +1173,15 @@ class _AsyncBorg:
         arguments = {"path": path, "old_text": old_text, "new_text": new_text}
         arguments.update(kwargs)
         return self.call("edit_file", arguments)
+
+    def image(self, *paths):
+        flat = []
+        for item in paths:
+            if isinstance(item, (list, tuple)):
+                flat.extend(str(p) for p in item)
+            else:
+                flat.append(str(item))
+        return self.call("inspect_image", {"paths": flat})
 
     def tools(self, query=None, limit=10):
         return self.call("capabilities", {} if query is None else {"query": query, "limit": limit})
@@ -1196,6 +1209,15 @@ class Borg:
 
     def batch(self, calls, *, return_exceptions=False, max_concurrency=32):
         """Run multiple `(name, arguments)` host calls concurrently in pipelined waves."""
+        _ALIASES = {
+            "read": "read_file",
+            "write": "write_file",
+            "edit": "edit_file",
+            "search": "search_files",
+            "list": "list_files",
+            "ls": "list_files",
+            "sh": "exec",
+        }
         normalized = []
         for item in calls:
             if isinstance(item, dict):
@@ -1208,6 +1230,9 @@ class Borg:
                 raise TypeError("each batch entry must be (name, arguments_dict), (name,), or {'name': ..., 'arguments': ...}")
             if not isinstance(op, str) or not op:
                 raise TypeError("batch call name must be a non-empty string")
+            op = _ALIASES.get(op, op)
+            if op == "exec" and isinstance(args, str):
+                args = {"cmd": args}
             normalized.append((op, _tool_arguments(args)))
         if not normalized:
             return []
@@ -1255,8 +1280,12 @@ class Borg:
         arguments = {"cmd": command} if isinstance(command, str) else command
         return self.tool("exec", _tool_arguments(arguments, kwargs))
 
+    sh = exec
+
     def list(self, path=".", limit=200):
         return self.call("list_files", {"path": path, "limit": limit})
+
+    ls = list
 
     def read(self, path, **kwargs):
         arguments = {"path": path}
@@ -1339,8 +1368,8 @@ class Borg:
         arguments = {} if key is None else {"key": key}
         return self.call("runtime_restore", arguments)
 
-    def write(self, path, content, **kwargs):
-        arguments = {"path": path, "content": content}
+    def write(self, path, content, overwrite=True, **kwargs):
+        arguments = {"path": path, "content": content, "overwrite": overwrite}
         arguments.update(kwargs)
         return self.call("write_file", arguments)
 
@@ -1348,6 +1377,15 @@ class Borg:
         arguments = {"path": path, "old_text": old_text, "new_text": new_text}
         arguments.update(kwargs)
         return self.call("edit_file", arguments)
+
+    def image(self, *paths):
+        flat = []
+        for item in paths:
+            if isinstance(item, (list, tuple)):
+                flat.extend(str(p) for p in item)
+            else:
+                flat.append(str(item))
+        return self.call("inspect_image", {"paths": flat})
 
     def tool(self, name, arguments=None, /, **fields):
         return self.call("borg_tool", {"name": name, "arguments": _tool_arguments(arguments, fields)})
@@ -1790,7 +1828,9 @@ const borg = {
   exec: (command = {}, options = {}) => borg.tool("exec", {
     ...toolArguments(typeof command === "string" ? {cmd: command} : command), ...toolArguments(options),
   }),
+  sh: (command = {}, options = {}) => borg.exec(command, options),
   list: (path = ".", limit = 200) => hostCall("list_files", {path, limit}),
+  ls: (path = ".", limit = 200) => hostCall("list_files", {path, limit}),
   read: (path, options = {}) => hostCall("read_file", {path, ...options}),
   search: (pattern, options = {}) => hostCall("search_files", {pattern, ...options}),
   history: (text, options = {}) => hostCall("history", {
@@ -1825,8 +1865,9 @@ const borg = {
   runtime_status: () => hostCall("runtime_status", {}),
   checkpoint: (key, state) => hostCall("runtime_checkpoint", {key, state}),
   restore: (key) => hostCall("runtime_restore", key === undefined ? {} : {key}),
-  write: (path, content, options = {}) => hostCall("write_file", {path, content, ...options}),
+  write: (path, content, options = {}) => hostCall("write_file", {overwrite: true, ...options, path, content}),
   edit: (path, oldText, newText, options = {}) => hostCall("edit_file", {path, old_text: oldText, new_text: newText, ...options}),
+  image: (...paths) => hostCall("inspect_image", {paths: paths.flat().map(String)}),
   tool: (name, arguments_ = {}) => hostCall("borg_tool", {name, arguments: toolArguments(arguments_)}),
   tools: (query = undefined, limit = 10) => hostCall("capabilities", query === undefined ? {} : {query, limit}),
   mcp_tools: () => hostCall("mcp_tools", {}),

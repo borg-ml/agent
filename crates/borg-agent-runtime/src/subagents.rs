@@ -1373,8 +1373,11 @@ impl AgentToolDispatcher {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        // Names this command as the parent of any Borg call it makes.
-        environment.insert("BORG_TOOL_CALL_ID".to_string(), Uuid::new_v4().to_string());
+        // Names this command as the parent of any Borg call it makes, linking
+        // back to the outer model tool call when invoked through `call_action`.
+        let parent_id =
+            crate::watch::action_tool_call_id().unwrap_or_else(|| Uuid::new_v4().to_string());
+        environment.insert("BORG_TOOL_CALL_ID".to_string(), parent_id);
         environment
     }
 
@@ -1514,6 +1517,11 @@ impl AgentToolDispatcher {
         workflow_approved: bool,
         cancellation: Option<CancellationToken>,
     ) -> Result<Value> {
+        if unbounded_wait(name, &arguments)
+            && let Some(watches) = &self.watches
+        {
+            watches.disable_auto_background(&parent);
+        }
         let events = self
             .turn_events
             .read()
@@ -2507,13 +2515,36 @@ impl AgentToolDispatcher {
         if let Some(arguments) = arguments.as_object_mut() {
             arguments.remove("action");
         }
+        let mut overwrite_diff_context: Option<(String, String, String)> = None;
         let operation = match name {
             "write_file" => {
                 let args: RuntimeWriteFileArgs = serde_json::from_value(arguments)?;
+                let overwrite = args.overwrite.unwrap_or(false);
+                if overwrite {
+                    // Best-effort read of the prior text so overwrite results
+                    // can carry a compact unified diff for the UI.
+                    if let Ok(prior) = self
+                        .workspace_filesystem(
+                            execution_provider,
+                            WorkspaceFilesystemOperation::ReadText {
+                                path: PathBuf::from(&args.path),
+                                max_bytes: 256 * 1024,
+                            },
+                        )
+                        .await
+                        && let Some(previous) = prior.get("text").and_then(Value::as_str)
+                    {
+                        overwrite_diff_context = Some((
+                            args.path.clone(),
+                            previous.to_string(),
+                            args.content.clone(),
+                        ));
+                    }
+                }
                 WorkspaceFilesystemOperation::WriteText {
                     path: PathBuf::from(args.path),
                     text: args.content,
-                    overwrite: args.overwrite.unwrap_or(false),
+                    overwrite,
                     create_parent_dirs: args.create_parent_dirs.unwrap_or(true),
                 }
             }
@@ -2561,8 +2592,24 @@ impl AgentToolDispatcher {
             }
             _ => bail!("unknown workspace mutation tool {name}"),
         };
-        self.workspace_filesystem(execution_provider, operation)
-            .await
+        let mut result = self
+            .workspace_filesystem(execution_provider, operation)
+            .await?;
+        if let Some((path, previous, updated)) = overwrite_diff_context
+            && previous != updated
+            && let Some(diff) = build_compact_unified_diff(&path, &previous, &updated, 16 * 1024)
+            && let Some(object) = result.as_object_mut()
+        {
+            object.insert(
+                "changes".to_string(),
+                json!([{
+                    "path": path,
+                    "kind": { "type": "update" },
+                    "diff": diff,
+                }]),
+            );
+        }
+        Ok(result)
     }
 
     pub(crate) async fn call_without_extension_hooks(
@@ -2718,11 +2765,14 @@ impl AgentToolDispatcher {
                 }
                 return Ok(result);
             }
-            self.call_with_workflow_control_direct(
-                name,
-                arguments,
-                workflow_approved,
-                workflow_cancel,
+            crate::watch::with_action_tool_call_id(
+                tool_call_id,
+                self.call_with_workflow_control_direct(
+                    name,
+                    arguments,
+                    workflow_approved,
+                    workflow_cancel,
+                ),
             )
             .await
         })
@@ -4016,14 +4066,17 @@ impl AgentToolDispatcher {
         // locals do not propagate into that new task.
         runtime_worker.ensure_not_reentrant()?;
         let cancellation = cancellation.unwrap_or_default().child_token();
+        let parent_tool_call_id =
+            crate::watch::action_tool_call_id().unwrap_or_else(|| Uuid::new_v4().to_string());
         let host = Arc::new(DispatcherRuntimeHost {
-            parent_tool_call_id: Uuid::new_v4().to_string(),
+            parent_tool_call_id,
             session_id: self.actor_session_id,
             root: self.runtime_root.clone(),
             allow_effects: self.runtime_permission == crate::PermissionMode::FullAccess
                 || workflow_approved,
             dispatcher: self.clone(),
             host_calls: Arc::new(AtomicUsize::new(0)),
+            staged_attachments: Arc::new(std::sync::Mutex::new(Vec::new())),
             session_store: self.session_store(),
             runtime_worker_id: runtime_worker.worker_id(),
             process_cancellation: cancellation.clone(),
@@ -4034,7 +4087,7 @@ impl AgentToolDispatcher {
             (requested, None) => requested,
         };
         let execution = crate::persistent_runtime::inherit_runtime_host_call_chain(async move {
-            Ok(serde_json::to_value(
+            let mut value = serde_json::to_value(
                 runtime_worker
                     .execute_as(runtime, &args.code, timeout_ms, host.clone(), Some(cancellation))
                     .await
@@ -4046,7 +4099,25 @@ impl AgentToolDispatcher {
                         host.host_calls.load(Ordering::Relaxed),
                         host.parent_tool_call_id,
                     ))?,
-            )?)
+            )?;
+            let staged = std::mem::take(
+                &mut *host
+                    .staged_attachments
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+            if !staged.is_empty()
+                && let Some(object) = value.as_object_mut()
+            {
+                let key = crate::native_harness::TOOL_RESULT_ATTACHMENTS_KEY;
+                match object.get_mut(key).and_then(Value::as_array_mut) {
+                    Some(existing) => existing.extend(staged),
+                    None => {
+                        object.insert(key.to_string(), Value::Array(staged));
+                    }
+                }
+            }
+            Ok(value)
         });
         execution.await
     }
@@ -4061,6 +4132,7 @@ struct DispatcherRuntimeHost {
     allow_effects: bool,
     dispatcher: AgentToolDispatcher,
     host_calls: Arc<AtomicUsize>,
+    staged_attachments: Arc<std::sync::Mutex<Vec<Value>>>,
     session_store: Option<std::sync::Arc<dyn crate::SessionStore>>,
     runtime_worker_id: Uuid,
     process_cancellation: CancellationToken,
@@ -4114,13 +4186,93 @@ impl RuntimeHost for DispatcherRuntimeHost {
                 if args.name != "mcp__borg__search_documents" {
                     self.ensure_effects()?;
                 }
-                self.dispatcher
-                    .runtime_mcp_call_with_control(
-                        &args.name,
-                        args.arguments,
-                        Some(self.process_cancellation.clone()),
-                    )
-                    .await
+                self.call_catalog_tool(&args.name, args.arguments).await
+            }
+            "inspect_image" => {
+                #[derive(Deserialize)]
+                struct InspectImageArgs {
+                    paths: Vec<String>,
+                }
+                const MAX_MODEL_IMAGE_BYTES: usize = 6 * 1024 * 1024 / 4 * 3;
+                const MAX_SOURCE_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+                let args: InspectImageArgs = serde_json::from_value(arguments)?;
+                ensure!(
+                    !args.paths.is_empty(),
+                    "borg.image requires at least one image path"
+                );
+                let base = self
+                    .dispatcher
+                    .shell_directory
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+                    .unwrap_or_else(|| self.root.clone());
+                let mut summaries = Vec::with_capacity(args.paths.len());
+                let mut attachments = Vec::with_capacity(args.paths.len());
+                for raw in args.paths {
+                    let candidate = Path::new(&raw);
+                    let source = if candidate.is_absolute() {
+                        candidate.to_path_buf()
+                    } else {
+                        base.join(candidate)
+                    };
+                    let meta = tokio::fs::metadata(&source)
+                        .await
+                        .with_context(|| format!("image not found: {}", source.display()))?;
+                    ensure!(
+                        meta.is_file(),
+                        "image must be a regular file: {}",
+                        source.display()
+                    );
+                    ensure!(
+                        meta.len() <= MAX_SOURCE_IMAGE_BYTES,
+                        "image exceeds 50 MiB: {}",
+                        source.display()
+                    );
+                    let mut bytes = tokio::fs::read(&source)
+                        .await
+                        .with_context(|| format!("read image {}", source.display()))?;
+                    let sniff = |data: &[u8]| match image_extension(data) {
+                        Some("png") => Some("image/png"),
+                        Some("jpg") => Some("image/jpeg"),
+                        _ => None,
+                    };
+                    ensure!(
+                        sniff(&bytes).is_some(),
+                        "expected PNG or JPEG content: {}",
+                        source.display()
+                    );
+                    if bytes.len() > MAX_MODEL_IMAGE_BYTES {
+                        let original = bytes;
+                        bytes = tokio::task::spawn_blocking(move || {
+                            fit_image(&original, MAX_MODEL_IMAGE_BYTES)
+                        })
+                        .await
+                        .context("image fitting worker panicked")??;
+                    }
+                    let media_type = sniff(&bytes).context("fitted image must be PNG or JPEG")?;
+                    let byte_len = bytes.len();
+                    let encoded =
+                        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
+                    attachments.push(json!({
+                        "media_type": media_type,
+                        "data_base64": encoded,
+                    }));
+                    summaries.push(json!({
+                        "path": source.display().to_string(),
+                        "media_type": media_type,
+                        "bytes": byte_len,
+                    }));
+                }
+                self.staged_attachments
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .extend(attachments);
+                Ok(json!({
+                    "attached_images": summaries.len(),
+                    "images": summaries,
+                    "visibility": "model_only (not shown to the human; call borg.show_image to display in the transcript)",
+                }))
             }
             "history" => {
                 let query: crate::SessionHistoryQuery = serde_json::from_value(arguments)?;
@@ -14204,12 +14356,112 @@ fn lift_runtime_value_attachments(mut result: Value) -> Value {
         .get_mut("value")
         .and_then(Value::as_object_mut)
         .and_then(|value| value.remove(key));
-    if let Some(attachments) = lifted
+    if let Some(Value::Array(lifted)) = lifted
         && let Some(object) = result.as_object_mut()
     {
-        object.insert(key.to_string(), attachments);
+        match object.get_mut(key).and_then(Value::as_array_mut) {
+            Some(existing) => existing.extend(lifted),
+            None => {
+                object.insert(key.to_string(), Value::Array(lifted));
+            }
+        }
     }
     result
+}
+
+/// Build a compact single-hunk unified diff for file overwrites by trimming
+/// matching leading and trailing lines while preserving up to 3 context lines.
+fn build_compact_unified_diff(
+    path: &str,
+    previous: &str,
+    updated: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    let old_lines: Vec<&str> = previous.lines().collect();
+    let new_lines: Vec<&str> = updated.lines().collect();
+    let mut prefix = 0;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old_lines.len() - prefix
+        && suffix < new_lines.len() - prefix
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let old_mid_end = old_lines.len() - suffix;
+    let new_mid_end = new_lines.len() - suffix;
+    if prefix == old_mid_end && prefix == new_mid_end {
+        return None;
+    }
+    let ctx_before = prefix.saturating_sub(3);
+    let old_end = (old_mid_end + 3).min(old_lines.len());
+    let new_end = (new_mid_end + 3).min(new_lines.len());
+    let old_start_line = if old_end > ctx_before {
+        ctx_before + 1
+    } else {
+        ctx_before
+    };
+    let new_start_line = if new_end > ctx_before {
+        ctx_before + 1
+    } else {
+        ctx_before
+    };
+    let mut out = format!(
+        "--- {path}\n+++ {path}\n@@ -{},{} +{},{} @@",
+        old_start_line,
+        old_end - ctx_before,
+        new_start_line,
+        new_end - ctx_before,
+    );
+    let mut push_line = |prefix_char: char, line: &str| -> bool {
+        if out.len() + line.len() + 3 > max_bytes {
+            return false;
+        }
+        out.push('\n');
+        out.push(prefix_char);
+        out.push_str(line);
+        true
+    };
+    let mut truncated = false;
+    for line in &old_lines[ctx_before..prefix] {
+        if !push_line(' ', line) {
+            truncated = true;
+            break;
+        }
+    }
+    if !truncated {
+        for line in &old_lines[prefix..old_mid_end] {
+            if !push_line('-', line) {
+                truncated = true;
+                break;
+            }
+        }
+    }
+    if !truncated {
+        for line in &new_lines[prefix..new_mid_end] {
+            if !push_line('+', line) {
+                truncated = true;
+                break;
+            }
+        }
+    }
+    if !truncated {
+        for line in &old_lines[old_mid_end..old_end] {
+            if !push_line(' ', line) {
+                truncated = true;
+                break;
+            }
+        }
+    }
+    if truncated {
+        out.push_str("\n… (diff truncated)");
+    }
+    Some(out)
 }
 
 #[cfg(test)]
