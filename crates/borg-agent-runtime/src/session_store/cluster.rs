@@ -190,7 +190,9 @@ impl ManagedCluster {
                 self.start(&pg_ctl).await?;
             }
             match self.ensure_database().await {
-                Err(error) if is_wedged(&error) && self.stays_wedged().await => {
+                Err(error)
+                    if (is_wedged(&error) || self.is_stopping()) && self.stays_wedged().await =>
+                {
                     self.restart_wedged(&pg_ctl).await?;
                     self.ensure_database().await?;
                 }
@@ -607,6 +609,19 @@ impl ManagedCluster {
             .is_ok_and(|status| status.success())
     }
 
+    /// Whether the live postmaster has recorded that it is shutting down.
+    ///
+    /// A shutdown that never finishes is a wedge too. earlyoom SIGTERMs a
+    /// postmaster in crash recovery, which PostgreSQL reads as a smart
+    /// shutdown; the recovery process exits and the postmaster then sits in
+    /// `stopping` indefinitely, ignoring even a fast shutdown. The pid file's
+    /// status line is read rather than the server's reply, so this holds in
+    /// any server locale.
+    fn is_stopping(&self) -> bool {
+        std::fs::read_to_string(self.data_dir.join("postmaster.pid"))
+            .is_ok_and(|raw| raw.lines().nth(7).map(str::trim) == Some("stopping"))
+    }
+
     /// Whether the postmaster still fails every connection as wedged after
     /// [`WEDGE_GRACE`]. Any other answer means it moved on by itself.
     async fn stays_wedged(&self) -> bool {
@@ -617,7 +632,7 @@ impl ManagedCluster {
         while tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(500)).await;
             match PgConnection::connect(&maintenance).await {
-                Err(error) if is_wedged_reply(&error) => {}
+                Err(error) if is_wedged_reply(&error) || self.is_stopping() => {}
                 Ok(connection) => {
                     connection.close().await.ok();
                     return false;
