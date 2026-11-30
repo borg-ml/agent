@@ -419,6 +419,9 @@ pub(crate) struct CompactionConfig {
     /// for example `claude/claude-opus-5-5` or
     /// `open_router/anthropic/claude-opus-5`.
     pub(crate) budgets: BTreeMap<String, CompactionBudgetOverride>,
+    /// Compact as soon as an answer crosses the threshold. Off by default:
+    /// the threshold is checked when the next turn starts, as Claude Code does.
+    pub(crate) after_answer: bool,
     /// Compact an idle session shortly before a one-hour prompt cache expires,
     /// so the next turn does not re-read the whole context uncached.
     pub(crate) idle_before_cache_expiry: bool,
@@ -430,6 +433,7 @@ impl Default for CompactionConfig {
     fn default() -> Self {
         Self {
             budgets: BTreeMap::new(),
+            after_answer: false,
             idle_before_cache_expiry: true,
             idle_min_context_tokens: 200_000,
         }
@@ -1073,6 +1077,7 @@ impl AgentConfig {
             approval_reviewer_effort: self.approvals.reviewer_effort.clone(),
             configured_model_gateways: self.configured_model_gateways(),
             compaction: self.compaction_budget_policy()?,
+            compact_after_answer: self.compaction.after_answer,
             warming: self.warming.mode,
             idle_compaction_min_context_tokens: self
                 .compaction
@@ -1095,6 +1100,7 @@ impl AgentConfig {
     pub(crate) fn native_context_settings(&self) -> Result<borg_remote::LocalAgentSettings> {
         Ok(borg_remote::LocalAgentSettings {
             compaction: self.compaction_budget_policy()?,
+            compact_after_answer: self.compaction.after_answer,
             warming: self.warming.mode,
             idle_compaction_min_context_tokens: self
                 .compaction

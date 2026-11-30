@@ -5,6 +5,10 @@ Git comparison.
 
 ## Unreleased (since 0.23.4)
 
+- Context compaction now waits for your next message, as Claude Code does,
+  instead of summarizing as soon as an answer crosses the threshold, so a
+  session you leave is not compacted. Set `[compaction] after_answer = true`
+  to keep compacting right after the answer.
 - `wait_agent` no longer ends instantly in a loop when team reports arrive: a
   wait that ends because a message is waiting now hands the model that message
   in the same step. Before, the model often saw "input waiting" with no input,

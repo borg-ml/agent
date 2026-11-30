@@ -592,6 +592,9 @@ pub struct LocalAgentSettings {
     /// resolves every model to the percentage defaults, which is the behavior
     /// Borg had before the setting existed.
     pub compaction: borg_core::compaction::CompactionBudgetPolicy,
+    /// `[compaction] after_answer`: compact right after an answer that crosses
+    /// the threshold rather than when the next turn starts.
+    pub compact_after_answer: bool,
     /// `[warming] mode`. `BORG_CACHE_WARMING` still overrides it per process.
     pub warming: borg_core::warming::CacheWarmingMode,
     /// `[compaction] idle_min_context_tokens`: compact an idle session before

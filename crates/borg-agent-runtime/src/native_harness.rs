@@ -269,6 +269,9 @@ pub(crate) struct NativeHarness {
     /// Per-model compaction budgets from `[compaction]`. An empty policy
     /// resolves every model to the percentage defaults.
     compaction: CompactionBudgetPolicy,
+    /// `[compaction] after_answer`: compact as soon as an answer crosses the
+    /// threshold instead of when the next turn starts.
+    compact_after_answer: bool,
     /// Aliases of routes configured in `[providers]`. A configured route is
     /// already spelled `provider/model`, so its budget is keyed by that alias
     /// rather than by the generic provider kind prefixed again.
@@ -307,6 +310,7 @@ impl Default for NativeHarness {
             reviewer_model: None,
             reviewer_effort: None,
             compaction: CompactionBudgetPolicy::default(),
+            compact_after_answer: false,
             configured_model_aliases: std::collections::BTreeSet::new(),
             configured_routes: Default::default(),
             warming: CacheWarmingMode::default(),
@@ -462,6 +466,7 @@ impl NativeHarness {
             execution_provider_explicit: false,
             workflow_process_manager: crate::native_process::ProcessManager::default(),
             compaction: settings.compaction.clone(),
+            compact_after_answer: settings.compact_after_answer,
             configured_model_aliases: settings.configured_model_gateways.keys().cloned().collect(),
             configured_routes: Arc::new(std::sync::RwLock::new(
                 settings
@@ -1590,7 +1595,10 @@ impl NativeHarness {
                 }
                 let budget =
                     native_context_budget(&result.usage, &messages, 0);
-                if budget.context_source == "provider"
+                // By default the next turn's start check compacts instead, so a
+                // session that is never continued is never summarized.
+                if self.compact_after_answer
+                    && budget.context_source == "provider"
                     && budget.window_source == "provider"
                     && budget
                         .context_tokens
@@ -11152,10 +11160,39 @@ mod tests {
         system_prompt_override: Option<String>,
         message_id: Option<Uuid>,
     ) -> (Vec<SessionEventKind>, bool) {
-        let harness = NativeHarness {
-            model_client,
-            ..NativeHarness::default()
-        };
+        run_harness_turn_events(
+            NativeHarness {
+                model_client,
+                ..NativeHarness::default()
+            },
+            provider,
+            cwd,
+            session_id,
+            conversation,
+            prompt_context_base,
+            prompt,
+            volatile,
+            system_prompt_appendix,
+            system_prompt_override,
+            message_id,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_harness_turn_events(
+        harness: NativeHarness,
+        provider: crate::CodingProvider,
+        cwd: PathBuf,
+        session_id: Uuid,
+        conversation: Vec<ModelMessage>,
+        prompt_context_base: HashMap<ContextSlot, String>,
+        prompt: &str,
+        volatile: &str,
+        system_prompt_appendix: &str,
+        system_prompt_override: Option<String>,
+        message_id: Option<Uuid>,
+    ) -> (Vec<SessionEventKind>, bool) {
         let turn = AgentTurn {
             session_id,
             prompt_cache_session_id: None,
@@ -12036,6 +12073,30 @@ mod tests {
             }
         }
 
+        // By default the answer is left alone; the next turn's start check
+        // compacts instead, so an abandoned session is never summarized.
+        let client = Arc::new(FinalClient {
+            reject_compaction: false,
+            requests: Mutex::new(Vec::new()),
+        });
+        let root = tempfile::tempdir().unwrap();
+        let (events, completed) = run_turn_events(
+            client.clone(),
+            crate::CodingProvider::OpenRouter,
+            root.path().to_path_buf(),
+            Uuid::new_v4(),
+            Vec::new(),
+            HashMap::new(),
+            "important question",
+            "",
+            "",
+        )
+        .await;
+        assert!(completed);
+        assert_eq!(client.requests.lock().unwrap().len(), 1);
+        assert!(!events.iter().any(|event| matches!(event,
+            SessionEventKind::ProviderEvent { kind, .. } if kind == "context_compaction")));
+
         for reject_compaction in [false, true] {
             let client = Arc::new(FinalClient {
                 reject_compaction,
@@ -12043,8 +12104,12 @@ mod tests {
             });
             let session_id = Uuid::new_v4();
             let root = tempfile::tempdir().unwrap();
-            let (events, completed) = run_turn_events(
-                client.clone(),
+            let (events, completed) = run_harness_turn_events(
+                NativeHarness {
+                    model_client: client.clone(),
+                    compact_after_answer: true,
+                    ..NativeHarness::default()
+                },
                 crate::CodingProvider::OpenRouter,
                 root.path().to_path_buf(),
                 session_id,
@@ -12053,6 +12118,8 @@ mod tests {
                 "important question",
                 "",
                 "",
+                None,
+                None,
             )
             .await;
             assert!(
