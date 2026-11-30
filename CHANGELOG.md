@@ -5,6 +5,11 @@ Git comparison.
 
 ## Unreleased (since 0.23.4)
 
+- `wait_agent` no longer ends instantly in a loop when team reports arrive: a
+  wait that ends because a message is waiting now hands the model that message
+  in the same step. Before, the model often saw "input waiting" with no input,
+  waited again, and got the message one round later, costing a model request
+  per report.
 - A command such as `pkill -f my-server` no longer kills the agent's own shell:
   a `bash`/`sh` command's text is passed to the shell outside its argv, so
   `pkill -f`/`pgrep -f` cannot match the shell running it.

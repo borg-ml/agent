@@ -67,6 +67,11 @@ const MAX_CONTEXT_LENGTH_RECOVERIES: usize = 2;
 /// session teardown reaps anything that lingers, so this only bounds how long
 /// Escape can feel unresponsive.
 const INTERRUPT_TOOL_CANCEL_DRAIN: Duration = Duration::from_millis(300);
+/// How long the boundary after a `wait_agent` that ended on waiting input holds
+/// the next request for that input. The session hands a steer it had to retain
+/// (a full control queue) to the provider at this very boundary, so it arrives
+/// just after the wait's result rather than with it.
+const INPUT_WAKE_STEER_GRACE: Duration = Duration::from_millis(1_500);
 
 /// How often a held teammate wake asks the running action to background. An
 /// action that finishes sooner than this simply returns its result.
@@ -1097,6 +1102,8 @@ impl NativeHarness {
         // before preempting again, or they can continually discard its thinking.
         let mut allow_preemption = true;
         let mut queued_steer: Vec<CapturedSteer> = Vec::new();
+        // A `wait_agent` in the current tool batch ended on waiting input.
+        let mut input_woke_wait = false;
         // A person who wrote to this turn is owed a visible reply. A turn that
         // parks on watchers ends without asking the model again, so a model
         // that meant to answer after its tool round never could, and its
@@ -1892,6 +1899,7 @@ impl NativeHarness {
                         }
                     };
                     pending_steer.extend(steer);
+                    input_woke_wait |= ended_on_waiting_input(&tool_call.function.name, &output);
                     trailing_context_tokens = trailing_context_tokens.saturating_add(
                         record_native_tool_result(
                             &events,
@@ -1913,6 +1921,16 @@ impl NativeHarness {
             // lead the folded message. Admission is taken here, and only the
             // steers that survived recall are folded.
             queued_steer.append(&mut pending_steer);
+            // A wait that ended because input was waiting told the model the
+            // input comes right after its result. When that steer has not reached
+            // this boundary yet, collect it here: a request without it reads as
+            // "no message", and the model waited again only to be handed the
+            // input one round later, on every team report.
+            if std::mem::take(&mut input_woke_wait)
+                && !queued_steer.iter().any(|steer| !steer.admission.is_recalled())
+            {
+                queued_steer.extend(collect_late_steers(&mut controls, INPUT_WAKE_STEER_GRACE).await?);
+            }
             let mut folded_steer = false;
             if let Some((steer, acks)) = admit_steers(&mut queued_steer) {
                 folded_steer = true;
@@ -5305,6 +5323,37 @@ async fn await_model_admission(
             }
         }
     }
+}
+
+/// Whether a tool call ended because human or team input was waiting.
+fn ended_on_waiting_input(tool: &str, output: &str) -> bool {
+    tool.ends_with("wait_agent")
+        && serde_json::from_str::<Value>(output)
+            .is_ok_and(|value| value.get("reason").and_then(Value::as_str) == Some("input_pending"))
+}
+
+/// The steers that reach the turn within `grace`: the first to arrive, and any
+/// queued with it. An interrupt still ends the turn.
+async fn collect_late_steers(
+    controls: &mut Option<mpsc::Receiver<AgentTurnControl>>,
+    grace: Duration,
+) -> Result<Vec<CapturedSteer>> {
+    let mut steers = Vec::new();
+    let deadline = tokio::time::Instant::now() + grace;
+    while steers.is_empty() {
+        let Ok(Some(control)) = tokio::time::timeout_at(deadline, next_control(controls)).await
+        else {
+            break;
+        };
+        steers.extend(accept_tool_boundary_control(control)?);
+    }
+    while let Some(control) = controls
+        .as_mut()
+        .and_then(|controls| controls.try_recv().ok())
+    {
+        steers.extend(accept_tool_boundary_control(control)?);
+    }
+    Ok(steers)
 }
 
 async fn next_control(
@@ -13993,6 +14042,71 @@ mod tests {
             );
             assert_eq!(captured.len(), 1, "the steer folds in right after the wait");
         }
+    }
+
+    /// A wait that ended on waiting input promised the model that input next.
+    /// The steer can reach the turn just after the wait's result (the session
+    /// retries one it had to retain at this boundary): it must still be folded
+    /// into this request, or the model sees "no message", waits again, and gets
+    /// the input one round late. That loop cost a round trip per team report.
+    #[tokio::test]
+    async fn a_steer_arriving_just_after_its_wait_is_collected() {
+        let (tx, rx) = mpsc::channel(4);
+        let mut controls = Some(rx);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let (ack, _acked) = tokio::sync::oneshot::channel();
+            let _ = tx
+                .send(AgentTurnControl::Steer {
+                    message_id: Uuid::new_v4(),
+                    text: "Team message: done".into(),
+                    attachments: Vec::new(),
+                    admission: borg_provider::provider::SteerAdmission::pending(),
+                    preempt: false,
+                    wake: false,
+                    human: false,
+                    ack,
+                })
+                .await;
+            // Held open so the receiver does not see the queue close.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let steers = collect_late_steers(&mut controls, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(
+            steers.len(),
+            1,
+            "the late steer is collected at this boundary"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn collecting_a_late_steer_gives_up_after_its_grace() {
+        let (_tx, rx) = mpsc::channel::<AgentTurnControl>(1);
+        let mut controls = Some(rx);
+        let started = tokio::time::Instant::now();
+        let steers = collect_late_steers(&mut controls, Duration::from_millis(1_500))
+            .await
+            .unwrap();
+        assert!(steers.is_empty());
+        assert!(started.elapsed() >= Duration::from_millis(1_500));
+        assert!(ended_on_waiting_input(
+            "wait_agent",
+            r#"{"reason":"input_pending","waited_ms":2}"#
+        ));
+        assert!(ended_on_waiting_input(
+            "mcp__borg_agent__wait_agent",
+            r#"{"reason":"input_pending"}"#
+        ));
+        assert!(!ended_on_waiting_input(
+            "wait_agent",
+            r#"{"reason":"child_settled"}"#
+        ));
+        assert!(!ended_on_waiting_input(
+            "exec",
+            r#"{"reason":"input_pending"}"#
+        ));
     }
 
     type SteerAckReceiver = tokio::sync::oneshot::Receiver<std::result::Result<(), String>>;
