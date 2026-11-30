@@ -89,12 +89,48 @@ fn card_header(accent: Color, title: &str, meta: String) -> Line<'static> {
     ])
 }
 
-/// A block's wrapped text, indented under its header.
+/// A block's wrapped text, indented under its header. A wrapped row
+/// continues under its own text rather than at the card's edge.
 fn card_text_lines(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
-    wrap_display(text, width.saturating_sub(4))
-        .into_iter()
+    let width = width.saturating_sub(4);
+    let mut rows = Vec::new();
+    for line in text.split('\n') {
+        let first = wrap_display(line, width).swap_remove(0);
+        let rest = line[first.len()..].trim_start();
+        rows.push(first);
+        if rest.is_empty() {
+            continue;
+        }
+        let hang = card_hanging_indent(line)
+            .filter(|hang| hang * 2 <= width)
+            .unwrap_or(0);
+        rows.extend(
+            wrap_display(rest, width - hang)
+                .into_iter()
+                .map(|row| format!("{:hang$}{row}", "")),
+        );
+    }
+    rows.into_iter()
         .map(|line| Line::from(vec![Span::raw("  "), Span::styled(line, style)]))
         .collect()
+}
+
+/// Where an indented card row's text starts: after a `• ` bullet, or after
+/// the column gap of a `Label    value` row. Unindented prose never hangs.
+fn card_hanging_indent(line: &str) -> Option<usize> {
+    let body = line.trim_start();
+    let indent = line.len() - body.len();
+    if indent == 0 {
+        return None;
+    }
+    if body.starts_with("• ") {
+        return Some(indent + 2);
+    }
+    let Some(gap) = body.find("  ") else {
+        return Some(indent);
+    };
+    let value = body[gap..].trim_start();
+    Some(indent + UnicodeWidthStr::width(&body[..gap]) + body[gap..].len() - value.len())
 }
 
 /// How an operation's body view is drawn.

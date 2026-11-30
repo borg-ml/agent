@@ -674,9 +674,22 @@ fn streaming_tool_updates_coalesce_instead_of_forcing_a_full_frame() {
 
 #[test]
 fn status_is_an_alias_for_usage() {
-    assert!(is_usage_command("/usage"));
-    assert!(is_usage_command("/status"));
-    assert!(!is_usage_command("/status extra"));
+    assert_eq!(parse_usage_command("/usage"), Some(Ok(None)));
+    assert_eq!(parse_usage_command("/status"), Some(Ok(None)));
+    assert_eq!(
+        parse_usage_command("/usage gemini"),
+        Some(Ok(Some(CodingProvider::Gemini)))
+    );
+    assert_eq!(
+        parse_usage_command("/status Claude"),
+        Some(Ok(Some(CodingProvider::Claude)))
+    );
+    assert_eq!(
+        parse_usage_command("/usage gpt"),
+        Some(Ok(Some(CodingProvider::Codex)))
+    );
+    assert!(matches!(parse_usage_command("/status extra"), Some(Err(_))));
+    assert_eq!(parse_usage_command("/usages"), None);
     assert_eq!(
         parse_usage_reset_command("/usage reset"),
         Some(UsageResetCommand::Prepare {

@@ -5,6 +5,14 @@ Git comparison.
 
 ## Unreleased (since 0.23.4)
 
+- `/usage` follows the focused subagent: a child on Gemini shows Gemini
+  account limits and its own token usage instead of the director's. Name a
+  provider to check another one, e.g. `/usage gemini` or `/usage claude`.
+- Usage limits read "resets in 6d 3h (Sun 15:00)" instead of a bare
+  timestamp. Banked resets state the shared cleared windows and expiry once,
+  and long info-card rows wrap under their own text instead of at the card
+  edge.
+
 ## 0.23.4 (2026-11-30)
 
 - Keep repeated tool-call groups of 5 or more collapsed by default when a new

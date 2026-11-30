@@ -689,7 +689,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     ("/lsp", "view language server support"),
     ("/extensions", "view the live Blu extension runtime"),
-    ("/usage", "view account limits and session usage"),
+    (
+        "/usage",
+        "view account limits and session usage; add a provider, e.g. /usage gemini",
+    ),
     ("/usage reset", "inspect or redeem a banked quota reset"),
     ("/status", "alias for /usage"),
     ("/clear", "clear conversation context"),

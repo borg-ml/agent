@@ -402,7 +402,7 @@ pub fn parse_claude_usage_resets(
             } else if in_cooldown {
                 (false, Some("cooldown active".to_string()))
             } else if !is_next {
-                (false, Some("queued behind next grant".to_string()))
+                (false, Some("queued".to_string()))
             } else if !server_usable {
                 (
                     false,
@@ -807,10 +807,7 @@ mod tests {
         // Second grant is queued behind next_grant_id.
         assert_eq!(summary.resets[2].id, "grant-2");
         assert!(!summary.resets[2].usable_now);
-        assert_eq!(
-            summary.resets[2].reason.as_deref(),
-            Some("queued behind next grant")
-        );
+        assert_eq!(summary.resets[2].reason.as_deref(), Some("queued"));
     }
 
     #[test]

@@ -5496,12 +5496,22 @@ async fn run_local_agent_session(
                             }
                             continue;
                         }
-                        if is_usage_command(line) {
-                            let summary = usage_summary(provider, &session_usage, None).await;
-                            println!(
-                                "\n  Usage\n{}\n",
-                                indent_usage_summary(&summary)
-                            );
+                        if let Some(target) = parse_usage_command(line) {
+                            match target {
+                                Ok(target) => {
+                                    let summary = usage_summary(
+                                        target.unwrap_or(provider),
+                                        &session_usage,
+                                        None,
+                                    )
+                                    .await;
+                                    println!(
+                                        "\n  Usage\n{}\n",
+                                        indent_usage_summary(&summary)
+                                    );
+                                }
+                                Err(error) => eprintln!("\n  {error}\n"),
+                            }
                             continue;
                         }
                         if line == "/lsp" {
@@ -7939,19 +7949,37 @@ async fn run_local_agent_session(
                                             }
                                         }
                                     }
-                                } else if is_usage_command(line) && attachments.is_empty() {
-                                    if usage_summary_task.is_some() {
+                                } else if let Some(target) = parse_usage_command(line)
+                                    && attachments.is_empty()
+                                {
+                                    if let Err(error) = target {
+                                        terminal.as_mut().expect("terminal").set_notice(error);
+                                    } else if usage_summary_task.is_some() {
                                         terminal
                                             .as_mut()
                                             .expect("terminal")
                                             .set_notice("Usage is still loading".to_string());
                                     } else {
-                                        let usage = session_usage.clone();
-                                        let journaled = terminal
-                                            .as_ref()
-                                            .and_then(|terminal| terminal.provider_usage(provider));
+                                        // A focused subagent is the session in view: its
+                                        // provider and its tokens, not the director's.
+                                        let view = terminal.as_ref().expect("terminal");
+                                        let focused = view.focused_child().and_then(|child| {
+                                            view.team_roster_snapshots()
+                                                .into_iter()
+                                                .find(|agent| agent.session_id == child)
+                                        });
+                                        let usage = focused.as_ref().map_or_else(
+                                            || session_usage.clone(),
+                                            |agent| SessionUsage::from_subagent(&agent.usage),
+                                        );
+                                        let usage_provider = target
+                                            .ok()
+                                            .flatten()
+                                            .or_else(|| view.session_provider())
+                                            .unwrap_or(provider);
+                                        let journaled = view.provider_usage(usage_provider);
                                         usage_summary_task = Some(tokio::spawn(async move {
-                                            usage_summary(provider, &usage, journaled).await
+                                            usage_summary(usage_provider, &usage, journaled).await
                                         }));
                                         terminal
                                             .as_mut()
@@ -9849,9 +9877,9 @@ fn account_window_text(usage: &borg_remote::ProviderUsage) -> String {
             let left = 100_u8.saturating_sub(window.used_percent.min(100));
             match window.resets_at {
                 Some(reset) => format!(
-                    "{} {left}% left (resets {})",
+                    "{} {left}% left, resets {}",
                     window.label,
-                    reset.with_timezone(&Local).format("%H:%M on %d %b")
+                    reset_text(reset, Utc::now())
                 ),
                 None => format!("{} {left}% left", window.label),
             }
@@ -12082,6 +12110,19 @@ struct SessionUsage {
 }
 
 impl SessionUsage {
+    /// A subagent's totals; its snapshot does not count calls.
+    fn from_subagent(usage: &borg_remote::SubagentUsage) -> Self {
+        Self {
+            calls: 0,
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cached_input_tokens: usage.cached_input_tokens,
+            cache_creation_input_tokens: usage.cache_creation_input_tokens,
+            total_tokens: usage.total_tokens,
+            cost_usd: usage.cost_microusd.map(|cost| cost as f64 / 1_000_000.0),
+        }
+    }
+
     fn from_projection(projected: &borg_remote::SessionUsage) -> Self {
         Self {
             calls: projected.calls,
@@ -12248,7 +12289,7 @@ fn format_usage_summary(
                     lines.push(format!(
                         "  {:<16} last known as of {} · Claude could not refresh; retry shortly",
                         "Stale",
-                        at.with_timezone(&Local).format("%H:%M on %d %b")
+                        local_when(at, Utc::now())
                     ));
                 }
             }
@@ -12335,15 +12376,17 @@ fn format_usage_summary(
     }
 
     lines.extend([String::new(), "Session".to_string()]);
-    if session.calls == 0 {
+    if session.calls == 0 && session.total_tokens == 0 {
         lines.push(
             "  Usage unavailable No provider token usage was reported for this session."
                 .to_string(),
         );
         return lines.join("\n");
     }
+    if session.calls > 0 {
+        lines.push(format!("  {:<16} {}", "Calls", format_count(session.calls)));
+    }
     lines.extend([
-        format!("  {:<16} {}", "Calls", format_count(session.calls)),
         format!(
             "  {:<16} {}",
             "Uncached input",
@@ -12397,12 +12440,12 @@ fn append_rate_limit_window(lines: &mut Vec<String>, label: &str, window: &Codex
         rate_limit_bar(window.used_percent)
     ));
     if let Some(resets_at) = window.resets_at
-        && let Some(reset) = Local.timestamp_opt(resets_at, 0).single()
+        && let Some(reset) = Utc.timestamp_opt(resets_at, 0).single()
     {
         lines.push(format!(
             "  {:<16} resets {}",
             "",
-            reset.format("%H:%M on %d %b")
+            reset_text(reset, Utc::now())
         ));
     }
 }
@@ -12424,9 +12467,39 @@ fn append_usage_window(
         lines.push(format!(
             "  {:<width$} resets {}",
             "",
-            reset.with_timezone(&Local).format("%H:%M on %d %b")
+            reset_text(reset, Utc::now())
         ));
     }
+}
+
+/// When `at` falls, in local time: the day and clock time within the coming
+/// week, otherwise the date.
+fn local_when(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    use chrono::Datelike;
+    let local = at.with_timezone(&Local);
+    let today = now.with_timezone(&Local);
+    let format = match (local.date_naive() - today.date_naive()).num_days() {
+        -1 => "yesterday %H:%M",
+        0 => "today %H:%M",
+        1 => "tomorrow %H:%M",
+        2..=6 => "%a %H:%M",
+        _ if local.year() == today.year() => "%-d %b",
+        _ => "%-d %b %Y",
+    };
+    local.format(format).to_string()
+}
+
+/// How long until a limit resets, then when: "in 6d 3h (Sun 15:00)".
+fn reset_text(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let minutes = (at - now).num_minutes();
+    let until = match minutes {
+        ..=0 => return format!("now ({})", local_when(at, now)),
+        1..60 => format!("{minutes}m"),
+        60..1_440 => format!("{}h {}m", minutes / 60, minutes % 60),
+        _ if minutes % 1_440 < 60 => format!("{}d", minutes / 1_440),
+        _ => format!("{}d {}h", minutes / 1_440, minutes % 1_440 / 60),
+    };
+    format!("in {until} ({})", local_when(at, now))
 }
 
 fn window_label(fallback: &str, duration_mins: u64) -> String {
@@ -12471,8 +12544,29 @@ fn format_count(value: u64) -> String {
     formatted
 }
 
-fn is_usage_command(line: &str) -> bool {
-    matches!(line, "/usage" | "/status")
+/// `/usage` (alias `/status`) with an optional provider name. `Ok(None)` asks
+/// for the focused agent's provider.
+fn parse_usage_command(line: &str) -> Option<Result<Option<CodingProvider>, String>> {
+    let rest = line
+        .strip_prefix("/usage")
+        .or_else(|| line.strip_prefix("/status"))?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let name = rest.trim();
+    if name.is_empty() {
+        return Some(Ok(None));
+    }
+    let provider = CodingProvider::ALL
+        .into_iter()
+        .find(|provider| {
+            provider.config_alias().eq_ignore_ascii_case(name)
+                || provider.label().eq_ignore_ascii_case(name)
+        })
+        .or_else(|| parse_banked_reset_lane(name).map(lane_provider));
+    Some(provider.map(Some).ok_or_else(|| {
+        format!("Unknown provider \"{name}\". Try /usage codex, /usage claude or /usage gemini.")
+    }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12558,47 +12652,47 @@ fn append_banked_reset_summary_lines(
     summary: &borg_provider::banked_resets::BankedResetSummary,
     include_hint: bool,
 ) {
-    let count_label = if summary.available_count == 1 {
-        "1 available".to_string()
-    } else {
-        format!("{} available", summary.available_count)
+    let now = Utc::now();
+    let resets = &summary.resets;
+    // What every reset shares is said once, in the heading.
+    let shared_clears = resets
+        .first()
+        .map(|first| &first.clears)
+        .filter(|clears| !clears.is_empty() && resets.iter().all(|r| &r.clears == *clears));
+    let expiry = |reset: &borg_provider::banked_resets::BankedReset| {
+        reset.expires_at.map(|at| local_when(at, now))
     };
-    let expiry_note = summary
-        .next_expires_at
-        .map(|exp| {
-            format!(
-                " (next expires {})",
-                exp.with_timezone(&Local).format("%d %b")
-            )
-        })
-        .unwrap_or_default();
-    lines.push(format!(
-        "  {:<16} {count_label}{expiry_note}",
-        "Banked resets"
-    ));
-    for reset in &summary.resets {
-        let mut details = Vec::new();
+    let shared_expiry = resets
+        .first()
+        .and_then(expiry)
+        .filter(|when| resets.iter().all(|r| expiry(r).as_ref() == Some(when)));
+    let mut heading = vec![format!("{} available", summary.available_count)];
+    if let Some(clears) = shared_clears {
+        heading.push(format!("clears {}", clears.join(" + ")));
+    }
+    if let Some(when) = &shared_expiry {
+        heading.push(format!("expires {when}"));
+    } else if let Some(at) = summary.next_expires_at {
+        heading.push(format!("next expires {}", local_when(at, now)));
+    }
+    lines.push(format!("  {:<16} {}", "Banked resets", heading.join(" · ")));
+    for reset in resets {
+        let mut details = vec![reset.label.clone()];
         if reset.resets_left > 1 {
             details.push(format!("{} left", reset.resets_left));
         }
-        if !reset.clears.is_empty() {
+        if shared_clears.is_none() && !reset.clears.is_empty() {
             details.push(format!("clears {}", reset.clears.join(" + ")));
         }
-        if let Some(exp) = reset.expires_at {
-            details.push(format!(
-                "expires {}",
-                exp.with_timezone(&Local).format("%H:%M on %d %b")
-            ));
+        if shared_expiry.is_none()
+            && let Some(when) = expiry(reset)
+        {
+            details.push(format!("expires {when}"));
         }
         if let Some(reason) = &reset.reason {
             details.push(reason.clone());
         }
-        let suffix = if details.is_empty() {
-            String::new()
-        } else {
-            format!(" · {}", details.join(" · "))
-        };
-        lines.push(format!("  {:<16} • {}{suffix}", "", reset.label));
+        lines.push(format!("  {:<16} • {}", "", details.join(" · ")));
     }
     if include_hint {
         lines.push(format!(
