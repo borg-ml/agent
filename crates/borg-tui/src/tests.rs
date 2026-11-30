@@ -7527,7 +7527,8 @@ fn git_ahead_hit_area_targets_the_ahead_token_from_the_right_edge() {
     };
     assert_eq!(git_ahead_hit_area(&none, metadata), None);
 
-    // ↑3 is the last token, so its box sits at the metadata's right edge.
+    // ↑3 is the last token, so its box ends where the git label ends: one cell
+    // of breathing room before the metadata's right edge.
     let ahead_only = GitWorktreeStatus {
         branch: "main".into(),
         dirty: true,
@@ -7535,7 +7536,7 @@ fn git_ahead_hit_area_targets_the_ahead_token_from_the_right_edge() {
         behind: 0,
     };
     let area = git_ahead_hit_area(&ahead_only, metadata).expect("ahead is clickable");
-    assert_eq!(area.right(), metadata.right());
+    assert_eq!(area.right(), metadata.right() - 1);
     assert_eq!(area.width, "↑3".width() as u16);
     assert_eq!(area.y, metadata.y);
 
@@ -7548,7 +7549,7 @@ fn git_ahead_hit_area_targets_the_ahead_token_from_the_right_edge() {
     };
     let area = git_ahead_hit_area(&diverged, metadata).expect("ahead is clickable");
     let trailing = format!("{STATUS_SEPARATOR}↓1").width() as u16;
-    assert_eq!(area.right(), metadata.right() - trailing);
+    assert_eq!(area.right(), metadata.right() - 1 - trailing);
     assert_eq!(area.width, "↑12".width() as u16);
 }
 
@@ -20541,6 +20542,50 @@ fn incoming_agent_messages_are_visible_without_subagent_opt_in() {
     }
 }
 
+/// The footer's git tokens are buttons: commit (branch), push (`↑`) and pull
+/// (`↓`). Their boxes were one cell to the right of the text, so clicking the
+/// arrow itself did nothing. Each box must cover its token where the footer
+/// actually draws it.
+#[test]
+fn footer_git_buttons_cover_their_drawn_tokens() {
+    let status = GitWorktreeStatus {
+        branch: "main".into(),
+        dirty: true,
+        ahead: 2,
+        behind: 10,
+    };
+    let cwd_status = format!("~/project{STATUS_SEPARATOR}{}", status.compact_label());
+    let text = footer_metadata_text("", &cwd_status, 80);
+    let metadata = Rect {
+        x: 20,
+        y: 5,
+        width: 60,
+        height: 1,
+    };
+    // Right-aligned: the text's first cell.
+    let start = metadata.right() - text.width() as u16;
+    let column = |token: &str| {
+        let offset = text.find(token).expect("token drawn");
+        start + text[..offset].width() as u16
+    };
+    let contains = |area: Rect, x: u16| area.x <= x && x < area.right();
+    let pull = git_behind_hit_area(&status, metadata).expect("pull is clickable");
+    assert!(contains(pull, column("↓")), "pull box misses the arrow");
+    assert!(
+        contains(pull, column("↓") + "↓10".width() as u16 - 1),
+        "pull box misses the count"
+    );
+    let push = git_ahead_hit_area(&status, metadata).expect("push is clickable");
+    assert!(contains(push, column("↑")), "push box misses the arrow");
+    assert!(contains(push, column("↑") + 1), "push box misses the count");
+    let commit = git_commit_hit_area(&status, metadata).expect("commit is clickable");
+    assert!(
+        contains(commit, column("main*")),
+        "commit box misses the branch"
+    );
+    assert!(!contains(commit, column("main*") - 1));
+}
+
 #[test]
 fn git_commit_hit_area_targets_the_branch_token_when_dirty() {
     let metadata = Rect {
@@ -20564,7 +20609,7 @@ fn git_commit_hit_area_targets_the_branch_token_when_dirty() {
     };
     let area = git_commit_hit_area(&dirty, metadata).expect("dirty tree is clickable");
     let label_width = dirty.compact_label().width() as u16;
-    assert_eq!(area.x, metadata.right() - label_width);
+    assert_eq!(area.x, metadata.right() - 1 - label_width);
     assert_eq!(area.width, "main*".width() as u16);
     assert_eq!(area.y, 3);
     // The commit and push targets never overlap.

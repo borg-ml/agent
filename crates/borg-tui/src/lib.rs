@@ -1408,9 +1408,21 @@ fn run_git_pull(cwd: &Path) -> std::result::Result<String, String> {
     }
 }
 
+/// The footer metadata ends with one cell of breathing room after the git label
+/// (`footer_metadata_text`), so the label's last token ends one cell before the
+/// metadata's right edge. Hit boxes that ignored it sat one cell to the right of
+/// what they named, so a click on `↓` or `↑` itself did nothing.
+const GIT_LABEL_TRAILING_CELLS: u16 = 1;
+
+/// The right edge of the git label inside a right-aligned footer metadata line.
+fn git_label_right(metadata: Rect) -> u16 {
+    metadata.right().saturating_sub(GIT_LABEL_TRAILING_CELLS)
+}
+
 /// Screen rectangle of the `↓M` token inside a right-aligned footer metadata
 /// line, or `None` when there is nothing to pull. Behind is the right-most
-/// metadata token, so its box ends at the metadata's right edge. Right
+/// metadata token; its box also takes the breathing-room cell after it, the
+/// footer's last cell, so a click just past the count still pulls. Right
 /// alignment clips overflow on the left, so the suffix stays intact even when
 /// the path is truncated.
 fn git_behind_hit_area(status: &GitWorktreeStatus, metadata: Rect) -> Option<Rect> {
@@ -1419,21 +1431,21 @@ fn git_behind_hit_area(status: &GitWorktreeStatus, metadata: Rect) -> Option<Rec
     }
     let behind_token = format!("↓{}", status.behind);
     let behind_width = behind_token.width() as u16;
-    let x = metadata.right().saturating_sub(behind_width);
+    let x = git_label_right(metadata).saturating_sub(behind_width);
     if x < metadata.x {
         return None;
     }
     Some(Rect {
         x,
         y: metadata.y,
-        width: behind_width,
+        width: metadata.right() - x,
         height: 1,
     })
 }
 
 /// Screen rectangle of the `↑N` token inside a right-aligned footer metadata
 /// line, or `None` when there is nothing to push. The token sits before an
-/// optional `↓M` behind-count, so its right edge is the metadata's right edge
+/// optional `↓M` behind-count, so its right edge is the git label's right edge
 /// minus the width of whatever trails it. Right alignment clips overflow on the
 /// left, so the git suffix is always intact even when the path is truncated.
 fn git_ahead_hit_area(status: &GitWorktreeStatus, metadata: Rect) -> Option<Rect> {
@@ -1447,7 +1459,7 @@ fn git_ahead_hit_area(status: &GitWorktreeStatus, metadata: Rect) -> Option<Rect
     } else {
         0
     };
-    let right = metadata.right().saturating_sub(trailing_width);
+    let right = git_label_right(metadata).saturating_sub(trailing_width);
     let x = right.saturating_sub(ahead_width);
     if x < metadata.x {
         return None;
@@ -1724,14 +1736,14 @@ fn clean_commit_message(raw: &str) -> Option<String> {
 
 /// Clickable area over the `branch*` token when the worktree is dirty. The
 /// git label is the right-most metadata item, so the branch token starts at
-/// `right - width(label)`.
+/// the label's right edge minus `width(label)`.
 fn git_commit_hit_area(status: &GitWorktreeStatus, metadata: Rect) -> Option<Rect> {
     if !status.dirty {
         return None;
     }
     let label_width = status.compact_label().width() as u16;
     let branch_width = format!("{}*", status.branch).width() as u16;
-    let x = metadata.right().saturating_sub(label_width);
+    let x = git_label_right(metadata).saturating_sub(label_width);
     if x < metadata.x || branch_width == 0 {
         return None;
     }

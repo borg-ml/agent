@@ -10,6 +10,8 @@ Git comparison.
   in the same step. Before, the model often saw "input waiting" with no input,
   waited again, and got the message one round later, costing a model request
   per report.
+- The footer's push (`↑`), pull (`↓`) and commit (branch) buttons respond to a
+  click on their own text again; their click areas sat one cell to the right.
 - A command such as `pkill -f my-server` no longer kills the agent's own shell:
   a `bash`/`sh` command's text is passed to the shell outside its argv, so
   `pkill -f`/`pgrep -f` cannot match the shell running it.
