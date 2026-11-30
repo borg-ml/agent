@@ -3294,7 +3294,7 @@ impl AgentToolDispatcher {
                     self.watches
                         .as_ref()
                         .context("watchers are unavailable for this session")?
-                        .stop(args.watch_id)
+                        .stop_for_model(args.watch_id)
                         .await?,
                 )?)
             }

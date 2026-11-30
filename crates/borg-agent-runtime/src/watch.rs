@@ -895,6 +895,20 @@ impl Watches {
             .collect()
     }
 
+    /// The model's own stop (`stop_watcher`). Its answer is the watch's state,
+    /// so the job settling afterwards is not news: it must not wake the session
+    /// later as "finished", which it used to, long after the stop. A stop from
+    /// the watches panel stays reported, because the model did not ask for it.
+    pub(crate) async fn stop_for_model(&self, watch_id: Uuid) -> Result<WatchInfo> {
+        // Marked first: the job's completion notice is composed as it settles,
+        // which the stop below is what brings about.
+        if let Some(entry) = self.entries.lock().await.get_mut(&watch_id) {
+            entry.collected = true;
+            entry.pending_report = false;
+        }
+        self.stop(watch_id).await
+    }
+
     pub async fn stop(&self, watch_id: Uuid) -> Result<WatchInfo> {
         let mut entries = self.entries.lock().await;
         let entry = entries
@@ -1216,7 +1230,7 @@ mod tests {
         let (tx, mut notices) = mpsc::channel(8);
         let watches = Watches::new(ProcessManager::default(), tx, Uuid::new_v4());
         let mut ids = Vec::new();
-        for label in ["listed", "polled", "unread"] {
+        for label in ["listed", "polled", "unread", "stopped"] {
             let release = CancellationToken::new();
             let finished = release.clone();
             let result = watches
@@ -1237,6 +1251,8 @@ mod tests {
         }
         // An exec poll read the shell's end before its own job settled.
         watches.collected(ids[1].0).await;
+        // A job the model stopped settles as cancelled; the stop was its answer.
+        watches.stop_for_model(ids[3].0).await.unwrap();
         for (_, release) in &ids {
             release.cancel();
         }
@@ -1247,6 +1263,10 @@ mod tests {
         assert!(
             !text.contains(&ids[1].0.to_string()),
             "polled shell is not news"
+        );
+        assert!(
+            !text.contains(&ids[3].0.to_string()),
+            "a stopped job is not news"
         );
         watches.list_for(&[ids[0].0]).await;
         let delivered = watches.deliverable(text).await.unwrap();
