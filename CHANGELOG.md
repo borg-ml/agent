@@ -15,6 +15,10 @@ Git comparison.
   `borg.edit`/`borg.write`, `borg.exec`/`borg.sh`, `borg.image`, LSP, and
   host/MCP capabilities compose inside a single turn, with nested calls
   linked to their outer `runtime_exec` call ID.
+- Nested tool calls invoked inside `runtime_exec` (or `exec`) now render as
+  an indented step tree under their parent call in TUI, GUI, and view
+  projections, with structured diffs on `write_file` overwrites and concise
+  `action` titles on `runtime_exec` rows.
 - The footer's push (`↑`), pull (`↓`) and commit (branch) buttons respond to a
   click on their own text again; their click areas sat one cell to the right.
 - A command such as `pkill -f my-server` no longer kills the agent's own shell:

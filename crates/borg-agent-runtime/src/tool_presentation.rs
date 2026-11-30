@@ -618,12 +618,17 @@ pub fn tool_call_summary(name: &str, input: &Value) -> (String, String) {
     }
 
     if tool == "runtime_exec" {
-        let first_line = string_field(input, "code")
-            .and_then(|code| code.lines().map(str::trim).find(|line| !line.is_empty()))
+        let detail = string_field(input, "action")
+            .map(str::trim)
+            .filter(|action| !action.is_empty())
+            .or_else(|| {
+                string_field(input, "code")
+                    .and_then(|code| code.lines().map(str::trim).find(|line| !line.is_empty()))
+            })
             .unwrap_or_default();
         return (
             format!("Run {}", runtime_label(input)),
-            compact_text(first_line, 160),
+            compact_text(detail, 160),
         );
     }
 

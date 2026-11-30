@@ -399,6 +399,7 @@ impl ViewReducer {
                 execution,
                 outcome,
                 cwd,
+                parent_id,
                 ..
             }) if kind.is_call() => {
                 let status = execution.lifecycle();
@@ -476,7 +477,10 @@ impl ViewReducer {
                             completed_at: execution.completed_at().map(|t| t.to_rfc3339()),
                             outcome: outcome.clone(),
                             cwd: cwd.clone(),
-                            parent_id: None,
+                            parent_id: parent_id
+                                .as_deref()
+                                .and_then(|parent| self.core.tools.get(parent).copied())
+                                .and_then(|parent_index| self.semantic_row_id(parent_index)),
                         },
                     )
                 }

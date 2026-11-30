@@ -2196,3 +2196,131 @@ fn redirected_partial_reply_is_labeled_live_and_after_replay() {
     assert!(view.snapshot().rows.iter().any(|row| matches!(&row.body,
         RowBody::Message { text, redirected: true, .. } if text == "You")));
 }
+
+#[test]
+fn nested_runtime_exec_steps_track_parent_wire_id_depth_and_grouping_scope() {
+    let session = Uuid::new_v4();
+    let events = vec![
+        SessionEvent::new(
+            session,
+            1,
+            SessionEventKind::ToolStarted {
+                tool_call_id: "outer-rt".into(),
+                name: "runtime_exec".into(),
+                input: serde_json::json!({
+                    "action": "refactor auth",
+                    "code": "borg.exec('rm -f old.ts')\nborg.edit('a.ts', 'x', 'y')"
+                }),
+                input_ref: None,
+                parent_tool_call_id: None,
+            },
+        ),
+        SessionEvent::new(
+            session,
+            2,
+            SessionEventKind::ToolStarted {
+                tool_call_id: "outer-rt/c1".into(),
+                name: "exec".into(),
+                input: serde_json::json!({"cmd": "rm -f old.ts"}),
+                input_ref: None,
+                parent_tool_call_id: Some("outer-rt".into()),
+            },
+        ),
+        SessionEvent::new(
+            session,
+            3,
+            SessionEventKind::ToolCompleted {
+                tool_call_id: "outer-rt/c1".into(),
+                output: serde_json::json!({"exit_code": 0, "stdout": ""}).to_string(),
+                output_ref: None,
+                is_error: false,
+                input: None,
+                input_ref: None,
+                parent_tool_call_id: Some("outer-rt".into()),
+            },
+        ),
+        SessionEvent::new(
+            session,
+            4,
+            SessionEventKind::ToolStarted {
+                tool_call_id: "outer-rt/c1/g1".into(),
+                name: "read_file".into(),
+                input: serde_json::json!({"path": "a.ts"}),
+                input_ref: None,
+                parent_tool_call_id: Some("outer-rt/c1".into()),
+            },
+        ),
+        SessionEvent::new(
+            session,
+            5,
+            SessionEventKind::ToolCompleted {
+                tool_call_id: "outer-rt/c1/g1".into(),
+                output: serde_json::json!({"text": "x"}).to_string(),
+                output_ref: None,
+                is_error: false,
+                input: None,
+                input_ref: None,
+                parent_tool_call_id: Some("outer-rt/c1".into()),
+            },
+        ),
+        // An orphaned step whose parent is absent from this window stays depth 0.
+        SessionEvent::new(
+            session,
+            6,
+            SessionEventKind::ToolStarted {
+                tool_call_id: "orphan-child".into(),
+                name: "exec".into(),
+                input: serde_json::json!({"cmd": "echo hi"}),
+                input_ref: None,
+                parent_tool_call_id: Some("missing-parent".into()),
+            },
+        ),
+        SessionEvent::new(
+            session,
+            7,
+            SessionEventKind::ToolCompleted {
+                tool_call_id: "outer-rt".into(),
+                output: serde_json::json!({"runtime": "python", "stdout": "ok"}).to_string(),
+                output_ref: None,
+                is_error: false,
+                input: None,
+                input_ref: None,
+                parent_tool_call_id: None,
+            },
+        ),
+    ];
+
+    let mut view = ViewReducer::new(session, "epoch".into());
+    for event in &events {
+        view.apply(event.clone());
+    }
+    assert_eq!(view.core.tool_nesting_depth(0), 0);
+    assert_eq!(view.core.tool_nesting_depth(1), 1);
+    assert_eq!(view.core.tool_nesting_depth(2), 2);
+    assert_eq!(view.core.tool_nesting_depth(3), 0);
+    // Top-level/orphan `exec` and nested `exec` have different parents so they do not merge.
+    assert!(!borg_view::grouping::same_action_type(
+        &view.core.order[1],
+        &view.core.order[3]
+    ));
+
+    let snapshot = view.snapshot();
+    let outer_row = snapshot
+        .rows
+        .iter()
+        .find(|row| matches!(&row.body, RowBody::Tool { source_name, .. } if source_name == "runtime_exec"))
+        .expect("outer runtime_exec row");
+    assert!(matches!(
+        &outer_row.body,
+        RowBody::Tool { detail, parent_id: None, .. } if detail == "refactor auth"
+    ));
+    let child_row = snapshot
+        .rows
+        .iter()
+        .find(|row| matches!(&row.body, RowBody::Tool { detail, .. } if detail == "rm -f old.ts"))
+        .expect("nested exec row");
+    assert!(matches!(
+        &child_row.body,
+        RowBody::Tool { parent_id: Some(parent), .. } if parent == &outer_row.id
+    ));
+}

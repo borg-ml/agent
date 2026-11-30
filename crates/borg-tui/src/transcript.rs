@@ -258,10 +258,8 @@ impl Transcript {
             };
         }
         let is_reasoning = *kind == OperationKind::Reasoning;
-        let is_instant = tool_action_is_instant(
-            label,
-            input.as_ref().map(|view| view.language.as_str()),
-        );
+        let is_instant =
+            tool_action_is_instant(label, input.as_ref().map(|view| view.language.as_str()));
         let failed = execution.is_failed();
         let glyph = if failed {
             "!"
@@ -269,9 +267,7 @@ impl Transcript {
             "■"
         } else if execution.is_backgrounded() {
             "↗"
-        } else if execution.is_terminal()
-            && (!is_instant || is_command_tool(&operation.source))
-        {
+        } else if execution.is_terminal() && (!is_instant || is_command_tool(&operation.source)) {
             tool_kind_marker(*kind, label)
         } else {
             "◇"
@@ -354,9 +350,8 @@ impl Transcript {
         let mut lines = Vec::new();
         let (width, nested, focused) = (context.width, context.nested, context.focused);
         if !kind.is_call() {
-            let shown = *expanded
-                || focused
-                || (self.wrap_action_rows && *kind == OperationKind::Agent);
+            let shown =
+                *expanded || focused || (self.wrap_action_rows && *kind == OperationKind::Agent);
             let Some(view) = output.as_ref().filter(|view| shown && !view.is_blank()) else {
                 return lines;
             };
@@ -579,7 +574,11 @@ fn operation_header_lines(
     wrap: bool,
 ) -> Vec<Line<'static>> {
     let OperationHeader {
-        time, glyph, name, detail, ..
+        time,
+        glyph,
+        name,
+        detail,
+        ..
     } = *header;
     let mut summary = if detail.is_empty() {
         format!("{time}{glyph} {name}")
@@ -819,7 +818,9 @@ struct RenderResume {
 /// The part of an entry's rows that follows the render clock.
 fn render_clock_key(entry: &TranscriptEntry, now: DateTime<Utc>) -> Option<String> {
     match entry {
-        TranscriptEntry::Operation(Operation { kind, execution, .. }) if kind.is_call() => {
+        TranscriptEntry::Operation(Operation {
+            kind, execution, ..
+        }) if kind.is_call() => {
             format_tool_elapsed_at(execution.started_at(), execution.completed_at(), now)
         }
         TranscriptEntry::Goal { goal, .. } => format_elapsed_duration(goal_live_seconds(goal, now)),
@@ -1639,9 +1640,7 @@ impl Transcript {
 
     fn foreground_action_id(&self, index: usize) -> Option<String> {
         let Operation {
-            kind,
-            execution,
-            ..
+            kind, execution, ..
         } = self.order.call(index)?;
         if execution.is_terminal() || execution.is_backgrounded() {
             return None;
@@ -1672,10 +1671,12 @@ impl Transcript {
             detail,
             ..
         } = self.order.call(index)?;
-        if code_view
-            .as_ref()
-            .is_some_and(|OperationView { language, text: body }| is_diff_language(language) && !body.trim().is_empty())
-        {
+        if code_view.as_ref().is_some_and(
+            |OperationView {
+                 language,
+                 text: body,
+             }| is_diff_language(language) && !body.trim().is_empty(),
+        ) {
             Some("click inspect · right-click copy diff")
         } else if output_view
             .as_ref()
@@ -1773,7 +1774,10 @@ impl Transcript {
                             .as_ref()
                             .is_none_or(|body| body.language != "text")
                     {
-                        Some(OperationView::new("text".to_string(), run_output.trim_end().to_string()))
+                        Some(OperationView::new(
+                            "text".to_string(),
+                            run_output.trim_end().to_string(),
+                        ))
                     } else {
                         tool_output_code_view(source_name, &run_output).map(OperationView::from)
                     };
@@ -1891,7 +1895,10 @@ impl Transcript {
         if end - start >= 5 {
             return false;
         }
-        let next_is_action = self.order.get(end).is_some_and(TranscriptEntry::is_operation);
+        let next_is_action = self
+            .order
+            .get(end)
+            .is_some_and(TranscriptEntry::is_operation);
         live || !next_is_action
     }
 
@@ -2436,32 +2443,29 @@ impl Transcript {
         if indices.iter().any(|index| {
             self.order
                 .call(*index)
-                .is_some_and(|call| !call.execution.is_terminal()) && windows.get(*index).is_some_and(Option::is_some)
+                .is_some_and(|call| !call.execution.is_terminal())
+                && windows.get(*index).is_some_and(Option::is_some)
         }) {
             return Vec::new();
         }
         indices
             .into_iter()
             .filter_map(|index| match self.order.call(index) {
-                Some(Operation { execution, .. }) if !execution.is_terminal() => {
-                    Some((
-                        index,
-                        format_tool_elapsed_at(
-                            execution.started_at(),
-                            execution.completed_at(),
-                            now,
-                        ),
-                    ))
-                }
+                Some(Operation { execution, .. }) if !execution.is_terminal() => Some((
+                    index,
+                    format_tool_elapsed_at(execution.started_at(), execution.completed_at(), now),
+                )),
                 _ => None,
             })
             .collect()
     }
 
     fn has_running_tool(&self) -> bool {
-        self.order
-            .iter()
-            .any(|entry| entry.call().is_some_and(|call| !call.execution.is_terminal()))
+        self.order.iter().any(|entry| {
+            entry
+                .call()
+                .is_some_and(|call| !call.execution.is_terminal())
+        })
     }
 
     fn tool_activity_is_running(&self, index: usize) -> bool {
@@ -3046,7 +3050,9 @@ impl Transcript {
                 }) = display_entry.to_mut().call_mut()
             {
                 *detail = self.subagent_display_text(detail);
-                for OperationView { text: body, .. } in code_view.iter_mut().chain(output_view.iter_mut()) {
+                for OperationView { text: body, .. } in
+                    code_view.iter_mut().chain(output_view.iter_mut())
+                {
                     *body = self.subagent_display_text(body);
                 }
             }
@@ -3090,6 +3096,12 @@ impl Transcript {
                     ),
                 );
             }
+            let parent_depth = if focused_tool.is_none() {
+                self.tool_nesting_depth(index).min(3)
+            } else {
+                0
+            };
+            let parent_indent_cols = parent_depth * 4;
             let action_window = focused_tool
                 .is_none()
                 .then_some(action_windows[index])
@@ -3097,9 +3109,7 @@ impl Transcript {
             if let Some(window) = action_window.filter(|window| index == window.start) {
                 let summary_entry = self.order[window.start..window.end]
                     .iter()
-                    .find(|entry| {
-                        entry.is_live_operation()
-                    })
+                    .find(|entry| entry.is_live_operation())
                     .unwrap_or(entry);
                 let label = summary_entry
                     .operation()
@@ -3148,12 +3158,22 @@ impl Transcript {
                         render_time,
                     ) {
                         let header = &mut lines[row];
-                        let padding = width.saturating_sub(header.width() + elapsed.width());
+                        let available = width.saturating_sub(parent_indent_cols);
+                        let padding = available.saturating_sub(header.width() + elapsed.width());
                         header.spans.push(Span::styled(
                             format!("{}{}", " ".repeat(padding.max(2)), elapsed),
                             Style::default().fg(Color::DarkGray),
                         ));
                     }
+                }
+                if parent_depth > 0 {
+                    lines[row].spans.insert(
+                        0,
+                        Span::styled(
+                            "  │ ".repeat(parent_depth),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                    );
                 }
                 action_run_rows.push((window.start, row, row + 1, timer_entry));
             }
@@ -3195,11 +3215,9 @@ impl Transcript {
                 lines.len()
             };
             let outer_width = width;
-            let width = if action_window.is_some() {
-                width.saturating_sub(2)
-            } else {
-                width
-            };
+            let width = width
+                .saturating_sub(parent_indent_cols)
+                .saturating_sub(if action_window.is_some() { 2 } else { 0 });
             match entry {
                 _ if action_window
                     .is_some_and(|window| !self.action_run_expanded(window.start)) => {}
@@ -3860,6 +3878,13 @@ impl Transcript {
             if action_window.is_some() {
                 for line in &mut lines[entry_start..] {
                     line.spans.insert(0, Span::raw("  "));
+                }
+            }
+            if parent_depth > 0 {
+                let rail = "  │ ".repeat(parent_depth);
+                let style = Style::default().fg(Color::DarkGray);
+                for line in &mut lines[entry_start..] {
+                    line.spans.insert(0, Span::styled(rail.clone(), style));
                 }
             }
             let width = outer_width;
@@ -4632,9 +4657,11 @@ mod parallel_preparation_tests {
             },
         ));
         assert_eq!(transcript.order.len(), 1);
-        assert!(matches!(&transcript.order[0], TranscriptEntry::Operation(Operation {
+        assert!(
+            matches!(&transcript.order[0], TranscriptEntry::Operation(Operation {
             input: Some(OperationView { text, .. }), execution, ..
-        }) if execution.is_terminal() && text == "Checking replay safely"));
+        }) if execution.is_terminal() && text == "Checking replay safely")
+        );
     }
 
     #[test]
@@ -4670,9 +4697,11 @@ mod parallel_preparation_tests {
         ));
         transcript.apply_history(&snapshot(3, "Checking the persisted order.", true));
         assert_eq!(transcript.order.len(), 2);
-        assert!(matches!(&transcript.order[0], TranscriptEntry::Operation(Operation {
+        assert!(
+            matches!(&transcript.order[0], TranscriptEntry::Operation(Operation {
             input: Some(OperationView { language, text }), execution, ..
-        }) if execution.is_terminal() && language == "reasoning" && text == "Checking the persisted order."));
+        }) if execution.is_terminal() && language == "reasoning" && text == "Checking the persisted order.")
+        );
         assert!(matches!(
             &transcript.order[1],
             TranscriptEntry::Message { .. }
@@ -4798,13 +4827,20 @@ mod parallel_preparation_tests {
                     if nested {
                         transcript.order.push(TranscriptEntry::Operation(Operation {
                             origin: None,
+                            parent_id: None,
                             kind: OperationKind::Watch,
                             label: "Watch".into(),
                             detail: "finished".into(),
                             output: None,
                             time: "19:38".into(),
                             execution: Execution::new(Utc::now(), ExecutionState::Complete),
-                            expanded: false, source: String::new(), input: None, payload_refs: Vec::new(), outcome: None, cwd: None,}));
+                            expanded: false,
+                            source: String::new(),
+                            input: None,
+                            payload_refs: Vec::new(),
+                            outcome: None,
+                            cwd: None,
+                        }));
                     }
                     transcript.action_run_expansions.insert(0, expanded);
                     transcript.order.push(TranscriptEntry::Info {
@@ -4867,7 +4903,9 @@ mod parallel_preparation_tests {
                     // the latest completion timestamp, not the last row, wins.
                     transcript.active_reasoning = None;
                     let TranscriptEntry::Operation(Operation {
-                        label: name, execution, ..
+                        label: name,
+                        execution,
+                        ..
                     }) = &mut transcript.order[2]
                     else {
                         unreachable!()
@@ -5289,18 +5327,24 @@ mod model_request_tests {
         if !has_changes {
             assert!(transcript.command_edit_rows.is_empty());
             assert_eq!(transcript.order.len(), 2);
-            assert!(matches!(&transcript.order[0], TranscriptEntry::Operation(Operation {
+            assert!(
+                matches!(&transcript.order[0], TranscriptEntry::Operation(Operation {
                 source: source_name, output: None, ..
-            }) if source_name == "read_file"));
-            assert!(matches!(&transcript.order[1], TranscriptEntry::Operation(Operation {
+            }) if source_name == "read_file")
+            );
+            assert!(
+                matches!(&transcript.order[1], TranscriptEntry::Operation(Operation {
                 output: Some(OperationView { text: output, .. }), ..
-            }) if output.contains("+unowned")));
+            }) if output.contains("+unowned"))
+            );
             return;
         }
         let index = transcript.command_edit_rows["edit"];
-        assert!(matches!(&transcript.order[index], TranscriptEntry::Operation(Operation {
+        assert!(
+            matches!(&transcript.order[index], TranscriptEntry::Operation(Operation {
             input: Some(OperationView { language, text: diff }), ..
-        }) if language == "diff:rs" && diff.contains("+new") && !diff.contains("test output")));
+        }) if language == "diff:rs" && diff.contains("+new") && !diff.contains("test output"))
+        );
         assert_eq!(transcript.command_edit_rows.len(), 1);
     }
 }

@@ -175,6 +175,7 @@ pub fn same_action_type(left: &TranscriptEntry, right: &TranscriptEntry) -> bool
         return false;
     };
     left.kind == right.kind
+        && left.parent_id == right.parent_id
         && if left.kind.is_call() {
             left.source == right.source
                 && tool_lifecycle_label(&left.label, true)

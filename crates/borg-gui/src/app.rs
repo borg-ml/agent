@@ -1050,8 +1050,10 @@ impl BorgGui {
         let entry_id = entry.id.clone();
         let target_session_id = entry.target_session_id;
         let worker_view = view.clone();
+        let nested_margin = px((entry.depth.min(3) * 16) as f32);
         div()
             .id(SharedString::from(entry.id))
+            .when(entry.depth > 0, |card| card.ml(nested_margin))
             .flex()
             .flex_col()
             .w_full()

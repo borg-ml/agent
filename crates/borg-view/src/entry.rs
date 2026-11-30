@@ -162,6 +162,9 @@ pub struct Operation {
     /// The session this row is about, for agent rows.
     #[serde(default)]
     pub origin: Option<uuid::Uuid>,
+    /// The enclosing tool call that spawned this nested step, if any.
+    #[serde(default)]
+    pub parent_id: Option<String>,
     pub time: String,
     pub execution: Execution,
     pub expanded: bool,
@@ -187,6 +190,7 @@ impl Operation {
             outcome: None,
             cwd: None,
             origin: None,
+            parent_id: None,
             time,
             execution,
             expanded: false,

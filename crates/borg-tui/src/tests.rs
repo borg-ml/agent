@@ -3022,6 +3022,7 @@ fn tool_copy_uses_output_and_keeps_edit_diffs_copyable() {
             cwd: None,
             kind: OperationKind::Tool,
             origin: None,
+            parent_id: None,
         })
     };
 
@@ -3073,6 +3074,7 @@ fn tool_hover_hint_names_the_copy_target() {
         cwd: None,
         kind: OperationKind::Tool,
         origin: None,
+        parent_id: None,
     }));
     assert_eq!(
         transcript.tool_copy_hint(0),
@@ -4814,6 +4816,7 @@ fn background_tool_elapsed_cache_tick_also_changes_each_second() {
         cwd: None,
         kind: OperationKind::Tool,
         origin: None,
+        parent_id: None,
     }));
     transcript.tools.insert("background".to_string(), 0);
 
@@ -9845,6 +9848,7 @@ fn typed_agent_action_has_an_expandable_report_and_structured_copy() {
     let mut transcript = Transcript::default();
     transcript.order.push(TranscriptEntry::Operation(Operation {
         origin: None,
+        parent_id: None,
         kind: OperationKind::Agent,
         label: "Agent".to_string(),
         detail: "/root/review · report ready".to_string(),
@@ -11591,6 +11595,7 @@ fn redirected_reply_is_marked_as_redirected_not_user_interrupted() {
         cwd: None,
         kind: OperationKind::Tool,
         origin: None,
+        parent_id: None,
     }));
     transcript.apply(&SessionEvent::new(
         session_id,
@@ -13970,6 +13975,7 @@ fn transcript_separates_labeled_groups_from_header_and_tool_activity() {
         cwd: None,
         kind: OperationKind::Tool,
         origin: None,
+        parent_id: None,
     }));
     transcript.order.push(TranscriptEntry::Message {
         actor: EventActor::Assistant,
@@ -13996,6 +14002,7 @@ fn transcript_separates_labeled_groups_from_header_and_tool_activity() {
         cwd: None,
         kind: OperationKind::Tool,
         origin: None,
+        parent_id: None,
     }));
     transcript.order.push(TranscriptEntry::Plan {
         items: vec![PlanItem {
@@ -14117,6 +14124,7 @@ fn adjacent_tool_calls_are_compact_but_leave_gap_before_following_message() {
             cwd: None,
             kind: OperationKind::Tool,
             origin: None,
+            parent_id: None,
         })
     };
     transcript.order.push(tool("Read"));
@@ -14187,6 +14195,7 @@ fn message_tool_message_edges_have_one_separator_row_each() {
         cwd: None,
         kind: OperationKind::Tool,
         origin: None,
+        parent_id: None,
     }));
     transcript
         .order
@@ -14250,6 +14259,7 @@ fn adjacent_expanded_thinking_entries_are_compact_but_separate_from_message() {
             cwd: None,
             kind: OperationKind::Reasoning,
             origin: None,
+            parent_id: None,
         })
     };
     transcript.order.push(thinking("first"));
@@ -14312,6 +14322,7 @@ fn running_actions_keep_edge_spacing_in_compact_and_boxed_runs() {
             cwd: None,
             kind: OperationKind::Tool,
             origin: None,
+            parent_id: None,
         })
     };
 
@@ -14491,6 +14502,7 @@ fn boxed_thinking_rows_keep_one_edge_separator_without_duplicates() {
             cwd: None,
             kind: OperationKind::Reasoning,
             origin: None,
+            parent_id: None,
         })
     }));
 
@@ -14534,6 +14546,7 @@ fn peer_reports_and_errors_keep_one_continuous_neutral_actions_gutter() {
             cwd: None,
             kind: OperationKind::Tool,
             origin: None,
+            parent_id: None,
         })
     }));
 
@@ -14542,6 +14555,7 @@ fn peer_reports_and_errors_keep_one_continuous_neutral_actions_gutter() {
             4,
             TranscriptEntry::Operation(Operation {
                 origin: None,
+                parent_id: None,
                 kind: OperationKind::Agent,
                 label: label.into(),
                 detail: "abundance".into(),
@@ -14798,6 +14812,7 @@ fn long_tool_runs_show_eight_lines_and_scroll_independently() {
             cwd: None,
             kind: OperationKind::Tool,
             origin: None,
+            parent_id: None,
         }));
     }
 
@@ -14845,6 +14860,7 @@ fn actions_accordion_hides_expand_hint_when_all_rows_already_fit() {
             cwd: None,
             kind: OperationKind::Tool,
             origin: None,
+            parent_id: None,
         }));
     }
 
@@ -14888,6 +14904,7 @@ fn a_group_with_a_running_command_stays_unfolded() {
             cwd: Some("/srv/ore-cues".to_string()),
             kind: OperationKind::Tool,
             origin: None,
+            parent_id: None,
         })
     };
     let mut transcript = Transcript::default();
@@ -15041,6 +15058,7 @@ fn a_finished_action_group_folds_to_its_summary_until_clicked() {
             cwd: cwd.map(str::to_string),
             kind: OperationKind::Tool,
             origin: None,
+            parent_id: None,
         })
     };
     let mut transcript = Transcript::default();
@@ -15121,6 +15139,7 @@ fn a_group_held_open_by_unfinished_work_stays_open_until_a_new_message_ends_it()
             cwd: None,
             kind: OperationKind::Tool,
             origin: None,
+            parent_id: None,
         })
     };
     let mut transcript = Transcript::default();
@@ -15190,6 +15209,7 @@ fn expanded_tool_run_shows_every_action_and_collapses_again() {
             cwd: None,
             kind: OperationKind::Tool,
             origin: None,
+            parent_id: None,
         }));
     }
     let render = |transcript: &Transcript| {
@@ -15250,6 +15270,7 @@ fn focused_tool_inspector_isolates_one_tool_and_forces_its_live_body_open() {
         cwd: None,
         kind: OperationKind::Tool,
         origin: None,
+        parent_id: None,
     }));
     transcript.order.push(TranscriptEntry::Operation(Operation {
         source: "Edit".to_string(),
@@ -15268,6 +15289,7 @@ fn focused_tool_inspector_isolates_one_tool_and_forces_its_live_body_open() {
         cwd: None,
         kind: OperationKind::Tool,
         origin: None,
+        parent_id: None,
     }));
 
     let (lines, tool_rows, ..) = transcript.render_tool_for_cache(2, 100, 24);
@@ -15456,6 +15478,7 @@ fn agent_lifecycle_and_reasoning_rows_keep_one_continuous_actions_accordion() {
                 OperationKind::Tool
             },
             origin: None,
+            parent_id: None,
         })
     };
     for index in 0..7 {
@@ -15463,6 +15486,7 @@ fn agent_lifecycle_and_reasoning_rows_keep_one_continuous_actions_accordion() {
     }
     transcript.order.push(TranscriptEntry::Operation(Operation {
         origin: None,
+        parent_id: None,
         kind: OperationKind::Agent,
         label: "Agent".into(),
         detail: "/root/v391_scaling_audit · started".into(),
@@ -15492,6 +15516,7 @@ fn agent_lifecycle_and_reasoning_rows_keep_one_continuous_actions_accordion() {
     for index in 10..12 {
         transcript.order.push(TranscriptEntry::Operation(Operation {
             origin: None,
+            parent_id: None,
             kind: OperationKind::Watch,
             label: "Watch".into(),
             detail: format!("watch-{index}"),
@@ -15703,6 +15728,7 @@ fn active_turn_action_group_closes_after_completed_reply() {
             cwd: None,
             kind: OperationKind::Tool,
             origin: None,
+            parent_id: None,
         }));
     }
     transcript.order.push(TranscriptEntry::Message {
@@ -15742,6 +15768,7 @@ fn tool_run_scroll_only_consumes_wheel_events_while_it_can_move() {
             cwd: None,
             kind: OperationKind::Tool,
             origin: None,
+            parent_id: None,
         }));
     }
 
@@ -15859,6 +15886,7 @@ fn tall_expanded_tool_transcript() -> Transcript {
         cwd: None,
         kind: OperationKind::Tool,
         origin: None,
+        parent_id: None,
     }));
     for index in 0..20 {
         transcript.order.push(TranscriptEntry::Activity {
@@ -15988,6 +16016,7 @@ fn line_scrolling_preserves_expanded_actions() {
             cwd: None,
             kind: OperationKind::Tool,
             origin: None,
+            parent_id: None,
         }));
     }
 
@@ -16039,6 +16068,7 @@ fn scrolled_action_viewport_pins_the_current_tool_header() {
             cwd: None,
             kind: OperationKind::Tool,
             origin: None,
+            parent_id: None,
         }));
     }
 
@@ -16076,6 +16106,7 @@ fn expanding_an_action_preserves_the_current_line_anchor() {
             cwd: None,
             kind: OperationKind::Tool,
             origin: None,
+            parent_id: None,
         }));
     }
 
@@ -16868,6 +16899,7 @@ fn interrupted_tools_update_in_place_with_explicit_user_cause() {
         cwd: None,
         kind: OperationKind::Tool,
         origin: None,
+        parent_id: None,
     }));
 
     transcript.mark_running_tools_user_interrupted(Utc::now());
@@ -17876,6 +17908,7 @@ fn selection_anchors_follow_content_when_the_actions_window_shifts() {
             cwd: None,
             kind: OperationKind::Tool,
             origin: None,
+            parent_id: None,
         })
     };
     let mut transcript = Transcript::default();
@@ -17928,6 +17961,7 @@ fn mixed_actions_window_selection_ranges_match_the_visible_rows() {
             cwd: None,
             kind: OperationKind::Tool,
             origin: None,
+            parent_id: None,
         })
     };
     let mut transcript = Transcript::default();
@@ -17936,6 +17970,7 @@ fn mixed_actions_window_selection_ranges_match_the_visible_rows() {
     }
     transcript.order.push(TranscriptEntry::Operation(Operation {
         origin: None,
+        parent_id: None,
         kind: OperationKind::Agent,
         label: "Agent".into(),
         detail: "/root/reviewer · started".into(),
@@ -18017,6 +18052,7 @@ fn drag_selection_stays_live_when_wheel_scroll_hides_its_action_anchor() {
             cwd: None,
             kind: OperationKind::Tool,
             origin: None,
+            parent_id: None,
         }));
     }
 
@@ -18102,6 +18138,7 @@ fn released_selection_follows_expanded_tool_text_during_nested_scroll() {
             cwd: None,
             kind: OperationKind::Tool,
             origin: None,
+            parent_id: None,
         }));
     }
 
@@ -18752,6 +18789,7 @@ fn fullscreen_non_tool_details_expand_without_mutating_inline_state() {
     let mut transcript = Transcript::default();
     transcript.order.push(TranscriptEntry::Operation(Operation {
         origin: None,
+        parent_id: None,
         kind: OperationKind::Agent,
         label: "Agent".into(),
         detail: "summary".into(),
@@ -19157,6 +19195,7 @@ async fn timeline_detail_click_policy_applies_to_every_expandable_entry() {
         .order
         .push(TranscriptEntry::Operation(Operation {
             origin: None,
+            parent_id: None,
             kind: OperationKind::Agent,
             label: "Agent".into(),
             detail: "detail".into(),
@@ -21112,6 +21151,7 @@ fn watch_rows_sit_in_the_action_run_without_extra_spacing() {
     tool(&mut transcript, "first", 1);
     transcript.order.push(TranscriptEntry::Operation(Operation {
         origin: None,
+        parent_id: None,
         kind: OperationKind::Agent,
         label: "Watch".to_string(),
         detail: "agent events".to_string(),
@@ -21994,6 +22034,7 @@ fn message_cards_resolve_team_threads_after_replay() {
     let row = TranscriptEntry::Operation(Operation {
         kind: OperationKind::Agent,
         origin: Some(child),
+        parent_id: None,
         label: "Agent".into(),
         detail: "worker".into(),
         output: None,
@@ -23049,6 +23090,7 @@ fn background_action_animates_until_settled_without_losing_failure_style() {
         cwd: None,
         kind: OperationKind::Tool,
         origin: None,
+        parent_id: None,
     }));
     assert!(transcript.has_running_tool());
     assert!(transcript.tool_activity_is_running(0));
@@ -23317,5 +23359,90 @@ async fn private_input_preserves_draft_but_never_saves_or_recalls_secret() {
                     .is_ok_and(|text| text.contains("old-private-test-value"))
             }),
         "the ambiguous older draft is preserved for local human recovery"
+    );
+}
+
+#[test]
+fn nested_runtime_exec_steps_render_under_tree_rail_in_transcript() {
+    let session = Uuid::new_v4();
+    let mut transcript = Transcript::default();
+    transcript.apply(&SessionEvent::new(
+        session,
+        1,
+        SessionEventKind::ToolStarted {
+            tool_call_id: "rt-parent".into(),
+            name: "runtime_exec".into(),
+            input: serde_json::json!({
+                "action": "batch refactor",
+                "code": "borg.exec('rm -f old.ts')\nborg.edit('a.ts', 'x', 'y')"
+            }),
+            input_ref: None,
+            parent_tool_call_id: None,
+        },
+    ));
+    transcript.apply(&SessionEvent::new(
+        session,
+        2,
+        SessionEventKind::ToolStarted {
+            tool_call_id: "rt-parent/s1".into(),
+            name: "exec".into(),
+            input: serde_json::json!({"cmd": "rm -f old.ts"}),
+            input_ref: None,
+            parent_tool_call_id: Some("rt-parent".into()),
+        },
+    ));
+    transcript.apply(&SessionEvent::new(
+        session,
+        3,
+        SessionEventKind::ToolCompleted {
+            tool_call_id: "rt-parent/s1".into(),
+            output: serde_json::json!({"exit_code": 0, "stdout": ""}).to_string(),
+            output_ref: None,
+            is_error: false,
+            input: None,
+            input_ref: None,
+            parent_tool_call_id: Some("rt-parent".into()),
+        },
+    ));
+    transcript.apply(&SessionEvent::new(
+        session,
+        4,
+        SessionEventKind::ToolCompleted {
+            tool_call_id: "rt-parent".into(),
+            output: serde_json::json!({"runtime": "python", "stdout": ""}).to_string(),
+            output_ref: None,
+            is_error: false,
+            input: None,
+            input_ref: None,
+            parent_tool_call_id: None,
+        },
+    ));
+
+    let rendered = transcript.render_for_cache(100, 20);
+    let text: Vec<String> = rendered
+        .0
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect();
+    let parent_line = text
+        .iter()
+        .find(|line| line.contains("batch refactor"))
+        .expect("parent runtime_exec line");
+    assert!(
+        !parent_line.starts_with("  │ "),
+        "top-level runtime_exec should not have a child rail: {parent_line:?}"
+    );
+    let child_line = text
+        .iter()
+        .find(|line| line.contains("rm -f old.ts"))
+        .expect("nested exec line");
+    assert!(
+        child_line.starts_with("  │ "),
+        "nested step must render under its parent's rail: {child_line:?}"
     );
 }

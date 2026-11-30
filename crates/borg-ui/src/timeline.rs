@@ -35,6 +35,10 @@ pub struct TimelineEntry {
     pub failed: bool,
     /// Only current-state worker summaries navigate. Tool receipts still inspect output.
     pub target_session_id: Option<Uuid>,
+    /// Enclosing tool call ID when this entry is a nested step (e.g. inside `runtime_exec`).
+    pub parent_id: Option<String>,
+    /// Visual tree nesting depth (0 for top-level entries).
+    pub depth: usize,
 }
 
 #[derive(Clone)]
@@ -205,6 +209,8 @@ impl TimelineProjector {
             running: false,
             failed: false,
             target_session_id: self.child_id(index),
+            parent_id: None,
+            depth: 0,
         };
         let time = match &self.core.order[index] {
             TranscriptEntry::Message {
@@ -278,6 +284,8 @@ impl TimelineProjector {
                 };
                 entry.running = !operation.execution.is_terminal();
                 entry.failed = operation.execution.is_failed();
+                entry.parent_id = operation.parent_id.clone();
+                entry.depth = self.core.tool_nesting_depth(index);
                 &operation.time
             }
             TranscriptEntry::Activity { text, time } => {
@@ -1176,5 +1184,66 @@ mod tests {
             "Stopped generating tool call · read"
         );
         assert_eq!(projector.entries[1].title, promoted_title);
+    }
+
+    #[test]
+    fn nested_runtime_exec_steps_carry_parent_id_and_depth_in_timeline() {
+        let session_id = Uuid::new_v4();
+        let events = vec![
+            SessionEvent::new(
+                session_id,
+                1,
+                SessionEventKind::ToolStarted {
+                    tool_call_id: "rt-1".into(),
+                    name: "runtime_exec".into(),
+                    input: serde_json::json!({"action": "edit files", "code": "borg.edit(...)"}),
+                    input_ref: None,
+                    parent_tool_call_id: None,
+                },
+            ),
+            SessionEvent::new(
+                session_id,
+                2,
+                SessionEventKind::ToolStarted {
+                    tool_call_id: "rt-1/e1".into(),
+                    name: "edit_file".into(),
+                    input: serde_json::json!({"path": "src/lib.rs", "old_text": "a", "new_text": "b"}),
+                    input_ref: None,
+                    parent_tool_call_id: Some("rt-1".into()),
+                },
+            ),
+            SessionEvent::new(
+                session_id,
+                3,
+                SessionEventKind::ToolCompleted {
+                    tool_call_id: "rt-1/e1".into(),
+                    output: serde_json::json!({"mutated": true}).to_string(),
+                    output_ref: None,
+                    is_error: false,
+                    input: None,
+                    input_ref: None,
+                    parent_tool_call_id: Some("rt-1".into()),
+                },
+            ),
+            SessionEvent::new(
+                session_id,
+                4,
+                SessionEventKind::ToolCompleted {
+                    tool_call_id: "rt-1".into(),
+                    output: serde_json::json!({"runtime": "python", "stdout": ""}).to_string(),
+                    output_ref: None,
+                    is_error: false,
+                    input: None,
+                    input_ref: None,
+                    parent_tool_call_id: None,
+                },
+            ),
+        ];
+        let entries = project_timeline(&events);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].depth, 0);
+        assert_eq!(entries[0].parent_id, None);
+        assert_eq!(entries[1].depth, 1);
+        assert_eq!(entries[1].parent_id.as_deref(), Some("rt-1"));
     }
 }

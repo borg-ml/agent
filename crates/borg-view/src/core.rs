@@ -1705,14 +1705,14 @@ impl TranscriptCore {
                 };
                 let input = payload.get("input").unwrap_or(&serde_json::Value::Null);
                 self.promote_preparing_tool_if_untracked(tool_call_id);
-                self.upsert_running_tool(event, tool_call_id, raw_name, input, None);
+                self.upsert_running_tool(event, tool_call_id, raw_name, input, None, None);
             }
             SessionEventKind::ToolStarted {
                 tool_call_id,
                 name,
                 input,
                 input_ref,
-                ..
+                parent_tool_call_id,
             } => {
                 if !self.tools.contains_key(tool_call_id)
                     && self.has_preparing_tool(tool_call_id)
@@ -1721,7 +1721,14 @@ impl TranscriptCore {
                     return removed_entry;
                 }
                 self.promote_preparing_tool_if_untracked(tool_call_id);
-                self.upsert_running_tool(event, tool_call_id, name, input, input_ref.as_ref());
+                self.upsert_running_tool(
+                    event,
+                    tool_call_id,
+                    name,
+                    input,
+                    input_ref.as_ref(),
+                    parent_tool_call_id.as_deref(),
+                );
             }
             SessionEventKind::ToolUpdated {
                 tool_call_id,
@@ -1732,7 +1739,7 @@ impl TranscriptCore {
                 if mode == ApplyMode::Live && !self.tools.contains_key(tool_call_id) {
                     return None;
                 }
-                self.upsert_running_tool(event, tool_call_id, name, input, None);
+                self.upsert_running_tool(event, tool_call_id, name, input, None, None);
             }
             SessionEventKind::ToolCompleted {
                 tool_call_id,
@@ -1741,7 +1748,7 @@ impl TranscriptCore {
                 is_error,
                 input,
                 input_ref,
-                ..
+                parent_tool_call_id,
             } => {
                 if self
                     .tools
@@ -1762,13 +1769,15 @@ impl TranscriptCore {
                     }
                     let index = self.order.len();
                     self.tools.insert(tool_call_id.clone(), index);
-                    self.order.push(TranscriptEntry::Operation(Operation::tool(
+                    let mut op = Operation::tool(
                         "tool",
                         "Completed tool",
                         "",
                         local_event_time(event),
                         Execution::new(event.created_at, ExecutionState::Running),
-                    )));
+                    );
+                    op.parent_id = parent_tool_call_id.clone();
+                    self.order.push(TranscriptEntry::Operation(op));
                     Some(index)
                 });
                 if self.retain_tool_inspection
@@ -4122,6 +4131,7 @@ impl TranscriptCore {
             OperationKind::PREPARATION_SOURCE,
             &serde_json::json!({"label": label}),
             None,
+            None,
         );
         self.foreground_tool = Some(tool_call_id);
     }
@@ -4296,6 +4306,37 @@ impl TranscriptCore {
         }
     }
 
+    /// How many known enclosing tool calls wrap entry `index` (0 for top-level
+    /// or orphaned steps whose parent is absent from this transcript window).
+    pub fn tool_nesting_depth(&self, index: usize) -> usize {
+        let mut depth = 0;
+        let mut cursor = self
+            .order
+            .get(index)
+            .and_then(TranscriptEntry::operation)
+            .and_then(|op| op.parent_id.as_deref());
+        let mut visited = [usize::MAX; 4];
+        while let Some(parent_call_id) = cursor {
+            if depth >= visited.len() {
+                break;
+            }
+            let Some(&parent_index) = self.tools.get(parent_call_id) else {
+                break;
+            };
+            if parent_index == index || visited[..depth].contains(&parent_index) {
+                break;
+            }
+            visited[depth] = parent_index;
+            depth += 1;
+            cursor = self
+                .order
+                .get(parent_index)
+                .and_then(TranscriptEntry::operation)
+                .and_then(|op| op.parent_id.as_deref());
+        }
+        depth
+    }
+
     pub fn upsert_running_tool(
         &mut self,
         event: &SessionEvent,
@@ -4303,6 +4344,7 @@ impl TranscriptCore {
         name: &str,
         input: &serde_json::Value,
         input_ref: Option<&SessionPayloadRef>,
+        parent_tool_call_id: Option<&str>,
     ) {
         if matches!(event.kind, SessionEventKind::ToolStarted { .. })
             && self.order.identities.iter().any(|(id, _)| *id == event.id)
@@ -4367,6 +4409,9 @@ impl TranscriptCore {
             && !operation.execution.is_terminal()
         {
             operation.cwd = cwd.clone();
+            if let Some(parent) = parent_tool_call_id {
+                operation.parent_id = Some(parent.to_string());
+            }
             if !operation.execution.is_backgrounded() {
                 self.foreground_tool = Some(tool_call_id.to_string());
             }
@@ -4391,6 +4436,7 @@ impl TranscriptCore {
             payload_refs: input_ref.cloned().into_iter().collect(),
             expanded,
             cwd,
+            parent_id: parent_tool_call_id.map(str::to_string),
             ..Operation::tool(
                 name,
                 display_name,
