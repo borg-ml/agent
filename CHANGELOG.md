@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.23.3)
+## Unreleased (since 0.23.4)
+
+## 0.23.4 (2026-11-30)
 
 - Keep repeated tool-call groups of 5 or more collapsed by default when a new
   in-flight call of the same type joins the group.
