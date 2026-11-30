@@ -10,6 +10,11 @@ Git comparison.
   in the same step. Before, the model often saw "input waiting" with no input,
   waited again, and got the message one round later, costing a model request
   per report.
+- All native harness tools now run in Python-first code mode through
+  `runtime_exec` (keeping `SendUserMessage` on Claude): multi-file reads,
+  `borg.edit`/`borg.write`, `borg.exec`/`borg.sh`, `borg.image`, LSP, and
+  host/MCP capabilities compose inside a single turn, with nested calls
+  linked to their outer `runtime_exec` call ID.
 - The footer's push (`↑`), pull (`↓`) and commit (branch) buttons respond to a
   click on their own text again; their click areas sat one cell to the right.
 - A command such as `pkill -f my-server` no longer kills the agent's own shell:

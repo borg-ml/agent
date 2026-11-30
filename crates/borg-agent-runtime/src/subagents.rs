@@ -1071,17 +1071,7 @@ async fn serve_agent_tool_connection<S>(
 /// them at ten seconds hands the model a watch id instead of news, and a model
 /// that reads "running in background" does the obvious thing and calls again:
 /// one session parked nine concurrent waits, none of which it could learn from.
-/// The capability passthrough can carry either name, so its inner argument
-/// decides as well.
-fn unbounded_wait(name: &str, arguments: &Value) -> bool {
-    let name = if name == "capability" {
-        arguments
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or(name)
-    } else {
-        name
-    };
+fn unbounded_wait(name: &str, _arguments: &Value) -> bool {
     matches!(name, "wait_agent" | "await_watchers")
 }
 
@@ -2826,53 +2816,6 @@ impl AgentToolDispatcher {
         ))
     }
 
-    /// What a `capability` call resolves to. See [`classify_capability_call`].
-    fn classify_capability_call<'a>(
-        &self,
-        arguments: &'a Value,
-        specs: &[Value],
-    ) -> CapabilityInvocation<'a> {
-        classify_capability_call(arguments, specs)
-    }
-
-    /// Invoke a capability the model has no dedicated tool for, or search the
-    /// catalog when it does not know what exists.
-    async fn call_capability_by_name(
-        &self,
-        arguments: Value,
-        workflow_cancel: Option<CancellationToken>,
-    ) -> Result<Value> {
-        let specs = self.catalog_specs().await?;
-        match self.classify_capability_call(&arguments, &specs) {
-            CapabilityInvocation::Search { query, limit } => Ok(Value::Array(
-                crate::capability_catalog::search(&specs, query, limit),
-            )),
-            CapabilityInvocation::MissingName => {
-                bail!("`capability` needs either a `name` to invoke or a `search` to discover one")
-            }
-            CapabilityInvocation::HasItsOwnTool(name) => bail!(
-                "`{name}` has its own tool - call it directly. Its schema carries the rules that \
-                 make the call correct and this path would drop them."
-            ),
-            CapabilityInvocation::Unknown { name } => Err(anyhow::anyhow!(
-                crate::capability_catalog::corrective_error(
-                    &specs,
-                    name,
-                    "no such capability on this host",
-                )
-            )),
-            CapabilityInvocation::Forward { name, arguments } => {
-                let mut arguments = arguments;
-                if let Some(args) = arguments.as_object_mut() {
-                    args.remove("async");
-                    args.remove("blocking");
-                }
-                self.call_with_workflow_control_direct(name, arguments, true, workflow_cancel)
-                    .await
-            }
-        }
-    }
-
     async fn dispatch(
         &self,
         name: &str,
@@ -3785,9 +3728,6 @@ impl AgentToolDispatcher {
             name if crate::self_service::is_tool(name) => self.self_service.call(name, arguments),
             // Boxed because reaching a capability re-enters this dispatch, and
             // an async fn that reaches itself needs a heap-allocated future.
-            "capability" => {
-                Box::pin(self.call_capability_by_name(arguments, workflow_cancel.clone())).await
-            }
             name if is_autonomy_tool(name) => {
                 let store = self
                     .autonomy
@@ -4077,6 +4017,7 @@ impl AgentToolDispatcher {
             dispatcher: self.clone(),
             host_calls: Arc::new(AtomicUsize::new(0)),
             staged_attachments: Arc::new(std::sync::Mutex::new(Vec::new())),
+            input_woke_wait: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             session_store: self.session_store(),
             runtime_worker_id: runtime_worker.worker_id(),
             process_cancellation: cancellation.clone(),
@@ -4117,6 +4058,11 @@ impl AgentToolDispatcher {
                     }
                 }
             }
+            if host.input_woke_wait.load(Ordering::Relaxed)
+                && let Some(object) = value.as_object_mut()
+            {
+                object.insert("input_woke_wait".to_string(), Value::Bool(true));
+            }
             Ok(value)
         });
         execution.await
@@ -4133,6 +4079,7 @@ struct DispatcherRuntimeHost {
     dispatcher: AgentToolDispatcher,
     host_calls: Arc<AtomicUsize>,
     staged_attachments: Arc<std::sync::Mutex<Vec<Value>>>,
+    input_woke_wait: Arc<std::sync::atomic::AtomicBool>,
     session_store: Option<std::sync::Arc<dyn crate::SessionStore>>,
     runtime_worker_id: Uuid,
     process_cancellation: CancellationToken,
@@ -4140,7 +4087,8 @@ struct DispatcherRuntimeHost {
 
 impl DispatcherRuntimeHost {
     async fn call_catalog_tool(&self, name: &str, arguments: Value) -> Result<Value> {
-        self.dispatcher
+        let result = self
+            .dispatcher
             .call_from_command(
                 self.parent_tool_call_id.clone(),
                 name,
@@ -4148,7 +4096,15 @@ impl DispatcherRuntimeHost {
                 self.allow_effects,
                 Some(self.process_cancellation.clone()),
             )
-            .await
+            .await;
+        if name == "wait_agent"
+            && result.as_ref().is_ok_and(|value| {
+                value.get("reason").and_then(Value::as_str) == Some("input_pending")
+            })
+        {
+            self.input_woke_wait.store(true, Ordering::Relaxed);
+        }
+        result
     }
 
     fn ensure_effects(&self) -> Result<()> {
@@ -11661,158 +11617,6 @@ mod exec_args_tests {
     /// so the four ways it can be called each have to land somewhere sensible.
     /// The rules are separated from execution precisely so this can be checked
     /// without standing up a session.
-    #[tokio::test]
-    async fn a_capability_call_resolves_to_exactly_one_intent() {
-        let specs = agent_tool_specs_with_capabilities_and_consultation(
-            CodingProvider::Codex,
-            true,
-            false,
-            None,
-            false,
-            false,
-            false,
-        );
-
-        // A model that does not know what exists here asks.
-        let search = json!({ "search": "history" });
-        assert_eq!(
-            classify_capability_call(&search, &specs),
-            CapabilityInvocation::Search {
-                query: "history",
-                limit: 10
-            }
-        );
-        let search = json!({ "search": "history", "limit": 3 });
-        assert_eq!(
-            classify_capability_call(&search, &specs),
-            CapabilityInvocation::Search {
-                query: "history",
-                limit: 3
-            }
-        );
-        // A limit the model made up is clamped rather than trusted.
-        let search = json!({ "search": "history", "limit": 9999 });
-        assert_eq!(
-            classify_capability_call(&search, &specs),
-            CapabilityInvocation::Search {
-                query: "history",
-                limit: 50
-            }
-        );
-
-        // Neither a name nor a search is not interpretable.
-        let empty = json!({});
-        assert_eq!(
-            classify_capability_call(&empty, &specs),
-            CapabilityInvocation::MissingName
-        );
-
-        // A promoted name is refused rather than shadowed, and the caller says
-        // which tool to use instead.
-        let promoted = json!({ "name": "get_plan" });
-        assert_eq!(
-            classify_capability_call(&promoted, &specs),
-            CapabilityInvocation::HasItsOwnTool("get_plan")
-        );
-        let promoted = json!({ "name": "query_history" });
-        assert_eq!(
-            classify_capability_call(&promoted, &specs),
-            CapabilityInvocation::HasItsOwnTool("query_history")
-        );
-
-        // An unknown name is a miss to correct, not an error to shrug at.
-        let unknown = json!({ "name": "definitely_not_here" });
-        assert_eq!(
-            classify_capability_call(&unknown, &specs),
-            CapabilityInvocation::Unknown {
-                name: "definitely_not_here"
-            }
-        );
-
-        // An ordinary capability forwards, carrying its own arguments. This is
-        // the whole point of the tool, so it is checked against the real
-        // capability inventory rather than a stand-in.
-        let with_arguments = json!({ "name": "history_index", "arguments": { "limit": 5 } });
-        let forwarded = classify_capability_call(&with_arguments, &specs);
-        match forwarded {
-            CapabilityInvocation::Forward { name, arguments } => {
-                assert_eq!(name, "history_index");
-                assert_eq!(arguments, json!({ "limit": 5 }));
-            }
-            other => panic!("expected a forward, got {other:?}"),
-        }
-        // No arguments is a call with none, not a malformed one.
-        let bare = json!({ "name": "history_index" });
-        assert!(matches!(
-            classify_capability_call(&bare, &specs),
-            CapabilityInvocation::Forward { arguments, .. } if arguments == json!({})
-        ));
-    }
-
-    #[test]
-    fn first_class_capabilities_are_the_ones_with_schemas_of_their_own() {
-        let catalog = agent_tool_specs_with_capabilities_and_consultation(
-            CodingProvider::Codex,
-            true,
-            false,
-            None,
-            false,
-            false,
-            false,
-        );
-        let promoted = promoted_specs(&catalog);
-        let names: Vec<&str> = promoted
-            .iter()
-            .filter_map(|spec| spec.get("name").and_then(serde_json::Value::as_str))
-            .collect();
-
-        // Every promoted name must be a real capability with its own schema, or
-        // the curated surface advertises a tool that does not exist.
-        for name in promoted_capability_tools() {
-            assert!(names.contains(&name), "{name} has no schema on this host");
-            assert!(is_promoted_capability(name), "{name}");
-        }
-        assert!(
-            names.contains(&"capability"),
-            "the escape hatch needs a schema"
-        );
-        // Native models cannot discover an omitted tool's schema through the
-        // capability escape hatch. Spawn/wait are the delegation lifecycle the
-        // prompt instructs them to use.
-        for name in ["spawn_agent", "wait_agent"] {
-            assert!(names.contains(&name), "native surface must expose {name}");
-        }
-        let spawn = promoted
-            .iter()
-            .find(|spec| spec["name"] == "spawn_agent")
-            .expect("spawn_agent schema");
-        assert_eq!(
-            spawn["inputSchema"]["required"],
-            json!(["task_name", "message"])
-        );
-        let wait = promoted
-            .iter()
-            .find(|spec| spec["name"] == "wait_agent")
-            .expect("wait_agent schema");
-        assert!(
-            wait["inputSchema"]["properties"]
-                .get("timeout_ms")
-                .is_some(),
-            "wait_agent must expose its blocking timeout"
-        );
-        assert!(!is_promoted_capability("history_index"));
-        assert!(!is_promoted_capability("capability"));
-        // A name may be claimed once only, or the model sees two schemas for it.
-        let mut unique = names.clone();
-        unique.sort_unstable();
-        unique.dedup();
-        assert_eq!(
-            unique.len(),
-            names.len(),
-            "duplicate schema name: {names:?}"
-        );
-    }
-
     #[test]
     fn exec_absorbs_the_presentation_field_under_either_spelling() {
         for key in ["action", "description"] {
@@ -12394,11 +12198,12 @@ fn harness_tool_spec() -> Value {
     )
 }
 
-/// The persistent code runtime, offered to the model beside `exec`.
+/// The universal persistent code-mode runtime: all workspace, shell, file, LSP,
+/// collaboration, desktop, and MCP tools live on the preloaded `borg` object.
 pub(crate) fn runtime_exec_spec() -> Value {
     tool(
         "runtime_exec",
-        "Run code in the session's persistent Python (or Bun JavaScript/TypeScript) runtime: variables, imports, helpers and parsed data survive across calls and turns. `borg` is preloaded: every Borg capability as a call (`borg.send_message(...)`, `borg.tools(\"query\")` to find one), parallel calls via `borg.batch([...])`, `borg.aio` (`await asyncio.gather(...)`), `ThreadPoolExecutor` or JS `Promise.all`, plus `borg.checkpoint(key, state)` / `borg.restore(key)` for durable state, `borg.exec`, `borg.read`, `borg.rlm` subagents and `borg.harness` for evidence-backed refinements of your own prompts, memory and skills with rollback. Trusted user-authority execution, not a sandbox. By default, after ten seconds the call returns a background watch_id without cancelling execution; async: true backgrounds immediately, blocking: true waits until completion. Completion notifies the session; retrieve output/error through list_watchers, wait with await_watchers, or cancel with stop_watcher. Do not repeat backgrounded code.",
+        "Execute Python (default) or Bun JavaScript/TypeScript in the session's persistent runtime. All workspace, shell, search, edit, LSP, agent, watcher, goal, plan, history, desktop, and MCP tools live on the preloaded `borg` object (`borg` is already in scope; do not `import borg`). Batch related reads, searches, multi-file edits, writes, and shell verification into a single call with normal code, loops, `borg.batch([...])`, or `borg.aio` (`await asyncio.gather(...)`) instead of one round-trip per action. Variables, imports, and helpers persist across calls. Core SDK: `borg.read(path, ...)`, `borg.edit(path, old_text, new_text, replace_all=False)`, `borg.write(path, content, overwrite=True)`, `borg.search(pattern, path=..., literal=False)`, `borg.list(path='.')`/`borg.ls(...)`, `borg.exec(cmd, ...)`/`borg.sh(cmd, ...)`, `borg.image(*paths)` (inspect PNG/JPEG yourself), `borg.tools(query=None)` (discover full signatures), `borg.mcp(name, args)`/`borg.mcp_tools()`, `borg.checkpoint(key, state)`/`borg.restore(key)`, `borg.rlm`, `borg.harness`, `cua.*`, plus every host capability as `borg.<name>(**kwargs)`. Trusted user-authority execution, not a sandbox. Calls auto-background after 10s unless `blocking: true` (nested `wait_agent`/`await_watchers` stay foreground automatically); `async: true` detaches immediately.",
         json!({
             "type": "object",
             "properties": {
@@ -12732,65 +12537,6 @@ pub(crate) fn exec_tool_spec() -> Value {
     )
 }
 
-/// Capabilities promoted onto the curated surface as tools of their own.
-///
-/// These are the ones whose *use* is not self-evident from their arguments: a
-/// goal's lifecycle, a plan's item identity and status vocabulary, the
-/// addressing rules for another agent, spawning and settling a child, and
-/// which of history's several retrieval modes answers which question. A schema
-/// carries that; a name passed as a string cannot, because by then the guidance
-/// is gone.
-///
-/// The schemas are the catalog's own, taken by name rather than rewritten here.
-/// A second copy of a description is a second thing to forget to update, and
-/// these are descriptions the runtime already depends on.
-pub(crate) fn promoted_capability_tools() -> [&'static str; 16] {
-    [
-        "show_image",
-        "get_goal",
-        "create_goal",
-        "update_goal",
-        "get_plan",
-        "update_plan",
-        "list_agents",
-        "spawn_agent",
-        "scout",
-        "send_message",
-        "followup_task",
-        "wait_agent",
-        "query_history",
-        "search_files",
-        "computer_use",
-        "context",
-    ]
-}
-
-/// True when `name` is promoted onto the curated surface.
-///
-/// The generic tool refuses these rather than duplicating them: reaching a
-/// promoted capability through `capability` would quietly drop the schema
-/// guidance that makes the call correct.
-pub(crate) fn is_promoted_capability(name: &str) -> bool {
-    promoted_capability_tools().contains(&name)
-}
-
-/// The promoted capabilities' own specs, plus the escape hatch that reaches
-/// everything else. Sourced from the live catalog, so a newly configured
-/// capability appears here without a second list to keep in step.
-pub(crate) fn promoted_specs(specs: &[Value]) -> Vec<Value> {
-    let mut promoted: Vec<Value> = specs
-        .iter()
-        .filter(|spec| {
-            spec.get("name")
-                .and_then(Value::as_str)
-                .is_some_and(is_promoted_capability)
-        })
-        .cloned()
-        .collect();
-    promoted.extend(capability_tool_specs());
-    promoted
-}
-
 /// Test both code interfaces against the authoritative catalogs, never a
 /// second handwritten allowlist that could drift as tools are added.
 #[cfg(test)]
@@ -12815,32 +12561,6 @@ pub(crate) fn all_tool_specs_for_tests() -> Vec<Value> {
     specs
 }
 
-pub(crate) fn capability_tool_specs() -> Vec<Value> {
-    vec![tool(
-        "capability",
-        "Invoke any other Borg, Blu, plugin, history, workflow or extension capability by name, including everything no other tool covers. Pass `search` instead of `name` to see what this host provides and what each one is for - a bare list of names is not enough to choose from, so search before guessing. A name that already has its own tool is refused here, with a pointer to that tool.",
-        json!({
-            "type": "object",
-            "properties": {
-                "name": { "type": "string", "minLength": 1 },
-                "arguments": { "type": "object" },
-                "search": { "type": "string", "minLength": 1 },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
-            },
-            "additionalProperties": false
-        }),
-    )]
-}
-
-/// Decide what a `capability` call is asking for, without touching a session.
-///
-/// Free-standing so the rules can be checked directly: refuse a name that has a
-/// tool of its own, clamp a limit the model invented, and treat an unknown name
-/// as a miss to correct rather than an error to shrug at.
-/// A capability reached through the generic passthrough lost every non-string
-/// argument: the number a `wait_agent` timeout needs, the list an
-/// `await_watchers` call needs, a boolean filter. Nothing caught it, because
-/// direct tool calls keep their types and only this path was affected.
 #[test]
 fn capability_passthrough_rebinds_stringified_arguments_to_their_declared_types() {
     let schema = json!({
@@ -12888,42 +12608,6 @@ fn capability_passthrough_rebinds_stringified_arguments_to_their_declared_types(
         json!("not a number"),
         "an argument the schema does not declare is left exactly as sent"
     );
-}
-
-fn classify_capability_call<'a>(arguments: &'a Value, specs: &[Value]) -> CapabilityInvocation<'a> {
-    if let Some(query) = arguments.get("search").and_then(Value::as_str) {
-        let limit = arguments
-            .get("limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(10)
-            .clamp(1, 50) as usize;
-        return CapabilityInvocation::Search { query, limit };
-    }
-    let Some(name) = arguments.get("name").and_then(Value::as_str) else {
-        return CapabilityInvocation::MissingName;
-    };
-    if is_promoted_capability(name) {
-        return CapabilityInvocation::HasItsOwnTool(name);
-    }
-    let known = specs
-        .iter()
-        .any(|spec| spec.get("name").and_then(Value::as_str) == Some(name));
-    if !known {
-        return CapabilityInvocation::Unknown { name };
-    }
-    CapabilityInvocation::Forward {
-        name,
-        arguments: restore_declared_types(
-            arguments
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({})),
-            specs
-                .iter()
-                .find(|spec| spec.get("name").and_then(Value::as_str) == Some(name))
-                .and_then(|spec| spec.get("inputSchema").or_else(|| spec.get("input_schema"))),
-        ),
-    }
 }
 
 /// Put back the argument types the capability declared.
@@ -13015,21 +12699,6 @@ fn restore_declared_types(mut arguments: Value, schema: Option<&Value>) -> Value
         }
     }
     arguments
-}
-
-/// What a `capability` call turns into.
-#[derive(Debug, PartialEq)]
-enum CapabilityInvocation<'a> {
-    /// The model does not know what exists here, and asked.
-    Search { query: &'a str, limit: usize },
-    /// Neither a name nor a search, so the call cannot be interpreted.
-    MissingName,
-    /// The name has a tool of its own, and this path would drop its guidance.
-    HasItsOwnTool(&'a str),
-    /// Nothing on this host answers to that name.
-    Unknown { name: &'a str },
-    /// An ordinary capability, with its own arguments.
-    Forward { name: &'a str, arguments: Value },
 }
 
 pub(crate) fn file_mutation_tool_specs() -> Vec<Value> {

@@ -855,13 +855,14 @@ impl NativeHarness {
         let mut messages = Vec::with_capacity(turn.conversation.len().saturating_add(3));
         let mut system_prompt = super::agent::CODING_SYSTEM_PROMPT.to_string();
         system_prompt.push_str(concat!(
-                "\n\nBorg runs commands through `exec`, and code whose variables should survive between calls through `runtime_exec` (a persistent Python or Bun namespace with `borg` preloaded). ",
-                "Include a short `action` summary first in every tool call so the live UI can display it while the remaining arguments stream. ",
-                "Use shell commands for orchestration and invoke the language or installed runtime that best fits the problem, such as TypeScript/JavaScript for web and JSON work or Python for data and scientific work. ",
-                "This is trusted user-authority execution, not a security sandbox. ",
-                "Use `borg tools` to discover Borg, Blu, plugin, history, workflow, and collaboration capabilities on demand, and `borg call NAME JSON` to invoke one; from code, the preloaded `borg` global in Python or Bun (`borg.send_message(target=..., message=...)`, raising `borg.BorgError`) does the same without quoting or subprocesses; it is already in the namespace, so `import borg` will not work. ",
-                "Inside commands, `$BORG_AGENT_CLI` is the exact Borg executable when `borg` is not on PATH. Keep intermediate data in files, pipes, or programs and return only useful results. ",
-                "To inspect an image yourself, run `borg image FILE` on a PNG or JPEG (printing base64 to stdout does not work, because shell output is truncated and arrives as text). Images from `borg image` or tool results are visible only to you, not the human; call `show_image` to show an image in the human's transcript."
+                "\n\nAll tools on this harness run in code mode through `runtime_exec` (a persistent Python runtime by default, or Bun JavaScript/TypeScript via `runtime`). ",
+                "Include a short `action` summary first in every `runtime_exec` call so the live UI can display it while the code streams. ",
+                "The `borg` object is already preloaded in scope (do not `import borg`, and failures raise `borg.BorgError`). Variables, imports, and helper functions survive across calls. ",
+                "Batch related work into one terse Python `runtime_exec` call instead of spending a round-trip per action: read/search multiple files, run multi-file `borg.edit`/`borg.write` refactors, and verify with `borg.exec` or `borg.lsp_diagnostics` in a single turn using normal Python loops, `borg.batch([...])`, or `borg.aio` (`await asyncio.gather(...)`). ",
+                "Core SDK: `borg.read(path, ...)`, `borg.edit(path, old_text, new_text, replace_all=False)`, `borg.write(path, content, overwrite=True)`, `borg.search(pattern, path=..., literal=False)`, `borg.list(path='.')`/`borg.ls(...)`, `borg.exec(cmd, ...)`/`borg.sh(cmd, ...)`, `borg.image(*paths)` (inspect PNG/JPEG pixels yourself without printing base64), `borg.tools(query=None)` (discover full signatures), `borg.mcp(name, args)`/`borg.mcp_tools()`, `borg.checkpoint(key, state)`/`borg.restore(key)`, `borg.rlm`, `borg.harness`, and `cua.*` for desktop automation. ",
+                "Every capability named in the instructions or catalog below is called as `borg.<name>(**kwargs)` (for example `borg.get_goal()`, `borg.update_plan(...)`, `borg.spawn_agent(...)`, `borg.wait_agent()`, `borg.show_image(paths=[...])`, `borg.lsp_diagnostics(path=...)`). ",
+                "This is trusted user-authority execution, not a sandbox. Inside shell commands, `$BORG_AGENT_CLI` is the exact Borg executable when `borg` is not on PATH. Keep intermediate data in variables or files and print/return only concise results. ",
+                "Images from `borg.image(...)` or tool results are visible only to you, not the human; call `borg.show_image(paths=[...])` to show an image in the human's transcript."
         ));
         // Claude shows the user only a server summary of text written before
         // a tool call, which drops answers and options the user asked for.
@@ -875,7 +876,7 @@ impl NativeHarness {
         // Stable for the session, so it stays in the cached prefix.
         system_prompt.push_str("\n\n");
         system_prompt.push_str(&crate::capability_catalog::prompt_listing(
-            &turn.agent_tools.mcp_specs(false),
+            &turn.agent_tools.mcp_specs(true),
             CAPABILITY_LISTING_BUDGET_CHARS,
         ));
         // The parts of the leading instructions that genuinely vary
@@ -3988,22 +3989,13 @@ impl NativeToolRuntime {
         &self,
         provider: crate::CodingProvider,
     ) -> Result<Vec<ModelToolDefinition>> {
-        // The promoted capabilities a model is expected to reach for, and one
-        // tool that reaches everything else. Without them the only route out
-        // is the shell, and the shell is how a model spends turns rediscovering
-        // what the catalog already knows.
-        let mut definitions = vec![exec_tool_definition()?];
-        definitions.extend(
-            crate::subagents::promoted_specs(&self.agent_tools.mcp_specs(false))
-                .iter()
-                .map(ModelToolDefinition::from_mcp_spec)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(anyhow::Error::msg)?,
-        );
-        definitions.push(
+        // All tools live in code mode behind `runtime_exec`, so the model keeps
+        // a tiny, cache-friendly tool schema and composes multi-file edits,
+        // searches, shell commands, and Borg capabilities in single turns.
+        let mut definitions = vec![
             ModelToolDefinition::from_mcp_spec(&crate::subagents::runtime_exec_spec())
                 .map_err(anyhow::Error::msg)?,
-        );
+        ];
         for definition in &mut definitions {
             add_action_metadata(definition)?;
         }
@@ -4925,9 +4917,7 @@ async fn execute_tool(
     // A wait exists to hand the model the next thing to act on, so any input
     // that reaches the turn ends it and folds in right after: a person's
     // message, or a teammate's, must not sit behind a 30-minute wait.
-    let ends_on_input = tool_call.function.name == "wait_agent"
-        || (tool_call.function.name == "capability"
-            && input.get("name").and_then(Value::as_str) == Some("wait_agent"));
+    let ends_on_input = tool_call.function.name == "wait_agent";
     let call_cancel = (effectful_batch
         || ends_on_input
         || matches!(
@@ -5325,11 +5315,22 @@ async fn await_model_admission(
     }
 }
 
-/// Whether a tool call ended because human or team input was waiting.
+/// Whether a tool call ended because human or team input was waiting,
+/// including a `borg.wait_agent()` invoked inside `runtime_exec`.
 fn ended_on_waiting_input(tool: &str, output: &str) -> bool {
-    tool.ends_with("wait_agent")
-        && serde_json::from_str::<Value>(output)
-            .is_ok_and(|value| value.get("reason").and_then(Value::as_str) == Some("input_pending"))
+    let Ok(value) = serde_json::from_str::<Value>(output) else {
+        return false;
+    };
+    if tool.ends_with("wait_agent") {
+        return value.get("reason").and_then(Value::as_str) == Some("input_pending");
+    }
+    tool == "runtime_exec"
+        && (value.get("input_woke_wait").and_then(Value::as_bool) == Some(true)
+            || value
+                .get("value")
+                .and_then(|inner| inner.get("reason"))
+                .and_then(Value::as_str)
+                == Some("input_pending"))
 }
 
 /// The steers that reach the turn within `grace`: the first to arrive, and any
@@ -6444,14 +6445,10 @@ pub(crate) fn native_user_message_content(prompt: &str, attachments: &[PathBuf])
 
 /// How much of the system prompt the capability signatures may take; the
 /// listing says when it is partial and how to find the rest.
-const CAPABILITY_LISTING_BUDGET_CHARS: usize = 8_000;
+const CAPABILITY_LISTING_BUDGET_CHARS: usize = 12_000;
 
 pub(crate) fn builtin_tool_specs() -> Vec<Value> {
     let mut specs = crate::subagents::file_mutation_tool_specs();
-    // The escape hatch onto everything without a tool of its own. The promoted
-    // capabilities are not listed here: they are taken from the live catalog by
-    // name, so there is one description of each rather than two.
-    specs.extend(crate::subagents::capability_tool_specs());
     specs.extend([
         tool(
             "exec_command",
@@ -6558,11 +6555,6 @@ fn sent_user_message(call: &ModelToolCall) -> Option<String> {
     let input = serde_json::from_str::<Value>(&call.function.arguments).ok()?;
     let message = input.get("message")?.as_str()?;
     (!message.trim().is_empty()).then(|| message.to_string())
-}
-
-fn exec_tool_definition() -> Result<ModelToolDefinition> {
-    ModelToolDefinition::from_mcp_spec(&crate::subagents::exec_tool_spec())
-        .map_err(anyhow::Error::msg)
 }
 
 fn validate_tool_definitions(definitions: &[ModelToolDefinition]) -> Result<()> {
@@ -9762,27 +9754,10 @@ mod tests {
     }
 
     #[test]
-    fn borg_harness_has_one_polyglot_exec_tool() {
-        let definition = exec_tool_definition().expect("exec schema is valid");
-        assert_eq!(definition.name, "exec");
-        assert_eq!(
-            definition.input_schema["properties"]["cmd"]["type"],
-            "string"
-        );
-        assert!(
-            definition.input_schema["properties"]
-                .get("runtime")
-                .is_none()
-        );
-        assert_eq!(
-            definition.input_schema["properties"]["session_id"]["type"],
-            "string"
-        );
-    }
-
-    #[test]
     fn native_action_metadata_is_first_but_not_an_execution_requirement() {
-        let mut definition = exec_tool_definition().expect("exec schema is valid");
+        let mut definition =
+            ModelToolDefinition::from_mcp_spec(&crate::subagents::runtime_exec_spec())
+                .expect("runtime_exec schema is valid");
         add_action_metadata(&mut definition).expect("action metadata is valid");
         let properties = definition.input_schema["properties"].as_object().unwrap();
         assert_eq!(properties.keys().next().map(String::as_str), Some("action"));
@@ -9794,7 +9769,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_tool_surface_exposes_the_delegation_lifecycle() {
+    async fn native_tool_surface_uses_single_code_mode_tool_and_catalog_covers_all_capabilities() {
         let root = tempfile::tempdir().unwrap();
         let dispatcher = crate::AgentToolDispatcher::new(
             crate::session::SessionGoalTools::disconnected(),
@@ -9827,23 +9802,41 @@ mod tests {
         let definitions = runtime
             .tool_definitions(crate::CodingProvider::OpenCode)
             .unwrap();
-        let spawn = definitions
-            .iter()
-            .find(|definition| definition.name == "spawn_agent")
-            .expect("native request must expose spawn_agent");
+        let names: Vec<&str> = definitions.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["runtime_exec"]);
         assert_eq!(
-            spawn.input_schema["required"],
-            json!(["task_name", "message"])
+            definitions[0].input_schema["properties"]["runtime"]["default"],
+            "python"
         );
-        assert!(!spawn.description.is_empty());
-        let wait = definitions
-            .iter()
-            .find(|definition| definition.name == "wait_agent")
-            .expect("native request must expose wait_agent");
-        assert!(
-            wait.input_schema["properties"].get("timeout_ms").is_some(),
-            "wait_agent must expose its blocking timeout"
-        );
+        let claude_names: Vec<String> = runtime
+            .tool_definitions(crate::CodingProvider::Claude)
+            .unwrap()
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert_eq!(claude_names, vec![SEND_USER_MESSAGE_TOOL, "runtime_exec"]);
+
+        // All workspace and delegation capabilities remain discoverable via the code-mode catalog.
+        let catalog_names: Vec<String> = runtime
+            .agent_tools
+            .mcp_specs(true)
+            .into_iter()
+            .filter_map(|spec| spec.get("name").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        for required in [
+            "exec",
+            "edit_file",
+            "write_file",
+            "read_file",
+            "search_files",
+            "spawn_agent",
+            "wait_agent",
+        ] {
+            assert!(
+                catalog_names.iter().any(|name| name == required),
+                "code-mode catalog must include {required}"
+            );
+        }
     }
 
     #[test]
@@ -14102,6 +14095,18 @@ mod tests {
         assert!(!ended_on_waiting_input(
             "wait_agent",
             r#"{"reason":"child_settled"}"#
+        ));
+        assert!(ended_on_waiting_input(
+            "runtime_exec",
+            r#"{"value":{"reason":"input_pending"}}"#
+        ));
+        assert!(ended_on_waiting_input(
+            "runtime_exec",
+            r#"{"value":null,"input_woke_wait":true}"#
+        ));
+        assert!(!ended_on_waiting_input(
+            "runtime_exec",
+            r#"{"value":{"reason":"child_settled"}}"#
         ));
         assert!(!ended_on_waiting_input(
             "exec",

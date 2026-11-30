@@ -287,14 +287,15 @@ snapshot_json)`. The assertion is journaled and makes the workflow fail after th
 receipt exists, while retries replay both boundaries without repeating the
 external effect.
 
-## Internal persistent programming runtime
+## Persistent code-mode runtime
 
-The persistent runtime engine is retained as an internal execution adapter;
-Borg's default harness does not advertise `runtime_exec` to
-the model. Ordinary work uses the shell-first `exec` surface and can select
-Python, TypeScript, JavaScript, or another installed runtime naturally. Durable
-extension operations use `run_workflow`, whose runtime is selected by the
-extension rather than by a model-facing language switch.
+Borg's native harness runs all model tools in code mode through `runtime_exec`,
+a persistent Python (default) or Bun JavaScript/TypeScript worker with the
+preloaded `borg` SDK (`read`, `edit`, `write`, `search`, `list`/`ls`,
+`exec`/`sh`, `image`, `tools`, `batch`, `aio`, `mcp`, `rlm`, `harness`, `cua`,
+and every host capability as `borg.<name>(**kwargs)`). Durable extension
+operations still use `run_workflow`, whose runtime is selected by the extension
+rather than by a model-facing language switch.
 
 The first persistent adapter is a session-scoped plain CPython
 worker started lazily with `python3 -u` (or `BORG_PYTHON_RUNTIME`), so variables,

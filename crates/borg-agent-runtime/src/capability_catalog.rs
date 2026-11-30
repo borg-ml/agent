@@ -200,12 +200,12 @@ pub(crate) fn prompt_listing(specs: &[Value], budget: usize) -> String {
     listed.sort_unstable();
     let coverage = if listed.len() == signatures.len() {
         format!(
-            "All {} Borg capabilities (descriptions and full fields: `borg tools --search QUERY` or `borg.tools(\"query\")`)",
+            "All {} Borg capabilities (call as `borg.<name>(**kwargs)`; full descriptions/fields via `borg.tools(\"query\")`)",
             signatures.len()
         )
     } else {
         format!(
-            "{} of {} Borg capabilities (find the rest with `borg tools --search QUERY` or `borg.tools(\"query\")`)",
+            "{} of {} Borg capabilities (call as `borg.<name>(**kwargs)`; find the rest via `borg.tools(\"query\")`)",
             listed.len(),
             signatures.len()
         )
@@ -230,7 +230,9 @@ pub(crate) fn corrective_error(specs: &[Value], name: &str, error: &str) -> Stri
         .map(|(_, _, spec)| signature(spec))
         .collect();
     if suggestions.is_empty() {
-        format!("{error}\nList capabilities with `borg tools --search QUERY`.")
+        format!(
+            "{error}\nList capabilities with `borg.tools(\"query\")` or `borg tools --search QUERY`."
+        )
     } else {
         format!("{error}\nDid you mean:\n{}", suggestions.join("\n"))
     }

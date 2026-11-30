@@ -14,15 +14,11 @@ fn waits_are_not_backgrounded_by_the_grace_window() {
     use serde_json::json;
     for name in ["wait_agent", "await_watchers"] {
         assert!(super::unbounded_wait(name, &json!({})), "{name}");
-        assert!(
-            super::unbounded_wait("capability", &json!({"name": name})),
-            "{name} through the capability passthrough"
-        );
     }
     assert!(!super::unbounded_wait("exec", &json!({"cmd": "true"})));
     assert!(!super::unbounded_wait(
-        "capability",
-        &json!({"name": "poll_kitchen"})
+        "runtime_exec",
+        &json!({"code": "1"})
     ));
 }
 
@@ -1067,6 +1063,7 @@ async fn workspace_mutations_preserve_authorization_and_file_contents_on_failure
         dispatcher: dispatcher.clone(),
         host_calls: Arc::new(AtomicUsize::new(0)),
         staged_attachments: Arc::new(std::sync::Mutex::new(Vec::new())),
+        input_woke_wait: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         session_store: None,
         runtime_worker_id: Uuid::new_v4(),
         process_cancellation: CancellationToken::new(),
@@ -1982,6 +1979,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text
         dispatcher: dispatcher.clone(),
         host_calls: Arc::new(AtomicUsize::new(0)),
         staged_attachments: Arc::new(std::sync::Mutex::new(Vec::new())),
+        input_woke_wait: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         session_store: None,
         runtime_worker_id: runtime.worker_id(),
         process_cancellation: CancellationToken::new(),
