@@ -1744,13 +1744,46 @@ impl Shell {
     fn command(&self, command: &str) -> Command {
         let mut process = Command::new(&self.program);
         match self.flavor {
-            ShellFlavor::Posix => process.args(["-c", command]),
-            ShellFlavor::PowerShell => process.args(["-NoProfile", "-Command", command]),
-            ShellFlavor::Cmd => process.args(["/D", "/S", "/C", command]),
+            ShellFlavor::Posix if self.sh_syntax() => {
+                process
+                    .args(["-c", SHELL_COMMAND_BOOTSTRAP])
+                    .env(SHELL_COMMAND_ENV, command);
+            }
+            ShellFlavor::Posix => {
+                process.args(["-c", command]);
+            }
+            ShellFlavor::PowerShell => {
+                process.args(["-NoProfile", "-Command", command]);
+            }
+            ShellFlavor::Cmd => {
+                process.args(["/D", "/S", "/C", command]);
+            }
         };
         process
     }
+
+    /// An `sh`-syntax shell, which can take its command from the environment.
+    fn sh_syntax(&self) -> bool {
+        self.program
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| {
+                matches!(
+                    name,
+                    "bash" | "sh" | "dash" | "zsh" | "ksh" | "mksh" | "ash"
+                )
+            })
+    }
 }
+
+/// An `sh`-syntax shell gets its command in this variable, never in its argv.
+/// `pkill -f` and `pgrep -f` match a process's command line, so a command such as
+/// `pkill -f my-server` used to match (and kill) the agent's own shell, whose
+/// `-c` argument carried that very text. The bootstrap takes the command out of
+/// the environment before running it, so the command's children do not inherit it.
+const SHELL_COMMAND_ENV: &str = "BORG_SHELL_COMMAND";
+const SHELL_COMMAND_BOOTSTRAP: &str =
+    "__borg_command=$BORG_SHELL_COMMAND; unset BORG_SHELL_COMMAND; eval \"$__borg_command\"";
 
 /// The default chain: bash when it is installed, else `/bin/sh` as the POSIX
 /// floor, else the platform default. Bash is preferred for the dialect an agent
@@ -3406,6 +3439,32 @@ mod tests {
         assert_eq!(overridden.program, Path::new("/bin/sh"));
     }
 
+    /// `pkill -f NAME` in a command used to kill the agent's own shell, whose
+    /// argv carried the command's text and so NAME. The shell running a command
+    /// must not have that command on its own command line.
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn a_command_is_not_on_its_shells_command_line() {
+        let marker = format!("borg-own-shell-{}", Uuid::new_v4());
+        let output = Shell::installed(PathBuf::from("/bin/sh"))
+            .command(&format!(
+                "tr '\\0' ' ' < /proc/$$/cmdline; echo; echo ran {marker}"
+            ))
+            .output()
+            .await
+            .expect("sh");
+        let text = String::from_utf8_lossy(&output.stdout);
+        let (cmdline, rest) = text.split_once('\n').expect("two lines");
+        assert!(
+            rest.contains(&format!("ran {marker}")),
+            "the command ran: {text}"
+        );
+        assert!(
+            !cmdline.contains(&marker),
+            "command text on the shell's argv: {cmdline}"
+        );
+    }
+
     /// Passing one shell a flag only another understands is the bug this
     /// guards: PowerShell has no `-c`, and `sh` has no `-NoProfile`.
     #[test]
@@ -3413,9 +3472,17 @@ mod tests {
         // Host-native spellings: `Path::file_stem` is what maps a program to a
         // family, and it strips `.exe` on Windows.
         let cases: [(&str, ShellFlavor, &[&str]); 5] = [
-            ("/bin/bash", ShellFlavor::Posix, &["-c", "echo hi"]),
+            (
+                "/bin/bash",
+                ShellFlavor::Posix,
+                &["-c", SHELL_COMMAND_BOOTSTRAP],
+            ),
             ("/usr/bin/fish", ShellFlavor::Posix, &["-c", "echo hi"]),
-            ("/usr/bin/sh", ShellFlavor::Posix, &["-c", "echo hi"]),
+            (
+                "/usr/bin/sh",
+                ShellFlavor::Posix,
+                &["-c", SHELL_COMMAND_BOOTSTRAP],
+            ),
             (
                 "/usr/bin/pwsh",
                 ShellFlavor::PowerShell,

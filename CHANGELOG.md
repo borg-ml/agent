@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.23.4)
 
+- A command such as `pkill -f my-server` no longer kills the agent's own shell:
+  a `bash`/`sh` command's text is passed to the shell outside its argv, so
+  `pkill -f`/`pgrep -f` cannot match the shell running it.
 - `/usage` follows the focused subagent: a child on Gemini shows Gemini
   account limits and its own token usage instead of the director's. Name a
   provider to check another one, e.g. `/usage gemini` or `/usage claude`.
