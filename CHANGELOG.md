@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.23.3)
 
+- Keep repeated tool-call groups of 5 or more collapsed by default when a new
+  in-flight call of the same type joins the group.
+
 ## 0.23.3 (2026-11-29)
 
 - Official banked quota reset support for OpenAI Codex / GPT and Anthropic

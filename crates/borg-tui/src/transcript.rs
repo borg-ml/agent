@@ -1838,8 +1838,8 @@ impl Transcript {
             .unwrap_or_else(|| self.action_run_open_by_default(start))
     }
 
-    /// A repeated run folds once a different action follows it, or once it
-    /// reaches five actions, unless one of its actions is still live.
+    /// A repeated run folds once a different action follows it (unless one of
+    /// its actions is still live), or once it reaches five actions.
     fn action_run_open_by_default(&self, start: usize) -> bool {
         let Some(first) = self.order.get(start) else {
             return false;
@@ -1852,10 +1852,10 @@ impl Transcript {
             live |= entry.is_live_operation();
             end += 1;
         }
-        let next_is_action = self.order.get(end).is_some_and(TranscriptEntry::is_operation);
         if end - start >= 5 {
-            return live;
+            return false;
         }
+        let next_is_action = self.order.get(end).is_some_and(TranscriptEntry::is_operation);
         live || !next_is_action
     }
 
