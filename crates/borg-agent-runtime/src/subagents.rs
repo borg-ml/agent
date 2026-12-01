@@ -4005,6 +4005,12 @@ impl AgentToolDispatcher {
         // Reject synchronous reentry before spawning a watcher: Tokio task
         // locals do not propagate into that new task.
         runtime_worker.ensure_not_reentrant()?;
+        // A backgrounded call keeps the worker's namespace until it ends, which
+        // can be many minutes: run beside it instead of queueing behind it.
+        let busy_job = match (runtime_worker.active_job(), self.watches.as_ref()) {
+            (Some(job), Some(watches)) if watches.is_running_background_job(job).await => Some(job),
+            _ => None,
+        };
         let cancellation = cancellation.unwrap_or_default().child_token();
         let parent_tool_call_id =
             crate::watch::action_tool_call_id().unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -4028,10 +4034,33 @@ impl AgentToolDispatcher {
             (requested, None) => requested,
         };
         let execution = crate::persistent_runtime::inherit_runtime_host_call_chain(async move {
+            let outcome = match busy_job {
+                Some(job) => {
+                    runtime_worker
+                        .execute_beside(
+                            runtime,
+                            &args.code,
+                            timeout_ms,
+                            host.clone(),
+                            Some(cancellation),
+                            job,
+                        )
+                        .await
+                }
+                None => {
+                    runtime_worker
+                        .execute_as(
+                            runtime,
+                            &args.code,
+                            timeout_ms,
+                            host.clone(),
+                            Some(cancellation),
+                        )
+                        .await
+                }
+            };
             let mut value = serde_json::to_value(
-                runtime_worker
-                    .execute_as(runtime, &args.code, timeout_ms, host.clone(), Some(cancellation))
-                    .await
+                outcome
                     .map_err(|error| anyhow::anyhow!(
                         "{error:#}\nRuntime dispatched {} host call(s); completed or in-flight effects may remain. \
                          Inspect query_history for nested tool receipts with parent_tool_call_id={}, \
@@ -12203,7 +12232,7 @@ fn harness_tool_spec() -> Value {
 pub(crate) fn runtime_exec_spec() -> Value {
     tool(
         "runtime_exec",
-        "Execute Python (default) or Bun JavaScript/TypeScript in the session's persistent runtime. All workspace, shell, search, edit, LSP, agent, watcher, goal, plan, history, desktop, and MCP tools live on the preloaded `borg` object (`borg` is already in scope; do not `import borg`). Batch related reads, searches, multi-file edits, writes, and shell verification into a single call with normal code, loops, `borg.batch([...])`, or `borg.aio` (`await asyncio.gather(...)`) instead of one round-trip per action. Variables, imports, and helpers persist across calls. Core SDK: `borg.read(path, ...)`, `borg.edit(path, old_text, new_text, replace_all=False)`, `borg.write(path, content, overwrite=True)`, `borg.search(pattern, path=..., literal=False)`, `borg.list(path='.')`/`borg.ls(...)`, `borg.exec(cmd, ...)`/`borg.sh(cmd, ...)`, `borg.image(*paths)` (inspect PNG/JPEG yourself), `borg.tools(query=None)` (discover full signatures), `borg.mcp(name, args)`/`borg.mcp_tools()`, `borg.checkpoint(key, state)`/`borg.restore(key)`, `borg.rlm`, `borg.harness`, `cua.*`, plus every host capability as `borg.<name>(**kwargs)`. Trusted user-authority execution, not a sandbox. Calls auto-background after 10s unless `blocking: true` (nested `wait_agent`/`await_watchers` stay foreground automatically); `async: true` detaches immediately.",
+        "Execute Python (default) or Bun JavaScript/TypeScript in the session's persistent runtime. All workspace, shell, search, edit, LSP, agent, watcher, goal, plan, history, desktop, and MCP tools live on the preloaded `borg` object (`borg` is already in scope; do not `import borg`). Batch related reads, searches, multi-file edits, writes, and shell verification into a single call with normal code, loops, `borg.batch([...])`, or `borg.aio` (`await asyncio.gather(...)`) instead of one round-trip per action. Variables, imports, and helpers persist across calls; while an earlier call still runs in the background, a new call runs in a fresh temporary worker (its result says so) instead of waiting. Core SDK: `borg.read(path, ...)`, `borg.edit(path, old_text, new_text, replace_all=False)`, `borg.write(path, content, overwrite=True)`, `borg.search(pattern, path=..., literal=False)`, `borg.list(path='.')`/`borg.ls(...)`, `borg.exec(cmd, ...)`/`borg.sh(cmd, ...)`, `borg.image(*paths)` (inspect PNG/JPEG yourself), `borg.tools(query=None)` (discover full signatures), `borg.mcp(name, args)`/`borg.mcp_tools()`, `borg.checkpoint(key, state)`/`borg.restore(key)`, `borg.rlm`, `borg.harness`, `cua.*`, plus every host capability as `borg.<name>(**kwargs)`. Trusted user-authority execution, not a sandbox. Calls auto-background after 10s unless `blocking: true` (nested `wait_agent`/`await_watchers` stay foreground automatically); `async: true` detaches immediately.",
         json!({
             "type": "object",
             "properties": {

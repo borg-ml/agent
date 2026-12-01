@@ -349,6 +349,15 @@ impl Watches {
             .collect()
     }
 
+    /// Whether `job_id` names a detached runtime or tool job still running.
+    pub async fn is_running_background_job(&self, job_id: Uuid) -> bool {
+        self.entries
+            .lock()
+            .await
+            .get(&job_id)
+            .is_some_and(|entry| entry.runtime && entry.info.running)
+    }
+
     pub fn background_action(&self, tool_call_id: &str) {
         if let Some(signal) = self
             .foreground

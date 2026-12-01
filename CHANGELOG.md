@@ -5,6 +5,14 @@ Git comparison.
 
 ## Unreleased (since 0.24.0)
 
+- A `runtime_exec` call no longer hangs behind an earlier call that went to the
+  background. Before, the backgrounded call kept the session's Python worker,
+  so every later call (even `list_watchers` or the `stop_watcher` that could end
+  it) silently waited for it, for up to 30 minutes, and was itself reported as
+  "running in the background". Such a call now runs at once in a fresh temporary
+  worker; its result says it did not share the persistent namespace and names
+  the busy job. Parallel calls within one turn still share the namespace.
+
 ## 0.24.0 (2026-12-01)
 
 - Action details diffs show one line-number column with color-only change

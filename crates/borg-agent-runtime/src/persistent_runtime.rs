@@ -102,6 +102,9 @@ pub(crate) struct PersistentRuntimeResult {
     pub value: Value,
     pub stdout: String,
     pub stderr: String,
+    /// Why this call did not run in the session's persistent namespace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 // A normal, protocol-complete user-code exception leaves the worker usable.
@@ -203,6 +206,30 @@ pub(crate) struct PersistentRuntimeWorker {
     worker_source: &'static str,
     metadata: Mutex<RuntimeMetadata>,
     process: Mutex<Option<PythonProcess>>,
+    /// The action (watch) job currently holding `process`, if it runs as one.
+    active_job: std::sync::Mutex<Option<Uuid>>,
+}
+
+/// Records the action job holding a worker's process lock for as long as it
+/// holds it, so a later call can tell a backgrounded holder (which may run for
+/// many minutes) from a sibling call in the same turn.
+struct ActiveJob<'a>(&'a std::sync::Mutex<Option<Uuid>>);
+
+impl<'a> ActiveJob<'a> {
+    fn claim(slot: &'a std::sync::Mutex<Option<Uuid>>) -> Self {
+        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            crate::watch::action_job_id();
+        Self(slot)
+    }
+}
+
+impl Drop for ActiveJob<'_> {
+    fn drop(&mut self) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
 }
 
 #[derive(Default)]
@@ -292,6 +319,7 @@ impl PersistentRuntimeWorker {
             worker_source,
             metadata: Mutex::new(RuntimeMetadata::default()),
             process: Mutex::new(None),
+            active_job: std::sync::Mutex::new(None),
         }
     }
 
@@ -336,26 +364,20 @@ impl PersistentRuntimeWorker {
             .await
     }
 
-    // Call before spawning a runtime watcher too: task-local call chains do
-    // not propagate into a new Tokio task.
-    pub(crate) fn ensure_not_reentrant(&self) -> Result<()> {
-        ensure!(
-            !RUNTIME_HOST_CALL_CHAIN
-                .try_with(|chain| chain.contains(&self.worker_id))
-                .unwrap_or(false),
-            "nested runtime execution cannot re-enter its active worker; use the current namespace"
-        );
-        Ok(())
+    /// The background or foreground action job running in this worker now.
+    pub(crate) fn active_job(&self) -> Option<Uuid> {
+        *self
+            .active_job
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub(crate) async fn execute_as(
+    fn validate_request(
         &self,
         requested_runtime: &'static str,
         code: &str,
-        timeout_ms: Option<u64>,
-        host: Arc<dyn RuntimeHost>,
         cancellation: Option<tokio_util::sync::CancellationToken>,
-    ) -> Result<PersistentRuntimeResult> {
+    ) -> Result<tokio_util::sync::CancellationToken> {
         self.ensure_not_reentrant()?;
         let cancellation = cancellation.unwrap_or_default();
         ensure!(
@@ -378,6 +400,83 @@ impl PersistentRuntimeWorker {
             self.root.is_dir(),
             "runtime working directory does not exist"
         );
+        Ok(cancellation)
+    }
+
+    /// Run `code` in a fresh, throwaway worker because `busy_job`, a job the
+    /// model already let go to the background, holds this worker's namespace.
+    /// Queueing behind it would stall every later call - including the
+    /// `stop_watcher` that could end it - for as long as that job runs.
+    pub(crate) async fn execute_beside(
+        &self,
+        requested_runtime: &'static str,
+        code: &str,
+        timeout_ms: Option<u64>,
+        host: Arc<dyn RuntimeHost>,
+        cancellation: Option<tokio_util::sync::CancellationToken>,
+        busy_job: Uuid,
+    ) -> Result<PersistentRuntimeResult> {
+        let cancellation = self.validate_request(requested_runtime, code, cancellation)?;
+        let timeout = Duration::from_millis(
+            timeout_ms
+                .unwrap_or(DEFAULT_EXECUTION_TIMEOUT_MS)
+                .clamp(1, MAX_EXECUTION_TIMEOUT_MS),
+        );
+        let mut process =
+            spawn_worker(&self.root, &self.command, self.worker_source, self.runtime)?;
+        let request_id = Uuid::new_v4().to_string();
+        let mut chain = RUNTIME_HOST_CALL_CHAIN
+            .try_with(Clone::clone)
+            .unwrap_or_default();
+        chain.push(self.worker_id);
+        let result = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(anyhow::anyhow!("runtime call was cancelled; execution may be partial and effects are not rolled back")),
+            result = RUNTIME_HOST_CALL_CHAIN.scope(chain, execute_request(
+                &mut process,
+                &request_id,
+                requested_runtime,
+                code,
+                timeout,
+                None,
+                host,
+            )) => result,
+        };
+        process.stop().await;
+        let mut result = result?;
+        result.persistent = false;
+        result.execution_count = self.metadata.lock().await.execution_count;
+        result.note = Some(format!(
+            "The persistent {} namespace is busy with background job {busy_job}, so this call ran in a \
+             fresh temporary worker: variables, imports and helpers from earlier calls are not defined \
+             here, and nothing defined here persists. Stop that job with stop_watcher (watch_id \
+             {busy_job}) or wait for it with await_watchers to use the shared namespace again.",
+            self.runtime
+        ));
+        Ok(result)
+    }
+
+    // Call before spawning a runtime watcher too: task-local call chains do
+    // not propagate into a new Tokio task.
+    pub(crate) fn ensure_not_reentrant(&self) -> Result<()> {
+        ensure!(
+            !RUNTIME_HOST_CALL_CHAIN
+                .try_with(|chain| chain.contains(&self.worker_id))
+                .unwrap_or(false),
+            "nested runtime execution cannot re-enter its active worker; use the current namespace"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn execute_as(
+        &self,
+        requested_runtime: &'static str,
+        code: &str,
+        timeout_ms: Option<u64>,
+        host: Arc<dyn RuntimeHost>,
+        cancellation: Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<PersistentRuntimeResult> {
+        let cancellation = self.validate_request(requested_runtime, code, cancellation)?;
         let recovered_from_manifest = self.activate_manifest().await?;
         let timeout = Duration::from_millis(
             timeout_ms
@@ -390,6 +489,7 @@ impl PersistentRuntimeWorker {
             _ = cancellation.cancelled() => bail!("persistent runtime was cancelled before execution; this request did not run"),
             process = self.process.lock() => process,
         };
+        let active_job = ActiveJob::claim(&self.active_job);
         let (result, worker_failed) = {
             let process_exited = if let Some(process) = process.as_mut() {
                 process.child.try_wait()?.is_some()
@@ -478,6 +578,7 @@ impl PersistentRuntimeWorker {
             metadata.execution_count
         };
         // Publish the durable result before a successor can use this worker.
+        drop(active_job);
         drop(process);
         let mut result = result?;
         result.recovered_from_manifest = recovered_from_manifest;
@@ -718,6 +819,7 @@ async fn execute_request(
                                 Some(Value::String(stderr)) => stderr,
                                 _ => String::new(),
                             },
+                            note: None,
                         };
                         return Ok(bound_runtime_result(result));
                     }
@@ -2082,6 +2184,7 @@ mod tests {
                 "é".repeat(MAX_RUNTIME_RESULT_BYTES)
             ),
             stderr: String::new(),
+            note: None,
         };
         let bounded = bound_runtime_result(result);
         assert!(serde_json::to_vec(&bounded).unwrap().len() <= MAX_RUNTIME_RESULT_BYTES);
@@ -2110,6 +2213,7 @@ mod tests {
             execution_count: 1,
             stdout: String::new(),
             stderr: String::new(),
+            note: None,
             value: json!({"nodes": [], "borg_attachments": [
                 {"media_type": "image/png", "data_base64": image},
                 {"media_type": "image/png", "data_base64": "b".repeat(7 * MAX_RUNTIME_REQUEST_BYTES)}
@@ -3049,6 +3153,93 @@ borg = _sdk_module"#
                 .value["answer"],
             42
         );
+        runtime.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_call_beside_a_busy_worker_runs_at_once_in_a_throwaway_namespace() {
+        if !python_available().await {
+            return;
+        }
+        struct HoldingHost {
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+        #[async_trait]
+        impl RuntimeHost for HoldingHost {
+            async fn call(&self, _operation: &str, _arguments: Value) -> Result<Value> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(json!(42))
+            }
+        }
+        let root = tempdir().unwrap();
+        let runtime = Arc::new(PersistentRuntimeWorker::new(root.path().to_path_buf()));
+        runtime
+            .execute("marker = 7", Some(5_000), Arc::new(TestHost))
+            .await
+            .unwrap();
+        let host = Arc::new(HoldingHost {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let (busy_runtime, busy_host) = (runtime.clone(), host.clone());
+        let busy = tokio::spawn(async move {
+            busy_runtime
+                .execute(
+                    "held = borg.call('hold', {})\nmarker + held",
+                    None,
+                    busy_host,
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), host.entered.notified())
+            .await
+            .unwrap();
+        // No action job runs this test's holder, so none is recorded.
+        assert_eq!(runtime.active_job(), None);
+
+        let job = Uuid::new_v4();
+        let beside = tokio::time::timeout(
+            Duration::from_secs(10),
+            runtime.execute_beside(
+                "python",
+                "40 + 2",
+                Some(5_000),
+                Arc::new(TestHost),
+                None,
+                job,
+            ),
+        )
+        .await
+        .expect("a call beside a busy worker must not queue behind it")
+        .unwrap();
+        assert_eq!(beside.value, 42);
+        assert!(!beside.persistent);
+        assert!(beside.note.as_deref().unwrap().contains(&job.to_string()));
+        let isolated = runtime
+            .execute_beside(
+                "python",
+                "marker",
+                Some(5_000),
+                Arc::new(TestHost),
+                None,
+                job,
+            )
+            .await;
+        assert!(
+            isolated.is_err(),
+            "the throwaway worker must not see the shared namespace"
+        );
+
+        host.release.notify_one();
+        assert_eq!(busy.await.unwrap().unwrap().value, 49);
+        let shared = runtime
+            .execute("marker", Some(5_000), Arc::new(TestHost))
+            .await
+            .unwrap();
+        assert_eq!(shared.value, 7);
+        assert!(shared.persistent && shared.note.is_none());
         runtime.stop().await;
     }
 
