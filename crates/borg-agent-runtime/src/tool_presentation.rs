@@ -618,6 +618,9 @@ pub fn tool_call_summary(name: &str, input: &Value) -> (String, String) {
     }
 
     if tool == "runtime_exec" {
+        if let Some(command) = python_shell_wrapper(input) {
+            return tool_call_summary("exec", &serde_json::json!({ "cmd": command }));
+        }
         let detail = string_field(input, "action")
             .map(str::trim)
             .filter(|action| !action.is_empty())
@@ -2317,6 +2320,29 @@ fn format_duration(milliseconds: u64) -> String {
     } else {
         format!("{milliseconds}ms")
     }
+}
+
+fn python_shell_wrapper(input: &Value) -> Option<&str> {
+    if runtime_label(input) != "Python" {
+        return None;
+    }
+    // Only relabel a literal shell call, optionally printed. Leave other
+    // Python (including expressions that build the command) labeled as code.
+    static WRAPPER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r#"\A(?P<print>print\(\s*)?borg\.(?:sh|exec)\(\s*"#,
+            r#"(?:'([^'\\\r\n]+)'|"([^"\\\r\n]+)")\s*\)(?P<close>\s*\))?\z"#,
+        ))
+        .expect("valid shell wrapper pattern")
+    });
+    let captures = WRAPPER.captures(string_field(input, "code")?.trim())?;
+    if captures.name("print").is_some() != captures.name("close").is_some() {
+        return None;
+    }
+    captures
+        .get(2)
+        .or_else(|| captures.get(3))
+        .map(|m| m.as_str())
 }
 
 fn runtime_label(input: &Value) -> &'static str {

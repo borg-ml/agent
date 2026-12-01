@@ -2198,6 +2198,38 @@ fn redirected_partial_reply_is_labeled_live_and_after_replay() {
 }
 
 #[test]
+fn runtime_exec_transcript_labels_literal_shell_wrappers_by_the_command() {
+    let session = Uuid::new_v4();
+    for (code, expected) in [
+        (
+            "print(borg.sh('git status --short; git log -5 --oneline'))",
+            "Inspect repository",
+        ),
+        ("borg.exec('git log'); borg.read('a.txt')", "Run Python"),
+    ] {
+        let mut view = ViewReducer::new(session, "epoch".into());
+        view.apply(SessionEvent::new(
+            session,
+            1,
+            SessionEventKind::ToolStarted {
+                tool_call_id: "runtime".into(),
+                name: "runtime_exec".into(),
+                input: serde_json::json!({"code": code, "action": "inspect history"}),
+                input_ref: None,
+                parent_tool_call_id: None,
+            },
+        ));
+        assert!(
+            view.snapshot().rows.iter().any(|row| matches!(
+                &row.body,
+                RowBody::Tool { name, .. } if name == expected
+            )),
+            "expected {expected:?} for {code:?}"
+        );
+    }
+}
+
+#[test]
 fn nested_runtime_exec_steps_track_parent_wire_id_depth_and_grouping_scope() {
     let session = Uuid::new_v4();
     let events = vec![
