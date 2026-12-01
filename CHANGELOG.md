@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.23.4)
 
+- Action details diffs show one line-number column with color-only change
+  indicators by default. Press `g` to toggle the expanded gutter with both
+  line numbers and `+`/`−` markers.
 - Context compaction now waits for your next message, as Claude Code does,
   instead of summarizing as soon as an answer crosses the threshold, so a
   session you leave is not compacted. Set `[compaction] after_answer = true`

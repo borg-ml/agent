@@ -156,7 +156,13 @@ impl Transcript {
     ) -> Vec<Line<'static>> {
         let gutter = body_gutter(nested);
         if mode.focused {
-            return rendering::tool_detail_lines(language, source, width, gutter);
+            return rendering::tool_detail_lines(
+                language,
+                source,
+                width,
+                gutter,
+                self.expanded_diff_gutter,
+            );
         }
         if !mode.cacheable {
             return rendering::tool_body_lines(language, source, width, gutter);
@@ -637,6 +643,7 @@ struct Transcript {
     local_minute_cache: HashMap<i64, String>,
     pub(crate) wrap_action_rows: bool,
     pub(crate) show_action_done_at: bool,
+    expanded_diff_gutter: bool,
     tool_click_behavior: ToolClickBehavior,
     user_label: String,
     assistant_label: String,
@@ -704,6 +711,7 @@ impl Default for Transcript {
             local_minute_cache: HashMap::new(),
             wrap_action_rows: false,
             show_action_done_at: false,
+            expanded_diff_gutter: false,
             tool_click_behavior: ToolClickBehavior::Fullscreen,
             user_label: "user".to_string(),
             assistant_label: "borg".to_string(),
@@ -1503,6 +1511,12 @@ impl Transcript {
             }
             _ => None,
         }
+    }
+
+    fn inspector_has_diff(&self, index: usize) -> bool {
+        matches!(self.order.get(index), Some(TranscriptEntry::Operation(operation))
+            if operation.input.iter().chain(&operation.output)
+                .any(|view| !view.is_blank() && rendering::is_diff_view(&view.language)))
     }
 
     fn action_is_expandable(&self, index: usize) -> bool {
@@ -3004,22 +3018,30 @@ impl Transcript {
         if let Some(index) = focused_tool
             && let Some((name, complete)) = self.inspector_heading(index)
         {
-            lines.extend(markdown::wrap_markdown_spans(
-                &[
-                    Span::styled(
-                        "  Action details",
-                        Style::default()
-                            .fg(BORG_ORANGE)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!(" · {name} · {}", if complete { "complete" } else { "live" }),
-                        Style::default().fg(Color::Gray),
-                    ),
-                    Span::styled(" · Esc to return", Style::default().fg(Color::DarkGray)),
-                ],
-                width,
-            ));
+            let mut heading = vec![
+                Span::styled(
+                    "  Action details",
+                    Style::default()
+                        .fg(BORG_ORANGE)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" · {name} · {}", if complete { "complete" } else { "live" }),
+                    Style::default().fg(Color::Gray),
+                ),
+                Span::styled(" · Esc to return", Style::default().fg(Color::DarkGray)),
+            ];
+            if self.inspector_has_diff(index) {
+                heading.push(Span::styled(
+                    if self.expanded_diff_gutter {
+                        " · g: compact gutter"
+                    } else {
+                        " · g: expand gutter"
+                    },
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            lines.extend(markdown::wrap_markdown_spans(&heading, width));
             lines.push(Line::default());
         }
         let director_prompt_row = self.director_prompt_row();

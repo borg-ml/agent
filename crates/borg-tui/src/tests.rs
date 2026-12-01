@@ -131,7 +131,7 @@ fn inline_diff_preview_stops_early_but_inspector_keeps_every_line() {
     let inline = rendering::tool_body_lines("diff", &diff, 80, "  │ ");
     assert_eq!(inline.len(), 19);
     assert!(inline.last().unwrap().to_string().contains("more lines"));
-    let full = rendering::tool_detail_lines("diff", &diff, 80, "  │ ");
+    let full = rendering::tool_detail_lines("diff", &diff, 80, "  │ ", false);
     assert!(full.len() > 50);
     assert!(
         !full
@@ -15278,7 +15278,7 @@ fn focused_tool_inspector_isolates_one_tool_and_forces_its_live_body_open() {
         detail: "config.toml".to_string(),
         input: Some(OperationView::new(
             "diff:toml".to_string(),
-            "@@ -1 +1 @@\n-enabled = false\n+enabled = true".to_string(),
+            "@@ -10,2 +20,2 @@\n-enabled = false\n+enabled = true\n context = true".to_string(),
         )),
         output: None,
         payload_refs: Vec::new(),
@@ -15304,11 +15304,40 @@ fn focused_tool_inspector_isolates_one_tool_and_forces_its_live_body_open() {
         "{rendered}"
     );
     assert!(rendered.contains("Editing…"), "{rendered}");
-    assert!(rendered.contains("enabled = true"), "{rendered}");
+    assert!(rendered.contains("g: expand gutter"), "{rendered}");
+    let compact_rows = lines.iter().filter(|line| line.to_string().contains(" = "));
+    for (line, (text, background)) in compact_rows.zip([
+        ("  10│ enabled = false", Some(rendering::DIFF_REMOVED_BG)),
+        ("  20│ enabled = true", Some(rendering::DIFF_ADDED_BG)),
+        ("  21│ context = true", None),
+    ]) {
+        assert_eq!(line.to_string(), text);
+        assert_eq!(line.style.bg, background);
+    }
+    assert!(rendered.contains("  21│ context = true"), "{rendered}");
     assert!(!rendered.contains("conversation context"), "{rendered}");
     assert!(!rendered.contains("unrelated-tool"), "{rendered}");
     assert_eq!(tool_rows.len(), 1);
     assert_eq!(tool_rows[0].0, 2);
+
+    transcript.expanded_diff_gutter = true;
+    let expanded = transcript
+        .render_tool_for_cache(2, 100, 24)
+        .0
+        .iter()
+        .map(Line::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(expanded.contains("g: compact gutter"), "{expanded}");
+    assert!(
+        expanded.contains("10      │ − enabled = false"),
+        "{expanded}"
+    );
+    assert!(expanded.contains("20 │ + enabled = true"), "{expanded}");
+    assert!(
+        expanded.contains("11   21 │   context = true"),
+        "{expanded}"
+    );
 }
 
 #[test]
@@ -17164,24 +17193,25 @@ fn copying_code_keeps_its_trailing_whitespace_and_drops_hover_padding() {
 fn wrapped_numbered_diff_copy_excludes_the_continuous_gutter() {
     let row = "const value = original_value + another_value + a_final_value;";
     for marker in ["+", "-", " "] {
-        let lines = rendering::tool_body_lines(
-            "diff:rs",
-            &format!("@@ -12345 +67890 @@\n{marker}{row}"),
-            40,
-            "  │ ",
-        );
-        assert!(lines.len() > 1);
-        assert!(lines[1..].iter().all(is_wrapped_code_continuation));
-        let copied = selected_transcript_text(
-            &lines,
-            TranscriptPoint { row: 0, column: 0 },
-            TranscriptPoint {
-                row: lines.len() - 1,
-                column: usize::MAX,
-            },
-        )
-        .unwrap();
-        assert_eq!(copied, row);
+        let diff = format!("@@ -12345 +67890 @@\n{marker}{row}");
+        for lines in [
+            rendering::tool_body_lines("diff:rs", &diff, 40, "  │ "),
+            rendering::tool_detail_lines("diff:rs", &diff, 40, "  │ ", false),
+            rendering::tool_detail_lines("diff:rs", &diff, 40, "  │ ", true),
+        ] {
+            assert!(lines.len() > 1);
+            assert!(lines[1..].iter().all(is_wrapped_code_continuation));
+            let copied = selected_transcript_text(
+                &lines,
+                TranscriptPoint { row: 0, column: 0 },
+                TranscriptPoint {
+                    row: lines.len() - 1,
+                    column: usize::MAX,
+                },
+            )
+            .unwrap();
+            assert_eq!(copied, row);
+        }
     }
 }
 
@@ -19118,7 +19148,7 @@ fn fullscreen_diff_preserves_wide_changed_lines() {
         "界".repeat(100),
         "x".repeat(120)
     );
-    let lines = rendering::tool_detail_lines("diff:rust", &source, 60, "  │ ");
+    let lines = rendering::tool_detail_lines("diff:rust", &source, 60, "  │ ", false);
     let rendered = lines.iter().map(Line::to_string).collect::<Vec<_>>().join(
         "
 ",

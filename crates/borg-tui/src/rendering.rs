@@ -84,6 +84,10 @@ pub(super) fn code_block_lines(language: &str, source: &str, width: usize) -> Ve
     }
 }
 
+pub(super) fn is_diff_view(language: &str) -> bool {
+    matches!(language.split(':').next(), Some("diff" | "patch" | "udiff"))
+}
+
 pub(super) fn tool_body_lines(
     language: &str,
     source: &str,
@@ -92,7 +96,7 @@ pub(super) fn tool_body_lines(
 ) -> Vec<Line<'static>> {
     let prefix_width = UnicodeWidthStr::width(prefix);
     let content_width = width.saturating_sub(prefix_width).max(1);
-    let is_diff = matches!(language.split(':').next(), Some("diff" | "patch" | "udiff"));
+    let is_diff = is_diff_view(language);
     let (mut lines, mut hidden) = if is_diff {
         // Highlighting a whole command's diff output only to keep its first
         // rows made the first render of a busy agent take seconds.
@@ -148,14 +152,17 @@ pub(super) fn tool_detail_lines(
     source: &str,
     width: usize,
     prefix: &str,
+    expanded_diff_gutter: bool,
 ) -> Vec<Line<'static>> {
-    let content_width = width.saturating_sub(UnicodeWidthStr::width(prefix)).max(1);
     let (language, source_language) = language
         .split_once(":")
         .map_or((language, None), |(kind, source)| (kind, Some(source)));
+    let compact_diff = !expanded_diff_gutter && is_diff_view(language);
+    let prefix = if compact_diff { "  " } else { prefix };
+    let content_width = width.saturating_sub(UnicodeWidthStr::width(prefix)).max(1);
     let lines = match language {
         "diff" | "patch" | "udiff" => {
-            unified_diff_lines(source, content_width, source_language, true)
+            unified_diff_lines(source, content_width, source_language, true, compact_diff)
         }
         "command" | "text" => plain_lines(source, content_width),
         "json" => json_tree_lines(source, content_width)
@@ -647,14 +654,14 @@ fn diff_lines(source: &str, width: usize, source_language: Option<&str>) -> Vec<
     {
         split_diff_lines(source, width, source_language)
     } else {
-        unified_diff_lines(source, width, source_language, false)
+        unified_diff_lines(source, width, source_language, false, false)
     }
 }
 
 /// Split panes clip, so a row wider than its pane uses the wrapping view.
 fn diff_fits_split_panes(source: &str, width: usize) -> bool {
     let pane = width.saturating_sub(3) / 2;
-    let content = pane.saturating_sub(diff_number_width(source) + 5);
+    let content = pane.saturating_sub(diff_number_width(source).max(DIFF_NUMBER_WIDTH) + 5);
     source
         .lines()
         .filter(|line| !line.starts_with("+++") && !line.starts_with("---"))
@@ -682,10 +689,16 @@ fn unified_diff_lines(
     width: usize,
     source_language: Option<&str>,
     wrap: bool,
+    compact: bool,
 ) -> Vec<Line<'static>> {
     let mut output = Vec::new();
     let (mut old_line, mut new_line) = (None, None);
     let number_width = diff_number_width(source);
+    let number_width = if compact {
+        number_width
+    } else {
+        number_width.max(DIFF_NUMBER_WIDTH)
+    };
     let (syntaxes, theme) = syntax_assets();
     let mut highlighter = source_language
         .and_then(|language| syntax_for_language(syntaxes, language))
@@ -775,6 +788,7 @@ fn unified_diff_lines(
             width,
             show_line_numbers,
             number_width,
+            compact,
         ));
     }
     output
@@ -794,8 +808,12 @@ fn highlighted_diff_lines(
     width: usize,
     show_line_numbers: bool,
     number_width: usize,
+    compact: bool,
 ) -> Vec<Line<'static>> {
-    let prefix = if show_line_numbers {
+    let prefix = if compact {
+        // Use the destination line, except for deletions which only have a source line.
+        format!("{}│ ", diff_number(new_number.or(old_number), number_width))
+    } else if show_line_numbers {
         format!(
             "{} {} │ {marker} ",
             diff_number(old_number, number_width),
@@ -804,9 +822,9 @@ fn highlighted_diff_lines(
     } else {
         format!("{marker} ")
     };
-    let marker_color = match marker {
-        '+' => Color::LightGreen,
-        '−' => Color::LightRed,
+    let marker_color = match (compact, marker) {
+        (false, '+') => Color::LightGreen,
+        (false, '−') => Color::LightRed,
         _ => Color::DarkGray,
     };
     let base_style = background
@@ -827,7 +845,9 @@ fn highlighted_diff_lines(
     ));
     // Continuations use the code view's `┊` gutter, which copy rejoins.
     let continuation = Span::styled(
-        if show_line_numbers {
+        if compact {
+            format!("{}┊ ", " ".repeat(number_width))
+        } else if show_line_numbers {
             // Keep the number-column separator in place on every visual row.
             format!(
                 "{} {} │ ┊ ",
@@ -942,7 +962,7 @@ fn split_diff_lines(
     source_language: Option<&str>,
 ) -> Vec<Line<'static>> {
     let pane = width.saturating_sub(3) / 2;
-    let number_width = diff_number_width(source);
+    let number_width = diff_number_width(source).max(DIFF_NUMBER_WIDTH);
     let mut output = Vec::new();
     let mut pending_removed: VecDeque<(Option<usize>, &str)> = VecDeque::new();
     let (mut old_line, mut new_line) = (None, None);
@@ -1313,7 +1333,7 @@ fn diff_number_width(source: &str) -> usize {
             new_line = Some(line + 1);
         }
     }
-    largest.to_string().len().max(DIFF_NUMBER_WIDTH)
+    largest.to_string().len()
 }
 
 fn diff_number(number: Option<usize>, width: usize) -> String {
@@ -1399,6 +1419,7 @@ mod tests {
                     width,
                     Some("rs"),
                     true,
+                    false,
                 );
                 assert!(lines.len() > 1, "fixture must wrap");
                 let divider = lines[0].spans[0].content.find('│').unwrap();
@@ -1674,7 +1695,13 @@ mod tests {
             let stream = Instant::now();
             for line in &lines {
                 let started = Instant::now();
-                std::hint::black_box(super::tool_detail_lines("reasoning", &partial, width, "> "));
+                std::hint::black_box(super::tool_detail_lines(
+                    "reasoning",
+                    &partial,
+                    width,
+                    "> ",
+                    false,
+                ));
                 last = started.elapsed();
                 partial.push_str(line);
                 partial.push('\n');

@@ -13109,6 +13109,18 @@ impl BorgTerminal {
             self.close_tool_inspector();
             return Ok(UiAction::None);
         }
+        if key.code == KeyCode::Char('g')
+            && key.modifiers == KeyModifiers::NONE
+            && self
+                .focused_tool
+                .is_some_and(|index| self.transcript.inspector_has_diff(index))
+        {
+            self.transcript.expanded_diff_gutter = !self.transcript.expanded_diff_gutter;
+            self.text_selection = None;
+            self.pending_transcript_click = None;
+            self.invalidate_transcript_render_cache();
+            return Ok(UiAction::None);
+        }
         if key.code == KeyCode::Esc
             && key.modifiers == KeyModifiers::NONE
             && !slash_matches(self.slash_query()).is_empty()
@@ -13950,6 +13962,7 @@ fn fresh_transcript_like(previous: &Transcript) -> Transcript {
         },
         image_cell: previous.image_cell,
         show_action_done_at: previous.show_action_done_at,
+        expanded_diff_gutter: previous.expanded_diff_gutter,
         tool_click_behavior: previous.tool_click_behavior,
         user_label: previous.user_label.clone(),
         assistant_label: previous.assistant_label.clone(),
@@ -16772,6 +16785,7 @@ fn is_numbered_code_row(line: &Line<'static>) -> bool {
     content[..bar]
         .chars()
         .any(|character| character.is_ascii_digit())
+        || (content == " │ " && gutter.style.add_modifier.contains(Modifier::BOLD))
 }
 
 fn is_code_gutter_row(line: &Line<'static>) -> bool {
@@ -16874,6 +16888,11 @@ fn selection_line_ranges(line: &Line<'static>) -> Vec<(usize, usize)> {
 }
 
 fn diff_selection_ranges(line: &Line<'static>) -> Option<Vec<(usize, usize)>> {
+    if code_gutter_span(line).is_some_and(|(_, gutter)| gutter.content.ends_with("│ "))
+        || is_wrapped_code_continuation(line)
+    {
+        return None;
+    }
     let markers = ["│ + ", "│ − ", "│   ", "+ ", "− "];
     let mut span_start = 0usize;
     let mut starts = Vec::new();
