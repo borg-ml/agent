@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.23.4)
+## Unreleased (since 0.23.5)
+
+## 0.23.5 (2026-12-01)
 
 - Action details diffs show one line-number column with color-only change
   indicators by default. Press `g` to toggle the expanded gutter with both
