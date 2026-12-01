@@ -43,6 +43,11 @@ Git comparison.
 - Keep repeated tool-call groups of 5 or more collapsed by default when a new
   in-flight call of the same type joins the group.
 
+- Borg can reopen sessions when its local PostgreSQL cluster gets stuck
+  shutting down during crash recovery.
+- Updated the remote connection signing dependency `ed25519-dalek` to
+  address RUSTSEC-2026-0620.
+
 ## 0.23.3 (2026-11-29)
 
 - Official banked quota reset support for OpenAI Codex / GPT and Anthropic
