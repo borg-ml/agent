@@ -160,7 +160,7 @@ const DICTATION_SETUP_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const DICTATION_CACHE_LOCK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const DICTATION_CACHE_LOCK_STALE_AFTER: Duration = Duration::from_secs(2 * 60 * 60);
 const RECORDER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
-const MAX_RECORDER_STDERR_BYTES: usize = 16 * 1024;
+const MAX_STDERR_BYTES: usize = 16 * 1024;
 const MAX_AUDIO_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
@@ -296,13 +296,6 @@ pub async fn ensure_backend(config: LocalDictationConfig) -> Result<LocalDictati
         });
     }
 
-    if endpoint_reachable(&config.base_url).await {
-        return Ok(LocalDictationBackend {
-            config,
-            _service: None,
-        });
-    }
-
     let installed = timeout(
         DICTATION_SETUP_TIMEOUT,
         ensure_installed(
@@ -314,14 +307,18 @@ pub async fn ensure_backend(config: LocalDictationConfig) -> Result<LocalDictati
     )
     .await
     .context("timed out installing the local Parakeet dictation backend")??;
-    start_managed_backend(config.for_managed_backend(), installed, 5092).await
+    start_managed_backend(config.for_managed_backend(), installed).await
 }
 
 async fn start_managed_backend(
     mut config: LocalDictationConfig,
     installed: InstalledDictation,
-    port: u16,
 ) -> Result<LocalDictationBackend> {
+    // The pinned server can't report which port it bound with --port 0.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .context("could not allocate a local Parakeet port")?
+        .local_addr()?
+        .port();
     config.base_url = format!("http://127.0.0.1:{port}");
     let mut child = Command::new(&installed.server_bin)
         .arg("--model")
@@ -332,7 +329,7 @@ async fn start_managed_backend(
         .arg(port.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .with_context(|| {
@@ -342,9 +339,22 @@ async fn start_managed_backend(
             )
         })?;
 
+    let mut stderr = tokio::spawn(read_child_stderr(
+        child
+            .stderr
+            .take()
+            .context("local Parakeet stderr pipe was unavailable")?,
+        true,
+    ));
     if let Err(error) = wait_for_endpoint(&config.base_url, &mut child).await {
         child.kill().await.ok();
         child.wait().await.ok();
+        if let Ok(Ok(output)) = timeout(Duration::from_secs(1), &mut stderr).await
+            && let Some(detail) = output.lines().rev().find(|line| !line.trim().is_empty())
+        {
+            return Err(error.context(format!("local Parakeet setup failed: {detail}")));
+        }
+        stderr.abort();
         return Err(error);
     }
 
@@ -825,26 +835,9 @@ fn dictation_install_dir() -> Result<PathBuf> {
     bail!("automatic Parakeet dictation setup is not supported on this platform")
 }
 
-async fn endpoint_reachable(base_url: &str) -> bool {
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(1))
-        .build()
-    else {
-        return false;
-    };
-    endpoint_reachable_with_client(&client, base_url).await
-}
-
-async fn endpoint_reachable_with_client(client: &reqwest::Client, base_url: &str) -> bool {
-    client
-        .get(format!("{base_url}/v1/audio/transcriptions"))
-        .send()
-        .await
-        .is_ok()
-}
-
 async fn wait_for_endpoint(base_url: &str, child: &mut Child) -> Result<()> {
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(1))
         .build()
         .context("failed to create the local Parakeet health client")?;
@@ -856,7 +849,12 @@ async fn wait_for_endpoint(base_url: &str, child: &mut Child) -> Result<()> {
         {
             bail!("local Parakeet server exited before becoming ready (status {status})");
         }
-        if endpoint_reachable_with_client(&client, base_url).await {
+        if client
+            .get(format!("{base_url}/health"))
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success())
+        {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -1223,7 +1221,7 @@ impl LocalDictationRecorder {
             .stderr
             .take()
             .context("microphone recorder stderr pipe was unavailable")?;
-        let stderr_task = tokio::spawn(read_recorder_stderr(stderr));
+        let stderr_task = tokio::spawn(read_child_stderr(stderr, false));
         Ok(Self {
             child,
             audio_path,
@@ -1254,14 +1252,13 @@ impl LocalDictationRecorder {
         match transcribe(&config, self.audio_path.as_ref()).await {
             Err(error)
                 if config.requires_setup()
-                    && error
-                        .downcast_ref::<DictationServerError>()
-                        .is_some_and(|failure| failure.status.is_server_error()) =>
+                    && (error
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(reqwest::Error::is_connect)
+                        || error
+                            .downcast_ref::<DictationServerError>()
+                            .is_some_and(|failure| failure.status.is_server_error())) =>
             {
-                let port = std::net::TcpListener::bind("127.0.0.1:0")
-                    .context("reserve dictation recovery port")?
-                    .local_addr()?
-                    .port();
                 let installed = ensure_installed(
                     config.managed_model_path.as_deref(),
                     config.model_choice,
@@ -1270,10 +1267,10 @@ impl LocalDictationRecorder {
                 )
                 .await?;
                 let fallback =
-                    start_managed_backend(config.for_managed_backend(), installed, port).await?;
+                    start_managed_backend(config.for_managed_backend(), installed).await?;
                 transcribe(&fallback.config, self.audio_path.as_ref())
                     .await
-                    .context("dictation recovery after local server error")
+                    .context("dictation retry on a fresh local server failed")
             }
             result => result,
         }
@@ -1311,7 +1308,7 @@ fn recording_tempfile() -> Result<tempfile::NamedTempFile> {
     }
 }
 
-async fn read_recorder_stderr(mut reader: impl AsyncRead + Unpin) -> String {
+async fn read_child_stderr(mut reader: impl AsyncRead + Unpin, keep_tail: bool) -> String {
     let mut output = Vec::new();
     let mut truncated = false;
     let mut buffer = [0_u8; 4096];
@@ -1319,7 +1316,14 @@ async fn read_recorder_stderr(mut reader: impl AsyncRead + Unpin) -> String {
         if read == 0 {
             break;
         }
-        let remaining = MAX_RECORDER_STDERR_BYTES.saturating_sub(output.len());
+        if keep_tail {
+            // The bind error comes after the model's startup logs.
+            let excess = (output.len() + read).saturating_sub(MAX_STDERR_BYTES);
+            output.drain(..excess);
+            output.extend_from_slice(&buffer[..read]);
+            continue;
+        }
+        let remaining = MAX_STDERR_BYTES.saturating_sub(output.len());
         let keep = remaining.min(read);
         output.extend_from_slice(&buffer[..keep]);
         truncated |= keep < read;
@@ -1417,8 +1421,11 @@ async fn transcribe(config: &LocalDictationConfig, path: &std::path::Path) -> Re
         .part("file", part)
         .text("model", config.model.clone())
         .text("response_format", "json");
-    let client = reqwest::Client::builder()
-        .timeout(DICTATION_TIMEOUT)
+    let mut client = reqwest::Client::builder().timeout(DICTATION_TIMEOUT);
+    if config.requires_setup() {
+        client = client.no_proxy();
+    }
+    let client = client
         .build()
         .context("failed to create local dictation client")?;
     let mut request = client

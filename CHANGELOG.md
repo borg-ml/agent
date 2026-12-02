@@ -5,6 +5,11 @@ Git comparison.
 
 ## Unreleased (since 0.24.0)
 
+- Managed dictation starts Parakeet on a private localhost port instead of
+  trusting whatever is on port 5092. If the local server disconnects while
+  transcribing, Borg retries the same recording on a fresh server. Explicit
+  dictation endpoints are unchanged.
+
 - A stalled host tunnel no longer gets the Borg Remote host killed with every
   session it hosts. The host's heartbeat waited without limit to queue a frame
   on the tunnel, so when the tunnel stalled the queue stayed full, the systemd
