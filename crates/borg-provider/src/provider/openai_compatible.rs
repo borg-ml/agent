@@ -1281,17 +1281,7 @@ fn model_message_wire_values(message: &ModelMessage, deepseek_model: bool) -> Ve
                 "type": "text",
                 "text": format!("Image output of tool call {tool_call_id}:")
             })];
-            blocks.extend(attachments.iter().map(|attachment| {
-                json!({
-                    "type": "image_url",
-                    "image_url": {
-                        "url": format!(
-                            "data:{};base64,{}",
-                            attachment.media_type, attachment.data_base64
-                        )
-                    }
-                })
-            }));
+            blocks.extend(attachments.iter().map(image_url_block));
             vec![
                 json!({ "role": "tool", "tool_call_id": tool_call_id, "content": content }),
                 json!({ "role": "user", "content": blocks }),
@@ -1385,6 +1375,12 @@ fn compatible_wire_messages(messages: &[ModelMessage], deepseek_model: bool) -> 
     wire
 }
 
+fn image_url_block(attachment: &borg_core::ModelInputAttachment) -> Value {
+    let (media_type, data) =
+        crate::image_tiles::fit(&attachment.media_type, &attachment.data_base64, u32::MAX);
+    json!({ "type": "image_url", "image_url": { "url": format!("data:{media_type};base64,{data}") } })
+}
+
 fn model_message_wire_value(message: &ModelMessage, deepseek_model: bool) -> Value {
     let mut wire = match message {
         ModelMessage::User {
@@ -1392,17 +1388,7 @@ fn model_message_wire_value(message: &ModelMessage, deepseek_model: bool) -> Val
             attachments,
         } if !attachments.is_empty() => {
             let mut blocks = vec![json!({ "type": "text", "text": content })];
-            blocks.extend(attachments.iter().map(|attachment| {
-                json!({
-                    "type": "image_url",
-                    "image_url": {
-                        "url": format!(
-                            "data:{};base64,{}",
-                            attachment.media_type, attachment.data_base64
-                        )
-                    }
-                })
-            }));
+            blocks.extend(attachments.iter().map(image_url_block));
             json!({ "role": "user", "content": blocks })
         }
         _ => serde_json::to_value(message).expect("model messages are serializable"),

@@ -607,7 +607,11 @@ fn image_blocks(attachments: &[super::ModelInputAttachment]) -> Vec<Value> {
                 })
                 .collect(),
             None => {
-                let (media_type, data) = fitted_image(attachment);
+                let (media_type, data) = crate::image_tiles::fit(
+                    &attachment.media_type,
+                    &attachment.data_base64,
+                    MAX_IMAGE_EDGE,
+                );
                 vec![image_block(&media_type, &data)]
             }
         })
@@ -668,84 +672,6 @@ fn tiled_image(attachment: &super::ModelInputAttachment) -> Option<Vec<(String, 
 /// Anthropic rejects a request when any image exceeds this edge once the
 /// request carries many images, which every long screenshot session does.
 const MAX_IMAGE_EDGE: u32 = 2000;
-/// Smaller attachments that fit are sent as they are.
-const KEEP_ORIGINAL_BYTES: usize = 256 * 1024;
-
-/// The attachment downscaled to fit `MAX_IMAGE_EDGE`, and re-encoded when
-/// large (`crate::image_tiles::encode`) unless that does not make it smaller.
-/// History replays every image on every turn, so results are cached.
-fn fitted_image(attachment: &super::ModelInputAttachment) -> (String, String) {
-    use base64::Engine as _;
-    use std::hash::{Hash, Hasher};
-    let original = || {
-        (
-            attachment.media_type.clone(),
-            attachment.data_base64.clone(),
-        )
-    };
-    let engine = base64::engine::general_purpose::STANDARD;
-    // Image headers sit at the start; decode a prefix to read the size cheaply.
-    let prefix = &attachment.data_base64[..attachment.data_base64.len().min(64 * 1024) / 4 * 4];
-    let dimensions = |bytes: &[u8]| {
-        image::ImageReader::new(std::io::Cursor::new(bytes))
-            .with_guessed_format()
-            .ok()?
-            .into_dimensions()
-            .ok()
-    };
-    let Some((width, height)) = engine
-        .decode(prefix)
-        .ok()
-        .and_then(|bytes| dimensions(&bytes))
-        .or_else(|| dimensions(&engine.decode(&attachment.data_base64).ok()?))
-    else {
-        return original();
-    };
-    let fits = width.max(height) <= MAX_IMAGE_EDGE;
-    if fits && attachment.data_base64.len() <= KEEP_ORIGINAL_BYTES {
-        return original();
-    }
-
-    static CACHE: OnceLock<std::sync::Mutex<HashMap<u64, (String, String)>>> = OnceLock::new();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    attachment.data_base64.hash(&mut hasher);
-    let key = hasher.finish();
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(hit) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
-        return hit.clone();
-    }
-    let Some(image) = engine
-        .decode(&attachment.data_base64)
-        .ok()
-        .and_then(|bytes| image::load_from_memory(&bytes).ok())
-    else {
-        return original();
-    };
-    let image = if fits {
-        image
-    } else {
-        image.resize(
-            MAX_IMAGE_EDGE,
-            MAX_IMAGE_EDGE,
-            image::imageops::FilterType::Triangle,
-        )
-    };
-    let Some((media_type, bytes)) = crate::image_tiles::encode(&image) else {
-        return original();
-    };
-    let data = engine.encode(bytes);
-    let fitted = if fits && data.len() >= attachment.data_base64.len() {
-        original()
-    } else {
-        (media_type.to_string(), data)
-    };
-    let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
-    if cache.len() >= 64 {
-        cache.clear();
-    }
-    cache.insert(key, fitted.clone());
-    fitted
-}
 
 /// For a model that thinks adaptively: whether thinking is required, and the
 /// effort levels it accepts.

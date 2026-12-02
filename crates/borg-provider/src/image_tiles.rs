@@ -1,4 +1,5 @@
-//! A large image as a downscaled overview plus tiles the model sees unscaled.
+//! A large image as a downscaled overview plus tiles the model sees unscaled,
+//! and the image fitting and encoding every provider route shares.
 //!
 //! Providers shrink any single image to about 1.2 megapixels (Anthropic above
 //! a 1568 px edge or ~1.15 MP), so a 4K frame sent whole reaches the model at
@@ -66,7 +67,7 @@ fn edges(length: u32, count: u32) -> impl Iterator<Item = (u32, u32)> {
 /// rendered or photographic frame is five to ten times smaller as JPEG, while
 /// text and flat UI stay lossless where JPEG saves little. Transparency is
 /// kept, since JPEG would flatten it.
-pub(crate) fn encode(image: &DynamicImage) -> Option<(&'static str, Vec<u8>)> {
+pub fn encode(image: &DynamicImage) -> Option<(&'static str, Vec<u8>)> {
     let mut png = Vec::new();
     image
         .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
@@ -86,6 +87,72 @@ pub(crate) fn encode(image: &DynamicImage) -> Option<(&'static str, Vec<u8>)> {
     } else {
         Some(("image/png", png))
     }
+}
+
+/// Attachments that need no downscaling are sent as they are up to this size.
+const KEEP_ORIGINAL_BYTES: usize = 256 * 1024;
+
+/// A base64 image as every provider route sends it: downscaled to fit
+/// `max_edge` and re-encoded with `encode` when large, unless that would not
+/// make it smaller. History replays every image on every request, so results
+/// are cached.
+pub fn fit(media_type: &str, data_base64: &str, max_edge: u32) -> (String, String) {
+    use base64::Engine as _;
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Mutex, OnceLock};
+    let original = || (media_type.to_string(), data_base64.to_string());
+    let engine = base64::engine::general_purpose::STANDARD;
+    // Image headers sit at the start; decode a prefix to read the size cheaply.
+    let prefix = &data_base64[..data_base64.len().min(64 * 1024) / 4 * 4];
+    let Some((width, height)) = engine
+        .decode(prefix)
+        .ok()
+        .and_then(|bytes| dimensions(&bytes))
+        .or_else(|| dimensions(&engine.decode(data_base64).ok()?))
+    else {
+        return original();
+    };
+    let fits = width.max(height) <= max_edge;
+    if fits && data_base64.len() <= KEEP_ORIGINAL_BYTES {
+        return original();
+    }
+
+    type Cache = Mutex<std::collections::HashMap<(u64, u32), (String, String)>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    data_base64.hash(&mut hasher);
+    let key = (hasher.finish(), max_edge);
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(hit) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+        return hit.clone();
+    }
+    let Some(image) = engine
+        .decode(data_base64)
+        .ok()
+        .and_then(|bytes| image::load_from_memory(&bytes).ok())
+    else {
+        return original();
+    };
+    let image = if fits {
+        image
+    } else {
+        image.resize(max_edge, max_edge, FilterType::Triangle)
+    };
+    let Some((sent_type, bytes)) = encode(&image) else {
+        return original();
+    };
+    let data = engine.encode(bytes);
+    let fitted = if fits && data.len() >= data_base64.len() {
+        original()
+    } else {
+        (sent_type.to_string(), data)
+    };
+    let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
+    if cache.len() >= 64 {
+        cache.clear();
+    }
+    cache.insert(key, fitted.clone());
+    fitted
 }
 
 /// The number of image blocks `tile` will produce, without decoding pixels.

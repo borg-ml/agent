@@ -515,7 +515,9 @@ pub(crate) fn request_body(
 }
 
 fn inline_data(attachment: &borg_core::ModelInputAttachment) -> Value {
-    json!({"inlineData": {"mimeType": attachment.media_type, "data": attachment.data_base64}})
+    let (media_type, data) =
+        crate::image_tiles::fit(&attachment.media_type, &attachment.data_base64, u32::MAX);
+    json!({"inlineData": {"mimeType": media_type, "data": data}})
 }
 
 fn take_frame(buffer: &mut Vec<u8>) -> Option<String> {

@@ -932,14 +932,18 @@ impl CodexModelProvider {
                             attachment.media_type.starts_with("image/"),
                             "Codex model attachment must be an image"
                         );
-                        if !image_decodes(attachment) {
+                        let (media_type, data) = crate::image_tiles::fit(
+                            &attachment.media_type,
+                            &attachment.data_base64,
+                            u32::MAX,
+                        );
+                        if !image_decodes(&data) {
                             blocks.push(json!({"type": "input_text", "text":
                                 "An attached image could not be decoded. Please provide a valid image file."}));
                             continue;
                         }
                         blocks.push(
-                            json!({"type": "input_image", "image_url": format!("data:{};base64,{}",
-                            attachment.media_type, attachment.data_base64)}),
+                            json!({"type": "input_image", "image_url": format!("data:{media_type};base64,{data}")}),
                         );
                     }
                     input.push(json!({"role": "user", "content": blocks}));
@@ -1937,13 +1941,15 @@ fn function_call_output(
             attachment.media_type.starts_with("image/"),
             "Codex model tool attachment must be an image"
         );
-        if !image_decodes(attachment) {
+        let (media_type, data) =
+            crate::image_tiles::fit(&attachment.media_type, &attachment.data_base64, u32::MAX);
+        if !image_decodes(&data) {
             invalid += 1;
             continue;
         }
         blocks.push(json!({
             "type": "input_image",
-            "image_url": format!("data:{};base64,{}", attachment.media_type, attachment.data_base64)
+            "image_url": format!("data:{media_type};base64,{data}")
         }));
     }
     if invalid > 0 {
@@ -1954,9 +1960,9 @@ fn function_call_output(
     Ok((output, (!blocks.is_empty()).then_some(Value::Array(blocks))))
 }
 
-fn image_decodes(attachment: &borg_core::ModelInputAttachment) -> bool {
+fn image_decodes(data_base64: &str) -> bool {
     base64::engine::general_purpose::STANDARD
-        .decode(&attachment.data_base64)
+        .decode(data_base64)
         .is_ok_and(|bytes| image::load_from_memory(&bytes).is_ok())
 }
 

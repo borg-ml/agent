@@ -628,8 +628,6 @@ const IMAGE_TILES_KEY: &str = "image_tiles";
 /// model sees. Fitting them here instead makes the scale known and reported.
 const MAX_IMAGE_EDGE: u32 = 1568;
 const MAX_IMAGE_PIXELS: f64 = 1_150_000.0;
-/// A fitted PNG larger than this is sent as JPEG instead.
-const MAX_FITTED_PNG_BYTES: usize = 1024 * 1024;
 
 struct SentImage {
     media_type: String,
@@ -664,10 +662,12 @@ fn fit_image_for_model(media_type: &str, data_base64: &str) -> Option<SentImage>
         })
     };
     if scale >= 1.0 {
+        let (media_type, data_base64) =
+            borg_provider::image_tiles::fit(media_type, data_base64, u32::MAX);
         return Some(SentImage {
-            media_type: media_type.to_string(),
-            data_base64: data_base64.to_string(),
-            size: size(width, height, media_type),
+            size: size(width, height, &media_type),
+            media_type,
+            data_base64,
             scaled: false,
         });
     }
@@ -678,24 +678,7 @@ fn fit_image_for_model(media_type: &str, data_base64: &str) -> Option<SentImage>
         sent_height,
         image::imageops::FilterType::Triangle,
     );
-    let mut encoded = Vec::new();
-    resized
-        .write_to(
-            &mut std::io::Cursor::new(&mut encoded),
-            image::ImageFormat::Png,
-        )
-        .ok()?;
-    let mut sent_type = "image/png";
-    if encoded.len() > MAX_FITTED_PNG_BYTES {
-        encoded.clear();
-        image::DynamicImage::ImageRgb8(resized.to_rgb8())
-            .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
-                &mut std::io::Cursor::new(&mut encoded),
-                85,
-            ))
-            .ok()?;
-        sent_type = "image/jpeg";
-    }
+    let (sent_type, encoded) = borg_provider::image_tiles::encode(&resized)?;
     Some(SentImage {
         media_type: sent_type.to_string(),
         data_base64: engine.encode(&encoded),
