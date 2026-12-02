@@ -5,6 +5,12 @@ Git comparison.
 
 ## Unreleased (since 0.24.0)
 
+- A stalled host tunnel no longer gets the Borg Remote host killed with every
+  session it hosts. The host's heartbeat waited without limit to queue a frame
+  on the tunnel, so when the tunnel stalled the queue stayed full, the systemd
+  watchdog (90 s, SIGKILL) went unfed and systemd killed the host, stopping
+  every running subagent at once. A heartbeat that cannot be queued within
+  15 s now fails and retries, which keeps feeding the watchdog.
 - `await_watchers` called from code in `runtime_exec` now waits. It used to
   return "waiting" at once, because code cannot park the turn, so a
   `while running: await_watchers(...)` loop made thousands of calls a minute

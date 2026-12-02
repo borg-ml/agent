@@ -3372,9 +3372,12 @@ async fn heartbeat(
     session_id: Option<Uuid>,
 ) -> Result<()> {
     let _ = (client, session_id);
-    host_transport::get(config.host_id)?
-        .outbound
-        .send(crate::auth::TunnelFrame::Heartbeat {
+    // A stalled tunnel leaves the bounded outbound queue full; an unbounded wait here would starve the systemd
+    // watchdog and SIGKILL every hosted session, so a heartbeat that cannot be queued fails and is retried.
+    let outbound = host_transport::get(config.host_id)?.outbound;
+    tokio::time::timeout(
+        HOST_HEARTBEAT_INTERVAL,
+        outbound.send(crate::auth::TunnelFrame::Heartbeat {
             heartbeat: HostHeartbeat {
                 name: config.name.clone(),
                 platform: platform(),
@@ -3389,8 +3392,10 @@ async fn heartbeat(
                     platform: platform(),
                 }),
             },
-        })
-        .await?;
+        }),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("host tunnel outbound queue stayed full"))??;
     Ok(())
 }
 
