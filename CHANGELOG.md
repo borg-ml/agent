@@ -5,6 +5,15 @@ Git comparison.
 
 ## Unreleased (since 0.24.0)
 
+- Screenshot-heavy Claude sessions upload several times less per request.
+  Every request resends the images still in history, and large rendered or
+  photographic images (game frames, renders) went out as PNG, some larger than
+  the original after resizing: a session with 12 screenshots sent 23.6 MB of
+  images per request, enough on a busy uplink for requests to fail with
+  `http2 ... protocol error` and retry. Large opaque images and tiles now go
+  as JPEG when that at least halves them (6.4 MB for the same session, and no
+  older screenshots dropped to fit the request limit). Text, flat UI and
+  anything with transparency stay lossless PNG.
 - A `runtime_exec` call no longer hangs behind an earlier call that went to the
   background. Before, the backgrounded call kept the session's Python worker,
   so every later call (even `list_watchers` or the `stop_watcher` that could end

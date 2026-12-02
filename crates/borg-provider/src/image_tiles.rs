@@ -61,12 +61,17 @@ fn edges(length: u32, count: u32) -> impl Iterator<Item = (u32, u32)> {
     (0..count).map(move |i| (i * length / count, (i + 1) * length / count))
 }
 
-fn encode(image: &DynamicImage) -> Option<(&'static str, Vec<u8>)> {
+/// PNG, unless the image is opaque and JPEG at least halves it or the PNG is
+/// over `MAX_PNG_BYTES`. History resends every image on every request, and a
+/// rendered or photographic frame is five to ten times smaller as JPEG, while
+/// text and flat UI stay lossless where JPEG saves little. Transparency is
+/// kept, since JPEG would flatten it.
+pub(crate) fn encode(image: &DynamicImage) -> Option<(&'static str, Vec<u8>)> {
     let mut png = Vec::new();
     image
         .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
         .ok()?;
-    if png.len() <= MAX_PNG_BYTES {
+    if image.color().has_alpha() && image.to_rgba8().pixels().any(|pixel| pixel[3] < u8::MAX) {
         return Some(("image/png", png));
     }
     let mut jpeg = Vec::new();
@@ -76,7 +81,11 @@ fn encode(image: &DynamicImage) -> Option<(&'static str, Vec<u8>)> {
             85,
         ))
         .ok()?;
-    Some(("image/jpeg", jpeg))
+    if png.len() > MAX_PNG_BYTES || jpeg.len() * 2 <= png.len() {
+        Some(("image/jpeg", jpeg))
+    } else {
+        Some(("image/png", png))
+    }
 }
 
 /// The number of image blocks `tile` will produce, without decoding pixels.
@@ -220,5 +229,27 @@ mod tests {
             tile(&png(1920, 1080)).is_none(),
             "a 1080p screenshot is sent whole"
         );
+    }
+
+    /// JPEG would flatten transparency (black backgrounds behind sprites and
+    /// UI assets), so a transparent image stays PNG where an opaque one of the
+    /// same size becomes JPEG.
+    #[test]
+    fn large_opaque_images_become_jpeg_and_transparent_ones_stay_png() {
+        let mut seed = 1_u32;
+        let mut noise = image::RgbaImage::from_fn(800, 800, |_, _| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            image::Rgba([
+                (seed >> 24) as u8,
+                (seed >> 16) as u8,
+                (seed >> 8) as u8,
+                u8::MAX,
+            ])
+        });
+        let media_type =
+            |image: &image::RgbaImage| encode(&DynamicImage::ImageRgba8(image.clone())).unwrap().0;
+        assert_eq!(media_type(&noise), "image/jpeg");
+        noise.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
+        assert_eq!(media_type(&noise), "image/png");
     }
 }

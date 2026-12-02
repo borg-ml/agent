@@ -668,9 +668,12 @@ fn tiled_image(attachment: &super::ModelInputAttachment) -> Option<Vec<(String, 
 /// Anthropic rejects a request when any image exceeds this edge once the
 /// request carries many images, which every long screenshot session does.
 const MAX_IMAGE_EDGE: u32 = 2000;
+/// Smaller attachments that fit are sent as they are.
+const KEEP_ORIGINAL_BYTES: usize = 256 * 1024;
 
-/// The attachment, downscaled to fit `MAX_IMAGE_EDGE` when it is larger.
-/// History replays every image on every turn, so resized copies are cached.
+/// The attachment downscaled to fit `MAX_IMAGE_EDGE`, and re-encoded when
+/// large (`crate::image_tiles::encode`) unless that does not make it smaller.
+/// History replays every image on every turn, so results are cached.
 fn fitted_image(attachment: &super::ModelInputAttachment) -> (String, String) {
     use base64::Engine as _;
     use std::hash::{Hash, Hasher};
@@ -690,12 +693,16 @@ fn fitted_image(attachment: &super::ModelInputAttachment) -> (String, String) {
             .into_dimensions()
             .ok()
     };
-    let size = engine
+    let Some((width, height)) = engine
         .decode(prefix)
         .ok()
         .and_then(|bytes| dimensions(&bytes))
-        .or_else(|| dimensions(&engine.decode(&attachment.data_base64).ok()?));
-    if size.is_none_or(|(width, height)| width.max(height) <= MAX_IMAGE_EDGE) {
+        .or_else(|| dimensions(&engine.decode(&attachment.data_base64).ok()?))
+    else {
+        return original();
+    };
+    let fits = width.max(height) <= MAX_IMAGE_EDGE;
+    if fits && attachment.data_base64.len() <= KEEP_ORIGINAL_BYTES {
         return original();
     }
 
@@ -714,28 +721,24 @@ fn fitted_image(attachment: &super::ModelInputAttachment) -> (String, String) {
     else {
         return original();
     };
-    let resized = image.resize(
-        MAX_IMAGE_EDGE,
-        MAX_IMAGE_EDGE,
-        image::imageops::FilterType::Triangle,
-    );
-    let mut encoded = std::io::Cursor::new(Vec::new());
-    let (media_type, written) = if attachment.media_type == "image/jpeg" {
-        let rgb = image::DynamicImage::ImageRgb8(resized.to_rgb8());
-        (
-            "image/jpeg",
-            rgb.write_to(&mut encoded, image::ImageFormat::Jpeg),
-        )
+    let image = if fits {
+        image
     } else {
-        (
-            "image/png",
-            resized.write_to(&mut encoded, image::ImageFormat::Png),
+        image.resize(
+            MAX_IMAGE_EDGE,
+            MAX_IMAGE_EDGE,
+            image::imageops::FilterType::Triangle,
         )
     };
-    if written.is_err() {
+    let Some((media_type, bytes)) = crate::image_tiles::encode(&image) else {
         return original();
-    }
-    let fitted = (media_type.to_string(), engine.encode(encoded.into_inner()));
+    };
+    let data = engine.encode(bytes);
+    let fitted = if fits && data.len() >= attachment.data_base64.len() {
+        original()
+    } else {
+        (media_type.to_string(), data)
+    };
     let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
     if cache.len() >= 64 {
         cache.clear();
