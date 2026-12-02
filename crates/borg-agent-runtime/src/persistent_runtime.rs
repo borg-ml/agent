@@ -45,6 +45,16 @@ tokio::task_local! {
     // Host calls can re-enter execute_as through another tool. Refuse cycles
     // before taking the process lock, without cancelling the outer execution.
     static RUNTIME_HOST_CALL_CHAIN: Vec<Uuid>;
+    // When the execution that issued the current host call times out.
+    static RUNTIME_EXECUTION_DEADLINE: Instant;
+}
+
+/// Time left before the runtime execution that issued the current host call
+/// times out. Outside a host call, `None`.
+pub(crate) fn execution_time_left() -> Option<Duration> {
+    RUNTIME_EXECUTION_DEADLINE
+        .try_with(|deadline| deadline.saturating_duration_since(Instant::now()))
+        .ok()
 }
 
 /// Host-only execution ancestry. Keep this with a validated originating
@@ -102,6 +112,10 @@ pub(crate) struct PersistentRuntimeResult {
     pub value: Value,
     pub stdout: String,
     pub stderr: String,
+    /// The worker holding the namespace stopped since the previous call, so
+    /// this call started a fresh one; `note` says why and when.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub namespace_reset: bool,
     /// Why this call did not run in the session's persistent namespace.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -237,7 +251,9 @@ struct RuntimeMetadata {
     manifest_activated: bool,
     recovered_from_manifest: bool,
     execution_count: u64,
-    namespace_recovery_pending: bool,
+    /// How the worker that held the live namespace stopped, until the next
+    /// call has started a fresh one (restoring the latest checkpoint) and said so.
+    namespace_lost: Option<String>,
 }
 
 struct PythonProcess {
@@ -343,7 +359,10 @@ impl PersistentRuntimeWorker {
                 )
                 .await?;
             metadata.execution_count = activation.manifest.execution_count;
-            metadata.namespace_recovery_pending = activation.recovered_from_previous_worker;
+            if activation.recovered_from_previous_worker {
+                metadata.namespace_lost =
+                    Some("stopped before this one started (Borg or the session restarted)".into());
+            }
             activation.recovered_from_previous_worker
         } else {
             false
@@ -490,7 +509,7 @@ impl PersistentRuntimeWorker {
             process = self.process.lock() => process,
         };
         let active_job = ActiveJob::claim(&self.active_job);
-        let (result, worker_failed) = {
+        let (result, worker_failed, cancelled, namespace_lost, restored_checkpoint) = {
             let process_exited = if let Some(process) = process.as_mut() {
                 process.child.try_wait()?.is_some()
             } else {
@@ -499,9 +518,19 @@ impl PersistentRuntimeWorker {
             if process_exited {
                 *process = None;
             }
-            let should_recover_namespace =
-                process.is_none() && self.metadata.lock().await.namespace_recovery_pending;
-            let checkpoint_state = if should_recover_namespace {
+            let namespace_lost = if process.is_none() {
+                let mut metadata = self.metadata.lock().await;
+                if process_exited && metadata.namespace_lost.is_none() {
+                    metadata.namespace_lost = Some(format!(
+                        "exited on its own between calls (noticed at {})",
+                        now_utc()
+                    ));
+                }
+                metadata.namespace_lost.clone()
+            } else {
+                None
+            };
+            let checkpoint_state = if namespace_lost.is_some() {
                 if let Some(store) = &self.store {
                     store
                         .runtime_checkpoint(self.session_id, None)
@@ -540,6 +569,7 @@ impl PersistentRuntimeWorker {
                     host,
                 )) => result,
             };
+            let cancelled = cancellation.is_cancelled();
             let worker_failed = result
                 .as_ref()
                 .err()
@@ -550,13 +580,27 @@ impl PersistentRuntimeWorker {
             }
             {
                 let mut metadata = self.metadata.lock().await;
-                if worker_failed {
-                    metadata.namespace_recovery_pending = true;
-                } else if should_recover_namespace {
-                    metadata.namespace_recovery_pending = false;
+                if let Some(error) = result.as_ref().err().filter(|_| worker_failed) {
+                    let cause = if cancelled {
+                        "the call was cancelled".to_string()
+                    } else {
+                        let error = format!("{error:#}");
+                        let line = error.lines().next().unwrap_or_default();
+                        line.chars().take(200).collect()
+                    };
+                    metadata.namespace_lost =
+                        Some(format!("was stopped at {} ({cause})", now_utc()));
+                } else if namespace_lost.is_some() {
+                    metadata.namespace_lost = None;
                 }
             }
-            (result, worker_failed)
+            (
+                result,
+                worker_failed,
+                cancelled,
+                namespace_lost.filter(|_| !worker_failed),
+                checkpoint_state.is_some(),
+            )
         };
 
         let code_hash = format!("sha256:{}", hex::encode(Sha256::digest(code.as_bytes())));
@@ -580,7 +624,43 @@ impl PersistentRuntimeWorker {
         // Publish the durable result before a successor can use this worker.
         drop(active_job);
         drop(process);
-        let mut result = result?;
+        // Without this, the first sign of a restarted worker is a NameError for
+        // every name the model defined earlier.
+        let note = namespace_lost.map(|lost| {
+            format!(
+                "Namespace reset: the previous {} worker {lost}, so this call ran in a fresh one. \
+                 Variables, imports and helpers from earlier calls are gone; re-define what you need.{}",
+                self.runtime,
+                if restored_checkpoint {
+                    " Names saved by the latest borg.checkpoint were restored."
+                } else {
+                    ""
+                }
+            )
+        });
+        let mut result = match result {
+            Ok(result) => PersistentRuntimeResult {
+                namespace_reset: note.is_some(),
+                note,
+                ..result
+            },
+            Err(error) if worker_failed && !cancelled => bail!(
+                "{error:#}. The {} worker was stopped: variables, imports and helpers from \
+                 earlier calls are gone, and the next call starts a fresh one",
+                self.runtime
+            ),
+            Err(error) => {
+                let Some(note) = note else {
+                    return Err(error);
+                };
+                return Err(match error.downcast::<RuntimeExecutionError>() {
+                    Ok(RuntimeExecutionError(error)) => {
+                        RuntimeExecutionError(format!("{note}\n\n{error}")).into()
+                    }
+                    Err(error) => error,
+                });
+            }
+        };
         result.recovered_from_manifest = recovered_from_manifest;
         result.execution_count = execution_count;
         Ok(result)
@@ -598,6 +678,10 @@ impl PersistentRuntimeWorker {
                 .await;
         }
     }
+}
+
+fn now_utc() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 fn python_command() -> String {
@@ -719,7 +803,7 @@ async fn execute_request(
         };
 
         match event {
-            LoopEvent::Timeout => bail!("persistent Python execution timed out"),
+            LoopEvent::Timeout => bail!("runtime_exec timed out after {} ms", timeout.as_millis()),
             LoopEvent::HostDone(call_id, outcome) => {
                 let host_message = match outcome {
                     Ok(result) => json!({
@@ -739,7 +823,10 @@ async fn execute_request(
             }
             LoopEvent::Line(read) => {
                 let bytes = read?;
-                ensure!(bytes > 0, "persistent Python runtime exited unexpectedly");
+                ensure!(
+                    bytes > 0,
+                    "persistent {runtime} runtime exited unexpectedly"
+                );
                 ensure!(
                     line_buf.len() <= MAX_RUNTIME_LINE_BYTES,
                     "persistent runtime message exceeds {MAX_RUNTIME_LINE_BYTES} bytes"
@@ -768,10 +855,13 @@ async fn execute_request(
                         // `RUNTIME_HOST_CALL_CHAIN` task-local ancestry is
                         // inherited by every concurrent call.
                         let host_clone = Arc::clone(&host);
-                        in_flight.push(Box::pin(async move {
-                            let outcome = host_clone.call(&operation, arguments).await;
-                            (call_id, outcome)
-                        }));
+                        in_flight.push(Box::pin(RUNTIME_EXECUTION_DEADLINE.scope(
+                            deadline,
+                            async move {
+                                let outcome = host_clone.call(&operation, arguments).await;
+                                (call_id, outcome)
+                            },
+                        )));
                     }
                     Some("result") => {
                         ensure!(
@@ -810,6 +900,7 @@ async fn execute_request(
                             persistent: true,
                             recovered_from_manifest: false,
                             execution_count: 0,
+                            namespace_reset: false,
                             value: object.remove("value").unwrap_or(Value::Null),
                             stdout: match object.remove("stdout") {
                                 Some(Value::String(stdout)) => stdout,
@@ -1007,8 +1098,38 @@ def _json_safe(value):
         return repr(value)
 
 
+_EXCEPTION_GROUP = getattr(__builtins__, "BaseExceptionGroup", ())
+
+
+def _user_traceback(tb):
+    # Keep the user's frames: from the first one in NAMESPACE (when present;
+    # before it run this worker and asyncio), minus this worker's own frames
+    # (`_run_code`, the borg client's call/wait plumbing).
+    import types
+    entries = []
+    while tb is not None:
+        entries.append(tb)
+        tb = tb.tb_next
+    start = next((i for i, entry in enumerate(entries) if entry.tb_frame.f_globals is NAMESPACE), 0)
+    head = None
+    for entry in reversed(entries[start:]):
+        if entry.tb_frame.f_globals is not globals():
+            head = types.TracebackType(head, entry.tb_frame, entry.tb_lasti, entry.tb_lineno)
+    return head
+
+
 def _format_exception(error):
     import traceback
+    pending, seen = [error], set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        current.__traceback__ = _user_traceback(current.__traceback__)
+        pending += [current.__cause__, current.__context__]
+        if isinstance(current, _EXCEPTION_GROUP):
+            pending += current.exceptions
     return "".join(traceback.format_exception(error))
 
 
@@ -1770,7 +1891,8 @@ NAMESPACE["cua"] = ComputerUse()
 
 
 def _run_code(source, stdout, stderr):
-    tree = ast.parse(source, filename="<borg-runtime>", mode="exec")
+    # Not ast.parse: its frame would show in the SyntaxError traceback.
+    tree = compile(source, "<borg-runtime>", "exec", flags=ast.PyCF_ONLY_AST)
     value = None
     prev_out, prev_err = sys.stdout, sys.stderr
     sys.stdout, sys.stderr = stdout, stderr
@@ -1920,8 +2042,21 @@ function toolArguments(arguments_ = {}) {
 
 function hostCall(operation, arguments_) {
   const id = String(++nextCallId);
+  // A refusal arrives on the stdin handler: keep the caller's frames for it.
+  const site = new Error();
   send({type: "host_call", id, operation, arguments: arguments_ ?? {}});
-  return new Promise((resolve, reject) => pending.set(id, {resolve, reject}));
+  return new Promise((resolve, reject) => pending.set(id, {resolve, reject, site}));
+}
+
+// Only the user's frames: drop this worker's own ([eval]) and Bun internals.
+function formatError(error) {
+  const stack = error && typeof error.stack === "string" ? error.stack : String(error);
+  let lines = stack.split("\n");
+  // Bun prefixes the throwing source line; drop it when that line is ours.
+  if (/\[eval\]:\d+$/.test(lines[0])) lines = lines.slice(lines.indexOf("") + 1);
+  return lines
+    .filter(line => !/^\s+at .*(\[eval\]|\((unknown|native)\)|\((node|internal|native):)/.test(line))
+    .join("\n");
 }
 
 const borg = {
@@ -2107,7 +2242,9 @@ function finalExpressionParts(source) {
   if (!last || /^(const|let|var|function|class|if|for|while|try|catch|switch|throw|return)\b/.test(last)) {
     return null;
   }
-  return {body: lines.slice(0, -1).join("\n"), expression: last};
+  // The body keeps its newline so the expression stays on its own line number.
+  const body = lines.slice(0, -1).join("\n");
+  return {body: body && `${body}\n`, expression: last};
 }
 
 async function execute(source, runtime) {
@@ -2121,20 +2258,20 @@ async function execute(source, runtime) {
     // Make the completion value observable before transpilation, just as it
     // is in JavaScript mode, so discovery/data expressions retain their value.
     const parts = finalExpressionParts(source);
-    const observable = parts ? `${parts.body}\n;resultSlot = (${parts.expression});` : source;
+    const observable = parts ? `${parts.body};resultSlot = (${parts.expression});` : source;
     compiled = tsTranspiler.transformSync(observable);
   }
   const parts = finalExpressionParts(compiled);
-  const synchronous = parts ? `${parts.body}\n;(${parts.expression})` : compiled;
+  const synchronous = parts ? `${parts.body};(${parts.expression})` : compiled;
   const asynchronous = parts
-    ? `(async () => {${parts.body}\nreturn (${parts.expression});})()`
+    ? `(async () => {${parts.body}return (${parts.expression});})()`
     : `(async () => {${compiled}\n})()`;
   let script;
   try {
-    script = new vm.Script(synchronous);
+    script = new vm.Script(synchronous, {filename: "<borg-runtime>"});
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
-    script = new vm.Script(asynchronous);
+    script = new vm.Script(asynchronous, {filename: "<borg-runtime>"});
   }
   context.resultSlot = await script.runInContext(context);
   return context.resultSlot;
@@ -2149,7 +2286,11 @@ input.on("line", async (line) => {
     if (!waiter) return;
     pending.delete(message.id);
     if (message.ok) waiter.resolve(message.result);
-    else waiter.reject(new BorgError(message.error || "Borg host call failed"));
+    else {
+      const error = new BorgError(message.error || "Borg host call failed");
+      error.stack = `${error.name}: ${error.message}\n${waiter.site.stack.split("\n").slice(1).join("\n")}`;
+      waiter.reject(error);
+    }
     return;
   }
   if (message.type !== "execute") return;
@@ -2160,7 +2301,7 @@ input.on("line", async (line) => {
     const value = await execute(message.code || "", message.runtime || "javascript");
     sendResult(message.id, value);
   } catch (error) {
-    send({type: "result", id: message.id, ok: false, error: String(error && error.stack || error), stdout, stderr});
+    send({type: "result", id: message.id, ok: false, error: formatError(error), stdout, stderr});
   }
 });
 "#;
@@ -2184,6 +2325,7 @@ mod tests {
                 "é".repeat(MAX_RUNTIME_RESULT_BYTES)
             ),
             stderr: String::new(),
+            namespace_reset: false,
             note: None,
         };
         let bounded = bound_runtime_result(result);
@@ -2213,6 +2355,7 @@ mod tests {
             execution_count: 1,
             stdout: String::new(),
             stderr: String::new(),
+            namespace_reset: false,
             note: None,
             value: json!({"nodes": [], "borg_attachments": [
                 {"media_type": "image/png", "data_base64": image},
@@ -3086,9 +3229,15 @@ borg = _sdk_module"#
             )
             .await
             .unwrap();
-        for code in [
-            "values[0] += 1; print('receipt before error'); print('warning before error', file=sys.stderr); raise ValueError('example')",
-            "print('receipt before error'); print('warning before error', file=sys.stderr); borg.call('missing', {})",
+        for (code, raised) in [
+            (
+                "values[0] += 1; print('receipt before error'); print('warning before error', file=sys.stderr); raise ValueError('example')",
+                "ValueError: example",
+            ),
+            (
+                "print('receipt before error'); print('warning before error', file=sys.stderr); borg.call('missing', {})",
+                "BorgError: unknown test operation `missing`",
+            ),
         ] {
             let error = runtime
                 .execute(code, None, Arc::new(TestHost))
@@ -3100,6 +3249,14 @@ borg = _sdk_module"#
             let text = error.to_string();
             assert!(text.contains("receipt before error"), "{text}");
             assert!(text.contains("warning before error"), "{text}");
+            // The user's frame and the error, not `_run_code` or the client's
+            // call/wait plumbing (all `File "<string>"`).
+            assert!(
+                text.starts_with(&format!(
+                    "Traceback (most recent call last):\n  File \"<borg-runtime>\", line 1, in <module>\n{raised}\n"
+                )),
+                "{text}"
+            );
             assert_eq!(
                 runtime
                     .execute("answer()", None, Arc::new(TestHost))
@@ -3453,6 +3610,70 @@ borg = _sdk_module"#
             .await
             .expect("runtime should respawn a terminated Python process");
         assert_eq!(restarted.value, json!(42));
+        assert!(restarted.namespace_reset, "{:?}", restarted.note);
+        runtime.stop().await;
+    }
+
+    // A timeout stops the worker. Unless the next result says so, the model
+    // sees only NameErrors for everything it defined before.
+    #[tokio::test]
+    async fn the_first_call_after_a_stopped_worker_reports_the_namespace_reset() {
+        if !python_available().await {
+            return;
+        }
+        let root = tempdir().unwrap();
+        let runtime = PersistentRuntimeWorker::new(root.path().to_path_buf());
+        let host: Arc<dyn RuntimeHost> = Arc::new(TestHost);
+        let sleep = "import time\ntime.sleep(30)";
+        runtime
+            .execute("marker = 1", None, host.clone())
+            .await
+            .unwrap();
+        let timed_out = runtime
+            .execute(sleep, Some(300), host.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            timed_out.contains("timed out after 300 ms")
+                && timed_out.contains("worker was stopped"),
+            "{timed_out}"
+        );
+        let error = runtime
+            .execute("marker", None, host.clone())
+            .await
+            .unwrap_err();
+        assert!(error.is::<RuntimeExecutionError>(), "{error:#}");
+        let error = error.to_string();
+        assert!(
+            error.starts_with("Namespace reset: the previous python worker was stopped at ")
+                && error.contains("(runtime_exec timed out after 300 ms)")
+                && error.contains("NameError: name 'marker' is not defined"),
+            "{error}"
+        );
+        let next = runtime
+            .execute("marker = 2", None, host.clone())
+            .await
+            .unwrap();
+        assert!(
+            !next.namespace_reset && next.note.is_none(),
+            "reported once"
+        );
+
+        runtime
+            .execute(sleep, Some(300), host.clone())
+            .await
+            .unwrap_err();
+        let fresh = runtime.execute("40 + 2", None, host).await.unwrap();
+        assert_eq!(fresh.value, 42);
+        let fresh = serde_json::to_value(&fresh).unwrap();
+        assert_eq!(fresh["namespace_reset"], true);
+        assert!(
+            fresh["note"]
+                .as_str()
+                .is_some_and(|note| note.contains("re-define what you need")),
+            "{fresh}"
+        );
         runtime.stop().await;
     }
 
@@ -3571,6 +3792,20 @@ borg = _sdk_module"#
                 .is_err()
         );
         assert_eq!(effects.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A refusal reads as itself and the caller's frame, not the worker's
+        // stdin handler and Bun's stream internals.
+        let refused = runtime
+            .execute("await borg.call('missing', {})", None, Arc::new(TestHost))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.starts_with("BorgError: unknown test operation `missing`\n    at ")
+                && refused.contains("(<borg-runtime>:1:")
+                && !refused.contains("[eval]")
+                && !refused.contains("node:"),
+            "{refused}"
+        );
         assert_eq!(
             runtime
                 .execute("answer", None, Arc::new(TestHost))

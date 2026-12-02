@@ -5,6 +5,19 @@ Git comparison.
 
 ## Unreleased (since 0.24.0)
 
+- `runtime_exec` says when its namespace was reset. A call that timed out or
+  was cancelled stops the session's Python or Bun worker, and the next call
+  silently started a fresh one, so the model got only `NameError`s for
+  everything it had defined. The first result after such a restart now carries
+  `namespace_reset: true` and a note with the cause and time (a failing call's
+  error starts with it). A `wait_agent` inside `runtime_exec` is capped to the
+  call's remaining time minus 5 seconds, so a long wait no longer times out the
+  call and loses the namespace.
+- `runtime_exec` errors are shorter. Tracebacks show only the code's own frames,
+  not the worker's internals, and a refused Borg call reads as one `BorgError`
+  line under the line that made it, in Python and Bun. The "Runtime dispatched
+  N host call(s) ... query_history" advice appears only when the code made Borg
+  calls.
 - Screenshot-heavy sessions upload several times less per request on every
   provider (Claude, Codex, OpenAI-compatible routes such as OpenRouter, and
   Gemini), as do images Borg's MCP tools hand to Claude Code or Codex. Every

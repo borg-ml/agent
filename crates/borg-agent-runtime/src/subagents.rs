@@ -4059,17 +4059,19 @@ impl AgentToolDispatcher {
                         .await
                 }
             };
-            let mut value = serde_json::to_value(
-                outcome
-                    .map_err(|error| anyhow::anyhow!(
-                        "{error:#}\nRuntime dispatched {} host call(s); completed or in-flight effects may remain. \
-                         Inspect query_history for nested tool receipts with parent_tool_call_id={}, \
-                         then verify affected state (for example list_agents or get_message_status) \
-                         before resuming only unfinished work. Direct code effects may not have tool receipts.",
-                        host.host_calls.load(Ordering::Relaxed),
-                        host.parent_tool_call_id,
-                    ))?,
-            )?;
+            let mut value = serde_json::to_value(outcome.map_err(|error| {
+                let host_calls = host.host_calls.load(Ordering::Relaxed);
+                if host_calls == 0 {
+                    return error;
+                }
+                anyhow::anyhow!(
+                    "{error:#}\nRuntime dispatched {host_calls} host call(s); completed or in-flight effects may remain. \
+                     Inspect query_history for nested tool receipts with parent_tool_call_id={}, \
+                     then verify affected state (for example list_agents or get_message_status) \
+                     before resuming only unfinished work. Direct code effects may not have tool receipts.",
+                    host.parent_tool_call_id,
+                )
+            })?)?;
             let staged = std::mem::take(
                 &mut *host
                     .staged_attachments
@@ -4098,6 +4100,10 @@ impl AgentToolDispatcher {
     }
 }
 
+/// Time a nested `wait_agent` leaves its runtime_exec to deliver the result
+/// and finish the code that waited.
+const NESTED_WAIT_MARGIN: Duration = Duration::from_secs(5);
+
 #[derive(Clone)]
 struct DispatcherRuntimeHost {
     /// This `runtime_exec` call: Borg calls its code makes are its steps.
@@ -4115,8 +4121,26 @@ struct DispatcherRuntimeHost {
 }
 
 impl DispatcherRuntimeHost {
-    async fn call_catalog_tool(&self, name: &str, arguments: Value) -> Result<Value> {
-        let result = self
+    async fn call_catalog_tool(&self, name: &str, mut arguments: Value) -> Result<Value> {
+        // A wait that outlives its runtime_exec times the call out, and that
+        // stops the worker and loses its namespace. End the wait first.
+        let mut capped_ms = None;
+        if name == "wait_agent"
+            && let Some(left) = crate::persistent_runtime::execution_time_left()
+            && let Some(object) = arguments.as_object_mut()
+        {
+            let cap = u64::try_from(left.saturating_sub(NESTED_WAIT_MARGIN).as_millis())
+                .unwrap_or(u64::MAX);
+            let requested = object
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::try_from(wait::DEFAULT_WAIT.as_millis()).unwrap_or(u64::MAX));
+            if requested > cap {
+                object.insert("timeout_ms".into(), json!(cap));
+                capped_ms = Some(cap);
+            }
+        }
+        let mut result = self
             .dispatcher
             .call_from_command(
                 self.parent_tool_call_id.clone(),
@@ -4132,6 +4156,9 @@ impl DispatcherRuntimeHost {
             })
         {
             self.input_woke_wait.store(true, Ordering::Relaxed);
+        }
+        if let (Some(cap), Ok(Value::Object(object))) = (capped_ms, result.as_mut()) {
+            object.insert("timeout_capped_ms".into(), json!(cap));
         }
         result
     }
@@ -12232,7 +12259,7 @@ fn harness_tool_spec() -> Value {
 pub(crate) fn runtime_exec_spec() -> Value {
     tool(
         "runtime_exec",
-        "Execute Python (default) or Bun JavaScript/TypeScript in the session's persistent runtime. All workspace, shell, search, edit, LSP, agent, watcher, goal, plan, history, desktop, and MCP tools live on the preloaded `borg` object (`borg` is already in scope; do not `import borg`). Batch related reads, searches, multi-file edits, writes, and shell verification into a single call with normal code, loops, `borg.batch([...])`, or `borg.aio` (`await asyncio.gather(...)`) instead of one round-trip per action. Variables, imports, and helpers persist across calls; while an earlier call still runs in the background, a new call runs in a fresh temporary worker (its result says so) instead of waiting. Core SDK: `borg.read(path, ...)`, `borg.edit(path, old_text, new_text, replace_all=False)`, `borg.write(path, content, overwrite=True)`, `borg.search(pattern, path=..., literal=False)`, `borg.list(path='.')`/`borg.ls(...)`, `borg.exec(cmd, ...)`/`borg.sh(cmd, ...)`, `borg.image(*paths)` (inspect PNG/JPEG yourself), `borg.tools(query=None)` (discover full signatures), `borg.mcp(name, args)`/`borg.mcp_tools()`, `borg.checkpoint(key, state)`/`borg.restore(key)`, `borg.rlm`, `borg.harness`, `cua.*`, plus every host capability as `borg.<name>(**kwargs)`. Trusted user-authority execution, not a sandbox. Calls auto-background after 10s unless `blocking: true` (nested `wait_agent`/`await_watchers` stay foreground automatically); `async: true` detaches immediately.",
+        "Execute Python (default) or Bun JavaScript/TypeScript in the session's persistent runtime. All workspace, shell, search, edit, LSP, agent, watcher, goal, plan, history, desktop, and MCP tools live on the preloaded `borg` object (`borg` is already in scope; do not `import borg`). Batch related reads, searches, multi-file edits, writes, and shell verification into a single call with normal code, loops, `borg.batch([...])`, or `borg.aio` (`await asyncio.gather(...)`) instead of one round-trip per action. Variables, imports, and helpers persist across calls; while an earlier call still runs in the background, a new call runs in a fresh temporary worker (its result says so) instead of waiting. A call that times out or is cancelled stops the worker: the next result has `namespace_reset: true`. A nested `wait_agent` is capped to the call's remaining timeout minus 5 s (`timeout_capped_ms`). Core SDK: `borg.read(path, ...)`, `borg.edit(path, old_text, new_text, replace_all=False)`, `borg.write(path, content, overwrite=True)`, `borg.search(pattern, path=..., literal=False)`, `borg.list(path='.')`/`borg.ls(...)`, `borg.exec(cmd, ...)`/`borg.sh(cmd, ...)`, `borg.image(*paths)` (inspect PNG/JPEG yourself), `borg.tools(query=None)` (discover full signatures), `borg.mcp(name, args)`/`borg.mcp_tools()`, `borg.checkpoint(key, state)`/`borg.restore(key)`, `borg.rlm`, `borg.harness`, `cua.*`, plus every host capability as `borg.<name>(**kwargs)`. Trusted user-authority execution, not a sandbox. Calls auto-background after 10s unless `blocking: true` (nested `wait_agent`/`await_watchers` stay foreground automatically); `async: true` detaches immediately.",
         json!({
             "type": "object",
             "properties": {

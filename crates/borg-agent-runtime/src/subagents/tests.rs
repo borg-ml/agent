@@ -1026,6 +1026,54 @@ async fn mcp_disconnect_and_shutdown_reap_the_active_runtime_worker() {
     }
 }
 
+// The advisory sends the model to reconcile effects through query_history.
+// After a plain exception in code that made no host call it only buries the
+// real error.
+#[tokio::test]
+async fn runtime_errors_carry_the_host_call_advisory_only_after_host_calls() {
+    let directory = tempdir().unwrap();
+    let dispatcher = AgentToolDispatcher::new(
+        SessionGoalTools::disconnected(),
+        SessionTodoTools::disconnected(),
+        None,
+        crate::LspService::new(directory.path()),
+        CodingProvider::Claude,
+        Uuid::new_v4(),
+        false,
+        None,
+        None,
+        directory.path().to_path_buf(),
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+        crate::native_process::ProcessManager::default(),
+        PermissionMode::FullAccess,
+    );
+    let plain = dispatcher
+        .call("runtime_exec", json!({"code": "raise ValueError('plain')"}))
+        .await
+        .unwrap_err();
+    let plain = format!("{plain:#}");
+    assert!(
+        plain.contains("ValueError: plain") && !plain.contains("host call"),
+        "{plain}"
+    );
+    let dispatched = dispatcher
+        .call(
+            "runtime_exec",
+            json!({"code": "borg.list('.')\nraise ValueError('after a call')"}),
+        )
+        .await
+        .unwrap_err();
+    let dispatched = format!("{dispatched:#}");
+    assert!(
+        dispatched.contains("dispatched 1 host call(s)"),
+        "{dispatched}"
+    );
+}
+
 #[tokio::test]
 async fn workspace_mutations_preserve_authorization_and_file_contents_on_failure() {
     let directory = tempdir().unwrap();
@@ -9843,6 +9891,53 @@ async fn aborted_nested_wait_emits_one_cancelled_completion() {
         tool_call_id: ended_id, is_error: true, parent_tool_call_id, ..
     } if ended_id == tool_call_id && parent_tool_call_id.as_deref() == Some("python-parent")));
     assert!(rx.try_recv().is_err(), "completion must not be duplicated");
+    scratch.discard().await;
+}
+
+// A nested wait that outlived its runtime_exec timed the call out, which
+// stopped the worker and lost every name defined in it.
+#[tokio::test]
+async fn a_nested_wait_agent_returns_before_its_runtime_exec_times_out() {
+    let (directory, scratch, coordinator, root, _) = waiting_team().await;
+    let dispatcher = AgentToolDispatcher::new(
+        SessionGoalTools::disconnected(),
+        SessionTodoTools::disconnected(),
+        Some(coordinator),
+        crate::LspService::new(directory.path()),
+        CodingProvider::Codex,
+        root,
+        true,
+        None,
+        None,
+        directory.path().to_path_buf(),
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+        crate::native_process::ProcessManager::default(),
+        PermissionMode::FullAccess,
+    );
+    let waited = dispatcher
+        .call(
+            "runtime_exec",
+            json!({"code": "marker = 42\nborg.wait_agent(timeout_ms=600000)", "timeout_ms": 6000}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(waited["value"]["reason"], "timeout", "{waited}");
+    assert!(
+        waited["value"]["timeout_capped_ms"]
+            .as_u64()
+            .is_some_and(|cap| cap <= 1000),
+        "{waited}"
+    );
+    let next = dispatcher
+        .call("runtime_exec", json!({"code": "marker"}))
+        .await
+        .unwrap();
+    assert_eq!(next["value"], 42);
+    assert!(next.get("namespace_reset").is_none(), "{next}");
     scratch.discard().await;
 }
 
