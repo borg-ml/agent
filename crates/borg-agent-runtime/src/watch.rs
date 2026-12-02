@@ -214,6 +214,39 @@ impl Watches {
         Some(yielded)
     }
 
+    /// Resolve once any of `watch_ids` that is running now exits or reports.
+    /// Pends forever when none is running; callers check that first.
+    pub async fn next_change(&self, watch_ids: &[Uuid]) {
+        let state = |entries: &BTreeMap<Uuid, WatchEntry>| -> Vec<Option<u64>> {
+            watch_ids
+                .iter()
+                .map(|id| {
+                    entries
+                        .get(id)
+                        .filter(|entry| entry.info.running)
+                        .map(|entry| entry.info.event_count)
+                })
+                .collect()
+        };
+        let start = state(&*self.entries.lock().await);
+        if start.iter().all(Option::is_none) {
+            return std::future::pending().await;
+        }
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if state(&*self.entries.lock().await) != start {
+                return;
+            }
+        }
+    }
+
+    pub async fn any_running(&self, watch_ids: &[Uuid]) -> bool {
+        let entries = self.entries.lock().await;
+        watch_ids
+            .iter()
+            .any(|id| entries.get(id).is_some_and(|entry| entry.info.running))
+    }
+
     /// The active wait, if any. The session loop reads this to decide whether
     /// to skip automatic goal continuation.
     pub fn yielded(&self) -> Option<GoalYield> {

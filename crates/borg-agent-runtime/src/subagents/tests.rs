@@ -496,6 +496,51 @@ async fn an_admitted_actor_start_failure_is_durable_without_a_parent_mirror() {
     scratch.discard().await;
 }
 
+// Code cannot park the turn, so a nested await_watchers that answered
+// "waiting" at once turned a `while running: await` loop into thousands of
+// calls a second. It must block until the watcher settles.
+#[tokio::test]
+async fn a_nested_await_watchers_blocks_until_the_watcher_exits() {
+    let directory = tempdir().unwrap();
+    let session = Uuid::new_v4();
+    let processes = crate::native_process::ProcessManager::default();
+    let (tx, _notices) = tokio::sync::mpsc::channel(32);
+    let watches = crate::watch::Watches::new(processes.clone(), tx, session);
+    let dispatcher = AgentToolDispatcher::new(
+        SessionGoalTools::disconnected(),
+        SessionTodoTools::disconnected(),
+        None,
+        crate::LspService::new(directory.path()),
+        CodingProvider::Claude,
+        session,
+        false,
+        None,
+        None,
+        directory.path().to_path_buf(),
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+        processes,
+        PermissionMode::FullAccess,
+    )
+    .with_watches(watches)
+    .with_watcher_yield(true);
+    let code = "w = borg.watch(label='nap', command='sleep 1', notify_on='exit')\n\
+                calls = 0\n\
+                while borg.list_watchers(watch_ids=[w['watch_id']])[0]['running']:\n\
+                \x20   calls += 1\n\
+                \x20   r = borg.await_watchers(watch_ids=[w['watch_id']], reason='nap')\n\
+                {'calls': calls, 'status': r['status']}";
+    let result = dispatcher
+        .call("runtime_exec", json!({"code": code, "timeout_ms": 30000}))
+        .await
+        .unwrap();
+    assert_eq!(result["value"]["calls"], 1, "{result}");
+    assert_eq!(result["value"]["status"], "watcher_update", "{result}");
+}
+
 // An exec that returns early must be the same kind of retrievable,
 // cancellable job as runtime/tools; stopping it must kill the owned process.
 #[tokio::test]

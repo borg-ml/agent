@@ -5,6 +5,13 @@ Git comparison.
 
 ## Unreleased (since 0.24.0)
 
+- `await_watchers` called from code in `runtime_exec` now waits. It used to
+  return "waiting" at once, because code cannot park the turn, so a
+  `while running: await_watchers(...)` loop made thousands of calls a minute
+  until the user interrupted it. It now blocks until a named watcher exits or
+  reports, input arrives for the session, or the call is 5 seconds from its
+  timeout, and returns `status` (`watcher_update`, `input_pending`, `timeout`,
+  `cancelled` or `not_waiting`) with the watchers' state.
 - `runtime_exec` says when its namespace was reset. A call that timed out or
   was cancelled stops the session's Python or Bun worker, and the next call
   silently started a fresh one, so the model got only `NameError`s for

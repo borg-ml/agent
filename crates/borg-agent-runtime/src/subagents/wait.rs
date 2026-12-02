@@ -478,13 +478,16 @@ impl SubagentCoordinator {
     }
 }
 
-fn input_waiting(input: &Option<watch::Receiver<bool>>) -> bool {
+pub(super) fn input_waiting(input: &Option<watch::Receiver<bool>>) -> bool {
     input.as_ref().is_some_and(|input| *input.borrow())
 }
 
 /// Resolves when input is waiting. A dropped sender can never signal again,
 /// so that case pends instead of spinning.
-async fn input_arrives(input: &mut Option<watch::Receiver<bool>>, reported: &AtomicBool) {
+pub(super) async fn input_arrives(
+    input: &mut Option<watch::Receiver<bool>>,
+    reported: &AtomicBool,
+) {
     if let Some(input) = input {
         while input.wait_for(|pending| !*pending).await.is_ok() {
             if input.wait_for(|pending| *pending).await.is_err() {
