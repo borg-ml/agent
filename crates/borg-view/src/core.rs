@@ -12,6 +12,20 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 const PARAGRAPH_DELIVERY_INTERVAL: Duration = Duration::from_millis(400);
+fn runtime_error_view(preview: Option<&OperationView>, error: &str) -> Option<OperationView> {
+    if let Some(preview) = preview.filter(|_| {
+        !error.contains("\n\nCaptured stdout before failure:")
+            && !error.contains("\n\nCaptured stderr before failure:")
+    }) {
+        Some(OperationView::new(
+            "text",
+            format!("{}\n\n{}", preview.text.trim_end(), error.trim_end()),
+        ))
+    } else {
+        (!error.trim().is_empty()).then(|| OperationView::new("text", error.trim_end()))
+    }
+}
+
 fn local_event_time(event: &SessionEvent) -> String {
     event.created_at.to_rfc3339()
 }
@@ -1969,10 +1983,14 @@ impl TranscriptCore {
                             };
                         }
                     } else {
-                        if !(deferred_command_edit && output_ref.is_some() && output_view.is_some())
+                        if !(deferred_command_edit && output_ref.is_some() && output_view.is_some()
+                            || is_runtime_exec_tool(source_name)
+                                && reported_background_handle.is_some())
                         {
                             *output_view = if is_mcp_resource_probe(source_name) {
                                 None
+                            } else if *is_error && is_runtime_exec_tool(source_name) {
+                                runtime_error_view(output_view.as_ref(), &run_output)
                             } else if *is_error
                                 && !run_output.trim().is_empty()
                                 && completion_presentation
@@ -2334,6 +2352,36 @@ impl TranscriptCore {
                     );
                 }
                 return None;
+            }
+            SessionEventKind::RuntimeToolOutput {
+                tool_call_id,
+                output,
+                is_error,
+            } => {
+                if let Some(&index) = self.tools.get(tool_call_id)
+                    && let Some(call) = self.order.call_mut(index)
+                {
+                    if let Some(is_error) = is_error {
+                        call.output = if *is_error {
+                            runtime_error_view(call.output.as_ref(), output)
+                        } else {
+                            (!output.is_empty()).then(|| OperationView::new("text", output.clone()))
+                        };
+                        call.execution.transition(
+                            if *is_error {
+                                ExecutionState::Failed
+                            } else {
+                                ExecutionState::Complete
+                            },
+                            event.created_at,
+                        );
+                    } else if !call.execution.is_terminal() {
+                        call.output
+                            .get_or_insert_with(|| OperationView::new("text", ""))
+                            .text
+                            .push_str(output);
+                    }
+                }
             }
             SessionEventKind::RuntimeProcessStarted {
                 process_id,

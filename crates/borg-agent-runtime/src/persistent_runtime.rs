@@ -101,6 +101,7 @@ pub(crate) fn inherit_runtime_host_call_chain<F: Future>(
 #[async_trait]
 pub(crate) trait RuntimeHost: Send + Sync {
     async fn call(&self, operation: &str, arguments: Value) -> Result<Value>;
+    async fn output(&self, _output: String) {}
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -781,17 +782,27 @@ async fn execute_request(
     let mut line_buf = Vec::with_capacity(1024);
     type InFlightHostCall = Pin<Box<dyn Future<Output = (String, Result<Value>)> + Send>>;
     let mut in_flight: FuturesUnordered<InFlightHostCall> = FuturesUnordered::new();
+    let mut stdout = crate::secret_scrub::JournalOutputRedactor::default();
+    let mut stderr = crate::secret_scrub::JournalOutputRedactor::default();
+    let mut pending_output = String::new();
+    let mut live_bytes = 0;
+    const LIVE_LIMIT: usize = 128 * 1024;
+    let period = Duration::from_millis(200);
+    let mut output_tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    output_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         enum LoopEvent {
             Timeout,
             Line(std::io::Result<usize>),
             HostDone(String, Result<Value>),
+            OutputReady,
         }
 
         let event = tokio::select! {
             biased;
             _ = &mut timeout_sleep => LoopEvent::Timeout,
+            _ = output_tick.tick(), if !pending_output.is_empty() => LoopEvent::OutputReady,
             Some((call_id, outcome)) = in_flight.next(), if !in_flight.is_empty() => {
                 LoopEvent::HostDone(call_id, outcome)
             }
@@ -803,6 +814,7 @@ async fn execute_request(
         };
 
         match event {
+            LoopEvent::OutputReady => host.output(std::mem::take(&mut pending_output)).await,
             LoopEvent::Timeout => bail!("runtime_exec timed out after {} ms", timeout.as_millis()),
             LoopEvent::HostDone(call_id, outcome) => {
                 let host_message = match outcome {
@@ -862,6 +874,32 @@ async fn execute_request(
                                 (call_id, outcome)
                             },
                         )));
+                    }
+                    Some("output") => {
+                        if live_bytes >= LIVE_LIMIT {
+                            continue;
+                        }
+                        let stream = match object.get("stream").and_then(Value::as_str) {
+                            Some("stdout") => &mut stdout,
+                            Some("stderr") => &mut stderr,
+                            _ => bail!("persistent runtime returned an unknown output stream"),
+                        };
+                        let chunk = object
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let text = stream.push(chunk);
+                        live_bytes += text.len();
+                        if live_bytes <= LIVE_LIMIT {
+                            pending_output.push_str(&text);
+                        }
+                        if live_bytes >= LIVE_LIMIT
+                            || object.get("limited") == Some(&Value::Bool(true))
+                        {
+                            live_bytes = LIVE_LIMIT;
+                            pending_output
+                                .push_str("\n[Live output limit reached; see the final result.]\n");
+                        }
                     }
                     Some("result") => {
                         ensure!(
@@ -1126,7 +1164,8 @@ def _format_exception(error):
         if current is None or id(current) in seen:
             continue
         seen.add(id(current))
-        current.__traceback__ = _user_traceback(current.__traceback__)
+        current.__traceback__ = (None if isinstance(current, BorgError)
+                                 else _user_traceback(current.__traceback__))
         pending += [current.__cause__, current.__context__]
         if isinstance(current, _EXCEPTION_GROUP):
             pending += current.exceptions
@@ -1326,7 +1365,12 @@ class BorgError(RuntimeError):
 def _tool_arguments(arguments=None, fields=None):
     if arguments is not None and not isinstance(arguments, dict):
         raise TypeError("Borg tool arguments must be an object")
-    return {**({} if arguments is None else arguments), **(fields or {})}
+    merged = {**({} if arguments is None else arguments), **(fields or {})}
+    if "async_" in merged:
+        if "async" in merged:
+            raise TypeError("use either async_ or async, not both")
+        merged["async"] = merged.pop("async_")
+    return merged
 
 
 class _AsyncBorg:
@@ -1922,6 +1966,32 @@ def _run_code(source, stdout, stderr):
     return value
 
 
+class _Output(io.StringIO):
+    """Mirror complete lines without making stdout part of the control pipe."""
+
+    def __init__(self, stream):
+        super().__init__()
+        self.stream = stream
+        self.remaining = 64 * 1024
+        self.limited = False
+        self.pending = ""
+
+    def write(self, text):
+        written = super().write(text)
+        if self.limited:
+            return written
+        preview = text[:self.remaining]
+        self.remaining -= len(preview)
+        self.limited = len(preview) < len(text)
+        self.pending += preview
+        if self.limited or "\n" in preview or len(self.pending) >= 4096:
+            with _WRITE_LOCK:
+                _write_raw(_encode_response({"type": "output", "stream": self.stream,
+                                             "text": self.pending, "limited": self.limited}))
+            self.pending = ""
+        return written
+
+
 while True:
     raw_line = _read_line_sync()
     if raw_line is None:
@@ -1930,8 +2000,8 @@ while True:
         message = json.loads(raw_line)
         if message.get("type") != "execute":
             continue
-        stdout = io.StringIO()
-        stderr = io.StringIO()
+        stdout = _Output("stdout")
+        stderr = _Output("stderr")
         try:
             if message.get("bootstrap") is not None:
                 _restore_namespace(message["bootstrap"])
@@ -2021,11 +2091,24 @@ function format(value) {
   try { return JSON.stringify(value); } catch (_) { return String(value); }
 }
 
+function recordOutput(stream, values) {
+  const text = values.map(format).join(" ") + "\n";
+  const length = stream === "stdout" ? stdout.length : stderr.length;
+  if (stream === "stdout") stdout += text;
+  else stderr += text;
+  const limit = 64 * 1024;
+  if (length <= limit) {
+    const preview = text.slice(0, limit - length);
+    send({type: "output", stream, text: preview.replace(/[\uD800-\uDBFF]$/, ""),
+          limited: preview.length < text.length});
+  }
+}
+
 const runtimeConsole = {
-  log: (...values) => { stdout += values.map(format).join(" ") + "\n"; },
-  info: (...values) => { stdout += values.map(format).join(" ") + "\n"; },
-  warn: (...values) => { stderr += values.map(format).join(" ") + "\n"; },
-  error: (...values) => { stderr += values.map(format).join(" ") + "\n"; },
+  log: (...values) => recordOutput("stdout", values),
+  info: (...values) => recordOutput("stdout", values),
+  warn: (...values) => recordOutput("stderr", values),
+  error: (...values) => recordOutput("stderr", values),
 };
 
 class BorgError extends Error {
@@ -2042,14 +2125,13 @@ function toolArguments(arguments_ = {}) {
 
 function hostCall(operation, arguments_) {
   const id = String(++nextCallId);
-  // A refusal arrives on the stdin handler: keep the caller's frames for it.
-  const site = new Error();
   send({type: "host_call", id, operation, arguments: arguments_ ?? {}});
-  return new Promise((resolve, reject) => pending.set(id, {resolve, reject, site}));
+  return new Promise((resolve, reject) => pending.set(id, {resolve, reject}));
 }
 
 // Only the user's frames: drop this worker's own ([eval]) and Bun internals.
 function formatError(error) {
+  if (error instanceof BorgError) return String(error);
   const stack = error && typeof error.stack === "string" ? error.stack : String(error);
   let lines = stack.split("\n");
   // Bun prefixes the throwing source line; drop it when that line is ours.
@@ -2259,7 +2341,12 @@ async function execute(source, runtime) {
     // is in JavaScript mode, so discovery/data expressions retain their value.
     const parts = finalExpressionParts(source);
     const observable = parts ? `${parts.body};resultSlot = (${parts.expression});` : source;
-    compiled = tsTranspiler.transformSync(observable);
+    try {
+      compiled = tsTranspiler.transformSync(observable);
+    } catch (error) {
+      if (!parts) throw error;
+      compiled = tsTranspiler.transformSync(source);
+    }
   }
   const parts = finalExpressionParts(compiled);
   const synchronous = parts ? `${parts.body};(${parts.expression})` : compiled;
@@ -2267,12 +2354,21 @@ async function execute(source, runtime) {
     ? `(async () => {${parts.body}return (${parts.expression});})()`
     : `(async () => {${compiled}\n})()`;
   let script;
-  try {
-    script = new vm.Script(synchronous, {filename: "<borg-runtime>"});
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
-    script = new vm.Script(asynchronous, {filename: "<borg-runtime>"});
+  let parseError;
+  // The last nonblank line is not necessarily one expression: it may
+  // contain a sequence of statements. Try the normal program grammar too.
+  for (const candidate of parts
+    ? [synchronous, asynchronous, compiled, `(async () => {${compiled}\n})()`]
+    : [synchronous, asynchronous]) {
+    try {
+      script = new vm.Script(candidate, {filename: "<borg-runtime>"});
+      break;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      parseError = error;
+    }
   }
+  if (!script) throw parseError;
   context.resultSlot = await script.runInContext(context);
   return context.resultSlot;
 }
@@ -2286,11 +2382,7 @@ input.on("line", async (line) => {
     if (!waiter) return;
     pending.delete(message.id);
     if (message.ok) waiter.resolve(message.result);
-    else {
-      const error = new BorgError(message.error || "Borg host call failed");
-      error.stack = `${error.name}: ${error.message}\n${waiter.site.stack.split("\n").slice(1).join("\n")}`;
-      waiter.reject(error);
-    }
+    else waiter.reject(new BorgError(message.error || "Borg host call failed"));
     return;
   }
   if (message.type !== "execute") return;
@@ -2311,6 +2403,67 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[tokio::test]
+    async fn runtime_streams_stdout_before_returning_its_final_result() {
+        struct HoldingHost {
+            seen: tokio::sync::mpsc::UnboundedSender<String>,
+            release: tokio::sync::Notify,
+        }
+        #[async_trait]
+        impl RuntimeHost for HoldingHost {
+            async fn call(&self, _: &str, _: Value) -> Result<Value> {
+                self.release.notified().await;
+                Ok(Value::Null)
+            }
+            async fn output(&self, output: String) {
+                let _ = self.seen.send(output);
+            }
+        }
+        for (language, code) in [
+            (
+                "python",
+                "print('started'); borg.call('hold'); print('finished')",
+            ),
+            (
+                "javascript",
+                "console.log('started'); await borg.call('hold'); console.log('finished');",
+            ),
+        ] {
+            let program = if language == "python" {
+                "python3"
+            } else {
+                "bun"
+            };
+            if std::process::Command::new(program)
+                .arg("--version")
+                .output()
+                .is_err()
+            {
+                continue;
+            }
+            let root = tempdir().unwrap();
+            let runtime = if language == "python" {
+                PersistentRuntimeWorker::for_python(Uuid::new_v4(), root.path().to_path_buf(), None)
+            } else {
+                PersistentRuntimeWorker::for_bun(Uuid::new_v4(), root.path().to_path_buf(), None)
+            };
+            let (seen, mut output) = tokio::sync::mpsc::unbounded_channel();
+            let host = Arc::new(HoldingHost {
+                seen,
+                release: tokio::sync::Notify::new(),
+            });
+            let execution = runtime.execute_as(language, code, Some(5000), host.clone(), None);
+            tokio::pin!(execution);
+            tokio::select! {
+                preview = output.recv() => assert_eq!(preview.as_deref(), Some("started\n")),
+                result = &mut execution => panic!("{language} completed before streaming stdout: {result:?}"),
+            }
+            host.release.notify_one();
+            assert_eq!(execution.await.unwrap().stdout, "started\nfinished\n");
+            runtime.stop().await;
+        }
+    }
 
     #[test]
     fn oversized_results_are_truncated_head_and_tail_instead_of_discarded() {
@@ -3252,9 +3405,13 @@ borg = _sdk_module"#
             // The user's frame and the error, not `_run_code` or the client's
             // call/wait plumbing (all `File "<string>"`).
             assert!(
-                text.starts_with(&format!(
-                    "Traceback (most recent call last):\n  File \"<borg-runtime>\", line 1, in <module>\n{raised}\n"
-                )),
+                if raised.starts_with("BorgError:") {
+                    text.starts_with(raised) && !text.contains("Traceback")
+                } else {
+                    text.starts_with(&format!(
+                        "Traceback (most recent call last):\n  File \"<borg-runtime>\", line 1, in <module>\n{raised}\n"
+                    ))
+                },
                 "{text}"
             );
             assert_eq!(
@@ -3792,18 +3949,14 @@ borg = _sdk_module"#
                 .is_err()
         );
         assert_eq!(effects.0.load(std::sync::atomic::Ordering::SeqCst), 1);
-        // A refusal reads as itself and the caller's frame, not the worker's
-        // stdin handler and Bun's stream internals.
+        // A Borg refusal is an actionable message, not a code traceback.
         let refused = runtime
             .execute("await borg.call('missing', {})", None, Arc::new(TestHost))
             .await
             .unwrap_err()
             .to_string();
         assert!(
-            refused.starts_with("BorgError: unknown test operation `missing`\n    at ")
-                && refused.contains("(<borg-runtime>:1:")
-                && !refused.contains("[eval]")
-                && !refused.contains("node:"),
+            refused == "BorgError: unknown test operation `missing`",
             "{refused}"
         );
         assert_eq!(

@@ -974,6 +974,10 @@ pub fn compact_text(value: &str, limit: usize) -> String {
     }
 }
 
+pub fn is_runtime_exec_tool(name: &str) -> bool {
+    tool_leaf_name(name) == "runtime_exec"
+}
+
 pub fn tool_output_code_view(name: &str, output: &str) -> Option<(String, String)> {
     let trimmed = output.trim_end();
     if trimmed.is_empty() || trimmed == "null" {
@@ -1029,6 +1033,31 @@ pub fn tool_output_code_view(name: &str, output: &str) -> Option<(String, String
     }
     let readable = readable_result_text(trimmed);
     if let Ok(value) = serde_json::from_str::<Value>(&readable) {
+        if is_runtime_exec_tool(name) && value.get("stdout").is_some() {
+            let mut parts = Vec::new();
+            if let Some(stdout) = value["stdout"]
+                .as_str()
+                .map(str::trim_end)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(stdout.to_string());
+            }
+            if let Some(stderr) = value["stderr"]
+                .as_str()
+                .map(str::trim_end)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(format!("stderr:\n{stderr}"));
+            }
+            if let Some(result) = value.get("value").filter(|result| !result.is_null()) {
+                let result = serde_json::to_string_pretty(result).unwrap_or_default();
+                parts.push(format!("Result:\n{result}"));
+            }
+            if let Some(note) = value["note"].as_str() {
+                parts.push(note.to_string());
+            }
+            return (!parts.is_empty()).then(|| ("text".to_string(), parts.join("\n\n")));
+        }
         if value.get("stdout").is_some()
             && (tool_leaf_name(name) == "exec"
                 || value.get("exit_code").is_some()

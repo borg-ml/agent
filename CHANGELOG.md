@@ -5,6 +5,16 @@ Git comparison.
 
 ## Unreleased (since 0.24.0)
 
+- Action details shows stdout and stderr from Python and Bun as the code runs,
+  and keeps the final output in the same action after it finishes, including
+  when it ran in the background. Diff details default to the same numbered,
+  signed gutter as the inline diff; press `g` for the compact gutter.
+- Code mode shows succinct Borg tool errors without a language traceback;
+  exceptions in user code still show a traceback. The SDK help shows the
+  `read` and `exec` return shapes, how to keep partial results in a batch,
+  and how to detach a Python SDK call with `async_=True`. Bun code mode also
+  accepts multiple statements on the same line, including with `await`.
+
 - Managed dictation starts Parakeet on a private localhost port instead of
   trusting whatever is on port 5092. If the local server disconnects while
   transcribing, Borg retries the same recording on a fresh server. Explicit

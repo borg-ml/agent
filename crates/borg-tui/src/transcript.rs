@@ -396,10 +396,23 @@ impl Transcript {
             return lines;
         }
         let cacheable = execution.is_terminal() && *kind != OperationKind::Delegation;
-        for (is_output, view) in [(false, input), (true, output)] {
+        // A long source listing must not push live stdout below the viewport.
+        let output_first = focused && borg_remote::is_runtime_exec_tool(source);
+        let views = if output_first {
+            [(true, output), (false, input)]
+        } else {
+            [(false, input), (true, output)]
+        };
+        for (is_output, view) in views {
             let Some(view) = view else {
                 continue;
             };
+            if output_first && !view.is_blank() {
+                lines.push(Line::styled(
+                    if is_output { "  Output" } else { "  Source" },
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
             let start = lines.len();
             lines.extend(self.operation_view_lines(
                 index,
@@ -711,7 +724,7 @@ impl Default for Transcript {
             local_minute_cache: HashMap::new(),
             wrap_action_rows: false,
             show_action_done_at: false,
-            expanded_diff_gutter: false,
+            expanded_diff_gutter: true,
             tool_click_behavior: ToolClickBehavior::Fullscreen,
             user_label: "user".to_string(),
             assistant_label: "borg".to_string(),

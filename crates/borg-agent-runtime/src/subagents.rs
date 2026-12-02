@@ -4209,7 +4209,42 @@ impl DispatcherRuntimeHost {
 
 #[async_trait::async_trait]
 impl RuntimeHost for DispatcherRuntimeHost {
+    async fn output(&self, output: String) {
+        if let Some(store) = &self.session_store
+            && let Err(error) = store
+                .append(crate::SessionEvent::new(
+                    self.session_id,
+                    0,
+                    SessionEventKind::RuntimeToolOutput {
+                        tool_call_id: self.parent_tool_call_id.clone(),
+                        output,
+                        is_error: None,
+                    },
+                ))
+                .await
+        {
+            tracing::warn!(%error, "could not journal live runtime output");
+        }
+    }
+
     async fn call(&self, operation: &str, arguments: Value) -> Result<Value> {
+        let name = if matches!(operation, "borg_tool" | "mcp_call") {
+            arguments
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(operation)
+        } else {
+            operation
+        }
+        .to_owned();
+        self.call_operation(operation, arguments)
+            .await
+            .with_context(|| name)
+    }
+}
+
+impl DispatcherRuntimeHost {
+    async fn call_operation(&self, operation: &str, arguments: Value) -> Result<Value> {
         self.host_calls.fetch_add(1, Ordering::Relaxed);
         match operation {
             "borg_tool" => {
@@ -11576,8 +11611,8 @@ fn parse_exec_args(arguments: Value) -> Result<RuntimeExecArgs> {
     let mut args: RuntimeExecArgs = serde_json::from_value(arguments).map_err(|error| {
         anyhow::anyhow!(
             "invalid exec arguments ({error}). Received fields: {received}. \
-             Accepted fields are `cmd` (or `command`), `session_id`, `chars`, `terminate`, \
-             `workdir`, `yield_time_ms`, `max_output_tokens` and `timeout_ms`."
+             Start with `cmd` (or `command`), `workdir`, `yield_time_ms`, `max_output_tokens` (output limit), \
+             or `timeout_ms`; use `session_id` with `chars` (stdin text) or `terminate` to interact."
         )
     })?;
     if args.cmd.is_none() && args.session_id.is_none() {
@@ -12294,7 +12329,7 @@ fn harness_tool_spec() -> Value {
 pub(crate) fn runtime_exec_spec() -> Value {
     tool(
         "runtime_exec",
-        "Execute Python (default) or Bun JavaScript/TypeScript in the session's persistent runtime. All workspace, shell, search, edit, LSP, agent, watcher, goal, plan, history, desktop, and MCP tools live on the preloaded `borg` object (`borg` is already in scope; do not `import borg`). Batch related reads, searches, multi-file edits, writes, and shell verification into a single call with normal code, loops, `borg.batch([...])`, or `borg.aio` (`await asyncio.gather(...)`) instead of one round-trip per action. Variables, imports, and helpers persist across calls; while an earlier call still runs in the background, a new call runs in a fresh temporary worker (its result says so) instead of waiting. A call that times out or is cancelled stops the worker: the next result has `namespace_reset: true`. A nested `wait_agent` is capped to the call's remaining timeout minus 5 s (`timeout_capped_ms`); a nested `await_watchers` blocks until a named watcher exits or reports, input arrives, or that same cap, and returns `status` plus the watchers. Core SDK: `borg.read(path, ...)`, `borg.edit(path, old_text, new_text, replace_all=False)`, `borg.write(path, content, overwrite=True)`, `borg.search(pattern, path=..., literal=False)`, `borg.list(path='.')`/`borg.ls(...)`, `borg.exec(cmd, ...)`/`borg.sh(cmd, ...)`, `borg.image(*paths)` (inspect PNG/JPEG yourself), `borg.tools(query=None)` (discover full signatures), `borg.mcp(name, args)`/`borg.mcp_tools()`, `borg.checkpoint(key, state)`/`borg.restore(key)`, `borg.rlm`, `borg.harness`, `cua.*`, plus every host capability as `borg.<name>(**kwargs)`. Trusted user-authority execution, not a sandbox. Calls auto-background after 10s unless `blocking: true` (nested `wait_agent`/`await_watchers` stay foreground automatically); `async: true` detaches immediately.",
+        "Execute Python (default) or Bun JavaScript/TypeScript in the session's persistent runtime. All workspace, shell, search, edit, LSP, agent, watcher, goal, plan, history, desktop, and MCP tools live on the preloaded `borg` object (`borg` is already in scope; do not `import borg`). Batch related reads, searches, multi-file edits, writes, and shell verification into a single call with normal code, loops, `borg.batch([...])`, or `borg.aio` (`await asyncio.gather(...)`) instead of one round-trip per action. Variables, imports, and helpers persist across calls; while an earlier call still runs in the background, a new call runs in a fresh temporary worker (its result says so) instead of waiting. A call that times out or is cancelled stops the worker: the next result has `namespace_reset: true`. A nested `wait_agent` is capped to the call's remaining timeout minus 5 s (`timeout_capped_ms`); a nested `await_watchers` blocks until a named watcher exits or reports, input arrives, or that same cap, and returns `status` plus the watchers. Core SDK: `borg.read('relative/file')['text']` (workspace-relative), `borg.edit(path, old_text, new_text, replace_all=False)`, `borg.write(path, content, overwrite=True)`, `borg.search(pattern, path=..., literal=False)`, `borg.list(path='.')`/`borg.ls(...)`, `borg.exec('git status --short', max_output_tokens=2000, blocking=True)` (returns `stdout`, `stderr`, `exit_code` when finished; check `running`/`watch_id` for a background result; `chars` sends stdin), `borg.image(*paths)` (inspect PNG/JPEG yourself), `borg.tools('exec')` (discover schemas before guessing arguments), `borg.batch([('read', {'path': p}) for p in paths], return_exceptions=True)` (keep each result when another fails), `borg.mcp(name, args)`/`borg.mcp_tools()`, `borg.checkpoint(key, state)`/`borg.restore(key)`, `borg.rlm`, `borg.harness`, `cua.*`, plus every host capability as `borg.<name>(**kwargs)`. Trusted user-authority execution, not a sandbox. Calls auto-background after 10s unless `blocking: true` (nested `wait_agent`/`await_watchers` stay foreground automatically); `async: true` detaches immediately (`async_=True` on a Python SDK tool call).",
         json!({
             "type": "object",
             "properties": {
@@ -12604,7 +12639,7 @@ pub(crate) fn exec_tool_spec() -> Value {
             "properties": {
                 "cmd": { "type": "string", "minLength": 1, "maxLength": 65536 },
                 "session_id": { "type": "string", "format": "uuid" },
-                "chars": { "type": "string" },
+                "chars": { "type": "string", "description": "Text to write to the process's stdin; not an output length." },
                 "terminate": { "type": "boolean", "default": false },
                 "workdir": { "type": "string" },
                 "yield_time_ms": {

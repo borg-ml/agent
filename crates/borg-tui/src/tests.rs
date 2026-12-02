@@ -15292,6 +15292,25 @@ fn focused_tool_inspector_isolates_one_tool_and_forces_its_live_body_open() {
         parent_id: None,
     }));
 
+    let expanded = transcript
+        .render_tool_for_cache(2, 100, 24)
+        .0
+        .iter()
+        .map(Line::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(expanded.contains("g: compact gutter"), "{expanded}");
+    assert!(
+        expanded.contains("10      │ − enabled = false"),
+        "{expanded}"
+    );
+    assert!(expanded.contains("20 │ + enabled = true"), "{expanded}");
+    assert!(
+        expanded.contains("11   21 │   context = true"),
+        "{expanded}"
+    );
+
+    transcript.expanded_diff_gutter = false;
     let (lines, tool_rows, ..) = transcript.render_tool_for_cache(2, 100, 24);
     let rendered = lines
         .iter()
@@ -15319,25 +15338,58 @@ fn focused_tool_inspector_isolates_one_tool_and_forces_its_live_body_open() {
     assert!(!rendered.contains("unrelated-tool"), "{rendered}");
     assert_eq!(tool_rows.len(), 1);
     assert_eq!(tool_rows[0].0, 2);
+}
 
-    transcript.expanded_diff_gutter = true;
-    let expanded = transcript
-        .render_tool_for_cache(2, 100, 24)
-        .0
-        .iter()
-        .map(Line::to_string)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(expanded.contains("g: compact gutter"), "{expanded}");
-    assert!(
-        expanded.contains("10      │ − enabled = false"),
-        "{expanded}"
-    );
-    assert!(expanded.contains("20 │ + enabled = true"), "{expanded}");
-    assert!(
-        expanded.contains("11   21 │   context = true"),
-        "{expanded}"
-    );
+#[test]
+fn action_details_preserve_runtime_output_through_background_and_completion() {
+    let mut transcript = Transcript::default();
+    let session = Uuid::new_v4();
+    let id = "running-python";
+    let receipt = |output: String| SessionEventKind::ToolCompleted {
+        tool_call_id: id.into(),
+        output,
+        is_error: false,
+        output_ref: None,
+        input: None,
+        input_ref: None,
+        parent_tool_call_id: None,
+    };
+    let cases = [
+        (SessionEventKind::ToolStarted {
+            tool_call_id: id.into(), name: "runtime_exec".into(),
+            input: serde_json::json!({"code": "run_build()"}),
+            input_ref: None, parent_tool_call_id: None,
+        }, "live", "run_build()"),
+        (SessionEventKind::RuntimeToolOutput {
+            tool_call_id: id.into(), output: "compiling dependency\n".into(), is_error: None,
+        }, "live", "compiling dependency"),
+        (receipt(serde_json::json!({"background": true, "running": true, "watch_id": Uuid::new_v4()}).to_string()),
+            "live", "compiling dependency"),
+        (SessionEventKind::RuntimeToolOutput {
+            tool_call_id: id.into(), output: "compiling dependency\nlinked binary".into(), is_error: Some(false),
+        }, "complete", "linked binary"),
+    ];
+    for (i, (kind, status, expected)) in cases.into_iter().enumerate() {
+        transcript.apply(&SessionEvent::new(session, i as u64 + 1, kind));
+        let rendered = transcript
+            .render_tool_for_cache(0, 100, 24)
+            .0
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains(&format!("Action details · Run Python · {status}")),
+            "{rendered}"
+        );
+        assert!(rendered.contains(expected), "{rendered}");
+        assert!(rendered.contains("run_build()"), "{rendered}");
+        assert_eq!(
+            rendered.matches("compiling dependency").count(),
+            usize::from(i > 0),
+            "{rendered}"
+        );
+    }
 }
 
 #[test]

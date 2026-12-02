@@ -445,6 +445,7 @@ impl SessionEventKind {
                 | Self::SubagentActivity { .. }
                 | Self::TeamDirectorChanged { .. }
                 | Self::SubagentControl { .. }
+                | Self::RuntimeToolOutput { .. }
                 | Self::RuntimeProcessStarted { .. }
                 | Self::RuntimeProcessOutput { .. }
                 | Self::RuntimeProcessCompleted { .. }

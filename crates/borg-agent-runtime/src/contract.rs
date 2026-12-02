@@ -2831,6 +2831,14 @@ pub enum SessionEventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent_tool_call_id: Option<String>,
     },
+    /// Code-mode output belongs to the invoking action, not the shared worker.
+    /// Live deltas have no status; a detached completion replaces the preview.
+    RuntimeToolOutput {
+        tool_call_id: String,
+        output: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        is_error: Option<bool>,
+    },
     /// A native process has been admitted to the session runtime. Process
     /// handles are host-local, so these events are durable for recovery but
     /// deliberately never become model context or fork history.

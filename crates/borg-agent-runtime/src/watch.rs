@@ -149,6 +149,7 @@ struct ForegroundHandle {
 pub(crate) struct Watches {
     foreground: Arc<std::sync::Mutex<BTreeMap<String, ForegroundHandle>>>,
     processes: ProcessManager,
+    journal: Option<Arc<dyn crate::SessionStore>>,
     session_id: Uuid,
     entries: Arc<Mutex<BTreeMap<Uuid, WatchEntry>>>,
     /// Serialize watcher admission without holding the registry during process I/O.
@@ -178,6 +179,7 @@ impl Watches {
         Self {
             foreground: Default::default(),
             processes,
+            journal: None,
             session_id,
             entries: Default::default(),
             starts: Default::default(),
@@ -189,6 +191,11 @@ impl Watches {
             yielded: Arc::new(std::sync::Mutex::new(None)),
             agents: Default::default(),
         }
+    }
+
+    pub(crate) fn with_journal(mut self, journal: Arc<dyn crate::SessionStore>) -> Self {
+        self.journal = Some(journal);
+        self
     }
 
     /// Record an explicit wait on `watch_ids`. Returns `None` when none of them
@@ -453,6 +460,7 @@ impl Watches {
                 foreground,
                 Some(signal),
                 Some(keep_foreground),
+                (command == "runtime_exec").then(|| tool_call_id.to_owned()),
             )
             .await;
         self.foreground.lock().unwrap().remove(tool_call_id);
@@ -497,6 +505,7 @@ impl Watches {
             Some(foreground),
             None,
             None,
+            None,
         )
         .await
     }
@@ -512,6 +521,7 @@ impl Watches {
         foreground: Option<Duration>,
         background: Option<Arc<tokio::sync::Notify>>,
         keep_foreground: Option<Arc<CancellationToken>>,
+        runtime_tool_call_id: Option<String>,
     ) -> Result<Value> {
         let cancel_on_drop = execution_cancel.clone().drop_guard();
         ensure!(!self.cancel.is_cancelled(), "session watchers have stopped");
@@ -603,6 +613,30 @@ impl Watches {
                     }
                 }
             };
+            if let (Some(tool_call_id), Some(store)) = (runtime_tool_call_id, &watches.journal) {
+                let output = match &outcome {
+                    Ok(value) => crate::tool_output_code_view("runtime_exec", &value.to_string())
+                        .map(|(_, text)| text)
+                        .unwrap_or_default(),
+                    Err(error) => error.to_string(),
+                };
+                let output = crate::secret_scrub::scrub_secrets(&output).into_owned();
+                let output = crate::persistent_runtime::bounded_head_tail(output, 64 * 1024);
+                if let Err(error) = store
+                    .append(crate::SessionEvent::new(
+                        watches.session_id,
+                        0,
+                        crate::SessionEventKind::RuntimeToolOutput {
+                            tool_call_id,
+                            output,
+                            is_error: Some(outcome.is_err()),
+                        },
+                    ))
+                    .await
+                {
+                    tracing::warn!(%error, "could not journal detached runtime output");
+                }
+            }
             let result = match outcome {
                 Ok(value) => json!({"ok": true, "output": value}),
                 Err(error) => json!({"ok": false, "error": error.to_string()}),

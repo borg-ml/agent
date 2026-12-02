@@ -15999,6 +15999,7 @@ fn session_event_changes_transcript(kind: &SessionEventKind) -> bool {
         | SessionEventKind::ToolStarted { .. }
         | SessionEventKind::ToolUpdated { .. }
         | SessionEventKind::ToolCompleted { .. }
+        | SessionEventKind::RuntimeToolOutput { .. }
         | SessionEventKind::ApprovalRequested { .. }
         | SessionEventKind::ProviderInteractionRequested { .. }
         | SessionEventKind::PlanUpdated { .. }

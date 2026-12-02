@@ -3449,7 +3449,8 @@ async fn run_agent_session_store_kernel_inner(
     let workflow_processes = crate::native_process::ProcessManager::default();
     let (watch_events_tx, mut watch_events_rx) = mpsc::channel(16);
     let watches =
-        crate::watch::Watches::new(workflow_processes.clone(), watch_events_tx, session_id);
+        crate::watch::Watches::new(workflow_processes.clone(), watch_events_tx, session_id)
+            .with_journal(journal.store.clone());
     let _watch_shutdown = SessionAutonomyShutdown(watches.cancel.clone());
     // Watchers do not outlive their actor: one the journal still shows running
     // died with the previous actor. Record that, so it is reported only once.
