@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.24.0)
+## Unreleased (since 0.24.1)
+
+## 0.24.1 (2026-12-03)
 
 - Antigravity steers cancel the active ACP prompt and deliver the new input
   in the same conversation. Tool and reasoning boundaries split assistant
