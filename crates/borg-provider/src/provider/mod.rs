@@ -27,7 +27,7 @@ pub use anthropic_messages::{
     ANTHROPIC_LABEL, AnthropicMessagesProvider, SEND_USER_MESSAGE_TOOL, context_window_tokens,
     messages_endpoint,
 };
-pub use antigravity_acp::run_antigravity_chat_stream;
+pub use antigravity_acp::{AntigravitySteer, run_antigravity_chat_stream};
 #[cfg(feature = "claude")]
 pub use claude_model::{ClaudeModelProvider, claude_refusal_fallback_model};
 #[cfg(feature = "codex")]

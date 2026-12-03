@@ -63,9 +63,10 @@ In Borg Full Access, `agy` starts with `--dangerously-skip-permissions` to skip
 Antigravity's extra prompts. In Auto and Manual, Borg omits that flag, selects
 Antigravity's default review mode, and relays ACP permission prompts without granting persistent Antigravity
 permissions. Antigravity's sandbox and its own tool policy still apply; use
-Borg code mode for workspace work. Borg replays its own journal at
-turn boundaries; it does not resume an old Antigravity conversation or support
-mid-turn steering on this route. Quota is read from `agy usage --json`. Set
+Borg code mode for workspace work. Borg replays its journal at turn boundaries, including partial output after an
+interrupt. A steer cancels the active ACP prompt and sends the new instruction
+in the same Antigravity conversation after the old prompt stops. Resolve any
+open Antigravity approval before steering. Quota is read from `agy usage --json`. Set
 `BORG_ANTIGRAVITY_ACCOUNT_EMAIL` in the environment of the Borg client to show
 an email on `/usage`. It's a display label, not a verified Google identity;
 update it if you switch accounts. Borg does not read Antigravity's credentials

@@ -5,6 +5,10 @@ Git comparison.
 
 ## Unreleased (since 0.24.0)
 
+- Antigravity steers cancel the active ACP prompt and deliver the new input
+  in the same conversation. Tool and reasoning boundaries split assistant
+  messages, and interrupt preserves partial text for the next prompt.
+
 - Borg's terminal opens without waiting for Antigravity's networked account
   check. Quota and sign-in checks still run when needed.
 

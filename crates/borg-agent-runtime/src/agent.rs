@@ -1510,11 +1510,12 @@ async fn run_borg_provider_turn(
     }
     append_volatile_system_prompt(&mut request, &volatile_appendix);
     let (approval_reply, approvals) = mpsc::channel(4);
+    let (steer_tx, steers) = mpsc::channel(4);
     let antigravity = turn.provider == CodingProvider::Gemini;
     let mut stream = match turn.provider {
-        CodingProvider::Gemini if local => {
-            borg_provider::provider::run_antigravity_chat_stream(request, permission, approvals)
-        }
+        CodingProvider::Gemini if local => borg_provider::provider::run_antigravity_chat_stream(
+            request, permission, approvals, steers,
+        ),
         CodingProvider::OpenCode if local => run_opencode_local_chat_stream(request, permission),
         CodingProvider::OpenCode => {
             bail!("OpenCode execution is only supported on an enrolled host")
@@ -1571,9 +1572,27 @@ async fn run_borg_provider_turn(
                             status: SessionStatus::Running, detail: None,
                         }).await;
                     }
-                    Some(AgentTurnControl::Interrupt) => bail!("Antigravity turn interrupted"),
-                    Some(AgentTurnControl::Steer { ack, .. }) => {
-                        let _ = ack.send(Err("Antigravity cannot steer an active turn".into()));
+                    Some(AgentTurnControl::Interrupt) => {
+                        // Drop the ACP process as soon as this turn exits, but first
+                        // settle the latest text so the next prompt replays it.
+                        if !text.trim().is_empty() {
+                            send(&events, SessionEventKind::Message {
+                                message_id: assistant_message_id,
+                                actor: EventActor::Assistant,
+                                text: text.clone(),
+                                attachments: Vec::new(),
+                                status: MessageStatus::Complete,
+                                delivery: None,
+                            }).await;
+                        }
+                        terminal_seen = true;
+                        break;
+                    }
+                    Some(AgentTurnControl::Steer { text, attachments, admission, ack, .. }) => {
+                        let steer = borg_provider::provider::AntigravitySteer { text, attachments, admission, ack };
+                        if let Err(error) = steer_tx.try_send(steer) {
+                            let _ = error.into_inner().ack.send(Err("Antigravity is not accepting another steer yet".into()));
+                        }
                     }
                     Some(AgentTurnControl::ProviderInteractionResponse { .. }) => {},
                     None => bail!("Antigravity turn controls closed"),
@@ -2138,6 +2157,7 @@ async fn run_borg_provider_turn(
             }
         }
     }
+    drop(stream);
     reasoning_blocks.finish(&events).await;
     pending_reasoning.clear();
     if !terminal_seen && text.len() != emitted_text_len {

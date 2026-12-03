@@ -1,26 +1,36 @@
 //! Agent delegation via Google's supported ACP interface.
 
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{ChildStdin, ChildStdout};
-use tokio::sync::mpsc;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
+use tokio::sync::{mpsc, oneshot};
 
-use super::{ChatStreamEvent, ChatStreamRequest, LocalAgentPermission, ProviderErrorKind};
+use super::{
+    ChatStreamEvent, ChatStreamRequest, LocalAgentPermission, ProviderErrorKind, SteerAdmission,
+};
+
+pub struct AntigravitySteer {
+    pub text: String,
+    pub attachments: Vec<PathBuf>,
+    pub admission: SteerAdmission,
+    pub ack: oneshot::Sender<Result<(), String>>,
+}
 
 pub fn run_antigravity_chat_stream(
     request: ChatStreamRequest,
     permission: LocalAgentPermission,
     mut approvals: mpsc::Receiver<(String, bool)>,
+    mut steers: mpsc::Receiver<AntigravitySteer>,
 ) -> mpsc::Receiver<ChatStreamEvent> {
     let (events, receiver) = mpsc::channel(64);
     tokio::spawn(async move {
         tokio::select! {
             _ = events.closed() => {},
-            result = run(request, permission, &events, &mut approvals) => {
+            result = run(request, permission, &events, &mut approvals, &mut steers) => {
                 if let Err(error) = result {
                     let _ = events.send(ChatStreamEvent::Failed { error: format!("{error:#}"), kind: ProviderErrorKind::Unknown }).await;
                 }
@@ -30,12 +40,12 @@ pub fn run_antigravity_chat_stream(
     receiver
 }
 
-struct Acp {
-    input: ChildStdin,
-    output: Lines<BufReader<ChildStdout>>,
+struct Acp<W, R> {
+    input: W,
+    output: Lines<BufReader<R>>,
 }
 
-impl Acp {
+impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Acp<W, R> {
     async fn send(&mut self, value: Value) -> Result<()> {
         let mut bytes = serde_json::to_vec(&value)?;
         bytes.push(b'\n');
@@ -115,6 +125,7 @@ async fn run(
     permission: LocalAgentPermission,
     events: &mpsc::Sender<ChatStreamEvent>,
     approvals: &mut mpsc::Receiver<(String, bool)>,
+    steers: &mut mpsc::Receiver<AntigravitySteer>,
 ) -> Result<()> {
     ensure!(
         !request.fast && request.output_schema.is_none(),
@@ -202,23 +213,66 @@ async fn run(
     let mut prompt = request.system_prompt;
     prompt.push_str("\n\nUse the session-scoped Borg MCP tools for workspace reads, edits, and commands. Prefer Borg's Python/Bun code-mode tool to batch related operations. Do not use Antigravity's own mutation tools in place of Borg approvals.\n\n");
     prompt.push_str(&request.prompt);
-    for path in request.attachments {
-        prompt.push_str(&format!("\nLocal attachment: {}", path.display()));
-    }
-    acp.send(json!({"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":session_id,"prompt":[{"type":"text","text":prompt}]}})).await?;
+    let prompt_id = 5;
+    acp.send(prompt_request(
+        prompt_id,
+        session_id,
+        prompt,
+        request.attachments,
+    ))
+    .await?;
+    stream_prompt(&mut acp, session_id, prompt_id, events, approvals, steers).await
+}
+
+async fn stream_prompt(
+    acp: &mut Acp<impl AsyncWrite + Unpin, impl AsyncRead + Unpin>,
+    session_id: &str,
+    mut prompt_id: u64,
+    events: &mpsc::Sender<ChatStreamEvent>,
+    approvals: &mut mpsc::Receiver<(String, bool)>,
+    steers: &mut mpsc::Receiver<AntigravitySteer>,
+) -> Result<()> {
     let mut text = String::new();
+    let mut aggregate = String::new();
+    let mut steering: Option<(AntigravitySteer, tokio::time::Instant)> = None;
     loop {
-        let message = acp.read().await?;
+        let cancel_deadline = steering.as_ref().map(|(_, deadline)| *deadline);
+        let message = tokio::select! {
+            message = acp.read() => message?,
+            Some(steer) = steers.recv(), if steering.is_none() => {
+                if steer.admission.is_recalled() {
+                    let _ = steer.ack.send(Err("steer was recalled".into()));
+                    continue;
+                }
+                acp.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session_id}})).await?;
+                steering = Some((steer, tokio::time::Instant::now() + Duration::from_secs(10)));
+                continue;
+            }
+            () = async { tokio::time::sleep_until(cancel_deadline.expect("guarded")).await }, if cancel_deadline.is_some() => {
+                bail!("Antigravity did not finish cancelling its prompt; the steer was not delivered");
+            }
+        };
         match message["method"].as_str() {
             Some("session/update")
                 if message.pointer("/params/sessionId").and_then(Value::as_str)
                     == Some(session_id) =>
             {
                 let update = &message["params"]["update"];
-                if let Some(delta) = update.pointer("/content/text").and_then(Value::as_str) {
+                if matches!(
+                    update["sessionUpdate"].as_str(),
+                    Some("agent_thought_chunk" | "tool_call" | "tool_call_update")
+                ) {
+                    close_text_segment(events, &mut text).await?;
+                }
+                if let Some(delta) = update
+                    .pointer("/content/text")
+                    .and_then(Value::as_str)
+                    .filter(|delta| !delta.is_empty())
+                {
                     let event = match update["sessionUpdate"].as_str() {
                         Some("agent_message_chunk") => {
                             text.push_str(delta);
+                            aggregate.push_str(delta);
                             ChatStreamEvent::Delta(delta.to_string())
                         }
                         Some("agent_thought_chunk") => {
@@ -276,16 +330,34 @@ async fn run(
                     acp.unsupported(id).await?;
                 }
             }
-            None if message["id"] == 5 => {
+            None if message["id"] == prompt_id => {
                 let result = acp_result(message, "session/prompt")?;
-                ensure!(
-                    result["stopReason"] == "end_turn",
-                    "Antigravity ended the turn: {}",
-                    result["stopReason"]
-                );
+                if let Some((steer, _)) = steering.take() {
+                    // The old prompt has stopped: ACP does not allow overlapping prompts.
+                    close_text_segment(events, &mut text).await?;
+                    if steer.admission.accept() {
+                        prompt_id += 1;
+                        acp.send(prompt_request(
+                            prompt_id,
+                            session_id,
+                            steer.text,
+                            steer.attachments,
+                        ))
+                        .await?;
+                        let _ = steer.ack.send(Ok(()));
+                        continue;
+                    }
+                    let _ = steer.ack.send(Err("steer was recalled".into()));
+                } else {
+                    ensure!(
+                        result["stopReason"] == "end_turn",
+                        "Antigravity ended the turn: {}",
+                        result["stopReason"]
+                    );
+                }
                 events
                     .send(ChatStreamEvent::Done {
-                        final_text: text,
+                        final_text: aggregate,
                         usage: None,
                         session_id: None,
                         provider_turn_id: None,
@@ -296,6 +368,29 @@ async fn run(
             None => {}
         }
     }
+}
+
+fn prompt_request(
+    id: u64,
+    session_id: &str,
+    mut prompt: String,
+    attachments: Vec<PathBuf>,
+) -> Value {
+    for path in attachments {
+        prompt.push_str(&format!("\nLocal attachment: {}", path.display()));
+    }
+    json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{"sessionId":session_id,"prompt":[{"type":"text","text":prompt}]}})
+}
+
+async fn close_text_segment(
+    events: &mpsc::Sender<ChatStreamEvent>,
+    text: &mut String,
+) -> Result<()> {
+    let text = std::mem::take(text);
+    if !text.trim().is_empty() {
+        events.send(ChatStreamEvent::Narration { text }).await?;
+    }
+    Ok(())
 }
 
 fn permission_option(options: &[Value], approved: bool) -> Option<&str> {
@@ -321,6 +416,103 @@ fn mcp_servers(servers: &[crate::mcp::ExternalMcpServer]) -> Vec<Value> {
 mod tests {
     use super::*;
     use crate::mcp::ExternalMcpServer;
+
+    // Check the bidirectional wire contract: a new prompt must not overlap the
+    // cancelled one, and completed prose must not be appended to the next bubble.
+    #[tokio::test]
+    async fn acp_steer_waits_for_stop_and_preserves_message_boundaries() {
+        let (client, server) = tokio::io::duplex(4096);
+        let peer = |io| {
+            let (read, write) = tokio::io::split(io);
+            Acp {
+                input: write,
+                output: BufReader::new(read).lines(),
+            }
+        };
+        let mut acp = peer(client);
+        let mut server = peer(server);
+        let (events, mut received) = mpsc::channel(16);
+        let (_approval_tx, mut approvals) = mpsc::channel(1);
+        let (steer_tx, mut steers) = mpsc::channel(1);
+        let run = stream_prompt(
+            &mut acp,
+            "same-session",
+            5,
+            &events,
+            &mut approvals,
+            &mut steers,
+        );
+        let drive = async {
+            for (kind, text) in [
+                ("agent_message_chunk", "Before tool. "),
+                ("tool_call", ""),
+                ("agent_message_chunk", "After tool. "),
+            ] {
+                server.send(json!({"jsonrpc":"2.0","method":"session/update","params":{
+                    "sessionId":"same-session", "update":{"sessionUpdate":kind,"content":{"text":text}}
+                }})).await.unwrap();
+            }
+            assert!(
+                matches!(received.recv().await, Some(ChatStreamEvent::Delta(s)) if s == "Before tool. ")
+            );
+            assert!(
+                matches!(received.recv().await, Some(ChatStreamEvent::Narration { text }) if text == "Before tool. ")
+            );
+            assert!(
+                matches!(received.recv().await, Some(ChatStreamEvent::Delta(s)) if s == "After tool. ")
+            );
+            let (ack, mut receipt) = oneshot::channel();
+            let admission = SteerAdmission::pending();
+            steer_tx
+                .send(AntigravitySteer {
+                    text: "Change direction".into(),
+                    attachments: vec![],
+                    admission: admission.clone(),
+                    ack,
+                })
+                .await
+                .unwrap();
+            let cancel = server.read().await.unwrap();
+            assert_eq!(
+                cancel,
+                json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"same-session"}})
+            );
+            assert!(receipt.try_recv().is_err());
+            assert!(!admission.is_accepted());
+            server
+                .respond(&json!(5), json!({"stopReason":"cancelled"}))
+                .await
+                .unwrap();
+            let prompt = server.read().await.unwrap();
+            assert_eq!(
+                prompt,
+                prompt_request(6, "same-session", "Change direction".into(), vec![])
+            );
+            assert!(receipt.await.unwrap().is_ok());
+            assert!(admission.is_accepted());
+            assert!(
+                matches!(received.recv().await, Some(ChatStreamEvent::Narration { text }) if text == "After tool. ")
+            );
+            server.send(json!({"jsonrpc":"2.0","method":"session/update","params":{
+                "sessionId":"same-session", "update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Steered."}}
+            }})).await.unwrap();
+            server
+                .respond(&json!(6), json!({"stopReason":"end_turn"}))
+                .await
+                .unwrap();
+            assert!(
+                matches!(received.recv().await, Some(ChatStreamEvent::Delta(s)) if s == "Steered.")
+            );
+            assert!(
+                matches!(received.recv().await, Some(ChatStreamEvent::Done { final_text, .. }) if final_text == "Before tool. After tool. Steered.")
+            );
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run, drive) })
+                .await
+                .unwrap();
+        result.unwrap();
+    }
 
     #[test]
     fn acp_exposes_only_the_scoped_borg_server() {

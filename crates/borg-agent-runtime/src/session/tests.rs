@@ -11799,6 +11799,58 @@ fn committed_steer_does_not_consume_a_separate_next_turn_queue_on_resume() {
     assert_eq!(recovered[0].delivery, PromptDelivery::Queue);
 }
 
+// An interrupted ACP turn has no provider session to reload. The next prompt
+// must get the original instruction and the completed partial text from Borg.
+#[test]
+fn antigravity_replay_keeps_interrupted_prompt_and_partial_output() {
+    let session = Uuid::new_v4();
+    let message = Uuid::new_v4();
+    let events: Vec<_> = [
+        SessionEventKind::TurnStarted {
+            message_id: message,
+            provider: CodingProvider::Gemini,
+            model: None,
+            effort: None,
+            fast: false,
+            ultrafast: false,
+        },
+        SessionEventKind::Message {
+            message_id: message,
+            actor: EventActor::User,
+            text: "Keep working on the original task.".into(),
+            attachments: vec![],
+            status: MessageStatus::InProgress,
+            delivery: None,
+        },
+        SessionEventKind::Message {
+            message_id: Uuid::new_v4(),
+            actor: EventActor::Assistant,
+            text: "I finished the first step.".into(),
+            attachments: vec![],
+            status: MessageStatus::Complete,
+            delivery: None,
+        },
+        SessionEventKind::TurnCompleted {
+            message_id: message,
+            provider_session_id: None,
+            final_text: "I finished the first step.".into(),
+            error: Some("turn interrupted".into()),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, kind)| SessionEvent::new(session, index as u64, kind))
+    .collect();
+    let context = retained_conversation_context(&events).unwrap();
+    let next =
+        format_subscription_provider_prompt(Some(&context), EventActor::User, "Please continue.");
+    let original = next.find("Keep working on the original task.").unwrap();
+    let partial = next.find("I finished the first step.").unwrap();
+    let followup = next.find("Please continue.").unwrap();
+    assert!(original < partial && partial < followup);
+    assert_eq!(next.matches("I finished the first step.").count(), 1);
+}
+
 #[test]
 fn native_replay_preserves_an_interrupted_incomplete_tool_round() {
     use borg_provider::provider::{ModelMessage, ModelToolCall};
