@@ -1,5 +1,6 @@
 mod anthropic_messages;
 mod anthropic_threads;
+mod antigravity_acp;
 pub mod chat_stream;
 #[cfg(feature = "claude")]
 mod claude_connector;
@@ -15,7 +16,6 @@ mod claude_subscription_transport;
 mod claude_subscription_wire;
 #[cfg(feature = "codex")]
 mod codex_model;
-mod gemini_model;
 mod model_turn;
 mod openai_compatible;
 /// Access-only adapter for the OpenCode Go subscription route. Model-only:
@@ -27,11 +27,11 @@ pub use anthropic_messages::{
     ANTHROPIC_LABEL, AnthropicMessagesProvider, SEND_USER_MESSAGE_TOOL, context_window_tokens,
     messages_endpoint,
 };
+pub use antigravity_acp::run_antigravity_chat_stream;
 #[cfg(feature = "claude")]
 pub use claude_model::{ClaudeModelProvider, claude_refusal_fallback_model};
 #[cfg(feature = "codex")]
 pub use codex_model::CodexModelProvider;
-pub use gemini_model::{GEMINI_LABEL, GeminiModelProvider};
 
 pub use chat_stream::{
     ChatGitCredential, ChatProviderAuth, ChatStreamEvent, ChatStreamRequest,

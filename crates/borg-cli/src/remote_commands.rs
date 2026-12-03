@@ -9915,9 +9915,7 @@ fn credential_guidance(provider: CodingProvider) -> &'static str {
         CodingProvider::Claude => {
             "`borg login claude` (Claude subscription) or `borg login claude --api-key` (API billing); /login switches saved credentials"
         }
-        CodingProvider::Gemini => {
-            "`borg login gemini` signs in with your Google account (Google AI Pro/Ultra or Gemini Code Assist)"
-        }
+        CodingProvider::Gemini => "`borg login gemini` runs the official Antigravity CLI sign-in",
         CodingProvider::OpenCode => {
             "`borg login opencode --api-key` (Go subscription key), then /model → OpenCode Go"
         }
@@ -9976,7 +9974,11 @@ fn prompt_and_store_api_key(provider: CodingProvider) -> Result<PathBuf> {
 }
 
 async fn provider_connection_ready(provider: CodingProvider) -> bool {
-    if provider == CodingProvider::Codex && !borg_provider::credentials::openai_uses_api_key() {
+    if provider == CodingProvider::Gemini {
+        borg_provider::antigravity::quota().await.is_ok()
+    } else if provider == CodingProvider::Codex
+        && !borg_provider::credentials::openai_uses_api_key()
+    {
         borg_provider::provider::read_codex_subscription_status()
             .await
             .unwrap_or_else(|_| provider_credentials_present(provider))
@@ -10025,7 +10027,7 @@ async fn authenticate_provider(provider: CodingProvider, api: bool) -> Result<St
     select_subscription_billing(provider)
 }
 
-/// Sign in from a plain terminal. Claude, ChatGPT and Gemini print their
+/// Sign in from a plain terminal. Claude and ChatGPT print their
 /// link with a QR code for a phone; with `read_codes`, a code or address
 /// pasted back from a browser elsewhere is read from stdin. Other providers
 /// run their own CLI's login.
@@ -10034,10 +10036,7 @@ async fn terminal_subscription_login(
     account: Option<&str>,
     read_codes: bool,
 ) -> Result<()> {
-    if !matches!(
-        provider,
-        CodingProvider::Codex | CodingProvider::Claude | CodingProvider::Gemini
-    ) {
+    if !matches!(provider, CodingProvider::Codex | CodingProvider::Claude) {
         return login_provider(provider).await;
     }
     let codes = read_codes.then(|| {
@@ -12171,11 +12170,13 @@ async fn usage_summary(
             .await
             .map(|limits| Some(AccountRateLimits::Claude(limits))),
         // A key-billed plan reports its allowance against the subscription key,
-        // and Gemini against the selected Google login, so the selected login
-        // is what the next turn spends and what this command shows. A plan
+        // so the selected login is what the next turn spends and this command shows. A plan
         // that publishes no quota says so instead of claiming the provider
         // exposes nothing.
-        provider if key_billed_lane(provider) || provider == CodingProvider::Gemini => {
+        CodingProvider::Gemini => Ok(borg_remote::provider_usage::probe_provider_usage(provider)
+            .await
+            .map(AccountRateLimits::Host)),
+        provider if key_billed_lane(provider) => {
             let accounts = borg_remote::provider_usage::subscription_accounts(provider).await;
             let account = accounts
                 .iter()

@@ -763,10 +763,11 @@ pub(crate) fn default_subscription_ready(candidate: RemoteProviderArg) -> bool {
             borg_remote::provider_subscription_credentials_present(candidate.into())
                 || borg_provider::credentials::opencode_go_api_key().is_some()
         }
-        RemoteProviderArg::Gemini | RemoteProviderArg::Grok | RemoteProviderArg::Muse => {
+        RemoteProviderArg::Grok | RemoteProviderArg::Muse => {
             borg_remote::provider_subscription_credentials_present(candidate.into())
         }
-        RemoteProviderArg::Anthropic
+        RemoteProviderArg::Gemini
+        | RemoteProviderArg::Anthropic
         | RemoteProviderArg::OpenRouter
         | RemoteProviderArg::OpenAiCompatible => false,
     }
@@ -1479,8 +1480,8 @@ pub(crate) enum RemoteProviderArg {
     #[value(alias = "openai")]
     Codex,
     Claude,
-    /// Gemini through a Google account subscription.
-    #[value(alias = "google")]
+    /// Official Google Antigravity agent via ACP.
+    #[value(alias = "google", alias = "antigravity", alias = "agy")]
     Gemini,
     /// The Anthropic API lane, billed to a configured API key.
     Anthropic,

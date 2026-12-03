@@ -1952,6 +1952,15 @@ impl AgentToolDispatcher {
     }
 
     pub(crate) fn subscription_mcp_specs(&self, workspace_tools: bool) -> Vec<Value> {
+        if self.provider == CodingProvider::Gemini {
+            // ACP receives a session-scoped capability. Preserve director/child
+            // policy instead of exposing the broader subscription replay surface.
+            let mut specs = self.mcp_specs_for_role(workspace_tools, self.is_director());
+            let mut code = vec![runtime_exec_spec()];
+            add_action_metadata(&mut code);
+            specs.extend(code);
+            return specs;
+        }
         self.mcp_specs_for_role(workspace_tools, true)
     }
 

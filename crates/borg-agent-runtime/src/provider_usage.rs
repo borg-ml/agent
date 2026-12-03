@@ -369,7 +369,7 @@ fn hold_unverified_claude_transport(capability: &mut ProviderCapability) {
     }
 }
 
-async fn probe_provider_usage(provider: CodingProvider) -> Option<ProviderUsage> {
+pub async fn probe_provider_usage(provider: CodingProvider) -> Option<ProviderUsage> {
     let cache = PROVIDER_USAGE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some((probed_at, usage)) = cache.lock().await.get(&provider)
         && probed_at.elapsed() < Duration::from_secs(60)
@@ -387,7 +387,7 @@ async fn probe_provider_usage(provider: CodingProvider) -> Option<ProviderUsage>
                 .ok()
                 .map(claude_provider_usage)
         }
-        CodingProvider::Gemini => borg_provider::gemini_subscription::quota(None)
+        CodingProvider::Gemini => borg_provider::antigravity::quota()
             .await
             .ok()
             .map(gemini_provider_usage),
@@ -557,11 +557,6 @@ async fn account_probe(
                 .await
                 .map(codex_provider_usage)
         }
-        (CodingProvider::Gemini, Some(path)) => {
-            borg_provider::gemini_subscription::quota(Some(path.clone()))
-                .await
-                .map(gemini_provider_usage)
-        }
         // The Go plan reports an allowance against the key itself, so every
         // named login answers for its own windows.
         (CodingProvider::OpenCode, _) => {
@@ -712,33 +707,22 @@ fn claude_provider_usage(
     }
 }
 
-/// Gemini meters its shared model pool (5-hour and weekly) globally, plus any
-/// separate per-model bucket such as Gemini 4 Argon. When global pool windows
-/// are present, exhausting any global window exhausts the provider; when only
-/// per-model fallback windows are reported, every model must be exhausted.
-fn gemini_provider_usage(quota: borg_provider::gemini_subscription::Quota) -> ProviderUsage {
+/// The official CLI reports rolling and weekly windows for its Gemini pool.
+fn gemini_provider_usage(quota: Vec<borg_provider::antigravity::QuotaWindow>) -> ProviderUsage {
     let windows: Vec<ProviderUsageWindow> = quota
-        .windows
         .into_iter()
-        .filter_map(|window| {
-            let remaining = window.remaining_fraction?;
+        .map(|window| {
+            let remaining = window.remaining_fraction;
             let used_percent = (100.0 - remaining * 100.0).round().clamp(0.0, 100.0) as u8;
-            Some(ProviderUsageWindow {
+            ProviderUsageWindow {
                 label: window.label,
                 used_percent,
                 resets_at: window.resets_at,
-                global: window.global,
-            })
+                global: true,
+            }
         })
         .collect();
-    let has_global = windows.iter().any(|window| window.global);
-    let exhausted = if has_global {
-        windows
-            .iter()
-            .any(|window| window.global && window.used_percent >= 100)
-    } else {
-        !windows.is_empty() && windows.iter().all(|window| window.used_percent >= 100)
-    };
+    let exhausted = windows.iter().any(|window| window.used_percent >= 100);
     ProviderUsage {
         availability: if windows.is_empty() {
             ProviderUsageAvailability::Unknown
@@ -749,7 +733,7 @@ fn gemini_provider_usage(quota: borg_provider::gemini_subscription::Quota) -> Pr
         },
         windows,
         detail: exhausted.then(|| "Gemini subscription usage is exhausted".to_string()),
-        plan: quota.tier,
+        plan: None,
         banked_reset_count: 0,
         banked_resets: Vec::new(),
     }
@@ -956,52 +940,6 @@ mod tests {
     /// The Go plan reports its own allowance, so its windows drive admission
     /// like any other reported quota: a blocked or fully spent window stops new
     /// work on that login instead of letting a turn fail mid-flight.
-    /// Gemini's shared 5-hour and weekly windows govern the provider globally,
-    /// while a separate per-model window such as Gemini 4 Argon stays advisory
-    /// so spending Argon alone does not mark the whole subscription exhausted.
-    #[test]
-    fn gemini_global_weekly_and_rolling_windows_gate_admission() {
-        use borg_provider::gemini_subscription::{Quota, QuotaWindow};
-        let window = |label: &str, remaining: f64, global: bool| QuotaWindow {
-            label: label.to_string(),
-            remaining_fraction: Some(remaining),
-            resets_at: None,
-            global,
-        };
-
-        // Model-scoped Argon exhausted while global 5-hour and Weekly still have headroom.
-        let usage = gemini_provider_usage(Quota {
-            tier: Some("Google AI Pro".to_string()),
-            windows: vec![
-                window("5-hour", 0.85, true),
-                window("Weekly", 0.60, true),
-                window("Weekly · Gemini 4 Argon", 0.0, false),
-            ],
-        });
-        assert_eq!(usage.availability, ProviderUsageAvailability::Available);
-        assert_eq!(usage.windows.len(), 3);
-        assert!(usage.windows[0].global && usage.windows[1].global);
-        assert!(!usage.windows[2].global);
-
-        // Exhausting either global pool window marks Gemini exhausted and blocks admission.
-        for exhausted_windows in [
-            vec![window("5-hour", 0.0, true), window("Weekly", 0.60, true)],
-            vec![window("5-hour", 0.85, true), window("Weekly", 0.0, true)],
-        ] {
-            let mut capability = subscription_capability(CodingProvider::Gemini);
-            capability.authenticated = true;
-            capability.can_spawn = true;
-            capability.usage = Some(gemini_provider_usage(Quota {
-                tier: Some("Google AI Pro".to_string()),
-                windows: exhausted_windows,
-            }));
-            apply_spawn_admission(&mut capability);
-            assert!(
-                !capability.can_spawn,
-                "an exhausted global Gemini window must not admit new work"
-            );
-        }
-    }
 
     #[test]
     fn opencode_go_windows_reach_the_capability_and_gate_admission() {

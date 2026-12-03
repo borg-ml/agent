@@ -15,8 +15,7 @@ pub const REMOTE_PROTOCOL_VERSION: u16 = 6;
 pub enum CodingProvider {
     Codex,
     Claude,
-    /// Google Gemini through a Google account subscription (Google AI Pro or
-    /// Ultra, Gemini Code Assist), driven by Borg's harness over Code Assist.
+    /// Official Google Antigravity agent over ACP; Google owns sign-in.
     Gemini,
     /// Anthropic API, driven by Borg with a user-supplied API key on a
     /// pay-as-you-go lane.
@@ -226,7 +225,7 @@ impl CodingProvider {
         match self {
             Self::Codex => "Codex",
             Self::Claude => "Claude",
-            Self::Gemini => "Gemini",
+            Self::Gemini => "Antigravity",
             Self::Anthropic => "Anthropic API",
             Self::OpenCode => "OpenCode",
             Self::Grok => "Grok",
@@ -333,8 +332,8 @@ impl CodingProvider {
             Self::OpenCode => "opencode",
             Self::Grok => "grok",
             Self::Muse => "muse",
-            Self::Gemini
-            | Self::Anthropic
+            Self::Gemini => "agy",
+            Self::Anthropic
             | Self::Kimi
             | Self::Glm
             | Self::Qwen
@@ -351,8 +350,7 @@ impl CodingProvider {
     pub fn uses_native_harness(self) -> bool {
         matches!(
             self,
-            Self::Gemini
-                | Self::Anthropic
+            Self::Anthropic
                 | Self::Kimi
                 | Self::Glm
                 | Self::Qwen

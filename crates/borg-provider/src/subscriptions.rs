@@ -187,7 +187,6 @@ impl Lane {
         match self {
             Lane::Claude => Some(ProviderAuthProvider::Claude),
             Lane::Codex => Some(ProviderAuthProvider::Openai),
-            Lane::Gemini => Some(ProviderAuthProvider::Google),
             _ => None,
         }
     }
@@ -322,13 +321,7 @@ pub fn strategy(lane: Lane) -> Strategy {
         .ok()
         .and_then(|values| values.get(&strategy_key(lane)).cloned())
         .and_then(|value| Strategy::parse(&value))
-        // Google suspends Antigravity accounts it sees rotating automatically,
-        // so Gemini moves between logins only when the user asks.
-        .unwrap_or(if lane == Lane::Gemini {
-            Strategy::Manual
-        } else {
-            Strategy::default()
-        })
+        .unwrap_or_default()
 }
 
 pub fn set_strategy(lane: Lane, strategy: Strategy) -> Result<()> {

@@ -55,13 +55,12 @@ pub const CLAUDE_MODEL_CATALOG: ProviderModelCatalog = ProviderModelCatalog {
     effort_levels: &CLAUDE_EFFORT_LEVELS,
 };
 
-/// Models the Gemini subscription serves through Antigravity. A model the
-/// account advertises only with a thinking tier is resolved per request.
-pub const GEMINI_SELECTABLE_MODELS: [(&str, &str); 4] = [
+/// Model families exposed through the official Antigravity CLI. ACP verifies
+/// the exact model and effort against the signed-in account.
+pub const GEMINI_SELECTABLE_MODELS: [(&str, &str); 3] = [
     ("gemini-4-neon", "Gemini 4 Neon"),
-    ("gemini-4-argon", "Gemini 4 Argon"),
+    ("gemini-4-carbon", "Gemini 4 Carbon"),
     ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
-    ("gemini-3.8-flash", "Gemini 3.8 Flash"),
 ];
 pub const GEMINI_EFFORT_LEVELS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 pub const GEMINI_MODEL_CATALOG: ProviderModelCatalog = ProviderModelCatalog {

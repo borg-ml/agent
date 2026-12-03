@@ -83,8 +83,8 @@ pub enum ModelProviderState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account_identity: Option<String>,
     },
-    /// Gemini model parts as received, including the thought signatures the
-    /// API requires back on later rounds.
+    /// Historical native Gemini payload. Kept to read existing journals; never
+    /// sent to Antigravity or written by the ACP route.
     Gemini {
         parts: Vec<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

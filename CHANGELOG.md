@@ -5,6 +5,12 @@ Git comparison.
 
 ## Unreleased (since 0.24.0)
 
+- Antigravity subscriptions now use Google's official `agy acp` runtime with
+  Borg's scoped MCP tools, including Python/Bun code mode. Borg no longer
+  signs in as Antigravity or calls Google's private inference API. Reconnect
+  with `borg login gemini`; legacy credentials and named Google logins are
+  not used. Quota comes from `agy usage --json`.
+
 - Action gutters no longer dangle below a goal or plan card when that card
   separates a nested action from its parent run.
 

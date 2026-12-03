@@ -1049,7 +1049,10 @@ impl AgentTurnExecutor for LocalAgentTurnExecutor {
         }
         let completed_hook_turn = turn.clone();
         let result = match turn.provider {
-            CodingProvider::OpenCode | CodingProvider::Grok | CodingProvider::Muse => {
+            CodingProvider::Gemini
+            | CodingProvider::OpenCode
+            | CodingProvider::Grok
+            | CodingProvider::Muse => {
                 let request_template = (!provider_context.is_empty())
                     .then(|| provider_context_request_template(&turn, &provider_context));
                 run_borg_provider_turn(
@@ -1062,12 +1065,12 @@ impl AgentTurnExecutor for LocalAgentTurnExecutor {
                         profiler: self.profiler.clone(),
                     },
                     true,
+                    controls,
                 )
                 .await
             }
             CodingProvider::Codex
             | CodingProvider::Claude
-            | CodingProvider::Gemini
             | CodingProvider::Anthropic
             | CodingProvider::Kimi
             | CodingProvider::Glm
@@ -1201,6 +1204,7 @@ impl AgentTurnExecutor for LocalAgentTurnExecutor {
                 profiler: None,
             },
             false,
+            None,
         ));
         let mut usage = ProviderCallUsage::default();
         while let Some(event) = provider_events.recv().await {
@@ -1299,7 +1303,10 @@ fn direct_chat_stream_request(
     prompt_context: &str,
 ) -> ChatStreamRequest {
     let response_language_instruction = turn.response_language.instruction();
-    let mcp_external_servers = if tools_enabled {
+    let mcp_external_servers = if tools_enabled && turn.provider == CodingProvider::Gemini {
+        // Other integrations stay behind the scoped Borg dispatcher.
+        vec![turn.agent_mcp_server.clone()]
+    } else if tools_enabled {
         let mut servers = turn.external_mcp_servers.clone();
         servers.push(turn.agent_mcp_server.clone());
         servers
@@ -1392,6 +1399,7 @@ async fn run_borg_provider_turn(
     events: mpsc::Sender<SessionEventKind>,
     runtime: BorgProviderTurnRuntime,
     tools_enabled: bool,
+    mut controls: Option<mpsc::Receiver<AgentTurnControl>>,
 ) -> Result<AgentTurnResult> {
     let BorgProviderTurnRuntime {
         request_template,
@@ -1411,7 +1419,10 @@ async fn run_borg_provider_turn(
     let prompt_context = if tools_enabled
         && matches!(
             turn.provider,
-            CodingProvider::Codex | CodingProvider::Claude | CodingProvider::OpenCode
+            CodingProvider::Codex
+                | CodingProvider::Claude
+                | CodingProvider::OpenCode
+                | CodingProvider::Gemini
         ) {
         let mut updates = Vec::new();
         for (slot, current) in [
@@ -1467,9 +1478,13 @@ async fn run_borg_provider_turn(
             request.session_id = None;
             request.persist_session = Some(false);
             if tools_enabled {
-                request
-                    .mcp_external_servers
-                    .extend(turn.external_mcp_servers);
+                if turn.provider == CodingProvider::Gemini {
+                    request.mcp_external_servers.clear();
+                } else {
+                    request
+                        .mcp_external_servers
+                        .extend(turn.external_mcp_servers);
+                }
                 request.mcp_external_servers.push(turn.agent_mcp_server);
             }
             if let Some(instruction) = response_language_instruction {
@@ -1494,7 +1509,12 @@ async fn run_borg_provider_turn(
         append_volatile_system_prompt(&mut request, &identity);
     }
     append_volatile_system_prompt(&mut request, &volatile_appendix);
+    let (approval_reply, approvals) = mpsc::channel(4);
+    let antigravity = turn.provider == CodingProvider::Gemini;
     let mut stream = match turn.provider {
+        CodingProvider::Gemini if local => {
+            borg_provider::provider::run_antigravity_chat_stream(request, approvals)
+        }
         CodingProvider::OpenCode if local => run_opencode_local_chat_stream(request, permission),
         CodingProvider::OpenCode => {
             bail!("OpenCode execution is only supported on an enrolled host")
@@ -1541,6 +1561,25 @@ async fn run_borg_provider_turn(
         let pending_reasoning_flush = (!pending_reasoning.is_empty())
             .then(|| live_output_interval().saturating_sub(last_reasoning_emit.elapsed()));
         let event = tokio::select! {
+            control = async { controls.as_mut().expect("checked").recv().await }, if antigravity && controls.is_some() => {
+                match control {
+                    Some(AgentTurnControl::Approval { approval_id, resolution }) => {
+                        let allowed = resolution.edited_input.is_none() && resolution.decision != crate::ApprovalDecision::Deny;
+                        let _ = approval_reply.send((approval_id, allowed)).await;
+                        send(&events, SessionEventKind::StatusChanged {
+                            lifecycle: Some(SessionStatus::Running.into()),
+                            status: SessionStatus::Running, detail: None,
+                        }).await;
+                    }
+                    Some(AgentTurnControl::Interrupt) => bail!("Antigravity turn interrupted"),
+                    Some(AgentTurnControl::Steer { ack, .. }) => {
+                        let _ = ack.send(Err("Antigravity cannot steer an active turn".into()));
+                    }
+                    Some(AgentTurnControl::ProviderInteractionResponse { .. }) => {},
+                    None => bail!("Antigravity turn controls closed"),
+                }
+                continue;
+            }
             event = stream.recv() => event,
             () = tokio::time::sleep(pending_text_flush.unwrap_or_default()),
                 if pending_text_flush.is_some() => {
@@ -1939,6 +1978,10 @@ async fn run_borg_provider_turn(
                 detail,
                 command,
             } => {
+                if antigravity && controls.is_none() {
+                    let _ = approval_reply.send((approval_id, false)).await;
+                    continue;
+                }
                 send(
                     &events,
                     SessionEventKind::StatusChanged {

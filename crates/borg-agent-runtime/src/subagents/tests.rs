@@ -1077,7 +1077,7 @@ async fn mcp_disconnect_and_shutdown_reap_the_active_runtime_worker() {
             SessionTodoTools::disconnected(),
             None,
             crate::LspService::new(directory.path()),
-            CodingProvider::Claude,
+            CodingProvider::Gemini,
             Uuid::new_v4(),
             false,
             None,
@@ -1099,6 +1099,26 @@ async fn mcp_disconnect_and_shutdown_reap_the_active_runtime_worker() {
             None,
             shutdown.clone(),
         ));
+        let discovery = json!({"name":"__borg_tools", "arguments":{"provider_surface":true}});
+        client
+            .write_all(format!("{discovery}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut client = BufReader::new(client);
+        let mut list = String::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_line(&mut list))
+            .await
+            .unwrap()
+            .unwrap();
+        let tools: Value = serde_json::from_str(&list).unwrap();
+        assert!(
+            tools["result"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|spec| spec["name"] == "runtime_exec")
+        );
+        let mut client = client.into_inner();
         let request = json!({"name": "runtime_exec", "arguments": {"code":
             "import os, time, subprocess, sys\nfrom pathlib import Path\nsubprocess.Popen([sys.executable, '-c', \"import os, signal, time; from pathlib import Path; signal.signal(signal.SIGTERM, signal.SIG_IGN); Path('child.pid').write_text(str(os.getpid())); time.sleep(60)\"])\nborg.exec(\"/bin/sh -c 'echo $$ > managed.pid; exec sleep 60'\", yield_time_ms=1)\nPath('worker.pid').write_text(str(os.getpid()))\ntime.sleep(60)\nPath('late-write').write_text('must not run')"
         }});

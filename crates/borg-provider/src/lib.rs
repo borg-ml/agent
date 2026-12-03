@@ -1,8 +1,8 @@
+pub mod antigravity;
 pub mod banked_resets;
 #[cfg(feature = "claude")]
 pub mod claude_subscription;
 pub mod credentials;
-pub mod gemini_subscription;
 pub mod image_tiles;
 pub mod key_accounts;
 pub mod local;
