@@ -2279,6 +2279,18 @@ fn active_message_delivery_respects_provider_capability_and_explicit_override() 
         running_input("/steer now", CodingProvider::Claude, false, None).0,
         PromptDelivery::Steer
     );
+    assert_eq!(
+        running_input("/steer now", CodingProvider::Gemini, false, None),
+        (PromptDelivery::Steer, "now".into())
+    );
+    assert_eq!(
+        running_input("plain", CodingProvider::Gemini, true, None).0,
+        PromptDelivery::Steer
+    );
+    assert_eq!(
+        running_input("plain", CodingProvider::Gemini, false, None).0,
+        PromptDelivery::Queue
+    );
     // An `opencode-go` model runs on Borg own harness, so its active turn takes
     // a steer; every other OpenCode model stays on the CLI route, which cannot.
     assert_eq!(

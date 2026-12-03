@@ -368,7 +368,7 @@ impl CodingProvider {
     /// answer -- it resolves the durable route for the session -- so this is the
     /// caller-side reading of the same rule, used before the session is asked.
     pub fn supports_active_turn_steer(self, model: Option<&str>) -> bool {
-        matches!(self, Self::Codex | Self::Claude)
+        matches!(self, Self::Codex | Self::Claude | Self::Gemini)
             || self.uses_native_harness()
             || (self == Self::OpenCode
                 && model.is_some_and(borg_provider::provider::opencode_model::is_go_model))

@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.24.1)
 
+- Antigravity follow-ups now honor `/steer` and the active-message setting
+  instead of silently queueing before reaching the ACP steer handler.
+
 ## 0.24.1 (2026-12-03)
 
 - Antigravity steers cancel the active ACP prompt and deliver the new input

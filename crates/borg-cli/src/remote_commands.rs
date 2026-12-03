@@ -12035,7 +12035,7 @@ fn print_agent_help() {
   /login            reconnect the current provider
   /remote           share this chat in Borg Remote (enrolls the machine if needed)
   /queue TEXT       run after the current turn
-  /steer TEXT       steer Codex now; queues on other providers
+  /steer TEXT       steer the active turn when supported; otherwise queue
   /interrupt        stop the current turn and pause its goal
   /quit             end the session
 "#
