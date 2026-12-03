@@ -164,11 +164,32 @@ async fn run(
         init["protocolVersion"] == 1,
         "Antigravity did not negotiate ACP version 1"
     );
+    let supports_images = init
+        .pointer("/agentCapabilities/promptCapabilities/image")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let supports_system_prompt_append = init
+        .pointer("/agentCapabilities/_meta/antigravity/systemPrompt/append")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mcp = mcp_servers(&request.mcp_external_servers);
+    let mut system_prompt = request.system_prompt;
+    if !mcp.is_empty() {
+        if !system_prompt.is_empty() {
+            system_prompt.push_str("\n\n");
+        }
+        system_prompt.push_str("Use the session-scoped Borg MCP tools for workspace reads, edits, and commands. Prefer Borg's Python/Bun code-mode tool to batch related operations. Do not use Antigravity's own mutation tools in place of Borg approvals.");
+    }
     let session = acp
         .request(
             2,
             "session/new",
-            json!({"cwd":cwd,"mcpServers":mcp_servers(&request.mcp_external_servers)}),
+            session_new_params(
+                cwd,
+                mcp,
+                (supports_system_prompt_append && !system_prompt.is_empty())
+                    .then_some(system_prompt.as_str()),
+            ),
         )
         .await
         .context("open Antigravity ACP session; if signed out, run agy acp --login")?;
@@ -210,24 +231,37 @@ async fn run(
         )
         .await?;
     }
-    let mut prompt = request.system_prompt;
-    prompt.push_str("\n\nUse the session-scoped Borg MCP tools for workspace reads, edits, and commands. Prefer Borg's Python/Bun code-mode tool to batch related operations. Do not use Antigravity's own mutation tools in place of Borg approvals.\n\n");
-    prompt.push_str(&request.prompt);
+    let prompt = if supports_system_prompt_append || system_prompt.is_empty() {
+        request.prompt
+    } else {
+        format!("{system_prompt}\n\n{}", request.prompt)
+    };
     let prompt_id = 5;
     acp.send(prompt_request(
         prompt_id,
         session_id,
         prompt,
         request.attachments,
+        supports_images,
     ))
     .await?;
-    stream_prompt(&mut acp, session_id, prompt_id, events, approvals, steers).await
+    stream_prompt(
+        &mut acp,
+        session_id,
+        prompt_id,
+        supports_images,
+        events,
+        approvals,
+        steers,
+    )
+    .await
 }
 
 async fn stream_prompt(
     acp: &mut Acp<impl AsyncWrite + Unpin, impl AsyncRead + Unpin>,
     session_id: &str,
     mut prompt_id: u64,
+    supports_images: bool,
     events: &mpsc::Sender<ChatStreamEvent>,
     approvals: &mut mpsc::Receiver<(String, bool)>,
     steers: &mut mpsc::Receiver<AntigravitySteer>,
@@ -342,6 +376,7 @@ async fn stream_prompt(
                             session_id,
                             steer.text,
                             steer.attachments,
+                            supports_images,
                         ))
                         .await?;
                         let _ = steer.ack.send(Ok(()));
@@ -370,16 +405,67 @@ async fn stream_prompt(
     }
 }
 
+fn session_new_params(
+    cwd: &std::path::Path,
+    mcp_servers: Vec<Value>,
+    system_prompt_append: Option<&str>,
+) -> Value {
+    let mut params = json!({"cwd": cwd, "mcpServers": mcp_servers});
+    if let Some(append) = system_prompt_append.filter(|text| !text.is_empty()) {
+        params["_meta"] = json!({
+            "antigravity": {
+                "systemPrompt": {
+                    "append": append,
+                }
+            }
+        });
+    }
+    params
+}
+
+fn image_media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn acp_image_block(path: &std::path::Path) -> Option<Value> {
+    use base64::Engine as _;
+
+    let bytes = std::fs::read(path).ok()?;
+    let media_type = image_media_type(&bytes)?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let (media_type, data) = crate::image_tiles::fit(media_type, &encoded, u32::MAX);
+    Some(json!({"type": "image", "data": data, "mimeType": media_type}))
+}
+
 fn prompt_request(
     id: u64,
     session_id: &str,
     mut prompt: String,
     attachments: Vec<PathBuf>,
+    supports_images: bool,
 ) -> Value {
+    let mut images = Vec::new();
     for path in attachments {
-        prompt.push_str(&format!("\nLocal attachment: {}", path.display()));
+        if supports_images && let Some(block) = acp_image_block(&path) {
+            images.push(block);
+        } else {
+            prompt.push_str(&format!("\nLocal attachment: {}", path.display()));
+        }
     }
-    json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{"sessionId":session_id,"prompt":[{"type":"text","text":prompt}]}})
+    let mut blocks = Vec::with_capacity(1 + images.len());
+    blocks.push(json!({"type": "text", "text": prompt}));
+    blocks.extend(images);
+    json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{"sessionId":session_id,"prompt":blocks}})
 }
 
 async fn close_text_segment(
@@ -438,6 +524,7 @@ mod tests {
             &mut acp,
             "same-session",
             5,
+            true,
             &events,
             &mut approvals,
             &mut steers,
@@ -486,7 +573,7 @@ mod tests {
             let prompt = server.read().await.unwrap();
             assert_eq!(
                 prompt,
-                prompt_request(6, "same-session", "Change direction".into(), vec![])
+                prompt_request(6, "same-session", "Change direction".into(), vec![], true)
             );
             assert!(receipt.await.unwrap().is_ok());
             assert!(admission.is_accepted());
@@ -566,5 +653,57 @@ mod tests {
         assert_eq!(permission_option(&options, true), Some("yes"));
         assert_eq!(permission_option(&options, false), Some("no"));
         assert_eq!(permission_option(&[permanent], true), None);
+    }
+
+    #[test]
+    fn acp_prompt_attaches_images_directly_when_supported() {
+        let dir = tempfile::tempdir().unwrap();
+        let png_path = dir.path().join("shot.png");
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(4, 4, image::Rgb([255, 0, 0])))
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&png_path, &png_bytes).unwrap();
+        let txt_path = dir.path().join("notes.txt");
+        std::fs::write(&txt_path, b"not an image").unwrap();
+
+        let with_images = prompt_request(
+            5,
+            "s1",
+            "[Image 1] look".into(),
+            vec![png_path.clone(), txt_path.clone()],
+            true,
+        );
+        let blocks = with_images["params"]["prompt"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "text");
+        let text = blocks[0]["text"].as_str().unwrap();
+        assert!(!text.contains("shot.png"));
+        assert!(text.contains(&format!("Local attachment: {}", txt_path.display())));
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["mimeType"], "image/png");
+        assert!(!blocks[1]["data"].as_str().unwrap().is_empty());
+
+        let without_images = prompt_request(5, "s1", "[Image 1] look".into(), vec![png_path.clone()], false);
+        let fallback_blocks = without_images["params"]["prompt"].as_array().unwrap();
+        assert_eq!(fallback_blocks.len(), 1);
+        assert!(
+            fallback_blocks[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("Local attachment: {}", png_path.display()))
+        );
+    }
+
+    #[test]
+    fn acp_session_new_uses_system_prompt_append_when_supported() {
+        let cwd = std::path::Path::new("/tmp/workspace");
+        let with_meta = session_new_params(cwd, vec![], Some("Borg instructions"));
+        assert_eq!(
+            with_meta.pointer("/_meta/antigravity/systemPrompt/append"),
+            Some(&json!("Borg instructions"))
+        );
+        let without_meta = session_new_params(cwd, vec![], None);
+        assert!(without_meta.get("_meta").is_none());
     }
 }

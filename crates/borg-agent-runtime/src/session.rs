@@ -290,6 +290,55 @@ const SUBSCRIPTION_CONTEXT_HEADER: &str = "Borg canonical provider context v2. T
 // boundary rather than an unrelated serialized-byte threshold. The journal
 // remains complete; this is only the input shape sent on a full replay.
 const SUBSCRIPTION_INPUT_BUDGET_CHARS: usize = 1 << 20;
+// Antigravity ACP hard-truncates `<USER_REQUEST>` at 192,000 UTF-8 bytes,
+// cutting off the newest user request at the tail of Borg's canonical replay.
+// Keep replayed prompts comfortably below that boundary (leaving headroom for
+// the volatile prompt context delta and Antigravity's wrapper) so Borg folds
+// older history into a durable compaction summary before truncation occurs.
+const ANTIGRAVITY_INPUT_BUDGET_BYTES: usize = 168 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubscriptionBudgetUnit {
+    Chars,
+    Bytes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SubscriptionInputBudget {
+    limit: usize,
+    unit: SubscriptionBudgetUnit,
+}
+
+impl SubscriptionInputBudget {
+    const CHARS: Self = Self {
+        limit: SUBSCRIPTION_INPUT_BUDGET_CHARS,
+        unit: SubscriptionBudgetUnit::Chars,
+    };
+
+    fn for_provider(provider: CodingProvider) -> Self {
+        match provider {
+            CodingProvider::Gemini => Self {
+                limit: ANTIGRAVITY_INPUT_BUDGET_BYTES,
+                unit: SubscriptionBudgetUnit::Bytes,
+            },
+            _ => Self::CHARS,
+        }
+    }
+
+    fn measure(self, text: &str) -> usize {
+        match self.unit {
+            SubscriptionBudgetUnit::Chars => text.chars().count(),
+            SubscriptionBudgetUnit::Bytes => text.len(),
+        }
+    }
+
+    fn unit_label(self) -> &'static str {
+        match self.unit {
+            SubscriptionBudgetUnit::Chars => "characters",
+            SubscriptionBudgetUnit::Bytes => "bytes",
+        }
+    }
+}
 /// Share of the subscription input budget kept verbatim after a compaction
 /// summary, so the model keeps the evidence it was just reasoning about rather
 /// than only a prose recollection of it. The native harness keeps the same
@@ -5180,7 +5229,10 @@ async fn run_agent_session_store_kernel_inner(
                                         current_prompt: "",
                                         retained_tail_budget_chars:
                                             subscription_retained_tail_budget_chars(
-                                                SUBSCRIPTION_INPUT_BUDGET_CHARS,
+                                                SubscriptionInputBudget::for_provider(
+                                                    launch.provider,
+                                                )
+                                                .limit,
                                             ),
                                     },
                                 )
@@ -5681,6 +5733,7 @@ async fn run_agent_session_store_kernel_inner(
         if !native_provider
             && retained_context.as_deref().is_some_and(|context| {
                 subscription_context_needs_projection(
+                    launch.provider,
                     context,
                     prompt.actor,
                     &prompt.text,
@@ -5719,7 +5772,7 @@ async fn run_agent_session_store_kernel_inner(
                 actor: prompt.actor,
                 current_prompt: &prompt.text,
                 retained_tail_budget_chars: subscription_retained_tail_budget_chars(
-                    SUBSCRIPTION_INPUT_BUDGET_CHARS,
+                    SubscriptionInputBudget::for_provider(launch.provider).limit,
                 ),
             })
             .await;
@@ -5829,27 +5882,33 @@ async fn run_agent_session_store_kernel_inner(
                 &prompt.text,
             )
         };
-        let mut subscription_input_chars = if reuse_subscription_context {
+        let subscription_input_budget = SubscriptionInputBudget::for_provider(launch.provider);
+        let mut subscription_input_size = if reuse_subscription_context {
             // A healthy pooled process receives only this delta. Measuring the
             // complete canonical replay here was the source of premature
             // compaction while the provider still had ample context space.
-            unseen_notices.chars().count()
-                + subscription_prompt_chars(None, prompt.actor, &prompt.text)
+            subscription_input_budget.measure(&unseen_notices)
+                + subscription_prompt_size(
+                    subscription_input_budget,
+                    None,
+                    prompt.actor,
+                    &prompt.text,
+                )
         } else {
-            provider_prompt.chars().count()
+            subscription_input_budget.measure(&provider_prompt)
         };
         if !native_provider
-            && subscription_input_chars > SUBSCRIPTION_INPUT_BUDGET_CHARS
+            && subscription_input_size > subscription_input_budget.limit
             && retained_for_turn.is_some()
             && !reuse_subscription_context
         {
             let context_chars = retained_for_turn
                 .as_deref()
-                .map_or(0, |context| context.chars().count());
+                .map_or(0, |context| subscription_input_budget.measure(context));
             retained_for_turn = None;
             provider_prompt = format_subscription_provider_prompt(None, prompt.actor, &prompt.text);
-            subscription_input_chars = provider_prompt.chars().count();
-            if subscription_input_chars <= SUBSCRIPTION_INPUT_BUDGET_CHARS {
+            subscription_input_size = subscription_input_budget.measure(&provider_prompt);
+            if subscription_input_size <= subscription_input_budget.limit {
                 record(
                     &mut journal,
                     &events,
@@ -5862,18 +5921,21 @@ async fn run_agent_session_store_kernel_inner(
                             "automatic": true,
                             "trigger": "provider_input_size",
                             "context_chars_dropped": context_chars,
-                            "input_chars": subscription_input_chars,
-                            "input_budget_chars": SUBSCRIPTION_INPUT_BUDGET_CHARS,
+                            "input_chars": subscription_input_size,
+                            "input_budget_chars": subscription_input_budget.limit,
                         }),
                     },
                 )
                 .await?;
             }
         }
-        if !native_provider && subscription_input_chars > SUBSCRIPTION_INPUT_BUDGET_CHARS {
+        if !native_provider && subscription_input_size > subscription_input_budget.limit {
             let message = format!(
-                "provider input remains {} characters after deterministic recovery projection; refusing an over-limit subscription request (budget {} characters)",
-                subscription_input_chars, SUBSCRIPTION_INPUT_BUDGET_CHARS
+                "provider input remains {} {} after deterministic recovery projection; refusing an over-limit subscription request (budget {} {})",
+                subscription_input_size,
+                subscription_input_budget.unit_label(),
+                subscription_input_budget.limit,
+                subscription_input_budget.unit_label(),
             );
             tracing::error!(session_id = %session_id, %message, "subscription request exceeds safe input budget");
             record(
@@ -9912,17 +9974,30 @@ fn context_usage_observation(event: &SessionEventKind) -> bool {
     )
 }
 
+fn subscription_prompt_size(
+    budget: SubscriptionInputBudget,
+    retained_context: Option<&str>,
+    actor: EventActor,
+    text: &str,
+) -> usize {
+    budget.measure(&format_subscription_provider_prompt(
+        retained_context,
+        actor,
+        text,
+    ))
+}
+
+#[cfg(test)]
 fn subscription_prompt_chars(
     retained_context: Option<&str>,
     actor: EventActor,
     text: &str,
 ) -> usize {
-    format_subscription_provider_prompt(retained_context, actor, text)
-        .chars()
-        .count()
+    subscription_prompt_size(SubscriptionInputBudget::CHARS, retained_context, actor, text)
 }
 
 fn subscription_context_needs_projection(
+    provider: CodingProvider,
     retained_context: &str,
     actor: EventActor,
     text: &str,
@@ -9931,7 +10006,8 @@ fn subscription_context_needs_projection(
     if provider_context_reusable {
         return false;
     }
-    subscription_prompt_chars(Some(retained_context), actor, text) > SUBSCRIPTION_INPUT_BUDGET_CHARS
+    let budget = SubscriptionInputBudget::for_provider(provider);
+    subscription_prompt_size(budget, Some(retained_context), actor, text) > budget.limit
 }
 
 fn subscription_context_reusable_after_turn(
@@ -10034,21 +10110,24 @@ async fn compact_subscription_context_for_budget(
         current_prompt,
         retained_tail_budget_chars,
     } = request;
+    let budget = SubscriptionInputBudget::for_provider(launch.provider);
     anyhow::ensure!(
-        subscription_prompt_chars(None, actor, current_prompt) <= SUBSCRIPTION_INPUT_BUDGET_CHARS,
-        "current subscription prompt exceeds the {}-character provider input budget",
-        SUBSCRIPTION_INPUT_BUDGET_CHARS
+        subscription_prompt_size(budget, None, actor, current_prompt) <= budget.limit,
+        "current subscription prompt exceeds the {}-{} provider input budget",
+        budget.limit,
+        budget.unit_label()
     );
     // Reserve the fold wrapper and split the remainder between the running
     // summary and the next chunk, so a fold prompt can never exceed the budget.
-    let fold_wrapper_chars = retained_fold_compaction_prompt("", "").chars().count();
-    let summary_budget = COMPACTION_RUNNING_SUMMARY_BUDGET_CHARS;
-    let chunk_budget = SUBSCRIPTION_INPUT_BUDGET_CHARS
-        .saturating_sub(fold_wrapper_chars)
+    let fold_wrapper = budget.measure(&retained_fold_compaction_prompt("", ""));
+    let summary_budget = COMPACTION_RUNNING_SUMMARY_BUDGET_CHARS.min(budget.limit / 4);
+    let chunk_budget = budget
+        .limit
+        .saturating_sub(fold_wrapper)
         .saturating_sub(summary_budget);
     let conversation =
         provider_neutral_conversation(events).context("there is no conversation to compact yet")?;
-    let chunks = compaction_context_chunks(&conversation, chunk_budget);
+    let chunks = compaction_context_chunks_for_budget(&conversation, budget, chunk_budget);
     anyhow::ensure!(!chunks.is_empty(), "retained context is empty");
 
     let mut summary = String::new();
@@ -10063,9 +10142,10 @@ async fn compact_subscription_context_for_budget(
                 retained_fold_compaction_prompt(&summary, chunk)
             };
             anyhow::ensure!(
-                prompt.chars().count() <= SUBSCRIPTION_INPUT_BUDGET_CHARS,
-                "subscription compaction prompt exceeds the {}-character provider input budget",
-                SUBSCRIPTION_INPUT_BUDGET_CHARS
+                budget.measure(&prompt) <= budget.limit,
+                "subscription compaction prompt exceeds the {}-{} provider input budget",
+                budget.limit,
+                budget.unit_label()
             );
             let compaction = run_compaction_fold_with_retry(
                 executor,
@@ -10082,15 +10162,20 @@ async fn compact_subscription_context_for_budget(
                 !compaction.summary.trim().is_empty(),
                 "subscription context compaction returned an empty summary"
             );
-            summary = truncate_compaction_context(&compaction.summary, summary_budget);
+            summary = truncate_compaction_context_for_budget(
+                &compaction.summary,
+                budget,
+                summary_budget,
+            );
             provider_session_id = compaction.provider_session_id;
         }
 
         anyhow::ensure!(
-            subscription_prompt_chars(Some(&summary), actor, current_prompt)
-                <= SUBSCRIPTION_INPUT_BUDGET_CHARS,
-            "subscription context compaction summary exceeds the {}-character provider input budget",
-            SUBSCRIPTION_INPUT_BUDGET_CHARS
+            subscription_prompt_size(budget, Some(&summary), actor, current_prompt)
+                <= budget.limit,
+            "subscription context compaction summary exceeds the {}-{} provider input budget",
+            budget.limit,
+            budget.unit_label()
         );
         Ok(())
     }
@@ -10108,12 +10193,19 @@ async fn compact_subscription_context_for_budget(
     // is measured against the replay this boundary will actually rebuild, not
     // against the raw summary, because framing and JSON escaping are part of
     // what the provider receives.
-    let mut retained_tail = retain_recent_subscription_messages(
+    let mut retained_tail = retain_recent_subscription_messages_for_budget(
         &conversation,
+        budget,
         retained_tail_budget_chars,
         current_prompt,
     );
-    fit_retained_tail_to_budget(&summary, &mut retained_tail, actor, current_prompt);
+    fit_retained_tail_to_provider_budget(
+        budget,
+        &summary,
+        &mut retained_tail,
+        actor,
+        current_prompt,
+    );
     Ok(SubscriptionCompaction {
         compaction: AgentCompaction {
             summary,
@@ -10130,22 +10222,40 @@ async fn compact_subscription_context_for_budget(
 /// The summary is never trimmed here: it is the one part of the context that
 /// cannot be recovered from anywhere else once the boundary is written, while
 /// every tail message is still in the durable journal.
-fn fit_retained_tail_to_budget(
+fn fit_retained_tail_to_provider_budget(
+    budget: SubscriptionInputBudget,
     summary: &str,
     retained_tail: &mut Vec<borg_provider::provider::ModelMessage>,
     actor: EventActor,
     current_prompt: &str,
 ) {
     while !retained_tail.is_empty()
-        && subscription_prompt_chars(
+        && subscription_prompt_size(
+            budget,
             Some(&compacted_replay_context(summary, retained_tail)),
             actor,
             current_prompt,
-        ) > SUBSCRIPTION_INPUT_BUDGET_CHARS
+        ) > budget.limit
     {
         retained_tail.remove(0);
         drop_leading_orphan_tool_results(retained_tail);
     }
+}
+
+#[cfg(test)]
+fn fit_retained_tail_to_budget(
+    summary: &str,
+    retained_tail: &mut Vec<borg_provider::provider::ModelMessage>,
+    actor: EventActor,
+    current_prompt: &str,
+) {
+    fit_retained_tail_to_provider_budget(
+        SubscriptionInputBudget::CHARS,
+        summary,
+        retained_tail,
+        actor,
+        current_prompt,
+    );
 }
 
 /// Characters of verbatim recent conversation kept after a compaction summary.
@@ -10192,9 +10302,24 @@ fn drop_leading_orphan_tool_results(tail: &mut Vec<borg_provider::provider::Mode
 /// replay renders this tail to text (`format_subscription_message`), which
 /// reads neither, so keeping them would make the journaled payload unbounded
 /// while buying the provider nothing.
+#[cfg(test)]
 fn retain_recent_subscription_messages(
     conversation: &[borg_provider::provider::ModelMessage],
     budget_chars: usize,
+    current_prompt: &str,
+) -> Vec<borg_provider::provider::ModelMessage> {
+    retain_recent_subscription_messages_for_budget(
+        conversation,
+        SubscriptionInputBudget::CHARS,
+        budget_chars,
+        current_prompt,
+    )
+}
+
+fn retain_recent_subscription_messages_for_budget(
+    conversation: &[borg_provider::provider::ModelMessage],
+    budget: SubscriptionInputBudget,
+    budget_units: usize,
     current_prompt: &str,
 ) -> Vec<borg_provider::provider::ModelMessage> {
     use borg_provider::provider::ModelMessage;
@@ -10207,14 +10332,15 @@ fn retain_recent_subscription_messages(
             start -= 1;
             continue;
         }
-        let chars = format_subscription_frame(&format_subscription_message(message))
-            .chars()
-            .count()
+        let units = budget
+            .measure(&format_subscription_frame(&format_subscription_message(
+                message,
+            )))
             .saturating_add(1);
-        if used.saturating_add(chars) > budget_chars {
+        if used.saturating_add(units) > budget_units {
             break;
         }
-        used = used.saturating_add(chars);
+        used = used.saturating_add(units);
         start -= 1;
     }
     let mut tail = conversation[start..]
@@ -10389,11 +10515,12 @@ async fn run_retained_compaction(
 /// Shrink oversized messages before rendering and elide the middle of a frame
 /// only if its serialized form is still too large. The caller folds every
 /// chunk through the provider.
-pub(crate) fn compaction_context_chunks(
+fn compaction_context_chunks_for_budget(
     conversation: &[borg_provider::provider::ModelMessage],
-    max_chars: usize,
+    budget: SubscriptionInputBudget,
+    max_units: usize,
 ) -> Vec<String> {
-    let per_message = (max_chars / 4).max(1_024);
+    let per_message = (max_units / 4).max(1_024);
     let mut projected = prune_conversation_for_compaction(conversation);
     for message in &mut projected {
         compact_message_for_budget(message, per_message);
@@ -10402,12 +10529,12 @@ pub(crate) fn compaction_context_chunks(
     let mut current = String::new();
     for message in &projected {
         let mut frame = format_subscription_frame(&format_subscription_message(message));
-        if frame.chars().count() > max_chars {
-            frame = truncate_compaction_context(&frame, max_chars);
+        if budget.measure(&frame) > max_units {
+            frame = truncate_compaction_context_for_budget(&frame, budget, max_units);
         }
         let separator = usize::from(!current.is_empty());
         if !current.is_empty()
-            && current.chars().count() + separator + frame.chars().count() > max_chars
+            && budget.measure(&current) + separator + budget.measure(&frame) > max_units
         {
             chunks.push(std::mem::take(&mut current));
         }
@@ -10577,6 +10704,52 @@ pub(crate) fn truncate_compaction_context(context: &str, max_chars: usize) -> St
         COMPACTION_CONTEXT_ELISION,
         &context[tail_start..]
     )
+}
+
+fn truncate_compaction_context_for_budget(
+    context: &str,
+    budget: SubscriptionInputBudget,
+    max_units: usize,
+) -> String {
+    match budget.unit {
+        SubscriptionBudgetUnit::Chars => truncate_compaction_context(context, max_units),
+        SubscriptionBudgetUnit::Bytes => {
+            if context.len() <= max_units {
+                return context.to_string();
+            }
+            if max_units <= COMPACTION_CONTEXT_ELISION.len() {
+                let end = floor_utf8_boundary(context, max_units);
+                return context[..end].to_string();
+            }
+            let available = max_units - COMPACTION_CONTEXT_ELISION.len();
+            let head_budget = available / 3;
+            let tail_budget = available - head_budget;
+            let head_end = floor_utf8_boundary(context, head_budget);
+            let tail_start = ceil_utf8_boundary(context, context.len().saturating_sub(tail_budget));
+            format!(
+                "{}{}{}",
+                &context[..head_end],
+                COMPACTION_CONTEXT_ELISION,
+                &context[tail_start..]
+            )
+        }
+    }
+}
+
+fn floor_utf8_boundary(text: &str, mut byte_index: usize) -> usize {
+    byte_index = byte_index.min(text.len());
+    while byte_index > 0 && !text.is_char_boundary(byte_index) {
+        byte_index -= 1;
+    }
+    byte_index
+}
+
+fn ceil_utf8_boundary(text: &str, mut byte_index: usize) -> usize {
+    byte_index = byte_index.min(text.len());
+    while byte_index < text.len() && !text.is_char_boundary(byte_index) {
+        byte_index += 1;
+    }
+    byte_index
 }
 
 fn char_boundary_at(text: &str, character_index: usize) -> usize {
@@ -12813,7 +12986,10 @@ async fn collect_input_at_turn_boundary(
 /// `opencode-go` session runs Borg's native harness (and its steer channel)
 /// even though `CodingProvider::OpenCode` itself is not a native provider.
 fn provider_supports_active_turn_control(provider: CodingProvider, native_harness: bool) -> bool {
-    matches!(provider, CodingProvider::Codex | CodingProvider::Claude) || native_harness
+    matches!(
+        provider,
+        CodingProvider::Codex | CodingProvider::Claude | CodingProvider::Gemini
+    ) || native_harness
 }
 
 fn steers_active_provider_turn(

@@ -10552,6 +10552,7 @@ fn active_provider_steer_uses_turn_control_across_provider_lanes() {
     for provider in [
         CodingProvider::Codex,
         CodingProvider::Claude,
+        CodingProvider::Gemini,
         CodingProvider::OpenRouter,
         CodingProvider::OpenAiCompatible,
     ] {
@@ -14118,12 +14119,14 @@ fn reusable_subscription_context_does_not_compact_the_full_replay() {
     );
 
     assert!(subscription_context_needs_projection(
+        CodingProvider::Codex,
         &context,
         EventActor::User,
         "continue",
         false,
     ));
     assert!(!subscription_context_needs_projection(
+        CodingProvider::Codex,
         &context,
         EventActor::User,
         "continue",
@@ -14144,6 +14147,7 @@ fn recovery_projection_depends_on_replay_size_not_stale_context_usage() {
     let oversized_context = "x".repeat(SUBSCRIPTION_INPUT_BUDGET_CHARS * 4);
 
     assert!(subscription_context_needs_projection(
+        CodingProvider::Codex,
         &oversized_context,
         EventActor::User,
         "continue",
@@ -14152,11 +14156,50 @@ fn recovery_projection_depends_on_replay_size_not_stale_context_usage() {
 
     let context_within_input_limit = "x".repeat(SUBSCRIPTION_INPUT_BUDGET_CHARS / 2);
     assert!(!subscription_context_needs_projection(
+        CodingProvider::Codex,
         &context_within_input_limit,
         EventActor::User,
         "continue",
         false,
     ));
+}
+
+#[test]
+fn gemini_subscription_input_budget_uses_utf8_bytes_below_antigravity_limit() {
+    use borg_provider::provider::ModelMessage;
+
+    // Multi-byte UTF-8 text whose character count is below the Antigravity
+    // byte limit, while its UTF-8 byte length exceeds it.
+    let multibyte = "—".repeat((ANTIGRAVITY_INPUT_BUDGET_BYTES / 3) + 1_024);
+    assert!(multibyte.chars().count() < ANTIGRAVITY_INPUT_BUDGET_BYTES);
+    assert!(multibyte.len() > ANTIGRAVITY_INPUT_BUDGET_BYTES);
+
+    assert!(subscription_context_needs_projection(
+        CodingProvider::Gemini,
+        &multibyte,
+        EventActor::User,
+        "continue",
+        false,
+    ));
+    assert!(!subscription_context_needs_projection(
+        CodingProvider::Codex,
+        &multibyte,
+        EventActor::User,
+        "continue",
+        false,
+    ));
+
+    let budget = SubscriptionInputBudget::for_provider(CodingProvider::Gemini);
+    let conversation = vec![
+        ModelMessage::user(multibyte.clone()),
+        ModelMessage::assistant(Some(multibyte), None, None, Vec::new()),
+    ];
+    let chunk_limit = budget.limit / 2;
+    let chunks = compaction_context_chunks_for_budget(&conversation, budget, chunk_limit);
+    assert!(chunks.len() >= 2);
+    for chunk in &chunks {
+        assert!(chunk.len() <= chunk_limit);
+    }
 }
 
 #[test]

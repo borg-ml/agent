@@ -881,7 +881,7 @@ fn completed_hook_arguments(turn: &AgentTurn, result: &Result<AgentTurnResult>) 
 /// Providers whose local CLI turn can summarize a durable transcript for the
 /// retained-context fold. Native providers compact through `compact_native`.
 fn supports_retained_context_compaction(provider: CodingProvider) -> bool {
-    provider == CodingProvider::OpenCode
+    matches!(provider, CodingProvider::OpenCode | CodingProvider::Gemini)
 }
 
 #[async_trait::async_trait]
@@ -2733,6 +2733,9 @@ mod tests {
     fn retained_context_compaction_admits_the_local_cli_turns() {
         assert!(super::supports_retained_context_compaction(
             CodingProvider::OpenCode
+        ));
+        assert!(super::supports_retained_context_compaction(
+            CodingProvider::Gemini
         ));
         for provider in [
             CodingProvider::Codex,
