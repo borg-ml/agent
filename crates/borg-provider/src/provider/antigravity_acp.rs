@@ -9,17 +9,18 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::mpsc;
 
-use super::{ChatStreamEvent, ChatStreamRequest, ProviderErrorKind};
+use super::{ChatStreamEvent, ChatStreamRequest, LocalAgentPermission, ProviderErrorKind};
 
 pub fn run_antigravity_chat_stream(
     request: ChatStreamRequest,
+    permission: LocalAgentPermission,
     mut approvals: mpsc::Receiver<(String, bool)>,
 ) -> mpsc::Receiver<ChatStreamEvent> {
     let (events, receiver) = mpsc::channel(64);
     tokio::spawn(async move {
         tokio::select! {
             _ = events.closed() => {},
-            result = run(request, &events, &mut approvals) => {
+            result = run(request, permission, &events, &mut approvals) => {
                 if let Err(error) = result {
                     let _ = events.send(ChatStreamEvent::Failed { error: format!("{error:#}"), kind: ProviderErrorKind::Unknown }).await;
                 }
@@ -100,8 +101,18 @@ fn acp_result(message: Value, method: &str) -> Result<Value> {
         .context("Antigravity ACP response is missing its result")
 }
 
+fn acp_command(permission: LocalAgentPermission) -> tokio::process::Command {
+    let mut command = crate::antigravity::command();
+    command.args(["acp", "--sandbox"]);
+    if matches!(permission, LocalAgentPermission::FullAccess) {
+        command.arg("--dangerously-skip-permissions");
+    }
+    command
+}
+
 async fn run(
     request: ChatStreamRequest,
+    permission: LocalAgentPermission,
     events: &mpsc::Sender<ChatStreamEvent>,
     approvals: &mut mpsc::Receiver<(String, bool)>,
 ) -> Result<()> {
@@ -117,8 +128,7 @@ async fn run(
         .working_directory
         .as_ref()
         .context("Antigravity needs a workspace")?;
-    let mut child = crate::antigravity::command()
-        .args(["acp", "--sandbox"])
+    let mut child = acp_command(permission)
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -154,6 +164,21 @@ async fn run(
     let session_id = session["sessionId"]
         .as_str()
         .context("Antigravity ACP omitted its session ID")?;
+    if !matches!(permission, LocalAgentPermission::FullAccess)
+        && session
+            .pointer("/modes/currentModeId")
+            .and_then(Value::as_str)
+            != Some("default")
+    {
+        // Do not inherit Antigravity's auto/accept-edits mode in a Borg session
+        // that expects to receive the runtime's permission requests.
+        acp.request(
+            3,
+            "session/set_mode",
+            json!({"sessionId":session_id,"modeId":"default"}),
+        )
+        .await?;
+    }
     if let Some(model) = request.model.as_deref() {
         let model_id = match request.effort.as_deref() {
             Some(effort) if !model.ends_with(&format!("-{effort}")) => format!("{model}-{effort}"),
@@ -168,7 +193,7 @@ async fn run(
             "Antigravity does not offer {model_id} on this login; choose a model and effort shown by agy models"
         );
         acp.request(
-            3,
+            4,
             "session/set_model",
             json!({"sessionId":session_id,"modelId":model_id}),
         )
@@ -180,7 +205,7 @@ async fn run(
     for path in request.attachments {
         prompt.push_str(&format!("\nLocal attachment: {}", path.display()));
     }
-    acp.send(json!({"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":session_id,"prompt":[{"type":"text","text":prompt}]}})).await?;
+    acp.send(json!({"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":session_id,"prompt":[{"type":"text","text":prompt}]}})).await?;
     let mut text = String::new();
     loop {
         let message = acp.read().await?;
@@ -251,7 +276,7 @@ async fn run(
                     acp.unsupported(id).await?;
                 }
             }
-            None if message["id"] == 4 => {
+            None if message["id"] == 5 => {
                 let result = acp_result(message, "session/prompt")?;
                 ensure!(
                     result["stopReason"] == "end_turn",
@@ -319,6 +344,23 @@ mod tests {
                 "env":[{"name":"BORG_AGENT_TOOL_SOCKET","value":"/tmp/scoped.sock"}]
             })]
         );
+    }
+
+    #[test]
+    fn acp_only_skips_prompts_in_full_access_and_always_keeps_the_sandbox() {
+        for permission in [
+            LocalAgentPermission::FullAccess,
+            LocalAgentPermission::Auto,
+            LocalAgentPermission::Manual,
+        ] {
+            let command = acp_command(permission);
+            let args: Vec<_> = command.as_std().get_args().collect();
+            let mut expected = vec!["acp", "--sandbox"];
+            if matches!(permission, LocalAgentPermission::FullAccess) {
+                expected.push("--dangerously-skip-permissions");
+            }
+            assert_eq!(args, expected);
+        }
     }
 
     #[test]

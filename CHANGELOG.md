@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.24.0)
 
+- Antigravity skips its own approval prompts in Borg Full Access. Auto and
+  Manual still relay ACP approvals, and all modes keep the Antigravity sandbox.
+
 - Antigravity subscriptions now use Google's official `agy acp` runtime with
   Borg's scoped MCP tools, including Python/Bun code mode. Borg no longer
   signs in as Antigravity or calls Google's private inference API. Reconnect

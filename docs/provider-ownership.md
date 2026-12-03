@@ -59,9 +59,11 @@ leaves existing credential files untouched.
 Borg uses `agy acp --sandbox` as an agent, not a raw model proxy. Its session
 gets the scoped Borg MCP server, including `runtime_exec` (Python/Bun), the
 session's workspace and team tools, and authorized integrations via code mode.
-Borg relays ACP permission prompts without granting persistent Antigravity
-permissions. Antigravity's own tools remain subject to its sandbox and tool
-policy; use Borg code mode for workspace work. Borg replays its own journal at
+In Borg Full Access, `agy` starts with `--dangerously-skip-permissions` to skip
+Antigravity's extra prompts. In Auto and Manual, Borg omits that flag, selects
+Antigravity's default review mode, and relays ACP permission prompts without granting persistent Antigravity
+permissions. Antigravity's sandbox and its own tool policy still apply; use
+Borg code mode for workspace work. Borg replays its own journal at
 turn boundaries; it does not resume an old Antigravity conversation or support
 mid-turn steering on this route. Quota is read from `agy usage --json`.
 

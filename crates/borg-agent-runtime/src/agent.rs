@@ -1513,7 +1513,7 @@ async fn run_borg_provider_turn(
     let antigravity = turn.provider == CodingProvider::Gemini;
     let mut stream = match turn.provider {
         CodingProvider::Gemini if local => {
-            borg_provider::provider::run_antigravity_chat_stream(request, approvals)
+            borg_provider::provider::run_antigravity_chat_stream(request, permission, approvals)
         }
         CodingProvider::OpenCode if local => run_opencode_local_chat_stream(request, permission),
         CodingProvider::OpenCode => {
