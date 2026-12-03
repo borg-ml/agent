@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.24.0)
 
+- Action gutters no longer dangle below a goal or plan card when that card
+  separates a nested action from its parent run.
+
 - Added an opt-in Mistral Vibe model route using a dedicated Vibe CLI key and
   Borg's native agent loop. It never falls back to a generic API key; live
   subscription billing is not yet verified.

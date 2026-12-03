@@ -4357,6 +4357,15 @@ impl TranscriptCore {
     /// How many known enclosing tool calls wrap entry `index` (0 for top-level
     /// or orphaned steps whose parent is absent from this transcript window).
     pub fn tool_nesting_depth(&self, index: usize) -> usize {
+        self.tool_nesting_depth_where(index, |_| true)
+    }
+
+    /// Count only enclosing calls that can be drawn as ancestors of this row.
+    pub fn tool_nesting_depth_where(
+        &self,
+        index: usize,
+        includes_parent: impl Fn(usize) -> bool,
+    ) -> usize {
         let mut depth = 0;
         let mut cursor = self
             .order
@@ -4371,7 +4380,10 @@ impl TranscriptCore {
             let Some(&parent_index) = self.tools.get(parent_call_id) else {
                 break;
             };
-            if parent_index == index || visited[..depth].contains(&parent_index) {
+            if parent_index == index
+                || visited[..depth].contains(&parent_index)
+                || !includes_parent(parent_index)
+            {
                 break;
             }
             visited[depth] = parent_index;

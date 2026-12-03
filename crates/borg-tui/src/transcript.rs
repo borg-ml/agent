@@ -3131,11 +3131,14 @@ impl Transcript {
                     ),
                 );
             }
-            let parent_depth = if focused_tool.is_none() {
-                self.tool_nesting_depth(index).min(3)
-            } else {
-                0
-            };
+            // A card can split a tool run while its parent is still executing.
+            // The new group cannot draw a rail back through that card.
+            let parent_depth = tool_window.map_or(0, |window| {
+                self.tool_nesting_depth_where(index, |parent| {
+                    (window.start..index).contains(&parent)
+                })
+                .min(3)
+            });
             let parent_indent_cols = parent_depth * 4;
             let action_window = focused_tool
                 .is_none()
@@ -4741,6 +4744,41 @@ mod parallel_preparation_tests {
             &transcript.order[1],
             TranscriptEntry::Message { .. }
         ));
+    }
+
+    #[test]
+    fn goal_card_breaks_the_enclosing_action_gutter() {
+        let session = Uuid::new_v4();
+        let mut transcript = Transcript::default();
+        let tool = |id: &str, parent: Option<&str>| SessionEventKind::ToolStarted {
+            tool_call_id: id.into(),
+            name: "read_file".into(),
+            input: serde_json::json!({"path": id}),
+            input_ref: None,
+            parent_tool_call_id: parent.map(str::to_string),
+        };
+        for (sequence, kind) in [
+            tool("parent.rs", None),
+            tool("before-goal.rs", Some("parent.rs")),
+            SessionEventKind::GoalUpdated {
+                goal: SessionGoal::new("Keep working".into(), None),
+            },
+            tool("after-goal.rs", Some("parent.rs")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            transcript.apply(&SessionEvent::new(session, sequence as u64, kind));
+        }
+        let rendered = transcript.render_for_cache_at(100, 20, Utc::now());
+        for (path, has_rail) in [("before-goal.rs", true), ("after-goal.rs", false)] {
+            let row = rendered
+                .0
+                .iter()
+                .find(|row| row.to_string().contains(path))
+                .unwrap();
+            assert_eq!(row.to_string().contains('│'), has_rail, "{row}");
+        }
     }
 
     #[test]
