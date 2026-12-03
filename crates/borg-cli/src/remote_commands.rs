@@ -3185,6 +3185,7 @@ async fn run_local_agent_session(
     let retry_notice = crash_context.take_retry_notice();
     let display_session_state =
         resume_display_state(session_state.clone(), session_access, resuming);
+    let mut antigravity_preflight = None;
     if let Some(terminal) = terminal.as_mut() {
         // This session's actor and tools run on this machine, so the paths
         // its messages link name files here.
@@ -3279,10 +3280,16 @@ async fn run_local_agent_session(
                 || history
                     .iter()
                     .any(|event| matches!(event.kind, SessionEventKind::Message { .. })));
-        let credential_preflight_shown = !conversation_started
-            && !has_initial_prompt
-            && !configured_route
-            && !provider_connection_ready(provider).await;
+        let needs_credential_preflight =
+            !conversation_started && !has_initial_prompt && !configured_route;
+        let credential_preflight_shown =
+            if needs_credential_preflight && provider == CodingProvider::Gemini {
+                // Networked agy sign-in discovery must not hold the first frame.
+                antigravity_preflight = Some(tokio::spawn(provider_connection_ready(provider)));
+                false
+            } else {
+                needs_credential_preflight && !provider_connection_ready(provider).await
+            };
         let nothing_connected = args.provider.is_none()
             && args.model.is_none()
             && !CodingProvider::ALL
@@ -3998,6 +4005,21 @@ async fn run_local_agent_session(
                             if outcome.is_ok() {
                                 switch_to_pending_model(terminal, login.lane, session_id, provider, &ui_interaction_tx).await;
                             }
+                            terminal_dirty = true;
+                        }
+                    }
+                    result = async {
+                        antigravity_preflight.as_mut().expect("preflight branch is guarded").await
+                    }, if antigravity_preflight.is_some() => {
+                        antigravity_preflight = None;
+                        if matches!(result, Ok(false))
+                            && provider == CodingProvider::Gemini
+                            && pending_prompt_ids.is_empty()
+                            && subscription_login.is_none()
+                            && !matches!(status, SessionStatus::Running | SessionStatus::WaitingForApproval)
+                            && let Some(terminal) = terminal.as_mut()
+                        {
+                            terminal.set_notice(format!("Antigravity sign-in could not be verified · {}", credential_guidance(provider)));
                             terminal_dirty = true;
                         }
                     }
@@ -9211,6 +9233,9 @@ async fn run_local_agent_session(
         task.abort();
     }
     if let Some(task) = dictation_start_task.take() {
+        task.abort();
+    }
+    if let Some(task) = antigravity_preflight.take() {
         task.abort();
     }
     if let Some(task) = usage_summary_task.take() {

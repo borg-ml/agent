@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.24.0)
 
+- Borg's terminal opens without waiting for Antigravity's networked account
+  check. Quota and sign-in checks still run when needed.
+
 - Antigravity `/usage` can show a configured email label from
   `BORG_ANTIGRAVITY_ACCOUNT_EMAIL`, without reading Google credentials.
 

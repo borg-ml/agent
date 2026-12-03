@@ -623,10 +623,13 @@ async fn probe_provider(
                 .is_some(),
         )
     } else if provider == CodingProvider::Gemini {
-        (
-            borg_provider::antigravity::version().await,
-            borg_provider::antigravity::quota().await.is_ok(),
-        )
+        // agy owns the login; checking it launches a networked quota probe.
+        // Leave authentication unverified until the capability usage refresh.
+        let version = match mode {
+            ProviderProbeMode::Admission => None,
+            ProviderProbeMode::Detailed => borg_provider::antigravity::version().await,
+        };
+        (version, false)
     } else {
         match mode {
             ProviderProbeMode::Detailed => {
@@ -747,13 +750,8 @@ async fn probe_provider(
                 subscription_authenticated.then_some(BillingLane::Subscription)
             }
         }
-        // Gemini bills only the Google account subscription; there is no
-        // API-key lane to fall back to.
-        CodingProvider::Gemini => subscription_authenticated.then(|| {
-            auth_methods.push(ProviderAuthMethod::Subscription);
-            detail.push("Official Antigravity CLI account authenticated");
-            BillingLane::Subscription
-        }),
+        // Only the official CLI can verify the Google account.
+        CodingProvider::Gemini => None,
         CodingProvider::OpenCode => {
             if subscription_authenticated
                 || borg_provider::credentials::opencode_go_api_key().is_some()
@@ -921,7 +919,6 @@ async fn probe_provider(
         !auth_methods.is_empty()
     };
     let installed = match provider {
-        CodingProvider::Gemini => version.is_some(),
         CodingProvider::Muse => {
             borg_provider::provider_bin::resolve_uncached(borg_provider::Runtime::Muse)
                 .await
@@ -940,7 +937,7 @@ async fn probe_provider(
         | CodingProvider::Vercel
         | CodingProvider::OpenAiCompatible => true,
         CodingProvider::OpenCode if native_go => true,
-        CodingProvider::OpenCode | CodingProvider::Grok => match mode {
+        CodingProvider::Gemini | CodingProvider::OpenCode | CodingProvider::Grok => match mode {
             ProviderProbeMode::Admission => {
                 executable_in_path(Path::new(provider.executable())).is_some()
             }
@@ -12793,6 +12790,12 @@ connection: close
         for capability in &mut expected_admission {
             capability.version = None;
             capability.usage = None;
+            if capability.provider == CodingProvider::Gemini {
+                capability.authenticated = false;
+                capability.auth_methods.clear();
+                capability.billing = None;
+                capability.auth_detail = None;
+            }
             capability.can_spawn = capability.installed && capability.authenticated;
         }
         assert_eq!(admission, expected_admission);

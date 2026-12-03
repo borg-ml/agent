@@ -242,7 +242,10 @@ pub async fn refresh_provider_capability_usage(
         }
     };
     let gemini = async {
-        if has_subscription(CodingProvider::Gemini) {
+        if capabilities
+            .iter()
+            .any(|capability| capability.provider == CodingProvider::Gemini && capability.installed)
+        {
             probe_provider_usage(CodingProvider::Gemini).await
         } else {
             None
@@ -261,7 +264,6 @@ pub async fn refresh_provider_capability_usage(
     // connected login is still described when the selected one is unusable.
     let codex_accounts = subscription_accounts(CodingProvider::Codex).await;
     let claude_accounts = subscription_accounts(CodingProvider::Claude).await;
-    let gemini_accounts = subscription_accounts(CodingProvider::Gemini).await;
     let mut capabilities: Vec<ProviderCapability> = capabilities
         .iter()
         .cloned()
@@ -273,7 +275,22 @@ pub async fn refresh_provider_capability_usage(
                 CodingProvider::OpenCode => opencode.clone(),
                 _ => return capability,
             };
-            if capability.billing == Some(crate::BillingLane::ApiKey) {
+            if capability.provider == CodingProvider::Gemini {
+                // A successful quota read also verifies this CLI's active login.
+                capability.authenticated = usage.is_some();
+                capability.billing = capability
+                    .authenticated
+                    .then_some(crate::BillingLane::Subscription);
+                capability.auth_methods = capability
+                    .authenticated
+                    .then_some(ProviderAuthMethod::Subscription)
+                    .into_iter()
+                    .collect();
+                capability.auth_detail = capability
+                    .authenticated
+                    .then(|| "Official Antigravity CLI account authenticated".to_string());
+                capability.usage = usage;
+            } else if capability.billing == Some(crate::BillingLane::ApiKey) {
                 capability.usage = None;
             } else if usage.is_some() {
                 capability.usage = usage;
@@ -281,7 +298,6 @@ pub async fn refresh_provider_capability_usage(
             let accounts: &[ProviderAccount] = match capability.provider {
                 CodingProvider::Codex => &codex_accounts,
                 CodingProvider::Claude => &claude_accounts,
-                CodingProvider::Gemini => &gemini_accounts,
                 _ => &[],
             };
             attach_account_usage(&mut capability, accounts);
