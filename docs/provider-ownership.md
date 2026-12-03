@@ -65,7 +65,11 @@ Antigravity's default review mode, and relays ACP permission prompts without gra
 permissions. Antigravity's sandbox and its own tool policy still apply; use
 Borg code mode for workspace work. Borg replays its own journal at
 turn boundaries; it does not resume an old Antigravity conversation or support
-mid-turn steering on this route. Quota is read from `agy usage --json`.
+mid-turn steering on this route. Quota is read from `agy usage --json`. Set
+`BORG_ANTIGRAVITY_ACCOUNT_EMAIL` in the environment of the Borg client to show
+an email on `/usage`. It's a display label, not a verified Google identity;
+update it if you switch accounts. Borg does not read Antigravity's credentials
+or send the label to the provider.
 
 See [Google's Antigravity terms and FAQ](https://antigravity.google/docs/faq/).
 Do not share or pool individual entitlements across users. Use a separately

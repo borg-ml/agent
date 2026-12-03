@@ -12239,6 +12239,21 @@ fn format_usage_summary(
     refresh_error: Option<&str>,
 ) -> String {
     let mut lines = vec![format!("Account limits · {}", provider.label())];
+    if provider == CodingProvider::Gemini
+        && let Ok(configured) = std::env::var("BORG_ANTIGRAVITY_ACCOUNT_EMAIL")
+    {
+        let email = configured.trim();
+        if email.len() <= 254
+            && email.split_once('@').is_some_and(|(local, domain)| {
+                !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+            })
+            && !email
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            lines.push(format!("  {:<16} {email} (configured)", "Email"));
+        }
+    }
     let unavailable = refresh_error.unwrap_or("Could not read current account limits.");
     match (provider, limits) {
         (CodingProvider::Codex, Some(AccountRateLimits::Codex(limits))) => {

@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.24.0)
 
+- Antigravity `/usage` can show a configured email label from
+  `BORG_ANTIGRAVITY_ACCOUNT_EMAIL`, without reading Google credentials.
+
 - Antigravity skips its own approval prompts in Borg Full Access. Auto and
   Manual still relay ACP approvals, and all modes keep the Antigravity sandbox.
 
