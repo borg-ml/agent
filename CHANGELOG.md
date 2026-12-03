@@ -5,6 +5,15 @@ Git comparison.
 
 ## Unreleased (since 0.24.0)
 
+- Claude turns show the model's own words before a tool call. Claude's
+  server returns the prose a model writes before a tool call only as a
+  rewritten summary, and the transcript showed that summary marked
+  "summarized", so answers and options the model wrote were lost. Borg no
+  longer shows that summary. `runtime_exec` takes a `say` field on Claude, and
+  its text reaches the user verbatim before the call runs. The system prompt
+  points models at it, and a model that wrote prose without `say` is told the
+  user did not see it. `SendUserMessage` is unchanged.
+
 - A `runtime_exec` whose code is blocked in a nested `borg.exec(...,
   blocking=True)` no longer moves to the background after ten seconds. Before,
   the model got a new handle to wait on, and the `runtime_exec` it waited in

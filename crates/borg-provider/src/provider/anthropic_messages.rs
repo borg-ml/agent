@@ -1114,13 +1114,13 @@ pub(crate) fn apply_stream_event(
                 };
                 block["input"] = input;
             }
-            if state.defer_thinking && block["type"] == "thinking" {
-                let summary = block["thinking"].as_str().unwrap_or_default();
-                if state.narration_blocks.contains(&index) {
-                    send_text(progress, summary);
-                } else {
-                    send_reasoning(progress, summary);
-                }
+            // A narration block holds only the server's rewrite of prose the
+            // model wrote before a tool call, which the user is not shown.
+            if state.defer_thinking
+                && block["type"] == "thinking"
+                && !state.narration_blocks.contains(&index)
+            {
+                send_reasoning(progress, block["thinking"].as_str().unwrap_or_default());
             }
             if block["type"] == "tool_use" {
                 let (Some(id), Some(name)) = (block["id"].as_str(), block["name"].as_str()) else {
@@ -2098,7 +2098,7 @@ mod tests {
     }
 
     #[test]
-    fn native_narration_is_public_text_not_reasoning_and_signed_replay_is_unchanged() {
+    fn native_narration_is_not_streamed_or_reasoning_and_signed_replay_is_unchanged() {
         for classified in [true, false] {
             let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
             let mut state = AnthropicStreamState::claude_summaries();
@@ -2161,11 +2161,13 @@ mod tests {
                     }
                 }
                 let expected = format!("{prefix}{tail}");
+                assert!(
+                    public.is_empty(),
+                    "narration is a summary, not the model's text"
+                );
                 if index == 1 && classified {
-                    assert_eq!(public, expected);
                     assert!(reasoning.is_empty());
                 } else {
-                    assert!(public.is_empty());
                     assert_eq!(reasoning, expected);
                 }
             }

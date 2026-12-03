@@ -869,13 +869,13 @@ impl NativeHarness {
                 "This is trusted user-authority execution, not a sandbox. Inside shell commands, `$BORG_AGENT_CLI` is the exact Borg executable when `borg` is not on PATH. Keep intermediate data in variables or files and print/return only concise results. ",
                 "Images from `borg.image(...)` or tool results are visible only to you, not the human; call `borg.show_image(paths=[...])` to show an image in the human's transcript."
         ));
-        // Claude shows the user only a server summary of text written before
-        // a tool call, which drops answers and options the user asked for.
+        // Claude's server passes on text written before a tool call only as
+        // a rewritten summary, which Borg does not show; `say` is verbatim.
         if turn.provider == crate::CodingProvider::Claude {
             system_prompt.push_str(concat!(
-                "\n\nText you write before a tool call reaches the user only as a short server-written summary, not your words: options, lists, numbers and direct answers in it are lost. ",
-                "Whenever the user must read something exactly (an answer to their question, options to choose from, a value, a snippet) and you will call more tools afterwards, send it with `SendUserMessage` first. ",
-                "Routine progress updates can stay ordinary text; a final answer with no tool call after it is shown in full."
+                "\n\nText you write before a tool call is not shown to the user. ",
+                "Put everything the user should read before a tool runs (progress updates, answers to their questions, options, values, snippets) in that call's `say` field, which they see verbatim. ",
+                "A final answer with no tool call after it is shown in full."
             ));
         }
         // Stable for the session, so it stays in the cached prefix.
@@ -1117,9 +1117,9 @@ impl NativeHarness {
         // reply, assistant text the person can see pays it, and a parked turn
         // that still owes one gets a single further response to write it.
         let mut reply_owed = turn.answers_human;
-        // What the user saw instead of a summarized reply, owed to the model
-        // with the round's first tool result.
-        let mut summary_note: Option<String> = None;
+        // Told to the model with the round's first tool result when the prose
+        // it wrote before its calls never reached the user.
+        let mut narration_note: Option<String> = None;
         let mut reply_round_spent = false;
         // The latest reply delivered through `SendUserMessage`.
         let mut sent_reply: Option<String> = None;
@@ -1673,25 +1673,51 @@ impl NativeHarness {
                     result.finish_reason
                 );
             }
-            if let Some(narration) = content.as_ref().filter(|text| !text.trim().is_empty()) {
+            // Claude's server returns the prose written before a tool call
+            // only as a rewritten summary; the user sees the model's own words
+            // instead: its plain text blocks and each call's `say`.
+            let shown = match provider_state {
+                Some(borg_core::ModelProviderState::AnthropicMessages { content: blocks, .. })
+                    if summarized =>
+                {
+                    blocks
+                        .iter()
+                        .filter(|block| block["type"] == "text")
+                        .filter_map(|block| block["text"].as_str())
+                        .collect::<String>()
+                }
+                _ => content.clone().unwrap_or_default(),
+            };
+            let mut inputs = tool_calls
+                .iter()
+                .map(parse_tool_arguments)
+                .collect::<Vec<_>>();
+            let says: Vec<String> = inputs
+                .iter_mut()
+                .flatten()
+                .filter_map(|input| input.as_object_mut()?.remove("say"))
+                .filter_map(|say| say.as_str().map(str::to_string))
+                .collect();
+            for text in std::iter::once(shown)
+                .chain(says.iter().cloned())
+                .filter(|text| !text.trim().is_empty())
+            {
                 send(
                     &events,
                     SessionEventKind::Message {
-                        message_id: assistant_message_id,
+                        message_id: std::mem::replace(&mut assistant_message_id, Uuid::new_v4()),
                         actor: EventActor::Assistant,
-                        text: narration.clone(),
+                        text,
                         attachments: Vec::new(),
                         status: MessageStatus::Complete,
                         delivery: None,
                     },
                 )
                 .await;
-                if summarized {
-                    mark_summarized(&events, turn.provider, assistant_message_id).await;
-                    summary_note = Some(summary_note_for_model(narration));
-                } else {
-                    reply_owed = false;
-                }
+                reply_owed = false;
+            }
+            if summarized && says.iter().all(|say| say.trim().is_empty()) {
+                narration_note = Some(NARRATION_HIDDEN_NOTE.to_string());
             }
             assistant_message_id = Uuid::new_v4();
             for reply in tool_calls.iter().filter_map(sent_user_message) {
@@ -1717,10 +1743,6 @@ impl NativeHarness {
             if queued_steer.iter().any(|steer| (steer.human || steer.preempt) && !steer.admission.is_recalled()) {
                 pending_steer = std::mem::take(&mut queued_steer);
             }
-            let inputs = tool_calls
-                .iter()
-                .map(parse_tool_arguments)
-                .collect::<Vec<_>>();
             for (tool_call, input) in tool_calls.iter().zip(&inputs) {
                 if tool_call.function.name == SEND_USER_MESSAGE_TOOL {
                     continue;
@@ -1841,7 +1863,7 @@ impl NativeHarness {
                                 &tool_call.id,
                                 output,
                                 is_error,
-                                &mut summary_note,
+                                &mut narration_note,
                             )
                             .await?,
                         );
@@ -1866,7 +1888,7 @@ impl NativeHarness {
                                 &tool_call.id,
                                 &output,
                                 Vec::new(),
-                                &mut summary_note,
+                                &mut narration_note,
                             )
                             .await?,
                         );
@@ -1917,7 +1939,7 @@ impl NativeHarness {
                             &tool_call.id,
                             output,
                             is_error,
-                            &mut summary_note,
+                            &mut narration_note,
                         )
                         .await?,
                     );
@@ -4008,6 +4030,12 @@ impl NativeToolRuntime {
             add_action_metadata(definition)?;
         }
         if provider == crate::CodingProvider::Claude {
+            for definition in &mut definitions {
+                definition.input_schema["properties"]["say"] = json!({
+                    "type": "string",
+                    "description": "Text for the user, shown verbatim before this call runs. Text written outside tool calls before a call is not shown, so put progress updates, answers, options and values here. Supports markdown."
+                });
+            }
             definitions.push(send_user_message_definition()?);
         }
         sort_tool_definitions(&mut definitions);
@@ -5399,14 +5427,9 @@ fn skipped_tool_result() -> (String, bool) {
     )
 }
 
-/// The model replays its own words, so it believes the user read a reply that
-/// Claude's server only showed them as a summary.
-fn summary_note_for_model(summary: &str) -> String {
-    format!(
-        "[Borg: the user did not see the text you wrote before this tool call. Claude's server showed them only this summary of it: \"{}\". If it held anything they need to read exactly (an answer, options to choose from, values), send it with SendUserMessage.]",
-        summary.trim()
-    )
-}
+/// The model replays its own words, so it believes the user read prose that
+/// Claude's server never passed on.
+const NARRATION_HIDDEN_NOTE: &str = "[Borg: the user did not see the text you wrote before this tool call. Put anything they should read before a tool runs in that call's `say` field.]";
 
 /// Tell the transcript a reply is Claude's summary of what it wrote.
 async fn mark_summarized(
@@ -6533,9 +6556,7 @@ pub(crate) fn builtin_tool_specs() -> Vec<Value> {
 }
 
 /// Claude Code's `SendUserMessage` in its verbatim mode, word for word, with no
-/// action metadata. Claude returns the prose it writes between tool calls only
-/// as a server summary, so a mid-task snippet or answer reaches the user intact
-/// only through this call.
+/// action metadata: a verbatim message to the user without another tool call.
 fn send_user_message_definition() -> Result<ModelToolDefinition> {
     ModelToolDefinition::new(
         SEND_USER_MESSAGE_TOOL,
@@ -12911,6 +12932,8 @@ mod tests {
     }
 
     const VERBATIM_REPLY: &str = "Paste these:\n\n```sh\ncargo nextest run --workspace\n```";
+    const SAID: &str = "Option 2 keeps **both** curves; running the check now.";
+    const SERVER_SUMMARY: &str = "Explaining the options and running a check.";
 
     #[async_trait]
     impl NativeModelClient for SendUserMessageClient {
@@ -12925,11 +12948,18 @@ mod tests {
             let mut requests = self.requests.lock().unwrap();
             requests.push(request);
             let calls = if requests.len() == 1 {
-                vec![ModelToolCall::function(
-                    "reply-1".to_string(),
-                    SEND_USER_MESSAGE_TOOL.to_string(),
-                    json!({ "message": VERBATIM_REPLY }).to_string(),
-                )]
+                vec![
+                    ModelToolCall::function(
+                        "reply-1".to_string(),
+                        SEND_USER_MESSAGE_TOOL.to_string(),
+                        json!({ "message": VERBATIM_REPLY }).to_string(),
+                    ),
+                    ModelToolCall::function(
+                        "check-1".to_string(),
+                        "no_such_tool".to_string(),
+                        json!({ "say": SAID, "x": 1 }).to_string(),
+                    ),
+                ]
             } else {
                 Vec::new()
             };
@@ -12939,8 +12969,28 @@ mod tests {
                 "tool_calls"
             }
             .to_string();
+            // Claude's server returns the prose before the calls only as a
+            // narration-tagged summary.
+            let message = if calls.is_empty() {
+                ModelMessage::assistant(None, None, None, calls)
+            } else {
+                ModelMessage::Assistant {
+                    content: Some(SERVER_SUMMARY.into()),
+                    reasoning_content: None,
+                    reasoning_details: None,
+                    provider_state: Some(borg_core::ModelProviderState::AnthropicMessages {
+                        content: vec![json!({
+                            "type": "thinking", "thinking": SERVER_SUMMARY, "signature": "opaque"
+                        })],
+                        thread: None,
+                        narration_block_indexes: Some(vec![0]),
+                        account_identity: None,
+                    }),
+                    tool_calls: calls,
+                }
+            };
             Ok(ModelTurnResult {
-                message: ModelMessage::assistant(None, None, None, calls),
+                message,
                 finish_reason,
                 usage: ProviderCallUsage::default(),
                 raw_response: Value::Null,
@@ -12949,12 +12999,12 @@ mod tests {
         }
     }
 
-    /// Claude returns between-tool prose only as a server summary, so a
-    /// mid-task snippet reaches the user intact only through `SendUserMessage`.
-    /// It must arrive as that exact reply, never as a tool row, and it pays the
-    /// reply the person is owed. Only offering the tool is Claude-specific; the
-    /// loop handles the call the same way on any route, so a scriptable one
-    /// stands in for the subscription client here.
+    /// Claude returns between-tool prose only as a rewritten server summary.
+    /// The user must see the model's own words instead: a call's `say` and
+    /// `SendUserMessage` arrive verbatim, never as tool rows or tool input, and
+    /// the summary never reaches the transcript. Only offering the fields is
+    /// Claude-specific; the loop handles them the same way on any route, so a
+    /// scriptable one stands in for the subscription client here.
     #[tokio::test]
     async fn send_user_message_reaches_the_user_verbatim() {
         let root = tempfile::tempdir().unwrap();
@@ -13043,16 +13093,20 @@ mod tests {
                     text,
                     ..
                 } => replies.push(text),
-                SessionEventKind::ToolStarted { name, .. } => {
+                SessionEventKind::ToolStarted { name, input, .. } => {
                     assert_ne!(name, SEND_USER_MESSAGE_TOOL, "a reply is not a tool row");
+                    assert!(input.get("say").is_none(), "{input}");
                 }
                 SessionEventKind::ToolCompleted { tool_call_id, .. } => {
                     assert_ne!(tool_call_id, "reply-1", "a reply is not a tool row");
                 }
+                SessionEventKind::ProviderEvent { kind, .. } => {
+                    assert_ne!(kind, "message_summarized");
+                }
                 _ => {}
             }
         }
-        assert_eq!(replies, [VERBATIM_REPLY]);
+        assert_eq!(replies, [SAID, VERBATIM_REPLY]);
 
         let requests = client.requests.lock().unwrap();
         assert!(requests[1].messages.iter().any(|message| matches!(
@@ -13060,6 +13114,13 @@ mod tests {
             ModelMessage::Tool { tool_call_id, content, .. }
                 if tool_call_id == "reply-1" && content == "Message delivered to user."
         )));
+        assert!(
+            !requests[1].messages.iter().any(|message| matches!(
+                message,
+                ModelMessage::Tool { content, .. } if content.contains("did not see")
+            )),
+            "a turn that used `say` is not told its prose went unseen"
+        );
     }
 
     struct YieldAtRoundBoundaryClient {
