@@ -5,6 +5,10 @@ Git comparison.
 
 ## Unreleased (since 0.24.0)
 
+- Added an opt-in Mistral Vibe model route using a dedicated Vibe CLI key and
+  Borg's native agent loop. It never falls back to a generic API key; live
+  subscription billing is not yet verified.
+
 - Claude turns show the model's own words before a tool call. Claude's
   server returns the prose a model writes before a tool call only as a
   rewritten summary, and the transcript showed that summary marked

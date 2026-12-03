@@ -126,6 +126,29 @@ it. Changes apply at once and are persisted to `editor.toml`.
 
 See [Private input and provider-key requests](sensitive-input.md) before entering credentials.
 
+### Mistral Vibe (experimental)
+
+Create a dedicated key in [Mistral Code → Vibe CLI](https://chat.mistral.ai/code/extensions)
+(not a key from Mistral Studio). Set `BORG_MISTRAL_VIBE_KEY` privately in the environment
+of the machine running Borg, and add this to `borg config path`:
+
+```toml
+[providers.mistral-vibe]
+protocol = "mistral-vibe"
+name = "Mistral Vibe (experimental)"
+
+[providers.mistral-vibe.models.mistral-vibe-cli-latest]
+name = "Mistral Medium 3.5"
+context_window_tokens = 262144
+```
+
+Validate with `borg config validate`, then choose `mistral-vibe/mistral-vibe-cli-latest`
+in `/model`. Borg runs its own agent loop and sends model calls to Mistral's
+fixed endpoint. It does not use `MISTRAL_API_KEY` or try an alternate credential.
+Thinking mode and subscription quota meters are not yet supported. For the first
+live test, disable pay-as-you-go in Mistral and check which allowance changes;
+Borg does not yet verify which allowance Mistral debits.
+
 ### Custom endpoints in settings
 
 Open **Settings → Providers → Add custom provider**. Give the connection a stable

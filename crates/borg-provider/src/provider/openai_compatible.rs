@@ -29,10 +29,15 @@ struct OpenRouterModelLimits {
     max_completion_tokens: Option<u64>,
 }
 
+pub const MISTRAL_VIBE_ENDPOINT: &str = "https://api.mistral.ai/v1/chat/completions";
+pub const MISTRAL_VIBE_MODEL: &str = "mistral-vibe-cli-latest";
+pub const MISTRAL_VIBE_KEY_ENV: &str = "BORG_MISTRAL_VIBE_KEY";
+
 #[derive(Clone)]
 pub struct ModelGateway {
     pub endpoint: String,
     pub bearer_token: String,
+    pub mistral_vibe: bool,
     /// Optional upstream model id when the gateway is addressed by a Borg
     /// `provider/model` alias.
     pub model: Option<String>,
@@ -60,6 +65,7 @@ impl ModelGateway {
         Self {
             endpoint: endpoint.into(),
             bearer_token: bearer_token.into(),
+            mistral_vibe: false,
             model: None,
             label: None,
             headers: BTreeMap::new(),
@@ -316,6 +322,21 @@ impl OpenAiCompatibleProvider {
             }
             None => profile.api_key(),
         };
+        let mistral_vibe = gateway.is_some_and(|gateway| gateway.mistral_vibe);
+        if mistral_vibe
+            && (api_key.is_none()
+                || endpoint != MISTRAL_VIBE_ENDPOINT
+                || request_model != MISTRAL_VIBE_MODEL)
+        {
+            return Err(ProviderCallError {
+                message: format!(
+                    "Mistral Vibe requires {MISTRAL_VIBE_KEY_ENV} from Mistral Code → Vibe CLI and the fixed Vibe endpoint and model"
+                ),
+                trace: Box::new(trace),
+                session_id: None,
+                kind: ProviderErrorKind::Fatal,
+            });
+        }
         if api_key.is_none() && profile != OpenAiCompatibleProfile::Generic {
             return Err(ProviderCallError {
                 message: match profile {
@@ -544,7 +565,10 @@ impl OpenAiCompatibleProvider {
         if anthropic_cache_markers_enabled(provider_label, request_model) {
             apply_anthropic_cache_markers(&mut body);
         }
-        let client = compatible_http_client();
+        if mistral_vibe {
+            apply_mistral_vibe_wire(&mut body);
+        }
+        let client = compatible_http_client(mistral_vibe);
         // A refresh is best-effort and must never queue retries behind the
         // agent's real traffic: if the first attempt fails the cache entry is
         // lost, and the next real request pays for it once.
@@ -817,7 +841,7 @@ request: {shape}"
             body["response_format"] = response_format;
         }
 
-        let client = compatible_http_client();
+        let client = compatible_http_client(false);
         let request = client.post(&endpoint).bearer_auth(&api_key).json(&body);
         let response = apply_provider_request_timeout(request)
             .send()
@@ -1253,17 +1277,40 @@ fn mark_last_text_part(message: &mut Value, marker: &Value) -> bool {
     false
 }
 
-fn compatible_http_client() -> &'static reqwest::Client {
+fn apply_mistral_vibe_wire(body: &mut Value) {
+    // Mistral emits usage in its SSE chunks without OpenAI's stream_options.
+    body.as_object_mut()
+        .expect("completion body is an object")
+        .remove("stream_options");
+    body["temperature"] = json!(1.0);
+    // Use the Vibe model's non-thinking mode until Borg supports Mistral's
+    // signed thinking blocks on replay.
+    body["reasoning_effort"] = json!("none");
+    if body.get("tools").is_some() {
+        body["parallel_tool_calls"] = json!(true);
+    }
+}
+
+fn compatible_http_client(mistral_vibe: bool) -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
+    static VIBE_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    let client = if mistral_vibe { &VIBE_CLIENT } else { &CLIENT };
+    client.get_or_init(|| {
+        let builder = reqwest::Client::builder()
             .tcp_nodelay(true)
             .pool_idle_timeout(Duration::from_secs(90))
             .tcp_keepalive(Duration::from_secs(30))
             .http2_keep_alive_interval(Duration::from_secs(30))
-            .http2_keep_alive_while_idle(true)
-            .build()
-            .unwrap_or_default()
+            .http2_keep_alive_while_idle(true);
+        if mistral_vibe {
+            // Keep the dedicated credential on its configured endpoint.
+            builder
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("Mistral Vibe HTTP client")
+        } else {
+            builder.build().unwrap_or_default()
+        }
     })
 }
 
@@ -1649,18 +1696,24 @@ async fn read_compatible_model_stream(
                     emit_compatible_reasoning_progress(progress, model, effort, &detail_text);
                 }
             }
-            if let Some(delta) = chunk
-                .pointer("/choices/0/delta/content")
-                .and_then(Value::as_str)
-            {
-                content.push_str(delta);
-                // An empty content delta is not prose. Forwarding it would
-                // tell the harness that writing began and close the reasoning
-                // block that is still streaming.
-                if let Some(sender) = progress
-                    && !delta.is_empty()
+            if let Some(delta) = chunk.pointer("/choices/0/delta/content") {
+                let text_parts = delta.as_array().into_iter().flatten().filter_map(|part| {
+                    if part.get("type")?.as_str()? == "text" {
+                        part.get("text")?.as_str()
+                    } else {
+                        None
+                    }
+                });
+                for text in delta
+                    .as_str()
+                    .into_iter()
+                    .chain(text_parts)
+                    .filter(|text| !text.is_empty())
                 {
-                    let _ = sender.send(ProviderProgress::stdout(delta.as_bytes().to_vec()));
+                    content.push_str(text);
+                    if let Some(sender) = progress {
+                        let _ = sender.send(ProviderProgress::stdout(text.as_bytes().to_vec()));
+                    }
                 }
             }
             if let Some(deltas) = chunk
@@ -3348,6 +3401,20 @@ mod tests {
         assert_eq!(streamed.raw["usage"]["prompt_tokens"], 10);
     }
 
+    #[test]
+    fn vibe_requests_use_mistral_streaming_options() {
+        let mut body =
+            json!({"stream": true, "stream_options": {"include_usage": true}, "tools": [{}]});
+        apply_mistral_vibe_wire(&mut body);
+        assert_eq!(
+            body,
+            json!({
+                "stream": true, "tools": [{}], "parallel_tool_calls": true,
+                "temperature": 1.0, "reasoning_effort": "none",
+            })
+        );
+    }
+
     #[tokio::test]
     async fn combined_sse_chunk_emits_reasoning_before_content() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -3355,7 +3422,7 @@ mod tests {
             .expect("bind test server");
         let address = listener.local_addr().expect("test server address");
         let body = [
-            r#"data: {"choices":[{"delta":{"content":"Hi!","reasoning_content":"Think first."},"finish_reason":"stop"}]}"#,
+            r#"data: {"choices":[{"delta":{"content":[{"type":"text","text":"Hi!"}],"reasoning_content":"Think first."},"finish_reason":"stop"}]}"#,
             "data: [DONE]",
             "",
         ]

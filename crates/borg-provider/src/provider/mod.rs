@@ -46,7 +46,10 @@ pub use model_turn::{
     ModelCompactionResult, ModelFunctionCall, ModelInputAttachment, ModelMessage, ModelToolCall,
     ModelToolDefinition, ModelTurnRequest, ModelTurnResult, TurnRouting,
 };
-pub use openai_compatible::{ModelGateway, OpenAiCompatibleProfile, OpenAiCompatibleProvider};
+pub use openai_compatible::{
+    MISTRAL_VIBE_ENDPOINT, MISTRAL_VIBE_KEY_ENV, MISTRAL_VIBE_MODEL, ModelGateway,
+    OpenAiCompatibleProfile, OpenAiCompatibleProvider,
+};
 
 use std::collections::VecDeque;
 use std::error::Error as StdError;

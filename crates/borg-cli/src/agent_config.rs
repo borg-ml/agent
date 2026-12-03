@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use borg_core::compaction::{CompactionBudgetOverride, CompactionBudgetPolicy};
 use borg_core::warming::CacheWarmingMode;
+use borg_provider::provider::{MISTRAL_VIBE_ENDPOINT, MISTRAL_VIBE_KEY_ENV, MISTRAL_VIBE_MODEL};
 use borg_ui::providers::ConfiguredProvider;
 use serde::{Deserialize, Serialize};
 
@@ -604,14 +605,25 @@ impl AgentConfig {
         self.providers
             .iter()
             .flat_map(|(provider_id, provider)| {
-                let token = provider
-                    .api_key_env
-                    .as_deref()
-                    .and_then(|name| std::env::var(name).ok())
-                    .or_else(|| borg_provider::key_accounts::custom_provider_key(provider_id))
-                    .or_else(|| provider.api_key.clone())
-                    .unwrap_or_default();
-                let endpoint = chat_completions_endpoint(&provider.base_url);
+                let mistral_vibe = provider.protocol == "mistral-vibe";
+                let (endpoint, token) = if mistral_vibe {
+                    (
+                        MISTRAL_VIBE_ENDPOINT.to_string(),
+                        std::env::var(MISTRAL_VIBE_KEY_ENV)
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string(),
+                    )
+                } else {
+                    let token = provider
+                        .api_key_env
+                        .as_deref()
+                        .and_then(|name| std::env::var(name).ok())
+                        .or_else(|| borg_provider::key_accounts::custom_provider_key(provider_id))
+                        .or_else(|| provider.api_key.clone())
+                        .unwrap_or_default();
+                    (chat_completions_endpoint(&provider.base_url), token)
+                };
                 provider.models.iter().map(move |(model_id, model)| {
                     let body = model
                         .body
@@ -654,6 +666,7 @@ impl AgentConfig {
                         borg_provider::provider::ModelGateway {
                             endpoint: endpoint.clone(),
                             bearer_token: token.clone(),
+                            mistral_vibe,
                             model: Some(model_id.clone()),
                             label: Some(label),
                             headers: provider.headers.clone(),
@@ -814,15 +827,41 @@ impl AgentConfig {
                 valid_alias(provider_id),
                 "provider id `{provider_id}` must contain only ASCII letters, digits, `-`, or `_`"
             );
+            if provider.protocol == "mistral-vibe" {
+                anyhow::ensure!(
+                    provider.base_url.is_empty()
+                        && provider.api_key.is_none()
+                        && provider.api_key_env.is_none()
+                        && provider.headers.is_empty(),
+                    "Mistral Vibe uses a fixed endpoint and only {MISTRAL_VIBE_KEY_ENV}"
+                );
+                anyhow::ensure!(
+                    provider.models.len() == 1
+                        && provider
+                            .models
+                            .get(MISTRAL_VIBE_MODEL)
+                            .is_some_and(|model| {
+                                model.body.is_empty()
+                                    && model.variants.is_empty()
+                                    && model.prompt_cache_ttl_seconds.is_none()
+                            }),
+                    "Mistral Vibe requires only the {MISTRAL_VIBE_MODEL} model, without body, variant, or cache overrides"
+                );
+            }
             anyhow::ensure!(
-                matches!(
-                    provider.protocol.trim().to_ascii_lowercase().as_str(),
-                    "openai-compatible" | "openai_compatible"
-                ),
+                provider.protocol == "mistral-vibe"
+                    || matches!(
+                        provider.protocol.trim().to_ascii_lowercase().as_str(),
+                        "openai-compatible" | "openai_compatible"
+                    ),
                 "provider `{provider_id}` uses unsupported protocol `{}`",
                 provider.protocol
             );
-            let base_url = provider.base_url.trim();
+            let base_url = if provider.protocol == "mistral-vibe" {
+                MISTRAL_VIBE_ENDPOINT
+            } else {
+                provider.base_url.trim()
+            };
             anyhow::ensure!(
                 base_url.starts_with("http://") || base_url.starts_with("https://"),
                 "provider `{provider_id}` base_url must start with http:// or https://"
@@ -2535,6 +2574,37 @@ body = { temperature = 0.2 }
         assert_eq!(gateway.context_window_tokens, Some(131072));
         assert_eq!(gateway.max_output_tokens, Some(32768));
         assert_eq!(gateway.variant_bodies["high"]["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn mistral_vibe_gateway_cannot_be_redirected_or_given_a_generic_key() {
+        let source = r#"
+            [providers.mistral-vibe]
+            protocol = "mistral-vibe"
+            [providers.mistral-vibe.models.mistral-vibe-cli-latest]
+            context_window_tokens = 262144
+        "#;
+        let config: AgentConfig = toml::from_str(source).unwrap();
+        config.validate().unwrap();
+        let gateway = &config.configured_model_gateways()["mistral-vibe/mistral-vibe-cli-latest"];
+        assert!(gateway.mistral_vibe);
+        assert_eq!(gateway.endpoint, MISTRAL_VIBE_ENDPOINT);
+        assert_eq!(gateway.model.as_deref(), Some(MISTRAL_VIBE_MODEL));
+        for option in [
+            "base_url = 'https://example.test'",
+            "api_key_env = 'MISTRAL_API_KEY'",
+        ] {
+            let invalid = source.replace(
+                "[providers.mistral-vibe.models.mistral-vibe-cli-latest]",
+                &format!("{option}\n[providers.mistral-vibe.models.mistral-vibe-cli-latest]"),
+            );
+            assert!(
+                toml::from_str::<AgentConfig>(&invalid)
+                    .unwrap()
+                    .validate()
+                    .is_err()
+            );
+        }
     }
 
     #[test]
