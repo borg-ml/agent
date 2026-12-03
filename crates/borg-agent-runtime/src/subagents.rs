@@ -11769,10 +11769,9 @@ mod exec_args_tests {
         let error = parse_exec_args(serde_json::json!({ "cmnd": "echo hi" }))
             .expect_err("an unknown field is still an error");
         let message = error.to_string();
-        assert!(message.contains("Accepted fields are"), "{message}");
-        assert!(message.contains("`cmd`"), "{message}");
+        assert!(message.contains("Start with `cmd`"), "{message}");
         assert!(
-            message.contains("cmnd"),
+            message.contains("Received fields: cmnd"),
             "must name what arrived: {message}"
         );
     }
