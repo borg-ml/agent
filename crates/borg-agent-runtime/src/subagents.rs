@@ -1507,7 +1507,11 @@ impl AgentToolDispatcher {
         workflow_approved: bool,
         cancellation: Option<CancellationToken>,
     ) -> Result<Value> {
-        if unbounded_wait(name, &arguments)
+        // Code blocked on a wait or a blocking call cannot use the turn, so
+        // backgrounding its runtime_exec only hands the model a new handle to
+        // wait on, which backgrounds again.
+        if (unbounded_wait(name, &arguments)
+            || policy_flag(arguments.get("blocking").cloned(), "blocking").unwrap_or(false))
             && let Some(watches) = &self.watches
         {
             watches.disable_auto_background(&parent);
@@ -3231,6 +3235,8 @@ impl AgentToolDispatcher {
                     .watches
                     .as_ref()
                     .context("watchers are unavailable for this session")?;
+                let mut args = args;
+                args.watch_ids = watches.follow_through(&args.watch_ids).await;
                 // Code in runtime_exec cannot park the turn: a "waiting" answer
                 // returned at once and a wait loop spun thousands of times. There
                 // the call blocks until a named watcher exits or reports, input
@@ -12329,7 +12335,7 @@ fn harness_tool_spec() -> Value {
 pub(crate) fn runtime_exec_spec() -> Value {
     tool(
         "runtime_exec",
-        "Execute Python (default) or Bun JavaScript/TypeScript in the session's persistent runtime. All workspace, shell, search, edit, LSP, agent, watcher, goal, plan, history, desktop, and MCP tools live on the preloaded `borg` object (`borg` is already in scope; do not `import borg`). Batch related reads, searches, multi-file edits, writes, and shell verification into a single call with normal code, loops, `borg.batch([...])`, or `borg.aio` (`await asyncio.gather(...)`) instead of one round-trip per action. Variables, imports, and helpers persist across calls; while an earlier call still runs in the background, a new call runs in a fresh temporary worker (its result says so) instead of waiting. A call that times out or is cancelled stops the worker: the next result has `namespace_reset: true`. A nested `wait_agent` is capped to the call's remaining timeout minus 5 s (`timeout_capped_ms`); a nested `await_watchers` blocks until a named watcher exits or reports, input arrives, or that same cap, and returns `status` plus the watchers. Core SDK: `borg.read('relative/file')['text']` (workspace-relative), `borg.edit(path, old_text, new_text, replace_all=False)`, `borg.write(path, content, overwrite=True)`, `borg.search(pattern, path=..., literal=False)`, `borg.list(path='.')`/`borg.ls(...)`, `borg.exec('git status --short', max_output_tokens=2000, blocking=True)` (returns `stdout`, `stderr`, `exit_code` when finished; check `running`/`watch_id` for a background result; `chars` sends stdin), `borg.image(*paths)` (inspect PNG/JPEG yourself), `borg.tools('exec')` (discover schemas before guessing arguments), `borg.batch([('read', {'path': p}) for p in paths], return_exceptions=True)` (keep each result when another fails), `borg.mcp(name, args)`/`borg.mcp_tools()`, `borg.checkpoint(key, state)`/`borg.restore(key)`, `borg.rlm`, `borg.harness`, `cua.*`, plus every host capability as `borg.<name>(**kwargs)`. Trusted user-authority execution, not a sandbox. Calls auto-background after 10s unless `blocking: true` (nested `wait_agent`/`await_watchers` stay foreground automatically); `async: true` detaches immediately (`async_=True` on a Python SDK tool call).",
+        "Execute Python (default) or Bun JavaScript/TypeScript in the session's persistent runtime. All workspace, shell, search, edit, LSP, agent, watcher, goal, plan, history, desktop, and MCP tools live on the preloaded `borg` object (`borg` is already in scope; do not `import borg`). Batch related reads, searches, multi-file edits, writes, and shell verification into a single call with normal code, loops, `borg.batch([...])`, or `borg.aio` (`await asyncio.gather(...)`) instead of one round-trip per action. Variables, imports, and helpers persist across calls; while an earlier call still runs in the background, a new call runs in a fresh temporary worker (its result says so) instead of waiting. A call that times out or is cancelled stops the worker: the next result has `namespace_reset: true`. A nested `wait_agent` is capped to the call's remaining timeout minus 5 s (`timeout_capped_ms`); a nested `await_watchers` blocks until a named watcher exits or reports, input arrives, or that same cap, and returns `status` plus the watchers. Core SDK: `borg.read('relative/file')['text']` (workspace-relative), `borg.edit(path, old_text, new_text, replace_all=False)`, `borg.write(path, content, overwrite=True)`, `borg.search(pattern, path=..., literal=False)`, `borg.list(path='.')`/`borg.ls(...)`, `borg.exec('git status --short', max_output_tokens=2000, blocking=True)` (returns `stdout`, `stderr`, `exit_code` when finished; check `running`/`watch_id` for a background result; `chars` sends stdin), `borg.image(*paths)` (inspect PNG/JPEG yourself), `borg.tools('exec')` (discover schemas before guessing arguments), `borg.batch([('read', {'path': p}) for p in paths], return_exceptions=True)` (keep each result when another fails), `borg.mcp(name, args)`/`borg.mcp_tools()`, `borg.checkpoint(key, state)`/`borg.restore(key)`, `borg.rlm`, `borg.harness`, `cua.*`, plus every host capability as `borg.<name>(**kwargs)`. Trusted user-authority execution, not a sandbox. Calls auto-background after 10s unless `blocking: true` (code blocked in a nested `wait_agent`, `await_watchers` or `blocking=True` call stays foreground automatically, and `await_watchers` on a finished call waits for the background jobs it left running); `async: true` detaches immediately (`async_=True` on a Python SDK tool call).",
         json!({
             "type": "object",
             "properties": {

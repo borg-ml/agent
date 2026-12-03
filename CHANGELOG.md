@@ -5,6 +5,14 @@ Git comparison.
 
 ## Unreleased (since 0.24.0)
 
+- A `runtime_exec` whose code is blocked in a nested `borg.exec(...,
+  blocking=True)` no longer moves to the background after ten seconds. Before,
+  the model got a new handle to wait on, and the `runtime_exec` it waited in
+  backgrounded too, so the handles chained without end. Nested `wait_agent` and
+  `await_watchers` already stayed in the foreground. `await_watchers` on a
+  `runtime_exec` that finished while a call it started still runs in the
+  background now waits for that call instead of answering `not_waiting`.
+
 - Action details shows stdout and stderr from Python and Bun as the code runs,
   and keeps the final output in the same action after it finishes, including
   when it ran in the background. Diff details default to the same numbered,

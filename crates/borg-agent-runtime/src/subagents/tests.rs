@@ -541,6 +541,110 @@ async fn a_nested_await_watchers_blocks_until_the_watcher_exits() {
     assert_eq!(result["value"]["status"], "watcher_update", "{result}");
 }
 
+// A runtime_exec blocked in a nested blocking call backgrounded anyway and
+// handed back a fresh handle to wait on, which backgrounded again. A wrapper
+// that finished holding only a nested job's handle answered `not_waiting`
+// while that job still ran.
+#[tokio::test]
+async fn nested_blocking_calls_hold_the_runtime_and_waits_follow_the_wrapper() {
+    let directory = tempdir().unwrap();
+    let session = Uuid::new_v4();
+    let processes = crate::native_process::ProcessManager::default();
+    let (tx, _notices) = tokio::sync::mpsc::channel(32);
+    let watches = crate::watch::Watches::new(processes.clone(), tx, session);
+    let dispatcher = AgentToolDispatcher::new(
+        SessionGoalTools::disconnected(),
+        SessionTodoTools::disconnected(),
+        None,
+        crate::LspService::new(directory.path()),
+        CodingProvider::Claude,
+        session,
+        false,
+        None,
+        None,
+        directory.path().to_path_buf(),
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+        processes,
+        PermissionMode::FullAccess,
+    )
+    .with_watches(watches.clone())
+    .with_watcher_yield(true);
+
+    let nested = dispatcher.clone();
+    let held = watches
+        .run_action(
+            "held",
+            "run python",
+            "runtime_exec",
+            async move {
+                nested
+                    .call_from_command(
+                        "held".into(),
+                        "exec",
+                        json!({"cmd": "sleep 0.5; echo done", "blocking": true}),
+                        false,
+                        None,
+                    )
+                    .await
+            },
+            CancellationToken::new(),
+            Some(Duration::from_millis(50)),
+        )
+        .await
+        .unwrap();
+    assert!(held.get("background").is_none(), "{held}");
+    assert!(held["stdout"].as_str().unwrap().contains("done"), "{held}");
+
+    let nested = dispatcher.clone();
+    let wrapper = watches
+        .run_action(
+            "wrapper",
+            "run python",
+            "runtime_exec",
+            async move {
+                let handle = nested
+                    .call_from_command(
+                        "wrapper".into(),
+                        "exec",
+                        json!({"cmd": "sleep 30", "async": true}),
+                        false,
+                        None,
+                    )
+                    .await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                handle
+            },
+            CancellationToken::new(),
+            Some(Duration::ZERO),
+        )
+        .await
+        .unwrap();
+    let wrapper: Uuid = serde_json::from_value(wrapper["watch_id"].clone()).unwrap();
+    while watches.any_running(&[wrapper]).await {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let waited = dispatcher
+        .call(
+            "await_watchers",
+            json!({"watch_ids": [wrapper], "reason": "the wrapped exec"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(waited["status"], "waiting", "{waited}");
+    let inner = waited["watch_ids"].as_array().unwrap();
+    assert_eq!(inner.len(), 1, "{waited}");
+    assert_ne!(inner[0], json!(wrapper));
+    for watcher in watches.list().await {
+        if watcher.running {
+            watches.stop(watcher.watch_id).await.ok();
+        }
+    }
+}
+
 // An exec that returns early must be the same kind of retrievable,
 // cancellable job as runtime/tools; stopping it must kill the owned process.
 #[tokio::test]

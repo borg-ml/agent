@@ -135,6 +135,8 @@ struct WatchEntry {
     /// The model already read this job's result another way (an `exec` poll
     /// of the same shell), so its completion is not news.
     collected: bool,
+    /// The tool call this job runs; nested calls extend it as `parent/child`.
+    action: Option<String>,
 }
 
 /// A background job and the notice announcing its completion.
@@ -245,6 +247,36 @@ impl Watches {
                 return;
             }
         }
+    }
+
+    /// `watch_ids` plus the running jobs nested under any that finished: a
+    /// `runtime_exec` whose code left a call in the background ends with only
+    /// that call's handle, and waiting on it must wait for the call.
+    pub async fn follow_through(&self, watch_ids: &[Uuid]) -> Vec<Uuid> {
+        let entries = self.entries.lock().await;
+        let mut ids = watch_ids.to_vec();
+        for id in watch_ids {
+            let Some(action) = entries
+                .get(id)
+                .filter(|entry| !entry.info.running)
+                .and_then(|entry| entry.action.as_deref())
+            else {
+                continue;
+            };
+            let prefix = format!("{action}/");
+            for entry in entries.values() {
+                if entry.info.running
+                    && entry
+                        .action
+                        .as_deref()
+                        .is_some_and(|a| a.starts_with(&prefix))
+                    && !ids.contains(&entry.info.watch_id)
+                {
+                    ids.push(entry.info.watch_id);
+                }
+            }
+        }
+        ids
     }
 
     pub async fn any_running(&self, watch_ids: &[Uuid]) -> bool {
@@ -460,7 +492,7 @@ impl Watches {
                 foreground,
                 Some(signal),
                 Some(keep_foreground),
-                (command == "runtime_exec").then(|| tool_call_id.to_owned()),
+                Some(tool_call_id.to_owned()),
             )
             .await;
         self.foreground.lock().unwrap().remove(tool_call_id);
@@ -521,7 +553,7 @@ impl Watches {
         foreground: Option<Duration>,
         background: Option<Arc<tokio::sync::Notify>>,
         keep_foreground: Option<Arc<CancellationToken>>,
-        runtime_tool_call_id: Option<String>,
+        action: Option<String>,
     ) -> Result<Value> {
         let cancel_on_drop = execution_cancel.clone().drop_guard();
         ensure!(!self.cancel.is_cancelled(), "session watchers have stopped");
@@ -594,6 +626,7 @@ impl Watches {
                 attached: false,
                 pending_report: false,
                 collected: false,
+                action: action.clone(),
             },
         );
         drop(entries);
@@ -613,7 +646,9 @@ impl Watches {
                     }
                 }
             };
-            if let (Some(tool_call_id), Some(store)) = (runtime_tool_call_id, &watches.journal) {
+            if let (Some(tool_call_id), Some(store), "runtime_exec") =
+                (action, &watches.journal, tool.as_str())
+            {
                 let output = match &outcome {
                     Ok(value) => crate::tool_output_code_view("runtime_exec", &value.to_string())
                         .map(|(_, text)| text)
@@ -834,6 +869,7 @@ impl Watches {
                 attached: attached.is_some(),
                 pending_report: false,
                 collected: false,
+                action: None,
             },
         );
         let terminal_snapshot = (!snapshot.running).then_some(snapshot);
@@ -918,6 +954,7 @@ impl Watches {
                 attached: false,
                 pending_report: false,
                 collected: false,
+                action: None,
             },
         );
         drop(entries);
@@ -2640,6 +2677,7 @@ mod tests {
                     attached: false,
                     pending_report: false,
                     collected: false,
+                    action: None,
                 },
             );
         }
