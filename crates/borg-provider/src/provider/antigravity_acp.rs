@@ -661,7 +661,10 @@ mod tests {
         let png_path = dir.path().join("shot.png");
         let mut png_bytes = Vec::new();
         image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(4, 4, image::Rgb([255, 0, 0])))
-            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
             .unwrap();
         std::fs::write(&png_path, &png_bytes).unwrap();
         let txt_path = dir.path().join("notes.txt");
@@ -684,7 +687,13 @@ mod tests {
         assert_eq!(blocks[1]["mimeType"], "image/png");
         assert!(!blocks[1]["data"].as_str().unwrap().is_empty());
 
-        let without_images = prompt_request(5, "s1", "[Image 1] look".into(), vec![png_path.clone()], false);
+        let without_images = prompt_request(
+            5,
+            "s1",
+            "[Image 1] look".into(),
+            vec![png_path.clone()],
+            false,
+        );
         let fallback_blocks = without_images["params"]["prompt"].as_array().unwrap();
         assert_eq!(fallback_blocks.len(), 1);
         assert!(

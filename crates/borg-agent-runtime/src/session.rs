@@ -9997,7 +9997,12 @@ fn subscription_prompt_chars(
     actor: EventActor,
     text: &str,
 ) -> usize {
-    subscription_prompt_size(SubscriptionInputBudget::CHARS, retained_context, actor, text)
+    subscription_prompt_size(
+        SubscriptionInputBudget::CHARS,
+        retained_context,
+        actor,
+        text,
+    )
 }
 
 fn subscription_context_needs_projection(
@@ -10166,17 +10171,13 @@ async fn compact_subscription_context_for_budget(
                 !compaction.summary.trim().is_empty(),
                 "subscription context compaction returned an empty summary"
             );
-            summary = truncate_compaction_context_for_budget(
-                &compaction.summary,
-                budget,
-                summary_budget,
-            );
+            summary =
+                truncate_compaction_context_for_budget(&compaction.summary, budget, summary_budget);
             provider_session_id = compaction.provider_session_id;
         }
 
         anyhow::ensure!(
-            subscription_prompt_size(budget, Some(&summary), actor, current_prompt)
-                <= budget.limit,
+            subscription_prompt_size(budget, Some(&summary), actor, current_prompt) <= budget.limit,
             "subscription context compaction summary exceeds the {}-{} provider input budget",
             budget.limit,
             budget.unit_label()

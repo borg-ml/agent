@@ -8830,7 +8830,10 @@ async fn antigravity_mcp_surface_uses_code_mode_and_follows_provider_switch() {
         .unwrap();
     let initial = server.external_mcp_server().unwrap();
     assert_eq!(
-        initial.env.get("BORG_AGENT_TOOL_PROVIDER").map(String::as_str),
+        initial
+            .env
+            .get("BORG_AGENT_TOOL_PROVIDER")
+            .map(String::as_str),
         Some("claude")
     );
     dispatcher.configure_command_environment(initial.env.clone());
