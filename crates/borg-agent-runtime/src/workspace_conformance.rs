@@ -2770,3 +2770,68 @@ async fn pruning_session_pointers_keeps_the_projection_watermark_and_messages() 
     session.pool().close().await;
     scratch.discard().await;
 }
+
+#[tokio::test]
+async fn postgres_workspace_append_survives_lock_timeout() {
+    use crate::workspace::SharedWork;
+    use std::time::Duration;
+
+    let url = crate::session_store::postgres::testing::required_test_url();
+    let scratch = crate::session_store::postgres::testing::ScratchDatabase::create(&url).await;
+    let session = crate::session_store::postgres::PostgresSessionStore::connect_with_pool_size(
+        &scratch.url,
+        1,
+    )
+    .await
+    .expect("connect");
+    sqlx::query("set lock_timeout='50ms'")
+        .execute(session.pool())
+        .await
+        .expect("short contention deadline");
+    let store = std::sync::Arc::new(PostgresWorkspaceStore::from_pool(session.pool().clone()));
+    let (workspace, actor, _, _) = workspace_with_members(store.as_ref()).await;
+
+    let blocker = sqlx::PgPool::connect(&scratch.url).await.expect("blocker");
+    let mut lock = blocker.begin().await.expect("lock tx");
+    sqlx::query("select id from workspaces where id = $1 for update")
+        .bind(workspace.to_string())
+        .fetch_one(&mut *lock)
+        .await
+        .expect("hold workspace row");
+
+    let event = WorkspaceEvent {
+        id: Uuid::new_v4(),
+        workspace_id: workspace,
+        sequence: 0,
+        author_id: actor,
+        idempotency_key: "contended-work".into(),
+        created_at: Utc::now(),
+        kind: WorkspaceEventKind::WorkCreated {
+            work: SharedWork {
+                id: Uuid::new_v4(),
+                title: "contended work".into(),
+                ..SharedWork::default()
+            },
+            mode: DeliveryMode::Notify,
+        },
+    };
+    let writer = store.clone();
+    let mut task = tokio::spawn(async move { writer.append(event).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut task)
+            .await
+            .is_err(),
+        "a rolled-back workspace lock timeout must remain retryable"
+    );
+    lock.rollback().await.expect("release workspace row");
+    let committed = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("retry deadline")
+        .expect("writer task")
+        .expect("workspace append");
+    assert_eq!(committed.idempotency_key, "contended-work");
+    drop(store);
+    session.pool().close().await;
+    blocker.close().await;
+    scratch.discard().await;
+}

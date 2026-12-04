@@ -140,7 +140,7 @@ fn encode_state(state: &serde_json::Value, label: &str) -> Result<(String, Strin
 /// Every revision allocation in this module goes through here; see the module
 /// comment for why an unlocked `max(revision) + 1` is not safe on Postgres.
 async fn lock_session(transaction: &mut Transaction<'_, Postgres>, session_id: Uuid) -> Result<()> {
-    sqlx::query("select 1 from sessions where id = $1 for update")
+    sqlx::query("select 1 from sessions where id = $1 for no key update")
         .bind(session_id)
         .fetch_optional(&mut **transaction)
         .await?

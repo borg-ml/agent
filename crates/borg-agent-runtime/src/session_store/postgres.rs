@@ -172,7 +172,7 @@ impl std::fmt::Debug for WorkspaceStoreOverride {
 }
 
 // These server errors abort the transaction. Network/unknown commit errors must not replay writes.
-fn retryable_transaction_error(error: &anyhow::Error) -> bool {
+pub(crate) fn retryable_transaction_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
             .downcast_ref::<sqlx::Error>()
@@ -194,8 +194,9 @@ const TRANSIENT_RETRY_DELAYS: [Duration; 5] = [
 ];
 
 /// The connection under the operation was lost, not the data: the socket
-/// closed or reset, the backend was terminated (admin or crash shutdown, which
-/// a server crash-restart does to every backend), the server is still
+/// closed or reset, the backend was terminated (admin/crash shutdown or
+/// `25P03` idle-in-transaction timeout, each of which terminates the backend
+/// and rolls back any uncommitted transaction), the server is still
 /// recovering, or no connection could be acquired in time. A fresh connection
 /// can succeed where this one failed. Data errors such as constraint
 /// violations or serialization failures are not included.
@@ -205,7 +206,8 @@ pub(crate) fn transient_connection_error(error: &anyhow::Error) -> bool {
         .any(|cause| match cause.downcast_ref::<sqlx::Error>() {
             Some(sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut) => true,
             Some(sqlx::Error::Database(error)) => error.code().is_some_and(|code| {
-                code.starts_with("08") || matches!(code.as_ref(), "57P01" | "57P02" | "57P03")
+                code.starts_with("08")
+                    || matches!(code.as_ref(), "25P03" | "57P01" | "57P02" | "57P03")
             }),
             _ => false,
         })
@@ -230,6 +232,42 @@ where
             }
             result => return result,
         }
+    }
+}
+
+/// Run an idempotent transactional write, retrying rollback-safe lock or
+/// serialization contention (`40P01`, `55P03`, `40001`) as well as lost
+/// connections (`08xxx`, `25P03`, `57P01`–`57P03`, I/O, pool timeout). Only
+/// operations that are safe to replay if a COMMIT reply was lost may use this.
+pub(crate) async fn retry_idempotent_write<T, F, Fut>(mut operation: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut contended = 0u32;
+    let mut transient_delays = TRANSIENT_RETRY_DELAYS.iter();
+    loop {
+        let delay = match operation().await {
+            Ok(value) => return Ok(value),
+            Err(error) if retryable_transaction_error(&error) && contended < 5 => {
+                contended += 1;
+                tracing::warn!(
+                    attempt = contended,
+                    %error,
+                    "retrying contended Postgres store write"
+                );
+                Duration::from_millis(100 << (contended - 1))
+            }
+            Err(error) if transient_connection_error(&error) => {
+                let Some(delay) = transient_delays.next() else {
+                    return Err(error);
+                };
+                tracing::warn!(%error, "session store connection lost; retrying write");
+                *delay
+            }
+            Err(error) => return Err(error),
+        };
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -671,6 +709,73 @@ mod tests {
             Some(SessionStatus::Running)
         );
         drop(store);
+        scratch.discard().await;
+    }
+
+    /// A backend terminated by PostgreSQL `idle_in_transaction_session_timeout`
+    /// (`25P03`) rolls back its transaction and closes the socket just like
+    /// `57P01`. Classify it as a transient connection loss and retry on a fresh
+    /// connection so runtime process journaling recovers instead of failing.
+    #[tokio::test]
+    async fn idle_in_transaction_timeout_is_classified_and_retried_on_fresh_connection() {
+        use crate::{SessionEvent, SessionEventKind, SessionStore};
+        use sqlx::{Connection, Executor};
+
+        let (scratch, store) = testing::session_store().await;
+        let session_id = uuid::Uuid::new_v4();
+        store.create_session(session_id).await.unwrap();
+
+        let mut victim = sqlx::PgConnection::connect(&scratch.url).await.unwrap();
+        victim
+            .execute("set idle_in_transaction_session_timeout='50ms'; begin")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let idle_tx_error: anyhow::Error = victim
+            .execute("select 1")
+            .await
+            .expect_err("idle transaction must expire")
+            .into();
+        assert_eq!(
+            idle_tx_error
+                .downcast_ref::<sqlx::Error>()
+                .and_then(sqlx::Error::as_database_error)
+                .and_then(|e| e.code())
+                .as_deref(),
+            Some("25P03")
+        );
+        assert!(transient_connection_error(&idle_tx_error));
+
+        let process_id = uuid::Uuid::new_v4();
+        let event = SessionEvent::new(
+            session_id,
+            0,
+            SessionEventKind::RuntimeProcessStarted {
+                process_id,
+                pid: 4242,
+                command: "echo hi".into(),
+                cwd: std::path::PathBuf::from("/tmp"),
+                tool_call_id: None,
+            },
+        );
+        let mut injected = Some(idle_tx_error);
+        let appended = retry_idempotent_write(|| {
+            let first_err = injected.take();
+            let store = store.clone();
+            let event = event.clone();
+            async move {
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+                store.append(event).await
+            }
+        })
+        .await
+        .expect("25P03 must retry on a fresh connection");
+        assert_eq!(appended.id, event.id);
+        let journal = store.read(session_id).await.unwrap();
+        assert_eq!(journal.iter().filter(|e| e.id == event.id).count(), 1);
+        store.pool().close().await;
         scratch.discard().await;
     }
 

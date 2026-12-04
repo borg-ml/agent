@@ -122,15 +122,23 @@ impl PostgresSessionStore {
         Ok(Some(dictionary))
     }
 
-    /// Load a dictionary by id, through the cache.
-    pub async fn dictionary(&self, dict_id: i32) -> Result<Arc<EventDictionary>> {
+    /// Load a dictionary by id on `connection`, through the cache.
+    ///
+    /// Callers already inside a transaction must pass that transaction's
+    /// connection so they never check out a second pooled connection while
+    /// holding an open transaction.
+    pub(super) async fn dictionary_on(
+        &self,
+        connection: &mut sqlx::PgConnection,
+        dict_id: i32,
+    ) -> Result<Arc<EventDictionary>> {
         if let Some(cached) = self.dictionaries.get(dict_id) {
             return Ok(cached);
         }
         let bytes: Vec<u8> =
             sqlx::query_scalar("select dict_bytes from session_event_dicts where dict_id = $1")
                 .bind(dict_id)
-                .fetch_optional(self.pool())
+                .fetch_optional(connection)
                 .await?
                 // A row naming a dictionary that does not exist is a corrupted
                 // journal, not a cache miss: its body can never be decoded.
@@ -138,6 +146,35 @@ impl PostgresSessionStore {
         let dictionary = Arc::new(EventDictionary { dict_id, bytes });
         self.dictionaries.insert(Arc::clone(&dictionary));
         Ok(dictionary)
+    }
+
+    /// Load a dictionary by id, through the cache.
+    pub async fn dictionary(&self, dict_id: i32) -> Result<Arc<EventDictionary>> {
+        if let Some(cached) = self.dictionaries.get(dict_id) {
+            return Ok(cached);
+        }
+        let mut connection = self.pool().acquire().await?;
+        self.dictionary_on(&mut connection, dict_id).await
+    }
+
+    /// Decode one stored body back to JSON bytes on `connection`, hot or cold.
+    pub(super) async fn decode_body_on(
+        &self,
+        connection: &mut sqlx::PgConnection,
+        event_json: Option<serde_json::Value>,
+        event_body: Option<Vec<u8>>,
+        dict_id: Option<i32>,
+    ) -> Result<serde_json::Value> {
+        if let Some(value) = event_json {
+            return Ok(value);
+        }
+        let bytes = event_body.context("session event row has neither a hot nor a cold body")?;
+        let dictionary = match dict_id {
+            Some(dict_id) => Some(self.dictionary_on(connection, dict_id).await?),
+            None => None,
+        };
+        let json = body::decompress(&bytes, dictionary.as_deref())?;
+        serde_json::from_slice(&json).context("cold event body is not valid JSON")
     }
 
     /// Decode one stored body back to JSON bytes, hot or cold.
@@ -284,7 +321,9 @@ impl PostgresSessionStore {
                 let sequence: i64 = row.try_get("sequence")?;
                 let bytes: Option<Vec<u8>> = row.try_get("event_body")?;
                 let dict_id: Option<i32> = row.try_get("dict_id")?;
-                let value = self.decode_body(None, bytes, dict_id).await?;
+                let value = self
+                    .decode_body_on(&mut transaction, None, bytes, dict_id)
+                    .await?;
                 // Clearing event_body keeps the invariant that exactly one tier
                 // holds the body, so nothing has to decide which copy is
                 // authoritative if the two ever disagreed.

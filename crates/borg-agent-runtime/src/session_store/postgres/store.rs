@@ -605,7 +605,7 @@ impl PostgresSessionStore {
     /// failure. If the lost reply was the COMMIT's, one streamed fragment can
     /// repeat in the live preview until the durable message replaces it.
     async fn append_live(&self, event: SessionEvent) -> Result<SessionEvent> {
-        super::retry_transient(|| self.append_live_once(event.clone())).await
+        super::retry_idempotent_write(|| self.append_live_once(event.clone())).await
     }
 
     async fn append_live_once(&self, mut event: SessionEvent) -> Result<SessionEvent> {
@@ -651,7 +651,7 @@ impl PostgresSessionStore {
         // transferring and deserializing the full ~100 KB `state_json` row on
         // every live streaming update.
         let row = sqlx::query(
-            "select live_revision,                     state_json::jsonb ->> 'status' as status,                     state_json::jsonb -> 'configuration' ->> 'provider' as provider              from sessions where id = $1 for update",
+            "select live_revision,                     state_json::jsonb ->> 'status' as status,                     state_json::jsonb -> 'configuration' ->> 'provider' as provider              from sessions where id = $1 for no key update",
         )
         .bind(event.session_id)
         .fetch_optional(&mut *transaction)
@@ -1213,27 +1213,34 @@ impl SessionStore for PostgresSessionStore {
     }
     async fn create_session(&self, session_id: Uuid) -> Result<()> {
         let now = Utc::now();
-        let mut transaction = self.pool().begin().await?;
-        sqlx::query(
-            "insert into sessions (id, state_json, projection_version, created_at, updated_at) \
-             values ($1, $2, 3, $3, $3) on conflict (id) do nothing",
-        )
-        .bind(session_id)
-        .bind(serde_json::to_string(&SessionState::default())?)
-        .bind(now)
-        .execute(&mut *transaction)
-        .await?;
-        sqlx::query(
-            "insert into session_workspace_bindings \
-             (session_id, workspace_id, participant_id, attached_at) \
-             values ($1, $1, $1, $2) on conflict (session_id) do nothing",
-        )
-        .bind(session_id)
-        .bind(now)
-        .execute(&mut *transaction)
-        .await?;
-        transaction.commit().await?;
-        Ok(())
+        let default_state = serde_json::to_string(&SessionState::default())?;
+        super::retry_idempotent_write(|| {
+            let default_state = default_state.as_str();
+            async move {
+                let mut transaction = self.pool().begin().await?;
+                sqlx::query(
+                    "insert into sessions (id, state_json, projection_version, created_at, updated_at) \
+                     values ($1, $2, 3, $3, $3) on conflict (id) do nothing",
+                )
+                .bind(session_id)
+                .bind(default_state)
+                .bind(now)
+                .execute(&mut *transaction)
+                .await?;
+                sqlx::query(
+                    "insert into session_workspace_bindings \
+                     (session_id, workspace_id, participant_id, attached_at) \
+                     values ($1, $1, $1, $2) on conflict (session_id) do nothing",
+                )
+                .bind(session_id)
+                .bind(now)
+                .execute(&mut *transaction)
+                .await?;
+                transaction.commit().await?;
+                Ok(())
+            }
+        })
+        .await
     }
 
     async fn append(&self, mut event: SessionEvent) -> Result<SessionEvent> {
@@ -1341,39 +1348,45 @@ impl SessionStore for PostgresSessionStore {
         session_id: Uuid,
         revision: u64,
     ) -> Result<Vec<SessionLiveEvent>> {
-        let mut transaction = self.pool().begin().await?;
-        let rows = sqlx::query(
-            "select revision, event_json from session_live_state \
-             where session_id = $1 and revision > $2 order by revision",
-        )
-        .bind(session_id)
-        .bind(i64::try_from(revision).unwrap_or(i64::MAX))
-        .fetch_all(&mut *transaction)
-        .await?;
-        let mut live = Vec::with_capacity(rows.len());
-        for row in rows {
-            let revision: i64 = row.try_get("revision")?;
-            let event: serde_json::Value = row.try_get("event_json")?;
-            let mut event: SessionEvent = serde_json::from_value(event)?;
-            super::live_text::materialize(&mut transaction, &mut event).await?;
-            if let SessionEventKind::ReasoningBlockSnapshot { reasoning_id, .. } = &event.kind {
-                let mut start = event.clone();
-                start.id = *reasoning_id;
-                start.sequence = 0;
-                start.kind = SessionEventKind::ReasoningBlockStarted {
-                    reasoning_id: *reasoning_id,
-                };
+        super::retry_transient(|| async {
+            let mut transaction = self.pool().begin().await?;
+            let rows = sqlx::query(
+                "select revision, event_json from session_live_state \
+                 where session_id = $1 and revision > $2 order by revision",
+            )
+            .bind(session_id)
+            .bind(i64::try_from(revision).unwrap_or(i64::MAX))
+            .fetch_all(&mut *transaction)
+            .await?;
+            let mut live = Vec::with_capacity(rows.len());
+            for row in rows {
+                let revision: i64 = row.try_get("revision")?;
+                let event: serde_json::Value = row.try_get("event_json")?;
+                let mut event: SessionEvent = serde_json::from_value(event)?;
+                super::live_text::materialize(&mut transaction, &mut event).await?;
+                if let SessionEventKind::ReasoningBlockSnapshot { reasoning_id, .. } = &event.kind {
+                    let mut start = event.clone();
+                    start.id = *reasoning_id;
+                    start.sequence = 0;
+                    start.kind = SessionEventKind::ReasoningBlockStarted {
+                        reasoning_id: *reasoning_id,
+                    };
+                    live.push(SessionLiveEvent {
+                        revision: u64::try_from(revision).unwrap_or(0),
+                        event: start,
+                    });
+                }
                 live.push(SessionLiveEvent {
                     revision: u64::try_from(revision).unwrap_or(0),
-                    event: start,
+                    event,
                 });
             }
-            live.push(SessionLiveEvent {
-                revision: u64::try_from(revision).unwrap_or(0),
-                event,
-            });
-        }
-        Ok(live)
+            // Close the read transaction explicitly before returning the
+            // connection to the pool rather than relying on an async drop rollback.
+            transaction.commit().await?;
+            Ok(live)
+        })
+        .await
     }
 
     async fn load_payload(&self, payload: &SessionPayloadRef) -> Result<Vec<u8>> {
@@ -1835,6 +1848,7 @@ impl SessionStore for PostgresSessionStore {
                     contended += 1;
                     tracing::warn!(
                         attempt = contended,
+                        %error,
                         "retrying contended Postgres journal append"
                     );
                     Duration::from_millis(100 << (contended - 1))
@@ -2005,7 +2019,7 @@ impl SessionStore for PostgresSessionStore {
     /// The readiness wait is not ceremony: a prompt admitted before the session
     /// has journaled its configuration would be replayed against a session that
     /// does not yet know what provider it is.
-    async fn admit_prompt(&self, mut event: SessionEvent) -> Result<SessionEvent> {
+    async fn admit_prompt(&self, event: SessionEvent) -> Result<SessionEvent> {
         crate::session_store::ensure_prompt_admission(&event)?;
         let message_id = crate::session_store::prompt_message_id(&event)?;
         let ready_deadline = tokio::time::Instant::now()
@@ -2022,49 +2036,59 @@ impl SessionStore for PostgresSessionStore {
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let mut transaction = self.pool().begin().await?;
-        // `message_id` is a lifted column with its own partial index, because a
-        // compressed body is opaque to the planner; this is the lookup that
-        // index exists for.
-        let existing = sqlx::query(
-            "select event_json, event_body, dict_id from session_events \
-             where session_id = $1 and message_id = $2 and event_kind = 'message' order by sequence asc limit 1",
-        )
-        .bind(event.session_id)
-        .bind(message_id)
-        .fetch_optional(&mut *transaction)
-        .await?;
-        if let Some(row) = existing {
-            // Decoded from whichever tier holds it: an admitted prompt that had
-            // aged into the cold tier must still be recognised as admitted, or
-            // the retry would journal it a second time.
-            let body = match row.try_get::<Option<serde_json::Value>, _>("event_json")? {
-                Some(body) => body,
-                None => {
-                    let bytes: Option<Vec<u8>> = row.try_get("event_body")?;
-                    let dict_id: Option<i32> = row.try_get("dict_id")?;
-                    let dictionary = match dict_id {
-                        Some(dict_id) => Some(self.dictionary(dict_id).await?),
-                        None => None,
+        let (admitted, inserted) = super::retry_idempotent_write(|| {
+            let event = event.clone();
+            async move {
+                let mut transaction = self.pool().begin().await?;
+                // `message_id` is a lifted column with its own partial index, because a
+                // compressed body is opaque to the planner; this is the lookup that
+                // index exists for.
+                let existing = sqlx::query(
+                    "select event_json, event_body, dict_id from session_events \
+                     where session_id = $1 and message_id = $2 and event_kind = 'message' order by sequence asc limit 1",
+                )
+                .bind(event.session_id)
+                .bind(message_id)
+                .fetch_optional(&mut *transaction)
+                .await?;
+                if let Some(row) = existing {
+                    // Decoded from whichever tier holds it on the transaction's own
+                    // connection (never acquiring a second pooled connection while
+                    // holding this transaction open).
+                    let body = match row.try_get::<Option<serde_json::Value>, _>("event_json")? {
+                        Some(body) => body,
+                        None => {
+                            let bytes: Option<Vec<u8>> = row.try_get("event_body")?;
+                            let dict_id: Option<i32> = row.try_get("dict_id")?;
+                            let dictionary = match dict_id {
+                                Some(dict_id) => {
+                                    Some(self.dictionary_on(&mut transaction, dict_id).await?)
+                                }
+                                None => None,
+                            };
+                            serde_json::from_slice(&super::body::decompress(
+                                &bytes.unwrap_or_default(),
+                                dictionary.as_deref(),
+                            )?)?
+                        }
                     };
-                    let dictionary = dictionary.map(|dictionary| (*dictionary).clone());
-                    serde_json::from_slice(&super::body::decompress(
-                        &bytes.unwrap_or_default(),
-                        dictionary.as_ref(),
-                    )?)?
+                    let existing: SessionEvent = serde_json::from_value(body)?;
+                    crate::session_store::ensure_same_prompt_admission(&existing, &event)?;
+                    transaction.commit().await?;
+                    return Ok((existing, false));
                 }
-            };
-            let existing: SessionEvent = serde_json::from_value(body)?;
-            crate::session_store::ensure_same_prompt_admission(&existing, &event)?;
-            transaction.commit().await?;
-            return Ok(existing);
+                let admitted = self
+                    .append_durable_in_transaction(&mut transaction, event)
+                    .await?;
+                transaction.commit().await?;
+                Ok((admitted, true))
+            }
+        })
+        .await?;
+        if inserted {
+            self.committed(admitted.session_id);
         }
-        event = self
-            .append_durable_in_transaction(&mut transaction, event)
-            .await?;
-        transaction.commit().await?;
-        self.committed(event.session_id);
-        Ok(event)
+        Ok(admitted)
     }
 
     async fn recent_messages(&self, session_id: Uuid, limit: usize) -> Result<Vec<SessionEvent>> {
@@ -2423,7 +2447,7 @@ impl SessionRow {
     async fn lock(transaction: &mut Transaction<'_, Postgres>, session_id: Uuid) -> Result<Self> {
         let row = sqlx::query(
             "select inherited_event_count, next_sequence, state_json from sessions \
-             where id = $1 for update",
+             where id = $1 for no key update",
         )
         .bind(session_id)
         .fetch_optional(&mut **transaction)
@@ -2572,6 +2596,204 @@ mod tests {
             );
         }
         blocker.close().await;
+        scratch.discard().await;
+    }
+
+    // Live streaming appends lock the session row too and must retry through a
+    // transient `55P03` lock timeout instead of failing the turn. Also verify
+    // `live_events_after` closes its read transaction before returning.
+    #[tokio::test]
+    async fn live_appends_survive_transaction_lock_timeouts_and_live_reads_close_tx() {
+        let url = super::super::testing::required_test_url();
+        let scratch = ScratchDatabase::create(&url).await;
+        let store = Arc::new(
+            PostgresSessionStore::connect_with_pool_size(&scratch.url, 1)
+                .await
+                .expect("connect"),
+        );
+        sqlx::query("set lock_timeout='50ms'")
+            .execute(store.pool())
+            .await
+            .expect("short contention deadline");
+        let session_id = Uuid::new_v4();
+        store.create_session(session_id).await.expect("session");
+        store
+            .append(SessionEvent::new(
+                session_id,
+                0,
+                SessionEventKind::StatusChanged {
+                    status: SessionStatus::Running,
+                    lifecycle: None,
+                    detail: None,
+                },
+            ))
+            .await
+            .expect("running status");
+
+        let blocker = sqlx::PgPool::connect(&scratch.url)
+            .await
+            .expect("blocker connection");
+        let mut lock = blocker.begin().await.expect("lock transaction");
+        sqlx::query("select id from sessions where id=$1 for update")
+            .bind(session_id)
+            .fetch_one(&mut *lock)
+            .await
+            .expect("hold row");
+
+        let message_id = Uuid::new_v4();
+        let writer = store.clone();
+        let mut task = tokio::spawn(async move {
+            writer
+                .append(SessionEvent::new(
+                    session_id,
+                    0,
+                    SessionEventKind::MessageDelta {
+                        message_id,
+                        delta: "hello live".into(),
+                    },
+                ))
+                .await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut task)
+                .await
+                .is_err(),
+            "a rolled-back live lock timeout must remain retryable"
+        );
+        lock.rollback().await.expect("release row");
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("retry deadline")
+            .expect("writer task")
+            .expect("live append");
+
+        let live = store
+            .live_events_after(session_id, 0)
+            .await
+            .expect("live events");
+        assert!(live.iter().any(|entry| matches!(
+            &entry.event.kind,
+            SessionEventKind::Message {
+                message_id: id,
+                text,
+                ..
+            } if *id == message_id && text == "hello live"
+        )));
+        let idle_in_tx: i64 = sqlx::query_scalar(
+            "select count(*) from pg_stat_activity \
+             where datname = current_database() and state like 'idle in transaction%'",
+        )
+        .fetch_one(&blocker)
+        .await
+        .expect("pg_stat_activity");
+        assert_eq!(
+            idle_in_tx, 0,
+            "live_events_after must close its transaction before returning"
+        );
+        store.pool().close().await;
+        blocker.close().await;
+        scratch.discard().await;
+    }
+
+    // `admit_prompt` must read any cold-tier dictionary on its own transaction
+    // connection; acquiring a second pooled connection while holding an open
+    // transaction self-deadlocks a saturated pool until `25P03` / `PoolTimedOut`.
+    #[tokio::test]
+    async fn admit_prompt_reuses_transaction_connection_for_cold_dictionary() {
+        let url = super::super::testing::required_test_url();
+        let scratch = ScratchDatabase::create(&url).await;
+        let setup = PostgresSessionStore::connect_with_pool_size(&scratch.url, 2)
+            .await
+            .expect("setup connect");
+        let session_id = Uuid::new_v4();
+        setup.create_session(session_id).await.expect("session");
+        setup
+            .append(SessionEvent::new(
+                session_id,
+                0,
+                SessionEventKind::SessionStarted,
+            ))
+            .await
+            .expect("started");
+        setup
+            .append(SessionEvent::new(
+                session_id,
+                0,
+                SessionEventKind::SessionConfigured {
+                    cwd: std::path::PathBuf::from("/tmp"),
+                    provider: CodingProvider::Codex,
+                    model: Some("gpt-test".into()),
+                    effort: None,
+                    fast: false,
+                    ultrafast: false,
+                    response_language: crate::ResponseLanguage::Auto,
+                    permission_mode: crate::PermissionMode::FullAccess,
+                    speed_support: Default::default(),
+                },
+            ))
+            .await
+            .expect("configured");
+        let message_id = Uuid::new_v4();
+        let prompt = || {
+            SessionEvent::new(
+                session_id,
+                0,
+                SessionEventKind::Message {
+                    message_id,
+                    actor: EventActor::User,
+                    text: "cold prompt admission check".into(),
+                    attachments: Vec::new(),
+                    status: MessageStatus::Queued,
+                    delivery: Some(crate::PromptDelivery::Steer),
+                },
+            )
+        };
+        let admitted = setup.admit_prompt(prompt()).await.expect("first admit");
+        let dict = super::super::body::EventDictionary {
+            dict_id: 7,
+            bytes: b"cold prompt admission check session event json dictionary".to_vec(),
+        };
+        sqlx::query("insert into session_event_dicts (dict_id, dict_bytes) values ($1, $2)")
+            .bind(dict.dict_id)
+            .bind(&dict.bytes)
+            .execute(setup.pool())
+            .await
+            .expect("insert dict");
+        let raw = serde_json::to_vec(&admitted).expect("serialize");
+        let super::super::body::StoredBody::Compressed { bytes, dict_id } =
+            super::super::body::compress_at(
+                &raw,
+                Some(&dict),
+                super::super::body::APPEND_COMPRESSION_LEVEL,
+            )
+            .expect("compress")
+        else {
+            unreachable!("compression produces compressed body");
+        };
+        sqlx::query(
+            "update session_events set event_json = null, event_body = $1, dict_id = $2 \
+             where session_id = $3 and event_id = $4",
+        )
+        .bind(&bytes)
+        .bind(dict_id)
+        .bind(session_id)
+        .bind(admitted.id)
+        .execute(setup.pool())
+        .await
+        .expect("move to cold tier");
+        setup.pool().close().await;
+
+        // Fresh store with an empty dictionary cache and exactly ONE pooled connection.
+        let single = PostgresSessionStore::connect_with_pool_size(&scratch.url, 1)
+            .await
+            .expect("single-conn connect");
+        let duplicate = tokio::time::timeout(Duration::from_secs(5), single.admit_prompt(prompt()))
+            .await
+            .expect("cold dictionary read must not deadlock a single-connection pool")
+            .expect("idempotent duplicate admit");
+        assert_eq!(duplicate.id, admitted.id);
+        assert_eq!(duplicate.sequence, admitted.sequence);
+        single.pool().close().await;
         scratch.discard().await;
     }
 

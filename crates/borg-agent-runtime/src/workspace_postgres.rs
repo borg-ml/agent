@@ -494,7 +494,7 @@ impl PostgresWorkspaceStore {
     /// that would drop mail the relay already accepted.
     pub(crate) async fn append_event(
         &self,
-        mut event: WorkspaceEvent,
+        event: WorkspaceEvent,
         validate_references: bool,
     ) -> Result<WorkspaceEvent> {
         ensure!(
@@ -502,10 +502,46 @@ impl PostgresWorkspaceStore {
             "idempotency key must not be empty"
         );
         let canonical = canonical_event(event.clone())?;
+        let (event, inserted) = crate::session_store::postgres::retry_idempotent_write(|| {
+            self.append_event_once(event.clone(), &canonical, validate_references)
+        })
+        .await?;
+        if !inserted {
+            return Ok(event);
+        }
+        let is_message = matches!(&event.kind, WorkspaceEventKind::Message { .. });
+        // Wakeups follow the commit. A NOTIFY inside the transaction holds the
+        // server's single notify lock until the WAL flush, which serialised
+        // every journal commit on the host behind each team message.
+        let channels = [
+            event.kind.is_work().then_some(WORK_COMMITTED_CHANNEL),
+            // Hosts upload undelivered messages when one commits, from
+            // whichever process authored it.
+            is_message.then_some(MESSAGE_COMMITTED_CHANNEL),
+        ];
+        for channel in channels.into_iter().flatten() {
+            if let Err(error) = sqlx::query("select pg_notify($1,$2)")
+                .bind(channel)
+                .bind(event.workspace_id.to_string())
+                .execute(&self.pool)
+                .await
+            {
+                tracing::warn!(%error, channel, "workspace commit wakeup failed");
+            }
+        }
+        Ok(event)
+    }
+
+    async fn append_event_once(
+        &self,
+        mut event: WorkspaceEvent,
+        canonical: &str,
+        validate_references: bool,
+    ) -> Result<(WorkspaceEvent, bool)> {
         let mut transaction = self.pool.begin().await?;
         // Serialize before reading the current claim or idempotency record, not
         // only when allocating a sequence after those decisions have been made.
-        sqlx::query("select id from workspaces where id = $1 for update")
+        sqlx::query("select id from workspaces where id = $1 for no key update")
             .bind(event.workspace_id.to_string())
             .fetch_one(&mut *transaction)
             .await?;
@@ -546,12 +582,12 @@ impl PostgresWorkspaceStore {
                     "legacy plan belongs to another assignee"
                 );
                 transaction.commit().await?;
-                return Ok(existing);
+                return Ok((existing, false));
             }
         }
-        if let Some(existing) = Self::existing_event(&mut transaction, &event, &canonical).await? {
+        if let Some(existing) = Self::existing_event(&mut transaction, &event, canonical).await? {
             transaction.commit().await?;
-            return Ok(existing);
+            return Ok((existing, false));
         }
         Self::validate(&mut transaction, &event, &members, validate_references).await?;
 
@@ -578,7 +614,7 @@ impl PostgresWorkspaceStore {
 
         let sequence = Self::next_sequence(&mut transaction, event.workspace_id).await?;
         event.sequence = u64::try_from(sequence)?;
-        Self::insert_event(&mut transaction, &event, &canonical).await?;
+        Self::insert_event(&mut transaction, &event, canonical).await?;
         Self::apply_side_effects(&mut transaction, &event, sequence).await?;
         if event.kind.is_work() {
             let mut snapshot =
@@ -616,26 +652,7 @@ impl PostgresWorkspaceStore {
             .await?;
         }
         transaction.commit().await?;
-        // Wakeups follow the commit. A NOTIFY inside the transaction holds the
-        // server's single notify lock until the WAL flush, which serialised
-        // every journal commit on the host behind each team message.
-        let channels = [
-            event.kind.is_work().then_some(WORK_COMMITTED_CHANNEL),
-            // Hosts upload undelivered messages when one commits, from
-            // whichever process authored it.
-            is_message.then_some(MESSAGE_COMMITTED_CHANNEL),
-        ];
-        for channel in channels.into_iter().flatten() {
-            if let Err(error) = sqlx::query("select pg_notify($1,$2)")
-                .bind(channel)
-                .bind(event.workspace_id.to_string())
-                .execute(&self.pool)
-                .await
-            {
-                tracing::warn!(%error, channel, "workspace commit wakeup failed");
-            }
-        }
-        Ok(event)
+        Ok((event, true))
     }
 
     async fn validate_work(
@@ -1127,35 +1144,38 @@ impl WorkspaceStore for PostgresWorkspaceStore {
         // One transaction for the whole batch: these rows are a projection of
         // events the session journal already accepted, so a partial batch would
         // leave the projection describing a history that never happened.
-        let mut transaction = self.pool.begin().await?;
-        sqlx::query("select id from workspaces where id = $1 for update")
-            .bind(workspace_id.to_string())
-            .fetch_one(&mut *transaction)
-            .await?;
-        let members = self.members(&mut transaction, workspace_id).await?;
-        let member_ids: Vec<Uuid> = members.into_iter().map(|(id, _)| id).collect();
+        crate::session_store::postgres::retry_idempotent_write(|| async {
+            let mut transaction = self.pool.begin().await?;
+            sqlx::query("select id from workspaces where id = $1 for no key update")
+                .bind(workspace_id.to_string())
+                .fetch_one(&mut *transaction)
+                .await?;
+            let members = self.members(&mut transaction, workspace_id).await?;
+            let member_ids: Vec<Uuid> = members.into_iter().map(|(id, _)| id).collect();
 
-        // Session projections go to the whole workspace, so they write no
-        // delivery rows: replay derives the audience from membership.
-        for source in events {
-            ensure!(
-                member_ids.contains(&source.author_id),
-                "author is not a workspace member"
-            );
-            let canonical = canonical_event(source.clone())?;
-            if Self::existing_event(&mut transaction, source, &canonical)
-                .await?
-                .is_some()
-            {
-                continue;
+            // Session projections go to the whole workspace, so they write no
+            // delivery rows: replay derives the audience from membership.
+            for source in events {
+                ensure!(
+                    member_ids.contains(&source.author_id),
+                    "author is not a workspace member"
+                );
+                let canonical = canonical_event(source.clone())?;
+                if Self::existing_event(&mut transaction, source, &canonical)
+                    .await?
+                    .is_some()
+                {
+                    continue;
+                }
+                let sequence = Self::next_sequence(&mut transaction, workspace_id).await?;
+                let mut event = source.clone();
+                event.sequence = u64::try_from(sequence)?;
+                Self::insert_event(&mut transaction, &event, &canonical).await?;
             }
-            let sequence = Self::next_sequence(&mut transaction, workspace_id).await?;
-            let mut event = source.clone();
-            event.sequence = u64::try_from(sequence)?;
-            Self::insert_event(&mut transaction, &event, &canonical).await?;
-        }
-        transaction.commit().await?;
-        Ok(())
+            transaction.commit().await?;
+            Ok(())
+        })
+        .await
     }
 
     async fn replay(

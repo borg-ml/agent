@@ -573,87 +573,92 @@ impl PostgresSessionStore {
         if !self.contains_session(session_id).await? {
             crate::SessionStore::create_session(self, session_id).await?;
         }
-        let mut transaction = self.pool().begin().await?;
-        let existing_owner: Option<Uuid> =
-            sqlx::query_scalar("select owner_session_id from sessions where id = $1 for update")
-                .bind(session_id)
-                .fetch_one(&mut *transaction)
-                .await?;
-        if let Some(existing_owner) = existing_owner
-            && existing_owner != owner_session_id
-        {
-            // A fork (a revert continues on one) takes over its ancestors'
-            // team; any other owner is still refused.
-            let inherited: bool = sqlx::query_scalar(
-                "with recursive lineage(id, parent) as ( \
-                     select id, parent_session_id from sessions where id = $1 \
-                     union all \
-                     select s.id, s.parent_session_id from sessions s \
-                     join lineage l on s.id = l.parent \
-                 ) select exists(select 1 from lineage where id = $2 and id <> $1)",
-            )
-            .bind(owner_session_id)
-            .bind(existing_owner)
-            .fetch_one(&mut *transaction)
-            .await?;
-            ensure!(
-                inherited,
-                "child session {session_id} already belongs to {existing_owner}"
-            );
-            sqlx::query("update sessions set owner_session_id = $1 where id = $2")
-                .bind(owner_session_id)
-                .bind(session_id)
-                .execute(&mut *transaction)
-                .await?;
-        } else if existing_owner.is_none() {
-            sqlx::query("update sessions set owner_session_id = $1 where id = $2")
-                .bind(owner_session_id)
-                .bind(session_id)
-                .execute(&mut *transaction)
-                .await?;
-        }
-        if existing_owner.is_none() {
-            Self::inherit_harness_routes(&mut transaction, owner_session_id, session_id).await?;
-        }
-        let owner_workspace: Option<Uuid> = sqlx::query_scalar(
-            "select workspace_id from session_workspace_bindings where session_id = $1",
-        )
-        .bind(owner_session_id)
-        .fetch_optional(&mut *transaction)
-        .await?;
-        if let Some(workspace_id) = owner_workspace {
-            // A child is created with a binding to its OWN workspace, so
-            // `do nothing` here would always lose: the row it conflicts with is
-            // the default this is meant to replace, and the child would sit in
-            // a workspace of one while believing it had joined the team.
-            //
-            // The update is therefore conditional on the binding still BEING
-            // that default -- workspace and participant both the session's own
-            // id. A child that deliberately attached somewhere else keeps its
-            // attachment, which is the same rule the owner check above applies
-            // to ownership: inherit what was never chosen, never re-home what
-            // was.
-            sqlx::query(
-                "insert into session_workspace_bindings \
-                 (session_id, workspace_id, participant_id, attached_at) \
-                 values ($1, $2, $1, $3) \
-                 on conflict (session_id) do update set \
-                   workspace_id = excluded.workspace_id, \
-                   participant_id = excluded.participant_id, \
-                   attached_at = excluded.attached_at \
-                 where session_workspace_bindings.workspace_id \
-                         = session_workspace_bindings.session_id \
-                   and session_workspace_bindings.participant_id \
-                         = session_workspace_bindings.session_id",
+        super::retry_idempotent_write(|| async {
+            let mut transaction = self.pool().begin().await?;
+            let existing_owner: Option<Uuid> = sqlx::query_scalar(
+                "select owner_session_id from sessions where id = $1 for no key update",
             )
             .bind(session_id)
-            .bind(workspace_id)
-            .bind(Utc::now())
-            .execute(&mut *transaction)
+            .fetch_one(&mut *transaction)
             .await?;
-        }
-        transaction.commit().await?;
-        Ok(())
+            if let Some(existing_owner) = existing_owner
+                && existing_owner != owner_session_id
+            {
+                // A fork (a revert continues on one) takes over its ancestors'
+                // team; any other owner is still refused.
+                let inherited: bool = sqlx::query_scalar(
+                    "with recursive lineage(id, parent) as ( \
+                         select id, parent_session_id from sessions where id = $1 \
+                         union all \
+                         select s.id, s.parent_session_id from sessions s \
+                         join lineage l on s.id = l.parent \
+                     ) select exists(select 1 from lineage where id = $2 and id <> $1)",
+                )
+                .bind(owner_session_id)
+                .bind(existing_owner)
+                .fetch_one(&mut *transaction)
+                .await?;
+                ensure!(
+                    inherited,
+                    "child session {session_id} already belongs to {existing_owner}"
+                );
+                sqlx::query("update sessions set owner_session_id = $1 where id = $2")
+                    .bind(owner_session_id)
+                    .bind(session_id)
+                    .execute(&mut *transaction)
+                    .await?;
+            } else if existing_owner.is_none() {
+                sqlx::query("update sessions set owner_session_id = $1 where id = $2")
+                    .bind(owner_session_id)
+                    .bind(session_id)
+                    .execute(&mut *transaction)
+                    .await?;
+            }
+            if existing_owner.is_none() {
+                Self::inherit_harness_routes(&mut transaction, owner_session_id, session_id)
+                    .await?;
+            }
+            let owner_workspace: Option<Uuid> = sqlx::query_scalar(
+                "select workspace_id from session_workspace_bindings where session_id = $1",
+            )
+            .bind(owner_session_id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+            if let Some(workspace_id) = owner_workspace {
+                // A child is created with a binding to its OWN workspace, so
+                // `do nothing` here would always lose: the row it conflicts with is
+                // the default this is meant to replace, and the child would sit in
+                // a workspace of one while believing it had joined the team.
+                //
+                // The update is therefore conditional on the binding still BEING
+                // that default -- workspace and participant both the session's own
+                // id. A child that deliberately attached somewhere else keeps its
+                // attachment, which is the same rule the owner check above applies
+                // to ownership: inherit what was never chosen, never re-home what
+                // was.
+                sqlx::query(
+                    "insert into session_workspace_bindings \
+                     (session_id, workspace_id, participant_id, attached_at) \
+                     values ($1, $2, $1, $3) \
+                     on conflict (session_id) do update set \
+                       workspace_id = excluded.workspace_id, \
+                       participant_id = excluded.participant_id, \
+                       attached_at = excluded.attached_at \
+                     where session_workspace_bindings.workspace_id \
+                             = session_workspace_bindings.session_id \
+                       and session_workspace_bindings.participant_id \
+                             = session_workspace_bindings.session_id",
+                )
+                .bind(session_id)
+                .bind(workspace_id)
+                .bind(Utc::now())
+                .execute(&mut *transaction)
+                .await?;
+            }
+            transaction.commit().await?;
+            Ok(())
+        })
+        .await
     }
 
     pub async fn host_workspace_cursor_map(

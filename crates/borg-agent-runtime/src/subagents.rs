@@ -14149,10 +14149,13 @@ fn resume_after_store_loss(
 fn is_store_connection_loss(error: &anyhow::Error) -> bool {
     // Matched by text too: the error can cross a task boundary as a message.
     crate::session_store::postgres::transient_connection_error(error)
+        || crate::session_store::postgres::retryable_transaction_error(error)
         || error.chain().any(|cause| {
             let text = cause.to_string();
             text.starts_with("pool timed out while waiting for an open connection")
                 || text.starts_with("error communicating with database")
+                || text.contains("terminating connection due to idle-in-transaction timeout")
+                || text.contains("canceling statement due to lock timeout")
         })
 }
 
