@@ -3632,7 +3632,7 @@ async fn run_agent_session_store_kernel_inner(
     dispatcher.configure_attachment_root(session_root.join(format!("{session_id}.attachments")));
     let agent_tool_server =
         crate::AgentToolServer::start(session_root, session_id, dispatcher.clone()).await?;
-    let agent_mcp_server = agent_tool_server.external_mcp_server()?;
+    let mut agent_mcp_server = agent_tool_server.external_mcp_server()?;
     let mut command_environment = agent_mcp_server.env.clone();
     command_environment.insert(
         "BORG_AGENT_CLI".to_string(),
@@ -4790,6 +4790,8 @@ async fn run_agent_session_store_kernel_inner(
                                     speed_support_confirmed = false;
                                 }
                                 if provider_switched {
+                                    dispatcher.set_provider(launch.provider);
+                                    agent_mcp_server = agent_tool_server.external_mcp_server()?;
                                     executor
                                         .release_provider_context(session_id, previous_provider)
                                         .await?;
@@ -8664,6 +8666,8 @@ async fn run_agent_session_store_kernel_inner(
             resumed_native_context_tokens = None;
         }
         if std::mem::take(&mut provider_switch_pending) {
+            dispatcher.set_provider(launch.provider);
+            agent_mcp_server = agent_tool_server.external_mcp_server()?;
             executor
                 .release_provider_context(session_id, active_provider)
                 .await?;

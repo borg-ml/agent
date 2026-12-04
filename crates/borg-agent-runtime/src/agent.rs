@@ -1504,6 +1504,22 @@ async fn run_borg_provider_turn(
         ),
     };
     let permission = local_permission(turn.permission_mode);
+    if tools_enabled && turn.provider == CodingProvider::Gemini {
+        request.system_prompt.push_str(concat!(
+            "\n\nAll Borg capabilities on this session run in code mode through `runtime_exec` on the `borg_agent` MCP server (a persistent Python runtime by default, or Bun JavaScript/TypeScript via `runtime`). ",
+            "The `borg` object is already preloaded in scope (do not `import borg`, and failures raise `borg.BorgError`). Variables, imports, and helper functions survive across calls. ",
+            "Batch related work into one terse Python `runtime_exec` call using normal loops, `borg.batch([...])`, or `borg.aio` (`await asyncio.gather(...)`). ",
+            "Core SDK: `borg.read(path, ...)`, `borg.edit(path, old_text, new_text, replace_all=False)`, `borg.write(path, content, overwrite=True)`, `borg.search(pattern, path=..., literal=False)`, `borg.list(path='.')`/`borg.ls(...)`, `borg.exec(cmd, ...)`/`borg.sh(cmd, ...)`, `borg.image(*paths)` (inspect PNG/JPEG pixels yourself), `borg.show_image(paths=[...])` (show an image to the human), `borg.tools(query=None)` (discover full signatures), `borg.mcp(name, args)`/`borg.mcp_tools()`, `borg.checkpoint(key, state)`/`borg.restore(key)`, `borg.rlm`, `borg.harness`, and `cua.*` for desktop automation. ",
+            "Every Borg capability named in the instructions or catalog below is called as `borg.<name>(**kwargs)` (for example `borg.get_goal()`, `borg.update_goal(status='complete')`, `borg.get_plan()`, `borg.update_plan(...)`, `borg.watch(...)`, `borg.spawn_agent(...)`, `borg.wait_agent()`, `borg.lsp_diagnostics(path=...)`). ",
+            "When `await_watchers` is exposed directly on `borg_agent`, call it directly rather than inside `runtime_exec` to park the turn cleanly until a watcher reports.\n\n",
+        ));
+        request
+            .system_prompt
+            .push_str(&crate::capability_catalog::prompt_listing(
+                &turn.agent_tools.mcp_specs(true),
+                crate::native_harness::CAPABILITY_LISTING_BUDGET_CHARS,
+            ));
+    }
     if let Some(model) = request.model.as_deref() {
         let identity = crate::prompt_context::model_identity(turn.provider, model);
         append_volatile_system_prompt(&mut request, &identity);

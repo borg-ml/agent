@@ -488,7 +488,7 @@ pub struct AgentToolDispatcher {
     subagents_enabled: bool,
     shared_work: Option<SharedWorkToolContext>,
     lsp: crate::LspService,
-    provider: CodingProvider,
+    provider: Arc<RwLock<CodingProvider>>,
     actor_session_id: Uuid,
     team_policy: Option<crate::TeamPolicy>,
     self_service: crate::self_service::SelfServiceContext,
@@ -605,7 +605,7 @@ pub struct AgentToolServer {
     tcp_addr: std::net::SocketAddr,
     #[cfg(not(unix))]
     token: String,
-    provider: CodingProvider,
+    provider: Arc<RwLock<CodingProvider>>,
     subagents_enabled: bool,
     consultation_enabled: bool,
     desktop_enabled: bool,
@@ -695,7 +695,7 @@ impl AgentToolServer {
         let cancel = CancellationToken::new();
         let server_cancel = cancel.clone();
         let cleanup_path = socket_path.clone();
-        let provider = dispatcher.provider;
+        let provider = Arc::clone(&dispatcher.provider);
         let subagents_enabled = dispatcher.subagents_enabled;
         let consultation_enabled = true;
         let desktop_enabled = true;
@@ -755,7 +755,7 @@ impl AgentToolServer {
         let cancel = CancellationToken::new();
         let server_cancel = cancel.clone();
         let server_token = token.clone();
-        let provider = dispatcher.provider;
+        let provider = Arc::clone(&dispatcher.provider);
         let subagents_enabled = dispatcher.subagents_enabled;
         let consultation_enabled = true;
         let desktop_enabled = true;
@@ -803,6 +803,10 @@ impl AgentToolServer {
     }
 
     pub fn external_mcp_server(&self) -> Result<borg_provider::mcp::ExternalMcpServer> {
+        let provider = *self
+            .provider
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut env = BTreeMap::new();
         // This value is read back by `borg __agent-mcp`, which parses it with
         // the `CodingProvider` serde impl (snake_case). `catalog_backend()` is a
@@ -813,7 +817,7 @@ impl AgentToolServer {
         // Serialize through serde so the two sides cannot drift again.
         env.insert(
             "BORG_AGENT_TOOL_PROVIDER".to_string(),
-            serde_json::to_value(self.provider)
+            serde_json::to_value(provider)
                 .ok()
                 .and_then(|value| value.as_str().map(str::to_string))
                 .context("provider does not serialize to a string")?,
@@ -828,13 +832,15 @@ impl AgentToolServer {
             env.insert("BORG_AGENT_TOOL_TCP".to_string(), self.tcp_addr.to_string());
             env.insert("BORG_AGENT_TOOL_TOKEN".to_string(), self.token.clone());
         }
-        Ok(borg_provider::mcp::ExternalMcpServer {
-            name: "borg_agent".to_string(),
-            command: borg_executable()?.to_string_lossy().into_owned(),
-            args: vec!["__agent-mcp".to_string()],
-            env,
-            allowed_tools: agent_tool_specs_for_surface(
-                self.provider,
+        let allowed_tools = if provider == CodingProvider::Gemini {
+            let mut tools = vec!["mcp__borg_agent__runtime_exec".to_string()];
+            if self.watcher_yield_enabled {
+                tools.push("mcp__borg_agent__await_watchers".to_string());
+            }
+            tools
+        } else {
+            agent_tool_specs_for_surface(
+                provider,
                 ToolSurface {
                     subagents: self.subagents_enabled,
                     shared_work: self.shared_work_enabled,
@@ -853,7 +859,14 @@ impl AgentToolServer {
                     .map(|name| format!("mcp__borg_agent__{name}"))
             })
             .chain(self.extension_tool_names.iter().cloned())
-            .collect(),
+            .collect()
+        };
+        Ok(borg_provider::mcp::ExternalMcpServer {
+            name: "borg_agent".to_string(),
+            command: borg_executable()?.to_string_lossy().into_owned(),
+            args: vec!["__agent-mcp".to_string()],
+            env,
+            allowed_tools,
         })
     }
 }
@@ -1198,7 +1211,7 @@ impl AgentToolDispatcher {
             subagents_enabled,
             shared_work,
             lsp,
-            provider,
+            provider: Arc::new(RwLock::new(provider)),
             actor_session_id,
             team_policy,
             self_service: crate::self_service::SelfServiceContext::new(cwd),
@@ -1951,14 +1964,49 @@ impl AgentToolDispatcher {
         self.mcp_specs_for_role(workspace_tools, self.is_director())
     }
 
+    pub(crate) fn provider(&self) -> CodingProvider {
+        *self
+            .provider
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn set_provider(&self, provider: CodingProvider) {
+        *self
+            .provider
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = provider;
+        if let Ok(Value::String(serialized)) = serde_json::to_value(provider) {
+            let mut env = self
+                .command_environment
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if env.contains_key("BORG_AGENT_TOOL_PROVIDER") {
+                env.insert("BORG_AGENT_TOOL_PROVIDER".to_string(), serialized);
+            }
+        }
+    }
+
     pub(crate) fn subscription_mcp_specs(&self, workspace_tools: bool) -> Vec<Value> {
-        if self.provider == CodingProvider::Gemini {
-            // ACP receives a session-scoped capability. Preserve director/child
-            // policy instead of exposing the broader subscription replay surface.
-            let mut specs = self.mcp_specs_for_role(workspace_tools, self.is_director());
-            let mut code = vec![runtime_exec_spec()];
-            add_action_metadata(&mut code);
-            specs.extend(code);
+        if self.provider() == CodingProvider::Gemini {
+            // Antigravity ACP packs MCP tools smallest-first into a shared
+            // customization token budget and drops everything that overflows.
+            // Advertising the full ~95-tool catalog (~153 KB) causes
+            // Antigravity to drop `runtime_exec` and every core goal/plan/
+            // shell/watch/agent tool. Mirror Borg's native code mode: expose
+            // `runtime_exec` (where every Borg capability lives on `borg`),
+            // plus `await_watchers` when watcher yield is enabled so a turn
+            // can park cleanly instead of blocking inside code mode.
+            let mut specs = vec![runtime_exec_spec()];
+            add_action_metadata(&mut specs);
+            if self.watcher_yield_enabled
+                && let Some(await_watchers) = self
+                    .mcp_specs_for_role(false, self.is_director())
+                    .into_iter()
+                    .find(|spec| spec["name"] == "await_watchers")
+            {
+                specs.push(await_watchers);
+            }
             return specs;
         }
         self.mcp_specs_for_role(workspace_tools, true)
@@ -2133,7 +2181,7 @@ impl AgentToolDispatcher {
 
     fn specs_for_role(&self, director: bool) -> Vec<Value> {
         let mut specs = agent_tool_specs_with_capabilities_and_consultation(
-            self.provider,
+            self.provider(),
             self.subagents_enabled,
             self.shared_work.is_some(),
             self.team_policy.as_ref(),
@@ -3586,7 +3634,7 @@ impl AgentToolDispatcher {
                 self.subagents
                     .as_ref()
                     .context("persistent peer consultation is disabled for this session")?
-                    .consult_peer(self.provider, args.profile.as_deref(), &args.prompt)
+                    .consult_peer(self.provider(), args.profile.as_deref(), &args.prompt)
                     .await
             }
             "rotate_peer" => {
@@ -3603,7 +3651,7 @@ impl AgentToolDispatcher {
                     .as_ref()
                     .context("persistent peer rotation is disabled for this session")?
                     .rotate_peer(
-                        self.provider,
+                        self.provider(),
                         args.profile.as_deref(),
                         args.handoff.as_deref(),
                     )

@@ -178,7 +178,7 @@ async fn run(
         if !system_prompt.is_empty() {
             system_prompt.push_str("\n\n");
         }
-        system_prompt.push_str("Use the session-scoped Borg MCP tools for workspace reads, edits, and commands. Prefer Borg's Python/Bun code-mode tool to batch related operations. Do not use Antigravity's own mutation tools in place of Borg approvals.");
+        system_prompt.push_str("Use Borg's `runtime_exec` MCP tool (Python/Bun code mode on `borg_agent`, where every Borg capability lives on `borg`) for workspace reads, edits, commands, goals, plans, watchers, subagents, images, and external MCP tools. Do not use Antigravity's own mutation tools in place of Borg approvals.");
     }
     let session = acp
         .request(

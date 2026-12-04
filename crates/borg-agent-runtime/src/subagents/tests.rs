@@ -8802,6 +8802,71 @@ async fn watcher_yield_is_hidden_and_rejected_until_opted_in() {
     );
 }
 
+#[tokio::test]
+async fn antigravity_mcp_surface_uses_code_mode_and_follows_provider_switch() {
+    let directory = tempdir().unwrap();
+    let dispatcher = AgentToolDispatcher::new(
+        SessionGoalTools::disconnected(),
+        SessionTodoTools::disconnected(),
+        None,
+        crate::LspService::new(directory.path()),
+        CodingProvider::Claude,
+        Uuid::new_v4(),
+        true,
+        None,
+        None,
+        directory.path().to_path_buf(),
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+        crate::native_process::ProcessManager::default(),
+        PermissionMode::FullAccess,
+    )
+    .with_watcher_yield(true);
+    let server = AgentToolServer::start(directory.path(), Uuid::new_v4(), dispatcher.clone())
+        .await
+        .unwrap();
+    let initial = server.external_mcp_server().unwrap();
+    assert_eq!(
+        initial.env.get("BORG_AGENT_TOOL_PROVIDER").map(String::as_str),
+        Some("claude")
+    );
+    dispatcher.configure_command_environment(initial.env.clone());
+
+    dispatcher.set_provider(CodingProvider::Gemini);
+    let switched = server.external_mcp_server().unwrap();
+    assert_eq!(
+        switched
+            .env
+            .get("BORG_AGENT_TOOL_PROVIDER")
+            .map(String::as_str),
+        Some("gemini")
+    );
+    assert_eq!(
+        dispatcher
+            .environment_for_command()
+            .get("BORG_AGENT_TOOL_PROVIDER")
+            .map(String::as_str),
+        Some("gemini")
+    );
+    let mut names: Vec<_> = dispatcher
+        .subscription_mcp_specs(true)
+        .into_iter()
+        .filter_map(|spec| spec["name"].as_str().map(str::to_string))
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["await_watchers", "runtime_exec"]);
+    assert_eq!(
+        switched.allowed_tools,
+        vec![
+            "mcp__borg_agent__runtime_exec".to_string(),
+            "mcp__borg_agent__await_watchers".to_string(),
+        ]
+    );
+}
+
 /// One-pixel PNG, small but a genuine PNG signature.
 fn sample_png() -> Vec<u8> {
     let mut bytes = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];

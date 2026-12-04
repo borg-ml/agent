@@ -6426,7 +6426,7 @@ pub(crate) fn native_user_message_content(prompt: &str, attachments: &[PathBuf])
 
 /// How much of the system prompt the capability signatures may take; the
 /// listing says when it is partial and how to find the rest.
-const CAPABILITY_LISTING_BUDGET_CHARS: usize = 12_000;
+pub(crate) const CAPABILITY_LISTING_BUDGET_CHARS: usize = 12_000;
 
 pub(crate) fn builtin_tool_specs() -> Vec<Value> {
     let mut specs = crate::subagents::file_mutation_tool_specs();

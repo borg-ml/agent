@@ -5,6 +5,18 @@ Git comparison.
 
 ## Unreleased (since 0.24.1)
 
+- Antigravity ACP now exposes Borg's compact code-mode MCP surface
+  (`runtime_exec`, plus `await_watchers` when watcher yield is enabled) with
+  the Borg capability catalog in the prompt, instead of advertising ~95
+  individual tool schemas that overflowed Antigravity's customization budget
+  and caused it to drop `runtime_exec` and core goal/plan/shell/watch tools.
+  Switching a live session between providers also refreshes
+  `BORG_AGENT_TOOL_PROVIDER` and the tool dispatcher's provider live.
+
+- Antigravity has a tighter prompt budget and compacts retained context to
+  avoid ACP request truncation. When ACP supports images, Borg sends PNG,
+  JPEG, GIF, and WebP attachments directly rather than passing local paths.
+
 - Antigravity follow-ups now honor `/steer` and the active-message setting
   instead of silently queueing before reaching the ACP steer handler.
 
