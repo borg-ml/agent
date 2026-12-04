@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.24.1)
+## Unreleased (since 0.24.2)
+
+## 0.24.2 (2026-12-04)
 
 - Antigravity ACP now exposes Borg's compact code-mode MCP surface
   (`runtime_exec`, plus `await_watchers` when watcher yield is enabled) with
