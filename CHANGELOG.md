@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.24.2)
+## Unreleased (since 0.24.3)
+
+## 0.24.3 (2026-12-04)
 
 - This release includes the changes from the unpublished 0.24.1 and 0.24.2
   tags. Highlights include the official Antigravity ACP integration, direct
