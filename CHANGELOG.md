@@ -5,6 +5,16 @@ Git comparison.
 
 ## Unreleased (since 0.24.2)
 
+- This release includes the changes from the unpublished 0.24.1 and 0.24.2
+  tags. Highlights include the official Antigravity ACP integration, direct
+  image attachments, compact Borg tools, and live `/steer` support, plus
+  improvements to code mode, screenshot uploads, dictation, and Borg Remote.
+  See the [full changes since 0.24.0][changes-since-0240].
+- Release checks now reject unformatted Rust before tagging instead of
+  rewriting files locally and leaving the tagged source unformatted.
+
+[changes-since-0240]: https://github.com/borg-ml/agent/compare/v0.24.0...v0.24.3
+
 ## 0.24.2 (2026-12-04)
 
 - Antigravity ACP now exposes Borg's compact code-mode MCP surface

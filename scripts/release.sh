@@ -305,7 +305,7 @@ run_release_checks() (
   # TMPDIR, whose platform limit is shorter than a repository-relative path.
   test_tmp="$(mktemp -d "${TMPDIR:-/tmp}/b.XXXXXX")"
   trap 'rm -rf -- "$test_tmp"' EXIT
-  cargo fmt --all
+  cargo fmt --all -- --check
   # The same advisory gate CI applies, before the tag rather than after it.
   run_build cargo deny check advisories bans licenses sources
   TMPDIR="$test_tmp" run_build cargo test --workspace --exclude borg-gui --locked -- --test-threads=1

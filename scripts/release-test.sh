@@ -301,7 +301,10 @@ chmod +x "$fake_bin/df"
     fi
 FAKE_CARGO
   echo '    ;;'
-  echo '  fmt|clippy|deny)'
+  echo '  fmt)'
+  echo '    [[ "${FAKE_CARGO_FAIL:-}" != fmt ]] || exit 42'
+  echo '    ;;'
+  echo '  clippy|deny)'
   echo '    ;;'
   echo '  test)'
   echo '    if [[ "${FAKE_CARGO_FAIL:-}" == signal ]]; then'
@@ -420,8 +423,8 @@ assert_equal "$(git -C "$success_fixture" rev-parse HEAD)" \
   "remote release tag"
 grep -Fxq 'check --workspace --exclude borg-gui --all-targets' "$test_root/success-fake-cargo.log" ||
   fail "release did not run the workspace check"
-grep -Fxq 'fmt --all' "$test_root/success-fake-cargo.log" ||
-  fail "release did not apply formatting fixes"
+grep -Fxq 'fmt --all -- --check' "$test_root/success-fake-cargo.log" ||
+  fail "release did not check formatting without modifying files"
 grep -Fxq 'test --workspace --exclude borg-gui --locked -- --test-threads=1' "$test_root/success-fake-cargo.log" ||
   fail "release did not run workspace tests"
 run_release "$success_fixture" --verify-tag v1.2.4
@@ -510,7 +513,7 @@ rollback_changelog="$(sha256sum "$rollback_fixture/CHANGELOG.md")"
 rollback_head="$(git -C "$rollback_fixture" rev-parse HEAD)"
 rollback_log="$test_root/rollback-fake-cargo.log"
 : >"$rollback_log"
-for failure in test signal; do
+for failure in fmt test signal; do
   if (
     cd "$rollback_fixture"
     PATH="$fake_bin:$PATH" FAKE_CARGO_LOG="$rollback_log" FAKE_CARGO_FAIL="$failure" \
