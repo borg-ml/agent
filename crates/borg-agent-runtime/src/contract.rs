@@ -2688,10 +2688,144 @@ pub struct SpeedSupport {
     pub ultrafast: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[serde(tag = "type", rename_all = "snake_case")]
-#[ts(export)]
-pub enum SessionEventKind {
+macro_rules! define_session_event_kind {
+    (
+        $(
+            $(#[doc = $vdoc:expr])*
+            $variant:ident $({
+                $(
+                    $(#[doc = $fdoc:expr])*
+                    $(#[serde($($fserde:tt)*)])*
+                    $(#[ts($($fts:tt)*)])*
+                    $field:ident : $fty:ty
+                ),* $(,)?
+            })?
+        ),* $(,)?
+    ) => {
+        #[derive(Debug, Clone, TS)]
+        #[ts(export, tag = "type", rename_all = "snake_case")]
+        pub enum SessionEventKind {
+            $(
+                $(#[doc = $vdoc])*
+                $variant $({
+                    $(
+                        $(#[doc = $fdoc])*
+                        $(#[ts($($fts)*)])*
+                        $field: $fty,
+                    )*
+                })?,
+            )*
+            /// Event written by a newer or older Borg version whose `"type"`
+            /// tag is not recognized by this binary. Preserved losslessly so
+            /// journal replay and storage maintenance never fail or drop rows.
+            #[ts(skip)]
+            Unknown {
+                event_type: String,
+                payload: Value,
+            },
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum KnownSessionEventType {
+            $($variant,)*
+        }
+
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum KnownSessionEventKind {
+            $(
+                $variant $({
+                    $(
+                        $(#[serde($($fserde)*)])*
+                        $field: $fty,
+                    )*
+                })?,
+            )*
+        }
+
+        #[derive(Serialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum KnownSessionEventKindRef<'a> {
+            $(
+                $variant $({
+                    $(
+                        $(#[serde($($fserde)*)])*
+                        $field: &'a $fty,
+                    )*
+                })?,
+            )*
+        }
+
+        impl From<KnownSessionEventKind> for SessionEventKind {
+            fn from(value: KnownSessionEventKind) -> Self {
+                match value {
+                    $(
+                        KnownSessionEventKind::$variant $({ $($field),* })? => {
+                            Self::$variant $({ $($field),* })?
+                        }
+                    ),*
+                }
+            }
+        }
+
+        impl Serialize for SessionEventKind {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                match self {
+                    $(
+                        Self::$variant $({ $($field),* })? => {
+                            KnownSessionEventKindRef::$variant $({ $($field),* })?
+                                .serialize(serializer)
+                        }
+                    ),*
+                    Self::Unknown { event_type, payload } => {
+                        if let Some(obj) = payload.as_object()
+                            && obj.get("type").and_then(Value::as_str) == Some(event_type.as_str())
+                        {
+                            payload.serialize(serializer)
+                        } else {
+                            let mut obj = payload.as_object().cloned().unwrap_or_default();
+                            obj.insert("type".to_string(), Value::String(event_type.clone()));
+                            Value::Object(obj).serialize(serializer)
+                        }
+                    }
+                }
+            }
+        }
+
+        impl<'de> Deserialize<'de> for SessionEventKind {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let value = Value::deserialize(deserializer)?;
+                let event_type = value
+                    .as_object()
+                    .and_then(|map| map.get("type"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        serde::de::Error::custom(
+                            "session event kind must be an object with a string `type` field",
+                        )
+                    })?
+                    .to_owned();
+                if serde_json::from_value::<KnownSessionEventType>(Value::String(
+                    event_type.clone(),
+                ))
+                .is_ok()
+                {
+                    serde_json::from_value::<KnownSessionEventKind>(value)
+                        .map(Self::from)
+                        .map_err(serde::de::Error::custom)
+                } else {
+                    Ok(Self::Unknown {
+                        event_type,
+                        payload: value,
+                    })
+                }
+            }
+        }
+    };
+}
+
+define_session_event_kind! {
     SessionStarted,
     /// A durable name for this session, independent of its changing preview.
     SessionTitled {
@@ -3184,6 +3318,94 @@ impl SessionEvent {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn unknown_session_event_kinds_round_trip_losslessly_while_corrupt_rows_fail() {
+        let session_id = Uuid::new_v4();
+        let future_event_json = json!({
+            "id": Uuid::new_v4(),
+            "session_id": session_id,
+            "sequence": 7,
+            "created_at": Utc::now(),
+            "kind": {
+                "type": "future_runtime_metric",
+                "tool_call_id": "call-1",
+                "latency_ms": 42
+            }
+        });
+        let decoded: SessionEvent = serde_json::from_value(future_event_json.clone()).unwrap();
+        match &decoded.kind {
+            SessionEventKind::Unknown {
+                event_type,
+                payload,
+            } => {
+                assert_eq!(event_type, "future_runtime_metric");
+                assert_eq!(payload["latency_ms"], 42);
+            }
+            other => panic!("expected Unknown variant, got {other:?}"),
+        }
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), future_event_json);
+
+        // Nested child event inside SubagentActivity also decodes and round-trips losslessly.
+        let child_id = Uuid::new_v4();
+        let now = Utc::now();
+        let nested_json = json!({
+            "id": Uuid::new_v4(),
+            "session_id": session_id,
+            "sequence": 8,
+            "created_at": now,
+            "kind": {
+                "type": "subagent_activity",
+                "activity": "updated",
+                "agent": {
+                    "session_id": child_id,
+                    "parent_session_id": session_id,
+                    "task_name": "worker",
+                    "status": "running",
+                    "provider": "codex",
+                    "cwd": ".",
+                    "created_at": now,
+                    "updated_at": now
+                },
+                "event": {
+                    "id": Uuid::new_v4(),
+                    "session_id": child_id,
+                    "sequence": 2,
+                    "created_at": now,
+                    "kind": {
+                        "type": "future_child_event",
+                        "detail": "ok"
+                    }
+                }
+            }
+        });
+        let nested: SessionEvent = serde_json::from_value(nested_json.clone()).unwrap();
+        match &nested.kind {
+            SessionEventKind::SubagentActivity {
+                event: Some(child), ..
+            } => match &child.kind {
+                SessionEventKind::Unknown { event_type, .. } => {
+                    assert_eq!(event_type, "future_child_event");
+                }
+                other => panic!("expected nested Unknown, got {other:?}"),
+            },
+            other => panic!("expected SubagentActivity, got {other:?}"),
+        }
+        let reencoded = serde_json::to_value(&nested).unwrap();
+        assert_eq!(
+            reencoded["kind"]["event"]["kind"]["type"],
+            "future_child_event"
+        );
+        assert_eq!(reencoded["kind"]["event"]["kind"]["detail"], "ok");
+
+        // Corruption guards: missing type, non-string type, and known type with missing fields must fail.
+        assert!(serde_json::from_value::<SessionEventKind>(json!({})).is_err());
+        assert!(serde_json::from_value::<SessionEventKind>(json!({"not": "an event"})).is_err());
+        assert!(serde_json::from_value::<SessionEventKind>(json!({"type": 123})).is_err());
+        assert!(
+            serde_json::from_value::<SessionEventKind>(json!({"type": "turn_completed"})).is_err()
+        );
+    }
 
     #[test]
     fn journaled_capabilities_replay_after_a_capability_is_retired() {

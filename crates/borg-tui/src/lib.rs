@@ -15986,7 +15986,8 @@ fn session_event_changes_transcript(kind: &SessionEventKind) -> bool {
         | SessionEventKind::RuntimeWorkflowCallRequested { .. }
         | SessionEventKind::RuntimeWorkflowCallCompleted { .. }
         | SessionEventKind::RuntimeWorkflowCompleted { .. }
-        | SessionEventKind::TurnStarted { .. } => false,
+        | SessionEventKind::TurnStarted { .. }
+        | SessionEventKind::Unknown { .. } => false,
         SessionEventKind::RuntimeProcessCompleted { .. } => true,
         SessionEventKind::StatusChanged {
             status:

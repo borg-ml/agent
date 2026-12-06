@@ -393,6 +393,9 @@ impl SessionEventKind {
                 }
                 EventPersistence::Durable => EventPersistence::Durable,
             },
+            // Unknown future/retired variants stay durable so storage maintenance
+            // never drops rows written by another Borg version.
+            Self::Unknown { .. } => EventPersistence::Durable,
             _ => EventPersistence::Durable,
         }
     }
@@ -457,6 +460,7 @@ impl SessionEventKind {
                 | Self::RuntimeWorkflowCallRequested { .. }
                 | Self::RuntimeWorkflowCallCompleted { .. }
                 | Self::RuntimeWorkflowCompleted { .. }
+                | Self::Unknown { .. }
                 // A fork cuts immediately before the admission of the prompt it
                 // rewinds to, which would otherwise leave that prompt's earlier
                 // queue entry inside the inherited history: the fork would then
@@ -583,7 +587,8 @@ impl SessionEventKind {
             | Self::UsageUpdated { .. }
             | Self::SessionTitled { .. }
             | Self::PlanProjected { .. }
-            | Self::AgentPlanProjected { .. } => false,
+            | Self::AgentPlanProjected { .. }
+            | Self::Unknown { .. } => false,
             // Entering an active state is the user starting work; a terminal
             // mark is the host tidying up, and any real work that preceded it
             // already moved the clock moments earlier.
