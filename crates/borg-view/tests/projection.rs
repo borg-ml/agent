@@ -583,6 +583,123 @@ fn running_child_blocked_in_wait_agent_shows_waiting() {
 }
 
 #[test]
+fn equal_revision_burst_clears_child_wait_without_admitting_stale_approvals() {
+    use borg_agent_runtime::{
+        CodingProvider, SubagentActivityKind, SubagentLifecycle, SubagentSnapshot,
+        SubagentSourceCursor, SubagentStatus, SubagentUsage,
+    };
+    use borg_view::wire::Lifecycle;
+
+    let parent = Uuid::new_v4();
+    let child = Uuid::new_v4();
+    let now = chrono::Utc::now();
+    let mut agent = SubagentSnapshot {
+        session_id: child,
+        parent_session_id: parent,
+        task_name: "worker".into(),
+        status: SubagentStatus::Running,
+        lifecycle: Some(SubagentLifecycle::Running),
+        source: None,
+        provider: CodingProvider::Codex,
+        model: None,
+        effort: None,
+        fast: false,
+        ultrafast: false,
+        desktop: false,
+        cwd: ".".into(),
+        created_at: now,
+        updated_at: now,
+        detail: None,
+        final_text: None,
+        usage: SubagentUsage::default(),
+        interrupted_by: None,
+    };
+    let mut view = ViewReducer::new(parent, "parent".into());
+    let mut apply_burst =
+        |parent_seq: u64, child_seq: u64, cursor: SubagentSourceCursor, kind: SessionEventKind| {
+            agent.source = Some(cursor);
+            view.apply(SessionEvent::new(
+                parent,
+                parent_seq,
+                SessionEventKind::SubagentActivity {
+                    activity: SubagentActivityKind::Updated,
+                    agent: agent.clone(),
+                    event: Some(Box::new(SessionEvent::new(child, child_seq, kind))),
+                },
+            ));
+            let snap = view.snapshot();
+            (snap.meta.children[0].status, snap.meta.approvals.len())
+        };
+
+    let (status, _) = apply_burst(
+        1,
+        1,
+        SubagentSourceCursor {
+            child_sequence: 1,
+            revision: 1,
+        },
+        SessionEventKind::ToolStarted {
+            tool_call_id: "wait-burst".into(),
+            name: "wait_agent".into(),
+            input: serde_json::json!({}),
+            input_ref: None,
+            parent_tool_call_id: None,
+        },
+    );
+    assert!(matches!(status, Lifecycle::Waiting));
+
+    // Burst: sibling RuntimeToolOutput arrives first stamped with the latest
+    // coordinator cursor (child_sequence=3, revision=3), followed by ToolCompleted
+    // carrying the exact same cursor.
+    let burst_cursor = SubagentSourceCursor {
+        child_sequence: 3,
+        revision: 3,
+    };
+    let _ = apply_burst(
+        2,
+        2,
+        burst_cursor,
+        SessionEventKind::RuntimeToolOutput {
+            tool_call_id: "wait-burst".into(),
+            output: "child finished".into(),
+            is_error: None,
+        },
+    );
+    let (status, _) = apply_burst(
+        3,
+        3,
+        burst_cursor,
+        SessionEventKind::ToolCompleted {
+            tool_call_id: "wait-burst".into(),
+            output: "{}".into(),
+            output_ref: None,
+            is_error: false,
+            input: None,
+            input_ref: None,
+            parent_tool_call_id: None,
+        },
+    );
+    assert!(matches!(status, Lifecycle::Running));
+
+    // Strictly regressive snapshot must still be rejected so stale approvals cannot resurface.
+    let (_, approvals) = apply_burst(
+        4,
+        1,
+        SubagentSourceCursor {
+            child_sequence: 1,
+            revision: 1,
+        },
+        SessionEventKind::ApprovalRequested {
+            approval_id: "stale-approval".into(),
+            title: "Approve exec".into(),
+            detail: "stale".into(),
+            command: Some("echo hi".into()),
+        },
+    );
+    assert_eq!(approvals, 0);
+}
+
+#[test]
 fn child_metadata_and_coordinator_state_share_a_child_journal_watermark() {
     use borg_agent_runtime::{
         CodingProvider, SessionStatus, SubagentActivityKind, SubagentLifecycle, SubagentSnapshot,

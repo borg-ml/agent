@@ -479,6 +479,18 @@ impl Default for TranscriptCore {
     }
 }
 
+fn subagent_snapshot_regresses(incoming: &SubagentSnapshot, current: &SubagentSnapshot) -> bool {
+    if incoming.session_id != current.session_id {
+        return true;
+    }
+    match (incoming.source, current.source) {
+        (Some(incoming), Some(current)) => {
+            incoming.revision < current.revision || incoming.child_sequence < current.child_sequence
+        }
+        _ => incoming.updated_at < current.updated_at,
+    }
+}
+
 fn is_blocking_wait(name: &str, input: &serde_json::Value) -> bool {
     let name = match name {
         "capability" => input
@@ -841,7 +853,17 @@ impl TranscriptCore {
             if self
                 .subagent_snapshots
                 .get(&agent.session_id)
-                .is_some_and(|current| !snapshot.supersedes(current))
+                .is_some_and(|current| {
+                    if child_event.is_some() {
+                        // Burst-forwarded child events share the coordinator's
+                        // latest snapshot cursor; drop only strictly older
+                        // snapshots so sibling completions (e.g. ToolCompleted
+                        // for wait_agent) still reach child observers.
+                        subagent_snapshot_regresses(&snapshot, current)
+                    } else {
+                        !snapshot.supersedes(current)
+                    }
+                })
             {
                 return None;
             }
@@ -2851,10 +2873,21 @@ impl TranscriptCore {
             } => {
                 let snapshot =
                     subagent_snapshot_for_activity(*activity, agent, child_event.as_deref());
-                self.reconcile_subagent_snapshot(&snapshot, true);
+                let wait_before = self
+                    .child_open_waits
+                    .get(&agent.session_id)
+                    .is_some_and(|waits| !waits.is_empty());
+                let updated = self.upsert_subagent_snapshot_with_status(&snapshot, snapshot.status);
                 if let Some(child) = child_event {
                     self.observe_child_approval(child);
                     self.observe_child_wait(child);
+                }
+                let wait_after = self
+                    .child_open_waits
+                    .get(&agent.session_id)
+                    .is_some_and(|waits| !waits.is_empty());
+                if updated || wait_before != wait_after {
+                    self.refresh_subagent_summary(agent.session_id, true);
                 }
             }
             SessionEventKind::Error { message } => {
@@ -4546,6 +4579,9 @@ impl TranscriptCore {
                     .approvals
                     .retain(|a| a.source_session_id != agent.session_id.to_string());
             }
+        }
+        if snapshot.lifecycle() != SubagentLifecycle::Running {
+            self.child_open_waits.remove(&agent.session_id);
         }
         self.subagent_snapshots.insert(agent.session_id, snapshot);
         true
