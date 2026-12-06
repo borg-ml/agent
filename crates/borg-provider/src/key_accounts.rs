@@ -14,7 +14,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 
 use crate::credentials::{self, ApiKeyCredential};
 
@@ -136,6 +136,13 @@ impl KeyStore {
         match self {
             KeyStore::Lane(lane) => credentials::stored_api_key(lane.credential()),
             KeyStore::Custom(id) => credentials::named_provider_api_key(id),
+        }
+    }
+
+    fn legacy_storage_key(&self) -> String {
+        match self {
+            KeyStore::Lane(lane) => lane.credential().storage_key().to_string(),
+            KeyStore::Custom(id) => format!("provider:{id}"),
         }
     }
 
@@ -341,8 +348,9 @@ pub fn activate(store: impl Into<KeyStore>, name: &str) -> Result<KeyAccount> {
     })
 }
 
-/// Disconnect a named key. Removing the selected login selects another
-/// connected one, or clears the selection so the legacy key applies.
+/// Disconnect a named key (including the last remaining key on a lane).
+/// Removing the selected login selects another connected one, or clears the
+/// selection and legacy key when none remain.
 pub fn remove(store: impl Into<KeyStore>, name: &str) -> Result<()> {
     let store = store.into();
     crate::subscription_accounts::validate_name(name)?;
@@ -351,10 +359,14 @@ pub fn remove(store: impl Into<KeyStore>, name: &str) -> Result<()> {
         .iter()
         .find(|account| account.name == name)
         .with_context(|| format!("no connected {} key named {name}", store.label()))?;
-    if accounts.len() == 1 && !accounts.iter().any(|account| account.name == "default") {
-        bail!("cannot remove the only connected {} key", store.label());
+    let account_key = store.account_key(name);
+    let used_key = store.used_key(name);
+    let legacy_key = store.legacy_storage_key();
+    let mut keys_to_clear: Vec<&str> = vec![&account_key, &used_key];
+    if name == "default" || accounts.len() == 1 {
+        keys_to_clear.push(&legacy_key);
     }
-    credentials::clear_values(&[&store.account_key(name), &store.used_key(name)])?;
+    credentials::clear_values(&keys_to_clear)?;
     if removed.active {
         match accounts.iter().find(|account| account.name != name) {
             Some(next) => {
@@ -495,12 +507,36 @@ mod tests {
             credentials::api_key(ApiKeyCredential::OpenCodeGo).unwrap(),
             "sk-work"
         );
-        // The last named login cannot be dropped in favour of nothing: a lane
-        // always keeps a key a turn can spend.
-        remove(KeyLane::OpenCodeGo, "work").unwrap_err();
+        // Removing the last remaining login disconnects the lane cleanly,
+        // without reviving the old legacy key.
+        remove(KeyLane::OpenCodeGo, "work").unwrap();
+        assert!(list(KeyLane::OpenCodeGo).unwrap().is_empty());
+        assert_eq!(credentials::api_key(ApiKeyCredential::OpenCodeGo), None);
         assert_eq!(
-            credentials::api_key(ApiKeyCredential::OpenCodeGo).unwrap(),
-            "sk-work"
+            credentials::stored_api_key(ApiKeyCredential::OpenCodeGo),
+            None
+        );
+    }
+
+    // A lane with only a single legacy key can also be disconnected completely.
+    #[tokio::test]
+    async fn removing_only_legacy_key_clears_stored_credential() {
+        let (_guard, _home) = scratch_home().await;
+        credentials::store_api_key(ApiKeyCredential::OpenCodeGo, "sk-only").unwrap();
+        assert_eq!(
+            list(KeyLane::OpenCodeGo)
+                .unwrap()
+                .iter()
+                .map(|account| (account.name.as_str(), account.active))
+                .collect::<Vec<_>>(),
+            [("default", true)]
+        );
+        remove(KeyLane::OpenCodeGo, "default").unwrap();
+        assert!(list(KeyLane::OpenCodeGo).unwrap().is_empty());
+        assert_eq!(credentials::api_key(ApiKeyCredential::OpenCodeGo), None);
+        assert_eq!(
+            credentials::stored_api_key(ApiKeyCredential::OpenCodeGo),
+            None
         );
     }
 }

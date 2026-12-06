@@ -7272,7 +7272,7 @@ impl BorgTerminal {
                 effect
             }
             Event::Paste(text) => {
-                screen.paste(&text);
+                screen.paste(&text, &rows);
                 SettingsEffect::None
             }
             _ => SettingsEffect::None,

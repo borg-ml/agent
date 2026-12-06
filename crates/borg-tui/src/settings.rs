@@ -132,10 +132,10 @@ pub(crate) enum SettingId {
     LaneRedeemReset(usize, usize),
     LaneStrategy(usize),
     LaneName(usize),
-    LaneKey(usize),
     LaneSignIn(usize),
     LaneReSignIn(usize),
     LaneSaveKey(usize, borg_provider::subscriptions::AccountKind),
+    LaneRemoveActive(usize),
 
     ModelPin(usize),
     FallbackEntry(usize),
@@ -1396,9 +1396,30 @@ impl SettingsScreen {
             }
             _ => {}
         }
+        // Pressing Enter on an armed deletion confirms it immediately.
+        if self.confirm_remove == Some(row.id)
+            && let Some(action) =
+                logins::removal(row.id, &self.lanes).or_else(|| self.custom_removal(row.id))
+        {
+            self.confirm_remove = None;
+            self.confirm_redeem = None;
+            return SettingsEffect::Apply(Box::new(action));
+        }
+        // Pressing Enter on an active key-backed profile opens an inline masked
+        // prompt to replace that profile's key in place.
+        if logins::opens_key_replace(row.id, &self.lanes) {
+            self.confirm_remove = None;
+            self.editing = Some((row.id, String::new()));
+            self.error = None;
+            return SettingsEffect::None;
+        }
         if matches!(row.control, SettingControl::Action(_))
             && let Some(action) = logins::action(row.id, &self.lanes, &self.login_editor)
         {
+            if matches!(row.id, SettingId::LaneRemoveActive(..)) {
+                self.confirm_remove = Some(row.id);
+                return SettingsEffect::None;
+            }
             if matches!(row.id, SettingId::LaneRedeemReset(..)) {
                 if self.confirm_redeem == Some(row.id) {
                     self.confirm_redeem = None;
@@ -1407,8 +1428,6 @@ impl SettingsScreen {
                 self.confirm_redeem = Some(row.id);
                 return SettingsEffect::None;
             }
-            // The name and key have been handed to the action; keeping them in
-            // the fields would risk connecting the same login twice.
             if let UiAction::ConnectAccount { lane, .. } | UiAction::AddKeyAccount { lane, .. } =
                 action
             {
@@ -1460,6 +1479,19 @@ impl SettingsScreen {
         let value = value.trim();
         if models::edit(&mut self.fallback_editor, id, value).is_some() {
             self.error = None;
+            return SettingsEffect::None;
+        }
+        if let Some(result) = logins::commit_key(&mut self.login_editor, id, value, &self.lanes) {
+            match result {
+                Ok(action) => {
+                    self.error = None;
+                    return SettingsEffect::Apply(Box::new(action));
+                }
+                Err(error) => {
+                    self.error = Some(error.to_string());
+                    self.editing = Some((id, String::new()));
+                }
+            }
             return SettingsEffect::None;
         }
         if let Some(result) = logins::edit(&mut self.login_editor, id, value) {
@@ -1622,8 +1654,10 @@ impl SettingsScreen {
         }))
     }
 
-    /// Pasted text goes to the field being edited, otherwise to the search.
-    pub(crate) fn paste(&mut self, text: &str) {
+    /// Pasted text goes to the field being edited; on a secret or replaceable-key
+    /// row it opens inline masked editing directly so pasted keys never land in
+    /// the plaintext search box.
+    pub(crate) fn paste(&mut self, text: &str, rows: &[SettingRow]) {
         let joined;
         let text = if self.editing.as_ref().is_some_and(|(id, _)| {
             matches!(
@@ -1641,9 +1675,19 @@ impl SettingsScreen {
         match self.editing.as_mut() {
             Some((_, buffer)) => buffer.push_str(text),
             None => {
-                self.query.push_str(text);
-                self.selected = 0;
-                self.scroll = 0;
+                if let Some(row) = self.selected_row(rows)
+                    && (matches!(row.control, SettingControl::Secret(_))
+                        || logins::opens_key_replace(row.id, &self.lanes))
+                {
+                    self.confirm_remove = None;
+                    self.confirm_redeem = None;
+                    self.error = None;
+                    self.editing = Some((row.id, text.to_string()));
+                } else {
+                    self.query.push_str(text);
+                    self.selected = 0;
+                    self.scroll = 0;
+                }
             }
         }
     }
@@ -1751,9 +1795,23 @@ impl SettingsScreen {
                 }
             }
             KeyCode::Backspace => {
-                self.query.pop();
-                self.selected = 0;
-                self.scroll = 0;
+                if self.query.is_empty() {
+                    if let Some(row) = self.selected_row(rows)
+                        && let Some(action) = logins::removal(row.id, &self.lanes)
+                            .or_else(|| self.custom_removal(row.id))
+                    {
+                        if self.confirm_remove == Some(row.id) {
+                            self.confirm_remove = None;
+                            self.confirm_redeem = None;
+                            return SettingsEffect::Apply(Box::new(action));
+                        }
+                        self.confirm_remove = Some(row.id);
+                    }
+                } else {
+                    self.query.pop();
+                    self.selected = 0;
+                    self.scroll = 0;
+                }
             }
             KeyCode::Char(character) if plain => {
                 self.query.push(character);
@@ -2223,7 +2281,12 @@ impl SettingsScreen {
             );
         }
 
-        // Footer: keys on the left, the latest confirmation on the right.
+        // Footer: keys on the left, the latest confirmation or error on the right.
+        let selected_removable = self.selected_row(rows).is_some_and(|row| {
+            !matches!(row.id, SettingId::LaneRemoveActive(_))
+                && (logins::removal(row.id, &self.lanes).is_some()
+                    || self.custom_removal(row.id).is_some())
+        });
         let keys: &[&str] = if self.editing.is_some() {
             &["Enter save", "Esc cancel"]
         } else if self.list.is_some() {
@@ -2237,6 +2300,14 @@ impl SettingsScreen {
                 "Tab next section",
                 "Esc back · Ctrl+C quit",
             ]
+        } else if selected_removable {
+            &[
+                "↑↓ move",
+                "Enter select",
+                "Del remove",
+                "Tab next section",
+                "Esc close",
+            ]
         } else {
             &[
                 "↑↓ move",
@@ -2247,9 +2318,14 @@ impl SettingsScreen {
                 "Esc close",
             ]
         };
-        let notice = notice
-            .filter(|notice| !notice.is_empty())
-            .map(|notice| format!("✓ {notice}"));
+        let notice_is_error = notice.is_some_and(notice_looks_like_error);
+        let notice = notice.filter(|notice| !notice.is_empty()).map(|notice| {
+            if notice_is_error {
+                format!("✗ {notice}")
+            } else {
+                format!("✓ {notice}")
+            }
+        });
         let notice_width = notice.as_ref().map_or(0, |notice| notice.width() + 3);
         // Drop hints from the middle until the hints and the latest
         // confirmation both fit; Esc to close always stays.
@@ -2270,13 +2346,18 @@ impl SettingsScreen {
             if room > 8 {
                 let text = truncate_display(&notice, room);
                 let x = area.right().saturating_sub(text.width() as u16);
+                let color = if notice_is_error {
+                    Color::LightRed
+                } else {
+                    Color::LightGreen
+                };
                 put(
                     buffer,
                     x,
                     footer_y,
                     area.right(),
                     &text,
-                    Style::default().fg(Color::LightGreen),
+                    Style::default().fg(color),
                 );
             }
         }
@@ -2382,7 +2463,11 @@ impl SettingsScreen {
             | SettingControl::Secret(value) => {
                 let secret = matches!(row.control, SettingControl::Secret(_));
                 let masked_value = if value.is_empty() {
-                    "Not set"
+                    if matches!(row.id, SettingId::LaneSaveKey(..)) {
+                        "Paste key"
+                    } else {
+                        "Not set"
+                    }
                 } else {
                     "••••••••"
                 };
@@ -2440,11 +2525,39 @@ impl SettingsScreen {
                 })
             }
             SettingControl::Action(value) => {
+                if let Some(typed) = editing {
+                    let masked = "•".repeat(typed.chars().count());
+                    let display = if masked.is_empty() {
+                        " Paste new key… ".to_string()
+                    } else {
+                        format!(" {masked} ")
+                    };
+                    let width = display
+                        .width()
+                        .max(18)
+                        .min(right.saturating_sub(left) as usize)
+                        as u16;
+                    let start = right.saturating_sub(width).max(left);
+                    let field = Rect::new(start, y, right.saturating_sub(start), 1);
+                    let style = if masked.is_empty() {
+                        Style::default().fg(Color::Gray).bg(SEGMENT_HOVER)
+                    } else {
+                        Style::default().fg(Color::White).bg(SEGMENT_HOVER)
+                    };
+                    buffer.set_style(field, style);
+                    put(buffer, start, y, right, &display, style);
+                    return Some(Position::new(
+                        (start + 1 + masked.width() as u16).min(right),
+                        y,
+                    ));
+                }
                 let target = Target::Row(index);
                 let hovered = self.hovered == Some(target);
                 let text = format!("{value}  ›");
                 let start = right.saturating_sub(text.width() as u16).max(left);
-                let style = if hovered {
+                let style = if self.confirm_remove == Some(row.id) {
+                    bold(Color::LightRed)
+                } else if hovered {
                     bold(BORG_ORANGE)
                 } else {
                     Style::default().fg(Color::Gray)
@@ -2550,6 +2663,18 @@ fn put(buffer: &mut Buffer, x: u16, y: u16, right: u16, text: &str, style: Style
     buffer
         .set_stringn(x, y, text, (right - x) as usize, style)
         .0
+}
+
+fn notice_looks_like_error(notice: &str) -> bool {
+    let trimmed = notice.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("could not ")
+        || lower.starts_with("failed ")
+        || lower.starts_with("cannot ")
+        || lower.starts_with("error")
+        || lower.starts_with("invalid ")
+        || lower.starts_with("paste ")
+        || lower.starts_with("no ")
 }
 
 fn truncate_display(text: &str, width: usize) -> String {
@@ -2805,6 +2930,48 @@ mod tests {
                 .is_some_and(|error| error.contains("0 to 20"))
         );
         assert!(screen.editing.is_some());
+    }
+
+    /// Pasting while an API key row is selected must open masked inline
+    /// editing instead of leaking the secret into the plaintext search bar.
+    #[test]
+    fn pasting_on_api_key_row_never_leaks_into_search() {
+        use borg_provider::subscriptions::{AccountKind, Lane, Strategy};
+
+        let mut values = values();
+        values.lanes = vec![LaneView {
+            lane: Lane::OpenRouter,
+            strategy: Strategy::Drain,
+            accounts: vec![logins::AccountView {
+                kind: AccountKind::ApiKey,
+                name: "Profile 1".to_string(),
+                active: true,
+                usage: None,
+                detail: None,
+            }],
+            sign_in: None,
+        }];
+        let mut screen = SettingsScreen::default();
+        screen.show_lane(Lane::OpenRouter);
+        let rows = screen.rows(&values);
+        let save_idx = screen
+            .visible(&rows)
+            .iter()
+            .position(|index| matches!(rows[*index].id, SettingId::LaneSaveKey(..)))
+            .expect("Add API key row");
+        screen.selected = save_idx;
+
+        screen.paste("sk-or-secret-123", &rows);
+        assert!(screen.query.is_empty());
+        assert!(matches!(
+            screen.handle_key(KeyEvent::from(KeyCode::Enter), &rows),
+            SettingsEffect::Apply(action)
+                if matches!(
+                    action.as_ref(),
+                    UiAction::AddKeyAccount { lane: Lane::OpenRouter, key, .. }
+                        if key == "sk-or-secret-123"
+                )
+        ));
     }
 
     /// A choice the screen draws but cannot apply is a dead control: the

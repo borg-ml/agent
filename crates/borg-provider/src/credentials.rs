@@ -59,7 +59,7 @@ impl ApiKeyCredential {
         }
     }
 
-    fn storage_key(self) -> &'static str {
+    pub(crate) fn storage_key(self) -> &'static str {
         match self {
             Self::OpenAi => "openai_api_key",
             Self::OpenCodeGo => "opencode_go_api_key",

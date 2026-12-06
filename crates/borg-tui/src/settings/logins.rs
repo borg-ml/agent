@@ -45,12 +45,11 @@ pub(crate) struct AccountView {
     pub(crate) detail: Option<String>,
 }
 
-/// Text typed for a lane's next login, kept between frames so a redraw never
-/// erases what the user is entering.
+/// Optional name typed for a lane's next login, kept between frames so a
+/// redraw never erases what the user is entering.
 #[derive(Default)]
 pub(crate) struct AccountEditor {
     names: [String; Lane::ALL.len()],
-    keys: [String; Lane::ALL.len()],
 }
 
 impl AccountEditor {
@@ -58,16 +57,10 @@ impl AccountEditor {
         &self.names[lane_index(lane)]
     }
 
-    pub(crate) fn key(&self, lane: Lane) -> &str {
-        &self.keys[lane_index(lane)]
-    }
-
-    /// Forget the entry once a login has been connected: keeping a key in the
-    /// screen after it was stored serves no one.
+    /// Forget the draft name once a login has been connected.
     pub(crate) fn clear(&mut self, lane: Lane) {
         let index = lane_index(lane);
         self.names[index].clear();
-        self.keys[index].clear();
     }
 }
 
@@ -253,13 +246,11 @@ pub(crate) fn detail_rows(
     }
     for (index, account) in view.accounts.iter().enumerate() {
         let id = Id::LaneAccount(position, index);
-        let removable = view
-            .accounts
-            .iter()
-            .filter(|other| other.kind == account.kind)
-            .count()
-            > 1;
-        let state = if account.active {
+        let is_key_backed = lane.keys(account.kind).is_some();
+        let removable = is_account_removable(view, account);
+        let state = if account.active && is_key_backed {
+            "Active login. Enter replaces its key."
+        } else if account.active {
             "Turns on this provider use this login now."
         } else if account.kind == AccountKind::ApiKey && lane.has_subscriptions() {
             "Enter bills turns to this key instead of the subscription."
@@ -279,7 +270,7 @@ pub(crate) fn detail_rows(
                 if removable { " Delete removes it." } else { "" }
             ),
             SettingControl::Action(if confirm_remove == Some(id) {
-                format!("Press Delete again to remove {}", account.name)
+                format!("Press Delete or Enter to remove {}", account.name)
             } else {
                 capacity(account)
             }),
@@ -375,32 +366,6 @@ pub(crate) fn detail_rows(
         .into_iter()
         .filter(|kind| lane.keys(*kind).is_some())
         .collect();
-    if lane.auth_provider().is_some() || !key_kinds.is_empty() {
-        rows.push(row(
-            Id::LaneName(position),
-            "New login name",
-            format!(
-                "Optional name for the login below, up to 40 printable characters — letters, digits, spaces, and punctuation such as '.' or '@'. Leave it blank to call it {}.",
-                default_name(view.accounts.iter().map(|account| account.name.as_str()))
-            ),
-            SettingControl::Text(editor.name(lane).to_string()),
-        ));
-    }
-    if !key_kinds.is_empty() {
-        rows.push(row(
-            Id::LaneKey(position),
-            "Key to connect",
-            format!(
-                "Paste the key here, then use the button below to add it under the name above. {}It is kept in Borg's credential store, never in a session or a journal.",
-                if lane == Lane::OpenCode { "Get it at opencode.ai/auth. " } else { "" }
-            ),
-            SettingControl::Secret(if editor.key(lane).is_empty() {
-                String::new()
-            } else {
-                "•".repeat(editor.key(lane).chars().count().min(24))
-            }),
-        ));
-    }
     if lane.signs_in() && view.sign_in.is_none() {
         if subscriptions > 0 || lane.auth_provider().is_none() {
             rows.push(row(
@@ -436,39 +401,112 @@ pub(crate) fn detail_rows(
             ));
         }
     }
-    for kind in key_kinds {
-        let (label_text, control, description) = match kind {
+    for kind in &key_kinds {
+        let next_name = named(view, editor);
+        let source_hint = if lane == Lane::OpenCode {
+            "Get it at opencode.ai/auth. "
+        } else {
+            ""
+        };
+        let (label_text, description) = match kind {
             AccountKind::Subscription => (
-                "Add subscription",
-                "Save subscription key",
+                "Add subscription key",
                 format!(
-                    "Connect another {label} subscription with the name and key above, and select it."
+                    "Press Enter, paste a {label} subscription key, and press Enter to save it as {next_name}. {source_hint}Stored only in Borg's credential store."
                 ),
             ),
             AccountKind::ApiKey => (
                 "Add API key",
-                "Save API key",
                 if lane.has_subscriptions() {
                     format!(
-                        "Keep a pay-per-use {label} API key under the name above. Turns keep spending the subscription until you select the key."
+                        "Press Enter, paste a pay-per-use {label} API key, and press Enter to save it as {next_name}. Turns keep spending the subscription until you select the key."
                     )
                 } else {
-                    format!("Keep a {label} API key under the name above, and select it.")
+                    format!(
+                        "Press Enter, paste a {label} API key, and press Enter to save and select it as {next_name}. {source_hint}Stored only in Borg's credential store."
+                    )
                 },
             ),
         };
         rows.push(row(
-            Id::LaneSaveKey(position, kind),
+            Id::LaneSaveKey(position, *kind),
             label_text,
             description,
-            SettingControl::Action(control.to_string()),
+            SettingControl::Secret(String::new()),
+        ));
+    }
+    if lane.auth_provider().is_some() || !key_kinds.is_empty() {
+        rows.push(row(
+            Id::LaneName(position),
+            "Login name (optional)",
+            format!(
+                "Optional name for the next login, up to 40 printable characters. Leave blank to auto-name it {}.",
+                default_name(view.accounts.iter().map(|account| account.name.as_str()))
+            ),
+            SettingControl::Text(editor.name(lane).to_string()),
+        ));
+    }
+    if let Some(active) = active_removable_account(view) {
+        let remove_id = Id::LaneRemoveActive(position);
+        rows.push(row(
+            remove_id,
+            format!("Remove {}", active.name),
+            format!(
+                "Delete {} from Borg's credential store. Existing session history stays intact. Press Enter again to confirm.",
+                active.name
+            ),
+            SettingControl::Action(if confirm_remove == Some(remove_id) {
+                "Confirm removal".to_string()
+            } else {
+                "Remove key…".to_string()
+            }),
         ));
     }
     rows
 }
 
-/// Accept the text a name or key field just committed. Both are kept in the
-/// editor until a Save or Sign in row uses them.
+fn is_account_removable(view: &LaneView, account: &AccountView) -> bool {
+    // Key-backed profiles (including the only API key on a provider) can always
+    // be deleted to disconnect a dead/revoked key. Browser OAuth subscriptions
+    // still keep one login until signed out in the provider's own client.
+    if view.lane.keys(account.kind).is_some() {
+        return true;
+    }
+    view.accounts
+        .iter()
+        .filter(|other| other.kind == account.kind)
+        .count()
+        > 1
+}
+
+fn active_removable_account(view: &LaneView) -> Option<&AccountView> {
+    view.accounts
+        .iter()
+        .find(|account| account.active && is_account_removable(view, account))
+        .or_else(|| {
+            (view.accounts.len() == 1)
+                .then(|| view.accounts.first())
+                .flatten()
+                .filter(|account| is_account_removable(view, account))
+        })
+}
+
+/// Whether activating `id` opens an inline masked key prompt to replace the
+/// active key-backed profile in place.
+pub(crate) fn opens_key_replace(id: SettingId, lanes: &[LaneView]) -> bool {
+    let SettingId::LaneAccount(position, index) = id else {
+        return false;
+    };
+    let Some(view) = view(lanes, position) else {
+        return false;
+    };
+    let Some(account) = view.accounts.get(index) else {
+        return false;
+    };
+    account.active && view.lane.keys(account.kind).is_some()
+}
+
+/// Accept the text a name field just committed.
 pub(crate) fn edit(editor: &mut AccountEditor, id: SettingId, value: &str) -> Option<Result<()>> {
     match id {
         SettingId::LaneName(position) => {
@@ -483,12 +521,53 @@ pub(crate) fn edit(editor: &mut AccountEditor, id: SettingId, value: &str) -> Op
                 }),
             )
         }
-        SettingId::LaneKey(position) => {
-            Lane::ALL.get(position)?;
-            if !value.is_empty() {
-                editor.keys[position] = value.to_string();
+        _ => None,
+    }
+}
+
+/// Commit a pasted/typed key directly from an Add-key or Replace-key row.
+pub(crate) fn commit_key(
+    editor: &mut AccountEditor,
+    id: SettingId,
+    value: &str,
+    lanes: &[LaneView],
+) -> Option<Result<UiAction>> {
+    match id {
+        SettingId::LaneSaveKey(position, kind) => {
+            let view = view(lanes, position)?;
+            let key = value.trim();
+            if key.is_empty() {
+                return Some(Err(anyhow::anyhow!(
+                    "Paste a {} key and press Enter to save (Esc cancels).",
+                    view.lane.label()
+                )));
             }
-            Some(Ok(()))
+            let account = named(view, editor);
+            editor.clear(view.lane);
+            Some(Ok(UiAction::AddKeyAccount {
+                lane: view.lane,
+                kind,
+                account,
+                key: key.to_string(),
+            }))
+        }
+        SettingId::LaneAccount(position, index) => {
+            let view = view(lanes, position)?;
+            let account = view.accounts.get(index)?;
+            view.lane.keys(account.kind)?;
+            let key = value.trim();
+            if key.is_empty() {
+                return Some(Err(anyhow::anyhow!(
+                    "Paste the new key for {} and press Enter to save (Esc cancels).",
+                    account.name
+                )));
+            }
+            Some(Ok(UiAction::AddKeyAccount {
+                lane: view.lane,
+                kind: account.kind,
+                account: account.name.clone(),
+                key: key.to_string(),
+            }))
         }
         _ => None,
     }
@@ -499,24 +578,29 @@ fn view(lanes: &[LaneView], position: usize) -> Option<&LaneView> {
     lanes.iter().find(|view| view.lane == lane)
 }
 
-/// The removal a Delete on this row asks for, if the row is a removable login.
+/// The removal a Delete (or Remove action) on this row asks for, if removable.
 pub(crate) fn removal(id: SettingId, lanes: &[LaneView]) -> Option<UiAction> {
-    let SettingId::LaneAccount(position, index) = id else {
-        return None;
-    };
-    let view = view(lanes, position)?;
-    let account = view.accounts.get(index)?;
-    // The lane keeps one login of each kind to spend, so the last one stays.
-    let same_kind = view
-        .accounts
-        .iter()
-        .filter(|other| other.kind == account.kind)
-        .count();
-    (same_kind > 1).then(|| UiAction::RemoveAccount {
-        lane: view.lane,
-        kind: account.kind,
-        account: account.name.clone(),
-    })
+    match id {
+        SettingId::LaneAccount(position, index) => {
+            let view = view(lanes, position)?;
+            let account = view.accounts.get(index)?;
+            is_account_removable(view, account).then(|| UiAction::RemoveAccount {
+                lane: view.lane,
+                kind: account.kind,
+                account: account.name.clone(),
+            })
+        }
+        SettingId::LaneRemoveActive(position) => {
+            let view = view(lanes, position)?;
+            let account = active_removable_account(view)?;
+            Some(UiAction::RemoveAccount {
+                lane: view.lane,
+                kind: account.kind,
+                account: account.name.clone(),
+            })
+        }
+        _ => None,
+    }
 }
 
 /// The action a row performs, if it acts on a login rather than a field.
@@ -578,22 +662,8 @@ pub(crate) fn action(
                 account,
             })
         }
-        SettingId::LaneSaveKey(position, kind) => {
-            let view = view(lanes, position)?;
-            let account = named(view, editor);
-            let key = editor.key(view.lane).trim();
-            if key.is_empty() {
-                return Some(UiAction::Notice(format!(
-                    "Paste the {} key for that login first.",
-                    view.lane.label()
-                )));
-            }
-            Some(UiAction::AddKeyAccount {
-                lane: view.lane,
-                kind,
-                account,
-                key: key.to_string(),
-            })
+        SettingId::LaneRemoveActive(position) => {
+            removal(SettingId::LaneRemoveActive(position), lanes)
         }
         _ => None,
     }
@@ -726,8 +796,14 @@ mod tests {
                 ..
             })
         ));
-        // The only key on the lane is the one turns fall back to.
-        assert!(removal(SettingId::LaneAccount(0, 2), &lanes).is_none());
+        // Key-backed profiles can always be removed even when only one exists.
+        assert!(matches!(
+            removal(SettingId::LaneAccount(0, 2), &lanes),
+            Some(UiAction::RemoveAccount {
+                kind: AccountKind::ApiKey,
+                ..
+            })
+        ));
     }
 
     // While a browser sign-in is pending, its lane offers the page again
@@ -765,11 +841,11 @@ mod tests {
         ));
     }
 
-    // Adding a login must not fire with half the input, and an unnamed one
-    // still gets a name of its own rather than a collision.
+    // Adding a key saves in one step on Enter, rejects empty input with an
+    // error, auto-names unnamed keys, and lets active keys be replaced or deleted.
     #[test]
-    fn adding_a_key_needs_the_key_and_names_itself() {
-        let lanes = [LaneView {
+    fn adding_replacing_and_removing_api_keys_works_in_one_step() {
+        let mut lanes = [LaneView {
             lane: Lane::OpenRouter,
             strategy: Strategy::Drain,
             accounts: Vec::new(),
@@ -778,34 +854,50 @@ mod tests {
         let position = lane_index(Lane::OpenRouter);
         let save = SettingId::LaneSaveKey(position, AccountKind::ApiKey);
         let mut editor = AccountEditor::default();
+        assert!(
+            commit_key(&mut editor, save, "   ", &lanes)
+                .unwrap()
+                .is_err()
+        );
         assert!(matches!(
-            action(save, &lanes, &editor),
-            Some(UiAction::Notice(_))
+            commit_key(&mut editor, save, "sk-or-1", &lanes).unwrap().unwrap(),
+            UiAction::AddKeyAccount { account, key, .. } if account == "Profile 1" && key == "sk-or-1"
         ));
-        edit(&mut editor, SettingId::LaneKey(position), "sk-or")
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            action(save, &lanes, &editor),
-            Some(UiAction::AddKeyAccount { account, .. }) if account == "Profile 1"
-        ));
-        editor.keys[lane_index(Lane::OpenRouter)].clear();
         edit(&mut editor, SettingId::LaneName(position), "home")
             .unwrap()
             .unwrap();
         assert!(matches!(
-            action(save, &lanes, &editor),
-            Some(UiAction::Notice(_))
+            commit_key(&mut editor, save, "sk-or-2", &lanes).unwrap().unwrap(),
+            UiAction::AddKeyAccount { account, key, .. } if account == "home" && key == "sk-or-2"
         ));
-        edit(&mut editor, SettingId::LaneKey(position), "sk-or")
-            .unwrap()
-            .unwrap();
+        // Draft name clears automatically once saved.
+        assert!(editor.name(Lane::OpenRouter).is_empty());
+
+        // Single connected API key can be replaced in place and removed via either
+        // the account row or the explicit Remove action row.
+        lanes[0]
+            .accounts
+            .push(account(AccountKind::ApiKey, "Profile 1", true, None));
+        let acct_id = SettingId::LaneAccount(position, 0);
+        assert!(opens_key_replace(acct_id, &lanes));
         assert!(matches!(
-            action(save, &lanes, &editor),
-            Some(UiAction::AddKeyAccount { account, key, .. }) if account == "home" && key == "sk-or"
+            commit_key(&mut editor, acct_id, "sk-or-new", &lanes).unwrap().unwrap(),
+            UiAction::AddKeyAccount { account, key, .. } if account == "Profile 1" && key == "sk-or-new"
+        ));
+        assert!(matches!(
+            removal(acct_id, &lanes),
+            Some(UiAction::RemoveAccount { account, .. }) if account == "Profile 1"
+        ));
+        assert!(matches!(
+            removal(SettingId::LaneRemoveActive(position), &lanes),
+            Some(UiAction::RemoveAccount { account, .. }) if account == "Profile 1"
         ));
         // OpenRouter has no subscription, so it offers no sign-in or switching.
         let rows = detail_rows(&lanes[0], &editor, None, None);
+        assert!(
+            rows.iter()
+                .any(|row| row.id == SettingId::LaneRemoveActive(position))
+        );
         assert!(!rows.iter().any(|row| matches!(
             row.id,
             SettingId::LaneSignIn(_) | SettingId::LaneStrategy(_)
