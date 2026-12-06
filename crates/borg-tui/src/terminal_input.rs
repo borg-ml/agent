@@ -78,6 +78,21 @@ impl TerminalInputEvent {
         self.is_keyboard_input() || matches!(&self.event, Event::Mouse(_))
     }
 
+    /// True when the event proves a human focused or actively interacted with
+    /// this terminal (excludes passive pointer hover and resize events).
+    pub fn indicates_human_focus(&self) -> bool {
+        matches!(&self.event, Event::FocusGained | Event::Paste(_))
+            || matches!(&self.event, Event::Key(key) if key.kind != KeyEventKind::Release)
+            || matches!(
+                &self.event,
+                Event::Mouse(mouse) if !matches!(mouse.kind, MouseEventKind::Moved)
+            )
+    }
+
+    pub fn is_focus_gained(&self) -> bool {
+        matches!(&self.event, Event::FocusGained)
+    }
+
     pub fn may_change_transcript_view(&self) -> bool {
         match &self.event {
             Event::Mouse(mouse) => !matches!(mouse.kind, MouseEventKind::Moved),

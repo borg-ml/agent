@@ -26,8 +26,8 @@ use borg_remote::{
     local_session_owner_is_active, local_session_owner_uses_current_binary, login_provider,
     mirror_local_session, obsolete_local_session_owner_pid, probe_capabilities,
     probe_provider_admission_capabilities, provider_credentials_present,
-    run_agent_session_with_priority_commands, run_attached_session, run_host_with_executor_factory,
-    send_local_session_command, session_control_socket_path,
+    record_local_session_focus, run_agent_session_with_priority_commands, run_attached_session,
+    run_host_with_executor_factory, send_local_session_command, session_control_socket_path,
 };
 use chrono::{DateTime, Local, TimeZone, Utc};
 use futures_util::{FutureExt, StreamExt};
@@ -3175,8 +3175,18 @@ async fn run_local_agent_session(
     } else {
         None
     };
+    let mut last_attached_focus_ping: Option<std::time::Instant> = None;
     if let Some(terminal) = terminal.as_mut() {
         terminal.set_pinned_models(editor_preferences.models.pinned.clone());
+        if let Some(server) = control_server.as_ref() {
+            server.record_human_focus();
+        } else {
+            last_attached_focus_ping = Some(std::time::Instant::now());
+            let focus_socket = control_socket_path.clone();
+            tokio::spawn(async move {
+                record_local_session_focus(&focus_socket).await;
+            });
+        }
     }
     crash_context
         .tui_active
@@ -3242,6 +3252,7 @@ async fn run_local_agent_session(
         terminal.set_show_action_done_at(editor_preferences.presentation.show_action_done_at);
         terminal.set_ui_language(editor_preferences.presentation.ui_language);
         terminal.set_layout_preferences(&editor_preferences.layout);
+        terminal.set_capture_preferences(&editor_preferences.capture);
         terminal.set_helper_preferences(&editor_preferences.interaction);
         terminal.set_streaming_refresh_rate(u64::from(
             editor_preferences.presentation.streaming_refresh_rate_fps,
@@ -4722,6 +4733,7 @@ async fn run_local_agent_session(
                                             editor_preferences.presentation.ui_language,
                                         );
                                         terminal.set_layout_preferences(&editor_preferences.layout);
+                                        terminal.set_capture_preferences(&editor_preferences.capture);
                                         terminal.set_helper_preferences(&editor_preferences.interaction);
                                         terminal.set_streaming_refresh_rate(u64::from(editor_preferences.presentation.streaming_refresh_rate_fps));
                                         terminal.set_completion_alerts(
@@ -6072,6 +6084,25 @@ async fn run_local_agent_session(
                                     .set_notice("Prompt history is still loading".to_string());
                             }
                         }
+                        if terminal_event.indicates_human_focus() {
+                            if let Some(server) = control_server.as_ref() {
+                                server.record_human_focus();
+                            } else {
+                                let now = std::time::Instant::now();
+                                let should_ping = terminal_event.is_focus_gained()
+                                    || last_attached_focus_ping.is_none_or(|last| {
+                                        now.duration_since(last)
+                                            >= std::time::Duration::from_millis(400)
+                                    });
+                                if should_ping {
+                                    last_attached_focus_ping = Some(now);
+                                    let focus_socket = control_socket_path.clone();
+                                    tokio::spawn(async move {
+                                        record_local_session_focus(&focus_socket).await;
+                                    });
+                                }
+                            }
+                        }
                         let input_is_interaction = terminal_event.is_interaction_input();
                         let interaction_may_change_transcript =
                             terminal_event.may_change_transcript_view();
@@ -7020,6 +7051,20 @@ async fn run_local_agent_session(
                                 editor_preferences.interaction.key_hints = enabled;
                                 dispatch_editor_preferences_save(&editor_preferences_tx, &editor_preferences);
                                 terminal.as_mut().expect("terminal").set_key_hints(enabled);
+                            }
+                            UiAction::UpdateCaptureSetting(change) => {
+                                apply_capture_setting_change(
+                                    &mut editor_preferences.capture,
+                                    change,
+                                );
+                                dispatch_editor_preferences_save(
+                                    &editor_preferences_tx,
+                                    &editor_preferences,
+                                );
+                                terminal
+                                    .as_mut()
+                                    .expect("terminal")
+                                    .set_capture_preferences(&editor_preferences.capture);
                             }
                             UiAction::SetAutoCopySelection(enabled) => {
                                 editor_preferences.interaction.auto_copy_selection = enabled;
@@ -13290,6 +13335,33 @@ fn provider_interaction_response(
     input: &str,
 ) -> Result<serde_json::Value> {
     borg_ui::provider_interaction_response(kind, payload, input)
+}
+
+fn apply_capture_setting_change(
+    capture: &mut borg_ui::preferences::CapturePreferences,
+    change: borg_tui::CaptureSettingChange,
+) {
+    match change {
+        borg_tui::CaptureSettingChange::TargetWorkspace(value) => capture.target_workspace = value,
+        borg_tui::CaptureSettingChange::ScreenshotDir(value) => capture.screenshot_dir = value,
+        borg_tui::CaptureSettingChange::Mode(mode) => capture.mode = mode,
+        borg_tui::CaptureSettingChange::HoldButton(button) => capture.hold_button = button,
+        borg_tui::CaptureSettingChange::RegionConfirm(confirm) => capture.region_confirm = confirm,
+        borg_tui::CaptureSettingChange::MultiframeTarget(target) => {
+            capture.multiframe_target = target;
+        }
+        borg_tui::CaptureSettingChange::MultiframeFps(fps) => capture.multiframe_fps = fps,
+        borg_tui::CaptureSettingChange::MultiframeMaxFrames(max) => {
+            capture.multiframe_max_frames = max;
+        }
+        borg_tui::CaptureSettingChange::Dictation(enabled) => capture.dictation = enabled,
+        borg_tui::CaptureSettingChange::Sounds(enabled) => capture.sounds = enabled,
+        borg_tui::CaptureSettingChange::Notifications(enabled) => capture.notifications = enabled,
+        borg_tui::CaptureSettingChange::Hud(enabled) => capture.hud = enabled,
+        borg_tui::CaptureSettingChange::ScrollSwitch(mode) => capture.scroll_switch = mode,
+        borg_tui::CaptureSettingChange::ContextFile(value) => capture.context_file = value,
+        borg_tui::CaptureSettingChange::ContextCommand(value) => capture.context_command = value,
+    }
 }
 
 #[cfg(test)]

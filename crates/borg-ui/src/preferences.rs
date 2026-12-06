@@ -29,6 +29,131 @@ pub struct EditorPreferences {
     pub presentation: PresentationPreferences,
     pub layout: LayoutPreferences,
     pub models: ModelPreferences,
+    pub capture: CapturePreferences,
+}
+
+pub const MIN_CAPTURE_HOLD_MS: u16 = 100;
+pub const MAX_CAPTURE_HOLD_MS: u16 = 2000;
+pub const MIN_CAPTURE_MULTIFRAME_FPS: u8 = 1;
+pub const MAX_CAPTURE_MULTIFRAME_FPS: u8 = 10;
+pub const MIN_CAPTURE_MULTIFRAME_FRAMES: u8 = 2;
+pub const MAX_CAPTURE_MULTIFRAME_FRAMES: u8 = 16;
+pub const MIN_CAPTURE_MULTIFRAME_DURATION_SECS: u8 = 1;
+pub const MAX_CAPTURE_MULTIFRAME_DURATION_SECS: u8 = 30;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureMode {
+    #[default]
+    Auto,
+    Still,
+    Multiframe,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureHoldButton {
+    #[default]
+    Forward,
+    Back,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureMultiframeTarget {
+    #[default]
+    Full,
+    Window,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureScrollSwitch {
+    /// Scroll wheel anywhere while recording cycles between open matching sessions
+    /// (Wayland HUD hover takes priority so it never double-steps).
+    #[default]
+    Global,
+    /// Only scrolling while hovering over the recording HUD switches target sessions.
+    HudOnly,
+    /// Disable mouse-wheel target switching during recording.
+    Off,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CapturePreferences {
+    /// Target workspace name or path (e.g. "abundance"); `None` uses the most
+    /// recently active live local Borg session.
+    pub target_workspace: Option<String>,
+    /// Pin delivery to an explicit session UUID (overrides `target_workspace`).
+    pub target_session: Option<String>,
+    /// Directory where captured screenshots and bursts are saved.
+    pub screenshot_dir: Option<String>,
+    /// Optional custom still-screenshot command template (`{dir}` / `{output}`).
+    pub screenshot_command: Option<String>,
+    /// Default capture mode (`auto`, `still`, `multiframe`).
+    pub mode: CaptureMode,
+    /// Mouse side button monitored for tap-vs-hold detection on Linux (`forward`, `back`, `none`).
+    pub hold_button: CaptureHoldButton,
+    /// Hold duration in milliseconds before switching from still screenshot to multi-frame capture.
+    pub hold_threshold_ms: u16,
+    /// Whether interactive region screenshots require an explicit confirm step (`false` = capture on mouse release).
+    pub region_confirm: bool,
+    /// Multi-frame capture surface (`full` = focused display, `window` = focused window).
+    pub multiframe_target: CaptureMultiframeTarget,
+    /// Capture cadence in frames per second while holding for multi-frame capture (1–10).
+    pub multiframe_fps: u8,
+    /// Maximum frames attached to one prompt (2–16); longer bursts are evenly subsampled.
+    pub multiframe_max_frames: u8,
+    /// Safety cap on multi-frame capture duration in seconds (1–30).
+    pub multiframe_max_duration_secs: u8,
+    /// Start Borg's local GPU dictation right after capturing.
+    pub dictation: bool,
+    /// Prompt delivery mode (`steer` or `queue`); `None` follows `interaction.active_messages`.
+    pub delivery: Option<ActiveMessageBehavior>,
+    /// Play subtle audio cues when capture starts, stops, or sends.
+    pub sounds: bool,
+    /// Show desktop notifications for capture status (also used as fallback when HUD is unavailable).
+    pub notifications: bool,
+    /// Show the floating native Wayland recording HUD with live preview and session switcher.
+    pub hud: bool,
+    /// Mouse-wheel target switching behavior while recording with multiple open sessions.
+    pub scroll_switch: CaptureScrollSwitch,
+    /// Optional shell command whose stdout is attached as structured capture context.
+    pub context_command: Option<String>,
+    /// Optional live JSON/text state file attached as capture context (also sampled per frame in multi-frame mode).
+    pub context_file: Option<String>,
+    /// Maximum age in seconds for `context_file` before it is ignored as stale (0 disables age filtering).
+    pub context_max_age_secs: u16,
+}
+
+impl Default for CapturePreferences {
+    fn default() -> Self {
+        Self {
+            target_workspace: None,
+            target_session: None,
+            screenshot_dir: None,
+            screenshot_command: None,
+            mode: CaptureMode::Auto,
+            hold_button: CaptureHoldButton::Forward,
+            hold_threshold_ms: 260,
+            region_confirm: true,
+            multiframe_target: CaptureMultiframeTarget::Full,
+            multiframe_fps: 4,
+            multiframe_max_frames: 8,
+            multiframe_max_duration_secs: 10,
+            dictation: true,
+            delivery: None,
+            sounds: true,
+            notifications: true,
+            hud: true,
+            scroll_switch: CaptureScrollSwitch::Global,
+            context_command: None,
+            context_file: None,
+            context_max_age_secs: 15,
+        }
+    }
 }
 
 /// Model choices a user marked as theirs. Pins are per machine rather than per
@@ -421,6 +546,25 @@ impl EditorPreferences {
             );
         }
         anyhow::ensure!(
+            (MIN_CAPTURE_HOLD_MS..=MAX_CAPTURE_HOLD_MS).contains(&self.capture.hold_threshold_ms),
+            "capture hold threshold must be between {MIN_CAPTURE_HOLD_MS} and {MAX_CAPTURE_HOLD_MS} ms"
+        );
+        anyhow::ensure!(
+            (MIN_CAPTURE_MULTIFRAME_FPS..=MAX_CAPTURE_MULTIFRAME_FPS)
+                .contains(&self.capture.multiframe_fps),
+            "capture multiframe FPS must be between {MIN_CAPTURE_MULTIFRAME_FPS} and {MAX_CAPTURE_MULTIFRAME_FPS}"
+        );
+        anyhow::ensure!(
+            (MIN_CAPTURE_MULTIFRAME_FRAMES..=MAX_CAPTURE_MULTIFRAME_FRAMES)
+                .contains(&self.capture.multiframe_max_frames),
+            "capture multiframe max frames must be between {MIN_CAPTURE_MULTIFRAME_FRAMES} and {MAX_CAPTURE_MULTIFRAME_FRAMES}"
+        );
+        anyhow::ensure!(
+            (MIN_CAPTURE_MULTIFRAME_DURATION_SECS..=MAX_CAPTURE_MULTIFRAME_DURATION_SECS)
+                .contains(&self.capture.multiframe_max_duration_secs),
+            "capture multiframe duration must be between {MIN_CAPTURE_MULTIFRAME_DURATION_SECS} and {MAX_CAPTURE_MULTIFRAME_DURATION_SECS} seconds"
+        );
+        anyhow::ensure!(
             self.layout.horizontal_margin <= 40,
             "horizontal margin must be at most 40 cells"
         );
@@ -786,6 +930,14 @@ keep = true
             },
             models: ModelPreferences {
                 pinned: vec!["claude-opus-5-5@max".to_string()],
+            },
+            capture: CapturePreferences {
+                target_workspace: Some("abundance".to_string()),
+                screenshot_dir: Some("/tmp/screens".to_string()),
+                multiframe_fps: 5,
+                multiframe_max_frames: 6,
+                context_file: Some("/tmp/state.json".to_string()),
+                ..CapturePreferences::default()
             },
         };
 

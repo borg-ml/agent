@@ -199,6 +199,7 @@ pub struct LocalDictationConfig {
     managed_model_path: Option<PathBuf>,
     model_choice: DictationModelId,
     accelerator: DictationAccelerator,
+    shared: bool,
 }
 
 impl LocalDictationConfig {
@@ -231,6 +232,7 @@ impl LocalDictationConfig {
                 .as_deref()
                 .and_then(DictationAccelerator::from_id)
                 .unwrap_or(DictationAccelerator::DEFAULT),
+            shared: env_bool("BORG_CLI_DICTATION_SHARED").unwrap_or(true),
         }
     }
 
@@ -267,6 +269,7 @@ impl LocalDictationConfig {
             managed_model_path: self.managed_model_path.clone(),
             model_choice: self.model_choice,
             accelerator: self.accelerator,
+            shared: self.shared,
         }
     }
 }
@@ -310,7 +313,191 @@ pub async fn ensure_backend(config: LocalDictationConfig) -> Result<LocalDictati
     start_managed_backend(config.for_managed_backend(), installed).await
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SharedServerRecord {
+    pid: u32,
+    port: u16,
+    base_url: String,
+    server_bin: PathBuf,
+    model_path: PathBuf,
+    accelerator: String,
+}
+
+impl SharedServerRecord {
+    fn matches(&self, installed: &InstalledDictation, accelerator: DictationAccelerator) -> bool {
+        self.server_bin == installed.server_bin
+            && self.model_path == installed.model_path
+            && self.accelerator == accelerator.id()
+    }
+
+    fn to_json(&self) -> Value {
+        serde_json::json!({
+            "pid": self.pid,
+            "port": self.port,
+            "base_url": self.base_url,
+            "server_bin": self.server_bin.to_string_lossy(),
+            "model_path": self.model_path.to_string_lossy(),
+            "accelerator": self.accelerator,
+        })
+    }
+
+    fn from_json(value: &Value) -> Option<Self> {
+        let pid = value
+            .get("pid")?
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())?;
+        let port = value
+            .get("port")?
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())?;
+        let base_url = value.get("base_url")?.as_str()?.to_string();
+        let server_bin = PathBuf::from(value.get("server_bin")?.as_str()?);
+        let model_path = PathBuf::from(value.get("model_path")?.as_str()?);
+        let accelerator = value.get("accelerator")?.as_str()?.to_string();
+        Some(Self {
+            pid,
+            port,
+            base_url,
+            server_bin,
+            model_path,
+            accelerator,
+        })
+    }
+}
+
 async fn start_managed_backend(
+    config: LocalDictationConfig,
+    installed: InstalledDictation,
+) -> Result<LocalDictationBackend> {
+    if !config.shared {
+        return start_ephemeral_managed_backend(config, installed).await;
+    }
+    let runtime_dir = dictation_runtime_dir()?;
+    start_or_reuse_shared_backend(config, installed, &runtime_dir).await
+}
+
+async fn start_or_reuse_shared_backend(
+    mut config: LocalDictationConfig,
+    installed: InstalledDictation,
+    runtime_dir: &Path,
+) -> Result<LocalDictationBackend> {
+    if let Some(record) = read_shared_server(runtime_dir)
+        && record.matches(&installed, config.accelerator)
+        && endpoint_is_healthy(&record.base_url).await
+    {
+        config.base_url = record.base_url;
+        return Ok(LocalDictationBackend {
+            config,
+            _service: None,
+        });
+    }
+
+    fs::create_dir_all(runtime_dir).with_context(|| {
+        format!(
+            "failed to create dictation runtime directory {}",
+            runtime_dir.display()
+        )
+    })?;
+    let lock_path = runtime_dir.join("server.lock");
+    let _lock = tokio::task::spawn_blocking(move || -> Result<File> {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("failed to open {}", lock_path.display()))?;
+        file.lock()
+            .with_context(|| format!("failed to lock {}", lock_path.display()))?;
+        Ok(file)
+    })
+    .await
+    .context("dictation server lock task failed")??;
+
+    // Re-check once we hold the lock so concurrent Borg processes share one server.
+    if let Some(record) = read_shared_server(runtime_dir) {
+        if record.matches(&installed, config.accelerator)
+            && endpoint_is_healthy(&record.base_url).await
+        {
+            config.base_url = record.base_url;
+            return Ok(LocalDictationBackend {
+                config,
+                _service: None,
+            });
+        }
+        // Release VRAM from a previously managed Parakeet server when switching
+        // models or accelerators.
+        terminate_managed_parakeet_pid(record.pid);
+    }
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .context("could not allocate a local Parakeet port")?
+        .local_addr()?
+        .port();
+    config.base_url = format!("http://127.0.0.1:{port}");
+    let log_path = runtime_dir.join("parakeet-server.log");
+    let log_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&log_path)
+        .with_context(|| format!("failed to open {}", log_path.display()))?;
+
+    let mut command = Command::new(&installed.server_bin);
+    command
+        .arg("--model")
+        .arg(&installed.model_path)
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(port.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log_file))
+        .kill_on_drop(false);
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+
+    let mut child = command.spawn().with_context(|| {
+        format!(
+            "failed to start the local Parakeet server {}",
+            installed.server_bin.display()
+        )
+    })?;
+
+    if let Err(error) = wait_for_endpoint(&config.base_url, &mut child).await {
+        child.kill().await.ok();
+        child.wait().await.ok();
+        if let Ok(output) = fs::read_to_string(&log_path)
+            && let Some(detail) = output.lines().rev().find(|line| !line.trim().is_empty())
+        {
+            return Err(error.context(format!("local Parakeet setup failed: {detail}")));
+        }
+        return Err(error);
+    }
+
+    let record = SharedServerRecord {
+        pid: child.id().unwrap_or(0),
+        port,
+        base_url: config.base_url.clone(),
+        server_bin: installed.server_bin,
+        model_path: installed.model_path,
+        accelerator: config.accelerator.id().to_string(),
+    };
+    write_shared_server(runtime_dir, &record)?;
+    Ok(LocalDictationBackend {
+        config,
+        _service: None,
+    })
+}
+
+async fn start_ephemeral_managed_backend(
     mut config: LocalDictationConfig,
     installed: InstalledDictation,
 ) -> Result<LocalDictationBackend> {
@@ -362,6 +549,71 @@ async fn start_managed_backend(
         config,
         _service: Some(LocalDictationService { _child: child }),
     })
+}
+
+fn read_shared_server(runtime_dir: &Path) -> Option<SharedServerRecord> {
+    let raw = fs::read_to_string(runtime_dir.join("server.json")).ok()?;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    SharedServerRecord::from_json(&value)
+}
+
+fn write_shared_server(runtime_dir: &Path, record: &SharedServerRecord) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(&record.to_json())?;
+    let mut temp = tempfile::NamedTempFile::new_in(runtime_dir).with_context(|| {
+        format!(
+            "failed to create dictation state file in {}",
+            runtime_dir.display()
+        )
+    })?;
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(runtime_dir.join("server.json"))
+        .map_err(|error| error.error)
+        .context("failed to persist shared dictation server state")?;
+    Ok(())
+}
+
+async fn endpoint_is_healthy(base_url: &str) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(250))
+        .build()
+    else {
+        return false;
+    };
+    client
+        .get(format!("{base_url}/health"))
+        .send()
+        .await
+        .is_ok_and(|response| response.status().is_success())
+}
+
+fn terminate_managed_parakeet_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else {
+            return;
+        };
+        if !String::from_utf8_lossy(&cmdline).contains("parakeet-server") {
+            return;
+        }
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = pid;
+    }
 }
 
 async fn ensure_installed(
@@ -748,6 +1000,14 @@ fn dictation_install_dir() -> Result<PathBuf> {
         .context("unable to determine a durable data directory for local dictation")
 }
 
+#[cfg(any(unix, windows))]
+fn dictation_runtime_dir() -> Result<PathBuf> {
+    dirs::runtime_dir()
+        .or_else(dirs::cache_dir)
+        .map(|path| path.join("borg").join("dictation"))
+        .context("unable to determine a runtime directory for local dictation")
+}
+
 async fn migrate_legacy_install(install_dir: &Path) -> Result<()> {
     let legacy_dir = dictation_cache_dir()?;
     migrate_legacy_install_from(&legacy_dir, install_dir).await
@@ -832,6 +1092,11 @@ fn dictation_cache_dir() -> Result<PathBuf> {
 
 #[cfg(not(any(unix, windows)))]
 fn dictation_install_dir() -> Result<PathBuf> {
+    bail!("automatic Parakeet dictation setup is not supported on this platform")
+}
+
+#[cfg(not(any(unix, windows)))]
+fn dictation_runtime_dir() -> Result<PathBuf> {
     bail!("automatic Parakeet dictation setup is not supported on this platform")
 }
 
@@ -1229,6 +1494,11 @@ impl LocalDictationRecorder {
         })
     }
 
+    /// Temporary WAV file currently receiving recorded microphone PCM frames.
+    pub fn audio_path(&self) -> &Path {
+        self.audio_path.as_ref()
+    }
+
     pub async fn finish_and_transcribe(mut self, config: LocalDictationConfig) -> Result<String> {
         if let Some(mut stdin) = self.child.stdin.take() {
             stdin.write_all(b"q\n").await.ok();
@@ -1259,21 +1529,36 @@ impl LocalDictationRecorder {
                             .downcast_ref::<DictationServerError>()
                             .is_some_and(|failure| failure.status.is_server_error())) =>
             {
+                let fallback_accel = if error
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_connect)
+                {
+                    config.accelerator
+                } else {
+                    DictationAccelerator::Auto
+                };
                 let installed = ensure_installed(
                     config.managed_model_path.as_deref(),
                     config.model_choice,
-                    DictationAccelerator::Auto,
+                    fallback_accel,
                     false,
                 )
                 .await?;
-                let fallback =
-                    start_managed_backend(config.for_managed_backend(), installed).await?;
+                let mut retry_config = config.for_managed_backend();
+                retry_config.accelerator = fallback_accel;
+                let fallback = start_managed_backend(retry_config, installed).await?;
                 transcribe(&fallback.config, self.audio_path.as_ref())
                     .await
                     .context("dictation retry on a fresh local server failed")
             }
             result => result,
         }
+    }
+
+    pub async fn abort(mut self) {
+        self.child.kill().await.ok();
+        self.child.wait().await.ok();
+        self.stderr_task.abort();
     }
 }
 
@@ -1377,7 +1662,16 @@ fn recorder_command(config: &LocalDictationConfig, output: &std::path::Path) -> 
         "automatic microphone capture is not supported on this platform; set \
          BORG_CLI_DICTATION_RECORD_COMMAND with an {{output}} placeholder"
     );
-    command.args(["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"]);
+    command.args([
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "pcm_s16le",
+        "-flush_packets",
+        "1",
+    ]);
     command.arg(output);
     Ok(command)
 }
@@ -1622,6 +1916,7 @@ mod tests {
             managed_model_path: None,
             model_choice: DictationModelId::DEFAULT,
             accelerator: DictationAccelerator::DEFAULT,
+            shared: true,
         }
     }
 
@@ -1878,5 +2173,42 @@ mod tests {
         }
         assert_eq!(DictationAccelerator::DEFAULT, DictationAccelerator::Auto);
         assert!(DictationAccelerator::Auto.available_on_platform());
+    }
+
+    #[tokio::test]
+    async fn shared_backend_reuses_matching_healthy_endpoint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}")
+                .await
+                .expect("write");
+        });
+
+        let installed = super::InstalledDictation {
+            server_bin: dir.path().join("parakeet-server"),
+            model_path: dir.path().join("model.gguf"),
+        };
+        let record = super::SharedServerRecord {
+            pid: 0,
+            port: addr.port(),
+            base_url: format!("http://{addr}"),
+            server_bin: installed.server_bin.clone(),
+            model_path: installed.model_path.clone(),
+            accelerator: DictationAccelerator::Vulkan.id().to_string(),
+        };
+        super::write_shared_server(dir.path(), &record).expect("write record");
+        assert!(record.matches(&installed, DictationAccelerator::Vulkan));
+        assert!(!record.matches(&installed, DictationAccelerator::Auto));
+
+        let config = default_config().with_accelerator(DictationAccelerator::Vulkan);
+        let backend = super::start_or_reuse_shared_backend(config, installed, dir.path())
+            .await
+            .expect("reuse healthy shared server");
+        assert_eq!(backend.config().base_url, format!("http://{addr}"));
+        server.await.expect("server");
     }
 }

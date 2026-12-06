@@ -59,6 +59,7 @@ impl Cli {
                 | "install"
                 | "capabilities"
                 | "image"
+                | "capture"
                 | "tools"
                 | "call"
                 | "extensions"
@@ -164,6 +165,8 @@ pub(crate) enum Command {
         #[arg(long)]
         session: Option<Uuid>,
     },
+    /// Capture a screenshot or multi-frame sequence, dictate a voice note, and send to a live session.
+    Capture(crate::capture::CaptureArgs),
     /// List session-scoped Borg and Blu capabilities as JSON.
     Tools {
         /// Show one capability by name.

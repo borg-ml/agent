@@ -45,11 +45,12 @@ pub(crate) enum SettingsSection {
     Names,
     Appearance,
     Notifications,
+    Capture,
     System,
 }
 
 impl SettingsSection {
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Agent,
         Self::Helpers,
         Self::Providers,
@@ -58,6 +59,7 @@ impl SettingsSection {
         Self::Names,
         Self::Appearance,
         Self::Notifications,
+        Self::Capture,
         Self::System,
     ];
 
@@ -71,6 +73,7 @@ impl SettingsSection {
             Self::Names => "Names & colours",
             Self::Appearance => "Appearance",
             Self::Notifications => "Notifications",
+            Self::Capture => "Capture",
             Self::System => "System",
         }
     }
@@ -85,6 +88,7 @@ impl SettingsSection {
             Self::Names => "How you and Borg appear in the conversation",
             Self::Appearance => "Language, cursor, icons and motion",
             Self::Notifications => "How Borg tells you it is done",
+            Self::Capture => "Screenshot, multi-frame burst, voice note and context hooks",
             Self::System => "Your machine, clipboard and imports",
         }
     }
@@ -183,6 +187,21 @@ pub(crate) enum SettingId {
     KeyHints,
     LanguageServers,
     Import,
+    CaptureTargetWorkspace,
+    CaptureScreenshotDir,
+    CaptureMode,
+    CaptureHoldButton,
+    CaptureRegionConfirm,
+    CaptureMultiframeTarget,
+    CaptureMultiframeFps,
+    CaptureMultiframeMaxFrames,
+    CaptureDictation,
+    CaptureSounds,
+    CaptureNotifications,
+    CaptureHud,
+    CaptureScrollSwitch,
+    CaptureContextFile,
+    CaptureContextCommand,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -259,6 +278,7 @@ pub(crate) struct SettingsValues {
     pub(crate) fallback_editable: bool,
     pub(crate) streaming_refresh_fps: u64,
     pub(crate) layout: borg_ui::preferences::LayoutPreferences,
+    pub(crate) capture: borg_ui::preferences::CapturePreferences,
 }
 
 const REFRESH_RATES: [u64; 7] = [30, 60, 90, 120, 144, 165, 240];
@@ -714,6 +734,138 @@ pub(crate) fn setting_rows(values: &SettingsValues) -> Vec<SettingRow> {
             "Bring threads and memory over from Codex, Claude Code, Claude Desktop or other apps. Originals stay untouched.",
             SettingControl::Action("Choose a source".to_string()),
         ),
+        row(
+            Id::CaptureTargetWorkspace,
+            Section::Capture,
+            "Target workspace",
+            "Live Borg workspace name or path for `borg capture` (blank = most recently active session).",
+            SettingControl::Text(values.capture.target_workspace.clone().unwrap_or_default()),
+        ),
+        row(
+            Id::CaptureMode,
+            Section::Capture,
+            "Capture mode",
+            "Auto uses tap for still screenshot and hold for multi-frame burst; or lock to one mode.",
+            choice(
+                &["Auto (tap / hold)", "Still only", "Multi-frame"],
+                Some(match values.capture.mode {
+                    borg_ui::preferences::CaptureMode::Auto => 0,
+                    borg_ui::preferences::CaptureMode::Still => 1,
+                    borg_ui::preferences::CaptureMode::Multiframe => 2,
+                }),
+            ),
+        ),
+        row(
+            Id::CaptureHoldButton,
+            Section::Capture,
+            "Hold button",
+            "Mouse side button watched on Linux for tap-vs-hold detection.",
+            choice(
+                &["MouseForward", "MouseBack", "Off"],
+                Some(match values.capture.hold_button {
+                    borg_ui::preferences::CaptureHoldButton::Forward => 0,
+                    borg_ui::preferences::CaptureHoldButton::Back => 1,
+                    borg_ui::preferences::CaptureHoldButton::None => 2,
+                }),
+            ),
+        ),
+        row(
+            Id::CaptureRegionConfirm,
+            Section::Capture,
+            "Region confirm",
+            "Off captures as soon as you release the drag; On keeps the selector confirmation step.",
+            toggle(values.capture.region_confirm),
+        ),
+        row(
+            Id::CaptureMultiframeTarget,
+            Section::Capture,
+            "Multi-frame surface",
+            "Focused display is fastest (~35 ms/frame); focused window crops to the active window.",
+            choice(
+                &["Focused display", "Focused window"],
+                Some(match values.capture.multiframe_target {
+                    borg_ui::preferences::CaptureMultiframeTarget::Full => 0,
+                    borg_ui::preferences::CaptureMultiframeTarget::Window => 1,
+                }),
+            ),
+        ),
+        row(
+            Id::CaptureMultiframeFps,
+            Section::Capture,
+            "Multi-frame FPS",
+            "Frames captured per second while holding the button (1–10).",
+            SettingControl::Text(values.capture.multiframe_fps.to_string()),
+        ),
+        row(
+            Id::CaptureMultiframeMaxFrames,
+            Section::Capture,
+            "Max attached frames",
+            "Maximum frames attached per multi-frame prompt (2–16); longer holds subsample evenly.",
+            SettingControl::Text(values.capture.multiframe_max_frames.to_string()),
+        ),
+        row(
+            Id::CaptureDictation,
+            Section::Capture,
+            "Voice dictation",
+            "Start Borg's warm local GPU dictation after capturing; press the hotkey again to stop and send.",
+            toggle(values.capture.dictation),
+        ),
+        row(
+            Id::CaptureSounds,
+            Section::Capture,
+            "Capture sounds",
+            "Play crisp audio cues when recording starts, stops, or delivers.",
+            toggle(values.capture.sounds),
+        ),
+        row(
+            Id::CaptureHud,
+            Section::Capture,
+            "Recording HUD",
+            "Show the floating Wayland recording HUD with thumbnail, live mic meter, and target session switcher.",
+            toggle(values.capture.hud),
+        ),
+        row(
+            Id::CaptureScrollSwitch,
+            Section::Capture,
+            "Scroll session switch",
+            "Use the mouse wheel while recording to cycle between multiple open sessions in the target workspace.",
+            choice(
+                &["Anywhere while recording", "Hover HUD only", "Off"],
+                Some(match values.capture.scroll_switch {
+                    borg_ui::preferences::CaptureScrollSwitch::Global => 0,
+                    borg_ui::preferences::CaptureScrollSwitch::HudOnly => 1,
+                    borg_ui::preferences::CaptureScrollSwitch::Off => 2,
+                }),
+            ),
+        ),
+        row(
+            Id::CaptureNotifications,
+            Section::Capture,
+            "Capture notifications",
+            "Show desktop notifications while recording, transcribing, and sending (also fallback without HUD).",
+            toggle(values.capture.notifications),
+        ),
+        row(
+            Id::CaptureScreenshotDir,
+            Section::Capture,
+            "Screenshot directory",
+            "Where `borg capture` saves screenshots and multi-frame bursts (blank = default Screenshots dir).",
+            SettingControl::Text(values.capture.screenshot_dir.clone().unwrap_or_default()),
+        ),
+        row(
+            Id::CaptureContextFile,
+            Section::Capture,
+            "Context state file",
+            "Optional live JSON/text file (e.g. game camera/coords/FPS) attached to captures; blank also checks <workspace>/.borg/capture-context.json.",
+            SettingControl::Text(values.capture.context_file.clone().unwrap_or_default()),
+        ),
+        row(
+            Id::CaptureContextCommand,
+            Section::Capture,
+            "Context hook command",
+            "Optional shell command whose stdout is attached as structured capture context.",
+            SettingControl::Text(values.capture.context_command.clone().unwrap_or_default()),
+        ),
     ];
     rows.extend(helper_rows(
         HelperKind::Commit,
@@ -899,6 +1051,47 @@ fn choice_action(row: &SettingRow, index: usize) -> Option<UiAction> {
         },
         Id::AutoCopy => UiAction::SetAutoCopySelection(on),
         Id::KeyHints => UiAction::SetKeyHints(on),
+        Id::CaptureMode => {
+            UiAction::UpdateCaptureSetting(crate::CaptureSettingChange::Mode(match index {
+                1 => borg_ui::preferences::CaptureMode::Still,
+                2 => borg_ui::preferences::CaptureMode::Multiframe,
+                _ => borg_ui::preferences::CaptureMode::Auto,
+            }))
+        }
+        Id::CaptureHoldButton => {
+            UiAction::UpdateCaptureSetting(crate::CaptureSettingChange::HoldButton(match index {
+                1 => borg_ui::preferences::CaptureHoldButton::Back,
+                2 => borg_ui::preferences::CaptureHoldButton::None,
+                _ => borg_ui::preferences::CaptureHoldButton::Forward,
+            }))
+        }
+        Id::CaptureRegionConfirm => {
+            UiAction::UpdateCaptureSetting(crate::CaptureSettingChange::RegionConfirm(on))
+        }
+        Id::CaptureMultiframeTarget => UiAction::UpdateCaptureSetting(
+            crate::CaptureSettingChange::MultiframeTarget(if index == 1 {
+                borg_ui::preferences::CaptureMultiframeTarget::Window
+            } else {
+                borg_ui::preferences::CaptureMultiframeTarget::Full
+            }),
+        ),
+        Id::CaptureDictation => {
+            UiAction::UpdateCaptureSetting(crate::CaptureSettingChange::Dictation(on))
+        }
+        Id::CaptureSounds => {
+            UiAction::UpdateCaptureSetting(crate::CaptureSettingChange::Sounds(on))
+        }
+        Id::CaptureHud => UiAction::UpdateCaptureSetting(crate::CaptureSettingChange::Hud(on)),
+        Id::CaptureScrollSwitch => {
+            UiAction::UpdateCaptureSetting(crate::CaptureSettingChange::ScrollSwitch(match index {
+                1 => borg_ui::preferences::CaptureScrollSwitch::HudOnly,
+                2 => borg_ui::preferences::CaptureScrollSwitch::Off,
+                _ => borg_ui::preferences::CaptureScrollSwitch::Global,
+            }))
+        }
+        Id::CaptureNotifications => {
+            UiAction::UpdateCaptureSetting(crate::CaptureSettingChange::Notifications(on))
+        }
         _ => return None,
     })
 }
@@ -1337,6 +1530,56 @@ impl SettingsScreen {
                     _ => UiAction::SetRecentDirectoryLimit(number),
                 };
                 return SettingsEffect::Apply(Box::new(action));
+            }
+            SettingId::CaptureMultiframeFps | SettingId::CaptureMultiframeMaxFrames => {
+                let (min, max) = if id == SettingId::CaptureMultiframeFps {
+                    (
+                        borg_ui::preferences::MIN_CAPTURE_MULTIFRAME_FPS,
+                        borg_ui::preferences::MAX_CAPTURE_MULTIFRAME_FPS,
+                    )
+                } else {
+                    (
+                        borg_ui::preferences::MIN_CAPTURE_MULTIFRAME_FRAMES,
+                        borg_ui::preferences::MAX_CAPTURE_MULTIFRAME_FRAMES,
+                    )
+                };
+                let Ok(number) = value.parse::<u8>() else {
+                    self.error = Some(format!("Enter a number from {min} to {max}."));
+                    self.editing = Some((id, value.to_string()));
+                    return SettingsEffect::None;
+                };
+                if !(min..=max).contains(&number) {
+                    self.error = Some(format!("Enter a number from {min} to {max}."));
+                    self.editing = Some((id, value.to_string()));
+                    return SettingsEffect::None;
+                }
+                self.error = None;
+                let change = if id == SettingId::CaptureMultiframeFps {
+                    crate::CaptureSettingChange::MultiframeFps(number)
+                } else {
+                    crate::CaptureSettingChange::MultiframeMaxFrames(number)
+                };
+                return SettingsEffect::Apply(Box::new(UiAction::UpdateCaptureSetting(change)));
+            }
+            SettingId::CaptureTargetWorkspace
+            | SettingId::CaptureScreenshotDir
+            | SettingId::CaptureContextFile
+            | SettingId::CaptureContextCommand => {
+                let optional = (!value.is_empty()).then(|| value.to_string());
+                let change = match id {
+                    SettingId::CaptureTargetWorkspace => {
+                        crate::CaptureSettingChange::TargetWorkspace(optional)
+                    }
+                    SettingId::CaptureScreenshotDir => {
+                        crate::CaptureSettingChange::ScreenshotDir(optional)
+                    }
+                    SettingId::CaptureContextFile => {
+                        crate::CaptureSettingChange::ContextFile(optional)
+                    }
+                    _ => crate::CaptureSettingChange::ContextCommand(optional),
+                };
+                self.error = None;
+                return SettingsEffect::Apply(Box::new(UiAction::UpdateCaptureSetting(change)));
             }
             SettingId::UserLabel | SettingId::AssistantLabel => {
                 if value.is_empty() {
@@ -2380,6 +2623,7 @@ mod tests {
             fallback_editable: true,
             streaming_refresh_fps: 120,
             layout: Default::default(),
+            capture: Default::default(),
         }
     }
 

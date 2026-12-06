@@ -2,6 +2,8 @@ mod acp;
 mod agent_config;
 mod agent_mcp;
 mod bug;
+mod capture;
+mod capture_hud;
 mod cli;
 mod collab;
 mod customization;
@@ -226,6 +228,7 @@ async fn run() -> Result<()> {
         Command::Update(args) => updater::run(args).await,
         Command::Capabilities(args) => print_capabilities(args),
         Command::Image { files, session } => image_delivery::run(files, session).await,
+        Command::Capture(args) => capture::run(args).await,
         Command::Tools {
             search: Some(query),
             limit,

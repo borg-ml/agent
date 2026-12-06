@@ -987,6 +987,25 @@ impl std::fmt::Debug for PrivateInputAnswer {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureSettingChange {
+    TargetWorkspace(Option<String>),
+    ScreenshotDir(Option<String>),
+    Mode(borg_ui::preferences::CaptureMode),
+    HoldButton(borg_ui::preferences::CaptureHoldButton),
+    RegionConfirm(bool),
+    MultiframeTarget(borg_ui::preferences::CaptureMultiframeTarget),
+    MultiframeFps(u8),
+    MultiframeMaxFrames(u8),
+    Dictation(bool),
+    Sounds(bool),
+    Notifications(bool),
+    Hud(bool),
+    ScrollSwitch(borg_ui::preferences::CaptureScrollSwitch),
+    ContextFile(Option<String>),
+    ContextCommand(Option<String>),
+}
+
 #[derive(Debug)]
 pub enum UiAction {
     None,
@@ -1160,6 +1179,7 @@ pub enum UiAction {
     SetAutoCopySelection(bool),
     SetKeyHints(bool),
     SetIconStyle(IconStyle),
+    UpdateCaptureSetting(CaptureSettingChange),
     /// Completes the enable-dictation flow: persist model/accelerator/icon,
     /// mark dictation enabled, and optionally begin recording (which prompts
     /// the OS for microphone access). Settings only configure; the mic starts recording.
@@ -2052,6 +2072,7 @@ pub struct BorgTerminal {
     subscription_sign_in: Option<(borg_provider::subscriptions::Lane, crate::settings::SignIn)>,
     /// True once the enable-dictation flow has completed (mirrors the durable
     /// preference); gates whether the dictation key records or opens the flow.
+    capture_preferences: borg_ui::preferences::CapturePreferences,
     dictation_enabled: bool,
     /// Set while the model/accelerator/icon pickers are chained together as the
     /// enable-dictation flow, so the final icon choice emits one combined
@@ -3577,6 +3598,7 @@ impl BorgTerminal {
             pending_model: None,
             awaiting_first_login: false,
             subscription_sign_in: None,
+            capture_preferences: borg_ui::preferences::CapturePreferences::default(),
             dictation_enabled: false,
             dictation_enable_flow: false,
             dictation_model: None,
@@ -7224,6 +7246,7 @@ impl BorgTerminal {
                 show_footer: self.show_footer,
                 recent_directory_limit: self.recent_directory_limit,
             },
+            capture: self.capture_preferences.clone(),
         }
     }
 
@@ -7895,6 +7918,13 @@ impl BorgTerminal {
         self.show_footer = preferences.show_footer;
         self.recent_directory_limit = preferences.recent_directory_limit;
         self.invalidate_transcript_render_cache();
+    }
+
+    pub fn set_capture_preferences(
+        &mut self,
+        preferences: &borg_ui::preferences::CapturePreferences,
+    ) {
+        self.capture_preferences = preferences.clone();
     }
 
     pub fn set_ui_language(&mut self, language: UiLanguage) {

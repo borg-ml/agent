@@ -3,10 +3,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex, OnceLock,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicI64, AtomicUsize, Ordering},
 };
 
 use anyhow::{Context, Result, bail};
+use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
@@ -883,14 +884,15 @@ fn write_local_session_owner_metadata(sessions_dir: &Path, session_id: Uuid) -> 
 }
 
 /// A legacy owner can answer the probe without publishing viewer presence.
-pub(crate) struct LocalSessionControlStatus {
+pub struct LocalSessionControlStatus {
     pub attached_viewers: Option<usize>,
+    /// Last time a human interactively focused or used a UI attached to this session.
+    /// Never advanced by background agent streaming or tool output.
+    pub last_focus_at: Option<DateTime<Utc>>,
 }
 
 #[cfg(unix)]
-pub(crate) async fn session_control_status(
-    socket_path: &Path,
-) -> Option<LocalSessionControlStatus> {
+pub async fn session_control_status(socket_path: &Path) -> Option<LocalSessionControlStatus> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
 
@@ -902,11 +904,17 @@ pub(crate) async fn session_control_status(
         stream.take(4096).read_to_end(&mut response).await?;
         let response: serde_json::Value = serde_json::from_slice(&response)?;
         if response.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+            let last_focus_at = response
+                .get("last_focus_ms")
+                .and_then(serde_json::Value::as_i64)
+                .filter(|ms| *ms > 0)
+                .and_then(|ms| Utc.timestamp_millis_opt(ms).single());
             return Ok::<_, anyhow::Error>(Some(LocalSessionControlStatus {
                 attached_viewers: response
                     .get("attached_viewers")
                     .and_then(serde_json::Value::as_u64)
                     .and_then(|count| usize::try_from(count).ok()),
+                last_focus_at,
             }));
         }
         // Older owners reject the probe before decoding a command. This proves
@@ -917,6 +925,7 @@ pub(crate) async fn session_control_status(
             .filter(|error| error.starts_with("missing field `type`"))
             .map(|_| LocalSessionControlStatus {
                 attached_viewers: None,
+                last_focus_at: None,
             }))
     };
     tokio::time::timeout(std::time::Duration::from_millis(250), probe)
@@ -926,11 +935,30 @@ pub(crate) async fn session_control_status(
 }
 
 #[cfg(not(unix))]
-pub(crate) async fn session_control_status(
-    _socket_path: &Path,
-) -> Option<LocalSessionControlStatus> {
+pub async fn session_control_status(_socket_path: &Path) -> Option<LocalSessionControlStatus> {
     None
 }
+
+/// Notify a local session owner that a human just focused or interacted with an
+/// attached UI for this session. Best-effort with a tight timeout.
+#[cfg(unix)]
+pub async fn record_local_session_focus(socket_path: &Path) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+
+    let notify = async {
+        let mut stream = UnixStream::connect(socket_path).await?;
+        stream.write_all(b"{\"focus\":true}").await?;
+        stream.shutdown().await?;
+        let mut response = Vec::new();
+        stream.take(512).read_to_end(&mut response).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(150), notify).await;
+}
+
+#[cfg(not(unix))]
+pub async fn record_local_session_focus(_socket_path: &Path) {}
 
 /// Whether the control server answers a bounded probe. Current owners also
 /// check their command receiver; connecting alone can hit an unserviced listener.
@@ -999,6 +1027,7 @@ pub async fn send_local_session_command(
 pub struct LocalSessionControlServer {
     task: tokio::task::JoinHandle<()>,
     attached_viewers: Arc<AtomicUsize>,
+    last_human_focus_ms: Arc<AtomicI64>,
     live: Arc<Mutex<LocalLivePublisher>>,
     shutdown: watch::Sender<bool>,
 }
@@ -1062,6 +1091,8 @@ impl LocalSessionControlServer {
     pub fn has_attached_viewers(&self) -> bool {
         false
     }
+
+    pub fn record_human_focus(&self) {}
 
     pub fn publish_live_event(&self, _event: &SessionEvent) {}
 
@@ -1185,6 +1216,8 @@ impl LocalSessionControlServer {
         let task_socket_path = socket_path.clone();
         let attached_viewers = Arc::new(AtomicUsize::new(0));
         let task_attached_viewers = Arc::clone(&attached_viewers);
+        let last_human_focus_ms = Arc::new(AtomicI64::new(0));
+        let task_last_human_focus_ms = Arc::clone(&last_human_focus_ms);
         let (live_events, _) = broadcast::channel(LOCAL_LIVE_EVENT_BUFFER);
         let live = Arc::new(Mutex::new(LocalLivePublisher {
             events: live_events,
@@ -1220,6 +1253,7 @@ impl LocalSessionControlServer {
                                     prompt_admissions,
                                     store,
                                     Arc::clone(&task_attached_viewers),
+                                    Arc::clone(&task_last_human_focus_ms),
                                 ));
                             }
                             Err(error) => {
@@ -1325,6 +1359,7 @@ impl LocalSessionControlServer {
         Ok(Self {
             task,
             attached_viewers,
+            last_human_focus_ms,
             live,
             shutdown,
         })
@@ -1332,6 +1367,12 @@ impl LocalSessionControlServer {
 
     pub fn has_attached_viewers(&self) -> bool {
         self.attached_viewers.load(Ordering::Acquire) > 0
+    }
+
+    /// Record interactive human focus/input on an owned UI for this session.
+    pub fn record_human_focus(&self) {
+        self.last_human_focus_ms
+            .store(Utc::now().timestamp_millis(), Ordering::Release);
     }
 
     pub fn publish_live_event(&self, event: &SessionEvent) {
@@ -1383,6 +1424,7 @@ fn encode_live_frame(frame: &LocalLiveFrame) -> Result<Vec<u8>> {
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 async fn handle_control_connection(
     mut stream: tokio::net::UnixStream,
     session_id: Uuid,
@@ -1391,6 +1433,7 @@ async fn handle_control_connection(
     prompt_admissions: Option<Arc<Mutex<HashSet<Uuid>>>>,
     store: Option<Arc<dyn SessionStore>>,
     attached_viewers: Arc<AtomicUsize>,
+    last_human_focus_ms: Arc<AtomicI64>,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1406,7 +1449,16 @@ async fn handle_control_connection(
         );
         if payload == b"{\"probe\":true}" {
             anyhow::ensure!(!commands.is_closed(), "session owner stopped");
-            return Ok(Some(attached_viewers.load(Ordering::Acquire)));
+            let focus_ms = last_human_focus_ms.load(Ordering::Acquire);
+            return Ok(Some((
+                attached_viewers.load(Ordering::Acquire),
+                (focus_ms > 0).then_some(focus_ms),
+            )));
+        }
+        if payload == b"{\"focus\":true}" {
+            anyhow::ensure!(!commands.is_closed(), "session owner stopped");
+            last_human_focus_ms.store(Utc::now().timestamp_millis(), Ordering::Release);
+            return Ok(None);
         }
         let command: HostCommand = serde_json::from_slice(&payload)?;
         if command.session_id() != Some(session_id) {
@@ -1574,11 +1626,18 @@ async fn handle_control_connection(
             .send(command)
             .await
             .map_err(|_| anyhow::anyhow!("session owner stopped"))?;
-        Result::<Option<usize>>::Ok(None)
+        Result::<Option<(usize, Option<i64>)>>::Ok(None)
     }
     .await;
     let response = match result {
-        Ok(Some(attached_viewers)) => {
+        Ok(Some((attached_viewers, Some(last_focus_ms)))) => {
+            serde_json::json!({
+                "ok": true,
+                "attached_viewers": attached_viewers,
+                "last_focus_ms": last_focus_ms,
+            })
+        }
+        Ok(Some((attached_viewers, None))) => {
             serde_json::json!({ "ok": true, "attached_viewers": attached_viewers })
         }
         Ok(None) => serde_json::json!({ "ok": true }),
@@ -3488,6 +3547,38 @@ mod tests {
                 .attached_viewers,
             Some(0)
         );
+    }
+
+    #[tokio::test]
+    async fn human_focus_is_published_via_direct_and_socket_updates() {
+        let root = short_socket_tempdir();
+        let session_id = Uuid::new_v4();
+        let journal_path = root.path().join(format!("{session_id}.lock"));
+        let socket_path = session_control_socket_path(root.path(), session_id);
+        let writer = SessionWriterLease::try_acquire(&journal_path)
+            .unwrap()
+            .unwrap();
+        let (owner_tx, _owner_rx) = mpsc::channel(1);
+        let server =
+            LocalSessionControlServer::start(socket_path.clone(), session_id, &writer, owner_tx)
+                .unwrap();
+
+        let initial = session_control_status(&socket_path).await.unwrap();
+        assert_eq!(initial.last_focus_at, None);
+
+        server.record_human_focus();
+        let after_direct = session_control_status(&socket_path).await.unwrap();
+        let first_focus = after_direct
+            .last_focus_at
+            .expect("direct human focus should publish timestamp");
+
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        record_local_session_focus(&socket_path).await;
+        let after_socket = session_control_status(&socket_path).await.unwrap();
+        let second_focus = after_socket
+            .last_focus_at
+            .expect("socket human focus should publish timestamp");
+        assert!(second_focus >= first_focus);
     }
 
     #[tokio::test(start_paused = true)]
