@@ -17,9 +17,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::{
-    ModelCompactionResult, ModelMessage, ModelToolCall, ModelTurnRequest, ModelTurnResult,
-    PromptCacheRefresh, ProviderAttemptTrace, ProviderCallError, ProviderInvocation,
-    ProviderProgress, ProviderProgressStream, StreamedToolAction, apply_provider_request_timeout,
+    ModelCompactionResult, ModelGateway, ModelMessage, ModelToolCall, ModelTurnRequest,
+    ModelTurnResult, PromptCacheRefresh, ProviderAttemptTrace, ProviderCallError,
+    ProviderInvocation, ProviderProgress, ProviderProgressStream, StreamedToolAction,
+    apply_provider_request_timeout, read_provider_error_response_text,
 };
 
 const ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
@@ -857,6 +858,225 @@ impl CodexModelProvider {
             }
         }
         self.request_body_with_capabilities(request, capabilities, subscription_only)
+    }
+
+    /// Execute one Responses-API turn against an arbitrary Bearer-authenticated
+    /// gateway (such as OpenCode Go models whose catalog declares
+    /// `recommended_api == "responses"`).
+    pub async fn model_turn_via_gateway(
+        &self,
+        mut request: ModelTurnRequest,
+        progress: Option<UnboundedSender<ProviderProgress>>,
+        gateway: &ModelGateway,
+    ) -> std::result::Result<ModelTurnResult, ProviderCallError> {
+        request
+            .request_id
+            .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+        let label = gateway
+            .label
+            .clone()
+            .unwrap_or_else(|| "openai-responses".to_string());
+        let started = Instant::now();
+        let mut trace = ProviderAttemptTrace {
+            invocation: ProviderInvocation {
+                provider_label: label.clone(),
+                executable: gateway.endpoint.clone(),
+                args: Vec::new(),
+                cwd: None,
+                model: Some(self.model.clone()),
+                effort: (!self.effort.trim().is_empty()).then(|| self.effort.clone()),
+            },
+            exit_status: None,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        let account_identity = format!("gateway:{label}");
+        let body = match self.gateway_request_body(&mut request, &account_identity) {
+            Ok(body) => body,
+            Err(error) => {
+                let message = error.to_string();
+                trace.exit_status = Some(1);
+                trace.stderr = message.clone();
+                return Err(ProviderCallError {
+                    message,
+                    trace: Box::new(trace),
+                    session_id: None,
+                    kind: super::ProviderErrorKind::Unknown,
+                });
+            }
+        };
+        publish_model_audit(
+            progress.as_ref(),
+            "native_model_request",
+            json!({
+                "request_id": request.request_id,
+                "session_id": request.session_id,
+                "protocol": "openai_responses",
+                "gateway": label,
+                "model": self.model,
+                "effort": (!self.effort.trim().is_empty()).then_some(self.effort.as_str()),
+                "reasoning": body.get("reasoning"),
+            }),
+        );
+        let client = match model_http_client(&account_identity) {
+            Ok(client) => client,
+            Err(error) => {
+                let message = error.to_string();
+                trace.exit_status = Some(1);
+                trace.stderr = message.clone();
+                return Err(ProviderCallError {
+                    message,
+                    trace: Box::new(trace),
+                    session_id: None,
+                    kind: super::ProviderErrorKind::Unknown,
+                });
+            }
+        };
+        let mut http = client
+            .post(&gateway.endpoint)
+            .header("Accept", "text/event-stream")
+            .json(&body);
+        if !gateway.bearer_token.trim().is_empty() {
+            http = http.bearer_auth(gateway.bearer_token.trim());
+        }
+        for (name, value) in &gateway.headers {
+            http = http.header(name, value);
+        }
+        if let Some(id) = &request.request_id {
+            http = http.header("X-Client-Request-Id", id);
+        }
+        let send_started = Instant::now();
+        let response = match apply_provider_request_timeout(http).send().await {
+            Ok(response) => response,
+            Err(error) => {
+                let err = anyhow::Error::new(error.without_url());
+                let message = format!("{label} request failed: {err:#}");
+                trace.exit_status = Some(1);
+                trace.stderr = message.clone();
+                return Err(ProviderCallError {
+                    message,
+                    trace: Box::new(trace),
+                    session_id: None,
+                    kind: crate::provider::classify_provider_error(&err),
+                });
+            }
+        };
+        let status = response.status();
+        publish_model_audit(
+            progress.as_ref(),
+            "native_model_transport",
+            json!({
+                "request_id": request.request_id,
+                "attempt": 1,
+                "phase": "response_headers",
+                "send_ms": crate::runtime::elapsed_millis_u64(send_started),
+                "status": status.as_u16(),
+            }),
+        );
+        if !status.is_success() {
+            let raw_text = read_provider_error_response_text(response)
+                .await
+                .unwrap_or_else(|error| error.to_string());
+            let message = format!("{label} request failed with HTTP {status}: {raw_text}");
+            trace.exit_status = Some(1);
+            trace.stderr = message.clone();
+            return Err(ProviderCallError {
+                message,
+                trace: Box::new(trace),
+                session_id: None,
+                kind: super::openai_compatible::compatible_provider_error_kind(
+                    &raw_text,
+                    status.as_u16(),
+                ),
+            });
+        }
+        match self
+            .read_stream(response, progress.as_ref(), request.request_id.as_deref())
+            .await
+        {
+            Ok((mut message, raw_response)) => {
+                if let ModelMessage::Assistant {
+                    provider_state:
+                        Some(ModelProviderState::OpenAiResponses {
+                            account_identity: state_account,
+                            request_model,
+                            request_effort,
+                            effective_effort,
+                            ..
+                        }),
+                    ..
+                } = &mut message
+                {
+                    *state_account = Some(account_identity);
+                    *request_model = Some(self.model.clone());
+                    *request_effort = body
+                        .get("reasoning")
+                        .and_then(|r| r.get("effort"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    *effective_effort =
+                        (!self.effort.trim().is_empty()).then(|| self.wire_effort().to_owned());
+                }
+                trace.exit_status = Some(0);
+                let has_tools = matches!(
+                    &message,
+                    ModelMessage::Assistant { tool_calls, .. } if !tool_calls.is_empty()
+                );
+                let finish_reason = if response_hit_output_limit(&raw_response)
+                    || response_completed_without_answer(&raw_response)
+                {
+                    "length"
+                } else if has_tools {
+                    "tool_calls"
+                } else {
+                    "stop"
+                };
+                Ok(ModelTurnResult {
+                    message,
+                    finish_reason: finish_reason.into(),
+                    usage: ProviderCallUsage {
+                        duration_ms: crate::runtime::elapsed_millis_u64(started),
+                        context_window_tokens: gateway.context_window_tokens,
+                        cost_basis: if gateway.label.as_deref()
+                            == Some(super::opencode_model::LABEL)
+                        {
+                            CostBasis::SubscriptionEquivalent
+                        } else {
+                            CostBasis::Unavailable
+                        },
+                        ..response_usage(&raw_response)
+                    },
+                    raw_response,
+                    trace,
+                })
+            }
+            Err(error) => {
+                let message = error.to_string();
+                trace.exit_status = Some(1);
+                trace.stderr = message.clone();
+                Err(ProviderCallError {
+                    message,
+                    trace: Box::new(trace),
+                    session_id: None,
+                    kind: crate::provider::classify_provider_error(&error),
+                })
+            }
+        }
+    }
+
+    fn gateway_request_body(
+        &self,
+        request: &mut ModelTurnRequest,
+        account_identity: &str,
+    ) -> Result<Value> {
+        let mut body = self.request_body_for_account(request, account_identity, None, false)?;
+        let effort = self.effort.trim();
+        if (effort.is_empty() || effort.eq_ignore_ascii_case("none"))
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.remove("reasoning");
+        }
+        Ok(body)
     }
 
     #[cfg(test)]
@@ -4172,5 +4392,66 @@ mod tests {
             untyped,
             "status=unknown output_items=2 item_types[other=1,unknown=1]"
         );
+    }
+
+    #[test]
+    fn gateway_responses_request_serializes_json_tool_output_as_string_and_omits_empty_effort() {
+        let provider = CodexModelProvider {
+            model: "subq-savant-1.4-free".into(),
+            effort: String::new(),
+        };
+        let tool_json = r#"{"runtime":"python","stdout":"hello","exit_code":0}"#.to_string();
+        let mut request = ModelTurnRequest {
+            messages: vec![
+                ModelMessage::System {
+                    content: "You are Borg.".into(),
+                },
+                ModelMessage::User {
+                    content: "check it".into(),
+                    attachments: Vec::new(),
+                },
+                ModelMessage::Assistant {
+                    content: Some("Checking.".into()),
+                    reasoning_content: None,
+                    reasoning_details: None,
+                    tool_calls: vec![ModelToolCall {
+                        id: "call_1".into(),
+                        kind: "function".into(),
+                        function: borg_core::ModelFunctionCall {
+                            name: "runtime_exec".into(),
+                            arguments: r#"{"code":"print(1)"}"#.into(),
+                        },
+                    }],
+                    provider_state: None,
+                },
+                ModelMessage::Tool {
+                    tool_call_id: "call_1".into(),
+                    content: tool_json.clone(),
+                    attachments: Vec::new(),
+                },
+            ],
+            tools: Vec::new(),
+            session_id: Some("sess-1".into()),
+            prompt_cache_key: Some("sess-1".into()),
+            request_id: None,
+            output_schema: None,
+            fast: false,
+            ultrafast: false,
+            turn_routing: Default::default(),
+        };
+        let body = provider
+            .gateway_request_body(&mut request, "gateway:opencode-go")
+            .expect("gateway responses body");
+        assert!(
+            body.get("reasoning").is_none(),
+            "empty effort must omit reasoning object"
+        );
+        let input = body["input"].as_array().expect("input array");
+        let output_item = input
+            .iter()
+            .find(|item| item["type"] == "function_call_output")
+            .expect("function_call_output item");
+        assert_eq!(output_item["call_id"], "call_1");
+        assert_eq!(output_item["output"].as_str(), Some(tool_json.as_str()));
     }
 }

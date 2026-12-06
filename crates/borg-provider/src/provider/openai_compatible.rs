@@ -2025,7 +2025,7 @@ fn stable_hash(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn compatible_provider_error_kind(body: &str, status: u16) -> ProviderErrorKind {
+pub(super) fn compatible_provider_error_kind(body: &str, status: u16) -> ProviderErrorKind {
     // A body too large for the endpoint is a deterministic refusal: a resend is
     // byte-identical, so retrying it can only repeat the same answer. Shrinking the
     // request is the one remedy that can succeed, and the context-length recovery
@@ -2037,6 +2037,13 @@ fn compatible_provider_error_kind(body: &str, status: u16) -> ProviderErrorKind 
     if status == 413 || super::chat_stream::provider_error_is_context_length(body) {
         return ProviderErrorKind::ContextLength;
     }
+    // HTTP 400 / 422 are deterministic client/request-schema rejections even
+    // when a gateway wraps them inside `"type":"server_error"` (e.g. OpenCode Go
+    // wrapping upstream `[validation_error]` or VLM refusals). Retrying a
+    // byte-identical rejected payload cannot succeed.
+    if matches!(status, 400 | 422) {
+        return ProviderErrorKind::Unknown;
+    }
     let compact = body
         .chars()
         .filter(|character| !character.is_ascii_whitespace())
@@ -2044,15 +2051,17 @@ fn compatible_provider_error_kind(body: &str, status: u16) -> ProviderErrorKind 
     let declares_server_error = [r#""type":"server_error""#, r#""code":"server_error""#]
         .iter()
         .any(|marker| compact.contains(marker));
-    // The same gateway also labels a deterministic request refusal as a
-    // server error: an image sent to a text-only model answers 400 with
-    // `"type":"server_error"` and the refusal named in the message. A resend
-    // of that request is byte-identical, so unlike an upstream blip it can
-    // never clear, and the declared type must not make it retryable.
     let lower = compact.to_ascii_lowercase();
-    let names_request_refusal = ["notavlm", "text-onlyprompts", "invalidimageorvideoinput"]
-        .iter()
-        .any(|marker| lower.contains(marker));
+    let names_request_refusal = [
+        "notavlm",
+        "text-onlyprompts",
+        "invalidimageorvideoinput",
+        "validation_error",
+        "validationfailed",
+        "invalid_request_error",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker));
     if declares_server_error && !names_request_refusal {
         ProviderErrorKind::ConnectionLost
     } else {
@@ -2150,6 +2159,8 @@ fn stream_error_kind(message: &str) -> ProviderErrorKind {
         "content policy",
         "moderation",
         "invalid request",
+        "validation_error",
+        "validation failed",
     ]
     .iter()
     .any(|needle| text.contains(needle))
@@ -3646,6 +3657,21 @@ mod tests {
                 400
             ),
             ProviderErrorKind::Unknown
+        );
+        // Verbatim HTTP 400 upstream schema validation error wrapped as
+        // `server_error` by OpenCode Go: deterministic, must never retry.
+        assert_eq!(
+            compatible_provider_error_kind(
+                r#"{"error":{"message":"Upstream request failed: [validation_error] Validation failed: input/5/output: must be string; input/5/output: must be array; input/5/output: must match a schema in anyOf","type":"server_error","param":null,"code":"upstream_error"}}"#,
+                400
+            ),
+            ProviderErrorKind::Unknown
+        );
+        assert_eq!(
+            stream_error_kind(
+                "Upstream request failed: [validation_error] Validation failed: input/5/output: must be string"
+            ),
+            ProviderErrorKind::Fatal
         );
         // Verbatim from a failed compaction on opencode-go: unclassified, the
         // in-place compaction gave up instead of folding history in chunks.

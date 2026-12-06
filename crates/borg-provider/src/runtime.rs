@@ -289,6 +289,76 @@ impl DynamicModelEntry {
 
 static OPENROUTER_MODEL_ENTRIES: OnceLock<RwLock<Vec<DynamicModelEntry>>> = OnceLock::new();
 static OPENCODE_GO_MODEL_ENTRIES: OnceLock<RwLock<Vec<DynamicModelEntry>>> = OnceLock::new();
+static OPENCODE_GO_WIRE_ROUTES: OnceLock<
+    RwLock<std::collections::BTreeMap<String, OpenCodeGoWireRoute>>,
+> = OnceLock::new();
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenCodeGoWireRoute {
+    pub recommended_api: String,
+    pub base_url: Option<String>,
+}
+
+pub fn opencode_go_wire_route(wire_model: &str) -> Option<OpenCodeGoWireRoute> {
+    OPENCODE_GO_WIRE_ROUTES
+        .get_or_init(|| RwLock::new(std::collections::BTreeMap::new()))
+        .read()
+        .ok()
+        .and_then(|routes| routes.get(wire_model).cloned())
+}
+
+pub fn set_opencode_go_wire_routes(
+    routes: std::collections::BTreeMap<String, OpenCodeGoWireRoute>,
+) {
+    if let Ok(mut current) = OPENCODE_GO_WIRE_ROUTES
+        .get_or_init(|| RwLock::new(std::collections::BTreeMap::new()))
+        .write()
+    {
+        *current = routes;
+    }
+}
+
+pub(crate) fn opencode_go_wire_routes_from_response(
+    payload: &serde_json::Value,
+) -> std::collections::BTreeMap<String, OpenCodeGoWireRoute> {
+    let mut routes = std::collections::BTreeMap::new();
+    let Some(data) = payload.get("data").and_then(serde_json::Value::as_array) else {
+        return routes;
+    };
+    for model in data {
+        let Some(id) = model
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let Some(recommended_api) = model
+            .get("recommended_api")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|api| !api.is_empty())
+        else {
+            continue;
+        };
+        let base_url = model
+            .get("api")
+            .and_then(|api| api.get(recommended_api))
+            .and_then(|spec| spec.get("base_url"))
+            .and_then(serde_json::Value::as_str)
+            .map(|url| url.trim().trim_end_matches('/').to_string())
+            .filter(|url| !url.is_empty());
+        routes.insert(
+            id.to_string(),
+            OpenCodeGoWireRoute {
+                recommended_api: recommended_api.to_string(),
+                base_url,
+            },
+        );
+    }
+    routes
+}
 
 pub fn opencode_go_model_entries() -> Vec<DynamicModelEntry> {
     OPENCODE_GO_MODEL_ENTRIES
@@ -319,6 +389,8 @@ pub async fn refresh_opencode_go_model_catalog() -> anyhow::Result<Vec<DynamicMo
     let payload: serde_json::Value = serde_json::from_str(
         &crate::provider::read_provider_success_response_text(response).await?,
     )?;
+    let routes = opencode_go_wire_routes_from_response(&payload);
+    set_opencode_go_wire_routes(routes);
     let mut entries = openrouter_model_entries_from_response(&payload);
     for entry in &mut entries {
         entry.id = format!("opencode-go/{}", entry.id);
@@ -877,6 +949,48 @@ mod tests {
         assert_eq!(find("openrouter/vision").supports_images, Some(true));
         // A catalog entry that declares no modalities is unknown, not "no".
         assert_eq!(find("silent").supports_images, None);
+    }
+
+    #[test]
+    fn opencode_go_catalog_extracts_recommended_api_and_base_url() {
+        let routes = opencode_go_wire_routes_from_response(&serde_json::json!({
+            "data": [
+                {
+                    "id": "subq-savant-1.4-free",
+                    "type": "chat",
+                    "recommended_api": "responses",
+                    "api": {
+                        "responses": {
+                            "base_url": "https://opencode.ai/inference/go/openai/v1/"
+                        }
+                    }
+                },
+                {
+                    "id": "deepseek-v4.1-flash",
+                    "type": "chat",
+                    "recommended_api": "chat-completions",
+                    "api": {
+                        "chat-completions": {
+                            "base_url": "https://opencode.ai/inference/go/openai/v1"
+                        }
+                    }
+                }
+            ]
+        }));
+        assert_eq!(
+            routes.get("subq-savant-1.4-free"),
+            Some(&OpenCodeGoWireRoute {
+                recommended_api: "responses".to_string(),
+                base_url: Some("https://opencode.ai/inference/go/openai/v1".to_string()),
+            })
+        );
+        assert_eq!(
+            routes.get("deepseek-v4.1-flash"),
+            Some(&OpenCodeGoWireRoute {
+                recommended_api: "chat-completions".to_string(),
+                base_url: Some("https://opencode.ai/inference/go/openai/v1".to_string()),
+            })
+        );
     }
 
     #[test]

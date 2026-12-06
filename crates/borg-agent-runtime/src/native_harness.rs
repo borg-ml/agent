@@ -3331,20 +3331,40 @@ impl ProviderModelClient {
         // payload carries none. Without it the context meter stays blank and
         // auto-compaction never engages, so resolve the service's advertised
         // window here (cached per process) before the turn reports usage.
+        let mut opencode_responses_endpoint = None;
         let resolved_gateway = match gateway {
             Some(gateway)
-                if gateway.context_window_tokens.is_none()
-                    && gateway.label.as_deref()
-                        == Some(borg_provider::provider::opencode_model::LABEL) =>
+                if gateway.label.as_deref()
+                    == Some(borg_provider::provider::opencode_model::LABEL) =>
             {
                 let mut resolved = gateway.clone();
-                resolved.context_window_tokens =
-                    borg_provider::provider::opencode_model::context_window_tokens(model).await;
+                if resolved.context_window_tokens.is_none() {
+                    resolved.context_window_tokens =
+                        borg_provider::provider::opencode_model::context_window_tokens(model).await;
+                }
+                if let Some(endpoint) =
+                    borg_provider::provider::opencode_model::responses_endpoint(model).await
+                {
+                    resolved.endpoint = endpoint.clone();
+                    opencode_responses_endpoint = Some(endpoint);
+                }
                 Some(resolved)
             }
             _ => None,
         };
         let gateway = resolved_gateway.as_ref().or(gateway);
+        #[cfg(feature = "subscription-adapters")]
+        if opencode_responses_endpoint.is_some()
+            && let Some(gateway) = gateway
+        {
+            return borg_provider::provider::CodexModelProvider {
+                model: wire_model(Some(gateway), model).to_string(),
+                effort: effort.unwrap_or_default().to_string(),
+            }
+            .model_turn_via_gateway(request, progress, gateway)
+            .await;
+        }
+        let _ = opencode_responses_endpoint;
         OpenAiCompatibleProvider {
             model: wire_model(gateway, model).to_string(),
             effort: effort.map(str::to_string),

@@ -214,6 +214,34 @@ pub async fn model_accepts_images(model: &str) -> Option<bool> {
     described(&crate::runtime::opencode_go_model_entries())
 }
 
+/// If the Go model catalog declares `recommended_api == "responses"` for
+/// `model`, return the native Responses API endpoint URL so Borg speaks
+/// Responses directly instead of forcing the model through chat-completions
+/// translation.
+pub async fn responses_endpoint(model: &str) -> Option<String> {
+    let wire = wire_model(model).unwrap_or_else(|| model.trim());
+    if wire.is_empty() {
+        return None;
+    }
+    let resolve = |route: crate::runtime::OpenCodeGoWireRoute| {
+        (route.recommended_api == "responses").then(|| {
+            let base = route
+                .base_url
+                .as_deref()
+                .unwrap_or(BASE_URL)
+                .trim_end_matches('/');
+            format!("{base}/responses")
+        })
+    };
+    if let Some(route) = crate::runtime::opencode_go_wire_route(wire) {
+        return resolve(route);
+    }
+    crate::runtime::refresh_opencode_go_model_catalog()
+        .await
+        .ok()?;
+    crate::runtime::opencode_go_wire_route(wire).and_then(resolve)
+}
+
 /// The catalog quotes dollars per million tokens; Borg accounts in micro-USD.
 /// One allowance window the Go plan reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
