@@ -1,0 +1,1845 @@
+module borg_config;
+use json;
+use strings;
+use borg_types;
+
+// Borg's `agent.toml` and Day-1 credential discovery, as pure functions over text and an
+// environment snapshot. File IO, locks and refresh belong to `providers/auth.grl`; everything
+// here is deterministic so existing logins keep resolving exactly as Borg 1 resolves them.
+
+// ================================================================================================
+// TOML subset
+// ================================================================================================
+//
+// The subset Borg's configuration corpus uses: basic and literal strings, integers, booleans,
+// arrays, inline tables, `[table]` / `[a.b]` headers, dotted keys and comments. Floats, dates,
+// multi-line strings and arrays of tables are rejected as `Unsupported` rather than approximated,
+// so a document this accepts is one it understands completely. Tables keep source order.
+
+pub enum Toml {
+    Str(string),
+    Int(i64),
+    Bool(bool),
+    Arr(Toml[]),
+    Table(TomlEntry[])
+}
+
+pub struct TomlEntry {
+    pub key: string,
+    pub value: Toml
+}
+
+pub enum TomlFault: u8 {
+    UnexpectedEnd = 0,
+    UnexpectedByte = 1,
+    InvalidString = 2,
+    InvalidNumber = 3,
+    InvalidKey = 4,
+    DuplicateKey = 5,
+    Unsupported = 6
+}
+
+pub struct TomlError {
+    pub fault: TomlFault,
+    pub offset: u64
+}
+
+impl Toml {
+    // The value at `key` when this is a table.
+    pub fn get(&self, key: &str) -> (&Toml)? {
+        match self {
+            .Table(entries) => {
+                for e in entries {
+                    if e.key == key {
+                        return Some(&e.value);
+                    }
+                }
+            },
+            _ => {}
+        }
+        return None;
+    }
+}
+
+fn copy_toml(v: &Toml) -> Toml {
+    match v {
+        .Str(s) => { return Toml::Str(s.bytes().text()); },
+        .Int(n) => { return Toml::Int(n); },
+        .Bool(b) => { return Toml::Bool(b); },
+        .Arr(items) => {
+            mut out: Toml[] = [];
+            for item in items {
+                out.push(copy_toml(item));
+            }
+            return Toml::Arr(out);
+        },
+        .Table(entries) => {
+            mut out: TomlEntry[] = [];
+            for e in entries {
+                out.push(TomlEntry { key: e.key.bytes().text(), value: copy_toml(&e.value) });
+            }
+            return Toml::Table(out);
+        }
+    }
+}
+
+// A key/value or header with its full dotted path, before the tree is assembled.
+struct Flat {
+    path: string[],
+    value: Toml,
+    header: bool
+}
+
+fn is_bare(c: u8) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45;
+}
+
+fn hex_digit(c: u8) -> u64? {
+    if c >= 48 && c <= 57 {
+        return Some((c - 48).u64());
+    }
+    if c >= 97 && c <= 102 {
+        return Some((c - 87).u64());
+    }
+    if c >= 65 && c <= 70 {
+        return Some((c - 55).u64());
+    }
+    return None;
+}
+
+fn same_path(a: &string[], b: &string[]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i, seg in a {
+        if seg != &b[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether `short` is a strict prefix of `long`.
+fn strict_prefix(short: &string[], long: &string[]) -> bool {
+    if short.len() >= long.len() {
+        return false;
+    }
+    for i, seg in short {
+        if seg != &long[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct Reader {
+    text: u8[],
+    pos: u64
+}
+
+impl Reader {
+    fn fail(&self, fault: TomlFault) -> TomlError {
+        return TomlError { fault: fault, offset: self.pos };
+    }
+
+    fn peek(&self) -> u8? {
+        if self.pos < self.text.len() {
+            return Some(self.text[self.pos]);
+        }
+        return None;
+    }
+
+    fn skip_spaces(&mut self) {
+        while self.pos < self.text.len() && (self.text[self.pos] == 32 || self.text[self.pos] == 9) {
+            self.pos += 1;
+        }
+    }
+
+    // Spaces, newlines and comments: the gaps between statements and between array items.
+    fn skip_gaps(&mut self) {
+        while self.pos < self.text.len() {
+            c := self.text[self.pos];
+            if c == 32 || c == 9 || c == 10 || c == 13 {
+                self.pos += 1;
+            } else if c == 35 {
+                while self.pos < self.text.len() && self.text[self.pos] != 10 {
+                    self.pos += 1;
+                }
+            } else {
+                return;
+            }
+        }
+    }
+
+    // After a value or header: optional spaces and comment, then a newline or the end.
+    fn end_line(&mut self) -> TomlError!() {
+        self.skip_spaces();
+        c := self.peek() ?? return ();
+        if c == 35 {
+            while self.pos < self.text.len() && self.text[self.pos] != 10 {
+                self.pos += 1;
+            }
+            return ();
+        }
+        if c == 10 {
+            self.pos += 1;
+            return ();
+        }
+        if c == 13 && self.pos + 1 < self.text.len() && self.text[self.pos + 1] == 10 {
+            self.pos += 2;
+            return ();
+        }
+        return self.fail(.UnexpectedByte);
+    }
+
+    fn string(&mut self) -> TomlError!string {
+        quote := self.text[self.pos];
+        if self.pos + 2 < self.text.len() && self.text[self.pos + 1] == quote && self.text[self.pos + 2] == quote {
+            return self.fail(.Unsupported);
+        }
+        self.pos += 1;
+        mut out: u8[] = [];
+        loop {
+            c := self.peek() ?? return self.fail(.UnexpectedEnd);
+            if c == quote {
+                self.pos += 1;
+                return out.text();
+            }
+            if c == 10 || c == 13 {
+                return self.fail(.InvalidString);
+            }
+            if c == 92 && quote == 34 {
+                self.pos += 1;
+                e := self.peek() ?? return self.fail(.UnexpectedEnd);
+                self.pos += 1;
+                match e {
+                    98 => { out.push(8); },
+                    116 => { out.push(9); },
+                    110 => { out.push(10); },
+                    102 => { out.push(12); },
+                    114 => { out.push(13); },
+                    34 => { out.push(34); },
+                    92 => { out.push(92); },
+                    117 => { self.unicode(&mut out, 4)?; },
+                    85 => { self.unicode(&mut out, 8)?; },
+                    _ => { return self.fail(.InvalidString); }
+                }
+                continue;
+            }
+            out.push(c);
+            self.pos += 1;
+        }
+    }
+
+    fn unicode(&mut self, out: &mut u8[], digits: u64) -> TomlError!() {
+        if self.pos + digits > self.text.len() {
+            return self.fail(.UnexpectedEnd);
+        }
+        mut code: u64 = 0;
+        for i in digits {
+            d := hex_digit(self.text[self.pos + i]) ?? return self.fail(.InvalidString);
+            code = code * 16 + d;
+        }
+        if code > 1114111 || (code >= 55296 && code <= 57343) {
+            return self.fail(.InvalidString);
+        }
+        self.pos += digits;
+        out.push_char(code.char());
+        return ();
+    }
+
+    fn key_segment(&mut self) -> TomlError!string {
+        self.skip_spaces();
+        c := self.peek() ?? return self.fail(.UnexpectedEnd);
+        if c == 34 || c == 39 {
+            return self.string();
+        }
+        start := self.pos;
+        while self.pos < self.text.len() && is_bare(self.text[self.pos]) {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return self.fail(.InvalidKey);
+        }
+        mut out: u8[] = [];
+        out.append(self.text[start..self.pos]);
+        return out.text();
+    }
+
+    // `a`, `"a b"`, `a.b.c`.
+    fn key_path(&mut self) -> TomlError!string[] {
+        mut path: string[] = [];
+        loop {
+            path.push(self.key_segment()?);
+            self.skip_spaces();
+            if self.peek() == Some(46) {
+                self.pos += 1;
+                continue;
+            }
+            return path;
+        }
+    }
+
+    fn integer(&mut self) -> TomlError!Toml {
+        start := self.pos;
+        mut negative := false;
+        c := self.text[self.pos];
+        if c == 43 || c == 45 {
+            negative = c == 45;
+            self.pos += 1;
+        }
+        mut base: u64 = 10;
+        if self.pos + 1 < self.text.len() && self.text[self.pos] == 48 {
+            prefix := self.text[self.pos + 1];
+            if prefix == 120 || prefix == 111 || prefix == 98 {
+                if start != self.pos {
+                    return self.fail(.InvalidNumber);
+                }
+                if prefix == 120 {
+                    base = 16;
+                } else if prefix == 111 {
+                    base = 8;
+                } else {
+                    base = 2;
+                }
+                self.pos += 2;
+            }
+        }
+        digits_start := self.pos;
+        mut value: u64 = 0;
+        mut last_underscore := false;
+        while self.pos < self.text.len() {
+            d := self.text[self.pos];
+            if d == 95 {
+                if self.pos == digits_start || last_underscore {
+                    return self.fail(.InvalidNumber);
+                }
+                last_underscore = true;
+                self.pos += 1;
+                continue;
+            }
+            digit := hex_digit(d) ?? break;
+            if digit >= base {
+                break;
+            }
+            if value > (9223372036854775808 - digit) / base {
+                return self.fail(.InvalidNumber);
+            }
+            value = value * base + digit;
+            last_underscore = false;
+            self.pos += 1;
+        }
+        if self.pos == digits_start || last_underscore {
+            return self.fail(.InvalidNumber);
+        }
+        if base == 10 && self.pos - digits_start > 1 && self.text[digits_start] == 48 {
+            return self.fail(.InvalidNumber);
+        }
+        // Floats, exponents, dates and times continue with one of `.eE:-`.
+        next := self.peek() ?? 0;
+        if next == 46 || next == 101 || next == 69 || next == 58 || next == 45 {
+            return self.fail(.Unsupported);
+        }
+        if negative {
+            if value == 9223372036854775808 {
+                return Toml::Int(-9223372036854775807 - 1);
+            }
+            return Toml::Int(0 - value.i64());
+        }
+        if value == 9223372036854775808 {
+            return self.fail(.InvalidNumber);
+        }
+        return Toml::Int(value.i64());
+    }
+
+    fn word(&mut self, w: &str) -> bool {
+        raw := w.bytes();
+        if self.pos + raw.len() > self.text.len() {
+            return false;
+        }
+        for i in raw.len() {
+            if self.text[self.pos + i] != raw[i] {
+                return false;
+            }
+        }
+        end := self.pos + raw.len();
+        if end < self.text.len() && is_bare(self.text[end]) {
+            return false;
+        }
+        self.pos = end;
+        return true;
+    }
+
+    fn value(&mut self) -> TomlError!Toml {
+        self.skip_spaces();
+        c := self.peek() ?? return self.fail(.UnexpectedEnd);
+        if c == 34 || c == 39 {
+            return Toml::Str(self.string()?);
+        }
+        if c == 116 || c == 102 {
+            if self.word("true") {
+                return Toml::Bool(true);
+            }
+            if self.word("false") {
+                return Toml::Bool(false);
+            }
+            return self.fail(.UnexpectedByte);
+        }
+        if c == 91 {
+            return self.array();
+        }
+        if c == 123 {
+            return self.inline_table();
+        }
+        if c == 43 || c == 45 || (c >= 48 && c <= 57) {
+            return self.integer();
+        }
+        if self.word("inf") || self.word("nan") {
+            return self.fail(.Unsupported);
+        }
+        return self.fail(.UnexpectedByte);
+    }
+
+    fn array(&mut self) -> TomlError!Toml {
+        self.pos += 1;
+        mut items: Toml[] = [];
+        loop {
+            self.skip_gaps();
+            c := self.peek() ?? return self.fail(.UnexpectedEnd);
+            if c == 93 {
+                self.pos += 1;
+                return Toml::Arr(items);
+            }
+            items.push(self.value()?);
+            self.skip_gaps();
+            d := self.peek() ?? return self.fail(.UnexpectedEnd);
+            if d == 44 {
+                self.pos += 1;
+            } else if d != 93 {
+                return self.fail(.UnexpectedByte);
+            }
+        }
+    }
+
+    fn inline_table(&mut self) -> TomlError!Toml {
+        self.pos += 1;
+        mut flats: Flat[] = [];
+        self.skip_spaces();
+        if self.peek() == Some(125) {
+            self.pos += 1;
+            return Toml::Table([]);
+        }
+        loop {
+            at := self.pos;
+            path := self.key_path()?;
+            self.skip_spaces();
+            if self.peek() != Some(61) {
+                return self.fail(.UnexpectedByte);
+            }
+            self.pos += 1;
+            v := self.value()?;
+            if conflicts(&flats, &path, false) {
+                return TomlError { fault: .DuplicateKey, offset: at };
+            }
+            flats.push(Flat { path: path, value: v, header: false });
+            self.skip_spaces();
+            c := self.peek() ?? return self.fail(.UnexpectedEnd);
+            if c == 125 {
+                self.pos += 1;
+                return assemble(&flats, &[]);
+            }
+            if c != 44 {
+                return self.fail(.UnexpectedByte);
+            }
+            self.pos += 1;
+        }
+    }
+}
+
+// Whether a new leaf (or header) at `path` collides with what is already defined.
+fn conflicts(flats: &Flat[], path: &string[], header: bool) -> bool {
+    for f in flats {
+        if same_path(&f.path, path) {
+            return true;
+        }
+        if !f.header && strict_prefix(&f.path, path) {
+            return true;
+        }
+        if !header && strict_prefix(path, &f.path) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Builds the table at `prefix` from the flat entries, in first-appearance order.
+fn assemble(flats: &Flat[], prefix: &string[]) -> Toml {
+    depth := prefix.len();
+    mut entries: TomlEntry[] = [];
+    mut seen: string[] = [];
+    for f in flats {
+        if f.path.len() <= depth || (depth > 0 && !strict_prefix(prefix, &f.path)) {
+            continue;
+        }
+        seg := &f.path[depth];
+        mut known := false;
+        for s in &seen {
+            if s == seg {
+                known = true;
+            }
+        }
+        if known {
+            continue;
+        }
+        seen.push(seg.bytes().text());
+        if f.path.len() == depth + 1 && !f.header {
+            entries.push(TomlEntry { key: seg.bytes().text(), value: copy_toml(&f.value) });
+        } else {
+            mut child: string[] = [];
+            for i in depth + 1 {
+                child.push(f.path[i].bytes().text());
+            }
+            entries.push(TomlEntry { key: seg.bytes().text(), value: assemble(flats, &child) });
+        }
+    }
+    return Toml::Table(entries);
+}
+
+pub fn parse_toml(text: &str) -> TomlError!Toml {
+    mut copy: u8[] = [];
+    copy.append(text.bytes());
+    mut r := Reader { text: copy, pos: 0 };
+    mut flats: Flat[] = [];
+    mut table: string[] = [];
+    loop {
+        r.skip_gaps();
+        c := r.peek() ?? break;
+        at := r.pos;
+        if c == 91 {
+            r.pos += 1;
+            if r.peek() == Some(91) {
+                return r.fail(.Unsupported);
+            }
+            path := r.key_path()?;
+            r.skip_spaces();
+            if r.peek() != Some(93) {
+                return r.fail(.UnexpectedByte);
+            }
+            r.pos += 1;
+            r.end_line()?;
+            if conflicts(&flats, &path, true) {
+                return TomlError { fault: .DuplicateKey, offset: at };
+            }
+            mut copy: string[] = [];
+            for seg in &path {
+                copy.push(seg.bytes().text());
+            }
+            flats.push(Flat { path: copy, value: Toml::Table([]), header: true });
+            table = path;
+            continue;
+        }
+        key := r.key_path()?;
+        r.skip_spaces();
+        if r.peek() != Some(61) {
+            return r.fail(.UnexpectedByte);
+        }
+        r.pos += 1;
+        v := r.value()?;
+        r.end_line()?;
+        mut path: string[] = [];
+        for seg in &table {
+            path.push(seg.bytes().text());
+        }
+        for seg in &key {
+            path.push(seg.bytes().text());
+        }
+        if conflicts(&flats, &path, false) {
+            return TomlError { fault: .DuplicateKey, offset: at };
+        }
+        flats.push(Flat { path: path, value: v, header: false });
+    }
+    return assemble(&flats, &[]);
+}
+
+// ================================================================================================
+// agent.toml
+// ================================================================================================
+//
+// Defaults are the ones `borg-cli` compiles in (crates/borg-cli/src/agent_config.rs): the
+// `Default` impls of CapabilityConfig, UpdateConfig and CompactionConfig, derived defaults
+// elsewhere. Unknown keys are ignored as serde does; a known key with the wrong type is a
+// `Config` error naming its path, never a silent default.
+
+pub enum WarmingMode: u8 {
+    Off = 0,
+    Streaming = 1,
+    Idle = 2
+}
+
+impl WarmingMode {
+    // `CacheWarmingMode::parse`, including its switch-like spellings.
+    pub fn parse(text: &str) -> WarmingMode? {
+        trimmed: &str = text.trim();
+        lowered: string = trimmed.to_lower();
+        match lowered {
+            "off" | "false" | "0" => { return Some(.Off); },
+            "streaming" | "on" | "true" | "1" => { return Some(.Streaming); },
+            "idle" => { return Some(.Idle); },
+            _ => { return None; }
+        }
+    }
+}
+
+pub struct Capabilities {
+    pub multiplayer: bool,
+    pub subagents: bool,
+    pub autonomous_team: bool,
+    pub shared_work: bool,
+    pub presence: bool,
+    pub cloud_sync: bool,
+    pub web_relay: bool,
+    pub auto_resume_usage_limits: bool,
+    pub watcher_yield: bool,
+    pub resume_paused_goal_on_message: bool,
+    pub claude_refusal_fallback: bool
+}
+
+impl Capabilities {
+    pub fn defaults() -> Capabilities {
+        return Capabilities {
+            multiplayer: true,
+            subagents: true,
+            autonomous_team: true,
+            shared_work: true,
+            presence: true,
+            cloud_sync: true,
+            web_relay: true,
+            auto_resume_usage_limits: true,
+            watcher_yield: true,
+            resume_paused_goal_on_message: false,
+            claude_refusal_fallback: false
+        };
+    }
+
+    // `apply_dependency_intersection`: a dependent feature is only as available as its parent.
+    pub fn effective(&self) -> Capabilities {
+        return Capabilities {
+            multiplayer: self.multiplayer,
+            subagents: self.subagents,
+            autonomous_team: self.autonomous_team && self.subagents,
+            shared_work: self.shared_work && self.multiplayer,
+            presence: self.presence && self.multiplayer,
+            cloud_sync: self.cloud_sync,
+            web_relay: self.web_relay && self.cloud_sync,
+            auto_resume_usage_limits: self.auto_resume_usage_limits,
+            watcher_yield: self.watcher_yield,
+            resume_paused_goal_on_message: self.resume_paused_goal_on_message,
+            claude_refusal_fallback: self.claude_refusal_fallback
+        };
+    }
+}
+
+pub struct UpdateConfig {
+    pub auto_install: bool,
+    pub check_interval_hours: u64
+}
+
+pub struct CompactionConfig {
+    pub after_answer: bool,
+    pub idle_before_cache_expiry: bool,
+    pub idle_min_context_tokens: u64
+}
+
+pub struct ApprovalConfig {
+    pub reviewer_model: string?,
+    pub reviewer_effort: string?
+}
+
+// A model route. `allow_api_billing` is the only way a fallback chain may enter API billing.
+pub struct RouteEntry {
+    pub spec: string,
+    pub allow_api_billing: bool
+}
+
+pub struct RouteChain {
+    pub name: string,
+    pub routes: RouteEntry[]
+}
+
+pub struct ModelsConfig {
+    pub fallback: RouteEntry[],
+    pub chains: RouteChain[]
+}
+
+pub struct BorgConfig {
+    pub capabilities: Capabilities,
+    pub prompt_append: string,
+    pub updates: UpdateConfig,
+    pub compaction: CompactionConfig,
+    pub warming: WarmingMode,
+    pub allow_project_mcp: bool,
+    pub shell_command: string?,
+    pub git_identity: string?,
+    pub approvals: ApprovalConfig,
+    pub models: ModelsConfig
+}
+
+fn wrong_type(path: &str, want: &str) -> borg_types::BorgError {
+    return borg_types::BorgError::about(.Config, path, f"expected {want}");
+}
+
+fn section_check(root: &Toml, name: &str) -> borg_types::BorgError!() {
+    match root.get(name) {
+        Some(node) => {
+            match node {
+                .Table(_) => {},
+                _ => { return wrong_type(name, "a table"); }
+            }
+        },
+        None => {}
+    }
+    return ();
+}
+
+fn lookup<a>(root: &a Toml, section: &str, key: &str) -> (&a Toml)? {
+    table := root.get(section) ?? return None;
+    return table.get(key);
+}
+
+fn flag(root: &Toml, section: &str, key: &str, fallback: bool) -> borg_types::BorgError!bool {
+    match lookup(root, section, key) {
+        Some(node) => {
+            match node {
+                .Bool(b) => { return b; },
+                _ => {
+                    path := f"{section}.{key}";
+                    return wrong_type(&path, "a boolean");
+                }
+            }
+        },
+        None => { return fallback; }
+    }
+}
+
+fn count(root: &Toml, section: &str, key: &str, fallback: u64) -> borg_types::BorgError!u64 {
+    match lookup(root, section, key) {
+        Some(node) => {
+            match node {
+                .Int(n) => {
+                    if n >= 0 {
+                        return n.u64();
+                    }
+                },
+                _ => {}
+            }
+            path := f"{section}.{key}";
+            return wrong_type(&path, "a non-negative integer");
+        },
+        None => { return fallback; }
+    }
+}
+
+fn text_value(root: &Toml, section: &str, key: &str) -> borg_types::BorgError!string? {
+    mut out: string? = None;
+    match lookup(root, section, key) {
+        Some(node) => {
+            match node {
+                .Str(s) => { out = Some(owned(s.bytes())); },
+                _ => {
+                    path := f"{section}.{key}";
+                    return wrong_type(&path, "a string");
+                }
+            }
+        },
+        None => {}
+    }
+    return out;
+}
+
+fn owned(bytes: &[u8]) -> string {
+    mut out: u8[] = [];
+    out.append(bytes);
+    return out.text();
+}
+
+fn trimmed(text: &string) -> string {
+    view: &str = text;
+    inner: &str = view.trim();
+    return owned(inner.bytes());
+}
+
+fn route_entries(node: &Toml, path: &str) -> borg_types::BorgError!RouteEntry[] {
+    mut out: RouteEntry[] = [];
+    match node {
+        .Arr(items) => {
+            for item in items {
+                match item {
+                    .Str(spec) => { out.push(RouteEntry { spec: trimmed(spec), allow_api_billing: false }); },
+                    .Table(_) => {
+                        route := item.get("route") ?? return wrong_type(path, "route tables with `route`");
+                        mut allow := false;
+                        match item.get("allow_api_billing") {
+                            Some(flag) => {
+                                match flag {
+                                    .Bool(b) => { allow = b; },
+                                    _ => { return wrong_type(path, "a boolean `allow_api_billing`"); }
+                                }
+                            },
+                            None => {}
+                        }
+                        match route {
+                            .Str(spec) => { out.push(RouteEntry { spec: trimmed(spec), allow_api_billing: allow }); },
+                            _ => { return wrong_type(path, "a string `route`"); }
+                        }
+                    },
+                    _ => { return wrong_type(path, "route specs or route tables"); }
+                }
+            }
+        },
+        _ => { return wrong_type(path, "an array of routes"); }
+    }
+    return out;
+}
+
+fn copy_routes(routes: &RouteEntry[]) -> RouteEntry[] {
+    mut out: RouteEntry[] = [];
+    for r in routes {
+        out.push(RouteEntry { spec: r.spec.bytes().text(), allow_api_billing: r.allow_api_billing });
+    }
+    return out;
+}
+
+impl BorgConfig {
+    pub fn defaults() -> BorgConfig {
+        return BorgConfig {
+            capabilities: Capabilities::defaults(),
+            prompt_append: "".to_string(),
+            updates: UpdateConfig { auto_install: true, check_interval_hours: 24 },
+            compaction: CompactionConfig { after_answer: false, idle_before_cache_expiry: true, idle_min_context_tokens: 200000 },
+            warming: .Streaming,
+            allow_project_mcp: false,
+            shell_command: None,
+            git_identity: None,
+            approvals: ApprovalConfig { reviewer_model: None, reviewer_effort: None },
+            models: ModelsConfig { fallback: [], chains: [] }
+        };
+    }
+
+    pub fn parse(text: &str) -> borg_types::BorgError!BorgConfig {
+        match parse_toml(text) {
+            doc: Toml => { return BorgConfig::from_toml(&doc); },
+            err: TomlError => {
+                return borg_types::BorgError::about(.Config, "agent.toml", f"TOML error {err.fault.u8()} at byte {err.offset}");
+            }
+        }
+    }
+
+    pub fn from_toml(root: &Toml) -> borg_types::BorgError!BorgConfig {
+        match root {
+            .Table(_) => {},
+            _ => { return wrong_type("$", "a table"); }
+        }
+        for name in ["capabilities", "prompt", "updates", "compaction", "warming", "extensions", "shell", "git", "approvals", "models"] {
+            section_check(root, name)?;
+        }
+        d := BorgConfig::defaults();
+        dc := d.capabilities;
+        capabilities := Capabilities {
+            multiplayer: flag(root, "capabilities", "multiplayer", dc.multiplayer)?,
+            subagents: flag(root, "capabilities", "subagents", dc.subagents)?,
+            autonomous_team: flag(root, "capabilities", "autonomous_team", dc.autonomous_team)?,
+            shared_work: flag(root, "capabilities", "shared_work", dc.shared_work)?,
+            presence: flag(root, "capabilities", "presence", dc.presence)?,
+            cloud_sync: flag(root, "capabilities", "cloud_sync", dc.cloud_sync)?,
+            web_relay: flag(root, "capabilities", "web_relay", dc.web_relay)?,
+            auto_resume_usage_limits: flag(root, "capabilities", "auto_resume_usage_limits", dc.auto_resume_usage_limits)?,
+            watcher_yield: flag(root, "capabilities", "watcher_yield", dc.watcher_yield)?,
+            resume_paused_goal_on_message: flag(root, "capabilities", "resume_paused_goal_on_message", dc.resume_paused_goal_on_message)?,
+            claude_refusal_fallback: flag(root, "capabilities", "claude_refusal_fallback", dc.claude_refusal_fallback)?
+        };
+
+        mut warming_mode := d.warming;
+        match text_value(root, "warming", "mode")? {
+            Some(mode) => {
+                warming_mode = WarmingMode::parse(&mode) ?? return wrong_type("warming.mode", "off, streaming or idle");
+            },
+            None => {}
+        }
+
+        mut fallback: RouteEntry[] = [];
+        match lookup(root, "models", "fallback") {
+            Some(node) => { fallback = route_entries(node, "models.fallback")?; },
+            None => {}
+        }
+        mut chains: RouteChain[] = [];
+        match lookup(root, "models", "chains") {
+            Some(node) => {
+                match node {
+                    .Table(entries) => {
+                        for e in entries {
+                            path := f"models.chains.{e.key}";
+                            chains.push(RouteChain { name: e.key.bytes().text(), routes: route_entries(&e.value, &path)? });
+                        }
+                    },
+                    _ => { return wrong_type("models.chains", "a table"); }
+                }
+            },
+            None => {}
+        }
+
+        return BorgConfig {
+            capabilities: capabilities,
+            prompt_append: text_value(root, "prompt", "append")? ?? "".to_string(),
+            updates: UpdateConfig {
+                auto_install: flag(root, "updates", "auto_install", d.updates.auto_install)?,
+                check_interval_hours: count(root, "updates", "check_interval_hours", d.updates.check_interval_hours)?
+            },
+            compaction: CompactionConfig {
+                after_answer: flag(root, "compaction", "after_answer", d.compaction.after_answer)?,
+                idle_before_cache_expiry: flag(root, "compaction", "idle_before_cache_expiry", d.compaction.idle_before_cache_expiry)?,
+                idle_min_context_tokens: count(root, "compaction", "idle_min_context_tokens", d.compaction.idle_min_context_tokens)?
+            },
+            warming: warming_mode,
+            allow_project_mcp: flag(root, "extensions", "allow_project_mcp", d.allow_project_mcp)?,
+            shell_command: text_value(root, "shell", "command")?,
+            git_identity: text_value(root, "git", "identity")?,
+            approvals: ApprovalConfig { reviewer_model: text_value(root, "approvals", "reviewer_model")?, reviewer_effort: text_value(root, "approvals", "reviewer_effort")? },
+            models: ModelsConfig { fallback: fallback, chains: chains }
+        };
+    }
+
+    // `ModelsConfig::resolve`: expands `chain:<name>` includes depth-first, rejects unknown and
+    // self-including chains, and keeps the first place of a route listed twice.
+    pub fn resolve_fallback(&self) -> borg_types::BorgError!RouteEntry[] {
+        mut out: RouteEntry[] = [];
+        mut open: string[] = [];
+        self.expand(&self.models.fallback, &mut open, &mut out)?;
+        return out;
+    }
+
+    fn expand(&self, entries: &RouteEntry[], open: &mut string[], out: &mut RouteEntry[]) -> borg_types::BorgError!() {
+        for e in entries {
+            spec: &str = &e.spec;
+            if spec.starts_with("chain:") {
+                rest: &str = spec[6..spec.len()];
+                name: &str = rest.trim();
+                for o in open {
+                    if o == name {
+                        path := f"models.chains.{name}";
+                        return borg_types::BorgError::about(.Config, &path, "includes itself");
+                    }
+                }
+                mut found: (&RouteChain)? = None;
+                for c in &self.models.chains {
+                    if c.name == name {
+                        found = Some(c);
+                    }
+                }
+                chain := found ?? return borg_types::BorgError::about(.Config, "models", f"unknown chain `{name}`");
+                open.push(owned(name.bytes()));
+                self.expand(&chain.routes, open, out)?;
+                open.pop();
+                continue;
+            }
+            mut known := false;
+            for r in out {
+                if r.spec == e.spec {
+                    known = true;
+                }
+            }
+            if !known {
+                out.push(RouteEntry { spec: e.spec.bytes().text(), allow_api_billing: e.allow_api_billing });
+            }
+        }
+        return ();
+    }
+}
+
+// ================================================================================================
+// Day-1 credential discovery
+// ================================================================================================
+
+// A secret value. The field is private and there is no formatter, so secrets reach only the
+// code that explicitly asks for them.
+pub struct Secret {
+    value: string
+}
+
+impl Secret {
+    pub fn new(value: &str) -> Secret {
+        return Secret { value: value.to_string() };
+    }
+
+    pub fn expose(&self) -> &str {
+        return &self.value;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        return self.value.len() == 0;
+    }
+}
+
+pub struct EnvVar {
+    pub name: string,
+    pub value: string
+}
+
+// The process environment and working directory, captured once so discovery stays pure.
+pub struct Env {
+    pub vars: EnvVar[],
+    pub cwd: string
+}
+
+impl Env {
+    pub fn new(cwd: &str) -> Env {
+        return Env { vars: [], cwd: cwd.to_string() };
+    }
+
+    pub fn set(&mut self, name: &str, value: &str) {
+        self.vars.push(EnvVar { name: name.to_string(), value: value.to_string() });
+    }
+
+    // The last value set for `name`, even when empty.
+    pub fn var(&self, name: &str) -> (&str)? {
+        mut i := self.vars.len();
+        while i > 0 {
+            i -= 1;
+            if self.vars[i].name == name {
+                return Some(&self.vars[i].value);
+            }
+        }
+        return None;
+    }
+
+    pub fn nonempty(&self, name: &str) -> (&str)? {
+        value := self.var(name) ?? return None;
+        if value.len() == 0 {
+            return None;
+        }
+        return Some(value);
+    }
+
+    pub fn home(&self) -> string {
+        return (self.nonempty("HOME") ?? "").to_string();
+    }
+}
+
+pub fn join_path(dir: &str, name: &str) -> string {
+    if dir.ends_with("/") {
+        return f"{dir}{name}";
+    }
+    return f"{dir}/{name}";
+}
+
+// Relative paths are taken against the captured working directory.
+pub fn absolute(env: &Env, path: &str) -> string {
+    if path.starts_with("/") {
+        return path.to_string();
+    }
+    return join_path(&env.cwd, path);
+}
+
+// `$BORG_HOME` if non-empty, else `$HOME/.borg`.
+pub fn borg_home(env: &Env) -> string {
+    match env.nonempty("BORG_HOME") {
+        Some(home) => { return absolute(env, home); },
+        None => {}
+    }
+    home := env.home();
+    return join_path(&home, ".borg");
+}
+
+// ---- credentials.json -------------------------------------------------------------------------
+
+pub struct StoreEntry {
+    pub key: string,
+    value: Secret
+}
+
+// `<borg_home>/credentials.json`: a flat `{string: string}` object.
+pub struct CredentialStore {
+    entries: StoreEntry[]
+}
+
+fn json_get<a>(v: &a json::Value, key: &str) -> (&a json::Value)? {
+    match v {
+        .Object(members) => {
+            for m in members {
+                if m.key == key {
+                    return Some(&m.value);
+                }
+            }
+        },
+        _ => {}
+    }
+    return None;
+}
+
+fn json_str<a>(v: &a json::Value) -> (&a str)? {
+    match v {
+        .Str(s) => { return Some(&s); },
+        _ => { return None; }
+    }
+}
+
+fn json_parse(text: &str, subject: &str) -> borg_types::BorgError!json::Value {
+    match json::parse(text.bytes()) {
+        v: json::Value => { return v; },
+        err: json::Error => { return borg_types::BorgError::about(.Invalid, subject, f"invalid JSON at byte {err.offset}"); }
+    }
+}
+
+impl CredentialStore {
+    pub fn empty() -> CredentialStore {
+        return CredentialStore { entries: [] };
+    }
+
+    pub fn parse(text: &str) -> borg_types::BorgError!CredentialStore {
+        doc := json_parse(text, "credentials.json")?;
+        return CredentialStore::from_json(&doc);
+    }
+
+    fn from_json(doc: &json::Value) -> borg_types::BorgError!CredentialStore {
+        mut entries: StoreEntry[] = [];
+        match doc {
+            .Object(members) => {
+                for m in members {
+                    value := json_str(&m.value) ?? return borg_types::BorgError::about(.Invalid, "credentials.json", f"`{m.key}` is not a string");
+                    entries.push(StoreEntry { key: m.key.bytes().text(), value: Secret::new(value) });
+                }
+            },
+            _ => { return borg_types::BorgError::about(.Invalid, "credentials.json", "expected an object"); }
+        }
+        return CredentialStore { entries: entries };
+    }
+
+    pub fn set(&mut self, key: &str, value: &str) {
+        self.entries.push(StoreEntry { key: key.to_string(), value: Secret::new(value) });
+    }
+
+    pub fn get(&self, key: &str) -> (&str)? {
+        mut i := self.entries.len();
+        while i > 0 {
+            i -= 1;
+            if self.entries[i].key == key {
+                return Some(self.entries[i].value.expose());
+            }
+        }
+        return None;
+    }
+
+    pub fn nonempty(&self, key: &str) -> (&str)? {
+        value := self.get(key) ?? return None;
+        if value.trim().len() == 0 {
+            return None;
+        }
+        return Some(value);
+    }
+}
+
+// ---- Billing selection: never a silent subscription -> API-key fallback -----------------------
+
+pub enum BillingPref: u8 {
+    // OpenAI with no `openai_auth_mode`: bill the way the Codex login does.
+    FollowLogin = 0,
+    Subscription = 1,
+    ApiKey = 2
+}
+
+// `claude_auth_mode`: `api-key` selects API billing; anything else (or nothing) is subscription.
+pub fn claude_billing(store: &CredentialStore) -> BillingPref {
+    match store.get("claude_auth_mode") {
+        Some(mode) => {
+            if mode.trim() == "api-key" {
+                return .ApiKey;
+            }
+        },
+        None => {}
+    }
+    return .Subscription;
+}
+
+// `openai_auth_mode`: `subscription` | `api-key`; absent follows the Codex login; anything else
+// is an error rather than a guess.
+pub fn openai_billing(store: &CredentialStore) -> borg_types::BorgError!BillingPref {
+    mode := store.get("openai_auth_mode") ?? return BillingPref::FollowLogin;
+    match mode.trim() {
+        "subscription" => { return BillingPref::Subscription; },
+        "api-key" => { return BillingPref::ApiKey; },
+        _ => { return borg_types::BorgError::about(.Config, "openai_auth_mode", "expected `subscription` or `api-key`"); }
+    }
+}
+
+// Picks the billing method a turn uses. A subscription preference with no usable subscription
+// credential is `NeedsLogin` even when an API key is available: API billing is only ever used
+// when it was chosen.
+pub fn choose_billing(pref: BillingPref, login: borg_types::AuthMethod?, subscription_ready: bool, api_key_ready: bool) -> borg_types::BorgError!borg_types::AuthMethod {
+    mut wanted := borg_types::AuthMethod::Subscription;
+    match pref {
+        .Subscription => {},
+        .ApiKey => { wanted = .ApiKey; },
+        .FollowLogin => {
+            wanted = login ?? return borg_types::BorgError::new(.NeedsLogin, "no login found; sign in to the subscription or choose API-key billing");
+        }
+    }
+    if wanted == .Subscription {
+        if subscription_ready {
+            return borg_types::AuthMethod::Subscription;
+        }
+        return borg_types::BorgError::new(.NeedsLogin, "subscription login missing or expired; API-key billing is never used as a fallback");
+    }
+    if wanted == .ApiKey && api_key_ready {
+        return borg_types::AuthMethod::ApiKey;
+    }
+    return borg_types::BorgError::new(.NotFound, "API-key billing selected but no API key is configured");
+}
+
+// ---- API keys ---------------------------------------------------------------------------------
+
+pub enum KeyOrigin: u8 {
+    Env = 0,
+    Store = 1
+}
+
+pub struct ApiKey {
+    pub provider: borg_types::ProviderKind,
+    pub origin: KeyOrigin,
+    // The environment variable or store key it came from.
+    pub source: string,
+    pub secret: Secret
+}
+
+// The primary environment variable for a provider's API key.
+pub fn api_key_env(provider: borg_types::ProviderKind) -> (&'static str)? {
+    match provider {
+        .Claude => { return Some("ANTHROPIC_API_KEY"); },
+        .Codex => { return Some("OPENAI_API_KEY"); },
+        .OpenCodeGo => { return Some("OPENCODE_GO_API_KEY"); },
+        .OpenRouter => { return Some("OPENROUTER_API_KEY"); },
+        .VercelGateway => { return Some("VERCEL_AI_GATEWAY_API_KEY"); },
+        .Glm => { return Some("ZAI_API_KEY"); },
+        .Kimi => { return Some("KIMI_API_KEY"); },
+        .Qwen => { return Some("BAILIAN_CODING_PLAN_API_KEY"); },
+        _ => { return None; }
+    }
+}
+
+// The `credentials.json` key for a provider's stored API key.
+pub fn api_key_store_key(provider: borg_types::ProviderKind) -> (&'static str)? {
+    match provider {
+        .Claude => { return Some("anthropic_api_key"); },
+        .Codex => { return Some("openai_api_key"); },
+        .OpenCodeGo => { return Some("opencode_go_api_key"); },
+        .OpenRouter => { return Some("openrouter_api_key"); },
+        .VercelGateway => { return Some("vercel_ai_gateway_api_key"); },
+        .Glm => { return Some("zai_api_key"); },
+        .Kimi => { return Some("kimi_api_key"); },
+        .Qwen => { return Some("qwen_api_key"); },
+        _ => { return None; }
+    }
+}
+
+// Profile-level fallbacks consulted, in order, after the stored key.
+fn api_key_profile_env(provider: borg_types::ProviderKind, index: u64) -> &'static str {
+    match provider {
+        .Kimi => {
+            if index == 0 {
+                return "BORG_KIMI_API_KEY";
+            }
+            return "MOONSHOT_API_KEY";
+        },
+        .Glm => {
+            if index == 0 {
+                return "BORG_GLM_API_KEY";
+            }
+            return "ZHIPUAI_API_KEY";
+        },
+        .Qwen => {
+            if index == 0 {
+                return "BORG_QWEN_API_KEY";
+            }
+            return "DASHSCOPE_API_KEY";
+        },
+        _ => { return ""; }
+    }
+}
+
+// Env var -> stored key -> profile fallbacks.
+pub fn resolve_api_key(provider: borg_types::ProviderKind, env: &Env, store: &CredentialStore) -> ApiKey? {
+    primary: &str = api_key_env(provider) ?? "";
+    if primary.len() > 0 {
+        match env.nonempty(primary) {
+            Some(value) => { return Some(ApiKey { provider: provider, origin: .Env, source: primary.to_string(), secret: Secret::new(value.trim()) }); },
+            None => {}
+        }
+    }
+    stored: &str = api_key_store_key(provider) ?? "";
+    if stored.len() > 0 {
+        match store.nonempty(stored) {
+            Some(value) => { return Some(ApiKey { provider: provider, origin: .Store, source: stored.to_string(), secret: Secret::new(value.trim()) }); },
+            None => {}
+        }
+    }
+    for index in 2 {
+        name := api_key_profile_env(provider, index);
+        if name.len() == 0 {
+            break;
+        }
+        match env.nonempty(name) {
+            Some(value) => { return Some(ApiKey { provider: provider, origin: .Env, source: name.to_string(), secret: Secret::new(value.trim()) }); },
+            None => {}
+        }
+    }
+    return None;
+}
+
+// ---- Subscription authorities -----------------------------------------------------------------
+
+pub enum AuthoritySource: u8 {
+    // `BORG_CLAUDE_CONFIG_DIR` / `BORG_OPENAI_AUTH_FILE`: switching accounts is refused.
+    EnvOverride = 0,
+    // `claude_subscription_config_dir` / `openai_subscription_auth_file` in credentials.json.
+    Selected = 1,
+    SecureStorage = 2,
+    ClaudeConfigDir = 3,
+    BorgFile = 4,
+    CodexHome = 5,
+    Default = 6
+}
+
+pub struct Authority {
+    pub path: string,
+    pub source: AuthoritySource
+}
+
+fn authority(env: &Env, path: &str, source: AuthoritySource) -> Authority {
+    return Authority { path: absolute(env, path), source: source };
+}
+
+// The Claude authority directory, in Claude Code's discovery order. Canonicalisation of an
+// existing directory is IO and happens in the caller.
+pub fn claude_authority(env: &Env, store: &CredentialStore) -> Authority {
+    match env.nonempty("BORG_CLAUDE_CONFIG_DIR") {
+        Some(dir) => { return authority(env, dir, .EnvOverride); },
+        None => {}
+    }
+    match store.nonempty("claude_subscription_config_dir") {
+        Some(dir) => { return authority(env, dir, .Selected); },
+        None => {}
+    }
+    home := env.home();
+    default_dir := join_path(&home, ".claude");
+    match env.var("CLAUDE_SECURESTORAGE_CONFIG_DIR") {
+        Some(dir) => {
+            if dir.len() == 0 {
+                return authority(env, &default_dir, .SecureStorage);
+            }
+            return authority(env, dir, .SecureStorage);
+        },
+        None => {}
+    }
+    match env.nonempty("CLAUDE_CONFIG_DIR") {
+        Some(dir) => { return authority(env, dir, .ClaudeConfigDir); },
+        None => {}
+    }
+    return authority(env, &default_dir, .Default);
+}
+
+pub fn claude_credentials_file(authority: &Authority) -> string {
+    return join_path(&authority.path, ".credentials.json");
+}
+
+// `${CODEX_HOME:-~/.codex}/auth.json`.
+pub fn codex_auth_file(env: &Env) -> string {
+    match env.nonempty("CODEX_HOME") {
+        Some(dir) => {
+            abs := absolute(env, dir);
+            return join_path(&abs, "auth.json");
+        },
+        None => {}
+    }
+    home := env.home();
+    dir := join_path(&home, ".codex");
+    return join_path(&dir, "auth.json");
+}
+
+// The ChatGPT `auth.json` authority. The two existence facts are supplied by the caller:
+// whether `<borg_home>/openai-subscription.json` exists, and whether the Codex `auth.json` has a
+// `tokens` object.
+pub fn openai_authority(env: &Env, store: &CredentialStore, borg_file_exists: bool, codex_has_tokens: bool) -> Authority {
+    match env.nonempty("BORG_OPENAI_AUTH_FILE") {
+        Some(path) => { return authority(env, path, .EnvOverride); },
+        None => {}
+    }
+    match store.nonempty("openai_subscription_auth_file") {
+        Some(path) => { return authority(env, path, .Selected); },
+        None => {}
+    }
+    home := borg_home(env);
+    borg_file := join_path(&home, "openai-subscription.json");
+    if borg_file_exists {
+        return Authority { path: borg_file, source: .BorgFile };
+    }
+    if codex_has_tokens {
+        return Authority { path: codex_auth_file(env), source: .CodexHome };
+    }
+    // The target for a new login.
+    return Authority { path: borg_file, source: .Default };
+}
+
+// ---- Named accounts ---------------------------------------------------------------------------
+
+pub enum AccountProvider: u8 {
+    Claude = 0,
+    OpenAi = 1
+}
+
+impl AccountProvider {
+    fn prefix(self) -> &'static str {
+        if self == .Claude {
+            return "claude_account_";
+        }
+        return "openai_account_";
+    }
+
+    fn dir(self) -> &'static str {
+        if self == .Claude {
+            return "claude";
+        }
+        return "openai";
+    }
+}
+
+// 1-40 printable ASCII, starts alphanumeric, none of `/\:*?"<>|`, no trailing space or `.`, no
+// double space.
+pub fn valid_account_name(name: &str) -> bool {
+    raw := name.bytes();
+    if raw.len() == 0 || raw.len() > 40 {
+        return false;
+    }
+    first := raw[0];
+    if !((first >= 48 && first <= 57) || (first >= 65 && first <= 90) || (first >= 97 && first <= 122)) {
+        return false;
+    }
+    mut previous: u8 = 0;
+    for c in raw {
+        if c < 32 || c > 126 {
+            return false;
+        }
+        if c == 47 || c == 92 || c == 58 || c == 42 || c == 63 || c == 34 || c == 60 || c == 62 || c == 124 {
+            return false;
+        }
+        if c == 32 && previous == 32 {
+            return false;
+        }
+        previous = c;
+    }
+    return previous != 32 && previous != 46;
+}
+
+// Where a Borg-owned named login lives.
+pub fn account_authority(env: &Env, provider: AccountProvider, name: &str) -> string {
+    home := borg_home(env);
+    accounts := join_path(&home, "accounts");
+    by_provider := join_path(&accounts, provider.dir());
+    dir := join_path(&by_provider, name);
+    if provider == .OpenAi {
+        return join_path(&dir, "auth.json");
+    }
+    return dir;
+}
+
+pub struct NamedAccount {
+    pub name: string,
+    pub authority: string
+}
+
+// Named logins from `<provider>_account_<name>` keys, in store order. `strategy` is the reserved
+// switching-policy key, not an account. A host with no named accounts reports its single
+// current login as `default`.
+pub fn named_accounts(store: &CredentialStore, provider: AccountProvider, current: &Authority) -> NamedAccount[] {
+    prefix := provider.prefix();
+    mut out: NamedAccount[] = [];
+    for e in &store.entries {
+        key: &str = &e.key;
+        if !key.starts_with(prefix) {
+            continue;
+        }
+        name := key[prefix.len()..key.len()];
+        if name == "strategy" || !valid_account_name(name) {
+            continue;
+        }
+        mut seen := false;
+        for a in &out {
+            if a.name == name {
+                seen = true;
+            }
+        }
+        if !seen {
+            out.push(NamedAccount { name: name.to_string(), authority: e.value.expose().to_string() });
+        }
+    }
+    if out.len() == 0 {
+        out.push(NamedAccount { name: "default".to_string(), authority: current.path.bytes().text() });
+    }
+    return out;
+}
+
+// ---- Claude `.credentials.json` ---------------------------------------------------------------
+
+pub fn claude_client_id() -> &'static str {
+    return "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+}
+
+// Refresh when the token expires within five minutes.
+pub const CLAUDE_REFRESH_SKEW_MS: i64 = 300000;
+
+pub struct ClaudeCredentials {
+    pub access_token: Secret,
+    pub refresh_token: Secret,
+    pub expires_at_ms: i64?,
+    pub refresh_token_expires_at_ms: i64?,
+    pub scopes: string[],
+    pub subscription_type: string,
+    pub rate_limit_tier: string,
+    pub client_id: string,
+    pub account_uuid: string?,
+    pub organization_uuid: string?
+}
+
+impl ClaudeCredentials {
+    pub fn needs_refresh(&self, now_ms: i64) -> bool {
+        match &self.expires_at_ms {
+            Some(expiry) => { return now_ms + CLAUDE_REFRESH_SKEW_MS >= expiry; },
+            None => { return false; }
+        }
+    }
+
+    pub fn can_refresh(&self) -> bool {
+        return !self.refresh_token.is_empty();
+    }
+}
+
+fn opt_text(v: (&json::Value)?) -> string {
+    match v {
+        Some(node) => {
+            match json_str(node) {
+                Some(s) => { return s.to_string(); },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    return "".to_string();
+}
+
+fn opt_some_text(v: (&json::Value)?) -> string? {
+    node := v ?? return None;
+    s := json_str(node) ?? return None;
+    if s.len() == 0 {
+        return None;
+    }
+    return Some(s.to_string());
+}
+
+fn opt_int(v: (&json::Value)?, subject: &str, what: &str) -> borg_types::BorgError!i64? {
+    mut out: i64? = None;
+    match v {
+        Some(node) => {
+            match node {
+                .Null => {},
+                .Int(n) => { out = Some(n); },
+                _ => { return borg_types::BorgError::about(.Invalid, subject, f"invalid {what}"); }
+            }
+        },
+        None => {}
+    }
+    return out;
+}
+
+pub fn parse_claude_credentials(text: &str) -> borg_types::BorgError!ClaudeCredentials {
+    doc := json_parse(text, ".credentials.json")?;
+    return claude_from_json(&doc);
+}
+
+fn claude_from_json(doc: &json::Value) -> borg_types::BorgError!ClaudeCredentials {
+    subject := ".credentials.json";
+    oauth := json_get(doc, "claudeAiOauth") ?? return borg_types::BorgError::about(.NeedsLogin, subject, "no Claude subscription login (claudeAiOauth missing)");
+    access := opt_text(json_get(oauth, "accessToken"));
+    if access.len() == 0 {
+        return borg_types::BorgError::about(.NeedsLogin, subject, "Claude subscription access token missing");
+    }
+    scope_node := json_get(oauth, "scopes") ?? return borg_types::BorgError::about(.Invalid, subject, "Claude subscription scopes missing");
+    mut scopes: string[] = [];
+    mut inference := false;
+    match scope_node {
+        .Array(items) => {
+            for item in items {
+                scope := json_str(item) ?? return borg_types::BorgError::about(.Invalid, subject, "invalid Claude scope");
+                if scope == "user:inference" {
+                    inference = true;
+                }
+                scopes.push(scope.to_string());
+            }
+        },
+        _ => { return borg_types::BorgError::about(.Invalid, subject, "Claude subscription scopes missing"); }
+    }
+    if !inference {
+        return borg_types::BorgError::about(.NeedsLogin, subject, "Claude login lacks user:inference; reconnect the subscription (no API-key fallback)");
+    }
+    mut client_id := opt_text(json_get(oauth, "clientId"));
+    if client_id.len() == 0 {
+        client_id = claude_client_id().to_string();
+    } else if client_id != claude_client_id() {
+        return borg_types::BorgError::about(.Invalid, subject, "credentials belong to a different OAuth client");
+    }
+    mut account_uuid: string? = None;
+    mut organization_uuid: string? = None;
+    match json_get(doc, "borgClaudeSubscription") {
+        Some(binding) => {
+            account_uuid = opt_some_text(json_get(binding, "accountUuid"));
+            organization_uuid = opt_some_text(json_get(binding, "organizationUuid"));
+        },
+        None => {}
+    }
+    return ClaudeCredentials {
+        access_token: Secret::new(&access),
+        refresh_token: Secret::new(&opt_text(json_get(oauth, "refreshToken"))),
+        expires_at_ms: opt_int(json_get(oauth, "expiresAt"), subject, "token expiry")?,
+        refresh_token_expires_at_ms: opt_int(json_get(oauth, "refreshTokenExpiresAt"), subject, "refresh token expiry")?,
+        scopes: scopes,
+        subscription_type: opt_text(json_get(oauth, "subscriptionType")),
+        rate_limit_tier: opt_text(json_get(oauth, "rateLimitTier")),
+        client_id: client_id,
+        account_uuid: account_uuid,
+        organization_uuid: organization_uuid
+    };
+}
+
+// ---- Codex / ChatGPT `auth.json` --------------------------------------------------------------
+
+pub enum CodexLogin: u8 {
+    // A ChatGPT subscription login (`tokens` present, `auth_mode` not `apikey`).
+    ChatGpt = 0,
+    // API billing: `auth_mode == "apikey"` or no tokens, with `OPENAI_API_KEY` set.
+    ApiKey = 1,
+    None = 2
+}
+
+// Refresh when the access token expires within 60 s.
+pub const CODEX_REFRESH_SKEW_MS: i64 = 60000;
+
+pub struct CodexAuth {
+    pub login: CodexLogin,
+    pub access_token: Secret,
+    pub refresh_token: Secret,
+    pub id_token: Secret,
+    // `chatgpt_account_id` from the access token claims; sent as `ChatGPT-Account-Id`.
+    pub account_id: string,
+    pub plan_type: string?,
+    // `exp` claim of the access token, in Unix seconds.
+    pub access_expires_s: i64?,
+    pub api_key: Secret,
+    pub last_refresh: string
+}
+
+impl CodexAuth {
+    pub fn is_subscription(&self) -> bool {
+        return self.login == .ChatGpt;
+    }
+
+    pub fn account_header(&self) -> (&str)? {
+        if self.login != .ChatGpt {
+            return None;
+        }
+        return Some(&self.account_id);
+    }
+
+    pub fn needs_refresh(&self, now_ms: i64) -> bool {
+        match &self.access_expires_s {
+            Some(exp) => { return exp * 1000 <= now_ms + CODEX_REFRESH_SKEW_MS; },
+            None => { return false; }
+        }
+    }
+
+    // The billing method this login implies when `openai_auth_mode` is absent.
+    pub fn method(&self) -> borg_types::AuthMethod? {
+        match self.login {
+            .ChatGpt => { return Some(.Subscription); },
+            .ApiKey => { return Some(.ApiKey); },
+            .None => { return None; }
+        }
+    }
+}
+
+fn b64url_value(c: u8) -> u64? {
+    if c >= 65 && c <= 90 {
+        return Some((c - 65).u64());
+    }
+    if c >= 97 && c <= 122 {
+        return Some((c - 71).u64());
+    }
+    if c >= 48 && c <= 57 {
+        return Some((c + 4).u64());
+    }
+    if c == 45 || c == 43 {
+        return Some(62);
+    }
+    if c == 95 || c == 47 {
+        return Some(63);
+    }
+    return None;
+}
+
+// Unpadded base64url (padding tolerated), as JWT segments use.
+pub fn base64url_decode(text: &str) -> u8[]? {
+    all := text.bytes();
+    mut end := all.len();
+    while end > 0 && all[end - 1] == 61 {
+        end -= 1;
+    }
+    raw := all[0..end];
+    if raw.len() % 4 == 1 {
+        return None;
+    }
+    mut out: u8[] = [];
+    mut acc: u64 = 0;
+    mut bits: u64 = 0;
+    for i in raw.len() {
+        v := b64url_value(raw[i]) ?? return None;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 255).wrap_u8());
+        }
+    }
+    return Some(out);
+}
+
+fn jwt_claims(token: &str, subject: &str) -> borg_types::BorgError!json::Value {
+    parts := token.bytes().split(b".");
+    if parts.len() != 3 {
+        return borg_types::BorgError::about(.Invalid, subject, "invalid saved ChatGPT token");
+    }
+    segment := parts[1].to_str() ?? return borg_types::BorgError::about(.Invalid, subject, "invalid saved ChatGPT token");
+    payload := base64url_decode(segment) ?? return borg_types::BorgError::about(.Invalid, subject, "invalid saved ChatGPT token encoding");
+    return claims_json(&payload, subject);
+}
+
+fn claims_json(payload: &[u8], subject: &str) -> borg_types::BorgError!json::Value {
+    claims_text := payload.to_str() ?? return borg_types::BorgError::about(.Invalid, subject, "invalid saved ChatGPT token claims");
+    return json_parse(claims_text, subject);
+}
+
+pub fn parse_codex_auth(text: &str) -> borg_types::BorgError!CodexAuth {
+    doc := json_parse(text, "auth.json")?;
+    return codex_from_json(&doc);
+}
+
+fn codex_from_json(doc: &json::Value) -> borg_types::BorgError!CodexAuth {
+    subject := "auth.json";
+    api_key := opt_text(json_get(doc, "OPENAI_API_KEY"));
+    last_refresh := opt_text(json_get(doc, "last_refresh"));
+    apikey_mode := opt_text(json_get(doc, "auth_mode")) == "apikey";
+    mut has_tokens := false;
+    match json_get(doc, "tokens") {
+        Some(node) => {
+            match node {
+                .Object(_) => { has_tokens = true; },
+                _ => {}
+            }
+        },
+        None => {}
+    }
+    if apikey_mode || !has_tokens {
+        mut login := CodexLogin::None;
+        if api_key.trim().len() > 0 {
+            login = .ApiKey;
+        }
+        return CodexAuth {
+            login: login,
+            access_token: Secret::new(""),
+            refresh_token: Secret::new(""),
+            id_token: Secret::new(""),
+            account_id: "".to_string(),
+            plan_type: None,
+            access_expires_s: None,
+            api_key: Secret::new(api_key.trim()),
+            last_refresh: last_refresh
+        };
+    }
+    t := json_get(doc, "tokens") ?? return borg_types::BorgError::about(.Invalid, subject, "tokens missing");
+    access := opt_text(json_get(t, "access_token"));
+    if access.len() == 0 {
+        return borg_types::BorgError::about(.NeedsLogin, subject, "ChatGPT access token missing");
+    }
+    claims := jwt_claims(&access, subject)?;
+    return codex_subscription(t, &claims, &access, api_key.trim(), &last_refresh);
+}
+
+fn codex_subscription(t: &json::Value, claims: &json::Value, access: &str, api_key: &str, last_refresh: &str) -> borg_types::BorgError!CodexAuth {
+    subject := "auth.json";
+    auth := json_get(claims, "https://api.openai.com/auth") ?? return borg_types::BorgError::about(.Invalid, subject, "ChatGPT access token omitted account claims");
+    account := opt_text(json_get(auth, "chatgpt_account_id"));
+    if account.len() == 0 {
+        return borg_types::BorgError::about(.Invalid, subject, "ChatGPT access token omitted account identity");
+    }
+    stored := opt_text(json_get(t, "account_id"));
+    if stored.len() > 0 && stored != account {
+        return borg_types::BorgError::about(.Invalid, subject, "saved ChatGPT account does not match its access token");
+    }
+    return CodexAuth {
+        login: .ChatGpt,
+        access_token: Secret::new(access),
+        refresh_token: Secret::new(&opt_text(json_get(t, "refresh_token"))),
+        id_token: Secret::new(&opt_text(json_get(t, "id_token"))),
+        account_id: account,
+        plan_type: opt_some_text(json_get(auth, "chatgpt_plan_type")),
+        access_expires_s: opt_int(json_get(claims, "exp"), subject, "token expiry")?,
+        api_key: Secret::new(api_key),
+        last_refresh: last_refresh.to_string()
+    };
+}
+
+// ---- OpenCode Go ------------------------------------------------------------------------------
+
+pub enum OpenCodeAuthSource {
+    // `$OPENCODE_AUTH_CONTENT`: the auth document itself.
+    Inline(string),
+    File(string)
+}
+
+pub fn opencode_auth_source(env: &Env) -> OpenCodeAuthSource {
+    match env.nonempty("OPENCODE_AUTH_CONTENT") {
+        Some(content) => { return OpenCodeAuthSource::Inline(content.to_string()); },
+        None => {}
+    }
+    mut data: string = "".to_string();
+    match env.nonempty("XDG_DATA_HOME") {
+        Some(dir) => { data = absolute(env, dir); },
+        None => {
+            home := env.home();
+            local := join_path(&home, ".local");
+            data = join_path(&local, "share");
+        }
+    }
+    dir := join_path(&data, "opencode");
+    return OpenCodeAuthSource::File(join_path(&dir, "auth.json"));
+}
+
+// The Go key at `["opencode-go"]["key"]`, if the document has one.
+pub fn parse_opencode_go_key(text: &str) -> borg_types::BorgError!Secret? {
+    doc := json_parse(text, "opencode auth.json")?;
+    mut out: Secret? = None;
+    match json_get(&doc, "opencode-go") {
+        Some(entry) => {
+            key := opt_text(json_get(entry, "key"));
+            if key.trim().len() > 0 {
+                out = Some(Secret::new(key.trim()));
+            }
+        },
+        None => {}
+    }
+    return out;
+}
