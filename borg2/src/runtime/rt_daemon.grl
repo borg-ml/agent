@@ -45,6 +45,9 @@ use tool_registry;
 use tool_builtins;
 use tool_codemode;
 use tool_dictation;
+use tool_search;
+use tool_cua;
+use tool_extensions;
 use borg_types::BorgError;
 use borg_types::SessionId;
 use borg_types::Uuid;
@@ -359,6 +362,10 @@ pub struct DaemonConfig {
     pub python: string,
     pub worker_script: string,
     pub permission: tool_registry::PermissionMode,
+    // Web search endpoint override for every backend (mocks, gateways); "" = the real endpoints.
+    pub search_base: string,
+    // A running borg-display control socket for computer_use ("" = start a private display).
+    pub cua_socket: string,
     // Credential discovery variables (HOME, *_API_KEY ...) layered over the process environment.
     pub env: prov_types::Header[]
 }
@@ -433,12 +440,15 @@ pub fn default_config() -> DaemonConfig {
         acp_cmd: "".to_string(),
         push_url: "".to_string(),
         no_local_provision: false,
-        provider: "claude".to_string(),
-        model: "claude-sonnet-4-5".to_string(),
+        // "" = agent.toml `provider`/`model`, else claude / claude-sonnet-4-5.
+        provider: "".to_string(),
+        model: "".to_string(),
         workspace: cwd.text(),
         python: "python3".to_string(),
         worker_script: default_worker_script(),
         permission: .Auto,
+        search_base: "".to_string(),
+        cua_socket: "".to_string(),
         env: prov_types::Header[]
     }
 }
@@ -985,7 +995,10 @@ pub struct Approval {
     pub kind: u8,
     call: prov_types::ToolCall,
     acp: prov_acp::PermissionRequest[],
-    pub effect_id: string
+    pub effect_id: string,
+    // A computer_use action: `action_hash` is the CUA client's hash and approving it mints the
+    // single-use tool_cua::Confirmation for exactly that action.
+    cua: bool
 }
 
 struct ToolResult {
@@ -1066,7 +1079,13 @@ struct Session {
     acp: prov_router::AcpProcess[],
     secrets: Secret[],
     unread: u64,
-    preview: string
+    preview: string,
+    // Team path (`/root/...`) once the session is part of a subagent team, else "".
+    agent: string,
+    // The parent session's raw id for a spawned subagent, else empty.
+    parent: u8[],
+    // The last assistant text of the newest step (reported to the parent).
+    last_text: string
 }
 
 fn enc_summary(s: &Session) -> borg_proto::Status!u8[] {
@@ -1203,6 +1222,277 @@ struct Upload {
     data: u8[]
 }
 
+// ---- agent.toml --------------------------------------------------------------------------------
+
+// The user's `<config_dir>/agent.toml` overlaid by the project's `<workspace>/.borg/agent.toml`
+// (`config.toml` is accepted in either place). Besides the BorgConfig sections it carries the
+// daemon defaults `provider`/`model` and `[search]` (`backend`, `<backend>_api_key`).
+struct FileConfig {
+    borg: borg_config::BorgConfig,
+    provider: string,
+    model: string,
+    search_backend: string,
+    search_keys: prov_types::Header[]
+}
+
+fn toml_copy(v: &borg_config::Toml) -> borg_config::Toml {
+    match v {
+        .Str(s) => { return borg_config::Toml::Str(s.bytes().text()); },
+        .Int(n) => { return borg_config::Toml::Int(n); },
+        .Bool(b) => { return borg_config::Toml::Bool(b); },
+        .Arr(items) => {
+            mut out := borg_config::Toml[];
+            for it in items {
+                out.push(toml_copy(it));
+            }
+            return borg_config::Toml::Arr(out);
+        },
+        .Table(entries) => {
+            mut out := borg_config::TomlEntry[];
+            for e in entries {
+                out.push(borg_config::TomlEntry { key: e.key.bytes().text(), value: toml_copy(&e.value) });
+            }
+            return borg_config::Toml::Table(out);
+        }
+    }
+}
+
+// Project tables extend the user's key by key; any other project value replaces the user's.
+fn toml_merge(base: &borg_config::Toml, over: &borg_config::Toml) -> borg_config::Toml {
+    match over {
+        .Table(oe) => {
+            match base {
+                .Table(be) => {
+                    mut out := borg_config::TomlEntry[];
+                    for b in be {
+                        mut v := toml_copy(&b.value);
+                        if let Some(o) = over.get(&b.key) {
+                            v = toml_merge(&b.value, o);
+                        }
+                        out.push(borg_config::TomlEntry { key: b.key.bytes().text(), value: v });
+                    }
+                    for o in oe {
+                        if base.get(&o.key) == None {
+                            out.push(borg_config::TomlEntry { key: o.key.bytes().text(), value: toml_copy(&o.value) });
+                        }
+                    }
+                    return borg_config::Toml::Table(out);
+                },
+                _ => {}
+            }
+        },
+        _ => {}
+    }
+    toml_copy(over)
+}
+
+fn toml_text(root: &borg_config::Toml, section: &str, key: &str) -> string {
+    mut node: (&borg_config::Toml)? = None;
+    if section.len() == 0 {
+        node = root.get(key);
+    } else if let Some(t) = root.get(section) {
+        node = t.get(key);
+    }
+    if let Some(n) = node {
+        match n {
+            .Str(s) => {
+                return s.bytes().trim().text();
+            },
+            _ => {}
+        }
+    }
+    "".to_string()
+}
+
+fn load_file_config(cfg: &DaemonConfig) -> DaemonError!FileConfig {
+    mut root := borg_config::Toml::Table(borg_config::TomlEntry[]);
+    for dir in [cfg.config_dir.bytes().copy(), path_join(cfg.workspace.bytes(), b".borg")] {
+        for name in [b"agent.toml", b"config.toml"] {
+            p := path_join(&dir, name);
+            raw := read_file(&p) ?? continue;
+            doc := match borg_config::parse_toml(&raw.to_text_lossy()) {
+                d: borg_config::Toml => d,
+                e: borg_config::TomlError => {
+                    return derr(f"{p.text()}: TOML error {e.fault.u8()} at byte {e.offset}".bytes());
+                }
+            };
+            match borg_config::BorgConfig::from_toml(&doc) {
+                e: BorgError => {
+                    return derr(f"{p.text()}: {e.show()}".bytes());
+                },
+                _ => {}
+            }
+            root = toml_merge(&root, &doc);
+            break;
+        }
+    }
+    borg := borg_config::BorgConfig::from_toml(&root) ?? borg_config::BorgConfig::defaults();
+    mut keys := prov_types::Header[];
+    for b in [tool_search::Backend::Exa, tool_search::Backend::Firecrawl, tool_search::Backend::Parallel, tool_search::Backend::Brave, tool_search::Backend::Tavily, tool_search::Backend::Perplexity] {
+        v := toml_text(&root, "search", &f"{b.name()}_api_key");
+        if v.len() > 0 {
+            keys.push(prov_types::Header { name: b.name(), value: v });
+        }
+    }
+    FileConfig { borg: borg, provider: toml_text(&root, "", "provider"), model: toml_text(&root, "", "model"), search_backend: toml_text(&root, "search", "backend"), search_keys: keys }
+}
+
+// ---- extensions --------------------------------------------------------------------------------
+
+const MAX_SUBAGENTS: u64 = 16;
+
+struct ExtPackage {
+    id: string,
+    version: string,
+    project: bool,
+    dir: string,
+    active: bool,
+    reason: string,
+    tools: string[],
+    skill_roots: string[]
+}
+
+// One registered `ext__<id>__<tool>` and the workflow that serves it.
+struct ExtTool {
+    wire: string,
+    ext_id: string,
+    dir: string,
+    description: string,
+    schema: string,
+    effect: tool_extensions::EffectClass,
+    entrypoint: string,
+    runtime: tool_extensions::WorkflowRuntime,
+    command: string,
+    args: string[]
+}
+
+fn replace_all(s: &[u8], needle: &[u8], with: &[u8]) -> u8[] {
+    mut out := u8[];
+    mut i: u64 = 0;
+    while i < s.len() {
+        if (needle.len() > 0) && (i + needle.len() <= s.len()) && (s[i..i + needle.len()] == needle) {
+            out.append(with);
+            i += needle.len();
+        } else {
+            out.push(s[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+// A tool result handed back after a human approved a call made outside a provider turn.
+struct DirectResult {
+    approval_id: u8[],
+    ok: bool,
+    content: string
+}
+
+pub struct ToolRequest {
+    pub ok: bool,
+    // The call waits for the human: `approval_id` names the ApprovalRequested it raised.
+    pub pending: bool,
+    pub content: string,
+    pub approval_id: u8[]
+}
+
+enum Gate {
+    Allow,
+    Deny(string),
+    Ask(Approval)
+}
+
+fn goal_status_name(s: rt_subagents::GoalStatus) -> &'static str {
+    match s {
+        .Active => "active",
+        .Complete => "complete",
+        .Blocked => "blocked"
+    }
+}
+
+fn goal_json(g: &rt_subagents::Goal) -> json::Value {
+    mut ms := json::Member[jm("goal_id", jstr(g.goal_id.format().bytes())), jm("objective", jstr(g.objective.bytes())), jm("status", jstr(goal_status_name(g.status).bytes())), jm("updated_ms", jint(g.updated_ms.wrap_u64()))];
+    match &g.token_budget {
+        Some(b) => {
+            ms.push(jm("token_budget", jint(b)));
+        },
+        None => {}
+    }
+    jobj(ms)
+}
+
+fn plan_json(p: &rt_subagents::PlanSnapshot) -> json::Value {
+    mut items := json::Value[];
+    for it in &p.items {
+        items.push(jobj(json::Member[jm("id", jstr(it.id.format().bytes())), jm("content", jstr(it.content.bytes())), jm("status", jstr(it.status.name().bytes()))]));
+    }
+    jobj(json::Member[jm("revision", jint(p.revision)), jm("items", json::Value::Array(items))])
+}
+
+fn phase_state(p: &borg_state_machines::SubagentPhase) -> u16 {
+    match p {
+        .Running(_) => {
+            return borg_proto::TURN_STATE_RUNNING;
+        },
+        .AwaitingApproval(_) => {
+            return borg_proto::TURN_STATE_AWAITING_APPROVAL;
+        },
+        .Stopping => {
+            return borg_proto::TURN_STATE_CANCELLED;
+        },
+        .Exited(r) => {
+            if (r == borg_state_machines::ExitReason::Failed) || (r == borg_state_machines::ExitReason::Crashed) {
+                return borg_proto::TURN_STATE_FAILED;
+            }
+            return borg_proto::TURN_STATE_COMPLETED;
+        },
+        _ => {
+            return borg_proto::TURN_STATE_IDLE;
+        }
+    }
+}
+
+fn enc_tree_delta(root: &[u8], agent: &[u8], parent: &[u8], name: &[u8], state: u16, summary: &[u8], model: &[u8]) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::SubagentTreeDeltaBuilder::init_root(&mut b)?;
+    m.set_session_id(&mut b, root)?;
+    list := m.init_upserts(&mut b, 1)?;
+    n := list.get(0)?;
+    n.set_agent_id(&mut b, agent)?;
+    if parent.len() > 0 {
+        n.set_parent_id(&mut b, parent)?;
+    }
+    n.set_name(&mut b, name)?;
+    n.set_state(&mut b, ts(state))?;
+    n.set_summary(&mut b, summary)?;
+    n.set_model(&mut b, model)?;
+    b.finish(kind_u(.SubagentTreeDelta))?;
+    own(b.bytes())
+}
+
+fn jget_f64(v: &json::Value, key: &[u8]) -> f64 {
+    if let Some(x) = v.get(key) {
+        if let Some(f) = x.as_f64() {
+            return f;
+        }
+    }
+    0.0
+}
+
+fn jget_strs(v: &json::Value, key: &[u8]) -> string[] {
+    mut out := string[];
+    if let Some(x) = v.get(key) {
+        if let Some(items) = x.as_array() {
+            for it in items {
+                if let Some(s) = it.as_str() {
+                    out.push(s.text());
+                }
+            }
+        }
+    }
+    out
+}
+
 // ---- The daemon -------------------------------------------------------------------------------
 
 pub struct Daemon {
@@ -1239,7 +1529,25 @@ pub struct Daemon {
     next_snap: u64,
     pub stopping: bool,
     pub sigfd: i64,
-    pub turns_completed: u64
+    pub turns_completed: u64,
+    // agent.toml (user overlaid by project).
+    pub settings: borg_config::BorgConfig,
+    search_backend: string,
+    search_keys: prov_types::Header[],
+    // The approval HMAC secret, shared with the CUA client's own verifier so a human approval of
+    // a computer_use action is also its single-use tool_cua::Confirmation.
+    confirm_secret: u8[],
+    cua: tool_cua::CuaClient[],
+    cua_display: tool_cua::Sidecar[],
+    exts: ExtPackage[],
+    ext_tools: ExtTool[],
+    skills: tool_extensions::Skill[],
+    prefix_notes: string,
+    // One supervisor per team root (the session that first spawned).
+    subs: rt_subagents::SubagentSupervisor[],
+    bus: rt_subagents::TeamBus,
+    watchers: rt_subagents::WatcherHub,
+    tool_results: DirectResult[]
 }
 
 fn open_ctx_store(dir: &[u8]) -> u64 {
@@ -1275,20 +1583,37 @@ fn tool_schemas() -> rt_context::ToolSchema[] {
     t.push(rt_context::ToolSchema { name: "search_files".to_string(), description: "Search file contents with a regular expression.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"pattern\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "exec".to_string(), description: "Run a shell command in the workspace.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"},\"workdir\":{\"type\":\"string\"}},\"required\":[\"cmd\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "python".to_string(), description: "Run a Code Mode cell in the persistent Python worker.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "web_search".to_string(), description: "Search the web; returns titles, URLs and snippets.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"max_results\":{\"type\":\"integer\"},\"include_domains\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"exclude_domains\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"query\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "computer_use".to_string(), description: "Drive the private borg-display desktop: capabilities, health, list_windows, launch, screenshot, pointer_move, pointer_click, scroll, drag, key, type_text, clipboard_get, clipboard_set, close_window. Consequential actions wait for the human.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"dx\":{\"type\":\"number\"},\"dy\":{\"type\":\"number\"},\"from_x\":{\"type\":\"number\"},\"from_y\":{\"type\":\"number\"},\"to_x\":{\"type\":\"number\"},\"to_y\":{\"type\":\"number\"},\"button\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"keys\":{\"type\":\"string\"},\"hold_ms\":{\"type\":\"integer\"},\"text\":{\"type\":\"string\"},\"window_id\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"op\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "spawn_agent".to_string(), description: "Start a subagent session under this one with its own turn; its result arrives as a team message.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"task_name\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"}},\"required\":[\"task_name\",\"message\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "list_agents".to_string(), description: "List this team's agents with their paths and phases.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"path_prefix\":{\"type\":\"string\"}}}".to_string() });
+    t.push(rt_context::ToolSchema { name: "interrupt_agent".to_string(), description: "Cancel a subagent's running turn.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"}},\"required\":[\"target\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "send_message".to_string(), description: "Send a team message to an agent path or session id; wake starts or steers its turn.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"wake\":{\"type\":\"boolean\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"queue\",\"steer\"]}},\"required\":[\"target\",\"message\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "list_unread_team_messages".to_string(), description: "Read (and optionally acknowledge) this session's unread team messages.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"ack\":{\"type\":\"boolean\"}}}".to_string() });
+    t.push(rt_context::ToolSchema { name: "get_goal".to_string(), description: "Read this session's durable goal.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
+    t.push(rt_context::ToolSchema { name: "create_goal".to_string(), description: "Create this session's durable goal.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"objective\":{\"type\":\"string\"},\"token_budget\":{\"type\":\"integer\"}},\"required\":[\"objective\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "update_goal".to_string(), description: "Mark the goal active, complete or blocked. Resuming a blocked goal needs the human.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\",\"enum\":[\"active\",\"complete\",\"blocked\"]}},\"required\":[\"status\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "get_plan".to_string(), description: "Read this session's ordered plan.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
+    t.push(rt_context::ToolSchema { name: "update_plan".to_string(), description: "Replace the ordered plan; reuse item ids to keep items.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"plan\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"blocked\",\"awaiting_review\",\"completed\"]}},\"required\":[\"content\",\"status\"]}},\"expected_revision\":{\"type\":\"integer\"}},\"required\":[\"plan\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "list_watchers".to_string(), description: "List this session's watchers.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
+    t.push(rt_context::ToolSchema { name: "stop_watcher".to_string(), description: "Stop one watcher.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"watch_id\":{\"type\":\"string\"}},\"required\":[\"watch_id\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "list_extensions".to_string(), description: "List extension packages, their tools and the skill catalog.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
+    t.push(rt_context::ToolSchema { name: "reload_extensions".to_string(), description: "Rescan project and user extensions and skills.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
     t
 }
 
-fn static_prefix(tools: &rt_context::ToolSchema[]) -> rt_context::StaticPrefix {
+// `notes` (the skill catalog) rides in the prefix's instructions; StaticPrefix sorts the tools,
+// so the prefix bytes (and the provider's prompt cache) depend only on what is loaded.
+fn static_prefix(tools: &rt_context::ToolSchema[], notes: &str) -> rt_context::StaticPrefix {
     mut copy := rt_context::ToolSchema[];
     for t in tools {
         copy.push(rt_context::ToolSchema { name: t.name.bytes().text(), description: t.description.bytes().text(), input_schema_json: t.input_schema_json.bytes().text() });
     }
-    rt_context::StaticPrefix::new("You are Borg, a practical coding agent. Use the tools to inspect and change the workspace.", "", copy)
+    rt_context::StaticPrefix::new("You are Borg, a practical coding agent. Use the tools to inspect and change the workspace.", notes, copy)
 }
 
-fn new_compaction() -> rt_context::CompactionManager {
-    cfg := borg_config::CompactionConfig { after_answer: false, idle_before_cache_expiry: true, idle_min_context_tokens: 200000 };
-    rt_context::CompactionManager::new(rt_context::TokenBudget::new(&cfg, 200000, 16000), 20000)
+fn new_compaction(cfg: &borg_config::CompactionConfig) -> rt_context::CompactionManager {
+    rt_context::CompactionManager::new(rt_context::TokenBudget::new(cfg, 200000, 16000), 20000)
 }
 
 fn read_epoch(data_dir: &[u8]) -> u64 {
@@ -1310,8 +1635,16 @@ fn recovery_name(a: rt_durable::RecoveryAction) -> &'static str {
 }
 
 impl Daemon {
-    pub fn start(cfg: DaemonConfig) -> DaemonError!Daemon {
+    pub fn start(given: DaemonConfig) -> DaemonError!Daemon {
         net_tunnel::ignore_sigpipe();
+        fc := load_file_config(&given)?;
+        mut cfg := given;
+        if cfg.provider.len() == 0 {
+            cfg.provider = if fc.provider.len() > 0 { fc.provider.bytes().text() } else { "claude".to_string() };
+        }
+        if cfg.model.len() == 0 {
+            cfg.model = if fc.model.len() > 0 { fc.model.bytes().text() } else { "claude-sonnet-4-5".to_string() };
+        }
         data := cfg.data_dir.bytes().copy();
         if !mkdir_p(&data) {
             return derr(f"cannot create {cfg.data_dir}".bytes());
@@ -1355,6 +1688,7 @@ impl Daemon {
         };
         mut secret := random_bytes(32);
         verifier := tool_registry::ConfirmationVerifier::new(&secret) ?? panic("confirmation verifier");
+        confirm_secret := secret.copy();
         wipe(&mut secret);
         epoch := read_epoch(&data);
         ctx_store := open_ctx_store(&path_join(&data, b"context"));
@@ -1392,7 +1726,21 @@ impl Daemon {
             next_snap: 1,
             stopping: false,
             sigfd: -1,
-            turns_completed: 0
+            turns_completed: 0,
+            settings: fc.borg,
+            search_backend: fc.search_backend,
+            search_keys: fc.search_keys,
+            confirm_secret: confirm_secret,
+            cua: tool_cua::CuaClient[],
+            cua_display: tool_cua::Sidecar[],
+            exts: ExtPackage[],
+            ext_tools: ExtTool[],
+            skills: tool_extensions::Skill[],
+            prefix_notes: "".to_string(),
+            subs: rt_subagents::SubagentSupervisor[],
+            bus: rt_subagents::TeamBus::new(ctx_store),
+            watchers: rt_subagents::WatcherHub::new(),
+            tool_results: DirectResult[]
         };
         match d.boot() {
             e: DaemonError => {
@@ -1410,7 +1758,13 @@ impl Daemon {
             self.provision_local()?;
         }
         self.load_pairings();
+        self.load_extensions();
         self.load_sessions()?;
+        mut members := SessionId[];
+        for s in &self.sessions {
+            members.push(s.sid);
+        }
+        self.bus = rt_subagents::TeamBus::restore(self.ctx_store, &members) ?? rt_subagents::TeamBus::new(self.ctx_store);
         self.recover();
         self.open_local()?;
         if self.cfg.listen.len() > 0 {
@@ -1684,9 +2038,9 @@ impl Daemon {
         sid := info.session;
         ctx_upsert(self.ctx_store, &sid, info.cwd.bytes(), info.provider.bytes(), info.model.bytes());
         skey := sid.uuid.format();
-        projector := match rt_context::PromptProjector::restore(self.ctx_store, &skey, static_prefix(&self.prefix_tools), 65536) {
+        projector := match rt_context::PromptProjector::restore(self.ctx_store, &skey, static_prefix(&self.prefix_tools, &self.prefix_notes), 65536) {
             p: rt_context::PromptProjector => p,
-            e: BorgError => rt_context::PromptProjector::new(static_prefix(&self.prefix_tools), 65536)
+            e: BorgError => rt_context::PromptProjector::new(static_prefix(&self.prefix_tools, &self.prefix_notes), 65536)
         };
         mut title := info.title.bytes().text();
         if title.len() == 0 {
@@ -1708,14 +2062,17 @@ impl Daemon {
             turn: idle_turn(),
             queue: string[],
             projector: projector,
-            compaction: [new_compaction()],
+            compaction: [new_compaction(&self.settings.compaction)],
             approvals: Approval[],
             undo: rt_undo::UndoEngine::new(),
             next_turn: info.head_seq.u64() + 1,
             acp: prov_router::AcpProcess[],
             secrets: Secret[],
             unread: 0,
-            preview: "".to_string()
+            preview: "".to_string(),
+            agent: "".to_string(),
+            parent: u8[],
+            last_text: "".to_string()
         }
     }
 
@@ -2946,6 +3303,8 @@ impl Daemon {
             self.send(i, .SearchResults, payload);
         } else if (k == kind_u(.ControlGoal)) || (k == kind_u(.UpdatePlan)) {
             self.on_goal_plan(i, k, lane, p);
+        } else if k == kind_u(.SpawnSubagent) {
+            self.on_spawn(i, k, lane, p);
         } else if k == kind_u(.TokenRefresh) {
         } else {
             // Mutating commands this daemon does not serve are refused explicitly so the client's
@@ -3076,6 +3435,40 @@ impl Daemon {
         self.ack(i, &cmd, if ok { borg_proto::ACK_STATUS_ACCEPTED } else { borg_proto::ACK_STATUS_REJECTED }, r.seq.u64(), b"", 0, if ok { b"" } else { &text });
     }
 
+    // SpawnSubagent: a child of the session (or of `parentAgentId`, one of its team's agents);
+    // the ack's result id is the child session.
+    fn on_spawn(&mut self, i: u64, k: u64, lane: u64, p: &u8[]) {
+        m := borg_proto::SpawnSubagent::decode(lane, p) ?? return;
+        cmd := own(m.client_cmd_id());
+        mut si := match self.find_session(m.session_id()) {
+            Some(x) => x,
+            None => {
+                self.ack(i, &cmd, borg_proto::ACK_STATUS_REJECTED, 0, b"", borg_proto::ERROR_CODE_MALFORMED, b"unknown session");
+                return;
+            }
+        };
+        if m.parent_agent_id().len() == 16 {
+            if let Some(x) = self.find_session(m.parent_agent_id()) {
+                si = x;
+            }
+        }
+        r := self.commit_cmd(si, &cmd, k, m.prompt_bytes(), 0) ?? return;
+        if r.duplicate {
+            self.ack(i, &cmd, borg_proto::ACK_STATUS_DUPLICATE, r.seq.u64(), b"", 0, b"");
+            return;
+        }
+        match self.spawn_agent(si, m.task_name_bytes(), m.prompt_bytes(), b"", m.model_bytes()) {
+            x: (u64, string) => {
+                (ci, path) := x;
+                raw := self.sessions[ci].raw.copy();
+                self.ack(i, &cmd, borg_proto::ACK_STATUS_ACCEPTED, r.seq.u64(), &raw, 0, path.bytes());
+            },
+            e: DaemonError => {
+                self.ack(i, &cmd, borg_proto::ACK_STATUS_REJECTED, r.seq.u64(), b"", borg_proto::ERROR_CODE_INTERNAL, e.message.bytes());
+            }
+        }
+    }
+
     fn on_create_session(&mut self, i: u64, lane: u64, p: &u8[]) {
         m := borg_proto::CreateSession::decode(lane, p) ?? return;
         cmd := own(m.client_cmd_id());
@@ -3198,7 +3591,9 @@ impl Daemon {
         self.sessions[si].turn = idle_turn();
         self.sessions[si].turn.active = true;
         self.sessions[si].turn.id = id;
+        self.sessions[si].last_text = "".to_string();
         self.sessions[si].undo.begin_turn_capture();
+        self.agent_event(si, borg_state_machines::SubagentEvent::Run(TurnId(id)));
         ut := text.text();
         self.record(si, rt_context::ContextMessage::text(.User, &ut));
         self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"");
@@ -3273,7 +3668,7 @@ impl Daemon {
     }
 
     fn turn_request(&self, si: u64) -> prov_types::TurnRequest {
-        prefix := static_prefix(&self.prefix_tools);
+        prefix := static_prefix(&self.prefix_tools, &self.prefix_notes);
         mut tools := prov_types::ToolSpec[];
         for t in &self.prefix_tools {
             tools.push(prov_types::ToolSpec { name: t.name.bytes().text(), description: t.description.bytes().text(), input_schema: prov_types::parse_json(t.input_schema_json.bytes()) ?? jobj(json::Member[]) });
@@ -3498,6 +3893,7 @@ impl Daemon {
         }
         if self.sessions[si].turn.text.len() > 0 {
             parts.push(rt_context::ContextPart::Text(self.sessions[si].turn.text.bytes().text()));
+            self.sessions[si].last_text = self.sessions[si].turn.text.bytes().text();
         }
         if with_calls {
             for c in &self.sessions[si].turn.calls {
@@ -3564,6 +3960,34 @@ impl Daemon {
 
     fn complete_turn(&mut self, si: u64, state: u16, detail: &[u8]) {
         turn := self.sessions[si].turn.id;
+        self.commit_undo(si, turn);
+        self.sessions[si].turn.active = false;
+        self.sessions[si].turn.phase = PH_IDLE;
+        mut ai: u64 = 0;
+        while ai < self.sessions[si].approvals.len() {
+            if (self.sessions[si].approvals[ai].kind != 2) && (self.sessions[si].approvals[ai].turn == turn) {
+                self.sessions[si].approvals.remove(ai);
+            } else {
+                ai += 1;
+            }
+        }
+        self.sessions[si].unread += 1;
+        self.turns_completed += 1;
+        self.set_state(si, state, detail);
+        kind := if state == borg_proto::TURN_STATE_COMPLETED { ffi_push::BORG_WAKE_TURN_DONE } else { ffi_push::BORG_WAKE_AGENT_BLOCKED };
+        self.wake_offline(si, kind, 0);
+        if self.sessions[si].parent.len() > 0 {
+            self.agent_event(si, borg_state_machines::SubagentEvent::TurnDone);
+            self.report_to_parent(si, state, detail);
+        }
+        if self.sessions[si].queue.len() > 0 {
+            next := self.sessions[si].queue.remove(0);
+            self.start_turn(si, next.bytes());
+        }
+    }
+
+    // Commits the files captured since the turn began as one undo checkpoint.
+    fn commit_undo(&mut self, si: u64, turn: u64) {
         if self.sessions[si].undo.captured() > 0 {
             sid := self.sessions[si].sid;
             head := match self.store.get_session(&sid) {
@@ -3581,25 +4005,6 @@ impl Daemon {
                     self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, f"undo checkpoint failed: {e.show()}".bytes(), b"undo_error");
                 }
             }
-        }
-        self.sessions[si].turn.active = false;
-        self.sessions[si].turn.phase = PH_IDLE;
-        mut ai: u64 = 0;
-        while ai < self.sessions[si].approvals.len() {
-            if (self.sessions[si].approvals[ai].kind != 2) && (self.sessions[si].approvals[ai].turn == turn) {
-                self.sessions[si].approvals.remove(ai);
-            } else {
-                ai += 1;
-            }
-        }
-        self.sessions[si].unread += 1;
-        self.turns_completed += 1;
-        self.set_state(si, state, detail);
-        kind := if state == borg_proto::TURN_STATE_COMPLETED { ffi_push::BORG_WAKE_TURN_DONE } else { ffi_push::BORG_WAKE_AGENT_BLOCKED };
-        self.wake_offline(si, kind, 0);
-        if self.sessions[si].queue.len() > 0 {
-            next := self.sessions[si].queue.remove(0);
-            self.start_turn(si, next.bytes());
         }
     }
 
@@ -3713,16 +4118,7 @@ impl Daemon {
             return;
         }
         c := clone_call(&self.sessions[si].turn.calls[idx]);
-        cwd := self.sessions[si].cwd.bytes().copy();
-        policy := tool_registry::PermissionPolicy::new(self.cfg.permission, &cwd);
-        args := prov_types::parse_json(c.arguments.bytes()) ?? jobj(json::Member[]);
-        mut paths := string[];
-        path := jget_str(&args, b"path");
-        if path.len() > 0 {
-            paths.push(resolve_path(&cwd, path.bytes()).text());
-        }
-        call := tool_registry::ToolCall { tool: c.name.bytes().text(), effect: tool_effect(c.name.bytes()), paths: paths, consequential: tool_registry::is_consequential_name(c.name.bytes()) };
-        match policy.evaluate(&call) {
+        match self.gate_call(si, &c, 0) {
             .Allow => {
                 r := self.execute_tool(si, &c);
                 self.sessions[si].turn.results.push(r);
@@ -3732,17 +4128,102 @@ impl Daemon {
                 self.sessions[si].turn.results.push(ToolResult { id: c.id.bytes().text(), content: f"denied: {why}", is_error: true });
                 self.sessions[si].turn.call_index += 1;
             },
+            .Ask(a) => {
+                self.raise_approval(si, a);
+            }
+        }
+    }
+
+    // The permission gate for one call. computer_use is classified by tool_cua::effective_gate
+    // over what the host observes on the private display: a consequential action always needs a
+    // human approval bound to the CUA client's exact action hash, whatever the permission mode.
+    // `kind` 3 approvals belong to calls made outside a provider turn.
+    fn gate_call(&mut self, si: u64, c: &prov_types::ToolCall, kind: u8) -> Gate {
+        name := c.name.bytes().text();
+        args := prov_types::parse_json(c.arguments.bytes()) ?? jobj(json::Member[]);
+        turn := if kind == 3 { 0 } else { self.sessions[si].turn.id };
+        mut effect := self.effect_of(name.bytes());
+        if name == "computer_use" {
+            op := jget_str(&args, b"op");
+            target := match self.cua_target(op.bytes(), &args) {
+                t: tool_registry::CuaTarget => t,
+                e: DaemonError => {
+                    return Gate::Deny(e.message);
+                }
+            };
+            match tool_cua::effective_gate(&target) {
+                .HumanOnly => {
+                    return Gate::Deny(f"`{op}` on `{target.element_name}` must be done by the human");
+                },
+                .RequiresToken => {
+                    hash := match self.cua[0].action_hash(c.id.bytes(), op.bytes(), &args) {
+                        h: [32]u8 => h,
+                        e: tool_cua::CuaError => {
+                            return Gate::Deny(e.show());
+                        }
+                    };
+                    detail := f"computer_use {op} on `{target.element_name}`\n{c.arguments}";
+                    mut a := self.new_approval(turn, f"Allow {op} on {target.element_name}?".bytes(), detail.bytes(), b"computer_use", borg_proto::RISK_LEVEL_HIGH, kind, clone_call(c));
+                    mac := self.verifier.approval_mac(&hash);
+                    mut token := u8[];
+                    for b in mac {
+                        token.push(b);
+                    }
+                    a.action_hash = hash;
+                    a.token = token;
+                    a.cua = true;
+                    return Gate::Ask(a);
+                },
+                .Free => {
+                    // Isolated private display: like a workspace write.
+                    effect = .LocalWrite;
+                }
+            }
+        }
+        cwd := self.sessions[si].cwd.bytes().copy();
+        policy := tool_registry::PermissionPolicy::new(self.cfg.permission, &cwd);
+        mut paths := string[];
+        path := jget_str(&args, b"path");
+        if path.len() > 0 {
+            paths.push(resolve_path(&cwd, path.bytes()).text());
+        }
+        consequential := !is_coordination_tool(name.bytes()) && (name != "computer_use") && tool_registry::is_consequential_name(name.bytes());
+        call := tool_registry::ToolCall { tool: name.bytes().text(), effect: effect, paths: paths, consequential: consequential };
+        match policy.evaluate(&call) {
+            .Allow => {
+                return Gate::Allow;
+            },
+            .Deny(why) => {
+                return Gate::Deny(why);
+            },
             .RequireApproval(req) => {
-                turn := self.sessions[si].turn.id;
                 mut detail := f"{c.name} {c.arguments}";
                 if req.reason.len() > 0 {
                     detail = f"{req.reason}\n{c.name} {c.arguments}";
                 }
                 risk := if req.needs_human_token { borg_proto::RISK_LEVEL_HIGH } else { borg_proto::RISK_LEVEL_MEDIUM };
-                a := self.new_approval(turn, f"Run {c.name}?".bytes(), detail.bytes(), c.name.bytes(), risk, 0, clone_call(&c));
-                self.raise_approval(si, a);
+                return Gate::Ask(self.new_approval(turn, f"Run {c.name}?".bytes(), detail.bytes(), c.name.bytes(), risk, kind, clone_call(c)));
             }
         }
+    }
+
+    fn effect_of(&self, name: &[u8]) -> tool_registry::ToolEffectClass {
+        for t in &self.ext_tools {
+            if t.wire.bytes() == name {
+                match t.effect {
+                    .Pure => {
+                        return .ReadOnly;
+                    },
+                    .Idempotent => {
+                        return .LocalWrite;
+                    },
+                    .AtMostOnce => {
+                        return .ExecProcess;
+                    }
+                }
+            }
+        }
+        tool_effect(name)
     }
 
     fn new_approval(&mut self, turn: u64, title: &[u8], detail: &[u8], tool: &[u8], risk: u16, kind: u8, call: prov_types::ToolCall) -> Approval {
@@ -3753,17 +4234,22 @@ impl Daemon {
         for b in mac {
             token.push(b);
         }
-        Approval { approval_id: id, token: token, action_hash: hash, turn: turn, title: trunc_text(title, 250).text(), detail: trunc_text(detail, 8000).text(), tool: trunc_text(tool, 120).text(), risk: risk, expires_ms: wall_ms() + APPROVAL_TTL_MS, kind: kind, call: call, acp: prov_acp::PermissionRequest[], effect_id: "".to_string() }
+        Approval { approval_id: id, token: token, action_hash: hash, turn: turn, title: trunc_text(title, 250).text(), detail: trunc_text(detail, 8000).text(), tool: trunc_text(tool, 120).text(), risk: risk, expires_ms: wall_ms() + APPROVAL_TTL_MS, kind: kind, call: call, acp: prov_acp::PermissionRequest[], effect_id: "".to_string(), cua: false }
     }
 
     fn raise_approval(&mut self, si: u64, a: Approval) {
         raw := self.sessions[si].raw.copy();
         payload := enc_approval(&raw, &a) ?? u8[];
         aid := a.approval_id.copy();
+        direct := a.kind == 3;
         self.sessions[si].approvals.push(a);
-        self.sessions[si].turn.phase = PH_APPROVAL;
+        if !direct {
+            self.sessions[si].turn.phase = PH_APPROVAL;
+        }
         self.to_all(.ApprovalRequested, &payload);
-        self.set_state(si, borg_proto::TURN_STATE_AWAITING_APPROVAL, b"approval required");
+        if !direct || !self.sessions[si].turn.active {
+            self.set_state(si, borg_proto::TURN_STATE_AWAITING_APPROVAL, b"approval required");
+        }
         mut id64: u64 = 0;
         for k in 8 {
             id64 = (id64 << 8) | aid[8 + k].u64();
@@ -3782,13 +4268,18 @@ impl Daemon {
     // Runs one tool call (after the permission gate) inside the durable effect sandwich, feeding
     // the undo engine before and after every file mutation, and renders it as a ToolCallCard.
     fn execute_tool(&mut self, si: u64, c: &prov_types::ToolCall) -> ToolResult {
+        self.execute_tool_with(si, c, None)
+    }
+
+    // `conf` is the human's confirmation of exactly this computer_use action (None otherwise).
+    fn execute_tool_with(&mut self, si: u64, c: &prov_types::ToolCall, conf: tool_cua::Confirmation?) -> ToolResult {
         turn := self.sessions[si].turn.id;
         name := c.name.bytes().text();
         started := mono_ms();
         card := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(c.id.bytes(), 120).text(), tool_name: trunc_text(name.bytes(), 120).text(), status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_RUNNING), summary: trunc_text(c.arguments.bytes(), 1000).text(), exit_code: None, duration_ms: None });
         block := self.block_open(si, turn, card);
         args := prov_types::parse_json(c.arguments.bytes()) ?? jobj(json::Member[]);
-        effect := tool_effect(name.bytes());
+        effect := self.effect_of(name.bytes());
         side_effect := (effect != .ReadOnly);
         sid := self.sessions[si].sid;
         mut handle: rt_durable::EffectHandle[] = [];
@@ -3811,6 +4302,28 @@ impl Daemon {
         cwd := self.sessions[si].cwd.bytes().copy();
         if name == "python" {
             (o, text) := self.run_python(si, jget_str(&args, b"code").bytes());
+            ok = o;
+            content = text;
+        } else if name == "computer_use" {
+            (o, text) := self.computer_use(c.id.bytes(), &args, conf);
+            ok = o;
+            content = text;
+        } else if name == "web_search" {
+            (o, text) := self.web_search(&args);
+            ok = o;
+            content = text;
+        } else if is_coordination_tool(name.bytes()) {
+            (o, text) := self.team_tool(si, name.bytes(), &args);
+            ok = o;
+            content = text;
+        } else if (name == "list_extensions") || (name == "reload_extensions") {
+            if name == "reload_extensions" {
+                self.load_extensions();
+            }
+            ok = true;
+            content = json::to_text(&self.extensions_json());
+        } else if name.starts_with("ext__") {
+            (o, text) := self.run_extension(si, name.bytes(), &args);
             ok = o;
             content = text;
         } else {
@@ -3878,9 +4391,28 @@ impl Daemon {
             },
             _ => {}
         }
-        out := self.worker[0].eval(&ctx, code, tool_codemode::DEFAULT_EVAL_TIMEOUT_MS);
+        // Non-builtin tool calls from the cell (`borg.web_search(...)`, `borg.spawn_agent(...)`,
+        // `ext__*`, ...) go through the same gate and dispatch as model calls; one that needs the
+        // human is refused inside the cell. The worker is out of `self` while the cell runs.
+        mut w := self.worker.remove(0);
+        out := self.eval_cell(si, &mut w, &ctx, code);
+        self.worker.push(w);
+        self.record_captures(si, &out.captures);
         doc := jobj(json::Member[jm("ok", jbool(out.ok)), jm("stdout", jstr(out.stdout.bytes())), jm("stderr", jstr(out.stderr.bytes())), jm("value", tool_codemode::clone_value(&out.value)), jm("error", jstr(out.error.bytes()))]);
         (out.ok, json::to_text(&doc))
+    }
+
+    fn eval_cell(&mut self, si: u64, w: &mut tool_codemode::CodeWorker, ctx: &tool_builtins::ToolContext, code: &[u8]) -> tool_codemode::EvalOutcome {
+        me := self;
+        mut bridge := |op: &[u8], hargs: &json::Value| -> tool_codemode::HostReply {
+            if op != b"borg_tool" {
+                return tool_codemode::HostReply::Unhandled;
+            }
+            empty := jobj(json::Member[]);
+            inner := hargs.get(b"arguments") ?? &empty;
+            me.code_tool(si, jget_str(hargs, b"name").bytes(), inner)
+        };
+        w.eval_with(ctx, code, tool_codemode::DEFAULT_EVAL_TIMEOUT_MS, &mut bridge)
     }
 
     // The worker's process group (-1 when it never started); for supervision and tests.
@@ -3891,11 +4423,907 @@ impl Daemon {
         self.worker[0].pgid()
     }
 
-    // Dispatches one tool call outside a provider turn (CLI / tests), with the same gating.
+    // Executes one tool call outside a provider turn (CLI / tests) without the permission gate;
+    // computer_use still needs a confirmation the CUA client verifies, so gated actions fail.
     pub fn dispatch_tool(&mut self, si: u64, name: &[u8], args_json: &[u8]) -> (bool, string) {
         c := prov_types::ToolCall { index: 0, id: uuid_text(&new_uuid()), name: name.text(), arguments: args_json.text() };
-        r := self.execute_tool(si, &c);
+        r := self.run_direct(si, &c, None);
         (!r.is_error, r.content)
+    }
+
+    // One tool call outside a provider turn through the same gate as model calls. A call that
+    // needs the human raises an ApprovalRequested (kind 3); `tool_result` has its outcome once it
+    // is resolved.
+    pub fn request_tool(&mut self, si: u64, name: &[u8], args_json: &[u8]) -> ToolRequest {
+        c := prov_types::ToolCall { index: 0, id: uuid_text(&new_uuid()), name: name.text(), arguments: args_json.text() };
+        match self.gate_call(si, &c, 3) {
+            .Allow => {
+                r := self.run_direct(si, &c, None);
+                return ToolRequest { ok: !r.is_error, pending: false, content: r.content, approval_id: u8[] };
+            },
+            .Deny(why) => {
+                return ToolRequest { ok: false, pending: false, content: f"denied: {why}", approval_id: u8[] };
+            },
+            .Ask(a) => {
+                aid := a.approval_id.copy();
+                self.raise_approval(si, a);
+                return ToolRequest { ok: false, pending: true, content: "".to_string(), approval_id: aid };
+            }
+        }
+    }
+
+    pub fn tool_result(&self, approval_id: &[u8]) -> (bool, string)? {
+        for r in &self.tool_results {
+            if r.approval_id[..] == approval_id {
+                return Some((r.ok, r.content.bytes().text()));
+            }
+        }
+        None
+    }
+
+    // Outside a turn, the call's file edits become their own undo checkpoint.
+    fn run_direct(&mut self, si: u64, c: &prov_types::ToolCall, conf: tool_cua::Confirmation?) -> ToolResult {
+        if self.sessions[si].turn.active {
+            return self.execute_tool_with(si, c, conf);
+        }
+        self.sessions[si].undo.begin_turn_capture();
+        r := self.execute_tool_with(si, c, conf);
+        if self.sessions[si].undo.captured() > 0 {
+            turn := self.sessions[si].next_turn;
+            self.sessions[si].next_turn += 1;
+            self.commit_undo(si, turn);
+        }
+        r
+    }
+
+    // ---- computer use (private borg-display) ---------------------------------------------------
+
+    // Attaches the CUA client once: to `cua_socket`, else to a freshly started private display.
+    // Its verifier shares the approval secret, so it accepts exactly the MACs this daemon mints.
+    fn cua_connect(&mut self) -> DaemonError!() {
+        if self.cua.len() > 0 {
+            return ();
+        }
+        verifier := tool_registry::ConfirmationVerifier::new(&self.confirm_secret) ?? return derr(b"computer use: no confirmation secret");
+        shots := path_join(self.cfg.data_dir.bytes(), b"cua");
+        mkdir_p(&shots);
+        if self.cfg.cua_socket.len() > 0 {
+            match tool_cua::attach(self.cfg.cua_socket.bytes(), b"", b"", &shots, b"borgd", verifier) {
+                c: tool_cua::CuaClient => {
+                    self.cua.push(c);
+                    return ();
+                },
+                e: tool_cua::CuaError => {
+                    return derr(f"computer use: {e.show()}".bytes());
+                }
+            }
+        }
+        side := match tool_cua::start_display(&tool_cua::default_display_options()) {
+            s: tool_cua::Sidecar => s,
+            e: tool_cua::CuaError => {
+                return derr(f"computer use: cannot start the private display: {e.show()}".bytes());
+            }
+        };
+        match side.connect(b"borgd", verifier) {
+            c: tool_cua::CuaClient => {
+                self.cua.push(c);
+                self.cua_display.push(side);
+                return ();
+            },
+            e: tool_cua::CuaError => {
+                mut s := side;
+                s.stop();
+                return derr(f"computer use: {e.show()}".bytes());
+            }
+        }
+    }
+
+    // What the host observes about the call's target, as tool_cua's own ops resolve it: the window
+    // under a pointer click / drop point, the focused window for keys and text.
+    fn cua_target(&mut self, op: &[u8], args: &json::Value) -> DaemonError!tool_registry::CuaTarget {
+        self.cua_connect()?;
+        mut gate_op := op.text();
+        mut name := "".to_string();
+        mut resolvable := true;
+        mut keys := "".to_string();
+        if (op == b"pointer_click") || (op == b"drag") || (op == b"key") || (op == b"type_text") || (op == b"close_window") {
+            windows := match self.cua[0].list_windows() {
+                w: tool_cua::Window[] => w,
+                e: tool_cua::CuaError => {
+                    return derr(f"computer use: {e.show()}".bytes());
+                }
+            };
+            handle := jget_str(args, b"window_id");
+            mut wid: u64? = None;
+            if handle.len() > 0 {
+                wid = tool_cua::parse_window_handle(handle.bytes());
+            }
+            if (op == b"pointer_click") || (op == b"drag") {
+                mut x := jget_f64(args, if op == b"drag" { b"to_x" } else { b"x" });
+                mut y := jget_f64(args, if op == b"drag" { b"to_y" } else { b"y" });
+                if let Some(id) = wid {
+                    for w in &windows {
+                        if w.id == id {
+                            x = x + w.x.f64();
+                            y = y + w.y.f64();
+                        }
+                    }
+                }
+                resolvable = false;
+                for w in &windows {
+                    if w.contains(x, y) {
+                        name = w.title.bytes().text();
+                        resolvable = true;
+                    }
+                }
+            } else if op == b"close_window" {
+                gate_op = "click".to_string();
+                if let Some(id) = wid {
+                    for w in &windows {
+                        if w.id == id {
+                            name = w.title.bytes().text();
+                        }
+                    }
+                }
+            } else {
+                for w in &windows {
+                    if w.focused {
+                        name = w.title.bytes().text();
+                    }
+                }
+                if op == b"key" {
+                    keys = jget_str(args, b"keys").bytes().to_lower().text();
+                }
+            }
+        } else if op == b"clipboard_set" {
+            gate_op = "set_value".to_string();
+            name = "clipboard".to_string();
+        } else if op == b"clipboard_get" {
+            gate_op = "observe".to_string();
+        }
+        tool_registry::CuaTarget { op: gate_op, private_display: true, resolvable: resolvable, element_name: name, element_role: "".to_string(), keys: keys }
+    }
+
+    fn computer_use(&mut self, call_id: &[u8], args: &json::Value, conf: tool_cua::Confirmation?) -> (bool, string) {
+        match self.cua_connect() {
+            e: DaemonError => {
+                return (false, e.message);
+            },
+            _ => {}
+        }
+        op := jget_str(args, b"op");
+        mut ctx := tool_cua::call_ctx(call_id);
+        ctx.confirmation = conf;
+        match self.cua[0].execute(&ctx, op.bytes(), args) {
+            o: tool_cua::CuaOutcome => {
+                if o.png.len() == 0 {
+                    return (true, json::to_text(&o.result));
+                }
+                blob := self.store.put_blob(&o.png, "image/png") ?? "".to_string();
+                return (true, json::to_text(&jobj(json::Member[jm("result", tool_codemode::clone_value(&o.result)), jm("png_blob", jstr(blob.bytes())), jm("png_bytes", jint(o.png.len()))])));
+            },
+            e: tool_cua::CuaError => {
+                return (false, e.show());
+            }
+        }
+    }
+
+    // ---- web search -----------------------------------------------------------------------------
+
+    // A variable from the daemon's credential environment, then the process environment.
+    fn env_var(&self, name: &[u8]) -> u8[] {
+        mut i := self.cfg.env.len();
+        while i > 0 {
+            i -= 1;
+            if self.cfg.env[i].name.bytes() == name {
+                return self.cfg.env[i].value.bytes().copy();
+            }
+        }
+        env_or(name)
+    }
+
+    // agent.toml keys, overridden by the environment (first non-empty variable per backend).
+    fn search_credentials(&self) -> tool_search::Credentials {
+        mut creds := tool_search::Credentials::none();
+        for b in [tool_search::Backend::Exa, tool_search::Backend::Firecrawl, tool_search::Backend::Parallel, tool_search::Backend::Brave, tool_search::Backend::Tavily, tool_search::Backend::Perplexity] {
+            mut key := u8[];
+            for h in &self.search_keys {
+                if h.name == b.name() {
+                    key = h.value.bytes().copy();
+                }
+            }
+            for name in b.credential_envs() {
+                v := self.env_var(name.bytes());
+                if v.trim().len() > 0 {
+                    key = own(v.trim());
+                    break;
+                }
+            }
+            if key.len() > 0 {
+                creds.set(b, &key);
+            }
+        }
+        creds
+    }
+
+    fn web_search(&self, args: &json::Value) -> (bool, string) {
+        req := match tool_search::new_request(jget_str(args, b"query").bytes(), jget_u64(args, b"max_results", 0), jget_strs(args, b"include_domains"), jget_strs(args, b"exclude_domains")) {
+            r: tool_search::SearchRequest => r,
+            e: tool_search::SearchError => {
+                return (false, e.message);
+            }
+        };
+        creds := self.search_credentials();
+        choice := match tool_search::parse_choice(self.search_backend.bytes()) {
+            c: tool_search::Choice => c,
+            e: tool_search::SearchError => {
+                return (false, e.message);
+            }
+        };
+        mut chain := match tool_search::SearchChain::plan(choice, &creds) {
+            c: tool_search::SearchChain => c,
+            e: tool_search::SearchError => {
+                return (false, e.message);
+            }
+        };
+        mut limits := prov_router::default_limits();
+        limits.connect_timeout_ms = 10000;
+        limits.read_timeout_ms = 30000;
+        match prov_router::execute_search_chain(&mut chain, &req, &creds, VERSION.bytes(), self.cfg.search_base.bytes(), &limits) {
+            r: tool_search::SearchResponse => {
+                mut items := json::Value[];
+                for x in &r.results {
+                    mut ms := json::Member[jm("title", jstr(x.title.bytes())), jm("url", jstr(x.url.bytes())), jm("snippet", jstr(x.snippet.bytes()))];
+                    match &x.published_at {
+                        Some(p) => {
+                            ms.push(jm("published_at", jstr(p.bytes())));
+                        },
+                        None => {}
+                    }
+                    items.push(jobj(ms));
+                }
+                mut warnings := json::Value[];
+                for w in &r.warnings {
+                    warnings.push(jstr(w.bytes()));
+                }
+                return (true, json::to_text(&jobj(json::Member[jm("backend", jstr(r.backend.bytes())), jm("query", jstr(r.query.bytes())), jm("results", json::Value::Array(items)), jm("warnings", json::Value::Array(warnings))])));
+            },
+            e: tool_search::SearchError => {
+                return (false, f"web search failed ({e.backend}): {e.message}");
+            }
+        }
+    }
+
+    // ---- extensions and skills -----------------------------------------------------------------
+
+    // `$XDG_CONFIG_HOME` (from the daemon's environment first; `$HOME/.config` when it sets HOME).
+    fn user_config_home(&self) -> u8[] {
+        for h in &self.cfg.env {
+            if (h.name == "XDG_CONFIG_HOME") && (h.value.len() > 0) {
+                return h.value.bytes().copy();
+            }
+        }
+        for h in &self.cfg.env {
+            if (h.name == "HOME") && (h.value.len() > 0) {
+                return path_join(h.value.bytes(), b".config");
+            }
+        }
+        x := env_or(b"XDG_CONFIG_HOME");
+        if x.len() > 0 {
+            return x;
+        }
+        path_join(&home_dir(), b".config")
+    }
+
+    // Project (`<workspace>/.borg/extensions`) then user (`$XDG_CONFIG_HOME/borg/extensions`)
+    // packages, and the skill catalog; missing directories are simply empty. Rebuilds the static
+    // prefix: built-in tools, then each active `ext__<id>__<tool>` (StaticPrefix sorts them).
+    fn load_extensions(&mut self) {
+        self.exts.clear();
+        self.ext_tools.clear();
+        mut caps := string[];
+        c := self.settings.capabilities.effective();
+        if c.multiplayer {
+            caps.push("multiplayer".to_string());
+        }
+        if c.subagents {
+            caps.push("subagents".to_string());
+        }
+        if c.autonomous_team {
+            caps.push("autonomous_team".to_string());
+        }
+        if c.shared_work {
+            caps.push("shared_work".to_string());
+        }
+        if c.presence {
+            caps.push("presence".to_string());
+        }
+        if c.cloud_sync {
+            caps.push("cloud_sync".to_string());
+        }
+        if c.web_relay {
+            caps.push("web_relay".to_string());
+        }
+        policy := tool_extensions::HostPolicy { borg_version: VERSION.to_string(), capabilities: caps, project_access: .Trusted, default_access: .Trusted, allow_project_mcp: self.settings.allow_project_mcp, native_access: .Deny };
+        project := path_join(self.cfg.workspace.bytes(), b".borg/extensions");
+        user := path_join(&self.user_config_home(), b"borg/extensions");
+        self.scan_extensions(&project, true, &policy);
+        if user != project {
+            self.scan_extensions(&user, false, &policy);
+        }
+        home := self.env_var(b"HOME");
+        mut chain := string[];
+        chain.push(self.cfg.workspace.bytes().text());
+        mut roots := tool_extensions::skill_roots(&home, &self.env_var(b"CODEX_HOME"), &chain);
+        for p in &self.exts {
+            if p.active {
+                for r in &p.skill_roots {
+                    roots.push(r.bytes().text());
+                }
+            }
+        }
+        mut skills := tool_extensions::discover_skills(&roots);
+        skills.sort_by(|a, b| a.name < b.name);
+        mut notes := "".to_string();
+        if skills.len() > 0 {
+            notes = "Skills (read the SKILL.md before following one):".to_string();
+            for s in &skills {
+                notes.append(f"\n- {s.name}: {s.description} ({s.path})");
+            }
+        }
+        self.skills = skills;
+        self.prefix_notes = notes;
+        self.ext_tools.sort_by(|a, b| a.wire < b.wire);
+        mut tools := tool_schemas();
+        for t in &self.ext_tools {
+            tools.push(rt_context::ToolSchema { name: t.wire.bytes().text(), description: t.description.bytes().text(), input_schema_json: t.schema.bytes().text() });
+        }
+        self.prefix_tools = tools;
+        for si in self.sessions.len() {
+            self.sessions[si].projector.prefix = static_prefix(&self.prefix_tools, &self.prefix_notes);
+        }
+    }
+
+    fn scan_extensions(&mut self, dir: &[u8], project: bool, policy: &tool_extensions::HostPolicy) {
+        mut names := fs::list_dir(dir) ?? return;
+        names.sort();
+        for n in &names {
+            pkg := path_join(dir, n);
+            raw := read_package_manifest(&pkg) ?? continue;
+            mut p := ExtPackage { id: n.text(), version: "".to_string(), project: project, dir: pkg.text(), active: false, reason: "".to_string(), tools: string[], skill_roots: string[] };
+            match tool_extensions::parse_manifest(&raw) {
+                m: tool_extensions::Manifest => {
+                    p.id = m.id.bytes().text();
+                    p.version = m.version.bytes().text();
+                    p.active = true;
+                    match tool_extensions::check_package_files(&m, &pkg) {
+                        e: tool_extensions::ManifestError => {
+                            p.active = false;
+                            p.reason = e.message;
+                        },
+                        _ => {}
+                    }
+                    if p.active {
+                        match tool_extensions::activate(&m, project, policy) {
+                            .Inactive(why) => {
+                                p.active = false;
+                                p.reason = why;
+                            },
+                            .Active => {}
+                        }
+                    }
+                    for q in &self.exts {
+                        if p.active && (q.id == p.id) {
+                            p.active = false;
+                            p.reason = f"shadowed by {q.dir}";
+                        }
+                    }
+                    if p.active {
+                        for r in &m.skill_roots {
+                            p.skill_roots.push(path_join(&pkg, r.bytes()).text());
+                        }
+                        for a in &m.api.tools {
+                            wire := tool_extensions::tool_wire_name(m.id.bytes(), a.name.bytes());
+                            for w in &m.workflows {
+                                if w.name == a.workflow {
+                                    mut command := "".to_string();
+                                    match &w.command {
+                                        Some(cmd) => {
+                                            command = cmd.bytes().text();
+                                        },
+                                        None => {}
+                                    }
+                                    mut wargs := string[];
+                                    for x in &w.args {
+                                        wargs.push(x.bytes().text());
+                                    }
+                                    self.ext_tools.push(ExtTool { wire: wire.bytes().text(), ext_id: m.id.bytes().text(), dir: pkg.text(), description: f"{a.description} (durable extension workflow {m.id}:{a.workflow})", schema: a.input_schema.bytes().text(), effect: a.effect, entrypoint: path_join(&pkg, w.entrypoint.bytes()).text(), runtime: w.runtime, command: command, args: wargs });
+                                    p.tools.push(wire.bytes().text());
+                                }
+                            }
+                        }
+                    }
+                },
+                e: tool_extensions::ManifestError => {
+                    p.reason = e.message;
+                }
+            }
+            self.exts.push(p);
+        }
+    }
+
+    pub fn extensions_json(&self) -> json::Value {
+        mut items := json::Value[];
+        for p in &self.exts {
+            mut tools := json::Value[];
+            for t in &p.tools {
+                tools.push(jstr(t.bytes()));
+            }
+            items.push(jobj(json::Member[jm("id", jstr(p.id.bytes())), jm("version", jstr(p.version.bytes())), jm("scope", jstr(if p.project { b"project" } else { b"user" })), jm("dir", jstr(p.dir.bytes())), jm("active", jbool(p.active)), jm("reason", jstr(p.reason.bytes())), jm("tools", json::Value::Array(tools))]));
+        }
+        mut skills := json::Value[];
+        for s in &self.skills {
+            skills.push(jobj(json::Member[jm("name", jstr(s.name.bytes())), jm("description", jstr(s.description.bytes())), jm("path", jstr(s.path.bytes()))]));
+        }
+        jobj(json::Member[jm("extensions", json::Value::Array(items)), jm("skills", json::Value::Array(skills))])
+    }
+
+    // Runs the tool's workflow (`<command> <args> <entrypoint>`) in the session's directory with
+    // the arguments as JSON in BORG_TOOL_ARGS; stdout is the result (JSON when it parses).
+    fn run_extension(&mut self, si: u64, name: &[u8], args: &json::Value) -> (bool, string) {
+        mut idx: u64? = None;
+        for k, t in &self.ext_tools {
+            if t.wire.bytes() == name {
+                idx = Some(k);
+            }
+        }
+        k := idx ?? return (false, f"unknown extension tool {name.text()}");
+        t := &self.ext_tools[k];
+        mut command := t.command.bytes().copy();
+        if command.len() == 0 {
+            if t.runtime == tool_extensions::WorkflowRuntime::Python {
+                command = own(b"python3");
+            } else if t.runtime == tool_extensions::WorkflowRuntime::IPython {
+                command = own(b"ipython");
+            } else if t.runtime != tool_extensions::WorkflowRuntime::Blu {
+                command = own(b"bun");
+            }
+        }
+        if command.len() == 0 {
+            return (false, f"{t.wire}: Blu workflows run in the Borg agent runtime, not borgd");
+        }
+        mut argv := u8[][];
+        for part in [b"timeout", b"600", b"sh", b"-c", b"cd \"$BORG_WORKDIR\" && exec \"$@\"", b"borg-extension"] {
+            argv.push(own(part));
+        }
+        argv.push(replace_all(&command, b"${extension_dir}", t.dir.bytes()));
+        for a in &t.args {
+            argv.push(replace_all(a.bytes(), b"${extension_dir}", t.dir.bytes()));
+        }
+        argv.push(t.entrypoint.bytes().copy());
+        mut env := process::environment();
+        for h in &self.cfg.env {
+            env.set(h.name.bytes(), h.value.bytes());
+        }
+        env.set(b"BORG_TOOL_NAME", name);
+        env.set(b"BORG_TOOL_ARGS", json::to_text(args).bytes());
+        env.set(b"BORG_EXTENSION_ID", t.ext_id.bytes());
+        env.set(b"BORG_EXTENSION_DIR", t.dir.bytes());
+        env.set(b"BORG_SESSION_ID", self.sessions[si].key.bytes());
+        env.set(b"BORG_WORKDIR", self.sessions[si].cwd.bytes());
+        match process::run_with(&argv, &env, 4194304) {
+            o: process::Output => {
+                if !o.succeeded() {
+                    return (false, f"{t.wire} failed ({o.show_status()}): {trunc_text(o.err(), 4000).text()}");
+                }
+                out := o.out();
+                if let Some(v) = prov_types::parse_json(out.trim()) {
+                    return (true, json::to_text(&v));
+                }
+                return (true, out.to_text_lossy());
+            },
+            e: process::Error => {
+                return (false, f"{t.wire}: {e.show()}");
+            }
+        }
+    }
+
+    // ---- Code Mode bridge -------------------------------------------------------------------------
+
+    // One `borg.<tool>(...)` from a Code Mode cell: the model's gate, then the model's dispatch.
+    fn code_tool(&mut self, si: u64, name: &[u8], args: &json::Value) -> tool_codemode::HostReply {
+        mut known := false;
+        for t in &self.prefix_tools {
+            if t.name.bytes() == name {
+                known = true;
+            }
+        }
+        if !known {
+            return tool_codemode::HostReply::Unhandled;
+        }
+        if name == b"python" {
+            return tool_codemode::HostReply::Err("Code Mode cells cannot start nested cells".to_string());
+        }
+        c := prov_types::ToolCall { index: 0, id: uuid_text(&new_uuid()), name: name.text(), arguments: json::to_text(args) };
+        match self.gate_call(si, &c, 3) {
+            .Allow => {
+                r := self.execute_tool(si, &c);
+                if r.is_error {
+                    return tool_codemode::HostReply::Err(r.content);
+                }
+                if let Some(v) = prov_types::parse_json(r.content.bytes()) {
+                    return tool_codemode::HostReply::Ok(v);
+                }
+                return tool_codemode::HostReply::Ok(jstr(r.content.bytes()));
+            },
+            .Deny(why) => {
+                return tool_codemode::HostReply::Err(f"denied: {why}");
+            },
+            .Ask(a) => {
+                return tool_codemode::HostReply::Err(f"`{name.text()}` needs the human's approval ({a.title}); call it as a top-level tool");
+            }
+        }
+    }
+
+    // A cell's writes went through the worker's own builtins, so each file's pre-image arrives
+    // after the fact: put it back for the undo engine's pre snapshot, then restore the cell's bytes
+    // for the post snapshot (the first capture of a path is its pre-image).
+    fn record_captures(&mut self, si: u64, caps: &tool_builtins::PreEditCapture[]) {
+        mut seen := string[];
+        for cap in caps {
+            mut dup := false;
+            for s in &seen {
+                if s == cap.path {
+                    dup = true;
+                }
+            }
+            if dup {
+                continue;
+            }
+            seen.push(cap.path.bytes().text());
+            path := resolve_path(self.sessions[si].cwd.bytes(), cap.path.bytes()).text();
+            post := read_file(path.bytes());
+            if cap.existed {
+                fs::write(path.bytes(), &cap.bytes) ?? ();
+            } else {
+                fs::remove_file(path.bytes()) ?? ();
+            }
+            self.sessions[si].undo.capture_pre(&self.store, &path) ?? ();
+            match post {
+                Some(data) => {
+                    fs::write(path.bytes(), &data) ?? ();
+                },
+                None => {
+                    fs::remove_file(path.bytes()) ?? ();
+                }
+            }
+            self.sessions[si].undo.capture_post(&self.store, &path) ?? ();
+        }
+    }
+
+    // ---- subagent teams -------------------------------------------------------------------------
+
+    fn team_of(&self, sid: &SessionId) -> u64? {
+        for k, s in &self.subs {
+            if s.path_of(sid) != None {
+                return Some(k);
+            }
+        }
+        None
+    }
+
+    // Drives a subagent's phase and tells watchers and clients.
+    fn agent_event(&mut self, si: u64, ev: borg_state_machines::SubagentEvent) {
+        if self.sessions[si].parent.len() == 0 {
+            return;
+        }
+        sid := self.sessions[si].sid;
+        ti := self.team_of(&sid) ?? return;
+        path := self.sessions[si].agent.bytes().text();
+        phase := match self.subs[ti].apply(&path, &ev) {
+            p: borg_state_machines::SubagentPhase => p,
+            e: BorgError => {
+                return;
+            }
+        };
+        self.watchers.on_subagent_phase(sid, &phase);
+        self.tree_delta(si);
+    }
+
+    fn tree_delta(&mut self, si: u64) {
+        sid := self.sessions[si].sid;
+        ti := self.team_of(&sid) ?? return;
+        path := self.sessions[si].agent.bytes().text();
+        phase := self.subs[ti].phase_of(&path) ?? return;
+        root := self.subs[ti].session_of("/root") ?? return;
+        payload := enc_tree_delta(root.uuid.as_slice(), &self.sessions[si].raw, &self.sessions[si].parent, path.bytes(), phase_state(&phase), rt_subagents::phase_name(&phase).bytes(), self.sessions[si].model.bytes()) ?? return;
+        self.to_all(.SubagentTreeDelta, &payload);
+    }
+
+    fn report_to_parent(&mut self, si: u64, state: u16, detail: &[u8]) {
+        parent := self.sessions[si].parent.copy();
+        pi := self.find_session(&parent) ?? return;
+        path := self.sessions[si].agent.bytes().text();
+        verb := if state == borg_proto::TURN_STATE_COMPLETED { "finished" } else if state == borg_proto::TURN_STATE_CANCELLED { "was interrupted" } else { "failed" };
+        mut body := f"Subagent {path} {verb}.";
+        if self.sessions[si].last_text.len() > 0 {
+            body.append("\n");
+            body.append(&trunc_text(self.sessions[si].last_text.bytes(), 8000).text());
+        } else if detail.len() > 0 {
+            body.append(f"\n{detail.text()}");
+        }
+        self.team_send(si, pi, body.bytes(), true, false) ?? "".to_string();
+    }
+
+    // Journals a team message; `wake` starts the recipient's turn when idle and otherwise
+    // steers (`steer`) or queues it.
+    fn team_send(&mut self, from: u64, to: u64, body: &[u8], wake: bool, steer: bool) -> DaemonError!string {
+        from_sid := self.sessions[from].sid;
+        to_sid := self.sessions[to].sid;
+        self.bus.join(from_sid);
+        self.bus.join(to_sid);
+        delivery := if steer { rt_subagents::Delivery::Steer } else { rt_subagents::Delivery::Queue };
+        id := match self.bus.send_message(from_sid, to_sid, &body.text(), wake, delivery, None) {
+            u: Uuid => u,
+            e: BorgError => {
+                return berr("send_message", &e);
+            }
+        };
+        self.watchers.on_team_message(to_sid, id, wake);
+        if wake {
+            mut who := self.sessions[from].agent.bytes().text();
+            if who.len() == 0 {
+                who = self.sessions[from].key.bytes().text();
+            }
+            text := f"[team message from {who}]\n{body.text()}";
+            self.submit_prompt(to, text.bytes(), steer);
+        }
+        id.format()
+    }
+
+    // An agent path of the caller's team, a session UUID or `participant:<uuid>`.
+    fn resolve_target(&self, si: u64, target: &[u8]) -> u64? {
+        if target.starts_with(b"/root") {
+            ti := self.team_of(&self.sessions[si].sid)?;
+            sid := self.subs[ti].session_of(&target.text())?;
+            return self.find_session(sid.uuid.as_slice());
+        }
+        mut t := target;
+        if t.starts_with(b"participant:") {
+            t = &target[12..];
+        }
+        raw := parse_uuid_text(t)?;
+        self.find_session(&raw)
+    }
+
+    // Creates the child session, places it at `<caller path>/<name>` (the caller becomes a team
+    // root on first use), watches it for the caller and starts its first turn.
+    pub fn spawn_agent(&mut self, si: u64, name: &[u8], prompt: &[u8], provider: &[u8], model: &[u8]) -> DaemonError!(u64, string) {
+        if !rt_subagents::valid_agent_name(name) {
+            return derr(b"task_name must be 1..64 of [a-z0-9_-]");
+        }
+        if prompt.trim().len() == 0 {
+            return derr(b"spawn_agent needs a message");
+        }
+        sid := self.sessions[si].sid;
+        cwd := self.sessions[si].cwd.bytes().text();
+        mut prov := own(provider);
+        if prov.len() == 0 {
+            prov = self.sessions[si].provider.bytes().copy();
+        }
+        mut mdl := own(model);
+        if mdl.len() == 0 {
+            mdl = self.sessions[si].model.bytes().copy();
+        }
+        if self.team_of(&sid) == None {
+            sup := match rt_subagents::SubagentSupervisor::new(self.ctx_store, sid, &cwd, &self.sessions[si].provider, &self.sessions[si].model, MAX_SUBAGENTS) {
+                s: rt_subagents::SubagentSupervisor => s,
+                e: BorgError => {
+                    return berr("team", &e);
+                }
+            };
+            self.subs.push(sup);
+            self.sessions[si].agent = rt_subagents::ROOT_PATH.bytes().text();
+            self.bus.join(sid);
+        }
+        ti := self.team_of(&sid) ?? return derr(b"team");
+        parent_path := self.subs[ti].path_of(&sid) ?? return derr(b"team");
+        path := f"{parent_path}/{name.text()}";
+        if self.subs[ti].session_of(&path) != None {
+            return derr(f"{path} already exists".bytes());
+        }
+        if self.subs[ti].active_count() >= self.subs[ti].max_active {
+            return derr(b"max active subagents reached");
+        }
+        raw := new_uuid();
+        ci := self.create_session(&raw, cwd.bytes(), name, &prov, &mdl)?;
+        csid := self.sessions[ci].sid;
+        match self.subs[ti].spawn(&parent_path, &name.text(), csid) {
+            p: string => {},
+            e: BorgError => {
+                return berr("spawn", &e);
+            }
+        }
+        self.sessions[ci].agent = path.bytes().text();
+        self.sessions[ci].parent = self.sessions[si].raw.copy();
+        self.bus.join(csid);
+        mut targets := SessionId[];
+        targets.push(csid);
+        self.watchers.register_agent_watch(rt_subagents::AgentWatch { watch_id: rt_subagents::new_watch_id(), owner_session: sid, label: path.bytes().text(), targets: targets, aggregate: .Any }) ?? rt_subagents::new_watch_id();
+        self.tree_delta(ci);
+        self.submit_prompt(ci, prompt, false);
+        (ci, path)
+    }
+
+    // The model-callable team, goal, plan and watcher tools.
+    fn team_tool(&mut self, si: u64, name: &[u8], args: &json::Value) -> (bool, string) {
+        match self.team_call(si, name, args) {
+            v: json::Value => {
+                return (true, json::to_text(&v));
+            },
+            e: DaemonError => {
+                return (false, e.message);
+            }
+        }
+    }
+
+    fn team_call(&mut self, si: u64, name: &[u8], args: &json::Value) -> DaemonError!json::Value {
+        sid := self.sessions[si].sid;
+        if name == b"spawn_agent" {
+            (ci, path) := self.spawn_agent(si, jget_str(args, b"task_name").bytes(), jget_str(args, b"message").bytes(), jget_str(args, b"provider").bytes(), jget_str(args, b"model").bytes())?;
+            return jobj(json::Member[jm("ok", jbool(true)), jm("session_id", jstr(self.sessions[ci].key.bytes())), jm("path", jstr(path.bytes()))]);
+        }
+        if name == b"list_agents" {
+            mut items := json::Value[];
+            if let Some(ti) = self.team_of(&sid) {
+                prefix := jget_str(args, b"path_prefix");
+                p: string? = if prefix.len() > 0 { Some(prefix) } else { None };
+                for a in self.subs[ti].list_agents(p) {
+                    items.push(jobj(json::Member[jm("path", jstr(a.path.bytes())), jm("session_id", jstr(a.session.uuid.format().bytes())), jm("depth", jint(a.depth)), jm("phase", jstr(rt_subagents::phase_name(&a.phase).bytes()))]));
+                }
+            }
+            return jobj(json::Member[jm("agents", json::Value::Array(items))]);
+        }
+        if name == b"interrupt_agent" {
+            ci := self.resolve_target(si, jget_str(args, b"target").bytes()) ?? return derr(b"unknown agent");
+            if self.sessions[ci].parent.len() == 0 {
+                return derr(b"only subagents can be interrupted");
+            }
+            done := self.cancel_turn(ci, b"interrupted by the parent agent");
+            return jobj(json::Member[jm("interrupted", jbool(done))]);
+        }
+        if name == b"send_message" {
+            ti_ := self.resolve_target(si, jget_str(args, b"target").bytes()) ?? return derr(b"unknown target");
+            body := jget_str(args, b"message");
+            id := self.team_send(si, ti_, body.bytes(), jget_bool(args, b"wake"), jget_str(args, b"delivery") == "steer")?;
+            return jobj(json::Member[jm("message_id", jstr(id.bytes()))]);
+        }
+        if name == b"list_unread_team_messages" {
+            msgs := match self.bus.list_unread(&sid, jget_bool(args, b"ack")) {
+                m: rt_subagents::TeamMessage[] => m,
+                e: BorgError => {
+                    return berr("team", &e);
+                }
+            };
+            mut items := json::Value[];
+            for m in &msgs {
+                mut from := m.from.uuid.format();
+                if let Some(fi) = self.find_session(m.from.uuid.as_slice()) {
+                    if self.sessions[fi].agent.len() > 0 {
+                        from = self.sessions[fi].agent.bytes().text();
+                    }
+                }
+                items.push(jobj(json::Member[jm("message_id", jstr(m.message_id.format().bytes())), jm("from", jstr(from.bytes())), jm("body", jstr(m.body.bytes())), jm("wake", jbool(m.wake))]));
+            }
+            return jobj(json::Member[jm("messages", json::Value::Array(items))]);
+        }
+        if name == b"get_goal" {
+            g := match self.goals.get_goal(&sid) {
+                x: rt_subagents::Goal? => x,
+                e: BorgError => {
+                    return berr("goal", &e);
+                }
+            };
+            if let Some(goal) = g {
+                return jobj(json::Member[jm("goal", goal_json(&goal))]);
+            }
+            return jobj(json::Member[jm("goal", json::Value::Null)]);
+        }
+        if name == b"create_goal" {
+            budget := jget_u64(args, b"token_budget", 0);
+            b: u64? = if budget > 0 { Some(budget) } else { None };
+            g := match self.goals.create_goal(&sid, &jget_str(args, b"objective"), b) {
+                x: rt_subagents::Goal => x,
+                e: BorgError => {
+                    return berr("goal", &e);
+                }
+            };
+            return jobj(json::Member[jm("goal", goal_json(&g))]);
+        }
+        if name == b"update_goal" {
+            st := jget_str(args, b"status");
+            mut status := rt_subagents::GoalStatus::Active;
+            if st == "complete" {
+                status = .Complete;
+            } else if st == "blocked" {
+                status = .Blocked;
+            } else if st != "active" {
+                return derr(b"status must be active, complete or blocked");
+            }
+            // Only the human (ControlGoal RESUME) authorizes resuming a blocked goal.
+            g := match self.goals.update_goal(&sid, status, false) {
+                x: rt_subagents::Goal => x,
+                e: BorgError => {
+                    return berr("goal", &e);
+                }
+            };
+            return jobj(json::Member[jm("goal", goal_json(&g))]);
+        }
+        if name == b"get_plan" {
+            p := match self.goals.get_plan(&sid) {
+                x: rt_subagents::PlanSnapshot => x,
+                e: BorgError => {
+                    return berr("plan", &e);
+                }
+            };
+            return plan_json(&p);
+        }
+        if name == b"update_plan" {
+            mut items := rt_subagents::PlanItemInput[];
+            if let Some(list) = args.get(b"plan") {
+                if let Some(entries) = list.as_array() {
+                    for it in entries {
+                        mut id: Uuid? = None;
+                        idt := jget_str(it, b"id");
+                        if idt.len() > 0 {
+                            id = Some(Uuid::parse(&idt) ?? return derr(f"bad plan item id {idt}".bytes()));
+                        }
+                        status := rt_subagents::PlanStatus::parse(jget_str(it, b"status").bytes()) ?? return derr(b"bad plan item status");
+                        items.push(rt_subagents::PlanItemInput { id: id, content: jget_str(it, b"content"), status: status });
+                    }
+                }
+            }
+            exp := jget_u64(args, b"expected_revision", 0);
+            e: u64? = if exp > 0 { Some(exp) } else { None };
+            match self.goals.update_plan(&sid, &items, e) {
+                p: rt_subagents::PlanSnapshot => {
+                    return plan_json(&p);
+                },
+                err: rt_subagents::PlanError => {
+                    return derr(b"plan update refused (stale revision, unknown or duplicate item id, or content over 500 characters)");
+                }
+            }
+        }
+        if name == b"list_watchers" {
+            mut items := json::Value[];
+            for w in self.watchers.list_watchers(Some(sid)) {
+                items.push(jobj(json::Member[jm("watch_id", jstr(w.watch_id.uuid.format().bytes())), jm("label", jstr(w.label.bytes())), jm("pending", jint(w.pending))]));
+            }
+            return jobj(json::Member[jm("watchers", json::Value::Array(items))]);
+        }
+        if name == b"stop_watcher" {
+            u := Uuid::parse(&jget_str(args, b"watch_id")) ?? return derr(b"watch_id must be a UUID");
+            return jobj(json::Member[jm("stopped", jbool(self.watchers.stop_watcher(&borg_types::WatchId { uuid: u })))]);
+        }
+        derr(f"unknown team tool {name.text()}".bytes())
+    }
+
+    // ---- introspection --------------------------------------------------------------------------
+
+    pub fn tool_names(&self) -> string[] {
+        mut out := string[];
+        for t in &self.prefix_tools {
+            out.push(t.name.bytes().text());
+        }
+        out
+    }
+
+    pub fn prompt_notes(&self) -> string {
+        self.prefix_notes.bytes().text()
+    }
+
+    pub fn session_agent_path(&self, si: u64) -> string {
+        self.sessions[si].agent.bytes().text()
     }
 
     // ---- approvals -----------------------------------------------------------------------------
@@ -3940,9 +5368,14 @@ impl Daemon {
             }
         };
         deny := decision == borg_proto::APPROVAL_DECISION_DENY;
+        mut conf: tool_cua::Confirmation? = None;
         if !deny {
             if token.len() != 32 {
                 return (borg_proto::ACK_STATUS_REJECTED, 0, own(b"confirmation token mismatch"));
+            }
+            cua := self.sessions[si].approvals[ai].cua;
+            if cua && (wall_ms() > self.sessions[si].approvals[ai].expires_ms) {
+                return (borg_proto::ACK_STATUS_REJECTED, 0, own(b"confirmation expired; deny it and request the action again"));
             }
             mut mac: [32]u8 = [0; 32];
             for k in 32 {
@@ -3968,6 +5401,9 @@ impl Daemon {
                     return (borg_proto::ACK_STATUS_REJECTED, 0, f"confirmation token rejected: {e.show()}".bytes().copy());
                 }
             }
+            if cua {
+                conf = Some(tool_cua::Confirmation { mac: mac, approved_ms: now, ttl_ms: APPROVAL_TTL_MS.i64() });
+            }
         }
         r := match self.commit_cmd(si, cmd, kind_u(.ApproveAction), aid, 0) {
             Some(x) => x,
@@ -3984,12 +5420,18 @@ impl Daemon {
                 if deny {
                     self.sessions[si].turn.results.push(ToolResult { id: a.call.id.bytes().text(), content: "denied by the user".to_string(), is_error: true });
                 } else {
-                    res := self.execute_tool(si, &a.call);
+                    res := self.execute_tool_with(si, &a.call, conf);
                     self.sessions[si].turn.results.push(res);
                 }
                 self.sessions[si].turn.call_index += 1;
                 self.sessions[si].turn.phase = PH_TOOLS;
                 self.set_state(si, borg_proto::TURN_STATE_RUNNING, if deny { b"denied" } else { b"approved" });
+            }
+        } else if a.kind == 3 {
+            res := if deny { ToolResult { id: a.call.id.bytes().text(), content: "denied by the user".to_string(), is_error: true } } else { self.run_direct(si, &a.call, conf) };
+            self.tool_results.push(DirectResult { approval_id: a.approval_id.copy(), ok: !res.is_error, content: res.content });
+            if !self.sessions[si].turn.active {
+                self.set_state(si, borg_proto::TURN_STATE_IDLE, if deny { b"denied" } else { b"approved" });
             }
         } else if a.kind == 1 {
             if self.sessions[si].acp.len() > 0 && (a.acp.len() > 0) {
@@ -4098,7 +5540,7 @@ impl Daemon {
                 }
             };
             servers := prov_acp::McpServerSpec[];
-            prefix := static_prefix(&self.prefix_tools);
+            prefix := static_prefix(&self.prefix_tools, &self.prefix_notes);
             match proc.setup(f"borgd/{VERSION}".bytes(), &cwd, &servers, prefix.system_prompt.bytes(), b"", 20000) {
                 e: prov_router::NetError => {
                     proc.close();
@@ -4426,6 +5868,13 @@ impl Daemon {
             self.revoke_device(jget_str(params, b"device_id").bytes())?;
             return jobj(json::Member[jm("ok", jbool(true))]);
         }
+        if method == b"extensions.list" {
+            return self.extensions_json();
+        }
+        if method == b"extensions.reload" {
+            self.load_extensions();
+            return self.extensions_json();
+        }
         if method == b"daemon.shutdown" {
             self.stopping = true;
             return jobj(json::Member[jm("ok", jbool(true))]);
@@ -4496,6 +5945,15 @@ impl Daemon {
             self.sessions[si].turn.stream.clear();
         }
         self.draining.clear();
+        while self.cua.len() > 0 {
+            mut c := self.cua.remove(0);
+            c.close();
+        }
+        while self.cua_display.len() > 0 {
+            mut s := self.cua_display.remove(0);
+            s.stop();
+        }
+        wipe(&mut self.confirm_secret);
         while self.worker.len() > 0 {
             mut w := self.worker.remove(0);
             w.shutdown(2000);
@@ -4565,6 +6023,10 @@ impl Daemon {
 
     pub fn session_index(&self, raw: &[u8]) -> u64? {
         self.find_session(raw)
+    }
+
+    pub fn session_count(&self) -> u64 {
+        self.sessions.len()
     }
 
     pub fn session_busy(&self, si: u64) -> bool {
@@ -4676,12 +6138,41 @@ fn empty_call() -> prov_types::ToolCall {
     prov_types::ToolCall { index: 0, id: "".to_string(), name: "".to_string(), arguments: "".to_string() }
 }
 
+fn is_coordination_tool(name: &[u8]) -> bool {
+    match name {
+        "spawn_agent" | "list_agents" | "interrupt_agent" | "send_message" | "list_unread_team_messages" | "get_goal" | "create_goal" | "update_goal" | "get_plan" | "update_plan" | "list_watchers" | "stop_watcher" => {
+            return true;
+        },
+        _ => {
+            return false;
+        }
+    }
+}
+
+fn read_package_manifest(dir: &[u8]) -> u8[]? {
+    for name in tool_extensions::manifest_file_names() {
+        if let Some(raw) = read_file(&path_join(dir, name.bytes())) {
+            return Some(raw);
+        }
+    }
+    None
+}
+
 fn tool_effect(name: &[u8]) -> tool_registry::ToolEffectClass {
     if (name == b"read_file") || (name == b"list_files") || (name == b"search_files") {
         return .ReadOnly;
     }
+    if (name == b"web_search") || (name == b"list_agents") || (name == b"list_unread_team_messages") || (name == b"get_goal") || (name == b"get_plan") || (name == b"list_watchers") || (name == b"list_extensions") {
+        return .ReadOnly;
+    }
     if (name == b"write_file") || (name == b"edit_file") {
         return .LocalWrite;
+    }
+    if is_coordination_tool(name) || (name == b"reload_extensions") {
+        return .LocalWrite;
+    }
+    if name == b"computer_use" {
+        return .ConsequentialDesktop;
     }
     if (name == b"exec") || (name == b"python") {
         return .ExecProcess;
