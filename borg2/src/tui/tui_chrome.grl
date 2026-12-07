@@ -1,0 +1,2831 @@
+module tui_chrome;
+use strings;
+use fs;
+use process;
+use tui_term;
+use tui_markdown;
+
+// The OG borg-tui chrome around the transcript: icon styles and responsive launch sizing, the
+// picker engine (command palette, slash and `@` popups, resume and setting pickers), thread find,
+// the cached git worktree status, the status row / footer pills with their hover tooltips, and the
+// running shimmer and ultrathink rainbow color math. Everything draws into a `tui_term::CellGrid`
+// and returns the hitboxes the app routes mouse events through.
+
+// ---- small helpers ----
+
+fn sp(text: &[u8], style: tui_term::Style) -> tui_markdown::StyledSpan {
+    return tui_markdown::StyledSpan { text: text.copy(), style: style, link: 0 };
+}
+
+fn st(fg: tui_term::Color, bg: tui_term::Color, attrs: u16) -> tui_term::Style {
+    return tui_term::Style { fg: fg, bg: bg, attrs: attrs };
+}
+
+fn dec(n: u64) -> u8[] {
+    mut out := u8[];
+    tui_term::push_dec(&mut out, n);
+    return out;
+}
+
+fn sub(a: u64, b: u64) -> u64 {
+    if a > b {
+        return a - b;
+    }
+    return 0;
+}
+
+fn spaces(n: u64) -> u8[] {
+    return u8[32; n];
+}
+
+fn bytes_of(s: &[u8]) -> u8[] {
+    return s.copy();
+}
+
+pub const NO_OPTION: u64 = 18446744073709551615;
+pub const STATUS_SEPARATOR: string = " · ";
+
+// `s` cut to at most `w` cells, ending in `…` when it was cut.
+pub fn fit_width(s: &[u8], w: u64) -> u8[] {
+    if tui_term::text_width(s) <= w {
+        return s.copy();
+    }
+    if w == 0 {
+        return u8[];
+    }
+    mut out := u8[];
+    mut used: u64 = 0;
+    mut i: u64 = 0;
+    while i < s.len() {
+        d := tui_term::decode_utf8(s, i);
+        if d.len == 0 {
+            break;
+        }
+        cw := tui_term::char_width(d.cp);
+        if used + cw + 1 > w {
+            break;
+        }
+        out.append(s[i..i + d.len]);
+        used += cw;
+        i += d.len;
+    }
+    out.append("…");
+    return out;
+}
+
+// `s` padded with spaces (or cut) to exactly `w` cells.
+pub fn pad_to(s: &[u8], w: u64) -> u8[] {
+    mut out := fit_width(s, w);
+    tw := tui_term::text_width(&out);
+    if tw < w {
+        out.append(&spaces(w - tw));
+    }
+    return out;
+}
+
+fn lower(c: u8) -> u8 {
+    if (c >= 65) && (c <= 90) {
+        return c + 32;
+    }
+    return c;
+}
+
+fn has_upper(s: &[u8]) -> bool {
+    for c in s {
+        if (c >= 65) && (c <= 90) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// OG `fuzzy_matches`: every non-space needle character appears in order, case-insensitively.
+pub fn fuzzy_matches(hay: &[u8], needle: &[u8]) -> bool {
+    mut j: u64 = 0;
+    for c in needle {
+        if c == 32 {
+            continue;
+        }
+        want := lower(c);
+        mut found := false;
+        while j < hay.len() {
+            h := lower(hay[j]);
+            j += 1;
+            if h == want {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Byte offset of `needle` in `hay` at or after `from`; case-insensitive unless `exact`.
+fn find_from(hay: &[u8], needle: &[u8], from: u64, exact: bool) -> u64? {
+    n := needle.len();
+    if (n == 0) || (n > hay.len()) {
+        return None;
+    }
+    mut i := from;
+    while i + n <= hay.len() {
+        mut ok := true;
+        for k in n {
+            a := hay[i + k];
+            b := needle[k];
+            if exact {
+                if a != b {
+                    ok = false;
+                    break;
+                }
+            } else if lower(a) != lower(b) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return Some(i);
+        }
+        i += 1;
+    }
+    return None;
+}
+
+fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
+    return find_from(hay, needle, 0, false).is_some();
+}
+
+fn starts_with_ci(hay: &[u8], prefix: &[u8]) -> bool {
+    if prefix.len() > hay.len() {
+        return false;
+    }
+    for k in prefix.len() {
+        if lower(hay[k]) != lower(prefix[k]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn spans_width(spans: &tui_markdown::StyledSpan[]) -> u64 {
+    mut w: u64 = 0;
+    for s in spans {
+        w += tui_term::text_width(&s.text);
+    }
+    return w;
+}
+
+// Draws spans from (x, y), clipped at `max_x`; a span on the default background takes `bg`.
+fn draw_spans(grid: &mut tui_term::CellGrid, x: u64, y: u64, max_x: u64, spans: &tui_markdown::StyledSpan[], bg: tui_term::Color) -> u64 {
+    mut cx := x;
+    for s in spans {
+        if cx >= max_x {
+            break;
+        }
+        mut style := s.style;
+        if style.bg.kind == tui_term::COLOR_RESET {
+            style.bg = bg;
+        }
+        cx = grid.put_text(cx.u16(), y.u16(), max_x.u16(), &s.text, style).u64();
+    }
+    return cx;
+}
+
+fn fill_row(grid: &mut tui_term::CellGrid, x: u64, y: u64, w: u64, bg: tui_term::Color) {
+    grid.fill(x.u16(), y.u16(), w.u16(), 1, st(tui_term::RESET, bg, 0));
+}
+
+// Cell-width word wrap of plain text (hard newlines kept, over-long words split).
+pub fn wrap_text(text: &[u8], width: u64) -> u8[][] {
+    mut out := u8[][];
+    w := width.max(1);
+    for para in text.lines() {
+        mut line := u8[];
+        mut lw: u64 = 0;
+        for word in para.split_whitespace() {
+            ww := tui_term::text_width(word);
+            if (lw > 0) && (lw + 1 + ww > w) {
+                out.push(line.replace(u8[]));
+                lw = 0;
+            }
+            if lw > 0 {
+                line.push(32);
+                lw += 1;
+            }
+            if ww <= w {
+                line.append(word);
+                lw += ww;
+                continue;
+            }
+            mut i: u64 = 0;
+            while i < word.len() {
+                d := tui_term::decode_utf8(word, i);
+                if d.len == 0 {
+                    break;
+                }
+                cw := tui_term::char_width(d.cp);
+                if lw + cw > w {
+                    out.push(line.replace(u8[]));
+                    lw = 0;
+                }
+                line.append(word[i..i + d.len]);
+                lw += cw;
+                i += d.len;
+            }
+        }
+        out.push(line);
+    }
+    if out.len() == 0 {
+        out.push(u8[]);
+    }
+    return out;
+}
+
+// ---- icon styles and responsive sizing ----
+
+pub enum IconStyle: u8 {
+    NerdFont = 0,
+    Unicode = 1,
+    Ascii = 2
+}
+
+pub fn icon_style_name(style: IconStyle) -> &'static str {
+    if style == .NerdFont {
+        return "Nerd Font";
+    }
+    if style == .Unicode {
+        return "Unicode";
+    }
+    return "ASCII";
+}
+
+pub fn settings_glyph(style: IconStyle) -> &'static str {
+    if style == .NerdFont {
+        return "\u{f013}";
+    }
+    if style == .Unicode {
+        return "⚙";
+    }
+    return "*";
+}
+
+pub fn search_glyph(style: IconStyle) -> &'static str {
+    if style == .NerdFont {
+        return "\u{f002}";
+    }
+    if style == .Unicode {
+        return "⌕";
+    }
+    return "/";
+}
+
+// The dictation microphone: a one-cell glyph in every style, never the double-width emoji.
+pub fn mic_glyph(style: IconStyle, recording: bool) -> &'static str {
+    if style == .NerdFont {
+        return "\u{f036c}";
+    }
+    if style == .Unicode {
+        if recording {
+            return "●";
+        }
+        return "◉";
+    }
+    if recording {
+        return "rec";
+    }
+    return "mic";
+}
+
+fn spinner_frame_glyph(frame: u8) -> &'static str {
+    f := frame % 8;
+    if f == 0 { return "⠋"; }
+    if f == 1 { return "⠙"; }
+    if f == 2 { return "⠹"; }
+    if f == 3 { return "⠸"; }
+    if f == 4 { return "⠼"; }
+    if f == 5 { return "⠴"; }
+    if f == 6 { return "⠦"; }
+    return "⠧";
+}
+
+// OG `activity_glyph`: ready `○`, running one of eight braille frames (120 ms each), otherwise `●`.
+pub fn status_glyph(busy: bool, spinner_frame: u8, offline: bool) -> &'static str {
+    if offline {
+        return "●";
+    }
+    if busy {
+        return spinner_frame_glyph(spinner_frame);
+    }
+    return "○";
+}
+
+pub fn spinner_frame_at(unix_ms: u64) -> u8 {
+    return ((unix_ms / 120) % 8).u8();
+}
+
+// The launch composer width: the OG 3/5 of the terminal, lifted by 8 columns so a vertical
+// half-screen (80-100 cols) gets a balanced 56-68, never wider than the terminal and capped at 84.
+pub fn responsive_launch_width(cols: u16) -> u16 {
+    c := cols.u64();
+    mut w := c * 3 / 5 + 8;
+    if w > c {
+        w = c;
+    }
+    if w > 84 {
+        w = 84;
+    }
+    return w.max(1).u16();
+}
+
+// OG `resume_left_width`.
+pub fn resume_left_width(width: u64) -> u64 {
+    return (width * 2 / 5).max(28).min(44);
+}
+
+pub const RESUME_TWO_PANE_MIN_COLS: u16 = 104;
+
+// `/home/u/agent` -> `~/agent`; the home itself is `~`; anything else is unchanged.
+pub fn shorten_home(path: &[u8], home: &[u8]) -> u8[] {
+    mut h := home.len();
+    while (h > 1) && (home[h - 1] == 47) {
+        h -= 1;
+    }
+    if h == 0 {
+        return path.copy();
+    }
+    hh := home[0..h];
+    if path == hh {
+        return bytes_of("~");
+    }
+    if (path.len() > h) && (path[0..h] == hh) && (path[h] == 47) {
+        mut out := bytes_of("~");
+        out.append(path[h..path.len()]);
+        return out;
+    }
+    return path.copy();
+}
+
+// ---- picker engine ----
+
+pub enum PickerKind: u8 {
+    CommandPalette = 0,
+    SlashComplete = 1,
+    FileMention = 2,
+    Resume = 3,
+    Model = 4,
+    Effort = 5,
+    Access = 6,
+    Fast = 7,
+    Directory = 8,
+    Rewind = 9,
+    EntryActions = 10,
+    Goal = 11,
+    GitActions = 12,
+    IconStyle = 13,
+    AutoCopy = 14
+}
+
+// `id` is what accepting the row runs or inserts (empty: a reference row that only closes),
+// `category` starts a section heading where it changes, `shortcut` is the right-aligned keycap
+// badge, `current` the checkmarked present value.
+pub struct PickerOption {
+    pub id: u8[],
+    pub label: u8[],
+    pub detail: u8[],
+    pub shortcut: u8[],
+    pub category: u8[],
+    pub preview: u8[],
+    pub pinned: bool,
+    pub current: bool,
+    pub disabled: bool
+}
+
+impl PickerOption {
+    pub fn new(id: &[u8], label: &[u8], detail: &[u8]) -> PickerOption {
+        return PickerOption {
+            id: id.copy(),
+            label: label.copy(),
+            detail: detail.copy(),
+            shortcut: u8[],
+            category: u8[],
+            preview: u8[],
+            pinned: false,
+            current: false,
+            disabled: false
+        };
+    }
+}
+
+pub struct PickerHit {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+    pub option_idx: u64
+}
+
+pub enum PickerAction {
+    Idle,
+    Redraw,
+    Accept(u64),
+    Cancel
+}
+
+// One drawn list row: an option, or a section heading (`option` NO_OPTION).
+struct DisplayRow {
+    option: u64,
+    heading: u8[]
+}
+
+pub struct PickerState {
+    pub kind: PickerKind,
+    pub title: u8[],
+    pub options: PickerOption[],
+    pub filter: u8[],
+    // A filterable picker spends typed characters (digits included) on the filter; the others
+    // keep OG's 1-9/0 number quick-select.
+    pub filterable: bool,
+    // Option indices the filter admits, in display order.
+    pub filtered: u64[],
+    // Position of the selection in `filtered`.
+    pub selected: u64,
+    // First visible list row. Independent of the selection so hover never snaps the viewport.
+    pub scroll: u64,
+    pub hovered: u64?,
+    pub hits: PickerHit[],
+    // List rows visible in the last draw (the PgUp/PgDn step).
+    pub page_rows: u64,
+    pub two_pane: bool
+}
+
+fn kind_filterable(kind: PickerKind) -> bool {
+    return (kind == .CommandPalette) || (kind == .SlashComplete) || (kind == .FileMention) || (kind == .Resume) || (kind == .Model) || (kind == .Directory) || (kind == .Rewind);
+}
+
+impl PickerState {
+    pub fn new(kind: PickerKind, title: &[u8], options: PickerOption[]) -> PickerState {
+        mut p := PickerState {
+            kind: kind,
+            title: title.copy(),
+            options: options,
+            filter: u8[],
+            filterable: kind_filterable(kind),
+            filtered: u64[],
+            selected: 0,
+            scroll: 0,
+            hovered: None,
+            hits: PickerHit[],
+            page_rows: 8,
+            two_pane: false
+        };
+        p.refilter();
+        for pos in p.filtered.len() {
+            if p.options[p.filtered[pos]].current {
+                p.selected = pos;
+                break;
+            }
+        }
+        return p;
+    }
+
+    fn admits(&self, o: &PickerOption) -> bool {
+        q := self.filter.trim();
+        if q.len() == 0 {
+            return true;
+        }
+        if self.kind == .SlashComplete {
+            return starts_with_ci(&o.id, q);
+        }
+        if fuzzy_matches(&o.label, q) || fuzzy_matches(&o.id, q) || fuzzy_matches(&o.category, q) {
+            return true;
+        }
+        return (self.kind != .Model) && (fuzzy_matches(&o.detail, q) || fuzzy_matches(&o.preview, q));
+    }
+
+    // Recomputes `filtered`, keeping the selected option when it still matches.
+    pub fn refilter(&mut self) {
+        keep := self.selected_option();
+        mut f := u64[];
+        for i in self.options.len() {
+            if self.admits(&self.options[i]) {
+                f.push(i);
+            }
+        }
+        self.filtered = f;
+        self.selected = 0;
+        match keep {
+            Some(k) => {
+                for pos in self.filtered.len() {
+                    if self.filtered[pos] == k {
+                        self.selected = pos;
+                    }
+                }
+            },
+            None => {}
+        }
+    }
+
+    pub fn set_filter(&mut self, filter: &[u8]) {
+        self.filter = filter.copy();
+        self.scroll = 0;
+        self.refilter();
+    }
+
+    pub fn selected_option(&self) -> u64? {
+        if self.selected < self.filtered.len() {
+            return Some(self.filtered[self.selected]);
+        }
+        return None;
+    }
+
+    pub fn selected_id(&self) -> u8[] {
+        match self.selected_option() {
+            Some(i) => { return self.options[i].id.copy(); },
+            None => { return u8[]; }
+        }
+    }
+
+    // Moves the selection; `wrap` cycles past either end (arrow keys), else it clamps (pages).
+    pub fn move_by(&mut self, delta: i64, wrap: bool) {
+        n := self.filtered.len();
+        if n == 0 {
+            return;
+        }
+        mut pos := self.selected.min(n - 1).i64() + delta;
+        if wrap {
+            pos = ((pos % n.i64()) + n.i64()) % n.i64();
+        } else {
+            pos = pos.max(0).min(n.i64() - 1);
+        }
+        self.selected = pos.u64();
+    }
+
+    pub fn select_option(&mut self, option: u64) -> bool {
+        for pos in self.filtered.len() {
+            if self.filtered[pos] == option {
+                self.selected = pos;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn accept(&self) -> PickerAction {
+        match self.selected_option() {
+            Some(i) => {
+                if self.options[i].disabled {
+                    return .Idle;
+                }
+                return .Accept(i);
+            },
+            None => { return .Idle; }
+        }
+    }
+
+    pub fn handle_key(&mut self, k: &tui_term::KeyEvent) -> PickerAction {
+        if k.kind == .Release {
+            return .Idle;
+        }
+        page := self.page_rows.max(1).i64();
+        match k.code {
+            .Up => { self.move_by(-1, true); return .Redraw; },
+            .Down => { self.move_by(1, true); return .Redraw; },
+            .BackTab => { self.move_by(-1, true); return .Redraw; },
+            .PageUp => { self.move_by(-page, false); return .Redraw; },
+            .PageDown => { self.move_by(page, false); return .Redraw; },
+            .Home => { self.selected = 0; return .Redraw; },
+            .End => {
+                self.selected = sub(self.filtered.len(), 1);
+                return .Redraw;
+            },
+            .Enter => { return self.accept(); },
+            .Tab => {
+                if (self.kind == .SlashComplete) || (self.kind == .FileMention) {
+                    return self.accept();
+                }
+                self.move_by(1, true);
+                return .Redraw;
+            },
+            .Esc => { return .Cancel; },
+            .Backspace => {
+                if !self.filterable || (self.filter.len() == 0) {
+                    return .Idle;
+                }
+                mut cut := self.filter.len() - 1;
+                while (cut > 0) && ((self.filter[cut] & 192) == 128) {
+                    cut -= 1;
+                }
+                mut f := self.filter.copy();
+                f.truncate(cut);
+                self.set_filter(&f);
+                return .Redraw;
+            },
+            .Char(c) => {
+                if (k.mods & (tui_term::MOD_CTRL | tui_term::MOD_ALT | tui_term::MOD_SUPER)) != 0 {
+                    if (c == 110) && ((k.mods & tui_term::MOD_CTRL) != 0) {
+                        self.move_by(1, true);
+                        return .Redraw;
+                    }
+                    if (c == 112) && ((k.mods & tui_term::MOD_CTRL) != 0) {
+                        self.move_by(-1, true);
+                        return .Redraw;
+                    }
+                    return .Idle;
+                }
+                if !self.filterable {
+                    if (c >= 48) && (c <= 57) {
+                        mut pos: u64 = 9;
+                        if c != 48 {
+                            pos = (c - 49).u64();
+                        }
+                        if pos < self.filtered.len() {
+                            self.selected = pos;
+                            return self.accept();
+                        }
+                    }
+                    if c == 106 {
+                        self.move_by(1, true);
+                        return .Redraw;
+                    }
+                    if c == 107 {
+                        self.move_by(-1, true);
+                        return .Redraw;
+                    }
+                    return .Idle;
+                }
+                mut f := self.filter.copy();
+                tui_term::push_utf8(&mut f, c);
+                self.set_filter(&f);
+                return .Redraw;
+            },
+            _ => { return .Idle; }
+        }
+    }
+
+    pub fn hovered_option(&self) -> u64 {
+        match &self.hovered {
+            Some(x) => { return x; },
+            None => { return NO_OPTION; }
+        }
+    }
+
+    pub fn hit_test(&self, x: u16, y: u16) -> u64? {
+        for h in &self.hits {
+            if (x >= h.x) && (x.u64() < h.x.u64() + h.w.u64()) && (y >= h.y) && (y.u64() < h.y.u64() + h.h.u64()) {
+                return Some(h.option_idx);
+            }
+        }
+        return None;
+    }
+
+    // Pointer motion hovers (and, as in OG, selects) the row under it; a left click accepts it;
+    // the wheel scrolls the viewport three rows, keeping the selection inside it.
+    pub fn handle_mouse(&mut self, m: &tui_term::MouseEvent) -> PickerAction {
+        hit := self.hit_test(m.x, m.y);
+        match m.kind {
+            .Moved => {
+                prev := self.hovered_option();
+                mut now := NO_OPTION;
+                match hit {
+                    Some(i) => { now = i; },
+                    None => {}
+                }
+                changed := prev != now;
+                if now == NO_OPTION {
+                    self.hovered = None;
+                } else {
+                    self.hovered = Some(now);
+                    self.select_option(now);
+                }
+                if changed {
+                    return .Redraw;
+                }
+                return .Idle;
+            },
+            .Down => {
+                if m.button != .Left {
+                    return .Idle;
+                }
+                match hit {
+                    Some(i) => {
+                        if self.select_option(i) {
+                            return self.accept();
+                        }
+                        return .Idle;
+                    },
+                    None => { return .Idle; }
+                }
+            },
+            .ScrollUp => {
+                if self.scroll == 0 {
+                    return .Idle;
+                }
+                self.scroll = sub(self.scroll, 3);
+                self.clamp_selection_to_view();
+                return .Redraw;
+            },
+            .ScrollDown => {
+                total := self.display_rows().len();
+                max_scroll := sub(total, self.page_rows);
+                if self.scroll >= max_scroll {
+                    return .Idle;
+                }
+                self.scroll = (self.scroll + 3).min(max_scroll);
+                self.clamp_selection_to_view();
+                return .Redraw;
+            },
+            _ => { return .Idle; }
+        }
+    }
+
+    fn clamp_selection_to_view(&mut self) {
+        rows := self.display_rows();
+        sel := self.selected_row(&rows);
+        last := self.scroll + self.page_rows.max(1) - 1;
+        if sel < self.scroll {
+            mut r := self.scroll;
+            while (r < rows.len()) && (rows[r].option == NO_OPTION) {
+                r += 1;
+            }
+            if r < rows.len() {
+                self.select_option(rows[r].option);
+            }
+        } else if sel > last {
+            mut r := last.min(sub(rows.len(), 1));
+            while (r > 0) && (rows[r].option == NO_OPTION) {
+                r -= 1;
+            }
+            if r < rows.len() && (rows[r].option != NO_OPTION) {
+                self.select_option(rows[r].option);
+            }
+        }
+    }
+
+    fn display_rows(&self) -> DisplayRow[] {
+        mut rows := DisplayRow[];
+        mut heading := u8[];
+        for i in self.filtered.len() {
+            o := &self.options[self.filtered[i]];
+            if (o.category.len() > 0) && (o.category != heading) {
+                heading = o.category.copy();
+                rows.push(DisplayRow { option: NO_OPTION, heading: heading.copy() });
+            }
+            rows.push(DisplayRow { option: self.filtered[i], heading: u8[] });
+        }
+        return rows;
+    }
+
+    fn selected_row(&self, rows: &DisplayRow[]) -> u64 {
+        sel := self.selected_option() ?? return 0;
+        for r in rows.len() {
+            if rows[r].option == sel {
+                return r;
+            }
+        }
+        return 0;
+    }
+
+    // Keeps the selected row (and the heading right above it) inside `content_h` rows.
+    fn ensure_visible(&mut self, rows: &DisplayRow[], content_h: u64) {
+        self.page_rows = content_h.max(1);
+        if content_h == 0 {
+            self.scroll = 0;
+            return;
+        }
+        max_scroll := sub(rows.len(), content_h);
+        sel := self.selected_row(rows);
+        mut top := self.scroll.min(max_scroll);
+        if sel < top {
+            top = sel;
+            if (top > 0) && (rows[top - 1].option == NO_OPTION) {
+                top -= 1;
+            }
+        } else if sel >= top + content_h {
+            top = sel + 1 - content_h;
+        }
+        self.scroll = top.min(max_scroll);
+    }
+
+    // OG header: `> Title`, echoing the live filter.
+    pub fn header(&self) -> u8[] {
+        mut out := bytes_of("> ");
+        out.append(&self.title);
+        q := self.filter.trim();
+        if q.len() > 0 {
+            out.append(" · ");
+            out.append(q);
+        } else if self.filterable {
+            out.append(" · type to filter");
+        }
+        return out;
+    }
+}
+
+
+// ---- option builders ----
+
+fn cmd(out: &mut PickerOption[], id: &[u8], help: &[u8], category: &[u8]) {
+    mut o := PickerOption::new(id, id, help);
+    o.category = category.copy();
+    out.push(o);
+}
+
+fn keyrow(out: &mut PickerOption[], action: &[u8], chord: &[u8]) {
+    mut o := PickerOption::new("", action, "");
+    o.shortcut = chord.copy();
+    o.category = bytes_of("Keybindings");
+    out.push(o);
+}
+
+// The slash commands, in OG palette order.
+pub fn slash_commands() -> PickerOption[] {
+    mut v := PickerOption[];
+    cmd(&mut v, "/help", "open commands and keybindings", "");
+    cmd(&mut v, "/settings", "open settings", "");
+    cmd(&mut v, "/resume", "resume a saved Borg session", "");
+    cmd(&mut v, "/new", "start a fresh session here", "");
+    cmd(&mut v, "/model", "choose the model", "");
+    cmd(&mut v, "/effort", "choose reasoning effort", "");
+    cmd(&mut v, "/access", "choose approvals and sandbox access", "");
+    cmd(&mut v, "/fast", "choose a speed tier the model offers", "");
+    cmd(&mut v, "/dir", "start a new session in another directory", "");
+    cmd(&mut v, "/cd", "alias for /dir", "");
+    cmd(&mut v, "/find", "find text in this thread", "");
+    cmd(&mut v, "/rewind", "rewind to an earlier message", "");
+    cmd(&mut v, "/copy", "copy the last assistant message", "");
+    cmd(&mut v, "/clear", "clear conversation context", "");
+    cmd(&mut v, "/compact", "compact the current conversation context", "");
+    cmd(&mut v, "/goal", "view or update the durable goal", "");
+    cmd(&mut v, "/plan", "view or update the durable plan", "");
+    cmd(&mut v, "/agents", "view and steer subagents", "");
+    cmd(&mut v, "/mcp", "view MCP servers and tools", "");
+    cmd(&mut v, "/lsp", "view language server support", "");
+    cmd(&mut v, "/remote", "share this chat in Borg Remote", "");
+    cmd(&mut v, "/pair", "pair a phone or another machine", "");
+    cmd(&mut v, "/dictation", "start or stop local dictation", "");
+    cmd(&mut v, "/doctor", "diagnose providers, daemon and terminal", "");
+    cmd(&mut v, "/usage", "view account limits and session usage", "");
+    cmd(&mut v, "/login", "switch subscription / API key billing", "");
+    cmd(&mut v, "/queue", "send after the current turn finishes", "");
+    cmd(&mut v, "/steer", "send now and redirect the current turn", "");
+    cmd(&mut v, "/interrupt", "interrupt the current turn", "");
+    cmd(&mut v, "/quit", "close this view; active work continues", "");
+    cmd(&mut v, "/exit", "alias for /quit", "");
+    return v;
+}
+
+// OG `slash_command_needs_argument`: the palette puts these in the composer to finish.
+pub fn slash_command_needs_argument(command: &[u8]) -> bool {
+    return (command == "/queue") || (command == "/steer") || (command == "/ask") || (command == "/team") || (command == "/broadcast");
+}
+
+// The one list of bindings, shared by the keybindings tooltip and the command palette.
+pub fn keybinding_reference() -> PickerOption[] {
+    mut v := PickerOption[];
+    keyrow(&mut v, "send", "Enter");
+    keyrow(&mut v, "newline", "Shift+Enter");
+    keyrow(&mut v, "commands", "/");
+    keyrow(&mut v, "mention a file", "@");
+    keyrow(&mut v, "command palette", "Tab/?");
+    keyrow(&mut v, "previous / next prompt", "Ctrl+P/Ctrl+N");
+    keyrow(&mut v, "find in thread", "Ctrl+F");
+    keyrow(&mut v, "expand / collapse entry", "Ctrl+O");
+    keyrow(&mut v, "resume a session", "Ctrl+R");
+    keyrow(&mut v, "undo composer edit", "Ctrl+Z");
+    keyrow(&mut v, "redo composer edit", "Ctrl+Y");
+    keyrow(&mut v, "paste clipboard / image", "Super+V");
+    keyrow(&mut v, "start/stop dictation", "Ctrl+D");
+    keyrow(&mut v, "copy selection/response", "Ctrl+Shift+C");
+    keyrow(&mut v, "interrupt or close", "Esc");
+    keyrow(&mut v, "clear · twice exits", "Ctrl+C");
+    keyrow(&mut v, "scroll transcript", "PgUp/PgDn");
+    keyrow(&mut v, "select transcript entry", "Alt+↑/Alt+↓");
+    keyrow(&mut v, "click targets (1–9/0)", "hold Ctrl or F12");
+    keyrow(&mut v, "select terminal text", "Shift+drag");
+    return v;
+}
+
+// Every row of the unified palette: the slash commands, then the keybindings as reference rows.
+pub fn command_palette_options() -> PickerOption[] {
+    mut v := slash_commands();
+    for i in v.len() {
+        v[i].category = bytes_of("Commands");
+    }
+    for o in &keybinding_reference() {
+        v.push(PickerOption { id: o.id.copy(), label: o.label.copy(), detail: o.detail.copy(), shortcut: o.shortcut.copy(), category: o.category.copy(), preview: u8[], pinned: false, current: false, disabled: false });
+    }
+    return v;
+}
+
+// OG `slash_matches`: a `/` prefix without whitespace, matched by command prefix.
+pub fn slash_autocomplete_options(prefix: &[u8]) -> PickerOption[] {
+    mut out := PickerOption[];
+    p := prefix.trim();
+    if (p.len() == 0) || (p[0] != 47) || (p.split_whitespace().len() != 1) || (p.len() != prefix.trim_start().len()) {
+        return out;
+    }
+    for o in &slash_commands() {
+        if starts_with_ci(&o.id, p) {
+            out.push(PickerOption::new(&o.id, &o.label, &o.detail));
+        }
+    }
+    return out;
+}
+
+fn skipped_dir(name: &[u8]) -> bool {
+    return (name == ".git") || (name == "target") || (name == "node_modules") || (name == ".cache") || (name == "build") || (name == "dist") || (name == ".work") || (name == ".venv") || (name == "__pycache__");
+}
+
+fn base_name(path: &[u8]) -> &[u8] {
+    mut b: u64 = 0;
+    for i in path.len() {
+        if path[i] == 47 {
+            b = i + 1;
+        }
+    }
+    return path[b..path.len()];
+}
+
+pub const MENTION_SCAN_LIMIT: u64 = 20000;
+
+// Files under `root` for the `@` mention popup, as root-relative paths: breadth first (shallow
+// files first), generated trees skipped, at most MENTION_SCAN_LIMIT entries visited. Ranked
+// basename-prefix, then substring, then fuzzy; at most `max_results`.
+pub fn scan_workspace_files(root: &[u8], query: &[u8], max_results: u64) -> PickerOption[] {
+    q := query.trim();
+    mut tiers: u8[][][] = u8[][][u8[][], u8[][], u8[][]];
+    mut pending := u8[][];
+    pending.push(root.copy());
+    mut head: u64 = 0;
+    mut visited: u64 = 0;
+    mut strong: u64 = 0;
+    prefix_len := root.len() + 1;
+    while (head < pending.len()) && (visited < MENTION_SCAN_LIMIT) && (strong < max_results) {
+        dir := pending[head].copy();
+        head += 1;
+        entries := fs::read_dir(&dir) ?? continue;
+        for e in &entries {
+            visited += 1;
+            path := e.to_path();
+            name := base_name(&path);
+            if e.is_dir() {
+                if !skipped_dir(name) {
+                    pending.push(path.copy());
+                }
+                continue;
+            }
+            if !e.is_file() || (path.len() <= prefix_len) {
+                continue;
+            }
+            rel := path[prefix_len..path.len()].copy();
+            if q.len() == 0 {
+                tiers[0].push(rel);
+                strong += 1;
+            } else if starts_with_ci(name, q) {
+                tiers[0].push(rel);
+                strong += 1;
+            } else if contains_ci(&rel, q) {
+                tiers[1].push(rel);
+            } else if fuzzy_matches(&rel, q) {
+                tiers[2].push(rel);
+            }
+        }
+    }
+    mut out := PickerOption[];
+    for t in 3 {
+        for rel in &tiers[t] {
+            if out.len() >= max_results {
+                return out;
+            }
+            mut label := bytes_of("@");
+            label.append(rel);
+            out.push(PickerOption::new(rel, &label, ""));
+        }
+    }
+    return out;
+}
+
+// Small fixed pickers (`open_*_picker`): one option per value, the current one checkmarked.
+pub fn simple_options(values: &u8[][], current: &[u8]) -> PickerOption[] {
+    mut out := PickerOption[];
+    for v in values {
+        mut o := PickerOption::new(v, v, "");
+        o.current = v == current;
+        out.push(o);
+    }
+    return out;
+}
+
+pub fn effort_options(current: &[u8]) -> PickerOption[] {
+    mut v := u8[][];
+    for e in ["low", "medium", "high", "xhigh", "max"] {
+        v.push(bytes_of(e));
+    }
+    return simple_options(&v, current);
+}
+
+pub fn access_options(current: &[u8]) -> PickerOption[] {
+    mut out := PickerOption[];
+    mut a := PickerOption::new("manual approvals", "manual approvals", "ask before edits and commands");
+    a.current = current == "manual approvals";
+    out.push(a);
+    mut b := PickerOption::new("auto approvals", "auto approvals", "workspace edits run; risky actions ask");
+    b.current = current == "auto approvals";
+    out.push(b);
+    mut c := PickerOption::new("full access", "full access", "everything runs without asking");
+    c.current = current == "full access";
+    out.push(c);
+    return out;
+}
+
+pub fn icon_style_options(current: IconStyle) -> PickerOption[] {
+    mut out := PickerOption[];
+    for s in IconStyle[.NerdFont, .Unicode, .Ascii] {
+        name := icon_style_name(s);
+        mut detail := bytes_of(mic_glyph(s, false).bytes());
+        detail.append("  ");
+        detail.append(settings_glyph(s).bytes());
+        detail.append("  ");
+        detail.append(search_glyph(s).bytes());
+        mut o := PickerOption::new(name.bytes(), name.bytes(), &detail);
+        o.current = s == current;
+        out.push(o);
+    }
+    return out;
+}
+
+pub fn goal_options(paused: bool) -> PickerOption[] {
+    mut out := PickerOption[];
+    if paused {
+        out.push(PickerOption::new("/goal resume", "Resume automatic continuation", ""));
+    } else {
+        out.push(PickerOption::new("/goal pause", "Pause automatic continuation", ""));
+    }
+    out.push(PickerOption::new("/goal clear", "Clear goal", ""));
+    out.push(PickerOption::new("cancel", "Cancel", ""));
+    return out;
+}
+
+pub fn git_action_options(g: &GitWorktreeStatus) -> PickerOption[] {
+    mut out := PickerOption[];
+    mut c := PickerOption::new("commit", "Commit changes", "");
+    c.disabled = !g.dirty;
+    out.push(c);
+    mut p := PickerOption::new("push", "Push to upstream", "");
+    p.disabled = g.ahead == 0;
+    p.detail = dec(g.ahead);
+    p.detail.append(" ahead");
+    out.push(p);
+    mut l := PickerOption::new("pull", "Pull from upstream", "");
+    l.disabled = g.behind == 0;
+    l.detail = dec(g.behind);
+    l.detail.append(" behind");
+    out.push(l);
+    return out;
+}
+
+// ---- git worktree status ----
+
+pub struct GitWorktreeStatus {
+    pub branch: u8[],
+    pub short_sha: u8[],
+    pub upstream: u8[],
+    pub ahead: u64,
+    pub behind: u64,
+    pub staged: u64,
+    pub unstaged: u64,
+    pub untracked: u64,
+    pub conflicted: u64,
+    pub dirty: bool
+}
+
+impl GitWorktreeStatus {
+    pub fn empty() -> GitWorktreeStatus {
+        return GitWorktreeStatus { branch: u8[], short_sha: u8[], upstream: u8[], ahead: 0, behind: 0, staged: 0, unstaged: 0, untracked: 0, conflicted: 0, dirty: false };
+    }
+
+    pub fn dup(&self) -> GitWorktreeStatus {
+        return GitWorktreeStatus {
+            branch: self.branch.copy(),
+            short_sha: self.short_sha.copy(),
+            upstream: self.upstream.copy(),
+            ahead: self.ahead,
+            behind: self.behind,
+            staged: self.staged,
+            unstaged: self.unstaged,
+            untracked: self.untracked,
+            conflicted: self.conflicted,
+            dirty: self.dirty
+        };
+    }
+
+    // The branch token: name plus `*` when the worktree has changes.
+    pub fn branch_label(&self) -> u8[] {
+        mut out := self.branch.copy();
+        if self.dirty {
+            out.push(42);
+        }
+        return out;
+    }
+
+    // OG `compact_label`: `main*`, then ` · ↑2`, ` · ↓1` when ahead/behind.
+    pub fn compact_label(&self) -> u8[] {
+        mut out := self.branch_label();
+        if self.ahead > 0 {
+            out.append(" · ↑");
+            out.append(&dec(self.ahead));
+        }
+        if self.behind > 0 {
+            out.append(" · ↓");
+            out.append(&dec(self.behind));
+        }
+        return out;
+    }
+
+    pub fn tooltip(&self) -> u8[] {
+        mut out := bytes_of("branch ");
+        out.append(&self.branch);
+        if self.short_sha.len() > 0 {
+            out.append(" @ ");
+            out.append(&self.short_sha);
+        }
+        if self.upstream.len() > 0 {
+            out.append(" → ");
+            out.append(&self.upstream);
+        }
+        if self.dirty {
+            out.append(" · ");
+            out.append(&dec(self.staged));
+            out.append(" staged · ");
+            out.append(&dec(self.unstaged));
+            out.append(" unstaged · ");
+            out.append(&dec(self.untracked));
+            out.append(" untracked");
+            if self.conflicted > 0 {
+                out.append(" · ");
+                out.append(&dec(self.conflicted));
+                out.append(" conflicted");
+            }
+            out.append(" · click to commit");
+        } else {
+            out.append(" · clean");
+        }
+        if self.ahead > 0 {
+            out.append(" · ↑ push ");
+            out.append(&dec(self.ahead));
+        }
+        if self.behind > 0 {
+            out.append(" · ↓ pull ");
+            out.append(&dec(self.behind));
+        }
+        return out;
+    }
+}
+
+fn parse_count(s: &[u8]) -> u64 {
+    mut n: u64 = 0;
+    for c in s {
+        if (c >= 48) && (c <= 57) {
+            n = n * 10 + (c - 48).u64();
+        }
+    }
+    return n;
+}
+
+// Parses `git status --porcelain=v2 --branch`. None without a `# branch.` header.
+pub fn parse_porcelain_v2(out: &[u8]) -> GitWorktreeStatus? {
+    mut g := GitWorktreeStatus::empty();
+    mut seen := false;
+    mut detached := false;
+    for line in out.lines() {
+        if line.starts_with("# branch.oid ") {
+            seen = true;
+            oid := line[13..line.len()];
+            if oid != "(initial)" {
+                g.short_sha = oid[0..oid.len().min(7)].copy();
+            }
+        } else if line.starts_with("# branch.head ") {
+            seen = true;
+            head := line[14..line.len()];
+            if head == "(detached)" {
+                detached = true;
+            } else {
+                g.branch = head.copy();
+            }
+        } else if line.starts_with("# branch.upstream ") {
+            g.upstream = line[18..line.len()].copy();
+        } else if line.starts_with("# branch.ab ") {
+            for part in line[12..line.len()].split_whitespace() {
+                if part.starts_with("+") {
+                    g.ahead = parse_count(part);
+                } else if part.starts_with("-") {
+                    g.behind = parse_count(part);
+                }
+            }
+        } else if (line.starts_with("1 ") || line.starts_with("2 ")) && (line.len() >= 4) {
+            if line[2] != 46 {
+                g.staged += 1;
+            }
+            if line[3] != 46 {
+                g.unstaged += 1;
+            }
+        } else if line.starts_with("u ") {
+            g.conflicted += 1;
+        } else if line.starts_with("? ") {
+            g.untracked += 1;
+        }
+    }
+    if !seen {
+        return None;
+    }
+    if detached {
+        g.branch = bytes_of("detached");
+    }
+    g.dirty = (g.staged + g.unstaged + g.untracked + g.conflicted) > 0;
+    return Some(g);
+}
+
+// Runs git for `cwd` (no optional locks, output bounded to 256 KiB).
+pub fn read_git_status(cwd: &[u8]) -> GitWorktreeStatus? {
+    mut argv := u8[][];
+    argv.push(bytes_of("git"));
+    argv.push(bytes_of("-C"));
+    argv.push(cwd.copy());
+    argv.push(bytes_of("--no-optional-locks"));
+    argv.push(bytes_of("status"));
+    argv.push(bytes_of("--porcelain=v2"));
+    argv.push(bytes_of("--branch"));
+    env := process::environment();
+    out := process::run_with(&argv, &env, 262144) ?? return None;
+    if !out.succeeded() {
+        return None;
+    }
+    return parse_porcelain_v2(out.out());
+}
+
+struct GitCacheEntry {
+    cwd: u8[],
+    value: GitWorktreeStatus?,
+    refreshed_ms: u64
+}
+
+// Per-directory git status with a TTL: a frame reads the cache and git runs at most once per
+// `ttl_ms` per directory, so drawing never waits on git more than that.
+pub struct GitStatusCache {
+    pub ttl_ms: u64,
+    // How many times git was actually run.
+    pub refreshes: u64,
+    entries: GitCacheEntry[]
+}
+
+pub const GIT_STATUS_TTL_MS: u64 = 3000;
+
+impl GitStatusCache {
+    pub fn new(ttl_ms: u64) -> GitStatusCache {
+        return GitStatusCache { ttl_ms: ttl_ms, refreshes: 0, entries: GitCacheEntry[] };
+    }
+
+    fn index_of(&self, cwd: &[u8]) -> u64? {
+        for i in self.entries.len() {
+            if self.entries[i].cwd == cwd {
+                return Some(i);
+            }
+        }
+        return None;
+    }
+
+    pub fn is_fresh(&self, cwd: &[u8], now_ms: u64) -> bool {
+        i := self.index_of(cwd) ?? return false;
+        return sub(now_ms, self.entries[i].refreshed_ms) < self.ttl_ms;
+    }
+
+    // The cached value without refreshing.
+    pub fn peek(&self, cwd: &[u8]) -> GitWorktreeStatus? {
+        i := self.index_of(cwd) ?? return None;
+        match &self.entries[i].value {
+            Some(g) => { return Some(g.dup()); },
+            None => { return None; }
+        }
+    }
+
+    pub fn insert(&mut self, cwd: &[u8], value: GitWorktreeStatus?, now_ms: u64) {
+        match self.index_of(cwd) {
+            Some(i) => {
+                self.entries[i].value = value;
+                self.entries[i].refreshed_ms = now_ms;
+            },
+            None => { self.entries.push(GitCacheEntry { cwd: cwd.copy(), value: value, refreshed_ms: now_ms }); }
+        }
+    }
+
+    pub fn invalidate(&mut self, cwd: &[u8]) {
+        match self.index_of(cwd) {
+            Some(i) => { self.entries.remove(i); },
+            None => {}
+        }
+    }
+
+    // The status for `cwd`, re-reading git only when the cached value is older than the TTL.
+    pub fn get(&mut self, cwd: &[u8], now_ms: u64) -> GitWorktreeStatus? {
+        if !self.is_fresh(cwd, now_ms) {
+            self.refreshes += 1;
+            v := read_git_status(cwd);
+            self.insert(cwd, v, now_ms);
+        }
+        return self.peek(cwd);
+    }
+}
+
+// OG `interactive_status_style`.
+pub fn interactive_style(hovered: bool, resting: tui_term::Color) -> tui_term::Style {
+    if hovered {
+        return st(tui_term::WHITE, tui_term::RESET, tui_term::ATTR_BOLD | tui_term::ATTR_UNDERLINE);
+    }
+    return tui_term::fg(resting);
+}
+
+// OG `highlight_footer_git`: branch (clickable to commit when dirty), `↑N` (push) and `↓N` (pull)
+// as their own tokens on the resting gray, underlining white on hover.
+pub fn git_status_spans(g: &GitWorktreeStatus, hovered: bool) -> tui_markdown::StyledSpan[] {
+    resting := tui_term::fg(tui_term::GRAY);
+    mut out := tui_markdown::StyledSpan[];
+    if g.dirty {
+        out.push(sp(&g.branch_label(), interactive_style(hovered, tui_term::GRAY)));
+    } else {
+        out.push(sp(&g.branch_label(), resting));
+    }
+    if g.ahead > 0 {
+        out.push(sp(STATUS_SEPARATOR, resting));
+        mut t := bytes_of("↑");
+        t.append(&dec(g.ahead));
+        out.push(sp(&t, interactive_style(hovered, tui_term::GRAY)));
+    }
+    if g.behind > 0 {
+        out.push(sp(STATUS_SEPARATOR, resting));
+        mut t := bytes_of("↓");
+        t.append(&dec(g.behind));
+        out.push(sp(&t, interactive_style(hovered, tui_term::GRAY)));
+    }
+    return out;
+}
+
+// ---- thread find ----
+
+// One match: a transcript row and its `[col_start, col_end)` cells.
+pub struct FindMatch {
+    pub row: u64,
+    pub col_start: u64,
+    pub col_end: u64
+}
+
+pub enum FindAction {
+    Idle,
+    Redraw,
+    Close
+}
+
+// Thread find (Ctrl+F, `/find`): literal search over the rendered lines, smart-case (any
+// uppercase in the query makes it case-sensitive), cycling through matches with wrap-around.
+pub struct ThreadFindState {
+    pub query: u8[],
+    pub matches: FindMatch[],
+    pub current_match: u64,
+    pub active: bool
+}
+
+impl ThreadFindState {
+    pub fn new() -> ThreadFindState {
+        return ThreadFindState { query: u8[], matches: FindMatch[], current_match: 0, active: true };
+    }
+
+    // Re-runs the query, keeping the current match on the first match at or after the row it
+    // was on.
+    pub fn recompute(&mut self, lines: &tui_markdown::StyledLine[]) {
+        mut anchor: u64 = 0;
+        if self.current_match < self.matches.len() {
+            anchor = self.matches[self.current_match].row;
+        }
+        self.matches.clear();
+        self.current_match = 0;
+        if self.query.len() == 0 {
+            return;
+        }
+        exact := has_upper(&self.query);
+        for row in lines.len() {
+            text := lines[row].plain();
+            mut from: u64 = 0;
+            while true {
+                at := find_from(&text, &self.query, from, exact) ?? break;
+                start := tui_term::text_width(text[0..at]);
+                end := start + tui_term::text_width(&self.query);
+                self.matches.push(FindMatch { row: row.u64(), col_start: start, col_end: end });
+                from = at + self.query.len().max(1);
+            }
+        }
+        for i in self.matches.len() {
+            if self.matches[i].row >= anchor {
+                self.current_match = i;
+                return;
+            }
+        }
+    }
+
+    pub fn next(&mut self) {
+        if self.matches.len() > 0 {
+            self.current_match = (self.current_match + 1) % self.matches.len();
+        }
+    }
+
+    pub fn prev(&mut self) {
+        n := self.matches.len();
+        if n > 0 {
+            self.current_match = (self.current_match + n - 1) % n;
+        }
+    }
+
+    pub fn current(&self) -> FindMatch? {
+        if self.current_match < self.matches.len() {
+            return Some(self.matches[self.current_match]);
+        }
+        return None;
+    }
+
+    // Typing edits the query; Enter/↓ next, Shift+Enter/↑ previous, Esc closes.
+    pub fn handle_key(&mut self, k: &tui_term::KeyEvent, lines: &tui_markdown::StyledLine[]) -> FindAction {
+        if k.kind == .Release {
+            return .Idle;
+        }
+        match k.code {
+            .Esc => {
+                self.active = false;
+                return .Close;
+            },
+            .Enter => {
+                if (k.mods & tui_term::MOD_SHIFT) != 0 {
+                    self.prev();
+                } else {
+                    self.next();
+                }
+                return .Redraw;
+            },
+            .Down => { self.next(); return .Redraw; },
+            .Up => { self.prev(); return .Redraw; },
+            .Backspace => {
+                if self.query.len() == 0 {
+                    return .Idle;
+                }
+                mut cut := self.query.len() - 1;
+                while (cut > 0) && ((self.query[cut] & 192) == 128) {
+                    cut -= 1;
+                }
+                self.query.truncate(cut);
+                self.recompute(lines);
+                return .Redraw;
+            },
+            .Char(c) => {
+                if (k.mods & (tui_term::MOD_CTRL | tui_term::MOD_ALT | tui_term::MOD_SUPER)) != 0 {
+                    return .Idle;
+                }
+                tui_term::push_utf8(&mut self.query, c);
+                self.recompute(lines);
+                return .Redraw;
+            },
+            _ => { return .Idle; }
+        }
+    }
+
+    // `Find: query  3/12  ↑↓ Esc` on the composer input background.
+    pub fn draw_find_bar(&self, grid: &mut tui_term::CellGrid, y: u16, cols: u16) {
+        w := cols.u64().min(grid.cols().u64());
+        bg := tui_term::COMPOSER_INPUT_BG;
+        fill_row(grid, 0, y.u64(), w, bg);
+        hint := "↑↓ Esc ";
+        hint_w := tui_term::text_width(hint);
+        mut x := grid.put_text(1, y, w.u16(), "Find: ", st(tui_term::DARK_GRAY, bg, 0)).u64();
+        mut count := u8[];
+        mut count_style := st(tui_term::GRAY, bg, 0);
+        if self.query.len() > 0 {
+            if self.matches.len() == 0 {
+                count = bytes_of("no matches");
+                count_style = st(tui_term::LIGHT_RED, bg, 0);
+            } else {
+                count = dec(self.current_match + 1);
+                count.push(47);
+                count.append(&dec(self.matches.len()));
+            }
+        }
+        reserve := hint_w + 2 + tui_term::text_width(&count) + 2;
+        qmax := sub(w, x + reserve);
+        q := fit_width(&self.query, qmax);
+        x = grid.put_text(x.u16(), y, w.u16(), &q, st(tui_term::WHITE, bg, tui_term::ATTR_BOLD)).u64();
+        if count.len() > 0 {
+            x = grid.put_text((x + 2).u16(), y, w.u16(), &count, count_style).u64();
+        }
+        if w > hint_w + x + 1 {
+            grid.put_text((w - hint_w).u16(), y, w.u16(), hint, st(tui_term::DARK_GRAY, bg, 0));
+        }
+    }
+}
+
+// Paints the matches visible in a transcript viewport: line `scroll_top + r` sits on screen row
+// `y0 + r` from column `x0`. The current match is orange, the others the selection blue.
+pub fn highlight_find_matches(grid: &mut tui_term::CellGrid, find: &ThreadFindState, scroll_top: u64, y0: u16, height: u16, x0: u16) {
+    for i in find.matches.len() {
+        m := find.matches[i];
+        if (m.row < scroll_top) || (m.row >= scroll_top + height.u64()) {
+            continue;
+        }
+        y := (y0.u64() + m.row - scroll_top).u16();
+        current := i == find.current_match;
+        for c in m.col_start..m.col_end {
+            x := x0.u64() + c;
+            if x >= grid.cols().u64() {
+                break;
+            }
+            mut cell := grid.get(x.u16(), y);
+            if current {
+                cell.bg = tui_term::BORG_ORANGE;
+                cell.fg = tui_term::BLACK;
+                cell.attrs = cell.attrs | tui_term::ATTR_BOLD;
+            } else {
+                cell.bg = tui_term::SELECTION_BG;
+            }
+            grid.set(x.u16(), y, cell);
+        }
+    }
+}
+
+// ---- picker drawing ----
+
+fn push_hit(p: &mut PickerState, x: u64, y: u64, w: u64, option: u64) {
+    p.hits.push(PickerHit { x: x.u16(), y: y.u16(), w: w.u16(), h: 1, option_idx: option });
+}
+
+fn copy_hits(hits: &PickerHit[]) -> PickerHit[] {
+    mut out := PickerHit[];
+    for h in hits {
+        out.push(h.*);
+    }
+    return out;
+}
+
+fn draw_heading(grid: &mut tui_term::CellGrid, x: u64, y: u64, w: u64, heading: &[u8], bg: tui_term::Color) {
+    fill_row(grid, x, y, w, bg);
+    mut text := bytes_of("  ");
+    for c in heading {
+        if (c >= 97) && (c <= 122) {
+            text.push(c - 32);
+        } else {
+            text.push(c);
+        }
+    }
+    grid.put_text(x.u16(), y.u16(), (x + w).u16(), &fit_width(&text, w), st(tui_term::DARK_GRAY, bg, tui_term::ATTR_BOLD));
+}
+
+// One option row: `  › 1. label  detail ......... shortcut ✓`. The selected row is orange on the
+// hover background (OG), a hovered row white on it, a disabled row dark gray.
+fn draw_option_row(grid: &mut tui_term::CellGrid, p: &PickerState, option: u64, number: u64, x: u64, y: u64, w: u64, label_w: u64, bg: tui_term::Color) {
+    o := &p.options[option];
+    selected := match p.selected_option() { Some(s) => s == option, None => false };
+    hovered := p.hovered_option() == option;
+    mut row_bg := bg;
+    if selected || hovered {
+        row_bg = tui_term::MESSAGE_HOVER_BG;
+    }
+    fill_row(grid, x, y, w, row_bg);
+    mut label_style := st(tui_term::GRAY, row_bg, 0);
+    mut detail_style := st(tui_term::DARK_GRAY, row_bg, 0);
+    if o.disabled {
+        label_style = st(tui_term::DARK_GRAY, row_bg, 0);
+    } else if selected {
+        label_style = st(tui_term::BORG_ORANGE, row_bg, tui_term::ATTR_BOLD);
+        detail_style = st(tui_term::GRAY, row_bg, 0);
+    } else if hovered {
+        label_style = st(tui_term::WHITE, row_bg, 0);
+        detail_style = st(tui_term::GRAY, row_bg, 0);
+    } else if p.kind == .CommandPalette {
+        label_style = st(tui_term::WHITE, row_bg, 0);
+    }
+    right := x + w;
+    mut cx := x;
+    if selected {
+        cx = grid.put_text(cx.u16(), y.u16(), right.u16(), "  › ", st(tui_term::BORG_ORANGE, row_bg, tui_term::ATTR_BOLD)).u64();
+    } else {
+        cx += 4;
+    }
+    if !p.filterable && (number < 10) {
+        mut n := dec((number + 1) % 10);
+        n.append(". ");
+        cx = grid.put_text(cx.u16(), y.u16(), right.u16(), &n, detail_style).u64();
+    }
+    // Right side: shortcut badge and current-value checkmark.
+    mut badge_w: u64 = 0;
+    if o.shortcut.len() > 0 {
+        badge_w += tui_term::text_width(&o.shortcut) + 1;
+    }
+    if o.current {
+        badge_w += 2;
+    }
+    avail := sub(right, cx + badge_w + 1);
+    mut lab_w := tui_term::text_width(&o.label).min(avail);
+    if (label_w > 2) && (o.detail.len() > 0) {
+        lab_w = lab_w.min(label_w - 2);
+    }
+    grid.put_text(cx.u16(), y.u16(), right.u16(), &fit_width(&o.label, lab_w), label_style);
+    mut dx := cx + lab_w + 2;
+    if label_w > 2 {
+        dx = dx.max(cx + label_w);
+    }
+    if (o.detail.len() > 0) && (dx + 2 < right) {
+        dw := sub(right, dx + badge_w + 1);
+        grid.put_text(dx.u16(), y.u16(), right.u16(), &fit_width(&o.detail, dw), detail_style);
+    }
+    mut bx := sub(right, badge_w + 1);
+    if o.shortcut.len() > 0 {
+        bx = grid.put_text(bx.u16(), y.u16(), right.u16(), &o.shortcut, st(tui_term::BORG_ORANGE_HOVER, row_bg, tui_term::ATTR_BOLD)).u64() + 1;
+    }
+    if o.current {
+        grid.put_text(bx.u16(), y.u16(), right.u16(), "✓", st(tui_term::LIGHT_GREEN, row_bg, tui_term::ATTR_BOLD));
+    }
+}
+
+fn draw_scrollbar(grid: &mut tui_term::CellGrid, x: u64, y: u64, h: u64, total: u64, top: u64, bg: tui_term::Color) {
+    if (h == 0) || (total <= h) {
+        return;
+    }
+    thumb_h := (h * h / total).max(1);
+    thumb_y := (top * (h - thumb_h) / sub(total, h).max(1)).min(h - thumb_h);
+    for r in h {
+        if (r >= thumb_y) && (r < thumb_y + thumb_h) {
+            grid.put_text(x.u16(), (y + r).u16(), (x + 1).u16(), "┃", st(tui_term::SCROLLBAR_THUMB, bg, 0));
+        } else {
+            grid.put_text(x.u16(), (y + r).u16(), (x + 1).u16(), "│", st(tui_term::SETTINGS_RULE, bg, 0));
+        }
+    }
+}
+
+// Draws the list rows of `rows` from `p.scroll` into `content_h` rows at (x, y), recording hits.
+fn draw_list(grid: &mut tui_term::CellGrid, p: &mut PickerState, rows: &DisplayRow[], x: u64, y: u64, w: u64, content_h: u64, label_w: u64, hit_w: u64, bg: tui_term::Color) {
+    p.ensure_visible(rows, content_h);
+    overflow := rows.len() > content_h;
+    mut list_w := w;
+    if overflow {
+        list_w = sub(w, 1);
+    }
+    if rows.len() == 0 {
+        fill_row(grid, x, y, w, bg);
+        grid.put_text(x.u16(), y.u16(), (x + w).u16(), "  no match", st(tui_term::DARK_GRAY, bg, 0));
+        return;
+    }
+    mut number: u64 = 0;
+    for r in p.scroll {
+        if rows[r].option != NO_OPTION {
+            number += 1;
+        }
+    }
+    for i in content_h {
+        r := p.scroll + i;
+        if r >= rows.len() {
+            fill_row(grid, x, y + i, list_w, bg);
+            continue;
+        }
+        if rows[r].option == NO_OPTION {
+            draw_heading(grid, x, y + i, list_w, &rows[r].heading, bg);
+            continue;
+        }
+        draw_option_row(grid, p, rows[r].option, number, x, y + i, list_w, label_w, bg);
+        push_hit(p, x, y + i, hit_w.min(list_w), rows[r].option);
+        number += 1;
+    }
+    if overflow {
+        draw_scrollbar(grid, x + w - 1, y, content_h, rows.len(), p.scroll, bg);
+    }
+}
+
+fn label_column(p: &PickerState, cap: u64) -> u64 {
+    mut w: u64 = 0;
+    for i in p.filtered.len() {
+        w = w.max(tui_term::text_width(&p.options[p.filtered[i]].label));
+    }
+    return (w + 2).min(cap);
+}
+
+// Draws `picker` and returns its row hitboxes (also kept in `picker.hits`). `anchor_y` is the
+// composer's top row: slash and `@` popups sit directly above it, the other pickers anchor above
+// it in a chat and center on the launch screen; the palette and Resume always center.
+pub fn draw_picker(grid: &mut tui_term::CellGrid, picker: &mut PickerState, anchor_y: u16, max_w: u16, max_h: u16, is_launch: bool) -> PickerHit[] {
+    picker.hits.clear();
+    cols := grid.cols().u64();
+    rows := grid.rows().u64();
+    mw := max_w.u64().min(cols);
+    mh := max_h.u64().min(rows);
+    if (mw < 4) || (mh == 0) {
+        return PickerHit[];
+    }
+    k := picker.kind;
+    if (k == .SlashComplete) || (k == .FileMention) {
+        draw_popup(grid, picker, anchor_y.u64(), mw, mh);
+    } else if k == .CommandPalette {
+        draw_palette(grid, picker, mw, mh);
+    } else if k == .Resume {
+        draw_resume(grid, picker, mw, mh);
+    } else {
+        draw_panel(grid, picker, anchor_y.u64(), mw, mh, is_launch);
+    }
+    return copy_hits(&picker.hits);
+}
+
+// Slash / `@` suggestions: borderless rows on the panel background directly above the composer.
+fn draw_popup(grid: &mut tui_term::CellGrid, p: &mut PickerState, anchor_y: u64, w: u64, max_h: u64) {
+    cols := grid.cols().u64();
+    rows := p.display_rows();
+    mut cap: u64 = 6;
+    if p.kind == .FileMention {
+        cap = 8;
+    }
+    h := rows.len().max(1).min(cap).min(max_h).min(anchor_y);
+    if h == 0 {
+        return;
+    }
+    x := (cols - w) / 2;
+    y := anchor_y - h;
+    bg := tui_term::COMMAND_PANEL_BG;
+    grid.fill(x.u16(), y.u16(), w.u16(), h.u16(), st(tui_term::RESET, bg, 0));
+    lw := label_column(p, w / 2);
+    draw_list(grid, p, &rows, x, y, w, h, lw, w, bg);
+}
+
+// The command palette: a centered panel with a title row, a filter input, sectioned rows and
+// right-aligned keycap badges.
+fn draw_palette(grid: &mut tui_term::CellGrid, p: &mut PickerState, max_w: u64, max_h: u64) {
+    cols := grid.cols().u64();
+    rows_n := grid.rows().u64();
+    w := max_w.min(96).max(cols.min(44)).min(max_w);
+    rows := p.display_rows();
+    h := (rows.len().max(1) + 4).min(max_h).max(4.min(max_h));
+    x := (cols - w) / 2;
+    y := (rows_n - h) / 2;
+    bg := tui_term::COMMAND_PANEL_BG;
+    grid.fill(x.u16(), y.u16(), w.u16(), h.u16(), st(tui_term::RESET, bg, 0));
+    right := x + w;
+    grid.put_text((x + 2).u16(), y.u16(), right.u16(), "Command palette", st(tui_term::WHITE, bg, tui_term::ATTR_BOLD));
+    esc := "Esc close";
+    if w > 30 {
+        grid.put_text((right - tui_term::text_width(esc) - 2).u16(), y.u16(), right.u16(), esc, st(tui_term::DARK_GRAY, bg, 0));
+    }
+    if h < 2 {
+        return;
+    }
+    iy := y + 1;
+    ibg := tui_term::COMPOSER_INPUT_BG;
+    fill_row(grid, x + 1, iy, sub(w, 2), ibg);
+    mut cx := grid.put_text((x + 2).u16(), iy.u16(), (right - 1).u16(), "› ", st(tui_term::BORG_ORANGE, ibg, tui_term::ATTR_BOLD)).u64();
+    if p.filter.len() == 0 {
+        grid.put_text(cx.u16(), iy.u16(), (right - 1).u16(), "Type a command or keybinding…", st(tui_term::DARK_GRAY, ibg, 0));
+    } else {
+        q := fit_width(&p.filter, sub(right, cx + 2));
+        cx = grid.put_text(cx.u16(), iy.u16(), (right - 1).u16(), &q, st(tui_term::WHITE, ibg, 0)).u64();
+    }
+    grid.next.cursor = tui_term::CursorState { x: cx.min(right - 2).u16(), y: iy.u16(), visible: true };
+    content_h := sub(h, 4);
+    if content_h == 0 {
+        return;
+    }
+    lw := label_column(p, 18);
+    draw_list(grid, p, &rows, x + 1, y + 3, sub(w, 2), content_h, lw, sub(w, 2), bg);
+}
+
+// Generic setting pickers: `> Title` header and numbered rows; above the composer in a chat.
+fn draw_panel(grid: &mut tui_term::CellGrid, p: &mut PickerState, anchor_y: u64, max_w: u64, max_h: u64, is_launch: bool) {
+    cols := grid.cols().u64();
+    rows_n := grid.rows().u64();
+    w := max_w.min(72);
+    rows := p.display_rows();
+    h := (rows.len().max(1) + 2).min(max_h);
+    x := (cols - w) / 2;
+    mut y := (rows_n - h) / 2;
+    if !is_launch && (anchor_y >= h) {
+        y = anchor_y - h;
+    }
+    bg := tui_term::COMMAND_PANEL_BG;
+    grid.fill(x.u16(), y.u16(), w.u16(), h.u16(), st(tui_term::RESET, bg, 0));
+    grid.put_text((x + 1).u16(), y.u16(), (x + w).u16(), &fit_width(&p.header(), sub(w, 2)), st(tui_term::WHITE, bg, tui_term::ATTR_BOLD));
+    content_h := sub(h, 2);
+    if content_h == 0 {
+        return;
+    }
+    lw := label_column(p, w / 2);
+    draw_list(grid, p, &rows, x, y + 1, w, content_h, lw, w, bg);
+}
+
+// Resume: two panes (sessions | latest response preview) on terminals at least
+// RESUME_TWO_PANE_MIN_COLS wide; a single list with inline details below that, so a vertical
+// half-screen never squeezes the preview.
+fn draw_resume(grid: &mut tui_term::CellGrid, p: &mut PickerState, max_w: u64, max_h: u64) {
+    cols := grid.cols().u64();
+    rows_n := grid.rows().u64();
+    w := max_w;
+    h := max_h;
+    x := (cols - w) / 2;
+    y := (rows_n - h) / 2;
+    bg := tui_term::COMMAND_PANEL_BG;
+    grid.fill(x.u16(), y.u16(), w.u16(), h.u16(), st(tui_term::RESET, bg, 0));
+    rows := p.display_rows();
+    p.two_pane = cols >= RESUME_TWO_PANE_MIN_COLS.u64();
+    inner := sub(w, 2);
+    if !p.two_pane {
+        grid.put_text((x + 1).u16(), y.u16(), (x + w).u16(), &fit_width(&p.header(), inner), st(tui_term::WHITE, bg, tui_term::ATTR_BOLD));
+        content_h := sub(h, 1);
+        if content_h > 0 {
+            lw := label_column(p, w / 2);
+            draw_list(grid, p, &rows, x, y + 1, w, content_h, lw, w, bg);
+        }
+        return;
+    }
+    left_w := resume_left_width(sub(w, 4));
+    sep_x := x + 1 + left_w;
+    right_x := sep_x + 3;
+    right_w := sub(x + w, right_x + 1).max(1);
+    grid.put_text((x + 1).u16(), y.u16(), sep_x.u16(), &pad_to(&p.header(), sub(left_w, 1)), st(tui_term::WHITE, bg, tui_term::ATTR_BOLD));
+    for r in h {
+        grid.put_text((sep_x + 1).u16(), (y + r).u16(), (sep_x + 2).u16(), "│", st(tui_term::DARK_GRAY, bg, 0));
+    }
+    grid.put_text(right_x.u16(), y.u16(), (x + w).u16(), &fit_width("Latest response · PgUp/PgDn older", right_w), st(tui_term::BORG_ORANGE, bg, tui_term::ATTR_BOLD));
+    content_h := sub(h, 1);
+    if content_h == 0 {
+        return;
+    }
+    draw_list(grid, p, &rows, x, y + 1, left_w + 1, content_h, 0, left_w + 1, bg);
+    mut preview := bytes_of("No matching session");
+    match p.selected_option() {
+        Some(i) => {
+            if p.options[i].preview.len() > 0 {
+                preview = p.options[i].preview.copy();
+            } else if p.options[i].detail.len() > 0 {
+                preview = p.options[i].detail.copy();
+            }
+        },
+        None => {}
+    }
+    rendered := tui_markdown::render_markdown(&preview, right_w, tui_term::fg(tui_term::WHITE), false);
+    for r in rendered.lines.len().min(content_h) {
+        draw_spans(grid, right_x, y + 1 + r, right_x + right_w, &rendered.lines[r].spans, bg);
+    }
+}
+
+// ---- status pills, footer metadata, hover tooltips ----
+
+pub enum PillKind: u8 {
+    Status = 0,
+    Model = 1,
+    Effort = 2,
+    Fast = 3,
+    Access = 4,
+    Agents = 5,
+    Goal = 6,
+    Plan = 7,
+    Context = 8,
+    Billing = 9,
+    Watches = 10,
+    Cwd = 11,
+    Git = 12,
+    Settings = 13,
+    Resume = 14,
+    BackToDirector = 15,
+    JumpToBottom = 16,
+    KeyHints = 17
+}
+
+pub enum RunState: u8 {
+    Ready = 0,
+    Busy = 1,
+    Stopping = 2,
+    Reconnecting = 3,
+    Offline = 4
+}
+
+// What the footer's left side explains: the context-sensitive key hints.
+pub enum HintContext: u8 {
+    Idle = 0,
+    Composing = 1,
+    Busy = 2,
+    Picker = 3,
+    Find = 4,
+    Selecting = 5
+}
+
+pub struct StatusInput {
+    pub state: RunState,
+    // Overrides the state word (e.g. `thinking`, `running bash`).
+    pub turn_label: u8[],
+    pub elapsed_ms: u64,
+    pub spinner_frame: u8,
+    pub model: u8[],
+    pub effort: u8[],
+    pub fast: bool,
+    pub fast_label: u8[],
+    pub access: u8[],
+    pub agents_running: u64,
+    pub agents_total: u64,
+    pub goal_status: u8[],
+    pub plan_done: u64,
+    pub plan_total: u64,
+    pub ctx_used: u64,
+    pub ctx_max: u64,
+    pub ctx_cached: u64,
+    pub billing_label: u8[],
+    pub watches_count: u64,
+    pub cwd: u8[],
+    pub home: u8[],
+    pub git: GitWorktreeStatus?,
+    pub icon_style: IconStyle,
+    pub copy_notice: u8[],
+    pub is_launch: bool,
+    pub hovered_pill: PillKind?,
+    pub phase_ms: u64,
+    pub animations: bool,
+    pub hint_context: HintContext,
+    pub jump_to_bottom: bool,
+    // Label of the director thread to return to; empty when this is the director.
+    pub back_to_director: u8[]
+}
+
+impl StatusInput {
+    pub fn new() -> StatusInput {
+        return StatusInput {
+            state: .Ready,
+            turn_label: u8[],
+            elapsed_ms: 0,
+            spinner_frame: 0,
+            model: u8[],
+            effort: u8[],
+            fast: false,
+            fast_label: u8[],
+            access: u8[],
+            agents_running: 0,
+            agents_total: 0,
+            goal_status: u8[],
+            plan_done: 0,
+            plan_total: 0,
+            ctx_used: 0,
+            ctx_max: 0,
+            ctx_cached: 0,
+            billing_label: u8[],
+            watches_count: 0,
+            cwd: u8[],
+            home: u8[],
+            git: None,
+            icon_style: .Unicode,
+            copy_notice: u8[],
+            is_launch: false,
+            hovered_pill: None,
+            phase_ms: 0,
+            animations: true,
+            hint_context: .Idle,
+            jump_to_bottom: false,
+            back_to_director: u8[]
+        };
+    }
+
+    pub fn is_hovered(&self, kind: PillKind) -> bool {
+        match &self.hovered_pill {
+            Some(k) => { return k == kind; },
+            None => { return false; }
+        }
+    }
+
+    pub fn ctx_left_percent(&self) -> u64 {
+        if self.ctx_max == 0 {
+            return 100;
+        }
+        return sub(self.ctx_max, self.ctx_used.min(self.ctx_max)) * 100 / self.ctx_max;
+    }
+}
+
+pub struct PillHit {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+    pub kind: PillKind,
+    pub tooltip: u8[]
+}
+
+pub fn pill_at(hits: &PillHit[], x: u16, y: u16) -> PillKind? {
+    for h in hits {
+        if (x >= h.x) && (x.u64() < h.x.u64() + h.w.u64()) && (y >= h.y) && (y.u64() < h.y.u64() + h.h.u64()) {
+            return Some(h.kind);
+        }
+    }
+    return None;
+}
+
+// One status-line segment. `prio` orders what a narrow terminal drops first (lowest first).
+struct Seg {
+    spans: tui_markdown::StyledSpan[],
+    kind: PillKind,
+    clickable: bool,
+    prio: u64
+}
+
+fn seg(text: &[u8], style: tui_term::Style, kind: PillKind, prio: u64) -> Seg {
+    mut spans := tui_markdown::StyledSpan[];
+    spans.push(sp(text, style));
+    return Seg { spans: spans, kind: kind, clickable: true, prio: prio };
+}
+
+fn state_word(s: RunState) -> &'static str {
+    if s == .Busy {
+        return "working";
+    }
+    if s == .Stopping {
+        return "stopping";
+    }
+    if s == .Reconnecting {
+        return "reconnecting";
+    }
+    if s == .Offline {
+        return "offline";
+    }
+    return "ready";
+}
+
+// OG `session_status_color`: running peach, attention yellow, failed/offline light red.
+fn state_color(s: RunState) -> tui_term::Color {
+    if s == .Busy {
+        return tui_term::RUNNING_STATUS_PEACH;
+    }
+    if (s == .Stopping) || (s == .Reconnecting) {
+        return tui_term::YELLOW;
+    }
+    if s == .Offline {
+        return tui_term::LIGHT_RED;
+    }
+    return tui_term::GRAY;
+}
+
+// OG `permission_status_color`.
+pub fn access_color(access: &[u8]) -> tui_term::Color {
+    if access == "manual approvals" {
+        return tui_term::LIGHT_GREEN;
+    }
+    if access == "auto approvals" {
+        return tui_term::YELLOW;
+    }
+    if access == "full access" {
+        return tui_term::LIGHT_RED;
+    }
+    return tui_term::GRAY;
+}
+
+// Whole-second elapsed: `12s`, `1m 05s`, `2h 07m`.
+pub fn fmt_elapsed(ms: u64) -> u8[] {
+    s := ms / 1000;
+    mut out := u8[];
+    if s < 60 {
+        out.append(&dec(s));
+        out.push(115);
+    } else if s < 3600 {
+        out.append(&dec(s / 60));
+        out.append("m ");
+        if s % 60 < 10 {
+            out.push(48);
+        }
+        out.append(&dec(s % 60));
+        out.push(115);
+    } else {
+        out.append(&dec(s / 3600));
+        out.append("h ");
+        if (s / 60) % 60 < 10 {
+            out.push(48);
+        }
+        out.append(&dec((s / 60) % 60));
+        out.push(109);
+    }
+    return out;
+}
+
+// `128k`, `1.2M` token counts.
+pub fn fmt_tokens(n: u64) -> u8[] {
+    mut out := u8[];
+    if n >= 1000000 {
+        out.append(&dec(n / 1000000));
+        if (n % 1000000) >= 100000 {
+            out.push(46);
+            out.append(&dec((n % 1000000) / 100000));
+        }
+        out.push(77);
+    } else if n >= 1000 {
+        out.append(&dec(n / 1000));
+        out.push(107);
+    } else {
+        out.append(&dec(n));
+    }
+    return out;
+}
+
+// OG `context_status`: `N% context left`, or `compaction imminent (N% left)` at 20% or less.
+pub fn context_label(input: &StatusInput) -> u8[] {
+    if input.ctx_max == 0 {
+        return u8[];
+    }
+    left := input.ctx_left_percent();
+    mut out := u8[];
+    if left <= 20 {
+        out.append("compaction imminent (");
+        out.append(&dec(left));
+        out.append("% left)");
+    } else {
+        out.append(&dec(left));
+        out.append("% context left");
+    }
+    return out;
+}
+
+// The tooltip shown when hovering a pill.
+pub fn pill_tooltip(kind: PillKind, input: &StatusInput) -> u8[] {
+    mut t := u8[];
+    match kind {
+        .Status => {
+            if input.state == .Busy {
+                t.append("Working · ");
+                t.append(&fmt_elapsed(input.elapsed_ms));
+                t.append(" · click or Esc to interrupt");
+            } else if input.state == .Offline {
+                t.append("The daemon is offline · /doctor to diagnose");
+            } else if input.state == .Reconnecting {
+                t.append("Reconnecting to the daemon…");
+            } else if input.state == .Stopping {
+                t.append("Stopping the current turn…");
+            } else {
+                t.append("Ready for your next message");
+            }
+        },
+        .Model => { t.append("Model "); t.append(&input.model); t.append(" · click to change (/model)"); },
+        .Effort => { t.append("Reasoning effort "); t.append(&input.effort); t.append(" · click to change (/effort)"); },
+        .Fast => { t.append("Speed tier · click to change (/fast)"); },
+        .Access => { t.append("Access: "); t.append(&input.access); t.append(" · click to change (/access)"); },
+        .Agents => {
+            t.append(&dec(input.agents_running));
+            t.append(" running of ");
+            t.append(&dec(input.agents_total));
+            t.append(" subagents · click to open the team");
+        },
+        .Goal => { t.append("Goal "); t.append(&input.goal_status); t.append(" · click to manage (/goal)"); },
+        .Plan => {
+            t.append(&dec(input.plan_done));
+            t.append(" of ");
+            t.append(&dec(input.plan_total));
+            t.append(" plan items done (/plan)");
+        },
+        .Context => {
+            t.append(&fmt_tokens(input.ctx_used));
+            t.append(" used of ");
+            t.append(&fmt_tokens(input.ctx_max));
+            t.append(" window");
+            if input.ctx_cached > 0 {
+                t.append(" · ");
+                t.append(&fmt_tokens(input.ctx_cached));
+                t.append(" cached");
+            }
+            t.append(" · ");
+            t.append(&context_label(input));
+        },
+        .Billing => { t.append("Billing: "); t.append(&input.billing_label); t.append(" · click to switch (/login)"); },
+        .Watches => { t.append(&dec(input.watches_count)); t.append(" active watchers · click to list"); },
+        .Cwd => { t.append(&input.cwd); t.append(" · click to change directory (/dir)"); },
+        .Git => {
+            match &input.git {
+                Some(g) => { t.append(&g.tooltip()); },
+                None => { t.append("Not a git repository"); }
+            }
+        },
+        .Settings => { t.append("Settings (/settings)"); },
+        .Resume => { t.append("Resume a saved session (Ctrl+R)"); },
+        .BackToDirector => { t.append("Return to the director thread"); },
+        .JumpToBottom => { t.append("Jump to the latest message"); },
+        .KeyHints => { t.append("Keybindings and commands (Tab or ?)"); }
+    }
+    return t;
+}
+
+fn segs_width(segs: &Seg[], sep_w: u64) -> u64 {
+    mut w: u64 = 0;
+    for i in segs.len() {
+        if i > 0 {
+            w += sep_w;
+        }
+        w += spans_width(&segs[i].spans);
+    }
+    return w;
+}
+
+// Drops the lowest-priority segment until the line fits `budget`; returns the fitted width.
+fn fit_segs(segs: &mut Seg[], sep_w: u64, budget: u64) -> u64 {
+    while (segs.len() > 1) && (segs_width(segs, sep_w) > budget) {
+        mut lo: u64 = 0;
+        for i in segs.len() {
+            if segs[i].prio < segs[lo].prio {
+                lo = i;
+            }
+        }
+        segs.remove(lo);
+    }
+    return segs_width(segs, sep_w);
+}
+
+// Draws segments from x with the dot separator; records a hit per clickable segment (separator
+// excluded, OG); returns the hits. Cut at `max_x` with an ellipsis when even one segment overflows.
+fn draw_segs(grid: &mut tui_term::CellGrid, segs: &Seg[], x0: u64, y: u64, max_x: u64, sep_style: tui_term::Style, input: &StatusInput) -> PillHit[] {
+    mut hits := PillHit[];
+    mut x := x0;
+    for i in segs.len() {
+        if x >= max_x {
+            break;
+        }
+        if i > 0 {
+            x = grid.put_text(x.u16(), y.u16(), max_x.u16(), STATUS_SEPARATOR.bytes(), sep_style).u64();
+        }
+        start := x;
+        w := spans_width(&segs[i].spans);
+        if x + w > max_x {
+            mut text := u8[];
+            for s in &segs[i].spans {
+                text.append(&s.text);
+            }
+            x = grid.put_text(x.u16(), y.u16(), max_x.u16(), &fit_width(&text, max_x - x), segs[i].spans[0].style).u64();
+        } else {
+            x = draw_spans(grid, x, y, max_x, &segs[i].spans, tui_term::RESET);
+        }
+        if segs[i].clickable && (x > start) {
+            hits.push(PillHit { x: start.u16(), y: y.u16(), w: (x - start).u16(), h: 1, kind: segs[i].kind, tooltip: pill_tooltip(segs[i].kind, input) });
+        }
+    }
+    return hits;
+}
+
+// OG `status_control_spans`: ` {glyph} {label}` plus ` {elapsed}` while working.
+fn status_seg(input: &StatusInput) -> Seg {
+    hovered := input.is_hovered(.Status);
+    color := state_color(input.state);
+    mut fgc := color;
+    if hovered {
+        fgc = tui_term::WHITE;
+    }
+    mut glyph := bytes_of(" ");
+    glyph.append(status_glyph(input.state == .Busy, input.spinner_frame, input.state == .Offline).bytes());
+    glyph.push(32);
+    mut label := input.turn_label.copy();
+    if label.len() == 0 {
+        label = bytes_of(state_word(input.state).bytes());
+    }
+    mut attrs: u16 = 0;
+    if hovered {
+        attrs = tui_term::ATTR_BOLD;
+    }
+    mut spans := tui_markdown::StyledSpan[];
+    spans.push(sp(&glyph, st(fgc, tui_term::RESET, attrs)));
+    mut lattrs: u16 = 0;
+    if hovered {
+        lattrs = tui_term::ATTR_BOLD | tui_term::ATTR_UNDERLINE;
+    }
+    spans.push(sp(&label, st(fgc, tui_term::RESET, lattrs)));
+    if (input.state == .Busy) && (input.elapsed_ms >= 1000) {
+        mut e := bytes_of(" ");
+        e.append(&fmt_elapsed(input.elapsed_ms));
+        spans.push(sp(&e, st(fgc, tui_term::RESET, attrs)));
+    }
+    // Running sweep (OG `apply_running_status_shimmer`): per cell sunburst color, bold.
+    if (input.state == .Busy) && input.animations && !hovered {
+        spans = shimmer_spans(&spans, input.phase_ms);
+    }
+    return Seg { spans: spans, kind: .Status, clickable: (input.state == .Busy) || (input.state == .Offline), prio: 1000 };
+}
+
+fn shimmer_spans(spans: &tui_markdown::StyledSpan[], phase_ms: u64) -> tui_markdown::StyledSpan[] {
+    len := spans_width(spans);
+    mut out := tui_markdown::StyledSpan[];
+    mut pos: u64 = 0;
+    for s in spans {
+        mut i: u64 = 0;
+        while i < s.text.len() {
+            d := tui_term::decode_utf8(&s.text, i);
+            n := d.len.max(1);
+            mut style := s.style;
+            style.fg = status_shimmer_color(pos, len, phase_ms);
+            style.attrs = style.attrs | tui_term::ATTR_BOLD;
+            out.push(sp(s.text[i..(i + n).min(s.text.len())], style));
+            pos += tui_term::char_width(d.cp);
+            i += n;
+        }
+    }
+    return out;
+}
+
+fn value_seg(input: &StatusInput, kind: PillKind, text: &[u8], resting: tui_term::Color, prio: u64) -> Seg {
+    return seg(text, interactive_style(input.is_hovered(kind), resting), kind, prio);
+}
+
+fn agents_seg(input: &StatusInput) -> Seg {
+    hovered := input.is_hovered(.Agents);
+    mut glyph := u8[];
+    if input.agents_running > 0 {
+        glyph.append(spinner_frame_glyph(input.spinner_frame).bytes());
+    } else {
+        glyph.append("●");
+    }
+    glyph.push(32);
+    mut label := dec(input.agents_total);
+    if input.agents_running == 0 {
+        label.append(" inactive");
+    } else if input.agents_total == 1 {
+        label.append(" subagent");
+    } else {
+        label.append(" subagents");
+    }
+    mut gc := tui_term::SUBAGENT_PURPLE;
+    if hovered {
+        gc = tui_term::WHITE;
+    }
+    mut spans := tui_markdown::StyledSpan[];
+    spans.push(sp(&glyph, st(gc, tui_term::RESET, tui_term::ATTR_BOLD)));
+    spans.push(sp(&label, interactive_style(hovered, tui_term::SUBAGENT_PURPLE)));
+    return Seg { spans: spans, kind: .Agents, clickable: true, prio: 500 };
+}
+
+fn cwd_display(input: &StatusInput) -> u8[] {
+    return shorten_home(&input.cwd, &input.home);
+}
+
+// The status row's segments shared by the launch bar and the chat status row.
+fn core_segs(input: &StatusInput, launch: bool) -> Seg[] {
+    mut segs := Seg[];
+    segs.push(status_seg(input));
+    if !launch && (input.agents_total > 0) {
+        segs.push(agents_seg(input));
+    }
+    if !launch && (input.goal_status.len() > 0) {
+        mut g := bytes_of("goal ");
+        g.append(&input.goal_status);
+        segs.push(value_seg(input, .Goal, &g, tui_term::TODO_ORANGE, 300));
+    }
+    if !launch && (input.plan_total > 0) {
+        mut p := bytes_of("plan ");
+        p.append(&dec(input.plan_done));
+        p.push(47);
+        p.append(&dec(input.plan_total));
+        segs.push(value_seg(input, .Plan, &p, tui_term::TODO_ORANGE, 250));
+    }
+    if input.model.len() > 0 {
+        segs.push(value_seg(input, .Model, &input.model, tui_term::GRAY, 900));
+    }
+    if input.effort.len() > 0 {
+        segs.push(value_seg(input, .Effort, &input.effort, tui_term::LIGHT_MAGENTA, 600));
+    }
+    if input.fast {
+        mut f := input.fast_label.copy();
+        if f.len() == 0 {
+            f = bytes_of("fast");
+        }
+        segs.push(value_seg(input, .Fast, &f, tui_term::LIGHT_YELLOW, 350));
+    }
+    if input.access.len() > 0 {
+        segs.push(value_seg(input, .Access, &input.access, access_color(&input.access), 700));
+    }
+    ctx := context_label(input);
+    if ctx.len() > 0 {
+        mut c := tui_term::GRAY;
+        if input.ctx_left_percent() <= 20 {
+            c = tui_term::YELLOW;
+        }
+        mut prio: u64 = 200;
+        if input.ctx_left_percent() <= 20 {
+            prio = 800;
+        }
+        segs.push(value_seg(input, .Context, &ctx, c, prio));
+    }
+    return segs;
+}
+
+// The launch screen's one centered status line (the splash has no footer, so the path and branch
+// close it): `○ ready · claude-opus-5-5 · high · full access · ~/agent · main`. A narrow
+// terminal drops context, fast, git, effort and the path, in that order, before anything clips.
+pub fn draw_launch_status_bar(grid: &mut tui_term::CellGrid, y: u16, input: &StatusInput) -> PillHit[] {
+    cols := grid.cols().u64();
+    mut segs := core_segs(input, true);
+    if input.cwd.len() > 0 {
+        segs.push(value_seg(input, .Cwd, &cwd_display(input), tui_term::DARK_GRAY, 400));
+    }
+    match &input.git {
+        Some(g) => {
+            mut s := seg(&g.compact_label(), interactive_style(input.is_hovered(.Git), tui_term::DARK_GRAY), .Git, 300);
+            s.clickable = true;
+            segs.push(s);
+        },
+        None => {}
+    }
+    fill_row(grid, 0, y.u64(), cols, tui_term::RESET);
+    sep_w := tui_term::text_width(STATUS_SEPARATOR.bytes());
+    budget := sub(cols, 2);
+    width := fit_segs(&mut segs, sep_w, budget);
+    // The status segment's leading space is padding: center the visible text.
+    x0 := sub(cols, width.min(cols)) / 2;
+    return draw_segs(grid, &segs, x0, y.u64(), cols, st(tui_term::DARK_GRAY, tui_term::RESET, 0), input);
+}
+
+fn button_label(kind: PillKind, input: &StatusInput) -> u8[] {
+    if kind == .JumpToBottom {
+        return bytes_of("↓ Jump to bottom");
+    }
+    mut out := bytes_of("← ");
+    if input.back_to_director.len() > 0 {
+        out.append(&input.back_to_director);
+    } else {
+        out.append("director");
+    }
+    return out;
+}
+
+// The chat status row above the composer: status, agents, goal, plan, model, effort, fast, access
+// and context, left-aligned; the back-to-director and jump-to-bottom buttons own the right edge
+// (one column in), and the status line stops before them.
+pub fn draw_active_status_bar(grid: &mut tui_term::CellGrid, y: u16, input: &StatusInput) -> PillHit[] {
+    cols := grid.cols().u64();
+    fill_row(grid, 0, y.u64(), cols, tui_term::RESET);
+    mut hits := PillHit[];
+    mut right := sub(cols, 1);
+    mut buttons := PillKind[];
+    if input.back_to_director.len() > 0 {
+        buttons.push(.BackToDirector);
+    }
+    if input.jump_to_bottom {
+        buttons.push(.JumpToBottom);
+    }
+    for b in buttons {
+        label := button_label(b, input);
+        w := tui_term::text_width(&label);
+        if w + 12 > right {
+            continue;
+        }
+        bx := right - w;
+        mut style := st(tui_term::GRAY, tui_term::MESSAGE_HOVER_BG, 0);
+        if b == .BackToDirector {
+            style = st(tui_term::SUBAGENT_PURPLE, tui_term::RESET, tui_term::ATTR_BOLD);
+        }
+        if input.is_hovered(b) {
+            style = st(tui_term::WHITE, tui_term::MESSAGE_HOVER_BG, tui_term::ATTR_BOLD | tui_term::ATTR_UNDERLINE);
+        }
+        grid.put_text(bx.u16(), y, (bx + w).u16(), &label, style);
+        hits.push(PillHit { x: bx.u16(), y: y, w: w.u16(), h: 1, kind: b, tooltip: pill_tooltip(b, input) });
+        right = sub(bx, 1);
+    }
+    mut segs := core_segs(input, false);
+    sep_w := tui_term::text_width(STATUS_SEPARATOR.bytes());
+    fit_segs(&mut segs, sep_w, sub(right, 1));
+    mut line := draw_segs(grid, &segs, 0, y.u64(), sub(right, 1), st(tui_term::GRAY, tui_term::RESET, 0), input);
+    for h in &hits {
+        line.push(PillHit { x: h.x, y: h.y, w: h.w, h: h.h, kind: h.kind, tooltip: h.tooltip.copy() });
+    }
+    return line;
+}
+
+struct Hint {
+    key: u8[],
+    action: u8[],
+    pill: bool
+}
+
+fn hint(out: &mut Hint[], key: &[u8], action: &[u8]) {
+    out.push(Hint { key: key.copy(), action: action.copy(), pill: false });
+}
+
+// Context-sensitive bottom hints, most important first; a narrow footer drops from the end.
+fn key_hints(ctx: HintContext) -> Hint[] {
+    mut v := Hint[];
+    if ctx == .Busy {
+        hint(&mut v, "esc", "interrupt");
+        hint(&mut v, "enter", "queue");
+        hint(&mut v, "ctrl+f", "find");
+    } else if ctx == .Picker {
+        hint(&mut v, "↑↓", "navigate");
+        hint(&mut v, "enter", "select");
+        hint(&mut v, "esc", "close");
+    } else if ctx == .Find {
+        hint(&mut v, "enter", "next");
+        hint(&mut v, "shift+enter", "previous");
+        hint(&mut v, "esc", "close");
+    } else if ctx == .Selecting {
+        hint(&mut v, "ctrl+shift+c", "copy");
+        hint(&mut v, "ctrl+o", "expand");
+        hint(&mut v, "esc", "clear");
+    } else if ctx == .Composing {
+        hint(&mut v, "enter", "send");
+        hint(&mut v, "shift+enter", "newline");
+        hint(&mut v, "@", "files");
+    } else {
+        hint(&mut v, "/", "commands");
+        hint(&mut v, "@", "files");
+        hint(&mut v, "ctrl+r", "resume");
+    }
+    v.push(Hint { key: bytes_of("?"), action: bytes_of("keys"), pill: true });
+    return v;
+}
+
+fn hint_width(h: &Hint) -> u64 {
+    return tui_term::text_width(&h.key) + 1 + tui_term::text_width(&h.action);
+}
+
+// OG `copy_notice_line`: `  notice  ` black on light green, bold. Returns the column after it.
+pub fn draw_copy_notice(grid: &mut tui_term::CellGrid, y: u16, cols: u16, notice: &[u8]) -> u16 {
+    mut text := bytes_of("  ");
+    text.append(notice);
+    text.append("  ");
+    w := cols.u64().min(grid.cols().u64());
+    return grid.put_text(1, y, w.u16(), &fit_width(&text, sub(w, 1)), st(tui_term::BLACK, tui_term::LIGHT_GREEN, tui_term::ATTR_BOLD));
+}
+
+// The chat footer below the composer. Right: billing · watches · ~/cwd · git · settings, flush
+// right with one column of breathing room; a narrow terminal drops settings, watches, billing,
+// then git, never the path. Left: the copy notice or the context key hints, which give way first
+// so the two halves never touch (at least two blank columns between them).
+pub fn draw_active_footer(grid: &mut tui_term::CellGrid, y: u16, input: &StatusInput) -> PillHit[] {
+    cols := grid.cols().u64();
+    fill_row(grid, 0, y.u64(), cols, tui_term::RESET);
+    mut segs := Seg[];
+    if input.billing_label.len() > 0 {
+        segs.push(value_seg(input, .Billing, &input.billing_label, tui_term::LIGHT_MAGENTA, 300));
+    }
+    if input.watches_count > 0 {
+        mut w := dec(input.watches_count);
+        if input.watches_count == 1 {
+            w.append(" watch");
+        } else {
+            w.append(" watches");
+        }
+        segs.push(value_seg(input, .Watches, &w, tui_term::WATCH_PURPLE, 200));
+    }
+    if input.cwd.len() > 0 {
+        segs.push(value_seg(input, .Cwd, &cwd_display(input), tui_term::GRAY, 1000));
+    }
+    match &input.git {
+        Some(g) => { segs.push(Seg { spans: git_status_spans(g, input.is_hovered(.Git)), kind: .Git, clickable: true, prio: 500 }); },
+        None => {}
+    }
+    segs.push(value_seg(input, .Settings, settings_glyph(input.icon_style).bytes(), tui_term::DARK_GRAY, 100));
+    sep_w := tui_term::text_width(STATUS_SEPARATOR.bytes());
+    right_w := fit_segs(&mut segs, sep_w, sub(cols, 2));
+    rx := sub(cols, right_w + 1);
+    mut hits := draw_segs(grid, &segs, rx, y.u64(), sub(cols, 1), st(tui_term::GRAY, tui_term::RESET, 0), input);
+    left_max := sub(rx, 2);
+    if input.copy_notice.len() > 0 {
+        draw_copy_notice(grid, y, left_max.u16(), &input.copy_notice);
+        return hits;
+    }
+    hints := key_hints(input.hint_context);
+    mut x: u64 = 1;
+    for i in hints.len() {
+        h := &hints[i];
+        mut need := hint_width(h);
+        if i > 0 {
+            need += 3;
+        }
+        if x + need > left_max {
+            break;
+        }
+        if i > 0 {
+            x = grid.put_text(x.u16(), y, left_max.u16(), STATUS_SEPARATOR.bytes(), st(tui_term::DARK_GRAY, tui_term::RESET, 0)).u64();
+        }
+        start := x;
+        mut key_style := st(tui_term::GRAY, tui_term::RESET, 0);
+        mut act_style := st(tui_term::DARK_GRAY, tui_term::RESET, 0);
+        if h.pill && input.is_hovered(.KeyHints) {
+            key_style = st(tui_term::WHITE, tui_term::RESET, tui_term::ATTR_BOLD | tui_term::ATTR_UNDERLINE);
+            act_style = key_style;
+        }
+        x = grid.put_text(x.u16(), y, left_max.u16(), &h.action, act_style).u64();
+        x = grid.put_text(x.u16(), y, left_max.u16(), " ", act_style).u64();
+        x = grid.put_text(x.u16(), y, left_max.u16(), &h.key, key_style).u64();
+        if h.pill {
+            hits.push(PillHit { x: start.u16(), y: y, w: (x - start).u16(), h: 1, kind: .KeyHints, tooltip: pill_tooltip(.KeyHints, input) });
+        }
+    }
+    return hits;
+}
+
+pub struct Rect {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16
+}
+
+// OG `text_tooltip`: a bordered COMMAND_PANEL_BG box, 24..80 wide, wrapped text, directly above
+// the anchor (below it when there is no room above), clamped inside the screen.
+pub fn draw_hover_tooltip(grid: &mut tui_term::CellGrid, anchor_x: u16, anchor_y: u16, text: &[u8], cols: u16, rows: u16) -> Rect {
+    c := cols.u64().min(grid.cols().u64());
+    r := rows.u64().min(grid.rows().u64());
+    if (c < 6) || (r < 3) {
+        return Rect { x: 0, y: 0, w: 0, h: 0 };
+    }
+    w := (tui_term::text_width(text) + 4).max(24).min(c.min(80));
+    lines := wrap_text(text, sub(w, 4).max(1));
+    mut h := (lines.len() + 2).min(r);
+    ay := anchor_y.u64().min(r - 1);
+    mut y: u64 = 0;
+    if ay >= h {
+        y = ay - h;
+    } else if r - (ay + 1) >= h {
+        y = ay + 1;
+    } else if ay >= r - (ay + 1) {
+        h = ay.max(3).min(r);
+        y = ay - h.min(ay);
+    } else {
+        h = (r - (ay + 1)).max(3).min(r);
+        y = (ay + 1).min(r - h);
+    }
+    x := anchor_x.u64().min(c - w);
+    bg := tui_term::COMMAND_PANEL_BG;
+    border := st(tui_term::DARK_GRAY, bg, 0);
+    grid.fill(x.u16(), y.u16(), w.u16(), h.u16(), st(tui_term::WHITE, bg, 0));
+    for dx in w {
+        mut top := "─";
+        mut bot := "─";
+        if dx == 0 {
+            top = "┌";
+            bot = "└";
+        } else if dx == w - 1 {
+            top = "┐";
+            bot = "┘";
+        }
+        grid.put_text((x + dx).u16(), y.u16(), (x + w).u16(), top.bytes(), border);
+        grid.put_text((x + dx).u16(), (y + h - 1).u16(), (x + w).u16(), bot.bytes(), border);
+    }
+    for dy in 1..h - 1 {
+        grid.put_text(x.u16(), (y + dy).u16(), (x + w).u16(), "│", border);
+        grid.put_text((x + w - 1).u16(), (y + dy).u16(), (x + w).u16(), "│", border);
+        li := dy - 1;
+        if li < lines.len() {
+            grid.put_text((x + 2).u16(), (y + dy).u16(), (x + w - 2).u16(), &lines[li], st(tui_term::WHITE, bg, 0));
+        }
+    }
+    return Rect { x: x.u16(), y: y.u16(), w: w.u16(), h: h.u16() };
+}
+
+// ---- running shimmer and ultrathink rainbow ----
+
+pub const SHIMMER_PADDING: u64 = 10;
+pub const SHIMMER_CYCLE_MS: u64 = 2000;
+pub const TOOL_SHIMMER_INTERVAL_MS: u64 = 4000;
+pub const STATUS_SHIMMER_PASS_MS: u64 = 3555;
+pub const STATUS_SHIMMER_INTERVAL_MS: u64 = 4740;
+pub const RAINBOW_PASS_MS: u64 = 1600;
+pub const RAINBOW_INTERVAL_MS: u64 = 2400;
+
+// ½(1 + cos(π·d/half)) in thousandths, for the integer crest distances the sweeps use.
+fn crest_tool(d: u64) -> u64 {
+    if d == 0 { return 1000; }
+    if d == 1 { return 905; }
+    if d == 2 { return 655; }
+    if d == 3 { return 345; }
+    if d == 4 { return 95; }
+    return 0;
+}
+
+fn crest_status(d: u64) -> u64 {
+    if d == 0 { return 1000; }
+    if d == 1 { return 835; }
+    if d == 2 { return 448; }
+    if d == 3 { return 95; }
+    return 0;
+}
+
+fn crest_rainbow(d: u64) -> u64 {
+    if d == 0 { return 1000; }
+    if d == 1 { return 750; }
+    if d == 2 { return 250; }
+    return 0;
+}
+
+fn dist(a: u64, b: u64) -> u64 {
+    if a > b {
+        return a - b;
+    }
+    return b - a;
+}
+
+fn lift(v: u8, k: u64) -> u8 {
+    return (v.u64() + (255 - v.u64()) * k / 1000).min(255).u8();
+}
+
+// OG `apply_running_activity_pulse` + `shimmer_style`: the tool-row sweep lifts a cell toward
+// white by 0.65 × crest intensity; one pass per 2 s, then a pass of rest. White dims instead.
+pub fn shimmer_color(base: tui_term::Color, pos: u64, len: u64, phase_ms: u64) -> tui_term::Color {
+    period := len + SHIMMER_PADDING * 2;
+    center := (phase_ms % TOOL_SHIMMER_INTERVAL_MS) * period / SHIMMER_CYCLE_MS;
+    intensity := crest_tool(dist(pos + SHIMMER_PADDING, center));
+    if intensity < 50 {
+        return base;
+    }
+    if (base.kind == tui_term::COLOR_ANSI) && (base.r == 15) {
+        shade := (255 - (95 * intensity + 500) / 1000).u8();
+        return tui_term::Color::rgb(shade, shade, shade);
+    }
+    mut b := tui_term::reference_rgb(base);
+    if base.kind == tui_term::COLOR_RESET {
+        b = tui_term::Color::rgb(255, 255, 255);
+    }
+    if b.kind == tui_term::COLOR_ANSI {
+        return tui_term::hover_lift(base);
+    }
+    k := intensity * 65 / 100;
+    return tui_term::Color::rgb(lift(b.r, k), lift(b.g, k), lift(b.b, k));
+}
+
+// OG `sunburst_color`: salmon at rest, through orange to gold at the crest (intensity 0..1000).
+pub fn sunburst_color(intensity: u64) -> tui_term::Color {
+    i := intensity.min(1000);
+    mut from := tui_term::Color::rgb(255, 132, 112);
+    mut to := tui_term::Color::rgb(255, 168, 64);
+    mut t := i * 2;
+    if i > 500 {
+        from = to;
+        to = tui_term::Color::rgb(255, 222, 120);
+        t = (i - 500) * 2;
+    }
+    mix := |a: u8, b: u8| -> u8 {
+        if b >= a {
+            return (a.u64() + ((b - a).u64() * t + 500) / 1000).u8();
+        }
+        return (a.u64() - ((a - b).u64() * t + 500) / 1000).u8();
+    };
+    return tui_term::Color::rgb(mix(from.r, to.r), mix(from.g, to.g), mix(from.b, to.b));
+}
+
+// OG `apply_running_status_shimmer`: the status label's slower, narrower sunburst sweep.
+pub fn status_shimmer_color(pos: u64, len: u64, phase_ms: u64) -> tui_term::Color {
+    period := len + SHIMMER_PADDING * 2;
+    center := (phase_ms % STATUS_SHIMMER_INTERVAL_MS) * period / STATUS_SHIMMER_PASS_MS;
+    return sunburst_color(crest_status(dist(pos + SHIMMER_PADDING, center)));
+}
+
+const RAINBOW: [7]tui_term::Color = [
+    tui_term::Color { kind: 2, r: 235, g: 95, b: 87 },
+    tui_term::Color { kind: 2, r: 245, g: 145, b: 70 },
+    tui_term::Color { kind: 2, r: 240, g: 200, b: 80 },
+    tui_term::Color { kind: 2, r: 120, g: 200, b: 120 },
+    tui_term::Color { kind: 2, r: 95, g: 165, b: 235 },
+    tui_term::Color { kind: 2, r: 125, g: 120, b: 225 },
+    tui_term::Color { kind: 2, r: 190, g: 115, b: 210 }
+];
+
+// OG `ultrathink::color`: letter `pos` of a `len`-letter keyword takes its rainbow color, lifted
+// toward white by 0.8 × crest intensity as the crest passes (1.6 s pass, 0.8 s rest).
+pub fn rainbow_color(pos: u64, len: u64, phase_ms: u64) -> tui_term::Color {
+    base := RAINBOW[pos % 7];
+    center := (phase_ms % RAINBOW_INTERVAL_MS) * (len + 6) / RAINBOW_PASS_MS;
+    k := crest_rainbow(dist(pos + 3, center)) * 8 / 10;
+    return tui_term::Color::rgb(lift(base.r, k), lift(base.g, k), lift(base.b, k));
+}
+
+// Recolors `w` cells at (x, y) with the tool-row sweep (the first cell, the glyph, is skipped as
+// in OG) or, with `status`, the status sunburst.
+pub fn apply_running_shimmer(grid: &mut tui_term::CellGrid, x: u16, y: u16, w: u16, phase_ms: u64, status: bool) {
+    if (y >= grid.rows()) || (w == 0) {
+        return;
+    }
+    end := (x.u64() + w.u64()).min(grid.cols().u64());
+    mut first := x.u64();
+    if !status {
+        first += 1;
+    }
+    len := sub(end, first);
+    for cx in first..end {
+        mut cell := grid.get(cx.u16(), y);
+        if cell.width == 0 {
+            continue;
+        }
+        if status {
+            cell.fg = status_shimmer_color(cx - first, len, phase_ms);
+            cell.attrs = cell.attrs | tui_term::ATTR_BOLD;
+        } else {
+            cell.fg = shimmer_color(cell.fg, cx - first, len, phase_ms);
+        }
+        grid.set(cx.u16(), y, cell);
+    }
+}
+
+// Recolors the `len` cells of an `ultrathink` keyword at (x, y) as the rainbow, bold.
+pub fn apply_ultrathink_rainbow(grid: &mut tui_term::CellGrid, x: u16, y: u16, len: u16, phase_ms: u64) {
+    if y >= grid.rows() {
+        return;
+    }
+    end := (x.u64() + len.u64()).min(grid.cols().u64());
+    for cx in x.u64()..end {
+        mut cell := grid.get(cx.u16(), y);
+        cell.fg = rainbow_color(cx - x.u64(), len.u64(), phase_ms);
+        cell.attrs = cell.attrs | tui_term::ATTR_BOLD;
+        grid.set(cx.u16(), y, cell);
+    }
+}

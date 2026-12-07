@@ -611,9 +611,32 @@ models = [{ id = \"m1\", name = \"Model One\", context_window = 128000, max_outp
     fs::remove_dir_all(dir.bytes()) ?? ();
 }
 
+fn editor_overlay_checks(t: &mut Tally) {
+    ed_text := "[interaction]\nauto_copy_selection = true\nactive_messages = \"queue\"\ndictation_enabled = true\nprevent_lid_sleep = true\ncommit_message_model = \"claude-haiku-5-5@low\"\n[interaction.last_model]\nprovider = \"gemini\"\nmodel = \"gemini-4-neon\"\neffort = \"high\"\n[presentation]\nicons = \"nerd_font\"\ncomposer_cursor_style = \"underline\"\ndictation_model = \"parakeet-v2\"\ndictation_accelerator = \"vulkan\"\n[transcript]\nuser_label = \"shulgin\"\nuser_label_color = \"#112233\"\n";
+    ed := parse_toml(ed_text)!;
+    ov := borg_config::editor_toml_to_agent_overlay(&ed);
+    cfg := BorgConfig::from_toml(&ov)!;
+    check(t, cfg.prefs.auto_copy && !cfg.prefs.steer_active && cfg.prefs.keep_awake == 2, "editor_overlay: interaction prefs map cleanly");
+    check(t, cfg.prefs.effort == "high" && cfg.prefs.commit_model == "claude-haiku-5-5" && cfg.prefs.commit_effort == "low", "editor_overlay: last_model and commit_message_model map cleanly");
+    check(t, cfg.prefs.icons == "nerd" && cfg.prefs.cursor == 0 && cfg.prefs.user_label == "shulgin" && cfg.prefs.colours[0] == "#112233", "editor_overlay: presentation and transcript prefs map cleanly");
+    check(t, cfg.dictation.enabled && cfg.dictation.model == "parakeet-v2" && cfg.dictation.backend == "vulkan", "editor_overlay: dictation settings map cleanly");
+    mut prov_ok := false;
+    mut model_ok := false;
+    match ov.get("provider") {
+        Some(n) => { match n { .Str(s) => { prov_ok = s == "gemini"; }, _ => {} } },
+        None => {}
+    }
+    match ov.get("model") {
+        Some(n) => { match n { .Str(s) => { model_ok = s == "gemini-4-neon"; }, _ => {} } },
+        None => {}
+    }
+    check(t, prov_ok && model_ok, "editor_overlay: provider/model set at root");
+}
+
 fn main() -> u64 {
     mut t := Tally { pass: 0, fail: 0 };
     toml_checks(&mut t);
+    editor_overlay_checks(&mut t);
     config_checks(&mut t);
     settings_checks(&mut t);
     discovery_checks(&mut t);

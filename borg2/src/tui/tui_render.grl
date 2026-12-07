@@ -1,0 +1,1474 @@
+module tui_render;
+use tui_term;
+use tui_markdown;
+
+// Transcript rendering (OG borg-tui transcript.rs): user cards, assistant markdown, thinking rows,
+// grouped tool-run accordions with a bounded nested viewport, plan/goal/agent cards. Callers feed
+// plain `RenderEntry` values and get styled rows plus per-row metadata, link hit boxes and the row
+// ranges of entries and runs, so selection, hover and clicks never re-derive layout.
+
+pub const NO_INDEX: u64 = 18446744073709551615;
+
+pub const MAX_COLLAPSED_PLAN_ITEMS: u64 = 5;
+pub const RUN_VIEWPORT_MIN: u64 = 6;
+pub const RUN_VIEWPORT_MAX: u64 = 30;
+const MESSAGE_PAD: u64 = 2;
+
+// Tool status, the `ToolStatus` values of borg_proto (plus a backgrounded call).
+pub const TOOL_PENDING: u16 = 0;
+pub const TOOL_RUNNING: u16 = 1;
+pub const TOOL_SUCCEEDED: u16 = 2;
+pub const TOOL_FAILED: u16 = 3;
+pub const TOOL_CANCELLED: u16 = 4;
+pub const TOOL_BACKGROUND: u16 = 5;
+
+// Plan item status, the `PlanItemStatus` values of borg_proto.
+pub const PLAN_PENDING: u8 = 0;
+pub const PLAN_IN_PROGRESS: u8 = 1;
+pub const PLAN_BLOCKED: u8 = 2;
+pub const PLAN_AWAITING_REVIEW: u8 = 3;
+pub const PLAN_COMPLETED: u8 = 4;
+
+// Subagent/peer status.
+pub const AGENT_RUNNING: u16 = 0;
+pub const AGENT_WAITING: u16 = 1;
+pub const AGENT_DONE: u16 = 2;
+pub const AGENT_FAILED: u16 = 3;
+
+// Goal status.
+pub const GOAL_ACTIVE: u16 = 0;
+pub const GOAL_PAUSED: u16 = 1;
+pub const GOAL_BLOCKED: u16 = 2;
+pub const GOAL_COMPLETE: u16 = 3;
+
+pub enum RenderEntryKind: u8 {
+    User = 0,
+    Assistant = 1,
+    Thinking = 2,
+    Tool = 3,
+    Plan = 4,
+    Goal = 5,
+    Subagent = 6,
+    Peer = 7,
+    Notice = 8,
+    Error = 9
+}
+
+// One tool call. `lang` names the body view: `diff[:ext]`, `json`, `command`, `text`,
+// `diagnostic`, `reasoning`, or a source language / file extension for a file read.
+pub struct ToolCallView {
+    pub name: u8[],
+    pub detail: u8[],
+    pub lang: u8[],
+    pub body: u8[],
+    pub output: u8[],
+    pub status: u16,
+    pub started_ms: u64,
+    pub ended_ms: u64,
+    pub expanded: bool
+}
+
+impl ToolCallView {
+    pub fn new(name: &[u8], detail: &[u8], lang: &[u8], body: &[u8]) -> ToolCallView {
+        return ToolCallView { name: name.copy(), detail: detail.copy(), lang: lang.copy(), body: body.copy(), output: u8[], status: TOOL_SUCCEEDED, started_ms: 0, ended_ms: 0, expanded: false };
+    }
+}
+
+pub struct PlanStepView {
+    pub content: u8[],
+    pub status: u8
+}
+
+pub struct RenderEntry {
+    pub kind: RenderEntryKind,
+    // Speaker or agent name; for messages empty means the default (`You` / `Borg`).
+    pub label: u8[],
+    pub text: u8[],
+    // Display timestamp, already formatted.
+    pub time: u8[],
+    // Model and effort of an assistant reply.
+    pub meta: u8[],
+    pub attachments: u8[][],
+    pub tool: ToolCallView,
+    pub steps: PlanStepView[],
+    pub expanded: bool,
+    // Message still streaming, thinking still running, or agent/goal status.
+    pub running: bool,
+    pub status: u16,
+    pub started_ms: u64,
+    pub ended_ms: u64
+}
+
+impl RenderEntry {
+    pub fn new(kind: RenderEntryKind, text: &[u8]) -> RenderEntry {
+        return RenderEntry { kind: kind, label: u8[], text: text.copy(), time: u8[], meta: u8[], attachments: u8[][], tool: ToolCallView::new("", "", "", ""), steps: PlanStepView[], expanded: false, running: false, status: 0, started_ms: 0, ended_ms: 0 };
+    }
+
+    pub fn tool(view: ToolCallView) -> RenderEntry {
+        mut e := RenderEntry::new(.Tool, "");
+        e.tool = view;
+        return e;
+    }
+}
+
+// Per-run accordion state, keyed by the run's first entry index.
+pub struct RunView {
+    pub start: u64,
+    pub expanded: bool,
+    // Rows scrolled from the top of the nested viewport; ignored while `follow` keeps the tail.
+    pub scroll: u64,
+    pub follow: bool
+}
+
+pub struct RenderOptions {
+    pub width: u64,
+    pub now_ms: u64,
+    pub hovered_entry: u64,
+    // `LinkSpan.id` under the pointer, 0 for none.
+    pub hovered_link: u32,
+    pub pulse_phase_ms: u64,
+    pub animate: bool,
+    // Height of an expanded run's nested viewport, clamped to 6..30.
+    pub viewport_h: u64,
+    pub runs: RunView[]
+}
+
+impl RenderOptions {
+    pub fn new(width: u64) -> RenderOptions {
+        return RenderOptions { width: width, now_ms: 0, hovered_entry: NO_INDEX, hovered_link: 0, pulse_phase_ms: 0, animate: true, viewport_h: 12, runs: RunView[] };
+    }
+}
+
+// A link's cells on one output row; a wrapped link has one span per row with the same `id`.
+pub struct LinkSpan {
+    pub row: u64,
+    pub start: u64,
+    pub end: u64,
+    pub id: u32,
+    pub entry_idx: u64,
+    pub url: u8[]
+}
+
+pub struct RowRange {
+    pub entry_idx: u64,
+    pub start: u64,
+    pub end: u64
+}
+
+// A tool run in output rows. `tools` are the visible per-tool header rows (click to expand).
+pub struct ToolRunRange {
+    pub start_entry: u64,
+    pub end_entry: u64,
+    pub header_row: u64,
+    pub content_start: u64,
+    pub content_end: u64,
+    pub total_rows: u64,
+    pub offset: u64,
+    pub viewport_h: u64,
+    pub expanded: bool,
+    pub running: bool,
+    pub tools: RowRange[]
+}
+
+// What one output row is. `diff_kind` 0 none, 1 unified, 2 split; `content_start..content_end`
+// are the cells of copyable content (after gutters, before a right-aligned elapsed tail).
+pub struct LineMeta {
+    pub entry_idx: u64,
+    pub is_code_gutter: bool,
+    pub is_wrapped_cont: bool,
+    pub diff_kind: u8,
+    pub split_divider_col: u64,
+    pub content_start: u64,
+    pub content_end: u64,
+    pub has_elapsed_tail: bool
+}
+
+pub struct RenderedTranscript {
+    pub lines: tui_markdown::StyledLine[],
+    pub meta: LineMeta[],
+    pub links: LinkSpan[],
+    pub rows: RowRange[],
+    pub runs: ToolRunRange[]
+}
+
+// ---- helpers ----
+
+fn span(text: &[u8], style: tui_term::Style) -> tui_markdown::StyledSpan {
+    return tui_markdown::StyledSpan { text: text.copy(), style: style, link: 0 };
+}
+
+fn spaces(n: u64) -> u8[] {
+    return u8[32; n];
+}
+
+fn sty(fg: tui_term::Color, attrs: u16) -> tui_term::Style {
+    return tui_term::fg_attrs(fg, attrs);
+}
+
+fn copy_span(s: &tui_markdown::StyledSpan) -> tui_markdown::StyledSpan {
+    return tui_markdown::StyledSpan { text: s.text.copy(), style: s.style, link: s.link };
+}
+
+fn line_of(spans: tui_markdown::StyledSpan[]) -> tui_markdown::StyledLine {
+    return tui_markdown::StyledLine { spans: spans, fill: tui_term::RESET };
+}
+
+fn text_meta(entry: u64, line: &tui_markdown::StyledLine) -> LineMeta {
+    return LineMeta { entry_idx: entry, is_code_gutter: false, is_wrapped_cont: false, diff_kind: 0, split_divider_col: 0, content_start: 0, content_end: line.width(), has_elapsed_tail: false };
+}
+
+fn info_meta(entry: u64, info: &tui_markdown::LineInfo, line: &tui_markdown::StyledLine) -> LineMeta {
+    mut m := text_meta(entry, line);
+    m.is_wrapped_cont = info.cont;
+    m.content_start = info.gutter;
+    if info.kind == tui_markdown::LINE_CODE {
+        m.is_code_gutter = info.gutter > 0;
+    } else if info.kind == tui_markdown::LINE_DIFF {
+        m.is_code_gutter = true;
+        m.diff_kind = 1;
+    } else if info.kind == tui_markdown::LINE_SPLIT_DIFF {
+        m.is_code_gutter = true;
+        m.diff_kind = 2;
+        m.split_divider_col = info.divider;
+    } else if info.kind == tui_markdown::LINE_DIFF_HEADER {
+        m.diff_kind = 1;
+    }
+    return m;
+}
+
+// Puts `prefix` in front of a row and shifts its metadata columns.
+fn prefix_row(prefix: &tui_markdown::StyledSpan[], line: &tui_markdown::StyledLine, m: &mut LineMeta) -> tui_markdown::StyledLine {
+    mut spans := tui_markdown::StyledSpan[];
+    mut w: u64 = 0;
+    for s in prefix {
+        spans.push(copy_span(s));
+        w += tui_term::text_width(&s.text);
+    }
+    for s in &line.spans {
+        spans.push(copy_span(s));
+    }
+    m.content_start += w;
+    m.content_end += w;
+    if m.split_divider_col > 0 {
+        m.split_divider_col += w;
+    }
+    return tui_markdown::StyledLine { spans: spans, fill: line.fill };
+}
+
+fn truncate_cells(value: &[u8], width: u64) -> u8[] {
+    if width == 0 {
+        return u8[];
+    }
+    if tui_term::text_width(value) <= width {
+        return value.copy();
+    }
+    mut out := u8[];
+    mut cells: u64 = 0;
+    mut i: u64 = 0;
+    while i < value.len() {
+        d := tui_term::decode_utf8(value, i);
+        k := d.len.max(1);
+        cw := tui_term::char_width(d.cp);
+        if cells + cw > width - 1 {
+            break;
+        }
+        cells += cw;
+        out.append(value[i..(i + k).min(value.len())]);
+        i += k;
+    }
+    out.append("…");
+    return out;
+}
+
+// Clips spans to `width` cells, the last kept piece ending in an ellipsis.
+fn clip_spans(spans: &tui_markdown::StyledSpan[], width: u64) -> tui_markdown::StyledSpan[] {
+    mut total: u64 = 0;
+    for s in spans {
+        total += tui_term::text_width(&s.text);
+    }
+    mut out := tui_markdown::StyledSpan[];
+    if total <= width {
+        for s in spans {
+            out.push(copy_span(s));
+        }
+        return out;
+    }
+    mut remaining := width;
+    for s in spans {
+        if remaining == 0 {
+            break;
+        }
+        w := tui_term::text_width(&s.text);
+        if w < remaining {
+            out.push(copy_span(s));
+            remaining -= w;
+        } else {
+            t := truncate_cells(&s.text, remaining);
+            out.push(tui_markdown::StyledSpan { text: t, style: s.style, link: s.link });
+            remaining = 0;
+        }
+    }
+    return out;
+}
+
+fn line_ranges_of(src: &[u8]) -> u8[][] {
+    mut out := u8[][];
+    mut cur := u8[];
+    for b in src {
+        if b == 10 {
+            if cur.ends_with("\r") {
+                cur.pop();
+            }
+            out.push(cur.replace(u8[]));
+        } else {
+            cur.push(b);
+        }
+    }
+    if cur.len() != 0 {
+        out.push(cur);
+    }
+    return out;
+}
+
+// OG's elapsed readout: whole seconds and nothing under one (`4s`, `2m 05s`, `1h 03m`).
+pub fn format_elapsed(ms: u64) -> u8[] {
+    secs := ms / 1000;
+    mut out := u8[];
+    if secs == 0 {
+        return out;
+    }
+    if secs < 60 {
+        tui_term::push_dec(&mut out, secs);
+        out.push(115);
+        return out;
+    }
+    if secs < 3600 {
+        tui_term::push_dec(&mut out, secs / 60);
+        out.append("m ");
+        if secs % 60 < 10 {
+            out.push(48);
+        }
+        tui_term::push_dec(&mut out, secs % 60);
+        out.push(115);
+        return out;
+    }
+    tui_term::push_dec(&mut out, secs / 3600);
+    out.append("h ");
+    if (secs % 3600) / 60 < 10 {
+        out.push(48);
+    }
+    tui_term::push_dec(&mut out, (secs % 3600) / 60);
+    out.push(109);
+    return out;
+}
+
+fn elapsed_between(started: u64, ended: u64, now: u64) -> u8[] {
+    if started == 0 {
+        return u8[];
+    }
+    mut end := ended;
+    if end == 0 {
+        end = now;
+    }
+    if end <= started {
+        return u8[];
+    }
+    return format_elapsed(end - started);
+}
+
+// Right-aligns `right` (DarkGray) after the row, clipping the row to leave it at least two cells.
+fn add_elapsed_tail(line: &mut tui_markdown::StyledLine, right: &[u8], width: u64, m: &mut LineMeta) {
+    if right.len() == 0 {
+        return;
+    }
+    rw := tui_term::text_width(right);
+    avail := width - width.min(rw + 2);
+    if line.width() > avail {
+        line.spans = clip_spans(&line.spans, avail);
+    }
+    lw := line.width();
+    m.content_end = lw;
+    mut tail := spaces((width - width.min(lw + rw)).max(2));
+    tail.append(right);
+    line.spans.push(span(&tail, tui_term::fg(tui_term::DARK_GRAY)));
+    m.has_elapsed_tail = true;
+}
+
+fn paint_bg(line: &mut tui_markdown::StyledLine, bg: tui_term::Color) {
+    for k in line.spans.len() {
+        if line.spans[k].style.bg == tui_term::RESET {
+            line.spans[k].style.bg = bg;
+        }
+    }
+    line.fill = bg;
+}
+
+// ---- running pulse (OG apply_running_activity_pulse) ----
+
+const SHIMMER_PADDING: u64 = 10;
+const SHIMMER_CYCLE_MS: u64 = 2000;
+const TOOL_SHIMMER_INTERVAL_MS: u64 = 4000;
+
+// 1000 × ½(1 + cos(π·d/5)) for d = 0..5: the crest's falloff in whole cells.
+fn crest(distance: u64) -> u64 {
+    if distance == 0 {
+        return 1000;
+    }
+    if distance == 1 {
+        return 905;
+    }
+    if distance == 2 {
+        return 655;
+    }
+    if distance == 3 {
+        return 345;
+    }
+    if distance == 4 {
+        return 95;
+    }
+    return 0;
+}
+
+fn lift(v: u8, intensity: u64) -> u8 {
+    return (v.u64() + (255 - v.u64()) * intensity * 65 / 100000).min(255).u8();
+}
+
+fn shimmer_style(style: tui_term::Style, intensity: u64) -> tui_term::Style {
+    if intensity < 50 {
+        return style;
+    }
+    mut st := style;
+    mut c := style.fg;
+    if c.kind == tui_term::COLOR_RESET {
+        c = tui_term::WHITE;
+    }
+    if (c.kind == tui_term::COLOR_ANSI) && (c.r == 15) {
+        shade := (255 - 95 * intensity / 1000).u8();
+        st.fg = tui_term::Color::rgb(shade, shade, shade);
+    } else {
+        rgb := tui_term::reference_rgb(c);
+        if rgb.kind == tui_term::COLOR_RGB {
+            st.fg = tui_term::Color::rgb(lift(rgb.r, intensity), lift(rgb.g, intensity), lift(rgb.b, intensity));
+        } else {
+            st.fg = tui_term::hover_lift(c);
+        }
+    }
+    if intensity >= 600 {
+        st.attrs = st.attrs | tui_term::ATTR_BOLD;
+    }
+    return st;
+}
+
+// Sweeps a bright crest across a live header's text (every span but the first, the gutter): one
+// pass per 2 s, resting one pass between sweeps.
+pub fn apply_running_pulse(line: &mut tui_markdown::StyledLine, phase_ms: u64) {
+    if line.spans.len() < 2 {
+        return;
+    }
+    mut content_w: u64 = 0;
+    for k in 1..line.spans.len() {
+        content_w += tui_term::text_width(&line.spans[k].text);
+    }
+    if content_w == 0 {
+        return;
+    }
+    period := content_w + SHIMMER_PADDING * 2;
+    center := (phase_ms % TOOL_SHIMMER_INTERVAL_MS) * period / SHIMMER_CYCLE_MS;
+    mut out := tui_markdown::StyledSpan[copy_span(&line.spans[0])];
+    mut offset: u64 = 0;
+    for k in 1..line.spans.len() {
+        s := &line.spans[k];
+        mut i: u64 = 0;
+        while i < s.text.len() {
+            d := tui_term::decode_utf8(&s.text, i);
+            n := d.len.max(1);
+            pos := offset + SHIMMER_PADDING;
+            mut dist := pos - pos.min(center);
+            if center > pos {
+                dist = center - pos;
+            }
+            st := shimmer_style(s.style, crest(dist));
+            piece := s.text[i..(i + n).min(s.text.len())];
+            last := out.len() - 1;
+            if (out.len() > 1) && (out[last].style == st) && (out[last].link == s.link) {
+                out[last].text.append(piece);
+            } else {
+                out.push(tui_markdown::StyledSpan { text: piece.copy(), style: st, link: s.link });
+            }
+            offset += tui_term::char_width(d.cp);
+            i += n;
+        }
+    }
+    line.spans = out;
+}
+
+// ---- output builder ----
+
+struct Out {
+    lines: tui_markdown::StyledLine[],
+    meta: LineMeta[],
+    links: LinkSpan[],
+    rows: RowRange[],
+    runs: ToolRunRange[],
+    next_link: u32
+}
+
+impl Out {
+    fn push(&mut self, line: tui_markdown::StyledLine, m: LineMeta) {
+        self.lines.push(line);
+        self.meta.push(m);
+    }
+    fn blank(&mut self) {
+        self.lines.push(tui_markdown::StyledLine::empty());
+        self.meta.push(LineMeta { entry_idx: NO_INDEX, is_code_gutter: false, is_wrapped_cont: false, diff_kind: 0, split_divider_col: 0, content_start: 0, content_end: 0, has_elapsed_tail: false });
+    }
+}
+
+// Appends markdown rows with `prefix`, turning local link ids into transcript-wide `LinkSpan`s
+// (the hovered one drawn LightCyan, bold and underlined).
+fn push_markdown(o: &mut Out, entry: u64, r: &tui_markdown::Rendered, info: &tui_markdown::LineInfo[], prefix: &tui_markdown::StyledSpan[], bg: tui_term::Color, paint: bool, hovered_link: u32) {
+    base := o.next_link;
+    o.next_link += r.links.len().u32();
+    mut pw: u64 = 0;
+    for s in prefix {
+        pw += tui_term::text_width(&s.text);
+    }
+    for k, l in &r.lines {
+        mut m := text_meta(entry, l);
+        if k < info.len() {
+            m = info_meta(entry, &info[k], l);
+        }
+        mut line := prefix_row(prefix, l, &mut m);
+        row := o.lines.len();
+        mut col: u64 = 0;
+        for si in line.spans.len() {
+            w := tui_term::text_width(&line.spans[si].text);
+            local := line.spans[si].link;
+            if local != 0 {
+                id := base + local;
+                if id == hovered_link {
+                    line.spans[si].style.fg = tui_term::LIGHT_CYAN;
+                    line.spans[si].style.attrs = line.spans[si].style.attrs | tui_term::ATTR_UNDERLINE | tui_term::ATTR_BOLD;
+                }
+                line.spans[si].link = id;
+                n := o.links.len();
+                if (n > 0) && (o.links[n - 1].id == id) && (o.links[n - 1].row == row) && (o.links[n - 1].end == col) {
+                    o.links[n - 1].end = col + w;
+                } else {
+                    mut url := u8[];
+                    if local.u64() <= r.links.len() {
+                        url = r.links[local.u64() - 1].copy();
+                    }
+                    o.links.push(LinkSpan { row: row, start: col, end: col + w, id: id, entry_idx: entry, url: url });
+                }
+            }
+            col += w;
+        }
+        if paint {
+            paint_bg(&mut line, bg);
+        }
+        o.push(line, m);
+    }
+}
+
+// ---- messages ----
+
+fn render_user(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
+    w := opts.width;
+    mut bg := tui_term::MESSAGE_BG;
+    if opts.hovered_entry == idx {
+        bg = tui_term::MESSAGE_HOVER_BG;
+    }
+    rail := tui_markdown::StyledSpan[span(" │ ", tui_term::Style { fg: tui_term::USER_LABEL_BLUE, bg: bg, attrs: 0 })];
+    start := o.lines.len();
+    mut pad := line_of(rail_copy(&rail));
+    paint_bg(&mut pad, bg);
+    o.push(pad, LineMeta { entry_idx: idx, is_code_gutter: false, is_wrapped_cont: false, diff_kind: 0, split_divider_col: 0, content_start: 3, content_end: 3, has_elapsed_tail: false });
+    mut label := e.label.copy();
+    if label.len() == 0 {
+        label.append("You");
+    }
+    mut head := rail_copy(&rail);
+    head.push(span(&label, tui_term::Style { fg: tui_term::USER_LABEL_BLUE, bg: bg, attrs: tui_term::ATTR_BOLD }));
+    if e.time.len() != 0 {
+        mut t := spaces(2);
+        t.append(&e.time);
+        head.push(span(&t, tui_term::Style { fg: tui_term::DARK_GRAY, bg: bg, attrs: 0 }));
+    }
+    mut hl := line_of(head);
+    paint_bg(&mut hl, bg);
+    hm := text_meta(idx, &hl);
+    o.push(hl, LineMeta { entry_idx: idx, is_code_gutter: false, is_wrapped_cont: false, diff_kind: 0, split_divider_col: 0, content_start: 3, content_end: hm.content_end, has_elapsed_tail: false });
+    mut info := tui_markdown::LineInfo[];
+    body_w := (w - w.min(3 + MESSAGE_PAD)).max(1);
+    r := tui_markdown::render_markdown_lines(&e.text, body_w, tui_term::Style { fg: tui_term::USER_TEXT, bg: bg, attrs: 0 }, true, &mut info);
+    push_markdown(o, idx, &r, &info, &rail, bg, true, opts.hovered_link);
+    if e.attachments.len() != 0 {
+        badge := tui_term::message_badge_colors(tui_term::USER_LABEL_BLUE);
+        mut row := rail_copy(&rail);
+        mut used: u64 = 3;
+        for a in &e.attachments {
+            mut chip := u8[];
+            if a.starts_with("Pasted") || a.starts_with("[Pasted") {
+                chip.append(" ⧉ ");
+            } else {
+                chip.append(" ⎘ ");
+            }
+            chip.append(a);
+            chip.push(32);
+            chip2 := truncate_cells(&chip, (w - w.min(5)).max(4));
+            cw := tui_term::text_width(&chip2);
+            if (used > 3) && (used + cw + 1 > w) {
+                mut l := line_of(row.replace(rail_copy(&rail)));
+                paint_bg(&mut l, bg);
+                m := text_meta(idx, &l);
+                o.push(l, m);
+                used = 3;
+            }
+            if used > 3 {
+                row.push(span(" ", tui_term::Style { fg: tui_term::RESET, bg: bg, attrs: 0 }));
+                used += 1;
+            }
+            row.push(span(&chip2, tui_term::Style { fg: badge.text, bg: badge.bg, attrs: tui_term::ATTR_BOLD }));
+            used += cw;
+        }
+        mut l := line_of(row);
+        paint_bg(&mut l, bg);
+        m := text_meta(idx, &l);
+        o.push(l, m);
+    }
+    mut tail := line_of(rail_copy(&rail));
+    paint_bg(&mut tail, bg);
+    o.push(tail, LineMeta { entry_idx: idx, is_code_gutter: false, is_wrapped_cont: false, diff_kind: 0, split_divider_col: 0, content_start: 3, content_end: 3, has_elapsed_tail: false });
+    o.rows.push(RowRange { entry_idx: idx, start: start, end: o.lines.len() });
+}
+
+fn rail_copy(rail: &tui_markdown::StyledSpan[]) -> tui_markdown::StyledSpan[] {
+    mut out := tui_markdown::StyledSpan[];
+    for s in rail {
+        out.push(copy_span(s));
+    }
+    return out;
+}
+
+fn badge_header(label: &[u8], accent: tui_term::Color) -> tui_markdown::StyledSpan[] {
+    badge := tui_term::message_badge_colors(accent);
+    mut t := u8[32];
+    t.append(label);
+    t.push(32);
+    return tui_markdown::StyledSpan[
+        span("  ", tui_term::PLAIN),
+        span("▌", tui_term::Style { fg: accent, bg: badge.bg, attrs: 0 }),
+        span(&t, tui_term::Style { fg: badge.text, bg: badge.bg, attrs: tui_term::ATTR_BOLD }),
+        span("▐", tui_term::Style { fg: accent, bg: badge.bg, attrs: 0 })
+    ];
+}
+
+fn render_assistant(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
+    w := opts.width;
+    start := o.lines.len();
+    mut label := e.label.copy();
+    if label.len() == 0 {
+        label.append("Borg");
+    }
+    mut head := badge_header(&label, tui_term::BORG_ORANGE);
+    if e.meta.len() != 0 {
+        mut t := spaces(2);
+        t.append(&e.meta);
+        head.push(span(&t, tui_term::fg(tui_term::DARK_GRAY)));
+    }
+    if e.time.len() != 0 {
+        mut t := spaces(2);
+        t.append(&e.time);
+        head.push(span(&t, tui_term::fg(tui_term::DARK_GRAY)));
+    }
+    hl := line_of(head);
+    hm := text_meta(idx, &hl);
+    o.push(hl, hm);
+    mut info := tui_markdown::LineInfo[];
+    body_w := (w - w.min(MESSAGE_PAD * 2)).max(1);
+    r := tui_markdown::render_markdown_lines(&e.text, body_w, tui_term::PLAIN, false, &mut info);
+    pad := tui_markdown::StyledSpan[span("  ", tui_term::PLAIN)];
+    hovered := opts.hovered_entry == idx;
+    push_markdown(o, idx, &r, &info, &pad, tui_term::MESSAGE_HOVER_BG, hovered, opts.hovered_link);
+    if e.running {
+        l := line_of(tui_markdown::StyledSpan[span("    ◌ responding", tui_term::fg(tui_term::CYAN))]);
+        m := text_meta(idx, &l);
+        o.push(l, m);
+    }
+    if hovered {
+        paint_bg(&mut o.lines[start], tui_term::MESSAGE_HOVER_BG);
+    }
+    o.rows.push(RowRange { entry_idx: idx, start: start, end: o.lines.len() });
+}
+
+// ---- thinking ----
+
+// The headline of a reasoning block: its latest `**thought**`, else its first line.
+pub fn thought_headline(text: &[u8]) -> u8[] {
+    mut last := u8[];
+    mut i: u64 = 0;
+    while i + 1 < text.len() {
+        if (text[i] == 42) && (text[i + 1] == 42) {
+            mut j := i + 2;
+            mut found := false;
+            while j + 1 < text.len() {
+                if (text[j] == 42) && (text[j + 1] == 42) {
+                    found = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !found {
+                break;
+            }
+            t := text[i + 2..j].trim();
+            if (t.len() != 0) && t.find("\n").is_none() {
+                last = t.copy();
+            }
+            i = j + 2;
+            continue;
+        }
+        i += 1;
+    }
+    if last.len() != 0 {
+        return last;
+    }
+    for l in &line_ranges_of(text) {
+        t := l.trim();
+        if t.len() != 0 {
+            mut out := u8[];
+            for b in t {
+                if b != 42 {
+                    out.push(b);
+                }
+            }
+            return out;
+        }
+    }
+    return u8[];
+}
+
+fn thinking_header(e: &RenderEntry, opts: &RenderOptions, prefix: &[u8], expanded: bool) -> tui_markdown::StyledLine {
+    w := opts.width;
+    mut spans := tui_markdown::StyledSpan[span(prefix, tui_term::fg(tui_term::DARK_GRAY))];
+    if expanded {
+        spans.push(span("▾ ", tui_term::fg(tui_term::DARK_GRAY)));
+    }
+    spans.push(span("◇ ", tui_term::fg(tui_term::DARK_GRAY)));
+    elapsed := elapsed_between(e.started_ms, e.ended_ms, opts.now_ms);
+    mut label := u8[];
+    if e.running {
+        label.append("Thinking");
+    } else {
+        label.append("Thought");
+    }
+    if elapsed.len() != 0 {
+        label.append(" for ");
+        label.append(&elapsed);
+    }
+    spans.push(span(&label, tui_term::fg(tui_term::DARK_GRAY)));
+    headline := thought_headline(&e.text);
+    if headline.len() != 0 {
+        spans.push(span(" · ", tui_term::fg(tui_term::DARK_GRAY)));
+        spans.push(span(&headline, sty(tui_term::GRAY, tui_term::ATTR_BOLD)));
+    }
+    return line_of(clip_spans(&spans, w));
+}
+
+fn render_thinking(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
+    start := o.lines.len();
+    mut head := thinking_header(e, opts, "  ", e.expanded);
+    if e.running && opts.animate {
+        apply_running_pulse(&mut head, opts.pulse_phase_ms);
+    }
+    if opts.hovered_entry == idx {
+        paint_bg(&mut head, tui_term::MESSAGE_HOVER_BG);
+    }
+    hm := text_meta(idx, &head);
+    o.push(head, hm);
+    if e.expanded {
+        gutter := tui_markdown::StyledSpan[span("  │ ", tui_term::fg(tui_term::DARK_GRAY))];
+        bw := (opts.width - opts.width.min(6)).max(1);
+        for l in &tui_markdown::reasoning_lines(&e.text, bw) {
+            mut m := text_meta(idx, l);
+            row := prefix_row(&gutter, l, &mut m);
+            o.push(row, m);
+        }
+    }
+    o.rows.push(RowRange { entry_idx: idx, start: start, end: o.lines.len() });
+}
+
+// ---- tools ----
+
+fn tool_kind_marker(name: &[u8]) -> &'static [u8] {
+    mut end := name.len();
+    if let Some(sp) = name.find(" ") {
+        end = sp;
+    }
+    verb := name[0..end];
+    match verb {
+        "Read" | "Reading" | "List" | "View" | "Open" | "Inspect" => { return "≡"; },
+        "Search" | "Searched" | "Find" | "Grep" => { return "⌕"; },
+        "Write" | "Wrote" | "Edit" | "Edited" | "Update" | "Updated" | "Create" | "Created" | "Delete" | "Deleted" | "Apply" | "Applied" | "Rename" | "Move" => { return "◈"; },
+        "Run" | "Ran" | "Wait" | "Send" | "Sent" | "Stop" | "Build" | "Test" => { return "›"; },
+        _ => { return "✓"; }
+    }
+}
+
+fn tool_running(t: &ToolCallView) -> bool {
+    return (t.status == TOOL_PENDING) || (t.status == TOOL_RUNNING);
+}
+
+fn tool_glyph(t: &ToolCallView) -> &'static [u8] {
+    if t.status == TOOL_FAILED {
+        return "!";
+    }
+    if t.status == TOOL_CANCELLED {
+        return "■";
+    }
+    if t.status == TOOL_BACKGROUND {
+        return "↗";
+    }
+    if tool_running(t) {
+        return "◇";
+    }
+    return tool_kind_marker(&t.name);
+}
+
+fn tool_header(idx: u64, t: &ToolCallView, opts: &RenderOptions, prefix: &[u8], width: u64, hovered: bool) -> tui_markdown::StyledLine {
+    mut gutter_color := tui_term::DARK_GRAY;
+    if hovered {
+        gutter_color = tui_term::GRAY;
+    }
+    mut glyph_style := tui_term::fg(gutter_color);
+    mut name_style := sty(tui_term::WHITE, tui_term::ATTR_BOLD);
+    if (t.status == TOOL_FAILED) || (t.status == TOOL_CANCELLED) {
+        glyph_style = tui_term::fg(tui_term::RED);
+        if t.status == TOOL_FAILED {
+            name_style = sty(tui_term::LIGHT_RED, tui_term::ATTR_BOLD);
+        }
+    } else if t.status == TOOL_BACKGROUND {
+        glyph_style = tui_term::fg(tui_term::USER_LABEL_BLUE);
+        name_style = sty(tui_term::USER_LABEL_BLUE, tui_term::ATTR_BOLD);
+    }
+    mut g := tool_glyph(t).copy();
+    g.push(32);
+    mut spans := tui_markdown::StyledSpan[span(prefix, tui_term::fg(gutter_color)), span(&g, glyph_style), span(&t.name, name_style)];
+    if t.detail.len() != 0 {
+        mut d := spaces(2);
+        d.append(&t.detail);
+        spans.push(span(&d, tui_term::fg(tui_term::GRAY)));
+    }
+    if t.status == TOOL_CANCELLED {
+        spans.push(span(" · user interrupted", tui_term::fg(tui_term::RED)));
+    } else if t.status == TOOL_BACKGROUND {
+        spans.push(span(" · Running in background", tui_term::fg(tui_term::BACKGROUND_RUNNING_TEXT)));
+    }
+    mut line := line_of(spans);
+    if hovered {
+        paint_bg(&mut line, tui_term::MESSAGE_HOVER_BG);
+    }
+    return line;
+}
+
+fn lang_kind(lang: &[u8]) -> u8[] {
+    mut end := lang.len();
+    if let Some(c) = lang.find(":") {
+        end = c;
+    }
+    return lang[0..end].to_lower();
+}
+
+fn is_diff_lang(lang: &[u8]) -> bool {
+    k := lang_kind(lang);
+    return (k == "diff") || (k == "patch") || (k == "udiff");
+}
+
+struct Rows {
+    lines: tui_markdown::StyledLine[],
+    meta: LineMeta[]
+}
+
+fn rows_push_infos(r: &mut Rows, idx: u64, lines: &tui_markdown::StyledLine[], infos: &tui_markdown::LineInfo[]) {
+    for k, l in lines {
+        mut m := text_meta(idx, l);
+        if k < infos.len() {
+            m = info_meta(idx, &infos[k], l);
+        }
+        r.lines.push(tui_markdown::StyledLine { spans: tui_markdown_copy(&l.spans), fill: l.fill });
+        r.meta.push(m);
+    }
+}
+
+fn tui_markdown_copy(spans: &tui_markdown::StyledSpan[]) -> tui_markdown::StyledSpan[] {
+    mut out := tui_markdown::StyledSpan[];
+    for s in spans {
+        out.push(copy_span(s));
+    }
+    return out;
+}
+
+fn view_rows(r: &mut Rows, idx: u64, lang: &[u8], src: &[u8], width: u64) {
+    kind := lang_kind(lang);
+    mut lines := tui_markdown::StyledLine[];
+    mut infos := tui_markdown::LineInfo[];
+    if (kind == "diff") || (kind == "patch") || (kind == "udiff") {
+        tui_markdown::highlight_diff_source_info(src, width, lang, &mut lines, &mut infos);
+    } else if kind == "json" {
+        if let Some(tree) = tui_markdown::json_tree_lines(src, width) {
+            lines = tree;
+        } else {
+            tui_markdown::render_code_numbered_info(src, .Json, width, true, &mut lines, &mut infos);
+        }
+    } else if (kind == "command") || (kind == "text") || (kind == "") || (kind == "output") {
+        tui_markdown::render_code_numbered_info(src, .Plain, width, false, &mut lines, &mut infos);
+    } else if (kind == "diagnostic") || (kind == "diagnostics") || (kind == "lsp") {
+        lines = tui_markdown::diagnostic_lines(src, width);
+    } else if kind == "reasoning" {
+        lines = tui_markdown::reasoning_lines(src, width);
+    } else {
+        tui_markdown::render_code_numbered_info(src, tui_markdown::lang_of(&kind), width, true, &mut lines, &mut infos);
+    }
+    rows_push_infos(r, idx, &lines, &infos);
+}
+
+// A call's body under its header: an inline diff preview capped at INLINE_DIFF_PREVIEW_ROWS, or,
+// once the call is expanded, its full view (diff, JSON tree, highlighted file, plain command
+// output, diagnostics) followed by its output.
+fn tool_body(idx: u64, t: &ToolCallView, width: u64, r: &mut Rows) {
+    diff := is_diff_lang(&t.lang);
+    if !t.expanded && !diff {
+        return;
+    }
+    if t.body.len() != 0 {
+        mut body := Rows { lines: tui_markdown::StyledLine[], meta: LineMeta[] };
+        view_rows(&mut body, idx, &t.lang, &t.body, width);
+        cap := tui_markdown::INLINE_DIFF_PREVIEW_ROWS;
+        mut hidden: u64 = 0;
+        if !t.expanded && (body.lines.len() > cap) {
+            hidden = body.lines.len() - cap;
+        }
+        for k in body.lines.len() - hidden {
+            r.lines.push(tui_markdown::StyledLine { spans: tui_markdown_copy(&body.lines[k].spans), fill: body.lines[k].fill });
+            r.meta.push(body.meta[k]);
+        }
+        if hidden > 0 {
+            mut t2 := u8[];
+            t2.append("… ");
+            tui_term::push_dec(&mut t2, hidden);
+            t2.append(" more lines");
+            l := line_of(tui_markdown::StyledSpan[span(&t2, tui_term::fg(tui_term::DARK_GRAY))]);
+            m := text_meta(idx, &l);
+            r.lines.push(l);
+            r.meta.push(m);
+        }
+    }
+    if t.expanded && (t.output.len() != 0) {
+        mut olang: &[u8] = "text";
+        if tui_markdown::json_tree_lines(&t.output, width).is_some() {
+            olang = "json";
+        } else if lang_kind(&t.lang) == "diagnostic" {
+            olang = "diagnostic";
+        }
+        view_rows(r, idx, olang, &t.output, width);
+    }
+}
+
+fn render_solo_tool(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
+    w := opts.width;
+    start := o.lines.len();
+    t := &e.tool;
+    mut head := tool_header(idx, t, opts, "  ", w, opts.hovered_entry == idx);
+    mut hm := text_meta(idx, &head);
+    hm.content_start = 2;
+    add_elapsed_tail(&mut head, &elapsed_between(t.started_ms, t.ended_ms, opts.now_ms), w, &mut hm);
+    if tool_running(t) && opts.animate {
+        apply_running_pulse(&mut head, opts.pulse_phase_ms);
+    }
+    o.push(head, hm);
+    mut body := Rows { lines: tui_markdown::StyledLine[], meta: LineMeta[] };
+    tool_body(idx, t, (w - w.min(4)).max(1), &mut body);
+    gutter := tui_markdown::StyledSpan[span("  │ ", tui_term::fg(tui_term::DARK_GRAY))];
+    for k in body.lines.len() {
+        mut m := body.meta[k];
+        l := prefix_row(&gutter, &body.lines[k], &mut m);
+        o.push(l, m);
+    }
+    o.rows.push(RowRange { entry_idx: idx, start: start, end: o.lines.len() });
+}
+
+fn run_state(opts: &RenderOptions, start: u64) -> RunView? {
+    for r in &opts.runs {
+        if r.start == start {
+            return Some(RunView { start: r.start, expanded: r.expanded, scroll: r.scroll, follow: r.follow });
+        }
+    }
+    return None;
+}
+
+fn verb_summary(entries: &RenderEntry[], a: u64, b: u64) -> u8[] {
+    mut names := u8[][];
+    for k in a..b {
+        n := &entries[k].tool.name;
+        mut seen := false;
+        for x in &names {
+            if x == n {
+                seen = true;
+            }
+        }
+        if !seen && (n.len() != 0) {
+            names.push(n.copy());
+        }
+    }
+    mut out := u8[];
+    for k, n in &names {
+        if k == 3 {
+            out.append(" +");
+            tui_term::push_dec(&mut out, names.len() - 3);
+            break;
+        }
+        if k > 0 {
+            out.append(", ");
+        }
+        out.append(n);
+    }
+    return out;
+}
+
+fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &RenderOptions) {
+    w := opts.width;
+    mut running := false;
+    mut failed := false;
+    mut started: u64 = 0;
+    mut ended: u64 = 0;
+    for k in a..b {
+        t := &entries[k].tool;
+        if tool_running(t) {
+            running = true;
+        }
+        if t.status == TOOL_FAILED {
+            failed = true;
+        }
+        if (t.started_ms != 0) && ((started == 0) || (t.started_ms < started)) {
+            started = t.started_ms;
+        }
+        mut end := t.ended_ms;
+        if end == 0 {
+            end = opts.now_ms;
+        }
+        ended = ended.max(end);
+    }
+    if running {
+        ended = 0;
+    }
+    state := run_state(opts, a);
+    mut expanded := running;
+    mut follow := true;
+    mut scroll: u64 = 0;
+    if let Some(s) = state {
+        expanded = s.expanded;
+        follow = s.follow;
+        scroll = s.scroll;
+    }
+    // Contents, before the viewport cuts them.
+    mut c := Rows { lines: tui_markdown::StyledLine[], meta: LineMeta[] };
+    mut tool_rows := RowRange[];
+    cw := (w - w.min(4)).max(1);
+    for k in a..b {
+        t := &entries[k].tool;
+        s := c.lines.len();
+        mut head := tool_header(k, t, opts, "", cw, opts.hovered_entry == k);
+        mut hm := text_meta(k, &head);
+        add_elapsed_tail(&mut head, &elapsed_between(t.started_ms, t.ended_ms, opts.now_ms), cw, &mut hm);
+        if tool_running(t) && opts.animate {
+            head.spans.insert(0, span("", tui_term::PLAIN));
+            apply_running_pulse(&mut head, opts.pulse_phase_ms);
+        }
+        c.lines.push(head);
+        c.meta.push(hm);
+        mut body := Rows { lines: tui_markdown::StyledLine[], meta: LineMeta[] };
+        tool_body(k, t, (cw - cw.min(2)).max(1), &mut body);
+        indent := tui_markdown::StyledSpan[span("  ", tui_term::PLAIN)];
+        for j in body.lines.len() {
+            mut m := body.meta[j];
+            l := prefix_row(&indent, &body.lines[j], &mut m);
+            c.lines.push(l);
+            c.meta.push(m);
+        }
+        tool_rows.push(RowRange { entry_idx: k, start: s, end: c.lines.len() });
+    }
+    total := c.lines.len();
+    vh := opts.viewport_h.max(RUN_VIEWPORT_MIN).min(RUN_VIEWPORT_MAX);
+    mut viewport := 0;
+    if expanded {
+        viewport = vh.min(total);
+    }
+    max_offset := total - viewport;
+    mut offset := max_offset;
+    if !follow {
+        offset = scroll.min(max_offset);
+    }
+    if !expanded {
+        offset = 0;
+    }
+    // Header.
+    header_row := o.lines.len();
+    mut glyph: &[u8] = "✓ ";
+    mut glyph_style := tui_term::fg(tui_term::DARK_GRAY);
+    if running {
+        glyph = "◇ ";
+    } else if failed {
+        glyph = "! ";
+        glyph_style = tui_term::fg(tui_term::RED);
+    }
+    mut tri: &[u8] = "▸ ";
+    if expanded {
+        tri = "▾ ";
+    }
+    mut count := u8[];
+    tui_term::push_dec(&mut count, b - a);
+    if b - a == 1 {
+        count.append(" action");
+    } else {
+        count.append(" actions");
+    }
+    mut summary := u8[];
+    vs := verb_summary(entries, a, b);
+    if vs.len() != 0 {
+        summary.append(" · ");
+        summary.append(&vs);
+    }
+    if expanded && (offset > 0) {
+        summary.append(" · ↑ scroll");
+    }
+    mut head := line_of(tui_markdown::StyledSpan[span("  ", tui_term::PLAIN), span(tri, tui_term::fg(tui_term::DARK_GRAY)), span(glyph, glyph_style), span(&count, sty(tui_term::WHITE, tui_term::ATTR_BOLD)), span(&summary, tui_term::fg(tui_term::DARK_GRAY))]);
+    mut hm := text_meta(a, &head);
+    hm.content_start = 2;
+    add_elapsed_tail(&mut head, &elapsed_between(started, ended, opts.now_ms), w, &mut hm);
+    if running && opts.animate {
+        apply_running_pulse(&mut head, opts.pulse_phase_ms);
+    }
+    o.push(head, hm);
+    // The viewport, inside the containment gutter.
+    gutter := tui_markdown::StyledSpan[span("  │ ", tui_term::fg(tui_term::DARK_GRAY))];
+    content_start := o.lines.len();
+    mut sticky := NO_INDEX;
+    for tr in &tool_rows {
+        if (tr.start < offset) && (tr.end > offset) {
+            sticky = tr.start;
+        }
+    }
+    for k in offset..offset + viewport {
+        mut src_row := k;
+        if (k == offset) && (sticky != NO_INDEX) {
+            src_row = sticky;
+        }
+        mut m := c.meta[src_row];
+        l := prefix_row(&gutter, &c.lines[src_row], &mut m);
+        o.push(l, m);
+    }
+    content_end := o.lines.len();
+    if expanded && (offset + viewport < total) {
+        l := line_of(tui_markdown::StyledSpan[span("  │ ", tui_term::fg(tui_term::DARK_GRAY)), span("↓ more", tui_term::fg(tui_term::DARK_GRAY))]);
+        m := text_meta(NO_INDEX, &l);
+        o.push(l, m);
+    }
+    mut visible_tools := RowRange[];
+    for tr in &tool_rows {
+        vs2 := tr.start.max(offset);
+        ve := tr.end.min(offset + viewport);
+        if vs2 < ve {
+            visible_tools.push(RowRange { entry_idx: tr.entry_idx, start: content_start + vs2 - offset, end: content_start + ve - offset });
+            o.rows.push(RowRange { entry_idx: tr.entry_idx, start: content_start + vs2 - offset, end: content_start + ve - offset });
+        }
+    }
+    o.runs.push(ToolRunRange { start_entry: a, end_entry: b, header_row: header_row, content_start: content_start, content_end: content_end, total_rows: total, offset: offset, viewport_h: viewport, expanded: expanded, running: running, tools: visible_tools });
+}
+
+// ---- cards ----
+
+fn card_header(accent: tui_term::Color, title: &[u8], meta: &[u8]) -> tui_markdown::StyledLine {
+    mut t := u8[];
+    t.append("▌ ");
+    t.append(title);
+    return line_of(tui_markdown::StyledSpan[span(&t, sty(accent, tui_term::ATTR_BOLD)), span(meta, tui_term::fg(tui_term::DARK_GRAY))]);
+}
+
+fn card_text(o: &mut Out, idx: u64, text: &[u8], width: u64, style: tui_term::Style) {
+    pad := tui_markdown::StyledSpan[span("  ", tui_term::PLAIN)];
+    for l in &line_ranges_of(text) {
+        mut rows := tui_markdown::StyledLine[];
+        tui_markdown::wrap_spans(&tui_markdown::StyledSpan[span(l, style)], width - width.min(2), &pad, &pad, tui_term::RESET, true, &mut rows);
+        for k, r in &rows {
+            mut m := text_meta(idx, r);
+            m.content_start = 2;
+            m.is_wrapped_cont = k > 0;
+            o.push(tui_markdown::StyledLine { spans: tui_markdown_copy(&r.spans), fill: r.fill }, m);
+        }
+    }
+}
+
+fn plan_rows(o: &mut Out, idx: u64, e: &RenderEntry, width: u64) {
+    n := e.steps.len();
+    mut first: u64 = 0;
+    mut last := n;
+    collapsed := !e.expanded && (n > MAX_COLLAPSED_PLAN_ITEMS);
+    if collapsed {
+        mut focus := n;
+        for k, s in &e.steps {
+            if (focus == n) && (s.status != PLAN_COMPLETED) {
+                focus = k;
+            }
+        }
+        if focus == n {
+            focus = n - 1;
+        }
+        first = focus.min(n - MAX_COLLAPSED_PLAN_ITEMS);
+        last = first + MAX_COLLAPSED_PLAN_ITEMS;
+    }
+    for k in first..last {
+        s := &e.steps[k];
+        mut glyph: &[u8] = "○";
+        mut marker := sty(tui_term::WHITE, tui_term::ATTR_BOLD);
+        mut text := sty(tui_term::WHITE, tui_term::ATTR_BOLD);
+        if s.status == PLAN_COMPLETED {
+            glyph = "✓";
+            marker = tui_term::fg(tui_term::DARK_GRAY);
+            text = sty(tui_term::DARK_GRAY, tui_term::ATTR_STRIKE);
+        } else if s.status == PLAN_IN_PROGRESS {
+            glyph = "●";
+            marker = sty(tui_term::TODO_ORANGE, tui_term::ATTR_BOLD);
+            text = marker;
+        } else if s.status == PLAN_BLOCKED {
+            glyph = "!";
+            marker = sty(tui_term::YELLOW, tui_term::ATTR_BOLD);
+            text = tui_term::fg(tui_term::GRAY);
+        } else if s.status == PLAN_AWAITING_REVIEW {
+            glyph = "◇";
+            marker = tui_term::fg(tui_term::SUBAGENT_PURPLE);
+            text = tui_term::fg(tui_term::GRAY);
+        }
+        mut g := spaces(2);
+        g.append(glyph);
+        g.append("  ");
+        first_spans := tui_markdown::StyledSpan[span(&g, marker)];
+        cont := tui_markdown::StyledSpan[span(&spaces(5), tui_term::PLAIN)];
+        mut rows := tui_markdown::StyledLine[];
+        tui_markdown::wrap_spans(&tui_markdown::StyledSpan[span(&s.content, text)], width, &first_spans, &cont, tui_term::RESET, true, &mut rows);
+        for j, r in &rows {
+            mut m := text_meta(idx, r);
+            m.content_start = 5;
+            m.is_wrapped_cont = j > 0;
+            o.push(tui_markdown::StyledLine { spans: tui_markdown_copy(&r.spans), fill: r.fill }, m);
+        }
+    }
+    if collapsed {
+        mut t := u8[];
+        t.append("    + ");
+        tui_term::push_dec(&mut t, n - MAX_COLLAPSED_PLAN_ITEMS);
+        t.append(" more");
+        l := line_of(tui_markdown::StyledSpan[span(&t, tui_term::fg(tui_term::DARK_GRAY))]);
+        m := text_meta(idx, &l);
+        o.push(l, m);
+    } else if e.expanded && (n > MAX_COLLAPSED_PLAN_ITEMS) {
+        l := line_of(tui_markdown::StyledSpan[span("    − show less", tui_term::fg(tui_term::DARK_GRAY))]);
+        m := text_meta(idx, &l);
+        o.push(l, m);
+    }
+}
+
+fn render_card(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
+    w := opts.width;
+    start := o.lines.len();
+    mut meta := u8[];
+    if e.time.len() != 0 {
+        meta.append("  ");
+        meta.append(&e.time);
+    }
+    if e.kind == .Plan {
+        mut done: u64 = 0;
+        for s in &e.steps {
+            if s.status == PLAN_COMPLETED {
+                done += 1;
+            }
+        }
+        meta.append("  ");
+        tui_term::push_dec(&mut meta, done);
+        meta.push(47);
+        tui_term::push_dec(&mut meta, e.steps.len());
+        meta.append(" completed");
+        mut title := e.label.copy();
+        if title.len() == 0 {
+            title.append("Plan");
+        }
+        l := card_header(tui_term::TODO_ORANGE, &title, &meta);
+        m := text_meta(idx, &l);
+        o.push(l, m);
+        if e.text.len() != 0 {
+            card_text(o, idx, &e.text, w, tui_term::fg(tui_term::GRAY));
+        }
+        plan_rows(o, idx, e, w);
+    } else if e.kind == .Goal {
+        meta.append("  ");
+        if e.status == GOAL_ACTIVE {
+            meta.append("▶ active");
+        } else if e.status == GOAL_PAUSED {
+            meta.append("▮▮ paused");
+        } else if e.status == GOAL_BLOCKED {
+            meta.append("▮▮ blocked");
+        } else {
+            meta.append("complete");
+        }
+        el := elapsed_between(e.started_ms, e.ended_ms, opts.now_ms);
+        if el.len() != 0 {
+            meta.append(" · ");
+            meta.append(&el);
+        }
+        l := card_header(tui_term::TODO_ORANGE, "Goal", &meta);
+        m := text_meta(idx, &l);
+        o.push(l, m);
+        mut st := tui_term::fg(tui_term::WHITE);
+        if e.status == GOAL_COMPLETE {
+            st = sty(tui_term::DARK_GRAY, tui_term::ATTR_STRIKE);
+        }
+        card_text(o, idx, &e.text, w, st);
+    } else if (e.kind == .Subagent) || (e.kind == .Peer) {
+        mut accent := tui_term::SUBAGENT_PURPLE;
+        if e.kind == .Peer {
+            accent = tui_term::PEER_PURPLE;
+        }
+        if e.status == AGENT_WAITING {
+            accent = tui_term::SUBAGENT_WAITING;
+        }
+        meta.append("  ");
+        if e.status == AGENT_RUNNING {
+            meta.append("● running");
+        } else if e.status == AGENT_WAITING {
+            meta.append("◌ waiting");
+        } else if e.status == AGENT_DONE {
+            meta.append("✓ done");
+        } else {
+            meta.append("! failed");
+        }
+        el := elapsed_between(e.started_ms, e.ended_ms, opts.now_ms);
+        if el.len() != 0 {
+            meta.append(" · ");
+            meta.append(&el);
+        }
+        mut title := e.label.copy();
+        if title.len() == 0 {
+            if e.kind == .Peer {
+                title.append("Peer");
+            } else {
+                title.append("Subagent");
+            }
+        }
+        mut l := card_header(accent, &title, &meta);
+        if e.status == AGENT_FAILED {
+            l.spans[1].style.fg = tui_term::RED;
+        }
+        mut m := text_meta(idx, &l);
+        if (e.status == AGENT_RUNNING) && opts.animate {
+            l.spans.insert(0, span("", tui_term::PLAIN));
+            apply_running_pulse(&mut l, opts.pulse_phase_ms);
+        }
+        m.content_end = l.width();
+        o.push(l, m);
+        card_text(o, idx, &e.text, w, tui_term::fg(accent));
+    } else {
+        mut accent := tui_term::LIGHT_CYAN;
+        mut title := e.label.copy();
+        if e.kind == .Error {
+            accent = tui_term::LIGHT_RED;
+            if title.len() == 0 {
+                title.append("ERROR");
+            }
+        } else if title.len() == 0 {
+            title.append("NOTICE");
+        }
+        l := card_header(accent, &title.to_upper(), &meta);
+        m := text_meta(idx, &l);
+        o.push(l, m);
+        card_text(o, idx, &e.text, w, tui_term::fg(tui_term::GRAY));
+    }
+    if opts.hovered_entry == idx {
+        for k in start..o.lines.len() {
+            paint_bg(&mut o.lines[k], tui_term::MESSAGE_HOVER_BG);
+        }
+    }
+    o.rows.push(RowRange { entry_idx: idx, start: start, end: o.lines.len() });
+}
+
+// ---- transcript ----
+
+// Renders the whole transcript at `opts.width`. Consecutive tool entries form one run: a lone call
+// is a plain row, two or more an accordion. One blank row separates top-level entries.
+pub fn render_transcript(entries: &RenderEntry[], opts: &RenderOptions) -> RenderedTranscript {
+    mut o := Out { lines: tui_markdown::StyledLine[], meta: LineMeta[], links: LinkSpan[], rows: RowRange[], runs: ToolRunRange[], next_link: 0 };
+    w := opts.width.max(8);
+    mut op := RenderOptions { width: w, now_ms: opts.now_ms, hovered_entry: opts.hovered_entry, hovered_link: opts.hovered_link, pulse_phase_ms: opts.pulse_phase_ms, animate: opts.animate, viewport_h: opts.viewport_h, runs: RunView[] };
+    for r in &opts.runs {
+        op.runs.push(RunView { start: r.start, expanded: r.expanded, scroll: r.scroll, follow: r.follow });
+    }
+    mut i: u64 = 0;
+    n := entries.len();
+    while i < n {
+        e := &entries[i];
+        if o.lines.len() != 0 {
+            o.blank();
+        }
+        if e.kind == .Tool {
+            mut j := i + 1;
+            while (j < n) && (entries[j].kind == .Tool) {
+                j += 1;
+            }
+            if j - i == 1 {
+                render_solo_tool(&mut o, i, e, &op);
+            } else {
+                render_run(&mut o, entries, i, j, &op);
+            }
+            i = j;
+            continue;
+        }
+        if e.kind == .User {
+            render_user(&mut o, i, e, &op);
+        } else if e.kind == .Assistant {
+            render_assistant(&mut o, i, e, &op);
+        } else if e.kind == .Thinking {
+            render_thinking(&mut o, i, e, &op);
+        } else {
+            render_card(&mut o, i, e, &op);
+        }
+        i += 1;
+    }
+    return RenderedTranscript { lines: o.lines, meta: o.meta, links: o.links, rows: o.rows, runs: o.runs };
+}
+
+// The entry drawn on output row `row`, if any.
+pub fn entry_at_row(t: &RenderedTranscript, row: u64) -> u64 {
+    if row < t.meta.len() {
+        return t.meta[row].entry_idx;
+    }
+    return NO_INDEX;
+}
+
+// The link under cell (`row`, `col`), 0 for none.
+pub fn link_at(t: &RenderedTranscript, row: u64, col: u64) -> u32 {
+    for l in &t.links {
+        if (l.row == row) && (col >= l.start) && (col < l.end) {
+            return l.id;
+        }
+    }
+    return 0;
+}
+
+// The run whose header is on `row`, if any (index into `runs`).
+pub fn run_at_header(t: &RenderedTranscript, row: u64) -> u64 {
+    for k, r in &t.runs {
+        if r.header_row == row {
+            return k;
+        }
+    }
+    return NO_INDEX;
+}

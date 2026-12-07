@@ -1,0 +1,488 @@
+module tui_render_test;
+use tui_markdown;
+use tui_render;
+use tui_term;
+
+// Contracts of the OG transcript renderer: width-aware diffs, code gutters that rejoin, JSON trees,
+// reasoning, tool-run accordions with their nested viewport, card hover and link hit boxes.
+
+struct Stats {
+    passed: u64,
+    failed: u64
+}
+
+fn check(st: &mut Stats, name: &[u8], ok: bool) {
+    if ok {
+        st.passed += 1;
+    } else {
+        st.failed += 1;
+        println(f"FAIL {name.text()}");
+    }
+}
+
+fn count(hay: &[u8], needle: &[u8]) -> u64 {
+    mut n: u64 = 0;
+    mut i: u64 = 0;
+    while i + needle.len() <= hay.len() {
+        if hay[i..i + needle.len()] == needle {
+            n += 1;
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    return n;
+}
+
+fn has(hay: &[u8], needle: &[u8]) -> bool {
+    return hay.find(needle).is_some();
+}
+
+fn has_span(line: &tui_markdown::StyledLine, text: &[u8], style: tui_term::Style) -> bool {
+    for s in &line.spans {
+        if (s.text == text) && (s.style == style) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The cells `a..b` of a row's text.
+fn cells(s: &[u8], a: u64, b: u64) -> u8[] {
+    mut out := u8[];
+    mut col: u64 = 0;
+    mut i: u64 = 0;
+    while i < s.len() {
+        d := tui_term::decode_utf8(s, i);
+        k := d.len.max(1);
+        if (col >= a) && (col < b) {
+            out.append(s[i..i + k]);
+        }
+        col += tui_term::char_width(d.cp);
+        i += k;
+    }
+    return out;
+}
+
+// Byte offset of the first `│`, as a column count.
+fn bar_col(s: &[u8]) -> u64 {
+    mut col: u64 = 0;
+    mut i: u64 = 0;
+    while i < s.len() {
+        d := tui_term::decode_utf8(s, i);
+        if d.cp == 9474 {
+            return col;
+        }
+        col += tui_term::char_width(d.cp);
+        i += d.len.max(1);
+    }
+    return 18446744073709551615;
+}
+
+fn diff_of(src: &[u8], width: u64, hint: &[u8]) -> tui_markdown::StyledLine[] {
+    mut out := tui_markdown::StyledLine[];
+    tui_markdown::highlight_diff_source(src, width, hint, &mut out);
+    return out;
+}
+
+fn diffs(st: &mut Stats) {
+    d := "@@ -1,2 +1,2 @@\n fn keep() {}\n-let a = 1;\n+let b = 2;\n";
+    narrow := diff_of(d, 88, "rs");
+    mut one_bar := narrow.len() == 3;
+    for l in &narrow {
+        one_bar = one_bar && (count(&l.plain(), "│") == 1) && (l.width() <= 88);
+    }
+    check(st, "88 cols renders a unified diff", one_bar);
+    check(st, "unified gutter numbers", narrow[1].plain().starts_with("   2      │ − let") && narrow[2].plain().starts_with("        2 │ + let"));
+    check(st, "unified syntax over added bg", has_span(&narrow[2], "let", tui_term::Style { fg: tui_term::SYNTAX_KEYWORD, bg: tui_term::DIFF_ADDED_BG, attrs: 0 }) && (narrow[2].fill == tui_term::DIFF_ADDED_BG));
+    check(st, "unified syntax over removed bg", has_span(&narrow[1], "1", tui_term::Style { fg: tui_term::SYNTAX_NUMBER, bg: tui_term::DIFF_REMOVED_BG, attrs: 0 }) && (narrow[1].fill == tui_term::DIFF_REMOVED_BG));
+    check(st, "119 cols stays unified", count(&diff_of(d, 119, "rs")[0].plain(), "│") == 1);
+
+    wide := diff_of(d, 130, "rs");
+    mut three := wide.len() == 2;
+    for l in &wide {
+        three = three && (count(&l.plain(), "│") == 3) && (l.width() == 3 + 2 * ((130 - 3) / 2));
+    }
+    check(st, "130 cols renders a split diff", three && tui_markdown::diff_is_split(d, 130));
+    check(st, "split change row pairs removal and addition", has(&wide[1].plain(), "   2 │ − let a") && has(&wide[1].plain(), "   2 │ + let b"));
+    check(st, "split syntax over both backgrounds", has_span(&wide[1], "let", tui_term::Style { fg: tui_term::SYNTAX_KEYWORD, bg: tui_term::DIFF_REMOVED_BG, attrs: 0 }) && has_span(&wide[1], "let", tui_term::Style { fg: tui_term::SYNTAX_KEYWORD, bg: tui_term::DIFF_ADDED_BG, attrs: 0 }));
+    check(st, "split divider is neutral", has_span(&wide[1], " │ ", tui_term::fg(tui_term::DARK_GRAY)));
+    mut infos := tui_markdown::LineInfo[];
+    mut lines := tui_markdown::StyledLine[];
+    tui_markdown::highlight_diff_source_info(d, 130, "rs", &mut lines, &mut infos);
+    check(st, "split rows report their divider column", (infos.len() == 2) && (infos[1].kind == tui_markdown::LINE_SPLIT_DIFF) && (cells(&lines[1].plain(), infos[1].divider, infos[1].divider + 3) == " │ "));
+
+    unbalanced := diff_of("@@ -1 +1,3 @@\n-old\n+new one\n+new two\n+new three", 120, "");
+    check(st, "missing split pane is neutral", (count(&unbalanced[1].plain(), "│") == 3) && (unbalanced[1].spans[0].style.bg == tui_term::RESET));
+
+    adds := diff_of("@@ -1,1 +1,5 @@\n old\n+one\n+two\n+three\n+four", 180, "");
+    dels := diff_of("@@ -1,5 +1,1 @@\n old\n-one\n-two\n-three\n-four", 180, "");
+    check(st, "one-sided diff forces unified", (count(&adds[0].plain(), "│") == 1) && (count(&dels[0].plain(), "│") == 1) && !tui_markdown::diff_is_split("@@ -1,1 +1,5 @@\n old\n+one", 180));
+    patch := diff_of("*** Begin Patch\n*** Add File: src/main.rs\n+fn main() {\n+    println!(\"hi\");\n+}\n*** End Patch", 180, "");
+    check(st, "apply-patch additions hide control lines", (patch.len() == 3) && !has(&patch[0].plain(), "***") && has_span(&patch[1], "println!", tui_term::Style { fg: tui_markdown::SYNTAX_MACRO, bg: tui_term::DIFF_ADDED_BG, attrs: 0 }));
+
+    five := "@@ -5294 +5292 @@\n-old\n+new\n@@ -11701 +11694 @@\n context";
+    for width in [100, 120] {
+        rows := diff_of(five, width, "");
+        mut aligned := rows.len() > 0;
+        mut starts := false;
+        for l in &rows {
+            p := l.plain();
+            aligned = aligned && (bar_col(&p) == bar_col(&rows[0].plain()));
+            starts = starts || p.starts_with(" 5294");
+        }
+        check(st, "five-digit line numbers keep one aligned gutter", aligned && starts);
+    }
+
+    wrapped := diff_of("@@ -12345 +67890 @@\n+const value = original_value + another_value + a_final_value;", 40, "rs");
+    mut cont_ok := wrapped.len() > 1;
+    for k, l in &wrapped {
+        p := l.plain();
+        cont_ok = cont_ok && (bar_col(&p) == bar_col(&wrapped[0].plain())) && (l.width() <= 40) && (l.fill == tui_term::DIFF_ADDED_BG);
+        if k > 0 {
+            cont_ok = cont_ok && has(&p, "│ ┊ ") && !has(&cells(&p, 0, 12), "6");
+        }
+    }
+    check(st, "wrapped diff rows keep the number gutter aligned", cont_ok);
+
+    multi := "@@ -68,2 +70,2 @@\n const A: u8 = 1;\n-const B: u8 = 2;\n+const B: u8 = 3;\ndiff --git a/src/tests.rs b/src/tests.rs\nindex f06d636e..7762b49a 100644\n--- a/src/tests.rs\n+++ b/src/tests.rs\n@@ -2656,2 +2656,2 @@\n );\n-old();\n+new();";
+    for width in [100, 200] {
+        rows := diff_of(multi, width, "rs");
+        mut clean := true;
+        mut heading: u64 = 18446744073709551615;
+        for k, l in &rows {
+            p := l.plain();
+            clean = clean && !has(&p, "diff --git") && !has(&p, "index ") && !has(&p, "--- a/");
+            if (p.trim() == "src/tests.rs") && (heading == 18446744073709551615) {
+                heading = k;
+            }
+        }
+        check(st, "later git file header becomes a path row", clean && (heading + 1 < rows.len()) && has(&rows[heading + 1].plain(), "2656"));
+    }
+}
+
+fn code(st: &mut Stats) {
+    srcs := "fn main() {\nsudo tee /etc/systemd/zram-generator.conf.d/20-memory-guard.conf > /dev/null\n}";
+    mut lines := tui_markdown::StyledLine[];
+    mut infos := tui_markdown::LineInfo[];
+    tui_markdown::render_code_numbered_info(srcs, .Rust, 30, true, &mut lines, &mut infos);
+    check(st, "numbered gutter", lines[0].plain().starts_with("   1 │ fn main") && has_span(&lines[0], "fn", tui_term::fg(tui_term::SYNTAX_KEYWORD)));
+    mut rejoined := u8[];
+    mut cont_ok := lines.len() > 3;
+    for k, l in &lines {
+        p := l.plain();
+        body := cells(&p, infos[k].gutter, l.width());
+        if infos[k].cont {
+            cont_ok = cont_ok && p.starts_with("     │ ") && (infos[k].kind == tui_markdown::LINE_CODE);
+            rejoined.append(&body);
+        } else {
+            if k > 0 {
+                rejoined.push(10);
+            }
+            rejoined.append(&body);
+        }
+        cont_ok = cont_ok && (l.width() <= 30);
+    }
+    check(st, "wrapped code rows are flagged and blank-guttered", cont_ok);
+    check(st, "wrapped code rows rejoin into the source", rejoined == srcs);
+    mut cmd := tui_markdown::StyledLine[];
+    tui_markdown::render_code_numbered("just cli\ncargo check", .Plain, 80, false, &mut cmd);
+    check(st, "commands render without line numbers", (cmd.len() == 2) && (cmd[0].plain() == "just cli") && (cmd[1].plain() == "cargo check"));
+
+    mut flag := false;
+    py := tui_markdown::highlight_line("@cache def f(x: int) -> str: return \"s\"  # c", .Python, tui_term::RESET, &mut flag);
+    ts := tui_markdown::highlight_line("const x: Promise<number> = fetchIt(`a`);", .TypeScript, tui_term::RESET, &mut flag);
+    check(st, "ts types, functions and template strings", has_span_list(&ts, "Promise", tui_markdown::SYNTAX_TYPE) && has_span_list(&ts, "fetchIt", tui_markdown::SYNTAX_FUNCTION) && has_span_list(&ts, "`a`", tui_term::SYNTAX_STRING) && has_span_list(&ts, "const", tui_term::SYNTAX_KEYWORD));
+    js := tui_markdown::highlight_line("{\"key\": [1, true]}", .Json, tui_term::RESET, &mut flag);
+    check(st, "json keys differ from strings", has_span_list(&js, "\"key\"", tui_markdown::SYNTAX_TAG) && has_span_list(&js, "1", tui_term::SYNTAX_NUMBER));
+    toml := tui_markdown::highlight_line("name = \"borg\" # c", .Toml, tui_term::RESET, &mut flag);
+    check(st, "toml keys and comments", has_span_list(&toml, "name", tui_markdown::SYNTAX_TAG) && has_span_list(&toml, "\"borg\"", tui_term::SYNTAX_STRING));
+    sql := tui_markdown::highlight_line("SELECT id FROM t -- c", .Sql, tui_term::RESET, &mut flag);
+    check(st, "sql keywords are case-insensitive", has_span_list(&sql, "SELECT", tui_term::SYNTAX_KEYWORD) && has_span_list(&sql, "-- c", tui_term::SYNTAX_COMMENT));
+    mut html_block := false;
+    html := tui_markdown::highlight_line("<div class=\"a\"><!-- open", .Html, tui_term::RESET, &mut html_block);
+    check(st, "html tags, attributes and block comments", has_span_list(&html, "div", tui_markdown::SYNTAX_TAG) && has_span_list(&html, "class", tui_term::SYNTAX_NUMBER) && html_block);
+    sh := tui_markdown::highlight_line("cargo build $FLAGS | grep x", .Bash, tui_term::RESET, &mut flag);
+    check(st, "shell commands and variables", has_span_list(&sh, "cargo", tui_markdown::SYNTAX_FUNCTION) && has_span_list(&sh, "$FLAGS", tui_markdown::SYNTAX_MACRO) && has_span_list(&sh, "grep", tui_markdown::SYNTAX_FUNCTION));
+    check(st, "language names", (tui_markdown::lang_of("go") == .Go) && (tui_markdown::lang_of("yml") == .Yaml) && (tui_markdown::lang_of("css") == .Css) && (tui_markdown::lang_of("md") == .Markdown) && (tui_markdown::lang_of("patch") == .Diff));
+    check(st, "python decorators and types", has_span_list(&py, "@cache", tui_markdown::SYNTAX_MACRO) && has_span_list(&py, "int", tui_markdown::SYNTAX_TYPE) && has_span_list(&py, "# c", tui_term::SYNTAX_COMMENT));
+
+    mut info := tui_markdown::LineInfo[];
+    md := tui_markdown::render_markdown_lines("text\n\n```diff:rs\n@@ -1 +1 @@\n-let a = 1;\n+let a = 2;\n```", 130, tui_term::PLAIN, false, &mut info);
+    check(st, "markdown diff fence uses the width-aware diff", (info.len() == md.lines.len()) && (info[info.len() - 1].kind == tui_markdown::LINE_SPLIT_DIFF));
+}
+
+fn has_span_list(spans: &tui_markdown::StyledSpan[], text: &[u8], fg: tui_term::Color) -> bool {
+    for s in spans {
+        if (s.text == text) && (s.style.fg == fg) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn json(st: &mut Stats) {
+    src := "{\"name\": \"borg\", \"n\": 3, \"tags\": [\"a\", \"b\"], \"nested\": {\"ok\": true, \"none\": null}, \"text\": \"l1\\nl2\", \"empty\": \"\"}";
+    let Some(rows) = tui_markdown::json_tree_lines(src, 40) else {
+        check(st, "json tree parses", false);
+        return;
+    };
+    mut plain := u8[][];
+    for r in &rows {
+        plain.push(r.plain());
+    }
+    check(st, "json tree outline", (plain.len() == 12) && (plain[0] == "name: borg") && (plain[1] == "n: 3") && (plain[2] == "tags:") && (plain[3] == "  - a") && (plain[4] == "  - b") && (plain[5] == "nested:") && (plain[6] == "  ok: true") && (plain[7] == "  none: null") && (plain[8] == "text:") && (plain[9] == "  l1") && (plain[10] == "  l2") && (plain[11] == "empty: \"\""));
+    check(st, "json tree styles", has_span(&rows[0], "name", tui_term::fg_attrs(tui_term::CYAN, tui_term::ATTR_BOLD)) && has_span(&rows[1], "3", tui_term::fg(tui_term::YELLOW)) && has_span(&rows[0], "borg", tui_term::fg(tui_term::WHITE)));
+    arr := tui_markdown::json_tree_lines("[{\"a\": 1, \"b\": 2}]", 40) ?? tui_markdown::StyledLine[];
+    check(st, "array of objects", (arr.len() == 2) && (arr[0].plain() == "- a: 1") && (arr[1].plain() == "  b: 2"));
+    check(st, "non-json is none", tui_markdown::json_tree_lines("not json {", 40).is_none() && tui_markdown::json_tree_lines("42", 40).is_none() && tui_markdown::json_tree_lines("{\"a\": 1,}", 40).is_none());
+    diag := tui_markdown::diagnostic_lines("{\"items\": [{\"severity\": 1, \"range\": {\"start\": {\"line\": 2, \"character\": 4}}, \"message\": \"bad\\nthing\"}, {\"severity\": 2, \"message\": \"meh\"}]}", 60);
+    check(st, "lsp diagnostics", (diag.len() == 2) && (diag[0].plain() == " × error 3:5  bad thing") && has_span(&diag[0], " × ", tui_term::fg_attrs(tui_term::LIGHT_RED, tui_term::ATTR_BOLD)) && (diag[1].plain() == " ▲ warning 0:0  meh"));
+    text_diag := tui_markdown::diagnostic_lines("src/a.rs:1: warning: unused", 60);
+    check(st, "plain compiler diagnostics", (text_diag.len() == 1) && text_diag[0].plain().starts_with(" ▲ "));
+}
+
+fn reasoning(st: &mut Stats) {
+    a := tui_markdown::reasoning_lines("- **first** thought\nsome **middle** text\ntrailing **unterminated", 40);
+    check(st, "reasoning strips bold markers", (a.len() == 3) && (a[0].plain() == "first thought") && (a[1].plain() == "some middle text") && (a[2].plain() == "trailing unterminated"));
+    b := tui_markdown::reasoning_lines("**Planning**\nI will check.\n\n\n**Checking layout** Then measure.\n", 40);
+    head := tui_term::fg_attrs(tui_term::GRAY, tui_term::ATTR_ITALIC | tui_term::ATTR_BOLD);
+    check(st, "bold lead-ins separate from paragraphs", (b.len() == 5) && (b[0].plain() == "Planning") && has_span(&b[0], "Planning", head) && (b[1].plain() == "I will check.") && (b[2].plain() == "") && (b[3].plain() == "Checking layout") && (b[4].plain() == "Then measure.") && has_span(&b[4], "Then measure.", tui_term::fg_attrs(tui_term::GRAY, tui_term::ATTR_ITALIC)));
+    t := tui_markdown::bold_reasoning_thoughts("**A**\n\n**B**");
+    check(st, "bold thoughts", (t.len() == 2) && (t[0] == "A") && (t[1] == "B") && (tui_markdown::bold_reasoning_thoughts("**A** text").len() == 0));
+    doc := "**Plan**\nfirst paragraph that is long enough to wrap around\n\nsecond **bold** bit\n- bullet\ntail";
+    whole := tui_markdown::reasoning_lines(doc, 20);
+    mut cache := tui_markdown::ReasoningCache::new();
+    mut same := true;
+    mut last := tui_markdown::StyledLine[];
+    for k in doc.len() + 1 {
+        last = cache.lines(doc[0..k], 20);
+        fresh := tui_markdown::reasoning_lines(doc[0..k], 20);
+        same = same && (last.len() == fresh.len());
+        if same {
+            for j in fresh.len() {
+                same = same && (last[j].plain() == fresh[j].plain());
+            }
+        }
+    }
+    check(st, "incremental reasoning equals a fresh render", same && (last.len() == whole.len()));
+}
+
+fn tool(name: &[u8], detail: &[u8], lang: &[u8], body: &[u8], started: u64, ended: u64) -> tui_render::RenderEntry {
+    mut v := tui_render::ToolCallView::new(name, detail, lang, body);
+    v.started_ms = started;
+    v.ended_ms = ended;
+    return tui_render::RenderEntry::tool(v);
+}
+
+fn big_file() -> u8[] {
+    mut s := u8[];
+    for k in 40 {
+        s.append("let x = ");
+        tui_term::push_dec(&mut s, k);
+        s.append(";\n");
+    }
+    return s;
+}
+
+fn accordion(st: &mut Stats) {
+    mut entries := tui_render::RenderEntry[];
+    entries.push(tui_render::RenderEntry::new(.User, "go"));
+    entries.push(tool("Read", "tui.grl", "rs", &big_file(), 1000, 2000));
+    entries.push(tool("Edited", "app.grl", "diff:rs", "@@ -1 +1 @@\n-let a = 1;\n+let a = 2;", 2000, 3000));
+    entries.push(tool("Ran", "just test", "command", "ok\n", 3000, 5400));
+    mut opts := tui_render::RenderOptions::new(100);
+    opts.now_ms = 10000;
+    r := tui_render::render_transcript(&entries, &opts);
+    check(st, "consecutive tools form one run", (r.runs.len() == 1) && (r.runs[0].start_entry == 1) && (r.runs[0].end_entry == 4));
+    run := &r.runs[0];
+    hp := r.lines[run.header_row].plain();
+    check(st, "collapsed run header", !run.expanded && (run.viewport_h == 0) && (run.content_end == run.content_start) && has(&hp, "▸ ✓ 3 actions · Read, Edited, Ran") && hp.ends_with("  4s") && r.meta[run.header_row].has_elapsed_tail && (r.lines[run.header_row].width() == 100));
+
+    entries[1].tool.expanded = true;
+    opts.viewport_h = 6;
+    opts.runs.push(tui_render::RunView { start: 1, expanded: true, scroll: 0, follow: false });
+    e1 := tui_render::render_transcript(&entries, &opts);
+    r1 := &e1.runs[0];
+    mut gutters := true;
+    for k in r1.content_start..r1.content_end {
+        gutters = gutters && e1.lines[k].plain().starts_with("  │ ");
+    }
+    check(st, "expanded run shows a 6-row viewport inside the containment gutter", r1.expanded && (r1.viewport_h == 6) && (r1.content_end - r1.content_start == 6) && gutters && (r1.total_rows > 40));
+    check(st, "nested rows keep code metadata", e1.meta[r1.content_start + 1].is_code_gutter && (e1.meta[r1.content_start + 1].entry_idx == 1) && (e1.meta[r1.content_start + 1].content_start == 4 + 2 + 7));
+    check(st, "more rows below are signalled", e1.lines[r1.content_end].plain() == "  │ ↓ more");
+    check(st, "visible tool headers are clickable rows", (r1.tools.len() == 1) && (r1.tools[0].entry_idx == 1) && (r1.tools[0].start == r1.content_start));
+
+    opts.runs[0].scroll = 10;
+    e2 := tui_render::render_transcript(&entries, &opts);
+    r2 := &e2.runs[0];
+    check(st, "nested scroll offset moves the viewport under a sticky tool header", (r2.offset == 10) && has(&e2.lines[r2.header_row].plain(), "↑ scroll") && has(&e2.lines[r2.content_start].plain(), "Read") && has(&e2.lines[r2.content_start + 1].plain(), "  11 │ let x = 10;"));
+    opts.runs[0].follow = true;
+    e3 := tui_render::render_transcript(&entries, &opts);
+    r3 := &e3.runs[0];
+    check(st, "following keeps the tail in view", (r3.offset == r3.total_rows - 6) && has(&e3.lines[r3.content_end - 1].plain(), "› Ran  just test"));
+    opts.viewport_h = 100;
+    e4 := tui_render::render_transcript(&entries, &opts);
+    opts.viewport_h = 1;
+    e5 := tui_render::render_transcript(&entries, &opts);
+    check(st, "viewport height clamps to 6..30", (e4.runs[0].viewport_h == 30) && (e5.runs[0].viewport_h == 6));
+
+    // An inline diff preview is capped; expanding the call shows all of it.
+    mut long := u8[];
+    long.append("@@ -1,30 +1,30 @@\n");
+    for k in 30 {
+        long.append("-old ");
+        tui_term::push_dec(&mut long, k);
+        long.append("\n+new ");
+        tui_term::push_dec(&mut long, k);
+        long.push(10);
+    }
+    mut solo := tui_render::RenderEntry[];
+    solo.push(tool("Edited", "x.rs", "diff:rs", &long, 0, 0));
+    solo[0].tool.status = tui_render::TOOL_SUCCEEDED;
+    s1 := tui_render::render_transcript(&solo, &tui_render::RenderOptions::new(90));
+    check(st, "inline diff preview is capped at 18 rows", (s1.lines.len() == 1 + 18 + 1) && has(&s1.lines[19].plain(), "… 42 more lines") && (s1.meta[1].diff_kind == 1));
+    solo[0].tool.expanded = true;
+    s2 := tui_render::render_transcript(&solo, &tui_render::RenderOptions::new(90));
+    check(st, "expanded call shows the whole diff", s2.lines.len() == 61);
+
+    // A running run is open, pulses and follows its tail.
+    mut live := tui_render::RenderEntry[];
+    live.push(tool("Read", "a", "rs", "x", 1000, 2000));
+    live.push(tool("Ran", "sleep", "command", "", 2000, 0));
+    live[1].tool.status = tui_render::TOOL_RUNNING;
+    mut lo := tui_render::RenderOptions::new(80);
+    lo.now_ms = 9000;
+    lo.pulse_phase_ms = 1000;
+    lr := tui_render::render_transcript(&live, &lo);
+    lh := lr.lines[lr.runs[0].header_row].plain();
+    check(st, "running run is open with a live timer", lr.runs[0].running && lr.runs[0].expanded && has(&lh, "◇ 2 actions") && lh.ends_with("8s"));
+    lo.animate = false;
+    still := tui_render::render_transcript(&live, &lo);
+    check(st, "pulse restyles text but not the gutter", (lr.lines[0].spans.len() > still.lines[0].spans.len()) && (lr.lines[0].spans[0].text == still.lines[0].spans[0].text) && (lr.lines[0].plain() == still.lines[0].plain()));
+}
+
+fn cards(st: &mut Stats) {
+    mut entries := tui_render::RenderEntry[];
+    mut u := tui_render::RenderEntry::new(.User, "hello there\nsecond line");
+    u.time.append("12:01");
+    u.attachments.push("shot.png".copy());
+    entries.push(u);
+    mut a := tui_render::RenderEntry::new(.Assistant, "See [the docs](https://x.y/docs) and [more](https://z) now.\n\n```rust\nfn main() {}\n```");
+    a.meta.append("opus high");
+    entries.push(a);
+    mut th := tui_render::RenderEntry::new(.Thinking, "**Reading files**\nlooking\n\n**Checking layout**\nmeasuring");
+    th.started_ms = 1000;
+    th.ended_ms = 5200;
+    entries.push(th);
+    mut plan := tui_render::RenderEntry::new(.Plan, "");
+    for k in 7 {
+        mut c := u8[];
+        c.append("step ");
+        tui_term::push_dec(&mut c, k);
+        mut status := tui_render::PLAN_PENDING;
+        if k < 3 {
+            status = tui_render::PLAN_COMPLETED;
+        } else if k == 3 {
+            status = tui_render::PLAN_IN_PROGRESS;
+        }
+        plan.steps.push(tui_render::PlanStepView { content: c, status: status });
+    }
+    entries.push(plan);
+    mut sub := tui_render::RenderEntry::new(.Subagent, "porting render");
+    sub.label.append("w_tui_render");
+    sub.status = tui_render::AGENT_WAITING;
+    entries.push(sub);
+    mut opts := tui_render::RenderOptions::new(60);
+    r := tui_render::render_transcript(&entries, &opts);
+    us := r.rows[0].start;
+    ue := r.rows[0].end;
+    mut card_bg := true;
+    for k in us..ue {
+        card_bg = card_bg && (r.lines[k].fill == tui_term::MESSAGE_BG);
+    }
+    check(st, "user card is a full-width MESSAGE_BG block", card_bg && (ue - us == 6));
+    check(st, "user rail and text colours", has_span(&r.lines[1], " │ ", tui_term::Style { fg: tui_term::USER_LABEL_BLUE, bg: tui_term::MESSAGE_BG, attrs: 0 }) && has_span(&r.lines[2], "hello there", tui_term::Style { fg: tui_term::USER_TEXT, bg: tui_term::MESSAGE_BG, attrs: 0 }) && has(&r.lines[1].plain(), "You  12:01"));
+    check(st, "attachment chip", has(&r.lines[4].plain(), "⎘ shot.png"));
+    opts.hovered_entry = 0;
+    h := tui_render::render_transcript(&entries, &opts);
+    mut hover_bg := true;
+    for k in us..ue {
+        hover_bg = hover_bg && (h.lines[k].fill == tui_term::MESSAGE_HOVER_BG);
+    }
+    check(st, "hovered user card uses MESSAGE_HOVER_BG", hover_bg);
+
+    check(st, "two links with hit boxes", r.links.len() == 2);
+    l0 := &r.links[0];
+    check(st, "link coordinates cover the text", (l0.url == "https://x.y/docs") && (cells(&r.lines[l0.row].plain(), l0.start, l0.end) == "the docs") && (l0.entry_idx == 1) && (tui_render::link_at(&r, l0.row, l0.start) == l0.id) && (tui_render::link_at(&r, l0.row, l0.end) != l0.id));
+    opts.hovered_entry = tui_render::NO_INDEX;
+    opts.hovered_link = r.links[1].id;
+    hl := tui_render::render_transcript(&entries, &opts);
+    l1 := &hl.links[1];
+    mut hovered_style := false;
+    mut other_plain := false;
+    for s in &hl.lines[l1.row].spans {
+        if (s.text == "more") && (s.style.fg == tui_term::LIGHT_CYAN) && ((s.style.attrs & tui_term::ATTR_UNDERLINE) != 0) {
+            hovered_style = true;
+        }
+        if (s.text == "the docs") && (s.style.fg == tui_term::LIGHT_BLUE) {
+            other_plain = true;
+        }
+    }
+    check(st, "hovered link is highlighted, others are not", hovered_style && other_plain);
+    mut code_row := false;
+    for m in &r.meta {
+        if m.is_code_gutter && (m.entry_idx == 1) && (m.content_start == 6) {
+            code_row = true;
+        }
+    }
+    check(st, "assistant code block rows carry gutter metadata", code_row);
+
+    mut think_row: u64 = 0;
+    for rr in &r.rows {
+        if rr.entry_idx == 2 {
+            think_row = rr.start;
+        }
+    }
+    check(st, "collapsed thinking summary", r.lines[think_row].plain() == "  ◇ Thought for 4s · Checking layout" && has_span(&r.lines[think_row], "Checking layout", tui_term::fg_attrs(tui_term::GRAY, tui_term::ATTR_BOLD)));
+    entries[2].expanded = true;
+    ex := tui_render::render_transcript(&entries, &tui_render::RenderOptions::new(60));
+    mut tr := &ex.rows[0];
+    for rr in &ex.rows {
+        if rr.entry_idx == 2 {
+            tr = rr;
+        }
+    }
+    check(st, "expanded thinking sits in a containment gutter", (tr.end - tr.start == 6) && (ex.lines[tr.start + 1].plain() == "  │ Reading files") && (ex.lines[tr.start + 3].plain() == "  │ "));
+
+    mut plan_rows := u8[][];
+    mut sub_head := u8[];
+    for rr in &r.rows {
+        if rr.entry_idx == 3 {
+            for k in rr.start..rr.end {
+                plan_rows.push(r.lines[k].plain());
+            }
+        }
+        if rr.entry_idx == 4 {
+            sub_head = r.lines[rr.start].plain();
+            check(st, "waiting subagent colour", r.lines[rr.start].spans[0].style.fg == tui_term::SUBAGENT_WAITING);
+        }
+    }
+    check(st, "collapsed plan card", (plan_rows.len() == 7) && (plan_rows[0] == "▌ Plan  3/7 completed") && (plan_rows[1] == "  ✓  step 2") && (plan_rows[2] == "  ●  step 3") && (plan_rows[3] == "  ○  step 4") && (plan_rows[6] == "    + 2 more"));
+    check(st, "subagent card", sub_head == "▌ w_tui_render  ◌ waiting");
+}
+
+fn main() -> u64 {
+    mut st := Stats { passed: 0, failed: 0 };
+    diffs(&mut st);
+    code(&mut st);
+    json(&mut st);
+    reasoning(&mut st);
+    accordion(&mut st);
+    cards(&mut st);
+    println(f"tui_render_test: {st.passed} passed, {st.failed} failed");
+    if st.failed != 0 {
+        return 1;
+    }
+    return 0;
+}

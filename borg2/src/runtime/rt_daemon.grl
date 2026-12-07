@@ -1348,6 +1348,24 @@ fn toml_text(root: &borg_config::Toml, section: &str, key: &str) -> string {
 
 fn load_file_config(cfg: &DaemonConfig) -> DaemonError!FileConfig {
     mut root := borg_config::Toml::Table(borg_config::TomlEntry[]);
+    // Inherit OG v1 editor.toml UI preferences as defaults underneath agent.toml.
+    mut ed_dirs := u8[][];
+    if cfg.config_dir.bytes().ends_with(b"/v2") && (cfg.config_dir.len() > 3) {
+        ed_dirs.push(own(&cfg.config_dir.bytes()[0..cfg.config_dir.len() - 3]));
+    }
+    ed_dirs.push(cfg.config_dir.bytes().copy());
+    for ed_dir in &ed_dirs {
+        ed_p := path_join(ed_dir, b"editor.toml");
+        if let Some(raw) = read_file(&ed_p) {
+            match borg_config::parse_toml(&raw.to_text_lossy()) {
+                d: borg_config::Toml => {
+                    overlay := borg_config::editor_toml_to_agent_overlay(&d);
+                    root = toml_merge(&root, &overlay);
+                },
+                e: borg_config::TomlError => { _ := e; }
+            }
+        }
+    }
     for dir in [cfg.config_dir.bytes().copy(), path_join(cfg.workspace.bytes(), b".borg")] {
         for name in [b"agent.toml", b"config.toml"] {
             p := path_join(&dir, name);
@@ -7382,6 +7400,19 @@ impl Daemon {
             access = access_of(s.access);
         }
         (efforts, optional, fast_offered, ultra_offered) := model_offers(provider.bytes(), model.bytes());
+        if (effort.len() == 0) && (efforts.len() > 0) {
+            mut def_eff := efforts[0].bytes().text();
+            for e in &efforts {
+                if e == "high" {
+                    def_eff = "high".to_string();
+                    break;
+                }
+                if e == "medium" {
+                    def_eff = "medium".to_string();
+                }
+            }
+            effort = def_eff;
+        }
         mut chain := string[];
         for r in &self.settings.models.fallback {
             chain.push(r.spec.bytes().text());
@@ -8224,6 +8255,9 @@ fn model_offers(provider: &[u8], model: &[u8]) -> (string[], bool, bool, bool) {
     }
     if (p == "openai") || (p == "codex") {
         return (string["low", "medium", "high", "xhigh"], true, true, true);
+    }
+    if (p == "gemini") || (p == "antigravity") {
+        return (string["low", "medium", "high", "xhigh"], true, false, false);
     }
     if p == "kimi" {
         return (string["low", "high", "max"], true, false, false);

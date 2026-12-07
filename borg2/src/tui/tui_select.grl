@@ -1,0 +1,1784 @@
+module tui_select;
+use fs;
+use process;
+use strings;
+use tui_markdown;
+use tui_term;
+
+// Drag-to-copy selection for the transcript and the composer, the clipboard (system command plus
+// OSC 52), paste classification into collapsed chips, and per-cwd/session composer drafts. Ported
+// from the 1.x `borg-tui` (lib.rs selection engine, clipboard.rs, attachments.rs,
+// composer_draft.rs).
+//
+// A transcript row carries chrome that must never reach the clipboard or the highlight: left rails,
+// box borders, code gutters (`  42 │ `, continuation `   ┊ `), unified/split diff gutters and
+// markers, `HH:MM` + lifecycle glyph prefixes, bullet/plan markers and trailing elapsed timers.
+// `selection_line_ranges` reduces a row to the visual column intervals that hold content; every
+// other operation (highlight, copy, logical offsets, word/line clicks) is built on those intervals.
+
+pub const MAX_COLUMN: u64 = 18446744073709551615;
+pub const SELECTION_AUTOSCROLL_LINES: u64 = 2;
+pub const OSC52_MAX_RAW_BYTES: u64 = 100000;
+pub const PASTE_COLLAPSE_CHARS: u64 = 1000;
+pub const PASTE_COLLAPSE_LINES: u64 = 4;
+const MAX_CLIPBOARD_IMAGE_BYTES: u64 = 52428800;
+// An environment string longer than this cannot reach the clipboard command (Linux MAX_ARG_STRLEN).
+const MAX_SYSTEM_COPY_BYTES: u64 = 131000;
+
+// ---- types ----
+
+// Half-open visual column interval `[start, end)` (or a byte range, for the composer).
+pub struct ColRange {
+    pub start: u64,
+    pub end: u64
+}
+
+pub struct TranscriptPoint {
+    pub row: u64,
+    pub column: u64
+}
+
+// Rows `[start, end)` of the flattened transcript that render entry `entry`, whose first row is
+// row `body_start` of that entry's own body. Entries whose body maps stably to text use logical
+// offsets, so a released selection follows its text across rewraps.
+pub struct SelectionRowRange {
+    pub entry: u64,
+    pub start: u64,
+    pub end: u64,
+    pub body_start: u64,
+    pub uses_logical_offsets: bool
+}
+
+impl SelectionRowRange {
+    pub fn transcript_entry(entry: u64, start: u64, end: u64) -> SelectionRowRange {
+        return SelectionRowRange { entry: entry, start: start, end: end, body_start: 0, uses_logical_offsets: true };
+    }
+    pub fn nested_entry(entry: u64, start: u64, end: u64, body_start: u64) -> SelectionRowRange {
+        return SelectionRowRange { entry: entry, start: start, end: end, body_start: body_start, uses_logical_offsets: false };
+    }
+    pub fn body_end(&self) -> u64 {
+        return self.body_start + (self.end - self.end.min(self.start));
+    }
+}
+
+// A selection endpoint anchored to an entry rather than an absolute row: `body_row`/`column` within
+// the entry body, and (when `uses_logical_offsets`) `offset`, the count of selectable cells before
+// the point, so the endpoint survives resize, rewrap and streaming growth.
+pub struct SelectionPoint {
+    pub entry: u64,
+    pub offset: u64,
+    pub body_row: u64,
+    pub column: u64,
+    pub uses_logical_offsets: bool
+}
+
+pub struct TextSelection {
+    pub anchor: SelectionPoint,
+    pub focus: SelectionPoint,
+    pub active_drag: bool,
+    pub click_count: u8
+}
+
+// The ordered endpoints of a resolved selection.
+pub struct ResolvedSelection {
+    pub start: TranscriptPoint,
+    pub end: TranscriptPoint
+}
+
+impl TextSelection {
+    pub fn begin(point: SelectionPoint, click_count: u8) -> TextSelection {
+        return TextSelection { anchor: point, focus: point, active_drag: true, click_count: click_count };
+    }
+    pub fn is_empty(&self) -> bool {
+        return self.anchor == self.focus;
+    }
+    pub fn extend_to(&mut self, point: SelectionPoint) {
+        self.focus = point;
+    }
+    // Ends the drag; answers whether a non-empty selection remains (an empty one is a click).
+    pub fn finish(&mut self) -> bool {
+        self.active_drag = false;
+        return !self.is_empty();
+    }
+    pub fn resolve(&self, ranges: &SelectionRowRange[], lines: &tui_markdown::StyledLine[]) -> ResolvedSelection? {
+        anchor := resolve_selection_point(self.anchor, ranges, lines) ?? return None;
+        focus := resolve_selection_point(self.focus, ranges, lines) ?? return None;
+        if anchor == focus {
+            return None;
+        }
+        if point_le(anchor, focus) {
+            return Some(ResolvedSelection { start: anchor, end: focus });
+        }
+        return Some(ResolvedSelection { start: focus, end: anchor });
+    }
+}
+
+pub fn point_le(a: TranscriptPoint, b: TranscriptPoint) -> bool {
+    return (a.row < b.row) || ((a.row == b.row) && (a.column <= b.column));
+}
+
+// ---- text helpers ----
+
+// One grapheme-ish cluster: a code point plus the zero-width marks that follow it.
+struct Cluster {
+    start: u64,
+    end: u64,
+    width: u64
+}
+
+fn clusters(s: &[u8]) -> Cluster[] {
+    mut out := Cluster[];
+    mut i: u64 = 0;
+    while i < s.len() {
+        d := tui_term::decode_utf8(s, i);
+        n := d.len.max(1);
+        w := tui_term::char_width(d.cp);
+        k := out.len();
+        if (w == 0) && (k > 0) && (d.cp >= 32) {
+            out[k - 1].end = i + n;
+        } else {
+            out.push(Cluster { start: i, end: i + n, width: w });
+        }
+        i += n;
+    }
+    return out;
+}
+
+fn is_ws(b: u8) -> bool {
+    return (b == 32) || (b == 9) || (b == 10) || (b == 13) || (b == 11) || (b == 12);
+}
+
+fn lead_ws(s: &[u8]) -> u64 {
+    mut i: u64 = 0;
+    while (i < s.len()) && is_ws(s[i]) {
+        i += 1;
+    }
+    return i;
+}
+
+// Byte index just past the last non-whitespace byte.
+fn trail_end(s: &[u8]) -> u64 {
+    mut e := s.len();
+    while (e > 0) && is_ws(s[e - 1]) {
+        e -= 1;
+    }
+    return e;
+}
+
+fn is_blank(s: &[u8]) -> bool {
+    return lead_ws(s) == s.len();
+}
+
+fn width(s: &[u8]) -> u64 {
+    return tui_term::text_width(s);
+}
+
+fn is_digit(b: u8) -> bool {
+    return (b >= 48) && (b <= 57);
+}
+
+fn rfind(s: &[u8], needle: &[u8]) -> u64? {
+    if needle.len() > s.len() {
+        return None;
+    }
+    mut i := s.len() - needle.len() + 1;
+    while i > 0 {
+        i -= 1;
+        if s[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+    }
+    return None;
+}
+
+fn has(s: &[u8], needle: &[u8]) -> bool {
+    return s.find(needle).is_some();
+}
+
+fn join(parts: &u8[][], sep: &[u8]) -> u8[] {
+    mut out := u8[];
+    for i in parts.len() {
+        if i > 0 {
+            out.append(sep);
+        }
+        out.append(&parts[i]);
+    }
+    return out;
+}
+
+fn is_dark_gray(c: tui_term::Color) -> bool {
+    return c == tui_term::DARK_GRAY;
+}
+
+// Byte offset after the first `cells` display cells of `value` (string_after_cells).
+fn byte_after_cells(value: &[u8], cells: u64) -> u64 {
+    if cells == 0 {
+        return 0;
+    }
+    mut consumed: u64 = 0;
+    for c in &clusters(value) {
+        consumed += c.width;
+        if consumed >= cells {
+            return c.end;
+        }
+    }
+    return value.len();
+}
+
+// The text of the clusters of `line` overlapping columns `[start, end)`.
+fn cells_text(line: &tui_markdown::StyledLine, start: u64, end: u64) -> u8[] {
+    mut out := u8[];
+    mut column: u64 = 0;
+    for s in &line.spans {
+        for c in &clusters(&s.text) {
+            if (column < end) && (column + c.width > start) {
+                out.append(s.text[c.start..c.end]);
+            }
+            column += c.width;
+        }
+    }
+    return out;
+}
+
+// Columns `[start, end)` with trailing whitespace dropped (trimmed_cell_end).
+fn trimmed_cell_end(value: &[u8], start: u64, end: u64) -> u64 {
+    mut column: u64 = 0;
+    mut trimmed := start;
+    for c in &clusters(value) {
+        next := column + c.width;
+        if column >= end {
+            break;
+        }
+        if (next > start) && !is_blank(value[c.start..c.end]) {
+            trimmed = next.min(end);
+        }
+        column = next;
+    }
+    return trimmed;
+}
+
+// ---- gutters ----
+
+// A code gutter: blanks, digits, `│`, `┊`, `·` in DarkGray ending in `│ ` or `┊ `. `margin` is the
+// width of a message margin span before it; a numbered diff gutter followed by a separate `┊ `
+// continuation span is read as one gutter.
+struct Gutter {
+    margin: u64,
+    text: u8[],
+    width: u64
+}
+
+fn gutter_chars(s: &[u8]) -> bool {
+    if s.len() == 0 {
+        return false;
+    }
+    mut i: u64 = 0;
+    while i < s.len() {
+        d := tui_term::decode_utf8(s, i);
+        n := d.len.max(1);
+        ok := (d.cp == 32) || ((d.cp >= 48) && (d.cp <= 57)) || (d.cp == 9474) || (d.cp == 9482) || (d.cp == 183);
+        if !ok {
+            return false;
+        }
+        i += n;
+    }
+    return true;
+}
+
+fn gutter_span(s: &tui_markdown::StyledSpan) -> bool {
+    return is_dark_gray(s.style.fg) && gutter_chars(&s.text);
+}
+
+fn is_margin(s: &[u8]) -> bool {
+    return (s == "  ") || (s == "  │ ") || (s == "    │ ");
+}
+
+fn code_gutter(line: &tui_markdown::StyledLine) -> Gutter? {
+    n := line.spans.len();
+    if n == 0 {
+        return None;
+    }
+    mut idx: u64 = 0;
+    mut margin: u64 = 0;
+    if is_margin(&line.spans[0].text) {
+        if n < 2 {
+            return None;
+        }
+        idx = 1;
+        margin = width(&line.spans[0].text);
+    }
+    if !gutter_span(&line.spans[idx]) {
+        return None;
+    }
+    mut text := line.spans[idx].text.copy();
+    if text.ends_with("│ ") && (idx + 1 < n) && (line.spans[idx + 1].text == "┊ ") && is_dark_gray(line.spans[idx + 1].style.fg) {
+        text.append("┊ ");
+    }
+    if !(text.ends_with("│ ") || text.ends_with("┊ ")) {
+        return None;
+    }
+    w := width(&text);
+    return Some(Gutter { margin: margin, text: text, width: w });
+}
+
+fn all_spaces(s: &[u8]) -> bool {
+    for b in s {
+        if b != 32 {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A row continuing the previous row's source line: a blank gutter then `┊ ` (code, or a numbered
+// diff's blank columns + `│ ┊ `), or a blank gutter then `│ `. A wrap is a display artefact, so
+// copying rejoins it onto the row above.
+pub fn is_wrapped_code_continuation(line: &tui_markdown::StyledLine) -> bool {
+    g := code_gutter(line) ?? return false;
+    t := g.text[..];
+    if t.ends_with("┊ ") {
+        mut indent := t[0..t.len() - "┊ ".len()];
+        if indent.ends_with("│ ") {
+            indent = indent[0..indent.len() - "│ ".len()];
+        }
+        return all_spaces(indent) && ((indent.len() > 0) || (t == "┊ "));
+    }
+    indent := t[0..t.len() - "│ ".len()];
+    return (indent.len() > 0) && all_spaces(indent);
+}
+
+// The first row of a code line, carrying its source line number.
+fn is_numbered_code_row(line: &tui_markdown::StyledLine) -> bool {
+    g := code_gutter(line) ?? return false;
+    bar := g.text.find("│") ?? return false;
+    for i in bar {
+        if is_digit(g.text[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn is_code_gutter_row(line: &tui_markdown::StyledLine) -> bool {
+    return is_numbered_code_row(line) || is_wrapped_code_continuation(line);
+}
+
+// The column after the last span that carries content: hover padding (no foreground, spaces only)
+// never reaches the clipboard, a code line's own trailing whitespace does.
+fn selection_content_columns(line: &tui_markdown::StyledLine) -> u64 {
+    mut content_end: u64 = 0;
+    mut column: u64 = 0;
+    for s in &line.spans {
+        column += width(&s.text);
+        padding := (s.style.fg.kind == tui_term::COLOR_RESET) && all_spaces(&s.text);
+        if !padding {
+            content_end = column;
+        }
+    }
+    return content_end;
+}
+
+// Accordion headers are visual chrome.
+fn is_open_action_group_header(line: &tui_markdown::StyledLine) -> bool {
+    if line.spans.len() == 0 {
+        return false;
+    }
+    s := &line.spans[0];
+    t := s.text[..];
+    return is_dark_gray(s.style.fg) && ((t == "▾ ") || (t == "▸ ") || (t == "  ▾ ") || (t == "  ▸ "));
+}
+
+// A row drawn only from box-drawing characters and spaces (`┌───┐`, `├──┤`, `─────`).
+fn is_box_rule(s: &[u8]) -> bool {
+    mut i: u64 = 0;
+    mut any := false;
+    while i < s.len() {
+        d := tui_term::decode_utf8(s, i);
+        n := d.len.max(1);
+        if (d.cp >= 9472) && (d.cp <= 9599) {
+            any = true;
+        } else if d.cp != 32 {
+            return false;
+        }
+        i += n;
+    }
+    return any;
+}
+
+fn starts_box_corner(s: &[u8]) -> bool {
+    return s.starts_with("┌") || s.starts_with("└") || s.starts_with("├") || s.starts_with("╭") || s.starts_with("╰") || s.starts_with("┏") || s.starts_with("┗");
+}
+
+// The selectable visual column intervals of one rendered row.
+pub fn selection_line_ranges(line: &tui_markdown::StyledLine) -> ColRange[] {
+    mut out := ColRange[];
+    line_width := line.width();
+    mut all_blank := true;
+    for s in &line.spans {
+        if !is_blank(&s.text) {
+            all_blank = false;
+        }
+    }
+    if (line_width == 0) || all_blank || is_open_action_group_header(line) {
+        return out;
+    }
+    rendered := line.plain();
+    trimmed := rendered[lead_ws(&rendered)..trail_end(&rendered)];
+    mut content_trimmed := trimmed;
+    if content_trimmed.starts_with("│ ") {
+        content_trimmed = content_trimmed["│ ".len()..content_trimmed.len()];
+    }
+    if (trimmed.len() == 0) || (trimmed == "│") || starts_box_corner(content_trimmed) || is_box_rule(trimmed)
+        || content_trimmed.starts_with("---") || content_trimmed.starts_with("+++") || content_trimmed.starts_with("@@") {
+        return out;
+    }
+    if has(&rendered, "▌") {
+        return out;
+    }
+    if let Some(ranges) = diff_selection_ranges(line) {
+        return ranges;
+    }
+    if is_code_gutter_row(line) {
+        g := code_gutter(line) ?? return out;
+        gutter_end := g.margin + g.width;
+        content_end := selection_content_columns(line);
+        if gutter_end < content_end {
+            out.push(ColRange { start: gutter_end, end: content_end });
+        }
+        return out;
+    }
+    first := line.spans[0].text[..];
+    mut prefix: u64 = 0;
+    if first == "  " {
+        prefix = 2;
+        if line.spans.len() > 1 {
+            s := &line.spans[1];
+            g := s.text[..];
+            if ((s.style.fg == tui_term::BORG_ORANGE_HOVER) || (s.style.fg == tui_term::GRAY)) && g.ends_with(" ") && rail_run(g) {
+                prefix += width(g);
+            }
+        }
+    } else if first.starts_with("    │ ") || first.starts_with("  │ ") || (first == "+ ") || (first == "− ") {
+        prefix = width(first);
+    } else if first.starts_with("│ ") || first.starts_with("  ") {
+        prefix = 2;
+    }
+    suffix := rendered[byte_after_cells(&rendered, prefix)..rendered.len()];
+    start := prefix + selection_content_start(suffix);
+    end := prefix + selection_content_end(suffix);
+    if start < end {
+        out.push(ColRange { start: start, end: end });
+    }
+    return out;
+}
+
+// `│ │ ` style nested rails: only `│` separated by single spaces.
+fn rail_run(g: &[u8]) -> bool {
+    t := g[0..trail_end(g)];
+    if t.len() == 0 {
+        return false;
+    }
+    mut i: u64 = 0;
+    while i < t.len() {
+        if t[i..t.len()].starts_with("│") {
+            i += "│".len();
+        } else {
+            return false;
+        }
+        if i < t.len() {
+            if t[i] != 32 {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    return true;
+}
+
+// The content start of a Grail-rendered unified diff row: `old new │ ` gutter, a one-cell marker
+// (`+` on DIFF_ADDED_BG, `−`/`-` on DIFF_REMOVED_BG, or a DarkGray context blank after a two-number
+// gutter) and its separating space.
+fn unified_diff_content_start(line: &tui_markdown::StyledLine) -> u64? {
+    n := line.spans.len();
+    mut idx: u64 = 0;
+    mut column: u64 = 0;
+    mut numbers: u64 = 0;
+    if (n > 0) && gutter_span(&line.spans[0]) && line.spans[0].text.ends_with("│ ") {
+        t := line.spans[0].text[..];
+        mut i: u64 = 0;
+        mut in_number := false;
+        while i < t.len() {
+            if is_digit(t[i]) {
+                if !in_number {
+                    numbers += 1;
+                }
+                in_number = true;
+            } else {
+                in_number = false;
+            }
+            i += 1;
+        }
+        if numbers == 0 {
+            return None;
+        }
+        idx = 1;
+        column = width(t);
+    }
+    if idx + 1 >= n {
+        return None;
+    }
+    m := &line.spans[idx];
+    sp := &line.spans[idx + 1];
+    if (sp.text != " ") || !is_dark_gray(sp.style.fg) {
+        return None;
+    }
+    added := (m.text == "+") && (m.style.bg == tui_term::DIFF_ADDED_BG);
+    removed := ((m.text == "−") || (m.text == "-")) && (m.style.bg == tui_term::DIFF_REMOVED_BG);
+    context := (m.text == " ") && is_dark_gray(m.style.fg) && (numbers >= 2);
+    if !(added || removed || context) {
+        return None;
+    }
+    return Some(column + width(&m.text) + 1);
+}
+
+// The content intervals of a diff row with line numbers and `+`/`−` markers removed: one interval
+// for a unified row, the left and right panes (each without its gutter, and without the centre
+// ` │ ` divider) for a split row. None when the row is not a diff row.
+pub fn diff_selection_ranges(line: &tui_markdown::StyledLine) -> ColRange[]? {
+    rendered := line.plain();
+    line_width := line.width();
+    if let Some(start) = unified_diff_content_start(line) {
+        mut out := ColRange[];
+        end := trimmed_cell_end(&rendered, start, line_width);
+        if start < end {
+            out.push(ColRange { start: start, end: end });
+        }
+        return Some(out);
+    }
+    if is_wrapped_code_continuation(line) {
+        return None;
+    }
+    if let Some(g) = code_gutter(line) {
+        if g.text.ends_with("│ ") {
+            return None;
+        }
+    }
+    markers := ["│ + ", "│ − ", "│ - ", "│   ", "+ ", "− "];
+    mut span_start: u64 = 0;
+    mut starts := u64[];
+    mut separator := MAX_COLUMN;
+    for s in &line.spans {
+        content := s.text[..];
+        if content == " │ " {
+            separator = span_start;
+        }
+        if content.starts_with("    │ ") {
+            span_start += width(content);
+            continue;
+        }
+        for mi in markers.len() {
+            marker := markers[mi];
+            if let Some(at) = content.find(marker) {
+                if marker.starts_with("│") || (content == marker) {
+                    starts.push(span_start + width(content[0..at + marker.len()]));
+                    break;
+                }
+            }
+        }
+        span_start += width(content);
+    }
+    if starts.len() == 0 {
+        return None;
+    }
+    mut out := ColRange[];
+    for i in starts.len() {
+        start := starts[i];
+        mut pane_end := line_width;
+        if start < separator {
+            pane_end = separator.min(line_width);
+        }
+        end := trimmed_cell_end(&rendered, start, pane_end);
+        if start < end {
+            out.push(ColRange { start: start, end: end });
+        }
+    }
+    return Some(out);
+}
+
+// `HH:MM` / `HH:MM:SS`.
+fn display_clock_token(t: &[u8]) -> bool {
+    mut parts: u64 = 1;
+    mut run: u64 = 0;
+    for b in t {
+        if b == 58 {
+            if run == 0 {
+                return false;
+            }
+            parts += 1;
+            run = 0;
+        } else if is_digit(b) {
+            run += 1;
+        } else {
+            return false;
+        }
+    }
+    return (run > 0) && ((parts == 2) || (parts == 3));
+}
+
+// Whether the last whitespace-separated token of `value` is a clock.
+fn display_time_prefix(value: &[u8]) -> bool {
+    e := trail_end(value);
+    mut s := e;
+    while (s > 0) && !is_ws(value[s - 1]) {
+        s -= 1;
+    }
+    return (s < e) && display_clock_token(value[s..e]);
+}
+
+fn is_lifecycle_glyph(cp: u32) -> bool {
+    glyphs := "✓↙◇⠋⠙⠹⠸⠼⠴⠦⠧!■↗?";
+    mut i: u64 = 0;
+    while i < glyphs.len() {
+        d := tui_term::decode_utf8(glyphs, i);
+        if d.cp == cp {
+            return true;
+        }
+        i += d.len.max(1);
+    }
+    return false;
+}
+
+fn is_rail_at(s: &[u8], at: u64) -> u64 {
+    for rail in ["│", "┃", "▏", "║"] {
+        if s[at..s.len()].starts_with(rail) {
+            return rail.len();
+        }
+    }
+    return 0;
+}
+
+// The gutter end (in cells) of a code row's text: right-aligned digits then `│ ` (or `┊ `), or a
+// blank gutter then `│ `/`┊ ` on a continuation row.
+pub fn selection_code_gutter_end(text: &[u8]) -> u64? {
+    ws := lead_ws(text);
+    mut i := ws;
+    while (i < text.len()) && is_digit(text[i]) {
+        i += 1;
+    }
+    if i == ws {
+        rest := text[ws..text.len()];
+        if rest.starts_with("┊ ") || ((ws > 0) && rest.starts_with("│ ")) {
+            return Some(width(text[0..ws + 4]));
+        }
+        return None;
+    }
+    i += lead_ws(text[i..text.len()]);
+    rest := text[i..text.len()];
+    if rest.starts_with("│ ") || rest.starts_with("┊ ") {
+        return Some(width(text[0..i + 4]));
+    }
+    return None;
+}
+
+// Cells of leading chrome in `text`: spaces, left rails, a code gutter, an `HH:MM` + lifecycle
+// glyph prefix, or a bullet/plan marker.
+pub fn selection_content_start(text: &[u8]) -> u64 {
+    mut lead := lead_ws(text);
+    loop {
+        r := is_rail_at(text, lead);
+        if r == 0 {
+            break;
+        }
+        after := lead + r;
+        if (after < text.len()) && !is_ws(text[after]) {
+            break;
+        }
+        lead = after + lead_ws(text[after..text.len()]);
+    }
+    lead_cells := width(text[0..lead]);
+    leading := text[lead..text.len()];
+    if let Some(g) = selection_code_gutter_end(leading) {
+        return lead_cells + g;
+    }
+    mut i: u64 = 0;
+    while i < leading.len() {
+        d := tui_term::decode_utf8(leading, i);
+        n := d.len.max(1);
+        if is_lifecycle_glyph(d.cp) {
+            if display_time_prefix(leading[0..i]) {
+                after := i + n;
+                return lead_cells + width(leading[0..after]) + width(leading[after..after + lead_ws(leading[after..leading.len()])]);
+            }
+            break;
+        }
+        i += n;
+    }
+    for marker in ["• ", "✓  ", "●  ", "○  ", "▣ "] {
+        if leading.starts_with(marker) {
+            rest := leading[marker.len()..leading.len()];
+            return lead_cells + width(marker) + lead_ws(rest);
+        }
+    }
+    return lead_cells;
+}
+
+// An elapsed-time token: `1.2s`, `42s`, `3m`, `1h`, `2d`.
+pub fn selection_elapsed_token(tok: &[u8]) -> bool {
+    if tok.len() < 2 {
+        return false;
+    }
+    unit := tok[tok.len() - 1];
+    if (unit != 115) && (unit != 109) && (unit != 104) && (unit != 100) {
+        return false;
+    }
+    mut digits := false;
+    for i in tok.len() - 1 {
+        b := tok[i];
+        if is_digit(b) {
+            digits = true;
+        } else if b != 46 {
+            return false;
+        }
+    }
+    return digits;
+}
+
+fn right_border_end(t: &[u8]) -> u64 {
+    for rail in ["│", "┃", "║"] {
+        if t.ends_with(rail) {
+            before := t.len() - rail.len();
+            if (before > 0) && is_ws(t[before - 1]) {
+                return trail_end(t[0..before]);
+            }
+        }
+    }
+    return t.len();
+}
+
+// Cells of `text` up to its content end: trailing hover padding, a right box border and a trailing
+// `  1.2s` / `  3m 12s` elapsed timer are dropped.
+pub fn selection_content_end(text: &[u8]) -> u64 {
+    mut e := trail_end(text);
+    e = right_border_end(text[0..e]);
+    t := text[0..e];
+    if let Some(at) = rfind(t, "  ") {
+        elapsed := t[at + 2..t.len()];
+        mut tokens: u64 = 0;
+        mut ok := true;
+        for tok in elapsed.split_whitespace() {
+            tokens += 1;
+            if !selection_elapsed_token(tok) {
+                ok = false;
+            }
+        }
+        if ok && (tokens > 0) {
+            return width(t[0..trail_end(t[0..at])]);
+        }
+    }
+    return width(t);
+}
+
+// ---- copy ----
+
+// The text between two transcript points, chrome excluded. Wrapped code/command rows rejoin their
+// source line (keeping the wrap-point space), blank code lines survive, and identical split-diff
+// panes are copied once.
+pub fn selected_transcript_text(lines: &tui_markdown::StyledLine[], start: TranscriptPoint, end: TranscriptPoint) -> u8[]? {
+    if (start == end) || (start.row >= lines.len()) {
+        return None;
+    }
+    last_row := end.row.min(lines.len() - 1);
+    mut selected := u8[][];
+    mut row := start.row;
+    while row <= last_row {
+        line := &lines[row];
+        line_width := line.width();
+        mut from: u64 = 0;
+        if row == start.row {
+            from = start.column.min(line_width);
+        }
+        mut to := line_width;
+        if row == end.row {
+            to = end.column.min(line_width);
+        }
+        selectable := selection_line_ranges(line);
+        continues := (row < last_row) && is_wrapped_code_continuation(&lines[row + 1]);
+        code_row := is_code_gutter_row(line);
+        diff_row := diff_selection_ranges(line).is_some();
+        mut chunks := u8[][];
+        for r in &selectable {
+            chunk_start := from.max(r.start);
+            mut chunk_end := to.min(r.end);
+            if continues && diff_row {
+                chunk_end = to;
+            }
+            if chunk_start >= chunk_end {
+                continue;
+            }
+            mut chunk := cells_text(line, chunk_start, chunk_end);
+            if !(continues || code_row) {
+                te := trail_end(&chunk);
+                chunk.truncate(te);
+            }
+            if continues || code_row || !is_blank(&chunk) {
+                chunks.push(chunk);
+            }
+        }
+        if (chunks.len() == 0) && code_row {
+            selected.push(u8[]);
+            row += 1;
+            continue;
+        }
+        if chunks.len() > 0 {
+            if (chunks.len() == 2) && (chunks[0] == chunks[1]) {
+                chunks.truncate(1);
+            }
+            joined := join(&chunks, "\n");
+            k := selected.len();
+            if (k > 0) && is_wrapped_code_continuation(line) {
+                selected[k - 1].append(&joined);
+            } else {
+                selected.push(joined);
+            }
+        }
+        row += 1;
+    }
+    all := join(&selected, "\n");
+    text := all[lead_ws(&all)..trail_end(&all)].copy();
+    if text.len() == 0 {
+        return None;
+    }
+    return Some(text);
+}
+
+// The selected columns of row `row` (between `start` and `end`, intersected with the row's
+// selectable intervals): exactly what to highlight.
+pub fn selection_columns_for_row(lines: &tui_markdown::StyledLine[], row: u64, start: TranscriptPoint, end: TranscriptPoint) -> ColRange[] {
+    mut out := ColRange[];
+    if (row < start.row) || (row > end.row) || (row >= lines.len()) {
+        return out;
+    }
+    mut from: u64 = 0;
+    mut to := MAX_COLUMN;
+    if row == start.row {
+        from = start.column;
+    }
+    if row == end.row {
+        to = end.column;
+    }
+    for r in &selection_line_ranges(&lines[row]) {
+        s := from.max(r.start);
+        e := to.min(r.end);
+        if s < e {
+            out.push(ColRange { start: s, end: e });
+        }
+    }
+    return out;
+}
+
+fn paint_cell(grid: &mut tui_term::CellGrid, x: u64, y: u64) {
+    if (x >= grid.cols().u64()) || (y >= grid.rows().u64()) {
+        return;
+    }
+    c := grid.get(x.u16(), y.u16());
+    grid.set(x.u16(), y.u16(), tui_term::Cell { codepoint: c.codepoint, fg: tui_term::WHITE, bg: tui_term::SELECTION_BG, attrs: c.attrs, width: c.width });
+}
+
+// Paints columns `[start, end)` (clipped to `clip_w`) of grid row `y` from `x0`, widening to cover
+// both halves of a wide character cut by either edge.
+fn paint_columns(grid: &mut tui_term::CellGrid, x0: u64, y: u64, clip_w: u64, start: u64, end: u64) {
+    e := end.min(clip_w);
+    if (start >= e) || (y >= grid.rows().u64()) {
+        return;
+    }
+    cols := grid.cols().u64();
+    for c in start..e {
+        paint_cell(grid, x0 + c, y);
+    }
+    if (start > 0) && (x0 + start < cols) && (grid.get((x0 + start).u16(), y.u16()).width == 0) {
+        paint_cell(grid, x0 + start - 1, y);
+    }
+    if (x0 + e - 1 < cols) && (grid.get((x0 + e - 1).u16(), y.u16()).width == 2) && (e < clip_w) {
+        paint_cell(grid, x0 + e, y);
+    }
+}
+
+// Highlights the selection inside a transcript viewport drawn from `lines[first_visible..]`:
+// SELECTION_BG + WHITE over selectable columns only, never over gutters, borders or timers.
+pub fn apply_selection_to_grid(grid: &mut tui_term::CellGrid, viewport_x: u16, viewport_y: u16, viewport_w: u16, viewport_h: u16, lines: &tui_markdown::StyledLine[], first_visible: u64, start: TranscriptPoint, end: TranscriptPoint) {
+    for vr in viewport_h.u64() {
+        row := first_visible + vr;
+        if row >= lines.len() {
+            break;
+        }
+        cols := selection_columns_for_row(lines, row, start, end);
+        for r in &cols {
+            paint_columns(grid, viewport_x.u64(), viewport_y.u64() + vr, viewport_w.u64(), r.start, r.end);
+        }
+    }
+}
+
+// ---- logical offsets ----
+
+pub fn selection_line_selectable_width(line: &tui_markdown::StyledLine) -> u64 {
+    mut w: u64 = 0;
+    for r in &selection_line_ranges(line) {
+        w += r.end - r.end.min(r.start);
+    }
+    return w;
+}
+
+// Selectable cells before `column` on this row.
+pub fn selection_offset_for_column(line: &tui_markdown::StyledLine, column: u64) -> u64 {
+    mut offset: u64 = 0;
+    for r in &selection_line_ranges(line) {
+        if column <= r.start {
+            return offset;
+        }
+        if column < r.end {
+            return offset + (column - r.start);
+        }
+        offset += r.end - r.start;
+    }
+    return offset;
+}
+
+// The column of the `offset`-th selectable cell of this row (its end when past the last).
+pub fn selection_column_for_offset(line: &tui_markdown::StyledLine, offset: u64) -> u64 {
+    ranges := selection_line_ranges(line);
+    mut rest := offset;
+    for r in &ranges {
+        w := r.end - r.end.min(r.start);
+        if rest < w {
+            return r.start + rest;
+        }
+        rest -= w;
+    }
+    if ranges.len() == 0 {
+        return 0;
+    }
+    return ranges[ranges.len() - 1].end;
+}
+
+// One offset unit between consecutive rows of an entry, except where a row continues a wrapped
+// code line. A word wrap drops the space it breaks at, so counting the row break as that space
+// keeps an offset on the same character at every width.
+fn row_separator(lines: &tui_markdown::StyledLine[], row: u64, range_start: u64) -> u64 {
+    if (row == range_start) || (row >= lines.len()) || is_wrapped_code_continuation(&lines[row]) {
+        return 0;
+    }
+    return 1;
+}
+
+fn logical_offset_for(lines: &tui_markdown::StyledLine[], range: SelectionRowRange, row: u64, column: u64) -> u64 {
+    mut offset: u64 = 0;
+    mut r := range.start;
+    while (r < row) && (r < lines.len()) {
+        offset += selection_line_selectable_width(&lines[r]);
+        r += 1;
+        offset += row_separator(lines, r, range.start);
+    }
+    if row < lines.len() {
+        offset += selection_offset_for_column(&lines[row], column);
+    }
+    return offset;
+}
+
+pub fn selection_range_for_point(point: SelectionPoint, ranges: &SelectionRowRange[]) -> SelectionRowRange? {
+    for i in ranges.len() {
+        r := ranges[i];
+        if (r.entry == point.entry) && (point.body_row >= r.body_start) && (point.body_row < r.body_end()) {
+            return Some(r);
+        }
+    }
+    mut best: SelectionRowRange? = None;
+    mut best_distance := MAX_COLUMN;
+    for i in ranges.len() {
+        r := ranges[i];
+        if r.entry != point.entry {
+            continue;
+        }
+        mut distance: u64 = 0;
+        if point.body_row < r.body_start {
+            distance = r.body_start - point.body_row;
+        } else {
+            distance = point.body_row - point.body_row.min(r.body_end());
+        }
+        if distance < best_distance {
+            best_distance = distance;
+            best = Some(r);
+        }
+    }
+    return best;
+}
+
+fn resolve_logical(point: SelectionPoint, ranges: &SelectionRowRange[], lines: &tui_markdown::StyledLine[]) -> TranscriptPoint? {
+    mut found: SelectionRowRange? = None;
+    for i in ranges.len() {
+        if (ranges[i].entry == point.entry) && ranges[i].uses_logical_offsets {
+            found = Some(ranges[i]);
+            break;
+        }
+    }
+    range := found ?? return None;
+    if (range.start >= range.end) || (range.end > lines.len()) {
+        return None;
+    }
+    mut remaining := point.offset;
+    for row in range.start..range.end {
+        sep := row_separator(lines, row, range.start);
+        if remaining < sep {
+            return Some(TranscriptPoint { row: row, column: selection_column_for_offset(&lines[row], 0) });
+        }
+        remaining -= sep;
+        w := selection_line_selectable_width(&lines[row]);
+        if remaining < w {
+            return Some(TranscriptPoint { row: row, column: selection_column_for_offset(&lines[row], remaining) });
+        }
+        remaining -= w;
+    }
+    last := range.end - 1;
+    return Some(TranscriptPoint { row: last, column: selection_column_for_offset(&lines[last], selection_line_selectable_width(&lines[last])) });
+}
+
+// The transcript point of a selection endpoint in the current layout: by logical offset when the
+// entry supports it, else by entry row (clamped into the entry; a vanished entry snaps to the start
+// of the next entry or the end of the previous one).
+pub fn resolve_selection_point(point: SelectionPoint, ranges: &SelectionRowRange[], lines: &tui_markdown::StyledLine[]) -> TranscriptPoint? {
+    if point.uses_logical_offsets {
+        if let Some(p) = resolve_logical(point, ranges, lines) {
+            return Some(p);
+        }
+    }
+    match selection_range_for_point(point, ranges) {
+        Some(range) => {
+            last := (range.end - range.end.min(1)).max(range.start);
+            mut row := range.start;
+            if point.body_row > range.body_start {
+                row = (range.start + (point.body_row - range.body_start)).min(last);
+            }
+            return Some(TranscriptPoint { row: row, column: point.column });
+        },
+        None => {}
+    }
+    for i in ranges.len() {
+        if ranges[i].entry > point.entry {
+            return Some(TranscriptPoint { row: ranges[i].start, column: 0 });
+        }
+    }
+    mut k := ranges.len();
+    while k > 0 {
+        k -= 1;
+        r := ranges[k];
+        if r.entry < point.entry {
+            return Some(TranscriptPoint { row: (r.end - r.end.min(1)).max(r.start), column: MAX_COLUMN });
+        }
+    }
+    return None;
+}
+
+// The selection endpoint for transcript row `row`, column `column`.
+pub fn selection_point_for_row(ranges: &SelectionRowRange[], lines: &tui_markdown::StyledLine[], row: u64, column: u64) -> SelectionPoint {
+    for i in ranges.len() {
+        r := ranges[i];
+        if (row >= r.start) && (row < r.end) {
+            mut p := SelectionPoint { entry: r.entry, offset: 0, body_row: r.body_start + (row - r.start), column: column, uses_logical_offsets: false };
+            if r.uses_logical_offsets {
+                p.offset = logical_offset_for(lines, r, row, column);
+                p.uses_logical_offsets = true;
+            }
+            return p;
+        }
+    }
+    for i in ranges.len() {
+        r := ranges[i];
+        if r.start > row {
+            return SelectionPoint { entry: r.entry, offset: 0, body_row: r.body_start, column: column, uses_logical_offsets: false };
+        }
+    }
+    if ranges.len() > 0 {
+        r := ranges[ranges.len() - 1];
+        span := (r.end - r.end.min(1)) - (r.end - r.end.min(1)).min(r.start);
+        return SelectionPoint { entry: r.entry, offset: 0, body_row: r.body_start + span, column: column, uses_logical_offsets: false };
+    }
+    return SelectionPoint { entry: 0, offset: 0, body_row: row, column: column, uses_logical_offsets: false };
+}
+
+// The endpoint under a pointer at terminal cell (`pointer_x`, `pointer_y`), clamped into the
+// viewport, whose top row shows transcript row `first_visible`.
+pub fn selection_point_from_viewport(ranges: &SelectionRowRange[], lines: &tui_markdown::StyledLine[], viewport_x: u16, viewport_y: u16, viewport_w: u16, viewport_h: u16, first_visible: u64, pointer_x: u16, pointer_y: u16) -> SelectionPoint {
+    right := (viewport_x.u64() + viewport_w.u64()).max(viewport_x.u64() + 1) - 1;
+    bottom := (viewport_y.u64() + viewport_h.u64()).max(viewport_y.u64() + 1) - 1;
+    px := pointer_x.u64().max(viewport_x.u64()).min(right);
+    py := pointer_y.u64().max(viewport_y.u64()).min(bottom);
+    return selection_point_for_row(ranges, lines, first_visible + (py - viewport_y.u64()), px - viewport_x.u64());
+}
+
+// Drag autoscroll: -1 (toward older rows) when the pointer is on or above the viewport's top row,
+// +1 when on or below its bottom row, else 0. Each autoscroll frame moves
+// SELECTION_AUTOSCROLL_LINES rows.
+pub fn selection_autoscroll_direction(viewport_y: u16, viewport_h: u16, pointer_y: u16) -> i64 {
+    if viewport_h == 0 {
+        return 0;
+    }
+    if pointer_y <= viewport_y {
+        return -1;
+    }
+    if pointer_y.u64() >= viewport_y.u64() + viewport_h.u64() - 1 {
+        return 1;
+    }
+    return 0;
+}
+
+// The first visible row after one autoscroll frame in `direction`, within `[0, max_first]`.
+pub fn advance_selection_autoscroll(first_visible: u64, max_first: u64, direction: i64) -> u64 {
+    if direction < 0 {
+        return first_visible - first_visible.min(SELECTION_AUTOSCROLL_LINES);
+    }
+    if direction > 0 {
+        return (first_visible + SELECTION_AUTOSCROLL_LINES).min(max_first);
+    }
+    return first_visible;
+}
+
+// ---- double/triple click ----
+
+fn is_word_delimiter(cp: u32) -> bool {
+    return (cp == 40) || (cp == 41) || (cp == 91) || (cp == 93) || (cp == 123) || (cp == 125) || (cp == 60) || (cp == 62)
+        || (cp == 34) || (cp == 39) || (cp == 96) || (cp == 44) || (cp == 59) || (cp == 124);
+}
+
+// Double click: the word (a run of non-space, non-bracket/quote characters, so paths and
+// identifiers select whole) under `col`, inside the selectable interval holding it.
+pub fn word_range_at(line: &tui_markdown::StyledLine, col: u64) -> ColRange? {
+    mut holder: ColRange? = None;
+    for r in &selection_line_ranges(line) {
+        if (col >= r.start) && (col < r.end) {
+            holder = Some(r.*);
+        }
+    }
+    range := holder ?? return None;
+    // (column, width, is_word) per cluster inside the interval.
+    mut cols := u64[];
+    mut widths := u64[];
+    mut word := bool[];
+    mut column: u64 = 0;
+    for s in &line.spans {
+        for c in &clusters(&s.text) {
+            if (column >= range.start) && (column + c.width <= range.end) && (c.width > 0) {
+                cp := tui_term::decode_utf8(&s.text, c.start).cp;
+                cols.push(column);
+                widths.push(c.width);
+                word.push(!is_ws(s.text[c.start]) && !is_word_delimiter(cp));
+            }
+            column += c.width;
+        }
+    }
+    mut at := cols.len();
+    for i in cols.len() {
+        if (col >= cols[i]) && (col < cols[i] + widths[i]) {
+            at = i;
+        }
+    }
+    if (at == cols.len()) || !word[at] {
+        return None;
+    }
+    mut a := at;
+    while (a > 0) && word[a - 1] {
+        a -= 1;
+    }
+    mut b := at;
+    while (b + 1 < cols.len()) && word[b + 1] {
+        b += 1;
+    }
+    return Some(ColRange { start: cols[a], end: cols[b] + widths[b] });
+}
+
+// Triple click: the row's whole selectable extent.
+pub fn line_range_at(line: &tui_markdown::StyledLine) -> ColRange? {
+    ranges := selection_line_ranges(line);
+    if ranges.len() == 0 {
+        return None;
+    }
+    return Some(ColRange { start: ranges[0].start, end: ranges[ranges.len() - 1].end });
+}
+
+fn count_chars(s: &[u8]) -> u64 {
+    mut n: u64 = 0;
+    for b in s {
+        if (b & 192) != 128 {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+fn count_lines(s: &[u8]) -> u64 {
+    mut n: u64 = 1;
+    for i in s.len() {
+        if (s[i] == 10) && (i + 1 < s.len()) {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+// `Copied 42 chars` for one line, `Copied 5 lines` for several.
+pub fn format_copy_notice(copied: &[u8]) -> u8[] {
+    mut out := u8[];
+    out.append("Copied ");
+    lines := count_lines(copied);
+    if lines > 1 {
+        tui_term::push_dec(&mut out, lines);
+        out.append(" lines");
+        return out;
+    }
+    n := count_chars(copied);
+    tui_term::push_dec(&mut out, n);
+    if n == 1 {
+        out.append(" char");
+    } else {
+        out.append(" chars");
+    }
+    return out;
+}
+
+// ---- composer selection ----
+
+// A selection in the composer text, as byte offsets; empty when anchor == focus.
+pub struct ComposerSelection {
+    pub anchor: u64,
+    pub focus: u64,
+    pub dragging: bool
+}
+
+fn char_floor(text: &[u8], pos: u64) -> u64 {
+    mut p := pos.min(text.len());
+    while (p > 0) && (p < text.len()) && ((text[p] & 192) == 128) {
+        p -= 1;
+    }
+    return p;
+}
+
+impl ComposerSelection {
+    pub fn new() -> ComposerSelection {
+        return ComposerSelection { anchor: 0, focus: 0, dragging: false };
+    }
+    pub fn has_selection(&self) -> bool {
+        return self.anchor != self.focus;
+    }
+    pub fn normalized(&self) -> ColRange {
+        return ColRange { start: self.anchor.min(self.focus), end: self.anchor.max(self.focus) };
+    }
+    pub fn selected_slice(&self, text: &[u8]) -> u8[] {
+        r := self.normalized();
+        s := char_floor(text, r.start);
+        e := char_floor(text, r.end);
+        return text[s..e].copy();
+    }
+    pub fn set_cursor_select(&mut self, anchor: u64, focus: u64) {
+        self.anchor = anchor;
+        self.focus = focus;
+    }
+    pub fn extend_to(&mut self, pos: u64) {
+        self.focus = pos;
+    }
+    pub fn clear(&mut self) {
+        self.anchor = self.focus;
+        self.dragging = false;
+    }
+}
+
+// 0 whitespace, 1 word (alphanumeric, `_`, any non-ASCII), 2 punctuation.
+fn char_class(b: u8) -> u8 {
+    if is_ws(b) {
+        return 0;
+    }
+    if (b >= 128) || is_digit(b) || ((b >= 65) && (b <= 90)) || ((b >= 97) && (b <= 122)) || (b == 95) {
+        return 1;
+    }
+    return 2;
+}
+
+// The byte range of the word (or punctuation run, or whitespace run) at `byte_pos`; at a word's end
+// or in trailing whitespace the word before it.
+pub fn word_bounds_at(text: &[u8], byte_pos: u64) -> ColRange {
+    mut p := char_floor(text, byte_pos);
+    if ((p == text.len()) || (char_class(text[p]) == 0)) && (p > 0) && (char_class(text[char_floor(text, p - 1)]) != 0) {
+        p = char_floor(text, p - 1);
+    }
+    if p >= text.len() {
+        return ColRange { start: p, end: p };
+    }
+    class := char_class(text[p]);
+    mut s := p;
+    while s > 0 {
+        prev := char_floor(text, s - 1);
+        if char_class(text[prev]) != class {
+            break;
+        }
+        s = prev;
+    }
+    mut e := p;
+    while (e < text.len()) && (char_class(text[e]) == class) {
+        e += 1;
+    }
+    while (e < text.len()) && ((text[e] & 192) == 128) {
+        e += 1;
+    }
+    return ColRange { start: s, end: e };
+}
+
+// Highlights `[anchor, focus)` of composer `value`, drawn as one grid row per entry of
+// `line_ranges` (byte ranges of `value`) at (`x` + `prompt_width`, `y` + row).
+pub fn apply_composer_selection_to_grid(grid: &mut tui_term::CellGrid, x: u16, y: u16, value: &[u8], line_ranges: &ColRange[], prompt_width: u64, anchor: u64, focus: u64) {
+    start := anchor.min(focus);
+    end := anchor.max(focus);
+    if start == end {
+        return;
+    }
+    for row in line_ranges.len() {
+        ls := line_ranges[row].start.min(value.len());
+        le := line_ranges[row].end.min(value.len()).max(ls);
+        mut from: u64 = 0;
+        if start > ls {
+            from = width(value[ls..char_floor(value, start.min(le))]);
+        }
+        mut to: u64 = 0;
+        if end >= le {
+            to = width(value[ls..le]);
+        } else if end > ls {
+            to = width(value[ls..char_floor(value, end)]);
+        }
+        if from >= to {
+            continue;
+        }
+        paint_columns(grid, x.u64() + prompt_width, y.u64() + row, MAX_COLUMN, from, to);
+    }
+}
+
+// ---- clipboard ----
+
+pub fn base64_encode(data: &[u8]) -> u8[] {
+    alphabet := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    mut out := u8[];
+    mut i: u64 = 0;
+    while i + 3 <= data.len() {
+        n := (data[i].u64() << 16) | (data[i + 1].u64() << 8) | data[i + 2].u64();
+        out.push(alphabet[(n >> 18) & 63]);
+        out.push(alphabet[(n >> 12) & 63]);
+        out.push(alphabet[(n >> 6) & 63]);
+        out.push(alphabet[n & 63]);
+        i += 3;
+    }
+    rest := data.len() - i;
+    if rest == 1 {
+        n := data[i].u64() << 16;
+        out.push(alphabet[(n >> 18) & 63]);
+        out.push(alphabet[(n >> 12) & 63]);
+        out.append("==");
+    } else if rest == 2 {
+        n := (data[i].u64() << 16) | (data[i + 1].u64() << 8);
+        out.push(alphabet[(n >> 18) & 63]);
+        out.push(alphabet[(n >> 12) & 63]);
+        out.push(alphabet[(n >> 6) & 63]);
+        out.push(61);
+    }
+    return out;
+}
+
+// `ESC ] 52 ; c ; BASE64 BEL` (wrapped in a DCS passthrough under tmux); None past
+// OSC52_MAX_RAW_BYTES, which terminals drop.
+pub fn osc52_sequence(text: &[u8], tmux: bool) -> u8[]? {
+    if text.len() > OSC52_MAX_RAW_BYTES {
+        return None;
+    }
+    payload := base64_encode(text);
+    mut out := u8[];
+    if tmux {
+        out.append("\x1bPtmux;\x1b\x1b]52;c;");
+        out.append(&payload);
+        out.append("\x07\x1b\\");
+    } else {
+        out.append("\x1b]52;c;");
+        out.append(&payload);
+        out.push(7);
+    }
+    return Some(out);
+}
+
+pub fn is_remote_terminal(env: &process::Environment) -> bool {
+    return env.has("SSH_TTY") || env.has("SSH_CONNECTION");
+}
+
+fn shell(script: &[u8]) -> u8[][] {
+    return ["/bin/sh".bytes().copy(), "-c".bytes().copy(), script.copy(), "sh".bytes().copy()];
+}
+
+const COPY_SCRIPT: string = "exec </dev/null >/dev/null 2>&1; t=\"$BORG_CLIPBOARD_TEXT\"; unset BORG_CLIPBOARD_TEXT; if [ -n \"$WAYLAND_DISPLAY\" ] && command -v wl-copy; then printf '%s' \"$t\" | wl-copy; elif command -v pbcopy; then printf '%s' \"$t\" | pbcopy; elif [ -n \"$DISPLAY\" ] && command -v xclip; then printf '%s' \"$t\" | xclip -selection clipboard; elif [ -n \"$DISPLAY\" ] && command -v xsel; then printf '%s' \"$t\" | xsel --clipboard --input; else exit 127; fi";
+
+const PASTE_TEXT_SCRIPT: string = "exec </dev/null 2>/dev/null; if [ -n \"$WAYLAND_DISPLAY\" ] && command -v wl-paste >/dev/null; then exec wl-paste --no-newline; elif command -v pbpaste >/dev/null; then exec pbpaste; elif [ -n \"$DISPLAY\" ] && command -v xclip >/dev/null; then exec xclip -selection clipboard -o; elif [ -n \"$DISPLAY\" ] && command -v xsel >/dev/null; then exec xsel --clipboard --output; else exit 127; fi";
+
+const PASTE_IMAGE_SCRIPT: string = "exec </dev/null 2>/dev/null; if [ -n \"$WAYLAND_DISPLAY\" ] && command -v wl-paste >/dev/null; then exec wl-paste --no-newline --type image/png; elif [ -n \"$DISPLAY\" ] && command -v xclip >/dev/null; then exec xclip -selection clipboard -t image/png -o; elif command -v pngpaste >/dev/null; then exec pngpaste -; else exit 127; fi";
+
+// Copies `text` to the system clipboard (wl-copy under Wayland, else pbcopy, xclip or xsel; skipped
+// on an SSH session, where it would fill the remote host's clipboard) and builds the OSC 52
+// sequence the caller writes to the terminal so remote and multiplexed sessions copy too. Answers
+// whether the system copy succeeded and the OSC 52 bytes (empty when the text is too large).
+pub fn copy_to_clipboard(text: &[u8], tmux: bool) -> (bool, u8[]) {
+    return copy_to_clipboard_with(text, tmux, process::environment());
+}
+
+// The same, run in `env` (the system command sees only this environment).
+pub fn copy_to_clipboard_with(text: &[u8], tmux: bool, env: process::Environment) -> (bool, u8[]) {
+    osc := osc52_sequence(text, tmux) ?? u8[];
+    if is_remote_terminal(&env) || (text.len() == 0) || (text.len() > MAX_SYSTEM_COPY_BYTES) || has(text, "\x00") {
+        return (false, osc);
+    }
+    mut child_env := env;
+    child_env.set("BORG_CLIPBOARD_TEXT", text);
+    argv := shell(COPY_SCRIPT);
+    mut ok := false;
+    match process::spawn_with(&argv, &child_env) {
+        c: process::Child => {
+            match c.wait() {
+                s: process::Status => { ok = s.is_success(); },
+                e: process::Error => {}
+            }
+        },
+        e: process::Error => {}
+    }
+    return (ok, osc);
+}
+
+fn run_capture(script: &[u8], limit: u64) -> u8[]? {
+    argv := shell(script);
+    env := process::environment();
+    out := process::run_with(&argv, &env, limit) ?? return None;
+    if !out.succeeded() || out.is_truncated() || (out.stdout.len() == 0) {
+        return None;
+    }
+    return Some(out.stdout.copy());
+}
+
+// The clipboard's text (wl-paste, pbpaste, xclip or xsel), or None when unavailable or empty.
+pub fn read_clipboard_text() -> u8[]? {
+    return run_capture(PASTE_TEXT_SCRIPT, 16777216);
+}
+
+pub fn is_png(data: &[u8]) -> bool {
+    sig: [8]u8 = [137, 80, 78, 71, 13, 10, 26, 10];
+    if data.len() < 8 {
+        return false;
+    }
+    for i in 8 {
+        if data[i] != sig[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The clipboard's image as PNG bytes, or None when it holds no image.
+pub fn read_clipboard_image_png() -> u8[]? {
+    data := run_capture(PASTE_IMAGE_SCRIPT, MAX_CLIPBOARD_IMAGE_BYTES) ?? return None;
+    if !is_png(&data) {
+        return None;
+    }
+    return Some(data);
+}
+
+// ---- paste classification and chips ----
+
+pub enum PasteKind {
+    // Insert the text as typed.
+    Inline,
+    // Collapse into a `[Pasted text #N · M lines]` chip; the payload is the line count.
+    CollapsedText(u64),
+    // Attach the image at this existing local path.
+    ImagePath(u8[])
+}
+
+fn normalize_newlines(raw: &[u8]) -> u8[] {
+    mut out := u8[];
+    mut i: u64 = 0;
+    while i < raw.len() {
+        if raw[i] == 13 {
+            out.push(10);
+            if (i + 1 < raw.len()) && (raw[i + 1] == 10) {
+                i += 1;
+            }
+        } else {
+            out.push(raw[i]);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn prefix_at(s: &[u8], at: u64, p: &[u8]) -> bool {
+    return (at + p.len() <= s.len()) && (s[at..at + p.len()] == p);
+}
+
+fn lower_ascii(s: &[u8]) -> u8[] {
+    mut out := u8[];
+    for b in s {
+        if (b >= 65) && (b <= 90) {
+            out.push(b + 32);
+        } else {
+            out.push(b);
+        }
+    }
+    return out;
+}
+
+pub fn has_image_extension(path: &[u8]) -> bool {
+    p := lower_ascii(path);
+    return p.ends_with(".png") || p.ends_with(".jpg") || p.ends_with(".jpeg") || p.ends_with(".webp") || p.ends_with(".gif");
+}
+
+fn hex_val(b: u8) -> u8? {
+    if is_digit(b) {
+        return Some(b - 48);
+    }
+    if (b >= 97) && (b <= 102) {
+        return Some(b - 87);
+    }
+    if (b >= 65) && (b <= 70) {
+        return Some(b - 55);
+    }
+    return None;
+}
+
+// A pasted path as the file system sees it: quotes stripped, a `file://` URL percent-decoded, and
+// shell-escaped characters (`screen\ shot.png`, as terminals paste a dropped file) unescaped.
+fn pasted_path(raw: &[u8]) -> u8[] {
+    mut t := raw[lead_ws(raw)..trail_end(raw)];
+    if (t.len() >= 2) && (((t[0] == 34) && (t[t.len() - 1] == 34)) || ((t[0] == 39) && (t[t.len() - 1] == 39))) {
+        return t[1..t.len() - 1].copy();
+    }
+    mut out := u8[];
+    if t.starts_with("file://") {
+        t = t["file://".len()..t.len()];
+        mut i: u64 = 0;
+        while i < t.len() {
+            if (t[i] == 37) && (i + 2 < t.len()) {
+                if let Some(hi) = hex_val(t[i + 1]) {
+                    if let Some(lo) = hex_val(t[i + 2]) {
+                        out.push(hi * 16 + lo);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            out.push(t[i]);
+            i += 1;
+        }
+        return out;
+    }
+    mut i: u64 = 0;
+    while i < t.len() {
+        if (t[i] == 92) && (i + 1 < t.len()) {
+            i += 1;
+        }
+        out.push(t[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn is_existing_file(path: &[u8]) -> bool {
+    match fs::metadata(path) {
+        m: fs::Metadata => { return m.is_file(); },
+        e: fs::Error => { return false; }
+    }
+}
+
+// How a paste enters the composer: an existing local image path becomes an attachment; text of
+// PASTE_COLLAPSE_CHARS characters or PASTE_COLLAPSE_LINES lines collapses into a chip; anything
+// else is inserted inline.
+pub fn classify_paste(raw: &[u8]) -> PasteKind {
+    text := normalize_newlines(raw);
+    body := text[lead_ws(&text)..trail_end(&text)];
+    if (body.len() > 0) && !has(body, "\n") {
+        path := pasted_path(body);
+        if has_image_extension(&path) && is_existing_file(&path) {
+            return PasteKind::ImagePath(path);
+        }
+    }
+    mut lines := count_lines(&text);
+    if (text.len() == 0) {
+        lines = 0;
+    }
+    if (count_chars(&text) >= PASTE_COLLAPSE_CHARS) || (lines >= PASTE_COLLAPSE_LINES) {
+        return PasteKind::CollapsedText(lines);
+    }
+    return PasteKind::Inline;
+}
+
+// `[Pasted text #N · M lines]`.
+pub fn paste_chip_label(n: u64, lines: u64) -> u8[] {
+    mut out := u8[];
+    out.append("[Pasted text #");
+    tui_term::push_dec(&mut out, n);
+    out.append(" · ");
+    tui_term::push_dec(&mut out, lines);
+    if lines == 1 {
+        out.append(" line]");
+    } else {
+        out.append(" lines]");
+    }
+    return out;
+}
+
+// `[Image #N]`.
+pub fn image_chip_label(n: u64) -> u8[] {
+    mut out := u8[];
+    out.append("[Image #");
+    tui_term::push_dec(&mut out, n);
+    out.append("]");
+    return out;
+}
+
+// A collapsed paste or an image behind a chip label in the composer text.
+pub struct PasteChip {
+    pub label: u8[],
+    pub text: u8[],
+    pub image_path: u8[],
+    pub is_image: bool
+}
+
+pub struct PasteChips {
+    pub chips: PasteChip[],
+    pub texts: u64,
+    pub images: u64
+}
+
+impl PasteChips {
+    pub fn new() -> PasteChips {
+        return PasteChips { chips: PasteChip[], texts: 0, images: 0 };
+    }
+    // Records a collapsed paste and answers its chip label.
+    pub fn add_text(&mut self, raw: &[u8]) -> u8[] {
+        text := normalize_newlines(raw);
+        self.texts += 1;
+        label := paste_chip_label(self.texts, count_lines(&text));
+        self.chips.push(PasteChip { label: label.copy(), text: text, image_path: u8[], is_image: false });
+        return label;
+    }
+    pub fn add_image(&mut self, path: &[u8]) -> u8[] {
+        self.images += 1;
+        label := image_chip_label(self.images);
+        self.chips.push(PasteChip { label: label.copy(), text: u8[], image_path: path.copy(), is_image: true });
+        return label;
+    }
+    // `composer` with each collapsed-text label replaced by its paste; image labels stay.
+    pub fn expand(&self, composer: &[u8]) -> u8[] {
+        mut out := u8[];
+        mut i: u64 = 0;
+        while i < composer.len() {
+            mut matched := false;
+            for c in &self.chips {
+                if !c.is_image && prefix_at(composer, i, &c.label) {
+                    out.append(&c.text);
+                    i += c.label.len();
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                out.push(composer[i]);
+                i += 1;
+            }
+        }
+        return out;
+    }
+    // Paths of the images whose labels are still in `composer`, in insertion order.
+    pub fn attached_images(&self, composer: &[u8]) -> u8[][] {
+        mut out := u8[][];
+        for c in &self.chips {
+            if c.is_image && has(composer, &c.label) {
+                out.push(c.image_path.copy());
+            }
+        }
+        return out;
+    }
+}
+
+// ---- composer drafts ----
+
+fn fnv1a(data: &[u8], seed: u64) -> u64 {
+    mut h := seed;
+    for b in data {
+        h = (h ^ b.u64()).wrap_mul(1099511628211);
+    }
+    return h;
+}
+
+fn push_hex(out: &mut u8[], v: u64) {
+    digits := "0123456789abcdef";
+    mut k: u64 = 16;
+    while k > 0 {
+        k -= 1;
+        out.push(digits[(v >> (k * 4)) & 15]);
+    }
+}
+
+// The sidecar name of the draft for `session_id` in `cwd` (cwd alone when the session is unknown):
+// a filename-safe session id plus a hash of the cwd.
+pub fn draft_key(cwd: &[u8], session_id: &[u8]) -> u8[] {
+    mut out := u8[];
+    if session_id.len() == 0 {
+        out.append("cwd");
+    }
+    for b in session_id {
+        if is_digit(b) || ((b >= 65) && (b <= 90)) || ((b >= 97) && (b <= 122)) || (b == 45) || (b == 95) {
+            out.push(b);
+        } else {
+            out.push(95);
+        }
+    }
+    out.push(45);
+    push_hex(&mut out, fnv1a(cwd, 14695981039346656037));
+    return out;
+}
+
+fn draft_path(dir: &[u8], key: &[u8]) -> u8[] {
+    mut name := key.copy();
+    name.append(".draft");
+    return fs::join(dir, &name).to_bytes();
+}
+
+// Stores the draft atomically (write-then-rename, so an interrupted save never reads back as a
+// truncated prompt); an empty draft removes the sidecar.
+pub fn save_draft(dir: &[u8], key: &[u8], text: &[u8]) -> bool {
+    if text.len() == 0 {
+        clear_draft(dir, key);
+        return true;
+    }
+    match fs::create_dir_all(dir) {
+        e: fs::Error => { return false; },
+        _ => {}
+    }
+    match fs::write_atomic(&draft_path(dir, key), text) {
+        e: fs::Error => { return false; },
+        _ => {}
+    }
+    return true;
+}
+
+// The stored draft; an unreadable or empty sidecar is no draft.
+pub fn load_draft(dir: &[u8], key: &[u8]) -> u8[]? {
+    data := fs::read(&draft_path(dir, key)) ?? return None;
+    if data.len() == 0 {
+        return None;
+    }
+    return Some(data);
+}
+
+pub fn clear_draft(dir: &[u8], key: &[u8]) {
+    match fs::remove_file(&draft_path(dir, key)) {
+        e: fs::Error => {},
+        _ => {}
+    }
+}

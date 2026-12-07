@@ -20,7 +20,7 @@ const MIN_HEIGHT: u16 = 12;
 const BODY_CHROME: u16 = 10;
 const SIDEBAR_WIDTH: u16 = 18;
 // Choices with more options than this open a list instead of a segment row.
-const MAX_SEGMENTS: u64 = 4;
+const MAX_SEGMENTS: u64 = 5;
 // An optimistic choice is shown until the host confirms it, or this long.
 pub const PENDING_TTL_MS: u64 = 3000;
 // No option selected, no lane page open.
