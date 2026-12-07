@@ -1,0 +1,2183 @@
+// Client and sidecar manager for the private `borg-display` compositor (crates/borg-display,
+// docs/borg2/providers_tools_contract.md §6.4). Every input reaches the private seat only through
+// the owner control socket, so nothing here can touch the user's physical seat or focused window.
+//
+// Wire protocol (crates/borg-display/src/control.rs): one JSON object per line over a Unix stream,
+// request <= 256 KiB including the newline, response `{"ok":true,"result":...}` or
+// `{"ok":false,"error":"..."}`. Wire ops: info, windows, focus, close, pointer_move, button, axis,
+// key, type, screenshot. The first connection owns the display: when it closes, the display exits.
+//
+// Tool ops (`CuaClient::execute`) map onto those: capabilities/health -> info, list_windows ->
+// windows, pointer_click/drag -> pointer_move + button, scroll -> axis, key (+hold_ms) -> key,
+// type_text -> type, close_window -> close, screenshot -> screenshot (PNG fitted to 4 MiB).
+// launch and clipboard_get/clipboard_set run Wayland clients on the private display.
+//
+// Every op passes `authorize` first: `tool_registry::classify_cua`, then (because the private
+// display isolates the user's seat, not the consequences of what an app on it does) the desktop
+// classification for the seat-input ops. A gated op runs only with a human confirmation that
+// `tool_registry::verify_human_approval` mints and `consume_confirmation` spends, once.
+module tool_cua;
+
+use ffi_media;
+use ffi_sys;
+use fs;
+use json;
+use process;
+use time;
+use tool_registry;
+
+extern "C" lib "c" as "poll" fn c_poll(fds: CMutPtr, count: u64, timeout: i32) -> i32;
+extern "C" lib "c" as "send" fn c_send(fd: i32, data: &[u8], flags: i32) -> i64;
+extern "C" lib "c" as "recv" fn c_recv(fd: i32, buffer: &mut [u8], flags: i32) -> i64;
+extern "C" lib "c" as "read" fn c_read(fd: i32, buffer: &mut [u8]) -> i64;
+extern "C" lib "c" as "write" fn c_write(fd: i32, data: &[u8]) -> i64;
+extern "C" lib "c" as "__errno_location" fn c_errno_location() -> CPtr;
+extern "C" lib "c" as "memcpy" fn c_memcpy(dst: CMutPtr, src: CPtr, count: u64) -> CMutPtr;
+
+// crates/borg-display/src/control.rs MAX_REQUEST, newline included.
+pub const MAX_REQUEST: u64 = 262144;
+// Responses are bounded like the session helper's (contract §6.1).
+pub const MAX_RESPONSE: u64 = 8388608;
+// Screenshots handed to a model are PNGs of at most 4 MiB (contract §6.2).
+pub const MAX_SCREENSHOT_PNG: u64 = 4194304;
+// Private-display ops get the 45 s deadline (contract §6.1).
+pub const PRIVATE_TIMEOUT_MS: u64 = 45000;
+pub const MAX_TEXT_CHARS: u64 = 16384;
+pub const MAX_KEYS_LEN: u64 = 64;
+pub const MIN_HOLD_MS: u64 = 20;
+pub const MAX_HOLD_MS: u64 = 10000;
+pub const MAX_SCROLL_PX: i64 = 10000;
+pub const SCROLL_NOTCH_PX: i64 = 120;
+pub const MAX_LAUNCH_ARGV: u64 = 256;
+pub const MAX_LAUNCH_WAIT_MS: u64 = 10000;
+pub const CONFIRM_TTL_MS: i64 = 120000;
+
+const POLLIN: u64 = 1;
+const POLLOUT: u64 = 4;
+const MSG_NOSIGNAL: i32 = 16384;
+const EINTR: u64 = 4;
+const EAGAIN: u64 = 11;
+const SIGKILL: i32 = 9;
+const SIGTERM: i32 = 15;
+const BTN_LEFT: u64 = 272;
+const BTN_RIGHT: u64 = 273;
+const BTN_MIDDLE: u64 = 274;
+const READY_LINE_MAX: u64 = 65536;
+const CLIPBOARD_MAX: u64 = 1048576;
+
+pub enum CuaError {
+    Io(string),
+    Timeout(string),
+    Protocol(string),
+    Remote(string),
+    TooLarge(u64),
+    Invalid(string),
+    Refused(string),
+    Media(string),
+    Spawn(string)
+}
+
+impl CuaError {
+    pub fn show(&self) -> string {
+        match self {
+            .Io(m) => {
+                return f"control socket: {m}";
+            },
+            .Timeout(m) => {
+                return f"timed out {m}; outcome unknown, observe before retrying";
+            },
+            .Protocol(m) => {
+                return f"protocol: {m}";
+            },
+            .Remote(m) => {
+                return f"borg-display: {m}";
+            },
+            .TooLarge(n) => {
+                return f"request of {n} bytes exceeds the 262144-byte control limit";
+            },
+            .Invalid(m) => {
+                return m.text();
+            },
+            .Refused(m) => {
+                return f"refused: {m}";
+            },
+            .Media(m) => {
+                return f"image: {m}";
+            },
+            .Spawn(m) => {
+                return f"spawn: {m}";
+            }
+        }
+    }
+    pub fn is_refused(&self) -> bool {
+        match self {
+            .Refused(_) => {
+                return true;
+            },
+            _ => {
+                return false;
+            }
+        }
+    }
+}
+
+// ---------- descriptors ----------
+
+fn errno_now() -> u64 {
+    mut cell := u8[0; 4];
+    unsafe {
+        c_memcpy(cell.cptr_mut(), c_errno_location(), 4);
+    }
+    cell[0].u64() + 256 * cell[1].u64() + 65536 * cell[2].u64() + 16777216 * cell[3].u64()
+}
+
+fn now_ms() -> u64 {
+    mut ms: u64 = 0;
+    unsafe {
+        ms = ffi_sys::borg_mono_ms();
+    }
+    ms
+}
+
+fn wall_ms() -> i64 {
+    mut ms: i64 = 0;
+    unsafe {
+        ms = ffi_sys::borg_wall_ms();
+    }
+    ms
+}
+
+// Waits until `fd` is ready for `events` or `deadline` (monotonic ms) passes.
+fn wait_fd(fd: i64, events: u64, deadline: u64) -> bool {
+    mut pfd := u8[0; 8];
+    v := fd.u64();
+    pfd[0] = (v & 255).u8();
+    pfd[1] = ((v >> 8) & 255).u8();
+    pfd[2] = ((v >> 16) & 255).u8();
+    pfd[3] = ((v >> 24) & 255).u8();
+    pfd[4] = events.u8();
+    loop {
+        now := now_ms();
+        if now >= deadline {
+            return false;
+        }
+        mut slice := deadline - now;
+        if slice > 1000 {
+            slice = 1000;
+        }
+        mut ready: i32 = 0;
+        unsafe {
+            ready = c_poll(pfd.cptr_mut(), 1, slice.i32());
+        }
+        if ready > 0 {
+            return true;
+        }
+        if (ready < 0) && (errno_now() != EINTR) {
+            return false;
+        }
+    }
+}
+
+fn close_fd(fd: i64) {
+    if fd >= 0 {
+        unsafe {
+            ffi_sys::borg_fd_close(fd);
+        }
+    }
+}
+
+// Reads one `\n`-terminated line (without it) from a pipe or socket, at most `cap` bytes. `pending`
+// carries bytes after the line to the next call.
+fn read_line(
+    fd: i64,
+    pending: &mut u8[],
+    cap: u64,
+    deadline: u64,
+    socket: bool,
+    what: &str
+) -> CuaError!u8[] {
+    mut chunk := u8[0; 65536];
+    loop {
+        mut nl: u64 = 0;
+        mut found := false;
+        for i, b in &pending {
+            if b == '\n' {
+                nl = i;
+                found = true;
+                break;
+            }
+        }
+        if found {
+            line := pending[0..nl].copy();
+            rest := pending[nl + 1..].copy();
+            pending.* = rest;
+            return line;
+        }
+        if pending.len() > cap {
+            return CuaError::Protocol(f"{what} exceeds {cap} bytes");
+        }
+        if !wait_fd(fd, POLLIN, deadline) {
+            return CuaError::Timeout(f"waiting for {what}");
+        }
+        mut n: i64 = 0;
+        unsafe {
+            if socket {
+                n = c_recv(fd.i32(), &mut chunk, 0);
+            } else {
+                n = c_read(fd.i32(), &mut chunk);
+            }
+        }
+        if n == 0 {
+            return CuaError::Io(f"{what}: peer closed the connection");
+        }
+        if n < 0 {
+            e := errno_now();
+            if (e == EINTR) || (e == EAGAIN) {
+                continue;
+            }
+            return CuaError::Io(f"{what}: read failed (errno {e})");
+        }
+        pending.append(&chunk[0..n.u64()]);
+    }
+}
+
+fn write_all(fd: i64, data: &[u8], deadline: u64, socket: bool) -> CuaError!() {
+    mut off: u64 = 0;
+    while off < data.len() {
+        if !wait_fd(fd, POLLOUT, deadline) {
+            return CuaError::Timeout("writing a request".to_string());
+        }
+        mut end := off + 65536;
+        if end > data.len() {
+            end = data.len();
+        }
+        mut n: i64 = 0;
+        unsafe {
+            if socket {
+                n = c_send(fd.i32(), &data[off..end], MSG_NOSIGNAL);
+            } else {
+                n = c_write(fd.i32(), &data[off..end]);
+            }
+        }
+        if n < 0 {
+            e := errno_now();
+            if (e == EINTR) || (e == EAGAIN) {
+                continue;
+            }
+            return CuaError::Io(f"write failed (errno {e})");
+        }
+        off += n.u64();
+    }
+    return ();
+}
+
+fn cstring(text: &[u8]) -> u8[] {
+    mut out := text.copy();
+    out.push(0);
+    out
+}
+
+// ---------- NDJSON control connection ----------
+
+// One request line, refused before anything is written when it exceeds MAX_REQUEST.
+pub fn encode_request(request: &json::Value) -> CuaError!u8[] {
+    mut line := json::to_text(request).bytes().copy();
+    line.push('\n');
+    if line.len() > MAX_REQUEST {
+        return CuaError::TooLarge(line.len());
+    }
+    line
+}
+
+struct ControlConn {
+    fd: i64,
+    pending: u8[],
+    timeout_ms: u64
+}
+
+fn connect_control(path: &[u8], timeout_ms: u64) -> CuaError!ControlConn {
+    c := cstring(path);
+    mut out := ffi_sys::FdOut { val: -1 };
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_sys::borg_ipc_connect(c.cstr(), &mut out);
+    }
+    if rc < 0 {
+        return CuaError::Io(f"connect {path.text()} failed (errno {0 - rc})");
+    }
+    ControlConn { fd: out.val, pending: u8[], timeout_ms: timeout_ms }
+}
+
+impl ControlConn {
+    // Sends one request and returns its `result`; `{"ok":false}` becomes `Remote`.
+    fn call(&mut self, request: &json::Value) -> CuaError!json::Value {
+        if self.fd < 0 {
+            return CuaError::Io("connection closed".to_string());
+        }
+        line := encode_request(request)?;
+        deadline := now_ms() + self.timeout_ms;
+        write_all(self.fd, &line, deadline, true)?;
+        reply := read_line(self.fd, &mut self.pending, MAX_RESPONSE, deadline, true, "response")?;
+        doc := json::parse(&reply) ?? return CuaError::Protocol("response is not JSON".to_string());
+        let Some(ok) = doc.get(b"ok") else {
+            return CuaError::Protocol("response has no ok".to_string());
+        };
+        if ok.as_bool() == Some(true) {
+            if let Some(r) = doc.get(b"result") {
+                return clone_json(r);
+            }
+            return json::Value::Null;
+        }
+        mut msg := "unknown error".to_string();
+        if let Some(e) = doc.get(b"error") {
+            if let Some(s) = e.as_str() {
+                msg = s.text();
+            }
+        }
+        CuaError::Remote(msg)
+    }
+    fn close(&mut self) {
+        close_fd(self.fd);
+        self.fd = -1;
+    }
+}
+
+// ---------- JSON helpers ----------
+
+fn clone_json(v: &json::Value) -> json::Value {
+    match v {
+        .Null => {
+            return json::Value::Null;
+        },
+        .Bool(b) => {
+            return json::Value::Bool(b);
+        },
+        .Int(n) => {
+            return json::Value::Int(n);
+        },
+        .Float(f) => {
+            return json::Value::Float(f);
+        },
+        .Str(s) => {
+            return json::Value::Str(s.text());
+        },
+        .Array(items) => {
+            mut out := json::Value[];
+            for item in items {
+                out.push(clone_json(item));
+            }
+            return json::Value::Array(out);
+        },
+        .Object(members) => {
+            mut out := json::Member[];
+            for m in members {
+                out.push(json::Member { key: m.key.text(), value: clone_json(&m.value) });
+            }
+            return json::Value::Object(out);
+        }
+    }
+}
+
+fn member(key: &str, value: json::Value) -> json::Member {
+    json::Member { key: key.to_string(), value: value }
+}
+
+fn jstr(s: &[u8]) -> json::Value {
+    json::Value::Str(s.text())
+}
+
+fn op_request(op: &str) -> json::Member[] {
+    json::Member[member("op", jstr(op.bytes()))]
+}
+
+fn arg_str(args: &json::Value, key: &str) -> string? {
+    let Some(v) = args.get(key.bytes()) else {
+        return None;
+    };
+    let Some(s) = v.as_str() else {
+        return None;
+    };
+    Some(s.text())
+}
+
+fn arg_f64(args: &json::Value, key: &str) -> f64? {
+    let Some(v) = args.get(key.bytes()) else {
+        return None;
+    };
+    v.as_f64()
+}
+
+fn arg_i64(args: &json::Value, key: &str) -> i64? {
+    let Some(v) = args.get(key.bytes()) else {
+        return None;
+    };
+    if let Some(n) = v.as_i64() {
+        return Some(n);
+    }
+    let Some(f) = v.as_f64() else {
+        return None;
+    };
+    if (f != f.floor()) || (f > 9007199254740992.0) || (f < -9007199254740992.0) {
+        return None;
+    }
+    Some(f.i64())
+}
+
+fn arg_bool(args: &json::Value, key: &str) -> bool {
+    let Some(v) = args.get(key.bytes()) else {
+        return false;
+    };
+    v.as_bool() == Some(true)
+}
+
+fn need_f64(args: &json::Value, key: &str) -> CuaError!f64 {
+    let Some(v) = arg_f64(args, key) else {
+        return CuaError::Invalid(f"{key} must be a finite number");
+    };
+    if v != v {
+        return CuaError::Invalid(f"{key} must be a finite number");
+    }
+    v
+}
+
+// ---------- windows ----------
+
+pub struct Window {
+    pub id: u64,
+    pub title: string,
+    pub app_id: string,
+    pub pid: u64,
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub height: i64,
+    pub focused: bool
+}
+
+impl Window {
+    // The handle a model sees (`pd:<id>`).
+    pub fn handle(&self) -> string {
+        f"pd:{self.id}"
+    }
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        (x >= self.x.f64()) && (y >= self.y.f64()) && (x < (self.x + self.width).f64()) && (
+            y < (self.y + self.height).f64()
+        )
+    }
+    fn to_json(&self) -> json::Value {
+        json::Value::Object(
+            json::Member[
+                member("id", jstr(self.handle().bytes())),
+                member("title", jstr(self.title.bytes())),
+                member("app_id", jstr(self.app_id.bytes())),
+                member("pid", json::Value::Int(self.pid.i64())),
+                member(
+                    "bounds",
+                    json::Value::Object(
+                        json::Member[
+                            member("x", json::Value::Int(self.x)),
+                            member("y", json::Value::Int(self.y)),
+                            member("width", json::Value::Int(self.width)),
+                            member("height", json::Value::Int(self.height))
+                        ]
+                    )
+                ),
+                member("focused", json::Value::Bool(self.focused))
+            ]
+        )
+    }
+}
+
+// `pd:<n>` (or a bare id) to the display's numeric window id.
+pub fn parse_window_handle(handle: &[u8]) -> u64? {
+    mut digits := handle;
+    if handle.starts_with(b"pd:") {
+        digits = &handle[3..];
+    }
+    if (digits.len() == 0) || (digits.len() > 19) {
+        return None;
+    }
+    mut n: u64 = 0;
+    for b in digits {
+        if (b < '0') || (b > '9') {
+            return None;
+        }
+        n = n * 10 + (b - '0').u64();
+    }
+    Some(n)
+}
+
+fn parse_windows(result: &json::Value) -> CuaError!Window[] {
+    let Some(list) = result.get(b"windows") else {
+        return CuaError::Protocol("windows result has no windows".to_string());
+    };
+    let Some(items) = list.as_array() else {
+        return CuaError::Protocol("windows is not an array".to_string());
+    };
+    mut out := Window[];
+    for w in items {
+        let Some(id) = arg_i64(w, "id") else {
+            return CuaError::Protocol("window without id".to_string());
+        };
+        mut x: i64 = 0;
+        mut y: i64 = 0;
+        mut width: i64 = 0;
+        mut height: i64 = 0;
+        if let Some(b) = w.get(b"bounds") {
+            x = arg_i64(b, "x") ?? 0;
+            y = arg_i64(b, "y") ?? 0;
+            width = arg_i64(b, "width") ?? 0;
+            height = arg_i64(b, "height") ?? 0;
+        }
+        out.push(
+            Window {
+                id: id.u64(),
+                title: arg_str(w, "title") ?? "".to_string(),
+                app_id: arg_str(w, "app_id") ?? "".to_string(),
+                pid: (arg_i64(w, "pid") ?? 0).u64(),
+                x: x,
+                y: y,
+                width: width,
+                height: height,
+                focused: arg_bool(w, "focused"),
+            }
+        );
+    }
+    out
+}
+
+// ---------- processes (sidecar, launched apps, clipboard helpers) ----------
+
+pub struct SpawnSpec {
+    pub argv: string[],
+    // The child's whole environment as NAME=VALUE; empty inherits this process's.
+    pub env: string[],
+    pub cwd: string,
+    pub stdin_pipe: bool,
+    pub stdout_pipe: bool,
+    // BORG_SPAWN_PDEATHSIG: the kernel kills the child if this process dies.
+    pub die_with_parent: bool
+}
+
+// Starts a child in its own session (so its whole group can be signalled) through borg_proc_spawn.
+pub fn spawn_process(spec: &SpawnSpec) -> CuaError!ffi_sys::BorgProc {
+    if spec.argv.len() == 0 {
+        return CuaError::Spawn("empty argv".to_string());
+    }
+    mut keep := u8[][];
+    for a in &spec.argv {
+        keep.push(cstring(a.bytes()));
+    }
+    mut env_keep := u8[][];
+    for e in &spec.env {
+        env_keep.push(cstring(e.bytes()));
+    }
+    cwd := cstring(spec.cwd.bytes());
+    mut argv_ptrs := u8[];
+    mut env_ptrs := u8[];
+    unsafe {
+        for b in &keep {
+            push_addr(&mut argv_ptrs, (&b[0]).ptr().addr() & 9223372036854775807);
+        }
+        for b in &env_keep {
+            push_addr(&mut env_ptrs, (&b[0]).ptr().addr() & 9223372036854775807);
+        }
+    }
+    push_addr(&mut argv_ptrs, 0);
+    push_addr(&mut env_ptrs, 0);
+    mut flags := ffi_sys::BORG_SPAWN_NEW_SESSION;
+    if spec.die_with_parent {
+        flags = flags | ffi_sys::BORG_SPAWN_PDEATHSIG;
+    }
+    mut stdin_mode := ffi_sys::BORG_STDIO_NULL;
+    if spec.stdin_pipe {
+        stdin_mode = ffi_sys::BORG_STDIO_PIPE;
+    }
+    mut stdout_mode := ffi_sys::BORG_STDIO_NULL;
+    if spec.stdout_pipe {
+        stdout_mode = ffi_sys::BORG_STDIO_PIPE;
+    }
+    mut proc: ffi_sys::BorgProc;
+    mut rc: i32 = 0;
+    unsafe {
+        mut env_ptr := CPtr::null();
+        if spec.env.len() != 0 {
+            env_ptr = env_ptrs.cptr();
+        }
+        mut cwd_ptr := CPtr::null();
+        if spec.cwd.len() != 0 {
+            cwd_ptr = cwd.cptr();
+        }
+        opts := ffi_sys::BorgSpawnOpts {
+            path: keep[0].cptr(),
+            argv: argv_ptrs.cptr(),
+            envp: env_ptr,
+            cwd: cwd_ptr,
+            flags: flags,
+            stdin_mode: stdin_mode,
+            stdout_mode: stdout_mode,
+            stderr_mode: ffi_sys::BORG_STDIO_INHERIT,
+            rlimit_as_bytes: 0,
+            rlimit_nofile: 0,
+        };
+        rc = ffi_sys::borg_proc_spawn(opts, &mut proc);
+    }
+    if rc < 0 {
+        return CuaError::Spawn(f"{spec.argv[0]}: errno {0 - rc}");
+    }
+    proc
+}
+
+fn push_addr(out: &mut u8[], addr: u64) {
+    for i in 8 {
+        out.push(((addr >> (8 * i)) & 255).u8());
+    }
+}
+
+// SIGTERM to the child's group, SIGKILL after `grace_ms`, then reap. Idempotent on exited children.
+pub fn terminate_process(proc: &ffi_sys::BorgProc, grace_ms: u64) {
+    mut status := ffi_sys::BorgExitStatus { state: 0, code: 0 };
+    unsafe {
+        if ffi_sys::borg_proc_try_wait(proc.id, &mut status) != 0 {
+            return;
+        }
+        if status.state != ffi_sys::BORG_PROC_RUNNING {
+            return;
+        }
+        ffi_sys::borg_proc_signal_group(proc.id, proc.pgid, SIGTERM);
+    }
+    deadline := now_ms() + grace_ms;
+    loop {
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_sys::borg_proc_try_wait(proc.id, &mut status);
+        }
+        if (rc != 0) || (status.state != ffi_sys::BORG_PROC_RUNNING) {
+            break;
+        }
+        if now_ms() >= deadline {
+            unsafe {
+                ffi_sys::borg_proc_signal_group(proc.id, proc.pgid, SIGKILL);
+            }
+            time::sleep_ms(20);
+        } else {
+            time::sleep_ms(10);
+        }
+    }
+    close_fd(proc.stdin_fd);
+    close_fd(proc.stdout_fd);
+    close_fd(proc.stderr_fd);
+}
+
+fn env_name(entry: &[u8]) -> &[u8] {
+    for i, b in entry {
+        if b == '=' {
+            return &entry[0..i];
+        }
+    }
+    entry
+}
+
+// Environment a launched app may not set: it would point the app at the user's seat.
+fn is_seat_env(name: &[u8]) -> bool {
+    match name {
+        "DISPLAY"
+            | "WAYLAND_DISPLAY"
+            | "WAYLAND_SOCKET"
+            | "NIRI_SOCKET"
+            | "SWAYSOCK"
+            | "HYPRLAND_INSTANCE_SIGNATURE"
+            | "XAUTHORITY"
+            | "DESKTOP_STARTUP_ID"
+            | "XDG_ACTIVATION_TOKEN" => {
+            return true;
+        },
+        _ => {
+            return false;
+        }
+    }
+}
+
+// This process's environment without the seat variables and `drop`, plus `extra`.
+fn private_env(drop: &[u8], extra: &string[]) -> string[] {
+    mut out := string[];
+    for e in process::environment_entries() {
+        name := env_name(&e);
+        if is_seat_env(name) || (name == drop) || (name == b"XDG_RUNTIME_DIR") {
+            continue;
+        }
+        out.push(e.text());
+    }
+    for e in extra {
+        out.push(e.text());
+    }
+    out
+}
+
+// ---------- sidecar ----------
+
+pub struct DisplayOptions {
+    pub width: u32,
+    pub height: u32,
+    // "" or "auto" keeps borg-display's choice.
+    pub render_node: string,
+    // "" discovers the binary (discover_display_bin).
+    pub bin: string,
+    // "" uses $XDG_RUNTIME_DIR (or /tmp).
+    pub runtime_dir: string
+}
+
+pub fn default_display_options() -> DisplayOptions {
+    DisplayOptions {
+        width: 1920,
+        height: 1080,
+        render_node: "".to_string(),
+        bin: "".to_string(),
+        runtime_dir: "".to_string(),
+    }
+}
+
+fn is_executable(path: &[u8]) -> bool {
+    match fs::metadata(path) {
+        e: fs::Error => {
+            return false;
+        },
+        m: fs::Metadata => {
+            return m.is_file() && m.is_executable();
+        }
+    }
+}
+
+fn dirname(path: &[u8]) -> u8[] {
+    mut cut: u64 = 0;
+    for i, b in path {
+        if b == '/' {
+            cut = i;
+        }
+    }
+    path[0..cut].copy()
+}
+
+// BORG_DISPLAY_BIN, then a `borg-display` next to this executable, then borg_cua_probe's answer
+// (which also searches PATH).
+pub fn discover_display_bin() -> string? {
+    if let Some(p) = process::var(b"BORG_DISPLAY_BIN") {
+        if is_executable(&p) {
+            return Some(p.text());
+        }
+    }
+    exe_dir := dirname(&process::executable());
+    sibling := f"{exe_dir.text()}/borg-display";
+    if is_executable(sibling.bytes()) {
+        return Some(sibling);
+    }
+    dir_c := cstring(&exe_dir);
+    mut caps: ffi_media::BorgCuaCaps;
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_media::borg_cua_probe(dir_c.cptr(), &mut caps);
+    }
+    if (rc == ffi_media::BORG_OK) && (caps.borg_display != 0) {
+        mut path := u8[];
+        for i in 1024 {
+            if caps.borg_display_path[i] == 0 {
+                break;
+            }
+            path.push(caps.borg_display_path[i]);
+        }
+        if path.len() != 0 {
+            return Some(path.text());
+        }
+    }
+    None
+}
+
+fn hex_id() -> string {
+    mut raw := u8[0; 8];
+    unsafe {
+        ffi_sys::borg_csprng(&mut raw);
+    }
+    digits := b"0123456789abcdef";
+    mut out := u8[];
+    for b in &raw {
+        out.push(digits[(b >> 4).u64()]);
+        out.push(digits[(b & 15).u64()]);
+    }
+    out.text()
+}
+
+// A running borg-display owned by this process.
+pub struct Sidecar {
+    pub proc: ffi_sys::BorgProc,
+    pub display_id: string,
+    pub runtime_dir: string,
+    pub dir: string,
+    pub control: string,
+    pub wayland_display: string,
+    pub width: i64,
+    pub height: i64,
+    pub hardware: bool,
+    running: bool
+}
+
+// Spawns `borg-display --socket borg-private-<id> --control <dir>/control --size WxH` with
+// PDEATHSIG and waits for its readiness line (contract §6.4).
+pub fn start_display(opts: &DisplayOptions) -> CuaError!Sidecar {
+    if (opts.width < 64) || (opts.width > 8192) || (opts.height < 64) || (opts.height > 8192) {
+        return CuaError::Invalid("width and height must be 64..8192".to_string());
+    }
+    mut bin := opts.bin.text();
+    if bin.len() == 0 {
+        bin = discover_display_bin() ?? return CuaError::Spawn(
+            "borg-display not found (set BORG_DISPLAY_BIN)".to_string()
+        );
+    }
+    mut runtime := opts.runtime_dir.text();
+    if runtime.len() == 0 {
+        runtime = (process::var(b"XDG_RUNTIME_DIR") ?? b"/tmp".copy()).text();
+    }
+    id := hex_id();
+    dir := f"{runtime}/borg-display-{id}";
+    dir_c := cstring(dir.bytes());
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_sys::borg_fs_mkdir_p(dir_c.cstr(), 448);
+    }
+    if rc < 0 {
+        return CuaError::Spawn(f"creating {dir}: errno {0 - rc}");
+    }
+    control := f"{dir}/control";
+    socket := f"borg-private-{id}";
+    mut argv := string[
+        bin.text(),
+        "--socket".to_string(),
+        socket.text(),
+        "--control".to_string(),
+        control.text(),
+        "--size".to_string(),
+        f"{opts.width}x{opts.height}"
+    ];
+    if (opts.render_node.len() != 0) && (opts.render_node != "auto") {
+        argv.push("--render-node".to_string());
+        argv.push(opts.render_node.text());
+    }
+    spec := SpawnSpec {
+        argv: argv,
+        env: private_env(b"", &string[f"XDG_RUNTIME_DIR={runtime}"]),
+        cwd: "".to_string(),
+        stdin_pipe: false,
+        stdout_pipe: true,
+        die_with_parent: true,
+    };
+    proc := spawn_process(&spec)?;
+    mut pending := u8[];
+    deadline := now_ms() + PRIVATE_TIMEOUT_MS;
+    mut line := u8[];
+    match read_line(
+        proc.stdout_fd,
+        &mut pending,
+        READY_LINE_MAX,
+        deadline,
+        false,
+        "readiness line"
+    ) {
+        e: CuaError => {
+            terminate_process(&proc, 3000);
+            fs::remove_dir_all(dir.bytes()) ?? ();
+            return e;
+        },
+        l: u8[] => {
+            line = l;
+        }
+    }
+    mut ready := json::Value::Null;
+    match json::parse(&line) {
+        e: json::Error => {
+            terminate_process(&proc, 3000);
+            fs::remove_dir_all(dir.bytes()) ?? ();
+            return CuaError::Protocol("readiness line is not JSON".to_string());
+        },
+        v: json::Value => {
+            ready = v;
+        }
+    }
+    if !arg_bool(&ready, "ready") {
+        terminate_process(&proc, 3000);
+        fs::remove_dir_all(dir.bytes()) ?? ();
+        return CuaError::Protocol("borg-display did not report ready".to_string());
+    }
+    Sidecar {
+        proc: proc,
+        display_id: id,
+        runtime_dir: runtime,
+        dir: dir,
+        control: arg_str(&ready, "control") ?? control,
+        wayland_display: arg_str(&ready, "wayland_display") ?? socket,
+        width: arg_i64(&ready, "width") ?? opts.width.i64(),
+        height: arg_i64(&ready, "height") ?? opts.height.i64(),
+        hardware: arg_bool(&ready, "hardware"),
+        running: true,
+    }
+}
+
+impl Sidecar {
+    // The owner connection: closing it (CuaClient::close) shuts the display down.
+    pub fn connect(
+        &self,
+        session_id: &[u8],
+        verifier: tool_registry::ConfirmationVerifier
+    ) -> CuaError!CuaClient {
+        attach(
+            self.control.bytes(),
+            self.wayland_display.bytes(),
+            self.runtime_dir.bytes(),
+            self.dir.bytes(),
+            session_id,
+            verifier
+        )
+    }
+    pub fn is_running(&self) -> bool {
+        if !self.running {
+            return false;
+        }
+        mut status := ffi_sys::BorgExitStatus { state: 0, code: 0 };
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_sys::borg_proc_try_wait(self.proc.id, &mut status);
+        }
+        (rc == 0) && (status.state == ffi_sys::BORG_PROC_RUNNING)
+    }
+    // Terminates the compositor (3 s grace) and removes its private directory.
+    pub fn stop(&mut self) {
+        if !self.running {
+            return;
+        }
+        self.running = false;
+        terminate_process(&self.proc, 3000);
+        fs::remove_dir_all(self.dir.bytes()) ?? ();
+    }
+}
+
+// ---------- the gate ----------
+
+// The human's approval of one rendered action: the UI's HMAC over the action hash
+// (`ConfirmationVerifier::approval_mac`), when it was given and how long it stays valid.
+pub struct Confirmation {
+    pub mac: [32]u8,
+    pub approved_ms: i64,
+    pub ttl_ms: i64
+}
+
+// Host-side facts about one tool call. `element_name`/`element_role` come from the host's own
+// observation cache (never from the model); empty falls back to the window under the target.
+pub struct CallCtx {
+    pub call_id: string,
+    pub element_name: string,
+    pub element_role: string,
+    pub confirmation: Confirmation?
+}
+
+pub fn call_ctx(call_id: &[u8]) -> CallCtx {
+    CallCtx {
+        call_id: call_id.text(),
+        element_name: "".to_string(),
+        element_role: "".to_string(),
+        confirmation: None,
+    }
+}
+
+fn is_free(g: &tool_registry::CuaGate) -> bool {
+    match g {
+        .Free => {
+            return true;
+        },
+        _ => {
+            return false;
+        }
+    }
+}
+
+// Ops that put input on the private seat, and so may drive a consequential control of an app.
+fn seat_input_op(op: &[u8]) -> bool {
+    (op == b"click")
+        || (op == b"set_value")
+        || (op == b"pointer_click")
+        || (op == b"type_text")
+        || (op == b"key")
+        || (op == b"drag")
+}
+
+// classify_cua for the private display, then the desktop table for seat input.
+pub fn effective_gate(t: &tool_registry::CuaTarget) -> tool_registry::CuaGate {
+    g := tool_registry::classify_cua(t);
+    if !is_free(&g) {
+        return g;
+    }
+    if t.private_display && seat_input_op(t.op.bytes()) {
+        desktop := tool_registry::CuaTarget {
+            op: t.op.text(),
+            private_display: false,
+            resolvable: t.resolvable,
+            element_name: t.element_name.text(),
+            element_role: t.element_role.text(),
+            keys: t.keys.text(),
+        };
+        return tool_registry::classify_cua(&desktop);
+    }
+    g
+}
+
+// `borg_cua_canonical_args`: sorted keys, no whitespace, `confirmed`/`confirmation_token` dropped.
+pub fn canonical_args(args: &json::Value) -> CuaError!u8[] {
+    text := json::to_text(args);
+    mut buf: ffi_media::BorgBuf;
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_media::borg_cua_canonical_args(text.bytes(), &mut buf);
+    }
+    if rc != ffi_media::BORG_OK {
+        return CuaError::Invalid(
+            f"arguments cannot be canonicalized: {ffi_media::strerror(rc).text()}"
+        );
+    }
+    ffi_media::take_buf(&mut buf)
+}
+
+// ---------- client ----------
+
+pub struct ClipboardTools {
+    // Reads stdin into the private display's clipboard.
+    pub copy_argv: string[],
+    // Writes the private display's clipboard to stdout.
+    pub paste_argv: string[]
+}
+
+pub struct LaunchedApp {
+    pub proc: ffi_sys::BorgProc,
+    pub detached: bool
+}
+
+pub struct CuaOutcome {
+    pub result: json::Value,
+    // The screenshot PNG (<= MAX_SCREENSHOT_PNG) for `screenshot`, else empty.
+    pub png: u8[]
+}
+
+pub struct CuaClient {
+    conn: ControlConn,
+    session_id: string,
+    verifier: tool_registry::ConfirmationVerifier,
+    wayland_display: string,
+    runtime_dir: string,
+    shot_dir: string,
+    shots: u64,
+    apps: LaunchedApp[],
+    pub clipboard: ClipboardTools,
+    // Nonce of the last consumed confirmation, for the journal.
+    pub last_confirmation_nonce: [16]u8,
+    pub width: i64,
+    pub height: i64
+}
+
+// Connects to a display's control socket. The first connection a display accepts is its owner.
+pub fn attach(
+    control: &[u8],
+    wayland_display: &[u8],
+    runtime_dir: &[u8],
+    shot_dir: &[u8],
+    session_id: &[u8],
+    verifier: tool_registry::ConfirmationVerifier
+) -> CuaError!CuaClient {
+    if session_id.len() == 0 {
+        return CuaError::Invalid("session id is required".to_string());
+    }
+    conn := connect_control(control, PRIVATE_TIMEOUT_MS)?;
+    mut client := CuaClient {
+        conn: conn,
+        session_id: session_id.text(),
+        verifier: verifier,
+        wayland_display: wayland_display.text(),
+        runtime_dir: runtime_dir.text(),
+        shot_dir: shot_dir.text(),
+        shots: 0,
+        apps: LaunchedApp[],
+        clipboard: ClipboardTools {
+            copy_argv: string["wl-copy".to_string()],
+            paste_argv: string["wl-paste".to_string(), "--no-newline".to_string()],
+        },
+        last_confirmation_nonce: [0u8; 16],
+        width: 0,
+        height: 0,
+    };
+    info := client.conn.call(&json::Value::Object(op_request("info")))?;
+    client.width = arg_i64(&info, "width") ?? 0;
+    client.height = arg_i64(&info, "height") ?? 0;
+    client
+}
+
+fn operations() -> json::Value {
+    mut ops := json::Value[];
+    for o in b"capabilities health list_windows launch screenshot pointer_move pointer_click scroll drag key type_text clipboard_get clipboard_set close_window".split_byte(
+        ' '
+    ) {
+        ops.push(jstr(o));
+    }
+    json::Value::Array(ops)
+}
+
+impl CuaClient {
+    pub fn set_timeout_ms(&mut self, ms: u64) {
+        self.conn.timeout_ms = ms;
+    }
+
+    // The hash a human approves for `op` with `args` under `call_id` (tool_registry::action_hash).
+    pub fn action_hash(&self, call_id: &[u8], op: &[u8], args: &json::Value) -> CuaError![32]u8 {
+        canon := canonical_args(args)?;
+        match tool_registry::action_hash(self.session_id.bytes(), call_id, op, &canon) {
+            e: tool_registry::ConfirmError => {
+                return CuaError::Invalid(e.show());
+            },
+            h: [32]u8 => {
+                return h;
+            }
+        }
+    }
+
+    // Refuses a gated op unless its confirmation verifies for exactly this action, then spends it.
+    fn authorize(
+        &mut self,
+        ctx: &CallCtx,
+        op: &[u8],
+        args: &json::Value,
+        target: &tool_registry::CuaTarget
+    ) -> CuaError!() {
+        gate := effective_gate(target);
+        match gate {
+            .Free => {
+                return ();
+            },
+            .HumanOnly => {
+                return CuaError::Refused("password entry requires a human".to_string());
+            },
+            .RequiresToken => {}
+        }
+        let Some(conf) = &ctx.confirmation else {
+            return CuaError::Refused(
+                f"`{op.text()}` on `{target.element_name}` is consequential and requires human confirmation"
+            );
+        };
+        hash := self.action_hash(ctx.call_id.bytes(), op, args)?;
+        now := wall_ms();
+        if conf.approved_ms > now {
+            return CuaError::Refused("confirmation is dated in the future".to_string());
+        }
+        mut nonce: [16]u8 = [0u8; 16];
+        mut raw := u8[0; 16];
+        unsafe {
+            ffi_sys::borg_csprng(&mut raw);
+        }
+        for i in 16 {
+            nonce[i] = raw[i];
+        }
+        mut token_ok := false;
+        mut why := "".to_string();
+        match tool_registry::verify_human_approval(
+            &mut self.verifier,
+            &hash,
+            &conf.mac,
+            nonce,
+            conf.approved_ms,
+            conf.ttl_ms
+        ) {
+            e: tool_registry::ConfirmError => {
+                why = e.show();
+            },
+            tok: tool_registry::HumanConfirmationToken => {
+                match tool_registry::consume_confirmation(tok, &hash, now) {
+                    e: tool_registry::ConfirmError => {
+                        why = e.show();
+                    },
+                    n: [16]u8 => {
+                        self.last_confirmation_nonce = n;
+                        token_ok = true;
+                    }
+                }
+            }
+        }
+        if !token_ok {
+            return CuaError::Refused(why);
+        }
+        return ();
+    }
+
+    fn wire(&mut self, request: json::Member[]) -> CuaError!json::Value {
+        self.conn.call(&json::Value::Object(request))
+    }
+
+    pub fn list_windows(&mut self) -> CuaError!Window[] {
+        result := self.wire(op_request("windows"))?;
+        parse_windows(&result)
+    }
+
+    fn find_window(&mut self, handle: &[u8]) -> CuaError!Window {
+        let Some(id) = parse_window_handle(handle) else {
+            return CuaError::Invalid(
+                "window_id must be a pd:<n> handle from list_windows".to_string()
+            );
+        };
+        for w in self.list_windows()? {
+            if w.id == id {
+                return w;
+            }
+        }
+        CuaError::Invalid("unknown or closed window; list windows again".to_string())
+    }
+
+    fn window_at(&mut self, x: f64, y: f64) -> CuaError!Window? {
+        // Topmost last: the display lists windows bottom to top.
+        mut hit: Window? = None;
+        for w in self.list_windows()? {
+            if w.contains(x, y) {
+                hit = Some(w);
+            }
+        }
+        hit
+    }
+
+    fn focused_title(&mut self) -> CuaError!string {
+        for w in self.list_windows()? {
+            if w.focused {
+                return w.title;
+            }
+        }
+        "".to_string()
+    }
+
+    fn target(
+        &self,
+        op: &str,
+        ctx: &CallCtx,
+        fallback_name: &[u8],
+        resolvable: bool,
+        keys: &[u8]
+    ) -> tool_registry::CuaTarget {
+        mut name := ctx.element_name.text();
+        if name.len() == 0 {
+            name = fallback_name.text();
+        }
+        tool_registry::CuaTarget {
+            op: op.to_string(),
+            private_display: true,
+            resolvable: resolvable,
+            element_name: name,
+            element_role: ctx.element_role.text(),
+            keys: keys.text(),
+        }
+    }
+
+    // Display coordinates for `x`,`y` given in `window_id`'s space (or the display's when absent).
+    fn resolve_point(&mut self, args: &json::Value, x: f64, y: f64) -> CuaError!(f64, f64) {
+        let Some(handle) = arg_str(args, "window_id") else {
+            return (x, y);
+        };
+        w := self.find_window(handle.bytes())?;
+        (x + w.x.f64(), y + w.y.f64())
+    }
+
+    fn check_point(&self, x: f64, y: f64) -> CuaError!() {
+        if (x != x) || (y != y) || (x < 0.0) || (y < 0.0) {
+            return CuaError::Invalid(f"point ({x}, {y}) is outside the private display");
+        }
+        if (self.width > 0) && ((x >= self.width.f64()) || (y >= self.height.f64())) {
+            return CuaError::Invalid(
+                f"point ({x}, {y}) is outside the {self.width}x{self.height} private display"
+            );
+        }
+        return ();
+    }
+
+    // Runs one computer-use op on the private display. `args` are the tool arguments the human
+    // approves (and the action hash binds) for gated ops.
+    pub fn execute(&mut self, ctx: &CallCtx, op: &[u8], args: &json::Value) -> CuaError!CuaOutcome {
+        if ctx.call_id.len() == 0 {
+            return CuaError::Invalid("call id is required".to_string());
+        }
+        match op {
+            "capabilities" => {
+                self.authorize(ctx, op, args, &self.target("capabilities", ctx, b"", true, b""))?;
+                info := self.wire(op_request("info"))?;
+                return outcome(
+                    json::Value::Object(
+                        json::Member[
+                            member("platform", jstr(b"linux")),
+                            member("backend", jstr(b"borg-display")),
+                            member("private_display", json::Value::Bool(true)),
+                            member("operations", operations()),
+                            member("input_coordinate_space", jstr(b"window")),
+                            member(
+                                "capture_scopes",
+                                json::Value::Array(json::Value[jstr(b"desktop"), jstr(b"window")])
+                            ),
+                            member("display", info)
+                        ]
+                    )
+                );
+            },
+            "health" => {
+                self.authorize(ctx, op, args, &self.target("capabilities", ctx, b"", true, b""))?;
+                info := self.wire(op_request("info"))?;
+                lost := arg_bool(&info, "renderer_lost");
+                return outcome(
+                    json::Value::Object(
+                        json::Member[
+                            member("healthy", json::Value::Bool(!lost)),
+                            member("renderer_lost", json::Value::Bool(lost)),
+                            member("width", json::Value::Int(arg_i64(&info, "width") ?? 0)),
+                            member("height", json::Value::Int(arg_i64(&info, "height") ?? 0)),
+                            member("hardware", json::Value::Bool(arg_bool(&info, "hardware")))
+                        ]
+                    )
+                );
+            },
+            "list_windows" => {
+                self.authorize(ctx, op, args, &self.target("list_windows", ctx, b"", true, b""))?;
+                mut items := json::Value[];
+                for w in self.list_windows()? {
+                    items.push(w.to_json());
+                }
+                return outcome(
+                    json::Value::Object(
+                        json::Member[
+                            member("windows", json::Value::Array(items)),
+                            member("display", jstr(b"private"))
+                        ]
+                    )
+                );
+            },
+            "launch" => {
+                self.authorize(ctx, op, args, &self.target("launch", ctx, b"", true, b""))?;
+                return self.launch(args);
+            },
+            "screenshot" => {
+                self.authorize(ctx, op, args, &self.target("screenshot", ctx, b"", true, b""))?;
+                return self.screenshot(args);
+            },
+            "pointer_move" => {
+                self.authorize(ctx, op, args, &self.target("pointer_move", ctx, b"", true, b""))?;
+                mut req := op_request("pointer_move");
+                if (args.get(b"dx") != None) || (args.get(b"dy") != None) {
+                    req.push(member("dx", json::Value::Float(arg_f64(args, "dx") ?? 0.0)));
+                    req.push(member("dy", json::Value::Float(arg_f64(args, "dy") ?? 0.0)));
+                } else {
+                    (x, y) := self.resolve_point(args, need_f64(args, "x")?, need_f64(args, "y")?)?;
+                    self.check_point(x, y)?;
+                    req.push(member("x", json::Value::Float(x)));
+                    req.push(member("y", json::Value::Float(y)));
+                }
+                return outcome(self.wire(req)?);
+            },
+            "pointer_click" => {
+                (x, y) := self.resolve_point(args, need_f64(args, "x")?, need_f64(args, "y")?)?;
+                self.check_point(x, y)?;
+                code := button_code(&(arg_str(args, "button") ?? "left".to_string()))?;
+                count := arg_i64(args, "count") ?? 1;
+                if (count < 1) || (count > 2) {
+                    return CuaError::Invalid("count must be 1 or 2".to_string());
+                }
+                hit := self.window_at(x, y)?;
+                mut title := "".to_string();
+                mut resolvable := false;
+                if let Some(w) = hit {
+                    title = w.title;
+                    resolvable = true;
+                }
+                self.authorize(
+                    ctx,
+                    op,
+                    args,
+                    &self.target("pointer_click", ctx, title.bytes(), resolvable, b"")
+                )?;
+                self.move_to(x, y)?;
+                for _ in count.u64() {
+                    self.button(code, true)?;
+                    self.button(code, false)?;
+                }
+                return outcome(
+                    json::Value::Object(
+                        json::Member[
+                            member("x", json::Value::Float(x)),
+                            member("y", json::Value::Float(y)),
+                            member("count", json::Value::Int(count))
+                        ]
+                    )
+                );
+            },
+            "scroll" => {
+                self.authorize(ctx, op, args, &self.target("scroll", ctx, b"", true, b""))?;
+                dx := arg_i64(args, "dx") ?? 0;
+                dy := arg_i64(args, "dy") ?? 0;
+                if (dx > MAX_SCROLL_PX)
+                    || (dx < 0 - MAX_SCROLL_PX)
+                    || (dy > MAX_SCROLL_PX)
+                    || (dy < 0 - MAX_SCROLL_PX) {
+                    return CuaError::Invalid("scroll at most 10000 px per axis".to_string());
+                }
+                mut req := op_request("axis");
+                req.push(member("dx", json::Value::Int(notches(dx))));
+                req.push(member("dy", json::Value::Int(notches(dy))));
+                self.wire(req)?;
+                return outcome(
+                    json::Value::Object(
+                        json::Member[
+                            member("notches_x", json::Value::Int(notches(dx))),
+                            member("notches_y", json::Value::Int(notches(dy)))
+                        ]
+                    )
+                );
+            },
+            "drag" => {
+                (
+                    fx,
+                    fy
+                ) := self.resolve_point(
+                    args,
+                    need_f64(args, "from_x")?,
+                    need_f64(args, "from_y")?
+                )?;
+                (
+                    tx,
+                    ty
+                ) := self.resolve_point(args, need_f64(args, "to_x")?, need_f64(args, "to_y")?)?;
+                self.check_point(fx, fy)?;
+                self.check_point(tx, ty)?;
+                hit := self.window_at(tx, ty)?;
+                mut title := "".to_string();
+                mut resolvable := false;
+                if let Some(w) = hit {
+                    title = w.title;
+                    resolvable = true;
+                }
+                self.authorize(
+                    ctx,
+                    op,
+                    args,
+                    &self.target("drag", ctx, title.bytes(), resolvable, b"")
+                )?;
+                self.move_to(fx, fy)?;
+                self.button(BTN_LEFT, true)?;
+                steps := 8;
+                for i in steps {
+                    k := (i + 1).f64() / steps.f64();
+                    self.move_to(fx + (tx - fx) * k, fy + (ty - fy) * k)?;
+                }
+                self.button(BTN_LEFT, false)?;
+                return outcome(
+                    json::Value::Object(json::Member[member("dropped", json::Value::Bool(true))])
+                );
+            },
+            "key" => {
+                let Some(keys) = arg_str(args, "keys") else {
+                    return CuaError::Invalid("keys is required (e.g. ctrl+s)".to_string());
+                };
+                if (keys.len() == 0) || (keys.len() > MAX_KEYS_LEN) {
+                    return CuaError::Invalid("keys must be 1..64 characters".to_string());
+                }
+                codes := key_codes(keys.bytes())?;
+                mut hold := (arg_i64(args, "hold_ms") ?? 0).u64();
+                if (arg_i64(args, "hold_ms") ?? 0) < 0 {
+                    return CuaError::Invalid("hold_ms must be 0..10000".to_string());
+                }
+                if hold > MAX_HOLD_MS {
+                    return CuaError::Invalid("hold_ms must be 0..10000".to_string());
+                }
+                if hold < MIN_HOLD_MS {
+                    hold = MIN_HOLD_MS;
+                }
+                focused := self.focused_title()?;
+                lowered := keys.to_lower();
+                self.authorize(
+                    ctx,
+                    op,
+                    args,
+                    &self.target("key", ctx, focused.bytes(), true, lowered.bytes())
+                )?;
+                self.chord(&codes, hold)?;
+                return outcome(
+                    json::Value::Object(
+                        json::Member[
+                            member("keys", jstr(keys.bytes())),
+                            member("hold_ms", json::Value::Int(hold.i64()))
+                        ]
+                    )
+                );
+            },
+            "type_text" => {
+                let Some(text) = arg_str(args, "text") else {
+                    return CuaError::Invalid("text is required".to_string());
+                };
+                if char_count(text.bytes()) > MAX_TEXT_CHARS {
+                    return CuaError::Invalid("text is limited to 16384 characters".to_string());
+                }
+                focused := self.focused_title()?;
+                self.authorize(
+                    ctx,
+                    op,
+                    args,
+                    &self.target("type_text", ctx, focused.bytes(), true, b"")
+                )?;
+                mut req := op_request("type");
+                req.push(member("text", jstr(text.bytes())));
+                return outcome(self.wire(req)?);
+            },
+            "clipboard_get" => {
+                self.authorize(ctx, op, args, &self.target("observe", ctx, b"", true, b""))?;
+                text := self.clipboard_get()?;
+                return outcome(json::Value::Object(json::Member[member("text", jstr(&text))]));
+            },
+            "clipboard_set" => {
+                let Some(text) = arg_str(args, "text") else {
+                    return CuaError::Invalid("text is required".to_string());
+                };
+                if text.len() > CLIPBOARD_MAX {
+                    return CuaError::Invalid("clipboard text is limited to 1 MiB".to_string());
+                }
+                self.authorize(
+                    ctx,
+                    op,
+                    args,
+                    &self.target("set_value", ctx, b"clipboard", true, b"")
+                )?;
+                self.clipboard_set(text.bytes())?;
+                return outcome(
+                    json::Value::Object(json::Member[member("set", json::Value::Bool(true))])
+                );
+            },
+            "close_window" => {
+                let Some(handle) = arg_str(args, "window_id") else {
+                    return CuaError::Invalid("window_id is required".to_string());
+                };
+                w := self.find_window(handle.bytes())?;
+                self.authorize(
+                    ctx,
+                    op,
+                    args,
+                    &self.target("click", ctx, w.title.bytes(), true, b"")
+                )?;
+                mut req := op_request("close");
+                req.push(member("window", json::Value::Int(w.id.i64())));
+                self.wire(req)?;
+                return outcome(
+                    json::Value::Object(json::Member[member("closing", jstr(w.handle().bytes()))])
+                );
+            },
+            _ => {
+                return CuaError::Invalid(f"unsupported op {op.text()}");
+            }
+        }
+    }
+
+    fn move_to(&mut self, x: f64, y: f64) -> CuaError!() {
+        mut req := op_request("pointer_move");
+        req.push(member("x", json::Value::Float(x)));
+        req.push(member("y", json::Value::Float(y)));
+        self.wire(req)?;
+        return ();
+    }
+
+    fn button(&mut self, code: u64, pressed: bool) -> CuaError!() {
+        mut req := op_request("button");
+        req.push(member("code", json::Value::Int(code.i64())));
+        req.push(member("pressed", json::Value::Bool(pressed)));
+        self.wire(req)?;
+        return ();
+    }
+
+    fn key_event(&mut self, code: u64, pressed: bool) -> CuaError!() {
+        mut req := op_request("key");
+        req.push(member("code", json::Value::Int(code.i64())));
+        req.push(member("pressed", json::Value::Bool(pressed)));
+        self.wire(req)?;
+        return ();
+    }
+
+    // Presses `codes` in order, holds, and releases in reverse; already-pressed keys are released
+    // even when a later event fails, so no key stays stuck on the private seat.
+    fn chord(&mut self, codes: &u64[], hold_ms: u64) -> CuaError!() {
+        mut pressed: u64 = 0;
+        mut failure: CuaError? = None;
+        for c in codes {
+            match self.key_event(c.*, true) {
+                e: CuaError => {
+                    failure = Some(e);
+                    break;
+                },
+                _ => {
+                    pressed += 1;
+                }
+            }
+        }
+        if failure == None {
+            time::sleep_ms(hold_ms);
+        }
+        while pressed > 0 {
+            pressed -= 1;
+            match self.key_event(codes[pressed], false) {
+                e: CuaError => {
+                    if failure == None {
+                        failure = Some(e);
+                    }
+                },
+                _ => {}
+            }
+        }
+        if let Some(e) = failure {
+            return e;
+        }
+        return ();
+    }
+
+    fn screenshot(&mut self, args: &json::Value) -> CuaError!CuaOutcome {
+        self.shots += 1;
+        path := f"{self.shot_dir}/shot-{self.shots}.png";
+        mut req := op_request("screenshot");
+        req.push(member("path", jstr(path.bytes())));
+        scope := arg_str(args, "scope") ?? "desktop".to_string();
+        if (scope == "window") || (args.get(b"window_id") != None) {
+            let Some(handle) = arg_str(args, "window_id") else {
+                return CuaError::Invalid("scope window needs window_id".to_string());
+            };
+            let Some(id) = parse_window_handle(handle.bytes()) else {
+                return CuaError::Invalid("window_id must be a pd:<n> handle".to_string());
+            };
+            req.push(member("window", json::Value::Int(id.i64())));
+        } else if scope != "desktop" {
+            return CuaError::Invalid("scope must be desktop or window".to_string());
+        }
+        if arg_bool(args, "cursor") {
+            req.push(member("cursor", json::Value::Bool(true)));
+        }
+        result := self.wire(req)?;
+        data := fs::read(path.bytes()) ?? return CuaError::Io(f"reading {path}");
+        fs::remove_file(path.bytes()) ?? ();
+        fitted := fit_png(&data, MAX_SCREENSHOT_PNG)?;
+        mut members := json::Member[
+            member("width", json::Value::Int(fitted.width.i64())),
+            member("height", json::Value::Int(fitted.height.i64())),
+            member(
+                "source_width",
+                json::Value::Int(arg_i64(&result, "width") ?? fitted.width.i64())
+            ),
+            member(
+                "source_height",
+                json::Value::Int(arg_i64(&result, "height") ?? fitted.height.i64())
+            ),
+            member("downscaled", json::Value::Bool(fitted.downscaled)),
+            member("bytes", json::Value::Int(fitted.png.len().i64()))
+        ];
+        if let Some(c) = result.get(b"cursor") {
+            members.push(member("cursor", clone_json(c)));
+        }
+        CuaOutcome { result: json::Value::Object(members), png: fitted.png }
+    }
+
+    fn launch(&mut self, args: &json::Value) -> CuaError!CuaOutcome {
+        let Some(list) = args.get(b"argv") else {
+            return CuaError::Invalid("argv is required".to_string());
+        };
+        let Some(items) = list.as_array() else {
+            return CuaError::Invalid("argv must be an array of strings".to_string());
+        };
+        if (items.len() == 0) || (items.len() > MAX_LAUNCH_ARGV) {
+            return CuaError::Invalid("argv must hold 1..256 strings".to_string());
+        }
+        mut argv := string[];
+        for a in items {
+            let Some(s) = a.as_str() else {
+                return CuaError::Invalid("argv must be an array of strings".to_string());
+            };
+            argv.push(s.text());
+        }
+        mut extra := string[
+            f"WAYLAND_DISPLAY={self.wayland_display}",
+            f"XDG_RUNTIME_DIR={self.runtime_dir}",
+            "XDG_SESSION_TYPE=wayland".to_string()
+        ];
+        if let Some(env) = args.get(b"env") {
+            let Some(members) = env.as_object() else {
+                return CuaError::Invalid("env must be an object of strings".to_string());
+            };
+            for m in members {
+                if is_seat_env(m.key.bytes())
+                    || (m.key == "XDG_RUNTIME_DIR")
+                    || (m.key.len() == 0) {
+                    return CuaError::Invalid(f"env may not set {m.key}");
+                }
+                let Some(v) = m.value.as_str() else {
+                    return CuaError::Invalid("env must be an object of strings".to_string());
+                };
+                extra.push(f"{m.key}={v}");
+            }
+        }
+        mut wait := arg_i64(args, "wait_ms") ?? 5000;
+        if (wait < 0) || (wait > MAX_LAUNCH_WAIT_MS.i64()) {
+            return CuaError::Invalid("wait_ms must be 0..10000".to_string());
+        }
+        detached := arg_bool(args, "detached");
+        spec := SpawnSpec {
+            argv: argv,
+            env: private_env(b"XDG_SESSION_TYPE", &extra),
+            cwd: arg_str(args, "cwd") ?? "".to_string(),
+            stdin_pipe: false,
+            stdout_pipe: false,
+            die_with_parent: !detached,
+        };
+        proc := spawn_process(&spec)?;
+        pid := proc.id.pid.u64();
+        self.apps.push(LaunchedApp { proc: proc, detached: detached });
+        deadline := now_ms() + wait.u64();
+        mut found: Window? = None;
+        loop {
+            for w in self.list_windows()? {
+                if w.pid == pid {
+                    found = Some(w);
+                }
+            }
+            if (found != None) || (now_ms() >= deadline) {
+                break;
+            }
+            time::sleep_ms(50);
+        }
+        mut members := json::Member[member("pid", json::Value::Int(pid.i64()))];
+        if let Some(w) = found {
+            members.push(member("window", w.to_json()));
+        } else {
+            members.push(member("window", json::Value::Null));
+        }
+        outcome(json::Value::Object(members))
+    }
+
+    fn clipboard_get(&mut self) -> CuaError!u8[] {
+        spec := SpawnSpec {
+            argv: copy_strings(&self.clipboard.paste_argv),
+            env: self.client_env(),
+            cwd: "".to_string(),
+            stdin_pipe: false,
+            stdout_pipe: true,
+            die_with_parent: true,
+        };
+        proc := spawn_process(&spec)?;
+        deadline := now_ms() + self.conn.timeout_ms;
+        mut out := u8[];
+        mut chunk := u8[0; 65536];
+        mut failure: CuaError? = None;
+        loop {
+            if !wait_fd(proc.stdout_fd, POLLIN, deadline) {
+                failure = Some(CuaError::Timeout("reading the clipboard".to_string()));
+                break;
+            }
+            mut n: i64 = 0;
+            unsafe {
+                n = c_read(proc.stdout_fd.i32(), &mut chunk);
+            }
+            if n == 0 {
+                break;
+            }
+            if n < 0 {
+                if errno_now() == EINTR {
+                    continue;
+                }
+                failure = Some(CuaError::Io("reading the clipboard failed".to_string()));
+                break;
+            }
+            out.append(&chunk[0..n.u64()]);
+            if out.len() > CLIPBOARD_MAX {
+                failure = Some(CuaError::TooLarge(out.len()));
+                break;
+            }
+        }
+        terminate_process(&proc, 1000);
+        if let Some(e) = failure {
+            return e;
+        }
+        out
+    }
+
+    fn clipboard_set(&mut self, text: &[u8]) -> CuaError!() {
+        spec := SpawnSpec {
+            argv: copy_strings(&self.clipboard.copy_argv),
+            env: self.client_env(),
+            cwd: "".to_string(),
+            stdin_pipe: true,
+            stdout_pipe: false,
+            die_with_parent: true,
+        };
+        proc := spawn_process(&spec)?;
+        deadline := now_ms() + self.conn.timeout_ms;
+        written := write_all(proc.stdin_fd, text, deadline, false);
+        close_fd(proc.stdin_fd);
+        // wl-copy forks a server that keeps serving the selection; wait only for the front process.
+        mut status := ffi_sys::BorgExitStatus { state: 0, code: 0 };
+        loop {
+            mut rc: i32 = 0;
+            unsafe {
+                rc = ffi_sys::borg_proc_try_wait(proc.id, &mut status);
+            }
+            if (rc != 0) || (status.state != ffi_sys::BORG_PROC_RUNNING) || (now_ms() >= deadline) {
+                break;
+            }
+            time::sleep_ms(5);
+        }
+        match written {
+            e: CuaError => {
+                return e;
+            },
+            _ => {}
+        }
+        if (status.state == ffi_sys::BORG_PROC_EXITED) && (status.code != 0) {
+            return CuaError::Io(f"clipboard helper exited with {status.code}");
+        }
+        return ();
+    }
+
+    fn client_env(&self) -> string[] {
+        private_env(
+            b"XDG_SESSION_TYPE",
+            &string[
+                f"WAYLAND_DISPLAY={self.wayland_display}",
+                f"XDG_RUNTIME_DIR={self.runtime_dir}",
+                "XDG_SESSION_TYPE=wayland".to_string()
+            ]
+        )
+    }
+
+    // Terminates non-detached apps (3 s grace) and closes the connection; for the owner this shuts
+    // the display down.
+    pub fn close(&mut self) {
+        for app in &self.apps {
+            if !app.detached {
+                terminate_process(&app.proc, 3000);
+            }
+        }
+        self.apps = LaunchedApp[];
+        self.conn.close();
+    }
+}
+
+fn outcome(result: json::Value) -> CuaError!CuaOutcome {
+    CuaOutcome { result: result, png: u8[] }
+}
+
+fn copy_strings(v: &string[]) -> string[] {
+    mut out := string[];
+    for s in v {
+        out.push(s.text());
+    }
+    out
+}
+
+fn char_count(text: &[u8]) -> u64 {
+    mut n: u64 = 0;
+    for b in text {
+        if (b & 192) != 128 {
+            n += 1;
+        }
+    }
+    n
+}
+
+// Pixels to wheel notches (120 px each); any nonzero scroll moves at least one notch.
+fn notches(px: i64) -> i64 {
+    if px == 0 {
+        return 0;
+    }
+    mut n := (px + (SCROLL_NOTCH_PX / 2)) / SCROLL_NOTCH_PX;
+    if px < 0 {
+        n = 0 - ((0 - px + (SCROLL_NOTCH_PX / 2)) / SCROLL_NOTCH_PX);
+    }
+    if n == 0 {
+        if px > 0 {
+            return 1;
+        }
+        return -1;
+    }
+    n
+}
+
+fn button_code(name: &string) -> CuaError!u64 {
+    match name.bytes() {
+        "left" => {
+            return BTN_LEFT;
+        },
+        "right" => {
+            return BTN_RIGHT;
+        },
+        "middle" => {
+            return BTN_MIDDLE;
+        },
+        _ => {
+            return CuaError::Invalid("button must be left, right or middle".to_string());
+        }
+    }
+}
+
+// Linux evdev codes for one key name of a `ctrl+shift+t` chord.
+pub fn key_code(name: &[u8]) -> u64? {
+    lower := name.to_lower();
+    key_code_lower(&lower)
+}
+
+fn key_code_lower(lower: &[u8]) -> u64? {
+    letters := b"qwertyuiopasdfghjklzxcvbnm";
+    letter_codes := [
+        16u64,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49,
+        50
+    ];
+    if lower.len() == 1 {
+        c := lower[0];
+        for i, l in letters {
+            if l == c {
+                return Some(letter_codes[i]);
+            }
+        }
+        if (c >= '1') && (c <= '9') {
+            return Some((c - '1').u64() + 2);
+        }
+        match lower {
+            "0" => {
+                return Some(11);
+            },
+            "-" => {
+                return Some(12);
+            },
+            "=" => {
+                return Some(13);
+            },
+            "[" => {
+                return Some(26);
+            },
+            "]" => {
+                return Some(27);
+            },
+            ";" => {
+                return Some(39);
+            },
+            "'" => {
+                return Some(40);
+            },
+            "`" => {
+                return Some(41);
+            },
+            "\\" => {
+                return Some(43);
+            },
+            "," => {
+                return Some(51);
+            },
+            "." => {
+                return Some(52);
+            },
+            "/" => {
+                return Some(53);
+            },
+            _ => {
+                return None;
+            }
+        }
+    }
+    if (lower.len() >= 2) && (lower.len() <= 3) && (lower[0] == 'f') {
+        mut n: u64 = 0;
+        for b in &lower[1..] {
+            if (b < '0') || (b > '9') {
+                return None;
+            }
+            n = n * 10 + (b - '0').u64();
+        }
+        if (n >= 1) && (n <= 10) {
+            return Some(58 + n);
+        }
+        if n == 11 {
+            return Some(87);
+        }
+        if n == 12 {
+            return Some(88);
+        }
+        return None;
+    }
+    match lower {
+        "esc" | "escape" => {
+            return Some(1);
+        },
+        "backspace" => {
+            return Some(14);
+        },
+        "tab" => {
+            return Some(15);
+        },
+        "enter" | "return" => {
+            return Some(28);
+        },
+        "ctrl" | "control" => {
+            return Some(29);
+        },
+        "shift" => {
+            return Some(42);
+        },
+        "alt" => {
+            return Some(56);
+        },
+        "space" => {
+            return Some(57);
+        },
+        "capslock" => {
+            return Some(58);
+        },
+        "home" => {
+            return Some(102);
+        },
+        "up" => {
+            return Some(103);
+        },
+        "pageup" => {
+            return Some(104);
+        },
+        "left" => {
+            return Some(105);
+        },
+        "right" => {
+            return Some(106);
+        },
+        "end" => {
+            return Some(107);
+        },
+        "down" => {
+            return Some(108);
+        },
+        "pagedown" => {
+            return Some(109);
+        },
+        "insert" => {
+            return Some(110);
+        },
+        "delete" => {
+            return Some(111);
+        },
+        "super" | "meta" | "cmd" | "win" => {
+            return Some(125);
+        },
+        _ => {
+            return None;
+        }
+    }
+}
+
+pub fn key_codes(keys: &[u8]) -> CuaError!u64[] {
+    mut out := u64[];
+    for part in keys.split_byte('+') {
+        let Some(code) = key_code(part) else {
+            return CuaError::Invalid(f"unknown key `{part.text()}` in `{keys.text()}`");
+        };
+        out.push(code);
+    }
+    out
+}
+
+// ---------- screenshot fitting ----------
+
+pub struct FittedPng {
+    pub png: u8[],
+    pub width: u32,
+    pub height: u32,
+    pub downscaled: bool
+}
+
+fn png_size(data: &[u8]) -> (u32, u32) {
+    if (data.len() < 24) || (data[1] != 'P') || (data[2] != 'N') || (data[3] != 'G') {
+        return (0, 0);
+    }
+    w := (data[16].u32() << 24) | (data[17].u32() << 16) | (data[18].u32() << 8) | data[19].u32();
+    h := (data[20].u32() << 24) | (data[21].u32() << 16) | (data[22].u32() << 8) | data[23].u32();
+    (w, h)
+}
+
+// Returns `data` when it is at most `cap` bytes, else decodes it and re-encodes ever smaller
+// Lanczos downscales (aspect kept) until the PNG fits.
+pub fn fit_png(data: &[u8], cap: u64) -> CuaError!FittedPng {
+    if data.len() <= cap {
+        (w, h) := png_size(data);
+        return FittedPng { png: data.copy(), width: w, height: h, downscaled: false };
+    }
+    mut src: ffi_media::BorgImg;
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_media::borg_img_decode(data, &mut src);
+    }
+    if rc != ffi_media::BORG_OK {
+        return CuaError::Media(f"decoding the screenshot: {ffi_media::strerror(rc).text()}");
+    }
+    mut scale := (cap.f64() * 0.9 / data.len().f64()).sqrt();
+    mut attempt: u64 = 0;
+    mut result: CuaError!FittedPng = CuaError::Media("screenshot does not fit 4 MiB".to_string());
+    while attempt < 8 {
+        attempt += 1;
+        mut w := (src.width.f64() * scale).u32();
+        mut h := (src.height.f64() * scale).u32();
+        if w < 1 {
+            w = 1;
+        }
+        if h < 1 {
+            h = 1;
+        }
+        mut small: ffi_media::BorgImg;
+        mut buf: ffi_media::BorgBuf;
+        mut rc2: i32 = 0;
+        unsafe {
+            rc2 = ffi_media::borg_img_resize(src, w, h, .Lanczos3, &mut small);
+        }
+        if rc2 != ffi_media::BORG_OK {
+            result = CuaError::Media(f"resizing the screenshot: {ffi_media::strerror(rc2).text()}");
+            break;
+        }
+        unsafe {
+            rc2 = ffi_media::borg_img_encode_png(small, &mut buf);
+            ffi_media::borg_img_free(&mut small);
+        }
+        if rc2 != ffi_media::BORG_OK {
+            result = CuaError::Media(f"encoding the screenshot: {ffi_media::strerror(rc2).text()}");
+            break;
+        }
+        png := ffi_media::take_buf(&mut buf);
+        if png.len() <= cap {
+            result = FittedPng { png: png, width: w, height: h, downscaled: true };
+            break;
+        }
+        scale = scale * 0.75 * (cap.f64() / png.len().f64()).sqrt();
+    }
+    unsafe {
+        ffi_media::borg_img_free(&mut src);
+    }
+    result
+}

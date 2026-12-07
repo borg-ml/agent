@@ -1,0 +1,689 @@
+// Live dictation: microphone capture, metering, voice activity, silence trimming, WAV encoding
+// and parakeet.cpp transcription through native/borg_media (`borg_audio_*`, `borg_vad_*`,
+// `borg_audio_wav_*`, `borg_dict_*`).
+//
+// PCM is 16 kHz mono s16le bytes throughout (what the recorder pipe delivers). `Dictation` is the
+// controller a key binding drives, in push-to-talk (press starts, release transcribes) or toggle
+// (each press flips) mode:
+//
+//   Idle/Degraded/Error --press--> Listening --release|press--> Transcribing --> Idle
+//                                      |                             |-- model missing --> Degraded
+//                                      +--cancel--> Idle             +-- failure ------> Error
+//
+// A missing recorder or missing model weights is `Degraded` with a reason, never a panic; the
+// captured audio stays available as WAV.
+module tool_dictation;
+
+use ffi_media;
+
+extern "C" lib "c" as "strlen" fn c_strlen(s: CMutPtr) -> u64;
+
+pub const SAMPLE_RATE: u32 = 16000;
+// One VAD frame: 20 ms.
+pub const FRAME_SAMPLES: u64 = 320;
+pub const FRAME_BYTES: u64 = 640;
+// Five minutes of audio; listening stops (and transcribes) at the cap.
+pub const MAX_PCM_BYTES: u64 = 9600000;
+// Audio kept around detected speech when trimming silence.
+pub const TRIM_PAD_MS: u64 = 200;
+pub const SERVER_STARTUP_MS: i32 = 30000;
+pub const TRANSCRIBE_TIMEOUT_MS: i32 = 60000;
+
+pub enum DictState {
+    Idle,
+    Listening,
+    Transcribing,
+    Degraded,
+    Error
+}
+
+impl DictState {
+    pub fn name(&self) -> string {
+        match self {
+            .Idle => {
+                return "idle".to_string();
+            },
+            .Listening => {
+                return "listening".to_string();
+            },
+            .Transcribing => {
+                return "transcribing".to_string();
+            },
+            .Degraded => {
+                return "degraded".to_string();
+            },
+            .Error => {
+                return "error".to_string();
+            }
+        }
+    }
+}
+
+pub enum DictMode {
+    PushToTalk,
+    Toggle
+}
+
+pub enum DictError {
+    Media(string),
+    Format(string)
+}
+
+impl DictError {
+    pub fn show(&self) -> string {
+        match self {
+            .Media(m) => {
+                return f"audio: {m}";
+            },
+            .Format(m) => {
+                return f"wav: {m}";
+            }
+        }
+    }
+}
+
+fn status_text(rc: i32) -> string {
+    ffi_media::strerror(rc).text()
+}
+
+fn cstring(text: &[u8]) -> u8[] {
+    mut out := text.copy();
+    out.push(0);
+    out
+}
+
+fn field_text(b: &[1024]u8) -> string {
+    mut out := u8[];
+    for c in b {
+        if c.* == 0 {
+            break;
+        }
+        out.push(c.*);
+    }
+    out.text()
+}
+
+// ---------- runtime probe ----------
+
+// What dictation can use on this host.
+pub struct RuntimeProbe {
+    pub model_id: string,
+    pub model_name: string,
+    pub accel: string,
+    pub model_installed: bool,
+    pub runtime_installed: bool,
+    pub gpu_nvidia: bool,
+    pub gpu_vulkan: bool,
+    pub gpu_metal: bool,
+    pub model_path: string,
+    pub server_bin: string,
+    // The recorder borg_audio_capture_start would use ("" when none is on PATH).
+    pub audio_backend: string,
+    pub audio_available: bool,
+    // Why discovery itself failed ("" when it ran).
+    pub discovery_error: string,
+    rt: ffi_media::BorgDictRuntime
+}
+
+impl RuntimeProbe {
+    pub fn ready(&self) -> bool {
+        (self.discovery_error.len() == 0) && self.model_installed && self.runtime_installed
+    }
+    // Why transcription cannot run ("" when it can).
+    pub fn missing(&self) -> string {
+        if self.discovery_error.len() != 0 {
+            return f"dictation runtime discovery failed: {self.discovery_error}";
+        }
+        if !self.model_installed {
+            return f"dictation model weights are not installed ({self.model_id} at {self.model_path})";
+        }
+        if !self.runtime_installed {
+            return f"parakeet.cpp runtime ({self.accel}) is not installed";
+        }
+        "".to_string()
+    }
+}
+
+fn audio_backend() -> (string, bool) {
+    mut name := u8[];
+    mut found := false;
+    unsafe {
+        b := ffi_media::borg_audio_backend_detect(.Auto);
+        found = b.i32() != ffi_media::BorgAudioBackend::Auto.i32();
+        if found {
+            name = ffi_media::borg_audio_backend_name(b).to_bytes();
+        }
+    }
+    (name.text(), found)
+}
+
+fn probe_from(rc: i32, rt: ffi_media::BorgDictRuntime) -> RuntimeProbe {
+    (backend, available) := audio_backend();
+    mut model_id := u8[];
+    mut model_name := u8[];
+    mut accel := u8[];
+    unsafe {
+        model_id = ffi_media::borg_dict_model_id(rt.model).to_bytes();
+        model_name = ffi_media::borg_dict_model_name(rt.model).to_bytes();
+        accel = ffi_media::borg_dict_accel_id(rt.accel).to_bytes();
+    }
+    mut error := "".to_string();
+    if rc != ffi_media::BORG_OK {
+        error = status_text(rc);
+    }
+    RuntimeProbe {
+        model_id: model_id.text(),
+        model_name: model_name.text(),
+        accel: accel.text(),
+        model_installed: (rc == ffi_media::BORG_OK) && (rt.model_installed != 0),
+        runtime_installed: (rc == ffi_media::BORG_OK) && (rt.runtime_installed != 0),
+        gpu_nvidia: rt.gpu_nvidia != 0,
+        gpu_vulkan: rt.gpu_vulkan != 0,
+        gpu_metal: rt.gpu_metal != 0,
+        model_path: field_text(&rt.model_path),
+        server_bin: field_text(&rt.server_bin),
+        audio_backend: backend,
+        audio_available: available,
+        discovery_error: error,
+        rt: rt,
+    }
+}
+
+// Model, accelerator and recorder as configured (BORG_CLI_DICTATION_MODEL_CHOICE /
+// _ACCELERATOR / _MODEL_PATH).
+pub fn probe_runtime() -> RuntimeProbe {
+    mut rt: ffi_media::BorgDictRuntime;
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_media::borg_dict_discover_env(&mut rt);
+    }
+    probe_from(rc, rt)
+}
+
+// `model` with its best installed accelerator, weights at `model_path` ("" for the default).
+pub fn probe_runtime_for(model: ffi_media::BorgDictModel, model_path: &[u8]) -> RuntimeProbe {
+    mut rt: ffi_media::BorgDictRuntime;
+    mut rc: i32 = 0;
+    path := cstring(model_path);
+    unsafe {
+        accel := ffi_media::borg_dict_pick_accel(model);
+        mut override := CPtr::null();
+        if model_path.len() != 0 {
+            override = path.cptr();
+        }
+        rc = ffi_media::borg_dict_discover(model, accel, override, &mut rt);
+    }
+    probe_from(rc, rt)
+}
+
+// ---------- PCM ----------
+
+// Level of a block of s16le samples (dBFS floored at -120).
+pub fn level(pcm: &u8[]) -> ffi_media::BorgAudioLevel {
+    mut out := ffi_media::BorgAudioLevel {
+        rms: 0.0,
+        peak: 0.0,
+        rms_dbfs: -120.0,
+        peak_dbfs: -120.0,
+    };
+    if pcm.len() < 2 {
+        return out;
+    }
+    unsafe {
+        ffi_media::borg_audio_level_i16(pcm.cptr(), pcm.len() / 2, &mut out);
+    }
+    out
+}
+
+// The energy VAD over consecutive 20 ms frames, remembering where speech began and ended.
+pub struct VadTracker {
+    vad: ffi_media::BorgVad,
+    pub frames: u64,
+    pub speech_frames: u64,
+    // First frame the VAD reported speech, and the first silent frame after the last speech.
+    pub onset_frame: u64?,
+    pub release_frame: u64?,
+    pub speaking: bool
+}
+
+impl VadTracker {
+    pub fn new() -> VadTracker {
+        mut vad: ffi_media::BorgVad;
+        unsafe {
+            ffi_media::borg_vad_init(&mut vad);
+        }
+        VadTracker {
+            vad: vad,
+            frames: 0,
+            speech_frames: 0,
+            onset_frame: None,
+            release_frame: None,
+            speaking: false,
+        }
+    }
+    // Attack frames: speech is reported this many frames after it starts.
+    pub fn attack_frames(&self) -> u64 {
+        self.vad.attack_frames.u64()
+    }
+    pub fn noise_floor_dbfs(&self) -> f32 {
+        self.vad.noise_floor_dbfs
+    }
+    // One frame of FRAME_BYTES s16le bytes; true while speech is active.
+    pub fn feed_frame(&mut self, frame: &u8[]) -> bool {
+        mut speaking: i32 = 0;
+        unsafe {
+            speaking = ffi_media::borg_vad_process_i16(
+                &mut self.vad,
+                frame.cptr(),
+                frame.len() / 2
+            );
+        }
+        now := speaking != 0;
+        if now {
+            self.speech_frames += 1;
+            if self.onset_frame == None {
+                self.onset_frame = Some(self.frames);
+            }
+            self.release_frame = None;
+        } else if self.speaking {
+            self.release_frame = Some(self.frames);
+        }
+        self.speaking = now;
+        self.frames += 1;
+        now
+    }
+}
+
+// Byte range [start, end) of `pcm` holding speech, padded by `pad_ms`; None without speech.
+pub fn speech_bounds(pcm: &u8[], pad_ms: u64) -> (u64, u64)? {
+    mut vad := VadTracker::new();
+    mut first: u64? = None;
+    mut last: u64 = 0;
+    mut off: u64 = 0;
+    while off + FRAME_BYTES <= pcm.len() {
+        frame := pcm[off..off + FRAME_BYTES].copy();
+        if vad.feed_frame(&frame) {
+            if first == None {
+                first = Some(vad.frames - 1);
+            }
+            last = vad.frames;
+        }
+        off += FRAME_BYTES;
+    }
+    let Some(onset) = first else {
+        return None;
+    };
+    // Speech starts `attack` frames before the VAD confirms it; the hangover already covers the
+    // tail.
+    pad_frames := pad_ms / 20;
+    mut start_frame: u64 = 0;
+    if onset > vad.attack_frames() + pad_frames {
+        start_frame = onset - vad.attack_frames() - pad_frames;
+    }
+    mut end := (last + pad_frames) * FRAME_BYTES;
+    if end > pcm.len() {
+        end = pcm.len();
+    }
+    Some((start_frame * FRAME_BYTES, end))
+}
+
+// `pcm` without the silence before and after speech (empty when there is no speech).
+pub fn trim_silence(pcm: &u8[], pad_ms: u64) -> u8[] {
+    let Some(bounds) = speech_bounds(pcm, pad_ms) else {
+        return u8[];
+    };
+    (start, end) := bounds;
+    pcm[start..end].copy()
+}
+
+// 16-bit PCM mono WAV at SAMPLE_RATE.
+pub fn encode_wav(pcm: &u8[]) -> DictError!u8[] {
+    mut buf: ffi_media::BorgBuf;
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_media::borg_audio_wav_encode_i16(pcm.cptr(), pcm.len() / 2, SAMPLE_RATE, &mut buf);
+    }
+    if rc != ffi_media::BORG_OK {
+        return DictError::Media(f"encoding WAV: {status_text(rc)}");
+    }
+    ffi_media::take_buf(&mut buf)
+}
+
+pub struct WavAudio {
+    pub format: u16,
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub bits_per_sample: u16,
+    pub data: u8[]
+}
+
+pub fn decode_wav(wav: &[u8]) -> DictError!WavAudio {
+    mut info: ffi_media::BorgWavInfo;
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_media::borg_audio_wav_parse(wav, &mut info);
+    }
+    if rc != ffi_media::BORG_OK {
+        return DictError::Format(status_text(rc));
+    }
+    if info.data_offset + info.data_len > wav.len() {
+        return DictError::Format("data chunk runs past the end".to_string());
+    }
+    WavAudio {
+        format: info.format,
+        channels: info.channels,
+        sample_rate: info.sample_rate,
+        bits_per_sample: info.bits_per_sample,
+        data: wav[info.data_offset..info.data_offset + info.data_len].copy(),
+    }
+}
+
+// ---------- controller ----------
+
+pub struct Dictation {
+    pub mode: DictMode,
+    state: DictState,
+    reason: string,
+    probe: RuntimeProbe,
+    // Record from the microphone; false when the host feeds PCM itself (`feed`).
+    live_capture: bool,
+    capture: u64,
+    server: u64,
+    pcm: u8[],
+    // Bytes not yet a whole VAD frame.
+    partial: u8[],
+    vad: VadTracker,
+    // Level of the last block fed, and the loudest peak this utterance.
+    pub level: ffi_media::BorgAudioLevel,
+    pub max_peak_dbfs: f32,
+    transcript: string,
+    last_wav: u8[]
+}
+
+impl Dictation {
+    pub fn new(mode: DictMode, probe: RuntimeProbe, live_capture: bool) -> Dictation {
+        Dictation {
+            mode: mode,
+            state: .Idle,
+            reason: "".to_string(),
+            probe: probe,
+            live_capture: live_capture,
+            capture: 0,
+            server: 0,
+            pcm: u8[],
+            partial: u8[],
+            vad: VadTracker::new(),
+            level: level(&u8[]),
+            max_peak_dbfs: -120.0,
+            transcript: "".to_string(),
+            last_wav: u8[],
+        }
+    }
+
+    pub fn state(&self) -> DictState {
+        self.state
+    }
+    pub fn is(&self, s: DictState) -> bool {
+        self.state.name() == s.name()
+    }
+    // Why the controller is Degraded or in Error.
+    pub fn reason(&self) -> &string {
+        &self.reason
+    }
+    pub fn transcript(&self) -> &string {
+        &self.transcript
+    }
+    // The (trimmed) WAV of the last utterance.
+    pub fn last_wav(&self) -> &u8[] {
+        &self.last_wav
+    }
+    pub fn captured_bytes(&self) -> u64 {
+        self.pcm.len()
+    }
+    pub fn vad(&self) -> &VadTracker {
+        &self.vad
+    }
+    pub fn probe(&self) -> &RuntimeProbe {
+        &self.probe
+    }
+
+    // The dictation key went down.
+    pub fn press(&mut self) {
+        if self.is(.Transcribing) {
+            return;
+        }
+        if self.is(.Listening) {
+            // Push-to-talk ignores key repeat; toggle stops.
+            match self.mode {
+                .Toggle => {
+                    self.finish();
+                },
+                .PushToTalk => {}
+            }
+            return;
+        }
+        self.start();
+    }
+
+    // The dictation key came up.
+    pub fn release(&mut self) {
+        match self.mode {
+            .PushToTalk => {
+                if self.is(.Listening) {
+                    self.finish();
+                }
+            },
+            .Toggle => {}
+        }
+    }
+
+    // Drops the utterance in progress.
+    pub fn cancel(&mut self) {
+        self.stop_capture();
+        self.pcm = u8[];
+        self.partial = u8[];
+        self.state = .Idle;
+        self.reason = "".to_string();
+    }
+
+    fn degrade(&mut self, why: string) {
+        self.stop_capture();
+        self.state = .Degraded;
+        self.reason = why;
+    }
+
+    fn start(&mut self) {
+        self.pcm = u8[];
+        self.partial = u8[];
+        self.vad = VadTracker::new();
+        self.max_peak_dbfs = -120.0;
+        self.transcript = "".to_string();
+        self.reason = "".to_string();
+        if self.live_capture {
+            (backend, available) := audio_backend();
+            if !available {
+                self.degrade(
+                    "no audio recorder (pw-record, parec, arecord or ffmpeg) found".to_string()
+                );
+                return;
+            }
+            mut out := ffi_media::PtrOut { val: 0 };
+            mut rc: i32 = 0;
+            unsafe {
+                rc = ffi_media::borg_audio_capture_start(.Auto, &mut out);
+            }
+            if (rc != ffi_media::BORG_OK) || (out.val == 0) {
+                self.degrade(f"starting {backend} failed: {status_text(rc)}");
+                return;
+            }
+            self.capture = out.val;
+        }
+        self.state = .Listening;
+    }
+
+    fn stop_capture(&mut self) {
+        if self.capture != 0 {
+            unsafe {
+                ffi_media::borg_audio_capture_stop(self.capture);
+            }
+            self.capture = 0;
+        }
+    }
+
+    // Appends s16le PCM while listening: meters it and runs the VAD over whole frames. Reaching
+    // MAX_PCM_BYTES finishes the utterance.
+    pub fn feed(&mut self, chunk: &u8[]) {
+        if !self.is(.Listening) || (chunk.len() == 0) {
+            return;
+        }
+        mut take := chunk.len() - (chunk.len() % 2);
+        if self.pcm.len() + take > MAX_PCM_BYTES {
+            take = MAX_PCM_BYTES - self.pcm.len();
+        }
+        block := chunk[0..take].copy();
+        self.level = level(&block);
+        if self.level.peak_dbfs > self.max_peak_dbfs {
+            self.max_peak_dbfs = self.level.peak_dbfs;
+        }
+        self.pcm.append(&block);
+        self.partial.append(&block);
+        mut off: u64 = 0;
+        while off + FRAME_BYTES <= self.partial.len() {
+            frame := self.partial[off..off + FRAME_BYTES].copy();
+            self.vad.feed_frame(&frame);
+            off += FRAME_BYTES;
+        }
+        rest := self.partial[off..].copy();
+        self.partial = rest;
+        if self.pcm.len() >= MAX_PCM_BYTES {
+            self.finish();
+        }
+    }
+
+    // Moves recorded audio into the utterance, waiting at most `timeout_ms`; returns the bytes read.
+    pub fn pump(&mut self, timeout_ms: i32) -> u64 {
+        if !self.is(.Listening) || (self.capture == 0) {
+            return 0;
+        }
+        mut buf := u8[0; 6400];
+        mut n: i32 = 0;
+        unsafe {
+            n = ffi_media::borg_audio_capture_read(self.capture, buf.cptr_mut(), 3200, timeout_ms);
+        }
+        if n < 0 {
+            self.stop_capture();
+            self.state = .Error;
+            self.reason = f"recorder stopped: {status_text(n)}";
+            return 0;
+        }
+        bytes := buf[0..(n.u64() * 2)].copy();
+        self.feed(&bytes);
+        bytes.len()
+    }
+
+    // Ends listening: trims silence, encodes WAV and transcribes.
+    fn finish(&mut self) {
+        self.stop_capture();
+        self.state = .Transcribing;
+        speech := trim_silence(&self.pcm, TRIM_PAD_MS);
+        if speech.len() == 0 {
+            self.last_wav = u8[];
+            self.state = .Idle;
+            self.reason = "no speech detected".to_string();
+            return;
+        }
+        match encode_wav(&speech) {
+            e: DictError => {
+                self.state = .Error;
+                self.reason = e.show();
+                return;
+            },
+            wav: u8[] => {
+                self.last_wav = wav;
+            }
+        }
+        if !self.probe.ready() {
+            self.state = .Degraded;
+            self.reason = self.probe.missing();
+            return;
+        }
+        match self.transcribe() {
+            e: DictError => {
+                self.state = .Error;
+                self.reason = e.show();
+            },
+            text: string => {
+                self.transcript = text;
+                self.state = .Idle;
+            }
+        }
+    }
+
+    fn transcribe(&mut self) -> DictError!string {
+        if self.server == 0 {
+            mut out := ffi_media::PtrOut { val: 0 };
+            mut rc: i32 = 0;
+            unsafe {
+                rc = ffi_media::borg_dict_server_open(
+                    self.probe.rt,
+                    1,
+                    SERVER_STARTUP_MS,
+                    &mut out
+                );
+            }
+            if (rc != ffi_media::BORG_OK) || (out.val == 0) {
+                return DictError::Media(f"starting parakeet-server: {status_text(rc)}");
+            }
+            self.server = out.val;
+        }
+        mut base := u8[];
+        mut model := u8[];
+        unsafe {
+            base = ffi_media::borg_dict_server_base_url(self.server).to_bytes();
+            model = ffi_media::borg_dict_model_name(self.probe.rt.model).to_bytes();
+        }
+        base_c := cstring(&base);
+        model_c := cstring(&model);
+        mut result: ffi_media::BorgDictResult;
+        mut rc: i32 = 0;
+        mut text := u8[];
+        unsafe {
+            rc = ffi_media::borg_dict_transcribe_wav(
+                base_c.cstr(),
+                model_c.cstr(),
+                CPtr::null(),
+                &self.last_wav,
+                TRANSCRIBE_TIMEOUT_MS,
+                &mut result
+            );
+            if rc == ffi_media::BORG_OK {
+                text = result.text.to_vec<u8>(c_strlen(result.text));
+                ffi_media::borg_dict_result_free(&mut result);
+            }
+        }
+        if rc != ffi_media::BORG_OK {
+            return DictError::Media(f"transcription failed: {status_text(rc)}");
+        }
+        text.text()
+    }
+
+    // Leaves Degraded/Error for Idle (the next press retries anyway).
+    pub fn reset(&mut self) {
+        if self.is(.Degraded) || self.is(.Error) {
+            self.state = .Idle;
+            self.reason = "".to_string();
+        }
+    }
+
+    // Stops the recorder and the dictation server this controller opened.
+    pub fn shutdown(&mut self) {
+        self.stop_capture();
+        if self.server != 0 {
+            unsafe {
+                ffi_media::borg_dict_server_close(self.server);
+            }
+            self.server = 0;
+        }
+        self.state = .Idle;
+    }
+}

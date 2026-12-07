@@ -1,0 +1,1504 @@
+// Live checks for tool_cua and tool_dictation.
+//
+// CUA: this binary re-executes itself as a mock `borg-display` (started by
+// tool_cua::start_display, so the sidecar spawn/readiness/teardown path is the real one) serving
+// the NDJSON control protocol of crates/borg-display/src/control.rs over a Unix socket, and as a
+// mock Wayland app that `launch` starts on the private display. The consequential-action gate is
+// exercised end to end against the live socket.
+//
+// Dictation: synthesized silence/sine PCM through libborg_media's level meter, VAD, trimming and
+// WAV codec, and the push-to-talk/toggle state machine with missing model weights.
+module tools_cua_dict_test;
+
+use env;
+use ffi_media;
+use ffi_sys;
+use fs;
+use json;
+use math;
+use process;
+use time;
+use tool_cua;
+use tool_dictation;
+use tool_registry;
+
+extern "C" lib "c" as "poll" fn c_poll(fds: CMutPtr, count: u64, timeout: i32) -> i32;
+extern "C" lib "c" as "send" fn c_send(fd: i32, data: &[u8], flags: i32) -> i64;
+extern "C" lib "c" as "recv" fn c_recv(fd: i32, buffer: &mut [u8], flags: i32) -> i64;
+extern "C" lib "c" as "write" fn c_write(fd: i32, data: &[u8]) -> i64;
+
+struct Tally {
+    pass: u64,
+    fail: u64
+}
+
+fn check(t: &mut Tally, ok: bool, what: &str) {
+    if ok {
+        t.pass += 1;
+    } else {
+        t.fail += 1;
+        println("FAIL {}", what);
+    }
+}
+
+fn mono_ms() -> u64 {
+    mut ms: u64 = 0;
+    unsafe {
+        ms = ffi_sys::borg_mono_ms();
+    }
+    ms
+}
+
+fn wall_ms() -> i64 {
+    mut ms: i64 = 0;
+    unsafe {
+        ms = ffi_sys::borg_wall_ms();
+    }
+    ms
+}
+
+fn cstring(text: &[u8]) -> u8[] {
+    mut out := text.copy();
+    out.push(0);
+    out
+}
+
+fn dirname(path: &[u8]) -> u8[] {
+    mut cut: u64 = 0;
+    for i, b in path {
+        if b == '/' {
+            cut = i;
+        }
+    }
+    path[0..cut].copy()
+}
+
+fn member(key: &str, value: json::Value) -> json::Member {
+    json::Member { key: key.to_string(), value: value }
+}
+
+fn jstr(s: &[u8]) -> json::Value {
+    json::Value::Str(s.text())
+}
+
+fn obj(members: json::Member[]) -> json::Value {
+    json::Value::Object(members)
+}
+
+fn get_i64(v: &json::Value, key: &str) -> i64 {
+    let Some(f) = v.get(key.bytes()) else {
+        return -1;
+    };
+    if let Some(n) = f.as_i64() {
+        return n;
+    }
+    (f.as_f64() ?? -1.0).i64()
+}
+
+fn get_f64(v: &json::Value, key: &str) -> f64 {
+    let Some(f) = v.get(key.bytes()) else {
+        return -1.0;
+    };
+    f.as_f64() ?? -1.0
+}
+
+fn get_str(v: &json::Value, key: &str) -> string {
+    let Some(f) = v.get(key.bytes()) else {
+        return "".to_string();
+    };
+    let Some(s) = f.as_str() else {
+        return "".to_string();
+    };
+    s.text()
+}
+
+fn get_bool(v: &json::Value, key: &str) -> bool {
+    let Some(f) = v.get(key.bytes()) else {
+        return false;
+    };
+    f.as_bool() == Some(true)
+}
+
+// pollfd entries for `fds`; returns each revents.
+fn poll_many(fds: &i64[], timeout_ms: i32) -> u64[] {
+    mut buf := u8[0; 8 * fds.len()];
+    for i, fd in fds {
+        v := fd.*.u64();
+        buf[8 * i] = (v & 255).u8();
+        buf[8 * i + 1] = ((v >> 8) & 255).u8();
+        buf[8 * i + 2] = ((v >> 16) & 255).u8();
+        buf[8 * i + 3] = ((v >> 24) & 255).u8();
+        buf[8 * i + 4] = 1;
+    }
+    unsafe {
+        c_poll(buf.cptr_mut(), fds.len(), timeout_ms);
+    }
+    mut out := u64[];
+    for i in fds.len() {
+        out.push(buf[8 * i + 6].u64() + 256 * buf[8 * i + 7].u64());
+    }
+    out
+}
+
+fn send_all(fd: i64, data: &[u8]) -> bool {
+    mut off: u64 = 0;
+    while off < data.len() {
+        mut n: i64 = 0;
+        unsafe {
+            n = c_send(fd.i32(), &data[off..], 16384);
+        }
+        if n <= 0 {
+            if n < 0 {
+                time::sleep_ms(1);
+                continue;
+            }
+            return false;
+        }
+        off += n.u64();
+    }
+    true
+}
+
+// ---------- mock borg-display ----------
+
+struct MockWindow {
+    id: u64,
+    title: string,
+    app_id: string,
+    pid: u64,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    fd: i64
+}
+
+struct AppConn {
+    fd: i64,
+    pid: u64,
+    buf: u8[]
+}
+
+struct Mock {
+    width: i64,
+    height: i64,
+    windows: MockWindow[],
+    focused: u64,
+    next_id: u64,
+    requests: i64,
+    buttons: json::Value[],
+    keys: json::Value[],
+    axes: json::Value[],
+    typed: string,
+    px: f64,
+    py: f64,
+    start: u64
+}
+
+fn window_json(w: &MockWindow, focused: u64) -> json::Value {
+    mut pid := json::Value::Null;
+    if w.pid != 0 {
+        pid = json::Value::Int(w.pid.i64());
+    }
+    obj(
+        json::Member[
+            member("id", json::Value::Int(w.id.i64())),
+            member("title", jstr(w.title.bytes())),
+            member("app_id", jstr(w.app_id.bytes())),
+            member("pid", pid),
+            member(
+                "bounds",
+                obj(
+                    json::Member[
+                        member("x", json::Value::Int(w.x)),
+                        member("y", json::Value::Int(w.y)),
+                        member("width", json::Value::Int(w.w)),
+                        member("height", json::Value::Int(w.h))
+                    ]
+                )
+            ),
+            member("focused", json::Value::Bool(w.id == focused))
+        ]
+    )
+}
+
+// An RGBA image as PNG: a gradient, or (noise) random bytes that do not compress.
+fn mock_png(w: u32, h: u32, noise: bool) -> u8[] {
+    mut px := u8[0; (w * h * 4).u64()];
+    mut seed: u32 = 2463534242;
+    mut i: u64 = 0;
+    while i < px.len() {
+        if noise {
+            seed = seed ^ (seed << 13);
+            seed = seed ^ (seed >> 17);
+            seed = seed ^ (seed << 5);
+            px[i] = (seed & 255).u8();
+            px[i + 1] = ((seed >> 8) & 255).u8();
+            px[i + 2] = ((seed >> 16) & 255).u8();
+            px[i + 3] = ((seed >> 24) & 255).u8();
+        } else {
+            p := i / 4;
+            px[i] = ((p % w.u64()) & 255).u8();
+            px[i + 1] = ((p / w.u64()) & 255).u8();
+            px[i + 2] = 128;
+            px[i + 3] = 255;
+        }
+        i += 4;
+    }
+    mut buf: ffi_media::BorgBuf;
+    unsafe {
+        img := ffi_media::BorgImg { width: w, height: h, rgba: px.cptr_mut() };
+        ffi_media::borg_img_encode_png(img, &mut buf);
+    }
+    ffi_media::take_buf(&mut buf)
+}
+
+fn find_window(m: &Mock, req: &json::Value) -> u64? {
+    id := get_i64(req, "window");
+    for i, w in &m.windows {
+        if w.id.i64() == id {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn handle(m: &mut Mock, req: &json::Value) -> json::Value {
+    m.requests += 1;
+    op := get_str(req, "op");
+    now := (mono_ms() - m.start).i64();
+    match op.bytes() {
+        "info" => {
+            return ok(
+                obj(
+                    json::Member[
+                        member("renderer_lost", json::Value::Bool(false)),
+                        member("reset_detection", json::Value::Bool(false)),
+                        member("renderer_error", json::Value::Null),
+                        member("width", json::Value::Int(m.width)),
+                        member("height", json::Value::Int(m.height)),
+                        member("gl_renderer", jstr(b"mock")),
+                        member("hardware", json::Value::Bool(false)),
+                        member("dmabuf", json::Value::Bool(false)),
+                        member(
+                            "pointer",
+                            obj(
+                                json::Member[
+                                    member("x", json::Value::Float(m.px)),
+                                    member("y", json::Value::Float(m.py))
+                                ]
+                            )
+                        ),
+                        member("pointer_constraint", json::Value::Null),
+                        member("requests", json::Value::Int(m.requests)),
+                        member("buttons", json::Value::Array(clone_all(&m.buttons))),
+                        member("keys", json::Value::Array(clone_all(&m.keys))),
+                        member("axes", json::Value::Array(clone_all(&m.axes))),
+                        member("typed", jstr(m.typed.bytes()))
+                    ]
+                )
+            );
+        },
+        "windows" => {
+            mut items := json::Value[];
+            for w in &m.windows {
+                items.push(window_json(w, m.focused));
+            }
+            return ok(obj(json::Member[member("windows", json::Value::Array(items))]));
+        },
+        "focus" => {
+            let Some(i) = find_window(m, req) else {
+                return fail("unknown or closed window; list windows again");
+            };
+            m.focused = m.windows[i].id;
+            return ok(obj(json::Member[member("focused", json::Value::Int(m.focused.i64()))]));
+        },
+        "close" => {
+            let Some(i) = find_window(m, req) else {
+                return fail("unknown or closed window; list windows again");
+            };
+            id := m.windows[i].id;
+            m.windows.remove(i);
+            return ok(obj(json::Member[member("closing", json::Value::Int(id.i64()))]));
+        },
+        "pointer_move" => {
+            if req.get(b"dx") != None {
+                m.px = m.px + get_f64(req, "dx");
+                m.py = m.py + get_f64(req, "dy");
+            } else {
+                x := get_f64(req, "x");
+                y := get_f64(req, "y");
+                if (x < 0.0) || (y < 0.0) || (x >= m.width.f64()) || (y >= m.height.f64()) {
+                    return fail("point is outside the private display");
+                }
+                m.px = x;
+                m.py = y;
+            }
+            return ok(obj(json::Member[]));
+        },
+        "button" => {
+            pressed := get_bool(req, "pressed");
+            if pressed {
+                // The display focuses the window under the pointer on press.
+                for w in &m.windows {
+                    if (m.px >= w.x.f64())
+                        && (m.py >= w.y.f64())
+                        && (m.px < (w.x + w.w).f64())
+                        && (m.py < (w.y + w.h).f64()) {
+                        m.focused = w.id;
+                    }
+                }
+            }
+            m
+                .buttons
+                .push(
+                    obj(
+                        json::Member[
+                            member("code", json::Value::Int(get_i64(req, "code"))),
+                            member("pressed", json::Value::Bool(pressed)),
+                            member("x", json::Value::Float(m.px)),
+                            member("y", json::Value::Float(m.py))
+                        ]
+                    )
+                );
+            return ok(obj(json::Member[]));
+        },
+        "axis" => {
+            m
+                .axes
+                .push(
+                    obj(
+                        json::Member[
+                            member("dx", json::Value::Int(get_i64(req, "dx"))),
+                            member("dy", json::Value::Int(get_i64(req, "dy")))
+                        ]
+                    )
+                );
+            return ok(obj(json::Member[]));
+        },
+        "key" => {
+            m
+                .keys
+                .push(
+                    obj(
+                        json::Member[
+                            member("code", json::Value::Int(get_i64(req, "code"))),
+                            member("pressed", json::Value::Bool(get_bool(req, "pressed"))),
+                            member("t", json::Value::Int(now))
+                        ]
+                    )
+                );
+            return ok(obj(json::Member[]));
+        },
+        "type" => {
+            text := get_str(req, "text");
+            m.typed = m.typed + &text;
+            return ok(obj(json::Member[member("typed", json::Value::Int(text.len().i64()))]));
+        },
+        "screenshot" => {
+            path := get_str(req, "path");
+            mut w := m.width.u32();
+            mut h := m.height.u32();
+            mut noise := true;
+            if req.get(b"window") != None {
+                if find_window(m, req) == None {
+                    return fail("unknown or closed window; list windows again");
+                }
+                w = 64;
+                h = 48;
+                noise = false;
+            }
+            png := mock_png(w, h, noise);
+            match fs::write(path.bytes(), &png) {
+                e: fs::Error => {
+                    return fail("creating the screenshot file");
+                },
+                _ => {}
+            }
+            return ok(
+                obj(
+                    json::Member[
+                        member("path", jstr(path.bytes())),
+                        member("width", json::Value::Int(w.i64())),
+                        member("height", json::Value::Int(h.i64()))
+                    ]
+                )
+            );
+        },
+        _ => {
+            return fail(f"unsupported op {op}");
+        }
+    }
+}
+
+fn clone_all(v: &json::Value[]) -> json::Value[] {
+    mut out := json::Value[];
+    for x in v {
+        out.push(json::parse(json::to_text(x).bytes()) ?? json::Value::Null);
+    }
+    out
+}
+
+fn ok(result: json::Value) -> json::Value {
+    obj(json::Member[member("ok", json::Value::Bool(true)), member("result", result)])
+}
+
+fn fail(msg: &str) -> json::Value {
+    obj(json::Member[member("ok", json::Value::Bool(false)), member("error", jstr(msg.bytes()))])
+}
+
+fn listen(path: &[u8]) -> i64 {
+    c := cstring(path);
+    mut out := ffi_sys::FdOut { val: -1 };
+    unsafe {
+        ffi_sys::borg_ipc_listen(c.cstr(), &mut out);
+    }
+    out.val
+}
+
+fn accept(fd: i64) -> (i64, u64) {
+    mut c := ffi_sys::FdOut { val: -1 };
+    mut uid := ffi_sys::U32Out { val: 0 };
+    mut pid := ffi_sys::U32Out { val: 0 };
+    unsafe {
+        ffi_sys::borg_ipc_accept(fd, &mut c, &mut uid, &mut pid);
+    }
+    (c.val, pid.val.u64())
+}
+
+fn read_some(fd: i64, into: &mut u8[]) -> bool {
+    mut chunk := u8[0; 65536];
+    mut n: i64 = 0;
+    unsafe {
+        n = c_recv(fd.i32(), &mut chunk, 0);
+    }
+    if n <= 0 {
+        return n < 0;
+    }
+    into.append(&chunk[0..n.u64()]);
+    true
+}
+
+fn take_line(buf: &mut u8[]) -> u8[]? {
+    mut at: u64? = None;
+    for i, b in &buf {
+        if b == '\n' {
+            at = Some(i);
+            break;
+        }
+    }
+    let Some(i) = at else {
+        return None;
+    };
+    line := buf[0..i].copy();
+    rest := buf[i + 1..].copy();
+    buf.* = rest;
+    Some(line)
+}
+
+// `borg-display --socket NAME --control PATH --size WxH`, protocol per control.rs: the first
+// control connection is the owner and the display exits when it closes; a request line over 256 KiB
+// drops the connection.
+fn mock_display(args: &string[]) {
+    mut socket := "".to_string();
+    mut control := "".to_string();
+    mut width: i64 = 1920;
+    mut height: i64 = 1080;
+    mut i: u64 = 1;
+    while i + 1 < args.len() {
+        flag := args[i].text();
+        value := args[i + 1].text();
+        if flag == "--socket" {
+            socket = value;
+        } else if flag == "--control" {
+            control = value;
+        } else if flag == "--size" {
+            parts := value.bytes().split_byte('x');
+            width = parts[0].text().parse_i64() ?? 0;
+            height = parts[1].text().parse_i64() ?? 0;
+        }
+        i += 2;
+    }
+    runtime := process::var(b"XDG_RUNTIME_DIR") ?? dirname(&dirname(control.bytes()));
+    wayland := f"{runtime.text()}/{socket}";
+    control_fd := listen(control.bytes());
+    wayland_fd := listen(wayland.bytes());
+    if (control_fd < 0) || (wayland_fd < 0) {
+        process::exit(3);
+    }
+    ready := obj(
+        json::Member[
+            member("ready", json::Value::Bool(true)),
+            member("reset_detection", json::Value::Bool(false)),
+            member("renderer_lost", json::Value::Bool(false)),
+            member("renderer_error", json::Value::Null),
+            member("wayland_display", jstr(socket.bytes())),
+            member("control", jstr(control.bytes())),
+            member("width", json::Value::Int(width)),
+            member("height", json::Value::Int(height)),
+            member("gl_renderer", jstr(b"mock")),
+            member("render_node", json::Value::Null),
+            member("hardware", json::Value::Bool(false)),
+            member("dmabuf", json::Value::Bool(false))
+        ]
+    );
+    line := json::to_text(&ready) + "\n";
+    unsafe {
+        c_write(1, line.bytes());
+    }
+    mut m := Mock {
+        width: width,
+        height: height,
+        windows: MockWindow[
+            MockWindow {
+                id: 1,
+                title: "Terminal".to_string(),
+                app_id: "foot".to_string(),
+                pid: 0,
+                x: 0,
+                y: 0,
+                w: 800,
+                h: 600,
+                fd: -1,
+            },
+            MockWindow {
+                id: 2,
+                title: "Send Payment".to_string(),
+                app_id: "bank".to_string(),
+                pid: 0,
+                x: 900,
+                y: 100,
+                w: 300,
+                h: 300,
+                fd: -1,
+            }
+        ],
+        focused: 1,
+        next_id: 10,
+        requests: 0,
+        buttons: json::Value[],
+        keys: json::Value[],
+        axes: json::Value[],
+        typed: "".to_string(),
+        px: 0.0,
+        py: 0.0,
+        start: mono_ms(),
+    };
+    mut owner: i64 = -1;
+    mut owner_buf := u8[];
+    mut apps := AppConn[];
+    deadline := mono_ms() + 120000;
+    while mono_ms() < deadline {
+        mut fds := i64[control_fd, wayland_fd];
+        polled_owner := owner;
+        if owner >= 0 {
+            fds.push(owner);
+        }
+        for a in &apps {
+            fds.push(a.fd);
+        }
+        rev := poll_many(&fds, 1000);
+        if rev[0] != 0 {
+            (c, _pid) := accept(control_fd);
+            if (c >= 0) && (owner < 0) {
+                owner = c;
+            } else if c >= 0 {
+                unsafe {
+                    ffi_sys::borg_fd_close(c);
+                }
+            }
+        }
+        polled_apps := apps.len();
+        if rev[1] != 0 {
+            (c, pid) := accept(wayland_fd);
+            if c >= 0 {
+                apps.push(AppConn { fd: c, pid: pid, buf: u8[] });
+            }
+        }
+        mut base: u64 = 2;
+        if polled_owner >= 0 {
+            base = 3;
+            if rev[2] != 0 {
+                if !read_some(owner, &mut owner_buf) {
+                    break;
+                }
+                if (owner_buf.len() > 262144) {
+                    break;
+                }
+                loop {
+                    let Some(l) = take_line(&mut owner_buf) else {
+                        break;
+                    };
+                    mut reply := fail("invalid JSON");
+                    match json::parse(&l) {
+                        e: json::Error => {},
+                        req: json::Value => {
+                            reply = handle(&mut m, &req);
+                        }
+                    }
+                    out := json::to_text(&reply) + "\n";
+                    if !send_all(owner, out.bytes()) {
+                        process::exit(0);
+                    }
+                }
+            }
+        }
+        mut k: u64 = 0;
+        mut gone := u64[];
+        for a in &mut apps {
+            if (k < polled_apps) && (rev[base + k] != 0) {
+                if !read_some(a.fd, &mut a.buf) {
+                    gone.push(a.fd.u64());
+                } else if let Some(l) = take_line(&mut a.buf) {
+                    parts := l.split_byte('\t');
+                    m
+                        .windows
+                        .push(
+                            MockWindow {
+                                id: m.next_id,
+                                title: parts[0].text(),
+                                app_id: parts[1].text(),
+                                pid: a.pid,
+                                x: 100,
+                                y: 650,
+                                w: 300,
+                                h: 200,
+                                fd: a.fd,
+                            }
+                        );
+                    m.focused = m.next_id;
+                    m.next_id += 1;
+                }
+            }
+            k += 1;
+        }
+        for g in &gone {
+            mut j: u64 = 0;
+            while j < m.windows.len() {
+                if m.windows[j].fd == g.*.i64() {
+                    m.windows.remove(j);
+                } else {
+                    j += 1;
+                }
+            }
+            mut a: u64 = 0;
+            while a < apps.len() {
+                if apps[a].fd == g.*.i64() {
+                    unsafe {
+                        ffi_sys::borg_fd_close(apps[a].fd);
+                    }
+                    apps.remove(a);
+                } else {
+                    a += 1;
+                }
+            }
+        }
+    }
+    fs::remove_file(wayland.bytes()) ?? ();
+    process::exit(0);
+}
+
+// A Wayland client stand-in: connects to $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY, announces
+// `title \t XDG_SESSION_TYPE \t DISPLAY`, and stays until the display or a signal ends it.
+fn mock_app(title: &string) {
+    runtime := process::var(b"XDG_RUNTIME_DIR") ?? u8[];
+    display := process::var(b"WAYLAND_DISPLAY") ?? u8[];
+    session := process::var(b"XDG_SESSION_TYPE") ?? u8[];
+    x11 := process::var(b"DISPLAY") ?? b"-".copy();
+    path := cstring(f"{runtime.text()}/{display.text()}".bytes());
+    mut out := ffi_sys::FdOut { val: -1 };
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_sys::borg_ipc_connect(path.cstr(), &mut out);
+    }
+    if rc < 0 {
+        process::exit(4);
+    }
+    hello := f"{title}\t{session.text()}\t{x11.text()}\n";
+    send_all(out.val, hello.bytes());
+    mut sink := u8[];
+    loop {
+        rev := poll_many(&i64[out.val], 1000);
+        if (rev[0] != 0) && !read_some(out.val, &mut sink) {
+            break;
+        }
+    }
+    process::exit(0);
+}
+
+// ---------- CUA tests ----------
+
+fn secret() -> u8[] {
+    mut s := u8[];
+    for i in 32 {
+        s.push((i * 7 + 3).u8());
+    }
+    s
+}
+
+fn info(c: &mut tool_cua::CuaClient) -> json::Value {
+    out := c.execute(&tool_cua::call_ctx(b"info"), b"capabilities", &obj(json::Member[]))
+        ?? return json::Value::Null;
+    let Some(d) = out.result.get(b"display") else {
+        return json::Value::Null;
+    };
+    json::parse(json::to_text(d).bytes()) ?? json::Value::Null
+}
+
+fn count(v: &json::Value, key: &str) -> u64 {
+    let Some(f) = v.get(key.bytes()) else {
+        return 0;
+    };
+    f.len()
+}
+
+// Runs `op` and answers the refusal reason, or "" when it ran (other errors are printed).
+fn refusal(
+    c: &mut tool_cua::CuaClient,
+    ctx: &tool_cua::CallCtx,
+    op: &str,
+    args: &json::Value
+) -> string {
+    match c.execute(ctx, op.bytes(), args) {
+        e: tool_cua::CuaError => {
+            if e.is_refused() {
+                return e.show();
+            }
+            println("  {} failed: {}", op, e.show());
+            return "not refused".to_string();
+        },
+        _ => {
+            return "".to_string();
+        }
+    }
+}
+
+fn refused_with(
+    c: &mut tool_cua::CuaClient,
+    ctx: &tool_cua::CallCtx,
+    op: &str,
+    args: &json::Value,
+    needle: &str
+) -> bool {
+    why := refusal(c, ctx, op, args);
+    if !why.contains(needle) || (why.len() == 0) {
+        println("  {}: {}", op, why);
+        return false;
+    }
+    true
+}
+
+fn runs(
+    c: &mut tool_cua::CuaClient,
+    ctx: &tool_cua::CallCtx,
+    op: &str,
+    args: &json::Value
+) -> bool {
+    refusal(c, ctx, op, args).len() == 0
+}
+
+fn confirmed(call: &str, mac: [32]u8, approved_ms: i64, ttl_ms: i64) -> tool_cua::CallCtx {
+    mut ctx := tool_cua::call_ctx(call.bytes());
+    ctx.confirmation = Some(
+        tool_cua::Confirmation { mac: mac, approved_ms: approved_ms, ttl_ms: ttl_ms }
+    );
+    ctx
+}
+
+fn cua_tests(t: &mut Tally) {
+    exe := process::executable();
+    mut me: ffi_sys::BorgProcId;
+    unsafe {
+        ffi_sys::borg_proc_self_id(&mut me);
+    }
+    pid := me.pid;
+    dir := f"/tmp/borg-cua-test-{pid}";
+    fs::remove_dir_all(dir.bytes()) ?? ();
+    fs::create_dir_all(dir.bytes()) ?? ();
+
+    // Oversized NDJSON is refused before anything is written.
+    mut big := u8[];
+    for _ in 270000 {
+        big.push('a');
+    }
+    huge := obj(json::Member[member("op", jstr(b"type")), member("text", jstr(&big))]);
+    match tool_cua::encode_request(&huge) {
+        e: tool_cua::CuaError => {
+            check(t, e.show().contains("262144-byte"), "oversized request rejected before send");
+        },
+        _ => {
+            check(t, false, "oversized request rejected before send");
+        }
+    }
+    fits := obj(json::Member[member("op", jstr(b"type")), member("text", jstr(&big[0..262000]))]);
+    match tool_cua::encode_request(&fits) {
+        line: u8[] => {
+            check(
+                t,
+                (line.len() <= tool_cua::MAX_REQUEST) && (line[line.len() - 1] == '\n'),
+                "request under the cap is one line"
+            );
+        },
+        _ => {
+            check(t, false, "request under the cap is one line");
+        }
+    }
+
+    mut opts := tool_cua::default_display_options();
+    opts.bin = exe.text();
+    opts.runtime_dir = dir.text();
+    opts.width = 1280;
+    opts.height = 960;
+    mut sidecar: tool_cua::Sidecar;
+    match tool_cua::start_display(&opts) {
+        e: tool_cua::CuaError => {
+            check(t, false, f"start_display: {e.show()}".bytes().to_str() ?? "start_display");
+            return;
+        },
+        s: tool_cua::Sidecar => {
+            sidecar = s;
+        }
+    }
+    check(t, sidecar.wayland_display.starts_with(b"borg-private-"), "sidecar wayland display name");
+    check(t, sidecar.width == 1280 && sidecar.height == 960, "sidecar readiness size");
+    check(t, sidecar.is_running(), "sidecar running");
+    verifier := tool_registry::ConfirmationVerifier::new(&secret())!;
+    approver := tool_registry::ConfirmationVerifier::new(&secret())!;
+    mut c: tool_cua::CuaClient;
+    match sidecar.connect(b"sess-cua", verifier) {
+        e: tool_cua::CuaError => {
+            check(t, false, "owner connection");
+            println("  {}", e.show());
+            sidecar.stop();
+            return;
+        },
+        cl: tool_cua::CuaClient => {
+            c = cl;
+        }
+    }
+    check(t, c.width == 1280, "client learned the display size");
+    none := obj(json::Member[]);
+
+    caps := c.execute(&tool_cua::call_ctx(b"c1"), b"capabilities", &none)!;
+    check(t, json::to_text(&caps.result).contains("\"pointer_click\""), "capabilities lists ops");
+    health := c.execute(&tool_cua::call_ctx(b"c2"), b"health", &none)!;
+    check(t, get_bool(&health.result, "healthy"), "health");
+
+    lw := c.execute(&tool_cua::call_ctx(b"c3"), b"list_windows", &none)!;
+    text := json::to_text(&lw.result);
+    check(
+        t,
+        text.contains("\"pd:1\"") && text.contains("\"Send Payment\""),
+        "list_windows exposes pd: handles"
+    );
+
+    // launch: env scrubbed, pointed at the private display, window found by pid.
+    bad_env := obj(
+        json::Member[
+            member("argv", json::Value::Array(json::Value[jstr(&exe)])),
+            member("env", obj(json::Member[member("DISPLAY", jstr(b":0"))]))
+        ]
+    );
+    match c.execute(&tool_cua::call_ctx(b"c4"), b"launch", &bad_env) {
+        e: tool_cua::CuaError => {
+            check(t, e.show().contains("DISPLAY"), "launch refuses seat env");
+        },
+        _ => {
+            check(t, false, "launch refuses seat env");
+        }
+    }
+    launch := obj(
+        json::Member[
+            member(
+                "argv",
+                json::Value::Array(
+                    json::Value[jstr(&exe), jstr(b"--mock-app"), jstr(b"Mock Editor")]
+                )
+            ),
+            member("wait_ms", json::Value::Int(5000))
+        ]
+    );
+    mut app_pid: i64 = 0;
+    match c.execute(&tool_cua::call_ctx(b"c5"), b"launch", &launch) {
+        e: tool_cua::CuaError => {
+            check(t, false, "launch");
+            println("  {}", e.show());
+        },
+        out: tool_cua::CuaOutcome => {
+            app_pid = get_i64(&out.result, "pid");
+            let Some(w) = out.result.get(b"window") else {
+                check(t, false, "launch window");
+                return;
+            };
+            check(t, get_str(w, "title") == "Mock Editor", "launched window found by pid");
+            check(t, get_str(w, "app_id") == "wayland", "app sees XDG_SESSION_TYPE=wayland");
+            check(t, get_i64(w, "pid") == app_pid, "launched window pid");
+        }
+    }
+
+    // pointer_click on a plain window: free, window-relative coordinates.
+    click := obj(
+        json::Member[
+            member("window_id", jstr(b"pd:1")),
+            member("x", json::Value::Int(10)),
+            member("y", json::Value::Int(20))
+        ]
+    );
+    check(
+        t,
+        runs(&mut c, &tool_cua::call_ctx(b"c6"), "pointer_click", &click),
+        "pointer_click on Terminal"
+    );
+    st := info(&mut c);
+    check(t, count(&st, "buttons") == 2, "click is one press and one release");
+    if let Some(p) = st.get(b"pointer") {
+        check(t, (get_i64(p, "x") == 10) && (get_i64(p, "y") == 20), "click lands at the point");
+    }
+
+    // key with hold_ms: press in order, hold, release in reverse.
+    keys := obj(
+        json::Member[member("keys", jstr(b"ctrl+s")), member("hold_ms", json::Value::Int(150))]
+    );
+    check(t, runs(&mut c, &tool_cua::call_ctx(b"c7"), "key", &keys), "key ctrl+s");
+    st2 := info(&mut c);
+    if let Some(list) = st2.get(b"keys") {
+        let Some(ks) = list.as_array() else {
+            check(t, false, "key log");
+            return;
+        };
+        ok := ks.len()
+            == 4
+            && (get_i64(&ks[0], "code") == 29)
+            && get_bool(&ks[0], "pressed")
+            && (get_i64(&ks[1], "code") == 31)
+            && (get_i64(&ks[2], "code") == 31)
+            && !get_bool(&ks[2], "pressed")
+            && (get_i64(&ks[3], "code") == 29);
+        check(t, ok, "chord order ctrl down, s down, s up, ctrl up");
+        if ks.len() == 4 {
+            held := get_i64(&ks[2], "t") - get_i64(&ks[1], "t");
+            check(
+                t,
+                held >= 140,
+                f"hold_ms holds the key (held {held} ms)".bytes().to_str() ?? "hold"
+            );
+        }
+    }
+
+    typed := obj(json::Member[member("text", jstr("héllo wörld\n".bytes()))]);
+    check(t, runs(&mut c, &tool_cua::call_ctx(b"c8"), "type_text", &typed), "type_text");
+    check(
+        t,
+        get_str(&info(&mut c), "typed") == "héllo wörld\n",
+        "type_text reaches the display verbatim"
+    );
+
+    scroll := obj(
+        json::Member[member("dy", json::Value::Int(240)), member("dx", json::Value::Int(-30))]
+    );
+    check(t, runs(&mut c, &tool_cua::call_ctx(b"c9"), "scroll", &scroll), "scroll");
+    axes := json::to_text(info(&mut c).get(b"axes") ?? &json::Value::Null);
+    check(t, axes == "[{\"dx\":-1,\"dy\":2}]", "scroll px become notches");
+
+    // Screenshots: a small window shot passes through; the full display (incompressible noise,
+    // > 4 MiB) is decoded and downscaled through libborg_media until it fits.
+    wshot := c.execute(
+        &tool_cua::call_ctx(b"c10"),
+        b"screenshot",
+        &obj(json::Member[member("scope", jstr(b"window")), member("window_id", jstr(b"pd:1"))])
+    );
+    match wshot {
+        e: tool_cua::CuaError => {
+            check(t, false, "window screenshot");
+            println("  {}", e.show());
+        },
+        out: tool_cua::CuaOutcome => {
+            check(
+                t,
+                !get_bool(&out.result, "downscaled") && get_i64(&out.result, "width") == 64,
+                "window screenshot kept as is"
+            );
+            check(t, decodes(&out.png, 64, 48), "window screenshot is a real PNG");
+        }
+    }
+    dshot := c.execute(&tool_cua::call_ctx(b"c11"), b"screenshot", &none);
+    match dshot {
+        e: tool_cua::CuaError => {
+            check(t, false, "display screenshot");
+            println("  {}", e.show());
+        },
+        out: tool_cua::CuaOutcome => {
+            w := get_i64(&out.result, "width");
+            h := get_i64(&out.result, "height");
+            check(t, get_bool(&out.result, "downscaled"), "oversize screenshot downscaled");
+            check(t, out.png.len() <= tool_cua::MAX_SCREENSHOT_PNG, "screenshot fits 4 MiB");
+            check(
+                t,
+                (w < 1280) && (w > 600) && (get_i64(&out.result, "source_width") == 1280),
+                "downscale keeps most resolution"
+            );
+            check(t, (w * 960 / 1280 - h) * (w * 960 / 1280 - h) <= 4, "downscale keeps aspect");
+            check(t, decodes(&out.png, w.u32(), h.u32()), "downscaled screenshot decodes");
+        }
+    }
+    leftovers := fs::list_dir(sidecar.dir.bytes()) ?? u8[][];
+    mut shots: u64 = 0;
+    for f in &leftovers {
+        if f.starts_with(b"shot-") {
+            shots += 1;
+        }
+    }
+    check(t, shots == 0, "screenshot files removed");
+
+    // ---- consequential control: the "Send Payment" window ----
+    pay := obj(
+        json::Member[
+            member("window_id", jstr(b"pd:2")),
+            member("x", json::Value::Int(50)),
+            member("y", json::Value::Int(60))
+        ]
+    );
+    before := count(&info(&mut c), "buttons");
+    check(
+        t,
+        refused_with(
+            &mut c,
+            &tool_cua::call_ctx(b"p1"),
+            "pointer_click",
+            &pay,
+            "requires human confirmation"
+        ),
+        "consequential click refused without confirmation"
+    );
+    // A MAC over a different action (other coordinates) does not verify.
+    other := obj(
+        json::Member[
+            member("window_id", jstr(b"pd:2")),
+            member("x", json::Value::Int(51)),
+            member("y", json::Value::Int(60))
+        ]
+    );
+    wrong := approver.approval_mac(&c.action_hash(b"p2", b"pointer_click", &other)!);
+    check(
+        t,
+        refused_with(
+            &mut c,
+            &confirmed("p2", wrong, wall_ms(), 60000),
+            "pointer_click",
+            &pay,
+            "does not match"
+        ),
+        "confirmation for another action hash refused"
+    );
+    // Approved too long ago.
+    old := approver.approval_mac(&c.action_hash(b"p3", b"pointer_click", &pay)!);
+    check(
+        t,
+        refused_with(
+            &mut c,
+            &confirmed("p3", old, wall_ms() - 125000, 120000),
+            "pointer_click",
+            &pay,
+            "expired"
+        ),
+        "expired confirmation refused"
+    );
+    future := approver.approval_mac(&c.action_hash(b"p3b", b"pointer_click", &pay)!);
+    check(
+        t,
+        refused_with(
+            &mut c,
+            &confirmed("p3b", future, wall_ms() + 60000, 60000),
+            "pointer_click",
+            &pay,
+            "future"
+        ),
+        "future-dated confirmation refused"
+    );
+    check(t, count(&info(&mut c), "buttons") == before, "refused clicks never reached the display");
+    good := approver.approval_mac(&c.action_hash(b"p4", b"pointer_click", &pay)!);
+    check(
+        t,
+        runs(&mut c, &confirmed("p4", good, wall_ms(), 60000), "pointer_click", &pay),
+        "valid confirmation accepted once"
+    );
+    st3 := info(&mut c);
+    check(t, count(&st3, "buttons") == before + 2, "confirmed click delivered");
+    if let Some(p) = st3.get(b"pointer") {
+        check(
+            t,
+            (get_i64(p, "x") == 950) && (get_i64(p, "y") == 160),
+            "confirmed click at window origin + point"
+        );
+    }
+    mut nonce_set := false;
+    for b in &c.last_confirmation_nonce {
+        if b.* != 0 {
+            nonce_set = true;
+        }
+    }
+    check(t, nonce_set, "consumed confirmation nonce journaled");
+    check(
+        t,
+        refused_with(
+            &mut c,
+            &confirmed("p4", good, wall_ms(), 60000),
+            "pointer_click",
+            &pay,
+            "already used"
+        ),
+        "replayed confirmation refused"
+    );
+    check(t, count(&info(&mut c), "buttons") == before + 2, "replay never reached the display");
+
+    // Enter on a focused send control, and password fields, are gated too.
+    mut enter_ctx := tool_cua::call_ctx(b"p5");
+    enter_ctx.element_name = "Send".to_string();
+    check(
+        t,
+        refused_with(
+            &mut c,
+            &enter_ctx,
+            "key",
+            &obj(json::Member[member("keys", jstr(b"enter"))]),
+            "requires human confirmation"
+        ),
+        "enter on a Send control refused"
+    );
+    mut pw_ctx := tool_cua::call_ctx(b"p6");
+    pw_ctx.element_role = "PasswordText".to_string();
+    check(
+        t,
+        refused_with(
+            &mut c,
+            &pw_ctx,
+            "clipboard_set",
+            &obj(json::Member[member("text", jstr(b"hunter2"))]),
+            "requires a human"
+        ),
+        "password field is human-only"
+    );
+    drag := obj(
+        json::Member[
+            member("from_x", json::Value::Int(100)),
+            member("from_y", json::Value::Int(100)),
+            member("to_x", json::Value::Int(1000)),
+            member("to_y", json::Value::Int(200))
+        ]
+    );
+    check(
+        t,
+        refused_with(
+            &mut c,
+            &tool_cua::call_ctx(b"p7"),
+            "drag",
+            &drag,
+            "requires human confirmation"
+        ),
+        "drag onto a payment window refused"
+    );
+    // Clicking the bare background has no hit-testable target: fail closed.
+    bare := obj(
+        json::Member[member("x", json::Value::Int(1270)), member("y", json::Value::Int(950))]
+    );
+    check(
+        t,
+        refused_with(
+            &mut c,
+            &tool_cua::call_ctx(b"p8"),
+            "pointer_click",
+            &bare,
+            "requires human confirmation"
+        ),
+        "unresolvable click refused"
+    );
+
+    // Clipboard helpers run as clients of the private display.
+    c
+        .clipboard
+        .paste_argv = string[
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "printf %s \"$WAYLAND_DISPLAY\"".to_string()
+        ];
+    clip_file := f"{dir}/clip.txt";
+    c.clipboard.copy_argv = string["/bin/sh".to_string(), "-c".to_string(), f"cat > {clip_file}"];
+    match c.execute(&tool_cua::call_ctx(b"c12"), b"clipboard_get", &none) {
+        e: tool_cua::CuaError => {
+            check(t, false, "clipboard_get");
+            println("  {}", e.show());
+        },
+        out: tool_cua::CuaOutcome => {
+            check(
+                t,
+                get_str(&out.result, "text") == sidecar.wayland_display,
+                "clipboard_get runs on the private display"
+            );
+        }
+    }
+    check(
+        t,
+        runs(
+            &mut c,
+            &tool_cua::call_ctx(b"c13"),
+            "clipboard_set",
+            &obj(json::Member[member("text", jstr(b"copied text"))])
+        ),
+        "clipboard_set"
+    );
+    check(
+        t,
+        (fs::read(clip_file.bytes()) ?? u8[]) == b"copied text",
+        "clipboard_set feeds the helper"
+    );
+
+    check(
+        t,
+        runs(
+            &mut c,
+            &tool_cua::call_ctx(b"c14"),
+            "close_window",
+            &obj(json::Member[member("window_id", jstr(b"pd:1"))])
+        ),
+        "close_window"
+    );
+    lw2 := c.execute(&tool_cua::call_ctx(b"c15"), b"list_windows", &none)!;
+    check(t, !json::to_text(&lw2.result).contains("\"Terminal\""), "closed window is gone");
+    match c.execute(
+        &tool_cua::call_ctx(b"c16"),
+        b"pointer_move",
+        &obj(json::Member[member("x", json::Value::Int(5000)), member("y", json::Value::Int(1))])
+    ) {
+        e: tool_cua::CuaError => {
+            check(t, e.show().contains("outside"), "point outside the display rejected");
+        },
+        _ => {
+            check(t, false, "point outside the display rejected");
+        }
+    }
+
+    // Teardown: apps terminated, owner connection closed, compositor stopped, directory removed.
+    c.close();
+    check(t, (app_pid > 0) && !fs::alive(app_pid.u64()), "launched app terminated on close");
+    deadline := mono_ms() + 3000;
+    while sidecar.is_running() && (mono_ms() < deadline) {
+        time::sleep_ms(10);
+    }
+    check(t, !sidecar.is_running(), "display exits when the owner disconnects");
+    sidecar.stop();
+    check(t, !fs::exists(sidecar.dir.bytes()), "display directory removed");
+    fs::remove_dir_all(dir.bytes()) ?? ();
+}
+
+fn decodes(png: &u8[], w: u32, h: u32) -> bool {
+    mut img: ffi_media::BorgImg;
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_media::borg_img_decode(png, &mut img);
+    }
+    if rc != ffi_media::BORG_OK {
+        return false;
+    }
+    same := (img.width == w) && (img.height == h);
+    unsafe {
+        ffi_media::borg_img_free(&mut img);
+    }
+    same
+}
+
+// ---------- dictation tests ----------
+
+// 16 kHz s16le: ~-73 dBFS room noise, with a 0.1-amplitude 220 Hz tone in [from, to) frames.
+fn synth(frames: u64, from: u64, to: u64) -> u8[] {
+    mut out := u8[];
+    mut seed: u32 = 12345;
+    for fr in frames {
+        for i in tool_dictation::FRAME_SAMPLES {
+            seed = seed.wrap_mul(1103515245).wrap_add(12345);
+            noise := ((seed >> 16) % 21).i64() - 10;
+            mut s := noise;
+            if (fr >= from) && (fr < to) {
+                n := (fr * tool_dictation::FRAME_SAMPLES + i).f64();
+                s = s
+                    + (0.1 * 32767.0 * (2.0 * math::PI * 220.0 * n / 16000.0).sin()).round().i64();
+            }
+            v := s.wrap_u16();
+            out.push((v & 255).u8());
+            out.push((v >> 8).u8());
+        }
+    }
+    out
+}
+
+fn dictation_tests(t: &mut Tally) {
+    probe := tool_dictation::probe_runtime();
+    println(
+        "  dictation: model {} accel {} installed {} runtime {} recorder {}",
+        probe.model_id,
+        probe.accel,
+        probe.model_installed,
+        probe.runtime_installed,
+        probe.audio_backend
+    );
+    check(t, probe.model_id.starts_with(b"parakeet"), "probe_runtime names the model");
+    check(t, probe.ready() == (probe.missing().len() == 0), "probe ready iff nothing missing");
+
+    pcm := synth(150, 50, 100);
+    quiet := pcm[0..tool_dictation::FRAME_BYTES * 10].copy();
+    loud := pcm[tool_dictation::FRAME_BYTES * 60..tool_dictation::FRAME_BYTES * 70].copy();
+    silence := tool_dictation::level(&quiet);
+    tone := tool_dictation::level(&loud);
+    check(t, silence.rms_dbfs < -60.0, "silence meters below -60 dBFS");
+    check(t, (tone.rms_dbfs > -26.0) && (tone.rms_dbfs < -20.0), "tone meters about -23 dBFS rms");
+    check(t, (tone.peak_dbfs > -21.0) && (tone.peak_dbfs < -19.0), "tone peaks about -20 dBFS");
+
+    mut vad := tool_dictation::VadTracker::new();
+    mut early := false;
+    mut off: u64 = 0;
+    while off < pcm.len() {
+        frame := pcm[off..off + tool_dictation::FRAME_BYTES].copy();
+        speaking := vad.feed_frame(&frame);
+        if speaking && (vad.frames <= 50) {
+            early = true;
+        }
+        off += tool_dictation::FRAME_BYTES;
+    }
+    check(t, !early, "no speech in leading silence");
+    check(t, vad.noise_floor_dbfs() < -60.0, "VAD noise floor tracks the room");
+    onset := vad.onset_frame ?? 0;
+    release := vad.release_frame ?? 0;
+    check(t, (onset >= 50) && (onset <= 52), "VAD onset within the 2-frame attack");
+    check(t, (release >= 110) && (release <= 120), "VAD hangover releases 300 ms after speech");
+
+    trimmed := tool_dictation::trim_silence(&pcm, tool_dictation::TRIM_PAD_MS);
+    frames := trimmed.len() / tool_dictation::FRAME_BYTES;
+    check(t, (frames >= 50) && (frames <= 90), "silence trimmed around the speech");
+    quiet2 := synth(40, 0, 0);
+    check(
+        t,
+        tool_dictation::trim_silence(&quiet2, 200).len() == 0,
+        "pure silence trims to nothing"
+    );
+
+    wav := tool_dictation::encode_wav(&trimmed)!;
+    back := tool_dictation::decode_wav(&wav)!;
+    check(
+        t,
+        (back.format == 1) && (back.channels == 1) && (back.sample_rate == 16000) && (
+            back.bits_per_sample == 16
+        ),
+        "WAV header is 16 kHz mono PCM16"
+    );
+    check(t, back.data == trimmed, "WAV round-trips the samples");
+    match tool_dictation::decode_wav(b"RIFF....nope") {
+        e: tool_dictation::DictError => {
+            check(t, true, "garbage WAV rejected");
+        },
+        _ => {
+            check(t, false, "garbage WAV rejected");
+        }
+    }
+
+    // Push-to-talk with the weights missing: listen, finish into Degraded with the WAV kept.
+    missing := tool_dictation::probe_runtime_for(
+        .ParakeetV2,
+        b"/nonexistent/borg-dict-test/model.gguf"
+    );
+    check(
+        t,
+        !missing.ready() && missing.missing().contains("not installed"),
+        "missing weights detected"
+    );
+    mut d := tool_dictation::Dictation::new(.PushToTalk, missing, false);
+    check(t, d.is(.Idle), "starts idle");
+    d.press();
+    check(t, d.is(.Listening), "ptt press listens");
+    d.press();
+    check(t, d.is(.Listening), "ptt key repeat keeps listening");
+    mut i: u64 = 0;
+    while i < pcm.len() {
+        mut end := i + 1000;
+        if end > pcm.len() {
+            end = pcm.len();
+        }
+        chunk := pcm[i..end].copy();
+        d.feed(&chunk);
+        i = end;
+    }
+    check(t, d.captured_bytes() == pcm.len(), "fed audio captured");
+    check(t, d.vad().onset_frame != None, "controller VAD saw speech");
+    check(t, d.max_peak_dbfs > -21.0, "controller meters the utterance");
+    d.release();
+    check(t, d.is(.Degraded), "release without weights degrades");
+    check(t, d.reason().contains("not installed"), "degraded reason names the weights");
+    kept := tool_dictation::decode_wav(d.last_wav()) ?? tool_dictation::decode_wav(&wav)!;
+    check(
+        t,
+        (d.last_wav().len() > 44) && (kept.data == trimmed),
+        "degraded utterance keeps trimmed WAV"
+    );
+    d.reset();
+    check(t, d.is(.Idle), "reset returns to idle");
+
+    // Cancel drops the utterance.
+    d.press();
+    head := pcm[0..64000].copy();
+    d.feed(&head);
+    d.cancel();
+    check(t, d.is(.Idle) && (d.captured_bytes() == 0), "cancel discards audio");
+    d.release();
+    check(t, d.is(.Idle), "release after cancel stays idle");
+
+    // Toggle: release is ignored, the second press finishes.
+    mut g := tool_dictation::Dictation::new(
+        .Toggle,
+        tool_dictation::probe_runtime_for(.ParakeetV2, b"/nonexistent/borg-dict-test/model.gguf"),
+        false
+    );
+    g.press();
+    g.release();
+    check(t, g.is(.Listening), "toggle ignores release");
+    g.feed(&pcm);
+    g.press();
+    check(t, g.is(.Degraded), "toggle second press finishes");
+    g.press();
+    check(t, g.is(.Listening), "press retries from degraded");
+    g.feed(&quiet2);
+    g.press();
+    check(t, g.is(.Idle) && (g.reason() == "no speech detected"), "silent utterance ends idle");
+    g.press();
+    g.cancel();
+    check(t, g.is(.Idle), "toggle cancel");
+
+    // Live recorder: listening or a clean degraded reason, never a crash.
+    mut live := tool_dictation::Dictation::new(.Toggle, tool_dictation::probe_runtime(), true);
+    live.press();
+    if live.is(.Listening) {
+        live.pump(100);
+        check(t, live.is(.Listening) || live.is(.Error), "live capture pumps");
+    } else {
+        check(t, live.is(.Degraded) && (live.reason().len() > 0), "no recorder degrades cleanly");
+    }
+    live.cancel();
+    live.shutdown();
+    check(t, live.is(.Idle), "live controller shuts down");
+}
+
+fn main() {
+    args := env::args();
+    if (args.len() > 2) && (args[1] == "--socket") {
+        mock_display(&args);
+        return;
+    }
+    if (args.len() > 2) && (args[1] == "--mock-app") {
+        mock_app(&args[2]);
+        return;
+    }
+    mut t := Tally { pass: 0, fail: 0 };
+    cua_tests(&mut t);
+    dictation_tests(&mut t);
+    println("tools_cua_dict_test: {} passed, {} failed", t.pass, t.fail);
+    if t.fail != 0 {
+        process::exit(1);
+    }
+}
