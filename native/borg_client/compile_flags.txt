@@ -2,5 +2,6 @@
 -Wall
 -Wextra
 -I.
+-I../../proto/gen/c
 -I../borg_crypto
 -I../borg_tls

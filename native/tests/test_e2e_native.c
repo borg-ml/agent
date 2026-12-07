@@ -2,8 +2,9 @@
  *
  * Everything runs for real in this process and its children: loopback TCP sockets wrapped in
  * borg_tls (TLS 1.3, X25519MLKEM768, ML-DSA-65 certificate), borg_crypto's hybrid PQC 1-RTT
- * handshake and AEAD frames, borg_client's link/sync engines and SQLite cache, and a minimal
- * borgd peer persisting commands, pi-durable effects and RenderBlocks in borg_store. Also covers
+ * handshake and AEAD frames carrying Borg Protocol v2 Cap'n Proto messages (proto/gen/c),
+ * borg_client's link/sync engines and SQLite cache, and a minimal borgd peer persisting commands,
+ * pi-durable effects and RenderBlocks in borg_store. Also covers
  * borg_store filesystem undo/redo and borg_sys supervision of the Python code-mode worker. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -29,6 +30,7 @@
 
 #include "borg_client.h"
 #include "borg_crypto.h"
+#include "borg_proto.h"
 #include "borg_store.h"
 #include "borg_sys.h"
 #include "borg_tls.h"
@@ -50,10 +52,9 @@
     } while (0)
 
 #define KIND_BLOCK 40u /* borg_store event kind of a RenderBlock mutation in the render journal */
-#define KIND_APP_BULK 200u
-#define KIND_APP_CTL 201u
-#define KIND_APP_FOCUS 202u
-#define BULK_LEN (512u * 1024u)
+#define BULK_CHUNK 4000u /* BlobChunkCmd / BlobChunkEvt data $maxLen */
+#define BULK_CHUNKS 131u
+#define BULK_LEN (BULK_CHUNK * BULK_CHUNKS) /* ~512 KiB */
 #define MAX_BLOCKS 128
 
 static char g_tmp[128];
@@ -266,9 +267,7 @@ static void link_close_server(Link *l) {
 typedef struct {
     uint8_t *p;
     size_t n;
-    uint16_t stream;
-    uint8_t lane, kind, flags;
-    bool snap_fin; /* last chunk of a snapshot: releases the held live deltas */
+    uint8_t lane, kind;
 } OutF;
 
 typedef struct {
@@ -276,8 +275,7 @@ typedef struct {
     size_t head, len, cap;
 } FQ;
 
-static void fq_push(FQ *q, uint8_t lane, uint8_t kind, uint16_t stream, uint8_t flags, const uint8_t *p, size_t n,
-                    bool snap_fin) {
+static void fq_push(FQ *q, uint8_t lane, uint8_t kind, const uint8_t *p, size_t n) {
     if (q->len == q->cap) {
         q->cap = q->cap ? q->cap * 2 : 64;
         q->v = realloc(q->v, q->cap * sizeof(*q->v));
@@ -290,9 +288,6 @@ static void fq_push(FQ *q, uint8_t lane, uint8_t kind, uint16_t stream, uint8_t 
     f->n = n;
     f->lane = lane;
     f->kind = kind;
-    f->stream = stream;
-    f->flags = flags;
-    f->snap_fin = snap_fin;
 }
 static bool fq_empty(const FQ *q) { return q->head == q->len; }
 static void fq_clear(FQ *q) {
@@ -300,12 +295,33 @@ static void fq_clear(FQ *q) {
     q->head = q->len = 0;
 }
 
+/* Finishes a heap builder for `kind` into a Buf. */
+static void finish(BorgBuilder *b, uint8_t kind, Buf *out) {
+    const uint8_t *p;
+    size_t n;
+    OK(borg_builder_finish(b, kind, &p, &n));
+    out->len = 0;
+    buf_add(out, p, n);
+    borg_builder_free(b);
+}
+
 typedef struct {
     uint64_t id, seq;
-    bool del;
-    size_t len;
-    uint8_t data[128];
+    char text[160];
 } Blk;
+
+/* Markdown text of a standalone RenderBlock message; false unless it is a valid markdown block. */
+static bool block_text(const uint8_t *p, size_t n, char *out, size_t cap) {
+    BorgMsg m;
+    if (borg_msg_init(&m, p, n) || borg_msg_validate(&m, &borg_render_block_desc)) return false;
+    BorgRenderBlock rb = {borg_msg_root(&m)};
+    if (borg_render_block_which(rb) != BORG_RENDER_BLOCK_MARKDOWN) return false;
+    BorgText t = borg_markdown_text(borg_render_block_markdown(rb));
+    if (t.len >= cap) return false;
+    memcpy(out, t.ptr, t.len);
+    out[t.len] = 0;
+    return true;
+}
 
 typedef struct {
     const Keys *k;
@@ -318,22 +334,22 @@ typedef struct {
     BorgAeadChannel *ch;
     int stage;          /* 0 ClientHello, 1 ClientFinish, 2 frames */
     Buf rx, wire;
-    FQ q[4], held;
-    uint64_t credit[4], consumed[4];
-    bool subscribed, snap_inflight;
+    FQ q[4];
+    uint64_t credit[4];
+    bool subscribed;
+    uint32_t snap_id;
     /* behaviour */
-    uint32_t withhold_ack_kind; /* drop the COMMAND_ACK of the first command of this kind once */
-    bool stale_snapshot_once;   /* answer the next SUBSCRIBE with a stale snapshot + a gapped delta */
+    uint32_t withhold_ack_kind; /* drop the CommandAck of the first command of this kind once */
+    bool gap_once;              /* resume streaming skips one event -> client seq gap */
     /* observations */
-    uint8_t log_lane[4096], log_kind[4096], log_flags[4096];
+    uint8_t log_lane[4096], log_kind[4096];
     size_t nlog;
     uint8_t cmd_order[16][16];
     size_t ncmds, fresh, dups, acks_sent;
-    int subscribes, snapshot_requests, pongs;
+    int hellos, subscribes;
+    bool hello_resume, last_want;
     uint64_t last_from;
-    Buf bulk_rx;
-    const size_t *client_bulk; /* client's received bulk bytes, sampled when PONG arrives */
-    size_t bulk_at_pong;
+    Buf bulk_rx, approve_token;
     int turn;
 } Srv;
 
@@ -346,11 +362,9 @@ static void srv_conn_reset(Srv *s) {
     s->rx.len = s->wire.len = 0;
     for (int i = 0; i < 4; i++) {
         fq_clear(&s->q[i]);
-        s->credit[i] = 262144;
-        s->consumed[i] = 0;
+        s->credit[i] = 0;
     }
-    fq_clear(&s->held);
-    s->subscribed = s->snap_inflight = false;
+    s->subscribed = false;
 }
 
 static void srv_init(Srv *s, const Keys *k, const char *dir) {
@@ -372,21 +386,24 @@ static void srv_init(Srv *s, const Keys *k, const char *dir) {
 static void srv_free(Srv *s) {
     srv_conn_reset(s);
     for (int i = 0; i < 4; i++) free(s->q[i].v);
-    free(s->held.v);
     buf_free(&s->rx);
     buf_free(&s->wire);
     buf_free(&s->bulk_rx);
+    buf_free(&s->approve_token);
     borg_store_close(s->st);
 }
 
-static void srv_queue(Srv *s, uint8_t lane, uint8_t kind, uint16_t stream, uint8_t flags, const uint8_t *p, size_t n) {
-    fq_push(&s->q[lane], lane, kind, stream, flags, p, n, false);
+/* Queues a daemon -> client message on its kind's lane (compressed when that helps). */
+static void srv_queue(Srv *s, uint8_t kind, const Buf *m) {
+    const BorgMessageInfo *info = borg_message_info(kind);
+    CHECK(info && info->direction == BORG_DIRECTION_DAEMON_TO_CLIENT);
+    fq_push(&s->q[info->lane], info->lane, kind, m->d, m->len);
 }
 
 /* Strict-priority scheduler: seals frames only while the TLS backlog is small, so a newly queued
  * lane-0/1 frame overtakes the rest of a bulk transfer. Lanes 1..3 honour the client's credit. */
 static void srv_sched(Srv *s) {
-    static uint8_t w[65536 + BORG_FRAME_OVERHEAD];
+    static uint8_t w[65536 + BORG_FRAME_OVERHEAD], z[1 << 17];
     while (s->ch && s->wire.len < 16384) {
         FQ *q = NULL;
         for (int lane = 0; lane < 4 && !q; lane++)
@@ -394,23 +411,23 @@ static void srv_sched(Srv *s) {
                 q = &s->q[lane];
         if (!q) return;
         OutF f = q->v[q->head++];
-        if (f.lane) s->credit[f.lane] -= f.n;
+        const uint8_t *p = f.p;
+        size_t n = f.n, zl = 0;
+        uint8_t flags = 0;
+        if (f.lane != BORG_LANE_L3_BULK && n > 512 && borg_zstd_compress(p, n, 3, z, sizeof(z), &zl) == 0 && zl < n) {
+            p = z;
+            n = zl;
+            flags = BORG_FRAME_FLAG_ZSTD;
+        }
+        if (f.lane) s->credit[f.lane] -= n < f.n ? n : f.n;
         size_t wl = 0;
-        OK(borg_aead_seal(s->ch, f.lane, f.kind, f.stream, f.flags, f.p, f.n, w, sizeof(w), &wl));
+        OK(borg_aead_seal(s->ch, f.lane, f.kind, 0, flags, p, n, w, sizeof(w), &wl));
         buf_add(&s->wire, w, wl);
         free(f.p);
-        if (f.snap_fin) {
-            s->snap_inflight = false;
-            for (size_t i = s->held.head; i < s->held.len; i++) {
-                OutF *h = &s->held.v[i];
-                fq_push(&s->q[h->lane], h->lane, h->kind, h->stream, h->flags, h->p, h->n, false);
-            }
-            fq_clear(&s->held);
-        }
     }
 }
 
-/* Folds the render journal after `after` into per-block state (deletes kept) and returns head. */
+/* Folds the render journal after `after` into per-block state and returns head. */
 static size_t srv_fold(Srv *s, uint64_t after, Blk *out, uint64_t *head) {
     static uint8_t buf[1 << 18];
     size_t n = 0;
@@ -441,102 +458,153 @@ static size_t srv_fold(Srv *s, uint64_t after, Blk *out, uint64_t *head) {
                 b->id = id;
             }
             b->seq = seq;
-            b->del = p[8] == BORG_BLOCK_OP_DELETE;
-            b->len = plen - 9;
-            CHECK(b->len <= sizeof(b->data));
-            memcpy(b->data, p + 9, b->len);
+            CHECK(block_text(p + 8, plen - 8, b->text, sizeof(b->text))); /* id LE64 | RenderBlock */
             *head = after = seq;
         }
         if (rc == BORG_OK) return n;
     }
 }
 
-static void srv_delta(Srv *s, uint64_t seq, uint64_t id, bool del, const char *text, uint8_t lane) {
-    uint8_t d[33 + 128];
-    size_t tl = del ? 0 : strlen(text);
-    memcpy(d, s->sid, 16);
-    put64(d + 16, seq);
-    put64(d + 24, id);
-    d[32] = del ? BORG_BLOCK_OP_DELETE : BORG_BLOCK_OP_UPSERT;
-    if (tl) memcpy(d + 33, text, tl);
-    if (s->snap_inflight)
-        fq_push(&s->held, lane, BORG_MSG_DELTA, 0, 0, d, 33 + tl, false);
-    else
-        srv_queue(s, lane, BORG_MSG_DELTA, 0, 0, d, 33 + tl);
+static void srv_commit_msg(Srv *s, uint64_t id, uint64_t seq, const char *text, Buf *m) {
+    BorgBuilder b;
+    borg_builder_init(&b, NULL, 0);
+    BorgRenderBlockCommitBuilder r = borg_render_block_commit_init_root(&b);
+    borg_render_block_commit_set_session_id(r, s->sid, 16);
+    borg_render_block_commit_set_block_id(r, id);
+    borg_render_block_commit_set_seq(r, seq);
+    borg_render_block_commit_set_turn_id(r, (uint64_t)s->turn);
+    BorgMarkdownBuilder md = borg_render_block_init_markdown(borg_render_block_commit_init_block(r));
+    borg_markdown_set_text(md, text, strlen(text));
+    finish(&b, BORG_KIND_RENDER_BLOCK_COMMIT, m);
 }
 
-/* Durably appends a RenderBlock mutation to the render journal and streams it as a live delta. */
+/* Durably appends a RenderBlock (id LE64 | canonical RenderBlock message) to the render journal and
+ * streams it as a live RenderBlockCommit. */
 static uint64_t srv_block(Srv *s, uint64_t id, const char *text, bool live) {
-    uint8_t p[9 + 128];
-    size_t tl = text ? strlen(text) : 0;
-    CHECK(tl <= 128);
-    put64(p, id);
-    p[8] = text ? BORG_BLOCK_OP_UPSERT : BORG_BLOCK_OP_DELETE;
-    if (tl) memcpy(p + 9, text, tl);
+    BorgBuilder b;
+    borg_builder_init(&b, NULL, 0);
+    BorgRenderBlockBuilder rb = {borg_builder_root(&b, BORG_RENDER_BLOCK_DATA_WORDS, BORG_RENDER_BLOCK_POINTERS)};
+    BorgMarkdownBuilder md = borg_render_block_init_markdown(rb);
+    borg_markdown_set_text(md, text, strlen(text));
+    /* A standalone RenderBlock is not a frame kind: write its segment table directly. */
+    CHECK(!b.status && b.used > 8);
+    const uint8_t *blk = b.buf;
+    size_t blen = b.used;
+    put32(b.buf, 0);
+    put32(b.buf + 4, (uint32_t)((b.used - 8) / 8));
+    Buf ev = {0};
+    uint8_t idb[8];
+    put64(idb, id);
+    buf_add(&ev, idb, 8);
+    buf_add(&ev, blk, blen);
+    borg_builder_free(&b);
     BorgCommitResult r;
-    OK(borg_store_append_event(s->st, s->render, KIND_BLOCK, NULL, p, 9 + tl, 0, &r));
-    if (live && s->subscribed) srv_delta(s, r.seq, id, !text, text, BORG_LANE_FOCUSED);
+    OK(borg_store_append_event(s->st, s->render, KIND_BLOCK, NULL, ev.d, ev.len, 0, &r));
+    buf_free(&ev);
+    if (live && s->subscribed) {
+        Buf m = {0};
+        srv_commit_msg(s, id, r.seq, text, &m);
+        srv_queue(s, BORG_KIND_RENDER_BLOCK_COMMIT, &m);
+        buf_free(&m);
+    }
     return r.seq;
 }
 
-static void srv_snapshot(Srv *s, uint64_t from, bool stale) {
+/* SnapshotBegin / SnapshotChunk per block newer than `from` / SnapshotEnd on lane 1. */
+static void srv_snapshot(Srv *s, uint64_t from) {
     static Blk blocks[MAX_BLOCKS];
     uint64_t head = from;
-    size_t nb = stale ? 0 : srv_fold(s, from, blocks, &head);
-    Buf raw = {0};
-    uint8_t h[44] = {'B', 'G', 'S', 'N', 1, 0, 0, 0};
-    memcpy(h + 8, s->sid, 16);
-    put64(h + 24, from);
-    put64(h + 32, head);
-    buf_add(&raw, h, sizeof(h));
-    uint32_t count = 0;
+    size_t nb = srv_fold(s, from, blocks, &head);
+    uint32_t id = ++s->snap_id;
+    Buf m = {0};
+    BorgBuilder b;
+    borg_builder_init(&b, NULL, 0);
+    BorgSnapshotBeginBuilder sb = borg_snapshot_begin_init_root(&b);
+    borg_snapshot_begin_set_session_id(sb, s->sid, 16);
+    borg_snapshot_begin_set_snapshot_id(sb, id);
+    borg_snapshot_begin_set_block_count(sb, (uint32_t)nb);
+    borg_snapshot_begin_set_base_seq(sb, from);
+    finish(&b, BORG_KIND_SNAPSHOT_BEGIN, &m);
+    srv_queue(s, BORG_KIND_SNAPSHOT_BEGIN, &m);
     for (size_t i = 0; i < nb; i++) {
-        if (!from && blocks[i].del) continue;
-        uint8_t e[13];
-        put64(e, blocks[i].id);
-        e[8] = blocks[i].del ? BORG_BLOCK_OP_DELETE : BORG_BLOCK_OP_UPSERT;
-        put32(e + 9, (uint32_t)blocks[i].len);
-        buf_add(&raw, e, 13);
-        buf_add(&raw, blocks[i].data, blocks[i].len);
-        count++;
+        borg_builder_init(&b, NULL, 0);
+        BorgSnapshotChunkBuilder ch = borg_snapshot_chunk_init_root(&b);
+        borg_snapshot_chunk_set_session_id(ch, s->sid, 16);
+        borg_snapshot_chunk_set_snapshot_id(ch, id);
+        borg_snapshot_chunk_set_index(ch, (uint32_t)i);
+        borg_snapshot_chunk_set_block_id(ch, blocks[i].id);
+        borg_snapshot_chunk_set_seq(ch, blocks[i].seq);
+        BorgMarkdownBuilder md = borg_render_block_init_markdown(borg_snapshot_chunk_init_block(ch));
+        borg_markdown_set_text(md, blocks[i].text, strlen(blocks[i].text));
+        finish(&b, BORG_KIND_SNAPSHOT_CHUNK, &m);
+        srv_queue(s, BORG_KIND_SNAPSHOT_CHUNK, &m);
     }
-    put32(raw.d + 40, count);
-    if (!from && !stale && head) OK(borg_store_save_snapshot(s->st, s->render, head, raw.d, raw.len, NULL));
-    size_t cap = borg_zstd_compress_bound(raw.len), zl = 0;
-    uint8_t *z = malloc(cap);
-    CHECK(z);
-    OK(borg_zstd_compress(raw.d, raw.len, 6, z, cap, &zl));
-    for (size_t off = 0; off < zl;) {
-        size_t n = zl - off < BORG_FRAME_BULK_MAX_PAYLOAD - 28 ? zl - off : BORG_FRAME_BULK_MAX_PAYLOAD - 28;
-        uint8_t chunk[BORG_FRAME_BULK_MAX_PAYLOAD];
-        memcpy(chunk, s->sid, 16);
-        put32(chunk + 16, (uint32_t)zl);
-        put32(chunk + 20, (uint32_t)raw.len);
-        put32(chunk + 24, (uint32_t)off);
-        memcpy(chunk + 28, z + off, n);
-        off += n;
-        fq_push(&s->q[BORG_LANE_BULK], BORG_LANE_BULK, BORG_MSG_SNAPSHOT_CHUNK, 1, off == zl ? BORG_FRAME_FLAG_FIN : 0,
-                chunk, 28 + n, off == zl);
-    }
-    s->snap_inflight = true;
-    free(z);
-    buf_free(&raw);
+    borg_builder_init(&b, NULL, 0);
+    BorgSnapshotEndBuilder se = borg_snapshot_end_init_root(&b);
+    borg_snapshot_end_set_session_id(se, s->sid, 16);
+    borg_snapshot_end_set_snapshot_id(se, id);
+    borg_snapshot_end_set_last_seq(se, head);
+    finish(&b, BORG_KIND_SNAPSHOT_END, &m);
+    srv_queue(s, BORG_KIND_SNAPSHOT_END, &m);
+    /* borgd keeps the head of every full snapshot it served */
+    if (!from && head) OK(borg_store_save_snapshot(s->st, s->render, head, m.d, m.len, NULL));
+    buf_free(&m);
 }
 
-/* One command: atomic idempotent commit, then the pi-durable effect sandwich around its execution. */
-static void srv_command(Srv *s, uint8_t kind, const uint8_t *p, size_t n) {
-    CHECK(n >= 32 && !memcmp(p + 16, s->sid, 16) && s->ncmds < 16);
-    memcpy(s->cmd_order[s->ncmds++], p, 16);
+/* Resume without a snapshot: every journal event after `from`, in order, as commits. */
+static void srv_resume(Srv *s, uint64_t from) {
+    static uint8_t buf[1 << 18];
+    size_t len = 0;
+    uint32_t count = 0;
+    int32_t rc = borg_store_read_events(s->st, s->render, from, 1000, 0, buf, sizeof(buf), &len, &count);
+    CHECK(rc == BORG_OK);
+    for (size_t off = 0; off < len;) {
+        const uint8_t *r = buf + off + 4;
+        off += 4 + get32(buf + off);
+        const uint8_t *t = r + 20;
+        uint32_t tl = get32(t);
+        const uint8_t *pl = t + 4 + (tl == 0xFFFFFFFFu ? 0 : tl);
+        char text[160];
+        CHECK(block_text(pl + 4 + 8, get32(pl) - 8, text, sizeof(text)));
+        if (s->gap_once) { /* this event is "lost" on the way */
+            s->gap_once = false;
+            continue;
+        }
+        Buf m = {0};
+        srv_commit_msg(s, get64(pl + 4), get64(r), text, &m);
+        srv_queue(s, BORG_KIND_RENDER_BLOCK_COMMIT, &m);
+        buf_free(&m);
+    }
+}
+
+static void srv_ack(Srv *s, const uint8_t *id, bool dup) {
+    BorgBuilder b;
+    borg_builder_init(&b, NULL, 0);
+    BorgCommandAckBuilder a = borg_command_ack_init_root(&b);
+    borg_command_ack_set_client_cmd_id(a, id, 16);
+    borg_command_ack_set_status(a, dup ? BORG_ACK_STATUS_DUPLICATE : BORG_ACK_STATUS_ACCEPTED);
+    Buf m = {0};
+    finish(&b, BORG_KIND_COMMAND_ACK, &m);
+    srv_queue(s, BORG_KIND_COMMAND_ACK, &m);
+    buf_free(&m);
+    s->acks_sent++;
+}
+
+/* SendPrompt / SteerTurn: atomic idempotent commit, then the pi-durable effect sandwich around
+ * the turn, whose RenderBlocks stream live. */
+static void srv_turn_command(Srv *s, uint8_t kind, const uint8_t *msg, size_t n, const uint8_t *id, BorgText text) {
+    CHECK(s->ncmds < 16);
+    memcpy(s->cmd_order[s->ncmds++], id, 16);
     char key[33], eff[40], turn[24], body[96];
-    hex(p, 16, key);
+    hex(id, 16, key);
     snprintf(eff, sizeof(eff), "eff-%s", key);
-    size_t bl = n - 32 < sizeof(body) - 1 ? n - 32 : sizeof(body) - 1;
-    memcpy(body, p + 32, bl);
+    size_t bl = text.len < sizeof(body) - 1 ? text.len : sizeof(body) - 1;
+    memcpy(body, text.ptr, bl);
     body[bl] = 0;
     BorgCommitResult r;
     uint8_t reply[16];
     size_t reply_len = 0;
-    OK(borg_store_commit_command(s->st, key, s->sess, BORG_EV_COMMAND_COMMIT, NULL, p, n, 0,
+    OK(borg_store_commit_command(s->st, key, s->sess, BORG_EV_COMMAND_COMMIT, NULL, msg, n, 0,
                                  (const uint8_t *)"accepted", 8, &r, reply, sizeof(reply), &reply_len));
     CHECK(reply_len == 8 && !memcmp(reply, "accepted", 8));
     if (r.duplicate) {
@@ -544,42 +612,62 @@ static void srv_command(Srv *s, uint8_t kind, const uint8_t *p, size_t n) {
         s->dups++;
         BorgCommitResult again;
         snprintf(turn, sizeof(turn), "turn-%d", s->turn);
-        OK(borg_store_effect_intent(s->st, eff, s->sess, turn, "agent_turn", "external_effect", p + 32, n - 32,
-                                    NULL, 0, &again));
+        OK(borg_store_effect_intent(s->st, eff, s->sess, turn, "agent_turn", "external_effect", (const uint8_t *)body,
+                                    bl, NULL, 0, &again));
         CHECK(again.duplicate == 1);
     } else {
         s->fresh++;
         snprintf(turn, sizeof(turn), "turn-%d", ++s->turn);
         BorgCommitResult ri, rx, rs;
-        OK(borg_store_effect_intent(s->st, eff, s->sess, turn, "agent_turn", "external_effect", p + 32, n - 32,
-                                    NULL, 0, &ri));
+        OK(borg_store_effect_intent(s->st, eff, s->sess, turn, "agent_turn", "external_effect", (const uint8_t *)body,
+                                    bl, NULL, 0, &ri));
         CHECK(!ri.duplicate);
         OK(borg_store_effect_executing(s->st, eff, 0, 0, NULL, &rx));
-        char text[128];
-        snprintf(text, sizeof(text), "%s: %s", kind == BORG_MSG_CMD_PROMPT ? "user" : "steer", body);
-        srv_block(s, (uint64_t)s->turn * 10 + 1, text, true);
-        snprintf(text, sizeof(text), "assistant: done %s", body);
-        srv_block(s, (uint64_t)s->turn * 10 + 2, text, true);
+        char line[128];
+        snprintf(line, sizeof(line), "%s: %s", kind == BORG_KIND_SEND_PROMPT ? "user" : "steer", body);
+        srv_block(s, (uint64_t)s->turn * 10 + 1, line, true);
+        snprintf(line, sizeof(line), "assistant: done %s", body);
+        srv_block(s, (uint64_t)s->turn * 10 + 2, line, true);
         OK(borg_store_effect_settle(s->st, eff, "settled", NULL, 0, (const uint8_t *)"ok", 2, &rs));
     }
     if (s->withhold_ack_kind == kind) {
         s->withhold_ack_kind = 0; /* the ACK is "lost" with the link */
         return;
     }
-    uint8_t ack[17];
-    memcpy(ack, p, 16);
-    ack[16] = r.duplicate ? 1 : 0;
-    srv_queue(s, 0, BORG_MSG_COMMAND_ACK, 0, 0, ack, 17);
-    s->acks_sent++;
+    srv_ack(s, id, r.duplicate);
 }
 
-static void srv_grant(Srv *s, uint8_t lane, uint64_t n) {
-    s->consumed[lane] += n;
-    if (s->consumed[lane] < 65536) return;
-    uint8_t g[5] = {lane};
-    put32(g + 1, (uint32_t)s->consumed[lane]);
-    s->consumed[lane] = 0;
-    srv_queue(s, 0, BORG_MSG_CREDIT_GRANT, 0, 0, g, 5);
+static void srv_welcome(Srv *s) {
+    BorgBuilder b;
+    borg_builder_init(&b, NULL, 0);
+    BorgWelcomeBuilder w = borg_welcome_init_root(&b);
+    uint8_t host[16] = {0xb0, 0x26};
+    borg_welcome_set_server_version(w, "borgd-e2e/2", 11);
+    borg_welcome_set_host_id(w, host, 16);
+    borg_welcome_set_daemon_epoch(w, 1);
+    borg_welcome_set_heartbeat_ms(w, 15000);
+    borg_welcome_set_initial_credit_bytes(w, 262144);
+    borg_welcome_set_resume_token(w, (const uint8_t *)"e2e-resume", 10);
+    Buf m = {0};
+    finish(&b, BORG_KIND_WELCOME, &m);
+    srv_queue(s, BORG_KIND_WELCOME, &m);
+    buf_free(&m);
+    for (int i = 1; i < 4; i++) s->credit[i] = 262144;
+}
+
+static void srv_summary(Srv *s) {
+    BorgBuilder b;
+    borg_builder_init(&b, NULL, 0);
+    BorgSessionSummaryBuilder r = borg_session_summary_init_root(&b);
+    borg_session_summary_set_session_id(r, s->sid, 16);
+    borg_session_summary_set_title(r, "build the app", 13);
+    borg_session_summary_set_state(r, BORG_TURN_STATE_RUNNING);
+    borg_session_summary_set_updated_at_ms(r, 1700000000000ull);
+    borg_session_summary_set_cwd(r, g_tmp, strlen(g_tmp));
+    Buf m = {0};
+    finish(&b, BORG_KIND_SESSION_SUMMARY, &m);
+    srv_queue(s, BORG_KIND_SESSION_SUMMARY, &m);
+    buf_free(&m);
 }
 
 static void srv_frame(Srv *s, const BorgFrameHeader *h, const uint8_t *p0, size_t n0) {
@@ -587,61 +675,89 @@ static void srv_frame(Srv *s, const BorgFrameHeader *h, const uint8_t *p0, size_
     const uint8_t *p = p0;
     size_t n = n0;
     if (h->flags & BORG_FRAME_FLAG_ZSTD) {
+        CHECK(h->lane != BORG_LANE_L3_BULK);
         OK(borg_zstd_decompress(p0, n0, dz, sizeof(dz), &n));
         p = dz;
     }
     CHECK(s->nlog < sizeof(s->log_lane));
     s->log_lane[s->nlog] = h->lane;
-    s->log_kind[s->nlog] = h->kind;
-    s->log_flags[s->nlog++] = h->flags;
-    if (h->lane) srv_grant(s, h->lane, n0);
+    s->log_kind[s->nlog++] = h->kind;
+    /* Every client frame is a schema-valid Cap'n Proto v2 message on its kind's lane. */
+    BorgMsg m;
+    OK(borg_decode_frame(&m, h->kind, h->lane, p, n));
+    CHECK(borg_message_info(h->kind)->direction == BORG_DIRECTION_CLIENT_TO_DAEMON);
+    BorgStruct root = borg_msg_root(&m);
     switch (h->kind) {
-    case BORG_MSG_PING: srv_queue(s, 0, BORG_MSG_PONG, 0, 0, p, n); break;
-    case BORG_MSG_PONG:
-        s->pongs++;
-        if (s->client_bulk) s->bulk_at_pong = *s->client_bulk;
+    case BORG_KIND_HELLO: {
+        BorgHello r = {root};
+        CHECK(borg_hello_proto_min(r) == 2 && borg_hello_proto_max(r) == 2 && borg_hello_platform(r) == BORG_PLATFORM_TUI);
+        s->hellos++;
+        s->hello_resume = borg_hello_has_resume_token(r);
+        srv_welcome(s);
         break;
-    case BORG_MSG_CREDIT_GRANT:
-        CHECK(n == 5 && p[0] >= 1 && p[0] <= 3);
-        s->credit[p[0]] += get32(p + 1);
+    }
+    case BORG_KIND_PING: {
+        BorgPing r = {root};
+        BorgBuilder b;
+        borg_builder_init(&b, NULL, 0);
+        BorgPongBuilder pb = borg_pong_init_root(&b);
+        borg_pong_set_nonce(pb, borg_ping_nonce(r));
+        borg_pong_set_echo_sent_at_ms(pb, borg_ping_sent_at_ms(r));
+        Buf out = {0};
+        finish(&b, BORG_KIND_PONG, &out);
+        srv_queue(s, BORG_KIND_PONG, &out);
+        buf_free(&out);
         break;
-    case BORG_MSG_SUBSCRIBE:
-    case BORG_MSG_SNAPSHOT_REQUEST:
-        CHECK(n == 24 && !memcmp(p, s->sid, 16));
-        s->last_from = get64(p + 16);
-        if (h->kind == BORG_MSG_SNAPSHOT_REQUEST) {
-            s->snapshot_requests++;
-            srv_snapshot(s, s->last_from, false);
-            break;
-        }
+    }
+    case BORG_KIND_GRANT_CREDIT: {
+        BorgGrantCredit r = {root};
+        uint16_t lane = borg_grant_credit_lane(r);
+        CHECK(lane >= 1 && lane <= 3);
+        s->credit[lane] += borg_grant_credit_credit_bytes(r);
+        break;
+    }
+    case BORG_KIND_SUBSCRIBE_SESSION: {
+        BorgSubscribeSession r = {root};
+        CHECK(!memcmp(borg_subscribe_session_session_id(r).ptr, s->sid, 16));
         s->subscribes++;
         s->subscribed = true;
-        if (s->stale_snapshot_once) {
-            /* Stale view: nothing newer than the client has, then the newest delta -> seq gap. */
-            s->stale_snapshot_once = false;
-            srv_snapshot(s, s->last_from, true);
-            static Blk all[MAX_BLOCKS];
-            uint64_t head;
-            size_t nb = srv_fold(s, 0, all, &head);
-            for (size_t i = 0; i < nb; i++)
-                if (all[i].seq == head) {
-                    char text[129];
-                    memcpy(text, all[i].data, all[i].len);
-                    text[all[i].len] = 0;
-                    srv_delta(s, head, all[i].id, all[i].del, text, BORG_LANE_FOCUSED);
-                }
-        } else {
-            srv_snapshot(s, s->last_from, false);
-        }
+        s->last_want = borg_subscribe_session_want_snapshot(r);
+        s->last_from = borg_subscribe_session_has_from_seq(r) ? borg_subscribe_session_from_seq(r) : 0;
+        if (s->last_want)
+            srv_snapshot(s, s->last_from);
+        else
+            srv_resume(s, s->last_from);
+        srv_summary(s);
         break;
-    case BORG_MSG_CMD_PROMPT:
-    case BORG_MSG_CMD_CANCEL:
-    case BORG_MSG_CMD_STEER:
-    case BORG_MSG_CMD_APPROVE: srv_command(s, h->kind, p, n); break;
-    default:
-        CHECK(h->kind >= BORG_MSG_APP_MIN);
-        if (h->lane == BORG_LANE_BULK) buf_add(&s->bulk_rx, p, n);
+    }
+    case BORG_KIND_SEND_PROMPT: {
+        BorgSendPrompt r = {root};
+        srv_turn_command(s, h->kind, p, n, borg_send_prompt_client_cmd_id(r).ptr, borg_send_prompt_text(r));
         break;
+    }
+    case BORG_KIND_STEER_TURN: {
+        BorgSteerTurn r = {root};
+        srv_turn_command(s, h->kind, p, n, borg_steer_turn_client_cmd_id(r).ptr, borg_steer_turn_text(r));
+        break;
+    }
+    case BORG_KIND_APPROVE_ACTION: {
+        BorgApproveAction r = {root};
+        s->approve_token.len = 0;
+        BorgData t = borg_approve_action_confirmation_token(r);
+        buf_add(&s->approve_token, t.ptr, t.len);
+        srv_ack(s, borg_approve_action_client_cmd_id(r).ptr, false);
+        break;
+    }
+    case BORG_KIND_CANCEL_TURN: srv_ack(s, borg_cancel_turn_client_cmd_id((BorgCancelTurn){root}).ptr, false); break;
+    case BORG_KIND_BLOB_CHUNK_CMD: {
+        BorgBlobChunkCmd r = {root};
+        BorgData d = borg_blob_chunk_cmd_data(r);
+        if (borg_blob_chunk_cmd_offset(r) == s->bulk_rx.len) buf_add(&s->bulk_rx, d.ptr, d.len); /* dedup replays */
+        srv_ack(s, borg_blob_chunk_cmd_client_cmd_id(r).ptr, false);
+        break;
+    }
+    case BORG_KIND_SEARCH_SESSIONS: break;
+    default: CHECK(!"unexpected client message");
     }
 }
 
@@ -690,11 +806,9 @@ static void srv_feed(Srv *s, const uint8_t *data, size_t len) {
 /* ------------------------------------------------------- client driver */
 
 typedef struct {
-    bool app; /* app frame (recv_app) rather than an engine event */
-    uint32_t type, state, prev;
+    uint32_t type, state, prev, kind;
     uint64_t seq, block_id;
     int32_t status;
-    uint8_t lane, kind, flags;
     uint8_t cmd[16];
     size_t bulk_at; /* client bulk bytes received when this entry was logged */
 } LogE;
@@ -707,9 +821,8 @@ struct Ctx {
     uint64_t now, gen;
     LogE *log;
     size_t nlog, logcap;
-    Buf bulk;      /* lane-3 app bytes received by the client */
-    size_t bulk_n; /* == bulk.len, sampled by the server */
-    int bulk_fins;
+    Buf bulk;      /* BlobChunkEvt bytes received by the client */
+    Buf approval;  /* last ApprovalRequested message */
     int link_rc;   /* first transport_recv error */
     bool link_down;
     void (*hook)(Ctx *);
@@ -726,26 +839,27 @@ static void ctx_log(Ctx *x, const LogE *e) {
     x->log[x->nlog++].bulk_at = x->bulk.len;
 }
 
+/* Polls engine events; payload-bearing events are read zero-copy from their Cap'n Proto message. */
 static void client_drain(Ctx *x) {
     BorgClientEvent ev;
     while (borg_client_poll_event(x->c, &ev) == BORG_CLIENT_OK) {
-        LogE e = {.type = ev.type, .state = ev.state, .prev = ev.prev_state, .seq = ev.seq,
+        LogE e = {.type = ev.type, .state = ev.state, .prev = ev.prev_state, .kind = ev.kind, .seq = ev.seq,
                   .block_id = ev.block_id, .status = ev.status};
         memcpy(e.cmd, ev.cmd_id, 16);
-        ctx_log(x, &e);
-        if (ev.type == BORG_EV_CLOSE_TRANSPORT && x->l->cfd >= 0) link_close_client(x->l);
-    }
-    static uint8_t buf[65536];
-    LogE e = {.app = true};
-    uint16_t stream;
-    size_t n;
-    while (borg_client_recv_app(x->c, &e.lane, &e.kind, &stream, &e.flags, buf, sizeof(buf), &n) == BORG_CLIENT_OK) {
-        if (e.lane == BORG_LANE_BULK) {
-            buf_add(&x->bulk, buf, n);
-            x->bulk_n = x->bulk.len;
-            x->bulk_fins += !!(e.flags & BORG_FRAME_FLAG_FIN);
+        if (ev.type == BORG_EV_BLOB_CHUNK) {
+            BorgMsg m;
+            OK(borg_decode_frame(&m, BORG_KIND_BLOB_CHUNK_EVT, BORG_LANE_L3_BULK, ev.capnp, ev.capnp_len));
+            BorgBlobChunkEvt r = borg_blob_chunk_evt_root(&m);
+            CHECK(borg_blob_chunk_evt_offset(r) == x->bulk.len);
+            BorgData d = borg_blob_chunk_evt_data(r);
+            buf_add(&x->bulk, d.ptr, d.len);
+        }
+        if (ev.type == BORG_EV_APPROVAL_REQUESTED) {
+            x->approval.len = 0;
+            buf_add(&x->approval, ev.capnp, ev.capnp_len);
         }
         ctx_log(x, &e);
+        if (ev.type == BORG_EV_CLOSE_TRANSPORT && x->l->cfd >= 0) link_close_client(x->l);
     }
 }
 
@@ -819,35 +933,29 @@ static void pump(Ctx *x) {
     CHECK(!"pump did not settle");
 }
 
-static size_t log_find(const Ctx *x, size_t from, bool (*pred)(const LogE *, const void *), const void *arg) {
+static size_t log_find(const Ctx *x, size_t from, uint32_t type, uint32_t kind) {
     for (size_t i = from; i < x->nlog; i++)
-        if (pred(&x->log[i], arg)) return i;
+        if (x->log[i].type == type && (!kind || x->log[i].kind == kind)) return i;
     return SIZE_MAX;
 }
-static bool is_sync(const LogE *e, const void *arg) {
-    const uint32_t *ft = arg;
-    return !e->app && e->type == BORG_EV_SYNC_STATE && e->prev == ft[0] && e->state == ft[1];
-}
-static bool is_type(const LogE *e, const void *arg) { return !e->app && e->type == *(const uint32_t *)arg; }
-static bool is_app(const LogE *e, const void *arg) { return e->app && e->kind == *(const uint8_t *)arg; }
-static bool is_bulk_fin(const LogE *e, const void *arg) {
-    (void)arg;
-    return e->app && e->lane == BORG_LANE_BULK && (e->flags & BORG_FRAME_FLAG_FIN);
-}
-static bool is_block(const LogE *e, const void *arg) {
-    return !e->app && e->type == BORG_EV_BLOCK_UPDATED && e->block_id == *(const uint64_t *)arg;
+static size_t log_last(const Ctx *x, size_t from, uint32_t type) {
+    size_t last = SIZE_MAX;
+    for (size_t i = from; i < x->nlog; i++)
+        if (x->log[i].type == type) last = i;
+    return last;
 }
 static size_t find_sync(const Ctx *x, size_t from, uint32_t a, uint32_t b) {
-    uint32_t ft[2] = {a, b};
-    return log_find(x, from, is_sync, ft);
+    for (size_t i = from; i < x->nlog; i++)
+        if (x->log[i].type == BORG_EV_SYNC_STATE && x->log[i].prev == a && x->log[i].state == b) return i;
+    return SIZE_MAX;
 }
 static size_t count_type(const Ctx *x, size_t from, uint32_t type) {
     size_t n = 0;
-    for (size_t i = from; i < x->nlog; i++) n += !x->log[i].app && x->log[i].type == type;
+    for (size_t i = from; i < x->nlog; i++) n += x->log[i].type == type;
     return n;
 }
 
-/* Dials (start or network change) a fresh TCP+TLS link and drives the PQC handshake to ONLINE. */
+/* Dials (start or network change) a fresh TCP+TLS link and drives the PQC handshake + Hello/Welcome. */
 static void go_online(Ctx *x, Net *net) {
     uint32_t st = borg_client_link_state(x->c);
     if (st == BORG_LINK_DISCONNECTED) OK(borg_client_start(x->c, x->now));
@@ -865,48 +973,55 @@ static void go_online(Ctx *x, Net *net) {
     CHECK(borg_client_link_state(x->c) == BORG_LINK_HANDSHAKING);
     pump(x);
     OK(x->link_rc);
-    CHECK(borg_client_link_state(x->c) == BORG_LINK_ONLINE && x->s->stage == 2);
+    CHECK(borg_client_link_state(x->c) == BORG_LINK_ONLINE && x->s->stage == 2 && borg_client_ready(x->c));
+    CHECK(count_type(x, mark, BORG_EV_WELCOME) == 1);
 }
 
 /* The client's SQLite cache must equal the server's borg_store render journal, block for block. */
 static size_t check_state_matches(BorgClient *c, Srv *s, uint64_t *head_out) {
     static Blk all[MAX_BLOCKS];
-    uint64_t head;
-    size_t nb = srv_fold(s, 0, all, &head), live = 0;
-    uint64_t ids[MAX_BLOCKS];
-    size_t nids = 0;
-    OK(borg_client_list_blocks(c, s->sid, ids, MAX_BLOCKS, &nids));
+    uint64_t head, last = 0;
+    size_t nb = srv_fold(s, 0, all, &head), n = 0;
+    const BorgCachedBlock *v;
+    OK(borg_client_cached_blocks(c, s->sid, &v, &n, &last));
+    CHECK(n == nb && last == head);
     for (size_t i = 0; i < nb; i++) {
-        uint8_t buf[256];
-        size_t n = 0;
-        uint64_t seq = 0;
-        int rc = borg_client_get_block(c, s->sid, all[i].id, buf, sizeof(buf), &n, &seq);
-        if (all[i].del) {
-            CHECK(rc == BORG_CLIENT_ERR_NOT_FOUND);
-            continue;
+        bool found = false;
+        for (size_t j = 0; j < n && !found; j++) {
+            if (v[j].block_id != all[i].id) continue;
+            char text[160];
+            CHECK(block_text(v[j].block, v[j].block_len, text, sizeof(text)) && !strcmp(text, all[i].text));
+            CHECK(v[j].seq == all[i].seq);
+            found = true;
         }
-        live++;
-        OK(rc);
-        CHECK(n == all[i].len && !memcmp(buf, all[i].data, n));
+        CHECK(found);
     }
-    CHECK(nids == live);
-    uint32_t state;
-    uint64_t last;
-    OK(borg_client_sync_state(c, s->sid, &state, &last));
-    CHECK(last == head);
     if (head_out) *head_out = head;
-    return live;
+    return n;
 }
 
-/* Mid-transfer (>= 64 KiB of the 512 KiB bulk delivered) borgd emits a PING, a lane-0 app frame and a
- * focused RenderBlock delta. */
+/* Mid-transfer (>= 64 KiB of the bulk delivered) borgd raises an approval (L0) and streams a focused
+ * RenderBlock (L1). */
 static void hook_server_preempt(Ctx *x) {
     if (x->bulk.len < 65536) return;
     x->hooked = true;
-    uint8_t ping[8];
-    put64(ping, 7777);
-    srv_queue(x->s, 0, BORG_MSG_PING, 0, 0, ping, 8);
-    srv_queue(x->s, 0, KIND_APP_CTL, 3, 0, (const uint8_t *)"ctl", 3);
+    uint8_t approval[16] = {0xa1}, token[32];
+    OK(borg_random_bytes(token, sizeof(token)));
+    BorgBuilder b;
+    borg_builder_init(&b, NULL, 0);
+    BorgApprovalRequestedBuilder r = borg_approval_requested_init_root(&b);
+    borg_approval_requested_set_session_id(r, x->s->sid, 16);
+    borg_approval_requested_set_approval_id(r, approval, 16);
+    borg_approval_requested_set_turn_id(r, (uint64_t)x->s->turn);
+    borg_approval_requested_set_title(r, "run make", 8);
+    borg_approval_requested_set_detail(r, "make -j8 in the workspace", 25);
+    borg_approval_requested_set_risk(r, BORG_RISK_LEVEL_MEDIUM);
+    borg_approval_requested_set_confirmation_token(r, token, sizeof(token));
+    borg_approval_requested_set_expires_at_ms(r, x->now + 60000);
+    Buf m = {0};
+    finish(&b, BORG_KIND_APPROVAL_REQUESTED, &m);
+    srv_queue(x->s, BORG_KIND_APPROVAL_REQUESTED, &m);
+    buf_free(&m);
     srv_block(x->s, 999, "focused: tool output streaming", true);
 }
 
@@ -914,14 +1029,19 @@ static void hook_server_preempt(Ctx *x) {
 static void hook_client_preempt(Ctx *x) {
     if (x->s->bulk_rx.len < 65536) return;
     x->hooked = true;
-    OK(borg_client_send(x->c, BORG_LANE_CONTROL, KIND_APP_CTL, 4, (const uint8_t *)"cancel", 6));
-    OK(borg_client_send(x->c, BORG_LANE_FOCUSED, KIND_APP_FOCUS, 5, (const uint8_t *)"focus", 5));
+    uint8_t req[16] = {0x5e};
+    OK(borg_client_cancel_turn(x->c, x->s->sid, 0, 0, x->now, NULL));
+    OK(borg_client_search_sessions(x->c, req, "grail", 5, x->now));
 }
 
-static size_t srv_log_find(const Srv *s, uint8_t lane, uint8_t kind, uint8_t flags) {
+static size_t srv_log_find(const Srv *s, uint8_t kind, bool last) {
+    size_t at = SIZE_MAX;
     for (size_t i = 0; i < s->nlog; i++)
-        if (s->log_lane[i] == lane && s->log_kind[i] == kind && (s->log_flags[i] & flags) == flags) return i;
-    return SIZE_MAX;
+        if (s->log_kind[i] == kind) {
+            at = i;
+            if (!last) break;
+        }
+    return at;
 }
 
 static void count_store_kinds(Srv *s, size_t *commits, size_t *intents, size_t *outcomes) {
@@ -964,90 +1084,125 @@ static void test_remote_v2_stack(void) {
     cfg.psk = k.psk;
     cfg.jitter_seed = 7;
     cfg.suite = BORG_SUITE_STANDARD;
+    cfg.platform = BORG_PLATFORM_TUI;
+    cfg.client_version = "grail-tui/2";
 
     Link link = {.cfd = -1, .sfd = -1};
     Ctx x = {.s = &s, .l = &link, .now = 1000};
-    s.client_bulk = &x.bulk_n;
     OK(borg_client_new(&cfg, &x.c));
 
-    /* 1. Offline: subscribe and enqueue Prompt (priority 5) then Steer (priority 1) durably. */
+    /* 1. Offline: subscribe, then SendPrompt and SteerTurn land durably in the outbox. */
     uint8_t prompt_id[16], steer_id[16];
-    OK(borg_client_subscribe(x.c, s.sid));
-    OK(borg_client_enqueue_command(x.c, BORG_MSG_CMD_PROMPT, 5, s.sid, (const uint8_t *)"build the app", 13, x.now,
-                                   prompt_id));
-    OK(borg_client_enqueue_command(x.c, BORG_MSG_CMD_STEER, 1, s.sid, (const uint8_t *)"use C11", 7, x.now, steer_id));
+    OK(borg_client_subscribe(x.c, s.sid, 1, 0, x.now));
+    OK(borg_client_send_prompt(x.c, s.sid, "build the app", NULL, 0, x.now, prompt_id));
+    OK(borg_client_steer_turn(x.c, s.sid, 0, "use C11", x.now, steer_id));
     uint32_t outbox = 0;
     OK(borg_client_outbox_count(x.c, &outbox));
     CHECK(outbox == 2 && borg_client_link_state(x.c) == BORG_LINK_DISCONNECTED);
 
-    /* 2. Real TCP + TLS 1.3 (X25519MLKEM768, ML-DSA-65 cert) + hybrid PQC 1-RTT -> ONLINE. The ACK of
-     * the Prompt is lost with this link, so it must be redelivered later. */
+    /* 2. Real TCP + TLS 1.3 (X25519MLKEM768, ML-DSA-65 cert) + hybrid PQC 1-RTT -> ONLINE -> Hello ->
+     * Welcome. Lane 0 (SteerTurn, SubscribeSession) overtakes lane 1 (SendPrompt). The prompt's
+     * CommandAck is lost with this link, so it must be redelivered later. */
     OK(borg_client_set_route(x.c, BORG_ROUTE_DIRECT_LAN, 1));
-    s.withhold_ack_kind = BORG_MSG_CMD_PROMPT;
+    s.withhold_ack_kind = BORG_KIND_SEND_PROMPT;
     go_online(&x, &net);
     uint64_t gen1 = x.gen;
     uint32_t tx_epoch, rx_epoch;
     OK(borg_client_epochs(x.c, &tx_epoch, &rx_epoch));
-
+    CHECK(s.hellos == 1 && !s.hello_resume && s.log_kind[0] == BORG_KIND_HELLO);
     CHECK(s.ncmds == 2 && !memcmp(s.cmd_order[0], steer_id, 16) && !memcmp(s.cmd_order[1], prompt_id, 16));
-    CHECK(s.fresh == 2 && s.dups == 0 && s.subscribes == 1);
-    CHECK(find_sync(&x, 0, BORG_SYNC_DETACHED, BORG_SYNC_SYNCING_SNAPSHOT) <
-          find_sync(&x, 0, BORG_SYNC_SYNCING_SNAPSHOT, BORG_SYNC_LIVE));
-    CHECK(find_sync(&x, 0, BORG_SYNC_SYNCING_SNAPSHOT, BORG_SYNC_LIVE) != SIZE_MAX);
-    CHECK(count_type(&x, 0, BORG_EV_SNAPSHOT_APPLIED) == 1 && count_type(&x, 0, BORG_EV_COMMAND_ACKED) == 1);
+    CHECK(s.fresh == 2 && s.dups == 0 && s.subscribes == 1 && s.last_want);
+    CHECK(find_sync(&x, 0, BORG_SYNC_DETACHED, BORG_SYNC_SNAPSHOT_SYNC) <
+          find_sync(&x, 0, BORG_SYNC_SNAPSHOT_SYNC, BORG_SYNC_LIVE));
+    CHECK(find_sync(&x, 0, BORG_SYNC_SNAPSHOT_SYNC, BORG_SYNC_LIVE) != SIZE_MAX);
+    CHECK(count_type(&x, 0, BORG_EV_SNAPSHOT_APPLIED) == 1 && count_type(&x, 0, BORG_EV_COMMAND_ACK) == 1);
+    CHECK(count_type(&x, 0, BORG_EV_RENDER_BLOCK_COMMIT) == 2 && count_type(&x, 0, BORG_EV_SESSION_SUMMARY) == 1);
     OK(borg_client_outbox_count(x.c, &outbox));
-    CHECK(outbox == 1); /* Steer ACKed and evicted; Prompt still durable */
+    CHECK(outbox == 1); /* SteerTurn acked and retired; SendPrompt still durable */
 
-    /* Live RenderBlock deltas for the running turn. */
+    /* Live RenderBlockCommits for the running turn. */
     size_t mark = x.nlog;
     srv_block(&s, 11, "user: build the app (edited)", true);
     srv_block(&s, 3, "assistant: streaming...", true);
     srv_block(&s, 3, "assistant: streaming... done", true);
     pump(&x);
     OK(x.link_rc);
-    CHECK(count_type(&x, mark, BORG_EV_BLOCK_UPDATED) == 3);
+    CHECK(count_type(&x, mark, BORG_EV_RENDER_BLOCK_COMMIT) == 3);
     size_t nblocks = check_state_matches(x.c, &s, NULL);
     CHECK(nblocks == 5);
 
-    /* 3. QoS borgd -> client: 512 KiB bulk on lane 3, preempted mid-flight by lane 0 and lane 1. */
-    uint8_t *blob = malloc(BULK_LEN);
+    /* 3. QoS borgd -> client: ~512 KiB of BlobChunkEvt on lane 3, preempted mid-flight by an L0
+     * ApprovalRequested and an L1 RenderBlockCommit; the approval is answered with the echoed token. */
+    uint8_t *blob = malloc(BULK_LEN), tid[16] = {0x7b};
     CHECK(blob);
     for (size_t i = 0; i < BULK_LEN; i++) blob[i] = (uint8_t)(i * 131 + 17);
-    for (size_t off = 0; off < BULK_LEN; off += BORG_FRAME_BULK_MAX_PAYLOAD)
-        srv_queue(&s, BORG_LANE_BULK, KIND_APP_BULK, 9, off + BORG_FRAME_BULK_MAX_PAYLOAD >= BULK_LEN ? BORG_FRAME_FLAG_FIN : 0,
-                  blob + off, BORG_FRAME_BULK_MAX_PAYLOAD);
+    Buf m = {0};
+    for (uint32_t i = 0; i < BULK_CHUNKS; i++) {
+        BorgBuilder b;
+        borg_builder_init(&b, NULL, 0);
+        BorgBlobChunkEvtBuilder be = borg_blob_chunk_evt_init_root(&b);
+        borg_blob_chunk_evt_set_transfer_id(be, tid, 16);
+        borg_blob_chunk_evt_set_offset(be, (uint64_t)i * BULK_CHUNK);
+        borg_blob_chunk_evt_set_total_len(be, BULK_LEN);
+        borg_blob_chunk_evt_set_data(be, blob + (size_t)i * BULK_CHUNK, BULK_CHUNK);
+        finish(&b, BORG_KIND_BLOB_CHUNK_EVT, &m);
+        srv_queue(&s, BORG_KIND_BLOB_CHUNK_EVT, &m);
+    }
     mark = x.nlog;
     x.hook = hook_server_preempt;
     pump(&x);
     OK(x.link_rc);
-    CHECK(x.hooked && x.bulk_fins == 1 && x.bulk.len == BULK_LEN && !memcmp(x.bulk.d, blob, BULK_LEN));
-    uint8_t ctl = KIND_APP_CTL;
-    uint64_t focus_block = 999;
-    size_t i_fin = log_find(&x, mark, is_bulk_fin, NULL), i_ctl = log_find(&x, mark, is_app, &ctl),
-           i_focus = log_find(&x, mark, is_block, &focus_block);
-    CHECK(i_fin != SIZE_MAX && i_ctl < i_fin && i_focus < i_fin);
-    CHECK(x.log[i_ctl].bulk_at < BULK_LEN && x.log[i_focus].bulk_at < BULK_LEN);
-    CHECK(s.pongs >= 1 && s.bulk_at_pong < BULK_LEN);
-    printf("ok  QoS borgd->client over TLS: lane0 app @%zu KiB, lane1 delta @%zu KiB, PONG @%zu KiB, "
-           "bulk FIN @512 KiB\n",
-           x.log[i_ctl].bulk_at >> 10, x.log[i_focus].bulk_at >> 10, s.bulk_at_pong >> 10);
+    CHECK(x.hooked && x.bulk.len == BULK_LEN && !memcmp(x.bulk.d, blob, BULK_LEN));
+    size_t i_last = log_last(&x, mark, BORG_EV_BLOB_CHUNK), i_appr = log_find(&x, mark, BORG_EV_APPROVAL_REQUESTED, 0),
+           i_focus = log_find(&x, mark, BORG_EV_RENDER_BLOCK_COMMIT, 0);
+    CHECK(i_last != SIZE_MAX && i_appr < i_last && i_focus < i_last && x.log[i_focus].block_id == 999);
+    CHECK(x.log[i_appr].bulk_at < BULK_LEN && x.log[i_focus].bulk_at < BULK_LEN);
+    BorgMsg am;
+    OK(borg_decode_frame(&am, BORG_KIND_APPROVAL_REQUESTED, BORG_LANE_L0_CONTROL, x.approval.d, x.approval.len));
+    BorgApprovalRequested ar = borg_approval_requested_root(&am);
+    BorgData token = borg_approval_requested_confirmation_token(ar);
+    OK(borg_client_approve_action(x.c, s.sid, borg_approval_requested_approval_id(ar).ptr,
+                                  BORG_APPROVAL_DECISION_APPROVE_ONCE, token.ptr, token.len, NULL, x.now, NULL));
+    pump(&x);
+    OK(x.link_rc);
+    CHECK(s.approve_token.len == token.len && !memcmp(s.approve_token.d, token.ptr, token.len));
+    printf("ok  QoS borgd->client over TLS: L0 ApprovalRequested @%zu KiB, L1 RenderBlockCommit @%zu KiB, bulk end "
+           "@%u KiB; ApproveAction echoed the confirmationToken\n",
+           x.log[i_appr].bulk_at >> 10, x.log[i_focus].bulk_at >> 10, BULK_LEN >> 10);
 
-    /* 4. QoS client -> borgd through borg_client's strict-priority, credit-paced lanes. */
+    /* 4. QoS client -> borgd: durable BlobChunkCmd upload on lane 3, overtaken by L0 CancelTurn and L1
+     * SearchSessions issued mid-transfer. */
     x.hook = hook_client_preempt;
     x.hooked = false;
     s.nlog = 0;
-    OK(borg_client_send(x.c, BORG_LANE_BULK, KIND_APP_BULK, 9, blob, BULK_LEN));
+    for (uint32_t i = 0; i < BULK_CHUNKS; i++) {
+        uint8_t id[16];
+        OK(borg_client_generate_uuidv7(id, x.now));
+        BorgBuilder b;
+        borg_builder_init(&b, NULL, 0);
+        BorgBlobChunkCmdBuilder bc = borg_blob_chunk_cmd_init_root(&b);
+        borg_blob_chunk_cmd_set_client_cmd_id(bc, id, 16);
+        borg_blob_chunk_cmd_set_transfer_id(bc, tid, 16);
+        borg_blob_chunk_cmd_set_offset(bc, (uint64_t)i * BULK_CHUNK);
+        borg_blob_chunk_cmd_set_data(bc, blob + (size_t)i * BULK_CHUNK, BULK_CHUNK);
+        finish(&b, BORG_KIND_BLOB_CHUNK_CMD, &m);
+        OK(borg_client_enqueue_command(x.c, BORG_KIND_BLOB_CHUNK_CMD, id, m.d, m.len, x.now));
+    }
     pump(&x);
     OK(x.link_rc);
     CHECK(x.hooked && s.bulk_rx.len == BULK_LEN && !memcmp(s.bulk_rx.d, blob, BULK_LEN));
-    size_t j_fin = srv_log_find(&s, BORG_LANE_BULK, KIND_APP_BULK, BORG_FRAME_FLAG_FIN),
-           j_ctl = srv_log_find(&s, BORG_LANE_CONTROL, KIND_APP_CTL, 0),
-           j_focus = srv_log_find(&s, BORG_LANE_FOCUSED, KIND_APP_FOCUS, 0);
-    CHECK(j_fin != SIZE_MAX && j_ctl < j_fin && j_focus < j_fin);
-    printf("ok  QoS client->borgd over TLS: lane0 frame #%zu, lane1 frame #%zu, bulk FIN frame #%zu\n", j_ctl,
-           j_focus, j_fin);
+    size_t j_last = srv_log_find(&s, BORG_KIND_BLOB_CHUNK_CMD, true), j_cancel = srv_log_find(&s, BORG_KIND_CANCEL_TURN, false),
+           j_search = srv_log_find(&s, BORG_KIND_SEARCH_SESSIONS, false);
+    CHECK(j_last != SIZE_MAX && j_cancel < j_last && j_search < j_last);
+    CHECK(s.log_lane[j_cancel] == BORG_LANE_L0_CONTROL && s.log_lane[j_search] == BORG_LANE_L1_FOCUSED);
+    OK(borg_client_outbox_count(x.c, &outbox));
+    CHECK(outbox == 1); /* every chunk + the cancel retired; the prompt still waits for its ack */
+    printf("ok  QoS client->borgd over TLS: L0 CancelTurn frame #%zu, L1 SearchSessions frame #%zu, last bulk frame "
+           "#%zu\n",
+           j_cancel, j_search, j_last);
     x.hook = NULL;
     free(blob);
+    buf_free(&m);
     nblocks = check_state_matches(x.c, &s, NULL);
 
     /* 5. borgd drops the socket; it advances its store by 20 events while the client is away. */
@@ -1061,41 +1216,40 @@ static void test_remote_v2_stack(void) {
     for (int i = 0; i < 20; i++) {
         char text[64];
         snprintf(text, sizeof(text), "offline progress %d", i);
-        if (i == 5)
-            srv_block(&s, 12, NULL, false); /* delete */
-        else
-            srv_block(&s, 100 + (uint64_t)(i % 7), text, false);
+        srv_block(&s, 100 + (uint64_t)(i % 7), text, false);
     }
 
-    /* 6. Reconnect on a new link_gen; borgd injects a sequence gap -> NEEDS_RESYNC -> catch-up -> LIVE. */
-    s.stale_snapshot_once = true;
+    /* 6. Reconnect on a new link_gen with the resume token; the session resumes LIVE from its cached
+     * seq, borgd loses one replayed event -> seq gap -> NEEDS_RESYNC -> incremental snapshot -> LIVE. */
+    s.gap_once = true;
     x.now += 60000;
     mark = x.nlog;
     go_online(&x, &net);
-    CHECK(x.gen > gen1);
+    CHECK(x.gen > gen1 && s.hello_resume);
     CHECK(borg_client_transport_recv(x.c, gen1, (const uint8_t *)"x", 1, x.now) == BORG_CLIENT_ERR_STALE_GEN);
-    size_t a = find_sync(&x, mark, BORG_SYNC_DETACHED, BORG_SYNC_SYNCING_SNAPSHOT);
-    size_t b = find_sync(&x, a, BORG_SYNC_SYNCING_SNAPSHOT, BORG_SYNC_LIVE);
-    size_t c = find_sync(&x, b, BORG_SYNC_LIVE, BORG_SYNC_NEEDS_RESYNC);
-    size_t d = find_sync(&x, c, BORG_SYNC_NEEDS_RESYNC, BORG_SYNC_SYNCING_SNAPSHOT);
-    size_t e = find_sync(&x, d, BORG_SYNC_SYNCING_SNAPSHOT, BORG_SYNC_LIVE);
-    CHECK(a != SIZE_MAX && b != SIZE_MAX && c != SIZE_MAX && d != SIZE_MAX && e != SIZE_MAX);
-    CHECK(count_type(&x, mark, BORG_EV_DELTA_REJECTED) == 1 && s.snapshot_requests == 1 &&
-          s.last_from == last_before);
+    size_t a = find_sync(&x, mark, BORG_SYNC_DETACHED, BORG_SYNC_LIVE);
+    size_t b = find_sync(&x, a, BORG_SYNC_LIVE, BORG_SYNC_NEEDS_RESYNC);
+    size_t c = find_sync(&x, b, BORG_SYNC_NEEDS_RESYNC, BORG_SYNC_SNAPSHOT_SYNC);
+    size_t d = find_sync(&x, c, BORG_SYNC_SNAPSHOT_SYNC, BORG_SYNC_LIVE);
+    CHECK(a != SIZE_MAX && b != SIZE_MAX && c != SIZE_MAX && d != SIZE_MAX);
+    size_t i_resync = log_find(&x, mark, BORG_EV_RESYNC_REQUIRED, 0);
+    CHECK(i_resync != SIZE_MAX && x.log[i_resync].status == BORG_RESYNC_REASON_SEQ_GAP);
+    CHECK(s.subscribes == 3 && s.last_want && s.last_from == last_before);
     BorgClientStats stats;
     OK(borg_client_stats(x.c, &stats));
-    CHECK(stats.resyncs == 1 && stats.snapshots_applied == 3);
+    CHECK(stats.resyncs == 1 && stats.snapshots_applied == 2);
     uint64_t head = 0;
     nblocks = check_state_matches(x.c, &s, &head);
     OK(borg_client_sync_state(x.c, s.sid, &state, NULL));
     CHECK(state == BORG_SYNC_LIVE && head == last_before + 20);
 
-    /* The Prompt was redelivered from the durable outbox: borgd dedups it atomically, never re-executes. */
+    /* The prompt was redelivered from the durable outbox: borgd dedups it atomically, never re-executes. */
     CHECK(s.ncmds == 3 && !memcmp(s.cmd_order[2], prompt_id, 16) && s.fresh == 2 && s.dups == 1);
     OK(borg_client_outbox_count(x.c, &outbox));
     CHECK(outbox == 0);
-    size_t i_ack = log_find(&x, mark, is_type, &(uint32_t){BORG_EV_COMMAND_ACKED});
-    CHECK(i_ack != SIZE_MAX && !memcmp(x.log[i_ack].cmd, prompt_id, 16) && x.log[i_ack].status == 1);
+    size_t i_ack = log_find(&x, mark, BORG_EV_COMMAND_ACK, 0);
+    CHECK(i_ack != SIZE_MAX && !memcmp(x.log[i_ack].cmd, prompt_id, 16));
+    CHECK(x.log[i_ack].kind == BORG_KIND_COMMAND_ACK);
     size_t commits, intents, outcomes;
     count_store_kinds(&s, &commits, &intents, &outcomes);
     CHECK(commits == 2 && intents == 2 && outcomes == 2);
@@ -1104,15 +1258,17 @@ static void test_remote_v2_stack(void) {
     uint8_t ibuf[4096];
     OK(borg_store_recover_inflight(s.st, s.sess, ibuf, sizeof(ibuf), &inflight_len, &inflight));
     CHECK(inflight == 0);
-    /* borgd's persisted folded snapshot is the state the client converged to. */
+    /* borgd persisted the SnapshotEnd of the full snapshot it served (Cap'n Proto). */
     static uint8_t snap[1 << 16];
     uint64_t snap_seq = 0;
     size_t snap_len = 0;
     OK(borg_store_get_snapshot(s.st, s.render, &snap_seq, snap, sizeof(snap), &snap_len));
-    CHECK(snap_len >= 44 && !memcmp(snap, "BGSN", 4) && get64(snap + 32) == snap_seq && get32(snap + 40) >= 1);
-    printf("ok  Remote v2 over TCP+TLS1.3(X25519MLKEM768, ML-DSA-65)+PQC 1-RTT: outbox priority flush, "
-           "idempotent redelivery (commits=%zu), effect sandwich settled, gap -> NEEDS_RESYNC -> LIVE @seq %llu "
-           "(gen %llu -> %llu, epochs %u/%u)\n",
+    BorgMsg sm;
+    OK(borg_decode_frame(&sm, BORG_KIND_SNAPSHOT_END, BORG_LANE_L1_FOCUSED, snap, snap_len));
+    CHECK(borg_snapshot_end_last_seq(borg_snapshot_end_root(&sm)) == snap_seq);
+    printf("ok  Borg Protocol v2 (Cap'n Proto) over TCP+TLS1.3(X25519MLKEM768, ML-DSA-65)+PQC 1-RTT: Hello/Welcome, "
+           "lane-priority outbox flush, idempotent redelivery (commits=%zu), effect sandwich settled, resume -> gap -> "
+           "NEEDS_RESYNC -> LIVE @seq %llu (gen %llu -> %llu, epochs %u/%u)\n",
            commits, (unsigned long long)head, (unsigned long long)gen1, (unsigned long long)x.gen, tx_epoch,
            rx_epoch);
 
@@ -1126,20 +1282,23 @@ static void test_remote_v2_stack(void) {
     BorgClient *cold;
     OK(borg_client_new(&cfg, &cold));
     CHECK(borg_client_link_state(cold) == BORG_LINK_DISCONNECTED);
-    BorgSessionInfo info[4];
+    const BorgCachedSession *cs;
     size_t nsess = 0;
-    OK(borg_client_list_sessions(cold, info, 4, &nsess));
-    CHECK(nsess == 1 && !memcmp(info[0].session_id, s.sid, 16) && info[0].last_applied_seq == head &&
-          info[0].block_count == nblocks && info[0].subscribed);
+    OK(borg_client_cached_sessions(cold, &cs, &nsess));
+    CHECK(nsess == 1 && !memcmp(cs[0].session_id, s.sid, 16) && cs[0].last_applied_seq == head && cs[0].subscribed &&
+          cs[0].turn_state == BORG_TURN_STATE_RUNNING);
+    OK(borg_decode_frame(&sm, BORG_KIND_SESSION_SUMMARY, BORG_LANE_L2_BG_SUMMARY, cs[0].summary, cs[0].summary_len));
+    CHECK(borg_session_summary_title(borg_session_summary_root(&sm)).len == 13);
     CHECK(check_state_matches(cold, &s, NULL) == nblocks);
     OK(borg_client_outbox_count(cold, &outbox));
     CHECK(outbox == 0);
     borg_client_free(cold);
-    printf("ok  cold start: %zu cached blocks @seq %llu reloaded offline from %s\n", nblocks,
+    printf("ok  cold start: summary + %zu cached RenderBlocks @seq %llu reloaded offline from %s\n", nblocks,
            (unsigned long long)head, "client-cache.db");
 
     free(x.log);
     buf_free(&x.bulk);
+    buf_free(&x.approval);
     buf_free(&link.c2s);
     srv_free(&s);
     net_free(&net);

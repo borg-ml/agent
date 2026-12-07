@@ -30,8 +30,8 @@ asan() {
         inc+=" -I$NATIVE/$c"
         src+=" $NATIVE/$c/$c.c"
     done
-    inc+=" -I$NATIVE/borg_sys"
-    src+=" $NATIVE/borg_sys/borg_sys_posix.c"
+    inc+=" -I$NATIVE/borg_sys -I$REPO/proto/gen/c"
+    src+=" $NATIVE/borg_sys/borg_sys_posix.c $REPO/proto/gen/c/borg_proto.c"
     # shellcheck disable=SC2086
     (cd "$OUT" && $CC -std=c11 $san -c $src $inc)
     # shellcheck disable=SC2086

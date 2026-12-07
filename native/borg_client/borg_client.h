@@ -1,5 +1,5 @@
 /*
- * borg_client.h - shared cross-client Remote v2 engine (Grail TUI, iOS, Android, Desktop).
+ * borg_client.h - shared cross-client Borg Protocol v2 engine (Grail TUI, iOS, Android, Desktop).
  *
  * Flat C11 ABI: opaque handle, fixed-width integers, int status codes
  * (BORG_CLIENT_OK == 0, BORG_CLIENT_IDLE == 1, errors < 0), caller-owned buffers.
@@ -16,23 +16,34 @@
  *     while borg_client_poll_transmit() == OK   -> write the unit to the transport
  *     borg_client_transport_recv(gen, bytes)    <- whatever the transport delivered
  *     borg_client_tick()                        <- at borg_client_next_deadline_ms()
- *     while borg_client_poll_event() == OK      -> react (DIAL, CLOSE_TRANSPORT, ...)
+ *     while borg_client_poll_event() == OK      -> react (DIAL, CLOSE_TRANSPORT, render...)
  *
  * Every transport callback carries the link_gen of the attempt it belongs to;
  * callbacks from an abandoned attempt return BORG_CLIENT_ERR_STALE_GEN and are
  * ignored. A handle must be driven by one thread at a time.
  *
- * Wire: handshake messages travel as records "len LE16 | message"
- * (ClientHello, ServerHello, ClientFinish of borg_crypto's 1-RTT handshake);
- * after ClientFinish every unit is a borg_crypto AEAD frame (16-byte AAD
- * header | ciphertext | tag). Engine message payloads are listed with
- * BorgMsgKind below; all integers are little-endian.
+ * Wire: handshake messages travel as records "len LE16 | message" (ClientHello,
+ * ServerHello, ClientFinish of borg_crypto's 1-RTT hybrid PQC handshake). After
+ * ClientFinish every unit is a borg_crypto AEAD frame whose header carries
+ * kind = BORG_KIND_* and lane = borg_message_info(kind)->lane, and whose payload
+ * is one standard framed Cap'n Proto message of proto/borg_proto_v2.capnp
+ * (borg_proto.h), Zstd-compressed (BORG_FRAME_FLAG_ZSTD) on lanes 0..2 when it
+ * exceeds 512 B and compression shrinks it. Every frame in both directions is
+ * checked with borg_frame_check (kind direction, lane, 4096 B L3 cap) and fully
+ * validated with borg_decode_frame; violations drop the link with
+ * BORG_CLIENT_ERR_PROTOCOL and a BORG_EV_PROTOCOL_ERROR event.
+ *
+ * Application startup: on ONLINE the engine sends Hello; Welcome sets the
+ * heartbeat, the per-lane receive credit window and the resume token, after
+ * which the outbox is replayed and subscriptions are resumed.
  */
 #ifndef BORG_CLIENT_H
 #define BORG_CLIENT_H
 
 #include <stddef.h>
 #include <stdint.h>
+
+#include "borg_proto.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -55,7 +66,7 @@ enum {
     BORG_CLIENT_ERR_NOMEM = -5,
     BORG_CLIENT_ERR_BUSY = -6,          /* lane queue full (backpressure); retry later */
     BORG_CLIENT_ERR_AUTH = -7,          /* AEAD tag / handshake authentication failure */
-    BORG_CLIENT_ERR_PROTOCOL = -8,      /* malformed or out-of-contract peer message */
+    BORG_CLIENT_ERR_PROTOCOL = -8,      /* malformed Cap'n Proto, lane/kind mismatch, out-of-contract peer */
     BORG_CLIENT_ERR_CRYPTO = -9,        /* other borg_crypto failure */
     BORG_CLIENT_ERR_DB = -10,           /* SQLite failure */
     BORG_CLIENT_ERR_LIMIT = -11,        /* size limit exceeded */
@@ -91,11 +102,13 @@ typedef enum BorgRoute {
 } BorgRoute;
 
 /* ------------------------------------------------------------ sync FSM */
-/* Per subscribed session: DETACHED -> SYNCING_SNAPSHOT -> LIVE -> NEEDS_RESYNC
- * -> SYNCING_SNAPSHOT. Any state -> DETACHED when the link drops. */
+/* Per session: DETACHED -> SNAPSHOT_SYNC (SubscribeSession wantSnapshot) or LIVE
+ * (resume from the cached seq) -> LIVE -> NEEDS_RESYNC (seq gap, ResyncRequired,
+ * rejected snapshot) -> SNAPSHOT_SYNC. LIVE -> SNAPSHOT_SYNC on an explicit
+ * borg_client_request_snapshot. Any state -> DETACHED on unsubscribe or link loss. */
 typedef enum BorgSyncState {
     BORG_SYNC_DETACHED = 0,
-    BORG_SYNC_SYNCING_SNAPSHOT = 1,
+    BORG_SYNC_SNAPSHOT_SYNC = 1,
     BORG_SYNC_LIVE = 2,
     BORG_SYNC_NEEDS_RESYNC = 3
 } BorgSyncState;
@@ -104,57 +117,14 @@ typedef enum BorgSyncState {
 BORG_CLIENT_API int borg_link_transition_allowed(uint32_t from, uint32_t to);
 BORG_CLIENT_API int borg_sync_transition_allowed(uint32_t from, uint32_t to);
 
-/* ----------------------------------------------------- lanes & messages */
-/* Lanes are borg_crypto's BORG_LANE_CONTROL(0) .. BORG_LANE_BULK(3). Strict
- * priority: a frame from a lower lane is emitted only when every higher lane
- * is empty or credit-blocked. Lane 3 messages are chunked to <= 4096 B. */
+/* Lanes are BORG_LANE_L0_CONTROL(0) .. BORG_LANE_L3_BULK(3) of borg_proto.h, identical to
+ * borg_crypto's frame lanes. Strict priority: a frame from a lower lane is emitted only when
+ * every higher lane is empty. The engine grants the daemon a per-lane receive window on
+ * lanes 1..3 (Welcome.initialCreditBytes) and returns it with GrantCredit as frames are
+ * consumed: payload-bearing events return their frame's credit when polled. */
 #define BORG_CLIENT_LANES 4u
-#define BORG_CLIENT_BULK_CHUNK 4096u
 #define BORG_CLIENT_MAX_UNIT 65567u        /* largest unit poll_transmit emits */
-#define BORG_CLIENT_ID_LEN 16u             /* session_id / client_cmd_id */
-
-/* Frame kinds. Kinds < BORG_MSG_APP_MIN are reserved for the engine.
- *  PING / PONG (L0)        : t_ms LE64 (PONG echoes the PING value)
- *  CREDIT_GRANT (L0)       : lane u8 | bytes LE32 - adds send credit on lanes 1..3
- *                            (each side starts with initial_credit per lane)
- *  SUBSCRIBE (L0, c->s)    : session_id 16 | after_seq LE64
- *  SNAPSHOT_REQUEST (L0)   : session_id 16 | from_seq LE64
- *  TOKEN_REFRESH (L0, c->s): fresh DPoP token (ASCII)
- *  CMD_* (L0, c->s)        : client_cmd_id 16 | session_id 16 | body
- *  COMMAND_ACK (L0, s->c)  : client_cmd_id 16 | status u8
- *  DELTA (L1/L2, s->c)     : session_id 16 | seq LE64 | block_id LE64 | op u8 | data
- *  SUMMARY (L1/L2, s->c)   : session_id 16 | updated_ms LE64 | body
- *  SNAPSHOT_CHUNK (L3)     : session_id 16 | total_len LE32 | raw_len LE32 | offset LE32 | zstd bytes
- *                            (FIN on the last chunk). Decompressed snapshot:
- *                            "BGSN" | ver u8 (1) | 0 0 0 | session_id 16 | base_seq LE64 |
- *                            snap_seq LE64 | count LE32 | count x (block_id LE64 | op u8 | len LE32 | data)
- *                            base_seq 0 = full replacement, otherwise base_seq must equal
- *                            the client's last_applied_seq. op: 1 upsert, 2 delete.
- * The server answers SUBSCRIBE and SNAPSHOT_REQUEST with a snapshot and holds that
- * scope's live deltas until it is sent; deltas arriving while the client is not LIVE
- * are dropped (BORG_EV_DELTA_REJECTED), a seq gap triggers NEEDS_RESYNC.
- * Lanes 0..2 payloads > 512 B are zstd-compressed when that shrinks them. */
-typedef enum BorgMsgKind {
-    BORG_MSG_PING = 1,
-    BORG_MSG_PONG = 2,
-    BORG_MSG_CREDIT_GRANT = 3,
-    BORG_MSG_SUBSCRIBE = 4,
-    BORG_MSG_SNAPSHOT_REQUEST = 5,
-    BORG_MSG_TOKEN_REFRESH = 6,
-    BORG_MSG_CMD_PROMPT = 16,
-    BORG_MSG_CMD_CANCEL = 17,
-    BORG_MSG_CMD_STEER = 18,
-    BORG_MSG_CMD_APPROVE = 19,
-    BORG_MSG_COMMAND_ACK = 32,
-    BORG_MSG_DELTA = 33,
-    BORG_MSG_SUMMARY = 34,
-    BORG_MSG_SNAPSHOT_CHUNK = 35,
-    BORG_MSG_APP_MIN = 128
-} BorgMsgKind;
-
-#define BORG_BLOCK_OP_UPSERT 1u
-#define BORG_BLOCK_OP_DELETE 2u
-#define BORG_SNAPSHOT_MAGIC "BGSN"
+#define BORG_CLIENT_ID_LEN 16u             /* session_id / client_cmd_id / approval_id */
 
 /* -------------------------------------------------------------- config */
 typedef struct BorgClientConfig {
@@ -169,6 +139,8 @@ typedef struct BorgClientConfig {
     size_t server_cert_sig_len;
     const uint8_t *psk;                     /* BORG_PSK_LEN bytes, wiped on free */
     const uint8_t *relay_host_id;           /* 16 bytes; required to use BORG_ROUTE_THIN_RELAY */
+    const char *client_version;             /* Hello.clientVersion (<= 64 B); NULL = "borg_client/2" */
+    const char *device_name;                /* Hello.deviceName (<= 128 B); optional */
     uint64_t jitter_seed;                   /* backoff jitter PRNG seed; 0 = random */
     uint64_t rekey_max_frames;              /* 0 = borg_crypto default */
     uint64_t rekey_max_bytes;               /* 0 = borg_crypto default */
@@ -177,17 +149,17 @@ typedef struct BorgClientConfig {
     uint32_t backoff_max_ms;                /* 0 = 30000 */
     uint32_t connect_timeout_ms;            /* DIALING + HANDSHAKING budget; 0 = 10000 */
     uint32_t dpop_ttl_ms;                   /* 0 = 600000 (max 3600000) */
-    uint32_t initial_credit;                /* per lane 1..3, both directions; 0 = 262144 */
+    uint32_t initial_credit;                /* receive window per lane 1..3 when Welcome sets none; 0 = 262144 */
     uint32_t lane_queue_cap[4];             /* queued bytes per lane; 0 = 64K/1M/1M/16M */
-    uint32_t max_snapshot_bytes;            /* compressed; 0 = 16 MiB */
-    uint32_t max_snapshot_raw_bytes;        /* decompressed; 0 = 64 MiB */
+    uint32_t max_snapshot_bytes;            /* RenderBlock bytes buffered per snapshot; 0 = 64 MiB */
+    uint32_t render_caps;                   /* Hello.renderCaps */
+    uint16_t platform;                      /* Hello.platform: BORG_PLATFORM_* */
     uint16_t suite;                         /* BORG_SUITE_STANDARD (0 = standard) or BORG_SUITE_HIGH */
-    uint16_t reserved;
 } BorgClientConfig;
 
 typedef struct BorgClient BorgClient;
 
-/* Opens (or creates) the cache, loads sessions and the outbox; no network. */
+/* Opens (or creates) the cache, loads sessions, the outbox and the resume token; no network. */
 BORG_CLIENT_API int borg_client_new(const BorgClientConfig *cfg, BorgClient **out);
 /* Closes the cache (outbox stays durable) and wipes key material. */
 BORG_CLIENT_API void borg_client_free(BorgClient *c);
@@ -222,38 +194,69 @@ BORG_CLIENT_API int borg_client_transport_failed(BorgClient *c, uint64_t link_ge
  * ERR_BUFFER if out_cap < *out_len (use BORG_CLIENT_MAX_UNIT). */
 BORG_CLIENT_API int borg_client_poll_transmit(BorgClient *c, uint64_t now_ms, uint8_t *out, size_t out_cap,
                                               size_t *out_len);
-/* Timers: backoff expiry, connect timeout, keepalive Ping after 5 s silence,
- * liveness timeout max(12 s, 8 * srtt), time-based rekey, DPoP refresh. */
+/* Timers: backoff expiry, connect timeout, keepalive Ping after heartbeatMs of
+ * silence (5 s before Welcome), liveness timeout max(12 s, 2 * heartbeat, 8 * srtt),
+ * time-based rekey, relay DPoP TokenRefresh 60 s before expiry. */
 BORG_CLIENT_API int borg_client_tick(BorgClient *c, uint64_t now_ms);
 /* Earliest now_ms at which tick() has work (UINT64_MAX = none). */
 BORG_CLIENT_API uint64_t borg_client_next_deadline_ms(const BorgClient *c);
 
 /* ------------------------------------------------------------- events */
 typedef enum BorgEventType {
-    BORG_EV_LINK_STATE = 1,      /* state/prev_state, route, link_gen, status = cause */
-    BORG_EV_DIAL = 2,            /* open a transport for route; report with link_gen */
-    BORG_EV_CLOSE_TRANSPORT = 3, /* close the transport of link_gen */
-    BORG_EV_SYNC_STATE = 4,      /* session_id, state/prev_state, seq = last_applied_seq */
-    BORG_EV_BLOCK_UPDATED = 5,   /* session_id, block_id, seq (status 1 = deleted) */
-    BORG_EV_SUMMARY_UPDATED = 6, /* session_id */
-    BORG_EV_SNAPSHOT_APPLIED = 7,/* session_id, seq = snap_seq, block_id = entry count */
-    BORG_EV_COMMAND_ACKED = 8,   /* cmd_id, session_id, status = server status byte */
-    BORG_EV_APP_MESSAGE = 9,     /* an app frame is ready for borg_client_recv_app */
-    BORG_EV_DELTA_REJECTED = 10  /* session_id, seq, status = reason code */
+    BORG_EV_LINK_STATE = 1,          /* state/prev_state, route, link_gen, status = cause */
+    BORG_EV_DIAL = 2,                /* open a transport for route; report with link_gen */
+    BORG_EV_CLOSE_TRANSPORT = 3,     /* close the transport of link_gen */
+    BORG_EV_SYNC_STATE = 4,          /* session_id, state/prev_state, seq = last_applied_seq */
+    BORG_EV_WELCOME = 5,             /* Welcome: heartbeat_ms, initial_credit, daemon_epoch */
+    BORG_EV_SESSION_SUMMARY = 6,     /* SessionSummary (persisted): session_id, state = TurnState */
+    BORG_EV_RENDER_BLOCK_DELTA = 7,  /* RenderBlockDelta (applied): session_id, block_id, seq */
+    BORG_EV_RENDER_BLOCK_COMMIT = 8, /* RenderBlockCommit (applied): session_id, block_id, seq, turn_id */
+    BORG_EV_SNAPSHOT_APPLIED = 9,    /* session_id, seq = SnapshotEnd.lastSeq, block_id = block count */
+    BORG_EV_DELTA_REJECTED = 10,     /* delta/commit while not LIVE: session_id, seq, state */
+    BORG_EV_RESYNC_REQUIRED = 11,    /* session_id, status = BorgResyncReason; capnp when daemon-sent */
+    BORG_EV_COMMAND_ACK = 12,        /* CommandAck: cmd_id, ack_status, seq = appliedSeq, result_id, error_code */
+    BORG_EV_APPROVAL_REQUESTED = 13, /* session_id, approval_id, turn_id, risk, expires_at_ms; capnp has the
+                                        confirmationToken to echo in borg_client_approve_action */
+    BORG_EV_TURN_STATE_CHANGED = 14, /* session_id, turn_id, state = TurnState */
+    BORG_EV_SUBAGENT_TREE_DELTA = 15,/* session_id */
+    BORG_EV_BLOB_CHUNK = 16,         /* BlobChunkEvt */
+    BORG_EV_TRANSCRIPT_RESULT = 17,  /* cmd_id */
+    BORG_EV_PUSH_WAKE = 18,          /* PushWakeEvent: session_id when present */
+    BORG_EV_PROTOCOL_ERROR = 19,     /* daemon ProtocolError (capnp, error_code, status = fatal) or a local
+                                        violation (no capnp, status = BORG_CLIENT_ERR_*, kind/lane offending) */
+    BORG_EV_SEARCH_RESULTS = 20      /* SearchResults */
 } BorgEventType;
 
 typedef struct BorgClientEvent {
     uint64_t link_gen;
     uint64_t seq;
     uint64_t block_id;
+    uint64_t turn_id;
+    uint64_t expires_at_ms;
+    uint64_t daemon_epoch;
+    /* Validated, decompressed framed Cap'n Proto message of `kind` (read it with borg_proto.h:
+     * borg_msg_init + borg_<kind>_root); NULL when the event carries none. Owned by the client,
+     * valid until the next borg_client_poll_event or borg_client_free. */
+    const uint8_t *capnp;
+    size_t capnp_len;
     uint32_t type;       /* BorgEventType */
-    uint32_t state;      /* new BorgLinkState / BorgSyncState */
+    uint32_t state;      /* new BorgLinkState / BorgSyncState / TurnState */
     uint32_t prev_state;
     uint32_t route;      /* BorgRoute */
     int32_t status;
+    uint32_t kind;       /* BORG_KIND_* of capnp (or the offending frame kind) */
+    uint32_t lane;
+    uint32_t risk;       /* BorgRiskLevel */
+    uint32_t ack_status; /* BorgAckStatus */
+    uint32_t has_error_code;
+    uint32_t error_code;
+    uint32_t heartbeat_ms;
+    uint32_t initial_credit;
     uint32_t reserved;
     uint8_t session_id[16];
     uint8_t cmd_id[16];
+    uint8_t approval_id[16];
+    uint8_t result_id[16];
 } BorgClientEvent;
 
 /* OK with *ev filled, IDLE when empty. Events beyond 65536 are counted in
@@ -264,6 +267,8 @@ BORG_CLIENT_API int borg_client_poll_event(BorgClient *c, BorgClientEvent *ev);
 BORG_CLIENT_API uint32_t borg_client_link_state(const BorgClient *c);
 BORG_CLIENT_API uint64_t borg_client_link_gen(const BorgClient *c);
 BORG_CLIENT_API uint32_t borg_client_route(const BorgClient *c);
+/* 1 once Welcome arrived on the current link (commands flow), else 0. */
+BORG_CLIENT_API int borg_client_ready(const BorgClient *c);
 /* now_ms at which BACKOFF will redial (0 when not in BACKOFF). */
 BORG_CLIENT_API uint64_t borg_client_retry_at_ms(const BorgClient *c);
 BORG_CLIENT_API int borg_client_epochs(const BorgClient *c, uint32_t *tx_epoch, uint32_t *rx_epoch);
@@ -274,7 +279,7 @@ typedef struct BorgClientStats {
     uint64_t frames_tx[4];
     uint64_t frames_rx[4];
     uint64_t bytes_queued[4];     /* bytes waiting in each lane */
-    uint64_t tx_credit[4];        /* our remaining send credit (lane 0 unlimited: UINT64_MAX) */
+    uint64_t rx_credit[4];        /* bytes the daemon may still send per lane (lane 0 unlimited: UINT64_MAX) */
     uint64_t deltas_applied;
     uint64_t deltas_stale;        /* seq <= last_applied: dropped */
     uint64_t deltas_rejected;     /* while not LIVE: dropped */
@@ -287,53 +292,100 @@ typedef struct BorgClientStats {
 } BorgClientStats;
 BORG_CLIENT_API int borg_client_stats(const BorgClient *c, BorgClientStats *out);
 
-/* --------------------------------------------------------- QoS send path */
-/* Queues an app message (kind >= BORG_MSG_APP_MIN). Lanes 0..2: one frame
- * (len <= 65535). Lane 3: any length up to its queue cap, chunked, FIN last.
- * ERR_BUSY when the lane's queue cap would be exceeded. ERR_STATE unless ONLINE. */
-BORG_CLIENT_API int borg_client_send(BorgClient *c, uint32_t lane, uint32_t kind, uint16_t stream_id,
-                                     const uint8_t *payload, size_t len);
-/* Pops the oldest received app frame (decompressed). OK, IDLE, or ERR_BUFFER
- * with *len set. Receiving credit for lanes 1..3 is returned to the server
- * only as the app consumes, so a slow consumer throttles the sender. */
-BORG_CLIENT_API int borg_client_recv_app(BorgClient *c, uint8_t *lane, uint8_t *kind, uint16_t *stream_id,
-                                         uint8_t *flags, uint8_t *out, size_t cap, size_t *len);
-
 /* ------------------------------------------------- durable command outbox */
-/* Persists a command (kind BORG_MSG_CMD_*) before anything is sent and
- * returns its 16-byte client_cmd_id (UUIDv7 layout). Pending commands are
- * flushed on reaching ONLINE in (priority asc, enqueue order) and resent on
- * every reconnect until the server's COMMAND_ACK deletes them. body <= 60000. */
-BORG_CLIENT_API int borg_client_enqueue_command(BorgClient *c, uint32_t kind, uint8_t priority,
-                                                const uint8_t *session_id, const uint8_t *body, size_t body_len,
-                                                uint64_t now_ms, uint8_t *cmd_id_out);
+/* RFC 9562 UUIDv7 (48-bit unix ms, version 7, variant 10, 74 random bits from RAND_bytes). */
+BORG_CLIENT_API int borg_client_generate_uuidv7(uint8_t out_id[16], uint64_t now_ms);
+
+/* Generic client->daemon entry point. kind is any BORG_KIND_* client command except the ones the
+ * engine drives itself (Hello, SubscribeSession, UnsubscribeSession, GrantCredit, Ping,
+ * TokenRefresh); capnp is validated against its schema and lane. Mutating kinds
+ * (borg_message_info(kind)->mutating) need client_cmd_id equal to the message's clientCmdId:
+ * they are persisted in the SQLite outbox before returning, sent once the link is ready and
+ * replayed on every reconnect until a CommandAck retires them; re-enqueueing the same id is a
+ * no-op. Other kinds are sent immediately and need a ready link (ERR_STATE otherwise). */
+BORG_CLIENT_API int borg_client_enqueue_command(BorgClient *c, uint32_t kind, const uint8_t *client_cmd_id,
+                                                const uint8_t *capnp, size_t capnp_len, uint64_t now_ms);
 BORG_CLIENT_API int borg_client_outbox_count(const BorgClient *c, uint32_t *count);
 
-/* --------------------------------------------------------- session cache */
-/* Persistently subscribes; when ONLINE a SUBSCRIBE from last_applied_seq is sent. */
-BORG_CLIENT_API int borg_client_subscribe(BorgClient *c, const uint8_t *session_id);
+/* Typed command builders. Strings are NUL-terminated UTF-8, NULL = absent for optional fields.
+ * Mutating builders write the generated clientCmdId to cmd_id_out (may be NULL). */
+BORG_CLIENT_API int borg_client_send_prompt(BorgClient *c, const uint8_t *session_id, const char *text,
+                                            const uint8_t *attachment_ids /* 32 B each */, size_t attachment_count,
+                                            uint64_t now_ms, uint8_t *cmd_id_out);
+BORG_CLIENT_API int borg_client_steer_turn(BorgClient *c, const uint8_t *session_id, uint64_t turn_id, const char *text,
+                                           uint64_t now_ms, uint8_t *cmd_id_out);
+BORG_CLIENT_API int borg_client_cancel_turn(BorgClient *c, const uint8_t *session_id, int has_turn_id, uint64_t turn_id,
+                                            uint64_t now_ms, uint8_t *cmd_id_out);
+/* confirmation_token: the exact bytes of ApprovalRequested.confirmationToken (16..256 B). */
+BORG_CLIENT_API int borg_client_approve_action(BorgClient *c, const uint8_t *session_id, const uint8_t *approval_id,
+                                               uint32_t decision, const uint8_t *confirmation_token, size_t token_len,
+                                               const char *note, uint64_t now_ms, uint8_t *cmd_id_out);
+BORG_CLIENT_API int borg_client_undo_turn(BorgClient *c, const uint8_t *session_id, const uint8_t *checkpoint_id,
+                                          uint64_t now_ms, uint8_t *cmd_id_out);
+BORG_CLIENT_API int borg_client_redo_turn(BorgClient *c, const uint8_t *session_id, const uint8_t *checkpoint_id,
+                                          uint64_t now_ms, uint8_t *cmd_id_out);
+BORG_CLIENT_API int borg_client_create_session(BorgClient *c, const char *cwd, const char *title, const char *provider,
+                                               const char *model, const char *effort, uint64_t now_ms,
+                                               uint8_t *cmd_id_out);
+/* archived: -1 unchanged, 0 or 1. */
+BORG_CLIENT_API int borg_client_configure_session(BorgClient *c, const uint8_t *session_id, const char *provider,
+                                                  const char *model, const char *effort, const char *title,
+                                                  int archived, uint64_t now_ms, uint8_t *cmd_id_out);
+BORG_CLIENT_API int borg_client_register_push_token(BorgClient *c, uint32_t provider, const uint8_t *token,
+                                                    size_t token_len, const char *app_id, int sandbox,
+                                                    uint64_t now_ms, uint8_t *cmd_id_out);
+/* Non-mutating requests (ready link required). limit 0 = schema default. */
+BORG_CLIENT_API int borg_client_list_sessions(BorgClient *c, uint32_t limit, uint64_t cursor, int include_archived,
+                                              const char *query, uint64_t now_ms);
+BORG_CLIENT_API int borg_client_search_sessions(BorgClient *c, const uint8_t *request_id, const char *query,
+                                                uint32_t limit, uint64_t now_ms);
 
-typedef struct BorgSessionInfo {
-    uint64_t last_applied_seq;
-    uint64_t summary_updated_ms;
-    uint32_t sync_state;     /* BorgSyncState */
-    uint32_t subscribed;
-    uint32_t summary_len;
-    uint32_t block_count;
-    uint8_t session_id[16];
-} BorgSessionInfo;
-
-/* Lists cached sessions (offline-capable). *count receives the total. */
-BORG_CLIENT_API int borg_client_list_sessions(BorgClient *c, BorgSessionInfo *out, size_t cap, size_t *count);
-BORG_CLIENT_API int borg_client_get_summary(BorgClient *c, const uint8_t *session_id, uint8_t *out, size_t cap,
-                                            size_t *len);
-/* Block ids of a session in ascending order; *count receives the total. */
-BORG_CLIENT_API int borg_client_list_blocks(BorgClient *c, const uint8_t *session_id, uint64_t *block_ids,
-                                            size_t cap, size_t *count);
-BORG_CLIENT_API int borg_client_get_block(BorgClient *c, const uint8_t *session_id, uint64_t block_id, uint8_t *out,
-                                          size_t cap, size_t *len, uint64_t *seq);
+/* --------------------------------------------------------- session sync */
+/* Persistently subscribes (ERR_STATE unless the session is DETACHED). from_seq must be 0 or the
+ * cached last_applied_seq. want_snapshot == 0 with from_seq == last_applied_seq resumes LIVE
+ * without a snapshot; otherwise SubscribeSession{wantSnapshot} -> SNAPSHOT_SYNC. Offline, the
+ * subscription is sent after the next Welcome (resuming from the cached seq when it is > 0). */
+BORG_CLIENT_API int borg_client_subscribe(BorgClient *c, const uint8_t *session_id, int want_snapshot,
+                                          uint64_t from_seq, uint64_t now_ms);
+/* UnsubscribeSession, -> DETACHED, no longer resumed on reconnect. */
+BORG_CLIENT_API int borg_client_unsubscribe(BorgClient *c, const uint8_t *session_id, uint64_t now_ms);
+/* SubscribeSession{wantSnapshot = true, fromSeq} on a subscribed session of a ready link
+ * -> SNAPSHOT_SYNC. from_seq 0 = full replacement, else the cached last_applied_seq. */
+BORG_CLIENT_API int borg_client_request_snapshot(BorgClient *c, const uint8_t *session_id, uint64_t from_seq,
+                                                 uint64_t now_ms);
 BORG_CLIENT_API int borg_client_sync_state(const BorgClient *c, const uint8_t *session_id, uint32_t *state,
                                            uint64_t *last_applied_seq);
+
+/* ------------------------------------------------- cold-start cache reads */
+typedef struct BorgCachedSession {
+    const uint8_t *summary;   /* validated SessionSummary Cap'n Proto message; NULL before the first one */
+    size_t summary_len;
+    uint64_t updated_at_ms;
+    uint64_t last_applied_seq;
+    uint32_t sync_state;      /* BorgSyncState */
+    uint32_t subscribed;
+    uint32_t turn_state;      /* BorgTurnState */
+    uint32_t unread;
+    uint32_t pending_approvals;
+    uint32_t archived;
+    uint8_t session_id[16];
+} BorgCachedSession;
+
+/* Every cached session, newest updated_at_ms first. The array and blobs are owned by the client and
+ * stay valid until the next borg_client_cached_sessions call or borg_client_free. */
+BORG_CLIENT_API int borg_client_cached_sessions(BorgClient *c, const BorgCachedSession **out, size_t *count);
+
+typedef struct BorgCachedBlock {
+    const uint8_t *block;     /* canonical single-segment RenderBlock Cap'n Proto message */
+    size_t block_len;
+    uint64_t block_id;
+    uint64_t seq;
+} BorgCachedBlock;
+
+/* The session's cached RenderBlocks in block_id order (same ownership rule, until the next
+ * borg_client_cached_blocks call). */
+BORG_CLIENT_API int borg_client_cached_blocks(BorgClient *c, const uint8_t *session_id, const BorgCachedBlock **out,
+                                              size_t *count, uint64_t *last_applied_seq);
 
 #ifdef __cplusplus
 }

@@ -2,16 +2,18 @@
 # Unified build of the Borg 2.0 native libraries.
 #   ./build_all.sh [all]   build every component (release)
 #   ./build_all.sh dist    all + populate dist/{lib,include,bin} and dist/link_flags.txt
-#   ./build_all.sh test    dist + every component's test suite + tests/test_e2e_native (-O2)
+#   ./build_all.sh test    dist + every component's test suite + tests/test_e2e_native (-O2 and ASan)
 #   ./build_all.sh asan    dist + tests/test_e2e_native under ASan+UBSan+LSan
 #   ./build_all.sh clean   remove dist/, tests/build/ and every component build directory
 # Optional components (borg_push, borg_cua_helpers) are built only when their sources are present.
+# borg_proto is the generated Borg Protocol v2 Cap'n Proto codec (../proto/gen/c); borg_client builds it.
 set -euo pipefail
 cd "$(dirname "$0")"
 NATIVE=$PWD
 DIST=$NATIVE/dist
 # Static libraries in link order (dependents before dependencies).
-LIBS=(borg_client borg_tls borg_store borg_sys borg_media borg_push borg_crypto)
+LIBS=(borg_client borg_proto borg_tls borg_store borg_sys borg_media borg_push borg_crypto)
+PROTO_GEN=$NATIVE/../proto/gen/c
 # borg_cua_helpers may be mid-edit by another worker: build it into a private directory
 # (relative to the component: its build.sh resolves "$PWD/$OUT").
 CUA_REL=../dist/.build/borg_cua_helpers
@@ -71,13 +73,17 @@ dist() {
     build_all
     rm -rf "$DIST/lib" "$DIST/include" "$DIST/bin"
     mkdir -p "$DIST/lib" "$DIST/include" "$DIST/bin"
-    local c flags="-L$DIST/lib"
+    local c lib flags="-L$DIST/lib"
     for c in "${LIBS[@]}"; do
-        [[ -f $c/build/lib$c.a ]] || continue
-        cp "$c/build/lib$c.a" "$DIST/lib/"
+        lib=$c/build/lib$c.a
+        [[ $c == borg_proto ]] && lib=borg_client/build/libborg_proto.a
+        [[ -f $lib ]] || continue
+        cp "$lib" "$DIST/lib/"
         [[ -f $c/$c.h ]] && cp "$c/$c.h" "$DIST/include/"
-        flags+=" -l${c#lib}"
+        flags+=" -l:lib$c.a" # static archives even though shared libraries sit next to them
     done
+    cp "$PROTO_GEN/borg_proto.h" "$DIST/include/" # borg_client.h includes it
+    cp borg_client/build/libborg_client.so "$DIST/lib/" # self-contained: borg_proto + borg_crypto linked in
     cp borg_capture_wl/borg_evdev.h borg_capture_wl/borg_capture_hud.h "$DIST/include/"
     cp borg_capture_wl/build/borg-evdev borg_capture_wl/build/borg-capture-hud "$DIST/bin/"
     if cua_ready && [[ -x $CUA_OUT/borg-cua-linux ]]; then cp "$CUA_OUT/borg-cua-linux" "$DIST/bin/"; fi
@@ -97,7 +103,7 @@ dist) dist ;;
 test)
     dist
     for c in $(components); do test_component "$c"; done
-    "$NATIVE/tests/build.sh" o2
+    "$NATIVE/tests/build.sh" test # -O2 against dist, then ASan+UBSan+LSan
     echo "all native tests passed"
     ;;
 asan)
