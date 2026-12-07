@@ -1,0 +1,227 @@
+module net_mux_test;
+use borg_proto;
+use net_mux;
+
+fn bytes_of(n: u64, fill: u8) -> u8[] {
+    return u8[fill; n];
+}
+
+fn kind(k: borg_proto::Kind) -> u64 {
+    return k.u8().u64();
+}
+
+fn is_err(r: net_mux::MuxError!(), want: net_mux::MuxError) -> bool {
+    match r {
+        e: net_mux::MuxError => {
+            return e == want;
+        },
+        _ => {
+            return false;
+        }
+    }
+}
+
+fn rejected(b: &[u8]) -> bool {
+    match net_mux::unpack_header(b) {
+        e: net_mux::MuxError => {
+            return e == net_mux::MuxError::BadHeader;
+        },
+        _ => {
+            return false;
+        }
+    }
+}
+
+// A bulk flood must never delay control: L0 jumps every queued L3 frame, then L1 does too.
+fn control_preempts_bulk_flood() {
+    mut s := net_mux::Scheduler::new(1 << 30, 1 << 30);
+    for i in 200 {
+        s.enqueue(net_mux::L3_BULK, kind(.BlobChunkCmd), 9, 0, bytes_of(4096, 0xaa))!;
+    }
+    for i in 3 {
+        f := s.dequeue_next() ?? panic("bulk");
+        assert(f.lane.u64() == net_mux::L3_BULK);
+    }
+    s.enqueue(net_mux::L0_CONTROL, kind(.SteerTurn), 1, 0, bytes_of(40, 1))!;
+    s.enqueue(net_mux::L1_FOCUSED_LIVE, kind(.SendPrompt), 1, 0, bytes_of(40, 2))!;
+    s.enqueue(net_mux::L0_CONTROL, kind(.ApproveAction), 1, 0, bytes_of(40, 3))!;
+    a := s.dequeue_next() ?? panic("steer");
+    b := s.dequeue_next() ?? panic("approve");
+    c := s.dequeue_next() ?? panic("prompt");
+    assert(a.kind.u64() == kind(.SteerTurn));
+    assert(b.kind.u64() == kind(.ApproveAction));
+    assert(c.kind.u64() == kind(.SendPrompt));
+    d := s.dequeue_next() ?? panic("bulk again");
+    assert(d.lane.u64() == net_mux::L3_BULK);
+    assert(s.queued_frames(net_mux::L3_BULK) == 196);
+}
+
+fn lane_rules_and_bulk_cap() {
+    mut s := net_mux::Scheduler::new(1 << 30, 1 << 30);
+    assert(is_err(s.enqueue(net_mux::L3_BULK, kind(.SteerTurn), 1, 0, u8[]), .LaneViolation));
+    assert(is_err(s.enqueue(net_mux::L0_CONTROL, 200, 1, 0, u8[]), .UnknownKind));
+    assert(is_err(s.enqueue(net_mux::L0_CONTROL, kind(.Ping), 1, net_mux::FLAG_KEY_UPDATE, u8[]), .BadFlags));
+    assert(is_err(s.enqueue(net_mux::L3_BULK, kind(.BlobChunkCmd), 1, 0, bytes_of(4097, 0)), .TooLarge));
+    assert(is_err(s.enqueue(net_mux::L1_FOCUSED_LIVE, kind(.RenderBlockDelta), 1, 0, bytes_of(65536, 0)), .TooLarge));
+    s.enqueue(net_mux::L3_BULK, kind(.BlobChunkCmd), 1, 0, bytes_of(4096, 0))!;
+    s.enqueue(net_mux::L1_FOCUSED_LIVE, kind(.RenderBlockDelta), 1, 0, bytes_of(65535, 0))!;
+
+    blob := bytes_of(10000, 7);
+    n := s.enqueue_bulk(kind(.BlobChunkEvt), 4, blob[..])!;
+    assert(n == 3);
+    assert(s.queued_frames(net_mux::L3_BULK) == 4);
+    mut sizes := u64[];
+    mut fins := u64[];
+    while let Some(f) = s.dequeue_next() {
+        if f.kind.u64() == kind(.BlobChunkEvt) {
+            sizes.push(f.payload.len());
+            fins.push(f.flags.u64());
+        }
+    }
+    assert(sizes == u64[4096, 4096, 1808]);
+    assert(fins == u64[0, 0, net_mux::FLAG_FIN]);
+
+    pieces := net_mux::bulk_chunks(blob[..], 96);
+    assert(pieces.len() == 3);
+    assert(pieces[0].len() == 4000 && pieces[2].len() == 2000);
+}
+
+// Hand-derived from borg_aead_seal: hdr[0]=(1<<4)|flags, lane, kind, 0, LE16 len, LE16 stream, LE64 seq.
+fn header_parity_with_borg_crypto() {
+    assert(size_of<borg_proto::FrameHeader>() == 16);
+    f := net_mux::Frame { lane: 3, kind: 17, stream_id: 0xbeef, flags: 3, payload: bytes_of(0x0234, 0) };
+    h := net_mux::frame_header(&f, 0x0102030405060708);
+    wire := net_mux::pack_header(&h);
+    want: [16]u8 = [0x13, 0x03, 0x11, 0x00, 0x34, 0x02, 0xef, 0xbe, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01];
+    for i in 16 {
+        assert(wire[i] == want[i]);
+    }
+    back := net_mux::unpack_header(wire[..])!;
+    assert(back.seq == 0x0102030405060708 && back.stream_id == 0xbeef && back.payload_len == 0x0234);
+    assert(back.flags == 3 && back.lane == 3 && back.kind == 17 && back.version == 1);
+
+    // Key-update flag is accepted on receive; anything borg_aead_open rejects is rejected.
+    mut ku := wire;
+    ku[0] = 0x17;
+    assert(net_mux::unpack_header(ku[..])!.flags == 7);
+    mut bad := wire;
+    bad[0] = 0x23;
+    assert(rejected(bad[..]));
+    bad = wire;
+    bad[0] = 0x1b;
+    assert(rejected(bad[..]));
+    bad = wire;
+    bad[3] = 1;
+    assert(rejected(bad[..]));
+    bad = wire;
+    bad[1] = 4;
+    assert(rejected(bad[..]));
+    bad = wire;
+    bad[5] = 0x10;
+    assert(rejected(bad[..]));
+    assert(rejected(wire[..15]));
+}
+
+fn window_accounting_and_backpressure() {
+    mut s := net_mux::Scheduler::new(10000, 20000);
+    l1 := net_mux::L1_FOCUSED_LIVE;
+    delta := kind(.RenderBlockDelta);
+    for i in 3 {
+        s.enqueue(l1, delta, 1, 0, bytes_of(4000, 1))!;
+    }
+    assert(s.dequeue_next().is_some());
+    assert(s.dequeue_next().is_some());
+    assert(s.lane_credit(l1).tx_window == 2000);
+    // L1 is out of credit: it must not block L2 or control, and nothing else is sendable.
+    s.enqueue(net_mux::L2_BACKGROUND, kind(.SessionSummary), 2, 0, bytes_of(500, 2))!;
+    s.enqueue(net_mux::L0_CONTROL, kind(.GrantCredit), 0, 0, bytes_of(24, 3))!;
+    assert((s.dequeue_next() ?? panic("ctl")).lane.u64() == net_mux::L0_CONTROL);
+    assert((s.dequeue_next() ?? panic("l2")).lane.u64() == net_mux::L2_BACKGROUND);
+    assert(s.dequeue_next().is_none());
+    s.grant_tx(l1, 4000);
+    assert((s.dequeue_next() ?? panic("l1")).payload.len() == 4000);
+    s.grant_tx(l1, 1 << 40);
+    assert(s.lane_credit(l1).tx_window == 10000);
+
+    // Queue memory cap.
+    for i in 5 {
+        s.enqueue(l1, delta, 1, 0, bytes_of(4000, 1))!;
+    }
+    assert(is_err(s.enqueue(l1, delta, 1, 0, bytes_of(1, 1)), .QueueFull));
+    assert(s.queued_bytes(l1) == 20000);
+
+    // Receive window: the peer may not exceed it; consumption returns credit in half-window steps.
+    s.on_receive(l1, delta, 0, 6000)!;
+    assert(is_err(s.on_receive(l1, delta, 0, 4001), .FlowControl));
+    s.on_receive(l1, delta, 0, 4000)!;
+    assert(s.lane_credit(l1).rx_window == 0);
+    s.on_receive(net_mux::L0_CONTROL, kind(.Ping), 0, 100)!;
+    assert(is_err(s.on_receive(net_mux::L0_CONTROL, delta, 0, 10), .LaneViolation));
+    s.on_consumed(l1, 4000);
+    assert(s.take_grant(l1) == 0);
+    s.on_consumed(l1, 2000);
+    assert(s.take_grant(l1) == 6000);
+    assert(s.lane_credit(l1).rx_window == 6000);
+    assert(s.take_grant(l1) == 0);
+}
+
+fn l1_l2_fairness_is_bounded() {
+    mut s := net_mux::Scheduler::new(1 << 30, 1 << 30);
+    for i in 20 {
+        s.enqueue(net_mux::L1_FOCUSED_LIVE, kind(.RenderBlockDelta), 1, 0, bytes_of(10, 1))!;
+    }
+    for i in 2 {
+        s.enqueue(net_mux::L2_BACKGROUND, kind(.SubagentTreeDelta), 1, 0, bytes_of(10, 2))!;
+    }
+    s.enqueue(net_mux::L3_BULK, kind(.BlobChunkEvt), 1, 0, bytes_of(10, 3))!;
+    mut lanes := u64[];
+    while let Some(f) = s.dequeue_next() {
+        lanes.push(f.lane.u64());
+    }
+    assert(lanes.len() == 23);
+    for i in 23 {
+        if (i == 8) || (i == 17) {
+            assert(lanes[i] == 2);
+        } else if i == 22 {
+            assert(lanes[i] == 3);
+        } else {
+            assert(lanes[i] == 1);
+        }
+    }
+}
+
+fn congested_summaries_coalesce() {
+    mut s := net_mux::Scheduler::new(1 << 30, 1000);
+    l2 := net_mux::L2_BACKGROUND;
+    summary := kind(.SessionSummary);
+    s.enqueue(l2, summary, 7, 0, bytes_of(300, 1))!;
+    s.enqueue(l2, summary, 7, 0, bytes_of(300, 2))!;
+    // Below half the cap nothing is coalesced.
+    assert(s.queued_frames(l2) == 2);
+    s.enqueue(l2, summary, 8, 0, bytes_of(100, 3))!;
+    s.enqueue(l2, summary, 7, 0, bytes_of(200, 4))!;
+    assert(s.queued_frames(l2) == 3);
+    assert(s.queued_bytes(l2) == 600);
+    s.enqueue_superseding(l2, kind(.SubagentTreeDelta), 7, 0, bytes_of(50, 5))!;
+    s.enqueue_superseding(l2, kind(.SubagentTreeDelta), 7, 0, bytes_of(60, 6))!;
+    assert(s.queued_frames(l2) == 4);
+    mut fills := u64[];
+    while let Some(f) = s.dequeue_next() {
+        fills.push(f.payload[0].u64());
+    }
+    assert(fills == u64[1, 4, 3, 6]);
+    // Control frames are never coalesced away.
+    s.enqueue_superseding(net_mux::L0_CONTROL, kind(.CancelTurn), 1, 0, bytes_of(10, 1))!;
+    s.enqueue_superseding(net_mux::L0_CONTROL, kind(.CancelTurn), 1, 0, bytes_of(10, 2))!;
+    assert(s.queued_frames(net_mux::L0_CONTROL) == 2);
+}
+
+fn main() {
+    control_preempts_bulk_flood();
+    lane_rules_and_bulk_cap();
+    header_parity_with_borg_crypto();
+    window_accounting_and_backpressure();
+    l1_l2_fairness_is_bounded();
+    congested_summaries_coalesce();
+    println("net_mux_test: 6 tests passed");
+}
