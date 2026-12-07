@@ -212,6 +212,16 @@ pub fn encode_redo_to(cmd_id: &[u8], session: &[u8], checkpoint: &[u8]) -> borg_
     return finish(&mut b, .RedoTo);
 }
 
+pub fn encode_request_blob(transfer_id: &[u8], blob_id: &[u8]) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::RequestBlobBuilder::init_root(&mut b)?;
+    r.set_transfer_id(&mut b, transfer_id)?;
+    r.set_blob_id(&mut b, blob_id)?;
+    r.set_offset(&mut b, 0)?;
+    r.set_has_max_len(&mut b, false)?;
+    return finish(&mut b, .RequestBlob);
+}
+
 // Model switch: protocol v2 has no SwitchModel message; ConfigureSession carries the model and
 // effort of a session.
 pub fn encode_switch_model(cmd_id: &[u8], session: &[u8], model: &[u8], effort: &[u8]) -> borg_proto::Status!u8[] {
@@ -518,6 +528,23 @@ pub const DOUBLE_CTRL_C_MS: u64 = 1000;
 pub const ESC_FLUSH_MS: u64 = 25;
 pub const SCROLL_KEY_LINES: u64 = 8;
 
+pub struct PendingBlob {
+    pub transfer_id: u8[],
+    pub blob_id: u8[]
+}
+
+pub struct BlobRx {
+    pub transfer_id: u8[],
+    pub blob_id: u8[],
+    pub total_len: u64,
+    pub data: u8[]
+}
+
+pub struct BlobEntry {
+    pub blob_id: u8[],
+    pub data: u8[]
+}
+
 pub struct AppController {
     pub state: tui_state::TuiState,
     pub model: tui_widgets::Model,
@@ -538,6 +565,12 @@ pub struct AppController {
     pub pending_prompt: u8[],
     pub pending_create: u8[],
     pub redo_stack: u8[][],
+    // Image blob requests, in-flight downloads, and decoded-ready raw blob cache.
+    pub img_proto: ffi_media::BorgImgProtocol,
+    pub pending_blobs: PendingBlob[],
+    pub blob_rx: BlobRx[],
+    pub blob_cache: BlobEntry[],
+    pub img_dirty: bool,
     // OSC 52 bytes to write after the next frame.
     pub clipboard: u8[],
     pub tmux: bool,
@@ -571,6 +604,11 @@ impl AppController {
             pending_prompt: u8[],
             pending_create: u8[],
             redo_stack: u8[][],
+            img_proto: .Halfblock,
+            pending_blobs: PendingBlob[],
+            blob_rx: BlobRx[],
+            blob_cache: BlobEntry[],
+            img_dirty: false,
             clipboard: u8[],
             tmux: false,
             quit: false,
@@ -1384,7 +1422,126 @@ impl AppController {
 
     // ---- client events ----
 
+    fn queue_image_blob(&mut self, blob_id: &[u8]) {
+        if blob_id.len() != 32 {
+            return;
+        }
+        for e in &self.blob_cache {
+            if e.blob_id == blob_id {
+                return;
+            }
+        }
+        for r in &self.blob_rx {
+            if r.blob_id == blob_id {
+                return;
+            }
+        }
+        for p in &self.pending_blobs {
+            if p.blob_id == blob_id {
+                return;
+            }
+        }
+        tid := new_cmd_id(self.wall_ms().max(1));
+        self.pending_blobs.push(PendingBlob { transfer_id: tid, blob_id: blob_id.copy() });
+    }
+
+    fn apply_blob_chunk(&mut self, capnp: &[u8]) {
+        m := decode_message(.BlobChunkEvt, capnp) ?? return;
+        c := borg_proto::BlobChunkEvt::root(&m);
+        tid := c.transfer_id();
+        total := c.total_len();
+        chunk := c.data();
+        mut idx: u64 = 0;
+        mut found := false;
+        for i in self.blob_rx.len() {
+            if self.blob_rx[i].transfer_id == tid {
+                idx = i;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return;
+        }
+        if total != 0 {
+            self.blob_rx[idx].total_len = total;
+        }
+        if chunk.len() != 0 {
+            self.blob_rx[idx].data.append(chunk);
+        }
+        done := (chunk.len() == 0) || (self.blob_rx[idx].data.len() >= self.blob_rx[idx].total_len);
+        if done {
+            rx := self.blob_rx.remove(idx);
+            if rx.data.len() != 0 {
+                if self.blob_cache.len() >= 16 {
+                    self.blob_cache.remove(0);
+                }
+                self.blob_cache.push(BlobEntry { blob_id: rx.blob_id, data: rx.data });
+                self.img_dirty = true;
+                self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+            }
+        }
+    }
+
+    fn draw_images(&self, out: &mut u8[]) {
+        mut any := false;
+        for slot in &self.model.image_slots {
+            if slot.item >= self.model.items.len() {
+                continue;
+            }
+            bid := &self.model.items[slot.item].ref_id;
+            mut esc := u8[];
+            for e in &self.blob_cache {
+                if e.blob_id == bid[..] {
+                    esc = tui_widgets::image_escape(&e.data, self.img_proto, slot.cols.u32(), slot.rows.u32());
+                    break;
+                }
+            }
+            if esc.len() == 0 {
+                continue;
+            }
+            if !any {
+                out.append("\x1b[?2026h\x1b7");
+                any = true;
+            }
+            if self.img_proto == .Halfblock {
+                mut row: u64 = 0;
+                mut pos: u64 = 0;
+                while (pos < esc.len()) && (row < slot.rows.u64()) {
+                    mut end := pos;
+                    while (end < esc.len()) && (esc[end] != 10) {
+                        end += 1;
+                    }
+                    if end > pos {
+                        out.append("\x1b[");
+                        tui_term::push_dec(out, slot.y.u64() + row + 1);
+                        out.push(59);
+                        tui_term::push_dec(out, slot.x.u64() + 1);
+                        out.push(72);
+                        out.append(&esc[pos..end]);
+                    }
+                    pos = if end < esc.len() { end + 1 } else { end };
+                    row += 1;
+                }
+            } else {
+                out.append("\x1b[");
+                tui_term::push_dec(out, slot.y.u64() + 1);
+                out.push(59);
+                tui_term::push_dec(out, slot.x.u64() + 1);
+                out.push(72);
+                out.append(&esc);
+            }
+        }
+        if any {
+            out.append("\x1b8\x1b[?2026l");
+        }
+    }
+
     fn upsert_item(&mut self, item: tui_widgets::Item) {
+        mut img_blob := u8[];
+        if (item.kind == .Image) && (item.ref_id.len() == 32) {
+            img_blob = item.ref_id.copy();
+        }
         match self.model.find_block(item.block_id) {
             Some(i) => {
                 // Keep the user's expansion choices across commits.
@@ -1395,6 +1552,9 @@ impl AppController {
                 self.model.items[i] = it;
             },
             None => { self.model.items.push(item); }
+        }
+        if img_blob.len() == 32 {
+            self.queue_image_blob(&img_blob);
         }
         self.reindex_checkpoints();
         self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
@@ -1474,6 +1634,8 @@ impl AppController {
             self.set_turn(ev.turn_id, ev.state.wrap_u16());
         } else if t == ffi_client::BorgEventType::SubagentTreeDelta.u32() {
             self.apply_tree_delta(&ev.capnp);
+        } else if t == ffi_client::BorgEventType::BlobChunk.u32() {
+            self.apply_blob_chunk(&ev.capnp);
         } else if t == ffi_client::BorgEventType::CommandAck.u32() {
             self.apply_ack(ev);
         } else if t == ffi_client::BorgEventType::ProtocolError.u32() {
@@ -1795,9 +1957,19 @@ impl AppController {
             self.state.dirty.mark(tui_state::DIRTY_STATUS);
         }
         self.state.tick(now_ms);
+        img_redraw := self.img_dirty;
+        if img_redraw {
+            self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+        }
         start := out.len();
         tui_widgets::draw(&mut self.grid, &mut self.state, &mut self.model);
         self.grid.render(out);
+        if (out.len() != start) || img_redraw {
+            self.img_dirty = false;
+            if self.model.image_slots.len() != 0 {
+                self.draw_images(out);
+            }
+        }
         if out.len() != start {
             self.redraws += 1;
         }
@@ -2503,6 +2675,7 @@ impl Link {
             }
         }
         flush_outbox(app, c, now);
+        flush_blobs(app, c, now);
     }
 
     fn pump(&mut self, app: &mut AppController, now: u64) {
@@ -2873,6 +3046,29 @@ pub fn flush_outbox(app: &mut AppController, c: u64, now: u64) -> u64 {
     return accepted;
 }
 
+pub fn flush_blobs(app: &mut AppController, c: u64, now: u64) -> u64 {
+    mut sent: u64 = 0;
+    while app.pending_blobs.len() != 0 {
+        built := encode_request_blob(&app.pending_blobs[0].transfer_id, &app.pending_blobs[0].blob_id);
+        req := match built {
+            ok: u8[] => ok,
+            e: borg_proto::Status => {
+                app.pending_blobs.remove(0);
+                continue;
+            }
+        };
+        rc := enqueue(c, borg_proto::Kind::RequestBlob.u8().u32(), b"", &req, now);
+        if rc == ffi_client::BORG_CLIENT_OK {
+            p := app.pending_blobs.remove(0);
+            app.blob_rx.push(BlobRx { transfer_id: p.transfer_id, blob_id: p.blob_id, total_len: 0, data: u8[] });
+            sent += 1;
+        } else {
+            break;
+        }
+    }
+    return sent;
+}
+
 fn min_timeout(a: i32, b: i32) -> i32 {
     if a < 0 {
         return b;
@@ -2901,6 +3097,7 @@ pub fn run(opts: RunOptions) -> i32 {
     }
     size := tty_size();
     mut app := AppController::new(size.cols, size.rows);
+    app.img_proto = tui_widgets::detect_image_protocol(&env_or("BORG_IMAGE_PROTOCOL"), &env_or("TERM"), &env_or("TERM_PROGRAM"));
     app.tmux = env_or("TMUX").len() != 0;
     app.model.cwd = opts.cwd.copy();
     app.model.header.workspace = basename(&opts.cwd).copy();

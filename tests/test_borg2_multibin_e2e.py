@@ -1439,5 +1439,280 @@ class BorgTuiPtyTest(LiveCase):
         self.assertEqual(json.loads(st.stdout)["turns_completed"], 1)
 
 
+class CodeModeImageUndoMigrateAcpTest(LiveCase):
+    """End-to-end live binary verification of:
+    1) fs::current_dir() cwd propagation (with PWD unset), write_file + Python Code Mode
+       borg.show_image() -> ImageRef -> RequestBlob/BlobChunkEvt -> half-block PTY render,
+       UndoCheckpoint -> live PTY /undo and /redo CAS restoration, and 0-byte idle quiescence.
+    2) borg migrate --v1-jsonl ... --verify -> live borgd reload.
+    3) Live borgd --provider gemini --acp-cmd -> borg PTY streaming.
+    """
+
+    def test_codemode_show_image_undo_redo_and_migrate_and_acp(self):
+        import threading, zlib
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        def make_png(w=8, h=8):
+            raw = b"".join(b"\x00" + b"\xff\x20\x40\xff" * w for _ in range(h))
+            def chunk(tag, data):
+                return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+            return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+        # --- 1) Code Mode show_image + half-block PTY + UndoCheckpoint /undo /redo ---
+        calls = []
+
+        class MockToolHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(n).decode())
+                calls.append(body)
+                has_tool_result = any(
+                    isinstance(m.get("content"), list)
+                    and any(b.get("type") == "tool_result" for b in m["content"])
+                    for m in body.get("messages", [])
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+
+                def ev(name, obj):
+                    self.wfile.write(f"event: {name}\ndata: {json.dumps(obj)}\n\n".encode())
+                    self.wfile.flush()
+
+                ev("message_start", {"type": "message_start", "message": {
+                    "id": "msg_img_undo", "type": "message", "role": "assistant",
+                    "model": "mock-claude", "usage": {"input_tokens": 10, "output_tokens": 1},
+                }})
+                if not has_tool_result:
+                    ev("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {
+                        "type": "tool_use", "id": "tu_write", "name": "write_file", "input": {},
+                    }})
+                    ev("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": json.dumps({"path": "demo.txt", "content": "after-edit\n"}),
+                    }})
+                    ev("content_block_stop", {"type": "content_block_stop", "index": 0})
+                    ev("content_block_start", {"type": "content_block_start", "index": 1, "content_block": {
+                        "type": "tool_use", "id": "tu_py", "name": "python", "input": {},
+                    }})
+                    ev("content_block_delta", {"type": "content_block_delta", "index": 1, "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": json.dumps({"code": "res = borg.show_image('tiny.png', caption='live-preview')\nres"}),
+                    }})
+                    ev("content_block_stop", {"type": "content_block_stop", "index": 1})
+                    ev("message_delta", {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 20}})
+                else:
+                    ev("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {
+                        "type": "text", "text": "",
+                    }})
+                    ev("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {
+                        "type": "text_delta", "text": "Edited demo.txt and showed tiny.png.",
+                    }})
+                    ev("content_block_stop", {"type": "content_block_stop", "index": 0})
+                    ev("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 10}})
+                ev("message_stop", {"type": "message_stop"})
+
+        srv = HTTPServer(("127.0.0.1", 0), MockToolHandler)
+        srv_port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            ws = self.root / "ws_img"
+            ws.mkdir()
+            demo = ws / "demo.txt"
+            demo.write_text("before-edit\n")
+            (ws / "tiny.png").write_bytes(make_png(8, 8))
+            pdir = self.root / "img_undo"
+            for sub in ("rt", "cfg", "data"):
+                (pdir / sub).mkdir(parents=True, exist_ok=True)
+            env = dict(self.env)
+            env.pop("PWD", None)  # ensure borg uses fs::current_dir() / getcwd(2)
+            env.update(
+                ANTHROPIC_API_KEY="sk-ant-mock-test",
+                XDG_RUNTIME_DIR=str(pdir / "rt"),
+                XDG_CONFIG_HOME=str(pdir / "cfg"),
+                XDG_DATA_HOME=str(pdir / "data"),
+                BORG_IMAGE_PROTOCOL="halfblock",
+                TERM="xterm-256color",
+            )
+            self.spawn("borgd_img_undo", [
+                str(BIN_DIR / "borgd"),
+                "--provider", "claude", "--model", "mock-claude",
+                "--provider-base", f"http://127.0.0.1:{srv_port}",
+                "--workspace", str(ws),
+            ], env=env)
+            self.wait_log("borgd_img_undo", "listening on")
+
+            master_fd, slave_fd = pty.openpty()
+            fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 100, 0, 0))
+            tui = subprocess.Popen(
+                [str(BIN_DIR / "borg"), "edit and show image"],
+                env=env, cwd=str(ws),
+                stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+                close_fds=True, start_new_session=True,
+            )
+            os.close(slave_fd)
+            self.procs.append((tui, open(os.devnull, "rb")))
+            try:
+                buf = bytearray()
+                def drain_until(pred, timeout=8.0):
+                    end = time.perf_counter() + timeout
+                    while time.perf_counter() < end:
+                        if pred():
+                            return True
+                        if select.select([master_fd], [], [], 0.05)[0]:
+                            try:
+                                chunk = os.read(master_fd, 65536)
+                            except OSError:
+                                break
+                            if not chunk:
+                                break
+                            buf.extend(chunk)
+                    return pred()
+
+                t0 = time.perf_counter()
+                self.assertTrue(drain_until(lambda: b"Allow" in buf and b"python" in buf, 8.0),
+                                "borg TUI surfaced approval modal for python Code Mode")
+                os.write(master_fd, b"y")
+                self.assertTrue(
+                    drain_until(
+                        lambda: b"live-preview" in buf and "\u2580".encode() in buf and b"Edited" in buf and b"Checkpoint" in buf,
+                        10.0,
+                    ),
+                    "borg TUI rendered half-block image, caption, assistant reply, and UndoCheckpoint",
+                )
+                metric("live borg TUI Code Mode show_image + halfblock + UndoCheckpoint (ms)",
+                       round((time.perf_counter() - t0) * 1000, 1))
+                self.assertEqual(demo.read_text(), "after-edit\n")
+
+                os.write(master_fd, b"/undo\r")
+                self.assertTrue(drain_until(lambda: demo.read_text() == "before-edit\n", 5.0),
+                                "live PTY /undo restored exact pre-edit file bytes")
+                os.write(master_fd, b"/redo\r")
+                self.assertTrue(drain_until(lambda: demo.read_text() == "after-edit\n", 5.0),
+                                "live PTY /redo re-applied exact post-edit file bytes")
+
+                drain_until(lambda: False, 0.35)
+                idle_start = len(buf)
+                drain_until(lambda: False, 0.45)
+                self.assertEqual(len(buf) - idle_start, 0, "borg TUI emitted 0 idle bytes after image + undo/redo")
+
+                os.write(master_fd, b"\x03")
+                time.sleep(0.08)
+                os.write(master_fd, b"\x03")
+                self.assertEqual(tui.wait(timeout=5), 0)
+            finally:
+                os.close(master_fd)
+            self.assertEqual(len(calls), 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # --- 2) borg migrate --v1-jsonl ... --verify -> live borgd reload ---
+        mig_dir = self.root / "migrate"
+        mig_dir.mkdir()
+        v1_jsonl = mig_dir / "11111111-2222-7333-8444-555555555555.jsonl"
+        v1_jsonl.write_text("\n".join(json.dumps(ev) for ev in [
+            {"seq": 1, "ts_ms": 1730000000001, "type": "session_started",
+             "session_id": "11111111-2222-7333-8444-555555555555",
+             "cwd": str(mig_dir), "provider": "claude", "model": "claude-opus-5-5", "title": "Migrated v1"},
+            {"seq": 2, "ts_ms": 1730000000002, "type": "user_prompt", "turn": 1, "text": "hello v1"},
+            {"seq": 3, "ts_ms": 1730000000003, "type": "assistant_message", "turn": 1, "text": "migrated reply"},
+        ]) + "\n")
+        v2_data = mig_dir / "v2_data"
+        rmig = subprocess.run(
+            [str(BIN_DIR / "borg"), "migrate", "--v1-jsonl", str(v1_jsonl), "--v2-dir", str(v2_data), "--verify"],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15, check=False,
+        )
+        self.assertEqual(rmig.returncode, 0, rmig.stdout + rmig.stderr)
+        self.assertEqual(json.loads(rmig.stdout)["sessions_migrated"], 1)
+        mig_sock = str(mig_dir / "borgd.sock")
+        mig_env = dict(self.env, XDG_CONFIG_HOME=str(mig_dir / "cfg"), XDG_DATA_HOME=str(mig_dir))
+        self.spawn("borgd_migrated", [
+            str(BIN_DIR / "borgd"), "--config-dir", str(mig_dir / "cfg"),
+            "--data-dir", str(v2_data), "--socket", mig_sock,
+        ], env=mig_env)
+        self.wait_log("borgd_migrated", "listening on")
+        rst = subprocess.run(
+            [str(BIN_DIR / "borgd"), "status", "--socket", mig_sock, "--json"],
+            env=mig_env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10, check=False,
+        )
+        self.assertEqual(rst.returncode, 0, rst.stdout + rst.stderr)
+        self.assertGreaterEqual(json.loads(rst.stdout)["sessions"], 1)
+
+        # --- 3) Live borgd --provider gemini --acp-cmd -> live borg PTY ---
+        acp_dir = self.root / "acp"
+        for sub in ("ws", "rt", "cfg", "data"):
+            (acp_dir / sub).mkdir(parents=True, exist_ok=True)
+        mock_acp = acp_dir / "mock_acp.py"
+        mock_acp.write_text(
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    line = line.strip()\n"
+            "    if not line: continue\n"
+            "    req = json.loads(line)\n"
+            "    rid, m = req.get('id'), req.get('method', '')\n"
+            "    if m == 'initialize':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1,'agentCapabilities':{'loadSession':False}}}), flush=True)\n"
+            "    elif m == 'session/new':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'acp-1'}}), flush=True)\n"
+            "    elif m == 'session/prompt':\n"
+            "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'acp-1','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'Hello from Gemini ACP live!'}}}}), flush=True)\n"
+            "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'end_turn'}}), flush=True)\n"
+        )
+        acp_env = dict(self.env)
+        acp_env.pop("PWD", None)
+        acp_env.update(
+            XDG_RUNTIME_DIR=str(acp_dir / "rt"),
+            XDG_CONFIG_HOME=str(acp_dir / "cfg"),
+            XDG_DATA_HOME=str(acp_dir / "data"),
+            TERM="xterm-256color",
+        )
+        self.spawn("borgd_acp", [
+            str(BIN_DIR / "borgd"),
+            "--provider", "gemini", "--model", "gemini-4-neon",
+            "--acp-cmd", f"python3 {mock_acp}",
+            "--workspace", str(acp_dir / "ws"),
+        ], env=acp_env)
+        self.wait_log("borgd_acp", "listening on")
+        master_fd, slave_fd = pty.openpty()
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 96, 0, 0))
+        tui = subprocess.Popen(
+            [str(BIN_DIR / "borg"), "say hi via acp"],
+            env=acp_env, cwd=str(acp_dir / "ws"),
+            stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+            close_fds=True, start_new_session=True,
+        )
+        os.close(slave_fd)
+        self.procs.append((tui, open(os.devnull, "rb")))
+        try:
+            buf = bytearray()
+            t0 = time.perf_counter()
+            ok_acp = False
+            while time.perf_counter() - t0 < 8.0:
+                if all(w in buf for w in (b"Gemini", b"ACP", b"live!")):
+                    ok_acp = True
+                    break
+                if select.select([master_fd], [], [], 0.05)[0]:
+                    try:
+                        chunk = os.read(master_fd, 65536)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+            self.assertTrue(ok_acp, "live borg TUI streamed Gemini ACP reply")
+            metric("live borg TUI Gemini ACP reply (ms)", round((time.perf_counter() - t0) * 1000, 1))
+            os.write(master_fd, b"\x03")
+            time.sleep(0.08)
+            os.write(master_fd, b"\x03")
+            self.assertEqual(tui.wait(timeout=5), 0)
+        finally:
+            os.close(master_fd)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -433,6 +433,12 @@ fn block_text(capnp: &[u8]) -> u8[] {
         .ToolCall(tc) => {
             return tc.summary.bytes().copy();
         },
+        .UndoCheckpoint(u) => {
+            return u.label.bytes().copy();
+        },
+        .ImageRef(im) => {
+            return im.alt.bytes().copy();
+        },
         _ => {
             return u8[];
         }

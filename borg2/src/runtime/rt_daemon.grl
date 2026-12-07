@@ -422,7 +422,10 @@ fn default_worker_script() -> string {
 }
 
 pub fn default_config() -> DaemonConfig {
-    mut cwd := env_or(b"PWD");
+    mut cwd := match fs::current_dir() {
+        p: fs::Path => p.bytes,
+        e: fs::Error => env_or(b"PWD")
+    };
     if cwd.len() == 0 {
         cwd = home_dir();
     }
@@ -1584,6 +1587,7 @@ fn tool_schemas() -> rt_context::ToolSchema[] {
     t.push(rt_context::ToolSchema { name: "exec".to_string(), description: "Run a shell command in the workspace.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"},\"workdir\":{\"type\":\"string\"}},\"required\":[\"cmd\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "python".to_string(), description: "Run a Code Mode cell in the persistent Python worker.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "web_search".to_string(), description: "Search the web; returns titles, URLs and snippets.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"max_results\":{\"type\":\"integer\"},\"include_domains\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"exclude_domains\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"query\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "show_image".to_string(), description: "Display one or more workspace PNG/JPEG images in the human's transcript.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"caption\":{\"type\":\"string\"}},\"required\":[\"paths\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "computer_use".to_string(), description: "Drive the private borg-display desktop: capabilities, health, list_windows, launch, screenshot, pointer_move, pointer_click, scroll, drag, key, type_text, clipboard_get, clipboard_set, close_window. Consequential actions wait for the human.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"dx\":{\"type\":\"number\"},\"dy\":{\"type\":\"number\"},\"from_x\":{\"type\":\"number\"},\"from_y\":{\"type\":\"number\"},\"to_x\":{\"type\":\"number\"},\"to_y\":{\"type\":\"number\"},\"button\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"keys\":{\"type\":\"string\"},\"hold_ms\":{\"type\":\"integer\"},\"text\":{\"type\":\"string\"},\"window_id\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"op\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "spawn_agent".to_string(), description: "Start a subagent session under this one with its own turn; its result arrives as a team message.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"task_name\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"}},\"required\":[\"task_name\",\"message\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "list_agents".to_string(), description: "List this team's agents with their paths and phases.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"path_prefix\":{\"type\":\"string\"}}}".to_string() });
@@ -4071,7 +4075,8 @@ impl Daemon {
 
     // Commits the files captured since the turn began as one undo checkpoint.
     fn commit_undo(&mut self, si: u64, turn: u64) {
-        if self.sessions[si].undo.captured() > 0 {
+        files := self.sessions[si].undo.captured().min(4294967295).wrap_u32();
+        if files > 0 {
             sid := self.sessions[si].sid;
             head := match self.store.get_session(&sid) {
                 info: rt_durable::SessionInfo => info.head_seq,
@@ -4081,7 +4086,19 @@ impl Daemon {
             match committed {
                 cp: u64? => {
                     if let Some(id) = cp {
-                        self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, f"Checkpoint {id}: the files this turn changed can be undone.".bytes(), b"undo_checkpoint");
+                        mut cid := u8[0; 16];
+                        for k in 8 {
+                            cid[k] = (id >> (k * 8)).wrap_u8();
+                        }
+                        label := f"Checkpoint {id}: {files} file(s) (can be undone)";
+                        cpb := Block::UndoCheckpoint(borg_types::UndoCheckpointBlock {
+                            checkpoint_id: cid,
+                            label: trunc_text(label.bytes(), 250).text(),
+                            created_at_ms: wall_ms(),
+                            files_changed: files,
+                            can_redo: false
+                        });
+                        self.commit_new(si, turn, cpb);
                     }
                 },
                 e: BorgError => {
@@ -4395,6 +4412,10 @@ impl Daemon {
             (o, text) := self.web_search(&args);
             ok = o;
             content = text;
+        } else if name == "show_image" {
+            (o, text) := self.show_image(si, &args);
+            ok = o;
+            content = text;
         } else if is_coordination_tool(name.bytes()) {
             (o, text) := self.team_tool(si, name.bytes(), &args);
             ok = o;
@@ -4689,6 +4710,77 @@ impl Daemon {
                 return (false, e.show());
             }
         }
+    }
+
+    // ---- image display --------------------------------------------------------------------------
+
+    fn show_image(&mut self, si: u64, args: &json::Value) -> (bool, string) {
+        ctx := match self.tool_context(si) {
+            c: tool_builtins::ToolContext => c,
+            e: tool_builtins::ToolError => {
+                return (false, e.show());
+            }
+        };
+        mut paths := string[];
+        if let Some(v) = args.get(b"paths") {
+            match v {
+                .Array(arr) => {
+                    for el in arr {
+                        if let Some(s) = el.as_str() {
+                            if s.len() > 0 {
+                                paths.push(s.bytes().text());
+                            }
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+        if paths.len() == 0 {
+            single := jget_str(args, b"path");
+            if single.len() > 0 {
+                paths.push(single);
+            }
+        }
+        if paths.len() == 0 {
+            return (false, "show_image needs at least one path in `paths`".to_string());
+        }
+        caption := jget_str(args, b"caption");
+        turn := self.sessions[si].turn.id;
+        mut shown := json::Value[];
+        for p in &paths {
+            info := match tool_builtins::inspect_image(&ctx, p.bytes(), 0, 0) {
+                im: tool_builtins::ImageInfo => im,
+                e: tool_builtins::ToolError => {
+                    return (false, e.show());
+                }
+            };
+            hex_id := match self.store.put_blob(&info.png, "image/png") {
+                h: string => h,
+                e: BorgError => {
+                    return (false, e.show());
+                }
+            };
+            bid := net_tunnel::unhex(hex_id.bytes()) ?? u8[0; 32];
+            alt := if caption.len() > 0 { caption.bytes().text() } else { info.path.bytes().text() };
+            blk := Block::ImageRef(borg_types::ImageRefBlock {
+                blob_id: bid,
+                mime: "image/png".to_string(),
+                width: info.out_width.min(4294967295).wrap_u32(),
+                height: info.out_height.min(4294967295).wrap_u32(),
+                byte_len: info.png.len(),
+                alt: trunc_text(alt.bytes(), 1000).text()
+            });
+            self.commit_new(si, turn, blk);
+            shown.push(jobj(json::Member[
+                jm("path", jstr(info.path.bytes())),
+                jm("blob_id", jstr(hex_id.bytes())),
+                jm("width", jint(info.out_width)),
+                jm("height", jint(info.out_height)),
+                jm("bytes", jint(info.png.len()))
+            ]));
+        }
+        (true, json::to_text(&jobj(json::Member[jm("ok", jbool(true)), jm("images", json::Value::Array(shown))])))
     }
 
     // ---- web search -----------------------------------------------------------------------------
@@ -6153,6 +6245,8 @@ fn clone_block(b: &Block) -> Block {
         .Markdown(t) => Block::Markdown(t.bytes().text()),
         .Thinking(t) => Block::Thinking(borg_types::ThinkingBlock { text: t.text.bytes().text(), collapsed: t.collapsed, duration_ms: opt_u32(&t.duration_ms) }),
         .ToolCall(c) => Block::ToolCall(borg_types::ToolCallBlock { call_id: c.call_id.bytes().text(), tool_name: c.tool_name.bytes().text(), status: c.status, summary: c.summary.bytes().text(), exit_code: opt_i32(&c.exit_code), duration_ms: opt_u32(&c.duration_ms) }),
+        .ImageRef(im) => Block::ImageRef(borg_types::ImageRefBlock { blob_id: own(&im.blob_id), mime: im.mime.bytes().text(), width: im.width, height: im.height, byte_len: im.byte_len, alt: im.alt.bytes().text() }),
+        .UndoCheckpoint(c) => Block::UndoCheckpoint(borg_types::UndoCheckpointBlock { checkpoint_id: own(&c.checkpoint_id), label: c.label.bytes().text(), created_at_ms: c.created_at_ms, files_changed: c.files_changed, can_redo: c.can_redo }),
         .Notice(n) => Block::Notice(borg_types::NoticeBlock { level: n.level, text: n.text.bytes().text(), code: n.code.bytes().text() }),
         .Opaque(w) => Block::Opaque(w)
     }
@@ -6248,7 +6342,7 @@ fn tool_effect(name: &[u8]) -> tool_registry::ToolEffectClass {
     if (name == b"read_file") || (name == b"list_files") || (name == b"search_files") {
         return .ReadOnly;
     }
-    if (name == b"web_search") || (name == b"list_agents") || (name == b"list_unread_team_messages") || (name == b"get_goal") || (name == b"get_plan") || (name == b"list_watchers") || (name == b"list_extensions") {
+    if (name == b"web_search") || (name == b"show_image") || (name == b"list_agents") || (name == b"list_unread_team_messages") || (name == b"get_goal") || (name == b"get_plan") || (name == b"list_watchers") || (name == b"list_extensions") {
         return .ReadOnly;
     }
     if (name == b"write_file") || (name == b"edit_file") {

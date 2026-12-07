@@ -584,12 +584,31 @@ pub struct NoticeBlock {
     pub code: string
 }
 
+pub struct ImageRefBlock {
+    pub blob_id: u8[],
+    pub mime: string,
+    pub width: u32,
+    pub height: u32,
+    pub byte_len: u64,
+    pub alt: string
+}
+
+pub struct UndoCheckpointBlock {
+    pub checkpoint_id: u8[],
+    pub label: string,
+    pub created_at_ms: u64,
+    pub files_changed: u32,
+    pub can_redo: bool
+}
+
 // The owned subset of RenderBlocks the core produces. Every other variant (built by its owning
 // module, or unknown to this build) is carried as `Opaque(which)`.
 pub enum Block {
     Markdown(string),
     Thinking(ThinkingBlock),
     ToolCall(ToolCallBlock),
+    ImageRef(ImageRefBlock),
+    UndoCheckpoint(UndoCheckpointBlock),
     Notice(NoticeBlock),
     Opaque(u16)
 }
@@ -600,6 +619,8 @@ impl Block {
             .Markdown(_) => { return BlockKind::Markdown.u16(); },
             .Thinking(_) => { return BlockKind::Thinking.u16(); },
             .ToolCall(_) => { return BlockKind::ToolCallCard.u16(); },
+            .ImageRef(_) => { return BlockKind::ImageRef.u16(); },
+            .UndoCheckpoint(_) => { return BlockKind::UndoCheckpoint.u16(); },
             .Notice(_) => { return BlockKind::SystemNotice.u16(); },
             .Opaque(w) => { return w; }
         }
@@ -635,6 +656,31 @@ impl Block {
                 summary: c.summary().to_string(),
                 exit_code: exit,
                 duration_ms: duration
+            });
+        }
+        if which == BlockKind::ImageRef.u16() {
+            im := block.image_ref();
+            mut bid := u8[];
+            bid.append(im.blob_id());
+            return Block::ImageRef(ImageRefBlock {
+                blob_id: bid,
+                mime: im.mime().to_string(),
+                width: im.width(),
+                height: im.height(),
+                byte_len: im.byte_len(),
+                alt: im.alt().to_string()
+            });
+        }
+        if which == BlockKind::UndoCheckpoint.u16() {
+            c := block.undo_checkpoint();
+            mut cid := u8[];
+            cid.append(c.checkpoint_id());
+            return Block::UndoCheckpoint(UndoCheckpointBlock {
+                checkpoint_id: cid,
+                label: c.label().to_string(),
+                created_at_ms: c.created_at_ms(),
+                files_changed: c.files_changed(),
+                can_redo: c.can_redo()
             });
         }
         if which == BlockKind::SystemNotice.u16() {
@@ -684,6 +730,25 @@ impl Block {
                     },
                     None => {}
                 }
+            },
+            .ImageRef(im) => {
+                w := at.init_image_ref(b)?;
+                w.set_blob_id(b, &im.blob_id)?;
+                w.set_mime(b, im.mime.bytes())?;
+                w.set_width(b, im.width)?;
+                w.set_height(b, im.height)?;
+                w.set_byte_len(b, im.byte_len)?;
+                if im.alt.len() != 0 {
+                    w.set_alt(b, im.alt.bytes())?;
+                }
+            },
+            .UndoCheckpoint(c) => {
+                w := at.init_undo_checkpoint(b)?;
+                w.set_checkpoint_id(b, &c.checkpoint_id)?;
+                w.set_label(b, c.label.bytes())?;
+                w.set_created_at_ms(b, c.created_at_ms)?;
+                w.set_files_changed(b, c.files_changed)?;
+                w.set_can_redo(b, c.can_redo)?;
             },
             .Notice(n) => {
                 w := at.init_system_notice(b)?;

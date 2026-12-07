@@ -726,7 +726,10 @@ fn tui(cli: &tui_app::Cli) -> u64 {
     ca_file := if cli.ca_file.len() != 0 { cli.ca_file.copy() } else { process::var("BORG_TLS_CA") ?? u8[] };
     mut pairing := tui_widgets::PairingView::empty();
     pairing.status = if client == 0 { "not paired".bytes().copy() } else if cli.pair_uri.len() != 0 { "pairing".bytes().copy() } else { "paired".bytes().copy() };
-    cwd := process::var("PWD") ?? "/".bytes().copy();
+    cwd := match fs::current_dir() {
+        p: fs::Path => p.bytes,
+        e: fs::Error => process::var("PWD") ?? "/".bytes().copy()
+    };
     screen := process::var("BORG_TUI_SCREEN") ?? u8[];
     opts := tui_app::RunOptions {
         client: client,
