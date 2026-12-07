@@ -1,0 +1,1134 @@
+// OpenAI-family wire protocols: the Responses API (ChatGPT/Codex subscription and OpenAI API key,
+// contract §2.4-§2.5) and OpenAI-compatible Chat Completions incl. OpenCode Go (contract §3).
+module prov_openai;
+use json;
+use strings;
+use prov_types;
+
+pub fn codex_url() -> &'static str {
+    "https://chatgpt.com/backend-api/codex/responses"
+}
+pub fn api_url() -> &'static str {
+    "https://api.openai.com/v1/responses"
+}
+pub fn opencode_go_base_url() -> &'static str {
+    "https://opencode.ai/zen/go/v1"
+}
+
+fn push_header(headers: &mut prov_types::Header[], name: &[u8], value: &[u8]) {
+    headers.push(prov_types::Header { name: name.text(), value: value.text() });
+}
+
+fn answered_ids(messages: &prov_types::Message[]) -> string[] {
+    mut ids := string[];
+    for m in messages {
+        for part in &m.content {
+            match part {
+                ToolResult(r) => {
+                    ids.push(r.tool_use_id.text());
+                },
+                _ => {}
+            }
+        }
+    }
+    ids
+}
+
+fn contains(ids: &string[], id: &[u8]) -> bool {
+    for x in ids {
+        if x == id {
+            return true;
+        }
+    }
+    false
+}
+
+fn data_url(img: &prov_types::ImagePart) -> string {
+    f"data:{img.media_type};base64,{img.data}"
+}
+
+fn reasoning_enabled(req: &prov_types::TurnRequest) -> bool {
+    (req.thinking.mode.u8() != prov_types::ThinkingMode::Off.u8()) && (
+        req.thinking.effort.len() > 0
+    )
+}
+
+// ---- Responses request ---------------------------------------------------------------------
+
+pub struct ResponsesRoute {
+    pub bearer: string,
+    // ChatGPT account id selects the Codex subscription endpoint; "" is the OpenAI API-key route.
+    pub account_id: string,
+    // `x-codex-turn-state` returned by the previous response of this turn, echoed for routing.
+    pub turn_state: string,
+    // "" | "priority" | "ultrafast"
+    pub service_tier: string
+}
+
+pub fn build_responses_request(
+    req: &prov_types::TurnRequest,
+    route: &ResponsesRoute
+) -> prov_types::HttpRequest {
+    subscription := route.account_id.len() > 0;
+    mut headers := prov_types::Header[];
+    push_header(&mut headers, "Authorization", &f"Bearer {route.bearer}");
+    if subscription {
+        push_header(&mut headers, "ChatGPT-Account-Id", &route.account_id);
+    }
+    push_header(&mut headers, "originator", "borg");
+    if subscription {
+        mut hint := f"model={req.model}";
+        if route.service_tier.len() > 0 {
+            hint.append(&f";tier={route.service_tier}");
+        }
+        push_header(&mut headers, "x-codex-routing-hint", &hint);
+    }
+    push_header(&mut headers, "Content-Type", "application/json");
+    push_header(&mut headers, "Accept", "text/event-stream");
+    if req.prompt_cache_key.len() > 0 {
+        push_header(&mut headers, "session-id", &req.prompt_cache_key);
+    } else if req.session_id.len() > 0 {
+        push_header(&mut headers, "session-id", &req.session_id);
+    }
+    if req.session_id.len() > 0 {
+        push_header(&mut headers, "thread-id", &req.session_id);
+    }
+    if route.turn_state.len() > 0 {
+        push_header(&mut headers, "x-codex-turn-state", &route.turn_state);
+    }
+    if req.request_id.len() > 0 {
+        push_header(&mut headers, "X-Client-Request-Id", &req.request_id);
+    }
+    mut url := api_url().text();
+    if subscription {
+        url = codex_url().text();
+    }
+    body := build_responses_body(req, &route.service_tier);
+    prov_types::HttpRequest {
+        method: "POST".text(),
+        url: url,
+        headers: headers,
+        body: json::to_text(&body),
+    }
+}
+
+fn user_item(content: json::Value[]) -> json::Value {
+    mut o := prov_types::JsonObject::new();
+    o.str("role", "user");
+    o.set("content", .Array(content));
+    o.value()
+}
+
+fn input_items(messages: &prov_types::Message[]) -> json::Value[] {
+    answered := answered_ids(messages);
+    mut items := json::Value[];
+    for m in messages {
+        user := m.role.u8() == prov_types::Role::User.u8();
+        mut pending := json::Value[];
+        for part in &m.content {
+            match part {
+                Text(text) => {
+                    mut c := prov_types::JsonObject::new();
+                    if user {
+                        c.str("type", "input_text");
+                        c.str("text", text);
+                        pending.push(c.value());
+                    } else {
+                        c.str("type", "output_text");
+                        c.str("text", text);
+                        mut msg := prov_types::JsonObject::new();
+                        msg.str("type", "message");
+                        msg.str("role", "assistant");
+                        msg.set("content", .Array(json::Value[c.value()]));
+                        items.push(msg.value());
+                    }
+                },
+                Image(img) => {
+                    mut c := prov_types::JsonObject::new();
+                    c.str("type", "input_image");
+                    c.str("image_url", &data_url(img));
+                    pending.push(c.value());
+                },
+                ToolUse(call) => {
+                    if contains(&answered, &call.id) {
+                        mut o := prov_types::JsonObject::new();
+                        o.str("type", "function_call");
+                        o.str("call_id", &call.id);
+                        o.str("name", &call.name);
+                        o.str("arguments", &json::to_text(&call.input));
+                        items.push(o.value());
+                    }
+                },
+                ToolResult(result) => {
+                    mut o := prov_types::JsonObject::new();
+                    o.str("type", "function_call_output");
+                    o.str("call_id", &result.tool_use_id);
+                    o.str("output", &result.content);
+                    items.push(o.value());
+                },
+                Thinking(t) => {
+                    // Reasoning replay needs the item's encrypted content (carried as signature).
+                    if t.signature.len() > 0 {
+                        mut s := prov_types::JsonObject::new();
+                        s.str("type", "summary_text");
+                        s.str("text", &t.text);
+                        mut o := prov_types::JsonObject::new();
+                        o.str("type", "reasoning");
+                        o.set("summary", .Array(json::Value[s.value()]));
+                        o.str("encrypted_content", &t.signature);
+                        items.push(o.value());
+                    }
+                },
+                RedactedThinking(_) => {}
+            }
+        }
+        if pending.len() > 0 {
+            items.push(user_item(pending));
+        }
+    }
+    items
+}
+
+pub fn build_responses_body(req: &prov_types::TurnRequest, service_tier: &[u8]) -> json::Value {
+    mut body := prov_types::JsonObject::new();
+    body.str("model", &req.model);
+    body.str("instructions", &req.system);
+    body.set("stream", .Bool(true));
+    body.set("store", .Bool(false));
+    body.set("input", .Array(input_items(&req.messages)));
+    if req.tools.len() > 0 {
+        mut tools := json::Value[];
+        for tool in &req.tools {
+            mut t := prov_types::JsonObject::new();
+            t.str("type", "function");
+            t.str("name", &tool.name);
+            t.str("description", &tool.description);
+            t.set("strict", .Bool(false));
+            t.set("parameters", prov_types::json_clone(&tool.input_schema));
+            tools.push(t.value());
+        }
+        body.set("tools", .Array(tools));
+    }
+    body.str("tool_choice", "auto");
+    body.set("parallel_tool_calls", .Bool(true));
+    if reasoning_enabled(req) {
+        mut r := prov_types::JsonObject::new();
+        r.str("effort", &req.thinking.effort);
+        r.str("summary", "detailed");
+        body.set("reasoning", r.value());
+        body.set("include", .Array(json::Value[prov_types::jstr("reasoning.encrypted_content")]));
+    }
+    if service_tier.len() > 0 {
+        body.str("service_tier", service_tier);
+    }
+    if req.prompt_cache_key.len() > 0 {
+        body.str("prompt_cache_key", &req.prompt_cache_key);
+    }
+    body.value()
+}
+
+// ---- Errors --------------------------------------------------------------------------------
+
+// Non-2xx body `{"error":{"message","type","code"}}`; the code falls back to the type.
+pub fn http_error(status: u64, retry_after: &[u8], body: &[u8]) -> prov_types::ProviderEvent {
+    mut code := f"http_{status}";
+    mut message := "".text();
+    if let Some(doc) = prov_types::parse_json(body) {
+        if let Some(err) = doc.get("error") {
+            c := prov_types::text_of(err, "code");
+            t := prov_types::text_of(err, "type");
+            if c.len() > 0 {
+                code = c;
+            } else if t.len() > 0 {
+                code = t;
+            }
+            message = prov_types::text_of(err, "message");
+        }
+    }
+    prov_types::http_error_event(status, retry_after, &code, &message)
+}
+
+// In-stream failure (`response.failed`, `error`): server-side failures and unknown codes retry;
+// quota/rate codes are rate limits; content filtering and quota exhaustion are fatal.
+fn stream_failure(code: &[u8], message: &[u8]) -> prov_types::ProviderEvent {
+    if (code == "usage_limit_reached") || (code == "rate_limit_exceeded") {
+        return .RateLimited(
+            prov_types::RateLimit {
+                retry_after_secs: 0,
+                code: code.text(),
+                message: message.text(),
+            }
+        );
+    }
+    if (code == "insufficient_quota") || (code == "content_filter") {
+        return prov_types::failure(.Fatal, code, message);
+    }
+    if code.len() == 0 {
+        return prov_types::failure(.RetryAfter, "server_error", message);
+    }
+    prov_types::failure(.RetryAfter, code, message)
+}
+
+// ---- Responses SSE assembly (contract §2.5) ------------------------------------------------
+
+struct FunctionCall {
+    item_id: string,
+    call_id: string,
+    name: string,
+    output_index: u64,
+    arguments: u8[],
+    done: bool
+}
+
+pub struct ResponsesStream {
+    sse: prov_types::SseFeed,
+    terminal: bool,
+    calls: FunctionCall[]
+}
+
+fn responses_usage(u: &json::Value) -> prov_types::UsageStats {
+    mut usage := prov_types::UsageStats { .. };
+    usage.input_tokens = prov_types::uint_of(u, "input_tokens") ?? 0;
+    usage.output_tokens = prov_types::uint_of(u, "output_tokens") ?? 0;
+    if let Some(d) = u.get("input_tokens_details") {
+        usage.cache_read_tokens = prov_types::uint_of(d, "cached_tokens") ?? 0;
+    }
+    if let Some(d) = u.get("output_tokens_details") {
+        usage.reasoning_tokens = prov_types::uint_of(d, "reasoning_tokens") ?? 0;
+    }
+    usage
+}
+
+impl ResponsesStream {
+    pub fn new() -> ResponsesStream {
+        ResponsesStream { sse: prov_types::SseFeed::new(), terminal: false, calls: FunctionCall[] }
+    }
+
+    pub fn push(&mut self, chunk: &[u8], out: &mut prov_types::ProviderEvent[]) {
+        mut frames := prov_types::SseFrame[];
+        self.sse.push(chunk, &mut frames);
+        for f in &frames {
+            self.push_frame(f, out);
+        }
+    }
+
+    pub fn finish(&mut self, out: &mut prov_types::ProviderEvent[]) {
+        mut frames := prov_types::SseFrame[];
+        self.sse.finish(&mut frames);
+        for f in &frames {
+            self.push_frame(f, out);
+        }
+        if !self.terminal {
+            self.terminal = true;
+            out.push(prov_types::connection_lost("Responses stream ended before a terminal event"));
+        }
+    }
+
+    fn end(&mut self, out: &mut prov_types::ProviderEvent[], event: prov_types::ProviderEvent) {
+        self.terminal = true;
+        out.push(event);
+    }
+
+    fn call_by_item(&self, item_id: &[u8]) -> u64? {
+        for i, c in &self.calls {
+            if c.item_id == item_id {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    pub fn push_frame(
+        &mut self,
+        frame: &prov_types::SseFrame,
+        out: &mut prov_types::ProviderEvent[]
+    ) {
+        if self.terminal {
+            return;
+        }
+        data := frame.data.trim();
+        if (data.len() == 0) || (data == "[DONE]") {
+            return;
+        }
+        let Some(doc) = prov_types::parse_json(data) else {
+            self.end(out, prov_types::protocol_error("invalid JSON in Responses SSE data"));
+            return;
+        };
+        mut kind := frame.event.text();
+        if kind.len() == 0 {
+            kind = prov_types::text_of(&doc, "type");
+        }
+        match kind.bytes() {
+            "response.created" => {
+                if let Some(r) = doc.get("response") {
+                    out.push(
+                        .StreamStart(
+                            prov_types::StreamInfo {
+                                id: prov_types::text_of(r, "id"),
+                                model: prov_types::text_of(r, "model"),
+                            }
+                        )
+                    );
+                }
+            },
+            "response.output_item.added" => {
+                self.item_added(&doc, out);
+            },
+            "response.function_call_arguments.delta" => {
+                item_id := prov_types::text_of(&doc, "item_id");
+                let Some(i) = self.call_by_item(&item_id) else {
+                    self.end(
+                        out,
+                        prov_types::protocol_error(
+                            "function_call_arguments.delta for an unknown item"
+                        )
+                    );
+                    return;
+                };
+                delta := prov_types::text_of(&doc, "delta");
+                if delta.len() > 0 {
+                    self.calls[i].arguments.append(&delta);
+                    out.push(
+                        .ToolCallArgsDelta(
+                            prov_types::ToolArgs { index: self.calls[i].output_index, delta: delta }
+                        )
+                    );
+                }
+            },
+            "response.output_text.delta" => {
+                delta := prov_types::text_of(&doc, "delta");
+                if delta.len() > 0 {
+                    out.push(.TextDelta(delta));
+                }
+            },
+            "response.reasoning_summary_text.delta" => {
+                delta := prov_types::text_of(&doc, "delta");
+                if delta.len() > 0 {
+                    out.push(.ThinkingDelta(delta));
+                }
+            },
+            "response.output_item.done" => {
+                index := prov_types::uint_of(&doc, "output_index") ?? 0;
+                if let Some(item) = doc.get("item") {
+                    self.item_done(item, index, out);
+                }
+            },
+            "response.completed" => {
+                self.completed(&doc, out);
+            },
+            "response.incomplete" => {
+                mut reason := "".text();
+                if let Some(r) = doc.get("response") {
+                    if let Some(details) = r.get("incomplete_details") {
+                        reason = prov_types::text_of(details, "reason");
+                    }
+                }
+                if reason == "max_output_tokens" {
+                    self.completed(&doc, out);
+                } else {
+                    self.end(
+                        out,
+                        prov_types::failure(.Fatal, &f"incomplete:{reason}", "response incomplete")
+                    );
+                }
+            },
+            "response.failed" => {
+                mut code := "".text();
+                mut message := "".text();
+                if let Some(r) = doc.get("response") {
+                    if let Some(err) = r.get("error") {
+                        code = prov_types::text_of(err, "code");
+                        message = prov_types::text_of(err, "message");
+                    }
+                }
+                self.end(out, stream_failure(&code, &message));
+            },
+            "error" => {
+                mut code := prov_types::text_of(&doc, "code");
+                mut message := prov_types::text_of(&doc, "message");
+                if let Some(err) = doc.get("error") {
+                    code = prov_types::text_of(err, "code");
+                    message = prov_types::text_of(err, "message");
+                }
+                self.end(out, stream_failure(&code, &message));
+            },
+            _ => {}
+        }
+    }
+
+    fn item_added(&mut self, doc: &json::Value, out: &mut prov_types::ProviderEvent[]) {
+        let Some(item) = doc.get("item") else {
+            return;
+        };
+        if prov_types::text_of(item, "type") != "function_call" {
+            return;
+        }
+        index := prov_types::uint_of(doc, "output_index") ?? self.calls.len();
+        call_id := prov_types::text_of(item, "call_id");
+        name := prov_types::text_of(item, "name");
+        mut arguments := u8[];
+        arguments.append(&prov_types::text_of(item, "arguments"));
+        out.push(
+            .ToolCallStart(
+                prov_types::ToolStart { index: index, id: call_id.text(), name: name.text() }
+            )
+        );
+        self
+            .calls
+            .push(
+                FunctionCall {
+                    item_id: prov_types::text_of(item, "id"),
+                    call_id: call_id,
+                    name: name,
+                    output_index: index,
+                    arguments: arguments,
+                    done: false,
+                }
+            );
+    }
+
+    // The done item is authoritative: a function call is validated and finished from it.
+    fn item_done(&mut self, item: &json::Value, index: u64, out: &mut prov_types::ProviderEvent[]) {
+        t := prov_types::text_of(item, "type");
+        if t == "reasoning" {
+            encrypted := prov_types::text_of(item, "encrypted_content");
+            if encrypted.len() > 0 {
+                out.push(.ThinkingSignature(encrypted));
+            }
+            return;
+        }
+        if t != "function_call" {
+            return;
+        }
+        call_id := prov_types::text_of(item, "call_id");
+        name := prov_types::text_of(item, "name");
+        arguments := prov_types::text_of(item, "arguments");
+        let Some(args) = prov_types::parse_json(&arguments) else {
+            self.end(out, prov_types::protocol_error("function_call arguments are not valid JSON"));
+            return;
+        };
+        if (call_id.len() == 0) || (name.len() == 0) || !prov_types::is_object(&args) {
+            self.end(
+                out,
+                prov_types::protocol_error("function_call needs call_id, name and object arguments")
+            );
+            return;
+        }
+        mut duplicate := false;
+        for c in &self.calls {
+            duplicate = duplicate || (c.done && (c.call_id == call_id));
+        }
+        if duplicate {
+            self.end(out, prov_types::protocol_error("duplicate function_call call_id"));
+            return;
+        }
+        mut found := false;
+        for c in &mut self.calls {
+            if !c.done && (c.call_id == call_id) {
+                c.done = true;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            self
+                .calls
+                .push(
+                    FunctionCall {
+                        item_id: prov_types::text_of(item, "id"),
+                        call_id: call_id.text(),
+                        name: name.text(),
+                        output_index: index,
+                        arguments: u8[],
+                        done: true,
+                    }
+                );
+        }
+        out.push(
+            .ToolCallDone(
+                prov_types::ToolCall {
+                    index: index,
+                    id: call_id,
+                    name: name,
+                    arguments: json::to_text(&args),
+                }
+            )
+        );
+    }
+
+    fn completed(&mut self, doc: &json::Value, out: &mut prov_types::ProviderEvent[]) {
+        let Some(response) = doc.get("response") else {
+            self.end(out, prov_types::protocol_error("terminal Responses event without response"));
+            return;
+        };
+        // Items whose output_item.done never arrived are finished from the final output.
+        if let Some(output) = response.get("output") {
+            for i in output.len() {
+                if let Some(item) = output.at(i) {
+                    t := prov_types::text_of(item, "type");
+                    if t == "function_call" {
+                        call_id := prov_types::text_of(item, "call_id");
+                        mut seen := false;
+                        for c in &self.calls {
+                            seen = seen || (c.done && (c.call_id == call_id));
+                        }
+                        if !seen {
+                            self.item_done(item, i, out);
+                        }
+                    } else if (t == "compaction")
+                        && (prov_types::text_of(item, "encrypted_content").len() == 0) {
+                        self.end(
+                            out,
+                            prov_types::protocol_error("compaction item without encrypted_content")
+                        );
+                    } else if (t != "message") && (t != "reasoning") && (t != "compaction") {
+                        self.end(
+                            out,
+                            prov_types::protocol_error(&f"unsupported Responses output item {t}")
+                        );
+                    }
+                    if self.terminal {
+                        return;
+                    }
+                }
+            }
+        }
+        mut pending := false;
+        for c in &self.calls {
+            pending = pending || !c.done;
+        }
+        if pending {
+            self.end(out, prov_types::protocol_error("function_call never completed"));
+            return;
+        }
+        any_call := self.calls.len() > 0;
+        if let Some(u) = response.get("usage") {
+            out.push(.UsageUpdate(responses_usage(u)));
+        }
+        if prov_types::text_of(&doc, "type") == "response.incomplete" {
+            self.end(out, .TurnDone(.MaxTokens));
+        } else if any_call {
+            self.end(out, .TurnDone(.ToolUse));
+        } else {
+            self.end(out, .TurnDone(.EndTurn));
+        }
+    }
+}
+
+// ---- Chat Completions request (contract §3.1) ----------------------------------------------
+
+pub enum ChatLane: u8 {
+    Generic = 0,
+    OpenCodeGo = 1,
+    OpenRouter = 2
+}
+
+// Where a lane takes the reasoning effort.
+pub enum ReasoningField: u8 {
+    None = 0,
+    // top-level `reasoning_effort` (Kimi, GLM, Qwen with an effort ladder)
+    Effort = 1,
+    // `reasoning: {effort}` (OpenRouter, Vercel)
+    Nested = 2
+}
+
+pub struct ChatRoute {
+    pub base_url: string,
+    pub api_key: string,
+    pub lane: ChatLane,
+    pub reasoning: ReasoningField
+}
+
+pub fn chat_url(base: &[u8]) -> string {
+    mut b := base.text();
+    if b.ends_with("/chat/completions") {
+        return b;
+    }
+    while b.ends_with("/") {
+        b = b[..b.len() - 1].text();
+    }
+    f"{b}/chat/completions"
+}
+
+pub fn build_chat_request(
+    req: &prov_types::TurnRequest,
+    route: &ChatRoute
+) -> prov_types::HttpRequest {
+    go := route.lane.u8() == ChatLane::OpenCodeGo.u8();
+    mut base := route.base_url.text();
+    if go && (base.len() == 0) {
+        base = opencode_go_base_url().text();
+    }
+    mut headers := prov_types::Header[];
+    if route.api_key.len() > 0 {
+        push_header(&mut headers, "Authorization", &f"Bearer {route.api_key}");
+    }
+    push_header(&mut headers, "Content-Type", "application/json");
+    push_header(&mut headers, "Accept", "text/event-stream");
+    if go {
+        push_header(&mut headers, "x-opencode-session", &req.session_id);
+    }
+    if route.lane.u8() == ChatLane::OpenRouter.u8() {
+        push_header(&mut headers, "HTTP-Referer", "https://borg.ml");
+        push_header(&mut headers, "X-Title", "Borg");
+        push_header(&mut headers, "x-session-id", &req.session_id);
+    }
+    if req.request_id.len() > 0 {
+        push_header(&mut headers, "x-borg-request-id", &req.request_id);
+    }
+    body := build_chat_body(req, route);
+    prov_types::HttpRequest {
+        method: "POST".text(),
+        url: chat_url(&base),
+        headers: headers,
+        body: json::to_text(&body),
+    }
+}
+
+fn role_message(role: &[u8], content: json::Value) -> prov_types::JsonObject {
+    mut o := prov_types::JsonObject::new();
+    o.str("role", role);
+    o.set("content", content);
+    o
+}
+
+fn chat_messages(req: &prov_types::TurnRequest) -> json::Value[] {
+    answered := answered_ids(&req.messages);
+    mut out := json::Value[];
+    if req.system.len() > 0 {
+        out.push(role_message("system", prov_types::jstr(&req.system)).value());
+    }
+    for m in &req.messages {
+        user := m.role.u8() == prov_types::Role::User.u8();
+        mut parts := json::Value[];
+        mut text := "".text();
+        mut has_image := false;
+        mut calls := json::Value[];
+        for part in &m.content {
+            match part {
+                Text(t) => {
+                    text.append(t);
+                    mut p := prov_types::JsonObject::new();
+                    p.str("type", "text");
+                    p.str("text", t);
+                    parts.push(p.value());
+                },
+                Image(img) => {
+                    has_image = true;
+                    mut url := prov_types::JsonObject::new();
+                    url.str("url", &data_url(img));
+                    mut p := prov_types::JsonObject::new();
+                    p.str("type", "image_url");
+                    p.set("image_url", url.value());
+                    parts.push(p.value());
+                },
+                ToolUse(call) => {
+                    if contains(&answered, &call.id) {
+                        mut f := prov_types::JsonObject::new();
+                        f.str("name", &call.name);
+                        f.str("arguments", &json::to_text(&call.input));
+                        mut c := prov_types::JsonObject::new();
+                        c.str("id", &call.id);
+                        c.str("type", "function");
+                        c.set("function", f.value());
+                        calls.push(c.value());
+                    }
+                },
+                ToolResult(result) => {
+                    mut o := role_message("tool", prov_types::jstr(&result.content));
+                    o.str("tool_call_id", &result.tool_use_id);
+                    out.push(o.value());
+                },
+                Thinking(_) | RedactedThinking(_) => {}
+            }
+        }
+        if user {
+            if has_image {
+                out.push(role_message("user", .Array(parts)).value());
+            } else if text.len() > 0 {
+                out.push(role_message("user", prov_types::jstr(&text)).value());
+            }
+        } else if (text.len() > 0) || (calls.len() > 0) {
+            mut o := role_message("assistant", prov_types::jstr(&text));
+            if calls.len() > 0 {
+                o.set("tool_calls", .Array(calls));
+            }
+            out.push(o.value());
+        }
+    }
+    out
+}
+
+pub fn build_chat_body(req: &prov_types::TurnRequest, route: &ChatRoute) -> json::Value {
+    mut model := req.model.text();
+    if (route.lane.u8() == ChatLane::OpenCodeGo.u8()) && model.starts_with("opencode-go/") {
+        model = model["opencode-go/".len()..].text();
+    }
+    mut body := prov_types::JsonObject::new();
+    body.str("model", &model);
+    body.set("messages", .Array(chat_messages(req)));
+    body.set("stream", .Bool(true));
+    mut so := prov_types::JsonObject::new();
+    so.set("include_usage", .Bool(true));
+    body.set("stream_options", so.value());
+    if req.tools.len() > 0 {
+        mut tools := json::Value[];
+        for tool in &req.tools {
+            mut f := prov_types::JsonObject::new();
+            f.str("name", &tool.name);
+            f.str("description", &tool.description);
+            f.set("parameters", prov_types::json_clone(&tool.input_schema));
+            mut t := prov_types::JsonObject::new();
+            t.str("type", "function");
+            t.set("function", f.value());
+            tools.push(t.value());
+        }
+        body.set("tools", .Array(tools));
+    }
+    if reasoning_enabled(req) {
+        field := route.reasoning.u8();
+        if field == ReasoningField::Effort.u8() {
+            body.str("reasoning_effort", &req.thinking.effort);
+        } else if field == ReasoningField::Nested.u8() {
+            mut r := prov_types::JsonObject::new();
+            r.str("effort", &req.thinking.effort);
+            body.set("reasoning", r.value());
+        }
+    }
+    body.value()
+}
+
+// ---- Chat Completions SSE assembly (contract §3.3) -----------------------------------------
+
+struct ChatCall {
+    index: u64,
+    id: string,
+    name: string,
+    arguments: u8[],
+    started: bool
+}
+
+pub struct ChatStream {
+    sse: prov_types::SseFeed,
+    started: bool,
+    terminal: bool,
+    finish_reason: string,
+    usage: prov_types::UsageStats?,
+    calls: ChatCall[]
+}
+
+fn chat_usage(u: &json::Value) -> prov_types::UsageStats {
+    mut usage := prov_types::UsageStats { .. };
+    usage.input_tokens = prov_types::uint_of(u, "prompt_tokens") ?? 0;
+    usage.output_tokens = prov_types::uint_of(u, "completion_tokens") ?? 0;
+    if let Some(d) = u.get("prompt_tokens_details") {
+        usage.cache_read_tokens = prov_types::uint_of(d, "cached_tokens") ?? 0;
+    }
+    if let Some(d) = u.get("completion_tokens_details") {
+        usage.reasoning_tokens = prov_types::uint_of(d, "reasoning_tokens") ?? 0;
+    }
+    usage
+}
+
+// Delta content: a string, or an array of `{type:"text", text}` parts.
+fn content_text(v: &json::Value) -> string {
+    if let Some(s) = v.as_str() {
+        return s.text();
+    }
+    mut out := "".text();
+    for i in v.len() {
+        if let Some(part) = v.at(i) {
+            if prov_types::text_of(part, "type") == "text" {
+                out.append(&prov_types::text_of(part, "text"));
+            }
+        }
+    }
+    out
+}
+
+impl ChatStream {
+    // Calls in index order; each needs an id, a name and object arguments, ids unique.
+    fn finished_calls(&self) -> string!prov_types::ProviderEvent[] {
+        mut order := u64[];
+        for i in self.calls.len() {
+            mut at := order.len();
+            for k, j in &order {
+                if self.calls[i].index < self.calls[j.*].index {
+                    at = k;
+                    break;
+                }
+            }
+            order.insert(at, i);
+        }
+        mut done := prov_types::ProviderEvent[];
+        for k, i in &order {
+            c := &self.calls[i.*];
+            for j in k {
+                if self.calls[order[j]].id == c.id {
+                    return "duplicate tool call id".text();
+                }
+            }
+            mut text := c.arguments.text();
+            if text.len() == 0 {
+                text = "{}".text();
+            }
+            let Some(args) = prov_types::parse_json(&text) else {
+                return "tool call arguments are not valid JSON".text();
+            };
+            if (c.id.len() == 0) || (c.name.len() == 0) || !prov_types::is_object(&args) {
+                return "tool call needs id, name and object arguments".text();
+            }
+            done.push(
+                .ToolCallDone(
+                    prov_types::ToolCall {
+                        index: c.index,
+                        id: c.id.text(),
+                        name: c.name.text(),
+                        arguments: json::to_text(&args),
+                    }
+                )
+            );
+        }
+        done
+    }
+
+    pub fn new() -> ChatStream {
+        ChatStream {
+            sse: prov_types::SseFeed::new(),
+            started: false,
+            terminal: false,
+            finish_reason: "".text(),
+            usage: None,
+            calls: ChatCall[],
+        }
+    }
+
+    pub fn push(&mut self, chunk: &[u8], out: &mut prov_types::ProviderEvent[]) {
+        mut frames := prov_types::SseFrame[];
+        self.sse.push(chunk, &mut frames);
+        for f in &frames {
+            self.push_frame(f, out);
+        }
+    }
+
+    // Termination: `[DONE]` or a finish_reason completes the turn; neither is a lost connection.
+    pub fn finish(&mut self, out: &mut prov_types::ProviderEvent[]) {
+        mut frames := prov_types::SseFrame[];
+        self.sse.finish(&mut frames);
+        for f in &frames {
+            self.push_frame(f, out);
+        }
+        if self.terminal {
+            return;
+        }
+        if self.finish_reason.len() > 0 {
+            self.complete(out);
+            return;
+        }
+        self.terminal = true;
+        out.push(prov_types::connection_lost("chat stream ended without finish_reason or [DONE]"));
+    }
+
+    fn fail(&mut self, out: &mut prov_types::ProviderEvent[], event: prov_types::ProviderEvent) {
+        self.terminal = true;
+        out.push(event);
+    }
+
+    pub fn push_frame(
+        &mut self,
+        frame: &prov_types::SseFrame,
+        out: &mut prov_types::ProviderEvent[]
+    ) {
+        if self.terminal {
+            return;
+        }
+        data := frame.data.trim();
+        if data.len() == 0 {
+            return;
+        }
+        if data == "[DONE]" {
+            self.complete(out);
+            return;
+        }
+        let Some(doc) = prov_types::parse_json(data) else {
+            self.fail(out, prov_types::protocol_error("invalid JSON in chat SSE data"));
+            return;
+        };
+        if let Some(err) = doc.get("error") {
+            mut message := prov_types::text_of(err, "message");
+            if message.len() == 0 {
+                message = json::to_text(err);
+            }
+            mut code := prov_types::text_of(err, "code");
+            if code.len() == 0 {
+                code = "stream_error".text();
+            }
+            self.fail(out, prov_types::failure(.Fatal, &code, &message));
+            return;
+        }
+        if !self.started {
+            self.started = true;
+            out.push(
+                .StreamStart(
+                    prov_types::StreamInfo {
+                        id: prov_types::text_of(&doc, "id"),
+                        model: prov_types::text_of(&doc, "model"),
+                    }
+                )
+            );
+        }
+        if let Some(u) = doc.get("usage") {
+            if prov_types::is_object(u) {
+                self.usage = Some(chat_usage(u));
+            }
+        }
+        let Some(choice) = doc.get("choices") else {
+            return;
+        };
+        let Some(first) = choice.at(0) else {
+            return;
+        };
+        if let Some(u) = first.get("usage") {
+            if prov_types::is_object(u) {
+                self.usage = Some(chat_usage(u));
+            }
+        }
+        if let Some(delta) = first.get("delta") {
+            self.delta(delta, out);
+            if self.terminal {
+                return;
+            }
+        }
+        reason := prov_types::text_of(first, "finish_reason");
+        if reason.len() > 0 {
+            self.finish_reason = reason;
+        }
+    }
+
+    fn delta(&mut self, delta: &json::Value, out: &mut prov_types::ProviderEvent[]) {
+        mut reasoning := prov_types::text_of(delta, "reasoning_content");
+        if reasoning.len() == 0 {
+            reasoning = prov_types::text_of(delta, "reasoning");
+        }
+        if reasoning.len() == 0 {
+            if let Some(details) = delta.get("reasoning_details") {
+                for i in details.len() {
+                    if let Some(d) = details.at(i) {
+                        reasoning.append(&prov_types::text_of(d, "text"));
+                    }
+                }
+            }
+        }
+        if reasoning.len() > 0 {
+            out.push(.ThinkingDelta(reasoning));
+        }
+        if let Some(c) = delta.get("content") {
+            text := content_text(c);
+            if text.len() > 0 {
+                out.push(.TextDelta(text));
+            }
+        }
+        if let Some(calls) = delta.get("tool_calls") {
+            for i in calls.len() {
+                if let Some(call) = calls.at(i) {
+                    self.call_fragment(call, out);
+                    if self.terminal {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn call_fragment(&mut self, call: &json::Value, out: &mut prov_types::ProviderEvent[]) {
+        let Some(index) = prov_types::uint_of(call, "index") else {
+            self.fail(out, prov_types::protocol_error("tool_calls fragment without index"));
+            return;
+        };
+        mut slot := self.calls.len();
+        for i, c in &self.calls {
+            if c.index == index {
+                slot = i;
+            }
+        }
+        if slot == self.calls.len() {
+            self
+                .calls
+                .push(
+                    ChatCall {
+                        index: index,
+                        id: "".text(),
+                        name: "".text(),
+                        arguments: u8[],
+                        started: false,
+                    }
+                );
+        }
+        id := prov_types::text_of(call, "id");
+        if id.len() > 0 {
+            self.calls[slot].id = id;
+        }
+        mut args := "".text();
+        if let Some(f) = call.get("function") {
+            self.calls[slot].name.append(&prov_types::text_of(f, "name"));
+            args = prov_types::text_of(f, "arguments");
+        }
+        self.calls[slot].arguments.append(&args);
+        if self.calls[slot].started {
+            if args.len() > 0 {
+                out.push(.ToolCallArgsDelta(prov_types::ToolArgs { index: index, delta: args }));
+            }
+            return;
+        }
+        if (self.calls[slot].id.len() > 0) && (self.calls[slot].name.len() > 0) {
+            self.calls[slot].started = true;
+            out.push(
+                .ToolCallStart(
+                    prov_types::ToolStart {
+                        index: index,
+                        id: self.calls[slot].id.text(),
+                        name: self.calls[slot].name.text(),
+                    }
+                )
+            );
+            if self.calls[slot].arguments.len() > 0 {
+                out.push(
+                    .ToolCallArgsDelta(
+                        prov_types::ToolArgs {
+                            index: index,
+                            delta: self.calls[slot].arguments.text(),
+                        }
+                    )
+                );
+            }
+        }
+    }
+
+    fn complete(&mut self, out: &mut prov_types::ProviderEvent[]) {
+        match self.finished_calls() {
+            done: prov_types::ProviderEvent[] => {
+                for e in done {
+                    out.push(e);
+                }
+            },
+            message: string => {
+                self.fail(out, prov_types::protocol_error(&message));
+                return;
+            }
+        }
+        if let Some(u) = self.usage.take() {
+            out.push(.UsageUpdate(u));
+        }
+        mut stop: prov_types::StopReason = .EndTurn;
+        reason := self.finish_reason.text();
+        if reason == "tool_calls" {
+            stop = .ToolUse;
+        } else if reason == "length" {
+            stop = .MaxTokens;
+        } else if (reason.len() == 0) && (self.calls.len() > 0) {
+            stop = .ToolUse;
+        }
+        self.terminal = true;
+        out.push(.TurnDone(stop));
+    }
+}

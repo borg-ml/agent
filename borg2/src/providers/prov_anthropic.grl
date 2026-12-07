@@ -1,0 +1,780 @@
+// Anthropic Messages API: request builder (subscription OAuth and API-key routes) and the exact
+// SSE assembler of providers_tools_contract.md §1.4-§1.6.
+module prov_anthropic;
+use json;
+use strings;
+use prov_types;
+
+pub fn oauth_url() -> &'static str {
+    "https://api.anthropic.com/v1/messages?beta=true"
+}
+pub fn default_base_url() -> &'static str {
+    "https://api.anthropic.com"
+}
+pub fn api_version() -> &'static str {
+    "2023-06-01"
+}
+// Claude Code wire identity this route is pinned to (contract §1.4).
+pub fn user_agent() -> &'static str {
+    "claude-cli/2.1.296 (external, borg)"
+}
+pub fn oauth_betas() -> &'static str {
+    "claude-code-20250219,oauth-2025-04-20"
+}
+
+pub enum Auth {
+    // Subscription bearer (`claudeAiOauth.accessToken`); `x-api-key` is forbidden on this route.
+    OAuth(string),
+    ApiKey(string)
+}
+
+pub struct Route {
+    pub auth: Auth,
+    // API-key route only; "" selects `default_base_url()`.
+    pub base_url: string,
+    // Approved extra betas, appended after the mandatory ones.
+    pub betas: string[],
+    // Subagents only.
+    pub parent_agent_id: string
+}
+
+fn push_header(headers: &mut prov_types::Header[], name: &[u8], value: &[u8]) {
+    headers.push(prov_types::Header { name: name.text(), value: value.text() });
+}
+
+fn beta_header(base: &[u8], extra: &string[]) -> string {
+    mut out := base.text();
+    for b in extra {
+        if out.len() > 0 {
+            out.append(",");
+        }
+        out.append(b);
+    }
+    out
+}
+
+pub fn build_request(req: &prov_types::TurnRequest, route: &Route) -> prov_types::HttpRequest {
+    mut headers := prov_types::Header[];
+    mut url := "".text();
+    match &route.auth {
+        OAuth(token) => {
+            url = oauth_url().text();
+            push_header(&mut headers, "authorization", &f"Bearer {token}");
+            push_header(&mut headers, "content-type", "application/json");
+            push_header(&mut headers, "accept", "application/json");
+            push_header(&mut headers, "anthropic-version", api_version());
+            push_header(&mut headers, "x-app", "cli");
+            push_header(&mut headers, "user-agent", user_agent());
+            if req.session_id.len() > 0 {
+                push_header(&mut headers, "x-claude-code-session-id", &req.session_id);
+                push_header(&mut headers, "x-claude-code-agent-id", &req.session_id);
+            }
+            if route.parent_agent_id.len() > 0 {
+                push_header(&mut headers, "x-claude-code-parent-agent-id", &route.parent_agent_id);
+            }
+            if req.request_id.len() > 0 {
+                push_header(&mut headers, "x-client-request-id", &req.request_id);
+            }
+            push_header(&mut headers, "anthropic-beta", &beta_header(oauth_betas(), &route.betas));
+        },
+        ApiKey(key) => {
+            mut base := route.base_url.text();
+            if base.len() == 0 {
+                base = default_base_url().text();
+            }
+            if base.ends_with("/") {
+                base = base[..base.len() - 1].text();
+            }
+            url = f"{base}/v1/messages";
+            push_header(&mut headers, "x-api-key", key);
+            push_header(&mut headers, "anthropic-version", api_version());
+            push_header(&mut headers, "content-type", "application/json");
+            if route.betas.len() > 0 {
+                push_header(&mut headers, "anthropic-beta", &beta_header("", &route.betas));
+            }
+        }
+    }
+    body := build_body(req);
+    prov_types::HttpRequest {
+        method: "POST".text(),
+        url: url,
+        headers: headers,
+        body: json::to_text(&body),
+    }
+}
+
+fn ephemeral() -> json::Value {
+    mut o := prov_types::JsonObject::new();
+    o.str("type", "ephemeral");
+    o.value()
+}
+
+fn thinking_disabled(effort: &[u8]) -> bool {
+    (effort == "none") || (effort == "off") || (effort == "minimal")
+}
+
+// One wire message under construction; `tail_cacheable` says whether its last block may carry
+// the conversation-tail cache marker (text and tool_result only).
+struct WireMessage {
+    role: prov_types::Role,
+    blocks: prov_types::JsonObject[],
+    tail_cacheable: bool
+}
+
+// Ids of tool calls that have a result somewhere in the conversation.
+fn answered_ids(messages: &prov_types::Message[]) -> string[] {
+    mut ids := string[];
+    for m in messages {
+        for part in &m.content {
+            match part {
+                ToolResult(r) => {
+                    ids.push(r.tool_use_id.text());
+                },
+                _ => {}
+            }
+        }
+    }
+    ids
+}
+
+fn contains(ids: &string[], id: &[u8]) -> bool {
+    for x in ids {
+        if x == id {
+            return true;
+        }
+    }
+    false
+}
+
+// The wire block for one part, or None when it is dropped (unanswered tool_use).
+fn wire_block(part: &prov_types::ContentPart, answered: &string[]) -> prov_types::JsonObject? {
+    mut o := prov_types::JsonObject::new();
+    match part {
+        Text(text) => {
+            o.str("type", "text");
+            o.str("text", text);
+        },
+        Image(img) => {
+            mut source := prov_types::JsonObject::new();
+            source.str("type", "base64");
+            source.str("media_type", &img.media_type);
+            source.str("data", &img.data);
+            o.str("type", "image");
+            o.set("source", source.value());
+        },
+        ToolUse(call) => {
+            if !contains(answered, &call.id) {
+                return None;
+            }
+            o.str("type", "tool_use");
+            o.str("id", &call.id);
+            o.str("name", &call.name);
+            o.set("input", prov_types::json_clone(&call.input));
+        },
+        ToolResult(result) => {
+            o.str("type", "tool_result");
+            o.str("tool_use_id", &result.tool_use_id);
+            o.str("content", &result.content);
+            if result.is_error {
+                o.set("is_error", .Bool(true));
+            }
+        },
+        Thinking(t) => {
+            o.str("type", "thinking");
+            o.str("thinking", &t.text);
+            o.str("signature", &t.signature);
+        },
+        RedactedThinking(data) => {
+            o.str("type", "redacted_thinking");
+            o.str("data", data);
+        }
+    }
+    Some(o)
+}
+
+fn tail_cacheable(part: &prov_types::ContentPart) -> bool {
+    match part {
+        Text(_) | ToolResult(_) => {
+            return true;
+        },
+        _ => {
+            return false;
+        }
+    }
+}
+
+// Messages with tool-result turns as `user`, unanswered tool_use dropped and consecutive
+// same-role turns merged (the API requires alternation).
+fn wire_messages(messages: &prov_types::Message[]) -> WireMessage[] {
+    answered := answered_ids(messages);
+    mut out := WireMessage[];
+    for m in messages {
+        for part in &m.content {
+            if let Some(block) = wire_block(part, &answered) {
+                n := out.len();
+                if (n == 0) || (out[n - 1].role.u8() != m.role.u8()) {
+                    out.push(
+                        WireMessage {
+                            role: m.role,
+                            blocks: prov_types::JsonObject[],
+                            tail_cacheable: false,
+                        }
+                    );
+                }
+                last := out.len() - 1;
+                out[last].blocks.push(block);
+                out[last].tail_cacheable = tail_cacheable(part);
+            }
+        }
+    }
+    out
+}
+
+pub fn build_body(req: &prov_types::TurnRequest) -> json::Value {
+    cache := req.cache.u8() == prov_types::CacheControl::Ephemeral.u8();
+    mut body := prov_types::JsonObject::new();
+    body.str("model", &req.model);
+    mut max_tokens := req.max_tokens;
+    if (max_tokens == 0) && (req.thinking.mode.u8() == prov_types::ThinkingMode::Budget.u8()) {
+        max_tokens = 8192 + req.thinking.budget_tokens;
+    }
+    if max_tokens == 0 {
+        max_tokens = 8192;
+    }
+    body.set("max_tokens", prov_types::jint(max_tokens));
+    body.set("stream", .Bool(true));
+    if req.system.len() > 0 {
+        mut block := prov_types::JsonObject::new();
+        block.str("type", "text");
+        block.str("text", &req.system);
+        if cache {
+            block.set("cache_control", ephemeral());
+        }
+        body.set("system", .Array(json::Value[block.value()]));
+    }
+    if req.tools.len() > 0 {
+        mut tools := json::Value[];
+        for i, tool in &req.tools {
+            mut t := prov_types::JsonObject::new();
+            t.str("name", &tool.name);
+            t.str("description", &tool.description);
+            if cache && (i + 1 == req.tools.len()) {
+                t.set("cache_control", ephemeral());
+            }
+            t.set("input_schema", prov_types::json_clone(&tool.input_schema));
+            tools.push(t.value());
+        }
+        body.set("tools", .Array(tools));
+    }
+    mode := req.thinking.mode.u8();
+    if (mode == prov_types::ThinkingMode::Adaptive.u8())
+        && !thinking_disabled(&req.thinking.effort) {
+        mut t := prov_types::JsonObject::new();
+        t.str("type", "adaptive");
+        t.str("display", "summarized");
+        body.set("thinking", t.value());
+        if req.thinking.effort.len() > 0 {
+            mut oc := prov_types::JsonObject::new();
+            oc.str("effort", &req.thinking.effort);
+            body.set("output_config", oc.value());
+        }
+    } else if mode == prov_types::ThinkingMode::Budget.u8() {
+        mut t := prov_types::JsonObject::new();
+        t.str("type", "enabled");
+        t.set("budget_tokens", prov_types::jint(req.thinking.budget_tokens));
+        body.set("thinking", t.value());
+    }
+    mut wire := wire_messages(&req.messages);
+    if cache {
+        if let Some(popped) = wire.pop() {
+            mut last := popped;
+            if last.tail_cacheable {
+                if let Some(tail) = last.blocks.pop() {
+                    mut block := tail;
+                    block.set("cache_control", ephemeral());
+                    last.blocks.push(block);
+                }
+            }
+            wire.push(last);
+        }
+    }
+    mut messages := json::Value[];
+    for w in wire {
+        mut m := prov_types::JsonObject::new();
+        if w.role.u8() == prov_types::Role::User.u8() {
+            m.str("role", "user");
+        } else {
+            m.str("role", "assistant");
+        }
+        mut blocks := json::Value[];
+        for b in w.blocks {
+            blocks.push(b.value());
+        }
+        m.set("content", .Array(blocks));
+        messages.push(m.value());
+    }
+    body.set("messages", .Array(messages));
+    body.value()
+}
+
+// ---- Errors --------------------------------------------------------------------------------
+
+fn context_overflow(message: &[u8]) -> bool {
+    lower := message.to_lower();
+    lower.contains("prompt is too long")
+        || lower.contains("context length")
+        || lower.contains("context window")
+        || lower.contains("too many tokens")
+}
+
+// HTTP-equivalent status of an Anthropic error type.
+fn type_status(kind: &[u8]) -> u64 {
+    match kind {
+        "rate_limit_error" => {
+            return 429;
+        },
+        "overloaded_error" => {
+            return 529;
+        },
+        "authentication_error" => {
+            return 401;
+        },
+        "permission_error" => {
+            return 403;
+        },
+        "not_found_error" => {
+            return 404;
+        },
+        "invalid_request_error" => {
+            return 400;
+        },
+        "request_too_large" => {
+            return 413;
+        },
+        _ => {
+            return 500;
+        }
+    }
+}
+
+fn error_event(
+    status: u64,
+    retry_after: &[u8],
+    kind: &[u8],
+    message: &[u8]
+) -> prov_types::ProviderEvent {
+    if context_overflow(message) {
+        return prov_types::failure(.Fatal, "context_length", message);
+    }
+    prov_types::http_error_event(status, retry_after, kind, message)
+}
+
+// The event for a non-2xx HTTP response with body `{"type":"error","error":{"type","message"}}`.
+pub fn http_error(status: u64, retry_after: &[u8], body: &[u8]) -> prov_types::ProviderEvent {
+    mut kind := f"http_{status}";
+    mut message := "".text();
+    if let Some(doc) = prov_types::parse_json(body) {
+        if let Some(err) = doc.get("error") {
+            t := prov_types::text_of(err, "type");
+            if t.len() > 0 {
+                kind = t;
+            }
+            message = prov_types::text_of(err, "message");
+        }
+    }
+    error_event(status, retry_after, &kind, &message)
+}
+
+// ---- SSE assembly (contract §1.6) ----------------------------------------------------------
+
+const MAX_BLOCKS: u64 = 16384;
+
+enum BlockKind: u8 {
+    Text = 0,
+    Thinking = 1,
+    Redacted = 2,
+    ToolUse = 3,
+    Other = 4
+}
+
+struct Block {
+    kind: BlockKind,
+    open: bool,
+    id: string,
+    name: string,
+    // `content_block_start.input` (compact JSON), used when no input_json_delta arrives.
+    input: string,
+    partial_json: u8[]
+}
+
+pub struct Stream {
+    sse: prov_types::SseFeed,
+    started: bool,
+    finished: bool,
+    failed: bool,
+    stop_reason: string?,
+    blocks: Block[],
+    usage: prov_types::UsageStats
+}
+
+fn merge_usage(usage: &mut prov_types::UsageStats, u: &json::Value) {
+    if let Some(n) = prov_types::uint_of(u, "input_tokens") {
+        usage.input_tokens = n;
+    }
+    if let Some(n) = prov_types::uint_of(u, "output_tokens") {
+        usage.output_tokens = n;
+    }
+    if let Some(n) = prov_types::uint_of(u, "cache_read_input_tokens") {
+        usage.cache_read_tokens = n;
+    }
+    if let Some(n) = prov_types::uint_of(u, "cache_creation_input_tokens") {
+        usage.cache_write_tokens = n;
+    }
+}
+
+fn stop_of(reason: &[u8]) -> prov_types::StopReason {
+    if reason == "tool_use" {
+        return .ToolUse;
+    }
+    if reason == "max_tokens" {
+        return .MaxTokens;
+    }
+    .EndTurn
+}
+
+impl Stream {
+    pub fn new() -> Stream {
+        Stream {
+            sse: prov_types::SseFeed::new(),
+            started: false,
+            finished: false,
+            failed: false,
+            stop_reason: None,
+            blocks: Block[],
+            usage: prov_types::UsageStats { .. },
+        }
+    }
+
+    // Raw response bytes, in any chunking.
+    pub fn push(&mut self, chunk: &[u8], out: &mut prov_types::ProviderEvent[]) {
+        mut frames := prov_types::SseFrame[];
+        self.sse.push(chunk, &mut frames);
+        for f in &frames {
+            self.push_frame(f, out);
+        }
+    }
+
+    // End of the response body: a stream that never completed is a lost connection.
+    pub fn finish(&mut self, out: &mut prov_types::ProviderEvent[]) {
+        mut frames := prov_types::SseFrame[];
+        self.sse.finish(&mut frames);
+        for f in &frames {
+            self.push_frame(f, out);
+        }
+        if !self.finished && !self.failed {
+            self.failed = true;
+            out.push(prov_types::connection_lost("Anthropic stream ended before message_stop"));
+        }
+    }
+
+    fn fail(&mut self, out: &mut prov_types::ProviderEvent[], event: prov_types::ProviderEvent) {
+        self.failed = true;
+        out.push(event);
+    }
+
+    pub fn push_frame(
+        &mut self,
+        frame: &prov_types::SseFrame,
+        out: &mut prov_types::ProviderEvent[]
+    ) {
+        if self.failed {
+            return;
+        }
+        data := frame.data.trim();
+        if (data.len() == 0) || (data == "[DONE]") {
+            return;
+        }
+        let Some(doc) = prov_types::parse_json(data) else {
+            self.fail(out, prov_types::protocol_error("invalid JSON in Anthropic SSE data"));
+            return;
+        };
+        mut kind := frame.event.text();
+        if kind.len() == 0 {
+            kind = prov_types::text_of(&doc, "type");
+        }
+        if kind == "ping" {
+            return;
+        }
+        if self.finished {
+            self.fail(
+                out,
+                prov_types::protocol_error(&f"Anthropic event {kind} after message_stop")
+            );
+            return;
+        }
+        match kind.bytes() {
+            "message_start" => {
+                self.message_start(&doc, out);
+            },
+            "content_block_start" => {
+                self.block_start(&doc, out);
+            },
+            "content_block_delta" => {
+                self.block_delta(&doc, out);
+            },
+            "content_block_stop" => {
+                self.block_stop(&doc, out);
+            },
+            "message_delta" => {
+                if let Some(delta) = doc.get("delta") {
+                    if let Some(reason) = delta.get("stop_reason") {
+                        if let Some(r) = reason.as_str() {
+                            self.stop_reason = Some(r.text());
+                        }
+                    }
+                }
+                if let Some(u) = doc.get("usage") {
+                    merge_usage(&mut self.usage, u);
+                    out.push(.UsageUpdate(self.usage));
+                }
+            },
+            "message_stop" => {
+                self.message_stop(out);
+            },
+            "error" => {
+                mut kind := "error".text();
+                mut message := "".text();
+                if let Some(err) = doc.get("error") {
+                    kind = prov_types::text_of(err, "type");
+                    message = prov_types::text_of(err, "message");
+                }
+                self.fail(out, error_event(type_status(&kind), "", &kind, &message));
+            },
+            _ => {
+                self.fail(out, prov_types::protocol_error(&f"unknown Anthropic event {kind}"));
+            }
+        }
+    }
+
+    fn message_start(&mut self, doc: &json::Value, out: &mut prov_types::ProviderEvent[]) {
+        if self.started {
+            self.fail(out, prov_types::protocol_error("duplicate message_start"));
+            return;
+        }
+        let Some(message) = doc.get("message") else {
+            self.fail(out, prov_types::protocol_error("message_start without message"));
+            return;
+        };
+        if !prov_types::is_object(message) {
+            self.fail(out, prov_types::protocol_error("message_start without message"));
+            return;
+        }
+        self.started = true;
+        out.push(
+            .StreamStart(
+                prov_types::StreamInfo {
+                    id: prov_types::text_of(message, "id"),
+                    model: prov_types::text_of(message, "model"),
+                }
+            )
+        );
+        if let Some(content) = message.get("content") {
+            for i in content.len() {
+                self
+                    .blocks
+                    .push(
+                        Block {
+                            kind: .Other,
+                            open: false,
+                            id: "".text(),
+                            name: "".text(),
+                            input: "".text(),
+                            partial_json: u8[],
+                        }
+                    );
+            }
+        }
+        if let Some(u) = message.get("usage") {
+            merge_usage(&mut self.usage, u);
+            out.push(.UsageUpdate(self.usage));
+        }
+    }
+
+    fn block_start(&mut self, doc: &json::Value, out: &mut prov_types::ProviderEvent[]) {
+        index := prov_types::uint_of(doc, "index") ?? MAX_BLOCKS;
+        if !self.started || (index != self.blocks.len()) || (index >= MAX_BLOCKS) {
+            self.fail(out, prov_types::protocol_error("content_block_start out of order"));
+            return;
+        }
+        let Some(block) = doc.get("content_block") else {
+            self.fail(out, prov_types::protocol_error("content_block_start without content_block"));
+            return;
+        };
+        t := prov_types::text_of(block, "type");
+        mut kind: BlockKind = .Other;
+        if t == "text" {
+            kind = .Text;
+            text := prov_types::text_of(block, "text");
+            if text.len() > 0 {
+                out.push(.TextDelta(text));
+            }
+        } else if t == "thinking" {
+            kind = .Thinking;
+            text := prov_types::text_of(block, "thinking");
+            if text.len() > 0 {
+                out.push(.ThinkingDelta(text));
+            }
+            signature := prov_types::text_of(block, "signature");
+            if signature.len() > 0 {
+                out.push(.ThinkingSignature(signature));
+            }
+        } else if t == "redacted_thinking" {
+            kind = .Redacted;
+            out.push(.RedactedThinking(prov_types::text_of(block, "data")));
+        } else if t == "tool_use" {
+            kind = .ToolUse;
+        }
+        mut input := "".text();
+        if let Some(v) = block.get("input") {
+            input = json::to_text(v);
+        }
+        id := prov_types::text_of(block, "id");
+        name := prov_types::text_of(block, "name");
+        if kind.u8() == BlockKind::ToolUse.u8() {
+            out.push(
+                .ToolCallStart(
+                    prov_types::ToolStart { index: index, id: id.text(), name: name.text() }
+                )
+            );
+        }
+        self
+            .blocks
+            .push(
+                Block {
+                    kind: kind,
+                    open: true,
+                    id: id,
+                    name: name,
+                    input: input,
+                    partial_json: u8[],
+                }
+            );
+    }
+
+    // Index of the open block a delta/stop names, or None.
+    fn open_index(&self, doc: &json::Value) -> u64? {
+        index := prov_types::uint_of(doc, "index") ?? self.blocks.len();
+        if (index < self.blocks.len()) && self.blocks[index].open {
+            return Some(index);
+        }
+        None
+    }
+
+    fn block_delta(&mut self, doc: &json::Value, out: &mut prov_types::ProviderEvent[]) {
+        let Some(index) = self.open_index(doc) else {
+            self.fail(out, prov_types::protocol_error("content_block_delta for a closed block"));
+            return;
+        };
+        let Some(delta) = doc.get("delta") else {
+            self.fail(out, prov_types::protocol_error("content_block_delta without delta"));
+            return;
+        };
+        t := prov_types::text_of(delta, "type");
+        match t.bytes() {
+            "text_delta" => {
+                text := prov_types::text_of(delta, "text");
+                if text.len() > 0 {
+                    out.push(.TextDelta(text));
+                }
+            },
+            "thinking_delta" => {
+                text := prov_types::text_of(delta, "thinking");
+                if text.len() > 0 {
+                    out.push(.ThinkingDelta(text));
+                }
+            },
+            "signature_delta" => {
+                out.push(.ThinkingSignature(prov_types::text_of(delta, "signature")));
+            },
+            "input_json_delta" => {
+                if self.blocks[index].kind.u8() != BlockKind::ToolUse.u8() {
+                    self.fail(out, prov_types::protocol_error("input_json_delta outside tool_use"));
+                    return;
+                }
+                part := prov_types::text_of(delta, "partial_json");
+                if part.len() > 0 {
+                    self.blocks[index].partial_json.append(&part);
+                    out.push(
+                        .ToolCallArgsDelta(prov_types::ToolArgs { index: index, delta: part })
+                    );
+                }
+            },
+            "citations_delta" => {},
+            _ => {
+                self.fail(out, prov_types::protocol_error(&f"unknown content_block_delta {t}"));
+            }
+        }
+    }
+
+    fn block_stop(&mut self, doc: &json::Value, out: &mut prov_types::ProviderEvent[]) {
+        let Some(index) = self.open_index(doc) else {
+            self.fail(out, prov_types::protocol_error("content_block_stop for a closed block"));
+            return;
+        };
+        self.blocks[index].open = false;
+        if self.blocks[index].kind.u8() != BlockKind::ToolUse.u8() {
+            return;
+        }
+        mut text := self.blocks[index].input.text();
+        if self.blocks[index].partial_json.len() > 0 {
+            text = self.blocks[index].partial_json.text();
+        }
+        if text.len() == 0 {
+            text = "{}".text();
+        }
+        let Some(input) = prov_types::parse_json(&text) else {
+            self.fail(out, prov_types::protocol_error("tool_use input is not valid JSON"));
+            return;
+        };
+        id := self.blocks[index].id.text();
+        name := self.blocks[index].name.text();
+        if !prov_types::is_object(&input) || (id.len() == 0) || (name.len() == 0) {
+            self.fail(
+                out,
+                prov_types::protocol_error("tool_use needs id, name and an object input")
+            );
+            return;
+        }
+        out.push(
+            .ToolCallDone(
+                prov_types::ToolCall {
+                    index: index,
+                    id: id,
+                    name: name,
+                    arguments: json::to_text(&input),
+                }
+            )
+        );
+    }
+
+    fn message_stop(&mut self, out: &mut prov_types::ProviderEvent[]) {
+        self.finished = true;
+        mut open := false;
+        for b in &self.blocks {
+            open = open || b.open;
+        }
+        if open {
+            self.fail(out, prov_types::protocol_error("message_stop with an open content block"));
+            return;
+        }
+        if !self.started {
+            self.fail(out, prov_types::protocol_error("message_stop before message_start"));
+            return;
+        }
+        let Some(reason) = self.stop_reason.take() else {
+            self.fail(out, prov_types::protocol_error("message_stop without stop_reason"));
+            return;
+        };
+        out.push(.TurnDone(stop_of(&reason)));
+    }
+}

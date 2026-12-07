@@ -1,0 +1,514 @@
+// Canonical provider model shared by every Borg 2.0 provider adapter: the request a turn is
+// built from, the normalized event stream every protocol assembler produces, HTTP error
+// classification, and transport-independent SSE / NDJSON framing.
+module prov_types;
+use json;
+use strings;
+
+// ---- Request model -------------------------------------------------------------------------
+
+pub enum Role: u8 {
+    User = 0,
+    Assistant = 1
+}
+
+// Prompt-cache policy. `Ephemeral` places the provider's cache markers (system, last tool,
+// conversation tail); `None` sends none.
+pub enum CacheControl: u8 {
+    None = 0,
+    Ephemeral = 1
+}
+
+pub struct ImagePart {
+    pub media_type: string,
+    pub data: string
+}
+
+pub struct ToolUsePart {
+    pub id: string,
+    pub name: string,
+    pub input: json::Value
+}
+
+pub struct ToolResultPart {
+    pub tool_use_id: string,
+    pub content: string,
+    pub is_error: bool
+}
+
+// A replayed reasoning block; `signature` is the provider's opaque verification token.
+pub struct ThinkingPart {
+    pub text: string,
+    pub signature: string
+}
+
+pub enum ContentPart {
+    Text(string),
+    Image(ImagePart),
+    ToolUse(ToolUsePart),
+    ToolResult(ToolResultPart),
+    Thinking(ThinkingPart),
+    RedactedThinking(string)
+}
+
+pub struct Message {
+    pub role: Role,
+    pub content: ContentPart[]
+}
+
+pub struct ToolSpec {
+    pub name: string,
+    pub description: string,
+    pub input_schema: json::Value
+}
+
+pub enum ThinkingMode: u8 {
+    Off = 0,
+    Adaptive = 1,
+    Budget = 2
+}
+
+pub struct ThinkingConfig {
+    pub mode: ThinkingMode,
+    pub effort: string,
+    pub budget_tokens: u64
+}
+
+pub struct TurnRequest {
+    pub model: string,
+    pub system: string,
+    pub messages: Message[],
+    pub tools: ToolSpec[],
+    pub thinking: ThinkingConfig,
+    pub max_tokens: u64,
+    pub cache: CacheControl,
+    pub session_id: string,
+    pub request_id: string,
+    pub prompt_cache_key: string
+}
+
+pub struct Header {
+    pub name: string,
+    pub value: string
+}
+
+pub struct HttpRequest {
+    pub method: string,
+    pub url: string,
+    pub headers: Header[],
+    pub body: string
+}
+
+impl HttpRequest {
+    // Header value by case-insensitive name.
+    pub fn header<a>(&a self, name: &[u8]) -> (&a string)? {
+        for h in &self.headers {
+            if same_ascii_ci(&h.name, name) {
+                return Some(&h.value);
+            }
+        }
+        None
+    }
+}
+
+fn same_ascii_ci(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in a.len() {
+        if lower(a[i]) != lower(b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn lower(b: u8) -> u8 {
+    if (b >= 'A') && (b <= 'Z') {
+        return b + 32;
+    }
+    b
+}
+
+// ---- Normalized stream events --------------------------------------------------------------
+
+pub enum StopReason: u8 {
+    EndTurn = 0,
+    ToolUse = 1,
+    MaxTokens = 2,
+    Cancelled = 3
+}
+
+pub struct UsageStats {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub reasoning_tokens: u64
+}
+
+pub enum HttpErrorClass: u8 {
+    RefreshOnce = 0,
+    RetryAfter = 1,
+    Fatal = 2
+}
+
+pub struct StreamInfo {
+    pub id: string,
+    pub model: string
+}
+
+pub struct ToolStart {
+    pub index: u64,
+    pub id: string,
+    pub name: string
+}
+
+pub struct ToolArgs {
+    pub index: u64,
+    pub delta: string
+}
+
+// A finished tool call; `arguments` is the compact JSON text of an object.
+pub struct ToolCall {
+    pub index: u64,
+    pub id: string,
+    pub name: string,
+    pub arguments: string
+}
+
+pub struct ProviderFailure {
+    pub class: HttpErrorClass,
+    pub code: string,
+    pub message: string
+}
+
+pub struct RateLimit {
+    // Integer `Retry-After` seconds; 0 when the server gave none.
+    pub retry_after_secs: u64,
+    pub code: string,
+    pub message: string
+}
+
+pub enum ProviderEvent {
+    StreamStart(StreamInfo),
+    TextDelta(string),
+    ThinkingDelta(string),
+    ThinkingSignature(string),
+    RedactedThinking(string),
+    ToolCallStart(ToolStart),
+    ToolCallArgsDelta(ToolArgs),
+    ToolCallDone(ToolCall),
+    UsageUpdate(UsageStats),
+    TurnDone(StopReason),
+    ProviderError(ProviderFailure),
+    RateLimited(RateLimit)
+}
+
+pub fn failure(class: HttpErrorClass, code: &[u8], message: &[u8]) -> ProviderEvent {
+    .ProviderError(ProviderFailure { class: class, code: code.text(), message: message.text() })
+}
+
+// A stream that ended before its protocol's completion rule held. Retryable.
+pub fn connection_lost(message: &[u8]) -> ProviderEvent {
+    failure(.RetryAfter, "connection_lost", message)
+}
+
+pub fn protocol_error(message: &[u8]) -> ProviderEvent {
+    failure(.Fatal, "protocol_error", message)
+}
+
+// 401 refreshes the credential and replays once; 408/429/5xx (incl. Anthropic 529) are
+// transient; everything else is fatal.
+pub fn classify_status(status: u64) -> HttpErrorClass {
+    if status == 401 {
+        return .RefreshOnce;
+    }
+    if (status == 408) || (status == 429) || (status >= 500) {
+        return .RetryAfter;
+    }
+    .Fatal
+}
+
+// The event for a non-2xx response. 429 and 529 become `RateLimited` (honouring an integer
+// `Retry-After`); other statuses a `ProviderError` of their class.
+pub fn http_error_event(
+    status: u64,
+    retry_after: &[u8],
+    code: &[u8],
+    message: &[u8]
+) -> ProviderEvent {
+    if (status == 429) || (status == 529) {
+        return .RateLimited(
+            RateLimit {
+                retry_after_secs: retry_after.trim().parse_u64() ?? 0,
+                code: code.text(),
+                message: message.text(),
+            }
+        );
+    }
+    failure(classify_status(status), code, message)
+}
+
+// ---- JSON helpers --------------------------------------------------------------------------
+
+pub fn json_clone(v: &json::Value) -> json::Value {
+    match v {
+        Null => {
+            return .Null;
+        },
+        Bool(b) => {
+            return .Bool(b);
+        },
+        Int(n) => {
+            return .Int(n);
+        },
+        Float(f) => {
+            return .Float(f);
+        },
+        Str(s) => {
+            return .Str(s.text());
+        },
+        Array(items) => {
+            mut out := json::Value[];
+            for item in items {
+                out.push(json_clone(item));
+            }
+            return .Array(out);
+        },
+        Object(members) => {
+            mut out := json::Member[];
+            for m in members {
+                out.push(json::Member { key: m.key.text(), value: json_clone(&m.value) });
+            }
+            return .Object(out);
+        }
+    }
+}
+
+// Structural equality that ignores object key order (wire documents are maps).
+pub fn json_same(a: &json::Value, b: &json::Value) -> bool {
+    match a {
+        Object(members) => {
+            if let Some(others) = b.as_object() {
+                if others.len() != members.len() {
+                    return false;
+                }
+                for m in members {
+                    match b.get(&m.key) {
+                        Some(o) => {
+                            if !json_same(&m.value, o) {
+                                return false;
+                            }
+                        },
+                        None => {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }
+            return false;
+        },
+        Array(items) => {
+            if let Some(others) = b.as_array() {
+                if others.len() != items.len() {
+                    return false;
+                }
+                for i, item in items {
+                    if !json_same(item, &others[i]) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            return false;
+        },
+        _ => {
+            return json::equal(a, b);
+        }
+    }
+}
+
+// The document, or None when `text` is not valid JSON.
+pub fn parse_json(text: &[u8]) -> json::Value? {
+    match json::parse(text) {
+        v: json::Value => {
+            return Some(v);
+        },
+        e: json::Error => {
+            return None;
+        }
+    }
+}
+
+pub fn jstr(text: &[u8]) -> json::Value {
+    .Str(text.text())
+}
+
+pub fn jint(n: u64) -> json::Value {
+    .Int(n.i64())
+}
+
+// String member `key` of an object, or "" when absent or not a string.
+pub fn text_of(v: &json::Value, key: &[u8]) -> string {
+    if let Some(x) = v.get(key) {
+        if let Some(s) = x.as_str() {
+            return s.text();
+        }
+    }
+    "".text()
+}
+
+// Non-negative integer member `key`, or None.
+pub fn uint_of(v: &json::Value, key: &[u8]) -> u64? {
+    if let Some(x) = v.get(key) {
+        if let Some(n) = x.as_i64() {
+            if n >= 0 {
+                return Some(n.u64());
+            }
+        }
+    }
+    None
+}
+
+pub fn is_object(v: &json::Value) -> bool {
+    v.as_object().is_some()
+}
+
+// Ordered object builder for request documents.
+pub struct JsonObject {
+    pub members: json::Member[]
+}
+
+impl JsonObject {
+    pub fn new() -> JsonObject {
+        JsonObject { members: json::Member[] }
+    }
+    pub fn set(&mut self, key: &[u8], value: json::Value) {
+        self.members.push(json::Member { key: key.text(), value: value });
+    }
+    pub fn str(&mut self, key: &[u8], value: &[u8]) {
+        self.set(key, jstr(value));
+    }
+    pub fn value(self) -> json::Value {
+        .Object(self.members)
+    }
+}
+
+// ---- Framing -------------------------------------------------------------------------------
+
+// One server-sent event: the `event:` name ("" when absent) and its `data:` lines joined by LF.
+pub struct SseFrame {
+    pub event: string,
+    pub data: string
+}
+
+// Incremental SSE splitter. Bytes may arrive in any chunking; frames are dispatched at each blank
+// line (LF or CRLF line endings), `:` comments and unknown fields are ignored, and one space after
+// the field colon is stripped. Output is identical however the input is chunked.
+pub struct SseFeed {
+    line: u8[],
+    event: u8[],
+    data: u8[],
+    has_data: bool
+}
+
+impl SseFeed {
+    pub fn new() -> SseFeed {
+        SseFeed { line: u8[], event: u8[], data: u8[], has_data: false }
+    }
+    pub fn push(&mut self, chunk: &[u8], out: &mut SseFrame[]) {
+        for b in chunk {
+            if b == 10 {
+                line := self.line.replace(u8[]);
+                self.take_line(&line, out);
+            } else {
+                self.line.push(b);
+            }
+        }
+    }
+    // End of input: a frame whose terminating blank line never arrived is dispatched only if its
+    // last line was complete; a partial trailing line is dropped.
+    pub fn finish(&mut self, out: &mut SseFrame[]) {
+        self.line.clear();
+        self.dispatch(out);
+    }
+    fn take_line(&mut self, raw: &[u8], out: &mut SseFrame[]) {
+        mut n := raw.len();
+        if (n > 0) && (raw[n - 1] == 13) {
+            n -= 1;
+        }
+        line := &raw[..n];
+        if n == 0 {
+            self.dispatch(out);
+            return;
+        }
+        if line[0] == ':' {
+            return;
+        }
+        mut colon := n;
+        for i, b in line {
+            if b == ':' {
+                colon = i;
+                break;
+            }
+        }
+        field := &line[..colon];
+        mut start := n;
+        if colon < n {
+            start = colon + 1;
+            if (start < n) && (line[start] == 32) {
+                start += 1;
+            }
+        }
+        value := &line[start..];
+        if field == "event" {
+            self.event.clear();
+            self.event.append(value);
+        } else if field == "data" {
+            if self.has_data {
+                self.data.push(10);
+            }
+            self.data.append(value);
+            self.has_data = true;
+        }
+    }
+    fn dispatch(&mut self, out: &mut SseFrame[]) {
+        if self.has_data {
+            event := self.event.replace(u8[]);
+            data := self.data.replace(u8[]);
+            out.push(SseFrame { event: event.text(), data: data.text() });
+        }
+        self.event.clear();
+        self.has_data = false;
+    }
+}
+
+// Incremental newline-delimited splitter (NDJSON / JSON-RPC stdio): one non-empty line per item,
+// trailing CR stripped.
+pub struct LineFeed {
+    line: u8[]
+}
+
+impl LineFeed {
+    pub fn new() -> LineFeed {
+        LineFeed { line: u8[] }
+    }
+    pub fn push(&mut self, chunk: &[u8], out: &mut string[]) {
+        for b in chunk {
+            if b == 10 {
+                line := self.line.replace(u8[]);
+                mut n := line.len();
+                if (n > 0) && (line[n - 1] == 13) {
+                    n -= 1;
+                }
+                if n > 0 {
+                    out.push(line[..n].text());
+                }
+            } else {
+                self.line.push(b);
+            }
+        }
+    }
+}

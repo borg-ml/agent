@@ -1,0 +1,944 @@
+// Generic Agent Client Protocol (ACP v1) adapter and the Borg MCP tool bridge, as sans-IO state
+// machines over newline-delimited JSON-RPC 2.0 (contract §4.2-§4.4). The transport writes the
+// returned lines to the agent's stdin and feeds its stdout lines to `handle`.
+//
+// History projection: an agent such as Antigravity omits `CANCELED` planner steps from its own
+// session history. The adapter mirrors that: the text of the step a cancel interrupted is not
+// committed to `history`; a steered prompt carries it in a bounded `<already-shown-assistant-reply>`
+// block instead, and if the agent replays that text at the start of the next turn the replay is
+// suppressed rather than shown or recorded twice.
+module prov_acp;
+use json;
+use strings;
+use prov_types;
+
+pub const PROTOCOL_VERSION: u64 = 1;
+pub const MAX_CANCELED_REPLY_BYTES: u64 = 24576;
+pub const METHOD_NOT_FOUND: i64 = -32601;
+pub const INVALID_PARAMS: i64 = -32602;
+pub const TOOL_FAILED: i64 = -32000;
+
+// ---- JSON-RPC 2.0 framing ------------------------------------------------------------------
+
+fn envelope() -> prov_types::JsonObject {
+    mut o := prov_types::JsonObject::new();
+    o.str("jsonrpc", "2.0");
+    o
+}
+
+fn line(o: prov_types::JsonObject) -> string {
+    mut text := json::to_text(&o.value());
+    text.append("\n");
+    text
+}
+
+pub fn request_line(id: u64, method: &[u8], params: json::Value) -> string {
+    mut o := envelope();
+    o.set("id", prov_types::jint(id));
+    o.str("method", method);
+    o.set("params", params);
+    line(o)
+}
+
+pub fn notification_line(method: &[u8], params: json::Value) -> string {
+    mut o := envelope();
+    o.str("method", method);
+    o.set("params", params);
+    line(o)
+}
+
+pub fn result_line(id: &json::Value, result: json::Value) -> string {
+    mut o := envelope();
+    o.set("id", prov_types::json_clone(id));
+    o.set("result", result);
+    line(o)
+}
+
+pub fn error_line(id: &json::Value, code: i64, message: &[u8]) -> string {
+    mut e := prov_types::JsonObject::new();
+    e.set("code", .Int(code));
+    e.str("message", message);
+    mut o := envelope();
+    o.set("id", prov_types::json_clone(id));
+    o.set("error", e.value());
+    line(o)
+}
+
+pub struct AcpError {
+    pub message: string
+}
+
+fn acp_error(message: &[u8]) -> AcpError {
+    AcpError { message: message.text() }
+}
+
+pub struct RpcRequest {
+    pub id: json::Value,
+    pub method: string,
+    pub params: json::Value
+}
+
+pub struct RpcNotification {
+    pub method: string,
+    pub params: json::Value
+}
+
+pub struct RpcResponse {
+    pub id: json::Value,
+    pub result: json::Value
+}
+
+pub struct RpcFailure {
+    pub id: json::Value,
+    pub code: i64,
+    pub message: string
+}
+
+pub enum Incoming {
+    Request(RpcRequest),
+    Notification(RpcNotification),
+    Response(RpcResponse),
+    Failure(RpcFailure)
+}
+
+fn member(doc: &json::Value, key: &[u8]) -> json::Value {
+    if let Some(v) = doc.get(key) {
+        return prov_types::json_clone(v);
+    }
+    .Null
+}
+
+pub fn decode(text: &[u8]) -> string!Incoming {
+    let Some(doc) = prov_types::parse_json(text) else {
+        return "invalid JSON-RPC line".text();
+    };
+    if prov_types::text_of(&doc, "jsonrpc") != "2.0" {
+        return "not a JSON-RPC 2.0 message".text();
+    }
+    if let Some(m) = doc.get("method") {
+        let Some(method) = m.as_str() else {
+            return "JSON-RPC method is not a string".text();
+        };
+        if let Some(id) = doc.get("id") {
+            return Incoming::Request(
+                RpcRequest {
+                    id: prov_types::json_clone(id),
+                    method: method.text(),
+                    params: member(&doc, "params"),
+                }
+            );
+        }
+        return Incoming::Notification(
+            RpcNotification { method: method.text(), params: member(&doc, "params") }
+        );
+    }
+    if let Some(err) = doc.get("error") {
+        return Incoming::Failure(
+            RpcFailure {
+                id: member(&doc, "id"),
+                code: err.get("code").and_then(|c| c.as_i64()) ?? 0,
+                message: prov_types::text_of(err, "message"),
+            }
+        );
+    }
+    if let Some(result) = doc.get("result") {
+        return Incoming::Response(
+            RpcResponse { id: member(&doc, "id"), result: prov_types::json_clone(result) }
+        );
+    }
+    "JSON-RPC message is neither request, notification nor response".text()
+}
+
+fn id_is(id: &json::Value, n: u64) -> bool {
+    (n != 0) && (id.as_i64() == Some(n.i64()))
+}
+
+// ---- ACP client ----------------------------------------------------------------------------
+
+// Per-vendor specifics, kept as data rather than code paths.
+pub struct Vendor {
+    // `_meta.<meta_key>.systemPrompt.append` capability and session/new extension.
+    pub meta_key: string,
+    // The agent omits CANCELED steps from its history: a steer carries the already-shown reply.
+    pub steer_continuity: bool
+}
+
+pub fn antigravity() -> Vendor {
+    Vendor { meta_key: "antigravity".text(), steer_continuity: true }
+}
+
+pub struct McpServerSpec {
+    pub name: string,
+    pub command: string,
+    pub args: string[],
+    pub env: prov_types::Header[]
+}
+
+pub struct HistoryEntry {
+    pub role: prov_types::Role,
+    pub text: string
+}
+
+pub struct ToolRow {
+    pub id: string,
+    pub title: string,
+    pub kind: string,
+    pub status: string
+}
+
+pub struct PlanEntry {
+    pub content: string,
+    pub status: string,
+    pub priority: string
+}
+
+pub struct PermissionRequest {
+    pub request_id: json::Value,
+    pub tool_call_id: string,
+    pub title: string,
+    pub raw_input: string,
+    pub allow_option: string,
+    pub reject_option: string
+}
+
+pub enum AcpEvent {
+    Provider(prov_types::ProviderEvent),
+    ToolRow(ToolRow),
+    Plan(PlanEntry[]),
+    // Needs a human decision; answer with `answer_permission`.
+    Permission(PermissionRequest),
+    // A line the transport must write back to the agent now.
+    Reply(string),
+    // A setup request (initialize, session/new, set_model, set_mode) completed.
+    SetupDone(string)
+}
+
+struct Pending {
+    id: u64,
+    method: string
+}
+
+pub struct AcpClient {
+    vendor: Vendor,
+    next_id: u64,
+    pending: Pending[],
+    pub session_id: string,
+    pub image_support: bool,
+    pub append_support: bool,
+    pub current_mode: string,
+    pub models: string[],
+    // System prompt for agents without append support: prepended to the first prompt.
+    system_prefix: string,
+    prompt_id: u64,
+    // Committed assistant text of the running turn and the uncommitted step's visible text.
+    turn_text: string,
+    step_text: string,
+    step_break: bool,
+    canceled_reply: string,
+    // Already-shown text the agent may replay at the start of the next turn, and the replayed
+    // prefix held back while it still matches.
+    replay_guard: string,
+    replay_held: string,
+    pub history: HistoryEntry[]
+}
+
+fn text_part(text: &[u8]) -> json::Value {
+    mut o := prov_types::JsonObject::new();
+    o.str("type", "text");
+    o.str("text", text);
+    o.value()
+}
+
+fn session_params(session_id: &[u8]) -> prov_types::JsonObject {
+    mut o := prov_types::JsonObject::new();
+    o.str("sessionId", session_id);
+    o
+}
+
+fn has_prefix(text: &[u8], prefix: &[u8]) -> bool {
+    (prefix.len() <= text.len()) && (&text[..prefix.len()] == prefix)
+}
+
+// UTF-8-safe prefix of at most `max` bytes.
+fn truncate_utf8(text: &[u8], max: u64) -> &[u8] {
+    if text.len() <= max {
+        return text;
+    }
+    mut end := max;
+    while (end > 0) && ((text[end] & 192) == 128) {
+        end -= 1;
+    }
+    & text[..end]
+}
+
+pub fn steer_with_canceled_reply(steer: &[u8], canceled: &[u8]) -> string {
+    shown := canceled.trim();
+    if shown.len() == 0 {
+        return steer.text();
+    }
+    excerpt := truncate_utf8(shown, MAX_CANCELED_REPLY_BYTES);
+    mut out := "Before the user's message below interrupted your previous turn, the assistant reply below was already shown to the user:\n<already-shown-assistant-reply>\n".text();
+    out.append(excerpt);
+    if excerpt.len() < shown.len() {
+        out.append("\n[... truncated ...]");
+    }
+    out.append("\n</already-shown-assistant-reply>\n\n");
+    out.append(steer);
+    out
+}
+
+impl AcpClient {
+    pub fn new(vendor: Vendor) -> AcpClient {
+        AcpClient {
+            vendor: vendor,
+            next_id: 1,
+            pending: Pending[],
+            session_id: "".text(),
+            image_support: false,
+            append_support: false,
+            current_mode: "".text(),
+            models: string[],
+            system_prefix: "".text(),
+            prompt_id: 0,
+            turn_text: "".text(),
+            step_text: "".text(),
+            step_break: false,
+            canceled_reply: "".text(),
+            replay_guard: "".text(),
+            replay_held: "".text(),
+            history: HistoryEntry[],
+        }
+    }
+
+    fn request(&mut self, method: &[u8], params: json::Value) -> string {
+        id := self.next_id;
+        self.next_id += 1;
+        self.pending.push(Pending { id: id, method: method.text() });
+        request_line(id, method, params)
+    }
+
+    pub fn prompting(&self) -> bool {
+        self.prompt_id != 0
+    }
+
+    pub fn initialize(&mut self, client_version: &[u8]) -> string {
+        mut info := prov_types::JsonObject::new();
+        info.str("name", "borg");
+        info.str("version", client_version);
+        mut p := prov_types::JsonObject::new();
+        p.set("protocolVersion", prov_types::jint(PROTOCOL_VERSION));
+        p.set("clientCapabilities", prov_types::JsonObject::new().value());
+        p.set("clientInfo", info.value());
+        self.request("initialize", p.value())
+    }
+
+    pub fn new_session(&mut self, cwd: &[u8], servers: &McpServerSpec[], system: &[u8]) -> string {
+        mut list := json::Value[];
+        for s in servers {
+            mut args := json::Value[];
+            for a in &s.args {
+                args.push(prov_types::jstr(a));
+            }
+            mut env := json::Value[];
+            for e in &s.env {
+                mut kv := prov_types::JsonObject::new();
+                kv.str("name", &e.name);
+                kv.str("value", &e.value);
+                env.push(kv.value());
+            }
+            mut o := prov_types::JsonObject::new();
+            o.str("name", &s.name);
+            o.str("command", &s.command);
+            o.set("args", .Array(args));
+            o.set("env", .Array(env));
+            list.push(o.value());
+        }
+        mut p := prov_types::JsonObject::new();
+        p.str("cwd", cwd);
+        p.set("mcpServers", .Array(list));
+        if system.len() > 0 {
+            if self.append_support {
+                mut sp := prov_types::JsonObject::new();
+                sp.str("append", system);
+                mut vendor := prov_types::JsonObject::new();
+                vendor.set("systemPrompt", sp.value());
+                mut meta := prov_types::JsonObject::new();
+                meta.set(&self.vendor.meta_key, vendor.value());
+                p.set("_meta", meta.value());
+            } else {
+                self.system_prefix = system.text();
+            }
+        }
+        self.request("session/new", p.value())
+    }
+
+    // `model` must be one of the session's available models.
+    pub fn set_model(&mut self, model: &[u8]) -> AcpError!string {
+        mut known := false;
+        for m in &self.models {
+            known = known || (m == model);
+        }
+        if !known {
+            return acp_error(&f"model {model.text()} is not available on this agent");
+        }
+        mut p := session_params(&self.session_id);
+        p.str("modelId", model);
+        self.request("session/set_model", p.value())
+    }
+
+    pub fn set_mode(&mut self, mode: &[u8]) -> string {
+        mut p := session_params(&self.session_id);
+        p.str("modeId", mode);
+        self.request("session/set_mode", p.value())
+    }
+
+    fn prompt_line(&mut self, text: &[u8], images: &prov_types::ContentPart[]) -> string {
+        mut prompt := json::Value[];
+        mut body := self.system_prefix.replace("".text());
+        if body.len() > 0 {
+            body.append("\n\n");
+        }
+        body.append(text);
+        prompt.push(text_part(&body));
+        if self.image_support {
+            for part in images {
+                match part {
+                    Image(img) => {
+                        mut o := prov_types::JsonObject::new();
+                        o.str("type", "image");
+                        o.str("data", &img.data);
+                        o.str("mimeType", &img.media_type);
+                        prompt.push(o.value());
+                    },
+                    _ => {}
+                }
+            }
+        }
+        mut p := session_params(&self.session_id);
+        p.set("prompt", .Array(prompt));
+        id := self.next_id;
+        self.next_id += 1;
+        self.prompt_id = id;
+        self.turn_text = "".text();
+        self.step_text = "".text();
+        self.step_break = false;
+        request_line(id, "session/prompt", p.value())
+    }
+
+    // A new user turn: its text parts are joined, images attached when the agent accepts them.
+    pub fn prompt(&mut self, parts: &prov_types::ContentPart[]) -> AcpError!string {
+        if self.prompting() {
+            return acp_error("ACP forbids overlapping prompts");
+        }
+        mut text := "".text();
+        for part in parts {
+            match part {
+                Text(t) => {
+                    text.append(t);
+                },
+                _ => {}
+            }
+        }
+        self.history.push(HistoryEntry { role: .User, text: text.text() });
+        self.replay_guard = "".text();
+        self.prompt_line(&text, parts)
+    }
+
+    pub fn cancel(&self) -> string {
+        notification_line("session/cancel", session_params(&self.session_id).value())
+    }
+
+    // The user's interrupting message, sent once the cancelled prompt has answered. When the
+    // interrupted step is omitted by the agent its visible text travels with the steer, and a
+    // replay of it at the start of the new turn is suppressed.
+    pub fn steer(&mut self, text: &[u8]) -> AcpError!string {
+        if self.prompting() {
+            return acp_error("steer before the cancelled prompt answered");
+        }
+        canceled := self.canceled_reply.replace("".text());
+        self.history.push(HistoryEntry { role: .User, text: text.text() });
+        self.replay_guard = canceled.trim().text();
+        mut body := text.text();
+        if self.vendor.steer_continuity {
+            body = steer_with_canceled_reply(text, &canceled);
+        }
+        self.prompt_line(&body, &prov_types::ContentPart[])
+    }
+
+    pub fn answer_permission(&self, request: &PermissionRequest, approved: bool) -> string {
+        mut option := request.reject_option.text();
+        if approved {
+            option = request.allow_option.text();
+        }
+        result_line(&request.request_id, permission_outcome(&option))
+    }
+
+    fn commit_step(&mut self) {
+        step := self.step_text.replace("".text());
+        self.turn_text.append(&step);
+        self.step_break = false;
+    }
+
+    // Passes visible text through the replay guard; returns what may be shown.
+    fn unreplayed(&mut self, text: &[u8]) -> string {
+        if self.replay_guard.len() == 0 {
+            return text.text();
+        }
+        mut candidate := self.replay_held.replace("".text());
+        candidate.append(text);
+        if has_prefix(&self.replay_guard, &candidate) {
+            if candidate.len() == self.replay_guard.len() {
+                self.replay_guard = "".text();
+            } else {
+                self.replay_held = candidate;
+            }
+            return "".text();
+        }
+        guard := self.replay_guard.replace("".text());
+        if has_prefix(&candidate, &guard) {
+            return candidate[guard.len()..].trim_start().text();
+        }
+        candidate
+    }
+
+    fn release_replay(&mut self) -> string {
+        self.replay_guard = "".text();
+        self.replay_held.replace("".text())
+    }
+
+    fn visible(&mut self, text: string, out: &mut AcpEvent[]) {
+        if text.len() == 0 {
+            return;
+        }
+        if self.step_break {
+            if !self.step_text.ends_with("\n") {
+                self.step_text.append("\n\n");
+            }
+            self.step_break = false;
+        }
+        self.step_text.append(&text);
+        out.push(.Provider(.TextDelta(text)));
+    }
+
+    pub fn handle(&mut self, text: &[u8], out: &mut AcpEvent[]) {
+        match decode(text) {
+            message: Incoming => {
+                match message {
+                    Response(r) => {
+                        self.response(&r.id, Some(&r.result), out);
+                    },
+                    Failure(f) => {
+                        if !self.response(&f.id, None, out) {
+                            return;
+                        }
+                        out.push(
+                            .Provider(prov_types::failure(.Fatal, &f"rpc_{f.code}", &f.message))
+                        );
+                    },
+                    Request(r) => {
+                        self.agent_request(&r, out);
+                    },
+                    Notification(n) => {
+                        if (n.method == "session/update")
+                            && (prov_types::text_of(&n.params, "sessionId") == self.session_id) {
+                            if let Some(update) = n.params.get("update") {
+                                self.update(update, out);
+                            }
+                        }
+                    }
+                }
+            },
+            error: string => {
+                out.push(.Provider(prov_types::protocol_error(&error)));
+            }
+        }
+    }
+
+    // Applies a response; false when it answered a failed request with no further handling.
+    fn response(
+        &mut self,
+        id: &json::Value,
+        result: (&json::Value)?,
+        out: &mut AcpEvent[]
+    ) -> bool {
+        if id_is(id, self.prompt_id) {
+            self.prompt_id = 0;
+            held := self.release_replay();
+            self.visible(held, out);
+            let Some(r) = result else {
+                self.commit_step();
+                self.commit_turn();
+                return true;
+            };
+            stop := prov_types::text_of(r, "stopReason");
+            if stop == "end_turn" {
+                self.commit_step();
+                self.commit_turn();
+                out.push(.Provider(.TurnDone(.EndTurn)));
+            } else {
+                // The interrupted step is CANCELED: kept out of history, carried by the steer.
+                self.canceled_reply = self.step_text.replace("".text());
+                self.commit_turn();
+                if stop == "cancelled" {
+                    out.push(.Provider(.TurnDone(.Cancelled)));
+                } else {
+                    out.push(
+                        .Provider(
+                            prov_types::failure(
+                                .Fatal,
+                                &f"stop_{stop}",
+                                "ACP prompt ended unexpectedly"
+                            )
+                        )
+                    );
+                }
+            }
+            return false;
+        }
+        mut method := "".text();
+        mut keep := Pending[];
+        for p in self.pending.replace(Pending[]) {
+            if id_is(id, p.id) {
+                method = p.method;
+            } else {
+                keep.push(p);
+            }
+        }
+        self.pending = keep;
+        let Some(r) = result else {
+            return true;
+        };
+        if method == "initialize" {
+            if prov_types::uint_of(r, "protocolVersion") != Some(PROTOCOL_VERSION) {
+                out.push(
+                    .Provider(
+                        prov_types::failure(.Fatal, "acp_version", "agent does not speak ACP v1")
+                    )
+                );
+                return false;
+            }
+            if let Some(caps) = r.get("agentCapabilities") {
+                if let Some(pc) = caps.get("promptCapabilities") {
+                    self.image_support = pc.get("image").and_then(|v| v.as_bool()) ?? false;
+                }
+                if let Some(meta) = caps.get("_meta") {
+                    if let Some(vendor) = meta.get(&self.vendor.meta_key) {
+                        if let Some(sp) = vendor.get("systemPrompt") {
+                            self.append_support = sp.get("append").and_then(|v| v.as_bool())
+                                ?? false;
+                        }
+                    }
+                }
+            }
+        } else if method == "session/new" {
+            self.session_id = prov_types::text_of(r, "sessionId");
+            if let Some(modes) = r.get("modes") {
+                self.current_mode = prov_types::text_of(modes, "currentModeId");
+            }
+            if let Some(models) = r.get("models") {
+                if let Some(list) = models.get("availableModels") {
+                    for i in list.len() {
+                        if let Some(m) = list.at(i) {
+                            self.models.push(prov_types::text_of(m, "modelId"));
+                        }
+                    }
+                }
+            }
+        }
+        if method.len() > 0 {
+            out.push(.SetupDone(method));
+        }
+        false
+    }
+
+    fn commit_turn(&mut self) {
+        reply := self.turn_text.replace("".text());
+        if reply.len() > 0 {
+            self.history.push(HistoryEntry { role: .Assistant, text: reply });
+        }
+    }
+
+    fn update(&mut self, update: &json::Value, out: &mut AcpEvent[]) {
+        kind := prov_types::text_of(update, "sessionUpdate");
+        mut delta := "".text();
+        if let Some(content) = update.get("content") {
+            delta = prov_types::text_of(content, "text");
+        }
+        match kind.bytes() {
+            "agent_message_chunk" => {
+                shown := self.unreplayed(&delta);
+                self.visible(shown, out);
+            },
+            "agent_thought_chunk" => {
+                if self.step_text.len() > 0 {
+                    self.step_break = true;
+                }
+                if delta.len() > 0 {
+                    out.push(.Provider(.ThinkingDelta(delta)));
+                }
+            },
+            "tool_call" | "tool_call_update" => {
+                held := self.release_replay();
+                self.visible(held, out);
+                self.commit_step();
+                out.push(
+                    .ToolRow(
+                        ToolRow {
+                            id: prov_types::text_of(update, "toolCallId"),
+                            title: prov_types::text_of(update, "title"),
+                            kind: prov_types::text_of(update, "kind"),
+                            status: prov_types::text_of(update, "status"),
+                        }
+                    )
+                );
+            },
+            "plan" => {
+                mut entries := PlanEntry[];
+                if let Some(list) = update.get("entries") {
+                    for i in list.len() {
+                        if let Some(e) = list.at(i) {
+                            entries.push(
+                                PlanEntry {
+                                    content: prov_types::text_of(e, "content"),
+                                    status: prov_types::text_of(e, "status"),
+                                    priority: prov_types::text_of(e, "priority"),
+                                }
+                            );
+                        }
+                    }
+                }
+                out.push(.Plan(entries));
+            },
+            "current_mode_update" => {
+                self.current_mode = prov_types::text_of(update, "currentModeId");
+            },
+            _ => {}
+        }
+    }
+
+    fn agent_request(&mut self, r: &RpcRequest, out: &mut AcpEvent[]) {
+        if r.method != "session/request_permission" {
+            out.push(.Reply(error_line(&r.id, METHOD_NOT_FOUND, "Unsupported client method")));
+            return;
+        }
+        allow := permission_option(&r.params, "allow_once");
+        reject := permission_option(&r.params, "reject_once");
+        if !self.prompting() || (allow.len() == 0) {
+            // Setup-time requests are declined; without an allow option there is nothing to ask.
+            out.push(.Reply(result_line(&r.id, permission_outcome(&reject))));
+            return;
+        }
+        mut title := "Agent tool request".text();
+        mut raw_input := "".text();
+        mut tool_call_id := "".text();
+        if let Some(call) = r.params.get("toolCall") {
+            t := prov_types::text_of(call, "title");
+            if t.len() > 0 {
+                title = t;
+            }
+            tool_call_id = prov_types::text_of(call, "toolCallId");
+            if let Some(input) = call.get("rawInput") {
+                raw_input = json::to_text(input);
+            }
+        }
+        out.push(
+            .Permission(
+                PermissionRequest {
+                    request_id: prov_types::json_clone(&r.id),
+                    tool_call_id: tool_call_id,
+                    title: title,
+                    raw_input: raw_input,
+                    allow_option: allow,
+                    reject_option: reject,
+                }
+            )
+        );
+    }
+}
+
+// `optionId` of the first option of `kind`, or "".
+fn permission_option(params: &json::Value, kind: &[u8]) -> string {
+    if let Some(options) = params.get("options") {
+        for i in options.len() {
+            if let Some(o) = options.at(i) {
+                if prov_types::text_of(o, "kind") == kind {
+                    return prov_types::text_of(o, "optionId");
+                }
+            }
+        }
+    }
+    "".text()
+}
+
+// `{"outcome":{"outcome":"selected","optionId"}}`, or `cancelled` without an option.
+fn permission_outcome(option: &[u8]) -> json::Value {
+    mut inner := prov_types::JsonObject::new();
+    if option.len() > 0 {
+        inner.str("outcome", "selected");
+        inner.str("optionId", option);
+    } else {
+        inner.str("outcome", "cancelled");
+    }
+    mut o := prov_types::JsonObject::new();
+    o.set("outcome", inner.value());
+    o.value()
+}
+
+// ---- MCP tool bridge (`borg __agent-mcp`, contract §4.3) -----------------------------------
+
+pub fn mcp_legacy_version() -> &'static str {
+    "2024-11-05"
+}
+
+pub struct McpTool {
+    pub name: string,
+    pub description: string,
+    pub input_schema: json::Value
+}
+
+// A tool call for the host bridge; `arguments` has the model-facing `action` label stripped.
+pub struct HostCall {
+    pub request_id: json::Value,
+    pub name: string,
+    pub arguments: json::Value
+}
+
+pub enum McpAction {
+    Reply(string),
+    Call(HostCall),
+    Cancel(json::Value),
+    Ignore
+}
+
+pub struct McpServer {
+    pub tools: McpTool[],
+    pub name: string,
+    pub version: string,
+    // A stateful `initialize` selects the legacy protocol, where tool failures are RPC errors.
+    legacy: bool
+}
+
+impl McpServer {
+    pub fn new(name: &[u8], version: &[u8], tools: McpTool[]) -> McpServer {
+        McpServer { tools: tools, name: name.text(), version: version.text(), legacy: false }
+    }
+
+    pub fn handle(&mut self, text: &[u8]) -> McpAction {
+        match decode(text) {
+            message: Incoming => {
+                match message {
+                    Request(r) => {
+                        return self.request(&r);
+                    },
+                    Notification(n) => {
+                        if n.method == "notifications/cancelled" {
+                            return .Cancel(member(&n.params, "requestId"));
+                        }
+                        return .Ignore;
+                    },
+                    _ => {
+                        return .Ignore;
+                    }
+                }
+            },
+            error: string => {
+                return .Reply(error_line(&json::Value::Null, -32700, &error));
+            }
+        }
+    }
+
+    fn request(&mut self, r: &RpcRequest) -> McpAction {
+        match r.method.bytes() {
+            "initialize" => {
+                self.legacy = true;
+                mut info := prov_types::JsonObject::new();
+                info.str("name", &self.name);
+                info.str("version", &self.version);
+                mut caps := prov_types::JsonObject::new();
+                caps.set("tools", prov_types::JsonObject::new().value());
+                mut o := prov_types::JsonObject::new();
+                o.str("protocolVersion", mcp_legacy_version());
+                o.set("capabilities", caps.value());
+                o.set("serverInfo", info.value());
+                return .Reply(result_line(&r.id, o.value()));
+            },
+            "ping" => {
+                return .Reply(result_line(&r.id, prov_types::JsonObject::new().value()));
+            },
+            "tools/list" => {
+                mut list := json::Value[];
+                for t in &self.tools {
+                    mut o := prov_types::JsonObject::new();
+                    o.str("name", &t.name);
+                    o.str("description", &t.description);
+                    o.set("inputSchema", prov_types::json_clone(&t.input_schema));
+                    list.push(o.value());
+                }
+                mut o := prov_types::JsonObject::new();
+                o.set("tools", .Array(list));
+                return .Reply(result_line(&r.id, o.value()));
+            },
+            "tools/call" => {
+                name := prov_types::text_of(&r.params, "name");
+                mut known := false;
+                for t in &self.tools {
+                    known = known || (t.name == name);
+                }
+                if !known {
+                    return .Reply(error_line(&r.id, INVALID_PARAMS, &f"unknown tool {name}"));
+                }
+                mut args := prov_types::JsonObject::new();
+                if let Some(a) = r.params.get("arguments") {
+                    if let Some(members) = a.as_object() {
+                        for m in members {
+                            if m.key != "action" {
+                                args.set(&m.key, prov_types::json_clone(&m.value));
+                            }
+                        }
+                    }
+                }
+                return .Call(
+                    HostCall {
+                        request_id: prov_types::json_clone(&r.id),
+                        name: name,
+                        arguments: args.value(),
+                    }
+                );
+            },
+            "resources/list" => {
+                mut o := prov_types::JsonObject::new();
+                o.set("resources", .Array(json::Value[]));
+                return .Reply(result_line(&r.id, o.value()));
+            },
+            "resources/templates/list" => {
+                mut o := prov_types::JsonObject::new();
+                o.set("resourceTemplates", .Array(json::Value[]));
+                return .Reply(result_line(&r.id, o.value()));
+            },
+            _ => {
+                return .Reply(
+                    error_line(&r.id, METHOD_NOT_FOUND, &f"method not found: {r.method}")
+                );
+            }
+        }
+    }
+
+    // The reply to a `tools/call` once the host answered with `text` (a JSON document).
+    pub fn tool_result(&self, call: &HostCall, text: &[u8], is_error: bool) -> string {
+        if is_error && self.legacy {
+            return error_line(&call.request_id, TOOL_FAILED, text);
+        }
+        mut content := prov_types::JsonObject::new();
+        content.str("type", "text");
+        content.str("text", text);
+        mut o := prov_types::JsonObject::new();
+        o.set("content", .Array(json::Value[content.value()]));
+        o.set("isError", .Bool(is_error));
+        if let Some(doc) = prov_types::parse_json(text) {
+            if prov_types::is_object(&doc) {
+                o.set("structuredContent", doc);
+            }
+        }
+        result_line(&call.request_id, o.value())
+    }
+}
