@@ -1,1 +1,4 @@
 cpp/build/
+# mobile/.gitignore drops Expo prebuild ios/ and android/; this module's are sources.
+!/ios/
+!/android/

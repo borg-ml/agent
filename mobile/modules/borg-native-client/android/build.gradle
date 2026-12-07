@@ -1,0 +1,46 @@
+// Android library of the Borg native client React Native module.
+// BORG_ANDROID_DEPS (gradle property or env) points at <ABI>/{include,lib} builds of OpenSSL >= 3.5,
+// SQLite 3 and zstd; see android/CMakeLists.txt.
+plugins {
+    id "com.android.library"
+    id "org.jetbrains.kotlin.android"
+    id "com.facebook.react"
+}
+
+def borgDeps = findProperty("BORG_ANDROID_DEPS") ?: System.getenv("BORG_ANDROID_DEPS") ?: ""
+
+android {
+    namespace "com.borg.nativeclient"
+    compileSdk 35
+    ndkVersion "27.1.12297006"
+
+    defaultConfig {
+        minSdk 26
+        externalNativeBuild {
+            cmake {
+                arguments "-DANDROID_STL=c++_shared", "-DBORG_ANDROID_DEPS=${borgDeps}"
+                cppFlags "-std=c++17"
+            }
+        }
+        ndk { abiFilters "arm64-v8a", "x86_64" }
+    }
+    buildFeatures { prefab true }
+    externalNativeBuild {
+        cmake {
+            path "CMakeLists.txt"
+            version "3.22.1"
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+}
+
+dependencies {
+    implementation "com.facebook.react:react-android"
+    implementation "androidx.core:core-ktx:1.13.1"
+    implementation "androidx.security:security-crypto:1.1.0-alpha06"
+    implementation "com.google.firebase:firebase-messaging:24.0.1"
+}
