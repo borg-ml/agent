@@ -1,0 +1,4711 @@
+module rt_daemon;
+
+// borgd: the Borg 2.0 daemon runtime. One poll(2) loop owns every transport (the local AF_UNIX
+// socket shared by Hybrid PQC `libborg_client` peers and JSON-RPC line peers, an optional direct
+// TLS 1.3 listener and an optional outbound thin-relay link), the durable store, the session turn
+// engines (HTTP providers and ACP agents), tool execution with human approval, CAS undo/redo,
+// blobs, pairing and push-wake.
+//
+// Every tunnel is built lazily from the first handshake unit: a normal ClientHello names its
+// device, whose own PSK and public identity (from the device registry) key the server side; a
+// pairing ClientHello must verify under the PSK of a live pairing window. Client-visible render
+// events carry a per-session view sequence that is contiguous within one daemon epoch
+// (`epoch << 32 | n`); snapshots bridge any gap.
+
+use fs;
+use env;
+use json;
+use process;
+use strings;
+use ffi_sys;
+use ffi_store;
+use ffi_crypto;
+use ffi_media;
+use ffi_push;
+use ffi_tls;
+use borg_proto;
+use borg_types;
+use borg_state_machines;
+use net_http;
+use net_mux;
+use net_tunnel;
+use net_push;
+use rt_durable;
+use rt_undo;
+use rt_context;
+use rt_subagents;
+use borg_config;
+use prov_types;
+use prov_auth;
+use prov_anthropic;
+use prov_openai;
+use prov_acp;
+use prov_router;
+use tool_registry;
+use tool_builtins;
+use tool_codemode;
+use tool_dictation;
+use borg_types::BorgError;
+use borg_types::SessionId;
+use borg_types::Uuid;
+use borg_types::TurnId;
+use borg_types::BlockId;
+use borg_types::Seq;
+use borg_types::Block;
+use rt_durable::DurableStore;
+
+extern "C" lib "c" as "getuid" fn c_getuid() -> u32;
+extern "C" lib "c" as "gethostname" fn c_gethostname(buf: &mut [u8]) -> i32;
+
+pub const VERSION: string = "2.0.0-dev";
+pub const HEARTBEAT_MS: u64 = 15000;
+pub const INITIAL_CREDIT: u64 = 4194304;
+pub const MAX_TOOL_STEPS: u64 = 16;
+pub const APPROVAL_TTL_MS: u64 = 120000;
+pub const PAIR_TTL_DEFAULT_SECS: u64 = 600;
+pub const PAIR_TTL_MAX_SECS: u64 = 3600;
+pub const RELAY_BACKOFF_MIN_MS: u64 = 500;
+pub const RELAY_BACKOFF_MAX_MS: u64 = 30000;
+const MODE_SECRET: u32 = 384;
+const MODE_PUBLIC: u32 = 420;
+const MODE_DIR: u32 = 448;
+
+// ---- Errors and small helpers -----------------------------------------------------------------
+
+pub struct DaemonError {
+    pub message: string
+}
+
+pub fn derr(message: &[u8]) -> DaemonError {
+    DaemonError { message: message.text() }
+}
+
+fn berr(what: &str, e: &BorgError) -> DaemonError {
+    DaemonError { message: f"{what}: {e.show()}" }
+}
+
+pub fn own(s: &[u8]) -> u8[] {
+    s.copy()
+}
+
+pub fn cz(s: &[u8]) -> u8[] {
+    mut out := s.copy();
+    out.push(0);
+    out
+}
+
+pub fn wall_ms() -> u64 {
+    net_tunnel::wall_ms()
+}
+
+pub fn mono_ms() -> u64 {
+    net_tunnel::now_ms()
+}
+
+pub fn random_bytes(n: u64) -> u8[] {
+    net_tunnel::random_bytes(n)
+}
+
+pub fn sha256(data: &[u8]) -> u8[] {
+    mut out := u8[0; 32];
+    unsafe {
+        ffi_media::borg_sha256(data, out.cptr_mut());
+    }
+    out
+}
+
+// Overwrites secret bytes in place before they are dropped.
+pub fn wipe(buf: &mut u8[]) {
+    for i in buf.len() {
+        buf[i] = 0;
+    }
+}
+
+pub fn uid() -> u64 {
+    mut u: u32 = 0;
+    unsafe {
+        u = c_getuid();
+    }
+    u.u64()
+}
+
+pub fn self_pid() -> u64 {
+    mut me: ffi_sys::BorgProcId;
+    unsafe {
+        ffi_sys::borg_proc_self_id(&mut me);
+    }
+    me.pid.u64()
+}
+
+fn host_label() -> u8[] {
+    mut buf := u8[0; 64];
+    unsafe {
+        c_gethostname(&mut buf);
+    }
+    mut n: u64 = 0;
+    while (n < 63) && (buf[n] != 0) {
+        n += 1;
+    }
+    if n == 0 {
+        return own(b"borgd");
+    }
+    own(buf[..n])
+}
+
+pub fn push_dec(out: &mut u8[], n: u64) {
+    net_tunnel::push_dec(out, n);
+}
+
+pub fn dec(n: u64) -> string {
+    mut out := u8[];
+    push_dec(&mut out, n);
+    out.text()
+}
+
+pub fn uuid_text(raw: &[u8]) -> string {
+    match Uuid::from_slice(raw) {
+        Some(u) => {
+            return u.format();
+        },
+        None => {
+            return net_tunnel::hex(raw).text();
+        }
+    }
+}
+
+pub fn parse_uuid_text(text: &[u8]) -> u8[]? {
+    t := text.text();
+    match Uuid::parse(&t) {
+        u: Uuid => {
+            return Some(u.as_slice().copy());
+        },
+        e: borg_types::ParseError => {
+            return None;
+        }
+    }
+}
+
+pub fn new_uuid() -> u8[] {
+    net_tunnel::uuid_v7()
+}
+
+fn sid_of(raw: &[u8]) -> SessionId? {
+    u := Uuid::from_slice(raw) ?? return None;
+    Some(SessionId { uuid: u })
+}
+
+fn trunc_text(s: &[u8], max: u64) -> u8[] {
+    if s.len() <= max {
+        return own(s);
+    }
+    mut end := max;
+    while (end > 0) && ((s[end] & 192) == 128) {
+        end -= 1;
+    }
+    own(s[..end])
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if needle.len() > hay.len() {
+        return false;
+    }
+    for i in hay.len() - needle.len() + 1 {
+        if hay[i..i + needle.len()] == needle {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_file(path: &[u8]) -> u8[]? {
+    match fs::read(path) {
+        d: u8[] => {
+            return Some(d);
+        },
+        e: fs::Error => {
+            return None;
+        }
+    }
+}
+
+fn write_mode(path: &[u8], data: &[u8], mode: u32) -> bool {
+    p := cz(path);
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_sys::borg_fs_write_atomic(p.cstr(), data, mode);
+    }
+    rc == 0
+}
+
+fn mkdir_p(path: &[u8]) -> bool {
+    p := cz(path);
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_sys::borg_fs_mkdir_p(p.cstr(), MODE_DIR);
+    }
+    rc == 0
+}
+
+fn dir_of(path: &[u8]) -> u8[] {
+    mut i := path.len();
+    while (i > 0) && (path[i - 1] != 47) {
+        i -= 1;
+    }
+    if i <= 1 {
+        return own(b"/");
+    }
+    own(path[..i - 1])
+}
+
+fn path_join(a: &[u8], b: &[u8]) -> u8[] {
+    mut out := own(a);
+    if (out.len() > 0) && (out[out.len() - 1] != 47) {
+        out.push(47);
+    }
+    out.append(b);
+    out
+}
+
+fn env_or(name: &[u8]) -> u8[] {
+    match env::var(name) {
+        Some(v) => {
+            return v.bytes().copy();
+        },
+        None => {
+            return u8[];
+        }
+    }
+}
+
+// ---- JSON helpers -----------------------------------------------------------------------------
+
+pub fn jm(key: &str, value: json::Value) -> json::Member {
+    json::Member { key: key.to_string(), value: value }
+}
+
+pub fn jobj(members: json::Member[]) -> json::Value {
+    json::Value::Object(members)
+}
+
+pub fn jstr(s: &[u8]) -> json::Value {
+    json::Value::Str(s.to_text_lossy())
+}
+
+pub fn jint(n: u64) -> json::Value {
+    json::Value::Int(n.i64())
+}
+
+pub fn jbool(b: bool) -> json::Value {
+    json::Value::Bool(b)
+}
+
+pub fn jget_str(v: &json::Value, key: &[u8]) -> string {
+    if let Some(f) = v.get(key) {
+        if let Some(s) = f.as_str() {
+            return s.bytes().text();
+        }
+    }
+    "".to_string()
+}
+
+pub fn jget_u64(v: &json::Value, key: &[u8], fallback: u64) -> u64 {
+    if let Some(f) = v.get(key) {
+        if let Some(n) = f.as_i64() {
+            if n >= 0 {
+                return n.u64();
+            }
+        }
+    }
+    fallback
+}
+
+pub fn jget_bool(v: &json::Value, key: &[u8]) -> bool {
+    if let Some(f) = v.get(key) {
+        if let Some(b) = f.as_bool() {
+            return b;
+        }
+    }
+    false
+}
+
+// ---- Configuration ----------------------------------------------------------------------------
+
+pub struct DaemonConfig {
+    pub data_dir: string,
+    pub config_dir: string,
+    pub socket_path: string,
+    // Direct LAN / Tailscale TLS 1.3 listener `host:port` ("" = off).
+    pub listen: string,
+    pub ephemeral_tls: bool,
+    pub tls_cert: string,
+    pub tls_key: string,
+    // Thin relay `wss://host:port` (or `ws://` behind a TLS-terminating proxy); "" = off.
+    pub relay_url: string,
+    // CA bundle trusted for the relay and push endpoints ("" = system store).
+    pub relay_ca: string,
+    // Base URL override for every HTTP provider (local mocks, gateways).
+    pub provider_base: string,
+    // ACP agent command line (Gemini / Antigravity), used by sessions whose provider is `gemini`.
+    pub acp_cmd: string,
+    // `https://relay` whose `/push/wake` dispatches sealed wakes ("" = the relay URL, if any).
+    pub push_url: string,
+    pub no_local_provision: bool,
+    pub provider: string,
+    pub model: string,
+    pub workspace: string,
+    pub python: string,
+    pub worker_script: string,
+    pub permission: tool_registry::PermissionMode,
+    // Credential discovery variables (HOME, *_API_KEY ...) layered over the process environment.
+    pub env: prov_types::Header[]
+}
+
+fn home_dir() -> u8[] {
+    h := env_or(b"HOME");
+    if h.len() == 0 {
+        return own(b"/tmp");
+    }
+    h
+}
+
+// `$XDG_CONFIG_HOME/borg/v2` (fallback `~/.config/borg/v2`).
+pub fn default_config_dir() -> string {
+    mut base := env_or(b"XDG_CONFIG_HOME");
+    if base.len() == 0 {
+        base = path_join(&home_dir(), b".config");
+    }
+    path_join(&base, b"borg/v2").text()
+}
+
+// `$XDG_DATA_HOME/borg/v2/borgd` (fallback `~/.local/share/borg/v2/borgd`).
+pub fn default_data_dir() -> string {
+    mut base := env_or(b"XDG_DATA_HOME");
+    if base.len() == 0 {
+        base = path_join(&home_dir(), b".local/share");
+    }
+    path_join(&base, b"borg/v2/borgd").text()
+}
+
+// `$XDG_RUNTIME_DIR/borg/borgd.sock` (fallback `/tmp/borg-<uid>/borgd.sock`).
+pub fn default_socket_path() -> string {
+    xdg := env_or(b"XDG_RUNTIME_DIR");
+    if xdg.len() > 0 {
+        return path_join(&xdg, b"borg/borgd.sock").text();
+    }
+    f"/tmp/borg-{uid()}/borgd.sock"
+}
+
+fn default_worker_script() -> string {
+    over := env_or(b"BORG_WORKER_SCRIPT");
+    if over.len() > 0 {
+        return over.text();
+    }
+    exe := process::executable();
+    d := dir_of(&exe);
+    for rel in [b"../../python/borg_worker.py", b"../python/borg_worker.py", b"python/borg_worker.py"] {
+        p := path_join(&d, rel);
+        if fs::exists(&p) {
+            return p.text();
+        }
+    }
+    "python/borg_worker.py".to_string()
+}
+
+pub fn default_config() -> DaemonConfig {
+    mut cwd := env_or(b"PWD");
+    if cwd.len() == 0 {
+        cwd = home_dir();
+    }
+    DaemonConfig {
+        data_dir: default_data_dir(),
+        config_dir: default_config_dir(),
+        socket_path: default_socket_path(),
+        listen: "".to_string(),
+        ephemeral_tls: false,
+        tls_cert: "".to_string(),
+        tls_key: "".to_string(),
+        relay_url: "".to_string(),
+        relay_ca: "".to_string(),
+        provider_base: "".to_string(),
+        acp_cmd: "".to_string(),
+        push_url: "".to_string(),
+        no_local_provision: false,
+        provider: "claude".to_string(),
+        model: "claude-sonnet-4-5".to_string(),
+        workspace: cwd.text(),
+        python: "python3".to_string(),
+        worker_script: default_worker_script(),
+        permission: .Auto,
+        env: prov_types::Header[]
+    }
+}
+
+// ---- Host identity ----------------------------------------------------------------------------
+
+// The host's SLH-DSA-SHAKE-128f pairing root, its Ed25519 + ML-DSA-65 operational identity (the
+// tunnel key), the root certificate over that identity and the 16-byte host id (the identity's
+// device id, as relays and pairing QRs name it). Private handles are freed by `free`.
+pub struct HostKeys {
+    pub identity: u64,
+    pub root: u64,
+    pub public: u8[],
+    pub root_pub: u8[],
+    pub cert_sig: u8[],
+    pub host_id: u8[]
+}
+
+impl HostKeys {
+    pub fn free(&mut self) {
+        unsafe {
+            if self.identity != 0 {
+                ffi_crypto::borg_identity_free(self.identity);
+            }
+            if self.root != 0 {
+                ffi_crypto::borg_root_free(self.root);
+            }
+        }
+        self.identity = 0;
+        self.root = 0;
+    }
+}
+
+fn identity_private(id: u64) -> u8[] {
+    mut out := u8[0; 256];
+    mut n := ffi_crypto::SizeOut { val: 0 };
+    unsafe {
+        ffi_crypto::borg_identity_serialize_private(id, &mut out, &mut n);
+    }
+    mut v := own(out[..n.val]);
+    wipe(&mut out);
+    v
+}
+
+fn identity_load(raw: &[u8]) -> u64 {
+    mut h := ffi_crypto::PtrOut { val: 0 };
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_crypto::borg_identity_deserialize_private(raw, &mut h);
+    }
+    if rc != 0 {
+        return 0;
+    }
+    h.val
+}
+
+pub fn new_identity() -> u64 {
+    mut id := ffi_crypto::PtrOut { val: 0 };
+    unsafe {
+        ffi_crypto::borg_identity_generate(ffi_crypto::BORG_SUITE_STANDARD, CPtr::null(), &mut id);
+    }
+    id.val
+}
+
+pub fn free_identity(id: u64) {
+    if id != 0 {
+        unsafe {
+            ffi_crypto::borg_identity_free(id);
+        }
+    }
+}
+
+pub fn load_host_keys(config_dir: &[u8]) -> DaemonError!HostKeys {
+    if !mkdir_p(config_dir) {
+        return derr(f"cannot create {config_dir.text()}".bytes());
+    }
+    root_key_path := path_join(config_dir, b"root.key");
+    mut root: u64 = 0;
+    if let Some(raw) = read_file(&root_key_path) {
+        mut buf := raw;
+        mut h := ffi_crypto::PtrOut { val: 0 };
+        unsafe {
+            ffi_crypto::borg_root_deserialize_private(&buf, &mut h);
+        }
+        wipe(&mut buf);
+        root = h.val;
+        if root == 0 {
+            return derr(b"root.key is corrupt");
+        }
+    } else {
+        mut h := ffi_crypto::PtrOut { val: 0 };
+        unsafe {
+            ffi_crypto::borg_root_generate(&mut h);
+        }
+        root = h.val;
+        if root == 0 {
+            return derr(b"cannot generate the SLH-DSA pairing root");
+        }
+        mut out := u8[0; 256];
+        mut n := ffi_crypto::SizeOut { val: 0 };
+        unsafe {
+            ffi_crypto::borg_root_serialize_private(root, &mut out, &mut n);
+        }
+        mut priv := own(out[..n.val]);
+        wipe(&mut out);
+        ok := write_mode(&root_key_path, &priv, MODE_SECRET);
+        wipe(&mut priv);
+        if !ok {
+            return derr(b"cannot write root.key");
+        }
+    }
+    mut rp := u8[0; 64];
+    mut rn := ffi_crypto::SizeOut { val: 0 };
+    unsafe {
+        ffi_crypto::borg_root_export_public(root, &mut rp, &mut rn);
+    }
+    root_pub := own(rp[..rn.val]);
+    write_mode(&path_join(config_dir, b"root.pub"), &root_pub, MODE_PUBLIC);
+
+    host_key_path := path_join(config_dir, b"host.key");
+    mut identity: u64 = 0;
+    if let Some(raw) = read_file(&host_key_path) {
+        mut buf := raw;
+        identity = identity_load(&buf);
+        wipe(&mut buf);
+        if identity == 0 {
+            return derr(b"host.key is corrupt");
+        }
+    } else {
+        identity = new_identity();
+        if identity == 0 {
+            return derr(b"cannot generate the host identity");
+        }
+        mut priv := identity_private(identity);
+        ok := write_mode(&host_key_path, &priv, MODE_SECRET);
+        wipe(&mut priv);
+        if !ok {
+            return derr(b"cannot write host.key");
+        }
+    }
+    public := net_tunnel::identity_public(identity);
+    write_mode(&path_join(config_dir, b"host.pub"), &public, MODE_PUBLIC);
+    cert_path := path_join(config_dir, b"host_cert.sig");
+    mut cert := read_file(&cert_path) ?? u8[];
+    mut verified: i32 = -1;
+    if cert.len() > 0 {
+        unsafe {
+            verified = ffi_crypto::borg_root_verify_cert(&root_pub, &public, &cert);
+        }
+    }
+    if verified != 0 {
+        mut sig := u8[0; ffi_crypto::BORG_ROOT_CERT_SIG_LEN + 64];
+        mut sn := ffi_crypto::SizeOut { val: 0 };
+        unsafe {
+            ffi_crypto::borg_root_sign_cert(root, &public, &mut sig, &mut sn);
+        }
+        cert = own(sig[..sn.val]);
+        write_mode(&cert_path, &cert, MODE_PUBLIC);
+    }
+    host_id := net_tunnel::identity_device_id(identity);
+    write_mode(&path_join(config_dir, b"host_id"), &host_id, MODE_PUBLIC);
+    HostKeys { identity: identity, root: root, public: public, root_pub: root_pub, cert_sig: cert, host_id: host_id }
+}
+
+// ---- Paired devices ---------------------------------------------------------------------------
+
+// A paired client: its 16-byte device id, serialized public identity, the PSK it handshakes with
+// and its push registration. PSKs live in `<config>/devices/<hex>.psk` (0600); the durable
+// `Device` row records the public halves and that reference.
+pub struct KnownDevice {
+    pub device_id: u8[],
+    pub public: u8[],
+    pub psk: u8[],
+    pub name: string,
+    pub role: string,
+    pub push_provider: u64,
+    pub push_token: u8[],
+    pub push_app: string
+}
+
+fn device_dir(config_dir: &[u8]) -> u8[] {
+    path_join(config_dir, b"devices")
+}
+
+fn psk_path(config_dir: &[u8], device_id: &[u8]) -> u8[] {
+    mut name := net_tunnel::hex(device_id);
+    name.append(b".psk");
+    path_join(&device_dir(config_dir), &name)
+}
+
+fn push_path(config_dir: &[u8], device_id: &[u8]) -> u8[] {
+    mut name := net_tunnel::hex(device_id);
+    name.append(b".push");
+    path_join(&device_dir(config_dir), &name)
+}
+
+// Rebuilds a serialized public identity from the stored halves ("BGIP" header from our own).
+fn rebuild_public(host_public: &[u8], suite: i32, device_id: &[u8], ed: &[u8], mldsa: &[u8]) -> u8[] {
+    mut out := own(host_public[..6]);
+    s := suite.wrap_u64();
+    out.push(s.wrap_u8());
+    out.push((s >> 8).wrap_u8());
+    out.append(device_id);
+    out.append(ed);
+    out.append(mldsa);
+    out
+}
+
+fn device_record(d: &KnownDevice, root_pub: &[u8]) -> rt_durable::Device {
+    mut suite: i32 = 1;
+    if d.public.len() >= 8 {
+        suite = (d.public[6].u64() | (d.public[7].u64() << 8)).wrap_i32();
+    }
+    mut ed := u8[];
+    mut ml := u8[];
+    if d.public.len() >= 56 {
+        ed = own(d.public[24..56]);
+        ml = own(d.public[56..]);
+    }
+    hexid := net_tunnel::hex(&d.device_id).text();
+    rt_durable::Device {
+        device_id: hexid.bytes().text(),
+        name: d.name.bytes().text(),
+        suite_id: suite,
+        root_slh_pub: own(root_pub),
+        root_cert: u8[],
+        ed25519_pub: ed,
+        mldsa_pub: ml,
+        psk_keychain_ref: f"file:devices/{hexid}.psk",
+        role: d.role.bytes().text(),
+        revoked: false,
+        last_seen_ms: wall_ms().i64()
+    }
+}
+
+// ---- Pairing windows --------------------------------------------------------------------------
+
+pub struct PairWindow {
+    pub psk: u8[],
+    pub ticket: u8[],
+    pub expires_ms: u64
+}
+
+pub struct PairingUri {
+    pub uri: string,
+    pub expires_ms: u64,
+    pub ticket: string
+}
+
+fn fill(dst: &mut [u8], src: &[u8]) {
+    mut n := src.len();
+    if n + 1 > dst.len() {
+        n = dst.len() - 1;
+    }
+    for i in n {
+        dst[i] = src[i];
+    }
+}
+
+fn relay_ticket(host_id: &[u8], psk: &[u8]) -> u8[] {
+    mut raw := u8[0; 32];
+    unsafe {
+        ffi_crypto::borg_pair_relay_ticket(host_id.cptr(), psk.cptr(), raw.cptr_mut());
+    }
+    net_tunnel::b64url(&raw)
+}
+
+// ---- Cap'n Proto v2 encoders ------------------------------------------------------------------
+
+fn kind_u(k: borg_proto::Kind) -> u64 {
+    k.u8().u64()
+}
+
+pub fn lane_of(kind: u64) -> u64 {
+    info := borg_proto::message_info(kind) ?? return 0;
+    info.lane.u8().u64()
+}
+
+fn ts(v: u16) -> borg_proto::TurnState {
+    borg_proto::TurnState(v)
+}
+
+fn enc_welcome(host_id: &[u8], epoch: u64) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::WelcomeBuilder::init_root(&mut b)?;
+    m.set_proto_version(&mut b, 2)?;
+    m.set_server_version(&mut b, f"borgd/{VERSION}".bytes())?;
+    m.set_host_id(&mut b, host_id)?;
+    m.set_daemon_epoch(&mut b, epoch)?;
+    m.set_heartbeat_ms(&mut b, HEARTBEAT_MS.u32())?;
+    m.set_initial_credit_bytes(&mut b, INITIAL_CREDIT.u32())?;
+    m.set_render_caps(&mut b, 0)?;
+    b.finish(kind_u(.Welcome))?;
+    own(b.bytes())
+}
+
+fn enc_pong(nonce: u64, echo: u64) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::PongBuilder::init_root(&mut b)?;
+    m.set_nonce(&mut b, nonce)?;
+    m.set_echo_sent_at_ms(&mut b, echo)?;
+    m.set_server_time_ms(&mut b, wall_ms())?;
+    b.finish(kind_u(.Pong))?;
+    own(b.bytes())
+}
+
+fn enc_ack(cmd_id: &[u8], status: u16, seq: u64, result_id: &[u8], code: u16, message: &[u8]) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::CommandAckBuilder::init_root(&mut b)?;
+    m.set_client_cmd_id(&mut b, cmd_id)?;
+    m.set_status(&mut b, borg_proto::AckStatus(status))?;
+    m.set_applied_seq(&mut b, seq)?;
+    if result_id.len() == 16 {
+        m.set_result_id(&mut b, result_id)?;
+    }
+    if code != 0 {
+        m.set_has_error_code(&mut b, true)?;
+        m.set_error_code(&mut b, code)?;
+    }
+    if message.len() > 0 {
+        m.set_message(&mut b, &trunc_text(message, 1000))?;
+    }
+    b.finish(kind_u(.CommandAck))?;
+    own(b.bytes())
+}
+
+fn enc_delta(sid: &[u8], block_id: u64, seq: u64, replace: bool, text: &[u8], block: &Block) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::RenderBlockDeltaBuilder::init_root(&mut b)?;
+    m.set_session_id(&mut b, sid)?;
+    m.set_block_id(&mut b, block_id)?;
+    m.set_seq(&mut b, seq)?;
+    if replace {
+        m.set_op(&mut b, borg_proto::DeltaOp(borg_proto::DELTA_OP_REPLACE))?;
+        slot := m.init_block(&mut b)?;
+        block.write(&mut b, &slot)?;
+    } else {
+        m.set_op(&mut b, borg_proto::DeltaOp(borg_proto::DELTA_OP_APPEND_TEXT))?;
+        m.set_text(&mut b, text)?;
+    }
+    b.finish(kind_u(.RenderBlockDelta))?;
+    own(b.bytes())
+}
+
+fn enc_snap_begin(sid: &[u8], snap: u64, count: u64, base: u64) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::SnapshotBeginBuilder::init_root(&mut b)?;
+    m.set_session_id(&mut b, sid)?;
+    m.set_snapshot_id(&mut b, snap.wrap_u32())?;
+    m.set_block_count(&mut b, count.wrap_u32())?;
+    m.set_base_seq(&mut b, base)?;
+    b.finish(kind_u(.SnapshotBegin))?;
+    own(b.bytes())
+}
+
+fn enc_snap_chunk(sid: &[u8], snap: u64, index: u64, block_id: u64, seq: u64, block: &Block) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::SnapshotChunkBuilder::init_root(&mut b)?;
+    m.set_session_id(&mut b, sid)?;
+    m.set_snapshot_id(&mut b, snap.wrap_u32())?;
+    m.set_index(&mut b, index.wrap_u32())?;
+    m.set_block_id(&mut b, block_id)?;
+    m.set_seq(&mut b, seq)?;
+    slot := m.init_block(&mut b)?;
+    block.write(&mut b, &slot)?;
+    b.finish(kind_u(.SnapshotChunk))?;
+    own(b.bytes())
+}
+
+fn enc_snap_end(sid: &[u8], snap: u64, last: u64) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::SnapshotEndBuilder::init_root(&mut b)?;
+    m.set_session_id(&mut b, sid)?;
+    m.set_snapshot_id(&mut b, snap.wrap_u32())?;
+    m.set_last_seq(&mut b, last)?;
+    b.finish(kind_u(.SnapshotEnd))?;
+    own(b.bytes())
+}
+
+fn enc_resync(sid: &[u8], reason: u16, last: u64) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::ResyncRequiredBuilder::init_root(&mut b)?;
+    m.set_reason(&mut b, borg_proto::ResyncReason(reason))?;
+    m.set_last_good_seq(&mut b, last)?;
+    m.set_session_id(&mut b, sid)?;
+    b.finish(kind_u(.ResyncRequired))?;
+    own(b.bytes())
+}
+
+fn enc_turn_state(sid: &[u8], turn: u64, state: u16, detail: &[u8]) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::TurnStateChangedBuilder::init_root(&mut b)?;
+    m.set_session_id(&mut b, sid)?;
+    m.set_turn_id(&mut b, turn)?;
+    m.set_state(&mut b, ts(state))?;
+    if detail.len() > 0 {
+        m.set_detail(&mut b, &trunc_text(detail, 1000))?;
+    }
+    b.finish(kind_u(.TurnStateChanged))?;
+    own(b.bytes())
+}
+
+fn enc_approval(sid: &[u8], a: &Approval) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::ApprovalRequestedBuilder::init_root(&mut b)?;
+    m.set_session_id(&mut b, sid)?;
+    m.set_approval_id(&mut b, &a.approval_id)?;
+    m.set_turn_id(&mut b, a.turn)?;
+    m.set_title(&mut b, &trunc_text(a.title.bytes(), 250))?;
+    m.set_detail(&mut b, &trunc_text(a.detail.bytes(), 8000))?;
+    m.set_risk(&mut b, borg_proto::RiskLevel(a.risk))?;
+    m.set_confirmation_token(&mut b, &a.token)?;
+    m.set_expires_at_ms(&mut b, a.expires_ms)?;
+    if a.tool.len() > 0 {
+        m.set_tool_name(&mut b, &trunc_text(a.tool.bytes(), 120))?;
+    }
+    b.finish(kind_u(.ApprovalRequested))?;
+    own(b.bytes())
+}
+
+fn enc_blob_chunk(transfer: &[u8], offset: u64, total: u64, data: &[u8]) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::BlobChunkEvtBuilder::init_root(&mut b)?;
+    m.set_transfer_id(&mut b, transfer)?;
+    m.set_offset(&mut b, offset)?;
+    m.set_total_len(&mut b, total)?;
+    m.set_data(&mut b, data)?;
+    b.finish(kind_u(.BlobChunkEvt))?;
+    own(b.bytes())
+}
+
+fn enc_protocol_error(code: u16, fatal: bool, message: &[u8], offending: u64) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::ProtocolErrorBuilder::init_root(&mut b)?;
+    m.set_code(&mut b, borg_proto::ErrorCode(code))?;
+    m.set_fatal(&mut b, fatal)?;
+    m.set_message(&mut b, &trunc_text(message, 1000))?;
+    if offending != 0 {
+        m.set_has_offending_kind(&mut b, true)?;
+        m.set_offending_kind(&mut b, offending.wrap_u8())?;
+    }
+    b.finish(kind_u(.ProtocolError))?;
+    own(b.bytes())
+}
+
+// ---- Runtime state ----------------------------------------------------------------------------
+
+const WIRE_LOCAL: u8 = 0;
+const WIRE_DIRECT: u8 = 1;
+const WIRE_RELAY: u8 = 2;
+
+struct Out {
+    lane: u64,
+    kind: u64,
+    stream: u64,
+    payload: u8[]
+}
+
+struct Peer {
+    id: u64,
+    wire: u8,
+    conn: net_tunnel::Conn,
+    chan: u64,
+    decided: bool,
+    json: bool,
+    rx: u8[],
+    has_tunnel: bool,
+    tunnel: net_tunnel::Tunnel,
+    pair_psk: u8[],
+    device_id: u8[],
+    announced: bool,
+    welcomed: bool,
+    subs: u8[][],
+    focus: u8[],
+    credit: u64[],
+    outq: Out[],
+    closed: bool
+}
+
+fn blank_tunnel() -> net_tunnel::Tunnel {
+    net_tunnel::Tunnel::server(&net_tunnel::ServerKeys { identity: 0, psk: u8[], root_pub: u8[], cert_sig: u8[], clients: net_tunnel::PeerIdentity[] })
+}
+
+fn dummy_conn() -> net_tunnel::Conn {
+    mut c := net_tunnel::Conn::new(net_tunnel::TlsStream::plain(net_tunnel::TcpStream { fd: -1 }));
+    c.failed = true;
+    c
+}
+
+fn new_peer(id: u64, wire: u8, conn: net_tunnel::Conn, chan: u64) -> Peer {
+    Peer {
+        id: id,
+        wire: wire,
+        conn: conn,
+        chan: chan,
+        decided: wire != WIRE_LOCAL,
+        json: false,
+        rx: u8[],
+        has_tunnel: false,
+        tunnel: blank_tunnel(),
+        pair_psk: u8[],
+        device_id: u8[],
+        announced: false,
+        welcomed: false,
+        subs: u8[][],
+        focus: u8[],
+        credit: u64[0, INITIAL_CREDIT, INITIAL_CREDIT, INITIAL_CREDIT],
+        outq: Out[],
+        closed: false
+    }
+}
+
+impl Peer {
+    fn subscribed(&self, sid: &[u8]) -> bool {
+        for s in &self.subs {
+            if s[..] == sid {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+// A block this epoch touched: open (streaming) or committed.
+struct LiveBlock {
+    block_id: u64,
+    turn: u64,
+    block: Block,
+    last_seq: u64,
+    open: bool
+}
+
+pub struct Approval {
+    pub approval_id: u8[],
+    pub token: u8[],
+    action_hash: [32]u8,
+    pub turn: u64,
+    pub title: string,
+    pub detail: string,
+    pub tool: string,
+    pub risk: u16,
+    pub expires_ms: u64,
+    // 0 = model tool call, 1 = ACP permission, 2 = crash-recovery decision.
+    pub kind: u8,
+    call: prov_types::ToolCall,
+    acp: prov_acp::PermissionRequest[],
+    pub effect_id: string
+}
+
+struct ToolResult {
+    id: string,
+    content: string,
+    is_error: bool
+}
+
+const PH_IDLE: u8 = 0;
+const PH_STREAM: u8 = 1;
+const PH_TOOLS: u8 = 2;
+const PH_APPROVAL: u8 = 3;
+const PH_ACP: u8 = 4;
+
+struct Turn {
+    active: bool,
+    id: u64,
+    phase: u8,
+    stream: prov_router::TurnStream[],
+    family: prov_router::Family,
+    text_block: u64,
+    text: string,
+    thinking: string,
+    signature: string,
+    calls: prov_types::ToolCall[],
+    results: ToolResult[],
+    call_index: u64,
+    steps: u64,
+    tool_use: bool,
+    saw_done: bool
+}
+
+fn idle_turn() -> Turn {
+    Turn {
+        active: false,
+        id: 0,
+        phase: PH_IDLE,
+        stream: prov_router::TurnStream[],
+        family: .Anthropic,
+        text_block: 0,
+        text: "".to_string(),
+        thinking: "".to_string(),
+        signature: "".to_string(),
+        calls: prov_types::ToolCall[],
+        results: ToolResult[],
+        call_index: 0,
+        steps: 0,
+        tool_use: false,
+        saw_done: false
+    }
+}
+
+struct Secret {
+    request_id: u8[],
+    value: u8[]
+}
+
+struct Session {
+    sid: SessionId,
+    raw: u8[],
+    key: string,
+    cwd: string,
+    provider: string,
+    model: string,
+    title: string,
+    archived: bool,
+    state: u16,
+    updated_ms: u64,
+    view_seq: u64,
+    blocks: LiveBlock[],
+    turn: Turn,
+    queue: string[],
+    projector: rt_context::PromptProjector,
+    compaction: rt_context::CompactionManager[],
+    approvals: Approval[],
+    undo: rt_undo::UndoEngine,
+    next_turn: u64,
+    acp: prov_router::AcpProcess[],
+    secrets: Secret[],
+    unread: u64,
+    preview: string
+}
+
+fn enc_summary(s: &Session) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::SessionSummaryBuilder::init_root(&mut b)?;
+    m.set_session_id(&mut b, &s.raw)?;
+    m.set_title(&mut b, &trunc_text(s.title.bytes(), 250))?;
+    m.set_state(&mut b, ts(s.state))?;
+    m.set_updated_at_ms(&mut b, s.updated_ms)?;
+    m.set_unread(&mut b, s.unread.wrap_u32())?;
+    m.set_pending_approvals(&mut b, s.approvals.len().wrap_u16())?;
+    m.set_archived(&mut b, s.archived)?;
+    if s.preview.len() > 0 {
+        m.set_preview(&mut b, &trunc_text(s.preview.bytes(), 500))?;
+    }
+    m.set_cwd(&mut b, &trunc_text(s.cwd.bytes(), 1000))?;
+    m.set_model(&mut b, &trunc_text(s.model.bytes(), 60))?;
+    b.finish(kind_u(.SessionSummary))?;
+    own(b.bytes())
+}
+
+pub struct WakeRecord {
+    pub device_id: u8[],
+    pub kind: u8,
+    pub blob: u8[],
+    pub status: u64,
+    pub sent: bool
+}
+
+pub struct RecoveryRecord {
+    pub effect_id: string,
+    pub session: string,
+    pub tool: string,
+    pub action: string
+}
+
+struct PushTask {
+    job: net_push::HttpsJob,
+    wake: u64
+}
+
+// ---- Relay link -------------------------------------------------------------------------------
+
+struct RelayLink {
+    enabled: bool,
+    tls: bool,
+    addr: u8[],
+    sni: u8[],
+    authority: u8[],
+    ctx: u64,
+    conn: net_tunnel::Conn,
+    live: bool,
+    ws: net_http::WsDecoder,
+    upgrade: net_tunnel::WsUpgrader,
+    upgrading: bool,
+    online: bool,
+    http_status: u64,
+    next_attempt_ms: u64,
+    backoff_ms: u64
+}
+
+// `wss://host:port[/...]` / `ws://...` / `https://` / `http://` / bare `host:port` (TLS).
+pub struct Endpoint {
+    pub tls: bool,
+    pub host: u8[],
+    pub port: u64,
+    pub addr: u8[]
+}
+
+pub fn parse_endpoint(url: &[u8]) -> Endpoint? {
+    mut rest := own(url);
+    mut tls := true;
+    mut port: u64 = 443;
+    if rest.starts_with(b"wss://") {
+        rest = own(rest[6..]);
+    } else if rest.starts_with(b"https://") {
+        rest = own(rest[8..]);
+    } else if rest.starts_with(b"ws://") {
+        rest = own(rest[5..]);
+        tls = false;
+        port = 80;
+    } else if rest.starts_with(b"http://") {
+        rest = own(rest[7..]);
+        tls = false;
+        port = 80;
+    }
+    mut end: u64 = 0;
+    while (end < rest.len()) && (rest[end] != 47) && (rest[end] != 63) {
+        end += 1;
+    }
+    hostport := own(rest[..end]);
+    if hostport.len() == 0 {
+        return None;
+    }
+    mut host := hostport.copy();
+    if let Some(hp) = net_tunnel::split_host_port(&hostport) {
+        (h, p) := hp;
+        if (h.len() > 0) && (p.len() > 0) && !contains(&h, b"]") {
+            host = h;
+            port = net_tunnel::parse_dec(&p) ?? return None;
+        }
+    }
+    mut addr := host.copy();
+    addr.push(58);
+    push_dec(&mut addr, port);
+    Some(Endpoint { tls: tls, host: host, port: port, addr: addr })
+}
+
+fn new_relay_link() -> RelayLink {
+    RelayLink {
+        enabled: false,
+        tls: true,
+        addr: u8[],
+        sni: u8[],
+        authority: u8[],
+        ctx: 0,
+        conn: dummy_conn(),
+        live: false,
+        ws: net_http::WsDecoder::client(),
+        upgrade: net_tunnel::WsUpgrader::new(u8[]),
+        upgrading: false,
+        online: false,
+        http_status: 0,
+        next_attempt_ms: 0,
+        backoff_ms: RELAY_BACKOFF_MIN_MS
+    }
+}
+
+struct Upload {
+    transfer: u8[],
+    total: u64,
+    sha: u8[],
+    mime: string,
+    data: u8[]
+}
+
+// ---- The daemon -------------------------------------------------------------------------------
+
+pub struct Daemon {
+    pub cfg: DaemonConfig,
+    pub store: DurableStore,
+    ctx_store: u64,
+    pub keys: HostKeys,
+    pub epoch: u64,
+    lock_fd: i64,
+    pid_path: u8[],
+    listen_fd: i64,
+    direct: net_tunnel::TcpListener[],
+    tls_ctx: u64,
+    pub tls_cert_pem: u8[],
+    relay: RelayLink,
+    peers: Peer[],
+    sessions: Session[],
+    pub devices: KnownDevice[],
+    pub pairings: PairWindow[],
+    verifier: tool_registry::ConfirmationVerifier,
+    goals: rt_subagents::GoalPlanManager,
+    prefix_tools: rt_context::ToolSchema[],
+    worker: tool_codemode::CodeWorker[],
+    dict: tool_dictation::Dictation[],
+    dict_peer: u64,
+    dict_rec: string,
+    dict_level_ms: u64,
+    pushes: PushTask[],
+    pub wakes: WakeRecord[],
+    pub recovered: RecoveryRecord[],
+    uploads: Upload[],
+    draining: prov_router::TurnStream[],
+    next_peer: u64,
+    next_snap: u64,
+    pub stopping: bool,
+    pub sigfd: i64,
+    pub turns_completed: u64
+}
+
+fn open_ctx_store(dir: &[u8]) -> u64 {
+    mkdir_p(dir);
+    db := cz(&path_join(dir, b"journal.db"));
+    search := cz(&path_join(dir, b"search.db"));
+    blobs := cz(&path_join(dir, b"blobs"));
+    mut st := ffi_store::PtrOut { val: 0 };
+    unsafe {
+        ffi_store::borg_store_open(db.cstr(), search.cstr(), blobs.cstr(), 2, &mut st);
+    }
+    st.val
+}
+
+fn ctx_upsert(st: u64, s: &SessionId, cwd: &[u8], provider: &[u8], model: &[u8]) {
+    sid := cz(s.uuid.format().bytes());
+    team := cz(b"/root");
+    c := cz(cwd);
+    p := cz(provider);
+    m := cz(model);
+    mut cat := ffi_store::SizeOut { val: 0 };
+    unsafe {
+        ffi_store::borg_store_upsert_session(st, sid.cstr(), CPtr::null(), team.cstr(), c.cstr(), p.cstr(), m.cstr(), &mut cat);
+    }
+}
+
+fn tool_schemas() -> rt_context::ToolSchema[] {
+    mut t := rt_context::ToolSchema[];
+    t.push(rt_context::ToolSchema { name: "read_file".to_string(), description: "Read a UTF-8 file from the workspace.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset_line\":{\"type\":\"integer\"},\"limit_lines\":{\"type\":\"integer\"}},\"required\":[\"path\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "write_file".to_string(), description: "Create or overwrite a workspace file.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "edit_file".to_string(), description: "Replace exact text in a workspace file.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"},\"replace_all\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "list_files".to_string(), description: "List workspace entries.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"recursive\":{\"type\":\"boolean\"}}}".to_string() });
+    t.push(rt_context::ToolSchema { name: "search_files".to_string(), description: "Search file contents with a regular expression.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"pattern\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "exec".to_string(), description: "Run a shell command in the workspace.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"},\"workdir\":{\"type\":\"string\"}},\"required\":[\"cmd\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "python".to_string(), description: "Run a Code Mode cell in the persistent Python worker.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}".to_string() });
+    t
+}
+
+fn static_prefix(tools: &rt_context::ToolSchema[]) -> rt_context::StaticPrefix {
+    mut copy := rt_context::ToolSchema[];
+    for t in tools {
+        copy.push(rt_context::ToolSchema { name: t.name.bytes().text(), description: t.description.bytes().text(), input_schema_json: t.input_schema_json.bytes().text() });
+    }
+    rt_context::StaticPrefix::new("You are Borg, a practical coding agent. Use the tools to inspect and change the workspace.", "", copy)
+}
+
+fn new_compaction() -> rt_context::CompactionManager {
+    cfg := borg_config::CompactionConfig { after_answer: false, idle_before_cache_expiry: true, idle_min_context_tokens: 200000 };
+    rt_context::CompactionManager::new(rt_context::TokenBudget::new(&cfg, 200000, 16000), 20000)
+}
+
+fn read_epoch(data_dir: &[u8]) -> u64 {
+    p := path_join(data_dir, b"epoch");
+    raw := read_file(&p) ?? u8[];
+    prev := net_tunnel::parse_dec(raw.trim()) ?? 0;
+    next := prev + 1;
+    write_mode(&p, dec(next).bytes(), MODE_PUBLIC);
+    next
+}
+
+fn recovery_name(a: rt_durable::RecoveryAction) -> &'static str {
+    match a {
+        .StillRunning => "still_running",
+        .AutoRetry => "auto_retry",
+        .CompensateAndRetry => "compensate_and_retry",
+        .RequireHumanDecision => "require_human_decision"
+    }
+}
+
+impl Daemon {
+    pub fn start(cfg: DaemonConfig) -> DaemonError!Daemon {
+        net_tunnel::ignore_sigpipe();
+        data := cfg.data_dir.bytes().copy();
+        if !mkdir_p(&data) {
+            return derr(f"cannot create {cfg.data_dir}".bytes());
+        }
+        mut lock := ffi_sys::FdOut { val: -1 };
+        lock_path := cz(&path_join(&data, b"borgd.lock"));
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_sys::borg_fs_flock_open(lock_path.cstr(), &mut lock);
+            if rc == 0 {
+                rc = ffi_sys::borg_fs_flock_try(lock.val);
+            }
+        }
+        if rc != 0 {
+            if lock.val >= 0 {
+                unsafe {
+                    ffi_sys::borg_fd_close(lock.val);
+                }
+            }
+            return derr(f"another borgd owns {cfg.data_dir} (borgd.lock)".bytes());
+        }
+        store := match DurableStore::open(&data) {
+            s: DurableStore => s,
+            e: BorgError => {
+                unsafe {
+                    ffi_sys::borg_fs_flock_unlock(lock.val);
+                    ffi_sys::borg_fd_close(lock.val);
+                }
+                return berr("open store", &e);
+            }
+        };
+        keys := match load_host_keys(cfg.config_dir.bytes()) {
+            k: HostKeys => k,
+            e: DaemonError => {
+                unsafe {
+                    ffi_sys::borg_fs_flock_unlock(lock.val);
+                    ffi_sys::borg_fd_close(lock.val);
+                }
+                return e;
+            }
+        };
+        mut secret := random_bytes(32);
+        verifier := tool_registry::ConfirmationVerifier::new(&secret) ?? panic("confirmation verifier");
+        wipe(&mut secret);
+        epoch := read_epoch(&data);
+        ctx_store := open_ctx_store(&path_join(&data, b"context"));
+        mut d := Daemon {
+            cfg: cfg,
+            store: store,
+            ctx_store: ctx_store,
+            keys: keys,
+            epoch: epoch,
+            lock_fd: lock.val,
+            pid_path: u8[],
+            listen_fd: -1,
+            direct: net_tunnel::TcpListener[],
+            tls_ctx: 0,
+            tls_cert_pem: u8[],
+            relay: new_relay_link(),
+            peers: Peer[],
+            sessions: Session[],
+            devices: KnownDevice[],
+            pairings: PairWindow[],
+            verifier: verifier,
+            goals: rt_subagents::GoalPlanManager::new(ctx_store),
+            prefix_tools: tool_schemas(),
+            worker: tool_codemode::CodeWorker[],
+            dict: tool_dictation::Dictation[],
+            dict_peer: 0,
+            dict_rec: "".to_string(),
+            dict_level_ms: 0,
+            pushes: PushTask[],
+            wakes: WakeRecord[],
+            recovered: RecoveryRecord[],
+            uploads: Upload[],
+            draining: prov_router::TurnStream[],
+            next_peer: 1,
+            next_snap: 1,
+            stopping: false,
+            sigfd: -1,
+            turns_completed: 0
+        };
+        match d.boot() {
+            e: DaemonError => {
+                d.shutdown();
+                return e;
+            },
+            _ => {}
+        }
+        d
+    }
+
+    fn boot(&mut self) -> DaemonError!() {
+        self.load_devices();
+        if !self.cfg.no_local_provision {
+            self.provision_local()?;
+        }
+        self.load_pairings();
+        self.load_sessions()?;
+        self.recover();
+        self.open_local()?;
+        if self.cfg.listen.len() > 0 {
+            self.open_direct()?;
+        }
+        if self.cfg.relay_url.len() > 0 {
+            self.open_relay()?;
+        }
+        ()
+    }
+
+    // ---- devices and provisioning -------------------------------------------------------------
+
+    fn load_devices(&mut self) {
+        cfgdir := self.cfg.config_dir.bytes().copy();
+        mkdir_p(&device_dir(&cfgdir));
+        rows := self.store.list_devices(false) ?? rt_durable::Device[];
+        for r in &rows {
+            id := net_tunnel::unhex(r.device_id.bytes()) ?? continue;
+            if id.len() != 16 {
+                continue;
+            }
+            psk := read_file(&psk_path(&cfgdir, &id)) ?? continue;
+            if psk.len() != 32 {
+                continue;
+            }
+            public := rebuild_public(&self.keys.public, r.suite_id, &id, &r.ed25519_pub, &r.mldsa_pub);
+            mut d := KnownDevice { device_id: id.copy(), public: public, psk: psk, name: r.name.bytes().text(), role: r.role.bytes().text(), push_provider: 0, push_token: u8[], push_app: "".to_string() };
+            if let Some(raw) = read_file(&push_path(&cfgdir, &id)) {
+                if let Some(v) = prov_types::parse_json(&raw) {
+                    d.push_provider = jget_u64(&v, b"provider", 0);
+                    d.push_token = jget_str(&v, b"token").bytes().copy();
+                    d.push_app = jget_str(&v, b"app_id");
+                }
+            }
+            self.devices.push(d);
+        }
+    }
+
+    fn find_device(&self, id: &[u8]) -> u64? {
+        for i, d in &self.devices {
+            if net_tunnel::ct_eq(&d.device_id, id) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    // Registers (or refreshes) a paired device: PSK file 0600, durable Device row.
+    pub fn register_device(&mut self, public: &[u8], psk: &[u8], name: &[u8], role: &[u8]) -> DaemonError!u8[] {
+        h := net_tunnel::identity_from_public(public);
+        if h == 0 {
+            return derr(b"invalid device identity");
+        }
+        id := net_tunnel::identity_device_id(h);
+        free_identity(h);
+        cfgdir := self.cfg.config_dir.bytes().copy();
+        mkdir_p(&device_dir(&cfgdir));
+        if !write_mode(&psk_path(&cfgdir, &id), psk, MODE_SECRET) {
+            return derr(b"cannot write the device PSK");
+        }
+        dev := KnownDevice { device_id: id.copy(), public: own(public), psk: own(psk), name: name.text(), role: role.text(), push_provider: 0, push_token: u8[], push_app: "".to_string() };
+        rec := device_record(&dev, &self.keys.root_pub);
+        match self.store.upsert_device(&rec) {
+            e: BorgError => {
+                return berr("upsert_device", &e);
+            },
+            _ => {}
+        }
+        match self.find_device(&id) {
+            Some(i) => {
+                self.devices[i].public = own(public);
+                self.devices[i].psk = own(psk);
+            },
+            None => {
+                self.devices.push(dev);
+            }
+        }
+        self.relay_allow(public);
+        id
+    }
+
+    // Day-1 local provisioning: a loopback device identity and PSK `borg` uses over borgd.sock.
+    fn provision_local(&mut self) -> DaemonError!() {
+        cfgdir := self.cfg.config_dir.bytes().copy();
+        key_path := path_join(&cfgdir, b"device.key");
+        psk_file := path_join(&cfgdir, b"psk");
+        mut fresh := !fs::exists(&key_path) || !fs::exists(&psk_file) || !fs::exists(&path_join(&cfgdir, b"host.pub"));
+        mut id: u64 = 0;
+        mut psk := read_file(&psk_file) ?? u8[];
+        if !fresh {
+            mut raw := read_file(&key_path) ?? u8[];
+            id = identity_load(&raw);
+            wipe(&mut raw);
+            fresh = (id == 0) || (psk.len() != 32);
+        }
+        if fresh {
+            free_identity(id);
+            id = new_identity();
+            if id == 0 {
+                return derr(b"cannot generate the local device identity");
+            }
+            mut priv := identity_private(id);
+            ok := write_mode(&key_path, &priv, MODE_SECRET);
+            wipe(&mut priv);
+            psk = random_bytes(32);
+            if !ok || !write_mode(&psk_file, &psk, MODE_SECRET) {
+                free_identity(id);
+                return derr(b"cannot write the local device credentials");
+            }
+            write_mode(&path_join(&cfgdir, b"host.pub"), &self.keys.public, MODE_PUBLIC);
+        }
+        public := net_tunnel::identity_public(id);
+        dev_id := net_tunnel::identity_device_id(id);
+        free_identity(id);
+        mut known := false;
+        if let Some(i) = self.find_device(&dev_id) {
+            known = self.devices[i].psk == psk;
+        }
+        if !known {
+            self.register_device(&public, &psk, b"local", b"owner")?;
+        }
+        wipe(&mut psk);
+        ()
+    }
+
+    // ---- pairing windows ----------------------------------------------------------------------
+
+    fn pairing_file(&self) -> u8[] {
+        path_join(self.cfg.config_dir.bytes(), b"pairing.json")
+    }
+
+    fn save_pairings(&self) {
+        mut items := json::Value[];
+        for w in &self.pairings {
+            items.push(jobj(json::Member[jm("psk", jstr(&net_tunnel::hex(&w.psk))), jm("expires_ms", jint(w.expires_ms))]));
+        }
+        text := json::to_text(&jobj(json::Member[jm("windows", json::Value::Array(items))]));
+        write_mode(&self.pairing_file(), text.bytes(), MODE_SECRET);
+    }
+
+    fn load_pairings(&mut self) {
+        raw := read_file(&self.pairing_file()) ?? return;
+        v := prov_types::parse_json(&raw) ?? return;
+        now := wall_ms();
+        if let Some(ws) = v.get(b"windows") {
+            if let Some(items) = ws.as_array() {
+                for it in items {
+                    psk := net_tunnel::unhex(jget_str(it, b"psk").bytes()) ?? continue;
+                    exp := jget_u64(it, b"expires_ms", 0);
+                    if (psk.len() == 32) && (exp > now) {
+                        self.pairings.push(PairWindow { psk: psk.copy(), ticket: relay_ticket(&self.keys.host_id, &psk), expires_ms: exp });
+                    }
+                }
+            }
+        }
+    }
+
+    fn expire_pairings(&mut self) {
+        now := wall_ms();
+        mut i: u64 = 0;
+        mut changed := false;
+        while i < self.pairings.len() {
+            if self.pairings[i].expires_ms <= now {
+                mut w := self.pairings.remove(i);
+                wipe(&mut w.psk);
+                changed = true;
+            } else {
+                i += 1;
+            }
+        }
+        if changed {
+            self.save_pairings();
+            self.relay_sync_ticket();
+        }
+    }
+
+    // A fresh single-use pairing window and its `borg-pair://v2/` URI (the QR payload).
+    pub fn create_pairing_uri(&mut self, relay_url: &[u8], ttl_secs: u64) -> DaemonError!PairingUri {
+        mut ttl := ttl_secs;
+        if ttl == 0 {
+            ttl = PAIR_TTL_DEFAULT_SECS;
+        }
+        if ttl > PAIR_TTL_MAX_SECS {
+            ttl = PAIR_TTL_MAX_SECS;
+        }
+        mut psk := random_bytes(32);
+        expires := wall_ms() + ttl * 1000;
+        mut info := ffi_push::BorgPairInfo { .. };
+        info.version = ffi_push::BORG_PAIR_VERSION;
+        info.suite = ffi_push::BORG_PUSH_SUITE_STANDARD;
+        root_sha := sha256(&self.keys.root_pub);
+        for i in 16 {
+            info.host_id[i] = self.keys.host_id[i];
+        }
+        for i in 32 {
+            info.root_pubkey_sha256[i] = root_sha[i];
+            info.psk[i] = psk[i];
+        }
+        info.expires_ms = expires;
+        mut relay := own(relay_url);
+        if relay.len() == 0 {
+            relay = self.cfg.relay_url.bytes().copy();
+        }
+        fill(&mut info.relay_url, &relay);
+        fill(&mut info.lan_hint, self.cfg.listen.bytes());
+        fill(&mut info.host_label, &host_label());
+        mut out := u8[0; 1024];
+        mut n := ffi_push::SizeOut { val: 0 };
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_push::borg_pair_encode_uri(info, &mut out, &mut n);
+            ffi_push::borg_pair_info_wipe(&mut info);
+        }
+        if rc != ffi_push::BORG_PUSH_OK {
+            wipe(&mut psk);
+            return derr(f"pairing URI: {ffi_push::strerror(rc).text()}".bytes());
+        }
+        uri := own(out[..n.val]);
+        wipe(&mut out);
+        ticket := relay_ticket(&self.keys.host_id, &psk);
+        self.pairings.push(PairWindow { psk: psk, ticket: ticket.copy(), expires_ms: expires });
+        self.save_pairings();
+        self.relay_sync_ticket();
+        PairingUri { uri: uri.text(), expires_ms: expires, ticket: ticket.text() }
+    }
+
+    // Revokes every open pairing window (`pair rotate`).
+    pub fn revoke_pairings(&mut self) {
+        for i in self.pairings.len() {
+            wipe(&mut self.pairings[i].psk);
+        }
+        self.pairings.clear();
+        self.save_pairings();
+        self.relay_sync_ticket();
+    }
+
+    pub fn revoke_device(&mut self, device_hex: &[u8]) -> DaemonError!() {
+        id := net_tunnel::unhex(device_hex) ?? return derr(b"bad device id");
+        hexid := device_hex.text();
+        match self.store.revoke_device(&hexid) {
+            e: BorgError => {
+                return berr("revoke_device", &e);
+            },
+            _ => {}
+        }
+        mut public := u8[];
+        if let Some(i) = self.find_device(&id) {
+            mut d := self.devices.remove(i);
+            wipe(&mut d.psk);
+            public = d.public;
+        }
+        fs::remove_file(&psk_path(self.cfg.config_dir.bytes(), &id)) ?? ();
+        // Live links of the revoked device end now.
+        for i in self.peers.len() {
+            if (self.peers[i].device_id.len() == 16) && net_tunnel::ct_eq(&self.peers[i].device_id, &id) {
+                self.peers[i].closed = true;
+            }
+        }
+        if public.len() > 0 {
+            mut msg := own(b"revoke ");
+            msg.append(&net_tunnel::hex(&id));
+            self.relay_control(&msg);
+        }
+        ()
+    }
+
+    // ---- sessions ----------------------------------------------------------------------------
+
+    fn new_session(&self, info: &rt_durable::SessionInfo) -> Session {
+        sid := info.session;
+        ctx_upsert(self.ctx_store, &sid, info.cwd.bytes(), info.provider.bytes(), info.model.bytes());
+        skey := sid.uuid.format();
+        projector := match rt_context::PromptProjector::restore(self.ctx_store, &skey, static_prefix(&self.prefix_tools), 65536) {
+            p: rt_context::PromptProjector => p,
+            e: BorgError => rt_context::PromptProjector::new(static_prefix(&self.prefix_tools), 65536)
+        };
+        mut title := info.title.bytes().text();
+        if title.len() == 0 {
+            title = "New session".to_string();
+        }
+        Session {
+            sid: sid,
+            raw: sid.uuid.as_slice().copy(),
+            key: sid.uuid.format(),
+            cwd: info.cwd.bytes().text(),
+            provider: info.provider.bytes().text(),
+            model: info.model.bytes().text(),
+            title: title,
+            archived: info.phase == "closed",
+            state: borg_proto::TURN_STATE_IDLE,
+            updated_ms: info.updated_ms.wrap_u64(),
+            view_seq: self.epoch << 32,
+            blocks: LiveBlock[],
+            turn: idle_turn(),
+            queue: string[],
+            projector: projector,
+            compaction: [new_compaction()],
+            approvals: Approval[],
+            undo: rt_undo::UndoEngine::new(),
+            next_turn: info.head_seq.u64() + 1,
+            acp: prov_router::AcpProcess[],
+            secrets: Secret[],
+            unread: 0,
+            preview: "".to_string()
+        }
+    }
+
+    fn load_sessions(&mut self) -> DaemonError!() {
+        mut after: u64 = 0;
+        loop {
+            page := match self.store.list_sessions(after, 256) {
+                p: rt_durable::SessionPage => p,
+                e: BorgError => {
+                    return berr("list_sessions", &e);
+                }
+            };
+            for info in &page.sessions {
+                s := self.new_session(info);
+                self.sessions.push(s);
+            }
+            if !page.more || (page.sessions.len() == 0) {
+                break;
+            }
+            after = page.next_after;
+        }
+        ()
+    }
+
+    fn find_session(&self, raw: &[u8]) -> u64? {
+        for i, s in &self.sessions {
+            if s.raw[..] == raw {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    // Creates a durable session (id = the UUIDv7 that asked for it, so a replay is the same one).
+    pub fn create_session(&mut self, raw_id: &[u8], cwd: &[u8], title: &[u8], provider: &[u8], model: &[u8]) -> DaemonError!u64 {
+        if let Some(i) = self.find_session(raw_id) {
+            return i;
+        }
+        sid := sid_of(raw_id) ?? return derr(b"session id must be 16 bytes");
+        mut c := own(cwd);
+        if c.len() == 0 {
+            c = self.cfg.workspace.bytes().copy();
+        }
+        mut p := own(provider);
+        if p.len() == 0 {
+            p = self.cfg.provider.bytes().copy();
+        }
+        mut m := own(model);
+        if m.len() == 0 {
+            m = self.cfg.model.bytes().copy();
+        }
+        ct := c.text();
+        pt := p.text();
+        mt := m.text();
+        match self.store.upsert_session(&sid, None, "/root", &ct, &pt, &mt) {
+            e: BorgError => {
+                return berr("upsert_session", &e);
+            },
+            _ => {}
+        }
+        if title.len() > 0 {
+            tt := title.text();
+            self.store.set_session_title(&sid, &tt, true) ?? 0;
+        }
+        info := match self.store.get_session(&sid) {
+            i: rt_durable::SessionInfo => i,
+            e: BorgError => {
+                return berr("get_session", &e);
+            }
+        };
+        s := self.new_session(&info);
+        self.sessions.push(s);
+        idx := self.sessions.len() - 1;
+        self.broadcast_summary(idx);
+        idx
+    }
+
+    // ---- crash recovery (pi-durable) -----------------------------------------------------------
+
+    fn recover(&mut self) {
+        mut rec := self.store_reconcile();
+        for ri in rec.len() {
+            skey := rec[ri].handle.session.uuid.format();
+            tool := rec[ri].handle.tool_name.bytes().text();
+            effect := rec[ri].handle.effect_id.bytes().text();
+            turn := rec[ri].handle.turn.u64();
+            action := recovery_name(rec[ri].action);
+            self.recovered.push(RecoveryRecord { effect_id: effect.bytes().text(), session: skey.bytes().text(), tool: tool.bytes().text(), action: action.to_string() });
+            raw := rec[ri].handle.session.uuid.as_slice().copy();
+            text := f"Recovered interrupted `{tool}` ({effect}) after restart: {action}.";
+            settle := (rec[ri].action == .AutoRetry) || (rec[ri].action == .CompensateAndRetry);
+            if settle {
+                rt_durable::effect_settle(&self.store, &mut rec[ri].handle, false, b"", b"{\"recovered\":true}") ?? ();
+            }
+            si := self.find_session(&raw) ?? continue;
+            if rec[ri].action == .StillRunning {
+                self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, text.bytes(), b"recovery_running");
+            } else if settle {
+                self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, text.bytes(), b"recovery_settled");
+            } else {
+                self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, text.bytes(), b"recovery_decision");
+                mut a := self.new_approval(turn, f"Interrupted {tool} may have run".bytes(), text.bytes(), tool.bytes(), borg_proto::RISK_LEVEL_HIGH, 2, empty_call());
+                a.effect_id = effect.bytes().text();
+                self.sessions[si].approvals.push(a);
+            }
+        }
+    }
+
+    fn store_reconcile(&self) -> rt_durable::RecoveredEffect[] {
+        match rt_durable::reconcile_inflight(&self.store, None) {
+            v: rt_durable::RecoveredEffect[] => v,
+            e: BorgError => rt_durable::RecoveredEffect[]
+        }
+    }
+
+    // ---- listeners -----------------------------------------------------------------------------
+
+    fn open_local(&mut self) -> DaemonError!() {
+        sock := self.cfg.socket_path.bytes().copy();
+        dir := dir_of(&sock);
+        mkdir_p(&dir);
+        p := cz(&sock);
+        mut fd := ffi_sys::FdOut { val: -1 };
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_sys::borg_ipc_listen(p.cstr(), &mut fd);
+        }
+        if (rc != 0) || (fd.val < 0) {
+            return derr(f"cannot listen on {self.cfg.socket_path} ({rc})".bytes());
+        }
+        self.listen_fd = fd.val;
+        self.pid_path = path_join(&dir, b"borgd.pid");
+        mut pid := dec(self_pid()).bytes().copy();
+        pid.push(10);
+        write_mode(&self.pid_path, &pid, MODE_PUBLIC);
+        ()
+    }
+
+    fn open_direct(&mut self) -> DaemonError!() {
+        mut ctx: u64 = 0;
+        if (self.cfg.tls_cert.len() > 0) && (self.cfg.tls_key.len() > 0) {
+            ctx = net_tunnel::tls_server_ctx(self.cfg.tls_cert.bytes(), self.cfg.tls_key.bytes(), b"") ?? 0;
+            if ctx == 0 {
+                return derr(b"cannot load --tls-cert / --tls-key");
+            }
+        } else {
+            mut cn := own(b"localhost");
+            if let Some(hp) = net_tunnel::split_host_port(self.cfg.listen.bytes()) {
+                (h, p) := hp;
+                if (h.len() > 0) && (h[..] != b"*") && (h[..] != b"0.0.0.0") {
+                    cn = h;
+                }
+            }
+            match net_tunnel::tls_ephemeral(&cn) {
+                t: net_tunnel::EphemeralTls => {
+                    ctx = t.ctx;
+                    self.tls_cert_pem = t.cert_pem;
+                },
+                e: net_tunnel::NetError => {
+                    return derr(b"cannot create the ephemeral TLS identity");
+                }
+            }
+        }
+        match net_tunnel::TcpListener::bind(self.cfg.listen.bytes()) {
+            l: net_tunnel::TcpListener => {
+                self.direct.push(l);
+            },
+            e: net_tunnel::NetError => {
+                net_tunnel::tls_server_ctx_free(ctx);
+                return derr(f"cannot listen on {self.cfg.listen}".bytes());
+            }
+        }
+        self.tls_ctx = ctx;
+        ()
+    }
+
+    pub fn direct_port(&self) -> u64 {
+        if self.direct.len() == 0 {
+            return 0;
+        }
+        self.direct[0].port
+    }
+
+    fn open_relay(&mut self) -> DaemonError!() {
+        ep := parse_endpoint(self.cfg.relay_url.bytes()) ?? return derr(b"bad --relay URL");
+        self.relay.enabled = true;
+        self.relay.tls = ep.tls;
+        self.relay.addr = ep.addr.copy();
+        self.relay.sni = ep.host.copy();
+        mut auth := ep.host.copy();
+        auth.push(58);
+        push_dec(&mut auth, ep.port);
+        self.relay.authority = auth;
+        if ep.tls {
+            self.relay.ctx = net_tunnel::tls_client_ctx(self.cfg.relay_ca.bytes(), b"") ?? 0;
+            if self.relay.ctx == 0 {
+                return derr(b"cannot create the relay TLS context");
+            }
+        }
+        self.relay_connect();
+        ()
+    }
+
+    pub fn relay_online(&self) -> bool {
+        self.relay.enabled && self.relay.online
+    }
+
+    fn dpop(&self, now: u64) -> u8[] {
+        mut token := u8[0; 6401];
+        mut n := ffi_crypto::SizeOut { val: 0 };
+        unsafe {
+            ffi_crypto::borg_dpop_sign(self.keys.identity, self.keys.host_id.cptr(), now, now + 60000, CMutPtr::null(), &mut token, &mut n);
+        }
+        own(token[..n.val])
+    }
+
+    fn current_ticket(&self) -> u8[] {
+        if self.pairings.len() == 0 {
+            return u8[];
+        }
+        self.pairings[self.pairings.len() - 1].ticket.copy()
+    }
+
+    fn relay_connect(&mut self) {
+        now := mono_ms();
+        self.relay.next_attempt_ms = now + self.relay.backoff_ms;
+        self.relay.backoff_ms = (self.relay.backoff_ms * 2).min(RELAY_BACKOFF_MAX_MS);
+        tcp := net_tunnel::TcpStream::open(&self.relay.addr) ?? return;
+        mut stream := net_tunnel::TlsStream::plain(tcp);
+        if self.relay.tls {
+            stream = net_tunnel::TlsStream::client(tcp, self.relay.ctx, &self.relay.sni) ?? return;
+        }
+        mut conn := net_tunnel::Conn::pending(stream);
+        mut path := own(b"/ws/host/");
+        path.append(&net_tunnel::hex(&self.keys.host_id));
+        mut extra := net_http::Header[net_tunnel::dpop_header(&self.dpop(wall_ms()))];
+        extra.push(net_http::Header::new(b"X-Borg-Host-Identity", &net_tunnel::b64url(&self.keys.public)));
+        ticket := self.current_ticket();
+        if ticket.len() > 0 {
+            extra.push(net_http::Header::new(b"X-Borg-Pair-Ticket", &ticket));
+        }
+        key := net_http::ws_key(&random_bytes(16)) ?? u8[];
+        req := net_tunnel::ws_upgrade_request(&self.relay.authority, &path, &key, &extra) ?? return;
+        conn.send(&req);
+        self.relay.conn = conn;
+        self.relay.live = true;
+        self.relay.ws = net_http::WsDecoder::client();
+        self.relay.upgrade = net_tunnel::WsUpgrader::new(key);
+        self.relay.upgrading = true;
+        self.relay.online = false;
+        self.relay.http_status = 0;
+    }
+
+    fn relay_control(&mut self, text: &[u8]) {
+        if self.relay.live && self.relay.online {
+            self.relay.conn.send(&net_tunnel::ws_message(true, .Text, text));
+        }
+    }
+
+    fn relay_allow(&mut self, public: &[u8]) {
+        mut msg := own(b"allow ");
+        msg.append(&net_tunnel::b64url(public));
+        self.relay_control(&msg);
+    }
+
+    fn relay_sync_ticket(&mut self) {
+        ticket := self.current_ticket();
+        mut msg := own(b"ticket ");
+        if ticket.len() == 0 {
+            msg.push(45);
+        } else {
+            msg.append(&ticket);
+        }
+        self.relay_control(&msg);
+    }
+
+    fn relay_down(&mut self) {
+        if self.relay.live {
+            self.relay.conn.close();
+        }
+        self.relay.live = false;
+        self.relay.online = false;
+        self.relay.upgrading = false;
+        for i in self.peers.len() {
+            if self.peers[i].wire == WIRE_RELAY {
+                self.peers[i].closed = true;
+            }
+        }
+    }
+
+    fn relay_on_online(&mut self) {
+        self.relay.online = true;
+        self.relay.backoff_ms = RELAY_BACKOFF_MIN_MS;
+        mut publics := u8[][];
+        for d in &self.devices {
+            publics.push(d.public.copy());
+        }
+        for p in &publics {
+            self.relay_allow(p);
+        }
+        self.relay_sync_ticket();
+    }
+
+    fn relay_find(&self, chan: u64) -> u64? {
+        for i, p in &self.peers {
+            if (p.wire == WIRE_RELAY) && (p.chan == chan) && !p.closed {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn relay_on_ws(&mut self, data: &[u8]) {
+        if data.len() == 0 {
+            return;
+        }
+        match self.relay.ws.feed(data) {
+            e: net_http::WsError => {
+                self.relay_down();
+                return;
+            },
+            _ => {}
+        }
+        loop {
+            m := self.relay.ws.next() ?? break;
+            if m.opcode == .Binary {
+                if m.data.len() < 4 {
+                    continue;
+                }
+                chan := net_tunnel::get_be32(&m.data[..4]);
+                if let Some(pi) = self.relay_find(chan) {
+                    self.feed_bytes(pi, &m.data[4..]);
+                }
+            } else if m.opcode == .Text {
+                parts := m.data.split_byte(32);
+                if parts.len() < 2 {
+                    continue;
+                }
+                chan := net_tunnel::parse_dec(parts[1]) ?? continue;
+                if parts[0] == b"open" {
+                    id := self.next_peer;
+                    self.next_peer += 1;
+                    self.peers.push(new_peer(id, WIRE_RELAY, dummy_conn(), chan));
+                } else if parts[0] == b"close" {
+                    if let Some(pi) = self.relay_find(chan) {
+                        self.peers[pi].closed = true;
+                        self.peers[pi].chan = 0;
+                    }
+                }
+            } else if m.opcode == .Ping {
+                self.relay.conn.send(&net_tunnel::ws_message(true, .Pong, &m.data));
+            } else if m.opcode == .Close {
+                self.relay_down();
+                return;
+            }
+        }
+    }
+
+    fn relay_step(&mut self) {
+        if !self.relay.enabled || self.stopping {
+            return;
+        }
+        if !self.relay.live {
+            if mono_ms() >= self.relay.next_attempt_ms {
+                self.relay_connect();
+            }
+            if !self.relay.live {
+                return;
+            }
+        }
+        self.relay.conn.pump();
+        if self.relay.conn.established() {
+            data := self.relay.conn.take_rx();
+            if data.len() > 0 {
+                if self.relay.upgrading {
+                    rest := self.relay.upgrade.feed(&data);
+                    if self.relay.upgrade.done {
+                        self.relay.http_status = self.relay.upgrade.status;
+                        self.relay.upgrading = false;
+                        if !self.relay.upgrade.ok {
+                            self.relay_down();
+                            return;
+                        }
+                        self.relay_on_online();
+                        self.relay_on_ws(&rest);
+                    }
+                } else {
+                    self.relay_on_ws(&data);
+                }
+            }
+        }
+        if self.relay.live && self.relay.conn.is_dead() {
+            self.relay_down();
+        }
+    }
+
+    // ---- the poll(2) loop ----------------------------------------------------------------------
+
+    fn busy(&self) -> bool {
+        for s in &self.sessions {
+            if s.turn.active && ((s.turn.phase == PH_STREAM) || (s.turn.phase == PH_TOOLS) || (s.turn.phase == PH_ACP)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // One poll(2) round (at most `timeout_ms`, 0 while a turn is streaming) and everything it made
+    // ready. Returns false once the daemon is stopping.
+    pub fn step(&mut self, timeout_ms: u64) -> bool {
+        if self.stopping {
+            return false;
+        }
+        mut fds := i32[];
+        mut ev := u64[];
+        if self.listen_fd >= 0 {
+            fds.push(self.listen_fd.wrap_i32());
+            ev.push(net_tunnel::POLLIN);
+        }
+        if self.direct.len() > 0 {
+            fds.push(self.direct[0].fd);
+            ev.push(net_tunnel::POLLIN);
+        }
+        if self.sigfd >= 0 {
+            fds.push(self.sigfd.wrap_i32());
+            ev.push(net_tunnel::POLLIN);
+        }
+        if self.relay.live {
+            fds.push(self.relay.conn.fd());
+            ev.push(self.relay.conn.events());
+        }
+        for p in &self.peers {
+            if !p.closed && (p.wire != WIRE_RELAY) {
+                fds.push(p.conn.fd());
+                ev.push(p.conn.events());
+            }
+        }
+        for t in &self.pushes {
+            fds.push(t.job.fd());
+            ev.push(t.job.events());
+        }
+        mut timeout := timeout_ms;
+        if self.busy() {
+            timeout = 0;
+        }
+        if self.relay.enabled && !self.relay.live {
+            now := mono_ms();
+            wait := if self.relay.next_attempt_ms > now { self.relay.next_attempt_ms - now } else { 0 };
+            timeout = timeout.min(wait);
+        }
+        if self.dict.len() > 0 {
+            timeout = timeout.min(50);
+        }
+        if self.pairings.len() > 0 {
+            timeout = timeout.min(1000);
+        }
+        revents := net_tunnel::poll_fds(&fds, &ev, timeout);
+        if self.sigfd >= 0 {
+            for i, fd in &fds {
+                if (fd.i64() == self.sigfd) && (revents[i] != 0) {
+                    mut info := u8[0; 128];
+                    s := net_tunnel::TcpStream { fd: self.sigfd.wrap_i32() };
+                    s.read(&mut info);
+                    self.stopping = true;
+                }
+            }
+        }
+        if self.stopping {
+            return false;
+        }
+        self.accept_local();
+        self.accept_direct();
+        self.relay_step();
+        for i in self.peers.len() {
+            self.peer_io(i);
+        }
+        for i in self.peers.len() {
+            self.peer_inbound(i);
+        }
+        for si in self.sessions.len() {
+            self.advance_turn(si);
+        }
+        self.step_draining();
+        self.step_pushes();
+        self.step_dictation();
+        self.expire_pairings();
+        for i in self.peers.len() {
+            self.flush_peer(i);
+        }
+        self.reap_peers();
+        !self.stopping
+    }
+
+    // Runs until SIGINT/SIGTERM (via `sigfd`) or `stop`.
+    pub fn run(&mut self) {
+        while self.step(60000) {}
+        self.shutdown();
+    }
+
+    pub fn stop(&mut self) {
+        self.stopping = true;
+    }
+
+    fn accept_local(&mut self) {
+        if self.listen_fd < 0 {
+            return;
+        }
+        loop {
+            mut fd := ffi_sys::FdOut { val: -1 };
+            mut puid := ffi_sys::U32Out { val: 0 };
+            mut ppid := ffi_sys::U32Out { val: 0 };
+            mut rc: i32 = 0;
+            unsafe {
+                rc = ffi_sys::borg_ipc_accept(self.listen_fd, &mut fd, &mut puid, &mut ppid);
+            }
+            if (rc != 0) || (fd.val < 0) {
+                return;
+            }
+            unsafe {
+                ffi_sys::borg_ipc_set_nonblocking(fd.val, 1);
+            }
+            conn := net_tunnel::Conn::new(net_tunnel::TlsStream::plain(net_tunnel::TcpStream { fd: fd.val.wrap_i32() }));
+            id := self.next_peer;
+            self.next_peer += 1;
+            self.peers.push(new_peer(id, WIRE_LOCAL, conn, 0));
+        }
+    }
+
+    fn accept_direct(&mut self) {
+        if self.direct.len() == 0 {
+            return;
+        }
+        loop {
+            tcp := self.direct[0].accept() ?? return;
+            s := net_tunnel::TlsStream::server(tcp, self.tls_ctx) ?? continue;
+            id := self.next_peer;
+            self.next_peer += 1;
+            self.peers.push(new_peer(id, WIRE_DIRECT, net_tunnel::Conn::new(s), 0));
+        }
+    }
+
+    fn peer_io(&mut self, i: u64) {
+        if self.peers[i].closed || (self.peers[i].wire == WIRE_RELAY) {
+            return;
+        }
+        self.peers[i].conn.pump();
+        if self.peers[i].conn.established() {
+            data := self.peers[i].conn.take_rx();
+            if data.len() > 0 {
+                self.feed_bytes(i, &data);
+            }
+        }
+        if self.peers[i].conn.is_dead() {
+            self.peers[i].closed = true;
+        }
+    }
+
+    fn feed_bytes(&mut self, i: u64, data: &[u8]) {
+        if self.peers[i].closed {
+            return;
+        }
+        if self.peers[i].has_tunnel {
+            self.peers[i].tunnel.feed(data);
+            return;
+        }
+        self.peers[i].rx.append(data);
+        if !self.peers[i].decided {
+            rx := self.peers[i].rx.copy();
+            if rx[0] == 123 {
+                if (rx.len() < 4) && !contains(&rx, b"\n") {
+                    return;
+                }
+                second := if rx.len() > 1 { rx[1] } else { 10 };
+                handshake := (rx.len() >= 4) && (rx[3] == 0) && ((rx[2] == 1) || (rx[2] == 2));
+                if ((second == 34) || (second == 32) || (second == 9) || (second == 10) || (second == 13)) && !handshake {
+                    self.peers[i].json = true;
+                }
+            }
+            self.peers[i].decided = true;
+        }
+        if self.peers[i].json {
+            self.json_lines(i);
+            return;
+        }
+        self.try_handshake(i);
+    }
+
+    // Builds the server tunnel for the first ClientHello: the named device's own PSK and identity,
+    // or (pairing) the PSK of the live window the hello verifies under.
+    fn try_handshake(&mut self, i: u64) {
+        if self.peers[i].rx.len() < 2 {
+            return;
+        }
+        len := self.peers[i].rx[0].u64() | (self.peers[i].rx[1].u64() << 8);
+        if (len == 0) || (len > ffi_crypto::BORG_HANDSHAKE_MAX_PAIRING_MSG_LEN) {
+            self.peers[i].closed = true;
+            return;
+        }
+        if self.peers[i].rx.len() < 2 + len {
+            return;
+        }
+        msg := self.peers[i].rx[2..2 + len].copy();
+        mut suite := ffi_crypto::U16Out { val: 0 };
+        mut flags := ffi_crypto::U16Out { val: 0 };
+        mut dev := u8[0; 16];
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_crypto::borg_handshake_peek_client_hello_flags(&msg, &mut suite, &mut flags, dev.cptr_mut());
+        }
+        if rc != 0 {
+            self.peers[i].closed = true;
+            return;
+        }
+        mut keys := net_tunnel::ServerKeys { identity: self.keys.identity, psk: u8[], root_pub: self.keys.root_pub.copy(), cert_sig: self.keys.cert_sig.copy(), clients: net_tunnel::PeerIdentity[] };
+        if (flags.val & ffi_crypto::BORG_HS_FLAG_PAIRING) != 0 {
+            now := wall_ms();
+            for w in &self.pairings {
+                if w.expires_ms <= now {
+                    continue;
+                }
+                mut none := u8[];
+                mut id_len := ffi_crypto::SizeOut { val: 0 };
+                mut vr: i32 = 0;
+                unsafe {
+                    vr = ffi_crypto::borg_handshake_verify_pairing_hello(&msg, w.psk.cptr(), &mut none, &mut id_len);
+                }
+                if vr == 0 {
+                    keys.psk = w.psk.copy();
+                    break;
+                }
+            }
+            if keys.psk.len() != 32 {
+                self.peers[i].closed = true;
+                return;
+            }
+            self.peers[i].pair_psk = keys.psk.copy();
+        } else {
+            di := match self.find_device(&dev) {
+                Some(x) => x,
+                None => {
+                    self.peers[i].closed = true;
+                    return;
+                }
+            };
+            keys.psk = self.devices[di].psk.copy();
+            keys.clients.push(net_tunnel::PeerIdentity { device_id: dev.copy(), public: self.devices[di].public.copy() });
+            self.peers[i].device_id = dev.copy();
+        }
+        self.peers[i].tunnel.free();
+        self.peers[i].tunnel = net_tunnel::Tunnel::server(&keys);
+        wipe(&mut keys.psk);
+        self.peers[i].has_tunnel = true;
+        mut data := self.peers[i].rx.copy();
+        self.peers[i].rx.clear();
+        self.peers[i].tunnel.feed(&data);
+        wipe(&mut data);
+    }
+
+    fn peer_inbound(&mut self, i: u64) {
+        if self.peers[i].closed || !self.peers[i].has_tunnel {
+            return;
+        }
+        if self.peers[i].tunnel.state == .Failed {
+            self.peers[i].closed = true;
+            return;
+        }
+        if !self.peers[i].tunnel.established() {
+            return;
+        }
+        if !self.peers[i].announced {
+            self.peers[i].announced = true;
+            if self.peers[i].tunnel.pairing {
+                public := self.peers[i].tunnel.peer_public.copy();
+                mut psk := self.peers[i].pair_psk.copy();
+                wipe(&mut self.peers[i].pair_psk);
+                self.peers[i].pair_psk.clear();
+                match self.register_device(&public, &psk, b"paired device", b"owner") {
+                    id: u8[] => {
+                        self.peers[i].device_id = id;
+                    },
+                    e: DaemonError => {
+                        self.peers[i].closed = true;
+                    }
+                }
+                // Single use: the window that admitted this device closes.
+                mut w: u64 = 0;
+                while w < self.pairings.len() {
+                    if net_tunnel::ct_eq(&self.pairings[w].psk, &psk) {
+                        mut old := self.pairings.remove(w);
+                        wipe(&mut old.psk);
+                    } else {
+                        w += 1;
+                    }
+                }
+                wipe(&mut psk);
+                self.save_pairings();
+                self.relay_sync_ticket();
+            }
+        }
+        loop {
+            if self.peers[i].closed {
+                return;
+            }
+            f := self.peers[i].tunnel.recv() ?? break;
+            self.on_frame(i, &f);
+        }
+    }
+
+    fn flush_peer(&mut self, i: u64) {
+        if self.peers[i].closed {
+            return;
+        }
+        if self.peers[i].has_tunnel && self.peers[i].tunnel.established() {
+            drain_outq(&mut self.peers[i]);
+        }
+        mut units := u8[][];
+        if self.peers[i].has_tunnel {
+            loop {
+                u := self.peers[i].tunnel.poll_transmit() ?? break;
+                units.push(u);
+            }
+        }
+        if self.peers[i].wire == WIRE_RELAY {
+            chan := self.peers[i].chan;
+            for u in &units {
+                mut msg := u8[];
+                net_tunnel::put_be32(&mut msg, chan);
+                msg.append(u);
+                if self.relay.live {
+                    self.relay.conn.send(&net_tunnel::ws_message(true, .Binary, &msg));
+                }
+            }
+            if self.relay.live && (units.len() > 0) {
+                self.relay.conn.pump();
+            }
+            return;
+        }
+        for u in &units {
+            self.peers[i].conn.send(u);
+        }
+        if self.peers[i].conn.backlog() > 0 {
+            self.peers[i].conn.pump();
+        }
+    }
+
+    fn reap_peers(&mut self) {
+        mut i: u64 = 0;
+        while i < self.peers.len() {
+            if self.peers[i].closed {
+                mut p := self.peers.remove(i);
+                if p.id == self.dict_peer {
+                    self.dict_cancel();
+                }
+                if p.wire == WIRE_RELAY {
+                    if (p.chan != 0) && self.relay.live && self.relay.online {
+                        mut msg := own(b"close ");
+                        push_dec(&mut msg, p.chan);
+                        self.relay.conn.send(&net_tunnel::ws_message(true, .Text, &msg));
+                    }
+                } else {
+                    p.conn.close();
+                }
+                p.tunnel.free();
+                wipe(&mut p.pair_psk);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    // Established tunnel peers.
+    pub fn client_count(&self) -> u64 {
+        mut n: u64 = 0;
+        for p in &self.peers {
+            if !p.closed && p.has_tunnel && p.tunnel.established() {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    fn device_attached(&self, id: &[u8]) -> bool {
+        for p in &self.peers {
+            if !p.closed && p.welcomed && (p.device_id.len() == 16) && (p.device_id[..] == id) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // ---- sending -------------------------------------------------------------------------------
+
+    fn send(&mut self, i: u64, kind: borg_proto::Kind, payload: u8[]) {
+        if payload.len() == 0 {
+            return;
+        }
+        k := kind_u(kind);
+        lane := lane_of(k);
+        if self.peers[i].closed || !self.peers[i].has_tunnel || !self.peers[i].tunnel.established() {
+            return;
+        }
+        if lane == 0 {
+            self.peers[i].tunnel.send(0, k, 0, payload) ?? ();
+        } else {
+            self.peers[i].outq.push(Out { lane: lane, kind: k, stream: 1, payload: payload });
+        }
+    }
+
+    fn to_subscribers(&mut self, sid: &[u8], kind: borg_proto::Kind, payload: &u8[]) {
+        if payload.len() == 0 {
+            return;
+        }
+        for i in self.peers.len() {
+            if self.peers[i].welcomed && self.peers[i].subscribed(sid) {
+                self.send(i, kind, payload.copy());
+            }
+        }
+    }
+
+    fn to_all(&mut self, kind: borg_proto::Kind, payload: &u8[]) {
+        if payload.len() == 0 {
+            return;
+        }
+        for i in self.peers.len() {
+            if self.peers[i].welcomed {
+                self.send(i, kind, payload.copy());
+            }
+        }
+    }
+
+    fn broadcast_summary(&mut self, si: u64) {
+        payload := enc_summary(&self.sessions[si]) ?? u8[];
+        self.to_all(.SessionSummary, &payload);
+    }
+
+    fn ack(&mut self, i: u64, cmd: &[u8], status: u16, seq: u64, result: &[u8], code: u16, message: &[u8]) {
+        if cmd.len() != 16 {
+            return;
+        }
+        payload := enc_ack(cmd, status, seq, result, code, message) ?? u8[];
+        self.send(i, .CommandAck, payload);
+    }
+
+    // ---- render events -------------------------------------------------------------------------
+
+    fn next_seq(&mut self, si: u64) -> u64 {
+        self.sessions[si].view_seq += 1;
+        self.sessions[si].updated_ms = wall_ms();
+        self.sessions[si].view_seq
+    }
+
+    fn new_block_id(&mut self) -> u64 {
+        self.next_snap += 1;
+        (self.epoch << 32) | (self.next_snap & 4294967295)
+    }
+
+    fn live_index(&self, si: u64, block_id: u64) -> u64? {
+        for i, b in &self.sessions[si].blocks {
+            if b.block_id == block_id {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    // Opens a streaming block (RenderBlockDelta REPLACE carrying the block).
+    fn block_open(&mut self, si: u64, turn: u64, block: Block) -> u64 {
+        id := self.new_block_id();
+        seq := self.next_seq(si);
+        raw := self.sessions[si].raw.copy();
+        payload := enc_delta(&raw, id, seq, true, b"", &block) ?? u8[];
+        self.sessions[si].blocks.push(LiveBlock { block_id: id, turn: turn, block: block, last_seq: seq, open: true });
+        self.to_subscribers(&raw, .RenderBlockDelta, &payload);
+        id
+    }
+
+    fn block_append(&mut self, si: u64, block_id: u64, text: &[u8]) {
+        bi := self.live_index(si, block_id) ?? return;
+        mut next := "".to_string();
+        match &self.sessions[si].blocks[bi].block {
+            .Markdown(t) => {
+                next = t.bytes().text();
+            },
+            _ => {}
+        }
+        next.append(&text.text());
+        self.sessions[si].blocks[bi].block = Block::Markdown(next);
+        seq := self.next_seq(si);
+        self.sessions[si].blocks[bi].last_seq = seq;
+        raw := self.sessions[si].raw.copy();
+        payload := enc_delta(&raw, block_id, seq, false, text, &Block::Opaque(0)) ?? u8[];
+        self.to_subscribers(&raw, .RenderBlockDelta, &payload);
+    }
+
+    fn block_replace(&mut self, si: u64, block_id: u64, block: Block) {
+        bi := self.live_index(si, block_id) ?? return;
+        seq := self.next_seq(si);
+        raw := self.sessions[si].raw.copy();
+        payload := enc_delta(&raw, block_id, seq, true, b"", &block) ?? u8[];
+        self.sessions[si].blocks[bi].block = block;
+        self.sessions[si].blocks[bi].last_seq = seq;
+        self.to_subscribers(&raw, .RenderBlockDelta, &payload);
+    }
+
+    // Commits a block to the journal and fans out its RenderBlockCommit. Returns the journal seq.
+    fn block_commit(&mut self, si: u64, block_id: u64) -> u64 {
+        bi := self.live_index(si, block_id) ?? return 0;
+        if !self.sessions[si].blocks[bi].open {
+            return 0;
+        }
+        turn := self.sessions[si].blocks[bi].turn;
+        sid := self.sessions[si].sid;
+        jseq := rt_durable::commit_block(&self.store, &sid, TurnId(turn), BlockId(block_id), &self.sessions[si].blocks[bi].block) ?? Seq(0);
+        seq := self.next_seq(si);
+        self.sessions[si].blocks[bi].open = false;
+        self.sessions[si].blocks[bi].last_seq = seq;
+        payload := borg_types::encode_commit(&sid, BlockId(block_id), Seq(seq), TurnId(turn), &self.sessions[si].blocks[bi].block) ?? u8[];
+        raw := self.sessions[si].raw.copy();
+        self.to_subscribers(&raw, .RenderBlockCommit, &payload);
+        jseq.u64()
+    }
+
+    fn commit_new(&mut self, si: u64, turn: u64, block: Block) -> u64 {
+        id := self.new_block_id();
+        self.sessions[si].blocks.push(LiveBlock { block_id: id, turn: turn, block: block, last_seq: 0, open: true });
+        self.block_commit(si, id)
+    }
+
+    fn notice(&mut self, si: u64, turn: u64, level: u16, text: &[u8], code: &[u8]) -> u64 {
+        b := Block::Notice(borg_types::NoticeBlock { level: borg_proto::NoticeLevel(level), text: trunc_text(text, 4000).text(), code: trunc_text(code, 60).text() });
+        self.commit_new(si, turn, b)
+    }
+
+    fn set_state(&mut self, si: u64, state: u16, detail: &[u8]) {
+        self.sessions[si].state = state;
+        sid := self.sessions[si].sid;
+        phase := if state == borg_proto::TURN_STATE_RUNNING { "running" } else if state == borg_proto::TURN_STATE_AWAITING_APPROVAL { "waiting_approval" } else { "idle" };
+        if !self.sessions[si].archived {
+            self.store.set_session_phase(&sid, phase) ?? 0;
+        }
+        raw := self.sessions[si].raw.copy();
+        payload := enc_turn_state(&raw, self.sessions[si].turn.id, state, detail) ?? u8[];
+        self.to_all(.TurnStateChanged, &payload);
+        self.broadcast_summary(si);
+    }
+
+    // ---- subscriptions and snapshots -----------------------------------------------------------
+
+    fn subscribe(&mut self, i: u64, raw: &[u8], want_snapshot: bool, has_from: bool, from: u64) {
+        si := self.find_session(raw) ?? return;
+        if !self.peers[i].subscribed(raw) {
+            self.peers[i].subs.push(own(raw));
+        }
+        cur := self.sessions[si].view_seq;
+        base_epoch := self.epoch << 32;
+        if !want_snapshot {
+            if has_from && (from == cur) {
+                return;
+            }
+            mut reason := borg_proto::RESYNC_REASON_SEQ_GAP;
+            if from < base_epoch {
+                reason = borg_proto::RESYNC_REASON_SERVER_RESTART;
+            }
+            payload := enc_resync(raw, reason, from) ?? u8[];
+            self.send(i, .ResyncRequired, payload);
+            return;
+        }
+        incremental := has_from && (from > base_epoch) && (from <= cur);
+        mut ids := u64[];
+        mut seqs := u64[];
+        mut blocks := Block[];
+        if incremental {
+            for b in &self.sessions[si].blocks {
+                if b.last_seq > from {
+                    ids.push(b.block_id);
+                    seqs.push(b.last_seq);
+                    blocks.push(clone_block(&b.block));
+                }
+            }
+        } else {
+            sid := self.sessions[si].sid;
+            journal := rt_durable::restore_blocks(&self.store, &sid) ?? rt_durable::JournalBlock[];
+            for jb in &journal {
+                ids.push(jb.block_id.u64());
+                seqs.push(jb.seq.u64());
+                blocks.push(clone_block(&jb.block));
+            }
+            for b in &self.sessions[si].blocks {
+                if b.open {
+                    ids.push(b.block_id);
+                    seqs.push(b.last_seq);
+                    blocks.push(clone_block(&b.block));
+                }
+            }
+        }
+        snap := self.next_snap;
+        self.next_snap += 1;
+        base := if incremental { from } else { 0 };
+        self.send(i, .SnapshotBegin, enc_snap_begin(raw, snap, blocks.len(), base) ?? u8[]);
+        for k, b in &blocks {
+            self.send(i, .SnapshotChunk, enc_snap_chunk(raw, snap, k, ids[k], seqs[k], b) ?? u8[]);
+        }
+        self.send(i, .SnapshotEnd, enc_snap_end(raw, snap, cur) ?? u8[]);
+    }
+
+    // ---- the Cap'n Proto v2 command router -----------------------------------------------------
+
+    fn commit_cmd(&mut self, si: u64, cmd: &[u8], kind: u64, payload: &[u8], status: i32) -> rt_durable::CommandReply? {
+        sid := self.sessions[si].sid;
+        key := uuid_text(cmd);
+        match self.store.commit_command(&key, &sid, kind.wrap_u32(), None, payload, status, b"") {
+            r: rt_durable::CommandReply => {
+                return Some(r);
+            },
+            e: BorgError => {
+                return None;
+            }
+        }
+    }
+
+    fn on_frame(&mut self, i: u64, f: &net_tunnel::Inbound) {
+        k := f.kind.u64();
+        lane := f.lane.u64();
+        p := &f.payload;
+        if !self.peers[i].welcomed && (k != kind_u(.Hello)) && (k != kind_u(.Ping)) {
+            self.send(i, .ProtocolError, enc_protocol_error(borg_proto::ERROR_CODE_UNAUTHORIZED, true, b"Hello first", k) ?? u8[]);
+            self.peers[i].closed = true;
+            return;
+        }
+        if k == kind_u(.Hello) {
+            h := borg_proto::Hello::decode(lane, p) ?? return;
+            if (h.proto_min() > 2) || (h.proto_max() < 2) {
+                self.send(i, .ProtocolError, enc_protocol_error(borg_proto::ERROR_CODE_UNSUPPORTED_VERSION, true, b"borgd speaks protocol v2", k) ?? u8[]);
+                self.peers[i].closed = true;
+                return;
+            }
+            if self.peers[i].welcomed {
+                return;
+            }
+            self.peers[i].welcomed = true;
+            welcome := enc_welcome(&self.keys.host_id, self.epoch) ?? u8[];
+            self.send(i, .Welcome, welcome);
+            for si in self.sessions.len() {
+                summary := enc_summary(&self.sessions[si]) ?? u8[];
+                self.send(i, .SessionSummary, summary);
+            }
+            for si in self.sessions.len() {
+                raw := self.sessions[si].raw.copy();
+                for ai in self.sessions[si].approvals.len() {
+                    payload := enc_approval(&raw, &self.sessions[si].approvals[ai]) ?? u8[];
+                    self.send(i, .ApprovalRequested, payload);
+                }
+            }
+        } else if k == kind_u(.Ping) {
+            m := borg_proto::Ping::decode(lane, p) ?? return;
+            self.send(i, .Pong, enc_pong(m.nonce(), m.sent_at_ms()) ?? u8[]);
+        } else if k == kind_u(.GrantCredit) {
+            m := borg_proto::GrantCredit::decode(lane, p) ?? return;
+            l := m.lane().u64();
+            if (l >= 1) && (l <= 3) {
+                self.peers[i].credit[l] = (self.peers[i].credit[l] + m.credit_bytes().u64()).min(64 << 20);
+            }
+        } else if k == kind_u(.SubscribeSession) {
+            m := borg_proto::SubscribeSession::decode(lane, p) ?? return;
+            raw := own(m.session_id());
+            self.subscribe(i, &raw, m.want_snapshot(), m.has_from_seq(), m.from_seq());
+        } else if k == kind_u(.UnsubscribeSession) {
+            m := borg_proto::UnsubscribeSession::decode(lane, p) ?? return;
+            raw := own(m.session_id());
+            mut j: u64 = 0;
+            while j < self.peers[i].subs.len() {
+                if self.peers[i].subs[j] == raw {
+                    self.peers[i].subs.remove(j);
+                } else {
+                    j += 1;
+                }
+            }
+        } else if k == kind_u(.FocusSession) {
+            m := borg_proto::FocusSession::decode(lane, p) ?? return;
+            self.peers[i].focus = own(m.session_id());
+            if let Some(si) = self.find_session(m.session_id()) {
+                self.sessions[si].unread = 0;
+            }
+        } else if k == kind_u(.CreateSession) {
+            self.on_create_session(i, lane, p);
+        } else if k == kind_u(.ConfigureSession) {
+            self.on_configure_session(i, lane, p);
+        } else if (k == kind_u(.SendPrompt)) || (k == kind_u(.SteerTurn)) {
+            self.on_prompt(i, k, lane, p);
+        } else if k == kind_u(.CancelTurn) {
+            m := borg_proto::CancelTurn::decode(lane, p) ?? return;
+            cmd := own(m.client_cmd_id());
+            si := match self.find_session(m.session_id()) {
+                Some(x) => x,
+                None => {
+                    self.ack(i, &cmd, borg_proto::ACK_STATUS_REJECTED, 0, b"", borg_proto::ERROR_CODE_MALFORMED, b"unknown session");
+                    return;
+                }
+            };
+            r := self.commit_cmd(si, &cmd, k, b"", 0) ?? return;
+            if r.duplicate {
+                self.ack(i, &cmd, borg_proto::ACK_STATUS_DUPLICATE, r.seq.u64(), b"", 0, b"");
+                return;
+            }
+            self.cancel_turn(si, b"cancelled by user");
+            self.ack(i, &cmd, borg_proto::ACK_STATUS_ACCEPTED, r.seq.u64(), b"", 0, b"");
+        } else if k == kind_u(.ApproveAction) {
+            self.on_approve(i, lane, p);
+        } else if k == kind_u(.ProvideSecret) {
+            m := borg_proto::ProvideSecret::decode(lane, p) ?? return;
+            cmd := own(m.client_cmd_id());
+            si := match self.find_session(m.session_id()) {
+                Some(x) => x,
+                None => {
+                    self.ack(i, &cmd, borg_proto::ACK_STATUS_REJECTED, 0, b"", borg_proto::ERROR_CODE_MALFORMED, b"unknown session");
+                    return;
+                }
+            };
+            // The journal records only the request id; the secret stays in memory.
+            r := self.commit_cmd(si, &cmd, k, m.request_id(), 0) ?? return;
+            if !r.duplicate {
+                self.sessions[si].secrets.push(Secret { request_id: own(m.request_id()), value: own(m.secret()) });
+            }
+            self.ack(i, &cmd, if r.duplicate { borg_proto::ACK_STATUS_DUPLICATE } else { borg_proto::ACK_STATUS_ACCEPTED }, r.seq.u64(), b"", 0, b"");
+        } else if (k == kind_u(.UndoTo)) || (k == kind_u(.RedoTo)) {
+            self.on_undo(i, k, lane, p);
+        } else if k == kind_u(.RegisterPushToken) {
+            m := borg_proto::RegisterPushToken::decode(lane, p) ?? return;
+            cmd := own(m.client_cmd_id());
+            dev := self.peers[i].device_id.copy();
+            di := match self.find_device(&dev) {
+                Some(x) => x,
+                None => {
+                    self.ack(i, &cmd, borg_proto::ACK_STATUS_REJECTED, 0, b"", borg_proto::ERROR_CODE_UNAUTHORIZED, b"unknown device");
+                    return;
+                }
+            };
+            self.devices[di].push_provider = m.provider().u16().u64();
+            self.devices[di].push_token = own(m.token());
+            self.devices[di].push_app = m.app_id_bytes().text();
+            text := json::to_text(&jobj(json::Member[jm("provider", jint(m.provider().u16().u64())), jm("token", jstr(m.token())), jm("app_id", jstr(m.app_id_bytes())), jm("sandbox", jbool(m.sandbox()))]));
+            write_mode(&push_path(self.cfg.config_dir.bytes(), &dev), text.bytes(), MODE_SECRET);
+            self.ack(i, &cmd, borg_proto::ACK_STATUS_ACCEPTED, 0, b"", 0, b"");
+        } else if k == kind_u(.StartBlobUpload) {
+            m := borg_proto::StartBlobUpload::decode(lane, p) ?? return;
+            cmd := own(m.client_cmd_id());
+            transfer := own(m.transfer_id());
+            mut known := false;
+            for u in &self.uploads {
+                if u.transfer == transfer {
+                    known = true;
+                }
+            }
+            if !known {
+                self.uploads.push(Upload { transfer: transfer, total: m.total_len(), sha: own(m.sha256()), mime: m.mime_bytes().text(), data: u8[] });
+            }
+            self.ack(i, &cmd, borg_proto::ACK_STATUS_ACCEPTED, 0, b"", 0, b"");
+        } else if k == kind_u(.BlobChunkCmd) {
+            m := borg_proto::BlobChunkCmd::decode(lane, p) ?? return;
+            cmd := own(m.client_cmd_id());
+            mut ok := false;
+            for ui in self.uploads.len() {
+                if self.uploads[ui].transfer[..] == m.transfer_id() {
+                    off := m.offset();
+                    if off == self.uploads[ui].data.len() {
+                        self.uploads[ui].data.append(m.data());
+                        ok = true;
+                    } else if off + m.data().len() <= self.uploads[ui].data.len() {
+                        ok = true;
+                    }
+                }
+            }
+            self.ack(i, &cmd, if ok { borg_proto::ACK_STATUS_ACCEPTED } else { borg_proto::ACK_STATUS_REJECTED }, 0, b"", 0, if ok { b"" } else { b"unknown transfer or offset" });
+        } else if k == kind_u(.FinishBlobUpload) {
+            m := borg_proto::FinishBlobUpload::decode(lane, p) ?? return;
+            cmd := own(m.client_cmd_id());
+            mut status := borg_proto::ACK_STATUS_REJECTED;
+            mut why := own(b"unknown transfer");
+            mut ui: u64 = 0;
+            while ui < self.uploads.len() {
+                if self.uploads[ui].transfer[..] == m.transfer_id() {
+                    u := self.uploads.remove(ui);
+                    if (u.data.len() == u.total) && (sha256(&u.data) == u.sha) {
+                        match self.store.put_blob(&u.data, &u.mime) {
+                            h: string => {
+                                status = borg_proto::ACK_STATUS_ACCEPTED;
+                                why = h.bytes().copy();
+                            },
+                            e: BorgError => {
+                                why = e.show().bytes().copy();
+                            }
+                        }
+                    } else {
+                        why = own(b"length or sha256 mismatch");
+                    }
+                } else {
+                    ui += 1;
+                }
+            }
+            self.ack(i, &cmd, status, 0, b"", 0, &why);
+        } else if k == kind_u(.RequestBlob) {
+            m := borg_proto::RequestBlob::decode(lane, p) ?? return;
+            transfer := own(m.transfer_id());
+            bh := net_tunnel::hex(m.blob_id()).text();
+            blob := self.store.get_blob(&bh) ?? u8[];
+            total := blob.len();
+            mut off := m.offset().min(total);
+            mut end := total;
+            if m.has_max_len() {
+                end = (off + m.max_len()).min(total);
+            }
+            if off == end {
+                self.send(i, .BlobChunkEvt, enc_blob_chunk(&transfer, off, total, b"") ?? u8[]);
+            }
+            while off < end {
+                n := (end - off).min(net_tunnel::BLOB_CHUNK_DATA);
+                self.send(i, .BlobChunkEvt, enc_blob_chunk(&transfer, off, total, &blob[off..off + n]) ?? u8[]);
+                off += n;
+            }
+        } else if k == kind_u(.ListSessions) {
+            for si in self.sessions.len() {
+                summary := enc_summary(&self.sessions[si]) ?? u8[];
+                self.send(i, .SessionSummary, summary);
+            }
+        } else if k == kind_u(.SearchSessions) {
+            m := borg_proto::SearchSessions::decode(lane, p) ?? return;
+            payload := self.search_results(m.request_id(), m.query_bytes(), m.limit().u64()) ?? u8[];
+            self.send(i, .SearchResults, payload);
+        } else if (k == kind_u(.ControlGoal)) || (k == kind_u(.UpdatePlan)) {
+            self.on_goal_plan(i, k, lane, p);
+        } else if k == kind_u(.TokenRefresh) {
+        } else {
+            // Mutating commands this daemon does not serve are refused explicitly so the client's
+            // outbox retires them instead of replaying forever.
+            if let Some(info) = borg_proto::message_info(k) {
+                if info.mutating {
+                    msg := borg_proto::decode_frame(k, lane, p) ?? return;
+                    cmd := own(msg.root().data_bytes(0));
+                    self.ack(i, &cmd, borg_proto::ACK_STATUS_REJECTED, 0, b"", borg_proto::ERROR_CODE_UNKNOWN_KIND, b"not supported by this borgd");
+                }
+            }
+        }
+    }
+
+    fn search_results(&mut self, request_id: &[u8], query: &[u8], limit: u64) -> borg_proto::Status!u8[] {
+        mut lim := limit;
+        if (lim == 0) || (lim > 100) {
+            lim = 20;
+        }
+        qt := query.text();
+        hits := self.store.search(&qt, None, lim.wrap_u32()) ?? rt_durable::SearchHit[];
+        mut b := borg_proto::Builder::new();
+        m := borg_proto::SearchResultsBuilder::init_root(&mut b)?;
+        m.set_request_id(&mut b, request_id)?;
+        list := m.init_hits(&mut b, hits.len())?;
+        for k, h in &hits {
+            e := list.get(k)?;
+            e.set_session_id(&mut b, h.session.uuid.as_slice())?;
+            mut title := own(b"");
+            if let Some(si) = self.find_session(h.session.uuid.as_slice()) {
+                title = self.sessions[si].title.bytes().copy();
+            }
+            e.set_title(&mut b, &trunc_text(&title, 250))?;
+            e.set_snippet(&mut b, &trunc_text(h.snippet.bytes(), 1000))?;
+            e.set_updated_at_ms(&mut b, wall_ms())?;
+            e.set_score(&mut b, (hits.len() - k).wrap_u32())?;
+        }
+        m.set_total(&mut b, hits.len().wrap_u32())?;
+        b.finish(kind_u(.SearchResults))?;
+        own(b.bytes())
+    }
+
+    // ControlGoal / UpdatePlan: the durable goal and plan of the session (rt_subagents).
+    fn on_goal_plan(&mut self, i: u64, k: u64, lane: u64, p: &u8[]) {
+        goal := k == kind_u(.ControlGoal);
+        mut cmd := u8[];
+        mut raw := u8[];
+        mut action: u16 = 0;
+        mut objective := u8[];
+        mut expected: u64 = 0;
+        mut items := rt_subagents::PlanItemInput[];
+        if goal {
+            m := borg_proto::ControlGoal::decode(lane, p) ?? return;
+            cmd = own(m.client_cmd_id());
+            raw = own(m.session_id());
+            action = m.action().u16();
+            objective = own(m.objective_bytes());
+        } else {
+            m := borg_proto::UpdatePlan::decode(lane, p) ?? return;
+            cmd = own(m.client_cmd_id());
+            raw = own(m.session_id());
+            expected = m.expected_revision();
+            list := m.items();
+            for n in list.len() {
+                it := list.get(n);
+                mut id: Uuid? = None;
+                if let Some(u) = Uuid::from_slice(it.item_id()) {
+                    if !u.is_nil() {
+                        id = Some(u);
+                    }
+                }
+                status := rt_subagents::PlanStatus::parse(plan_status_name(it.status().u16()).bytes()) ?? rt_subagents::PlanStatus::Pending;
+                items.push(rt_subagents::PlanItemInput { id: id, content: it.content_bytes().text(), status: status });
+            }
+        }
+        si := match self.find_session(&raw) {
+            Some(x) => x,
+            None => {
+                self.ack(i, &cmd, borg_proto::ACK_STATUS_REJECTED, 0, b"", borg_proto::ERROR_CODE_MALFORMED, b"unknown session");
+                return;
+            }
+        };
+        r := self.commit_cmd(si, &cmd, k, &objective, 0) ?? return;
+        if r.duplicate {
+            self.ack(i, &cmd, borg_proto::ACK_STATUS_DUPLICATE, r.seq.u64(), b"", 0, b"");
+            return;
+        }
+        sid := self.sessions[si].sid;
+        mut text := u8[];
+        mut ok := true;
+        if goal {
+            ot := objective.text();
+            res := if action == borg_proto::GOAL_ACTION_SET {
+                self.goals.create_goal(&sid, &ot, None)
+            } else if action == borg_proto::GOAL_ACTION_PAUSE {
+                self.goals.update_goal(&sid, .Blocked, false)
+            } else if action == borg_proto::GOAL_ACTION_RESUME {
+                self.goals.update_goal(&sid, .Active, true)
+            } else {
+                self.goals.update_goal(&sid, .Complete, false)
+            };
+            match res {
+                g: rt_subagents::Goal => {
+                    text = f"Goal ({g.status.u8()}): {g.objective}".bytes().copy();
+                },
+                e: BorgError => {
+                    ok = false;
+                    text = e.show().bytes().copy();
+                }
+            }
+        } else {
+            exp: u64? = if expected == 0 { None } else { Some(expected) };
+            match self.goals.update_plan(&sid, &items, exp) {
+                snap: rt_subagents::PlanSnapshot => {
+                    text = f"Plan revision {snap.revision}: {snap.items.len()} item(s).".bytes().copy();
+                },
+                e: rt_subagents::PlanError => {
+                    ok = false;
+                    text = own(b"plan update refused (stale revision or invalid item)");
+                }
+            }
+        }
+        if ok {
+            turn := self.sessions[si].turn.id;
+            code := if goal { b"goal" } else { b"plan" };
+            self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, &text, code);
+        }
+        self.ack(i, &cmd, if ok { borg_proto::ACK_STATUS_ACCEPTED } else { borg_proto::ACK_STATUS_REJECTED }, r.seq.u64(), b"", 0, if ok { b"" } else { &text });
+    }
+
+    fn on_create_session(&mut self, i: u64, lane: u64, p: &u8[]) {
+        m := borg_proto::CreateSession::decode(lane, p) ?? return;
+        cmd := own(m.client_cmd_id());
+        existed := self.find_session(&cmd).is_some();
+        si := match self.create_session(&cmd, m.cwd_bytes(), m.title_bytes(), m.provider_bytes(), m.model_bytes()) {
+            x: u64 => x,
+            e: DaemonError => {
+                self.ack(i, &cmd, borg_proto::ACK_STATUS_REJECTED, 0, b"", borg_proto::ERROR_CODE_INTERNAL, e.message.bytes());
+                return;
+            }
+        };
+        r := self.commit_cmd(si, &cmd, kind_u(.CreateSession), m.cwd_bytes(), 0) ?? return;
+        status := if r.duplicate || existed { borg_proto::ACK_STATUS_DUPLICATE } else { borg_proto::ACK_STATUS_ACCEPTED };
+        self.ack(i, &cmd, status, r.seq.u64(), &cmd, 0, b"");
+    }
+
+    fn on_configure_session(&mut self, i: u64, lane: u64, p: &u8[]) {
+        m := borg_proto::ConfigureSession::decode(lane, p) ?? return;
+        cmd := own(m.client_cmd_id());
+        si := match self.find_session(m.session_id()) {
+            Some(x) => x,
+            None => {
+                self.ack(i, &cmd, borg_proto::ACK_STATUS_REJECTED, 0, b"", borg_proto::ERROR_CODE_MALFORMED, b"unknown session");
+                return;
+            }
+        };
+        r := self.commit_cmd(si, &cmd, kind_u(.ConfigureSession), b"", 0) ?? return;
+        if r.duplicate {
+            self.ack(i, &cmd, borg_proto::ACK_STATUS_DUPLICATE, r.seq.u64(), b"", 0, b"");
+            return;
+        }
+        sid := self.sessions[si].sid;
+        if m.has_provider() || m.has_model() {
+            if m.has_provider() {
+                self.sessions[si].provider = m.provider_bytes().text();
+            }
+            if m.has_model() {
+                self.sessions[si].model = m.model_bytes().text();
+            }
+            prov := self.sessions[si].provider.bytes().text();
+            model := self.sessions[si].model.bytes().text();
+            self.store.set_session_model(&sid, &prov, &model) ?? 0;
+        }
+        if m.has_title() {
+            self.sessions[si].title = m.title_bytes().text();
+            self.store.set_session_title(&sid, m.title(), true) ?? 0;
+        }
+        if m.has_archived() {
+            self.sessions[si].archived = m.archived();
+            self.store.set_session_phase(&sid, if m.archived() { "closed" } else { "idle" }) ?? 0;
+        }
+        self.broadcast_summary(si);
+        self.ack(i, &cmd, borg_proto::ACK_STATUS_ACCEPTED, r.seq.u64(), b"", 0, b"");
+    }
+
+    fn on_prompt(&mut self, i: u64, k: u64, lane: u64, p: &u8[]) {
+        steer := k == kind_u(.SteerTurn);
+        mut cmd := u8[];
+        mut raw := u8[];
+        mut text := u8[];
+        if steer {
+            m := borg_proto::SteerTurn::decode(lane, p) ?? return;
+            cmd = own(m.client_cmd_id());
+            raw = own(m.session_id());
+            text = own(m.text_bytes());
+        } else {
+            m := borg_proto::SendPrompt::decode(lane, p) ?? return;
+            cmd = own(m.client_cmd_id());
+            raw = own(m.session_id());
+            text = own(m.text_bytes());
+        }
+        si := match self.find_session(&raw) {
+            Some(x) => x,
+            None => {
+                self.ack(i, &cmd, borg_proto::ACK_STATUS_REJECTED, 0, b"", borg_proto::ERROR_CODE_MALFORMED, b"unknown session");
+                return;
+            }
+        };
+        r := match self.commit_cmd(si, &cmd, k, &text, 0) {
+            Some(x) => x,
+            None => {
+                self.ack(i, &cmd, borg_proto::ACK_STATUS_REJECTED, 0, b"", borg_proto::ERROR_CODE_INTERNAL, b"journal write failed");
+                return;
+            }
+        };
+        if r.duplicate {
+            self.ack(i, &cmd, borg_proto::ACK_STATUS_DUPLICATE, r.seq.u64(), b"", 0, b"");
+            return;
+        }
+        self.ack(i, &cmd, borg_proto::ACK_STATUS_ACCEPTED, r.seq.u64(), b"", 0, b"");
+        self.submit_prompt(si, &text, steer);
+    }
+
+    // Records the user's message and starts, queues or steers the session's turn.
+    pub fn submit_prompt(&mut self, si: u64, text: &[u8], steer: bool) {
+        self.sessions[si].preview = trunc_text(text, 200).text();
+        turn := if self.sessions[si].turn.active { self.sessions[si].turn.id } else { self.sessions[si].next_turn };
+        self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, text, b"user_prompt");
+        if self.sessions[si].turn.active {
+            if steer {
+                self.steer_turn(si, text);
+            } else {
+                self.sessions[si].queue.push(text.text());
+            }
+            return;
+        }
+        self.start_turn(si, text);
+    }
+
+    // ---- turns ---------------------------------------------------------------------------------
+
+    fn is_acp(&self, si: u64) -> bool {
+        p := &self.sessions[si].provider;
+        (p == "gemini") || (p == "acp") || (p == "antigravity")
+    }
+
+    fn start_turn(&mut self, si: u64, text: &[u8]) {
+        id := self.sessions[si].next_turn;
+        self.sessions[si].next_turn += 1;
+        self.sessions[si].turn = idle_turn();
+        self.sessions[si].turn.active = true;
+        self.sessions[si].turn.id = id;
+        self.sessions[si].undo.begin_turn_capture();
+        ut := text.text();
+        self.record(si, rt_context::ContextMessage::text(.User, &ut));
+        self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"");
+        if self.is_acp(si) {
+            self.sessions[si].turn.phase = PH_ACP;
+            match self.acp_prompt(si, text) {
+                e: DaemonError => {
+                    self.fail_turn(si, e.message.bytes());
+                },
+                _ => {}
+            }
+            return;
+        }
+        self.open_stream(si);
+    }
+
+    fn record(&mut self, si: u64, msg: rt_context::ContextMessage) {
+        key := self.sessions[si].key.bytes().text();
+        st := self.ctx_store;
+        recorded := match self.sessions[si].projector.record(st, &key, msg.clone()) {
+            e: BorgError => false,
+            _ => true
+        };
+        if !recorded {
+            self.sessions[si].projector.push(msg);
+        }
+    }
+
+    fn history(&self, si: u64) -> prov_types::Message[] {
+        mut out := prov_types::Message[];
+        for m in &self.sessions[si].projector.history {
+            role := if m.role == .Assistant { prov_types::Role::Assistant } else { prov_types::Role::User };
+            mut parts := prov_types::ContentPart[];
+            if m.role == .CompactionSummary {
+                parts.push(prov_types::ContentPart::Text("<conversation-summary>".to_string()));
+            }
+            for part in &m.parts {
+                match part {
+                    .Text(t) => {
+                        if t.len() > 0 {
+                            parts.push(prov_types::ContentPart::Text(t.bytes().text()));
+                        }
+                    },
+                    .Thinking(t) => {
+                        if t.signature.len() > 0 {
+                            parts.push(prov_types::ContentPart::Thinking(prov_types::ThinkingPart { text: t.text.bytes().text(), signature: t.signature.bytes().text() }));
+                        }
+                    },
+                    .ToolUse(u) => {
+                        input := prov_types::parse_json(u.args_json.bytes()) ?? jobj(json::Member[]);
+                        parts.push(prov_types::ContentPart::ToolUse(prov_types::ToolUsePart { id: u.call_id.bytes().text(), name: u.tool_name.bytes().text(), input: input }));
+                    },
+                    .ToolOutput(o) => {
+                        parts.push(prov_types::ContentPart::ToolResult(prov_types::ToolResultPart { tool_use_id: o.call_id.bytes().text(), content: o.content.bytes().text(), is_error: o.is_error }));
+                    },
+                    .ImageRef(_) => {}
+                }
+            }
+            if parts.len() == 0 {
+                continue;
+            }
+            n := out.len();
+            if (n > 0) && (out[n - 1].role == role) {
+                for part in parts {
+                    out[n - 1].content.push(part);
+                }
+            } else {
+                out.push(prov_types::Message { role: role, content: parts });
+            }
+        }
+        out
+    }
+
+    fn turn_request(&self, si: u64) -> prov_types::TurnRequest {
+        prefix := static_prefix(&self.prefix_tools);
+        mut tools := prov_types::ToolSpec[];
+        for t in &self.prefix_tools {
+            tools.push(prov_types::ToolSpec { name: t.name.bytes().text(), description: t.description.bytes().text(), input_schema: prov_types::parse_json(t.input_schema_json.bytes()) ?? jobj(json::Member[]) });
+        }
+        prov_types::TurnRequest {
+            model: self.sessions[si].model.bytes().text(),
+            system: prefix.system_prompt.bytes().text(),
+            messages: self.history(si),
+            tools: tools,
+            thinking: prov_types::ThinkingConfig { mode: .Off, effort: "".to_string(), budget_tokens: 0 },
+            max_tokens: 8192,
+            cache: .Ephemeral,
+            session_id: self.sessions[si].key.bytes().text(),
+            request_id: uuid_text(&new_uuid()),
+            prompt_cache_key: prefix.cache_key()
+        }
+    }
+
+    fn build_http(&self, si: u64) -> DaemonError!(prov_router::Family, prov_types::HttpRequest) {
+        req := self.turn_request(si);
+        auth := match prov_auth::AuthManager::load(self.auth_env()) {
+            a: prov_auth::AuthManager => a,
+            e: prov_auth::AuthError => {
+                return derr(f"credentials: {e.message()}".bytes());
+            }
+        };
+        base := self.cfg.provider_base.bytes().copy();
+        p := self.sessions[si].provider.bytes().text();
+        now := prov_auth::now_ms();
+        if (p == "openai") || (p == "codex") {
+            cred := match auth.resolve(.OpenAI, now) {
+                c: prov_auth::Credential => c,
+                e: prov_auth::AuthError => {
+                    return derr(f"OpenAI credentials: {e.message()}".bytes());
+                }
+            };
+            route := prov_router::responses_route(&cred) ?? return derr(b"OpenAI route");
+            mut http := prov_openai::build_responses_request(&req, &route);
+            if base.len() > 0 {
+                http = prov_router::with_base(http, &base);
+            }
+            return (prov_router::Family::Responses, http);
+        }
+        if (p == "opencode-go") || (p == "opencode") {
+            cred := match auth.resolve(.OpenCodeGo, now) {
+                c: prov_auth::Credential => c,
+                e: prov_auth::AuthError => {
+                    return derr(f"OpenCode Go credentials: {e.message()}".bytes());
+                }
+            };
+            mut route := prov_router::opencode_go_route(&cred) ?? return derr(b"OpenCode Go route");
+            if base.len() > 0 {
+                route.base_url = f"{base.text()}/v1";
+            }
+            return (prov_router::Family::Chat, prov_openai::build_chat_request(&req, &route));
+        }
+        cred := match auth.resolve(.Claude, now) {
+            c: prov_auth::Credential => c,
+            e: prov_auth::AuthError => {
+                return derr(f"Claude credentials: {e.message()}".bytes());
+            }
+        };
+        mut route := prov_router::anthropic_route(&cred) ?? return derr(b"Claude route");
+        mut http := prov_anthropic::build_request(&req, &route);
+        if base.len() > 0 {
+            http = prov_router::with_base(http, &base);
+        }
+        (prov_router::Family::Anthropic, http)
+    }
+
+    fn auth_env(&self) -> prov_auth::EnvVars {
+        mut env := prov_auth::EnvVars::from_process();
+        for h in &self.cfg.env {
+            env.set(h.name.bytes(), h.value.bytes());
+        }
+        env
+    }
+
+    // Folds old history into a summary once the context nears the window. The static prefix (system
+    // prompt and tool schemas) is never touched, so the provider's prompt cache keeps hitting.
+    fn maybe_compact(&mut self, si: u64) {
+        if self.sessions[si].compaction.len() == 0 {
+            return;
+        }
+        total := self.sessions[si].projector.total_tokens();
+        mut mgr := self.sessions[si].compaction.remove(0);
+        pressure := mgr.observe(total) ?? rt_context::Pressure::Nominal;
+        if pressure == .Nominal {
+            self.sessions[si].compaction.push(mgr);
+            return;
+        }
+        mut summary := "Earlier in this session the user asked:".to_string();
+        for m in &self.sessions[si].projector.history {
+            if m.role == .User {
+                for part in &m.parts {
+                    match part {
+                        .Text(t) => {
+                            if summary.len() < 4000 {
+                                summary.append("\n- ");
+                                summary.append(&trunc_text(t.bytes(), 300).text());
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+            }
+        }
+        key := self.sessions[si].key.bytes().text();
+        st := self.ctx_store;
+        ran := mgr.run(&mut self.sessions[si].projector, st, &key, &summary);
+        self.sessions[si].compaction.push(mgr);
+        match ran {
+            c: rt_context::CompactionCommit? => {
+                if let Some(done) = c {
+                    turn := self.sessions[si].turn.id;
+                    self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, f"Compacted {done.dropped_count} earlier messages ({done.before_tokens} -> {done.after_tokens} tokens).".bytes(), rt_context::COMPACTION_NOTICE_CODE.bytes());
+                }
+            },
+            e: BorgError => {}
+        }
+    }
+
+    fn open_stream(&mut self, si: u64) {
+        self.maybe_compact(si);
+        match self.build_http(si) {
+            pair: (prov_router::Family, prov_types::HttpRequest) => {
+                (family, http) := pair;
+                mut limits := prov_router::default_limits();
+                limits.connect_timeout_ms = 10000;
+                limits.read_timeout_ms = 120000;
+                policy := prov_router::RetryPolicy { max_attempts: 3, base_delay_ms: 250, max_delay_ms: 4000, max_retry_after_ms: 10000 };
+                self.sessions[si].turn.family = family;
+                self.sessions[si].turn.stream.clear();
+                self.sessions[si].turn.stream.push(prov_router::start_turn(family, http, policy, limits));
+                self.sessions[si].turn.phase = PH_STREAM;
+                self.sessions[si].turn.saw_done = false;
+            },
+            e: DaemonError => {
+                self.fail_turn(si, e.message.bytes());
+            }
+        }
+    }
+
+    fn advance_turn(&mut self, si: u64) {
+        if !self.sessions[si].turn.active {
+            return;
+        }
+        ph := self.sessions[si].turn.phase;
+        if ph == PH_STREAM {
+            if self.sessions[si].turn.stream.len() == 0 {
+                return;
+            }
+            mut stream := self.sessions[si].turn.stream.remove(0);
+            events := stream.next_events();
+            self.sessions[si].turn.stream.push(stream);
+            for ev in events {
+                if !self.sessions[si].turn.active || (self.sessions[si].turn.phase != PH_STREAM) {
+                    break;
+                }
+                self.on_provider_event(si, ev);
+            }
+            if self.sessions[si].turn.active && (self.sessions[si].turn.phase == PH_STREAM) && (self.sessions[si].turn.stream.len() > 0) && self.sessions[si].turn.stream[0].finished() && !self.sessions[si].turn.saw_done {
+                self.fail_turn(si, b"the provider stream ended before the turn completed");
+            }
+        } else if ph == PH_TOOLS {
+            self.run_next_tool(si);
+        } else if ph == PH_ACP {
+            self.acp_pump(si);
+        }
+    }
+
+    fn on_provider_event(&mut self, si: u64, ev: prov_types::ProviderEvent) {
+        match ev {
+            .TextDelta(t) => {
+                if t.len() == 0 {
+                    return;
+                }
+                turn := self.sessions[si].turn.id;
+                self.sessions[si].turn.text.append(&t);
+                if self.sessions[si].turn.text_block == 0 {
+                    id := self.block_open(si, turn, Block::Markdown(t.bytes().text()));
+                    self.sessions[si].turn.text_block = id;
+                } else {
+                    id := self.sessions[si].turn.text_block;
+                    self.block_append(si, id, t.bytes());
+                }
+            },
+            .ThinkingDelta(t) => {
+                self.sessions[si].turn.thinking.append(&t);
+            },
+            .ThinkingSignature(s) => {
+                self.sessions[si].turn.signature.append(&s);
+            },
+            .ToolCallDone(c) => {
+                self.sessions[si].turn.calls.push(c);
+            },
+            .TurnDone(stop) => {
+                self.sessions[si].turn.saw_done = true;
+                use_tools := (stop == .ToolUse) && (self.sessions[si].turn.calls.len() > 0) && !self.is_acp(si);
+                self.finish_step(si, use_tools, stop == .Cancelled);
+            },
+            .ProviderError(f) => {
+                self.fail_turn(si, f"{f.code}: {f.message}".bytes());
+            },
+            .RateLimited(r) => {
+                self.fail_turn(si, f"rate limited ({r.code}): {r.message}".bytes());
+            },
+            _ => {}
+        }
+    }
+
+    // Commits the step's streamed text and records the assistant message.
+    fn close_step(&mut self, si: u64, with_calls: bool) {
+        id := self.sessions[si].turn.text_block;
+        if id != 0 {
+            self.block_commit(si, id);
+            self.sessions[si].turn.text_block = 0;
+        }
+        mut parts := rt_context::ContextPart[];
+        if self.sessions[si].turn.signature.len() > 0 {
+            parts.push(rt_context::ContextPart::Thinking(rt_context::ThinkingPart { text: self.sessions[si].turn.thinking.bytes().text(), signature: self.sessions[si].turn.signature.bytes().text(), encrypted_content: "".to_string() }));
+        }
+        if self.sessions[si].turn.text.len() > 0 {
+            parts.push(rt_context::ContextPart::Text(self.sessions[si].turn.text.bytes().text()));
+        }
+        if with_calls {
+            for c in &self.sessions[si].turn.calls {
+                parts.push(rt_context::ContextPart::ToolUse(rt_context::ToolUsePart { call_id: c.id.bytes().text(), tool_name: c.name.bytes().text(), args_json: c.arguments.bytes().text() }));
+            }
+        }
+        if parts.len() > 0 {
+            self.record(si, rt_context::ContextMessage { role: .Assistant, parts: parts, seq: 0 });
+        }
+        self.sessions[si].turn.text = "".to_string();
+        self.sessions[si].turn.thinking = "".to_string();
+        self.sessions[si].turn.signature = "".to_string();
+    }
+
+    fn finish_step(&mut self, si: u64, use_tools: bool, cancelled: bool) {
+        self.close_step(si, use_tools);
+        self.retire_stream(si);
+        if use_tools {
+            self.sessions[si].turn.phase = PH_TOOLS;
+            self.sessions[si].turn.call_index = 0;
+            self.sessions[si].turn.results.clear();
+            return;
+        }
+        if cancelled {
+            self.complete_turn(si, borg_proto::TURN_STATE_CANCELLED, b"cancelled");
+        } else {
+            self.complete_turn(si, borg_proto::TURN_STATE_COMPLETED, b"");
+        }
+    }
+
+    // A finished stream is dropped; an unfinished one keeps draining in the background so its
+    // connection closes (TurnStream has no explicit close).
+    fn retire_stream(&mut self, si: u64) {
+        while self.sessions[si].turn.stream.len() > 0 {
+            s := self.sessions[si].turn.stream.remove(0);
+            if !s.finished() {
+                self.draining.push(s);
+            }
+        }
+    }
+
+    fn step_draining(&mut self) {
+        mut i: u64 = 0;
+        while i < self.draining.len() {
+            if self.draining[i].finished() {
+                self.draining.remove(i);
+            } else {
+                self.draining[i].next_events();
+                i += 1;
+            }
+        }
+    }
+
+    fn fail_turn(&mut self, si: u64, why: &[u8]) {
+        if !self.sessions[si].turn.active {
+            return;
+        }
+        turn := self.sessions[si].turn.id;
+        self.close_step(si, false);
+        self.retire_stream(si);
+        self.notice(si, turn, borg_proto::NOTICE_LEVEL_ERROR, why, b"turn_failed");
+        self.complete_turn(si, borg_proto::TURN_STATE_FAILED, why);
+    }
+
+    fn complete_turn(&mut self, si: u64, state: u16, detail: &[u8]) {
+        turn := self.sessions[si].turn.id;
+        if self.sessions[si].undo.captured() > 0 {
+            sid := self.sessions[si].sid;
+            head := match self.store.get_session(&sid) {
+                info: rt_durable::SessionInfo => info.head_seq,
+                e: BorgError => Seq(0)
+            };
+            committed := self.sessions[si].undo.commit_checkpoint(&self.store, &sid, TurnId(turn), head);
+            match committed {
+                cp: u64? => {
+                    if let Some(id) = cp {
+                        self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, f"Checkpoint {id}: the files this turn changed can be undone.".bytes(), b"undo_checkpoint");
+                    }
+                },
+                e: BorgError => {
+                    self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, f"undo checkpoint failed: {e.show()}".bytes(), b"undo_error");
+                }
+            }
+        }
+        self.sessions[si].turn.active = false;
+        self.sessions[si].turn.phase = PH_IDLE;
+        mut ai: u64 = 0;
+        while ai < self.sessions[si].approvals.len() {
+            if (self.sessions[si].approvals[ai].kind != 2) && (self.sessions[si].approvals[ai].turn == turn) {
+                self.sessions[si].approvals.remove(ai);
+            } else {
+                ai += 1;
+            }
+        }
+        self.sessions[si].unread += 1;
+        self.turns_completed += 1;
+        self.set_state(si, state, detail);
+        kind := if state == borg_proto::TURN_STATE_COMPLETED { ffi_push::BORG_WAKE_TURN_DONE } else { ffi_push::BORG_WAKE_AGENT_BLOCKED };
+        self.wake_offline(si, kind, 0);
+        if self.sessions[si].queue.len() > 0 {
+            next := self.sessions[si].queue.remove(0);
+            self.start_turn(si, next.bytes());
+        }
+    }
+
+    pub fn cancel_turn(&mut self, si: u64, why: &[u8]) -> bool {
+        if !self.sessions[si].turn.active {
+            return false;
+        }
+        turn := self.sessions[si].turn.id;
+        if self.sessions[si].turn.phase == PH_ACP && (self.sessions[si].acp.len() > 0) {
+            mut proc := self.sessions[si].acp.remove(0);
+            line := proc.client.cancel();
+            proc.child.write_line(line.bytes()) ?? ();
+            self.sessions[si].acp.push(proc);
+        }
+        self.close_step(si, false);
+        self.retire_stream(si);
+        self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, why, b"turn_cancelled");
+        self.complete_turn(si, borg_proto::TURN_STATE_CANCELLED, why);
+        true
+    }
+
+    // SteerTurn (L0): the in-flight step stops where it is, its visible text stays in history and
+    // the steer becomes the next user message of the same turn.
+    fn steer_turn(&mut self, si: u64, text: &[u8]) {
+        if self.sessions[si].turn.phase == PH_ACP {
+            if self.sessions[si].acp.len() == 0 {
+                return;
+            }
+            mut proc := self.sessions[si].acp.remove(0);
+            r := proc.steer(text, prov_router::STEER_DRAIN_MS);
+            self.sessions[si].acp.push(proc);
+            id := self.sessions[si].turn.text_block;
+            if id != 0 {
+                self.block_commit(si, id);
+                self.sessions[si].turn.text_block = 0;
+            }
+            self.sessions[si].turn.text = "".to_string();
+            ut := text.text();
+        self.record(si, rt_context::ContextMessage::text(.User, &ut));
+            match r {
+                events: prov_acp::AcpEvent[] => {
+                    // The cancelled prompt's own end is not the turn's end: the steer continues it.
+                    for ev in events {
+                        if !is_turn_done(&ev) {
+                            self.on_acp_event(si, ev);
+                        }
+                    }
+                },
+                e: prov_router::NetError => {
+                    self.fail_turn(si, f"steer: {e.message}".bytes());
+                }
+            }
+            return;
+        }
+        ph := self.sessions[si].turn.phase;
+        if ph == PH_STREAM {
+            self.close_step(si, false);
+            self.retire_stream(si);
+            self.sessions[si].turn.calls.clear();
+        } else if (ph == PH_TOOLS) || (ph == PH_APPROVAL) {
+            // Every announced call needs its result; the ones not run are reported interrupted.
+            n := self.sessions[si].turn.calls.len();
+            mut k := self.sessions[si].turn.results.len();
+            while k < n {
+                id := self.sessions[si].turn.calls[k].id.bytes().text();
+                self.sessions[si].turn.results.push(ToolResult { id: id, content: "interrupted: the user steered the turn".to_string(), is_error: true });
+                k += 1;
+            }
+            self.record_results(si);
+            turn := self.sessions[si].turn.id;
+            mut ai: u64 = 0;
+            while ai < self.sessions[si].approvals.len() {
+                if (self.sessions[si].approvals[ai].kind == 0) && (self.sessions[si].approvals[ai].turn == turn) {
+                    self.sessions[si].approvals.remove(ai);
+                } else {
+                    ai += 1;
+                }
+            }
+        }
+        ut := text.text();
+        self.record(si, rt_context::ContextMessage::text(.User, &ut));
+        self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
+        self.open_stream(si);
+    }
+
+    fn record_results(&mut self, si: u64) {
+        mut parts := rt_context::ContextPart[];
+        for r in &self.sessions[si].turn.results {
+            parts.push(rt_context::ContextPart::ToolOutput(rt_context::ToolOutputPart { call_id: r.id.bytes().text(), content: r.content.bytes().text(), is_error: r.is_error, truncated: false }));
+        }
+        self.sessions[si].turn.results.clear();
+        self.sessions[si].turn.calls.clear();
+        self.sessions[si].turn.call_index = 0;
+        if parts.len() > 0 {
+            self.record(si, rt_context::ContextMessage { role: .ToolResult, parts: parts, seq: 0 });
+        }
+    }
+
+    // ---- tools ---------------------------------------------------------------------------------
+
+    fn run_next_tool(&mut self, si: u64) {
+        idx := self.sessions[si].turn.call_index;
+        if idx >= self.sessions[si].turn.calls.len() {
+            self.record_results(si);
+            self.sessions[si].turn.steps += 1;
+            if self.sessions[si].turn.steps >= MAX_TOOL_STEPS {
+                self.fail_turn(si, b"tool step limit reached");
+                return;
+            }
+            self.open_stream(si);
+            return;
+        }
+        c := clone_call(&self.sessions[si].turn.calls[idx]);
+        cwd := self.sessions[si].cwd.bytes().copy();
+        policy := tool_registry::PermissionPolicy::new(self.cfg.permission, &cwd);
+        args := prov_types::parse_json(c.arguments.bytes()) ?? jobj(json::Member[]);
+        mut paths := string[];
+        path := jget_str(&args, b"path");
+        if path.len() > 0 {
+            paths.push(resolve_path(&cwd, path.bytes()).text());
+        }
+        call := tool_registry::ToolCall { tool: c.name.bytes().text(), effect: tool_effect(c.name.bytes()), paths: paths, consequential: tool_registry::is_consequential_name(c.name.bytes()) };
+        match policy.evaluate(&call) {
+            .Allow => {
+                r := self.execute_tool(si, &c);
+                self.sessions[si].turn.results.push(r);
+                self.sessions[si].turn.call_index += 1;
+            },
+            .Deny(why) => {
+                self.sessions[si].turn.results.push(ToolResult { id: c.id.bytes().text(), content: f"denied: {why}", is_error: true });
+                self.sessions[si].turn.call_index += 1;
+            },
+            .RequireApproval(req) => {
+                turn := self.sessions[si].turn.id;
+                mut detail := f"{c.name} {c.arguments}";
+                if req.reason.len() > 0 {
+                    detail = f"{req.reason}\n{c.name} {c.arguments}";
+                }
+                risk := if req.needs_human_token { borg_proto::RISK_LEVEL_HIGH } else { borg_proto::RISK_LEVEL_MEDIUM };
+                a := self.new_approval(turn, f"Run {c.name}?".bytes(), detail.bytes(), c.name.bytes(), risk, 0, clone_call(&c));
+                self.raise_approval(si, a);
+            }
+        }
+    }
+
+    fn new_approval(&mut self, turn: u64, title: &[u8], detail: &[u8], tool: &[u8], risk: u16, kind: u8, call: prov_types::ToolCall) -> Approval {
+        id := new_uuid();
+        hash := tool_registry::action_hash(&id, call.id.bytes(), tool, call.arguments.bytes()) ?? [0; 32];
+        mac := self.verifier.approval_mac(&hash);
+        mut token := u8[];
+        for b in mac {
+            token.push(b);
+        }
+        Approval { approval_id: id, token: token, action_hash: hash, turn: turn, title: trunc_text(title, 250).text(), detail: trunc_text(detail, 8000).text(), tool: trunc_text(tool, 120).text(), risk: risk, expires_ms: wall_ms() + APPROVAL_TTL_MS, kind: kind, call: call, acp: prov_acp::PermissionRequest[], effect_id: "".to_string() }
+    }
+
+    fn raise_approval(&mut self, si: u64, a: Approval) {
+        raw := self.sessions[si].raw.copy();
+        payload := enc_approval(&raw, &a) ?? u8[];
+        aid := a.approval_id.copy();
+        self.sessions[si].approvals.push(a);
+        self.sessions[si].turn.phase = PH_APPROVAL;
+        self.to_all(.ApprovalRequested, &payload);
+        self.set_state(si, borg_proto::TURN_STATE_AWAITING_APPROVAL, b"approval required");
+        mut id64: u64 = 0;
+        for k in 8 {
+            id64 = (id64 << 8) | aid[8 + k].u64();
+        }
+        self.wake_offline(si, ffi_push::BORG_WAKE_APPROVAL_NEEDED, id64);
+    }
+
+    pub fn pending_approvals(&self, si: u64) -> u64 {
+        self.sessions[si].approvals.len()
+    }
+
+    fn tool_context(&self, si: u64) -> tool_builtins::ToolError!tool_builtins::ToolContext {
+        tool_builtins::new_context(self.sessions[si].cwd.bytes(), .FullAccess)
+    }
+
+    // Runs one tool call (after the permission gate) inside the durable effect sandwich, feeding
+    // the undo engine before and after every file mutation, and renders it as a ToolCallCard.
+    fn execute_tool(&mut self, si: u64, c: &prov_types::ToolCall) -> ToolResult {
+        turn := self.sessions[si].turn.id;
+        name := c.name.bytes().text();
+        started := mono_ms();
+        card := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(c.id.bytes(), 120).text(), tool_name: trunc_text(name.bytes(), 120).text(), status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_RUNNING), summary: trunc_text(c.arguments.bytes(), 1000).text(), exit_code: None, duration_ms: None });
+        block := self.block_open(si, turn, card);
+        args := prov_types::parse_json(c.arguments.bytes()) ?? jobj(json::Member[]);
+        effect := tool_effect(name.bytes());
+        side_effect := (effect != .ReadOnly);
+        sid := self.sessions[si].sid;
+        mut handle: rt_durable::EffectHandle[] = [];
+        if side_effect {
+            class := if (name == "write_file") || (name == "edit_file") { rt_durable::ReplayClass::Compensatable } else { rt_durable::ReplayClass::NonIdempotent };
+            pre := jget_str(&args, b"path");
+            eid := uuid_text(&new_uuid());
+            match rt_durable::effect_log_intent(&self.store, &eid, &sid, TurnId(turn), &name, class, c.arguments.bytes(), pre.bytes()) {
+                h: rt_durable::EffectHandle => {
+                    mut hh := h;
+                    rt_durable::effect_mark_executing(&self.store, &mut hh, 0) ?? ();
+                    handle.push(hh);
+                },
+                e: BorgError => {}
+            }
+        }
+        mut ok := false;
+        mut content := "".to_string();
+        mut exit: i32? = None;
+        cwd := self.sessions[si].cwd.bytes().copy();
+        if name == "python" {
+            (o, text) := self.run_python(si, jget_str(&args, b"code").bytes());
+            ok = o;
+            content = text;
+        } else {
+            match self.tool_context(si) {
+                ctx: tool_builtins::ToolContext => {
+                    mut target := u8[];
+                    if (name == "write_file") || (name == "edit_file") {
+                        target = resolve_path(&cwd, jget_str(&args, b"path").bytes());
+                        tgt := target.text();
+                        self.sessions[si].undo.capture_pre(&self.store, &tgt) ?? ();
+                    }
+                    reply := tool_builtins::dispatch_value(&ctx, name.bytes(), &args);
+                    if target.len() > 0 {
+                        tgt2 := target.text();
+                        self.sessions[si].undo.capture_post(&self.store, &tgt2) ?? ();
+                    }
+                    ok = reply.ok;
+                    if reply.ok {
+                        content = json::to_text(&reply.result);
+                        if let Some(code) = reply.result.get(b"exit_code") {
+                            if let Some(n) = code.as_i64() {
+                                exit = Some(n.wrap_i32());
+                                ok = n == 0;
+                            }
+                        }
+                    } else {
+                        content = reply.error.bytes().text();
+                    }
+                },
+                e: tool_builtins::ToolError => {
+                    content = e.show();
+                }
+            }
+        }
+        if handle.len() > 0 {
+            outcome := json::to_text(&jobj(json::Member[jm("ok", jbool(ok))]));
+            rt_durable::effect_settle(&self.store, &mut handle[0], ok, b"", outcome.bytes()) ?? ();
+        }
+        dur := (mono_ms() - started).min(4294967295).wrap_u32();
+        status := if ok { borg_proto::TOOL_STATUS_SUCCEEDED } else { borg_proto::TOOL_STATUS_FAILED };
+        mut summary := f"{name}: ";
+        summary.append(&trunc_text(content.bytes(), 900).text());
+        done := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(c.id.bytes(), 120).text(), tool_name: trunc_text(name.bytes(), 120).text(), status: borg_proto::ToolStatus(status), summary: trunc_text(summary.bytes(), 1000).text(), exit_code: exit, duration_ms: Some(dur) });
+        self.block_replace(si, block, done);
+        self.block_commit(si, block);
+        ToolResult { id: c.id.bytes().text(), content: rt_context::truncate_tool_output(&content, 65536).content, is_error: !ok }
+    }
+
+    // Code Mode: one cell in the lazily started persistent Python worker.
+    fn run_python(&mut self, si: u64, code: &[u8]) -> (bool, string) {
+        ctx := match self.tool_context(si) {
+            c: tool_builtins::ToolContext => c,
+            e: tool_builtins::ToolError => {
+                return (false, e.show());
+            }
+        };
+        if self.worker.len() == 0 {
+            mut wc := tool_codemode::default_config(self.cfg.worker_script.bytes(), self.sessions[si].cwd.bytes());
+            wc.python = self.cfg.python.bytes().text();
+            self.worker.push(tool_codemode::CodeWorker::new(wc));
+        }
+        match self.worker[0].start() {
+            e: tool_builtins::ToolError => {
+                return (false, f"code mode worker: {e.show()}");
+            },
+            _ => {}
+        }
+        out := self.worker[0].eval(&ctx, code, tool_codemode::DEFAULT_EVAL_TIMEOUT_MS);
+        doc := jobj(json::Member[jm("ok", jbool(out.ok)), jm("stdout", jstr(out.stdout.bytes())), jm("stderr", jstr(out.stderr.bytes())), jm("value", tool_codemode::clone_value(&out.value)), jm("error", jstr(out.error.bytes()))]);
+        (out.ok, json::to_text(&doc))
+    }
+
+    // The worker's process group (-1 when it never started); for supervision and tests.
+    pub fn worker_pgid(&self) -> i64 {
+        if self.worker.len() == 0 {
+            return -1;
+        }
+        self.worker[0].pgid()
+    }
+
+    // Dispatches one tool call outside a provider turn (CLI / tests), with the same gating.
+    pub fn dispatch_tool(&mut self, si: u64, name: &[u8], args_json: &[u8]) -> (bool, string) {
+        c := prov_types::ToolCall { index: 0, id: uuid_text(&new_uuid()), name: name.text(), arguments: args_json.text() };
+        r := self.execute_tool(si, &c);
+        (!r.is_error, r.content)
+    }
+
+    // ---- approvals -----------------------------------------------------------------------------
+
+    fn on_approve(&mut self, i: u64, lane: u64, p: &u8[]) {
+        m := borg_proto::ApproveAction::decode(lane, p) ?? return;
+        cmd := own(m.client_cmd_id());
+        aid := own(m.approval_id());
+        decision := m.decision().u16();
+        token := own(m.confirmation_token());
+        si := match self.find_session(m.session_id()) {
+            Some(x) => x,
+            None => {
+                self.ack(i, &cmd, borg_proto::ACK_STATUS_REJECTED, 0, b"", borg_proto::ERROR_CODE_MALFORMED, b"unknown session");
+                return;
+            }
+        };
+        (status, seq, why) := self.approve(si, &cmd, &aid, decision, &token);
+        code := if status == borg_proto::ACK_STATUS_REJECTED { borg_proto::ERROR_CODE_INVALID_TOKEN } else { 0 };
+        self.ack(i, &cmd, status, seq, b"", code, &why);
+    }
+
+    // Resolves a pending approval. The confirmation token must be the exact HMAC minted for the
+    // action (a single-use HumanConfirmationToken is derived from it); a wrong token leaves the
+    // approval pending.
+    pub fn approve(&mut self, si: u64, cmd: &[u8], aid: &[u8], decision: u16, token: &[u8]) -> (u16, u64, u8[]) {
+        mut idx: u64? = None;
+        for k, a in &self.sessions[si].approvals {
+            if a.approval_id[..] == aid {
+                idx = Some(k);
+            }
+        }
+        ai := match idx {
+            Some(x) => x,
+            None => {
+                if let Some(r) = self.commit_cmd(si, cmd, kind_u(.ApproveAction), aid, -1) {
+                    if r.duplicate {
+                        return (borg_proto::ACK_STATUS_DUPLICATE, r.seq.u64(), u8[]);
+                    }
+                }
+                return (borg_proto::ACK_STATUS_REJECTED, 0, own(b"no such pending approval"));
+            }
+        };
+        deny := decision == borg_proto::APPROVAL_DECISION_DENY;
+        if !deny {
+            if token.len() != 32 {
+                return (borg_proto::ACK_STATUS_REJECTED, 0, own(b"confirmation token mismatch"));
+            }
+            mut mac: [32]u8 = [0; 32];
+            for k in 32 {
+                mac[k] = token[k];
+            }
+            n := random_bytes(16);
+            mut nonce: [16]u8 = [0; 16];
+            for k in 16 {
+                nonce[k] = n[k];
+            }
+            hash := self.sessions[si].approvals[ai].action_hash;
+            now := wall_ms().i64();
+            match tool_registry::verify_human_approval(&mut self.verifier, &hash, &mac, nonce, now, APPROVAL_TTL_MS.i64()) {
+                t: tool_registry::HumanConfirmationToken => {
+                    match tool_registry::consume_confirmation(t, &hash, now) {
+                        e: tool_registry::ConfirmError => {
+                            return (borg_proto::ACK_STATUS_REJECTED, 0, e.show().bytes().copy());
+                        },
+                        _ => {}
+                    }
+                },
+                e: tool_registry::ConfirmError => {
+                    return (borg_proto::ACK_STATUS_REJECTED, 0, f"confirmation token rejected: {e.show()}".bytes().copy());
+                }
+            }
+        }
+        r := match self.commit_cmd(si, cmd, kind_u(.ApproveAction), aid, 0) {
+            Some(x) => x,
+            None => {
+                return (borg_proto::ACK_STATUS_REJECTED, 0, own(b"journal write failed"));
+            }
+        };
+        if r.duplicate {
+            return (borg_proto::ACK_STATUS_DUPLICATE, r.seq.u64(), u8[]);
+        }
+        a := self.sessions[si].approvals.remove(ai);
+        if a.kind == 0 {
+            if (self.sessions[si].turn.active) && (self.sessions[si].turn.id == a.turn) {
+                if deny {
+                    self.sessions[si].turn.results.push(ToolResult { id: a.call.id.bytes().text(), content: "denied by the user".to_string(), is_error: true });
+                } else {
+                    res := self.execute_tool(si, &a.call);
+                    self.sessions[si].turn.results.push(res);
+                }
+                self.sessions[si].turn.call_index += 1;
+                self.sessions[si].turn.phase = PH_TOOLS;
+                self.set_state(si, borg_proto::TURN_STATE_RUNNING, if deny { b"denied" } else { b"approved" });
+            }
+        } else if a.kind == 1 {
+            if self.sessions[si].acp.len() > 0 && (a.acp.len() > 0) {
+                mut proc := self.sessions[si].acp.remove(0);
+                proc.answer_permission(&a.acp[0], !deny) ?? ();
+                self.sessions[si].acp.push(proc);
+            }
+            if self.sessions[si].turn.active {
+                self.sessions[si].turn.phase = PH_ACP;
+                self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"");
+            }
+        } else {
+            mut rec := self.store_reconcile();
+            for k in rec.len() {
+                if rec[k].handle.effect_id == a.effect_id {
+                    rt_durable::effect_settle(&self.store, &mut rec[k].handle, !deny, b"", b"{\"human_decision\":true}") ?? ();
+                }
+            }
+            self.notice(si, a.turn, borg_proto::NOTICE_LEVEL_INFO, f"Recovery of {a.effect_id} resolved by the user.".bytes(), b"recovery_resolved");
+            self.broadcast_summary(si);
+        }
+        (borg_proto::ACK_STATUS_ACCEPTED, r.seq.u64(), u8[])
+    }
+
+    // ---- undo / redo ---------------------------------------------------------------------------
+
+    fn on_undo(&mut self, i: u64, k: u64, lane: u64, p: &u8[]) {
+        redo := k == kind_u(.RedoTo);
+        mut cmd := u8[];
+        mut raw := u8[];
+        if redo {
+            m := borg_proto::RedoTo::decode(lane, p) ?? return;
+            cmd = own(m.client_cmd_id());
+            raw = own(m.session_id());
+        } else {
+            m := borg_proto::UndoTo::decode(lane, p) ?? return;
+            cmd = own(m.client_cmd_id());
+            raw = own(m.session_id());
+        }
+        si := match self.find_session(&raw) {
+            Some(x) => x,
+            None => {
+                self.ack(i, &cmd, borg_proto::ACK_STATUS_REJECTED, 0, b"", borg_proto::ERROR_CODE_MALFORMED, b"unknown session");
+                return;
+            }
+        };
+        r := self.commit_cmd(si, &cmd, k, b"", 0) ?? return;
+        if r.duplicate {
+            self.ack(i, &cmd, borg_proto::ACK_STATUS_DUPLICATE, r.seq.u64(), b"", 0, b"");
+            return;
+        }
+        (ok, why) := self.undo_redo(si, redo);
+        self.ack(i, &cmd, if ok { borg_proto::ACK_STATUS_ACCEPTED } else { borg_proto::ACK_STATUS_REJECTED }, r.seq.u64(), b"", 0, &why);
+    }
+
+    // Undoes the newest (or redoes the oldest undone) checkpoint with CAS conflict guards.
+    pub fn undo_redo(&mut self, si: u64, redo: bool) -> (bool, u8[]) {
+        sid := self.sessions[si].sid;
+        out := if redo { rt_undo::redo_latest(&self.store, &sid, false) } else { rt_undo::undo_latest(&self.store, &sid, false) };
+        verb := if redo { "Redid" } else { "Undid" };
+        match out {
+            o: rt_undo::UndoOutcome => {
+                match o {
+                    .Applied(a) => {
+                        self.notice(si, a.turn.u64(), borg_proto::NOTICE_LEVEL_INFO, f"{verb} checkpoint {a.checkpoint_id} ({a.files} file(s)).".bytes(), if redo { b"redo_applied" } else { b"undo_applied" });
+                        return (true, u8[]);
+                    },
+                    .Conflicted(c) => {
+                        what := if redo { "redo" } else { "undo" };
+                        mut text := f"Cannot {what} checkpoint {c.checkpoint_id}: changed since the turn:";
+                        for f in &c.conflicts {
+                            text.append(f" {f.path} (expected {f.expected_sha256}, found {f.actual_sha256})");
+                        }
+                        self.notice(si, 0, borg_proto::NOTICE_LEVEL_WARNING, text.bytes(), b"undo_conflict");
+                        return (false, text.bytes().copy());
+                    },
+                    .Nothing => {
+                        return (false, own(if redo { b"nothing to redo" } else { b"nothing to undo" }));
+                    }
+                }
+            },
+            e: BorgError => {
+                return (false, e.show().bytes().copy());
+            }
+        }
+    }
+
+    // ---- ACP agents (Gemini / Antigravity) -----------------------------------------------------
+
+    fn acp_prompt(&mut self, si: u64, text: &[u8]) -> DaemonError!() {
+        if self.cfg.acp_cmd.len() == 0 {
+            return derr(b"no --acp-cmd configured for ACP sessions");
+        }
+        if self.sessions[si].acp.len() == 0 {
+            mut argv := string[];
+            for part in self.cfg.acp_cmd.bytes().split_byte(32) {
+                if part.len() > 0 {
+                    argv.push(part.text());
+                }
+            }
+            cwd := self.sessions[si].cwd.bytes().copy();
+            mut proc := match prov_router::spawn_acp(&argv, &cwd, prov_acp::antigravity()) {
+                p: prov_router::AcpProcess => p,
+                e: prov_router::NetError => {
+                    return derr(f"ACP agent: {e.message}".bytes());
+                }
+            };
+            servers := prov_acp::McpServerSpec[];
+            prefix := static_prefix(&self.prefix_tools);
+            match proc.setup(f"borgd/{VERSION}".bytes(), &cwd, &servers, prefix.system_prompt.bytes(), b"", 20000) {
+                e: prov_router::NetError => {
+                    proc.close();
+                    return derr(f"ACP setup: {e.message}".bytes());
+                },
+                _ => {}
+            }
+            self.sessions[si].acp.push(proc);
+        }
+        mut proc := self.sessions[si].acp.remove(0);
+        pr := proc.prompt(text);
+        self.sessions[si].acp.push(proc);
+        match pr {
+            e: prov_router::NetError => {
+                return derr(f"ACP prompt: {e.message}".bytes());
+            },
+            _ => {}
+        }
+        ()
+    }
+
+    fn acp_pump(&mut self, si: u64) {
+        if self.sessions[si].acp.len() == 0 {
+            self.fail_turn(si, b"ACP agent is gone");
+            return;
+        }
+        mut proc := self.sessions[si].acp.remove(0);
+        pumped := proc.pump(2);
+        self.sessions[si].acp.push(proc);
+        match pumped {
+            events: prov_acp::AcpEvent[] => {
+                for ev in events {
+                    if !self.sessions[si].turn.active {
+                        break;
+                    }
+                    self.on_acp_event(si, ev);
+                }
+            },
+            e: prov_router::NetError => {
+                if e.code != "timeout" {
+                    self.fail_turn(si, f"ACP agent: {e.message}".bytes());
+                    mut proc := self.sessions[si].acp.remove(0);
+                    proc.close();
+                }
+            }
+        }
+    }
+
+    fn on_acp_event(&mut self, si: u64, ev: prov_acp::AcpEvent) {
+        match ev {
+            .Provider(p) => {
+                self.on_provider_event(si, p);
+            },
+            .Permission(req) => {
+                turn := self.sessions[si].turn.id;
+                mut a := self.new_approval(turn, req.title.bytes(), req.raw_input.bytes(), req.title.bytes(), borg_proto::RISK_LEVEL_MEDIUM, 1, empty_call());
+                a.acp.push(req);
+                self.raise_approval(si, a);
+            },
+            _ => {}
+        }
+    }
+
+    // The ACP agent's `_mock/state`-style diagnostics (agent extension method), for tests.
+    pub fn acp_call(&mut self, si: u64, method: &[u8]) -> json::Value? {
+        if self.sessions[si].acp.len() == 0 {
+            return None;
+        }
+        mut proc := self.sessions[si].acp.remove(0);
+        called := proc.call_raw(method, jobj(json::Member[]), 5000);
+        self.sessions[si].acp.push(proc);
+        match called {
+            v: json::Value => {
+                return Some(v);
+            },
+            e: prov_router::NetError => {
+                return None;
+            }
+        }
+    }
+
+    // ---- push-wake -----------------------------------------------------------------------------
+
+    // Seals an opaque wake for every push-registered device that is not attached right now and
+    // hands it to the relay's `/push/wake`.
+    fn wake_offline(&mut self, si: u64, kind: u8, approval: u64) {
+        mut targets := u64[];
+        for k, d in &self.devices {
+            if (d.push_token.len() > 0) && !self.device_attached(&d.device_id) {
+                targets.push(k);
+            }
+        }
+        for k in targets {
+            mut p := ffi_push::BorgPushWakePayload { version: ffi_push::BORG_WAKE_VERSION, kind: kind, priority: ffi_push::BORG_WAKE_PRIORITY_HIGH, seq: self.sessions[si].view_seq, approval_id: approval, created_ms: wall_ms(), .. };
+            for b in 16 {
+                p.host_id[b] = self.keys.host_id[b];
+                p.session_id[b] = self.sessions[si].raw[b];
+            }
+            blob := match net_push::seal_wake(&self.devices[k].psk, &self.devices[k].device_id, p) {
+                b: u8[] => b,
+                e: net_push::PushError => {
+                    continue;
+                }
+            };
+            self.wakes.push(WakeRecord { device_id: self.devices[k].device_id.copy(), kind: kind, blob: blob.copy(), status: 0, sent: false });
+            self.dispatch_wake(k, &blob, self.wakes.len() - 1);
+        }
+    }
+
+    fn dispatch_wake(&mut self, dk: u64, blob: &[u8], wake: u64) {
+        mut url := self.cfg.push_url.bytes().copy();
+        if url.len() == 0 {
+            url = self.cfg.relay_url.bytes().copy();
+        }
+        if url.len() == 0 {
+            return;
+        }
+        ep := parse_endpoint(&url) ?? return;
+        platform := if self.devices[dk].push_provider == borg_proto::PUSH_PROVIDER_FCM.u64() { "fcm" } else { "apns" };
+        body := json::to_text(&jobj(json::Member[jm("platform", jstr(platform.bytes())), jm("token", jstr(&self.devices[dk].push_token)), jm("device", jstr(&net_tunnel::hex(&self.devices[dk].device_id))), jm("borg_wake", jstr(blob))]));
+        hs := net_http::Header[net_tunnel::dpop_header(&self.dpop(wall_ms())), net_http::Header::new(b"Content-Type", b"application/json")];
+        mut authority := ep.host.copy();
+        authority.push(58);
+        push_dec(&mut authority, ep.port);
+        req := net_http::write_request(b"POST", b"/push/wake", &authority, &hs, body.bytes()) ?? return;
+        mut pe := net_push::endpoint(&ep.host, ep.port);
+        pe.ca_file = self.cfg.relay_ca.bytes().copy();
+        if !ep.tls {
+            return;
+        }
+        match net_push::HttpsJob::start(&pe, false, req, 10000) {
+            j: net_push::HttpsJob => {
+                self.pushes.push(PushTask { job: j, wake: wake });
+            },
+            e: net_push::PushError => {}
+        }
+    }
+
+    fn step_pushes(&mut self) {
+        mut i: u64 = 0;
+        while i < self.pushes.len() {
+            self.pushes[i].job.step();
+            if self.pushes[i].job.done {
+                t := self.pushes.remove(i);
+                if t.wake < self.wakes.len() {
+                    self.wakes[t.wake].status = t.job.status;
+                    self.wakes[t.wake].sent = t.job.ok;
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    // ---- dictation -----------------------------------------------------------------------------
+
+    fn dict_cancel(&mut self) {
+        while self.dict.len() > 0 {
+            mut d := self.dict.remove(0);
+            d.cancel();
+            d.shutdown();
+        }
+        self.dict_peer = 0;
+        self.dict_rec = "".to_string();
+    }
+
+    fn step_dictation(&mut self) {
+        if self.dict.len() == 0 {
+            return;
+        }
+        self.dict[0].pump(0);
+        now := mono_ms();
+        if now < self.dict_level_ms + 100 {
+            return;
+        }
+        self.dict_level_ms = now;
+        level := self.dict[0].level.rms;
+        mut line := json::to_text(&jobj(json::Member[jm("event", jstr(b"level")), jm("value", json::Value::Float(level.f64()))]));
+        line.append("\n");
+        for i in self.peers.len() {
+            if (self.peers[i].id == self.dict_peer) && !self.peers[i].closed {
+                self.peers[i].conn.send(line.bytes());
+            }
+        }
+    }
+
+    // ---- local JSON-RPC (borg-capture, borgd status/pair) ---------------------------------------
+
+    fn json_lines(&mut self, i: u64) {
+        loop {
+            mut nl: u64? = None;
+            for k, c in &self.peers[i].rx {
+                if c == 10 {
+                    nl = Some(k);
+                    break;
+                }
+            }
+            at := match nl {
+                Some(x) => x,
+                None => {
+                    if self.peers[i].rx.len() > 1048576 {
+                        self.peers[i].closed = true;
+                    }
+                    return;
+                }
+            };
+            line := self.peers[i].rx[..at].copy();
+            rest := self.peers[i].rx[at + 1..].copy();
+            self.peers[i].rx = rest;
+            if line.trim().len() == 0 {
+                continue;
+            }
+            mut reply := self.rpc(i, &line);
+            reply.append("\n");
+            self.peers[i].conn.send(reply.bytes());
+        }
+    }
+
+    fn rpc(&mut self, i: u64, line: &[u8]) -> string {
+        v := match json::parse(line) {
+            x: json::Value => x,
+            e: json::Error => {
+                return "{\"id\":null,\"error\":\"parse error\"}".to_string();
+            }
+        };
+        mut id := json::Value::Null;
+        if let Some(x) = v.get(b"id") {
+            id = prov_types::json_clone(x);
+        }
+        method := jget_str(&v, b"method");
+        params := match v.get(b"params") {
+            Some(x) => prov_types::json_clone(x),
+            None => jobj(json::Member[])
+        };
+        match self.rpc_call(i, method.bytes(), &params) {
+            r: json::Value => {
+                return json::to_text(&jobj(json::Member[jm("id", id), jm("result", r)]));
+            },
+            e: DaemonError => {
+                return json::to_text(&jobj(json::Member[jm("id", id), jm("error", jstr(e.message.bytes()))]));
+            }
+        }
+    }
+
+    pub fn status_json(&self) -> json::Value {
+        jobj(json::Member[
+            jm("ok", jbool(true)),
+            jm("pid", jint(self_pid())),
+            jm("version", jstr(VERSION.bytes())),
+            jm("host_id", jstr(&net_tunnel::hex(&self.keys.host_id))),
+            jm("epoch", jint(self.epoch)),
+            jm("sessions", jint(self.sessions.len())),
+            jm("clients", jint(self.client_count())),
+            jm("devices", jint(self.devices.len())),
+            jm("pairing_windows", jint(self.pairings.len())),
+            jm("relay_connected", jbool(self.relay_online())),
+            jm("direct_port", jint(self.direct_port())),
+            jm("recovered_effects", jint(self.recovered.len())),
+            jm("turns_completed", jint(self.turns_completed))
+        ])
+    }
+
+    fn rpc_call(&mut self, i: u64, method: &[u8], params: &json::Value) -> DaemonError!json::Value {
+        if method == b"daemon.status" {
+            return self.status_json();
+        }
+        if method == b"session.prompt" {
+            raw := parse_uuid_text(jget_str(params, b"session_id").bytes()) ?? return derr(b"session_id must be a UUID");
+            si := self.find_session(&raw) ?? return derr(b"unknown session");
+            mid := parse_uuid_text(jget_str(params, b"message_id").bytes()) ?? return derr(b"message_id must be a UUID");
+            text := jget_str(params, b"text");
+            if text.len() == 0 {
+                return derr(b"empty prompt");
+            }
+            steer := jget_str(params, b"delivery") == "steer";
+            kind := if steer { kind_u(.SteerTurn) } else { kind_u(.SendPrompt) };
+            r := self.commit_cmd(si, &mid, kind, text.bytes(), 0) ?? return derr(b"journal write failed");
+            if !r.duplicate {
+                self.submit_prompt(si, text.bytes(), steer);
+            }
+            return jobj(json::Member[jm("ok", jbool(true)), jm("duplicate", jbool(r.duplicate)), jm("seq", jint(r.seq.u64())), jm("session_id", jstr(self.sessions[si].key.bytes()))]);
+        }
+        if method == b"sessions.list" {
+            mut items := json::Value[];
+            for s in &self.sessions {
+                if s.archived {
+                    continue;
+                }
+                items.push(jobj(json::Member[
+                    jm("session_id", jstr(s.key.bytes())),
+                    jm("title", jstr(s.title.bytes())),
+                    jm("cwd", jstr(s.cwd.bytes())),
+                    jm("workspace", jstr(&basename(s.cwd.bytes()))),
+                    jm("provider", jstr(s.provider.bytes())),
+                    jm("model", jstr(s.model.bytes())),
+                    jm("live", jbool(true)),
+                    jm("top_level", jbool(true)),
+                    jm("busy", jbool(s.turn.active)),
+                    jm("updated_ms", jint(s.updated_ms))
+                ]));
+            }
+            return json::Value::Array(items);
+        }
+        if method == b"session.create" {
+            raw := new_uuid();
+            si := self.create_session(&raw, jget_str(params, b"cwd").bytes(), jget_str(params, b"title").bytes(), jget_str(params, b"provider").bytes(), jget_str(params, b"model").bytes())?;
+            return jobj(json::Member[jm("ok", jbool(true)), jm("session_id", jstr(self.sessions[si].key.bytes()))]);
+        }
+        if method == b"pair.create" {
+            u := self.create_pairing_uri(jget_str(params, b"relay_url").bytes(), jget_u64(params, b"ttl_secs", 0))?;
+            return jobj(json::Member[jm("uri", jstr(u.uri.bytes())), jm("expires_ms", jint(u.expires_ms)), jm("host_id", jstr(&net_tunnel::hex(&self.keys.host_id)))]);
+        }
+        if method == b"pair.revoke" {
+            self.revoke_pairings();
+            return jobj(json::Member[jm("ok", jbool(true))]);
+        }
+        if method == b"devices.list" {
+            mut items := json::Value[];
+            for d in &self.devices {
+                items.push(jobj(json::Member[jm("device_id", jstr(&net_tunnel::hex(&d.device_id))), jm("name", jstr(d.name.bytes())), jm("role", jstr(d.role.bytes())), jm("online", jbool(self.device_attached(&d.device_id))), jm("push", jbool(d.push_token.len() > 0))]));
+            }
+            return json::Value::Array(items);
+        }
+        if method == b"device.revoke" {
+            self.revoke_device(jget_str(params, b"device_id").bytes())?;
+            return jobj(json::Member[jm("ok", jbool(true))]);
+        }
+        if method == b"daemon.shutdown" {
+            self.stopping = true;
+            return jobj(json::Member[jm("ok", jbool(true))]);
+        }
+        if method == b"dictation.ensure" {
+            probe := tool_dictation::probe_runtime();
+            mut backend := probe.audio_backend.bytes().copy();
+            if backend.len() == 0 {
+                backend = probe.accel.bytes().copy();
+            }
+            return jobj(json::Member[jm("ok", jbool(true)), jm("ready", jbool(probe.ready() && probe.audio_available)), jm("backend", jstr(&backend)), jm("missing", jstr(probe.missing().bytes()))]);
+        }
+        if method == b"dictation.start" {
+            if self.dict.len() > 0 {
+                return derr(b"a recording is already active");
+            }
+            probe := tool_dictation::probe_runtime();
+            if !probe.audio_available {
+                return derr(b"no audio recorder available");
+            }
+            mut d := tool_dictation::Dictation::new(.Toggle, probe, true);
+            d.press();
+            if !d.is(.Listening) {
+                why := d.reason().bytes().copy();
+                d.shutdown();
+                return derr(&why);
+            }
+            self.dict.push(d);
+            self.dict_peer = self.peers[i].id;
+            self.dict_rec = uuid_text(&new_uuid());
+            return jobj(json::Member[jm("recording_id", jstr(self.dict_rec.bytes()))]);
+        }
+        if method == b"dictation.stop" {
+            if (self.dict.len() == 0) || (jget_str(params, b"recording_id") != self.dict_rec) {
+                return derr(b"no such recording");
+            }
+            mut d := self.dict.remove(0);
+            d.press();
+            text := d.transcript().bytes().copy();
+            d.shutdown();
+            self.dict_peer = 0;
+            self.dict_rec = "".to_string();
+            if text.trim().len() == 0 {
+                return derr(b"empty recording");
+            }
+            return jobj(json::Member[jm("text", jstr(text.trim()))]);
+        }
+        if method == b"dictation.cancel" {
+            if (self.dict.len() > 0) && ((jget_str(params, b"recording_id") == self.dict_rec) || (jget_str(params, b"recording_id").len() == 0)) {
+                self.dict_cancel();
+            }
+            return jobj(json::Member[jm("ok", jbool(true))]);
+        }
+        derr(f"unknown method {method.text()}".bytes())
+    }
+
+    // ---- shutdown ------------------------------------------------------------------------------
+
+    // Closes every link, stops child workers and agents, removes the socket and pid file and
+    // releases the store and the lock. Idempotent.
+    pub fn shutdown(&mut self) {
+        self.stopping = true;
+        for si in self.sessions.len() {
+            while self.sessions[si].acp.len() > 0 {
+                mut proc := self.sessions[si].acp.remove(0);
+                proc.close();
+            }
+            self.sessions[si].turn.stream.clear();
+        }
+        self.draining.clear();
+        while self.worker.len() > 0 {
+            mut w := self.worker.remove(0);
+            w.shutdown(2000);
+        }
+        self.dict_cancel();
+        for i in self.peers.len() {
+            self.flush_peer(i);
+            self.peers[i].closed = true;
+        }
+        self.reap_peers();
+        if self.relay.live {
+            if self.relay.online {
+                self.relay.conn.send(&net_tunnel::ws_message(true, .Close, b"\x03\xe8"));
+            }
+            self.relay.conn.close();
+            self.relay.live = false;
+            self.relay.online = false;
+        }
+        net_tunnel::tls_client_ctx_free(self.relay.ctx);
+        self.relay.ctx = 0;
+        self.relay.enabled = false;
+        while self.direct.len() > 0 {
+            mut l := self.direct.remove(0);
+            l.close();
+        }
+        net_tunnel::tls_server_ctx_free(self.tls_ctx);
+        self.tls_ctx = 0;
+        if self.listen_fd >= 0 {
+            unsafe {
+                ffi_sys::borg_ipc_close_listener(self.listen_fd);
+            }
+            self.listen_fd = -1;
+            sock := self.cfg.socket_path.bytes().copy();
+            fs::remove_file(&sock) ?? ();
+            mut lockf := sock.copy();
+            lockf.append(b".lock");
+            fs::remove_file(&lockf) ?? ();
+        }
+        if self.pid_path.len() > 0 {
+            fs::remove_file(&self.pid_path) ?? ();
+            self.pid_path = u8[];
+        }
+        for k in self.pairings.len() {
+            wipe(&mut self.pairings[k].psk);
+        }
+        for k in self.devices.len() {
+            wipe(&mut self.devices[k].psk);
+        }
+        if self.ctx_store != 0 {
+            unsafe {
+                ffi_store::borg_store_close(self.ctx_store);
+            }
+            self.ctx_store = 0;
+        }
+        self.store.close();
+        self.keys.free();
+        if self.lock_fd >= 0 {
+            unsafe {
+                ffi_sys::borg_fs_flock_unlock(self.lock_fd);
+                ffi_sys::borg_fd_close(self.lock_fd);
+            }
+            self.lock_fd = -1;
+        }
+    }
+
+    // ---- introspection for the CLI and tests ---------------------------------------------------
+
+    pub fn session_index(&self, raw: &[u8]) -> u64? {
+        self.find_session(raw)
+    }
+
+    pub fn session_busy(&self, si: u64) -> bool {
+        self.sessions[si].turn.active
+    }
+
+    pub fn session_view_seq(&self, si: u64) -> u64 {
+        self.sessions[si].view_seq
+    }
+}
+
+// ---- free helpers -----------------------------------------------------------------------------
+
+// Hands queued L1..L3 frames to the tunnel as the peer's receive credit allows (per-lane FIFO).
+fn drain_outq(p: &mut Peer) {
+    mut blocked := [false; 4];
+    mut i: u64 = 0;
+    while i < p.outq.len() {
+        lane := p.outq[i].lane;
+        if blocked[lane] {
+            i += 1;
+            continue;
+        }
+        n := p.outq[i].payload.len();
+        if p.credit[lane] < n {
+            blocked[lane] = true;
+            i += 1;
+            continue;
+        }
+        p.credit[lane] -= n;
+        o := p.outq.remove(i);
+        p.tunnel.send(o.lane, o.kind, o.stream, o.payload) ?? ();
+    }
+}
+
+fn clone_block(b: &Block) -> Block {
+    match b {
+        .Markdown(t) => Block::Markdown(t.bytes().text()),
+        .Thinking(t) => Block::Thinking(borg_types::ThinkingBlock { text: t.text.bytes().text(), collapsed: t.collapsed, duration_ms: opt_u32(&t.duration_ms) }),
+        .ToolCall(c) => Block::ToolCall(borg_types::ToolCallBlock { call_id: c.call_id.bytes().text(), tool_name: c.tool_name.bytes().text(), status: c.status, summary: c.summary.bytes().text(), exit_code: opt_i32(&c.exit_code), duration_ms: opt_u32(&c.duration_ms) }),
+        .Notice(n) => Block::Notice(borg_types::NoticeBlock { level: n.level, text: n.text.bytes().text(), code: n.code.bytes().text() }),
+        .Opaque(w) => Block::Opaque(w)
+    }
+}
+
+fn plan_status_name(v: u16) -> &'static str {
+    if v == borg_proto::PLAN_ITEM_STATUS_IN_PROGRESS {
+        return "in_progress";
+    }
+    if v == borg_proto::PLAN_ITEM_STATUS_BLOCKED {
+        return "blocked";
+    }
+    if v == borg_proto::PLAN_ITEM_STATUS_AWAITING_REVIEW {
+        return "awaiting_review";
+    }
+    if v == borg_proto::PLAN_ITEM_STATUS_COMPLETED {
+        return "completed";
+    }
+    "pending"
+}
+
+fn opt_u32(o: &(u32?)) -> u32? {
+    match o {
+        Some(x) => {
+            v: u32 = x;
+            return Some(v);
+        },
+        None => {
+            return None;
+        }
+    }
+}
+
+fn opt_i32(o: &(i32?)) -> i32? {
+    match o {
+        Some(x) => {
+            v: i32 = x;
+            return Some(v);
+        },
+        None => {
+            return None;
+        }
+    }
+}
+
+fn is_turn_done(ev: &prov_acp::AcpEvent) -> bool {
+    match ev {
+        .Provider(p) => {
+            match p {
+                .TurnDone(_) => {
+                    return true;
+                },
+                _ => {
+                    return false;
+                }
+            }
+        },
+        _ => {
+            return false;
+        }
+    }
+}
+
+fn clone_call(c: &prov_types::ToolCall) -> prov_types::ToolCall {
+    prov_types::ToolCall { index: c.index, id: c.id.bytes().text(), name: c.name.bytes().text(), arguments: c.arguments.bytes().text() }
+}
+
+fn empty_call() -> prov_types::ToolCall {
+    prov_types::ToolCall { index: 0, id: "".to_string(), name: "".to_string(), arguments: "".to_string() }
+}
+
+fn tool_effect(name: &[u8]) -> tool_registry::ToolEffectClass {
+    if (name == b"read_file") || (name == b"list_files") || (name == b"search_files") {
+        return .ReadOnly;
+    }
+    if (name == b"write_file") || (name == b"edit_file") {
+        return .LocalWrite;
+    }
+    if (name == b"exec") || (name == b"python") {
+        return .ExecProcess;
+    }
+    .ExternalSideEffect
+}
+
+fn resolve_path(cwd: &[u8], path: &[u8]) -> u8[] {
+    if path.starts_with(b"/") {
+        return own(path);
+    }
+    path_join(cwd, path)
+}
+
+fn basename(path: &[u8]) -> u8[] {
+    mut end := path.len();
+    while (end > 1) && (path[end - 1] == 47) {
+        end -= 1;
+    }
+    mut start: u64 = 0;
+    for k in end {
+        if path[k] == 47 {
+            start = k + 1;
+        }
+    }
+    own(path[start..end])
+}
