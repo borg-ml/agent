@@ -23,9 +23,9 @@ const LINK_NEXT: Readonly<Record<LinkState, readonly LinkState[]>> = {
   auth_blocked: ["disconnected"],
 };
 const SYNC_NEXT: Readonly<Record<SyncState, readonly SyncState[]>> = {
-  detached: ["snapshot_sync"],
+  detached: ["snapshot_sync", "live"],
   snapshot_sync: ["live", "needs_resync", "detached"],
-  live: ["needs_resync", "detached"],
+  live: ["needs_resync", "snapshot_sync", "detached"],
   needs_resync: ["snapshot_sync", "detached"],
 };
 

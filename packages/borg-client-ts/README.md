@@ -10,12 +10,18 @@ app, so both render the same state from the same reducer.
   `useSyncExternalStore`. It handles snapshot swap, delta seq/gap handling, approvals, the
   outbox and blob reassembly. Memoized selectors share structure, so unchanged parts keep the
   same object identity.
-- `client.ts`: `BorgClient`, with every user workflow, an offline outbox keyed by UUIDv7
-  `clientCmdId`, and automatic resync.
+- `api.ts`: `BorgClientApi`, the one surface UIs and `web_adapter.ts` bindings use, and
+  `BorgClientBase`, which encodes every command for both clients below.
+- `client.ts`: `BorgClient` (web) over a `BorgTransport`, with an offline outbox keyed by UUIDv7
+  `clientCmdId` and automatic resync.
+- `native_client.ts`: `NativeBorgClient` (React Native) over the `BorgNativeBridge` JSI contract,
+  which is 1-to-1 with `native/borg_client/borg_client.h`. The C11 engine owns the PQC channel,
+  Hello/Welcome, lanes, the durable outbox, the sync FSM and the SQLite WAL cache. The client
+  hydrates `BorgStore` from that cache synchronously, folds `BorgClientEvent`s into the store and
+  passes commands to `enqueueCommand`.
 - `qos.ts`: strict L0 > L1 > L2 > L3 scheduler with credit accounting and queue caps.
-- `transport.ts`: three transports: `WebSocketTransport` (web/Bun/Node), `NativeJsiTransport`
-  (a JSI TurboModule over `native/borg_client`, using app kind = 128 + protocol kind) and
-  `LoopbackTransport` (fault injection for tests).
+- `transport.ts`: `WebSocketTransport` (web/Bun/Node) and `LoopbackTransport` (fault injection
+  for tests).
 - `pairing.ts`: synchronous `borg-pair://v2/` codec that matches `native/borg_push` byte for byte.
 - `storage.ts`: `MemoryStorage` and `WebLocalStorageAdapter` for the web outbox and session
   cache.

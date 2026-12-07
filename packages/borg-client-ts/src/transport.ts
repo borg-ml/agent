@@ -3,13 +3,13 @@
 // the link only reports "online" after a valid Welcome. Implementations:
 //   WebSocketTransport  browser/Bun/Node binary WebSocket (TLS via wss://), reconnect backoff with
 //                       jitter, Ping/Pong liveness, DPoP auth hook, GrantCredit receive window.
-//   NativeJsiTransport  React Native / Expo JSI TurboModule over native/borg_client (C owns the PQC
-//                       channel, 4-lane mux, SQLite cache and route failover).
 //   LoopbackTransport   in-memory, deterministic, fault-injecting transport for tests.
+// React Native does not use a transport: NativeBorgClient (native_client.ts) drives
+// native/borg_client, which owns the PQC channel, Hello/Welcome, lanes, outbox and cache.
 import * as P from "./proto.ts";
 import { encodeMessage, FrameError, isDaemonToClientKind, packEnvelope, unpackEnvelope } from "./proto.ts";
-import { BackpressureError, type OutboundFrame } from "./qos.ts";
-import { isLinkTransitionAllowed, LINK_STATES, ROUTE_KINDS, type LinkState, type RouteKind } from "./types.ts";
+import type { OutboundFrame } from "./qos.ts";
+import { isLinkTransitionAllowed, type LinkState, type RouteKind } from "./types.ts";
 
 export interface TransportFrame {
   readonly kind: number;
@@ -474,120 +474,6 @@ export class WebSocketTransport extends HandshakingTransport {
         ws.close(1000, "client");
       } catch {
         // already closed
-      }
-    }
-  }
-}
-
-// ---- React Native / Expo JSI -------------------------------------------------------------------
-
-/**
- * Contract of the JSI TurboModule wrapping native/borg_client. The C engine owns transport
- * dialing, the borg_crypto PQC channel, 4-lane mux, keepalive, credit and SQLite cache; this
- * side only exchanges application frames. Protocol v2 kinds travel as borg_client app kinds
- * (NATIVE_APP_KIND_BASE + kind) so the module stays a thin pass-through.
- */
-export interface BorgNativeBridge {
-  start(): void;
-  stop(): void;
-  notifyNetworkChange(): void;
-  /** borg_client_send; returns a BORG_CLIENT_* status (0 ok, -6 busy, -2 wrong state). */
-  send(lane: number, kind: number, streamId: number, payload: ArrayBuffer): number;
-  /** Bytes queued in the native lanes (sum of BorgClientStats.bytes_queued). */
-  queuedBytes(): number;
-  setListener(listener: BorgNativeListener | null): void;
-}
-
-export interface BorgNativeListener {
-  /** BORG_EV_LINK_STATE: BorgLinkState values and BorgRoute (255 = none). */
-  onLinkState(state: number, prevState: number, route: number, status: number): void;
-  /** borg_client_recv_app output (already decrypted/decompressed). */
-  onAppFrame(lane: number, kind: number, streamId: number, flags: number, payload: ArrayBuffer): void;
-}
-
-export const NATIVE_APP_KIND_BASE = 128;
-const NATIVE_ERR_STATE = -2;
-const NATIVE_ERR_BUSY = -6;
-
-export class NativeJsiTransport extends HandshakingTransport {
-  private seq = 0n;
-  private started = false;
-
-  constructor(private readonly bridge: BorgNativeBridge, hello: HelloOptions) {
-    super(hello);
-  }
-
-  connect(): void {
-    if (this.started) return;
-    this.started = true;
-    this.bridge.setListener({
-      onLinkState: (state, _prev, route) => this.onNativeState(state, route),
-      onAppFrame: (lane, kind, streamId, flags, payload) => {
-        if (kind < NATIVE_APP_KIND_BASE) return;
-        this.receive({ kind: kind - NATIVE_APP_KIND_BASE, lane, flags, streamId, seq: this.seq++, payload: new Uint8Array(payload) });
-      },
-    });
-    this.bridge.start();
-  }
-
-  disconnect(): void {
-    if (!this.started) return;
-    this.started = false;
-    this.bridge.stop();
-    this.bridge.setListener(null);
-    if (this.state !== "disconnected") this.setState("disconnected", "user");
-  }
-
-  notifyNetworkChanged(): void {
-    this.bridge.notifyNetworkChange();
-  }
-
-  bufferedAmount(): number {
-    return this.bridge.queuedBytes();
-  }
-
-  protected writeFrame(f: OutboundFrame): void {
-    const copy = f.payload.slice().buffer;
-    const rc = this.bridge.send(f.lane, NATIVE_APP_KIND_BASE + f.kind, f.streamId ?? 0, copy);
-    if (rc === NATIVE_ERR_BUSY) throw new BackpressureError(f.lane, this.bridge.queuedBytes(), 0);
-    if (rc === NATIVE_ERR_STATE) throw new TransportError("not_online", "native link is not online");
-    if (rc < 0) throw new TransportError("protocol", `native send failed (${rc})`);
-  }
-
-  protected linkFailed(_cause: string): void {
-    // Make the engine drop and redial; its FSM reports the resulting states.
-    this.bridge.stop();
-    this.bridge.start();
-  }
-
-  protected authFailed(cause: string): void {
-    this.bridge.stop();
-    if (this.state !== "disconnected" && this.state !== "auth_blocked") this.setState("auth_blocked", cause);
-  }
-
-  private onNativeState(state: number, route: number): void {
-    const native = LINK_STATES[state];
-    if (!native) return;
-    const r = ROUTE_KINDS[route];
-    if (r) this.currentRoute = r;
-    if (native === "online") {
-      // Encrypted channel is up; Borg Protocol v2 still needs Hello/Welcome.
-      this.seq = 0n;
-      if (this.state === "dialing" || this.state === "handshaking") this.beginHandshake();
-      return;
-    }
-    this.follow(native);
-  }
-
-  /** Follows the authoritative native FSM along allowed edges (online is reported by Welcome). */
-  private follow(to: LinkState): void {
-    const cur = this.state;
-    if (cur === to) return;
-    if (isLinkTransitionAllowed(cur, to)) return this.setState(to);
-    for (const via of ["backoff", "dialing"] as const) {
-      if (isLinkTransitionAllowed(cur, via) && isLinkTransitionAllowed(via, to)) {
-        this.setState(via);
-        return this.setState(to);
       }
     }
   }

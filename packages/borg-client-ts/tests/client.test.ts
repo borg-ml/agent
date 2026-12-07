@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { BorgClient } from "../src/client.ts";
 import * as P from "../src/proto.ts";
 import { MemoryStorage } from "../src/storage.ts";
-import { LoopbackTransport, NATIVE_APP_KIND_BASE, NativeJsiTransport, type BorgNativeBridge, type BorgNativeListener } from "../src/transport.ts";
+import { LoopbackTransport } from "../src/transport.ts";
 import { bytesToHex } from "../src/uuidv7.ts";
 import { createSelectorBinding } from "../src/web_adapter.ts";
 import { selectSessionBlocks } from "../src/store.ts";
@@ -146,39 +146,4 @@ describe("client QoS", () => {
     }
     expect(bytesToHex(joined)).toBe(bytesToHex(data));
   });
-});
-
-test("NativeJsiTransport maps protocol kinds onto borg_client app kinds and negotiates Hello/Welcome", async () => {
-  let listener: BorgNativeListener | null = null;
-  const sent: { lane: number; kind: number }[] = [];
-  const bridge: BorgNativeBridge = {
-    start: () => listener?.onLinkState(1, 0, 1, 0),
-    stop: () => listener?.onLinkState(0, 3, 255, 0),
-    notifyNetworkChange: () => {},
-    send: (lane, kind) => {
-      sent.push({ lane, kind });
-      return 0;
-    },
-    queuedBytes: () => 0,
-    setListener: (l) => void (listener = l),
-  };
-  const t = new NativeJsiTransport(bridge, { platform: P.Platform.ios, clientVersion: "1" });
-  const client = new BorgClient({ transport: t });
-  await client.connect();
-  expect(t.state).toBe("dialing");
-  listener!.onLinkState(2, 1, 1, 0);
-  listener!.onLinkState(3, 2, 1, 0);
-  expect(t.state).toBe("handshaking");
-  expect(sent[0]).toEqual({ lane: 0, kind: NATIVE_APP_KIND_BASE + P.Kind.Hello });
-  const w = P.encodeMessage(P.WelcomeBuilder, P.Kind.Welcome, (b) => void b.setServerVersion("n").setHostId(new Uint8Array(16)));
-  listener!.onAppFrame(0, NATIVE_APP_KIND_BASE + P.Kind.Welcome, 0, 0, w.slice().buffer);
-  expect(t.state).toBe("online");
-  expect(t.route).toBe("direct_lan");
-  client.cancelTurn(sid(1));
-  client.flush();
-  expect(sent.at(-1)).toEqual({ lane: 0, kind: NATIVE_APP_KIND_BASE + P.Kind.CancelTurn });
-  listener!.onLinkState(4, 3, 255, 0);
-  expect(client.getSnapshot().link).toBe("backoff");
-  await client.dispose();
-  expect(t.state).toBe("disconnected");
 });

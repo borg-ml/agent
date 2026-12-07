@@ -17,6 +17,7 @@ declare module "bun:test" {
     toHaveLength(n: number): void;
     toContain(v: unknown): void;
     toMatch(v: RegExp | string): void;
+    toMatchObject(v: object): void;
     readonly not: Matchers;
   }
   type Fn = () => void | Promise<void>;

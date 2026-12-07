@@ -7,5 +7,7 @@ export * from "./store.ts";
 export * from "./qos.ts";
 export * from "./transport.ts";
 export * from "./storage.ts";
+export * from "./api.ts";
 export * from "./client.ts";
+export * from "./native_client.ts";
 export * from "./web_adapter.ts";

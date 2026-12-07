@@ -1,5 +1,5 @@
 // Pluggable persistence for the offline outbox and cached session list on web. React Native
-// uses native/borg_client's SQLite WAL cache instead (through NativeJsiTransport).
+// uses native/borg_client's SQLite WAL cache instead (through NativeBorgClient).
 import { base64UrlDecode, base64UrlEncode } from "./pairing.ts";
 import type { OutboxEntry, SessionSummaryView } from "./types.ts";
 

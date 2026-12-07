@@ -14,6 +14,7 @@ import {
   type CommandResultView,
   type LinkState,
   type OutboxEntry,
+  type ProtocolErrorView,
   type RenderBlockView,
   type RouteKind,
   type SessionSummaryView,
@@ -31,7 +32,17 @@ export type StoreAction =
   | { readonly type: "unsubscribe"; readonly sessionId: string }
   /** A SubscribeSession(wantSnapshot) went out: the session now waits for a snapshot. */
   | { readonly type: "snapshotRequested"; readonly sessionId: string }
-  | { readonly type: "hydrate"; readonly sessions: readonly SessionSummaryView[]; readonly outbox: readonly OutboxEntry[] };
+  | { readonly type: "hydrate"; readonly sessions: readonly SessionSummaryView[]; readonly outbox: readonly OutboxEntry[] }
+  // ---- native/borg_client engine (NativeBorgClient): the engine already validated, ordered and
+  // cached what these carry, so they are applied without the frame path's seq/sync gating.
+  /** RenderBlockDelta / RenderBlockCommit the engine applied at its seq. */
+  | { readonly type: "engineBlock"; readonly kind: number; readonly lane: number; readonly payload: Uint8Array }
+  /** BORG_EV_SYNC_STATE: authoritative sync state and last applied seq. */
+  | { readonly type: "syncState"; readonly sessionId: string; readonly sync: SyncState; readonly lastSeq: bigint }
+  /** Blocks reloaded from the engine's SQLite cache (cold start, snapshot applied). */
+  | { readonly type: "sessionBlocks"; readonly sessionId: string; readonly lastSeq: bigint; readonly blocks: readonly BlockEntry[] }
+  | { readonly type: "stats"; readonly rttMs?: number; readonly counters: Partial<ClientCounters> }
+  | { readonly type: "protocolError"; readonly error: ProtocolErrorView };
 
 const MAX_RESULTS = 256;
 const MAX_BLOB_BYTES = 64 * 1024 * 1024;
@@ -245,11 +256,10 @@ function newView(sessionId: string): SessionViewState {
   return { sessionId, subscribed: false, sync: "detached", lastSeq: 0n, blocks: [], subagents: [], resyncRequested: false };
 }
 
-/** Walks the native sync FSM along allowed edges (live -> snapshot_sync goes via needs_resync). */
+/** Follows the native sync FSM (SYNC_NEXT in native/borg_client). */
 function moveSync(v: SessionViewState, to: SyncState): SessionViewState {
   if (v.sync === to) return v;
-  const viaResync = to === "snapshot_sync" && isSyncTransitionAllowed(v.sync, "needs_resync");
-  if (!isSyncTransitionAllowed(v.sync, to) && !viaResync) throw new Error(`illegal sync transition ${v.sync} -> ${to}`);
+  if (!isSyncTransitionAllowed(v.sync, to)) throw new Error(`illegal sync transition ${v.sync} -> ${to}`);
   const next: SessionViewState = { ...v, sync: to, resyncRequested: to === "snapshot_sync" ? v.resyncRequested : false };
   if (to !== "snapshot_sync") delete (next as { snapshot?: unknown }).snapshot;
   return next;
@@ -293,6 +303,57 @@ function retire(
 
 // ---- frames ----------------------------------------------------------------------------------
 
+export function sessionSummaryView(m: P.SessionSummary): SessionSummaryView {
+  return clean({
+    sessionId: hex(m.sessionId),
+    title: m.title,
+    state: m.state,
+    updatedAtMs: Number(m.updatedAtMs),
+    unread: m.unread,
+    pendingApprovals: m.pendingApprovals,
+    archived: m.archived,
+    preview: optText(m.hasPreview, m.preview),
+    cwd: optText(m.hasCwd, m.cwd),
+    model: optText(m.hasModel, m.model),
+  }) as SessionSummaryView;
+}
+
+type ViewMutation = (v: SessionViewState) => SessionViewState | undefined;
+
+function deltaMutation(d: P.RenderBlockDelta): ViewMutation {
+  const blockId = d.blockId;
+  return (v) => {
+    const prev = findBlock(v.blocks, blockId);
+    let block: RenderBlockView | undefined;
+    switch (d.op) {
+      case P.DeltaOp.appendText:
+        if (!d.hasText) return undefined;
+        block = prev ? appendText(prev.block, d.text) : { kind: "markdown", text: d.text };
+        break;
+      case P.DeltaOp.replace:
+        if (!d.hasBlock) return undefined;
+        block = renderBlockView(d.block);
+        break;
+      case P.DeltaOp.setToolStatus:
+        if (!d.hasToolStatus || prev?.block.kind !== "toolCallCard") return undefined;
+        block = { ...prev.block, status: d.toolStatus };
+        break;
+      default:
+        return v; // unknown op from a newer daemon: consume the seq, keep the block
+    }
+    if (!block) return undefined;
+    const entry: BlockEntry = clean({ blockId, seq: d.seq, committed: false, turnId: prev?.turnId, block }) as BlockEntry;
+    return { ...v, blocks: upsertBlock(v.blocks, entry) };
+  };
+}
+
+function commitMutation(c: P.RenderBlockCommit): ViewMutation {
+  return (v) => ({
+    ...v,
+    blocks: upsertBlock(v.blocks, { blockId: c.blockId, seq: c.seq, committed: true, turnId: c.turnId, block: renderBlockView(c.block) }),
+  });
+}
+
 function applyBlockSeq(
   s: BorgClientSnapshot,
   sessionId: string,
@@ -328,59 +389,18 @@ function reduceFrame(s: BorgClientSnapshot, kind: number, lane: number, payload:
       };
     }
     case K.SessionSummary: {
-      const m = P.SessionSummary.decode(lane, payload);
-      const id = hex(m.sessionId);
-      const updatedAtMs = Number(m.updatedAtMs);
-      const prev = s.sessions.get(id);
-      if (prev && prev.updatedAtMs > updatedAtMs) return s;
-      const view = clean({
-        sessionId: id,
-        title: m.title,
-        state: m.state,
-        updatedAtMs,
-        unread: m.unread,
-        pendingApprovals: m.pendingApprovals,
-        archived: m.archived,
-        preview: optText(m.hasPreview, m.preview),
-        cwd: optText(m.hasCwd, m.cwd),
-        model: optText(m.hasModel, m.model),
-      }) as SessionSummaryView;
-      return { ...s, sessions: withEntry(s.sessions, id, view) };
+      const view = sessionSummaryView(P.SessionSummary.decode(lane, payload));
+      const prev = s.sessions.get(view.sessionId);
+      if (prev && prev.updatedAtMs > view.updatedAtMs) return s;
+      return { ...s, sessions: withEntry(s.sessions, view.sessionId, view) };
     }
     case K.RenderBlockDelta: {
       const d = P.RenderBlockDelta.decode(lane, payload);
-      const sessionId = hex(d.sessionId);
-      const blockId = d.blockId;
-      return applyBlockSeq(s, sessionId, d.seq, (v) => {
-        const prev = findBlock(v.blocks, blockId);
-        let block: RenderBlockView | undefined;
-        switch (d.op) {
-          case P.DeltaOp.appendText:
-            if (!d.hasText) return undefined;
-            block = prev ? appendText(prev.block, d.text) : { kind: "markdown", text: d.text };
-            break;
-          case P.DeltaOp.replace:
-            if (!d.hasBlock) return undefined;
-            block = renderBlockView(d.block);
-            break;
-          case P.DeltaOp.setToolStatus:
-            if (!d.hasToolStatus || prev?.block.kind !== "toolCallCard") return undefined;
-            block = { ...prev.block, status: d.toolStatus };
-            break;
-          default:
-            return v; // unknown op from a newer daemon: consume the seq, keep the block
-        }
-        if (!block) return undefined;
-        const entry: BlockEntry = clean({ blockId, seq: d.seq, committed: false, turnId: prev?.turnId, block }) as BlockEntry;
-        return { ...v, blocks: upsertBlock(v.blocks, entry) };
-      });
+      return applyBlockSeq(s, hex(d.sessionId), d.seq, deltaMutation(d));
     }
     case K.RenderBlockCommit: {
       const c = P.RenderBlockCommit.decode(lane, payload);
-      return applyBlockSeq(s, hex(c.sessionId), c.seq, (v) => ({
-        ...v,
-        blocks: upsertBlock(v.blocks, { blockId: c.blockId, seq: c.seq, committed: true, turnId: c.turnId, block: renderBlockView(c.block) }),
-      }));
+      return applyBlockSeq(s, hex(c.sessionId), c.seq, commitMutation(c));
     }
     case K.SnapshotBegin: {
       const b = P.SnapshotBegin.decode(lane, payload);
@@ -613,6 +633,46 @@ export function reduce(s: BorgClientSnapshot, a: StoreAction): BorgClientSnapsho
       const restored = a.outbox.filter((e) => !known.has(e.cmdId)).map((e) => ({ ...e, status: "queued" as const }));
       return { ...s, sessions, pendingOutbox: [...restored, ...s.pendingOutbox] };
     }
+    case "engineBlock":
+      try {
+        let id: string, seq: bigint, mutate: ViewMutation;
+        if (a.kind === P.Kind.RenderBlockCommit) {
+          const c = P.RenderBlockCommit.decode(a.lane, a.payload);
+          [id, seq, mutate] = [hex(c.sessionId), c.seq, commitMutation(c)];
+        } else {
+          const d = P.RenderBlockDelta.decode(a.lane, a.payload);
+          [id, seq, mutate] = [hex(d.sessionId), d.seq, deltaMutation(d)];
+        }
+        const next = mutate(s.sessionViews.get(id) ?? newView(id));
+        return next ? putView(s, { ...next, lastSeq: seq }) : s;
+      } catch (e) {
+        if (e instanceof P.ProtoError) return count(s, "decodeErrors");
+        throw e;
+      }
+    case "syncState": {
+      const v = s.sessionViews.get(a.sessionId) ?? newView(a.sessionId);
+      if (v.sync === a.sync && v.lastSeq === a.lastSeq) return s;
+      const next: SessionViewState = {
+        ...v,
+        sync: a.sync,
+        lastSeq: a.lastSeq,
+        subscribed: v.subscribed || a.sync !== "detached",
+        resyncRequested: a.sync === "snapshot_sync",
+      };
+      delete (next as { snapshot?: unknown }).snapshot;
+      return putView(s, next);
+    }
+    case "sessionBlocks": {
+      const v = s.sessionViews.get(a.sessionId) ?? newView(a.sessionId);
+      return putView(s, { ...v, lastSeq: a.lastSeq, blocks: a.blocks });
+    }
+    case "stats": {
+      const changed = (Object.keys(a.counters) as (keyof ClientCounters)[]).some((k) => a.counters[k] !== s.counters[k]);
+      if (!changed && a.rttMs === s.rttMs) return s;
+      return clean({ ...s, rttMs: a.rttMs, counters: changed ? { ...s.counters, ...a.counters } : s.counters });
+    }
+    case "protocolError":
+      return { ...s, lastProtocolError: a.error };
   }
 }
 
