@@ -307,7 +307,7 @@ fn env_with(pairs: &[&str]) -> Env {
     mut env := Env::new("/work");
     mut i: u64 = 0;
     while i + 1 < pairs.len() {
-        env.set(pairs[i], pairs[i + 1]);
+        env.set(*pairs[i], *pairs[i + 1]);
         i += 2;
     }
     return env;

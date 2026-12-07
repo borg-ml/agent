@@ -857,7 +857,7 @@ impl McpServer {
                 mut caps := prov_types::JsonObject::new();
                 caps.set("tools", prov_types::JsonObject::new().value());
                 mut o := prov_types::JsonObject::new();
-                o.str("protocolVersion", mcp_legacy_version());
+                o.str("protocolVersion", mcp_legacy_version().bytes());
                 o.set("capabilities", caps.value());
                 o.set("serverInfo", info.value());
                 return .Reply(result_line(&r.id, o.value()));

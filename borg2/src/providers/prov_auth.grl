@@ -482,7 +482,7 @@ impl ClaudeOAuth {
         mut o := prov_types::JsonObject::new();
         o.str("grant_type", "refresh_token");
         o.str("refresh_token", &self.refresh_token);
-        o.str("client_id", claude_client_id());
+        o.str("client_id", claude_client_id().bytes());
         o.str("scope", &self.scopes.join(" "));
         json::to_text(&o.value())
     }
@@ -768,7 +768,7 @@ impl CodexAuth {
     }
     pub fn refresh_body(&self) -> string {
         mut o := prov_types::JsonObject::new();
-        o.str("client_id", openai_client_id());
+        o.str("client_id", openai_client_id().bytes());
         o.str("grant_type", "refresh_token");
         o.str("refresh_token", &self.refresh_token);
         json::to_text(&o.value())
@@ -1294,7 +1294,7 @@ impl AuthManager {
         }
         key := AuthManager::selection_key(provider);
         if name == "default" {
-            return self.update_store(key, "");
+            return self.update_store(key.bytes(), "");
         }
         authority := self.named_authority(provider, name);
         if authority.len() == 0 {
@@ -1302,7 +1302,7 @@ impl AuthManager {
                 f"no {provider_name(provider)} account named {name.text()}"
             );
         }
-        self.update_store(key, &authority)
+        self.update_store(key.bytes(), &authority)
     }
 
     fn account_status(&self, provider: Provider, authority: &[u8], now: u64) -> (string, string) {

@@ -38,11 +38,11 @@ pub struct Route {
     pub parent_agent_id: string
 }
 
-fn push_header(headers: &mut prov_types::Header[], name: &[u8], value: &[u8]) {
-    headers.push(prov_types::Header { name: name.text(), value: value.text() });
+fn push_header(headers: &mut prov_types::Header[], name: &str, value: &str) {
+    headers.push(prov_types::Header { name: name.to_string(), value: value.to_string() });
 }
 
-fn beta_header(base: &[u8], extra: &string[]) -> string {
+fn beta_header(base: &str, extra: &string[]) -> string {
     mut out := base.text();
     for b in extra {
         if out.len() > 0 {
@@ -494,7 +494,7 @@ impl Stream {
         if (data.len() == 0) || (data == "[DONE]") {
             return;
         }
-        let Some(doc) = prov_types::parse_json(data) else {
+        let Some(doc) = prov_types::parse_json(data.bytes()) else {
             self.fail(out, prov_types::protocol_error("invalid JSON in Anthropic SSE data"));
             return;
         };

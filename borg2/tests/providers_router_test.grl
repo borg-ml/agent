@@ -284,7 +284,7 @@ fn anthropic_request(url: &[u8], name: &[u8]) -> prov_types::HttpRequest {
 
 fn anthropic_suite(t: &mut Suite, url: &[u8]) {
     (s, f) := run(.Anthropic, anthropic_request(url, "normal"));
-    t.eq(&f.text, normal_text(), "anthropic normal: text");
+    t.eq(&f.text, normal_text().bytes(), "anthropic normal: text");
     t.eq(&f.stop, "end_turn", "anthropic normal: stop");
     t.check(
         (s.attempts == 1) && (s.status == 200) && !s.truncated,
@@ -307,7 +307,7 @@ fn anthropic_suite(t: &mut Suite, url: &[u8]) {
         "anthropic thinking: text"
     );
     t.check(f3.signature.len() > 40, "anthropic thinking: signature");
-    t.eq(&f3.text, normal_text(), "anthropic thinking: reply");
+    t.eq(&f3.text, normal_text().bytes(), "anthropic thinking: reply");
 
     (s4, f4) := run(.Anthropic, anthropic_request(url, "rate_limit"));
     t.check(s4.attempts == 3, "anthropic 429: retried to the attempt budget");
@@ -348,7 +348,7 @@ fn responses_request(url: &[u8], name: &[u8]) -> prov_types::HttpRequest {
 
 fn responses_suite(t: &mut Suite, url: &[u8]) {
     (s, f) := run(.Responses, responses_request(url, "normal"));
-    t.eq(&f.text, normal_text(), "responses normal: text");
+    t.eq(&f.text, normal_text().bytes(), "responses normal: text");
     t.eq(&f.stop, "end_turn", "responses normal: stop");
     t.check(s.turn_state.starts_with("ts_mock_"), "responses normal: x-codex-turn-state recorded");
 
@@ -763,7 +763,7 @@ fn auth_suite(t: &mut Suite, url: &[u8]) {
     req := prov_router::with_base(prov_anthropic::build_request(&turn_request("hi"), &route), url);
     t.check(req.header("x-api-key").is_none(), "auth: subscription route has no x-api-key");
     (s, f) := run(.Anthropic, scenario(req, "normal"));
-    t.eq(&f.text, normal_text(), "auth: subscription turn streams");
+    t.eq(&f.text, normal_text().bytes(), "auth: subscription turn streams");
 
     // Billing invariant: an unusable subscription is an explicit error, never the API key.
     put_file(&claude_file, &claude_doc("sk-ant-oat-SECRET", "rt-claude-SECRET", now - 1000));
@@ -813,7 +813,7 @@ fn auth_suite(t: &mut Suite, url: &[u8]) {
     held := prov_auth::lock_file(&lock_path, 1000)!;
     match prov_auth::lock_file(&lock_path, 50) {
         e: prov_auth::AuthError => {
-            t.eq(e.code(), "locked", "rotation: second locker waits and fails");
+            t.eq(e.code().bytes(), "locked", "rotation: second locker waits and fails");
         },
         other: prov_auth::FileLock => {
             other.release();

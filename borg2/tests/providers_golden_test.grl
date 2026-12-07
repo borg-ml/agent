@@ -1085,7 +1085,7 @@ fn mcp_suite(t: &mut Suite) {
             );
             ok := server.tool_result(&call, "{\"value\":1}", false);
             t.eq(
-                ok.trim(),
+                ok.trim().bytes(),
                 "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"value\\\":1}\"}],\"isError\":false,\"structuredContent\":{\"value\":1}}}",
                 "mcp tools/call result"
             );

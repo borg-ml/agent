@@ -350,7 +350,7 @@ impl ResponsesStream {
         if (data.len() == 0) || (data == "[DONE]") {
             return;
         }
-        let Some(doc) = prov_types::parse_json(data) else {
+        let Some(doc) = prov_types::parse_json(data.bytes()) else {
             self.end(out, prov_types::protocol_error("invalid JSON in Responses SSE data"));
             return;
         };
@@ -950,7 +950,7 @@ impl ChatStream {
             self.complete(out);
             return;
         }
-        let Some(doc) = prov_types::parse_json(data) else {
+        let Some(doc) = prov_types::parse_json(data.bytes()) else {
             self.fail(out, prov_types::protocol_error("invalid JSON in chat SSE data"));
             return;
         };
