@@ -1,0 +1,6 @@
+-std=c11
+-Wall
+-Wextra
+-I.
+-I../borg_crypto
+-I../borg_tls
