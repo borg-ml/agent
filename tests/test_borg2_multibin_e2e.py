@@ -1281,10 +1281,20 @@ class BorgTuiPtyTest(LiveCase):
              "--db", str(self.root / "cli_pair.db"), "hello over relay pair"],
             fresh_env, str(ws_dir), "live borg TUI QR pairing over wss relay",
         )
-        dev_key = fresh_cfg / "borg" / "v2" / "device.key"
-        self.assertTrue(dev_key.is_file(), "borg --pair auto-generated device.key")
-        self.assertEqual(dev_key.stat().st_mode & 0o777, 0o600, "auto-generated device.key has mode 0600")
+        for fname in ("device.key", "psk", "pair.meta", "relay.url"):
+            p = fresh_cfg / "borg" / "v2" / fname
+            self.assertTrue(p.is_file(), f"borg --pair persisted {fname}")
+            self.assertEqual(p.stat().st_mode & 0o777, 0o600, f"{fname} has mode 0600")
         self.assertEqual(daemon_status()["turns_completed"], 2)
+
+        # B2) Day-2 reconnect with NO --pair and NO --connect flags: loads persisted pair.meta + relay.url +
+        # SLH-DSA bundle from client.db and reconnects via DPoP + flags=0 over wss://.
+        self._run_pty_turn(
+            [str(BIN_DIR / "borg"), "--ca", str(cert),
+             "--db", str(self.root / "cli_pair.db"), "hello on day 2 after pairing"],
+            fresh_env, str(ws_dir), "live borg TUI day-2 zero-flag relay reconnect",
+        )
+        self.assertEqual(daemon_status()["turns_completed"], 3)
 
         # C) Already-paired DPoP over thin relay (`--connect wss://127.0.0.1:<port>` with auto /ws/client/<host_id>).
         self._run_pty_turn(
@@ -1292,7 +1302,7 @@ class BorgTuiPtyTest(LiveCase):
              "--db", str(self.root / "cli_dpop.db"), "hello over relay dpop"],
             direct_env, str(ws_dir), "live borg TUI paired DPoP over wss relay",
         )
-        self.assertEqual(daemon_status()["turns_completed"], 3)
+        self.assertEqual(daemon_status()["turns_completed"], 4)
 
 
 if __name__ == "__main__":
