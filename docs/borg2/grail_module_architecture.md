@@ -29,12 +29,20 @@ All `.grl` modules MUST strictly conform to `/home/shulgin/grail/docs/design/gra
 │   ├── borg_client/             # Shared cross-client core (PQC tunnel, 4-lane QoS, offline cache/outbox, reducer)
 │   ├── borg_cua_helpers/        # Standalone Linux (C11 AT-SPI2/uinput), macOS (Swift), Windows (PS1) CUA helpers
 │   ├── borg_capture_wl/         # Wayland layer-shell HUD + zero-grab evdev helper
-│   └── build_all.sh             # Unified native build + test + archive aggregation
-├── proto/                       # Canonical Borg Wire Protocol v2 schema & codegen outputs
-│   ├── borg_proto_v2.json
-│   └── gen/{grail,c,ts,swift,kotlin}/ + vectors.json
+│   ├── borg_push/               # QR pairing URI, E2E push-wake envelopes, APNs ES256 / FCM RS256 JWT signers
+│   └── build_all.sh             # Unified native build + test + archive aggregation (outputs native/dist/)
+├── crates/borg-display/         # Isolated Linux headless-Wayland compositor sidecar (Smithay/DRM/EGL; separate binary)
+├── proto/                       # Canonical Borg Wire Protocol v2 Cap'n Proto schema & zero-dep codegen
+│   ├── borg_proto_v2.capnp      # Official Cap'n Proto schema (48 messages, RenderBlock union, QoS lane annotations)
+│   ├── schema_layout.json       # libcapnp-verified deterministic struct/bit/union layout snapshot
+│   └── gen/{grail,c,ts,swift,kotlin}/ + vectors.json (byte-for-byte verified vs libcapnp)
+├── tools/
+│   ├── gen_capnp.py             # Zero-dep multi-target Cap'n Proto codegen + libcapnp oracle verifier
+│   ├── mock_providers/          # Zero-dep deterministic mock Anthropic/OpenAI/Codex/Gemini-ACP/Search/Push harness
+│   └── migrate_v1_to_v2.py      # Idempotent Borg v1 -> Borg 2.0 SQLite WAL + FTS5 migrator
 ├── python/                      # Persistent Python code-mode worker + SDK + tests
-├── mobile/                      # Expo / React Native (New Arch + JSI) app binding native/borg_client + proto/gen/ts
+├── packages/borg-client-ts/     # Shared zero-dep TS client runtime (Cap'n Proto v2, 4-lane QoS, outbox, view-store) for web & mobile
+├── mobile/                      # Expo / React Native (New Arch + C++ JSI over libborg_client) iOS + Android app
 ├── borg2/                       # Grail 0.4.0 native binaries & libraries
 │   ├── build.sh                 # Builds native/ + compiles & links borgd, borg, borg-relay, borg-capture
 │   ├── src/
@@ -44,10 +52,11 @@ All `.grl` modules MUST strictly conform to `/home/shulgin/grail/docs/design/gra
 │   │   │   ├── tls.grl          # libborg_tls.a
 │   │   │   ├── sys.grl          # libborg_sys.a (blocking on proc_spawn/keychain/fsync)
 │   │   │   ├── media.grl        # libborg_media.a (blocking on parakeet transcribe & image resize/encode)
+│   │   │   ├── push.grl         # libborg_push.a (QR pairing URIs, E2E push-wake envelopes, APNs/FCM JWT signers)
 │   │   │   └── client.grl       # libborg_client.a (blocking on sqlite cache/connect ops)
 │   │   ├── core/                # Nominal IDs, wire framing, JSON/TOML, canonical RenderBlocks
 │   │   │   ├── ids.grl          # pub distinct SessionId, TurnId, Seq, EffectId, LeaseToken, DeviceId, BlobHash
-│   │   │   ├── proto.grl        # Re-exports / wrappers over proto/gen/grail/borg_proto.grl
+│   │   │   ├── proto.grl        # Re-exports / wrappers over proto/gen/grail/proto.grl (zero-copy Cap'n Proto v2)
 │   │   │   ├── render_blocks.grl# Canonical UI-ready RenderBlock projection (shared by TUI, Web, Mobile)
 │   │   │   ├── json.grl         # Fast zero-copy JSON scanner + writer
 │   │   │   ├── toml.grl         # Strict TOML parser (extension manifests & config)
@@ -183,8 +192,9 @@ Grail's work-stealing scheduler (`lib/sched.grl`) hands its worker queue to a sp
   - `w4_extensions_capture`: `borg2/src/tools/extensions.grl` + `borg2/src/bin/capture_main.grl`
 - **Wave 5 (TUI, CLI & Mobile Expo/RN JSI Bridge — 3 parallel workers):**
   - `w5_tui`: `borg2/src/tui/{state,term,markdown,widgets,app}.grl` + `borg2/src/bin/borg_main.grl`
-  - `w5_mobile_jsi`: `mobile/` Expo/RN (New Arch + C++ JSI TurboModule over `libborg_client` + Swift Live Activity/APNs + Kotlin FCM/foreground service + shared screens consuming `proto/gen/ts`)
-  - `w5_web_proto_bridge`: Verify `../borg/apps/web-react` wire compatibility + generated TS bindings & smoke test
+  - `w1f_client_capnp` (runs pre-Grail-0.4.0 once `w1g_capnp_proto` lands): Unify `native/borg_client` onto `proto/gen/c/borg_proto.h` (real Cap'n Proto v2 payloads + frame kinds + 4-lane QoS + hybrid PQC)
+  - `w1f_client_ts` (runs pre-Grail-0.4.0): Build `packages/borg-client-ts/` shared zero-dep TS runtime (Cap'n Proto v2 codec, browser WS/TLS + E2E PQC adapter, strict monotonic view-store, PromptOutbox + `mergeRecall`, `../borg/apps/web-react` compatibility adapter)
+  - `w1f_mobile_expo` (runs pre-Grail-0.4.0): Build `mobile/` Expo / React Native (New Architecture + C++ JSI TurboModule binding `libborg_client` + Swift Live Activity/APNs module + Kotlin FCM/ForegroundService module + T3-Code-caliber native-feel screens consuming `packages/borg-client-ts`)
 - **Wave 6 (End-to-End Integration, Stress/Chaos Verification & Main Cutover):**
   - Build all binaries via `borg2/build.sh`
   - Run full automated gates: 64-agent concurrency throughput, `SIGKILL` `pi-durable` crash recovery, `tc netem` / 500 kbps 200 ms RTT 4-lane QoS preemption, 50k-event offline snapshot resync, TUI headless PTY mouse/image/undo test, `borg capture` HUD test, Python worker leak/cancel test, and live provider smoke tests
