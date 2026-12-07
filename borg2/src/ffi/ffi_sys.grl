@@ -1,0 +1,153 @@
+module ffi_sys;
+
+// Raw bindings for native/dist/include/borg_sys.h (libborg_sys.a + crypto, pthread): clocks, CSPRNG, TTY,
+// process supervision, local IPC, durable files, advisory locks and secret storage.
+//
+// `int` results are 0 (or a documented non-negative value) on success and a negative errno on
+// failure. A `BorgFd` is an `i64` (BORG_FD_INVALID = -1); a `BorgTty *` is a `u64` word.
+// `(ptr, len)` buffers are `&[u8]` / `&mut [u8]`; scalar out-parameters are the one-field
+// records below, and records C reads or fills (`BorgProcId`, `BorgProc`, ...) pass by address.
+
+extern "C" lib "borg_sys";
+extern "C" lib "crypto";
+extern "C" lib "pthread";
+
+pub const BORG_SYS_ABI_VERSION: u32 = 1;
+pub const BORG_FD_INVALID: i64 = -1;
+
+// Standard I/O modes of BorgSpawnOpts.
+pub const BORG_STDIO_INHERIT: u32 = 0;
+pub const BORG_STDIO_PIPE: u32 = 1;
+pub const BORG_STDIO_NULL: u32 = 2;
+
+// BorgSpawnOpts.flags bits.
+pub const BORG_SPAWN_NEW_SESSION: u32 = 1;
+pub const BORG_SPAWN_PDEATHSIG: u32 = 2;
+
+// BorgExitStatus.state.
+pub const BORG_PROC_RUNNING: i32 = 0;
+pub const BORG_PROC_EXITED: i32 = 1;
+pub const BORG_PROC_SIGNALED: i32 = 2;
+
+// A process identity that survives PID reuse.
+pub @c struct BorgProcId {
+    pub pid: u32,
+    pub start_ticks: u64,
+    pub boot_hash: u64
+}
+
+// `argv`/`envp` are NULL-terminated arrays of `const char *`; `envp` and `cwd` may be null.
+pub @c struct BorgSpawnOpts {
+    pub path: CPtr,
+    pub argv: CPtr,
+    pub envp: CPtr,
+    pub cwd: CPtr,
+    pub flags: u32,
+    pub stdin_mode: u32,
+    pub stdout_mode: u32,
+    pub stderr_mode: u32,
+    pub rlimit_as_bytes: u64,
+    pub rlimit_nofile: u64
+}
+
+pub @c struct BorgProc {
+    pub id: BorgProcId,
+    pub pgid: i64,
+    pub stdin_fd: i64,
+    pub stdout_fd: i64,
+    pub stderr_fd: i64
+}
+
+pub @c struct BorgExitStatus {
+    pub state: i32,
+    pub code: i32
+}
+
+// Out-parameter slots: `BorgTty **`, `BorgFd *`, `size_t *`, `uint32_t *`.
+pub @c struct PtrOut {
+    pub val: u64
+}
+pub @c struct FdOut {
+    pub val: i64
+}
+pub @c struct SizeOut {
+    pub val: u64
+}
+pub @c struct U32Out {
+    pub val: u32
+}
+
+pub extern "C" lib "borg_sys" fn borg_sys_abi_version() -> u32;
+pub extern "C" lib "borg_sys" fn borg_fd_close(fd: i64) -> i32;
+
+// ---- Clocks and randomness
+pub extern "C" lib "borg_sys" fn borg_mono_ms() -> u64;
+pub extern "C" lib "borg_sys" fn borg_mono_ns() -> u64;
+pub extern "C" lib "borg_sys" fn borg_wall_ms() -> i64;
+pub extern "C" lib "borg_sys" fn borg_csprng(buf: &mut [u8]) -> i32;
+
+// ---- TTY. `fd` BORG_FD_INVALID means stdin; `handle` 0 is allowed for borg_tty_winch_fd.
+pub extern "C" lib "borg_sys" fn borg_tty_enter_raw(fd: i64, out_handle: &mut PtrOut) -> i32;
+pub extern "C" lib "borg_sys" fn borg_tty_leave_raw(handle: u64) -> i32;
+pub extern "C" lib "borg_sys" fn borg_tty_size(
+    fd: i64,
+    out_cols: &mut U32Out,
+    out_rows: &mut U32Out,
+    out_px_w: &mut U32Out,
+    out_px_h: &mut U32Out
+) -> i32;
+pub extern "C" lib "borg_sys" fn borg_tty_winch_fd(handle: u64, out_fd: &mut FdOut) -> i32;
+pub extern "C" lib "borg_sys" fn borg_tty_write_all(fd: i64, buf: &[u8]) -> i32;
+pub extern "C" lib "borg_sys" fn borg_tty_is_tty(fd: i64) -> i32;
+
+// ---- Process
+pub extern "C" lib "borg_sys" fn borg_proc_self_id(out_id: &mut BorgProcId) -> i32;
+pub extern "C" lib "borg_sys" fn borg_proc_inspect(pid: u32, out_id: &mut BorgProcId) -> i32;
+pub extern "C" lib "borg_sys" fn borg_proc_verify_alive(id: BorgProcId) -> i32;
+pub extern "C" lib "borg_sys" fn borg_proc_spawn(
+    opts: BorgSpawnOpts,
+    out_proc: &mut BorgProc
+) -> i32;
+pub extern "C" lib "borg_sys" fn borg_proc_signal_group(id: BorgProcId, pgid: i64, sig: i32) -> i32;
+pub extern "C" lib "borg_sys" fn borg_proc_try_wait(
+    id: BorgProcId,
+    out_status: &mut BorgExitStatus
+) -> i32;
+pub extern "C" lib "borg_sys" fn borg_proc_rss_bytes(id: BorgProcId) -> i64;
+
+// ---- Local IPC
+pub extern "C" lib "borg_sys" fn borg_ipc_listen(path: CStr, out_fd: &mut FdOut) -> i32;
+pub extern "C" lib "borg_sys" fn borg_ipc_accept(
+    listen_fd: i64,
+    out_client_fd: &mut FdOut,
+    out_peer_uid: &mut U32Out,
+    out_peer_pid: &mut U32Out
+) -> i32;
+pub extern "C" lib "borg_sys" fn borg_ipc_accept_wait_handle(
+    listen_fd: i64,
+    out_handle: &mut FdOut
+) -> i32;
+pub extern "C" lib "borg_sys" fn borg_ipc_close_listener(listen_fd: i64) -> i32;
+pub extern "C" lib "borg_sys" fn borg_ipc_connect(path: CStr, out_fd: &mut FdOut) -> i32;
+pub extern "C" lib "borg_sys" fn borg_ipc_set_nonblocking(fd: i64, enabled: i32) -> i32;
+
+// ---- Durable files and advisory locks
+pub extern "C" lib "borg_sys" fn borg_fs_write_atomic(path: CStr, data: &[u8], mode: u32) -> i32;
+pub extern "C" lib "borg_sys" fn borg_fs_flock_open(path: CStr, out_fd: &mut FdOut) -> i32;
+pub extern "C" lib "borg_sys" fn borg_fs_flock_try(fd: i64) -> i32;
+pub extern "C" lib "borg_sys" fn borg_fs_flock_unlock(fd: i64) -> i32;
+pub extern "C" lib "borg_sys" fn borg_fs_mkdir_p(path: CStr, mode: u32) -> i32;
+
+// ---- Keychain. borg_keychain_get returns -ERANGE with `out_len` = needed when `out_buf` is short.
+pub extern "C" lib "borg_sys" fn borg_keychain_set(
+    service: CStr,
+    account: CStr,
+    secret: &[u8]
+) -> i32;
+pub extern "C" lib "borg_sys" fn borg_keychain_get(
+    service: CStr,
+    account: CStr,
+    out_buf: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_sys" fn borg_keychain_delete(service: CStr, account: CStr) -> i32;

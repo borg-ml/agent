@@ -1,0 +1,149 @@
+module ffi_push;
+
+// Raw bindings for native/dist/include/borg_push.h (libborg_push.a + crypto): the
+// `borg-pair://v2/` pairing URI, the end-to-end push-wake envelope and APNs/FCM provider JWTs.
+//
+// Fixed-size key/id inputs (`psk` 32 B, `device_id` 16 B) are lone `CPtr`s; `(ptr, len)` pairs
+// are `&[u8]` / `&mut [u8]`. Text outputs are NUL-terminated: `out_len` excludes the NUL, so the
+// buffer needs one byte more. A `const char *` with an explicit length is a `&[u8]` view.
+
+extern "C" lib "borg_push";
+extern "C" lib "crypto";
+
+pub const BORG_PUSH_OK: i32 = 0;
+pub const BORG_PUSH_ERR_ARG: i32 = -1;
+pub const BORG_PUSH_ERR_SUITE: i32 = -2;
+pub const BORG_PUSH_ERR_AUTH: i32 = -4;
+pub const BORG_PUSH_ERR_BUFFER: i32 = -7;
+pub const BORG_PUSH_ERR_FORMAT: i32 = -8;
+pub const BORG_PUSH_ERR_LIMIT: i32 = -9;
+pub const BORG_PUSH_ERR_NOMEM: i32 = -12;
+pub const BORG_PUSH_ERR_INTERNAL: i32 = -13;
+
+pub const BORG_PUSH_PSK_LEN: u64 = 32;
+pub const BORG_PUSH_ID_LEN: u64 = 16;
+pub const BORG_PUSH_SUITE_STANDARD: u16 = 1;
+pub const BORG_PUSH_SUITE_HIGH: u16 = 2;
+
+// Pairing URI.
+pub const BORG_PAIR_VERSION: u16 = 2;
+pub const BORG_PAIR_URI_PREFIX: string = "borg-pair://v2/";
+pub const BORG_PAIR_URI_MIN_LEN: u64 = 149;
+pub const BORG_PAIR_URI_MAX_LEN: u64 = 911;
+
+// Push-wake envelope.
+pub const BORG_WAKE_VERSION: u8 = 1;
+pub const BORG_WAKE_BLOB_LEN: u64 = 88;
+pub const BORG_WAKE_B64_LEN: u64 = 118;
+pub const BORG_WAKE_APPROVAL_NEEDED: u8 = 1;
+pub const BORG_WAKE_TURN_DONE: u8 = 2;
+pub const BORG_WAKE_AGENT_BLOCKED: u8 = 3;
+pub const BORG_WAKE_PING: u8 = 4;
+pub const BORG_WAKE_PRIORITY_HIGH: u8 = 0;
+pub const BORG_WAKE_PRIORITY_NORMAL: u8 = 1;
+
+// Provider JWTs.
+pub const BORG_JWT_MAX_FIELD: u64 = 1024;
+pub const BORG_JWT_MAX_LEN: u64 = 16384;
+
+// The decoded pairing QR. String fields are NUL-terminated ("" when absent); `psk` is secret:
+// wipe the record with borg_pair_info_wipe.
+pub @c struct BorgPairInfo {
+    pub version: u16,
+    pub suite: u16,
+    pub host_id: [16]u8,
+    pub root_pubkey_sha256: [32]u8,
+    pub psk: [32]u8,
+    pub expires_ms: u64,
+    pub relay_url: [256]u8,
+    pub lan_hint: [128]u8,
+    pub tailscale_hint: [128]u8,
+    pub host_label: [64]u8
+}
+
+pub @c struct BorgPushWakePayload {
+    pub version: u8,
+    pub kind: u8,
+    pub priority: u8,
+    pub reserved: u8,
+    pub host_id: [16]u8,
+    pub session_id: [16]u8,
+    pub seq: u64,
+    pub approval_id: u64,
+    pub created_ms: u64
+}
+
+// `size_t *` out-parameter slot.
+pub @c struct SizeOut {
+    pub val: u64
+}
+
+pub extern "C" lib "borg_push" fn borg_push_strerror(code: i32) -> CStr;
+
+// ---- base64url (RFC 4648 section 5, no padding, strict decode)
+pub extern "C" lib "borg_push" fn borg_b64url_encoded_len(bin_len: u64) -> u64;
+pub extern "C" lib "borg_push" fn borg_b64url_encode(
+    input: &[u8],
+    out: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_push" fn borg_b64url_decode(
+    input: &[u8],
+    out: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+
+// ---- Pairing URI
+pub extern "C" lib "borg_push" fn borg_pair_encode_uri(
+    info: BorgPairInfo,
+    out: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_push" fn borg_pair_decode_uri(uri: &[u8], out: &mut BorgPairInfo) -> i32;
+pub extern "C" lib "borg_push" fn borg_pair_info_wipe(info: &mut BorgPairInfo);
+
+// ---- Push-wake envelope
+pub extern "C" lib "borg_push" fn borg_push_seal_wake(
+    psk: CPtr,
+    device_id: CPtr,
+    payload: BorgPushWakePayload,
+    out: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_push" fn borg_push_open_wake(
+    psk: CPtr,
+    device_id: CPtr,
+    blob: &[u8],
+    out: &mut BorgPushWakePayload
+) -> i32;
+
+// ---- Provider JWTs (PEM keys and JWTs as views; string claims NUL-terminated)
+pub extern "C" lib "borg_push" fn borg_jwt_sign_apns_es256(
+    p8_pem: &[u8],
+    team_id: CStr,
+    key_id: CStr,
+    iat_sec: u64,
+    jwt_out: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_push" fn borg_jwt_verify_es256(pub_pem: &[u8], jwt: &[u8]) -> i32;
+pub extern "C" lib "borg_push" fn borg_jwt_sign_fcm_rs256(
+    rsa_pem: &[u8],
+    client_email: CStr,
+    token_uri: CStr,
+    scope: CStr,
+    iat_sec: u64,
+    exp_sec: u64,
+    jwt_out: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_push" fn borg_jwt_verify_rs256(pub_pem: &[u8], jwt: &[u8]) -> i32;
+
+// The library's message for a status code.
+pub fn strerror(code: i32) -> u8[] {
+    mut text := u8[];
+    unsafe {
+        text = borg_push_strerror(code).to_bytes();
+    }
+    text
+}

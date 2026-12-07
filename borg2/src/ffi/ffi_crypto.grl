@@ -1,0 +1,356 @@
+module ffi_crypto;
+
+// Raw bindings for native/dist/include/borg_crypto.h (libborg_crypto.a + crypto, zstd).
+//
+// Crossing rules: opaque handles (`BorgIdentity *`, `BorgRootKey *`, `BorgHandshake *`,
+// `BorgAeadChannel *`, `BorgJtiCache *`) are `u64` words (0 = null); `(ptr, len)` pairs are
+// `&[u8]` / `&mut [u8]`; a fixed-size key/id pointer (`psk` 32 B, `device_id` 16 B, ...) is a lone
+// `CPtr` / `CMutPtr` (`buf.cptr()`), whose size the caller guarantees; scalar and handle
+// out-parameters are the one-field records below. Size queries pass an empty `&mut [u8]` and read
+// the required size from the `SizeOut` after `BORG_CRYPTO_ERR_BUFFER`. Nothing here is internally
+// synchronised: one handle per thread.
+
+extern "C" lib "borg_crypto";
+extern "C" lib "crypto";
+extern "C" lib "zstd";
+
+// ---- Status
+pub const BORG_CRYPTO_OK: i32 = 0;
+pub const BORG_CRYPTO_ERR_ARG: i32 = -1;
+pub const BORG_CRYPTO_ERR_SUITE: i32 = -2;
+pub const BORG_CRYPTO_ERR_STATE: i32 = -3;
+pub const BORG_CRYPTO_ERR_AUTH: i32 = -4;
+pub const BORG_CRYPTO_ERR_REPLAY: i32 = -5;
+pub const BORG_CRYPTO_ERR_SEQ_GAP: i32 = -6;
+pub const BORG_CRYPTO_ERR_BUFFER: i32 = -7;
+pub const BORG_CRYPTO_ERR_FORMAT: i32 = -8;
+pub const BORG_CRYPTO_ERR_LIMIT: i32 = -9;
+pub const BORG_CRYPTO_ERR_EXPIRED: i32 = -10;
+pub const BORG_CRYPTO_ERR_SKEW: i32 = -11;
+pub const BORG_CRYPTO_ERR_NOMEM: i32 = -12;
+pub const BORG_CRYPTO_ERR_INTERNAL: i32 = -13;
+
+// ---- Suites and sizes
+pub const BORG_SUITE_STANDARD: u16 = 1;
+pub const BORG_SUITE_HIGH: u16 = 2;
+
+pub const BORG_DEVICE_ID_LEN: u64 = 16;
+pub const BORG_PSK_LEN: u64 = 32;
+pub const BORG_ROOT_PUBLIC_KEY_LEN: u64 = 32;
+pub const BORG_ROOT_PRIVATE_LEN: u64 = 72;
+pub const BORG_ROOT_CERT_SIG_LEN: u64 = 17088;
+pub const BORG_IDENTITY_PRIVATE_LEN: u64 = 88;
+pub const BORG_IDENTITY_PUBLIC_MAX_LEN: u64 = 2648;
+pub const BORG_HANDSHAKE_MAX_MSG_LEN: u64 = 8192;
+pub const BORG_HANDSHAKE_MAX_PAIRING_MSG_LEN: u64 = 26624;
+pub const BORG_HS_FLAG_PAIRING: u16 = 1;
+pub const BORG_PAIR_RELAY_TICKET_LEN: u64 = 32;
+
+// ---- Framed AEAD channel
+pub const BORG_FRAME_HEADER_LEN: u64 = 16;
+pub const BORG_FRAME_TAG_LEN: u64 = 16;
+pub const BORG_FRAME_OVERHEAD: u64 = 32;
+pub const BORG_FRAME_MAX_PAYLOAD: u64 = 65535;
+pub const BORG_FRAME_BULK_MAX_PAYLOAD: u64 = 4096;
+pub const BORG_FRAME_VERSION: u8 = 1;
+pub const BORG_FRAME_FLAG_ZSTD: u8 = 1;
+pub const BORG_FRAME_FLAG_FIN: u8 = 2;
+pub const BORG_LANE_CONTROL: u8 = 0;
+pub const BORG_LANE_FOCUSED: u8 = 1;
+pub const BORG_LANE_BG_SUMMARY: u8 = 2;
+pub const BORG_LANE_BULK: u8 = 3;
+pub const BORG_REKEY_MAX_FRAMES: u64 = 268435456;
+pub const BORG_REKEY_MAX_BYTES: u64 = 1073741824;
+
+// ---- Relay DPoP tokens
+pub const BORG_DPOP_JTI_LEN: u64 = 16;
+pub const BORG_DPOP_DEFAULT_SKEW_MS: u64 = 300000;
+pub const BORG_DPOP_MAX_SKEW_MS: u64 = 3600000;
+pub const BORG_DPOP_MAX_LIFETIME_MS: u64 = 3600000;
+pub const BORG_DPOP_MAX_TOKEN_LEN: u64 = 6400;
+
+// Decoded authenticated frame header (16 bytes, no padding).
+pub @c struct BorgFrameHeader {
+    pub seq: u64,
+    pub stream_id: u16,
+    pub payload_len: u16,
+    pub flags: u8,
+    pub lane: u8,
+    pub kind: u8,
+    pub version: u8
+}
+
+pub @c struct BorgDpopClaims {
+    pub iat_ms: u64,
+    pub exp_ms: u64,
+    pub device_id: [16]u8,
+    pub host_id: [16]u8,
+    pub jti: [16]u8,
+    pub suite: u16,
+    pub reserved: [3]u16
+}
+
+// Out-parameter slots: a handle (`T **`), `size_t *`, `uint32_t *`, `uint16_t *`.
+pub @c struct PtrOut {
+    pub val: u64
+}
+pub @c struct SizeOut {
+    pub val: u64
+}
+pub @c struct U32Out {
+    pub val: u32
+}
+pub @c struct U16Out {
+    pub val: u16
+}
+
+pub extern "C" lib "borg_crypto" fn borg_crypto_strerror(code: i32) -> CStr;
+pub extern "C" lib "borg_crypto" fn borg_crypto_version() -> CStr;
+pub extern "C" lib "borg_crypto" fn borg_suite_is_supported(suite: u16) -> i32;
+
+// ---- Random
+pub extern "C" lib "borg_crypto" fn borg_random_bytes(out: &mut [u8]) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_psk_generate(out: CMutPtr) -> i32;
+
+// ---- Device operational identity. `device_id` may be `CPtr::null()` for a random one.
+pub extern "C" lib "borg_crypto" fn borg_identity_generate(
+    suite: u16,
+    device_id: CPtr,
+    out: &mut PtrOut
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_identity_free(id: u64);
+pub extern "C" lib "borg_crypto" fn borg_identity_suite(id: u64) -> u16;
+pub extern "C" lib "borg_crypto" fn borg_identity_device_id(id: u64, out: CMutPtr) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_identity_has_private(id: u64) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_identity_serialize_private(
+    id: u64,
+    out: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_identity_deserialize_private(
+    input: &[u8],
+    out: &mut PtrOut
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_identity_serialize_public(
+    id: u64,
+    out: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_identity_deserialize_public(
+    input: &[u8],
+    out: &mut PtrOut
+) -> i32;
+
+// ---- SLH-DSA-SHAKE-128f pairing root
+pub extern "C" lib "borg_crypto" fn borg_root_generate(out: &mut PtrOut) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_root_free(root: u64);
+pub extern "C" lib "borg_crypto" fn borg_root_serialize_private(
+    root: u64,
+    out: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_root_deserialize_private(
+    input: &[u8],
+    out: &mut PtrOut
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_root_export_public(
+    root: u64,
+    out: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_root_sign_cert(
+    root: u64,
+    identity_pub: &[u8],
+    sig_out: &mut [u8],
+    sig_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_root_verify_cert(
+    root_pub: &[u8],
+    identity_pub: &[u8],
+    sig: &[u8]
+) -> i32;
+
+// ---- Framed AEAD channel
+pub extern "C" lib "borg_crypto" fn borg_aead_seal(
+    ch: u64,
+    lane: u8,
+    kind: u8,
+    stream_id: u16,
+    flags: u8,
+    payload: &[u8],
+    out: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_aead_open(
+    ch: u64,
+    wire: &[u8],
+    hdr_out: &mut BorgFrameHeader,
+    payload_out: &mut [u8],
+    payload_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_aead_needs_rekey(ch: u64) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_aead_rekey(ch: u64) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_aead_set_rekey_limits(
+    ch: u64,
+    max_frames: u64,
+    max_bytes: u64
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_aead_epochs(
+    ch: u64,
+    tx_epoch: &mut U32Out,
+    rx_epoch: &mut U32Out
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_aead_free(ch: u64);
+
+// ---- 1-RTT authenticated handshake (`psk` is BORG_PSK_LEN bytes)
+pub extern "C" lib "borg_crypto" fn borg_handshake_new_client(
+    suite: u16,
+    self_id: u64,
+    server: u64,
+    psk: CPtr,
+    out: &mut PtrOut
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_handshake_new_server(
+    self_id: u64,
+    client: u64,
+    psk: CPtr,
+    out: &mut PtrOut
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_handshake_peek_client_hello(
+    msg: &[u8],
+    suite: &mut U16Out,
+    client_device_id: CMutPtr
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_handshake_client_init(
+    hs: u64,
+    out: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_handshake_server_respond(
+    hs: u64,
+    client_hello: &[u8],
+    out: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_handshake_client_finish(
+    hs: u64,
+    server_hello: &[u8],
+    out: &mut [u8],
+    out_len: &mut SizeOut,
+    channel_out: &mut PtrOut
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_handshake_server_finish(
+    hs: u64,
+    client_finish: &[u8],
+    channel_out: &mut PtrOut
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_handshake_free(hs: u64);
+
+// ---- First-contact pairing (BORG_HS_FLAG_PAIRING); messages up to BORG_HANDSHAKE_MAX_PAIRING_MSG_LEN
+pub extern "C" lib "borg_crypto" fn borg_handshake_peek_client_hello_flags(
+    msg: &[u8],
+    suite: &mut U16Out,
+    flags: &mut U16Out,
+    client_device_id: CMutPtr
+) -> i32;
+// `client_id_pub_out` may be an empty view (verify only).
+pub extern "C" lib "borg_crypto" fn borg_handshake_verify_pairing_hello(
+    msg: &[u8],
+    psk: CPtr,
+    client_id_pub_out: &mut [u8],
+    client_id_pub_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_handshake_new_client_pairing(
+    suite: u16,
+    self_id: u64,
+    expected_host_id: CPtr,
+    expected_root_pubkey_sha256: CPtr,
+    psk: CPtr,
+    out: &mut PtrOut
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_handshake_new_server_pairing(
+    self_id: u64,
+    root_pub: &[u8],
+    server_cert_sig: &[u8],
+    psk: CPtr,
+    out: &mut PtrOut
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_handshake_export_paired_server(
+    hs: u64,
+    root_pub_out: &mut [u8],
+    root_pub_len: &mut SizeOut,
+    server_id_pub_out: &mut [u8],
+    server_id_pub_len: &mut SizeOut,
+    server_cert_sig_out: &mut [u8],
+    server_cert_sig_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_handshake_export_paired_client(
+    hs: u64,
+    client_id_pub_out: &mut [u8],
+    client_id_pub_len: &mut SizeOut
+) -> i32;
+// `out` receives BORG_PAIR_RELAY_TICKET_LEN bytes.
+pub extern "C" lib "borg_crypto" fn borg_pair_relay_ticket(
+    host_id: CPtr,
+    psk: CPtr,
+    out: CMutPtr
+) -> i32;
+
+// ---- Relay DPoP tokens. `jti_out` may be `CMutPtr::null()`; `token_out` receives a NUL-terminated
+// token and `token_len` excludes the NUL, so `token_out` needs one byte more than the token.
+pub extern "C" lib "borg_crypto" fn borg_jti_cache_new(max_entries: u64, out: &mut PtrOut) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_jti_cache_free(cache: u64);
+pub extern "C" lib "borg_crypto" fn borg_dpop_sign(
+    id: u64,
+    host_id: CPtr,
+    iat_ms: u64,
+    exp_ms: u64,
+    jti_out: CMutPtr,
+    token_out: &mut [u8],
+    token_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_dpop_peek_device_id(
+    token: &[u8],
+    device_id_out: CMutPtr
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_dpop_verify(
+    signer: u64,
+    token: &[u8],
+    expected_host_id: CPtr,
+    now_ms: u64,
+    max_skew_ms: u64,
+    replay_cache: u64,
+    claims_out: &mut BorgDpopClaims
+) -> i32;
+
+// ---- zstd (window <= 8 MiB; `dst` capacity is a hard output cap on decompression)
+pub extern "C" lib "borg_crypto" fn borg_zstd_compress_bound(src_len: u64) -> u64;
+pub extern "C" lib "borg_crypto" fn borg_zstd_compress(
+    src: &[u8],
+    level: i32,
+    dst: &mut [u8],
+    dst_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_crypto" fn borg_zstd_decompress(
+    src: &[u8],
+    dst: &mut [u8],
+    dst_len: &mut SizeOut
+) -> i32;
+
+// The library's message for a status code.
+pub fn strerror(code: i32) -> u8[] {
+    mut text := u8[];
+    unsafe {
+        text = borg_crypto_strerror(code).to_bytes();
+    }
+    text
+}
+
+// The library version string ("borg_crypto 1.0.0").
+pub fn version() -> u8[] {
+    mut text := u8[];
+    unsafe {
+        text = borg_crypto_version().to_bytes();
+    }
+    text
+}

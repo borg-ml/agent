@@ -1,0 +1,444 @@
+module ffi_store;
+
+// Raw bindings for native/dist/include/borg_store.h (libborg_store.a + sqlite3, zstd, crypto, m,
+// pthread).
+//
+// Crossing rules: a `BorgStore *` is a `u64` word (0 = null); `(const uint8_t *, size_t)` and
+// `(uint8_t *, size_t)` pairs are `&[u8]` / `&mut [u8]`; scalar and handle out-parameters are the
+// one-field records below; strings are NUL-terminated (`cstring`). A parameter named `*_or_null`
+// is a `CPtr` so it can be `CPtr::null()`. Every call sits in an `unsafe` block.
+
+extern "C" lib "borg_store";
+extern "C" lib "sqlite3";
+extern "C" lib "zstd";
+extern "C" lib "crypto";
+extern "C" lib "m";
+extern "C" lib "pthread";
+
+pub const BORG_STORE_ABI_VERSION: i32 = 1;
+pub const BORG_ID_MAX: u64 = 255;
+
+// Status codes.
+pub const BORG_OK: i32 = 0;
+pub const BORG_OK_MORE: i32 = 1;
+pub const BORG_ERR_INVALID: i32 = -1;
+pub const BORG_ERR_NOMEM: i32 = -2;
+pub const BORG_ERR_IO: i32 = -3;
+pub const BORG_ERR_SQLITE: i32 = -4;
+pub const BORG_ERR_NOT_FOUND: i32 = -5;
+pub const BORG_ERR_CONFLICT: i32 = -6;
+pub const BORG_ERR_FENCED: i32 = -7;
+pub const BORG_ERR_BUFFER_TOO_SMALL: i32 = -8;
+pub const BORG_ERR_CORRUPT: i32 = -9;
+pub const BORG_ERR_CLOSED: i32 = -10;
+pub const BORG_ERR_STATE: i32 = -11;
+pub const BORG_ERR_BUSY: i32 = -12;
+pub const BORG_ERR_CONSTRAINT: i32 = -13;
+pub const BORG_ERR_TIMEOUT: i32 = -14;
+
+// Event kinds. Kinds 1..BORG_EV_TEXT_MAX carry UTF-8 text and are indexed into search.db.
+pub const BORG_EV_USER_TEXT: u32 = 1;
+pub const BORG_EV_ASSISTANT_TEXT: u32 = 2;
+pub const BORG_EV_REASONING_TEXT: u32 = 3;
+pub const BORG_EV_TOOL_TEXT: u32 = 4;
+pub const BORG_EV_TEXT_MAX: u32 = 15;
+pub const BORG_EV_COMMAND_COMMIT: u32 = 16;
+pub const BORG_EV_EFFECT_INTENT: u32 = 17;
+pub const BORG_EV_EFFECT_EXECUTING: u32 = 18;
+pub const BORG_EV_EFFECT_OUTCOME: u32 = 19;
+pub const BORG_EV_UNDO_CHECKPOINT: u32 = 20;
+pub const BORG_EV_UNDO_APPLIED: u32 = 21;
+pub const BORG_EV_REDO_APPLIED: u32 = 22;
+
+// Blob codecs.
+pub const BORG_CODEC_RAW: i32 = 0;
+pub const BORG_CODEC_ZSTD: i32 = 1;
+
+// Lengths of the fixed C string buffers (`char out_sha256[65]`, `char out_boot_id[37]`).
+pub const SHA256_HEX_LEN: u64 = 65;
+pub const BOOT_ID_LEN: u64 = 37;
+
+pub @c struct BorgCommitResult {
+    pub seq: u64,
+    pub status: i32,
+    pub duplicate: u8,
+    pub reserved: [3]u8
+}
+
+pub @c struct BorgBlobInfo {
+    pub raw_size: u64,
+    pub stored_size: u64,
+    pub ref_count: u64,
+    pub codec: i32,
+    pub reserved: i32
+}
+
+pub @c struct BorgStoreStats {
+    pub batches: u64,
+    pub ops: u64,
+    pub barrier_batches: u64,
+    pub max_batch: u64,
+    pub busy_errors: u64,
+    pub checkpoints: u64,
+    pub fts_rows_indexed: u64,
+    pub fts_catalog_cursor: u64,
+    pub fts_errors: u64
+}
+
+// Out-parameter slots: `BorgStore **`, `uint64_t *` / `size_t *`, `uint32_t *`, `uint8_t *`.
+pub @c struct PtrOut {
+    pub val: u64
+}
+pub @c struct SizeOut {
+    pub val: u64
+}
+pub @c struct U32Out {
+    pub val: u32
+}
+pub @c struct U8Out {
+    pub val: u8
+}
+// `char out_sha256[65]`: lowercase hex SHA-256 plus NUL ("" when absent).
+pub @c struct Sha256Hex {
+    pub hex: [65]u8
+}
+// `char out_boot_id[37]`: the kernel boot id plus NUL.
+pub @c struct BootId {
+    pub id: [37]u8
+}
+
+// ---- Lifecycle
+pub extern "C" lib "borg_store" fn borg_store_open(
+    db_path: CStr,
+    search_db_path: CStr,
+    blob_dir: CStr,
+    reader_count: i32,
+    out_store: &mut PtrOut
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_close(st: u64);
+pub extern "C" lib "borg_store" fn borg_store_strerror(code: i32) -> CStr;
+pub extern "C" lib "borg_store" fn borg_store_stats(st: u64, out: &mut BorgStoreStats) -> i32;
+
+// ---- Sessions
+pub extern "C" lib "borg_store" fn borg_store_upsert_session(
+    st: u64,
+    session_id: CStr,
+    parent_session_id_or_null: CPtr,
+    team_path: CStr,
+    cwd: CStr,
+    provider: CStr,
+    model: CStr,
+    out_catalog_seq: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_set_session_phase(
+    st: u64,
+    session_id: CStr,
+    phase: CStr,
+    out_catalog_seq: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_set_session_title(
+    st: u64,
+    session_id: CStr,
+    title: CStr,
+    user_set: i32,
+    out_catalog_seq: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_set_session_model(
+    st: u64,
+    session_id: CStr,
+    provider: CStr,
+    model: CStr,
+    out_catalog_seq: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_save_snapshot(
+    st: u64,
+    session_id: CStr,
+    snapshot_seq: u64,
+    snapshot: &[u8],
+    out_catalog_seq: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_get_snapshot(
+    st: u64,
+    session_id: CStr,
+    out_snapshot_seq: &mut SizeOut,
+    out_buf: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_bump_catalog_seq(
+    st: u64,
+    session_id: CStr,
+    out_catalog_seq: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_get_session(
+    st: u64,
+    session_id: CStr,
+    out_buf: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_list_sessions(
+    st: u64,
+    after_catalog_seq: u64,
+    max_rows: u32,
+    out_buf: &mut [u8],
+    out_len: &mut SizeOut,
+    out_count: &mut U32Out
+) -> i32;
+
+// ---- Events
+pub extern "C" lib "borg_store" fn borg_store_append_event(
+    st: u64,
+    session_id: CStr,
+    kind: u32,
+    turn_id_or_null: CPtr,
+    payload: &[u8],
+    durable_barrier: i32,
+    out: &mut BorgCommitResult
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_read_events(
+    st: u64,
+    session_id: CStr,
+    after_seq: u64,
+    max_rows: u32,
+    max_bytes: u32,
+    out_buf: &mut [u8],
+    out_len: &mut SizeOut,
+    out_count: &mut U32Out
+) -> i32;
+
+// ---- Commands (atomic idempotency)
+pub extern "C" lib "borg_store" fn borg_store_commit_command(
+    st: u64,
+    idempotency_key: CStr,
+    session_id: CStr,
+    event_kind: u32,
+    turn_id_or_null: CPtr,
+    payload: &[u8],
+    status: i32,
+    reply: &[u8],
+    out: &mut BorgCommitResult,
+    out_reply: &mut [u8],
+    out_reply_len: &mut SizeOut
+) -> i32;
+
+// ---- pi-durable effect sandwich
+pub extern "C" lib "borg_store" fn borg_store_effect_intent(
+    st: u64,
+    effect_id: CStr,
+    session_id: CStr,
+    turn_id: CStr,
+    tool_name: CStr,
+    replay_class: CStr,
+    intent_payload: &[u8],
+    pre_snapshot: &[u8],
+    out: &mut BorgCommitResult
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_effect_executing(
+    st: u64,
+    effect_id: CStr,
+    child_pid: i32,
+    child_start_ticks: u64,
+    child_boot_id_or_null: CPtr,
+    out: &mut BorgCommitResult
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_effect_settle(
+    st: u64,
+    effect_id: CStr,
+    new_state: CStr,
+    post_snapshot: &[u8],
+    outcome_payload: &[u8],
+    out: &mut BorgCommitResult
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_recover_inflight(
+    st: u64,
+    session_id_or_null: CPtr,
+    out_buf: &mut [u8],
+    out_len: &mut SizeOut,
+    out_count: &mut U32Out
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_process_identity(
+    pid: i32,
+    out_start_ticks: &mut SizeOut,
+    out_boot_id: &mut BootId
+) -> i32;
+
+// ---- Filesystem + journal undo/redo
+pub extern "C" lib "borg_store" fn borg_store_save_undo_checkpoint(
+    st: u64,
+    session_id: CStr,
+    turn_id: CStr,
+    manifest: &[u8],
+    out_checkpoint_id: &mut SizeOut,
+    out: &mut BorgCommitResult
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_list_undo_checkpoints(
+    st: u64,
+    session_id: CStr,
+    out_buf: &mut [u8],
+    out_len: &mut SizeOut,
+    out_count: &mut U32Out
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_mark_undo_state(
+    st: u64,
+    session_id: CStr,
+    checkpoint_id: u64,
+    active: i32,
+    out: &mut BorgCommitResult
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_snapshot_file(
+    st: u64,
+    path: CStr,
+    out_sha256: &mut Sha256Hex,
+    out_existed: &mut U8Out,
+    out_mode: &mut U32Out
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_restore_file_checked(
+    st: u64,
+    path: CStr,
+    expected_current_sha256_or_null: CPtr,
+    restore_sha256_or_null: CPtr,
+    mode: u32,
+    force: i32,
+    out_current_sha256: &mut Sha256Hex
+) -> i32;
+
+// ---- Content-addressed blob store
+pub extern "C" lib "borg_store" fn borg_store_put_blob(
+    st: u64,
+    data: &[u8],
+    media_type: CStr,
+    out_sha256: &mut Sha256Hex
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_get_blob(
+    st: u64,
+    sha256: CStr,
+    out_buf: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_blob_info(
+    st: u64,
+    sha256: CStr,
+    out: &mut BorgBlobInfo
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_blob_unref(
+    st: u64,
+    sha256: CStr,
+    out_ref_count: &mut SizeOut
+) -> i32;
+
+// ---- Plan items
+pub extern "C" lib "borg_store" fn borg_store_upsert_plan_item(
+    st: u64,
+    session_id: CStr,
+    item_id: CStr,
+    position: i64,
+    content: CStr,
+    status: CStr
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_delete_plan_item(
+    st: u64,
+    session_id: CStr,
+    item_id: CStr
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_list_plan_items(
+    st: u64,
+    session_id: CStr,
+    out_buf: &mut [u8],
+    out_len: &mut SizeOut,
+    out_count: &mut U32Out
+) -> i32;
+
+// ---- Fenced leases
+pub extern "C" lib "borg_store" fn borg_store_acquire_lease(
+    st: u64,
+    lease_key: CStr,
+    owner_id: CStr,
+    ttl_ms: u64,
+    out_fence_token: &mut SizeOut,
+    out_expires_ms: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_renew_lease(
+    st: u64,
+    lease_key: CStr,
+    owner_id: CStr,
+    fence_token: u64,
+    ttl_ms: u64,
+    out_expires_ms: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_release_lease(
+    st: u64,
+    lease_key: CStr,
+    owner_id: CStr,
+    fence_token: u64
+) -> i32;
+
+// ---- Hybrid PQC paired devices. `root_slh_pub` may be NULL: pass an empty view.
+pub extern "C" lib "borg_store" fn borg_store_upsert_device(
+    st: u64,
+    device_id: CStr,
+    name: CStr,
+    suite_id: i32,
+    root_slh_pub: &[u8],
+    root_cert: &[u8],
+    ed25519_pub: &[u8],
+    mldsa_pub: &[u8],
+    psk_keychain_ref: CStr,
+    role: CStr,
+    last_seen_ms: i64
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_get_device(
+    st: u64,
+    device_id: CStr,
+    out_buf: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_list_devices(
+    st: u64,
+    include_revoked: i32,
+    out_buf: &mut [u8],
+    out_len: &mut SizeOut,
+    out_count: &mut U32Out
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_revoke_device(st: u64, device_id: CStr) -> i32;
+
+// ---- Asynchronous FTS5 search
+pub extern "C" lib "borg_store" fn borg_store_search(
+    st: u64,
+    query: CStr,
+    session_id_or_null: CPtr,
+    limit: u32,
+    out_buf: &mut [u8],
+    out_len: &mut SizeOut,
+    out_count: &mut U32Out
+) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_search_wait(st: u64, timeout_ms: u32) -> i32;
+
+// `text` plus the NUL terminator a `CStr` parameter needs (`cstring(x).cstr()`).
+pub fn cstring(text: &[u8]) -> u8[] {
+    mut out := u8[];
+    for b in text {
+        out.push(b);
+    }
+    out.push(0);
+    out
+}
+
+// The bytes of a fixed C char buffer up to its first NUL.
+pub fn until_nul(buf: &[u8]) -> u8[] {
+    mut out := u8[];
+    for b in buf {
+        if b == 0 {
+            return out;
+        }
+        out.push(b);
+    }
+    out
+}
+
+// The library's message for a status code.
+pub fn strerror(code: i32) -> u8[] {
+    mut text := u8[];
+    unsafe {
+        text = borg_store_strerror(code).to_bytes();
+    }
+    text
+}

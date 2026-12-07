@@ -1,0 +1,466 @@
+module ffi_client;
+
+// Raw bindings for native/dist/include/borg_client.h (libborg_client + borg_crypto, borg_proto,
+// sqlite3, zstd, crypto, m, pthread): the sans-IO Borg Protocol v2 client engine.
+//
+// A `BorgClient *` is a `u64` word (0 = null). Fixed 16-byte ids (session, command, approval,
+// relay host) and the 32-byte PSK are lone `CPtr` / `CMutPtr`; a nullable id output
+// (`cmd_id_out`) takes `CMutPtr::null()`. Optional strings ("NULL = absent") are `CPtr`
+// (`cstring(x).cptr()` or `CPtr::null()`); required ones are `CStr`. `BorgClientConfig` holds
+// borrowed pointers that must stay alive for the borg_client_new* call. Payloads of
+// BorgClientEvent / BorgCachedSession / BorgCachedBlock are client-owned: copy them with
+// `p.to_vec<u8>(len)` before the next poll/cache call. Cap'n Proto kinds and platforms are the
+// `borg_proto` module's constants.
+
+extern "C" lib "borg_client";
+extern "C" lib "borg_crypto";
+extern "C" lib "borg_proto";
+extern "C" lib "sqlite3";
+extern "C" lib "zstd";
+extern "C" lib "crypto";
+extern "C" lib "m";
+extern "C" lib "pthread";
+
+// ---- Status
+pub const BORG_CLIENT_OK: i32 = 0;
+pub const BORG_CLIENT_IDLE: i32 = 1;
+pub const BORG_CLIENT_ERR_ARG: i32 = -1;
+pub const BORG_CLIENT_ERR_STATE: i32 = -2;
+pub const BORG_CLIENT_ERR_STALE_GEN: i32 = -3;
+pub const BORG_CLIENT_ERR_BUFFER: i32 = -4;
+pub const BORG_CLIENT_ERR_NOMEM: i32 = -5;
+pub const BORG_CLIENT_ERR_BUSY: i32 = -6;
+pub const BORG_CLIENT_ERR_AUTH: i32 = -7;
+pub const BORG_CLIENT_ERR_PROTOCOL: i32 = -8;
+pub const BORG_CLIENT_ERR_CRYPTO: i32 = -9;
+pub const BORG_CLIENT_ERR_DB: i32 = -10;
+pub const BORG_CLIENT_ERR_LIMIT: i32 = -11;
+pub const BORG_CLIENT_ERR_NOT_FOUND: i32 = -12;
+
+pub const BORG_CLIENT_LANES: u64 = 4;
+pub const BORG_CLIENT_MAX_UNIT: u64 = 65567;
+pub const BORG_CLIENT_ID_LEN: u64 = 16;
+// borg_client_next_deadline_ms when no timer is armed.
+pub const BORG_CLIENT_NO_DEADLINE: u64 = 18446744073709551615;
+
+// The C API passes these as `uint32_t`: use `.u32()`.
+pub enum BorgLinkState: u32 {
+    Disconnected = 0,
+    Dialing = 1,
+    Handshaking = 2,
+    Online = 3,
+    Backoff = 4,
+    AuthBlocked = 5
+}
+
+pub enum BorgRoute: u32 {
+    LocalIpc = 0,
+    DirectLan = 1,
+    Tailscale = 2,
+    SshTunnel = 3,
+    ThinRelay = 4,
+    Count = 5,
+    None = 255
+}
+
+pub enum BorgSyncState: u32 {
+    Detached = 0,
+    SnapshotSync = 1,
+    Live = 2,
+    NeedsResync = 3
+}
+
+pub enum BorgTransportError: u32 {
+    Io = 0,
+    Timeout = 1,
+    Auth = 2
+}
+
+pub enum BorgEventType: u32 {
+    LinkState = 1,
+    Dial = 2,
+    CloseTransport = 3,
+    SyncState = 4,
+    Welcome = 5,
+    SessionSummary = 6,
+    RenderBlockDelta = 7,
+    RenderBlockCommit = 8,
+    SnapshotApplied = 9,
+    DeltaRejected = 10,
+    ResyncRequired = 11,
+    CommandAck = 12,
+    ApprovalRequested = 13,
+    TurnStateChanged = 14,
+    SubagentTreeDelta = 15,
+    BlobChunk = 16,
+    TranscriptResult = 17,
+    PushWake = 18,
+    ProtocolError = 19,
+    SearchResults = 20
+}
+
+// Zero fields select the documented defaults; every pointer is borrowed for the open call.
+pub @c struct BorgClientConfig {
+    pub db_path: CPtr,
+    pub identity_private: CPtr,
+    pub identity_private_len: u64,
+    pub server_identity_public: CPtr,
+    pub server_identity_public_len: u64,
+    pub root_public: CPtr,
+    pub root_public_len: u64,
+    pub server_cert_sig: CPtr,
+    pub server_cert_sig_len: u64,
+    pub psk: CPtr,
+    pub relay_host_id: CPtr,
+    pub client_version: CPtr,
+    pub device_name: CPtr,
+    pub jitter_seed: u64,
+    pub rekey_max_frames: u64,
+    pub rekey_max_bytes: u64,
+    pub rekey_interval_ms: u32,
+    pub backoff_base_ms: u32,
+    pub backoff_max_ms: u32,
+    pub connect_timeout_ms: u32,
+    pub dpop_ttl_ms: u32,
+    pub initial_credit: u32,
+    pub lane_queue_cap: [4]u32,
+    pub max_snapshot_bytes: u32,
+    pub render_caps: u32,
+    pub platform: u16,
+    pub suite: u16
+}
+
+pub @c struct BorgClientEvent {
+    pub link_gen: u64,
+    pub seq: u64,
+    pub block_id: u64,
+    pub turn_id: u64,
+    pub expires_at_ms: u64,
+    pub daemon_epoch: u64,
+    pub capnp: CPtr,
+    pub capnp_len: u64,
+    pub type: u32,
+    pub state: u32,
+    pub prev_state: u32,
+    pub route: u32,
+    pub status: i32,
+    pub kind: u32,
+    pub lane: u32,
+    pub risk: u32,
+    pub ack_status: u32,
+    pub has_error_code: u32,
+    pub error_code: u32,
+    pub heartbeat_ms: u32,
+    pub initial_credit: u32,
+    pub reserved: u32,
+    pub session_id: [16]u8,
+    pub cmd_id: [16]u8,
+    pub approval_id: [16]u8,
+    pub result_id: [16]u8
+}
+
+pub @c struct BorgClientStats {
+    pub frames_tx: [4]u64,
+    pub frames_rx: [4]u64,
+    pub bytes_queued: [4]u64,
+    pub rx_credit: [4]u64,
+    pub deltas_applied: u64,
+    pub deltas_stale: u64,
+    pub deltas_rejected: u64,
+    pub snapshots_applied: u64,
+    pub snapshots_rejected: u64,
+    pub resyncs: u64,
+    pub stale_callbacks: u64,
+    pub events_dropped: u64,
+    pub srtt_ms: u64
+}
+
+pub @c struct BorgCachedSession {
+    pub summary: CPtr,
+    pub summary_len: u64,
+    pub updated_at_ms: u64,
+    pub last_applied_seq: u64,
+    pub sync_state: u32,
+    pub subscribed: u32,
+    pub turn_state: u32,
+    pub unread: u32,
+    pub pending_approvals: u32,
+    pub archived: u32,
+    pub session_id: [16]u8
+}
+
+pub @c struct BorgCachedBlock {
+    pub block: CPtr,
+    pub block_len: u64,
+    pub block_id: u64,
+    pub seq: u64
+}
+
+// Out-parameter slots: `BorgClient **`, `size_t *` / `uint64_t *`, `uint32_t *`.
+pub @c struct PtrOut {
+    pub val: u64
+}
+pub @c struct SizeOut {
+    pub val: u64
+}
+pub @c struct U32Out {
+    pub val: u32
+}
+
+pub extern "C" lib "borg_client" fn borg_client_strerror(code: i32) -> CStr;
+
+// ---- FSM tables
+pub extern "C" lib "borg_client" fn borg_link_transition_allowed(from: u32, to: u32) -> i32;
+pub extern "C" lib "borg_client" fn borg_sync_transition_allowed(from: u32, to: u32) -> i32;
+
+// ---- Lifecycle and pairing (`expected_host_id` 16 B, `expected_root_pubkey_sha256` 32 B)
+pub extern "C" lib "borg_client" fn borg_client_new(cfg: BorgClientConfig, out: &mut PtrOut) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_new_pairing(
+    cfg: BorgClientConfig,
+    expected_host_id: CPtr,
+    expected_root_pubkey_sha256: CPtr,
+    out: &mut PtrOut
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_is_paired(c: u64) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_pair_relay_ticket(
+    c: u64,
+    out: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_free(c: u64);
+
+// ---- Supervisor and transport
+pub extern "C" lib "borg_client" fn borg_client_set_route(c: u64, route: u32, enabled: i32) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_start(c: u64, now_ms: u64) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_stop(c: u64, now_ms: u64) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_notify_network_change(c: u64, now_ms: u64) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_transport_connected(
+    c: u64,
+    link_gen: u64,
+    now_ms: u64
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_transport_recv(
+    c: u64,
+    link_gen: u64,
+    data: &[u8],
+    now_ms: u64
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_transport_failed(
+    c: u64,
+    link_gen: u64,
+    error: u32,
+    now_ms: u64
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_poll_transmit(
+    c: u64,
+    now_ms: u64,
+    out: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_tick(c: u64, now_ms: u64) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_next_deadline_ms(c: u64) -> u64;
+
+// ---- Events and introspection
+pub extern "C" lib "borg_client" fn borg_client_poll_event(c: u64, ev: &mut BorgClientEvent) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_link_state(c: u64) -> u32;
+pub extern "C" lib "borg_client" fn borg_client_link_gen(c: u64) -> u64;
+pub extern "C" lib "borg_client" fn borg_client_route(c: u64) -> u32;
+pub extern "C" lib "borg_client" fn borg_client_ready(c: u64) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_retry_at_ms(c: u64) -> u64;
+pub extern "C" lib "borg_client" fn borg_client_epochs(
+    c: u64,
+    tx_epoch: &mut U32Out,
+    rx_epoch: &mut U32Out
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_relay_token(
+    c: u64,
+    out: &mut [u8],
+    out_len: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_stats(c: u64, out: &mut BorgClientStats) -> i32;
+
+// ---- Durable command outbox (`out_id` 16 B; `attachment_ids` is `attachment_count` x 32 B)
+pub extern "C" lib "borg_client" fn borg_client_generate_uuidv7(
+    out_id: CMutPtr,
+    now_ms: u64
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_enqueue_command(
+    c: u64,
+    kind: u32,
+    client_cmd_id: CPtr,
+    capnp: &[u8],
+    now_ms: u64
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_outbox_count(c: u64, count: &mut U32Out) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_send_prompt(
+    c: u64,
+    session_id: CPtr,
+    text: CStr,
+    attachment_ids: CPtr,
+    attachment_count: u64,
+    now_ms: u64,
+    cmd_id_out: CMutPtr
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_steer_turn(
+    c: u64,
+    session_id: CPtr,
+    turn_id: u64,
+    text: CStr,
+    now_ms: u64,
+    cmd_id_out: CMutPtr
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_cancel_turn(
+    c: u64,
+    session_id: CPtr,
+    has_turn_id: i32,
+    turn_id: u64,
+    now_ms: u64,
+    cmd_id_out: CMutPtr
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_approve_action(
+    c: u64,
+    session_id: CPtr,
+    approval_id: CPtr,
+    decision: u32,
+    confirmation_token: &[u8],
+    note: CPtr,
+    now_ms: u64,
+    cmd_id_out: CMutPtr
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_undo_turn(
+    c: u64,
+    session_id: CPtr,
+    checkpoint_id: CPtr,
+    now_ms: u64,
+    cmd_id_out: CMutPtr
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_redo_turn(
+    c: u64,
+    session_id: CPtr,
+    checkpoint_id: CPtr,
+    now_ms: u64,
+    cmd_id_out: CMutPtr
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_create_session(
+    c: u64,
+    cwd: CPtr,
+    title: CPtr,
+    provider: CPtr,
+    model: CPtr,
+    effort: CPtr,
+    now_ms: u64,
+    cmd_id_out: CMutPtr
+) -> i32;
+// `archived`: -1 unchanged, 0 or 1.
+pub extern "C" lib "borg_client" fn borg_client_configure_session(
+    c: u64,
+    session_id: CPtr,
+    provider: CPtr,
+    model: CPtr,
+    effort: CPtr,
+    title: CPtr,
+    archived: i32,
+    now_ms: u64,
+    cmd_id_out: CMutPtr
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_register_push_token(
+    c: u64,
+    provider: u32,
+    token: &[u8],
+    app_id: CPtr,
+    sandbox: i32,
+    now_ms: u64,
+    cmd_id_out: CMutPtr
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_list_sessions(
+    c: u64,
+    limit: u32,
+    cursor: u64,
+    include_archived: i32,
+    query: CPtr,
+    now_ms: u64
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_search_sessions(
+    c: u64,
+    request_id: CPtr,
+    query: CStr,
+    limit: u32,
+    now_ms: u64
+) -> i32;
+
+// ---- Session sync
+pub extern "C" lib "borg_client" fn borg_client_subscribe(
+    c: u64,
+    session_id: CPtr,
+    want_snapshot: i32,
+    from_seq: u64,
+    now_ms: u64
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_unsubscribe(
+    c: u64,
+    session_id: CPtr,
+    now_ms: u64
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_request_snapshot(
+    c: u64,
+    session_id: CPtr,
+    from_seq: u64,
+    now_ms: u64
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_sync_state(
+    c: u64,
+    session_id: CPtr,
+    state: &mut U32Out,
+    last_applied_seq: &mut SizeOut
+) -> i32;
+
+// ---- Cold-start cache reads: `out` receives a client-owned array of `count` records
+// (`out.to_vec<BorgCachedSession>(count.val)`), valid until the next call of the same function.
+pub extern "C" lib "borg_client" fn borg_client_cached_sessions(
+    c: u64,
+    out: &mut CPtr,
+    count: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_client" fn borg_client_cached_blocks(
+    c: u64,
+    session_id: CPtr,
+    out: &mut CPtr,
+    count: &mut SizeOut,
+    last_applied_seq: &mut SizeOut
+) -> i32;
+
+// A configuration with every pointer null and every tunable at its default (zero); set
+// `db_path`, the identities and `psk` before opening.
+pub fn config() -> BorgClientConfig {
+    BorgClientConfig {
+        db_path: CPtr::null(),
+        identity_private: CPtr::null(),
+        server_identity_public: CPtr::null(),
+        root_public: CPtr::null(),
+        server_cert_sig: CPtr::null(),
+        psk: CPtr::null(),
+        relay_host_id: CPtr::null(),
+        client_version: CPtr::null(),
+        device_name: CPtr::null(),
+        ..
+    }
+}
+
+// `text` plus the NUL terminator a `CStr` / string `CPtr` parameter needs.
+pub fn cstring(text: &[u8]) -> u8[] {
+    mut out := u8[];
+    for b in text {
+        out.push(b);
+    }
+    out.push(0);
+    out
+}
+
+// The library's message for a status code.
+pub fn strerror(code: i32) -> u8[] {
+    mut text := u8[];
+    unsafe {
+        text = borg_client_strerror(code).to_bytes();
+    }
+    text
+}

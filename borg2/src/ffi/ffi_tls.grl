@@ -1,0 +1,100 @@
+module ffi_tls;
+
+// Raw bindings for native/dist/include/borg_tls.h (libborg_tls.a + ssl, crypto): non-blocking
+// TLS 1.3 over caller-owned socket descriptors.
+//
+// Context and connection pointers (`BorgTlsClientCtx *`, `BorgTlsServerCtx *`, `BorgTlsConn *`)
+// are `u64` words, 0 when a constructor failed (`borg_tls_last_error(0, ...)` says why). The
+// optional ALPN list and CA file are `CPtr` + length so they can be NULL: C rejects a non-NULL
+// pointer with a zero length. Text outputs are NUL-terminated into `&mut [u8]`.
+
+extern "C" lib "borg_tls";
+extern "C" lib "ssl";
+extern "C" lib "crypto";
+
+pub const BORG_TLS_OK: i32 = 0;
+pub const BORG_TLS_WANT_READ: i32 = 1;
+pub const BORG_TLS_WANT_WRITE: i32 = 2;
+pub const BORG_TLS_EOF: i32 = 3;
+pub const BORG_TLS_ERR: i32 = -1;
+pub const BORG_TLS_ERR_ARG: i32 = -2;
+pub const BORG_TLS_ERR_NOMEM: i32 = -3;
+pub const BORG_TLS_ERR_SYSCALL: i32 = -4;
+pub const BORG_TLS_ERR_PROTOCOL: i32 = -5;
+pub const BORG_TLS_ERR_VERIFY: i32 = -6;
+pub const BORG_TLS_ERR_TRUNCATED: i32 = -7;
+pub const BORG_TLS_ERR_CLOSED: i32 = -8;
+pub const BORG_TLS_ERR_BUFFER_TOO_SMALL: i32 = -9;
+
+// `size_t *` out-parameter slot.
+pub @c struct SizeOut {
+    pub val: u64
+}
+
+// `conn` 0 reports the calling thread's last failed constructor.
+pub extern "C" lib "borg_tls" fn borg_tls_last_error(conn: u64, buf: &mut [u8]) -> i32;
+
+// ---- Client context
+pub extern "C" lib "borg_tls" fn borg_tls_client_ctx_new(
+    ca_file_or_null: CPtr,
+    alpn_wire_or_null: CPtr,
+    alpn_len: u64,
+    min_tls13: i32
+) -> u64;
+pub extern "C" lib "borg_tls" fn borg_tls_client_ctx_free(ctx: u64);
+
+// ---- Server context
+pub extern "C" lib "borg_tls" fn borg_tls_server_ctx_new(
+    cert_pem_path: CStr,
+    key_pem_path: CStr,
+    alpn_wire_or_null: CPtr,
+    alpn_len: u64
+) -> u64;
+pub extern "C" lib "borg_tls" fn borg_tls_server_ctx_new_ephemeral_selfsigned(
+    cn: CStr,
+    out_cert_pem: &mut [u8],
+    out_len: &mut SizeOut
+) -> u64;
+pub extern "C" lib "borg_tls" fn borg_tls_server_ctx_free(ctx: u64);
+pub extern "C" lib "borg_tls" fn borg_tls_generate_selfsigned(
+    cn: CStr,
+    cert_pem: &mut [u8],
+    cert_len: &mut SizeOut,
+    key_pem: &mut [u8],
+    key_len: &mut SizeOut
+) -> i32;
+
+// ---- Connections
+pub extern "C" lib "borg_tls" fn borg_tls_connect_fd(ctx: u64, fd: i32, sni_hostname: CStr) -> u64;
+pub extern "C" lib "borg_tls" fn borg_tls_accept_fd(ctx: u64, fd: i32) -> u64;
+pub extern "C" lib "borg_tls" fn borg_tls_handshake(conn: u64) -> i32;
+pub extern "C" lib "borg_tls" fn borg_tls_read(
+    conn: u64,
+    buf: &mut [u8],
+    out_n: &mut SizeOut
+) -> i32;
+pub extern "C" lib "borg_tls" fn borg_tls_write(conn: u64, buf: &[u8], out_n: &mut SizeOut) -> i32;
+pub extern "C" lib "borg_tls" fn borg_tls_pending(conn: u64) -> u64;
+pub extern "C" lib "borg_tls" fn borg_tls_negotiated_alpn(conn: u64, out_buf: &mut [u8]) -> i32;
+pub extern "C" lib "borg_tls" fn borg_tls_cipher_info(conn: u64, out_buf: &mut [u8]) -> i32;
+pub extern "C" lib "borg_tls" fn borg_tls_shutdown(conn: u64) -> i32;
+pub extern "C" lib "borg_tls" fn borg_tls_free(conn: u64);
+
+// RFC 7301 wire form of a comma-separated protocol list: `alpn_wire(b"h2,http/1.1")` is
+// "\x02h2\x08http/1.1". Every name must be 1..255 bytes.
+pub fn alpn_wire(names: &[u8]) -> u8[] {
+    mut wire := u8[];
+    mut start: u64 = 0;
+    for i in names.len() + 1 {
+        if i == names.len() || names[i] == 44 {
+            n := i - start;
+            assert(n != 0 && n <= 255);
+            wire.push(n.u8());
+            for j in n {
+                wire.push(names[start + j]);
+            }
+            start = i + 1;
+        }
+    }
+    wire
+}

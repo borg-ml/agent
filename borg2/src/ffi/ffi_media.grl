@@ -1,0 +1,416 @@
+module ffi_media;
+
+// Raw bindings for native/dist/include/borg_media.h (libborg_media.a + png, jpeg,
+// webp, gif, m, pthread, dl): terminal
+// images, audio and parakeet.cpp dictation, and computer-use capability/confirmation primitives.
+//
+// Library-owned results (`BorgBuf`, `BorgImg`, `BorgDictResult`) are records C fills and the
+// matching *_free releases; read their bytes with `data.to_vec<u8>(len)` first. Opaque objects
+// (`borg_audio_capture *`, `borg_dict_server *`) are `u64` words. Byte `(ptr, len)` pairs are
+// `&[u8]` views; sample arrays (`int16_t *`, `float *`) are `CPtr` + count; fixed 32-byte digests
+// and 65-byte hex outputs are lone `CPtr` / `CMutPtr`. Parameters documented as nullable are
+// `CPtr` (`CPtr::null()`), with a separate length where C takes one.
+
+extern "C" lib "borg_media";
+extern "C" lib "png";
+extern "C" lib "jpeg";
+extern "C" lib "webp";
+extern "C" lib "gif";
+extern "C" lib "m";
+extern "C" lib "pthread";
+extern "C" lib "dl";
+
+pub const BORG_MEDIA_ABI_VERSION: i32 = 1;
+pub const BORG_MEDIA_PATH_MAX: u64 = 1024;
+
+pub const BORG_OK: i32 = 0;
+pub const BORG_E_INVAL: i32 = -1;
+pub const BORG_E_NOMEM: i32 = -2;
+pub const BORG_E_FORMAT: i32 = -3;
+pub const BORG_E_IO: i32 = -4;
+pub const BORG_E_UNSUPPORTED: i32 = -5;
+pub const BORG_E_UNAVAILABLE: i32 = -6;
+pub const BORG_E_TIMEOUT: i32 = -7;
+pub const BORG_E_PROTOCOL: i32 = -8;
+pub const BORG_E_TOOLARGE: i32 = -9;
+pub const BORG_E_MISMATCH: i32 = -10;
+
+pub const BORG_AUDIO_SAMPLE_RATE: u32 = 16000;
+
+pub const BORG_CUA_PLATFORM_LINUX: i32 = 1;
+pub const BORG_CUA_PLATFORM_MACOS: i32 = 2;
+pub const BORG_CUA_PLATFORM_WINDOWS: i32 = 3;
+
+pub enum BorgImgProtocol: i32 {
+    Halfblock = 0,
+    Kitty = 1,
+    Iterm2 = 2,
+    Sixel = 3
+}
+
+pub enum BorgImgFilter: i32 {
+    Box = 0,
+    Lanczos3 = 1
+}
+
+pub enum BorgAudioBackend: i32 {
+    Auto = 0,
+    PwRecord = 1,
+    Parec = 2,
+    Arecord = 3,
+    Ffmpeg = 4
+}
+
+pub enum BorgDictModel: i32 {
+    ParakeetV2 = 0,
+    ParakeetV3 = 1,
+    Lightweight = 2
+}
+
+pub enum BorgDictAccel: i32 {
+    Auto = 0,
+    Nvidia = 1,
+    Vulkan = 2
+}
+
+// Library-owned byte buffer (`borg_buf`); release with borg_buf_free.
+pub @c struct BorgBuf {
+    pub data: CMutPtr,
+    pub len: u64
+}
+
+// Decoded straight-alpha RGBA8 image (`borg_img`, stride = width * 4); release with borg_img_free.
+pub @c struct BorgImg {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: CMutPtr
+}
+
+pub @c struct BorgWavInfo {
+    pub format: u16,
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub bits_per_sample: u16,
+    pub data_offset: u64,
+    pub data_len: u64
+}
+
+pub @c struct BorgAudioLevel {
+    pub rms: f32,
+    pub peak: f32,
+    pub rms_dbfs: f32,
+    pub peak_dbfs: f32
+}
+
+// Energy VAD: the first four fields are configuration, the rest is state (borg_vad_init).
+pub @c struct BorgVad {
+    pub margin_db: f32,
+    pub min_speech_dbfs: f32,
+    pub attack_frames: u32,
+    pub hangover_frames: u32,
+    pub noise_floor_dbfs: f32,
+    pub above: u32,
+    pub hang: u32,
+    pub speaking: i32
+}
+
+// Located dictation model and runtime; the path fields are NUL-terminated.
+pub @c struct BorgDictRuntime {
+    pub model: BorgDictModel,
+    pub accel: BorgDictAccel,
+    pub model_installed: i32,
+    pub runtime_installed: i32,
+    pub gpu_nvidia: i32,
+    pub gpu_vulkan: i32,
+    pub gpu_metal: i32,
+    pub install_dir: [1024]u8,
+    pub runtime_dir: [1024]u8,
+    pub server_bin: [1024]u8,
+    pub cli_bin: [1024]u8,
+    pub model_path: [1024]u8
+}
+
+// A transcription; `text` is library-owned UTF-8 released by borg_dict_result_free.
+pub @c struct BorgDictResult {
+    pub text: CMutPtr,
+    pub http_status: i32,
+    pub audio_ms: f64,
+    pub request_ms: f64,
+    pub total_ms: f64,
+    pub rtfx: f64
+}
+
+pub @c struct BorgCuaCaps {
+    pub platform: i32,
+    pub wayland: i32,
+    pub x11: i32,
+    pub session_bus: i32,
+    pub atspi: i32,
+    pub uinput_writable: i32,
+    pub wtype: i32,
+    pub xdotool: i32,
+    pub borg_display: i32,
+    pub grim: i32,
+    pub slurp: i32,
+    pub dms: i32,
+    pub swiftc: i32,
+    pub screencapture: i32,
+    pub powershell: i32,
+    pub desktop_input: i32,
+    pub private_display: i32,
+    pub borg_display_path: [1024]u8,
+    pub screenshot_backend: [16]u8
+}
+
+// Out-parameter slots: an object (`T **`), `uint32_t *`, an enum (`borg_dict_model *`, ...).
+pub @c struct PtrOut {
+    pub val: u64
+}
+pub @c struct U32Out {
+    pub val: u32
+}
+pub @c struct I32Out {
+    pub val: i32
+}
+
+pub extern "C" lib "borg_media" fn borg_media_abi_version() -> i32;
+pub extern "C" lib "borg_media" fn borg_media_strerror(status: i32) -> CStr;
+pub extern "C" lib "borg_media" fn borg_buf_free(buf: &mut BorgBuf);
+
+// ---- Terminal images
+pub extern "C" lib "borg_media" fn borg_img_detect(
+    requested: CPtr,
+    term: CPtr,
+    term_program: CPtr,
+    da1_reply: CPtr,
+    da1_len: u64
+) -> BorgImgProtocol;
+pub extern "C" lib "borg_media" fn borg_img_detect_env(
+    da1_reply: CPtr,
+    da1_len: u64
+) -> BorgImgProtocol;
+pub extern "C" lib "borg_media" fn borg_img_protocol_name(protocol: BorgImgProtocol) -> CStr;
+pub extern "C" lib "borg_media" fn borg_img_fit_cells(
+    img_w: u32,
+    img_h: u32,
+    max_cols: u32,
+    max_rows: u32,
+    cell_px_w: u32,
+    cell_px_h: u32,
+    out_cols: &mut U32Out,
+    out_rows: &mut U32Out
+) -> i32;
+pub extern "C" lib "borg_media" fn borg_img_decode(data: &[u8], out: &mut BorgImg) -> i32;
+pub extern "C" lib "borg_media" fn borg_img_decode_file(path: CStr, out: &mut BorgImg) -> i32;
+pub extern "C" lib "borg_media" fn borg_img_free(img: &mut BorgImg);
+pub extern "C" lib "borg_media" fn borg_img_resize(
+    src: BorgImg,
+    width: u32,
+    height: u32,
+    filter: BorgImgFilter,
+    out: &mut BorgImg
+) -> i32;
+pub extern "C" lib "borg_media" fn borg_img_fit(
+    src: BorgImg,
+    max_cols: u32,
+    max_rows: u32,
+    cell_px_w: u32,
+    cell_px_h: u32,
+    filter: BorgImgFilter,
+    out: &mut BorgImg,
+    out_cols: &mut U32Out,
+    out_rows: &mut U32Out
+) -> i32;
+pub extern "C" lib "borg_media" fn borg_img_encode_png(img: BorgImg, out: &mut BorgBuf) -> i32;
+pub extern "C" lib "borg_media" fn borg_img_encode_kitty(
+    img: BorgImg,
+    cols: u32,
+    rows: u32,
+    image_id: u32,
+    png: i32,
+    out: &mut BorgBuf
+) -> i32;
+pub extern "C" lib "borg_media" fn borg_img_encode_iterm2(
+    img: BorgImg,
+    cols: u32,
+    rows: u32,
+    out: &mut BorgBuf
+) -> i32;
+pub extern "C" lib "borg_media" fn borg_img_encode_sixel(
+    img: BorgImg,
+    max_colors: u32,
+    bg_rgb: u32,
+    out: &mut BorgBuf
+) -> i32;
+pub extern "C" lib "borg_media" fn borg_img_encode_halfblock(
+    img: BorgImg,
+    bg_rgb: u32,
+    out: &mut BorgBuf
+) -> i32;
+pub extern "C" lib "borg_media" fn borg_img_render(
+    data: &[u8],
+    protocol: BorgImgProtocol,
+    max_cols: u32,
+    max_rows: u32,
+    cell_px_w: u32,
+    cell_px_h: u32,
+    bg_rgb: u32,
+    out: &mut BorgBuf,
+    out_cols: &mut U32Out,
+    out_rows: &mut U32Out
+) -> i32;
+
+// ---- Audio: `samples` points at `count` int16_t (or float) samples.
+pub extern "C" lib "borg_media" fn borg_audio_wav_encode_i16(
+    samples: CPtr,
+    count: u64,
+    sample_rate: u32,
+    out: &mut BorgBuf
+) -> i32;
+pub extern "C" lib "borg_media" fn borg_audio_wav_encode_f32(
+    samples: CPtr,
+    count: u64,
+    sample_rate: u32,
+    float_format: i32,
+    out: &mut BorgBuf
+) -> i32;
+pub extern "C" lib "borg_media" fn borg_audio_wav_write_file(
+    path: CStr,
+    samples: CPtr,
+    count: u64,
+    sample_rate: u32
+) -> i32;
+pub extern "C" lib "borg_media" fn borg_audio_wav_parse(data: &[u8], out: &mut BorgWavInfo) -> i32;
+pub extern "C" lib "borg_media" fn borg_audio_level_i16(
+    samples: CPtr,
+    count: u64,
+    out: &mut BorgAudioLevel
+);
+pub extern "C" lib "borg_media" fn borg_audio_level_f32(
+    samples: CPtr,
+    count: u64,
+    out: &mut BorgAudioLevel
+);
+pub extern "C" lib "borg_media" fn borg_vad_init(vad: &mut BorgVad);
+pub extern "C" lib "borg_media" fn borg_vad_process_i16(
+    vad: &mut BorgVad,
+    frame: CPtr,
+    count: u64
+) -> i32;
+pub extern "C" lib "borg_media" fn borg_audio_backend_name(backend: BorgAudioBackend) -> CStr;
+pub extern "C" lib "borg_media" fn borg_audio_backend_detect(
+    wanted: BorgAudioBackend
+) -> BorgAudioBackend;
+pub extern "C" lib "borg_media" fn borg_audio_capture_start(
+    backend: BorgAudioBackend,
+    out: &mut PtrOut
+) -> i32;
+pub extern "C" lib "borg_media" fn borg_audio_capture_read(
+    cap: u64,
+    samples: CMutPtr,
+    max: u64,
+    timeout_ms: i32
+) -> i32;
+pub extern "C" lib "borg_media" fn borg_audio_capture_fd(cap: u64) -> i32;
+pub extern "C" lib "borg_media" fn borg_audio_capture_backend(cap: u64) -> BorgAudioBackend;
+pub extern "C" lib "borg_media" fn borg_audio_capture_stop(cap: u64);
+
+// ---- parakeet.cpp dictation. The *_from_id outputs are the enum's i32 value.
+pub extern "C" lib "borg_media" fn borg_dict_model_id(model: BorgDictModel) -> CStr;
+pub extern "C" lib "borg_media" fn borg_dict_model_name(model: BorgDictModel) -> CStr;
+pub extern "C" lib "borg_media" fn borg_dict_model_file(model: BorgDictModel) -> CStr;
+pub extern "C" lib "borg_media" fn borg_dict_accel_id(accel: BorgDictAccel) -> CStr;
+pub extern "C" lib "borg_media" fn borg_dict_model_from_id(id: CStr, out: &mut I32Out) -> i32;
+pub extern "C" lib "borg_media" fn borg_dict_accel_from_id(id: CStr, out: &mut I32Out) -> i32;
+pub extern "C" lib "borg_media" fn borg_dict_discover(
+    model: BorgDictModel,
+    accel: BorgDictAccel,
+    model_path_override: CPtr,
+    out: &mut BorgDictRuntime
+) -> i32;
+pub extern "C" lib "borg_media" fn borg_dict_discover_env(out: &mut BorgDictRuntime) -> i32;
+pub extern "C" lib "borg_media" fn borg_dict_pick_accel(model: BorgDictModel) -> BorgDictAccel;
+pub extern "C" lib "borg_media" fn borg_dict_server_open(
+    rt: BorgDictRuntime,
+    shared: i32,
+    startup_timeout_ms: i32,
+    out: &mut PtrOut
+) -> i32;
+pub extern "C" lib "borg_media" fn borg_dict_server_base_url(server: u64) -> CStr;
+pub extern "C" lib "borg_media" fn borg_dict_server_reused(server: u64) -> i32;
+pub extern "C" lib "borg_media" fn borg_dict_server_close(server: u64);
+pub extern "C" lib "borg_media" fn borg_dict_health(base_url: CStr, timeout_ms: i32) -> i32;
+pub extern "C" lib "borg_media" fn borg_dict_result_free(result: &mut BorgDictResult);
+pub extern "C" lib "borg_media" fn borg_dict_transcribe_wav(
+    base_url: CStr,
+    model_name: CStr,
+    api_key: CPtr,
+    wav: &[u8],
+    timeout_ms: i32,
+    out: &mut BorgDictResult
+) -> i32;
+pub extern "C" lib "borg_media" fn borg_dict_transcribe_cli(
+    rt: BorgDictRuntime,
+    wav_path: CStr,
+    timeout_ms: i32,
+    out: &mut BorgDictResult
+) -> i32;
+
+// ---- Computer use: capabilities and human-confirmation binding
+pub extern "C" lib "borg_media" fn borg_cua_probe(exe_dir: CPtr, out: &mut BorgCuaCaps) -> i32;
+pub extern "C" lib "borg_media" fn borg_cua_action_is_consequential(
+    op: CStr,
+    element_name: CStr
+) -> i32;
+pub extern "C" lib "borg_media" fn borg_cua_canonical_args(
+    args_json: &[u8],
+    out: &mut BorgBuf
+) -> i32;
+// `args_json` may be null (no arguments) with `args_len` 0; `out` receives 32 bytes.
+pub extern "C" lib "borg_media" fn borg_cua_action_hash(
+    session_id: CStr,
+    call_id: CStr,
+    op: CStr,
+    args_json: CPtr,
+    args_len: u64,
+    out: CMutPtr
+) -> i32;
+// `out` receives 64 hex digits and a NUL.
+pub extern "C" lib "borg_media" fn borg_cua_hex(digest: CPtr, out: CMutPtr);
+pub extern "C" lib "borg_media" fn borg_cua_confirm_token(
+    secret: &[u8],
+    action_hash: CPtr,
+    out: CMutPtr
+) -> i32;
+pub extern "C" lib "borg_media" fn borg_cua_confirm_verify(
+    secret: &[u8],
+    session_id: CStr,
+    call_id: CStr,
+    op: CStr,
+    args_json: CPtr,
+    args_len: u64,
+    token: CPtr
+) -> i32;
+pub extern "C" lib "borg_media" fn borg_sha256(data: &[u8], out: CMutPtr);
+pub extern "C" lib "borg_media" fn borg_hmac_sha256(key: &[u8], data: &[u8], out: CMutPtr);
+
+// The library's message for a status code.
+pub fn strerror(status: i32) -> u8[] {
+    mut text := u8[];
+    unsafe {
+        text = borg_media_strerror(status).to_bytes();
+    }
+    text
+}
+
+// Copies a library-owned buffer into Grail bytes and releases it.
+pub fn take_buf(buf: &mut BorgBuf) -> u8[] {
+    mut out := u8[];
+    unsafe {
+        if buf.len != 0 {
+            out = buf.data.to_vec<u8>(buf.len);
+        }
+        borg_buf_free(buf);
+    }
+    out
+}
