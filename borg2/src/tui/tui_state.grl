@@ -1,5 +1,6 @@
 module tui_state;
 use tui_term;
+use tui_select;
 
 // TUI state as disjoint values (tui_capture_contract.md §0.1, §0.2): the composer, the viewport
 // with its per-frame hit map, the overlay stack, the hover target, the stream pulse and the dirty
@@ -269,22 +270,29 @@ impl ComposerState {
         return true;
     }
 
-    fn insert_token(&mut self, kind: AttachmentKind, data: u8[]) {
-        mut label := u8[];
-        mut number: u32 = 0;
+    fn next_number(&mut self, kind: AttachmentKind) -> u32 {
         if kind == .Image {
-            label.append("[Image ");
-            number = self.next_image;
+            n := self.next_image;
             self.next_image += 1;
-        } else {
-            label.append("[Pasted Text ");
-            number = self.next_paste;
-            self.next_paste += 1;
+            return n;
         }
+        n := self.next_paste;
+        self.next_paste += 1;
+        return n;
+    }
+
+    fn insert_token(&mut self, kind: AttachmentKind, data: u8[]) {
+        number := self.next_number(kind);
+        mut label := (if kind == .Image { "[Image " } else { "[Pasted Text " }).bytes().copy();
         tui_term::push_dec(&mut label, number.u64());
         label.push(93);
+        self.push_token(kind, number, &label, data);
+    }
+
+    // Inserts `label` at the cursor as one atomic token standing for `data`.
+    fn push_token(&mut self, kind: AttachmentKind, number: u32, label: &[u8], data: u8[]) {
         at := self.cursor;
-        self.insert(&label);
+        self.insert(label);
         self.attachments.push(Attachment { kind: kind, number: number, data: data });
         mut k: u64 = 0;
         while (k < self.markers.len()) && (self.markers[k].start < at) {
@@ -304,6 +312,30 @@ impl ComposerState {
 
     pub fn attach_image(&mut self, data: u8[]) {
         self.insert_token(.Image, data);
+    }
+
+    // OG chips: a collapsed paste as `[Pasted text #N · M lines]`, an image as `[Image #N]`.
+    pub fn paste_chip(&mut self, data: u8[], lines: u64) {
+        number := self.next_number(.PastedText);
+        label := tui_select::paste_chip_label(number.u64(), lines);
+        self.push_token(.PastedText, number, &label, data);
+    }
+
+    pub fn image_chip(&mut self, data: u8[]) {
+        number := self.next_number(.Image);
+        label := tui_select::image_chip_label(number.u64());
+        self.push_token(.Image, number, &label, data);
+    }
+
+    // Removes `[lo, hi)` (widened to any token it touches); false when the range is empty.
+    pub fn delete_range(&mut self, lo: u64, hi: u64) -> bool {
+        a := lo.min(self.text.len());
+        b := hi.min(self.text.len());
+        if a >= b {
+            return false;
+        }
+        self.remove_range(a, b);
+        return true;
     }
 
     // The text to send: `[Pasted Text N]` tokens expanded to what was pasted, `[Image N]` tokens
@@ -628,19 +660,20 @@ pub enum OverlayModal {
     None,
     // Pending approval request id.
     ApprovalModal(u64),
-    UndoModal(Picker),
-    SessionPicker(Picker),
-    ModelPicker(Picker),
     CommandPalette(Picker),
+    // A `tui_chrome` picker (palette, resume, model, effort, ...); its state is
+    // `tui_widgets::Model.picker`.
+    Chooser,
     PairingQrModal,
     TeamDrawer,
-    HelpModal,
     // Full-screen settings; its state is `tui_widgets::Model.settings`.
     Settings,
     // The running sign-in's QR code, link and pasted-code field (`Model.settings.values.sign_in`).
     SignIn,
     // Enabling dictation: model, accelerator, icons (`Model.dictation_setup`).
-    DictationSetup
+    DictationSetup,
+    // Session transcript export modal (`Model.export_modal`).
+    Export
 }
 
 // The overlay stack: the top owns the keyboard and Esc pops it.
@@ -665,13 +698,20 @@ impl OverlayStack {
 
 pub enum HoverTarget {
     None,
+    // A status/footer pill or chrome button: the `tui_chrome::PillKind` code.
     StatusItem(u8),
-    ToolCard(u64),
+    // A transcript link (`tui_render::LinkSpan.id`).
     Link(u32),
+    // The transcript entry under the pointer (index into the rendered entries).
+    Entry(u64),
+    // A tool-run accordion header (the run's first entry).
+    RunHeader(u64),
     Scrollbar,
-    CopyButton(u64),
-    // The composer's microphone button.
+    // The composer's text area and its microphone button.
+    Composer,
     Dictation,
+    // A launch-screen hint: 0 commands (`/`), 1 the palette.
+    Hint(u8),
     // An index into the settings screen's hit list as last drawn.
     Settings(u32)
 }
@@ -685,26 +725,28 @@ pub enum DictState: u8 {
     Installing = 4
 }
 
-// Icon glyphs: Nerd Font when the terminal font has them, plain Unicode otherwise.
+// Icon glyphs: Nerd Font when the terminal font has them, plain Unicode otherwise, ASCII for
+// terminals without either.
 pub enum IconStyle: u8 {
     Unicode = 0,
-    NerdFont = 1
+    NerdFont = 1,
+    Ascii = 2
 }
 
 impl IconStyle {
     pub fn dictation(self) -> &'static str {
-        return if self == .NerdFont { "\u{f036c}" } else { "🎤" };
+        return if self == .NerdFont { "\u{f036c}" } else if self == .Ascii { "mic" } else { "🎤" };
     }
     pub fn settings(self) -> &'static str {
-        return if self == .NerdFont { "\u{f013}" } else { "⚙" };
+        return if self == .NerdFont { "\u{f013}" } else if self == .Ascii { "*" } else { "⚙" };
     }
     pub fn search(self) -> &'static str {
-        return if self == .NerdFont { "\u{f002}" } else { "⌕" };
+        return if self == .NerdFont { "\u{f002}" } else if self == .Ascii { "/" } else { "⌕" };
     }
     // The set's name followed by its microphone, settings and search glyphs, as the icon
     // choices show it.
     pub fn preview(self) -> u8[] {
-        mut out := (if self == .NerdFont { "Nerd Font " } else { "Unicode " }).bytes().copy();
+        mut out := (if self == .NerdFont { "Nerd Font " } else if self == .Ascii { "ASCII " } else { "Unicode " }).bytes().copy();
         out.append(self.dictation());
         out.push(32);
         out.append(self.settings());
@@ -883,17 +925,6 @@ pub struct HitRegion {
     pub target: HoverTarget
 }
 
-// A point in transcript content: absolute line and display column.
-pub struct TextPos {
-    pub line: u64,
-    pub col: u16
-}
-
-pub struct Selection {
-    pub anchor: TextPos,
-    pub extent: TextPos
-}
-
 pub struct ViewportState {
     pub cols: u16,
     pub rows: u16,
@@ -901,7 +932,8 @@ pub struct ViewportState {
     pub scroll: u64,
     pub follow_tail: bool,
     pub content_lines: u64,
-    pub selection: Selection?,
+    // Drag-to-copy selection, anchored to transcript entries so it survives rewrap.
+    pub selection: tui_select::TextSelection?,
     // Rebuilt by the renderer each frame; the last region pushed wins on overlap.
     pub hit_map: HitRegion[]
 }
@@ -1034,11 +1066,24 @@ impl StreamPulse {
     }
 }
 
+// What a hover target repaints: pills, hints and links show a tooltip over any region; entries,
+// run headers and the scrollbar live in the transcript, the microphone in the composer.
+fn hover_regions(t: HoverTarget) -> u8 {
+    match t {
+        .None | .Composer => { return 0; },
+        .StatusItem(_) | .Hint(_) | .Link(_) | .Settings(_) => { return DIRTY_FULL_REDRAW; },
+        .Dictation => { return DIRTY_COMPOSER; },
+        _ => { return DIRTY_TRANSCRIPT; }
+    }
+}
+
 // ---- the state, composed ----
 
 // The disjoint sub-states side by side, with mutations that mark exactly the region they touch.
 pub struct TuiState {
     pub composer: ComposerState,
+    // Selected composer text (byte offsets), empty when anchor == focus.
+    pub composer_sel: tui_select::ComposerSelection,
     pub viewport: ViewportState,
     pub overlays: OverlayStack,
     pub hover: HoverTarget,
@@ -1050,6 +1095,7 @@ impl TuiState {
     pub fn new(cols: u16, rows: u16) -> TuiState {
         return TuiState {
             composer: ComposerState::new(),
+            composer_sel: tui_select::ComposerSelection::new(),
             viewport: ViewportState::new(cols, rows),
             overlays: OverlayStack::new(),
             hover: .None,
@@ -1070,6 +1116,7 @@ impl TuiState {
             self.viewport.selection = None;
             self.dirty.mark(DIRTY_TRANSCRIPT);
         }
+        self.composer_sel.clear();
         self.composer.insert_dictation(text, now_ms);
         self.dirty.mark(DIRTY_COMPOSER | DIRTY_CURSOR);
         return "Dictation added to composer";
@@ -1100,10 +1147,7 @@ impl TuiState {
         if target == self.hover {
             return;
         }
-        mut regions := if self.overlays.is_open() { DIRTY_OVERLAY } else { DIRTY_STATUS | DIRTY_TRANSCRIPT };
-        if (target == .Dictation) || (self.hover == .Dictation) {
-            regions = regions | DIRTY_COMPOSER;
-        }
+        regions := if self.overlays.is_open() { DIRTY_OVERLAY } else { hover_regions(self.hover) | hover_regions(target) };
         self.hover = target;
         self.dirty.mark(regions);
     }

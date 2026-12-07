@@ -5,6 +5,10 @@ use json;
 use tui_term;
 use tui_state;
 use tui_widgets;
+use tui_render;
+use tui_select;
+use tui_chrome;
+use tui_export;
 use tui_settings;
 use tui_app;
 use borg_proto;
@@ -13,9 +17,11 @@ use ffi_crypto;
 use ffi_sys;
 use ffi_push;
 
-// Contracts of the TUI app layer: golden frames at 80x24 and 160x48, zero bytes while idle,
-// mouse gestures and OSC 52, Kitty newline keys and slash commands, Cap'n Proto v2 commands
-// (the approval token echoed byte for byte), a real borg_client cache, and `borg` CLI parsing.
+// Contracts of the TUI app layer: the OG launch screen and chat layout at vertical half-screen
+// and wide sizes, zero bytes while idle, drag-to-copy that skips chrome, composer selection,
+// paste chips and drafts, pickers, thread find, hover and pill clicks, run accordions, Cap'n
+// Proto v2 commands (the approval token echoed byte for byte), a real borg_client cache, and
+// `borg` CLI parsing.
 
 struct Stats {
     passed: u64,
@@ -64,6 +70,10 @@ fn cell_at(app: &tui_app::AppController, x: u16, y: u64) -> tui_term::Cell {
     return app.grid.get(x, y.u16());
 }
 
+fn bold(c: tui_term::Cell) -> bool {
+    return (c.attrs & tui_term::ATTR_BOLD) != 0;
+}
+
 fn frame(app: &mut tui_app::AppController, now: u64) -> u8[] {
     mut out := u8[];
     app.frame(now, &mut out);
@@ -78,6 +88,15 @@ fn mouse(kind: tui_term::MouseKind, button: tui_term::MouseButton, x: u16, y: u1
     return tui_term::TermEvent::Mouse(tui_term::MouseEvent { kind: kind, button: button, x: x, y: y, mods: 0 });
 }
 
+fn click(app: &mut tui_app::AppController, x: u16, y: u64) {
+    app.handle_event(mouse(.Down, .Left, x, y.u16()));
+    app.handle_event(mouse(.Up, .Left, x, y.u16()));
+}
+
+fn hover(app: &mut tui_app::AppController, x: u16, y: u64) {
+    app.handle_event(mouse(.Moved, .None, x, y.u16()));
+}
+
 fn type_str(app: &mut tui_app::AppController, s: &[u8]) {
     app.feed_input(s);
 }
@@ -86,7 +105,45 @@ fn sid() -> u8[] {
     return tui_app::parse_uuid("0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b") ?? u8[];
 }
 
+fn tag(app: &tui_app::AppController) -> u8 {
+    return tui_widgets::top_overlay(&app.state).0;
+}
+
+fn picker_is(app: &tui_app::AppController, kind: tui_chrome::PickerKind) -> bool {
+    match app.model.picker_kind() {
+        Some(k) => { return k == kind; },
+        None => { return false; }
+    }
+}
+
+fn pill(app: &tui_app::AppController, kind: tui_chrome::PillKind) -> tui_chrome::PillHit? {
+    for p in &app.model.pills {
+        if p.kind == kind {
+            return Some(tui_chrome::PillHit { x: p.x, y: p.y, w: p.w, h: p.h, kind: p.kind, tooltip: p.tooltip.copy() });
+        }
+    }
+    return None;
+}
+
+fn ends_with_bytes(a: &[u8], b: &[u8]) -> bool {
+    return (a.len() >= b.len()) && (a[a.len() - b.len()..a.len()] == b);
+}
+
+fn osc(text: &[u8]) -> u8[] {
+    return tui_select::osc52_sequence(text, false) ?? u8[];
+}
+
 // ---- scenarios ----
+
+fn prefs(app: &mut tui_app::AppController) {
+    v := &mut app.model.settings.values;
+    v.animations = false;
+    v.model = "claude-opus-5-5".bytes().copy();
+    v.effort = "high".bytes().copy();
+    v.access = 1;
+    app.model.cwd = "/home/u/agent".bytes().copy();
+    app.model.home = "/home/u".bytes().copy();
+}
 
 fn header(app: &mut tui_app::AppController) {
     h := &mut app.model.header;
@@ -99,6 +156,7 @@ fn header(app: &mut tui_app::AppController) {
     h.sync = .Live;
     h.rtt_ms = 12;
     h.outbox = 2;
+    app.model.settings.values.animations = false;
 }
 
 fn transcript(app: &mut tui_app::AppController) {
@@ -133,153 +191,238 @@ fn scenario(cols: u16, rows: u16) -> tui_app::AppController {
     return app;
 }
 
-fn golden_80x24(st: &mut Stats) {
-    mut app := scenario(80, 24);
+// The OG launch screen on a vertical half-screen: no header bar, Resume and Settings on row 1,
+// the 60-column column centered (hero, composer, hints), the status line at the bottom.
+fn launch_88x56(st: &mut Stats) {
+    mut app := tui_app::AppController::new(88, 56);
+    prefs(&mut app);
+    frame(&mut app, 5000);
+    lay := app.model.layout;
+    check(st, "empty transcript is the launch screen", lay.launch && (lay.composer_w == 60) && (lay.composer_x == 14) && (lay.composer_h == 2) && (lay.hero_y == 21) && (lay.composer_y == 28) && (lay.controls_y == 31) && (lay.footer_y == 55));
+    check(st, "no header bar", (row(&app, 0).len() == 0) && find_row(&app, "OFFLINE").is_none() && find_row(&app, "borg agent").is_none());
+    check(st, "Resume and Settings buttons on row 1", row(&app, 1).starts_with("  Resume ") && row(&app, 1).ends_with("⚙ Settings") && (col_of(&app, 1, "⚙") == 76));
+    check(st, "buttons rest gray", (cell_at(&app, 2, 1).fg == tui_term::GRAY) && (cell_at(&app, 78, 1).fg == tui_term::GRAY) && (cell_at(&app, 78, 1).bg == tui_term::RESET));
+    row_is(st, &app, 21, "                                        B O R G");
+    row_is(st, &app, 22, "                                         agent");
+    row_is(st, &app, 23, "                                        β 2.0.0");
+    row_is(st, &app, 26, "                                What are we working on?");
+    check(st, "logo bold orange, agent white, channel white, version gray", (cell_at(&app, 40, 21).fg == tui_term::BORG_ORANGE) && bold(cell_at(&app, 46, 21)) && (cell_at(&app, 41, 22).fg == tui_term::WHITE) && (cell_at(&app, 40, 23).fg == tui_term::WHITE) && (cell_at(&app, 42, 23).fg == tui_term::DARK_GRAY) && (cell_at(&app, 32, 26).fg == tui_term::GRAY));
+    check(st, "launch composer: orange rail, muted marker, transparent", (row(&app, 28).starts_with("              │ ›")) && (cell_at(&app, 14, 28).fg == tui_term::BORG_ORANGE) && (cell_at(&app, 14, 29).fg == tui_term::BORG_ORANGE) && (cell_at(&app, 16, 28).fg == tui_term::DARK_GRAY) && (cell_at(&app, 30, 28).bg == tui_term::RESET));
+    check(st, "launch mic at the composer's right end", (cell_at(&app, 70, 28).codepoint == 127908) && (cell_at(&app, 70, 28).fg == tui_term::BORG_ORANGE) && bold(cell_at(&app, 70, 28)));
+    check(st, "cursor after the marker", app.grid.next.cursor.visible && (app.grid.next.cursor.x == 18) && (app.grid.next.cursor.y == 28));
+    row_is(st, &app, 31, "                           commands / · palette menu tab or ?");
+    check(st, "hint keys gray, words dark gray", (cell_at(&app, 36, 31).fg == tui_term::GRAY) && (cell_at(&app, 27, 31).fg == tui_term::DARK_GRAY));
+    status := "● offline · claude-opus-5-5 · high · auto approvals · ~/agent";
+    check(st, "centered launch status line", (row(&app, 55).trim() == status) && (col_of(&app, 55, "●") == ((88 - tui_term::text_width(status)) / 2 + 1).u16()) && (cell_at(&app, col_of(&app, 55, "auto"), 55).fg == tui_term::YELLOW));
+    // Hover lifts a button to black on orange; clicks open what they name.
+    hover(&mut app, 3, 1);
+    frame(&mut app, 5001);
+    check(st, "hovered Resume: black on orange, bold", (cell_at(&app, 3, 1).fg == tui_term::BLACK) && (cell_at(&app, 3, 1).bg == tui_term::BORG_ORANGE) && bold(cell_at(&app, 3, 1)));
+    click(&mut app, 3, 1);
+    check(st, "clicking Resume opens the resume picker", (tag(&app) == 4) && picker_is(&app, .Resume));
+    type_str(&mut app, "\x1b[27u");
+    check(st, "Esc closes it", (tag(&app) == 0) && app.model.picker.is_none());
+    frame(&mut app, 5002);
+    hover(&mut app, 80, 1);
+    frame(&mut app, 5003);
+    check(st, "hovered Settings: black on orange", (cell_at(&app, 80, 1).bg == tui_term::BORG_ORANGE) && (cell_at(&app, 80, 1).fg == tui_term::BLACK));
+    click(&mut app, 80, 1);
+    check(st, "clicking Settings opens Settings", tag(&app) == 9);
+    type_str(&mut app, "\x1b[27u");
+    frame(&mut app, 5004);
+    click(&mut app, col_of(&app, 31, "tab"), 31);
+    check(st, "clicking the palette hint opens the command palette", (tag(&app) == 4) && picker_is(&app, .CommandPalette));
+    type_str(&mut app, "\x1b[27u");
+    frame(&mut app, 5005);
+    click(&mut app, col_of(&app, 31, "commands"), 31);
+    check(st, "clicking the commands hint starts a slash command", (app.state.composer.text == "/") && picker_is(&app, .SlashComplete) && (tag(&app) == 0));
+    type_str(&mut app, "\x1b[27u");
+    check(st, "Esc dismisses the slash popup", app.model.picker.is_none() && (app.state.composer.text == "/"));
+    app.handle_event(key(.Backspace, 0));
+    type_str(&mut app, "hi");
+    frame(&mut app, 5006);
+    check(st, "typing stays on the launch screen", app.model.layout.launch && (cell_at(&app, 18, 28).codepoint == 104) && (cell_at(&app, 18, 28).fg == tui_term::WHITE) && (cell_at(&app, 16, 28).fg == tui_term::WHITE));
+
+    // The logo glitches for 12 frames of 110 ms, then rests 5..20 s with no wakes in between.
+    mut g := tui_app::AppController::new(88, 56);
+    frame(&mut g, 10000);
+    check(st, "the glitch animates at 110 ms", (g.next_timeout(10000) > 0) && (g.next_timeout(10000) <= 110));
+    frame(&mut g, 11400);
+    check(st, "then the logo rests", (row(&g, 21).trim() == "B O R G") && (g.next_timeout(11400) > 3000));
+    g.model.settings.values.animations = false;
+    check(st, "no animation: no wakes", g.next_timeout(11400) == -1);
+}
+
+// The launch column on a wide terminal caps at 84 and Resume gets two panes.
+fn launch_130x48(st: &mut Stats) {
+    mut app := tui_app::AppController::new(130, 48);
+    prefs(&mut app);
+    app.model.sessions.push(tui_widgets::SessionRow { session_id: u8[3; 16], title: "older work".bytes().copy(), state: 0, unread: 1, pending: 0, cwd: "/home/u/agent".bytes().copy() });
+    frame(&mut app, 5000);
+    lay := app.model.layout;
+    check(st, "wide launch column", lay.launch && (lay.composer_w == 84) && (lay.composer_x == 23) && (row(&app, lay.hero_y.u64()).trim() == "B O R G"));
+    type_str(&mut app, "/resume\r");
+    frame(&mut app, 5001);
+    two := match &app.model.picker { Some(p) => p.two_pane, None => false };
+    check(st, "Resume is two-pane at 130 columns", picker_is(&app, .Resume) && two && find_row(&app, "older work").is_some() && find_row(&app, "Latest response").is_some());
+    mut narrow := tui_app::AppController::new(88, 56);
+    narrow.model.sessions.push(tui_widgets::SessionRow { session_id: u8[3; 16], title: "older work".bytes().copy(), state: 0, unread: 0, pending: 0, cwd: u8[] });
+    type_str(&mut narrow, "/resume\r");
+    frame(&mut narrow, 5000);
+    one := match &narrow.model.picker { Some(p) => !p.two_pane, None => false };
+    check(st, "Resume is one pane on a vertical half-screen", one && find_row(&narrow, "older work").is_some() && find_row(&narrow, "Latest response").is_none());
+    type_str(&mut narrow, "\r");
+    check(st, "Enter resumes the session", (narrow.session_id == u8[3; 16]) && (narrow.subscribe == u8[3; 16]) && (tag(&narrow) == 0));
+}
+
+// The OG chat: the transcript from row 0 (no header), a blank row, the status row, the composer
+// band (pad, text, pad) on COMPOSER_INPUT_BG and the footer.
+fn chat_88x56(st: &mut Stats) {
+    mut app := scenario(88, 56);
     frame(&mut app, 1000);
-    row_is(st, &app, 0, " borg agent · fix tui  claude/opus  ctx ██████░░░░ 62%           LIVE 12ms  ⇡2");
-    row_is(st, &app, 3, "  22:15  ≡ read_file  src/main.rs                                         3s");
-    row_is(st, &app, 6, "  ▌ borg ▐");
-    row_is(st, &app, 7, "  ok");
-    row_is(st, &app, 9, "x.rs");
-    row_is(st, &app, 10, "@@ -1,2 +1,2 @@                                                                ▐");
-    row_is(st, &app, 11, "   1    1 │   let a = 1;                                                       ▐");
-    row_is(st, &app, 12, "   2      │ − let b = 2;                                                       ▐");
-    row_is(st, &app, 13, "        2 │ + let b = 3;                                                       ▐");
-    row_is(st, &app, 15, "  Plan                                                                         ▐");
-    row_is(st, &app, 16, "  ✓ read                                                                       ▐");
-    row_is(st, &app, 17, "  ● write                                                                      ▐");
-    row_is(st, &app, 18, "  ○ test                                                                       ▐");
-    row_is(st, &app, 22, " › Message Borg…");
-    row_is(st, &app, 23, " commands / · palette tab or ?");
-
-    // RGB-exact palette (§1).
-    check(st, "brand is BORG_ORANGE bold", (cell_at(&app, 1, 0).fg == tui_term::BORG_ORANGE) && ((cell_at(&app, 1, 0).attrs & tui_term::ATTR_BOLD) != 0));
-    pill := col_of(&app, 0, "claude");
-    check(st, "model pill on COMMAND_PANEL_BG", cell_at(&app, pill, 0).bg == tui_term::COMMAND_PANEL_BG);
-    live := col_of(&app, 0, "LIVE");
-    check(st, "LIVE badge LightGreen", cell_at(&app, live, 0).fg == tui_term::LIGHT_GREEN);
-    ob := col_of(&app, 0, "⇡2");
-    check(st, "outbox badge Black on Yellow", (cell_at(&app, ob, 0).bg == tui_term::YELLOW) && (cell_at(&app, ob, 0).fg == tui_term::BLACK));
-    b := tui_term::message_badge_colors(tui_term::BORG_ORANGE);
-    check(st, "assistant badge bg (68,43,30)", (cell_at(&app, 3, 6).bg == b.bg) && (b.bg == tui_term::Color::rgb(68, 43, 30)));
-    check(st, "assistant badge text (255,212,171) bold", (cell_at(&app, 4, 6).fg == tui_term::Color::rgb(255, 212, 171)) && ((cell_at(&app, 4, 6).attrs & tui_term::ATTR_BOLD) != 0));
-    check(st, "badge bracket fg is the accent", cell_at(&app, 2, 6).fg == tui_term::BORG_ORANGE);
-    check(st, "message band MESSAGE_BG", (cell_at(&app, 40, 7).bg == tui_term::MESSAGE_BG) && (cell_at(&app, 40, 8).bg == tui_term::MESSAGE_BG));
-    check(st, "tool name White bold", (cell_at(&app, 11, 3).fg == tui_term::WHITE) && ((cell_at(&app, 11, 3).attrs & tui_term::ATTR_BOLD) != 0));
-    check(st, "tool glyph and time DarkGray", (cell_at(&app, 9, 3).fg == tui_term::DARK_GRAY) && (cell_at(&app, 2, 3).fg == tui_term::DARK_GRAY));
-    check(st, "removed row DIFF_REMOVED_BG with LightRed −", (cell_at(&app, 12, 12).fg == tui_term::LIGHT_RED) && (cell_at(&app, 40, 12).bg == tui_term::DIFF_REMOVED_BG));
-    check(st, "added row DIFF_ADDED_BG with LightGreen +", (cell_at(&app, 12, 13).fg == tui_term::LIGHT_GREEN) && (cell_at(&app, 40, 13).bg == tui_term::DIFF_ADDED_BG));
-    check(st, "plan in-progress TODO_ORANGE bold", (cell_at(&app, 2, 17).fg == tui_term::TODO_ORANGE) && (cell_at(&app, 4, 17).fg == tui_term::TODO_ORANGE));
-    check(st, "plan completed DarkGray struck", (cell_at(&app, 4, 16).fg == tui_term::DARK_GRAY) && ((cell_at(&app, 4, 16).attrs & tui_term::ATTR_STRIKE) != 0));
-    check(st, "scrollbar thumb RGB", cell_at(&app, 79, 12).fg == tui_term::SCROLLBAR_THUMB);
-    check(st, "composer band COMPOSER_BG", cell_at(&app, 10, 21).bg == tui_term::COMPOSER_BG);
-    check(st, "composer well COMPOSER_INPUT_BG", cell_at(&app, 30, 22).bg == tui_term::COMPOSER_INPUT_BG);
-    check(st, "placeholder DarkGray", cell_at(&app, 3, 22).fg == tui_term::DARK_GRAY);
-    check(st, "footer keys Gray, words DarkGray", (cell_at(&app, 10, 23).fg == tui_term::GRAY) && (cell_at(&app, 1, 23).fg == tui_term::DARK_GRAY));
-    check(st, "cursor parked in the composer", app.grid.next.cursor.visible && (app.grid.next.cursor.x == 3) && (app.grid.next.cursor.y == 22));
-
-    // Scrolled up to the top: user badge and code block / table.
-    app.state.scroll_up(1000);
-    frame(&mut app, 1001);
-    mut user_row := tui_widgets::pad_to("  ▌ user ▐  22:13", 79);
-    user_row.append("▐");
-    row_is(st, &app, 2, &user_row);
-    check(st, "message band opens with a blank MESSAGE_BG row", (row(&app, 1) == "                                                                               ▐") && (cell_at(&app, 30, 1).bg == tui_term::MESSAGE_BG));
-    check(st, "user badge bg (39,47,65)", cell_at(&app, 3, 2).bg == tui_term::Color::rgb(39, 47, 65));
-    check(st, "user label text (186,220,255)", cell_at(&app, 4, 2).fg == tui_term::Color::rgb(186, 220, 255));
-    check(st, "user body USER_TEXT", cell_at(&app, 2, 3).fg == tui_term::USER_TEXT);
+    lay := app.model.layout;
+    check(st, "chat layout rows", !lay.launch && (lay.transcript_y == 0) && (lay.footer_y == 55) && (lay.composer_h == 3) && (lay.composer_y == 52) && (lay.status_y == 51) && (lay.transcript_h == 50) && (lay.text_w == 86));
+    check(st, "no header bar", find_row(&app, "LIVE").is_none() && find_row(&app, "borg agent").is_none() && find_row(&app, "fix tui").is_none());
+    row_is(st, &app, 0, " │");
+    row_is(st, &app, 1, " │ user  22:13");
+    row_is(st, &app, 2, " │ hello there");
+    check(st, "user card: blue rail on MESSAGE_BG, user text", (cell_at(&app, 1, 1).fg == tui_term::USER_LABEL_BLUE) && (cell_at(&app, 40, 1).bg == tui_term::MESSAGE_BG) && (cell_at(&app, 3, 2).fg == tui_term::USER_TEXT) && bold(cell_at(&app, 9, 2)));
+    b := find_row(&app, "▌ borg ▐") ?? 0;
+    row_is(st, &app, b, "  ▌ borg ▐  opus  22:14");
+    badge := tui_term::message_badge_colors(tui_term::BORG_ORANGE);
+    check(st, "assistant badge colours", (cell_at(&app, 2, b).fg == tui_term::BORG_ORANGE) && (cell_at(&app, 4, b).bg == badge.bg) && (cell_at(&app, 4, b).fg == badge.text));
     code := find_row(&app, "1 │ fn main() {}") ?? 0;
-    check(st, "code block gutter", (code != 0) && (cell_at(&app, 2, code).fg == tui_term::DARK_GRAY));
-    check(st, "code keyword highlighted", cell_at(&app, 6, code).fg == tui_term::SYNTAX_KEYWORD);
-    check(st, "table box", find_row(&app, "  ┌───┬───┐").is_some() && find_row(&app, "  │ a │ b │").is_some());
-    check(st, "jump-to-bottom button when scrolled", row(&app, 20).ends_with("↓ Jump to bottom"));
+    check(st, "code block: gutter and highlighting", (code != 0) && (cell_at(&app, col_of(&app, code, "1 │"), code).fg == tui_term::DARK_GRAY) && (cell_at(&app, col_of(&app, code, "fn"), code).fg == tui_term::SYNTAX_KEYWORD));
+    check(st, "table box", find_row(&app, "┌───┬───┐").is_some());
+    t := find_row(&app, "read_file") ?? 0;
+    check(st, "tool row with its elapsed time right-aligned", row(&app, t).starts_with("  ✓ read_file  src/main.rs") && row(&app, t).ends_with("3s") && (col_of(&app, t, "3s") == 84));
+    e := find_row(&app, "Edited") ?? 0;
+    row_is(st, &app, e, "  ◈ Edited  x.rs");
+    rm := find_row(&app, "let b = 2;") ?? 0;
+    check(st, "unified diff under 120 columns", (rm != 0) && row(&app, rm).find("let b = 3;").is_none() && (cell_at(&app, 40, rm).bg == tui_term::DIFF_REMOVED_BG));
+    p := find_row(&app, "Plan") ?? 0;
+    check(st, "plan card", row(&app, p).starts_with("▌ Plan  1/3 completed") && (cell_at(&app, 0, p).fg == tui_term::TODO_ORANGE) && (cell_at(&app, col_of(&app, p + 2, "●"), p + 2).fg == tui_term::TODO_ORANGE));
+    check(st, "a blank row above the status line", row(&app, 50).len() == 0);
+    check(st, "status row", row(&app, 51).starts_with(" ○ ready · plan 1/3 · opus · ") && (cell_at(&app, 1, 51).fg == tui_term::GRAY));
+    row_is(st, &app, 53, " › Message Borg…                                                                    🎤");
+    check(st, "composer band on COMPOSER_INPUT_BG, no box", (cell_at(&app, 30, 52).bg == tui_term::COMPOSER_INPUT_BG) && (cell_at(&app, 30, 53).bg == tui_term::COMPOSER_INPUT_BG) && (cell_at(&app, 30, 54).bg == tui_term::COMPOSER_INPUT_BG) && (cell_at(&app, 0, 52).codepoint == 32) && (cell_at(&app, 30, 51).bg == tui_term::RESET) && (cell_at(&app, 30, 55).bg == tui_term::RESET));
+    check(st, "placeholder dark gray, mic on the text row", (cell_at(&app, 3, 53).fg == tui_term::DARK_GRAY) && (cell_at(&app, 84, 53).codepoint == 127908) && (cell_at(&app, 82, 53).bg == tui_term::COMPOSER_INPUT_BG));
+    check(st, "footer: hints left, settings right", row(&app, 55).starts_with(" commands / · files @") && row(&app, 55).ends_with("⚙") && (cell_at(&app, 1, 55).fg == tui_term::DARK_GRAY));
+    check(st, "cursor parked in the composer", app.grid.next.cursor.visible && (app.grid.next.cursor.x == 3) && (app.grid.next.cursor.y == 53));
+
+    // 130 columns: the diff splits.
+    mut wide := scenario(130, 48);
+    frame(&mut wide, 1000);
+    sp := find_row(&wide, "let b = 3;") ?? 0;
+    check(st, "split diff at 130 columns", (sp != 0) && row(&wide, sp).find("let b = 2;").is_some() && (cell_at(&wide, 30, sp).bg == tui_term::DIFF_REMOVED_BG));
+    check(st, "wide chat keeps the same bottom stack", (wide.model.layout.status_y == 43) && (wide.model.layout.footer_y == 47) && row(&wide, 45).starts_with(" › Message Borg…"));
+
+    // The horizontal margin insets the transcript and the composer.
+    mut m := scenario(88, 56);
+    m.model.settings.values.horizontal_margin = 2;
+    frame(&mut m, 1000);
+    check(st, "horizontal margin", (m.model.layout.x0 == 2) && (m.model.layout.w == 84) && row(&m, 1).starts_with("   │ user") && (cell_at(&m, 1, 53).bg == tui_term::RESET) && (cell_at(&m, 2, 53).bg == tui_term::COMPOSER_INPUT_BG) && (cell_at(&m, 82, 53).codepoint == 127908));
+    // Footer off: the composer sits on the last rows.
+    mut nf := scenario(80, 24);
+    nf.model.settings.values.show_footer = false;
+    frame(&mut nf, 1000);
+    check(st, "show_footer off", (nf.model.layout.footer_h == 0) && (nf.model.layout.composer_y == 21) && (nf.model.layout.status_y == 20));
 }
 
-fn golden_160x48(st: &mut Stats) {
-    mut app := scenario(160, 48);
-    frame(&mut app, 1000);
-    row_is(st, &app, 0, " borg agent · fix tui  claude/opus  ctx ██████░░░░ 62%                                                                                           LIVE 12ms  ⇡2");
-    row_is(st, &app, 2, "  ▌ user ▐  22:13");
-    row_is(st, &app, 6, "  ▌ borg ▐  opus  22:14");
-    row_is(st, &app, 9, "  1 │ fn main() {}");
-    row_is(st, &app, 17, "  22:15  ≡ read_file  src/main.rs                                                                                                                         3s");
-    // Wide enough for the split diff (§3.6).
-    row_is(st, &app, 25, "   1   let a = 1;                                                             │    1   let a = 1;");
-    row_is(st, &app, 26, "   2 − let b = 2;                                                             │    2 + let b = 3;");
-    sep := col_of(&app, 26, "│");
-    check(st, "split separator DarkGray on Reset", (cell_at(&app, sep, 26).fg == tui_term::DARK_GRAY) && (cell_at(&app, sep, 26).bg == tui_term::RESET));
-    check(st, "split panes colored", (cell_at(&app, 20, 26).bg == tui_term::DIFF_REMOVED_BG) && (cell_at(&app, sep + 20, 26).bg == tui_term::DIFF_ADDED_BG));
-    row_is(st, &app, 46, " › Message Borg…");
-    row_is(st, &app, 47, " commands / · palette tab or ?");
-}
-
-fn golden_cards(st: &mut Stats) {
+// Tool runs: a collapsed accordion, opened by a click; a call's body; reasoning; the team.
+fn runs_and_cards(st: &mut Stats) {
     mut app := tui_app::AppController::new(80, 24);
     header(&mut app);
     mut t1 := tui_widgets::Item::tool(10, "run", "cargo test", tui_widgets::TOOL_SUCCEEDED);
     t1.at_ms = 1700000120000;
+    t1.input = "cargo test".bytes().copy();
     t1.output = "test result: ok".bytes().copy();
     t1.elapsed_ms = 65000;
     app.model.items.push(t1);
     mut t2 := tui_widgets::Item::tool(11, "edit_file", "src/lib.rs", tui_widgets::TOOL_FAILED);
-    t2.has_exit = true;
-    t2.exit_code = 1;
+    t2.at_ms = 1700000190000;
+    t2.elapsed_ms = 1000;
     app.model.items.push(t2);
-    mut single := tui_widgets::Item::tool(12, "grep", "TODO", tui_widgets::TOOL_SUCCEEDED);
-    single.at_ms = 1700000180000;
-    single.output = "a.rs:1: TODO".bytes().copy();
     app.model.items.push(tui_widgets::Item::message(.Assistant, 13, "between"));
+    mut single := tui_widgets::Item::tool(12, "grep", "TODO", tui_widgets::TOOL_SUCCEEDED);
+    single.output = "a.rs:1: TODO".bytes().copy();
     app.model.items.push(single);
     mut th := tui_widgets::Item::new(.Thinking, 14);
-    th.text = "pondering".bytes().copy();
+    th.text = "**Pondering**\nthe options".bytes().copy();
     app.model.items.push(th);
     frame(&mut app, 1000);
-    head := find_row(&app, "▸") ?? 0;
-    row_is(st, &app, head, "  ▸ 22:15 · 2 actions");
-    check(st, "collapsed run hides its rows", find_row(&app, "cargo test").is_none());
-    // Click the run header: the accordion opens with nested rows (no time).
-    app.handle_event(mouse(.Down, .Left, 4, head.u16()));
-    app.handle_event(mouse(.Up, .Left, 4, head.u16()));
+    head := find_row(&app, "2 actions") ?? 0;
+    check(st, "a run of two calls is one collapsed accordion", row(&app, head).starts_with("  ▸ ! 2 actions · run, edit_file") && row(&app, head).ends_with("1m 11s") && find_row(&app, "cargo test").is_none());
+    check(st, "the failed run marks its glyph red", cell_at(&app, 4, head).fg == tui_term::RED);
+    hover(&mut app, 10, head);
     frame(&mut app, 1001);
-    h2 := find_row(&app, "▾") ?? 0;
-    row_is(st, &app, h2, "  ▾ 22:15 · 2 actions");
-    row_is(st, &app, h2 + 1, "    › run        cargo test                                           1m 05s");
-    row_is(st, &app, h2 + 2, "    ! edit_file  src/lib.rs                                           exit 1");
-    check(st, "failed row LightRed bold, Red glyph", (cell_at(&app, 6, h2 + 2).fg == tui_term::LIGHT_RED) && (cell_at(&app, 4, h2 + 2).fg == tui_term::RED));
-    // Collapsed single row, then expanded with its output under the `  │ ` gutter.
-    g := find_row(&app, "⌕ grep") ?? 0;
-    row_is(st, &app, g, "  22:16  ⌕ grep       TODO");
-    app.handle_event(mouse(.Down, .Left, 10, g.u16()));
-    app.handle_event(mouse(.Up, .Left, 10, g.u16()));
+    check(st, "hovering the run header lifts it", (app.model.hovered_run != tui_render::NO_INDEX) && (cell_at(&app, 40, head).bg == tui_term::MESSAGE_HOVER_BG));
+    click(&mut app, 10, head);
     frame(&mut app, 1002);
-    g2 := find_row(&app, "⌕ grep") ?? 0;
-    row_is(st, &app, g2 + 1, "  │ a.rs:1: TODO");
-    check(st, "expanded gutter DarkGray", cell_at(&app, 2, g2 + 1).fg == tui_term::DARK_GRAY);
-    tr := find_row(&app, "Thinking") ?? 0;
-    row_is(st, &app, tr, "  00:00  ◦ Thinking   pondering");
-    check(st, "thinking name Gray bold italic", (cell_at(&app, 11, tr).fg == tui_term::GRAY) && ((cell_at(&app, 11, tr).attrs & tui_term::ATTR_ITALIC) != 0));
+    h2 := find_row(&app, "2 actions") ?? 0;
+    check(st, "click opens the accordion", row(&app, h2).starts_with("  ▾ ! 2 actions") && row(&app, h2 + 1).starts_with("  │ ✓ run  cargo test") && row(&app, h2 + 2).starts_with("  │ ! edit_file  src/lib.rs"));
+    check(st, "failed call LightRed bold", (cell_at(&app, col_of(&app, h2 + 2, "edit_file"), h2 + 2).fg == tui_term::LIGHT_RED) && bold(cell_at(&app, col_of(&app, h2 + 2, "edit_file"), h2 + 2)));
+    click(&mut app, 10, h2 + 1);
+    frame(&mut app, 1003);
+    check(st, "clicking a call inside the run expands its body", app.model.items[0].expanded && find_row(&app, "test result: ok").is_some());
+    g := find_row(&app, "grep") ?? 0;
+    check(st, "a lone call is a plain row", row(&app, g).starts_with("  ✓ grep  TODO"));
+    click(&mut app, 10, g);
+    frame(&mut app, 1004);
+    g2 := find_row(&app, "grep  TODO") ?? 0;
+    check(st, "its body under the gutter", row(&app, g2 + 1).starts_with("  │") && find_row(&app, "a.rs:1: TODO").is_some() && (cell_at(&app, 2, g2 + 1).fg == tui_term::DARK_GRAY));
+    tr := find_row(&app, "Pondering") ?? 0;
+    check(st, "reasoning shows its bold headline", row(&app, tr).starts_with("  ◇ Thought · Pondering") && bold(cell_at(&app, col_of(&app, tr, "Pondering"), tr)));
+    click(&mut app, 10, tr);
+    frame(&mut app, 1005);
+    check(st, "clicking reasoning expands it", app.model.items[4].expanded && find_row(&app, "the options").is_some());
 
-    // Subagent drawer (§3.13).
+    // The agents pill opens the team drawer.
     app.model.team.push(tui_widgets::TeamRow { id: u8[1; 16], name: "explorer".bytes().copy(), model: "opus".bytes().copy(), state: tui_widgets::TURN_RUNNING, summary: u8[] });
     app.model.team.push(tui_widgets::TeamRow { id: u8[2; 16], name: "reviewer".bytes().copy(), model: "sonnet".bytes().copy(), state: tui_widgets::TURN_AWAITING_INPUT, summary: u8[] });
     app.state.dirty.mark(tui_state::DIRTY_STATUS);
-    frame(&mut app, 1003);
-    row_is(st, &app, 20, " ◆ 2 subagents · 1 waiting");
-    check(st, "agents segment SUBAGENT_PURPLE", cell_at(&app, 1, 20).fg == tui_term::SUBAGENT_PURPLE);
-    app.handle_event(mouse(.Down, .Left, 3, 20));
-    app.handle_event(mouse(.Up, .Left, 3, 20));
-    frame(&mut app, 1004);
-    (tag, _) := tui_widgets::top_overlay(&app.state);
-    check(st, "clicking the agents segment opens the drawer", tag == 8);
-    row_is(st, &app, 1, "  ▾ 22:15 · 2 action┌─ Team · 1 working · 1 waiting ───────────────────────────┐");
-    row_is(st, &app, 2, "    › run        car│ AGENT                  MODEL          STATE              │");
-    row_is(st, &app, 3, "    ! edit_file  src│ explorer               opus           running            │");
-    row_is(st, &app, 4, "                    │ reviewer               sonnet         waiting            │");
-    check(st, "drawer title purple on panel", (cell_at(&app, 23, 1).fg == tui_term::SUBAGENT_PURPLE) && (cell_at(&app, 23, 1).bg == tui_term::COMMAND_PANEL_BG));
-    check(st, "waiting row SUBAGENT_WAITING", cell_at(&app, 22, 4).fg == tui_term::SUBAGENT_WAITING);
+    frame(&mut app, 1006);
+    sy := app.model.layout.status_y.u64();
+    check(st, "agents segment in the status row", row(&app, sy).find("2 subagents").is_some());
+    ag := pill(&app, .Agents) ?? panic("agents pill");
+    click(&mut app, ag.x + 1, sy);
+    frame(&mut app, 1007);
+    check(st, "clicking the agents pill opens the drawer", (tag(&app) == 8) && find_row(&app, "explorer").is_some() && find_row(&app, "Team · 1 working · 1 waiting").is_some());
     app.handle_event(key(.Esc, 0));
-    frame(&mut app, 1005);
-    check(st, "Esc closes the drawer and uncovers the transcript", (tui_widgets::top_overlay(&app.state).0 == 0) && find_row(&app, "Team ·").is_none());
+    frame(&mut app, 1008);
+    check(st, "Esc closes the drawer and uncovers the transcript", (tag(&app) == 0) && find_row(&app, "Team ·").is_none());
+
+    // A long expanded run scrolls inside its own viewport before the transcript scrolls.
+    mut long := tui_app::AppController::new(80, 30);
+    header(&mut long);
+    for k in 14 {
+        mut t := tui_widgets::Item::tool(100 + k, "read", f"file{k}.rs".bytes(), tui_widgets::TOOL_SUCCEEDED);
+        t.at_ms = 1700000000000;
+        long.model.items.push(t);
+    }
+    long.model.items.push(tui_widgets::Item::message(.Assistant, 200, "done"));
+    frame(&mut long, 1000);
+    lh := find_row(&long, "14 actions") ?? 0;
+    click(&mut long, 10, lh);
+    frame(&mut long, 1001);
+    check(st, "the open run shows a bounded viewport at its tail", long.model.rendered.runs[0].expanded && (long.model.rendered.runs[0].offset > 0) && find_row(&long, "file13.rs").is_some() && find_row(&long, "file0.rs").is_none() && find_row(&long, "↑ scroll").is_some());
+    inner := find_row(&long, "file13.rs") ?? 0;
+    long.handle_event(mouse(.ScrollUp, .None, 10, inner.u16()));
+    frame(&mut long, 1002);
+    check(st, "the wheel scrolls the run, leaving its tail", (long.model.run_views.len() == 1) && !long.model.run_views[0].follow && (long.model.run_views[0].scroll == long.model.rendered.runs[0].offset) && !long.wheel.is_active());
+    for k in 10 {
+        long.handle_event(mouse(.ScrollUp, .None, 10, inner.u16()));
+        frame(&mut long, 1003 + k);
+    }
+    check(st, "the run scrolls to its top", find_row(&long, "file0.rs").is_some() && (long.model.rendered.runs[0].offset == 0));
+    long.wheel.cancel();
+    for k in 10 {
+        r0 := long.model.rendered.runs[0].content_start;
+        y := r0 - long.model.first_visible.min(r0);
+        long.handle_event(mouse(.ScrollDown, .None, 10, y.u16()));
+        frame(&mut long, 1100 + k);
+    }
+    check(st, "scrolling back to its bottom follows the tail again", long.model.run_views[0].follow);
 }
 
 // ---- proto helpers ----
@@ -377,7 +520,7 @@ fn last_cmd(app: &tui_app::AppController) -> u32 {
 fn idle_and_redraw(st: &mut Stats) {
     mut app := scenario(80, 24);
     first := frame(&mut app, 1000);
-    check(st, "first frame paints", first.len() > 1000);
+    check(st, "first frame paints and sets the underline cursor", (first.len() > 1000) && first.ends_with("\x1b[4 q"));
     check(st, "idle state writes zero bytes", frame(&mut app, 1001).len() == 0);
     mut quiet := true;
     for k in 600 {
@@ -390,7 +533,7 @@ fn idle_and_redraw(st: &mut Stats) {
     frame(&mut app, 20001);
     type_str(&mut app, "y");
     one := frame(&mut app, 20001);
-    check(st, "one keystroke is a minimal delta", one == "\x1b[?2026h\x1b[23;5H\x1b[0;97;48;2;20;20;22my\x1b[0m\x1b[23;6H\x1b[?2026l");
+    check(st, "one keystroke is a minimal delta", one == "\x1b[?2026h\x1b[22;5H\x1b[0;97;48;2;20;20;22my\x1b[0m\x1b[22;6H\x1b[?2026l");
     check(st, "each keystroke redraws once", app.redraws == 3);
     check(st, "settles back to idle", frame(&mut app, 20002).len() == 0);
 
@@ -400,24 +543,31 @@ fn idle_and_redraw(st: &mut Stats) {
     check(st, "running turn arms the pulse", app.state.pulse.is_active() && (app.next_timeout(30000) >= 0) && (app.next_timeout(30000) <= 120));
     frame(&mut app, 30500);
     spin := frame(&mut app, 30620);
-    check(st, "spinner frame repaints one cell", spin == "\x1b[?2026h\x1b[24;78H\x1b[0;1;38;2;255;132;112m⠧\x1b[0m\x1b[23;6H\x1b[?2026l");
+    check(st, "spinner frame repaints one cell", spin.starts_with("\x1b[?2026h\x1b[20;2H") && spin.find("⠧").is_some() && (spin.len() < 80));
     check(st, "same spinner phase writes nothing", frame(&mut app, 30630).len() == 0);
     app.ingest(&delta_event(&sid(), 77, "Hello **wor"));
-    frame(&mut app, 30200);
+    frame(&mut app, 30700);
     app.ingest(&delta_event(&sid(), 77, "ld**\n"));
-    frame(&mut app, 30300);
+    frame(&mut app, 30800);
     check(st, "streamed markdown renders", find_row(&app, "Hello world").is_some() && find_row(&app, "◌ responding").is_some());
     app.ingest(&turn_event(&sid(), tui_widgets::TURN_COMPLETED));
-    frame(&mut app, 30400);
-    check(st, "turn done: pulse off, idle again", !app.state.pulse.is_active() && (app.next_timeout(30500) == -1) && find_row(&app, "◌ responding").is_none());
-    check(st, "after the turn zero bytes", frame(&mut app, 30500).len() == 0);
+    frame(&mut app, 30900);
+    check(st, "turn done: pulse off, idle again", !app.state.pulse.is_active() && (app.next_timeout(31000) == -1) && find_row(&app, "◌ responding").is_none());
+    check(st, "after the turn zero bytes", frame(&mut app, 31000).len() == 0);
 }
 
-fn mouse_tests(st: &mut Stats) {
+fn lines_app() -> tui_app::AppController {
     mut app := tui_app::AppController::new(80, 24);
+    app.model.settings.values.animations = false;
+    app.model.settings.values.auto_copy = true;
     for k in 60 {
         app.model.items.push(tui_widgets::Item::message(.Assistant, 100 + k, f"line {k}".bytes()));
     }
+    return app;
+}
+
+fn mouse_tests(st: &mut Stats) {
+    mut app := lines_app();
     frame(&mut app, 1000);
     max := app.state.viewport.max_scroll();
     check(st, "long transcript scrolls", max > 100);
@@ -426,7 +576,7 @@ fn mouse_tests(st: &mut Stats) {
         _ := k;
         app.handle_event(mouse(.ScrollUp, .None, 10, 10));
     }
-    // 19-row viewport: ceil(19/8) = 3 lines per event.
+    // 18-row viewport: ceil(18/8) = 3 lines per event.
     check(st, "wheel burst queued as one scroll", app.wheel.remaining == 96);
     check(st, "easing wakes at 16 ms", app.next_timeout(1000) == 16);
     mut frames: u64 = 0;
@@ -450,10 +600,13 @@ fn mouse_tests(st: &mut Stats) {
     check(st, "wheel up unfollows the tail", !app.state.viewport.follow_tail);
     check(st, "easing done: idle again", app.next_timeout(9000) == -1);
 
-    // Scrollbar thumb drag tracks the pointer.
+    // Scrollbar: hover lifts the thumb; a drag tracks the pointer.
     frame(&mut app, 9000);
     sb := app.model.scrollbar;
-    check(st, "scrollbar visible", sb.visible && (sb.x == 78) && (sb.thumb_h >= 6));
+    check(st, "scrollbar visible", sb.visible && (sb.x == 78) && (sb.thumb_h >= 6) && (cell_at(&app, 79, sb.thumb_y.u64()).fg == tui_term::SCROLLBAR_THUMB));
+    hover(&mut app, 79, sb.thumb_y.u64());
+    frame(&mut app, 9001);
+    check(st, "hovered thumb", app.model.scrollbar_hover && (cell_at(&app, 79, sb.thumb_y.u64()).fg == tui_term::SCROLLBAR_THUMB_HOVER));
     app.handle_event(mouse(.Down, .Left, 79, sb.thumb_y));
     app.handle_event(mouse(.Drag, .Left, 79, 0));
     check(st, "drag to the top scrolls to the start", app.state.viewport.scroll == max);
@@ -461,36 +614,203 @@ fn mouse_tests(st: &mut Stats) {
     check(st, "drag to the bottom follows the tail", (app.state.viewport.scroll == 0) && app.state.viewport.follow_tail);
     app.handle_event(mouse(.Up, .Left, 79, 23));
     frame(&mut app, 9100);
-    // Track click: jump with the thumb centered on the pointer.
     mid := app.model.scrollbar.track_y + app.model.scrollbar.track_h / 2;
-    app.handle_event(mouse(.Down, .Left, 79, mid));
-    app.handle_event(mouse(.Up, .Left, 79, mid));
+    click(&mut app, 79, mid.u64());
     check(st, "track click jumps near the middle", (app.state.viewport.scroll > max / 3) && (app.state.viewport.scroll < 2 * max / 3));
     frame(&mut app, 9200);
+    check(st, "jump-to-bottom shows while scrolled up", row(&app, 19).ends_with("↓ Jump to bottom"));
+    jb := pill(&app, .JumpToBottom) ?? panic("jump");
+    hover(&mut app, jb.x + 1, jb.y.u64());
+    frame(&mut app, 9201);
+    check(st, "hovered jump button", (cell_at(&app, jb.x + 1, jb.y.u64()).fg == tui_term::WHITE) && ((cell_at(&app, jb.x + 1, jb.y.u64()).attrs & tui_term::ATTR_UNDERLINE) != 0) && (find_row(&app, "Jump to the latest message").is_some()));
+    click(&mut app, jb.x + 1, jb.y.u64());
+    frame(&mut app, 9202);
+    check(st, "clicking it returns to the tail", (app.state.viewport.scroll == 0) && app.state.viewport.follow_tail && !row(&app, 19).ends_with("↓ Jump to bottom"));
+}
 
-    // Drag-select two rows and release: identical bytes go to OSC 52.
-    y0 := find_row(&app, "line 30") ?? 5;
+// Drag-to-copy: the selection is anchored to entries, copies what is under it without chrome,
+// and goes out through OSC 52 with OG's copy notice.
+fn selection_tests(st: &mut Stats) {
+    mut app := lines_app();
+    frame(&mut app, 1000);
+    // Entry k is rows 3k (badge), 3k+1 (text), 3k+2 (gap): put `line 30` on row 5.
+    up := app.state.viewport.max_scroll() - 86;
+    app.state.scroll_up(up);
+    frame(&mut app, 1001);
+    y0 := find_row(&app, "line 30") ?? 0;
+    app.now_ms = 2000;
     app.handle_event(mouse(.Down, .Left, 2, y0.u16()));
     app.handle_event(mouse(.Drag, .Left, 10, (y0 + 3).u16()));
-    frame(&mut app, 9300);
-    check(st, "selection painted SELECTION_BG / White", (cell_at(&app, 4, y0 + 1).bg == tui_term::SELECTION_BG) && (cell_at(&app, 4, y0 + 1).fg == tui_term::WHITE));
+    frame(&mut app, 2001);
+    check(st, "selection painted SELECTION_BG / White", (cell_at(&app, 4, y0).bg == tui_term::SELECTION_BG) && (cell_at(&app, 4, y0).fg == tui_term::WHITE) && (cell_at(&app, 1, y0).bg != tui_term::SELECTION_BG));
     app.handle_event(mouse(.Up, .Left, 10, (y0 + 3).u16()));
-    expected := "line 30\n\n\n  ▌ borg ▐";
-    want := tui_widgets::osc52(expected, false);
-    out := frame(&mut app, 9400);
-    check(st, "release copies the selection via OSC 52", out.ends_with(want[0..want.len()]) && want.starts_with("\x1b]52;c;") && want.ends_with("\x07"));
-    check(st, "base64 of the selection", tui_widgets::base64("line 30") == "bGluZSAzMA==");
-    app.tmux = true;
-    app.copy_text("hi");
-    check(st, "tmux-wrapped OSC 52", app.clipboard == "\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\");
-    mut big := u8[];
-    for k in 200000 {
+    out := frame(&mut app, 2002);
+    // The badge row between them and the gaps are chrome, not text.
+    want := osc("line 30\nline 31");
+    check(st, "release copies the selection via OSC 52", (y0 == 5) && out.find(&want).is_some() && want.starts_with("\x1b]52;c;"));
+    check(st, "OG copy notice in the footer", app.model.notice_copy && (app.model.notice == "Copied 2 lines") && (row(&app, 23).starts_with("   Copied 2 lines")) && (cell_at(&app, 3, 23).bg == tui_term::LIGHT_GREEN) && (cell_at(&app, 3, 23).fg == tui_term::BLACK));
+    check(st, "the selection stays highlighted", app.state.viewport.selection.is_some() && (cell_at(&app, 4, y0).bg == tui_term::SELECTION_BG));
+    type_str(&mut app, "\x1b[27u");
+    frame(&mut app, 2003);
+    check(st, "Esc clears it", app.state.viewport.selection.is_none() && (cell_at(&app, 4, y0).bg != tui_term::SELECTION_BG));
+    // A press without a drag is a click, not a selection.
+    app.now_ms = 3000;
+    click(&mut app, 4, y0);
+    check(st, "a plain click selects nothing", app.state.viewport.selection.is_none());
+    // Double click: the word; triple click: the row.
+    app.now_ms = 5000;
+    app.clipboard.clear();
+    click(&mut app, 8, y0);
+    click(&mut app, 8, y0);
+    check(st, "double click copies the word", (app.clipboard == osc("30")) && (app.model.notice == "Copied 2 chars"));
+    app.clipboard.clear();
+    click(&mut app, 8, y0);
+    check(st, "triple click copies the row", app.clipboard == osc("line 30"));
+    // Ctrl+C and `y` copy a selection rather than clearing or quitting.
+    app.clipboard.clear();
+    type_str(&mut app, "\x1b[99;5u");
+    check(st, "Ctrl+C copies the selection", (app.clipboard == osc("line 30")) && !app.quit && (app.last_ctrl_c_ms == 0));
+    app.clipboard.clear();
+    type_str(&mut app, "y");
+    check(st, "y copies it too (composer empty)", (app.clipboard == osc("line 30")) && app.state.composer.is_empty());
+
+    // Autoscroll: a drag resting on the top row scrolls 2 lines every 50 ms and extends.
+    mut a := lines_app();
+    frame(&mut a, 1000);
+    a.now_ms = 1000;
+    a.handle_event(mouse(.Down, .Left, 4, 10));
+    a.handle_event(mouse(.Drag, .Left, 4, 0));
+    check(st, "dragging onto the top edge arms autoscroll", (a.autoscroll_ms == 1050) && (a.next_timeout(1000) <= 50));
+    before := a.state.viewport.scroll;
+    a.tick(1050);
+    a.tick(1100);
+    frame(&mut a, 1101);
+    check(st, "autoscroll steps two lines each 50 ms", a.state.viewport.scroll == before + 4);
+    a.handle_event(mouse(.Up, .Left, 4, 0));
+    check(st, "release stops it and copies", (a.autoscroll_ms == 0) && a.model.notice_copy && (a.next_timeout(1101) != 50));
+
+    // Chrome is never copied: code gutters, diff markers and timers.
+    mut c := scenario(80, 24);
+    c.model.settings.values.auto_copy = true;
+    frame(&mut c, 1000);
+    c.state.scroll_up(1000);
+    frame(&mut c, 1001);
+    code := find_row(&c, "1 │ fn main() {}") ?? 0;
+    c.now_ms = 1000;
+    click(&mut c, 10, code);
+    click(&mut c, 10, code);
+    click(&mut c, 10, code);
+    check(st, "triple click on code copies the code, not the gutter", ends_with_bytes(&c.clipboard, &osc("fn main() {}")));
+    c.clipboard.clear();
+    c.state.scroll_down(1000);
+    frame(&mut c, 1002);
+    add := find_row(&c, "let b = 3;") ?? 0;
+    c.now_ms = 3000;
+    click(&mut c, 20, add);
+    click(&mut c, 20, add);
+    click(&mut c, 20, add);
+    check(st, "a diff row copies without its numbers and marker", ends_with_bytes(&c.clipboard, &osc("let b = 3;")));
+    c.clipboard.clear();
+    tool := find_row(&c, "read_file") ?? 0;
+    c.now_ms = 5000;
+    c.handle_event(mouse(.Down, .Left, 2, tool.u16()));
+    c.handle_event(mouse(.Drag, .Left, 79, tool.u16()));
+    c.handle_event(mouse(.Up, .Left, 79, tool.u16()));
+    check(st, "a tool row copies without its timer", (c.clipboard == osc("✓ read_file  src/main.rs")) && (c.model.notice == "Copied 24 chars"));
+}
+
+fn composer_selection(st: &mut Stats) {
+    mut app := scenario(80, 24);
+    frame(&mut app, 1000);
+    type_str(&mut app, "hello world");
+    for k in 5 {
         _ := k;
-        big.push(97);
+        app.handle_event(key(.Left, tui_term::MOD_SHIFT));
     }
-    capped := tui_widgets::osc52(&big, false);
-    check(st, "OSC 52 capped at 100 000 raw bytes", capped.len() == 7 + 133336 + 1);
-    check(st, "wheel step formula", (tui_widgets::wheel_step_lines(20) == 3) && (tui_widgets::wheel_step_lines(200) == 9) && (tui_widgets::wheel_step_lines(1) == 1));
+    frame(&mut app, 1001);
+    check(st, "Shift+Left selects", (app.state.composer_sel.selected_slice(&app.state.composer.text) == "world") && (cell_at(&app, 9, 21).bg == tui_term::SELECTION_BG) && (cell_at(&app, 8, 21).bg == tui_term::COMPOSER_INPUT_BG));
+    type_str(&mut app, "\x1b[99;5u");
+    check(st, "Ctrl+C copies the composer selection", (app.clipboard == osc("world")) && !app.quit && (app.state.composer.text == "hello world") && (app.model.notice == "Copied 5 chars"));
+    type_str(&mut app, "X");
+    check(st, "typing replaces the selection", (app.state.composer.text == "hello X") && !app.state.composer_sel.has_selection());
+    app.handle_event(key(.Home, tui_term::MOD_SHIFT));
+    app.handle_event(key(.Delete, 0));
+    check(st, "Shift+Home then Delete", app.state.composer.is_empty());
+    type_str(&mut app, "abc def");
+    type_str(&mut app, "\x1b[97;5u");
+    app.handle_event(key(.Backspace, 0));
+    check(st, "Ctrl+A selects all; Backspace clears it", app.state.composer.is_empty());
+    // The mouse: click places the cursor, a drag selects, a double click takes the word.
+    type_str(&mut app, "alpha beta");
+    frame(&mut app, 1002);
+    app.now_ms = 10000;
+    click(&mut app, 9, 21);
+    check(st, "click places the cursor", (app.state.composer.cursor == 6) && !app.state.composer_sel.has_selection());
+    click(&mut app, 9, 21);
+    check(st, "double click selects the word", app.state.composer_sel.selected_slice(&app.state.composer.text) == "beta");
+    app.now_ms = 20000;
+    app.handle_event(mouse(.Down, .Left, 3, 21));
+    app.handle_event(mouse(.Drag, .Left, 8, 21));
+    app.handle_event(mouse(.Up, .Left, 8, 21));
+    check(st, "drag selects", (app.state.composer_sel.selected_slice(&app.state.composer.text) == "alpha") && (app.state.composer.cursor == 5));
+    type_str(&mut app, "\x1b[200~omega\x1b[201~");
+    check(st, "a paste replaces the selection", app.state.composer.text == "omega beta");
+}
+
+fn paste_and_drafts(st: &mut Stats) {
+    mut me := ffi_sys::BorgProcId { pid: 0, start_ticks: 0, boot_hash: 0 };
+    unsafe {
+        ffi_sys::borg_proc_self_id(&mut me);
+    }
+    dir := f"/tmp/borg2-tui-app-paste-{me.pid}";
+    fs::create_dir_all(dir.bytes()) ?? ();
+    mut app := tui_app::AppController::new(80, 24);
+    app.session_id = sid();
+    type_str(&mut app, "see ");
+    type_str(&mut app, "\x1b[200~a\nb\nc\nd\ne\x1b[201~");
+    check(st, "five pasted lines collapse into an OG chip", (app.state.composer.text == "see [Pasted text #1 · 5 lines]") && (app.state.composer.markers.len() == 1));
+    frame(&mut app, 1000);
+    cr := tui_widgets::composer_text_rect(app.model.layout);
+    check(st, "the chip is drawn as a token", (cell_at(&app, cr.x + 5, cr.y.u64()).fg == tui_term::LIGHT_YELLOW) && bold(cell_at(&app, cr.x + 5, cr.y.u64())));
+    app.handle_event(key(.Backspace, 0));
+    check(st, "Backspace removes the chip whole", app.state.composer.text == "see ");
+    type_str(&mut app, "\x1b[122;5u");
+    check(st, "Ctrl+Z brings it back", app.state.composer.text == "see [Pasted text #1 · 5 lines]");
+    type_str(&mut app, " ok\r");
+    p := borg_proto::SendPrompt::decode(lane_of(app.outbox[0].kind), &app.outbox[0].capnp) ?? panic("decode");
+    check(st, "the chip expands on submit", p.text_bytes() == "see a\nb\nc\nd\ne ok");
+    png := f"{dir}/shot.png";
+    fs::write(png.bytes(), &u8[137, 80, 78, 71, 13, 10, 26, 10, 0, 0]) ?? ();
+    type_str(&mut app, "\x1b[200~");
+    type_str(&mut app, png.bytes());
+    type_str(&mut app, "\x1b[201~");
+    check(st, "a pasted image path attaches an image chip", (app.state.composer.text == "[Image #1]") && (app.state.composer.attachments.len() == 1) && (app.state.composer.attachments[0].data.len() == 10));
+    app.state.composer.clear();
+
+    // Drafts: saved a second after the last edit, restored per cwd/session, cleared on submit.
+    drafts := f"{dir}/drafts";
+    mut d := tui_app::AppController::new(80, 24);
+    d.draft_dir = drafts.bytes().copy();
+    d.model.cwd = "/w".bytes().copy();
+    d.now_ms = 1000;
+    type_str(&mut d, "half a thought");
+    check(st, "an edit schedules the draft save", (d.draft_due_ms == 2000) && (d.next_timeout(1000) == 1000));
+    d.tick(2001);
+    key0 := tui_select::draft_key("/w", "");
+    check(st, "the draft is saved", (d.draft_due_ms == 0) && ((tui_select::load_draft(drafts.bytes(), &key0) ?? u8[]) == "half a thought"));
+    mut e := tui_app::AppController::new(80, 24);
+    e.draft_dir = drafts.bytes().copy();
+    e.model.cwd = "/w".bytes().copy();
+    e.load_draft();
+    check(st, "a new view restores it", e.state.composer.text == "half a thought");
+    mut other := tui_app::AppController::new(80, 24);
+    other.draft_dir = drafts.bytes().copy();
+    other.model.cwd = "/elsewhere".bytes().copy();
+    other.load_draft();
+    check(st, "drafts are per cwd", other.state.composer.is_empty());
+    type_str(&mut e, "\r");
+    check(st, "submitting clears the draft", tui_select::load_draft(drafts.bytes(), &key0).is_none());
+    fs::remove_dir_all(dir.bytes()) ?? ();
 }
 
 fn keys_and_slash(st: &mut Stats) {
@@ -504,13 +824,15 @@ fn keys_and_slash(st: &mut Stats) {
     type_str(&mut app, "d");
     check(st, "Shift+Enter, Alt+Enter, Ctrl+J insert newlines", app.state.composer.text == "a\nb\nc\nd");
     frame(&mut app, 1001);
-    check(st, "multi-line composer grows", app.model.layout.composer_h == 5);
+    check(st, "multi-line launch composer grows", app.model.layout.composer_h == 5);
     check(st, "no command sent by newline keys", app.outbox.len() == 0);
 
     // Enter without a session: CreateSession first, the prompt goes out on its ack.
     type_str(&mut app, "\r");
     check(st, "first prompt creates a session", (app.outbox.len() == 1) && (last_cmd(&app) == borg_proto::Kind::CreateSession.u8().u32()));
     check(st, "composer cleared on submit", app.state.composer.is_empty());
+    frame(&mut app, 1002);
+    check(st, "the first prompt leaves the launch screen", !app.model.layout.launch && (app.model.layout.composer_h == 3));
     mut ack := tui_app::ClientEvent::new(ffi_client::BorgEventType::CommandAck.u32());
     ack.cmd_id = app.outbox[0].cmd_id.copy();
     ack.result_id = sid();
@@ -522,6 +844,8 @@ fn keys_and_slash(st: &mut Stats) {
 
     // While a turn runs Enter steers; Esc arrives undelayed (Kitty CSI 27 u) and cancels.
     app.ingest(&turn_event(&sid(), tui_widgets::TURN_RUNNING));
+    frame(&mut app, 1003);
+    check(st, "running placeholder", row(&app, app.model.layout.composer_y.u64() + 1).starts_with(" › Redirect the current task…"));
     type_str(&mut app, "go left\r");
     check(st, "Enter during a turn steers", last_cmd(&app) == borg_proto::Kind::SteerTurn.u8().u32());
     s := borg_proto::SteerTurn::decode(lane_of(app.outbox[0].kind), &app.outbox[0].capnp) ?? panic("decode");
@@ -535,15 +859,19 @@ fn keys_and_slash(st: &mut Stats) {
 
     // Slash commands.
     type_str(&mut app, "/help\r");
-    check(st, "/help opens the commands panel", tui_widgets::top_overlay(&app.state).0 == 5);
+    check(st, "/help opens the command palette", (tag(&app) == 4) && picker_is(&app, .CommandPalette));
     frame(&mut app, 2000);
-    check(st, "help panel lists /undo", find_row(&app, "/undo      undo the last turn").is_some());
+    check(st, "the palette lists commands and keybindings", find_row(&app, "Command palette").is_some() && find_row(&app, "/resume").is_some());
     type_str(&mut app, "\x1b[27u");
-    check(st, "Esc pops the overlay", tui_widgets::top_overlay(&app.state).0 == 0);
+    check(st, "Esc pops the overlay", tag(&app) == 0);
+    type_str(&mut app, "/undo\r");
+    check(st, "nothing to undo yet", app.model.notice == "Nothing to undo");
     app.ingest(&checkpoint_event(&sid(), 500, &u8[9; 16]));
     check(st, "checkpoint indexed", app.model.checkpoints.len() == 1);
     type_str(&mut app, "/undo\r");
-    check(st, "/undo sends UndoTo", last_cmd(&app) == borg_proto::Kind::UndoTo.u8().u32());
+    check(st, "/undo opens the rewind picker", (tag(&app) == 4) && picker_is(&app, .Rewind));
+    type_str(&mut app, "\r");
+    check(st, "choosing a checkpoint sends UndoTo", last_cmd(&app) == borg_proto::Kind::UndoTo.u8().u32());
     u := borg_proto::UndoTo::decode(lane_of(app.outbox[0].kind), &app.outbox[0].capnp) ?? panic("decode");
     check(st, "UndoTo carries the checkpoint", (u.checkpoint_id() == u8[9; 16]) && (u.session_id() == sid()));
     type_str(&mut app, "/redo\r");
@@ -555,20 +883,21 @@ fn keys_and_slash(st: &mut Stats) {
     type_str(&mut app, "/model claude-opus-5-5@high\r");
     check(st, "/model NAME@EFFORT switches via ConfigureSession", last_cmd(&app) == borg_proto::Kind::ConfigureSession.u8().u32());
     type_str(&mut app, "/model\r");
-    check(st, "/model opens the picker", tui_widgets::top_overlay(&app.state).0 == 3);
+    frame(&mut app, 2050);
+    check(st, "/model opens the model picker with the frontier catalog", picker_is(&app, .Model) && find_row(&app, "gpt-6.1-sol").is_some() && find_row(&app, "gemini-3.5-pro").is_some());
     type_str(&mut app, "\x1b[27u");
     type_str(&mut app, "/pair\r");
-    check(st, "/pair opens the pairing modal", tui_widgets::top_overlay(&app.state).0 == 7);
+    check(st, "/pair opens the pairing modal", tag(&app) == 7);
     frame(&mut app, 2100);
     check(st, "pairing modal shows status", find_row(&app, "not paired").is_some());
     type_str(&mut app, "\x1b[27u");
-    app.model.sessions.push(tui_widgets::SessionRow { session_id: u8[3; 16], title: "other".bytes().copy(), state: 0, unread: 2, pending: 0 });
+    app.model.sessions.push(tui_widgets::SessionRow { session_id: u8[3; 16], title: "other".bytes().copy(), state: 0, unread: 2, pending: 0, cwd: u8[] });
     type_str(&mut app, "/sessions\r");
-    check(st, "/sessions opens the switcher", tui_widgets::top_overlay(&app.state).0 == 2);
+    check(st, "/sessions opens the resume picker", picker_is(&app, .Resume));
     frame(&mut app, 2200);
-    check(st, "switcher lists the session", find_row(&app, "other").is_some());
+    check(st, "it lists the session", find_row(&app, "other").is_some());
     type_str(&mut app, "\r");
-    check(st, "Enter switches session and subscribes", (app.session_id == u8[3; 16]) && (app.subscribe == u8[3; 16]) && (tui_widgets::top_overlay(&app.state).0 == 0));
+    check(st, "Enter switches session and subscribes", (app.session_id == u8[3; 16]) && (app.subscribe == u8[3; 16]) && (tag(&app) == 0));
     sub := tui_app::encode_subscribe(&u8[3; 16], None) ?? panic("sub");
     ss := borg_proto::SubscribeSession::decode(lane_of(borg_proto::Kind::SubscribeSession.u8().u32()), &sub) ?? panic("decode");
     check(st, "SubscribeSession encodes", (ss.session_id() == u8[3; 16]) && ss.want_snapshot());
@@ -577,6 +906,8 @@ fn keys_and_slash(st: &mut Stats) {
     check(st, "/clear empties the transcript", app.model.items.len() == 0);
     type_str(&mut app, "/bogus\r");
     check(st, "unknown command warns", app.model.notice.starts_with("Unknown command /bogus"));
+    type_str(&mut app, "/compact\r");
+    check(st, "OG commands Borg 2.0 lacks say so", app.model.notice == "/compact is not available in Borg 2.0 yet");
     type_str(&mut app, "/quit\r");
     check(st, "/quit quits", app.quit);
 
@@ -595,6 +926,195 @@ fn keys_and_slash(st: &mut Stats) {
     check(st, "Up recalls history", h.state.composer.text == "one");
 }
 
+// The command palette, the slash popup and `@` mentions.
+fn pickers(st: &mut Stats) {
+    mut app := scenario(80, 24);
+    frame(&mut app, 1000);
+    type_str(&mut app, "\t");
+    check(st, "Tab on an empty composer opens the palette", (tag(&app) == 4) && picker_is(&app, .CommandPalette));
+    frame(&mut app, 1001);
+    check(st, "the palette draws centered with its filter", find_row(&app, "Command palette").is_some() && find_row(&app, "Type a command or keybinding").is_some());
+    type_str(&mut app, "sett");
+    frame(&mut app, 1002);
+    check(st, "typing filters the palette", find_row(&app, "/settings").is_some() && find_row(&app, "/resume").is_none());
+    type_str(&mut app, "\r");
+    check(st, "Enter runs the command", tag(&app) == 9);
+    type_str(&mut app, "\x1b[27u");
+    type_str(&mut app, "?");
+    check(st, "? opens the palette too", picker_is(&app, .CommandPalette) && app.state.composer.is_empty());
+    type_str(&mut app, "\x1b[27u");
+    type_str(&mut app, "\x1b[107;5u");
+    check(st, "and Ctrl+K", picker_is(&app, .CommandPalette));
+    // Mouse in a picker: hover selects, a click accepts, a click outside dismisses.
+    frame(&mut app, 1003);
+    y := find_row(&app, "/resume") ?? 0;
+    hover(&mut app, 30, y);
+    sel := match &app.model.picker { Some(p) => p.selected_id(), None => u8[] };
+    check(st, "hover selects the row", sel == "/resume");
+    app.handle_event(mouse(.Down, .Left, 0, 0));
+    check(st, "a click outside dismisses", app.model.picker.is_none() && (tag(&app) == 0));
+    type_str(&mut app, "\t");
+    frame(&mut app, 1004);
+    y2 := find_row(&app, "/model") ?? 0;
+    click(&mut app, 30, y2);
+    check(st, "a click on a row accepts it", picker_is(&app, .Model));
+    type_str(&mut app, "\x1b[27u");
+
+    // Slash autocomplete: opens on `/`, filters live, Tab completes, Enter runs, Esc dismisses.
+    type_str(&mut app, "/re");
+    frame(&mut app, 1005);
+    check(st, "the slash popup lists matching commands above the composer", picker_is(&app, .SlashComplete) && (tag(&app) == 0) && find_row(&app, "/resume").is_some() && find_row(&app, "/rewind").is_some() && ((find_row(&app, "/resume") ?? 99) < app.model.layout.status_y.u64()) && row(&app, app.model.layout.status_y.u64()).starts_with(" ○ ready"));
+    type_str(&mut app, "\t");
+    check(st, "Tab completes it", app.state.composer.text == "/resume");
+    type_str(&mut app, "\r");
+    check(st, "Enter runs it", picker_is(&app, .Resume) && app.state.composer.is_empty());
+    type_str(&mut app, "\x1b[27u");
+    type_str(&mut app, "/qu");
+    type_str(&mut app, "\x1b[27u");
+    check(st, "Esc dismisses the popup and keeps the text", app.model.picker.is_none() && (app.state.composer.text == "/qu"));
+    type_str(&mut app, "\x1b[117;5u");
+    type_str(&mut app, "/steer");
+    type_str(&mut app, "\t");
+    check(st, "a command that takes an argument completes with a space", app.state.composer.text == "/steer ");
+    type_str(&mut app, "\x1b[117;5u");
+
+    // `@` mentions scan the working directory.
+    mut me := ffi_sys::BorgProcId { pid: 0, start_ticks: 0, boot_hash: 0 };
+    unsafe {
+        ffi_sys::borg_proc_self_id(&mut me);
+    }
+    dir := f"/tmp/borg2-tui-app-ws-{me.pid}";
+    fs::create_dir_all(f"{dir}/src".bytes()) ?? ();
+    fs::write(f"{dir}/src/main.rs".bytes(), "fn main() {}") ?? ();
+    fs::write(f"{dir}/README.md".bytes(), "hi") ?? ();
+    app.model.cwd = dir.bytes().copy();
+    app.outbox.clear();
+    type_str(&mut app, "see @mai");
+    frame(&mut app, 1006);
+    check(st, "@ opens the file popup", picker_is(&app, .FileMention) && find_row(&app, "@src/main.rs").is_some());
+    type_str(&mut app, "\r");
+    check(st, "Enter inserts the path", (app.state.composer.text == "see @src/main.rs ") && app.model.picker.is_none() && app.outbox.len() == 0);
+    fs::remove_dir_all(dir.bytes()) ?? ();
+}
+
+// Status and footer pills: hover lifts them and shows a tooltip; a click opens what they name.
+fn pills_and_tooltips(st: &mut Stats) {
+    mut app := scenario(88, 56);
+    prefs(&mut app);
+    app.model.header.model = "opus".bytes().copy();
+    frame(&mut app, 1000);
+    mp := pill(&app, .Model) ?? panic("model pill");
+    check(st, "the model pill is on the status row", mp.y == app.model.layout.status_y);
+    hover(&mut app, mp.x + 1, mp.y.u64());
+    frame(&mut app, 1001);
+    check(st, "hovered pill: white, bold, underlined", (cell_at(&app, mp.x, mp.y.u64()).fg == tui_term::WHITE) && ((cell_at(&app, mp.x, mp.y.u64()).attrs & tui_term::ATTR_UNDERLINE) != 0));
+    tt := find_row(&app, "click to change (/model)") ?? 0;
+    check(st, "its tooltip sits above it", (tt != 0) && (tt < mp.y.u64()) && (cell_at(&app, col_of(&app, tt, "Model opus"), tt).bg == tui_term::COMMAND_PANEL_BG));
+    hover(&mut app, 2, 10);
+    frame(&mut app, 1002);
+    check(st, "leaving the pill removes the tooltip", find_row(&app, "click to change (/model)").is_none());
+    click(&mut app, mp.x + 1, mp.y.u64());
+    check(st, "clicking the model pill opens the model picker", picker_is(&app, .Model));
+    type_str(&mut app, "\x1b[27u");
+    frame(&mut app, 1003);
+    ep := pill(&app, .Effort) ?? panic("effort pill");
+    click(&mut app, ep.x, ep.y.u64());
+    check(st, "the effort pill opens the effort picker", picker_is(&app, .Effort));
+    type_str(&mut app, "\x1b[27u");
+    frame(&mut app, 1004);
+    ap := pill(&app, .Access) ?? panic("access pill");
+    click(&mut app, ap.x, ap.y.u64());
+    check(st, "the access pill opens the access picker", picker_is(&app, .Access));
+    type_str(&mut app, "\x1b[A\r");
+    check(st, "choosing manual approvals sets it", app.model.settings.values.access == 2);
+    frame(&mut app, 1005);
+    cp := pill(&app, .Cwd) ?? panic("cwd pill");
+    check(st, "the cwd pill is on the footer", cp.y == app.model.layout.footer_y);
+    click(&mut app, cp.x, cp.y.u64());
+    check(st, "the cwd pill opens the directory picker", picker_is(&app, .Directory));
+    type_str(&mut app, "\x1b[27u");
+    frame(&mut app, 1006);
+    sp := pill(&app, .Settings) ?? panic("settings pill");
+    click(&mut app, sp.x, sp.y.u64());
+    check(st, "the footer's settings glyph opens Settings", tag(&app) == 9);
+    type_str(&mut app, "\x1b[27u");
+    frame(&mut app, 1007);
+    kp := pill(&app, .KeyHints) ?? panic("keys pill");
+    click(&mut app, kp.x, kp.y.u64());
+    check(st, "the keys hint opens the palette", picker_is(&app, .CommandPalette));
+    type_str(&mut app, "\x1b[27u");
+    // The status pill interrupts a running turn.
+    app.session_id = sid();
+    app.ingest(&turn_event(&sid(), tui_widgets::TURN_RUNNING));
+    frame(&mut app, 1008);
+    st_pill := pill(&app, .Status) ?? panic("status pill");
+    click(&mut app, st_pill.x + 1, st_pill.y.u64());
+    check(st, "clicking the running status interrupts", last_cmd(&app) == borg_proto::Kind::CancelTurn.u8().u32());
+}
+
+// Thread find, link hover and click, and the right-click entry actions.
+fn find_links_actions(st: &mut Stats) {
+    mut app := scenario(80, 24);
+    for k in 30 {
+        app.model.items.push(tui_widgets::Item::message(.Assistant, 100 + k, f"filler {k}".bytes()));
+    }
+    frame(&mut app, 1000);
+    type_str(&mut app, "\x1b[102;5u");
+    frame(&mut app, 1001);
+    fy := app.model.layout.status_y.u64() - 1;
+    check(st, "Ctrl+F opens the find bar above the status row", app.model.find.is_some() && row(&app, fy).starts_with(" Find:"));
+    type_str(&mut app, "Here");
+    frame(&mut app, 1002);
+    hy := find_row(&app, "Here is code") ?? 99;
+    check(st, "the view jumps to the match, highlighted orange", (hy < app.model.layout.transcript_h.u64()) && (cell_at(&app, col_of(&app, hy, "Here"), hy).bg == tui_term::BORG_ORANGE) && row(&app, fy).find("1/1").is_some());
+    type_str(&mut app, "\x1b[27u");
+    frame(&mut app, 1003);
+    check(st, "Esc closes find", app.model.find.is_none() && !row(&app, fy).starts_with(" Find:"));
+
+    mut l := tui_app::AppController::new(80, 24);
+    l.model.settings.values.animations = false;
+    l.model.items.push(tui_widgets::Item::message(.Assistant, 1, "Read [the docs](https://example.com/docs) first."));
+    frame(&mut l, 1000);
+    ly := find_row(&l, "the docs") ?? 0;
+    lx := col_of(&l, ly, "the docs");
+    hover(&mut l, lx + 2, ly);
+    frame(&mut l, 1001);
+    check(st, "hovering a link lights it up", (l.model.hovered_link != 0) && (cell_at(&l, lx + 2, ly).fg == tui_term::LIGHT_CYAN) && ((cell_at(&l, lx + 2, ly).attrs & tui_term::ATTR_UNDERLINE) != 0));
+    check(st, "and shows its URL", find_row(&l, "https://example.com/docs").is_some());
+    hover(&mut l, 70, 15);
+    frame(&mut l, 1002);
+    check(st, "leaving the link drops the tooltip", (l.model.hovered_link == 0) && find_row(&l, "https://example.com/docs").is_none());
+    l.now_ms = 5000;
+    click(&mut l, lx + 2, ly);
+    check(st, "clicking a link without a browser copies it", l.clipboard == osc("https://example.com/docs"));
+
+    l.handle_event(mouse(.Down, .Right, 4, ly.u16()));
+    check(st, "right click opens the entry actions", picker_is(&l, .EntryActions) && (tag(&l) == 4));
+    l.clipboard.clear();
+    type_str(&mut l, "\r");
+    check(st, "Copy message copies the entry", (l.clipboard == osc("Read [the docs](https://example.com/docs) first.")) && l.model.picker.is_none());
+}
+
+// The cursor shape follows `cursor` and settings take effect as soon as borgd reports them.
+fn cursor_and_settings(st: &mut Stats) {
+    mut app := connected_app(88, 56);
+    transcript(&mut app);
+    first := frame(&mut app, 1000);
+    check(st, "underline cursor by default", first.ends_with("\x1b[4 q"));
+    app.model.settings.values.cursor = 1;
+    app.state.dirty.mark(tui_state::DIRTY_STATUS);
+    check(st, "bar cursor", frame(&mut app, 1001).ends_with("\x1b[6 q"));
+    welcome(&mut app);
+    answer(&mut app, "settings.get", "{\"horizontal_margin\":2,\"user_label\":\"me\",\"icons\":\"ascii\",\"show_footer\":false,\"cursor\":2,\"composer_max_height\":3}");
+    out := frame(&mut app, 1002);
+    v := &app.model.settings.values;
+    check(st, "settings.get applies at once", (v.icons == .Ascii) && (app.model.layout.x0 == 2) && (app.model.layout.footer_h == 0) && out.ends_with("\x1b[2 q") && find_row(&app, "│ me  ").is_some());
+    type_str(&mut app, "1\n2\n3\n4\n5");
+    frame(&mut app, 1003);
+    check(st, "composer_max_height caps the band", app.model.layout.composer_h == 5);
+    check(st, "ascii icons", find_row(&app, "mic").is_some());
+}
+
 fn proto_round_trip(st: &mut Stats) {
     mut app := tui_app::AppController::new(80, 24);
     app.session_id = sid();
@@ -602,6 +1122,8 @@ fn proto_round_trip(st: &mut Stats) {
     for k in 256 {
         token.push((k * 7 + 3).wrap_u8());
     }
+    // A chat, so the modal does not cover the composer.
+    app.model.items.push(tui_widgets::Item::message(.Assistant, 1, "working"));
     app.ingest(&approval_event(&sid(), &token));
     check(st, "ApprovalRequested opens the modal", tui_widgets::top_overlay(&app.state).0 == 1);
     check(st, "the exact 256-byte token is bound", match &app.model.approval { Some(a) => a.token == token, None => false });
@@ -612,7 +1134,7 @@ fn proto_round_trip(st: &mut Stats) {
     hr := find_row(&app, "risk HIGH") ?? 0;
     check(st, "HIGH risk LightRed", cell_at(&app, col_of(&app, hr, "HIGH"), hr).fg == tui_term::LIGHT_RED);
     check(st, "modal shows the summary", find_row(&app, "Run rm -rf build/").is_some());
-    check(st, "composer prompt marker turns to !", row(&app, 22).starts_with(" ! Allow · Y   Deny · N"));
+    check(st, "composer prompt marker turns to !", row(&app, app.model.layout.composer_y.u64() + 1).starts_with(" ! Allow · Y   Deny · N"));
     check(st, "keys go to the modal", { type_str(&mut app, "q"); app.state.composer.is_empty() });
     type_str(&mut app, "y");
     check(st, "y approves", (app.outbox.len() == 1) && (last_cmd(&app) == borg_proto::Kind::ApproveAction.u8().u32()) && app.model.approval.is_none());
@@ -644,6 +1166,7 @@ fn proto_round_trip(st: &mut Stats) {
     check(st, "short token rejected by the schema", rejected);
 
     // Committed blocks land in the transcript (by block id; re-commit replaces).
+    app.model.items.clear();
     app.ingest(&commit_event(&sid(), 9, "first"));
     app.ingest(&commit_event(&sid(), 9, "second"));
     app.ingest(&commit_event(&u8[4; 16], 10, "other session"));
@@ -1037,7 +1560,7 @@ fn settings_flow(st: &mut Stats) {
     app.model.models = ["claude-opus-5-5".bytes().copy(), "gpt-6-sol".bytes().copy()];
     app.outbox.clear();
     app.settings_action(.OpenModelPicker);
-    check(st, "OpenModelPicker opens the picker", tui_widgets::top_overlay(&app.state).0 == 3);
+    check(st, "OpenModelPicker opens the picker", picker_is(&app, .Model));
     type_str(&mut app, "\x1b[B\r");
     check(st, "choosing the default model sets it and the session", (param(&app, "settings.set", "value") == "gpt-6-sol") && has_cmd(&app, .ConfigureSession) && (app.model.header.model == "gpt-6-sol"));
     app.open_settings(false);
@@ -1052,20 +1575,22 @@ fn settings_flow(st: &mut Stats) {
     check(st, "/remote shows the summary", (app.model.notice == "Remote: relay online · 2 devices") && (app.model.settings.values.remote_summary == "relay online · 2 devices"));
     app.model.settings.values.efforts = ["low".bytes().copy(), "high".bytes().copy(), "xhigh".bytes().copy()];
     type_str(&mut app, "/effort\r");
-    check(st, "/effort lists the levels", app.model.notice == "Effort: xhigh · /effort low|high|xhigh");
+    n_eff := match &app.model.picker { Some(p) => p.options.len(), None => 0 };
+    sel_eff := match &app.model.picker { Some(p) => p.selected_id(), None => u8[] };
+    check(st, "/effort opens the levels the model offers", picker_is(&app, .Effort) && (n_eff == 3) && (sel_eff == "xhigh"));
+    type_str(&mut app, "\x1b[27u");
     type_str(&mut app, "/thinking max\r");
     check(st, "/thinking refuses a level the model lacks", app.model.notice == "This model has no effort max");
     app.outbox.clear();
     type_str(&mut app, "/effort low\r");
     check(st, "/effort <level> sets it", (param(&app, "settings.set", "key") == "effort") && (param(&app, "settings.set", "value") == "low"));
 
-    // The header's connection badge opens Settings.
+    // The launch screen's Settings button opens Settings.
     mut h := connected_app(80, 24);
-    header(&mut h);
     frame(&mut h, 1000);
-    bx := col_of(&h, 0, "LIVE");
-    h.handle_event(mouse(.Down, .Left, bx, 0));
-    check(st, "clicking the connection badge opens Settings", tui_widgets::top_overlay(&h.state).0 == 9);
+    sb := pill(&h, .Settings) ?? panic("settings button");
+    click(&mut h, sb.x + 2, sb.y.u64());
+    check(st, "clicking the Settings button opens Settings", tui_widgets::top_overlay(&h.state).0 == 9);
 }
 
 fn sign_in_flow(st: &mut Stats) {
@@ -1089,7 +1614,7 @@ fn sign_in_flow(st: &mut Stats) {
     answer(&mut app, "login.poll", "{\"active\":true,\"lane\":\"openai\",\"events\":[]}");
     check(st, "polling continues while it runs", app.login_poll_ms == 10900 + tui_app::LOGIN_POLL_MS);
     type_str(&mut app, "\x1b[121;5u");
-    check(st, "Ctrl+Y copies the link", app.clipboard == tui_widgets::osc52("https://auth.openai.com/codex/device", false));
+    check(st, "Ctrl+Y copies the link", app.clipboard == osc("https://auth.openai.com/codex/device"));
     type_str(&mut app, "\x1b[27u");
     check(st, "Esc hides the view; the sign-in keeps running", (tui_widgets::top_overlay(&app.state).0 == 9) && app.model.settings.values.sign_in.active);
     app.tick(11300);
@@ -1129,10 +1654,13 @@ fn dictation(st: &mut Stats) {
     answer(&mut app, "dictation.start", "{\"recording_id\":\"rec-1\"}");
     check(st, "the recording id is kept", app.recording_id == "rec-1");
     frame(&mut app, 5100);
-    check(st, "recording indicator LightRed ■", (row(&app, 21).ends_with("■")) && (cell_at(&app, 76, 21).fg == tui_term::LIGHT_RED));
-    y := app.model.layout.composer_y;
-    app.handle_event(mouse(.Down, .Left, 77, y));
-    app.handle_event(mouse(.Up, .Left, 77, y));
+    mb := tui_widgets::dictation_button(app.model.layout) ?? panic("mic");
+    check(st, "recording indicator LightRed ■", (cell_at(&app, mb.x + 2, mb.y.u64()).codepoint == 9632) && (cell_at(&app, mb.x + 2, mb.y.u64()).fg == tui_term::LIGHT_RED));
+    hover(&mut app, mb.x + 3, mb.y.u64());
+    frame(&mut app, 5101);
+    check(st, "hovered mic: black on the state colour", (cell_at(&app, mb.x, mb.y.u64()).bg == tui_term::LIGHT_RED) && (cell_at(&app, mb.x + 2, mb.y.u64()).fg == tui_term::BLACK));
+    app.handle_event(mouse(.Down, .Left, mb.x + 3, mb.y));
+    app.handle_event(mouse(.Up, .Left, mb.x + 3, mb.y));
     check(st, "a click on the mic stops and transcribes", (param(&app, "dictation.stop", "recording_id") == "rec-1") && (app.model.dictation == .Transcribing));
     type_str(&mut app, "note");
     answer(&mut app, "dictation.stop", "{\"text\":\" hello world \"}");
@@ -1140,10 +1668,10 @@ fn dictation(st: &mut Stats) {
     type_str(&mut app, "\x1b[122;5u");
     check(st, "one Ctrl+Z removes the whole dictation", app.state.composer.text == "note");
 
-    // Errors put the mic back; Alt+V is the legacy-terminal key.
+    // Errors put the mic back.
     app.outbox.clear();
-    type_str(&mut app, "\x1bv");
-    check(st, "Alt+V starts recording when ready", (count_calls(&app, "dictation.start") == 1) && (app.model.dictation == .Recording));
+    type_str(&mut app, "\x1b[118;9u");
+    check(st, "Super+V starts recording when ready", (count_calls(&app, "dictation.start") == 1) && (app.model.dictation == .Recording));
     refuse(&mut app, "dictation.start", "no audio recorder available");
     check(st, "a failed start returns to idle with the reason", (app.model.dictation == .Idle) && (app.model.notice == "Dictation: no audio recorder available") && app.model.notice_warn);
     app.outbox.clear();
@@ -1182,6 +1710,7 @@ fn undo_and_ultrathink(st: &mut Stats) {
     check(st, "and Ctrl+Z brings the draft back", app.state.composer.text == "hello world");
 
     mut u := tui_app::AppController::new(80, 24);
+    u.model.items.push(tui_widgets::Item::message(.Assistant, 1, "hi"));
     u.model.header.model = "claude-opus-5-5".bytes().copy();
     frame(&mut u, 1000);
     check(st, "idle composer: no wake", u.next_timeout(1000) == -1);
@@ -1189,7 +1718,7 @@ fn undo_and_ultrathink(st: &mut Stats) {
     check(st, "ultrathink found in the draft", (u.model.ultrathink.len() == 1) && (u.model.ultrathink[0].start == 7) && (u.model.ultrathink[0].end == 17));
     check(st, "the shimmer wakes at the next 50 ms frame", u.next_timeout(1000) == 50);
     frame(&mut u, 1000);
-    check(st, "the hint sits above the message", row(&u, 21).starts_with("   Deeper reasoning requested for this turn"));
+    check(st, "the hint takes the footer's left side", row(&u, 23).starts_with(" Deeper reasoning requested for this turn") && (cell_at(&u, 1, 23).fg == tui_term::GRAY));
     a := frame(&mut u, 1300);
     check(st, "the crest moves on the next frames", a.len() != 0);
     frame(&mut u, 2100);
@@ -1218,7 +1747,7 @@ fn pairing(st: &mut Stats) {
     check(st, "the card is the QR code with light modules as blocks", (rows.len() > 10) && rows[1].starts_with("███") && card.ends_with("borg-pair://v2/AAAA"));
     frame(&mut app, 1000);
     qr := find_row(&app, "Scan with the Borg app") ?? 0;
-    check(st, "the card renders unwrapped", (qr != 0) && (row(&app, qr + 1).trim() == rows[1].trim()) && (cell_at(&app, 3, qr + 1).fg == tui_term::YELLOW));
+    check(st, "the card renders unwrapped", (qr != 0) && (row(&app, qr + 1).trim() == rows[1].trim()) && (cell_at(&app, col_of(&app, qr + 1, "█"), qr + 1).fg == tui_term::GRAY));
 }
 
 fn images(st: &mut Stats) {
@@ -1233,7 +1762,7 @@ fn images(st: &mut Stats) {
     im.text = "screenshot.png".bytes().copy();
     app.model.items.push(im);
     frame(&mut app, 1000);
-    check(st, "image placeholder tile with LightCyan gutter", (row(&app, 1) == "▌ [image 320×160]") && (row(&app, 9) == "  screenshot.png") && (cell_at(&app, 0, 1).fg == tui_term::LIGHT_CYAN));
+    check(st, "image card: header, tile rows, caption", row(&app, 0).starts_with("▌ IMAGE") && (row(&app, 1).len() == 0) && (row(&app, 9) == "  [image 320×160] screenshot.png") && (cell_at(&app, 0, 0).fg == tui_term::LIGHT_CYAN));
     check(st, "image slot recorded for protocol emission", (app.model.image_slots.len() == 1) && (app.model.image_slots[0].x == 2) && (app.model.image_slots[0].y == 1) && (app.model.image_slots[0].cols == 32) && (app.model.image_slots[0].rows == 8));
     check(st, "undecodable bytes emit nothing", tui_widgets::image_escape("not an image", .Kitty, 10, 5).len() == 0);
 }
@@ -1244,6 +1773,139 @@ fn args(list: &[&str]) -> u8[][] {
         out.push(a.bytes().copy());
     }
     return out;
+}
+
+fn export_flow(st: &mut Stats) {
+    mut app := tui_app::AppController::new(88, 56);
+    app.session_id = sid();
+    app.model.cwd = "/tmp".bytes().copy();
+    app.model.home = "/home/tester".bytes().copy();
+    app.model.header.title = "Export smoke session".bytes().copy();
+    app.model.header.provider = "anthropic".bytes().copy();
+    app.model.header.model = "claude-opus-5-5".bytes().copy();
+    app.model.settings.values.effort = "high".bytes().copy();
+    mut secret_prompt := "Please audit /home/tester/app with sk-ant-".bytes().copy();
+    secret_prompt.append("secret1234567890");
+    app.model.items.push(tui_widgets::Item::message(.User, 1, &secret_prompt));
+    mut th := tui_widgets::Item::message(.Thinking, 2, "Checking files carefully.");
+    th.streaming = false;
+    app.model.items.push(th);
+    mut tl := tui_widgets::Item::tool(3, "read_file", "main.grl", borg_proto::TOOL_STATUS_SUCCEEDED);
+    tl.output = "fn main() {}".bytes().copy();
+    tl.streaming = false;
+    app.model.items.push(tl);
+    mut asst := tui_widgets::Item::message(.Assistant, 4, "All clear.");
+    asst.streaming = false;
+    app.model.items.push(asst);
+    frame(&mut app, 10);
+
+    // 1. Slash autocomplete & command palette expose /export.
+    auto := tui_chrome::slash_autocomplete_options("/exp");
+    check(st, "export slash autocomplete", (auto.len() == 1) && (auto[0].id == "/export"));
+    mut in_pal := false;
+    for o in &tui_chrome::command_palette_options() {
+        if o.id == "/export" {
+            in_pal = true;
+        }
+    }
+    check(st, "export in command palette", in_pal);
+
+    // 2. Bare /export opens modal, draws it, and Esc closes it.
+    app.run_slash("/export");
+    (tag0, _) := tui_widgets::top_overlay(&app.state);
+    check(st, "bare /export opens modal", tag0 == 12);
+    frame(&mut app, 20);
+    check(st, "export modal renders title and options", find_row(&app, "Export Transcript").is_some() && find_row(&app, "Include thinking").is_some());
+    // Toggle sanitize via mouse click on its hit row, then click Copy.
+    mut copy_x: u16 = 0;
+    mut copy_y: u16 = 0;
+    mut san_x: u16 = 0;
+    mut san_y: u16 = 0;
+    for h in &app.model.export_modal.hits {
+        if (h.kind == .Row) && (h.index == tui_export::FOCUS_SANITIZE) {
+            san_x = h.rect.x + 1;
+            san_y = h.rect.y;
+        } else if (h.kind == .Action) && (h.index == tui_export::ACTION_COPY) {
+            copy_x = h.rect.x + 1;
+            copy_y = h.rect.y;
+        }
+    }
+    check(st, "export modal records mouse hits", (san_y != 0) && (copy_y != 0));
+    click(&mut app, san_x, san_y.u64());
+    check(st, "export modal mouse toggles sanitize", app.model.export_modal.options.sanitize);
+    click(&mut app, copy_x, copy_y.u64());
+    (tag1, _) := tui_widgets::top_overlay(&app.state);
+    check(st, "export modal Copy closes overlay", tag1 == 0);
+    check(st, "export modal Copy emits OSC 52 and copy notice", (app.clipboard.len() > 0) && app.model.notice_copy && app.model.notice.find("Copied Markdown").is_some());
+
+    // 3. Direct /export <path> --no-thinking --sanitize writes Markdown file.
+    md_path := "/tmp/borg2-tui-app-export-test.md".bytes().copy();
+    app.run_slash("/export /tmp/borg2-tui-app-export-test.md --no-thinking --sanitize");
+    mut md_bytes := u8[];
+    match fs::read(&md_path) {
+        b: u8[] => { md_bytes = b; },
+        e: fs::Error => { _ := e; }
+    }
+    check(st, "direct /export wrote markdown file", md_bytes.find("# Export smoke session").is_some() && md_bytes.find("All clear.").is_some());
+    check(st, "direct /export honored --no-thinking", md_bytes.find("Checking files carefully.").is_none());
+    check(st, "direct /export honored --sanitize", md_bytes.find("sk-ant-secret").is_none() && md_bytes.find("~/app").is_some());
+    match fs::remove_file(&md_path) {
+        e: fs::Error => { _ := e; },
+        _ => {}
+    }
+
+    // 4. Direct /export --json <path> writes valid JSON.
+    js_path := "/tmp/borg2-tui-app-export-test.json".bytes().copy();
+    app.run_slash("/export --json /tmp/borg2-tui-app-export-test.json");
+    mut js_bytes := u8[];
+    match fs::read(&js_path) {
+        b: u8[] => { js_bytes = b; },
+        e: fs::Error => { _ := e; }
+    }
+    check(st, "direct /export --json wrote json", js_bytes.find("\"version\": 1").is_some() && js_bytes.find("\"entries\"").is_some() && js_bytes.find("All clear.").is_some());
+    match fs::remove_file(&js_path) {
+        e: fs::Error => { _ := e; },
+        _ => {}
+    }
+
+    // 4b. Daemon SystemNotice(code="user_prompt") maps to ItemKind::User and coalesces with optimistic send_prompt.
+    mut uapp := tui_app::AppController::new(88, 56);
+    uapp.session_id = sid();
+    uapp.send_prompt("hello borg 2");
+    check(st, "optimistic prompt creates 1 user item", (uapp.model.items.len() == 1) && (uapp.model.items[0].kind == .User) && (uapp.model.items[0].block_id == 0));
+    mut ub := borg_proto::Builder::new();
+    ur := borg_proto::RenderBlockCommitBuilder::init_root(&mut ub) ?? panic("init");
+    ur.set_session_id(&mut ub, &sid()) ?? panic("sid");
+    ur.set_block_id(&mut ub, 77) ?? panic("bid");
+    ur.set_seq(&mut ub, 1) ?? panic("seq");
+    ur.set_turn_id(&mut ub, 1) ?? panic("turn");
+    ublk := ur.init_block(&mut ub) ?? panic("block");
+    un := ublk.init_system_notice(&mut ub) ?? panic("notice");
+    un.set_level(&mut ub, borg_proto::NoticeLevel(borg_proto::NOTICE_LEVEL_INFO)) ?? panic("level");
+    un.set_code(&mut ub, "user_prompt") ?? panic("code");
+    un.set_text(&mut ub, "hello borg 2") ?? panic("text");
+    ub.finish(borg_proto::Kind::RenderBlockCommit.u8().u64()) ?? panic("finish");
+    mut uev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockCommit.u32());
+    uev.session_id = sid();
+    uev.block_id = 77;
+    uev.capnp = ub.bytes().copy();
+    uapp.ingest(&uev);
+    check(st, "user_prompt notice coalesces into single User item with daemon block_id", (uapp.model.items.len() == 1) && (uapp.model.items[0].kind == .User) && (uapp.model.items[0].block_id == 77));
+
+    // 5. Direct /export --editor queues pending_editor temp file with cleanup.
+    app.run_slash("/export --editor");
+    check(st, "/export --editor sets pending_editor", (app.pending_editor.len() != 0) && app.pending_editor_cleanup);
+    mut ed_exists := false;
+    match fs::read(&app.pending_editor) {
+        b: u8[] => { ed_exists = b.find("All clear.").is_some(); },
+        e: fs::Error => { _ := e; }
+    }
+    check(st, "/export --editor wrote temp file", ed_exists);
+    match fs::remove_file(&app.pending_editor) {
+        e: fs::Error => { _ := e; },
+        _ => {}
+    }
+    app.pending_editor.clear();
 }
 
 fn cli(st: &mut Stats) {
@@ -1311,12 +1973,20 @@ fn cli(st: &mut Stats) {
 
 fn main() -> u64 {
     mut st := Stats { passed: 0, failed: 0 };
-    golden_80x24(&mut st);
-    golden_160x48(&mut st);
-    golden_cards(&mut st);
+    launch_88x56(&mut st);
+    launch_130x48(&mut st);
+    chat_88x56(&mut st);
+    runs_and_cards(&mut st);
     idle_and_redraw(&mut st);
     mouse_tests(&mut st);
+    selection_tests(&mut st);
+    composer_selection(&mut st);
+    paste_and_drafts(&mut st);
     keys_and_slash(&mut st);
+    pickers(&mut st);
+    pills_and_tooltips(&mut st);
+    find_links_actions(&mut st);
+    cursor_and_settings(&mut st);
     proto_round_trip(&mut st);
     client_smoke(&mut st);
     rpc_client(&mut st);
@@ -1326,6 +1996,7 @@ fn main() -> u64 {
     undo_and_ultrathink(&mut st);
     pairing(&mut st);
     images(&mut st);
+    export_flow(&mut st);
     cli(&mut st);
     println(f"tui_app_test: {st.passed} passed, {st.failed} failed");
     if st.failed != 0 {

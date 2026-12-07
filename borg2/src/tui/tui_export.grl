@@ -1,0 +1,1971 @@
+module tui_export;
+use fs;
+use json;
+use strings;
+use time;
+use tui_term;
+use tui_render;
+use tui_chrome;
+
+// Session transcript exporter (`/export`, OpenCode-style): formats the current conversation as
+// Markdown or structured JSON with configurable thinking, tool details, metadata, and secret
+// sanitization, plus an OG-styled interactive modal supporting file export, clipboard copy, and
+// opening in `$EDITOR` (with optional open-without-saving).
+
+pub const NO_HIT: u64 = 18446744073709551615;
+
+pub const FOCUS_FILENAME: u64 = 0;
+pub const FOCUS_FORMAT: u64 = 1;
+pub const FOCUS_THINKING: u64 = 2;
+pub const FOCUS_TOOLS: u64 = 3;
+pub const FOCUS_METADATA: u64 = 4;
+pub const FOCUS_SANITIZE: u64 = 5;
+pub const FOCUS_OPEN_UNSAVED: u64 = 6;
+pub const FOCUS_ACTIONS: u64 = 7;
+pub const FOCUS_COUNT: u64 = 8;
+
+pub const ACTION_EXPORT: u64 = 0;
+pub const ACTION_COPY: u64 = 1;
+pub const ACTION_EDITOR: u64 = 2;
+pub const ACTION_CANCEL: u64 = 3;
+pub const ACTION_COUNT: u64 = 4;
+
+pub enum ExportFormat: u8 {
+    Markdown = 0,
+    Json = 1
+}
+
+pub struct ExportOptions {
+    pub format: ExportFormat,
+    pub include_thinking: bool,
+    pub include_tool_details: bool,
+    pub include_metadata: bool,
+    pub sanitize: bool,
+    pub open_without_saving: bool
+}
+
+impl ExportOptions {
+    pub fn defaults() -> ExportOptions {
+        return ExportOptions {
+            format: .Markdown,
+            include_thinking: true,
+            include_tool_details: true,
+            include_metadata: true,
+            sanitize: false,
+            open_without_saving: false
+        };
+    }
+
+    pub fn dup(&self) -> ExportOptions {
+        return ExportOptions {
+            format: self.format,
+            include_thinking: self.include_thinking,
+            include_tool_details: self.include_tool_details,
+            include_metadata: self.include_metadata,
+            sanitize: self.sanitize,
+            open_without_saving: self.open_without_saving
+        };
+    }
+}
+
+pub struct ExportSessionMeta {
+    pub session_id: u8[],
+    pub title: u8[],
+    pub provider: u8[],
+    pub model: u8[],
+    pub effort: u8[],
+    pub cwd: u8[],
+    pub exported_at: u8[],
+    pub input_tokens: u64,
+    pub output_tokens: u64
+}
+
+impl ExportSessionMeta {
+    pub fn empty() -> ExportSessionMeta {
+        return ExportSessionMeta {
+            session_id: u8[],
+            title: u8[],
+            provider: u8[],
+            model: u8[],
+            effort: u8[],
+            cwd: u8[],
+            exported_at: u8[],
+            input_tokens: 0,
+            output_tokens: 0
+        };
+    }
+}
+
+pub struct ExportResult {
+    pub content: u8[],
+    pub lines: u64,
+    pub bytes: u64
+}
+
+pub enum ExportCmdMode: u8 {
+    OpenModal = 0,
+    SaveFile = 1,
+    CopyClipboard = 2,
+    OpenEditor = 3,
+    Error = 4
+}
+
+pub struct ParsedExportCmd {
+    pub mode: ExportCmdMode,
+    pub options: ExportOptions,
+    pub path: u8[],
+    pub error: u8[]
+}
+
+pub enum ExportModalAction: u8 {
+    Idle = 0,
+    Redraw = 1,
+    Cancel = 2,
+    SaveFile = 3,
+    CopyClipboard = 4,
+    OpenEditor = 5
+}
+
+pub enum ExportHitKind: u8 {
+    Row = 0,
+    Action = 1,
+    FormatMd = 2,
+    FormatJson = 3
+}
+
+pub struct ExportModalHit {
+    pub kind: ExportHitKind,
+    pub index: u64,
+    pub rect: tui_chrome::Rect
+}
+
+pub struct ExportModalState {
+    pub open: bool,
+    pub options: ExportOptions,
+    pub filename: u8[],
+    pub filename_cursor: u64,
+    pub filename_edited: bool,
+    pub focus: u64,
+    pub action_idx: u64,
+    pub hovered_focus: u64,
+    pub hovered_action: u64,
+    pub panel_rect: tui_chrome::Rect,
+    pub hits: ExportModalHit[],
+    pub entry_count: u64,
+    pub error: u8[]
+}
+
+impl ExportModalState {
+    pub fn new() -> ExportModalState {
+        return ExportModalState {
+            open: false,
+            options: ExportOptions::defaults(),
+            filename: u8[],
+            filename_cursor: 0,
+            filename_edited: false,
+            focus: FOCUS_ACTIONS,
+            action_idx: ACTION_EXPORT,
+            hovered_focus: NO_HIT,
+            hovered_action: NO_HIT,
+            panel_rect: tui_chrome::Rect { x: 0, y: 0, w: 0, h: 0 },
+            hits: ExportModalHit[],
+            entry_count: 0,
+            error: u8[]
+        };
+    }
+
+    // Opens the modal while remembering the user's previous export toggles.
+    pub fn open_for(&mut self, meta: &ExportSessionMeta, entry_count: u64) {
+        self.open = true;
+        self.filename = default_filename(meta, self.options.format);
+        self.filename_cursor = self.filename.len();
+        self.filename_edited = false;
+        self.focus = FOCUS_ACTIONS;
+        self.action_idx = ACTION_EXPORT;
+        self.hovered_focus = NO_HIT;
+        self.hovered_action = NO_HIT;
+        self.entry_count = entry_count;
+        self.error = u8[];
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.hovered_focus = NO_HIT;
+        self.hovered_action = NO_HIT;
+        self.hits = ExportModalHit[];
+        self.error = u8[];
+    }
+}
+
+// ---- byte & string helpers ----
+
+fn push_u64(out: &mut u8[], val: u64) {
+    if val == 0 {
+        out.push(48);
+        return;
+    }
+    mut n := val;
+    mut tmp := u8[];
+    while n > 0 {
+        tmp.push((48 + n % 10).u8());
+        n /= 10;
+    }
+    mut i := tmp.len();
+    while i > 0 {
+        i -= 1;
+        out.push(tmp[i]);
+    }
+}
+
+fn push_u64_pad2(out: &mut u8[], n: u64) {
+    if n < 10 {
+        out.push(48);
+    }
+    push_u64(out, n);
+}
+
+fn push_u64_pad4(out: &mut u8[], n: u64) {
+    if n < 1000 {
+        out.push(48);
+    }
+    if n < 100 {
+        out.push(48);
+    }
+    if n < 10 {
+        out.push(48);
+    }
+    push_u64(out, n);
+}
+
+fn is_ascii_space(b: u8) -> bool {
+    return (b == 32) || (b == 9) || (b == 10) || (b == 13);
+}
+
+fn is_ascii_alnum(b: u8) -> bool {
+    return ((b >= 48) && (b <= 57)) || ((b >= 65) && (b <= 90)) || ((b >= 97) && (b <= 122));
+}
+
+fn to_lower_ascii(b: u8) -> u8 {
+    if (b >= 65) && (b <= 90) {
+        return b + 32;
+    }
+    return b;
+}
+
+fn bytes_eq_ci(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in a.len() {
+        if to_lower_ascii(a[i]) != to_lower_ascii(b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn ends_with_ci(s: &[u8], suffix: &[u8]) -> bool {
+    if s.len() < suffix.len() {
+        return false;
+    }
+    return bytes_eq_ci(&s[s.len() - suffix.len()..], suffix);
+}
+
+fn starts_with_bytes(s: &[u8], prefix: &[u8]) -> bool {
+    if s.len() < prefix.len() {
+        return false;
+    }
+    for i in prefix.len() {
+        if s[i] != prefix[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn trim_bytes(s: &[u8]) -> &[u8] {
+    mut a: u64 = 0;
+    mut b := s.len();
+    while (a < b) && is_ascii_space(s[a]) {
+        a += 1;
+    }
+    while (b > a) && is_ascii_space(s[b - 1]) {
+        b -= 1;
+    }
+    return &s[a..b];
+}
+
+fn count_lines(s: &[u8]) -> u64 {
+    if s.len() == 0 {
+        return 0;
+    }
+    mut n: u64 = 1;
+    for i in s.len() {
+        if (s[i] == 10) && (i + 1 < s.len()) {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+// Civil calendar conversion from Unix seconds (Howard Hinnant's algorithm) -> `YYYY-MM-DD HH:MM:SS UTC`.
+pub fn format_utc_timestamp(unix_secs: u64) -> u8[] {
+    days := unix_secs / 86400;
+    rem := unix_secs % 86400;
+    hh := rem / 3600;
+    mm := (rem % 3600) / 60;
+    ss := rem % 60;
+
+    z := days.i64() + 719468;
+    mut era: i64 = 0;
+    if z >= 0 {
+        era = z / 146097;
+    } else {
+        era = (z - 146096) / 146097;
+    }
+    doe := (z - era * 146097).u64();
+    yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    mut y := yoe.i64() + era * 400;
+    doy := doe - (365 * yoe + yoe / 4 - yoe / 100);
+    mp := (5 * doy + 2) / 153;
+    d := doy - (153 * mp + 2) / 5 + 1;
+    mut m: u64 = 0;
+    if mp < 10 {
+        m = mp + 3;
+    } else {
+        m = mp - 9;
+    }
+    if m <= 2 {
+        y += 1;
+    }
+
+    mut out := u8[];
+    push_u64_pad4(&mut out, y.u64());
+    out.push(45);
+    push_u64_pad2(&mut out, m);
+    out.push(45);
+    push_u64_pad2(&mut out, d);
+    out.push(32);
+    push_u64_pad2(&mut out, hh);
+    out.push(58);
+    push_u64_pad2(&mut out, mm);
+    out.push(58);
+    push_u64_pad2(&mut out, ss);
+    out.append(" UTC".bytes());
+    return out;
+}
+
+pub fn now_utc_timestamp() -> u8[] {
+    secs := time::unix_seconds();
+    if secs == 0 {
+        return u8[];
+    }
+    return format_utc_timestamp(secs);
+}
+
+// ---- filenames and paths ----
+
+pub fn format_extension(fmt: ExportFormat) -> u8[] {
+    match fmt {
+        .Markdown => { return ".md".bytes().copy(); },
+        .Json => { return ".json".bytes().copy(); }
+    }
+}
+
+fn slugify(src: &[u8], max_len: u64) -> u8[] {
+    mut out := u8[];
+    mut last_dash := true;
+    for i in src.len() {
+        b := src[i];
+        if is_ascii_alnum(b) {
+            out.push(to_lower_ascii(b));
+            last_dash = false;
+        } else if !last_dash && (out.len() > 0) {
+            out.push(45);
+            last_dash = true;
+        }
+        if out.len() >= max_len {
+            break;
+        }
+    }
+    while (out.len() > 0) && (out[out.len() - 1] == 45) {
+        out.pop();
+    }
+    return out;
+}
+
+// OpenCode-style filename: `session-<slug>.md` or `session-<slug>.json`.
+pub fn default_filename(meta: &ExportSessionMeta, fmt: ExportFormat) -> u8[] {
+    mut slug := slugify(&meta.title, 40);
+    if slug.len() == 0 {
+        mut id_len := meta.session_id.len();
+        if id_len > 8 {
+            id_len = 8;
+        }
+        if id_len > 0 {
+            slug = slugify(&meta.session_id[..id_len], 12);
+        }
+    }
+    if slug.len() == 0 {
+        slug.append("transcript".bytes());
+    }
+    mut out := u8[];
+    out.append("session-".bytes());
+    out.append(&slug);
+    out.append(&format_extension(fmt));
+    return out;
+}
+
+// Swaps a trailing `.md` / `.markdown` / `.json` suffix to match `fmt`.
+pub fn swap_filename_extension(name: &[u8], fmt: ExportFormat) -> u8[] {
+    mut stem_end := name.len();
+    if ends_with_ci(name, ".markdown".bytes()) {
+        stem_end = name.len() - 9;
+    } else if ends_with_ci(name, ".json".bytes()) {
+        stem_end = name.len() - 5;
+    } else if ends_with_ci(name, ".md".bytes()) {
+        stem_end = name.len() - 3;
+    } else {
+        return name.copy();
+    }
+    mut out := name[..stem_end].copy();
+    out.append(&format_extension(fmt));
+    return out;
+}
+
+pub fn resolve_export_path(cwd: &[u8], filename: &[u8], open_without_saving: bool, fmt: ExportFormat, home_dir: &[u8]) -> u8[] {
+    trimmed := trim_bytes(filename);
+    mut target := trimmed.copy();
+    if target.len() == 0 {
+        target.append("session-transcript".bytes());
+        target.append(&format_extension(fmt));
+    }
+    if open_without_saving {
+        // Put unsaved editor buffers in /tmp using just the basename so the project cwd stays clean.
+        mut base_start: u64 = 0;
+        for i in target.len() {
+            if target[i] == 47 {
+                base_start = i + 1;
+            }
+        }
+        mut base := target[base_start..].copy();
+        if base.len() == 0 {
+            base.append("session-transcript".bytes());
+            base.append(&format_extension(fmt));
+        }
+        mut tmp := u8[];
+        tmp.append("/tmp/borg-export-".bytes());
+        tmp.append(&base);
+        return tmp;
+    }
+    if target[0] == 47 {
+        return target;
+    }
+    if (target.len() >= 2) && (target[0] == 126) && (target[1] == 47) && (home_dir.len() > 0) {
+        mut expanded := home_dir.copy();
+        if (expanded.len() > 0) && (expanded[expanded.len() - 1] == 47) {
+            expanded.pop();
+        }
+        expanded.append(&target[1..]);
+        return expanded;
+    }
+    if cwd.len() == 0 {
+        return target;
+    }
+    return fs::join(cwd, &target).to_bytes();
+}
+
+pub fn write_export_file(path: &[u8], content: &[u8]) -> u8[] {
+    if path.len() == 0 {
+        return "export path is empty".bytes().copy();
+    }
+    // Create parent directory if present.
+    mut last_slash := NO_HIT;
+    for i in path.len() {
+        if path[i] == 47 {
+            last_slash = i;
+        }
+    }
+    if (last_slash != NO_HIT) && (last_slash > 0) {
+        parent := &path[..last_slash];
+        match fs::create_dir_all(parent) {
+            e: fs::Error => {
+                return "failed to create export directory".bytes().copy();
+            },
+            _ => {}
+        }
+    }
+    match fs::write_atomic(path, content) {
+        e: fs::Error => {
+            return "failed to write export file".bytes().copy();
+        },
+        _ => { return u8[]; }
+    }
+}
+
+// ---- /export slash command argument parser ----
+
+fn split_shell_tokens(raw: &[u8]) -> u8[][] {
+    mut out := u8[][];
+    mut i: u64 = 0;
+    n := raw.len();
+    while i < n {
+        while (i < n) && is_ascii_space(raw[i]) {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        mut tok := u8[];
+        mut quote: u8 = 0;
+        while i < n {
+            b := raw[i];
+            if quote != 0 {
+                if (b == 92) && (quote == 34) && (i + 1 < n) {
+                    i += 1;
+                    tok.push(raw[i]);
+                    i += 1;
+                    continue;
+                }
+                if b == quote {
+                    quote = 0;
+                    i += 1;
+                    continue;
+                }
+                tok.push(b);
+                i += 1;
+            } else {
+                if is_ascii_space(b) {
+                    break;
+                }
+                if (b == 34) || (b == 39) {
+                    quote = b;
+                    i += 1;
+                    continue;
+                }
+                if (b == 92) && (i + 1 < n) {
+                    i += 1;
+                    tok.push(raw[i]);
+                    i += 1;
+                    continue;
+                }
+                tok.push(b);
+                i += 1;
+            }
+        }
+        out.push(tok);
+    }
+    return out;
+}
+
+pub fn parse_export_args(raw_args: &[u8], base_opts: &ExportOptions) -> ParsedExportCmd {
+    tokens := split_shell_tokens(raw_args);
+    mut opts := base_opts.dup();
+    if tokens.len() == 0 {
+        return ParsedExportCmd { mode: .OpenModal, options: opts, path: u8[], error: u8[] };
+    }
+    mut copy_flag := false;
+    mut editor_flag := false;
+    mut explicit_fmt := false;
+    mut path := u8[];
+    mut i: u64 = 0;
+    while i < tokens.len() {
+        t := &tokens[i];
+        if (t == "--copy") || (t == "-c") {
+            copy_flag = true;
+        } else if (t == "--editor") || (t == "-e") {
+            editor_flag = true;
+        } else if (t == "--open-without-saving") || (t == "--unsaved") {
+            opts.open_without_saving = true;
+            editor_flag = true;
+        } else if (t == "--json") || (t == "-j") {
+            opts.format = .Json;
+            explicit_fmt = true;
+        } else if (t == "--md") || (t == "--markdown") {
+            opts.format = .Markdown;
+            explicit_fmt = true;
+        } else if (t == "--format") || (t == "-f") {
+            if i + 1 >= tokens.len() {
+                return ParsedExportCmd { mode: .Error, options: opts, path: u8[], error: "--format requires md or json".bytes().copy() };
+            }
+            i += 1;
+            v := &tokens[i];
+            if bytes_eq_ci(v, "json".bytes()) {
+                opts.format = .Json;
+                explicit_fmt = true;
+            } else if bytes_eq_ci(v, "md".bytes()) || bytes_eq_ci(v, "markdown".bytes()) {
+                opts.format = .Markdown;
+                explicit_fmt = true;
+            } else {
+                mut err := "unknown export format: ".bytes().copy();
+                err.append(v);
+                return ParsedExportCmd { mode: .Error, options: opts, path: u8[], error: err };
+            }
+        } else if t == "--no-thinking" {
+            opts.include_thinking = false;
+        } else if t == "--thinking" {
+            opts.include_thinking = true;
+        } else if t == "--no-tools" {
+            opts.include_tool_details = false;
+        } else if t == "--tools" {
+            opts.include_tool_details = true;
+        } else if (t == "--no-meta") || (t == "--no-metadata") {
+            opts.include_metadata = false;
+        } else if (t == "--meta") || (t == "--metadata") {
+            opts.include_metadata = true;
+        } else if t == "--sanitize" {
+            opts.sanitize = true;
+        } else if t == "--no-sanitize" {
+            opts.sanitize = false;
+        } else if (t == "--out") || (t == "-o") {
+            if i + 1 >= tokens.len() {
+                return ParsedExportCmd { mode: .Error, options: opts, path: u8[], error: "--out requires a file path".bytes().copy() };
+            }
+            i += 1;
+            path = tokens[i].copy();
+        } else if (t.len() > 0) && (t[0] == 45) {
+            mut err := "unknown /export option: ".bytes().copy();
+            err.append(t);
+            return ParsedExportCmd { mode: .Error, options: opts, path: u8[], error: err };
+        } else if path.len() == 0 {
+            path = t.copy();
+        } else {
+            return ParsedExportCmd { mode: .Error, options: opts, path: u8[], error: "unexpected extra path argument to /export".bytes().copy() };
+        }
+        i += 1;
+    }
+    if (path.len() > 0) && !explicit_fmt {
+        if ends_with_ci(&path, ".json".bytes()) {
+            opts.format = .Json;
+        } else if ends_with_ci(&path, ".md".bytes()) || ends_with_ci(&path, ".markdown".bytes()) {
+            opts.format = .Markdown;
+        }
+    }
+    if copy_flag {
+        return ParsedExportCmd { mode: .CopyClipboard, options: opts, path: path, error: u8[] };
+    }
+    if editor_flag {
+        return ParsedExportCmd { mode: .OpenEditor, options: opts, path: path, error: u8[] };
+    }
+    if path.len() > 0 {
+        return ParsedExportCmd { mode: .SaveFile, options: opts, path: path, error: u8[] };
+    }
+    // Flags-only (e.g. `/export --json --sanitize`): open modal pre-populated with those options.
+    return ParsedExportCmd { mode: .OpenModal, options: opts, path: u8[], error: u8[] };
+}
+
+// ---- secret & path sanitization ----
+
+fn is_token_char(b: u8) -> bool {
+    return is_ascii_alnum(b) || (b == 95) || (b == 45) || (b == 46) || (b == 47) || (b == 43) || (b == 61);
+}
+
+fn secret_prefix_len(src: &[u8], at: u64) -> u64 {
+    rest := &src[at..];
+    if starts_with_bytes(rest, "sk-ant-".bytes()) { return 7; }
+    if starts_with_bytes(rest, "sk-proj-".bytes()) { return 8; }
+    if starts_with_bytes(rest, "sk-or-".bytes()) { return 6; }
+    if starts_with_bytes(rest, "github_pat_".bytes()) { return 11; }
+    if starts_with_bytes(rest, "ghp_".bytes()) { return 4; }
+    if starts_with_bytes(rest, "gho_".bytes()) { return 4; }
+    if starts_with_bytes(rest, "ghu_".bytes()) { return 4; }
+    if starts_with_bytes(rest, "ghs_".bytes()) { return 4; }
+    if starts_with_bytes(rest, "xoxb-".bytes()) { return 5; }
+    if starts_with_bytes(rest, "xoxp-".bytes()) { return 5; }
+    if starts_with_bytes(rest, "AIza".bytes()) { return 4; }
+    if starts_with_bytes(rest, "sk-".bytes()) { return 3; }
+    return 0;
+}
+
+pub fn sanitize_text(src: &[u8], home_dir: &[u8]) -> u8[] {
+    mut home_len := home_dir.len();
+    while (home_len > 1) && (home_dir[home_len - 1] == 47) {
+        home_len -= 1;
+    }
+    clean_home := &home_dir[..home_len];
+    mut out := u8[];
+    mut i: u64 = 0;
+    n := src.len();
+    while i < n {
+        // 1. Replace home directory prefix with `~`.
+        if (home_len > 1) && starts_with_bytes(&src[i..], clean_home) {
+            after := i + home_len;
+            if (after == n) || (src[after] == 47) || is_ascii_space(src[after]) || (src[after] == 34) || (src[after] == 39) || (src[after] == 96) || (src[after] == 58) {
+                out.push(126);
+                i = after;
+                continue;
+            }
+        }
+        // 2. Redact `Bearer <token>`.
+        if (i + 7 < n) && bytes_eq_ci(&src[i..i + 7], "bearer ".bytes()) {
+            mut j := i + 7;
+            while (j < n) && (src[j] == 32) {
+                j += 1;
+            }
+            tok_start := j;
+            while (j < n) && is_token_char(src[j]) {
+                j += 1;
+            }
+            if j - tok_start >= 12 {
+                out.append("Bearer [REDACTED]".bytes());
+                i = j;
+                continue;
+            }
+        }
+        // 3. Redact known provider API key prefixes when followed by sufficient token chars.
+        plen := secret_prefix_len(src, i);
+        if (plen > 0) && ((i == 0) || !is_ascii_alnum(src[i - 1])) {
+            mut j := i + plen;
+            while (j < n) && is_token_char(src[j]) {
+                j += 1;
+            }
+            if j - i >= 16 {
+                out.append("[REDACTED]".bytes());
+                i = j;
+                continue;
+            }
+        }
+        out.push(src[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn maybe_sanitize(src: &[u8], sanitize: bool, home_dir: &[u8]) -> u8[] {
+    if !sanitize {
+        return src.copy();
+    }
+    return sanitize_text(src, home_dir);
+}
+
+// ---- Markdown formatting ----
+
+fn format_duration_ms(ms: u64) -> u8[] {
+    mut out := u8[];
+    if ms < 1000 {
+        return out;
+    }
+    tenths := ms / 100;
+    secs := tenths / 10;
+    frac := tenths % 10;
+    if secs >= 60 {
+        mins := secs / 60;
+        rem_s := secs % 60;
+        push_u64(&mut out, mins);
+        out.push(109);
+        if rem_s > 0 {
+            push_u64(&mut out, rem_s);
+            out.push(115);
+        }
+        return out;
+    }
+    push_u64(&mut out, secs);
+    if (secs < 10) && (frac > 0) {
+        out.push(46);
+        push_u64(&mut out, frac);
+    }
+    out.push(115);
+    return out;
+}
+
+fn entry_elapsed_ms(started_ms: u64, ended_ms: u64) -> u64 {
+    if (started_ms > 0) && (ended_ms > started_ms) {
+        return ended_ms - started_ms;
+    }
+    return 0;
+}
+
+fn tool_status_word(status: u16) -> u8[] {
+    if status == tui_render::TOOL_PENDING { return "pending".bytes().copy(); }
+    if status == tui_render::TOOL_RUNNING { return "running".bytes().copy(); }
+    if status == tui_render::TOOL_SUCCEEDED { return "ok".bytes().copy(); }
+    if status == tui_render::TOOL_FAILED { return "error".bytes().copy(); }
+    if status == tui_render::TOOL_CANCELLED { return "cancelled".bytes().copy(); }
+    if status == tui_render::TOOL_BACKGROUND { return "background".bytes().copy(); }
+    return "unknown".bytes().copy();
+}
+
+fn agent_status_word(status: u16) -> u8[] {
+    if status == tui_render::AGENT_RUNNING { return "running".bytes().copy(); }
+    if status == tui_render::AGENT_WAITING { return "waiting".bytes().copy(); }
+    if status == tui_render::AGENT_DONE { return "done".bytes().copy(); }
+    if status == tui_render::AGENT_FAILED { return "failed".bytes().copy(); }
+    return "idle".bytes().copy();
+}
+
+fn goal_status_word(status: u16) -> u8[] {
+    if status == tui_render::GOAL_ACTIVE { return "active".bytes().copy(); }
+    if status == tui_render::GOAL_PAUSED { return "paused".bytes().copy(); }
+    if status == tui_render::GOAL_BLOCKED { return "blocked".bytes().copy(); }
+    if status == tui_render::GOAL_COMPLETE { return "complete".bytes().copy(); }
+    return "active".bytes().copy();
+}
+
+fn plan_checkbox(status: u8) -> u8[] {
+    if status == tui_render::PLAN_COMPLETED { return "- [x] ".bytes().copy(); }
+    if status == tui_render::PLAN_IN_PROGRESS { return "- [~] ".bytes().copy(); }
+    if status == tui_render::PLAN_BLOCKED { return "- [!] ".bytes().copy(); }
+    if status == tui_render::PLAN_AWAITING_REVIEW { return "- [?] ".bytes().copy(); }
+    return "- [ ] ".bytes().copy();
+}
+
+// Picks a backtick fence strictly longer than any consecutive backtick run in `body`.
+fn push_fenced_block(out: &mut u8[], lang: &[u8], body: &[u8]) {
+    mut max_run: u64 = 0;
+    mut cur_run: u64 = 0;
+    for i in body.len() {
+        if body[i] == 96 {
+            cur_run += 1;
+            if cur_run > max_run {
+                max_run = cur_run;
+            }
+        } else {
+            cur_run = 0;
+        }
+    }
+    mut fence_len: u64 = 3;
+    if max_run >= 3 {
+        fence_len = max_run + 1;
+    }
+    for _ in fence_len {
+        out.push(96);
+    }
+    out.append(lang);
+    out.push(10);
+    out.append(body);
+    if (body.len() == 0) || (body[body.len() - 1] != 10) {
+        out.push(10);
+    }
+    for _ in fence_len {
+        out.push(96);
+    }
+    out.push(10);
+}
+
+fn push_blockquote(out: &mut u8[], body: &[u8]) {
+    mut i: u64 = 0;
+    n := body.len();
+    if n == 0 {
+        return;
+    }
+    while i < n {
+        mut end := i;
+        while (end < n) && (body[end] != 10) {
+            end += 1;
+        }
+        mut line := &body[i..end];
+        if (line.len() > 0) && (line[line.len() - 1] == 13) {
+            line = &line[..line.len() - 1];
+        }
+        if line.len() == 0 {
+            out.append(">\n".bytes());
+        } else {
+            out.append("> ".bytes());
+            out.append(line);
+            out.push(10);
+        }
+        if end < n {
+            i = end + 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn map_tool_fence_lang(lang: &[u8]) -> u8[] {
+    if starts_with_bytes(lang, "diff".bytes()) {
+        return "diff".bytes().copy();
+    }
+    if (lang == "json") || (lang == "rust") || (lang == "python") || (lang == "bash") || (lang == "sh") || (lang == "ts") || (lang == "js") || (lang == "toml") || (lang == "yaml") || (lang == "sql") || (lang == "html") || (lang == "css") || (lang == "go") || (lang == "c") || (lang == "grail") {
+        return lang.copy();
+    }
+    if lang == "command" {
+        return "bash".bytes().copy();
+    }
+    return u8[];
+}
+
+pub fn format_markdown(entries: &[tui_render::RenderEntry], meta: &ExportSessionMeta, opts: &ExportOptions, home_dir: &[u8]) -> ExportResult {
+    mut out := u8[];
+
+    // Document title
+    title := maybe_sanitize(&meta.title, opts.sanitize, home_dir);
+    out.append("# ".bytes());
+    if title.len() > 0 {
+        out.append(&title);
+    } else {
+        out.append("Borg Session".bytes());
+    }
+    out.append("\n\n".bytes());
+
+    // Optional session metadata header
+    if opts.include_metadata {
+        mut any_meta := false;
+        if meta.session_id.len() > 0 {
+            out.append("**Session ID:** `".bytes());
+            out.append(&meta.session_id);
+            out.append("`  \n".bytes());
+            any_meta = true;
+        }
+        if meta.model.len() > 0 {
+            out.append("**Model:** `".bytes());
+            out.append(&meta.model);
+            out.append("`".bytes());
+            if meta.effort.len() > 0 {
+                out.append(" (".bytes());
+                out.append(&meta.effort);
+                out.append(")".bytes());
+            }
+            out.append("  \n".bytes());
+            any_meta = true;
+        }
+        if meta.cwd.len() > 0 {
+            cwd := maybe_sanitize(&meta.cwd, opts.sanitize, home_dir);
+            out.append("**Workspace:** `".bytes());
+            out.append(&cwd);
+            out.append("`  \n".bytes());
+            any_meta = true;
+        }
+        if (meta.input_tokens > 0) || (meta.output_tokens > 0) {
+            out.append("**Usage:** ".bytes());
+            push_u64(&mut out, meta.input_tokens);
+            out.append(" in / ".bytes());
+            push_u64(&mut out, meta.output_tokens);
+            out.append(" out tokens  \n".bytes());
+            any_meta = true;
+        }
+        if meta.exported_at.len() > 0 {
+            out.append("**Exported:** ".bytes());
+            out.append(&meta.exported_at);
+            out.append("  \n".bytes());
+            any_meta = true;
+        }
+        if any_meta {
+            out.append("\n---\n\n".bytes());
+        }
+    }
+
+    mut wrote_any := false;
+    for i in entries.len() {
+        e := &entries[i];
+        match e.kind {
+            .User => {
+                if wrote_any {
+                    out.append("\n---\n\n".bytes());
+                }
+                wrote_any = true;
+                out.append("## ".bytes());
+                if e.label.len() > 0 {
+                    lbl := maybe_sanitize(&e.label, opts.sanitize, home_dir);
+                    out.append(&lbl);
+                } else {
+                    out.append("User".bytes());
+                }
+                if opts.include_metadata && (e.time.len() > 0) {
+                    out.append(" (".bytes());
+                    out.append(&e.time);
+                    out.append(")".bytes());
+                }
+                out.append("\n\n".bytes());
+                if e.attachments.len() > 0 {
+                    out.append("_Attachments:_ ".bytes());
+                    for k in e.attachments.len() {
+                        if k > 0 {
+                            out.append(", ".bytes());
+                        }
+                        att := maybe_sanitize(&e.attachments[k], opts.sanitize, home_dir);
+                        out.push(96);
+                        out.append(&att);
+                        out.push(96);
+                    }
+                    out.append("\n\n".bytes());
+                }
+                body := maybe_sanitize(&e.text, opts.sanitize, home_dir);
+                out.append(&body);
+                out.append("\n".bytes());
+            },
+            .Assistant => {
+                if wrote_any {
+                    out.append("\n---\n\n".bytes());
+                }
+                wrote_any = true;
+                out.append("## ".bytes());
+                if e.label.len() > 0 {
+                    lbl := maybe_sanitize(&e.label, opts.sanitize, home_dir);
+                    out.append(&lbl);
+                } else {
+                    out.append("Assistant".bytes());
+                }
+                if opts.include_metadata {
+                    dur := format_duration_ms(entry_elapsed_ms(e.started_ms, e.ended_ms));
+                    has_meta := e.meta.len() > 0;
+                    has_dur := dur.len() > 0;
+                    has_time := e.time.len() > 0;
+                    if has_meta || has_dur || has_time {
+                        out.append(" (".bytes());
+                        mut first := true;
+                        if has_meta {
+                            out.append(&e.meta);
+                            first = false;
+                        }
+                        if has_dur {
+                            if !first { out.append(" · ".bytes()); }
+                            out.append(&dur);
+                            first = false;
+                        }
+                        if has_time {
+                            if !first { out.append(" · ".bytes()); }
+                            out.append(&e.time);
+                        }
+                        out.append(")".bytes());
+                    }
+                }
+                out.append("\n\n".bytes());
+                body := maybe_sanitize(&e.text, opts.sanitize, home_dir);
+                out.append(&body);
+                out.append("\n".bytes());
+            },
+            .Thinking => {
+                if !opts.include_thinking {
+                    continue;
+                }
+                if wrote_any {
+                    out.push(10);
+                }
+                wrote_any = true;
+                dur := format_duration_ms(entry_elapsed_ms(e.started_ms, e.ended_ms));
+                if opts.include_metadata && (dur.len() > 0) {
+                    out.append("_Thinking (".bytes());
+                    out.append(&dur);
+                    out.append("):_\n".bytes());
+                } else {
+                    out.append("_Thinking:_\n".bytes());
+                }
+                body := maybe_sanitize(&e.text, opts.sanitize, home_dir);
+                push_blockquote(&mut out, &body);
+                out.push(10);
+            },
+            .Tool => {
+                if wrote_any {
+                    out.push(10);
+                }
+                wrote_any = true;
+                t := &e.tool;
+                detail := maybe_sanitize(&t.detail, opts.sanitize, home_dir);
+                dur := format_duration_ms(entry_elapsed_ms(t.started_ms, t.ended_ms));
+                if !opts.include_tool_details {
+                    out.append("- **Tool `".bytes());
+                    out.append(&t.name);
+                    out.append("`**".bytes());
+                    if detail.len() > 0 {
+                        out.append(": ".bytes());
+                        out.append(&detail);
+                    }
+                    if opts.include_metadata {
+                        out.append(" (".bytes());
+                        out.append(&tool_status_word(t.status));
+                        if dur.len() > 0 {
+                            out.append(", ".bytes());
+                            out.append(&dur);
+                        }
+                        out.append(")".bytes());
+                    }
+                    out.push(10);
+                    continue;
+                }
+                out.append("**Tool: `".bytes());
+                out.append(&t.name);
+                out.append("`**".bytes());
+                if detail.len() > 0 {
+                    out.append(" — ".bytes());
+                    out.append(&detail);
+                }
+                if opts.include_metadata {
+                    out.append(" (".bytes());
+                    out.append(&tool_status_word(t.status));
+                    if dur.len() > 0 {
+                        out.append(", ".bytes());
+                        out.append(&dur);
+                    }
+                    out.append(")".bytes());
+                }
+                out.push(10);
+                body := maybe_sanitize(&t.body, opts.sanitize, home_dir);
+                output := maybe_sanitize(&t.output, opts.sanitize, home_dir);
+                if (body.len() > 0) || (output.len() > 0) {
+                    out.append("\n<details>\n<summary>Details</summary>\n\n".bytes());
+                    if body.len() > 0 {
+                        out.append("**Input:**\n".bytes());
+                        flang := map_tool_fence_lang(&t.lang);
+                        push_fenced_block(&mut out, &flang, &body);
+                    }
+                    if output.len() > 0 {
+                        if body.len() > 0 {
+                            out.push(10);
+                        }
+                        out.append("**Output:**\n".bytes());
+                        push_fenced_block(&mut out, "".bytes(), &output);
+                    }
+                    out.append("\n</details>\n".bytes());
+                }
+            },
+            .Plan => {
+                if wrote_any {
+                    out.push(10);
+                }
+                wrote_any = true;
+                out.append("### Plan\n\n".bytes());
+                for k in e.steps.len() {
+                    out.append(&plan_checkbox(e.steps[k].status));
+                    step_txt := maybe_sanitize(&e.steps[k].content, opts.sanitize, home_dir);
+                    out.append(&step_txt);
+                    out.push(10);
+                }
+            },
+            .Goal => {
+                if wrote_any {
+                    out.push(10);
+                }
+                wrote_any = true;
+                out.append("### Goal (".bytes());
+                out.append(&goal_status_word(e.status));
+                out.append(")\n\n".bytes());
+                body := maybe_sanitize(&e.text, opts.sanitize, home_dir);
+                out.append(&body);
+                out.push(10);
+            },
+            .Subagent => {
+                if wrote_any {
+                    out.push(10);
+                }
+                wrote_any = true;
+                out.append("### Subagent".bytes());
+                if e.label.len() > 0 {
+                    lbl := maybe_sanitize(&e.label, opts.sanitize, home_dir);
+                    out.append(": `".bytes());
+                    out.append(&lbl);
+                    out.push(96);
+                }
+                if opts.include_metadata {
+                    out.append(" (".bytes());
+                    out.append(&agent_status_word(e.status));
+                    out.append(")".bytes());
+                }
+                out.append("\n\n".bytes());
+                body := maybe_sanitize(&e.text, opts.sanitize, home_dir);
+                out.append(&body);
+                out.push(10);
+            },
+            .Peer => {
+                if wrote_any {
+                    out.push(10);
+                }
+                wrote_any = true;
+                out.append("### Peer".bytes());
+                if e.label.len() > 0 {
+                    lbl := maybe_sanitize(&e.label, opts.sanitize, home_dir);
+                    out.append(": `".bytes());
+                    out.append(&lbl);
+                    out.push(96);
+                }
+                out.append("\n\n".bytes());
+                body := maybe_sanitize(&e.text, opts.sanitize, home_dir);
+                out.append(&body);
+                out.push(10);
+            },
+            .Notice => {
+                if wrote_any {
+                    out.push(10);
+                }
+                wrote_any = true;
+                body := maybe_sanitize(&e.text, opts.sanitize, home_dir);
+                out.append("> **Note:** ".bytes());
+                out.append(&body);
+                out.push(10);
+            },
+            .Error => {
+                if wrote_any {
+                    out.push(10);
+                }
+                wrote_any = true;
+                body := maybe_sanitize(&e.text, opts.sanitize, home_dir);
+                out.append("> **Error:** ".bytes());
+                out.append(&body);
+                out.push(10);
+            }
+        }
+    }
+
+    lines := count_lines(&out);
+    bytes := out.len();
+    return ExportResult { content: out, lines: lines, bytes: bytes };
+}
+
+// ---- JSON formatting ----
+
+fn jm(key: &str, value: json::Value) -> json::Member {
+    return json::Member { key: key.to_string(), value: value };
+}
+
+fn jstr(s: &[u8]) -> json::Value {
+    return json::Value::Str(s.to_text_lossy());
+}
+
+fn kind_name(k: tui_render::RenderEntryKind) -> u8[] {
+    match k {
+        .User => { return "user".bytes().copy(); },
+        .Assistant => { return "assistant".bytes().copy(); },
+        .Thinking => { return "thinking".bytes().copy(); },
+        .Tool => { return "tool".bytes().copy(); },
+        .Plan => { return "plan".bytes().copy(); },
+        .Goal => { return "goal".bytes().copy(); },
+        .Subagent => { return "subagent".bytes().copy(); },
+        .Peer => { return "peer".bytes().copy(); },
+        .Notice => { return "notice".bytes().copy(); },
+        .Error => { return "error".bytes().copy(); }
+    }
+}
+
+fn plan_status_str(status: u8) -> u8[] {
+    if status == tui_render::PLAN_COMPLETED { return "completed".bytes().copy(); }
+    if status == tui_render::PLAN_IN_PROGRESS { return "in_progress".bytes().copy(); }
+    if status == tui_render::PLAN_BLOCKED { return "blocked".bytes().copy(); }
+    if status == tui_render::PLAN_AWAITING_REVIEW { return "awaiting_review".bytes().copy(); }
+    return "pending".bytes().copy();
+}
+
+pub fn format_json(entries: &[tui_render::RenderEntry], meta: &ExportSessionMeta, opts: &ExportOptions, home_dir: &[u8]) -> ExportResult {
+    mut sess := json::Member[];
+    title := maybe_sanitize(&meta.title, opts.sanitize, home_dir);
+    cwd := maybe_sanitize(&meta.cwd, opts.sanitize, home_dir);
+    sess.push(jm("id", jstr(&meta.session_id)));
+    sess.push(jm("title", jstr(&title)));
+    if opts.include_metadata {
+        sess.push(jm("provider", jstr(&meta.provider)));
+        sess.push(jm("model", jstr(&meta.model)));
+        sess.push(jm("effort", jstr(&meta.effort)));
+        sess.push(jm("cwd", jstr(&cwd)));
+        sess.push(jm("exported_at", jstr(&meta.exported_at)));
+        sess.push(jm("input_tokens", json::Value::Int(meta.input_tokens.i64())));
+        sess.push(jm("output_tokens", json::Value::Int(meta.output_tokens.i64())));
+    }
+
+    mut opt_m := json::Member[];
+    opt_m.push(jm("include_thinking", json::Value::Bool(opts.include_thinking)));
+    opt_m.push(jm("include_tool_details", json::Value::Bool(opts.include_tool_details)));
+    opt_m.push(jm("include_metadata", json::Value::Bool(opts.include_metadata)));
+    opt_m.push(jm("sanitize", json::Value::Bool(opts.sanitize)));
+
+    mut arr := json::Value[];
+    for i in entries.len() {
+        e := &entries[i];
+        if (e.kind == .Thinking) && !opts.include_thinking {
+            continue;
+        }
+        mut em := json::Member[];
+        em.push(jm("kind", jstr(&kind_name(e.kind))));
+        if e.label.len() > 0 {
+            lbl := maybe_sanitize(&e.label, opts.sanitize, home_dir);
+            em.push(jm("label", jstr(&lbl)));
+        }
+        if opts.include_metadata {
+            if e.time.len() > 0 {
+                em.push(jm("time", jstr(&e.time)));
+            }
+            if e.meta.len() > 0 {
+                em.push(jm("meta", jstr(&e.meta)));
+            }
+            elapsed := entry_elapsed_ms(e.started_ms, e.ended_ms);
+            if elapsed > 0 {
+                em.push(jm("elapsed_ms", json::Value::Int(elapsed.i64())));
+            }
+        }
+        match e.kind {
+            .Tool => {
+                t := &e.tool;
+                detail := maybe_sanitize(&t.detail, opts.sanitize, home_dir);
+                mut tm := json::Member[];
+                tm.push(jm("name", jstr(&t.name)));
+                tm.push(jm("detail", jstr(&detail)));
+                tm.push(jm("status", jstr(&tool_status_word(t.status))));
+                if opts.include_metadata {
+                    td := entry_elapsed_ms(t.started_ms, t.ended_ms);
+                    if td > 0 {
+                        tm.push(jm("elapsed_ms", json::Value::Int(td.i64())));
+                    }
+                }
+                if opts.include_tool_details {
+                    body := maybe_sanitize(&t.body, opts.sanitize, home_dir);
+                    output := maybe_sanitize(&t.output, opts.sanitize, home_dir);
+                    if t.lang.len() > 0 {
+                        tm.push(jm("lang", jstr(&t.lang)));
+                    }
+                    if body.len() > 0 {
+                        tm.push(jm("input", jstr(&body)));
+                    }
+                    if output.len() > 0 {
+                        tm.push(jm("output", jstr(&output)));
+                    }
+                }
+                em.push(jm("tool", json::Value::Object(tm)));
+            },
+            .Plan => {
+                mut steps_v := json::Value[];
+                for k in e.steps.len() {
+                    stxt := maybe_sanitize(&e.steps[k].content, opts.sanitize, home_dir);
+                    steps_v.push(json::Value::Object(json::Member[
+                        jm("content", jstr(&stxt)),
+                        jm("status", jstr(&plan_status_str(e.steps[k].status)))
+                    ]));
+                }
+                em.push(jm("steps", json::Value::Array(steps_v)));
+            },
+            _ => {
+                body := maybe_sanitize(&e.text, opts.sanitize, home_dir);
+                em.push(jm("text", jstr(&body)));
+                if e.attachments.len() > 0 {
+                    mut atts := json::Value[];
+                    for k in e.attachments.len() {
+                        att := maybe_sanitize(&e.attachments[k], opts.sanitize, home_dir);
+                        atts.push(jstr(&att));
+                    }
+                    em.push(jm("attachments", json::Value::Array(atts)));
+                }
+                if e.kind == .Subagent {
+                    em.push(jm("status", jstr(&agent_status_word(e.status))));
+                } else if e.kind == .Goal {
+                    em.push(jm("status", jstr(&goal_status_word(e.status))));
+                }
+            }
+        }
+        arr.push(json::Value::Object(em));
+    }
+
+    root := json::Value::Object(json::Member[
+        jm("version", json::Value::Int(1)),
+        jm("session", json::Value::Object(sess)),
+        jm("options", json::Value::Object(opt_m)),
+        jm("entries", json::Value::Array(arr))
+    ]);
+    mut out := json::to_pretty(&root).bytes().copy();
+    out.push(10);
+    lines := count_lines(&out);
+    bytes := out.len();
+    return ExportResult { content: out, lines: lines, bytes: bytes };
+}
+
+pub fn format_transcript(entries: &[tui_render::RenderEntry], meta: &ExportSessionMeta, opts: &ExportOptions, home_dir: &[u8]) -> ExportResult {
+    match opts.format {
+        .Markdown => { return format_markdown(entries, meta, opts, home_dir); },
+        .Json => { return format_json(entries, meta, opts, home_dir); }
+    }
+}
+
+// ---- interactive Export Options modal ----
+
+fn st(fg: tui_term::Color, bg: tui_term::Color, attrs: u16) -> tui_term::Style {
+    return tui_term::Style { fg: fg, bg: bg, attrs: attrs };
+}
+
+fn rect_contains(r: tui_chrome::Rect, x: u16, y: u16) -> bool {
+    return (x >= r.x) && (x < (r.x.u64() + r.w.u64()).u16()) && (y >= r.y) && (y < (r.y.u64() + r.h.u64()).u16());
+}
+
+fn set_format(st: &mut ExportModalState, fmt: ExportFormat) {
+    if st.options.format == fmt {
+        return;
+    }
+    st.options.format = fmt;
+    next_name := swap_filename_extension(&st.filename, fmt);
+    st.filename = next_name;
+    if st.filename_cursor > st.filename.len() {
+        st.filename_cursor = st.filename.len();
+    }
+}
+
+fn toggle_row(st: &mut ExportModalState, row: u64) {
+    if row == FOCUS_FORMAT {
+        match st.options.format {
+            .Markdown => { set_format(st, .Json); },
+            .Json => { set_format(st, .Markdown); }
+        }
+    } else if row == FOCUS_THINKING {
+        st.options.include_thinking = !st.options.include_thinking;
+    } else if row == FOCUS_TOOLS {
+        st.options.include_tool_details = !st.options.include_tool_details;
+    } else if row == FOCUS_METADATA {
+        st.options.include_metadata = !st.options.include_metadata;
+    } else if row == FOCUS_SANITIZE {
+        st.options.sanitize = !st.options.sanitize;
+    } else if row == FOCUS_OPEN_UNSAVED {
+        st.options.open_without_saving = !st.options.open_without_saving;
+    }
+}
+
+fn primary_action(st: &ExportModalState) -> ExportModalAction {
+    if st.options.open_without_saving {
+        return .OpenEditor;
+    }
+    return .SaveFile;
+}
+
+fn trigger_action(st: &ExportModalState, idx: u64) -> ExportModalAction {
+    if idx == ACTION_EXPORT {
+        return primary_action(st);
+    }
+    if idx == ACTION_COPY {
+        return .CopyClipboard;
+    }
+    if idx == ACTION_EDITOR {
+        return .OpenEditor;
+    }
+    return .Cancel;
+}
+
+fn insert_char(st: &mut ExportModalState, cp: u32) {
+    if (cp < 32) || (cp == 127) {
+        return;
+    }
+    mut encoded := u8[];
+    tui_term::push_utf8(&mut encoded, cp);
+    pos := st.filename_cursor.min(st.filename.len());
+    mut next := u8[];
+    next.append(&st.filename[..pos]);
+    next.append(&encoded);
+    next.append(&st.filename[pos..]);
+    st.filename = next;
+    st.filename_cursor = pos + encoded.len();
+    st.filename_edited = true;
+    st.error = u8[];
+}
+
+fn prev_utf8_boundary(buf: &[u8], pos: u64) -> u64 {
+    if pos == 0 {
+        return 0;
+    }
+    mut at := pos - 1;
+    while (at > 0) && ((buf[at] & 192) == 128) {
+        at -= 1;
+    }
+    return at;
+}
+
+fn next_utf8_boundary(buf: &[u8], pos: u64) -> u64 {
+    if pos >= buf.len() {
+        return buf.len();
+    }
+    mut at := pos + 1;
+    while (at < buf.len()) && ((buf[at] & 192) == 128) {
+        at += 1;
+    }
+    return at;
+}
+
+pub fn handle_key(st: &mut ExportModalState, ev: &tui_term::KeyEvent) -> ExportModalAction {
+    if !st.open {
+        return .Idle;
+    }
+    if ev.kind == .Release {
+        return .Idle;
+    }
+    ctrl := (ev.mods & tui_term::MOD_CTRL) != 0;
+    match ev.code {
+        .Esc => { return .Cancel; },
+        .Up => {
+            if st.focus == 0 {
+                st.focus = FOCUS_COUNT - 1;
+            } else {
+                st.focus -= 1;
+            }
+            return .Redraw;
+        },
+        .Down => {
+            st.focus = (st.focus + 1) % FOCUS_COUNT;
+            return .Redraw;
+        },
+        .Tab => {
+            st.focus = (st.focus + 1) % FOCUS_COUNT;
+            return .Redraw;
+        },
+        .BackTab => {
+            if st.focus == 0 {
+                st.focus = FOCUS_COUNT - 1;
+            } else {
+                st.focus -= 1;
+            }
+            return .Redraw;
+        },
+        .Left => {
+            if st.focus == FOCUS_FILENAME {
+                nc := prev_utf8_boundary(&st.filename, st.filename_cursor); st.filename_cursor = nc;
+                return .Redraw;
+            }
+            if st.focus == FOCUS_FORMAT {
+                set_format(st, .Markdown);
+                return .Redraw;
+            }
+            if st.focus == FOCUS_ACTIONS {
+                if st.action_idx == 0 {
+                    st.action_idx = ACTION_COUNT - 1;
+                } else {
+                    st.action_idx -= 1;
+                }
+                return .Redraw;
+            }
+            f := st.focus; toggle_row(st, f);
+            return .Redraw;
+        },
+        .Right => {
+            if st.focus == FOCUS_FILENAME {
+                nc := next_utf8_boundary(&st.filename, st.filename_cursor); st.filename_cursor = nc;
+                return .Redraw;
+            }
+            if st.focus == FOCUS_FORMAT {
+                set_format(st, .Json);
+                return .Redraw;
+            }
+            if st.focus == FOCUS_ACTIONS {
+                st.action_idx = (st.action_idx + 1) % ACTION_COUNT;
+                return .Redraw;
+            }
+            f := st.focus; toggle_row(st, f);
+            return .Redraw;
+        },
+        .Home => {
+            if st.focus == FOCUS_FILENAME {
+                st.filename_cursor = 0;
+                return .Redraw;
+            }
+            return .Idle;
+        },
+        .End => {
+            if st.focus == FOCUS_FILENAME {
+                st.filename_cursor = st.filename.len();
+                return .Redraw;
+            }
+            return .Idle;
+        },
+        .Backspace => {
+            if (st.focus == FOCUS_FILENAME) && (st.filename_cursor > 0) {
+                start := prev_utf8_boundary(&st.filename, st.filename_cursor);
+                mut next := u8[];
+                next.append(&st.filename[..start]);
+                next.append(&st.filename[st.filename_cursor..]);
+                st.filename = next;
+                st.filename_cursor = start;
+                st.filename_edited = true;
+                st.error = u8[];
+                return .Redraw;
+            }
+            return .Idle;
+        },
+        .Delete => {
+            if (st.focus == FOCUS_FILENAME) && (st.filename_cursor < st.filename.len()) {
+                end := next_utf8_boundary(&st.filename, st.filename_cursor);
+                mut next := u8[];
+                next.append(&st.filename[..st.filename_cursor]);
+                next.append(&st.filename[end..]);
+                st.filename = next;
+                st.filename_edited = true;
+                st.error = u8[];
+                return .Redraw;
+            }
+            return .Idle;
+        },
+        .Enter => {
+            if st.focus == FOCUS_ACTIONS {
+                ai := st.action_idx; return trigger_action(st, ai);
+            }
+            return primary_action(st);
+        },
+        .Char(cp) => {
+            if ctrl {
+                if (cp == 99) || (cp == 67) {
+                    return .CopyClipboard;
+                }
+                if (cp == 101) || (cp == 69) {
+                    return .OpenEditor;
+                }
+                if (cp == 117) && (st.focus == FOCUS_FILENAME) {
+                    rem := st.filename[st.filename_cursor..].copy(); st.filename = rem;
+                    st.filename_cursor = 0;
+                    st.filename_edited = true;
+                    return .Redraw;
+                }
+                return .Idle;
+            }
+            if st.focus == FOCUS_FILENAME {
+                insert_char(st, cp);
+                return .Redraw;
+            }
+            if cp == 32 {
+                if st.focus == FOCUS_ACTIONS {
+                    ai := st.action_idx; return trigger_action(st, ai);
+                }
+                f := st.focus; toggle_row(st, f);
+                return .Redraw;
+            }
+            if (cp == 99) || (cp == 67) {
+                return .CopyClipboard;
+            }
+            if (cp == 101) || (cp == 69) {
+                return .OpenEditor;
+            }
+            if (cp == 113) || (cp == 81) {
+                return .Cancel;
+            }
+            if (cp == 106) || (cp == 74) {
+                st.focus = (st.focus + 1) % FOCUS_COUNT;
+                return .Redraw;
+            }
+            if (cp == 107) || (cp == 75) {
+                if st.focus == 0 {
+                    st.focus = FOCUS_COUNT - 1;
+                } else {
+                    st.focus -= 1;
+                }
+                return .Redraw;
+            }
+            return .Idle;
+        },
+        _ => { return .Idle; }
+    }
+}
+
+pub fn handle_mouse(st: &mut ExportModalState, ev: &tui_term::MouseEvent) -> ExportModalAction {
+    if !st.open {
+        return .Idle;
+    }
+    match ev.kind {
+        .Moved => {
+            mut hf := NO_HIT;
+            mut ha := NO_HIT;
+            for i in st.hits.len() {
+                h := &st.hits[i];
+                if rect_contains(h.rect, ev.x, ev.y) {
+                    match h.kind {
+                        .Row => { hf = h.index; },
+                        .FormatMd => { hf = FOCUS_FORMAT; },
+                        .FormatJson => { hf = FOCUS_FORMAT; },
+                        .Action => { ha = h.index; }
+                    }
+                    break;
+                }
+            }
+            if (hf != st.hovered_focus) || (ha != st.hovered_action) {
+                st.hovered_focus = hf;
+                st.hovered_action = ha;
+                return .Redraw;
+            }
+            return .Idle;
+        },
+        .Down => {
+            if ev.button != .Left {
+                return .Idle;
+            }
+            for i in st.hits.len() {
+                h_rect := st.hits[i].rect;
+                h_kind := st.hits[i].kind;
+                h_index := st.hits[i].index;
+                if rect_contains(h_rect, ev.x, ev.y) {
+                    match h_kind {
+                        .FormatMd => {
+                            st.focus = FOCUS_FORMAT;
+                            set_format(st, .Markdown);
+                            return .Redraw;
+                        },
+                        .FormatJson => {
+                            st.focus = FOCUS_FORMAT;
+                            set_format(st, .Json);
+                            return .Redraw;
+                        },
+                        .Row => {
+                            st.focus = h_index;
+                            if h_index != FOCUS_FILENAME {
+                                toggle_row(st, h_index);
+                            }
+                            return .Redraw;
+                        },
+                        .Action => {
+                            st.focus = FOCUS_ACTIONS;
+                            st.action_idx = h_index;
+                            return trigger_action(st, h_index);
+                        }
+                    }
+                }
+            }
+            if !rect_contains(st.panel_rect, ev.x, ev.y) {
+                return .Cancel;
+            }
+            return .Idle;
+        },
+        _ => { return .Idle; }
+    }
+}
+
+fn draw_checkbox_row(
+    grid: &mut tui_term::CellGrid,
+    x: u64,
+    y: u64,
+    inner_w: u64,
+    row_idx: u64,
+    checked: bool,
+    label: &[u8],
+    hint: &[u8],
+    st_modal: &mut ExportModalState
+) {
+    focused := st_modal.focus == row_idx;
+    hovered := st_modal.hovered_focus == row_idx;
+    mut bg := tui_term::SETTINGS_PANEL;
+    if focused {
+        bg = tui_term::SETTINGS_ROW_SELECTED;
+    } else if hovered {
+        bg = tui_term::MESSAGE_HOVER_BG;
+    }
+    grid.fill(x.u16(), y.u16(), inner_w.u16(), 1, st(tui_term::WHITE, bg, 0));
+    max_x := (x + inner_w).u16();
+    mut cx := x + 1;
+    if focused {
+        grid.put_text(x.u16(), y.u16(), max_x, "▍".bytes(), st(tui_term::BORG_ORANGE, bg, 0));
+    }
+    mut box_txt := "[ ] ";
+    mut box_fg := tui_term::SETTINGS_MUTED;
+    if checked {
+        box_txt = "[x] ";
+        box_fg = tui_term::BORG_ORANGE;
+    }
+    cx = grid.put_text(cx.u16(), y.u16(), max_x, box_txt.bytes(), st(box_fg, bg, tui_term::ATTR_BOLD)).u64();
+    mut lbl_fg := tui_term::GRAY;
+    mut lbl_attrs: u16 = 0;
+    if focused || hovered {
+        lbl_fg = tui_term::WHITE;
+        lbl_attrs = tui_term::ATTR_BOLD;
+    }
+    cx = grid.put_text(cx.u16(), y.u16(), max_x, label, st(lbl_fg, bg, lbl_attrs)).u64();
+    if (hint.len() > 0) && (cx + 2 < x + inner_w) {
+        grid.put_text((cx + 2).u16(), y.u16(), max_x, hint, st(tui_term::SETTINGS_MUTED, bg, 0));
+    }
+    st_modal.hits.push(ExportModalHit {
+        kind: .Row,
+        index: row_idx,
+        rect: tui_chrome::Rect { x: x.u16(), y: y.u16(), w: inner_w.u16(), h: 1 }
+    });
+}
+
+pub fn draw_export_modal(grid: &mut tui_term::CellGrid, st_modal: &mut ExportModalState) {
+    if !st_modal.open {
+        return;
+    }
+    st_modal.hits = ExportModalHit[];
+    cols := grid.cols().u64();
+    rows := grid.rows().u64();
+    if (cols < 32) || (rows < 14) {
+        return;
+    }
+    w := (cols - 4).min(64).max(32);
+    mut h: u64 = 15;
+    if st_modal.error.len() > 0 {
+        h += 1;
+    }
+    if h > rows - 2 {
+        h = rows - 2;
+    }
+    x := (cols - w) / 2;
+    y := (rows - h) / 2;
+    st_modal.panel_rect = tui_chrome::Rect { x: x.u16(), y: y.u16(), w: w.u16(), h: h.u16() };
+
+    panel_bg := tui_term::SETTINGS_PANEL;
+    border := st(tui_term::DARK_GRAY, panel_bg, 0);
+    grid.fill(x.u16(), y.u16(), w.u16(), h.u16(), st(tui_term::WHITE, panel_bg, 0));
+
+    // Rounded OG panel border.
+    for dx in w {
+        mut top := "─";
+        mut bot := "─";
+        if dx == 0 {
+            top = "╭";
+            bot = "╰";
+        } else if dx == w - 1 {
+            top = "╮";
+            bot = "╯";
+        }
+        grid.put_text((x + dx).u16(), y.u16(), (x + w).u16(), top.bytes(), border);
+        grid.put_text((x + dx).u16(), (y + h - 1).u16(), (x + w).u16(), bot.bytes(), border);
+    }
+    for dy in 1..h - 1 {
+        grid.put_text(x.u16(), (y + dy).u16(), (x + w).u16(), "│".bytes(), border);
+        grid.put_text((x + w - 1).u16(), (y + dy).u16(), (x + w).u16(), "│".bytes(), border);
+    }
+
+    ix := x + 2;
+    iw := w - 4;
+    max_x := (ix + iw).u16();
+
+    // Header row
+    mut hdr_y := y + 1;
+    mut hx := grid.put_text(ix.u16(), hdr_y.u16(), max_x, "Export Transcript".bytes(), st(tui_term::BORG_ORANGE, panel_bg, tui_term::ATTR_BOLD)).u64();
+    mut count_txt := " · ".bytes().copy();
+    push_u64(&mut count_txt, st_modal.entry_count);
+    count_txt.append(" items".bytes());
+    grid.put_text(hx.u16(), hdr_y.u16(), max_x, &count_txt, st(tui_term::SETTINGS_MUTED, panel_bg, 0));
+    esc_hint := "Esc".bytes();
+    if iw > 24 {
+        grid.put_text((ix + iw - esc_hint.len()).u16(), hdr_y.u16(), max_x, esc_hint, st(tui_term::SETTINGS_MUTED, panel_bg, 0));
+    }
+
+    // Row 0: Filename input
+    mut ry := y + 3;
+    if ry < y + h - 2 {
+        fn_focused := st_modal.focus == FOCUS_FILENAME;
+        fn_hovered := st_modal.hovered_focus == FOCUS_FILENAME;
+        mut row_bg := panel_bg;
+        if fn_focused {
+            row_bg = tui_term::SETTINGS_ROW_SELECTED;
+        } else if fn_hovered {
+            row_bg = tui_term::MESSAGE_HOVER_BG;
+        }
+        grid.fill(ix.u16(), ry.u16(), iw.u16(), 1, st(tui_term::WHITE, row_bg, 0));
+        if fn_focused {
+            grid.put_text(ix.u16(), ry.u16(), max_x, "▍".bytes(), st(tui_term::BORG_ORANGE, row_bg, 0));
+        }
+        mut cx := grid.put_text((ix + 1).u16(), ry.u16(), max_x, "File: ".bytes(), st(tui_term::SETTINGS_MUTED, row_bg, 0)).u64();
+        if st_modal.options.open_without_saving {
+            grid.put_text(cx.u16(), ry.u16(), max_x, "(temp buffer in /tmp)".bytes(), st(tui_term::SETTINGS_MUTED, row_bg, tui_term::ATTR_ITALIC));
+        } else {
+            field_w := (ix + iw) - cx;
+            grid.fill(cx.u16(), ry.u16(), field_w.u16(), 1, st(tui_term::WHITE, tui_term::COMPOSER_INPUT_BG, 0));
+            // Keep cursor visible when filename is wider than field.
+            mut view_start: u64 = 0;
+            if (field_w > 4) && (st_modal.filename_cursor > field_w - 3) {
+                view_start = st_modal.filename_cursor - (field_w - 3);
+                while (view_start < st_modal.filename.len()) && ((st_modal.filename[view_start] & 192) == 128) {
+                    view_start += 1;
+                }
+            }
+            grid.put_text((cx + 1).u16(), ry.u16(), max_x, &st_modal.filename[view_start..], st(tui_term::WHITE, tui_term::COMPOSER_INPUT_BG, 0));
+            if fn_focused {
+                cur_x := cx + 1 + tui_term::text_width(&st_modal.filename[view_start..st_modal.filename_cursor.min(st_modal.filename.len())]);
+                if cur_x < ix + iw {
+                    grid.next.cursor = tui_term::CursorState { x: cur_x.u16(), y: ry.u16(), visible: true };
+                }
+            }
+        }
+        st_modal.hits.push(ExportModalHit {
+            kind: .Row,
+            index: FOCUS_FILENAME,
+            rect: tui_chrome::Rect { x: ix.u16(), y: ry.u16(), w: iw.u16(), h: 1 }
+        });
+        ry += 1;
+    }
+
+    // Row 1: Format segmented toggle
+    if ry < y + h - 2 {
+        fmt_focused := st_modal.focus == FOCUS_FORMAT;
+        fmt_hovered := st_modal.hovered_focus == FOCUS_FORMAT;
+        mut row_bg := panel_bg;
+        if fmt_focused {
+            row_bg = tui_term::SETTINGS_ROW_SELECTED;
+        } else if fmt_hovered {
+            row_bg = tui_term::MESSAGE_HOVER_BG;
+        }
+        grid.fill(ix.u16(), ry.u16(), iw.u16(), 1, st(tui_term::WHITE, row_bg, 0));
+        if fmt_focused {
+            grid.put_text(ix.u16(), ry.u16(), max_x, "▍".bytes(), st(tui_term::BORG_ORANGE, row_bg, 0));
+        }
+        mut cx := grid.put_text((ix + 1).u16(), ry.u16(), max_x, "Format: ".bytes(), st(tui_term::SETTINGS_MUTED, row_bg, 0)).u64();
+
+        is_md := st_modal.options.format == .Markdown;
+        md_lbl := " Markdown ".bytes();
+        js_lbl := " JSON ".bytes();
+        mut md_st := st(tui_term::GRAY, tui_term::SETTINGS_SEGMENT, 0);
+        mut js_st := st(tui_term::GRAY, tui_term::SETTINGS_SEGMENT, 0);
+        if is_md {
+            md_st = st(tui_term::BLACK, tui_term::BORG_ORANGE, tui_term::ATTR_BOLD);
+        } else {
+            js_st = st(tui_term::BLACK, tui_term::BORG_ORANGE, tui_term::ATTR_BOLD);
+        }
+        md_x := cx;
+        cx = grid.put_text(md_x.u16(), ry.u16(), max_x, md_lbl, md_st).u64();
+        st_modal.hits.push(ExportModalHit {
+            kind: .FormatMd,
+            index: 0,
+            rect: tui_chrome::Rect { x: md_x.u16(), y: ry.u16(), w: (cx - md_x).u16(), h: 1 }
+        });
+        cx += 1;
+        js_x := cx;
+        cx = grid.put_text(js_x.u16(), ry.u16(), max_x, js_lbl, js_st).u64();
+        st_modal.hits.push(ExportModalHit {
+            kind: .FormatJson,
+            index: 1,
+            rect: tui_chrome::Rect { x: js_x.u16(), y: ry.u16(), w: (cx - js_x).u16(), h: 1 }
+        });
+        ry += 2;
+    }
+
+    // Rows 2..6: Options checkboxes
+    if ry < y + h - 2 {
+        draw_checkbox_row(grid, ix, ry, iw, FOCUS_THINKING, st_modal.options.include_thinking, "Include thinking".bytes(), "reasoning blocks".bytes(), st_modal);
+        ry += 1;
+    }
+    if ry < y + h - 2 {
+        draw_checkbox_row(grid, ix, ry, iw, FOCUS_TOOLS, st_modal.options.include_tool_details, "Include tool details".bytes(), "inputs & outputs".bytes(), st_modal);
+        ry += 1;
+    }
+    if ry < y + h - 2 {
+        draw_checkbox_row(grid, ix, ry, iw, FOCUS_METADATA, st_modal.options.include_metadata, "Include metadata".bytes(), "model, timing, tokens".bytes(), st_modal);
+        ry += 1;
+    }
+    if ry < y + h - 2 {
+        draw_checkbox_row(grid, ix, ry, iw, FOCUS_SANITIZE, st_modal.options.sanitize, "Sanitize secrets".bytes(), "redact keys & ~ paths".bytes(), st_modal);
+        ry += 1;
+    }
+    if ry < y + h - 2 {
+        draw_checkbox_row(grid, ix, ry, iw, FOCUS_OPEN_UNSAVED, st_modal.options.open_without_saving, "Open without saving".bytes(), "view in $EDITOR".bytes(), st_modal);
+        ry += 1;
+    }
+
+    // Optional error line
+    if (st_modal.error.len() > 0) && (ry < y + h - 2) {
+        grid.put_text((ix + 1).u16(), ry.u16(), max_x, &st_modal.error, st(tui_term::LIGHT_RED, panel_bg, 0));
+        ry += 1;
+    }
+
+    // Action bar row
+    act_y := y + h - 2;
+    mut ax := ix + 1;
+    mut primary_lbl := " Export (Enter) ";
+    if st_modal.options.open_without_saving {
+        primary_lbl = " Open (Enter) ";
+    }
+    labels := u8[][
+        primary_lbl.bytes().copy(),
+        " Copy (c) ".bytes().copy(),
+        " Editor (e) ".bytes().copy(),
+        " Cancel ".bytes().copy()
+    ];
+    for k in ACTION_COUNT {
+        is_sel := (st_modal.focus == FOCUS_ACTIONS) && (st_modal.action_idx == k);
+        is_hov := st_modal.hovered_action == k;
+        mut btn_st := st(tui_term::GRAY, tui_term::SETTINGS_SEGMENT, 0);
+        if is_sel {
+            btn_st = st(tui_term::BLACK, tui_term::BORG_ORANGE, tui_term::ATTR_BOLD);
+        } else if is_hov {
+            btn_st = st(tui_term::WHITE, tui_term::SETTINGS_SEGMENT_HOVER, tui_term::ATTR_BOLD);
+        } else if k == ACTION_EXPORT {
+            btn_st = st(tui_term::BORG_ORANGE, tui_term::SETTINGS_SEGMENT, tui_term::ATTR_BOLD);
+        }
+        bx := ax;
+        end_x := grid.put_text(bx.u16(), act_y.u16(), max_x, &labels[k], btn_st).u64();
+        if end_x > bx {
+            st_modal.hits.push(ExportModalHit {
+                kind: .Action,
+                index: k,
+                rect: tui_chrome::Rect { x: bx.u16(), y: act_y.u16(), w: (end_x - bx).u16(), h: 1 }
+            });
+        }
+        ax = end_x + 1;
+        if ax >= ix + iw {
+            break;
+        }
+    }
+}

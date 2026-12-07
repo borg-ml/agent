@@ -7,6 +7,10 @@ use tui_term;
 use tui_state;
 use tui_markdown;
 use tui_widgets;
+use tui_render;
+use tui_select;
+use tui_chrome;
+use tui_export;
 use tui_settings;
 use tui_signin;
 use tui_qr;
@@ -390,12 +394,16 @@ pub fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms:
     } else if w == borg_proto::RENDER_BLOCK_WHICH_SYSTEM_NOTICE {
         n := rb.system_notice();
         level := n.level().u16();
-        if level == 2 {
-            it = tui_widgets::Item::new(.Error, block_id);
-            it.label = n.code_bytes().copy();
+        if n.code_bytes() == "user_prompt" {
+            it = tui_widgets::Item::message(.User, block_id, n.text_bytes());
+        } else {
+            if level == 2 {
+                it = tui_widgets::Item::new(.Error, block_id);
+                it.label = n.code_bytes().copy();
+            }
+            it.text = n.text_bytes().copy();
+            it.level = level;
         }
-        it.text = n.text_bytes().copy();
-        it.level = level;
     } else {
         // subagentTree, dictationStatus, connectionHealth update chrome, not the transcript.
         return None;
@@ -831,7 +839,7 @@ fn apply_settings_values(s: &mut tui_settings::SettingsValues, v: &json::Value) 
     set_u64(&mut s.ui_language, v, "ui_language");
     set_u64(&mut s.cursor, v, "cursor");
     match opt_text(v, "icons") {
-        Some(i) => { s.icons = if i.starts_with("nerd") { tui_state::IconStyle::NerdFont } else { tui_state::IconStyle::Unicode }; },
+        Some(i) => { s.icons = if i.starts_with("nerd") { tui_state::IconStyle::NerdFont } else if i == "ascii" { tui_state::IconStyle::Ascii } else { tui_state::IconStyle::Unicode }; },
         None => {}
     }
     set_bool(&mut s.animations, v, "animations");
@@ -966,12 +974,30 @@ pub enum Gesture {
     Idle,
     // Scrollbar thumb drag with the grab offset inside the thumb.
     ThumbDrag(u16),
-    // Pressed on a transcript row (absolute content line + 1 in `press_line`), no drag yet.
-    Pressed(u64),
-    Selecting
+    // Pressed on the transcript (a selection anchored there), no drag yet.
+    Pressed,
+    Selecting,
+    // Pressed or dragging in the composer text.
+    ComposerSelecting
 }
 
 pub const NOTICE_MS: u64 = 5000;
+// Clicks this close (on the same cell) count as a double or triple click.
+pub const MULTI_CLICK_MS: u64 = 400;
+// A drag resting on the viewport's edge scrolls the selection this often.
+pub const AUTOSCROLL_MS: u64 = 50;
+// A composer edit is saved as the cwd/session draft this long after the last keystroke.
+pub const DRAFT_SAVE_MS: u64 = 1000;
+const NO_SHAPE: u64 = 255;
+
+// Models offered beside what borgd reports and the custom providers' models.
+pub fn frontier_models() -> u8[][] {
+    mut out := u8[][];
+    for m in ["claude-opus-5-5", "claude-sonnet-4-6", "claude-haiku-4-5", "gpt-6.1-sol", "gpt-5.4", "gemini-4-neon", "gemini-3.5-pro"] {
+        out.push(m.bytes().copy());
+    }
+    return out;
+}
 pub const DOUBLE_CTRL_C_MS: u64 = 1000;
 pub const ESC_FLUSH_MS: u64 = 25;
 pub const SCROLL_KEY_LINES: u64 = 8;
@@ -1000,8 +1026,15 @@ pub struct AppController {
     pub parser: tui_term::InputParser,
     pub wheel: tui_widgets::WheelEasing,
     pub gesture: Gesture,
-    pub press_col: u16,
-    pub press_line: u64,
+    // The pointer as last reported, and multi-click tracking.
+    pub pointer_x: u16,
+    pub pointer_y: u16,
+    pub last_click_ms: u64,
+    pub last_click_x: u16,
+    pub last_click_y: u16,
+    pub click_count: u8,
+    // When the next selection-autoscroll step is due while a drag rests on an edge (0: none).
+    pub autoscroll_ms: u64,
     pub session_id: u8[],
     pub turn_id: u64,
     pub turn_state: u16,
@@ -1047,7 +1080,22 @@ pub struct AppController {
     pub dict_model: u8[],
     pub recording_id: u8[],
     // Recording starts once an install begun from the microphone button finishes.
-    pub record_after_install: bool
+    pub record_after_install: bool,
+    // Copies also run the system clipboard command (OSC 52 always goes out); off when headless.
+    pub system_clipboard: bool,
+    // Composer drafts per cwd/session live here (empty: not kept); one is saved when due.
+    pub draft_dir: u8[],
+    pub draft_due_ms: u64,
+    // The footer's git status for the cwd (refreshed on activity, at most once per TTL).
+    pub git: tui_chrome::GitStatusCache,
+    pub git_enabled: bool,
+    // The DECSCUSR cursor shape last written (NO_SHAPE before the first frame).
+    pub cursor_sent: u64,
+    // The entry an Entry Actions picker acts on.
+    pub picker_entry: u64,
+    // Pending path for `/export --editor` (or the modal's Open in $EDITOR button).
+    pub pending_editor: u8[],
+    pub pending_editor_cleanup: bool
 }
 
 impl AppController {
@@ -1059,8 +1107,13 @@ impl AppController {
             parser: tui_term::InputParser::new(),
             wheel: tui_widgets::WheelEasing::new(),
             gesture: .Idle,
-            press_col: 0,
-            press_line: 0,
+            pointer_x: 0,
+            pointer_y: 0,
+            last_click_ms: 0,
+            last_click_x: 0,
+            last_click_y: 0,
+            click_count: 0,
+            autoscroll_ms: 0,
             session_id: u8[],
             turn_id: 0,
             turn_state: 0,
@@ -1093,7 +1146,16 @@ impl AppController {
             dict_gpu: false,
             dict_model: u8[],
             recording_id: u8[],
-            record_after_install: false
+            record_after_install: false,
+            system_clipboard: false,
+            draft_dir: u8[],
+            draft_due_ms: 0,
+            git: tui_chrome::GitStatusCache::new(tui_chrome::GIT_STATUS_TTL_MS),
+            git_enabled: false,
+            cursor_sent: NO_SHAPE,
+            picker_entry: tui_render::NO_INDEX,
+            pending_editor: u8[],
+            pending_editor_cleanup: false
         };
     }
 
@@ -1102,8 +1164,15 @@ impl AppController {
     pub fn notice(&mut self, text: &[u8], warn: bool) {
         self.model.notice = text.copy();
         self.model.notice_warn = warn;
+        self.model.notice_copy = false;
         self.notice_until_ms = self.now_ms + NOTICE_MS;
         self.state.dirty.mark(tui_state::DIRTY_STATUS);
+    }
+
+    // OG's `Copied N chars` / `Copied N lines`, black on light green.
+    fn copy_notice(&mut self, copied: &[u8]) {
+        self.notice(&tui_select::format_copy_notice(copied), false);
+        self.model.notice_copy = true;
     }
 
     fn push_cmd(&mut self, kind: borg_proto::Kind, cmd_id: u8[], r: borg_proto::Status!u8[]) -> bool {
@@ -1196,21 +1265,16 @@ impl AppController {
         }
     }
 
-    pub fn undo(&mut self) {
+    // Rewinds the session to checkpoint `cp` (the redo stack remembers it).
+    fn undo_to(&mut self, cp: &[u8]) {
         if !self.require_session() {
             return;
         }
-        if self.model.checkpoints.len() == 0 {
-            self.notice("Nothing to undo", false);
-            return;
-        }
-        idx := self.model.checkpoints[self.model.checkpoints.len() - 1];
-        cp := self.model.items[idx].ref_id.copy();
         id := new_cmd_id(self.now_ms.max(1));
-        r := encode_undo_to(&id, &self.session_id, &cp);
+        r := encode_undo_to(&id, &self.session_id, cp);
         if self.push_cmd(.UndoTo, id, r) {
-            self.redo_stack.push(cp);
-            self.notice("undoing the last turn", false);
+            self.redo_stack.push(cp.copy());
+            self.notice("rewinding to the checkpoint", false);
         }
     }
 
@@ -1259,24 +1323,82 @@ impl AppController {
         if session.len() != 16 {
             return;
         }
+        self.save_draft_now();
         self.session_id = session.copy();
         self.subscribe = session.copy();
-        self.model.items.clear();
-        self.model.checkpoints.clear();
-        self.model.team.clear();
-        self.turn_id = 0;
-        self.turn_state = 0;
-        self.model.turn_active = false;
-        self.state.set_streaming(false);
+        self.reset_view();
         for srow in &self.model.sessions {
             if srow.session_id == session {
                 self.model.header.title = srow.title.copy();
+                if srow.cwd.len() != 0 {
+                    self.model.cwd = srow.cwd.copy();
+                }
             }
         }
         if self.client != 0 {
             self.hydrate(self.client);
         }
+        self.load_draft();
+    }
+
+    // `/new` or `/dir`: the next prompt creates a session (in `cwd` when given).
+    fn new_session(&mut self, cwd: &[u8]) {
+        self.save_draft_now();
+        self.session_id.clear();
+        self.subscribe.clear();
+        if cwd.len() != 0 {
+            self.model.cwd = cwd.copy();
+            self.model.header.workspace = basename(cwd).copy();
+            self.model.git = None;
+        }
+        self.model.header.title.clear();
+        self.reset_view();
+        self.load_draft();
+    }
+
+    // An empty view of the focused session: transcript, team, turn, selection, find, runs.
+    fn reset_view(&mut self) {
+        self.model.items.clear();
+        self.model.checkpoints.clear();
+        self.model.team.clear();
+        self.model.run_views.clear();
+        self.model.find = None;
+        self.model.render_key = 0;
+        self.turn_id = 0;
+        self.turn_state = 0;
+        self.model.turn_active = false;
+        self.state.set_streaming(false);
+        self.state.viewport.selection = None;
+        self.state.viewport.scroll = 0;
+        self.state.viewport.follow_tail = true;
         self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+    }
+
+    // ---- composer drafts (per cwd and session) ----
+
+    fn draft_name(&self) -> u8[] {
+        session := if self.session_id.len() == 16 { format_uuid(&self.session_id) } else { u8[] };
+        return tui_select::draft_key(&self.model.cwd, &session);
+    }
+
+    fn save_draft_now(&mut self) {
+        self.draft_due_ms = 0;
+        if self.draft_dir.len() == 0 {
+            return;
+        }
+        tui_select::save_draft(&self.draft_dir, &self.draft_name(), &self.state.composer.text);
+    }
+
+    // Restores the draft of the focused cwd/session into an empty composer.
+    pub fn load_draft(&mut self) {
+        if (self.draft_dir.len() == 0) || !self.state.composer.is_empty() {
+            return;
+        }
+        name := self.draft_name();
+        text := tui_select::load_draft(&self.draft_dir, &name) ?? return;
+        self.state.composer.insert(&text);
+        self.state.composer.checkpoint_discrete(self.now_ms);
+        self.composer_changed();
     }
 
     pub fn turn_active(&self) -> bool {
@@ -1300,53 +1422,495 @@ impl AppController {
             Some(i) => (text[0..i].copy(), text[i + 1..text.len()].trim().copy()),
             None => (text.copy(), u8[])
         };
-        if cmd == "/help" {
-            self.state.open_overlay(.HelpModal);
+        if (cmd == "/help") || (cmd == "/keys") {
+            self.open_palette();
         } else if cmd == "/clear" {
             self.model.items.clear();
             self.model.checkpoints.clear();
+            self.model.run_views.clear();
+            self.model.find = None;
             self.state.viewport.selection = None;
-            self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
             self.notice("Transcript cleared", false);
-        } else if cmd == "/undo" {
-            self.undo();
+        } else if (cmd == "/undo") || (cmd == "/rewind") {
+            self.open_rewind_picker();
         } else if cmd == "/redo" {
             self.redo();
         } else if cmd == "/model" {
             if arg.len() != 0 {
                 self.switch_model(&arg);
             } else {
-                self.open_picker(PICK_SESSION);
+                self.open_model_picker(PICK_SESSION);
             }
+        } else if (cmd == "/effort") || (cmd == "/thinking") {
+            self.effort_command(&arg);
+        } else if cmd == "/access" {
+            self.open_access_picker();
+        } else if cmd == "/fast" {
+            self.toggle_fast();
+        } else if (cmd == "/resume") || (cmd == "/sessions") {
+            self.open_resume_picker();
+        } else if cmd == "/new" {
+            self.new_session(u8[]);
+        } else if (cmd == "/dir") || (cmd == "/cd") {
+            if arg.len() != 0 {
+                self.new_session(&arg);
+            } else {
+                self.open_dir_picker();
+            }
+        } else if cmd == "/find" {
+            self.open_find();
+        } else if cmd == "/copy" {
+            self.copy_last_response();
+        } else if cmd == "/export" {
+            self.export_command(&arg);
+        } else if cmd == "/icons" {
+            self.open_icon_picker();
+        } else if cmd == "/agents" {
+            self.state.open_overlay(.TeamDrawer);
+        } else if cmd == "/interrupt" {
+            if self.turn_active() {
+                self.cancel_turn();
+            }
+        } else if cmd == "/steer" {
+            self.send_prompt(&arg);
+        } else if cmd == "/dictation" {
+            self.toggle_dictation();
         } else if cmd == "/pair" {
             self.state.open_overlay(.PairingQrModal);
             self.rpc("pair.create", json::Member[]);
         } else if cmd == "/settings" {
             self.open_settings(false);
-        } else if cmd == "/login" {
+        } else if (cmd == "/login") || (cmd == "/usage") {
             self.login_command(&arg);
-        } else if (cmd == "/effort") || (cmd == "/thinking") {
-            self.effort_command(&arg);
         } else if cmd == "/mcp" {
             self.rpc("mcp.status", json::Member[]);
         } else if cmd == "/lsp" {
             self.rpc("lsp.status", json::Member[]);
         } else if cmd == "/remote" {
             self.rpc("remote.status", json::Member[]);
+        } else if cmd == "/doctor" {
+            self.notice("Run `borg doctor` in a shell to diagnose providers, borgd and the terminal", false);
         } else if cmd == "/import" {
             self.notice("Import Borg 1 sessions with `borg migrate`", false);
-        } else if cmd == "/sessions" {
-            if self.client != 0 {
-                self.refresh_sessions(self.client);
-            }
-            self.state.open_overlay(.SessionPicker(tui_state::Picker::new()));
-        } else if cmd == "/quit" {
+        } else if (cmd == "/quit") || (cmd == "/exit") {
             self.quit = true;
         } else {
-            mut msg := "Unknown command ".bytes().copy();
-            msg.append(&cmd);
+            mut known := false;
+            for o in &tui_chrome::slash_commands() {
+                known = known || (o.id == cmd);
+            }
+            mut msg := u8[];
+            if known {
+                msg.append(&cmd);
+                msg.append(" is not available in Borg 2.0 yet");
+            } else {
+                msg.append("Unknown command ");
+                msg.append(&cmd);
+            }
             self.notice(&msg, true);
         }
+    }
+
+    // ---- pickers (tui_chrome) ----
+
+    // Opens `p`: the slash and `@` popups sit over the composer without taking the keyboard;
+    // every other picker is a modal overlay.
+    fn show_picker(&mut self, p: tui_chrome::PickerState) {
+        popup := (p.kind == .SlashComplete) || (p.kind == .FileMention);
+        self.model.picker = Some(p);
+        (tag, _) := tui_widgets::top_overlay(&self.state);
+        if !popup && (tag != 4) {
+            self.state.open_overlay(.Chooser);
+        }
+        self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+    }
+
+    fn close_picker(&mut self) {
+        self.model.picker = None;
+        (tag, _) := tui_widgets::top_overlay(&self.state);
+        if tag == 4 {
+            self.state.close_overlay();
+        }
+        self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+    }
+
+    pub fn open_palette(&mut self) {
+        self.show_picker(tui_chrome::PickerState::new(.CommandPalette, "Command palette", tui_chrome::command_palette_options()));
+    }
+
+    pub fn open_resume_picker(&mut self) {
+        if self.client != 0 {
+            self.refresh_sessions(self.client);
+        }
+        mut opts := tui_chrome::PickerOption[];
+        for srow in &self.model.sessions {
+            title := if srow.title.len() != 0 { srow.title.copy() } else { "untitled".bytes().copy() };
+            mut detail := tui_widgets::turn_state_name(srow.state).bytes().copy();
+            if srow.pending != 0 {
+                detail.append(" · ! approval");
+            }
+            if srow.unread != 0 {
+                detail.append(" · ");
+                tui_term::push_dec(&mut detail, srow.unread.u64());
+                detail.append(" new");
+            }
+            if srow.cwd.len() != 0 {
+                detail.append(" · ");
+                detail.append(&tui_chrome::shorten_home(&srow.cwd, &self.model.home));
+            }
+            mut o := tui_chrome::PickerOption::new(&format_uuid(&srow.session_id), &title, &detail);
+            o.preview = detail.copy();
+            o.current = srow.session_id == self.session_id;
+            opts.push(o);
+        }
+        self.show_picker(tui_chrome::PickerState::new(.Resume, "Resume", opts));
+    }
+
+    // The model picker for the session (or the default / a helper model, `target`).
+    fn open_model_picker(&mut self, target: u8) {
+        self.picker_for = target;
+        current := if self.model.header.model.len() != 0 { self.model.header.model.copy() } else { self.model.settings.values.model.copy() };
+        mut names := u8[][];
+        for n in &self.model.models {
+            names.push(n.copy());
+        }
+        for n in frontier_models() {
+            names.push(n);
+        }
+        for p in &self.model.settings.values.custom_providers {
+            for cm in &p.models {
+                names.push(cm.id.copy());
+            }
+        }
+        mut opts := tui_chrome::PickerOption[];
+        for n in &names {
+            mut seen := false;
+            for o in &opts {
+                seen = seen || (o.id == n);
+            }
+            if seen || (n.len() == 0) {
+                continue;
+            }
+            mut o := tui_chrome::PickerOption::new(n, n, "");
+            o.current = n == current;
+            for p in &self.model.settings.values.pinned_models {
+                o.pinned = o.pinned || (p == n);
+            }
+            opts.push(o);
+        }
+        self.show_picker(tui_chrome::PickerState::new(.Model, "Model", opts));
+    }
+
+    fn open_effort_picker(&mut self) {
+        v := &self.model.settings.values;
+        opts := if v.efforts.len() != 0 { tui_chrome::simple_options(&v.efforts, &v.effort) } else { tui_chrome::effort_options(&v.effort) };
+        self.show_picker(tui_chrome::PickerState::new(.Effort, "Reasoning effort", opts));
+    }
+
+    fn open_access_picker(&mut self) {
+        opts := tui_chrome::access_options(tui_widgets::access_label(self.model.settings.values.access).bytes());
+        self.show_picker(tui_chrome::PickerState::new(.Access, "Access", opts));
+    }
+
+    fn open_icon_picker(&mut self) {
+        opts := tui_chrome::icon_style_options(tui_widgets::chrome_icons(self.model.settings.values.icons));
+        self.show_picker(tui_chrome::PickerState::new(.IconStyle, "Icons", opts));
+    }
+
+    fn open_git_picker(&mut self) {
+        if self.model.git.is_none() {
+            self.notice("Not a git repository", false);
+            return;
+        }
+        mut opts := tui_chrome::PickerOption[];
+        match &self.model.git {
+            Some(g) => { opts = tui_chrome::git_action_options(g); },
+            None => {}
+        }
+        self.show_picker(tui_chrome::PickerState::new(.GitActions, "Git", opts));
+    }
+
+    // The working directory, its parent, home and its subdirectories; choosing one starts a new
+    // session there.
+    fn open_dir_picker(&mut self) {
+        mut dirs := u8[][];
+        cwd := self.model.cwd.copy();
+        if cwd.len() != 0 {
+            dirs.push(cwd.copy());
+            match fs::path(&cwd).parent() {
+                Some(p) => { dirs.push(p.to_bytes()); },
+                None => {}
+            }
+        }
+        if self.model.home.len() != 0 {
+            dirs.push(self.model.home.copy());
+        }
+        if cwd.len() != 0 {
+            match fs::list_dir(&cwd) {
+                names: u8[][] => {
+                    for n in &names {
+                        if n.starts_with(".") {
+                            continue;
+                        }
+                        full := fs::join(&cwd, n).to_bytes();
+                        if is_dir(&full) && (dirs.len() < 200) {
+                            dirs.push(full);
+                        }
+                    }
+                },
+                e: fs::Error => {}
+            }
+        }
+        mut opts := tui_chrome::PickerOption[];
+        for d in &dirs {
+            mut seen := false;
+            for o in &opts {
+                seen = seen || (o.id == d);
+            }
+            if seen {
+                continue;
+            }
+            mut o := tui_chrome::PickerOption::new(d, &tui_chrome::shorten_home(d, &self.model.home), "");
+            o.current = d == cwd;
+            opts.push(o);
+        }
+        self.show_picker(tui_chrome::PickerState::new(.Directory, "Directory", opts));
+    }
+
+    fn open_rewind_picker(&mut self) {
+        if self.model.checkpoints.len() == 0 {
+            self.notice("Nothing to undo", false);
+            return;
+        }
+        mut opts := tui_chrome::PickerOption[];
+        mut k := self.model.checkpoints.len();
+        while k > 0 {
+            k -= 1;
+            idx := self.model.checkpoints[k];
+            it := &self.model.items[idx];
+            label := if it.text.len() != 0 { it.text.copy() } else { "checkpoint".bytes().copy() };
+            opts.push(tui_chrome::PickerOption::new(&tui_widgets::hex(&it.ref_id), &label, &tui_widgets::fmt_hhmm(it.at_ms)));
+        }
+        self.show_picker(tui_chrome::PickerState::new(.Rewind, "Rewind to", opts));
+    }
+
+    // Right click on a transcript entry: copy it, expand or collapse it, rewind before it.
+    fn open_entry_actions(&mut self, entry: u64) {
+        let Some(i) = self.model.item_of(entry) else {
+            return;
+        };
+        kind := self.model.items[i].kind;
+        mut opts := tui_chrome::PickerOption[];
+        opts.push(tui_chrome::PickerOption::new("copy", "Copy message", ""));
+        if (kind == .Tool) || (kind == .Diff) || (kind == .Thinking) || (kind == .Plan) {
+            opts.push(tui_chrome::PickerOption::new("toggle", if self.model.items[i].expanded { "Collapse" } else { "Expand" }, ""));
+        }
+        if self.checkpoint_before(i).len() != 0 {
+            opts.push(tui_chrome::PickerOption::new("rewind", "Rewind to checkpoint", ""));
+        }
+        self.picker_entry = entry;
+        self.show_picker(tui_chrome::PickerState::new(.EntryActions, "Entry actions", opts));
+    }
+
+    // The newest checkpoint at or before item `i` (empty when none).
+    fn checkpoint_before(&self, i: u64) -> u8[] {
+        mut out := u8[];
+        for k in self.model.checkpoints.len() {
+            idx := self.model.checkpoints[k];
+            if idx <= i {
+                out = self.model.items[idx].ref_id.copy();
+            }
+        }
+        return out;
+    }
+
+    // Runs the accepted option `option` of the open picker.
+    fn accept_picker(&mut self, option: u64) {
+        let Some(kind) = self.model.picker_kind() else {
+            return;
+        };
+        mut id := u8[];
+        match &self.model.picker {
+            Some(p) => {
+                if option < p.options.len() {
+                    id = p.options[option].id.copy();
+                }
+            },
+            None => {}
+        }
+        if kind == .SlashComplete {
+            self.close_picker();
+            self.state.composer.clear();
+            self.state.composer_sel.clear();
+            if tui_chrome::slash_command_needs_argument(&id) {
+                mut t := id.copy();
+                t.push(32);
+                self.state.type_text(&t);
+                self.edited(.Discrete);
+            } else {
+                self.composer_changed();
+                self.run_slash(&id);
+            }
+            return;
+        }
+        if kind == .FileMention {
+            self.close_picker();
+            self.insert_mention(&id);
+            return;
+        }
+        self.close_picker();
+        if id.len() == 0 {
+            return;
+        }
+        if kind == .CommandPalette {
+            if tui_chrome::slash_command_needs_argument(&id) {
+                mut t := id.copy();
+                t.push(32);
+                self.state.composer.clear();
+                self.state.type_text(&t);
+                self.edited(.Discrete);
+            } else {
+                self.run_slash(&id);
+            }
+        } else if kind == .Resume {
+            match parse_uuid(&id) {
+                Some(sid) => { self.switch_session(&sid); },
+                None => {}
+            }
+        } else if kind == .Model {
+            target := self.picker_for;
+            self.picker_for = PICK_SESSION;
+            if (target == PICK_COMMIT) || (target == PICK_TITLE) {
+                k := if target == PICK_COMMIT { "commit" } else { "title" };
+                self.rpc("settings.set_helper", json::Member[jm("kind", js(k)), jm("model", js(&id))]);
+            } else if target == PICK_DEFAULT {
+                self.set_default_model(&id);
+            } else if self.session_id.len() == 16 {
+                self.switch_model(&id);
+            } else {
+                self.set_default_model(&id);
+            }
+        } else if kind == .Effort {
+            self.model.settings.values.effort = id.copy();
+            self.settings_action(.SetEffort(id));
+        } else if kind == .Access {
+            access := if id == "full access" { tui_settings::Access::FullAccess } else if id == "auto approvals" { tui_settings::Access::Auto } else { tui_settings::Access::Manual };
+            self.model.settings.values.access = if id == "full access" { 0 } else if id == "auto approvals" { 1 } else { 2 };
+            self.settings_action(.SetAccess(access));
+        } else if kind == .IconStyle {
+            icons := if id == "Nerd Font" { tui_state::IconStyle::NerdFont } else if id == "ASCII" { tui_state::IconStyle::Ascii } else { tui_state::IconStyle::Unicode };
+            self.model.settings.values.icons = icons;
+            self.set_config("icons", if icons == .NerdFont { "nerd_font" } else if icons == .Ascii { "ascii" } else { "unicode" });
+        } else if kind == .Directory {
+            self.new_session(&id);
+            mut msg := "New session in ".bytes().copy();
+            msg.append(&tui_chrome::shorten_home(&id, &self.model.home));
+            self.notice(&msg, false);
+        } else if kind == .GitActions {
+            draft := if id == "commit" { "Commit the current changes with a clear message" } else if id == "push" { "Push the current branch to its upstream" } else { "Pull the latest changes from upstream" };
+            self.state.composer.clear();
+            self.state.type_text(draft.bytes());
+            self.edited(.Discrete);
+        } else if kind == .Goal {
+            self.run_slash(&id);
+        } else if kind == .Rewind {
+            for k in self.model.checkpoints.len() {
+                idx := self.model.checkpoints[k];
+                if tui_widgets::hex(&self.model.items[idx].ref_id) == id {
+                    cp := self.model.items[idx].ref_id.copy();
+                    self.undo_to(&cp);
+                    return;
+                }
+            }
+        } else if kind == .EntryActions {
+            entry := self.picker_entry;
+            let Some(i) = self.model.item_of(entry) else {
+                return;
+            };
+            if id == "copy" {
+                self.copy_item(i);
+            } else if id == "toggle" {
+                self.toggle_item(i);
+            } else if id == "rewind" {
+                cp := self.checkpoint_before(i);
+                self.undo_to(&cp);
+            }
+        }
+    }
+
+    // The slash popup while the composer is a bare `/command`, the `@` popup while the word at
+    // the cursor is `@query`; each keeps its selection as the filter narrows.
+    fn refresh_popup(&mut self) {
+        text := self.state.composer.text.copy();
+        mut next: tui_chrome::PickerState? = None;
+        if text.starts_with("/") && text.find(" ").is_none() && text.find("\n").is_none() {
+            opts := tui_chrome::slash_autocomplete_options(&text);
+            if opts.len() != 0 {
+                next = Some(tui_chrome::PickerState::new(.SlashComplete, "Commands", opts));
+            }
+        } else if self.model.cwd.len() != 0 {
+            match mention_query(&text, self.state.composer.cursor) {
+                Some(q) => {
+                    opts := tui_chrome::scan_workspace_files(&self.model.cwd, &q, 50);
+                    if opts.len() != 0 {
+                        next = Some(tui_chrome::PickerState::new(.FileMention, "Files", opts));
+                    }
+                },
+                None => {}
+            }
+        }
+        was_popup := self.model.popup_open();
+        match next {
+            Some(p) => {
+                mut keep := u8[];
+                match &self.model.picker {
+                    Some(old) => {
+                        if old.kind == p.kind {
+                            keep = old.selected_id();
+                        }
+                    },
+                    None => {}
+                }
+                mut q := p;
+                if keep.len() != 0 {
+                    for k in q.options.len() {
+                        if q.options[k].id == keep {
+                            q.select_option(k);
+                        }
+                    }
+                }
+                if was_popup || self.model.picker.is_none() {
+                    self.model.picker = Some(q);
+                    self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+                }
+            },
+            None => {
+                if was_popup {
+                    self.model.picker = None;
+                    self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+                }
+            }
+        }
+    }
+
+    // Replaces the `@query` before the cursor with `@path `.
+    fn insert_mention(&mut self, path: &[u8]) {
+        c := self.state.composer.cursor;
+        start := mention_start(&self.state.composer.text, c);
+        self.state.composer.delete_range(start, c);
+        mut t := "@".bytes().copy();
+        t.append(path);
+        t.push(32);
+        self.state.type_text(&t);
+        self.edited(.Discrete);
+    }
+
+    fn toggle_fast(&mut self) {
+        on := !self.model.settings.values.fast;
+        self.model.settings.values.fast = on;
+        self.set_config("fast", if on { "true" } else { "false" });
+        self.state.dirty.mark(tui_state::DIRTY_STATUS);
     }
 
     // ---- input ----
@@ -1381,8 +1945,7 @@ impl AppController {
                     self.model.settings.values.sign_in.paste(&data);
                     self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
                 } else if (tag == 0) || (tag == 8) {
-                    self.state.composer.paste(data);
-                    self.edited(.Discrete);
+                    self.paste(data);
                 }
             },
             .Resize(sz) => { self.resize(sz.cols, sz.rows); },
@@ -1399,8 +1962,78 @@ impl AppController {
     }
 
     fn composer_changed(&mut self) {
-        self.state.dirty.mark(tui_state::DIRTY_COMPOSER | tui_state::DIRTY_CURSOR);
+        // The footer's hints follow the draft (idle vs composing).
+        self.state.dirty.mark(tui_state::DIRTY_COMPOSER | tui_state::DIRTY_CURSOR | tui_state::DIRTY_STATUS);
         self.refresh_ultrathink();
+        self.refresh_popup();
+        if self.draft_dir.len() != 0 {
+            self.draft_due_ms = self.now_ms + DRAFT_SAVE_MS;
+        }
+    }
+
+    // A paste (bracketed or from the clipboard), as OG classifies it: inline text, a collapsed
+    // `[Pasted text #N · M lines]` chip, or an existing image file as an `[Image #N]` chip. It
+    // replaces the composer selection.
+    pub fn paste(&mut self, data: u8[]) {
+        self.delete_composer_selection();
+        kind := tui_select::classify_paste(&data);
+        match kind {
+            .Inline => { self.state.composer.insert(&data); },
+            .CollapsedText(lines) => { self.state.composer.paste_chip(data, lines); },
+            .ImagePath(path) => {
+                match fs::read(&path) {
+                    bytes: u8[] => { self.state.composer.image_chip(bytes); },
+                    e: fs::Error => { self.state.composer.insert(&data); }
+                }
+            }
+        }
+        self.edited(.Discrete);
+    }
+
+    // Ctrl+V / Alt+V: an image on the clipboard attaches as a chip, else its text pastes.
+    fn paste_clipboard(&mut self) {
+        match tui_select::read_clipboard_image_png() {
+            Some(png) => {
+                self.delete_composer_selection();
+                self.state.composer.image_chip(png);
+                self.edited(.Discrete);
+                return;
+            },
+            None => {}
+        }
+        match tui_select::read_clipboard_text() {
+            Some(text) => { self.paste(text); },
+            None => { self.notice("The clipboard is empty", false); }
+        }
+    }
+
+    // Removes the selected composer text (typing, deleting and pasting replace a selection).
+    fn delete_composer_selection(&mut self) -> bool {
+        if !self.state.composer_sel.has_selection() {
+            return false;
+        }
+        r := self.state.composer_sel.normalized();
+        self.state.composer_sel.clear();
+        self.state.composer.cursor = r.start.min(self.state.composer.text.len());
+        return self.state.composer.delete_range(r.start, r.end);
+    }
+
+    // Shift+arrows extend the composer selection from the cursor.
+    fn extend_composer_selection(&mut self, to: u64) {
+        c := self.state.composer.cursor;
+        if !self.state.composer_sel.has_selection() {
+            self.state.composer_sel.set_cursor_select(c, c);
+        }
+        self.state.composer.cursor = to;
+        self.state.composer_sel.extend_to(to);
+        self.state.dirty.mark(tui_state::DIRTY_COMPOSER | tui_state::DIRTY_CURSOR);
+    }
+
+    fn clear_composer_selection(&mut self) {
+        if self.state.composer_sel.has_selection() {
+            self.state.composer_sel.clear();
+            self.state.dirty.mark(tui_state::DIRTY_COMPOSER);
+        }
     }
 
     // An edit of the composer: committed as an undo step (typing and deleting runs coalesce).
@@ -1435,90 +2068,14 @@ impl AppController {
         }
     }
 
-    fn move_picker(&mut self, delta: i64, len: u64) {
-        if self.state.overlays.items.len() == 0 {
-            return;
-        }
-        top := self.state.overlays.pop();
-        mut clamp := |p: &tui_state::Picker| -> tui_state::Picker {
-            n := len.max(1).i64();
-            tui_state::Picker { selected: (p.selected.i64() + delta).max(0).min(n - 1).u32(), filter: p.filter.copy() }
-        };
-        mut moved: tui_state::OverlayModal? = None;
-        match &top {
-            .SessionPicker(p) => { moved = Some(tui_state::OverlayModal::SessionPicker(clamp(p))); },
-            .ModelPicker(p) => { moved = Some(tui_state::OverlayModal::ModelPicker(clamp(p))); },
-            .CommandPalette(p) => { moved = Some(tui_state::OverlayModal::CommandPalette(clamp(p))); },
-            .UndoModal(p) => { moved = Some(tui_state::OverlayModal::UndoModal(clamp(p))); },
-            _ => {}
-        }
-        self.state.overlays.push(moved ?? top);
-        self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
-    }
-
-    fn picker_len(&self, tag: u8) -> u64 {
-        if tag == 2 {
-            return self.model.sessions.len();
-        } else if tag == 3 {
-            return tui_widgets::model_rows(&self.model).len();
-        } else if tag == 4 {
-            return tui_widgets::slash_help().len();
-        } else if tag == 6 {
-            return self.model.checkpoints.len();
-        }
-        return 0;
-    }
-
-    fn activate_picker(&mut self, tag: u8, sel: u64) {
-        self.state.close_overlay();
-        if tag == 2 {
-            if sel < self.model.sessions.len() {
-                id := self.model.sessions[sel].session_id.copy();
-                self.switch_session(&id);
-            }
-        } else if tag == 3 {
-            rows := tui_widgets::model_rows(&self.model);
-            target := self.picker_for;
-            self.picker_for = PICK_SESSION;
-            if sel < rows.len() {
-                spec := rows[sel].copy();
-                if (target == PICK_COMMIT) || (target == PICK_TITLE) {
-                    kind := if target == PICK_COMMIT { "commit" } else { "title" };
-                    self.rpc("settings.set_helper", json::Member[jm("kind", js(kind)), jm("model", js(&spec))]);
-                } else if target == PICK_DEFAULT {
-                    self.set_default_model(&spec);
-                } else {
-                    self.switch_model(&spec);
-                }
-            }
-        } else if tag == 4 {
-            rows := tui_widgets::slash_help();
-            if sel < rows.len() {
-                cmd := rows[sel].split(" ")[0].copy();
-                self.run_slash(&cmd);
-            }
-        } else if tag == 6 {
-            if sel < self.model.checkpoints.len() {
-                idx := self.model.checkpoints[sel];
-                cp := self.model.items[idx].ref_id.copy();
-                if self.require_session() {
-                    id := new_cmd_id(self.now_ms.max(1));
-                    r := encode_undo_to(&id, &self.session_id, &cp);
-                    if self.push_cmd(.UndoTo, id, r) {
-                        self.redo_stack.push(cp);
-                    }
-                }
-            }
-        }
-    }
-
     pub fn handle_key(&mut self, k: tui_term::KeyEvent) {
         if k.kind == .Release {
             return;
         }
         ctrl := (k.mods & tui_term::MOD_CTRL) != 0;
         alt := (k.mods & tui_term::MOD_ALT) != 0;
-        (tag, sel) := tui_widgets::top_overlay(&self.state);
+        shift := (k.mods & tui_term::MOD_SHIFT) != 0;
+        (tag, _) := tui_widgets::top_overlay(&self.state);
         // Settings, the sign-in view and the dictation setup take every key first (`q` included:
         // it types into their fields).
         if tag == 9 {
@@ -1533,6 +2090,11 @@ impl AppController {
         }
         if tag == 11 {
             self.dictation_setup_key(&k);
+            return;
+        }
+        if tag == 12 {
+            act := tui_export::handle_key(&mut self.model.export_modal, &k);
+            self.handle_export_action(act);
             return;
         }
         // An open modal owns the keyboard (the team drawer does not).
@@ -1552,16 +2114,19 @@ impl AppController {
             }
             return;
         }
+        if tag == 4 {
+            if ctrl && (k.code == tui_term::KeyCode::Char(99)) {
+                self.close_picker();
+                return;
+            }
+            self.picker_key(&k);
+            return;
+        }
         if (tag != 0) && (tag != 8) {
             match k.code {
                 .Esc => { self.state.close_overlay(); },
-                .Up => { self.move_picker(-1, self.picker_len(tag)); },
-                .Down | .Tab => { self.move_picker(1, self.picker_len(tag)); },
-                .Enter => { self.activate_picker(tag, sel); },
                 .Char(c) => {
-                    if ctrl && (c == 99) {
-                        self.state.close_overlay();
-                    } else if c == 113 {
+                    if (ctrl && (c == 99)) || (c == 113) {
                         self.state.close_overlay();
                     }
                 },
@@ -1569,7 +2134,59 @@ impl AppController {
             }
             return;
         }
+        // Thread find owns typing while open.
+        if self.model.find.is_some() && !(ctrl && (k.code == tui_term::KeyCode::Char(99))) {
+            self.find_key(&k);
+            return;
+        }
+        // The slash and `@` popups take navigation; everything else still edits the composer.
+        if self.model.popup_open() {
+            mut nav := false;
+            match k.code {
+                .Up | .Down | .Tab | .BackTab | .Enter | .Esc | .PageUp | .PageDown => { nav = !tui_term::is_newline_key(&k); },
+                _ => {}
+            }
+            if nav {
+                if k.code == tui_term::KeyCode::Esc {
+                    self.model.picker = None;
+                    self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+                    return;
+                }
+                slash := (self.model.picker_kind() ?? tui_chrome::PickerKind::FileMention) == .SlashComplete;
+                if slash && (k.code == tui_term::KeyCode::Tab) {
+                    // Tab completes the command in the composer; Enter runs it.
+                    mut id := match &self.model.picker {
+                        Some(p) => p.selected_id(),
+                        None => u8[]
+                    };
+                    if id.len() != 0 {
+                        if tui_chrome::slash_command_needs_argument(&id) {
+                            id.push(32);
+                        }
+                        self.state.composer.clear();
+                        self.state.type_text(&id);
+                        self.edited(.Discrete);
+                    }
+                    return;
+                }
+                if slash && (k.code == tui_term::KeyCode::Enter) {
+                    // Enter on a complete command runs what was typed.
+                    exact := match &self.model.picker {
+                        Some(p) => p.selected_id() == self.state.composer.text,
+                        None => false
+                    };
+                    if exact {
+                        self.model.picker = None;
+                        self.submit();
+                        return;
+                    }
+                }
+                self.picker_key(&k);
+                return;
+            }
+        }
         if tui_term::is_newline_key(&k) {
+            self.delete_composer_selection();
             self.state.type_text("\n");
             self.edited(.WordBreak);
             return;
@@ -1579,53 +2196,84 @@ impl AppController {
             .Esc => {
                 if tag == 8 {
                     self.state.close_overlay();
+                } else if self.state.composer_sel.has_selection() {
+                    self.clear_composer_selection();
                 } else if self.state.viewport.selection.is_some() {
                     self.state.viewport.selection = None;
-                    self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+                    self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
                 } else if self.turn_active() {
                     self.cancel_turn();
                 }
             },
             .Tab => {
                 if self.state.composer.is_empty() {
-                    self.state.open_overlay(.CommandPalette(tui_state::Picker::new()));
-                } else if self.state.composer.text.starts_with("/") {
-                    self.complete_slash();
+                    self.open_palette();
                 }
             },
             .Backspace => {
+                if self.delete_composer_selection() {
+                    self.edited(.Discrete);
+                    return;
+                }
                 changed := if ctrl || alt { self.state.composer.delete_word_back() } else { self.state.composer.backspace() };
                 if changed {
                     self.edited(if ctrl || alt { tui_state::EditKind::Discrete } else { tui_state::EditKind::Deleting });
                 }
             },
             .Delete => {
-                if self.state.composer.delete_forward() {
+                if self.delete_composer_selection() {
+                    self.edited(.Discrete);
+                } else if self.state.composer.delete_forward() {
                     self.edited(.Deleting);
                 }
             },
             .Left => {
-                if self.state.composer.move_left() {
-                    self.state.dirty.mark(tui_state::DIRTY_CURSOR | tui_state::DIRTY_COMPOSER);
+                if shift {
+                    c := self.state.composer.cursor;
+                    self.extend_composer_selection(self.state.composer.prev_boundary(c));
+                } else {
+                    self.clear_composer_selection();
+                    if self.state.composer.move_left() {
+                        self.state.dirty.mark(tui_state::DIRTY_CURSOR | tui_state::DIRTY_COMPOSER);
+                    }
                 }
             },
             .Right => {
-                if self.state.composer.move_right() {
-                    self.state.dirty.mark(tui_state::DIRTY_CURSOR | tui_state::DIRTY_COMPOSER);
+                if shift {
+                    c := self.state.composer.cursor;
+                    self.extend_composer_selection(self.state.composer.next_boundary(c));
+                } else {
+                    self.clear_composer_selection();
+                    if self.state.composer.move_right() {
+                        self.state.dirty.mark(tui_state::DIRTY_CURSOR | tui_state::DIRTY_COMPOSER);
+                    }
                 }
             },
             .Home => {
-                self.state.composer.cursor = line_start(&self.state.composer.text, self.state.composer.cursor);
-                self.state.dirty.mark(tui_state::DIRTY_CURSOR | tui_state::DIRTY_COMPOSER);
+                to := line_start(&self.state.composer.text, self.state.composer.cursor);
+                if shift {
+                    self.extend_composer_selection(to);
+                } else {
+                    self.clear_composer_selection();
+                    self.state.composer.cursor = to;
+                    self.state.dirty.mark(tui_state::DIRTY_CURSOR | tui_state::DIRTY_COMPOSER);
+                }
             },
             .End => {
-                self.state.composer.cursor = line_end(&self.state.composer.text, self.state.composer.cursor);
-                self.state.dirty.mark(tui_state::DIRTY_CURSOR | tui_state::DIRTY_COMPOSER);
+                to := line_end(&self.state.composer.text, self.state.composer.cursor);
+                if shift {
+                    self.extend_composer_selection(to);
+                } else {
+                    self.clear_composer_selection();
+                    self.state.composer.cursor = to;
+                    self.state.dirty.mark(tui_state::DIRTY_CURSOR | tui_state::DIRTY_COMPOSER);
+                }
             },
             .Up => {
                 if alt || ctrl {
                     self.state.scroll_up(1);
                 } else if self.state.composer.history_prev() {
+                    self.clear_composer_selection();
                     self.edited(.Discrete);
                 }
             },
@@ -1633,74 +2281,231 @@ impl AppController {
                 if alt || ctrl {
                     self.state.scroll_down(1);
                 } else if self.state.composer.history_next() {
+                    self.clear_composer_selection();
                     self.edited(.Discrete);
                 }
             },
             .PageUp => { self.state.scroll_up(SCROLL_KEY_LINES); },
             .PageDown => { self.state.scroll_down(SCROLL_KEY_LINES); },
+            .F(n) => {
+                if n == 3 {
+                    self.open_find();
+                }
+            },
             .Char(c) => { self.handle_char(c, k.mods); },
             _ => {}
         }
     }
 
+    // Keys for the open modal picker.
+    fn picker_key(&mut self, k: &tui_term::KeyEvent) {
+        mut action := tui_chrome::PickerAction::Idle;
+        match &mut self.model.picker {
+            Some(p) => { action = p.handle_key(k); },
+            None => {}
+        }
+        self.picker_action(action);
+    }
+
+    fn picker_action(&mut self, action: tui_chrome::PickerAction) {
+        match action {
+            .Idle => {},
+            .Redraw => { self.state.dirty.mark(tui_state::DIRTY_OVERLAY | tui_state::DIRTY_COMPOSER); },
+            .Accept(i) => { self.accept_picker(i); },
+            .Cancel => { self.close_picker(); }
+        }
+    }
+
+    // ---- thread find ----
+
+    pub fn open_find(&mut self) {
+        if self.model.find.is_none() {
+            self.model.find = Some(tui_chrome::ThreadFindState::new());
+        }
+        self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_TRANSCRIPT);
+    }
+
+    fn find_key(&mut self, k: &tui_term::KeyEvent) {
+        shift := (k.mods & tui_term::MOD_SHIFT) != 0;
+        mut action := tui_chrome::FindAction::Idle;
+        match &mut self.model.find {
+            Some(f) => {
+                match k.code {
+                    .F(n) => {
+                        if n == 3 {
+                            if shift {
+                                f.prev();
+                            } else {
+                                f.next();
+                            }
+                            action = .Redraw;
+                        }
+                    },
+                    _ => { action = f.handle_key(k, &self.model.rendered.lines); }
+                }
+            },
+            None => {}
+        }
+        match action {
+            .Idle => {},
+            .Redraw => {
+                self.jump_to_find_match();
+                self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_TRANSCRIPT);
+            },
+            .Close => {
+                self.model.find = None;
+                self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+            }
+        }
+    }
+
+    // Scrolls so the current match sits a third of the way down the viewport.
+    fn jump_to_find_match(&mut self) {
+        mut row: u64 = 0;
+        mut found := false;
+        match &self.model.find {
+            Some(f) => {
+                match f.current() {
+                    Some(mt) => {
+                        row = mt.row;
+                        found = true;
+                    },
+                    None => {}
+                }
+            },
+            None => {}
+        }
+        if !found {
+            return;
+        }
+        h := self.model.layout.transcript_h.u64();
+        max := self.state.viewport.max_scroll();
+        first := (row - row.min(h / 3)).min(max);
+        self.state.viewport.scroll = max - first;
+        self.state.viewport.follow_tail = self.state.viewport.scroll == 0;
+        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
+    }
+
     fn handle_char(&mut self, c: u32, mods: u8) {
         ctrl := (mods & tui_term::MOD_CTRL) != 0;
         alt := (mods & tui_term::MOD_ALT) != 0;
+        shift := (mods & tui_term::MOD_SHIFT) != 0;
+        super_key := (mods & tui_term::MOD_SUPER) != 0;
+        // Super+V dictates; Ctrl+V and Alt+V paste the clipboard (an image as a chip).
+        if ((c == 118) || (c == 86)) && super_key {
+            self.toggle_dictation();
+            return;
+        }
+        if ((c == 118) || (c == 86)) && (ctrl || alt) {
+            self.paste_clipboard();
+            return;
+        }
         if ctrl {
-            if c == 99 {
-                self.ctrl_c();
+            if (c == 99) || (c == 67) {
+                if shift || (c == 67) {
+                    self.copy_any();
+                } else {
+                    self.ctrl_c();
+                }
             } else if c == 100 {
                 self.quit = true;
             } else if c == 119 {
+                self.delete_composer_selection();
                 if self.state.composer.delete_word_back() {
                     self.edited(.Discrete);
                 }
             } else if c == 117 {
                 if !self.state.composer.is_empty() {
+                    self.state.composer_sel.clear();
                     self.state.composer.clear();
                     self.edited(.Discrete);
                 }
             } else if c == 97 {
-                self.state.composer.cursor = line_start(&self.state.composer.text, self.state.composer.cursor);
+                // Ctrl+A selects the whole draft.
+                n := self.state.composer.text.len();
+                self.state.composer_sel.set_cursor_select(0, n);
+                self.state.composer.cursor = n;
                 self.state.dirty.mark(tui_state::DIRTY_CURSOR | tui_state::DIRTY_COMPOSER);
             } else if c == 101 {
+                self.clear_composer_selection();
                 self.state.composer.cursor = line_end(&self.state.composer.text, self.state.composer.cursor);
                 self.state.dirty.mark(tui_state::DIRTY_CURSOR | tui_state::DIRTY_COMPOSER);
             } else if c == 44 {
                 self.open_settings(false);
+            } else if c == 102 {
+                self.open_find();
+            } else if (c == 107) || (c == 112) {
+                self.open_palette();
+            } else if c == 114 {
+                self.open_resume_picker();
+            } else if c == 111 {
+                self.toggle_focus_entry();
             } else if (c == 122) || (c == 90) {
                 // Ctrl+Z undoes the composer's last step; Ctrl+Shift+Z redoes it.
                 now := self.now_ms;
-                redo := (c == 90) || ((mods & tui_term::MOD_SHIFT) != 0);
+                redo := (c == 90) || shift;
                 done := if redo { self.state.composer.redo(now) } else { self.state.composer.undo(now) };
                 if done {
+                    self.state.composer_sel.clear();
                     self.composer_changed();
                 }
             }
             return;
         }
-        // Super+V (Kitty keyboard protocol), or Alt+V where the terminal cannot report Super.
-        super_key := (mods & tui_term::MOD_SUPER) != 0;
-        if ((c == 118) || (c == 86)) && (super_key != alt) {
-            self.toggle_dictation();
-            return;
-        }
         if (mods & (tui_term::MOD_SUPER | tui_term::MOD_META)) != 0 {
             return;
         }
-        if (c == 63) && self.state.composer.is_empty() {
-            self.state.open_overlay(.CommandPalette(tui_state::Picker::new()));
-            return;
+        if self.state.composer.is_empty() && !alt {
+            if c == 63 {
+                self.open_palette();
+                return;
+            }
+            // `y` copies a transcript selection (nothing to type over yet).
+            if (c == 121) && self.state.viewport.selection.is_some() {
+                self.copy_selection();
+                return;
+            }
         }
+        self.delete_composer_selection();
         mut s := u8[];
         tui_term::push_utf8(&mut s, c);
         self.state.type_text(&s);
         self.edited(tui_state::EditKind::of_char(c));
     }
 
-    // Ctrl+C ladder (§5): two presses within 1 s quit; a non-empty composer is cleared; while a
-    // turn runs it interrupts; idle it warns.
+    // Ctrl+O: expands or collapses the hovered entry, else the newest expandable one.
+    fn toggle_focus_entry(&mut self) {
+        match self.model.item_of(self.model.hovered_entry) {
+            Some(i) => {
+                self.toggle_item(i);
+                return;
+            },
+            None => {}
+        }
+        mut k := self.model.items.len();
+        while k > 0 {
+            k -= 1;
+            kind := self.model.items[k].kind;
+            if (kind == .Tool) || (kind == .Diff) || (kind == .Thinking) || (kind == .Plan) {
+                self.toggle_item(k);
+                return;
+            }
+        }
+    }
+
+    // Ctrl+C ladder (§5): a composer selection or a transcript selection is copied; then two
+    // presses within 1 s quit; a non-empty composer is cleared; while a turn runs it interrupts;
+    // idle it warns.
     fn ctrl_c(&mut self) {
+        if self.state.composer_sel.has_selection() {
+            text := self.state.composer_sel.selected_slice(&self.state.composer.text);
+            self.copy_text(&text);
+            return;
+        }
+        if self.selection_text().len() != 0 {
+            self.copy_selection();
+            return;
+        }
         now := self.now_ms;
         if (self.last_ctrl_c_ms != 0) && (now - self.last_ctrl_c_ms.min(now) <= DOUBLE_CTRL_C_MS) {
             self.quit = true;
@@ -1718,22 +2523,40 @@ impl AppController {
         }
     }
 
-    fn complete_slash(&mut self) {
-        prefix := self.state.composer.text.copy();
-        for cmd in slash_commands() {
-            if cmd.starts_with(prefix[0..prefix.len()]) && (cmd != prefix) {
-                self.state.composer.clear();
-                self.state.type_text(&cmd);
-                self.edited(.Discrete);
+    // Ctrl+Shift+C: the composer selection, the transcript selection, else the last response.
+    fn copy_any(&mut self) {
+        if self.state.composer_sel.has_selection() {
+            text := self.state.composer_sel.selected_slice(&self.state.composer.text);
+            self.copy_text(&text);
+        } else if self.selection_text().len() != 0 {
+            self.copy_selection();
+        } else {
+            self.copy_last_response();
+        }
+    }
+
+    fn copy_last_response(&mut self) {
+        mut k := self.model.items.len();
+        while k > 0 {
+            k -= 1;
+            if self.model.items[k].kind == .Assistant {
+                text := self.model.items[k].text.copy();
+                self.copy_text(&text);
                 return;
             }
         }
+        self.notice("No response to copy yet", false);
     }
 
     // Enter: a slash command runs; otherwise the prompt is sent (steering a running turn).
     pub fn submit(&mut self) {
         if self.state.composer.is_empty() {
             return;
+        }
+        self.state.composer_sel.clear();
+        if self.model.popup_open() {
+            self.model.picker = None;
+            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
         }
         if self.state.composer.text.starts_with("/") {
             line := self.state.composer.text.copy();
@@ -1742,9 +2565,14 @@ impl AppController {
             self.run_slash(&line);
             return;
         }
+        // Collapsed pastes expand to what was pasted; image chips stay as their labels.
         text := self.state.composer.submit();
         self.state.composer.take_attachments();
         self.composer_changed();
+        if self.draft_dir.len() != 0 {
+            tui_select::clear_draft(&self.draft_dir, &self.draft_name());
+            self.draft_due_ms = 0;
+        }
         self.send_prompt(&text);
     }
 
@@ -1810,6 +2638,7 @@ impl AppController {
                 if choice.icons != self.model.settings.values.icons {
                     self.model.settings.values.icons = choice.icons;
                     self.set_config("icons", if choice.icons == .NerdFont { "nerd_font" } else { "unicode" });
+                    self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
                 }
                 if self.rpc("dictation.install", json::Member[jm("backend", js(&choice.accelerator)), jm("model", js(&choice.model))]) {
                     self.record_after_install = choice.record;
@@ -2080,7 +2909,9 @@ impl AppController {
             }
         }
         self.refresh_ultrathink();
-        self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_COMPOSER | tui_state::DIRTY_OVERLAY);
+        // Labels, margin, composer height, footer, hints, icons and cursor take effect at once.
+        self.model.render_key = 0;
+        self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
     }
 
     // The link is up (Welcome): load what borgd has in force (and quota for an open Settings).
@@ -2114,11 +2945,6 @@ impl AppController {
         params := self.session_params();
         self.call_rpc("settings.get", &params);
         self.call_rpc("usage.fetch", "{}");
-    }
-
-    fn open_picker(&mut self, target: u8) {
-        self.picker_for = target;
-        self.state.open_overlay(.ModelPicker(tui_state::Picker::new()));
     }
 
     // A preference write; the live session follows a provider, model or effort change at once.
@@ -2173,8 +2999,8 @@ impl AppController {
             .Close => { self.close_overlay_tag(9); },
             .Quit => { self.quit = true; },
             .Notice(text) => { self.notice(&text, false); },
-            .OpenModelPicker => { self.open_picker(PICK_DEFAULT); },
-            .OpenHelperModelPicker(kind) => { self.open_picker(if kind == .Commit { PICK_COMMIT } else { PICK_TITLE }); },
+            .OpenModelPicker => { self.open_model_picker(PICK_DEFAULT); },
+            .OpenHelperModelPicker(kind) => { self.open_model_picker(if kind == .Commit { PICK_COMMIT } else { PICK_TITLE }); },
             .OpenDictation => { self.open_dictation_setup(false); },
             .OpenSignIn => { self.show_sign_in(); },
             .RunCommand(cmd) => {
@@ -2216,23 +3042,7 @@ impl AppController {
             efforts.push(e.copy());
         }
         if arg.len() == 0 {
-            mut msg := "Effort: ".bytes().copy();
-            current := self.model.settings.values.effort.copy();
-            if current.len() != 0 {
-                msg.append(&current);
-            } else {
-                msg.append("default");
-            }
-            if efforts.len() != 0 {
-                msg.append(" · /effort ");
-                for i, e in &efforts {
-                    if i != 0 {
-                        msg.push(124);
-                    }
-                    msg.append(e);
-                }
-            }
-            self.notice(&msg, false);
+            self.open_effort_picker();
             return;
         }
         mut known := efforts.len() == 0;
@@ -2421,6 +3231,11 @@ impl AppController {
     // Timers that send something: the running sign-in's poll. Idle, nothing is due.
     pub fn tick(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
+        if (self.draft_due_ms != 0) && (now_ms >= self.draft_due_ms) {
+            self.save_draft_now();
+        }
+        self.refresh_git(now_ms);
+        self.autoscroll_step(now_ms);
         if (self.login_poll_ms == 0) || (now_ms < self.login_poll_ms) {
             return;
         }
@@ -2430,6 +3245,22 @@ impl AppController {
         }
         if self.call_rpc("login.poll", "{}").len() == 0 {
             self.end_sign_in("Sign-in interrupted: borgd is not connected", true);
+        }
+    }
+
+    // The footer's git status: re-read on activity once the cached one is older than its TTL
+    // (an idle TUI never runs git).
+    pub fn refresh_git(&mut self, now_ms: u64) {
+        if !self.git_enabled || (self.model.cwd.len() == 0) || self.git.is_fresh(&self.model.cwd, now_ms) {
+            return;
+        }
+        cwd := self.model.cwd.copy();
+        next := self.git.get(&cwd, now_ms);
+        before := match &self.model.git { Some(g) => g.tooltip(), None => u8[] };
+        after := match &next { Some(g) => g.tooltip(), None => u8[] };
+        self.model.git = next;
+        if before != after {
+            self.state.dirty.mark(tui_state::DIRTY_STATUS);
         }
     }
 
@@ -2511,14 +3342,6 @@ impl AppController {
 
     // ---- mouse (§4) ----
 
-    fn content_line_at(&self, y: u16) -> u64? {
-        lay := self.model.layout;
-        if (y < lay.transcript_y) || (y >= lay.transcript_y + lay.transcript_h) {
-            return None;
-        }
-        return Some(self.state.viewport.first_visible_line() + (y - lay.transcript_y).u64());
-    }
-
     fn apply_scroll(&mut self, lines: i64) {
         if lines > 0 {
             self.state.scroll_up(lines.u64());
@@ -2527,7 +3350,49 @@ impl AppController {
         }
     }
 
+    // What the pointer is over, mirrored into what the transcript renders hovered.
+    fn sync_hover(&mut self) {
+        mut entry := tui_render::NO_INDEX;
+        mut link: u32 = 0;
+        mut run := tui_render::NO_INDEX;
+        match self.state.hover {
+            .Entry(e) => { entry = e; },
+            .Link(id) => { link = id; },
+            .RunHeader(a) => { run = a; },
+            _ => {}
+        }
+        if (entry != self.model.hovered_entry) || (link != self.model.hovered_link) || (run != self.model.hovered_run) {
+            self.model.hovered_entry = entry;
+            self.model.hovered_link = link;
+            self.model.hovered_run = run;
+            self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+        }
+    }
+
+    // The selection endpoint under terminal cell (x, y), clamped into the transcript viewport.
+    fn point_at(&self, x: u16, y: u16) -> tui_select::SelectionPoint {
+        lay := self.model.layout;
+        return tui_select::selection_point_from_viewport(&self.model.sel_ranges, &self.model.rendered.lines, lay.x0, lay.transcript_y, lay.text_w, lay.transcript_h.max(1), self.model.first_visible, x, y);
+    }
+
+    fn in_transcript(&self, x: u16, y: u16) -> bool {
+        lay := self.model.layout;
+        return !lay.launch && (y >= lay.transcript_y) && (y < lay.transcript_y + lay.transcript_h) && (x >= lay.x0) && (x < lay.x0 + lay.text_w);
+    }
+
+    // The composer byte offset under (x, y) in the composer's text cells.
+    fn composer_offset_at(&self, x: u16, y: u16) -> u64 {
+        r := tui_widgets::composer_text_rect(self.model.layout);
+        c := &self.state.composer;
+        cl := tui_widgets::composer_layout(&c.text, c.cursor, r.w.u64());
+        row := (self.model.composer_first + sub(y.u64(), r.y.u64()).min(sub(r.h.u64(), 1))).min(sub(cl.lines.len(), 1));
+        col := sub(x.u64(), r.x.u64());
+        return cl.starts[row] + byte_at_col(&cl.lines[row], col);
+    }
+
     pub fn handle_mouse(&mut self, m: tui_term::MouseEvent) {
+        self.pointer_x = m.x;
+        self.pointer_y = m.y;
         (tag, _) := tui_widgets::top_overlay(&self.state);
         if tag == 9 {
             // The settings screen: hover, wheel and clicks on its own hit regions.
@@ -2549,10 +3414,28 @@ impl AppController {
         if (tag == 10) || (tag == 11) {
             return;
         }
-        modal := (tag != 0) && (tag != 8);
+        if tag == 12 {
+            act := tui_export::handle_mouse(&mut self.model.export_modal, &m);
+            self.handle_export_action(act);
+            return;
+        }
+        // A modal picker: hover selects, the wheel scrolls, a click accepts; outside dismisses.
+        if tag == 4 {
+            self.picker_mouse(&m, true);
+            return;
+        }
+        if (tag == 1) || (tag == 7) {
+            return;
+        }
+        // The slash and `@` popups take the pointer over their rows.
+        if self.model.popup_open() && self.over_picker(m.x, m.y) {
+            self.picker_mouse(&m, false);
+            return;
+        }
         match m.kind {
             .Moved => {
                 self.state.pointer_at(m.x, m.y);
+                self.sync_hover();
                 sb := self.model.scrollbar;
                 over := sb.visible && (m.x >= sb.x) && (m.y >= sb.thumb_y) && (m.y < sb.thumb_y + sb.thumb_h);
                 if over != self.model.scrollbar_hover {
@@ -2562,108 +3445,228 @@ impl AppController {
             },
             .ScrollUp | .ScrollDown => {
                 up := m.kind == .ScrollUp;
-                if modal {
-                    self.move_picker(if up { -1 } else { 1 }, self.picker_len(tag));
-                } else {
+                if !self.scroll_run_at(m.x, m.y, up) {
                     self.wheel.queue(up, 1, self.model.layout.transcript_h.u64());
                 }
             },
-            .Down => {
-                if modal {
-                    return;
+            .Down => { self.mouse_down(&m, tag); },
+            .Drag => { self.mouse_drag(m.x, m.y); },
+            .Up => { self.mouse_up(m.x, m.y); },
+            _ => {}
+        }
+    }
+
+    fn over_picker(&self, x: u16, y: u16) -> bool {
+        match &self.model.picker {
+            Some(p) => { return p.hit_test(x, y).is_some(); },
+            None => { return false; }
+        }
+    }
+
+    fn picker_mouse(&mut self, m: &tui_term::MouseEvent, modal: bool) {
+        if modal && (m.kind == .Down) && !self.over_picker(m.x, m.y) {
+            self.close_picker();
+            return;
+        }
+        mut action := tui_chrome::PickerAction::Idle;
+        match &mut self.model.picker {
+            Some(p) => { action = p.handle_mouse(m); },
+            None => {}
+        }
+        self.picker_action(action);
+    }
+
+    fn mouse_down(&mut self, m: &tui_term::MouseEvent, tag: u8) {
+        hit := self.state.viewport.hit_test(m.x, m.y);
+        if m.button == .Right {
+            match hit {
+                .Entry(e) => { self.open_entry_actions(e); },
+                _ => {}
+            }
+            return;
+        }
+        if m.button != .Left {
+            return;
+        }
+        if (tag == 8) && !(hit == tui_state::HoverTarget::StatusItem(tui_chrome::PillKind::Agents.u8())) {
+            self.state.close_overlay();
+        }
+        // Multi-click: within 400 ms on the same cell.
+        now := self.now_ms;
+        same := (self.click_count != 0) && (m.x == self.last_click_x) && (m.y == self.last_click_y) && (now - self.last_click_ms.min(now) <= MULTI_CLICK_MS);
+        self.click_count = if same { (self.click_count + 1).min(3) } else { 1 };
+        self.last_click_ms = now;
+        self.last_click_x = m.x;
+        self.last_click_y = m.y;
+        match hit {
+            .Scrollbar => {
+                sb := self.model.scrollbar;
+                mut grab := (sb.thumb_h - 1) / 2;
+                if (m.y >= sb.thumb_y) && (m.y < sb.thumb_y + sb.thumb_h) {
+                    grab = m.y - sb.thumb_y;
+                } else {
+                    self.thumb_to(grab, m.y);
                 }
-                hit := self.state.viewport.hit_test(m.x, m.y);
-                if m.button == .Right {
-                    match hit {
-                        .ToolCard(i) => { self.copy_item(i); },
-                        _ => {}
-                    }
-                    return;
-                }
-                if m.button != .Left {
-                    return;
-                }
-                if (tag == 8) && !(hit == tui_state::HoverTarget::StatusItem(3)) {
-                    self.state.close_overlay();
-                }
-                match hit {
-                    .Scrollbar => {
-                        sb := self.model.scrollbar;
-                        mut grab := (sb.thumb_h - 1) / 2;
-                        if (m.y >= sb.thumb_y) && (m.y < sb.thumb_y + sb.thumb_h) {
-                            grab = m.y - sb.thumb_y;
-                        } else {
-                            self.thumb_to(grab, m.y);
-                        }
-                        self.wheel.cancel();
-                        self.gesture = .ThumbDrag(grab);
-                    },
-                    .Dictation => { self.toggle_dictation(); },
-                    .StatusItem(n) => {
-                        if n == 1 {
-                            self.open_picker(PICK_SESSION);
-                        } else if n == 2 {
-                            self.open_settings(false);
-                        } else if n == 3 {
-                            if tag == 8 {
-                                self.state.close_overlay();
-                            } else {
-                                self.state.open_overlay(.TeamDrawer);
-                            }
-                        } else if n == 4 {
-                            back := self.state.viewport.scroll;
-                            self.state.scroll_down(back);
-                            self.state.viewport.selection = None;
-                            self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
-                        }
-                    },
-                    _ => {
-                        match self.content_line_at(m.y) {
-                            Some(line) => {
-                                if self.state.viewport.selection.is_some() {
-                                    self.state.viewport.selection = None;
-                                    self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
-                                }
-                                self.press_line = line;
-                                self.press_col = m.x;
-                                self.gesture = .Pressed(line);
-                            },
-                            None => {}
-                        }
-                    }
+                self.wheel.cancel();
+                self.gesture = .ThumbDrag(grab);
+            },
+            .Dictation => { self.toggle_dictation(); },
+            .StatusItem(k) => { self.pill_click(tui_widgets::pill_kind(k)); },
+            .Hint(n) => {
+                if n == 0 {
+                    self.state.composer.clear();
+                    self.state.type_text("/");
+                    self.edited(.Discrete);
+                } else {
+                    self.open_palette();
                 }
             },
-            .Drag => {
-                match self.gesture {
-                    .ThumbDrag(grab) => { self.thumb_to(grab, m.y); },
-                    .Pressed(_) | .Selecting => {
-                        lay := self.model.layout;
-                        // Selection autoscroll at the viewport edges.
-                        if m.y < lay.transcript_y {
-                            self.state.scroll_up(2);
-                        } else if m.y >= lay.transcript_y + lay.transcript_h {
-                            self.state.scroll_down(2);
-                        }
-                        yy := m.y.max(lay.transcript_y).min(lay.transcript_y + lay.transcript_h.max(1) - 1);
-                        line := self.content_line_at(yy) ?? self.press_line;
-                        col := m.x.min(lay.text_w.max(1) - 1);
-                        self.state.viewport.selection = Some(tui_state::Selection { anchor: tui_state::TextPos { line: self.press_line, col: self.press_col }, extent: tui_state::TextPos { line: line, col: col } });
-                        self.gesture = .Selecting;
-                        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
-                    },
-                    .Idle => {}
+            .Composer => {
+                off := self.composer_offset_at(m.x, m.y);
+                self.state.composer.cursor = off;
+                if self.click_count >= 2 {
+                    r := tui_select::word_bounds_at(&self.state.composer.text, off);
+                    self.state.composer_sel.set_cursor_select(r.start, r.end);
+                    self.state.composer.cursor = r.end;
+                    self.gesture = .Idle;
+                } else {
+                    self.state.composer_sel.set_cursor_select(off, off);
+                    self.state.composer_sel.dragging = true;
+                    self.gesture = .ComposerSelecting;
                 }
+                self.state.dirty.mark(tui_state::DIRTY_COMPOSER | tui_state::DIRTY_CURSOR);
             },
-            .Up => {
-                match self.gesture {
-                    .Pressed(_) => { self.click_row(m.y); },
-                    .Selecting => { self.copy_selection(); },
-                    _ => {}
+            _ => {
+                if !self.in_transcript(m.x, m.y) {
+                    return;
                 }
-                self.gesture = .Idle;
+                self.clear_composer_selection();
+                self.press_transcript(m.x, m.y);
+            }
+        }
+    }
+
+    // A press in the transcript anchors a selection; a double click takes the word, a triple
+    // click the row (both copied at once).
+    fn press_transcript(&mut self, x: u16, y: u16) {
+        lay := self.model.layout;
+        row := self.model.first_visible + (y - lay.transcript_y).u64();
+        col := (x - lay.x0).u64();
+        if (self.click_count >= 2) && (row < self.model.rendered.lines.len()) {
+            line := &self.model.rendered.lines[row];
+            range := if self.click_count == 2 { tui_select::word_range_at(line, col) } else { tui_select::line_range_at(line) };
+            match range {
+                Some(r) => {
+                    a := tui_select::selection_point_for_row(&self.model.sel_ranges, &self.model.rendered.lines, row, r.start);
+                    b := tui_select::selection_point_for_row(&self.model.sel_ranges, &self.model.rendered.lines, row, r.end);
+                    mut sel := tui_select::TextSelection::begin(a, self.click_count);
+                    sel.extend_to(b);
+                    sel.finish();
+                    self.state.viewport.selection = Some(sel);
+                    self.gesture = .Idle;
+                    self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
+                    if self.model.settings.values.auto_copy {
+                        self.copy_selection();
+                    }
+                    return;
+                },
+                None => {}
+            }
+        }
+        if self.state.viewport.selection.is_some() {
+            self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
+        }
+        self.state.viewport.selection = Some(tui_select::TextSelection::begin(self.point_at(x, y), 1));
+        self.gesture = .Pressed;
+    }
+
+    fn mouse_drag(&mut self, x: u16, y: u16) {
+        match self.gesture {
+            .ThumbDrag(grab) => { self.thumb_to(grab, y); },
+            .Pressed | .Selecting => {
+                p := self.point_at(x, y);
+                match &mut self.state.viewport.selection {
+                    Some(sel) => { sel.extend_to(p); },
+                    None => {}
+                }
+                self.gesture = .Selecting;
+                lay := self.model.layout;
+                dir := tui_select::selection_autoscroll_direction(lay.transcript_y, lay.transcript_h, y);
+                if (dir != 0) && (self.autoscroll_ms == 0) {
+                    self.autoscroll_ms = self.now_ms + AUTOSCROLL_MS;
+                } else if dir == 0 {
+                    self.autoscroll_ms = 0;
+                }
+                self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
+            },
+            .ComposerSelecting => {
+                r := tui_widgets::composer_text_rect(self.model.layout);
+                cx := x.max(r.x).min(r.x + r.w.max(1) - 1);
+                cy := y.max(r.y).min(r.y + r.h.max(1) - 1);
+                off := self.composer_offset_at(cx, cy);
+                self.state.composer_sel.extend_to(off);
+                self.state.composer.cursor = off;
+                self.state.dirty.mark(tui_state::DIRTY_COMPOSER | tui_state::DIRTY_CURSOR);
+            },
+            .Idle => {}
+        }
+    }
+
+    fn mouse_up(&mut self, x: u16, y: u16) {
+        self.autoscroll_ms = 0;
+        match self.gesture {
+            .Pressed => {
+                self.state.viewport.selection = None;
+                self.click_transcript(x, y);
+            },
+            .Selecting => {
+                mut kept := false;
+                match &mut self.state.viewport.selection {
+                    Some(sel) => { kept = sel.finish(); },
+                    None => {}
+                }
+                if !kept || (self.selection_text().len() == 0) {
+                    self.state.viewport.selection = None;
+                    self.click_transcript(x, y);
+                } else if self.model.settings.values.auto_copy {
+                    self.copy_selection();
+                }
+                self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
+            },
+            .ComposerSelecting => {
+                self.state.composer_sel.dragging = false;
+                if !self.state.composer_sel.has_selection() {
+                    self.state.composer_sel.clear();
+                }
             },
             _ => {}
         }
+        self.gesture = .Idle;
+    }
+
+    // One autoscroll step while a selection drag rests on the viewport's top or bottom row.
+    fn autoscroll_step(&mut self, now_ms: u64) {
+        if (self.autoscroll_ms == 0) || (now_ms < self.autoscroll_ms) {
+            return;
+        }
+        lay := self.model.layout;
+        dir := tui_select::selection_autoscroll_direction(lay.transcript_y, lay.transcript_h, self.pointer_y);
+        if (dir == 0) || !(self.gesture == Gesture::Selecting) {
+            self.autoscroll_ms = 0;
+            return;
+        }
+        max := self.state.viewport.max_scroll();
+        first := tui_select::advance_selection_autoscroll(self.state.viewport.first_visible_line(), max, dir);
+        self.state.viewport.scroll = max - first.min(max);
+        self.state.viewport.follow_tail = self.state.viewport.scroll == 0;
+        self.model.first_visible = first;
+        p := self.point_at(self.pointer_x, self.pointer_y);
+        match &mut self.state.viewport.selection {
+            Some(sel) => { sel.extend_to(p); },
+            None => {}
+        }
+        self.autoscroll_ms = now_ms + AUTOSCROLL_MS;
+        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
     }
 
     fn thumb_to(&mut self, grab: u16, y: u16) {
@@ -2677,63 +3680,334 @@ impl AppController {
         }
     }
 
-    // A click on a transcript row: a run header toggles its accordion, a tool/thinking row or a
-    // plan card toggles its expansion.
-    fn click_row(&mut self, y: u16) {
-        lay := self.model.layout;
-        if (y < lay.transcript_y) || (y >= lay.transcript_y + lay.transcript_h) {
+    // A click (no drag) in the transcript: a link opens, a run header toggles its accordion, a
+    // tool, reasoning or plan entry toggles its expansion.
+    fn click_transcript(&mut self, x: u16, y: u16) {
+        match self.state.viewport.hit_test(x, y) {
+            .Link(id) => { self.open_link(id); },
+            .RunHeader(a) => { self.toggle_run(a); },
+            .Entry(e) => {
+                match self.model.item_of(e) {
+                    Some(i) => {
+                        kind := self.model.items[i].kind;
+                        if (kind == .Tool) || (kind == .Diff) || (kind == .Thinking) || (kind == .Plan) {
+                            self.toggle_item(i);
+                        }
+                    },
+                    None => {}
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn toggle_item(&mut self, i: u64) {
+        if i >= self.model.items.len() {
             return;
         }
-        r := (y - lay.transcript_y).u64();
-        if r >= self.model.row_items.len() {
+        self.model.items[i].expanded = !self.model.items[i].expanded;
+        self.model.items[i].touch();
+        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+    }
+
+    // Opens or closes the run starting at entry `start`.
+    fn toggle_run(&mut self, start: u64) {
+        let Some(i) = self.model.item_of(start) else {
             return;
-        }
-        idx := self.model.row_items[r];
-        if idx == 0 {
-            return;
-        }
-        i := idx - 1;
-        line := self.model.row_lines[r];
-        kind := self.model.items[i].kind;
-        is_head := (kind == .Tool) && ((i + 1 < self.model.items.len()) && (self.model.items[i + 1].kind == .Tool)) && !((i > 0) && (self.model.items[i - 1].kind == .Tool));
-        if is_head && (line == 0) {
-            self.model.items[i].run_expanded = !self.model.items[i].run_expanded;
-            // Every member's lines depend on the head's state.
-            mut k := i;
-            while (k < self.model.items.len()) && (self.model.items[k].kind == .Tool) {
-                self.model.items[k].touch();
-                k += 1;
+        };
+        bid := self.model.items[i].block_id;
+        mut open := false;
+        for r in &self.model.rendered.runs {
+            if r.start_entry == start {
+                open = r.expanded;
             }
-        } else if (kind == .Tool) || (kind == .Thinking) || (kind == .Plan) {
-            self.model.items[i].expanded = !self.model.items[i].expanded;
-            self.model.items[i].touch();
-        } else {
-            return;
+        }
+        mut found := false;
+        for k in self.model.run_views.len() {
+            if self.model.run_views[k].block_id == bid {
+                self.model.run_views[k].expanded = !open;
+                self.model.run_views[k].follow = true;
+                found = true;
+            }
+        }
+        if !found {
+            self.model.run_views.push(tui_widgets::RunUi { block_id: bid, expanded: !open, scroll: 0, follow: true });
         }
         self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
     }
 
+    // The wheel over an expanded run's viewport scrolls the run (up leaves its tail, reaching
+    // the bottom follows it again); at either end the transcript scrolls instead.
+    fn scroll_run_at(&mut self, x: u16, y: u16, up: bool) -> bool {
+        if !self.in_transcript(x, y) {
+            return false;
+        }
+        row := self.model.first_visible + (y - self.model.layout.transcript_y).u64();
+        mut start := tui_render::NO_INDEX;
+        mut offset: u64 = 0;
+        mut max_offset: u64 = 0;
+        for r in &self.model.rendered.runs {
+            if r.expanded && (row >= r.content_start) && (row < r.content_end) && (r.total_rows > r.viewport_h) {
+                start = r.start_entry;
+                offset = r.offset;
+                max_offset = r.total_rows - r.viewport_h;
+            }
+        }
+        if start == tui_render::NO_INDEX {
+            return false;
+        }
+        if (up && (offset == 0)) || (!up && (offset >= max_offset)) {
+            return false;
+        }
+        let Some(i) = self.model.item_of(start) else {
+            return false;
+        };
+        bid := self.model.items[i].block_id;
+        to := if up { sub(offset, 3) } else { (offset + 3).min(max_offset) };
+        follow := to >= max_offset;
+        mut found := false;
+        for k in self.model.run_views.len() {
+            if self.model.run_views[k].block_id == bid {
+                self.model.run_views[k].scroll = to;
+                self.model.run_views[k].follow = follow;
+                self.model.run_views[k].expanded = true;
+                found = true;
+            }
+        }
+        if !found {
+            self.model.run_views.push(tui_widgets::RunUi { block_id: bid, expanded: true, scroll: to, follow: follow });
+        }
+        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+        return true;
+    }
+
+    // A transcript link opens in this machine's browser when there is one, else it is copied.
+    fn open_link(&mut self, id: u32) {
+        mut url := u8[];
+        for l in &self.model.rendered.links {
+            if l.id == id {
+                url = l.url.copy();
+            }
+        }
+        if url.len() == 0 {
+            return;
+        }
+        if self.browser {
+            open_in_browser(&url);
+            mut msg := "Opened ".bytes().copy();
+            msg.append(&url);
+            self.notice(&msg, false);
+        } else {
+            self.copy_text(&url);
+        }
+    }
+
+    // A status, footer or launch pill.
+    fn pill_click(&mut self, kind: tui_chrome::PillKind) {
+        match kind {
+            .Model => { self.open_model_picker(PICK_SESSION); },
+            .Effort => { self.open_effort_picker(); },
+            .Fast => { self.toggle_fast(); },
+            .Access => { self.open_access_picker(); },
+            .Agents => {
+                (tag, _) := tui_widgets::top_overlay(&self.state);
+                if tag == 8 {
+                    self.state.close_overlay();
+                } else {
+                    self.state.open_overlay(.TeamDrawer);
+                }
+            },
+            .Goal => { self.show_picker(tui_chrome::PickerState::new(.Goal, "Goal", tui_chrome::goal_options(false))); },
+            .Cwd => { self.open_dir_picker(); },
+            .Git => { self.open_git_picker(); },
+            .Settings => { self.open_settings(false); },
+            .Billing => { self.open_settings(true); },
+            .Resume => { self.open_resume_picker(); },
+            .KeyHints => { self.open_palette(); },
+            .JumpToBottom => {
+                back := self.state.viewport.scroll;
+                self.state.scroll_down(back);
+                self.state.viewport.follow_tail = true;
+                self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
+            },
+            .Status => {
+                if self.turn_active() {
+                    self.cancel_turn();
+                } else {
+                    input := tui_widgets::status_input(&self.model, &self.state);
+                    self.notice(&tui_chrome::pill_tooltip(.Status, &input), false);
+                }
+            },
+            _ => {
+                input := tui_widgets::status_input(&self.model, &self.state);
+                self.notice(&tui_chrome::pill_tooltip(kind, &input), false);
+            }
+        }
+    }
+
+    // The selected transcript text, chrome (gutters, diff markers, timers) excluded.
+    fn selection_text(&self) -> u8[] {
+        match &self.state.viewport.selection {
+            Some(sel) => {
+                match sel.resolve(&self.model.sel_ranges, &self.model.rendered.lines) {
+                    Some(r) => { return tui_select::selected_transcript_text(&self.model.rendered.lines, r.start, r.end) ?? u8[]; },
+                    None => { return u8[]; }
+                }
+            },
+            None => { return u8[]; }
+        }
+    }
+
+    // Copies to the system clipboard (when this is a real terminal) and through OSC 52, which
+    // goes out after the next frame; the footer says what was copied.
     pub fn copy_text(&mut self, text: &[u8]) {
         if text.len() == 0 {
             return;
         }
-        self.clipboard.append(&tui_widgets::osc52(text, self.tmux));
-        mut msg := "Copied ".bytes().copy();
-        tui_term::push_dec(&mut msg, text.len().min(tui_widgets::OSC52_MAX_RAW));
-        msg.append(" bytes");
-        self.notice(&msg, false);
+        mut osc := u8[];
+        if self.system_clipboard {
+            (ok, seq) := tui_select::copy_to_clipboard(text, self.tmux);
+            _ := ok;
+            osc = seq;
+        } else {
+            osc = tui_select::osc52_sequence(text, self.tmux) ?? u8[];
+        }
+        self.clipboard.append(&osc);
+        self.copy_notice(text);
     }
 
     pub fn copy_selection(&mut self) {
-        sel := match &self.state.viewport.selection {
-            Some(s) => s.*,
-            None => { return; }
-        };
-        lo := sel.anchor.line.min(sel.extent.line);
-        hi := sel.anchor.line.max(sel.extent.line);
-        lines := tui_widgets::transcript_plain(&self.model.items, lo, hi + 1);
-        text := tui_widgets::selection_text(&lines, lo, &sel);
+        text := self.selection_text();
         self.copy_text(&text);
+    }
+
+    // ---- /export (OpenCode-style session transcript export) ----
+
+    fn export_meta(&self) -> tui_export::ExportSessionMeta {
+        mut sid := u8[];
+        if self.session_id.len() == 16 {
+            sid = format_uuid(&self.session_id);
+        }
+        return tui_export::ExportSessionMeta {
+            session_id: sid,
+            title: self.model.header.title.copy(),
+            provider: self.model.header.provider.copy(),
+            model: self.model.header.model.copy(),
+            effort: self.model.settings.values.effort.copy(),
+            cwd: self.model.cwd.copy(),
+            exported_at: tui_export::now_utc_timestamp(),
+            input_tokens: self.model.header.context_used,
+            output_tokens: 0
+        };
+    }
+
+    pub fn export_command(&mut self, arg: &[u8]) {
+        parsed := tui_export::parse_export_args(arg, &self.model.export_modal.options);
+        if parsed.mode == .Error {
+            self.notice(&parsed.error, true);
+            return;
+        }
+        self.model.export_modal.options = parsed.options.dup();
+        if parsed.mode == .OpenModal {
+            meta := self.export_meta();
+            entries := tui_widgets::export_entries(&self.model, self.state.viewport.cols.u64().max(80));
+            self.model.export_modal.open_for(&meta, entries.len());
+            (tag, _) := tui_widgets::top_overlay(&self.state);
+            if tag != 12 {
+                self.state.open_overlay(.Export);
+            }
+            self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+        } else if parsed.mode == .SaveFile {
+            self.perform_export_file(&parsed.path, &parsed.options);
+        } else if parsed.mode == .CopyClipboard {
+            self.perform_export_copy(&parsed.options);
+        } else if parsed.mode == .OpenEditor {
+            self.perform_export_editor(&parsed.path, &parsed.options);
+        }
+    }
+
+    fn perform_export_file(&mut self, explicit_path: &[u8], opts: &tui_export::ExportOptions) {
+        meta := self.export_meta();
+        entries := tui_widgets::export_entries(&self.model, self.state.viewport.cols.u64().max(80));
+        res := tui_export::format_transcript(&entries, &meta, opts, &self.model.home);
+        mut name := explicit_path.copy();
+        if name.len() == 0 {
+            name = tui_export::default_filename(&meta, opts.format);
+        }
+        target := tui_export::resolve_export_path(&self.model.cwd, &name, false, opts.format, &self.model.home);
+        err := tui_export::write_export_file(&target, &res.content);
+        if err.len() != 0 {
+            self.notice(&err, true);
+            return;
+        }
+        disp := tui_chrome::shorten_home(&target, &self.model.home);
+        msg := f"Exported {entries.len()} entries ({res.bytes} B) to {disp.to_text_lossy()}";
+        self.notice(msg.bytes(), false);
+    }
+
+    fn perform_export_copy(&mut self, opts: &tui_export::ExportOptions) {
+        meta := self.export_meta();
+        entries := tui_widgets::export_entries(&self.model, self.state.viewport.cols.u64().max(80));
+        res := tui_export::format_transcript(&entries, &meta, opts, &self.model.home);
+        if res.content.len() == 0 {
+            self.notice("Nothing to export", true);
+            return;
+        }
+        self.copy_text(&res.content);
+        fmt_name := if opts.format == .Json { "JSON" } else { "Markdown" };
+        msg := f"Copied {fmt_name} transcript ({entries.len()} entries, {res.bytes} B)";
+        self.notice(msg.bytes(), false);
+        self.model.notice_copy = true;
+    }
+
+    fn perform_export_editor(&mut self, explicit_path: &[u8], opts: &tui_export::ExportOptions) {
+        meta := self.export_meta();
+        entries := tui_widgets::export_entries(&self.model, self.state.viewport.cols.u64().max(80));
+        res := tui_export::format_transcript(&entries, &meta, opts, &self.model.home);
+        mut name := explicit_path.copy();
+        temp := opts.open_without_saving || (name.len() == 0);
+        if name.len() == 0 {
+            name = tui_export::default_filename(&meta, opts.format);
+        }
+        target := tui_export::resolve_export_path(&self.model.cwd, &name, temp, opts.format, &self.model.home);
+        err := tui_export::write_export_file(&target, &res.content);
+        if err.len() != 0 {
+            self.notice(&err, true);
+            return;
+        }
+        self.pending_editor = target.copy();
+        self.pending_editor_cleanup = temp;
+        disp := tui_chrome::shorten_home(&target, &self.model.home);
+        msg := f"Opened {disp.to_text_lossy()} in editor";
+        self.notice(msg.bytes(), false);
+    }
+
+    fn handle_export_action(&mut self, act: tui_export::ExportModalAction) {
+        if act == .Idle {
+            return;
+        }
+        if act == .Redraw {
+            self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+            return;
+        }
+        if act == .Cancel {
+            self.model.export_modal.close();
+            self.close_overlay_tag(12);
+            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+            return;
+        }
+        opts := self.model.export_modal.options.dup();
+        name := self.model.export_modal.filename.copy();
+        self.model.export_modal.close();
+        self.close_overlay_tag(12);
+        self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+        if act == .SaveFile {
+            self.perform_export_file(&name, &opts);
+        } else if act == .CopyClipboard {
+            self.perform_export_copy(&opts);
+        } else if act == .OpenEditor {
+            self.perform_export_editor(&name, &opts);
+        }
     }
 
     fn copy_item(&mut self, i: u64) {
@@ -2878,11 +4152,45 @@ impl AppController {
                 // Keep the user's expansion choices across commits.
                 mut it := item;
                 it.expanded = self.model.items[i].expanded;
-                it.run_expanded = self.model.items[i].run_expanded;
                 it.rev = self.model.items[i].rev + 1;
                 self.model.items[i] = it;
             },
-            None => { self.model.items.push(item); }
+            None => {
+                // Coalesce a daemon-committed user_prompt block with the optimistic local user item
+                // pushed by `send_prompt` (block_id == 0) so the prompt is never shown twice.
+                mut match_idx: u64? = None;
+                if (item.kind == .User) && (item.block_id != 0) {
+                    mut k := self.model.items.len();
+                    while k > 0 {
+                        k -= 1;
+                        if (self.model.items[k].kind == .User) && (self.model.items[k].block_id == 0) && (self.model.items[k].text == item.text) {
+                            match_idx = Some(k);
+                            break;
+                        }
+                    }
+                }
+                match match_idx {
+                    Some(k) => {
+                        mut it := item;
+                        if self.model.items[k].at_ms != 0 {
+                            it.at_ms = self.model.items[k].at_ms;
+                        }
+                        it.rev = self.model.items[k].rev + 1;
+                        self.model.items[k] = it;
+                    },
+                    None => {
+                        // New calls and reasoning open as the settings say.
+                        mut it := item;
+                        v := &self.model.settings.values;
+                        if (it.kind == .Tool) || (it.kind == .Diff) {
+                            it.expanded = v.auto_expand_tools;
+                        } else if it.kind == .Thinking {
+                            it.expanded = v.auto_expand_thinking;
+                        }
+                        self.model.items.push(it);
+                    }
+                }
+            }
         }
         if img_blob.len() == 32 {
             self.queue_image_blob(&img_blob);
@@ -2933,6 +4241,9 @@ impl AppController {
         if t == ffi_client::BorgEventType::LinkState.u32() {
             s := ev.state;
             self.model.header.sync = if s == ffi_client::BorgLinkState::Online.u32() { .Sync } else if s == ffi_client::BorgLinkState::AuthBlocked.u32() { .Pair } else { .Offline };
+            if s == ffi_client::BorgLinkState::Online.u32() {
+                self.model.connecting = false;
+            }
             self.state.dirty.mark(tui_state::DIRTY_STATUS);
             if s != ffi_client::BorgLinkState::Online.u32() {
                 self.fail_rpcs("connection to borgd lost");
@@ -3013,11 +4324,12 @@ impl AppController {
             {
                 s := borg_proto::SessionSummary::root(&m);
                 id := s.session_id().copy();
-                row := tui_widgets::SessionRow { session_id: id.copy(), title: s.title_bytes().copy(), state: s.state().u16(), unread: s.unread(), pending: s.pending_approvals().u32() };
+                cwd := if s.has_cwd() { s.cwd_bytes().copy() } else { u8[] };
+                row := tui_widgets::SessionRow { session_id: id.copy(), title: s.title_bytes().copy(), state: s.state().u16(), unread: s.unread(), pending: s.pending_approvals().u32(), cwd: cwd.copy() };
                 mut found := false;
                 for k in self.model.sessions.len() {
                     if self.model.sessions[k].session_id == id {
-                        self.model.sessions[k] = tui_widgets::SessionRow { session_id: id.copy(), title: row.title.copy(), state: row.state, unread: row.unread, pending: row.pending };
+                        self.model.sessions[k] = tui_widgets::SessionRow { session_id: id.copy(), title: row.title.copy(), state: row.state, unread: row.unread, pending: row.pending, cwd: row.cwd.copy() };
                         found = true;
                     }
                 }
@@ -3240,7 +4552,7 @@ impl AppController {
                 }
             }
             title := summary_title(&summary);
-            self.model.sessions.push(tui_widgets::SessionRow { session_id: id16(r.session_id), title: title, state: r.turn_state.wrap_u16(), unread: r.unread, pending: r.pending_approvals });
+            self.model.sessions.push(tui_widgets::SessionRow { session_id: id16(r.session_id), title: title, state: r.turn_state.wrap_u16(), unread: r.unread, pending: r.pending_approvals, cwd: u8[] });
         }
         self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
     }
@@ -3289,6 +4601,7 @@ impl AppController {
     pub fn frame(&mut self, now_ms: u64, out: &mut u8[]) -> u64 {
         self.now_ms = now_ms;
         self.model.now_ms = now_ms;
+        self.model.wall_ms = self.wall_ms();
         if self.wheel.is_active() {
             n := self.wheel.step();
             self.apply_scroll(n);
@@ -3296,9 +4609,29 @@ impl AppController {
         if (self.notice_until_ms != 0) && (now_ms >= self.notice_until_ms) {
             self.notice_until_ms = 0;
             self.model.notice.clear();
-            self.state.dirty.mark(tui_state::DIRTY_STATUS);
+            self.model.notice_copy = false;
+            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
         }
-        self.state.tick(now_ms);
+        if self.state.pulse.tick(now_ms) {
+            // The spinner, the status sweep and running headers move together.
+            self.state.dirty.mark(tui_state::DIRTY_STATUS);
+            if self.model.settings.values.animations && self.any_running() {
+                self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+            }
+        }
+        // The launch logo: a new glitch pass every 5..20 s, a frame every 110 ms while it runs.
+        if self.model.items.len() == 0 {
+            if self.model.splash_ms == 0 {
+                self.model.splash_ms = now_ms.max(1);
+            }
+            if self.model.settings.values.animations && (now_ms - self.model.splash_ms.min(now_ms) >= tui_widgets::splash_interval_ms(self.model.splash_seed)) {
+                self.model.splash_ms = now_ms;
+                self.model.splash_seed = tui_widgets::next_splash_seed(self.model.splash_seed);
+            }
+            if tui_widgets::splash_frame(&self.model, now_ms) != self.model.splash_frame {
+                self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+            }
+        }
         // The ultrathink shimmer repaints the composer on its frames (none when absent).
         if self.composer_shown() && self.model.shimmer_wake_ms(now_ms).is_some() {
             self.state.dirty.mark(tui_state::DIRTY_COMPOSER);
@@ -3323,9 +4656,24 @@ impl AppController {
             out.append(&self.clipboard);
             self.clipboard.clear();
         }
+        // The composer cursor shape from `editor.toml` (0 underline, 1 bar, 2 block).
+        shape := self.model.settings.values.cursor.min(2);
+        if shape != self.cursor_sent {
+            self.cursor_sent = shape;
+            tui_term::push_cursor_shape(out, if shape == 1 { tui_term::CursorShape::Bar } else if shape == 2 { tui_term::CursorShape::Block } else { tui_term::CursorShape::Underline });
+        }
         n := out.len() - start;
         self.bytes_out += n;
         return n;
+    }
+
+    fn any_running(&self) -> bool {
+        for it in &self.model.items {
+            if it.is_running() {
+                return true;
+            }
+        }
+        return false;
     }
 
     // Whether the composer is in view: nothing covers it but the team drawer.
@@ -3358,6 +4706,20 @@ impl AppController {
                 None => {}
             }
         }
+        if self.autoscroll_ms != 0 {
+            due = due.min(self.autoscroll_ms);
+        }
+        if self.draft_due_ms != 0 {
+            due = due.min(self.draft_due_ms);
+        }
+        // The launch logo's next glitch frame, or its next pass.
+        if (self.model.items.len() == 0) && self.model.settings.values.animations && (self.model.splash_ms != 0) {
+            s := self.model.splash_ms;
+            elapsed := now_ms - s.min(now_ms);
+            frames := tui_widgets::SPLASH_FRAMES * tui_widgets::SPLASH_FRAME_MS;
+            next := if elapsed < frames { s + (elapsed / tui_widgets::SPLASH_FRAME_MS + 1) * tui_widgets::SPLASH_FRAME_MS } else { s + tui_widgets::splash_interval_ms(self.model.splash_seed) };
+            due = due.min(next);
+        }
         if due == never {
             return -1;
         }
@@ -3379,16 +4741,51 @@ fn summary_title(capnp: &[u8]) -> u8[] {
     return borg_proto::SessionSummary::root(&m).title_bytes().copy();
 }
 
-// Every slash command, for Tab completion.
-fn slash_commands() -> u8[][] {
-    mut out := u8[][];
-    for row in tui_widgets::slash_help() {
-        out.push(row.split(" ")[0].copy());
+fn sub(a: u64, b: u64) -> u64 {
+    if a > b {
+        return a - b;
     }
-    for cmd in ["/settings", "/login", "/effort", "/thinking", "/mcp", "/lsp", "/remote"] {
-        out.push(cmd.bytes().copy());
+    return 0;
+}
+
+fn is_space(b: u8) -> bool {
+    return (b == 32) || (b == 9) || (b == 10) || (b == 13);
+}
+
+// Display column -> byte offset in a line of text.
+fn byte_at_col(s: &[u8], col: u64) -> u64 {
+    mut w: u64 = 0;
+    mut i: u64 = 0;
+    while i < s.len() {
+        if w >= col {
+            return i;
+        }
+        d := tui_term::decode_utf8(s, i);
+        if d.len == 0 {
+            break;
+        }
+        w += tui_term::char_width(d.cp);
+        i += d.len;
     }
-    return out;
+    return s.len();
+}
+
+// Where the word ending at `cursor` starts.
+fn mention_start(text: &[u8], cursor: u64) -> u64 {
+    mut i := cursor.min(text.len());
+    while (i > 0) && !is_space(text[i - 1]) {
+        i -= 1;
+    }
+    return i;
+}
+
+// The query of an `@mention` being typed at `cursor`, if the word there is one.
+fn mention_query(text: &[u8], cursor: u64) -> u8[]? {
+    start := mention_start(text, cursor);
+    if (start < cursor) && (text[start] == 64) {
+        return Some(text[start + 1..cursor].copy());
+    }
+    return None;
 }
 
 fn line_start(text: &[u8], at: u64) -> u64 {
@@ -3620,7 +5017,8 @@ fn home() -> u8[] {
     return h;
 }
 
-// `$XDG_RUNTIME_DIR/borg` (fallback `/tmp/borg-<uid>`).
+// `$XDG_RUNTIME_DIR/borg`; without it `/run/user/<uid>/borg` when that runtime directory exists
+// (a stripped environment still finds the systemd/host borgd), else `/tmp/borg-<uid>`.
 pub fn runtime_dir() -> u8[] {
     r := env_or("XDG_RUNTIME_DIR");
     if r.len() != 0 {
@@ -3632,7 +5030,20 @@ pub fn runtime_dir() -> u8[] {
     unsafe {
         uid = c_getuid();
     }
+    run := f"/run/user/{uid}".bytes().copy();
+    if is_dir(&run) {
+        mut out := run;
+        out.append("/borg");
+        return out;
+    }
     return f"/tmp/borg-{uid}".bytes().copy();
+}
+
+fn is_dir(path: &[u8]) -> bool {
+    match fs::metadata(path) {
+        m: fs::Metadata => { return m.is_dir(); },
+        e: fs::Error => { return false; }
+    }
 }
 
 pub fn borgd_socket() -> u8[] {
@@ -4444,6 +5855,64 @@ pub fn flush_blobs(app: &mut AppController, c: u64, now: u64) -> u64 {
     return sent;
 }
 
+fn split_editor_argv(spec: &[u8], path: &[u8]) -> u8[][] {
+    mut argv := u8[][];
+    mut cur := u8[];
+    mut i: u64 = 0;
+    while i < spec.len() {
+        b := spec[i];
+        if (b == 32) || (b == 9) {
+            if cur.len() != 0 {
+                argv.push(cur);
+                cur = u8[];
+            }
+        } else {
+            cur.push(b);
+        }
+        i += 1;
+    }
+    if cur.len() != 0 {
+        argv.push(cur);
+    }
+    if argv.len() == 0 {
+        argv.push("vi".bytes().copy());
+    }
+    argv.push(path.copy());
+    return argv;
+}
+
+fn launch_editor(path: &[u8]) -> u8[] {
+    mut spec := env_or("VISUAL");
+    if spec.len() == 0 {
+        spec = env_or("EDITOR");
+    }
+    if spec.len() == 0 {
+        spec = "vi".bytes().copy();
+    }
+    argv := split_editor_argv(&spec, path);
+    match process::spawn(&argv) {
+        child: process::Child => {
+            match child.wait() {
+                st: process::Status => {
+                    if !st.is_success() {
+                        s := st.show();
+                        return f"Editor {s}".bytes().copy();
+                    }
+                    return u8[];
+                },
+                e: process::Error => {
+                    s := e.show();
+                    return f"Editor failed: {s}".bytes().copy();
+                }
+            }
+        },
+        e: process::Error => {
+            s := e.show();
+            return f"Cannot launch editor: {s}".bytes().copy();
+        }
+    }
+}
+
 fn min_timeout(a: i32, b: i32) -> i32 {
     if a < 0 {
         return b;
@@ -4475,11 +5944,22 @@ pub fn run(opts: RunOptions) -> i32 {
     app.img_proto = tui_widgets::detect_image_protocol(&env_or("BORG_IMAGE_PROTOCOL"), &env_or("TERM"), &env_or("TERM_PROGRAM"));
     app.tmux = env_or("TMUX").len() != 0;
     app.model.cwd = opts.cwd.copy();
+    app.model.home = home();
     app.model.header.workspace = basename(&opts.cwd).copy();
     app.model.pairing = opts.pairing;
+    app.model.connecting = opts.client != 0;
+    app.model.splash_seed = net_tunnel::wall_ms();
     app.client = opts.client;
     app.first_run = opts.prompt.len() == 0;
     app.browser = (env_or("DISPLAY").len() != 0) || (env_or("WAYLAND_DISPLAY").len() != 0);
+    app.system_clipboard = true;
+    app.git_enabled = true;
+    // Drafts live beside the client cache: `<data dir>/drafts/`.
+    db := default_db();
+    match fs::path(&db).parent() {
+        Some(p) => { app.draft_dir = fs::join(&p.to_bytes(), "drafts").to_bytes(); },
+        None => {}
+    }
     mut link := Link::new(opts.client, opts.target, &opts.ca_file);
     app.now_ms = mono_ms();
     if opts.offline_reason.len() != 0 {
@@ -4499,7 +5979,10 @@ pub fn run(opts: RunOptions) -> i32 {
     }
     if opts.prompt.len() != 0 {
         app.send_prompt(&opts.prompt);
+    } else {
+        app.load_draft();
     }
+    app.refresh_git(app.now_ms);
     if opts.slash.len() != 0 {
         app.run_slash(&opts.slash);
     }
@@ -4508,6 +5991,44 @@ pub fn run(opts: RunOptions) -> i32 {
     write_fd(1, &out);
     mut input := u8[0; 65536];
     while !app.quit {
+        if app.pending_editor.len() != 0 {
+            ed_path := app.pending_editor.copy();
+            ed_cleanup := app.pending_editor_cleanup;
+            app.pending_editor.clear();
+            app.pending_editor_cleanup = false;
+            out.clear();
+            tui_term::exit_modes(&mut out, opts.alt_screen);
+            write_fd(1, &out);
+            unsafe {
+                ffi_sys::borg_tty_leave_raw(handle.val);
+            }
+            ed_err := launch_editor(&ed_path);
+            if ed_cleanup {
+                match fs::remove_file(&ed_path) {
+                    e: fs::Error => { _ := e; },
+                    _ => {}
+                }
+            }
+            handle.val = 0;
+            mut re_rc: i32 = 0;
+            unsafe {
+                re_rc = ffi_sys::borg_tty_enter_raw(ffi_sys::BORG_FD_INVALID, &mut handle);
+                if re_rc == 0 {
+                    ffi_sys::borg_tty_winch_fd(handle.val, &mut winch);
+                }
+            }
+            out.clear();
+            tui_term::enter_modes(&mut out, opts.alt_screen);
+            write_fd(1, &out);
+            sz := tty_size();
+            app.grid = tui_term::CellGrid::new(sz.cols, sz.rows);
+            app.cursor_sent = NO_SHAPE;
+            app.resize(sz.cols, sz.rows);
+            app.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+            if ed_err.len() != 0 {
+                app.notice(&ed_err, true);
+            }
+        }
         now := mono_ms();
         wnow := net_tunnel::wall_ms();
         app.tick(now);
@@ -4569,6 +6090,7 @@ pub fn run(opts: RunOptions) -> i32 {
             }
         }
     }
+    app.save_draft_now();
     out.clear();
     tui_term::exit_modes(&mut out, opts.alt_screen);
     write_fd(1, &out);

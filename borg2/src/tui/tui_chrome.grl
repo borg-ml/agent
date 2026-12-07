@@ -855,6 +855,7 @@ pub fn slash_commands() -> PickerOption[] {
     cmd(&mut v, "/find", "find text in this thread", "");
     cmd(&mut v, "/rewind", "rewind to an earlier message", "");
     cmd(&mut v, "/copy", "copy the last assistant message", "");
+    cmd(&mut v, "/export", "export this session transcript to Markdown or JSON", "");
     cmd(&mut v, "/clear", "clear conversation context", "");
     cmd(&mut v, "/compact", "compact the current conversation context", "");
     cmd(&mut v, "/goal", "view or update the durable goal", "");
@@ -895,8 +896,8 @@ pub fn keybinding_reference() -> PickerOption[] {
     keyrow(&mut v, "resume a session", "Ctrl+R");
     keyrow(&mut v, "undo composer edit", "Ctrl+Z");
     keyrow(&mut v, "redo composer edit", "Ctrl+Y");
-    keyrow(&mut v, "paste clipboard / image", "Super+V");
-    keyrow(&mut v, "start/stop dictation", "Ctrl+D");
+    keyrow(&mut v, "paste clipboard / image", "Ctrl+V");
+    keyrow(&mut v, "start/stop dictation", "Super+V");
     keyrow(&mut v, "copy selection/response", "Ctrl+Shift+C");
     keyrow(&mut v, "interrupt or close", "Esc");
     keyrow(&mut v, "clear · twice exits", "Ctrl+C");

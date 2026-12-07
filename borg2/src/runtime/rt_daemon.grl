@@ -415,13 +415,24 @@ pub fn default_data_dir() -> string {
     path_join(&base, b"borg/v2/borgd").text()
 }
 
-// `$XDG_RUNTIME_DIR/borg/borgd.sock` (fallback `/tmp/borg-<uid>/borgd.sock`).
+// `$XDG_RUNTIME_DIR/borg/borgd.sock`, else `/run/user/<uid>/borg/borgd.sock` when present,
+// else `/tmp/borg-<uid>/borgd.sock`. Matches `tui_app::borgd_socket`.
 pub fn default_socket_path() -> string {
     xdg := env_or(b"XDG_RUNTIME_DIR");
     if xdg.len() > 0 {
         return path_join(&xdg, b"borg/borgd.sock").text();
     }
-    f"/tmp/borg-{uid()}/borgd.sock"
+    u := uid();
+    run := f"/run/user/{u}";
+    match fs::metadata(run.bytes()) {
+        m: fs::Metadata => {
+            if m.is_dir() {
+                return f"/run/user/{u}/borg/borgd.sock";
+            }
+        },
+        e: fs::Error => { _ := e; }
+    }
+    f"/tmp/borg-{u}/borgd.sock"
 }
 
 fn default_worker_script() -> string {
@@ -3871,6 +3882,22 @@ impl Daemon {
     // to finish instead of cancelling an in-flight ACP prompt or HTTP stream.
     fn submit_message(&mut self, si: u64, text: &[u8], steer: bool, preempt: bool) {
         self.sessions[si].preview = trunc_text(text, 200).text();
+        if (self.sessions[si].title.len() == 0) || (self.sessions[si].title == "New session") {
+            mut first := text.trim();
+            if let Some(nl) = first.find("\n") {
+                first = first[0..nl].trim();
+            }
+            if first.len() > 0 {
+                t := trunc_text(first, 64).text();
+                self.sessions[si].title = t.bytes().text();
+                sid := self.sessions[si].sid;
+                match self.store.set_session_title(&sid, &t, false) {
+                    n: u64 => { _ := n; },
+                    e: BorgError => { _ := e; }
+                }
+                self.broadcast_summary(si);
+            }
+        }
         turn := if self.sessions[si].turn.active { self.sessions[si].turn.id } else { self.sessions[si].next_turn };
         self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, text, b"user_prompt");
         if self.sessions[si].turn.active {
@@ -7417,10 +7444,58 @@ impl Daemon {
         for r in &self.settings.models.fallback {
             chain.push(r.spec.bytes().text());
         }
+        mut catalog := string[];
+        if model.len() > 0 {
+            catalog.push(model.bytes().text());
+        }
+        for pm in &prefs.pinned_models {
+            mut seen := false;
+            for x in &catalog {
+                if x.bytes() == pm.bytes() { seen = true; break; }
+            }
+            if !seen && (pm.len() > 0) {
+                catalog.push(pm.bytes().text());
+            }
+        }
+        defaults := string[
+            "claude-opus-5-5".to_string(),
+            "claude-sonnet-4-6".to_string(),
+            "claude-haiku-4-5".to_string(),
+            "gpt-6.1-sol".to_string(),
+            "gpt-5.4".to_string(),
+            "gpt-5.4-mini".to_string(),
+            "gemini-4-neon".to_string(),
+            "gemini-3.5-pro".to_string(),
+            "gemini-3.5-flash".to_string()
+        ];
+        for dm in &defaults {
+            mut seen := false;
+            for x in &catalog {
+                if x.bytes() == dm.bytes() { seen = true; break; }
+            }
+            if !seen {
+                catalog.push(dm.bytes().text());
+            }
+        }
+        for cp in &self.settings.custom_providers {
+            for cm in &cp.models {
+                if cm.id.len() == 0 {
+                    continue;
+                }
+                mut seen := false;
+                for x in &catalog {
+                    if x.bytes() == cm.id.bytes() { seen = true; break; }
+                }
+                if !seen {
+                    catalog.push(cm.id.bytes().text());
+                }
+            }
+        }
         cap := &self.settings.capture;
         jobj(json::Member[
             jm("provider", jstr(provider.bytes())),
             jm("model", jstr(model.bytes())),
+            jm("models", strings_json(&catalog)),
             jm("effort", jstr(effort.bytes())),
             jm("efforts", strings_json(&efforts)),
             jm("effort_optional", jbool(optional)),

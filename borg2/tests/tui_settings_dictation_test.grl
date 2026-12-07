@@ -5,6 +5,7 @@ use tui_state;
 use tui_qr;
 use tui_signin;
 use tui_settings;
+use tui_select;
 use tui_widgets;
 
 // Contracts of the settings screen, the sign-in view and the composer's dictation path: QR codes
@@ -804,11 +805,20 @@ fn mic(st: &mut Stats) {
     mut s := tui_state::TuiState::new(80, 24);
     mut m := tui_widgets::Model::new();
     mut g := tui_term::CellGrid::new(80, 24);
+    // An empty transcript is the launch screen: the mic ends the centered composer's row, on no
+    // surface of its own.
     frame(&mut s, &mut m, &mut g);
-    y := m.layout.composer_y;
+    lay := m.layout;
+    right := lay.composer_x + lay.composer_w;
+    check(st, "launch: the mic ends the centered composer row", lay.launch && (lay.composer_x == 12) && (lay.composer_w == 56) && (s.viewport.hit_test(right - 6, lay.composer_y) == .Dictation) && (s.viewport.hit_test(right - 1, lay.composer_y) == .Dictation) && !(s.viewport.hit_test(right, lay.composer_y) == .Dictation));
+    check(st, "launch: orange mic on the terminal background", (g.get(right - 4, lay.composer_y).codepoint == 127908) && (g.get(right - 4, lay.composer_y).fg == tui_term::BORG_ORANGE) && (g.get(right - 6, lay.composer_y).bg == tui_term::RESET));
+    // A chat: the mic ends the composer's first text row, on the composer surface.
+    m.items.push(tui_widgets::Item::message(.Assistant, 1, "hi"));
+    frame(&mut s, &mut m, &mut g);
+    y := m.layout.composer_y + 1;
     check(st, "the mic button is a 6-column hit region", (s.viewport.hit_test(74, y) == .Dictation) && (s.viewport.hit_test(79, y) == .Dictation) && !(s.viewport.hit_test(73, y) == .Dictation));
     idle := g.get(76, y);
-    check(st, "before setup the mic shows, orange and bold", (idle.codepoint == 127908) && (idle.fg == tui_term::BORG_ORANGE) && ((idle.attrs & tui_term::ATTR_BOLD) != 0) && (g.get(74, y).bg == tui_term::COMPOSER_BG));
+    check(st, "before setup the mic shows, orange and bold", (idle.codepoint == 127908) && (idle.fg == tui_term::BORG_ORANGE) && ((idle.attrs & tui_term::ATTR_BOLD) != 0) && (g.get(74, y).bg == tui_term::COMPOSER_INPUT_BG));
     m.settings.values.icons = .NerdFont;
     frame(&mut s, &mut m, &mut g);
     row := tui_widgets::row_text(&g, y);
@@ -841,16 +851,17 @@ fn ultrathink(st: &mut Stats) {
     s.type_text("please ultrathink now");
     m.ultrathink.push(tui_widgets::ByteRange { start: 7, end: 17 });
     m.settings.values.animations = false;
+    m.items.push(tui_widgets::Item::message(.Assistant, 1, "hi"));
     frame(&mut s, &mut m, &mut g);
-    y := m.layout.composer_y;
-    text_y := y + 1;
+    text_y := m.layout.composer_y + 1;
+    y := m.layout.footer_y;
     mut rainbow := true;
     for k in 10 {
         c := g.get(10 + k.u16(), text_y);
         rainbow = rainbow && (c.fg == tui_widgets::ultrathink_color(k, 10, None)) && ((c.attrs & tui_term::ATTR_BOLD) != 0);
     }
     check(st, "each letter of the keyword takes its colour", rainbow && (g.get(9, text_y).fg == tui_term::WHITE) && (g.get(20, text_y).fg == tui_term::WHITE));
-    check(st, "the hint sits above the message", tui_widgets::row_text(&g, y).starts_with("   Deeper reasoning requested for this turn") && (g.get(3, y).fg == tui_term::GRAY));
+    check(st, "the hint takes the footer's left side", tui_widgets::row_text(&g, y).starts_with(" Deeper reasoning requested for this turn") && (g.get(1, y).fg == tui_term::GRAY));
     check(st, "no animation wake while at rest", m.shimmer_wake_ms(1000).is_none());
     m.settings.values.animations = true;
     check(st, "animation wakes on the next frame", m.shimmer_wake_ms(1000) == Some(1050));
@@ -905,7 +916,7 @@ fn dictation_insert(st: &mut Stats) {
     mut s := tui_state::TuiState::new(80, 24);
     s.composer.insert("note");
     s.composer.checkpoint_discrete(0);
-    s.viewport.selection = Some(tui_state::Selection { anchor: tui_state::TextPos { line: 0, col: 0 }, extent: tui_state::TextPos { line: 1, col: 3 } });
+    s.viewport.selection = Some(tui_select::TextSelection::begin(tui_select::SelectionPoint { entry: 0, offset: 0, body_row: 0, column: 0, uses_logical_offsets: false }, 1));
     s.dirty.take();
     notice := s.insert_dictation("dictated", 10);
     check(st, "dictation lands with a separating space", (s.composer.text == "note dictated") && (notice == "Dictation added to composer"));
