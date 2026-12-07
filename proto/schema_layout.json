@@ -1,0 +1,4188 @@
+{
+ "fileId": "0xd4a1c3e2b7f60519",
+ "consts": {
+  "protoVersion": 2,
+  "maxFramePayload": 65535,
+  "bulkLaneMaxPayload": 4096,
+  "traversalLimitWords": 65536,
+  "nestingLimit": 16
+ },
+ "enums": [
+  {
+   "name": "Direction",
+   "id": "0x8f01d510b8c42e6a",
+   "values": [
+    "clientToDaemon",
+    "daemonToClient"
+   ]
+  },
+  {
+   "name": "Lane",
+   "id": "0xe813a28d52c48861",
+   "closed": true,
+   "values": [
+    "l0Control",
+    "l1Focused",
+    "l2BgSummary",
+    "l3Bulk"
+   ]
+  },
+  {
+   "name": "Platform",
+   "id": "0xc38ea5aa0af89e62",
+   "values": [
+    "unknown",
+    "ios",
+    "android",
+    "web",
+    "desktop",
+    "tui"
+   ]
+  },
+  {
+   "name": "TurnState",
+   "id": "0xc24e90095da10c2e",
+   "values": [
+    "idle",
+    "queued",
+    "running",
+    "awaitingApproval",
+    "awaitingInput",
+    "cancelling",
+    "completed",
+    "failed",
+    "cancelled"
+   ]
+  },
+  {
+   "name": "ToolStatus",
+   "id": "0xa24835560fa1566f",
+   "values": [
+    "pending",
+    "running",
+    "succeeded",
+    "failed",
+    "cancelled"
+   ]
+  },
+  {
+   "name": "RiskLevel",
+   "id": "0xd8168e027b1907f9",
+   "values": [
+    "low",
+    "medium",
+    "high",
+    "critical"
+   ]
+  },
+  {
+   "name": "ApprovalDecision",
+   "id": "0xb74535963941bf69",
+   "values": [
+    "unspecified",
+    "approveOnce",
+    "approveSession",
+    "deny"
+   ]
+  },
+  {
+   "name": "DictationState",
+   "id": "0x8613385688643fd4",
+   "values": [
+    "idle",
+    "listening",
+    "transcribing",
+    "done",
+    "error"
+   ]
+  },
+  {
+   "name": "HealthState",
+   "id": "0x83103d845c426952",
+   "values": [
+    "connected",
+    "degraded",
+    "reconnecting",
+    "offline"
+   ]
+  },
+  {
+   "name": "NoticeLevel",
+   "id": "0x917aa887209ba47c",
+   "values": [
+    "info",
+    "warning",
+    "error"
+   ]
+  },
+  {
+   "name": "GoalAction",
+   "id": "0x94ed6723b6f6a581",
+   "values": [
+    "unspecified",
+    "set",
+    "pause",
+    "resume",
+    "complete",
+    "abandon"
+   ]
+  },
+  {
+   "name": "PlanItemStatus",
+   "id": "0xae93b982e9209e1f",
+   "values": [
+    "pending",
+    "inProgress",
+    "blocked",
+    "awaitingReview",
+    "completed"
+   ]
+  },
+  {
+   "name": "PushProvider",
+   "id": "0xa39817f85a471e02",
+   "values": [
+    "unspecified",
+    "apns",
+    "fcm",
+    "webPush"
+   ]
+  },
+  {
+   "name": "CaptureKind",
+   "id": "0xcd53a5543b82fef0",
+   "values": [
+    "unspecified",
+    "screenshot",
+    "clipboard",
+    "file",
+    "camera",
+    "selection"
+   ]
+  },
+  {
+   "name": "DeltaOp",
+   "id": "0x9e5002d3999c0b01",
+   "values": [
+    "unspecified",
+    "appendText",
+    "replace",
+    "setToolStatus"
+   ]
+  },
+  {
+   "name": "AckStatus",
+   "id": "0xedcc3e3160f21f0e",
+   "values": [
+    "accepted",
+    "duplicate",
+    "rejected"
+   ]
+  },
+  {
+   "name": "ResyncReason",
+   "id": "0x9ec2e834bb8e91ba",
+   "values": [
+    "unspecified",
+    "seqGap",
+    "bufferOverflow",
+    "schemaChange",
+    "serverRestart"
+   ]
+  },
+  {
+   "name": "WakeReason",
+   "id": "0xfdfc5f6545fc28d9",
+   "values": [
+    "unspecified",
+    "approvalNeeded",
+    "question",
+    "turnCompleted",
+    "turnFailed",
+    "mention"
+   ]
+  },
+  {
+   "name": "ErrorCode",
+   "id": "0xd35bbf4f8eb95964",
+   "values": [
+    "unspecified",
+    "unsupportedVersion",
+    "malformed",
+    "laneViolation",
+    "tooLarge",
+    "unknownKind",
+    "unauthorized",
+    "rateLimited",
+    "invalidToken",
+    "internal"
+   ]
+  }
+ ],
+ "structs": [
+  {
+   "name": "RenderBlock",
+   "id": "0xf4e0e5fdad1d5004",
+   "dataWords": 1,
+   "pointers": 1,
+   "discriminantCount": 12,
+   "discriminantOffset": 0,
+   "fields": [
+    {
+     "name": "markdown",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "struct",
+      "name": "Markdown"
+     },
+     "discriminant": 0
+    },
+    {
+     "name": "thinking",
+     "ordinal": 1,
+     "offset": 0,
+     "type": {
+      "kind": "struct",
+      "name": "Thinking"
+     },
+     "discriminant": 1
+    },
+    {
+     "name": "toolCallCard",
+     "ordinal": 2,
+     "offset": 0,
+     "type": {
+      "kind": "struct",
+      "name": "ToolCallCard"
+     },
+     "discriminant": 2
+    },
+    {
+     "name": "diffHunk",
+     "ordinal": 3,
+     "offset": 0,
+     "type": {
+      "kind": "struct",
+      "name": "DiffHunk"
+     },
+     "discriminant": 3
+    },
+    {
+     "name": "imageRef",
+     "ordinal": 4,
+     "offset": 0,
+     "type": {
+      "kind": "struct",
+      "name": "ImageRef"
+     },
+     "discriminant": 4
+    },
+    {
+     "name": "approvalCard",
+     "ordinal": 5,
+     "offset": 0,
+     "type": {
+      "kind": "struct",
+      "name": "ApprovalCard"
+     },
+     "discriminant": 5
+    },
+    {
+     "name": "subagentTree",
+     "ordinal": 6,
+     "offset": 0,
+     "type": {
+      "kind": "struct",
+      "name": "SubagentTree"
+     },
+     "discriminant": 6
+    },
+    {
+     "name": "undoCheckpoint",
+     "ordinal": 7,
+     "offset": 0,
+     "type": {
+      "kind": "struct",
+      "name": "UndoCheckpoint"
+     },
+     "discriminant": 7
+    },
+    {
+     "name": "dictationStatus",
+     "ordinal": 8,
+     "offset": 0,
+     "type": {
+      "kind": "struct",
+      "name": "DictationStatus"
+     },
+     "discriminant": 8
+    },
+    {
+     "name": "connectionHealth",
+     "ordinal": 9,
+     "offset": 0,
+     "type": {
+      "kind": "struct",
+      "name": "ConnectionHealth"
+     },
+     "discriminant": 9
+    },
+    {
+     "name": "extensionWidget",
+     "ordinal": 10,
+     "offset": 0,
+     "type": {
+      "kind": "struct",
+      "name": "ExtensionWidget"
+     },
+     "discriminant": 10
+    },
+    {
+     "name": "systemNotice",
+     "ordinal": 11,
+     "offset": 0,
+     "type": {
+      "kind": "struct",
+      "name": "SystemNotice"
+     },
+     "discriminant": 11
+    }
+   ]
+  },
+  {
+   "name": "Markdown",
+   "id": "0x95bf38c3a9f53548",
+   "dataWords": 0,
+   "pointers": 1,
+   "fields": [
+    {
+     "name": "text",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 32768
+     }
+    }
+   ]
+  },
+  {
+   "name": "Thinking",
+   "id": "0xb0251932cf2455fa",
+   "dataWords": 1,
+   "pointers": 1,
+   "fields": [
+    {
+     "name": "text",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 32768
+     }
+    },
+    {
+     "name": "collapsed",
+     "ordinal": 1,
+     "offset": 0,
+     "type": {
+      "kind": "bool"
+     }
+    },
+    {
+     "name": "hasDurationMs",
+     "ordinal": 2,
+     "offset": 1,
+     "type": {
+      "kind": "bool"
+     }
+    },
+    {
+     "name": "durationMs",
+     "ordinal": 3,
+     "offset": 1,
+     "type": {
+      "kind": "uint32"
+     }
+    }
+   ]
+  },
+  {
+   "name": "ToolCallCard",
+   "id": "0xe3ae8f0a307aa4ab",
+   "dataWords": 2,
+   "pointers": 5,
+   "fields": [
+    {
+     "name": "callId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 128
+     }
+    },
+    {
+     "name": "toolName",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 128
+     }
+    },
+    {
+     "name": "status",
+     "ordinal": 2,
+     "offset": 0,
+     "type": {
+      "kind": "enum",
+      "name": "ToolStatus"
+     }
+    },
+    {
+     "name": "summary",
+     "ordinal": 3,
+     "offset": 2,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 1024
+     }
+    },
+    {
+     "name": "inputPreview",
+     "ordinal": 4,
+     "offset": 3,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 8192
+     }
+    },
+    {
+     "name": "outputPreview",
+     "ordinal": 5,
+     "offset": 4,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 16384
+     }
+    },
+    {
+     "name": "hasExitCode",
+     "ordinal": 6,
+     "offset": 16,
+     "type": {
+      "kind": "bool"
+     }
+    },
+    {
+     "name": "exitCode",
+     "ordinal": 7,
+     "offset": 1,
+     "type": {
+      "kind": "int32"
+     }
+    },
+    {
+     "name": "hasDurationMs",
+     "ordinal": 8,
+     "offset": 17,
+     "type": {
+      "kind": "bool"
+     }
+    },
+    {
+     "name": "durationMs",
+     "ordinal": 9,
+     "offset": 2,
+     "type": {
+      "kind": "uint32"
+     }
+    }
+   ]
+  },
+  {
+   "name": "DiffHunk",
+   "id": "0x98cb20377fed33cc",
+   "dataWords": 2,
+   "pointers": 3,
+   "fields": [
+    {
+     "name": "path",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 1024
+     }
+    },
+    {
+     "name": "oldStart",
+     "ordinal": 1,
+     "offset": 0,
+     "type": {
+      "kind": "uint32"
+     }
+    },
+    {
+     "name": "oldLines",
+     "ordinal": 2,
+     "offset": 1,
+     "type": {
+      "kind": "uint32"
+     }
+    },
+    {
+     "name": "newStart",
+     "ordinal": 3,
+     "offset": 2,
+     "type": {
+      "kind": "uint32"
+     }
+    },
+    {
+     "name": "newLines",
+     "ordinal": 4,
+     "offset": 3,
+     "type": {
+      "kind": "uint32"
+     }
+    },
+    {
+     "name": "unified",
+     "ordinal": 5,
+     "offset": 1,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 32768
+     }
+    },
+    {
+     "name": "language",
+     "ordinal": 6,
+     "offset": 2,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 32
+     }
+    }
+   ]
+  },
+  {
+   "name": "ImageRef",
+   "id": "0xcb775587f7370207",
+   "dataWords": 2,
+   "pointers": 3,
+   "fields": [
+    {
+     "name": "blobId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 32
+     }
+    },
+    {
+     "name": "mime",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 64
+     }
+    },
+    {
+     "name": "width",
+     "ordinal": 2,
+     "offset": 0,
+     "type": {
+      "kind": "uint32"
+     }
+    },
+    {
+     "name": "height",
+     "ordinal": 3,
+     "offset": 1,
+     "type": {
+      "kind": "uint32"
+     }
+    },
+    {
+     "name": "byteLen",
+     "ordinal": 4,
+     "offset": 1,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "alt",
+     "ordinal": 5,
+     "offset": 2,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 1024
+     }
+    }
+   ]
+  },
+  {
+   "name": "ApprovalCard",
+   "id": "0xe61aef41b90f7797",
+   "dataWords": 2,
+   "pointers": 4,
+   "fields": [
+    {
+     "name": "approvalId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "title",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 256
+     }
+    },
+    {
+     "name": "detail",
+     "ordinal": 2,
+     "offset": 2,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 8192
+     }
+    },
+    {
+     "name": "risk",
+     "ordinal": 3,
+     "offset": 0,
+     "type": {
+      "kind": "enum",
+      "name": "RiskLevel"
+     }
+    },
+    {
+     "name": "toolName",
+     "ordinal": 4,
+     "offset": 3,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 128
+     }
+    },
+    {
+     "name": "hasDecision",
+     "ordinal": 5,
+     "offset": 16,
+     "type": {
+      "kind": "bool"
+     }
+    },
+    {
+     "name": "decision",
+     "ordinal": 6,
+     "offset": 2,
+     "type": {
+      "kind": "enum",
+      "name": "ApprovalDecision"
+     }
+    },
+    {
+     "name": "hasExpiresAtMs",
+     "ordinal": 7,
+     "offset": 17,
+     "type": {
+      "kind": "bool"
+     }
+    },
+    {
+     "name": "expiresAtMs",
+     "ordinal": 8,
+     "offset": 1,
+     "type": {
+      "kind": "uint64"
+     }
+    }
+   ]
+  },
+  {
+   "name": "SubagentNode",
+   "id": "0x9e72300fa2de8de4",
+   "dataWords": 1,
+   "pointers": 5,
+   "fields": [
+    {
+     "name": "agentId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "parentId",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "optional": true
+     }
+    },
+    {
+     "name": "name",
+     "ordinal": 2,
+     "offset": 2,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 128
+     }
+    },
+    {
+     "name": "state",
+     "ordinal": 3,
+     "offset": 0,
+     "type": {
+      "kind": "enum",
+      "name": "TurnState"
+     }
+    },
+    {
+     "name": "summary",
+     "ordinal": 4,
+     "offset": 3,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 512
+     }
+    },
+    {
+     "name": "model",
+     "ordinal": 5,
+     "offset": 4,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 64
+     }
+    }
+   ]
+  },
+  {
+   "name": "SubagentTree",
+   "id": "0xaf2e1ee643434f28",
+   "dataWords": 0,
+   "pointers": 1,
+   "fields": [
+    {
+     "name": "nodes",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "list",
+      "elem": {
+       "kind": "struct",
+       "name": "SubagentNode"
+      }
+     },
+     "annotations": {
+      "maxCount": 48
+     }
+    }
+   ]
+  },
+  {
+   "name": "UndoCheckpoint",
+   "id": "0xffcf842d19a36295",
+   "dataWords": 2,
+   "pointers": 2,
+   "fields": [
+    {
+     "name": "checkpointId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "label",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 256
+     }
+    },
+    {
+     "name": "createdAtMs",
+     "ordinal": 2,
+     "offset": 0,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "filesChanged",
+     "ordinal": 3,
+     "offset": 2,
+     "type": {
+      "kind": "uint32"
+     }
+    },
+    {
+     "name": "canRedo",
+     "ordinal": 4,
+     "offset": 96,
+     "type": {
+      "kind": "bool"
+     }
+    }
+   ]
+  },
+  {
+   "name": "DictationStatus",
+   "id": "0xbfbd6407c13d836b",
+   "dataWords": 1,
+   "pointers": 1,
+   "fields": [
+    {
+     "name": "state",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "enum",
+      "name": "DictationState"
+     }
+    },
+    {
+     "name": "elapsedMs",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "uint32"
+     }
+    },
+    {
+     "name": "partialText",
+     "ordinal": 2,
+     "offset": 0,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 4096
+     }
+    }
+   ]
+  },
+  {
+   "name": "ConnectionHealth",
+   "id": "0xd49f895b3c77779a",
+   "dataWords": 1,
+   "pointers": 1,
+   "fields": [
+    {
+     "name": "state",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "enum",
+      "name": "HealthState"
+     }
+    },
+    {
+     "name": "rttMs",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "uint32"
+     }
+    },
+    {
+     "name": "viaRelay",
+     "ordinal": 2,
+     "offset": 16,
+     "type": {
+      "kind": "bool"
+     }
+    },
+    {
+     "name": "detail",
+     "ordinal": 3,
+     "offset": 0,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 512
+     }
+    }
+   ]
+  },
+  {
+   "name": "ExtensionWidget",
+   "id": "0xa0e7ee4987a2a6fc",
+   "dataWords": 1,
+   "pointers": 4,
+   "fields": [
+    {
+     "name": "extensionId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 128
+     }
+    },
+    {
+     "name": "widgetType",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 64
+     }
+    },
+    {
+     "name": "version",
+     "ordinal": 2,
+     "offset": 0,
+     "type": {
+      "kind": "uint32"
+     }
+    },
+    {
+     "name": "contentType",
+     "ordinal": 3,
+     "offset": 2,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 64
+     }
+    },
+    {
+     "name": "payload",
+     "ordinal": 4,
+     "offset": 3,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "maxLen": 16384
+     }
+    }
+   ]
+  },
+  {
+   "name": "SystemNotice",
+   "id": "0x93c112062c0c2ee9",
+   "dataWords": 1,
+   "pointers": 2,
+   "fields": [
+    {
+     "name": "level",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "enum",
+      "name": "NoticeLevel"
+     }
+    },
+    {
+     "name": "text",
+     "ordinal": 1,
+     "offset": 0,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 4096
+     }
+    },
+    {
+     "name": "code",
+     "ordinal": 2,
+     "offset": 1,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 64
+     }
+    }
+   ]
+  },
+  {
+   "name": "PlanItem",
+   "id": "0xa4eb693f010e707a",
+   "dataWords": 1,
+   "pointers": 2,
+   "fields": [
+    {
+     "name": "itemId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "content",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 500
+     }
+    },
+    {
+     "name": "status",
+     "ordinal": 2,
+     "offset": 0,
+     "type": {
+      "kind": "enum",
+      "name": "PlanItemStatus"
+     }
+    }
+   ]
+  },
+  {
+   "name": "SearchHit",
+   "id": "0x8e1336e155564a3b",
+   "dataWords": 2,
+   "pointers": 3,
+   "fields": [
+    {
+     "name": "sessionId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "title",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 256
+     }
+    },
+    {
+     "name": "snippet",
+     "ordinal": 2,
+     "offset": 2,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 1024
+     }
+    },
+    {
+     "name": "updatedAtMs",
+     "ordinal": 3,
+     "offset": 0,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "score",
+     "ordinal": 4,
+     "offset": 2,
+     "type": {
+      "kind": "uint32"
+     }
+    }
+   ]
+  },
+  {
+   "name": "Hello",
+   "id": "0x84c1eb558eca3247",
+   "dataWords": 3,
+   "pointers": 3,
+   "annotations": {
+    "kind": 1,
+    "lane": 0,
+    "direction": 0
+   },
+   "fields": [
+    {
+     "name": "protoMin",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "uint16"
+     },
+     "default": 2
+    },
+    {
+     "name": "protoMax",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "uint16"
+     },
+     "default": 2
+    },
+    {
+     "name": "platform",
+     "ordinal": 2,
+     "offset": 2,
+     "type": {
+      "kind": "enum",
+      "name": "Platform"
+     }
+    },
+    {
+     "name": "clientVersion",
+     "ordinal": 3,
+     "offset": 0,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 64
+     }
+    },
+    {
+     "name": "renderCaps",
+     "ordinal": 4,
+     "offset": 2,
+     "type": {
+      "kind": "uint32"
+     }
+    },
+    {
+     "name": "deviceName",
+     "ordinal": 5,
+     "offset": 1,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 128
+     }
+    },
+    {
+     "name": "resumeToken",
+     "ordinal": 6,
+     "offset": 2,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 64
+     }
+    },
+    {
+     "name": "hasLastEventSeq",
+     "ordinal": 7,
+     "offset": 48,
+     "type": {
+      "kind": "bool"
+     }
+    },
+    {
+     "name": "lastEventSeq",
+     "ordinal": 8,
+     "offset": 2,
+     "type": {
+      "kind": "uint64"
+     }
+    }
+   ]
+  },
+  {
+   "name": "SubscribeSession",
+   "id": "0xa1b2a3e66fb152c4",
+   "dataWords": 2,
+   "pointers": 1,
+   "annotations": {
+    "kind": 2,
+    "lane": 0,
+    "direction": 0
+   },
+   "fields": [
+    {
+     "name": "sessionId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "wantSnapshot",
+     "ordinal": 1,
+     "offset": 0,
+     "type": {
+      "kind": "bool"
+     },
+     "default": true
+    },
+    {
+     "name": "hasFromSeq",
+     "ordinal": 2,
+     "offset": 1,
+     "type": {
+      "kind": "bool"
+     }
+    },
+    {
+     "name": "fromSeq",
+     "ordinal": 3,
+     "offset": 1,
+     "type": {
+      "kind": "uint64"
+     }
+    }
+   ]
+  },
+  {
+   "name": "FocusSession",
+   "id": "0xef99d5ad97b2e3dd",
+   "dataWords": 0,
+   "pointers": 1,
+   "annotations": {
+    "kind": 3,
+    "lane": 0,
+    "direction": 0
+   },
+   "fields": [
+    {
+     "name": "sessionId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    }
+   ]
+  },
+  {
+   "name": "SendPrompt",
+   "id": "0x96dc19ca11441421",
+   "dataWords": 0,
+   "pointers": 4,
+   "annotations": {
+    "kind": 4,
+    "lane": 1,
+    "direction": 0,
+    "mutating": true
+   },
+   "fields": [
+    {
+     "name": "clientCmdId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "uuidV7": true
+     }
+    },
+    {
+     "name": "sessionId",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "text",
+     "ordinal": 2,
+     "offset": 2,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 60000
+     }
+    },
+    {
+     "name": "attachments",
+     "ordinal": 3,
+     "offset": 3,
+     "type": {
+      "kind": "list",
+      "elem": {
+       "kind": "data"
+      }
+     },
+     "annotations": {
+      "fixedLen": 32,
+      "maxCount": 16
+     }
+    }
+   ]
+  },
+  {
+   "name": "SteerTurn",
+   "id": "0xbb88aaeda554ad7c",
+   "dataWords": 1,
+   "pointers": 3,
+   "annotations": {
+    "kind": 5,
+    "lane": 0,
+    "direction": 0,
+    "mutating": true
+   },
+   "fields": [
+    {
+     "name": "clientCmdId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "uuidV7": true
+     }
+    },
+    {
+     "name": "sessionId",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "turnId",
+     "ordinal": 2,
+     "offset": 0,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "text",
+     "ordinal": 3,
+     "offset": 2,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 16384
+     }
+    }
+   ]
+  },
+  {
+   "name": "CancelTurn",
+   "id": "0xf2deed8f3433368d",
+   "dataWords": 2,
+   "pointers": 2,
+   "annotations": {
+    "kind": 6,
+    "lane": 0,
+    "direction": 0,
+    "mutating": true
+   },
+   "fields": [
+    {
+     "name": "clientCmdId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "uuidV7": true
+     }
+    },
+    {
+     "name": "sessionId",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "hasTurnId",
+     "ordinal": 2,
+     "offset": 0,
+     "type": {
+      "kind": "bool"
+     }
+    },
+    {
+     "name": "turnId",
+     "ordinal": 3,
+     "offset": 1,
+     "type": {
+      "kind": "uint64"
+     }
+    }
+   ]
+  },
+  {
+   "name": "ApproveAction",
+   "id": "0x8221ede21fc2b9d2",
+   "dataWords": 1,
+   "pointers": 5,
+   "annotations": {
+    "kind": 7,
+    "lane": 0,
+    "direction": 0,
+    "mutating": true
+   },
+   "fields": [
+    {
+     "name": "clientCmdId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "uuidV7": true
+     }
+    },
+    {
+     "name": "sessionId",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "approvalId",
+     "ordinal": 2,
+     "offset": 2,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "decision",
+     "ordinal": 3,
+     "offset": 0,
+     "type": {
+      "kind": "enum",
+      "name": "ApprovalDecision"
+     }
+    },
+    {
+     "name": "confirmationToken",
+     "ordinal": 4,
+     "offset": 3,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "minLen": 16,
+      "maxLen": 256
+     }
+    },
+    {
+     "name": "note",
+     "ordinal": 5,
+     "offset": 4,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 1024
+     }
+    }
+   ]
+  },
+  {
+   "name": "AnswerQuestion",
+   "id": "0x8b6c0b4ce4baecb9",
+   "dataWords": 1,
+   "pointers": 4,
+   "annotations": {
+    "kind": 8,
+    "lane": 1,
+    "direction": 0,
+    "mutating": true
+   },
+   "fields": [
+    {
+     "name": "clientCmdId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "uuidV7": true
+     }
+    },
+    {
+     "name": "sessionId",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "questionId",
+     "ordinal": 2,
+     "offset": 2,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "answer",
+     "ordinal": 3,
+     "offset": 3,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 16384
+     }
+    },
+    {
+     "name": "hasChoiceIndex",
+     "ordinal": 4,
+     "offset": 0,
+     "type": {
+      "kind": "bool"
+     }
+    },
+    {
+     "name": "choiceIndex",
+     "ordinal": 5,
+     "offset": 1,
+     "type": {
+      "kind": "uint16"
+     }
+    }
+   ]
+  },
+  {
+   "name": "ProvideSecret",
+   "id": "0x9fcb10cd84ef741d",
+   "dataWords": 1,
+   "pointers": 4,
+   "annotations": {
+    "kind": 9,
+    "lane": 0,
+    "direction": 0,
+    "mutating": true
+   },
+   "fields": [
+    {
+     "name": "clientCmdId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "uuidV7": true
+     }
+    },
+    {
+     "name": "sessionId",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "requestId",
+     "ordinal": 2,
+     "offset": 2,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "secret",
+     "ordinal": 3,
+     "offset": 3,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "maxLen": 8192
+     }
+    },
+    {
+     "name": "remember",
+     "ordinal": 4,
+     "offset": 0,
+     "type": {
+      "kind": "bool"
+     }
+    }
+   ]
+  },
+  {
+   "name": "UndoTo",
+   "id": "0xb243b6fc8bf24f78",
+   "dataWords": 0,
+   "pointers": 3,
+   "annotations": {
+    "kind": 10,
+    "lane": 1,
+    "direction": 0,
+    "mutating": true
+   },
+   "fields": [
+    {
+     "name": "clientCmdId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "uuidV7": true
+     }
+    },
+    {
+     "name": "sessionId",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "checkpointId",
+     "ordinal": 2,
+     "offset": 2,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    }
+   ]
+  },
+  {
+   "name": "RedoTo",
+   "id": "0xb091139d03953ee9",
+   "dataWords": 0,
+   "pointers": 3,
+   "annotations": {
+    "kind": 11,
+    "lane": 1,
+    "direction": 0,
+    "mutating": true
+   },
+   "fields": [
+    {
+     "name": "clientCmdId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "uuidV7": true
+     }
+    },
+    {
+     "name": "sessionId",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "checkpointId",
+     "ordinal": 2,
+     "offset": 2,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    }
+   ]
+  },
+  {
+   "name": "ForkSession",
+   "id": "0xf8142f751a469976",
+   "dataWords": 0,
+   "pointers": 4,
+   "annotations": {
+    "kind": 12,
+    "lane": 1,
+    "direction": 0,
+    "mutating": true
+   },
+   "fields": [
+    {
+     "name": "clientCmdId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "uuidV7": true
+     }
+    },
+    {
+     "name": "sessionId",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "fromCheckpoint",
+     "ordinal": 2,
+     "offset": 2,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "optional": true
+     }
+    },
+    {
+     "name": "title",
+     "ordinal": 3,
+     "offset": 3,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 256
+     }
+    }
+   ]
+  },
+  {
+   "name": "SpawnSubagent",
+   "id": "0xd232996c2c62d992",
+   "dataWords": 0,
+   "pointers": 6,
+   "annotations": {
+    "kind": 13,
+    "lane": 1,
+    "direction": 0,
+    "mutating": true
+   },
+   "fields": [
+    {
+     "name": "clientCmdId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "uuidV7": true
+     }
+    },
+    {
+     "name": "sessionId",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "taskName",
+     "ordinal": 2,
+     "offset": 2,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 128
+     }
+    },
+    {
+     "name": "prompt",
+     "ordinal": 3,
+     "offset": 3,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 32768
+     }
+    },
+    {
+     "name": "parentAgentId",
+     "ordinal": 4,
+     "offset": 4,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "optional": true
+     }
+    },
+    {
+     "name": "model",
+     "ordinal": 5,
+     "offset": 5,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 64
+     }
+    }
+   ]
+  },
+  {
+   "name": "ControlGoal",
+   "id": "0xd166c452a7773a0f",
+   "dataWords": 1,
+   "pointers": 3,
+   "annotations": {
+    "kind": 14,
+    "lane": 1,
+    "direction": 0,
+    "mutating": true
+   },
+   "fields": [
+    {
+     "name": "clientCmdId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "uuidV7": true
+     }
+    },
+    {
+     "name": "sessionId",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "action",
+     "ordinal": 2,
+     "offset": 0,
+     "type": {
+      "kind": "enum",
+      "name": "GoalAction"
+     }
+    },
+    {
+     "name": "objective",
+     "ordinal": 3,
+     "offset": 2,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 4096
+     }
+    }
+   ]
+  },
+  {
+   "name": "UpdatePlan",
+   "id": "0x958a8408f35525f7",
+   "dataWords": 1,
+   "pointers": 3,
+   "annotations": {
+    "kind": 15,
+    "lane": 1,
+    "direction": 0,
+    "mutating": true
+   },
+   "fields": [
+    {
+     "name": "clientCmdId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "uuidV7": true
+     }
+    },
+    {
+     "name": "sessionId",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "expectedRevision",
+     "ordinal": 2,
+     "offset": 0,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "items",
+     "ordinal": 3,
+     "offset": 2,
+     "type": {
+      "kind": "list",
+      "elem": {
+       "kind": "struct",
+       "name": "PlanItem"
+      }
+     },
+     "annotations": {
+      "maxCount": 64
+     }
+    }
+   ]
+  },
+  {
+   "name": "StartBlobUpload",
+   "id": "0xa5aa616e88591648",
+   "dataWords": 1,
+   "pointers": 5,
+   "annotations": {
+    "kind": 16,
+    "lane": 3,
+    "direction": 0,
+    "mutating": true
+   },
+   "fields": [
+    {
+     "name": "clientCmdId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "uuidV7": true
+     }
+    },
+    {
+     "name": "transferId",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "totalLen",
+     "ordinal": 2,
+     "offset": 0,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "sha256",
+     "ordinal": 3,
+     "offset": 2,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 32
+     }
+    },
+    {
+     "name": "mime",
+     "ordinal": 4,
+     "offset": 3,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 128
+     }
+    },
+    {
+     "name": "name",
+     "ordinal": 5,
+     "offset": 4,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 256
+     }
+    }
+   ]
+  },
+  {
+   "name": "BlobChunkCmd",
+   "id": "0xc13d81bf9f96d0de",
+   "dataWords": 1,
+   "pointers": 3,
+   "annotations": {
+    "kind": 17,
+    "lane": 3,
+    "direction": 0,
+    "mutating": true
+   },
+   "fields": [
+    {
+     "name": "clientCmdId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "uuidV7": true
+     }
+    },
+    {
+     "name": "transferId",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "offset",
+     "ordinal": 2,
+     "offset": 0,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "data",
+     "ordinal": 3,
+     "offset": 2,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "maxLen": 4000
+     }
+    }
+   ]
+  },
+  {
+   "name": "FinishBlobUpload",
+   "id": "0x925397d0b7369f46",
+   "dataWords": 0,
+   "pointers": 2,
+   "annotations": {
+    "kind": 18,
+    "lane": 3,
+    "direction": 0,
+    "mutating": true
+   },
+   "fields": [
+    {
+     "name": "clientCmdId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "uuidV7": true
+     }
+    },
+    {
+     "name": "transferId",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    }
+   ]
+  },
+  {
+   "name": "RequestBlob",
+   "id": "0xc72ed662ef35538d",
+   "dataWords": 3,
+   "pointers": 2,
+   "annotations": {
+    "kind": 19,
+    "lane": 3,
+    "direction": 0
+   },
+   "fields": [
+    {
+     "name": "transferId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "blobId",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 32
+     }
+    },
+    {
+     "name": "offset",
+     "ordinal": 2,
+     "offset": 0,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "hasMaxLen",
+     "ordinal": 3,
+     "offset": 64,
+     "type": {
+      "kind": "bool"
+     }
+    },
+    {
+     "name": "maxLen",
+     "ordinal": 4,
+     "offset": 2,
+     "type": {
+      "kind": "uint64"
+     }
+    }
+   ]
+  },
+  {
+   "name": "TranscribeAudio",
+   "id": "0xa96b077ba2b9ccef",
+   "dataWords": 0,
+   "pointers": 5,
+   "annotations": {
+    "kind": 20,
+    "lane": 1,
+    "direction": 0,
+    "mutating": true
+   },
+   "fields": [
+    {
+     "name": "clientCmdId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "uuidV7": true
+     }
+    },
+    {
+     "name": "audioBlobId",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 32
+     }
+    },
+    {
+     "name": "mime",
+     "ordinal": 2,
+     "offset": 2,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 64
+     }
+    },
+    {
+     "name": "sessionId",
+     "ordinal": 3,
+     "offset": 3,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "optional": true
+     }
+    },
+    {
+     "name": "language",
+     "ordinal": 4,
+     "offset": 4,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 16
+     }
+    }
+   ]
+  },
+  {
+   "name": "CaptureInject",
+   "id": "0x9ee0ed4354e7430a",
+   "dataWords": 1,
+   "pointers": 5,
+   "annotations": {
+    "kind": 21,
+    "lane": 1,
+    "direction": 0,
+    "mutating": true
+   },
+   "fields": [
+    {
+     "name": "clientCmdId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "uuidV7": true
+     }
+    },
+    {
+     "name": "sessionId",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "kind",
+     "ordinal": 2,
+     "offset": 0,
+     "type": {
+      "kind": "enum",
+      "name": "CaptureKind"
+     }
+    },
+    {
+     "name": "blobId",
+     "ordinal": 3,
+     "offset": 2,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 32,
+      "optional": true
+     }
+    },
+    {
+     "name": "text",
+     "ordinal": 4,
+     "offset": 3,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 16384
+     }
+    },
+    {
+     "name": "caption",
+     "ordinal": 5,
+     "offset": 4,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 1024
+     }
+    }
+   ]
+  },
+  {
+   "name": "InvokeExtension",
+   "id": "0xa4a4982fb343eda2",
+   "dataWords": 0,
+   "pointers": 5,
+   "annotations": {
+    "kind": 22,
+    "lane": 1,
+    "direction": 0,
+    "mutating": true
+   },
+   "fields": [
+    {
+     "name": "clientCmdId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "uuidV7": true
+     }
+    },
+    {
+     "name": "extensionId",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 128
+     }
+    },
+    {
+     "name": "action",
+     "ordinal": 2,
+     "offset": 2,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 128
+     }
+    },
+    {
+     "name": "payload",
+     "ordinal": 3,
+     "offset": 3,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "maxLen": 16384
+     }
+    },
+    {
+     "name": "sessionId",
+     "ordinal": 4,
+     "offset": 4,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "optional": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "RegisterPushToken",
+   "id": "0xd128a85ec984389c",
+   "dataWords": 1,
+   "pointers": 3,
+   "annotations": {
+    "kind": 23,
+    "lane": 0,
+    "direction": 0,
+    "mutating": true
+   },
+   "fields": [
+    {
+     "name": "clientCmdId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "uuidV7": true
+     }
+    },
+    {
+     "name": "provider",
+     "ordinal": 1,
+     "offset": 0,
+     "type": {
+      "kind": "enum",
+      "name": "PushProvider"
+     }
+    },
+    {
+     "name": "token",
+     "ordinal": 2,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "maxLen": 4096
+     }
+    },
+    {
+     "name": "appId",
+     "ordinal": 3,
+     "offset": 2,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 256
+     }
+    },
+    {
+     "name": "sandbox",
+     "ordinal": 4,
+     "offset": 16,
+     "type": {
+      "kind": "bool"
+     }
+    }
+   ]
+  },
+  {
+   "name": "GrantCredit",
+   "id": "0xbeeffcaa4ae35bf4",
+   "dataWords": 2,
+   "pointers": 0,
+   "annotations": {
+    "kind": 24,
+    "lane": 0,
+    "direction": 0
+   },
+   "fields": [
+    {
+     "name": "lane",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "enum",
+      "name": "Lane"
+     }
+    },
+    {
+     "name": "creditBytes",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "uint32"
+     }
+    },
+    {
+     "name": "creditFrames",
+     "ordinal": 2,
+     "offset": 2,
+     "type": {
+      "kind": "uint32"
+     }
+    }
+   ]
+  },
+  {
+   "name": "Ping",
+   "id": "0xa1e3b2084761f853",
+   "dataWords": 2,
+   "pointers": 0,
+   "annotations": {
+    "kind": 25,
+    "lane": 0,
+    "direction": 0
+   },
+   "fields": [
+    {
+     "name": "nonce",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "sentAtMs",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "uint64"
+     }
+    }
+   ]
+  },
+  {
+   "name": "CreateSession",
+   "id": "0x9023654f5b7a647d",
+   "dataWords": 0,
+   "pointers": 6,
+   "annotations": {
+    "kind": 26,
+    "lane": 1,
+    "direction": 0,
+    "mutating": true
+   },
+   "fields": [
+    {
+     "name": "clientCmdId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "uuidV7": true
+     }
+    },
+    {
+     "name": "cwd",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 1024
+     }
+    },
+    {
+     "name": "title",
+     "ordinal": 2,
+     "offset": 2,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 256
+     }
+    },
+    {
+     "name": "provider",
+     "ordinal": 3,
+     "offset": 3,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 64
+     }
+    },
+    {
+     "name": "model",
+     "ordinal": 4,
+     "offset": 4,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 64
+     }
+    },
+    {
+     "name": "effort",
+     "ordinal": 5,
+     "offset": 5,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 16
+     }
+    }
+   ]
+  },
+  {
+   "name": "ListSessions",
+   "id": "0x87af8dabfca3c7ab",
+   "dataWords": 2,
+   "pointers": 1,
+   "annotations": {
+    "kind": 27,
+    "lane": 0,
+    "direction": 0
+   },
+   "fields": [
+    {
+     "name": "limit",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "uint32"
+     },
+     "default": 50
+    },
+    {
+     "name": "cursor",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "includeArchived",
+     "ordinal": 2,
+     "offset": 32,
+     "type": {
+      "kind": "bool"
+     }
+    },
+    {
+     "name": "query",
+     "ordinal": 3,
+     "offset": 0,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 1024
+     }
+    }
+   ]
+  },
+  {
+   "name": "ConfigureSession",
+   "id": "0xa3f179cbcd64f49e",
+   "dataWords": 1,
+   "pointers": 6,
+   "annotations": {
+    "kind": 28,
+    "lane": 0,
+    "direction": 0,
+    "mutating": true
+   },
+   "fields": [
+    {
+     "name": "clientCmdId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "uuidV7": true
+     }
+    },
+    {
+     "name": "sessionId",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "provider",
+     "ordinal": 2,
+     "offset": 2,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 64
+     }
+    },
+    {
+     "name": "model",
+     "ordinal": 3,
+     "offset": 3,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 64
+     }
+    },
+    {
+     "name": "effort",
+     "ordinal": 4,
+     "offset": 4,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 16
+     }
+    },
+    {
+     "name": "title",
+     "ordinal": 5,
+     "offset": 5,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 256
+     }
+    },
+    {
+     "name": "hasArchived",
+     "ordinal": 6,
+     "offset": 0,
+     "type": {
+      "kind": "bool"
+     }
+    },
+    {
+     "name": "archived",
+     "ordinal": 7,
+     "offset": 1,
+     "type": {
+      "kind": "bool"
+     }
+    }
+   ]
+  },
+  {
+   "name": "UnsubscribeSession",
+   "id": "0xef4f7ff53c1b91a2",
+   "dataWords": 0,
+   "pointers": 1,
+   "annotations": {
+    "kind": 29,
+    "lane": 0,
+    "direction": 0
+   },
+   "fields": [
+    {
+     "name": "sessionId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    }
+   ]
+  },
+  {
+   "name": "SearchSessions",
+   "id": "0x8bdc506eb99d17c4",
+   "dataWords": 1,
+   "pointers": 2,
+   "annotations": {
+    "kind": 30,
+    "lane": 1,
+    "direction": 0
+   },
+   "fields": [
+    {
+     "name": "requestId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "query",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 1024
+     }
+    },
+    {
+     "name": "limit",
+     "ordinal": 2,
+     "offset": 0,
+     "type": {
+      "kind": "uint32"
+     },
+     "default": 20
+    }
+   ]
+  },
+  {
+   "name": "TokenRefresh",
+   "id": "0xe38f3a43a1345982",
+   "dataWords": 0,
+   "pointers": 1,
+   "annotations": {
+    "kind": 31,
+    "lane": 0,
+    "direction": 0
+   },
+   "fields": [
+    {
+     "name": "dpopToken",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 4096
+     }
+    }
+   ]
+  },
+  {
+   "name": "Welcome",
+   "id": "0x8ff7e5394e2183b4",
+   "dataWords": 3,
+   "pointers": 3,
+   "annotations": {
+    "kind": 64,
+    "lane": 0,
+    "direction": 1
+   },
+   "fields": [
+    {
+     "name": "protoVersion",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "uint16"
+     },
+     "default": 2
+    },
+    {
+     "name": "serverVersion",
+     "ordinal": 1,
+     "offset": 0,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 64
+     }
+    },
+    {
+     "name": "hostId",
+     "ordinal": 2,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "daemonEpoch",
+     "ordinal": 3,
+     "offset": 1,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "heartbeatMs",
+     "ordinal": 4,
+     "offset": 1,
+     "type": {
+      "kind": "uint32"
+     },
+     "default": 15000
+    },
+    {
+     "name": "initialCreditBytes",
+     "ordinal": 5,
+     "offset": 4,
+     "type": {
+      "kind": "uint32"
+     }
+    },
+    {
+     "name": "renderCaps",
+     "ordinal": 6,
+     "offset": 5,
+     "type": {
+      "kind": "uint32"
+     }
+    },
+    {
+     "name": "resumeToken",
+     "ordinal": 7,
+     "offset": 2,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 64
+     }
+    }
+   ]
+  },
+  {
+   "name": "SessionSummary",
+   "id": "0xf399bf02f6abd0d0",
+   "dataWords": 3,
+   "pointers": 5,
+   "annotations": {
+    "kind": 65,
+    "lane": 2,
+    "direction": 1
+   },
+   "fields": [
+    {
+     "name": "sessionId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "title",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 256
+     }
+    },
+    {
+     "name": "state",
+     "ordinal": 2,
+     "offset": 0,
+     "type": {
+      "kind": "enum",
+      "name": "TurnState"
+     }
+    },
+    {
+     "name": "updatedAtMs",
+     "ordinal": 3,
+     "offset": 1,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "unread",
+     "ordinal": 4,
+     "offset": 1,
+     "type": {
+      "kind": "uint32"
+     }
+    },
+    {
+     "name": "pendingApprovals",
+     "ordinal": 5,
+     "offset": 1,
+     "type": {
+      "kind": "uint16"
+     }
+    },
+    {
+     "name": "archived",
+     "ordinal": 6,
+     "offset": 128,
+     "type": {
+      "kind": "bool"
+     }
+    },
+    {
+     "name": "preview",
+     "ordinal": 7,
+     "offset": 2,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 512
+     }
+    },
+    {
+     "name": "cwd",
+     "ordinal": 8,
+     "offset": 3,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 1024
+     }
+    },
+    {
+     "name": "model",
+     "ordinal": 9,
+     "offset": 4,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 64
+     }
+    }
+   ]
+  },
+  {
+   "name": "RenderBlockDelta",
+   "id": "0xce343d58ced797d4",
+   "dataWords": 3,
+   "pointers": 3,
+   "annotations": {
+    "kind": 66,
+    "lane": 1,
+    "direction": 1
+   },
+   "fields": [
+    {
+     "name": "sessionId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "blockId",
+     "ordinal": 1,
+     "offset": 0,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "seq",
+     "ordinal": 2,
+     "offset": 1,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "op",
+     "ordinal": 3,
+     "offset": 8,
+     "type": {
+      "kind": "enum",
+      "name": "DeltaOp"
+     }
+    },
+    {
+     "name": "text",
+     "ordinal": 4,
+     "offset": 1,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 8192
+     }
+    },
+    {
+     "name": "block",
+     "ordinal": 5,
+     "offset": 2,
+     "type": {
+      "kind": "struct",
+      "name": "RenderBlock"
+     },
+     "annotations": {
+      "optional": true
+     }
+    },
+    {
+     "name": "hasToolStatus",
+     "ordinal": 6,
+     "offset": 144,
+     "type": {
+      "kind": "bool"
+     }
+    },
+    {
+     "name": "toolStatus",
+     "ordinal": 7,
+     "offset": 10,
+     "type": {
+      "kind": "enum",
+      "name": "ToolStatus"
+     }
+    }
+   ]
+  },
+  {
+   "name": "RenderBlockCommit",
+   "id": "0xc31c55da3438c171",
+   "dataWords": 3,
+   "pointers": 2,
+   "annotations": {
+    "kind": 67,
+    "lane": 1,
+    "direction": 1
+   },
+   "fields": [
+    {
+     "name": "sessionId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "blockId",
+     "ordinal": 1,
+     "offset": 0,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "seq",
+     "ordinal": 2,
+     "offset": 1,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "turnId",
+     "ordinal": 3,
+     "offset": 2,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "block",
+     "ordinal": 4,
+     "offset": 1,
+     "type": {
+      "kind": "struct",
+      "name": "RenderBlock"
+     }
+    }
+   ]
+  },
+  {
+   "name": "SnapshotBegin",
+   "id": "0xd721cb105a4312a1",
+   "dataWords": 2,
+   "pointers": 1,
+   "annotations": {
+    "kind": 68,
+    "lane": 1,
+    "direction": 1
+   },
+   "fields": [
+    {
+     "name": "sessionId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "snapshotId",
+     "ordinal": 1,
+     "offset": 0,
+     "type": {
+      "kind": "uint32"
+     }
+    },
+    {
+     "name": "blockCount",
+     "ordinal": 2,
+     "offset": 1,
+     "type": {
+      "kind": "uint32"
+     }
+    },
+    {
+     "name": "baseSeq",
+     "ordinal": 3,
+     "offset": 1,
+     "type": {
+      "kind": "uint64"
+     }
+    }
+   ]
+  },
+  {
+   "name": "SnapshotChunk",
+   "id": "0x8508126173b52e54",
+   "dataWords": 3,
+   "pointers": 2,
+   "annotations": {
+    "kind": 69,
+    "lane": 1,
+    "direction": 1
+   },
+   "fields": [
+    {
+     "name": "sessionId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "snapshotId",
+     "ordinal": 1,
+     "offset": 0,
+     "type": {
+      "kind": "uint32"
+     }
+    },
+    {
+     "name": "index",
+     "ordinal": 2,
+     "offset": 1,
+     "type": {
+      "kind": "uint32"
+     }
+    },
+    {
+     "name": "blockId",
+     "ordinal": 3,
+     "offset": 1,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "seq",
+     "ordinal": 4,
+     "offset": 2,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "block",
+     "ordinal": 5,
+     "offset": 1,
+     "type": {
+      "kind": "struct",
+      "name": "RenderBlock"
+     }
+    }
+   ]
+  },
+  {
+   "name": "SnapshotEnd",
+   "id": "0xb63057b2d7c640f8",
+   "dataWords": 2,
+   "pointers": 1,
+   "annotations": {
+    "kind": 70,
+    "lane": 1,
+    "direction": 1
+   },
+   "fields": [
+    {
+     "name": "sessionId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "snapshotId",
+     "ordinal": 1,
+     "offset": 0,
+     "type": {
+      "kind": "uint32"
+     }
+    },
+    {
+     "name": "lastSeq",
+     "ordinal": 2,
+     "offset": 1,
+     "type": {
+      "kind": "uint64"
+     }
+    }
+   ]
+  },
+  {
+   "name": "ResyncRequired",
+   "id": "0xbc7fb7348cc6bf5d",
+   "dataWords": 2,
+   "pointers": 1,
+   "annotations": {
+    "kind": 71,
+    "lane": 0,
+    "direction": 1
+   },
+   "fields": [
+    {
+     "name": "reason",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "enum",
+      "name": "ResyncReason"
+     }
+    },
+    {
+     "name": "lastGoodSeq",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "sessionId",
+     "ordinal": 2,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "optional": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "ApprovalRequested",
+   "id": "0xf50a41ecfa2f171d",
+   "dataWords": 3,
+   "pointers": 6,
+   "annotations": {
+    "kind": 72,
+    "lane": 0,
+    "direction": 1
+   },
+   "fields": [
+    {
+     "name": "sessionId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "approvalId",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "turnId",
+     "ordinal": 2,
+     "offset": 0,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "title",
+     "ordinal": 3,
+     "offset": 2,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 256
+     }
+    },
+    {
+     "name": "detail",
+     "ordinal": 4,
+     "offset": 3,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 8192
+     }
+    },
+    {
+     "name": "risk",
+     "ordinal": 5,
+     "offset": 4,
+     "type": {
+      "kind": "enum",
+      "name": "RiskLevel"
+     }
+    },
+    {
+     "name": "confirmationToken",
+     "ordinal": 6,
+     "offset": 4,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "minLen": 16,
+      "maxLen": 256
+     }
+    },
+    {
+     "name": "expiresAtMs",
+     "ordinal": 7,
+     "offset": 2,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "toolName",
+     "ordinal": 8,
+     "offset": 5,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 128
+     }
+    }
+   ]
+  },
+  {
+   "name": "TurnStateChanged",
+   "id": "0xd74bb8f77f19f669",
+   "dataWords": 2,
+   "pointers": 2,
+   "annotations": {
+    "kind": 73,
+    "lane": 0,
+    "direction": 1
+   },
+   "fields": [
+    {
+     "name": "sessionId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "turnId",
+     "ordinal": 1,
+     "offset": 0,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "state",
+     "ordinal": 2,
+     "offset": 4,
+     "type": {
+      "kind": "enum",
+      "name": "TurnState"
+     }
+    },
+    {
+     "name": "detail",
+     "ordinal": 3,
+     "offset": 1,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 1024
+     }
+    }
+   ]
+  },
+  {
+   "name": "SubagentTreeDelta",
+   "id": "0x85c3a2f1a004578b",
+   "dataWords": 0,
+   "pointers": 3,
+   "annotations": {
+    "kind": 74,
+    "lane": 2,
+    "direction": 1
+   },
+   "fields": [
+    {
+     "name": "sessionId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "upserts",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "list",
+      "elem": {
+       "kind": "struct",
+       "name": "SubagentNode"
+      }
+     },
+     "annotations": {
+      "maxCount": 32
+     }
+    },
+    {
+     "name": "removed",
+     "ordinal": 2,
+     "offset": 2,
+     "type": {
+      "kind": "list",
+      "elem": {
+       "kind": "data"
+      }
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "maxCount": 64
+     }
+    }
+   ]
+  },
+  {
+   "name": "BlobChunkEvt",
+   "id": "0xa1496744936bc3f6",
+   "dataWords": 2,
+   "pointers": 2,
+   "annotations": {
+    "kind": 75,
+    "lane": 3,
+    "direction": 1
+   },
+   "fields": [
+    {
+     "name": "transferId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "offset",
+     "ordinal": 1,
+     "offset": 0,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "totalLen",
+     "ordinal": 2,
+     "offset": 1,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "data",
+     "ordinal": 3,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "maxLen": 4000
+     }
+    }
+   ]
+  },
+  {
+   "name": "TranscriptResult",
+   "id": "0x93eddf800bd4046f",
+   "dataWords": 1,
+   "pointers": 3,
+   "annotations": {
+    "kind": 76,
+    "lane": 1,
+    "direction": 1
+   },
+   "fields": [
+    {
+     "name": "clientCmdId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "uuidV7": true
+     }
+    },
+    {
+     "name": "text",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 16384
+     }
+    },
+    {
+     "name": "isFinal",
+     "ordinal": 2,
+     "offset": 0,
+     "type": {
+      "kind": "bool"
+     }
+    },
+    {
+     "name": "confidenceBp",
+     "ordinal": 3,
+     "offset": 1,
+     "type": {
+      "kind": "uint16"
+     }
+    },
+    {
+     "name": "language",
+     "ordinal": 4,
+     "offset": 2,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 16
+     }
+    }
+   ]
+  },
+  {
+   "name": "CommandAck",
+   "id": "0x8cb8b10b5692f829",
+   "dataWords": 2,
+   "pointers": 3,
+   "annotations": {
+    "kind": 77,
+    "lane": 0,
+    "direction": 1
+   },
+   "fields": [
+    {
+     "name": "clientCmdId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "uuidV7": true
+     }
+    },
+    {
+     "name": "status",
+     "ordinal": 1,
+     "offset": 0,
+     "type": {
+      "kind": "enum",
+      "name": "AckStatus"
+     }
+    },
+    {
+     "name": "appliedSeq",
+     "ordinal": 2,
+     "offset": 1,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "resultId",
+     "ordinal": 3,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "optional": true
+     }
+    },
+    {
+     "name": "hasErrorCode",
+     "ordinal": 4,
+     "offset": 16,
+     "type": {
+      "kind": "bool"
+     }
+    },
+    {
+     "name": "errorCode",
+     "ordinal": 5,
+     "offset": 2,
+     "type": {
+      "kind": "uint16"
+     }
+    },
+    {
+     "name": "message",
+     "ordinal": 6,
+     "offset": 2,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 1024
+     }
+    }
+   ]
+  },
+  {
+   "name": "PushWakeEvent",
+   "id": "0xf9f5cf3dd19b90da",
+   "dataWords": 1,
+   "pointers": 2,
+   "annotations": {
+    "kind": 78,
+    "lane": 0,
+    "direction": 1
+   },
+   "fields": [
+    {
+     "name": "reason",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "enum",
+      "name": "WakeReason"
+     }
+    },
+    {
+     "name": "badge",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "uint32"
+     }
+    },
+    {
+     "name": "sessionId",
+     "ordinal": 2,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "optional": true
+     }
+    },
+    {
+     "name": "collapseKey",
+     "ordinal": 3,
+     "offset": 1,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 64
+     }
+    }
+   ]
+  },
+  {
+   "name": "Pong",
+   "id": "0xd30121a5bffa3b7a",
+   "dataWords": 3,
+   "pointers": 0,
+   "annotations": {
+    "kind": 79,
+    "lane": 0,
+    "direction": 1
+   },
+   "fields": [
+    {
+     "name": "nonce",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "echoSentAtMs",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "uint64"
+     }
+    },
+    {
+     "name": "serverTimeMs",
+     "ordinal": 2,
+     "offset": 2,
+     "type": {
+      "kind": "uint64"
+     }
+    }
+   ]
+  },
+  {
+   "name": "ProtocolError",
+   "id": "0xb645beee0ae6a4b5",
+   "dataWords": 1,
+   "pointers": 2,
+   "annotations": {
+    "kind": 80,
+    "lane": 0,
+    "direction": 1
+   },
+   "fields": [
+    {
+     "name": "code",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "enum",
+      "name": "ErrorCode"
+     }
+    },
+    {
+     "name": "fatal",
+     "ordinal": 1,
+     "offset": 16,
+     "type": {
+      "kind": "bool"
+     }
+    },
+    {
+     "name": "message",
+     "ordinal": 2,
+     "offset": 0,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "maxLen": 1024
+     }
+    },
+    {
+     "name": "hasOffendingKind",
+     "ordinal": 3,
+     "offset": 17,
+     "type": {
+      "kind": "bool"
+     }
+    },
+    {
+     "name": "offendingKind",
+     "ordinal": 4,
+     "offset": 3,
+     "type": {
+      "kind": "uint8"
+     }
+    },
+    {
+     "name": "clientCmdId",
+     "ordinal": 5,
+     "offset": 1,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16,
+      "optional": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "SearchResults",
+   "id": "0x90dd40c5e7507dba",
+   "dataWords": 1,
+   "pointers": 2,
+   "annotations": {
+    "kind": 81,
+    "lane": 1,
+    "direction": 1
+   },
+   "fields": [
+    {
+     "name": "requestId",
+     "ordinal": 0,
+     "offset": 0,
+     "type": {
+      "kind": "data"
+     },
+     "annotations": {
+      "fixedLen": 16
+     }
+    },
+    {
+     "name": "hits",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "list",
+      "elem": {
+       "kind": "struct",
+       "name": "SearchHit"
+      }
+     },
+     "annotations": {
+      "maxCount": 100
+     }
+    },
+    {
+     "name": "total",
+     "ordinal": 2,
+     "offset": 0,
+     "type": {
+      "kind": "uint32"
+     }
+    }
+   ]
+  }
+ ]
+}
