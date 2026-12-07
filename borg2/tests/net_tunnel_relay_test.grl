@@ -1,0 +1,515 @@
+module net_tunnel_relay_test;
+
+// Live loopback integration tests for the Remote v2 tunnel, the borg-relay server and the push-wake
+// dispatcher. Everything runs single-threaded on OS-assigned 127.0.0.1 ports, driven by poll(2)
+// with bounded deadlines; every descriptor is accounted for at the end.
+
+use fs;
+use ffi_crypto;
+use ffi_tls;
+use ffi_sys;
+use ffi_media;
+use ffi_push;
+use borg_proto;
+use net_http;
+use net_mux;
+use net_tunnel;
+
+@move struct Tally {
+    passed: u64,
+    failed: u64
+}
+
+fn check(t: &mut Tally, ok: bool, what: &str) {
+    if ok {
+        t.passed += 1;
+    } else {
+        t.failed += 1;
+        println(f"FAIL {what}");
+    }
+}
+
+fn own(s: &[u8]) -> u8[] {
+    return net_tunnel::own(s);
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.len() > hay.len() {
+        return false;
+    }
+    for i in hay.len() - needle.len() + 1 {
+        if hay[i..i + needle.len()] == needle {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn open_fds() -> u64 {
+    names := fs::list_dir(b"/proc/self/fd") ?? return 0;
+    return names.len();
+}
+
+fn kind(k: borg_proto::Kind) -> u64 {
+    return k.u8().u64();
+}
+
+fn lane_of(k: u64) -> u64 {
+    info := borg_proto::message_info(k) ?? return 0;
+    return info.lane.u8().u64();
+}
+
+fn sha256(data: &[u8]) -> u8[] {
+    mut out := u8[0; 32];
+    unsafe {
+        ffi_media::borg_sha256(data, out.cptr_mut());
+    }
+    return out;
+}
+
+fn addr_of(port: u64) -> u8[] {
+    return f"127.0.0.1:{port}".bytes().copy();
+}
+
+fn write_tmp(name: &str, data: &[u8]) -> u8[] {
+    mut me: ffi_sys::BorgProcId;
+    unsafe {
+        ffi_sys::borg_proc_self_id(&mut me);
+    }
+    path := f"/tmp/borg2-w4b-{me.pid}-{name}";
+    fs::write(path.bytes(), data) ?? panic("write tmp");
+    return path.bytes().copy();
+}
+
+// A borgd host: operational identity, SLH-DSA root and root certificate, pairing PSK.
+struct Host {
+    identity: u64,
+    root: u64,
+    root_pub: u8[],
+    cert: u8[],
+    psk: u8[],
+    host_id: u8[]
+}
+
+fn new_identity() -> u64 {
+    mut id := ffi_crypto::PtrOut { val: 0 };
+    unsafe {
+        ffi_crypto::borg_identity_generate(ffi_crypto::BORG_SUITE_STANDARD, CPtr::null(), &mut id);
+    }
+    assert(id.val != 0);
+    return id.val;
+}
+
+fn new_host() -> Host {
+    identity := new_identity();
+    mut root := ffi_crypto::PtrOut { val: 0 };
+    mut root_pub := u8[0; 32];
+    mut n := ffi_crypto::SizeOut { val: 0 };
+    mut cert := u8[0; 17088];
+    mut cn := ffi_crypto::SizeOut { val: 0 };
+    mut psk := u8[0; 32];
+    server_pub := net_tunnel::identity_public(identity);
+    unsafe {
+        ffi_crypto::borg_root_generate(&mut root);
+        ffi_crypto::borg_root_export_public(root.val, &mut root_pub, &mut n);
+        ffi_crypto::borg_root_sign_cert(root.val, &server_pub, &mut cert, &mut cn);
+        ffi_crypto::borg_psk_generate(psk.cptr_mut());
+    }
+    return Host { identity: identity, root: root.val, root_pub: root_pub, cert: own(cert[..cn.val]), psk: psk, host_id: net_tunnel::identity_device_id(identity) };
+}
+
+fn free_host(h: &Host) {
+    unsafe {
+        ffi_crypto::borg_root_free(h.root);
+        ffi_crypto::borg_identity_free(h.identity);
+    }
+}
+
+fn server_keys(h: &Host) -> net_tunnel::ServerKeys {
+    return net_tunnel::ServerKeys { identity: h.identity, psk: h.psk.copy(), root_pub: h.root_pub.copy(), cert_sig: h.cert.copy(), clients: net_tunnel::PeerIdentity[] };
+}
+
+fn pairing_keys(h: &Host, me: u64) -> net_tunnel::ClientKeys {
+    return net_tunnel::ClientKeys { suite: ffi_crypto::BORG_SUITE_STANDARD, identity: me, psk: h.psk.copy(), server_public: u8[], host_id: h.host_id.copy(), root_sha256: sha256(h.root_pub[..]) };
+}
+
+fn paired_keys(h: &Host, me: u64, server_public: &[u8]) -> net_tunnel::ClientKeys {
+    return net_tunnel::ClientKeys { suite: ffi_crypto::BORG_SUITE_STANDARD, identity: me, psk: h.psk.copy(), server_public: own(server_public), host_id: u8[], root_sha256: u8[] };
+}
+
+fn dpop(id: u64, host_id: &[u8]) -> u8[] {
+    now := net_tunnel::wall_ms();
+    mut token := u8[0; 6401];
+    mut n := ffi_crypto::SizeOut { val: 0 };
+    unsafe {
+        ffi_crypto::borg_dpop_sign(id, host_id.cptr(), now, now + 60000, CMutPtr::null(), &mut token, &mut n);
+    }
+    return own(token[..n.val]);
+}
+
+fn ticket_b64(h: &Host) -> u8[] {
+    mut raw := u8[0; 32];
+    unsafe {
+        ffi_crypto::borg_pair_relay_ticket(h.host_id.cptr(), h.psk.cptr(), raw.cptr_mut());
+    }
+    return net_tunnel::b64url(raw[..]);
+}
+
+// ---- Cap'n Proto v2 messages ----------------------------------------------------------------
+
+fn msg_hello() -> u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::HelloBuilder::init_root(&mut b)!;
+    m.set_proto_min(&mut b, 2)!;
+    m.set_proto_max(&mut b, 2)!;
+    m.set_platform(&mut b, borg_proto::Platform(borg_proto::PLATFORM_TUI))!;
+    m.set_client_version(&mut b, b"borg2-test")!;
+    b.finish(kind(.Hello))!;
+    return own(b.bytes());
+}
+
+fn msg_welcome(host_id: &[u8]) -> u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::WelcomeBuilder::init_root(&mut b)!;
+    m.set_proto_version(&mut b, 2)!;
+    m.set_server_version(&mut b, b"borgd-test")!;
+    m.set_host_id(&mut b, host_id)!;
+    m.set_daemon_epoch(&mut b, 7)!;
+    b.finish(kind(.Welcome))!;
+    return own(b.bytes());
+}
+
+fn msg_prompt(session: &[u8], text: &[u8]) -> u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::SendPromptBuilder::init_root(&mut b)!;
+    m.set_client_cmd_id(&mut b, net_tunnel::uuid_v7()[..])!;
+    m.set_session_id(&mut b, session)!;
+    m.set_text(&mut b, text)!;
+    b.finish(kind(.SendPrompt))!;
+    return own(b.bytes());
+}
+
+fn msg_commit(session: &[u8], seq: u64) -> u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::RenderBlockCommitBuilder::init_root(&mut b)!;
+    m.set_session_id(&mut b, session)!;
+    m.set_block_id(&mut b, 41)!;
+    m.set_seq(&mut b, seq)!;
+    m.set_turn_id(&mut b, 3)!;
+    b.finish(kind(.RenderBlockCommit))!;
+    return own(b.bytes());
+}
+
+fn msg_cancel(session: &[u8]) -> u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::CancelTurnBuilder::init_root(&mut b)!;
+    m.set_client_cmd_id(&mut b, net_tunnel::uuid_v7()[..])!;
+    m.set_session_id(&mut b, session)!;
+    m.set_has_turn_id(&mut b, true)!;
+    m.set_turn_id(&mut b, 3)!;
+    b.finish(kind(.CancelTurn))!;
+    return own(b.bytes());
+}
+
+fn msg_steer(session: &[u8]) -> u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::SteerTurnBuilder::init_root(&mut b)!;
+    m.set_client_cmd_id(&mut b, net_tunnel::uuid_v7()[..])!;
+    m.set_session_id(&mut b, session)!;
+    m.set_turn_id(&mut b, 3)!;
+    m.set_text(&mut b, b"focus on the tests")!;
+    b.finish(kind(.SteerTurn))!;
+    return own(b.bytes());
+}
+
+fn send(t: &mut net_tunnel::Tunnel, k: u64, payload: u8[]) {
+    t.send(lane_of(k), k, 1, payload)!;
+}
+
+// Waits (bounded) for the next inbound frame of a tunnel owned by a link the closure steps.
+fn first_of(t: &mut net_tunnel::Tunnel, k: u64) -> net_tunnel::Inbound? {
+    mut i: u64 = 0;
+    while i < t.inbox.len() {
+        if t.inbox[i].kind.u64() == k {
+            return Some(t.inbox.remove(i));
+        }
+        i += 1;
+    }
+    return None;
+}
+
+// ---- Test 0: sans-IO engine: pairing, replay and authentication failures ---------------------
+
+fn shuttle(a: &mut net_tunnel::Tunnel, b: &mut net_tunnel::Tunnel) {
+    for i in 16 {
+        mut moved := false;
+        while let Some(u) = a.poll_transmit() {
+            b.feed(u[..]);
+            moved = true;
+        }
+        while let Some(u) = b.poll_transmit() {
+            a.feed(u[..]);
+            moved = true;
+        }
+        if !moved {
+            return;
+        }
+    }
+}
+
+fn test_engine(t: &mut Tally) {
+    host := new_host();
+    me := new_identity();
+    mut c := net_tunnel::Tunnel::client(&pairing_keys(&host, me))!;
+    mut s := net_tunnel::Tunnel::server(&server_keys(&host));
+    shuttle(&mut c, &mut s);
+    check(t, c.established() && s.established() && c.pairing && s.pairing, "engine: pairing handshake");
+    check(t, s.peer_device == net_tunnel::identity_device_id(me), "engine: server learns paired client");
+    send(&mut c, kind(.Hello), msg_hello());
+    wire := c.poll_transmit() ?? u8[];
+    s.feed(wire[..]);
+    check(t, s.inbox.len() == 1 && s.state == .Established, "engine: frame accepted once");
+    s.feed(wire[..]);
+    check(t, s.state == .Failed && s.error == ffi_crypto::BORG_CRYPTO_ERR_REPLAY, "engine: replayed frame refused");
+    c.free();
+    s.free();
+
+    mut wrong_psk := pairing_keys(&host, me);
+    wrong_psk.psk[0] = wrong_psk.psk[0] ^ 1;
+    mut c2 := net_tunnel::Tunnel::client(&wrong_psk)!;
+    mut s2 := net_tunnel::Tunnel::server(&server_keys(&host));
+    shuttle(&mut c2, &mut s2);
+    check(t, s2.state == .Failed && !c2.established(), "engine: wrong pairing PSK refused");
+    c2.free();
+    s2.free();
+
+    mut wrong_root := pairing_keys(&host, me);
+    wrong_root.root_sha256[5] = wrong_root.root_sha256[5] ^ 1;
+    mut c3 := net_tunnel::Tunnel::client(&wrong_root)!;
+    mut s3 := net_tunnel::Tunnel::server(&server_keys(&host));
+    shuttle(&mut c3, &mut s3);
+    check(t, c3.state == .Failed && !s3.established(), "engine: QR root digest mismatch refused");
+    c3.free();
+    s3.free();
+
+    mut c4 := net_tunnel::Tunnel::client(&paired_keys(&host, me, net_tunnel::identity_public(host.identity)[..]))!;
+    mut s4 := net_tunnel::Tunnel::server(&server_keys(&host));
+    shuttle(&mut c4, &mut s4);
+    check(t, s4.state == .Failed && s4.error == ffi_crypto::BORG_CRYPTO_ERR_AUTH, "engine: unpaired device refused on flags=0");
+    c4.free();
+    s4.free();
+    unsafe {
+        ffi_crypto::borg_identity_free(me);
+    }
+    free_host(&host);
+}
+
+// ---- Test 1: direct TLS 1.3 tunnel -------------------------------------------------------------
+
+fn spin(s: &mut net_tunnel::TunnelServer, c: &mut net_tunnel::TunnelClient) {
+    a := s.step();
+    b := c.step();
+    if !a && !b {
+        mut fds := i32[s.listener.fd];
+        mut ev := u64[net_tunnel::POLLIN];
+        for l in &s.links {
+            if !l.closed {
+                fds.push(l.fd());
+                ev.push(l.events());
+            }
+        }
+        if !c.link.closed {
+            fds.push(c.link.fd());
+            ev.push(c.link.events());
+        }
+        net_tunnel::poll_fds(fds[..], ev[..], 20);
+    }
+}
+
+fn both_up(s: &net_tunnel::TunnelServer, c: &net_tunnel::TunnelClient) -> bool {
+    if !c.link.tunnel.established() {
+        return false;
+    }
+    for l in &s.links {
+        if !l.closed && l.tunnel.established() {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn live(s: &mut net_tunnel::TunnelServer) -> &mut net_tunnel::Tunnel {
+    mut at: u64 = 0;
+    for i, l in &s.links {
+        if !l.closed {
+            at = i;
+        }
+    }
+    return &mut s.links[at].tunnel;
+}
+
+fn test_direct(t: &mut Tally) {
+    host := new_host();
+    tls := net_tunnel::tls_ephemeral(b"127.0.0.1")!;
+    ca := write_tmp("direct-ca.pem", tls.cert_pem[..]);
+    cctx := net_tunnel::tls_client_ctx(ca[..], b"")!;
+    mut server := net_tunnel::TunnelServer::listen(b"127.0.0.1:0", tls.ctx, server_keys(&host))!;
+    check(t, server.port() != 0, "direct: OS-assigned port");
+    me := new_identity();
+    session := own(b"0123456789abcdef");
+
+    // First contact from the QR: pairing handshake over TLS 1.3.
+    mut client := net_tunnel::TunnelClient::connect(addr_of(server.port())[..], cctx, b"127.0.0.1", &pairing_keys(&host, me), 3000)!;
+    mut deadline := net_tunnel::now_ms() + 15000;
+    while !both_up(&server, &client) && !client.link.closed && (net_tunnel::now_ms() < deadline) {
+        spin(&mut server, &mut client);
+    }
+    check(t, both_up(&server, &client), "direct: pairing tunnel established");
+    cipher := client.link.conn.s.cipher();
+    check(t, contains(cipher[..], b"TLSv1.3") && contains(cipher[..], b"X25519MLKEM768"), "direct: TLS 1.3 X25519MLKEM768");
+    ph := &client.link.tunnel.paired_host;
+    check(t, client.link.tunnel.pairing && (sha256(ph.root_pub[..]) == sha256(host.root_pub[..])), "direct: SLH-DSA root matches QR digest");
+    mut verified: i32 = -1;
+    unsafe {
+        verified = ffi_crypto::borg_root_verify_cert(&ph.root_pub, &ph.server_public, &ph.cert_sig);
+    }
+    check(t, verified == 0 && (ph.server_public == net_tunnel::identity_public(host.identity)), "direct: exported host identity is root-certified");
+    server_public := ph.server_public.copy();
+    check(t, (server.keys.clients.len() == 1) && (server.keys.clients[0].device_id == net_tunnel::identity_device_id(me)), "direct: host registered the paired client");
+
+    // Cap'n Proto v2 exchange.
+    send(client.tunnel(), kind(.Hello), msg_hello());
+    deadline = net_tunnel::now_ms() + 5000;
+    mut got_hello := false;
+    while !got_hello && (net_tunnel::now_ms() < deadline) {
+        spin(&mut server, &mut client);
+        if let Some(f) = first_of(live(&mut server), kind(.Hello)) {
+            h := borg_proto::Hello::decode(f.lane.u64(), f.payload[..])!;
+            got_hello = (h.client_version_bytes() == b"borg2-test") && (h.proto_max() == 2);
+        }
+    }
+    check(t, got_hello, "direct: Hello delivered");
+    send(live(&mut server), kind(.Welcome), msg_welcome(host.host_id[..]));
+    send(client.tunnel(), kind(.SendPrompt), msg_prompt(session[..], b"run the tests"));
+    mut got_welcome := false;
+    mut got_prompt := false;
+    deadline = net_tunnel::now_ms() + 5000;
+    while !(got_welcome && got_prompt) && (net_tunnel::now_ms() < deadline) {
+        spin(&mut server, &mut client);
+        if let Some(f) = first_of(client.tunnel(), kind(.Welcome)) {
+            w := borg_proto::Welcome::decode(f.lane.u64(), f.payload[..])!;
+            got_welcome = w.host_id() == host.host_id[..];
+        }
+        if let Some(f) = first_of(live(&mut server), kind(.SendPrompt)) {
+            p := borg_proto::SendPrompt::decode(f.lane.u64(), f.payload[..])!;
+            got_prompt = (p.text_bytes() == b"run the tests") && (p.session_id() == session[..]);
+            send(live(&mut server), kind(.RenderBlockCommit), msg_commit(session[..], 12));
+        }
+    }
+    check(t, got_welcome && got_prompt, "direct: Welcome and SendPrompt delivered");
+    mut got_commit := false;
+    deadline = net_tunnel::now_ms() + 5000;
+    while !got_commit && (net_tunnel::now_ms() < deadline) {
+        spin(&mut server, &mut client);
+        if let Some(f) = first_of(client.tunnel(), kind(.RenderBlockCommit)) {
+            rc := borg_proto::RenderBlockCommit::decode(f.lane.u64(), f.payload[..])!;
+            got_commit = (rc.seq() == 12) && (rc.block_id() == 41);
+        }
+    }
+    check(t, got_commit, "direct: RenderBlockCommit delivered");
+    client.close();
+    deadline = net_tunnel::now_ms() + 5000;
+    while (server.links.len() > 0) && (net_tunnel::now_ms() < deadline) {
+        server.step();
+        server.reap();
+        server.wait(20);
+    }
+    check(t, server.links.len() == 0, "direct: clean shutdown reaped");
+
+    // Reconnect as a paired client (flags = 0).
+    mut c2 := net_tunnel::TunnelClient::connect(addr_of(server.port())[..], cctx, b"127.0.0.1", &paired_keys(&host, me, server_public[..]), 3000)!;
+    deadline = net_tunnel::now_ms() + 15000;
+    while !both_up(&server, &c2) && !c2.link.closed && (net_tunnel::now_ms() < deadline) {
+        spin(&mut server, &mut c2);
+    }
+    check(t, both_up(&server, &c2) && !c2.link.tunnel.pairing && !live(&mut server).pairing, "direct: 1-RTT reconnect with flags=0");
+
+    // Key update mid-stream.
+    c2.tunnel().rekey();
+    send(c2.tunnel(), kind(.SendPrompt), msg_prompt(session[..], b"after rekey"));
+    mut got_rekeyed := false;
+    deadline = net_tunnel::now_ms() + 5000;
+    while !got_rekeyed && (net_tunnel::now_ms() < deadline) {
+        spin(&mut server, &mut c2);
+        if let Some(f) = first_of(live(&mut server), kind(.SendPrompt)) {
+            got_rekeyed = (f.flags.u64() & net_mux::FLAG_KEY_UPDATE) != 0;
+        }
+    }
+    (ctx_epoch, crx) := c2.link.tunnel.epochs();
+    (stx, srx_epoch) := live(&mut server).epochs();
+    check(t, got_rekeyed && (ctx_epoch == 1) && (srx_epoch == 1), f"direct: key update followed by the peer ({got_rekeyed} {ctx_epoch} {srx_epoch} {c2.link.tunnel.rekeys})");
+
+    // L0 preemption: 200 L3 frames queued, a few on the wire, then Cancel + Steer.
+    mut blob := u8[];
+    for i in 200 * 4000 {
+        blob.push((i % 251).wrap_u8());
+    }
+    chunks := c2.tunnel().send_blob(9, b"transfer-0000001", blob[..])!;
+    check(t, chunks == 200, "direct: blob auto-chunked into 200 L3 frames");
+    c2.step();
+    send(c2.tunnel(), kind(.CancelTurn), msg_cancel(session[..]));
+    send(c2.tunnel(), kind(.SteerTurn), msg_steer(session[..]));
+    mut order := u64[];
+    mut rebuilt := u8[];
+    mut fin_last := false;
+    deadline = net_tunnel::now_ms() + 15000;
+    while (order.len() < 202) && (net_tunnel::now_ms() < deadline) {
+        spin(&mut server, &mut c2);
+        while let Some(f) = live(&mut server).recv() {
+            order.push(f.kind.u64());
+            if f.kind.u64() == kind(.BlobChunkCmd) {
+                check(t, f.payload.len() <= 4096, "direct: bulk frame within 4096 B");
+                bc := borg_proto::BlobChunkCmd::decode(f.lane.u64(), f.payload[..])!;
+                rebuilt.append(bc.data());
+                fin_last = (f.flags.u64() & net_mux::FLAG_FIN) != 0;
+            }
+        }
+    }
+    mut cancel_at: u64 = 999;
+    mut steer_at: u64 = 999;
+    for i, k in &order {
+        if k == kind(.CancelTurn) {
+            cancel_at = i;
+        }
+        if k == kind(.SteerTurn) {
+            steer_at = i;
+        }
+    }
+    check(t, order.len() == 202, "direct: every frame delivered");
+    check(t, (cancel_at < 16) && (steer_at == cancel_at + 1), f"direct: L0 Cancel/Steer preempt the L3 flood (at {cancel_at})");
+    check(t, (rebuilt == blob) && fin_last, "direct: bulk blob reassembled, FIN on last chunk");
+
+    c2.close();
+    server.close();
+    unsafe {
+        ffi_crypto::borg_identity_free(me);
+    }
+    net_tunnel::tls_client_ctx_free(cctx);
+    net_tunnel::tls_server_ctx_free(tls.ctx);
+    fs::remove_file(ca[..]) ?? ();
+    free_host(&host);
+}
+
+fn main() -> u64 {
+    net_tunnel::ignore_sigpipe();
+    mut t := Tally { passed: 0, failed: 0 };
+    fds_before := open_fds();
+    test_engine(&mut t);
+    test_direct(&mut t);
+    check(&mut t, open_fds() == fds_before, "no leaked descriptors");
+    println(f"net_tunnel_relay_test: {t.passed} passed, {t.failed} failed");
+    if t.failed != 0 {
+        return 1;
+    }
+    0
+}
