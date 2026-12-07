@@ -1,0 +1,843 @@
+module tui_app_test;
+use fs;
+use strings;
+use tui_term;
+use tui_state;
+use tui_widgets;
+use tui_app;
+use borg_proto;
+use ffi_client;
+use ffi_crypto;
+use ffi_sys;
+use ffi_push;
+
+// Contracts of the TUI app layer: golden frames at 80x24 and 160x48, zero bytes while idle,
+// mouse gestures and OSC 52, Kitty newline keys and slash commands, Cap'n Proto v2 commands
+// (the approval token echoed byte for byte), a real borg_client cache, and `borg` CLI parsing.
+
+struct Stats {
+    passed: u64,
+    failed: u64
+}
+
+fn check(st: &mut Stats, name: &[u8], ok: bool) {
+    if ok {
+        st.passed += 1;
+    } else {
+        st.failed += 1;
+        println(f"FAIL {name.text()}");
+    }
+}
+
+fn row(app: &tui_app::AppController, y: u64) -> u8[] {
+    return tui_widgets::row_text(&app.grid, y.u16()).trim_end().copy();
+}
+
+fn row_is(st: &mut Stats, app: &tui_app::AppController, y: u64, want: &[u8]) {
+    got := row(app, y);
+    if got != want {
+        println(f"  row {y}: got  |{got.text()}|");
+        println(f"  row {y}: want |{want.text()}|");
+    }
+    check(st, f"golden row {y}: {want.text()}".bytes(), got == want);
+}
+
+fn find_row(app: &tui_app::AppController, needle: &[u8]) -> u64? {
+    for y in app.grid.rows().u64() {
+        if row(app, y).find(needle).is_some() {
+            return Some(y);
+        }
+    }
+    return None;
+}
+
+// Column of the first cell of `needle` on row `y`.
+fn col_of(app: &tui_app::AppController, y: u64, needle: &[u8]) -> u16 {
+    r := tui_widgets::row_text(&app.grid, y.u16());
+    at := r.find(needle) ?? 0;
+    return tui_term::text_width(r[0..at]).u16();
+}
+
+fn cell_at(app: &tui_app::AppController, x: u16, y: u64) -> tui_term::Cell {
+    return app.grid.get(x, y.u16());
+}
+
+fn frame(app: &mut tui_app::AppController, now: u64) -> u8[] {
+    mut out := u8[];
+    app.frame(now, &mut out);
+    return out;
+}
+
+fn key(code: tui_term::KeyCode, mods: u8) -> tui_term::TermEvent {
+    return tui_term::TermEvent::Key(tui_term::key(code, mods));
+}
+
+fn mouse(kind: tui_term::MouseKind, button: tui_term::MouseButton, x: u16, y: u16) -> tui_term::TermEvent {
+    return tui_term::TermEvent::Mouse(tui_term::MouseEvent { kind: kind, button: button, x: x, y: y, mods: 0 });
+}
+
+fn type_str(app: &mut tui_app::AppController, s: &[u8]) {
+    app.feed_input(s);
+}
+
+fn sid() -> u8[] {
+    return tui_app::parse_uuid("0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b") ?? u8[];
+}
+
+// ---- scenarios ----
+
+fn header(app: &mut tui_app::AppController) {
+    h := &mut app.model.header;
+    h.workspace = "agent".bytes().copy();
+    h.title = "fix tui".bytes().copy();
+    h.provider = "claude".bytes().copy();
+    h.model = "opus".bytes().copy();
+    h.context_used = 62;
+    h.context_max = 100;
+    h.sync = .Live;
+    h.rtt_ms = 12;
+    h.outbox = 2;
+}
+
+fn transcript(app: &mut tui_app::AppController) {
+    mut u := tui_widgets::Item::message(.User, 1, "hello **there**");
+    u.at_ms = 1700000000000;
+    app.model.items.push(u);
+    mut a := tui_widgets::Item::message(.Assistant, 2, "Here is code:\n\n```rust\nfn main() {}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n");
+    a.at_ms = 1700000060000;
+    a.label = "opus".bytes().copy();
+    app.model.items.push(a);
+    mut t := tui_widgets::Item::tool(3, "read_file", "src/main.rs", tui_widgets::TOOL_SUCCEEDED);
+    t.at_ms = 1700000120000;
+    t.elapsed_ms = 3000;
+    app.model.items.push(t);
+    mut n := tui_widgets::Item::message(.Assistant, 4, "ok");
+    app.model.items.push(n);
+    mut d := tui_widgets::Item::new(.Diff, 5);
+    d.label = "x.rs".bytes().copy();
+    d.text = "@@ -1,2 +1,2 @@\n let a = 1;\n-let b = 2;\n+let b = 3;\n".bytes().copy();
+    app.model.items.push(d);
+    mut p := tui_widgets::Item::new(.Plan, 6);
+    p.plan.push(tui_widgets::PlanEntry { text: "read".bytes().copy(), status: tui_widgets::PLAN_COMPLETED });
+    p.plan.push(tui_widgets::PlanEntry { text: "write".bytes().copy(), status: tui_widgets::PLAN_IN_PROGRESS });
+    p.plan.push(tui_widgets::PlanEntry { text: "test".bytes().copy(), status: tui_widgets::PLAN_PENDING });
+    app.model.items.push(p);
+}
+
+fn scenario(cols: u16, rows: u16) -> tui_app::AppController {
+    mut app := tui_app::AppController::new(cols, rows);
+    header(&mut app);
+    transcript(&mut app);
+    return app;
+}
+
+fn golden_80x24(st: &mut Stats) {
+    mut app := scenario(80, 24);
+    frame(&mut app, 1000);
+    row_is(st, &app, 0, " borg agent · fix tui  claude/opus  ctx ██████░░░░ 62%           LIVE 12ms  ⇡2");
+    row_is(st, &app, 3, "  22:15  ≡ read_file  src/main.rs                                         3s");
+    row_is(st, &app, 6, "  ▌ borg ▐");
+    row_is(st, &app, 7, "  ok");
+    row_is(st, &app, 9, "x.rs");
+    row_is(st, &app, 10, "@@ -1,2 +1,2 @@                                                                ▐");
+    row_is(st, &app, 11, "   1    1 │   let a = 1;                                                       ▐");
+    row_is(st, &app, 12, "   2      │ − let b = 2;                                                       ▐");
+    row_is(st, &app, 13, "        2 │ + let b = 3;                                                       ▐");
+    row_is(st, &app, 15, "  Plan                                                                         ▐");
+    row_is(st, &app, 16, "  ✓ read                                                                       ▐");
+    row_is(st, &app, 17, "  ● write                                                                      ▐");
+    row_is(st, &app, 18, "  ○ test                                                                       ▐");
+    row_is(st, &app, 22, " › Message Borg…");
+    row_is(st, &app, 23, " commands / · palette tab or ?");
+
+    // RGB-exact palette (§1).
+    check(st, "brand is BORG_ORANGE bold", (cell_at(&app, 1, 0).fg == tui_term::BORG_ORANGE) && ((cell_at(&app, 1, 0).attrs & tui_term::ATTR_BOLD) != 0));
+    pill := col_of(&app, 0, "claude");
+    check(st, "model pill on COMMAND_PANEL_BG", cell_at(&app, pill, 0).bg == tui_term::COMMAND_PANEL_BG);
+    live := col_of(&app, 0, "LIVE");
+    check(st, "LIVE badge LightGreen", cell_at(&app, live, 0).fg == tui_term::LIGHT_GREEN);
+    ob := col_of(&app, 0, "⇡2");
+    check(st, "outbox badge Black on Yellow", (cell_at(&app, ob, 0).bg == tui_term::YELLOW) && (cell_at(&app, ob, 0).fg == tui_term::BLACK));
+    b := tui_term::message_badge_colors(tui_term::BORG_ORANGE);
+    check(st, "assistant badge bg (68,43,30)", (cell_at(&app, 3, 6).bg == b.bg) && (b.bg == tui_term::Color::rgb(68, 43, 30)));
+    check(st, "assistant badge text (255,212,171) bold", (cell_at(&app, 4, 6).fg == tui_term::Color::rgb(255, 212, 171)) && ((cell_at(&app, 4, 6).attrs & tui_term::ATTR_BOLD) != 0));
+    check(st, "badge bracket fg is the accent", cell_at(&app, 2, 6).fg == tui_term::BORG_ORANGE);
+    check(st, "message band MESSAGE_BG", (cell_at(&app, 40, 7).bg == tui_term::MESSAGE_BG) && (cell_at(&app, 40, 8).bg == tui_term::MESSAGE_BG));
+    check(st, "tool name White bold", (cell_at(&app, 11, 3).fg == tui_term::WHITE) && ((cell_at(&app, 11, 3).attrs & tui_term::ATTR_BOLD) != 0));
+    check(st, "tool glyph and time DarkGray", (cell_at(&app, 9, 3).fg == tui_term::DARK_GRAY) && (cell_at(&app, 2, 3).fg == tui_term::DARK_GRAY));
+    check(st, "removed row DIFF_REMOVED_BG with LightRed −", (cell_at(&app, 12, 12).fg == tui_term::LIGHT_RED) && (cell_at(&app, 40, 12).bg == tui_term::DIFF_REMOVED_BG));
+    check(st, "added row DIFF_ADDED_BG with LightGreen +", (cell_at(&app, 12, 13).fg == tui_term::LIGHT_GREEN) && (cell_at(&app, 40, 13).bg == tui_term::DIFF_ADDED_BG));
+    check(st, "plan in-progress TODO_ORANGE bold", (cell_at(&app, 2, 17).fg == tui_term::TODO_ORANGE) && (cell_at(&app, 4, 17).fg == tui_term::TODO_ORANGE));
+    check(st, "plan completed DarkGray struck", (cell_at(&app, 4, 16).fg == tui_term::DARK_GRAY) && ((cell_at(&app, 4, 16).attrs & tui_term::ATTR_STRIKE) != 0));
+    check(st, "scrollbar thumb RGB", cell_at(&app, 79, 12).fg == tui_term::SCROLLBAR_THUMB);
+    check(st, "composer band COMPOSER_BG", cell_at(&app, 10, 21).bg == tui_term::COMPOSER_BG);
+    check(st, "composer well COMPOSER_INPUT_BG", cell_at(&app, 30, 22).bg == tui_term::COMPOSER_INPUT_BG);
+    check(st, "placeholder DarkGray", cell_at(&app, 3, 22).fg == tui_term::DARK_GRAY);
+    check(st, "footer keys Gray, words DarkGray", (cell_at(&app, 10, 23).fg == tui_term::GRAY) && (cell_at(&app, 1, 23).fg == tui_term::DARK_GRAY));
+    check(st, "cursor parked in the composer", app.grid.next.cursor.visible && (app.grid.next.cursor.x == 3) && (app.grid.next.cursor.y == 22));
+
+    // Scrolled up to the top: user badge and code block / table.
+    app.state.scroll_up(1000);
+    frame(&mut app, 1001);
+    mut user_row := tui_widgets::pad_to("  ▌ user ▐  22:13", 79);
+    user_row.append("▐");
+    row_is(st, &app, 2, &user_row);
+    check(st, "message band opens with a blank MESSAGE_BG row", (row(&app, 1) == "                                                                               ▐") && (cell_at(&app, 30, 1).bg == tui_term::MESSAGE_BG));
+    check(st, "user badge bg (39,47,65)", cell_at(&app, 3, 2).bg == tui_term::Color::rgb(39, 47, 65));
+    check(st, "user label text (186,220,255)", cell_at(&app, 4, 2).fg == tui_term::Color::rgb(186, 220, 255));
+    check(st, "user body USER_TEXT", cell_at(&app, 2, 3).fg == tui_term::USER_TEXT);
+    code := find_row(&app, "1 │ fn main() {}") ?? 0;
+    check(st, "code block gutter", (code != 0) && (cell_at(&app, 2, code).fg == tui_term::DARK_GRAY));
+    check(st, "code keyword highlighted", cell_at(&app, 6, code).fg == tui_term::SYNTAX_KEYWORD);
+    check(st, "table box", find_row(&app, "  ┌───┬───┐").is_some() && find_row(&app, "  │ a │ b │").is_some());
+    check(st, "jump-to-bottom button when scrolled", row(&app, 20).ends_with("↓ Jump to bottom"));
+}
+
+fn golden_160x48(st: &mut Stats) {
+    mut app := scenario(160, 48);
+    frame(&mut app, 1000);
+    row_is(st, &app, 0, " borg agent · fix tui  claude/opus  ctx ██████░░░░ 62%                                                                                           LIVE 12ms  ⇡2");
+    row_is(st, &app, 2, "  ▌ user ▐  22:13");
+    row_is(st, &app, 6, "  ▌ borg ▐  opus  22:14");
+    row_is(st, &app, 9, "  1 │ fn main() {}");
+    row_is(st, &app, 17, "  22:15  ≡ read_file  src/main.rs                                                                                                                         3s");
+    // Wide enough for the split diff (§3.6).
+    row_is(st, &app, 25, "   1   let a = 1;                                                             │    1   let a = 1;");
+    row_is(st, &app, 26, "   2 − let b = 2;                                                             │    2 + let b = 3;");
+    sep := col_of(&app, 26, "│");
+    check(st, "split separator DarkGray on Reset", (cell_at(&app, sep, 26).fg == tui_term::DARK_GRAY) && (cell_at(&app, sep, 26).bg == tui_term::RESET));
+    check(st, "split panes colored", (cell_at(&app, 20, 26).bg == tui_term::DIFF_REMOVED_BG) && (cell_at(&app, sep + 20, 26).bg == tui_term::DIFF_ADDED_BG));
+    row_is(st, &app, 46, " › Message Borg…");
+    row_is(st, &app, 47, " commands / · palette tab or ?");
+}
+
+fn golden_cards(st: &mut Stats) {
+    mut app := tui_app::AppController::new(80, 24);
+    header(&mut app);
+    mut t1 := tui_widgets::Item::tool(10, "run", "cargo test", tui_widgets::TOOL_SUCCEEDED);
+    t1.at_ms = 1700000120000;
+    t1.output = "test result: ok".bytes().copy();
+    t1.elapsed_ms = 65000;
+    app.model.items.push(t1);
+    mut t2 := tui_widgets::Item::tool(11, "edit_file", "src/lib.rs", tui_widgets::TOOL_FAILED);
+    t2.has_exit = true;
+    t2.exit_code = 1;
+    app.model.items.push(t2);
+    mut single := tui_widgets::Item::tool(12, "grep", "TODO", tui_widgets::TOOL_SUCCEEDED);
+    single.at_ms = 1700000180000;
+    single.output = "a.rs:1: TODO".bytes().copy();
+    app.model.items.push(tui_widgets::Item::message(.Assistant, 13, "between"));
+    app.model.items.push(single);
+    mut th := tui_widgets::Item::new(.Thinking, 14);
+    th.text = "pondering".bytes().copy();
+    app.model.items.push(th);
+    frame(&mut app, 1000);
+    head := find_row(&app, "▸") ?? 0;
+    row_is(st, &app, head, "  ▸ 22:15 · 2 actions");
+    check(st, "collapsed run hides its rows", find_row(&app, "cargo test").is_none());
+    // Click the run header: the accordion opens with nested rows (no time).
+    app.handle_event(mouse(.Down, .Left, 4, head.u16()));
+    app.handle_event(mouse(.Up, .Left, 4, head.u16()));
+    frame(&mut app, 1001);
+    h2 := find_row(&app, "▾") ?? 0;
+    row_is(st, &app, h2, "  ▾ 22:15 · 2 actions");
+    row_is(st, &app, h2 + 1, "    › run        cargo test                                           1m 05s");
+    row_is(st, &app, h2 + 2, "    ! edit_file  src/lib.rs                                           exit 1");
+    check(st, "failed row LightRed bold, Red glyph", (cell_at(&app, 6, h2 + 2).fg == tui_term::LIGHT_RED) && (cell_at(&app, 4, h2 + 2).fg == tui_term::RED));
+    // Collapsed single row, then expanded with its output under the `  │ ` gutter.
+    g := find_row(&app, "⌕ grep") ?? 0;
+    row_is(st, &app, g, "  22:16  ⌕ grep       TODO");
+    app.handle_event(mouse(.Down, .Left, 10, g.u16()));
+    app.handle_event(mouse(.Up, .Left, 10, g.u16()));
+    frame(&mut app, 1002);
+    g2 := find_row(&app, "⌕ grep") ?? 0;
+    row_is(st, &app, g2 + 1, "  │ a.rs:1: TODO");
+    check(st, "expanded gutter DarkGray", cell_at(&app, 2, g2 + 1).fg == tui_term::DARK_GRAY);
+    tr := find_row(&app, "Thinking") ?? 0;
+    row_is(st, &app, tr, "  00:00  ◦ Thinking   pondering");
+    check(st, "thinking name Gray bold italic", (cell_at(&app, 11, tr).fg == tui_term::GRAY) && ((cell_at(&app, 11, tr).attrs & tui_term::ATTR_ITALIC) != 0));
+
+    // Subagent drawer (§3.13).
+    app.model.team.push(tui_widgets::TeamRow { id: u8[1; 16], name: "explorer".bytes().copy(), model: "opus".bytes().copy(), state: tui_widgets::TURN_RUNNING, summary: u8[] });
+    app.model.team.push(tui_widgets::TeamRow { id: u8[2; 16], name: "reviewer".bytes().copy(), model: "sonnet".bytes().copy(), state: tui_widgets::TURN_AWAITING_INPUT, summary: u8[] });
+    app.state.dirty.mark(tui_state::DIRTY_STATUS);
+    frame(&mut app, 1003);
+    row_is(st, &app, 20, " ◆ 2 subagents · 1 waiting");
+    check(st, "agents segment SUBAGENT_PURPLE", cell_at(&app, 1, 20).fg == tui_term::SUBAGENT_PURPLE);
+    app.handle_event(mouse(.Down, .Left, 3, 20));
+    app.handle_event(mouse(.Up, .Left, 3, 20));
+    frame(&mut app, 1004);
+    (tag, _) := tui_widgets::top_overlay(&app.state);
+    check(st, "clicking the agents segment opens the drawer", tag == 8);
+    row_is(st, &app, 1, "  ▾ 22:15 · 2 action┌─ Team · 1 working · 1 waiting ───────────────────────────┐");
+    row_is(st, &app, 2, "    › run        car│ AGENT                  MODEL          STATE              │");
+    row_is(st, &app, 3, "    ! edit_file  src│ explorer               opus           running            │");
+    row_is(st, &app, 4, "                    │ reviewer               sonnet         waiting            │");
+    check(st, "drawer title purple on panel", (cell_at(&app, 23, 1).fg == tui_term::SUBAGENT_PURPLE) && (cell_at(&app, 23, 1).bg == tui_term::COMMAND_PANEL_BG));
+    check(st, "waiting row SUBAGENT_WAITING", cell_at(&app, 22, 4).fg == tui_term::SUBAGENT_WAITING);
+    app.handle_event(key(.Esc, 0));
+    frame(&mut app, 1005);
+    check(st, "Esc closes the drawer and uncovers the transcript", (tui_widgets::top_overlay(&app.state).0 == 0) && find_row(&app, "Team ·").is_none());
+}
+
+// ---- proto helpers ----
+
+fn approval_event(session: &[u8], token: &[u8]) -> tui_app::ClientEvent {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::ApprovalRequestedBuilder::init_root(&mut b) ?? panic("init");
+    r.set_session_id(&mut b, session) ?? panic("sid");
+    r.set_approval_id(&mut b, &u8[7; 16]) ?? panic("aid");
+    r.set_turn_id(&mut b, 42) ?? panic("turn");
+    r.set_title(&mut b, "Run rm -rf build/") ?? panic("title");
+    r.set_detail(&mut b, "Deletes the build directory and every artifact in it.") ?? panic("detail");
+    r.set_risk(&mut b, borg_proto::RiskLevel(borg_proto::RISK_LEVEL_HIGH)) ?? panic("risk");
+    r.set_confirmation_token(&mut b, token) ?? panic("token");
+    r.set_expires_at_ms(&mut b, 1900000000000) ?? panic("exp");
+    r.set_tool_name(&mut b, "bash") ?? panic("tool");
+    b.finish(borg_proto::Kind::ApprovalRequested.u8().u64()) ?? panic("finish");
+    mut ev := tui_app::ClientEvent::new(ffi_client::BorgEventType::ApprovalRequested.u32());
+    ev.session_id = session.copy();
+    ev.approval_id = u8[7; 16];
+    ev.turn_id = 42;
+    ev.capnp = b.bytes().copy();
+    return ev;
+}
+
+fn commit_event(session: &[u8], block_id: u64, text: &[u8]) -> tui_app::ClientEvent {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::RenderBlockCommitBuilder::init_root(&mut b) ?? panic("init");
+    r.set_session_id(&mut b, session) ?? panic("sid");
+    r.set_block_id(&mut b, block_id) ?? panic("bid");
+    r.set_seq(&mut b, block_id) ?? panic("seq");
+    r.set_turn_id(&mut b, 42) ?? panic("turn");
+    blk := r.init_block(&mut b) ?? panic("block");
+    md := blk.init_markdown(&mut b) ?? panic("md");
+    md.set_text(&mut b, text) ?? panic("text");
+    b.finish(borg_proto::Kind::RenderBlockCommit.u8().u64()) ?? panic("finish");
+    mut ev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockCommit.u32());
+    ev.session_id = session.copy();
+    ev.block_id = block_id;
+    ev.capnp = b.bytes().copy();
+    return ev;
+}
+
+fn checkpoint_event(session: &[u8], block_id: u64, cp: &[u8]) -> tui_app::ClientEvent {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::RenderBlockCommitBuilder::init_root(&mut b) ?? panic("init");
+    r.set_session_id(&mut b, session) ?? panic("sid");
+    r.set_block_id(&mut b, block_id) ?? panic("bid");
+    blk := r.init_block(&mut b) ?? panic("block");
+    c := blk.init_undo_checkpoint(&mut b) ?? panic("cp");
+    c.set_checkpoint_id(&mut b, cp) ?? panic("id");
+    c.set_label(&mut b, "before edit") ?? panic("label");
+    b.finish(borg_proto::Kind::RenderBlockCommit.u8().u64()) ?? panic("finish");
+    mut ev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockCommit.u32());
+    ev.session_id = session.copy();
+    ev.capnp = b.bytes().copy();
+    return ev;
+}
+
+fn delta_event(session: &[u8], block_id: u64, text: &[u8]) -> tui_app::ClientEvent {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::RenderBlockDeltaBuilder::init_root(&mut b) ?? panic("init");
+    r.set_session_id(&mut b, session) ?? panic("sid");
+    r.set_block_id(&mut b, block_id) ?? panic("bid");
+    r.set_seq(&mut b, 1) ?? panic("seq");
+    r.set_op(&mut b, borg_proto::DeltaOp(borg_proto::DELTA_OP_APPEND_TEXT)) ?? panic("op");
+    r.set_text(&mut b, text) ?? panic("text");
+    b.finish(borg_proto::Kind::RenderBlockDelta.u8().u64()) ?? panic("finish");
+    mut ev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockDelta.u32());
+    ev.session_id = session.copy();
+    ev.capnp = b.bytes().copy();
+    return ev;
+}
+
+fn turn_event(session: &[u8], state: u16) -> tui_app::ClientEvent {
+    mut ev := tui_app::ClientEvent::new(ffi_client::BorgEventType::TurnStateChanged.u32());
+    ev.session_id = session.copy();
+    ev.turn_id = 42;
+    ev.state = state.u32();
+    return ev;
+}
+
+fn lane_of(kind: u32) -> u64 {
+    info := borg_proto::message_info(kind.u64()) ?? return 0;
+    return info.lane.u8().u64();
+}
+
+fn last_cmd(app: &tui_app::AppController) -> u32 {
+    if app.outbox.len() == 0 {
+        return 0;
+    }
+    return app.outbox[app.outbox.len() - 1].kind;
+}
+
+fn idle_and_redraw(st: &mut Stats) {
+    mut app := scenario(80, 24);
+    first := frame(&mut app, 1000);
+    check(st, "first frame paints", first.len() > 1000);
+    check(st, "idle state writes zero bytes", frame(&mut app, 1001).len() == 0);
+    mut quiet := true;
+    for k in 600 {
+        quiet = quiet && (frame(&mut app, 2000 + 16 * k).len() == 0);
+    }
+    check(st, "10 s idle: zero redraws", quiet && (app.redraws == 1));
+    check(st, "idle poll blocks forever (-1)", app.next_timeout(20000) == -1);
+    check(st, "idle pulse has no wake", app.state.pulse.next_wake_ms(20000).is_none());
+    type_str(&mut app, "x");
+    frame(&mut app, 20001);
+    type_str(&mut app, "y");
+    one := frame(&mut app, 20001);
+    check(st, "one keystroke is a minimal delta", one == "\x1b[?2026h\x1b[23;5H\x1b[0;97;48;2;20;20;22my\x1b[0m\x1b[23;6H\x1b[?2026l");
+    check(st, "each keystroke redraws once", app.redraws == 3);
+    check(st, "settles back to idle", frame(&mut app, 20002).len() == 0);
+
+    // Streaming: the spinner animates only while active (8.3 Hz pulse).
+    app.session_id = sid();
+    app.ingest(&turn_event(&sid(), tui_widgets::TURN_RUNNING));
+    check(st, "running turn arms the pulse", app.state.pulse.is_active() && (app.next_timeout(30000) >= 0) && (app.next_timeout(30000) <= 120));
+    frame(&mut app, 30500);
+    spin := frame(&mut app, 30620);
+    check(st, "spinner frame repaints one cell", spin == "\x1b[?2026h\x1b[24;78H\x1b[0;1;38;2;255;132;112m⠧\x1b[0m\x1b[23;6H\x1b[?2026l");
+    check(st, "same spinner phase writes nothing", frame(&mut app, 30630).len() == 0);
+    app.ingest(&delta_event(&sid(), 77, "Hello **wor"));
+    frame(&mut app, 30200);
+    app.ingest(&delta_event(&sid(), 77, "ld**\n"));
+    frame(&mut app, 30300);
+    check(st, "streamed markdown renders", find_row(&app, "Hello world").is_some() && find_row(&app, "◌ responding").is_some());
+    app.ingest(&turn_event(&sid(), tui_widgets::TURN_COMPLETED));
+    frame(&mut app, 30400);
+    check(st, "turn done: pulse off, idle again", !app.state.pulse.is_active() && (app.next_timeout(30500) == -1) && find_row(&app, "◌ responding").is_none());
+    check(st, "after the turn zero bytes", frame(&mut app, 30500).len() == 0);
+}
+
+fn mouse_tests(st: &mut Stats) {
+    mut app := tui_app::AppController::new(80, 24);
+    for k in 60 {
+        app.model.items.push(tui_widgets::Item::message(.Assistant, 100 + k, f"line {k}".bytes()));
+    }
+    frame(&mut app, 1000);
+    max := app.state.viewport.max_scroll();
+    check(st, "long transcript scrolls", max > 100);
+    // A burst of 32 wheel events is one queued, eased scroll.
+    for k in 32 {
+        _ := k;
+        app.handle_event(mouse(.ScrollUp, .None, 10, 10));
+    }
+    // 19-row viewport: ceil(19/8) = 3 lines per event.
+    check(st, "wheel burst queued as one scroll", app.wheel.remaining == 96);
+    check(st, "easing wakes at 16 ms", app.next_timeout(1000) == 16);
+    mut frames: u64 = 0;
+    mut first_step: u64 = 0;
+    while app.wheel.is_active() && (frames < 200) {
+        before := app.state.viewport.scroll;
+        frame(&mut app, 1016 + 16 * frames);
+        if frames == 0 {
+            first_step = app.state.viewport.scroll - before;
+        }
+        frames += 1;
+    }
+    check(st, "eased over several frames, ≤ 8 lines each", (frames > 10) && (first_step == 8));
+    check(st, "burst scrolled the whole queue", app.state.viewport.scroll == 96);
+    for k in 100 {
+        _ := k;
+        app.handle_event(mouse(.ScrollUp, .None, 10, 10));
+    }
+    check(st, "pending wheel lines capped at 160", app.wheel.remaining == tui_widgets::WHEEL_MAX_PENDING);
+    app.wheel.cancel();
+    check(st, "wheel up unfollows the tail", !app.state.viewport.follow_tail);
+    check(st, "easing done: idle again", app.next_timeout(9000) == -1);
+
+    // Scrollbar thumb drag tracks the pointer.
+    frame(&mut app, 9000);
+    sb := app.model.scrollbar;
+    check(st, "scrollbar visible", sb.visible && (sb.x == 78) && (sb.thumb_h >= 6));
+    app.handle_event(mouse(.Down, .Left, 79, sb.thumb_y));
+    app.handle_event(mouse(.Drag, .Left, 79, 0));
+    check(st, "drag to the top scrolls to the start", app.state.viewport.scroll == max);
+    app.handle_event(mouse(.Drag, .Left, 79, 23));
+    check(st, "drag to the bottom follows the tail", (app.state.viewport.scroll == 0) && app.state.viewport.follow_tail);
+    app.handle_event(mouse(.Up, .Left, 79, 23));
+    frame(&mut app, 9100);
+    // Track click: jump with the thumb centered on the pointer.
+    mid := app.model.scrollbar.track_y + app.model.scrollbar.track_h / 2;
+    app.handle_event(mouse(.Down, .Left, 79, mid));
+    app.handle_event(mouse(.Up, .Left, 79, mid));
+    check(st, "track click jumps near the middle", (app.state.viewport.scroll > max / 3) && (app.state.viewport.scroll < 2 * max / 3));
+    frame(&mut app, 9200);
+
+    // Drag-select two rows and release: identical bytes go to OSC 52.
+    y0 := find_row(&app, "line 30") ?? 5;
+    app.handle_event(mouse(.Down, .Left, 2, y0.u16()));
+    app.handle_event(mouse(.Drag, .Left, 10, (y0 + 3).u16()));
+    frame(&mut app, 9300);
+    check(st, "selection painted SELECTION_BG / White", (cell_at(&app, 4, y0 + 1).bg == tui_term::SELECTION_BG) && (cell_at(&app, 4, y0 + 1).fg == tui_term::WHITE));
+    app.handle_event(mouse(.Up, .Left, 10, (y0 + 3).u16()));
+    expected := "line 30\n\n\n  ▌ borg ▐";
+    want := tui_widgets::osc52(expected, false);
+    out := frame(&mut app, 9400);
+    check(st, "release copies the selection via OSC 52", out.ends_with(want[0..want.len()]) && want.starts_with("\x1b]52;c;") && want.ends_with("\x07"));
+    check(st, "base64 of the selection", tui_widgets::base64("line 30") == "bGluZSAzMA==");
+    app.tmux = true;
+    app.copy_text("hi");
+    check(st, "tmux-wrapped OSC 52", app.clipboard == "\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\");
+    mut big := u8[];
+    for k in 200000 {
+        _ := k;
+        big.push(97);
+    }
+    capped := tui_widgets::osc52(&big, false);
+    check(st, "OSC 52 capped at 100 000 raw bytes", capped.len() == 7 + 133336 + 1);
+    check(st, "wheel step formula", (tui_widgets::wheel_step_lines(20) == 3) && (tui_widgets::wheel_step_lines(200) == 9) && (tui_widgets::wheel_step_lines(1) == 1));
+}
+
+fn keys_and_slash(st: &mut Stats) {
+    mut app := tui_app::AppController::new(80, 24);
+    frame(&mut app, 1000);
+    type_str(&mut app, "a");
+    type_str(&mut app, "\x1b[13;2u");
+    type_str(&mut app, "b");
+    type_str(&mut app, "\x1b[13;3u");
+    type_str(&mut app, "c\n");
+    type_str(&mut app, "d");
+    check(st, "Shift+Enter, Alt+Enter, Ctrl+J insert newlines", app.state.composer.text == "a\nb\nc\nd");
+    frame(&mut app, 1001);
+    check(st, "multi-line composer grows", app.model.layout.composer_h == 5);
+    check(st, "no command sent by newline keys", app.outbox.len() == 0);
+
+    // Enter without a session: CreateSession first, the prompt goes out on its ack.
+    type_str(&mut app, "\r");
+    check(st, "first prompt creates a session", (app.outbox.len() == 1) && (last_cmd(&app) == borg_proto::Kind::CreateSession.u8().u32()));
+    check(st, "composer cleared on submit", app.state.composer.is_empty());
+    mut ack := tui_app::ClientEvent::new(ffi_client::BorgEventType::CommandAck.u32());
+    ack.cmd_id = app.outbox[0].cmd_id.copy();
+    ack.result_id = sid();
+    app.ingest(&ack);
+    check(st, "ack adopts the session and sends the prompt", (app.session_id == sid()) && (app.outbox.len() == 1) && (last_cmd(&app) == borg_proto::Kind::SendPrompt.u8().u32()));
+    p := borg_proto::SendPrompt::decode(lane_of(app.outbox[0].kind), &app.outbox[0].capnp) ?? panic("decode");
+    check(st, "prompt text round-trips", (p.text_bytes() == "a\nb\nc\nd") && (p.session_id() == sid()) && (p.client_cmd_id() == app.outbox[0].cmd_id));
+    app.outbox.clear();
+
+    // While a turn runs Enter steers; Esc arrives undelayed (Kitty CSI 27 u) and cancels.
+    app.ingest(&turn_event(&sid(), tui_widgets::TURN_RUNNING));
+    type_str(&mut app, "go left\r");
+    check(st, "Enter during a turn steers", last_cmd(&app) == borg_proto::Kind::SteerTurn.u8().u32());
+    s := borg_proto::SteerTurn::decode(lane_of(app.outbox[0].kind), &app.outbox[0].capnp) ?? panic("decode");
+    check(st, "steer carries the turn id", (s.turn_id() == 42) && (s.text_bytes() == "go left"));
+    type_str(&mut app, "\x1b[27u");
+    check(st, "Kitty Esc is undelayed", !app.parser.has_pending() && (last_cmd(&app) == borg_proto::Kind::CancelTurn.u8().u32()));
+    c := borg_proto::CancelTurn::decode(lane_of(app.outbox[1].kind), &app.outbox[1].capnp) ?? panic("decode");
+    check(st, "cancel names the turn", c.has_turn_id() && (c.turn_id() == 42));
+    app.ingest(&turn_event(&sid(), tui_widgets::TURN_CANCELLED));
+    app.outbox.clear();
+
+    // Slash commands.
+    type_str(&mut app, "/help\r");
+    check(st, "/help opens the commands panel", tui_widgets::top_overlay(&app.state).0 == 5);
+    frame(&mut app, 2000);
+    check(st, "help panel lists /undo", find_row(&app, "/undo      undo the last turn").is_some());
+    type_str(&mut app, "\x1b[27u");
+    check(st, "Esc pops the overlay", tui_widgets::top_overlay(&app.state).0 == 0);
+    app.ingest(&checkpoint_event(&sid(), 500, &u8[9; 16]));
+    check(st, "checkpoint indexed", app.model.checkpoints.len() == 1);
+    type_str(&mut app, "/undo\r");
+    check(st, "/undo sends UndoTo", last_cmd(&app) == borg_proto::Kind::UndoTo.u8().u32());
+    u := borg_proto::UndoTo::decode(lane_of(app.outbox[0].kind), &app.outbox[0].capnp) ?? panic("decode");
+    check(st, "UndoTo carries the checkpoint", (u.checkpoint_id() == u8[9; 16]) && (u.session_id() == sid()));
+    type_str(&mut app, "/redo\r");
+    check(st, "/redo sends RedoTo", last_cmd(&app) == borg_proto::Kind::RedoTo.u8().u32());
+    rd := borg_proto::RedoTo::decode(lane_of(app.outbox[1].kind), &app.outbox[1].capnp) ?? panic("decode");
+    check(st, "RedoTo carries the same checkpoint", rd.checkpoint_id() == u8[9; 16]);
+    type_str(&mut app, "/redo\r");
+    check(st, "nothing left to redo", (app.outbox.len() == 2) && (app.model.notice == "Nothing to redo"));
+    type_str(&mut app, "/model claude-opus-5-5@high\r");
+    check(st, "/model NAME@EFFORT switches via ConfigureSession", last_cmd(&app) == borg_proto::Kind::ConfigureSession.u8().u32());
+    type_str(&mut app, "/model\r");
+    check(st, "/model opens the picker", tui_widgets::top_overlay(&app.state).0 == 3);
+    type_str(&mut app, "\x1b[27u");
+    type_str(&mut app, "/pair\r");
+    check(st, "/pair opens the pairing modal", tui_widgets::top_overlay(&app.state).0 == 7);
+    frame(&mut app, 2100);
+    check(st, "pairing modal shows status", find_row(&app, "not paired").is_some());
+    type_str(&mut app, "\x1b[27u");
+    app.model.sessions.push(tui_widgets::SessionRow { session_id: u8[3; 16], title: "other".bytes().copy(), state: 0, unread: 2, pending: 0 });
+    type_str(&mut app, "/sessions\r");
+    check(st, "/sessions opens the switcher", tui_widgets::top_overlay(&app.state).0 == 2);
+    frame(&mut app, 2200);
+    check(st, "switcher lists the session", find_row(&app, "other").is_some());
+    type_str(&mut app, "\r");
+    check(st, "Enter switches session and subscribes", (app.session_id == u8[3; 16]) && (app.subscribe == u8[3; 16]) && (tui_widgets::top_overlay(&app.state).0 == 0));
+    sub := tui_app::encode_subscribe(&u8[3; 16], None) ?? panic("sub");
+    ss := borg_proto::SubscribeSession::decode(lane_of(borg_proto::Kind::SubscribeSession.u8().u32()), &sub) ?? panic("decode");
+    check(st, "SubscribeSession encodes", (ss.session_id() == u8[3; 16]) && ss.want_snapshot());
+    app.model.items.push(tui_widgets::Item::message(.Assistant, 1, "x"));
+    type_str(&mut app, "/clear\r");
+    check(st, "/clear empties the transcript", app.model.items.len() == 0);
+    type_str(&mut app, "/bogus\r");
+    check(st, "unknown command warns", app.model.notice.starts_with("Unknown command /bogus"));
+    type_str(&mut app, "/quit\r");
+    check(st, "/quit quits", app.quit);
+
+    // Ctrl+C ladder.
+    mut q := tui_app::AppController::new(80, 24);
+    q.now_ms = 5000;
+    type_str(&mut q, "draft");
+    type_str(&mut q, "\x1b[99;5u");
+    check(st, "Ctrl+C clears a draft", q.state.composer.is_empty() && !q.quit);
+    q.now_ms = 5500;
+    type_str(&mut q, "\x1b[99;5u");
+    check(st, "second Ctrl+C within 1 s quits", q.quit);
+    mut h := tui_app::AppController::new(80, 24);
+    type_str(&mut h, "one\r");
+    type_str(&mut h, "\x1b[A");
+    check(st, "Up recalls history", h.state.composer.text == "one");
+}
+
+fn proto_round_trip(st: &mut Stats) {
+    mut app := tui_app::AppController::new(80, 24);
+    app.session_id = sid();
+    mut token := u8[];
+    for k in 256 {
+        token.push((k * 7 + 3).wrap_u8());
+    }
+    app.ingest(&approval_event(&sid(), &token));
+    check(st, "ApprovalRequested opens the modal", tui_widgets::top_overlay(&app.state).0 == 1);
+    check(st, "the exact 256-byte token is bound", match &app.model.approval { Some(a) => a.token == token, None => false });
+    frame(&mut app, 1000);
+    t := find_row(&app, "Approval required") ?? 0;
+    check(st, "modal title Yellow bold", (t != 0) && (cell_at(&app, col_of(&app, t, "Approval"), t).fg == tui_term::YELLOW));
+    check(st, "modal shows tool and risk", find_row(&app, "Tool  bash  risk HIGH").is_some());
+    hr := find_row(&app, "risk HIGH") ?? 0;
+    check(st, "HIGH risk LightRed", cell_at(&app, col_of(&app, hr, "HIGH"), hr).fg == tui_term::LIGHT_RED);
+    check(st, "modal shows the summary", find_row(&app, "Run rm -rf build/").is_some());
+    check(st, "composer prompt marker turns to !", row(&app, 22).starts_with(" ! Allow · Y   Deny · N"));
+    check(st, "keys go to the modal", { type_str(&mut app, "q"); app.state.composer.is_empty() });
+    type_str(&mut app, "y");
+    check(st, "y approves", (app.outbox.len() == 1) && (last_cmd(&app) == borg_proto::Kind::ApproveAction.u8().u32()) && app.model.approval.is_none());
+    a := borg_proto::ApproveAction::decode(lane_of(app.outbox[0].kind), &app.outbox[0].capnp) ?? panic("decode");
+    check(st, "ApproveAction echoes the token verbatim", (a.confirmation_token().len() == 256) && (a.confirmation_token() == token));
+    check(st, "ApproveAction ids and decision", (a.approval_id() == u8[7; 16]) && (a.session_id() == sid()) && (a.decision().u16() == borg_proto::APPROVAL_DECISION_APPROVE_ONCE));
+    check(st, "modal closed after deciding", tui_widgets::top_overlay(&app.state).0 == 0);
+    app.ingest(&approval_event(&sid(), &token[0..16]));
+    type_str(&mut app, "\x1b[27u");
+    d := borg_proto::ApproveAction::decode(lane_of(app.outbox[1].kind), &app.outbox[1].capnp) ?? panic("decode");
+    check(st, "Esc denies with the 16-byte token", (d.decision().u16() == borg_proto::APPROVAL_DECISION_DENY) && (d.confirmation_token() == token[0..16]));
+
+    id := tui_app::new_cmd_id(1700000000000);
+    check(st, "command ids are UUIDv7", (id.len() == 16) && ((id[6] >> 4) == 7));
+    cs := tui_app::encode_create_session(&id, "/tmp", "t", "opus") ?? panic("create");
+    c := borg_proto::CreateSession::decode(lane_of(borg_proto::Kind::CreateSession.u8().u32()), &cs) ?? panic("decode");
+    check(st, "CreateSession round-trips", (c.cwd_bytes() == "/tmp") && (c.client_cmd_id() == id));
+    ps := tui_app::encode_provide_secret(&id, &sid(), &u8[5; 16], "s3cret", true) ?? panic("secret");
+    p := borg_proto::ProvideSecret::decode(lane_of(borg_proto::Kind::ProvideSecret.u8().u32()), &ps) ?? panic("decode");
+    check(st, "ProvideSecret round-trips", (p.secret() == "s3cret") && p.remember());
+    sw := tui_app::encode_switch_model(&id, &sid(), "opus", "high") ?? panic("model");
+    cfg := borg_proto::ConfigureSession::decode(lane_of(borg_proto::Kind::ConfigureSession.u8().u32()), &sw) ?? panic("decode");
+    check(st, "SwitchModel (ConfigureSession) round-trips", (cfg.model_bytes() == "opus") && (cfg.effort_bytes() == "high"));
+    mut rejected := false;
+    tui_app::encode_approve_action(&id, &sid(), &u8[7; 16], 1, "short") ?? {
+        rejected = true;
+        u8[]
+    };
+    check(st, "short token rejected by the schema", rejected);
+
+    // Committed blocks land in the transcript (by block id; re-commit replaces).
+    app.ingest(&commit_event(&sid(), 9, "first"));
+    app.ingest(&commit_event(&sid(), 9, "second"));
+    app.ingest(&commit_event(&u8[4; 16], 10, "other session"));
+    check(st, "commit upserts by block id", (app.model.items.len() == 1) && (app.model.items[0].text == "second"));
+}
+
+// ---- a real borg_client cache ----
+
+fn identity_bytes(id: u64, private: bool) -> u8[] {
+    mut out := u8[0; 2648];
+    mut n := ffi_crypto::SizeOut { val: 0 };
+    unsafe {
+        if private {
+            ffi_crypto::borg_identity_serialize_private(id, &mut out, &mut n);
+        } else {
+            ffi_crypto::borg_identity_serialize_public(id, &mut out, &mut n);
+        }
+    }
+    return out[0..n.val].copy();
+}
+
+fn open(db: &[u8], private: &[u8], host: &[u8], psk: &[u8]) -> u64 {
+    mut cfg := ffi_client::config();
+    cfg.identity_private_len = private.len();
+    cfg.server_identity_public_len = host.len();
+    cfg.platform = 5;
+    mut c := ffi_client::PtrOut { val: 0 };
+    unsafe {
+        cfg.db_path = db.cptr();
+        cfg.identity_private = private.cptr();
+        cfg.server_identity_public = host.cptr();
+        cfg.psk = psk.cptr();
+        ffi_client::borg_client_new(cfg, &mut c);
+    }
+    return c.val;
+}
+
+fn client_smoke(st: &mut Stats) {
+    mut me := ffi_sys::BorgProcId { pid: 0, start_ticks: 0, boot_hash: 0 };
+    unsafe {
+        ffi_sys::borg_proc_self_id(&mut me);
+    }
+    dir := f"/tmp/borg2-tui-app-{me.pid}";
+    fs::create_dir_all(dir.bytes()) ?? ();
+    db := tui_app::cstring(f"{dir}/client.db".bytes());
+    mut a := ffi_crypto::PtrOut { val: 0 };
+    mut b := ffi_crypto::PtrOut { val: 0 };
+    mut psk := u8[0; 32];
+    unsafe {
+        ffi_crypto::borg_identity_generate(ffi_crypto::BORG_SUITE_STANDARD, CPtr::null(), &mut a);
+        ffi_crypto::borg_identity_generate(ffi_crypto::BORG_SUITE_STANDARD, CPtr::null(), &mut b);
+        ffi_crypto::borg_psk_generate(psk.cptr_mut());
+    }
+    private := identity_bytes(a.val, true);
+    host := identity_bytes(b.val, false);
+    c := open(&db, &private, &host, &psk);
+    check(st, "client opens a local SQLite cache", c != 0);
+    if c == 0 {
+        return;
+    }
+    mut app := tui_app::AppController::new(80, 24);
+    app.client = c;
+    app.refresh_sessions(c);
+    check(st, "cold cache: no sessions", app.model.sessions.len() == 0);
+    app.session_id = sid();
+    check(st, "cold cache: nothing to hydrate", app.hydrate(c) == 0);
+    mut ev: ffi_client::BorgClientEvent;
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_client::borg_client_poll_event(c, &mut ev);
+    }
+    check(st, "no events before start", rc == ffi_client::BORG_CLIENT_IDLE);
+    type_str(&mut app, "persist me\r");
+    accepted := tui_app::flush_outbox(&mut app, c, 1000);
+    mut count := ffi_client::U32Out { val: 0 };
+    unsafe {
+        ffi_client::borg_client_outbox_count(c, &mut count);
+    }
+    check(st, "SendPrompt accepted into the durable outbox", (accepted == 1) && (count.val == 1) && (app.outbox.len() == 0));
+    // Idempotent: the same command id again is a no-op.
+    mut stats: ffi_client::BorgClientStats;
+    unsafe {
+        rc = ffi_client::borg_client_stats(c, &mut stats);
+        ffi_client::borg_client_free(c);
+    }
+    check(st, "client stats", (rc == ffi_client::BORG_CLIENT_OK) && (stats.events_dropped == 0));
+    c2 := open(&db, &private, &host, &psk);
+    unsafe {
+        ffi_client::borg_client_outbox_count(c2, &mut count);
+    }
+    check(st, "outbox survives reopen", (c2 != 0) && (count.val == 1));
+    unsafe {
+        ffi_client::borg_client_set_route(c2, ffi_client::BorgRoute::LocalIpc.u32(), 1);
+        ffi_client::borg_client_start(c2, 2000);
+        mut dialed := false;
+        while ffi_client::borg_client_poll_event(c2, &mut ev) == ffi_client::BORG_CLIENT_OK {
+            e := tui_app::event_from_ffi(&ev);
+            if e.type == ffi_client::BorgEventType::Dial.u32() {
+                dialed = e.route == ffi_client::BorgRoute::LocalIpc.u32();
+            } else {
+                app.ingest(&e);
+            }
+        }
+        check(st, "start dials the local IPC route", dialed);
+        ffi_client::borg_client_stop(c2, 2001);
+        ffi_client::borg_client_free(c2);
+        ffi_crypto::borg_identity_free(a.val);
+        ffi_crypto::borg_identity_free(b.val);
+    }
+    fs::remove_dir_all(dir.bytes()) ?? ();
+}
+
+fn dictation(st: &mut Stats) {
+    mut app := tui_app::AppController::new(80, 24);
+    app.dictation = tui_app::Dictation::unavailable("dictation unavailable: model not installed");
+    type_str(&mut app, "\x1bv");
+    check(st, "Alt+V without a model degrades to a notice", !app.dictation.recording && (app.model.notice == "dictation unavailable: model not installed") && (app.model.dictation == .Off));
+    check(st, "no capture fd while idle", app.dictation.capture_fd() == -1);
+    app.model.dictation = .Recording;
+    app.state.dirty.mark(tui_state::DIRTY_COMPOSER);
+    frame(&mut app, 1000);
+    check(st, "recording indicator LightRed ■", (row(&app, 21).ends_with("■")) && (cell_at(&app, 76, 21).fg == tui_term::LIGHT_RED));
+}
+
+fn images(st: &mut Stats) {
+    fit := tui_widgets::image_cells(1920, 1080, 78, 24);
+    check(st, "image fit keeps the aspect inside the box", (fit.cols == 75) && (fit.rows == 21));
+    check(st, "explicit kitty protocol", tui_widgets::protocol_name(tui_widgets::detect_image_protocol("kitty", "", "")) == "kitty");
+    check(st, "dumb terminal falls back to half-block", tui_widgets::detect_image_protocol("", "dumb", "").i32() == 0);
+    mut app := tui_app::AppController::new(80, 24);
+    mut im := tui_widgets::Item::new(.Image, 1);
+    im.img_w = 320;
+    im.img_h = 160;
+    im.text = "screenshot.png".bytes().copy();
+    app.model.items.push(im);
+    frame(&mut app, 1000);
+    check(st, "image placeholder tile with LightCyan gutter", (row(&app, 1) == "▌ [image 320×160]") && (row(&app, 9) == "  screenshot.png") && (cell_at(&app, 0, 1).fg == tui_term::LIGHT_CYAN));
+    check(st, "image slot recorded for protocol emission", (app.model.image_slots.len() == 1) && (app.model.image_slots[0].x == 2) && (app.model.image_slots[0].y == 1) && (app.model.image_slots[0].cols == 32) && (app.model.image_slots[0].rows == 8));
+    check(st, "undecodable bytes emit nothing", tui_widgets::image_escape("not an image", .Kitty, 10, 5).len() == 0);
+}
+
+fn args(list: &[&str]) -> u8[][] {
+    mut out := u8[][];
+    for a in list {
+        out.push(a.bytes().copy());
+    }
+    return out;
+}
+
+fn cli(st: &mut Stats) {
+    c0 := tui_app::parse_cli(&args(&[]));
+    check(st, "bare borg opens the TUI", (c0.command == .Tui) && (c0.prompt.len() == 0));
+    c1 := tui_app::parse_cli(&args(&["fix", "the", "build"]));
+    check(st, "positional words are the prompt", (c1.command == .Tui) && (c1.prompt == "fix the build"));
+    c2 := tui_app::parse_cli(&args(&["--session", "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b", "--db=/tmp/x.db", "hi"]));
+    check(st, "--session, --db=, prompt", (c2.session == "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b") && (c2.db == "/tmp/x.db") && (c2.prompt == "hi"));
+    check(st, "bad --session rejected", tui_app::parse_cli(&args(&["--session", "nope"])).command == .Error);
+    c3 := tui_app::parse_cli(&args(&["--connect", "unix:/run/borgd.sock"]));
+    check(st, "--connect", c3.connect == "unix:/run/borgd.sock");
+    check(st, "--pair needs a v2 URI", tui_app::parse_cli(&args(&["--pair", "http://x"])).command == .Error);
+    check(st, "--pair accepts borg-pair://v2/", tui_app::parse_cli(&args(&["--pair", "borg-pair://v2/abc"])).pair_uri == "borg-pair://v2/abc");
+    c4 := tui_app::parse_cli(&args(&["pair", "--decode", "borg-pair://v2/abc", "--json"]));
+    check(st, "pair --decode --json", (c4.command == .Pair) && (c4.decode == "borg-pair://v2/abc") && c4.json);
+    check(st, "pair URI positional", tui_app::parse_cli(&args(&["pair", "borg-pair://v2/q"])).decode == "borg-pair://v2/q");
+    c5 := tui_app::parse_cli(&args(&["doctor", "--json"]));
+    check(st, "doctor --json", (c5.command == .Doctor) && c5.json);
+    check(st, "status", tui_app::parse_cli(&args(&["status"])).command == .Status);
+    c6 := tui_app::parse_cli(&args(&["capture", "--mode", "still", "--json"]));
+    check(st, "capture passes its args through", (c6.command == .Capture) && (c6.rest.len() == 3) && (c6.rest[0] == "--mode") && !c6.json);
+    c7 := tui_app::parse_cli(&args(&["migrate", "--v2-dir", "/tmp/v2"]));
+    check(st, "migrate passes its args through", (c7.command == .Migrate) && (c7.rest.len() == 2));
+    check(st, "--version", tui_app::parse_cli(&args(&["--version"])).command == .Version);
+    check(st, "-h", tui_app::parse_cli(&args(&["-h"])).command == .Help);
+    check(st, "unknown flag", tui_app::parse_cli(&args(&["--frobnicate"])).command == .Error);
+    check(st, "missing value", tui_app::parse_cli(&args(&["--db"])).command == .Error);
+    check(st, "doctor takes no prompt", tui_app::parse_cli(&args(&["doctor", "extra"])).command == .Error);
+    check(st, "prompt that looks like a subcommand after --", tui_app::parse_cli(&args(&["--", "status", "report"])).prompt == "status report");
+    check(st, "uuid round trip", tui_app::format_uuid(&sid()) == "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b");
+}
+
+fn main() -> u64 {
+    mut st := Stats { passed: 0, failed: 0 };
+    golden_80x24(&mut st);
+    golden_160x48(&mut st);
+    golden_cards(&mut st);
+    idle_and_redraw(&mut st);
+    mouse_tests(&mut st);
+    keys_and_slash(&mut st);
+    proto_round_trip(&mut st);
+    client_smoke(&mut st);
+    dictation(&mut st);
+    images(&mut st);
+    cli(&mut st);
+    println(f"tui_app_test: {st.passed} passed, {st.failed} failed");
+    if st.failed != 0 {
+        return 1;
+    }
+    return 0;
+}

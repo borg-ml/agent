@@ -1,0 +1,2193 @@
+module tui_widgets;
+use strings;
+use tui_term;
+use tui_state;
+use tui_markdown;
+use ffi_media;
+
+// Widgets of the Borg TUI (tui_capture_contract.md §1–§5): the header, the virtualized transcript
+// of render blocks, the team drawer, the modal overlays, the composer and the footer, drawn into a
+// `tui_term::CellGrid` region by region from `TuiState.dirty`. A region that is not dirty is not
+// touched, so an idle frame diffs to zero bytes. Also the pure mouse helpers (wheel easing,
+// scrollbar geometry, selection text, OSC 52) and terminal image placement.
+
+// ---- small text helpers ----
+
+pub fn sp(text: &[u8], style: tui_term::Style) -> tui_markdown::StyledSpan {
+    return tui_markdown::StyledSpan { text: text.copy(), style: style, link: 0 };
+}
+
+fn line_of(spans: tui_markdown::StyledSpan[], fill: tui_term::Color) -> tui_markdown::StyledLine {
+    return tui_markdown::StyledLine { spans: spans, fill: fill };
+}
+
+fn st(fg: tui_term::Color, bg: tui_term::Color, attrs: u16) -> tui_term::Style {
+    return tui_term::Style { fg: fg, bg: bg, attrs: attrs };
+}
+
+fn dec(n: u64) -> u8[] {
+    mut out := u8[];
+    tui_term::push_dec(&mut out, n);
+    return out;
+}
+
+fn dec2(n: u64) -> u8[] {
+    mut out := u8[];
+    if n < 10 {
+        out.push(48);
+    }
+    tui_term::push_dec(&mut out, n);
+    return out;
+}
+
+fn spaces(n: u64) -> u8[] {
+    return u8[32; n];
+}
+
+// `s` cut to at most `w` cells, ending in `…` when it was cut.
+pub fn fit_width(s: &[u8], w: u64) -> u8[] {
+    if tui_term::text_width(s) <= w {
+        return s.copy();
+    }
+    if w == 0 {
+        return u8[];
+    }
+    mut out := u8[];
+    mut used: u64 = 0;
+    mut i: u64 = 0;
+    while i < s.len() {
+        d := tui_term::decode_utf8(s, i);
+        if d.len == 0 {
+            break;
+        }
+        cw := tui_term::char_width(d.cp);
+        if used + cw + 1 > w {
+            break;
+        }
+        out.append(s[i..i + d.len]);
+        used += cw;
+        i += d.len;
+    }
+    out.append("…");
+    return out;
+}
+
+// `s` padded with spaces (or cut) to exactly `w` cells.
+pub fn pad_to(s: &[u8], w: u64) -> u8[] {
+    mut out := fit_width(s, w);
+    tw := tui_term::text_width(&out);
+    if tw < w {
+        out.append(&spaces(w - tw));
+    }
+    return out;
+}
+
+fn first_line(s: &[u8]) -> u8[] {
+    match s.find("\n") {
+        Some(i) => { return s[0..i].copy(); },
+        None => { return s.copy(); }
+    }
+}
+
+pub fn hex(bytes: &[u8]) -> u8[] {
+    digits := "0123456789abcdef".bytes();
+    mut out := u8[];
+    for b in bytes {
+        out.push(digits[(b >> 4).u64()]);
+        out.push(digits[(b & 15).u64()]);
+    }
+    return out;
+}
+
+// `HH:MM` (UTC) of a unix-ms timestamp.
+pub fn fmt_hhmm(unix_ms: u64) -> u8[] {
+    secs := unix_ms / 1000;
+    mut out := dec2((secs / 3600) % 24);
+    out.push(58);
+    out.append(&dec2((secs / 60) % 60));
+    return out;
+}
+
+// Whole-second elapsed label (§3.2): hidden under 1 s, `3s`, `1m 05s`, `2h 07m`, `1d 03h`.
+pub fn fmt_elapsed(ms: u64) -> u8[] {
+    s := ms / 1000;
+    mut out := u8[];
+    if s == 0 {
+        return out;
+    }
+    if s < 60 {
+        out.append(&dec(s));
+        out.push(115);
+    } else if s < 3600 {
+        out.append(&dec(s / 60));
+        out.append("m ");
+        out.append(&dec2(s % 60));
+        out.push(115);
+    } else if s < 86400 {
+        out.append(&dec(s / 3600));
+        out.append("h ");
+        out.append(&dec2((s / 60) % 60));
+        out.push(109);
+    } else {
+        out.append(&dec(s / 86400));
+        out.append("d ");
+        out.append(&dec2((s / 3600) % 24));
+        out.push(104);
+    }
+    return out;
+}
+
+// ---- view model ----
+
+pub enum SyncBadge: u8 {
+    Live = 0,
+    Sync = 1,
+    Offline = 2,
+    Pair = 3
+}
+
+pub struct Header {
+    pub workspace: u8[],
+    pub title: u8[],
+    pub provider: u8[],
+    pub model: u8[],
+    pub context_used: u64,
+    pub context_max: u64,
+    pub sync: SyncBadge,
+    pub rtt_ms: u64,
+    pub outbox: u64
+}
+
+pub enum ItemKind: u8 {
+    User = 0,
+    Assistant = 1,
+    Thinking = 2,
+    Tool = 3,
+    Diff = 4,
+    Plan = 5,
+    Error = 6,
+    Image = 7,
+    Notice = 8,
+    Checkpoint = 9
+}
+
+// Plan item status, the `PlanItemStatus` values of borg_proto.
+pub const PLAN_PENDING: u8 = 0;
+pub const PLAN_IN_PROGRESS: u8 = 1;
+pub const PLAN_BLOCKED: u8 = 2;
+pub const PLAN_AWAITING_REVIEW: u8 = 3;
+pub const PLAN_COMPLETED: u8 = 4;
+
+// Tool status, the `ToolStatus` values of borg_proto.
+pub const TOOL_PENDING: u16 = 0;
+pub const TOOL_RUNNING: u16 = 1;
+pub const TOOL_SUCCEEDED: u16 = 2;
+pub const TOOL_FAILED: u16 = 3;
+pub const TOOL_CANCELLED: u16 = 4;
+
+pub struct PlanEntry {
+    pub text: u8[],
+    pub status: u8
+}
+
+// One transcript entry, projected from a `RenderBlock`. Lines are cached per (width, revision,
+// run role) and re-rendered only when one of them changes; an assistant body streams through
+// `tui_markdown::MarkdownStream`, which re-renders only its unfinished last block.
+pub struct Item {
+    pub kind: ItemKind,
+    pub block_id: u64,
+    pub at_ms: u64,
+    // Tool name, diff path, image mime, notice code or the badge meta (model).
+    pub label: u8[],
+    // Markdown body, summary, thinking text, unified diff, notice text.
+    pub text: u8[],
+    pub input: u8[],
+    pub output: u8[],
+    pub status: u16,
+    pub elapsed_ms: u64,
+    pub exit_code: i32,
+    pub has_exit: bool,
+    pub expanded: bool,
+    pub streaming: bool,
+    pub img_w: u32,
+    pub img_h: u32,
+    pub plan: PlanEntry[],
+    // Checkpoint id (16 bytes) for undo/redo.
+    pub ref_id: u8[],
+    pub level: u16,
+    pub rev: u64,
+    // An accordion opened at this item (first of a run of tool rows).
+    pub run_expanded: bool,
+    stream: tui_markdown::MarkdownStream,
+    cache_key: u64,
+    cache: tui_markdown::StyledLine[]
+}
+
+impl Item {
+    pub fn new(kind: ItemKind, block_id: u64) -> Item {
+        return Item {
+            kind: kind,
+            block_id: block_id,
+            at_ms: 0,
+            label: u8[],
+            text: u8[],
+            input: u8[],
+            output: u8[],
+            status: 0,
+            elapsed_ms: 0,
+            exit_code: 0,
+            has_exit: false,
+            expanded: false,
+            streaming: false,
+            img_w: 0,
+            img_h: 0,
+            plan: PlanEntry[],
+            ref_id: u8[],
+            level: 0,
+            rev: 1,
+            run_expanded: false,
+            stream: tui_markdown::MarkdownStream::new(1, tui_term::PLAIN, false),
+            cache_key: 0,
+            cache: tui_markdown::StyledLine[]
+        };
+    }
+
+    pub fn message(kind: ItemKind, block_id: u64, text: &[u8]) -> Item {
+        mut it := Item::new(kind, block_id);
+        it.set_text(text);
+        return it;
+    }
+
+    pub fn tool(block_id: u64, name: &[u8], summary: &[u8], status: u16) -> Item {
+        mut it := Item::new(.Tool, block_id);
+        it.label = name.copy();
+        it.text = summary.copy();
+        it.status = status;
+        return it;
+    }
+
+    pub fn touch(&mut self) {
+        self.rev += 1;
+    }
+
+    pub fn set_text(&mut self, text: &[u8]) {
+        self.text = text.copy();
+        self.stream = tui_markdown::MarkdownStream::new(1, tui_term::PLAIN, false);
+        self.stream.push(text);
+        self.touch();
+    }
+
+    // A streamed delta: only the stream's unfinished tail re-renders.
+    pub fn append_text(&mut self, delta: &[u8]) {
+        self.text.append(delta);
+        self.stream.push(delta);
+        self.touch();
+    }
+}
+
+pub struct ApprovalPrompt {
+    pub session_id: u8[],
+    pub approval_id: u8[],
+    pub turn_id: u64,
+    pub title: u8[],
+    pub detail: u8[],
+    pub tool_name: u8[],
+    pub risk: u16,
+    // The exact `ApprovalRequested.confirmationToken` (16..256 bytes), echoed verbatim.
+    pub token: u8[],
+    pub expires_at_ms: u64
+}
+
+pub struct TeamRow {
+    pub id: u8[],
+    pub name: u8[],
+    pub model: u8[],
+    pub state: u16,
+    pub summary: u8[]
+}
+
+pub struct SessionRow {
+    pub session_id: u8[],
+    pub title: u8[],
+    pub state: u16,
+    pub unread: u32,
+    pub pending: u32
+}
+
+pub struct PairingView {
+    pub ok: bool,
+    pub host_label: u8[],
+    pub host_id: u8[],
+    pub relay_url: u8[],
+    pub lan_hint: u8[],
+    pub tailscale_hint: u8[],
+    pub expires_ms: u64,
+    pub status: u8[]
+}
+
+impl PairingView {
+    pub fn empty() -> PairingView {
+        return PairingView { ok: false, host_label: u8[], host_id: u8[], relay_url: u8[], lan_hint: u8[], tailscale_hint: u8[], expires_ms: 0, status: u8[] };
+    }
+}
+
+pub enum DictState: u8 {
+    Off = 0,
+    Idle = 1,
+    Recording = 2,
+    Transcribing = 3
+}
+
+// Turn states, the `TurnState` values of borg_proto.
+pub const TURN_IDLE: u16 = 0;
+pub const TURN_QUEUED: u16 = 1;
+pub const TURN_RUNNING: u16 = 2;
+pub const TURN_AWAITING_APPROVAL: u16 = 3;
+pub const TURN_AWAITING_INPUT: u16 = 4;
+pub const TURN_CANCELLING: u16 = 5;
+pub const TURN_COMPLETED: u16 = 6;
+pub const TURN_FAILED: u16 = 7;
+pub const TURN_CANCELLED: u16 = 8;
+
+pub fn turn_state_name(s: u16) -> &'static str {
+    if s == TURN_QUEUED {
+        return "queued";
+    } else if s == TURN_RUNNING {
+        return "running";
+    } else if s == TURN_AWAITING_APPROVAL {
+        return "approval";
+    } else if s == TURN_AWAITING_INPUT {
+        return "waiting";
+    } else if s == TURN_CANCELLING {
+        return "cancelling";
+    } else if s == TURN_COMPLETED {
+        return "done";
+    } else if s == TURN_FAILED {
+        return "failed";
+    } else if s == TURN_CANCELLED {
+        return "cancelled";
+    }
+    return "idle";
+}
+
+// Where an image tile was laid out this frame, for the app to place with a graphics protocol.
+pub struct ImageSlot {
+    pub item: u64,
+    pub x: u16,
+    pub y: u16,
+    pub cols: u16,
+    pub rows: u16
+}
+
+pub struct Layout {
+    pub cols: u16,
+    pub rows: u16,
+    pub transcript_y: u16,
+    pub transcript_h: u16,
+    // Transcript text columns (the 2-col scrollbar gutter is to their right).
+    pub text_w: u16,
+    pub status_y: u16,
+    pub composer_y: u16,
+    pub composer_h: u16,
+    pub footer_y: u16
+}
+
+pub const COMPOSER_MAX_LINES: u64 = 8;
+pub const DICTATION_COLS: u16 = 6;
+pub const PROMPT_COLS: u16 = 3;
+
+// Everything the widgets draw besides `TuiState`.
+pub struct Model {
+    pub header: Header,
+    pub items: Item[],
+    pub team: TeamRow[],
+    pub team_side: bool,
+    pub approval: ApprovalPrompt?,
+    pub pairing: PairingView,
+    pub sessions: SessionRow[],
+    pub models: u8[][],
+    pub checkpoints: u64[],
+    pub notice: u8[],
+    pub notice_warn: bool,
+    pub turn_active: bool,
+    pub turn_started_ms: u64,
+    pub status_label: u8[],
+    pub dictation: DictState,
+    pub cwd: u8[],
+    pub now_ms: u64,
+    pub layout: Layout,
+    // Transcript row -> item index + 1 (0: blank), rebuilt with the transcript.
+    pub row_items: u64[],
+    // Transcript row -> line index inside its item.
+    pub row_lines: u64[],
+    // Transcript row -> absolute content line.
+    pub first_line: u64,
+    pub image_slots: ImageSlot[],
+    pub scrollbar: Scrollbar,
+    pub scrollbar_hover: bool,
+    // `follow_tail` as last drawn: the status row's jump button depends on it.
+    pub drawn_follow: bool
+}
+
+impl Model {
+    pub fn new() -> Model {
+        return Model {
+            header: Header { workspace: u8[], title: u8[], provider: u8[], model: u8[], context_used: 0, context_max: 0, sync: .Offline, rtt_ms: 0, outbox: 0 },
+            items: Item[],
+            team: TeamRow[],
+            team_side: true,
+            approval: None,
+            pairing: PairingView::empty(),
+            sessions: SessionRow[],
+            models: u8[][],
+            checkpoints: u64[],
+            notice: u8[],
+            notice_warn: false,
+            turn_active: false,
+            turn_started_ms: 0,
+            status_label: u8[],
+            dictation: .Off,
+            cwd: u8[],
+            now_ms: 0,
+            layout: Layout { cols: 0, rows: 0, transcript_y: 0, transcript_h: 0, text_w: 0, status_y: 0, composer_y: 0, composer_h: 0, footer_y: 0 },
+            row_items: u64[],
+            row_lines: u64[],
+            first_line: 0,
+            image_slots: ImageSlot[],
+            scrollbar: Scrollbar { x: 0, track_y: 0, track_h: 0, thumb_y: 0, thumb_h: 0, visible: false },
+            scrollbar_hover: false,
+            drawn_follow: true
+        };
+    }
+
+    pub fn find_block(&self, block_id: u64) -> u64? {
+        mut i := self.items.len();
+        while i > 0 {
+            i -= 1;
+            if self.items[i].block_id == block_id {
+                return Some(i);
+            }
+        }
+        return None;
+    }
+}
+
+// ---- transcript item rendering ----
+
+const RUN_NONE: u64 = 0;
+const RUN_HEAD: u64 = 1;
+const RUN_MEMBER: u64 = 2;
+
+fn tool_glyph(name: &[u8], status: u16) -> u8[] {
+    if status == TOOL_RUNNING {
+        return "◇".bytes().copy();
+    }
+    if status == TOOL_PENDING {
+        return "?".bytes().copy();
+    }
+    if status == TOOL_FAILED {
+        return "!".bytes().copy();
+    }
+    if status == TOOL_CANCELLED {
+        return "■".bytes().copy();
+    }
+    lower := name.to_lower();
+    for v in ["read", "list", "view", "open", "inspect", "ls", "cat"] {
+        if lower.starts_with(v) {
+            return "≡".bytes().copy();
+        }
+    }
+    for v in ["search", "find", "grep", "rg", "glob"] {
+        if lower.starts_with(v) {
+            return "⌕".bytes().copy();
+        }
+    }
+    for v in ["write", "edit", "update", "create", "delete", "apply", "rename", "move", "patch"] {
+        if lower.starts_with(v) {
+            return "◈".bytes().copy();
+        }
+    }
+    for v in ["run", "wait", "send", "stop", "build", "test", "exec", "bash", "shell"] {
+        if lower.starts_with(v) {
+            return "›".bytes().copy();
+        }
+    }
+    return "✓".bytes().copy();
+}
+
+fn looks_like_diff(s: &[u8]) -> bool {
+    return s.starts_with("diff ") || s.starts_with("@@") || s.starts_with("--- ") || s.starts_with("*** Begin Patch");
+}
+
+// The collapsed row (§3.2): `  HH:MM  ◇ name       detail …` with the elapsed label right-aligned
+// in a fixed 8-col column plus a 2-col gap. Nested rows (inside a run) omit the time.
+fn tool_row(it: &Item, width: u64, nested: bool) -> tui_markdown::StyledLine {
+    muted := tui_term::fg(tui_term::DARK_GRAY);
+    mut spans := tui_markdown::StyledSpan[];
+    mut used: u64 = 0;
+    if nested {
+        spans.push(sp("    ", muted));
+        used += 4;
+    } else {
+        mut t := "  ".bytes().copy();
+        t.append(&fmt_hhmm(it.at_ms));
+        t.append("  ");
+        used += tui_term::text_width(&t);
+        spans.push(sp(&t, muted));
+    }
+    glyph := if it.kind == .Thinking { "◦".bytes().copy() } else { tool_glyph(&it.label, it.status) };
+    failed := (it.status == TOOL_FAILED) || (it.status == TOOL_CANCELLED);
+    glyph_style := if failed { tui_term::fg(tui_term::RED) } else { muted };
+    spans.push(sp(&glyph, glyph_style));
+    spans.push(sp(" ", tui_term::PLAIN));
+    used += tui_term::text_width(&glyph) + 1;
+    mut name_style := tui_term::fg_attrs(tui_term::WHITE, tui_term::ATTR_BOLD);
+    if failed {
+        name_style = tui_term::fg_attrs(tui_term::LIGHT_RED, tui_term::ATTR_BOLD);
+    } else if it.kind == .Thinking {
+        name_style = tui_term::fg_attrs(tui_term::GRAY, tui_term::ATTR_BOLD | tui_term::ATTR_ITALIC);
+    } else if it.label.to_lower().starts_with("spawn") || it.label.to_lower().starts_with("delegat") {
+        name_style = tui_term::fg_attrs(tui_term::SUBAGENT_PURPLE, tui_term::ATTR_BOLD);
+    }
+    name := if it.kind == .Thinking { "Thinking".bytes().copy() } else { it.label.copy() };
+    padded := pad_to(&name, 9);
+    used += 9;
+    spans.push(sp(&padded, name_style));
+    right_w: u64 = 10;
+    if width > used + right_w + 2 {
+        avail := width - used - right_w - 2;
+        mut detail := first_line(&it.text);
+        if (it.kind == .Thinking) && it.streaming {
+            detail = "thinking…".bytes().copy();
+        }
+        spans.push(sp("  ", tui_term::PLAIN));
+        d := pad_to(&detail, avail);
+        spans.push(sp(&d, tui_term::fg(tui_term::GRAY)));
+        mut label := fmt_elapsed(it.elapsed_ms);
+        if it.has_exit && (it.exit_code != 0) {
+            label = "exit ".bytes().copy();
+            label.append(&dec(it.exit_code.wrap_u64() & 255));
+        }
+        mut right := spaces(8 - label.len().min(8));
+        right.append(&fit_width(&label, 8));
+        right.append("  ");
+        rs := if failed { tui_term::fg(tui_term::LIGHT_RED) } else { muted };
+        spans.push(sp(&right, rs));
+    }
+    return line_of(spans, tui_term::RESET);
+}
+
+// Body lines under an expanded row, behind the `  │ ` gutter (`    │ ` nested).
+fn push_body(out: &mut tui_markdown::StyledLine[], body: &[u8], width: u64, nested: bool, style: tui_term::Style) {
+    gutter := if nested { "    │ ".bytes().copy() } else { "  │ ".bytes().copy() };
+    gw := tui_term::text_width(&gutter);
+    inner := if width > gw + 1 { width - gw } else { 1 };
+    mut rows := tui_markdown::StyledLine[];
+    if looks_like_diff(body) {
+        tui_markdown::render_diff(body, inner, &mut rows);
+        if rows.len() > 18 {
+            more := rows.len() - 18;
+            rows.truncate(18);
+            mut t := "… ".bytes().copy();
+            t.append(&dec(more));
+            t.append(" more lines");
+            rows.push(line_of([sp(&t, tui_term::fg(tui_term::DARK_GRAY))], tui_term::RESET));
+        }
+    } else {
+        for l in body.lines() {
+            content := [sp(l, style)];
+            tui_markdown::wrap_spans(&content, inner, &tui_markdown::StyledSpan[], &tui_markdown::StyledSpan[], tui_term::RESET, false, &mut rows);
+        }
+    }
+    for r in rows {
+        mut spans := [sp(&gutter, tui_term::fg(tui_term::DARK_GRAY))];
+        for s in r.spans {
+            spans.push(s);
+        }
+        out.push(line_of(spans, r.fill));
+    }
+}
+
+// The split diff (§3.6): old and new panes separated by ` │ `, used at ≥ 120 columns when both
+// sides change.
+pub fn is_two_sided(src: &[u8]) -> bool {
+    mut plus := false;
+    mut minus := false;
+    for l in src.lines() {
+        if l.starts_with("+++") || l.starts_with("---") {
+            continue;
+        }
+        if l.starts_with("+") {
+            plus = true;
+        } else if l.starts_with("-") {
+            minus = true;
+        }
+    }
+    return plus && minus;
+}
+
+fn hunk_starts(l: &[u8]) -> (u64, u64) {
+    // `@@ -a[,b] +c[,d] @@`
+    mut old: u64 = 0;
+    mut new: u64 = 0;
+    for part in l.split(" ") {
+        if part.starts_with("-") && (part.len() > 1) {
+            num := match part.find(",") { Some(c) => part[1..c], None => part[1..part.len()] };
+            old = num.parse_u64() ?? 0;
+        } else if part.starts_with("+") && (part.len() > 1) {
+            num := match part.find(",") { Some(c) => part[1..c], None => part[1..part.len()] };
+            new = num.parse_u64() ?? 0;
+        }
+    }
+    return (old, new);
+}
+
+fn split_side(n: u64, has: bool, marker: &[u8], text: &[u8], w: u64, bg: tui_term::Color, marker_fg: tui_term::Color) -> tui_markdown::StyledSpan[] {
+    mut out := tui_markdown::StyledSpan[];
+    if !has {
+        out.push(sp(&spaces(w), tui_term::PLAIN));
+        return out;
+    }
+    mut num := spaces(4 - dec(n).len().min(4));
+    num.append(&dec(n));
+    num.push(32);
+    out.push(sp(&num, st(tui_term::DARK_GRAY, bg, 0)));
+    out.push(sp(marker, st(marker_fg, bg, tui_term::ATTR_BOLD)));
+    out.push(sp(" ", st(tui_term::GRAY, bg, 0)));
+    rest := if w > 7 { w - 7 } else { 0 };
+    out.push(sp(&pad_to(text, rest), st(tui_term::GRAY, bg, 0)));
+    return out;
+}
+
+pub fn render_split_diff(src: &[u8], width: u64, out: &mut tui_markdown::StyledLine[]) {
+    lw := (width - 3) / 2;
+    rw := width - 3 - lw;
+    mut old_n: u64 = 1;
+    mut new_n: u64 = 1;
+    mut removed := u8[][];
+    mut added := u8[][];
+    none := u8[];
+    all := src.lines();
+    mut i: u64 = 0;
+    while i <= all.len() {
+        mut flush := i == all.len();
+        mut l := u8[];
+        if !flush {
+            l = all[i].copy();
+            if (l.starts_with("-") && !l.starts_with("---")) {
+                removed.push(l[1..l.len()].copy());
+            } else if (l.starts_with("+") && !l.starts_with("+++")) {
+                added.push(l[1..l.len()].copy());
+            } else {
+                flush = true;
+            }
+        }
+        if flush {
+            n := removed.len().max(added.len());
+            for k in n {
+                left := split_side(old_n, k < removed.len(), "−", if k < removed.len() { &removed[k] } else { &none }, lw, tui_term::DIFF_REMOVED_BG, tui_term::LIGHT_RED);
+                right := split_side(new_n, k < added.len(), "+", if k < added.len() { &added[k] } else { &none }, rw, tui_term::DIFF_ADDED_BG, tui_term::LIGHT_GREEN);
+                if k < removed.len() {
+                    old_n += 1;
+                }
+                if k < added.len() {
+                    new_n += 1;
+                }
+                mut spans := left;
+                spans.push(sp(" │ ", tui_term::fg(tui_term::DARK_GRAY)));
+                for s in right {
+                    spans.push(s);
+                }
+                out.push(line_of(spans, tui_term::RESET));
+            }
+            removed.clear();
+            added.clear();
+            if i < all.len() {
+                if l.starts_with("@@") {
+                    (o, nn) := hunk_starts(&l);
+                    old_n = o;
+                    new_n = nn;
+                    out.push(line_of([sp(&fit_width(&l, width), tui_term::fg(tui_term::DARK_GRAY))], tui_term::RESET));
+                } else if l.starts_with("+++ ") {
+                    path := if l.starts_with("+++ b/") { l[6..l.len()].copy() } else { l[4..l.len()].copy() };
+                    out.push(line_of([sp(&fit_width(&path, width), tui_term::fg(tui_term::DARK_GRAY))], tui_term::RESET));
+                } else if l.starts_with("diff ") || l.starts_with("index ") || l.starts_with("--- ") || l.starts_with("***") {
+                    // hidden headers
+                } else {
+                    text := if l.starts_with(" ") { l[1..l.len()].copy() } else { l.copy() };
+                    mut spans := split_side(old_n, true, " ", &text, lw, tui_term::RESET, tui_term::DARK_GRAY);
+                    spans.push(sp(" │ ", tui_term::fg(tui_term::DARK_GRAY)));
+                    for s in split_side(new_n, true, " ", &text, rw, tui_term::RESET, tui_term::DARK_GRAY) {
+                        spans.push(s);
+                    }
+                    old_n += 1;
+                    new_n += 1;
+                    out.push(line_of(spans, tui_term::RESET));
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn badge_line(label: &[u8], accent: tui_term::Color, meta: &[u8]) -> tui_markdown::StyledLine {
+    b := tui_term::message_badge_colors(accent);
+    mut text := " ".bytes().copy();
+    text.append(label);
+    text.push(32);
+    mut spans := [
+        sp("  ", tui_term::PLAIN),
+        sp("▌", st(accent, b.bg, 0)),
+        sp(&text, st(b.text, b.bg, tui_term::ATTR_BOLD)),
+        sp("▐", st(accent, b.bg, 0))
+    ];
+    if meta.len() != 0 {
+        spans.push(sp("  ", tui_term::PLAIN));
+        spans.push(sp(meta, tui_term::fg(tui_term::DARK_GRAY)));
+    }
+    return line_of(spans, tui_term::MESSAGE_BG);
+}
+
+fn padded(lines: &tui_markdown::StyledLine[], pad: &[u8], fill: tui_term::Color, out: &mut tui_markdown::StyledLine[]) {
+    for l in lines {
+        mut spans := [sp(pad, tui_term::PLAIN)];
+        for s in &l.spans {
+            spans.push(tui_markdown::StyledSpan { text: s.text.copy(), style: s.style, link: s.link });
+        }
+        f := if l.fill == tui_term::RESET { fill } else { l.fill };
+        out.push(line_of(spans, f));
+    }
+}
+
+fn message_lines(it: &mut Item, width: u64, out: &mut tui_markdown::StyledLine[]) {
+    theme := tui_term::Theme::builtin();
+    user := it.kind == .User;
+    accent := if user { theme.user_label_color } else { theme.assistant_label_color };
+    body_color := if user { theme.user_message_color } else { theme.assistant_message_color };
+    label := if user { "user" } else { "borg" };
+    out.push(line_of(tui_markdown::StyledSpan[], tui_term::MESSAGE_BG));
+    mut meta := it.label.copy();
+    if it.at_ms != 0 {
+        if meta.len() != 0 {
+            meta.append("  ");
+        }
+        meta.append(&fmt_hhmm(it.at_ms));
+    }
+    out.push(badge_line(label.bytes(), accent, &meta));
+    inner := if width > 4 { width - 4 } else { 1 };
+    if user {
+        r := tui_markdown::render_markdown(&it.text, inner, tui_term::fg(body_color), true);
+        padded(&r.lines, "  ", tui_term::MESSAGE_BG, out);
+    } else {
+        it.stream.set_width(inner);
+        it.stream.update();
+        padded(&it.stream.stable.lines, "  ", tui_term::MESSAGE_BG, out);
+        padded(&it.stream.tail.lines, "  ", tui_term::MESSAGE_BG, out);
+        if it.streaming {
+            out.push(line_of([sp("    ◌ responding", tui_term::fg(tui_term::CYAN))], tui_term::MESSAGE_BG));
+        }
+    }
+    out.push(line_of(tui_markdown::StyledSpan[], tui_term::MESSAGE_BG));
+}
+
+fn plan_lines(it: &Item, width: u64, out: &mut tui_markdown::StyledLine[]) {
+    out.push(line_of([sp("  ", tui_term::PLAIN), sp("Plan", tui_term::fg_attrs(tui_term::TODO_ORANGE, tui_term::ATTR_BOLD))], tui_term::RESET));
+    limit := if it.expanded { it.plan.len() } else { it.plan.len().min(5) };
+    inner := if width > 6 { width - 6 } else { 1 };
+    for k in limit {
+        e := &it.plan[k];
+        mut spans := [sp("  ", tui_term::PLAIN)];
+        if e.status == PLAN_COMPLETED {
+            spans.push(sp("✓ ", tui_term::fg(tui_term::DARK_GRAY)));
+            spans.push(sp(&fit_width(&e.text, inner), tui_term::fg_attrs(tui_term::DARK_GRAY, tui_term::ATTR_STRIKE)));
+        } else if e.status == PLAN_IN_PROGRESS {
+            spans.push(sp("● ", tui_term::fg_attrs(tui_term::TODO_ORANGE, tui_term::ATTR_BOLD)));
+            spans.push(sp(&fit_width(&e.text, inner), tui_term::fg_attrs(tui_term::TODO_ORANGE, tui_term::ATTR_BOLD)));
+        } else if e.status == PLAN_BLOCKED {
+            spans.push(sp("⊘ blocked · ", tui_term::fg(tui_term::YELLOW)));
+            spans.push(sp(&fit_width(&e.text, inner), tui_term::fg(tui_term::GRAY)));
+        } else if e.status == PLAN_AWAITING_REVIEW {
+            spans.push(sp("◇ awaiting review · ", tui_term::fg(tui_term::SUBAGENT_PURPLE)));
+            spans.push(sp(&fit_width(&e.text, inner), tui_term::fg(tui_term::GRAY)));
+        } else {
+            spans.push(sp("○ ", tui_term::fg_attrs(tui_term::WHITE, tui_term::ATTR_BOLD)));
+            spans.push(sp(&fit_width(&e.text, inner), tui_term::fg(tui_term::WHITE)));
+        }
+        out.push(line_of(spans, tui_term::RESET));
+    }
+    if limit < it.plan.len() {
+        mut t := "  … ".bytes().copy();
+        t.append(&dec(it.plan.len() - limit));
+        t.append(" more");
+        out.push(line_of([sp(&t, tui_term::fg(tui_term::DARK_GRAY))], tui_term::RESET));
+    }
+}
+
+pub struct CellsFit {
+    pub cols: u32,
+    pub rows: u32
+}
+
+// Cells an image tile takes (§3.11): never upscaled, ≤ `max_rows` rows; 10×20 px cells assumed
+// when the terminal does not report its cell size.
+pub fn image_cells(w: u32, h: u32, max_cols: u32, max_rows: u32) -> CellsFit {
+    mut cols := ffi_media::U32Out { val: 0 };
+    mut rows := ffi_media::U32Out { val: 0 };
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_media::borg_img_fit_cells(w.max(1), h.max(1), max_cols.max(1), max_rows.max(1), 10, 20, &mut cols, &mut rows);
+    }
+    if rc != ffi_media::BORG_OK {
+        return CellsFit { cols: max_cols.min(1), rows: 1 };
+    }
+    return CellsFit { cols: cols.val.max(1), rows: rows.val.max(1) };
+}
+
+fn image_lines(it: &Item, width: u64, out: &mut tui_markdown::StyledLine[]) {
+    fit := image_cells(it.img_w, it.img_h, (width - 2.min(width)).u32(), 24);
+    gutter := tui_term::fg(tui_term::LIGHT_CYAN);
+    for r in fit.rows.u64() {
+        mut spans := [sp("▌ ", gutter)];
+        if r == 0 {
+            mut t := "[image ".bytes().copy();
+            t.append(&dec(it.img_w.u64()));
+            t.append("×");
+            t.append(&dec(it.img_h.u64()));
+            t.push(93);
+            spans.push(sp(&fit_width(&t, fit.cols.u64()), tui_term::fg(tui_term::DARK_GRAY)));
+        }
+        out.push(line_of(spans, tui_term::RESET));
+    }
+    mut caption := it.text.copy();
+    if caption.len() == 0 {
+        caption = it.label.copy();
+    }
+    out.push(line_of([sp("  ", tui_term::PLAIN), sp(&fit_width(&caption, width - 2.min(width)), tui_term::fg(tui_term::LIGHT_CYAN))], tui_term::RESET));
+}
+
+fn run_header(items: &Item[], head: u64, width: u64) -> tui_markdown::StyledLine {
+    it := &items[head];
+    mut n: u64 = 0;
+    mut k := head;
+    while (k < items.len()) && (items[k].kind == .Tool) {
+        n += 1;
+        k += 1;
+    }
+    marker := if it.run_expanded { "▾ " } else { "▸ " };
+    mut meta := " · ".bytes().copy();
+    meta.append(&dec(n));
+    meta.append(" actions");
+    mut spans := [sp("  ", tui_term::PLAIN), sp(marker, tui_term::fg(tui_term::DARK_GRAY)), sp(&fmt_hhmm(it.at_ms), tui_term::fg_attrs(tui_term::WHITE, tui_term::ATTR_BOLD)), sp(&meta, tui_term::fg(tui_term::DARK_GRAY))];
+    mut running := false;
+    for j in head..k {
+        if items[j].status == TOOL_RUNNING {
+            running = true;
+        }
+    }
+    if running {
+        spans.push(sp(" · running", tui_term::fg(tui_term::RUNNING_STATUS_PEACH)));
+    }
+    _ := width;
+    return line_of(spans, tui_term::RESET);
+}
+
+// The role of item `i` in a run of consecutive tool rows: RUN_HEAD opens a run of two or more.
+fn run_role(items: &Item[], i: u64) -> u64 {
+    if items[i].kind != .Tool {
+        return RUN_NONE;
+    }
+    prev_tool := (i > 0) && (items[i - 1].kind == .Tool);
+    next_tool := (i + 1 < items.len()) && (items[i + 1].kind == .Tool);
+    if prev_tool {
+        return RUN_MEMBER;
+    }
+    if next_tool {
+        return RUN_HEAD;
+    }
+    return RUN_NONE;
+}
+
+fn run_head_of(items: &Item[], i: u64) -> u64 {
+    mut k := i;
+    while (k > 0) && (items[k - 1].kind == .Tool) {
+        k -= 1;
+    }
+    return k;
+}
+
+// Renders item `i` at `width` into its cache unless the cache key is current.
+fn item_lines(items: &mut Item[], i: u64, width: u64) {
+    role := run_role(items, i);
+    mut run_open := false;
+    if role != RUN_NONE {
+        run_open = items[run_head_of(items, i)].run_expanded;
+    }
+    last_of_run := (role != RUN_NONE) && !((i + 1 < items.len()) && (items[i + 1].kind == .Tool));
+    flags := role | (if run_open { 4 } else { 0 }) | (if last_of_run { 8 } else { 0 }) | (if items[i].expanded { 16 } else { 0 });
+    key := (width & 65535) | ((items[i].rev & 4294967295) << 16) | (flags << 48);
+    if items[i].cache_key == key {
+        return;
+    }
+    mut out := tui_markdown::StyledLine[];
+    kind := items[i].kind;
+    if (kind == .User) || (kind == .Assistant) {
+        message_lines(&mut items[i], width, &mut out);
+    } else if (kind == .Tool) || (kind == .Thinking) {
+        nested := role != RUN_NONE;
+        if role == RUN_HEAD {
+            out.push(run_header(items, i, width));
+        }
+        if !nested || run_open {
+            out.push(tool_row(&items[i], width, nested));
+            if items[i].expanded {
+                if kind == .Thinking {
+                    push_body(&mut out, &items[i].text, width, nested, tui_term::fg_attrs(tui_term::GRAY, tui_term::ATTR_ITALIC));
+                } else {
+                    if items[i].input.len() != 0 {
+                        push_body(&mut out, &items[i].input, width, nested, tui_term::fg(tui_term::WHITE));
+                    }
+                    if items[i].output.len() != 0 {
+                        push_body(&mut out, &items[i].output, width, nested, tui_term::fg(tui_term::WHITE));
+                    }
+                }
+            }
+        }
+        if (role == RUN_NONE) || last_of_run {
+            out.push(tui_markdown::StyledLine::empty());
+        }
+    } else if kind == .Diff {
+        it := &items[i];
+        if width >= 120 && is_two_sided(&it.text) {
+            if it.label.len() != 0 {
+                out.push(line_of([sp(&it.label, tui_term::fg(tui_term::DARK_GRAY))], tui_term::RESET));
+            }
+            render_split_diff(&it.text, width, &mut out);
+        } else {
+            if it.label.len() != 0 && !it.text.starts_with("diff ") && !it.text.starts_with("--- ") {
+                out.push(line_of([sp(&it.label, tui_term::fg(tui_term::DARK_GRAY))], tui_term::RESET));
+            }
+            tui_markdown::render_diff(&it.text, width, &mut out);
+        }
+        out.push(tui_markdown::StyledLine::empty());
+    } else if kind == .Plan {
+        plan_lines(&items[i], width, &mut out);
+        out.push(tui_markdown::StyledLine::empty());
+    } else if kind == .Error {
+        it := &items[i];
+        mut spans := [sp("  ✗ ", tui_term::fg_attrs(tui_term::LIGHT_RED, tui_term::ATTR_BOLD))];
+        if it.label.len() != 0 {
+            mut l := it.label.copy();
+            l.append(": ");
+            spans.push(sp(&l, tui_term::fg_attrs(tui_term::LIGHT_RED, tui_term::ATTR_BOLD)));
+        }
+        content := [sp(&it.text, tui_term::fg(tui_term::LIGHT_RED))];
+        mut wrapped := tui_markdown::StyledLine[];
+        tui_markdown::wrap_spans(&content, if width > 20 { width - 4 - tui_term::text_width(&it.label) } else { width }, &spans, &[sp("    ", tui_term::PLAIN)], tui_term::RESET, true, &mut wrapped);
+        for l in wrapped {
+            out.push(l);
+        }
+        out.push(tui_markdown::StyledLine::empty());
+    } else if kind == .Image {
+        image_lines(&items[i], width, &mut out);
+        out.push(tui_markdown::StyledLine::empty());
+    } else if kind == .Checkpoint {
+        mut t := "  ↺ checkpoint · ".bytes().copy();
+        t.append(&items[i].text);
+        out.push(line_of([sp(&fit_width(&t, width), tui_term::fg(tui_term::DARK_GRAY))], tui_term::RESET));
+    } else {
+        it := &items[i];
+        color := if it.level == 2 { tui_term::LIGHT_RED } else if it.level == 1 { tui_term::YELLOW } else { tui_term::DARK_GRAY };
+        content := [sp(&it.text, tui_term::fg(color))];
+        tui_markdown::wrap_spans(&content, width, &[sp("  ", tui_term::PLAIN)], &[sp("  ", tui_term::PLAIN)], tui_term::RESET, true, &mut out);
+    }
+    items[i].cache = out;
+    items[i].cache_key = key;
+}
+
+// Lays every item out at `width` (cache hits cost nothing) and returns the total line count.
+pub fn layout_items(items: &mut Item[], width: u64) -> u64 {
+    mut total: u64 = 0;
+    for i in items.len() {
+        item_lines(items, i, width);
+        total += items[i].cache.len();
+    }
+    return total;
+}
+
+// The plain text of transcript lines `[from, to)` (for selection copy).
+pub fn transcript_plain(items: &Item[], from: u64, to: u64) -> u8[][] {
+    mut out := u8[][];
+    mut at: u64 = 0;
+    for it in items {
+        n := it.cache.len();
+        if (at + n > from) && (at < to) {
+            for k in n {
+                line := at + k;
+                if (line >= from) && (line < to) {
+                    out.push(it.cache[k].plain());
+                }
+            }
+        }
+        at += n;
+    }
+    return out;
+}
+
+// ---- drawing primitives ----
+
+// Draws a styled line at row `y` from column `x`, `w` cells wide: spans whose background is the
+// terminal default take the line's fill, and the rest of the row is painted with the fill.
+pub fn draw_line(grid: &mut tui_term::CellGrid, x: u16, y: u16, w: u16, line: &tui_markdown::StyledLine) {
+    fill := line.fill;
+    grid.fill(x, y, w, 1, st(tui_term::RESET, fill, 0));
+    max_x := (x.u64() + w.u64()).min(grid.cols().u64()).u16();
+    mut cx := x;
+    for s in &line.spans {
+        mut style := s.style;
+        if style.bg == tui_term::RESET {
+            style.bg = fill;
+        }
+        if cx >= max_x {
+            break;
+        }
+        cx = grid.put_text(cx, y, max_x, &s.text, style);
+    }
+}
+
+fn put(grid: &mut tui_term::CellGrid, x: u16, y: u16, max_x: u16, text: &[u8], style: tui_term::Style) -> u16 {
+    return grid.put_text(x, y, max_x, text, style);
+}
+
+// The text of row `y` (wide-char continuation cells skipped), for tests and copy.
+pub fn row_text(grid: &tui_term::CellGrid, y: u16) -> u8[] {
+    mut out := u8[];
+    for x in grid.cols().u64() {
+        c := grid.get(x.u16(), y);
+        if c.width == 0 {
+            continue;
+        }
+        tui_term::push_utf8(&mut out, c.codepoint);
+    }
+    return out;
+}
+
+fn draw_box(grid: &mut tui_term::CellGrid, r: tui_state::Rect, title: &[u8], title_style: tui_term::Style) {
+    if (r.w < 2) || (r.h < 2) {
+        return;
+    }
+    border := st(tui_term::DARK_GRAY, tui_term::COMMAND_PANEL_BG, 0);
+    grid.fill(r.x, r.y, r.w, r.h, st(tui_term::WHITE, tui_term::COMMAND_PANEL_BG, 0));
+    right := r.x + r.w - 1;
+    bottom := r.y + r.h - 1;
+    for dx in r.w.u64() {
+        x := r.x + dx.u16();
+        grid.put_text(x, r.y, x + 1, "─", border);
+        grid.put_text(x, bottom, x + 1, "─", border);
+    }
+    for dy in r.h.u64() {
+        y := r.y + dy.u16();
+        grid.put_text(r.x, y, r.x + 1, "│", border);
+        grid.put_text(right, y, right + 1, "│", border);
+    }
+    grid.put_text(r.x, r.y, r.x + 1, "┌", border);
+    grid.put_text(right, r.y, right + 1, "┐", border);
+    grid.put_text(r.x, bottom, r.x + 1, "└", border);
+    grid.put_text(right, bottom, right + 1, "┘", border);
+    if title.len() != 0 {
+        grid.put_text(r.x + 2, r.y, right, title, title_style);
+    }
+}
+
+fn centered(cols: u16, rows: u16, w: u16, h: u16) -> tui_state::Rect {
+    ww := w.min(cols);
+    hh := h.min(rows);
+    return tui_state::Rect { x: (cols - ww) / 2, y: (rows - hh) / 2, w: ww, h: hh };
+}
+
+// ---- layout ----
+
+// Visual rows of composer text at `w` columns (hard breaks plus character wrap), and where the
+// cursor lands: (rows, cursor row, cursor col).
+pub struct ComposerLayout {
+    pub lines: u8[][],
+    // Byte offset of each visual line's start in the text.
+    pub starts: u64[],
+    pub cursor_row: u64,
+    pub cursor_col: u64
+}
+
+pub fn composer_layout(text: &[u8], cursor: u64, w: u64) -> ComposerLayout {
+    width := w.max(1);
+    mut lines := u8[][];
+    mut starts := u64[];
+    mut cur := u8[];
+    mut cur_start: u64 = 0;
+    mut cur_w: u64 = 0;
+    mut crow: u64 = 0;
+    mut ccol: u64 = 0;
+    mut found := false;
+    mut i: u64 = 0;
+    while i <= text.len() {
+        if (i == cursor) && !found {
+            if cur_w >= width {
+                lines.push(cur.replace(u8[]));
+                starts.push(cur_start);
+                cur_start = i;
+                cur_w = 0;
+            }
+            crow = lines.len();
+            ccol = cur_w;
+            found = true;
+        }
+        if i == text.len() {
+            break;
+        }
+        if text[i] == 10 {
+            lines.push(cur.replace(u8[]));
+            starts.push(cur_start);
+            cur_w = 0;
+            i += 1;
+            cur_start = i;
+            continue;
+        }
+        d := tui_term::decode_utf8(text, i);
+        n := d.len.max(1);
+        cw := tui_term::char_width(d.cp);
+        if cur_w + cw > width {
+            lines.push(cur.replace(u8[]));
+            starts.push(cur_start);
+            cur_start = i;
+            cur_w = 0;
+        }
+        cur.append(text[i..(i + n).min(text.len())]);
+        cur_w += cw;
+        i += n;
+    }
+    lines.push(cur);
+    starts.push(cur_start);
+    return ComposerLayout { lines: lines, starts: starts, cursor_row: crow, cursor_col: ccol };
+}
+
+fn composer_text_w(cols: u16) -> u64 {
+    c := cols.u64();
+    return if c > PROMPT_COLS.u64() + 1 { c - PROMPT_COLS.u64() - 1 } else { 1 };
+}
+
+pub fn compute_layout(cols: u16, rows: u16, s: &tui_state::TuiState) -> Layout {
+    cl := composer_layout(&s.composer.text, s.composer.cursor, composer_text_w(cols));
+    content := cl.lines.len().max(cl.cursor_row + 1).max(1).min(COMPOSER_MAX_LINES);
+    mut composer_h := (content + 1).u16();
+    // header 1, status 1, footer 1, transcript ≥ 3
+    if rows.u64() < composer_h.u64() + 6 {
+        composer_h = if rows > 7 { 2 } else { 1 };
+    }
+    footer_y := if rows > 0 { rows - 1 } else { 0 };
+    composer_y := footer_y - composer_h.min(footer_y);
+    status_y := if composer_y > 0 { composer_y - 1 } else { 0 };
+    transcript_y: u16 = if rows > 0 { 1 } else { 0 };
+    transcript_h := if status_y > transcript_y { status_y - transcript_y } else { 0 };
+    text_w := if cols > 2 { cols - 2 } else { cols };
+    return Layout { cols: cols, rows: rows, transcript_y: transcript_y, transcript_h: transcript_h, text_w: text_w, status_y: status_y, composer_y: composer_y, composer_h: composer_h, footer_y: footer_y };
+}
+
+// ---- header (row 0) ----
+
+pub fn sync_badge(s: SyncBadge) -> (u8[], tui_term::Color) {
+    match s {
+        .Live => { return ("LIVE".bytes().copy(), tui_term::LIGHT_GREEN); },
+        .Sync => { return ("SYNC".bytes().copy(), tui_term::YELLOW); },
+        .Offline => { return ("OFFLINE".bytes().copy(), tui_term::LIGHT_RED); },
+        .Pair => { return ("PAIR".bytes().copy(), tui_term::SUBAGENT_PURPLE); }
+    }
+}
+
+// `ctx [██████░░░░] 62%`: Gray, Yellow from 80% (compaction imminent).
+pub fn context_bar(used: u64, max: u64) -> u8[] {
+    pct := if max == 0 { 0 } else { (used * 100 / max).min(100) };
+    filled := (pct + 5) / 10;
+    mut out := "ctx ".bytes().copy();
+    for k in 10 {
+        if k < filled {
+            out.append("█");
+        } else {
+            out.append("░");
+        }
+    }
+    out.push(32);
+    out.append(&dec(pct));
+    out.push(37);
+    return out;
+}
+
+fn draw_header(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::TuiState) {
+    cols := grid.cols();
+    h := &m.header;
+    grid.fill(0, 0, cols, 1, tui_term::PLAIN);
+    mut x := put(grid, 0, 0, cols, " borg ", tui_term::fg_attrs(tui_term::BORG_ORANGE, tui_term::ATTR_BOLD));
+    mut title := h.workspace.copy();
+    if h.title.len() != 0 {
+        if title.len() != 0 {
+            title.append(" · ");
+        }
+        title.append(&h.title);
+    }
+    if title.len() == 0 {
+        title = "new session".bytes().copy();
+    }
+    // Right side: [sync] [rtt] [outbox]
+    (sync_text, sync_color) := sync_badge(h.sync);
+    mut right := tui_markdown::StyledSpan[];
+    right.push(sp(&sync_text, tui_term::fg_attrs(sync_color, tui_term::ATTR_BOLD)));
+    if (h.sync == .Live) || (h.rtt_ms != 0) {
+        mut rtt := " ".bytes().copy();
+        rtt.append(&dec(h.rtt_ms));
+        rtt.append("ms");
+        right.push(sp(&rtt, tui_term::fg(tui_term::GRAY)));
+    }
+    if h.outbox != 0 {
+        right.push(sp(" ", tui_term::PLAIN));
+        mut ob := " ⇡".bytes().copy();
+        ob.append(&dec(h.outbox));
+        ob.push(32);
+        right.push(sp(&ob, st(tui_term::BLACK, tui_term::YELLOW, tui_term::ATTR_BOLD)));
+    }
+    right.push(sp(" ", tui_term::PLAIN));
+    mut rw: u64 = 0;
+    for r in &right {
+        rw += tui_term::text_width(&r.text);
+    }
+    mut model := h.provider.copy();
+    if h.model.len() != 0 {
+        if model.len() != 0 {
+            model.push(47);
+        }
+        model.append(&h.model);
+    }
+    mut pill := " ".bytes().copy();
+    pill.append(&model);
+    pill.push(32);
+    bar := if h.context_max != 0 { context_bar(h.context_used, h.context_max) } else { u8[] };
+    right_x := if cols.u64() > rw { (cols.u64() - rw).u16() } else { 0 };
+    mid_w := tui_term::text_width(&pill) + 1 + if bar.len() != 0 { tui_term::text_width(&bar) + 1 } else { 0 };
+    title_max := if right_x.u64() > x.u64() + mid_w + 1 { right_x.u64() - x.u64() - mid_w - 1 } else { 0 };
+    x = put(grid, x, 0, cols, &fit_width(&title, title_max), tui_term::fg(tui_term::WHITE));
+    x = put(grid, x, 0, cols, " ", tui_term::PLAIN);
+    if model.len() != 0 && x < right_x {
+        x0 := x;
+        x = put(grid, x, 0, right_x, &pill, st(tui_term::GRAY, tui_term::COMMAND_PANEL_BG, 0));
+        s.viewport.push_hit(tui_state::Rect { x: x0, y: 0, w: x - x0, h: 1 }, .StatusItem(1));
+        x = put(grid, x, 0, right_x, " ", tui_term::PLAIN);
+    }
+    if bar.len() != 0 && x < right_x {
+        pct := if h.context_max == 0 { 0 } else { h.context_used * 100 / h.context_max };
+        color := if pct >= 80 { tui_term::YELLOW } else { tui_term::GRAY };
+        put(grid, x, 0, right_x, &bar, tui_term::fg(color));
+    }
+    mut rx := right_x;
+    sync_x := rx;
+    for r in &right {
+        rx = put(grid, rx, 0, cols, &r.text, r.style);
+    }
+    s.viewport.push_hit(tui_state::Rect { x: sync_x, y: 0, w: tui_term::text_width(&sync_text).u16(), h: 1 }, .StatusItem(2));
+}
+
+// ---- transcript ----
+
+pub struct Scrollbar {
+    pub x: u16,
+    pub track_y: u16,
+    pub track_h: u16,
+    pub thumb_y: u16,
+    pub thumb_h: u16,
+    pub visible: bool
+}
+
+// §3.15: thumb height = max(6, track²/content) capped at the track, position proportional to the
+// scroll; hidden when the content fits.
+pub fn scrollbar_geometry(x: u16, track_y: u16, track_h: u16, content: u64, max_scroll: u64, first_visible: u64) -> Scrollbar {
+    t := track_h.u64();
+    if (content <= t) || (t == 0) {
+        return Scrollbar { x: x, track_y: track_y, track_h: track_h, thumb_y: track_y, thumb_h: track_h, visible: false };
+    }
+    thumb_h := (t * t / content).max(6).min(t);
+    room := t - thumb_h;
+    off := if max_scroll == 0 { 0 } else { (first_visible.min(max_scroll) * room + max_scroll / 2) / max_scroll };
+    return Scrollbar { x: x, track_y: track_y, track_h: track_h, thumb_y: track_y + off.u16(), thumb_h: thumb_h.u16(), visible: true };
+}
+
+// The scroll (lines up from the tail) that puts the thumb's top at `pointer_y - grab`.
+pub fn scroll_for_thumb(sb: &Scrollbar, grab: u16, pointer_y: u16, max_scroll: u64) -> u64 {
+    room := (sb.track_h - sb.thumb_h).u64();
+    if room == 0 {
+        return 0;
+    }
+    top := pointer_y.u64().max(sb.track_y.u64() + grab.u64()) - grab.u64();
+    off := (top - sb.track_y.u64()).min(room);
+    first := (off * max_scroll + room / 2) / room;
+    return max_scroll - first.min(max_scroll);
+}
+
+fn draw_transcript(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state::TuiState) {
+    lay := m.layout;
+    width := lay.text_w.u64();
+    total := layout_items(&mut m.items, width);
+    s.viewport.rows = lay.transcript_h;
+    s.viewport.set_content_lines(total);
+    first := s.viewport.first_visible_line();
+    m.row_items.clear();
+    m.row_lines.clear();
+    m.first_line = first;
+    m.image_slots.clear();
+    grid.fill(0, lay.transcript_y, lay.cols, lay.transcript_h, tui_term::PLAIN);
+    mut row: u64 = 0;
+    mut at: u64 = 0;
+    h := lay.transcript_h.u64();
+    for i in m.items.len() {
+        n := m.items[i].cache.len();
+        if (at + n <= first) {
+            at += n;
+            continue;
+        }
+        if row >= h {
+            break;
+        }
+        mut k: u64 = if first > at { first - at } else { 0 };
+        if (m.items[i].kind == .Image) && (k == 0) {
+            fit := image_cells(m.items[i].img_w, m.items[i].img_h, (width - 2.min(width)).u32(), 24);
+            m.image_slots.push(ImageSlot { item: i, x: 2, y: lay.transcript_y + row.u16(), cols: fit.cols.u16(), rows: fit.rows.u16() });
+        }
+        while (k < n) && (row < h) {
+            y := lay.transcript_y + row.u16();
+            draw_line(grid, 0, y, lay.text_w, &m.items[i].cache[k]);
+            m.row_items.push(i + 1);
+            m.row_lines.push(k);
+            row += 1;
+            k += 1;
+        }
+        at += n;
+    }
+    while m.row_items.len() < h {
+        m.row_items.push(0);
+        m.row_lines.push(0);
+    }
+    // Selection highlight (§4): bg SELECTION_BG, fg forced White.
+    match &s.viewport.selection {
+        Some(sel) => { paint_selection(grid, lay, first, sel); },
+        None => {}
+    }
+    // Scrollbar gutter (` ▐`).
+    sb := scrollbar_geometry(lay.text_w, lay.transcript_y, lay.transcript_h, total, s.viewport.max_scroll(), first);
+    if sb.visible {
+        color := if m.scrollbar_hover { tui_term::SCROLLBAR_THUMB_HOVER } else { tui_term::SCROLLBAR_THUMB };
+        for dy in sb.thumb_h.u64() {
+            put(grid, sb.x, sb.thumb_y + dy.u16(), sb.x + 2, " ▐", tui_term::fg(color));
+        }
+    }
+    m.scrollbar = sb;
+}
+
+fn paint_selection(grid: &mut tui_term::CellGrid, lay: Layout, first: u64, sel: &tui_state::Selection) {
+    mut a := sel.anchor;
+    mut b := sel.extent;
+    if (b.line < a.line) || ((b.line == a.line) && (b.col < a.col)) {
+        t := a;
+        a = b;
+        b = t;
+    }
+    for r in lay.transcript_h.u64() {
+        line := first + r;
+        if (line < a.line) || (line > b.line) {
+            continue;
+        }
+        lo := if line == a.line { a.col.u64() } else { 0 };
+        hi := if line == b.line { b.col.u64() + 1 } else { lay.text_w.u64() };
+        y := lay.transcript_y + r.u16();
+        mut x := lo;
+        while (x < hi) && (x < lay.text_w.u64()) {
+            mut c := grid.get(x.u16(), y);
+            c.bg = tui_term::SELECTION_BG;
+            c.fg = tui_term::WHITE;
+            grid.set(x.u16(), y, c);
+            x += 1;
+        }
+    }
+}
+
+// Hit regions of the transcript rows and the scrollbar (rebuilt each frame; last pushed wins).
+fn push_transcript_hits(m: &Model, s: &mut tui_state::TuiState) {
+    lay := m.layout;
+    for r, idx in &m.row_items {
+        if idx != 0 {
+            s.viewport.push_hit(tui_state::Rect { x: 0, y: lay.transcript_y + r.u16(), w: lay.text_w, h: 1 }, .ToolCard(idx - 1));
+        }
+    }
+    if m.scrollbar.visible {
+        s.viewport.push_hit(tui_state::Rect { x: m.scrollbar.x, y: m.scrollbar.track_y, w: 2, h: m.scrollbar.track_h }, .Scrollbar);
+    }
+}
+
+// ---- status row and footer ----
+
+fn draw_status(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::TuiState) {
+    lay := m.layout;
+    y := lay.status_y;
+    cols := lay.cols;
+    grid.fill(0, y, cols, 1, tui_term::PLAIN);
+    mut x: u16 = 1;
+    if m.turn_active {
+        mut label := if m.status_label.len() != 0 { m.status_label.copy() } else { "working".bytes().copy() };
+        if m.turn_started_ms != 0 && m.now_ms > m.turn_started_ms {
+            el := fmt_elapsed(m.now_ms - m.turn_started_ms);
+            if el.len() != 0 {
+                label.append(" ");
+                label.append(&el);
+            }
+        }
+        x = put(grid, x, y, cols, &label, tui_term::fg(tui_term::RUNNING_STATUS_PEACH));
+    } else if m.status_label.len() != 0 {
+        x = put(grid, x, y, cols, &m.status_label, tui_term::fg(tui_term::GRAY));
+    }
+    if m.team.len() != 0 {
+        mut working: u64 = 0;
+        mut waiting: u64 = 0;
+        for t in &m.team {
+            if (t.state == TURN_RUNNING) || (t.state == TURN_QUEUED) {
+                working += 1;
+            } else if (t.state == TURN_AWAITING_APPROVAL) || (t.state == TURN_AWAITING_INPUT) {
+                waiting += 1;
+            }
+        }
+        if x > 1 {
+            x = put(grid, x, y, cols, " · ", tui_term::fg(tui_term::GRAY));
+        }
+        mut t := "◆ ".bytes().copy();
+        t.append(&dec(m.team.len()));
+        t.append(if m.team.len() == 1 { " subagent" } else { " subagents" });
+        if waiting != 0 {
+            t.append(" · ");
+            t.append(&dec(waiting));
+            t.append(" waiting");
+        }
+        _ := working;
+        x0 := x;
+        x = put(grid, x, y, cols, &t, tui_term::fg(tui_term::SUBAGENT_PURPLE));
+        s.viewport.push_hit(tui_state::Rect { x: x0, y: y, w: x - x0, h: 1 }, .StatusItem(3));
+    }
+    if !s.viewport.follow_tail {
+        btn := " ↓ Jump to bottom ";
+        bw := tui_term::text_width(btn.bytes()).u16();
+        if cols > bw + x {
+            bx := cols - bw;
+            put(grid, bx, y, cols, btn.bytes(), st(tui_term::GRAY, tui_term::COMMAND_PANEL_BG, 0));
+            s.viewport.push_hit(tui_state::Rect { x: bx, y: y, w: bw, h: 1 }, .StatusItem(4));
+        }
+    }
+}
+
+fn draw_footer(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::TuiState) {
+    lay := m.layout;
+    y := lay.footer_y;
+    cols := lay.cols;
+    grid.fill(0, y, cols, 1, tui_term::PLAIN);
+    // Right: spinner (only while the pulse is active) and cwd.
+    mut right := tui_markdown::StyledSpan[];
+    if s.pulse.is_active() {
+        mut g := u8[];
+        tui_term::push_utf8(&mut g, s.pulse.glyph());
+        g.push(32);
+        right.push(sp(&g, tui_term::fg_attrs(tui_term::RUNNING_STATUS_PEACH, tui_term::ATTR_BOLD)));
+    }
+    if m.cwd.len() != 0 {
+        right.push(sp(&fit_width(&m.cwd, 40), tui_term::fg(tui_term::GRAY)));
+    }
+    right.push(sp(" ", tui_term::PLAIN));
+    mut rw: u64 = 0;
+    for r in &right {
+        rw += tui_term::text_width(&r.text);
+    }
+    rx := if cols.u64() > rw { (cols.u64() - rw).u16() } else { 0 };
+    mut x: u16 = 1;
+    if m.notice.len() != 0 {
+        color := if m.notice_warn { tui_term::YELLOW } else { tui_term::GRAY };
+        put(grid, x, y, rx, &m.notice, tui_term::fg(color));
+    } else {
+        word := tui_term::fg(tui_term::DARK_GRAY);
+        key := tui_term::fg(tui_term::GRAY);
+        x = put(grid, x, y, rx, "commands ", word);
+        x = put(grid, x, y, rx, "/", key);
+        x = put(grid, x, y, rx, " · palette ", word);
+        x = put(grid, x, y, rx, "tab", key);
+        x = put(grid, x, y, rx, " or ", word);
+        x = put(grid, x, y, rx, "?", key);
+        if m.turn_active {
+            x = put(grid, x, y, rx, " · interrupt ", word);
+            put(grid, x, y, rx, "esc", key);
+        }
+    }
+    mut cx := rx;
+    for r in &right {
+        cx = put(grid, cx, y, cols, &r.text, r.style);
+    }
+}
+
+// ---- composer ----
+
+fn draw_composer(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::TuiState, cursor_free: bool) {
+    lay := m.layout;
+    cols := lay.cols;
+    y0 := lay.composer_y;
+    h := lay.composer_h;
+    band := st(tui_term::RESET, tui_term::COMPOSER_BG, 0);
+    grid.fill(0, y0, cols, h, band);
+    well_bg := tui_term::COMPOSER_INPUT_BG;
+    if h > 1 {
+        grid.fill(0, y0 + 1, cols, h - 1, st(tui_term::RESET, well_bg, 0));
+    }
+    // Dictation button, top-right of the band row.
+    if m.dictation != .Off && cols > DICTATION_COLS {
+        dx := cols - DICTATION_COLS;
+        match m.dictation {
+            .Recording => { put(grid, dx, y0, cols, "  ■   ", st(tui_term::LIGHT_RED, tui_term::COMPOSER_BG, tui_term::ATTR_BOLD)); },
+            .Transcribing => { put(grid, dx, y0, cols, " ...  ", st(tui_term::YELLOW, tui_term::COMPOSER_BG, 0)); },
+            _ => { put(grid, dx, y0, cols, "  🎤  ", st(tui_term::BORG_ORANGE, tui_term::COMPOSER_BG, tui_term::ATTR_BOLD)); }
+        }
+    }
+    text_y := if h > 1 { y0 + 1 } else { y0 };
+    rows := if h > 1 { h - 1 } else { 1 };
+    attention := m.approval.is_some();
+    marker := if attention { " ! " } else { " › " };
+    marker_style := if attention { st(tui_term::YELLOW, well_bg, tui_term::ATTR_BOLD) } else { st(tui_term::WHITE, well_bg, 0) };
+    put(grid, 0, text_y, PROMPT_COLS, marker.bytes(), marker_style);
+    tw := composer_text_w(cols);
+    tx := PROMPT_COLS;
+    max_x := (tx.u64() + tw).min(cols.u64()).u16();
+    c := &s.composer;
+    if c.is_empty() {
+        placeholder := if attention { "Allow · Y   Deny · N" } else if m.turn_active { "Redirect the current task…" } else { "Message Borg…" };
+        put(grid, tx, text_y, max_x, placeholder.bytes(), st(tui_term::DARK_GRAY, well_bg, 0));
+        if cursor_free {
+            grid.next.cursor = tui_term::CursorState { x: tx, y: text_y, visible: true };
+        }
+        return;
+    }
+    cl := composer_layout(&c.text, c.cursor, tw);
+    // Scroll the well so the cursor row is visible.
+    first := if cl.cursor_row >= rows.u64() { cl.cursor_row + 1 - rows.u64() } else { 0 };
+    token := st(tui_term::LIGHT_YELLOW, well_bg, tui_term::ATTR_BOLD);
+    plain := st(tui_term::WHITE, well_bg, 0);
+    for r in rows.u64() {
+        li := first + r;
+        if li >= cl.lines.len() {
+            break;
+        }
+        y := text_y + r.u16();
+        line := &cl.lines[li];
+        start := cl.starts[li];
+        // Split the visual line at paste/image tokens.
+        mut x := tx;
+        mut off: u64 = 0;
+        while off < line.len() {
+            abs := start + off;
+            mut in_token := false;
+            mut seg_end := line.len();
+            for mk in &c.markers {
+                if (abs >= mk.start) && (abs < mk.end) {
+                    in_token = true;
+                    seg_end = seg_end.min(mk.end - start);
+                } else if mk.start > abs {
+                    seg_end = seg_end.min(mk.start - start);
+                }
+            }
+            seg_end = seg_end.max(off + 1).min(line.len());
+            x = put(grid, x, y, max_x, line[off..seg_end], if in_token { token } else { plain });
+            off = seg_end;
+        }
+    }
+    if cursor_free {
+        cy := cl.cursor_row - first;
+        grid.next.cursor = tui_term::CursorState { x: (tx.u64() + cl.cursor_col).min(cols.u64() - 1).u16(), y: text_y + cy.min(rows.u64() - 1).u16(), visible: true };
+    }
+}
+
+// ---- overlays ----
+
+pub fn risk_label(risk: u16) -> (u8[], tui_term::Style) {
+    if risk == 3 {
+        return ("CRITICAL".bytes().copy(), tui_term::fg_attrs(tui_term::RED, tui_term::ATTR_BOLD));
+    } else if risk == 2 {
+        return ("HIGH".bytes().copy(), tui_term::fg_attrs(tui_term::LIGHT_RED, tui_term::ATTR_BOLD));
+    } else if risk == 1 {
+        return ("MEDIUM".bytes().copy(), tui_term::fg_attrs(tui_term::YELLOW, tui_term::ATTR_BOLD));
+    }
+    return ("LOW".bytes().copy(), tui_term::fg(tui_term::GRAY));
+}
+
+fn panel_text(grid: &mut tui_term::CellGrid, r: tui_state::Rect, row: u16, text: &[u8], style: tui_term::Style) -> u16 {
+    if row + 1 >= r.h {
+        return r.x + 2;
+    }
+    mut s := style;
+    if s.bg == tui_term::RESET {
+        s.bg = tui_term::COMMAND_PANEL_BG;
+    }
+    return grid.put_text(r.x + 2, r.y + 1 + row, r.x + r.w - 2, text, s);
+}
+
+fn draw_approval(grid: &mut tui_term::CellGrid, m: &Model) {
+    let Some(a) = &m.approval else {
+        return;
+    };
+    cols := grid.cols();
+    rows := grid.rows();
+    w := (cols.u64().min(76).max(20)).u16().min(cols);
+    inner := (w.u64() - 4.min(w.u64())).max(1);
+    mut detail := tui_markdown::StyledLine[];
+    content := [sp(&a.detail, tui_term::fg(tui_term::GRAY))];
+    for l in a.detail.lines() {
+        _ := l;
+    }
+    tui_markdown::wrap_spans(&content, inner, &tui_markdown::StyledSpan[], &tui_markdown::StyledSpan[], tui_term::RESET, true, &mut detail);
+    detail_rows := detail.len().min(8);
+    h := (detail_rows + 7).u16().min(rows);
+    r := centered(cols, rows, w, h);
+    draw_box(grid, r, " Approval required ", st(tui_term::YELLOW, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD));
+    mut x := panel_text(grid, r, 0, "Tool  ", tui_term::fg(tui_term::DARK_GRAY));
+    name := if a.tool_name.len() != 0 { a.tool_name.copy() } else { "action".bytes().copy() };
+    x = grid.put_text(x, r.y + 1, r.x + r.w - 2, &name, st(tui_term::WHITE, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD));
+    (risk_text, risk_style) := risk_label(a.risk);
+    x = grid.put_text(x, r.y + 1, r.x + r.w - 2, "  risk ", st(tui_term::DARK_GRAY, tui_term::COMMAND_PANEL_BG, 0));
+    mut rs := risk_style;
+    rs.bg = tui_term::COMMAND_PANEL_BG;
+    grid.put_text(x, r.y + 1, r.x + r.w - 2, &risk_text, rs);
+    panel_text(grid, r, 1, &a.title, tui_term::fg_attrs(tui_term::WHITE, tui_term::ATTR_BOLD));
+    for k in detail_rows {
+        l := &detail[k];
+        mut cx := r.x + 2;
+        for s in &l.spans {
+            mut sty := s.style;
+            sty.bg = tui_term::COMMAND_PANEL_BG;
+            cx = grid.put_text(cx, r.y + 3 + k.u16(), r.x + r.w - 2, &s.text, sty);
+        }
+    }
+    hint_row := h - 3;
+    key := st(tui_term::WHITE, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD);
+    word := st(tui_term::GRAY, tui_term::COMMAND_PANEL_BG, 0);
+    mut hx := r.x + 2;
+    y := r.y + 1 + hint_row;
+    hx = grid.put_text(hx, y, r.x + r.w - 2, "y", key);
+    hx = grid.put_text(hx, y, r.x + r.w - 2, " approve · ", word);
+    hx = grid.put_text(hx, y, r.x + r.w - 2, "a", key);
+    hx = grid.put_text(hx, y, r.x + r.w - 2, " this session · ", word);
+    hx = grid.put_text(hx, y, r.x + r.w - 2, "n", key);
+    grid.put_text(hx, y, r.x + r.w - 2, " deny", word);
+}
+
+fn draw_list_panel(grid: &mut tui_term::CellGrid, title: &[u8], rows: &u8[][], selected: u64) {
+    cols := grid.cols();
+    trows := grid.rows();
+    mut w: u64 = 30;
+    for r in rows {
+        w = w.max(tui_term::text_width(r) + 6);
+    }
+    w = w.min(cols.u64()).min(96);
+    h := (rows.len().min(16) + 2).max(3).u16().min(trows);
+    r := centered(cols, trows, w.u16(), h);
+    draw_box(grid, r, title, st(tui_term::BORG_ORANGE, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD));
+    visible := (h - 2).u64();
+    first := if (selected < rows.len()) && (selected >= visible) { selected + 1 - visible } else { 0 };
+    for k in visible {
+        idx := first + k;
+        if idx >= rows.len() {
+            break;
+        }
+        y := r.y + 1 + k.u16();
+        sel := idx == selected;
+        bg := if sel { tui_term::MESSAGE_HOVER_BG } else { tui_term::COMMAND_PANEL_BG };
+        grid.fill(r.x + 1, y, r.w - 2, 1, st(tui_term::RESET, bg, 0));
+        x := grid.put_text(r.x + 1, y, r.x + r.w - 1, if sel { " › " } else { "   " }, st(tui_term::BORG_ORANGE, bg, 0));
+        grid.put_text(x, y, r.x + r.w - 1, &rows[idx], st(if sel { tui_term::WHITE } else { tui_term::GRAY }, bg, 0));
+    }
+}
+
+pub fn slash_help() -> u8[][] {
+    mut out := u8[][];
+    for row in [
+        "/help      open commands and keybindings",
+        "/clear     clear the transcript view",
+        "/undo      undo the last turn",
+        "/redo      restore the last undone turn",
+        "/model     choose the model",
+        "/pair      show pairing details",
+        "/sessions  switch session",
+        "/quit      close this view; work continues"
+    ] {
+        out.push(row.bytes().copy());
+    }
+    return out;
+}
+
+fn draw_pairing(grid: &mut tui_term::CellGrid, m: &Model) {
+    p := &m.pairing;
+    mut rows := u8[][];
+    if p.ok {
+        mut l := "host      ".bytes().copy();
+        l.append(&p.host_label);
+        rows.push(l);
+        mut id := "host id   ".bytes().copy();
+        id.append(&p.host_id);
+        rows.push(id);
+        if p.relay_url.len() != 0 {
+            mut r := "relay     ".bytes().copy();
+            r.append(&p.relay_url);
+            rows.push(r);
+        }
+        if p.lan_hint.len() != 0 {
+            mut r := "lan       ".bytes().copy();
+            r.append(&p.lan_hint);
+            rows.push(r);
+        }
+        if p.tailscale_hint.len() != 0 {
+            mut r := "tailscale ".bytes().copy();
+            r.append(&p.tailscale_hint);
+            rows.push(r);
+        }
+        mut e := "expires   ".bytes().copy();
+        e.append(&dec(p.expires_ms));
+        rows.push(e);
+    }
+    mut s := "status    ".bytes().copy();
+    if p.status.len() != 0 {
+        s.append(&p.status);
+    } else {
+        s.append("not paired");
+    }
+    rows.push(s);
+    draw_list_panel(grid, " Pairing · borg-pair://v2 ", &rows, 9999);
+}
+
+fn draw_team(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::TuiState) {
+    lay := m.layout;
+    cols := lay.cols;
+    mut working: u64 = 0;
+    mut waiting: u64 = 0;
+    for t in &m.team {
+        if (t.state == TURN_RUNNING) || (t.state == TURN_QUEUED) {
+            working += 1;
+        } else if (t.state == TURN_AWAITING_APPROVAL) || (t.state == TURN_AWAITING_INPUT) {
+            waiting += 1;
+        }
+    }
+    mut title := " Team · ".bytes().copy();
+    title.append(&dec(working));
+    title.append(" working");
+    if waiting != 0 {
+        title.append(" · ");
+        title.append(&dec(waiting));
+        title.append(" waiting");
+    }
+    title.push(32);
+    w := (cols.u64().min(96).min(60).max(30.min(cols.u64()))).u16();
+    rows_n := m.team.len().min(lay.transcript_h.u64().max(4) - 3);
+    h := (rows_n + 3).u16().min(lay.transcript_h.max(3));
+    r := if m.team_side {
+        tui_state::Rect { x: cols - w, y: lay.transcript_y, w: w, h: h }
+    } else {
+        tui_state::Rect { x: 0, y: lay.status_y - h.min(lay.status_y), w: cols, h: h }
+    };
+    draw_box(grid, r, &title, st(tui_term::SUBAGENT_PURPLE, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD));
+    inner := (r.w - 4).u64();
+    name_w := (inner * 2 / 5).max(8);
+    model_w := (inner / 4).max(5);
+    mut hdr := pad_to("AGENT", name_w);
+    hdr.push(32);
+    hdr.append(&pad_to("MODEL", model_w));
+    hdr.append(" STATE");
+    panel_text(grid, r, 0, &hdr, tui_term::fg_attrs(tui_term::DARK_GRAY, tui_term::ATTR_BOLD));
+    for k in rows_n {
+        t := &m.team[k];
+        mut row := pad_to(&t.name, name_w);
+        row.push(32);
+        row.append(&pad_to(&t.model, model_w));
+        row.push(32);
+        row.append(turn_state_name(t.state).bytes());
+        color := if (t.state == TURN_AWAITING_APPROVAL) || (t.state == TURN_AWAITING_INPUT) { tui_term::SUBAGENT_WAITING } else if t.state == TURN_RUNNING { tui_term::SUBAGENT_PURPLE } else { tui_term::WHITE };
+        panel_text(grid, r, 1 + k.u16(), &row, tui_term::fg(color));
+    }
+    s.viewport.push_hit(r, .StatusItem(3));
+}
+
+fn picker_of(o: &tui_state::OverlayModal) -> u64 {
+    match o {
+        .SessionPicker(p) => { return p.selected.u64(); },
+        .ModelPicker(p) => { return p.selected.u64(); },
+        .CommandPalette(p) => { return p.selected.u64(); },
+        .UndoModal(p) => { return p.selected.u64(); },
+        _ => { return 0; }
+    }
+}
+
+pub fn session_rows(m: &Model) -> u8[][] {
+    mut rows := u8[][];
+    for srow in &m.sessions {
+        mut r := if srow.title.len() != 0 { pad_to(&srow.title, 32) } else { pad_to("untitled", 32) };
+        r.push(32);
+        r.append(turn_state_name(srow.state).bytes());
+        if srow.pending != 0 {
+            r.append(" · ! approval");
+        }
+        if srow.unread != 0 {
+            r.append(" · ");
+            r.append(&dec(srow.unread.u64()));
+            r.append(" new");
+        }
+        rows.push(r);
+    }
+    if rows.len() == 0 {
+        rows.push("(no cached sessions)".bytes().copy());
+    }
+    return rows;
+}
+
+// The top overlay as a tag (1 approval, 2 sessions, 3 model, 4 palette, 5 help, 6 undo,
+// 7 pairing, 8 team drawer) and its picker cursor.
+pub fn top_overlay(s: &tui_state::TuiState) -> (u8, u64) {
+    if s.overlays.items.len() == 0 {
+        return (0, 0);
+    }
+    top := &s.overlays.items[s.overlays.items.len() - 1];
+    sel := picker_of(top);
+    match top {
+        .ApprovalModal(_) => { return (1, sel); },
+        .SessionPicker(_) => { return (2, sel); },
+        .ModelPicker(_) => { return (3, sel); },
+        .CommandPalette(_) => { return (4, sel); },
+        .HelpModal => { return (5, sel); },
+        .UndoModal(_) => { return (6, sel); },
+        .PairingQrModal => { return (7, sel); },
+        .TeamDrawer => { return (8, sel); },
+        .None => { return (0, 0); }
+    }
+}
+
+pub fn model_rows(m: &Model) -> u8[][] {
+    mut rows := u8[][];
+    for name in &m.models {
+        rows.push(name.copy());
+    }
+    if rows.len() == 0 {
+        rows.push(m.header.model.copy());
+    }
+    return rows;
+}
+
+pub fn undo_rows(m: &Model) -> u8[][] {
+    mut rows := u8[][];
+    for k in m.checkpoints.len() {
+        idx := m.checkpoints[k];
+        if idx < m.items.len() {
+            rows.push(m.items[idx].text.copy());
+        }
+    }
+    if rows.len() == 0 {
+        rows.push("(nothing to undo)".bytes().copy());
+    }
+    return rows;
+}
+
+fn draw_overlay(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::TuiState) {
+    (tag, sel) := top_overlay(s);
+    if tag == 1 {
+        draw_approval(grid, m);
+    } else if tag == 2 {
+        draw_list_panel(grid, " Sessions ", &session_rows(m), sel);
+    } else if tag == 3 {
+        draw_list_panel(grid, " Model ", &model_rows(m), sel);
+    } else if tag == 4 {
+        draw_list_panel(grid, " Commands ", &slash_help(), sel);
+    } else if tag == 5 {
+        draw_list_panel(grid, " Commands ", &slash_help(), 9999);
+    } else if tag == 6 {
+        draw_list_panel(grid, " Undo to ", &undo_rows(m), sel);
+    } else if tag == 7 {
+        draw_pairing(grid, m);
+    } else if tag == 8 {
+        draw_team(grid, m, s);
+    }
+}
+
+fn overlay_is_modal(s: &tui_state::TuiState) -> bool {
+    if s.overlays.items.len() == 0 {
+        return false;
+    }
+    match &s.overlays.items[s.overlays.items.len() - 1] {
+        .TeamDrawer => { return false; },
+        _ => { return true; }
+    }
+}
+
+// ---- the frame ----
+
+// Draws the dirty regions of `s` into `grid.next` and returns the region bits drawn (0 when the
+// state is clean: nothing is touched and the next diff writes zero bytes).
+pub fn draw(grid: &mut tui_term::CellGrid, s: &mut tui_state::TuiState, m: &mut Model) -> u8 {
+    lay := compute_layout(grid.cols(), grid.rows(), s);
+    if lay != m.layout {
+        m.layout = lay;
+        s.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+    }
+    if s.dirty.is_clean() {
+        return 0;
+    }
+    d := s.dirty.take();
+    full := d.has(tui_state::DIRTY_FULL_REDRAW);
+    if full {
+        grid.fill(0, 0, grid.cols(), grid.rows(), tui_term::PLAIN);
+    }
+    s.viewport.begin_hits();
+    if d.has(tui_state::DIRTY_TRANSCRIPT) {
+        draw_transcript(grid, m, s);
+    }
+    push_transcript_hits(m, s);
+    follow_changed := s.viewport.follow_tail != m.drawn_follow;
+    m.drawn_follow = s.viewport.follow_tail;
+    if d.has(tui_state::DIRTY_STATUS) || follow_changed {
+        draw_header(grid, m, s);
+        draw_status(grid, m, s);
+        draw_footer(grid, m, s);
+    } else {
+        // Keep the header/status hit regions current without redrawing.
+        mut scratch := tui_term::CellGrid::new(grid.cols(), grid.rows());
+        draw_header(&mut scratch, m, s);
+        draw_status(&mut scratch, m, s);
+    }
+    modal := overlay_is_modal(s);
+    if d.has(tui_state::DIRTY_COMPOSER) || d.has(tui_state::DIRTY_CURSOR) {
+        draw_composer(grid, m, s, !modal);
+    }
+    if modal {
+        grid.next.cursor.visible = false;
+    }
+    if s.overlays.is_open() && (d.bits != 0) {
+        draw_overlay(grid, m, s);
+    }
+    return d.bits;
+}
+
+// ---- mouse helpers (§4) ----
+
+// Lines per wheel event: clamp(ceil(viewport_h / 8), 1, 9).
+pub fn wheel_step_lines(viewport_h: u64) -> u64 {
+    return ((viewport_h + 7) / 8).max(1).min(9);
+}
+
+pub const WHEEL_MAX_PENDING: i64 = 160;
+pub const SCROLL_FRAME_MS: u64 = 16;
+
+// Queued wheel scroll, eased over 16 ms frames: ceil(remaining / 8) lines a frame, 1..8.
+// Positive is up.
+pub struct WheelEasing {
+    pub remaining: i64
+}
+
+impl WheelEasing {
+    pub fn new() -> WheelEasing {
+        return WheelEasing { remaining: 0 };
+    }
+    pub fn queue(&mut self, up: bool, repetitions: u64, viewport_h: u64) {
+        n := (wheel_step_lines(viewport_h) * repetitions.max(1)).i64();
+        mut r := self.remaining;
+        if up {
+            if r < 0 {
+                r = 0;
+            }
+            r += n;
+        } else {
+            if r > 0 {
+                r = 0;
+            }
+            r -= n;
+        }
+        self.remaining = r.max(0 - WHEEL_MAX_PENDING).min(WHEEL_MAX_PENDING);
+    }
+    pub fn is_active(&self) -> bool {
+        return self.remaining != 0;
+    }
+    pub fn cancel(&mut self) {
+        self.remaining = 0;
+    }
+    // Lines to scroll this frame (positive up).
+    pub fn step(&mut self) -> i64 {
+        r := self.remaining;
+        if r == 0 {
+            return 0;
+        }
+        mag := if r < 0 { 0 - r } else { r };
+        n := ((mag + 7) / 8).max(1).min(8).min(mag);
+        if r < 0 {
+            self.remaining = r + n;
+            return 0 - n;
+        }
+        self.remaining = r - n;
+        return n;
+    }
+}
+
+// Display column -> byte offset in a line of text.
+fn byte_at_col(s: &[u8], col: u64) -> u64 {
+    mut w: u64 = 0;
+    mut i: u64 = 0;
+    while i < s.len() {
+        if w >= col {
+            return i;
+        }
+        d := tui_term::decode_utf8(s, i);
+        if d.len == 0 {
+            break;
+        }
+        w += tui_term::char_width(d.cp);
+        i += d.len;
+    }
+    return s.len();
+}
+
+// The text a selection covers in `lines` (absolute line `base` is `lines[0]`), rows joined by
+// `\n`, trailing spaces of each row dropped.
+pub fn selection_text(lines: &u8[][], base: u64, sel: &tui_state::Selection) -> u8[] {
+    mut a := sel.anchor;
+    mut b := sel.extent;
+    if (b.line < a.line) || ((b.line == a.line) && (b.col < a.col)) {
+        t := a;
+        a = b;
+        b = t;
+    }
+    mut out := u8[];
+    mut ln := a.line;
+    while ln <= b.line {
+        if (ln >= base) && (ln - base < lines.len()) {
+            text := &lines[ln - base];
+            lo := if ln == a.line { byte_at_col(text, a.col.u64()) } else { 0 };
+            hi := if ln == b.line { byte_at_col(text, b.col.u64() + 1) } else { text.len() };
+            if hi > lo {
+                out.append(text[lo..hi].trim_end());
+            }
+        }
+        if ln != b.line {
+            out.push(10);
+        }
+        ln += 1;
+    }
+    return out;
+}
+
+pub const OSC52_MAX_RAW: u64 = 100000;
+
+pub fn base64(data: &[u8]) -> u8[] {
+    alphabet := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".bytes();
+    mut out := u8[];
+    mut i: u64 = 0;
+    while i + 3 <= data.len() {
+        n := (data[i].u64() << 16) | (data[i + 1].u64() << 8) | data[i + 2].u64();
+        out.push(alphabet[(n >> 18) & 63]);
+        out.push(alphabet[(n >> 12) & 63]);
+        out.push(alphabet[(n >> 6) & 63]);
+        out.push(alphabet[n & 63]);
+        i += 3;
+    }
+    rest := data.len() - i;
+    if rest == 1 {
+        n := data[i].u64() << 16;
+        out.push(alphabet[(n >> 18) & 63]);
+        out.push(alphabet[(n >> 12) & 63]);
+        out.append("==");
+    } else if rest == 2 {
+        n := (data[i].u64() << 16) | (data[i + 1].u64() << 8);
+        out.push(alphabet[(n >> 18) & 63]);
+        out.push(alphabet[(n >> 12) & 63]);
+        out.push(alphabet[(n >> 6) & 63]);
+        out.push(61);
+    }
+    return out;
+}
+
+// OSC 52 clipboard write: `ESC ] 52 ; c ; BASE64 BEL`, wrapped for tmux as
+// `ESC P tmux; ESC ESC ] 52 ; c ; BASE64 BEL ESC \`. At most 100 000 raw bytes are sent (cut on
+// a UTF-8 boundary).
+pub fn osc52(data: &[u8], tmux: bool) -> u8[] {
+    mut n := data.len().min(OSC52_MAX_RAW);
+    while (n > 0) && (n < data.len()) && ((data[n] & 192) == 128) {
+        n -= 1;
+    }
+    payload := base64(data[0..n]);
+    mut out := u8[];
+    if tmux {
+        out.append("\x1bPtmux;\x1b\x1b]52;c;");
+        out.append(&payload);
+        out.append("\x07\x1b\\");
+    } else {
+        out.append("\x1b]52;c;");
+        out.append(&payload);
+        out.push(7);
+    }
+    return out;
+}
+
+// ---- terminal images (§3.11) ----
+
+// The graphics protocol to use: `requested` (kitty|iterm2|sixel|halfblock) or detected from
+// TERM / TERM_PROGRAM; half-block when nothing better is known.
+pub fn detect_image_protocol(requested: &[u8], term: &[u8], term_program: &[u8]) -> ffi_media::BorgImgProtocol {
+    mut req := requested.copy();
+    req.push(0);
+    mut t := term.copy();
+    t.push(0);
+    mut tp := term_program.copy();
+    tp.push(0);
+    return protocol_of(detect_raw(&req, &t, &tp));
+}
+
+// Each argument is NUL-terminated; a lone NUL is absent.
+fn detect_raw(req: &[u8], t: &[u8], tp: &[u8]) -> i32 {
+    mut p: i32 = 0;
+    unsafe {
+        a := if req.len() > 1 { req.cptr() } else { CPtr::null() };
+        b := if t.len() > 1 { t.cptr() } else { CPtr::null() };
+        c := if tp.len() > 1 { tp.cptr() } else { CPtr::null() };
+        p = ffi_media::borg_img_detect(a, b, c, CPtr::null(), 0).i32();
+    }
+    return p;
+}
+
+pub fn protocol_of(p: i32) -> ffi_media::BorgImgProtocol {
+    if p == 1 {
+        return .Kitty;
+    } else if p == 2 {
+        return .Iterm2;
+    } else if p == 3 {
+        return .Sixel;
+    }
+    return .Halfblock;
+}
+
+pub fn protocol_name(p: ffi_media::BorgImgProtocol) -> u8[] {
+    mut out := u8[];
+    unsafe {
+        out = ffi_media::borg_img_protocol_name(p).to_bytes();
+    }
+    return out;
+}
+
+// The escape bytes that draw an encoded image (PNG/JPEG/WebP/GIF) into `cols`×`rows` cells with
+// `p`; empty when it cannot be decoded (the placeholder tile stays).
+pub fn image_escape(data: &[u8], p: ffi_media::BorgImgProtocol, cols: u32, rows: u32) -> u8[] {
+    mut buf: ffi_media::BorgBuf;
+    mut oc := ffi_media::U32Out { val: 0 };
+    mut orow := ffi_media::U32Out { val: 0 };
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_media::borg_img_render(data, p, cols, rows, 10, 20, 1310740, &mut buf, &mut oc, &mut orow);
+    }
+    if rc != ffi_media::BORG_OK {
+        return u8[];
+    }
+    return ffi_media::take_buf(&mut buf);
+}

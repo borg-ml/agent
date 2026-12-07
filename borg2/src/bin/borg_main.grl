@@ -1,0 +1,606 @@
+module borg_main;
+use strings;
+use env;
+use process;
+use fs;
+use time;
+use tui_term;
+use tui_widgets;
+use tui_app;
+use ffi_client;
+use ffi_sys;
+use ffi_media;
+use ffi_push;
+
+// `borg`: the Borg 2.0 terminal client. The TUI talks to borgd over the local socket through
+// borg_client; the subcommands are thin diagnostics and dispatchers to sibling binaries.
+
+const VERSION: string = "2.0.0-dev";
+
+fn help() {
+    println(f"borg {VERSION} - Borg 2.0 terminal client
+
+Usage:
+  borg [PROMPT]                   open the TUI (and send PROMPT)
+  borg --session <uuid>           open a session
+  borg --connect <unix-path>      use this borgd socket (unix:PATH or /PATH)
+  borg --pair <borg-pair://v2/..> first contact with a host from its pairing URI
+  borg --db <path>                client cache database
+  borg pair [--decode <uri>] [--json]   show what a pairing URI contains
+  borg doctor [--json]            check libraries, terminal and borgd
+  borg status                     is the local borgd running?
+  borg capture [ARGS...]          run borg-capture
+  borg migrate [ARGS...]          migrate Borg 1 data to v2
+  borg --version | --help");
+}
+
+fn text(b: &[u8]) -> string {
+    return b.to_text_lossy();
+}
+
+fn until_nul(b: &[u8]) -> u8[] {
+    mut out := u8[];
+    for c in b {
+        if c == 0 {
+            break;
+        }
+        out.push(c);
+    }
+    return out;
+}
+
+fn json_str(out: &mut u8[], s: &[u8]) {
+    out.push(34);
+    for c in s {
+        if (c == 34) || (c == 92) {
+            out.push(92);
+            out.push(c);
+        } else if c < 32 {
+            out.append("\\u00");
+            out.push("0123456789abcdef".bytes()[(c >> 4).u64()]);
+            out.push("0123456789abcdef".bytes()[(c & 15).u64()]);
+        } else {
+            out.push(c);
+        }
+    }
+    out.push(34);
+}
+
+fn dir_of(path: &[u8]) -> u8[] {
+    mut i := path.len();
+    while (i > 0) && (path[i - 1] != 47) {
+        i -= 1;
+    }
+    if i <= 1 {
+        return if i == 1 { "/".bytes().copy() } else { ".".bytes().copy() };
+    }
+    return path[0..i - 1].copy();
+}
+
+fn sibling(name: &[u8]) -> u8[] {
+    mut p := dir_of(&process::executable());
+    p.push(47);
+    p.append(name);
+    return p;
+}
+
+// ---- process spawning (borg_proc_spawn) ----
+
+fn le64(out: &mut u8[], v: u64) {
+    for k in 8 {
+        out.push(((v >> (8 * k)) & 255).wrap_u8());
+    }
+}
+
+// Spawns `argv[0]` with `argv`; stdio inherited unless `detached` (new session, stdio null).
+fn spawn(argv: &u8[][], detached: bool) -> ffi_sys::BorgProc? {
+    mut strs := u8[][];
+    for a in argv {
+        mut s := a.copy();
+        s.push(0);
+        strs.push(s);
+    }
+    // NULL-terminated `const char *argv[]`; `strs` outlives the call.
+    mut ptrs := u8[];
+    unsafe {
+        for s in &strs {
+            le64(&mut ptrs, (&s[0]).ptr().addr() & 9223372036854775807);
+        }
+    }
+    le64(&mut ptrs, 0);
+    mut proc: ffi_sys::BorgProc;
+    mut rc: i32 = 0;
+    unsafe {
+        mode := if detached { ffi_sys::BORG_STDIO_NULL } else { ffi_sys::BORG_STDIO_INHERIT };
+        opts := ffi_sys::BorgSpawnOpts {
+            path: strs[0].cptr(),
+            argv: ptrs.cptr(),
+            envp: CPtr::null(),
+            cwd: CPtr::null(),
+            flags: if detached { ffi_sys::BORG_SPAWN_NEW_SESSION } else { 0 },
+            stdin_mode: mode,
+            stdout_mode: mode,
+            stderr_mode: mode,
+            rlimit_as_bytes: 0,
+            rlimit_nofile: 0
+        };
+        rc = ffi_sys::borg_proc_spawn(opts, &mut proc);
+    }
+    if rc != 0 {
+        return None;
+    }
+    return Some(proc);
+}
+
+// Waits for a spawned child; its exit code (128 + signal when killed).
+fn wait(proc: &ffi_sys::BorgProc) -> u64 {
+    loop {
+        mut st: ffi_sys::BorgExitStatus;
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_sys::borg_proc_try_wait(proc.id, &mut st);
+        }
+        if rc != 0 {
+            return 1;
+        }
+        if st.state == ffi_sys::BORG_PROC_EXITED {
+            return st.code.wrap_u64() & 255;
+        }
+        if st.state == ffi_sys::BORG_PROC_SIGNALED {
+            return 128 + (st.code.wrap_u64() & 127);
+        }
+        time::sleep_ms(20);
+    }
+}
+
+fn run_sibling(name: &[u8], rest: &u8[][]) -> u64 {
+    path := sibling(name);
+    if !fs::exists(&path) {
+        n := text(name);
+        p := text(&path);
+        println(f"borg: {n} not found next to this binary ({p})");
+        return 127;
+    }
+    mut argv := [path];
+    for a in rest {
+        argv.push(a.copy());
+    }
+    let Some(p) = spawn(&argv, false) else {
+        n := text(name);
+        println(f"borg: could not start {n}");
+        return 126;
+    };
+    return wait(&p);
+}
+
+// ---- borg pair ----
+
+fn pair(cli: &tui_app::Cli) -> u64 {
+    if cli.decode.len() == 0 {
+        println("usage: borg pair --decode <borg-pair://v2/...>");
+        println("Scan or paste the pairing URI that `borgd pair` shows on the host.");
+        return 2;
+    }
+    uri := cli.decode.trim().copy();
+    mut info: ffi_push::BorgPairInfo;
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_push::borg_pair_decode_uri(&uri, &mut info);
+    }
+    if rc != ffi_push::BORG_PUSH_OK {
+        why := text(&ffi_push::strerror(rc));
+        println(f"borg pair: invalid pairing URI: {why}");
+        return 1;
+    }
+    host_id := tui_app::format_uuid(&info.host_id);
+    root := tui_widgets::hex(&info.root_pubkey_sha256);
+    relay := until_nul(&info.relay_url);
+    lan := until_nul(&info.lan_hint);
+    tailscale := until_nul(&info.tailscale_hint);
+    label := until_nul(&info.host_label);
+    version := info.version;
+    suite := info.suite;
+    expires := info.expires_ms;
+    // The PSK is the pairing secret: never printed, wiped as soon as it is decoded.
+    unsafe {
+        ffi_push::borg_pair_info_wipe(&mut info);
+    }
+    mut wiped := true;
+    for b in info.psk {
+        wiped = wiped && (b == 0);
+    }
+    if cli.json {
+        mut out := "{\"version\":".bytes().copy();
+        tui_term::push_dec(&mut out, version.u64());
+        out.append(",\"suite\":");
+        tui_term::push_dec(&mut out, suite.u64());
+        out.append(",\"host_id\":");
+        json_str(&mut out, &host_id);
+        out.append(",\"root_pubkey_sha256\":");
+        json_str(&mut out, &root);
+        out.append(",\"host_label\":");
+        json_str(&mut out, &label);
+        out.append(",\"relay_url\":");
+        json_str(&mut out, &relay);
+        out.append(",\"lan_hint\":");
+        json_str(&mut out, &lan);
+        out.append(",\"tailscale_hint\":");
+        json_str(&mut out, &tailscale);
+        out.append(",\"expires_ms\":");
+        tui_term::push_dec(&mut out, expires);
+        out.append(",\"psk_wiped\":");
+        out.append(if wiped { "true" } else { "false" });
+        out.push(125);
+        println(text(&out));
+    } else {
+        println(f"pairing URI v{version} (suite {suite})");
+        l := text(&label);
+        h := text(&host_id);
+        r := text(&root);
+        println(f"  host      {l}");
+        println(f"  host id   {h}");
+        println(f"  root key  sha256:{r}");
+        if relay.len() != 0 {
+            v := text(&relay);
+            println(f"  relay     {v}");
+        }
+        if lan.len() != 0 {
+            v := text(&lan);
+            println(f"  lan       {v}");
+        }
+        if tailscale.len() != 0 {
+            v := text(&tailscale);
+            println(f"  tailscale {v}");
+        }
+        println(f"  expires   {expires} (unix ms)");
+        println(if wiped { "  psk       (secret, wiped)" } else { "  psk       (secret, NOT wiped)" });
+        println("Connect with: borg --pair <uri>");
+    }
+    return 0;
+}
+
+// ---- borg doctor ----
+
+struct Check {
+    name: u8[],
+    ok: bool,
+    required: bool,
+    detail: u8[]
+}
+
+fn check(checks: &mut Check[], name: &[u8], ok: bool, required: bool, detail: &[u8]) {
+    checks.push(Check { name: name.copy(), ok: ok, required: required, detail: detail.copy() });
+}
+
+fn doctor(cli: &tui_app::Cli) -> u64 {
+    mut checks := Check[];
+    mut sys_abi: u32 = 0;
+    mut media_abi: i32 = 0;
+    unsafe {
+        sys_abi = ffi_sys::borg_sys_abi_version();
+        media_abi = ffi_media::borg_media_abi_version();
+    }
+    want_sys := ffi_sys::BORG_SYS_ABI_VERSION;
+    want_media := ffi_media::BORG_MEDIA_ABI_VERSION;
+    sys_detail := f"{sys_abi} (expected {want_sys})";
+    media_detail := f"{media_abi} (expected {want_media})";
+    check(&mut checks, "borg_sys abi", sys_abi == want_sys, true, sys_detail.bytes());
+    check(&mut checks, "borg_media abi", media_abi == want_media, true, media_detail.bytes());
+    // borg_client and borg_push export no version symbol: probe a pure call of each.
+    id := tui_app::new_cmd_id(1700000000000);
+    client_ok := (id.len() == 16) && ((id[6] >> 4) == 7) && (ffi_client::strerror(ffi_client::BORG_CLIENT_ERR_AUTH).len() != 0);
+    check(&mut checks, "borg_client", client_ok, true, if client_ok { "linked (uuidv7, strerror)" } else { "probe failed" });
+    mut b64: u64 = 0;
+    unsafe {
+        b64 = ffi_push::borg_b64url_encoded_len(32);
+    }
+    check(&mut checks, "borg_push", b64 == 43, true, if b64 == 43 { "linked (b64url)" } else { "probe failed" });
+    mut tty_in: i32 = 0;
+    mut tty_out: i32 = 0;
+    unsafe {
+        tty_in = ffi_sys::borg_tty_is_tty(0);
+        tty_out = ffi_sys::borg_tty_is_tty(1);
+    }
+    term := process::var("TERM") ?? u8[];
+    borg_tui := process::var("BORG_TUI") ?? u8[];
+    rich := tui_term::rich_tui_allowed(&term, &borg_tui);
+    mut tty_detail := "stdin ".bytes().copy();
+    tty_detail.append(if tty_in == 1 { "tty" } else { "not a tty" });
+    tty_detail.append(", stdout ");
+    tty_detail.append(if tty_out == 1 { "tty" } else { "not a tty" });
+    tty_detail.append(", TERM=");
+    tty_detail.append(&term);
+    check(&mut checks, "terminal", rich, false, &tty_detail);
+    term_program := process::var("TERM_PROGRAM") ?? u8[];
+    requested := process::var("BORG_IMAGE_PROTOCOL") ?? u8[];
+    proto := tui_widgets::detect_image_protocol(&requested, &term, &term_program);
+    check(&mut checks, "image protocol", true, false, &tui_widgets::protocol_name(proto));
+    sock := tui_app::borgd_socket();
+    alive := tui_app::socket_alive(&sock);
+    mut sock_detail := sock.copy();
+    sock_detail.append(if alive { " (accepting)" } else { " (not running)" });
+    check(&mut checks, "borgd socket", alive, false, &sock_detail);
+    cfg := tui_app::config_dir();
+    mut have_identity := true;
+    for f in ["device.key", "host.pub", "psk"] {
+        mut p := cfg.copy();
+        p.push(47);
+        p.append(f);
+        have_identity = have_identity && fs::exists(&p);
+    }
+    mut cfg_detail := cfg.copy();
+    cfg_detail.append(if have_identity { " (paired)" } else { " (not paired)" });
+    check(&mut checks, "config", have_identity, false, &cfg_detail);
+    db := if cli.db.len() != 0 { cli.db.copy() } else { tui_app::default_db() };
+    check(&mut checks, "client db", true, false, &db);
+    d := tui_app::Dictation::probe();
+    dict_detail := if d.available { "ready".bytes().copy() } else { d.reason.copy() };
+    check(&mut checks, "dictation", d.available, false, &dict_detail);
+    mut failed := false;
+    for c in &checks {
+        if c.required && !c.ok {
+            failed = true;
+        }
+    }
+    if cli.json {
+        mut out := "{\"ok\":".bytes().copy();
+        out.append(if failed { "false" } else { "true" });
+        out.append(",\"version\":");
+        json_str(&mut out, VERSION.bytes());
+        out.append(",\"checks\":[");
+        for i, c in &checks {
+            if i != 0 {
+                out.push(44);
+            }
+            out.append("{\"name\":");
+            json_str(&mut out, &c.name);
+            out.append(",\"ok\":");
+            out.append(if c.ok { "true" } else { "false" });
+            out.append(",\"required\":");
+            out.append(if c.required { "true" } else { "false" });
+            out.append(",\"detail\":");
+            json_str(&mut out, &c.detail);
+            out.push(125);
+        }
+        out.append("]}");
+        println(text(&out));
+    } else {
+        println(f"borg doctor ({VERSION})");
+        for c in &checks {
+            mark := if c.ok { "ok  " } else if c.required { "FAIL" } else { "warn" };
+            name := text(&tui_widgets::pad_to(&c.name, 16));
+            detail := text(&c.detail);
+            println(f"  {mark} {name} {detail}");
+        }
+    }
+    return if failed { 1 } else { 0 };
+}
+
+// ---- borg status ----
+
+fn status() -> u64 {
+    sock := tui_app::borgd_socket();
+    if tui_app::socket_alive(&sock) {
+        s := text(&sock);
+        println(f"borgd: running ({s})");
+        return 0;
+    }
+    s := text(&sock);
+    println(f"borgd: not running ({s})");
+    return 1;
+}
+
+// ---- borg migrate ----
+
+fn migrate(rest: &u8[][]) -> u64 {
+    exe_dir := dir_of(&process::executable());
+    mut candidates := u8[][];
+    mut a := exe_dir.copy();
+    a.append("/../../tools/migrate_v1_to_v2.py");
+    candidates.push(a);
+    mut b := exe_dir.copy();
+    b.append("/../tools/migrate_v1_to_v2.py");
+    candidates.push(b);
+    for c in &candidates {
+        if fs::exists(c) {
+            mut argv := ["/usr/bin/env".bytes().copy(), "python3".bytes().copy(), c.copy()];
+            for r in rest {
+                argv.push(r.copy());
+            }
+            let Some(p) = spawn(&argv, false) else {
+                println("borg migrate: could not start python3");
+                return 126;
+            };
+            return wait(&p);
+        }
+    }
+    first := text(&candidates[0]);
+    println(f"borg migrate: tools/migrate_v1_to_v2.py not found (looked in {first})");
+    return 1;
+}
+
+// ---- TUI ----
+
+// Starts the sibling borgd when the local socket does not answer, then waits up to 3 s for it.
+fn ensure_borgd(sock: &[u8]) -> bool {
+    if tui_app::socket_alive(sock) {
+        return true;
+    }
+    path := sibling("borgd");
+    if !fs::exists(&path) {
+        return false;
+    }
+    argv := [path];
+    if spawn(&argv, true).is_none() {
+        return false;
+    }
+    for k in 30 {
+        _ := k;
+        time::sleep_ms(100);
+        if tui_app::socket_alive(sock) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn vec_of(a: &[u8]) -> u8[] {
+    return a.copy();
+}
+
+fn read_file(dir: &[u8], name: &[u8]) -> u8[] {
+    mut p := dir.copy();
+    p.push(47);
+    p.append(name);
+    return fs::read(&p) ?? u8[];
+}
+
+// Opens the client cache with this device's identity; 0 and a reason when it cannot.
+fn open_client(cli: &tui_app::Cli) -> (u64, u8[]) {
+    cfg := tui_app::config_dir();
+    device := read_file(&cfg, "device.key");
+    if device.len() == 0 {
+        mut why := "not paired: no device identity in ".bytes().copy();
+        why.append(&cfg);
+        return (0, why);
+    }
+    db := if cli.db.len() != 0 { cli.db.copy() } else { tui_app::default_db() };
+    db_dir := tui_app::cstring(&dir_of(&db));
+    unsafe {
+        ffi_sys::borg_fs_mkdir_p(db_dir.cstr(), 448);
+    }
+    db_c := tui_app::cstring(&db);
+    version := tui_app::cstring(f"borg/{VERSION}".bytes());
+    mut out := ffi_client::PtrOut { val: 0 };
+    mut rc: i32 = 0;
+    if cli.pair_uri.len() != 0 {
+        mut info: ffi_push::BorgPairInfo;
+        unsafe {
+            rc = ffi_push::borg_pair_decode_uri(&cli.pair_uri, &mut info);
+        }
+        if rc != ffi_push::BORG_PUSH_OK {
+            return (0, "invalid pairing URI".bytes().copy());
+        }
+        host_id := vec_of(&info.host_id);
+        root := vec_of(&info.root_pubkey_sha256);
+        psk := vec_of(&info.psk);
+        unsafe {
+            ffi_push::borg_pair_info_wipe(&mut info);
+        }
+        mut cfgc := ffi_client::config();
+        cfgc.identity_private_len = device.len();
+        cfgc.platform = 5;
+        unsafe {
+            cfgc.db_path = db_c.cptr();
+            cfgc.identity_private = device.cptr();
+            cfgc.psk = psk.cptr();
+            cfgc.client_version = version.cptr();
+            rc = ffi_client::borg_client_new_pairing(cfgc, host_id.cptr(), root.cptr(), &mut out);
+        }
+    } else {
+        host := read_file(&cfg, "host.pub");
+        psk := read_file(&cfg, "psk");
+        if (host.len() == 0) || (psk.len() != 32) {
+            return (0, "not paired: run `borg --pair <uri>` or start borgd".bytes().copy());
+        }
+        mut cfgc := ffi_client::config();
+        cfgc.identity_private_len = device.len();
+        cfgc.server_identity_public_len = host.len();
+        cfgc.platform = 5;
+        unsafe {
+            cfgc.db_path = db_c.cptr();
+            cfgc.identity_private = device.cptr();
+            cfgc.server_identity_public = host.cptr();
+            cfgc.psk = psk.cptr();
+            cfgc.client_version = version.cptr();
+            rc = ffi_client::borg_client_new(cfgc, &mut out);
+        }
+    }
+    if rc != ffi_client::BORG_CLIENT_OK {
+        mut why := "client cache: ".bytes().copy();
+        why.append(&ffi_client::strerror(rc));
+        return (0, why);
+    }
+    return (out.val, u8[]);
+}
+
+fn tui(cli: &tui_app::Cli) -> u64 {
+    term := process::var("TERM") ?? u8[];
+    borg_tui := process::var("BORG_TUI") ?? u8[];
+    if !tui_term::rich_tui_allowed(&term, &borg_tui) {
+        println("borg: this terminal cannot run the TUI (TERM is dumb/unknown or BORG_TUI is off)");
+        return 2;
+    }
+    mut tty: i32 = 0;
+    unsafe {
+        tty = ffi_sys::borg_tty_is_tty(0);
+    }
+    if tty != 1 {
+        println("borg: stdin is not a terminal");
+        return 2;
+    }
+    mut reason := u8[];
+    mut sock := tui_app::borgd_socket();
+    if cli.connect.len() != 0 {
+        if cli.connect.starts_with("unix:") {
+            sock = cli.connect[5..cli.connect.len()].copy();
+        } else if cli.connect.starts_with("/") {
+            sock = cli.connect.copy();
+        } else {
+            reason = "remote --connect URLs need the relay transport; using the local socket".bytes().copy();
+        }
+    } else if !ensure_borgd(&sock) {
+        reason = "borgd is not running (offline)".bytes().copy();
+    }
+    (client, why) := open_client(cli);
+    if (client == 0) && (reason.len() == 0) {
+        reason = why;
+    }
+    mut pairing := tui_widgets::PairingView::empty();
+    pairing.status = if client == 0 { "not paired".bytes().copy() } else { "paired".bytes().copy() };
+    cwd := process::var("PWD") ?? "/".bytes().copy();
+    screen := process::var("BORG_TUI_SCREEN") ?? u8[];
+    opts := tui_app::RunOptions {
+        client: client,
+        session_id: tui_app::parse_uuid(&cli.session) ?? u8[],
+        socket_path: sock,
+        prompt: cli.prompt.copy(),
+        cwd: cwd,
+        alt_screen: screen != "inline",
+        pairing: pairing,
+        offline_reason: reason
+    };
+    code := tui_app::run(opts);
+    if client != 0 {
+        unsafe {
+            ffi_client::borg_client_free(client);
+        }
+    }
+    return code.wrap_u64() & 255;
+}
+
+fn main() -> u64 {
+    all := env::args();
+    mut args := u8[][];
+    for i, a in &all {
+        if i != 0 {
+            args.push(a.bytes().copy());
+        }
+    }
+    cli := tui_app::parse_cli(&args);
+    match cli.command {
+        .Help => { help(); return 0; },
+        .Version => { println(f"borg {VERSION} (grail 0.4.0)"); return 0; },
+        .Error => {
+            e := text(&cli.error);
+            println(f"borg: {e} (see borg --help)");
+            return 2;
+        },
+        .Pair => { return pair(&cli); },
+        .Doctor => { return doctor(&cli); },
+        .Status => { return status(); },
+        .Capture => { return run_sibling("borg-capture", &cli.rest); },
+        .Migrate => { return migrate(&cli.rest); },
+        .Tui => { return tui(&cli); }
+    }
+}

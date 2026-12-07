@@ -1,0 +1,2488 @@
+module tui_app;
+use strings;
+use process;
+use fs;
+use tui_term;
+use tui_state;
+use tui_markdown;
+use tui_widgets;
+use borg_proto;
+use ffi_client;
+use ffi_sys;
+use ffi_media;
+use ffi_push;
+
+// The Borg TUI runtime: an `AppController` that turns terminal input and `borg_client` events
+// into state changes and Borg Protocol v2 commands, and a zero-idle-CPU loop over `poll(2)` that
+// drives it against a real tty. The controller has no I/O of its own: commands queue in
+// `outbox`, clipboard writes in `clipboard`, and `frame` returns the bytes to write, so every
+// transition can be driven headless.
+
+extern "C" lib "c" as "poll" fn c_poll(fds: CMutPtr, count: u64, timeout: i32) -> i32;
+extern "C" lib "c" as "read" fn c_read(fd: i32, buf: &mut [u8]) -> i64;
+extern "C" lib "c" as "strlen" fn c_strlen(p: CMutPtr) -> u64;
+
+// ---- client events ----
+
+// A `BorgClientEvent` copied out of the client (its Cap'n Proto payload included), so it stays
+// valid after the next poll.
+pub struct ClientEvent {
+    pub type: u32,
+    pub state: u32,
+    pub prev_state: u32,
+    pub status: i32,
+    pub kind: u32,
+    pub risk: u32,
+    pub ack_status: u32,
+    pub route: u32,
+    pub link_gen: u64,
+    pub seq: u64,
+    pub block_id: u64,
+    pub turn_id: u64,
+    pub session_id: u8[],
+    pub approval_id: u8[],
+    pub cmd_id: u8[],
+    pub result_id: u8[],
+    pub capnp: u8[]
+}
+
+impl ClientEvent {
+    pub fn new(type: u32) -> ClientEvent {
+        return ClientEvent { type: type, state: 0, prev_state: 0, status: 0, kind: 0, risk: 0, ack_status: 0, route: 0, link_gen: 0, seq: 0, block_id: 0, turn_id: 0, session_id: u8[], approval_id: u8[], cmd_id: u8[], result_id: u8[], capnp: u8[] };
+    }
+}
+
+fn id16(a: [16]u8) -> u8[] {
+    mut out := u8[];
+    for k in 16 {
+        out.push(a[k]);
+    }
+    return out;
+}
+
+pub fn event_from_ffi(ev: &ffi_client::BorgClientEvent) -> ClientEvent {
+    mut out := ClientEvent::new(ev.type);
+    out.state = ev.state;
+    out.prev_state = ev.prev_state;
+    out.status = ev.status;
+    out.kind = ev.kind;
+    out.risk = ev.risk;
+    out.ack_status = ev.ack_status;
+    out.route = ev.route;
+    out.link_gen = ev.link_gen;
+    out.seq = ev.seq;
+    out.block_id = ev.block_id;
+    out.turn_id = ev.turn_id;
+    out.session_id = id16(ev.session_id);
+    out.approval_id = id16(ev.approval_id);
+    out.cmd_id = id16(ev.cmd_id);
+    out.result_id = id16(ev.result_id);
+    if ev.capnp_len != 0 {
+        unsafe {
+            out.capnp = ev.capnp.to_vec<u8>(ev.capnp_len);
+        }
+    }
+    return out;
+}
+
+// ---- command encoding (borg_proto v2) ----
+
+// A command for `borg_client_enqueue_command`: kind, clientCmdId (empty for non-mutating kinds)
+// and the framed Cap'n Proto message.
+pub struct Outgoing {
+    pub kind: u32,
+    pub cmd_id: u8[],
+    pub capnp: u8[]
+}
+
+fn kind_u64(k: borg_proto::Kind) -> u64 {
+    return k.u8().u64();
+}
+
+// A fresh RFC 9562 UUIDv7 command id.
+pub fn new_cmd_id(now_ms: u64) -> u8[] {
+    mut id := u8[0; 16];
+    unsafe {
+        ffi_client::borg_client_generate_uuidv7(id.cptr_mut(), now_ms);
+    }
+    return id;
+}
+
+fn finish(b: &mut borg_proto::Builder, kind: borg_proto::Kind) -> borg_proto::Status!u8[] {
+    b.finish(kind_u64(kind))?;
+    return b.bytes().copy();
+}
+
+pub fn encode_send_prompt(cmd_id: &[u8], session: &[u8], text: &[u8]) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::SendPromptBuilder::init_root(&mut b)?;
+    r.set_client_cmd_id(&mut b, cmd_id)?;
+    r.set_session_id(&mut b, session)?;
+    r.set_text(&mut b, text)?;
+    return finish(&mut b, .SendPrompt);
+}
+
+pub fn encode_steer_turn(cmd_id: &[u8], session: &[u8], turn_id: u64, text: &[u8]) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::SteerTurnBuilder::init_root(&mut b)?;
+    r.set_client_cmd_id(&mut b, cmd_id)?;
+    r.set_session_id(&mut b, session)?;
+    r.set_turn_id(&mut b, turn_id)?;
+    r.set_text(&mut b, text)?;
+    return finish(&mut b, .SteerTurn);
+}
+
+pub fn encode_cancel_turn(cmd_id: &[u8], session: &[u8], turn_id: u64?) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::CancelTurnBuilder::init_root(&mut b)?;
+    r.set_client_cmd_id(&mut b, cmd_id)?;
+    r.set_session_id(&mut b, session)?;
+    match turn_id {
+        Some(t) => {
+            r.set_has_turn_id(&mut b, true)?;
+            r.set_turn_id(&mut b, t)?;
+        },
+        None => {}
+    }
+    return finish(&mut b, .CancelTurn);
+}
+
+// `token` is the exact `ApprovalRequested.confirmationToken`, echoed byte for byte.
+pub fn encode_approve_action(cmd_id: &[u8], session: &[u8], approval_id: &[u8], decision: u16, token: &[u8]) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::ApproveActionBuilder::init_root(&mut b)?;
+    r.set_client_cmd_id(&mut b, cmd_id)?;
+    r.set_session_id(&mut b, session)?;
+    r.set_approval_id(&mut b, approval_id)?;
+    r.set_decision(&mut b, borg_proto::ApprovalDecision(decision))?;
+    r.set_confirmation_token(&mut b, token)?;
+    return finish(&mut b, .ApproveAction);
+}
+
+pub fn encode_create_session(cmd_id: &[u8], cwd: &[u8], title: &[u8], model: &[u8]) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::CreateSessionBuilder::init_root(&mut b)?;
+    r.set_client_cmd_id(&mut b, cmd_id)?;
+    r.set_cwd(&mut b, cwd)?;
+    if title.len() != 0 {
+        r.set_title(&mut b, title)?;
+    }
+    if model.len() != 0 {
+        r.set_model(&mut b, model)?;
+    }
+    return finish(&mut b, .CreateSession);
+}
+
+// SubscribeSession is driven by the client engine (`borg_client_subscribe`); this encoding is
+// the same message, for tests and other transports.
+pub fn encode_subscribe(session: &[u8], from_seq: u64?) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::SubscribeSessionBuilder::init_root(&mut b)?;
+    r.set_session_id(&mut b, session)?;
+    r.set_want_snapshot(&mut b, true)?;
+    match from_seq {
+        Some(s) => {
+            r.set_has_from_seq(&mut b, true)?;
+            r.set_from_seq(&mut b, s)?;
+        },
+        None => {}
+    }
+    return finish(&mut b, .SubscribeSession);
+}
+
+pub fn encode_undo_to(cmd_id: &[u8], session: &[u8], checkpoint: &[u8]) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::UndoToBuilder::init_root(&mut b)?;
+    r.set_client_cmd_id(&mut b, cmd_id)?;
+    r.set_session_id(&mut b, session)?;
+    r.set_checkpoint_id(&mut b, checkpoint)?;
+    return finish(&mut b, .UndoTo);
+}
+
+pub fn encode_redo_to(cmd_id: &[u8], session: &[u8], checkpoint: &[u8]) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::RedoToBuilder::init_root(&mut b)?;
+    r.set_client_cmd_id(&mut b, cmd_id)?;
+    r.set_session_id(&mut b, session)?;
+    r.set_checkpoint_id(&mut b, checkpoint)?;
+    return finish(&mut b, .RedoTo);
+}
+
+// Model switch: protocol v2 has no SwitchModel message; ConfigureSession carries the model and
+// effort of a session.
+pub fn encode_switch_model(cmd_id: &[u8], session: &[u8], model: &[u8], effort: &[u8]) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::ConfigureSessionBuilder::init_root(&mut b)?;
+    r.set_client_cmd_id(&mut b, cmd_id)?;
+    r.set_session_id(&mut b, session)?;
+    r.set_model(&mut b, model)?;
+    if effort.len() != 0 {
+        r.set_effort(&mut b, effort)?;
+    }
+    return finish(&mut b, .ConfigureSession);
+}
+
+pub fn encode_provide_secret(cmd_id: &[u8], session: &[u8], request_id: &[u8], secret: &[u8], remember: bool) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::ProvideSecretBuilder::init_root(&mut b)?;
+    r.set_client_cmd_id(&mut b, cmd_id)?;
+    r.set_session_id(&mut b, session)?;
+    r.set_request_id(&mut b, request_id)?;
+    r.set_secret(&mut b, secret)?;
+    r.set_remember(&mut b, remember)?;
+    return finish(&mut b, .ProvideSecret);
+}
+
+// Parses and fully validates a framed message of `kind` (lane taken from the schema).
+pub fn decode_message<a>(kind: borg_proto::Kind, bytes: &a [u8]) -> borg_proto::Status!borg_proto::Message<a> {
+    info := borg_proto::message_info(kind_u64(kind)) ?? return borg_proto::Status::ERR_KIND;
+    return borg_proto::decode_frame(kind_u64(kind), info.lane.u8().u64(), bytes);
+}
+
+// ---- RenderBlock -> transcript item ----
+
+// The `plan` extension widget payload: one item per line, `[x]` completed, `[~]` in progress,
+// `[!]` blocked, `[?]` awaiting review, `[ ]` pending.
+pub fn parse_plan(payload: &[u8]) -> tui_widgets::PlanEntry[] {
+    mut out := tui_widgets::PlanEntry[];
+    for raw in payload.lines() {
+        mut l := raw.trim();
+        if l.starts_with("- ") {
+            l = l[2..l.len()];
+        }
+        if (l.len() < 3) || (l[0] != 91) || (l[2] != 93) {
+            if l.len() != 0 {
+                out.push(tui_widgets::PlanEntry { text: l.copy(), status: tui_widgets::PLAN_PENDING });
+            }
+            continue;
+        }
+        c := l[1];
+        status := if (c == 120) || (c == 88) { tui_widgets::PLAN_COMPLETED } else if c == 126 { tui_widgets::PLAN_IN_PROGRESS } else if c == 33 { tui_widgets::PLAN_BLOCKED } else if c == 63 { tui_widgets::PLAN_AWAITING_REVIEW } else { tui_widgets::PLAN_PENDING };
+        out.push(tui_widgets::PlanEntry { text: l[3..l.len()].trim().copy(), status: status });
+    }
+    return out;
+}
+
+pub enum BlockEffect: u8 {
+    None = 0,
+    Item = 1,
+    Team = 2,
+    Health = 3,
+    Dictation = 4
+}
+
+pub fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms: u64) -> tui_widgets::Item? {
+    w := rb.which();
+    mut it := tui_widgets::Item::new(.Notice, block_id);
+    if w == borg_proto::RENDER_BLOCK_WHICH_MARKDOWN {
+        it = tui_widgets::Item::message(.Assistant, block_id, rb.markdown().text_bytes());
+    } else if w == borg_proto::RENDER_BLOCK_WHICH_THINKING {
+        t := rb.thinking();
+        it = tui_widgets::Item::new(.Thinking, block_id);
+        it.text = t.text_bytes().copy();
+        it.expanded = !t.collapsed() && false;
+        if t.has_duration_ms() {
+            it.elapsed_ms = t.duration_ms().u64();
+        }
+    } else if w == borg_proto::RENDER_BLOCK_WHICH_TOOL_CALL_CARD {
+        t := rb.tool_call_card();
+        it = tui_widgets::Item::tool(block_id, t.tool_name_bytes(), t.summary_bytes(), t.status().u16());
+        it.input = t.input_preview_bytes().copy();
+        it.output = t.output_preview_bytes().copy();
+        if t.has_exit_code() {
+            it.has_exit = true;
+            it.exit_code = t.exit_code();
+        }
+        if t.has_duration_ms() {
+            it.elapsed_ms = t.duration_ms().u64();
+        }
+    } else if w == borg_proto::RENDER_BLOCK_WHICH_DIFF_HUNK {
+        d := rb.diff_hunk();
+        it = tui_widgets::Item::new(.Diff, block_id);
+        it.label = d.path_bytes().copy();
+        it.text = d.unified_bytes().copy();
+    } else if w == borg_proto::RENDER_BLOCK_WHICH_IMAGE_REF {
+        im := rb.image_ref();
+        it = tui_widgets::Item::new(.Image, block_id);
+        it.label = im.mime_bytes().copy();
+        it.text = im.alt_bytes().copy();
+        it.img_w = im.width();
+        it.img_h = im.height();
+        it.ref_id = im.blob_id().copy();
+    } else if w == borg_proto::RENDER_BLOCK_WHICH_APPROVAL_CARD {
+        a := rb.approval_card();
+        mut t := "approval · ".bytes().copy();
+        t.append(a.title_bytes());
+        if a.has_decision() {
+            d := a.decision().u16();
+            t.append(if d == borg_proto::APPROVAL_DECISION_DENY { " · denied" } else { " · approved" });
+        }
+        it.text = t;
+        it.level = 1;
+    } else if w == borg_proto::RENDER_BLOCK_WHICH_UNDO_CHECKPOINT {
+        c := rb.undo_checkpoint();
+        it = tui_widgets::Item::new(.Checkpoint, block_id);
+        it.text = c.label_bytes().copy();
+        it.ref_id = c.checkpoint_id().copy();
+    } else if w == borg_proto::RENDER_BLOCK_WHICH_EXTENSION_WIDGET {
+        e := rb.extension_widget();
+        if e.widget_type_bytes() == "plan" {
+            it = tui_widgets::Item::new(.Plan, block_id);
+            it.plan = parse_plan(e.payload());
+        } else {
+            mut t := "[".bytes().copy();
+            t.append(e.extension_id_bytes());
+            t.append(" · ");
+            t.append(e.widget_type_bytes());
+            t.push(93);
+            it.text = t;
+        }
+    } else if w == borg_proto::RENDER_BLOCK_WHICH_SYSTEM_NOTICE {
+        n := rb.system_notice();
+        level := n.level().u16();
+        if level == 2 {
+            it = tui_widgets::Item::new(.Error, block_id);
+            it.label = n.code_bytes().copy();
+        }
+        it.text = n.text_bytes().copy();
+        it.level = level;
+    } else {
+        // subagentTree, dictationStatus, connectionHealth update chrome, not the transcript.
+        return None;
+    }
+    it.at_ms = at_ms;
+    it.touch();
+    return Some(it);
+}
+
+// ---- dictation (push-to-talk) ----
+
+// Local dictation through ffi_media: available only when a capture backend, the parakeet runtime
+// and its model are present; otherwise every request degrades to a notice.
+pub struct Dictation {
+    pub available: bool,
+    pub reason: u8[],
+    pub recording: bool,
+    pub started_ms: u64,
+    cap: u64,
+    samples: u8[],
+    rt: ffi_media::BorgDictRuntime
+}
+
+impl Dictation {
+    pub fn unavailable(reason: &[u8]) -> Dictation {
+        rt: ffi_media::BorgDictRuntime = ffi_media::BorgDictRuntime { model: .ParakeetV2, accel: .Auto, .. };
+        return Dictation { available: false, reason: reason.copy(), recording: false, started_ms: 0, cap: 0, samples: u8[], rt: rt };
+    }
+
+    // Discovers the runtime from the environment; never starts anything.
+    pub fn probe() -> Dictation {
+        mut d := Dictation::unavailable("dictation unavailable");
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_media::borg_dict_discover_env(&mut d.rt);
+        }
+        if rc != ffi_media::BORG_OK {
+            d.reason = "dictation unavailable: runtime not found".bytes().copy();
+            return d;
+        }
+        if d.rt.model_installed == 0 {
+            d.reason = "dictation unavailable: model not installed".bytes().copy();
+            return d;
+        }
+        if d.rt.runtime_installed == 0 {
+            d.reason = "dictation unavailable: runtime not installed".bytes().copy();
+            return d;
+        }
+        d.available = true;
+        d.reason.clear();
+        return d;
+    }
+
+    pub fn capture_fd(&self) -> i32 {
+        if !self.recording {
+            return -1;
+        }
+        mut fd: i32 = -1;
+        unsafe {
+            fd = ffi_media::borg_audio_capture_fd(self.cap);
+        }
+        return fd;
+    }
+
+    pub fn start(&mut self, now_ms: u64) -> u8[]? {
+        if !self.available {
+            return Some(self.reason.copy());
+        }
+        mut out := ffi_media::PtrOut { val: 0 };
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_media::borg_audio_capture_start(.Auto, &mut out);
+        }
+        if (rc != ffi_media::BORG_OK) || (out.val == 0) {
+            mut msg := "dictation unavailable: ".bytes().copy();
+            msg.append(&ffi_media::strerror(rc));
+            return Some(msg);
+        }
+        self.cap = out.val;
+        self.samples.clear();
+        self.recording = true;
+        self.started_ms = now_ms;
+        return None;
+    }
+
+    // Reads whatever audio is buffered without blocking.
+    pub fn drain(&mut self) {
+        if !self.recording {
+            return;
+        }
+        mut buf := u8[0; 8192];
+        loop {
+            mut n: i32 = 0;
+            unsafe {
+                n = ffi_media::borg_audio_capture_read(self.cap, buf.cptr_mut(), 4096, 0);
+            }
+            if n <= 0 {
+                return;
+            }
+            self.samples.append(buf[0..(n.u64() * 2).min(buf.len())]);
+        }
+    }
+
+    // Stops recording and transcribes; the text (possibly empty) or an error message.
+    pub fn stop(&mut self) -> (bool, u8[]) {
+        if !self.recording {
+            return (false, "not recording".bytes().copy());
+        }
+        self.drain();
+        unsafe {
+            ffi_media::borg_audio_capture_stop(self.cap);
+        }
+        self.cap = 0;
+        self.recording = false;
+        if self.samples.len() < 3200 {
+            return (true, u8[]);
+        }
+        mut wav: ffi_media::BorgBuf;
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_media::borg_audio_wav_encode_i16(self.samples.cptr(), self.samples.len() / 2, ffi_media::BORG_AUDIO_SAMPLE_RATE, &mut wav);
+        }
+        if rc != ffi_media::BORG_OK {
+            return (false, ffi_media::strerror(rc));
+        }
+        wav_bytes := ffi_media::take_buf(&mut wav);
+        mut server := ffi_media::PtrOut { val: 0 };
+        unsafe {
+            rc = ffi_media::borg_dict_server_open(self.rt, 1, 20000, &mut server);
+        }
+        if rc != ffi_media::BORG_OK {
+            return (false, ffi_media::strerror(rc));
+        }
+        mut res: ffi_media::BorgDictResult;
+        mut text := u8[];
+        unsafe {
+            url := ffi_media::borg_dict_server_base_url(server.val);
+            name := ffi_media::borg_dict_model_id(self.rt.model);
+            rc = ffi_media::borg_dict_transcribe_wav(url, name, CPtr::null(), &wav_bytes, 60000, &mut res);
+            if rc == ffi_media::BORG_OK {
+                text = res.text.to_vec<u8>(c_strlen(res.text));
+                ffi_media::borg_dict_result_free(&mut res);
+            }
+            ffi_media::borg_dict_server_close(server.val);
+        }
+        if rc != ffi_media::BORG_OK {
+            return (false, ffi_media::strerror(rc));
+        }
+        return (true, text.trim().copy());
+    }
+}
+
+// ---- the controller ----
+
+pub enum Gesture {
+    Idle,
+    // Scrollbar thumb drag with the grab offset inside the thumb.
+    ThumbDrag(u16),
+    // Pressed on a transcript row (absolute content line + 1 in `press_line`), no drag yet.
+    Pressed(u64),
+    Selecting
+}
+
+pub const NOTICE_MS: u64 = 5000;
+pub const DOUBLE_CTRL_C_MS: u64 = 1000;
+pub const ESC_FLUSH_MS: u64 = 25;
+pub const SCROLL_KEY_LINES: u64 = 8;
+
+pub struct AppController {
+    pub state: tui_state::TuiState,
+    pub model: tui_widgets::Model,
+    pub grid: tui_term::CellGrid,
+    pub parser: tui_term::InputParser,
+    pub wheel: tui_widgets::WheelEasing,
+    pub gesture: Gesture,
+    pub press_col: u16,
+    pub press_line: u64,
+    pub session_id: u8[],
+    pub turn_id: u64,
+    pub turn_state: u16,
+    // Commands for `borg_client_enqueue_command`, oldest first.
+    pub outbox: Outgoing[],
+    // A session to subscribe to through `borg_client_subscribe`.
+    pub subscribe: u8[],
+    // A prompt waiting for CreateSession's ack (and the CreateSession command id).
+    pub pending_prompt: u8[],
+    pub pending_create: u8[],
+    pub redo_stack: u8[][],
+    // OSC 52 bytes to write after the next frame.
+    pub clipboard: u8[],
+    pub tmux: bool,
+    pub quit: bool,
+    pub redraws: u64,
+    pub bytes_out: u64,
+    pub last_ctrl_c_ms: u64,
+    pub notice_until_ms: u64,
+    pub now_ms: u64,
+    pub dictation: Dictation,
+    // A live client handle (0 when headless) for cache refreshes.
+    pub client: u64
+}
+
+impl AppController {
+    pub fn new(cols: u16, rows: u16) -> AppController {
+        return AppController {
+            state: tui_state::TuiState::new(cols, rows),
+            model: tui_widgets::Model::new(),
+            grid: tui_term::CellGrid::new(cols, rows),
+            parser: tui_term::InputParser::new(),
+            wheel: tui_widgets::WheelEasing::new(),
+            gesture: .Idle,
+            press_col: 0,
+            press_line: 0,
+            session_id: u8[],
+            turn_id: 0,
+            turn_state: 0,
+            outbox: Outgoing[],
+            subscribe: u8[],
+            pending_prompt: u8[],
+            pending_create: u8[],
+            redo_stack: u8[][],
+            clipboard: u8[],
+            tmux: false,
+            quit: false,
+            redraws: 0,
+            bytes_out: 0,
+            last_ctrl_c_ms: 0,
+            notice_until_ms: 0,
+            now_ms: 0,
+            dictation: Dictation::unavailable("dictation unavailable"),
+            client: 0
+        };
+    }
+
+    // ---- notices and commands ----
+
+    pub fn notice(&mut self, text: &[u8], warn: bool) {
+        self.model.notice = text.copy();
+        self.model.notice_warn = warn;
+        self.notice_until_ms = self.now_ms + NOTICE_MS;
+        self.state.dirty.mark(tui_state::DIRTY_STATUS);
+    }
+
+    fn push_cmd(&mut self, kind: borg_proto::Kind, cmd_id: u8[], r: borg_proto::Status!u8[]) -> bool {
+        mut ok := true;
+        bytes := r ?? {
+            ok = false;
+            u8[]
+        };
+        if !ok {
+            self.notice("could not encode the command", true);
+            return false;
+        }
+        self.outbox.push(Outgoing { kind: kind_u64(kind).u32(), cmd_id: cmd_id, capnp: bytes });
+        self.model.header.outbox = self.outbox.len();
+        self.state.dirty.mark(tui_state::DIRTY_STATUS);
+        return true;
+    }
+
+    fn require_session(&mut self) -> bool {
+        if self.session_id.len() == 16 {
+            return true;
+        }
+        self.notice("no session: /sessions to pick one", true);
+        return false;
+    }
+
+    pub fn send_prompt(&mut self, text: &[u8]) {
+        if text.trim().len() == 0 {
+            return;
+        }
+        mut user := tui_widgets::Item::message(.User, 0, text);
+        user.at_ms = self.wall_ms();
+        self.model.items.push(user);
+        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+        self.state.viewport.follow_tail = true;
+        self.state.viewport.scroll = 0;
+        self.redo_stack.clear();
+        if self.session_id.len() != 16 {
+            // First prompt of a new session: create it, send the prompt on its ack.
+            id := new_cmd_id(self.now_ms.max(1));
+            self.pending_prompt = text.copy();
+            self.pending_create = id.copy();
+            cwd := self.model.cwd.copy();
+            r := encode_create_session(&id, &cwd, "", "");
+            self.push_cmd(.CreateSession, id, r);
+            return;
+        }
+        id := new_cmd_id(self.now_ms.max(1));
+        if self.turn_active() && (self.turn_id != 0) {
+            r := encode_steer_turn(&id, &self.session_id, self.turn_id, text);
+            self.push_cmd(.SteerTurn, id, r);
+        } else {
+            r := encode_send_prompt(&id, &self.session_id, text);
+            self.push_cmd(.SendPrompt, id, r);
+        }
+    }
+
+    pub fn cancel_turn(&mut self) {
+        if !self.require_session() {
+            return;
+        }
+        id := new_cmd_id(self.now_ms.max(1));
+        t: u64? = if self.turn_id != 0 { Some(self.turn_id) } else { None };
+        r := encode_cancel_turn(&id, &self.session_id, t);
+        self.push_cmd(.CancelTurn, id, r);
+        self.notice("interrupting…", false);
+    }
+
+    // Answers the pending approval, echoing its confirmation token verbatim.
+    pub fn decide(&mut self, decision: u16) {
+        let Some(a) = &self.model.approval else {
+            return;
+        };
+        session := if a.session_id.len() == 16 { a.session_id.copy() } else { self.session_id.copy() };
+        approval_id := a.approval_id.copy();
+        token := a.token.copy();
+        self.model.approval = None;
+        id := new_cmd_id(self.now_ms.max(1));
+        r := encode_approve_action(&id, &session, &approval_id, decision, &token);
+        self.push_cmd(.ApproveAction, id, r);
+        self.close_overlay_tag(1);
+        self.notice(if decision == borg_proto::APPROVAL_DECISION_DENY { "denied" } else { "approved" }, false);
+        self.state.dirty.mark(tui_state::DIRTY_COMPOSER);
+    }
+
+    fn close_overlay_tag(&mut self, tag: u8) {
+        (top, _) := tui_widgets::top_overlay(&self.state);
+        if top == tag {
+            self.state.close_overlay();
+        }
+    }
+
+    pub fn undo(&mut self) {
+        if !self.require_session() {
+            return;
+        }
+        if self.model.checkpoints.len() == 0 {
+            self.notice("Nothing to undo", false);
+            return;
+        }
+        idx := self.model.checkpoints[self.model.checkpoints.len() - 1];
+        cp := self.model.items[idx].ref_id.copy();
+        id := new_cmd_id(self.now_ms.max(1));
+        r := encode_undo_to(&id, &self.session_id, &cp);
+        if self.push_cmd(.UndoTo, id, r) {
+            self.redo_stack.push(cp);
+            self.notice("undoing the last turn", false);
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if !self.require_session() {
+            return;
+        }
+        let Some(cp) = self.redo_stack.pop() else {
+            self.notice("Nothing to redo", false);
+            return;
+        };
+        id := new_cmd_id(self.now_ms.max(1));
+        r := encode_redo_to(&id, &self.session_id, &cp);
+        if self.push_cmd(.RedoTo, id, r) {
+            self.notice("restoring the undone turn", false);
+        }
+    }
+
+    pub fn switch_model(&mut self, spec: &[u8]) {
+        if !self.require_session() {
+            return;
+        }
+        (model, effort) := match spec.find("@") {
+            Some(at) => (spec[0..at].copy(), spec[at + 1..spec.len()].copy()),
+            None => (spec.copy(), u8[])
+        };
+        id := new_cmd_id(self.now_ms.max(1));
+        r := encode_switch_model(&id, &self.session_id, &model, &effort);
+        if self.push_cmd(.ConfigureSession, id, r) {
+            self.model.header.model = model;
+            self.state.dirty.mark(tui_state::DIRTY_STATUS);
+        }
+    }
+
+    pub fn provide_secret(&mut self, request_id: &[u8], secret: &[u8], remember: bool) {
+        if !self.require_session() {
+            return;
+        }
+        id := new_cmd_id(self.now_ms.max(1));
+        r := encode_provide_secret(&id, &self.session_id, request_id, secret, remember);
+        self.push_cmd(.ProvideSecret, id, r);
+    }
+
+    pub fn switch_session(&mut self, session: &[u8]) {
+        if session.len() != 16 {
+            return;
+        }
+        self.session_id = session.copy();
+        self.subscribe = session.copy();
+        self.model.items.clear();
+        self.model.checkpoints.clear();
+        self.model.team.clear();
+        self.turn_id = 0;
+        self.turn_state = 0;
+        self.model.turn_active = false;
+        self.state.set_streaming(false);
+        for srow in &self.model.sessions {
+            if srow.session_id == session {
+                self.model.header.title = srow.title.copy();
+            }
+        }
+        if self.client != 0 {
+            self.hydrate(self.client);
+        }
+        self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+    }
+
+    pub fn turn_active(&self) -> bool {
+        s := self.turn_state;
+        return (s == tui_widgets::TURN_QUEUED) || (s == tui_widgets::TURN_RUNNING) || (s == tui_widgets::TURN_AWAITING_APPROVAL) || (s == tui_widgets::TURN_AWAITING_INPUT) || (s == tui_widgets::TURN_CANCELLING);
+    }
+
+    fn wall_ms(&self) -> u64 {
+        mut w: i64 = 0;
+        unsafe {
+            w = ffi_sys::borg_wall_ms();
+        }
+        return w.max(0).u64();
+    }
+
+    // ---- slash commands (§6) ----
+
+    pub fn run_slash(&mut self, line: &[u8]) {
+        text := line.trim();
+        (cmd, arg) := match text.find(" ") {
+            Some(i) => (text[0..i].copy(), text[i + 1..text.len()].trim().copy()),
+            None => (text.copy(), u8[])
+        };
+        if cmd == "/help" {
+            self.state.open_overlay(.HelpModal);
+        } else if cmd == "/clear" {
+            self.model.items.clear();
+            self.model.checkpoints.clear();
+            self.state.viewport.selection = None;
+            self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+            self.notice("Transcript cleared", false);
+        } else if cmd == "/undo" {
+            self.undo();
+        } else if cmd == "/redo" {
+            self.redo();
+        } else if cmd == "/model" {
+            if arg.len() != 0 {
+                self.switch_model(&arg);
+            } else {
+                self.state.open_overlay(.ModelPicker(tui_state::Picker::new()));
+            }
+        } else if cmd == "/pair" {
+            self.state.open_overlay(.PairingQrModal);
+        } else if cmd == "/sessions" {
+            if self.client != 0 {
+                self.refresh_sessions(self.client);
+            }
+            self.state.open_overlay(.SessionPicker(tui_state::Picker::new()));
+        } else if cmd == "/quit" {
+            self.quit = true;
+        } else {
+            mut msg := "Unknown command ".bytes().copy();
+            msg.append(&cmd);
+            self.notice(&msg, true);
+        }
+    }
+
+    // ---- input ----
+
+    pub fn feed_input(&mut self, bytes: &[u8]) {
+        mut evs := tui_term::TermEvent[];
+        self.parser.feed(bytes, &mut evs);
+        for ev in evs {
+            self.handle_event(ev);
+        }
+    }
+
+    // The tty went quiet with bytes pending (a lone legacy ESC).
+    pub fn flush_input(&mut self) {
+        mut evs := tui_term::TermEvent[];
+        self.parser.flush(&mut evs);
+        for ev in evs {
+            self.handle_event(ev);
+        }
+    }
+
+    pub fn handle_event(&mut self, ev: tui_term::TermEvent) {
+        match ev {
+            .Key(k) => { self.handle_key(k); },
+            .Mouse(m) => { self.handle_mouse(m); },
+            .Paste(data) => {
+                (tag, _) := tui_widgets::top_overlay(&self.state);
+                if (tag == 0) || (tag == 8) {
+                    self.state.composer.paste(data);
+                    self.state.dirty.mark(tui_state::DIRTY_COMPOSER | tui_state::DIRTY_CURSOR);
+                }
+            },
+            .Resize(sz) => { self.resize(sz.cols, sz.rows); },
+            .Focus(_) => {},
+            .Unknown(_) => {}
+        }
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        if self.grid.resize(cols, rows) {
+            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+        }
+        self.state.resize(cols, rows);
+    }
+
+    fn composer_changed(&mut self) {
+        self.state.dirty.mark(tui_state::DIRTY_COMPOSER | tui_state::DIRTY_CURSOR);
+    }
+
+    fn move_picker(&mut self, delta: i64, len: u64) {
+        if self.state.overlays.items.len() == 0 {
+            return;
+        }
+        top := self.state.overlays.pop();
+        mut clamp := |p: &tui_state::Picker| -> tui_state::Picker {
+            n := len.max(1).i64();
+            tui_state::Picker { selected: (p.selected.i64() + delta).max(0).min(n - 1).u32(), filter: p.filter.copy() }
+        };
+        mut moved: tui_state::OverlayModal? = None;
+        match &top {
+            .SessionPicker(p) => { moved = Some(tui_state::OverlayModal::SessionPicker(clamp(p))); },
+            .ModelPicker(p) => { moved = Some(tui_state::OverlayModal::ModelPicker(clamp(p))); },
+            .CommandPalette(p) => { moved = Some(tui_state::OverlayModal::CommandPalette(clamp(p))); },
+            .UndoModal(p) => { moved = Some(tui_state::OverlayModal::UndoModal(clamp(p))); },
+            _ => {}
+        }
+        self.state.overlays.push(moved ?? top);
+        self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+    }
+
+    fn picker_len(&self, tag: u8) -> u64 {
+        if tag == 2 {
+            return self.model.sessions.len();
+        } else if tag == 3 {
+            return tui_widgets::model_rows(&self.model).len();
+        } else if tag == 4 {
+            return tui_widgets::slash_help().len();
+        } else if tag == 6 {
+            return self.model.checkpoints.len();
+        }
+        return 0;
+    }
+
+    fn activate_picker(&mut self, tag: u8, sel: u64) {
+        self.state.close_overlay();
+        if tag == 2 {
+            if sel < self.model.sessions.len() {
+                id := self.model.sessions[sel].session_id.copy();
+                self.switch_session(&id);
+            }
+        } else if tag == 3 {
+            rows := tui_widgets::model_rows(&self.model);
+            if sel < rows.len() {
+                self.switch_model(&rows[sel]);
+            }
+        } else if tag == 4 {
+            rows := tui_widgets::slash_help();
+            if sel < rows.len() {
+                cmd := rows[sel].split(" ")[0].copy();
+                self.run_slash(&cmd);
+            }
+        } else if tag == 6 {
+            if sel < self.model.checkpoints.len() {
+                idx := self.model.checkpoints[sel];
+                cp := self.model.items[idx].ref_id.copy();
+                if self.require_session() {
+                    id := new_cmd_id(self.now_ms.max(1));
+                    r := encode_undo_to(&id, &self.session_id, &cp);
+                    if self.push_cmd(.UndoTo, id, r) {
+                        self.redo_stack.push(cp);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn handle_key(&mut self, k: tui_term::KeyEvent) {
+        if k.kind == .Release {
+            return;
+        }
+        ctrl := (k.mods & tui_term::MOD_CTRL) != 0;
+        alt := (k.mods & tui_term::MOD_ALT) != 0;
+        (tag, sel) := tui_widgets::top_overlay(&self.state);
+        // An open modal owns the keyboard (the team drawer does not).
+        if tag == 1 {
+            match k.code {
+                .Char(c) => {
+                    if (c == 121) || (c == 89) {
+                        self.decide(borg_proto::APPROVAL_DECISION_APPROVE_ONCE);
+                    } else if (c == 97) || (c == 65) {
+                        self.decide(borg_proto::APPROVAL_DECISION_APPROVE_SESSION);
+                    } else if (c == 110) || (c == 78) {
+                        self.decide(borg_proto::APPROVAL_DECISION_DENY);
+                    }
+                },
+                .Esc => { self.decide(borg_proto::APPROVAL_DECISION_DENY); },
+                _ => {}
+            }
+            return;
+        }
+        if (tag != 0) && (tag != 8) {
+            match k.code {
+                .Esc => { self.state.close_overlay(); },
+                .Up => { self.move_picker(-1, self.picker_len(tag)); },
+                .Down | .Tab => { self.move_picker(1, self.picker_len(tag)); },
+                .Enter => { self.activate_picker(tag, sel); },
+                .Char(c) => {
+                    if ctrl && (c == 99) {
+                        self.state.close_overlay();
+                    } else if c == 113 {
+                        self.state.close_overlay();
+                    }
+                },
+                _ => {}
+            }
+            return;
+        }
+        if tui_term::is_newline_key(&k) {
+            self.state.type_text("\n");
+            return;
+        }
+        match k.code {
+            .Enter => { self.submit(); },
+            .Esc => {
+                if tag == 8 {
+                    self.state.close_overlay();
+                } else if self.state.viewport.selection.is_some() {
+                    self.state.viewport.selection = None;
+                    self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+                } else if self.turn_active() {
+                    self.cancel_turn();
+                }
+            },
+            .Tab => {
+                if self.state.composer.is_empty() {
+                    self.state.open_overlay(.CommandPalette(tui_state::Picker::new()));
+                } else if self.state.composer.text.starts_with("/") {
+                    self.complete_slash();
+                }
+            },
+            .Backspace => {
+                changed := if ctrl || alt { self.state.composer.delete_word_back() } else { self.state.composer.backspace() };
+                if changed {
+                    self.composer_changed();
+                }
+            },
+            .Delete => {
+                if self.state.composer.delete_forward() {
+                    self.composer_changed();
+                }
+            },
+            .Left => {
+                if self.state.composer.move_left() {
+                    self.state.dirty.mark(tui_state::DIRTY_CURSOR | tui_state::DIRTY_COMPOSER);
+                }
+            },
+            .Right => {
+                if self.state.composer.move_right() {
+                    self.state.dirty.mark(tui_state::DIRTY_CURSOR | tui_state::DIRTY_COMPOSER);
+                }
+            },
+            .Home => {
+                self.state.composer.cursor = line_start(&self.state.composer.text, self.state.composer.cursor);
+                self.state.dirty.mark(tui_state::DIRTY_CURSOR | tui_state::DIRTY_COMPOSER);
+            },
+            .End => {
+                self.state.composer.cursor = line_end(&self.state.composer.text, self.state.composer.cursor);
+                self.state.dirty.mark(tui_state::DIRTY_CURSOR | tui_state::DIRTY_COMPOSER);
+            },
+            .Up => {
+                if alt || ctrl {
+                    self.state.scroll_up(1);
+                } else if self.state.composer.history_prev() {
+                    self.composer_changed();
+                }
+            },
+            .Down => {
+                if alt || ctrl {
+                    self.state.scroll_down(1);
+                } else if self.state.composer.history_next() {
+                    self.composer_changed();
+                }
+            },
+            .PageUp => { self.state.scroll_up(SCROLL_KEY_LINES); },
+            .PageDown => { self.state.scroll_down(SCROLL_KEY_LINES); },
+            .Char(c) => { self.handle_char(c, k.mods); },
+            _ => {}
+        }
+    }
+
+    fn handle_char(&mut self, c: u32, mods: u8) {
+        ctrl := (mods & tui_term::MOD_CTRL) != 0;
+        alt := (mods & tui_term::MOD_ALT) != 0;
+        if ctrl {
+            if c == 99 {
+                self.ctrl_c();
+            } else if c == 100 {
+                self.quit = true;
+            } else if c == 119 {
+                if self.state.composer.delete_word_back() {
+                    self.composer_changed();
+                }
+            } else if c == 117 {
+                if !self.state.composer.is_empty() {
+                    self.state.composer.clear();
+                    self.composer_changed();
+                }
+            } else if c == 97 {
+                self.state.composer.cursor = line_start(&self.state.composer.text, self.state.composer.cursor);
+                self.state.dirty.mark(tui_state::DIRTY_CURSOR | tui_state::DIRTY_COMPOSER);
+            } else if c == 101 {
+                self.state.composer.cursor = line_end(&self.state.composer.text, self.state.composer.cursor);
+                self.state.dirty.mark(tui_state::DIRTY_CURSOR | tui_state::DIRTY_COMPOSER);
+            }
+            return;
+        }
+        if (mods & (tui_term::MOD_SUPER | tui_term::MOD_META)) != 0 {
+            return;
+        }
+        if alt && ((c == 118) || (c == 86)) {
+            self.toggle_dictation();
+            return;
+        }
+        if (c == 63) && self.state.composer.is_empty() {
+            self.state.open_overlay(.CommandPalette(tui_state::Picker::new()));
+            return;
+        }
+        mut s := u8[];
+        tui_term::push_utf8(&mut s, c);
+        self.state.type_text(&s);
+    }
+
+    // Ctrl+C ladder (§5): two presses within 1 s quit; a non-empty composer is cleared; while a
+    // turn runs it interrupts; idle it warns.
+    fn ctrl_c(&mut self) {
+        now := self.now_ms;
+        if (self.last_ctrl_c_ms != 0) && (now - self.last_ctrl_c_ms.min(now) <= DOUBLE_CTRL_C_MS) {
+            self.quit = true;
+            return;
+        }
+        self.last_ctrl_c_ms = now.max(1);
+        if !self.state.composer.is_empty() {
+            self.state.composer.clear();
+            self.composer_changed();
+            self.notice("Prompt cleared", false);
+        } else if self.turn_active() {
+            self.cancel_turn();
+        } else {
+            self.notice("Press Ctrl-C again to exit", false);
+        }
+    }
+
+    fn complete_slash(&mut self) {
+        prefix := self.state.composer.text.copy();
+        for row in tui_widgets::slash_help() {
+            cmd := row.split(" ")[0].copy();
+            if cmd.starts_with(prefix[0..prefix.len()]) && (cmd != prefix) {
+                self.state.composer.clear();
+                self.state.type_text(&cmd);
+                return;
+            }
+        }
+    }
+
+    // Enter: a slash command runs; otherwise the prompt is sent (steering a running turn).
+    pub fn submit(&mut self) {
+        if self.state.composer.is_empty() {
+            return;
+        }
+        if self.state.composer.text.starts_with("/") {
+            line := self.state.composer.text.copy();
+            self.state.composer.submit();
+            self.composer_changed();
+            self.run_slash(&line);
+            return;
+        }
+        text := self.state.composer.submit();
+        self.state.composer.take_attachments();
+        self.composer_changed();
+        self.send_prompt(&text);
+    }
+
+    pub fn toggle_dictation(&mut self) {
+        if self.dictation.recording {
+            self.model.dictation = .Transcribing;
+            (ok, text) := self.dictation.stop();
+            self.model.dictation = if self.dictation.available { .Idle } else { .Off };
+            if ok {
+                if text.len() != 0 {
+                    self.state.type_text(&text);
+                }
+            } else {
+                self.notice(&text, true);
+            }
+            self.state.composer.dictation_pulse = false;
+            self.composer_changed();
+            return;
+        }
+        match self.dictation.start(self.now_ms) {
+            Some(err) => {
+                self.model.dictation = .Off;
+                self.notice(&err, true);
+            },
+            None => {
+                self.model.dictation = .Recording;
+                self.state.composer.dictation_pulse = true;
+                self.composer_changed();
+            }
+        }
+    }
+
+    // ---- mouse (§4) ----
+
+    fn content_line_at(&self, y: u16) -> u64? {
+        lay := self.model.layout;
+        if (y < lay.transcript_y) || (y >= lay.transcript_y + lay.transcript_h) {
+            return None;
+        }
+        return Some(self.state.viewport.first_visible_line() + (y - lay.transcript_y).u64());
+    }
+
+    fn apply_scroll(&mut self, lines: i64) {
+        if lines > 0 {
+            self.state.scroll_up(lines.u64());
+        } else if lines < 0 {
+            self.state.scroll_down((0 - lines).u64());
+        }
+    }
+
+    pub fn handle_mouse(&mut self, m: tui_term::MouseEvent) {
+        (tag, _) := tui_widgets::top_overlay(&self.state);
+        modal := (tag != 0) && (tag != 8);
+        match m.kind {
+            .Moved => {
+                self.state.pointer_at(m.x, m.y);
+                sb := self.model.scrollbar;
+                over := sb.visible && (m.x >= sb.x) && (m.y >= sb.thumb_y) && (m.y < sb.thumb_y + sb.thumb_h);
+                if over != self.model.scrollbar_hover {
+                    self.model.scrollbar_hover = over;
+                    self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+                }
+            },
+            .ScrollUp | .ScrollDown => {
+                up := m.kind == .ScrollUp;
+                if modal {
+                    self.move_picker(if up { -1 } else { 1 }, self.picker_len(tag));
+                } else {
+                    self.wheel.queue(up, 1, self.model.layout.transcript_h.u64());
+                }
+            },
+            .Down => {
+                if modal {
+                    return;
+                }
+                hit := self.state.viewport.hit_test(m.x, m.y);
+                if m.button == .Right {
+                    match hit {
+                        .ToolCard(i) => { self.copy_item(i); },
+                        _ => {}
+                    }
+                    return;
+                }
+                if m.button != .Left {
+                    return;
+                }
+                if (tag == 8) && !(hit == tui_state::HoverTarget::StatusItem(3)) {
+                    self.state.close_overlay();
+                }
+                match hit {
+                    .Scrollbar => {
+                        sb := self.model.scrollbar;
+                        mut grab := (sb.thumb_h - 1) / 2;
+                        if (m.y >= sb.thumb_y) && (m.y < sb.thumb_y + sb.thumb_h) {
+                            grab = m.y - sb.thumb_y;
+                        } else {
+                            self.thumb_to(grab, m.y);
+                        }
+                        self.wheel.cancel();
+                        self.gesture = .ThumbDrag(grab);
+                    },
+                    .StatusItem(n) => {
+                        if n == 1 {
+                            self.state.open_overlay(.ModelPicker(tui_state::Picker::new()));
+                        } else if n == 3 {
+                            if tag == 8 {
+                                self.state.close_overlay();
+                            } else {
+                                self.state.open_overlay(.TeamDrawer);
+                            }
+                        } else if n == 4 {
+                            back := self.state.viewport.scroll;
+                            self.state.scroll_down(back);
+                            self.state.viewport.selection = None;
+                            self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
+                        }
+                    },
+                    _ => {
+                        match self.content_line_at(m.y) {
+                            Some(line) => {
+                                if self.state.viewport.selection.is_some() {
+                                    self.state.viewport.selection = None;
+                                    self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+                                }
+                                self.press_line = line;
+                                self.press_col = m.x;
+                                self.gesture = .Pressed(line);
+                            },
+                            None => {}
+                        }
+                    }
+                }
+            },
+            .Drag => {
+                match self.gesture {
+                    .ThumbDrag(grab) => { self.thumb_to(grab, m.y); },
+                    .Pressed(_) | .Selecting => {
+                        lay := self.model.layout;
+                        // Selection autoscroll at the viewport edges.
+                        if m.y < lay.transcript_y {
+                            self.state.scroll_up(2);
+                        } else if m.y >= lay.transcript_y + lay.transcript_h {
+                            self.state.scroll_down(2);
+                        }
+                        yy := m.y.max(lay.transcript_y).min(lay.transcript_y + lay.transcript_h.max(1) - 1);
+                        line := self.content_line_at(yy) ?? self.press_line;
+                        col := m.x.min(lay.text_w.max(1) - 1);
+                        self.state.viewport.selection = Some(tui_state::Selection { anchor: tui_state::TextPos { line: self.press_line, col: self.press_col }, extent: tui_state::TextPos { line: line, col: col } });
+                        self.gesture = .Selecting;
+                        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+                    },
+                    .Idle => {}
+                }
+            },
+            .Up => {
+                match self.gesture {
+                    .Pressed(_) => { self.click_row(m.y); },
+                    .Selecting => { self.copy_selection(); },
+                    _ => {}
+                }
+                self.gesture = .Idle;
+            },
+            _ => {}
+        }
+    }
+
+    fn thumb_to(&mut self, grab: u16, y: u16) {
+        sb := self.model.scrollbar;
+        max := self.state.viewport.max_scroll();
+        to := tui_widgets::scroll_for_thumb(&sb, grab, y, max);
+        if to != self.state.viewport.scroll {
+            self.state.viewport.scroll = to;
+            self.state.viewport.follow_tail = to == 0;
+            self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
+        }
+    }
+
+    // A click on a transcript row: a run header toggles its accordion, a tool/thinking row or a
+    // plan card toggles its expansion.
+    fn click_row(&mut self, y: u16) {
+        lay := self.model.layout;
+        if (y < lay.transcript_y) || (y >= lay.transcript_y + lay.transcript_h) {
+            return;
+        }
+        r := (y - lay.transcript_y).u64();
+        if r >= self.model.row_items.len() {
+            return;
+        }
+        idx := self.model.row_items[r];
+        if idx == 0 {
+            return;
+        }
+        i := idx - 1;
+        line := self.model.row_lines[r];
+        kind := self.model.items[i].kind;
+        is_head := (kind == .Tool) && ((i + 1 < self.model.items.len()) && (self.model.items[i + 1].kind == .Tool)) && !((i > 0) && (self.model.items[i - 1].kind == .Tool));
+        if is_head && (line == 0) {
+            self.model.items[i].run_expanded = !self.model.items[i].run_expanded;
+            // Every member's lines depend on the head's state.
+            mut k := i;
+            while (k < self.model.items.len()) && (self.model.items[k].kind == .Tool) {
+                self.model.items[k].touch();
+                k += 1;
+            }
+        } else if (kind == .Tool) || (kind == .Thinking) || (kind == .Plan) {
+            self.model.items[i].expanded = !self.model.items[i].expanded;
+            self.model.items[i].touch();
+        } else {
+            return;
+        }
+        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+    }
+
+    pub fn copy_text(&mut self, text: &[u8]) {
+        if text.len() == 0 {
+            return;
+        }
+        self.clipboard.append(&tui_widgets::osc52(text, self.tmux));
+        mut msg := "Copied ".bytes().copy();
+        tui_term::push_dec(&mut msg, text.len().min(tui_widgets::OSC52_MAX_RAW));
+        msg.append(" bytes");
+        self.notice(&msg, false);
+    }
+
+    pub fn copy_selection(&mut self) {
+        sel := match &self.state.viewport.selection {
+            Some(s) => s.*,
+            None => { return; }
+        };
+        lo := sel.anchor.line.min(sel.extent.line);
+        hi := sel.anchor.line.max(sel.extent.line);
+        lines := tui_widgets::transcript_plain(&self.model.items, lo, hi + 1);
+        text := tui_widgets::selection_text(&lines, lo, &sel);
+        self.copy_text(&text);
+    }
+
+    fn copy_item(&mut self, i: u64) {
+        if i >= self.model.items.len() {
+            return;
+        }
+        it := &self.model.items[i];
+        text := if it.output.len() != 0 { it.output.copy() } else { it.text.copy() };
+        self.copy_text(&text);
+    }
+
+    // ---- client events ----
+
+    fn upsert_item(&mut self, item: tui_widgets::Item) {
+        match self.model.find_block(item.block_id) {
+            Some(i) => {
+                // Keep the user's expansion choices across commits.
+                mut it := item;
+                it.expanded = self.model.items[i].expanded;
+                it.run_expanded = self.model.items[i].run_expanded;
+                it.rev = self.model.items[i].rev + 1;
+                self.model.items[i] = it;
+            },
+            None => { self.model.items.push(item); }
+        }
+        self.reindex_checkpoints();
+        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+    }
+
+    fn reindex_checkpoints(&mut self) {
+        self.model.checkpoints.clear();
+        for i, it in &self.model.items {
+            if it.kind == .Checkpoint {
+                self.model.checkpoints.push(i);
+            }
+        }
+    }
+
+    fn apply_block<a>(&mut self, rb: &borg_proto::RenderBlock<a>, block_id: u64) {
+        w := rb.which();
+        if w == borg_proto::RENDER_BLOCK_WHICH_SUBAGENT_TREE {
+            nodes := rb.subagent_tree().nodes();
+            self.model.team.clear();
+            for k in nodes.len() {
+                n := nodes.get(k);
+                self.model.team.push(tui_widgets::TeamRow { id: n.agent_id().copy(), name: n.name_bytes().copy(), model: n.model_bytes().copy(), state: n.state().u16(), summary: n.summary_bytes().copy() });
+            }
+            self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_OVERLAY);
+            return;
+        }
+        if w == borg_proto::RENDER_BLOCK_WHICH_CONNECTION_HEALTH {
+            h := rb.connection_health();
+            self.model.header.rtt_ms = h.rtt_ms().u64();
+            self.state.dirty.mark(tui_state::DIRTY_STATUS);
+            return;
+        }
+        if w == borg_proto::RENDER_BLOCK_WHICH_DICTATION_STATUS {
+            return;
+        }
+        match item_from_block(rb, block_id, self.wall_ms()) {
+            Some(it) => { self.upsert_item(it); },
+            None => {}
+        }
+    }
+
+    // Applies one client event to the view; returns true when anything changed.
+    pub fn ingest(&mut self, ev: &ClientEvent) {
+        t := ev.type;
+        if t == ffi_client::BorgEventType::LinkState.u32() {
+            s := ev.state;
+            self.model.header.sync = if s == ffi_client::BorgLinkState::Online.u32() { .Sync } else if s == ffi_client::BorgLinkState::AuthBlocked.u32() { .Pair } else { .Offline };
+            self.state.dirty.mark(tui_state::DIRTY_STATUS);
+        } else if t == ffi_client::BorgEventType::SyncState.u32() {
+            if (ev.session_id == self.session_id) || (self.session_id.len() == 0) {
+                s := ev.state;
+                self.model.header.sync = if s == ffi_client::BorgSyncState::Live.u32() { .Live } else if s == ffi_client::BorgSyncState::Detached.u32() { self.model.header.sync } else { .Sync };
+                self.state.dirty.mark(tui_state::DIRTY_STATUS);
+            }
+        } else if t == ffi_client::BorgEventType::SessionSummary.u32() {
+            self.apply_summary(&ev.capnp);
+        } else if t == ffi_client::BorgEventType::RenderBlockCommit.u32() {
+            if ev.session_id != self.session_id {
+                return;
+            }
+            self.apply_commit(&ev.capnp);
+        } else if t == ffi_client::BorgEventType::RenderBlockDelta.u32() {
+            if ev.session_id != self.session_id {
+                return;
+            }
+            self.apply_delta_bytes(&ev.capnp);
+        } else if t == ffi_client::BorgEventType::SnapshotApplied.u32() {
+            if (ev.session_id == self.session_id) && (self.client != 0) {
+                self.hydrate(self.client);
+            }
+        } else if t == ffi_client::BorgEventType::ApprovalRequested.u32() {
+            self.apply_approval(ev);
+        } else if t == ffi_client::BorgEventType::TurnStateChanged.u32() {
+            if ev.session_id != self.session_id {
+                return;
+            }
+            self.set_turn(ev.turn_id, ev.state.wrap_u16());
+        } else if t == ffi_client::BorgEventType::SubagentTreeDelta.u32() {
+            self.apply_tree_delta(&ev.capnp);
+        } else if t == ffi_client::BorgEventType::CommandAck.u32() {
+            self.apply_ack(ev);
+        } else if t == ffi_client::BorgEventType::ProtocolError.u32() {
+            mut msg := "protocol error ".bytes().copy();
+            tui_term::push_dec(&mut msg, ev.error_code_or(ev.status));
+            self.notice(&msg, true);
+        }
+    }
+
+    fn apply_commit(&mut self, capnp: &[u8]) {
+        m := decode_message(.RenderBlockCommit, capnp) ?? return;
+        c := borg_proto::RenderBlockCommit::root(&m);
+        if c.has_block() {
+            self.apply_block(&c.block(), c.block_id());
+        }
+    }
+
+    fn apply_delta_bytes(&mut self, capnp: &[u8]) {
+        m := decode_message(.RenderBlockDelta, capnp) ?? return;
+        d := borg_proto::RenderBlockDelta::root(&m);
+        self.apply_delta(&d);
+    }
+
+    fn apply_summary(&mut self, capnp: &[u8]) {
+        {
+            m := decode_message(.SessionSummary, capnp) ?? return;
+            {
+                s := borg_proto::SessionSummary::root(&m);
+                id := s.session_id().copy();
+                row := tui_widgets::SessionRow { session_id: id.copy(), title: s.title_bytes().copy(), state: s.state().u16(), unread: s.unread(), pending: s.pending_approvals().u32() };
+                mut found := false;
+                for k in self.model.sessions.len() {
+                    if self.model.sessions[k].session_id == id {
+                        self.model.sessions[k] = tui_widgets::SessionRow { session_id: id.copy(), title: row.title.copy(), state: row.state, unread: row.unread, pending: row.pending };
+                        found = true;
+                    }
+                }
+                if !found {
+                    self.model.sessions.push(row);
+                }
+                if id == self.session_id {
+                    self.model.header.title = s.title_bytes().copy();
+                    if s.has_model() {
+                        self.model.header.model = s.model_bytes().copy();
+                    }
+                    if s.has_cwd() && (self.model.header.workspace.len() == 0) {
+                        cwd := s.cwd_bytes();
+                        self.model.header.workspace = basename(cwd).copy();
+                    }
+                    self.state.dirty.mark(tui_state::DIRTY_STATUS);
+                }
+                self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+            }
+        }
+    }
+
+    fn apply_delta<a>(&mut self, d: &borg_proto::RenderBlockDelta<a>) {
+        op := d.op().u16();
+        id := d.block_id();
+        if op == borg_proto::DELTA_OP_APPEND_TEXT {
+            match self.model.find_block(id) {
+                Some(i) => {
+                    if self.model.items[i].kind == .Tool {
+                        self.model.items[i].output.append(d.text_bytes());
+                        self.model.items[i].touch();
+                    } else {
+                        self.model.items[i].append_text(d.text_bytes());
+                    }
+                    self.model.items[i].streaming = true;
+                },
+                None => {
+                    mut it := tui_widgets::Item::message(.Assistant, id, d.text_bytes());
+                    it.streaming = true;
+                    it.at_ms = self.wall_ms();
+                    self.model.items.push(it);
+                }
+            }
+            self.state.set_streaming(true);
+            self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+        } else if op == borg_proto::DELTA_OP_REPLACE {
+            if d.has_block() {
+                self.apply_block(&d.block(), id);
+            }
+        } else if op == borg_proto::DELTA_OP_SET_TOOL_STATUS {
+            match self.model.find_block(id) {
+                Some(i) => {
+                    self.model.items[i].status = d.tool_status().u16();
+                    self.model.items[i].touch();
+                    self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+                },
+                None => {}
+            }
+        }
+    }
+
+    fn apply_approval(&mut self, ev: &ClientEvent) {
+        mut readable := true;
+        m := decode_message(.ApprovalRequested, &ev.capnp) ?? {
+            readable = false;
+            borg_proto::Message { buf: &ev.capnp, traversal_limit_words: 0, nesting_limit: 0 }
+        };
+        if !readable {
+            self.notice("approval request without a readable token", true);
+            return;
+        }
+        {
+            {
+                a := borg_proto::ApprovalRequested::root(&m);
+                prompt := tui_widgets::ApprovalPrompt {
+                    session_id: a.session_id().copy(),
+                    approval_id: a.approval_id().copy(),
+                    turn_id: a.turn_id(),
+                    title: a.title_bytes().copy(),
+                    detail: a.detail_bytes().copy(),
+                    tool_name: a.tool_name_bytes().copy(),
+                    risk: a.risk().u16(),
+                    token: a.confirmation_token().copy(),
+                    expires_at_ms: a.expires_at_ms()
+                };
+                self.model.approval = Some(prompt);
+                (tag, _) := tui_widgets::top_overlay(&self.state);
+                if tag != 1 {
+                    self.state.open_overlay(.ApprovalModal(ev.turn_id));
+                } else {
+                    self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+                }
+                self.state.dirty.mark(tui_state::DIRTY_COMPOSER);
+            }
+        }
+    }
+
+    pub fn set_turn(&mut self, turn_id: u64, state: u16) {
+        was := self.turn_active();
+        if turn_id != 0 {
+            self.turn_id = turn_id;
+        }
+        self.turn_state = state;
+        now_active := self.turn_active();
+        self.model.turn_active = now_active;
+        if now_active && !was {
+            self.model.turn_started_ms = self.now_ms;
+        }
+        self.model.status_label = if state == tui_widgets::TURN_AWAITING_APPROVAL { "waiting for approval".bytes().copy() } else if now_active { u8[] } else if (state == tui_widgets::TURN_FAILED) || (state == tui_widgets::TURN_CANCELLED) { tui_widgets::turn_state_name(state).bytes().copy() } else { u8[] };
+        self.state.set_streaming(now_active);
+        if !now_active {
+            for i in self.model.items.len() {
+                if self.model.items[i].streaming {
+                    self.model.items[i].streaming = false;
+                    self.model.items[i].touch();
+                    self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+                }
+            }
+        }
+        self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_COMPOSER);
+    }
+
+    fn apply_tree_delta(&mut self, capnp: &[u8]) {
+        {
+            m := decode_message(.SubagentTreeDelta, capnp) ?? return;
+            {
+                d := borg_proto::SubagentTreeDelta::root(&m);
+                if d.session_id() != self.session_id {
+                    return;
+                }
+                ups := d.upserts();
+                for k in ups.len() {
+                    n := ups.get(k);
+                    row := tui_widgets::TeamRow { id: n.agent_id().copy(), name: n.name_bytes().copy(), model: n.model_bytes().copy(), state: n.state().u16(), summary: n.summary_bytes().copy() };
+                    mut found := false;
+                    for j in self.model.team.len() {
+                        if self.model.team[j].id == row.id {
+                            self.model.team[j] = tui_widgets::TeamRow { id: row.id.copy(), name: row.name.copy(), model: row.model.copy(), state: row.state, summary: row.summary.copy() };
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        self.model.team.push(row);
+                    }
+                }
+                removed := d.removed();
+                for k in removed.len() {
+                    gone := removed.data(k);
+                    mut j: u64 = 0;
+                    while j < self.model.team.len() {
+                        if self.model.team[j].id == gone {
+                            self.model.team.remove(j);
+                        } else {
+                            j += 1;
+                        }
+                    }
+                }
+                self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_OVERLAY);
+            }
+        }
+    }
+
+    fn apply_ack(&mut self, ev: &ClientEvent) {
+        // The outbox mirror: the command left the engine's queue.
+        mut k: u64 = 0;
+        while k < self.outbox.len() {
+            if self.outbox[k].cmd_id == ev.cmd_id {
+                self.outbox.remove(k);
+            } else {
+                k += 1;
+            }
+        }
+        if (self.pending_create.len() != 0) && (ev.cmd_id == self.pending_create) {
+            self.pending_create.clear();
+            if (ev.ack_status != borg_proto::ACK_STATUS_REJECTED.u32()) && (ev.result_id.len() == 16) && (ev.result_id != u8[0; 16]) {
+                self.session_id = ev.result_id.copy();
+                self.subscribe = ev.result_id.copy();
+                text := self.pending_prompt.replace(u8[]);
+                id := new_cmd_id(self.now_ms.max(1));
+                r := encode_send_prompt(&id, &self.session_id, &text);
+                self.push_cmd(.SendPrompt, id, r);
+            } else {
+                self.notice("could not create a session", true);
+            }
+        } else if ev.ack_status == borg_proto::ACK_STATUS_REJECTED.u32() {
+            self.notice("command rejected by borgd", true);
+        }
+    }
+
+    // ---- cache hydration (ffi_client) ----
+
+    pub fn refresh_sessions(&mut self, c: u64) {
+        mut ptr: CPtr = CPtr::null();
+        mut count := ffi_client::SizeOut { val: 0 };
+        mut rows := ffi_client::BorgCachedSession[];
+        unsafe {
+            rc := ffi_client::borg_client_cached_sessions(c, &mut ptr, &mut count);
+            if (rc != ffi_client::BORG_CLIENT_OK) || (count.val == 0) {
+                return;
+            }
+            rows = ptr.to_vec<ffi_client::BorgCachedSession>(count.val);
+        }
+        self.model.sessions.clear();
+        for r in &rows {
+            mut summary := u8[];
+            if r.summary_len != 0 {
+                unsafe {
+                    summary = r.summary.to_vec<u8>(r.summary_len);
+                }
+            }
+            title := summary_title(&summary);
+            self.model.sessions.push(tui_widgets::SessionRow { session_id: id16(r.session_id), title: title, state: r.turn_state.wrap_u16(), unread: r.unread, pending: r.pending_approvals });
+        }
+        self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+    }
+
+    // Loads the focused session's cached render blocks (cold start, snapshot applied).
+    pub fn hydrate(&mut self, c: u64) -> u64 {
+        if self.session_id.len() != 16 {
+            return 0;
+        }
+        mut ptr: CPtr = CPtr::null();
+        mut count := ffi_client::SizeOut { val: 0 };
+        mut last := ffi_client::SizeOut { val: 0 };
+        mut blocks := ffi_client::BorgCachedBlock[];
+        unsafe {
+            rc := ffi_client::borg_client_cached_blocks(c, self.session_id.cptr(), &mut ptr, &mut count, &mut last);
+            if (rc != ffi_client::BORG_CLIENT_OK) || (count.val == 0) {
+                return 0;
+            }
+            blocks = ptr.to_vec<ffi_client::BorgCachedBlock>(count.val);
+        }
+        mut n: u64 = 0;
+        for b in &blocks {
+            mut bytes := u8[];
+            unsafe {
+                bytes = b.block.to_vec<u8>(b.block_len);
+            }
+            self.apply_cached_block(&bytes, b.block_id);
+            n += 1;
+        }
+        return n;
+    }
+
+    // One canonical single-segment RenderBlock message from the cache.
+    pub fn apply_cached_block(&mut self, bytes: &[u8], block_id: u64) -> bool {
+        m := borg_proto::Message::parse(bytes) ?? return false;
+        m.validate(borg_proto::DESC_RENDER_BLOCK) ?? return false;
+        rb := borg_proto::RenderBlock { s: m.root() };
+        self.apply_block(&rb, block_id);
+        return true;
+    }
+
+    // ---- frames ----
+
+    // Advances animations to `now_ms`, draws what is dirty and appends the terminal bytes (plus
+    // any pending OSC 52 write) to `out`. Returns the bytes appended; 0 when nothing changed.
+    pub fn frame(&mut self, now_ms: u64, out: &mut u8[]) -> u64 {
+        self.now_ms = now_ms;
+        self.model.now_ms = now_ms;
+        if self.wheel.is_active() {
+            n := self.wheel.step();
+            self.apply_scroll(n);
+        }
+        if (self.notice_until_ms != 0) && (now_ms >= self.notice_until_ms) {
+            self.notice_until_ms = 0;
+            self.model.notice.clear();
+            self.state.dirty.mark(tui_state::DIRTY_STATUS);
+        }
+        self.state.tick(now_ms);
+        start := out.len();
+        tui_widgets::draw(&mut self.grid, &mut self.state, &mut self.model);
+        self.grid.render(out);
+        if out.len() != start {
+            self.redraws += 1;
+        }
+        if self.clipboard.len() != 0 {
+            out.append(&self.clipboard);
+            self.clipboard.clear();
+        }
+        n := out.len() - start;
+        self.bytes_out += n;
+        return n;
+    }
+
+    // Milliseconds until the controller needs to run again, or -1 to sleep until input: idle
+    // (no animation, no easing, no pending ESC, no notice expiry) never wakes.
+    pub fn next_timeout(&self, now_ms: u64) -> i32 {
+        never: u64 = 18446744073709551615;
+        mut due := self.state.pulse.next_wake_ms(now_ms) ?? never;
+        if self.wheel.is_active() {
+            due = due.min(now_ms + tui_widgets::SCROLL_FRAME_MS);
+        }
+        if self.parser.has_pending() {
+            due = due.min(now_ms + ESC_FLUSH_MS);
+        }
+        if self.notice_until_ms != 0 {
+            due = due.min(self.notice_until_ms);
+        }
+        if self.dictation.recording {
+            due = due.min(now_ms + 33);
+        }
+        if due == never {
+            return -1;
+        }
+        return (due - now_ms.min(due)).min(60000).i32();
+    }
+}
+
+impl ClientEvent {
+    pub fn error_code_or(&self, fallback: i32) -> u64 {
+        if self.kind != 0 {
+            return self.kind.u64();
+        }
+        return fallback.wrap_u64() & 65535;
+    }
+}
+
+fn summary_title(capnp: &[u8]) -> u8[] {
+    m := decode_message(.SessionSummary, capnp) ?? return u8[];
+    return borg_proto::SessionSummary::root(&m).title_bytes().copy();
+}
+
+fn line_start(text: &[u8], at: u64) -> u64 {
+    mut i := at.min(text.len());
+    while (i > 0) && (text[i - 1] != 10) {
+        i -= 1;
+    }
+    return i;
+}
+
+fn line_end(text: &[u8], at: u64) -> u64 {
+    mut i := at.min(text.len());
+    while (i < text.len()) && (text[i] != 10) {
+        i += 1;
+    }
+    return i;
+}
+
+pub fn basename(path: &[u8]) -> &[u8] {
+    mut end := path.len();
+    while (end > 1) && (path[end - 1] == 47) {
+        end -= 1;
+    }
+    mut i := end;
+    while (i > 0) && (path[i - 1] != 47) {
+        i -= 1;
+    }
+    return path[i..end];
+}
+
+// ---- CLI ----
+
+pub enum CliCommand: u8 {
+    Tui = 0,
+    Pair = 1,
+    Doctor = 2,
+    Status = 3,
+    Capture = 4,
+    Migrate = 5,
+    Version = 6,
+    Help = 7,
+    Error = 8
+}
+
+pub struct Cli {
+    pub command: CliCommand,
+    pub session: u8[],
+    pub connect: u8[],
+    pub pair_uri: u8[],
+    pub db: u8[],
+    pub prompt: u8[],
+    pub decode: u8[],
+    pub json: bool,
+    pub rest: u8[][],
+    pub error: u8[]
+}
+
+fn hex_val(c: u8) -> u8? {
+    if (c >= 48) && (c <= 57) {
+        return Some(c - 48);
+    } else if (c >= 97) && (c <= 102) {
+        return Some(c - 87);
+    } else if (c >= 65) && (c <= 70) {
+        return Some(c - 55);
+    }
+    return None;
+}
+
+// `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` (or 32 bare hex digits) -> 16 bytes.
+pub fn parse_uuid(text: &[u8]) -> u8[]? {
+    mut digits := u8[];
+    for i, c in text {
+        if c == 45 {
+            if (text.len() != 36) || ((i != 8) && (i != 13) && (i != 18) && (i != 23)) {
+                return None;
+            }
+            continue;
+        }
+        digits.push(hex_val(c) ?? return None);
+    }
+    if digits.len() != 32 {
+        return None;
+    }
+    mut out := u8[];
+    for k in 16 {
+        out.push(digits[2 * k] * 16 + digits[2 * k + 1]);
+    }
+    return Some(out);
+}
+
+pub fn format_uuid(id: &[u8]) -> u8[] {
+    h := tui_widgets::hex(id);
+    mut out := u8[];
+    for i, c in &h {
+        if (i == 8) || (i == 12) || (i == 16) || (i == 20) {
+            out.push(45);
+        }
+        out.push(c);
+    }
+    return out;
+}
+
+fn cli_error(msg: &[u8]) -> Cli {
+    mut c := Cli { command: .Error, session: u8[], connect: u8[], pair_uri: u8[], db: u8[], prompt: u8[], decode: u8[], json: false, rest: u8[][], error: msg.copy() };
+    c.command = .Error;
+    return c;
+}
+
+// Parses `borg` arguments (without argv[0]).
+pub fn parse_cli(args: &u8[][]) -> Cli {
+    mut c := Cli { command: .Tui, session: u8[], connect: u8[], pair_uri: u8[], db: u8[], prompt: u8[], decode: u8[], json: false, rest: u8[][], error: u8[] };
+    mut words := u8[][];
+    mut i: u64 = 0;
+    while i < args.len() {
+        a := args[i].copy();
+        // Subcommands that pass everything after them through.
+        if (words.len() == 0) && (c.command == .Tui) && ((a == "capture") || (a == "migrate")) {
+            c.command = if a == "capture" { .Capture } else { .Migrate };
+            for k in (i + 1)..args.len() {
+                c.rest.push(args[k].copy());
+            }
+            return c;
+        }
+        if (words.len() == 0) && (c.command == .Tui) && ((a == "pair") || (a == "doctor") || (a == "status") || (a == "help") || (a == "version")) {
+            c.command = if a == "pair" { .Pair } else if a == "doctor" { .Doctor } else if a == "status" { .Status } else if a == "help" { .Help } else { .Version };
+            i += 1;
+            continue;
+        }
+        if a == "--" {
+            for k in (i + 1)..args.len() {
+                words.push(args[k].copy());
+            }
+            break;
+        }
+        if a.starts_with("-") && (a.len() > 1) {
+            (name, inline) := match a.find("=") {
+                Some(e) => (a[0..e].copy(), Some(a[e + 1..a.len()].copy())),
+                None => (a.copy(), None)
+            };
+            if (name == "--help") || (name == "-h") {
+                c.command = .Help;
+                i += 1;
+                continue;
+            }
+            if (name == "--version") || (name == "-V") {
+                c.command = .Version;
+                i += 1;
+                continue;
+            }
+            if name == "--json" {
+                c.json = true;
+                i += 1;
+                continue;
+            }
+            takes := (name == "--session") || (name == "--connect") || (name == "--pair") || (name == "--db") || (name == "--decode");
+            if !takes {
+                mut msg := "unknown option ".bytes().copy();
+                msg.append(&name);
+                return cli_error(&msg);
+            }
+            mut value := u8[];
+            match inline {
+                Some(v) => { value = v; },
+                None => {
+                    if i + 1 >= args.len() {
+                        mut msg := name.copy();
+                        msg.append(" needs a value");
+                        return cli_error(&msg);
+                    }
+                    i += 1;
+                    value = args[i].copy();
+                }
+            }
+            if name == "--session" {
+                if parse_uuid(&value).is_none() {
+                    mut msg := "--session needs a UUID, got ".bytes().copy();
+                    msg.append(&value);
+                    return cli_error(&msg);
+                }
+                c.session = value;
+            } else if name == "--connect" {
+                c.connect = value;
+            } else if name == "--pair" {
+                if !value.starts_with(ffi_push::BORG_PAIR_URI_PREFIX.bytes()) {
+                    return cli_error("--pair needs a borg-pair://v2/ URI");
+                }
+                c.pair_uri = value;
+            } else if name == "--db" {
+                c.db = value;
+            } else {
+                c.decode = value;
+            }
+            i += 1;
+            continue;
+        }
+        words.push(a);
+        i += 1;
+    }
+    if c.command == .Pair && (c.decode.len() == 0) && (words.len() == 1) {
+        c.decode = words.pop() ?? u8[];
+    }
+    if words.len() != 0 {
+        if c.command != .Tui {
+            mut msg := "unexpected argument ".bytes().copy();
+            msg.append(&words[0]);
+            return cli_error(&msg);
+        }
+        c.prompt = words.join(" ");
+    }
+    return c;
+}
+
+// ---- paths ----
+
+fn env_or(name: &[u8]) -> u8[] {
+    return process::var(name) ?? u8[];
+}
+
+fn home() -> u8[] {
+    h := env_or("HOME");
+    if h.len() == 0 {
+        return "/tmp".bytes().copy();
+    }
+    return h;
+}
+
+// `$XDG_RUNTIME_DIR/borg` (fallback `/tmp/borg-$USER`).
+pub fn runtime_dir() -> u8[] {
+    r := env_or("XDG_RUNTIME_DIR");
+    if r.len() != 0 {
+        mut out := r;
+        out.append("/borg");
+        return out;
+    }
+    mut out := "/tmp/borg-".bytes().copy();
+    out.append(&env_or("USER"));
+    return out;
+}
+
+pub fn borgd_socket() -> u8[] {
+    mut p := runtime_dir();
+    p.append("/borgd.sock");
+    return p;
+}
+
+// `$XDG_CONFIG_HOME/borg/v2` (fallback `~/.config/borg/v2`): device identity, host identity, PSK.
+pub fn config_dir() -> u8[] {
+    mut base := env_or("XDG_CONFIG_HOME");
+    if base.len() == 0 {
+        base = home();
+        base.append("/.config");
+    }
+    base.append("/borg/v2");
+    return base;
+}
+
+// `$XDG_DATA_HOME/borg/v2/client.db` (fallback `~/.local/share/borg/v2/client.db`).
+pub fn default_db() -> u8[] {
+    mut base := env_or("XDG_DATA_HOME");
+    if base.len() == 0 {
+        base = home();
+        base.append("/.local/share");
+    }
+    base.append("/borg/v2/client.db");
+    return base;
+}
+
+pub fn cstring(s: &[u8]) -> u8[] {
+    mut out := s.copy();
+    out.push(0);
+    return out;
+}
+
+// Whether a local borgd accepts connections on `path`.
+pub fn socket_alive(path: &[u8]) -> bool {
+    p := cstring(path);
+    mut fd := ffi_sys::FdOut { val: -1 };
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_sys::borg_ipc_connect(p.cstr(), &mut fd);
+    }
+    if (rc != 0) || (fd.val < 0) {
+        return false;
+    }
+    unsafe {
+        ffi_sys::borg_fd_close(fd.val);
+    }
+    return true;
+}
+
+// ---- the tty loop ----
+
+pub struct RunOptions {
+    pub client: u64,
+    pub session_id: u8[],
+    pub socket_path: u8[],
+    pub prompt: u8[],
+    pub cwd: u8[],
+    pub alt_screen: bool,
+    pub pairing: tui_widgets::PairingView,
+    pub offline_reason: u8[]
+}
+
+fn poll_add(fds: &mut u8[], fd: i64) {
+    v := fd.wrap_u32();
+    fds.push((v & 255).wrap_u8());
+    fds.push(((v >> 8) & 255).wrap_u8());
+    fds.push(((v >> 16) & 255).wrap_u8());
+    fds.push(((v >> 24) & 255).wrap_u8());
+    // events = POLLIN
+    fds.push(1);
+    fds.push(0);
+    fds.push(0);
+    fds.push(0);
+}
+
+fn poll_ready(fds: &u8[], k: u64) -> bool {
+    // revents: POLLIN | POLLHUP | POLLERR
+    return (fds[8 * k + 6] & 25) != 0;
+}
+
+fn write_fd(fd: i64, bytes: &[u8]) -> bool {
+    if bytes.len() == 0 {
+        return true;
+    }
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_sys::borg_tty_write_all(fd, bytes);
+    }
+    return rc == 0;
+}
+
+fn tty_size() -> tui_term::Size {
+    mut cols := ffi_sys::U32Out { val: 80 };
+    mut rows := ffi_sys::U32Out { val: 24 };
+    mut pw := ffi_sys::U32Out { val: 0 };
+    mut ph := ffi_sys::U32Out { val: 0 };
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_sys::borg_tty_size(1, &mut cols, &mut rows, &mut pw, &mut ph);
+    }
+    if (rc != 0) || (cols.val == 0) || (rows.val == 0) {
+        return tui_term::Size { cols: 80, rows: 24 };
+    }
+    return tui_term::Size { cols: cols.val.min(1000).u16(), rows: rows.val.min(1000).u16() };
+}
+
+fn mono_ms() -> u64 {
+    mut t: u64 = 0;
+    unsafe {
+        t = ffi_sys::borg_mono_ms();
+    }
+    return t;
+}
+
+// The client side of the loop: transport and outbox plumbing between `borg_client` and a local
+// IPC socket.
+struct Link {
+    client: u64,
+    socket_path: u8[],
+    fd: i64,
+    gen: u64
+}
+
+impl Link {
+    fn pump(&mut self, app: &mut AppController, now: u64) {
+        if self.client == 0 {
+            return;
+        }
+        c := self.client;
+        flush_outbox(app, c, now);
+        if app.subscribe.len() == 16 {
+            sub := app.subscribe.replace(u8[]);
+            unsafe {
+                ffi_client::borg_client_subscribe(c, sub.cptr(), 1, 0, now);
+            }
+        }
+        mut outbox := ffi_client::U32Out { val: 0 };
+        unsafe {
+            ffi_client::borg_client_outbox_count(c, &mut outbox);
+        }
+        if app.model.header.outbox != outbox.val.u64() {
+            app.model.header.outbox = outbox.val.u64();
+            app.state.dirty.mark(tui_state::DIRTY_STATUS);
+        }
+        // Events.
+        mut ev: ffi_client::BorgClientEvent;
+        loop {
+            mut rc: i32 = 0;
+            unsafe {
+                rc = ffi_client::borg_client_poll_event(c, &mut ev);
+            }
+            if rc != ffi_client::BORG_CLIENT_OK {
+                break;
+            }
+            e := event_from_ffi(&ev);
+            if e.type == ffi_client::BorgEventType::Dial.u32() {
+                self.dial(e.link_gen, e.route, now);
+            } else if e.type == ffi_client::BorgEventType::CloseTransport.u32() {
+                self.close();
+            } else {
+                app.ingest(&e);
+            }
+        }
+        // Transmit.
+        if self.fd >= 0 {
+            mut buf := u8[0; ffi_client::BORG_CLIENT_MAX_UNIT];
+            loop {
+                mut n := ffi_client::SizeOut { val: 0 };
+                mut rc: i32 = 0;
+                unsafe {
+                    rc = ffi_client::borg_client_poll_transmit(c, now, &mut buf, &mut n);
+                }
+                if rc != ffi_client::BORG_CLIENT_OK {
+                    break;
+                }
+                if !write_fd(self.fd, buf[0..n.val]) {
+                    self.fail(now);
+                    break;
+                }
+            }
+        }
+        mut stats: ffi_client::BorgClientStats;
+        unsafe {
+            if ffi_client::borg_client_stats(c, &mut stats) == ffi_client::BORG_CLIENT_OK {
+                if stats.srtt_ms != app.model.header.rtt_ms {
+                    app.model.header.rtt_ms = stats.srtt_ms;
+                    app.state.dirty.mark(tui_state::DIRTY_STATUS);
+                }
+            }
+        }
+    }
+
+    fn dial(&mut self, gen: u64, route: u32, now: u64) {
+        self.close();
+        self.gen = gen;
+        if route != ffi_client::BorgRoute::LocalIpc.u32() {
+            unsafe {
+                ffi_client::borg_client_transport_failed(self.client, gen, ffi_client::BorgTransportError::Io.u32(), now);
+            }
+            return;
+        }
+        p := cstring(&self.socket_path);
+        mut fd := ffi_sys::FdOut { val: -1 };
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_sys::borg_ipc_connect(p.cstr(), &mut fd);
+        }
+        if (rc != 0) || (fd.val < 0) {
+            unsafe {
+                ffi_client::borg_client_transport_failed(self.client, gen, ffi_client::BorgTransportError::Io.u32(), now);
+            }
+            return;
+        }
+        self.fd = fd.val;
+        unsafe {
+            ffi_client::borg_client_transport_connected(self.client, gen, now);
+        }
+    }
+
+    fn close(&mut self) {
+        if self.fd >= 0 {
+            unsafe {
+                ffi_sys::borg_fd_close(self.fd);
+            }
+            self.fd = -1;
+        }
+    }
+
+    fn fail(&mut self, now: u64) {
+        self.close();
+        unsafe {
+            ffi_client::borg_client_transport_failed(self.client, self.gen, ffi_client::BorgTransportError::Io.u32(), now);
+        }
+    }
+
+    fn recv(&mut self, now: u64) {
+        mut buf := u8[0; 65536];
+        mut n: i64 = 0;
+        unsafe {
+            n = c_read(self.fd.wrap_i32(), &mut buf);
+        }
+        if n <= 0 {
+            self.fail(now);
+            return;
+        }
+        unsafe {
+            ffi_client::borg_client_transport_recv(self.client, self.gen, buf[0..n.u64()], now);
+        }
+    }
+
+    fn deadline_in(&self, now: u64) -> i32 {
+        if self.client == 0 {
+            return -1;
+        }
+        mut at: u64 = 0;
+        unsafe {
+            at = ffi_client::borg_client_next_deadline_ms(self.client);
+        }
+        if at == ffi_client::BORG_CLIENT_NO_DEADLINE {
+            return -1;
+        }
+        return (at - now.min(at)).min(60000).i32();
+    }
+}
+
+fn enqueue(c: u64, kind: u32, cmd_id: &[u8], capnp: &[u8], now: u64) -> i32 {
+    mut rc: i32 = 0;
+    unsafe {
+        id := if cmd_id.len() == 16 { cmd_id.cptr() } else { CPtr::null() };
+        rc = ffi_client::borg_client_enqueue_command(c, kind, id, capnp, now);
+    }
+    return rc;
+}
+
+// Hands every queued command to the client engine (mutating kinds land in its durable SQLite
+// outbox); returns how many it accepted.
+pub fn flush_outbox(app: &mut AppController, c: u64, now: u64) -> u64 {
+    mut accepted: u64 = 0;
+    while app.outbox.len() != 0 {
+        o := app.outbox.remove(0);
+        rc := enqueue(c, o.kind, &o.cmd_id, &o.capnp, now);
+        if rc == ffi_client::BORG_CLIENT_OK {
+            accepted += 1;
+        } else {
+            mut msg := "command not queued: ".bytes().copy();
+            msg.append(&ffi_client::strerror(rc));
+            app.notice(&msg, true);
+        }
+    }
+    return accepted;
+}
+
+fn min_timeout(a: i32, b: i32) -> i32 {
+    if a < 0 {
+        return b;
+    }
+    if b < 0 {
+        return a;
+    }
+    return a.min(b);
+}
+
+// Runs the TUI on the controlling tty until /quit, Ctrl+D or a double Ctrl+C. Returns the exit
+// code. While idle the loop blocks in poll(2) with no timeout and draws nothing.
+pub fn run(opts: RunOptions) -> i32 {
+    mut handle := ffi_sys::PtrOut { val: 0 };
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_sys::borg_tty_enter_raw(ffi_sys::BORG_FD_INVALID, &mut handle);
+    }
+    if rc != 0 {
+        println("borg: stdin is not a terminal (use `borg doctor`)");
+        return 1;
+    }
+    mut winch := ffi_sys::FdOut { val: -1 };
+    unsafe {
+        ffi_sys::borg_tty_winch_fd(handle.val, &mut winch);
+    }
+    size := tty_size();
+    mut app := AppController::new(size.cols, size.rows);
+    app.tmux = env_or("TMUX").len() != 0;
+    app.model.cwd = opts.cwd.copy();
+    app.model.header.workspace = basename(&opts.cwd).copy();
+    app.model.pairing = opts.pairing;
+    app.dictation = Dictation::probe();
+    app.model.dictation = if app.dictation.available { .Idle } else { .Off };
+    app.client = opts.client;
+    mut link := Link { client: opts.client, socket_path: opts.socket_path.copy(), fd: -1, gen: 0 };
+    app.now_ms = mono_ms();
+    if opts.offline_reason.len() != 0 {
+        app.notice(&opts.offline_reason, true);
+    }
+    if opts.client != 0 {
+        app.refresh_sessions(opts.client);
+        if opts.session_id.len() == 16 {
+            app.switch_session(&opts.session_id);
+        }
+        unsafe {
+            ffi_client::borg_client_set_route(opts.client, ffi_client::BorgRoute::LocalIpc.u32(), 1);
+            ffi_client::borg_client_start(opts.client, mono_ms());
+        }
+    }
+    if opts.prompt.len() != 0 {
+        app.send_prompt(&opts.prompt);
+    }
+    mut out := u8[];
+    tui_term::enter_modes(&mut out, opts.alt_screen);
+    write_fd(1, &out);
+    mut input := u8[0; 65536];
+    while !app.quit {
+        now := mono_ms();
+        link.pump(&mut app, now);
+        out.clear();
+        app.frame(now, &mut out);
+        if out.len() != 0 && !write_fd(1, &out) {
+            break;
+        }
+        // Poll set: stdin, SIGWINCH, the borgd link, the microphone.
+        mut fds := u8[];
+        poll_add(&mut fds, 0);
+        poll_add(&mut fds, winch.val);
+        poll_add(&mut fds, link.fd);
+        poll_add(&mut fds, app.dictation.capture_fd().i64());
+        timeout := min_timeout(app.next_timeout(now), link.deadline_in(now));
+        mut ready: i32 = 0;
+        unsafe {
+            ready = c_poll(fds.cptr_mut(), 4, timeout);
+        }
+        now2 := mono_ms();
+        if ready > 0 {
+            if poll_ready(&fds, 0) {
+                mut n: i64 = 0;
+                unsafe {
+                    n = c_read(0, &mut input);
+                }
+                if n <= 0 {
+                    break;
+                }
+                app.now_ms = now2;
+                app.feed_input(input[0..n.u64()]);
+            }
+            if poll_ready(&fds, 1) {
+                mut drain := u8[0; 64];
+                unsafe {
+                    c_read(winch.val.wrap_i32(), &mut drain);
+                }
+                sz := tty_size();
+                app.resize(sz.cols, sz.rows);
+            }
+            if (link.fd >= 0) && poll_ready(&fds, 2) {
+                link.recv(now2);
+            }
+            if poll_ready(&fds, 3) {
+                app.dictation.drain();
+            }
+        } else if ready == 0 {
+            if app.parser.has_pending() {
+                app.flush_input();
+            }
+        }
+        if link.client != 0 && (link.deadline_in(now2) == 0) {
+            unsafe {
+                ffi_client::borg_client_tick(link.client, now2);
+            }
+        }
+    }
+    out.clear();
+    tui_term::exit_modes(&mut out, opts.alt_screen);
+    write_fd(1, &out);
+    link.close();
+    if opts.client != 0 {
+        unsafe {
+            ffi_client::borg_client_stop(opts.client, mono_ms());
+        }
+    }
+    unsafe {
+        ffi_sys::borg_tty_leave_raw(handle.val);
+    }
+    return 0;
+}
