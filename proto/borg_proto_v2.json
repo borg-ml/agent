@@ -1,0 +1,987 @@
+{
+  "name": "borg_proto",
+  "version": {"wire": 2, "schema_minor": 0},
+  "doc": "Borg Protocol v2: canonical application payload schema carried inside Borg Remote v2 AEAD frames (native/borg_crypto/borg_crypto.h). tools/gen_proto.py generates every codec from this file; never edit generated code.",
+  "frame": {
+    "source": "native/borg_crypto/borg_crypto.h",
+    "header_len": 16,
+    "tag_len": 16,
+    "version": 1,
+    "layout": [
+      "byte 0: version (high nibble = 1) | flags (low nibble: 0x01 ZSTD, 0x02 FIN)",
+      "byte 1: lane 0..3",
+      "byte 2: kind (MsgKind)",
+      "byte 3: reserved (0)",
+      "bytes 4..5: payload_len LE16",
+      "bytes 6..7: stream_id LE16",
+      "bytes 8..15: seq LE64"
+    ],
+    "max_payload": 65535,
+    "bulk_lane_max_payload": 4096,
+    "suites": {"STANDARD": 1, "HIGH": 2}
+  },
+  "wire": {
+    "byte_order": "little-endian",
+    "preamble": "Every payload starts with 2 bytes: wire version (2) then MsgKind, which must equal frame header byte 2.",
+    "field_key": "u16 LE = (field_id << 3) | wire_type; field_id 1..8191; field_id 0 is malformed.",
+    "wire_types": [
+      ["FIXED8", 0, "1 byte: u8, bool (0 or 1 only), enum"],
+      ["FIXED16", 1, "2 bytes LE: u16"],
+      ["FIXED32", 2, "4 bytes LE: u32, i32 (two's complement)"],
+      ["FIXED64", 3, "8 bytes LE: u64"],
+      [
+        "LEN",
+        4,
+        "u32 LE length then bytes: str (UTF-8, validated), bytes, [N]u8 (length must equal N), nested struct, union"
+      ],
+      ["5..7", -1, "reserved: malformed, a decoder cannot skip them"]
+    ],
+    "encoding": "Encoders emit fields in ascending field_id order; optional fields are omitted when absent; list elements are emitted as repeated fields in order. The encoding of a value is therefore unique (canonical).",
+    "forward_compat": "Decoders skip fields with unknown field_id of any wire type 0..4 without inspecting the value, keep unknown enum values (enums are open; Lane is closed), and decode unknown RenderBlock tags to Unknown{tag, raw}. A daemon may add optional fields, enum values and RenderBlock variants without a wire version bump; required fields and changed meanings need a new wire version. Unknown MsgKind values return ERR_KIND so clients drop the frame instead of failing the connection.",
+    "decode_order": "Check order is normative so every codec reports the same status: payload length > max_message_len -> LIMIT; < 2 bytes -> TRUNCATED; version -> VERSION; kind -> KIND. Per field: key needs 2 bytes -> TRUNCATED; field_id 0 or wire_type > 4 -> FORMAT; value or LEN prefix past end -> TRUNCATED; known field: wire type mismatch -> FORMAT, repeated singular -> DUPLICATE, list over max_count -> LIMIT, str/bytes over max_len -> LIMIT, under min_len -> FORMAT, [N]u8 length != N -> FORMAT, bool > 1 -> FORMAT, closed enum (Lane) value outside its set -> FORMAT, invalid UTF-8 -> UTF8. After the last field a missing required field -> MISSING. Union payload: first field must be LEN (else FORMAT), and exactly one field (trailing bytes -> FORMAT, empty -> TRUNCATED).",
+    "limits": {"max_message_len": 65535, "max_depth": 4, "bulk_lane_max_message_len": 4096},
+    "mutating_commands": "Every mutating command carries client_cmd_id: [16]u8 as required field 1. borgd applies it in the same SQLite transaction as the effect; a replay returns CommandAck{status: DUPLICATE} with the original applied_seq.",
+    "confirmation_tokens": "ApprovalRequested.confirmation_token is opaque daemon-minted bytes (16..256, e.g. a MAC over approval_id/session/device). Clients echo it verbatim in ApproveAction and never construct it.",
+    "flow_control": "GrantCredit grants per-lane byte/frame credit; L3_BULK messages must also fit the 4096-byte bulk frame cap (checked by the generator)."
+  },
+  "status_codes": [
+    ["OK", 0],
+    ["ERR_ARG", -1],
+    ["ERR_BUFFER", -2],
+    ["ERR_TRUNCATED", -3],
+    ["ERR_FORMAT", -4],
+    ["ERR_UTF8", -5],
+    ["ERR_LIMIT", -6],
+    ["ERR_DUPLICATE", -7],
+    ["ERR_MISSING", -8],
+    ["ERR_VERSION", -9],
+    ["ERR_KIND", -10],
+    ["ERR_LANE", -11]
+  ],
+  "enums": {
+    "Lane": {
+      "doc": "QoS lane, identical to BORG_LANE_* in native/borg_crypto/borg_crypto.h (frame header byte 1).",
+      "closed": true,
+      "values": [["L0_CONTROL", 0], ["L1_FOCUSED", 1], ["L2_BG_SUMMARY", 2], ["L3_BULK", 3]],
+      "repr": "u8"
+    },
+    "Platform": {
+      "values": [["UNKNOWN", 0], ["IOS", 1], ["ANDROID", 2], ["WEB", 3], ["DESKTOP", 4], ["TUI", 5]],
+      "repr": "u8"
+    },
+    "TurnState": {
+      "values": [
+        ["IDLE", 0],
+        ["QUEUED", 1],
+        ["RUNNING", 2],
+        ["AWAITING_APPROVAL", 3],
+        ["AWAITING_INPUT", 4],
+        ["CANCELLING", 5],
+        ["COMPLETED", 6],
+        ["FAILED", 7],
+        ["CANCELLED", 8]
+      ],
+      "repr": "u8"
+    },
+    "ToolStatus": {
+      "values": [["PENDING", 0], ["RUNNING", 1], ["SUCCEEDED", 2], ["FAILED", 3], ["CANCELLED", 4]],
+      "repr": "u8"
+    },
+    "RiskLevel": {
+      "values": [["LOW", 0], ["MEDIUM", 1], ["HIGH", 2], ["CRITICAL", 3]],
+      "repr": "u8"
+    },
+    "ApprovalDecision": {
+      "values": [["APPROVE_ONCE", 1], ["APPROVE_SESSION", 2], ["DENY", 3]],
+      "repr": "u8"
+    },
+    "DictationState": {
+      "values": [["IDLE", 0], ["LISTENING", 1], ["TRANSCRIBING", 2], ["DONE", 3], ["ERROR", 4]],
+      "repr": "u8"
+    },
+    "HealthState": {
+      "values": [["CONNECTED", 0], ["DEGRADED", 1], ["RECONNECTING", 2], ["OFFLINE", 3]],
+      "repr": "u8"
+    },
+    "NoticeLevel": {
+      "values": [["INFO", 0], ["WARNING", 1], ["ERROR", 2]],
+      "repr": "u8"
+    },
+    "GoalAction": {
+      "values": [["SET", 1], ["PAUSE", 2], ["RESUME", 3], ["COMPLETE", 4], ["ABANDON", 5]],
+      "repr": "u8"
+    },
+    "PlanItemStatus": {
+      "values": [["PENDING", 0], ["IN_PROGRESS", 1], ["BLOCKED", 2], ["AWAITING_REVIEW", 3], ["COMPLETED", 4]],
+      "repr": "u8"
+    },
+    "PushProvider": {
+      "values": [["APNS", 1], ["FCM", 2], ["WEB_PUSH", 3]],
+      "repr": "u8"
+    },
+    "CaptureKind": {
+      "values": [["SCREENSHOT", 1], ["CLIPBOARD", 2], ["FILE", 3], ["CAMERA", 4], ["SELECTION", 5]],
+      "repr": "u8"
+    },
+    "DeltaOp": {
+      "values": [["APPEND_TEXT", 1], ["REPLACE", 2], ["SET_TOOL_STATUS", 3]],
+      "repr": "u8"
+    },
+    "AckStatus": {
+      "values": [["ACCEPTED", 0], ["DUPLICATE", 1], ["REJECTED", 2]],
+      "repr": "u8"
+    },
+    "ResyncReason": {
+      "values": [["SEQ_GAP", 1], ["BUFFER_OVERFLOW", 2], ["SCHEMA_CHANGE", 3], ["SERVER_RESTART", 4]],
+      "repr": "u8"
+    },
+    "WakeReason": {
+      "values": [["APPROVAL_NEEDED", 1], ["QUESTION", 2], ["TURN_COMPLETED", 3], ["TURN_FAILED", 4], ["MENTION", 5]],
+      "repr": "u8"
+    },
+    "ErrorCode": {
+      "values": [
+        ["UNSUPPORTED_VERSION", 1],
+        ["MALFORMED", 2],
+        ["LANE_VIOLATION", 3],
+        ["TOO_LARGE", 4],
+        ["UNKNOWN_KIND", 5],
+        ["UNAUTHORIZED", 6],
+        ["RATE_LIMITED", 7],
+        ["INVALID_TOKEN", 8],
+        ["INTERNAL", 9]
+      ],
+      "repr": "u8"
+    }
+  },
+  "structs": {
+    "Markdown": {
+      "fields": [{"id": 1, "name": "text", "type": "str", "max_len": 32768}]
+    },
+    "Thinking": {
+      "fields": [
+        {"id": 1, "name": "text", "type": "str", "max_len": 32768},
+        {"id": 2, "name": "collapsed", "type": "bool"},
+        {"id": 3, "name": "duration_ms", "type": "u32", "optional": true}
+      ]
+    },
+    "ToolCallCard": {
+      "fields": [
+        {"id": 1, "name": "call_id", "type": "str", "max_len": 128},
+        {"id": 2, "name": "tool_name", "type": "str", "max_len": 128},
+        {"id": 3, "name": "status", "type": "ToolStatus"},
+        {"id": 4, "name": "summary", "type": "str", "max_len": 1024},
+        {"id": 5, "name": "input_preview", "type": "str", "optional": true, "max_len": 8192},
+        {"id": 6, "name": "output_preview", "type": "str", "optional": true, "max_len": 16384},
+        {"id": 7, "name": "exit_code", "type": "i32", "optional": true},
+        {"id": 8, "name": "duration_ms", "type": "u32", "optional": true}
+      ]
+    },
+    "DiffHunk": {
+      "fields": [
+        {"id": 1, "name": "path", "type": "str", "max_len": 1024},
+        {"id": 2, "name": "old_start", "type": "u32"},
+        {"id": 3, "name": "old_lines", "type": "u32"},
+        {"id": 4, "name": "new_start", "type": "u32"},
+        {"id": 5, "name": "new_lines", "type": "u32"},
+        {"id": 6, "name": "unified", "type": "str", "max_len": 32768},
+        {"id": 7, "name": "language", "type": "str", "optional": true, "max_len": 32}
+      ]
+    },
+    "ImageRef": {
+      "fields": [
+        {"id": 1, "name": "blob_id", "type": "[32]u8"},
+        {"id": 2, "name": "mime", "type": "str", "max_len": 64},
+        {"id": 3, "name": "width", "type": "u32"},
+        {"id": 4, "name": "height", "type": "u32"},
+        {"id": 5, "name": "byte_len", "type": "u64"},
+        {"id": 6, "name": "alt", "type": "str", "optional": true, "max_len": 1024}
+      ]
+    },
+    "ApprovalCard": {
+      "fields": [
+        {"id": 1, "name": "approval_id", "type": "[16]u8"},
+        {"id": 2, "name": "title", "type": "str", "max_len": 256},
+        {"id": 3, "name": "detail", "type": "str", "max_len": 8192},
+        {"id": 4, "name": "risk", "type": "RiskLevel"},
+        {"id": 5, "name": "tool_name", "type": "str", "optional": true, "max_len": 128},
+        {"id": 6, "name": "decision", "type": "ApprovalDecision", "optional": true},
+        {"id": 7, "name": "expires_at_ms", "type": "u64", "optional": true}
+      ]
+    },
+    "SubagentNode": {
+      "fields": [
+        {"id": 1, "name": "agent_id", "type": "[16]u8"},
+        {"id": 2, "name": "parent_id", "type": "[16]u8", "optional": true},
+        {"id": 3, "name": "name", "type": "str", "max_len": 128},
+        {"id": 4, "name": "state", "type": "TurnState"},
+        {"id": 5, "name": "summary", "type": "str", "optional": true, "max_len": 512},
+        {"id": 6, "name": "model", "type": "str", "optional": true, "max_len": 64}
+      ]
+    },
+    "SubagentTree": {
+      "fields": [{"id": 1, "name": "nodes", "type": "SubagentNode", "list": true, "max_count": 48}]
+    },
+    "UndoCheckpoint": {
+      "fields": [
+        {"id": 1, "name": "checkpoint_id", "type": "[16]u8"},
+        {"id": 2, "name": "label", "type": "str", "max_len": 256},
+        {"id": 3, "name": "created_at_ms", "type": "u64"},
+        {"id": 4, "name": "files_changed", "type": "u32"},
+        {"id": 5, "name": "can_redo", "type": "bool"}
+      ]
+    },
+    "DictationStatus": {
+      "fields": [
+        {"id": 1, "name": "state", "type": "DictationState"},
+        {"id": 2, "name": "elapsed_ms", "type": "u32"},
+        {"id": 3, "name": "partial_text", "type": "str", "optional": true, "max_len": 4096}
+      ]
+    },
+    "ConnectionHealth": {
+      "fields": [
+        {"id": 1, "name": "state", "type": "HealthState"},
+        {"id": 2, "name": "rtt_ms", "type": "u32"},
+        {"id": 3, "name": "via_relay", "type": "bool"},
+        {"id": 4, "name": "detail", "type": "str", "optional": true, "max_len": 512}
+      ]
+    },
+    "ExtensionWidget": {
+      "fields": [
+        {"id": 1, "name": "extension_id", "type": "str", "max_len": 128},
+        {"id": 2, "name": "widget_type", "type": "str", "max_len": 64},
+        {"id": 3, "name": "version", "type": "u32"},
+        {"id": 4, "name": "content_type", "type": "str", "max_len": 64},
+        {"id": 5, "name": "payload", "type": "bytes", "max_len": 16384}
+      ]
+    },
+    "SystemNotice": {
+      "fields": [
+        {"id": 1, "name": "level", "type": "NoticeLevel"},
+        {"id": 2, "name": "text", "type": "str", "max_len": 4096},
+        {"id": 3, "name": "code", "type": "str", "optional": true, "max_len": 64}
+      ]
+    },
+    "PlanItem": {
+      "fields": [
+        {"id": 1, "name": "item_id", "type": "[16]u8"},
+        {"id": 2, "name": "content", "type": "str", "max_len": 500},
+        {"id": 3, "name": "status", "type": "PlanItemStatus"}
+      ]
+    },
+    "Hello": {
+      "fields": [
+        {"id": 1, "name": "proto_min", "type": "u16"},
+        {"id": 2, "name": "proto_max", "type": "u16"},
+        {"id": 3, "name": "platform", "type": "Platform"},
+        {"id": 4, "name": "client_version", "type": "str", "max_len": 64},
+        {"id": 5, "name": "render_caps", "type": "u32"},
+        {"id": 6, "name": "device_name", "type": "str", "optional": true, "max_len": 128},
+        {"id": 7, "name": "resume_token", "type": "bytes", "optional": true, "max_len": 64},
+        {"id": 8, "name": "last_event_seq", "type": "u64", "optional": true}
+      ]
+    },
+    "SubscribeSession": {
+      "fields": [
+        {"id": 1, "name": "session_id", "type": "[16]u8"},
+        {"id": 2, "name": "want_snapshot", "type": "bool"},
+        {"id": 3, "name": "from_seq", "type": "u64", "optional": true}
+      ]
+    },
+    "FocusSession": {
+      "fields": [{"id": 1, "name": "session_id", "type": "[16]u8"}]
+    },
+    "SendPrompt": {
+      "fields": [
+        {"id": 1, "name": "client_cmd_id", "type": "[16]u8"},
+        {"id": 2, "name": "session_id", "type": "[16]u8"},
+        {"id": 3, "name": "text", "type": "str", "max_len": 60000},
+        {"id": 4, "name": "attachments", "type": "[32]u8", "list": true, "max_count": 16}
+      ]
+    },
+    "SteerTurn": {
+      "fields": [
+        {"id": 1, "name": "client_cmd_id", "type": "[16]u8"},
+        {"id": 2, "name": "session_id", "type": "[16]u8"},
+        {"id": 3, "name": "turn_id", "type": "u64"},
+        {"id": 4, "name": "text", "type": "str", "max_len": 16384}
+      ]
+    },
+    "CancelTurn": {
+      "fields": [
+        {"id": 1, "name": "client_cmd_id", "type": "[16]u8"},
+        {"id": 2, "name": "session_id", "type": "[16]u8"},
+        {"id": 3, "name": "turn_id", "type": "u64", "optional": true}
+      ]
+    },
+    "ApproveAction": {
+      "fields": [
+        {"id": 1, "name": "client_cmd_id", "type": "[16]u8"},
+        {"id": 2, "name": "session_id", "type": "[16]u8"},
+        {"id": 3, "name": "approval_id", "type": "[16]u8"},
+        {"id": 4, "name": "decision", "type": "ApprovalDecision"},
+        {"id": 5, "name": "confirmation_token", "type": "bytes", "min_len": 16, "max_len": 256},
+        {"id": 6, "name": "note", "type": "str", "optional": true, "max_len": 1024}
+      ]
+    },
+    "AnswerQuestion": {
+      "fields": [
+        {"id": 1, "name": "client_cmd_id", "type": "[16]u8"},
+        {"id": 2, "name": "session_id", "type": "[16]u8"},
+        {"id": 3, "name": "question_id", "type": "[16]u8"},
+        {"id": 4, "name": "answer", "type": "str", "max_len": 16384},
+        {"id": 5, "name": "choice_index", "type": "u16", "optional": true}
+      ]
+    },
+    "ProvideSecret": {
+      "fields": [
+        {"id": 1, "name": "client_cmd_id", "type": "[16]u8"},
+        {"id": 2, "name": "session_id", "type": "[16]u8"},
+        {"id": 3, "name": "request_id", "type": "[16]u8"},
+        {"id": 4, "name": "secret", "type": "bytes", "max_len": 8192},
+        {"id": 5, "name": "remember", "type": "bool"}
+      ]
+    },
+    "UndoTo": {
+      "fields": [
+        {"id": 1, "name": "client_cmd_id", "type": "[16]u8"},
+        {"id": 2, "name": "session_id", "type": "[16]u8"},
+        {"id": 3, "name": "checkpoint_id", "type": "[16]u8"}
+      ]
+    },
+    "RedoTo": {
+      "fields": [
+        {"id": 1, "name": "client_cmd_id", "type": "[16]u8"},
+        {"id": 2, "name": "session_id", "type": "[16]u8"},
+        {"id": 3, "name": "checkpoint_id", "type": "[16]u8"}
+      ]
+    },
+    "ForkSession": {
+      "fields": [
+        {"id": 1, "name": "client_cmd_id", "type": "[16]u8"},
+        {"id": 2, "name": "session_id", "type": "[16]u8"},
+        {"id": 3, "name": "from_checkpoint", "type": "[16]u8", "optional": true},
+        {"id": 4, "name": "title", "type": "str", "optional": true, "max_len": 256}
+      ]
+    },
+    "SpawnSubagent": {
+      "fields": [
+        {"id": 1, "name": "client_cmd_id", "type": "[16]u8"},
+        {"id": 2, "name": "session_id", "type": "[16]u8"},
+        {"id": 3, "name": "task_name", "type": "str", "max_len": 128},
+        {"id": 4, "name": "prompt", "type": "str", "max_len": 32768},
+        {"id": 5, "name": "parent_agent_id", "type": "[16]u8", "optional": true},
+        {"id": 6, "name": "model", "type": "str", "optional": true, "max_len": 64}
+      ]
+    },
+    "ControlGoal": {
+      "fields": [
+        {"id": 1, "name": "client_cmd_id", "type": "[16]u8"},
+        {"id": 2, "name": "session_id", "type": "[16]u8"},
+        {"id": 3, "name": "action", "type": "GoalAction"},
+        {"id": 4, "name": "objective", "type": "str", "optional": true, "max_len": 4096}
+      ]
+    },
+    "UpdatePlan": {
+      "fields": [
+        {"id": 1, "name": "client_cmd_id", "type": "[16]u8"},
+        {"id": 2, "name": "session_id", "type": "[16]u8"},
+        {"id": 3, "name": "expected_revision", "type": "u64"},
+        {"id": 4, "name": "items", "type": "PlanItem", "list": true, "max_count": 64}
+      ]
+    },
+    "StartBlobUpload": {
+      "fields": [
+        {"id": 1, "name": "client_cmd_id", "type": "[16]u8"},
+        {"id": 2, "name": "transfer_id", "type": "[16]u8"},
+        {"id": 3, "name": "total_len", "type": "u64"},
+        {"id": 4, "name": "sha256", "type": "[32]u8"},
+        {"id": 5, "name": "mime", "type": "str", "max_len": 128},
+        {"id": 6, "name": "name", "type": "str", "optional": true, "max_len": 256}
+      ]
+    },
+    "BlobChunkCmd": {
+      "fields": [
+        {"id": 1, "name": "client_cmd_id", "type": "[16]u8"},
+        {"id": 2, "name": "transfer_id", "type": "[16]u8"},
+        {"id": 3, "name": "offset", "type": "u64"},
+        {"id": 4, "name": "data", "type": "bytes", "max_len": 4000}
+      ]
+    },
+    "FinishBlobUpload": {
+      "fields": [
+        {"id": 1, "name": "client_cmd_id", "type": "[16]u8"},
+        {"id": 2, "name": "transfer_id", "type": "[16]u8"}
+      ]
+    },
+    "RequestBlob": {
+      "fields": [
+        {"id": 1, "name": "transfer_id", "type": "[16]u8"},
+        {"id": 2, "name": "blob_id", "type": "[32]u8"},
+        {"id": 3, "name": "offset", "type": "u64"},
+        {"id": 4, "name": "max_len", "type": "u64", "optional": true}
+      ]
+    },
+    "TranscribeAudio": {
+      "fields": [
+        {"id": 1, "name": "client_cmd_id", "type": "[16]u8"},
+        {"id": 2, "name": "audio_blob_id", "type": "[32]u8"},
+        {"id": 3, "name": "mime", "type": "str", "max_len": 64},
+        {"id": 4, "name": "session_id", "type": "[16]u8", "optional": true},
+        {"id": 5, "name": "language", "type": "str", "optional": true, "max_len": 16}
+      ]
+    },
+    "CaptureInject": {
+      "fields": [
+        {"id": 1, "name": "client_cmd_id", "type": "[16]u8"},
+        {"id": 2, "name": "session_id", "type": "[16]u8"},
+        {"id": 3, "name": "kind", "type": "CaptureKind"},
+        {"id": 4, "name": "blob_id", "type": "[32]u8", "optional": true},
+        {"id": 5, "name": "text", "type": "str", "optional": true, "max_len": 16384},
+        {"id": 6, "name": "caption", "type": "str", "optional": true, "max_len": 1024}
+      ]
+    },
+    "InvokeExtension": {
+      "fields": [
+        {"id": 1, "name": "client_cmd_id", "type": "[16]u8"},
+        {"id": 2, "name": "extension_id", "type": "str", "max_len": 128},
+        {"id": 3, "name": "action", "type": "str", "max_len": 128},
+        {"id": 4, "name": "payload", "type": "bytes", "max_len": 16384},
+        {"id": 5, "name": "session_id", "type": "[16]u8", "optional": true}
+      ]
+    },
+    "RegisterPushToken": {
+      "fields": [
+        {"id": 1, "name": "client_cmd_id", "type": "[16]u8"},
+        {"id": 2, "name": "provider", "type": "PushProvider"},
+        {"id": 3, "name": "token", "type": "bytes", "max_len": 4096},
+        {"id": 4, "name": "app_id", "type": "str", "max_len": 256},
+        {"id": 5, "name": "sandbox", "type": "bool"}
+      ]
+    },
+    "GrantCredit": {
+      "fields": [
+        {"id": 1, "name": "lane", "type": "Lane"},
+        {"id": 2, "name": "credit_bytes", "type": "u32"},
+        {"id": 3, "name": "credit_frames", "type": "u32"}
+      ]
+    },
+    "Ping": {
+      "fields": [{"id": 1, "name": "nonce", "type": "u64"}, {"id": 2, "name": "sent_at_ms", "type": "u64"}]
+    },
+    "Welcome": {
+      "fields": [
+        {"id": 1, "name": "proto_version", "type": "u16"},
+        {"id": 2, "name": "server_version", "type": "str", "max_len": 64},
+        {"id": 3, "name": "host_id", "type": "[16]u8"},
+        {"id": 4, "name": "daemon_epoch", "type": "u64"},
+        {"id": 5, "name": "heartbeat_ms", "type": "u32"},
+        {"id": 6, "name": "initial_credit_bytes", "type": "u32"},
+        {"id": 7, "name": "render_caps", "type": "u32"},
+        {"id": 8, "name": "resume_token", "type": "bytes", "optional": true, "max_len": 64}
+      ]
+    },
+    "SessionSummary": {
+      "fields": [
+        {"id": 1, "name": "session_id", "type": "[16]u8"},
+        {"id": 2, "name": "title", "type": "str", "max_len": 256},
+        {"id": 3, "name": "state", "type": "TurnState"},
+        {"id": 4, "name": "updated_at_ms", "type": "u64"},
+        {"id": 5, "name": "unread", "type": "u32"},
+        {"id": 6, "name": "pending_approvals", "type": "u16"},
+        {"id": 7, "name": "archived", "type": "bool"},
+        {"id": 8, "name": "preview", "type": "str", "optional": true, "max_len": 512},
+        {"id": 9, "name": "cwd", "type": "str", "optional": true, "max_len": 1024},
+        {"id": 10, "name": "model", "type": "str", "optional": true, "max_len": 64}
+      ]
+    },
+    "RenderBlockDelta": {
+      "fields": [
+        {"id": 1, "name": "session_id", "type": "[16]u8"},
+        {"id": 2, "name": "block_id", "type": "u64"},
+        {"id": 3, "name": "seq", "type": "u64"},
+        {"id": 4, "name": "op", "type": "DeltaOp"},
+        {"id": 5, "name": "text", "type": "str", "optional": true, "max_len": 8192},
+        {"id": 6, "name": "block", "type": "RenderBlock", "optional": true},
+        {"id": 7, "name": "tool_status", "type": "ToolStatus", "optional": true}
+      ]
+    },
+    "RenderBlockCommit": {
+      "fields": [
+        {"id": 1, "name": "session_id", "type": "[16]u8"},
+        {"id": 2, "name": "block_id", "type": "u64"},
+        {"id": 3, "name": "seq", "type": "u64"},
+        {"id": 4, "name": "turn_id", "type": "u64"},
+        {"id": 5, "name": "block", "type": "RenderBlock"}
+      ]
+    },
+    "SnapshotBegin": {
+      "fields": [
+        {"id": 1, "name": "session_id", "type": "[16]u8"},
+        {"id": 2, "name": "snapshot_id", "type": "u32"},
+        {"id": 3, "name": "block_count", "type": "u32"},
+        {"id": 4, "name": "base_seq", "type": "u64"}
+      ]
+    },
+    "SnapshotChunk": {
+      "fields": [
+        {"id": 1, "name": "session_id", "type": "[16]u8"},
+        {"id": 2, "name": "snapshot_id", "type": "u32"},
+        {"id": 3, "name": "index", "type": "u32"},
+        {"id": 4, "name": "block_id", "type": "u64"},
+        {"id": 5, "name": "seq", "type": "u64"},
+        {"id": 6, "name": "block", "type": "RenderBlock"}
+      ]
+    },
+    "SnapshotEnd": {
+      "fields": [
+        {"id": 1, "name": "session_id", "type": "[16]u8"},
+        {"id": 2, "name": "snapshot_id", "type": "u32"},
+        {"id": 3, "name": "last_seq", "type": "u64"}
+      ]
+    },
+    "ResyncRequired": {
+      "fields": [
+        {"id": 1, "name": "reason", "type": "ResyncReason"},
+        {"id": 2, "name": "last_good_seq", "type": "u64"},
+        {"id": 3, "name": "session_id", "type": "[16]u8", "optional": true}
+      ]
+    },
+    "ApprovalRequested": {
+      "fields": [
+        {"id": 1, "name": "session_id", "type": "[16]u8"},
+        {"id": 2, "name": "approval_id", "type": "[16]u8"},
+        {"id": 3, "name": "turn_id", "type": "u64"},
+        {"id": 4, "name": "title", "type": "str", "max_len": 256},
+        {"id": 5, "name": "detail", "type": "str", "max_len": 8192},
+        {"id": 6, "name": "risk", "type": "RiskLevel"},
+        {"id": 7, "name": "confirmation_token", "type": "bytes", "min_len": 16, "max_len": 256},
+        {"id": 8, "name": "expires_at_ms", "type": "u64"},
+        {"id": 9, "name": "tool_name", "type": "str", "optional": true, "max_len": 128}
+      ]
+    },
+    "TurnStateChanged": {
+      "fields": [
+        {"id": 1, "name": "session_id", "type": "[16]u8"},
+        {"id": 2, "name": "turn_id", "type": "u64"},
+        {"id": 3, "name": "state", "type": "TurnState"},
+        {"id": 4, "name": "detail", "type": "str", "optional": true, "max_len": 1024}
+      ]
+    },
+    "SubagentTreeDelta": {
+      "fields": [
+        {"id": 1, "name": "session_id", "type": "[16]u8"},
+        {"id": 2, "name": "upserts", "type": "SubagentNode", "list": true, "max_count": 32},
+        {"id": 3, "name": "removed", "type": "[16]u8", "list": true, "max_count": 64}
+      ]
+    },
+    "BlobChunkEvt": {
+      "fields": [
+        {"id": 1, "name": "transfer_id", "type": "[16]u8"},
+        {"id": 2, "name": "offset", "type": "u64"},
+        {"id": 3, "name": "total_len", "type": "u64"},
+        {"id": 4, "name": "data", "type": "bytes", "max_len": 4000}
+      ]
+    },
+    "TranscriptResult": {
+      "fields": [
+        {"id": 1, "name": "client_cmd_id", "type": "[16]u8"},
+        {"id": 2, "name": "text", "type": "str", "max_len": 16384},
+        {"id": 3, "name": "is_final", "type": "bool"},
+        {"id": 4, "name": "confidence_bp", "type": "u16"},
+        {"id": 5, "name": "language", "type": "str", "optional": true, "max_len": 16}
+      ]
+    },
+    "CommandAck": {
+      "fields": [
+        {"id": 1, "name": "client_cmd_id", "type": "[16]u8"},
+        {"id": 2, "name": "status", "type": "AckStatus"},
+        {"id": 3, "name": "applied_seq", "type": "u64"},
+        {"id": 4, "name": "result_id", "type": "[16]u8", "optional": true},
+        {"id": 5, "name": "error_code", "type": "u16", "optional": true},
+        {"id": 6, "name": "message", "type": "str", "optional": true, "max_len": 1024}
+      ]
+    },
+    "PushWakeEvent": {
+      "fields": [
+        {"id": 1, "name": "reason", "type": "WakeReason"},
+        {"id": 2, "name": "badge", "type": "u32"},
+        {"id": 3, "name": "session_id", "type": "[16]u8", "optional": true},
+        {"id": 4, "name": "collapse_key", "type": "str", "optional": true, "max_len": 64}
+      ]
+    },
+    "Pong": {
+      "fields": [
+        {"id": 1, "name": "nonce", "type": "u64"},
+        {"id": 2, "name": "echo_sent_at_ms", "type": "u64"},
+        {"id": 3, "name": "server_time_ms", "type": "u64"}
+      ]
+    },
+    "ProtocolError": {
+      "fields": [
+        {"id": 1, "name": "code", "type": "ErrorCode"},
+        {"id": 2, "name": "fatal", "type": "bool"},
+        {"id": 3, "name": "message", "type": "str", "max_len": 1024},
+        {"id": 4, "name": "offending_kind", "type": "u8", "optional": true},
+        {"id": 5, "name": "client_cmd_id", "type": "[16]u8", "optional": true}
+      ]
+    }
+  },
+  "unions": {
+    "RenderBlock": {
+      "doc": "Canonical render block: the single source of truth for Grail TUI, mobile, web and desktop renderers. Encoded as LEN payload holding exactly one LEN field whose field id is the variant tag. Unknown tags decode to Unknown{tag, raw} and re-encode byte-identically, so clients render a placeholder instead of failing.",
+      "variants": [
+        {"tag": 1, "name": "Markdown", "type": "Markdown"},
+        {"tag": 2, "name": "Thinking", "type": "Thinking"},
+        {"tag": 3, "name": "ToolCallCard", "type": "ToolCallCard"},
+        {"tag": 4, "name": "DiffHunk", "type": "DiffHunk"},
+        {"tag": 5, "name": "ImageRef", "type": "ImageRef"},
+        {"tag": 6, "name": "ApprovalCard", "type": "ApprovalCard"},
+        {"tag": 7, "name": "SubagentTree", "type": "SubagentTree"},
+        {"tag": 8, "name": "UndoCheckpoint", "type": "UndoCheckpoint"},
+        {"tag": 9, "name": "DictationStatus", "type": "DictationStatus"},
+        {"tag": 10, "name": "ConnectionHealth", "type": "ConnectionHealth"},
+        {"tag": 11, "name": "ExtensionWidget", "type": "ExtensionWidget"},
+        {"tag": 12, "name": "SystemNotice", "type": "SystemNotice"}
+      ]
+    }
+  },
+  "messages": [
+    {
+      "kind": 1,
+      "wire_name": "Hello",
+      "type": "Hello",
+      "direction": "client_to_daemon",
+      "lane": "L0_CONTROL",
+      "mutating": false
+    },
+    {
+      "kind": 2,
+      "wire_name": "SubscribeSession",
+      "type": "SubscribeSession",
+      "direction": "client_to_daemon",
+      "lane": "L0_CONTROL",
+      "mutating": false
+    },
+    {
+      "kind": 3,
+      "wire_name": "FocusSession",
+      "type": "FocusSession",
+      "direction": "client_to_daemon",
+      "lane": "L0_CONTROL",
+      "mutating": false
+    },
+    {
+      "kind": 4,
+      "wire_name": "SendPrompt",
+      "type": "SendPrompt",
+      "direction": "client_to_daemon",
+      "lane": "L1_FOCUSED",
+      "mutating": true
+    },
+    {
+      "kind": 5,
+      "wire_name": "SteerTurn",
+      "type": "SteerTurn",
+      "direction": "client_to_daemon",
+      "lane": "L1_FOCUSED",
+      "mutating": true
+    },
+    {
+      "kind": 6,
+      "wire_name": "CancelTurn",
+      "type": "CancelTurn",
+      "direction": "client_to_daemon",
+      "lane": "L0_CONTROL",
+      "mutating": true
+    },
+    {
+      "kind": 7,
+      "wire_name": "ApproveAction",
+      "type": "ApproveAction",
+      "direction": "client_to_daemon",
+      "lane": "L0_CONTROL",
+      "mutating": true
+    },
+    {
+      "kind": 8,
+      "wire_name": "AnswerQuestion",
+      "type": "AnswerQuestion",
+      "direction": "client_to_daemon",
+      "lane": "L1_FOCUSED",
+      "mutating": true
+    },
+    {
+      "kind": 9,
+      "wire_name": "ProvideSecret",
+      "type": "ProvideSecret",
+      "direction": "client_to_daemon",
+      "lane": "L0_CONTROL",
+      "mutating": true
+    },
+    {
+      "kind": 10,
+      "wire_name": "UndoTo",
+      "type": "UndoTo",
+      "direction": "client_to_daemon",
+      "lane": "L1_FOCUSED",
+      "mutating": true
+    },
+    {
+      "kind": 11,
+      "wire_name": "RedoTo",
+      "type": "RedoTo",
+      "direction": "client_to_daemon",
+      "lane": "L1_FOCUSED",
+      "mutating": true
+    },
+    {
+      "kind": 12,
+      "wire_name": "ForkSession",
+      "type": "ForkSession",
+      "direction": "client_to_daemon",
+      "lane": "L1_FOCUSED",
+      "mutating": true
+    },
+    {
+      "kind": 13,
+      "wire_name": "SpawnSubagent",
+      "type": "SpawnSubagent",
+      "direction": "client_to_daemon",
+      "lane": "L1_FOCUSED",
+      "mutating": true
+    },
+    {
+      "kind": 14,
+      "wire_name": "ControlGoal",
+      "type": "ControlGoal",
+      "direction": "client_to_daemon",
+      "lane": "L1_FOCUSED",
+      "mutating": true
+    },
+    {
+      "kind": 15,
+      "wire_name": "UpdatePlan",
+      "type": "UpdatePlan",
+      "direction": "client_to_daemon",
+      "lane": "L1_FOCUSED",
+      "mutating": true
+    },
+    {
+      "kind": 16,
+      "wire_name": "StartBlobUpload",
+      "type": "StartBlobUpload",
+      "direction": "client_to_daemon",
+      "lane": "L3_BULK",
+      "mutating": true
+    },
+    {
+      "kind": 17,
+      "wire_name": "BlobChunk",
+      "type": "BlobChunkCmd",
+      "direction": "client_to_daemon",
+      "lane": "L3_BULK",
+      "mutating": true
+    },
+    {
+      "kind": 18,
+      "wire_name": "FinishBlobUpload",
+      "type": "FinishBlobUpload",
+      "direction": "client_to_daemon",
+      "lane": "L3_BULK",
+      "mutating": true
+    },
+    {
+      "kind": 19,
+      "wire_name": "RequestBlob",
+      "type": "RequestBlob",
+      "direction": "client_to_daemon",
+      "lane": "L3_BULK",
+      "mutating": false
+    },
+    {
+      "kind": 20,
+      "wire_name": "TranscribeAudio",
+      "type": "TranscribeAudio",
+      "direction": "client_to_daemon",
+      "lane": "L1_FOCUSED",
+      "mutating": true
+    },
+    {
+      "kind": 21,
+      "wire_name": "CaptureInject",
+      "type": "CaptureInject",
+      "direction": "client_to_daemon",
+      "lane": "L1_FOCUSED",
+      "mutating": true
+    },
+    {
+      "kind": 22,
+      "wire_name": "InvokeExtension",
+      "type": "InvokeExtension",
+      "direction": "client_to_daemon",
+      "lane": "L1_FOCUSED",
+      "mutating": true
+    },
+    {
+      "kind": 23,
+      "wire_name": "RegisterPushToken",
+      "type": "RegisterPushToken",
+      "direction": "client_to_daemon",
+      "lane": "L0_CONTROL",
+      "mutating": true
+    },
+    {
+      "kind": 24,
+      "wire_name": "GrantCredit",
+      "type": "GrantCredit",
+      "direction": "client_to_daemon",
+      "lane": "L0_CONTROL",
+      "mutating": false
+    },
+    {
+      "kind": 25,
+      "wire_name": "Ping",
+      "type": "Ping",
+      "direction": "client_to_daemon",
+      "lane": "L0_CONTROL",
+      "mutating": false
+    },
+    {
+      "kind": 64,
+      "wire_name": "Welcome",
+      "type": "Welcome",
+      "direction": "daemon_to_client",
+      "lane": "L0_CONTROL",
+      "mutating": false
+    },
+    {
+      "kind": 65,
+      "wire_name": "SessionSummary",
+      "type": "SessionSummary",
+      "direction": "daemon_to_client",
+      "lane": "L2_BG_SUMMARY",
+      "mutating": false
+    },
+    {
+      "kind": 66,
+      "wire_name": "RenderBlockDelta",
+      "type": "RenderBlockDelta",
+      "direction": "daemon_to_client",
+      "lane": "L1_FOCUSED",
+      "mutating": false
+    },
+    {
+      "kind": 67,
+      "wire_name": "RenderBlockCommit",
+      "type": "RenderBlockCommit",
+      "direction": "daemon_to_client",
+      "lane": "L1_FOCUSED",
+      "mutating": false
+    },
+    {
+      "kind": 68,
+      "wire_name": "SnapshotBegin",
+      "type": "SnapshotBegin",
+      "direction": "daemon_to_client",
+      "lane": "L1_FOCUSED",
+      "mutating": false
+    },
+    {
+      "kind": 69,
+      "wire_name": "SnapshotChunk",
+      "type": "SnapshotChunk",
+      "direction": "daemon_to_client",
+      "lane": "L1_FOCUSED",
+      "mutating": false
+    },
+    {
+      "kind": 70,
+      "wire_name": "SnapshotEnd",
+      "type": "SnapshotEnd",
+      "direction": "daemon_to_client",
+      "lane": "L1_FOCUSED",
+      "mutating": false
+    },
+    {
+      "kind": 71,
+      "wire_name": "ResyncRequired",
+      "type": "ResyncRequired",
+      "direction": "daemon_to_client",
+      "lane": "L0_CONTROL",
+      "mutating": false
+    },
+    {
+      "kind": 72,
+      "wire_name": "ApprovalRequested",
+      "type": "ApprovalRequested",
+      "direction": "daemon_to_client",
+      "lane": "L0_CONTROL",
+      "mutating": false
+    },
+    {
+      "kind": 73,
+      "wire_name": "TurnStateChanged",
+      "type": "TurnStateChanged",
+      "direction": "daemon_to_client",
+      "lane": "L0_CONTROL",
+      "mutating": false
+    },
+    {
+      "kind": 74,
+      "wire_name": "SubagentTreeDelta",
+      "type": "SubagentTreeDelta",
+      "direction": "daemon_to_client",
+      "lane": "L2_BG_SUMMARY",
+      "mutating": false
+    },
+    {
+      "kind": 75,
+      "wire_name": "BlobChunk",
+      "type": "BlobChunkEvt",
+      "direction": "daemon_to_client",
+      "lane": "L3_BULK",
+      "mutating": false
+    },
+    {
+      "kind": 76,
+      "wire_name": "TranscriptResult",
+      "type": "TranscriptResult",
+      "direction": "daemon_to_client",
+      "lane": "L1_FOCUSED",
+      "mutating": false
+    },
+    {
+      "kind": 77,
+      "wire_name": "CommandAck",
+      "type": "CommandAck",
+      "direction": "daemon_to_client",
+      "lane": "L0_CONTROL",
+      "mutating": false
+    },
+    {
+      "kind": 78,
+      "wire_name": "PushWakeEvent",
+      "type": "PushWakeEvent",
+      "direction": "daemon_to_client",
+      "lane": "L0_CONTROL",
+      "mutating": false
+    },
+    {
+      "kind": 79,
+      "wire_name": "Pong",
+      "type": "Pong",
+      "direction": "daemon_to_client",
+      "lane": "L0_CONTROL",
+      "mutating": false
+    },
+    {
+      "kind": 80,
+      "wire_name": "ProtocolError",
+      "type": "ProtocolError",
+      "direction": "daemon_to_client",
+      "lane": "L0_CONTROL",
+      "mutating": false
+    }
+  ]
+}
