@@ -33,7 +33,7 @@ All `.grl` modules MUST strictly conform to `/home/shulgin/grail/docs/design/gra
 │   └── build_all.sh             # Unified native build + test + archive aggregation (outputs native/dist/)
 ├── crates/borg-display/         # Isolated Linux headless-Wayland compositor sidecar (Smithay/DRM/EGL; separate binary)
 ├── proto/                       # Canonical Borg Wire Protocol v2 Cap'n Proto schema & zero-dep codegen
-│   ├── borg_proto_v2.capnp      # Official Cap'n Proto schema (48 messages, RenderBlock union, QoS lane annotations)
+│   ├── borg_proto_v2.capnp      # Official Cap'n Proto schema (49 messages incl. SteerTurn on L0, TokenRefresh.dpopToken 6400 B, RenderBlock union, QoS lane annotations)
 │   ├── schema_layout.json       # libcapnp-verified deterministic struct/bit/union layout snapshot
 │   └── gen/{grail,c,ts,swift,kotlin}/ + vectors.json (byte-for-byte verified vs libcapnp)
 ├── tools/
@@ -166,7 +166,7 @@ Grail's work-stealing scheduler (`lib/sched.grl`) hands its worker queue to a sp
 
 - Pure Grail `0.4.0` + `borg_tls` + `borg_crypto` (~500 LOC, zero DB, zero V8, zero S3, <5 MB binary).
 - Terminates TLS 1.3 (preferring `X25519MLKEM768` + `ML-DSA-65` cert, or sits behind Caddy/reverse proxy).
-- Authenticates hosts and clients via replay-protected DPoP (`borg_dpop_verify`).
+- Authenticates paired hosts and clients via replay-protected DPoP (`borg_dpop_verify`), and admits first-contact unpaired clients presenting `X-Borg-Pair-Ticket` (verified via `borg_pair_relay_ticket(host_id, psk)`) alongside DPoP so the client can complete the 1-RTT `BORG_HS_FLAG_PAIRING` (`SLH-DSA` root-certified) pairing handshake end-to-end with `borgd`.
 - Maintains only in-memory rendezvous tables: `host_id -> active host tunnel`, `pairing_code -> short-lived rendezvous`, and `device_id -> encrypted/opaque push_token (APNs / FCM)`.
 - **Zero plaintext visibility:** forwards opaque E2E-encrypted frames between client and `borgd`.
 - **Push-wake hook:** `borgd` can send a tiny signed `PushWakeRequest { device_id, kind: ApprovalNeeded | TurnDone | AgentBlocked, badge_count }` when no mobile socket is currently attached; Relay dispatches a minimal opaque APNs (HTTP/2 JWT) / FCM (HTTP/1.1 OAuth2) push notification so the iOS/Android app wakes and fetches the encrypted delta over E2E Remote v2.
@@ -190,11 +190,12 @@ Grail's work-stealing scheduler (`lib/sched.grl`) hands its worker queue to a sp
   - `w4_tools_codemode`: `borg2/src/tools/{registry,builtins,codemode,search}.grl`
   - `w4_cua_dictation`: `borg2/src/tools/{cua,dictation}.grl`
   - `w4_extensions_capture`: `borg2/src/tools/extensions.grl` + `borg2/src/bin/capture_main.grl`
-- **Wave 5 (TUI, CLI & Mobile Expo/RN JSI Bridge — 3 parallel workers):**
+- **Wave 1 (Completed & Verified Pre-Grail-0.4.0 Foundations):**
+  - All 10 native C11 libraries (`native/`), unified `libborg_client` over Cap'n Proto v2 (`native/borg_client/`), and 1-RTT QR first-contact pairing (`BORG_HS_FLAG_PAIRING`, `borg_client_new_pairing`, `borg_client_pair_relay_ticket`)
+  - Official Cap'n Proto v2 schema + 5 zero-dep codecs (`proto/`), live-verified against `libcapnp` and Grail `0.4.0` `stage2`
+  - Shared `@borg/client` (`packages/borg-client-ts/` with `NativeBorgClient` + live `libborg_client.so` FFI bridge), C++17 JSI TurboModule + iOS/Android bindings (`mobile/modules/borg-native-client/`), Expo Router New Arch mobile app (`mobile/`), persistent Python code-mode worker (`python/`), deterministic mock provider harness (`tools/mock_providers/`), and Borg v1→v2 migrator (`tools/migrate_v1_to_v2.py`)
+- **Wave 5 (TUI & CLI):**
   - `w5_tui`: `borg2/src/tui/{state,term,markdown,widgets,app}.grl` + `borg2/src/bin/borg_main.grl`
-  - `w1f_client_capnp` (runs pre-Grail-0.4.0 once `w1g_capnp_proto` lands): Unify `native/borg_client` onto `proto/gen/c/borg_proto.h` (real Cap'n Proto v2 payloads + frame kinds + 4-lane QoS + hybrid PQC)
-  - `w1f_client_ts` (runs pre-Grail-0.4.0): Build `packages/borg-client-ts/` shared zero-dep TS runtime (Cap'n Proto v2 codec, browser WS/TLS + E2E PQC adapter, strict monotonic view-store, PromptOutbox + `mergeRecall`, `../borg/apps/web-react` compatibility adapter)
-  - `w1f_mobile_expo` (runs pre-Grail-0.4.0): Build `mobile/` Expo / React Native (New Architecture + C++ JSI TurboModule binding `libborg_client` + Swift Live Activity/APNs module + Kotlin FCM/ForegroundService module + T3-Code-caliber native-feel screens consuming `packages/borg-client-ts`)
 - **Wave 6 (End-to-End Integration, Stress/Chaos Verification & Main Cutover):**
   - Build all binaries via `borg2/build.sh`
   - Run full automated gates: 64-agent concurrency throughput, `SIGKILL` `pi-durable` crash recovery, `tc netem` / 500 kbps 200 ms RTT 4-lane QoS preemption, 50k-event offline snapshot resync, TUI headless PTY mouse/image/undo test, `borg capture` HUD test, Python worker leak/cancel test, and live provider smoke tests
