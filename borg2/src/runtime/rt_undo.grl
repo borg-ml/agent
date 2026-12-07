@@ -1,0 +1,479 @@
+module rt_undo;
+use rt_durable;
+use borg_types;
+use borg_state_machines;
+use borg_types::BorgError;
+use borg_types::SessionId;
+use borg_types::TurnId;
+use borg_types::Seq;
+use borg_types::Digest;
+use borg_state_machines::UndoPointState;
+use borg_state_machines::UndoEvent;
+use borg_state_machines::UndoDirection;
+use borg_state_machines::CasCheck;
+use borg_state_machines::ConflictDiff;
+use rt_durable::DurableStore;
+use rt_durable::FileImage;
+
+// Multi-file filesystem undo/redo over the store's CAS blobs and undo checkpoint rows.
+//
+// A turn records each touched file's pre-image before the edit and its post-image after it; the
+// checkpoint manifest persists both. Undo and redo first verify every file still matches the
+// image they start from, so a conflict mutates nothing unless forced. Checkpoint rows and their
+// active/undone state live in the journal WAL, so undo history survives restarts.
+
+const MANIFEST_MAGIC: u64 = 827141442;
+const NULL_LEN: u64 = 4294967295;
+
+pub struct FileEntry {
+    pub path: string,
+    pub pre: FileImage,
+    pub post: FileImage
+}
+
+pub struct Checkpoint {
+    pub checkpoint_id: u64,
+    pub turn: TurnId,
+    // The caller's journal position for the turn.
+    pub turn_seq: Seq,
+    // The UNDO_CHECKPOINT event's seq.
+    pub journal_seq: Seq,
+    pub active: bool,
+    pub files: FileEntry[]
+}
+
+pub struct FileConflict {
+    pub path: string,
+    // "" when the file was expected (or found) absent.
+    pub expected_sha256: string,
+    pub actual_sha256: string,
+    pub diff: ConflictDiff
+}
+
+pub struct UndoApplied {
+    pub checkpoint_id: u64,
+    pub turn: TurnId,
+    pub files: u64,
+    pub forced: bool,
+    pub state: UndoPointState
+}
+
+pub struct UndoConflict {
+    pub checkpoint_id: u64,
+    pub state: UndoPointState,
+    pub conflicts: FileConflict[]
+}
+
+pub enum UndoOutcome {
+    Applied(UndoApplied),
+    // Nothing on disk was modified.
+    Conflicted(UndoConflict),
+    // No checkpoint to undo (or redo).
+    Nothing
+}
+
+// ---- Manifest ---------------------------------------------------------------------------------
+
+fn put_uint(out: &mut u8[], v: u64, n: u64) {
+    for i in n {
+        out.push((v >> (8 * i)).wrap_u8());
+    }
+}
+
+fn put_str(out: &mut u8[], v: &[u8]) {
+    put_uint(out, v.len(), 4);
+    out.append(v);
+}
+
+fn put_image(out: &mut u8[], img: &FileImage) {
+    mut e: u64 = 0;
+    if img.existed {
+        e = 1;
+    }
+    put_uint(out, e, 1);
+    put_str(out, img.sha256.bytes());
+    put_uint(out, img.mode.u64(), 4);
+}
+
+// u32 magic, u64 turn_seq, u32 count, then per file: str path, pre image, post image; an image
+// is u8 existed, str sha256, u32 mode. Integers little-endian, str = u32 length + bytes.
+pub fn encode_manifest(turn_seq: Seq, files: &FileEntry[]) -> u8[] {
+    mut out := u8[];
+    put_uint(&mut out, MANIFEST_MAGIC, 4);
+    put_uint(&mut out, turn_seq.u64(), 8);
+    put_uint(&mut out, files.len(), 4);
+    for f in files {
+        put_str(&mut out, f.path.bytes());
+        put_image(&mut out, &f.pre);
+        put_image(&mut out, &f.post);
+    }
+    out
+}
+
+struct Reader<a> {
+    buf: &a [u8],
+    pos: u64,
+    bad: bool
+}
+
+impl<a> Reader<a> {
+    fn uint(&mut self, n: u64) -> u64 {
+        if self.bad || self.pos + n > self.buf.len() {
+            self.bad = true;
+            return 0;
+        }
+        mut v: u64 = 0;
+        for i in n {
+            v = v | (self.buf[self.pos + i].u64() << (8 * i));
+        }
+        self.pos += n;
+        v
+    }
+
+    fn str(&mut self) -> string {
+        n := self.uint(4);
+        if self.bad || n == NULL_LEN || self.pos + n > self.buf.len() {
+            self.bad = true;
+            return "".to_string();
+        }
+        mut out := u8[];
+        out.append(self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        out.text()
+    }
+
+    fn image(&mut self) -> FileImage {
+        existed := self.uint(1) != 0;
+        sha := self.str();
+        mode := self.uint(4).wrap_u32();
+        FileImage { existed: existed, sha256: sha, mode: mode }
+    }
+}
+
+pub fn decode_manifest(bytes: &[u8]) -> BorgError!(Seq, FileEntry[]) {
+    mut r := Reader { buf: bytes, pos: 0, bad: false };
+    magic := r.uint(4);
+    turn_seq := r.uint(8);
+    count := r.uint(4);
+    if r.bad || magic != MANIFEST_MAGIC {
+        return BorgError::about(.Internal, "undo manifest", "bad magic");
+    }
+    mut files: FileEntry[] = [];
+    for _ in count {
+        path := r.str();
+        pre := r.image();
+        post := r.image();
+        files.push(FileEntry { path: path, pre: pre, post: post });
+    }
+    if r.bad || r.pos != bytes.len() {
+        return BorgError::about(.Internal, "undo manifest", "truncated or trailing bytes");
+    }
+    (Seq(turn_seq), files)
+}
+
+// Every checkpoint of the session, oldest first, with decoded manifests.
+pub fn list_checkpoints(store: &DurableStore, session: &SessionId) -> BorgError!Checkpoint[] {
+    mut out: Checkpoint[] = [];
+    for rec in store.list_undo_checkpoints(session)? {
+        (turn_seq, files) := decode_manifest(&rec.manifest)?;
+        out.push(
+            Checkpoint {
+                checkpoint_id: rec.checkpoint_id,
+                turn: rec.turn,
+                turn_seq: turn_seq,
+                journal_seq: rec.journal_seq,
+                active: rec.active,
+                files: files,
+            }
+        );
+    }
+    out
+}
+
+// ---- Turn capture -----------------------------------------------------------------------------
+
+struct Pending {
+    path: string,
+    pre: FileImage,
+    post: FileImage?
+}
+
+pub struct UndoEngine {
+    pending: Pending[]
+}
+
+fn copy_image(img: &FileImage) -> FileImage {
+    FileImage { existed: img.existed, sha256: img.sha256.bytes().text(), mode: img.mode }
+}
+
+fn release_image(store: &DurableStore, img: &FileImage) -> BorgError!() {
+    if img.existed {
+        store.blob_unref(&img.sha256)?;
+    }
+    return ();
+}
+
+impl UndoEngine {
+    pub fn new() -> UndoEngine {
+        UndoEngine { pending: [] }
+    }
+
+    // Starts a new turn's capture, forgetting any uncommitted one.
+    pub fn begin_turn_capture(&mut self) {
+        self.pending = [];
+    }
+
+    pub fn captured(&self) -> u64 {
+        self.pending.len()
+    }
+
+    // Records `path`'s pre-edit image (bytes into the CAS, existence, mode). The first capture of
+    // a path in a turn wins.
+    pub fn capture_pre(&mut self, store: &DurableStore, path: &str) -> BorgError!() {
+        for p in &self.pending {
+            if p.path == path {
+                return ();
+            }
+        }
+        img := store.snapshot_file(path)?;
+        self.pending.push(Pending { path: path.to_string(), pre: img, post: None });
+        return ();
+    }
+
+    // Records `path`'s post-edit image; a later capture replaces an earlier one.
+    pub fn capture_post(&mut self, store: &DurableStore, path: &str) -> BorgError!() {
+        mut at: u64? = None;
+        for i, p in &self.pending {
+            if p.path == path {
+                at = Some(i);
+            }
+        }
+        i := at ?? return BorgError::about(
+            .Invalid,
+            path,
+            "capture_post without capture_pre in this turn"
+        );
+        img := store.snapshot_file(path)?;
+        match &self.pending[i].post {
+            Some(old) => {
+                release_image(store, old)?;
+            },
+            None => {}
+        }
+        self.pending[i].post = Some(img);
+        return ();
+    }
+
+    // Persists the turn's changed files as an active checkpoint (dropping the session's undone
+    // checkpoints, whose blobs are released). `None` when no captured file changed.
+    pub fn commit_checkpoint(
+        &mut self,
+        store: &DurableStore,
+        session: &SessionId,
+        turn: TurnId,
+        journal_seq: Seq
+    ) -> BorgError!u64? {
+        mut files: FileEntry[] = [];
+        for p in &self.pending {
+            match &p.post {
+                Some(post) => {
+                    if p.pre.same(post) {
+                        release_image(store, &p.pre)?;
+                        release_image(store, post)?;
+                    } else {
+                        files.push(
+                            FileEntry {
+                                path: p.path.bytes().text(),
+                                pre: copy_image(&p.pre),
+                                post: copy_image(post),
+                            }
+                        );
+                    }
+                },
+                None => {
+                    return BorgError::about(
+                        .Invalid,
+                        &p.path,
+                        "capture_post missing before commit_checkpoint"
+                    );
+                }
+            }
+        }
+        self.pending = Pending[];
+        if files.len() == 0 {
+            none: u64? = None;
+            return none;
+        }
+        superseded := list_checkpoints(store, session)?;
+        saved := store.save_undo_checkpoint(session, turn, &encode_manifest(journal_seq, &files))?;
+        for cp in &superseded {
+            if !cp.active {
+                for f in &cp.files {
+                    release_image(store, &f.pre)?;
+                    release_image(store, &f.post)?;
+                }
+            }
+        }
+        id: u64? = Some(saved.checkpoint_id);
+        id
+    }
+}
+
+// ---- Undo / redo ------------------------------------------------------------------------------
+
+fn digest_of(sha: &str) -> Digest {
+    if sha.len() == 0 {
+        return Digest { bytes: [0; 32] };
+    }
+    match Digest::from_hex(sha) {
+        d: Digest => {
+            return d;
+        },
+        borg_types::ParseError => {
+            return Digest { bytes: [0; 32] };
+        }
+    }
+}
+
+fn image_sha(img: &FileImage) -> string {
+    if img.existed {
+        return img.sha256.bytes().text();
+    }
+    "".to_string()
+}
+
+fn transition(state: &UndoPointState, ev: &UndoEvent) -> BorgError!UndoPointState {
+    match state.next(ev) {
+        s: UndoPointState => {
+            return s;
+        },
+        e: borg_state_machines::TransitionError => {
+            return rt_durable::transition_error(&e);
+        }
+    }
+}
+
+fn event_for(direction: UndoDirection, check: CasCheck) -> UndoEvent {
+    if direction == .Undo {
+        return UndoEvent::Undo(check);
+    }
+    UndoEvent::Redo(check)
+}
+
+// Moves one checkpoint across its files: every file must currently match `from` (unless forced)
+// and is then restored to `to`. The pre-flight check runs over all files before any is touched.
+fn apply(
+    store: &DurableStore,
+    session: &SessionId,
+    cp: &Checkpoint,
+    direction: UndoDirection,
+    force: bool
+) -> BorgError!UndoOutcome {
+    mut start := UndoPointState::Active;
+    if direction == .Redo {
+        start = .Undone;
+    }
+    if !force {
+        mut conflicts: FileConflict[] = [];
+        for f in &cp.files {
+            mut from := &f.post;
+            if direction == .Redo {
+                from = &f.pre;
+            }
+            expected := image_sha(from);
+            probe := store.probe_file(&f.path, &expected)?;
+            if !probe.matches {
+                diff := ConflictDiff {
+                    direction: direction,
+                    expected: digest_of(&expected),
+                    actual: digest_of(&probe.current_sha256),
+                };
+                conflicts.push(
+                    FileConflict {
+                        path: f.path.bytes().text(),
+                        expected_sha256: expected,
+                        actual_sha256: probe.current_sha256,
+                        diff: diff,
+                    }
+                );
+            }
+        }
+        if conflicts.len() > 0 {
+            first := &conflicts[0];
+            state := transition(
+                &start,
+                &event_for(
+                    direction,
+                    CasCheck { expected: first.diff.expected, actual: first.diff.actual }
+                )
+            )?;
+            return UndoOutcome::Conflicted(
+                UndoConflict { checkpoint_id: cp.checkpoint_id, state: state, conflicts: conflicts }
+            );
+        }
+    }
+    for f in &cp.files {
+        mut from := &f.post;
+        mut to := &f.pre;
+        if direction == .Redo {
+            from = &f.pre;
+            to = &f.post;
+        }
+        probe := store.restore_file_checked(
+            &f.path,
+            &image_sha(from),
+            &image_sha(to),
+            to.mode,
+            force
+        )?;
+        if !probe.matches {
+            return BorgError::about(.Conflict, &f.path, "file changed during undo/redo");
+        }
+    }
+    zero := digest_of("");
+    state := transition(&start, &event_for(direction, CasCheck { expected: zero, actual: zero }))?;
+    store.mark_undo_state(session, cp.checkpoint_id, direction == .Redo)?;
+    UndoOutcome::Applied(
+        UndoApplied {
+            checkpoint_id: cp.checkpoint_id,
+            turn: cp.turn,
+            files: cp.files.len(),
+            forced: force,
+            state: state,
+        }
+    )
+}
+
+// Reverts the newest active checkpoint: files created by the turn are removed, modified and
+// deleted ones get their exact pre-turn bytes and mode back.
+pub fn undo_latest(
+    store: &DurableStore,
+    session: &SessionId,
+    force: bool
+) -> BorgError!UndoOutcome {
+    mut at: u64? = None;
+    cps := list_checkpoints(store, session)?;
+    for i, cp in &cps {
+        if cp.active {
+            at = Some(i);
+        }
+    }
+    i := at ?? return UndoOutcome::Nothing;
+    apply(store, session, &cps[i], .Undo, force)
+}
+
+// Re-applies the oldest undone checkpoint (undone checkpoints are dropped once a new turn
+// commits, so every remaining one is redoable).
+pub fn redo_latest(
+    store: &DurableStore,
+    session: &SessionId,
+    force: bool
+) -> BorgError!UndoOutcome {
+    cps := list_checkpoints(store, session)?;
+    for cp in &cps {
+        if !cp.active {
+            return apply(store, session, cp, .Redo, force);
+        }
+    }
+    UndoOutcome::Nothing
+}
