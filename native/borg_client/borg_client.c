@@ -23,7 +23,7 @@
 #define SNAP_MAX_FAILURES 3u
 #define SNAP_MAX_BLOCKS (1u << 20)
 #define COPY_DEPTH_MAX 64u
-#define TOKEN_REFRESH_MAX 4096u /* TokenRefresh.dpopToken $maxLen */
+#define TOKEN_REFRESH_MAX BORG_DPOP_MAX_TOKEN_LEN /* 6400u: TokenRefresh.dpopToken $maxLen */
 
 /* ------------------------------------------------------------------ utils */
 

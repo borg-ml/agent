@@ -1331,7 +1331,7 @@ D_SearchSessions.fields = [
   { kind: 1, flags: 0, disc: 65535, slot: 1, minLen: 0, maxLen: 1024, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
 ];
 D_TokenRefresh.fields = [
-  { kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 4096, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
+  { kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 6400, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
 ];
 D_Welcome.fields = [
   { kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 64, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },

@@ -927,7 +927,7 @@ static const BorgFieldDesc borg_search_sessions_fields[] = {
 };
 const BorgStructDesc borg_search_sessions_desc = {"SearchSessions", 1, 2, 0, 0, 2, borg_search_sessions_fields};
 static const BorgFieldDesc borg_token_refresh_fields[] = {
-    {1, 0, 65535, 0, 0, 4096, 0, 0, 0, NULL}, /* dpopToken */
+    {1, 0, 65535, 0, 0, 6400, 0, 0, 0, NULL}, /* dpopToken */
 };
 const BorgStructDesc borg_token_refresh_desc = {"TokenRefresh", 0, 1, 0, 0, 1, borg_token_refresh_fields};
 static const BorgFieldDesc borg_welcome_fields[] = {

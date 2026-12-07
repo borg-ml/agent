@@ -560,7 +560,7 @@ struct SearchSessions $kind(30) $lane(l1Focused) $direction(clientToDaemon) {
 }
 
 struct TokenRefresh $kind(31) $lane(l0Control) $direction(clientToDaemon) {
-  dpopToken @0 :Text $maxLen(4096);
+  dpopToken @0 :Text $maxLen(6400);
 }
 
 # ---- Daemon -> client events (kinds 64..81) -------------------------------------------------

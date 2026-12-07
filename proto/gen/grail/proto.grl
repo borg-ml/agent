@@ -2165,7 +2165,7 @@ fn field_desc(d: u64, k: u64) -> FieldDesc {
     }
     if d == 46 {
         if k == 0 {
-            return fd(1, 0, 65535, 0, 0, 4096, 0, 0, 0, 0);
+            return fd(1, 0, 65535, 0, 0, 6400, 0, 0, 0, 0);
         }
     }
     if d == 47 {

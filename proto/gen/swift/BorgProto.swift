@@ -1263,7 +1263,7 @@ public enum Desc {
         FieldDesc(kind: 1, flags: 0, disc: 65535, slot: 1, minLen: 0, maxLen: 1024, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
     ])
     public static let tokenRefresh = StructDesc(name: "TokenRefresh", dataWords: 0, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [
-        FieldDesc(kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 4096, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
+        FieldDesc(kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 6400, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
     ])
     public static let welcome = StructDesc(name: "Welcome", dataWords: 3, ptrCount: 3, hasUnion: false, discOffset: 0, fields: [
         FieldDesc(kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 64, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),

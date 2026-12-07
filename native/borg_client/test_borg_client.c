@@ -1771,11 +1771,8 @@ static void test_supervisor(const Keys *k) {
     OK(borg_client_relay_token(c, token, sizeof(token), &tl));
     OK(borg_dpop_verify(k->client_pubid, token, tl, k->relay_host, t, 0, jti, &claims));
     CHECK(claims.iat_ms == t);
-    if (tl <= 4096) { /* TokenRefresh.dpopToken $maxLen(4096) */
-        CHECK(trc == BORG_CLIENT_OK && s.tokens == 1 && !strcmp(s.token, token));
-    } else {
-        CHECK(trc == BORG_CLIENT_ERR_LIMIT && s.tokens == 0); /* never sends a schema-invalid TokenRefresh */
-    }
+    CHECK(tl <= BORG_DPOP_MAX_TOKEN_LEN);
+    CHECK(trc == BORG_CLIENT_OK && s.tokens == 1 && !strcmp(s.token, token));
     OK(borg_client_list_sessions(c, 0, 0, 1, "relay", t));
     pump(c, &s, &p, t);
     OK(p.last_rc);

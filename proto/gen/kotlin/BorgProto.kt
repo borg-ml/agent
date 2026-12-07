@@ -1379,7 +1379,7 @@ object Desc {
             FieldDesc(1, 0, 65535, 1, 0, 1024, 0, 0, 0, null),
         )
         D_TokenRefresh.fields = arrayOf(
-            FieldDesc(1, 0, 65535, 0, 0, 4096, 0, 0, 0, null),
+            FieldDesc(1, 0, 65535, 0, 0, 6400, 0, 0, 0, null),
         )
         D_Welcome.fields = arrayOf(
             FieldDesc(1, 0, 65535, 0, 0, 64, 0, 0, 0, null),
