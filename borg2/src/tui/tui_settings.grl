@@ -3195,9 +3195,9 @@ impl SettingsScreen {
             search_x := search_right - search_w;
             grid.fill(search_x, header_y, search_w, 1, st(tui_term::RESET, tui_term::SETTINGS_PANEL, 0));
             if self.query.len() == 0 {
-                put(grid, search_x + 1, header_y, search_right, "⌕ Type to search", st(tui_term::SETTINGS_MUTED, tui_term::SETTINGS_PANEL, 0));
+                put(grid, search_x + 1, header_y, search_right, &cat(&[self.values.icons.search().bytes(), " Type to search".bytes()]), st(tui_term::SETTINGS_MUTED, tui_term::SETTINGS_PANEL, 0));
             } else {
-                put(grid, search_x + 1, header_y, search_right, &cat(&["⌕ ".bytes(), &self.query, "▏".bytes()]), st(tui_term::WHITE, tui_term::SETTINGS_PANEL, 0));
+                put(grid, search_x + 1, header_y, search_right, &cat(&[self.values.icons.search().bytes(), " ".bytes(), &self.query, "▏".bytes()]), st(tui_term::WHITE, tui_term::SETTINGS_PANEL, 0));
             }
         }
         rule_y := header_y + 1;

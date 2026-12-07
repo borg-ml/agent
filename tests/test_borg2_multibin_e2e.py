@@ -1416,7 +1416,7 @@ class BorgTuiPtyTest(LiveCase):
                     if not chunk:
                         break
                     buf.extend(chunk)
-                if not approved and (b"Allow" in buf or b"approval" in buf.lower()):
+                if not approved and (b"Approval required" in buf or b"Allow" in buf):
                     metric("live borg TUI OpenAI exec approval modal (ms)", round((time.perf_counter() - t0) * 1000, 1))
                     os.write(master_fd, b"y")
                     approved = True
@@ -1581,16 +1581,19 @@ class CodeModeImageUndoMigrateAcpTest(LiveCase):
                 os.write(master_fd, b"y")
                 self.assertTrue(
                     drain_until(
-                        lambda: b"live-preview" in buf and "\u2580".encode() in buf and b"Edited" in buf and b"Checkpoint" in buf,
+                        lambda: b"live-preview" in buf and "\u2580".encode() in buf and b"Edited" in buf,
                         10.0,
                     ),
-                    "borg TUI rendered half-block image, caption, assistant reply, and UndoCheckpoint",
+                    "borg TUI rendered half-block image, caption, and assistant reply",
                 )
-                metric("live borg TUI Code Mode show_image + halfblock + UndoCheckpoint (ms)",
+                metric("live borg TUI Code Mode show_image + halfblock (ms)",
                        round((time.perf_counter() - t0) * 1000, 1))
                 self.assertEqual(demo.read_text(), "after-edit\n")
 
                 os.write(master_fd, b"/undo\r")
+                self.assertTrue(drain_until(lambda: b"Rewind to" in buf, 5.0),
+                                "live PTY /undo opened the Rewind picker with the checkpoint")
+                os.write(master_fd, b"\r")
                 self.assertTrue(drain_until(lambda: demo.read_text() == "before-edit\n", 5.0),
                                 "live PTY /undo restored exact pre-edit file bytes")
                 os.write(master_fd, b"/redo\r")

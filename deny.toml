@@ -1,56 +1,23 @@
 [advisories]
-# These advisories report upstream maintenance status, not vulnerabilities,
-# and currently have no safe upgrade. The first two come through syntect; the
-# remaining entries are transitive dependencies of GPUI (paste is also used by
-# image codecs shared with the TUI). cgmath (RUSTSEC-2026-0196) comes through
-# smithay in the borg-display compositor. pin-utils (RUSTSEC-2026-0441) is only
-# reachable through GPUI's vendored zed-async-tar -> async-std, and its upstream
-# repository was archived with no safe replacement version.
-# zbus_names/zvariant/derive moved into zbus 6; AT-SPI and GPUI still
-# require zbus 5 and provide no compatible migration yet (0370–0372).
-# chrono (RUSTSEC-2026-0543) is unmaintained but still required by sqlx,
-# ts-rs and serde_with, and is the persisted timestamp type across Borg.
+# cgmath (RUSTSEC-2026-0196) is a transitive dependency of smithay in borg-display.
 ignore = [
-    "RUSTSEC-2026-0543",
-    "RUSTSEC-2026-0370",
-    "RUSTSEC-2026-0371",
-    "RUSTSEC-2026-0372",
-    "RUSTSEC-2024-0320",
-    "RUSTSEC-2025-0141",
-    "RUSTSEC-2025-0052",
-    "RUSTSEC-2024-0384",
-    "RUSTSEC-2024-0436",
-    "RUSTSEC-2026-0173",
-    "RUSTSEC-2025-0134",
-    "RUSTSEC-2026-0206",
-    "RUSTSEC-2026-0192",
     "RUSTSEC-2026-0196",
-    "RUSTSEC-2026-0441",
 ]
 
 [licenses]
 confidence-threshold = 0.8
 allow = [
-    "0BSD",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
-    "BSL-1.0",
-    "CDLA-Permissive-2.0",
-    "CC0-1.0",
     "ISC",
     "MIT",
     "MPL-2.0",
-    "NCSA",
     "Unicode-3.0",
-    "Unlicense",
     "Zlib",
 ]
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-git = [
-    "https://github.com/launchbadge/sqlx",
-]

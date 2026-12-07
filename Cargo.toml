@@ -1,32 +1,6 @@
 [workspace]
-members = [
-    "crates/borg-view",
-    "crates/borg-core",
-    "crates/borg-dictation",
-    "crates/borg-agent-runtime",
-    "crates/borg-provider",
-    "crates/borg-remote",
-    "crates/borg-search",
-    "crates/borg-ui",
-    "crates/borg-tui",
-    "crates/borg-gui",
-    "crates/borg-cli",
-    "crates/borg-display",
-    "crates/borg-lanes",
-]
-default-members = [
-    "crates/borg-core",
-    "crates/borg-dictation",
-    "crates/borg-agent-runtime",
-    "crates/borg-provider",
-    "crates/borg-remote",
-    "crates/borg-search",
-    "crates/borg-ui",
-    "crates/borg-tui",
-    "crates/borg-cli",
-    "crates/borg-display",
-    "crates/borg-lanes",
-]
+members = ["crates/borg-display"]
+default-members = ["crates/borg-display"]
 resolver = "2"
 
 [workspace.package]
@@ -40,45 +14,8 @@ authors = ["Borg contributors"]
 
 [workspace.dependencies]
 anyhow = "1.0.104"
-agent-client-protocol = "2.0.0"
-async-trait = "0.1.92"
-base64 = "0.23.1"
-borg-core = { path = "crates/borg-core" }
-borg-dictation = { path = "crates/borg-dictation" }
-blu-lang = "0.1.0"
-chrono = { version = "0.4.45", features = ["serde"] }
-borg-search = { path = "crates/borg-search" }
-borg-ui = { path = "crates/borg-ui" }
-borg-tui = { path = "crates/borg-tui" }
-dirs = "6.0.0"
-futures = "0.3"
-grep-matcher = "0.1"
-grep-regex = "0.1"
-grep-searcher = "0.1"
-hex = "0.4"
-ignore = "0.4"
-flate2 = "1"
 libc = "0.2"
-regex = "1"
-reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "http2", "json", "multipart", "query", "rustls", "stream"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_ignored = "0.1"
-serde_json = { version = "1.0.151", features = ["arbitrary_precision"] }
-sha2 = "0.11.0"
-# SQLx 0.9.0 can underflow num_idle and wedge pool maintenance; pin a revision with the upstream fix that also allows libsqlite3-sys 0.39 (bundled SQLite >= 3.54, RUSTSEC-2026-0459).
-sqlx = { git = "https://github.com/launchbadge/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c", default-features = false, features = ["chrono", "json", "postgres", "runtime-tokio", "tls-rustls", "uuid"] }
-tar = "0.4"
-tempfile = "3.27.0"
-toml = "1.1.4"
-tokio = { version = "1.53.3", features = ["full"] }
-tokio-util = { version = "0.7.19", features = ["io"] }
-tracing = "0.1.44"
-ts-rs = { version = "12.0.1", features = ["chrono-impl", "serde-json-impl", "uuid-impl"] }
-url = "2.5.9"
-uuid = { version = "1.26.0", features = ["serde", "v4", "v5", "v7"] }
-zstd = "0.14.3"
+serde_json = { version = "1.0.157", features = ["arbitrary_precision"] }
 
 [profile.dev]
-# Debug info dominated target/ size. Opt back in for one build with
-# CARGO_PROFILE_DEV_DEBUG=true.
 debug = false

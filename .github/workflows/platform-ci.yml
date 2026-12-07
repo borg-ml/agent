@@ -1,4 +1,4 @@
-name: Borg Agent platform CI
+name: Borg Agent CI
 
 on:
   push:
@@ -7,20 +7,16 @@ on:
   pull_request:
   workflow_dispatch:
 
-env:
-  BORG_TEST_SESSIONS_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
-  BORG_SESSIONS_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
-
 permissions:
   contents: read
 
 concurrency:
-  group: borg-agent-platform-${{ github.workflow }}-${{ github.ref }}
+  group: borg-agent-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  quality:
-    name: workspace quality
+  borg-display:
+    name: borg-display (Rust sidecar)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -28,156 +24,55 @@ jobs:
         with:
           toolchain: "1.98.0"
           components: rustfmt, clippy
-      - name: Install quality tools
-        run: cargo install --locked just cargo-deny cargo-audit
-      - name: Install borg-display build dependencies
+      - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
-      - uses: ./.github/actions/test-postgres
-      - name: Run workspace verification
-        run: just verify
+      - name: Install quality tools
+        run: cargo install --locked just cargo-deny
+      - name: Verify borg-display
+        run: just display-verify
+      - name: Build borg-display release
+        run: cargo build --release -p borg-display --locked
 
-  native:
-    name: ${{ matrix.target }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            archive: tar
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            archive: tar
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            archive: tar
-          - os: macos-15
-            target: aarch64-apple-darwin
-            archive: tar
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            archive: zip
-          - os: windows-11-arm
-            target: aarch64-pc-windows-msvc
-            archive: zip
-    runs-on: ${{ matrix.os }}
+  client-ts-and-mobile:
+    name: "@borg/client & mobile"
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
-        with:
-          toolchain: "1.98.0"
-          targets: ${{ matrix.target }}
-      - uses: ./.github/actions/test-postgres
-      - name: Build Borg Agent
-        run: cargo build --locked --release --target ${{ matrix.target }} -p borg
-      - name: Run native Borg Agent core-flow tests
-        run: cargo test --locked --target ${{ matrix.target }} -p borg --no-fail-fast -- --test-threads=4
-      - name: Smoke-test the native Borg Agent binary
-        shell: bash
+      - uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2
+      - name: Install @borg/client dependencies
+        working-directory: packages/borg-client-ts
+        run: bun install --frozen-lockfile
+      - name: Test & typecheck @borg/client
+        working-directory: packages/borg-client-ts
         run: |
-          binary="target/${{ matrix.target }}/release/borg"
-          if [[ "${{ matrix.archive }}" == "zip" ]]; then
-            binary="${binary}.exe"
-          fi
-          "$binary" --version
-          "$binary" --help >/dev/null
-      # The managed cluster outlives the Borg that started it. If it inherits
-      # Borg's stdout, anything reading Borg's output through a pipe (scripts,
-      # CI, `borg doctor | more`) waits on the cluster instead of on Borg.
-      - name: Piped borg doctor finishes while its session cluster keeps running
-        if: matrix.archive == 'zip'
-        shell: pwsh
+          bun test
+          bunx tsc --noEmit
+      - name: Test mobile client layer
+        working-directory: mobile
+        run: bun test
+
+  native-c11:
+    name: native C11 substrate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install CMake and build libraries
         run: |
-          $binary = Resolve-Path "target/${{ matrix.target }}/release/borg.exe"
-          $env:BORG_HOME = Join-Path $env:RUNNER_TEMP "borg-doctor-home"
-          # The workflow points Borg at the CI server; this step needs the managed cluster.
-          Remove-Item Env:BORG_SESSIONS_URL
-          if (-not (Get-Command pg_ctl -ErrorAction SilentlyContinue)) {
-            $env:Path = "$(Join-Path $env:RUNNER_TEMP 'postgres/pgsql/bin');$env:Path"
-          }
-          $job = Start-Job { & $using:binary doctor 2>&1 | Out-String }
-          $finished = Wait-Job $job -Timeout 120
-          $output = Receive-Job $job | Out-String
-          $output
-          $started = Test-Path (Join-Path $env:BORG_HOME "pgdata\postmaster.pid")
-          cmd /c "pg_ctl -D `"$env:BORG_HOME\pgdata`" -m fast -w stop > NUL 2>&1"
-          if (-not $finished) { throw "borg doctor's output pipe stayed open after Borg exited" }
-          if (-not $started -or $output -notmatch "Durable session store: ready") { throw "borg doctor did not start its session cluster" }
-          exit 0
-      - name: Package and extract-smoke the Unix archive
-        if: matrix.archive == 'tar'
-        shell: bash
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang pkg-config libssl-dev libsqlite3-dev
+      - name: Configure, build, and test native libraries
         run: |
-          asset="borg-${{ matrix.target }}.tar.gz"
-          stage="$(mktemp -d)"
-          extract="$(mktemp -d)"
-          trap 'rm -rf "$stage" "$extract"' EXIT
-          mkdir "$stage/borg-${{ matrix.target }}"
-          cp "target/${{ matrix.target }}/release/borg" "$stage/borg-${{ matrix.target }}/"
-          # Placeholder providers/claude payload, kept only so updaters older than
-          # this release (which require these files) can install it; delete once
-          # those versions are gone.
-          mkdir -p "$stage/borg-${{ matrix.target }}/providers/claude"
-          printf '#!/bin/sh\necho "Retired Borg placeholder: Borg no longer bundles Claude Code."\n' >"$stage/borg-${{ matrix.target }}/providers/claude/claude"
-          chmod 700 "$stage/borg-${{ matrix.target }}/providers/claude/claude"
-          printf '{}\n' >"$stage/borg-${{ matrix.target }}/providers/claude/manifest.json"
-          printf '{"name":"borg-retired-claude-placeholder","private":true}\n' >"$stage/borg-${{ matrix.target }}/providers/claude/package.json"
-          mkdir -p "$stage/borg-${{ matrix.target }}/docs" "$stage/borg-${{ matrix.target }}/configs" "$stage/borg-${{ matrix.target }}/include"
-          cp docs/blu-extensions.md "$stage/borg-${{ matrix.target }}/docs/"
-          cp docs/terminal-setup.md "$stage/borg-${{ matrix.target }}/docs/"
-          cp configs/extension.example.toml "$stage/borg-${{ matrix.target }}/configs/"
-          cp configs/ghostty-borg.conf "$stage/borg-${{ matrix.target }}/configs/"
-          cp include/borg_extension.h "$stage/borg-${{ matrix.target }}/include/"
-          cp CHANGELOG.md LICENSE NOTICE.md README.md "$stage/borg-${{ matrix.target }}/"
-          tar -C "$stage/borg-${{ matrix.target }}" -czf "$PWD/$asset" \
-            borg providers docs configs include CHANGELOG.md LICENSE NOTICE.md README.md
-          tar -xzf "$asset" -C "$extract"
-          "$extract/borg" --version
-          for name in claude manifest.json package.json; do
-            test -f "$extract/providers/claude/$name"
-          done
-          test -f "$extract/docs/blu-extensions.md"
-          test -f "$extract/docs/terminal-setup.md"
-          test -f "$extract/configs/extension.example.toml"
-          test -f "$extract/configs/ghostty-borg.conf"
-          test -f "$extract/include/borg_extension.h"
-          test -f "$extract/CHANGELOG.md"
-      - name: Package and extract-smoke the Windows archive
-        if: matrix.archive == 'zip'
-        shell: pwsh
+          cmake -S native -B native/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build native/build
+          ctest --test-dir native/build --output-on-failure
+
+  proto-codecs:
+    name: Cap'n Proto v2 codecs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2
+      - name: Install pycapnp and test all codecs
         run: |
-          $asset = "borg-${{ matrix.target }}.zip"
-          $stage = Join-Path $env:RUNNER_TEMP "borg-package-stage"
-          $extract = Join-Path $env:RUNNER_TEMP "borg-package-extract"
-          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-          if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
-          New-Item -ItemType Directory -Path $stage | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/borg.exe" $stage
-          # Placeholder providers/claude payload, kept only so updaters older than
-          # this release (which require these files) can install it; delete once
-          # those versions are gone.
-          New-Item -ItemType Directory -Path "$stage/providers/claude"
-          Set-Content -NoNewline -Path "$stage/providers/claude/claude.exe" -Value "Retired Borg placeholder: Borg no longer bundles Claude Code."
-          Set-Content -NoNewline -Path "$stage/providers/claude/manifest.json" -Value "{}"
-          Set-Content -NoNewline -Path "$stage/providers/claude/package.json" -Value '{"name":"borg-retired-claude-placeholder","private":true}'
-          New-Item -ItemType Directory -Path "$stage/docs", "$stage/configs", "$stage/include"
-          Copy-Item "docs/blu-extensions.md" "$stage/docs/"
-          Copy-Item "docs/terminal-setup.md" "$stage/docs/"
-          Copy-Item "configs/extension.example.toml" "$stage/configs/"
-          Copy-Item "configs/ghostty-borg.conf" "$stage/configs/"
-          Copy-Item "include/borg_extension.h" "$stage/include/"
-          Copy-Item CHANGELOG.md, LICENSE, NOTICE.md, README.md $stage
-          Compress-Archive -Path "$stage/*" -DestinationPath $asset
-          Expand-Archive -Path $asset -DestinationPath $extract
-          $binary = Get-ChildItem -Path $extract -Filter "borg.exe" | Select-Object -First 1
-          if (-not $binary) { throw "packaged borg.exe was not found" }
-          & $binary.FullName --version
-          foreach ($name in "claude.exe", "manifest.json", "package.json") {
-            if (-not (Test-Path (Join-Path $extract "providers/claude/$name"))) { throw "Updater placeholder $name was not packaged" }
-          }
-          if (-not (Get-ChildItem -Path $extract -Recurse -Filter "blu-extensions.md")) { throw "Blu documentation was not packaged" }
-          if (-not (Test-Path (Join-Path $extract "docs/terminal-setup.md"))) { throw "Terminal setup guide was not packaged" }
-          if (-not (Get-ChildItem -Path $extract -Recurse -Filter "extension.example.toml")) { throw "Blu manifest example was not packaged" }
-          if (-not (Test-Path (Join-Path $extract "configs/ghostty-borg.conf"))) { throw "Ghostty configuration was not packaged" }
-          if (-not (Get-ChildItem -Path $extract -Recurse -Filter "borg_extension.h")) { throw "Native extension header was not packaged" }
-          if (-not (Test-Path (Join-Path $extract "CHANGELOG.md"))) { throw "Changelog was not packaged" }
+          pip install pycapnp
+          python3 proto/test_proto.py
