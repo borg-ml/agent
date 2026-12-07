@@ -363,15 +363,22 @@ impl RelayServer {
     pub fn step(&mut self, timeout_ms: u64) {
         mut fds := i32[self.listener.fd];
         mut ev := u64[net_tunnel::POLLIN];
+        mut wait := timeout_ms;
         for c in &self.conns {
             fds.push(c.conn.fd());
             ev.push(c.conn.events());
+            if c.conn.has_pending() {
+                wait = 0;
+            }
         }
         for p in &self.pushes {
             fds.push(p.job.fd());
             ev.push(p.job.events());
+            if p.job.has_pending() {
+                wait = 0;
+            }
         }
-        net_tunnel::poll_fds(fds[..], ev[..], timeout_ms);
+        net_tunnel::poll_fds(fds[..], ev[..], wait);
         self.accept_all();
         mut i: u64 = 0;
         while i < self.conns.len() {
@@ -422,7 +429,7 @@ impl RelayServer {
             // A peer that cannot keep up is dropped rather than buffered without bound.
             self.conns[i].conn.failed = true;
         }
-        self.conns[i].conn.pump();
+        self.conns[i].conn.flush_tx();
     }
 
     fn on_http(&mut self, i: u64, data: &[u8]) {

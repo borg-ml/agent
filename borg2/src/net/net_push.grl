@@ -724,6 +724,13 @@ impl HttpsJob {
         return self.conn.events();
     }
 
+    pub fn has_pending(&self) -> bool {
+        if self.done {
+            return false;
+        }
+        return self.conn.has_pending();
+    }
+
     fn finish(&mut self, ok: bool) {
         self.done = true;
         self.ok = ok;
@@ -758,7 +765,7 @@ impl HttpsJob {
                 if self.h2r.out.len() > 0 {
                     out := self.h2r.out.replace(u8[]);
                     self.conn.send(out[..]);
-                    self.conn.pump();
+                    self.conn.flush_tx();
                 }
                 if self.h2r.failed {
                     self.finish(false);
@@ -888,6 +895,13 @@ impl PushJob {
 
     pub fn events(&self) -> u64 {
         return self.job.events();
+    }
+
+    pub fn has_pending(&self) -> bool {
+        if self.done {
+            return false;
+        }
+        return self.job.has_pending();
     }
 
     pub fn step(&mut self) -> bool {

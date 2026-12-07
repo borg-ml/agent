@@ -825,6 +825,18 @@ impl TlsStream {
         return tls_io(rc, n.val);
     }
 
+    // Decrypted bytes already buffered inside OpenSSL (not visible to poll(2)).
+    pub fn pending(&self) -> u64 {
+        if self.ssl == 0 {
+            return 0;
+        }
+        mut n: u64 = 0;
+        unsafe {
+            n = ffi_tls::borg_tls_pending(self.ssl);
+        }
+        return n;
+    }
+
     // Negotiated ALPN protocol ("" when none).
     pub fn alpn(&self) -> u8[] {
         if self.ssl == 0 {
@@ -929,6 +941,12 @@ impl Conn {
         return self.rx.replace(u8[]);
     }
 
+    // True when user-space buffers hold unread bytes (Conn.rx or OpenSSL's record buffer)
+    // or the connection is dead and needs immediate teardown, so poll(2) must not sleep.
+    pub fn has_pending(&self) -> bool {
+        return (self.rx.len() > 0) || (self.s.pending() > 0) || self.is_dead();
+    }
+
     pub fn events(&self) -> u64 {
         if self.failed {
             return 0;
@@ -949,8 +967,9 @@ impl Conn {
         return ev;
     }
 
-    // One non-blocking round; true when anything moved.
-    pub fn pump(&mut self) -> bool {
+    // Non-blocking connect/handshake/write flush without reading inbound data into `rx`.
+    // Use after `take_rx()` so flushing replies never drains a peer's next frame before `poll(2)`.
+    pub fn flush_tx(&mut self) -> bool {
         if self.failed {
             return false;
         }
@@ -970,8 +989,8 @@ impl Conn {
             self.connecting = false;
             progress = true;
         }
-        self.blocked_on = 0;
         if !self.s.ready {
+            self.blocked_on = 0;
             r := self.s.handshake();
             if r.st == .WantRead {
                 self.blocked_on = POLLIN;
@@ -987,6 +1006,10 @@ impl Conn {
             }
             progress = true;
         }
+        if self.backlog() == 0 {
+            return progress;
+        }
+        self.blocked_on = 0;
         while self.backlog() > 0 {
             mut end := self.tx.len();
             if end - self.tx_off > 65536 {
@@ -1013,6 +1036,19 @@ impl Conn {
             self.tx = self.tx[self.tx_off..].copy();
             self.tx_off = 0;
         }
+        return progress;
+    }
+
+    // One non-blocking round; true when anything moved.
+    pub fn pump(&mut self) -> bool {
+        if self.failed {
+            return false;
+        }
+        self.blocked_on = 0;
+        mut progress := self.flush_tx();
+        if self.failed || self.connecting || !self.s.ready {
+            return progress;
+        }
         mut buf := u8[0; 65536];
         while !self.eof && (self.rx.len() < MAX_RX_BUFFER) {
             r := self.s.read(&mut buf);
@@ -1023,7 +1059,7 @@ impl Conn {
             } else if r.st == .WantRead {
                 break;
             } else if r.st == .WantWrite {
-                self.blocked_on = POLLOUT;
+                self.blocked_on = self.blocked_on | POLLOUT;
                 break;
             } else if r.st == .Eof {
                 self.eof = true;
@@ -1878,7 +1914,7 @@ impl TunnelLink {
                     progress = true;
                 }
                 if self.conn.backlog() > 0 {
-                    self.conn.pump();
+                    self.conn.flush_tx();
                 }
             }
         }
@@ -2259,7 +2295,7 @@ impl RelayHost {
                     }
                 }
                 if self.conn.backlog() > 0 {
-                    self.conn.pump();
+                    self.conn.flush_tx();
                 }
             }
         }

@@ -2500,21 +2500,30 @@ impl Daemon {
             fds.push(self.sigfd.wrap_i32());
             ev.push(net_tunnel::POLLIN);
         }
+        mut timeout := timeout_ms;
         if self.relay.live {
             fds.push(self.relay.conn.fd());
             ev.push(self.relay.conn.events());
+            if self.relay.conn.has_pending() {
+                timeout = 0;
+            }
         }
         for p in &self.peers {
             if !p.closed && (p.wire != WIRE_RELAY) {
                 fds.push(p.conn.fd());
                 ev.push(p.conn.events());
+                if p.conn.has_pending() {
+                    timeout = 0;
+                }
             }
         }
         for t in &self.pushes {
             fds.push(t.job.fd());
             ev.push(t.job.events());
+            if t.job.has_pending() {
+                timeout = 0;
+            }
         }
-        mut timeout := timeout_ms;
         if self.busy() {
             timeout = 0;
         }
@@ -2806,7 +2815,7 @@ impl Daemon {
                 }
             }
             if self.relay.live && (units.len() > 0) {
-                self.relay.conn.pump();
+                self.relay.conn.flush_tx();
             }
             return;
         }
@@ -2814,7 +2823,7 @@ impl Daemon {
             self.peers[i].conn.send(u);
         }
         if self.peers[i].conn.backlog() > 0 {
-            self.peers[i].conn.pump();
+            self.peers[i].conn.flush_tx();
         }
     }
 

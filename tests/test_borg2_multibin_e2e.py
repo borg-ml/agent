@@ -1019,6 +1019,13 @@ class DirectTlsConcurrencyTest(LiveCase):
         self.start_borgd(mock, "--listen", "127.0.0.1:0", "--ephemeral-tls")
         port = log_port(self.wait_log("borgd", "listener on port"), "listener on port")
 
+        # Bare TLS probe that hangs up immediately BEFORE concurrent clients dial (regression guard
+        # against flush_peer/poll_fds stalling subsequent direct TLS peers for ~15s until Ping).
+        probe = subprocess.run(["openssl", "s_client", "-connect", f"127.0.0.1:{port}", "-groups", "X25519MLKEM768",
+                                "-tls1_3", "-brief"], input="", capture_output=True, text=True, timeout=20, check=False)
+        self.assertIn("X25519MLKEM768", probe.stdout + probe.stderr, "listener negotiates X25519MLKEM768")
+        self.assertIn("TLSv1.3", probe.stdout + probe.stderr)
+
         engines = [self.local_engine(f"client{i}.db", route=ROUTE_DIRECT_LAN, dial=direct_dialer(port))
                    for i in range(4)]
         lead, rest = engines[0], engines[1:]
@@ -1045,13 +1052,6 @@ class DirectTlsConcurrencyTest(LiveCase):
             self.assertGreaterEqual(e.count(EV_RENDER_BLOCK_DELTA), 3)
             self.assertEqual(e.count(11), 0, "no ResyncRequired: no dropped frames")
             self.assertEqual(e.lib.borg_client_link_state(e.c), LINK_ONLINE)
-
-        # Checked after the concurrent phase: a bare TLS probe that hangs up early is known to starve
-        # concurrently dialing peers for ~15 s (reported to the borgd owner).
-        probe = subprocess.run(["openssl", "s_client", "-connect", f"127.0.0.1:{port}", "-groups", "X25519MLKEM768",
-                                "-tls1_3", "-brief"], input="", capture_output=True, text=True, timeout=20, check=False)
-        self.assertIn("X25519MLKEM768", probe.stdout + probe.stderr, "listener negotiates X25519MLKEM768")
-        self.assertIn("TLSv1.3", probe.stdout + probe.stderr)
 
         cached = len(lead.cached_blocks(sids[0])[0])
         for e in list(engines):
