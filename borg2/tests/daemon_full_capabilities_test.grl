@@ -968,6 +968,13 @@ fn test_team(t: &mut Tally, mock: &str) {
     check(t, gp && contains(gpout.bytes(), b"in_progress") && (count_of(gpout.bytes(), b"\"content\"") == 2), "team: get_plan keeps order");
     c.free();
     d.shutdown();
+
+    // Restart the daemon on the same SQLite WAL dir and verify the subagent tree survives.
+    mut d2 := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
+    pi2 := d2.session_index(&sid) ?? 0;
+    (r_ok, r_out) := tool(&mut d2, pi2, "list_agents", "{}");
+    check(t, r_ok && contains(r_out.bytes(), b"\"path\":\"/root\"") && contains(r_out.bytes(), b"/root/worker1") && contains(r_out.bytes(), b"/root/worker2"), f"team: subagent tree restored across daemon restart ({r_out})");
+    d2.shutdown();
     rm_rf(root.bytes());
 }
 

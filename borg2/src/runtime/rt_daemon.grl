@@ -1760,6 +1760,7 @@ impl Daemon {
         self.load_pairings();
         self.load_extensions();
         self.load_sessions()?;
+        self.restore_teams();
         mut members := SessionId[];
         for s in &self.sessions {
             members.push(s.sid);
@@ -2070,9 +2071,82 @@ impl Daemon {
             secrets: Secret[],
             unread: 0,
             preview: "".to_string(),
-            agent: "".to_string(),
-            parent: u8[],
+            agent: if info.parent != None { info.team_path.bytes().text() } else { "".to_string() },
+            parent: match &info.parent { Some(p) => p.uuid.as_slice().copy(), None => u8[] },
             last_text: "".to_string()
+        }
+    }
+
+    fn restore_teams(&mut self) {
+        // Identify roots that own at least one recovered child session.
+        mut root_indices := u64[];
+        for i in self.sessions.len() {
+            if self.sessions[i].parent.len() != 16 {
+                continue;
+            }
+            mut cur := i;
+            mut hops: u64 = 0;
+            while (self.sessions[cur].parent.len() == 16) && (hops < 64) {
+                p := self.sessions[cur].parent.copy();
+                let Some(pi) = self.find_session(&p) else {
+                    break;
+                };
+                cur = pi;
+                hops += 1;
+            }
+            if self.sessions[cur].parent.len() == 0 {
+                mut seen := false;
+                for r in &root_indices {
+                    if r.* == cur {
+                        seen = true;
+                        break;
+                    }
+                }
+                if !seen {
+                    root_indices.push(cur);
+                }
+            }
+        }
+        for ri in &root_indices {
+            idx := ri.*;
+            phase: borg_state_machines::SubagentPhase = if self.sessions[idx].archived { .Exited(.Stopped) } else { .IdleReady };
+            sup := rt_subagents::SubagentSupervisor::restore_root(
+                self.ctx_store,
+                self.sessions[idx].sid,
+                &self.sessions[idx].cwd,
+                &self.sessions[idx].provider,
+                &self.sessions[idx].model,
+                MAX_SUBAGENTS,
+                phase
+            );
+            self.subs.push(sup);
+            self.sessions[idx].agent = rt_subagents::ROOT_PATH.bytes().text();
+        }
+        // Restore children in parent-before-child order across arbitrary nesting depths.
+        mut progress := true;
+        while progress {
+            progress = false;
+            for i in self.sessions.len() {
+                if self.sessions[i].parent.len() != 16 {
+                    continue;
+                }
+                sid := self.sessions[i].sid;
+                if self.team_of(&sid) != None {
+                    continue;
+                }
+                parent_raw := self.sessions[i].parent.copy();
+                let Some(psid) = sid_of(&parent_raw) else {
+                    continue;
+                };
+                let Some(ti) = self.team_of(&psid) else {
+                    continue;
+                };
+                path := self.sessions[i].agent.bytes().text();
+                phase: borg_state_machines::SubagentPhase = if self.sessions[i].archived { .Exited(.Stopped) } else { .IdleReady };
+                if self.subs[ti].restore_node(sid, psid, &path, phase) {
+                    progress = true;
+                }
+            }
         }
     }
 
@@ -5153,6 +5227,9 @@ impl Daemon {
                 return berr("spawn", &e);
             }
         }
+        prov_s := prov.text();
+        mdl_s := mdl.text();
+        self.store.upsert_session(&csid, Some(&sid), &path, &cwd, &prov_s, &mdl_s) ?? 0;
         self.sessions[ci].agent = path.bytes().text();
         self.sessions[ci].parent = self.sessions[si].raw.copy();
         self.bus.join(csid);

@@ -185,6 +185,25 @@ impl SubagentSupervisor {
         sup
     }
 
+    // Restores a persisted `/root` node into memory without rewriting SQLite.
+    pub fn restore_root(store: u64, root: borg_types::SessionId, cwd: &str, provider: &str, model: &str, max_active: u64, phase: borg_state_machines::SubagentPhase) -> SubagentSupervisor {
+        mut sup := SubagentSupervisor { store: store, max_active: max_active, cwd: cwd.to_string(), provider: provider.to_string(), model: model.to_string(), nodes: AgentNode[] };
+        sup.nodes.push(AgentNode { session: root, parent: None, path: ROOT_PATH.to_string(), phase: phase });
+        sup
+    }
+
+    // Restores a persisted child node once its parent has been restored.
+    pub fn restore_node(&mut self, session: borg_types::SessionId, parent: borg_types::SessionId, path: &str, phase: borg_state_machines::SubagentPhase) -> bool {
+        if !valid_agent_path(path.bytes()) || (path == ROOT_PATH) {
+            return false;
+        }
+        if self.index_of_session(&parent) == None || self.index_of_session(&session) != None || self.index_of(path.bytes()) != None {
+            return false;
+        }
+        self.nodes.push(AgentNode { session: session, parent: Some(parent), path: path.to_string(), phase: phase });
+        true
+    }
+
     fn persist_session(&self, session: &borg_types::SessionId, parent: borg_types::SessionId?, path: &[u8]) -> borg_types::BorgError!() {
         sid := sid_text(session);
         team := ffi_store::cstring(path);
