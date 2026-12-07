@@ -412,7 +412,7 @@ fn default_worker_script() -> string {
     }
     exe := process::executable();
     d := dir_of(&exe);
-    for rel in [b"../../python/borg_worker.py", b"../python/borg_worker.py", b"python/borg_worker.py"] {
+    for rel in [b"../share/borg/python/borg_worker.py", b"../../python/borg_worker.py", b"../python/borg_worker.py", b"python/borg_worker.py"] {
         p := path_join(&d, rel);
         if fs::exists(&p) {
             return p.text();

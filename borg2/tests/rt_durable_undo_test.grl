@@ -520,7 +520,7 @@ fn spawn_sleep() -> ffi_sys::BorgProc? {
         argv := Argv { a0: path.cptr(), a1: secs.cptr(), a2: CPtr::null() };
         opts := ffi_sys::BorgSpawnOpts {
             path: path.cptr(),
-            argv: cptr(&argv),
+            argv: argv.cptr(),
             envp: CPtr::null(),
             cwd: CPtr::null(),
             flags: 0,

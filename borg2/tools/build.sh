@@ -184,10 +184,19 @@ case "$cmd" in
     for b in borg borgd borg-relay borg-capture; do
       install_atomic "$BORG2_OUT_DIR/$b" "$b"
     done
-    for h in borg-capture-hud borg-evdev; do
+    for h in borg-capture-hud borg-evdev borg-cua-linux; do
       install_atomic "$REPO_ROOT/native/dist/bin/$h" "$h"
     done
     install_atomic "$REPO_ROOT/target/release/borg-display" "borg-display"
+    pydir="$prefix/share/borg/python"
+    mkdir -p "$pydir"
+    for py in borg_worker.py borg_sdk.py protocol.py; do
+      if [ -f "$REPO_ROOT/python/$py" ]; then
+        install -m 0644 "$REPO_ROOT/python/$py" "$pydir/$py.new"
+        mv -f "$pydir/$py.new" "$pydir/$py"
+        echo "Installed $pydir/$py"
+      fi
+    done
     ;;
   *)
     echo "Usage: $0 {which|check|build|run|test-one FILE|test [FILTER]|bins [--release]|install [--release] [PREFIX]}" >&2
