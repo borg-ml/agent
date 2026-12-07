@@ -6,6 +6,7 @@ BORG2_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$BORG2_DIR/.." && pwd)"
 GRAIL_HOME="${GRAIL_HOME:-/home/shulgin/grail}"
 GRAIL_CACHE_DIR="${GRAIL_CACHE_DIR:-$BORG2_DIR/.work/cache}"
+BORG2_OUT_DIR="${BORG2_OUT_DIR:-$BORG2_DIR/build}"
 
 find_grail_bin() {
   if [ -n "${GRAIL_BIN:-}" ] && [ -x "$GRAIL_BIN" ]; then
@@ -31,7 +32,7 @@ find_grail_bin() {
 }
 
 GRAIL_COMPILER="$(find_grail_bin)"
-mkdir -p "$GRAIL_CACHE_DIR" "$BORG2_DIR/build"
+mkdir -p "$GRAIL_CACHE_DIR" "$BORG2_OUT_DIR"
 
 MODULE_ROOTS=(
   --module-root "$BORG2_DIR/src/ffi"
@@ -88,7 +89,7 @@ case "$cmd" in
     if [ ${#rel_flags[@]} -gt 0 ]; then
       suffix="_rel"
     fi
-    out="$BORG2_DIR/build/${stem}${suffix}"
+    out="$BORG2_OUT_DIR/${stem}${suffix}"
     "$GRAIL_COMPILER" build --cache "${rel_flags[@]}" "${MODULE_ROOTS[@]}" -o "$out" "$src"
     exec "$out" "${bin_args[@]}"
     ;;
@@ -119,7 +120,7 @@ case "$cmd" in
       if [ -n "$filter" ] && [[ "$stem" != *"$filter"* ]]; then
         continue
       fi
-      out="$BORG2_DIR/build/${stem}${suffix}"
+      out="$BORG2_OUT_DIR/${stem}${suffix}"
       echo "=== TEST $stem${suffix} ==="
       if "$GRAIL_COMPILER" build --cache "${rel_flags[@]}" "${MODULE_ROOTS[@]}" -o "$out" "$t" && "$out"; then
         passed=$((passed + 1))
@@ -150,12 +151,12 @@ case "$cmd" in
       if [ ! -f "$src" ]; then
         continue
       fi
-      out="$BORG2_DIR/build/$bin_name"
+      out="$BORG2_OUT_DIR/$bin_name"
       echo "=== BUILD $bin_name (${rel_flags[*]:-dev}) ==="
       "$GRAIL_COMPILER" build --cache "${rel_flags[@]}" "${MODULE_ROOTS[@]}" -o "$out" "$src"
       built=$((built + 1))
     done
-    echo "Built $built binaries into $BORG2_DIR/build"
+    echo "Built $built binaries into $BORG2_OUT_DIR"
     ;;
   install)
     rel_flags=()
@@ -181,7 +182,7 @@ case "$cmd" in
       fi
     }
     for b in borg borgd borg-relay borg-capture; do
-      install_atomic "$BORG2_DIR/build/$b" "$b"
+      install_atomic "$BORG2_OUT_DIR/$b" "$b"
     done
     for h in borg-capture-hud borg-evdev; do
       install_atomic "$REPO_ROOT/native/dist/bin/$h" "$h"
