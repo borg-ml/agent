@@ -1037,7 +1037,7 @@ impl Conn {
         return progress;
     }
 
-    // Flushes what the socket accepts within `timeout_ms`, then closes.
+    // Flushes what the socket accepts within 200 ms, then closes.
     pub fn close(&mut self) {
         deadline := now_ms() + 200;
         while !self.failed && !self.connecting && self.s.ready && (self.backlog() > 0) && (now_ms() < deadline) {
