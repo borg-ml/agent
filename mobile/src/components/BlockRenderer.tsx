@@ -1,0 +1,186 @@
+// Renders one transcript BlockDisplay (all 12 RenderBlock kinds plus the unknown placeholder).
+import { memo, useState } from "react";
+import { Pressable, StyleSheet, Text, View } from "react-native";
+import { formatAgo, shortId } from "../models/labels.ts";
+import type { BlockDisplay } from "../models/thread.ts";
+import { mono, radius, space, toneColor, usePalette, type Palette } from "../theme.ts";
+import { Badge, Button, Card } from "./ui.tsx";
+
+export interface BlockActions {
+  onCheckpoint(checkpointId: string, action: "undo" | "redo"): void;
+  onOpenApproval(approvalId: string): void;
+}
+
+function Collapsible({ title, body, initiallyOpen, p }: { readonly title: string; readonly body: string; readonly initiallyOpen: boolean; readonly p: Palette }) {
+  const [open, setOpen] = useState(initiallyOpen);
+  return (
+    <View>
+      <Pressable accessibilityRole="button" onPress={() => setOpen(!open)}>
+        <Text style={[s.meta, { color: p.textFaint }]}>
+          {open ? "\u25be" : "\u25b8"} {title}
+        </Text>
+      </Pressable>
+      {open ? (
+        <Text selectable style={[s.body, { color: p.textDim, fontStyle: "italic" }]}>
+          {body}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+function Code({ text, p, lines = 12 }: { readonly text: string; readonly p: Palette; readonly lines?: number }) {
+  return (
+    <Text selectable numberOfLines={lines} style={[s.code, { backgroundColor: p.codeBg, color: p.textDim }]}>
+      {text}
+    </Text>
+  );
+}
+
+function BlockRendererImpl({ block: b, actions, nowMs }: { readonly block: BlockDisplay; readonly actions: BlockActions; readonly nowMs: number }) {
+  const p = usePalette();
+  switch (b.type) {
+    case "markdown":
+      return (
+        <Text selectable style={[s.body, { color: p.text }]}>
+          {b.text}
+          {b.streaming ? <Text style={{ color: p.accent }}> {"\u258d"}</Text> : null}
+        </Text>
+      );
+    case "thinking":
+      return <Collapsible p={p} title={b.duration ? `Thought for ${b.duration}` : "Thinking\u2026"} body={b.text} initiallyOpen={!b.collapsed} />;
+    case "tool":
+      return (
+        <Card tone={b.tone}>
+          <View style={s.row}>
+            <Text style={[s.title, { color: p.text, fontFamily: mono }]}>{b.toolName}</Text>
+            <Badge label={b.statusLabel} tone={b.tone} />
+          </View>
+          {b.summary ? <Text style={[s.small, { color: p.textDim }]}>{b.summary}</Text> : null}
+          {b.input ? <Code p={p} text={b.input} lines={4} /> : null}
+          {b.output ? <Code p={p} text={b.output} /> : null}
+          {b.exitCode !== undefined || b.duration ? (
+            <Text style={[s.meta, { color: p.textFaint }]}>{[b.exitCode !== undefined ? `exit ${b.exitCode}` : "", b.duration ?? ""].filter(Boolean).join(" \u00b7 ")}</Text>
+          ) : null}
+        </Card>
+      );
+    case "diff":
+      return (
+        <Card>
+          <View style={s.row}>
+            <Text style={[s.title, { color: p.text, fontFamily: mono, flex: 1 }]} numberOfLines={1}>
+              {b.path}
+            </Text>
+            <Text style={[s.meta, { color: p.ok }]}>+{b.added}</Text>
+            <Text style={[s.meta, { color: p.error }]}>-{b.removed}</Text>
+          </View>
+          <View style={[s.diff, { backgroundColor: p.codeBg }]}>
+            <Text style={[s.diffLine, { color: p.textFaint }]}>{b.header}</Text>
+            {b.lines.slice(0, 200).map((l, i) => (
+              <Text
+                key={i}
+                style={[s.diffLine, { color: l.kind === "meta" ? p.textFaint : p.text, backgroundColor: l.kind === "add" ? p.addBg : l.kind === "del" ? p.delBg : "transparent" }]}
+              >
+                {l.text}
+              </Text>
+            ))}
+          </View>
+        </Card>
+      );
+    case "image":
+      return (
+        <View style={[s.image, { aspectRatio: b.aspectRatio, backgroundColor: p.surfaceAlt, borderColor: p.border }]} accessibilityLabel={b.alt}>
+          <Text style={[s.small, { color: p.textDim }]}>{b.alt}</Text>
+          <Text style={[s.meta, { color: p.textFaint }]}>
+            {b.mime} \u00b7 {b.size}
+          </Text>
+        </View>
+      );
+    case "approval":
+      return (
+        <Card tone={b.tone}>
+          <View style={s.row}>
+            <Text style={[s.title, { color: p.text, flex: 1 }]}>{b.title}</Text>
+            <Badge label={b.riskLabel} tone={b.tone} />
+          </View>
+          <Text selectable style={[s.small, { color: p.textDim }]} numberOfLines={6}>
+            {b.detail}
+          </Text>
+          {b.decisionLabel ? (
+            <Text style={[s.meta, { color: p.textFaint }]}>{b.decisionLabel}</Text>
+          ) : (
+            <Button compact label="Review" onPress={() => actions.onOpenApproval(b.approvalId)} />
+          )}
+        </Card>
+      );
+    case "subagents":
+      return (
+        <Card>
+          <Text style={[s.meta, { color: p.textFaint }]}>Subagents</Text>
+          {b.nodes.map((n) => (
+            <Text key={n.agentId} style={[s.small, { color: p.text, paddingLeft: n.depth * space.lg }]} numberOfLines={2}>
+              {n.name} <Text style={{ color: p.textFaint }}>\u00b7 {n.stateLabel}{n.summary ? ` \u00b7 ${n.summary}` : ""}</Text>
+            </Text>
+          ))}
+        </Card>
+      );
+    case "checkpoint":
+      return (
+        <View style={[s.checkpoint, { borderColor: p.border }]}>
+          <Text style={[s.meta, { color: p.textFaint, flex: 1 }]} numberOfLines={1}>
+            \u2691 {b.label || `Checkpoint ${shortId(b.checkpointId)}`} \u00b7 {b.filesChanged} files \u00b7 {formatAgo(b.createdAtMs, nowMs)}
+          </Text>
+          <Button compact tone="plain" label="Undo" onPress={() => actions.onCheckpoint(b.checkpointId, "undo")} />
+          {b.canRedo ? <Button compact tone="plain" label="Redo" onPress={() => actions.onCheckpoint(b.checkpointId, "redo")} /> : null}
+        </View>
+      );
+    case "dictation":
+      return (
+        <Text style={[s.small, { color: b.live ? p.accent : p.textDim }]}>
+          \u25cf {b.stateLabel} {b.elapsed}
+          {b.partialText ? ` \u2014 ${b.partialText}` : ""}
+        </Text>
+      );
+    case "health":
+      return (
+        <Text style={[s.meta, { color: toneColor(p, b.tone) }]}>
+          {b.stateLabel} \u00b7 {b.rtt}
+          {b.viaRelay ? " \u00b7 relay" : ""}
+          {b.detail ? ` \u00b7 ${b.detail}` : ""}
+        </Text>
+      );
+    case "extension":
+      return (
+        <Card>
+          <Text style={[s.meta, { color: p.textFaint }]}>
+            {b.extensionId} \u00b7 {b.widgetType} v{b.version} \u00b7 {b.size}
+          </Text>
+          {b.textPreview !== undefined ? <Code p={p} text={b.textPreview} /> : <Text style={[s.small, { color: p.textDim }]}>{b.contentType}</Text>}
+        </Card>
+      );
+    case "notice":
+      return (
+        <Text style={[s.small, { color: toneColor(p, b.tone) }]}>
+          {b.levelLabel}: {b.text}
+          {b.code ? ` (${b.code})` : ""}
+        </Text>
+      );
+    case "unknown":
+      return <Text style={[s.meta, { color: p.textFaint }]}>{b.label}</Text>;
+  }
+}
+
+export const BlockRenderer = memo(BlockRendererImpl);
+
+const s = StyleSheet.create({
+  body: { fontSize: 16, lineHeight: 23 },
+  small: { fontSize: 14, lineHeight: 20 },
+  meta: { fontSize: 12, lineHeight: 16 },
+  title: { fontSize: 15, fontWeight: "600" },
+  row: { flexDirection: "row", alignItems: "center", gap: space.sm, justifyContent: "space-between" },
+  code: { fontFamily: mono, fontSize: 12, lineHeight: 17, padding: space.sm, borderRadius: radius.sm },
+  diff: { borderRadius: radius.sm, paddingVertical: space.xs },
+  diffLine: { fontFamily: mono, fontSize: 12, lineHeight: 17, paddingHorizontal: space.sm },
+  image: { width: "100%", maxHeight: 320, borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.md, alignItems: "center", justifyContent: "center", gap: space.xs },
+  checkpoint: { flexDirection: "row", alignItems: "center", gap: space.sm, borderTopWidth: StyleSheet.hairlineWidth, borderBottomWidth: StyleSheet.hairlineWidth, paddingVertical: space.xs },
+});
