@@ -97,6 +97,17 @@ static int countThreads() {
     return n;
 }
 
+// Linux clears CLONE_CHILD_CLEARTID (waking pthread_join) slightly before release_task() unlinks
+// /proc/self/task/<tid>, so wait briefly after join() before declaring a thread leak.
+static bool waitThreadCount(int expected, int timeoutMs = 500) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    for (;;) {
+        if (countThreads() == expected) return true;
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
 static Bytes finish(BorgBuilder &b, uint8_t kind) {
     const uint8_t *p = nullptr;
     size_t n = 0;
@@ -1037,7 +1048,7 @@ int main() {
     auto srv = std::make_unique<MockBorgd>(k, sctx);
     const int baseThreads = countThreads();
     testDirectHost(k, deadPort);
-    CHECK(countThreads() == baseThreads);
+    CHECK(waitThreadCount(baseThreads));
 
     auto js = std::make_unique<Js>();
     jsi::Runtime &rt = js->rt;
@@ -1339,10 +1350,10 @@ int main() {
     while (js->invoker->drain(rt, 0)) {
     }
     js.reset();
-    CHECK(countThreads() == baseThreads);
+    CHECK(waitThreadCount(baseThreads));
     srv.reset();
     borg_tls_server_ctx_free(sctx);
-    CHECK(countThreads() == baseThreads - 1);
+    CHECK(waitThreadCount(baseThreads - 1));
     CHECK(nftw(g_tmp.c_str(), rmEntry, 16, FTW_DEPTH | FTW_PHYS) == 0);
     std::printf("ok  h) stop + destruction joined every host thread (threads back to %d)\n", baseThreads - 1);
     std::printf("all borg_jsi_host tests passed\n");
