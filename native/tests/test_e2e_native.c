@@ -347,6 +347,7 @@ typedef struct {
     uint8_t cmd_order[16][16];
     size_t ncmds, fresh, dups, acks_sent;
     int hellos, subscribes;
+    uint16_t hs_flags; /* flags of the last ClientHello */
     bool hello_resume, last_want;
     uint64_t last_from;
     Buf bulk_rx, approve_token;
@@ -772,12 +773,23 @@ static void srv_feed(Srv *s, const uint8_t *data, size_t len) {
             if (s->stage == 0) {
                 uint16_t suite = 0;
                 uint8_t dev[16], want[16];
-                OK(borg_handshake_peek_client_hello(s->rx.d + 2, n, &suite, dev));
+                OK(borg_handshake_peek_client_hello_flags(s->rx.d + 2, n, &suite, &s->hs_flags, dev));
                 OK(borg_identity_device_id(s->k->client_pubid, want));
                 CHECK(suite == BORG_SUITE_STANDARD && !memcmp(dev, want, 16));
-                uint8_t sh[BORG_HANDSHAKE_MAX_MSG_LEN + 2];
+                static uint8_t sh[BORG_HANDSHAKE_MAX_PAIRING_MSG_LEN + 2];
                 size_t shl = 0;
-                OK(borg_handshake_new_server(s->k->server, s->k->client_pubid, s->k->psk, &s->hs));
+                if (s->hs_flags == BORG_HS_FLAG_PAIRING) {
+                    /* First contact: PSK-check the scanner before any KEM or signing work, then prove
+                     * the host identity with the root certificate. */
+                    uint8_t idp[BORG_IDENTITY_PUBLIC_MAX_LEN];
+                    size_t il = 0;
+                    OK(borg_handshake_verify_pairing_hello(s->rx.d + 2, n, s->k->psk, idp, sizeof(idp), &il));
+                    CHECK(il == s->k->client_pub_len && !memcmp(idp, s->k->client_pub, il));
+                    OK(borg_handshake_new_server_pairing(s->k->server, s->k->root_pub, s->k->root_pub_len,
+                                                         s->k->server_sig, s->k->server_sig_len, s->k->psk, &s->hs));
+                } else {
+                    OK(borg_handshake_new_server(s->k->server, s->k->client_pubid, s->k->psk, &s->hs));
+                }
                 OK(borg_handshake_server_respond(s->hs, s->rx.d + 2, n, sh + 2, sizeof(sh) - 2, &shl));
                 sh[0] = (uint8_t)shl;
                 sh[1] = (uint8_t)(shl >> 8);
@@ -785,6 +797,12 @@ static void srv_feed(Srv *s, const uint8_t *data, size_t len) {
                 s->stage = 1;
             } else {
                 OK(borg_handshake_server_finish(s->hs, s->rx.d + 2, n, &s->ch));
+                if (s->hs_flags == BORG_HS_FLAG_PAIRING) {
+                    uint8_t idp[BORG_IDENTITY_PUBLIC_MAX_LEN];
+                    size_t il = 0;
+                    OK(borg_handshake_export_paired_client(s->hs, idp, sizeof(idp), &il));
+                    CHECK(il == s->k->client_pub_len && !memcmp(idp, s->k->client_pub, il));
+                }
                 borg_handshake_free(s->hs);
                 s->hs = NULL;
                 s->stage = 2;
@@ -1534,6 +1552,79 @@ static int rm_entry(const char *path, const struct stat *sb, int flag, struct FT
     return remove(path);
 }
 
+/* First contact from the pairing QR alone (host id, root key digest, PSK) over real TCP + TLS 1.3:
+ * root-certified pairing handshake -> Welcome -> snapshot; the reopened cache is already paired and
+ * reconnects with the lean flags=0 handshake. */
+static void test_first_contact_pairing(void) {
+    Keys k;
+    keys_init(&k);
+    Net net;
+    net_init(&net);
+    char srvdir[256], db[256];
+    snprintf(srvdir, sizeof(srvdir), "%s/borgd-pair", g_tmp);
+    snprintf(db, sizeof(db), "%s/pair-cache.db", g_tmp);
+    CHECK(mkdir(srvdir, 0700) == 0);
+    Srv s;
+    srv_init(&s, &k, srvdir);
+    srv_block(&s, 1, "assistant: hello from the paired host", false);
+
+    uint8_t host_id[16], root_sha[32];
+    unsigned int dl = 32;
+    OK(borg_identity_device_id(k.server, host_id));
+    CHECK(EVP_Digest(k.root_pub, k.root_pub_len, root_sha, &dl, EVP_sha256(), NULL) == 1);
+    BorgClientConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.db_path = db;
+    cfg.identity_private = k.client_priv;
+    cfg.identity_private_len = k.client_priv_len;
+    cfg.psk = k.psk;
+    cfg.jitter_seed = 9;
+    cfg.platform = BORG_PLATFORM_TUI;
+
+    Link link = {.cfd = -1, .sfd = -1};
+    Ctx x = {.s = &s, .l = &link, .now = 1000};
+    OK(borg_client_new_pairing(&cfg, host_id, root_sha, &x.c));
+    char ticket[64];
+    size_t tl = 0;
+    CHECK(borg_client_is_paired(x.c) == 0);
+    OK(borg_client_pair_relay_ticket(x.c, ticket, sizeof(ticket), &tl));
+    CHECK(tl == 43);
+    OK(borg_client_subscribe(x.c, s.sid, 1, 0, x.now));
+    OK(borg_client_set_route(x.c, BORG_ROUTE_DIRECT_LAN, 1));
+    go_online(&x, &net);
+    CHECK(s.hs_flags == BORG_HS_FLAG_PAIRING && s.hellos == 1 && borg_client_is_paired(x.c) == 1);
+    CHECK(count_type(&x, 0, BORG_EV_SNAPSHOT_APPLIED) == 1);
+    CHECK(borg_client_pair_relay_ticket(x.c, ticket, sizeof(ticket), &tl) == BORG_CLIENT_ERR_NOT_FOUND);
+    OK(borg_client_stop(x.c, x.now));
+    client_drain(&x);
+    link_close_client(&link);
+    link_close_server(&link);
+    borg_client_free(x.c);
+
+    OK(borg_client_new_pairing(&cfg, host_id, root_sha, &x.c));
+    CHECK(borg_client_is_paired(x.c) == 1);
+    OK(borg_client_set_route(x.c, BORG_ROUTE_DIRECT_LAN, 1));
+    x.nlog = 0;
+    go_online(&x, &net);
+    CHECK(s.hs_flags == 0 && s.hellos == 2);
+    CHECK(check_state_matches(x.c, &s, NULL) == 1);
+    OK(borg_client_stop(x.c, x.now));
+    client_drain(&x);
+    link_close_client(&link);
+    link_close_server(&link);
+    borg_client_free(x.c);
+    printf("ok  first contact from QR data: root-certified pairing handshake over TCP+TLS 1.3 -> Welcome + snapshot "
+           "-> persisted -> flags=0 reconnect\n");
+
+    free(x.log);
+    buf_free(&x.bulk);
+    buf_free(&x.approval);
+    buf_free(&link.c2s);
+    srv_free(&s);
+    net_free(&net);
+    keys_free(&k);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1543,6 +1634,7 @@ int main(void) {
     test_fs_undo_redo();
     test_python_worker();
     test_remote_v2_stack();
+    test_first_contact_pairing();
     CHECK(nftw(g_tmp, rm_entry, 16, FTW_DEPTH | FTW_PHYS) == 0);
     printf("all e2e native tests passed\n");
     return 0;

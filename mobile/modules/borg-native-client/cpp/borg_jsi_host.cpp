@@ -244,6 +244,8 @@ int applyPairing(const PairingInfo &info, HostConfig &cfg) {
         next.routeEnabled[BORG_ROUTE_THIN_RELAY] = true;
     }
     next.psk.assign(info.psk.begin(), info.psk.end());
+    next.hostId.assign(info.hostId.begin(), info.hostId.end());
+    next.rootPubkeySha256.assign(info.rootPubkeySha256.begin(), info.rootPubkeySha256.end());
     next.relayHostId.assign(info.hostId.begin(), info.hostId.end());
     if (!next.suite) next.suite = info.suite;
     if (!cfg.psk.empty()) OPENSSL_cleanse(cfg.psk.data(), cfg.psk.size());
@@ -282,7 +284,8 @@ struct BorgJsiHost::Conn {
     uint64_t gen = 0;
     uint32_t route = BORG_ROUTE_NONE;
     RouteEndpoint ep;
-    std::string token;  // relay DPoP for the WebSocket upgrade
+    std::string token;       // relay DPoP for the WebSocket upgrade
+    std::string pairTicket;  // relay admission while first-contact pairing is pending
     Phase phase = Resolving;
     uint32_t failError = BORG_TRANSPORT_IO;
     int fd = -1;
@@ -306,9 +309,19 @@ struct BorgJsiHost::Conn {
 
 int BorgJsiHost::create(const HostConfig &cfg, std::unique_ptr<BorgJsiHost> &out) {
     out.reset();
-    if (cfg.dbPath.empty() || cfg.identityPrivate.empty() || cfg.serverIdentityPublic.empty() ||
-        cfg.psk.size() != BORG_PSK_LEN || (!cfg.relayHostId.empty() && cfg.relayHostId.size() != 16))
+    bool pairing = cfg.serverIdentityPublic.empty();
+    if (cfg.dbPath.empty() || cfg.identityPrivate.empty() || cfg.psk.size() != BORG_PSK_LEN ||
+        (!cfg.relayHostId.empty() && cfg.relayHostId.size() != 16) ||
+        (pairing && (cfg.hostId.size() != 16 || cfg.rootPubkeySha256.size() != 32)))
         return BORG_CLIENT_ERR_ARG;
+    if (!pairing && !cfg.rootPublic.empty() && !cfg.rootPubkeySha256.empty()) {
+        unsigned char md[32];
+        unsigned int mdlen = 0;
+        if (cfg.rootPubkeySha256.size() != 32 ||
+            !EVP_Digest(cfg.rootPublic.data(), cfg.rootPublic.size(), md, &mdlen, EVP_sha256(), nullptr) ||
+            mdlen != 32 || CRYPTO_memcmp(md, cfg.rootPubkeySha256.data(), 32) != 0)
+            return BORG_CLIENT_ERR_AUTH;
+    }
     std::unique_ptr<BorgJsiHost> h(new BorgJsiHost());
     h->steadyBaseMs_ = steadyMs();
     h->epochBaseMs_ = epochMs();
@@ -317,9 +330,11 @@ int BorgJsiHost::create(const HostConfig &cfg, std::unique_ptr<BorgJsiHost> &out
     cc.db_path = cfg.dbPath.c_str();
     cc.identity_private = cfg.identityPrivate.data();
     cc.identity_private_len = cfg.identityPrivate.size();
-    cc.server_identity_public = cfg.serverIdentityPublic.data();
-    cc.server_identity_public_len = cfg.serverIdentityPublic.size();
-    if (!cfg.rootPublic.empty()) {
+    if (!pairing) {
+        cc.server_identity_public = cfg.serverIdentityPublic.data();
+        cc.server_identity_public_len = cfg.serverIdentityPublic.size();
+    }
+    if (!pairing && !cfg.rootPublic.empty()) {
         cc.root_public = cfg.rootPublic.data();
         cc.root_public_len = cfg.rootPublic.size();
         cc.server_cert_sig = cfg.serverCertSig.data();
@@ -337,7 +352,8 @@ int BorgJsiHost::create(const HostConfig &cfg, std::unique_ptr<BorgJsiHost> &out
     cc.render_caps = cfg.renderCaps;
     cc.platform = cfg.platform;
     cc.suite = cfg.suite;
-    int rc = borg_client_new(&cc, &h->client_);
+    int rc = pairing ? borg_client_new_pairing(&cc, cfg.hostId.data(), cfg.rootPubkeySha256.data(), &h->client_)
+                     : borg_client_new(&cc, &h->client_);
     if (rc) return rc;
     for (uint32_t r = 0; r < BORG_ROUTE_COUNT; r++) {
         h->endpoints_[r] = cfg.routes[r];
@@ -564,6 +580,7 @@ struct Action {
     uint32_t route;
     RouteEndpoint ep;
     std::string token;
+    std::string pairTicket;
 };
 }  // namespace
 
@@ -586,17 +603,20 @@ void BorgJsiHost::run() {
                 if (ev.capnp && ev.capnp_len) ne.capnp.assign(ev.capnp, ev.capnp + ev.capnp_len);
                 ne.ev.capnp = nullptr;
                 if (ev.type == BORG_EV_DIAL) {
-                    Action a{true, ev.link_gen, ev.route, RouteEndpoint(), std::string()};
+                    Action a{true, ev.link_gen, ev.route, RouteEndpoint(), std::string(), std::string()};
                     if (ev.route < BORG_ROUTE_COUNT) a.ep = endpoints_[ev.route];
                     char tok[BORG_DPOP_MAX_TOKEN_LEN + 1];
                     size_t tl = 0;
                     if (a.ep.mode == RelayMode::WebSocket &&
                         borg_client_relay_token(client_, tok, sizeof(tok), &tl) == BORG_CLIENT_OK)
                         a.token.assign(tok, tl);
+                    if (a.ep.mode == RelayMode::WebSocket && ev.route == BORG_ROUTE_THIN_RELAY &&
+                        borg_client_pair_relay_ticket(client_, tok, sizeof(tok), &tl) == BORG_CLIENT_OK)
+                        a.pairTicket.assign(tok, tl);
                     OPENSSL_cleanse(tok, sizeof(tok));
                     acts.push_back(std::move(a));
                 } else if (ev.type == BORG_EV_CLOSE_TRANSPORT) {
-                    acts.push_back(Action{false, ev.link_gen, ev.route, RouteEndpoint(), std::string()});
+                    acts.push_back(Action{false, ev.link_gen, ev.route, RouteEndpoint(), std::string(), std::string()});
                 }
                 evs.push_back(std::move(ne));
             }
@@ -606,7 +626,7 @@ void BorgJsiHost::run() {
                 if (conn_ && conn_->gen == a.gen) closeConn();
             } else {
                 closeConn();
-                openConn(a.gen, a.route, a.ep, std::move(a.token));
+                openConn(a.gen, a.route, a.ep, std::move(a.token), std::move(a.pairTicket));
             }
             progress = true;
         }
@@ -698,13 +718,15 @@ void BorgJsiHost::reapResolvers(bool all) {
     }
 }
 
-void BorgJsiHost::openConn(uint64_t gen, uint32_t route, const RouteEndpoint &ep, std::string token) {
+void BorgJsiHost::openConn(uint64_t gen, uint32_t route, const RouteEndpoint &ep, std::string token,
+                           std::string pairTicket) {
     conn_.reset(new Conn());
     Conn &c = *conn_;
     c.gen = gen;
     c.route = route;
     c.ep = ep;
     c.token = std::move(token);
+    c.pairTicket = std::move(pairTicket);
     if (c.ep.sni.empty()) c.ep.sni = c.ep.host;
     if (!c.ep.valid()) {
         c.phase = Conn::Failed;
@@ -831,11 +853,13 @@ bool BorgJsiHost::beginSession() {
                           "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + k +
                           "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: " + kWsProtocol + "\r\n";
         if (!c.token.empty()) req += "Authorization: DPoP " + c.token + "\r\n";
+        if (!c.pairTicket.empty()) req += "X-Borg-Pair-Ticket: " + c.pairTicket + "\r\n";
         req += "\r\n";
         c.out.insert(c.out.end(), req.begin(), req.end());
         OPENSSL_cleanse(&req[0], req.size());
         if (!c.token.empty()) OPENSSL_cleanse(&c.token[0], c.token.size());
         c.token.clear();
+        c.pairTicket.clear();
         c.phase = Conn::Upgrade;
         return true;
     }

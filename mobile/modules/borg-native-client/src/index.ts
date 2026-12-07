@@ -90,7 +90,10 @@ export interface BorgNativeRoute {
 
 export interface BorgNativeConfig {
   readonly identityPrivate: ArrayBuffer;
-  readonly serverIdentityPublic: ArrayBuffer;
+  /** Omit for first contact: hostId + rootPubkeySha256 from the pairing QR authenticate the host. */
+  readonly serverIdentityPublic?: ArrayBuffer;
+  readonly hostId?: ArrayBuffer | Uint8Array; // 16 bytes
+  readonly rootPubkeySha256?: ArrayBuffer | Uint8Array; // 32 bytes
   readonly rootPublic?: ArrayBuffer; // must match the pairing payload's root key hash
   readonly serverCertSig?: ArrayBuffer;
   readonly pairingUri?: string; // borg-pair://v2/...: psk, relay host id, route hints

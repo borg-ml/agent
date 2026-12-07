@@ -97,10 +97,14 @@ describe("pairing", () => {
     expect(() => decodePairing(uri, lying)).toThrow(PairingInputError);
   });
 
-  test("configure() gets psk, relay host id, suite and LAN / Tailscale / relay routes in BorgRoute order", () => {
+  test("configure() gets psk, QR host id + root key hash, relay host id, suite and LAN / Tailscale / relay routes in BorgRoute order", () => {
     const { preview, secrets } = decodePairing(pairingUri());
     const cfg = buildNativeConfig(preview.profile, { pskHex: secrets.pskHex, deviceIdHex: sidHex(3) }, ID, new Set(["tailscale"]));
     expect(bytesToHex(cfg.psk as Uint8Array)).toBe(bytesToHex(PSK));
+    // First contact authenticates the host from the scanned QR alone (no server identity in the config).
+    expect(bytesToHex(cfg.hostId as Uint8Array)).toBe(sidHex(9));
+    expect(bytesToHex(cfg.rootPubkeySha256 as Uint8Array)).toBe(bytesToHex(ROOT));
+    expect("serverIdentityPublic" in cfg).toBe(false);
     expect(cfg).toMatchObject({ relayHostIdHex: sidHex(9), suite: 1, clientVersion: "borg-mobile/test", deviceName: "Borg test" });
     expect(cfg.routes).toEqual([
       { route: 1, host: "192.168.1.20", port: 7443, tls: true, enabled: true },

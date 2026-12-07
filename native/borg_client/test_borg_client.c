@@ -14,6 +14,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <openssl/evp.h>
+
 #include "borg_crypto.h"
 #include "borg_proto.h"
 #include "borg_tls.h"
@@ -188,6 +190,7 @@ typedef struct {
     uint8_t log_lane[8192], log_kind[8192];
     size_t nlog;
     int hellos;
+    uint16_t hs_flags;         /* flags of the last ClientHello */
     uint16_t hello_min, hello_max, hello_platform;
     char hello_version[65], hello_device[129];
     bool hello_resume;
@@ -513,9 +516,17 @@ static void srv_feed(Srv *s, const uint8_t *data, size_t len) {
             size_t n = (size_t)(s->rx.d[0] | (s->rx.d[1] << 8));
             if (s->rx.len < 2 + n) return;
             if (s->stage == 0) {
-                uint8_t sh[BORG_HANDSHAKE_MAX_MSG_LEN + 2];
+                static uint8_t sh[BORG_HANDSHAKE_MAX_PAIRING_MSG_LEN + 2];
                 size_t shl = 0;
-                OK(borg_handshake_new_server(s->self, s->k->client_pubid, s->psk, &s->hs));
+                uint16_t suite = 0;
+                uint8_t dev[16];
+                s->hs_flags = 0;
+                borg_handshake_peek_client_hello_flags(s->rx.d + 2, n, &suite, &s->hs_flags, dev);
+                if (s->hs_flags == BORG_HS_FLAG_PAIRING) /* borgd: the QR's pairing PSK, root-certified host */
+                    OK(borg_handshake_new_server_pairing(s->self, s->k->root_pub, s->k->root_pub_len, s->k->cert_sig,
+                                                         s->k->cert_sig_len, s->psk, &s->hs));
+                else
+                    OK(borg_handshake_new_server(s->self, s->k->client_pubid, s->psk, &s->hs));
                 s->last_err = borg_handshake_server_respond(s->hs, s->rx.d + 2, n, sh + 2, sizeof(sh) - 2, &shl);
                 if (s->last_err) {
                     s->stage = -1;
@@ -1786,6 +1797,101 @@ static void test_supervisor(const Keys *k) {
     borg_client_free(twin);
 }
 
+/* First contact from QR data only: pairing handshake -> ONLINE -> Welcome -> Snapshot, the host
+ * identity persisted; reopening the cache reconnects with the normal flags=0 handshake. */
+static void test_first_contact_pairing(const Keys *k) {
+    char dir[] = "/tmp/borg_client_pair_XXXXXX";
+    CHECK(mkdtemp(dir));
+    char db[256], db2[256];
+    snprintf(db, sizeof(db), "%s/cache.db", dir);
+    snprintf(db2, sizeof(db2), "%s/other.db", dir);
+    uint8_t host_id[16], root_sha[32], bad_sha[32];
+    unsigned int dl = 32;
+    OK(borg_identity_device_id(k->server, host_id));
+    CHECK(EVP_Digest(k->root_pub, k->root_pub_len, root_sha, &dl, EVP_sha256(), NULL) == 1);
+    memcpy(bad_sha, root_sha, 32);
+    bad_sha[9] ^= 1;
+    BorgClientConfig cfg = base_cfg(k, db);
+    BorgClient *c = NULL;
+    CHECK_RC(borg_client_new_pairing(&cfg, host_id, root_sha, &c), BORG_CLIENT_ERR_ARG); /* identity given */
+    cfg.server_identity_public = NULL;
+    cfg.server_identity_public_len = 0;
+    cfg.relay_host_id = NULL;
+    CHECK_RC(borg_client_new(&cfg, &c), BORG_CLIENT_ERR_ARG);
+    CHECK_RC(borg_client_new_pairing(&cfg, NULL, root_sha, &c), BORG_CLIENT_ERR_ARG);
+    CHECK_RC(borg_client_new_pairing(&cfg, host_id, NULL, &c), BORG_CLIENT_ERR_ARG);
+
+    OK(borg_client_new_pairing(&cfg, host_id, root_sha, &c));
+    CHECK(borg_client_is_paired(c) == 0);
+    char ticket[64];
+    size_t tl = 0;
+    CHECK_RC(borg_client_pair_relay_ticket(c, ticket, 43, &tl), BORG_CLIENT_ERR_BUFFER);
+    OK(borg_client_pair_relay_ticket(c, ticket, sizeof(ticket), &tl));
+    CHECK(tl == 43 && strlen(ticket) == 43 && strspn(ticket, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                                                                 "0123456789-_") == 43);
+    OK(borg_client_set_route(c, BORG_ROUTE_THIN_RELAY, 1)); /* relay host defaults to the QR host id */
+    OK(borg_client_set_route(c, BORG_ROUTE_THIN_RELAY, 0));
+    OK(borg_client_set_route(c, BORG_ROUTE_DIRECT_LAN, 1));
+    Srv s;
+    srv_init(&s, k);
+    srv_put(&s, 1, "paired block");
+    OK(borg_client_subscribe(c, s.sid, 1, 0, 0));
+    Pipe p;
+    uint64_t now = 100;
+    go_online(c, &s, &p, now, false);
+    CHECK(s.hs_flags == BORG_HS_FLAG_PAIRING && s.hellos == 1);
+    CHECK(borg_client_is_paired(c) == 1);
+    CHECK_RC(borg_client_pair_relay_ticket(c, ticket, sizeof(ticket), &tl), BORG_CLIENT_ERR_NOT_FOUND);
+    drain(c);
+    CHECK(find_ev(BORG_EV_WELCOME, NULL));
+    const BorgClientEvent *e = find_ev(BORG_EV_SNAPSHOT_APPLIED, NULL);
+    CHECK(e && e->seq == 1 && e->block_id == 1);
+    pipe_close(&p);
+    borg_client_free(c);
+
+    /* Same cache, same QR config: already paired, lean reconnect. */
+    OK(borg_client_new_pairing(&cfg, host_id, root_sha, &c));
+    CHECK(borg_client_is_paired(c) == 1);
+    CHECK_RC(borg_client_pair_relay_ticket(c, ticket, sizeof(ticket), &tl), BORG_CLIENT_ERR_NOT_FOUND);
+    OK(borg_client_set_route(c, BORG_ROUTE_DIRECT_LAN, 1));
+    go_online(c, &s, &p, now, false);
+    CHECK(s.hs_flags == 0 && s.hellos == 2);
+    pipe_close(&p);
+    borg_client_free(c);
+
+    /* A stored pairing for another QR is not adopted. */
+    uint8_t other_host[16];
+    memcpy(other_host, host_id, 16);
+    other_host[3] ^= 1;
+    OK(borg_client_new_pairing(&cfg, other_host, root_sha, &c));
+    CHECK(borg_client_is_paired(c) == 0);
+    borg_client_free(c);
+
+    /* Wrong root digest: AUTH_BLOCKED and nothing persisted. */
+    cfg.db_path = db2;
+    OK(borg_client_new_pairing(&cfg, host_id, bad_sha, &c));
+    OK(borg_client_set_route(c, BORG_ROUTE_DIRECT_LAN, 1));
+    OK(borg_client_start(c, now));
+    pipe_open(&p);
+    srv_conn_reset(&s);
+    OK(borg_client_transport_connected(c, borg_client_link_gen(c), now));
+    pump(c, &s, &p, now);
+    CHECK(p.last_rc == BORG_CLIENT_ERR_AUTH);
+    CHECK(borg_client_link_state(c) == BORG_LINK_AUTH_BLOCKED && borg_client_is_paired(c) == 0);
+    pipe_close(&p);
+    borg_client_free(c);
+    OK(borg_client_new_pairing(&cfg, host_id, root_sha, &c));
+    CHECK(borg_client_is_paired(c) == 0);
+    borg_client_free(c);
+
+    srv_free(&s);
+    char cmd[300];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+    CHECK(system(cmd) == 0);
+    printf("ok  first-contact pairing from QR data -> Welcome + snapshot -> persisted -> flags=0 reconnect; "
+           "wrong root digest AUTH_BLOCKED, nothing persisted\n");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     Keys k;
@@ -1800,6 +1906,7 @@ int main(void) {
     test_tamper_stale_replay(&k);
     test_outbox_cold_restart(&k);
     test_supervisor(&k);
+    test_first_contact_pairing(&k);
     for (size_t i = 0; i < EVS_MAX; i++) buf_free(&g_ev.capnp[i]);
     keys_free(&k);
     printf("all borg_client tests passed\n");

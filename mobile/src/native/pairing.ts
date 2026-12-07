@@ -128,6 +128,8 @@ export function buildNativeConfig(profile: HostProfile, secrets: HostSecrets, id
   return {
     psk: hexToBytes(secrets.pskHex),
     ...(secrets.identityPrivateHex ? { identityPrivate: hexToBytes(secrets.identityPrivateHex) } : {}),
+    hostId: hexToBytes(profile.hostIdHex),
+    rootPubkeySha256: hexToBytes(profile.rootPubkeySha256Hex),
     relayHostIdHex: profile.hostIdHex,
     suite: profile.suite,
     clientVersion: id.clientVersion,

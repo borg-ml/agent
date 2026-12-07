@@ -252,6 +252,8 @@ jsi::Value BorgNativeClientHostObject::configure(jsi::Runtime &rt, const jsi::Va
     cfg.dbPath = has(rt, o, "dbPath") ? optStr(rt, o, "dbPath") : defaultDbPath_;
     cfg.identityPrivate = optBytes(rt, o, "identityPrivate");
     cfg.serverIdentityPublic = optBytes(rt, o, "serverIdentityPublic");
+    cfg.hostId = optBytes(rt, o, "hostId");
+    cfg.rootPubkeySha256 = optBytes(rt, o, "rootPubkeySha256");
     cfg.rootPublic = optBytes(rt, o, "rootPublic");
     cfg.serverCertSig = optBytes(rt, o, "serverCertSig");
     cfg.psk = optBytes(rt, o, "psk");

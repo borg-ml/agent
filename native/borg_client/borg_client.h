@@ -161,6 +161,18 @@ typedef struct BorgClient BorgClient;
 
 /* Opens (or creates) the cache, loads sessions, the outbox and the resume token; no network. */
 BORG_CLIENT_API int borg_client_new(const BorgClientConfig *cfg, BorgClient **out);
+/* First contact from a scanned pairing QR (server_identity_public must be NULL): the host
+ * identity is learned from a root-certified pairing handshake (BORG_HS_FLAG_PAIRING) checked
+ * against expected_host_id (16 B) and expected_root_pubkey_sha256 (32 B), then persisted in the
+ * cache. A cache that already holds a matching, verifying pairing opens paired and reconnects
+ * with the normal handshake. relay_host_id defaults to expected_host_id. */
+BORG_CLIENT_API int borg_client_new_pairing(const BorgClientConfig *cfg, const uint8_t *expected_host_id,
+                                            const uint8_t *expected_root_pubkey_sha256, BorgClient **out);
+/* 1 once the host identity is known (paired), 0 while first-contact pairing is pending. */
+BORG_CLIENT_API int borg_client_is_paired(const BorgClient *c);
+/* Relay admission ticket (base64url of borg_pair_relay_ticket, 43 chars + NUL) to present with
+ * the DPoP token while unpaired; NOT_FOUND once paired or without pairing data. */
+BORG_CLIENT_API int borg_client_pair_relay_ticket(const BorgClient *c, char *out, size_t cap, size_t *out_len);
 /* Closes the cache (outbox stays durable) and wipes key material. */
 BORG_CLIENT_API void borg_client_free(BorgClient *c);
 

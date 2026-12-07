@@ -23,7 +23,12 @@ export interface BorgNativeConfig {
   readonly dbPath?: string;
   readonly pairingUri?: string;
   readonly identityPrivate?: Bytes;
+  /** Omit for first contact: hostId + rootPubkeySha256 from the pairing QR authenticate the host. */
   readonly serverIdentityPublic?: Bytes;
+  /** 16-byte host id from the pairing QR. */
+  readonly hostId?: Bytes;
+  /** 32-byte SHA-256 of the host's pairing root key, from the pairing QR. */
+  readonly rootPubkeySha256?: Bytes;
   readonly rootPublic?: Bytes;
   readonly serverCertSig?: Bytes;
   readonly psk?: Bytes;

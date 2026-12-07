@@ -161,7 +161,7 @@ struct Keys {
         OK(borg_identity_deserialize_public(clientPub.data(), clientPub.size(), &clientPubId));
         psk.resize(BORG_PSK_LEN);
         OK(borg_psk_generate(psk.data()));
-        OK(borg_random_bytes(hostId, 16));
+        OK(borg_identity_device_id(server, hostId));  // the pairing QR's host id is borgd's device id
     }
     ~Keys() {
         borg_identity_free(server);
@@ -221,6 +221,8 @@ class MockBorgd {
     std::vector<std::string> prompts;
     int hellos = 0, helloResume = 0, subscribes = 0, tsAccepts = 0, relayAccepts = 0, dpopOk = 0, dpopBad = 0;
     int wsPongs = 0, acks = 0, dups = 0, unmasked = 0;
+    int pairingHellos = 0, pairTickets = 0;  // first-contact handshakes / relay upgrades admitted by ticket
+    uint16_t hsFlags = 0;                    // flags of the last ClientHello
     bool tokenMatched = false;
     Bytes approvalToken;
     std::string tlsInfo, wsPath, authScheme, wsProtocol;
@@ -252,6 +254,7 @@ class MockBorgd {
         close(wakeR_);
         close(wakeW_);
         borg_jti_cache_free(jti_);
+        borg_identity_free(paired_);
     }
 
     void post(std::function<void()> f) {
@@ -349,6 +352,9 @@ class MockBorgd {
     std::thread th_;
     std::deque<std::function<void()>> posts_;
     std::vector<std::unique_ptr<SConn>> conns_;
+    BorgIdentity *paired_ = nullptr;  // device identity learned by first-contact pairing
+
+    const BorgIdentity *client() const { return paired_ ? paired_ : k_.clientPubId; }
 
     Bytes commitMsg(const Entry &e) {
         BorgBuilder b;
@@ -576,12 +582,22 @@ class MockBorgd {
                 if (avail < 2 + n) break;
                 if (c.stage == 0) {
                     uint16_t suite = 0;
-                    uint8_t dev[16];
-                    OK(borg_handshake_peek_client_hello(p + 2, n, &suite, dev));
-                    CHECK(suite == BORG_SUITE_STANDARD && !std::memcmp(dev, k_.deviceId, 16));
-                    uint8_t sh[BORG_HANDSHAKE_MAX_MSG_LEN + 2];
+                    uint8_t dev[16], want[16];
+                    OK(borg_handshake_peek_client_hello_flags(p + 2, n, &suite, &hsFlags, dev));
+                    CHECK(suite == BORG_SUITE_STANDARD);
+                    static uint8_t sh[BORG_HANDSHAKE_MAX_PAIRING_MSG_LEN + 2];
                     size_t shl = 0;
-                    OK(borg_handshake_new_server(k_.server, k_.clientPubId, k_.psk.data(), &c.hs));
+                    if (hsFlags == BORG_HS_FLAG_PAIRING) {  // PSK-checked before any KEM or signing work
+                        pairingHellos++;
+                        OK(borg_handshake_verify_pairing_hello(p + 2, n, k_.psk.data(), nullptr, 0, nullptr));
+                        OK(borg_handshake_new_server_pairing(k_.server, k_.rootPub.data(), k_.rootPub.size(),
+                                                             k_.serverSig.data(), k_.serverSig.size(), k_.psk.data(),
+                                                             &c.hs));
+                    } else {
+                        OK(borg_identity_device_id(client(), want));
+                        CHECK(!std::memcmp(dev, want, 16));
+                        OK(borg_handshake_new_server(k_.server, client(), k_.psk.data(), &c.hs));
+                    }
                     OK(borg_handshake_server_respond(c.hs, p + 2, n, sh + 2, sizeof(sh) - 2, &shl));
                     sh[0] = (uint8_t)shl;
                     sh[1] = (uint8_t)(shl >> 8);
@@ -589,6 +605,14 @@ class MockBorgd {
                     c.stage = 1;
                 } else {
                     OK(borg_handshake_server_finish(c.hs, p + 2, n, &c.ch));
+                    if (hsFlags == BORG_HS_FLAG_PAIRING) {
+                        uint8_t pub[BORG_IDENTITY_PUBLIC_MAX_LEN];
+                        size_t pl = 0;
+                        OK(borg_handshake_export_paired_client(c.hs, pub, sizeof(pub), &pl));
+                        borg_identity_free(paired_);
+                        paired_ = nullptr;
+                        OK(borg_identity_deserialize_public(pub, pl, &paired_));
+                    }
                     borg_handshake_free(c.hs);
                     c.hs = nullptr;
                     c.stage = 2;
@@ -608,7 +632,8 @@ class MockBorgd {
         c.rx.erase(c.rx.begin(), c.rx.begin() + (ptrdiff_t)off);
     }
 
-    // HTTP/1.1 upgrade request of the relay leg; verifies the DPoP admission token.
+    // HTTP/1.1 upgrade request of the relay leg; verifies the DPoP admission token, or, for a device
+    // that is not paired yet (its identity unknown), the pairing ticket proving the QR's PSK.
     void upgrade(SConn &c) {
         static const char crlf2[] = "\r\n\r\n";
         auto end = std::search(c.raw.begin(), c.raw.end(), crlf2, crlf2 + 4);
@@ -635,12 +660,23 @@ class MockBorgd {
         authScheme = auth.substr(0, auth.find(' '));
         bool ok = reqLine.compare(0, 4, "GET ") == 0 && hdr["upgrade"] == "websocket" &&
                   hdr["sec-websocket-version"] == "13" && !hdr["sec-websocket-key"].empty() && authScheme == "DPoP";
-        if (ok) {
+        const std::string &ticket = hdr["x-borg-pair-ticket"];
+        if (ok && !ticket.empty()) {
+            uint8_t raw[BORG_PAIR_RELAY_TICKET_LEN], dev[16];
+            char want[64];
+            size_t wl = 0;
+            OK(borg_pair_relay_ticket(k_.hostId, k_.psk.data(), raw));
+            OK(borg_b64url_encode(raw, sizeof(raw), want, sizeof(want), &wl));
+            std::string token = auth.substr(5);
+            ok = ticket == std::string(want, wl) && borg_dpop_peek_device_id(token.data(), token.size(), dev) == 0;
+            pairTickets += ok;
+        } else if (ok) {
             std::string token = auth.substr(5);
             BorgDpopClaims claims;
-            ok = borg_dpop_verify(k_.clientPubId, token.data(), token.size(), k_.hostId, epochMs(), 0, jti_, &claims) ==
-                     0 &&
-                 !std::memcmp(claims.device_id, k_.deviceId, 16);
+            uint8_t want[16];
+            OK(borg_identity_device_id(client(), want));
+            ok = borg_dpop_verify(client(), token.data(), token.size(), k_.hostId, epochMs(), 0, jti_, &claims) == 0 &&
+                 !std::memcmp(claims.device_id, want, 16);
         }
         if (!ok) {
             dpopBad++;
@@ -1389,7 +1425,86 @@ int main() {
     std::printf("ok  g) openPushWake opens a real borg_push_seal_wake envelope (ArrayBuffer and base64url); tampered "
                 "blob / wrong device rejected\n");
 
-    // ---- h) teardown
+    // ---- h) first contact from the QR alone: no server identity, root key or certificate in the config
+    {
+        js->call("stop");
+        jsi::Object p = js->call("decodePairingUri", V(s(rt, uri))).getObject(rt);
+        auto unhex = [](const std::string &h) {
+            Bytes b(h.size() / 2);
+            for (size_t i = 0; i < b.size(); i++) b[i] = (uint8_t)std::stoul(h.substr(2 * i, 2), nullptr, 16);
+            return b;
+        };
+        Bytes qrHost = unhex(Js::str(rt, p, "hostIdHex")), qrRoot = unhex(Js::str(rt, p, "rootPubkeySha256Hex"));
+        Bytes qrPsk = bytesOf(rt, p.getProperty(rt, "psk"));
+        jsi::Object fresh = js->call("generateIdentity", V(1.0)).getObject(rt);  // a brand-new device
+        Bytes freshPriv = bytesOf(rt, fresh.getProperty(rt, "identityPrivate"));
+        auto qrConfig = [&] {
+            jsi::Object c(rt);
+            c.setProperty(rt, "dbPath", g_tmp + "/paired.db");
+            c.setProperty(rt, "identityPrivate", ab(rt, freshPriv));
+            c.setProperty(rt, "hostId", ab(rt, qrHost));
+            c.setProperty(rt, "rootPubkeySha256", ab(rt, qrRoot));
+            c.setProperty(rt, "psk", ab(rt, qrPsk));
+            c.setProperty(rt, "caFile", caFile);
+            c.setProperty(rt, "platform", (double)BORG_PLATFORM_ANDROID);
+            c.setProperty(rt, "connectTimeoutMs", 4000.0);
+            c.setProperty(rt, "backoffBaseMs", 100.0);
+            c.setProperty(rt, "backoffMaxMs", 400.0);
+            jsi::Array routes(rt, 1);
+            jsi::Object relay(rt);
+            relay.setProperty(rt, "route", (double)BORG_ROUTE_THIN_RELAY);
+            relay.setProperty(rt, "url", "wss://localhost:" + std::to_string(srv->relayPort) + "/v2/connect");
+            relay.setProperty(rt, "sni", "127.0.0.1");
+            routes.setValueAtIndex(rt, 0, std::move(relay));
+            c.setProperty(rt, "routes", std::move(routes));
+            return jsi::Value(std::move(c));
+        };
+        jsi::Value noRoot = qrConfig();
+        noRoot.getObject(rt).setProperty(rt, "rootPubkeySha256", jsi::Value::undefined());
+        CHECK(js->num("configure", V(std::move(noRoot))) == BORG_CLIENT_ERR_ARG);
+        CHECK(js->num("configure", V(qrConfig())) == 0);
+        int hellos0 = srv->query([&] { return srv->hellos; });
+        mark = js->events.size();
+        CHECK(js->num("subscribe", V(s(rt, sidHex), true, s(rt, "0"))) == 0);
+        js->call("start");
+        js->until([&] { return online(mark, BORG_ROUTE_THIN_RELAY) && has(mark, BORG_EV_SNAPSHOT_APPLIED) != SIZE_MAX; },
+                  20000, "first-contact pairing via relay");
+        CHECK(js->find(mark, [](const Ev &e) { return e.type == BORG_EV_WELCOME; }) != SIZE_MAX);
+        size_t live = js->events.size();
+        uint64_t seq = 0;
+        srv->post([&] { seq = srv->appendBlock(7, "assistant: paired from a QR code", true); });
+        js->until([&] { return has(live, BORG_EV_RENDER_BLOCK_COMMIT) != SIZE_MAX; }, 10000, "commit after pairing");
+        CHECK(js->events[has(live, BORG_EV_RENDER_BLOCK_COMMIT)].seq == std::to_string(seq));
+        srv->query([&] {
+            CHECK(srv->pairingHellos == 1 && srv->hsFlags == BORG_HS_FLAG_PAIRING && srv->pairTickets == 1 &&
+                  srv->dpopBad == 0 && srv->hellos == hellos0 + 1);
+            return 0;
+        });
+
+        // Teardown and restart with the exact same QR-derived config: already paired, lean reconnect.
+        js->call("stop");
+        js->until([&] {
+            return js->find(live, [](const Ev &e) { return e.type == BORG_EV_LINK_STATE && e.state == BORG_LINK_DISCONNECTED; }) !=
+                   SIZE_MAX;
+        }, 10000, "disconnected after pairing");
+        int dpop0 = srv->query([&] { return srv->dpopOk; });
+        CHECK(js->num("configure", V(qrConfig())) == 0);
+        mark = js->events.size();
+        js->call("start");
+        js->until([&] { return online(mark, BORG_ROUTE_THIN_RELAY); }, 20000, "paired reconnect via relay");
+        js->until([&] { return srv->query([&] { return srv->hellos == hellos0 + 2; }); }, 10000, "paired Hello");
+        srv->query([&] {
+            CHECK(srv->pairingHellos == 1 && srv->hsFlags == 0 && srv->pairTickets == 1 && srv->dpopOk == dpop0 + 1 &&
+                  srv->dpopBad == 0);
+            return 0;
+        });
+        js->call("stop");
+    }
+    std::printf("ok  h) QR only: decodePairingUri + generateIdentity -> configure({hostId, rootPubkeySha256, psk}) -> "
+                "wss thin_relay (X-Borg-Pair-Ticket) -> SLH-DSA-certified pairing handshake -> Welcome + snapshot + "
+                "RenderBlockCommit; restart on the same cache -> flags=0 handshake, DPoP only\n");
+
+    // ---- i) teardown
     js->call("setListener", V(nullptr));
     rt.global().setProperty(rt, "__borgNativeClient", jsi::Value::undefined());  // last reference: joins I/O
     while (js->invoker->drain(rt, 0)) {
@@ -1400,7 +1515,7 @@ int main() {
     borg_tls_server_ctx_free(sctx);
     CHECK(waitThreadCount(baseThreads - 1));
     CHECK(nftw(g_tmp.c_str(), rmEntry, 16, FTW_DEPTH | FTW_PHYS) == 0);
-    std::printf("ok  h) stop + destruction joined every host thread (threads back to %d)\n", baseThreads - 1);
+    std::printf("ok  i) stop + destruction joined every host thread (threads back to %d)\n", baseThreads - 1);
     std::printf("all borg_jsi_host tests passed\n");
     return 0;
 }

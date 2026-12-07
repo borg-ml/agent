@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <sqlite3.h>
 
@@ -218,6 +219,8 @@ struct BorgClient {
     uint8_t psk[BORG_PSK_LEN];
     uint8_t relay_host[16];
     bool has_relay_host;
+    bool has_expected_pair;           /* opened by borg_client_new_pairing */
+    uint8_t expected_host_id[16], expected_root_sha256[32];
     uint16_t suite, platform;
     uint32_t render_caps;
     char client_version[65], device_name[129];
@@ -783,8 +786,10 @@ int borg_client_transport_connected(BorgClient *c, uint64_t link_gen, uint64_t n
     if (c->link != BORG_LINK_DIALING) return BORG_CLIENT_ERR_STATE;
     c->now = now_ms;
     size_t n = 0;
-    if (borg_handshake_new_client(c->suite, c->self, c->server, c->psk, &c->hs) ||
-        borg_handshake_client_init(c->hs, c->pending + 2, sizeof(c->pending) - 2, &n)) {
+    int hrc = c->server ? borg_handshake_new_client(c->suite, c->self, c->server, c->psk, &c->hs)
+                        : borg_handshake_new_client_pairing(c->suite, c->self, c->expected_host_id,
+                                                            c->expected_root_sha256, c->psk, &c->hs);
+    if (hrc || borg_handshake_client_init(c->hs, c->pending + 2, sizeof(c->pending) - 2, &n)) {
         link_fail(c, BORG_CLIENT_ERR_CRYPTO);
         return BORG_CLIENT_ERR_CRYPTO;
     }
@@ -1487,9 +1492,46 @@ static bool auth_failure(int crc, const uint8_t *server_hello, size_t len) {
     return s == 0 || borg_suite_is_supported(s);
 }
 
+static int meta_put_blob(BorgClient *c, const char *k, const uint8_t *v, size_t n) {
+    sqlite3_stmt *s = stmt(c, S_META_PUT);
+    sqlite3_bind_text(s, 1, k, -1, SQLITE_STATIC);
+    sqlite3_bind_blob(s, 2, v, (int)n, SQLITE_STATIC);
+    return step_done(s);
+}
+
+/* First contact completed: adopt the root-verified host identity and persist the pairing bundle
+ * atomically, so later opens reconnect with the normal handshake. */
+static int adopt_pairing(BorgClient *c) {
+    uint8_t root[BORG_ROOT_PUBLIC_KEY_LEN], id[BORG_IDENTITY_PUBLIC_MAX_LEN], sig[BORG_ROOT_CERT_SIG_LEN];
+    size_t rl = 0, il = 0, sl = 0;
+    if (borg_handshake_export_paired_server(c->hs, root, sizeof root, &rl, id, sizeof id, &il, sig, sizeof sig, &sl) ||
+        borg_identity_deserialize_public(id, il, &c->server))
+        return BORG_CLIENT_ERR_CRYPTO;
+    int rc = db_exec(c, "BEGIN IMMEDIATE");
+    if (!rc) {
+        sqlite3_stmt *s = stmt(c, S_META_PUT);
+        sqlite3_bind_text(s, 1, "paired_suite", -1, SQLITE_STATIC);
+        sqlite3_bind_int(s, 2, c->suite);
+        rc = step_done(s);
+        if (!rc) rc = meta_put_blob(c, "paired_host_id", c->expected_host_id, 16);
+        if (!rc) rc = meta_put_blob(c, "paired_root_sha256", c->expected_root_sha256, 32);
+        if (!rc) rc = meta_put_blob(c, "paired_root_pub", root, rl);
+        if (!rc) rc = meta_put_blob(c, "paired_server_id_pub", id, il);
+        if (!rc) rc = meta_put_blob(c, "paired_server_cert_sig", sig, sl);
+        if (!rc) rc = db_exec(c, "COMMIT");
+        if (rc) db_exec(c, "ROLLBACK");
+    }
+    if (rc) {
+        borg_identity_free(c->server);
+        c->server = NULL;
+    }
+    return rc;
+}
+
 static int on_server_hello(BorgClient *c, const uint8_t *msg, size_t len) {
     size_t n = 0;
     int crc = borg_handshake_client_finish(c->hs, msg, len, c->pending + 2, sizeof(c->pending) - 2, &n, &c->ch);
+    int rc = !crc && !c->server ? adopt_pairing(c) : BORG_CLIENT_OK;
     borg_handshake_free(c->hs);
     c->hs = NULL;
     if (crc) {
@@ -1500,9 +1542,13 @@ static int on_server_hello(BorgClient *c, const uint8_t *msg, size_t len) {
         link_fail(c, BORG_CLIENT_ERR_PROTOCOL);
         return BORG_CLIENT_ERR_PROTOCOL;
     }
+    if (rc) {
+        link_fail(c, rc);
+        return rc;
+    }
     put_le16(c->pending, (uint16_t)n);
     c->pending_len = n + 2;
-    int rc = on_online(c);
+    rc = on_online(c);
     if (rc) link_fail(c, rc);
     return rc;
 }
@@ -1518,7 +1564,9 @@ static int rx_process(BorgClient *c) {
         if (c->link == BORG_LINK_HANDSHAKING) {
             if (avail < 2) break;
             size_t len = get_le16(u);
-            if (len == 0 || len > BORG_HANDSHAKE_MAX_MSG_LEN) {
+            /* The certificate-carrying pairing ServerHello is accepted only before pairing. */
+            size_t max = c->server ? BORG_HANDSHAKE_MAX_MSG_LEN : BORG_HANDSHAKE_MAX_PAIRING_MSG_LEN;
+            if (len == 0 || len > max) {
                 link_fail(c, BORG_CLIENT_ERR_PROTOCOL);
                 return BORG_CLIENT_ERR_PROTOCOL;
             }
@@ -2178,6 +2226,26 @@ int borg_client_relay_token(const BorgClient *c, char *out, size_t cap, size_t *
     return BORG_CLIENT_OK;
 }
 
+int borg_client_is_paired(const BorgClient *c) { return c && c->server; }
+
+int borg_client_pair_relay_ticket(const BorgClient *c, char *out, size_t cap, size_t *out_len) {
+    static const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    if (!c || !out_len || (!out && cap)) return BORG_CLIENT_ERR_ARG;
+    if (c->server || !c->has_expected_pair) return BORG_CLIENT_ERR_NOT_FOUND;
+    uint8_t raw[BORG_PAIR_RELAY_TICKET_LEN + 1] = {0}; /* zero pad for the final 2-byte group */
+    *out_len = (BORG_PAIR_RELAY_TICKET_LEN * 4 + 2) / 3;
+    if (cap <= *out_len) return BORG_CLIENT_ERR_BUFFER;
+    if (borg_pair_relay_ticket(c->expected_host_id, c->psk, raw)) return BORG_CLIENT_ERR_CRYPTO;
+    size_t o = 0;
+    for (size_t i = 0; i < BORG_PAIR_RELAY_TICKET_LEN; i += 3) {
+        uint32_t v = (uint32_t)raw[i] << 16 | (uint32_t)raw[i + 1] << 8 | raw[i + 2];
+        for (int k = 18; k >= 0 && o < *out_len; k -= 6) out[o++] = B64[(v >> k) & 63];
+    }
+    out[o] = '\0';
+    wipe(raw, sizeof(raw));
+    return BORG_CLIENT_OK;
+}
+
 int borg_client_stats(const BorgClient *c, BorgClientStats *out) {
     if (!c || !out) return BORG_CLIENT_ERR_ARG;
     *out = c->stats;
@@ -2237,9 +2305,51 @@ static int db_open(BorgClient *c, const char *path) {
 
 #define DEF(v, d) ((v) ? (v) : (d))
 
-int borg_client_new(const BorgClientConfig *cfg, BorgClient **out) {
-    if (!cfg || !out || !cfg->db_path || !cfg->identity_private || !cfg->server_identity_public || !cfg->psk)
-        return BORG_CLIENT_ERR_ARG;
+static size_t meta_copy(sqlite3_stmt *s, uint8_t *dst, size_t cap) {
+    size_t n = (size_t)sqlite3_column_bytes(s, 1);
+    if (n > cap) return 0;
+    if (n) memcpy(dst, sqlite3_column_blob(s, 1), n);
+    return n;
+}
+
+/* A persisted pairing bundle is adopted only when it still matches the QR data and verifies. */
+static int load_paired(BorgClient *c) {
+    sqlite3_stmt *s;
+    if (sqlite3_prepare_v2(c->db, "SELECT k,v FROM meta WHERE k GLOB 'paired_*'", -1, &s, NULL) != SQLITE_OK)
+        return BORG_CLIENT_ERR_DB;
+    uint8_t host[16], sha[32], root[BORG_ROOT_PUBLIC_KEY_LEN], id[BORG_IDENTITY_PUBLIC_MAX_LEN],
+        sig[BORG_ROOT_CERT_SIG_LEN], digest[32];
+    size_t hl = 0, shl = 0, rl = 0, il = 0, sl = 0;
+    int suite = 0, rc;
+    while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
+        const char *k = (const char *)sqlite3_column_text(s, 0);
+        if (!strcmp(k, "paired_suite")) suite = sqlite3_column_int(s, 1);
+        else if (!strcmp(k, "paired_host_id")) hl = meta_copy(s, host, sizeof(host));
+        else if (!strcmp(k, "paired_root_sha256")) shl = meta_copy(s, sha, sizeof(sha));
+        else if (!strcmp(k, "paired_root_pub")) rl = meta_copy(s, root, sizeof(root));
+        else if (!strcmp(k, "paired_server_id_pub")) il = meta_copy(s, id, sizeof(id));
+        else if (!strcmp(k, "paired_server_cert_sig")) sl = meta_copy(s, sig, sizeof(sig));
+    }
+    sqlite3_finalize(s);
+    if (rc != SQLITE_DONE) return BORG_CLIENT_ERR_DB;
+    unsigned int dl = sizeof(digest);
+    if (suite != c->suite || hl != sizeof(host) || shl != sizeof(sha) || rl != sizeof(root) || !il ||
+        sl != sizeof(sig) || memcmp(host, c->expected_host_id, 16) || memcmp(sha, c->expected_root_sha256, 32) ||
+        EVP_Digest(root, rl, digest, &dl, EVP_sha256(), NULL) != 1 || memcmp(digest, c->expected_root_sha256, 32) ||
+        borg_root_verify_cert(root, rl, id, il, sig, sl) != BORG_CRYPTO_OK ||
+        borg_identity_deserialize_public(id, il, &c->server) != BORG_CRYPTO_OK)
+        return BORG_CLIENT_OK; /* first contact */
+    uint8_t dev[16];
+    borg_identity_device_id(c->server, dev);
+    if (borg_identity_suite(c->server) != c->suite || memcmp(dev, c->expected_host_id, 16)) {
+        borg_identity_free(c->server);
+        c->server = NULL;
+    }
+    return BORG_CLIENT_OK;
+}
+
+static int client_open(const BorgClientConfig *cfg, const uint8_t *host_id, const uint8_t *root_sha,
+                       BorgClient **out) {
     const char *version = DEF(cfg->client_version, "borg_client/2");
     uint16_t suite = DEF(cfg->suite, (uint16_t)BORG_SUITE_STANDARD);
     if (!borg_suite_is_supported(suite) || cfg->dpop_ttl_ms > BORG_DPOP_MAX_LIFETIME_MS ||
@@ -2257,12 +2367,12 @@ int borg_client_new(const BorgClientConfig *cfg, BorgClient **out) {
     c->scratch = malloc(borg_zstd_compress_bound(BORG_FRAME_MAX_PAYLOAD) + 1);
     if (!c->rx || !c->pt || !c->scratch) rc = BORG_CLIENT_ERR_NOMEM;
     if (!rc && (borg_identity_deserialize_private(cfg->identity_private, cfg->identity_private_len, &c->self) ||
-                borg_identity_deserialize_public(cfg->server_identity_public, cfg->server_identity_public_len,
-                                                 &c->server)))
+                (!host_id && borg_identity_deserialize_public(cfg->server_identity_public,
+                                                              cfg->server_identity_public_len, &c->server))))
         rc = BORG_CLIENT_ERR_ARG;
-    if (!rc && (borg_identity_suite(c->self) != suite || borg_identity_suite(c->server) != suite))
+    if (!rc && (borg_identity_suite(c->self) != suite || (c->server && borg_identity_suite(c->server) != suite)))
         rc = BORG_CLIENT_ERR_ARG;
-    if (!rc && cfg->root_public &&
+    if (!rc && !host_id && cfg->root_public &&
         borg_root_verify_cert(cfg->root_public, cfg->root_public_len, cfg->server_identity_public,
                               cfg->server_identity_public_len, cfg->server_cert_sig, cfg->server_cert_sig_len))
         rc = BORG_CLIENT_ERR_AUTH;
@@ -2271,8 +2381,13 @@ int borg_client_new(const BorgClientConfig *cfg, BorgClient **out) {
         return rc;
     }
     memcpy(c->psk, cfg->psk, BORG_PSK_LEN);
-    if (cfg->relay_host_id) {
-        memcpy(c->relay_host, cfg->relay_host_id, 16);
+    if (host_id) {
+        c->has_expected_pair = true;
+        memcpy(c->expected_host_id, host_id, 16);
+        memcpy(c->expected_root_sha256, root_sha, 32);
+    }
+    if (cfg->relay_host_id || host_id) {
+        memcpy(c->relay_host, cfg->relay_host_id ? cfg->relay_host_id : host_id, 16);
         c->has_relay_host = true;
     }
     c->suite = suite;
@@ -2296,12 +2411,27 @@ int borg_client_new(const BorgClientConfig *cfg, BorgClient **out) {
     if (!c->rng && borg_random_bytes((uint8_t *)&c->rng, sizeof(c->rng))) rc = BORG_CLIENT_ERR_CRYPTO;
     c->route = BORG_ROUTE_NONE;
     if (!rc) rc = db_open(c, cfg->db_path);
+    if (!rc && host_id) rc = load_paired(c);
     if (rc) {
         borg_client_free(c);
         return rc;
     }
     *out = c;
     return BORG_CLIENT_OK;
+}
+
+int borg_client_new(const BorgClientConfig *cfg, BorgClient **out) {
+    if (!cfg || !out || !cfg->db_path || !cfg->identity_private || !cfg->server_identity_public || !cfg->psk)
+        return BORG_CLIENT_ERR_ARG;
+    return client_open(cfg, NULL, NULL, out);
+}
+
+int borg_client_new_pairing(const BorgClientConfig *cfg, const uint8_t *expected_host_id,
+                            const uint8_t *expected_root_pubkey_sha256, BorgClient **out) {
+    if (!cfg || !out || !cfg->db_path || !cfg->identity_private || cfg->server_identity_public || !cfg->psk ||
+        !expected_host_id || !expected_root_pubkey_sha256)
+        return BORG_CLIENT_ERR_ARG;
+    return client_open(cfg, expected_host_id, expected_root_pubkey_sha256, out);
 }
 
 void borg_client_free(BorgClient *c) {

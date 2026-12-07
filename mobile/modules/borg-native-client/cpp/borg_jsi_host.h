@@ -5,7 +5,8 @@
 // I/O thread. The thread runs a poll() loop over a self-pipe and the current transport socket:
 // non-blocking TCP, borg_tls TLS 1.3 (X25519MLKEM768 preferred) and, for a THIN_RELAY route in
 // WebSocket mode, an HTTP/1.1 upgrade carrying "Authorization: DPoP <borg_client_relay_token()>"
-// followed by RFC 6455 binary framing. Engine timers are driven from
+// (plus "X-Borg-Pair-Ticket: <borg_client_pair_relay_ticket()>" until first-contact pairing
+// completes) followed by RFC 6455 binary framing. Engine timers are driven from
 // borg_client_next_deadline_ms(). Every public method only takes the engine mutex for a
 // non-blocking engine call and then wakes the thread; no public method performs network I/O.
 //
@@ -66,7 +67,9 @@ bool parseRelayUrl(const std::string &url, RouteEndpoint &ep);
 struct HostConfig {
     std::string dbPath;                       // SQLite cache + outbox (":memory:" allowed)
     std::vector<uint8_t> identityPrivate;     // borg_identity_serialize_private()
-    std::vector<uint8_t> serverIdentityPublic;
+    std::vector<uint8_t> serverIdentityPublic; // empty = first-contact pairing (hostId + rootPubkeySha256)
+    std::vector<uint8_t> hostId;              // 16 bytes from the pairing QR
+    std::vector<uint8_t> rootPubkeySha256;    // 32 bytes from the pairing QR
     std::vector<uint8_t> rootPublic;          // optional; pinned by the pairing root hash
     std::vector<uint8_t> serverCertSig;       // optional
     std::vector<uint8_t> psk;                 // 32 bytes
@@ -100,8 +103,8 @@ struct PairingInfo {
 
 // BORG_PUSH_OK or a BORG_PUSH_ERR_* code (ERR_AUTH = integrity tag mismatch).
 int decodePairingUri(const std::string &uri, PairingInfo &out);
-// Fills psk, relayHostId, suite and the direct_lan / tailscale / thin_relay endpoints (enabled)
-// from a pairing payload. When cfg.rootPublic is set its SHA-256 must equal the pinned
+// Fills psk, hostId, rootPubkeySha256, relayHostId, suite and the direct_lan / tailscale /
+// thin_relay endpoints (enabled) from a pairing payload. When cfg.rootPublic is set its SHA-256 must equal the pinned
 // rootPubkeySha256 (BORG_PUSH_ERR_AUTH otherwise). BORG_PUSH_ERR_FORMAT for unusable hints.
 int applyPairing(const PairingInfo &info, HostConfig &cfg);
 
@@ -189,7 +192,7 @@ class BorgJsiHost {
 
     void run();
     void wake();
-    void openConn(uint64_t gen, uint32_t route, const RouteEndpoint &ep, std::string token);
+    void openConn(uint64_t gen, uint32_t route, const RouteEndpoint &ep, std::string token, std::string pairTicket);
     void closeConn();
     bool stepConn(uint64_t now);  // returns true on progress
     void failConn(uint32_t error);
