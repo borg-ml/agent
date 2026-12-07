@@ -1,0 +1,1686 @@
+// Workspace-scoped builtin tools for Borg 2.0: read/write/edit files, list/search the tree, run
+// supervised subprocesses and inspect images. Every call is gated by
+// `tool_registry::PermissionPolicy`; mutations return a `PreEditCapture` (pre-image bytes and
+// SHA-256) so the daemon's undo engine can record CAS undo entries without repeating the I/O.
+// `dispatch_builtin` is the JSON-in/JSON-out surface whose operation names match the Code Mode
+// host operations of python/borg_sdk.py.
+module tool_builtins;
+use ffi_sys;
+use ffi_media;
+use tool_registry;
+use json;
+use fs;
+use sha256;
+use strings;
+use bytes;
+
+extern "C" blocking lib "c" as "poll" fn c_poll(fds: CMutPtr, count: u64, timeout: i32) -> i32;
+extern "C" lib "c" as "read" fn c_read(fd: i32, buf: &mut [u8]) -> i64;
+extern "C" lib "c" as "write" fn c_write(fd: i32, buf: &[u8]) -> i64;
+extern "C" lib "c" as "kill" fn c_kill(pid: i32, sig: i32) -> i32;
+extern "C" lib "c" as "__errno_location" fn c_errno_location() -> CPtr;
+extern "C" lib "c" as "realpath" fn c_realpath(path: CStr, resolved: CMutPtr) -> u64;
+extern "C" lib "c" as "memcpy" fn c_memcpy(dst: CMutPtr, src: CPtr, count: u64) -> CMutPtr;
+
+pub const SIGTERM: i32 = 15;
+pub const SIGKILL: i32 = 9;
+const EAGAIN: u64 = 11;
+const EINTR: u64 = 4;
+
+pub const DEFAULT_READ_BYTES: u64 = 256 * 1024;
+pub const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_LIST_LIMIT: u64 = 200;
+pub const DEFAULT_SEARCH_LIMIT: u64 = 100;
+pub const MAX_LIMIT: u64 = 10000;
+pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 120000;
+pub const MAX_EXEC_TIMEOUT_MS: u64 = 30 * 60 * 1000;
+pub const DEFAULT_EXEC_OUTPUT_BYTES: u64 = 64 * 1024;
+pub const MAX_EXEC_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
+pub const TERM_GRACE_MS: u64 = 500;
+pub const DEFAULT_IMAGE_DIM: u64 = 1568;
+pub const DEFAULT_IMAGE_BYTES: u64 = 3 * 1024 * 1024 + 768 * 1024;
+const BINARY_SNIFF: u64 = 8000;
+
+// ---------- errors ----------
+
+pub enum ToolError {
+    Denied(string),
+    NeedsApproval(tool_registry::ApprovalRequest),
+    Invalid(string),
+    NotFound(string),
+    Io(string)
+}
+
+impl ToolError {
+    pub fn show(&self) -> string {
+        match self {
+            .Denied(m) => {
+                return f"permission denied: {m}";
+            },
+            .NeedsApproval(a) => {
+                return f"approval required for {a.tool}: {a.reason}";
+            },
+            .Invalid(m) => {
+                return m.text();
+            },
+            .NotFound(m) => {
+                return f"not found: {m}";
+            },
+            .Io(m) => {
+                return m.text();
+            }
+        }
+    }
+}
+
+fn invalid(m: &[u8]) -> ToolError {
+    ToolError::Invalid(m.text())
+}
+
+fn io_err(what: &[u8], rc: i64) -> ToolError {
+    ToolError::Io(f"{what.text()} failed (errno {0 - rc})")
+}
+
+// ---------- context ----------
+
+// One workspace: the permission policy, the canonical root that relative paths resolve against and
+// the per-call caps.
+pub struct ToolContext {
+    pub policy: tool_registry::PermissionPolicy,
+    pub root: string,
+    pub max_read_bytes: u64,
+    pub exec_output_bytes: u64,
+    pub exec_timeout_ms: u64
+}
+
+// `root` must be an existing directory; it is canonicalized so symlinked roots (`/tmp` on macOS)
+// still contain their files.
+pub fn new_context(root: &[u8], mode: tool_registry::PermissionMode) -> ToolError!ToolContext {
+    let Some(lexical) = tool_registry::normalize_path(root) else {
+        return invalid(b"workspace root must be an absolute path");
+    };
+    croot := realpath(lexical.bytes()) ?? return ToolError::NotFound(lexical);
+    mut policy := tool_registry::PermissionPolicy::new(mode, croot.bytes());
+    if croot != lexical {
+        policy.add_root(lexical.bytes());
+    }
+    ToolContext {
+        policy: policy,
+        root: croot,
+        max_read_bytes: DEFAULT_READ_BYTES,
+        exec_output_bytes: DEFAULT_EXEC_OUTPUT_BYTES,
+        exec_timeout_ms: DEFAULT_EXEC_TIMEOUT_MS,
+    }
+}
+
+// What the undo engine needs about a file before a mutation: whether it existed, its bytes and
+// their SHA-256 (hex, empty when the file did not exist).
+pub struct PreEditCapture {
+    pub path: string,
+    pub existed: bool,
+    pub bytes: u8[],
+    pub sha256: string
+}
+
+// Resolves `path` against the root, rejects lexical escapes above `/`, and gates the call.
+fn resolve(
+    ctx: &ToolContext,
+    tool: &[u8],
+    effect: tool_registry::ToolEffectClass,
+    path: &[u8]
+) -> ToolError!string {
+    if path.len() == 0 {
+        return invalid(b"path must not be empty");
+    }
+    for b in path {
+        if b == 0 {
+            return invalid(b"path must not contain NUL");
+        }
+    }
+    mut full := path.text();
+    if path[0] != '/' {
+        full = ctx.root + "/" + path;
+    }
+    let Some(norm) = tool_registry::normalize_path(full.bytes()) else {
+        return invalid(b"path escapes the filesystem root");
+    };
+    gate(ctx, tool, effect, &norm)?;
+    // Symlinks: re-check the resolved location of whatever already exists on the path.
+    if let Some(real) = real_prefix(&norm) {
+        if real != norm {
+            gate(ctx, tool, effect, &real)?;
+        }
+    }
+    norm
+}
+
+fn gate(
+    ctx: &ToolContext,
+    tool: &[u8],
+    effect: tool_registry::ToolEffectClass,
+    path: &string
+) -> ToolError!() {
+    call := tool_registry::ToolCall {
+        tool: tool.text(),
+        effect: effect,
+        paths: [path.text()],
+        consequential: false,
+    };
+    match ctx.policy.evaluate(&call) {
+        .Allow => {
+            return ();
+        },
+        .Deny(m) => {
+            return ToolError::Denied(f"{m}: {path}");
+        },
+        .RequireApproval(req) => {
+            return ToolError::NeedsApproval(req);
+        }
+    }
+}
+
+// The canonical form of the longest existing prefix of `path`, with the missing tail re-appended.
+fn real_prefix(path: &string) -> string? {
+    mut head := path.text();
+    mut tail := "".to_string();
+    loop {
+        if let Some(c) = realpath(head.bytes()) {
+            return c + tail;
+        }
+        let Some(slash) = last_slash(head.bytes()) else {
+            return None;
+        };
+        if slash == 0 {
+            return None;
+        }
+        tail = head.bytes()[slash..head.len()].text() + tail;
+        head = head.bytes()[0..slash].text();
+    }
+}
+
+// realpath(3): the absolute path with every symlink resolved, or None when it does not exist.
+pub fn realpath(path: &[u8]) -> string? {
+    c := cstring(path);
+    mut out := u8[0; 4097];
+    mut got: u64 = 0;
+    unsafe {
+        got = c_realpath(c.cstr(), out.cptr_mut());
+    }
+    if got == 0 {
+        return None;
+    }
+    mut n: u64 = 0;
+    while (n < out.len()) && (out[n] != 0) {
+        n += 1;
+    }
+    Some(out[0..n].text())
+}
+
+fn last_slash(b: &[u8]) -> u64? {
+    mut i := b.len();
+    while i > 0 {
+        i -= 1;
+        if b[i] == '/' {
+            return Some(i);
+        }
+    }
+    None
+}
+
+// `abs` relative to the root when inside it, else unchanged.
+fn display_path(ctx: &ToolContext, abs: &[u8]) -> string {
+    r := ctx.root.bytes();
+    if abs == r {
+        return ".".to_string();
+    }
+    if abs.starts_with(r) && (abs.len() > r.len()) && (abs[r.len()] == '/') {
+        return abs[r.len() + 1..abs.len()].text();
+    }
+    abs.text()
+}
+
+fn cstring(text: &[u8]) -> u8[] {
+    mut out := text.copy();
+    out.push(0);
+    out
+}
+
+fn sha_hex(data: &[u8]) -> string {
+    sha256::hex_digest(data)
+}
+
+fn is_binary(data: &[u8]) -> bool {
+    n := data.len().min(BINARY_SNIFF);
+    for i in n {
+        if data[i] == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn utf8_floor(data: &[u8], at: u64) -> u64 {
+    mut i := at.min(data.len());
+    while (i > 0) && (i < data.len()) && ((data[i] & 0xc0u8) == 0x80u8) {
+        i -= 1;
+    }
+    i
+}
+
+// (exists, bytes) of a regular file; a missing file is (false, []).
+fn read_existing(path: &string) -> ToolError!(bool, u8[]) {
+    md := fs::metadata(path.bytes()) ?? return (false, u8[]);
+    if md.is_dir() {
+        return ToolError::Invalid(f"{path} is a directory");
+    }
+    if md.size() > MAX_FILE_BYTES {
+        return ToolError::Invalid(f"{path} is larger than {MAX_FILE_BYTES} bytes");
+    }
+    data := fs::read(path.bytes()) ?? return ToolError::Io(f"cannot read {path}");
+    (true, data)
+}
+
+fn capture_of(path: &string, existed: bool, data: &[u8]) -> PreEditCapture {
+    if !existed {
+        return PreEditCapture {
+            path: path.text(),
+            existed: false,
+            bytes: u8[],
+            sha256: "".to_string(),
+        };
+    }
+    PreEditCapture { path: path.text(), existed: true, bytes: data.copy(), sha256: sha_hex(data) }
+}
+
+fn push_all(out: &mut u8[], data: &[u8]) {
+    for b in data {
+        out.push(b);
+    }
+}
+
+// Monotonic milliseconds.
+pub fn now_ms() -> u64 {
+    mut t: u64 = 0;
+    unsafe {
+        t = ffi_sys::borg_mono_ms();
+    }
+    t
+}
+
+fn file_mode(path: &string) -> u32 {
+    md := fs::metadata(path.bytes()) ?? return 420;
+    (md.permissions() & 4095).u32()
+}
+
+fn write_atomic(path: &string, data: &[u8], mode: u32) -> ToolError!() {
+    c := cstring(path.bytes());
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_sys::borg_fs_write_atomic(c.cstr(), data, mode);
+    }
+    if rc != 0 {
+        return io_err(f"write {path}".bytes(), rc.i64());
+    }
+    return ();
+}
+
+// ---------- read_file ----------
+
+pub struct ReadRequest {
+    pub path: string,
+    // 1-based first line; 0 means 1.
+    pub offset_line: u64,
+    // 0 means no line limit.
+    pub limit_lines: u64,
+    // 0 means the context default.
+    pub max_bytes: u64
+}
+
+pub struct ReadResult {
+    pub path: string,
+    pub content: string,
+    pub total_bytes: u64,
+    pub offset_line: u64,
+    pub lines: u64,
+    pub truncated: bool,
+    pub binary: bool,
+    // The `offset_line` that continues a truncated read (0 when complete).
+    pub next_offset_line: u64
+}
+
+pub fn read_file(ctx: &ToolContext, req: &ReadRequest) -> ToolError!ReadResult {
+    abs := resolve(ctx, b"read_file", tool_registry::ToolEffectClass::ReadOnly, req.path.bytes())?;
+    (found, data) := read_existing(&abs)?;
+    if !found {
+        return ToolError::NotFound(display_path(ctx, abs.bytes()));
+    }
+    first := req.offset_line.max(1);
+    mut out := ReadResult {
+        path: display_path(ctx, abs.bytes()),
+        content: "".to_string(),
+        total_bytes: data.len(),
+        offset_line: first,
+        lines: 0,
+        truncated: false,
+        binary: false,
+        next_offset_line: 0,
+    };
+    if is_binary(&data) {
+        out.binary = true;
+        return out;
+    }
+    mut cap := ctx.max_read_bytes;
+    if req.max_bytes != 0 {
+        cap = req.max_bytes;
+    }
+    cap = cap.min(MAX_READ_BYTES);
+    // Skip to the first requested line.
+    mut start: u64 = 0;
+    mut line: u64 = 1;
+    while (line < first) && (start < data.len()) {
+        if data[start] == '\n' {
+            line += 1;
+        }
+        start += 1;
+    }
+    mut end := start;
+    mut taken: u64 = 0;
+    while end < data.len() {
+        if (req.limit_lines != 0) && (taken >= req.limit_lines) {
+            break;
+        }
+        mut eol := end;
+        while (eol < data.len()) && (data[eol] != '\n') {
+            eol += 1;
+        }
+        if eol < data.len() {
+            eol += 1;
+        }
+        if eol - start > cap {
+            if taken == 0 {
+                // One line longer than the cap: cut it on a character boundary.
+                end = utf8_floor(&data, start + cap);
+                out.truncated = true;
+            }
+            break;
+        }
+        end = eol;
+        taken += 1;
+    }
+    if end < data.len() {
+        out.truncated = true;
+        if taken > 0 {
+            out.next_offset_line = first + taken;
+        }
+    }
+    out.lines = taken;
+    out.content = data[start..end].to_text_lossy();
+    out
+}
+
+// ---------- write_file ----------
+
+pub struct WriteRequest {
+    pub path: string,
+    pub content: u8[],
+    pub overwrite: bool,
+    pub create_parent_dirs: bool
+}
+
+pub struct WriteResult {
+    pub path: string,
+    pub bytes_written: u64,
+    pub created: bool,
+    pub sha256: string,
+    pub capture: PreEditCapture
+}
+
+pub fn write_file(ctx: &ToolContext, req: &WriteRequest) -> ToolError!WriteResult {
+    abs := resolve(
+        ctx,
+        b"write_file",
+        tool_registry::ToolEffectClass::LocalWrite,
+        req.path.bytes()
+    )?;
+    (exists, prior_bytes) := read_existing(&abs)?;
+    if exists && !req.overwrite {
+        return ToolError::Invalid(
+            f"{display_path(ctx, abs.bytes())} exists and overwrite is false"
+        );
+    }
+    let Some(slash) = last_slash(abs.bytes()) else {
+        return invalid(b"path has no parent directory");
+    };
+    if slash > 0 {
+        parent := abs.bytes()[0..slash].copy();
+        if !fs::exists(&parent) {
+            if !req.create_parent_dirs {
+                return ToolError::NotFound(f"parent directory of {display_path(ctx, abs.bytes())}");
+            }
+            pc := cstring(&parent);
+            mut rc: i32 = 0;
+            unsafe {
+                rc = ffi_sys::borg_fs_mkdir_p(pc.cstr(), 493);
+            }
+            if rc != 0 {
+                return io_err(b"mkdir", rc.i64());
+            }
+        }
+    }
+    capture := capture_of(&abs, exists, &prior_bytes);
+    write_atomic(&abs, &req.content, file_mode(&abs))?;
+    WriteResult {
+        path: display_path(ctx, abs.bytes()),
+        bytes_written: req.content.len(),
+        created: !exists,
+        sha256: sha_hex(&req.content),
+        capture: capture,
+    }
+}
+
+// ---------- edit_file ----------
+
+pub struct EditRequest {
+    pub path: string,
+    pub old_text: u8[],
+    pub new_text: u8[],
+    pub replace_all: bool
+}
+
+pub struct EditResult {
+    pub path: string,
+    pub replacements: u64,
+    pub sha256: string,
+    pub capture: PreEditCapture
+}
+
+fn occurrences(hay: &[u8], needle: &[u8]) -> u64[] {
+    mut at := u64[];
+    mut i: u64 = 0;
+    while i + needle.len() <= hay.len() {
+        if hay[i..i + needle.len()] == needle {
+            at.push(i);
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    at
+}
+
+pub fn edit_file(ctx: &ToolContext, req: &EditRequest) -> ToolError!EditResult {
+    abs := resolve(
+        ctx,
+        b"edit_file",
+        tool_registry::ToolEffectClass::LocalWrite,
+        req.path.bytes()
+    )?;
+    if req.old_text.len() == 0 {
+        return invalid(b"old_text must not be empty");
+    }
+    shown := display_path(ctx, abs.bytes());
+    (found, data) := read_existing(&abs)?;
+    if !found {
+        return ToolError::NotFound(shown);
+    }
+    hits := occurrences(&data, &req.old_text);
+    if hits.len() == 0 {
+        return ToolError::Invalid(f"old_text not found in {shown}");
+    }
+    if (hits.len() > 1) && !req.replace_all {
+        return ToolError::Invalid(
+            f"old_text matches {hits.len()} times in {shown}; add context to make it unique or set replace_all"
+        );
+    }
+    mut out := u8[];
+    mut from: u64 = 0;
+    for h in &hits {
+        push_all(&mut out, &data[from..h.*]);
+        push_all(&mut out, &req.new_text);
+        from = h.* + req.old_text.len();
+    }
+    push_all(&mut out, &data[from..data.len()]);
+    capture := capture_of(&abs, true, &data);
+    write_atomic(&abs, &out, file_mode(&abs))?;
+    EditResult { path: shown, replacements: hits.len(), sha256: sha_hex(&out), capture: capture }
+}
+
+// ---------- list_files ----------
+
+pub struct ListEntry {
+    pub path: string,
+    pub kind: string,
+    pub size: u64
+}
+
+pub struct ListResult {
+    pub path: string,
+    pub entries: ListEntry[],
+    pub truncated: bool
+}
+
+fn kind_name(k: fs::Kind) -> string {
+    match k {
+        .File => {
+            return "file".to_string();
+        },
+        .Dir => {
+            return "dir".to_string();
+        },
+        .Symlink => {
+            return "symlink".to_string();
+        },
+        .Other => {
+            return "other".to_string();
+        }
+    }
+}
+
+// Sorted entries of `path` (recursively, depth-first, to `max_depth` levels when `recursive`),
+// skipping `.git`, at most `limit` of them.
+pub fn list_files(
+    ctx: &ToolContext,
+    path: &[u8],
+    limit: u64,
+    recursive: bool,
+    max_depth: u64
+) -> ToolError!ListResult {
+    abs := resolve(ctx, b"list_files", tool_registry::ToolEffectClass::ReadOnly, path)?;
+    md := fs::metadata(abs.bytes()) ?? return ToolError::NotFound(display_path(ctx, abs.bytes()));
+    if !md.is_dir() {
+        return ToolError::Invalid(f"{display_path(ctx, abs.bytes())} is not a directory");
+    }
+    cap := limit.max(1).min(MAX_LIMIT);
+    mut out := ListResult {
+        path: display_path(ctx, abs.bytes()),
+        entries: ListEntry[],
+        truncated: false,
+    };
+    mut depth := 1;
+    if recursive {
+        depth = max_depth.max(1);
+    }
+    walk_dir(ctx, &abs, depth, cap, &mut out);
+    out
+}
+
+fn walk_dir(ctx: &ToolContext, dir: &string, depth: u64, cap: u64, out: &mut ListResult) {
+    names := fs::list_dir(dir.bytes()) ?? return;
+    for name in &names {
+        if name == ".git" {
+            continue;
+        }
+        if out.entries.len() >= cap {
+            out.truncated = true;
+            return;
+        }
+        child := dir + "/" + name.text();
+        md := fs::symlink_metadata(child.bytes()) ?? continue;
+        out
+            .entries
+            .push(
+                ListEntry {
+                    path: display_path(ctx, child.bytes()),
+                    kind: kind_name(md.kind()),
+                    size: md.size(),
+                }
+            );
+        if md.is_dir() && (depth > 1) {
+            walk_dir(ctx, &child, depth - 1, cap, out);
+            if out.truncated {
+                return;
+            }
+        }
+    }
+}
+
+// ---------- search_files ----------
+
+pub struct SearchMatch {
+    pub path: string,
+    pub line: u64,
+    pub text: string
+}
+
+pub struct SearchResult {
+    pub matches: SearchMatch[],
+    pub truncated: bool,
+    // "rg" or "native".
+    pub engine: string
+}
+
+pub fn search_files(
+    ctx: &ToolContext,
+    pattern: &[u8],
+    path: &[u8],
+    literal: bool,
+    limit: u64
+) -> ToolError!SearchResult {
+    if pattern.len() == 0 {
+        return invalid(b"pattern must not be empty");
+    }
+    abs := resolve(ctx, b"search_files", tool_registry::ToolEffectClass::ReadOnly, path)?;
+    if !fs::exists(abs.bytes()) {
+        return ToolError::NotFound(display_path(ctx, abs.bytes()));
+    }
+    cap := limit.max(1).min(MAX_LIMIT);
+    mut argv := string[
+        "rg".to_string(),
+        "--line-number",
+        "--no-heading",
+        "--with-filename",
+        "--color=never",
+        "--hidden",
+        "--sort=path",
+        "--max-columns=500",
+        "--glob=!.git"
+    ];
+    if literal {
+        argv.push("--fixed-strings".to_string());
+    }
+    argv.push("--regexp".to_string());
+    argv.push(pattern.text());
+    argv.push(abs.text());
+    match run_argv(&argv, ctx.root.bytes(), 30000, 4 * 1024 * 1024) {
+        output: ProcOutput => {
+            // rg: 0 matches, 1 no match, 2 error.
+            if output.exit_code == 0 || output.exit_code == 1 {
+                return parse_rg(ctx, &output.stdout, cap);
+            }
+            if !literal {
+                return ToolError::Invalid(f"search failed: {output.stderr.to_text_lossy()}");
+            }
+        },
+        _ => {}
+    }
+    native_search(ctx, pattern, &abs, cap)
+}
+
+fn parse_rg(ctx: &ToolContext, out: &[u8], cap: u64) -> SearchResult {
+    mut res := SearchResult { matches: SearchMatch[], truncated: false, engine: "rg".to_string() };
+    for row in out.lines() {
+        if row.len() == 0 {
+            continue;
+        }
+        let Some(c1) = row.find(b":") else {
+            continue;
+        };
+        rest := &row[c1 + 1..row.len()];
+        let Some(c2) = rest.find(b":") else {
+            continue;
+        };
+        let Some(n) = rest[0..c2].parse_u64() else {
+            continue;
+        };
+        if res.matches.len() >= cap {
+            res.truncated = true;
+            break;
+        }
+        res
+            .matches
+            .push(
+                SearchMatch {
+                    path: display_path(ctx, &row[0..c1]),
+                    line: n,
+                    text: rest[c2 + 1..rest.len()].to_text_lossy(),
+                }
+            );
+    }
+    res
+}
+
+// Deterministic literal fallback when `rg` is unavailable: sorted walk, `.git` skipped, binary
+// files skipped.
+fn native_search(ctx: &ToolContext, pattern: &[u8], abs: &string, cap: u64) -> SearchResult {
+    mut res := SearchResult {
+        matches: SearchMatch[],
+        truncated: false,
+        engine: "native".to_string(),
+    };
+    search_walk(ctx, pattern, abs, cap, &mut res, 0);
+    res
+}
+
+fn search_walk(
+    ctx: &ToolContext,
+    pattern: &[u8],
+    path: &string,
+    cap: u64,
+    res: &mut SearchResult,
+    depth: u64
+) {
+    if res.truncated || (depth > 64) {
+        return;
+    }
+    md := fs::symlink_metadata(path.bytes()) ?? return;
+    if md.is_dir() {
+        names := fs::list_dir(path.bytes()) ?? return;
+        for name in &names {
+            if name == ".git" {
+                continue;
+            }
+            search_walk(ctx, pattern, &(path + "/" + name.text()), cap, res, depth + 1);
+            if res.truncated {
+                return;
+            }
+        }
+        return;
+    }
+    if !md.is_file() || (md.size() > MAX_FILE_BYTES) {
+        return;
+    }
+    data := fs::read(path.bytes()) ?? return;
+    if is_binary(&data) {
+        return;
+    }
+    mut n: u64 = 0;
+    for row in data.lines() {
+        n += 1;
+        if row.find(pattern).is_some() {
+            if res.matches.len() >= cap {
+                res.truncated = true;
+                return;
+            }
+            res
+                .matches
+                .push(
+                    SearchMatch {
+                        path: display_path(ctx, path.bytes()),
+                        line: n,
+                        text: row.to_text_lossy(),
+                    }
+                );
+        }
+    }
+}
+
+// ---------- supervised subprocesses ----------
+
+pub struct ProcOutput {
+    pub exit_code: i64,
+    // Terminating signal, 0 when the process exited.
+    pub signal: i64,
+    pub timed_out: bool,
+    pub stdout: u8[],
+    pub stderr: u8[],
+    pub stdout_dropped: u64,
+    pub stderr_dropped: u64,
+    pub duration_ms: u64,
+    pub pid: u64,
+    pub pgid: i64
+}
+
+fn errno_now() -> u64 {
+    mut cell := u8[0; 4];
+    unsafe {
+        c_memcpy(cell.cptr_mut(), c_errno_location(), 4);
+    }
+    cell[0].u64() + 256 * cell[1].u64() + 65536 * cell[2].u64() + 16777216 * cell[3].u64()
+}
+
+// Non-blocking read of everything available on `fd`: appends up to `cap` bytes into `buf` and counts
+// the rest in `dropped`. Answers false at EOF or on a hard error.
+pub fn drain_fd(fd: i64, buf: &mut u8[], cap: u64, dropped: &mut u64) -> bool {
+    mut chunk := u8[0; 65536];
+    loop {
+        mut n: i64 = 0;
+        unsafe {
+            n = c_read(fd.i32(), &mut chunk);
+        }
+        if n == 0 {
+            return false;
+        }
+        if n < 0 {
+            e := errno_now();
+            if e == EINTR {
+                continue;
+            }
+            return e == EAGAIN;
+        }
+        for i in n.u64() {
+            if buf.len() < cap {
+                buf.push(chunk[i]);
+            } else {
+                dropped.* += 1;
+            }
+        }
+    }
+}
+
+// Writes all of `data` to the non-blocking `fd`, waiting for room; false on a broken pipe.
+pub fn write_all_fd(fd: i64, data: &[u8]) -> bool {
+    mut off: u64 = 0;
+    while off < data.len() {
+        mut n: i64 = 0;
+        unsafe {
+            n = c_write(fd.i32(), &data[off..data.len()]);
+        }
+        if n > 0 {
+            off += n.u64();
+            continue;
+        }
+        e := errno_now();
+        if (e != EAGAIN) && (e != EINTR) {
+            return false;
+        }
+        wait_fds(&[fd], 4, 10);
+    }
+    true
+}
+
+// poll(2) on `fds` for `events` (1 POLLIN, 4 POLLOUT) up to `ms` milliseconds; also a plain sleep.
+pub fn wait_fds(fds: &[i64], events: u16, ms: u64) {
+    mut pfd := u8[];
+    for fd in fds {
+        if fd < 0 {
+            continue;
+        }
+        w := fd.u64();
+        for k in 4 {
+            pfd.push(((w >> (8 * k)) & 255).u8());
+        }
+        pfd.push((events & 255).u8());
+        pfd.push((events >> 8).u8());
+        pfd.push(0);
+        pfd.push(0);
+    }
+    count := pfd.len() / 8;
+    unsafe {
+        if count == 0 {
+            c_poll(CMutPtr::null(), 0, ms.i32());
+        } else {
+            c_poll(pfd.cptr_mut(), count, ms.i32());
+        }
+    }
+}
+
+pub fn close_fd(fd: i64) {
+    if fd >= 0 {
+        unsafe {
+            ffi_sys::borg_fd_close(fd);
+        }
+    }
+}
+
+// Spawns `argv` (argv[0] resolved on PATH) in its own session with the parent-death signal set.
+// stdout/stderr are non-blocking pipes; stdin is a pipe when `stdin_pipe`, else /dev/null.
+pub fn spawn(argv: &string[], cwd: &[u8], stdin_pipe: bool) -> ToolError!ffi_sys::BorgProc {
+    if argv.len() == 0 {
+        return invalid(b"empty argv");
+    }
+    mut cargs := u8[][];
+    for a in argv {
+        cargs.push(cstring(a.bytes()));
+    }
+    mut ptrs := u8[];
+    for a in &cargs {
+        w := a.data_addr();
+        for k in 8 {
+            ptrs.push(((w >> (8 * k)) & 255).u8());
+        }
+    }
+    for k in 8 {
+        ptrs.push(0);
+    }
+    cwd_c := cstring(cwd);
+    mut stdin_mode := ffi_sys::BORG_STDIO_NULL;
+    if stdin_pipe {
+        stdin_mode = ffi_sys::BORG_STDIO_PIPE;
+    }
+    mut p: ffi_sys::BorgProc;
+    mut rc: i32 = 0;
+    unsafe {
+        mut cwd_ptr := CPtr::null();
+        if cwd.len() != 0 {
+            cwd_ptr = cwd_c.cptr();
+        }
+        opts := ffi_sys::BorgSpawnOpts {
+            path: cargs[0].cptr(),
+            argv: ptrs.cptr(),
+            envp: CPtr::null(),
+            cwd: cwd_ptr,
+            flags: ffi_sys::BORG_SPAWN_NEW_SESSION | ffi_sys::BORG_SPAWN_PDEATHSIG,
+            stdin_mode: stdin_mode,
+            stdout_mode: ffi_sys::BORG_STDIO_PIPE,
+            stderr_mode: ffi_sys::BORG_STDIO_PIPE,
+            rlimit_as_bytes: 0,
+            rlimit_nofile: 0,
+        };
+        rc = ffi_sys::borg_proc_spawn(opts, &mut p);
+    }
+    if rc != 0 {
+        if rc == -2 {
+            return ToolError::NotFound(argv[0].text());
+        }
+        return io_err(f"spawn {argv[0]}".bytes(), rc.i64());
+    }
+    p
+}
+
+// Non-blocking status: (exited, exit code, signal).
+pub fn try_wait(p: &ffi_sys::BorgProc) -> (bool, i64, i64) {
+    mut st := ffi_sys::BorgExitStatus { state: 0, code: 0 };
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_sys::borg_proc_try_wait(p.id, &mut st);
+    }
+    if rc != 0 {
+        // ECHILD/ESRCH: already reaped or not ours; nothing left to wait for.
+        return (true, -1, 0);
+    }
+    if st.state == ffi_sys::BORG_PROC_EXITED {
+        return (true, st.code.i64(), 0);
+    }
+    if st.state == ffi_sys::BORG_PROC_SIGNALED {
+        return (true, -1, st.code.i64());
+    }
+    (false, 0, 0)
+}
+
+// Signals the whole process group: through the identity-checked borg_sys call while the leader
+// lives, then directly (the group id stays reserved while any member remains).
+pub fn signal_group(p: &ffi_sys::BorgProc, sig: i32) {
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_sys::borg_proc_signal_group(p.id, p.pgid, sig);
+        if (rc != 0) && (p.pgid > 1) {
+            c_kill((0 - p.pgid).i32(), sig);
+        }
+    }
+}
+
+// True while any process of group `pgid` is alive.
+pub fn group_alive(pgid: i64) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
+    mut rc: i32 = 0;
+    unsafe {
+        rc = c_kill((0 - pgid).i32(), 0);
+    }
+    rc == 0
+}
+
+// SIGTERM, a grace period, then SIGKILL; reaps the leader and kills any straggler in the group.
+// Answers the leader's (exit code, signal).
+pub fn terminate(p: &ffi_sys::BorgProc, grace_ms: u64) -> (i64, i64) {
+    signal_group(p, SIGTERM);
+    deadline := now_ms() + grace_ms;
+    mut status: (bool, i64, i64) = (false, 0, 0);
+    loop {
+        status = try_wait(p);
+        if status.0 || (now_ms() >= deadline) {
+            break;
+        }
+        wait_fds(&[], 1, 5);
+    }
+    if !status.0 {
+        signal_group(p, SIGKILL);
+        hard := now_ms() + 5000;
+        loop {
+            status = try_wait(p);
+            if status.0 || (now_ms() >= hard) {
+                break;
+            }
+            wait_fds(&[], 1, 2);
+        }
+    }
+    if group_alive(p.pgid) {
+        unsafe {
+            c_kill((0 - p.pgid).i32(), SIGKILL);
+        }
+    }
+    (status.1, status.2)
+}
+
+// Runs `argv` to completion or `timeout_ms`, capturing at most `cap` bytes of each stream.
+pub fn run_argv(argv: &string[], cwd: &[u8], timeout_ms: u64, cap: u64) -> ToolError!ProcOutput {
+    started := now_ms();
+    p := spawn(argv, cwd, false)?;
+    mut out := ProcOutput {
+        exit_code: -1,
+        signal: 0,
+        timed_out: false,
+        stdout: u8[],
+        stderr: u8[],
+        stdout_dropped: 0,
+        stderr_dropped: 0,
+        duration_ms: 0,
+        pid: p.id.pid.u64(),
+        pgid: p.pgid,
+    };
+    deadline := started + timeout_ms;
+    mut out_open := true;
+    mut err_open := true;
+    mut exited := false;
+    mut exited_at: u64 = 0;
+    loop {
+        if out_open {
+            out_open = drain_fd(p.stdout_fd, &mut out.stdout, cap, &mut out.stdout_dropped);
+        }
+        if err_open {
+            err_open = drain_fd(p.stderr_fd, &mut out.stderr, cap, &mut out.stderr_dropped);
+        }
+        now := now_ms();
+        if !exited {
+            (done, code, sig) := try_wait(&p);
+            if done {
+                exited = true;
+                exited_at = now;
+                out.exit_code = code;
+                out.signal = sig;
+            }
+        }
+        if exited && (!out_open && !err_open) {
+            break;
+        }
+        // A background child still holds the pipes: stop waiting for EOF shortly after exit.
+        if exited && (now - exited_at > 250) {
+            break;
+        }
+        if !exited && (now >= deadline) {
+            out.timed_out = true;
+            (code, sig) := terminate(&p, TERM_GRACE_MS);
+            out.exit_code = code;
+            out.signal = sig;
+            if out_open {
+                drain_fd(p.stdout_fd, &mut out.stdout, cap, &mut out.stdout_dropped);
+            }
+            if err_open {
+                drain_fd(p.stderr_fd, &mut out.stderr, cap, &mut out.stderr_dropped);
+            }
+            break;
+        }
+        wait_fds(&[p.stdout_fd, p.stderr_fd], 1, 20);
+    }
+    // Leftover members of the group (background jobs) do not outlive the call.
+    if group_alive(p.pgid) {
+        unsafe {
+            c_kill((0 - p.pgid).i32(), SIGKILL);
+        }
+    }
+    close_fd(p.stdout_fd);
+    close_fd(p.stderr_fd);
+    out.duration_ms = now_ms() - started;
+    out
+}
+
+pub struct ExecRequest {
+    pub cmd: string,
+    // Relative to the root; empty means the root.
+    pub cwd: string,
+    // 0 means the context default.
+    pub timeout_ms: u64,
+    // Per stream; 0 means the context default.
+    pub max_output_bytes: u64
+}
+
+// `/bin/sh -c cmd` in the workspace (or `cwd` inside it), supervised as `run_argv`.
+pub fn exec_cmd(ctx: &ToolContext, req: &ExecRequest) -> ToolError!ProcOutput {
+    if req.cmd.len() == 0 {
+        return invalid(b"cmd must not be empty");
+    }
+    mut dir := ctx.root.text();
+    if req.cwd.len() != 0 {
+        dir = req.cwd.text();
+    }
+    abs := resolve(ctx, b"exec", tool_registry::ToolEffectClass::ExecProcess, dir.bytes())?;
+    mut timeout := ctx.exec_timeout_ms;
+    if req.timeout_ms != 0 {
+        timeout = req.timeout_ms;
+    }
+    mut cap := ctx.exec_output_bytes;
+    if req.max_output_bytes != 0 {
+        cap = req.max_output_bytes;
+    }
+    argv := string["/bin/sh".to_string(), "-c", req.cmd.text()];
+    run_argv(
+        &argv,
+        abs.bytes(),
+        timeout.min(MAX_EXEC_TIMEOUT_MS).max(1),
+        cap.min(MAX_EXEC_OUTPUT_BYTES)
+    )
+}
+
+// ---------- inspect_image ----------
+
+pub struct ImageInfo {
+    pub path: string,
+    // "png" or "jpeg".
+    pub format: string,
+    pub width: u64,
+    pub height: u64,
+    pub out_width: u64,
+    pub out_height: u64,
+    pub resized: bool,
+    // The (possibly downscaled) image re-encoded as PNG.
+    pub png: u8[]
+}
+
+pub fn image_format(data: &[u8]) -> string? {
+    if (data.len() >= 8) && (data[0..8] == b"\x89PNG\r\n\x1a\n") {
+        return "png".to_string();
+    }
+    if (data.len() >= 3) && (data[0] == 0xffu8) && (data[1] == 0xd8u8) && (data[2] == 0xffu8) {
+        return "jpeg".to_string();
+    }
+    None
+}
+
+// Validates a PNG/JPEG and returns it as PNG with its long edge at most `max_dim` (0: default) and
+// at most `max_bytes` encoded bytes (0: default), downscaling until it fits.
+pub fn inspect_image(
+    ctx: &ToolContext,
+    path: &[u8],
+    max_dim: u64,
+    max_bytes: u64
+) -> ToolError!ImageInfo {
+    abs := resolve(ctx, b"inspect_image", tool_registry::ToolEffectClass::ReadOnly, path)?;
+    shown := display_path(ctx, abs.bytes());
+    (found, data) := read_existing(&abs)?;
+    if !found {
+        return ToolError::NotFound(shown);
+    }
+    let Some(format) = image_format(&data) else {
+        return ToolError::Invalid(f"{shown} is not a PNG or JPEG image");
+    };
+    mut dim := DEFAULT_IMAGE_DIM;
+    if max_dim != 0 {
+        dim = max_dim;
+    }
+    mut budget := DEFAULT_IMAGE_BYTES;
+    if max_bytes != 0 {
+        budget = max_bytes;
+    }
+    mut src: ffi_media::BorgImg;
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_media::borg_img_decode(&data, &mut src);
+    }
+    if rc != 0 {
+        return ToolError::Invalid(
+            f"{shown}: cannot decode image ({ffi_media::strerror(rc).text()})"
+        );
+    }
+    w := src.width.u64();
+    h := src.height.u64();
+    mut info := ImageInfo {
+        path: shown,
+        format: format,
+        width: w,
+        height: h,
+        out_width: w,
+        out_height: h,
+        resized: false,
+        png: u8[],
+    };
+    mut limit := dim.max(1);
+    mut failure := "".to_string();
+    for attempt in 8 {
+        (tw, th) := fit(w, h, limit);
+        mut buf := ffi_media::BorgBuf { data: CMutPtr::null(), len: 0 };
+        unsafe {
+            if (tw == w) && (th == h) {
+                rc = ffi_media::borg_img_encode_png(src, &mut buf);
+            } else {
+                mut small: ffi_media::BorgImg;
+                rc = ffi_media::borg_img_resize(
+                    src,
+                    tw.u32(),
+                    th.u32(),
+                    ffi_media::BorgImgFilter::Lanczos3,
+                    &mut small
+                );
+                if rc == 0 {
+                    rc = ffi_media::borg_img_encode_png(small, &mut buf);
+                    ffi_media::borg_img_free(&mut small);
+                }
+            }
+        }
+        if rc != 0 {
+            failure = ffi_media::strerror(rc).text();
+            break;
+        }
+        png := ffi_media::take_buf(&mut buf);
+        info.out_width = tw;
+        info.out_height = th;
+        info.resized = (tw != w) || (th != h);
+        if (png.len() <= budget) || (limit <= 16) {
+            info.png = png;
+            break;
+        }
+        // Shrink the long edge by ~30% and retry.
+        limit = (tw.max(th) * 7 / 10).max(16);
+    }
+    unsafe {
+        ffi_media::borg_img_free(&mut src);
+    }
+    if failure.len() != 0 {
+        return ToolError::Io(f"{info.path}: {failure}");
+    }
+    if info.png.len() > budget {
+        return ToolError::Invalid(f"{info.path} does not fit in {budget} bytes");
+    }
+    info
+}
+
+fn fit(w: u64, h: u64, limit: u64) -> (u64, u64) {
+    long := w.max(h);
+    if long <= limit {
+        return (w, h);
+    }
+    ((w * limit / long).max(1), (h * limit / long).max(1))
+}
+
+pub fn base64(data: &[u8]) -> string {
+    alphabet := b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    mut out := u8[];
+    mut i: u64 = 0;
+    while i + 3 <= data.len() {
+        n := (data[i].u64() << 16) | (data[i + 1].u64() << 8) | data[i + 2].u64();
+        out.push(alphabet[(n >> 18) & 63]);
+        out.push(alphabet[(n >> 12) & 63]);
+        out.push(alphabet[(n >> 6) & 63]);
+        out.push(alphabet[n & 63]);
+        i += 3;
+    }
+    rest := data.len() - i;
+    if rest == 1 {
+        n := data[i].u64() << 16;
+        out.push(alphabet[(n >> 18) & 63]);
+        out.push(alphabet[(n >> 12) & 63]);
+        out.push('=');
+        out.push('=');
+    } else if rest == 2 {
+        n := (data[i].u64() << 16) | (data[i + 1].u64() << 8);
+        out.push(alphabet[(n >> 18) & 63]);
+        out.push(alphabet[(n >> 12) & 63]);
+        out.push(alphabet[(n >> 6) & 63]);
+        out.push('=');
+    }
+    out.text()
+}
+
+// ---------- JSON dispatcher ----------
+
+// A dispatcher answer: `ok` with `result`, or not with `error` (the `host_result` shape). Mutating
+// operations carry the pre-edit capture for the undo engine.
+pub struct BuiltinReply {
+    pub ok: bool,
+    pub result: json::Value,
+    pub error: string,
+    pub approval_required: bool,
+    pub capture: PreEditCapture?
+}
+
+pub fn is_builtin(op: &[u8]) -> bool {
+    match op {
+        "read_file"
+            | "write_file"
+            | "edit_file"
+            | "list_files"
+            | "search_files"
+            | "exec"
+            | "inspect_image" => {
+            return true;
+        },
+        _ => {
+            return false;
+        }
+    }
+}
+
+fn failed(e: ToolError) -> BuiltinReply {
+    mut approval := false;
+    match &e {
+        .NeedsApproval(_) => {
+            approval = true;
+        },
+        _ => {}
+    }
+    BuiltinReply {
+        ok: false,
+        result: json::Value::Null,
+        error: e.show(),
+        approval_required: approval,
+        capture: None,
+    }
+}
+
+fn done(v: json::Value) -> BuiltinReply {
+    BuiltinReply {
+        ok: true,
+        result: v,
+        error: "".to_string(),
+        approval_required: false,
+        capture: None,
+    }
+}
+
+pub fn jstr(s: &[u8]) -> json::Value {
+    json::Value::Str(s.to_text_lossy())
+}
+
+pub fn jint(n: u64) -> json::Value {
+    json::Value::Int(n.i64())
+}
+
+pub fn put(ms: &mut json::Member[], key: &str, v: json::Value) {
+    ms.push(json::Member { key: key.to_string(), value: v });
+}
+
+pub fn arg_str(args: &json::Value, key: &[u8]) -> string? {
+    if let Some(v) = args.get(key) {
+        if let Some(s) = v.as_str() {
+            return Some(s.text());
+        }
+    }
+    None
+}
+
+pub fn arg_u64(args: &json::Value, key: &[u8], fallback: u64) -> u64 {
+    if let Some(v) = args.get(key) {
+        if let Some(n) = v.as_i64() {
+            if n >= 0 {
+                return n.u64();
+            }
+        }
+        if let Some(f) = v.as_f64() {
+            if f >= 0.0 {
+                return f.u64();
+            }
+        }
+    }
+    fallback
+}
+
+pub fn arg_bool(args: &json::Value, key: &[u8], fallback: bool) -> bool {
+    if let Some(v) = args.get(key) {
+        if let Some(b) = v.as_bool() {
+            return b;
+        }
+    }
+    fallback
+}
+
+fn capture_json(c: &PreEditCapture) -> json::Value {
+    mut ms := json::Member[];
+    put(&mut ms, "existed", json::Value::Bool(c.existed));
+    put(&mut ms, "bytes", jint(c.bytes.len()));
+    put(&mut ms, "sha256", jstr(c.sha256.bytes()));
+    json::Value::Object(ms)
+}
+
+// JSON-in/JSON-out entry point. `op` is a Code Mode host operation name (`read_file`, `write_file`,
+// `edit_file`, `list_files`, `search_files`, `exec`, `inspect_image`); `args` its arguments object.
+pub fn dispatch_builtin(ctx: &ToolContext, op: &[u8], args_json: &[u8]) -> BuiltinReply {
+    args := json::parse(args_json) ?? return failed(invalid(b"arguments are not valid JSON"));
+    dispatch_value(ctx, op, &args)
+}
+
+pub fn dispatch_value(ctx: &ToolContext, op: &[u8], args: &json::Value) -> BuiltinReply {
+    if args.as_object().is_none() {
+        return failed(invalid(b"arguments must be a JSON object"));
+    }
+    match op {
+        "read_file" => {
+            return do_read(ctx, args);
+        },
+        "write_file" => {
+            return do_write(ctx, args);
+        },
+        "edit_file" => {
+            return do_edit(ctx, args);
+        },
+        "list_files" => {
+            return do_list(ctx, args);
+        },
+        "search_files" => {
+            return do_search(ctx, args);
+        },
+        "exec" => {
+            return do_exec(ctx, args);
+        },
+        "inspect_image" => {
+            return do_image(ctx, args);
+        },
+        _ => {
+            return failed(ToolError::Invalid(f"unknown builtin operation `{op.text()}`"));
+        }
+    }
+}
+
+fn need_str(args: &json::Value, key: &[u8]) -> ToolError!string {
+    let Some(s) = arg_str(args, key) else {
+        return ToolError::Invalid(f"`{key.text()}` (string) is required");
+    };
+    s
+}
+
+fn do_read(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
+    path := need_str(args, b"path") ?? return failed(invalid(b"`path` (string) is required"));
+    req := ReadRequest {
+        path: path,
+        offset_line: arg_u64(args, b"offset_line", 1),
+        limit_lines: arg_u64(args, b"limit_lines", 0),
+        max_bytes: arg_u64(args, b"max_bytes", 0),
+    };
+    match read_file(ctx, &req) {
+        r: ReadResult => {
+            mut ms := json::Member[];
+            put(&mut ms, "path", jstr(r.path.bytes()));
+            put(&mut ms, "text", jstr(r.content.bytes()));
+            put(&mut ms, "bytes", jint(r.total_bytes));
+            put(&mut ms, "offset_line", jint(r.offset_line));
+            put(&mut ms, "lines", jint(r.lines));
+            put(&mut ms, "truncated", json::Value::Bool(r.truncated));
+            put(&mut ms, "binary", json::Value::Bool(r.binary));
+            if r.next_offset_line != 0 {
+                put(&mut ms, "next_offset_line", jint(r.next_offset_line));
+            }
+            return done(json::Value::Object(ms));
+        },
+        e: ToolError => {
+            return failed(e);
+        }
+    }
+}
+
+fn do_write(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
+    path := need_str(args, b"path") ?? return failed(invalid(b"`path` (string) is required"));
+    content := need_str(args, b"content") ?? return failed(
+        invalid(b"`content` (string) is required")
+    );
+    req := WriteRequest {
+        path: path,
+        content: content.bytes().copy(),
+        overwrite: arg_bool(args, b"overwrite", true),
+        create_parent_dirs: arg_bool(args, b"create_parent_dirs", false),
+    };
+    match write_file(ctx, &req) {
+        r: WriteResult => {
+            mut ms := json::Member[];
+            put(&mut ms, "path", jstr(r.path.bytes()));
+            put(&mut ms, "bytes_written", jint(r.bytes_written));
+            put(&mut ms, "created", json::Value::Bool(r.created));
+            put(&mut ms, "sha256", jstr(r.sha256.bytes()));
+            put(&mut ms, "previous", capture_json(&r.capture));
+            mut reply := done(json::Value::Object(ms));
+            reply.capture = Some(r.capture);
+            return reply;
+        },
+        e: ToolError => {
+            return failed(e);
+        }
+    }
+}
+
+fn do_edit(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
+    path := need_str(args, b"path") ?? return failed(invalid(b"`path` (string) is required"));
+    old := need_str(args, b"old_text") ?? return failed(
+        invalid(b"`old_text` (string) is required")
+    );
+    new := need_str(args, b"new_text") ?? return failed(
+        invalid(b"`new_text` (string) is required")
+    );
+    req := EditRequest {
+        path: path,
+        old_text: old.bytes().copy(),
+        new_text: new.bytes().copy(),
+        replace_all: arg_bool(args, b"replace_all", false),
+    };
+    match edit_file(ctx, &req) {
+        r: EditResult => {
+            mut ms := json::Member[];
+            put(&mut ms, "path", jstr(r.path.bytes()));
+            put(&mut ms, "replacements", jint(r.replacements));
+            put(&mut ms, "sha256", jstr(r.sha256.bytes()));
+            put(&mut ms, "previous", capture_json(&r.capture));
+            mut reply := done(json::Value::Object(ms));
+            reply.capture = Some(r.capture);
+            return reply;
+        },
+        e: ToolError => {
+            return failed(e);
+        }
+    }
+}
+
+fn do_list(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
+    path := arg_str(args, b"path") ?? ".".to_string();
+    limit := arg_u64(args, b"limit", DEFAULT_LIST_LIMIT);
+    recursive := arg_bool(args, b"recursive", false);
+    depth := arg_u64(args, b"max_depth", 8);
+    match list_files(ctx, path.bytes(), limit, recursive, depth) {
+        r: ListResult => {
+            mut entries := json::Value[];
+            for e in &r.entries {
+                mut em := json::Member[];
+                put(&mut em, "path", jstr(e.path.bytes()));
+                put(&mut em, "kind", jstr(e.kind.bytes()));
+                put(&mut em, "size", jint(e.size));
+                entries.push(json::Value::Object(em));
+            }
+            mut ms := json::Member[];
+            put(&mut ms, "path", jstr(r.path.bytes()));
+            put(&mut ms, "entries", json::Value::Array(entries));
+            put(&mut ms, "truncated", json::Value::Bool(r.truncated));
+            return done(json::Value::Object(ms));
+        },
+        e: ToolError => {
+            return failed(e);
+        }
+    }
+}
+
+fn do_search(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
+    pattern := need_str(args, b"pattern") ?? return failed(
+        invalid(b"`pattern` (string) is required")
+    );
+    path := arg_str(args, b"path") ?? ".".to_string();
+    literal := arg_bool(args, b"literal", false);
+    limit := arg_u64(args, b"limit", DEFAULT_SEARCH_LIMIT);
+    match search_files(ctx, pattern.bytes(), path.bytes(), literal, limit) {
+        r: SearchResult => {
+            mut ms_arr := json::Value[];
+            for m in &r.matches {
+                mut em := json::Member[];
+                put(&mut em, "path", jstr(m.path.bytes()));
+                put(&mut em, "line", jint(m.line));
+                put(&mut em, "text", jstr(m.text.bytes()));
+                ms_arr.push(json::Value::Object(em));
+            }
+            mut ms := json::Member[];
+            put(&mut ms, "matches", json::Value::Array(ms_arr));
+            put(&mut ms, "truncated", json::Value::Bool(r.truncated));
+            put(&mut ms, "engine", jstr(r.engine.bytes()));
+            return done(json::Value::Object(ms));
+        },
+        e: ToolError => {
+            return failed(e);
+        }
+    }
+}
+
+pub fn exec_json(r: &ProcOutput) -> json::Value {
+    mut ms := json::Member[];
+    if r.signal == 0 && r.exit_code >= 0 {
+        put(&mut ms, "exit_code", json::Value::Int(r.exit_code));
+    } else {
+        put(&mut ms, "exit_code", json::Value::Null);
+    }
+    if r.signal != 0 {
+        put(&mut ms, "signal", json::Value::Int(r.signal));
+    }
+    put(&mut ms, "timed_out", json::Value::Bool(r.timed_out));
+    put(&mut ms, "stdout", jstr(&r.stdout));
+    put(&mut ms, "stderr", jstr(&r.stderr));
+    put(&mut ms, "stdout_omitted_bytes", jint(r.stdout_dropped));
+    put(&mut ms, "stderr_omitted_bytes", jint(r.stderr_dropped));
+    put(&mut ms, "duration_ms", jint(r.duration_ms));
+    json::Value::Object(ms)
+}
+
+fn do_exec(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
+    cmd := need_str(args, b"cmd") ?? return failed(invalid(b"`cmd` (string) is required"));
+    req := ExecRequest {
+        cmd: cmd,
+        cwd: arg_str(args, b"cwd") ?? "".to_string(),
+        timeout_ms: arg_u64(args, b"timeout_ms", 0),
+        max_output_bytes: arg_u64(args, b"max_output_bytes", 0),
+    };
+    match exec_cmd(ctx, &req) {
+        r: ProcOutput => {
+            return done(exec_json(&r));
+        },
+        e: ToolError => {
+            return failed(e);
+        }
+    }
+}
+
+fn do_image(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
+    mut paths := string[];
+    if let Some(v) = args.get(b"paths") {
+        if let Some(items) = v.as_array() {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    paths.push(s.text());
+                }
+            }
+        }
+    }
+    if let Some(p) = arg_str(args, b"path") {
+        paths.push(p);
+    }
+    if paths.len() == 0 {
+        return failed(invalid(b"`paths` (array of strings) is required"));
+    }
+    max_dim := arg_u64(args, b"max_dim", 0);
+    max_bytes := arg_u64(args, b"max_bytes", 0);
+    mut images := json::Value[];
+    for p in &paths {
+        match inspect_image(ctx, p.bytes(), max_dim, max_bytes) {
+            info: ImageInfo => {
+                mut ms := json::Member[];
+                put(&mut ms, "path", jstr(info.path.bytes()));
+                put(&mut ms, "format", jstr(info.format.bytes()));
+                put(&mut ms, "width", jint(info.width));
+                put(&mut ms, "height", jint(info.height));
+                put(&mut ms, "out_width", jint(info.out_width));
+                put(&mut ms, "out_height", jint(info.out_height));
+                put(&mut ms, "resized", json::Value::Bool(info.resized));
+                put(&mut ms, "media_type", jstr(b"image/png"));
+                put(&mut ms, "png_base64", jstr(base64(&info.png).bytes()));
+                images.push(json::Value::Object(ms));
+            },
+            e: ToolError => {
+                return failed(e);
+            }
+        }
+    }
+    mut ms := json::Member[];
+    put(&mut ms, "images", json::Value::Array(images));
+    done(json::Value::Object(ms))
+}
