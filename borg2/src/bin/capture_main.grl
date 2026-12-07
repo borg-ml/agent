@@ -4256,7 +4256,7 @@ pub fn apply_env(cli: &mut Cli, entries: &string[]) {
 // `config_ok` reports whether the config text parsed.
 pub fn resolve_cli(args: &string[], config_text: &str, env_entries: &string[], config_ok: &mut bool) -> Parsed {
     mut base := default_cli();
-    *config_ok = apply_config(&mut base, config_text);
+    config_ok.* = apply_config(&mut base, config_text);
     apply_env(&mut base, env_entries);
     parse_args_over(base, args)
 }
