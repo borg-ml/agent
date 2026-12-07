@@ -21,6 +21,7 @@ use ffi_push;
 extern "C" lib "c" as "poll" fn c_poll(fds: CMutPtr, count: u64, timeout: i32) -> i32;
 extern "C" lib "c" as "read" fn c_read(fd: i32, buf: &mut [u8]) -> i64;
 extern "C" lib "c" as "strlen" fn c_strlen(p: CMutPtr) -> u64;
+extern "C" lib "c" as "getuid" fn c_getuid() -> u32;
 
 // ---- client events ----
 
@@ -2051,7 +2052,7 @@ fn home() -> u8[] {
     return h;
 }
 
-// `$XDG_RUNTIME_DIR/borg` (fallback `/tmp/borg-$USER`).
+// `$XDG_RUNTIME_DIR/borg` (fallback `/tmp/borg-<uid>`).
 pub fn runtime_dir() -> u8[] {
     r := env_or("XDG_RUNTIME_DIR");
     if r.len() != 0 {
@@ -2059,9 +2060,11 @@ pub fn runtime_dir() -> u8[] {
         out.append("/borg");
         return out;
     }
-    mut out := "/tmp/borg-".bytes().copy();
-    out.append(&env_or("USER"));
-    return out;
+    mut uid: u32 = 0;
+    unsafe {
+        uid = c_getuid();
+    }
+    return f"/tmp/borg-{uid}".bytes().copy();
 }
 
 pub fn borgd_socket() -> u8[] {

@@ -130,8 +130,66 @@ case "$cmd" in
     echo "Summary: $passed passed, $failed failed"
     [ "$failed" -eq 0 ]
     ;;
+  bins)
+    rel_flags=()
+    for arg in "$@"; do
+      if [ "$arg" = "--release" ]; then
+        rel_flags+=(--release)
+      fi
+    done
+    pairs=(
+      "borg:borg_main.grl"
+      "borgd:borgd_main.grl"
+      "borg-relay:relay_main.grl"
+      "borg-capture:capture_main.grl"
+    )
+    built=0
+    for pair in "${pairs[@]}"; do
+      bin_name="${pair%%:*}"
+      src="$BORG2_DIR/src/bin/${pair##*:}"
+      if [ ! -f "$src" ]; then
+        continue
+      fi
+      out="$BORG2_DIR/build/$bin_name"
+      echo "=== BUILD $bin_name (${rel_flags[*]:-dev}) ==="
+      "$GRAIL_COMPILER" build --cache "${rel_flags[@]}" "${MODULE_ROOTS[@]}" -o "$out" "$src"
+      built=$((built + 1))
+    done
+    echo "Built $built binaries into $BORG2_DIR/build"
+    ;;
+  install)
+    rel_flags=()
+    prefix=""
+    for arg in "$@"; do
+      if [ "$arg" = "--release" ]; then
+        rel_flags+=(--release)
+      elif [ -z "$prefix" ]; then
+        prefix="$arg"
+      fi
+    done
+    prefix="${prefix:-$HOME/.local}"
+    bindir="$prefix/bin"
+    mkdir -p "$bindir"
+    "$0" bins "${rel_flags[@]}"
+    install_atomic() {
+      local src="$1"
+      local name="$2"
+      if [ -x "$src" ]; then
+        install -m 0755 "$src" "$bindir/$name.new"
+        mv -f "$bindir/$name.new" "$bindir/$name"
+        echo "Installed $bindir/$name"
+      fi
+    }
+    for b in borg borgd borg-relay borg-capture; do
+      install_atomic "$BORG2_DIR/build/$b" "$b"
+    done
+    for h in borg-capture-hud borg-evdev; do
+      install_atomic "$REPO_ROOT/native/dist/bin/$h" "$h"
+    done
+    install_atomic "$REPO_ROOT/target/release/borg-display" "borg-display"
+    ;;
   *)
-    echo "Usage: $0 {which|check|build|run|test-one FILE|test [FILTER]}" >&2
+    echo "Usage: $0 {which|check|build|run|test-one FILE|test [FILTER]|bins [--release]|install [--release] [PREFIX]}" >&2
     exit 2
     ;;
 esac
