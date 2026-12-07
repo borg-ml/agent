@@ -1,0 +1,735 @@
+// End-to-end coverage for the external MCP client (tool_mcp) and the native LSP stack (tool_lsp +
+// rt_lsp) against fake stdio servers written to a scratch directory: a Python MCP server that
+// exercises discovery renegotiation, legacy fallback, pagination, naming, isError and
+// cancellation, and a Python LSP server installed on $PATH under real server names (push-only and
+// pull variants) so no real language server is needed.
+module mcp_lsp_test;
+use fs;
+use json;
+use process;
+use strings;
+use ffi_sys;
+use borg_config;
+use tool_mcp;
+use tool_lsp;
+use rt_lsp;
+
+extern "C" lib "c" as "setenv" fn c_setenv(name: CStr, value: CStr, overwrite: i32) -> i32;
+
+struct Tally {
+    pass: u64,
+    fail: u64
+}
+
+fn check(t: &mut Tally, ok: bool, what: &str) {
+    if ok {
+        t.pass += 1;
+    } else {
+        t.fail += 1;
+        println("FAIL {}", what);
+    }
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.find(needle).is_some()
+}
+
+fn cstring(text: &[u8]) -> u8[] {
+    mut out := text.copy();
+    out.push(0);
+    out
+}
+
+fn scratch() -> string {
+    mut me: ffi_sys::BorgProcId;
+    unsafe {
+        ffi_sys::borg_proc_self_id(&mut me);
+    }
+    dir := f"/tmp/borg2-mcp-lsp-{me.pid}";
+    fs::remove_dir_all(dir.bytes()) ?? ();
+    fs::create_dir_all(f"{dir}/bin".bytes())!;
+    dir
+}
+
+fn now_ms() -> u64 {
+    mut t: u64 = 0;
+    unsafe {
+        t = ffi_sys::borg_mono_ms();
+    }
+    t
+}
+
+fn count_lines(path: &[u8], line: &[u8]) -> u64 {
+    text := fs::read(path) ?? u8[];
+    mut n: u64 = 0;
+    for l in text.split_byte('\n') {
+        if l == line {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn server(dir: &string, name: &str, mode: &str) -> tool_mcp::McpServerSpec {
+    tool_mcp::McpServerSpec {
+        name: name.to_string(),
+        enabled: true,
+        command: "python3".to_string(),
+        args: string[f"{dir}/fake_mcp.py", mode.to_string()],
+        env_keys: string["MCP_LOG"],
+        env_vals: string[f"{dir}/{mode}.log"],
+        allowed_tools: string[],
+        config_error: "".to_string(),
+    }
+}
+
+fn status_of(status: &json::Value, name: &[u8]) -> json::Value {
+    if let Some(servers) = status.get(b"servers") {
+        if let Some(list) = servers.as_array() {
+            for s in list {
+                if tool_lsp::get_str(s, b"name").bytes() == name {
+                    return tool_lsp::clone_value(s);
+                }
+            }
+        }
+    }
+    json::Value::Null
+}
+
+fn pid_of(status: &json::Value) -> i64 {
+    s := status_of(status, b"fake-modern");
+    if let Some(p) = s.get(b"pid") {
+        return p.as_i64() ?? 0;
+    }
+    0
+}
+
+fn mcp_naming_tests(t: &mut Tally) {
+    check(t, tool_mcp::external_tool_name(b"google-drive", b"search_files") == "mcp__google_drive__search_files", "server names are sanitized");
+    check(t, tool_mcp::external_tool_name(b"surf-lab", b"map.generate") == "mcp__surf_lab__map_generate", "wire names are normalized");
+    check(t, tool_mcp::external_tool_name(b"borg", b"mcp__borg__read_document") == "mcp__borg__read_document", "namespaced wire names are kept");
+    check(t, tool_mcp::external_tool_name(b"caf\xc3\xa9", b"t\xc3\xa9st") == "mcp__caf___t_st", "one underscore per non-ASCII character");
+    check(t, tool_mcp::is_mcp_exempt(b"mcp__borg__search_documents") && !tool_mcp::is_mcp_exempt(b"mcp__borg__read_document"), "only document search is exempt");
+    scrubbed := tool_mcp::scrub_secrets(b"token sk-proj-abcdefghijklmnopqrstuvwxyz and Bearer abcdefghijklmnop1234 ok");
+    check(t, scrubbed == "token [redacted:openai-key] and Bearer [redacted:bearer-token] ok", "stderr secrets are scrubbed");
+    doc := borg_config::parse_toml("[mcp.servers.docs]\ncommand = \"docs-mcp\"\nargs = [\"--stdio\"]\nenv = { TOKEN = \"t\", BORG_MCP_PROTOCOL = \"legacy\" }\nallowed_tools = [\"search\"]\n\n[mcp.servers.off]\nenabled = false\ncommand = \"x\"\n\n[mcp.servers.bad]\ncommand = 7\n")!;
+    specs := tool_mcp::parse_mcp_servers_toml(&doc);
+    check(t, specs.len() == 3, "every [mcp.servers.*] entry is parsed");
+    check(t, (specs[0].name == "docs") && (specs[0].command == "docs-mcp") && (specs[0].args.len() == 1) && (specs[0].env_keys.len() == 2) && (specs[0].env_vals[1] == "legacy") && (specs[0].allowed_tools[0] == "search") && (specs[0].config_error.len() == 0), "a full server entry");
+    check(t, !specs[1].enabled, "enabled = false is kept as disabled");
+    check(t, contains(specs[2].config_error.bytes(), b"mcp.servers.bad.command"), "a malformed entry names its key");
+}
+
+fn mcp_runtime_tests(t: &mut Tally, dir: &string) {
+    fs::write(f"{dir}/fake_mcp.py".bytes(), FAKE_MCP.bytes())!;
+    mut modern := server(dir, "fake-modern", "modern");
+    modern.allowed_tools = string["map.generate", "mcp__fake_modern__fail", "img", "slow"];
+    mut pinned := server(dir, "pinned", "pinned");
+    pinned.env_keys.push("BORG_MCP_PROTOCOL".to_string());
+    pinned.env_vals.push("legacy".to_string());
+    mut off := server(dir, "off", "legacy");
+    off.enabled = false;
+    specs := tool_mcp::McpServerSpec[modern, server(dir, "legacy srv", "legacy"), pinned, server(dir, "broken", "fail"), server(dir, "loop", "loop"), off];
+    mut rt := tool_mcp::McpRuntime::new(specs);
+    t0 := now_ms();
+    schemas := rt.tool_schemas(t0);
+    mut names := string[];
+    for s in &schemas {
+        names.push(s.name.text());
+    }
+    joined := names.join(b",");
+    check(t, joined == "mcp__fake_modern__map_generate,mcp__fake_modern__fail,mcp__fake_modern__img,mcp__fake_modern__slow,mcp__legacy_srv__echo,mcp__pinned__echo", &f"exposed tools: {joined}");
+    status := json::parse(rt.status_json(t0).bytes())!;
+    m := status_of(&status, b"fake-modern");
+    check(t, tool_lsp::get_str(&m, b"protocol") == "2026-07-28", "-32022 renegotiates to 2026-07-28");
+    l := status_of(&status, b"legacy srv");
+    check(t, tool_lsp::get_str(&l, b"protocol") == "2024-11-05", "a failed probe falls back to 2024-11-05");
+    modern_log := fs::read(f"{dir}/modern.log".bytes()) ?? u8[];
+    check(t, (count_lines(f"{dir}/modern.log".bytes(), b"server/discover") == 2) && !contains(&modern_log, b"\ninitialize\n"), "modern server: two probes, no legacy initialize");
+    check(t, (count_lines(f"{dir}/modern.log".bytes(), b"meta=2026-07-28") == 2) && contains(&modern_log, b"cursor=p2"), "modern requests carry _meta and follow the cursor");
+    check(t, (count_lines(f"{dir}/legacy.log".bytes(), b"launched") == 2) && (count_lines(f"{dir}/legacy.log".bytes(), b"notifications/initialized") == 1), "legacy fallback relaunches and sends initialized");
+    p := status_of(&status, b"pinned");
+    check(t, (tool_lsp::get_str(&p, b"state") == "running") && (count_lines(f"{dir}/pinned.log".bytes(), b"server/discover") == 0), "BORG_MCP_PROTOCOL=legacy skips the probe");
+    b := status_of(&status, b"broken");
+    berr := tool_lsp::get_str(&b, b"error");
+    check(t, (tool_lsp::get_str(&b, b"state") == "failed") && contains(berr.bytes(), b"no fresh binary") && contains(berr.bytes(), b"127"), "a startup failure quotes stderr and the exit status");
+    check(t, contains(berr.bytes(), b"[redacted:anthropic-key]") && !contains(berr.bytes(), b"sk-ant-"), "startup stderr is scrubbed");
+    lp := status_of(&status, b"loop");
+    check(t, contains(tool_lsp::get_str(&lp, b"error").bytes(), b"repeated a pagination cursor"), "a repeated cursor is rejected");
+    check(t, tool_lsp::get_str(&status_of(&status, b"off"), b"state") == "disabled", "disabled servers are not started");
+
+    r1 := rt.call_tool(b"mcp__fake_modern__map.generate", b"{\"value\":\"hello\"}", t0);
+    check(t, r1.ok && contains(r1.content.bytes(), b"echo {\\\"value\\\": \\\"hello\\\"}"), "a call through the un-normalized name reaches the wire tool");
+    check(t, count_lines(f"{dir}/modern.log".bytes(), b"pong={}") == 1, "server pings are answered");
+    r2 := rt.call_tool(b"mcp__fake_modern__fail", b"{}", t0);
+    check(t, !r2.ok && r2.content.starts_with("MCP tool `fail` failed: permission denied") && (r2.content.len() <= 4096 + 30), "isError becomes a capped error");
+    r3 := rt.call_tool(b"mcp__fake_modern__img", b"", t0);
+    check(t, r3.ok && (r3.images.len() == 1) && (r3.images[0].media_type == "image/png") && !contains(r3.content.bytes(), b"iVBOR"), "image blocks are lifted");
+    r4 := rt.call_tool(b"mcp__broken__anything", b"{}", t0);
+    check(t, !r4.ok && contains(r4.content.bytes(), b"MCP server `broken` is unavailable"), "a failed server's tools explain why");
+    r5 := rt.call_tool(b"mcp__fake_modern__hidden", b"{}", t0);
+    check(t, !r5.ok && contains(r5.content.bytes(), b"unknown MCP tool"), "allowlist-filtered tools are not callable");
+
+    launches := count_lines(f"{dir}/fail.log".bytes(), b"launched");
+    rt.ensure_started(t0 + 1000);
+    check(t, count_lines(f"{dir}/fail.log".bytes(), b"launched") == launches, "a failed spec is not relaunched inside the cooldown");
+    cooled := json::parse(rt.status_json(t0 + 1000).bytes())!;
+    check(t, contains(tool_lsp::get_str(&status_of(&cooled, b"broken"), b"error").bytes(), b"not relaunched again until"), "the remembered failure is still reported");
+    rt.ensure_started(t0 + tool_mcp::STARTUP_FAILURE_COOLDOWN_MS + 1000);
+    check(t, count_lines(f"{dir}/fail.log".bytes(), b"launched") > launches, "the cooldown expires");
+
+    before := json::parse(rt.status_json(t0).bytes())!;
+    pid_before := pid_of(&before);
+    mut polls := 0;
+    mut cancel := || -> bool {
+        polls += 1;
+        polls > 4
+    };
+    started := now_ms();
+    r6 := rt.call_tool_with(b"mcp__fake_modern__slow", b"{}", t0, &mut cancel);
+    check(t, !r6.ok && contains(r6.content.bytes(), b"cancelled") && (now_ms() - started < 5000), "a cancelled call returns promptly");
+    after := json::parse(rt.status_json(t0).bytes())!;
+    pid_after := pid_of(&after);
+    check(t, (pid_after != 0) && (pid_after != pid_before), "a cancelled call restarts its server");
+    r7 := rt.call_tool(b"mcp__fake_modern__map_generate", b"{}", t0);
+    check(t, r7.ok, "the restarted server answers");
+    tools := json::parse(rt.tools_list_json(t0).bytes())!;
+    check(t, (tools.len() == 6) && contains(rt.tools_list_json(t0).bytes(), b"\"name\":\"mcp__legacy_srv__echo\",\"description\":\"Echo\""), "mcp_tools lists the definitions");
+    rt.shutdown();
+    gone := json::parse(rt.status_json(t0).bytes())!;
+    check(t, tool_lsp::get_str(&status_of(&gone, b"fake-modern"), b"state") != "running", "shutdown stops every server");
+}
+
+const FAKE_MCP: string = "import json, os, sys, time
+mode = sys.argv[1]
+log = os.environ.get('MCP_LOG', '/dev/null')
+def note(text):
+    with open(log, 'a') as f:
+        f.write(text + '\\n')
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + '\\n')
+    sys.stdout.flush()
+note('launched')
+if mode == 'fail':
+    sys.stderr.write('no fresh binary; key sk-ant-' + 'a' * 30 + '\\n')
+    sys.stderr.flush()
+    sys.exit(127)
+discovers = 0
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method = msg.get('method', '')
+    params = msg.get('params') or {}
+    note(method)
+    if 'id' not in msg:
+        continue
+    rid = msg['id']
+    if method == 'server/discover':
+        if mode == 'pinned':
+            sys.exit(3)
+        if mode != 'modern':
+            send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32601, 'message': 'no such method'}})
+            continue
+        discovers += 1
+        if discovers == 1:
+            send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32022, 'message': 'unsupported', 'data': {'supported': ['2025-01-01', '2026-07-28']}}})
+        else:
+            send({'jsonrpc': '2.0', 'id': rid, 'result': {'supportedVersions': ['2026-07-28']}})
+    elif method == 'initialize':
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': '2024-11-05', 'capabilities': {}, 'serverInfo': {'name': 'fake', 'version': '1'}}})
+    elif method == 'tools/list':
+        meta = params.get('_meta', {}).get('io.modelcontextprotocol/protocolVersion', 'none')
+        note('meta=' + meta)
+        cursor = params.get('cursor')
+        if mode == 'loop':
+            send({'jsonrpc': '2.0', 'id': rid, 'result': {'tools': [{'name': 'a'}], 'nextCursor': 'same'}})
+        elif mode == 'modern' and cursor is None:
+            send({'jsonrpc': '2.0', 'id': rid, 'result': {'tools': [{'name': 'map.generate', 'description': 'Generate a map', 'inputSchema': {'type': 'object'}}, {'name': 'hidden'}], 'nextCursor': 'p2'}})
+        elif mode == 'modern':
+            note('cursor=' + cursor)
+            send({'jsonrpc': '2.0', 'id': rid, 'result': {'tools': [{'name': 'fail'}, {'name': 'img'}, {'name': 'slow'}]}})
+        else:
+            send({'jsonrpc': '2.0', 'id': rid, 'result': {'tools': [{'name': 'echo', 'description': 'Echo'}]}})
+    elif method == 'tools/call':
+        name = params.get('name')
+        args = params.get('arguments')
+        if name == 'slow':
+            time.sleep(30)
+        send({'jsonrpc': '2.0', 'id': 'srv-1', 'method': 'ping'})
+        pong = json.loads(sys.stdin.readline())
+        note('pong=' + json.dumps(pong.get('result')))
+        if name == 'fail':
+            send({'jsonrpc': '2.0', 'id': rid, 'result': {'isError': True, 'content': [{'type': 'text', 'text': 'permission denied ' + 'x' * 6000}]}})
+        elif name == 'img':
+            send({'jsonrpc': '2.0', 'id': rid, 'result': {'content': [{'type': 'text', 'text': 'see image'}, {'type': 'image', 'data': 'iVBORw0K', 'mimeType': 'image/png'}]}})
+        else:
+            send({'jsonrpc': '2.0', 'id': rid, 'result': {'content': [{'type': 'text', 'text': 'echo ' + json.dumps(args)}]}})
+";
+const FAKE_LSP: string = "#!/usr/bin/env python3
+import json, os, sys, time
+name = os.path.basename(sys.argv[0])
+pull = name == 'rust-analyzer'
+log = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[0]))), 'lsp.log')
+inp = sys.stdin.buffer
+out = sys.stdout.buffer
+def note(text):
+    with open(log, 'a') as f:
+        f.write(name + ' ' + text + '\\n')
+def send(obj, split=False):
+    body = json.dumps(obj).encode()
+    head = ('Content-Length: %d\\r\\n\\r\\n' % len(body)).encode()
+    if split:
+        out.write(head[:7]); out.flush(); time.sleep(0.01)
+        out.write(head[7:] + body[:5]); out.flush(); time.sleep(0.01)
+        out.write(body[5:]); out.flush()
+    else:
+        out.write(head + body); out.flush()
+def read():
+    length = None
+    while True:
+        line = inp.readline()
+        if not line:
+            sys.exit(0)
+        line = line.strip()
+        if not line:
+            break
+        k, v = line.split(b':', 1)
+        if k.lower() == b'content-length':
+            length = int(v)
+    return json.loads(inp.read(length))
+texts = {}
+def rng(l, c):
+    return {'start': {'line': l, 'character': c}, 'end': {'line': l, 'character': c + 1}}
+def diags(uri, tag):
+    text = texts.get(uri, '')
+    first = text.split('\\n')[0]
+    if 'big' in uri:
+        return [{'range': rng(i, 0), 'severity': 2, 'message': 'warning ' + 'w' * 300} for i in range(200)] + [{'range': rng(7, 1), 'severity': 1, 'message': 'late error'}]
+    return [{'range': rng(0, 0), 'severity': 1, 'message': tag + ': ' + first}]
+def publish(uri, version, tag):
+    params = {'uri': uri, 'diagnostics': diags(uri, tag)}
+    if version is not None:
+        params['version'] = version
+    send({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': params}, split=True)
+note('started cwd=' + os.getcwd() + ' tmp=' + os.environ.get('TMPDIR', ''))
+while True:
+    msg = read()
+    method = msg.get('method')
+    params = msg.get('params') or {}
+    rid = msg.get('id')
+    if method is None:
+        note('reply ' + json.dumps(msg.get('result')))
+        continue
+    doc = params.get('textDocument', {})
+    note(method + ' ' + json.dumps(doc.get('version', '')) + ' ' + doc.get('uri', '').rsplit('/', 1)[-1])
+    if method == 'initialize':
+        note('init-options ' + json.dumps('initializationOptions' in params) + ' root ' + params['rootUri'])
+        send({'jsonrpc': '2.0', 'id': 'c1', 'method': 'workspace/configuration', 'params': {'items': [{}, {}]}})
+        send({'jsonrpc': '2.0', 'id': 'c2', 'method': 'window/workDoneProgress/create', 'params': {'token': 't'}})
+        send({'jsonrpc': '2.0', 'id': 'c3', 'method': 'client/registerCapability', 'params': {'registrations': []}})
+        caps = {'hoverProvider': True}
+        if pull:
+            caps['diagnosticProvider'] = {'interFileDependencies': False, 'workspaceDiagnostics': True}
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {'capabilities': caps}}, split=True)
+    elif method == 'shutdown':
+        send({'jsonrpc': '2.0', 'id': rid, 'result': None})
+    elif method == 'textDocument/didOpen':
+        doc = params['textDocument']
+        texts[doc['uri']] = doc['text']
+        if name == 'clangd':
+            publish(doc['uri'], doc['version'], 'clangd v%d' % doc['version'])
+        elif not pull:
+            publish(doc['uri'], None, 'unversioned v1')
+    elif method == 'textDocument/didChange':
+        doc = params['textDocument']
+        texts[doc['uri']] = params['contentChanges'][0]['text']
+        if not pull:
+            publish(doc['uri'], 999, 'stale')
+            publish(doc['uri'], doc['version'], 'fresh v%d' % doc['version'])
+    elif method == 'textDocument/didClose':
+        texts.pop(params['textDocument']['uri'], None)
+    elif method == 'textDocument/diagnostic':
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {'kind': 'full', 'items': diags(params['textDocument']['uri'], 'pull')}})
+    elif method == 'workspace/diagnostic':
+        send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32601, 'message': 'unknown request'}})
+    elif method == 'textDocument/hover':
+        p = params['position']
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {'contents': {'kind': 'markdown', 'value': 'hover %d:%d' % (p['line'], p['character'])}}})
+    elif method == 'textDocument/definition':
+        send({'jsonrpc': '2.0', 'id': rid, 'result': [{'uri': params['textDocument']['uri'], 'range': rng(0, 0)}]})
+    elif method == 'textDocument/references':
+        inc = params.get('context', {}).get('includeDeclaration')
+        send({'jsonrpc': '2.0', 'id': rid, 'result': [{'uri': params['textDocument']['uri'], 'range': rng(0, 0)}, {'uri': params['textDocument']['uri'], 'range': rng(1, 2)}] if inc else []})
+    elif method == 'textDocument/documentSymbol':
+        send({'jsonrpc': '2.0', 'id': rid, 'result': [{'name': 'main', 'kind': 12, 'range': rng(0, 0), 'selectionRange': rng(0, 0), 'children': []}]})
+    elif method == 'workspace/symbol':
+        if params['query'] == 'hang':
+            continue
+        send({'jsonrpc': '2.0', 'id': rid, 'result': [{'name': params['query'] + '-' + name, 'kind': 12, 'location': {'uri': 'file:///x', 'range': rng(0, 0)}}]})
+    elif rid is not None:
+        send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32601, 'message': 'unknown request'}})
+";
+
+fn write_exec(path: &string, data: &[u8]) {
+    c := cstring(path.bytes());
+    unsafe {
+        ffi_sys::borg_fs_write_atomic(c.cstr(), data, 493);
+    }
+}
+
+fn put(path: &string, text: &str) {
+    if let Some(parent) = tool_lsp::parent_dir(path.bytes()) {
+        fs::create_dir_all(parent.bytes())!;
+    }
+    fs::write(path.bytes(), text.bytes())!;
+}
+
+fn set_env(name: &str, value: &[u8]) {
+    n := cstring(name.bytes());
+    v := cstring(value);
+    unsafe {
+        c_setenv(n.cstr(), v.cstr(), 1);
+    }
+}
+
+fn get_env(name: &[u8]) -> string {
+    for e in process::environment_entries() {
+        if (e.len() > name.len()) && (e[name.len()] == '=') && (e[0..name.len()] == name) {
+            return e[name.len() + 1..].text();
+        }
+    }
+    "".to_string()
+}
+
+fn parse(text: &[u8]) -> json::Value {
+    json::parse(text) ?? json::Value::Null
+}
+
+fn first_message(report: &json::Value) -> string {
+    if let Some(items) = report.get(b"items") {
+        if let Some(first) = items.at(0) {
+            return tool_lsp::get_str(first, b"message");
+        }
+    }
+    "".to_string()
+}
+
+fn alive(pid: i64) -> bool {
+    (pid > 0) && fs::exists(f"/proc/{pid}".bytes())
+}
+
+fn pids(status: &json::Value) -> i64[] {
+    mut out := i64[];
+    if let Some(list) = status.get(b"active_workspaces") {
+        if let Some(items) = list.as_array() {
+            for w in items {
+                if let Some(p) = w.get(b"pid") {
+                    out.push(p.as_i64() ?? 0);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn int_of(v: &json::Value, key: &[u8]) -> i64 {
+    if let Some(f) = v.get(key) {
+        return f.as_i64() ?? 0;
+    }
+    0
+}
+
+fn publish_message(version: &str) -> json::Value {
+    parse(f"{{\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"file:///p/0.rs\",{version}\"diagnostics\":[{{\"message\":\"m\"}}]}}}}".bytes())
+}
+
+fn lsp_unit_tests(t: &mut Tally, dir: &string) {
+    // Framing: a frame split at every byte, two frames in one chunk, a bare-LF header, and the caps.
+    frame := tool_lsp::encode_frame(&parse(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"\xc3\xa9\"}"));
+    mut d := tool_lsp::FrameDecoder::new();
+    mut got := 0;
+    for b in &frame {
+        d.push(&[b]);
+        match d.next() {
+            .Message(v) => {
+                got += 1;
+                check(t, tool_lsp::get_str(&v, b"result") == "\u{e9}", "a byte-split frame decodes");
+            },
+            .Pending => {},
+            .Invalid(e) => {
+                check(t, false, "a byte-split frame is valid");
+            }
+        }
+    }
+    check(t, got == 1, "a byte-split frame decodes exactly once");
+    mut two := tool_lsp::encode_frame(&parse(b"{\"id\":1}"));
+    two.append(b"content-length: 8\n\n{\"id\":2}");
+    d.push(&two);
+    mut ids := i64[];
+    loop {
+        match d.next() {
+            .Message(v) => {
+                ids.push(int_of(&v, b"id"));
+            },
+            _ => {
+                break;
+            }
+        }
+    }
+    check(t, (ids.len() == 2) && (ids[1] == 2), "two frames in one chunk, LF-only header");
+    mut bad := tool_lsp::FrameDecoder::new();
+    bad.push(b"X-Other: 1\r\n\r\n{}");
+    check(t, match bad.next() { .Invalid(_) => true, _ => false }, "a frame without Content-Length is rejected");
+    mut huge := tool_lsp::FrameDecoder::new();
+    huge.push(b"Content-Length: 99999999999\r\n\r\n");
+    check(t, match huge.next() { .Invalid(_) => true, _ => false }, "a frame over 64 MiB is rejected");
+
+    // Positions and URIs.
+    check(t, tool_lsp::utf16_column(b"a\xf0\x9f\x98\x80b", 3) == 3, "a surrogate pair counts two UTF-16 units");
+    check(t, tool_lsp::utf16_column(b"\xc3\xa9x", 2) == 1, "a BMP character counts one unit");
+    check(t, tool_lsp::utf16_column(b"ab", 9) == 2, "a column past the end clamps to the line");
+    check(t, tool_lsp::utf16_column(b"ab", 1) == 0, "column 1 is offset 0");
+    uri := tool_lsp::path_to_file_uri(b"/tmp/a b/c#\xc3\xa9.rs");
+    check(t, uri == "file:///tmp/a%20b/c%23%C3%A9.rs", &f"path_to_file_uri escapes: {uri}");
+    check(t, (tool_lsp::file_uri_to_path(uri.bytes()) ?? "".to_string()) == "/tmp/a b/c#\u{e9}.rs", "file URIs round-trip");
+    check(t, tool_lsp::file_uri_to_path(b"https://x/y").is_none() && tool_lsp::file_uri_to_path(b"file://host/y").is_none(), "non-local URIs are rejected");
+
+    // Server table.
+    specs := tool_lsp::server_specs();
+    check(t, specs.len() == 17, "17 language servers");
+    check(t, tool_lsp::spec_for_path(b"/x/a.TSX").map(|s| s.id) == Some("typescript-language-server".to_string()), "extensions match case-insensitively");
+    check(t, specs[0].initialization_options.is_some() && specs[4].private_preamble && (specs[4].args[0] == "--pch-storage=disk"), "rust-analyzer options and clangd preamble flag");
+    check(t, tool_lsp::spec_for_path(b"/x/Makefile").is_none(), "no server for unknown files");
+
+    // Roots: Cargo workspace widening, the scope clamp and the no-marker fallback.
+    ws := f"{dir}/roots";
+    put(&f"{ws}/Cargo.toml", "[workspace]\nmembers = [\"crates/foo\"]\n\n[workspace.dependencies]\nserde = \"1\"\n");
+    put(&f"{ws}/crates/foo/Cargo.toml", "[package]\nname = \"foo\"\n\n[[bin]]\nname = \"x\"\n");
+    put(&f"{ws}/crates/foo/src/lib.rs", "fn f() {}\n");
+    put(&f"{ws}/plain/deep/x.py", "x = 1\n");
+    lib := f"{ws}/crates/foo/src/lib.rs";
+    check(t, tool_lsp::discover_root(lib.bytes(), ws.bytes(), false) == ws, "a member crate widens to its Cargo workspace");
+    check(t, tool_lsp::discover_root(lib.bytes(), f"{ws}/crates/foo".bytes(), false) == f"{ws}/crates/foo", "widening never rises above the scope root");
+    check(t, tool_lsp::discover_root(lib.bytes(), f"{ws}/crates".bytes(), true) == ws, "unrestricted callers widen freely");
+    check(t, tool_lsp::discover_root(f"{ws}/plain/deep/x.py".bytes(), f"{ws}/plain".bytes(), false) == f"{ws}/plain", "without a marker the scope root is the project");
+    check(t, tool_lsp::path_within(b"/a/b/c", b"/a/b") && !tool_lsp::path_within(b"/a/bc", b"/a/b"), "containment is per component");
+    policy := tool_lsp::LspPathPolicy::SessionWorkspace("/a/b".to_string());
+    check(t, policy.allows(b"/a/b/c") && !policy.allows(b"/a/bc") && tool_lsp::LspPathPolicy::Unrestricted.allows(b"/c"), "the path policy contains isolated sessions");
+
+    // Document state: monotonic versions, the 8-document LRU and versioned publications.
+    mut docs := tool_lsp::LspDocState::new();
+    n1 := docs.touch(b"/p/0.rs", b"rust", b"zero", false);
+    check(t, (n1.len() == 1) && (tool_lsp::get_str(&n1[0], b"method") == "textDocument/didOpen"), "first touch opens");
+    for i in 7 {
+        docs.touch(f"/p/{i + 1}.rs".bytes(), b"rust", b"x", false);
+    }
+    n9 := docs.touch(b"/p/8.rs", b"rust", b"x", false);
+    check(t, (n9.len() == 2) && (tool_lsp::get_str(&n9[0], b"method") == "textDocument/didClose") && contains(json::to_text(&n9[0]).bytes(), b"/p/0.rs") && (docs.open_count() == 8), "the ninth document evicts the least recently touched");
+    n10 := docs.touch(b"/p/8.rs", b"rust", b"y", true);
+    check(t, (n10.len() == 1) && contains(json::to_text(&n10[0]).bytes(), b"\"version\":2") && contains(json::to_text(&n10[0]).bytes(), b"\"wantDiagnostics\":true"), "a re-touch sends a full didChange at the next version");
+    docs.touch(b"/p/0.rs", b"rust", b"again", false);
+    check(t, docs.version(b"/p/0.rs") == Some(2), "a reopened document keeps counting versions");
+    docs.capture(&publish_message(""));
+    check(t, docs.take_published(b"/p/0.rs").is_none(), "an unversioned publication after version 1 is ignored");
+    docs.capture(&publish_message("\"version\":1,"));
+    check(t, docs.take_published(b"/p/0.rs").is_none(), "a stale version is ignored");
+    docs.capture(&publish_message("\"version\":2,"));
+    check(t, docs.take_published(b"/p/0.rs").is_some(), "the current version is captured");
+
+    // Summarizer: a small report passes through; an oversized one is saved and summarized.
+    home := f"{dir}/home";
+    small := parse(b"{\"gopls\":{\"kind\":\"full\",\"items\":[]}}");
+    check(t, json::to_text(&tool_lsp::workspace_report_project(&small, home.bytes())!) == json::to_text(&small), "a small report is returned whole");
+    mut items := u8[];
+    for i in 1000 {
+        items.append(b"{\"severity\":2,\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":3}},\"message\":\"");
+        for k in 200 {
+            items.append(b"warning");
+        }
+        items.append(b"\"},");
+    }
+    items.append(b"{\"severity\":1,\"range\":{\"start\":{\"line\":9,\"character\":0},\"end\":{\"line\":9,\"character\":1}},\"message\":\"late error\"}");
+    mut big_text := b"{\"clangd\":{\"partial\":true,\"partialReason\":\"budget exhausted\",\"items\":[{\"uri\":\"file:///broken.cpp\",\"kind\":\"full\",\"items\":[".copy();
+    big_text.append(&items);
+    big_text.append(b"]}]},\"offline\":{\"unavailable\":true,\"error\":\"server unavailable\"}}");
+    big := parse(&big_text);
+    projected := tool_lsp::workspace_report_project(&big, home.bytes())!;
+    projected_text := json::to_text(&projected);
+    saved := tool_lsp::get_str(&projected, b"full_report_path");
+    check(t, contains(projected_text.bytes(), b"\"summarized\":true") && (projected_text.len() <= 32768), "an oversized report is summarized under 32 KiB");
+    check(t, saved.starts_with(f"{home}/diagnostics/") && ((fs::read(saved.bytes()) ?? u8[]) == json::to_text(&big).bytes()), "the full report is preserved on disk");
+    samples := projected.get(b"samples") ?? &json::Value::Null;
+    first := samples.at(0) ?? &json::Value::Null;
+    check(t, (tool_lsp::get_str(first, b"message") == "late error") && (samples.len() <= 12), "samples put errors first");
+    check(t, samples.len() > 1 && (tool_lsp::get_str(samples.at(1)!, b"message").len() == 512), "sample messages are capped at 512 characters");
+    counts := projected.get(b"diagnostic_counts") ?? &json::Value::Null;
+    check(t, (int_of(counts, b"warnings") == 1000) && (int_of(counts, b"errors") == 1), "diagnostics are counted by severity");
+    check(t, contains(projected_text.bytes(), b"\"offline\":{\"unavailable\":true,\"error\":\"server unavailable\"}") && contains(projected_text.bytes(), b"\"partialReason\":\"budget exhausted\""), "server metadata survives the summary");
+
+    // Schemas.
+    schemas := tool_lsp::lsp_tool_schemas();
+    mut strict := 0;
+    for s in &schemas {
+        v := parse(s.input_schema_json.bytes());
+        if let Some(a) = v.get(b"additionalProperties") {
+            if !(a.as_bool() ?? true) {
+                strict += 1;
+            }
+        }
+    }
+    check(t, (schemas.len() == 9) && (strict == 9), "nine strict lsp_* schemas");
+    check(t, tool_lsp::is_lsp_tool(b"lsp_hover") && !tool_lsp::is_lsp_tool(b"lsp_nope"), "is_lsp_tool");
+}
+
+fn run_tool(pool: &mut rt_lsp::LspPool, ws: &string, home: &string, name: &str, args: &str, trusted: bool, now: u64) -> rt_lsp::LspToolResult {
+    pool.execute_tool(name.bytes(), args.bytes(), ws.bytes(), home.bytes(), trusted, now)
+}
+
+fn lsp_pool_tests(t: &mut Tally, dir: &string) {
+    for name in ["rust-analyzer", "gopls", "clangd"] {
+        write_exec(&f"{dir}/bin/{name}", FAKE_LSP.bytes());
+    }
+    // Only the fakes (and python3 for their shebang) are on PATH, so real servers never start.
+    for p in get_env(b"PATH").bytes().split_byte(':') {
+        python := f"{p.text()}/python3";
+        if fs::exists(python.bytes()) {
+            fs::symlink(python.bytes(), f"{dir}/bin/python3".bytes())!;
+            break;
+        }
+    }
+    set_env("PATH", f"{dir}/bin".bytes());
+    log := f"{dir}/lsp.log";
+    ws := f"{dir}/ws";
+    home := f"{dir}/home";
+    put(&f"{ws}/Cargo.toml", "[workspace]\nmembers = [\"crates/foo\"]\n");
+    put(&f"{ws}/crates/foo/Cargo.toml", "[package]\nname = \"foo\"\n");
+    put(&f"{ws}/crates/foo/src/lib.rs", "fn lib() {}\n");
+    put(&f"{ws}/go/go.mod", "module x\n");
+    put(&f"{ws}/go/main.go", "package main\nfunc a\u{1F600}b() {}\n");
+    for i in 8 {
+        put(&f"{ws}/go/f{i + 1}.go", "package main\n");
+    }
+    put(&f"{ws}/go/node_modules/skip.go", "package skip\n");
+    put(&f"{ws}/c/a.c", "int main(void) { return 0; }\n");
+    mut pool := rt_lsp::LspPool::new();
+    now := now_ms();
+
+    s0 := run_tool(&mut pool, &ws, &home, "lsp_status", "", false, now);
+    v0 := parse(s0.content.bytes());
+    check(t, s0.ok && ((v0.get(b"supported_servers") ?? &json::Value::Null).len() == 17) && ((v0.get(b"active_servers") ?? &json::Value::Null).len() == 0), "lsp_status before any server");
+    check(t, contains(s0.content.bytes(), b"\"id\":\"rust-analyzer\",\"command\":\"rust-analyzer\",\"language\":\"rust\",\"extensions\":[\"rs\"],\"available\":true"), "fake servers on PATH are available");
+    bad := run_tool(&mut pool, &ws, &home, "lsp_status", "{\"x\":1}", false, now);
+    check(t, !bad.ok && contains(bad.content.bytes(), b"unknown field `x`"), "undeclared arguments are rejected");
+
+    d1 := run_tool(&mut pool, &ws, &home, "lsp_diagnostics", "{\"path\":\"crates/foo/src/lib.rs\"}", false, now);
+    check(t, d1.ok && (first_message(&parse(d1.content.bytes())) == "pull: fn lib() {}"), &f"pull diagnostics: {d1.content}");
+    log1 := fs::read(log.bytes()) ?? u8[];
+    check(t, contains(&log1, f"rust-analyzer init-options true root file://{ws}\n".bytes()), "rust-analyzer starts at the Cargo workspace root with its options");
+    check(t, contains(&log1, b"rust-analyzer reply [null, null]") && (count_lines(log.bytes(), b"rust-analyzer reply null") == 2), "server-to-client requests are answered");
+    check(t, contains(&log1, f"rust-analyzer started cwd={ws} tmp=".bytes()), "servers run in their project root");
+
+    g1 := run_tool(&mut pool, &ws, &home, "lsp_diagnostics", "{\"path\":\"go/main.go\"}", false, now);
+    check(t, g1.ok && (first_message(&parse(g1.content.bytes())) == "unversioned v1: package main"), &f"push fallback accepts an unversioned first publication: {g1.content}");
+    g2 := run_tool(&mut pool, &ws, &home, "lsp_diagnostics", "{\"path\":\"go/main.go\"}", false, now);
+    check(t, g2.ok && (first_message(&parse(g2.content.bytes())) == "fresh v2: package main"), &f"push fallback waits for the current version: {g2.content}");
+
+    h := run_tool(&mut pool, &ws, &home, "lsp_hover", "{\"path\":\"go/main.go\",\"line\":2,\"character\":8}", false, now);
+    check(t, h.ok && contains(h.content.bytes(), b"hover 1:8"), &f"hover converts to 0-based UTF-16 positions: {h.content}");
+    df := run_tool(&mut pool, &ws, &home, "lsp_definition", "{\"path\":\"go/main.go\",\"line\":1,\"character\":1}", false, now);
+    check(t, df.ok && (parse(df.content.bytes()).len() == 1), "definition");
+    rf := run_tool(&mut pool, &ws, &home, "lsp_references", "{\"path\":\"go/main.go\",\"line\":1,\"character\":1}", false, now);
+    check(t, rf.ok && (parse(rf.content.bytes()).len() == 2), "references include the declaration");
+    pos := run_tool(&mut pool, &ws, &home, "lsp_hover", "{\"path\":\"go/main.go\",\"line\":0,\"character\":1}", false, now);
+    check(t, !pos.ok && contains(pos.content.bytes(), b"at least 1"), "positions are 1-based");
+    ds := run_tool(&mut pool, &ws, &home, "lsp_document_symbols", "{\"path\":\"go/main.go\"}", false, now);
+    check(t, ds.ok && contains(ds.content.bytes(), b"\"name\":\"main\""), "document symbols");
+    for i in 8 {
+        args := f"{{\"path\":\"go/f{i + 1}.go\"}}";
+        run_tool(&mut pool, &ws, &home, "lsp_document_symbols", &args, false, now);
+    }
+    check(t, count_lines(log.bytes(), b"gopls textDocument/didClose \"\" main.go") == 1, "the ninth open document closes the least recently used one");
+
+    sym := run_tool(&mut pool, &ws, &home, "lsp_workspace_symbols", "{\"query\":\"foo\"}", false, now);
+    check(t, sym.ok && contains(sym.content.bytes(), b"\"rust-analyzer\":[{\"name\":\"foo-rust-analyzer\"") && contains(sym.content.bytes(), b"\"gopls\":[{\"name\":\"foo-gopls\""), &f"workspace symbols from every active server: {sym.content}");
+
+    put(&f"{ws}/go/big.go", "package big\n");
+    wd := run_tool(&mut pool, &ws, &home, "lsp_workspace_diagnostics", "{}", false, now);
+    wv := parse(wd.content.bytes());
+    saved := tool_lsp::get_str(&wv, b"full_report_path");
+    full := parse(&(fs::read(saved.bytes()) ?? u8[]));
+    check(t, wd.ok && (wd.content.len() <= 32768) && contains(wd.content.bytes(), b"\"summarized\":true"), &f"an oversized workspace pass is summarized: {wd.content.len()}");
+    rust := full.get(b"rust-analyzer") ?? &json::Value::Null;
+    rust_items := rust.get(b"items") ?? &json::Value::Null;
+    check(t, (rust_items.len() == 1) && (first_message(rust_items.at(0) ?? &json::Value::Null) == "pull: fn lib() {}"), "workspace/diagnostic -32601 falls back to a document walk");
+    go_items := (full.get(b"gopls") ?? &json::Value::Null).get(b"items") ?? &json::Value::Null;
+    check(t, (go_items.len() == 10) && !contains(json::to_text(&full).bytes(), b"skip.go"), "the walk covers the sources and skips generated trees");
+    samples := wv.get(b"samples") ?? &json::Value::Null;
+    check(t, int_of(samples.at(0) ?? &json::Value::Null, b"severity") == 1, "workspace samples put errors first");
+
+    started := now_ms();
+    hang := run_tool(&mut pool, &ws, &home, "lsp_workspace_symbols", "{\"query\":\"hang\"}", false, now);
+    check(t, !hang.ok && contains(hang.content.bytes(), b"workspace/symbol timed out") && (now_ms() - started >= 9000), &f"requests time out after 10 s: {hang.content}");
+    again := run_tool(&mut pool, &ws, &home, "lsp_workspace_symbols", "{\"query\":\"ok\"}", false, now);
+    check(t, again.ok, "servers keep answering after a cancelled request");
+    check(t, count_lines(log.bytes(), b"rust-analyzer $/cancelRequest \"\" ") == 1, "a timed-out request is cancelled");
+
+    outside := f"{{\"path\":\"{dir}/roots/plain/deep/x.py\"}}";
+    o1 := run_tool(&mut pool, &ws, &home, "lsp_document_symbols", &outside, false, now);
+    check(t, !o1.ok && contains(o1.content.bytes(), b"authorized workspace root"), "isolated sessions stay inside their workspace");
+    o2 := run_tool(&mut pool, &ws, &home, "lsp_document_symbols", &outside, true, now);
+    check(t, !o2.ok && contains(o2.content.bytes(), b"pyright-langserver is not available"), &f"trusted sessions reach other projects; a missing server says so: {o2.content}");
+
+    c1 := run_tool(&mut pool, &ws, &home, "lsp_diagnostics", "{\"path\":\"c/a.c\"}", false, now);
+    c2 := run_tool(&mut pool, &ws, &home, "lsp_diagnostics", "{\"path\":\"c/a.c\"}", false, now);
+    check(t, c1.ok && c2.ok && (first_message(&parse(c2.content.bytes())) == "clangd v2: int main(void) { return 0; }"), &f"clangd is reopened for each explicit request: {c2.content}");
+    check(t, contains(&(fs::read(log.bytes()) ?? u8[]), f"clangd started cwd={ws} tmp={home}/lsp-preambles/clangd-".bytes()), "clangd gets private preamble storage");
+    preambles := fs::read_dir(f"{home}/lsp-preambles".bytes()) ?? fs::WalkEntry[];
+    check(t, preambles.len() == 1, "one preamble directory per clangd");
+
+    st := run_tool(&mut pool, &ws, &home, "lsp_status", "{}", false, now);
+    stv := parse(st.content.bytes());
+    check(t, contains(st.content.bytes(), b"\"active_servers\":[\"clangd\",\"gopls\",\"rust-analyzer\"]") && contains(st.content.bytes(), f"\"server\":\"gopls\",\"root\":\"{ws}/go\"".bytes()), &f"lsp_status lists the active workspaces: {st.content}");
+    live := pids(&stv);
+    check(t, (live.len() == 3) && live.all(|p| alive(p.*)), "active servers are running");
+    keep := run_tool(&mut pool, &ws, &home, "lsp_release_idle", "{\"idle_seconds\":3600}", false, now);
+    check(t, contains(keep.content.bytes(), b"\"released\":[]") && (count_lines(keep.content.bytes(), b"") == 1) && contains(keep.content.bytes(), b"recent analysis"), "recently used servers are kept");
+    rel := run_tool(&mut pool, &ws, &home, "lsp_release_idle", "{\"idle_seconds\":0}", false, now + 1000);
+    check(t, rel.ok && ((parse(rel.content.bytes()).get(b"released") ?? &json::Value::Null).len() == 4), "idle servers (and the failed pyright slot) are released");
+    check(t, !live.any(|p| alive(p.*)), "released servers are stopped");
+    check(t, (fs::read_dir(f"{home}/lsp-preambles".bytes()) ?? fs::WalkEntry[]).len() == 0, "clangd preamble storage is removed");
+    none := run_tool(&mut pool, &ws, &home, "lsp_workspace_symbols", "{\"query\":\"x\"}", false, now);
+    check(t, !none.ok && contains(none.content.bytes(), b"provide a representative source path"), "workspace symbols need an active server");
+
+    run_tool(&mut pool, &ws, &home, "lsp_diagnostics", "{\"path\":\"go/main.go\"}", false, now);
+    check(t, pool.reap_idle(now + 11 * 60 * 1000) == 1, "servers idle for 10 minutes are reaped");
+    after_reap := run_tool(&mut pool, &ws, &home, "lsp_workspace_symbols", "{\"query\":\"x\"}", false, now);
+    check(t, contains(after_reap.content.bytes(), f"gopls for {ws}/go (stopped after being idle) stopped earlier".bytes()), &f"a reaped server is named: {after_reap.content}");
+    gone := f"{dir}/gone";
+    put(&f"{gone}/go.mod", "module gone\n");
+    put(&f"{gone}/x.go", "package gone\n");
+    gone_args := f"{{\"path\":\"{gone}/x.go\"}}";
+    g := run_tool(&mut pool, &ws, &home, "lsp_document_symbols", &gone_args, true, now);
+    check(t, g.ok, "trusted sessions open other projects");
+    fs::remove_dir_all(gone.bytes())!;
+    check(t, pool.reap_idle(now) == 1, "a server whose root was deleted is reaped");
+    st2 := run_tool(&mut pool, &ws, &home, "lsp_status", "", false, now);
+    check(t, contains(st2.content.bytes(), b"\"recently_stopped\":[") && contains(st2.content.bytes(), b"workspace root no longer exists") && contains(st2.content.bytes(), b"stopped after being idle"), "lsp_status reports recent stops");
+
+    run_tool(&mut pool, &ws, &home, "lsp_diagnostics", "{\"path\":\"go/main.go\"}", false, now);
+    last := pids(&parse(run_tool(&mut pool, &ws, &home, "lsp_status", "", false, now).content.bytes()));
+    pool.shutdown_all();
+    check(t, (last.len() == 1) && !alive(last[0]), "shutdown_all stops every server");
+}
+
+pub fn main() {
+    mut t := Tally { pass: 0, fail: 0 };
+    dir := scratch();
+    mcp_naming_tests(&mut t);
+    mcp_runtime_tests(&mut t, &dir);
+    lsp_unit_tests(&mut t, &dir);
+    lsp_pool_tests(&mut t, &dir);
+    fs::remove_dir_all(dir.bytes()) ?? ();
+    println("mcp_lsp_test: {} passed, {} failed", t.pass, t.fail);
+    if t.fail != 0 {
+        process::exit(1);
+    }
+}

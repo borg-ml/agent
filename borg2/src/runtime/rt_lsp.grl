@@ -1,0 +1,1174 @@
+// The daemon's language-server pool: one server per (server id, project root, access scope),
+// started on first use (`initialize` 120 s + `initialized`), spoken to with Content-Length framed
+// JSON-RPC (10 s requests, `$/cancelRequest` on timeout), answering the server's own requests
+// (`workspace/configuration`, `window/workDoneProgress/create`, `client/registerCapability`).
+// `execute_tool` serves the nine `lsp_*` tools; `reap_idle` stops idle servers (10 min, or 60 s
+// when MemAvailable < 8 GiB, or when the root is gone); `shutdown_all` stops everything. All I/O
+// is synchronous inside the daemon, so there is no broker process or socket.
+module rt_lsp;
+use json;
+use fs;
+use strings;
+use ffi_sys;
+use tool_builtins;
+use tool_mcp;
+use tool_lsp;
+
+pub const INITIALIZE_TIMEOUT_MS: u64 = 120000;
+pub const REQUEST_TIMEOUT_MS: u64 = 10000;
+pub const PUBLISHED_DIAGNOSTICS_TIMEOUT_MS: u64 = 15000;
+pub const IDLE_TIMEOUT_MS: u64 = 10 * 60 * 1000;
+pub const PRESSURE_IDLE_TIMEOUT_MS: u64 = 60000;
+pub const MIN_AVAILABLE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub const WORKSPACE_DIAGNOSTICS_BUDGET_MS: u64 = 90000;
+pub const MAX_WORKSPACE_FILES: u64 = 4096;
+pub const MAX_REMEMBERED_REAPS: u64 = 8;
+pub const DEFAULT_RELEASE_IDLE_SECONDS: u64 = 60;
+
+type LspError = tool_lsp::LspError;
+
+fn err(message: &[u8]) -> tool_lsp::LspError {
+    tool_lsp::lsp_error(message)
+}
+
+fn jm(key: &str, value: json::Value) -> json::Member {
+    tool_lsp::jm(key, value)
+}
+
+fn jobj(members: json::Member[]) -> json::Value {
+    json::Value::Object(members)
+}
+
+fn jstr(s: &[u8]) -> json::Value {
+    tool_lsp::jstr(s)
+}
+
+fn jint(n: u64) -> json::Value {
+    tool_lsp::jint(n)
+}
+
+// One `lsp_*` call's outcome: JSON text when ok, else the error message.
+pub struct LspToolResult {
+    pub ok: bool,
+    pub content: string
+}
+
+fn cstring(text: &[u8]) -> u8[] {
+    mut out := text.copy();
+    out.push(0);
+    out
+}
+
+fn idle_proc() -> ffi_sys::BorgProc {
+    ffi_sys::BorgProc {
+        id: ffi_sys::BorgProcId { pid: 0, start_ticks: 0, boot_hash: 0 },
+        pgid: -1,
+        stdin_fd: -1,
+        stdout_fd: -1,
+        stderr_fd: -1,
+    }
+}
+
+fn self_pid() -> u64 {
+    mut me: ffi_sys::BorgProcId;
+    unsafe {
+        ffi_sys::borg_proc_self_id(&mut me);
+    }
+    me.pid.u64()
+}
+
+fn remaining(deadline: u64, maximum: u64) -> u64 {
+    if deadline == 0 {
+        return maximum;
+    }
+    now := tool_builtins::now_ms();
+    if now >= deadline {
+        return 0;
+    }
+    (deadline - now).min(maximum)
+}
+
+// ---------- one server ----------
+
+enum Incoming {
+    Message(json::Value),
+    Timeout
+}
+
+struct LspClient {
+    proc: ffi_sys::BorgProc,
+    running: bool,
+    decoder: tool_lsp::FrameDecoder,
+    next_id: u64,
+    // The request whose answer we stopped waiting for (0 when none).
+    pending: u64,
+    pull: bool,
+    workspace_pull: bool,
+    clangd: bool,
+    language_id: string,
+    docs: tool_lsp::LspDocState,
+    preamble_dir: string
+}
+
+impl LspClient {
+    fn idle() -> LspClient {
+        LspClient {
+            proc: idle_proc(),
+            running: false,
+            decoder: tool_lsp::FrameDecoder::new(),
+            next_id: 1,
+            pending: 0,
+            pull: false,
+            workspace_pull: false,
+            clangd: false,
+            language_id: "".to_string(),
+            docs: tool_lsp::LspDocState::new(),
+            preamble_dir: "".to_string(),
+        }
+    }
+
+    // Spawns the server in `root` and completes the `initialize` handshake (bounded by `deadline`,
+    // 0 = none).
+    fn start(spec: &tool_lsp::ServerSpec, root: &[u8], borg_home: &[u8], deadline: u64) -> LspError!LspClient {
+        mut c := LspClient::idle();
+        c.clangd = spec.private_preamble;
+        c.language_id = spec.language_id.text();
+        mut keys := string[];
+        mut vals := string[];
+        if spec.private_preamble {
+            parent := tool_lsp::join_path(borg_home, b"lsp-preambles");
+            dir := tool_lsp::join_path(parent.bytes(), f"{spec.id}-{random_hex()}".bytes());
+            dc := cstring(dir.bytes());
+            mut rc: i32 = 0;
+            unsafe {
+                rc = ffi_sys::borg_fs_mkdir_p(dc.cstr(), 448);
+            }
+            if rc != 0 {
+                return err(f"cannot create private {spec.id} preamble storage {dir} (errno {0 - rc})".bytes());
+            }
+            for name in ["TMPDIR", "TMP", "TEMP"] {
+                keys.push(name.to_string());
+                vals.push(dir.text());
+            }
+            c.preamble_dir = dir;
+        }
+        mut argv := string[spec.command.text()];
+        for a in &spec.args {
+            argv.push(a.text());
+        }
+        match tool_mcp::spawn_stdio(&argv, root, &keys, &vals, false) {
+            p: ffi_sys::BorgProc => {
+                c.proc = p;
+                c.running = true;
+            },
+            e: tool_mcp::McpError => {
+                c.kill();
+                return err(f"{spec.command} is not available; install it on PATH to enable {spec.id} LSP support ({e.message})".bytes());
+            }
+        }
+        params := tool_lsp::initialize_params(spec, root, self_pid());
+        match c.request("initialize", params, remaining(deadline, INITIALIZE_TIMEOUT_MS)) {
+            result: json::Value => {
+                if let Some(caps) = result.get(b"capabilities") {
+                    if let Some(dp) = caps.get(b"diagnosticProvider") {
+                        c.pull = dp.as_object().is_some();
+                        if let Some(w) = dp.get(b"workspaceDiagnostics") {
+                            c.workspace_pull = w.as_bool() ?? false;
+                        }
+                    }
+                }
+            },
+            e: LspError => {
+                c.kill();
+                return e;
+            }
+        }
+        match c.notify("initialized", jobj(json::Member[])) {
+            e: LspError => {
+                c.kill();
+                return e;
+            },
+            _ => {}
+        }
+        c
+    }
+
+    fn alive(&self) -> bool {
+        self.running && !tool_builtins::try_wait(&self.proc).0
+    }
+
+    fn pid(&self) -> u64 {
+        self.proc.id.pid.u64()
+    }
+
+    fn rss_bytes(&self) -> i64 {
+        mut n: i64 = 0;
+        unsafe {
+            n = ffi_sys::borg_proc_rss_bytes(self.proc.id);
+        }
+        n
+    }
+
+    // Kills the process group, closes the pipes and removes private preamble storage.
+    fn kill(&mut self) {
+        if self.running {
+            tool_builtins::terminate(&self.proc, 200);
+            tool_builtins::close_fd(self.proc.stdin_fd);
+            tool_builtins::close_fd(self.proc.stdout_fd);
+            self.proc = idle_proc();
+            self.running = false;
+        }
+        if self.preamble_dir.len() != 0 {
+            fs::remove_dir_all(self.preamble_dir.bytes()) ?? ();
+            self.preamble_dir = "".to_string();
+        }
+    }
+
+    fn send(&mut self, message: &json::Value) -> LspError!() {
+        frame := tool_lsp::encode_frame(message);
+        if !tool_builtins::write_all_fd(self.proc.stdin_fd, &frame) {
+            return err(b"language server closed stdin");
+        }
+        ()
+    }
+
+    fn notify(&mut self, method: &str, params: json::Value) -> LspError!() {
+        self.send(&tool_lsp::notification(method, params))
+    }
+
+    // The next message, or Timeout at `deadline`.
+    fn read_message(&mut self, deadline: u64) -> LspError!Incoming {
+        loop {
+            match self.decoder.next() {
+                .Message(v) => {
+                    return Incoming::Message(v);
+                },
+                .Invalid(why) => {
+                    return err(why.bytes());
+                },
+                .Pending => {}
+            }
+            mut dropped: u64 = 0;
+            open := tool_builtins::drain_fd(self.proc.stdout_fd, &mut self.decoder.buf, tool_lsp::MAX_FRAME_BYTES + 65536, &mut dropped);
+            if dropped != 0 {
+                return err(f"language server message exceeds {tool_lsp::MAX_FRAME_BYTES} bytes".bytes());
+            }
+            match self.decoder.next() {
+                .Message(v) => {
+                    return Incoming::Message(v);
+                },
+                .Invalid(why) => {
+                    return err(why.bytes());
+                },
+                .Pending => {}
+            }
+            if !open {
+                (_, code, signal) := tool_builtins::try_wait(&self.proc);
+                return err(f"language server closed stdout (exit code {code}, signal {signal})".bytes());
+            }
+            now := tool_builtins::now_ms();
+            if now >= deadline {
+                return Incoming::Timeout;
+            }
+            tool_builtins::wait_fds(&[self.proc.stdout_fd], 1, (deadline - now).min(1000));
+        }
+    }
+
+    // Records publications and answers server-to-client requests. True when `message` was one.
+    fn absorb(&mut self, message: &json::Value) -> LspError!bool {
+        self.docs.capture(message);
+        if message.get(b"method").is_none() {
+            return false;
+        }
+        if let Some(reply) = tool_lsp::server_request_reply(message) {
+            self.send(&reply)?;
+        }
+        true
+    }
+
+    // Tells the server to drop the request we abandoned, before anything else is sent.
+    fn cancel_pending(&mut self) -> LspError!() {
+        if self.pending == 0 {
+            return ();
+        }
+        id := self.pending;
+        self.pending = 0;
+        self.notify("$/cancelRequest", jobj(json::Member[jm("id", jint(id))]))
+    }
+
+    fn request(&mut self, method: &str, params: json::Value, timeout_ms: u64) -> LspError!json::Value {
+        self.cancel_pending()?;
+        id := self.next_id;
+        self.next_id += 1;
+        self.pending = id;
+        self.send(&tool_lsp::request_message(id, method, params))?;
+        deadline := tool_builtins::now_ms() + timeout_ms;
+        loop {
+            let Incoming::Message(message) = self.read_message(deadline)? else {
+                self.cancel_pending() ?? ();
+                return err(f"{method} timed out".bytes());
+            };
+            if self.absorb(&message)? {
+                continue;
+            }
+            let Some(rid) = message.get(b"id") else {
+                continue;
+            };
+            if (rid.as_i64() ?? -1) != id.i64() {
+                continue;
+            }
+            self.pending = 0;
+            if let Some(e) = message.get(b"error") {
+                return err(f"{method} failed: {json::to_text(e)}".bytes());
+            }
+            if let Some(result) = message.get(b"result") {
+                return tool_lsp::clone_value(result);
+            }
+            return json::Value::Null;
+        }
+    }
+
+    fn wait_published(&mut self, path: &[u8], timeout_ms: u64) -> LspError!json::Value {
+        deadline := tool_builtins::now_ms() + timeout_ms;
+        loop {
+            if let Some(items) = self.docs.take_published(path) {
+                return jobj(json::Member[jm("kind", jstr(b"full")), jm("items", items)]);
+            }
+            let Incoming::Message(message) = self.read_message(deadline)? else {
+                return err(b"language server did not publish diagnostics");
+            };
+            self.absorb(&message)?;
+        }
+    }
+
+    // Brings the server's copy of `path` up to date with the disk (opening it if needed).
+    fn open_document(&mut self, path: &[u8]) -> LspError!u8[] {
+        text := fs::read(path) ?? return err(f"cannot read {path.text()}".bytes());
+        language := self.language_id.text();
+        notes := self.docs.touch(path, language.bytes(), &text, self.clangd);
+        for n in &notes {
+            self.send(n)?;
+        }
+        text
+    }
+
+    fn close_document(&mut self, path: &[u8]) -> LspError!() {
+        if let Some(n) = self.docs.close(path) {
+            self.send(&n)?;
+        }
+        ()
+    }
+
+    // Pull diagnostics when advertised, else (or when the pull fails) wait for this version's
+    // publication: 15 s for a document the server has seen, 120 s cold. clangd is reopened so it
+    // republishes an unchanged buffer. `deadline` (0 = none) bounds both waits.
+    fn document_diagnostics(&mut self, path: &[u8], deadline: u64) -> LspError!json::Value {
+        mut publish_timeout := INITIALIZE_TIMEOUT_MS;
+        if self.docs.seen(path) {
+            publish_timeout = PUBLISHED_DIAGNOSTICS_TIMEOUT_MS;
+        }
+        if self.clangd {
+            self.close_document(path)?;
+        }
+        self.open_document(path)?;
+        if !self.pull {
+            return self.wait_published(path, remaining(deadline, publish_timeout));
+        }
+        pull_timeout := remaining(deadline, REQUEST_TIMEOUT_MS);
+        if pull_timeout == 0 {
+            return err(b"workspace diagnostic time budget exhausted");
+        }
+        uri := tool_lsp::path_to_file_uri(path);
+        match self.request("textDocument/diagnostic", jobj(json::Member[jm("textDocument", jobj(json::Member[jm("uri", jstr(uri.bytes()))]))]), pull_timeout) {
+            v: json::Value => v,
+            pull_error: LspError => {
+                match self.wait_published(path, remaining(deadline, publish_timeout)) {
+                    v: json::Value => v,
+                    e: LspError => err(f"pull diagnostics failed ({pull_error.message}): {e.message}".bytes())
+                }
+            }
+        }
+    }
+}
+
+fn random_hex() -> string {
+    mut raw := u8[0; 8];
+    unsafe {
+        ffi_sys::borg_csprng(&mut raw);
+    }
+    mut out := u8[];
+    for b in &raw {
+        for nib in [b >> 4, b & 15] {
+            if nib < 10 {
+                out.push('0' + nib);
+            } else {
+                out.push('a' + nib - 10);
+            }
+        }
+    }
+    out.to_text_lossy()
+}
+
+// ---------- workspace reports ----------
+
+fn partial_report(reason: &[u8]) -> json::Value {
+    jobj(json::Member[jm("items", json::Value::Array(json::Value[])), jm("partial", json::Value::Bool(true)), jm("partialReason", jstr(reason))])
+}
+
+fn skipped_for_budget_report() -> json::Value {
+    jobj(
+        json::Member[
+            jm("status", jstr(b"skipped")),
+            jm("items", json::Value::Array(json::Value[])),
+            jm("partial", json::Value::Bool(true)),
+            jm("partialReason", jstr(f"time budget of {WORKSPACE_DIAGNOSTICS_BUDGET_MS / 1000}s exhausted during workspace diagnostics; query this workspace directly".bytes()))
+        ]
+    )
+}
+
+fn workspace_document_report(uri: &[u8], report: json::Value) -> json::Value {
+    if report.as_object().is_some() {
+        mut r := report;
+        tool_lsp::set_member(&mut r, "uri", jstr(uri));
+        return r;
+    }
+    mut members := json::Member[jm("kind", jstr(b"full")), jm("uri", jstr(uri))];
+    if report.as_array().is_some() {
+        members.push(jm("items", report));
+    } else if report.is_null() {
+        members.push(jm("items", json::Value::Array(json::Value[])));
+    } else {
+        members.push(jm("items", json::Value::Array(json::Value[])));
+        members.push(jm("report", report));
+    }
+    jobj(members)
+}
+
+fn ignored_directory(name: &[u8]) -> bool {
+    for d in [".git", ".worktrees", ".hg", ".svn", "target", "node_modules", "vendor", "build", "dist", ".venv", "__pycache__", "Intermediate", "Binaries", "DerivedDataCache", "Saved"] {
+        if name == d.bytes() {
+            return true;
+        }
+    }
+    false
+}
+
+// Source files under `root` with one of `extensions` (hidden files included, generated trees
+// skipped, symlinks not followed), sorted; at most MAX_WORKSPACE_FILES (the flag says truncated).
+fn discover_documents(root: &[u8], extensions: &string[]) -> (string[], bool) {
+    mut found := string[];
+    mut pending := string[root.text()];
+    mut truncated := false;
+    while pending.len() > 0 {
+        dir := pending.pop()!;
+        entries := fs::read_dir(dir.bytes()) ?? continue;
+        for e in &entries {
+            path := e.to_path();
+            if e.is_dir() {
+                mut base: u64 = 0;
+                for i, b in &path {
+                    if b == '/' {
+                        base = i + 1;
+                    }
+                }
+                if !ignored_directory(&path[base..]) {
+                    pending.push(path.to_text_lossy());
+                }
+                continue;
+            }
+            if !e.is_file() || !extensions.contains(&tool_lsp::extension_of(&path)) {
+                continue;
+            }
+            if found.len() == MAX_WORKSPACE_FILES {
+                truncated = true;
+                pending = string[];
+                break;
+            }
+            found.push(path.to_text_lossy());
+        }
+    }
+    found.sort();
+    (found, truncated)
+}
+
+// ---------- the pool ----------
+
+enum SlotState {
+    NotStarted,
+    Ready,
+    Failed(string)
+}
+
+struct LspSlot {
+    server_id: string,
+    root: string,
+    scope: string,
+    // The session workspace roots that leased this server.
+    owners: string[],
+    last_used_ms: u64,
+    state: SlotState,
+    client: LspClient
+}
+
+struct ReapRecord {
+    server_id: string,
+    root: string,
+    reason: string,
+    owners: string[]
+}
+
+pub struct LspPool {
+    slots: LspSlot[],
+    reaped: ReapRecord[]
+}
+
+// A resolved document: canonical path, server and project root.
+struct Document {
+    path: string,
+    spec: tool_lsp::ServerSpec,
+    root: string
+}
+
+// The caller's identity and access rule.
+struct Caller {
+    owner: string,
+    policy: tool_lsp::LspPathPolicy,
+    scope: string,
+    borg_home: string
+}
+
+fn is_ready(s: &SlotState) -> bool {
+    match s {
+        .Ready => true,
+        _ => false
+    }
+}
+
+fn state_label(s: &SlotState) -> &'static str {
+    match s {
+        .NotStarted => "not_started",
+        .Ready => "ready",
+        .Failed(_) => "failed"
+    }
+}
+
+fn unavailable_report(s: &SlotState) -> json::Value {
+    mut members := json::Member[jm("status", jstr(state_label(s).bytes())), jm("items", json::Value::Array(json::Value[])), jm("unavailable", json::Value::Bool(true))];
+    match s {
+        .Failed(why) => {
+            members.push(jm("error", jstr(why.bytes())));
+        },
+        .NotStarted => {
+            members.push(jm("error", jstr(b"language server has not started for this workspace yet")));
+        },
+        .Ready => {}
+    }
+    jobj(members)
+}
+
+fn is_unknown_method(message: &[u8]) -> bool {
+    message.contains(b"\"code\":-32601") || message.contains(b"unknown request")
+}
+
+fn mem_available_bytes() -> u64? {
+    text := fs::read(b"/proc/meminfo") ?? return None;
+    for line in text.split_byte('\n') {
+        if line.starts_with(b"MemAvailable:") {
+            for part in line[13..].split_whitespace() {
+                kib := part.parse_u64() ?? return None;
+                return Some(kib * 1024);
+            }
+        }
+    }
+    None
+}
+
+// The arguments object, rejecting fields the tool's schema does not declare.
+fn args_object(args_json: &[u8], allowed: &[&str]) -> LspError!json::Value {
+    mut v := jobj(json::Member[]);
+    if args_json.trim().len() != 0 {
+        v = json::parse(args_json) ?? return err(b"arguments are not valid JSON");
+    }
+    if v.as_object().is_none() {
+        return err(b"arguments must be a JSON object");
+    }
+    mut unknown := "".to_string();
+    if let Some(members) = v.as_object() {
+        for m in members {
+            mut known := false;
+            for a in allowed {
+                if m.key == a.bytes() {
+                    known = true;
+                }
+            }
+            if !known && (unknown.len() == 0) {
+                unknown = m.key.text();
+            }
+        }
+    }
+    if unknown.len() != 0 {
+        return err(f"unknown field `{unknown}`".bytes());
+    }
+    v
+}
+
+// A string argument ("" when absent and not required).
+fn arg_string(args: &json::Value, key: &[u8], required: bool) -> LspError!string {
+    let Some(v) = args.get(key) else {
+        if required {
+            return err(f"missing field `{key.text()}`".bytes());
+        }
+        return "".to_string();
+    };
+    s := v.as_str() ?? return err(f"`{key.text()}` must be a string".bytes());
+    s.text()
+}
+
+// A required integer argument of at least `minimum`, or `fallback` when optional and absent.
+fn arg_count(args: &json::Value, key: &[u8], minimum: i64, fallback: u64, required: bool) -> LspError!u64 {
+    let Some(v) = args.get(key) else {
+        if required {
+            return err(f"missing field `{key.text()}`".bytes());
+        }
+        return fallback;
+    };
+    n := v.as_i64() ?? return err(f"`{key.text()}` must be an integer".bytes());
+    if n < minimum {
+        return err(f"`{key.text()}` must be at least {minimum}".bytes());
+    }
+    n.u64()
+}
+
+impl LspPool {
+    pub fn new() -> LspPool {
+        LspPool { slots: LspSlot[], reaped: ReapRecord[] }
+    }
+
+    fn resolve(&self, caller: &Caller, session_root: &[u8], requested: &[u8]) -> LspError!Document {
+        if requested.len() == 0 {
+            return err(b"`path` must not be empty");
+        }
+        mut joined := requested.text();
+        if requested[0] != '/' {
+            joined = tool_lsp::join_path(session_root, requested);
+        }
+        path := tool_builtins::realpath(joined.bytes()) ?? return err(f"cannot resolve {joined}".bytes());
+        if !caller.policy.allows(path.bytes()) {
+            return err(b"LSP path must stay inside an authorized workspace root");
+        }
+        let Some(spec) = tool_lsp::spec_for_path(path.bytes()) else {
+            mut ext := tool_lsp::extension_of(path.bytes());
+            if ext.len() == 0 {
+                ext = "this file type".to_string();
+            }
+            return err(f"no configured language server for {ext}".bytes());
+        };
+        root := match caller.policy.scope_root() {
+            Some(scope) => tool_lsp::discover_root(path.bytes(), scope.bytes(), false),
+            None => tool_lsp::discover_root(path.bytes(), session_root, true)
+        };
+        Document { path: path, spec: spec, root: root }
+    }
+
+    // Finds or creates the slot for `doc`, recording the caller as an owner. A server that died
+    // on its own is forgotten so the next use starts a fresh one.
+    fn lease(&mut self, caller: &Caller, server_id: &[u8], root: &[u8], now_ms: u64) -> u64 {
+        mut at: u64? = None;
+        for i, s in &self.slots {
+            if (s.server_id.bytes() == server_id) && (s.root.bytes() == root) && (s.scope == caller.scope) {
+                at = Some(i);
+            }
+        }
+        i := match at {
+            Some(i) => i,
+            None => {
+                self.slots.push(
+                    LspSlot {
+                        server_id: server_id.text(),
+                        root: root.text(),
+                        scope: caller.scope.text(),
+                        owners: string[],
+                        last_used_ms: now_ms,
+                        state: SlotState::NotStarted,
+                        client: LspClient::idle(),
+                    }
+                );
+                self.slots.len() - 1
+            }
+        };
+        if !self.slots[i].owners.contains(&caller.owner) {
+            self.slots[i].owners.push(caller.owner.text());
+        }
+        self.slots[i].last_used_ms = now_ms;
+        self.discard_dead(i);
+        i
+    }
+
+    fn discard_dead(&mut self, i: u64) {
+        if is_ready(&self.slots[i].state) && !self.slots[i].client.alive() {
+            self.slots[i].client.kill();
+            self.slots[i].state = SlotState::NotStarted;
+        }
+    }
+
+    // Starts slot `i`'s server unless it is running. A failure is recorded, not sticky.
+    fn ready(&mut self, i: u64, spec: &tool_lsp::ServerSpec, borg_home: &[u8], deadline: u64) -> LspError!() {
+        if is_ready(&self.slots[i].state) {
+            return ();
+        }
+        root := self.slots[i].root.text();
+        match LspClient::start(spec, root.bytes(), borg_home, deadline) {
+            c: LspClient => {
+                self.slots[i].client = c;
+                self.slots[i].state = SlotState::Ready;
+                ()
+            },
+            e: LspError => {
+                self.slots[i].state = SlotState::Failed(e.message.text());
+                e
+            }
+        }
+    }
+
+    // A ready slot for `requested`, plus the resolved document.
+    fn document_slot(&mut self, caller: &Caller, session_root: &[u8], requested: &[u8], now_ms: u64) -> LspError!(u64, Document) {
+        doc := self.resolve(caller, session_root, requested)?;
+        i := self.lease(caller, doc.spec.id.bytes(), doc.root.bytes(), now_ms);
+        self.ready(i, &doc.spec, caller.borg_home.bytes(), 0)?;
+        (i, doc)
+    }
+
+    // This caller's slots (optionally renewing their TTL), dead servers reconciled first.
+    fn owned(&mut self, caller: &Caller, touch: bool, now_ms: u64) -> u64[] {
+        mut out := u64[];
+        for i in self.slots.len() {
+            if self.slots[i].owners.contains(&caller.owner) {
+                self.discard_dead(i);
+                if touch {
+                    self.slots[i].last_used_ms = now_ms;
+                }
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    fn label(&self, i: u64, owned: &u64[]) -> string {
+        mut same: u64 = 0;
+        for n in owned.len() {
+            if self.slots[owned[n]].server_id == self.slots[i].server_id {
+                same += 1;
+            }
+        }
+        if same == 1 {
+            return self.slots[i].server_id.text();
+        }
+        f"{self.slots[i].server_id}@{self.slots[i].root}"
+    }
+
+    fn no_active_server_error(&self, caller: &Caller) -> LspError {
+        mut mine := string[];
+        mut last_root := "".to_string();
+        for r in &self.reaped {
+            if r.owners.contains(&caller.owner) {
+                mine.push(f"{r.server_id} for {r.root} ({r.reason})");
+                last_root = r.root.text();
+            }
+        }
+        if mine.len() == 0 {
+            return err(b"no language server is active; provide a representative source path to initialize one");
+        }
+        err(f"no language server is active; {mine.join(b", ")} stopped earlier in this session. Provide a representative source path (for example one under {last_root}) to start it again".bytes())
+    }
+
+    fn status(&mut self, caller: &Caller, session_root: &[u8], now_ms: u64) -> json::Value {
+        mine := self.owned(caller, false, now_ms);
+        mut active := string[];
+        mut workspaces := json::Value[];
+        for n in mine.len() {
+            s := &self.slots[mine[n]];
+            mut idle: u64 = 0;
+            if now_ms > s.last_used_ms {
+                idle = (now_ms - s.last_used_ms) / 1000;
+            }
+            mut members := json::Member[jm("server", jstr(s.server_id.bytes())), jm("root", jstr(s.root.bytes())), jm("idle_seconds", jint(idle)), jm("state", jstr(state_label(&s.state).bytes()))];
+            match &s.state {
+                .Ready => {
+                    if !active.contains(&s.server_id) {
+                        active.push(s.server_id.text());
+                    }
+                    members.push(jm("pid", jint(s.client.pid())));
+                    members.push(jm("open_documents", jint(s.client.docs.open_count())));
+                    rss := s.client.rss_bytes();
+                    members.push(jm("rss_bytes", if rss >= 0 { jint(rss.u64()) } else { json::Value::Null }));
+                },
+                .Failed(why) => {
+                    members.push(jm("error", jstr(why.bytes())));
+                },
+                .NotStarted => {}
+            }
+            workspaces.push(jobj(members));
+        }
+        active.sort();
+        workspaces.sort_by(|a, b| json::to_text(a) < json::to_text(b));
+        mut out := json::Member[
+            jm("root", jstr(session_root)),
+            jm("active_servers", json::Value::Array(active.iter().map(|s| jstr(s.bytes())).collect())),
+            jm("active_workspaces", json::Value::Array(workspaces)),
+            jm("supported_servers", tool_lsp::supported_servers_json())
+        ];
+        mut stopped := json::Value[];
+        for r in &self.reaped {
+            if r.owners.contains(&caller.owner) {
+                stopped.push(jobj(json::Member[jm("server", jstr(r.server_id.bytes())), jm("root", jstr(r.root.bytes())), jm("reason", jstr(r.reason.bytes()))]));
+            }
+        }
+        if stopped.len() != 0 {
+            out.push(jm("recently_stopped", json::Value::Array(stopped)));
+        }
+        jobj(out)
+    }
+
+    // Stops this caller's idle servers; servers another session also uses, or that analysed
+    // something within `idle_seconds`, are kept.
+    fn release_idle(&mut self, caller: &Caller, idle_seconds: u64, now_ms: u64) -> json::Value {
+        mut released := json::Value[];
+        mut skipped := json::Value[];
+        mut i: u64 = 0;
+        while i < self.slots.len() {
+            if !self.slots[i].owners.contains(&caller.owner) {
+                i += 1;
+                continue;
+            }
+            mut idle: u64 = 0;
+            if now_ms > self.slots[i].last_used_ms {
+                idle = now_ms - self.slots[i].last_used_ms;
+            }
+            mut reason := "";
+            if self.slots[i].owners.len() > 1 {
+                reason = "shared with another session";
+            } else if idle < idle_seconds * 1000 {
+                reason = "recent analysis";
+            }
+            mut why := json::Value::Null;
+            if reason.len() != 0 {
+                why = jstr(reason.bytes());
+            }
+            record := jobj(json::Member[jm("server", jstr(self.slots[i].server_id.bytes())), jm("root", jstr(self.slots[i].root.bytes())), jm("reason", why)]);
+            if reason.len() != 0 {
+                skipped.push(record);
+                i += 1;
+                continue;
+            }
+            released.push(record);
+            self.slots[i].client.kill();
+            self.slots.remove(i);
+        }
+        jobj(json::Member[jm("released", json::Value::Array(released)), jm("skipped", json::Value::Array(skipped)), jm("minimum_idle_seconds", jint(idle_seconds))])
+    }
+
+    fn workspace_symbols(&mut self, caller: &Caller, query: &[u8], now_ms: u64) -> LspError!json::Value {
+        mine := self.owned(caller, true, now_ms);
+        if mine.len() == 0 {
+            return self.no_active_server_error(caller);
+        }
+        mut results := json::Member[];
+        for n in mine.len() {
+            i := mine[n];
+            label := self.label(i, &mine);
+            if !is_ready(&self.slots[i].state) {
+                results.push(json::Member { key: label, value: unavailable_report(&self.slots[i].state) });
+                continue;
+            }
+            match self.slots[i].client.request("workspace/symbol", jobj(json::Member[jm("query", jstr(query))]), REQUEST_TIMEOUT_MS) {
+                v: json::Value => {
+                    results.push(json::Member { key: label, value: v });
+                },
+                e: LspError => {
+                    return err(f"{label} workspace symbol request failed: {e.message}".bytes());
+                }
+            }
+        }
+        jobj(results)
+    }
+
+    // Walks the workspace one document at a time for servers without `workspace/diagnostic`,
+    // stopping at `deadline` with a partial report.
+    fn document_walk(&mut self, i: u64, spec: &tool_lsp::ServerSpec, deadline: u64) -> json::Value {
+        root := self.slots[i].root.text();
+        (paths, truncated) := discover_documents(root.bytes(), &spec.extensions);
+        total := paths.len();
+        mut items := json::Value[];
+        mut failed: u64 = 0;
+        mut exhausted := false;
+        mut interrupted := "".to_string();
+        for path in &paths {
+            if tool_builtins::now_ms() >= deadline {
+                exhausted = true;
+                break;
+            }
+            uri := tool_lsp::path_to_file_uri(path.bytes());
+            report := self.slots[i].client.document_diagnostics(path.bytes(), deadline);
+            mut diagnostic_failed := false;
+            match report {
+                v: json::Value => {
+                    items.push(workspace_document_report(uri.bytes(), v));
+                },
+                e: LspError => {
+                    diagnostic_failed = true;
+                    failed += 1;
+                    items.push(jobj(json::Member[jm("uri", jstr(uri.bytes())), jm("kind", jstr(b"full")), jm("items", json::Value::Array(json::Value[])), jm("error", jstr(e.message.bytes()))]));
+                }
+            }
+            match self.slots[i].client.close_document(path.bytes()) {
+                e: LspError => {
+                    why := f"failed to close {path}: {e.message}";
+                    if let Some(last) = items.pop() {
+                        mut doc := last;
+                        tool_lsp::set_member(&mut doc, "closeError", jstr(why.bytes()));
+                        items.push(doc);
+                    }
+                    if !diagnostic_failed {
+                        failed += 1;
+                    }
+                    interrupted = why;
+                    break;
+                },
+                _ => {}
+            }
+            if tool_builtins::now_ms() >= deadline {
+                exhausted = true;
+                break;
+            }
+        }
+        scanned := items.len();
+        mut result := jobj(json::Member[jm("kind", jstr(b"full")), jm("items", json::Value::Array(items))]);
+        if failed > 0 {
+            tool_lsp::set_member(&mut result, "failedDocuments", jint(failed));
+        }
+        mut reasons := string[];
+        if interrupted.len() != 0 {
+            reasons.push(interrupted);
+        }
+        if truncated {
+            reasons.push(f"workspace scan limited to {MAX_WORKSPACE_FILES} files");
+        }
+        if exhausted {
+            reasons.push(f"time budget of {WORKSPACE_DIAGNOSTICS_BUDGET_MS / 1000}s exhausted after {scanned} of {total} discovered files");
+        }
+        if reasons.len() != 0 {
+            tool_lsp::set_member(&mut result, "partial", json::Value::Bool(true));
+            tool_lsp::set_member(&mut result, "partialReason", jstr(reasons.join(b"; ").bytes()));
+            tool_lsp::set_member(&mut result, "documentsScanned", jint(scanned));
+            tool_lsp::set_member(&mut result, "documentsDiscovered", jint(total));
+        }
+        result
+    }
+
+    fn workspace_diagnostics(&mut self, caller: &Caller, session_root: &[u8], path: &[u8], now_ms: u64) -> LspError!json::Value {
+        deadline := tool_builtins::now_ms() + WORKSPACE_DIAGNOSTICS_BUDGET_MS;
+        mut bootstrap: (u64, Document)? = None;
+        if path.len() != 0 {
+            doc := self.resolve(caller, session_root, path)?;
+            i := self.lease(caller, doc.spec.id.bytes(), doc.root.bytes(), now_ms);
+            bootstrap = Some((i, doc));
+        }
+        mine := self.owned(caller, true, now_ms);
+        if mine.len() == 0 {
+            return self.no_active_server_error(caller);
+        }
+        mut results := json::Member[];
+        for n in mine.len() {
+            i := mine[n];
+            label := self.label(i, &mine);
+            if tool_builtins::now_ms() >= deadline {
+                results.push(json::Member { key: label, value: skipped_for_budget_report() });
+                continue;
+            }
+            let Some(spec) = tool_lsp::spec_for_id(self.slots[i].server_id.bytes()) else {
+                continue;
+            };
+            if let Some(b) = bootstrap.as_ref() {
+                if b.0 == i {
+                    mut problem := "".to_string();
+                    match self.ready(i, &spec, caller.borg_home.bytes(), deadline) {
+                        e: LspError => {
+                            problem = e.message;
+                        },
+                        _ => {
+                            match self.slots[i].client.open_document(b.1.path.bytes()) {
+                                e: LspError => {
+                                    problem = e.message;
+                                },
+                                _ => {}
+                            }
+                        }
+                    }
+                    if problem.len() != 0 {
+                        results.push(json::Member { key: label, value: partial_report(problem.bytes()) });
+                        continue;
+                    }
+                }
+            }
+            if !is_ready(&self.slots[i].state) {
+                results.push(json::Member { key: label, value: unavailable_report(&self.slots[i].state) });
+                continue;
+            }
+            mut report := json::Value::Null;
+            if self.slots[i].client.workspace_pull {
+                timeout := remaining(deadline, REQUEST_TIMEOUT_MS);
+                pulled := self.slots[i].client.request("workspace/diagnostic", jobj(json::Member[jm("previousResultIds", json::Value::Array(json::Value[]))]), timeout);
+                match pulled {
+                    v: json::Value => {
+                        report = v;
+                    },
+                    e: LspError => {
+                        if is_unknown_method(e.message.bytes()) {
+                            report = self.document_walk(i, &spec, deadline);
+                        } else {
+                            report = partial_report(f"{label} workspace diagnostics request failed: {e.message}".bytes());
+                        }
+                    }
+                }
+            } else {
+                report = self.document_walk(i, &spec, deadline);
+            }
+            results.push(json::Member { key: label, value: report });
+        }
+        tool_lsp::workspace_report_project(&jobj(results), caller.borg_home.bytes())
+    }
+
+    fn position_request(&mut self, caller: &Caller, session_root: &[u8], args: &json::Value, method: &str, now_ms: u64) -> LspError!json::Value {
+        path := arg_string(args, b"path", true)?;
+        line := arg_count(args, b"line", 1, 0, true)?;
+        character := arg_count(args, b"character", 1, 0, true)?;
+        (i, doc) := self.document_slot(caller, session_root, path.bytes(), now_ms)?;
+        text := self.slots[i].client.open_document(doc.path.bytes())?;
+        uri := tool_lsp::path_to_file_uri(doc.path.bytes());
+        column := tool_lsp::utf16_column(tool_lsp::line_at(&text, line - 1), character);
+        mut params := json::Member[
+            jm("textDocument", jobj(json::Member[jm("uri", jstr(uri.bytes()))])),
+            jm("position", jobj(json::Member[jm("line", jint(line - 1)), jm("character", jint(column.u64()))]))
+        ];
+        if method == "textDocument/references" {
+            params.push(jm("context", jobj(json::Member[jm("includeDeclaration", json::Value::Bool(true))])));
+        }
+        self.slots[i].client.request(method, jobj(params), REQUEST_TIMEOUT_MS)
+    }
+
+    fn run(&mut self, name: &[u8], args_json: &[u8], caller: &Caller, session_root: &[u8], now_ms: u64) -> LspError!json::Value {
+        if name == b"lsp_status" {
+            args_object(args_json, &[])?;
+            return self.status(caller, session_root, now_ms);
+        }
+        if name == b"lsp_release_idle" {
+            args := args_object(args_json, &["idle_seconds"])?;
+            idle := arg_count(&args, b"idle_seconds", 0, DEFAULT_RELEASE_IDLE_SECONDS, false)?;
+            return self.release_idle(caller, idle, now_ms);
+        }
+        if (name == b"lsp_diagnostics") || (name == b"lsp_document_symbols") {
+            args := args_object(args_json, &["path"])?;
+            path := arg_string(&args, b"path", true)?;
+            (i, doc) := self.document_slot(caller, session_root, path.bytes(), now_ms)?;
+            if name == b"lsp_diagnostics" {
+                return self.slots[i].client.document_diagnostics(doc.path.bytes(), 0);
+            }
+            self.slots[i].client.open_document(doc.path.bytes())?;
+            uri := tool_lsp::path_to_file_uri(doc.path.bytes());
+            return self.slots[i].client.request("textDocument/documentSymbol", jobj(json::Member[jm("textDocument", jobj(json::Member[jm("uri", jstr(uri.bytes()))]))]), REQUEST_TIMEOUT_MS);
+        }
+        if name == b"lsp_workspace_diagnostics" {
+            args := args_object(args_json, &["path"])?;
+            path := arg_string(&args, b"path", false)?;
+            return self.workspace_diagnostics(caller, session_root, path.bytes(), now_ms);
+        }
+        if (name == b"lsp_hover") || (name == b"lsp_definition") || (name == b"lsp_references") {
+            args := args_object(args_json, &["path", "line", "character"])?;
+            if name == b"lsp_hover" {
+                return self.position_request(caller, session_root, &args, "textDocument/hover", now_ms);
+            }
+            if name == b"lsp_definition" {
+                return self.position_request(caller, session_root, &args, "textDocument/definition", now_ms);
+            }
+            return self.position_request(caller, session_root, &args, "textDocument/references", now_ms);
+        }
+        if name == b"lsp_workspace_symbols" {
+            args := args_object(args_json, &["query"])?;
+            query := arg_string(&args, b"query", true)?;
+            if query.bytes().char_count() > 512 {
+                return err(b"`query` must be at most 512 characters");
+            }
+            return self.workspace_symbols(caller, query.bytes(), now_ms);
+        }
+        err(f"unknown LSP tool `{name.text()}`".bytes())
+    }
+
+    // Runs one `lsp_*` tool for a session rooted at `workspace_root`. Trusted sessions may name
+    // any local path; others stay inside their workspace.
+    pub fn execute_tool(&mut self, name: &[u8], args_json: &[u8], workspace_root: &[u8], borg_home: &[u8], trusted: bool, now_ms: u64) -> LspToolResult {
+        session_root := tool_builtins::realpath(workspace_root) ?? workspace_root.text();
+        mut policy := tool_lsp::LspPathPolicy::SessionWorkspace(session_root.text());
+        if trusted {
+            policy = tool_lsp::LspPathPolicy::Unrestricted;
+        }
+        scope := policy.scope_key();
+        caller := Caller { owner: session_root.text(), policy: policy, scope: scope, borg_home: borg_home.text() };
+        started := tool_builtins::now_ms();
+        outcome := self.run(name, args_json, &caller, session_root.bytes(), now_ms);
+        elapsed := tool_builtins::now_ms() - started;
+        // Slots used by this call were stamped `now_ms` on entry; idleness counts from its end.
+        if name != b"lsp_status" {
+            for i in self.slots.len() {
+                if self.slots[i].owners.contains(&caller.owner) && (self.slots[i].last_used_ms == now_ms) {
+                    self.slots[i].last_used_ms = now_ms + elapsed;
+                }
+            }
+        }
+        match outcome {
+            v: json::Value => LspToolResult { ok: true, content: json::to_text(&v) },
+            e: LspError => LspToolResult { ok: false, content: e.message }
+        }
+    }
+
+    // Stops servers idle for 10 minutes (60 s while MemAvailable < 8 GiB) or whose root is gone,
+    // remembering the last 8 stops for `lsp_status`. Answers how many were stopped.
+    pub fn reap_idle(&mut self, now_ms: u64) -> u64 {
+        pressure := (mem_available_bytes() ?? MIN_AVAILABLE_BYTES) < MIN_AVAILABLE_BYTES;
+        mut stopped: u64 = 0;
+        mut i: u64 = 0;
+        while i < self.slots.len() {
+            mut idle: u64 = 0;
+            if now_ms > self.slots[i].last_used_ms {
+                idle = now_ms - self.slots[i].last_used_ms;
+            }
+            mut reason := "";
+            if !tool_lsp::is_dir(self.slots[i].root.bytes()) {
+                reason = "workspace root no longer exists";
+            } else if idle >= IDLE_TIMEOUT_MS {
+                reason = "stopped after being idle";
+            } else if pressure && (idle >= PRESSURE_IDLE_TIMEOUT_MS) {
+                reason = "stopped while idle under host memory pressure";
+            }
+            if reason.len() == 0 {
+                i += 1;
+                continue;
+            }
+            mut slot := self.slots.remove(i);
+            slot.client.kill();
+            self.reaped.push(ReapRecord { server_id: slot.server_id, root: slot.root, reason: reason.to_string(), owners: slot.owners });
+            while self.reaped.len() > MAX_REMEMBERED_REAPS {
+                self.reaped.remove(0);
+            }
+            stopped += 1;
+        }
+        stopped
+    }
+
+    // Stops every server.
+    pub fn shutdown_all(&mut self) {
+        for i in self.slots.len() {
+            self.slots[i].client.kill();
+        }
+        self.slots = LspSlot[];
+    }
+}

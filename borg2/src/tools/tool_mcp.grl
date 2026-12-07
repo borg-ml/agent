@@ -1,0 +1,1634 @@
+// External MCP servers for Borg 2.0 (the client side; `prov_acp` serves Borg's own tools). A
+// configured `[mcp.servers.<name>]` entry is launched as a stdio child that speaks one JSON-RPC
+// message per line (at most 8 MiB). The handshake matches Borg 1: a stateless `server/discover`
+// probe (5 s) for protocol 2026-07-28, one renegotiation on -32022, and the legacy `initialize`
+// 2024-11-05 + `notifications/initialized` handshake for anything else (or straight away when the
+// server's env sets BORG_MCP_PROTOCOL=legacy). Tools are listed (100 pages, one 120 s deadline),
+// filtered by the allowlist and exposed as `mcp__<server>__<tool>`. `McpRuntime` starts servers
+// lazily, remembers a failed launch spec for 120 s, restarts a server whose call was cancelled and
+// kills every child on shutdown.
+module tool_mcp;
+use json;
+use strings;
+use process;
+use hash;
+use ffi_sys;
+use borg_config;
+use tool_builtins;
+use rt_context;
+
+pub const MAX_MESSAGE_BYTES: u64 = 8 * 1024 * 1024;
+pub const REQUEST_TIMEOUT_MS: u64 = 120000;
+pub const PROBE_TIMEOUT_MS: u64 = 5000;
+pub const STARTUP_FAILURE_COOLDOWN_MS: u64 = 120000;
+pub const MAX_TOOL_PAGES: u64 = 100;
+pub const STDERR_TAIL_LINES: u64 = 10;
+pub const STDERR_TAIL_BYTES: u64 = 2048;
+pub const ERROR_TEXT_BYTES: u64 = 4096;
+pub const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
+pub const CURRENT_PROTOCOL_VERSION: string = "2026-07-28";
+pub const LEGACY_PROTOCOL_VERSION: string = "2024-11-05";
+const MAX_REMEMBERED_FAILURES: u64 = 64;
+const STDERR_LINE_BYTES: u64 = 4096;
+const EXIT_DIAGNOSTIC_MS: u64 = 500;
+const CLIENT_NAME: string = "borg-native-harness";
+const CLIENT_VERSION: string = "2.0.0-dev";
+
+pub enum McpFault: u8 {
+    Failed = 0,
+    Timeout = 1,
+    Cancelled = 2,
+    Closed = 3
+}
+
+pub struct McpError {
+    pub fault: McpFault,
+    pub message: string
+}
+
+fn failed(message: &[u8]) -> McpError {
+    McpError { fault: McpFault::Failed, message: message.text() }
+}
+
+// ---------- small helpers ----------
+
+fn jm(key: &str, value: json::Value) -> json::Member {
+    json::Member { key: key.to_string(), value: value }
+}
+
+fn jobj(members: json::Member[]) -> json::Value {
+    json::Value::Object(members)
+}
+
+fn jstr(s: &[u8]) -> json::Value {
+    json::Value::Str(s.to_text_lossy())
+}
+
+fn clone_value(v: &json::Value) -> json::Value {
+    match v {
+        .Null => json::Value::Null,
+        .Bool(b) => json::Value::Bool(b),
+        .Int(n) => json::Value::Int(n),
+        .Float(f) => json::Value::Float(f),
+        .Str(s) => json::Value::Str(s.text()),
+        .Array(items) => {
+            mut out := json::Value[];
+            for item in items {
+                out.push(clone_value(item));
+            }
+            json::Value::Array(out)
+        },
+        .Object(members) => {
+            mut out := json::Member[];
+            for m in members {
+                out.push(json::Member { key: m.key.text(), value: clone_value(&m.value) });
+            }
+            json::Value::Object(out)
+        }
+    }
+}
+
+fn get_str(v: &json::Value, key: &[u8]) -> string {
+    if let Some(f) = v.get(key) {
+        if let Some(s) = f.as_str() {
+            return s.text();
+        }
+    }
+    "".to_string()
+}
+
+// At most `max` bytes of `s`, cut on a character boundary.
+fn truncate_text(s: &[u8], max: u64) -> string {
+    if s.len() <= max {
+        return s.to_text_lossy();
+    }
+    mut end := max;
+    while (end > 0) && ((s[end] & 192) == 128) {
+        end -= 1;
+    }
+    s[0..end].to_text_lossy()
+}
+
+// ---------- configuration ----------
+
+// One `[mcp.servers.<name>]` table:
+//   enabled = true, command = "docs-mcp", args = ["--stdio"], env = { TOKEN = "..." },
+//   allowed_tools = ["search", "mcp__docs__read"]   (empty exposes every tool)
+// `env` may set BORG_MCP_PROTOCOL = "auto" | "legacy".
+pub struct McpServerSpec {
+    pub name: string,
+    pub enabled: bool,
+    pub command: string,
+    pub args: string[],
+    pub env_keys: string[],
+    pub env_vals: string[],
+    pub allowed_tools: string[],
+    // Why the entry is malformed; such a server reports this as its startup failure.
+    pub config_error: string
+}
+
+fn toml_strings(v: &borg_config::Toml, out: &mut string[]) -> bool {
+    match v {
+        .Arr(items) => {
+            for item in items {
+                match item {
+                    .Str(s) => {
+                        out.push(s.text());
+                    },
+                    _ => {
+                        return false;
+                    }
+                }
+            }
+            true
+        },
+        _ => false
+    }
+}
+
+fn parse_server(name: &string, v: &borg_config::Toml) -> McpServerSpec {
+    mut s := McpServerSpec {
+        name: name.text(),
+        enabled: true,
+        command: "".to_string(),
+        args: string[],
+        env_keys: string[],
+        env_vals: string[],
+        allowed_tools: string[],
+        config_error: "".to_string(),
+    };
+    base := f"mcp.servers.{name}";
+    match v {
+        .Table(entries) => {
+            for e in entries {
+                key := e.key.text();
+                match &e.value {
+                    .Bool(b) => {
+                        if key == "enabled" {
+                            s.enabled = b;
+                            continue;
+                        }
+                    },
+                    .Str(text) => {
+                        if key == "command" {
+                            s.command = text.text();
+                            continue;
+                        }
+                    },
+                    .Table(vars) => {
+                        if key == "env" {
+                            for var in vars {
+                                match &var.value {
+                                    .Str(val) => {
+                                        s.env_keys.push(var.key.text());
+                                        s.env_vals.push(val.text());
+                                    },
+                                    _ => {
+                                        s.config_error = f"{base}.env.{var.key} must be a string";
+                                        return s;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    },
+                    .Arr(_) => {
+                        if key == "args" {
+                            if toml_strings(&e.value, &mut s.args) {
+                                continue;
+                            }
+                        } else if key == "allowed_tools" {
+                            if toml_strings(&e.value, &mut s.allowed_tools) {
+                                continue;
+                            }
+                        }
+                    },
+                    _ => {}
+                }
+                s.config_error = f"{base}.{key} is not a valid setting";
+                return s;
+            }
+        },
+        _ => {
+            s.config_error = f"{base} must be a table";
+            return s;
+        }
+    }
+    if s.command.len() == 0 {
+        s.config_error = f"{base}.command is required";
+    }
+    s
+}
+
+// Every `[mcp.servers.<name>]` entry of an agent.toml document, in source order (disabled ones
+// included, so settings can list them).
+pub fn parse_mcp_servers_toml(doc: &borg_config::Toml) -> McpServerSpec[] {
+    mut out := McpServerSpec[];
+    mcp := doc.get("mcp") ?? return out;
+    servers := mcp.get("servers") ?? return out;
+    match servers {
+        .Table(entries) => {
+            for e in entries {
+                out.push(parse_server(&e.key, &e.value));
+            }
+        },
+        _ => {}
+    }
+    out
+}
+
+fn env_value(spec: &McpServerSpec, key: &[u8]) -> string? {
+    for i, k in &spec.env_keys {
+        if k.bytes() == key {
+            return Some(spec.env_vals[i].text());
+        }
+    }
+    None
+}
+
+// A launch-spec fingerprint: a changed command, argument or environment retries immediately.
+fn spec_key(spec: &McpServerSpec) -> u64 {
+    mut data := u8[];
+    data.append(spec.name.bytes());
+    data.push(0);
+    data.append(spec.command.bytes());
+    for a in &spec.args {
+        data.push(1);
+        data.append(a.bytes());
+    }
+    for i, k in &spec.env_keys {
+        data.push(2);
+        data.append(k.bytes());
+        data.push('=');
+        data.append(spec.env_vals[i].bytes());
+    }
+    hash::fnv1a64(&data)
+}
+
+// ---------- tool names ----------
+
+fn sanitize(name: &[u8], allow_dash: bool) -> string {
+    mut out := u8[];
+    mut i: u64 = 0;
+    while i < name.len() {
+        b := name[i];
+        mut w := strings::utf8_width(b);
+        if (w == 0) || (i + w > name.len()) {
+            w = 1;
+        }
+        alnum := ((b >= 'a') && (b <= 'z')) || ((b >= 'A') && (b <= 'Z')) || ((b >= '0') && (b <= '9'));
+        if (w == 1) && (alnum || (b == '_') || (allow_dash && (b == '-'))) {
+            out.push(b);
+        } else {
+            out.push('_');
+        }
+        i += w;
+    }
+    out.to_text_lossy()
+}
+
+// A wire tool name with everything outside [A-Za-z0-9_-] replaced by `_`.
+pub fn normalize_tool_name(name: &[u8]) -> string {
+    sanitize(name, true)
+}
+
+// `mcp__<server>__<tool>`; a wire name that already starts with `mcp__` is kept (normalized).
+pub fn external_tool_name(server: &[u8], wire_tool: &[u8]) -> string {
+    wire := normalize_tool_name(wire_tool);
+    if wire.starts_with("mcp__") {
+        return wire;
+    }
+    f"mcp__{sanitize(server, false)}__{wire}"
+}
+
+// An empty allowlist exposes everything; an entry matches the full name, the bare wire name, or
+// names the same tool once normalized.
+pub fn tool_allowed(spec: &McpServerSpec, full_name: &[u8], wire_name: &[u8]) -> bool {
+    if spec.allowed_tools.len() == 0 {
+        return true;
+    }
+    for a in &spec.allowed_tools {
+        if (a.bytes() == full_name) || (a.bytes() == wire_name) || (external_tool_name(spec.name.bytes(), a.bytes()).bytes() == full_name) {
+            return true;
+        }
+    }
+    false
+}
+
+// Borg's own read-only document search needs no external-tool approval.
+pub fn is_mcp_exempt(name: &[u8]) -> bool {
+    name == b"mcp__borg__search_documents"
+}
+
+// ---------- secret scrubbing ----------
+
+fn is_word(b: u8) -> bool {
+    ((b >= 'a') && (b <= 'z')) || ((b >= 'A') && (b <= 'Z')) || ((b >= '0') && (b <= '9')) || (b == '_')
+}
+
+fn is_alnum(b: u8) -> bool {
+    ((b >= 'a') && (b <= 'z')) || ((b >= 'A') && (b <= 'Z')) || ((b >= '0') && (b <= '9'))
+}
+
+fn is_key_char(b: u8) -> bool {
+    is_alnum(b) || (b == '_') || (b == '-')
+}
+
+fn is_upper_digit(b: u8) -> bool {
+    ((b >= 'A') && (b <= 'Z')) || ((b >= '0') && (b <= '9'))
+}
+
+fn is_bearer_char(b: u8) -> bool {
+    is_alnum(b) || (b == '.') || (b == '_') || (b == '~') || (b == '+') || (b == '/') || (b == '-')
+}
+
+// Length of the run of `class` bytes at `at`.
+fn run_of<F: FnMut(u8) -> bool>(s: &[u8], at: u64, class: F) -> u64 {
+    mut test := class;
+    mut n: u64 = 0;
+    while (at + n < s.len()) && test(s[at + n]) {
+        n += 1;
+    }
+    n
+}
+
+fn has_at(s: &[u8], at: u64, prefix: &[u8]) -> bool {
+    (at + prefix.len() <= s.len()) && (s[at..at + prefix.len()] == prefix)
+}
+
+fn kind_name(kind: u8) -> &'static str {
+    match kind {
+        1 => "anthropic-key",
+        2 => "openai-key",
+        3 => "github-token",
+        4 => "aws-access-key-id",
+        5 => "google-api-key",
+        6 => "slack-token",
+        7 => "jwt",
+        _ => "bearer-token"
+    }
+}
+
+// (bytes matched, bytes kept before the redaction, kind) for a secret starting at `at`.
+fn secret_at(s: &[u8], at: u64) -> (u64, u64, u8) {
+    boundary := (at == 0) || !is_word(s[at - 1]);
+    if boundary && has_at(s, at, b"sk-ant-") {
+        n := run_of(s, at + 7, |b| is_key_char(b));
+        if n >= 20 {
+            return (7 + n, 0, 1);
+        }
+    }
+    if boundary && has_at(s, at, b"sk-") {
+        mut p: u64 = 3;
+        if has_at(s, at, b"sk-proj-") && (run_of(s, at + 8, |b| is_key_char(b)) >= 20) {
+            p = 8;
+        }
+        n := run_of(s, at + p, |b| is_key_char(b));
+        if n >= 20 {
+            return (p + n, 0, 2);
+        }
+    }
+    if has_at(s, at, b"gh") && (at + 3 < s.len()) && (s[at + 3] == '_') {
+        c := s[at + 2];
+        if (c == 'p') || (c == 'o') || (c == 'u') || (c == 's') || (c == 'r') {
+            n := run_of(s, at + 4, |b| is_alnum(b));
+            if n >= 36 {
+                return (4 + n, 0, 3);
+            }
+        }
+    }
+    if has_at(s, at, b"AKIA") && (run_of(s, at + 4, |b| is_upper_digit(b)) >= 16) {
+        return (20, 0, 4);
+    }
+    if has_at(s, at, b"AIza") && (run_of(s, at + 4, |b| is_key_char(b)) >= 35) {
+        return (39, 0, 5);
+    }
+    if has_at(s, at, b"xox") && (at + 4 < s.len()) && (s[at + 4] == '-') {
+        c := s[at + 3];
+        if (c == 'b') || (c == 'a') || (c == 'p') || (c == 'r') || (c == 's') {
+            n := run_of(s, at + 5, |b| is_alnum(b) || (b == '-'));
+            if n >= 10 {
+                return (5 + n, 0, 6);
+            }
+        }
+    }
+    if has_at(s, at, b"eyJ") {
+        a := run_of(s, at + 3, |b| is_key_char(b));
+        if (a >= 10) && (at + 3 + a < s.len()) && (s[at + 3 + a] == '.') {
+            p2 := at + 4 + a;
+            b2 := run_of(s, p2, |b| is_key_char(b));
+            if (b2 >= 10) && (p2 + b2 < s.len()) && (s[p2 + b2] == '.') {
+                c3 := run_of(s, p2 + b2 + 1, |b| is_key_char(b));
+                if c3 >= 10 {
+                    return (p2 + b2 + 1 + c3 - at, 0, 7);
+                }
+            }
+        }
+    }
+    if has_at(s, at, b"Bearer") || has_at(s, at, b"bearer") {
+        ws := run_of(s, at + 6, |b| (b == ' ') || (b == '\t'));
+        if ws > 0 {
+            tok := run_of(s, at + 6 + ws, |b| is_bearer_char(b));
+            if tok >= 16 {
+                pad := run_of(s, at + 6 + ws + tok, |b| b == '=');
+                return (6 + ws + tok + pad, 6 + ws, 8);
+            }
+        }
+    }
+    (0, 0, 0)
+}
+
+// Replaces high-confidence credential shapes (API keys, tokens, JWTs, bearer credentials) with
+// `[redacted:<kind>]`, as Borg 1's scrubber does before stderr reaches the model.
+pub fn scrub_secrets(text: &[u8]) -> string {
+    mut out := u8[];
+    mut i: u64 = 0;
+    while i < text.len() {
+        (n, keep, kind) := secret_at(text, i);
+        if n == 0 {
+            out.push(text[i]);
+            i += 1;
+            continue;
+        }
+        out.append(&text[i..i + keep]);
+        out.append(b"[redacted:");
+        out.append(kind_name(kind).bytes());
+        out.push(']');
+        i += n;
+    }
+    out.to_text_lossy()
+}
+
+// ---------- JSON-RPC protocol (sans-IO) ----------
+
+pub enum McpMode {
+    Probing,
+    Modern(string),
+    Legacy
+}
+
+// A response to one of our requests: `error` is the JSON-RPC error object when it failed.
+pub struct McpResponse {
+    pub id: u64,
+    pub result: json::Value?,
+    pub error: json::Value?
+}
+
+pub enum McpEvent {
+    Response(McpResponse),
+    // A line to write back now (the answer to a server's request).
+    Reply(u8[]),
+    Ignored,
+    Invalid(string)
+}
+
+pub enum ModernProbe {
+    Ready(string),
+    Unsupported(string[]),
+    Fallback
+}
+
+pub struct McpProtocol {
+    pub mode: McpMode,
+    next_id: u64
+}
+
+fn line_of(v: &json::Value) -> u8[] {
+    mut out: u8[] = json::to_text(v).copy();
+    out.push('\n');
+    out
+}
+
+fn client_info() -> json::Value {
+    jobj(json::Member[jm("name", jstr(CLIENT_NAME.bytes())), jm("version", jstr(CLIENT_VERSION.bytes()))])
+}
+
+// `params` with the stateless-protocol `_meta` block for `version`.
+fn modern_params(params: &json::Value, version: &[u8]) -> json::Value {
+    mut members := json::Member[];
+    if let Some(ms) = params.as_object() {
+        for m in ms {
+            if m.key != "_meta" {
+                members.push(json::Member { key: m.key.text(), value: clone_value(&m.value) });
+            }
+        }
+    }
+    members.push(
+        jm(
+            "_meta",
+            jobj(
+                json::Member[
+                    jm("io.modelcontextprotocol/protocolVersion", jstr(version)),
+                    jm("io.modelcontextprotocol/clientCapabilities", jobj(json::Member[])),
+                    jm("io.modelcontextprotocol/clientInfo", client_info())
+                ]
+            )
+        )
+    );
+    jobj(members)
+}
+
+pub fn select_modern_version(supported: &string[]) -> string? {
+    for v in supported {
+        if v == CURRENT_PROTOCOL_VERSION {
+            return Some(v.text());
+        }
+    }
+    None
+}
+
+fn string_list(v: &json::Value) -> string[] {
+    mut out := string[];
+    if let Some(items) = v.as_array() {
+        for item in items {
+            if let Some(s) = item.as_str() {
+                out.push(s.text());
+            }
+        }
+    }
+    out
+}
+
+// The outcome of a `server/discover` exchange: a usable modern version, the server's supported
+// list after -32022, or anything else (fall back to the legacy handshake).
+pub fn classify_discover(r: &McpResponse) -> ModernProbe {
+    if let Some(error) = r.error.as_ref() {
+        code := error.get(b"code") ?? return ModernProbe::Fallback;
+        if (code.as_i64() ?? 0) != UNSUPPORTED_PROTOCOL_VERSION {
+            return ModernProbe::Fallback;
+        }
+        mut supported := string[];
+        if let Some(data) = error.get(b"data") {
+            if let Some(list) = data.get(b"supported") {
+                supported = string_list(list);
+            }
+        }
+        return ModernProbe::Unsupported(supported);
+    }
+    result := r.result.as_ref() ?? return ModernProbe::Fallback;
+    versions := result.get(b"supportedVersions") ?? return ModernProbe::Fallback;
+    if versions.as_array().is_none() {
+        return ModernProbe::Fallback;
+    }
+    supported := string_list(versions);
+    match select_modern_version(&supported) {
+        Some(v) => ModernProbe::Ready(v),
+        None => ModernProbe::Unsupported(supported)
+    }
+}
+
+impl McpProtocol {
+    pub fn new() -> McpProtocol {
+        McpProtocol { mode: McpMode::Probing, next_id: 1 }
+    }
+
+    pub fn version(&self) -> string {
+        match &self.mode {
+            .Probing => "".to_string(),
+            .Modern(v) => v.text(),
+            .Legacy => LEGACY_PROTOCOL_VERSION.text()
+        }
+    }
+
+    fn raw_request(&mut self, method: &str, params: json::Value) -> (u64, u8[]) {
+        id := self.next_id;
+        self.next_id += 1;
+        msg := jobj(json::Member[jm("jsonrpc", jstr(b"2.0")), jm("id", json::Value::Int(id.i64())), jm("method", jstr(method.bytes())), jm("params", params)]);
+        (id, line_of(&msg))
+    }
+
+    // A request line; in modern mode its params carry the `_meta` block.
+    pub fn request(&mut self, method: &str, params: json::Value) -> (u64, u8[]) {
+        mut version := "".to_string();
+        match &self.mode {
+            .Modern(v) => {
+                version = v.text();
+            },
+            _ => {}
+        }
+        if version.len() == 0 {
+            return self.raw_request(method, params);
+        }
+        p := modern_params(&params, version.bytes());
+        self.raw_request(method, p)
+    }
+
+    pub fn discover(&mut self, version: &[u8]) -> (u64, u8[]) {
+        p := modern_params(&jobj(json::Member[]), version);
+        self.raw_request("server/discover", p)
+    }
+
+    pub fn initialize(&mut self) -> (u64, u8[]) {
+        self.raw_request(
+            "initialize",
+            jobj(json::Member[jm("protocolVersion", jstr(LEGACY_PROTOCOL_VERSION.bytes())), jm("capabilities", jobj(json::Member[])), jm("clientInfo", client_info())])
+        )
+    }
+
+    pub fn notify(&self, method: &str, params: json::Value) -> u8[] {
+        line_of(&jobj(json::Member[jm("jsonrpc", jstr(b"2.0")), jm("method", jstr(method.bytes())), jm("params", params)]))
+    }
+
+    pub fn tools_list(&mut self, cursor: &[u8]) -> (u64, u8[]) {
+        mut params := json::Member[];
+        if cursor.len() != 0 {
+            params.push(jm("cursor", jstr(cursor)));
+        }
+        self.request("tools/list", jobj(params))
+    }
+
+    pub fn tools_call(&mut self, wire_name: &[u8], arguments: json::Value) -> (u64, u8[]) {
+        self.request("tools/call", jobj(json::Member[jm("name", jstr(wire_name)), jm("arguments", arguments)]))
+    }
+
+    pub fn cancelled(&self, id: u64) -> u8[] {
+        self.notify("notifications/cancelled", jobj(json::Member[jm("requestId", json::Value::Int(id.i64())), jm("reason", jstr(b"cancelled by Borg"))]))
+    }
+
+    // Classifies one line from the server. Requests from the server are answered here (`ping`
+    // with `{}`, anything else with -32601); notifications are ignored.
+    pub fn on_line(&self, line: &[u8]) -> McpEvent {
+        v := json::parse(line) ?? return McpEvent::Invalid("invalid JSON".to_string());
+        if v.as_object().is_none() {
+            return McpEvent::Invalid("message is not a JSON object".to_string());
+        }
+        if v.get(b"method").is_some() {
+            let Some(id) = v.get(b"id") else {
+                return McpEvent::Ignored;
+            };
+            mut reply := json::Member[jm("jsonrpc", jstr(b"2.0")), jm("id", clone_value(id))];
+            if get_str(&v, b"method") == "ping" {
+                reply.push(jm("result", jobj(json::Member[])));
+            } else {
+                reply.push(jm("error", jobj(json::Member[jm("code", json::Value::Int(-32601)), jm("message", jstr(b"method not found"))])));
+            }
+            return McpEvent::Reply(line_of(&jobj(reply)));
+        }
+        let Some(idv) = v.get(b"id") else {
+            return McpEvent::Ignored;
+        };
+        id := idv.as_i64() ?? return McpEvent::Ignored;
+        if id < 0 {
+            return McpEvent::Ignored;
+        }
+        mut r := McpResponse { id: id.u64(), result: None, error: None };
+        if let Some(e) = v.get(b"error") {
+            r.error = Some(clone_value(e));
+        } else if let Some(res) = v.get(b"result") {
+            r.result = Some(clone_value(res));
+        }
+        McpEvent::Response(r)
+    }
+}
+
+// ---------- stdio child ----------
+
+fn cstring(text: &[u8]) -> u8[] {
+    mut out := text.copy();
+    out.push(0);
+    out
+}
+
+fn push_word(out: &mut u8[], w: u64) {
+    for k in 8 {
+        out.push(((w >> (8 * k)) & 255).u8());
+    }
+}
+
+// Starts `argv` (argv[0] searched on $PATH) in its own process group with the parent-death signal,
+// stdin/stdout piped (non-blocking) and stderr piped or discarded. `env_keys`/`env_vals` override
+// or extend this process's environment.
+pub fn spawn_stdio(argv: &string[], cwd: &[u8], env_keys: &string[], env_vals: &string[], pipe_stderr: bool) -> McpError!ffi_sys::BorgProc {
+    if argv.len() == 0 {
+        return failed(b"empty command");
+    }
+    mut cargs := u8[][];
+    for a in argv {
+        cargs.push(cstring(a.bytes()));
+    }
+    mut argv_table := u8[];
+    for a in &cargs {
+        push_word(&mut argv_table, a.data_addr());
+    }
+    push_word(&mut argv_table, 0);
+    mut cenv := u8[][];
+    if env_keys.len() != 0 {
+        for e in process::environment_entries() {
+            mut overridden := false;
+            for k in env_keys {
+                if (e.len() > k.len()) && (e[k.len()] == '=') && (e[0..k.len()] == k.bytes()) {
+                    overridden = true;
+                }
+            }
+            if !overridden {
+                cenv.push(cstring(&e));
+            }
+        }
+        for i, k in env_keys {
+            cenv.push(cstring(f"{k}={env_vals[i]}".bytes()));
+        }
+    }
+    mut env_table := u8[];
+    for e in &cenv {
+        push_word(&mut env_table, e.data_addr());
+    }
+    push_word(&mut env_table, 0);
+    dir := cstring(cwd);
+    mut stderr_mode := ffi_sys::BORG_STDIO_NULL;
+    if pipe_stderr {
+        stderr_mode = ffi_sys::BORG_STDIO_PIPE;
+    }
+    mut proc: ffi_sys::BorgProc;
+    mut rc: i32 = 0;
+    unsafe {
+        mut env_ptr := CPtr::null();
+        if env_keys.len() != 0 {
+            env_ptr = env_table.cptr();
+        }
+        mut cwd_ptr := CPtr::null();
+        if cwd.len() != 0 {
+            cwd_ptr = dir.cptr();
+        }
+        opts := ffi_sys::BorgSpawnOpts {
+            path: cargs[0].cptr(),
+            argv: argv_table.cptr(),
+            envp: env_ptr,
+            cwd: cwd_ptr,
+            flags: ffi_sys::BORG_SPAWN_NEW_SESSION | ffi_sys::BORG_SPAWN_PDEATHSIG,
+            stdin_mode: ffi_sys::BORG_STDIO_PIPE,
+            stdout_mode: ffi_sys::BORG_STDIO_PIPE,
+            stderr_mode: stderr_mode,
+            rlimit_as_bytes: 0,
+            rlimit_nofile: 0,
+        };
+        rc = ffi_sys::borg_proc_spawn(opts, &mut proc);
+    }
+    if rc != 0 {
+        return failed(f"cannot start `{argv[0]}` (errno {0 - rc})".bytes());
+    }
+    proc
+}
+
+fn idle_proc() -> ffi_sys::BorgProc {
+    ffi_sys::BorgProc {
+        id: ffi_sys::BorgProcId { pid: 0, start_ticks: 0, boot_hash: 0 },
+        pgid: -1,
+        stdin_fd: -1,
+        stdout_fd: -1,
+        stderr_fd: -1,
+    }
+}
+
+// One MCP server process: newline-delimited JSON-RPC on stdin/stdout and the last 10 scrubbed
+// stderr lines (2 KiB rendered) for failure reports. `close` kills the whole process group.
+pub struct McpServerConn {
+    pub name: string,
+    pub proto: McpProtocol,
+    proc: ffi_sys::BorgProc,
+    running: bool,
+    out_buf: u8[],
+    err_buf: u8[],
+    stderr_tail: string[],
+    in_private_key: bool
+}
+
+enum Line {
+    Got(u8[]),
+    Waiting,
+    Overflow
+}
+
+impl McpServerConn {
+    pub fn idle(name: &[u8]) -> McpServerConn {
+        McpServerConn {
+            name: name.text(),
+            proto: McpProtocol::new(),
+            proc: idle_proc(),
+            running: false,
+            out_buf: u8[],
+            err_buf: u8[],
+            stderr_tail: string[],
+            in_private_key: false,
+        }
+    }
+
+    pub fn spawn(spec: &McpServerSpec) -> McpError!McpServerConn {
+        mut argv := string[spec.command.text()];
+        for a in &spec.args {
+            argv.push(a.text());
+        }
+        mut c := McpServerConn::idle(spec.name.bytes());
+        match spawn_stdio(&argv, b"", &spec.env_keys, &spec.env_vals, true) {
+            p: ffi_sys::BorgProc => {
+                c.proc = p;
+            },
+            e: McpError => {
+                return failed(f"failed to start MCP server `{spec.name}` with executable `{spec.command}`: {e.message}".bytes());
+            }
+        }
+        c.running = true;
+        c
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    pub fn pid(&self) -> u64 {
+        if !self.running {
+            return 0;
+        }
+        self.proc.id.pid.u64()
+    }
+
+    fn push_stderr_line(&mut self, raw: &[u8]) {
+        line := truncate_text(raw, STDERR_LINE_BYTES);
+        mut clean := scrub_secrets(line.bytes());
+        if clean.contains("PRIVATE KEY-----") && clean.contains("-----BEGIN") {
+            self.in_private_key = !clean.contains("-----END");
+            clean = "[redacted:private-key]".to_string();
+        } else if self.in_private_key {
+            if clean.contains("-----END") {
+                self.in_private_key = false;
+            }
+            clean = "[redacted:private-key]".to_string();
+        }
+        self.stderr_tail.push(clean);
+        while self.stderr_tail.len() > STDERR_TAIL_LINES {
+            self.stderr_tail.remove(0);
+        }
+    }
+
+    fn drain_stderr(&mut self) {
+        if self.proc.stderr_fd < 0 {
+            return;
+        }
+        mut dropped: u64 = 0;
+        open := tool_builtins::drain_fd(self.proc.stderr_fd, &mut self.err_buf, 65536, &mut dropped);
+        loop {
+            mut nl: u64? = None;
+            for i, b in &self.err_buf {
+                if b == '\n' {
+                    nl = Some(i);
+                    break;
+                }
+            }
+            let Some(at) = nl else {
+                break;
+            };
+            line := self.err_buf[0..at].copy();
+            self.err_buf = self.err_buf[at + 1..].copy();
+            self.push_stderr_line(&line);
+        }
+        if (self.err_buf.len() >= 65536) || (!open && (self.err_buf.len() != 0)) {
+            rest := self.err_buf.replace(u8[]);
+            self.push_stderr_line(&rest);
+        }
+    }
+
+    // The rendered stderr tail: trimmed non-empty lines joined by "; ", at most 2 KiB.
+    pub fn stderr_tail(&self) -> string {
+        mut parts := string[];
+        for l in &self.stderr_tail {
+            t := l.bytes().trim();
+            if t.len() != 0 {
+                parts.push(t.text());
+            }
+        }
+        truncate_text(parts.join(b"; ").bytes(), STDERR_TAIL_BYTES)
+    }
+
+    // Why the server stopped answering: its exit status (waiting briefly for a closing process)
+    // and its stderr tail. The flag is whether it has exited.
+    fn exit_diagnostics(&mut self) -> (bool, string) {
+        deadline := tool_builtins::now_ms() + EXIT_DIAGNOSTIC_MS;
+        mut status: (bool, i64, i64) = (false, 0, 0);
+        loop {
+            status = tool_builtins::try_wait(&self.proc);
+            if status.0 || (tool_builtins::now_ms() >= deadline) {
+                break;
+            }
+            tool_builtins::wait_fds(&[self.proc.stderr_fd], 1, 10);
+            self.drain_stderr();
+        }
+        self.drain_stderr();
+        mut text := if !status.0 {
+            " while still running".to_string()
+        } else if status.2 != 0 {
+            f" after being killed by signal {status.2}"
+        } else {
+            f" after exiting with exit status: {status.1}"
+        };
+        tail := self.stderr_tail();
+        if tail.len() != 0 {
+            text = f"{text}; its stderr said: {tail}";
+        }
+        (status.0, text)
+    }
+
+    fn closed_error(&mut self) -> McpError {
+        (_, diag) := self.exit_diagnostics();
+        McpError { fault: McpFault::Closed, message: f"MCP server `{self.name}` closed its stdout{diag}" }
+    }
+
+    pub fn write_line(&mut self, line: &[u8]) -> McpError!() {
+        if line.len() > MAX_MESSAGE_BYTES + 1 {
+            return failed(f"outgoing MCP message exceeded {MAX_MESSAGE_BYTES} bytes".bytes());
+        }
+        if !self.running {
+            return McpError { fault: McpFault::Closed, message: f"MCP server `{self.name}` is not running" };
+        }
+        if !tool_builtins::write_all_fd(self.proc.stdin_fd, line) {
+            (exited, diag) := self.exit_diagnostics();
+            if exited {
+                return McpError { fault: McpFault::Closed, message: f"MCP server `{self.name}` closed its stdout{diag}" };
+            }
+            return McpError { fault: McpFault::Closed, message: f"failed writing to MCP server `{self.name}`{diag}" };
+        }
+        ()
+    }
+
+    fn take_line(&mut self) -> Line {
+        mut nl: u64? = None;
+        for i, b in &self.out_buf {
+            if b == '\n' {
+                nl = Some(i);
+                break;
+            }
+        }
+        let Some(at) = nl else {
+            if self.out_buf.len() > MAX_MESSAGE_BYTES {
+                return Line::Overflow;
+            }
+            return Line::Waiting;
+        };
+        if at > MAX_MESSAGE_BYTES {
+            return Line::Overflow;
+        }
+        line := self.out_buf[0..at].copy();
+        self.out_buf = self.out_buf[at + 1..].copy();
+        Line::Got(line)
+    }
+
+    // Reads until the response to `id` arrives, answering server requests on the way. `cancel` is
+    // polled at least every 50 ms; a cancelled wait tells the server and kills it.
+    pub fn await_response<F: FnMut() -> bool>(&mut self, id: u64, method: &[u8], deadline: u64, cancel: &mut F) -> McpError!McpResponse {
+        loop {
+            match self.take_line() {
+                .Got(line) => {
+                    match self.proto.on_line(&line) {
+                        .Response(r) => {
+                            if r.id == id {
+                                return r;
+                            }
+                        },
+                        .Reply(answer) => {
+                            self.write_line(&answer)?;
+                        },
+                        .Ignored => {},
+                        .Invalid(why) => {
+                            return failed(f"MCP server `{self.name}` emitted {why}".bytes());
+                        }
+                    }
+                    continue;
+                },
+                .Overflow => {
+                    return failed(f"MCP server `{self.name}` emitted a message larger than {MAX_MESSAGE_BYTES} bytes".bytes());
+                },
+                .Waiting => {}
+            }
+            if cancel() {
+                line := self.proto.cancelled(id);
+                self.write_line(&line) ?? ();
+                self.close();
+                return McpError { fault: McpFault::Cancelled, message: "MCP request cancelled".to_string() };
+            }
+            mut dropped: u64 = 0;
+            open := tool_builtins::drain_fd(self.proc.stdout_fd, &mut self.out_buf, 2 * MAX_MESSAGE_BYTES + 65536, &mut dropped);
+            self.drain_stderr();
+            if dropped != 0 {
+                return failed(f"MCP server `{self.name}` emitted a message larger than {MAX_MESSAGE_BYTES} bytes".bytes());
+            }
+            if !open {
+                if self.out_buf.contains(b"\n") {
+                    continue;
+                }
+                return self.closed_error();
+            }
+            now := tool_builtins::now_ms();
+            if now >= deadline {
+                return McpError { fault: McpFault::Timeout, message: f"MCP server `{self.name}` timed out handling `{method.text()}`" };
+            }
+            tool_builtins::wait_fds(&[self.proc.stdout_fd, self.proc.stderr_fd], 1, (deadline - now).min(50));
+        }
+    }
+
+    // One request: its result, or an error naming the method.
+    pub fn request<F: FnMut() -> bool>(&mut self, method: &str, params: json::Value, timeout_ms: u64, cancel: &mut F) -> McpError!json::Value {
+        (id, line) := self.proto.request(method, params);
+        self.write_line(&line)?;
+        r := self.await_response(id, method.bytes(), tool_builtins::now_ms() + timeout_ms, cancel)?;
+        if let Some(e) = r.error.as_ref() {
+            text := json::to_text(e);
+            return failed(f"MCP server `{self.name}` returned an error for {method}: {truncate_text(text.bytes(), ERROR_TEXT_BYTES)}".bytes());
+        }
+        match r.result {
+            Some(v) => v,
+            None => failed(b"MCP response is missing result")
+        }
+    }
+
+    // Kills the process group, reaps it and closes the pipes. Idempotent.
+    pub fn close(&mut self) {
+        if !self.running {
+            return;
+        }
+        self.drain_stderr();
+        tool_builtins::terminate(&self.proc, 200);
+        tool_builtins::close_fd(self.proc.stdin_fd);
+        tool_builtins::close_fd(self.proc.stdout_fd);
+        tool_builtins::close_fd(self.proc.stderr_fd);
+        self.proc = idle_proc();
+        self.running = false;
+        self.out_buf = u8[];
+        self.err_buf = u8[];
+    }
+}
+
+// ---------- handshake and discovery ----------
+
+pub struct ListedTool {
+    pub name: string,
+    pub description: string,
+    pub input_schema: json::Value
+}
+
+fn probe<F: FnMut() -> bool>(conn: &mut McpServerConn, version: &[u8], cancel: &mut F) -> ModernProbe {
+    (id, line) := conn.proto.discover(version);
+    match conn.write_line(&line) {
+        e: McpError => {
+            return ModernProbe::Fallback;
+        },
+        _ => {}
+    }
+    match conn.await_response(id, b"server/discover", tool_builtins::now_ms() + PROBE_TIMEOUT_MS, cancel) {
+        r: McpResponse => classify_discover(&r),
+        e: McpError => ModernProbe::Fallback
+    }
+}
+
+fn start_legacy(spec: &McpServerSpec) -> McpError!McpServerConn {
+    mut conn := McpServerConn::spawn(spec)?;
+    conn.proto.mode = McpMode::Legacy;
+    mut never := || false;
+    (id, line) := conn.proto.initialize();
+    mut problem := "".to_string();
+    mut fault := McpFault::Failed;
+    match conn.write_line(&line) {
+        e: McpError => {
+            problem = e.message;
+            fault = e.fault;
+        },
+        _ => {
+            match conn.await_response(id, b"initialize", tool_builtins::now_ms() + REQUEST_TIMEOUT_MS, &mut never) {
+                r: McpResponse => {
+                    if let Some(e) = r.error.as_ref() {
+                        problem = f"MCP server `{spec.name}` returned an error for initialize: {truncate_text(json::to_text(e).bytes(), ERROR_TEXT_BYTES)}";
+                    }
+                },
+                e: McpError => {
+                    problem = e.message;
+                    fault = e.fault;
+                }
+            }
+        }
+    }
+    if problem.len() != 0 {
+        conn.close();
+        return McpError { fault: fault, message: f"failed to initialize MCP server `{spec.name}`: {problem}" };
+    }
+    note := conn.proto.notify("notifications/initialized", jobj(json::Member[]));
+    conn.write_line(&note)?;
+    conn
+}
+
+// Launches and handshakes one server (see the module comment for the negotiation).
+pub fn start_server(spec: &McpServerSpec) -> McpError!McpServerConn {
+    if spec.config_error.len() != 0 {
+        return failed(f"MCP server `{spec.name}` is misconfigured: {spec.config_error}".bytes());
+    }
+    if let Some(mode) = env_value(spec, b"BORG_MCP_PROTOCOL") {
+        if mode == "legacy" {
+            return start_legacy(spec);
+        }
+        if mode != "auto" {
+            return failed(f"MCP server `{spec.name}` has invalid BORG_MCP_PROTOCOL `{mode}`; expected auto or legacy".bytes());
+        }
+    }
+    mut never := || false;
+    mut conn := McpServerConn::spawn(spec)?;
+    match probe(&mut conn, CURRENT_PROTOCOL_VERSION.bytes(), &mut never) {
+        .Ready(v) => {
+            conn.proto.mode = McpMode::Modern(v);
+            return conn;
+        },
+        .Unsupported(supported) => {
+            let Some(version) = select_modern_version(&supported) else {
+                conn.close();
+                return failed(f"MCP server `{spec.name}` supports no mutually compatible modern protocol version".bytes());
+            };
+            match probe(&mut conn, version.bytes(), &mut never) {
+                .Ready(v) => {
+                    conn.proto.mode = McpMode::Modern(v);
+                    return conn;
+                },
+                _ => {
+                    conn.close();
+                    return failed(f"MCP server `{spec.name}` rejected the negotiated protocol version `{version}`".bytes());
+                }
+            }
+        },
+        .Fallback => {
+            conn.close();
+            return start_legacy(spec);
+        }
+    }
+}
+
+// Appends one `tools/list` page; answers its `nextCursor` ("" on the last page).
+fn tools_page(result: &json::Value, tools: &mut ListedTool[]) -> McpError!string {
+    list := result.get(b"tools") ?? return failed(b"MCP tools/list response is missing tools");
+    items := list.as_array() ?? return failed(b"MCP tools/list response is missing tools");
+    for t in items {
+        name := get_str(t, b"name");
+        if name.bytes().trim().len() == 0 {
+            return failed(b"MCP tool is missing a nonempty name");
+        }
+        mut schema := jobj(json::Member[jm("type", jstr(b"object")), jm("properties", jobj(json::Member[]))]);
+        if let Some(s) = t.get(b"inputSchema") {
+            schema = clone_value(s);
+        }
+        tools.push(ListedTool { name: name, description: get_str(t, b"description"), input_schema: schema });
+    }
+    let Some(next) = result.get(b"nextCursor") else {
+        return "".to_string();
+    };
+    if next.is_null() {
+        return "".to_string();
+    }
+    c := next.as_str() ?? return failed(b"MCP tools/list returned an invalid pagination cursor");
+    if c.len() == 0 {
+        return failed(b"MCP tools/list returned an invalid pagination cursor");
+    }
+    c.text()
+}
+
+// `tools/list` across pages: at most 100 pages under one 120 s deadline, a repeated cursor is an
+// error.
+pub fn list_tools(conn: &mut McpServerConn) -> McpError!ListedTool[] {
+    deadline := tool_builtins::now_ms() + REQUEST_TIMEOUT_MS;
+    mut never := || false;
+    mut tools := ListedTool[];
+    mut cursors := string[];
+    mut cursor := "".to_string();
+    for page in MAX_TOOL_PAGES {
+        now := tool_builtins::now_ms();
+        if now >= deadline {
+            return McpError { fault: McpFault::Timeout, message: "MCP tool discovery timed out".to_string() };
+        }
+        (id, line) := conn.proto.tools_list(cursor.bytes());
+        conn.write_line(&line)?;
+        r := conn.await_response(id, b"tools/list", deadline, &mut never)?;
+        if let Some(e) = r.error.as_ref() {
+            return failed(f"MCP server `{conn.name}` returned an error for tools/list: {truncate_text(json::to_text(e).bytes(), ERROR_TEXT_BYTES)}".bytes());
+        }
+        let Some(result) = r.result else {
+            return failed(b"MCP response is missing result");
+        };
+        next := tools_page(&result, &mut tools)?;
+        if next.len() == 0 {
+            return tools;
+        }
+        if cursors.contains(&next) {
+            return failed(b"MCP tools/list repeated a pagination cursor");
+        }
+        cursors.push(next.text());
+        cursor = next;
+    }
+    failed(b"MCP tools/list exceeded 100 pages")
+}
+
+// ---------- runtime ----------
+
+pub struct McpImage {
+    pub media_type: string,
+    pub data_base64: string
+}
+
+// A `tools/call` outcome: the result JSON with image blocks lifted into `images`, or (when !ok)
+// the error text.
+pub struct McpCallResult {
+    pub ok: bool,
+    pub content: string,
+    pub images: McpImage[]
+}
+
+fn call_error(message: &[u8]) -> McpCallResult {
+    McpCallResult { ok: false, content: message.text(), images: McpImage[] }
+}
+
+struct McpTool {
+    full_name: string,
+    wire_name: string,
+    server: u64,
+    description: string,
+    input_schema: json::Value
+}
+
+struct StartupFailure {
+    key: u64,
+    server: string,
+    error: string,
+    at_ms: u64
+}
+
+struct McpSlot {
+    spec: McpServerSpec,
+    key: u64,
+    conn: McpServerConn,
+    // The last startup or transport error ("" while healthy).
+    error: string
+}
+
+// The external MCP servers of one daemon.
+pub struct McpRuntime {
+    slots: McpSlot[],
+    tools: McpTool[],
+    failures: StartupFailure[]
+}
+
+fn copy_spec(s: &McpServerSpec) -> McpServerSpec {
+    McpServerSpec {
+        name: s.name.text(),
+        enabled: s.enabled,
+        command: s.command.text(),
+        args: s.args.iter().map(|a| a.text()).collect(),
+        env_keys: s.env_keys.iter().map(|a| a.text()).collect(),
+        env_vals: s.env_vals.iter().map(|a| a.text()).collect(),
+        allowed_tools: s.allowed_tools.iter().map(|a| a.text()).collect(),
+        config_error: s.config_error.text(),
+    }
+}
+
+// The text blocks of an `isError: true` result, joined by newlines.
+fn error_text(result: &json::Value) -> string {
+    mut parts := string[];
+    if let Some(content) = result.get(b"content") {
+        if let Some(blocks) = content.as_array() {
+            for b in blocks {
+                if let Some(t) = b.get(b"text") {
+                    if let Some(s) = t.as_str() {
+                        parts.push(s.text());
+                    }
+                }
+            }
+        }
+    }
+    parts.join(b"\n")
+}
+
+// Moves `{type: "image", data, mimeType}` content blocks out of `result` into `images`.
+fn lift_images(result: &json::Value, images: &mut McpImage[]) -> json::Value {
+    let Some(members) = result.as_object() else {
+        return clone_value(result);
+    };
+    mut out := json::Member[];
+    for m in members {
+        mut kept := json::Value[];
+        let Some(blocks) = m.value.as_array() else {
+            out.push(json::Member { key: m.key.text(), value: clone_value(&m.value) });
+            continue;
+        };
+        if m.key != "content" {
+            out.push(json::Member { key: m.key.text(), value: clone_value(&m.value) });
+            continue;
+        }
+        for b in blocks {
+            if get_str(b, b"type") == "image" {
+                if let Some(data) = b.get(b"data") {
+                    if let Some(mime) = b.get(b"mimeType") {
+                        if data.as_str().is_some() && mime.as_str().is_some() {
+                            images.push(McpImage { media_type: get_str(b, b"mimeType"), data_base64: get_str(b, b"data") });
+                            continue;
+                        }
+                    }
+                }
+            }
+            kept.push(clone_value(b));
+        }
+        out.push(jm("content", json::Value::Array(kept)));
+    }
+    json::Value::Object(out)
+}
+
+fn same_spec(a: &McpServerSpec, b: &McpServerSpec) -> bool {
+    (spec_key(a) == spec_key(b)) && (a.enabled == b.enabled) && (a.allowed_tools.join(b"\n") == b.allowed_tools.join(b"\n")) && (a.config_error == b.config_error)
+}
+
+impl Drop for McpServerConn {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl McpRuntime {
+    pub fn new(specs: McpServerSpec[]) -> McpRuntime {
+        mut rt := McpRuntime { slots: McpSlot[], tools: McpTool[], failures: StartupFailure[] };
+        rt.install(specs);
+        rt
+    }
+
+    fn install(&mut self, specs: McpServerSpec[]) {
+        for s in specs {
+            key := spec_key(&s);
+            conn := McpServerConn::idle(s.name.bytes());
+            self.slots.push(McpSlot { spec: s, key: key, conn: conn, error: "".to_string() });
+        }
+    }
+
+    // Adopts a new server set when it differs from the current one, stopping the old children.
+    // Remembered startup failures survive, so an unchanged failing spec stays in its cooldown.
+    pub fn reconfigure(&mut self, specs: McpServerSpec[]) {
+        mut same := specs.len() == self.slots.len();
+        if same {
+            for i, s in &specs {
+                if !same_spec(s, &self.slots[i].spec) {
+                    same = false;
+                }
+            }
+        }
+        if same {
+            return;
+        }
+        self.shutdown();
+        self.slots = McpSlot[];
+        self.tools = McpTool[];
+        self.install(specs);
+    }
+
+    fn remembered(&self, key: u64, now_ms: u64) -> string? {
+        for f in &self.failures {
+            if f.key != key {
+                continue;
+            }
+            mut age: u64 = 0;
+            if now_ms > f.at_ms {
+                age = now_ms - f.at_ms;
+            }
+            if age >= STARTUP_FAILURE_COOLDOWN_MS {
+                return None;
+            }
+            return Some(f"{f.error} (recorded {age / 1000}s ago; not relaunched again until {(STARTUP_FAILURE_COOLDOWN_MS - age) / 1000}s from now)");
+        }
+        None
+    }
+
+    fn forget(&mut self, key: u64) {
+        mut i: u64 = 0;
+        while i < self.failures.len() {
+            if self.failures[i].key == key {
+                self.failures.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn remember(&mut self, key: u64, server: &[u8], error: &[u8], now_ms: u64) {
+        self.forget(key);
+        while self.failures.len() >= MAX_REMEMBERED_FAILURES {
+            mut oldest: u64 = 0;
+            for i, f in &self.failures {
+                if f.at_ms < self.failures[oldest].at_ms {
+                    oldest = i;
+                }
+            }
+            self.failures.remove(oldest);
+        }
+        self.failures.push(StartupFailure { key: key, server: server.text(), error: error.text(), at_ms: now_ms });
+    }
+
+    fn drop_tools(&mut self, server: u64) {
+        mut i: u64 = 0;
+        while i < self.tools.len() {
+            if self.tools[i].server == server {
+                self.tools.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    // Handshakes slot `i` and registers its allowed tools; a duplicate full name fails the server.
+    fn launch(&mut self, i: u64) -> McpError!() {
+        mut conn := start_server(&self.slots[i].spec)?;
+        listed := list_tools(&mut conn)?;
+        mut added := McpTool[];
+        for t in listed {
+            full := external_tool_name(self.slots[i].spec.name.bytes(), t.name.bytes());
+            if !tool_allowed(&self.slots[i].spec, full.bytes(), t.name.bytes()) {
+                continue;
+            }
+            mut duplicate := false;
+            for x in &self.tools {
+                if x.full_name == full {
+                    duplicate = true;
+                }
+            }
+            for x in &added {
+                if x.full_name == full {
+                    duplicate = true;
+                }
+            }
+            if duplicate {
+                return failed(f"duplicate MCP tool name `{full}`".bytes());
+            }
+            added.push(McpTool { full_name: full, wire_name: t.name, server: i, description: t.description, input_schema: t.input_schema });
+        }
+        for t in added {
+            self.tools.push(t);
+        }
+        self.slots[i].conn = conn;
+        ()
+    }
+
+    fn start_slot(&mut self, i: u64, now_ms: u64) {
+        key := self.slots[i].key;
+        if let Some(why) = self.remembered(key, now_ms) {
+            self.slots[i].error = why;
+            return;
+        }
+        self.slots[i].conn.close();
+        self.drop_tools(i);
+        match self.launch(i) {
+            e: McpError => {
+                error := truncate_text(e.message.bytes(), 2048);
+                name := self.slots[i].spec.name.text();
+                self.remember(key, name.bytes(), error.bytes(), now_ms);
+                self.slots[i].error = error;
+            },
+            _ => {
+                self.slots[i].error = "".to_string();
+                self.forget(key);
+            }
+        }
+    }
+
+    // Starts every enabled server that is not running and not inside its failure cooldown.
+    pub fn ensure_started(&mut self, now_ms: u64) {
+        for i in self.slots.len() {
+            if self.slots[i].spec.enabled && !self.slots[i].conn.is_running() {
+                self.start_slot(i, now_ms);
+            }
+        }
+    }
+
+    // Model-facing definitions of every exposed tool (starting servers on first use).
+    pub fn tool_schemas(&mut self, now_ms: u64) -> rt_context::ToolSchema[] {
+        self.ensure_started(now_ms);
+        mut out := rt_context::ToolSchema[];
+        for t in &self.tools {
+            out.push(rt_context::ToolSchema { name: t.full_name.text(), description: t.description.text(), input_schema_json: json::to_text(&t.input_schema) });
+        }
+        out
+    }
+
+    // Code Mode `mcp_tools`: `[{name, description, input_schema}]`.
+    pub fn tools_list_json(&mut self, now_ms: u64) -> string {
+        self.ensure_started(now_ms);
+        mut out := json::Value[];
+        for t in &self.tools {
+            out.push(jobj(json::Member[jm("name", jstr(t.full_name.bytes())), jm("description", jstr(t.description.bytes())), jm("input_schema", clone_value(&t.input_schema))]));
+        }
+        json::to_text(&json::Value::Array(out))
+    }
+
+    pub fn call_tool(&mut self, full_name: &[u8], args_json: &[u8], now_ms: u64) -> McpCallResult {
+        mut never := || false;
+        self.call_tool_with(full_name, args_json, now_ms, &mut never)
+    }
+
+    fn missing_tool(&self, full_name: &[u8], canonical: &string) -> McpCallResult {
+        for s in &self.slots {
+            prefix := external_tool_name(s.spec.name.bytes(), b"");
+            if (s.error.len() != 0) && canonical.bytes().starts_with(prefix.bytes()) {
+                return call_error(f"MCP server `{s.spec.name}` is unavailable, so `{full_name.text()}` cannot run: {s.error}".bytes());
+            }
+        }
+        call_error(f"unknown MCP tool `{full_name.text()}`".bytes())
+    }
+
+    // Daemon tool calls and Code Mode `mcp_call`. `cancel` is polled while waiting; a cancelled
+    // call restarts its server. A server that hung up is restarted on next use.
+    pub fn call_tool_with<F: FnMut() -> bool>(&mut self, full_name: &[u8], args_json: &[u8], now_ms: u64, cancel: &mut F) -> McpCallResult {
+        self.ensure_started(now_ms);
+        mut arguments := jobj(json::Member[]);
+        if args_json.trim().len() != 0 {
+            arguments = json::parse(args_json) ?? return call_error(b"MCP tool arguments are not valid JSON");
+            if arguments.as_object().is_none() {
+                return call_error(b"MCP tool arguments must be a JSON object");
+            }
+        }
+        canonical := normalize_tool_name(full_name);
+        mut found: u64? = None;
+        for k, t in &self.tools {
+            if (found.is_none()) && (t.full_name.bytes() == full_name) {
+                found = Some(k);
+            }
+        }
+        for k, t in &self.tools {
+            if (found.is_none()) && (t.full_name == canonical) {
+                found = Some(k);
+            }
+        }
+        let Some(k) = found else {
+            return self.missing_tool(full_name, &canonical);
+        };
+        server := self.tools[k].server;
+        wire := self.tools[k].wire_name.text();
+        params := jobj(json::Member[jm("name", jstr(wire.bytes())), jm("arguments", arguments)]);
+        outcome := self.slots[server].conn.request("tools/call", params, REQUEST_TIMEOUT_MS, cancel);
+        match outcome {
+            result: json::Value => {
+                if let Some(flag) = result.get(b"isError") {
+                    if flag.as_bool() ?? false {
+                        text := error_text(&result);
+                        return call_error(f"MCP tool `{wire}` failed: {truncate_text(text.bytes(), ERROR_TEXT_BYTES)}".bytes());
+                    }
+                }
+                mut images := McpImage[];
+                lifted := lift_images(&result, &mut images);
+                McpCallResult { ok: true, content: json::to_text(&lifted), images: images }
+            },
+            e: McpError => {
+                match e.fault {
+                    .Cancelled => {
+                        key := self.slots[server].key;
+                        self.forget(key);
+                        self.start_slot(server, now_ms);
+                    },
+                    .Closed => {
+                        self.slots[server].conn.close();
+                        self.slots[server].error = e.message.text();
+                    },
+                    _ => {}
+                }
+                call_error(e.message.bytes())
+            }
+        }
+    }
+
+    // Settings / diagnostics view; never starts anything.
+    pub fn status_json(&self, now_ms: u64) -> string {
+        mut servers := json::Value[];
+        for idx, s in &self.slots {
+            mut tools: u64 = 0;
+            for t in &self.tools {
+                if t.server == idx {
+                    tools += 1;
+                }
+            }
+            mut state := "not_started";
+            if !s.spec.enabled {
+                state = "disabled";
+            } else if s.conn.is_running() {
+                state = "running";
+            } else if s.error.len() != 0 {
+                state = "failed";
+            }
+            mut members := json::Member[jm("name", jstr(s.spec.name.bytes())), jm("enabled", json::Value::Bool(s.spec.enabled)), jm("state", jstr(state.bytes())), jm("tools", json::Value::Int(tools.i64()))];
+            if s.conn.is_running() {
+                members.push(jm("protocol", jstr(s.conn.proto.version().bytes())));
+                members.push(jm("pid", json::Value::Int(s.conn.pid().i64())));
+            }
+            mut error := s.error.text();
+            if !s.conn.is_running() {
+                if let Some(why) = self.remembered(s.key, now_ms) {
+                    error = why;
+                }
+            }
+            if error.len() != 0 {
+                members.push(jm("error", jstr(error.bytes())));
+            }
+            servers.push(jobj(members));
+        }
+        json::to_text(&jobj(json::Member[jm("servers", json::Value::Array(servers)), jm("tools", json::Value::Int(self.tools.len().i64()))]))
+    }
+
+    // Kills every server child.
+    pub fn shutdown(&mut self) {
+        for i in self.slots.len() {
+            self.slots[i].conn.close();
+        }
+    }
+}
