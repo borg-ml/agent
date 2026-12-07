@@ -1604,8 +1604,14 @@ async fn run_borg_provider_turn(
                         terminal_seen = true;
                         break;
                     }
-                    Some(AgentTurnControl::Steer { text, attachments, admission, ack, .. }) => {
-                        let steer = borg_provider::provider::AntigravitySteer { text, attachments, admission, ack };
+                    Some(AgentTurnControl::Steer { text, attachments, admission, human, preempt, ack, .. }) => {
+                        let steer = borg_provider::provider::AntigravitySteer {
+                            text,
+                            attachments,
+                            admission,
+                            preempt: human || preempt,
+                            ack,
+                        };
                         if let Err(error) = steer_tx.try_send(steer) {
                             let _ = error.into_inner().ack.send(Err("Antigravity is not accepting another steer yet".into()));
                         }

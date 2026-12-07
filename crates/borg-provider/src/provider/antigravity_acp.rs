@@ -1,5 +1,6 @@
 //! Agent delegation via Google's supported ACP interface.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -17,6 +18,10 @@ pub struct AntigravitySteer {
     pub text: String,
     pub attachments: Vec<PathBuf>,
     pub admission: SteerAdmission,
+    /// When `true` (e.g. a human mid-turn steer), cancel the active ACP prompt immediately.
+    /// When `false` (e.g. subagent or background team messages), let the active prompt finish
+    /// cleanly instead of interrupting it mid-stream, then send the steer as the next prompt.
+    pub preempt: bool,
     pub ack: oneshot::Sender<Result<(), String>>,
 }
 
@@ -276,20 +281,30 @@ async fn stream_prompt(
     // subsequent `session/prompt` history on the same ACP session.
     let mut step_text = String::new();
     let mut step_segment_break = false;
-    let mut steering: Option<(AntigravitySteer, tokio::time::Instant)> = None;
+    let mut queued_steers: VecDeque<AntigravitySteer> = VecDeque::new();
+    let mut cancel_deadline: Option<tokio::time::Instant> = None;
+    let mut steers_open = true;
     loop {
-        let cancel_deadline = steering.as_ref().map(|(_, deadline)| *deadline);
         let message = tokio::select! {
             message = acp.read() => message?,
-            Some(steer) = steers.recv(), if steering.is_none() => {
-                if steer.admission.is_recalled() {
-                    let _ = steer.ack.send(Err("steer was recalled".into()));
+            steer = steers.recv(), if steers_open => match steer {
+                Some(steer) => {
+                    if steer.admission.is_recalled() {
+                        let _ = steer.ack.send(Err("steer was recalled".into()));
+                        continue;
+                    }
+                    if steer.preempt && cancel_deadline.is_none() {
+                        acp.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session_id}})).await?;
+                        cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(10));
+                    }
+                    queued_steers.push_back(steer);
                     continue;
                 }
-                acp.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session_id}})).await?;
-                steering = Some((steer, tokio::time::Instant::now() + Duration::from_secs(10)));
-                continue;
-            }
+                None => {
+                    steers_open = false;
+                    continue;
+                }
+            },
             () = async { tokio::time::sleep_until(cancel_deadline.expect("guarded")).await }, if cancel_deadline.is_some() => {
                 bail!("Antigravity did not finish cancelling its prompt; the steer was not delivered");
             }
@@ -391,29 +406,42 @@ async fn stream_prompt(
                 let result = acp_result(message, "session/prompt")?;
                 let canceled_reply = std::mem::take(&mut step_text);
                 step_segment_break = false;
-                if let Some((steer, _)) = steering.take() {
+                let was_cancelling = cancel_deadline.take().is_some();
+                let mut accepted_texts = Vec::new();
+                let mut accepted_attachments = Vec::new();
+                let mut accepted_acks = Vec::new();
+                while let Some(steer) = queued_steers.pop_front() {
+                    if steer.admission.accept() {
+                        accepted_texts.push(steer.text);
+                        accepted_attachments.extend(steer.attachments);
+                        accepted_acks.push(steer.ack);
+                    } else {
+                        let _ = steer.ack.send(Err("steer was recalled".into()));
+                    }
+                }
+                if !accepted_acks.is_empty() {
                     // The old prompt has stopped: ACP does not allow overlapping prompts.
                     close_text_segment(events, &mut text).await?;
-                    if steer.admission.accept() {
-                        prompt_id += 1;
-                        let prompt = if result["stopReason"] != "end_turn" {
-                            steer_prompt_with_canceled_reply(steer.text, &canceled_reply)
-                        } else {
-                            steer.text
-                        };
-                        acp.send(prompt_request(
-                            prompt_id,
-                            session_id,
-                            prompt,
-                            steer.attachments,
-                            supports_images,
-                        ))
-                        .await?;
-                        let _ = steer.ack.send(Ok(()));
-                        continue;
+                    prompt_id += 1;
+                    let combined = accepted_texts.join("\n\n");
+                    let prompt = if result["stopReason"] != "end_turn" {
+                        steer_prompt_with_canceled_reply(combined, &canceled_reply)
+                    } else {
+                        combined
+                    };
+                    acp.send(prompt_request(
+                        prompt_id,
+                        session_id,
+                        prompt,
+                        accepted_attachments,
+                        supports_images,
+                    ))
+                    .await?;
+                    for ack in accepted_acks {
+                        let _ = ack.send(Ok(()));
                     }
-                    let _ = steer.ack.send(Err("steer was recalled".into()));
-                } else {
+                    continue;
+                } else if !was_cancelling {
                     ensure!(
                         result["stopReason"] == "end_turn",
                         "Antigravity ended the turn: {}",
@@ -616,6 +644,7 @@ mod tests {
                     text: "Change direction".into(),
                     attachments: vec![],
                     admission: admission.clone(),
+                    preempt: true,
                     ack,
                 })
                 .await
@@ -826,6 +855,7 @@ mod tests {
                     text: "aligned".into(),
                     attachments: vec![],
                     admission: SteerAdmission::pending(),
+                    preempt: true,
                     ack,
                 })
                 .await
@@ -846,6 +876,104 @@ mod tests {
                 .respond(&json!(6), json!({"stopReason":"end_turn"}))
                 .await
                 .unwrap();
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run, drive) })
+                .await
+                .unwrap();
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_non_preemptive_steer_waits_for_end_turn_without_cancelling() {
+        let (client, server) = tokio::io::duplex(4096);
+        let peer = |stream| {
+            let (read, write) = tokio::io::split(stream);
+            Acp {
+                input: write,
+                output: BufReader::new(read).lines(),
+            }
+        };
+        let mut acp = peer(client);
+        let mut server = peer(server);
+        let (events, mut received) = mpsc::channel(16);
+        let (_approval_tx, mut approvals) = mpsc::channel(1);
+        let (steer_tx, mut steers) = mpsc::channel(4);
+        let run = stream_prompt(
+            &mut acp,
+            "same-session",
+            5,
+            true,
+            &events,
+            &mut approvals,
+            &mut steers,
+        );
+        let drive = async {
+            server
+                .send(json!({"jsonrpc":"2.0","method":"session/update","params":{
+                    "sessionId":"same-session", "update":{"sessionUpdate":"agent_message_chunk","content":{"text":"All"}}
+                }}))
+                .await
+                .unwrap();
+            assert!(matches!(received.recv().await, Some(ChatStreamEvent::Delta(s)) if s == "All"));
+            let (ack, mut receipt) = oneshot::channel();
+            let admission = SteerAdmission::pending();
+            steer_tx
+                .send(AntigravitySteer {
+                    text: "Subagent finished its review.".into(),
+                    attachments: vec![],
+                    admission: admission.clone(),
+                    preempt: false,
+                    ack,
+                })
+                .await
+                .unwrap();
+            // Non-preemptive agent message must NOT send session/cancel; active generation continues.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), server.read())
+                    .await
+                    .is_err(),
+                "non-preemptive steer must not cancel an active ACP prompt"
+            );
+            assert!(receipt.try_recv().is_err());
+            assert!(!admission.is_accepted());
+            server
+                .send(json!({"jsonrpc":"2.0","method":"session/update","params":{
+                    "sessionId":"same-session", "update":{"sessionUpdate":"agent_message_chunk","content":{"text":" four workers are live."}}
+                }}))
+                .await
+                .unwrap();
+            assert!(
+                matches!(received.recv().await, Some(ChatStreamEvent::Delta(s)) if s == " four workers are live.")
+            );
+            server
+                .respond(&json!(5), json!({"stopReason":"end_turn"}))
+                .await
+                .unwrap();
+            let prompt = server.read().await.unwrap();
+            assert_eq!(
+                prompt,
+                prompt_request(6, "same-session", "Subagent finished its review.".into(), vec![], true)
+            );
+            assert!(receipt.await.unwrap().is_ok());
+            assert!(admission.is_accepted());
+            assert!(
+                matches!(received.recv().await, Some(ChatStreamEvent::Narration { text }) if text == "All four workers are live.")
+            );
+            server
+                .send(json!({"jsonrpc":"2.0","method":"session/update","params":{
+                    "sessionId":"same-session", "update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Noted."}}
+                }}))
+                .await
+                .unwrap();
+            server
+                .respond(&json!(6), json!({"stopReason":"end_turn"}))
+                .await
+                .unwrap();
+            assert!(matches!(received.recv().await, Some(ChatStreamEvent::Delta(s)) if s == "Noted."));
+            assert!(
+                matches!(received.recv().await, Some(ChatStreamEvent::Done { final_text, .. }) if final_text == "All four workers are live.Noted.")
+            );
         };
         let (result, ()) =
             tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run, drive) })
