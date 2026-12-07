@@ -1,0 +1,740 @@
+// Persistent Python Code Mode worker supervisor: runs `python3 -B python/borg_worker.py` with its
+// stdin/stdout as the control pair (python/protocol.py frames: 4-byte big-endian length + UTF-8
+// JSON object, 16 MiB cap), keeps the namespace alive across `eval` calls, serves the worker's
+// `host_call`s (builtin tools through tool_builtins, checkpoints here, anything else through a
+// caller handler), enforces timeouts (soft `cancel` frame, then a process-group kill and a lazy
+// respawn reported as `namespace_reset`), and shuts down without leaving processes behind.
+module tool_codemode;
+use ffi_sys;
+use tool_builtins;
+use json;
+use strings;
+
+pub const MAX_FRAME: u64 = 16 * 1024 * 1024;
+pub const STDERR_LOG_BYTES: u64 = 64 * 1024;
+pub const DEFAULT_EVAL_TIMEOUT_MS: u64 = 120000;
+
+pub struct WorkerConfig {
+    pub python: string,
+    // Path of python/borg_worker.py.
+    pub script: string,
+    // Working directory of the worker (the workspace root).
+    pub cwd: string,
+    pub hello_timeout_ms: u64,
+    // How long a cancelled cell may take to unwind before the worker is killed.
+    pub cancel_grace_ms: u64
+}
+
+pub fn default_config(script: &[u8], cwd: &[u8]) -> WorkerConfig {
+    WorkerConfig {
+        python: "python3".to_string(),
+        script: script.text(),
+        cwd: cwd.text(),
+        hello_timeout_ms: 15000,
+        cancel_grace_ms: 1000,
+    }
+}
+
+// The caller's answer to a host operation the supervisor does not serve itself.
+pub enum HostReply {
+    Unhandled,
+    Ok(json::Value),
+    Err(string)
+}
+
+pub struct EvalOutcome {
+    pub ok: bool,
+    pub value: json::Value,
+    pub stdout: string,
+    pub stderr: string,
+    pub error: string,
+    pub error_type: string,
+    pub cancelled: bool,
+    pub timed_out: bool,
+    // The worker was killed during this call.
+    pub worker_killed: bool,
+    // The namespace this call ran in (or will next run in) is not the one earlier calls built.
+    pub namespace_reset: bool,
+    pub duration_ms: u64,
+    pub execution_count: u64,
+    pub rss_bytes: u64,
+    pub host_calls: u64,
+    // Pre-edit captures of files the cell wrote or edited through the host.
+    pub captures: tool_builtins::PreEditCapture[]
+}
+
+pub struct ShutdownReport {
+    // The worker answered `shutdown` and exited 0 by itself.
+    pub clean: bool,
+    pub exit_code: i64,
+    pub killed: bool
+}
+
+enum Read {
+    Frame(json::Value),
+    Timeout,
+    Eof,
+    Bad(string)
+}
+
+pub struct CodeWorker {
+    pub config: WorkerConfig,
+    proc: ffi_sys::BorgProc,
+    running: bool,
+    started_before: bool,
+    reset_pending: bool,
+    rbuf: u8[],
+    next_id: u64,
+    pub pid: u64,
+    pub python_version: string,
+    pub checkpoints: json::Member[],
+    pub stderr_log: u8[],
+    stderr_dropped: u64
+}
+
+fn blank_outcome() -> EvalOutcome {
+    EvalOutcome {
+        ok: false,
+        value: json::Value::Null,
+        stdout: "".to_string(),
+        stderr: "".to_string(),
+        error: "".to_string(),
+        error_type: "".to_string(),
+        cancelled: false,
+        timed_out: false,
+        worker_killed: false,
+        namespace_reset: false,
+        duration_ms: 0,
+        execution_count: 0,
+        rss_bytes: 0,
+        host_calls: 0,
+        captures: tool_builtins::PreEditCapture[],
+    }
+}
+
+fn field_str(m: &json::Value, key: &[u8]) -> string {
+    if let Some(v) = m.get(key) {
+        if let Some(s) = v.as_str() {
+            return s.text();
+        }
+    }
+    "".to_string()
+}
+
+fn field_u64(m: &json::Value, key: &[u8]) -> u64 {
+    if let Some(v) = m.get(key) {
+        if let Some(n) = v.as_i64() {
+            if n >= 0 {
+                return n.u64();
+            }
+        }
+    }
+    0
+}
+
+fn field_bool(m: &json::Value, key: &[u8]) -> bool {
+    if let Some(v) = m.get(key) {
+        return v.as_bool() ?? false;
+    }
+    false
+}
+
+fn member(key: &str, v: json::Value) -> json::Member {
+    json::Member { key: key.to_string(), value: v }
+}
+
+pub fn encode_frame(v: &json::Value) -> u8[] {
+    body := json::to_text(v);
+    n := body.len();
+    mut out := u8[];
+    out.push(((n >> 24) & 255).u8());
+    out.push(((n >> 16) & 255).u8());
+    out.push(((n >> 8) & 255).u8());
+    out.push((n & 255).u8());
+    for b in body.bytes() {
+        out.push(b);
+    }
+    out
+}
+
+impl CodeWorker {
+    pub fn new(config: WorkerConfig) -> CodeWorker {
+        CodeWorker {
+            config: config,
+            proc: ffi_sys::BorgProc {
+                id: ffi_sys::BorgProcId { pid: 0, start_ticks: 0, boot_hash: 0 },
+                pgid: -1,
+                stdin_fd: -1,
+                stdout_fd: -1,
+                stderr_fd: -1,
+            },
+            running: false,
+            started_before: false,
+            reset_pending: false,
+            rbuf: u8[],
+            next_id: 0,
+            pid: 0,
+            python_version: "".to_string(),
+            checkpoints: json::Member[],
+            stderr_log: u8[],
+            stderr_dropped: 0,
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    // Spawns the worker and waits for its `hello`. A no-op while running.
+    pub fn start(&mut self) -> tool_builtins::ToolError!() {
+        if self.running {
+            return ();
+        }
+        argv := string[self.config.python.text(), "-B", self.config.script.text()];
+        p := tool_builtins::spawn(&argv, self.config.cwd.bytes(), true)?;
+        self.pid = p.id.pid.u64();
+        self.proc = p;
+        self.running = true;
+        self.rbuf = u8[];
+        if self.started_before {
+            self.reset_pending = true;
+        }
+        self.started_before = true;
+        deadline := tool_builtins::now_ms() + self.config.hello_timeout_ms;
+        loop {
+            match self.read_frame(deadline) {
+                .Frame(m) => {
+                    if field_str(&m, b"type") == "hello" {
+                        self.python_version = field_str(&m, b"python");
+                        return ();
+                    }
+                },
+                .Timeout => {
+                    self.kill();
+                    return tool_builtins::ToolError::Io(
+                        "Code Mode worker did not say hello".to_string()
+                    );
+                },
+                .Eof => {
+                    self.kill();
+                    return tool_builtins::ToolError::Io(
+                        f"Code Mode worker exited at startup: {self.stderr_log.to_text_lossy()}"
+                    );
+                },
+                .Bad(e) => {
+                    self.kill();
+                    return tool_builtins::ToolError::Io(f"Code Mode worker protocol error: {e}");
+                }
+            }
+        }
+    }
+
+    // The worker's resident set size, 0 when it is not running.
+    pub fn rss_bytes(&self) -> u64 {
+        if !self.running {
+            return 0;
+        }
+        mut n: i64 = 0;
+        unsafe {
+            n = ffi_sys::borg_proc_rss_bytes(self.proc.id);
+        }
+        if n < 0 {
+            return 0;
+        }
+        n.u64()
+    }
+
+    // The worker's process group id (-1 before the first start).
+    pub fn pgid(&self) -> i64 {
+        self.proc.pgid
+    }
+
+    fn send(&mut self, v: &json::Value) -> bool {
+        frame := encode_frame(v);
+        if frame.len() > MAX_FRAME + 4 {
+            return false;
+        }
+        tool_builtins::write_all_fd(self.proc.stdin_fd, &frame)
+    }
+
+    fn drain_stderr(&mut self) {
+        tool_builtins::drain_fd(
+            self.proc.stderr_fd,
+            &mut self.stderr_log,
+            STDERR_LOG_BYTES,
+            &mut self.stderr_dropped
+        );
+    }
+
+    // The next frame from the worker, waiting until `deadline` (monotonic ms).
+    fn read_frame(&mut self, deadline: u64) -> Read {
+        loop {
+            if self.rbuf.len() >= 4 {
+                b := &self.rbuf;
+                n := (b[0].u64() << 24) | (b[1].u64() << 16) | (b[2].u64() << 8) | b[3].u64();
+                if n > MAX_FRAME {
+                    return Read::Bad(f"incoming frame of {n} bytes exceeds the limit");
+                }
+                if self.rbuf.len() >= 4 + n {
+                    body := self.rbuf[4..4 + n].copy();
+                    self.rbuf = self.rbuf[4 + n..self.rbuf.len()].copy();
+                    match json::parse(&body) {
+                        v: json::Value => {
+                            if v.as_object().is_none() {
+                                return Read::Bad("frame is not a JSON object".to_string());
+                            }
+                            return Read::Frame(v);
+                        },
+                        e: json::Error => {
+                            return Read::Bad(f"frame is not valid JSON: {e.show()}");
+                        }
+                    }
+                }
+            }
+            mut dropped: u64 = 0;
+            open := tool_builtins::drain_fd(
+                self.proc.stdout_fd,
+                &mut self.rbuf,
+                MAX_FRAME + 4 + 65536,
+                &mut dropped
+            );
+            self.drain_stderr();
+            if dropped != 0 {
+                return Read::Bad("control stream overflow".to_string());
+            }
+            if self.rbuf.len() >= 4 {
+                b := &self.rbuf;
+                n := (b[0].u64() << 24) | (b[1].u64() << 16) | (b[2].u64() << 8) | b[3].u64();
+                if (n <= MAX_FRAME) && (self.rbuf.len() >= 4 + n) {
+                    continue;
+                }
+            }
+            if !open {
+                return Read::Eof;
+            }
+            now := tool_builtins::now_ms();
+            if now >= deadline {
+                return Read::Timeout;
+            }
+            tool_builtins::wait_fds(
+                &[self.proc.stdout_fd, self.proc.stderr_fd],
+                1,
+                (deadline - now).min(50)
+            );
+        }
+    }
+
+    // Kills the worker's process group, reaps it and closes the pipes. The next call respawns it
+    // with a fresh namespace.
+    pub fn kill(&mut self) {
+        if !self.running {
+            return;
+        }
+        tool_builtins::terminate(&self.proc, 200);
+        self.close_pipes();
+    }
+
+    fn close_pipes(&mut self) {
+        self.drain_stderr();
+        tool_builtins::close_fd(self.proc.stdin_fd);
+        tool_builtins::close_fd(self.proc.stdout_fd);
+        tool_builtins::close_fd(self.proc.stderr_fd);
+        self.proc.stdin_fd = -1;
+        self.proc.stdout_fd = -1;
+        self.proc.stderr_fd = -1;
+        self.running = false;
+        self.rbuf = u8[];
+    }
+
+    fn next(&mut self, prefix: &str) -> string {
+        self.next_id += 1;
+        f"{prefix}{self.next_id}"
+    }
+
+    // Runs one cell with only the builtin tools and checkpoints served.
+    pub fn eval(
+        &mut self,
+        ctx: &tool_builtins::ToolContext,
+        code: &[u8],
+        timeout_ms: u64
+    ) -> EvalOutcome {
+        mut none := |op: &[u8], args: &json::Value| -> HostReply { HostReply::Unhandled };
+        self.eval_with(ctx, code, timeout_ms, &mut none)
+    }
+
+    // Runs one cell. `fallback` answers host operations other than the builtins and checkpoints
+    // (`borg_tool` calls arrive as ("borg_tool", {name, arguments})).
+    pub fn eval_with < F: FnMut(
+        &[u8],
+        &json::Value
+    ) -> HostReply > (
+        &mut self,
+        ctx: &tool_builtins::ToolContext,
+        code: &[u8],
+        timeout_ms: u64,
+        fallback: &mut F
+    ) -> EvalOutcome {
+        mut out := blank_outcome();
+        started := tool_builtins::now_ms();
+        match self.start() {
+            e: tool_builtins::ToolError => {
+                out.error = e.show();
+                out.error_type = "WorkerStartError".to_string();
+                return out;
+            },
+            _ => {}
+        }
+        out.namespace_reset = self.reset_pending;
+        self.reset_pending = false;
+        id := self.next("e");
+        frame := json::Value::Object(
+            json::Member[
+                member("type", json::Value::Str("eval".to_string())),
+                member("id", json::Value::Str(id.text())),
+                member("code", json::Value::Str(code.to_text_lossy()))
+            ]
+        );
+        if !self.send(&frame) {
+            self.kill();
+            self.reset_pending = true;
+            out.error = "Code Mode worker control channel closed".to_string();
+            out.error_type = "WorkerCrashed".to_string();
+            out.worker_killed = true;
+            out.namespace_reset = true;
+            return out;
+        }
+        mut limit := timeout_ms;
+        if limit == 0 {
+            limit = DEFAULT_EVAL_TIMEOUT_MS;
+        }
+        mut deadline := started + limit;
+        mut cancel_sent := false;
+        loop {
+            match self.read_frame(deadline) {
+                .Frame(m) => {
+                    kind := field_str(&m, b"type");
+                    if kind == "host_call" {
+                        self.serve_host_call(ctx, &m, &mut out, fallback);
+                    } else if (kind == "result") && (field_str(&m, b"id") == id) {
+                        out.ok = field_bool(&m, b"ok");
+                        if let Some(v) = m.get(b"value") {
+                            out.value = clone_value(v);
+                        }
+                        out.stdout = field_str(&m, b"stdout");
+                        out.stderr = field_str(&m, b"stderr");
+                        out.error = field_str(&m, b"error");
+                        out.error_type = field_str(&m, b"error_type");
+                        out.cancelled = field_bool(&m, b"cancelled");
+                        out.execution_count = field_u64(&m, b"execution_count");
+                        out.rss_bytes = field_u64(&m, b"rss_bytes");
+                        break;
+                    }
+                },
+                .Timeout => {
+                    if !cancel_sent {
+                        cancel_sent = true;
+                        out.timed_out = true;
+                        cancel := json::Value::Object(
+                            json::Member[
+                                member("type", json::Value::Str("cancel".to_string())),
+                                member("target", json::Value::Str(id.text()))
+                            ]
+                        );
+                        if self.send(&cancel) {
+                            deadline = tool_builtins::now_ms() + self.config.cancel_grace_ms;
+                            continue;
+                        }
+                    }
+                    self.kill();
+                    self.reset_pending = true;
+                    out.ok = false;
+                    out.worker_killed = true;
+                    out.namespace_reset = true;
+                    out.error_type = "TimeoutError".to_string();
+                    out.error = f"cell exceeded {limit} ms and ignored cancellation; the worker was restarted";
+                    break;
+                },
+                .Eof => {
+                    self.crashed(&mut out, "the Code Mode worker exited");
+                    break;
+                },
+                .Bad(e) => {
+                    self.crashed(&mut out, f"Code Mode protocol error: {e}".bytes());
+                    break;
+                }
+            }
+        }
+        if out.timed_out && out.cancelled && (out.error_type.len() == 0) {
+            out.error_type = "cancelled".to_string();
+        }
+        out.duration_ms = tool_builtins::now_ms() - started;
+        out
+    }
+
+    fn crashed(&mut self, out: &mut EvalOutcome, why: &[u8]) {
+        self.kill();
+        self.reset_pending = true;
+        out.ok = false;
+        out.worker_killed = true;
+        out.namespace_reset = true;
+        out.error_type = "WorkerCrashed".to_string();
+        out.error = f"{why.text()}: {self.stderr_log.to_text_lossy()}";
+    }
+
+    fn serve_host_call < F: FnMut(
+        &[u8],
+        &json::Value
+    ) -> HostReply > (
+        &mut self,
+        ctx: &tool_builtins::ToolContext,
+        m: &json::Value,
+        out: &mut EvalOutcome,
+        fallback: &mut F
+    ) {
+        out.host_calls += 1;
+        call_id := field_str(m, b"id");
+        op := field_str(m, b"operation");
+        empty := json::Value::Object(json::Member[]);
+        args := m.get(b"arguments") ?? &empty;
+        mut reply := HostReply::Unhandled;
+        if op == "borg_tool" {
+            name := field_str(args, b"name");
+            inner := args.get(b"arguments") ?? &empty;
+            if tool_builtins::is_builtin(name.bytes()) {
+                reply = builtin_reply(ctx, name.bytes(), inner, out);
+            } else {
+                reply = fallback(op.bytes(), args);
+            }
+        } else if tool_builtins::is_builtin(op.bytes()) {
+            reply = builtin_reply(ctx, op.bytes(), args, out);
+        } else if op == "runtime_checkpoint" {
+            reply = self.save_checkpoint(args);
+        } else if op == "runtime_restore" {
+            reply = self.restore_checkpoint(args);
+        } else if op == "runtime_status" {
+            reply = HostReply::Ok(
+                json::Value::Object(
+                    json::Member[
+                        member("pid", tool_builtins::jint(self.pid)),
+                        member("rss_bytes", tool_builtins::jint(self.rss_bytes())),
+                        member("checkpoints", tool_builtins::jint(self.checkpoints.len()))
+                    ]
+                )
+            );
+        } else {
+            reply = fallback(op.bytes(), args);
+        }
+        mut ms := json::Member[
+            member("type", json::Value::Str("host_result".to_string())),
+            member("id", json::Value::Str(call_id))
+        ];
+        match reply {
+            .Ok(v) => {
+                ms.push(member("ok", json::Value::Bool(true)));
+                ms.push(member("result", v));
+            },
+            .Err(e) => {
+                ms.push(member("ok", json::Value::Bool(false)));
+                ms.push(member("error", json::Value::Str(e)));
+            },
+            .Unhandled => {
+                ms.push(member("ok", json::Value::Bool(false)));
+                ms.push(
+                    member("error", json::Value::Str(f"host operation `{op}` is not available"))
+                );
+            }
+        }
+        self.send(&json::Value::Object(ms));
+    }
+
+    fn save_checkpoint(&mut self, args: &json::Value) -> HostReply {
+        key := field_str(args, b"key");
+        if key.len() == 0 {
+            return HostReply::Err("runtime_checkpoint needs a non-empty `key`".to_string());
+        }
+        state := args.get(b"state") ?? &json::Value::Null;
+        for c in &mut self.checkpoints {
+            if c.key == key {
+                c.value = clone_value(state);
+                return HostReply::Ok(saved(&key));
+            }
+        }
+        self.checkpoints.push(json::Member { key: key.text(), value: clone_value(state) });
+        HostReply::Ok(saved(&key))
+    }
+
+    fn restore_checkpoint(&self, args: &json::Value) -> HostReply {
+        key := field_str(args, b"key");
+        if key.len() == 0 {
+            mut all := json::Member[];
+            for c in &self.checkpoints {
+                all.push(json::Member { key: c.key.text(), value: clone_value(&c.value) });
+            }
+            return HostReply::Ok(json::Value::Object(all));
+        }
+        for c in &self.checkpoints {
+            if c.key == key {
+                return HostReply::Ok(clone_value(&c.value));
+            }
+        }
+        HostReply::Err(f"no checkpoint named `{key}`")
+    }
+
+    // Sends a `ping`/`stats`/`checkpoint`/`restore`/`reset` command and waits for its result frame.
+    pub fn command(
+        &mut self,
+        kind: &[u8],
+        extra: json::Member[],
+        timeout_ms: u64
+    ) -> tool_builtins::ToolError!json::Value {
+        self.start()?;
+        id := self.next("q");
+        mut ms := json::Member[
+            member("type", json::Value::Str(kind.text())),
+            member("id", json::Value::Str(id.text()))
+        ];
+        for e in extra {
+            ms.push(e);
+        }
+        if !self.send(&json::Value::Object(ms)) {
+            self.kill();
+            self.reset_pending = true;
+            return tool_builtins::ToolError::Io(
+                "Code Mode worker control channel closed".to_string()
+            );
+        }
+        deadline := tool_builtins::now_ms() + timeout_ms;
+        loop {
+            match self.read_frame(deadline) {
+                .Frame(m) => {
+                    if (field_str(&m, b"type") == "result") && (field_str(&m, b"id") == id) {
+                        return m;
+                    }
+                },
+                .Timeout => {
+                    return tool_builtins::ToolError::Io(
+                        f"no answer to `{kind.text()}` within {timeout_ms} ms"
+                    );
+                },
+                .Eof => {
+                    self.kill();
+                    self.reset_pending = true;
+                    return tool_builtins::ToolError::Io("the Code Mode worker exited".to_string());
+                },
+                .Bad(e) => {
+                    self.kill();
+                    self.reset_pending = true;
+                    return tool_builtins::ToolError::Io(f"Code Mode protocol error: {e}");
+                }
+            }
+        }
+    }
+
+    // Asks the worker to exit, waits for it, and kills its process group if it does not.
+    pub fn shutdown(&mut self, timeout_ms: u64) -> ShutdownReport {
+        mut report := ShutdownReport { clean: false, exit_code: -1, killed: false };
+        if !self.running {
+            report.clean = true;
+            report.exit_code = 0;
+            return report;
+        }
+        mut answered := false;
+        match self.command(b"shutdown", json::Member[], timeout_ms) {
+            m: json::Value => {
+                answered = field_bool(&m, b"ok");
+            },
+            _ => {}
+        }
+        if !self.running {
+            return report;
+        }
+        deadline := tool_builtins::now_ms() + timeout_ms;
+        mut exited := false;
+        loop {
+            (done, code, sig) := tool_builtins::try_wait(&self.proc);
+            if done {
+                exited = true;
+                report.exit_code = code;
+                if sig != 0 {
+                    report.exit_code = -1;
+                }
+                break;
+            }
+            if tool_builtins::now_ms() >= deadline {
+                break;
+            }
+            tool_builtins::wait_fds(&[], 1, 5);
+        }
+        if !exited {
+            (code, sig) := tool_builtins::terminate(&self.proc, 200);
+            report.killed = true;
+            report.exit_code = code;
+        } else if tool_builtins::group_alive(self.proc.pgid) {
+            tool_builtins::terminate(&self.proc, 200);
+            report.killed = true;
+        }
+        self.close_pipes();
+        report.clean = answered && exited && !report.killed && (report.exit_code == 0);
+        report
+    }
+}
+
+// Deep copy of a JSON value.
+pub fn clone_value(v: &json::Value) -> json::Value {
+    match v {
+        .Null => {
+            return json::Value::Null;
+        },
+        .Bool(b) => {
+            return json::Value::Bool(b);
+        },
+        .Int(n) => {
+            return json::Value::Int(n);
+        },
+        .Float(f) => {
+            return json::Value::Float(f);
+        },
+        .Str(s) => {
+            return json::Value::Str(s.text());
+        },
+        .Array(items) => {
+            mut out := json::Value[];
+            for item in items {
+                out.push(clone_value(item));
+            }
+            return json::Value::Array(out);
+        },
+        .Object(members) => {
+            mut out := json::Member[];
+            for m in members {
+                out.push(json::Member { key: m.key.text(), value: clone_value(&m.value) });
+            }
+            return json::Value::Object(out);
+        }
+    }
+}
+
+fn saved(key: &string) -> json::Value {
+    json::Value::Object(
+        json::Member[
+            member("key", json::Value::Str(key.text())),
+            member("saved", json::Value::Bool(true))
+        ]
+    )
+}
+
+fn builtin_reply(
+    ctx: &tool_builtins::ToolContext,
+    op: &[u8],
+    args: &json::Value,
+    out: &mut EvalOutcome
+) -> HostReply {
+    r := tool_builtins::dispatch_value(ctx, op, args);
+    if let Some(c) = r.capture {
+        out.captures.push(c);
+    }
+    if r.ok {
+        return HostReply::Ok(r.result);
+    }
+    HostReply::Err(r.error)
+}
