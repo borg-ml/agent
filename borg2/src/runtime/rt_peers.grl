@@ -1,0 +1,2061 @@
+module rt_peers;
+
+// Cross-instance peer discovery and durable messaging between paired borgd hosts (Remote v2).
+//
+// The relay stays stateless and blind: a peer is another borgd paired as a device with role
+// "peer", reached over the same Hybrid PQC tunnel as any client (through a borg-relay or a direct
+// TLS listener). Peer frames are JSON objects named by PEER_KIND_*; the v2 schema has no peer
+// kinds, so each frame rides in an InvokeExtension envelope for extension `borg.peer` whose action
+// names the kind. Outbound messages are persisted to `<data_dir>/peers.db` before any send and
+// retried with 2 s -> 60 s backoff until the peer acknowledges them; inbound ones are admitted at
+// most once per message id. Delivery state only moves forward:
+// pending -> relayed -> admitted -> acknowledged, or terminal failed / recalled.
+
+use fs;
+use json;
+use ffi_crypto;
+use ffi_media;
+use ffi_push;
+use borg_proto;
+use borg_config;
+use net_http;
+use net_mux;
+use net_tunnel;
+use rt_context;
+
+extern "C" lib "sqlite3" fn sqlite3_open_v2(path: CStr, out: &mut Handle, flags: i32, vfs: CPtr) -> i32;
+extern "C" lib "sqlite3" fn sqlite3_close_v2(db: u64) -> i32;
+extern "C" lib "sqlite3" fn sqlite3_exec(db: u64, sql: CStr, cb: CPtr, arg: CPtr, err: CMutPtr) -> i32;
+extern "C" lib "sqlite3" fn sqlite3_prepare_v2(db: u64, sql: CStr, n: i32, out: &mut Handle, tail: CMutPtr) -> i32;
+extern "C" lib "sqlite3" fn sqlite3_bind_text(st: u64, idx: i32, text: CPtr, n: i32, destructor: i64) -> i32;
+extern "C" lib "sqlite3" fn sqlite3_bind_int64(st: u64, idx: i32, v: i64) -> i32;
+extern "C" lib "sqlite3" fn sqlite3_step(st: u64) -> i32;
+extern "C" lib "sqlite3" fn sqlite3_column_text(st: u64, col: i32) -> CPtr;
+extern "C" lib "sqlite3" fn sqlite3_column_bytes(st: u64, col: i32) -> i32;
+extern "C" lib "sqlite3" fn sqlite3_column_int64(st: u64, col: i32) -> i64;
+extern "C" lib "sqlite3" fn sqlite3_finalize(st: u64) -> i32;
+extern "C" lib "sqlite3" fn sqlite3_changes(db: u64) -> i32;
+
+pub const PEER_KIND_HELLO: u8 = 32;
+pub const PEER_KIND_MESSAGE: u8 = 33;
+pub const PEER_KIND_ACK: u8 = 34;
+pub const PEER_KIND_DIRECTORY: u8 = 35;
+pub const PEER_EXTENSION_ID: string = "borg.peer";
+pub const PEER_ROLE: string = "peer";
+pub const PEER_PROTO: u64 = 1;
+// InvokeExtension.payload carries at most 16384 bytes.
+pub const MAX_PEER_PAYLOAD: u64 = 16384;
+pub const PEER_PING_MS: u64 = 15000;
+pub const PEER_DEAD_MS: u64 = 45000;
+pub const BACKOFF_MIN_MS: u64 = 2000;
+pub const BACKOFF_MAX_MS: u64 = 60000;
+pub const DEFAULT_INSTANCE_LIMIT: u64 = 100;
+pub const MAX_STATUS_TEXT_CHARS: u64 = 4000;
+pub const STALE_INSTANCE_GRACE_MS: u64 = 600000;
+pub const MAX_INSTANCES_PER_HOST: u64 = 512;
+
+const SQLITE_ROW: i32 = 100;
+const SQLITE_DONE: i32 = 101;
+const SQLITE_OPEN_READWRITE_CREATE: i32 = 6;
+const SQLITE_TRANSIENT: i64 = -1;
+const DIRECTORY_CHUNK_BYTES: u64 = 12000;
+const MAX_LINKED_REPLIES: u64 = 16;
+const REPLY_PREVIEW_CHARS: u64 = 512;
+const DUE_BATCH: u64 = 64;
+
+const SCHEMA: string = "PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+PRAGMA busy_timeout=5000;
+CREATE TABLE IF NOT EXISTS peers(
+  host_id_hex TEXT PRIMARY KEY,
+  display_name TEXT NOT NULL,
+  relay_url TEXT NOT NULL,
+  direct_addr TEXT NOT NULL,
+  root_sha256_hex TEXT NOT NULL,
+  psk_hex TEXT NOT NULL,
+  server_public_hex TEXT NOT NULL,
+  role TEXT NOT NULL,
+  added_at_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS peer_outbox(
+  msg_id TEXT PRIMARY KEY,
+  from_participant TEXT NOT NULL,
+  to_participant TEXT NOT NULL,
+  peer_host_hex TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  delivery TEXT NOT NULL,
+  wake INTEGER NOT NULL,
+  reply_to TEXT NOT NULL,
+  state TEXT NOT NULL,
+  attempts INTEGER NOT NULL,
+  next_retry_ms INTEGER NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  last_error TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS peer_outbox_due ON peer_outbox(peer_host_hex, state, next_retry_ms);
+CREATE TABLE IF NOT EXISTS peer_inbox_seen(
+  msg_id TEXT PRIMARY KEY,
+  received_at_ms INTEGER NOT NULL,
+  peer_host_hex TEXT NOT NULL,
+  from_participant TEXT NOT NULL,
+  reply_to TEXT NOT NULL,
+  preview TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS peer_inbox_reply ON peer_inbox_seen(reply_to);
+UPDATE peer_outbox SET next_retry_ms = 0 WHERE state IN ('pending', 'relayed');";
+
+pub struct PeerError {
+    pub message: string
+}
+
+fn perr(message: &str) -> PeerError {
+    return PeerError { message: message.to_string() };
+}
+
+// ---- [remote] configuration -----------------------------------------------------------------
+
+pub struct RemoteConfig {
+    pub relay_url: string,
+    pub relay_ca: string,
+    pub listen: string,
+    pub push_url: string
+}
+
+fn toml_text(table: &borg_config::Toml, key: &str) -> string {
+    v := table.get(key) ?? return "".to_string();
+    match v {
+        .Str(s) => {
+            return s.bytes().text();
+        },
+        _ => {}
+    }
+    return "".to_string();
+}
+
+// The `[remote]` table of agent.toml (absent keys are empty).
+pub fn parse_remote_toml(doc: &borg_config::Toml) -> RemoteConfig {
+    mut cfg := RemoteConfig { relay_url: "".to_string(), relay_ca: "".to_string(), listen: "".to_string(), push_url: "".to_string() };
+    remote := doc.get("remote") ?? return cfg;
+    cfg.relay_url = toml_text(remote, "relay_url");
+    cfg.relay_ca = toml_text(remote, "relay_ca");
+    cfg.listen = toml_text(remote, "listen");
+    cfg.push_url = toml_text(remote, "push_url");
+    return cfg;
+}
+
+// ---- Service units --------------------------------------------------------------------------
+
+fn systemd_quote(s: &[u8]) -> u8[] {
+    mut out := u8[34];
+    for c in s {
+        if (c == 34) || (c == 92) {
+            out.push(92);
+        }
+        out.push(c);
+    }
+    out.push(34);
+    return out;
+}
+
+fn xml_escape(s: &[u8]) -> u8[] {
+    mut out := u8[];
+    for c in s {
+        if c == 38 {
+            out.append(b"&amp;");
+        } else if c == 60 {
+            out.append(b"&lt;");
+        } else if c == 62 {
+            out.append(b"&gt;");
+        } else {
+            out.push(c);
+        }
+    }
+    return out;
+}
+
+// A systemd user unit (`~/.config/systemd/user/borgd.service`) that keeps borgd running.
+pub fn systemd_unit_text(bin_path: &[u8], config_dir: &[u8]) -> string {
+    bin := systemd_quote(bin_path);
+    dir := systemd_quote(config_dir);
+    return f"[Unit]
+Description=Borg daemon (borgd)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart={bin.text()} start --config-dir {dir.text()}
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+";
+}
+
+// A LaunchAgent (`~/Library/LaunchAgents/ml.borg.borgd.plist`) that keeps borgd running.
+pub fn launchd_plist_text(bin_path: &[u8], config_dir: &[u8]) -> string {
+    bin := xml_escape(bin_path);
+    dir := xml_escape(config_dir);
+    return f"<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\">
+<dict>
+  <key>Label</key>
+  <string>ml.borg.borgd</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{bin.text()}</string>
+    <string>start</string>
+    <string>--config-dir</string>
+    <string>{dir.text()}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Background</string>
+</dict>
+</plist>
+";
+}
+
+// ---- Tool schemas ---------------------------------------------------------------------------
+
+// `list_instances`, `followup_task` and `get_message_status`.
+pub fn tool_schemas() -> rt_context::ToolSchema[] {
+    return rt_context::ToolSchema[
+        rt_context::ToolSchema {
+            name: "list_instances".to_string(),
+            description: "Discover Borg agent instances on this host and on paired peer hosts. live: the instance answers right now (a peer row is live only while its host's peer link is up); running: its owner is alive; stale: a peer row the newest directory sync no longer refreshes. Ranked attached UI, live, running, local, newest. Use participant:<id> with send_message or followup_task.".to_string(),
+            input_schema_json: "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Case-insensitive display name substring or id prefix.\"},\"host_id\":{\"type\":\"string\",\"description\":\"Only instances owned by this host (32 hex digits).\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Maximum rows (default 100).\"},\"include_stale\":{\"type\":\"boolean\",\"description\":\"Also list peer rows the directory stopped refreshing.\"},\"live\":{\"type\":\"boolean\",\"description\":\"Only instances reachable right now.\"},\"running\":{\"type\":\"boolean\",\"description\":\"Only instances whose owner is still running.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Only instances in this working directory.\"},\"include_exited\":{\"type\":\"boolean\",\"description\":\"Also list exited instances.\"}}}".to_string()
+        },
+        rt_context::ToolSchema {
+            name: "followup_task".to_string(),
+            description: "Send a message that starts or steers the target's turn (send_message with wake=true). The target is an agent path, a session id or participant:<id> from list_instances; peer hosts receive it through the durable peer outbox.".to_string(),
+            input_schema_json: "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"target\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"steer\",\"queue\"]},\"reply_to_message_id\":{\"type\":\"string\"}},\"required\":[\"target\",\"message\"]}".to_string()
+        },
+        rt_context::ToolSchema {
+            name: "get_message_status".to_string(),
+            description: "Delivery state of a message sent to a peer host (pending, relayed, admitted, acknowledged, failed or recalled) with its evidence and linked replies; include_message pages the body (at most 4000 characters per page).".to_string(),
+            input_schema_json: "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"message_id\":{\"type\":\"string\"},\"include_message\":{\"type\":\"boolean\"},\"text_offset_chars\":{\"type\":\"integer\",\"minimum\":0},\"text_limit_chars\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":4000}},\"required\":[\"message_id\"]}".to_string()
+        }
+    ];
+}
+
+// ---- JSON helpers ---------------------------------------------------------------------------
+
+fn jm(key: &str, value: json::Value) -> json::Member {
+    return json::Member { key: key.to_string(), value: value };
+}
+
+fn js(s: &[u8]) -> json::Value {
+    return json::Value::Str(s.to_text_lossy());
+}
+
+fn ju(n: u64) -> json::Value {
+    return json::Value::Int(n.i64());
+}
+
+fn jb(b: bool) -> json::Value {
+    return json::Value::Bool(b);
+}
+
+fn jtrue_or_null(b: bool) -> json::Value {
+    if b {
+        return json::Value::Bool(true);
+    }
+    return json::Value::Null;
+}
+
+fn jtext_or_null(s: &[u8]) -> json::Value {
+    if s.len() == 0 {
+        return json::Value::Null;
+    }
+    return js(s);
+}
+
+// A string field of at most `max_chars` characters.
+fn field_text(v: &json::Value, key: &[u8], max_chars: u64) -> string? {
+    f := v.get(key) ?? return None;
+    s := f.as_str() ?? return None;
+    if s.char_count() > max_chars {
+        return None;
+    }
+    return Some(s.bytes().text());
+}
+
+fn field_bool(v: &json::Value, key: &[u8]) -> bool? {
+    f := v.get(key) ?? return None;
+    return f.as_bool();
+}
+
+fn field_u64(v: &json::Value, key: &[u8]) -> u64? {
+    f := v.get(key) ?? return None;
+    n := f.as_i64() ?? return None;
+    if n < 0 {
+        return None;
+    }
+    return Some(n.u64());
+}
+
+fn is_hex_lower(c: u8) -> bool {
+    return ((c >= 48) && (c <= 57)) || ((c >= 97) && (c <= 102));
+}
+
+// Canonical lowercase `8-4-4-4-12` UUID text.
+pub fn is_uuid_text(s: &[u8]) -> bool {
+    if s.len() != 36 {
+        return false;
+    }
+    for i, c in s {
+        dash := (i == 8) || (i == 13) || (i == 18) || (i == 23);
+        if dash != (c == 45) {
+            return false;
+        }
+        if !dash && !is_hex_lower(c) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn is_host_hex(s: &[u8]) -> bool {
+    if s.len() != 32 {
+        return false;
+    }
+    for c in s {
+        if !is_hex_lower(c) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn uuid_text(raw: &[u8]) -> string {
+    h := net_tunnel::hex(raw);
+    mut out := u8[];
+    for i, c in &h {
+        if (i == 8) || (i == 12) || (i == 16) || (i == 20) {
+            out.push(45);
+        }
+        out.push(c);
+    }
+    return out.text();
+}
+
+// `participant:<uuid>` or a bare UUID, as the bare UUID.
+fn participant_id(target: &[u8]) -> string? {
+    mut t := target;
+    if t.starts_with(b"participant:") {
+        t = target[12..];
+    }
+    if !is_uuid_text(t) {
+        return None;
+    }
+    return Some(t.text());
+}
+
+fn since(now: u64, then: u64) -> u64 {
+    if now > then {
+        return now - then;
+    }
+    return 0;
+}
+
+fn retry_delay(attempts: u64) -> u64 {
+    mut d := BACKOFF_MIN_MS;
+    mut k: u64 = 1;
+    while (k < attempts) && (d < BACKOFF_MAX_MS) {
+        d = d * 2;
+        k += 1;
+    }
+    return d.min(BACKOFF_MAX_MS);
+}
+
+fn char_page(text: &str, offset: u64, limit: u64) -> string {
+    mut out := u8[];
+    mut i: u64 = 0;
+    for ch in text.chars() {
+        if i >= offset + limit {
+            break;
+        }
+        if i >= offset {
+            out.push_char(ch);
+        }
+        i += 1;
+    }
+    return out.text();
+}
+
+// ---- Delivery state machine -----------------------------------------------------------------
+
+pub enum DeliveryState: u8 {
+    Pending = 0,
+    Relayed = 1,
+    Admitted = 2,
+    Acknowledged = 3,
+    Failed = 4,
+    Recalled = 5
+}
+
+impl DeliveryState {
+    pub fn name(&self) -> &'static str {
+        match self {
+            .Pending => {
+                return "pending";
+            },
+            .Relayed => {
+                return "relayed";
+            },
+            .Admitted => {
+                return "admitted";
+            },
+            .Acknowledged => {
+                return "acknowledged";
+            },
+            .Failed => {
+                return "failed";
+            },
+            .Recalled => {
+                return "recalled";
+            }
+        }
+    }
+
+    pub fn parse(s: &[u8]) -> DeliveryState? {
+        if s == b"pending" {
+            return Some(.Pending);
+        }
+        if s == b"relayed" {
+            return Some(.Relayed);
+        }
+        if s == b"admitted" {
+            return Some(.Admitted);
+        }
+        if s == b"acknowledged" {
+            return Some(.Acknowledged);
+        }
+        if s == b"failed" {
+            return Some(.Failed);
+        }
+        if s == b"recalled" {
+            return Some(.Recalled);
+        }
+        return None;
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        return (self.u8() == 3) || (self.u8() == 4) || (self.u8() == 5);
+    }
+
+    // States never regress; failed and recalled only end a delivery still in flight.
+    pub fn can_advance(&self, next: DeliveryState) -> bool {
+        if self.is_terminal() {
+            return false;
+        }
+        if (next.u8() == 4) || (next.u8() == 5) {
+            return self.u8() <= 1;
+        }
+        return next.u8() > self.u8();
+    }
+}
+
+// ---- SQLite ---------------------------------------------------------------------------------
+
+@c struct Handle {
+    val: u64
+}
+
+struct Stmt {
+    h: u64
+}
+
+impl Drop for Stmt {
+    fn drop(&mut self) {
+        unsafe {
+            sqlite3_finalize(self.h);
+        }
+    }
+}
+
+impl Stmt {
+    fn text(&self, idx: i32, v: &[u8]) -> &Stmt {
+        z := net_tunnel::cz(v);
+        unsafe {
+            sqlite3_bind_text(self.h, idx, z.cptr(), v.len().i32(), SQLITE_TRANSIENT);
+        }
+        return self;
+    }
+
+    fn int(&self, idx: i32, v: u64) -> &Stmt {
+        unsafe {
+            sqlite3_bind_int64(self.h, idx, v.i64());
+        }
+        return self;
+    }
+
+    // True while a row is available.
+    fn row(&self) -> PeerError!bool {
+        mut rc: i32 = 0;
+        unsafe {
+            rc = sqlite3_step(self.h);
+        }
+        if rc == SQLITE_ROW {
+            return true;
+        }
+        if rc == SQLITE_DONE {
+            return false;
+        }
+        return perr("peers.db step failed");
+    }
+
+    fn col_text(&self, col: i32) -> string {
+        mut out := u8[];
+        unsafe {
+            p := sqlite3_column_text(self.h, col);
+            n := sqlite3_column_bytes(self.h, col);
+            if n > 0 {
+                out = p.to_vec<u8>(n.u64());
+            }
+        }
+        return out.to_text_lossy();
+    }
+
+    fn col_u64(&self, col: i32) -> u64 {
+        mut v: i64 = 0;
+        unsafe {
+            v = sqlite3_column_int64(self.h, col);
+        }
+        if v < 0 {
+            return 0;
+        }
+        return v.u64();
+    }
+}
+
+// A paired peer host and how to reach it. `server_public_hex` is empty until the first pairing
+// handshake has verified the host's root certificate.
+pub struct PeerRecord {
+    pub host_id_hex: string,
+    pub display_name: string,
+    pub relay_url: string,
+    pub direct_addr: string,
+    pub root_sha256_hex: string,
+    pub psk_hex: string,
+    pub server_public_hex: string,
+    pub role: string,
+    pub added_at_ms: u64
+}
+
+impl PeerRecord {
+    pub fn copy(&self) -> PeerRecord {
+        return PeerRecord {
+            host_id_hex: self.host_id_hex.bytes().text(),
+            display_name: self.display_name.bytes().text(),
+            relay_url: self.relay_url.bytes().text(),
+            direct_addr: self.direct_addr.bytes().text(),
+            root_sha256_hex: self.root_sha256_hex.bytes().text(),
+            psk_hex: self.psk_hex.bytes().text(),
+            server_public_hex: self.server_public_hex.bytes().text(),
+            role: self.role.bytes().text(),
+            added_at_ms: self.added_at_ms
+        };
+    }
+}
+
+// The peer named by a `borg-pair://v2/` URI (its pairing window must still be open).
+pub fn peer_from_pair_uri(uri: &[u8], now_wall_ms: u64) -> PeerError!PeerRecord {
+    mut info := ffi_push::BorgPairInfo { .. };
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_push::borg_pair_decode_uri(uri, &mut info);
+    }
+    if rc != ffi_push::BORG_PUSH_OK {
+        return perr("not a borg-pair://v2/ URI");
+    }
+    rec := PeerRecord {
+        host_id_hex: net_tunnel::hex(&info.host_id).text(),
+        display_name: nul_text(&info.host_label),
+        relay_url: nul_text(&info.relay_url),
+        direct_addr: nul_text(&info.lan_hint),
+        root_sha256_hex: net_tunnel::hex(&info.root_pubkey_sha256).text(),
+        psk_hex: net_tunnel::hex(&info.psk).text(),
+        server_public_hex: "".to_string(),
+        role: PEER_ROLE.to_string(),
+        added_at_ms: now_wall_ms
+    };
+    expires := info.expires_ms;
+    unsafe {
+        ffi_push::borg_pair_info_wipe(&mut info);
+    }
+    if expires < now_wall_ms {
+        return perr("the pairing URI has expired");
+    }
+    return rec;
+}
+
+fn nul_text(b: &[u8]) -> string {
+    mut out := u8[];
+    for c in b {
+        if c == 0 {
+            break;
+        }
+        out.push(c);
+    }
+    return out.to_text_lossy();
+}
+
+// One outbound message and its delivery.
+pub struct OutboxRow {
+    pub msg_id: string,
+    pub from_participant: string,
+    pub to_participant: string,
+    pub peer_host_hex: string,
+    pub payload_json: string,
+    pub delivery: string,
+    pub wake: bool,
+    pub reply_to: string,
+    pub state: string,
+    pub attempts: u64,
+    pub next_retry_ms: u64,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub last_error: string
+}
+
+pub struct LinkedReply {
+    pub msg_id: string,
+    pub from_participant: string,
+    pub received_at_ms: u64,
+    pub preview: string
+}
+
+// Durable peer registry, outbox and inbound dedup set in `<data_dir>/peers.db`.
+pub struct PeerStore {
+    db: u64
+}
+
+const OUTBOX_COLUMNS: string = "msg_id, from_participant, to_participant, peer_host_hex, payload_json, delivery, wake, reply_to, state, attempts, next_retry_ms, created_at_ms, updated_at_ms, last_error";
+
+fn outbox_row(st: &Stmt) -> OutboxRow {
+    return OutboxRow {
+        msg_id: st.col_text(0),
+        from_participant: st.col_text(1),
+        to_participant: st.col_text(2),
+        peer_host_hex: st.col_text(3),
+        payload_json: st.col_text(4),
+        delivery: st.col_text(5),
+        wake: st.col_u64(6) != 0,
+        reply_to: st.col_text(7),
+        state: st.col_text(8),
+        attempts: st.col_u64(9),
+        next_retry_ms: st.col_u64(10),
+        created_at_ms: st.col_u64(11),
+        updated_at_ms: st.col_u64(12),
+        last_error: st.col_text(13)
+    };
+}
+
+impl PeerStore {
+    pub fn open(path: &[u8]) -> PeerError!PeerStore {
+        mut h := Handle { val: 0 };
+        mut rc: i32 = 0;
+        z := net_tunnel::cz(path);
+        unsafe {
+            rc = sqlite3_open_v2(z.cstr(), &mut h, SQLITE_OPEN_READWRITE_CREATE, CPtr::null());
+        }
+        if rc != 0 {
+            unsafe {
+                sqlite3_close_v2(h.val);
+            }
+            return perr("cannot open peers.db");
+        }
+        store := PeerStore { db: h.val };
+        store.exec(SCHEMA.bytes())?;
+        return store;
+    }
+
+    pub fn close(&mut self) {
+        unsafe {
+            sqlite3_close_v2(self.db);
+        }
+        self.db = 0;
+    }
+
+    fn exec(&self, sql: &[u8]) -> PeerError!() {
+        z := net_tunnel::cz(sql);
+        mut rc: i32 = 0;
+        unsafe {
+            rc = sqlite3_exec(self.db, z.cstr(), CPtr::null(), CPtr::null(), CMutPtr::null());
+        }
+        if rc != 0 {
+            return perr("peers.db statement failed");
+        }
+        return ();
+    }
+
+    fn prepare(&self, sql: &[u8]) -> PeerError!Stmt {
+        z := net_tunnel::cz(sql);
+        mut h := Handle { val: 0 };
+        mut rc: i32 = 0;
+        unsafe {
+            rc = sqlite3_prepare_v2(self.db, z.cstr(), -1, &mut h, CMutPtr::null());
+        }
+        if rc != 0 {
+            return perr("peers.db prepare failed");
+        }
+        return Stmt { h: h.val };
+    }
+
+    fn changes(&self) -> u64 {
+        mut n: i32 = 0;
+        unsafe {
+            n = sqlite3_changes(self.db);
+        }
+        return n.u64();
+    }
+
+    pub fn put_peer(&self, p: &PeerRecord) -> PeerError!() {
+        st := self.prepare(b"INSERT INTO peers(host_id_hex, display_name, relay_url, direct_addr, root_sha256_hex, psk_hex, server_public_hex, role, added_at_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(host_id_hex) DO UPDATE SET display_name = excluded.display_name, relay_url = excluded.relay_url, direct_addr = excluded.direct_addr, root_sha256_hex = excluded.root_sha256_hex, psk_hex = excluded.psk_hex, server_public_hex = excluded.server_public_hex, role = excluded.role")?;
+        st.text(1, p.host_id_hex.bytes()).text(2, p.display_name.bytes()).text(3, p.relay_url.bytes()).text(4, p.direct_addr.bytes());
+        st.text(5, p.root_sha256_hex.bytes()).text(6, p.psk_hex.bytes()).text(7, p.server_public_hex.bytes()).text(8, p.role.bytes()).int(9, p.added_at_ms);
+        st.row()?;
+        return ();
+    }
+
+    pub fn peers(&self) -> PeerError!PeerRecord[] {
+        st := self.prepare(b"SELECT host_id_hex, display_name, relay_url, direct_addr, root_sha256_hex, psk_hex, server_public_hex, role, added_at_ms FROM peers ORDER BY added_at_ms, host_id_hex")?;
+        mut out := PeerRecord[];
+        while st.row()? {
+            out.push(PeerRecord { host_id_hex: st.col_text(0), display_name: st.col_text(1), relay_url: st.col_text(2), direct_addr: st.col_text(3), root_sha256_hex: st.col_text(4), psk_hex: st.col_text(5), server_public_hex: st.col_text(6), role: st.col_text(7), added_at_ms: st.col_u64(8) });
+        }
+        return out;
+    }
+
+    pub fn insert_outbox(&self, r: &OutboxRow) -> PeerError!() {
+        st := self.prepare(f"INSERT INTO peer_outbox({OUTBOX_COLUMNS}) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)".bytes())?;
+        st.text(1, r.msg_id.bytes()).text(2, r.from_participant.bytes()).text(3, r.to_participant.bytes()).text(4, r.peer_host_hex.bytes()).text(5, r.payload_json.bytes());
+        st.text(6, r.delivery.bytes()).int(7, r.wake.u64()).text(8, r.reply_to.bytes()).text(9, r.state.bytes()).int(10, r.attempts).int(11, r.next_retry_ms);
+        st.int(12, r.created_at_ms).int(13, r.updated_at_ms).text(14, r.last_error.bytes());
+        st.row()?;
+        return ();
+    }
+
+    pub fn outbox(&self, msg_id: &[u8]) -> PeerError!(OutboxRow?) {
+        st := self.prepare(f"SELECT {OUTBOX_COLUMNS} FROM peer_outbox WHERE msg_id = ?1".bytes())?;
+        st.text(1, msg_id);
+        mut row: OutboxRow? = None;
+        if st.row()? {
+            row = Some(outbox_row(&st));
+        }
+        return row;
+    }
+
+    // In-flight messages for `peer` whose retry time has come, oldest first.
+    pub fn due(&self, peer: &[u8], now_ms: u64) -> PeerError!OutboxRow[] {
+        st := self.prepare(f"SELECT {OUTBOX_COLUMNS} FROM peer_outbox WHERE peer_host_hex = ?1 AND state IN ('pending', 'relayed') AND next_retry_ms <= ?2 ORDER BY rowid LIMIT ?3".bytes())?;
+        st.text(1, peer).int(2, now_ms).int(3, DUE_BATCH);
+        mut out := OutboxRow[];
+        while st.row()? {
+            out.push(outbox_row(&st));
+        }
+        return out;
+    }
+
+    // Makes every in-flight message for `peer` due now; returns how many.
+    pub fn rearm(&self, peer: &[u8]) -> PeerError!u64 {
+        st := self.prepare(b"UPDATE peer_outbox SET next_retry_ms = 0 WHERE peer_host_hex = ?1 AND state IN ('pending', 'relayed')")?;
+        st.text(1, peer);
+        st.row()?;
+        return self.changes();
+    }
+
+    pub fn count_in_flight(&self, peer: &[u8]) -> PeerError!u64 {
+        st := self.prepare(b"SELECT COUNT(*) FROM peer_outbox WHERE peer_host_hex = ?1 AND state IN ('pending', 'relayed')")?;
+        st.text(1, peer);
+        st.row()?;
+        return st.col_u64(0);
+    }
+
+    fn record_attempt(&self, msg_id: &[u8], state: &str, attempts: u64, next_retry_ms: u64, now_wall: u64) -> PeerError!() {
+        st := self.prepare(b"UPDATE peer_outbox SET state = ?2, attempts = ?3, next_retry_ms = ?4, updated_at_ms = ?5 WHERE msg_id = ?1")?;
+        st.text(1, msg_id).text(2, state.bytes()).int(3, attempts).int(4, next_retry_ms).int(5, now_wall);
+        st.row()?;
+        return ();
+    }
+
+    // Moves a delivery forward (from `peer` when given); false when the state machine refuses.
+    pub fn advance(&self, msg_id: &[u8], peer: &[u8], next: DeliveryState, detail: &[u8], now_wall: u64) -> PeerError!bool {
+        row := self.outbox(msg_id)? ?? return false;
+        if (peer.len() > 0) && (row.peer_host_hex.bytes() != peer) {
+            return false;
+        }
+        cur := DeliveryState::parse(row.state.bytes()) ?? return false;
+        if !cur.can_advance(next) {
+            return false;
+        }
+        st := self.prepare(b"UPDATE peer_outbox SET state = ?2, updated_at_ms = ?3, last_error = ?4 WHERE msg_id = ?1 AND state = ?5")?;
+        st.text(1, msg_id).text(2, next.name().bytes()).int(3, now_wall).text(4, detail).text(5, row.state.bytes());
+        st.row()?;
+        return self.changes() == 1;
+    }
+
+    // Records an inbound message id; false when it was already admitted.
+    pub fn admit_once(&self, m: &PeerMessage, peer: &[u8], now_wall: u64) -> PeerError!bool {
+        st := self.prepare(b"INSERT OR IGNORE INTO peer_inbox_seen(msg_id, received_at_ms, peer_host_hex, from_participant, reply_to, preview) VALUES(?1, ?2, ?3, ?4, ?5, ?6)")?;
+        st.text(1, m.msg_id.bytes()).int(2, now_wall).text(3, peer).text(4, m.from_participant.bytes()).text(5, m.reply_to.bytes());
+        st.text(6, char_page(&m.text, 0, REPLY_PREVIEW_CHARS + 1).bytes());
+        st.row()?;
+        return self.changes() == 1;
+    }
+
+    pub fn replies_to(&self, msg_id: &[u8], author: &[u8]) -> PeerError!LinkedReply[] {
+        st := self.prepare(b"SELECT msg_id, from_participant, received_at_ms, preview FROM peer_inbox_seen WHERE reply_to = ?1 AND from_participant = ?2 ORDER BY received_at_ms, msg_id LIMIT ?3")?;
+        st.text(1, msg_id).text(2, author).int(3, MAX_LINKED_REPLIES);
+        mut out := LinkedReply[];
+        while st.row()? {
+            out.push(LinkedReply { msg_id: st.col_text(0), from_participant: st.col_text(1), received_at_ms: st.col_u64(2), preview: st.col_text(3) });
+        }
+        return out;
+    }
+}
+
+// ---- Peer frames ----------------------------------------------------------------------------
+
+pub struct PeerFrame {
+    pub kind: u8,
+    pub payload: u8[]
+}
+
+fn kind_action(kind: u8) -> &'static str {
+    if kind == PEER_KIND_HELLO {
+        return "hello";
+    }
+    if kind == PEER_KIND_MESSAGE {
+        return "message";
+    }
+    if kind == PEER_KIND_ACK {
+        return "ack";
+    }
+    return "directory";
+}
+
+fn action_kind(action: &[u8]) -> u8? {
+    for k in 4 {
+        kind := (PEER_KIND_HELLO.u64() + k).wrap_u8();
+        if action == kind_action(kind).bytes() {
+            return Some(kind);
+        }
+    }
+    return None;
+}
+
+fn frame(kind: u8, body: json::Value) -> PeerFrame {
+    return PeerFrame { kind: kind, payload: json::to_text(&body).bytes().copy() };
+}
+
+// The InvokeExtension envelope a peer frame travels in (lane L1).
+pub fn wrap_frame(f: &PeerFrame) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::InvokeExtensionBuilder::init_root(&mut b)?;
+    m.set_client_cmd_id(&mut b, net_tunnel::uuid_v7()[..])?;
+    m.set_extension_id(&mut b, PEER_EXTENSION_ID.bytes())?;
+    m.set_action(&mut b, kind_action(f.kind).bytes())?;
+    m.set_payload(&mut b, f.payload[..])?;
+    b.finish(borg_proto::Kind::InvokeExtension.u8().u64())?;
+    return net_tunnel::own(b.bytes());
+}
+
+// The peer frame inside a received tunnel frame, if it is one.
+pub fn unwrap_frame(f: &net_tunnel::Inbound) -> PeerFrame? {
+    if f.kind.u64() != borg_proto::Kind::InvokeExtension.u8().u64() {
+        return None;
+    }
+    m := borg_proto::InvokeExtension::decode(f.lane.u64(), f.payload[..]) ?? return None;
+    if m.extension_id_bytes() != PEER_EXTENSION_ID.bytes() {
+        return None;
+    }
+    kind := action_kind(m.action_bytes()) ?? return None;
+    return Some(PeerFrame { kind: kind, payload: net_tunnel::own(m.payload()) });
+}
+
+pub fn send_frame(t: &mut net_tunnel::Tunnel, f: &PeerFrame) -> bool {
+    wire := wrap_frame(f) ?? return false;
+    kind := borg_proto::Kind::InvokeExtension.u8().u64();
+    match t.send(net_mux::L1_FOCUSED_LIVE, kind, 0, wire) {
+        e: net_mux::MuxError => {
+            return false;
+        },
+        _ => {}
+    }
+    return true;
+}
+
+fn proto_hello() -> u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::HelloBuilder::init_root(&mut b) ?? return u8[];
+    m.set_proto_min(&mut b, 2) ?? return u8[];
+    m.set_proto_max(&mut b, 2) ?? return u8[];
+    m.set_platform(&mut b, borg_proto::Platform(borg_proto::PLATFORM_DESKTOP)) ?? return u8[];
+    m.set_client_version(&mut b, b"borgd-peer") ?? return u8[];
+    m.set_device_name(&mut b, b"borgd peer link") ?? return u8[];
+    b.finish(borg_proto::Kind::Hello.u8().u64()) ?? return u8[];
+    return net_tunnel::own(b.bytes());
+}
+
+fn proto_ping(now_ms: u64) -> u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::PingBuilder::init_root(&mut b) ?? return u8[];
+    m.set_nonce(&mut b, now_ms) ?? return u8[];
+    m.set_sent_at_ms(&mut b, now_ms) ?? return u8[];
+    b.finish(borg_proto::Kind::Ping.u8().u64()) ?? return u8[];
+    return net_tunnel::own(b.bytes());
+}
+
+// ---- Instances and the peer directory -------------------------------------------------------
+
+pub struct Instance {
+    pub id: string,
+    pub display_name: string,
+    pub host_id: string,
+    pub cwd: string,
+    pub title: string,
+    pub live: bool,
+    pub running: bool,
+    pub local: bool,
+    pub attached_viewers: u64,
+    pub activity_at_ms: u64,
+    pub exited_at_ms: u64
+}
+
+impl Instance {
+    pub fn copy(&self) -> Instance {
+        return Instance {
+            id: self.id.bytes().text(),
+            display_name: self.display_name.bytes().text(),
+            host_id: self.host_id.bytes().text(),
+            cwd: self.cwd.bytes().text(),
+            title: self.title.bytes().text(),
+            live: self.live,
+            running: self.running,
+            local: self.local,
+            attached_viewers: self.attached_viewers,
+            activity_at_ms: self.activity_at_ms,
+            exited_at_ms: self.exited_at_ms
+        };
+    }
+
+    fn same(&self, o: &Instance) -> bool {
+        return (self.id == o.id) && (self.display_name == o.display_name) && (self.cwd == o.cwd) && (self.title == o.title) && (self.live == o.live) && (self.running == o.running) && (self.attached_viewers == o.attached_viewers) && (self.activity_at_ms == o.activity_at_ms) && (self.exited_at_ms == o.exited_at_ms);
+    }
+
+    fn wire(&self) -> json::Value {
+        return json::Value::Object(json::Member[
+            jm("id", js(self.id.bytes())),
+            jm("display_name", js(self.display_name.bytes())),
+            jm("cwd", js(self.cwd.bytes())),
+            jm("title", js(self.title.bytes())),
+            jm("live", jb(self.live)),
+            jm("running", jb(self.running)),
+            jm("attached_viewers", ju(self.attached_viewers)),
+            jm("activity_at_ms", ju(self.activity_at_ms)),
+            jm("exited_at_ms", ju(self.exited_at_ms))
+        ]);
+    }
+
+    // A directory row from `host`; malformed rows are refused whole.
+    fn from_wire(v: &json::Value, host: &[u8]) -> Instance? {
+        id := field_text(v, b"id", 36) ?? return None;
+        if !is_uuid_text(id.bytes()) {
+            return None;
+        }
+        return Some(Instance {
+            id: id,
+            display_name: field_text(v, b"display_name", 256) ?? return None,
+            host_id: host.text(),
+            cwd: field_text(v, b"cwd", 4096) ?? return None,
+            title: field_text(v, b"title", 256) ?? return None,
+            live: field_bool(v, b"live") ?? return None,
+            running: field_bool(v, b"running") ?? return None,
+            local: false,
+            attached_viewers: field_u64(v, b"attached_viewers") ?? return None,
+            activity_at_ms: field_u64(v, b"activity_at_ms") ?? return None,
+            exited_at_ms: field_u64(v, b"exited_at_ms") ?? return None
+        });
+    }
+}
+
+// list_instances arguments (v1 semantics, unknown fields refused).
+pub struct InstanceFilter {
+    pub query: string,
+    pub host_id: string,
+    pub limit: u64,
+    pub include_stale: bool,
+    pub live: bool,
+    pub running: bool,
+    pub cwd: string,
+    pub include_exited: bool
+}
+
+impl InstanceFilter {
+    pub fn parse(args: &json::Value) -> PeerError!InstanceFilter {
+        mut f := InstanceFilter { query: "".to_string(), host_id: "".to_string(), limit: DEFAULT_INSTANCE_LIMIT, include_stale: false, live: false, running: false, cwd: "".to_string(), include_exited: false };
+        members := args.as_object() ?? return perr("list_instances arguments must be an object");
+        for m in members {
+            k := m.key.bytes();
+            v := &m.value;
+            if v.is_null() {
+                continue;
+            }
+            if (k == b"query") || (k == b"host_id") || (k == b"cwd") {
+                s := v.as_str() ?? return perr(f"{m.key} must be a string");
+                t := s.trim().to_string();
+                if k == b"query" {
+                    f.query = t.to_lower();
+                } else if k == b"cwd" {
+                    f.cwd = t;
+                } else {
+                    f.host_id = t.to_lower();
+                }
+            } else if k == b"limit" {
+                n := v.as_i64() ?? return perr("limit must be an integer");
+                if n < 1 {
+                    f.limit = 1;
+                } else {
+                    f.limit = n.u64();
+                }
+            } else if (k == b"include_stale") || (k == b"live") || (k == b"running") || (k == b"include_exited") {
+                b := v.as_bool() ?? return perr(f"{m.key} must be a boolean");
+                if k == b"include_stale" {
+                    f.include_stale = b;
+                } else if k == b"live" {
+                    f.live = b;
+                } else if k == b"running" {
+                    f.running = b;
+                } else {
+                    f.include_exited = b;
+                }
+            } else {
+                return perr(f"unknown list_instances field {m.key}");
+            }
+        }
+        return f;
+    }
+
+    fn admits(&self, i: &Instance) -> bool {
+        if self.query.len() > 0 {
+            if !i.display_name.to_lower().contains(self.query.bytes()) && !i.id.starts_with(self.query.bytes()) {
+                return false;
+            }
+        }
+        if (self.cwd.len() > 0) && (i.cwd != self.cwd) {
+            return false;
+        }
+        if (self.host_id.len() > 0) && (i.host_id != self.host_id) {
+            return false;
+        }
+        if (i.exited_at_ms != 0) && !self.include_exited {
+            return false;
+        }
+        if self.live && !i.live {
+            return false;
+        }
+        if self.running && !i.running {
+            return false;
+        }
+        return true;
+    }
+}
+
+struct DirRow {
+    inst: Instance,
+    seen_at_ms: u64
+}
+
+struct Candidate {
+    inst: Instance,
+    stale: bool
+}
+
+// Attached UI first, then live, running, local, newest.
+fn ranks_before(a: &Candidate, b: &Candidate) -> bool {
+    ka := ((a.inst.attached_viewers > 0).u64() << 3) | (a.inst.live.u64() << 2) | (a.inst.running.u64() << 1) | a.inst.local.u64();
+    kb := ((b.inst.attached_viewers > 0).u64() << 3) | (b.inst.live.u64() << 2) | (b.inst.running.u64() << 1) | b.inst.local.u64();
+    if ka != kb {
+        return ka > kb;
+    }
+    if a.inst.activity_at_ms != b.inst.activity_at_ms {
+        return a.inst.activity_at_ms > b.inst.activity_at_ms;
+    }
+    return a.inst.id < b.inst.id;
+}
+
+// Remote instances as their hosts last pushed them. A row the host's newest push no longer
+// carries is kept (stale after STALE_INSTANCE_GRACE_MS) rather than silently dropped.
+pub struct PeerDirectory {
+    rows: DirRow[]
+}
+
+impl PeerDirectory {
+    pub fn new() -> PeerDirectory {
+        return PeerDirectory { rows: DirRow[] };
+    }
+
+    pub fn len(&self) -> u64 {
+        return self.rows.len();
+    }
+
+    pub fn upsert(&mut self, instances: Instance[], now_ms: u64) {
+        for inst in instances {
+            mut found := false;
+            for r in &mut self.rows {
+                if (r.inst.id == inst.id) && (r.inst.host_id == inst.host_id) {
+                    r.inst = inst.copy();
+                    r.seen_at_ms = now_ms;
+                    found = true;
+                }
+            }
+            if !found {
+                host := inst.host_id.bytes().text();
+                self.rows.push(DirRow { inst: inst, seen_at_ms: now_ms });
+                self.trim_host(host.bytes());
+            }
+        }
+    }
+
+    // Keeps at most MAX_INSTANCES_PER_HOST rows per host, dropping the least recently seen.
+    fn trim_host(&mut self, host: &[u8]) {
+        loop {
+            mut n: u64 = 0;
+            mut oldest: u64 = 0;
+            for i, r in &self.rows {
+                if r.inst.host_id.bytes() == host {
+                    if (n == 0) || (r.seen_at_ms < self.rows[oldest].seen_at_ms) {
+                        oldest = i;
+                    }
+                    n += 1;
+                }
+            }
+            if n <= MAX_INSTANCES_PER_HOST {
+                return;
+            }
+            self.rows.remove(oldest);
+        }
+    }
+
+    // The host owning `participant` (`participant:<id>` or a bare id), if a peer reported it.
+    pub fn host_of(&self, participant: &[u8]) -> string? {
+        id := participant_id(participant) ?? return None;
+        for r in &self.rows {
+            if r.inst.id == id {
+                return Some(r.inst.host_id.bytes().text());
+            }
+        }
+        return None;
+    }
+
+    // Local sessions merged with this directory, filtered and ranked as v1 `list_instances`. A
+    // remote row is live only while its host's link is up (`online_hosts`).
+    pub fn list_instances(&self, local: &Instance[], filter: &InstanceFilter, online_hosts: &string[]) -> json::Value {
+        mut newest: u64 = 0;
+        for r in &self.rows {
+            newest = newest.max(r.seen_at_ms);
+        }
+        mut all := Candidate[];
+        for i in local {
+            mut inst := i.copy();
+            inst.local = true;
+            all.push(Candidate { inst: inst, stale: false });
+        }
+        for r in &self.rows {
+            mut inst := r.inst.copy();
+            mut up := false;
+            for h in online_hosts {
+                if h.bytes() == inst.host_id.bytes() {
+                    up = true;
+                }
+            }
+            inst.live = inst.live && up;
+            all.push(Candidate { inst: inst, stale: r.seen_at_ms + STALE_INSTANCE_GRACE_MS < newest });
+        }
+        mut picked := Candidate[];
+        mut hidden_stale: u64 = 0;
+        for c in all {
+            if !filter.admits(&c.inst) {
+                continue;
+            }
+            if c.stale && !filter.include_stale {
+                hidden_stale += 1;
+                continue;
+            }
+            picked.push(c);
+        }
+        picked.sort_by(|a, b| ranks_before(a, b));
+        total := picked.len();
+        mut rows := json::Value[];
+        for c in &picked {
+            if rows.len() >= filter.limit {
+                break;
+            }
+            i := &c.inst;
+            mut attachment := js(b"detached");
+            if i.attached_viewers > 0 {
+                attachment = js(b"attached");
+            }
+            mut exited := json::Value::Null;
+            if i.exited_at_ms != 0 {
+                exited = ju(i.exited_at_ms);
+            }
+            rows.push(json::Value::Object(json::Member[
+                jm("id", js(i.id.bytes())),
+                jm("participant", js(f"participant:{i.id}".bytes())),
+                jm("display_name", js(i.display_name.bytes())),
+                jm("host_id", js(i.host_id.bytes())),
+                jm("cwd", jtext_or_null(i.cwd.bytes())),
+                jm("title", jtext_or_null(i.title.bytes())),
+                jm("local", jb(i.local)),
+                jm("live", jb(i.live)),
+                jm("running", jb(i.running)),
+                jm("attached_viewers", ju(i.attached_viewers)),
+                jm("attachment", attachment),
+                jm("activity_at_ms", ju(i.activity_at_ms)),
+                jm("exited_at_ms", exited),
+                jm("stale", jb(c.stale))
+            ]));
+        }
+        shown := rows.len();
+        return json::Value::Object(json::Member[
+            jm("total", ju(total)),
+            jm("truncated", jb(total > shown)),
+            jm("hidden_stale", ju(hidden_stale)),
+            jm("instances", json::Value::Array(rows))
+        ]);
+    }
+}
+
+// ---- Peer manager ---------------------------------------------------------------------------
+
+// An inbound peer message for `team_send` on the receiving daemon.
+pub struct PeerMessage {
+    pub msg_id: string,
+    pub peer_host_hex: string,
+    pub from_participant: string,
+    pub to_participant: string,
+    pub text: string,
+    pub delivery: string,
+    pub wake: bool,
+    pub reply_to: string
+}
+
+pub enum InboundPeerAction {
+    // Admit with team_send semantics (`wake` starts the turn; `delivery` steer or queue).
+    AdmitMessage(PeerMessage),
+    // A frame to send back on the tunnel the inbound frame arrived on.
+    Reply(PeerFrame)
+}
+
+pub enum PeerEvent {
+    // A message waits for an unreachable peer: dispatch a push wake to it.
+    OfflineWakeNeeded(string),
+    // A message arrived on a link this manager dialed.
+    Admit(PeerMessage)
+}
+
+pub struct PeerReceipt {
+    pub msg_id: string,
+    // "dispatched" when the link is up, "queued_offline" otherwise.
+    pub status: string
+}
+
+struct PeerLink {
+    peer: PeerRecord,
+    conn: net_tunnel::TunnelLink[],
+    online: bool,
+    backoff_ms: u64,
+    next_attempt_ms: u64,
+    last_rx_ms: u64,
+    last_ping_ms: u64,
+    frames_rx: u64,
+    next_flush_ms: u64,
+    wake_hinted: bool,
+    last_error: string
+}
+
+impl PeerLink {
+    fn connected(&self) -> bool {
+        return self.conn.len() == 1;
+    }
+
+    fn drop_conn(&mut self) {
+        if self.conn.len() == 1 {
+            mut c := self.conn.remove(0);
+            c.shutdown();
+        }
+        self.online = false;
+    }
+
+    fn pump(&mut self) {
+        self.conn[0].step();
+    }
+
+    fn closed(&self) -> bool {
+        return self.conn[0].closed;
+    }
+
+    fn established(&self) -> bool {
+        return self.conn[0].tunnel.established();
+    }
+
+    fn send(&mut self, f: &PeerFrame) -> bool {
+        return send_frame(&mut self.conn[0].tunnel, f);
+    }
+
+    fn send_proto(&mut self, lane: u64, kind: borg_proto::Kind, payload: u8[]) {
+        self.conn[0].tunnel.send(lane, kind.u8().u64(), 0, payload) ?? ();
+    }
+
+    fn note_rx(&mut self, now_ms: u64) {
+        rx := self.conn[0].tunnel.frames_rx;
+        if rx != self.frames_rx {
+            self.frames_rx = rx;
+            self.last_rx_ms = now_ms;
+        }
+    }
+
+    fn take_frames(&mut self) -> PeerFrame[] {
+        mut out := PeerFrame[];
+        while let Some(f) = self.conn[0].tunnel.recv() {
+            if let Some(pf) = unwrap_frame(&f) {
+                out.push(pf);
+            }
+        }
+        return out;
+    }
+
+    // After a first-contact pairing: the host's identity, once its SLH-DSA root certificate
+    // verifies and the root matches the QR digest.
+    fn verified_pairing(&self) -> u8[]? {
+        ph := &self.conn[0].tunnel.paired_host;
+        mut verified: i32 = -1;
+        unsafe {
+            verified = ffi_crypto::borg_root_verify_cert(&ph.root_pub, &ph.server_public, &ph.cert_sig);
+        }
+        if (verified != 0) || (net_tunnel::hex(sha256(ph.root_pub[..])[..]).text() != self.peer.root_sha256_hex) {
+            return None;
+        }
+        return Some(ph.server_public.copy());
+    }
+}
+
+fn new_link(peer: PeerRecord, now_ms: u64) -> PeerLink {
+    return PeerLink { peer: peer, conn: net_tunnel::TunnelLink[], online: false, backoff_ms: BACKOFF_MIN_MS, next_attempt_ms: now_ms, last_rx_ms: now_ms, last_ping_ms: now_ms, frames_rx: 0, next_flush_ms: now_ms, wake_hinted: false, last_error: "".to_string() };
+}
+
+struct Endpoint {
+    tls: bool,
+    addr: u8[],
+    host: u8[]
+}
+
+// `wss://host[:port]` / `ws://host[:port]` (path ignored), or a bare `host:port` for TLS.
+fn parse_endpoint(url: &[u8]) -> Endpoint? {
+    mut tls := true;
+    mut rest := url;
+    if url.starts_with(b"wss://") {
+        rest = url[6..];
+    } else if url.starts_with(b"ws://") {
+        tls = false;
+        rest = url[5..];
+    }
+    mut end := rest.len();
+    for k in rest.len() {
+        if rest[k] == 47 {
+            end = k;
+            break;
+        }
+    }
+    hostport := rest[..end];
+    if hostport.len() == 0 {
+        return None;
+    }
+    if let Some(parts) = net_tunnel::split_host_port(hostport) {
+        (host, port) := parts;
+        if (host.len() == 0) || (net_tunnel::parse_dec(port[..]) ?? 0) == 0 {
+            return None;
+        }
+        return Some(Endpoint { tls: tls, addr: net_tunnel::own(hostport), host: host });
+    }
+    mut addr := net_tunnel::own(hostport);
+    if tls {
+        addr.append(b":443");
+    } else {
+        addr.append(b":80");
+    }
+    return Some(Endpoint { tls: tls, addr: addr, host: net_tunnel::own(hostport) });
+}
+
+fn sha256(data: &[u8]) -> u8[] {
+    mut out := u8[0; 32];
+    unsafe {
+        ffi_media::borg_sha256(data, out.cptr_mut());
+    }
+    return out;
+}
+
+pub struct PeerManager {
+    store: PeerStore,
+    identity: u64,
+    host_hex: string,
+    relay_ca: string,
+    tls_ctx: u64,
+    pub directory: PeerDirectory,
+    links: PeerLink[],
+    local: Instance[],
+    events: PeerEvent[]
+}
+
+impl PeerManager {
+    // Opens `<data_dir>/peers.db`; `identity` (borrowed) signs DPoP tokens and the tunnel
+    // handshakes; `relay_ca` (may be empty) verifies wss:// relays and direct TLS listeners.
+    pub fn open(data_dir: &[u8], identity: u64, relay_ca: &[u8], now_ms: u64) -> PeerError!PeerManager {
+        fs::create_dir_all(data_dir) ?? return perr("cannot create the peers data directory");
+        mut path := net_tunnel::own(data_dir);
+        path.append(b"/peers.db");
+        store := PeerStore::open(path[..])?;
+        mut links := PeerLink[];
+        for p in store.peers()? {
+            links.push(new_link(p, now_ms));
+        }
+        return PeerManager { store: store, identity: identity, host_hex: net_tunnel::hex(net_tunnel::identity_device_id(identity)[..]).text(), relay_ca: relay_ca.text(), tls_ctx: 0, directory: PeerDirectory::new(), links: links, local: Instance[], events: PeerEvent[] };
+    }
+
+    pub fn close(&mut self) {
+        for i in self.links.len() {
+            self.links[i].drop_conn();
+        }
+        net_tunnel::tls_client_ctx_free(self.tls_ctx);
+        self.tls_ctx = 0;
+        self.store.close();
+    }
+
+    fn link_index(&self, host: &[u8]) -> u64? {
+        for i, l in &self.links {
+            if l.peer.host_id_hex.bytes() == host {
+                return Some(i);
+            }
+        }
+        return None;
+    }
+
+    pub fn is_online(&self, host: &[u8]) -> bool {
+        i := self.link_index(host) ?? return false;
+        return self.links[i].online;
+    }
+
+    pub fn peers(&self) -> PeerRecord[] {
+        mut out := PeerRecord[];
+        for l in &self.links {
+            out.push(l.peer.copy());
+        }
+        return out;
+    }
+
+    // Stores a peer (pairing on first contact when `server_public_hex` is empty) and dials it.
+    pub fn add_peer(&mut self, rec: PeerRecord, now_ms: u64) -> PeerError!() {
+        if !is_host_hex(rec.host_id_hex.bytes()) || (rec.host_id_hex == self.host_hex) {
+            return perr("peer host id must be 32 hex digits naming another host");
+        }
+        psk := net_tunnel::unhex(rec.psk_hex.bytes()) ?? u8[];
+        root := net_tunnel::unhex(rec.root_sha256_hex.bytes()) ?? u8[];
+        if (psk.len() != 32) || (root.len() != 32) {
+            return perr("peer needs a 32-byte PSK and root digest");
+        }
+        if (rec.relay_url.len() == 0) && (rec.direct_addr.len() == 0) {
+            return perr("peer needs a relay URL or a direct address");
+        }
+        self.store.put_peer(&rec)?;
+        if let Some(i) = self.link_index(rec.host_id_hex.bytes()) {
+            self.links[i].drop_conn();
+            self.links[i] = new_link(rec, now_ms);
+        } else {
+            self.links.push(new_link(rec, now_ms));
+        }
+        return ();
+    }
+
+    // The sessions this host advertises; peers get the new directory when it changed.
+    pub fn set_local_instances(&mut self, instances: Instance[]) {
+        mut changed := instances.len() != self.local.len();
+        if !changed {
+            for k, i in &instances {
+                if !i.same(&self.local[k]) {
+                    changed = true;
+                }
+            }
+        }
+        self.local = instances;
+        if !changed {
+            return;
+        }
+        frames := self.directory_frames();
+        for li in self.links.len() {
+            if self.links[li].online {
+                for f in &frames {
+                    self.links[li].send(f);
+                }
+            }
+        }
+    }
+
+    pub fn take_events(&mut self) -> PeerEvent[] {
+        return self.events.replace(PeerEvent[]);
+    }
+
+    // Descriptors to poll(2) for the live links.
+    pub fn add_poll(&self, fds: &mut i32[], events: &mut u64[]) {
+        for l in &self.links {
+            if (l.conn.len() == 1) && !l.conn[0].closed {
+                fds.push(l.conn[0].fd());
+                events.push(l.conn[0].events());
+            }
+        }
+    }
+
+    fn online_hosts(&self) -> string[] {
+        mut out := string[];
+        for l in &self.links {
+            if l.online {
+                out.push(l.peer.host_id_hex.bytes().text());
+            }
+        }
+        return out;
+    }
+
+    // v1 `list_instances` over the daemon's sessions (`local`) plus the peer directory.
+    pub fn list_instances(&self, local: &Instance[], args: &json::Value) -> PeerError!json::Value {
+        filter := InstanceFilter::parse(args)?;
+        return self.directory.list_instances(local, &filter, &self.online_hosts());
+    }
+
+    fn directory_frames(&self) -> PeerFrame[] {
+        mut out := PeerFrame[];
+        mut batch := json::Value[];
+        mut size: u64 = 0;
+        for i in &self.local {
+            w := i.wire();
+            n := json::to_text(&w).len();
+            if (batch.len() > 0) && (size + n > DIRECTORY_CHUNK_BYTES) {
+                out.push(frame(PEER_KIND_DIRECTORY, json::Value::Object(json::Member[jm("host_id", js(self.host_hex.bytes())), jm("instances", json::Value::Array(batch.replace(json::Value[])))])));
+                size = 0;
+            }
+            batch.push(w);
+            size += n + 1;
+        }
+        out.push(frame(PEER_KIND_DIRECTORY, json::Value::Object(json::Member[jm("host_id", js(self.host_hex.bytes())), jm("instances", json::Value::Array(batch))])));
+        return out;
+    }
+
+    fn hello_frame(&self) -> PeerFrame {
+        return frame(PEER_KIND_HELLO, json::Value::Object(json::Member[jm("host_id", js(self.host_hex.bytes())), jm("proto", ju(PEER_PROTO))]));
+    }
+
+    pub fn ack_frame(msg_id: &[u8], state: DeliveryState, detail: &[u8]) -> PeerFrame {
+        return frame(PEER_KIND_ACK, json::Value::Object(json::Member[jm("msg_id", js(msg_id)), jm("state", js(state.name().bytes())), jm("detail", js(detail))]));
+    }
+
+    // Persists the message first, then sends it at once when the peer's link is up.
+    pub fn queue_message(&mut self, from_participant: &[u8], to_participant: &[u8], text: &[u8], delivery: &[u8], wake: bool, reply_to: &[u8], now_ms: u64) -> PeerError!PeerReceipt {
+        from := participant_id(from_participant) ?? return perr("from_participant must be a session id");
+        to := participant_id(to_participant) ?? return perr("to_participant must be a session id");
+        host := self.directory.host_of(to.bytes()) ?? return perr("no paired peer host reports that participant");
+        li := self.link_index(host.bytes()) ?? return perr("the participant's host is not a paired peer");
+        if (delivery != b"steer") && (delivery != b"queue") {
+            return perr("delivery must be steer or queue");
+        }
+        mut reply := "".to_string();
+        if reply_to.len() > 0 {
+            reply = participant_id(reply_to) ?? return perr("reply_to must be a message id");
+        }
+        body_text := text.text();
+        if body_text.trim().len() == 0 {
+            return perr("message must not be empty");
+        }
+        msg_id := uuid_text(net_tunnel::uuid_v7()[..]);
+        body := json::Value::Object(json::Member[
+            jm("msg_id", js(msg_id.bytes())),
+            jm("from_participant", js(from.bytes())),
+            jm("to_participant", js(to.bytes())),
+            jm("text", js(text)),
+            jm("delivery", js(delivery)),
+            jm("wake", jb(wake)),
+            jm("reply_to", js(reply.bytes())),
+            jm("attachments", json::Value::Array(json::Value[]))
+        ]);
+        payload := json::to_text(&body);
+        if payload.len() > MAX_PEER_PAYLOAD {
+            return perr("message is too large for a peer frame (16 KiB)");
+        }
+        wall := net_tunnel::wall_ms();
+        row := OutboxRow { msg_id: msg_id.bytes().text(), from_participant: from, to_participant: to, peer_host_hex: host.bytes().text(), payload_json: payload, delivery: delivery.text(), wake: wake, reply_to: reply, state: DeliveryState::Pending.name().to_string(), attempts: 0, next_retry_ms: 0, created_at_ms: wall, updated_at_ms: wall, last_error: "".to_string() };
+        self.store.insert_outbox(&row)?;
+        if self.links[li].online {
+            self.flush(li, now_ms)?;
+            return PeerReceipt { msg_id: msg_id, status: "dispatched".to_string() };
+        }
+        if wake && !self.links[li].wake_hinted {
+            self.links[li].wake_hinted = true;
+            self.events.push(PeerEvent::OfflineWakeNeeded(host));
+        }
+        return PeerReceipt { msg_id: msg_id, status: "queued_offline".to_string() };
+    }
+
+    // Withdraws a message still in flight.
+    pub fn recall(&mut self, msg_id: &[u8]) -> PeerError!bool {
+        return self.store.advance(msg_id, b"", .Recalled, b"recalled by sender", net_tunnel::wall_ms());
+    }
+
+    // Sends every due in-flight message on an online link; returns how many went out.
+    fn flush(&mut self, li: u64, now_ms: u64) -> PeerError!u64 {
+        if !self.links[li].online {
+            return 0;
+        }
+        self.links[li].next_flush_ms = now_ms + BACKOFF_MIN_MS / 2;
+        host := self.links[li].peer.host_id_hex.bytes().text();
+        rows := self.store.due(host.bytes(), now_ms)?;
+        mut sent: u64 = 0;
+        for r in &rows {
+            f := PeerFrame { kind: PEER_KIND_MESSAGE, payload: r.payload_json.bytes().copy() };
+            if !self.links[li].send(&f) {
+                break;
+            }
+            attempts := r.attempts + 1;
+            self.store.record_attempt(r.msg_id.bytes(), DeliveryState::Relayed.name(), attempts, now_ms + retry_delay(attempts), net_tunnel::wall_ms())?;
+            sent += 1;
+        }
+        return sent;
+    }
+
+    // Validates and applies one inbound peer frame from `peer_host_hex`.
+    pub fn on_inbound_frame(&mut self, peer_host_hex: &[u8], kind: u8, payload: &[u8], now_ms: u64) -> InboundPeerAction[] {
+        mut out := InboundPeerAction[];
+        if payload.len() > MAX_PEER_PAYLOAD {
+            return out;
+        }
+        v := json::parse(payload) ?? return out;
+        if v.as_object().is_none() {
+            return out;
+        }
+        if kind == PEER_KIND_MESSAGE {
+            self.on_message(peer_host_hex, &v, &mut out);
+            return out;
+        }
+        if kind == PEER_KIND_ACK {
+            msg_id := field_text(&v, b"msg_id", 36) ?? return out;
+            state := DeliveryState::parse((field_text(&v, b"state", 16) ?? return out).bytes()) ?? return out;
+            detail := field_text(&v, b"detail", 1024) ?? return out;
+            if (state.u8() == 2) || (state.u8() == 3) || (state.u8() == 4) {
+                self.store.advance(msg_id.bytes(), peer_host_hex, state, detail.bytes(), net_tunnel::wall_ms()) ?? false;
+            }
+            return out;
+        }
+        host := field_text(&v, b"host_id", 32) ?? return out;
+        if host.bytes() != peer_host_hex {
+            return out;
+        }
+        if kind == PEER_KIND_HELLO {
+            proto := field_u64(&v, b"proto") ?? return out;
+            if proto != PEER_PROTO {
+                return out;
+            }
+            for f in self.directory_frames() {
+                out.push(InboundPeerAction::Reply(f));
+            }
+        } else if kind == PEER_KIND_DIRECTORY {
+            if let Some(rows) = directory_rows(&v, peer_host_hex) {
+                self.directory.upsert(rows, now_ms);
+            }
+        }
+        return out;
+    }
+
+    fn on_message(&mut self, peer: &[u8], v: &json::Value, out: &mut InboundPeerAction[]) {
+        msg_id := field_text(v, b"msg_id", 36) ?? return;
+        if !is_uuid_text(msg_id.bytes()) {
+            return;
+        }
+        m := match parse_message(v, msg_id.bytes(), peer) {
+            Some(m) => m,
+            None => {
+                out.push(InboundPeerAction::Reply(PeerManager::ack_frame(msg_id.bytes(), .Failed, b"malformed peer message")));
+                return;
+            }
+        };
+        mut known := false;
+        for i in &self.local {
+            if i.id == m.to_participant {
+                known = true;
+            }
+        }
+        if !known {
+            out.push(InboundPeerAction::Reply(PeerManager::ack_frame(msg_id.bytes(), .Failed, b"unknown participant on this host")));
+            return;
+        }
+        match self.store.admit_once(&m, peer, net_tunnel::wall_ms()) {
+            e: PeerError => {
+                // Not recorded: no ack, so the sender retries.
+                return;
+            },
+            fresh: bool => {
+                if fresh {
+                    out.push(InboundPeerAction::AdmitMessage(m));
+                }
+            }
+        }
+        out.push(InboundPeerAction::Reply(PeerManager::ack_frame(msg_id.bytes(), .Admitted, b"")));
+    }
+
+    // v1-shaped delivery status of an outbound message.
+    pub fn get_message_status(&self, msg_id: &[u8], include_message: bool, text_offset_chars: u64, text_limit_chars: u64) -> PeerError!json::Value {
+        row := self.store.outbox(msg_id)? ?? return perr("unknown message id");
+        state := DeliveryState::parse(row.state.bytes()) ?? DeliveryState::Pending;
+        s := state.u8();
+        admitted := (s == 2) || (s == 3);
+        evidence := json::Value::Object(json::Member[
+            jm("queued", jb(true)),
+            jm("eligible_for_delivery", jb((s != 4) && (s != 5))),
+            jm("dispatched", jtrue_or_null(row.attempts > 0)),
+            jm("durably_admitted", jtrue_or_null(admitted)),
+            jm("acknowledged", jtrue_or_null(s == 3)),
+            jm("acknowledgment_recorded", jb(s == 3)),
+            jm("read", json::Value::Null),
+            jm("acted_on", json::Value::Null)
+        ]);
+        delivery := json::Value::Object(json::Member[
+            jm("recipient_id", js(row.to_participant.bytes())),
+            jm("peer_host_id", js(row.peer_host_hex.bytes())),
+            jm("state", js(row.state.bytes())),
+            jm("delivery_mode", js(row.delivery.bytes())),
+            jm("wake", jb(row.wake)),
+            jm("attempts", ju(row.attempts)),
+            jm("created_at_ms", ju(row.created_at_ms)),
+            jm("updated_at_ms", ju(row.updated_at_ms)),
+            jm("last_error", jtext_or_null(row.last_error.bytes())),
+            jm("evidence", evidence)
+        ]);
+        mut replies := json::Value[];
+        for r in self.store.replies_to(msg_id, row.to_participant.bytes())? {
+            truncated := r.preview.char_count() > REPLY_PREVIEW_CHARS;
+            replies.push(json::Value::Object(json::Member[
+                jm("message_id", js(r.msg_id.bytes())),
+                jm("author_id", js(r.from_participant.bytes())),
+                jm("received_at_ms", ju(r.received_at_ms)),
+                jm("preview_truncated", jb(truncated)),
+                jm("preview", js(char_page(&r.preview, 0, REPLY_PREVIEW_CHARS).bytes()))
+            ]));
+        }
+        mut result := json::Member[
+            jm("message_id", js(row.msg_id.bytes())),
+            jm("deliveries", json::Value::Array(json::Value[delivery])),
+            jm("observed_at_ms", ju(net_tunnel::wall_ms())),
+            jm("reply_evidence", json::Value::Object(json::Member[
+                jm("linked_replies", json::Value::Array(replies)),
+                jm("caveat", js(b"Only linked replies from the recipient that reached this host are shown. A linked reply is not proof of a useful answer, approval or completion."))
+            ])),
+            jm("source", js(b"durable peer outbox plus the inbound peer message log")),
+            jm("caveat", js(b"Unknown evidence stays null. Admitted means the peer host durably recorded the message; it is not proof of read or action."))
+        ];
+        if include_message {
+            body := json::parse(row.payload_json.bytes()) ?? json::Value::Null;
+            text := field_text(&body, b"text", MAX_PEER_PAYLOAD) ?? "".to_string();
+            total := text.char_count();
+            if text_offset_chars > total {
+                return perr("text_offset_chars exceeds message text");
+            }
+            limit := text_limit_chars.max(1).min(MAX_STATUS_TEXT_CHARS);
+            page := char_page(&text, text_offset_chars, limit);
+            next := text_offset_chars + page.char_count();
+            mut next_v := json::Value::Null;
+            if next < total {
+                next_v = ju(next);
+            }
+            result.push(jm("message", json::Value::Object(json::Member[
+                jm("message_id", js(row.msg_id.bytes())),
+                jm("author_id", js(row.from_participant.bytes())),
+                jm("reply_to_message_id", jtext_or_null(row.reply_to.bytes())),
+                jm("created_at_ms", ju(row.created_at_ms)),
+                jm("delivery_mode", js(row.delivery.bytes())),
+                jm("text", js(page.bytes())),
+                jm("text_offset_chars", ju(text_offset_chars)),
+                jm("next_text_offset_chars", next_v),
+                jm("total_text_chars", ju(total)),
+                jm("has_more", jb(next < total))
+            ])));
+        }
+        return json::Value::Object(result);
+    }
+
+    // `borgd sync`: asks every online peer for its directory and, with `send_pending`, replays
+    // the whole in-flight outbox now (receivers deduplicate by message id).
+    pub fn force_sync(&mut self, session_id: &[u8], send_pending: bool, now_ms: u64) -> PeerError!json::Value {
+        mut asked: u64 = 0;
+        mut replayed: u64 = 0;
+        for li in self.links.len() {
+            if !self.links[li].online {
+                continue;
+            }
+            hello := self.hello_frame();
+            self.links[li].send(&hello);
+            asked += 1;
+            if send_pending {
+                self.store.rearm(self.links[li].peer.host_id_hex.bytes())?;
+                replayed += self.flush(li, now_ms)?;
+            }
+        }
+        return json::Value::Object(json::Member[
+            jm("session_id", js(session_id)),
+            jm("instances", ju(self.directory.len())),
+            jm("inbox_synced", ju(asked)),
+            jm("outbox_synced", ju(replayed))
+        ]);
+    }
+
+    pub fn status_json(&self) -> json::Value {
+        mut rows := json::Value[];
+        for l in &self.links {
+            pending := self.store.count_in_flight(l.peer.host_id_hex.bytes()) ?? 0;
+            rows.push(json::Value::Object(json::Member[
+                jm("host_id", js(l.peer.host_id_hex.bytes())),
+                jm("display_name", js(l.peer.display_name.bytes())),
+                jm("paired", jb(l.peer.server_public_hex.len() > 0)),
+                jm("online", jb(l.online)),
+                jm("backoff_ms", ju(l.backoff_ms)),
+                jm("in_flight", ju(pending)),
+                jm("last_error", jtext_or_null(l.last_error.bytes()))
+            ]));
+        }
+        return json::Value::Array(rows);
+    }
+
+    // ---- links ----------------------------------------------------------------------------
+
+    fn link_down(&mut self, li: u64, now_ms: u64, why: &str) {
+        self.links[li].drop_conn();
+        self.links[li].last_error = why.to_string();
+        self.links[li].next_attempt_ms = now_ms + self.links[li].backoff_ms;
+        self.links[li].backoff_ms = (self.links[li].backoff_ms * 2).min(BACKOFF_MAX_MS);
+    }
+
+    fn tls_ctx(&mut self) -> u64 {
+        if self.tls_ctx == 0 {
+            self.tls_ctx = net_tunnel::tls_client_ctx(self.relay_ca.bytes(), b"") ?? 0;
+        }
+        return self.tls_ctx;
+    }
+
+    fn dpop(&self, host_id: &[u8]) -> u8[] {
+        now := net_tunnel::wall_ms();
+        mut token := u8[0; ffi_crypto::BORG_DPOP_MAX_TOKEN_LEN + 1];
+        mut n := ffi_crypto::SizeOut { val: 0 };
+        unsafe {
+            ffi_crypto::borg_dpop_sign(self.identity, host_id.cptr(), now, now + 60000, CMutPtr::null(), &mut token, &mut n);
+        }
+        return net_tunnel::own(token[..n.val]);
+    }
+
+    fn dial(&mut self, li: u64, now_ms: u64) {
+        self.links[li].last_rx_ms = now_ms;
+        self.links[li].last_ping_ms = now_ms;
+        self.links[li].frames_rx = 0;
+        p := self.links[li].peer.copy();
+        host_id := net_tunnel::unhex(p.host_id_hex.bytes()) ?? u8[];
+        mut keys := net_tunnel::ClientKeys { suite: ffi_crypto::BORG_SUITE_STANDARD, identity: self.identity, psk: net_tunnel::unhex(p.psk_hex.bytes()) ?? u8[], server_public: net_tunnel::unhex(p.server_public_hex.bytes()) ?? u8[], host_id: u8[], root_sha256: u8[] };
+        pairing := keys.server_public.len() == 0;
+        if pairing {
+            keys.host_id = host_id.copy();
+            keys.root_sha256 = net_tunnel::unhex(p.root_sha256_hex.bytes()) ?? u8[];
+        }
+        via_relay := p.relay_url.len() > 0;
+        mut url := p.direct_addr.bytes().copy();
+        if via_relay {
+            url = p.relay_url.bytes().copy();
+        }
+        ep := match parse_endpoint(url[..]) {
+            Some(e) => e,
+            None => {
+                self.link_down(li, now_ms, "bad peer address");
+                return;
+            }
+        };
+        tunnel := match net_tunnel::Tunnel::client(&keys) {
+            e: net_tunnel::NetError => {
+                self.link_down(li, now_ms, "bad peer keys");
+                return;
+            },
+            t: net_tunnel::Tunnel => t
+        };
+        mut t := tunnel;
+        mut tcp := match net_tunnel::TcpStream::open(ep.addr[..]) {
+            e: net_tunnel::NetError => {
+                t.free();
+                self.link_down(li, now_ms, "connect failed");
+                return;
+            },
+            s: net_tunnel::TcpStream => s
+        };
+        mut stream := net_tunnel::TlsStream::plain(tcp);
+        if ep.tls {
+            ctx := self.tls_ctx();
+            stream = match net_tunnel::TlsStream::client(tcp, ctx, ep.host[..]) {
+                e: net_tunnel::NetError => {
+                    tcp.close();
+                    t.free();
+                    self.link_down(li, now_ms, "TLS setup failed");
+                    return;
+                },
+                s: net_tunnel::TlsStream => s
+            };
+        }
+        conn := net_tunnel::Conn::pending(stream);
+        if !via_relay {
+            self.links[li].conn.push(net_tunnel::TunnelLink::stream(conn, t));
+            return;
+        }
+        mut path := net_tunnel::own(b"/ws/client/");
+        path.append(p.host_id_hex.bytes());
+        mut extra := net_http::Header[net_tunnel::dpop_header(self.dpop(host_id[..])[..])];
+        if pairing {
+            mut ticket := u8[0; 32];
+            psk := net_tunnel::unhex(p.psk_hex.bytes()) ?? u8[0; 32];
+            unsafe {
+                ffi_crypto::borg_pair_relay_ticket(host_id.cptr(), psk.cptr(), ticket.cptr_mut());
+            }
+            extra.push(net_http::Header::new(b"X-Borg-Pair-Ticket", net_tunnel::b64url(ticket[..])[..]));
+        }
+        mut authority := ep.host.copy();
+        if let Some(parts) = net_tunnel::split_host_port(ep.addr[..]) {
+            (h, port) := parts;
+            authority = h;
+            authority.push(58);
+            authority.append(port[..]);
+        }
+        match net_tunnel::TunnelLink::ws_client(conn, t, authority[..], path[..], &extra) {
+            e: net_tunnel::NetError => {
+                self.link_down(li, now_ms, "websocket upgrade failed");
+            },
+            l: net_tunnel::TunnelLink => {
+                self.links[li].conn.push(l);
+            }
+        }
+    }
+
+    // The tunnel came up: verify a first pairing, announce ourselves and replay the outbox.
+    fn on_established(&mut self, li: u64, now_ms: u64) -> PeerError!() {
+        if self.links[li].peer.server_public_hex.len() == 0 {
+            server_public := self.links[li].verified_pairing() ?? return perr("peer root certificate did not verify");
+            self.links[li].peer.server_public_hex = net_tunnel::hex(server_public[..]).text();
+            self.store.put_peer(&self.links[li].peer)?;
+        }
+        self.links[li].online = true;
+        self.links[li].backoff_ms = BACKOFF_MIN_MS;
+        self.links[li].wake_hinted = false;
+        self.links[li].last_error = "".to_string();
+        self.links[li].send_proto(net_mux::L0_CONTROL, .Hello, proto_hello());
+        hello := self.hello_frame();
+        self.links[li].send(&hello);
+        for f in self.directory_frames() {
+            self.links[li].send(&f);
+        }
+        self.store.rearm(self.links[li].peer.host_id_hex.bytes())?;
+        self.flush(li, now_ms)?;
+        return ();
+    }
+
+    // Drives every link: dial when due, pump, liveness (ping when idle, drop when silent) and
+    // inbound frames, then sends due outbox retries.
+    pub fn step(&mut self, now_ms: u64) {
+        for li in self.links.len() {
+            if !self.links[li].connected() {
+                if now_ms >= self.links[li].next_attempt_ms {
+                    self.dial(li, now_ms);
+                }
+                continue;
+            }
+            self.links[li].pump();
+            if self.links[li].closed() {
+                self.link_down(li, now_ms, "link closed");
+                continue;
+            }
+            self.links[li].note_rx(now_ms);
+            if since(now_ms, self.links[li].last_rx_ms) > PEER_DEAD_MS {
+                self.link_down(li, now_ms, "peer link silent");
+                continue;
+            }
+            if !self.links[li].online && self.links[li].established() {
+                match self.on_established(li, now_ms) {
+                    e: PeerError => {
+                        self.link_down(li, now_ms, "peer root certificate did not verify");
+                        self.links[li].backoff_ms = BACKOFF_MAX_MS;
+                        continue;
+                    },
+                    _ => {}
+                }
+            }
+            if !self.links[li].online {
+                continue;
+            }
+            host := self.links[li].peer.host_id_hex.bytes().text();
+            frames := self.links[li].take_frames();
+            for pf in frames {
+                actions := self.on_inbound_frame(host.bytes(), pf.kind, pf.payload[..], now_ms);
+                for a in actions {
+                    match a {
+                        .AdmitMessage(m) => {
+                            self.events.push(PeerEvent::Admit(m));
+                        },
+                        .Reply(r) => {
+                            self.links[li].send(&r);
+                        }
+                    }
+                }
+            }
+            if (since(now_ms, self.links[li].last_rx_ms) >= PEER_PING_MS) && (since(now_ms, self.links[li].last_ping_ms) >= PEER_PING_MS) {
+                self.links[li].last_ping_ms = now_ms;
+                self.links[li].send_proto(net_mux::L0_CONTROL, .Ping, proto_ping(now_ms));
+            }
+            if now_ms >= self.links[li].next_flush_ms {
+                self.flush(li, now_ms) ?? 0;
+            }
+            self.links[li].pump();
+        }
+    }
+}
+
+fn directory_rows(v: &json::Value, host: &[u8]) -> Instance[]? {
+    list := v.get(b"instances") ?? return None;
+    arr := list.as_array() ?? return None;
+    mut rows := Instance[];
+    for item in arr {
+        rows.push(Instance::from_wire(item, host) ?? return None);
+    }
+    return rows;
+}
+
+fn parse_message(v: &json::Value, msg_id: &[u8], peer: &[u8]) -> PeerMessage? {
+    from := field_text(v, b"from_participant", 36) ?? return None;
+    to := field_text(v, b"to_participant", 36) ?? return None;
+    text := field_text(v, b"text", MAX_PEER_PAYLOAD) ?? return None;
+    delivery := field_text(v, b"delivery", 8) ?? return None;
+    wake := field_bool(v, b"wake") ?? return None;
+    reply := field_text(v, b"reply_to", 36) ?? return None;
+    attachments := (v.get(b"attachments") ?? return None).as_array() ?? return None;
+    if !is_uuid_text(from.bytes()) || !is_uuid_text(to.bytes()) || (text.trim().len() == 0) || (attachments.len() != 0) {
+        return None;
+    }
+    if (delivery != "steer") && (delivery != "queue") {
+        return None;
+    }
+    if (reply.len() > 0) && !is_uuid_text(reply.bytes()) {
+        return None;
+    }
+    return Some(PeerMessage { msg_id: msg_id.text(), peer_host_hex: peer.text(), from_participant: from, to_participant: to, text: text, delivery: delivery, wake: wake, reply_to: reply });
+}

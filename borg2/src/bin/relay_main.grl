@@ -2,8 +2,11 @@
 //
 // borgd registers at `/ws/host/<host_id_hex>` (DPoP signed by its identity, pinned in memory on
 // first use); clients attach at `/ws/client/<host_id_hex>` or `/ws?host=<host_id_hex>` with a DPoP
-// from a device the host allowed, or a first-contact `X-Borg-Pair-Ticket`. Client WebSocket binary
-// messages are forwarded to the host as `chan u32 BE || ciphertext` and back, never decrypted.
+// from a device the host allowed, or a first-contact `X-Borg-Pair-Ticket`. Browsers, which cannot set
+// headers, offer the same credentials as `borg-dpop.<token>` / `borg-ticket.<hex>` subprotocols next
+// to `borg-v2`, or as `dpop=` / `ticket=` query parameters. Client WebSocket binary messages are
+// forwarded to the host as `chan u32 BE || ciphertext` and back, never decrypted. Idle WebSockets
+// are pinged every 20 s and dropped after 60 s of silence, so half-open sockets never wedge a host.
 // `POST /push/wake` lets an authenticated host wake an offline device through APNs/FCM with an
 // opaque sealed `borg_wake` blob. All tables live in memory and die with the process.
 module relay_main;
@@ -20,6 +23,9 @@ pub const MAX_PEER_BACKLOG: u64 = 8388608;
 pub const HTTP_IDLE_MS: u64 = 30000;
 pub const MAX_HOSTS: u64 = 4096;
 pub const MAX_ALLOWED_DEVICES: u64 = 256;
+pub const RELAY_PING_MS: u64 = 20000;
+pub const RELAY_IDLE_REAP_MS: u64 = 60000;
+pub const BROWSER_PROTOCOL: string = "borg-v2";
 
 const USAGE: string = "usage: borg-relay [options]
   --listen <addr:port>       listen address (default 0.0.0.0:8443)
@@ -191,7 +197,9 @@ struct RConn {
     chan: u64,
     device_id: u8[],
     closing: bool,
-    waiting_push: bool
+    waiting_push: bool,
+    last_rx_ms: u64,
+    last_ping_ms: u64
 }
 
 struct PushSlot {
@@ -217,6 +225,7 @@ pub struct RelayServer {
     jti: u64,
     next_id: u64,
     next_chan: u64,
+    now: u64,
     apns: net_push::ApnsSigner,
     fcm: net_push::FcmClient,
     pub stats: RelayStats
@@ -253,6 +262,111 @@ fn dpop_token(head: &net_http::Head) -> u8[] {
         return net_tunnel::own(v[5..]);
     }
     return u8[];
+}
+
+fn since(now: u64, then: u64) -> u64 {
+    if now > then {
+        return now - then;
+    }
+    return 0;
+}
+
+fn trim_ows(s: &[u8]) -> &[u8] {
+    mut lo: u64 = 0;
+    mut hi := s.len();
+    while (lo < hi) && ((s[lo] == 32) || (s[lo] == 9)) {
+        lo += 1;
+    }
+    while (hi > lo) && ((s[hi - 1] == 32) || (s[hi - 1] == 9)) {
+        hi -= 1;
+    }
+    return s[lo..hi];
+}
+
+fn query_param<a>(query: &a [u8], key: &[u8]) -> (&a [u8])? {
+    for part in query.split_byte(38) {
+        if (part.len() > key.len()) && (part[..key.len()] == key) && (part[key.len()] == 61) {
+            return Some(part[key.len() + 1..]);
+        }
+    }
+    return None;
+}
+
+// The value of an offered `Sec-WebSocket-Protocol` entry `<prefix><value>`.
+fn subprotocol<a>(head: &a net_http::Head, prefix: &[u8]) -> (&a [u8])? {
+    for h in &head.headers {
+        if !net_http::eq_ignore_case(h.name[..], b"sec-websocket-protocol") {
+            continue;
+        }
+        for item in h.value[..].split_byte(44) {
+            t := trim_ows(item);
+            if (t.len() > prefix.len()) && (t[..prefix.len()] == prefix) {
+                return Some(t[prefix.len()..]);
+            }
+        }
+    }
+    return None;
+}
+
+// A client's DPoP token and pairing ticket: headers first, then browser subprotocols, then the
+// query string.
+fn client_credentials(head: &net_http::Head, query: &[u8]) -> (u8[], u8[]) {
+    mut token := dpop_token(head);
+    if token.len() == 0 {
+        if let Some(v) = subprotocol(head, b"borg-dpop.") {
+            token = net_tunnel::own(v);
+        } else if let Some(v) = query_param(query, b"dpop") {
+            token = net_tunnel::own(v);
+        }
+        if token.len() > ffi_crypto::BORG_DPOP_MAX_TOKEN_LEN {
+            token = u8[];
+        }
+    }
+    mut ticket := u8[];
+    if let Some(v) = head.header(b"x-borg-pair-ticket") {
+        ticket = net_tunnel::own(v);
+    } else if let Some(v) = subprotocol(head, b"borg-ticket.") {
+        ticket = net_tunnel::own(v);
+    } else if let Some(v) = query_param(query, b"ticket") {
+        ticket = net_tunnel::own(v);
+    }
+    return (token, ticket);
+}
+
+// A pairing ticket as 64 hex digits or base64url.
+fn decode_ticket(text: &[u8]) -> u8[]? {
+    if text.len() == 64 {
+        return net_tunnel::unhex(text);
+    }
+    return net_tunnel::unb64url(text);
+}
+
+// The 101 for a browser that offered `borg-v2`: it must get back a protocol it offered.
+fn browser_upgrade(head: &net_http::Head) -> u8[] {
+    version := head.header(b"sec-websocket-version") ?? return u8[];
+    key := head.header(b"sec-websocket-key") ?? return u8[];
+    nonce := net_http::base64_decode(key) ?? return u8[];
+    if (head.method[..] != b"GET") || (head.minor_version != 1) || (version != b"13") || (nonce.len() != 16) || !head.has_token(b"upgrade", b"websocket") || !head.has_token(b"connection", b"upgrade") {
+        return u8[];
+    }
+    mut out := net_tunnel::own(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ");
+    out.append(net_http::ws_accept(key)[..]);
+    out.append(b"\r\nSec-WebSocket-Protocol: ");
+    out.append(BROWSER_PROTOCOL.bytes());
+    out.append(b"\r\n\r\n");
+    return out;
+}
+
+// `/ws?host=<hex>[&...]`.
+fn query_host(path: &[u8], query: &[u8]) -> u8[]? {
+    if path != b"/ws" {
+        return None;
+    }
+    v := query_param(query, b"host") ?? return None;
+    if v.len() != 32 {
+        return None;
+    }
+    return net_tunnel::unhex(v);
 }
 
 fn host_from_path(target: &[u8], prefix: &[u8]) -> u8[]? {
@@ -302,7 +416,7 @@ impl RelayServer {
         }
         apns := net_push::ApnsSigner::new(copy_apns(&cfg.apns));
         fcm := net_push::FcmClient::new(copy_fcm(&cfg.fcm));
-        return RelayServer { listener: listener, tls_ctx: tls_ctx, cert_pem: cert_pem, cfg: cfg, hosts: HostRec[], conns: RConn[], pushes: PushSlot[], jti: jti.val, next_id: 1, next_chan: 1, apns: apns, fcm: fcm, stats: RelayStats { forwarded_frames: 0, forwarded_bytes: 0, rejected: 0, pushes: 0 } };
+        return RelayServer { listener: listener, tls_ctx: tls_ctx, cert_pem: cert_pem, cfg: cfg, hosts: HostRec[], conns: RConn[], pushes: PushSlot[], jti: jti.val, next_id: 1, next_chan: 1, now: net_tunnel::now_ms(), apns: apns, fcm: fcm, stats: RelayStats { forwarded_frames: 0, forwarded_bytes: 0, rejected: 0, pushes: 0 } };
     }
 
     pub fn port(&self) -> u64 {
@@ -361,6 +475,12 @@ impl RelayServer {
 
     // One poll(2) round (at most `timeout_ms`) and everything it made ready.
     pub fn step(&mut self, timeout_ms: u64) {
+        self.step_at(timeout_ms, net_tunnel::now_ms());
+    }
+
+    // `step` on the caller's monotonic clock, which drives WebSocket liveness.
+    pub fn step_at(&mut self, timeout_ms: u64, now_ms: u64) {
+        self.now = now_ms;
         mut fds := i32[self.listener.fd];
         mut ev := u64[net_tunnel::POLLIN];
         mut wait := timeout_ms;
@@ -385,8 +505,28 @@ impl RelayServer {
             self.service(i);
             i += 1;
         }
+        self.heartbeat();
         self.step_pushes();
         self.reap();
+    }
+
+    // Pings WebSockets idle for RELAY_PING_MS and fails those silent past RELAY_IDLE_REAP_MS;
+    // `reap` then propagates the disconnect to the other side.
+    fn heartbeat(&mut self) {
+        now := self.now;
+        for i in self.conns.len() {
+            if (self.conns[i].role == .Http) || self.conns[i].closing {
+                continue;
+            }
+            idle := since(now, self.conns[i].last_rx_ms);
+            if idle > RELAY_IDLE_REAP_MS {
+                self.conns[i].conn.failed = true;
+            } else if (idle >= RELAY_PING_MS) && (since(now, self.conns[i].last_ping_ms) >= RELAY_PING_MS) {
+                self.conns[i].conn.send(net_tunnel::ws_message(false, .Ping, b"")[..]);
+                self.conns[i].last_ping_ms = now;
+                self.conns[i].conn.flush_tx();
+            }
+        }
     }
 
     fn accept_all(&mut self) {
@@ -403,7 +543,7 @@ impl RelayServer {
             }
             id := self.next_id;
             self.next_id += 1;
-            self.conns.push(RConn { id: id, conn: net_tunnel::Conn::new(s), role: .Http, http: net_http::HttpParser::request(), ws: net_http::WsDecoder::server(), host_id: u8[], chan: 0, device_id: u8[], closing: false, waiting_push: false });
+            self.conns.push(RConn { id: id, conn: net_tunnel::Conn::new(s), role: .Http, http: net_http::HttpParser::request(), ws: net_http::WsDecoder::server(), host_id: u8[], chan: 0, device_id: u8[], closing: false, waiting_push: false, last_rx_ms: self.now, last_ping_ms: self.now });
         }
     }
 
@@ -453,6 +593,18 @@ impl RelayServer {
         }
         method := self.conns[i].http.head.method.copy();
         target := self.conns[i].http.head.target.copy();
+        mut cut := target.len();
+        for k in target.len() {
+            if target[k] == 63 {
+                cut = k;
+                break;
+            }
+        }
+        path := target[..cut];
+        mut query := target[cut..];
+        if query.len() > 0 {
+            query = query[1..];
+        }
         if (method[..] == b"GET") && (target[..] == b"/healthz") {
             body := f"{{\"ok\":true,\"hosts\":{self.hosts_online()},\"clients\":{self.clients_attached()}}}";
             self.conns[i].conn.send(json_response(200, b"OK", body.bytes())[..]);
@@ -461,10 +613,10 @@ impl RelayServer {
             self.on_push(i);
         } else if let Some(host_id) = host_from_path(target[..], b"/ws/host/") {
             self.on_host_upgrade(i, host_id[..]);
-        } else if let Some(host_id) = host_from_path(target[..], b"/ws/client/") {
-            self.on_client_upgrade(i, host_id[..]);
-        } else if let Some(host_id) = host_from_path(target[..], b"/ws?host=") {
-            self.on_client_upgrade(i, host_id[..]);
+        } else if let Some(host_id) = host_from_path(path, b"/ws/client/") {
+            self.on_client_upgrade(i, host_id[..], query);
+        } else if let Some(host_id) = query_host(path, query) {
+            self.on_client_upgrade(i, host_id[..], query);
         } else {
             self.reject(i, 404, b"not found");
         }
@@ -480,13 +632,20 @@ impl RelayServer {
     }
 
     fn upgrade(&mut self, i: u64) -> bool {
-        r := net_http::accept_ws_upgrade(&self.conns[i].http.head);
-        resp := r ?? u8[];
+        head := &self.conns[i].http.head;
+        mut resp := u8[];
+        if !head.has_token(b"sec-websocket-protocol", net_http::ws_protocol()) && head.has_token(b"sec-websocket-protocol", BROWSER_PROTOCOL.bytes()) {
+            resp = browser_upgrade(head);
+        } else {
+            resp = net_http::accept_ws_upgrade(head) ?? u8[];
+        }
         if resp.len() == 0 {
             self.reject(i, 400, b"bad websocket upgrade");
             return false;
         }
         self.conns[i].conn.send(resp[..]);
+        self.conns[i].last_rx_ms = self.now;
+        self.conns[i].last_ping_ms = self.now;
         return true;
     }
 
@@ -574,7 +733,7 @@ impl RelayServer {
         }
     }
 
-    fn on_client_upgrade(&mut self, i: u64, host_id: &[u8]) {
+    fn on_client_upgrade(&mut self, i: u64, host_id: &[u8], query: &[u8]) {
         hi := self.host_index(host_id);
         if hi.is_none() {
             self.reject(i, 404, b"unknown host");
@@ -585,11 +744,7 @@ impl RelayServer {
             self.reject(i, 404, b"host offline");
             return;
         }
-        token := dpop_token(&self.conns[i].http.head);
-        mut ticket := u8[];
-        if let Some(v) = self.conns[i].http.head.header(b"x-borg-pair-ticket") {
-            ticket = net_tunnel::own(v);
-        }
+        (token, ticket) := client_credentials(&self.conns[i].http.head, query);
         mut device := u8[];
         mut paired := false;
         if token.len() > 0 {
@@ -618,7 +773,7 @@ impl RelayServer {
                 self.reject(i, 401, b"unknown device");
                 return;
             }
-            raw := net_tunnel::unb64url(ticket[..]) ?? u8[];
+            raw := decode_ticket(ticket[..]) ?? u8[];
             expected := self.hosts[h].ticket.copy();
             if (expected.len() == 0) || !net_tunnel::ct_eq(raw[..], expected[..]) {
                 self.reject(i, 403, b"pairing ticket refused");
@@ -666,6 +821,9 @@ impl RelayServer {
         mut msgs := net_http::WsMessage[];
         while let Some(m) = self.conns[i].ws.next() {
             msgs.push(m);
+        }
+        if msgs.len() > 0 {
+            self.conns[i].last_rx_ms = self.now;
         }
         for m in msgs {
             if m.opcode == .Binary {
