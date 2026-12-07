@@ -324,13 +324,10 @@ fn doctor(cli: &tui_app::Cli) -> u64 {
     sock_detail.append(if alive { " (accepting)" } else { " (not running)" });
     check(&mut checks, "borgd socket", alive, false, &sock_detail);
     cfg := tui_app::config_dir();
-    mut have_identity := true;
-    for f in ["device.key", "host.pub", "psk"] {
-        mut p := cfg.copy();
-        p.push(47);
-        p.append(f);
-        have_identity = have_identity && fs::exists(&p);
-    }
+    have_dev := read_file(&cfg, "device.key").len() != 0;
+    have_psk := read_file(&cfg, "psk").len() == 32;
+    have_host := (read_file(&cfg, "host.pub").len() != 0) || (read_file(&cfg, "pair.meta").len() == 48);
+    have_identity := have_dev && have_psk && have_host;
     mut cfg_detail := cfg.copy();
     cfg_detail.append(if have_identity { " (paired)" } else { " (not paired)" });
     check(&mut checks, "config", have_identity, false, &cfg_detail);
