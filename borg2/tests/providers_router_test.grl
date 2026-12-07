@@ -1,0 +1,955 @@
+// Live end-to-end suite for the provider router and credential manager: the deterministic mock
+// provider server (tools/mock_providers/server.py) and mock ACP agent (mock_acp.py) are spawned
+// with `borg_proc_spawn`, every provider family is streamed over real loopback HTTP, and
+// credential discovery runs against temporary HOME directories.
+module providers_router_test;
+use env;
+use fs;
+use json;
+use strings;
+use ffi_sys;
+use net_http;
+use prov_types;
+use prov_anthropic;
+use prov_openai;
+use prov_acp;
+use prov_auth;
+use prov_router;
+use tool_search;
+
+struct Suite {
+    passed: u64,
+    failed: u64
+}
+
+impl Suite {
+    fn check(&mut self, ok: bool, name: &[u8]) {
+        if ok {
+            self.passed += 1;
+        } else {
+            self.failed += 1;
+            println(f"FAIL {name.text()}");
+        }
+    }
+    fn eq(&mut self, got: &[u8], want: &[u8], name: &[u8]) {
+        if got != want {
+            println(f"  got:  {got.text()}");
+            println(f"  want: {want.text()}");
+        }
+        self.check(got == want, name);
+    }
+}
+
+fn repo_root() -> string {
+    mut candidate := ".".text();
+    for i in 4 {
+        if fs::exists(&f"{candidate}/tools/mock_providers/server.py") {
+            return candidate;
+        }
+        candidate = f"{candidate}/..";
+    }
+    ".".text()
+}
+
+fn absolute(path: &[u8]) -> string {
+    if path.starts_with("/") {
+        return path.text();
+    }
+    match fs::current_dir() {
+        p: fs::Path => {
+            return f"{p.show()}/{path.text()}";
+        },
+        e: fs::Error => {
+            return path.text();
+        }
+    }
+}
+
+fn normal_text() -> &'static str {
+    "Hello from the Borg mock provider. This reply is deterministic."
+}
+
+// ---- Event folding -------------------------------------------------------------------------
+
+struct Folded {
+    text: string,
+    thinking: string,
+    signature: string,
+    calls: prov_types::ToolCall[],
+    stop: string,
+    error_code: string,
+    error_class: u64,
+    limited: bool,
+    retry_after: u64,
+    output_tokens: u64
+}
+
+fn fold(events: &prov_types::ProviderEvent[]) -> Folded {
+    mut f := Folded {
+        text: "".text(),
+        thinking: "".text(),
+        signature: "".text(),
+        calls: prov_types::ToolCall[],
+        stop: "".text(),
+        error_code: "".text(),
+        error_class: 99,
+        limited: false,
+        retry_after: 0,
+        output_tokens: 0,
+    };
+    for ev in events {
+        match ev {
+            TextDelta(t) => {
+                f.text.append(t);
+            },
+            ThinkingDelta(t) => {
+                f.thinking.append(t);
+            },
+            ThinkingSignature(s) => {
+                f.signature.append(s);
+            },
+            ToolCallDone(c) => {
+                f
+                    .calls
+                    .push(
+                        prov_types::ToolCall {
+                            index: c.index,
+                            id: c.id.text(),
+                            name: c.name.text(),
+                            arguments: c.arguments.text(),
+                        }
+                    );
+            },
+            UsageUpdate(u) => {
+                f.output_tokens = u.output_tokens;
+            },
+            TurnDone(s) => {
+                match s {
+                    .EndTurn => {
+                        f.stop = "end_turn".text();
+                    },
+                    .ToolUse => {
+                        f.stop = "tool_use".text();
+                    },
+                    .MaxTokens => {
+                        f.stop = "max_tokens".text();
+                    },
+                    .Cancelled => {
+                        f.stop = "cancelled".text();
+                    }
+                }
+            },
+            ProviderError(p) => {
+                f.error_code = p.code.text();
+                f.error_class = p.class.u8().u64();
+            },
+            RateLimited(r) => {
+                f.limited = true;
+                f.retry_after = r.retry_after_secs;
+                f.error_code = r.code.text();
+            },
+            _ => {}
+        }
+    }
+    f
+}
+
+fn turn_request(text: &[u8]) -> prov_types::TurnRequest {
+    mut tools := prov_types::ToolSpec[];
+    tools.push(
+        prov_types::ToolSpec {
+            name: "read_file".text(),
+            description: "Read a file".text(),
+            input_schema: prov_types::parse_json(
+                "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}"
+            )
+                ?? json::Value::Null,
+        }
+    );
+    mut content := prov_types::ContentPart[];
+    content.push(prov_types::ContentPart::Text(text.text()));
+    mut messages := prov_types::Message[];
+    messages.push(prov_types::Message { role: .User, content: content });
+    prov_types::TurnRequest {
+        model: "mock-model".text(),
+        system: "You are terse.".text(),
+        messages: messages,
+        tools: tools,
+        thinking: prov_types::ThinkingConfig { mode: .Off, effort: "".text(), budget_tokens: 0 },
+        max_tokens: 1024,
+        cache: .Ephemeral,
+        session_id: "sess-router-test".text(),
+        request_id: "req-router-test".text(),
+        prompt_cache_key: "".text(),
+    }
+}
+
+fn scenario(req: prov_types::HttpRequest, name: &[u8]) -> prov_types::HttpRequest {
+    mut out := req;
+    out.headers.push(prov_types::Header { name: "x-mock-scenario".text(), value: name.text() });
+    out
+}
+
+fn fast_policy() -> prov_router::RetryPolicy {
+    prov_router::RetryPolicy {
+        max_attempts: 3,
+        base_delay_ms: 5,
+        max_delay_ms: 20,
+        max_retry_after_ms: 20,
+    }
+}
+
+fn limits() -> prov_router::Limits {
+    mut l := prov_router::default_limits();
+    l.connect_timeout_ms = 5000;
+    l.read_timeout_ms = 15000;
+    l
+}
+
+fn run(
+    family: prov_router::Family,
+    req: prov_types::HttpRequest
+) -> (prov_router::TurnStream, Folded) {
+    mut stream := prov_router::start_turn(family, req, fast_policy(), limits());
+    events := stream.collect();
+    (stream, fold(&events))
+}
+
+// ---- Mock server ---------------------------------------------------------------------------
+
+fn start_mock(root: &[u8]) -> (prov_router::Child, string) {
+    mut argv := string[];
+    argv.push("python3".text());
+    argv.push(f"{root.text()}/tools/mock_providers/server.py");
+    argv.push("--port".text());
+    argv.push("0".text());
+    argv.push("--watch-stdin".text());
+    mut child := prov_router::spawn_child(&argv, "")!;
+    line := child.read_line(20000)!;
+    doc := prov_types::parse_json(&line) ?? json::Value::Null;
+    (child, prov_types::text_of(&doc, "url"))
+}
+
+// ---- Transport and retry policy ------------------------------------------------------------
+
+fn transport_suite(t: &mut Suite) {
+    u := prov_router::parse_url("https://api.anthropic.com/v1/messages?beta=true")!;
+    t.check(u.tls && (u.port == 443) && (u.host == "api.anthropic.com"), "url: https defaults");
+    t.eq(&u.target, "/v1/messages?beta=true", "url: target keeps the query");
+    v := prov_router::parse_url("http://127.0.0.1:8123")!;
+    t.check(!v.tls && (v.port == 8123) && (v.target == "/"), "url: loopback http");
+    match prov_router::parse_url("ftp://x") {
+        e: prov_router::NetError => {
+            t.eq(&e.code, "bad_url", "url: unsupported scheme");
+        },
+        _ => {
+            t.check(false, "url: unsupported scheme");
+        }
+    }
+    t.eq(
+        &prov_router::rebase_url(
+            "https://chatgpt.com/backend-api/codex/responses",
+            "http://127.0.0.1:9/"
+        ),
+        "http://127.0.0.1:9/backend-api/codex/responses",
+        "url: rebase keeps the path"
+    );
+    p := prov_router::default_retry();
+    t.check(p.delay_ms(1, 401, 0, "") == None, "retry: 401 is terminal");
+    t.check(p.delay_ms(1, 403, 0, "") == None, "retry: 403 is terminal");
+    t.check(p.delay_ms(1, 400, 0, "") == None, "retry: 400 is terminal");
+    t.check(p.delay_ms(1, 529, 0, "") == Some(1000), "retry: 529 backs off");
+    t.check(p.delay_ms(3, 503, 0, "") == Some(4000), "retry: exponential backoff");
+    t.check(p.delay_ms(1, 429, 7, "") == Some(7000), "retry: honours Retry-After");
+    t.check(p.delay_ms(1, 429, 600, "") == Some(60000), "retry: caps Retry-After");
+    t.check(p.delay_ms(4, 503, 0, "") == None, "retry: attempt budget");
+    t.check(
+        p.delay_ms(1, 429, 7, "usage_limit_reached") == None,
+        "retry: quota exhaustion is final"
+    );
+    t.eq(&prov_router::rfc3339(1767225600000), "2026-01-01T00:00:00Z", "rfc3339");
+}
+
+// ---- Anthropic Messages SSE ----------------------------------------------------------------
+
+fn anthropic_request(url: &[u8], name: &[u8]) -> prov_types::HttpRequest {
+    route := prov_anthropic::Route {
+        auth: prov_anthropic::Auth::ApiKey("sk-ant-api-test".text()),
+        base_url: url.text(),
+        betas: string[],
+        parent_agent_id: "".text(),
+    };
+    scenario(prov_anthropic::build_request(&turn_request("hello"), &route), name)
+}
+
+fn anthropic_suite(t: &mut Suite, url: &[u8]) {
+    (s, f) := run(.Anthropic, anthropic_request(url, "normal"));
+    t.eq(&f.text, normal_text(), "anthropic normal: text");
+    t.eq(&f.stop, "end_turn", "anthropic normal: stop");
+    t.check(
+        (s.attempts == 1) && (s.status == 200) && !s.truncated,
+        "anthropic normal: one attempt"
+    );
+    t.check(f.output_tokens > 0, "anthropic normal: usage");
+
+    (s2, f2) := run(.Anthropic, anthropic_request(url, "tools"));
+    t.eq(&f2.stop, "tool_use", "anthropic tools: stop");
+    t.check(f2.calls.len() == 2, "anthropic tools: two calls");
+    if f2.calls.len() == 2 {
+        t.eq(&f2.calls[0].name, "read_file", "anthropic tools: first call");
+        t.eq(&f2.calls[0].arguments, "{\"path\":\"README.md\"}", "anthropic tools: streamed input");
+        t.eq(&f2.calls[1].name, "search_files", "anthropic tools: second call");
+    }
+
+    (s3, f3) := run(.Anthropic, anthropic_request(url, "thinking"));
+    t.check(
+        f3.thinking.starts_with("The user wants a deterministic answer"),
+        "anthropic thinking: text"
+    );
+    t.check(f3.signature.len() > 40, "anthropic thinking: signature");
+    t.eq(&f3.text, normal_text(), "anthropic thinking: reply");
+
+    (s4, f4) := run(.Anthropic, anthropic_request(url, "rate_limit"));
+    t.check(s4.attempts == 3, "anthropic 429: retried to the attempt budget");
+    t.check(
+        (s4.delays_ms.len() == 2) && (s4.delays_ms[0] == 20),
+        "anthropic 429: Retry-After capped"
+    );
+    t.check(f4.limited && (f4.retry_after == 7), "anthropic 429: surfaces RateLimited");
+
+    (s5, f5) := run(.Anthropic, anthropic_request(url, "auth"));
+    t.check((s5.attempts == 1) && (s5.status == 401), "anthropic 401: no retry");
+    t.check(
+        f5.error_class == prov_types::HttpErrorClass::RefreshOnce.u8().u64(),
+        "anthropic 401: refresh class"
+    );
+
+    (s6, f6) := run(.Anthropic, anthropic_request(url, "truncate"));
+    t.check(s6.truncated, "anthropic truncate: transport saw the cut");
+    t.eq(&f6.error_code, "connection_lost", "anthropic truncate: incomplete stream");
+    t.check(
+        (f6.stop.len() == 0) && (f6.text.len() > 0),
+        "anthropic truncate: partial text, no TurnDone"
+    );
+}
+
+// ---- Responses (ChatGPT Codex) SSE ---------------------------------------------------------
+
+fn responses_request(url: &[u8], name: &[u8]) -> prov_types::HttpRequest {
+    route := prov_openai::ResponsesRoute {
+        bearer: "codex-token".text(),
+        account_id: "acct-mock".text(),
+        turn_state: "".text(),
+        service_tier: "".text(),
+    };
+    req := prov_openai::build_responses_request(&turn_request("hello"), &route);
+    scenario(prov_router::with_base(req, url), name)
+}
+
+fn responses_suite(t: &mut Suite, url: &[u8]) {
+    (s, f) := run(.Responses, responses_request(url, "normal"));
+    t.eq(&f.text, normal_text(), "responses normal: text");
+    t.eq(&f.stop, "end_turn", "responses normal: stop");
+    t.check(s.turn_state.starts_with("ts_mock_"), "responses normal: x-codex-turn-state recorded");
+
+    (s2, f2) := run(.Responses, responses_request(url, "tools"));
+    t.check(
+        (f2.calls.len() == 1) && (f2.calls[0].name == "exec"),
+        "responses tools: function call"
+    );
+    t.check(f2.thinking.contains("Planning"), "responses tools: reasoning summary");
+    t.eq(&f2.stop, "tool_use", "responses tools: stop");
+
+    (s3, f3) := run(.Responses, responses_request(url, "failed"));
+    t.eq(&f3.error_code, "server_error", "responses failed: in-stream failure");
+    t.check(s3.attempts == 1, "responses failed: not replayed under the caller");
+
+    (s4, f4) := run(.Responses, responses_request(url, "truncate"));
+    t.check(s4.truncated && (f4.error_code == "connection_lost"), "responses truncate: incomplete");
+
+    (s5, f5) := run(.Responses, responses_request(url, "rate_limit"));
+    t.check((s5.attempts == 1) && f5.limited, "responses usage limit: not retried");
+    t.eq(&f5.error_code, "usage_limit_reached", "responses usage limit: code");
+}
+
+// ---- Chat Completions SSE (OpenCode Go lane) -----------------------------------------------
+
+fn chat_request(url: &[u8], name: &[u8]) -> prov_types::HttpRequest {
+    route := prov_openai::ChatRoute {
+        base_url: f"{url.text()}/v1",
+        api_key: "oc-go-key".text(),
+        lane: .OpenCodeGo,
+        reasoning: .None,
+    };
+    scenario(prov_openai::build_chat_request(&turn_request("what is grail"), &route), name)
+}
+
+fn chat_suite(t: &mut Suite, url: &[u8]) {
+    (s, f) := run(.Chat, chat_request(url, "normal"));
+    t.check(f.text.starts_with("Mock answer for: what is grail"), "chat normal: text");
+    t.eq(&f.stop, "end_turn", "chat normal: stop");
+
+    (s2, f2) := run(.Chat, chat_request(url, "tools"));
+    t.check(f2.calls.len() == 2, "chat tools: two calls");
+    if f2.calls.len() == 2 {
+        t.eq(
+            &f2.calls[1].arguments,
+            "{\"pattern\":\"TODO\"}",
+            "chat tools: concatenated arguments"
+        );
+    }
+    t.eq(&f2.stop, "tool_use", "chat tools: stop");
+
+    (s3, f3) := run(.Chat, chat_request(url, "auth"));
+    t.check((s3.attempts == 1) && (s3.status == 401), "chat 401: terminal, no retry");
+    t.check(
+        f3.error_class == prov_types::HttpErrorClass::RefreshOnce.u8().u64(),
+        "chat 401: class"
+    );
+}
+
+// ---- Gemini / Antigravity ACP subprocess ---------------------------------------------------
+
+fn acp_argv(root: &[u8], scenario_name: &[u8]) -> string[] {
+    mut argv := string[];
+    argv.push("python3".text());
+    argv.push(f"{root.text()}/tools/mock_providers/mock_acp.py");
+    argv.push("acp".text());
+    argv.push("--scenario".text());
+    argv.push(scenario_name.text());
+    argv
+}
+
+fn mcp_servers() -> prov_acp::McpServerSpec[] {
+    mut env := prov_types::Header[];
+    env.push(
+        prov_types::Header { name: "BORG_AGENT_TOOL_PROVIDER".text(), value: "gemini".text() }
+    );
+    mut args := string[];
+    args.push("__agent-mcp".text());
+    mut out := prov_acp::McpServerSpec[];
+    out.push(
+        prov_acp::McpServerSpec {
+            name: "borg_agent".text(),
+            command: "/usr/bin/borg".text(),
+            args: args,
+            env: env,
+        }
+    );
+    out
+}
+
+struct AcpTurn {
+    text: string,
+    stop: string,
+    tools: u64,
+    permissions: u64,
+    error: string
+}
+
+// Pumps until the running prompt ends (or `until` appears in the text, when non-empty).
+fn acp_drive(acp: &mut prov_router::AcpProcess, until: &[u8], approve: bool) -> AcpTurn {
+    mut turn := AcpTurn {
+        text: "".text(),
+        stop: "".text(),
+        tools: 0,
+        permissions: 0,
+        error: "".text(),
+    };
+    for i in 400 {
+        if (until.len() > 0) && turn.text.contains(until) {
+            return turn;
+        }
+        match acp.pump(10000) {
+            events: prov_acp::AcpEvent[] => {
+                for ev in events {
+                    match ev {
+                        Provider(p) => {
+                            match p {
+                                TextDelta(d) => {
+                                    turn.text.append(&d);
+                                },
+                                TurnDone(s) => {
+                                    if s == .Cancelled {
+                                        turn.stop = "cancelled".text();
+                                    } else {
+                                        turn.stop = "end_turn".text();
+                                    }
+                                },
+                                ProviderError(f) => {
+                                    turn.error = f.message.text();
+                                },
+                                _ => {}
+                            }
+                        },
+                        ToolRow(r) => {
+                            turn.tools += 1;
+                        },
+                        Permission(req) => {
+                            turn.permissions += 1;
+                            acp.answer_permission(&req, approve)!;
+                        },
+                        _ => {}
+                    }
+                }
+            },
+            e: prov_router::NetError => {
+                turn.error = e.message;
+                return turn;
+            }
+        }
+        if (turn.stop.len() > 0) || (turn.error.len() > 0) {
+            return turn;
+        }
+    }
+    turn
+}
+
+fn acp_suite(t: &mut Suite, root: &[u8]) {
+    cwd := absolute(".");
+    mut acp := prov_router::spawn_acp(
+        &acp_argv(root, "permission"),
+        &cwd,
+        prov_acp::antigravity()
+    )!;
+    match acp.setup("2.0.0", &cwd, &mcp_servers(), "Be terse.", "gemini-3-pro-high", 15000) {
+        e: prov_router::NetError => {
+            t.check(false, &f"acp setup: {e.message}");
+        },
+        _ => {}
+    }
+    t.eq(&acp.client.session_id, "mock-session-1", "acp: session/new");
+    t.check(acp.client.append_support && acp.client.image_support, "acp: initialize capabilities");
+    acp.prompt("run ls")!;
+    turn := acp_drive(&mut acp, "", true);
+    t.check(turn.permissions == 1, "acp permission: callback raised");
+    t.check(turn.tools >= 2, "acp permission: tool rows");
+    t.eq(
+        &turn.text,
+        "The command ran and listed three entries.",
+        "acp permission: approved outcome"
+    );
+    t.eq(&turn.stop, "end_turn", "acp permission: end_turn");
+    t.check(acp.close() == 0, "acp permission: clean exit on stdin EOF");
+
+    mut steer := prov_router::spawn_acp(
+        &acp_argv(root, "cancel-omit-history"),
+        &cwd,
+        prov_acp::antigravity()
+    )!;
+    steer.setup("2.0.0", &cwd, &mcp_servers(), "", "", 15000)!;
+    steer.prompt("summarize the workspace")!;
+    first := acp_drive(&mut steer, "build is green.", true);
+    t.check(
+        first.text.contains("The workspace has three files"),
+        "acp steer: canceled step was shown"
+    );
+    seen := steer.steer("Actually, just say done.", prov_router::STEER_DRAIN_MS)!;
+    mut cancelled := false;
+    for ev in &seen {
+        match ev {
+            Provider(p) => {
+                match p {
+                    TurnDone(s) => {
+                        cancelled = cancelled || (s == .Cancelled);
+                    },
+                    _ => {}
+                }
+            },
+            _ => {}
+        }
+    }
+    t.check(cancelled, "acp steer: cancelled prompt answered before the steer");
+    second := acp_drive(&mut steer, "", true);
+    t.eq(&second.stop, "end_turn", "acp steer: follow-up completes");
+    t.check(
+        second.text.contains("Mock Antigravity reply to: Actually, just say done."),
+        "acp steer: reply"
+    );
+    t.check(!second.text.contains("build is green"), "acp steer: canceled reply not replayed");
+    mut history_clean := true;
+    for h in &steer.client.history {
+        history_clean = history_clean && !h.text.contains("build is green");
+    }
+    t.check(
+        history_clean && (steer.client.history.len() >= 3),
+        "acp steer: CANCELED step kept out of history"
+    );
+    match steer.call_raw("_mock/state", prov_types::JsonObject::new().value(), 10000) {
+        state: json::Value => {
+            mut dedup := false;
+            if let Some(c) = state.get("continuity").and_then(|c| c.at(0)) {
+                dedup = c.get("deduplicated").and_then(|d| d.as_bool()) ?? false;
+            }
+            t.check(dedup, "acp steer: agent received the already-shown reply (continuity)");
+        },
+        e: prov_router::NetError => {
+            t.check(false, &f"acp steer: _mock/state {e.message}");
+        }
+    }
+    t.check(steer.close() == 0, "acp steer: clean exit");
+}
+
+// ---- Live web search -----------------------------------------------------------------------
+
+fn search_suite(t: &mut Suite, url: &[u8]) {
+    lim := limits();
+    req := tool_search::new_request("grail language", 5, string[], string[])!;
+    mut keyed := tool_search::Credentials::none();
+    keyed.set(.Exa, "exa-key");
+    keyed.set(.Brave, "brave-key");
+    keyed.set(.Tavily, "tvly-key");
+    mut chain := tool_search::SearchChain::plan(.Auto, &keyed)!;
+    t.check(chain.federated(), "search: several keys federate");
+    match prov_router::execute_search_chain(&mut chain, &req, &keyed, "2.0.0", url, &lim) {
+        r: tool_search::SearchResponse => {
+            t.eq(&r.backend, "federated", "search federated: merged");
+            t.check(r.backends.len() == 3, "search federated: every backend answered");
+            t.check(r.results.len() == 5, "search federated: deduplicated by URL");
+        },
+        e: tool_search::SearchError => {
+            t.check(false, &f"search federated: {e.message}");
+        }
+    }
+
+    mut two := tool_search::Credentials::none();
+    two.set(.Exa, "exa-key");
+    two.set(.Brave, "brave-key");
+    failing := tool_search::new_request("[[mock:server_error]] grail", 3, string[], string[])!;
+    mut fallback := tool_search::SearchChain::plan(.Only(.Exa), &two)!;
+    match prov_router::execute_search_chain(&mut fallback, &failing, &two, "2.0.0", url, &lim) {
+        r: tool_search::SearchResponse => {
+            t.eq(&r.backend, "brave", "search fallback: next route answered");
+            t.check(r.results.len() == 3, "search fallback: results");
+            t.check(
+                (r.warnings.len() == 1) && r.warnings[0].starts_with("exa:"),
+                "search fallback: warning"
+            );
+        },
+        e: tool_search::SearchError => {
+            t.check(false, &f"search fallback: {e.message}");
+        }
+    }
+
+    none := tool_search::Credentials::none();
+    mut keyless := tool_search::SearchChain::plan(.Auto, &none)!;
+    match prov_router::execute_search_chain(&mut keyless, &req, &none, "2.0.0", url, &lim) {
+        r: tool_search::SearchResponse => {
+            t.eq(&r.backend, "exa-mcp", "search keyless: exa-mcp");
+            t.check(r.results.len() == 5, "search keyless: results");
+        },
+        e: tool_search::SearchError => {
+            t.check(false, &f"search keyless: {e.message}");
+        }
+    }
+
+    mut ddg := tool_search::SearchChain::plan(.Only(.DuckDuckGo), &none)!;
+    match prov_router::execute_search_chain(&mut ddg, &req, &none, "2.0.0", url, &lim) {
+        r: tool_search::SearchResponse => {
+            t.check(
+                (r.backend == "duckduckgo") && (r.results.len() == 5),
+                "search duckduckgo: html"
+            );
+        },
+        e: tool_search::SearchError => {
+            t.check(false, &f"search duckduckgo: {e.message}");
+        }
+    }
+}
+
+// ---- Credentials on temporary HOME directories ---------------------------------------------
+
+fn put_file(path: &[u8], text: &[u8]) {
+    prov_auth::write_secret_file(path, text)!;
+}
+
+fn read(path: &[u8]) -> string {
+    (fs::read(path) ?? u8[]).text()
+}
+
+fn mode_of(path: &[u8]) -> u64 {
+    match fs::metadata(path) {
+        m: fs::Metadata => {
+            return m.permissions() & 511;
+        },
+        e: fs::Error => {
+            return 0;
+        }
+    }
+}
+
+fn claude_doc(access: &[u8], refresh: &[u8], expires: u64) -> string {
+    f"{{\"claudeAiOauth\":{{\"accessToken\":\"{access.text()}\",\"refreshToken\":\"{refresh.text()}\",\"expiresAt\":{expires},\"scopes\":[\"user:inference\",\"user:profile\"],\"subscriptionType\":\"max\"}},\"extraField\":7}}"
+}
+
+fn b64(text: &[u8]) -> string {
+    net_http::base64_encode(text).text()
+}
+
+fn codex_doc(exp_secs: u64, account: &[u8]) -> string {
+    claims := f"{{\"exp\":{exp_secs},\"https://api.openai.com/auth\":{{\"chatgpt_account_id\":\"{account.text()}\",\"chatgpt_plan_type\":\"pro\"}}}}";
+    jwt := f"{b64("{\"alg\":\"none\"}")}.{b64(&claims)}.c2ln";
+    f"{{\"auth_mode\":\"chatgpt\",\"tokens\":{{\"access_token\":\"{jwt}\",\"refresh_token\":\"rt-codex-SECRET\",\"id_token\":\"id-SECRET\",\"account_id\":\"{account.text()}\"}},\"OPENAI_API_KEY\":\"sk-codex-SECRET\"}}"
+}
+
+fn manager(home: &[u8], extra: &prov_types::Header[]) -> prov_auth::AuthManager {
+    mut vars := prov_auth::EnvVars::empty();
+    vars.set("HOME", home);
+    vars.set("ANTHROPIC_API_KEY", "sk-ant-api-SECRET");
+    vars.set("OPENAI_API_KEY", "sk-openai-SECRET");
+    for h in extra {
+        vars.set(&h.name, &h.value);
+    }
+    prov_auth::AuthManager::load(vars)!
+}
+
+fn code_of(r: prov_auth::AuthError!prov_auth::Credential) -> string {
+    match r {
+        c: prov_auth::Credential => {
+            return f"ok:{prov_auth::billing_name(c.billing)}";
+        },
+        e: prov_auth::AuthError => {
+            return e.code().text();
+        }
+    }
+}
+
+fn auth_suite(t: &mut Suite, url: &[u8]) {
+    now := prov_auth::now_ms();
+    mut seed: u64 = 0;
+    unsafe {
+        seed = ffi_sys::borg_mono_ns();
+    }
+    home := f"/tmp/borg-providers-router-test-{seed}";
+    claude_file := f"{home}/.claude/.credentials.json";
+    codex_file := f"{home}/.codex/auth.json";
+    put_file(&claude_file, &claude_doc("sk-ant-oat-SECRET", "rt-claude-SECRET", now + 3600000));
+    put_file(&codex_file, &codex_doc(now / 1000 + 3600, "acct-1"));
+    put_file(
+        &f"{home}/.local/share/opencode/auth.json",
+        "{\"opencode-go\":{\"type\":\"api\",\"key\":\"oc-go-SECRET\"}}"
+    );
+    none := prov_types::Header[];
+    mut m := manager(&home, &none);
+
+    claude := m.resolve(.Claude, now)!;
+    t.check(claude.billing == .Subscription, "auth: Claude subscription discovered");
+    t.eq(&claude.expose_secret(), "sk-ant-oat-SECRET", "auth: Claude bearer");
+    t.eq(&claude.source, &claude_file, "auth: Claude authority");
+    openai := m.resolve(.OpenAI, now)!;
+    t.check(
+        (openai.billing == .Subscription) && (openai.account_id == "acct-1"),
+        "auth: ChatGPT subscription"
+    );
+    go := m.resolve(.OpenCodeGo, now)!;
+    t.eq(&go.expose_secret(), "oc-go-SECRET", "auth: OpenCode Go key");
+
+    status := prov_auth::render_status(&m.readiness(now));
+    t.check(
+        status.contains("claude: ready via subscription [default] plan=max"),
+        "auth: readiness claude"
+    );
+    t.check(
+        status.contains("openai: ready via subscription [default] plan=pro"),
+        "auth: readiness openai"
+    );
+    t.check(
+        !status.contains("SECRET") && !claude.describe().contains("SECRET"),
+        "auth: status never shows secrets"
+    );
+
+    // Live OAuth route: the subscription bearer reaches the provider, never x-api-key.
+    route := prov_router::anthropic_route(&claude)!;
+    req := prov_router::with_base(prov_anthropic::build_request(&turn_request("hi"), &route), url);
+    t.check(req.header("x-api-key").is_none(), "auth: subscription route has no x-api-key");
+    (s, f) := run(.Anthropic, scenario(req, "normal"));
+    t.eq(&f.text, normal_text(), "auth: subscription turn streams");
+
+    // Billing invariant: an unusable subscription is an explicit error, never the API key.
+    put_file(&claude_file, &claude_doc("sk-ant-oat-SECRET", "rt-claude-SECRET", now - 1000));
+    t.eq(
+        &code_of(m.resolve(.Claude, now)),
+        "refresh_required",
+        "billing: expired Claude needs refresh"
+    );
+    put_file(&claude_file, &claude_doc("sk-ant-oat-SECRET", "", now - 1000));
+    t.eq(
+        &code_of(m.resolve(.Claude, now)),
+        "subscription_expired",
+        "billing: no Claude API-key fallback"
+    );
+    put_file(&codex_file, &codex_doc(now / 1000 - 10, "acct-1"));
+    t.eq(
+        &code_of(m.resolve(.OpenAI, now)),
+        "refresh_required",
+        "billing: expired ChatGPT needs refresh"
+    );
+    put_file(&codex_file, &codex_doc(now / 1000 + 3600, "acct-1"));
+    m.note_exhausted(.OpenAI, now + 60000);
+    t.eq(
+        &code_of(m.resolve(.OpenAI, now)),
+        "subscription_exhausted",
+        "billing: no OpenAI API-key fallback"
+    );
+    exhausted := prov_auth::render_status(&m.readiness(now));
+    t.check(
+        exhausted.contains("openai: exhausted via subscription"),
+        "billing: readiness shows exhaustion"
+    );
+
+    // A rejected refresh (mock /token answers 400) is explicit and leaves the login untouched.
+    put_file(&claude_file, &claude_doc("sk-ant-oat-SECRET", "rt-claude-SECRET", now - 1000));
+    before := read(&claude_file);
+    refreshed := prov_router::refresh_claude(&m, &f"{url.text()}/token", &limits(), now);
+    t.eq(
+        &code_of_unit(refreshed),
+        "subscription_expired",
+        "refresh: rejected grant means reconnect"
+    );
+    t.eq(&read(&claude_file), &before, "refresh: credentials untouched");
+
+    // Serialized rotation: flock contention, compare-and-swap, atomic 0600 save.
+    lock_path := prov_auth::claude_lock_path(&f"{home}/.claude");
+    held := prov_auth::lock_file(&lock_path, 1000)!;
+    match prov_auth::lock_file(&lock_path, 50) {
+        e: prov_auth::AuthError => {
+            t.eq(e.code(), "locked", "rotation: second locker waits and fails");
+        },
+        other: prov_auth::FileLock => {
+            other.release();
+            t.check(false, "rotation: second locker waits and fails");
+        }
+    }
+    posted := prov_auth::load_claude(&f"{home}/.claude")!;
+    grant := prov_auth::parse_grant(
+        "{\"access_token\":\"sk-ant-oat-NEW-SECRET\",\"refresh_token\":\"rt-NEW-SECRET\",\"expires_in\":3600,\"scope\":\"user:inference user:profile\"}"
+    )!;
+    rotated := prov_auth::store_claude_grant(&f"{home}/.claude", &posted, &grant, now)!;
+    held.release();
+    t.check(rotated.expires_at_ms == now + 3600000, "rotation: new expiry");
+    saved := read(&claude_file);
+    t.check(
+        saved.contains("sk-ant-oat-NEW-SECRET") && saved.contains("\"extraField\":7"),
+        "rotation: unknown fields kept"
+    );
+    t.check(mode_of(&claude_file) == 384, "rotation: credentials are 0600");
+    again := prov_auth::lock_file(&lock_path, 50)!;
+    stale := prov_auth::parse_grant(
+        "{\"access_token\":\"sk-ant-oat-STALE-SECRET\",\"expires_in\":60}"
+    )!;
+    adopted := prov_auth::store_claude_grant(&f"{home}/.claude", &posted, &stale, now)!;
+    again.release();
+    t.check(
+        read(&claude_file).contains("sk-ant-oat-NEW-SECRET"),
+        "rotation: sibling rotation adopted (CAS)"
+    );
+    t.check(adopted.expires_at_ms == now + 3600000, "rotation: adopted login returned");
+    t.eq(&code_of(m.resolve(.Claude, now)), "ok:subscription", "rotation: refreshed login usable");
+
+    // Explicit API-key billing and day-1 API-key-only hosts.
+    m.update_store("claude_auth_mode", "api-key")!;
+    keyed := m.resolve(.Claude, now)!;
+    t.check(
+        (keyed.billing == .ApiKey) && (keyed.source == "ANTHROPIC_API_KEY"),
+        "auth: claude_auth_mode api-key"
+    );
+    t.check(mode_of(&f"{home}/.borg/credentials.json") == 384, "auth: store is 0600");
+    m.update_store("claude_auth_mode", "")!;
+    t.eq(&code_of(m.resolve(.Claude, now)), "ok:subscription", "auth: mode cleared");
+    bare := f"{home}-bare";
+    fs::create_dir_all(&bare)!;
+    mut plain := manager(&bare, &none);
+    t.eq(
+        &code_of(plain.resolve(.Claude, now)),
+        "ok:api-key",
+        "auth: API-key-only host keeps working"
+    );
+    plain.update_store("claude_auth_mode", "subscription")!;
+    t.eq(
+        &code_of(plain.resolve(.Claude, now)),
+        "not_configured",
+        "billing: selected subscription never uses the key"
+    );
+
+    // Multi-account switching.
+    work_dir := f"{home}/.borg/accounts/claude/work";
+    put_file(
+        &f"{work_dir}/.credentials.json",
+        &claude_doc("sk-ant-oat-WORK-SECRET", "rt-work-SECRET", now + 3600000)
+    );
+    m.update_store("claude_account_personal", &f"{home}/.claude")!;
+    m.select_account(.Claude, "work")!;
+    work := m.resolve(.Claude, now)!;
+    t.check(
+        (work.account == "work") && (work.expose_secret() == "sk-ant-oat-WORK-SECRET"),
+        "accounts: switched to work"
+    );
+    accounts := m.accounts(.Claude, now);
+    mut listed := 0;
+    for a in &accounts {
+        if (a.name == "work") && a.active {
+            listed += 1;
+        }
+        if (a.name == "personal") && !a.active && (a.status == "ready") {
+            listed += 1;
+        }
+    }
+    t.check((accounts.len() == 2) && (listed == 2), "accounts: listing with active flag");
+    m.select_account(.Claude, "personal")!;
+    t.eq(&m.resolve(.Claude, now)!.account, "personal", "accounts: switched back");
+    t.eq(
+        &code_of_unit(m.select_account(.Claude, "nobody")),
+        "unknown_account",
+        "accounts: unknown name"
+    );
+    t.eq(
+        &code_of_unit(m.select_account(.Claude, "../etc")),
+        "unknown_account",
+        "accounts: invalid name"
+    );
+    mut pinned_env := prov_types::Header[];
+    pinned_env.push(
+        prov_types::Header { name: "BORG_CLAUDE_CONFIG_DIR".text(), value: work_dir.text() }
+    );
+    mut pinned := manager(&home, &pinned_env);
+    t.eq(
+        &code_of_unit(pinned.select_account(.Claude, "personal")),
+        "env_override",
+        "accounts: env override refuses"
+    );
+
+    fs::remove_dir_all(&home);
+    fs::remove_dir_all(&bare);
+}
+
+fn code_of_unit(r: prov_auth::AuthError!()) -> string {
+    match r {
+        e: prov_auth::AuthError => {
+            return e.code().text();
+        },
+        _ => {
+            return "ok".text();
+        }
+    }
+}
+
+fn main() -> u64 {
+    mut t := Suite { passed: 0, failed: 0 };
+    root := repo_root();
+    transport_suite(&mut t);
+    (mock, url) := start_mock(&root);
+    mut server := mock;
+    t.check(url.starts_with("http://127.0.0.1:"), "mock server: url line");
+    anthropic_suite(&mut t, &url);
+    responses_suite(&mut t, &url);
+    chat_suite(&mut t, &url);
+    search_suite(&mut t, &url);
+    auth_suite(&mut t, &url);
+    acp_suite(&mut t, &root);
+    t.check(server.close(5000) == 0, "mock server: exits on stdin EOF");
+    println(f"providers_router_test: {t.passed} passed, {t.failed} failed");
+    if t.failed > 0 {
+        return 1;
+    }
+    0
+}

@@ -1,0 +1,1521 @@
+// Provider credentials and accounts for Borg 2.0 (providers_tools_contract.md §0-§2): day-1
+// discovery of Claude, ChatGPT/Codex, OpenCode Go and the Borg multi-account store, billing-safe
+// route resolution, serialized OAuth rotation storage and a secret-free readiness snapshot.
+//
+// Billing invariant: a configured subscription route never falls back to an API key. An expired,
+// exhausted or refresh-pending subscription is an explicit `AuthError`; API-key billing is used
+// only when it is selected (`*_auth_mode = api-key`) or no subscription login exists at all.
+module prov_auth;
+use json;
+use strings;
+use fs;
+use env;
+use time;
+use ffi_sys;
+use prov_types;
+
+pub const CLAUDE_REFRESH_SKEW_MS: u64 = 300000;
+pub const OPENAI_REFRESH_SKEW_MS: u64 = 60000;
+pub const LOCK_TIMEOUT_MS: u64 = 10000;
+const FILE_MODE: u32 = 384;
+const DIR_MODE: u32 = 448;
+
+pub enum Provider: u8 {
+    Claude = 0,
+    OpenAI = 1,
+    OpenCodeGo = 2
+}
+
+pub fn provider_name(p: Provider) -> &'static str {
+    match p {
+        .Claude => {
+            return "claude";
+        },
+        .OpenAI => {
+            return "openai";
+        },
+        .OpenCodeGo => {
+            return "opencode-go";
+        }
+    }
+}
+
+pub enum Billing: u8 {
+    Subscription = 0,
+    ApiKey = 1
+}
+
+pub fn billing_name(b: Billing) -> &'static str {
+    if b == .Subscription {
+        return "subscription";
+    }
+    "api-key"
+}
+
+// Messages name providers, accounts and paths, never secrets.
+pub enum AuthError {
+    NotConfigured(string),
+    SubscriptionExpired(string),
+    SubscriptionExhausted(string),
+    RefreshRequired(string),
+    Invalid(string),
+    Io(string),
+    Locked(string),
+    UnknownAccount(string),
+    EnvOverride(string)
+}
+
+impl AuthError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            NotConfigured(m) => {
+                return "not_configured";
+            },
+            SubscriptionExpired(m) => {
+                return "subscription_expired";
+            },
+            SubscriptionExhausted(m) => {
+                return "subscription_exhausted";
+            },
+            RefreshRequired(m) => {
+                return "refresh_required";
+            },
+            Invalid(m) => {
+                return "invalid";
+            },
+            Io(m) => {
+                return "io";
+            },
+            Locked(m) => {
+                return "locked";
+            },
+            UnknownAccount(m) => {
+                return "unknown_account";
+            },
+            EnvOverride(m) => {
+                return "env_override";
+            }
+        }
+    }
+    pub fn message(&self) -> string {
+        match self {
+            NotConfigured(m) => {
+                return m.text();
+            },
+            SubscriptionExpired(m) => {
+                return m.text();
+            },
+            SubscriptionExhausted(m) => {
+                return m.text();
+            },
+            RefreshRequired(m) => {
+                return m.text();
+            },
+            Invalid(m) => {
+                return m.text();
+            },
+            Io(m) => {
+                return m.text();
+            },
+            Locked(m) => {
+                return m.text();
+            },
+            UnknownAccount(m) => {
+                return m.text();
+            },
+            EnvOverride(m) => {
+                return m.text();
+            }
+        }
+    }
+}
+
+pub fn now_ms() -> u64 {
+    mut ms: i64 = 0;
+    unsafe {
+        ms = ffi_sys::borg_wall_ms();
+    }
+    if ms < 0 {
+        return 0;
+    }
+    ms.u64()
+}
+
+fn mono_ms() -> u64 {
+    mut ms: u64 = 0;
+    unsafe {
+        ms = ffi_sys::borg_mono_ms();
+    }
+    ms
+}
+
+// ---- Environment snapshot ------------------------------------------------------------------
+
+fn env_names() -> string[] {
+    mut out := string[];
+    for name in "HOME BORG_HOME CODEX_HOME XDG_DATA_HOME CLAUDE_CONFIG_DIR BORG_CLAUDE_CONFIG_DIR BORG_OPENAI_AUTH_FILE ANTHROPIC_API_KEY OPENAI_API_KEY OPENCODE_GO_API_KEY OPENCODE_AUTH_CONTENT"
+        .bytes()
+        .split_whitespace() {
+        out.push(name.text());
+    }
+    out
+}
+
+// The variables credential discovery reads; tests build one explicitly (temp `HOME`).
+pub struct EnvVars {
+    vars: prov_types::Header[]
+}
+
+impl EnvVars {
+    pub fn empty() -> EnvVars {
+        EnvVars { vars: prov_types::Header[] }
+    }
+    pub fn from_process() -> EnvVars {
+        mut out := EnvVars::empty();
+        for name in env_names() {
+            if let Some(v) = env::var(&name) {
+                out.set(&name, &v);
+            }
+        }
+        out
+    }
+    pub fn set(&mut self, name: &[u8], value: &[u8]) {
+        for h in &mut self.vars {
+            if h.name == name {
+                h.value = value.text();
+                return;
+            }
+        }
+        self.vars.push(prov_types::Header { name: name.text(), value: value.text() });
+    }
+    // The trimmed value, "" when unset.
+    pub fn get(&self, name: &[u8]) -> string {
+        for h in &self.vars {
+            if h.name == name {
+                return h.value.trim().text();
+            }
+        }
+        "".text()
+    }
+}
+
+// ---- Files, locks and atomic writes --------------------------------------------------------
+
+fn cpath(path: &[u8]) -> u8[] {
+    mut out := path.text().bytes().copy();
+    out.push(0);
+    out
+}
+
+fn parent_of(path: &[u8]) -> string {
+    mut cut := 0;
+    for i, b in path {
+        if b == '/' {
+            cut = i;
+        }
+    }
+    path[..cut].text()
+}
+
+fn read_file(path: &[u8]) -> u8[]? {
+    match fs::read(path) {
+        data: u8[] => {
+            return Some(data);
+        },
+        e: fs::Error => {
+            return None;
+        }
+    }
+}
+
+// Writes `data` with mode 0600 (temp file, fsync, rename, dir fsync); missing parent directories
+// are created 0700.
+pub fn write_secret_file(path: &[u8], data: &[u8]) -> AuthError!() {
+    parent := parent_of(path);
+    mut rc: i32 = 0;
+    if parent.len() > 0 {
+        dir := cpath(&parent);
+        unsafe {
+            rc = ffi_sys::borg_fs_mkdir_p(dir.cstr(), DIR_MODE);
+        }
+        if rc != 0 {
+            return AuthError::Io(f"cannot create {parent} (errno {0 - rc})");
+        }
+    }
+    p := cpath(path);
+    unsafe {
+        rc = ffi_sys::borg_fs_write_atomic(p.cstr(), data, FILE_MODE);
+    }
+    if rc != 0 {
+        return AuthError::Io(f"cannot write {path.text()} (errno {0 - rc})");
+    }
+    ()
+}
+
+// An exclusive advisory lock (flock) on a lock file, held until `release`.
+pub struct FileLock {
+    fd: i64
+}
+
+pub fn lock_file(path: &[u8], timeout_ms: u64) -> AuthError!FileLock {
+    parent := parent_of(path);
+    p := cpath(path);
+    mut out := ffi_sys::FdOut { val: -1 };
+    mut rc: i32 = 0;
+    unsafe {
+        if parent.len() > 0 {
+            dir := cpath(&parent);
+            ffi_sys::borg_fs_mkdir_p(dir.cstr(), DIR_MODE);
+        }
+        rc = ffi_sys::borg_fs_flock_open(p.cstr(), &mut out);
+    }
+    if (rc != 0) || (out.val < 0) {
+        return AuthError::Io(f"cannot open lock {path.text()} (errno {0 - rc})");
+    }
+    deadline := mono_ms() + timeout_ms;
+    loop {
+        unsafe {
+            rc = ffi_sys::borg_fs_flock_try(out.val);
+        }
+        if rc == 0 {
+            return FileLock { fd: out.val };
+        }
+        if mono_ms() >= deadline {
+            unsafe {
+                ffi_sys::borg_fd_close(out.val);
+            }
+            return AuthError::Locked(f"{path.text()} is held by another process");
+        }
+        time::sleep_ms(10);
+    }
+}
+
+impl FileLock {
+    pub fn release(&self) {
+        unsafe {
+            ffi_sys::borg_fs_flock_unlock(self.fd);
+            ffi_sys::borg_fd_close(self.fd);
+        }
+    }
+}
+
+// ---- Borg credential store (`<borg_home>/credentials.json`) --------------------------------
+
+// Flat JSON object; non-string members are preserved untouched.
+pub struct Store {
+    pub path: string,
+    members: json::Member[]
+}
+
+pub fn load_store(path: &[u8]) -> AuthError!Store {
+    let Some(data) = read_file(path) else {
+        return Store { path: path.text(), members: json::Member[] };
+    };
+    let Some(doc) = prov_types::parse_json(&data) else {
+        return AuthError::Invalid(f"{path.text()} is not valid JSON");
+    };
+    let Some(members) = doc.as_object() else {
+        return AuthError::Invalid(f"{path.text()} is not a JSON object");
+    };
+    mut out := json::Member[];
+    for m in members {
+        out.push(json::Member { key: m.key.text(), value: prov_types::json_clone(&m.value) });
+    }
+    Store { path: path.text(), members: out }
+}
+
+impl Store {
+    pub fn get(&self, key: &[u8]) -> string {
+        for m in &self.members {
+            if m.key == key {
+                if let Some(s) = m.value.as_str() {
+                    return s.trim().text();
+                }
+            }
+        }
+        "".text()
+    }
+    pub fn keys(&self) -> string[] {
+        mut out := string[];
+        for m in &self.members {
+            out.push(m.key.text());
+        }
+        out
+    }
+    pub fn set(&mut self, key: &[u8], value: &[u8]) {
+        for m in &mut self.members {
+            if m.key == key {
+                m.value = prov_types::jstr(value);
+                return;
+            }
+        }
+        self.members.push(json::Member { key: key.text(), value: prov_types::jstr(value) });
+    }
+    pub fn remove(&mut self, key: &[u8]) {
+        mut keep := json::Member[];
+        for m in self.members.replace(json::Member[]) {
+            if m.key != key {
+                keep.push(m);
+            }
+        }
+        self.members = keep;
+    }
+    fn text(&self) -> string {
+        mut out := json::Member[];
+        for m in &self.members {
+            out.push(json::Member { key: m.key.text(), value: prov_types::json_clone(&m.value) });
+        }
+        json::to_text(&json::Value::Object(out))
+    }
+}
+
+// ---- Claude subscription (`<authority>/.credentials.json`) ---------------------------------
+
+pub struct ClaudeOAuth {
+    access_token: string,
+    refresh_token: string,
+    pub expires_at_ms: u64,
+    pub refresh_expires_at_ms: u64,
+    pub scopes: string[],
+    pub subscription_type: string,
+    pub rate_limit_tier: string
+}
+
+fn number_of(v: &json::Value, key: &[u8]) -> u64 {
+    if let Some(x) = v.get(key) {
+        if let Some(n) = x.as_i64() {
+            if n > 0 {
+                return n.u64();
+            }
+        }
+        if let Some(f) = x.as_f64() {
+            if f > 0.0 {
+                return f.u64();
+            }
+        }
+    }
+    0
+}
+
+fn strings_of(v: &json::Value, key: &[u8]) -> string[] {
+    mut out := string[];
+    if let Some(list) = v.get(key) {
+        for i in list.len() {
+            if let Some(s) = list.at(i).and_then(|x| x.as_str()) {
+                out.push(s.text());
+            }
+        }
+    }
+    out
+}
+
+pub fn claude_credentials_path(dir: &[u8]) -> string {
+    f"{dir.text()}/.credentials.json"
+}
+
+// Sibling lock serializing Borg's refresh of one authority (never Claude Code's directory locks).
+pub fn claude_lock_path(dir: &[u8]) -> string {
+    f"{dir.text()}/.credentials.json.borg-lock"
+}
+
+fn parse_claude(doc: &json::Value, path: &[u8]) -> AuthError!ClaudeOAuth {
+    let Some(o) = doc.get("claudeAiOauth") else {
+        return AuthError::NotConfigured(f"{path.text()} has no claudeAiOauth login");
+    };
+    access := prov_types::text_of(o, "accessToken");
+    if access.len() == 0 {
+        return AuthError::Invalid(f"{path.text()} has no Claude access token");
+    }
+    ClaudeOAuth {
+        access_token: access,
+        refresh_token: prov_types::text_of(o, "refreshToken"),
+        expires_at_ms: number_of(o, "expiresAt"),
+        refresh_expires_at_ms: number_of(o, "refreshTokenExpiresAt"),
+        scopes: strings_of(o, "scopes"),
+        subscription_type: prov_types::text_of(o, "subscriptionType"),
+        rate_limit_tier: prov_types::text_of(o, "rateLimitTier"),
+    }
+}
+
+pub fn load_claude(dir: &[u8]) -> AuthError!ClaudeOAuth {
+    path := claude_credentials_path(dir);
+    let Some(data) = read_file(&path) else {
+        return AuthError::NotConfigured(f"no Claude subscription login at {path}");
+    };
+    let Some(doc) = prov_types::parse_json(&data) else {
+        return AuthError::Invalid(f"{path} is not valid JSON");
+    };
+    parse_claude(&doc, &path)
+}
+
+impl ClaudeOAuth {
+    pub fn needs_refresh(&self, now: u64) -> bool {
+        now + CLAUDE_REFRESH_SKEW_MS >= self.expires_at_ms
+    }
+    pub fn has_scope(&self, scope: &[u8]) -> bool {
+        for s in &self.scopes {
+            if s == scope {
+                return true;
+            }
+        }
+        false
+    }
+    // Usable now, or the explicit reason it is not. Never consults an API key.
+    pub fn check(&self, now: u64) -> AuthError!() {
+        if (self.scopes.len() > 0) && !self.has_scope("user:inference") {
+            return AuthError::Invalid(
+                "Claude login lacks the user:inference scope; run /login".text()
+            );
+        }
+        if !self.needs_refresh(now) {
+            return ();
+        }
+        refresh_dead := (self.refresh_expires_at_ms != 0) && (now >= self.refresh_expires_at_ms);
+        if (self.refresh_token.len() == 0) || refresh_dead {
+            return AuthError::SubscriptionExpired(
+                "Claude subscription login expired; reconnect it (no API-key fallback)".text()
+            );
+        }
+        AuthError::RefreshRequired("Claude subscription token needs an OAuth refresh".text())
+    }
+    pub fn refresh_body(&self) -> string {
+        mut o := prov_types::JsonObject::new();
+        o.str("grant_type", "refresh_token");
+        o.str("refresh_token", &self.refresh_token);
+        o.str("client_id", claude_client_id());
+        o.str("scope", &self.scopes.join(" "));
+        json::to_text(&o.value())
+    }
+    pub fn refresh_token_matches(&self, other: &ClaudeOAuth) -> bool {
+        self.refresh_token == other.refresh_token
+    }
+}
+
+pub fn claude_client_id() -> &'static str {
+    "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+}
+pub fn openai_client_id() -> &'static str {
+    "app_EMoamEEZ73f0CkXaXp7hrann"
+}
+
+// ---- OAuth grants and compare-and-swap rotation --------------------------------------------
+
+pub struct TokenGrant {
+    access_token: string,
+    refresh_token: string,
+    id_token: string,
+    pub expires_in_secs: u64,
+    pub refresh_expires_in_secs: u64,
+    pub scope: string
+}
+
+pub fn parse_grant(body: &[u8]) -> AuthError!TokenGrant {
+    let Some(doc) = prov_types::parse_json(body) else {
+        return AuthError::Invalid("token endpoint answered with invalid JSON".text());
+    };
+    access := prov_types::text_of(&doc, "access_token");
+    if access.len() == 0 {
+        return AuthError::Invalid("token endpoint returned no access_token".text());
+    }
+    TokenGrant {
+        access_token: access,
+        refresh_token: prov_types::text_of(&doc, "refresh_token"),
+        id_token: prov_types::text_of(&doc, "id_token"),
+        expires_in_secs: number_of(&doc, "expires_in"),
+        refresh_expires_in_secs: number_of(&doc, "refresh_token_expires_in"),
+        scope: prov_types::text_of(&doc, "scope"),
+    }
+}
+
+fn has_word(text: &[u8], word: &[u8]) -> bool {
+    for w in text.split_whitespace() {
+        if w == word {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_scopes(scope: &[u8]) -> json::Value {
+    mut out := json::Value[];
+    for s in scope.split_whitespace() {
+        out.push(prov_types::jstr(s));
+    }
+    .Array(out)
+}
+
+fn put_member(members: &mut json::Member[], key: &[u8], value: json::Value) {
+    for i in members.len() {
+        if members[i].key == key {
+            members[i].value = value;
+            return;
+        }
+    }
+    members.push(json::Member { key: key.text(), value: value });
+}
+
+fn object_members(doc: &json::Value, key: &[u8]) -> json::Member[] {
+    mut out := json::Member[];
+    if let Some(v) = doc.get(key) {
+        if let Some(members) = v.as_object() {
+            for m in members {
+                out.push(
+                    json::Member { key: m.key.text(), value: prov_types::json_clone(&m.value) }
+                );
+            }
+        }
+    }
+    out
+}
+
+fn replace_member(doc: &json::Value, key: &[u8], value: json::Value) -> json::Value {
+    mut top := json::Member[];
+    if let Some(members) = doc.as_object() {
+        for m in members {
+            top.push(json::Member { key: m.key.text(), value: prov_types::json_clone(&m.value) });
+        }
+    }
+    put_member(&mut top, key, value);
+    .Object(top)
+}
+
+// Persists a Claude refresh grant. The caller holds `claude_lock_path(dir)`. Compare-and-swap:
+// when the stored refresh token is no longer the one that was posted, a sibling already rotated
+// it, so the stored login is adopted and nothing is written. Unknown fields are preserved.
+pub fn store_claude_grant(
+    dir: &[u8],
+    posted: &ClaudeOAuth,
+    grant: &TokenGrant,
+    now: u64
+) -> AuthError!ClaudeOAuth {
+    path := claude_credentials_path(dir);
+    let Some(data) = read_file(&path) else {
+        return AuthError::NotConfigured(f"Claude login at {path} disappeared during refresh");
+    };
+    let Some(doc) = prov_types::parse_json(&data) else {
+        return AuthError::Invalid(f"{path} is not valid JSON");
+    };
+    stored := parse_claude(&doc, &path)?;
+    if !stored.refresh_token_matches(posted) {
+        return stored;
+    }
+    if (grant.scope.len() > 0) && !has_word(&grant.scope, "user:inference") {
+        return AuthError::Invalid("refreshed Claude token lacks user:inference".text());
+    }
+    if grant.expires_in_secs == 0 {
+        return AuthError::Invalid("refreshed Claude token has no expires_in".text());
+    }
+    mut o := object_members(&doc, "claudeAiOauth");
+    put_member(&mut o, "accessToken", prov_types::jstr(&grant.access_token));
+    if grant.refresh_token.len() > 0 {
+        put_member(&mut o, "refreshToken", prov_types::jstr(&grant.refresh_token));
+    }
+    put_member(&mut o, "expiresAt", prov_types::jint(now + grant.expires_in_secs * 1000));
+    if grant.refresh_expires_in_secs > 0 {
+        put_member(
+            &mut o,
+            "refreshTokenExpiresAt",
+            prov_types::jint(now + grant.refresh_expires_in_secs * 1000)
+        );
+    }
+    if grant.scope.len() > 0 {
+        put_member(&mut o, "scopes", split_scopes(&grant.scope));
+    }
+    updated := replace_member(&doc, "claudeAiOauth", .Object(o));
+    write_secret_file(&path, &json::to_text(&updated))?;
+    parse_claude(&updated, &path)
+}
+
+// ---- ChatGPT / Codex subscription (`auth.json`) --------------------------------------------
+
+pub struct CodexAuth {
+    access_token: string,
+    refresh_token: string,
+    api_key: string,
+    pub has_tokens: bool,
+    pub account_id: string,
+    pub plan_type: string,
+    pub expires_at_ms: u64
+}
+
+fn b64url_value(c: u8) -> u64? {
+    if (c >= 'A') && (c <= 'Z') {
+        return Some((c - 'A').u64());
+    }
+    if (c >= 'a') && (c <= 'z') {
+        return Some((c - 'a').u64() + 26);
+    }
+    if (c >= '0') && (c <= '9') {
+        return Some((c - '0').u64() + 52);
+    }
+    if (c == '-') || (c == '+') {
+        return Some(62);
+    }
+    if (c == '_') || (c == '/') {
+        return Some(63);
+    }
+    None
+}
+
+fn b64url_decode(text: &[u8]) -> u8[]? {
+    mut out := u8[];
+    mut acc: u64 = 0;
+    mut bits: u64 = 0;
+    for c in text {
+        if c == '=' {
+            break;
+        }
+        let Some(v) = b64url_value(c) else {
+            return None;
+        };
+        acc = ((acc << 6) | v) & 16777215;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 255).u8());
+        }
+    }
+    Some(out)
+}
+
+// The JWT payload claims, or None when `token` is not a JWT.
+fn jwt_claims(token: &[u8]) -> json::Value? {
+    parts := token.split(".");
+    if parts.len() != 3 {
+        return None;
+    }
+    let Some(payload) = b64url_decode(parts[1]) else {
+        return None;
+    };
+    prov_types::parse_json(&payload)
+}
+
+pub fn codex_lock_path(file: &[u8]) -> string {
+    f"{file.text()}.borg-lock"
+}
+
+fn parse_codex(doc: &json::Value, path: &[u8]) -> AuthError!CodexAuth {
+    mut auth := CodexAuth {
+        access_token: "".text(),
+        refresh_token: "".text(),
+        api_key: prov_types::text_of(doc, "OPENAI_API_KEY"),
+        has_tokens: false,
+        account_id: "".text(),
+        plan_type: "".text(),
+        expires_at_ms: 0,
+    };
+    if prov_types::text_of(doc, "auth_mode") == "apikey" {
+        return auth;
+    }
+    let Some(tokens) = doc.get("tokens") else {
+        return auth;
+    };
+    if !prov_types::is_object(tokens) {
+        return auth;
+    }
+    auth.has_tokens = true;
+    auth.access_token = prov_types::text_of(tokens, "access_token");
+    auth.refresh_token = prov_types::text_of(tokens, "refresh_token");
+    auth.account_id = prov_types::text_of(tokens, "account_id");
+    if let Some(claims) = jwt_claims(&auth.access_token) {
+        auth.expires_at_ms = number_of(&claims, "exp") * 1000;
+        if let Some(a) = claims.get("https://api.openai.com/auth") {
+            claimed := prov_types::text_of(a, "chatgpt_account_id");
+            if (claimed.len() > 0) && (auth.account_id.len() > 0) && (claimed != auth.account_id) {
+                return AuthError::Invalid(
+                    f"{path.text()}: token account does not match account_id"
+                );
+            }
+            if auth.account_id.len() == 0 {
+                auth.account_id = claimed;
+            }
+            auth.plan_type = prov_types::text_of(a, "chatgpt_plan_type");
+        }
+    }
+    if auth.access_token.len() == 0 {
+        return AuthError::Invalid(f"{path.text()} has a tokens object without access_token");
+    }
+    auth
+}
+
+pub fn load_codex(path: &[u8]) -> AuthError!CodexAuth {
+    let Some(data) = read_file(path) else {
+        return AuthError::NotConfigured(f"no ChatGPT login at {path.text()}");
+    };
+    let Some(doc) = prov_types::parse_json(&data) else {
+        return AuthError::Invalid(f"{path.text()} is not valid JSON");
+    };
+    parse_codex(&doc, path)
+}
+
+impl CodexAuth {
+    pub fn needs_refresh(&self, now: u64) -> bool {
+        (self.expires_at_ms != 0) && (now + OPENAI_REFRESH_SKEW_MS >= self.expires_at_ms)
+    }
+    pub fn check(&self, now: u64) -> AuthError!() {
+        if self.account_id.len() == 0 {
+            return AuthError::Invalid("ChatGPT login has no account id; reconnect it".text());
+        }
+        if !self.needs_refresh(now) {
+            return ();
+        }
+        if self.refresh_token.len() == 0 {
+            return AuthError::SubscriptionExpired(
+                "ChatGPT subscription login expired; reconnect it (no API-key fallback)".text()
+            );
+        }
+        AuthError::RefreshRequired("ChatGPT subscription token needs an OAuth refresh".text())
+    }
+    pub fn refresh_body(&self) -> string {
+        mut o := prov_types::JsonObject::new();
+        o.str("client_id", openai_client_id());
+        o.str("grant_type", "refresh_token");
+        o.str("refresh_token", &self.refresh_token);
+        json::to_text(&o.value())
+    }
+}
+
+// Persists a ChatGPT refresh grant under `codex_lock_path(file)` (held by the caller), with the
+// same compare-and-swap adoption as Claude; the account must not change.
+pub fn store_openai_grant(
+    file: &[u8],
+    posted: &CodexAuth,
+    grant: &TokenGrant,
+    stamp: &[u8]
+) -> AuthError!CodexAuth {
+    let Some(data) = read_file(file) else {
+        return AuthError::NotConfigured(
+            f"ChatGPT login at {file.text()} disappeared during refresh"
+        );
+    };
+    let Some(doc) = prov_types::parse_json(&data) else {
+        return AuthError::Invalid(f"{file.text()} is not valid JSON");
+    };
+    stored := parse_codex(&doc, file)?;
+    if stored.refresh_token != posted.refresh_token {
+        return stored;
+    }
+    mut t := object_members(&doc, "tokens");
+    put_member(&mut t, "access_token", prov_types::jstr(&grant.access_token));
+    if grant.refresh_token.len() > 0 {
+        put_member(&mut t, "refresh_token", prov_types::jstr(&grant.refresh_token));
+    }
+    if grant.id_token.len() > 0 {
+        put_member(&mut t, "id_token", prov_types::jstr(&grant.id_token));
+    }
+    mut updated := replace_member(&doc, "tokens", .Object(t));
+    if stamp.len() > 0 {
+        updated = replace_member(&updated, "last_refresh", prov_types::jstr(stamp));
+    }
+    next := parse_codex(&updated, file)?;
+    if next.account_id != posted.account_id {
+        return AuthError::Invalid("refreshed ChatGPT token belongs to another account".text());
+    }
+    write_secret_file(file, &json::to_text(&updated))?;
+    next
+}
+
+// ---- Resolved credentials ------------------------------------------------------------------
+
+// The route a turn bills to. `secret` leaves this struct only through `expose_secret`.
+pub struct Credential {
+    pub provider: Provider,
+    pub billing: Billing,
+    pub account: string,
+    pub account_id: string,
+    pub source: string,
+    pub expires_at_ms: u64,
+    secret: string
+}
+
+impl Credential {
+    pub fn expose_secret(&self) -> string {
+        self.secret.text()
+    }
+    pub fn describe(&self) -> string {
+        f"{provider_name(self.provider)} via {billing_name(self.billing)} ({self.account}, {self.source})"
+    }
+}
+
+pub struct AccountInfo {
+    pub provider: Provider,
+    pub name: string,
+    pub authority: string,
+    pub active: bool,
+    pub plan: string,
+    pub status: string
+}
+
+pub struct ProviderReadiness {
+    pub provider: string,
+    pub ready: bool,
+    pub billing: string,
+    pub account: string,
+    pub plan: string,
+    pub status: string,
+    pub detail: string,
+    pub expires_at_ms: u64
+}
+
+struct Exhausted {
+    provider: Provider,
+    authority: string,
+    until_ms: u64
+}
+
+// Valid account name: 1-40 printable ASCII, starts alphanumeric, none of `/\:*?"<>|`, no trailing
+// space or `.`, no double space (contract §0.2).
+pub fn valid_account_name(name: &[u8]) -> bool {
+    if (name.len() == 0) || (name.len() > 40) {
+        return false;
+    }
+    first := name[0];
+    alnum := ((first >= '0') && (first <= '9')) || ((first >= 'a') && (first <= 'z')) || (
+        (first >= 'A') && (first <= 'Z')
+    );
+    if !alnum {
+        return false;
+    }
+    last := name[name.len() - 1];
+    if (last == ' ') || (last == '.') {
+        return false;
+    }
+    mut prev: u8 = 0;
+    for b in name {
+        if (b < 32) || (b > 126) {
+            return false;
+        }
+        if (b == '/')
+            || (b == 92)
+            || (b == ':')
+            || (b == '*')
+            || (b == '?')
+            || (b == 34)
+            || (b == '<')
+            || (b == '>')
+            || (b == '|') {
+            return false;
+        }
+        if (b == ' ') && (prev == ' ') {
+            return false;
+        }
+        prev = b;
+    }
+    true
+}
+
+pub struct AuthManager {
+    pub env: EnvVars,
+    pub home: string,
+    pub borg_home: string,
+    pub codex_home: string,
+    pub data_home: string,
+    store: Store,
+    exhausted: Exhausted[]
+}
+
+fn or_default(value: string, fallback: string) -> string {
+    if value.len() > 0 {
+        return value;
+    }
+    fallback
+}
+
+impl AuthManager {
+    pub fn load(vars: EnvVars) -> AuthError!AuthManager {
+        home := vars.get("HOME");
+        borg_home := or_default(vars.get("BORG_HOME"), f"{home}/.borg");
+        codex_home := or_default(vars.get("CODEX_HOME"), f"{home}/.codex");
+        data_home := or_default(vars.get("XDG_DATA_HOME"), f"{home}/.local/share");
+        store := load_store(&f"{borg_home}/credentials.json")?;
+        AuthManager {
+            env: vars,
+            home: home,
+            borg_home: borg_home,
+            codex_home: codex_home,
+            data_home: data_home,
+            store: store,
+            exhausted: Exhausted[],
+        }
+    }
+
+    pub fn from_process() -> AuthError!AuthManager {
+        AuthManager::load(EnvVars::from_process())
+    }
+
+    pub fn store_value(&self, key: &[u8]) -> string {
+        self.store.get(key)
+    }
+
+    // Read-modify-write of the store under `<borg_home>/credentials.lock`.
+    pub fn update_store(&mut self, key: &[u8], value: &[u8]) -> AuthError!() {
+        lock := lock_file(&f"{self.borg_home}/credentials.lock", LOCK_TIMEOUT_MS)?;
+        defer lock.release();
+        mut fresh := load_store(&self.store.path)?;
+        if value.len() == 0 {
+            fresh.remove(key);
+        } else {
+            fresh.set(key, value);
+        }
+        write_secret_file(&fresh.path, &fresh.text())?;
+        self.store = fresh;
+        ()
+    }
+
+    fn default_claude_dir(&self) -> string {
+        or_default(self.env.get("CLAUDE_CONFIG_DIR"), f"{self.home}/.claude")
+    }
+
+    // The selected Claude authority directory (contract §0.2).
+    pub fn claude_dir(&self) -> string {
+        explicit := or_default(
+            self.env.get("BORG_CLAUDE_CONFIG_DIR"),
+            self.store.get("claude_subscription_config_dir")
+        );
+        or_default(explicit, self.default_claude_dir())
+    }
+
+    fn default_openai_file(&self) -> string {
+        borg_file := f"{self.borg_home}/openai-subscription.json";
+        if fs::exists(&borg_file) {
+            return borg_file;
+        }
+        codex := f"{self.codex_home}/auth.json";
+        mut has_tokens := false;
+        match load_codex(&codex) {
+            auth: CodexAuth => {
+                has_tokens = auth.has_tokens;
+            },
+            e: AuthError => {}
+        }
+        if has_tokens {
+            return codex;
+        }
+        borg_file
+    }
+
+    // The selected ChatGPT `auth.json` (contract §0.2).
+    pub fn openai_auth_file(&self) -> string {
+        explicit := or_default(
+            self.env.get("BORG_OPENAI_AUTH_FILE"),
+            self.store.get("openai_subscription_auth_file")
+        );
+        or_default(explicit, self.default_openai_file())
+    }
+
+    pub fn note_exhausted(&mut self, provider: Provider, until_ms: u64) {
+        authority := self.authority(provider);
+        self
+            .exhausted
+            .push(Exhausted { provider: provider, authority: authority, until_ms: until_ms });
+    }
+
+    fn authority(&self, provider: Provider) -> string {
+        match provider {
+            .Claude => {
+                return self.claude_dir();
+            },
+            .OpenAI => {
+                return self.openai_auth_file();
+            },
+            .OpenCodeGo => {
+                return f"{self.data_home}/opencode/auth.json";
+            }
+        }
+    }
+
+    fn exhausted_until(&self, provider: Provider, authority: &[u8], now: u64) -> u64 {
+        mut until: u64 = 0;
+        for e in &self.exhausted {
+            if (e.provider == provider) && (e.authority == authority) && (e.until_ms > now) {
+                if e.until_ms > until {
+                    until = e.until_ms;
+                }
+            }
+        }
+        until
+    }
+
+    fn account_name(&self, provider: Provider, authority: &[u8]) -> string {
+        owned := f"{self.borg_home}/accounts/{provider_name(provider)}/";
+        if authority.starts_with(owned.bytes()) {
+            rest := &authority[owned.len()..];
+            return rest[..(rest.find("/") ?? rest.len())].text();
+        }
+        prefix := f"{provider_name(provider)}_account_";
+        for key in self.store.keys() {
+            if key.bytes().starts_with(prefix.bytes()) && (key != f"{prefix}strategy") {
+                if self.store.get(&key) == authority {
+                    return key[prefix.len()..].text();
+                }
+            }
+        }
+        "default".text()
+    }
+
+    fn api_key(&self, env_name: &[u8], store_key: &[u8]) -> (string, string) {
+        from_env := self.env.get(env_name);
+        if from_env.len() > 0 {
+            return (from_env, env_name.text());
+        }
+        stored := self.store.get(store_key);
+        if stored.len() > 0 {
+            return (stored, f"credentials.json:{store_key.text()}");
+        }
+        ("".text(), "".text())
+    }
+
+    fn key_credential(
+        &self,
+        provider: Provider,
+        env_name: &[u8],
+        store_key: &[u8]
+    ) -> AuthError!Credential {
+        (key, source) := self.api_key(env_name, store_key);
+        if key.len() == 0 {
+            return AuthError::NotConfigured(
+                f"{provider_name(provider)}: no subscription login and no {env_name.text()}"
+            );
+        }
+        Credential {
+            provider: provider,
+            billing: .ApiKey,
+            account: "api-key".text(),
+            account_id: "".text(),
+            source: source,
+            expires_at_ms: 0,
+            secret: key,
+        }
+    }
+
+    fn exhausted_error(&self, provider: Provider, authority: &[u8], now: u64) -> AuthError!() {
+        until := self.exhausted_until(provider, authority, now);
+        if until > 0 {
+            return AuthError::SubscriptionExhausted(
+                f"{provider_name(provider)} subscription quota is exhausted until {until} ms; not falling back to an API key"
+            );
+        }
+        ()
+    }
+
+    // The credential the next turn bills to. Subscription routes fail explicitly when unusable.
+    pub fn resolve(&self, provider: Provider, now: u64) -> AuthError!Credential {
+        match provider {
+            .Claude => {
+                return self.resolve_claude(now);
+            },
+            .OpenAI => {
+                return self.resolve_openai(now);
+            },
+            .OpenCodeGo => {
+                return self.resolve_opencode();
+            }
+        }
+    }
+
+    fn resolve_claude(&self, now: u64) -> AuthError!Credential {
+        mode := self.store.get("claude_auth_mode");
+        if mode == "api-key" {
+            return self.key_credential(.Claude, "ANTHROPIC_API_KEY", "anthropic_api_key");
+        }
+        dir := self.claude_dir();
+        match load_claude(&dir) {
+            c: ClaudeOAuth => {
+                self.exhausted_error(.Claude, &dir, now)?;
+                c.check(now)?;
+                return Credential {
+                    provider: .Claude,
+                    billing: .Subscription,
+                    account: self.account_name(.Claude, &dir),
+                    account_id: "".text(),
+                    source: claude_credentials_path(&dir),
+                    expires_at_ms: c.expires_at_ms,
+                    secret: c.access_token.text(),
+                };
+            },
+            e: AuthError => {
+                if (e.code() != "not_configured") || (mode == "subscription") {
+                    return e;
+                }
+                return self.key_credential(.Claude, "ANTHROPIC_API_KEY", "anthropic_api_key");
+            }
+        }
+    }
+
+    fn codex_api_key(&self) -> string {
+        match load_codex(&f"{self.codex_home}/auth.json") {
+            auth: CodexAuth => {
+                return auth.api_key.text();
+            },
+            e: AuthError => {
+                return "".text();
+            }
+        }
+    }
+
+    fn resolve_openai(&self, now: u64) -> AuthError!Credential {
+        mode := self.store.get("openai_auth_mode");
+        if (mode.len() > 0) && (mode != "subscription") && (mode != "api-key") {
+            return AuthError::Invalid(f"unknown openai_auth_mode {mode}");
+        }
+        if mode != "api-key" {
+            file := self.openai_auth_file();
+            match load_codex(&file) {
+                auth: CodexAuth => {
+                    if auth.has_tokens {
+                        self.exhausted_error(.OpenAI, &file, now)?;
+                        auth.check(now)?;
+                        return Credential {
+                            provider: .OpenAI,
+                            billing: .Subscription,
+                            account: self.account_name(.OpenAI, &file),
+                            account_id: auth.account_id.text(),
+                            source: file.text(),
+                            expires_at_ms: auth.expires_at_ms,
+                            secret: auth.access_token.text(),
+                        };
+                    }
+                },
+                e: AuthError => {
+                    if e.code() != "not_configured" {
+                        return e;
+                    }
+                }
+            }
+            if mode == "subscription" {
+                return AuthError::NotConfigured(
+                    "openai_auth_mode is subscription but there is no ChatGPT login".text()
+                );
+            }
+        }
+        mut cred := self.key_credential(.OpenAI, "OPENAI_API_KEY", "openai_api_key");
+        match cred {
+            c: Credential => {
+                return c;
+            },
+            e: AuthError => {
+                key := self.codex_api_key();
+                if key.len() == 0 {
+                    return e;
+                }
+                return Credential {
+                    provider: .OpenAI,
+                    billing: .ApiKey,
+                    account: "api-key".text(),
+                    account_id: "".text(),
+                    source: f"{self.codex_home}/auth.json:OPENAI_API_KEY",
+                    expires_at_ms: 0,
+                    secret: key,
+                };
+            }
+        }
+    }
+
+    fn opencode_key(&self) -> (string, string) {
+        inline := self.env.get("OPENCODE_AUTH_CONTENT");
+        mut source := "OPENCODE_AUTH_CONTENT".text();
+        mut data := inline.bytes().copy();
+        if inline.len() == 0 {
+            source = f"{self.data_home}/opencode/auth.json";
+            data = read_file(&source) ?? u8[];
+        }
+        if let Some(doc) = prov_types::parse_json(&data) {
+            if let Some(go) = doc.get("opencode-go") {
+                key := prov_types::text_of(go, "key");
+                if key.len() > 0 {
+                    return (key, source);
+                }
+            }
+        }
+        ("".text(), "".text())
+    }
+
+    // OpenCode Go keys are Go-plan keys: every source bills the subscription.
+    fn resolve_opencode(&self) -> AuthError!Credential {
+        (env_key, env_source) := self.api_key("OPENCODE_GO_API_KEY", "opencode_go_api_key");
+        mut key := env_key;
+        mut source := env_source;
+        if key.len() == 0 {
+            (k, s) := self.opencode_key();
+            key = k;
+            source = s;
+        }
+        if key.len() == 0 {
+            return AuthError::NotConfigured("no OpenCode Go key".text());
+        }
+        Credential {
+            provider: .OpenCodeGo,
+            billing: .Subscription,
+            account: "default".text(),
+            account_id: "".text(),
+            source: source,
+            expires_at_ms: 0,
+            secret: key,
+        }
+    }
+
+    fn selection_key(provider: Provider) -> &'static str {
+        if provider == .Claude {
+            return "claude_subscription_config_dir";
+        }
+        "openai_subscription_auth_file"
+    }
+
+    fn named_authority(&self, provider: Provider, name: &[u8]) -> string {
+        stored := self.store.get(&f"{provider_name(provider)}_account_{name.text()}");
+        if stored.len() > 0 {
+            return stored;
+        }
+        mut path := f"{self.borg_home}/accounts/{provider_name(provider)}/{name.text()}";
+        if provider == .OpenAI {
+            path.append("/auth.json");
+        }
+        if fs::exists(&path) {
+            return path;
+        }
+        "".text()
+    }
+
+    // Switches the subscription login the next turn bills (contract §0.2 `activate`). `default`
+    // returns to the discovered login. An environment override makes switching refuse.
+    pub fn select_account(&mut self, provider: Provider, name: &[u8]) -> AuthError!() {
+        if provider == .OpenCodeGo {
+            return AuthError::UnknownAccount("OpenCode Go has no named accounts".text());
+        }
+        mut env_name := "BORG_OPENAI_AUTH_FILE";
+        if provider == .Claude {
+            env_name = "BORG_CLAUDE_CONFIG_DIR";
+        }
+        if self.env.get(env_name).len() > 0 {
+            return AuthError::EnvOverride(f"{env_name} is set; unset it to switch accounts");
+        }
+        if !valid_account_name(name) {
+            return AuthError::UnknownAccount(f"invalid account name {name.text()}");
+        }
+        key := AuthManager::selection_key(provider);
+        if name == "default" {
+            return self.update_store(key, "");
+        }
+        authority := self.named_authority(provider, name);
+        if authority.len() == 0 {
+            return AuthError::UnknownAccount(
+                f"no {provider_name(provider)} account named {name.text()}"
+            );
+        }
+        self.update_store(key, &authority)
+    }
+
+    fn account_status(&self, provider: Provider, authority: &[u8], now: u64) -> (string, string) {
+        if self.exhausted_until(provider, authority, now) > 0 {
+            return ("exhausted".text(), "".text());
+        }
+        if provider == .Claude {
+            match load_claude(authority) {
+                c: ClaudeOAuth => {
+                    return (status_of(c.check(now)), c.subscription_type.text());
+                },
+                e: AuthError => {
+                    return (status_code(&e), "".text());
+                }
+            }
+        }
+        match load_codex(authority) {
+            a: CodexAuth => {
+                if !a.has_tokens {
+                    return ("not-configured".text(), "".text());
+                }
+                return (status_of(a.check(now)), a.plan_type.text());
+            },
+            e: AuthError => {
+                return (status_code(&e), "".text());
+            }
+        }
+    }
+
+    // Every subscription login of `provider`; a host with no named accounts reports `default`.
+    pub fn accounts(&self, provider: Provider, now: u64) -> AccountInfo[] {
+        mut out := AccountInfo[];
+        if provider == .OpenCodeGo {
+            return out;
+        }
+        active := self.authority(provider);
+        prefix := f"{provider_name(provider)}_account_";
+        mut named := string[];
+        for key in self.store.keys() {
+            if key.bytes().starts_with(prefix.bytes()) && (key != f"{prefix}strategy") {
+                named.push(key[prefix.len()..].text());
+            }
+        }
+        match fs::list_dir(&f"{self.borg_home}/accounts/{provider_name(provider)}") {
+            entries: u8[][] => {
+                for e in entries {
+                    n := e.text();
+                    mut known := false;
+                    for x in &named {
+                        known = known || (x == n);
+                    }
+                    if valid_account_name(&n) && !known {
+                        named.push(n);
+                    }
+                }
+            },
+            e: fs::Error => {}
+        }
+        if named.len() == 0 {
+            (status, plan) := self.account_status(provider, &active, now);
+            out.push(
+                AccountInfo {
+                    provider: provider,
+                    name: "default".text(),
+                    authority: active.text(),
+                    active: true,
+                    plan: plan,
+                    status: status,
+                }
+            );
+            return out;
+        }
+        for n in named {
+            authority := self.named_authority(provider, &n);
+            (status, plan) := self.account_status(provider, &authority, now);
+            out.push(
+                AccountInfo {
+                    provider: provider,
+                    name: n,
+                    authority: authority.text(),
+                    active: authority == active,
+                    plan: plan,
+                    status: status,
+                }
+            );
+        }
+        out
+    }
+
+    // Secret-free readiness of every provider route.
+    pub fn readiness(&self, now: u64) -> ProviderReadiness[] {
+        mut out := ProviderReadiness[];
+        for p in Provider[.Claude, .OpenAI, .OpenCodeGo] {
+            match self.resolve(p, now) {
+                c: Credential => {
+                    mut plan := "".text();
+                    if (p == .Claude) && (c.billing == .Subscription) {
+                        plan = claude_plan(&self.claude_dir());
+                    } else if (p == .OpenAI) && (c.billing == .Subscription) {
+                        plan = codex_plan(&c.source);
+                    }
+                    out.push(
+                        ProviderReadiness {
+                            provider: provider_name(p).text(),
+                            ready: true,
+                            billing: billing_name(c.billing).text(),
+                            account: c.account.text(),
+                            plan: plan,
+                            status: "ready".text(),
+                            detail: c.source.text(),
+                            expires_at_ms: c.expires_at_ms,
+                        }
+                    );
+                },
+                e: AuthError => {
+                    mut billing := "none".text();
+                    code := e.code();
+                    if (code == "subscription_expired")
+                        || (code == "subscription_exhausted")
+                        || (code == "refresh_required") {
+                        billing = "subscription".text();
+                    }
+                    out.push(
+                        ProviderReadiness {
+                            provider: provider_name(p).text(),
+                            ready: false,
+                            billing: billing,
+                            account: "".text(),
+                            plan: "".text(),
+                            status: status_code(&e),
+                            detail: e.message(),
+                            expires_at_ms: 0,
+                        }
+                    );
+                }
+            }
+        }
+        out
+    }
+}
+
+fn claude_plan(dir: &[u8]) -> string {
+    match load_claude(dir) {
+        c: ClaudeOAuth => {
+            return c.subscription_type.text();
+        },
+        e: AuthError => {
+            return "".text();
+        }
+    }
+}
+
+fn codex_plan(file: &[u8]) -> string {
+    match load_codex(file) {
+        a: CodexAuth => {
+            return a.plan_type.text();
+        },
+        e: AuthError => {
+            return "".text();
+        }
+    }
+}
+
+fn status_code(e: &AuthError) -> string {
+    match e.code() {
+        "subscription_expired" => {
+            return "expired".text();
+        },
+        "subscription_exhausted" => {
+            return "exhausted".text();
+        },
+        "refresh_required" => {
+            return "refresh-required".text();
+        },
+        "not_configured" => {
+            return "not-configured".text();
+        },
+        _ => {
+            return "error".text();
+        }
+    }
+}
+
+fn status_of(r: AuthError!()) -> string {
+    match r {
+        e: AuthError => {
+            return status_code(&e);
+        },
+        _ => {
+            return "ready".text();
+        }
+    }
+}
+
+// One line per provider; built only from `ProviderReadiness`, which never holds a secret.
+pub fn render_status(rows: &ProviderReadiness[]) -> string {
+    mut out := "".text();
+    for r in rows {
+        mut line := f"{r.provider}: {r.status}";
+        if r.billing != "none" {
+            line.append(&f" via {r.billing}");
+        }
+        if r.account.len() > 0 {
+            line.append(&f" [{r.account}]");
+        }
+        if r.plan.len() > 0 {
+            line.append(&f" plan={r.plan}");
+        }
+        if !r.ready && (r.detail.len() > 0) {
+            line.append(&f" - {r.detail}");
+        }
+        out.append(&line);
+        out.append("\n");
+    }
+    out
+}
