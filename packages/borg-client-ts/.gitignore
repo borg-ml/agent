@@ -1,0 +1,4 @@
+node_modules/
+dist/
+*.tsbuildinfo
+tests/native/.pair_vector_*
