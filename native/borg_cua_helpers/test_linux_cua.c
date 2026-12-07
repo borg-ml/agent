@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -22,6 +23,9 @@
 
 #ifdef CUA_HAVE_DBUS
 #include <dbus/dbus.h>
+#endif
+#ifndef CUA_NO_PNG
+#include <png.h>
 #endif
 
 static int failures, checks;
@@ -96,13 +100,22 @@ static char *mock_handle(const char *dir, const char *line, size_t len) {
         jv_set(w, "focused", jv_bool(true));
         jv_set(res, "windows", jv_push(jv_arr(), w));
     } else if (!strcmp(op, "screenshot")) {
+        /* a test-provided big.png stands in for a 4K capture */
+        char *big_path = cua_asprintf("%s/big.png", dir), *big = NULL;
+        size_t big_len = 0;
+        if (!cua_read_file(big_path, (size_t)64 << 20, &big, &big_len)) big_len = 0;
         const char *path = jv_getstr(r, "path");
         int fd = path ? open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600) : -1;
         if (fd >= 0) {
-            ssize_t n = write(fd, TINY_PNG, sizeof TINY_PNG);
-            (void)n;
+            for (size_t done = 0, total = big_len ? big_len : sizeof TINY_PNG; done < total;) {
+                ssize_t n = write(fd, (big_len ? (const unsigned char *)big : TINY_PNG) + done, total - done);
+                if (n <= 0) break;
+                done += (size_t)n;
+            }
             close(fd);
         }
+        free(big);
+        free(big_path);
         jv_set(res, "width", jv_int(1));
         jv_set(res, "height", jv_int(1));
     } else if (!strcmp(op, "focus")) {
@@ -631,6 +644,97 @@ static char *read_all(const char *path) {
     return data;
 }
 
+/* ---- PNG downscaling ------------------------------------------------------ */
+
+#ifndef CUA_NO_PNG
+/* Incompressible RGBA noise: its PNG stays bigger than the raw pixels. */
+static char *noise_png(uint32_t w, uint32_t h, size_t *len) {
+    uint8_t *px = cua_malloc((size_t)w * h * 4);
+    uint32_t x = 0x9e3779b9u;
+    for (size_t i = 0; i < (size_t)w * h * 4; i++) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        px[i] = (uint8_t)x;
+    }
+    png_image img;
+    memset(&img, 0, sizeof img);
+    img.version = PNG_IMAGE_VERSION;
+    img.width = w;
+    img.height = h;
+    img.format = PNG_FORMAT_RGBA;
+    png_alloc_size_t n = 0;
+    char *out = NULL;
+    if (png_image_write_to_memory(&img, NULL, &n, 0, px, 0, NULL)) {
+        out = cua_malloc(n);
+        if (!png_image_write_to_memory(&img, out, &n, 0, px, 0, NULL)) n = 0;
+    }
+    free(px);
+    *len = n;
+    return out;
+}
+
+static bool decodes_as(const uint8_t *data, size_t len, uint32_t w, uint32_t h) {
+    png_image img;
+    memset(&img, 0, sizeof img);
+    img.version = PNG_IMAGE_VERSION;
+    if (!png_image_begin_read_from_memory(&img, data, len)) return false;
+    img.format = PNG_FORMAT_RGBA;
+    uint8_t *px = cua_malloc((size_t)img.width * img.height * 4);
+    bool ok = png_image_finish_read(&img, NULL, px, 0, NULL) && img.width == w && img.height == h;
+    if (!ok) png_image_free(&img);
+    free(px);
+    return ok;
+}
+#endif
+
+static void test_png(void) {
+    int w, h;
+    double scale = 1;
+    cua_error e = {0};
+    char *tiny = cua_malloc(sizeof TINY_PNG);
+    memcpy(tiny, TINY_PNG, sizeof TINY_PNG);
+    size_t len = sizeof TINY_PNG;
+    CHECK(cua_png_fit(&tiny, &len, CUA_MAX_IMAGE, &w, &h, &scale, &e) && len == sizeof TINY_PNG &&
+              !memcmp(tiny, TINY_PNG, len) && w == 1 && h == 1 && scale == 1,
+          "small PNG passes through untouched");
+    free(tiny);
+#ifdef CUA_NO_PNG
+    char *big = cua_calloc(1, CUA_MAX_IMAGE + 1);
+    memcpy(big, TINY_PNG, sizeof TINY_PNG);
+    len = CUA_MAX_IMAGE + 1;
+    CHECK(!cua_png_fit(&big, &len, CUA_MAX_IMAGE, &w, &h, &scale, &e) && !big && strstr(e.msg, "without libpng"),
+          "oversized PNG is refused without libpng: %s", e.msg ? e.msg : "");
+    cua_error_clear(&e);
+#else
+    uint8_t *out;
+    size_t out_len;
+    uint32_t ow, oh;
+    CHECK(cua_png_downscale_to_limit(TINY_PNG, sizeof TINY_PNG, CUA_MAX_IMAGE, &out, &out_len, &ow, &oh) && !out &&
+              out_len == sizeof TINY_PNG && ow == 1 && oh == 1,
+          "within-limit PNG is not re-encoded");
+    char *big = noise_png(1200, 1000, &len);
+    CHECK(big && len > CUA_MAX_IMAGE, "noise PNG is over the limit (%zu bytes)", len);
+    if (!big) return;
+    CHECK(cua_png_downscale_to_limit((const uint8_t *)big, len, CUA_MAX_IMAGE, &out, &out_len, &ow, &oh) && out,
+          "noise PNG downscales");
+    if (out) {
+        CHECK(out_len <= CUA_MAX_IMAGE && ow < 1200 && oh < 1000 && ow >= 320 && oh >= 320, "%zu bytes, %ux%u",
+              out_len, ow, oh);
+        CHECK(labs((long)ow * 1000 - (long)oh * 1200) <= 1200, "aspect ratio kept: %ux%u", ow, oh);
+        CHECK(decodes_as(out, out_len, ow, oh), "output is a valid %ux%u PNG", ow, oh);
+        free(out);
+    }
+    CHECK(!cua_png_downscale_to_limit((const uint8_t *)big, len, 1000, &out, &out_len, &ow, &oh) && !out,
+          "a limit unreachable above the 320 px floor fails");
+    scale = 0.5;
+    CHECK(cua_png_fit(&big, &len, CUA_MAX_IMAGE, &w, &h, &scale, &e) && len <= CUA_MAX_IMAGE && w < 1200 &&
+              fabs(scale - 0.5 * w / 1200.0) < 1e-12 && decodes_as((const uint8_t *)big, len, (uint32_t)w, (uint32_t)h),
+          "fit reports the final size and the compounded scale: %s", e.msg ? e.msg : "");
+    free(big);
+#endif
+}
+
 static void test_launch_env(cua_helper *h) {
     jv *r = rpc(h, "{\"op\":\"launch\",\"argv\":[\"true\"],\"env\":{\"WAYLAND_DISPLAY\":\"wayland-0\",\"FOO\":\"1\","
                    "\"DISPLAY\":\":0\",\"XDG_ACTIVATION_TOKEN\":\"t\"}}");
@@ -726,6 +830,26 @@ static void test_display(cua_helper *h, const char *self) {
     CHECK(ok(r) && !strcmp(jv_getstr(res(r), "scope"), "window") && !strcmp(jv_getstr(res(r), "window_id"), "pd:7"),
           "%s", errmsg(r));
     jv_free(r);
+#ifndef CUA_NO_PNG
+    {
+        size_t big_len;
+        char *big = noise_png(1600, 1200, &big_len), *big_path = cua_asprintf("%s/big.png", dir);
+        FILE *f = fopen(big_path, "wb");
+        CHECK(big && f && fwrite(big, 1, big_len, f) == big_len, "write big.png");
+        if (f) fclose(f);
+        r = rpc(h, "{\"op\":\"screenshot\",\"display\":\"private\"}");
+        const jv *wj = jv_get(res(r), "width"), *sj = jv_get(res(r), "image_scale");
+        const jv *a = jv_get(res(r), "borg_attachments");
+        const char *b64 = a && a->n == 1 ? jv_getstr(a->items[0], "data_base64") : "";
+        CHECK(ok(r) && wj && wj->ival > 1 && wj->ival < 1600 && sj && fabs(sj->num - wj->ival / 1600.0) < 1e-9 &&
+                  strlen(b64) / 4 * 3 <= CUA_MAX_IMAGE,
+              "oversized private screenshot is downscaled and reported at its final size: %s", errmsg(r));
+        jv_free(r);
+        unlink(big_path);
+        free(big_path);
+        free(big);
+    }
+#endif
     r = rpc(h, "{\"op\":\"screenshot\",\"scope\":\"window\",\"window_id\":\"pd:99\"}");
     CHECK(!ok(r) && strstr(errmsg(r), "stale or unknown private window_id"), "%s", errmsg(r));
     jv_free(r);
@@ -912,6 +1036,7 @@ int main(int argc, char **argv) {
     isolate_env();
     test_json();
     test_keys();
+    test_png();
     cua_helper *h = cua_helper_new(&MOCK_BACKEND);
     test_protocol(h);
     test_capabilities(h);

@@ -6,10 +6,12 @@
 #include <fcntl.h>
 #include <linux/uinput.h>
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "cua_helper.h"
@@ -578,67 +580,135 @@ static const jv *fresh_entry(cua_helper *h, const char *wid, cua_error *e) {
 
 /* ---- screenshots ---------------------------------------------------------- */
 
-static bool png_size(const char *data, size_t len, int *w, int *h) {
-    static const unsigned char sig[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
-    if (len < 24 || memcmp(data, sig, 8)) return false;
-    const unsigned char *p = (const unsigned char *)data;
-    *w = (int)((unsigned)p[16] << 24 | (unsigned)p[17] << 16 | (unsigned)p[18] << 8 | p[19]);
-    *h = (int)((unsigned)p[20] << 24 | (unsigned)p[21] << 16 | (unsigned)p[22] << 8 | p[23]);
-    return true;
-}
-
-/* Full desktop PNG within the attachment bound; *scale < 1 when downscaled. */
-static char *desktop_png(size_t *len, double *scale, cua_error *e) {
+/* Full desktop PNG within the attachment bound, *w x *h; *scale < 1 when
+ * downscaled. */
+static char *desktop_png(size_t *len, int *w, int *h, double *scale, cua_error *e) {
     *scale = 1;
-    bool grim = have("grim") && cua_env_set("WAYLAND_DISPLAY");
-    if (!grim) {
-        if (cua_env_set("WAYLAND_DISPLAY") && have("dms")) {
-            static const char *const argv[] = {"dms", "screenshot", "all", "--stdout", "--no-clipboard",
-                                               "--no-file", "--no-notify", NULL};
-            char *data = cua_run_text(argv, 10000, len, e);
-            if (data && *len > CUA_MAX_IMAGE) {
-                free(data);
-                cua_fail(e, "screenshot exceeds 4 MiB");
-                return NULL;
-            }
-            return data;
-        }
-        if (cua_env_set("DISPLAY") && have("import")) {
-            static const char *const argv[] = {"import", "-window", "root", "png:-", NULL};
-            char *data = cua_run_text(argv, 10000, len, e);
-            if (data && *len > CUA_MAX_IMAGE) {
-                free(data);
-                cua_fail(e, "screenshot exceeds 4 MiB");
-                return NULL;
-            }
-            return data;
-        }
+    const char *const *argv;
+    static const char *const grim[] = {"grim", "-", NULL};
+    static const char *const dms[] = {"dms", "screenshot", "all", "--stdout", "--no-clipboard", "--no-file",
+                                      "--no-notify", NULL};
+    static const char *const import[] = {"import", "-window", "root", "png:-", NULL};
+    if (cua_env_set("WAYLAND_DISPLAY") && have("grim")) argv = grim;
+    else if (cua_env_set("WAYLAND_DISPLAY") && have("dms")) argv = dms;
+    else if (cua_env_set("DISPLAY") && have("import")) argv = import;
+    else {
         cua_fail(e, "desktop capture needs grim (or dms) on a Wayland compositor with wlr-screencopy, or ImageMagick "
                     "import on X11");
         return NULL;
     }
-    double s = 1;
-    for (int attempt = 0; attempt < 5; attempt++) {
-        char arg[32];
-        snprintf(arg, sizeof arg, "%.4f", s);
-        const char *with_scale[] = {"grim", "-s", arg, "-", NULL};
-        const char *plain[] = {"grim", "-", NULL};
-        cua_error inner = {0};
-        char *data = cua_run_text(attempt ? with_scale : plain, 5000, len, &inner);
-        if (!data) {
-            cua_fail(e, "desktop capture failed: %s", inner.msg ? inner.msg : "grim failed");
-            cua_error_clear(&inner);
-            return NULL;
-        }
-        if (*len <= CUA_MAX_IMAGE) {
-            *scale = s;
-            return data;
-        }
-        s *= 0.85 * sqrt((double)CUA_MAX_IMAGE / (double)*len);
-        free(data);
+    cua_error inner = {0};
+    char *data = cua_run_text(argv, 10000, len, &inner);
+    if (!data) {
+        cua_fail(e, "desktop capture failed: %s", inner.msg ? inner.msg : "capture failed");
+        cua_error_clear(&inner);
+        return NULL;
     }
-    cua_fail(e, "screenshot exceeds 4 MiB even after downscaling");
-    return NULL;
+    cua_png_fit(&data, len, CUA_MAX_IMAGE, w, h, scale, e);
+    return data;
+}
+
+/* niri's screenshot-window also replaces the clipboard. Its text content is
+ * saved first and put back afterwards; every step is best effort. */
+typedef struct {
+    enum { CLIP_UNKNOWN, CLIP_EMPTY, CLIP_SAVED } state;
+    char *mime, *data;
+    size_t len;
+} clipboard;
+
+#define CLIP_MAX ((size_t)2 << 20)
+
+static bool wl_paste(const char *const *argv, size_t max, cua_run *run) {
+    cua_error ignored = {0};
+    cua_run_opts opts = {.argv = argv, .timeout_ms = 250, .max_output = max};
+    *run = (cua_run){0};
+    bool ok = cua_run_cmd(&opts, run, &ignored);
+    cua_error_clear(&ignored);
+    return ok;
+}
+
+static clipboard clipboard_save(void) {
+    clipboard c = {0};
+    if (!cua_env_set("WAYLAND_DISPLAY") || !have("wl-paste") || !have("wl-copy")) return c;
+    static const char *const list[] = {"wl-paste", "--list-types", NULL};
+    cua_run run;
+    if (!wl_paste(list, 65536, &run)) return c;
+    if (!run.exited || run.code) {
+        if (run.exited && (strstr(run.err, "Nothing is copied") || strstr(run.err, "No selection")))
+            c.state = CLIP_EMPTY;
+        cua_run_free(&run);
+        return c;
+    }
+    const char *utf8 = NULL, *plain = NULL, *other = NULL;
+    char *save = NULL;
+    for (char *line = strtok_r(run.out, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        if (!strcmp(line, "text/plain;charset=utf-8")) utf8 = line;
+        else if (!strcmp(line, "text/plain")) plain = line;
+        else if (!other && strchr(line, '/') && strncmp(line, "image/", 6)) other = line;
+    }
+    const char *pick = utf8 ? utf8 : plain ? plain : other;
+    if (!pick) {
+        cua_run_free(&run);
+        return c;
+    }
+    c.mime = cua_strdup(pick);
+    cua_run_free(&run);
+    const char *get[] = {"wl-paste", "--no-newline", "--type", c.mime, NULL};
+    if (wl_paste(get, CLIP_MAX, &run) && run.exited && !run.code) {
+        c.state = CLIP_SAVED;
+        c.data = run.out;
+        c.len = run.out_len;
+        run.out = NULL;
+    }
+    cua_run_free(&run);
+    return c;
+}
+
+/* wl-copy forks a child that serves the selection and keeps inherited fds
+ * open, so it gets /dev/null for output and only the parent is awaited. */
+static void clipboard_restore(clipboard *c) {
+    const char *set[] = {"wl-copy", "--type", c->mime, NULL};
+    static const char *const clear[] = {"wl-copy", "--clear", NULL};
+    const char *const *argv = c->state == CLIP_SAVED ? set : c->state == CLIP_EMPTY ? clear : NULL;
+    int in[2];
+    if (argv && pipe2(in, O_CLOEXEC) == 0) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            int null = open("/dev/null", O_RDWR);
+            dup2(in[0], 0);
+            if (null >= 0) {
+                dup2(null, 1);
+                dup2(null, 2);
+            }
+            for (int fd = 3; fd < 1024; fd++) close(fd);
+            setsid();
+            execvp(argv[0], (char *const *)argv);
+            _exit(127);
+        }
+        close(in[0]);
+        int64_t deadline = cua_now_ms() + 1000;
+        if (pid > 0) {
+            fcntl(in[1], F_SETFL, O_NONBLOCK);
+            size_t done = 0;
+            while (done < c->len && cua_now_ms() < deadline) {
+                ssize_t n = write(in[1], c->data + done, c->len - done);
+                if (n > 0) done += (size_t)n;
+                else if (n < 0 && errno != EAGAIN && errno != EINTR) break;
+                else cua_sleep_ms(5);
+            }
+        }
+        close(in[1]);
+        while (pid > 0 && waitpid(pid, NULL, WNOHANG) == 0) {
+            if (cua_now_ms() >= deadline) {
+                kill(pid, SIGKILL);
+                waitpid(pid, NULL, 0);
+                break;
+            }
+            cua_sleep_ms(5);
+        }
+    }
+    free(c->mime);
+    free(c->data);
 }
 
 static char *window_png(const jv *entry, size_t *len, const char **method, cua_error *e) {
@@ -654,6 +724,7 @@ static char *window_png(const jv *entry, size_t *len, const char **method, cua_e
         char *path = cua_asprintf("%s/borg-cua-shot-%s.png", runtime && *runtime ? runtime : "/tmp", rnd);
         const char *argv[] = {"niri", "msg", "action", "screenshot-window", "--id", native_text,
                               "--write-to-disk", "true", "--path", path, NULL};
+        clipboard saved = clipboard_save();
         char *out = cua_run_text(argv, 5000, NULL, e);
         if (out) {
             free(out);
@@ -663,7 +734,7 @@ static char *window_png(const jv *entry, size_t *len, const char **method, cua_e
             while (cua_now_ms() < deadline) {
                 char *d = NULL;
                 size_t n = 0;
-                if (cua_read_file(path, CUA_MAX_IMAGE * 4, &d, &n) && n > 24 && n == last) {
+                if (cua_read_file(path, CUA_MAX_IMAGE * 8, &d, &n) && n > 24 && n == last) {
                     data = d;
                     *len = n;
                     break;
@@ -674,6 +745,7 @@ static char *window_png(const jv *entry, size_t *len, const char **method, cua_e
             }
             if (!data) cua_fail(e, "niri did not write the window screenshot");
         }
+        clipboard_restore(&saved);
         unlink(path);
         free(path);
     } else if (!strcmp(backend, "x11")) {
@@ -704,11 +776,6 @@ static char *window_png(const jv *entry, size_t *len, const char **method, cua_e
         }
     }
     free(native_text);
-    if (data && *len > CUA_MAX_IMAGE) {
-        free(data);
-        cua_fail(e, "window screenshot exceeds 4 MiB");
-        return NULL;
-    }
     return data;
 }
 
@@ -733,11 +800,8 @@ jv *cua_screenshot(cua_helper *h, const jv *scope, const char *window_id, cua_er
         const char *method = "";
         char *data = window_png(entry, &len, &method, e);
         int w = 0, hgt = 0;
-        if (data && !png_size(data, len, &w, &hgt)) {
-            free(data);
-            data = NULL;
-            cua_fail(e, "capture did not return a PNG");
-        }
+        double scale = 1;
+        if (data) cua_png_fit(&data, &len, CUA_MAX_IMAGE, &w, &hgt, &scale, e);
         if (!data) {
             jv_free(entry);
             return NULL;
@@ -747,26 +811,25 @@ jv *cua_screenshot(cua_helper *h, const jv *scope, const char *window_id, cua_er
         jv_set(r, "window_id", jv_str(window_id));
         jv_set(r, "width", jv_int(w));
         jv_set(r, "height", jv_int(hgt));
-        jv_set(r, "scale", jv_num(1));
+        jv_set(r, "scale", jv_num(scale));
         jv_set(r, "capture_backend", jv_str(method));
         jv_set(r, "notes", jv_arr());
         jv_set(r, "compositor", cua_compositor_public(entry));
         jv_set(r, "coordinate_space", jv_str("window screenshot pixels; pass coordinate_space=window to pointer ops to target them"));
         jv_set(r, "borg_attachments", cua_attachment(data, len));
+        if (scale < 1) {
+            jv_set(r, "image_scale", jv_num(scale));
+            jv_set(r, "note", jv_str("downscaled to fit 4 MiB; divide image x,y by image_scale for pointer ops"));
+        }
         free(data);
         jv_free(entry);
         return r;
     }
     if (s && !strcmp(s, "desktop")) {
         size_t len;
-        double scale;
-        char *data = desktop_png(&len, &scale, e);
         int w = 0, hgt = 0;
-        if (data && !png_size(data, len, &w, &hgt)) {
-            free(data);
-            cua_fail(e, "capture did not return a PNG");
-            return NULL;
-        }
+        double scale;
+        char *data = desktop_png(&len, &w, &hgt, &scale, e);
         if (!data) return NULL;
         h->screen_w = (int)llround(w / scale);
         h->screen_h = (int)llround(hgt / scale);
@@ -1012,13 +1075,11 @@ static bool press(cua_helper *h, int code, bool down, cua_error *e) {
 static bool screen_size(cua_helper *h, cua_error *e) {
     if (h->screen_w > 0 && h->screen_h > 0) return true;
     size_t len;
-    double scale;
-    char *data = desktop_png(&len, &scale, e);
-    if (!data) return false;
     int w, hgt;
-    bool ok = png_size(data, len, &w, &hgt);
+    double scale;
+    char *data = desktop_png(&len, &w, &hgt, &scale, e);
+    if (!data) return false;
     free(data);
-    if (!ok) return cua_fail(e, "capture did not return a PNG");
     h->screen_w = (int)llround(w / scale);
     h->screen_h = (int)llround(hgt / scale);
     return true;

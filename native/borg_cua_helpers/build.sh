@@ -3,6 +3,7 @@
 #   ./build.sh          build ./build/borg-cua-linux
 #   ./build.sh test     build, then run the normal and the ASan/UBSan test suites
 #   CUA_NO_DBUS=1       build without dbus-1 (AT-SPI2 then reports itself unavailable)
+#   CUA_NO_PNG=1        build without libpng (screenshots over 4 MiB are then refused, not downscaled)
 set -eu
 cd "$(dirname "$0")"
 
@@ -10,7 +11,7 @@ CC=${CC:-cc}
 OUT=${OUT:-build}
 WARN="-std=c11 -Wall -Wextra -Werror -Wshadow -Wformat=2 -Wvla"
 CFLAGS_OPT=${CFLAGS:-"-O2 -g"}
-SRC="cua_util.c cua_json.c cua_atspi.c cua_observe.c cua_desktop.c cua_display.c cua_helper.c"
+SRC="cua_util.c cua_json.c cua_png.c cua_atspi.c cua_observe.c cua_desktop.c cua_display.c cua_helper.c"
 
 DBUS_CFLAGS=""
 DBUS_LIBS=""
@@ -19,6 +20,13 @@ if [ -z "${CUA_NO_DBUS:-}" ] && pkg-config --exists dbus-1 2>/dev/null; then
     DBUS_LIBS="$(pkg-config --libs dbus-1)"
 else
     echo "build.sh: dbus-1 not found; building without AT-SPI2 (observe/click/set_value report it as unavailable)" >&2
+fi
+if [ -z "${CUA_NO_PNG:-}" ] && pkg-config --exists libpng 2>/dev/null; then
+    DBUS_CFLAGS="$DBUS_CFLAGS $(pkg-config --cflags libpng)"
+    DBUS_LIBS="$DBUS_LIBS $(pkg-config --libs libpng)"
+else
+    echo "build.sh: building without libpng; screenshots over 4 MiB will be refused instead of downscaled" >&2
+    DBUS_CFLAGS="$DBUS_CFLAGS -DCUA_NO_PNG"
 fi
 
 mkdir -p "$OUT"

@@ -11,6 +11,7 @@
 
 #include "cua_a11y.h"
 #include "cua_json.h"
+#include "cua_png.h"
 #include "cua_util.h"
 
 #define CUA_MAX_REQUEST (128u * 1024u)

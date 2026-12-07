@@ -1002,7 +1002,7 @@ jv *cua_private_screenshot(cua_helper *h, const jv *args, cua_error *e) {
     jv *shot = call(d, request, e);
     char *data = NULL;
     size_t len = 0;
-    bool read_ok = shot && cua_read_file(path, CUA_MAX_IMAGE + 1, &data, &len);
+    bool read_ok = shot && cua_read_file(path, CUA_MAX_IMAGE * 8, &data, &len);
     unlink(path);
     free(path);
     if (!shot) return NULL;
@@ -1011,23 +1011,26 @@ jv *cua_private_screenshot(cua_helper *h, const jv *args, cua_error *e) {
         cua_fail(e, "the private display did not write the screenshot");
         return NULL;
     }
-    if (len > CUA_MAX_IMAGE) {
-        free(data);
+    int w, hgt;
+    double scale = 1;
+    if (!cua_png_fit(&data, &len, CUA_MAX_IMAGE, &w, &hgt, &scale, e)) {
         jv_free(shot);
-        cua_fail(e, "private display screenshot exceeds 4 MiB; capture a single window (scope=window) or use a "
-                    "smaller display size");
         return NULL;
     }
     jv *r = jv_obj();
     jv_set(r, "scope", jv_str(wid ? "window" : "desktop"));
     jv_set(r, "display", jv_str("private"));
-    jv_set(r, "width", jv_get(shot, "width") ? jv_clone(jv_get(shot, "width")) : jv_null());
-    jv_set(r, "height", jv_get(shot, "height") ? jv_clone(jv_get(shot, "height")) : jv_null());
+    jv_set(r, "width", jv_int(w));
+    jv_set(r, "height", jv_int(hgt));
     jv_set(r, "coordinate_space", jv_str(wid ? "window pixels; pass coordinate_space=window to pointer ops"
                                              : "private display pixels; use these x,y for pointer ops on pd: windows"));
     jv_set(r, "borg_attachments", cua_attachment(data, len));
     if (wid) jv_set(r, "window_id", jv_clone(wid));
     if (jv_get(shot, "cursor")) jv_set(r, "cursor", jv_clone(jv_get(shot, "cursor")));
+    if (scale < 1) {
+        jv_set(r, "image_scale", jv_num(scale));
+        jv_set(r, "note", jv_str("downscaled to fit 4 MiB; divide image x,y by image_scale for pointer ops"));
+    }
     free(data);
     jv_free(shot);
     return r;
