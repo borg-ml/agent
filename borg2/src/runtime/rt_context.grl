@@ -1,0 +1,984 @@
+module rt_context;
+use sha256;
+use vecs;
+use strings;
+use ffi_store;
+use borg_types;
+use borg_proto;
+use borg_config;
+use borg_state_machines;
+
+// Cache-preserving context engine: an immutable, byte-stable static prefix (system prompt,
+// project instructions, canonically sorted tool schemas) ahead of an append-only turn history,
+// a deterministic token budget, pair-safe compaction splits, and durable snapshots in borg_store.
+//
+// Request bytes are `prefix bytes ++ history bytes`. Appending a message only ever extends them,
+// so Anthropic ephemeral cache breakpoints and OpenAI `prompt_cache_key` keep hitting; only a
+// compaction rewrites the history (never the prefix).
+
+// Journal event kinds owned by the context engine (above the store's reserved kinds).
+pub const EV_CONTEXT_MESSAGE: u32 = 40;
+pub const EV_CONTEXT_COMPACTION: u32 = 41;
+
+pub const SNAPSHOT_MAGIC: u32 = 1129860674; // "BCTX" little-endian
+pub const SNAPSHOT_VERSION: u32 = 1;
+pub const COMPACTION_NOTICE_CODE: string = "compaction_summary";
+
+// ---- Deterministic binary codec (u32/u64 little-endian, u32-length-prefixed bytes) -------------
+
+pub struct Enc {
+    pub buf: u8[]
+}
+
+impl Enc {
+    pub fn new() -> Enc {
+        Enc { buf: u8[] }
+    }
+    pub fn u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+    pub fn u32(&mut self, v: u32) {
+        for i in 4 {
+            self.buf.push(((v.u64() >> (i * 8)) & 255).wrap_u8());
+        }
+    }
+    pub fn u64(&mut self, v: u64) {
+        for i in 8 {
+            self.buf.push(((v >> (i * 8)) & 255).wrap_u8());
+        }
+    }
+    pub fn bytes(&mut self, data: &[u8]) {
+        self.u32(data.len().wrap_u32());
+        for b in data {
+            self.buf.push(b);
+        }
+    }
+}
+
+// Reads an owned copy of an encoded buffer; every accessor is `None` past the end.
+pub struct Dec {
+    data: u8[],
+    pos: u64
+}
+
+impl Dec {
+    pub fn new(data: &[u8]) -> Dec {
+        Dec { data: data.copy(), pos: 0 }
+    }
+    pub fn done(&self) -> bool {
+        self.pos == self.data.len()
+    }
+    pub fn u8(&mut self) -> u8? {
+        if self.pos + 1 > self.data.len() {
+            return None;
+        }
+        v := self.data[self.pos];
+        self.pos += 1;
+        v
+    }
+    pub fn u32(&mut self) -> u32? {
+        if self.pos + 4 > self.data.len() {
+            return None;
+        }
+        mut v: u64 = 0;
+        for i in 4 {
+            v = v | (self.data[self.pos + i].u64() << (i * 8));
+        }
+        self.pos += 4;
+        v.wrap_u32()
+    }
+    pub fn u64(&mut self) -> u64? {
+        if self.pos + 8 > self.data.len() {
+            return None;
+        }
+        mut v: u64 = 0;
+        for i in 8 {
+            v = v | (self.data[self.pos + i].u64() << (i * 8));
+        }
+        self.pos += 8;
+        v
+    }
+    pub fn i64(&mut self) -> i64? {
+        v := self.u64()?;
+        v.wrap_i64()
+    }
+    // A store `str`/`bytes` field: u32 length (0xFFFFFFFF = SQL NULL, read as empty) + bytes.
+    pub fn bytes(&mut self) -> u8[]? {
+        n := self.u32()?;
+        if n == 4294967295 {
+            return u8[];
+        }
+        len := n.u64();
+        if self.pos + len > self.data.len() {
+            return None;
+        }
+        out := self.data[self.pos..self.pos + len].copy();
+        self.pos += len;
+        out
+    }
+    pub fn text(&mut self) -> string? {
+        b := self.bytes()?;
+        b.text()
+    }
+}
+
+fn store_error(code: i32, what: &str) -> borg_types::BorgError {
+    msg := ffi_store::strerror(code).text();
+    borg_types::BorgError::about(.Io, what, &msg)
+}
+
+fn corrupt(what: &str) -> borg_types::BorgError {
+    borg_types::BorgError::about(.Protocol, what, "corrupt or truncated record")
+}
+
+// ---- Context messages ---------------------------------------------------------------------------
+
+pub enum ContextRole: u8 {
+    System = 0,
+    User = 1,
+    Assistant = 2,
+    ToolResult = 3,
+    CompactionSummary = 4
+}
+
+impl ContextRole {
+    pub fn from_u8(v: u8) -> ContextRole? {
+        match v {
+            0 => { return Some(.System); },
+            1 => { return Some(.User); },
+            2 => { return Some(.Assistant); },
+            3 => { return Some(.ToolResult); },
+            4 => { return Some(.CompactionSummary); },
+            _ => { return None; }
+        }
+    }
+}
+
+// Opaque provider reasoning: `signature` (Anthropic) and `encrypted_content` (OpenAI) are replayed
+// byte for byte on the next request and never re-derived.
+pub struct ThinkingPart {
+    pub text: string,
+    pub signature: string,
+    pub encrypted_content: string
+}
+
+pub struct ToolUsePart {
+    pub call_id: string,
+    pub tool_name: string,
+    pub args_json: string
+}
+
+pub struct ToolOutputPart {
+    pub call_id: string,
+    pub content: string,
+    pub is_error: bool,
+    pub truncated: bool
+}
+
+pub struct ImageRefPart {
+    pub blob_sha256: string,
+    pub media_type: string
+}
+
+pub enum ContextPart {
+    Text(string),
+    Thinking(ThinkingPart),
+    ToolUse(ToolUsePart),
+    ToolOutput(ToolOutputPart),
+    ImageRef(ImageRefPart)
+}
+
+impl ContextPart {
+    pub fn clone(&self) -> ContextPart {
+        match self {
+            .Text(t) => { return ContextPart::Text(t.to_string()); },
+            .Thinking(t) => {
+                return ContextPart::Thinking(ThinkingPart { text: t.text.to_string(), signature: t.signature.to_string(), encrypted_content: t.encrypted_content.to_string() });
+            },
+            .ToolUse(u) => {
+                return ContextPart::ToolUse(ToolUsePart { call_id: u.call_id.to_string(), tool_name: u.tool_name.to_string(), args_json: u.args_json.to_string() });
+            },
+            .ToolOutput(o) => {
+                return ContextPart::ToolOutput(ToolOutputPart { call_id: o.call_id.to_string(), content: o.content.to_string(), is_error: o.is_error, truncated: o.truncated });
+            },
+            .ImageRef(i) => {
+                return ContextPart::ImageRef(ImageRefPart { blob_sha256: i.blob_sha256.to_string(), media_type: i.media_type.to_string() });
+            }
+        }
+    }
+}
+
+pub struct ContextMessage {
+    pub role: ContextRole,
+    pub parts: ContextPart[],
+    // Journal seq of the event that recorded it (0 while only in memory).
+    pub seq: u64
+}
+
+impl ContextMessage {
+    pub fn text(role: ContextRole, text: &str) -> ContextMessage {
+        ContextMessage { role: role, parts: [ContextPart::Text(text.to_string())], seq: 0 }
+    }
+    pub fn clone(&self) -> ContextMessage {
+        mut parts := ContextPart[];
+        for p in &self.parts {
+            parts.push(p.clone());
+        }
+        ContextMessage { role: self.role, parts: parts, seq: self.seq }
+    }
+    pub fn encode(&self, e: &mut Enc) {
+        e.u8(self.role.u8());
+        e.u64(self.seq);
+        e.u32(self.parts.len().wrap_u32());
+        for p in &self.parts {
+            match p {
+                .Text(t) => {
+                    e.u8(0);
+                    e.bytes(t.bytes());
+                },
+                .Thinking(t) => {
+                    e.u8(1);
+                    e.bytes(t.text.bytes());
+                    e.bytes(t.signature.bytes());
+                    e.bytes(t.encrypted_content.bytes());
+                },
+                .ToolUse(u) => {
+                    e.u8(2);
+                    e.bytes(u.call_id.bytes());
+                    e.bytes(u.tool_name.bytes());
+                    e.bytes(u.args_json.bytes());
+                },
+                .ToolOutput(o) => {
+                    e.u8(3);
+                    e.bytes(o.call_id.bytes());
+                    e.bytes(o.content.bytes());
+                    e.u8(bool_u8(o.is_error));
+                    e.u8(bool_u8(o.truncated));
+                },
+                .ImageRef(i) => {
+                    e.u8(4);
+                    e.bytes(i.blob_sha256.bytes());
+                    e.bytes(i.media_type.bytes());
+                }
+            }
+        }
+    }
+    pub fn decode(d: &mut Dec) -> ContextMessage? {
+        role := ContextRole::from_u8(d.u8()?)?;
+        seq := d.u64()?;
+        n := d.u32()?;
+        mut parts := ContextPart[];
+        for _ in n.u64() {
+            tag := d.u8()?;
+            if tag == 0 {
+                parts.push(ContextPart::Text(d.text()?));
+            } else if tag == 1 {
+                text := d.text()?;
+                signature := d.text()?;
+                encrypted := d.text()?;
+                parts.push(ContextPart::Thinking(ThinkingPart { text: text, signature: signature, encrypted_content: encrypted }));
+            } else if tag == 2 {
+                call_id := d.text()?;
+                tool_name := d.text()?;
+                args := d.text()?;
+                parts.push(ContextPart::ToolUse(ToolUsePart { call_id: call_id, tool_name: tool_name, args_json: args }));
+            } else if tag == 3 {
+                call_id := d.text()?;
+                content := d.text()?;
+                is_error := d.u8()? != 0;
+                truncated := d.u8()? != 0;
+                parts.push(ContextPart::ToolOutput(ToolOutputPart { call_id: call_id, content: content, is_error: is_error, truncated: truncated }));
+            } else if tag == 4 {
+                sha := d.text()?;
+                media := d.text()?;
+                parts.push(ContextPart::ImageRef(ImageRefPart { blob_sha256: sha, media_type: media }));
+            } else {
+                return None;
+            }
+        }
+        ContextMessage { role: role, parts: parts, seq: seq }
+    }
+    pub fn to_bytes(&self) -> u8[] {
+        mut e := Enc::new();
+        self.encode(&mut e);
+        e.buf
+    }
+}
+
+fn bool_u8(b: bool) -> u8 {
+    if b {
+        return 1;
+    }
+    0
+}
+
+// ---- Static prefix ------------------------------------------------------------------------------
+
+pub struct ToolSchema {
+    pub name: string,
+    pub description: string,
+    pub input_schema_json: string
+}
+
+// Immutable once built: there is no setter, so the prefix bytes and fingerprint a session started
+// with are the ones every later turn sends.
+pub struct StaticPrefix {
+    pub system_prompt: string,
+    pub project_instructions: string,
+    pub tools: ToolSchema[],
+    bytes: u8[],
+    fingerprint: string
+}
+
+impl StaticPrefix {
+    // Tool schemas are sorted by name (stable, byte order), so registration order never changes
+    // the prefix bytes.
+    pub fn new(system_prompt: &str, project_instructions: &str, tools: ToolSchema[]) -> StaticPrefix {
+        mut sorted := tools;
+        sorted.sort_by(|a, b| a.name < b.name);
+        mut e := Enc::new();
+        for b in b"borg.prefix.v1" {
+            e.u8(b);
+        }
+        e.bytes(system_prompt.bytes());
+        e.bytes(project_instructions.bytes());
+        e.u32(sorted.len().wrap_u32());
+        for t in &sorted {
+            e.bytes(t.name.bytes());
+            e.bytes(t.description.bytes());
+            e.bytes(t.input_schema_json.bytes());
+        }
+        fingerprint := sha256::hex(&sha256::digest(&e.buf));
+        StaticPrefix {
+            system_prompt: system_prompt.to_string(),
+            project_instructions: project_instructions.to_string(),
+            tools: sorted,
+            bytes: e.buf,
+            fingerprint: fingerprint
+        }
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    // Lowercase hex SHA-256 of `bytes()`.
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+    // OpenAI `prompt_cache_key`: stable for a prefix, distinct across prefixes.
+    pub fn cache_key(&self) -> string {
+        "borg-" + self.fingerprint.bytes()[0..32].text()
+    }
+    pub fn tokens(&self) -> u64 {
+        estimate_tokens(&self.bytes)
+    }
+}
+
+// ---- Tool output truncation ---------------------------------------------------------------------
+
+pub struct TruncatedOutput {
+    pub content: string,
+    pub truncated: bool,
+    pub omitted_bytes: u64
+}
+
+fn omission_marker(omitted: u64) -> string {
+    f"\n[... {omitted} bytes omitted ...]\n"
+}
+
+// Keeps the head and tail of `content` around an explicit omission marker so the result is at
+// most `max_bytes` (and never splits a UTF-8 character). Deterministic: the same input always
+// gives the same bytes, so a replayed transcript keeps its cache prefix.
+pub fn truncate_tool_output(content: &str, max_bytes: u64) -> TruncatedOutput {
+    raw := content.bytes();
+    if raw.len() <= max_bytes {
+        return TruncatedOutput { content: content.to_string(), truncated: false, omitted_bytes: 0 };
+    }
+    // The marker for the full length is at least as long as the real one.
+    reserve := omission_marker(raw.len()).len();
+    mut keep: u64 = 0;
+    if max_bytes > reserve {
+        keep = max_bytes - reserve;
+    }
+    mut head := keep - keep / 2;
+    mut tail_start := raw.len() - keep / 2;
+    while head > 0 && !raw.is_char_boundary(head) {
+        head -= 1;
+    }
+    while tail_start < raw.len() && !raw.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    omitted := tail_start - head;
+    mut out := raw[0..head].text();
+    out.append(&omission_marker(omitted));
+    out.append(&raw[tail_start..raw.len()].text());
+    TruncatedOutput { content: out, truncated: true, omitted_bytes: omitted }
+}
+
+// ---- Token estimation ---------------------------------------------------------------------------
+
+pub const IMAGE_TOKENS: u64 = 1600;
+pub const MESSAGE_OVERHEAD_TOKENS: u64 = 4;
+
+// Deterministic estimate: one token per four bytes, rounded up.
+pub fn estimate_tokens(text: &[u8]) -> u64 {
+    (text.len() + 3) / 4
+}
+
+pub fn message_tokens(m: &ContextMessage) -> u64 {
+    mut n := MESSAGE_OVERHEAD_TOKENS;
+    for p in &m.parts {
+        match p {
+            .Text(t) => { n += estimate_tokens(t.bytes()); },
+            .Thinking(t) => { n += estimate_tokens(t.text.bytes()) + estimate_tokens(t.encrypted_content.bytes()); },
+            .ToolUse(u) => { n += 4 + estimate_tokens(u.tool_name.bytes()) + estimate_tokens(u.args_json.bytes()); },
+            .ToolOutput(o) => { n += 4 + estimate_tokens(o.content.bytes()); },
+            .ImageRef(_) => { n += IMAGE_TOKENS; }
+        }
+    }
+    n
+}
+
+pub fn messages_tokens(messages: &ContextMessage[]) -> u64 {
+    mut n: u64 = 0;
+    for m in messages {
+        n += message_tokens(m);
+    }
+    n
+}
+
+// ---- Prompt projector ---------------------------------------------------------------------------
+
+pub struct PromptProjector {
+    pub prefix: StaticPrefix,
+    pub history: ContextMessage[],
+    // Highest journal seq folded into the current compaction summary (0 = never compacted).
+    pub compacted_through_seq: u64,
+    // Highest journal seq applied to `history`.
+    pub last_seq: u64,
+    pub max_tool_output_bytes: u64
+}
+
+impl PromptProjector {
+    pub fn new(prefix: StaticPrefix, max_tool_output_bytes: u64) -> PromptProjector {
+        PromptProjector { prefix: prefix, history: ContextMessage[], compacted_through_seq: 0, last_seq: 0, max_tool_output_bytes: max_tool_output_bytes }
+    }
+
+    // Appends in memory, truncating oversized tool outputs first.
+    pub fn push(&mut self, msg: ContextMessage) {
+        mut m := msg;
+        for p in &mut m.parts {
+            match p {
+                .ToolOutput(o) => {
+                    if o.content.len() > self.max_tool_output_bytes {
+                        cut := truncate_tool_output(&o.content, self.max_tool_output_bytes);
+                        o.content = cut.content;
+                        o.truncated = true;
+                    }
+                },
+                _ => {}
+            }
+        }
+        if m.seq > self.last_seq {
+            self.last_seq = m.seq;
+        }
+        self.history.push(m);
+    }
+
+    // Journals the message (EV_CONTEXT_MESSAGE) and appends it; returns its seq.
+    pub fn record(&mut self, store: u64, session_id: &str, msg: ContextMessage) -> borg_types::BorgError!u64 {
+        mut m := msg;
+        m.seq = 0;
+        payload := m.to_bytes();
+        seq := append_event(store, session_id, EV_CONTEXT_MESSAGE, &payload, false)?;
+        m.seq = seq;
+        self.push(m);
+        seq
+    }
+
+    pub fn history_bytes(&self) -> u8[] {
+        mut e := Enc::new();
+        for m in &self.history {
+            m.encode(&mut e);
+        }
+        e.buf
+    }
+
+    // The full request projection: the static prefix followed by the history.
+    pub fn projection(&self) -> u8[] {
+        mut out := self.prefix.bytes().copy();
+        out.append(&self.history_bytes());
+        out
+    }
+
+    // Byte offset of the cache breakpoint (end of the static prefix).
+    pub fn cache_breakpoint(&self) -> u64 {
+        self.prefix.bytes().len()
+    }
+
+    pub fn total_tokens(&self) -> u64 {
+        self.prefix.tokens() + messages_tokens(&self.history)
+    }
+
+    // Replaces `history[0..dropped_count]` with one CompactionSummary message (prefix untouched).
+    fn apply_compaction(&mut self, summary: &str, dropped_count: u64, compacted_through_seq: u64, seq: u64) -> borg_types::BorgError!() {
+        if dropped_count == 0 || dropped_count > self.history.len() {
+            return borg_types::BorgError::about(.Invalid, "compaction", "dropped_count out of range");
+        }
+        if !split_is_pair_safe(&self.history, dropped_count) {
+            return borg_types::BorgError::about(.Invalid, "compaction", "split separates a tool call from its output");
+        }
+        mut rest := ContextMessage[];
+        rest.push(ContextMessage { role: .CompactionSummary, parts: [ContextPart::Text(summary.to_string())], seq: seq });
+        old := self.history.replace(ContextMessage[]);
+        for i, m in old {
+            if i >= dropped_count {
+                rest.push(m);
+            }
+        }
+        self.history = rest;
+        self.compacted_through_seq = compacted_through_seq;
+        if seq > self.last_seq {
+            self.last_seq = seq;
+        }
+        return ();
+    }
+
+    // Commits a compaction: journals it durably, rewrites the history and saves a snapshot at the
+    // compaction event's seq so a restart resumes with the same history and boundary.
+    pub fn commit_compaction(&mut self, store: u64, session_id: &str, summary_text: &str, dropped_count: u64, compacted_through_seq: u64) -> borg_types::BorgError!CompactionCommit {
+        before := self.total_tokens();
+        if dropped_count == 0 || dropped_count > self.history.len() || !split_is_pair_safe(&self.history, dropped_count) {
+            return borg_types::BorgError::about(.Invalid, "compaction", "invalid compaction split");
+        }
+        mut e := Enc::new();
+        e.u64(compacted_through_seq);
+        e.u64(dropped_count);
+        e.bytes(summary_text.bytes());
+        seq := append_event(store, session_id, EV_CONTEXT_COMPACTION, &e.buf, true)?;
+        self.apply_compaction(summary_text, dropped_count, compacted_through_seq, seq)?;
+        self.save_snapshot(store, session_id)?;
+        CompactionCommit { event_seq: seq, dropped_count: dropped_count, before_tokens: before, after_tokens: self.total_tokens() }
+    }
+
+    pub fn encode_snapshot(&self) -> u8[] {
+        mut e := Enc::new();
+        e.u32(SNAPSHOT_MAGIC);
+        e.u32(SNAPSHOT_VERSION);
+        e.bytes(self.prefix.fingerprint().bytes());
+        e.u64(self.compacted_through_seq);
+        e.u64(self.last_seq);
+        e.u32(self.history.len().wrap_u32());
+        for m in &self.history {
+            m.encode(&mut e);
+        }
+        e.buf
+    }
+
+    // Rebuilds a projector from `encode_snapshot` bytes; the prefix must be the one it was taken
+    // under (a different prefix would silently invalidate every cached turn).
+    pub fn decode_snapshot(prefix: StaticPrefix, max_tool_output_bytes: u64, data: &[u8]) -> borg_types::BorgError!PromptProjector {
+        mut d := Dec::new(data);
+        magic := d.u32() ?? return corrupt("context snapshot");
+        version := d.u32() ?? return corrupt("context snapshot");
+        if magic != SNAPSHOT_MAGIC || version != SNAPSHOT_VERSION {
+            return corrupt("context snapshot");
+        }
+        fp := d.text() ?? return corrupt("context snapshot");
+        if fp != prefix.fingerprint() {
+            return borg_types::BorgError::about(.Conflict, "context snapshot", "static prefix fingerprint changed");
+        }
+        compacted := d.u64() ?? return corrupt("context snapshot");
+        last := d.u64() ?? return corrupt("context snapshot");
+        n := d.u32() ?? return corrupt("context snapshot");
+        mut history := ContextMessage[];
+        for _ in n.u64() {
+            history.push(ContextMessage::decode(&mut d) ?? return corrupt("context snapshot"));
+        }
+        if !d.done() {
+            return corrupt("context snapshot");
+        }
+        PromptProjector { prefix: prefix, history: history, compacted_through_seq: compacted, last_seq: last, max_tool_output_bytes: max_tool_output_bytes }
+    }
+
+    pub fn save_snapshot(&self, store: u64, session_id: &str) -> borg_types::BorgError!() {
+        snap := self.encode_snapshot();
+        sid := ffi_store::cstring(session_id.bytes());
+        mut cat := ffi_store::SizeOut { val: 0 };
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_store::borg_store_save_snapshot(store, sid.cstr(), self.last_seq, &snap, &mut cat);
+        }
+        if rc != ffi_store::BORG_OK {
+            return store_error(rc, "save_snapshot");
+        }
+        return ();
+    }
+
+    // Restores a session's context: the latest snapshot, then every context event after it.
+    pub fn restore(store: u64, session_id: &str, prefix: StaticPrefix, max_tool_output_bytes: u64) -> borg_types::BorgError!PromptProjector {
+        sid := ffi_store::cstring(session_id.bytes());
+        mut buf := u8[0; 65536];
+        mut snap_seq := ffi_store::SizeOut { val: 0 };
+        mut len := ffi_store::SizeOut { val: 0 };
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_store::borg_store_get_snapshot(store, sid.cstr(), &mut snap_seq, &mut buf, &mut len);
+        }
+        if rc == ffi_store::BORG_ERR_BUFFER_TOO_SMALL {
+            buf = u8[0; len.val];
+            unsafe {
+                rc = ffi_store::borg_store_get_snapshot(store, sid.cstr(), &mut snap_seq, &mut buf, &mut len);
+            }
+        }
+        mut p := PromptProjector::new(prefix, max_tool_output_bytes);
+        mut after: u64 = 0;
+        if rc == ffi_store::BORG_OK {
+            p = PromptProjector::decode_snapshot(p.prefix, max_tool_output_bytes, &buf[0..len.val])?;
+            after = snap_seq.val;
+        } else if rc != ffi_store::BORG_ERR_NOT_FOUND {
+            return store_error(rc, "get_snapshot");
+        }
+        for ev in read_events(store, session_id, after)? {
+            if ev.kind == EV_CONTEXT_MESSAGE {
+                mut d := Dec::new(&ev.payload);
+                mut m := ContextMessage::decode(&mut d) ?? return corrupt("context event");
+                m.seq = ev.seq;
+                p.push(m);
+            } else if ev.kind == EV_CONTEXT_COMPACTION {
+                mut d := Dec::new(&ev.payload);
+                through := d.u64() ?? return corrupt("compaction event");
+                dropped := d.u64() ?? return corrupt("compaction event");
+                summary := d.text() ?? return corrupt("compaction event");
+                p.apply_compaction(&summary, dropped, through, ev.seq)?;
+            }
+        }
+        p
+    }
+}
+
+pub struct CompactionCommit {
+    pub event_seq: u64,
+    pub dropped_count: u64,
+    pub before_tokens: u64,
+    pub after_tokens: u64
+}
+
+// ---- Journal access -----------------------------------------------------------------------------
+
+pub struct StoredEvent {
+    pub seq: u64,
+    pub kind: u32,
+    pub created_ms: i64,
+    pub payload: u8[]
+}
+
+pub fn append_event(store: u64, session_id: &str, kind: u32, payload: &[u8], durable: bool) -> borg_types::BorgError!u64 {
+    sid := ffi_store::cstring(session_id.bytes());
+    mut res: ffi_store::BorgCommitResult;
+    mut rc: i32 = 0;
+    mut barrier: i32 = 0;
+    if durable {
+        barrier = 1;
+    }
+    unsafe {
+        rc = ffi_store::borg_store_append_event(store, sid.cstr(), kind, CPtr::null(), payload, barrier, &mut res);
+    }
+    if rc != ffi_store::BORG_OK {
+        return store_error(rc, "append_event");
+    }
+    res.seq
+}
+
+// Every event of the session with seq > `after_seq`, oldest first.
+pub fn read_events(store: u64, session_id: &str, after_seq: u64) -> borg_types::BorgError!StoredEvent[] {
+    sid := ffi_store::cstring(session_id.bytes());
+    mut out := StoredEvent[];
+    mut after := after_seq;
+    mut buf := u8[0; 65536];
+    loop {
+        mut len := ffi_store::SizeOut { val: 0 };
+        mut count := ffi_store::U32Out { val: 0 };
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_store::borg_store_read_events(store, sid.cstr(), after, 1024, 0, &mut buf, &mut len, &mut count);
+        }
+        if rc == ffi_store::BORG_ERR_BUFFER_TOO_SMALL {
+            buf = u8[0; len.val + 1024];
+            continue;
+        }
+        if rc != ffi_store::BORG_OK && rc != ffi_store::BORG_OK_MORE {
+            return store_error(rc, "read_events");
+        }
+        mut d := Dec::new(&buf[0..len.val]);
+        for _ in count.val.u64() {
+            _rec_len := d.u32() ?? return corrupt("event record");
+            seq := d.u64() ?? return corrupt("event record");
+            kind := d.u32() ?? return corrupt("event record");
+            created := d.i64() ?? return corrupt("event record");
+            _turn := d.bytes() ?? return corrupt("event record");
+            payload := d.bytes() ?? return corrupt("event record");
+            after = seq;
+            out.push(StoredEvent { seq: seq, kind: kind, created_ms: created, payload: payload });
+        }
+        if rc == ffi_store::BORG_OK || count.val == 0 {
+            break;
+        }
+    }
+    out
+}
+
+// ---- Token budget & compaction ------------------------------------------------------------------
+
+pub enum Pressure: u8 {
+    Nominal = 0,
+    Soft = 1,
+    Hard = 2
+}
+
+pub struct TokenBudget {
+    pub context_window: u64,
+    pub reserve_output: u64,
+    // Trigger ratios of the usable window, in percent.
+    pub soft_pct: u64,
+    pub hard_pct: u64,
+    // Below this many context tokens a soft trigger is not worth a compaction.
+    pub min_compact_tokens: u64
+}
+
+impl TokenBudget {
+    pub fn new(cfg: &borg_config::CompactionConfig, context_window: u64, reserve_output: u64) -> TokenBudget {
+        TokenBudget { context_window: context_window, reserve_output: reserve_output, soft_pct: 80, hard_pct: 95, min_compact_tokens: cfg.idle_min_context_tokens }
+    }
+    pub fn usable(&self) -> u64 {
+        if self.reserve_output >= self.context_window {
+            return 0;
+        }
+        self.context_window - self.reserve_output
+    }
+    pub fn soft_limit(&self) -> u64 {
+        self.usable() * self.soft_pct / 100
+    }
+    pub fn hard_limit(&self) -> u64 {
+        self.usable() * self.hard_pct / 100
+    }
+    pub fn pressure(&self, tokens: u64) -> Pressure {
+        if tokens >= self.hard_limit() {
+            return .Hard;
+        }
+        if tokens >= self.soft_limit() && tokens >= self.min_compact_tokens {
+            return .Soft;
+        }
+        .Nominal
+    }
+}
+
+pub struct CompactionSplit {
+    // `messages[0..index]` are compacted; `messages[index..]` are kept verbatim.
+    pub index: u64,
+    pub dropped_tokens: u64,
+    pub kept_tokens: u64
+}
+
+fn tool_use_ids(m: &ContextMessage) -> string[] {
+    mut ids := string[];
+    for p in &m.parts {
+        match p {
+            .ToolUse(u) => { ids.push(u.call_id.to_string()); },
+            _ => {}
+        }
+    }
+    ids
+}
+
+fn has_output_for(m: &ContextMessage, call_id: &string) -> bool {
+    for p in &m.parts {
+        match p {
+            .ToolOutput(o) => {
+                if o.call_id == call_id {
+                    return true;
+                }
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
+// True when no ToolUse in `messages[0..index]` has its ToolOutput at or after `index`, or no
+// output at all (a pending call of an uncompleted turn).
+pub fn split_is_pair_safe(messages: &ContextMessage[], index: u64) -> bool {
+    for j, m in messages {
+        if j >= index {
+            break;
+        }
+        for id in &tool_use_ids(m) {
+            mut answered := false;
+            for k, o in messages {
+                if k > j && k < index && has_output_for(o, id) {
+                    answered = true;
+                }
+            }
+            if !answered {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_user_turn(m: &ContextMessage) -> bool {
+    if m.role != .User {
+        return false;
+    }
+    for p in &m.parts {
+        match p {
+            .ToolOutput(_) => { return false; },
+            _ => {}
+        }
+    }
+    true
+}
+
+// Chooses the compaction split: keeps at least `keep_recent_tokens` of recent history and the
+// whole latest user turn, never separates a ToolUse from its ToolOutput, never drops pending tool
+// calls, and never starts the kept part with a tool result. `None` when nothing can be compacted.
+pub fn plan_compaction_split(messages: &ContextMessage[], keep_recent_tokens: u64) -> CompactionSplit? {
+    n := messages.len();
+    if n < 2 {
+        return None;
+    }
+    mut last_user: u64 = n;
+    for i, m in messages {
+        if is_user_turn(m) {
+            last_user = i;
+        }
+    }
+    if last_user == n {
+        return None;
+    }
+    // The latest index whose suffix still holds keep_recent_tokens.
+    mut limit := n;
+    mut acc: u64 = 0;
+    while limit > 0 && acc < keep_recent_tokens {
+        limit -= 1;
+        acc += message_tokens(&messages[limit]);
+    }
+    if last_user < limit {
+        limit = last_user;
+    }
+    mut i := limit;
+    while i > 0 {
+        if messages[i].role != .ToolResult && split_is_pair_safe(messages, i) {
+            mut dropped: u64 = 0;
+            mut kept: u64 = 0;
+            for k, m in messages {
+                if k < i {
+                    dropped += message_tokens(m);
+                } else {
+                    kept += message_tokens(m);
+                }
+            }
+            return CompactionSplit { index: i, dropped_tokens: dropped, kept_tokens: kept };
+        }
+        i -= 1;
+    }
+    None
+}
+
+fn transition(e: borg_state_machines::TransitionError) -> borg_types::BorgError {
+    borg_types::BorgError::about(.IllegalTransition, "compaction", f"illegal compaction transition (state {e.state}, event {e.event})")
+}
+
+// Drives `borg_state_machines::CompactionState` from token pressure.
+pub struct CompactionManager {
+    pub budget: TokenBudget,
+    pub keep_recent_tokens: u64,
+    pub state: borg_state_machines::CompactionState
+}
+
+impl CompactionManager {
+    pub fn new(budget: TokenBudget, keep_recent_tokens: u64) -> CompactionManager {
+        CompactionManager { budget: budget, keep_recent_tokens: keep_recent_tokens, state: .Nominal }
+    }
+    fn step(&mut self, ev: borg_state_machines::CompactionEvent) -> borg_types::BorgError!() {
+        match self.state.next(&ev) {
+            next: borg_state_machines::CompactionState => { self.state = next; },
+            e: borg_state_machines::TransitionError => { return transition(e); }
+        }
+        return ();
+    }
+    // Feeds the current context size; moves Nominal/Pending to Pending when over the soft limit.
+    pub fn observe(&mut self, total_tokens: u64) -> borg_types::BorgError!Pressure {
+        p := self.budget.pressure(total_tokens);
+        if p != .Nominal && self.state.tag() <= 1 {
+            self.step(.Threshold(total_tokens))?;
+        }
+        p
+    }
+    pub fn plan(&self, messages: &ContextMessage[]) -> CompactionSplit? {
+        plan_compaction_split(messages, self.keep_recent_tokens)
+    }
+    pub fn start(&mut self) -> borg_types::BorgError!() {
+        self.step(.Start)
+    }
+    pub fn finish(&mut self, after_tokens: u64) -> borg_types::BorgError!() {
+        self.step(.Finish(after_tokens))
+    }
+    pub fn skip(&mut self, reason: borg_state_machines::SkipReason) -> borg_types::BorgError!() {
+        self.step(.Skip(reason))
+    }
+    pub fn settle(&mut self) -> borg_types::BorgError!() {
+        self.step(.Settle)
+    }
+
+    // Runs one full compaction when the FSM is Pending: plan, commit, finish, settle. `None` (and
+    // Skipped -> Nominal) when no pair-safe split exists.
+    pub fn run(&mut self, projector: &mut PromptProjector, store: u64, session_id: &str, summary_text: &str) -> borg_types::BorgError!(CompactionCommit?) {
+        self.start()?;
+        planned := self.plan(&projector.history);
+        if planned.is_none() {
+            self.skip(.NothingToCompact)?;
+            self.settle()?;
+            nothing: CompactionCommit? = None;
+            return nothing;
+        }
+        split := planned!;
+        mut through: u64 = 0;
+        for k, m in &projector.history {
+            if k < split.index && m.seq > through {
+                through = m.seq;
+            }
+        }
+        commit := projector.commit_compaction(store, session_id, summary_text, split.index, through)?;
+        self.finish(commit.after_tokens)?;
+        self.settle()?;
+        Some(commit)
+    }
+}
+
+// ---- Wire projection ----------------------------------------------------------------------------
+
+// A `RenderBlockCommit` frame carrying the compaction summary as a SystemNotice block with code
+// `compaction_summary` (the v2 wire schema has no dedicated variant).
+pub fn encode_compaction_block(session: &borg_types::SessionId, block_id: u64, seq: u64, turn: u64, summary: &str) -> borg_proto::Status!u8[] {
+    block := borg_types::Block::Notice(borg_types::NoticeBlock {
+        level: borg_proto::NoticeLevel(borg_proto::NOTICE_LEVEL_INFO),
+        text: summary.to_string(),
+        code: COMPACTION_NOTICE_CODE.to_string()
+    });
+    borg_types::encode_commit(session, borg_types::BlockId(block_id), borg_types::Seq(seq), borg_types::TurnId(turn), &block)
+}
+
+// The summary text of a compaction-summary frame; `None` for any other frame or block.
+pub fn decode_compaction_block(frame: &[u8]) -> string? {
+    commit := borg_proto::RenderBlockCommit::decode(borg_proto::Lane::L1Focused.u8().u64(), frame) ?? return None;
+    match borg_types::Block::read(&commit.block()) {
+        .Notice(n) => {
+            if n.code == COMPACTION_NOTICE_CODE {
+                return Some(n.text);
+            }
+        },
+        _ => {}
+    }
+    None
+}
