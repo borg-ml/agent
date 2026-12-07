@@ -5,6 +5,7 @@ export * from "./pairing.ts";
 export * from "./types.ts";
 export * from "./store.ts";
 export * from "./qos.ts";
+export * from "./pqc_tunnel.ts";
 export * from "./transport.ts";
 export * from "./storage.ts";
 export * from "./api.ts";

@@ -18,6 +18,7 @@ declare module "bun:test" {
     toContain(v: unknown): void;
     toMatch(v: RegExp | string): void;
     toMatchObject(v: object): void;
+    toBeInstanceOf(v: unknown): void;
     readonly not: Matchers;
   }
   type Fn = () => void | Promise<void>;
@@ -51,7 +52,7 @@ interface BunServerWebSocket {
 interface BunServer {
   readonly port: number;
   stop(closeActive?: boolean): void;
-  upgrade(req: Request, opts?: { data?: unknown }): boolean;
+  upgrade(req: Request, opts?: { data?: unknown; headers?: Record<string, string> }): boolean;
 }
 declare const Bun: {
   serve(opts: {
@@ -65,7 +66,16 @@ declare const Bun: {
     };
   }): BunServer;
   spawnSync(cmd: string[], opts?: { cwd?: string }): { exitCode: number; stdout: Uint8Array; stderr: Uint8Array };
+  spawn(
+    cmd: string[],
+    opts?: { cwd?: string; env?: Record<string, string>; stdin?: "pipe" | "ignore"; stdout?: BunFile | "ignore"; stderr?: BunFile | "ignore" },
+  ): { kill(signal?: number): void; readonly exited: Promise<number> };
+  file(path: string): BunFile;
   which(bin: string): string | null;
   sleep(ms: number): Promise<void>;
 };
+interface BunFile {
+  exists(): Promise<boolean>;
+  text(): Promise<string>;
+}
 declare const process: { env: Record<string, string | undefined> };

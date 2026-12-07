@@ -3,13 +3,38 @@
 // the link only reports "online" after a valid Welcome. Implementations:
 //   WebSocketTransport  browser/Bun/Node binary WebSocket (TLS via wss://), reconnect backoff with
 //                       jitter, Ping/Pong liveness, DPoP auth hook, GrantCredit receive window.
+//                       With `tunnel` it speaks the real Remote v2 wire (pqc_tunnel.ts): hybrid PQC
+//                       1-RTT handshake (QR pairing, then Day-2 flags = 0) and AEAD frames, through
+//                       borg-relay's /ws/client/<host_id_hex> with DPoP or pairing-ticket admission.
+//                       Without it, frames travel in plain envelopes (in-process fake daemons).
 //   LoopbackTransport   in-memory, deterministic, fault-injecting transport for tests.
 // React Native does not use a transport: NativeBorgClient (native_client.ts) drives
 // native/borg_client, which owns the PQC channel, Hello/Welcome, lanes, outbox and cache.
+import { base64UrlEncode, decodePairingUri, isPairingExpired, type PairInfo } from "./pairing.ts";
+import {
+  ClientHandshake,
+  CryptoError,
+  decompressFramePayload,
+  FRAME_FLAG_ZSTD,
+  generateIdentity,
+  HANDSHAKE_MAX_MSG_LEN,
+  HANDSHAKE_MAX_PAIRING_MSG_LEN,
+  handshakeUnit,
+  identityFromPublic,
+  pairRelayTicket,
+  signDpop,
+  SUITE_STANDARD,
+  UnitReader,
+  verifyRootCert,
+  type AeadChannel,
+  type Identity,
+  type PairedHost,
+} from "./pqc_tunnel.ts";
 import * as P from "./proto.ts";
-import { encodeMessage, FrameError, isDaemonToClientKind, packEnvelope, unpackEnvelope } from "./proto.ts";
+import { encodeMessage, expectedLaneForKind, FrameError, isDaemonToClientKind, packEnvelope, unpackEnvelope } from "./proto.ts";
 import type { OutboundFrame } from "./qos.ts";
 import { isLinkTransitionAllowed, type LinkState, type RouteKind } from "./types.ts";
+import { bytesToHex } from "./uuidv7.ts";
 
 export interface TransportFrame {
   readonly kind: number;
@@ -238,7 +263,58 @@ export interface WebSocketTransportOptions {
   readonly probeTimeoutMs?: number;
   /** Receive window per lane 1..3 replenished with GrantCredit; default Welcome.initialCreditBytes or 256 KiB. */
   readonly receiveWindowBytes?: number;
+  /** Real borgd / borg-relay wire: PQC tunnel credentials (see tunnelFromPairingUri). */
+  readonly tunnel?: TunnelOptions;
 }
+
+export interface TunnelOptions {
+  /** This device's private identity (generateIdentity / identityFromPrivate). */
+  readonly identity: Identity;
+  /** 256-bit PSK from the pairing QR; borgd keeps it as this device's PSK after pairing. */
+  readonly psk: Uint8Array;
+  readonly hostId: Uint8Array;
+  /** Day-2: the root-verified host saved after pairing -> normal handshake (flags = 0), DPoP admission. */
+  readonly pairedHost?: PairedHost;
+  /** First contact: the QR's SHA-256 of the root key -> pairing handshake, pairing-ticket admission. */
+  readonly rootPubkeySha256?: Uint8Array;
+  /**
+   * How relay credentials travel: `headers` (Authorization: DPoP / X-Borg-Pair-Ticket; Bun, Node,
+   * React Native) or `protocols` (Sec-WebSocket-Protocol borg-v2 + borg-dpop.<token> /
+   * borg-ticket.<hex>; browsers). Default: `protocols` when a DOM `document` exists.
+   */
+  readonly relayAuth?: "headers" | "protocols";
+  /** DPoP lifetime (default 10 min, max 1 h); a TokenRefresh is sent 60 s before expiry. */
+  readonly dpopTtlMs?: number;
+  /** First contact succeeded: persist identity, psk, hostId and this host for Day-2. */
+  readonly onPaired?: (host: PairedHost) => void;
+}
+
+/** borg-relay client endpoint for a host: `<relay>/ws/client/<host_id_hex>` (http(s) mapped to ws(s)). */
+export function relayClientUrl(relayUrl: string, hostId: Uint8Array): string {
+  const base = relayUrl.replace(/^http(s?):/, "ws$1:").replace(/\/+$/, "");
+  return `${base}/ws/client/${bytesToHex(hostId)}`;
+}
+
+/** First-contact tunnel options (and relay URL, when the QR names one) from a borg-pair://v2/ URI. */
+export function tunnelFromPairingUri(
+  uri: string,
+  identity: Identity = generateIdentity(),
+  nowMs: number = Date.now(),
+): { readonly tunnel: TunnelOptions; readonly url: string | undefined; readonly info: PairInfo } {
+  const info = decodePairingUri(uri);
+  if (isPairingExpired(info, nowMs)) throw new Error("pairing URI expired");
+  if (info.suite !== SUITE_STANDARD) throw new Error(`unsupported pairing suite ${info.suite}`);
+  return {
+    tunnel: { identity, psk: info.psk, hostId: info.hostId, rootPubkeySha256: info.rootPubkeySha256 },
+    url: info.relayUrl ? relayClientUrl(info.relayUrl, info.hostId) : undefined,
+    info,
+  };
+}
+
+const DPOP_TTL_MS = 600_000;
+/** The subprotocol borgd, net_tunnel and libborg_client offer; borg-relay requires and echoes it. */
+const NATIVE_PROTOCOLS = ["borg.v2"];
+const DPOP_REFRESH_EARLY_MS = 60_000;
 
 /** WebSocket close codes treated as credential refusal (no retry). */
 const AUTH_CLOSE_CODES: ReadonlySet<number> = new Set([1008, 4401, 4403]);
@@ -264,6 +340,11 @@ export class WebSocketTransport extends HandshakingTransport {
   private readonly consumed = [0, 0, 0, 0];
   private timers = new Map<string, unknown>();
   private pingNonce = 0n;
+  private hs: ClientHandshake | undefined;
+  private channel: AeadChannel | undefined;
+  private reader = new UnitReader();
+  private paired: PairedHost | undefined;
+  private tokenExpMs = 0;
   /** Last link failure, for diagnostics. */
   lastCause: string | undefined;
 
@@ -271,7 +352,24 @@ export class WebSocketTransport extends HandshakingTransport {
     super(opts.hello);
     this.opts = opts;
     this.clock = opts.clock ?? systemClock;
-    this.currentRoute = opts.route ?? "direct_lan";
+    this.currentRoute = opts.route ?? (opts.tunnel ? "thin_relay" : "direct_lan");
+    const t = opts.tunnel;
+    if (t) {
+      if (t.pairedHost) {
+        const h = t.pairedHost;
+        const server = identityFromPublic(h.serverPublic);
+        if (!verifyRootCert(h.rootPub, h.serverPublic, h.certSig) || bytesToHex(server.deviceId) !== bytesToHex(t.hostId))
+          throw new Error("pairedHost is not a root-certified identity of hostId");
+        this.paired = h;
+      } else if (!t.rootPubkeySha256) {
+        throw new Error("tunnel needs pairedHost (Day-2) or rootPubkeySha256 (pairing)");
+      }
+    }
+  }
+
+  /** The certified host once paired (from options or learned in a first-contact handshake). */
+  get pairedHost(): PairedHost | undefined {
+    return this.paired;
   }
 
   connect(): void {
@@ -316,6 +414,14 @@ export class WebSocketTransport extends HandshakingTransport {
   protected writeFrame(f: OutboundFrame): void {
     const ws = this.ws;
     if (!ws) throw new TransportError("closed", "no socket");
+    if (this.opts.tunnel) {
+      const ch = this.channel;
+      if (!ch) throw new TransportError("closed", "tunnel not established");
+      if (expectedLaneForKind(f.kind) !== f.lane) throw new FrameError("lane", `kind ${f.kind} on lane ${f.lane}`);
+      if (ch.needsRekey()) ch.rekey();
+      ws.send(ch.seal(f.lane, f.kind, f.streamId ?? 0, f.flags ?? 0, f.payload));
+      return;
+    }
     const unit = packEnvelope({ kind: f.kind, lane: f.lane, payload: f.payload, seq: this.txSeq, flags: f.flags ?? 0, streamId: f.streamId ?? 0 });
     this.txSeq++;
     ws.send(unit);
@@ -328,6 +434,93 @@ export class WebSocketTransport extends HandshakingTransport {
     this.window = this.opts.receiveWindowBytes ?? (w.initialCreditBytes || 256 * 1024);
     this.consumed.fill(0);
     this.scheduleHeartbeat();
+    if (this.opts.tunnel && this.paired && this.tokenExpMs) this.scheduleTokenRefresh();
+  }
+
+  private scheduleTokenRefresh(): void {
+    this.timer("dpop", Math.max(0, this.tokenExpMs - DPOP_REFRESH_EARLY_MS - Date.now()), () => {
+      if (this.state !== "online") return;
+      try {
+        this.refreshToken(this.mintDpop());
+      } catch (e) {
+        return this.linkFailed(`token refresh failed: ${(e as Error).message}`);
+      }
+      this.scheduleTokenRefresh();
+    });
+  }
+
+  private mintDpop(): string {
+    const t = this.opts.tunnel!;
+    const now = Date.now();
+    this.tokenExpMs = now + Math.min(t.dpopTtlMs ?? DPOP_TTL_MS, 3_600_000);
+    return signDpop(t.identity, t.hostId, now, this.tokenExpMs);
+  }
+
+  /** Relay admission: DPoP once paired, else the first-contact pairing ticket. */
+  private tunnelAuth(): WebSocketAuth {
+    const t = this.opts.tunnel!;
+    const browser = typeof (globalThis as { document?: unknown }).document !== "undefined";
+    const headers = (t.relayAuth ?? (browser ? "protocols" : "headers")) === "headers";
+    if (this.paired) {
+      const token = this.mintDpop();
+      return headers ? { protocols: NATIVE_PROTOCOLS, headers: { Authorization: `DPoP ${token}` } } : { protocols: ["borg-v2", `borg-dpop.${token}`] };
+    }
+    const ticket = pairRelayTicket(t.hostId, t.psk);
+    return headers ? { protocols: NATIVE_PROTOCOLS, headers: { "X-Borg-Pair-Ticket": base64UrlEncode(ticket) } } : { protocols: ["borg-v2", `borg-ticket.${bytesToHex(ticket)}`] };
+  }
+
+  /** Stream bytes while tunnelled: ServerHello, then AEAD frames. */
+  private onTunnelBytes(bytes: Uint8Array): void {
+    const gen = this.gen;
+    this.reader.push(bytes);
+    while (gen === this.gen) {
+      let unit: Uint8Array | undefined;
+      try {
+        unit = this.channel ? this.reader.nextFrame() : this.reader.nextHandshake(this.paired ? HANDSHAKE_MAX_MSG_LEN : HANDSHAKE_MAX_PAIRING_MSG_LEN);
+      } catch (e) {
+        return this.linkFailed(`tunnel: ${(e as Error).message}`);
+      }
+      if (!unit) return;
+      if (this.channel) this.onTunnelFrame(this.channel, unit);
+      else this.onServerHello(unit);
+    }
+  }
+
+  private onServerHello(msg: Uint8Array): void {
+    const hs = this.hs;
+    if (!hs) return this.linkFailed("unexpected handshake message");
+    this.hs = undefined;
+    let r;
+    try {
+      r = hs.finish(msg);
+    } catch (e) {
+      const code = e instanceof CryptoError ? e.code : "format";
+      const cause = `tunnel handshake: ${(e as Error).message}`;
+      return code === "auth" || code === "suite" ? this.authFailed(cause) : this.linkFailed(cause);
+    }
+    this.ws!.send(handshakeUnit(r.clientFinish));
+    this.channel = r.channel;
+    this.lastRxMs = this.clock.now();
+    if (r.pairedHost) {
+      this.paired = r.pairedHost;
+      this.opts.tunnel!.onPaired?.(r.pairedHost);
+    }
+    this.beginHandshake();
+  }
+
+  private onTunnelFrame(ch: AeadChannel, wire: Uint8Array): void {
+    let h, payload: Uint8Array;
+    try {
+      ({ header: h, payload } = ch.open(wire));
+      if (h.flags & FRAME_FLAG_ZSTD) payload = decompressFramePayload(payload);
+    } catch (e) {
+      return this.linkFailed(`tunnel frame: ${(e as Error).message}`);
+    }
+    const lane = expectedLaneForKind(h.kind);
+    if (lane !== undefined && lane !== h.lane) return this.linkFailed(`kind ${h.kind} arrived on lane ${h.lane}`);
+    this.lastRxMs = this.clock.now();
+    this.receive({ kind: h.kind, lane: h.lane, flags: h.flags, streamId: h.streamId, seq: h.seq, payload });
+    if (this.state === "online" && h.lane > 0) this.consume(h.lane, h.payloadLen);
   }
 
   protected linkFailed(cause: string): void {
@@ -359,7 +552,7 @@ export class WebSocketTransport extends HandshakingTransport {
     try {
       const u = this.opts.url;
       let url = typeof u === "string" ? u : await u();
-      const auth = this.opts.auth ? await this.opts.auth(url) : {};
+      const auth = this.opts.auth ? await this.opts.auth(url) : this.opts.tunnel ? this.tunnelAuth() : {};
       if (gen !== this.gen) return;
       url = auth.url ?? url;
       ws = (this.opts.webSocketFactory ?? defaultFactory)(url, auth.protocols ?? [], auth.headers);
@@ -374,7 +567,16 @@ export class WebSocketTransport extends HandshakingTransport {
       this.txSeq = 0n;
       this.rxSeq = 0n;
       this.lastRxMs = this.clock.now();
-      this.beginHandshake();
+      const t = this.opts.tunnel;
+      if (!t) return this.beginHandshake();
+      this.setState("handshaking");
+      try {
+        const peer = this.paired ? { server: identityFromPublic(this.paired.serverPublic) } : { hostId: t.hostId, rootPubkeySha256: t.rootPubkeySha256! };
+        this.hs = new ClientHandshake(t.identity, t.psk, peer);
+        ws.send(handshakeUnit(this.hs.init()));
+      } catch (e) {
+        this.authFailed(`tunnel: ${(e as Error).message}`);
+      }
     };
     ws.onmessage = (ev) => {
       if (gen === this.gen) this.onMessage(ev.data);
@@ -394,6 +596,7 @@ export class WebSocketTransport extends HandshakingTransport {
     if (data instanceof ArrayBuffer) bytes = new Uint8Array(data);
     else if (ArrayBuffer.isView(data)) bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
     else return this.linkFailed("non-binary message");
+    if (this.opts.tunnel) return this.onTunnelBytes(bytes);
     let env: P.Envelope;
     try {
       env = unpackEnvelope(bytes);
@@ -466,6 +669,9 @@ export class WebSocketTransport extends HandshakingTransport {
     this.gen++;
     for (const h of this.timers.values()) this.clock.clearTimeout(h);
     this.timers.clear();
+    this.hs = undefined;
+    this.channel = undefined;
+    this.reader = new UnitReader();
     const ws = this.ws;
     this.ws = undefined;
     if (ws) {
