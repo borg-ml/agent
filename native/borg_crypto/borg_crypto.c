@@ -755,16 +755,36 @@ int borg_aead_epochs(const BorgAeadChannel *ch, uint32_t *tx_epoch, uint32_t *rx
 /* -------------------------------------------------------------- handshake */
 /* ClientHello  = suite LE16 | flags LE16 (0) | c_nonce 32 | client_device_id 16 | eph_kem_pub
  * ServerHello  = suite LE16 | flags LE16 (0) | s_nonce 32 | kem_ct | ed_sig 64 | pq_sig | s_confirm 32
- * ClientFinish = flags LE32 (0) | ed_sig 64 | pq_sig | c_confirm 32 */
+ * ClientFinish = flags LE32 (0) | ed_sig 64 | pq_sig | c_confirm 32
+ * Pairing (flags 1) extends ClientHello and ServerHello as documented in borg_crypto.h. */
 
 typedef enum { HS_CLIENT_NEW, HS_CLIENT_SENT, HS_SERVER_NEW, HS_SERVER_SENT, HS_DONE, HS_FAILED } HsState;
+
+#define CH_FIXED (4u + NONCE_LEN + BORG_DEVICE_ID_LEN)
+#define PAIR_CH_MAX (CH_FIXED + 1624u + 2u + BORG_IDENTITY_PUBLIC_MAX_LEN + HASH_LEN)
+#define PAIR_AUTH_LABEL "borg-v2-pair-auth"
+#define PAIR_TICKET_LABEL "borg-v2-pair-relay-ticket"
+
+/* First-contact pairing state, allocated only for pairing handshakes. */
+typedef struct {
+    bool client;
+    uint8_t root_sha[HASH_LEN];      /* client: expected SHA-256 of the root public key */
+    uint8_t root_pub[BORG_ROOT_PUBLIC_KEY_LEN];
+    uint8_t cert_sig[BORG_ROOT_CERT_SIG_LEN];
+    uint8_t server_pub[BORG_IDENTITY_PUBLIC_MAX_LEN];
+    size_t server_pub_len;
+    uint8_t client_pub[BORG_IDENTITY_PUBLIC_MAX_LEN]; /* server: verified client identity */
+    size_t client_pub_len;
+    uint8_t client_hello[PAIR_CH_MAX];
+} Pairing;
 
 struct BorgHandshake {
     HsState state;
     uint16_t suite;
     const SuiteParams *sp;
     BorgIdentity *self;
-    BorgIdentity *peer;
+    BorgIdentity *peer;                  /* NULL until a pairing peer is verified */
+    Pairing *pair;                       /* non-NULL for pairing handshakes */
     uint8_t psk[BORG_PSK_LEN];
     uint8_t client_id[BORG_DEVICE_ID_LEN];
     uint8_t server_id[BORG_DEVICE_ID_LEN];
@@ -776,12 +796,23 @@ struct BorgHandshake {
     uint8_t s_confirm[HASH_LEN];
 };
 
-#define CH_FIXED (4u + NONCE_LEN + BORG_DEVICE_ID_LEN)
 static size_t ch_len(const SuiteParams *sp) { return CH_FIXED + sp->kem_pub_len; }
-static size_t sh_len(const SuiteParams *sp) {
-    return 4 + NONCE_LEN + sp->kem_ct_len + ED_SIG_LEN + sp->pq_sig_len + HASH_LEN;
-}
 static size_t cf_len(const SuiteParams *sp) { return 4 + ED_SIG_LEN + sp->pq_sig_len + HASH_LEN; }
+static size_t pair_ch_len(uint16_t suite) {
+    return ch_len(suite_params(suite)) + 2 + identity_public_len(suite) + HASH_LEN;
+}
+/* ServerHello bytes up to and including server_cert_sig (signed via TH1). */
+static size_t pair_sh_prefix_len(uint16_t suite) {
+    return 4 + NONCE_LEN + suite_params(suite)->kem_ct_len + BORG_ROOT_PUBLIC_KEY_LEN + 2 +
+           identity_public_len(suite) + BORG_ROOT_CERT_SIG_LEN;
+}
+static size_t hs_sh_prefix_len(const BorgHandshake *hs) {
+    return hs->pair ? pair_sh_prefix_len(hs->suite) : 4 + NONCE_LEN + hs->sp->kem_ct_len;
+}
+static size_t hs_sh_len(const BorgHandshake *hs) {
+    return hs_sh_prefix_len(hs) + ED_SIG_LEN + hs->sp->pq_sig_len + HASH_LEN;
+}
+static uint8_t *hs_ch(BorgHandshake *hs) { return hs->pair ? hs->pair->client_hello : hs->client_hello; }
 
 /* Copies a public-only view of an identity (shares EVP keys by refcount). */
 static BorgIdentity *identity_ref(const BorgIdentity *src, bool keep_private) {
@@ -806,31 +837,53 @@ void borg_handshake_free(BorgHandshake *hs) {
     borg_identity_free(hs->self);
     borg_identity_free(hs->peer);
     EVP_PKEY_free(hs->eph);
+    if (hs->pair) {
+        OPENSSL_cleanse(hs->pair, sizeof(*hs->pair));
+        free(hs->pair);
+    }
     OPENSSL_cleanse(hs, sizeof(*hs));
     free(hs);
 }
 
-static int hs_new(uint16_t suite, const BorgIdentity *self, const BorgIdentity *peer, const uint8_t *psk,
-                  HsState state, BorgHandshake **out) {
+static int hs_alloc(uint16_t suite, const BorgIdentity *self, const uint8_t *psk, HsState state, bool pairing,
+                    BorgHandshake **out) {
     if (!out) return BORG_CRYPTO_ERR_ARG;
     *out = NULL;
-    if (!self || !peer || !psk || !self->has_private) return BORG_CRYPTO_ERR_ARG;
-    if (!borg_suite_is_supported(suite) || self->suite != suite || peer->suite != suite) return BORG_CRYPTO_ERR_SUITE;
+    if (!self || !psk || !self->has_private) return BORG_CRYPTO_ERR_ARG;
+    if (!borg_suite_is_supported(suite) || self->suite != suite) return BORG_CRYPTO_ERR_SUITE;
     BorgHandshake *hs = calloc(1, sizeof(*hs));
     if (!hs) return BORG_CRYPTO_ERR_NOMEM;
     hs->state = state;
     hs->suite = suite;
     hs->sp = suite_params(suite);
     hs->self = identity_ref(self, true);
-    hs->peer = identity_ref(peer, false);
-    if (!hs->self || !hs->peer) {
+    if (pairing && (hs->pair = calloc(1, sizeof(*hs->pair)))) hs->pair->client = state == HS_CLIENT_NEW;
+    if (!hs->self || (pairing && !hs->pair)) {
         borg_handshake_free(hs);
         return BORG_CRYPTO_ERR_NOMEM;
     }
     memcpy(hs->psk, psk, BORG_PSK_LEN);
-    bool client = state == HS_CLIENT_NEW;
-    memcpy(hs->client_id, client ? self->device_id : peer->device_id, BORG_DEVICE_ID_LEN);
-    memcpy(hs->server_id, client ? peer->device_id : self->device_id, BORG_DEVICE_ID_LEN);
+    memcpy(state == HS_CLIENT_NEW ? hs->client_id : hs->server_id, self->device_id, BORG_DEVICE_ID_LEN);
+    *out = hs;
+    return BORG_CRYPTO_OK;
+}
+
+static int hs_new(uint16_t suite, const BorgIdentity *self, const BorgIdentity *peer, const uint8_t *psk,
+                  HsState state, BorgHandshake **out) {
+    if (out) *out = NULL;
+    if (!peer) return BORG_CRYPTO_ERR_ARG;
+    BorgHandshake *hs;
+    int rc = hs_alloc(suite, self, psk, state, false, &hs);
+    if (rc) return rc;
+    if (peer->suite != suite)
+        rc = BORG_CRYPTO_ERR_SUITE;
+    else if (!(hs->peer = identity_ref(peer, false)))
+        rc = BORG_CRYPTO_ERR_NOMEM;
+    if (rc) {
+        borg_handshake_free(hs);
+        return rc;
+    }
+    memcpy(state == HS_CLIENT_NEW ? hs->server_id : hs->client_id, peer->device_id, BORG_DEVICE_ID_LEN);
     *out = hs;
     return BORG_CRYPTO_OK;
 }
@@ -845,6 +898,42 @@ int borg_handshake_new_server(const BorgIdentity *self, const BorgIdentity *clie
     return hs_new(self ? self->suite : 0, self, client, psk, HS_SERVER_NEW, out);
 }
 
+int borg_handshake_new_client_pairing(uint16_t suite, const BorgIdentity *self, const uint8_t *expected_host_id,
+                                      const uint8_t *expected_root_pubkey_sha256, const uint8_t *psk,
+                                      BorgHandshake **out) {
+    if (out) *out = NULL;
+    if (!expected_host_id || !expected_root_pubkey_sha256) return BORG_CRYPTO_ERR_ARG;
+    BorgHandshake *hs;
+    int rc = hs_alloc(suite, self, psk, HS_CLIENT_NEW, true, &hs);
+    if (rc) return rc;
+    memcpy(hs->server_id, expected_host_id, BORG_DEVICE_ID_LEN);
+    memcpy(hs->pair->root_sha, expected_root_pubkey_sha256, HASH_LEN);
+    *out = hs;
+    return BORG_CRYPTO_OK;
+}
+
+int borg_handshake_new_server_pairing(const BorgIdentity *self, const uint8_t *root_pub, size_t root_pub_len,
+                                      const uint8_t *server_cert_sig, size_t server_cert_sig_len, const uint8_t *psk,
+                                      BorgHandshake **out) {
+    if (out) *out = NULL;
+    if (!root_pub || !server_cert_sig) return BORG_CRYPTO_ERR_ARG;
+    BorgHandshake *hs;
+    int rc = hs_alloc(self ? self->suite : 0, self, psk, HS_SERVER_NEW, true, &hs);
+    if (rc) return rc;
+    Pairing *pr = hs->pair;
+    rc = borg_identity_serialize_public(self, pr->server_pub, sizeof(pr->server_pub), &pr->server_pub_len);
+    if (!rc) rc = borg_root_verify_cert(root_pub, root_pub_len, pr->server_pub, pr->server_pub_len, server_cert_sig,
+                                        server_cert_sig_len);
+    if (rc) {
+        borg_handshake_free(hs);
+        return rc;
+    }
+    memcpy(pr->root_pub, root_pub, BORG_ROOT_PUBLIC_KEY_LEN);
+    memcpy(pr->cert_sig, server_cert_sig, BORG_ROOT_CERT_SIG_LEN);
+    *out = hs;
+    return BORG_CRYPTO_OK;
+}
+
 int borg_handshake_peek_client_hello(const uint8_t *msg, size_t msg_len, uint16_t *suite, uint8_t *client_device_id) {
     if (!msg || !suite || !client_device_id) return BORG_CRYPTO_ERR_ARG;
     if (msg_len < CH_FIXED) return BORG_CRYPTO_ERR_FORMAT;
@@ -857,6 +946,79 @@ int borg_handshake_peek_client_hello(const uint8_t *msg, size_t msg_len, uint16_
     return BORG_CRYPTO_OK;
 }
 
+int borg_handshake_peek_client_hello_flags(const uint8_t *msg, size_t msg_len, uint16_t *suite, uint16_t *flags,
+                                           uint8_t *client_device_id) {
+    if (!msg || !suite || !flags || !client_device_id) return BORG_CRYPTO_ERR_ARG;
+    if (msg_len < CH_FIXED) return BORG_CRYPTO_ERR_FORMAT;
+    uint16_t s = get_le16(msg), f = get_le16(msg + 2);
+    const SuiteParams *sp = suite_params(s);
+    if (!sp) return BORG_CRYPTO_ERR_SUITE;
+    if (f == 0) {
+        if (msg_len != ch_len(sp)) return BORG_CRYPTO_ERR_FORMAT;
+    } else if (f == BORG_HS_FLAG_PAIRING) {
+        if (msg_len != pair_ch_len(s) || get_le16(msg + ch_len(sp)) != identity_public_len(s))
+            return BORG_CRYPTO_ERR_FORMAT;
+    } else {
+        return BORG_CRYPTO_ERR_FORMAT;
+    }
+    *suite = s;
+    *flags = f;
+    memcpy(client_device_id, msg + 4 + NONCE_LEN, BORG_DEVICE_ID_LEN);
+    return BORG_CRYPTO_OK;
+}
+
+/* HMAC-SHA256(key, SHA256(label NUL || data)). */
+static int keyed_digest(const uint8_t key[HASH_LEN], const char *label, const uint8_t *data, size_t len,
+                        uint8_t out[HASH_LEN]) {
+    Hash h;
+    uint8_t d[HASH_LEN];
+    int rc = hash_begin(&h, label);
+    if (rc) return rc;
+    hash_add(&h, data, len);
+    rc = hash_end(&h, d);
+    return rc ? rc : hmac_sha256(key, d, HASH_LEN, out);
+}
+
+int borg_pair_relay_ticket(const uint8_t *host_id, const uint8_t *psk, uint8_t out[BORG_PAIR_RELAY_TICKET_LEN]) {
+    if (!host_id || !psk || !out) return BORG_CRYPTO_ERR_ARG;
+    return keyed_digest(psk, PAIR_TICKET_LABEL, host_id, BORG_DEVICE_ID_LEN, out);
+}
+
+/* Verifies a pairing ClientHello (framing, pair_auth, client identity bound to suite and device id). */
+static int pairing_hello_identity(const uint8_t *msg, size_t msg_len, const uint8_t *psk, BorgIdentity **client) {
+    uint16_t suite, flags;
+    uint8_t dev[BORG_DEVICE_ID_LEN], mac[HASH_LEN];
+    int rc = borg_handshake_peek_client_hello_flags(msg, msg_len, &suite, &flags, dev);
+    if (rc) return rc;
+    if (flags != BORG_HS_FLAG_PAIRING) return BORG_CRYPTO_ERR_FORMAT;
+    if ((rc = keyed_digest(psk, PAIR_AUTH_LABEL, msg, msg_len - HASH_LEN, mac))) return rc;
+    if (CRYPTO_memcmp(mac, msg + msg_len - HASH_LEN, HASH_LEN) != 0) return BORG_CRYPTO_ERR_AUTH;
+    size_t off = ch_len(suite_params(suite)) + 2;
+    if (borg_identity_deserialize_public(msg + off, identity_public_len(suite), client)) return BORG_CRYPTO_ERR_AUTH;
+    if ((*client)->suite != suite || memcmp((*client)->device_id, dev, BORG_DEVICE_ID_LEN) != 0) {
+        borg_identity_free(*client);
+        *client = NULL;
+        return BORG_CRYPTO_ERR_AUTH;
+    }
+    return BORG_CRYPTO_OK;
+}
+
+int borg_handshake_verify_pairing_hello(const uint8_t *msg, size_t msg_len, const uint8_t *psk,
+                                        uint8_t *client_id_pub_out, size_t client_id_pub_cap,
+                                        size_t *client_id_pub_len) {
+    if (!msg || !psk) return BORG_CRYPTO_ERR_ARG;
+    BorgIdentity *client = NULL;
+    int rc = pairing_hello_identity(msg, msg_len, psk, &client);
+    if (rc) return rc;
+    size_t len = identity_public_len(client->suite);
+    borg_identity_free(client);
+    if (client_id_pub_len) *client_id_pub_len = len;
+    if (!client_id_pub_out) return BORG_CRYPTO_OK;
+    if (client_id_pub_cap < len) return BORG_CRYPTO_ERR_BUFFER;
+    memcpy(client_id_pub_out, msg + msg_len - HASH_LEN - len, len);
+    return BORG_CRYPTO_OK;
+}
+
 static int hs_fail(BorgHandshake *hs, int rc) {
     hs->state = HS_FAILED;
     EVP_PKEY_free(hs->eph);
@@ -866,14 +1028,15 @@ static int hs_fail(BorgHandshake *hs, int rc) {
     return rc;
 }
 
-/* TH1 over identities, the whole ClientHello and the ServerHello prefix up to the KEM ciphertext. */
-static int transcript1(const BorgHandshake *hs, const uint8_t *sh_prefix, size_t sh_prefix_len, uint8_t th1[HASH_LEN]) {
+/* TH1 over identities, the whole ClientHello and the ServerHello prefix up to the KEM ciphertext
+ * (pairing: up to and including the server certificate). */
+static int transcript1(BorgHandshake *hs, const uint8_t *sh_prefix, size_t sh_prefix_len, uint8_t th1[HASH_LEN]) {
     Hash h;
     int rc = hash_begin(&h, "borg-v2-sh");
     if (rc) return rc;
     hash_add(&h, hs->client_id, BORG_DEVICE_ID_LEN);
     hash_add(&h, hs->server_id, BORG_DEVICE_ID_LEN);
-    hash_add(&h, hs->client_hello, hs->client_hello_len);
+    hash_add(&h, hs_ch(hs), hs->client_hello_len);
     hash_add(&h, sh_prefix, sh_prefix_len);
     return hash_end(&h, th1);
 }
@@ -935,11 +1098,12 @@ int borg_handshake_client_init(BorgHandshake *hs, uint8_t *out, size_t out_cap, 
     if (!hs) return BORG_CRYPTO_ERR_ARG;
     if (hs->state != HS_CLIENT_NEW) return BORG_CRYPTO_ERR_STATE;
     const SuiteParams *sp = hs->sp;
-    int rc = need_buffer(ch_len(sp), out_cap, out, out_len);
+    size_t len = hs->pair ? pair_ch_len(hs->suite) : ch_len(sp);
+    int rc = need_buffer(len, out_cap, out, out_len);
     if (rc) return rc;
-    uint8_t *p = hs->client_hello;
+    uint8_t *p = hs_ch(hs);
     put_le16(p, hs->suite);
-    put_le16(p + 2, 0);
+    put_le16(p + 2, hs->pair ? BORG_HS_FLAG_PAIRING : 0);
     rc = borg_random_bytes(p + 4, NONCE_LEN);
     if (rc) return hs_fail(hs, rc);
     memcpy(p + 4 + NONCE_LEN, hs->client_id, BORG_DEVICE_ID_LEN);
@@ -952,8 +1116,16 @@ int borg_handshake_client_init(BorgHandshake *hs, uint8_t *out, size_t out_cap, 
     }
     memcpy(p + CH_FIXED, enc, enc_len);
     OPENSSL_free(enc);
-    hs->client_hello_len = ch_len(sp);
-    memcpy(out, p, hs->client_hello_len);
+    if (hs->pair) {
+        size_t id_len = identity_public_len(hs->suite), n = 0;
+        uint8_t *q = p + ch_len(sp);
+        put_le16(q, (uint16_t)id_len);
+        rc = borg_identity_serialize_public(hs->self, q + 2, id_len, &n);
+        if (!rc) rc = keyed_digest(hs->psk, PAIR_AUTH_LABEL, p, len - HASH_LEN, p + len - HASH_LEN);
+        if (rc) return hs_fail(hs, rc);
+    }
+    hs->client_hello_len = len;
+    memcpy(out, p, len);
     hs->state = HS_CLIENT_SENT;
     return BORG_CRYPTO_OK;
 }
@@ -963,17 +1135,26 @@ int borg_handshake_server_respond(BorgHandshake *hs, const uint8_t *client_hello
     if (!hs || !client_hello) return BORG_CRYPTO_ERR_ARG;
     if (hs->state != HS_SERVER_NEW) return BORG_CRYPTO_ERR_STATE;
     const SuiteParams *sp = hs->sp;
-    size_t need = sh_len(sp);
+    size_t need = hs_sh_len(hs);
     int rc = need_buffer(need, out_cap, out, out_len);
     if (rc) return rc;
 
     uint16_t suite;
     uint8_t dev[BORG_DEVICE_ID_LEN];
     if (hello_len < 2 || get_le16(client_hello) != hs->suite) return hs_fail(hs, BORG_CRYPTO_ERR_SUITE);
-    rc = borg_handshake_peek_client_hello(client_hello, hello_len, &suite, dev);
-    if (rc) return hs_fail(hs, rc);
-    if (CRYPTO_memcmp(dev, hs->client_id, BORG_DEVICE_ID_LEN) != 0) return hs_fail(hs, BORG_CRYPTO_ERR_AUTH);
-    memcpy(hs->client_hello, client_hello, hello_len);
+    if (hs->pair) {
+        /* PSK-authenticated before any KEM or signing work. */
+        rc = pairing_hello_identity(client_hello, hello_len, hs->psk, &hs->peer);
+        if (rc) return hs_fail(hs, rc);
+        memcpy(hs->client_id, hs->peer->device_id, BORG_DEVICE_ID_LEN);
+        hs->pair->client_pub_len = identity_public_len(hs->suite);
+        memcpy(hs->pair->client_pub, client_hello + ch_len(sp) + 2, hs->pair->client_pub_len);
+    } else {
+        rc = borg_handshake_peek_client_hello(client_hello, hello_len, &suite, dev);
+        if (rc) return hs_fail(hs, rc);
+        if (CRYPTO_memcmp(dev, hs->client_id, BORG_DEVICE_ID_LEN) != 0) return hs_fail(hs, BORG_CRYPTO_ERR_AUTH);
+    }
+    memcpy(hs_ch(hs), client_hello, hello_len);
     hs->client_hello_len = hello_len;
 
     /* Encapsulate to the client's ephemeral hybrid KEM key. */
@@ -992,7 +1173,7 @@ int borg_handshake_server_respond(BorgHandshake *hs, const uint8_t *client_hello
 
     uint8_t *p = out;
     put_le16(p, hs->suite);
-    put_le16(p + 2, 0);
+    put_le16(p + 2, hs->pair ? BORG_HS_FLAG_PAIRING : 0);
     uint8_t *ct = p + 4 + NONCE_LEN;
     uint8_t ss[128];
     size_t ct_len = sp->kem_ct_len, ss_len = sizeof(ss);
@@ -1004,8 +1185,17 @@ int borg_handshake_server_respond(BorgHandshake *hs, const uint8_t *client_hello
     EVP_PKEY_CTX_free(ectx);
     EVP_PKEY_free(peer_eph);
 
+    if (hs->pair) { /* root_pub | server_id_pub_len | server_id_pub | server_cert_sig */
+        Pairing *pr = hs->pair;
+        uint8_t *q = ct + sp->kem_ct_len;
+        memcpy(q, pr->root_pub, BORG_ROOT_PUBLIC_KEY_LEN);
+        q += BORG_ROOT_PUBLIC_KEY_LEN;
+        put_le16(q, (uint16_t)pr->server_pub_len);
+        memcpy(q + 2, pr->server_pub, pr->server_pub_len);
+        memcpy(q + 2 + pr->server_pub_len, pr->cert_sig, BORG_ROOT_CERT_SIG_LEN);
+    }
     uint8_t th1[HASH_LEN];
-    size_t prefix_len = 4 + NONCE_LEN + sp->kem_ct_len;
+    size_t prefix_len = hs_sh_prefix_len(hs);
     uint8_t *sigs = p + prefix_len;
     size_t sigs_len = ED_SIG_LEN + sp->pq_sig_len;
     if (!rc) rc = transcript1(hs, p, prefix_len, th1);
@@ -1022,6 +1212,30 @@ int borg_handshake_server_respond(BorgHandshake *hs, const uint8_t *client_hello
     return BORG_CRYPTO_OK;
 }
 
+/* Pairing ServerHello: checks the root key against the QR digest, the root-signed certificate and
+ * the certified host id, then adopts the certified identity as the peer. */
+static int pairing_server_identity(BorgHandshake *hs, const uint8_t *server_hello) {
+    Pairing *pr = hs->pair;
+    const uint8_t *root_pub = server_hello + 4 + NONCE_LEN + hs->sp->kem_ct_len;
+    const uint8_t *id_pub = root_pub + BORG_ROOT_PUBLIC_KEY_LEN + 2;
+    size_t id_len = identity_public_len(hs->suite);
+    const uint8_t *cert = id_pub + id_len;
+    uint8_t digest[HASH_LEN];
+    unsigned int dlen = HASH_LEN;
+    if (EVP_Digest(root_pub, BORG_ROOT_PUBLIC_KEY_LEN, digest, &dlen, EVP_sha256(), NULL) != 1) return ssl_fail();
+    if (CRYPTO_memcmp(digest, pr->root_sha, HASH_LEN) != 0) return BORG_CRYPTO_ERR_AUTH;
+    if (borg_root_verify_cert(root_pub, BORG_ROOT_PUBLIC_KEY_LEN, id_pub, id_len, cert, BORG_ROOT_CERT_SIG_LEN))
+        return BORG_CRYPTO_ERR_AUTH;
+    if (borg_identity_deserialize_public(id_pub, id_len, &hs->peer)) return BORG_CRYPTO_ERR_AUTH;
+    if (hs->peer->suite != hs->suite || CRYPTO_memcmp(hs->peer->device_id, hs->server_id, BORG_DEVICE_ID_LEN) != 0)
+        return BORG_CRYPTO_ERR_AUTH;
+    memcpy(pr->root_pub, root_pub, BORG_ROOT_PUBLIC_KEY_LEN);
+    memcpy(pr->server_pub, id_pub, id_len);
+    pr->server_pub_len = id_len;
+    memcpy(pr->cert_sig, cert, BORG_ROOT_CERT_SIG_LEN);
+    return BORG_CRYPTO_OK;
+}
+
 int borg_handshake_client_finish(BorgHandshake *hs, const uint8_t *server_hello, size_t hello_len, uint8_t *out,
                                  size_t out_cap, size_t *out_len, BorgAeadChannel **channel_out) {
     if (!hs || !server_hello || !channel_out) return BORG_CRYPTO_ERR_ARG;
@@ -1034,9 +1248,14 @@ int borg_handshake_client_finish(BorgHandshake *hs, const uint8_t *server_hello,
     if (hello_len < 4) return hs_fail(hs, BORG_CRYPTO_ERR_FORMAT);
     uint16_t suite = get_le16(server_hello);
     if (suite != hs->suite) return hs_fail(hs, BORG_CRYPTO_ERR_SUITE); /* downgrade / unknown / mismatch */
-    if (hello_len != sh_len(sp) || get_le16(server_hello + 2) != 0) return hs_fail(hs, BORG_CRYPTO_ERR_FORMAT);
+    uint16_t flags = hs->pair ? BORG_HS_FLAG_PAIRING : 0;
+    size_t prefix_len = hs_sh_prefix_len(hs);
+    if (hello_len != hs_sh_len(hs) || get_le16(server_hello + 2) != flags ||
+        (hs->pair && get_le16(server_hello + prefix_len - BORG_ROOT_CERT_SIG_LEN - identity_public_len(suite) - 2) !=
+                         identity_public_len(suite)))
+        return hs_fail(hs, BORG_CRYPTO_ERR_FORMAT);
+    if (hs->pair && (rc = pairing_server_identity(hs, server_hello))) return hs_fail(hs, rc);
 
-    size_t prefix_len = 4 + NONCE_LEN + sp->kem_ct_len;
     const uint8_t *ct = server_hello + 4 + NONCE_LEN;
     const uint8_t *sigs = server_hello + prefix_len;
     size_t sigs_len = ED_SIG_LEN + sp->pq_sig_len;
@@ -1064,7 +1283,7 @@ int borg_handshake_client_finish(BorgHandshake *hs, const uint8_t *server_hello,
     if (CRYPTO_memcmp(s_confirm, hs->s_confirm, HASH_LEN) != 0) return hs_fail(hs, BORG_CRYPTO_ERR_AUTH);
 
     uint8_t th3[HASH_LEN];
-    put_le32(out, 0);
+    put_le32(out, flags);
     size_t cf_prefix_len = 4 + ED_SIG_LEN + sp->pq_sig_len;
     rc = identity_dual_sign(hs->self, NULL, 0, hs->th2, HASH_LEN, out + 4);
     if (!rc) rc = transcript3(hs->th2, hs->s_confirm, out, cf_prefix_len, th3);
@@ -1084,7 +1303,9 @@ int borg_handshake_server_finish(BorgHandshake *hs, const uint8_t *client_finish
     if (!hs || !client_finish || !channel_out) return BORG_CRYPTO_ERR_ARG;
     if (hs->state != HS_SERVER_SENT) return BORG_CRYPTO_ERR_STATE;
     const SuiteParams *sp = hs->sp;
-    if (finish_len != cf_len(sp) || client_finish[0] | client_finish[1] | client_finish[2] | client_finish[3])
+    uint32_t flags = hs->pair ? BORG_HS_FLAG_PAIRING : 0;
+    if (finish_len != cf_len(sp) || client_finish[0] != (uint8_t)flags ||
+        client_finish[1] | client_finish[2] | client_finish[3])
         return hs_fail(hs, BORG_CRYPTO_ERR_FORMAT);
     size_t cf_prefix_len = 4 + ED_SIG_LEN + sp->pq_sig_len;
     bool sig_ok = identity_dual_verify(hs->peer, NULL, 0, hs->th2, HASH_LEN, client_finish + 4);
@@ -1098,6 +1319,33 @@ int borg_handshake_server_finish(BorgHandshake *hs, const uint8_t *client_finish
     if (rc) return hs_fail(hs, rc);
     hs_fail(hs, BORG_CRYPTO_OK);
     hs->state = HS_DONE;
+    return BORG_CRYPTO_OK;
+}
+
+int borg_handshake_export_paired_server(const BorgHandshake *hs, uint8_t *root_pub_out, size_t root_pub_cap,
+                                        size_t *root_pub_len, uint8_t *server_id_pub_out, size_t server_id_pub_cap,
+                                        size_t *server_id_pub_len, uint8_t *server_cert_sig_out,
+                                        size_t server_cert_sig_cap, size_t *server_cert_sig_len) {
+    if (!hs || !root_pub_len || !server_id_pub_len || !server_cert_sig_len) return BORG_CRYPTO_ERR_ARG;
+    if (!hs->pair || !hs->pair->client || hs->state != HS_DONE) return BORG_CRYPTO_ERR_STATE;
+    const Pairing *pr = hs->pair;
+    int r1 = need_buffer(BORG_ROOT_PUBLIC_KEY_LEN, root_pub_cap, root_pub_out, root_pub_len);
+    int r2 = need_buffer(pr->server_pub_len, server_id_pub_cap, server_id_pub_out, server_id_pub_len);
+    int r3 = need_buffer(BORG_ROOT_CERT_SIG_LEN, server_cert_sig_cap, server_cert_sig_out, server_cert_sig_len);
+    if (r1 || r2 || r3) return BORG_CRYPTO_ERR_BUFFER;
+    memcpy(root_pub_out, pr->root_pub, BORG_ROOT_PUBLIC_KEY_LEN);
+    memcpy(server_id_pub_out, pr->server_pub, pr->server_pub_len);
+    memcpy(server_cert_sig_out, pr->cert_sig, BORG_ROOT_CERT_SIG_LEN);
+    return BORG_CRYPTO_OK;
+}
+
+int borg_handshake_export_paired_client(const BorgHandshake *hs, uint8_t *client_id_pub_out, size_t client_id_pub_cap,
+                                        size_t *client_id_pub_len) {
+    if (!hs) return BORG_CRYPTO_ERR_ARG;
+    if (!hs->pair || hs->pair->client || hs->state != HS_DONE) return BORG_CRYPTO_ERR_STATE;
+    int rc = need_buffer(hs->pair->client_pub_len, client_id_pub_cap, client_id_pub_out, client_id_pub_len);
+    if (rc) return rc;
+    memcpy(client_id_pub_out, hs->pair->client_pub, hs->pair->client_pub_len);
     return BORG_CRYPTO_OK;
 }
 

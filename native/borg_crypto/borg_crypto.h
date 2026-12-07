@@ -67,6 +67,9 @@ BORG_CRYPTO_API int borg_suite_is_supported(uint16_t suite);
 #define BORG_IDENTITY_PRIVATE_LEN 88u
 #define BORG_IDENTITY_PUBLIC_MAX_LEN 2648u  /* suite 0x0002 */
 #define BORG_HANDSHAKE_MAX_MSG_LEN 8192u
+#define BORG_HANDSHAKE_MAX_PAIRING_MSG_LEN 26624u
+#define BORG_HS_FLAG_PAIRING 0x0001u
+#define BORG_PAIR_RELAY_TICKET_LEN 32u
 
 /* ---------------------------------------------------------------- random */
 /* CSPRNG output (OpenSSL RAND_bytes). */
@@ -205,6 +208,51 @@ BORG_CRYPTO_API int borg_handshake_client_finish(BorgHandshake *hs, const uint8_
 BORG_CRYPTO_API int borg_handshake_server_finish(BorgHandshake *hs, const uint8_t *client_finish, size_t finish_len,
                                                 BorgAeadChannel **channel_out);
 BORG_CRYPTO_API void borg_handshake_free(BorgHandshake *hs);
+
+/* First-contact pairing (flags = BORG_HS_FLAG_PAIRING). The client knows only what the
+ * pairing QR carries (host id, SHA-256 of the root public key, PSK); the server proves its
+ * identity with the root-signed certificate inside the ServerHello:
+ *   ClientHello  = suite | flags (1) | c_nonce 32 | client_device_id 16 | eph_kem_pub
+ *                  | client_id_pub_len LE16 | client_id_pub | pair_auth 32
+ *     pair_auth  = HMAC-SHA256(psk, SHA256("borg-v2-pair-auth\0" || ClientHello before pair_auth))
+ *   ServerHello  = suite | flags (1) | s_nonce 32 | kem_ct | root_pub 32 | server_id_pub_len LE16
+ *                  | server_id_pub | server_cert_sig 17088 | ed_sig 64 | pq_sig | s_confirm 32
+ *                  (TH1 covers everything up to and including server_cert_sig)
+ *   ClientFinish = flags LE32 (1) | ed_sig 64 | pq_sig | c_confirm 32
+ * Normal handshakes keep flags = 0 and BORG_HANDSHAKE_MAX_MSG_LEN. */
+/* Like borg_handshake_peek_client_hello but also accepts pairing hellos and reports flags. */
+BORG_CRYPTO_API int borg_handshake_peek_client_hello_flags(const uint8_t *msg, size_t msg_len, uint16_t *suite,
+                                                          uint16_t *flags, uint8_t *client_device_id /* 16 */);
+/* Cheap pre-KEM check of a pairing ClientHello: framing, pair_auth under psk and a client
+ * identity matching the hello's suite and device id. client_id_pub_out may be NULL (verify only);
+ * *client_id_pub_len (if non-NULL) receives the identity length. */
+BORG_CRYPTO_API int borg_handshake_verify_pairing_hello(const uint8_t *msg, size_t msg_len, const uint8_t *psk,
+                                                       uint8_t *client_id_pub_out, size_t client_id_pub_cap,
+                                                       size_t *client_id_pub_len);
+/* Client side: the server identity is learned from (and root-verified in) the ServerHello. */
+BORG_CRYPTO_API int borg_handshake_new_client_pairing(uint16_t suite, const BorgIdentity *self,
+                                                     const uint8_t *expected_host_id /* 16 */,
+                                                     const uint8_t *expected_root_pubkey_sha256 /* 32 */,
+                                                     const uint8_t *psk, BorgHandshake **out);
+/* Server side: root_pub / server_cert_sig must certify self (checked here). */
+BORG_CRYPTO_API int borg_handshake_new_server_pairing(const BorgIdentity *self, const uint8_t *root_pub,
+                                                     size_t root_pub_len, const uint8_t *server_cert_sig,
+                                                     size_t server_cert_sig_len, const uint8_t *psk,
+                                                     BorgHandshake **out);
+/* After a completed client pairing: the verified root public key, server identity and cert.
+ * Any NULL out or short cap returns ERR_BUFFER with every required length written. */
+BORG_CRYPTO_API int borg_handshake_export_paired_server(const BorgHandshake *hs, uint8_t *root_pub_out,
+                                                       size_t root_pub_cap, size_t *root_pub_len,
+                                                       uint8_t *server_id_pub_out, size_t server_id_pub_cap,
+                                                       size_t *server_id_pub_len, uint8_t *server_cert_sig_out,
+                                                       size_t server_cert_sig_cap, size_t *server_cert_sig_len);
+/* After a completed server pairing: the client's public identity. */
+BORG_CRYPTO_API int borg_handshake_export_paired_client(const BorgHandshake *hs, uint8_t *client_id_pub_out,
+                                                       size_t client_id_pub_cap, size_t *client_id_pub_len);
+/* Relay admission ticket for a not-yet-paired client:
+ * HMAC-SHA256(psk, SHA256("borg-v2-pair-relay-ticket\0" || host_id)). */
+BORG_CRYPTO_API int borg_pair_relay_ticket(const uint8_t *host_id /* 16 */, const uint8_t *psk,
+                                          uint8_t out[BORG_PAIR_RELAY_TICKET_LEN]);
 
 /* ------------------------------------------------- relay DPoP tokens */
 /* Token = base64url(no padding) of

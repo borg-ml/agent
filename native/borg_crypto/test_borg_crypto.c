@@ -8,6 +8,8 @@
 #include <time.h>
 #include <zstd.h>
 
+#include <openssl/evp.h>
+
 static int g_pass, g_fail;
 
 #define CHECK(cond, name)                                                       \
@@ -672,6 +674,280 @@ static void test_zstd(void) {
     free(out);
 }
 
+/* ------------------------------------------------------- pairing handshake */
+
+typedef struct {
+    Pair p;
+    BorgRootKey *root;
+    uint8_t root_pub[BORG_ROOT_PUBLIC_KEY_LEN], root_sha[32], cert[BORG_ROOT_CERT_SIG_LEN], host_id[16];
+    uint8_t client_id_pub[BORG_IDENTITY_PUBLIC_MAX_LEN];
+    size_t client_id_pub_len;
+} PairFix;
+
+typedef struct {
+    uint8_t ch[BORG_HANDSHAKE_MAX_PAIRING_MSG_LEN], sh[BORG_HANDSHAKE_MAX_PAIRING_MSG_LEN],
+        cf[BORG_HANDSHAKE_MAX_MSG_LEN];
+    size_t ch_len, sh_len, cf_len;
+    BorgHandshake *c, *s;
+    BorgAeadChannel *cch, *sch;
+} PFlight;
+
+static void pairfix_init(PairFix *x, uint16_t suite) {
+    memset(x, 0, sizeof(*x));
+    pair_init(&x->p, suite);
+    uint8_t host_pub[BORG_IDENTITY_PUBLIC_MAX_LEN];
+    size_t hl = 0, n = 0;
+    unsigned int dl = 32;
+    OK(borg_root_generate(&x->root), "root gen");
+    OK(borg_root_export_public(x->root, x->root_pub, sizeof x->root_pub, &n), "root pub");
+    OK(borg_identity_serialize_public(x->p.host, host_pub, sizeof host_pub, &hl), "host pub");
+    OK(borg_root_sign_cert(x->root, host_pub, hl, x->cert, sizeof x->cert, &n), "host cert");
+    OK(borg_identity_device_id(x->p.host, x->host_id), "host id");
+    OK(borg_identity_serialize_public(x->p.client, x->client_id_pub, sizeof x->client_id_pub, &x->client_id_pub_len),
+       "client pub");
+    CHECK(EVP_Digest(x->root_pub, sizeof x->root_pub, x->root_sha, &dl, EVP_sha256(), NULL) == 1, "root sha");
+}
+
+static void pairfix_free(PairFix *x) {
+    pair_free(&x->p);
+    borg_root_free(x->root);
+}
+
+static void pflight_free(PFlight *f) {
+    borg_handshake_free(f->c);
+    borg_handshake_free(f->s);
+    borg_aead_free(f->cch);
+    borg_aead_free(f->sch);
+}
+
+/* Pairing flight as borgd runs it: peek flags, PSK-check the hello, then respond. NULL overrides
+ * use the fixture values; tamper flips one bit like run_handshake. */
+static int run_pairing(PairFix *x, const uint8_t *client_psk, const uint8_t *host_id, const uint8_t *root_sha,
+                       TamperAt at, long offset, PFlight *f) {
+    memset(f, 0, sizeof(*f));
+    int rc = borg_handshake_new_client_pairing(x->p.suite, x->p.client, host_id ? host_id : x->host_id,
+                                               root_sha ? root_sha : x->root_sha, client_psk ? client_psk : x->p.psk,
+                                               &f->c);
+    if (rc) return rc;
+    if ((rc = borg_handshake_client_init(f->c, f->ch, sizeof f->ch, &f->ch_len))) return rc;
+    if (at == TAMPER_CH) f->ch[offset < 0 ? (long)f->ch_len + offset : offset] ^= 0x01;
+    uint16_t suite = 0, flags = 0;
+    uint8_t dev[16];
+    if ((rc = borg_handshake_peek_client_hello_flags(f->ch, f->ch_len, &suite, &flags, dev))) return rc;
+    if (flags != BORG_HS_FLAG_PAIRING) return BORG_CRYPTO_ERR_FORMAT;
+    if ((rc = borg_handshake_verify_pairing_hello(f->ch, f->ch_len, x->p.psk, NULL, 0, NULL))) return rc;
+    if ((rc = borg_handshake_new_server_pairing(x->p.host, x->root_pub, sizeof x->root_pub, x->cert, sizeof x->cert,
+                                                x->p.psk, &f->s)))
+        return rc;
+    if ((rc = borg_handshake_server_respond(f->s, f->ch, f->ch_len, f->sh, sizeof f->sh, &f->sh_len))) return rc;
+    if (at == TAMPER_SH) f->sh[offset < 0 ? (long)f->sh_len + offset : offset] ^= 0x01;
+    if ((rc = borg_handshake_client_finish(f->c, f->sh, f->sh_len, f->cf, sizeof f->cf, &f->cf_len, &f->cch))) return rc;
+    if (at == TAMPER_CF) f->cf[offset < 0 ? (long)f->cf_len + offset : offset] ^= 0x01;
+    return borg_handshake_server_finish(f->s, f->cf, f->cf_len, &f->sch);
+}
+
+static void test_pairing(uint16_t suite) {
+    PairFix x;
+    pairfix_init(&x, suite);
+    static PFlight f;
+    double t0 = now_ms();
+    OK(run_pairing(&x, NULL, NULL, NULL, TAMPER_NONE, 0, &f), "pairing handshake");
+    double ms = now_ms() - t0;
+    CHECK(f.cch && f.sch, "pairing channels produced");
+    for (unsigned lane = 0; lane < 4 && f.cch && f.sch; lane++) {
+        OK(send_recv(f.cch, f.sch, (uint8_t)lane, 1, 0, 1000, 0x11), "pairing c2s frame");
+        OK(send_recv(f.sch, f.cch, (uint8_t)lane, 2, 0, 4096, 0x22), "pairing s2c frame");
+    }
+    CHECK(f.sh_len > BORG_HANDSHAKE_MAX_MSG_LEN && f.sh_len <= BORG_HANDSHAKE_MAX_PAIRING_MSG_LEN,
+          "pairing ServerHello within pairing cap");
+    CHECK(f.ch_len <= BORG_HANDSHAKE_MAX_MSG_LEN, "pairing ClientHello within normal cap");
+    CHECK(f.cf[0] == BORG_HS_FLAG_PAIRING && !(f.cf[1] | f.cf[2] | f.cf[3]), "ClientFinish carries pairing flag");
+
+    uint16_t s = 0, flags = 0;
+    uint8_t dev[16], cid[16];
+    OK(borg_handshake_peek_client_hello_flags(f.ch, f.ch_len, &s, &flags, dev), "peek pairing hello");
+    OK(borg_identity_device_id(x.p.client, cid), "client id");
+    CHECK(s == suite && flags == BORG_HS_FLAG_PAIRING && memcmp(dev, cid, 16) == 0, "peek reports pairing hello");
+    CHECK_RC(borg_handshake_peek_client_hello(f.ch, f.ch_len, &s, dev), BORG_CRYPTO_ERR_FORMAT,
+             "legacy peek rejects pairing hello");
+    uint8_t got[BORG_IDENTITY_PUBLIC_MAX_LEN];
+    size_t gl = 0;
+    CHECK_RC(borg_handshake_verify_pairing_hello(f.ch, f.ch_len, x.p.psk, got, 10, &gl), BORG_CRYPTO_ERR_BUFFER,
+             "verify hello short buffer");
+    OK(borg_handshake_verify_pairing_hello(f.ch, f.ch_len, x.p.psk, got, sizeof got, &gl), "verify hello");
+    CHECK(gl == x.client_id_pub_len && memcmp(got, x.client_id_pub, gl) == 0, "verify hello yields client identity");
+
+    /* Exports: size query, then the verified bundle. */
+    uint8_t rp[32], sp[BORG_IDENTITY_PUBLIC_MAX_LEN], sig[BORG_ROOT_CERT_SIG_LEN], cp[BORG_IDENTITY_PUBLIC_MAX_LEN];
+    size_t rl = 0, sl = 0, gsl = 0, cl = 0;
+    CHECK_RC(borg_handshake_export_paired_server(f.c, NULL, 0, &rl, NULL, 0, &sl, NULL, 0, &gsl),
+             BORG_CRYPTO_ERR_BUFFER, "export server size query");
+    CHECK(rl == 32 && sl == x.client_id_pub_len && gsl == BORG_ROOT_CERT_SIG_LEN, "export server sizes");
+    OK(borg_handshake_export_paired_server(f.c, rp, sizeof rp, &rl, sp, sizeof sp, &sl, sig, sizeof sig, &gsl),
+       "export server");
+    uint8_t host_pub[BORG_IDENTITY_PUBLIC_MAX_LEN];
+    size_t hl = 0;
+    OK(borg_identity_serialize_public(x.p.host, host_pub, sizeof host_pub, &hl), "host pub");
+    CHECK(memcmp(rp, x.root_pub, 32) == 0 && sl == hl && memcmp(sp, host_pub, hl) == 0 &&
+              memcmp(sig, x.cert, sizeof sig) == 0,
+          "exported server bundle matches");
+    OK(borg_root_verify_cert(rp, rl, sp, sl, sig, gsl), "exported bundle verifies");
+    OK(borg_handshake_export_paired_client(f.s, cp, sizeof cp, &cl), "export client");
+    CHECK(cl == x.client_id_pub_len && memcmp(cp, x.client_id_pub, cl) == 0, "exported client matches");
+    CHECK_RC(borg_handshake_export_paired_client(f.c, cp, sizeof cp, &cl), BORG_CRYPTO_ERR_STATE,
+             "client handshake has no paired client");
+    CHECK_RC(borg_handshake_export_paired_server(f.s, rp, sizeof rp, &rl, sp, sizeof sp, &sl, sig, sizeof sig, &gsl),
+             BORG_CRYPTO_ERR_STATE, "server handshake has no paired server");
+
+    /* The exported identities drive the normal 0-cert handshake from now on. */
+    Pair q = x.p;
+    q.host_pub = NULL;
+    q.client_pub = NULL;
+    OK(borg_identity_deserialize_public(sp, sl, &q.host_pub), "load paired server");
+    OK(borg_identity_deserialize_public(cp, cl, &q.client_pub), "load paired client");
+    Flight g;
+    OK(run_handshake(&q, NULL, TAMPER_NONE, 0, &g), "normal handshake after pairing");
+    if (g.cch && g.sch) OK(send_recv(g.cch, g.sch, 0, 1, 0, 64, 0x33), "normal frame after pairing");
+    CHECK(g.ch_len < f.ch_len && g.sh_len < BORG_HANDSHAKE_MAX_MSG_LEN, "normal handshake is lean");
+    CHECK_RC(borg_handshake_export_paired_server(g.c, rp, sizeof rp, &rl, sp, sizeof sp, &sl, sig, sizeof sig, &gsl),
+             BORG_CRYPTO_ERR_STATE, "normal handshake exports nothing");
+    flight_free(&g);
+    borg_identity_free(q.host_pub);
+    borg_identity_free(q.client_pub);
+    printf("[pairing 0x%04x] ClientHello=%zu B ServerHello=%zu B ClientFinish=%zu B, %.2f ms (both ends, incl. "
+           "SLH-DSA verify)\n",
+           suite, f.ch_len, f.sh_len, f.cf_len, ms);
+    pflight_free(&f);
+    pairfix_free(&x);
+}
+
+static void test_pairing_negative(uint16_t suite) {
+    PairFix x;
+    pairfix_init(&x, suite);
+    static PFlight f, h;
+    OK(run_pairing(&x, NULL, NULL, NULL, TAMPER_NONE, 0, &f), "reference pairing");
+    long sigs_len = (long)f.cf_len - 4 - 32;
+    long prefix = (long)f.sh_len - sigs_len - 32;
+    long cert_off = prefix - (long)BORG_ROOT_CERT_SIG_LEN;
+    long id_off = cert_off - (long)x.client_id_pub_len; /* host and client identities share a length */
+    long root_off = id_off - 2 - 32;
+    long normal_ch_len = (long)f.ch_len - 2 - (long)x.client_id_pub_len - 32;
+    pflight_free(&f);
+
+    uint8_t other[32];
+    memcpy(other, x.root_sha, 32);
+    other[5] ^= 0x80;
+    CHECK_RC(run_pairing(&x, NULL, NULL, other, TAMPER_NONE, 0, &f), BORG_CRYPTO_ERR_AUTH, "wrong root sha rejected");
+    CHECK(!f.cch && !f.sch, "no channel on wrong root sha");
+    pflight_free(&f);
+    CHECK_RC(run_pairing(&x, NULL, NULL, NULL, TAMPER_SH, root_off + 7, &f), BORG_CRYPTO_ERR_AUTH,
+             "substituted root key rejected");
+    pflight_free(&f);
+    CHECK_RC(run_pairing(&x, NULL, NULL, NULL, TAMPER_SH, cert_off + 1000, &f), BORG_CRYPTO_ERR_AUTH,
+             "tampered SLH-DSA cert sig rejected");
+    pflight_free(&f);
+    CHECK_RC(run_pairing(&x, NULL, NULL, NULL, TAMPER_SH, id_off + 40, &f), BORG_CRYPTO_ERR_AUTH,
+             "tampered server identity rejected");
+    pflight_free(&f);
+    CHECK_RC(run_pairing(&x, NULL, NULL, NULL, TAMPER_SH, id_off - 2, &f), BORG_CRYPTO_ERR_FORMAT,
+             "bad server identity length rejected");
+    pflight_free(&f);
+    CHECK_RC(run_pairing(&x, NULL, NULL, NULL, TAMPER_SH, prefix + 3, &f), BORG_CRYPTO_ERR_AUTH,
+             "tampered server signature rejected");
+    pflight_free(&f);
+    CHECK_RC(run_pairing(&x, NULL, NULL, NULL, TAMPER_SH, -1, &f), BORG_CRYPTO_ERR_AUTH, "tampered s_confirm rejected");
+    pflight_free(&f);
+    uint8_t wrong_host[16];
+    memcpy(wrong_host, x.host_id, 16);
+    wrong_host[0] ^= 1;
+    CHECK_RC(run_pairing(&x, NULL, wrong_host, NULL, TAMPER_NONE, 0, &f), BORG_CRYPTO_ERR_AUTH,
+             "wrong expected host id rejected");
+    pflight_free(&f);
+
+    /* Wrong PSK: rejected by the cheap pre-check and by server_respond itself. */
+    uint8_t wrong_psk[BORG_PSK_LEN];
+    memcpy(wrong_psk, x.p.psk, sizeof wrong_psk);
+    wrong_psk[31] ^= 0x40;
+    CHECK_RC(run_pairing(&x, wrong_psk, NULL, NULL, TAMPER_NONE, 0, &f), BORG_CRYPTO_ERR_AUTH,
+             "wrong PSK rejected by verify_pairing_hello");
+    OK(borg_handshake_new_server_pairing(x.p.host, x.root_pub, 32, x.cert, sizeof x.cert, x.p.psk, &f.s),
+       "pairing server");
+    CHECK_RC(borg_handshake_server_respond(f.s, f.ch, f.ch_len, f.sh, sizeof f.sh, &f.sh_len), BORG_CRYPTO_ERR_AUTH,
+             "wrong PSK rejected by server_respond");
+    pflight_free(&f);
+
+    CHECK_RC(run_pairing(&x, NULL, NULL, NULL, TAMPER_CH, normal_ch_len + 2 + 60, &f), BORG_CRYPTO_ERR_AUTH,
+             "tampered client identity rejected");
+    pflight_free(&f);
+    CHECK_RC(run_pairing(&x, NULL, NULL, NULL, TAMPER_CH, -3, &f), BORG_CRYPTO_ERR_AUTH, "tampered pair_auth rejected");
+    pflight_free(&f);
+    CHECK_RC(run_pairing(&x, NULL, NULL, NULL, TAMPER_CH, 4 + 32 + 3, &f), BORG_CRYPTO_ERR_AUTH,
+             "tampered client device id rejected");
+    pflight_free(&f);
+    CHECK_RC(run_pairing(&x, NULL, NULL, NULL, TAMPER_CF, 0, &f), BORG_CRYPTO_ERR_FORMAT,
+             "ClientFinish without pairing flag rejected");
+    pflight_free(&f);
+    CHECK_RC(run_pairing(&x, NULL, NULL, NULL, TAMPER_CF, -1, &f), BORG_CRYPTO_ERR_AUTH, "tampered c_confirm rejected");
+    pflight_free(&f);
+
+    /* Cross-mode confusion. */
+    OK(run_pairing(&x, NULL, NULL, NULL, TAMPER_NONE, 0, &f), "pairing again");
+    Flight g;
+    OK(run_handshake(&x.p, NULL, TAMPER_NONE, 0, &g), "normal reference");
+    uint16_t s, fl;
+    uint8_t dev[16];
+    OK(borg_handshake_peek_client_hello_flags(g.ch, g.ch_len, &s, &fl, dev), "peek flags on normal hello");
+    CHECK(fl == 0 && s == suite, "normal hello flags 0");
+    CHECK_RC(borg_handshake_peek_client_hello_flags(f.ch, f.ch_len - 1, &s, &fl, dev), BORG_CRYPTO_ERR_FORMAT,
+             "truncated pairing hello");
+    CHECK_RC(borg_handshake_verify_pairing_hello(g.ch, g.ch_len, x.p.psk, NULL, 0, NULL), BORG_CRYPTO_ERR_FORMAT,
+             "normal hello is not a pairing hello");
+    OK(borg_handshake_new_server(x.p.host, x.p.client_pub, x.p.psk, &h.s), "normal server");
+    CHECK_RC(borg_handshake_server_respond(h.s, f.ch, f.ch_len, h.sh, sizeof h.sh, &h.sh_len), BORG_CRYPTO_ERR_FORMAT,
+             "pairing hello rejected by normal server");
+    borg_handshake_free(h.s);
+    OK(borg_handshake_new_server_pairing(x.p.host, x.root_pub, 32, x.cert, sizeof x.cert, x.p.psk, &h.s),
+       "pairing server");
+    CHECK_RC(borg_handshake_server_respond(h.s, g.ch, g.ch_len, h.sh, sizeof h.sh, &h.sh_len), BORG_CRYPTO_ERR_FORMAT,
+             "normal hello rejected by pairing server");
+    borg_handshake_free(h.s);
+    h.s = NULL;
+    OK(borg_handshake_new_client(suite, x.p.client, x.p.host_pub, x.p.psk, &h.c), "normal client");
+    OK(borg_handshake_client_init(h.c, h.ch, sizeof h.ch, &h.ch_len), "normal client init");
+    CHECK_RC(borg_handshake_client_finish(h.c, f.sh, f.sh_len, h.cf, sizeof h.cf, &h.cf_len, &h.cch),
+             BORG_CRYPTO_ERR_FORMAT, "pairing ServerHello rejected by normal client");
+    pflight_free(&h);
+    flight_free(&g);
+    pflight_free(&f);
+
+    /* The server refuses to start with a certificate that does not certify it. */
+    BorgHandshake *bad = NULL;
+    uint8_t cert[BORG_ROOT_CERT_SIG_LEN];
+    memcpy(cert, x.cert, sizeof cert);
+    cert[77] ^= 1;
+    CHECK_RC(borg_handshake_new_server_pairing(x.p.host, x.root_pub, 32, cert, sizeof cert, x.p.psk, &bad),
+             BORG_CRYPTO_ERR_AUTH, "pairing server rejects bad cert");
+    CHECK_RC(borg_handshake_new_server_pairing(x.p.client, x.root_pub, 32, x.cert, sizeof x.cert, x.p.psk, &bad),
+             BORG_CRYPTO_ERR_AUTH, "pairing server rejects another identity's cert");
+    CHECK_RC(borg_handshake_new_server_pairing(x.p.host, x.root_pub, 31, x.cert, sizeof x.cert, x.p.psk, &bad),
+             BORG_CRYPTO_ERR_FORMAT, "pairing server rejects short root key");
+    CHECK(!bad, "no pairing server handle on failure");
+
+    /* Relay ticket. */
+    uint8_t t1[BORG_PAIR_RELAY_TICKET_LEN], t2[BORG_PAIR_RELAY_TICKET_LEN], t3[BORG_PAIR_RELAY_TICKET_LEN];
+    OK(borg_pair_relay_ticket(x.host_id, x.p.psk, t1), "ticket");
+    OK(borg_pair_relay_ticket(x.host_id, x.p.psk, t2), "ticket again");
+    CHECK(memcmp(t1, t2, sizeof t1) == 0, "ticket deterministic");
+    OK(borg_pair_relay_ticket(x.host_id, wrong_psk, t3), "ticket other psk");
+    CHECK(memcmp(t1, t3, sizeof t1) != 0, "ticket depends on PSK");
+    OK(borg_pair_relay_ticket(wrong_host, x.p.psk, t3), "ticket other host");
+    CHECK(memcmp(t1, t3, sizeof t1) != 0, "ticket depends on host id");
+    CHECK_RC(borg_pair_relay_ticket(NULL, x.p.psk, t3), BORG_CRYPTO_ERR_ARG, "ticket NULL host");
+    printf("[pairing 0x%04x] root/cert/host/PSK/pair_auth/identity tamper, cross-mode confusion, relay ticket OK\n",
+           suite);
+    pairfix_free(&x);
+}
+
 static void bench_aead(void) {
     Pair p;
     pair_init(&p, BORG_SUITE_STANDARD);
@@ -718,6 +994,10 @@ int main(void) {
     test_rekey();
     test_handshake_negative(BORG_SUITE_STANDARD);
     test_handshake_negative(BORG_SUITE_HIGH);
+    test_pairing(BORG_SUITE_STANDARD);
+    test_pairing(BORG_SUITE_HIGH);
+    test_pairing_negative(BORG_SUITE_STANDARD);
+    test_pairing_negative(BORG_SUITE_HIGH);
     test_aead_negative();
     test_dpop(BORG_SUITE_STANDARD);
     test_dpop(BORG_SUITE_HIGH);
