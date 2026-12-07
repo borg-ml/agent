@@ -462,7 +462,7 @@ pub fn default_config() -> DaemonConfig {
         acp_cmd: "".to_string(),
         push_url: "".to_string(),
         no_local_provision: false,
-        // "" = agent.toml `provider`/`model`, else claude / claude-sonnet-4-5.
+        // "" = agent.toml `provider`/`model`, else provider default (claude-opus-5-5 / gpt-6.1-sol / gemini-4-neon).
         provider: "".to_string(),
         model: "".to_string(),
         workspace: cwd.text(),
@@ -1743,7 +1743,15 @@ impl Daemon {
             cfg.provider = if fc.provider.len() > 0 { fc.provider.bytes().text() } else { "claude".to_string() };
         }
         if cfg.model.len() == 0 {
-            cfg.model = if fc.model.len() > 0 { fc.model.bytes().text() } else { "claude-sonnet-4-5".to_string() };
+            cfg.model = if fc.model.len() > 0 {
+                fc.model.bytes().text()
+            } else if cfg.provider == "openai" || cfg.provider == "codex" {
+                "gpt-6.1-sol".to_string()
+            } else if cfg.provider == "gemini" {
+                "gemini-4-neon".to_string()
+            } else {
+                "claude-opus-5-5".to_string()
+            };
         }
         if fc.borg.prefs.permission_mode.len() > 0 {
             cfg.permission = permission_of(fc.borg.prefs.access_index(1));

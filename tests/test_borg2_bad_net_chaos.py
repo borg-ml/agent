@@ -26,9 +26,14 @@ import select
 import socket
 import ssl
 import struct
+import sys
 import threading
 import time
 import unittest
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from tests.test_borg2_multibin_e2e import (
     ACK_ACCEPTED,

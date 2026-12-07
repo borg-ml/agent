@@ -9,5 +9,6 @@ exec "${BORG_LLD:-ld.lld}" \
   -L"$REPO_ROOT/native/dist/lib" \
   -L/usr/lib/x86_64-linux-gnu \
   -L/usr/local/lib \
+  -rpath '$ORIGIN/../lib' \
   -rpath "$REPO_ROOT/native/dist/lib" \
   "$@"

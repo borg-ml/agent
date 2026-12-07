@@ -181,6 +181,13 @@ case "$cmd" in
         echo "Installed $bindir/$name"
       fi
     }
+    libdir="$prefix/lib"
+    mkdir -p "$libdir"
+    if [ -f "$REPO_ROOT/native/dist/lib/libborg_client.so" ]; then
+      install -m 0755 "$REPO_ROOT/native/dist/lib/libborg_client.so" "$libdir/libborg_client.so.new"
+      mv -f "$libdir/libborg_client.so.new" "$libdir/libborg_client.so"
+      echo "Installed $libdir/libborg_client.so"
+    fi
     for b in borg borgd borg-relay borg-capture; do
       install_atomic "$BORG2_OUT_DIR/$b" "$b"
     done
