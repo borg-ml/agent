@@ -257,6 +257,8 @@ async fn run(
     .await
 }
 
+const MAX_CANCELED_REPLY_BYTES: usize = 24 * 1024;
+
 async fn stream_prompt(
     acp: &mut Acp<impl AsyncWrite + Unpin, impl AsyncRead + Unpin>,
     session_id: &str,
@@ -268,6 +270,12 @@ async fn stream_prompt(
 ) -> Result<()> {
     let mut text = String::new();
     let mut aggregate = String::new();
+    // Visible assistant text streamed in the current uncommitted planner step.
+    // Antigravity retains a planner step once it transitions into a tool call or
+    // completes normally (`end_turn`), but omits `CANCELED` planner steps from
+    // subsequent `session/prompt` history on the same ACP session.
+    let mut step_text = String::new();
+    let mut step_segment_break = false;
     let mut steering: Option<(AntigravitySteer, tokio::time::Instant)> = None;
     loop {
         let cancel_deadline = steering.as_ref().map(|(_, deadline)| *deadline);
@@ -292,11 +300,19 @@ async fn stream_prompt(
                     == Some(session_id) =>
             {
                 let update = &message["params"]["update"];
-                if matches!(
-                    update["sessionUpdate"].as_str(),
-                    Some("agent_thought_chunk" | "tool_call" | "tool_call_update")
-                ) {
-                    close_text_segment(events, &mut text).await?;
+                match update["sessionUpdate"].as_str() {
+                    Some("tool_call" | "tool_call_update") => {
+                        close_text_segment(events, &mut text).await?;
+                        step_text.clear();
+                        step_segment_break = false;
+                    }
+                    Some("agent_thought_chunk") => {
+                        close_text_segment(events, &mut text).await?;
+                        if !step_text.is_empty() {
+                            step_segment_break = true;
+                        }
+                    }
+                    _ => {}
                 }
                 if let Some(delta) = update
                     .pointer("/content/text")
@@ -305,8 +321,15 @@ async fn stream_prompt(
                 {
                     let event = match update["sessionUpdate"].as_str() {
                         Some("agent_message_chunk") => {
+                            if step_segment_break {
+                                if !step_text.ends_with('\n') {
+                                    step_text.push_str("\n\n");
+                                }
+                                step_segment_break = false;
+                            }
                             text.push_str(delta);
                             aggregate.push_str(delta);
+                            step_text.push_str(delta);
                             ChatStreamEvent::Delta(delta.to_string())
                         }
                         Some("agent_thought_chunk") => {
@@ -366,15 +389,22 @@ async fn stream_prompt(
             }
             None if message["id"] == prompt_id => {
                 let result = acp_result(message, "session/prompt")?;
+                let canceled_reply = std::mem::take(&mut step_text);
+                step_segment_break = false;
                 if let Some((steer, _)) = steering.take() {
                     // The old prompt has stopped: ACP does not allow overlapping prompts.
                     close_text_segment(events, &mut text).await?;
                     if steer.admission.accept() {
                         prompt_id += 1;
+                        let prompt = if result["stopReason"] != "end_turn" {
+                            steer_prompt_with_canceled_reply(steer.text, &canceled_reply)
+                        } else {
+                            steer.text
+                        };
                         acp.send(prompt_request(
                             prompt_id,
                             session_id,
-                            steer.text,
+                            prompt,
                             steer.attachments,
                             supports_images,
                         ))
@@ -466,6 +496,37 @@ fn prompt_request(
     blocks.push(json!({"type": "text", "text": prompt}));
     blocks.extend(images);
     json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{"sessionId":session_id,"prompt":blocks}})
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn steer_prompt_with_canceled_reply(steer_text: String, canceled_reply: &str) -> String {
+    let canceled = canceled_reply.trim();
+    if canceled.is_empty() {
+        return steer_text;
+    }
+    let excerpt = truncate_utf8(canceled, MAX_CANCELED_REPLY_BYTES);
+    let truncated_note = if excerpt.len() < canceled.len() {
+        "\n[... truncated ...]"
+    } else {
+        ""
+    };
+    format!(
+        "Before the user's message below interrupted your previous turn, the assistant reply below was already shown to the user (Antigravity omits canceled planner steps from its session history, so it is included here for continuity; do not repeat or re-answer it, and note any unemitted tool calls from that step were canceled):\n\
+         <already-shown-assistant-reply>\n\
+         {excerpt}{truncated_note}\n\
+         </already-shown-assistant-reply>\n\n\
+         {steer_text}"
+    )
 }
 
 async fn close_text_segment(
@@ -573,8 +634,17 @@ mod tests {
             let prompt = server.read().await.unwrap();
             assert_eq!(
                 prompt,
-                prompt_request(6, "same-session", "Change direction".into(), vec![], true)
+                prompt_request(
+                    6,
+                    "same-session",
+                    steer_prompt_with_canceled_reply("Change direction".into(), "After tool. "),
+                    vec![],
+                    true,
+                )
             );
+            let sent_text = prompt["params"]["prompt"][0]["text"].as_str().unwrap();
+            assert!(sent_text.contains("After tool."));
+            assert!(!sent_text.contains("Before tool."));
             assert!(receipt.await.unwrap().is_ok());
             assert!(admission.is_accepted());
             assert!(
@@ -714,5 +784,85 @@ mod tests {
         );
         let without_meta = session_new_params(cwd, vec![], None);
         assert!(without_meta.get("_meta").is_none());
+    }
+
+    #[tokio::test]
+    async fn acp_steer_omits_canceled_reply_wrapper_when_turn_finished_normally() {
+        let (client, server) = tokio::io::duplex(4096);
+        let peer = |stream| {
+            let (read, write) = tokio::io::split(stream);
+            Acp {
+                input: write,
+                output: BufReader::new(read).lines(),
+            }
+        };
+        let mut acp = peer(client);
+        let mut server = peer(server);
+        let (events, mut received) = mpsc::channel(16);
+        let (_approval_tx, mut approvals) = mpsc::channel(1);
+        let (steer_tx, mut steers) = mpsc::channel(1);
+        let run = stream_prompt(
+            &mut acp,
+            "same-session",
+            5,
+            true,
+            &events,
+            &mut approvals,
+            &mut steers,
+        );
+        let drive = async {
+            server
+                .send(json!({"jsonrpc":"2.0","method":"session/update","params":{
+                    "sessionId":"same-session", "update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Finished reply."}}
+                }}))
+                .await
+                .unwrap();
+            assert!(
+                matches!(received.recv().await, Some(ChatStreamEvent::Delta(s)) if s == "Finished reply.")
+            );
+            let (ack, receipt) = oneshot::channel();
+            steer_tx
+                .send(AntigravitySteer {
+                    text: "aligned".into(),
+                    attachments: vec![],
+                    admission: SteerAdmission::pending(),
+                    ack,
+                })
+                .await
+                .unwrap();
+            let _cancel = server.read().await.unwrap();
+            // Turn finished cleanly before cancel took effect: Antigravity keeps the step.
+            server
+                .respond(&json!(5), json!({"stopReason":"end_turn"}))
+                .await
+                .unwrap();
+            let prompt = server.read().await.unwrap();
+            assert_eq!(
+                prompt,
+                prompt_request(6, "same-session", "aligned".into(), vec![], true)
+            );
+            assert!(receipt.await.unwrap().is_ok());
+            server
+                .respond(&json!(6), json!({"stopReason":"end_turn"}))
+                .await
+                .unwrap();
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run, drive) })
+                .await
+                .unwrap();
+        result.unwrap();
+    }
+
+    #[test]
+    fn acp_canceled_reply_truncates_on_utf8_boundary() {
+        let huge = "é".repeat(MAX_CANCELED_REPLY_BYTES);
+        let wrapped = steer_prompt_with_canceled_reply("aligned".into(), &huge);
+        assert!(wrapped.contains("[... truncated ...]"));
+        assert!(wrapped.ends_with("\n\naligned"));
+        assert_eq!(
+            steer_prompt_with_canceled_reply("aligned".into(), "   "),
+            "aligned"
+        );
     }
 }

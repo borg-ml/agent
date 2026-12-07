@@ -422,7 +422,7 @@ Turn loop (`:260-406`):
 2. `initialize{protocolVersion:1, clientCapabilities:{}, clientInfo}` → require v1; read `promptCapabilities.image` and vendor `_meta`.
 3. `session/new{cwd, mcpServers:[borg_agent], _meta?}`; then optional `set_mode("default")` unless full access, `set_model` validated against `availableModels`.
 4. `session/prompt` loop exactly as §4.2; map `session/update` kinds → Delta/Reasoning/Narration/ToolRow; permissions → Borg approval queue (never auto-allow unless FullAccess).
-5. Steering = `session/cancel` → await prompt reply (10 s) → new prompt.
+5. Steering = `session/cancel` → await prompt reply (10 s) → new prompt. Track visible assistant text streamed in the current uncommitted planner step (reset on `tool_call`/`tool_call_update`); if `stopReason != "end_turn"` and visible text was already shown, prepend a bounded `<already-shown-assistant-reply>` continuity block to the steered prompt because Antigravity omits `CANCELED` planner steps from session history.
 6. All unknown server→client requests ⇒ `-32601`. All vendor specifics (`_meta.antigravity.*`, model-effort suffix, quota command) live in a per-vendor table, not code paths.
 
 ---
