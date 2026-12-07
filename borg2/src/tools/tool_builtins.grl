@@ -1182,7 +1182,16 @@ pub fn inspect_image(
     if !found {
         return ToolError::NotFound(shown);
     }
-    let Some(format) = image_format(&data) else {
+    inspect_image_bytes(shown, &data, max_dim, max_bytes)
+}
+
+pub fn inspect_image_bytes(
+    shown: string,
+    data: &[u8],
+    max_dim: u64,
+    max_bytes: u64
+) -> ToolError!ImageInfo {
+    let Some(format) = image_format(data) else {
         return ToolError::Invalid(f"{shown} is not a PNG or JPEG image");
     };
     mut dim := DEFAULT_IMAGE_DIM;
@@ -1196,7 +1205,7 @@ pub fn inspect_image(
     mut src: ffi_media::BorgImg;
     mut rc: i32 = 0;
     unsafe {
-        rc = ffi_media::borg_img_decode(&data, &mut src);
+        rc = ffi_media::borg_img_decode(data, &mut src);
     }
     if rc != 0 {
         return ToolError::Invalid(

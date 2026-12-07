@@ -16,6 +16,8 @@ import pty
 import select
 import signal
 import socket
+import sqlite3
+import zlib
 import ssl
 import struct
 import subprocess
@@ -1713,6 +1715,105 @@ class CodeModeImageUndoMigrateAcpTest(LiveCase):
         finally:
             os.close(master_fd)
 
+
+
+class BorgCaptureLiveTest(LiveCase):
+    """Live borg-capture <-> borgd JSON-RPC contract: target ranking, BORG_SOCKET,
+    real PNG CAS blob persistence, sessions.list previews, and dictation guard.
+    """
+
+    def test_borg_capture_target_ranking_png_blob_and_dictation_guard(self):
+        def chunk(tag: bytes, data: bytes) -> bytes:
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+        raw = b"".join(b"\x00" + b"\xff\x00\x88" * 4 for _ in range(4))
+        png = (
+            b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw))
+            + chunk(b"IEND", b"")
+        )
+
+        alpha = self.root / "alpha"
+        beta = self.root / "beta"
+        shots = self.root / "shots"
+        for p in (alpha, beta, shots):
+            p.mkdir(parents=True, exist_ok=True)
+        src_png = self.root / "capture_src.png"
+        src_png.write_bytes(png)
+
+        mock = self.start_mock()
+        self.start_borgd(mock)
+
+        s_alpha = self.rpc("session.create", {"cwd": str(alpha), "title": "Alpha Session"})["result"]["session_id"]
+        time.sleep(0.02)
+        self.rpc("session.create", {"cwd": str(beta), "title": "Beta Session"})
+
+        sessions = self.rpc("sessions.list", {"live": True})["result"]
+        self.assertEqual(len(sessions), 2)
+        for item in sessions:
+            for k in (
+                "session_id", "parent_session_id", "workspace_label", "status",
+                "pending_approval", "attached_viewers", "last_focus_at",
+                "activity_at", "latest_prompt", "latest_response",
+            ):
+                self.assertIn(k, item)
+
+        cap_env = dict(
+            self.env,
+            HOME=str(self.root),
+            XDG_RUNTIME_DIR=str(self.root / "unrelated_rt"),
+            BORG_SOCKET=str(self.sock),
+            BORG_CAPTURE_SCREENSHOT_COMMAND=f"cp {src_png} {{output}}",
+            BORG_CAPTURE_SOUNDS="0",
+            BORG_CAPTURE_NOTIFICATIONS="0",
+        )
+        t0 = time.perf_counter()
+        rcap = subprocess.run(
+            [
+                str(BIN_DIR / "borg-capture"),
+                "--mode", "still", "--target", "alpha",
+                "--no-hud", "--no-dictation",
+                "--dir", str(shots),
+                "--note", "Inspect live capture",
+                "--json",
+            ],
+            env=cap_env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15, check=False,
+        )
+        self.assertEqual(rcap.returncode, 0, rcap.stdout + rcap.stderr)
+        out = json.loads(rcap.stdout)
+        self.assertEqual(out["session_id"], s_alpha)
+        metric("borg-capture live delivery (ms)", round((time.perf_counter() - t0) * 1000, 1))
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if self.status()["turns_completed"] >= 1:
+                break
+            time.sleep(0.03)
+        self.assertGreaterEqual(self.status()["turns_completed"], 1)
+
+        con = sqlite3.connect(str(self.root / "data" / "journal.db"))
+        try:
+            blobs = con.execute("SELECT sha256, raw_size, media_type FROM blobs").fetchall()
+        finally:
+            con.close()
+        self.assertTrue(any(b[2] == "image/png" for b in blobs), f"missing image/png blob: {blobs}")
+
+        after = [x for x in self.rpc("sessions.list", {"live": True})["result"] if x["session_id"] == s_alpha][0]
+        self.assertIn("Inspect live capture", after["latest_prompt"])
+        self.assertIn("image 4x4", after["latest_prompt"])
+        self.assertIn("Hello from the Borg mock provider", after["latest_response"])
+
+        rdict = subprocess.run(
+            [
+                str(BIN_DIR / "borg-capture"),
+                "--mode", "still", "--target", "alpha",
+                "--no-hud", "--dir", str(shots),
+            ],
+            env=cap_env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10, check=False,
+        )
+        self.assertNotEqual(rdict.returncode, 0)
+        self.assertIn("not ready", rdict.stderr.lower())
 
 if __name__ == "__main__":
     unittest.main()

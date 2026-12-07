@@ -472,6 +472,10 @@ pub fn runtime_dir() -> string {
 }
 
 pub fn borgd_socket_path() -> string {
+    sock := env::var(b"BORG_SOCKET") ?? "".to_string();
+    if sock.len() > 0 {
+        return sock;
+    }
     xdg := env::var(b"XDG_RUNTIME_DIR") ?? "".to_string();
     if xdg.len() > 0 {
         return xdg + "/borg/borgd.sock";
@@ -3110,6 +3114,13 @@ impl Dict {
             e.close();
             if !reply.ok {
                 return CapErr { msg: "failed to prepare dictation: " + reply.error };
+            }
+            if !jget_bool(&reply.result, b"ready") {
+                miss := jget_str(&reply.result, b"missing");
+                if miss.len() > 0 {
+                    return CapErr { msg: "local dictation is not ready: " + miss };
+                }
+                return err(b"local dictation is not ready (run `borg dictation install`, or pass --note / --no-dictation)");
             }
             return ();
         }

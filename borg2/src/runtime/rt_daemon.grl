@@ -165,6 +165,18 @@ pub fn dec(n: u64) -> string {
     out.text()
 }
 
+fn pad20(n: u64) -> string {
+    d := dec(n);
+    mut out := u8[];
+    if d.len() < 20 {
+        for _ in (20 - d.len()) {
+            out.push('0');
+        }
+    }
+    out.append(d.bytes());
+    out.text()
+}
+
 pub fn uuid_text(raw: &[u8]) -> string {
     match Uuid::from_slice(raw) {
         Some(u) => {
@@ -5990,14 +6002,55 @@ impl Daemon {
             si := self.find_session(&raw) ?? return derr(b"unknown session");
             mid := parse_uuid_text(jget_str(params, b"message_id").bytes()) ?? return derr(b"message_id must be a UUID");
             text := jget_str(params, b"text");
-            if text.len() == 0 {
+            attachments := jget_strs(params, b"attachments");
+            if (text.len() == 0) && (attachments.len() == 0) {
                 return derr(b"empty prompt");
             }
             steer := jget_str(params, b"delivery") == "steer";
             kind := if steer { kind_u(.SteerTurn) } else { kind_u(.SendPrompt) };
-            r := self.commit_cmd(si, &mid, kind, text.bytes(), 0) ?? return derr(b"journal write failed");
+            mut prompt_buf := text.bytes().copy();
+            if (prompt_buf.len() == 0) && (attachments.len() > 0) {
+                prompt_buf.append(b"Attached capture.");
+            }
+            r := self.commit_cmd(si, &mid, kind, &prompt_buf, 0) ?? return derr(b"journal write failed");
             if !r.duplicate {
-                self.submit_prompt(si, text.bytes(), steer);
+                turn := if self.sessions[si].turn.active { self.sessions[si].turn.id } else { self.sessions[si].next_turn };
+                for att in &attachments {
+                    if att.len() == 0 {
+                        continue;
+                    }
+                    mut noted := false;
+                    if let Some(bytes) = read_file(att.bytes()) {
+                        if (bytes.len() > 0) && (bytes.len() <= 16777216) {
+                            match tool_builtins::inspect_image_bytes(att.bytes().text(), &bytes, 0, 0) {
+                                im: tool_builtins::ImageInfo => {
+                                    match self.store.put_blob(&im.png, "image/png") {
+                                        hex_id: string => {
+                                            bid := net_tunnel::unhex(hex_id.bytes()) ?? u8[0; 32];
+                                            blk := Block::ImageRef(borg_types::ImageRefBlock {
+                                                blob_id: bid,
+                                                mime: "image/png".to_string(),
+                                                width: im.out_width.min(4294967295).wrap_u32(),
+                                                height: im.out_height.min(4294967295).wrap_u32(),
+                                                byte_len: im.png.len(),
+                                                alt: trunc_text(att.bytes(), 1000).text()
+                                            });
+                                            self.commit_new(si, turn, blk);
+                                            prompt_buf.append(f"\n[Attachment: {att} (image {im.out_width}x{im.out_height}, blob {hex_id})]".bytes());
+                                            noted = true;
+                                        },
+                                        _ => {}
+                                    }
+                                },
+                                _ => {}
+                            }
+                        }
+                    }
+                    if !noted {
+                        prompt_buf.append(f"\n[Attachment: {att}]".bytes());
+                    }
+                }
+                self.submit_prompt(si, &prompt_buf, steer);
             }
             return jobj(json::Member[jm("ok", jbool(true)), jm("duplicate", jbool(r.duplicate)), jm("seq", jint(r.seq.u64())), jm("session_id", jstr(self.sessions[si].key.bytes()))]);
         }
@@ -6007,15 +6060,42 @@ impl Daemon {
                 if s.archived {
                     continue;
                 }
+                parent_id := if s.parent.len() > 0 { uuid_text(&s.parent) } else { "".to_string() };
+                ws := basename(s.cwd.bytes());
+                mut viewers: u64 = 0;
+                for p in &self.peers {
+                    if !p.closed && p.subscribed(&s.raw) {
+                        viewers += 1;
+                    }
+                }
+                pending_app := s.approvals.len() > 0;
+                status_str := if pending_app {
+                    b"awaiting_approval"
+                } else if s.turn.active {
+                    b"working"
+                } else {
+                    b"idle"
+                };
+                act := pad20(s.updated_ms);
+                focus := if viewers > 0 { act.bytes() } else { b"" };
                 items.push(jobj(json::Member[
                     jm("session_id", jstr(s.key.bytes())),
+                    jm("parent_session_id", jstr(parent_id.bytes())),
                     jm("title", jstr(s.title.bytes())),
                     jm("cwd", jstr(s.cwd.bytes())),
-                    jm("workspace", jstr(&basename(s.cwd.bytes()))),
+                    jm("workspace", jstr(&ws)),
+                    jm("workspace_label", jstr(&ws)),
                     jm("provider", jstr(s.provider.bytes())),
                     jm("model", jstr(s.model.bytes())),
+                    jm("status", jstr(status_str)),
+                    jm("pending_approval", jbool(pending_app)),
+                    jm("attached_viewers", jint(viewers)),
+                    jm("last_focus_at", jstr(focus)),
+                    jm("activity_at", jstr(act.bytes())),
+                    jm("latest_prompt", jstr(s.preview.bytes())),
+                    jm("latest_response", jstr(&trunc_text(s.last_text.bytes(), 200))),
                     jm("live", jbool(true)),
-                    jm("top_level", jbool(true)),
+                    jm("top_level", jbool(parent_id.len() == 0)),
                     jm("busy", jbool(s.turn.active)),
                     jm("updated_ms", jint(s.updated_ms))
                 ]));
@@ -6092,10 +6172,14 @@ impl Daemon {
             mut d := self.dict.remove(0);
             d.press();
             text := d.transcript().bytes().copy();
+            why := d.reason().bytes().copy();
             d.shutdown();
             self.dict_peer = 0;
             self.dict_rec = "".to_string();
             if text.trim().len() == 0 {
+                if why.len() > 0 {
+                    return derr(&why);
+                }
                 return derr(b"empty recording");
             }
             return jobj(json::Member[jm("text", jstr(text.trim()))]);
