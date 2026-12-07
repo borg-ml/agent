@@ -69,7 +69,7 @@ bun test tests                                   # unit, loopback, WebSocket, na
   - DPoP both ways.
   - TS client with C server and C client with TS server, for both handshake flags.
   - AEAD with rekey and zstd.
-- `tests/live_borgd_relay.test.ts` spawns `borg2/build/borg-relay`, `borg2/build/borgd` and
+- `tests/live_borgd_relay.test.ts` spawns `borg/build/borg-relay`, `borg/build/borgd` and
   `tools/mock_providers/server.py`. It pairs a `BorgClient` from `borgd pair --json`, creates a
   session and streams a reply. It then reconnects on Day-2 (`flags = 0` + DPoP) from persisted
   credentials and replays a prompt queued offline. `BORG_SKIP_LIVE=1` skips it.

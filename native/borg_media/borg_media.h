@@ -1,5 +1,5 @@
 /*
- * borg_media.h - C11 media bridge for Borg 2.0 (terminal images, audio +
+ * borg_media.h - C11 media bridge for Borg (terminal images, audio +
  * parakeet.cpp dictation, computer-use capability/confirmation primitives).
  *
  * ABI rules (Grail FFI):

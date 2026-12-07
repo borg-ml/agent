@@ -2,13 +2,13 @@
 
 Borg Agent is a local-first coding agent built in **Grail `0.4.0`** with a native **C11** substrate, durable SQLite WAL event/CAS store, Hybrid PQC Remote v2 transport (`X25519MLKEM768` + `SLH-DSA` QR pairing), full-featured terminal UI, persistent Python Code Mode, MCP/LSP tooling, and shared TypeScript/mobile clients.
 
-> **Looking for Borg v1 (Rust)?** The frozen v1 Rust codebase (`v0.24.3` + post-release fixes) is archived on the [`legacy-agent`](https://github.com/borg-ml/agent/tree/legacy-agent) branch, tag `legacy-v1`, and [`borg-ml/legacy-agent`](https://github.com/borg-ml/legacy-agent).
+> **Looking for Borg `v0.24` (Rust)?** The frozen v0.24 Rust codebase (`v0.24.3` + post-release fixes) is archived on the [`legacy-agent`](https://github.com/borg-ml/agent/tree/legacy-agent) branch, tag `legacy-v1`, and [`borg-ml/legacy-agent`](https://github.com/borg-ml/legacy-agent).
 
 ## Repository layout
 
 | Path | Description |
 | --- | --- |
-| `borg2/` | Borg 2.0 Grail `0.4.0` binaries (`borg`, `borgd`, `borg-relay`, `borg-capture`), TUI, daemon runtime, providers, tools, and test suites |
+| `borg/` | Borg `v0.25` Grail `0.4.0` binaries (`borg`, `borgd`, `borg-relay`, `borg-capture`), TUI, daemon runtime, providers, tools, and test suites |
 | `native/` | C11 native substrate (`borg_crypto`, `borg_tls`, `borg_store`, `borg_client`, `borg_sys`, `borg_media`, `borg_push`, `borg_capture_wl`, `borg_cua_helpers`) |
 | `proto/` | Cap'n Proto v2 wire schema (`borg_proto_v2.capnp`) and zero-dependency codecs (C11, Grail, TypeScript, Swift 6, Kotlin) |
 | `packages/borg-client-ts/` | Shared `@borg/client` pure-TypeScript Hybrid PQC + IndexedDB client used by web and mobile |
@@ -26,7 +26,7 @@ Borg Agent is a local-first coding agent built in **Grail `0.4.0`** with a nativ
 # Build all 4 release binaries (`borg`, `borgd`, `borg-relay`, `borg-capture`)
 just bins
 
-# Install Borg 2.0 + `borg-display` into ~/.local/bin
+# Install Borg + `borg-display` into ~/.local/bin
 just install
 
 # Run Grail test suites (dev and --release)

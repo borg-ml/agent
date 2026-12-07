@@ -1,0 +1,274 @@
+module tui_export_test;
+use fs;
+use json;
+use tui_term;
+use tui_render;
+use tui_export;
+
+struct Stats {
+    passed: u64,
+    failed: u64
+}
+
+fn check(st: &mut Stats, name: &str, cond: bool) {
+    if cond {
+        st.passed += 1;
+    } else {
+        st.failed += 1;
+        println(f"FAIL: {name}");
+    }
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if hay.len() < needle.len() {
+        return false;
+    }
+    mut i: u64 = 0;
+    while i + needle.len() <= hay.len() {
+        mut ok := true;
+        for j in needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn sample_meta() -> tui_export::ExportSessionMeta {
+    return tui_export::ExportSessionMeta {
+        session_id: "a1b2c3d4-e5f6-7890-abcd-ef0123456789".bytes().copy(),
+        title: "Fix Gemini ACP Steer!".bytes().copy(),
+        provider: "claude".bytes().copy(),
+        model: "claude-opus-5-5".bytes().copy(),
+        effort: "high".bytes().copy(),
+        cwd: "/home/alice/agent".bytes().copy(),
+        exported_at: tui_export::format_utc_timestamp(1796671900),
+        input_tokens: 12500,
+        output_tokens: 3400
+    };
+}
+
+fn sample_entries() -> tui_render::RenderEntry[] {
+    mut v := tui_render::RenderEntry[];
+
+    mut u := tui_render::RenderEntry::new(.User, "Check /home/alice/agent and token sk-ant-api03-1234567890abcdefghij".bytes());
+    u.label = "shulgin".bytes().copy();
+    u.time = "19:30".bytes().copy();
+    u.attachments.push("screenshot.png".bytes().copy());
+    v.push(u);
+
+    mut th := tui_render::RenderEntry::new(.Thinking, "Inspecting agent.rs\nFound unconditional cancel".bytes());
+    th.started_ms = 1000;
+    th.ended_ms = 3500;
+    v.push(th);
+
+    mut tv := tui_render::ToolCallView::new("bash".bytes(), "cargo test".bytes(), "command".bytes(), "cargo test --lib".bytes());
+    tv.output = "```\n9 passed\nBearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\n```".bytes().copy();
+    tv.status = tui_render::TOOL_SUCCEEDED;
+    tv.started_ms = 4000;
+    tv.ended_ms = 5800;
+    v.push(tui_render::RenderEntry::tool(tv));
+
+    mut a := tui_render::RenderEntry::new(.Assistant, "Fixed the steer path cleanly.".bytes());
+    a.meta = "claude-opus-5-5 · high".bytes().copy();
+    a.started_ms = 1000;
+    a.ended_ms = 6400;
+    v.push(a);
+
+    mut p := tui_render::RenderEntry::new(.Plan, "".bytes());
+    p.steps.push(tui_render::PlanStepView { content: "Patch ACP".bytes().copy(), status: tui_render::PLAN_COMPLETED });
+    p.steps.push(tui_render::PlanStepView { content: "Push main".bytes().copy(), status: tui_render::PLAN_IN_PROGRESS });
+    v.push(p);
+
+    return v;
+}
+
+fn test_timestamps_and_filenames(st: &mut Stats) {
+    check(st, "epoch 0", tui_export::format_utc_timestamp(0) == "1970-01-01 00:00:00 UTC");
+    check(st, "known utc", tui_export::format_utc_timestamp(1700000000) == "2023-11-14 22:13:20 UTC");
+
+    meta := sample_meta();
+    check(st, "default md filename", tui_export::default_filename(&meta, .Markdown) == "session-fix-gemini-acp-steer.md");
+    check(st, "default json filename", tui_export::default_filename(&meta, .Json) == "session-fix-gemini-acp-steer.json");
+
+    mut no_title := tui_export::ExportSessionMeta::empty();
+    no_title.session_id = "deadbeef-1234".bytes().copy();
+    check(st, "id fallback filename", tui_export::default_filename(&no_title, .Markdown) == "session-deadbeef.md");
+
+    check(st, "swap md->json", tui_export::swap_filename_extension("chat.md".bytes(), .Json) == "chat.json");
+    check(st, "swap json->md", tui_export::swap_filename_extension("chat.json".bytes(), .Markdown) == "chat.md");
+    check(st, "keep custom ext", tui_export::swap_filename_extension("chat.txt".bytes(), .Json) == "chat.txt");
+
+    check(st, "resolve relative", tui_export::resolve_export_path("/work".bytes(), "out.md".bytes(), false, .Markdown, "/home/alice".bytes()) == "/work/out.md");
+    check(st, "resolve tilde", tui_export::resolve_export_path("/work".bytes(), "~/out.md".bytes(), false, .Markdown, "/home/alice".bytes()) == "/home/alice/out.md");
+    check(st, "resolve unsaved tmp", tui_export::resolve_export_path("/work".bytes(), "dir/out.md".bytes(), true, .Markdown, "/home/alice".bytes()) == "/tmp/borg-export-out.md");
+}
+
+fn test_markdown_export(st: &mut Stats) {
+    meta := sample_meta();
+    entries := sample_entries();
+
+    opts := tui_export::ExportOptions::defaults();
+    md := tui_export::format_markdown(&entries, &meta, &opts, "/home/alice".bytes());
+    check(st, "md title", contains(&md.content, "# Fix Gemini ACP Steer!".bytes()));
+    check(st, "md session id", contains(&md.content, "**Session ID:** `a1b2c3d4-e5f6-7890-abcd-ef0123456789`".bytes()));
+    check(st, "md model + effort", contains(&md.content, "**Model:** `claude-opus-5-5` (high)".bytes()));
+    check(st, "md usage", contains(&md.content, "**Usage:** 12500 in / 3400 out tokens".bytes()));
+    check(st, "md user label", contains(&md.content, "## shulgin (19:30)".bytes()));
+    check(st, "md attachment", contains(&md.content, "_Attachments:_ `screenshot.png`".bytes()));
+    check(st, "md thinking header", contains(&md.content, "_Thinking (2.5s):_".bytes()));
+    check(st, "md thinking quote", contains(&md.content, "> Inspecting agent.rs\n> Found unconditional cancel".bytes()));
+    check(st, "md tool header", contains(&md.content, "**Tool: `bash`** — cargo test (ok, 1.8s)".bytes()));
+    check(st, "md tool details", contains(&md.content, "<details>\n<summary>Details</summary>".bytes()));
+    // Output contains triple backticks so fence must be 4 backticks.
+    check(st, "md 4-backtick fence", contains(&md.content, "````\n```\n9 passed".bytes()));
+    check(st, "md assistant meta+dur", contains(&md.content, "## Assistant (claude-opus-5-5 · high · 5.4s)".bytes()));
+    check(st, "md plan checkboxes", contains(&md.content, "- [x] Patch ACP\n- [~] Push main".bytes()));
+    check(st, "md lines > 20", md.lines > 20);
+
+    // Toggle off thinking, tool details, metadata; toggle on sanitize.
+    mut lean := tui_export::ExportOptions::defaults();
+    lean.include_thinking = false;
+    lean.include_tool_details = false;
+    lean.include_metadata = false;
+    lean.sanitize = true;
+    md2 := tui_export::format_markdown(&entries, &meta, &lean, "/home/alice".bytes());
+    check(st, "lean no session id", !contains(&md2.content, "**Session ID:**".bytes()));
+    check(st, "lean no thinking", !contains(&md2.content, "_Thinking".bytes()));
+    check(st, "lean no tool details", !contains(&md2.content, "<details>".bytes()));
+    check(st, "lean compact tool bullet", contains(&md2.content, "- **Tool `bash`**: cargo test".bytes()));
+    check(st, "lean plain assistant header", contains(&md2.content, "## Assistant\n".bytes()));
+    check(st, "lean sanitized key", !contains(&md2.content, "sk-ant-api03".bytes()) && contains(&md2.content, "[REDACTED]".bytes()));
+    check(st, "lean sanitized home", !contains(&md2.content, "/home/alice".bytes()) && contains(&md2.content, "~/agent".bytes()));
+}
+
+fn test_json_and_sanitize(st: &mut Stats) {
+    meta := sample_meta();
+    entries := sample_entries();
+
+    mut opts := tui_export::ExportOptions::defaults();
+    opts.format = .Json;
+    opts.sanitize = true;
+    res := tui_export::format_transcript(&entries, &meta, &opts, "/home/alice".bytes());
+    check(st, "json parses cleanly", match json::parse(&res.content) {
+        v: json::Value => true,
+        e: json::Error => false
+    });
+    check(st, "json redacts bearer", !contains(&res.content, "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9".bytes()) && contains(&res.content, "Bearer [REDACTED]".bytes()));
+    check(st, "json redacts sk-ant", !contains(&res.content, "sk-ant-api03".bytes()));
+    check(st, "json home replaced", !contains(&res.content, "/home/alice".bytes()) && contains(&res.content, "~/agent".bytes()));
+
+    // Verify no-thinking + no-tools filters JSON entries cleanly.
+    opts.include_thinking = false;
+    opts.include_tool_details = false;
+    res2 := tui_export::format_json(&entries, &meta, &opts, "/home/alice".bytes());
+    check(st, "json filtered parses", match json::parse(&res2.content) {
+        v: json::Value => true,
+        e: json::Error => false
+    });
+    check(st, "json omits thinking", !contains(&res2.content, "\"thinking\"".bytes()));
+    check(st, "json omits tool output", !contains(&res2.content, "9 passed".bytes()));
+}
+
+fn test_arg_parsing(st: &mut Stats) {
+    base := tui_export::ExportOptions::defaults();
+
+    c0 := tui_export::parse_export_args("".bytes(), &base);
+    check(st, "bare /export opens modal", c0.mode == .OpenModal);
+
+    c1 := tui_export::parse_export_args("notes.md".bytes(), &base);
+    check(st, "path saves file md", (c1.mode == .SaveFile) && (c1.path == "notes.md") && (c1.options.format == .Markdown));
+
+    c2 := tui_export::parse_export_args("out/session.json".bytes(), &base);
+    check(st, ".json path infers json", (c2.mode == .SaveFile) && (c2.options.format == .Json));
+
+    c3 := tui_export::parse_export_args("--copy --no-thinking --sanitize".bytes(), &base);
+    check(st, "--copy flags", (c3.mode == .CopyClipboard) && !c3.options.include_thinking && c3.options.sanitize);
+
+    c4 := tui_export::parse_export_args("--open-without-saving".bytes(), &base);
+    check(st, "--open-without-saving", (c4.mode == .OpenEditor) && c4.options.open_without_saving);
+
+    c5 := tui_export::parse_export_args("\"my chat.md\" --no-tools".bytes(), &base);
+    check(st, "quoted path with spaces", (c5.mode == .SaveFile) && (c5.path == "my chat.md") && !c5.options.include_tool_details);
+
+    c6 := tui_export::parse_export_args("--bogus".bytes(), &base);
+    check(st, "unknown flag errors", (c6.mode == .Error) && (c6.error.len() > 0));
+}
+
+fn test_modal_and_file_write(st: &mut Stats) {
+    meta := sample_meta();
+    mut modal := tui_export::ExportModalState::new();
+    modal.open_for(&meta, 5);
+    check(st, "modal open + filename", modal.open && (modal.filename == "session-fix-gemini-acp-steer.md"));
+
+    // Draw on vertical half-screen 88x56 grid to populate hit boxes.
+    mut g := tui_term::CellGrid::new(88, 56);
+    tui_export::draw_export_modal(&mut g, &mut modal);
+    check(st, "modal populated hits", modal.hits.len() >= 10);
+
+    // Click JSON pill -> switches format and swaps extension.
+    mut clicked_json := false;
+    for i in modal.hits.len() {
+        h := &modal.hits[i];
+        if h.kind == .FormatJson {
+            ev := tui_term::MouseEvent { kind: .Down, button: .Left, x: h.rect.x, y: h.rect.y, mods: 0 };
+            act := tui_export::handle_mouse(&mut modal, &ev);
+            clicked_json = (act == .Redraw);
+            break;
+        }
+    }
+    check(st, "click JSON pill", clicked_json && (modal.options.format == .Json) && (modal.filename == "session-fix-gemini-acp-steer.json"));
+
+    // Toggle sanitize via keyboard Down/Space and confirm remembering across reopen.
+    modal.focus = tui_export::FOCUS_SANITIZE;
+    a_sp := tui_export::handle_key(&mut modal, &tui_term::key(.Char(32), 0));
+    check(st, "space toggles sanitize", (a_sp == .Redraw) && modal.options.sanitize);
+
+    // Keyboard 'c' shortcut triggers copy when not editing filename.
+    a_copy := tui_export::handle_key(&mut modal, &tui_term::key(.Char(99), 0));
+    check(st, "c triggers copy", a_copy == .CopyClipboard);
+
+    // Close and reopen -> previous toggles remembered!
+    modal.close();
+    modal.open_for(&meta, 7);
+    check(st, "remembers format + sanitize", (modal.options.format == .Json) && modal.options.sanitize && (modal.filename == "session-fix-gemini-acp-steer.json"));
+
+    // Click outside modal -> Cancel.
+    tui_export::draw_export_modal(&mut g, &mut modal);
+    ev_out := tui_term::MouseEvent { kind: .Down, button: .Left, x: 0, y: 0, mods: 0 };
+    check(st, "click outside cancels", tui_export::handle_mouse(&mut modal, &ev_out) == .Cancel);
+
+    // Atomic file write round-trip.
+    out_path := "/tmp/borg-tui-export-test/sub/session.md".bytes();
+    err := tui_export::write_export_file(out_path, "# Hello\n".bytes());
+    check(st, "write_export_file succeeds", err.len() == 0);
+    read_back := fs::read(out_path);
+    check(st, "write_export_file content matches", match read_back {
+        b: u8[] => b == "# Hello\n",
+        e: fs::Error => false
+    });
+    _ := fs::remove_dir_all("/tmp/borg-tui-export-test".bytes());
+}
+
+fn main() -> u64 {
+    mut st := Stats { passed: 0, failed: 0 };
+    test_timestamps_and_filenames(&mut st);
+    test_markdown_export(&mut st);
+    test_json_and_sanitize(&mut st);
+    test_arg_parsing(&mut st);
+    test_modal_and_file_write(&mut st);
+    println(f"tui_export_test: {st.passed} passed, {st.failed} failed");
+    if st.failed > 0 {
+        return 1;
+    }
+    return 0;
+}

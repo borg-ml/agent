@@ -6,7 +6,7 @@ Serves Anthropic Messages, OpenAI Responses / ChatGPT Codex, Chat Completions
 Tavily, Firecrawl, Parallel, DuckDuckGo HTML) and push endpoints (APNs, FCM,
 Google OAuth token) over HTTP/1.1 on 127.0.0.1.
 
-Wire shapes follow docs/borg2/providers_tools_contract.md. Streams use chunked
+Wire shapes follow docs/borg/providers_tools_contract.md. Streams use chunked
 transfer encoding; the ``truncate`` scenario drops the socket without the
 terminating chunk so clients observe a mid-stream disconnect.
 

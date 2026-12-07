@@ -1,5 +1,5 @@
 /*
- * borg_sys — Borg 2.0 OS substrate: clocks, CSPRNG, TTY, process supervision,
+ * borg_sys — Borg OS substrate: clocks, CSPRNG, TTY, process supervision,
  * local IPC, durable files, advisory locks and secret storage.
  *
  * ABI rules (stable, flat, FFI-friendly):

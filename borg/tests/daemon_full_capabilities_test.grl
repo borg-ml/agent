@@ -1,0 +1,999 @@
+module daemon_full_capabilities_test;
+
+// Live suite for the capabilities borgd wires on top of its core (rt_daemon): web_search through
+// the mock search backends, computer_use against a real Unix-socket borg-display stand-in with the
+// HMAC HumanConfirmationToken gate, project/user extensions and skills, Code Mode tool bridging
+// and undo capture through python/borg_worker.py, subagent teams with live provider turns, and
+// agent.toml loading. Every daemon runs in-process on temp dirs and is driven through its poll loop.
+
+use fs;
+use env;
+use process;
+use json;
+use strings;
+use ffi_sys;
+use ffi_crypto;
+use ffi_client;
+use borg_proto;
+use borg_types;
+use net_tunnel;
+use prov_types;
+use prov_router;
+use tui_app;
+use rt_daemon;
+
+@move struct Tally {
+    passed: u64,
+    failed: u64
+}
+
+fn check(t: &mut Tally, ok: bool, what: &str) {
+    if ok {
+        t.passed += 1;
+    } else {
+        t.failed += 1;
+        println(f"FAIL {what}");
+    }
+}
+
+fn own(s: &[u8]) -> u8[] {
+    s.copy()
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.len() > hay.len() {
+        return false;
+    }
+    for i in hay.len() - needle.len() + 1 {
+        if hay[i..i + needle.len()] == needle {
+            return true;
+        }
+    }
+    false
+}
+
+fn count_of(hay: &[u8], needle: &[u8]) -> u64 {
+    mut n: u64 = 0;
+    if needle.len() > hay.len() {
+        return 0;
+    }
+    for i in hay.len() - needle.len() + 1 {
+        if hay[i..i + needle.len()] == needle {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn now() -> u64 {
+    rt_daemon::mono_ms()
+}
+
+fn repo_root() -> string {
+    mut candidate := ".".to_string();
+    for i in 4 {
+        if fs::exists(f"{candidate}/tools/mock_providers/server.py".bytes()) {
+            return candidate;
+        }
+        candidate = f"{candidate}/..";
+    }
+    ".".to_string()
+}
+
+fn absolute(path: &[u8]) -> string {
+    if path.starts_with(b"/") {
+        return path.text();
+    }
+    match fs::current_dir() {
+        p: fs::Path => {
+            return f"{p.show()}/{path.text()}";
+        },
+        e: fs::Error => {
+            return path.text();
+        }
+    }
+}
+
+fn tmp_root(name: &str) -> string {
+    root := f"/tmp/borg-w5d-{rt_daemon::self_pid()}-{name}";
+    rm_rf(root.bytes());
+    fs::create_dir_all(root.bytes()) ?? ();
+    fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
+    fs::create_dir_all(f"{root}/home".bytes()) ?? ();
+    root
+}
+
+fn rm_rf(path: &[u8]) {
+    argv := [b"rm".copy(), b"-rf".copy(), own(path)];
+    process_run(&argv);
+}
+
+fn process_run(argv: &u8[][]) {
+    match process::run(argv) {
+        o: process::Output => {},
+        e: process::Error => {}
+    }
+}
+
+fn hdr(name: &str, value: &str) -> prov_types::Header {
+    prov_types::Header { name: name.to_string(), value: value.to_string() }
+}
+
+fn daemon_cfg(root: &str, mock: &str) -> rt_daemon::DaemonConfig {
+    mut c := rt_daemon::default_config();
+    c.data_dir = f"{root}/data";
+    c.config_dir = f"{root}/cfg";
+    c.socket_path = f"{root}/run/borgd.sock";
+    c.provider = "claude".to_string();
+    c.model = "mock-model".to_string();
+    c.provider_base = mock.to_string();
+    c.workspace = f"{root}/ws";
+    c.worker_script = absolute(f"{repo_root()}/python/borg_worker.py".bytes());
+    mut env := prov_types::Header[];
+    env.push(hdr("HOME", &f"{root}/home"));
+    env.push(hdr("BORG_HOME", &f"{root}/home/.borg"));
+    env.push(hdr("CLAUDE_CONFIG_DIR", &f"{root}/home/.claude"));
+    env.push(hdr("CODEX_HOME", &f"{root}/home/.codex"));
+    env.push(hdr("ANTHROPIC_API_KEY", "sk-ant-api-test"));
+    env.push(hdr("OPENAI_API_KEY", "sk-openai-test"));
+    c.env = env;
+    c
+}
+
+// ---- mock provider processes -------------------------------------------------------------------
+
+fn start_mock(script: &str) -> (prov_router::Child, string) {
+    mut argv := string[];
+    argv.push("python3".to_string());
+    argv.push(script.to_string());
+    argv.push("--port".to_string());
+    argv.push("0".to_string());
+    argv.push("--watch-stdin".to_string());
+    mut child := prov_router::spawn_child(&argv, b"")!;
+    line := child.read_line(20000) ?? "".to_string();
+    doc := prov_types::parse_json(line.bytes()) ?? json::Value::Null;
+    (child, prov_types::text_of(&doc, b"url"))
+}
+
+// ---- a libborg_client engine on a local socket ----------------------------------------------
+
+struct Client {
+    c: u64,
+    fd: i64,
+    gen: u64,
+    sock: u8[],
+    events: tui_app::ClientEvent[]
+}
+
+fn read_cfg(dir: &str, name: &str) -> u8[] {
+    fs::read(f"{dir}/{name}".bytes()) ?? u8[]
+}
+
+fn client_local(cfg_dir: &str, db: &str, sock: &str) -> Client {
+    device := read_cfg(cfg_dir, "device.key");
+    host := read_cfg(cfg_dir, "host.pub");
+    psk := read_cfg(cfg_dir, "psk");
+    db_c := ffi_client::cstring(db.bytes());
+    version := ffi_client::cstring(b"borg-e2e/1");
+    mut cfg := ffi_client::config();
+    cfg.identity_private_len = device.len();
+    cfg.server_identity_public_len = host.len();
+    cfg.platform = 5;
+    mut out := ffi_client::PtrOut { val: 0 };
+    mut rc: i32 = 0;
+    unsafe {
+        cfg.db_path = db_c.cptr();
+        cfg.identity_private = device.cptr();
+        cfg.server_identity_public = host.cptr();
+        cfg.psk = psk.cptr();
+        cfg.client_version = version.cptr();
+        rc = ffi_client::borg_client_new(cfg, &mut out);
+    }
+    if rc != 0 {
+        println(f"borg_client_new: {ffi_client::strerror(rc).text()}");
+    }
+    Client { c: out.val, fd: -1, gen: 0, sock: sock.bytes().copy(), events: tui_app::ClientEvent[] }
+}
+
+impl Client {
+    fn start(&mut self) {
+        unsafe {
+            ffi_client::borg_client_set_route(self.c, ffi_client::BorgRoute::LocalIpc.u32(), 1);
+            ffi_client::borg_client_start(self.c, now());
+        }
+    }
+
+    fn close_fd(&mut self) {
+        if self.fd >= 0 {
+            unsafe {
+                ffi_sys::borg_fd_close(self.fd);
+            }
+            self.fd = -1;
+        }
+    }
+
+    fn dial(&mut self, gen: u64) {
+        self.close_fd();
+        self.gen = gen;
+        p := ffi_client::cstring(&self.sock);
+        mut fd := ffi_sys::FdOut { val: -1 };
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_sys::borg_ipc_connect(p.cstr(), &mut fd);
+        }
+        if (rc != 0) || (fd.val < 0) {
+            unsafe {
+                ffi_client::borg_client_transport_failed(self.c, gen, ffi_client::BorgTransportError::Io.u32(), now());
+            }
+            return;
+        }
+        unsafe {
+            ffi_sys::borg_ipc_set_nonblocking(fd.val, 1);
+        }
+        self.fd = fd.val;
+        unsafe {
+            ffi_client::borg_client_transport_connected(self.c, gen, now());
+        }
+    }
+
+    // One client round: events (dial/close), transmit, receive, timers.
+    fn pump(&mut self) {
+        t := now();
+        mut ev: ffi_client::BorgClientEvent;
+        loop {
+            mut rc: i32 = 0;
+            unsafe {
+                rc = ffi_client::borg_client_poll_event(self.c, &mut ev);
+            }
+            if rc != 0 {
+                break;
+            }
+            e := tui_app::event_from_ffi(&ev);
+            if e.type == ffi_client::BorgEventType::Dial.u32() {
+                self.dial(e.link_gen);
+            } else if e.type == ffi_client::BorgEventType::CloseTransport.u32() {
+                self.close_fd();
+            } else {
+                self.events.push(e);
+            }
+        }
+        if self.fd >= 0 {
+            mut buf := u8[0; ffi_client::BORG_CLIENT_MAX_UNIT];
+            loop {
+                mut n := ffi_client::SizeOut { val: 0 };
+                mut rc: i32 = 0;
+                unsafe {
+                    rc = ffi_client::borg_client_poll_transmit(self.c, t, &mut buf, &mut n);
+                }
+                if rc != 0 {
+                    break;
+                }
+                unsafe {
+                    ffi_sys::borg_tty_write_all(self.fd, &buf[..n.val]);
+                }
+            }
+            mut rbuf := u8[0; 65536];
+            loop {
+                s := net_tunnel::TcpStream { fd: self.fd.wrap_i32() };
+                r := s.read(&mut rbuf);
+                if r.st == .Ok {
+                    unsafe {
+                        ffi_client::borg_client_transport_recv(self.c, self.gen, &rbuf[..r.n], now());
+                    }
+                } else if (r.st == .Eof) || (r.st == .Error) {
+                    unsafe {
+                        ffi_client::borg_client_transport_failed(self.c, self.gen, ffi_client::BorgTransportError::Io.u32(), now());
+                    }
+                    self.close_fd();
+                    break;
+                } else {
+                    break;
+                }
+            }
+        }
+        mut at: u64 = 0;
+        unsafe {
+            at = ffi_client::borg_client_next_deadline_ms(self.c);
+        }
+        if at <= now() {
+            unsafe {
+                ffi_client::borg_client_tick(self.c, now());
+            }
+        }
+    }
+
+    fn ready(&self) -> bool {
+        mut r: i32 = 0;
+        unsafe {
+            r = ffi_client::borg_client_ready(self.c);
+        }
+        r == 1
+    }
+
+    fn count(&self, type: ffi_client::BorgEventType) -> u64 {
+        mut n: u64 = 0;
+        for e in &self.events {
+            if e.type == type.u32() {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    fn ack_for(&self, cmd: &[u8]) -> tui_app::ClientEvent? {
+        for e in &self.events {
+            if (e.type == ffi_client::BorgEventType::CommandAck.u32()) && (e.cmd_id[..] == cmd) {
+                return Some(clone_ev(e));
+            }
+        }
+        None
+    }
+
+    fn free(&mut self) {
+        unsafe {
+            ffi_client::borg_client_stop(self.c, now());
+        }
+        self.pump();
+        self.close_fd();
+        unsafe {
+            ffi_client::borg_client_free(self.c);
+        }
+        self.c = 0;
+    }
+}
+
+fn clone_ev(e: &tui_app::ClientEvent) -> tui_app::ClientEvent {
+    mut o := tui_app::ClientEvent::new(e.type);
+    o.state = e.state;
+    o.status = e.status;
+    o.kind = e.kind;
+    o.ack_status = e.ack_status;
+    o.seq = e.seq;
+    o.block_id = e.block_id;
+    o.turn_id = e.turn_id;
+    o.session_id = e.session_id.copy();
+    o.approval_id = e.approval_id.copy();
+    o.cmd_id = e.cmd_id.copy();
+    o.result_id = e.result_id.copy();
+    o.capnp = e.capnp.copy();
+    o
+}
+
+// Steps the client and the daemon together for at most `ms`.
+fn spin(c: &mut Client, d: &mut rt_daemon::Daemon, ms: u64) {
+    deadline := now() + ms;
+    while now() < deadline {
+        c.pump();
+        d.step(5);
+    }
+}
+
+fn spin_until_ack(c: &mut Client, d: &mut rt_daemon::Daemon, cmd: &[u8], ms: u64) -> tui_app::ClientEvent? {
+    deadline := now() + ms;
+    while now() < deadline {
+        c.pump();
+        d.step(5);
+        c.pump();
+        if let Some(e) = c.ack_for(cmd) {
+            return Some(e);
+        }
+    }
+    None
+}
+
+fn spin_until_ready(c: &mut Client, d: &mut rt_daemon::Daemon, ms: u64) -> bool {
+    deadline := now() + ms;
+    while now() < deadline {
+        c.pump();
+        d.step(5);
+        if c.ready() {
+            c.pump();
+            return true;
+        }
+    }
+    false
+}
+
+// Steps until the session's turn ends (or `ms`).
+fn spin_until_idle(c: &mut Client, d: &mut rt_daemon::Daemon, si: u64, ms: u64) -> bool {
+    deadline := now() + ms;
+    while now() < deadline {
+        c.pump();
+        d.step(5);
+        c.pump();
+        if !d.session_busy(si) {
+            spin(c, d, 100);
+            return true;
+        }
+    }
+    false
+}
+
+fn block_text(capnp: &[u8]) -> u8[] {
+    m := borg_proto::RenderBlockCommit::decode(1, capnp) ?? return u8[];
+    b := borg_types::Block::read(&m.block());
+    match b {
+        .Markdown(t) => {
+            return t.bytes().copy();
+        },
+        .Notice(n) => {
+            return n.text.bytes().copy();
+        },
+        .ToolCall(tc) => {
+            return tc.summary.bytes().copy();
+        },
+        _ => {
+            return u8[];
+        }
+    }
+}
+
+fn commit_texts(c: &Client) -> u8[] {
+    mut out := u8[];
+    for e in &c.events {
+        if (e.type == ffi_client::BorgEventType::RenderBlockCommit.u32()) && (e.capnp.len() > 0) {
+            out.append(&block_text(&e.capnp));
+            out.push(10);
+        }
+    }
+    out
+}
+
+fn new_cmd() -> u8[] {
+    tui_app::new_cmd_id(rt_daemon::wall_ms())
+}
+
+fn create_session(c: &mut Client, d: &mut rt_daemon::Daemon, cwd: &str, provider: &str, model: &str) -> u8[] {
+    mut cmd := u8[0; 16];
+    cw := ffi_client::cstring(cwd.bytes());
+    title := ffi_client::cstring(b"e2e");
+    prov := ffi_client::cstring(provider.bytes());
+    mo := ffi_client::cstring(model.bytes());
+    unsafe {
+        ffi_client::borg_client_create_session(c.c, cw.cptr(), title.cptr(), prov.cptr(), mo.cptr(), CPtr::null(), now(), cmd.cptr_mut());
+    }
+    ack := spin_until_ack(c, d, &cmd, 5000) ?? return u8[];
+    ack.result_id.copy()
+}
+
+fn subscribe(c: &mut Client, d: &mut rt_daemon::Daemon, sid: &[u8]) -> bool {
+    before := c.count(.SnapshotApplied);
+    unsafe {
+        ffi_client::borg_client_subscribe(c.c, sid.cptr(), 1, 0, now());
+    }
+    deadline := now() + 5000;
+    while now() < deadline {
+        c.pump();
+        d.step(5);
+        c.pump();
+        if c.count(.SnapshotApplied) > before {
+            return true;
+        }
+    }
+    false
+}
+
+fn send_prompt(c: &mut Client, sid: &[u8], text: &[u8]) -> u8[] {
+    mut cmd := u8[0; 16];
+    t := ffi_client::cstring(text);
+    unsafe {
+        ffi_client::borg_client_send_prompt(c.c, sid.cptr(), t.cstr(), CPtr::null(), 0, now(), cmd.cptr_mut());
+    }
+    cmd
+}
+
+fn approval_of(c: &Client, skip: u64) -> (u8[], u8[])? {
+    mut seen: u64 = 0;
+    for e in &c.events {
+        if (e.type == ffi_client::BorgEventType::ApprovalRequested.u32()) && (e.capnp.len() > 0) {
+            if seen < skip {
+                seen += 1;
+                continue;
+            }
+            m := borg_proto::ApprovalRequested::decode(0, &e.capnp) ?? return None;
+            return Some((own(m.approval_id()), own(m.confirmation_token())));
+        }
+    }
+    None
+}
+
+fn spin_until_approval(c: &mut Client, d: &mut rt_daemon::Daemon, skip: u64, ms: u64) -> (u8[], u8[])? {
+    deadline := now() + ms;
+    while now() < deadline {
+        c.pump();
+        d.step(5);
+        c.pump();
+        if let Some(a) = approval_of(c, skip) {
+            return Some(a);
+        }
+    }
+    None
+}
+
+fn approve(c: &mut Client, sid: &[u8], aid: &[u8], token: &[u8]) -> u8[] {
+    mut cmd := u8[0; 16];
+    unsafe {
+        ffi_client::borg_client_approve_action(c.c, sid.cptr(), aid.cptr(), borg_proto::APPROVAL_DECISION_APPROVE_ONCE.u32(), token, CPtr::null(), now(), cmd.cptr_mut());
+    }
+    cmd
+}
+
+
+fn ack_status(a: tui_app::ClientEvent?) -> u32 {
+    if let Some(e) = a {
+        return e.ack_status;
+    }
+    99
+}
+
+struct Rpc {
+    fd: i64,
+    buf: u8[]
+}
+
+fn rpc_open(sock: &str) -> Rpc {
+    p := ffi_client::cstring(sock.bytes());
+    mut fd := ffi_sys::FdOut { val: -1 };
+    unsafe {
+        ffi_sys::borg_ipc_connect(p.cstr(), &mut fd);
+        ffi_sys::borg_ipc_set_nonblocking(fd.val, 1);
+    }
+    Rpc { fd: fd.val, buf: u8[] }
+}
+
+fn rpc_call(r: &mut Rpc, c: &mut Client, d: &mut rt_daemon::Daemon, id: u64, method: &str, params: json::Value) -> json::Value {
+    mut line := json::to_text(&rt_daemon::jobj(json::Member[rt_daemon::jm("id", rt_daemon::jint(id)), rt_daemon::jm("method", rt_daemon::jstr(method.bytes())), rt_daemon::jm("params", params)]));
+    line.append("\n");
+    unsafe {
+        ffi_sys::borg_tty_write_all(r.fd, line.bytes());
+    }
+    deadline := now() + 5000;
+    mut chunk := u8[0; 65536];
+    while now() < deadline {
+        c.pump();
+        d.step(5);
+        s := net_tunnel::TcpStream { fd: r.fd.wrap_i32() };
+        rd := s.read(&mut chunk);
+        if rd.st == .Ok {
+            r.buf.append(&chunk[..rd.n]);
+        }
+        loop {
+            mut nl: u64 = 0;
+            mut found := false;
+            for k, b in &r.buf {
+                if b == 10 {
+                    nl = k;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                break;
+            }
+            one := r.buf[..nl].copy();
+            r.buf = r.buf[nl + 1..].copy();
+            v := prov_types::parse_json(&one) ?? continue;
+            if rt_daemon::jget_u64(&v, b"id", 0) == id {
+                return v;
+            }
+        }
+    }
+    json::Value::Null
+}
+
+fn start_script(path: &str, args: &string[]) -> (prov_router::Child, json::Value) {
+    mut argv := string[];
+    argv.push("python3".to_string());
+    argv.push(path.to_string());
+    for a in args {
+        argv.push(a.bytes().text());
+    }
+    mut child := prov_router::spawn_child(&argv, b"")!;
+    line := child.read_line(20000) ?? "".to_string();
+    (child, prov_types::parse_json(line.bytes()) ?? json::Value::Null)
+}
+
+fn write_text(path: &str, text: &str) {
+    fs::create_dir_all(&path.bytes()[..dir_len(path.bytes())]) ?? ();
+    fs::write(path.bytes(), text.bytes()) ?? ();
+}
+
+fn dir_len(p: &[u8]) -> u64 {
+    mut end: u64 = 0;
+    for k in p.len() {
+        if p[k] == 47 {
+            end = k;
+        }
+    }
+    end
+}
+
+fn spin_until(c: &mut Client, d: &mut rt_daemon::Daemon, turns: u64, ms: u64) -> bool {
+    deadline := now() + ms;
+    while now() < deadline {
+        c.pump();
+        d.step(5);
+        c.pump();
+        if d.turns_completed >= turns {
+            mut busy := false;
+            for si in d.session_count() {
+                if d.session_busy(si) {
+                    busy = true;
+                }
+            }
+            if !busy {
+                spin(c, d, 50);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn result_text(v: &json::Value) -> string {
+    if let Some(r) = v.get(b"result") {
+        return json::to_text(r);
+    }
+    "".to_string()
+}
+
+fn delta_node(capnp: &[u8]) -> (bool, u16, u8[]) {
+    m := borg_proto::SubagentTreeDelta::decode(2, capnp) ?? return (false, 0, u8[]);
+    list := m.upserts();
+    if list.len() == 0 {
+        return (false, 0, u8[]);
+    }
+    node := list.get(0);
+    (true, node.state().u16(), own(node.name_bytes()))
+}
+
+fn tree_deltas(c: &Client) -> (u64, bool, u8[]) {
+    mut n: u64 = 0;
+    mut saw_running := false;
+    mut last := u8[];
+    for e in &c.events {
+        if (e.type == ffi_client::BorgEventType::SubagentTreeDelta.u32()) && (e.capnp.len() > 0) {
+            (ok, state, name) := delta_node(&e.capnp);
+            if ok {
+                n += 1;
+                if state == borg_proto::TURN_STATE_RUNNING {
+                    saw_running = true;
+                }
+                last = name;
+            }
+        }
+    }
+    (n, saw_running, last)
+}
+
+// ---- scripts the suite runs ---------------------------------------------------------------------
+
+fn display_script() -> &'static str {
+    "import json, os, socket, sys, threading\npath, log = sys.argv[1], sys.argv[2]\nsrv = socket.socket(socket.AF_UNIX)\nsrv.bind(path)\nsrv.listen(4)\nthreading.Thread(target=lambda: (sys.stdin.read(), os._exit(0)), daemon=True).start()\nprint(json.dumps({\"ready\": True}), flush=True)\nwins = [{\"id\": 1, \"title\": \"Delete account\", \"app_id\": \"bank\", \"pid\": 11, \"bounds\": {\"x\": 0, \"y\": 0, \"width\": 400, \"height\": 600}, \"focused\": False},\n        {\"id\": 2, \"title\": \"Notes\", \"app_id\": \"notes\", \"pid\": 12, \"bounds\": {\"x\": 400, \"y\": 0, \"width\": 400, \"height\": 600}, \"focused\": True}]\nwhile True:\n    conn, _ = srv.accept()\n    f = conn.makefile(\"rwb\")\n    for line in f:\n        req = json.loads(line)\n        op = req.get(\"op\")\n        with open(log, \"a\") as out:\n            out.write(json.dumps(req) + \"\\n\")\n        if op == \"info\":\n            res = {\"width\": 800, \"height\": 600, \"hardware\": False}\n        elif op == \"windows\":\n            res = {\"windows\": wins}\n        else:\n            res = {}\n        f.write((json.dumps({\"ok\": True, \"result\": res}) + \"\\n\").encode())\n        f.flush()\n"
+}
+
+fn provider_script() -> &'static str {
+    "import json, sys, threading, http.server\nTOOL, ARGS = sys.argv[1], json.loads(sys.argv[2])\nclass H(http.server.BaseHTTPRequestHandler):\n    protocol_version = \"HTTP/1.1\"\n    def log_message(self, *a):\n        pass\n    def do_POST(self):\n        n = int(self.headers.get(\"content-length\") or 0)\n        body = json.loads(self.rfile.read(n) or b\"{}\")\n        msgs = body.get(\"messages\") or []\n        last = msgs[-1] if msgs else {}\n        blocks = last.get(\"content\") if isinstance(last.get(\"content\"), list) else []\n        results = [b for b in blocks if isinstance(b, dict) and b.get(\"type\") == \"tool_result\"]\n        if results:\n            content = [{\"type\": \"text\", \"text\": \"Tool said: \" + json.dumps(results[0].get(\"content\"))[:300]}]\n            stop = \"end_turn\"\n        else:\n            content = [{\"type\": \"tool_use\", \"id\": \"toolu_cua1\", \"name\": TOOL, \"input\": ARGS}]\n            stop = \"tool_use\"\n        out = []\n        def ev(name, data):\n            out.append(\"event: %s\\ndata: %s\\n\\n\" % (name, json.dumps(data)))\n        ev(\"message_start\", {\"type\": \"message_start\", \"message\": {\"id\": \"msg_s\", \"type\": \"message\", \"role\": \"assistant\", \"model\": body.get(\"model\"), \"content\": [], \"stop_reason\": None, \"stop_sequence\": None, \"usage\": {\"input_tokens\": 1, \"output_tokens\": 1}}})\n        for i, b in enumerate(content):\n            if b[\"type\"] == \"text\":\n                ev(\"content_block_start\", {\"type\": \"content_block_start\", \"index\": i, \"content_block\": {\"type\": \"text\", \"text\": \"\"}})\n                ev(\"content_block_delta\", {\"type\": \"content_block_delta\", \"index\": i, \"delta\": {\"type\": \"text_delta\", \"text\": b[\"text\"]}})\n            else:\n                ev(\"content_block_start\", {\"type\": \"content_block_start\", \"index\": i, \"content_block\": {\"type\": \"tool_use\", \"id\": b[\"id\"], \"name\": b[\"name\"], \"input\": {}}})\n                ev(\"content_block_delta\", {\"type\": \"content_block_delta\", \"index\": i, \"delta\": {\"type\": \"input_json_delta\", \"partial_json\": json.dumps(b[\"input\"])}})\n            ev(\"content_block_stop\", {\"type\": \"content_block_stop\", \"index\": i})\n        ev(\"message_delta\", {\"type\": \"message_delta\", \"delta\": {\"stop_reason\": stop, \"stop_sequence\": None}, \"usage\": {\"output_tokens\": 5}})\n        ev(\"message_stop\", {\"type\": \"message_stop\"})\n        data = \"\".join(out).encode()\n        self.send_response(200)\n        self.send_header(\"content-type\", \"text/event-stream\")\n        self.send_header(\"content-length\", str(len(data)))\n        self.send_header(\"connection\", \"close\")\n        self.end_headers()\n        self.wfile.write(data)\nsrv = http.server.ThreadingHTTPServer((\"127.0.0.1\", 0), H)\nprint(json.dumps({\"url\": \"http://127.0.0.1:%d\" % srv.server_address[1]}), flush=True)\nthreading.Thread(target=srv.serve_forever, daemon=True).start()\nsys.stdin.read()\n"
+}
+
+// ---- 1: agent.toml + web_search -------------------------------------------------------------------
+
+fn test_config_search(t: &mut Tally, mock: &str) {
+    root := tmp_root("config");
+    write_text(&f"{root}/cfg/agent.toml", "provider = \"claude\"\nmodel = \"model-from-config\"\n\n[compaction]\nidle_min_context_tokens = 123456\n\n[search]\nbackend = \"exa\"\nexa_api_key = \"exa-key-from-config\"\n");
+    write_text(&f"{root}/ws/.borg/agent.toml", "[compaction]\nafter_answer = true\n");
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.provider = "".to_string();
+    cfg.model = "".to_string();
+    cfg.search_base = mock.to_string();
+    mut d := rt_daemon::Daemon::start(cfg)!;
+    check(t, (d.cfg.provider == "claude") && (d.cfg.model == "model-from-config"), "config: default provider/model come from agent.toml when no flag set them");
+    check(t, d.settings.compaction.idle_min_context_tokens == 123456, "config: user [compaction] threshold loaded");
+    check(t, d.settings.compaction.after_answer, "config: project agent.toml overlays the user's [compaction]");
+    raw := new_cmd();
+    si := d.create_session(&raw, f"{root}/ws".bytes(), b"cfg", b"", b"")!;
+    (ok, out) := d.dispatch_tool(si, b"web_search", b"{\"query\":\"grail language\",\"max_results\":3,\"include_domains\":[\"example.org\"]}");
+    check(t, ok && contains(out.bytes(), b"\"backend\":\"exa\""), f"search: Exa backend keyed from agent.toml answered ({out})");
+    check(t, (count_of(out.bytes(), b"\"url\":") == 3) && contains(out.bytes(), b"example.org"), "search: max_results and include_domains honoured");
+    (ok2, out2) := d.dispatch_tool(si, b"web_search", b"{\"query\":\"   \"}");
+    check(t, !ok2 && contains(out2.bytes(), b"empty"), "search: an empty query is refused before any request");
+    d.shutdown();
+
+    bad := tmp_root("badcfg");
+    write_text(&f"{bad}/cfg/agent.toml", "[compaction\nafter_answer = 1\n");
+    started := match rt_daemon::Daemon::start(daemon_cfg(&bad, mock)) {
+        x: rt_daemon::Daemon => {
+            mut dd := x;
+            dd.shutdown();
+            true
+        },
+        e: rt_daemon::DaemonError => false
+    };
+    check(t, !started, "config: a malformed agent.toml stops the daemon from starting");
+    rm_rf(root.bytes());
+    rm_rf(bad.bytes());
+}
+
+// ---- 2: computer_use and the human confirmation gate --------------------------------------------
+
+fn buttons(log: &str) -> u64 {
+    count_of(&(fs::read(log.bytes()) ?? u8[]), b"\"op\": \"button\"")
+}
+
+fn test_cua(t: &mut Tally) {
+    root := tmp_root("cua");
+    fs::write(f"{root}/display.py".bytes(), display_script().bytes()) ?? ();
+    fs::write(f"{root}/provider.py".bytes(), provider_script().bytes()) ?? ();
+    sock := f"{root}/display.sock";
+    log := f"{root}/display.log";
+    (dchild, ready) := start_script(&f"{root}/display.py", &string[sock.bytes().text(), log.bytes().text()]);
+    mut disp := dchild;
+    check(t, rt_daemon::jget_bool(&ready, b"ready"), "cua: fake borg-display listening");
+    (pchild, pinfo) := start_script(&f"{root}/provider.py", &string["computer_use".to_string(), "{\"op\":\"pointer_click\",\"x\":100,\"y\":100}".to_string()]);
+    mut prov := pchild;
+    mut cfg := daemon_cfg(&root, &prov_types::text_of(&pinfo, b"url"));
+    cfg.cua_socket = sock.bytes().text();
+    mut d := rt_daemon::Daemon::start(cfg)!;
+    mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
+    c.start();
+    check(t, spin_until_ready(&mut c, &mut d, 10000), "cua: client online");
+    sid := create_session(&mut c, &mut d, &f"{root}/ws", "claude", "mock-model");
+    si := d.session_index(&sid) ?? 0;
+    subscribe(&mut c, &mut d, &sid);
+
+    lw := d.request_tool(si, b"computer_use", b"{\"op\":\"list_windows\"}");
+    check(t, lw.ok && !lw.pending && contains(lw.content.bytes(), b"Delete account"), f"cua: list_windows runs ungated on the private display ({lw.content})");
+    (bok, bout) := d.dispatch_tool(si, b"computer_use", b"{\"op\":\"pointer_click\",\"x\":100,\"y\":100}");
+    check(t, !bok && contains(bout.bytes(), b"requires human confirmation") && (buttons(&log) == 0), f"cua: ungated dispatch of a consequential click fails closed ({bout})");
+    (cok, cout) := d.dispatch_tool(si, b"python", b"{\"code\":\"borg.computer_use(op='pointer_click', x=100, y=100)\"}");
+    check(t, !cok && contains(cout.bytes(), b"approval") && (buttons(&log) == 0), f"cua: Code Mode cannot click a consequential control ({cout})");
+
+    // Model turn: the provider asks to click "Delete account".
+    send_prompt(&mut c, &sid, b"close my account");
+    approval := spin_until_approval(&mut c, &mut d, 0, 15000);
+    check(t, approval.is_some() && (d.pending_approvals(si) == 1), "cua: the model's consequential click raised ApprovalRequested");
+    (aid, token) := approval ?? (u8[], u8[]);
+    check(t, buttons(&log) == 0, "cua: nothing reached the seat before approval");
+    mut wrong := token.copy();
+    if wrong.len() == 32 {
+        wrong[5] = wrong[5] ^ 128;
+    }
+    bad := approve(&mut c, &sid, &aid, &wrong);
+    check(t, ack_status(spin_until_ack(&mut c, &mut d, &bad, 5000)) == borg_proto::ACK_STATUS_REJECTED.u32(), "cua: tampered token rejected");
+    empty := approve(&mut c, &sid, &aid, b"");
+    check(t, ack_status(spin_until_ack(&mut c, &mut d, &empty, 3000)) != borg_proto::ACK_STATUS_ACCEPTED.u32(), "cua: missing token not accepted");
+    check(t, (d.pending_approvals(si) == 1) && (buttons(&log) == 0), "cua: still pending and nothing clicked after bad tokens");
+    good := approve(&mut c, &sid, &aid, &token);
+    check(t, ack_status(spin_until_ack(&mut c, &mut d, &good, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "cua: exact HMAC token accepted");
+    check(t, spin_until_idle(&mut c, &mut d, si, 15000), "cua: turn resumed and completed");
+    clicked := buttons(&log);
+    check(t, clicked == 2, f"cua: the approved click pressed and released once ({clicked})");
+    texts := commit_texts(&c);
+    check(t, contains(&texts, b"Tool said:") && contains(&texts, b"computer_use"), "cua: click result returned to the model");
+    replay := approve(&mut c, &sid, &aid, &token);
+    check(t, ack_status(spin_until_ack(&mut c, &mut d, &replay, 5000)) != borg_proto::ACK_STATUS_ACCEPTED.u32(), "cua: replayed token not accepted");
+    spin(&mut c, &mut d, 100);
+    check(t, buttons(&log) == clicked, "cua: replay did not click again");
+
+    // Outside a turn: the same gate, resolved by the same token flow.
+    rq := d.request_tool(si, b"computer_use", b"{\"op\":\"pointer_click\",\"x\":120,\"y\":90}");
+    check(t, rq.pending && (rq.approval_id.len() == 16), "cua: a direct consequential click waits for the human");
+    a2 := spin_until_approval(&mut c, &mut d, 1, 5000);
+    (aid2, token2) := a2 ?? (u8[], u8[]);
+    check(t, aid2 == rq.approval_id, "cua: ApprovalRequested names the direct call");
+    ok2 := approve(&mut c, &sid, &aid2, &token2);
+    check(t, ack_status(spin_until_ack(&mut c, &mut d, &ok2, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "cua: direct approval accepted");
+    res := d.tool_result(&aid2);
+    check(t, res.is_some() && (buttons(&log) == clicked + 2), "cua: approved direct click executed once");
+    free := d.request_tool(si, b"computer_use", b"{\"op\":\"pointer_click\",\"x\":500,\"y\":100}");
+    check(t, free.ok && !free.pending && (buttons(&log) == clicked + 4), "cua: clicking a harmless window needs no approval");
+    chord := d.request_tool(si, b"computer_use", b"{\"op\":\"key\",\"keys\":\"ctrl+enter\"}");
+    check(t, chord.pending, "cua: a submit chord is gated even on the private display");
+
+    c.free();
+    d.shutdown();
+    disp.close(2000);
+    prov.close(2000);
+    rm_rf(root.bytes());
+}
+
+// ---- 3: extensions and skills ---------------------------------------------------------------------
+
+fn test_extensions(t: &mut Tally, mock: &str) {
+    root := tmp_root("ext");
+    ext := f"{root}/ws/.borg/extensions/demo";
+    write_text(&f"{ext}/blu.toml", "manifest_version = 1\nid = \"demo\"\nversion = \"0.1.0\"\nruntime_access = \"trusted\"\nskill_roots = [\"skills\"]\n\n[workflows.echo]\nentrypoint = \"echo.py\"\nruntime = \"python\"\n\n[api.tools.echo]\nworkflow = \"echo\"\ndescription = \"Echo the text argument back\"\neffect = \"pure\"\n");
+    write_text(&f"{ext}/echo.py", "import json, os\na = json.loads(os.environ[\"BORG_TOOL_ARGS\"])\nprint(json.dumps({\"echo\": a.get(\"text\"), \"ext\": os.environ[\"BORG_EXTENSION_ID\"], \"cwd\": os.getcwd()}))\n");
+    write_text(&f"{ext}/skills/demo-skill/SKILL.md", "---\nname: demo-skill\ndescription: Demo skill shipped by the demo extension\n---\nDo the demo.\n");
+    write_text(&f"{root}/ws/.borg/extensions/broken/blu.toml", "manifest_version = 7\n");
+    write_text(&f"{root}/ws/.borg/skills/proj-skill/SKILL.md", "---\nname: proj-skill\ndescription: Project skill\n---\nBody.\n");
+    uext := f"{root}/home/.config/borg/extensions/userext";
+    write_text(&f"{uext}/blu.toml", "manifest_version = 1\nid = \"userext\"\nversion = \"1.0.0\"\n\n[workflows.ping]\nentrypoint = \"ping.py\"\nruntime = \"python\"\n\n[api.tools.ping]\nworkflow = \"ping\"\ndescription = \"Answer pong\"\n");
+    write_text(&f"{uext}/ping.py", "print(\"pong\")\n");
+    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
+    names := d.tool_names();
+    mut has_echo := false;
+    mut has_ping := false;
+    for n in &names {
+        has_echo = has_echo || (n == "ext__demo__echo");
+        has_ping = has_ping || (n == "ext__userext__ping");
+    }
+    check(t, has_echo && has_ping, "ext: project and user extension tools registered in the static prefix");
+    notes := d.prompt_notes();
+    check(t, contains(notes.bytes(), b"demo-skill") && contains(notes.bytes(), b"proj-skill"), "ext: extension and project skills summarised in the prefix");
+    raw := new_cmd();
+    si := d.create_session(&raw, f"{root}/ws".bytes(), b"ext", b"", b"")!;
+    (ok, out) := d.dispatch_tool(si, b"ext__demo__echo", b"{\"text\":\"hi there\"}");
+    check(t, ok && contains(out.bytes(), b"\"echo\":\"hi there\"") && contains(out.bytes(), f"{root}/ws".bytes()), f"ext: workflow ran in the session directory with its arguments ({out})");
+    (pok, pout) := d.dispatch_tool(si, b"ext__userext__ping", b"{}");
+    check(t, pok && contains(pout.bytes(), b"pong"), "ext: user extension workflow ran");
+    mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
+    c.start();
+    spin_until_ready(&mut c, &mut d, 10000);
+    mut r := rpc_open(&f"{root}/run/borgd.sock");
+    lst := rpc_call(&mut r, &mut c, &mut d, 1, "extensions.list", rt_daemon::jobj(json::Member[]));
+    text := result_text(&lst);
+    check(t, contains(text.bytes(), b"\"id\":\"broken\"") && contains(text.bytes(), b"manifest_version") && (count_of(text.bytes(), b"\"active\":true") == 2), f"ext: extensions.list reports active packages and the broken one's reason ({text})");
+    mut grown := "manifest_version = 1\nid = \"demo\"\nversion = \"0.1.0\"\nruntime_access = \"trusted\"\nskill_roots = [\"skills\"]\n\n[workflows.echo]\nentrypoint = \"echo.py\"\nruntime = \"python\"\n\n[api.tools.echo]\nworkflow = \"echo\"\ndescription = \"Echo the text argument back\"\neffect = \"pure\"\n".to_string();
+    grown.append("\n[api.tools.shout]\nworkflow = \"echo\"\ndescription = \"Echo again, louder\"\neffect = \"pure\"\n");
+    fs::write(f"{ext}/blu.toml".bytes(), grown.bytes()) ?? ();
+    rl := rpc_call(&mut r, &mut c, &mut d, 2, "extensions.reload", rt_daemon::jobj(json::Member[]));
+    check(t, contains(result_text(&rl).bytes(), b"ext__demo__shout"), "ext: extensions.reload picked up the new tool");
+    mut after := false;
+    for n in &d.tool_names() {
+        after = after || (n == "ext__demo__shout");
+    }
+    check(t, after, "ext: reloaded tool is offered to the model");
+    (cok, cout) := d.dispatch_tool(si, b"python", b"{\"code\":\"r = borg.ext__demo__shout(text='from cell')\\nexts = borg.list_extensions()\\n[r['echo'], len(exts['extensions'])]\"}");
+    check(t, cok && contains(cout.bytes(), b"from cell") && contains(cout.bytes(), b"3]"), f"ext: Code Mode calls extension tools and list_extensions ({cout})");
+    unsafe {
+        ffi_sys::borg_fd_close(r.fd);
+    }
+    c.free();
+    d.shutdown();
+    rm_rf(root.bytes());
+}
+
+// ---- 4: Code Mode bridge and undo capture -----------------------------------------------------------
+
+fn test_codemode(t: &mut Tally, mock: &str) {
+    root := tmp_root("code");
+    notes := f"{root}/ws/notes.txt";
+    made := f"{root}/ws/made.txt";
+    fs::write(notes.bytes(), b"original\n") ?? ();
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.search_base = mock.to_string();
+    cfg.env.push(hdr("EXA_API_KEY", "exa-env-key"));
+    mut d := rt_daemon::Daemon::start(cfg)!;
+    raw := new_cmd();
+    si := d.create_session(&raw, f"{root}/ws".bytes(), b"code", b"", b"")!;
+    code := "borg.write('made.txt', 'from code mode' + chr(10))\\nborg.edit('notes.txt', 'original', 'changed')\\ns = borg.web_search(query='code mode search', max_results=2)\\ng = borg.create_goal(objective='ship wave 5d')\\np = borg.update_plan(plan=[{'content': 'wire tools', 'status': 'in_progress'}])\\n[s['backend'], len(s['results']), g['goal']['status'], p['revision'], borg.get_goal()['goal']['objective']]";
+    mut body := "{\"code\":\"".to_string();
+    body.append(code);
+    body.append("\"}");
+    (ok, out) := d.dispatch_tool(si, b"python", body.bytes());
+    check(t, ok && contains(out.bytes(), b"exa") && contains(out.bytes(), b"active") && contains(out.bytes(), b"ship wave 5d"), f"codemode: cell reached web_search, goals and plans through the daemon ({out})");
+    check(t, ((fs::read(made.bytes()) ?? u8[]) == b"from code mode\n") && ((fs::read(notes.bytes()) ?? u8[]) == b"changed\n"), "codemode: cell wrote and edited workspace files");
+    (u1, w1) := d.undo_redo(si, false);
+    check(t, u1 && ((fs::read(notes.bytes()) ?? u8[]) == b"original\n") && !fs::exists(made.bytes()), f"codemode: CAS undo restored the edit and removed the created file ({w1.text()})");
+    (r1, w2) := d.undo_redo(si, true);
+    check(t, r1 && ((fs::read(notes.bytes()) ?? u8[]) == b"changed\n") && ((fs::read(made.bytes()) ?? u8[]) == b"from code mode\n"), f"codemode: redo reapplied both files ({w2.text()})");
+    d.shutdown();
+    rm_rf(root.bytes());
+}
+
+// ---- 5: subagent teams, goals, plans and watchers ------------------------------------------------
+
+fn spawn_frame(sid: &[u8], cmd: &[u8], name: &[u8], prompt: &[u8]) -> u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::SpawnSubagentBuilder::init_root(&mut b)!;
+    m.set_client_cmd_id(&mut b, cmd)!;
+    m.set_session_id(&mut b, sid)!;
+    m.set_task_name(&mut b, name)!;
+    m.set_prompt(&mut b, prompt)!;
+    b.finish(borg_proto::Kind::SpawnSubagent.u8().u64())!;
+    b.bytes().copy()
+}
+
+fn tool(d: &mut rt_daemon::Daemon, si: u64, name: &str, args: &str) -> (bool, string) {
+    d.dispatch_tool(si, name.bytes(), args.bytes())
+}
+
+fn test_team(t: &mut Tally, mock: &str) {
+    root := tmp_root("team");
+    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
+    mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
+    c.start();
+    check(t, spin_until_ready(&mut c, &mut d, 10000), "team: client online");
+    sid := create_session(&mut c, &mut d, &f"{root}/ws", "claude", "mock-model");
+    pi := d.session_index(&sid) ?? 0;
+    subscribe(&mut c, &mut d, &sid);
+
+    (ok, out) := tool(&mut d, pi, "spawn_agent", "{\"task_name\":\"worker1\",\"message\":\"summarise the repo\"}");
+    check(t, ok && contains(out.bytes(), b"/root/worker1"), f"team: spawn_agent created /root/worker1 ({out})");
+    doc := prov_types::parse_json(out.bytes()) ?? json::Value::Null;
+    craw := rt_daemon::parse_uuid_text(rt_daemon::jget_str(&doc, b"session_id").bytes()) ?? u8[];
+    ci := d.session_index(&craw) ?? 0;
+    check(t, (ci != pi) && d.session_busy(ci), "team: the child session runs its own turn");
+    (wok, wout) := tool(&mut d, pi, "list_watchers", "{}");
+    check(t, wok && contains(wout.bytes(), b"/root/worker1"), "team: the parent watches its child");
+    check(t, spin_until(&mut c, &mut d, 2, 20000), "team: child turn finished and woke the parent's turn");
+    (n, running, last) := tree_deltas(&c);
+    check(t, (n >= 3) && running && (last == b"/root/worker1"), f"team: SubagentTreeDelta streamed spawn, running and idle ({n})");
+    texts := commit_texts(&c);
+    check(t, contains(&texts, b"[team message from /root/worker1]") && contains(&texts, b"Subagent /root/worker1 finished."), "team: completion delivered to the parent as a team message");
+    (uok, uout) := tool(&mut d, pi, "list_unread_team_messages", "{\"ack\":true}");
+    check(t, uok && contains(uout.bytes(), b"/root/worker1"), f"team: parent inbox holds the child's report ({uout})");
+    (lok, lout) := tool(&mut d, pi, "list_agents", "{}");
+    check(t, lok && contains(lout.bytes(), b"\"path\":\"/root\"") && contains(lout.bytes(), b"/root/worker1"), f"team: list_agents shows the tree ({lout})");
+    (wok2, wout2) := tool(&mut d, pi, "list_watchers", "{}");
+    check(t, wok2 && !contains(wout2.bytes(), b"/root/worker1"), "team: the child's watch settled when it went idle");
+
+    before := d.turns_completed;
+    (sok, sout) := tool(&mut d, pi, "send_message", "{\"target\":\"/root/worker1\",\"message\":\"one more thing\",\"wake\":true}");
+    check(t, sok && contains(sout.bytes(), b"message_id") && d.session_busy(ci), "team: send_message with wake started the child's turn");
+    (iok, iout) := tool(&mut d, pi, "interrupt_agent", "{\"target\":\"/root/worker1\"}");
+    check(t, iok && contains(iout.bytes(), b"\"interrupted\":true") && !d.session_busy(ci), f"team: interrupt_agent cancelled the child's turn ({iout})");
+    spin_until(&mut c, &mut d, before + 2, 20000);
+
+    want := d.turns_completed + 2;
+    cmd := new_cmd();
+    frame := spawn_frame(&sid, &cmd, b"worker2", b"say hello");
+    unsafe {
+        ffi_client::borg_client_enqueue_command(c.c, borg_proto::Kind::SpawnSubagent.u8().u32(), cmd.cptr(), &frame, now());
+    }
+    ack := spin_until_ack(&mut c, &mut d, &cmd, 5000);
+    mut child2 := u8[];
+    if let Some(a) = ack {
+        check(t, a.ack_status == borg_proto::ACK_STATUS_ACCEPTED.u32(), "team: SpawnSubagent frame accepted");
+        child2 = a.result_id.copy();
+    }
+    c2 := d.session_index(&child2);
+    check(t, c2.is_some() && (d.session_agent_path(c2 ?? 0) == "/root/worker2"), "team: SpawnSubagent ack names the new /root/worker2 session");
+    check(t, spin_until(&mut c, &mut d, want, 20000), f"team: worker2 ran and reported back ({d.turns_completed}/{want})");
+
+    (gok, gout) := tool(&mut d, pi, "create_goal", "{\"objective\":\"finish the wave\"}");
+    check(t, gok && contains(gout.bytes(), b"\"status\":\"active\""), "team: create_goal");
+    (bok, bout) := tool(&mut d, pi, "update_goal", "{\"status\":\"blocked\"}");
+    check(t, bok && contains(bout.bytes(), b"blocked"), "team: update_goal blocked");
+    (rok, rout) := tool(&mut d, pi, "update_goal", "{\"status\":\"active\"}");
+    check(t, !rok && contains(rout.bytes(), b"authorize_resume"), f"team: the model cannot resume a blocked goal ({rout})");
+    (gg, ggout) := tool(&mut d, pi, "get_goal", "{}");
+    check(t, gg && contains(ggout.bytes(), b"finish the wave") && contains(ggout.bytes(), b"blocked"), "team: get_goal");
+    (pok, pout) := tool(&mut d, pi, "update_plan", "{\"plan\":[{\"content\":\"a\",\"status\":\"pending\"},{\"content\":\"b\",\"status\":\"in_progress\"}]}");
+    check(t, pok && contains(pout.bytes(), b"\"revision\":1"), "team: update_plan revision 1");
+    (stale, _x) := tool(&mut d, pi, "update_plan", "{\"plan\":[],\"expected_revision\":7}");
+    check(t, !stale, "team: stale expected_revision refused");
+    (gp, gpout) := tool(&mut d, pi, "get_plan", "{}");
+    check(t, gp && contains(gpout.bytes(), b"in_progress") && (count_of(gpout.bytes(), b"\"content\"") == 2), "team: get_plan keeps order");
+    c.free();
+    d.shutdown();
+
+    // Restart the daemon on the same SQLite WAL dir and verify the subagent tree survives.
+    mut d2 := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
+    pi2 := d2.session_index(&sid) ?? 0;
+    (r_ok, r_out) := tool(&mut d2, pi2, "list_agents", "{}");
+    check(t, r_ok && contains(r_out.bytes(), b"\"path\":\"/root\"") && contains(r_out.bytes(), b"/root/worker1") && contains(r_out.bytes(), b"/root/worker2"), f"team: subagent tree restored across daemon restart ({r_out})");
+    d2.shutdown();
+    rm_rf(root.bytes());
+}
+
+fn main() -> u64 {
+    net_tunnel::ignore_sigpipe();
+    mut t := Tally { passed: 0, failed: 0 };
+    rr := repo_root();
+    (mock_child, mock) := start_mock(&f"{rr}/tools/mock_providers/server.py");
+    mut mc := mock_child;
+    check(&mut t, mock.len() > 0, "mock provider server started");
+    test_config_search(&mut t, &mock);
+    test_cua(&mut t);
+    test_extensions(&mut t, &mock);
+    test_codemode(&mut t, &mock);
+    test_team(&mut t, &mock);
+    mc.close(2000);
+    println(f"daemon_full_capabilities_test: {t.passed} passed, {t.failed} failed");
+    if t.failed != 0 {
+        return 1;
+    }
+    0
+}

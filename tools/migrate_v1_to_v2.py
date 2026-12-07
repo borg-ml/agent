@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Migrate a Borg v1 session journal into a Borg 2.0 durable store.
+"""Migrate a Borg v1 session journal into a Borg v0.25 durable store.
 
 Sources (read only; SQLite is opened with mode=ro):
   --v1-db PATH     the v1 SQLite journal (~/.borg/sessions.sqlite3)
@@ -30,7 +30,7 @@ Mapping
   plan          state todos -> plan_items.
   not migrated  v1 has no undo checkpoints. Credentials, auth and account
                 identities (credentials.json, provider tokens, session_model_access,
-                provider_capabilities) are never copied: Borg 2.0 keeps secrets in
+                provider_capabilities) are never copied: Borg keeps secrets in
                 the OS keychain (devices.psk_keychain_ref), so sign in again after
                 cutover and remove the v1 files once satisfied.
 
@@ -1005,7 +1005,7 @@ def main(argv=None):
     parser.add_argument(
         "--v2-dir",
         required=True,
-        help="Borg 2.0 store directory (journal.db, search.db, blobs/)",
+        help="Borg store directory (journal.db, search.db, blobs/)",
     )
     parser.add_argument(
         "--dry-run",

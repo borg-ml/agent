@@ -1,0 +1,1060 @@
+module capture_main_test;
+
+// borg-capture contract tests (docs/borg/tui_capture_contract.md §7): CLI bounds, the §7.2
+// single-instance protocol over a real control.sock (cross-process), tap/hold and burst state
+// machines including the ea17df35 slow-tap fallback, the §7.3 prompt, HUD NDJSON accepted by the
+// real borg-capture-hud, and idempotent delivery. The end-to-end cases re-run this binary as the
+// capture (`CAPTURE_TEST_ROLE=capture`) against an in-test fake borgd (`CAPTURE_TEST_ROLE=borgd`).
+
+use capture_main;
+use ffi_sys;
+use borg_proto;
+use json;
+use fs;
+use env;
+use time;
+use strings;
+use process;
+
+@move struct Tally {
+    passed: u64,
+    failed: u64
+}
+
+fn check(t: &mut Tally, ok: bool, what: &str) {
+    if ok {
+        t.passed += 1;
+    } else {
+        t.failed += 1;
+        println(f"FAIL {what}");
+    }
+    return;
+}
+
+fn args_of(items: &[&str]) -> string[] {
+    mut out := string[];
+    for s in items {
+        out.push(s.to_string());
+    }
+    out
+}
+
+fn parse_ok(items: &[&str]) -> capture_main::Cli {
+    match capture_main::parse_args(&args_of(items)) {
+        capture_main::Parsed::Ok(c) => { return c; },
+        capture_main::Parsed::Err(m) => {
+            println(f"unexpected parse error: {m}");
+            return capture_main::default_cli();
+        }
+    }
+}
+
+fn parse_fails(items: &[&str]) -> bool {
+    match capture_main::parse_args(&args_of(items)) {
+        capture_main::Parsed::Ok(c) => { return false; },
+        capture_main::Parsed::Err(m) => { return true; }
+    }
+}
+
+fn now_ms() -> u64 {
+    mut t: u64 = 0;
+    unsafe {
+        t = ffi_sys::borg_mono_ms();
+    }
+    t
+}
+
+fn wall_ms() -> u64 {
+    mut t: i64 = 0;
+    unsafe {
+        t = ffi_sys::borg_wall_ms();
+    }
+    t.u64()
+}
+
+fn self_pid() -> u32 {
+    mut me: ffi_sys::BorgProcId;
+    unsafe {
+        ffi_sys::borg_proc_self_id(&mut me);
+    }
+    me.pid
+}
+
+// ---------------------------------------------------------------- CLI
+
+fn cli_tests(t: &mut Tally) {
+    d := parse_ok(&[]);
+    check(t, d.command == capture_main::Command::Run && d.mode == capture_main::Mode::Auto, "defaults: run auto");
+    check(t, d.hold_threshold_ms == 260 && d.fps == 4 && d.max_frames == 8, "defaults: 260 ms, 4 fps, 8 frames");
+    check(t, d.region_confirm && d.dictation && d.hud && d.delivery == capture_main::Delivery::Steer, "defaults: confirm, dictation, hud, steer");
+    check(t, d.hold_button == capture_main::HoldButton::Forward && d.multiframe_target == capture_main::MfTarget::Full, "defaults: forward, full");
+    check(t, d.max_duration_ms == 10000 && d.context_max_age_secs == 15, "defaults: 10 s burst, 15 s context age");
+
+    c := parse_ok(&[
+        "--mode", "multiframe", "--target", " agent ", "--session", "0190F0E0-1234-7ABC-8DEF-0123456789AB",
+        "--hold-button", "back", "--hold-threshold-ms", "500", "--no-region-confirm", "--multiframe-target", "window",
+        "--fps", "6", "--max-frames", "12", "--no-hud", "--delivery", "queue", "--context-file", "/tmp/state.json",
+        "--context-command", "echo hi", "--dir", "/tmp/shots", "--dry-run", "--json"
+    ]);
+    check(t, c.mode == capture_main::Mode::Multiframe && c.target == "agent", "--mode / --target");
+    check(t, c.session == "0190f0e0-1234-7abc-8def-0123456789ab", "--session lower-cased UUID");
+    check(t, c.hold_button == capture_main::HoldButton::Back && c.hold_threshold_ms == 500, "--hold-button / --hold-threshold-ms");
+    check(t, !c.region_confirm && c.multiframe_target == capture_main::MfTarget::Window, "--no-region-confirm / --multiframe-target");
+    check(t, c.fps == 6 && c.max_frames == 12 && !c.hud && c.delivery == capture_main::Delivery::Queue, "--fps / --max-frames / --no-hud / --delivery");
+    check(t, c.context_file == "/tmp/state.json" && c.context_command == "echo hi" && c.dir == "/tmp/shots", "--context-file / --context-command / --dir");
+    check(t, c.dry_run && c.json && c.dictation && !c.has_note, "--dry-run / --json");
+
+    check(t, parse_ok(&["--hold-threshold-ms", "50"]).hold_threshold_ms == 100, "hold threshold clamps up to 100");
+    check(t, parse_ok(&["--hold-threshold-ms", "5000"]).hold_threshold_ms == 2000, "hold threshold clamps down to 2000");
+    check(t, parse_ok(&["--fps", "0"]).fps == 1 && parse_ok(&["--fps", "99"]).fps == 10, "fps clamps to 1..10");
+    check(t, parse_ok(&["--max-frames", "1"]).max_frames == 2 && parse_ok(&["--max-frames", "40"]).max_frames == 16, "max frames clamp to 2..16");
+    check(t, parse_ok(&["--fps=7", "--max-frames=3"]).fps == 7, "--flag=value form");
+    check(t, parse_ok(&["--region-confirm"]).region_confirm && parse_ok(&["--no-dictation"]).dictation == false, "--region-confirm / --no-dictation");
+    n := parse_ok(&["--note", "  look here "]);
+    check(t, n.has_note && n.note == "  look here " && !n.dictation, "--note skips dictation");
+    check(t, parse_ok(&["--hold-button", "none"]).hold_button == capture_main::HoldButton::Off, "--hold-button none");
+    check(t, parse_ok(&["--mode", "still"]).mode == capture_main::Mode::Still, "--mode still");
+    home := env::var(b"HOME") ?? "".to_string();
+    check(t, parse_ok(&["--dir", "~/caps"]).dir == home + "/caps", "--dir expands ~");
+    check(t, parse_ok(&["stop"]).command == capture_main::Command::Stop, "stop subcommand");
+    check(t, parse_ok(&["cancel"]).command == capture_main::Command::Cancel, "cancel subcommand");
+    check(t, parse_ok(&["status", "--json"]).command == capture_main::Command::Status, "status subcommand");
+    check(t, parse_ok(&["doctor"]).command == capture_main::Command::Doctor, "doctor subcommand");
+    check(t, parse_ok(&["--help"]).command == capture_main::Command::Help, "--help");
+    check(t, parse_ok(&["--version"]).command == capture_main::Command::Version, "--version");
+    check(t, parse_fails(&["--fps", "fast"]), "non-numeric fps refused");
+    check(t, parse_fails(&["--mode", "video"]), "bad mode refused");
+    check(t, parse_fails(&["--session", "not-a-uuid"]), "bad session refused");
+    check(t, parse_fails(&["--target"]), "missing value refused");
+    check(t, parse_fails(&["--frobnicate"]), "unknown flag refused");
+    check(t, capture_main::usage().contains("--hold-threshold-ms"), "usage lists flags");
+    check(t, capture_main::runtime_dir_for(b"/run/user/7", 7) == "/run/user/7/borg/capture", "runtime dir under XDG");
+    check(t, capture_main::runtime_dir_for(b"", 7) == "/tmp/borg-capture-7", "runtime dir fallback");
+    return;
+}
+
+// ---------------------------------------------------------------- config precedence (§7.1)
+
+fn resolve(args: &[&str], config: &str, envs: &[&str], ok: &mut bool) -> capture_main::Cli {
+    match capture_main::resolve_cli(&args_of(args), config, &args_of(envs), ok) {
+        capture_main::Parsed::Ok(c) => { return c; },
+        capture_main::Parsed::Err(m) => {
+            println(f"unexpected resolve error: {m}");
+            return capture_main::default_cli();
+        }
+    }
+}
+
+fn config_tests(t: &mut Tally) {
+    full := "[interaction]\nactive_messages = \"queue\"\n\n[capture]\nmode = \"still\"\nhold_button = \"back\"\nhold_threshold_ms = 5000\nregion_confirm = false\nmultiframe_target = \"window\"\nmultiframe_fps = 6\nmultiframe_max_frames = 1\nmultiframe_max_duration_secs = 20\ndictation = false\nsounds = false\nnotifications = false\nhud = false\nscroll_switch = \"hud_only\"\ncontext_max_age_secs = 0\nscreenshot_dir = \"~/caps\"\nscreenshot_command = \"shot {output}\"\ntarget_workspace = \"agent\"\ncontext_command = \"echo ctx\"\n";
+    mut ok := false;
+    c := resolve(&[], full, &[], &mut ok);
+    home := env::var(b"HOME") ?? "".to_string();
+    check(t, ok, "config: valid editor.toml parses");
+    check(t, c.mode == capture_main::Mode::Still && c.hold_button == capture_main::HoldButton::Back, "config: mode / hold_button");
+    check(t, c.hold_threshold_ms == 2000 && c.max_frames == 2 && c.fps == 6 && c.max_duration_ms == 20000, "config: numbers clamp like their flags");
+    check(t, !c.region_confirm && c.multiframe_target == capture_main::MfTarget::Window && !c.dictation, "config: region_confirm / multiframe_target / dictation");
+    check(t, !c.sounds && !c.notifications && !c.hud && c.scroll_switch == capture_main::ScrollSwitch::HudOnly, "config: sounds / notifications / hud / scroll_switch");
+    check(t, c.context_max_age_secs == 0 && c.dir == home + "/caps" && c.screenshot_command == "shot {output}", "config: context age / screenshot_dir / screenshot_command");
+    check(t, c.target == "agent" && c.context_command == "echo ctx", "config: target_workspace / context_command");
+    check(t, c.delivery == capture_main::Delivery::Queue, "config: delivery follows interaction.active_messages");
+    check(t, resolve(&[], "[interaction]\nactive_messages = \"queue\"\n[capture]\ndelivery = \"steer\"\n", &[], &mut ok).delivery == capture_main::Delivery::Steer, "config: capture.delivery overrides interaction");
+
+    // Precedence: CLI > env > TOML > defaults.
+    toml := "[capture]\nsounds = false\nnotifications = false\nscreenshot_command = \"from-toml\"\nhold_threshold_ms = 900\nmode = \"still\"\n";
+    e := resolve(&[], toml, &["BORG_CAPTURE_SOUNDS=1", "BORG_CAPTURE_SCREENSHOT_COMMAND=from-env", "UNRELATED=1"], &mut ok);
+    check(t, e.sounds && !e.notifications && e.screenshot_command == "from-env", "precedence: env overrides TOML");
+    f := resolve(&["--hold-threshold-ms", "300", "--mode", "auto"], toml, &["BORG_CAPTURE_SOUNDS=0"], &mut ok);
+    check(t, f.hold_threshold_ms == 300 && f.mode == capture_main::Mode::Auto && !f.sounds, "precedence: CLI overrides TOML, env still applies");
+    g := resolve(&["--delivery", "steer"], "[capture]\ndelivery = \"queue\"\n", &[], &mut ok);
+    check(t, g.delivery == capture_main::Delivery::Steer, "precedence: --delivery overrides TOML");
+    check(t, resolve(&[], "", &["BORG_CAPTURE_NOTIFICATIONS=0"], &mut ok).notifications == false && ok, "precedence: env over defaults without a file");
+
+    // Malformed or ill-typed config degrades to defaults; it never fails the run.
+    bad := resolve(&["--fps", "3"], "[capture\nsounds = nope", &["BORG_CAPTURE_SOUNDS=0"], &mut ok);
+    check(t, !ok && bad.fps == 3 && !bad.sounds && bad.hold_threshold_ms == 260 && bad.mode == capture_main::Mode::Auto, "malformed TOML: defaults + env + CLI");
+    typed := resolve(&[], "[capture]\nsounds = \"no\"\nhold_threshold_ms = \"fast\"\nmode = \"video\"\ntarget_session = \"nope\"\n", &[], &mut ok);
+    check(t, ok && typed.sounds && typed.hold_threshold_ms == 260 && typed.mode == capture_main::Mode::Auto && typed.session == "", "ill-typed keys keep their defaults");
+
+    paths := capture_main::config_candidates(b"/x/cfg", b"/home/u");
+    check(t, paths.len() == 2 && paths[0] == "/x/cfg/borg/editor.toml" && paths[1] == "/x/cfg/borg/config.toml", "config: XDG_CONFIG_HOME candidates");
+    check(t, capture_main::config_candidates(b"", b"/home/u")[0] == "/home/u/.config/borg/editor.toml", "config: ~/.config fallback");
+    return;
+}
+
+// ---------------------------------------------------------------- control protocol
+
+fn decide(p: capture_main::Phase, action: &[u8]) -> string {
+    capture_main::control_decide(p, action).action
+}
+
+fn control_table_tests(t: &mut Tally) {
+    check(t, decide(.Recording, b"toggle") == "stopping_dictation" && decide(.Recording, b"stop") == "stopping_dictation", "recording stop/toggle");
+    check(t, decide(.CapturingMultiframe, b"toggle") == "stopping_multiframe" && decide(.CapturingMultiframe, b"stop") == "stopping_multiframe", "multiframe stop/toggle");
+    check(t, decide(.CapturingStill, b"toggle") == "cancelling_still", "still toggle cancels");
+    check(t, decide(.CapturingStill, b"stop") == "busy", "still stop is busy");
+    check(t, decide(.Delivering, b"toggle") == "busy" && decide(.Transcribing, b"stop") == "busy" && decide(.Starting, b"toggle") == "busy", "other phases busy");
+    check(t, decide(.Delivering, b"cancel") == "cancelling" && decide(.Recording, b"cancel") == "cancelling", "cancel anywhere");
+    check(t, decide(.Recording, b"status") == "status", "status");
+    check(t, decide(.Recording, b"dance") == "ignored", "unknown action");
+    line := capture_main::control_response_line(.Recording, b"stopping_dictation");
+    check(t, line == "{\"ok\":true,\"phase\":\"recording\",\"action\":\"stopping_dictation\"}\n", "response wire form");
+    check(t, capture_main::control_request_line(b"toggle") == "{\"action\":\"toggle\"}\n", "request wire form");
+    return;
+}
+
+fn temp_root(tag: &str) -> string {
+    mut ns: u64 = 0;
+    unsafe {
+        ns = ffi_sys::borg_mono_ns();
+    }
+    f"/tmp/capture-main-test-{tag}-{self_pid()}-{ns}"
+}
+
+fn exchange(inst: &mut capture_main::Instance, dir: &[u8], action: &[u8]) -> capture_main::ControlReply? {
+    fd := capture_main::control_connect(dir);
+    if fd < 0 {
+        return None;
+    }
+    capture_main::control_send(fd, action);
+    inst.pump();
+    reply := capture_main::control_receive(fd, 200);
+    unsafe {
+        ffi_sys::borg_fd_close(fd);
+    }
+    reply
+}
+
+fn reply_is(r: capture_main::ControlReply?, phase: &str, action: &str) -> bool {
+    match r {
+        Some(x) => { return x.ok && x.phase == phase && x.action == action; },
+        None => { return false; }
+    }
+}
+
+fn live_ipc_tests(t: &mut Tally) {
+    root := temp_root("ipc");
+    dir := root + "/capture";
+    mut inst := capture_main::idle_instance();
+    match capture_main::try_acquire(dir.bytes()) {
+        capture_main::Acquire::Owner(i) => { inst = i; },
+        _ => {}
+    }
+    check(t, inst.lock_fd >= 0 && inst.listen_fd >= 0, "acquire capture.lock + control.sock");
+    check(t, fs::exists((dir + "/capture.lock").bytes()) && fs::exists((dir + "/control.sock").bytes()), "lock and socket files exist");
+    mut held := false;
+    match capture_main::try_acquire(dir.bytes()) {
+        capture_main::Acquire::Held => { held = true; },
+        _ => {}
+    }
+    check(t, held, "second instance sees the lock held");
+
+    inst.set_phase(.CapturingStill);
+    check(t, reply_is(exchange(&mut inst, dir.bytes(), b"stop"), "capturing_still", "busy") && !inst.cancel, "still: stop is busy");
+    check(t, reply_is(exchange(&mut inst, dir.bytes(), b"toggle"), "capturing_still", "cancelling_still") && inst.cancel, "still: toggle -> cancelling_still");
+    inst.cancel = false;
+    inst.set_phase(.CapturingMultiframe);
+    check(t, reply_is(exchange(&mut inst, dir.bytes(), b"status"), "capturing_multiframe", "status") && !inst.stop_multiframe, "multiframe: status");
+    check(t, reply_is(exchange(&mut inst, dir.bytes(), b"toggle"), "capturing_multiframe", "stopping_multiframe") && inst.stop_multiframe, "multiframe: toggle -> stopping_multiframe");
+    inst.stop_multiframe = false;
+    check(t, reply_is(exchange(&mut inst, dir.bytes(), b"stop"), "capturing_multiframe", "stopping_multiframe") && inst.stop_multiframe, "multiframe: stop -> stopping_multiframe");
+    inst.set_phase(.Starting);
+    check(t, reply_is(exchange(&mut inst, dir.bytes(), b"toggle"), "starting", "busy") && inst.stop_dictation == 0, "starting: toggle is busy");
+    inst.set_phase(.Recording);
+    check(t, reply_is(exchange(&mut inst, dir.bytes(), b"toggle"), "recording", "stopping_dictation") && inst.stop_dictation == 1, "recording: toggle -> stopping_dictation");
+    check(t, reply_is(exchange(&mut inst, dir.bytes(), b"stop"), "recording", "stopping_dictation") && inst.take_stop_dictation(), "recording: stop -> stopping_dictation");
+    check(t, !inst.take_stop_dictation(), "stop_dictation consumed once");
+    check(t, reply_is(exchange(&mut inst, dir.bytes(), b"cancel"), "recording", "cancelling") && inst.cancel, "recording: cancel -> cancelling");
+    inst.cancel = false;
+    inst.set_phase(.Transcribing);
+    check(t, reply_is(exchange(&mut inst, dir.bytes(), b"toggle"), "transcribing", "busy"), "transcribing: toggle is busy");
+    inst.set_phase(.Delivering);
+    check(t, reply_is(exchange(&mut inst, dir.bytes(), b"toggle"), "delivering", "busy"), "delivering: toggle -> busy");
+    check(t, reply_is(exchange(&mut inst, dir.bytes(), b"stop"), "delivering", "busy"), "delivering: stop -> busy");
+    check(t, reply_is(exchange(&mut inst, dir.bytes(), b"cancel"), "delivering", "cancelling") && inst.cancel, "delivering: cancel -> cancelling");
+    check(t, inst.handled == 13, "every request answered");
+
+    // Release before the Sent linger: the old process lives on, the next press starts at once.
+    inst.release();
+    check(t, inst.is_released() && !fs::exists((dir + "/control.sock").bytes()), "release unbinds control.sock");
+    check(t, capture_main::send_control(dir.bytes(), b"toggle").is_none(), "no stale socket answers during linger");
+    t0 := now_ms();
+    mut next := capture_main::idle_instance();
+    match capture_main::try_acquire(dir.bytes()) {
+        capture_main::Acquire::Owner(i) => { next = i; },
+        _ => {}
+    }
+    check(t, next.lock_fd >= 0 && now_ms() - t0 < 30, "next press acquires immediately after release");
+    next.release();
+
+    // Lock held but socket not yet up: one 30 ms retry, then "already starting".
+    lp := capture_main::lock_path(dir.bytes()) + "\0";
+    mut lock := ffi_sys::FdOut { val: -1 };
+    unsafe {
+        ffi_sys::borg_fs_flock_open(lp.bytes().cstr(), &mut lock);
+        ffi_sys::borg_fs_flock_try(lock.val);
+    }
+    t1 := now_ms();
+    mut msg := "".to_string();
+    match capture_main::launch(dir.bytes()) {
+        e: capture_main::CapErr => { msg = e.msg; },
+        _ => {}
+    }
+    check(t, msg.contains("already starting") && now_ms() - t1 >= 30, "held lock without socket fails after one 30 ms retry");
+    unsafe {
+        ffi_sys::borg_fs_flock_unlock(lock.val);
+        ffi_sys::borg_fd_close(lock.val);
+    }
+    fs::remove_dir_all(root.bytes()) ?? ();
+    return;
+}
+
+// A real second process owns the instance; this process is the second invocation.
+fn cross_process_tests(t: &mut Tally) {
+    root := temp_root("xproc");
+    dir := root + "/capture";
+    exe := process::executable();
+    mut envs := process::environment_entries();
+    envs.push(f"CAPTURE_TEST_ROLE=serve".bytes().copy());
+    envs.push(("CAPTURE_TEST_DIR=" + dir).bytes().copy());
+    mut env_s := string[];
+    for e in &envs {
+        env_s.push(e.to_text_lossy());
+    }
+    mut owner := capture_main::spawn(&string[exe.to_text_lossy()], &env_s, false, true, false);
+    deadline := now_ms() + 3000;
+    while !fs::exists((dir + "/control.sock").bytes()) && (now_ms() < deadline) {
+        time::sleep_ms(5);
+    }
+    r1 := capture_main::send_control(dir.bytes(), b"status");
+    check(t, reply_is(r1, "recording", "status"), "cross-process status");
+    r2 := capture_main::send_control(dir.bytes(), b"toggle");
+    check(t, reply_is(r2, "recording", "stopping_dictation"), "cross-process toggle stops dictation");
+    while owner.running && (now_ms() < deadline + 2000) {
+        time::sleep_ms(5);
+        owner.pump();
+    }
+    check(t, !owner.running && owner.exit_code == 0, "owner saw the stop and exited");
+    check(t, capture_main::send_control(dir.bytes(), b"status").is_none(), "owner released the socket");
+    fs::remove_dir_all(root.bytes()) ?? ();
+    return;
+}
+
+// CAPTURE_TEST_ROLE=serve: own the instance in Recording until a toggle arrives.
+fn serve_role() -> u64 {
+    dir := env::var(b"CAPTURE_TEST_DIR") ?? "".to_string();
+    mut inst := capture_main::idle_instance();
+    match capture_main::try_acquire(dir.bytes()) {
+        capture_main::Acquire::Owner(i) => { inst = i; },
+        _ => { return 3; }
+    }
+    inst.set_phase(.Recording);
+    deadline := now_ms() + 4000;
+    while now_ms() < deadline {
+        inst.pump();
+        if inst.take_stop_dictation() {
+            inst.release();
+            return 0;
+        }
+        time::sleep_ms(2);
+    }
+    inst.release();
+    4
+}
+
+// ---------------------------------------------------------------- tap / hold and burst
+
+fn classify_tests(t: &mut Tally) {
+    up := capture_main::hold_classifier(260, 1000, false);
+    check(t, up.result == capture_main::Classify::Still, "button not down at start -> STILL");
+    mut tap := capture_main::hold_classifier(260, 1000, true);
+    mut now: u64 = 1000;
+    mut r := capture_main::Classify::Pending;
+    while now < 1120 {
+        now += 10;
+        r = tap.step(now, true);
+    }
+    check(t, r == capture_main::Classify::Pending, "pending while held under threshold");
+    check(t, tap.step(now + 10, false) == capture_main::Classify::Still, "tap released < 260 ms -> STILL");
+    mut edge := capture_main::hold_classifier(260, 0, true);
+    check(t, edge.step(250, true) == capture_main::Classify::Pending && edge.step(259, false) == capture_main::Classify::Still, "released at 259 ms -> STILL");
+    mut hold := capture_main::hold_classifier(260, 0, true);
+    mut at: u64 = 0;
+    mut h := capture_main::Classify::Pending;
+    while h == capture_main::Classify::Pending {
+        at += 10;
+        h = hold.step(at, true);
+    }
+    check(t, h == capture_main::Classify::Multiframe && at == 260, "held >= 260 ms -> MULTIFRAME at 260 ms");
+    check(t, hold.step(at + 10, false) == capture_main::Classify::Multiframe, "classification is final");
+    return;
+}
+
+fn burst_tests(t: &mut Tally) {
+    root := temp_root("burst");
+    check(t, capture_main::frame_interval_ms(4) == 250 && capture_main::frame_interval_ms(10) == 100 && capture_main::frame_interval_ms(99) == 100, "frame interval max(1000/fps, 80)");
+
+    // ea17df35: a slow tap (held past 260 ms, released during frame 1) falls back to STILL, deletes
+    // the burst dir and never fires BurstStart.
+    slow_dir := root + "/burst-slow";
+    fs::create_dir_all(slow_dir.bytes()) ?? ();
+    fs::write((slow_dir + "/frame-001.jpg").bytes(), b"jpg") ?? ();
+    mut slow := capture_main::new_burst(true, 4, 10000, 0);
+    check(t, !slow.begin(), "auto+evdev: no cue before the first frame");
+    check(t, slow.next(0) == capture_main::BurstStep::Frame, "frame 1 starts without cue");
+    slow.frame_done();
+    check(t, slow.next(100) == capture_main::BurstStep::Wait, "waits for frame 2");
+    slow.released = true;
+    step := slow.next(110);
+    check(t, step == capture_main::BurstStep::FallbackStill && !slow.announced, "released with 1 frame -> FALLBACK to STILL, no BurstStart");
+    check(t, capture_main::burst_discard(step, slow_dir.bytes()) && !fs::exists(slow_dir.bytes()), "fallback deletes the burst dir");
+
+    mut ipc := capture_main::new_burst(true, 4, 10000, 0);
+    ipc.begin();
+    ipc.next(0);
+    ipc.frame_done();
+    ipc.ipc_stop = true;
+    ipc.released = true;
+    check(t, ipc.next(50) == capture_main::BurstStep::Stop, "IPC-stopped 1-frame burst stays MULTIFRAME");
+    mut held := capture_main::new_burst(true, 4, 1000, 0);
+    held.begin();
+    held.next(0);
+    held.frame_done();
+    check(t, held.next(1000) == capture_main::BurstStep::Stop, "max duration with button held stops (no fallback)");
+
+    // A real hold: BurstStart on frame 2, stop on release, 12 frames -> 8 keeping first and last.
+    mut b := capture_main::new_burst(true, 4, 10000, 0);
+    b.begin();
+    mut now: u64 = 0;
+    mut cues: u64 = 0;
+    mut cue_frame: u64 = 0;
+    loop {
+        s := b.next(now);
+        if s == capture_main::BurstStep::Stop {
+            break;
+        }
+        if s == capture_main::BurstStep::FrameWithCue {
+            cues += 1;
+            cue_frame = b.frames + 1;
+        }
+        if (s == capture_main::BurstStep::Frame) || (s == capture_main::BurstStep::FrameWithCue) {
+            b.frame_done();
+            if b.frames == 12 {
+                b.released = true;
+            }
+        }
+        now += 15;
+        check_quiet(s != capture_main::BurstStep::FallbackStill && s != capture_main::BurstStep::Cancel);
+    }
+    check(t, b.frames == 12 && cues == 1 && cue_frame == 2, "BurstStart fires once, when frame 2 starts");
+    check(t, now >= 11 * 250 && now <= 11 * 265 + 45, "frames paced at the interval; stop within one poll of release");
+    sel := capture_main::select_evenly(12, 8);
+    check(t, sel.len() == 8 && sel[0] == 0 && sel[7] == 11, "12 -> 8 keeps frame 0 and frame 11");
+    check(t, sel == u64[0, 2, 3, 5, 6, 8, 9, 11], "even spacing 12 -> 8");
+    check(t, capture_main::select_evenly(5, 8) == u64[0, 1, 2, 3, 4], "short bursts keep every frame");
+    check(t, capture_main::select_evenly(16, 2) == u64[0, 15], "2 frames keep first and last");
+
+    mut explicit := capture_main::new_burst(false, 4, 10000, 0);
+    check(t, explicit.begin() && explicit.announced, "--mode multiframe cues at start");
+    explicit.next(0);
+    explicit.frame_done();
+    check(t, explicit.next(250) == capture_main::BurstStep::Frame, "no second cue");
+
+    cancel_dir := root + "/burst-cancel";
+    fs::create_dir_all(cancel_dir.bytes()) ?? ();
+    mut c := capture_main::new_burst(true, 4, 10000, 0);
+    c.next(0);
+    c.frame_done();
+    c.cancelled = true;
+    cs := c.next(10);
+    check(t, cs == capture_main::BurstStep::Cancel && capture_main::burst_discard(cs, cancel_dir.bytes()) && !fs::exists(cancel_dir.bytes()), "cancel deletes the burst dir");
+    check(t, !capture_main::burst_discard(.Stop, root.bytes()) && fs::exists(root.bytes()), "a finished burst is kept");
+    fs::remove_dir_all(root.bytes()) ?? ();
+    return;
+}
+
+fn check_quiet(ok: bool) {
+    if !ok {
+        println("FAIL burst loop hit an unexpected step");
+    }
+    return;
+}
+
+// ---------------------------------------------------------------- prompt & context
+
+fn frame(path: &str, ms: u64, snap: &str) -> capture_main::Frame {
+    capture_main::Frame { path: path.to_string(), elapsed_ms: ms, snapshot: snap.to_string() }
+}
+
+fn prompt_tests(t: &mut Tally) {
+    none := capture_main::no_window();
+    still := capture_main::Frame[frame("/s/a.png", 0, "")];
+    check(t, capture_main::build_prompt(b"", false, 1, 0, &still, &none, b"", b"") == "Captured screenshot for review.", "bare still prompt");
+    check(t, capture_main::build_prompt(b"  the shadow flickers \n", false, 1, 0, &still, &none, b"", b"") == "the shadow flickers", "transcript trimmed");
+    win := capture_main::WindowInfo { app_id: "firefox".to_string(), title: "Docs".to_string() };
+    snap := capture_main::Frame[frame("/s/a.png", 0, "{\"hp\":3}")];
+    check(
+        t,
+        capture_main::build_prompt(b"", false, 1, 0, &snap, &win, b"/w/.borg/capture-context.json", b" hook out \n")
+            == "Captured screenshot for review.\n\n[Capture context]\n- Window: firefox — Docs\n- State file: /w/.borg/capture-context.json\n- State: {\"hp\":3}\n- Hook context:\nhook out",
+        "still prompt with window, state and hook"
+    );
+    check(t, capture_main::build_prompt(b"", false, 1, 0, &still, &win, b"/w/s.json", b"") == "Captured screenshot for review.", "window alone adds no context block");
+    mf := capture_main::Frame[
+        frame("/b/frame-001.jpg", 0, "{\"t\":1}"),
+        frame("/b/frame-003.jpg", 500, "{\"t\":1}"),
+        frame("/b/frame-012.jpg", 2750, "{\"t\":2}")
+    ];
+    title_only := capture_main::WindowInfo { app_id: "".to_string(), title: "Game".to_string() };
+    check(
+        t,
+        capture_main::build_prompt(b"", true, 12, 2875, &mf, &title_only, b"/w/s.json", b"")
+            == "Captured a 3-frame sequence (2.88s) for review.\n\n[Capture context]\n- Sequence: 3 of 12 captured frames evenly sampled over 2.88s (attached in chronological order)\n- Window: Game\n- State file: /w/s.json\n- Frames:\n  1. +0.00s (frame-001.jpg) — {\"t\":1}\n  2. +0.50s (frame-003.jpg)\n  3. +2.75s (frame-012.jpg) — {\"t\":2}",
+        "multiframe prompt with changing state"
+    );
+    same := capture_main::Frame[frame("/b/frame-001.jpg", 0, "{\"t\":1}"), frame("/b/frame-002.jpg", 250, "{\"t\":1}")];
+    app_only := capture_main::WindowInfo { app_id: "kitty".to_string(), title: "".to_string() };
+    check(
+        t,
+        capture_main::build_prompt(b"why", true, 2, 1250, &same, &app_only, b"/w/s.json", b"")
+            == "why\n\n[Capture context]\n- Sequence: 2 frame(s) over 1.25s (attached in chronological order)\n- Window: kitty\n- State file: /w/s.json\n- State: {\"t\":1}\n- Frames:\n  1. +0.00s (frame-001.jpg)\n  2. +0.25s (frame-002.jpg)",
+        "multiframe prompt with constant state"
+    );
+    check(t, capture_main::secs2(1005) == "1.00" && capture_main::secs2(1250) == "1.25" && capture_main::secs1(1250) == "1.2", "seconds formatting matches {:.2}/{:.1}");
+
+    root := temp_root("ctx");
+    fs::create_dir_all((root + "/.borg").bytes()) ?? ();
+    path := root + "/.borg/capture-context.json";
+    fs::write(path.bytes(), b"{ \"level\" : 3,\n  \"items\": [ 1, 2 ] }\n") ?? ();
+    now := wall_ms();
+    check(t, capture_main::read_context_file(path.bytes(), 15, now) == "{\"level\":3,\"items\":[1,2]}", "fresh state file compacted");
+    check(t, capture_main::read_context_file(path.bytes(), 15, now + 16000) == "", "state older than 15 s ignored");
+    check(t, capture_main::read_context_file(path.bytes(), 0, now + 999000) != "", "age check disabled at 0");
+    check(t, capture_main::resolve_context_file(b"", root.bytes()) == path, "default <cwd>/.borg/capture-context.json");
+    check(t, capture_main::resolve_context_file(b"/x/y.json", root.bytes()) == "/x/y.json", "--context-file wins");
+    check(t, capture_main::resolve_context_file(b"", b"/nonexistent-dir") == "", "missing default is skipped");
+    mut big := u8[];
+    for i in 40000 {
+        big.push('a' + (i % 26).wrap_u8());
+    }
+    fs::write(path.bytes(), &big) ?? ();
+    capped := capture_main::read_context_file(path.bytes(), 15, wall_ms());
+    check(t, capped.len() == 32768, "state capped at 32 KiB");
+    mut big_json := "{\"blob\":\"".to_string();
+    for i in 40000 {
+        big_json = big_json + "x";
+    }
+    big_json = big_json + "\"}";
+    check(t, capture_main::compact_context(big_json.bytes()).len() == 32768, "over-long JSON is truncated raw, not compacted");
+    check(t, capture_main::compact_context(b"  plain text state \n") == "plain text state", "non-JSON state trimmed");
+    check(t, capture_main::compact_context(b" \n ") == "", "empty state ignored");
+    fs::remove_dir_all(root.bytes()) ?? ();
+
+    w := capture_main::parse_window_json(b"{\"id\":1,\"title\":\" Steam \",\"app_id\":\"steam\"}");
+    check(t, w.app_id == "steam" && w.title == "Steam", "niri focused-window parse");
+    check(t, capture_main::format_delivery_notification(b"agent · Fix", 1, b"") == "agent · Fix (1 frame)", "notification without transcript");
+    check(t, capture_main::format_delivery_notification(b"ws", 3, b"hi") == "ws (3 frames): \"hi\"", "notification with transcript");
+    return;
+}
+
+// ---------------------------------------------------------------- targets, HUD, evdev, delivery
+
+fn target(id: &str, ws: &str, parent: &str, viewers: i64, focus: &str, activity: &str) -> capture_main::Target {
+    mut t := capture_main::empty_target();
+    t.session_id = id.to_string();
+    t.workspace = ws.to_string();
+    t.parent_session_id = parent.to_string();
+    t.attached_viewers = viewers;
+    t.last_focus_at = focus.to_string();
+    t.activity_at = activity.to_string();
+    t.cwd = ("/home/u/" + ws).to_string();
+    t
+}
+
+fn target_tests(t: &mut Tally) {
+    list := capture_main::Target[
+        target("aaaa0000-0000-7000-8000-000000000001", "grail", "", 0, "2026-01-02T00:00:00Z", "2026-01-05T00:00:00Z"),
+        target("bbbb0000-0000-7000-8000-000000000002", "agent", "", 1, "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+        target("cccc0000-0000-7000-8000-000000000003", "agent", "bbbb0000-0000-7000-8000-000000000002", 3, "2026-01-09T00:00:00Z", ""),
+        target("dddd0000-0000-7000-8000-000000000004", "misc", "", 0, "2026-01-03T00:00:00Z", "")
+    ];
+    ranked := capture_main::rank_targets(&list, b"");
+    check(t, ranked.len() == 3, "child sessions dropped when top-level ones exist");
+    check(t, ranked[0].workspace == "agent" && ranked[1].workspace == "misc" && ranked[2].workspace == "grail", "viewers, then human focus");
+    check(t, capture_main::rank_targets(&list, b"GRAIL").len() == 1, "workspace match is case-insensitive");
+    check(t, capture_main::rank_targets(&list, b"dddd").len() == 1, "id prefix match");
+    check(t, capture_main::rank_targets(&list, b"/home/u/misc").len() == 1, "cwd match");
+    check(t, capture_main::rank_targets(&list, b"nothing").len() == 0, "no match");
+    check(t, capture_main::step_selection(0, -1, 3) == 2 && capture_main::step_selection(2, 1, 3) == 0 && capture_main::step_selection(1, -7, 3) == 0, "selection wraps (rem_euclid)");
+    check(t, capture_main::clean_preview(b"  fix   the\n  thing\n\n[Capture context]\n- Window: x") == "fix the thing", "preview strips capture context");
+    mut s := capture_main::empty_target();
+    s.pending_approval = true;
+    check(t, capture_main::hud_status(&s) == "approval" && capture_main::hud_kind(b"approval") == "attention", "approval is attention");
+    s.pending_approval = false;
+    s.attached_viewers = 0;
+    s.status = "running".to_string();
+    check(t, capture_main::hud_status(&s) == "running", "0 viewers running");
+    s.status = "ready".to_string();
+    check(t, capture_main::hud_status(&s) == "detached" && capture_main::hud_kind(b"detached") == "detached", "0 viewers idle is detached");
+    s.attached_viewers = 1;
+    check(t, capture_main::hud_status(&s) == "idle", "ready is idle");
+    s.status = "failed".to_string();
+    check(t, capture_main::hud_status(&s) == "failed" && capture_main::hud_kind(b"failed") == "attention", "failed is attention");
+    reply := capture_main::parse_borgd_reply(b"{\"id\":1,\"result\":[{\"session_id\":\"EEEE0000-0000-7000-8000-000000000005\",\"workspace_label\":\"w\",\"cwd\":\"/w\",\"title\":\"T\",\"status\":\"running\",\"attached_viewers\":2,\"latest_prompt\":\"p\\n\\n[Capture context]\\nx\"}]}");
+    parsed := capture_main::parse_targets(&reply.result);
+    check(t, reply.ok && parsed.len() == 1 && parsed[0].session_id == "eeee0000-0000-7000-8000-000000000005" && parsed[0].latest_prompt == "p", "sessions.list reply parsed");
+    err := capture_main::parse_borgd_reply(b"{\"id\":1,\"error\":{\"code\":-1,\"message\":\"nope\"}}");
+    check(t, err.answered && !err.ok && err.error == "nope", "borgd error reply");
+    return;
+}
+
+fn evdev_hud_tests(t: &mut Tally) {
+    match capture_main::parse_evdev_line(b"{\"btn\":\"extra\",\"down\":true}") {
+        capture_main::EvdevEvent::Button(b) => { check(t, b.btn == "extra" && b.down, "evdev button line"); },
+        _ => { check(t, false, "evdev button line"); }
+    }
+    match capture_main::parse_evdev_line(b"{\"wheel\":-1}") {
+        capture_main::EvdevEvent::Wheel(d) => { check(t, d == -1, "evdev wheel line"); },
+        _ => { check(t, false, "evdev wheel line"); }
+    }
+    check(t, capture_main::evdev_button(.Forward) == "extra" && capture_main::evdev_button(.Back) == "side", "hold button names");
+    mut kinds: u64 = 0;
+    events := string[
+        "{\"event\":\"ready\"}".to_string(), "{\"event\":\"unavailable\",\"reason\":\"WAYLAND_DISPLAY is not set\"}".to_string(),
+        "{\"event\":\"select\",\"index\":2}".to_string(), "{\"event\":\"wheel\",\"delta\":1}".to_string(),
+        "{\"event\":\"stop\"}".to_string(), "{\"event\":\"cancel\"}".to_string(), "{\"event\":\"hover\",\"over_hud\":true}".to_string()
+    ];
+    for e in &events {
+        match capture_main::parse_hud_event(e.bytes()) {
+            capture_main::HudEvent::Ready => { kinds += 1; },
+            capture_main::HudEvent::Unavailable(r) => { if r.contains("WAYLAND") { kinds += 1; } },
+            capture_main::HudEvent::Select(i) => { if i == 2 { kinds += 1; } },
+            capture_main::HudEvent::Wheel(d) => { if d == 1 { kinds += 1; } },
+            capture_main::HudEvent::Stop => { kinds += 1; },
+            capture_main::HudEvent::Cancel => { kinds += 1; },
+            capture_main::HudEvent::Hover(o) => { if o { kinds += 1; } },
+            capture_main::HudEvent::Other => {}
+        }
+    }
+    check(t, kinds == 7, "every HUD event parsed (right-click/✕ -> cancel)");
+
+    // The state lines are accepted by the real helper's parser and renderer.
+    mut items := capture_main::HudItem[];
+    for i in 6 {
+        mut tg := target(f"0000000{i}-0000-7000-8000-000000000000", "ws", "", 1, "", "");
+        tg.title = f"Session {i}";
+        tg.latest_prompt = "make it faster".to_string();
+        items.push(capture_main::hud_item(&tg, i == 0));
+    }
+    init := capture_main::HudInit {
+        summary: "3 frames · 1.2s".to_string(),
+        context: "+ state".to_string(),
+        message: "Click MouseForward to stop & send · Right-click to cancel".to_string(),
+        frame_count: 3,
+        duration_ms: 1250,
+        thumbnail: "".to_string(),
+        scroll_switch: true,
+        scroll_hint: "Scroll to switch".to_string()
+    };
+    first := capture_main::hud_init_line(&init, &items, 2);
+    check(t, first.starts_with("{\"phase\":\"recording\",\"level\":0.0,\"elapsed_ms\":0,\"targets\":[{\"workspace\":\"ws\",\"title\":\"Session 0\",\"status\":\"idle\",\"kind\":\"idle\",\"focused\":true,\"prompt\":\"make it faster\"}"), "HUD init line shape");
+    lines := first + "\n" + capture_main::hud_level_line(0.6, 4200) + "\n" + capture_main::hud_select_line(3) + "\n";
+    // Out-of-tree builds (BORG_OUT_DIR) are not beside native/dist; build.sh runs from the repo root.
+    mut hud := capture_main::helper_path(b"borg-capture-hud", b"BORG_CAPTURE_HUD_BIN");
+    if (hud.len() == 0) && fs::exists(b"native/dist/bin/borg-capture-hud") {
+        hud = "native/dist/bin/borg-capture-hud".to_string();
+    }
+    check(t, hud.len() > 0, "borg-capture-hud found");
+    if hud.len() > 0 {
+        root := temp_root("hud");
+        fs::create_dir_all(root.bytes()) ?? ();
+        state := root + "/state.ndjson";
+        fs::write(state.bytes(), lines.bytes()) ?? ();
+        r := process::run(&u8[][
+            b"sh".copy(), b"-c".copy(), (hud + " --render-png " + root + "/hud.png <" + state).bytes().copy()
+        ]);
+        mut out := "".to_string();
+        match r {
+            e: process::Error => {},
+            o: process::Output => { out = o.out().to_text_lossy(); }
+        }
+        check(t, out.contains("\"rows\":4") && out.contains("\"cancel\":true") && out.contains("\"malformed_lines\":0"), "real HUD renders our recording state");
+        for phase_line in string[
+            capture_main::hud_phase_line(b"transcribing", b"Transcribing speech on local GPU…"),
+            capture_main::hud_phase_line(b"sending", b"Delivering capture to session…"),
+            capture_main::hud_sent_line(&items[0], b"the shadow flickers"),
+            capture_main::hud_error_line(b"Transcription failed")
+        ] {
+            fs::write(state.bytes(), (first + "\n" + phase_line + "\n").bytes()) ?? ();
+            rr := process::run(&u8[][b"sh".copy(), b"-c".copy(), (hud + " --render-png " + root + "/p.png <" + state).bytes().copy()]);
+            mut o2 := "".to_string();
+            match rr {
+                e: process::Error => {},
+                o: process::Output => { o2 = o.out().to_text_lossy(); }
+            }
+            check(t, o2.contains("\"malformed_lines\":0") && o2.contains("\"cancel\":false"), "real HUD accepts phase line");
+        }
+        fs::remove_dir_all(root.bytes()) ?? ();
+    }
+    return;
+}
+
+fn steer_matches(bytes: &[u8], id: &[u8], text: &[u8], session: &[u8]) -> bool {
+    m := borg_proto::SteerTurn::decode(borg_proto::Lane::L0Control.u8().u64(), bytes) ?? return false;
+    m.client_cmd_id() == id && m.session_id() == session && m.turn_id() == 0 && m.text_bytes() == text
+}
+
+fn send_matches(bytes: &[u8], id: &[u8], text: &[u8], session: &[u8]) -> bool {
+    m := borg_proto::SendPrompt::decode(borg_proto::Lane::L1Focused.u8().u64(), bytes) ?? return false;
+    m.client_cmd_id() == id && m.session_id() == session && m.text_bytes() == text
+}
+
+fn delivery_tests(t: &mut Tally) {
+    mut rand := u8[0; 10];
+    for i in 10 {
+        rand[i] = (i * 37 + 5).wrap_u8();
+    }
+    id := capture_main::uuid_v7(1767225600123, &rand);
+    s := capture_main::uuid_string(&id);
+    check(t, s.len() == 36 && s.bytes()[14] == '7' && capture_main::is_uuid(s.bytes()), "UUIDv7 version nibble");
+    v := s.bytes()[19];
+    check(t, v == '8' || v == '9' || v == 'a' || v == 'b', "UUIDv7 variant");
+    check(t, s.starts_with("019b76da-a87b-7"), "UUIDv7 timestamp prefix");
+    check(t, (capture_main::parse_uuid(s.bytes()) ?? u8[]) == id, "uuid round trip");
+    fresh := capture_main::new_message_id();
+    check(t, fresh != capture_main::new_message_id() && fresh.len() == 16, "fresh ids differ");
+
+    req := capture_main::PromptRequest {
+        session_id: "0190f0e0-1234-7abc-8def-0123456789ab".to_string(),
+        message_id: id.copy(),
+        text: "look\n\n[Capture context]\n- Window: x".to_string(),
+        attachments: string["/s/a.png".to_string()],
+        delivery: .Steer
+    };
+    p1 := json::to_text(&capture_main::session_prompt_params(&req));
+    p2 := json::to_text(&capture_main::session_prompt_params(&req));
+    check(t, p1 == p2 && p1.contains(s.bytes()) && p1.contains("\"delivery\":\"steer\"") && p1.contains("\"attachments\":[\"/s/a.png\"]"), "session.prompt params stable across retries");
+    check(t, capture_main::borgd_request_line(7, b"session.prompt", capture_main::session_prompt_params(&req)).starts_with("{\"id\":7,\"method\":\"session.prompt\",\"params\":{\"session_id\":"), "borgd request envelope");
+
+    steer1 := capture_main::encode_prompt_command(&req) ?? u8[];
+    steer2 := capture_main::encode_prompt_command(&req) ?? u8[];
+    check(t, steer1.len() > 0 && steer1 == steer2, "SteerTurn encoding is deterministic");
+    session := capture_main::parse_uuid(req.session_id.bytes()) ?? u8[];
+    check(t, steer_matches(&steer1, &id, req.text.bytes(), &session), "SteerTurn carries client_cmd_id, session, turn 0 and text");
+    q := capture_main::PromptRequest {
+        session_id: req.session_id.bytes().text(),
+        message_id: id.copy(),
+        text: req.text.bytes().text(),
+        attachments: string[],
+        delivery: .Queue
+    };
+    send := capture_main::encode_prompt_command(&q) ?? u8[];
+    check(t, send_matches(&send, &id, q.text.bytes(), &session), "SendPrompt carries client_cmd_id, session and text");
+    check(t, capture_main::command_kind_name(.Queue) == "SendPrompt" && capture_main::command_kind_name(.Steer) == "SteerTurn", "command kinds");
+
+    mut pcm := u8[];
+    for i in 640 {
+        mut sample: i64 = 16384;
+        if i % 2 == 1 {
+            sample = -16384;
+        }
+        raw := (sample + 65536) % 65536;
+        pcm.push((raw & 255).u64().wrap_u8());
+        pcm.push(((raw >> 8) & 255).u64().wrap_u8());
+    }
+    lvl := capture_main::level_from_samples(&pcm);
+    check(t, lvl > 0.99 && lvl <= 1.0, "level = sqrt(rms·6.5) clamped");
+    check(t, capture_main::level_from_samples(&u8[0; 1280]) == 0.0, "silence level 0");
+    match capture_main::parse_dms_output(b"warn\n{\"status\":\"success\",\"path\":\"/s/x.png\"}\n") {
+        capture_main::DmsResult::Path(p) => { check(t, p == "/s/x.png", "dms success path"); },
+        _ => { check(t, false, "dms success path"); }
+    }
+    match capture_main::parse_dms_output(b"{\"status\":\"cancelled\"}") {
+        capture_main::DmsResult::Cancelled => { check(t, true, "dms cancelled"); },
+        _ => { check(t, false, "dms cancelled"); }
+    }
+    return;
+}
+
+// ---------------------------------------------------------------- end to end against a fake borgd
+
+// CAPTURE_TEST_ROLE=borgd: answers sessions.list / dictation.* / session.prompt on
+// CAPTURE_TEST_SOCK, logging `method message_id text` lines to CAPTURE_TEST_LOG. The first
+// session.prompt connection is dropped unanswered to force a retry.
+fn borgd_role() -> u64 {
+    sock := env::var(b"CAPTURE_TEST_SOCK") ?? "".to_string();
+    log := env::var(b"CAPTURE_TEST_LOG") ?? "".to_string();
+    sp := sock + "\0";
+    mut lfd := ffi_sys::FdOut { val: -1 };
+    unsafe {
+        if ffi_sys::borg_ipc_listen(sp.bytes().cstr(), &mut lfd) != 0 {
+            return 3;
+        }
+    }
+    mut clients := i64[];
+    mut bufs := u8[][];
+    mut lines_log := "".to_string();
+    mut prompts: u64 = 0;
+    deadline := now_ms() + 20000;
+    while now_ms() < deadline {
+        mut fds := i64[lfd.val];
+        for i in clients.len() {
+            fds.push(clients[i]);
+        }
+        capture_main::poll_readable(&fds, 20);
+        loop {
+            mut c := ffi_sys::FdOut { val: -1 };
+            mut uid := ffi_sys::U32Out { val: 0 };
+            mut pid := ffi_sys::U32Out { val: 0 };
+            mut rc: i32 = 0;
+            unsafe {
+                rc = ffi_sys::borg_ipc_accept(lfd.val, &mut c, &mut uid, &mut pid);
+            }
+            if rc != 0 {
+                break;
+            }
+            unsafe {
+                ffi_sys::borg_ipc_set_nonblocking(c.val, 1);
+            }
+            clients.push(c.val);
+            bufs.push(u8[]);
+        }
+        for i in clients.len() {
+            fd := clients[i];
+            if fd < 0 {
+                continue;
+            }
+            eof := capture_main::drain_fd(fd, &mut bufs[i]);
+            for line in capture_main::take_lines(&mut bufs[i]) {
+                let Some(v) = capture_main::parse_json(line.bytes()) else {
+                    continue;
+                };
+                id := capture_main::jget_i64(&v, b"id", 0);
+                method := capture_main::jget_str(&v, b"method");
+                mut params := json::Value::Null;
+                if let Some(p) = v.get(b"params") {
+                    params = capture_main::parse_json(json::to_text(p).bytes()) ?? json::Value::Null;
+                }
+                mut reply := "".to_string();
+                mut keep_open := false;
+                match method.bytes() {
+                    "sessions.list" => {
+                        reply = f"{{\"id\":{id},\"result\":[{{\"session_id\":\"0190f0e0-1234-7abc-8def-0123456789ab\",\"workspace_label\":\"agent\",\"cwd\":\"/tmp\",\"title\":\"Fix HUD\",\"status\":\"ready\",\"attached_viewers\":1}},{{\"session_id\":\"0190f0e0-1234-7abc-8def-0123456789ac\",\"workspace_label\":\"grail\",\"cwd\":\"/tmp\",\"title\":\"Other\",\"status\":\"running\",\"attached_viewers\":0}}]}}";
+                    },
+                    "dictation.ensure" => { reply = f"{{\"id\":{id},\"result\":{{\"ready\":true}}}}"; },
+                    "dictation.start" => {
+                        reply = f"{{\"id\":{id},\"result\":{{\"recording_id\":\"rec-1\"}}}}\n{{\"event\":\"level\",\"value\":0.4}}";
+                        keep_open = true;
+                    },
+                    "dictation.stop" => { reply = f"{{\"id\":{id},\"result\":{{\"text\":\"  the shadow flickers  \"}}}}"; },
+                    "dictation.cancel" => { reply = f"{{\"id\":{id},\"result\":{{\"ok\":true}}}}"; },
+                    "session.prompt" => {
+                        prompts += 1;
+                        if prompts == 1 {
+                            reply = "".to_string();
+                        } else {
+                            reply = f"{{\"id\":{id},\"result\":{{\"ok\":true}}}}";
+                        }
+                    },
+                    _ => { reply = f"{{\"id\":{id},\"error\":\"unknown method\"}}"; }
+                }
+                mid := capture_main::jget_str(&params, b"message_id");
+                text := capture_main::jget_str(&params, b"text").replace("\n", "|");
+                rid := capture_main::jget_str(&params, b"recording_id");
+                lines_log = lines_log + method + " " + mid + rid + " " + text + "\n";
+                fs::write(log.bytes(), lines_log.bytes()) ?? ();
+                if reply.len() > 0 {
+                    capture_main::write_all(fd, (reply + "\n").bytes(), 500);
+                }
+                if !keep_open {
+                    unsafe {
+                        ffi_sys::borg_fd_close(fd);
+                    }
+                    clients[i] = -1;
+                    break;
+                }
+            }
+            if eof && (clients[i] >= 0) {
+                unsafe {
+                    ffi_sys::borg_fd_close(fd);
+                }
+                clients[i] = -1;
+            }
+        }
+        if fs::exists((sock + ".stop").bytes()) {
+            break;
+        }
+    }
+    unsafe {
+        ffi_sys::borg_ipc_close_listener(lfd.val);
+    }
+    0
+}
+
+// CAPTURE_TEST_ROLE=capture: this binary acts as `borg-capture ARGS`.
+fn capture_role() -> u64 {
+    all := env::args();
+    mut rest := string[];
+    for i, a in &all {
+        if i > 0 {
+            rest.push(a.bytes().text());
+        }
+    }
+    mut cli := capture_main::default_cli();
+    match capture_main::load_cli(&rest) {
+        capture_main::Parsed::Ok(c) => { cli = c; },
+        capture_main::Parsed::Err(m) => { return 2; }
+    }
+    match capture_main::run_capture(cli) {
+        e: capture_main::CapErr => {
+            println(f"capture error: {e.msg}");
+            return 1;
+        },
+        _ => {}
+    }
+    0
+}
+
+fn spawn_role(role: &str, root: &[u8], args: &string[], extra_env: &string[]) -> capture_main::Child {
+    exe := process::executable().to_text_lossy();
+    mut env_s := string[];
+    for e in process::environment_entries() {
+        if e.starts_with(b"XDG_RUNTIME_DIR=") || e.starts_with(b"XDG_CONFIG_HOME=") || e.starts_with(b"BORG_CAPTURE_") || e.starts_with(b"CAPTURE_TEST_")
+            || e.starts_with(b"NIRI_SOCKET=") || e.starts_with(b"WAYLAND_DISPLAY=") {
+            continue;
+        }
+        env_s.push(e.to_text_lossy());
+    }
+    env_s.push("CAPTURE_TEST_ROLE=" + role);
+    env_s.push("XDG_RUNTIME_DIR=" + root.text());
+    env_s.push("XDG_CONFIG_HOME=" + root.text() + "/config");
+    env_s.push("CAPTURE_TEST_SOCK=" + root.text() + "/borg/borgd.sock");
+    env_s.push("CAPTURE_TEST_LOG=" + root.text() + "/borgd.log");
+    env_s.push("BORG_CAPTURE_SCREENSHOT_COMMAND=printf 'PNGDATA' > {output}");
+    env_s.push("BORG_CAPTURE_SOUNDS=0");
+    env_s.push("BORG_CAPTURE_NOTIFICATIONS=0");
+    for e in extra_env {
+        env_s.push(e.bytes().text());
+    }
+    mut argv := string[exe];
+    for a in args {
+        argv.push(a.bytes().text());
+    }
+    capture_main::spawn(&argv, &env_s, false, true, false)
+}
+
+fn wait_phase(dir: &[u8], phase: &str, timeout_ms: u64) -> bool {
+    deadline := now_ms() + timeout_ms;
+    while now_ms() < deadline {
+        if let Some(r) = capture_main::send_control(dir, b"status") {
+            if r.phase == phase {
+                return true;
+            }
+        }
+        time::sleep_ms(10);
+    }
+    false
+}
+
+fn wait_exit(c: &mut capture_main::Child, timeout_ms: u64) -> bool {
+    deadline := now_ms() + timeout_ms;
+    while (c.running || !c.out_eof) && (now_ms() < deadline) {
+        time::sleep_ms(5);
+        c.pump();
+    }
+    !c.running
+}
+
+fn e2e_tests(t: &mut Tally) {
+    root := temp_root("e2e");
+    fs::create_dir_all((root + "/borg").bytes()) ?? ();
+    shots := root + "/shots";
+    mut borgd := spawn_role("borgd", root.bytes(), &string[], &string[]);
+    deadline := now_ms() + 3000;
+    while !fs::exists((root + "/borg/borgd.sock").bytes()) && (now_ms() < deadline) {
+        time::sleep_ms(5);
+    }
+    capture_dir := root + "/borg/capture";
+
+    // A HUD that never reports ready (stuck loading fonts) is abandoned after the bounded
+    // startup wait; recording still arms. Then right-click / cancel: zero prompts delivered.
+    stall := root + "/stall-hud.sh";
+    fs::write(stall.bytes(), b"#!/bin/sh\nexec sleep 30\n") ?? ();
+    match process::run(&u8[][b"chmod".copy(), b"+x".copy(), stall.bytes().copy()]) {
+        e: process::Error => { check(t, false, "chmod stall hud"); },
+        _ => {}
+    }
+    mut a1 := args_of(&["--mode", "still", "--dir"]);
+    a1.push(shots.bytes().text());
+    t0 := now_ms();
+    mut cap := spawn_role("capture", root.bytes(), &a1, &string["BORG_CAPTURE_HUD_BIN=" + stall]);
+    check(t, wait_phase(capture_dir.bytes(), "recording", 6000), "e2e: reaches recording");
+    waited := now_ms() - t0;
+    check(t, waited >= 2400 && waited < 4500, f"e2e: stalled HUD bounded by the 2.5 s startup timeout ({waited} ms)");
+    second := capture_main::send_control(capture_dir.bytes(), b"cancel");
+    check(t, reply_is(second, "recording", "cancelling"), "e2e: cancel acknowledged");
+    check(t, wait_exit(&mut cap, 5000) && cap.exit_code == 0, "e2e: cancelled capture exits cleanly");
+    log1 := (fs::read_text((root + "/borgd.log").bytes()) ?? "".to_string());
+    check(t, log1.contains("dictation.cancel rec-1") && !log1.contains("session.prompt"), "e2e: cancel sends zero prompts");
+    check(t, !fs::exists((capture_dir + "/control.sock").bytes()), "e2e: cancelled capture released the socket");
+
+    // Second press during recording stops dictation and delivers exactly one logical prompt.
+    // Without Wayland the real HUD reports unavailable and the capture degrades to notifications.
+    mut a2 := args_of(&["--mode", "still", "--json", "--delivery", "queue", "--dir"]);
+    a2.push(shots.bytes().text());
+    t1 := now_ms();
+    mut cap2 := spawn_role("capture", root.bytes(), &a2, &string[]);
+    check(t, wait_phase(capture_dir.bytes(), "recording", 5000), "e2e: second run reaches recording");
+    check(t, now_ms() - t1 < 2000, "e2e: unavailable HUD degrades without waiting out the timeout");
+    toggled := capture_main::send_control(capture_dir.bytes(), b"toggle");
+    check(t, reply_is(toggled, "recording", "stopping_dictation"), "e2e: toggle -> stopping_dictation");
+    check(t, wait_exit(&mut cap2, 8000) && cap2.exit_code == 0, "e2e: delivered capture exits cleanly");
+    out := cap2.out.to_text_lossy();
+    check(t, out.contains("\"status\": \"delivered\"") && out.contains("the shadow flickers"), "e2e: delivery reported as JSON");
+    log2 := (fs::read_text((root + "/borgd.log").bytes()) ?? "".to_string());
+    mut ids := string[];
+    for line in log2.bytes().lines() {
+        if line.starts_with(b"session.prompt ") {
+            parts := line.split_byte(' ');
+            ids.push(parts[1].text());
+            check(t, line.contains(b"the shadow flickers|||[Capture context]") == false && line.ends_with(b"the shadow flickers"), "e2e: prompt is the trimmed transcript");
+        }
+    }
+    check(t, ids.len() == 2 && ids[0] == ids[1] && ids[0].len() == 36, "e2e: retry reuses the same message_id");
+    fs::write((root + "/borg/borgd.sock.stop").bytes(), b"") ?? ();
+    wait_exit(&mut borgd, 3000);
+    borgd.kill(100);
+    fs::remove_dir_all(root.bytes()) ?? ();
+    return;
+}
+
+fn main() -> u64 {
+    role := env::var(b"CAPTURE_TEST_ROLE") ?? "".to_string();
+    if role == "serve" {
+        return serve_role();
+    }
+    if role == "borgd" {
+        return borgd_role();
+    }
+    if role == "capture" {
+        return capture_role();
+    }
+    mut t := Tally { passed: 0, failed: 0 };
+    cli_tests(&mut t);
+    config_tests(&mut t);
+    control_table_tests(&mut t);
+    live_ipc_tests(&mut t);
+    cross_process_tests(&mut t);
+    classify_tests(&mut t);
+    burst_tests(&mut t);
+    prompt_tests(&mut t);
+    target_tests(&mut t);
+    evdev_hud_tests(&mut t);
+    delivery_tests(&mut t);
+    e2e_tests(&mut t);
+    println(f"capture_main_test: {t.passed} passed, {t.failed} failed");
+    if t.failed != 0 {
+        return 1;
+    }
+    0
+}

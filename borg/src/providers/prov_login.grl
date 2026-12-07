@@ -1,0 +1,1364 @@
+// Interactive subscription sign-in for Borg as non-blocking state machines a daemon polls with
+// the current time: Claude's browser PKCE login (loopback callback, or a pasted code when the
+// browser is on another device), the ChatGPT device-code login, vendor CLI sign-ins (Gemini, Grok,
+// Muse), subscription usage and banked-reset calls, and the `LoginManager` that runs one sign-in
+// at a time. Every endpoint can be rebased onto a test origin (`base`; "" is production).
+module prov_login;
+use json;
+use strings;
+use io;
+use ip;
+use socket;
+use host;
+use sha256;
+use ffi_sys;
+use net_http;
+use prov_types;
+use prov_auth;
+use prov_router;
+
+const LOGIN_TIMEOUT_MS: u64 = 600000;
+const DEVICE_TIMEOUT_MS: u64 = 900000;
+const HEADER_TIMEOUT_MS: u64 = 5000;
+const MAX_HEADER_BYTES: u64 = 8192;
+const MAX_CODE_BYTES: u64 = 8192;
+
+fn claude_authorize_url() -> &'static str {
+    "https://claude.com/cai/oauth/authorize"
+}
+// Where Claude shows the code to paste when the browser cannot reach a loopback port.
+fn claude_paste_redirect() -> &'static str {
+    "https://platform.claude.com/oauth/code/callback"
+}
+fn claude_profile_url() -> &'static str {
+    "https://api.anthropic.com/api/oauth/profile"
+}
+fn claude_usage_url() -> &'static str {
+    "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&at_wall=1&skip_spend=1"
+}
+fn claude_scopes() -> &'static str {
+    "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins"
+}
+fn codex_usercode_url() -> &'static str {
+    "https://auth.openai.com/api/accounts/deviceauth/usercode"
+}
+fn codex_device_token_url() -> &'static str {
+    "https://auth.openai.com/api/accounts/deviceauth/token"
+}
+fn codex_verification_url() -> &'static str {
+    "https://auth.openai.com/codex/device"
+}
+fn codex_device_redirect() -> &'static str {
+    "https://auth.openai.com/deviceauth/callback"
+}
+fn codex_usage_url() -> &'static str {
+    "https://chatgpt.com/backend-api/wham/usage"
+}
+
+fn paste_rejected() -> &'static str {
+    "That text is not from this sign-in. Paste the code or address from the newest link."
+}
+
+// ---- Encoding --------------------------------------------------------------------------------
+
+fn b64url(data: &[u8]) -> string {
+    mut out := u8[];
+    for b in net_http::base64_encode(data) {
+        if b == '+' {
+            out.push('-');
+        } else if b == '/' {
+            out.push('_');
+        } else if b != '=' {
+            out.push(b);
+        }
+    }
+    out.text()
+}
+
+// 32 random bytes, base64url without padding (PKCE verifier and state).
+fn random_token() -> prov_auth::AuthError!string {
+    mut buf := u8[0; 32];
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_sys::borg_csprng(&mut buf);
+    }
+    if rc != 0 {
+        return prov_auth::AuthError::Io("Claude PKCE entropy unavailable".text());
+    }
+    b64url(&buf)
+}
+
+// The S256 PKCE challenge of `verifier`.
+pub fn pkce_challenge(verifier: &[u8]) -> string {
+    b64url(&sha256::digest(verifier))
+}
+
+// application/x-www-form-urlencoded as URL query builders write it: alphanumerics and `*-._`
+// stay, a space is `+`, every other byte is `%XX`.
+pub fn form_encode(text: &[u8]) -> string {
+    hex := "0123456789ABCDEF".bytes();
+    mut out := u8[];
+    for b in text {
+        alnum := ((b >= 'a') && (b <= 'z')) || ((b >= 'A') && (b <= 'Z')) || (
+            (b >= '0') && (b <= '9')
+        );
+        if alnum || (b == '*') || (b == '-') || (b == '.') || (b == '_') {
+            out.push(b);
+        } else if b == ' ' {
+            out.push('+');
+        } else {
+            out.push('%');
+            out.push(hex[(b >> 4).u64()]);
+            out.push(hex[(b & 15).u64()]);
+        }
+    }
+    out.text()
+}
+
+fn hex_digit(b: u8) -> u64? {
+    if (b >= '0') && (b <= '9') {
+        return Some((b - '0').u64());
+    }
+    if (b >= 'a') && (b <= 'f') {
+        return Some((b - 'a').u64() + 10);
+    }
+    if (b >= 'A') && (b <= 'F') {
+        return Some((b - 'A').u64() + 10);
+    }
+    None
+}
+
+fn form_decode(text: &[u8]) -> string {
+    mut out := u8[];
+    mut i: u64 = 0;
+    while i < text.len() {
+        b := text[i];
+        if b == '+' {
+            out.push(' ');
+        } else if (b == '%') && (i + 2 < text.len()) {
+            match hex_digit(text[i + 1]) {
+                Some(hi) => {
+                    match hex_digit(text[i + 2]) {
+                        Some(lo) => {
+                            out.push((hi * 16 + lo).u8());
+                            i += 3;
+                            continue;
+                        },
+                        None => {}
+                    }
+                },
+                None => {}
+            }
+            out.push(b);
+        } else {
+            out.push(b);
+        }
+        i += 1;
+    }
+    out.to_text_lossy()
+}
+
+// Constant-time comparison of a returned state with the login's own.
+fn same_secret(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    mut diff: u8 = 0;
+    for i, x in a {
+        diff = diff | (x ^ b[i]);
+    }
+    diff == 0
+}
+
+pub struct PastedCode {
+    pub code: string,
+    pub state: string
+}
+
+// The code and state in pasted text: the address the browser landed on (`?code=..&state=..`) or
+// the `code#state` Claude's page shows. The state still has to be checked against the login's.
+pub fn parse_pasted_code(text: &[u8]) -> PastedCode? {
+    t := text.trim();
+    mut code := "".text();
+    mut state := "".text();
+    if t.contains("://") {
+        let Some(q) = t.find("?") else {
+            return None;
+        };
+        mut query := &t[q + 1..];
+        if let Some(hash) = query.find("#") {
+            query = &query[..hash];
+        }
+        mut has_state := false;
+        for pair in query.split("&") {
+            eq := pair.find("=") ?? pair.len();
+            key := form_decode(&pair[..eq]);
+            mut value := "".text();
+            if eq < pair.len() {
+                value = form_decode(&pair[eq + 1..]);
+            }
+            if key == "code" {
+                code = value;
+            } else if key == "state" {
+                state = value;
+                has_state = true;
+            }
+        }
+        if !has_state {
+            return None;
+        }
+    } else {
+        let Some(hash) = t.find("#") else {
+            return None;
+        };
+        code = t[..hash].text();
+        state = t[hash + 1..].text();
+    }
+    if (code.len() == 0) || (code.len() > MAX_CODE_BYTES) {
+        return None;
+    }
+    Some(PastedCode { code: code, state: state })
+}
+
+// ---- Loopback callback -----------------------------------------------------------------------
+
+struct PendingCallback {
+    stream: socket::Stream,
+    buf: u8[],
+    deadline_ms: u64
+}
+
+pub enum CallbackPoll {
+    Waiting,
+    Code(PastedCode),
+    // The user declined in the browser (an OAuth `error` carrying this login's state).
+    Denied
+}
+
+enum Callback {
+    Reject,
+    Denied,
+    Code(PastedCode)
+}
+
+// The browser's redirect target: `127.0.0.1:0`, loopback peers only, each request's head bounded
+// to 8 KiB and 5 s, never blocking the caller.
+pub struct LoopbackListener {
+    listener: socket::Listener,
+    pub port: u64,
+    pending: PendingCallback[]
+}
+
+fn respond(stream: &socket::Stream, accepted: bool) {
+    mut status := "400 Bad Request";
+    mut body := "Login callback was not accepted.\n";
+    if accepted {
+        status = "200 OK";
+        body = "Callback received. Return to Borg to finish login.\n";
+    }
+    reply := f"HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {body.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}";
+    stream.write_all(reply.bytes());
+}
+
+// Only an origin-form `GET /callback` with one code, one state and at most one error; the state
+// must be this login's before an error or code means anything.
+fn parse_callback(head: &[u8], state: &[u8]) -> Callback {
+    if !head.is_utf8() {
+        return .Reject;
+    }
+    line := &head[..(head.find("\r\n") ?? head.len())];
+    parts := line.split(" ");
+    if (parts.len() != 3)
+        || (parts[0] != "GET")
+        || ((parts[2] != "HTTP/1.1") && (parts[2] != "HTTP/1.0")) {
+        return .Reject;
+    }
+    target := parts[1];
+    q := target.find("?") ?? target.len();
+    if (&target[..q] != "/callback") || target.contains("#") {
+        return .Reject;
+    }
+    mut code := "".text();
+    mut returned := "".text();
+    mut seen_code := false;
+    mut seen_state := false;
+    mut seen_error := false;
+    if q < target.len() {
+        for pair in target[q + 1..].split("&") {
+            eq := pair.find("=") ?? pair.len();
+            key := form_decode(&pair[..eq]);
+            mut value := "".text();
+            if eq < pair.len() {
+                value = form_decode(&pair[eq + 1..]);
+            }
+            if key == "code" {
+                if seen_code {
+                    return .Reject;
+                }
+                seen_code = true;
+                code = value;
+            } else if key == "state" {
+                if seen_state {
+                    return .Reject;
+                }
+                seen_state = true;
+                returned = value;
+            } else if key == "error" {
+                if seen_error {
+                    return .Reject;
+                }
+                seen_error = true;
+            }
+        }
+    }
+    if !seen_state || !same_secret(&returned, state) {
+        return .Reject;
+    }
+    if seen_error {
+        return .Denied;
+    }
+    if code.len() == 0 {
+        return .Reject;
+    }
+    .Code(PastedCode { code: code, state: returned })
+}
+
+impl LoopbackListener {
+    pub fn bind() -> prov_auth::AuthError!LoopbackListener {
+        match socket::bind(&ip::parse("127.0.0.1")!, 0, false) {
+            l: socket::Listener => {
+                port := l.port();
+                return LoopbackListener { listener: l, port: port, pending: PendingCallback[] };
+            },
+            e: io::Error => {
+                return prov_auth::AuthError::Io(f"cannot bind the login callback: {e.show()}");
+            }
+        }
+    }
+
+    // Accepts and advances callback requests without blocking: this login's code, its denial, or
+    // `Waiting`. Every other request is answered 400 and collection continues.
+    pub fn poll(&mut self, state: &[u8], now_ms: u64) -> CallbackPoll {
+        while prov_router::wait_fd(self.listener.fd, prov_router::POLLIN, 0) {
+            match self.listener.accept(1) {
+                s: socket::Stream => {
+                    mut loopback := false;
+                    if let Some(peer) = s.peer() {
+                        loopback = peer.is_loopback();
+                    }
+                    if loopback {
+                        self
+                            .pending
+                            .push(
+                                PendingCallback {
+                                    stream: s,
+                                    buf: u8[],
+                                    deadline_ms: now_ms + HEADER_TIMEOUT_MS,
+                                }
+                            );
+                    } else {
+                        s.close();
+                    }
+                },
+                e: io::Error => {
+                    break;
+                }
+            }
+        }
+        mut i: u64 = 0;
+        while i < self.pending.len() {
+            fd := self.pending[i].stream.fd;
+            mut closed := false;
+            while prov_router::wait_fd(fd, prov_router::POLLIN, 0) {
+                room := MAX_HEADER_BYTES - self.pending[i].buf.len();
+                data := host::read_fd(fd, room);
+                if data.len() == 0 {
+                    closed = true;
+                    break;
+                }
+                self.pending[i].buf.append(&data);
+                if (self.pending[i].buf.len() >= MAX_HEADER_BYTES)
+                    || self.pending[i].buf.contains("\r\n\r\n") {
+                    break;
+                }
+            }
+            mut end: u64 = 0;
+            mut complete := false;
+            if let Some(at) = self.pending[i].buf.find("\r\n\r\n") {
+                end = at;
+                complete = true;
+            }
+            if !complete {
+                over := (self.pending[i].buf.len() >= MAX_HEADER_BYTES) || (
+                    now_ms >= self.pending[i].deadline_ms
+                );
+                if closed || over {
+                    done := self.pending.remove(i);
+                    respond(&done.stream, false);
+                    done.stream.close();
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            done := self.pending.remove(i);
+            callback := parse_callback(&done.buf[..end], state);
+            match callback {
+                Reject => {
+                    respond(&done.stream, false);
+                    done.stream.close();
+                },
+                Denied => {
+                    respond(&done.stream, false);
+                    done.stream.close();
+                    return .Denied;
+                },
+                Code(c) => {
+                    respond(&done.stream, true);
+                    done.stream.close();
+                    return .Code(c);
+                }
+            }
+        }
+        .Waiting
+    }
+
+    pub fn close(self) {
+        for p in self.pending {
+            p.stream.close();
+        }
+        self.listener.close();
+    }
+}
+
+// ---- HTTP ------------------------------------------------------------------------------------
+
+fn header(name: &[u8], value: &[u8]) -> prov_types::Header {
+    prov_types::Header { name: name.text(), value: value.text() }
+}
+
+// One bounded exchange (10 s connect, 30 s read, 1 MiB body): the status and body.
+fn fetch(
+    method: &[u8],
+    url: &[u8],
+    headers: prov_types::Header[],
+    body: &[u8],
+    what: &[u8]
+) -> prov_auth::AuthError!(u64, u8[]) {
+    req := prov_types::HttpRequest {
+        method: method.text(),
+        url: url.text(),
+        headers: headers,
+        body: body.text(),
+    };
+    mut limits := prov_router::default_limits();
+    limits.connect_timeout_ms = 10000;
+    limits.read_timeout_ms = 30000;
+    limits.max_body = 1048576;
+    match prov_router::send(&req, &limits) {
+        c: prov_router::Connection => {
+            mut conn := c;
+            data := conn.read_body();
+            conn.close();
+            match data {
+                d: u8[] => {
+                    return (conn.status(), d);
+                },
+                e: prov_router::NetError => {
+                    return prov_auth::AuthError::Io(f"{what.text()} response failed ({e.code})");
+                }
+            }
+        },
+        e: prov_router::NetError => {
+            return prov_auth::AuthError::Io(f"{what.text()} connection failed ({e.code})");
+        }
+    }
+}
+
+// The JSON object of a 2xx answer. A rejection names only the status, never the server's text.
+fn json_answer(answer: (u64, u8[]), what: &[u8]) -> prov_auth::AuthError!json::Value {
+    (status, body) := answer;
+    if (status == 400) || (status == 401) || (status == 403) {
+        return prov_auth::AuthError::Invalid(f"{what.text()} rejected (HTTP {status})");
+    }
+    if (status < 200) || (status > 299) {
+        return prov_auth::AuthError::Io(f"{what.text()} unavailable (HTTP {status})");
+    }
+    let Some(doc) = prov_types::parse_json(&body) else {
+        return prov_auth::AuthError::Invalid(f"{what.text()} answered with invalid JSON");
+    };
+    if !prov_types::is_object(&doc) {
+        return prov_auth::AuthError::Invalid(f"{what.text()} answered with invalid JSON");
+    }
+    doc
+}
+
+fn json_headers() -> prov_types::Header[] {
+    mut h := prov_types::Header[];
+    h.push(header("Content-Type", "application/json"));
+    h
+}
+
+// Token endpoints answer a `claude-code/*` agent with 429; Claude Code posts grants as axios.
+fn token_headers() -> prov_types::Header[] {
+    mut h := json_headers();
+    h.push(header("Accept", "application/json, text/plain, */*"));
+    h.push(header("User-Agent", "axios/1.15.2"));
+    h
+}
+
+// Usage and reset calls identify as Claude Code's CLI so banked-reset entitlements are included.
+fn claude_cli_headers(access_token: &[u8]) -> prov_types::Header[] {
+    mut h := json_headers();
+    h.push(header("Authorization", &f"Bearer {access_token.text()}"));
+    h.push(header("User-Agent", "claude-cli/2.1.332 (external, cli)"));
+    h.push(header("x-app", "cli"));
+    h.push(header("anthropic-client-platform", "cli"));
+    h.push(header("Cache-Control", "no-cache"));
+    h.push(header("anthropic-beta", "oauth-2025-04-20"));
+    h
+}
+
+// ---- Claude browser login --------------------------------------------------------------------
+
+pub struct ClaudePkceLogin {
+    verifier: string,
+    state: string,
+    redirect_uri: string,
+    // Safe to show: no token or verifier.
+    pub authorize_url: string,
+    // The authority the login is saved to, and its account name ("" for a re-login).
+    pub dir: string,
+    pub account: string,
+    deadline_ms: u64,
+    // The loopback listener; empty for a paste-only login.
+    loopback: LoopbackListener[]
+}
+
+impl ClaudePkceLogin {
+    // A login for `dir`. `paste_only` serves a browser on another device: Claude then shows the
+    // code on its own page instead of redirecting to a loopback port the browser cannot reach.
+    pub fn begin(
+        dir: &[u8],
+        account: &[u8],
+        paste_only: bool,
+        now_ms: u64
+    ) -> prov_auth::AuthError!ClaudePkceLogin {
+        verifier := random_token()?;
+        state := random_token()?;
+        mut loopback := LoopbackListener[];
+        mut redirect := claude_paste_redirect().text();
+        if !paste_only {
+            l := LoopbackListener::bind()?;
+            redirect = f"http://localhost:{l.port}/callback";
+            loopback.push(l);
+        }
+        client := form_encode(prov_auth::claude_client_id().bytes());
+        target := form_encode(&redirect);
+        scope := form_encode(claude_scopes().bytes());
+        challenge := form_encode(&pkce_challenge(&verifier));
+        returned := form_encode(&state);
+        url := f"{claude_authorize_url()}?code=true&client_id={client}&response_type=code&redirect_uri={target}&scope={scope}&code_challenge={challenge}&code_challenge_method=S256&state={returned}";
+        ClaudePkceLogin {
+            verifier: verifier,
+            state: state,
+            redirect_uri: redirect,
+            authorize_url: url,
+            dir: dir.text(),
+            account: account.text(),
+            deadline_ms: now_ms + LOGIN_TIMEOUT_MS,
+            loopback: loopback,
+        }
+    }
+
+    pub fn pastes_code(&self) -> bool {
+        self.loopback.len() == 0
+    }
+
+    pub fn expired(&self, now_ms: u64) -> bool {
+        now_ms >= self.deadline_ms
+    }
+
+    pub fn poll_callback(&mut self, now_ms: u64) -> CallbackPoll {
+        if self.loopback.len() == 0 {
+            return .Waiting;
+        }
+        self.loopback[0].poll(&self.state, now_ms)
+    }
+
+    // The code in pasted text, when the text carries this login's state.
+    pub fn accept_pasted(&self, text: &[u8]) -> string? {
+        let Some(pasted) = parse_pasted_code(text) else {
+            return None;
+        };
+        if !same_secret(&pasted.state, &self.state) {
+            return None;
+        }
+        Some(pasted.code)
+    }
+
+    pub fn close(&mut self) {
+        for l in self.loopback.replace(LoopbackListener[]) {
+            l.close();
+        }
+    }
+}
+
+// Exchanges the authorization code and saves the grant under the authority's refresh lock: the
+// code is single-use, so the grant is persisted before anything else can fail.
+fn exchange_grant(
+    login: &ClaudePkceLogin,
+    code: &[u8],
+    base: &[u8],
+    now_ms: u64
+) -> prov_auth::AuthError!prov_auth::TokenGrant {
+    lock := prov_auth::claude_refresh_lock(&login.dir, prov_auth::LOCK_TIMEOUT_MS)?;
+    defer lock.release();
+    mut body := prov_types::JsonObject::new();
+    body.str("grant_type", "authorization_code");
+    body.str("code", code);
+    body.str("redirect_uri", &login.redirect_uri);
+    body.str("client_id", prov_auth::claude_client_id().bytes());
+    body.str("code_verifier", &login.verifier);
+    body.str("state", &login.state);
+    url := prov_router::rebase_url(prov_router::claude_token_url().bytes(), base);
+    answer := fetch("POST", &url, token_headers(), &json::to_text(&body.value()), "Claude login")?;
+    (status, data) := answer;
+    if (status < 200) || (status > 299) {
+        return prov_auth::AuthError::Invalid(
+            f"Claude login code was rejected (HTTP {status}); restart login"
+        );
+    }
+    grant := prov_auth::parse_grant(&data)?;
+    prov_auth::store_claude_login(&login.dir, &grant, now_ms)?;
+    grant
+}
+
+// Completes a Claude login with its code: the grant is exchanged and saved, then the account's
+// profile (plan, rate-limit tier, account binding) is recorded when the login can read it. A
+// profile that cannot be fetched leaves the saved login in place.
+pub fn exchange_claude_code(
+    login: &ClaudePkceLogin,
+    code: &[u8],
+    base: &[u8],
+    now_ms: u64
+) -> prov_auth::AuthError!() {
+    grant := exchange_grant(login, code, base, now_ms)?;
+    mut profile_scope := false;
+    for s in grant.scope.bytes().split_whitespace() {
+        profile_scope = profile_scope || (s == "user:profile");
+    }
+    if !profile_scope {
+        return ();
+    }
+    login_now := prov_auth::load_claude(&login.dir)?;
+    mut h := json_headers();
+    h.push(header("Authorization", &f"Bearer {login_now.access_token()}"));
+    h.push(header("User-Agent", "claude-code/2.1.296"));
+    h.push(header("Cache-Control", "no-cache"));
+    url := prov_router::rebase_url(claude_profile_url().bytes(), base);
+    match fetch("GET", &url, h, "", "Claude profile") {
+        answer: (u64, u8[]) => {
+            match json_answer(answer, "Claude profile") {
+                doc: json::Value => {
+                    prov_auth::apply_claude_profile(&login.dir, &doc)?;
+                },
+                e: prov_auth::AuthError => {}
+            }
+        },
+        e: prov_auth::AuthError => {}
+    }
+    ()
+}
+
+// ---- ChatGPT device login --------------------------------------------------------------------
+
+pub struct CodexDeviceLogin {
+    pub user_code: string,
+    pub verification_url: string,
+    device_auth_id: string,
+    interval_ms: u64,
+    next_poll_ms: u64,
+    deadline_ms: u64,
+    // The `auth.json` the login is saved to, and its account name ("" for a re-login).
+    pub file: string,
+    pub account: string,
+    // The selected authority when the login began; a change meanwhile is never overwritten.
+    selection_at_start: string
+}
+
+pub enum DevicePoll {
+    Pending,
+    Approved(prov_auth::CodexAuth)
+}
+
+fn valid_user_code(code: &[u8]) -> bool {
+    if (code.len() == 0) || (code.len() > 128) {
+        return false;
+    }
+    for b in code {
+        ok := ((b >= 'a') && (b <= 'z'))
+            || ((b >= 'A') && (b <= 'Z'))
+            || ((b >= '0') && (b <= '9'))
+            || (b == '-');
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+// Starts a device login for `file`: the code to approve at `verification_url`, polled at the
+// server's interval (1-60 s, 5 by default) for 15 minutes.
+pub fn begin_codex_device(
+    file: &[u8],
+    account: &[u8],
+    selection: &[u8],
+    base: &[u8],
+    now_ms: u64
+) -> prov_auth::AuthError!CodexDeviceLogin {
+    mut body := prov_types::JsonObject::new();
+    body.str("client_id", prov_auth::openai_client_id().bytes());
+    url := prov_router::rebase_url(codex_usercode_url().bytes(), base);
+    doc := json_answer(
+        fetch("POST", &url, json_headers(), &json::to_text(&body.value()), "ChatGPT device login")?,
+        "ChatGPT device login"
+    )?;
+    mut code := prov_types::text_of(&doc, "user_code");
+    if code.len() == 0 {
+        code = prov_types::text_of(&doc, "usercode");
+    }
+    if !valid_user_code(&code) {
+        return prov_auth::AuthError::Invalid(
+            "ChatGPT device login returned an invalid approval code".text()
+        );
+    }
+    device := prov_types::text_of(&doc, "device_auth_id");
+    if device.len() == 0 {
+        return prov_auth::AuthError::Invalid("ChatGPT device login omitted its identifier".text());
+    }
+    mut interval := prov_types::uint_of(&doc, "interval") ?? (
+        prov_types::text_of(&doc, "interval").trim().parse_u64() ?? 5
+    );
+    if interval < 1 {
+        interval = 1;
+    }
+    if interval > 60 {
+        interval = 60;
+    }
+    CodexDeviceLogin {
+        user_code: code,
+        verification_url: codex_verification_url().text(),
+        device_auth_id: device,
+        interval_ms: interval * 1000,
+        next_poll_ms: now_ms + interval * 1000,
+        deadline_ms: now_ms + DEVICE_TIMEOUT_MS,
+        file: file.text(),
+        account: account.text(),
+        selection_at_start: selection.text(),
+    }
+}
+
+// Checks the approval once its interval has passed (HTTP 403/404 means not yet). Once approved,
+// the authorization code is exchanged and the login saved (0600, atomic) — unless the selected
+// authority (`selection`) changed since the login began.
+pub fn poll_codex_device(
+    login: &mut CodexDeviceLogin,
+    selection: &[u8],
+    base: &[u8],
+    now_ms: u64
+) -> prov_auth::AuthError!DevicePoll {
+    if now_ms >= login.deadline_ms {
+        return prov_auth::AuthError::Invalid(
+            "ChatGPT device approval expired; start login again".text()
+        );
+    }
+    if now_ms < login.next_poll_ms {
+        return DevicePoll::Pending;
+    }
+    login.next_poll_ms = now_ms + login.interval_ms;
+    mut body := prov_types::JsonObject::new();
+    body.str("device_auth_id", &login.device_auth_id);
+    body.str("user_code", &login.user_code);
+    url := prov_router::rebase_url(codex_device_token_url().bytes(), base);
+    answer := fetch(
+        "POST",
+        &url,
+        json_headers(),
+        &json::to_text(&body.value()),
+        "ChatGPT device approval"
+    )?;
+    if (answer.0 == 403) || (answer.0 == 404) {
+        return DevicePoll::Pending;
+    }
+    approval := json_answer(answer, "ChatGPT device approval")?;
+    code := prov_types::text_of(&approval, "authorization_code");
+    verifier := prov_types::text_of(&approval, "code_verifier");
+    if (code.len() == 0) || (verifier.len() == 0) {
+        return prov_auth::AuthError::Invalid(
+            "ChatGPT device approval omitted its authorization code".text()
+        );
+    }
+    client := form_encode(prov_auth::openai_client_id().bytes());
+    redirect := form_encode(codex_device_redirect().bytes());
+    form := f"grant_type=authorization_code&client_id={client}&code={form_encode(&code)}&code_verifier={form_encode(&verifier)}&redirect_uri={redirect}";
+    mut h := prov_types::Header[];
+    h.push(header("Content-Type", "application/x-www-form-urlencoded"));
+    token_url := prov_router::rebase_url(prov_router::openai_token_url().bytes(), base);
+    exchanged := fetch("POST", &token_url, h, &form, "ChatGPT authorization exchange")?;
+    (status, data) := exchanged;
+    if (status < 200) || (status > 299) {
+        return prov_auth::AuthError::Invalid(
+            f"ChatGPT authorization exchange rejected (HTTP {status})"
+        );
+    }
+    grant := prov_auth::parse_grant(&data)?;
+    if selection != login.selection_at_start {
+        return prov_auth::AuthError::Invalid(
+            "ChatGPT credential selection changed during login; saved credentials were kept".text()
+        );
+    }
+    auth := prov_auth::store_codex_login(&login.file, &grant, &prov_router::rfc3339(now_ms))?;
+    DevicePoll::Approved(auth)
+}
+
+// ---- Usage and banked resets -----------------------------------------------------------------
+
+// The Claude subscription's usage windows and banked resets, as the endpoint reports them.
+pub fn fetch_claude_usage(access_token: &[u8], base: &[u8]) -> prov_auth::AuthError!json::Value {
+    url := prov_router::rebase_url(claude_usage_url().bytes(), base);
+    json_answer(
+        fetch("GET", &url, claude_cli_headers(access_token), "", "Claude usage")?,
+        "Claude usage"
+    )
+}
+
+// Redeems a banked Claude rate-limit reset (`program` such as `cedar_ember` or `juniper_tide`,
+// optionally a specific grant) for the login's organization.
+pub fn redeem_claude_reset(
+    access_token: &[u8],
+    org_uuid: &[u8],
+    program: &[u8],
+    grant_id: &[u8],
+    base: &[u8]
+) -> prov_auth::AuthError!json::Value {
+    mut valid := org_uuid.len() > 0;
+    for b in org_uuid {
+        valid = valid && (
+            ((b >= 'a') && (b <= 'z'))
+                || ((b >= 'A') && (b <= 'Z'))
+                || ((b >= '0') && (b <= '9'))
+                || (b == '-')
+                || (b == '_')
+        );
+    }
+    if !valid {
+        return prov_auth::AuthError::Invalid("invalid Claude organization identifier".text());
+    }
+    mut body := prov_types::JsonObject::new();
+    body.str("program", program);
+    if grant_id.len() > 0 {
+        body.str("grant_id", grant_id);
+    }
+    url := prov_router::rebase_url(
+        &f"https://api.anthropic.com/api/organizations/{org_uuid.text()}/reset_rate_limits",
+        base
+    );
+    json_answer(
+        fetch(
+            "POST",
+            &url,
+            claude_cli_headers(access_token),
+            &json::to_text(&body.value()),
+            "Claude reset"
+        )?,
+        "Claude reset"
+    )
+}
+
+// The ChatGPT subscription's usage for `account_id`.
+pub fn fetch_codex_usage(
+    access_token: &[u8],
+    account_id: &[u8],
+    base: &[u8]
+) -> prov_auth::AuthError!json::Value {
+    mut h := prov_types::Header[];
+    h.push(header("Authorization", &f"Bearer {access_token.text()}"));
+    h.push(header("ChatGPT-Account-Id", account_id));
+    h.push(header("originator", "borg"));
+    url := prov_router::rebase_url(codex_usage_url().bytes(), base);
+    json_answer(fetch("GET", &url, h, "", "ChatGPT usage")?, "ChatGPT usage")
+}
+
+// ---- Vendor CLI sign-in ----------------------------------------------------------------------
+
+// A sign-in that belongs to the vendor's own CLI (Gemini through `agy`, Grok, Muse), streamed
+// line by line from its stdout and stderr.
+pub struct VendorCliLogin {
+    pub lane: prov_auth::Lane,
+    child: prov_router::Child
+}
+
+// The CLI command that signs a lane in, or None for lanes Borg signs in itself.
+fn vendor_login_argv(lane: prov_auth::Lane) -> string[]? {
+    mut argv := string[];
+    match lane {
+        .Gemini => {
+            argv.push("agy".text());
+            argv.push("acp".text());
+            argv.push("--login".text());
+        },
+        .Grok => {
+            argv.push("grok".text());
+            argv.push("login".text());
+        },
+        .Muse => {
+            argv.push("muse".text());
+            argv.push("login".text());
+        },
+        _ => {
+            return None;
+        }
+    }
+    Some(argv)
+}
+
+pub fn begin_vendor_login(lane: prov_auth::Lane) -> prov_auth::AuthError!VendorCliLogin {
+    let Some(argv) = vendor_login_argv(lane) else {
+        return prov_auth::AuthError::Invalid(
+            f"{prov_auth::lane_label(lane)} is not signed in through its CLI"
+        );
+    };
+    // Antigravity must sign in to the subscription, never pick up an API key from the
+    // environment.
+    mut keys := string[];
+    mut vals := string[];
+    if lane == .Gemini {
+        keys.push("GEMINI_API_KEY".text());
+        keys.push("GOOGLE_API_KEY".text());
+        vals.push("".text());
+        vals.push("".text());
+    }
+    match prov_router::spawn_child_env(&argv, "", &keys, &vals) {
+        c: prov_router::Child => {
+            return VendorCliLogin { lane: lane, child: c };
+        },
+        e: prov_router::NetError => {
+            return prov_auth::AuthError::Io(f"failed to start {argv[0]} login ({e.message})");
+        }
+    }
+}
+
+impl VendorCliLogin {
+    // Output lines since the last poll and, once the CLI has exited, its exit code (checked first,
+    // so everything it wrote before exiting is still read).
+    pub fn poll(&mut self, out: &mut string[]) -> i32? {
+        exit := self.child.poll_exit();
+        loop {
+            match self.child.read_line(0) {
+                line: string => {
+                    out.push(line);
+                },
+                e: prov_router::NetError => {
+                    break;
+                }
+            }
+        }
+        for line in self.child.drain_stderr() {
+            out.push(line);
+        }
+        exit
+    }
+
+    // Forwards a pasted code to the CLI.
+    pub fn send(&mut self, text: &[u8]) -> prov_router::NetError!() {
+        self.child.write_line(text)
+    }
+
+    pub fn stderr_tail(&self) -> string {
+        self.child.stderr_tail()
+    }
+
+    pub fn close(&mut self) {
+        self.child.close(1000);
+    }
+}
+
+// ---- One sign-in at a time -------------------------------------------------------------------
+
+// One line of sign-in progress: the link to open and the code to enter when it names them.
+pub struct LoginStatus {
+    pub line: string,
+    pub url: string,
+    pub user_code: string,
+    pub accepts_code: bool
+}
+
+pub enum LoginEvent {
+    Status(LoginStatus),
+    // The sign-in finished; the login is saved and selected.
+    Connected(string),
+    Failed(string)
+}
+
+enum Active {
+    Idle,
+    Claude(ClaudePkceLogin),
+    Codex(CodexDeviceLogin),
+    Vendor(VendorCliLogin)
+}
+
+// The browser that finishes a sign-in is on another device: over SSH, or on a host without a
+// graphical session.
+pub fn browser_elsewhere(env: &prov_auth::EnvVars) -> bool {
+    (env.get("SSH_CONNECTION").len() > 0) || (env.get("SSH_TTY").len() > 0) || (
+        (env.get("DISPLAY").len() == 0) && (env.get("WAYLAND_DISPLAY").len() == 0)
+    )
+}
+
+// A progress line with its first `https://` word as the link and the word after "enter code " as
+// the code to enter.
+pub fn status_of_line(line: &[u8], accepts_code: bool) -> LoginStatus {
+    mut url := "".text();
+    for word in line.split_whitespace() {
+        if word.starts_with("https://") {
+            url = word.text();
+            break;
+        }
+    }
+    mut code := "".text();
+    if let Some(at) = line.find("enter code ") {
+        rest := &line[at + "enter code ".len()..];
+        words := rest.split_whitespace();
+        if words.len() > 0 {
+            code = words[0].text();
+        }
+    }
+    LoginStatus { line: line.text(), url: url, user_code: code, accepts_code: accepts_code }
+}
+
+fn status(line: &[u8], url: &[u8], user_code: &[u8], accepts_code: bool) -> LoginEvent {
+    .Status(
+        LoginStatus {
+            line: line.text(),
+            url: url.text(),
+            user_code: user_code.text(),
+            accepts_code: accepts_code,
+        }
+    )
+}
+
+fn connected(what: &[u8], account: &[u8]) -> LoginEvent {
+    mut line := f"Connected {what.text()}";
+    if account.len() > 0 {
+        line.append(&f" account {account.text()}");
+    }
+    line.append(". Saved API credentials were kept.");
+    .Connected(line)
+}
+
+// Runs at most one sign-in. `start` begins one, `poll` advances it with the current time,
+// `submit_code` takes text the user pasted, `cancel` abandons it; each answers the events to show.
+pub struct LoginManager {
+    env: prov_auth::EnvVars,
+    base: string,
+    active: Active,
+    lane: prov_auth::Lane
+}
+
+impl LoginManager {
+    // `base` rebases every endpoint ("" = production).
+    pub fn new(env: prov_auth::EnvVars, base: &[u8]) -> LoginManager {
+        LoginManager { env: env, base: base.text(), active: .Idle, lane: .Claude }
+    }
+
+    fn auth(&self) -> prov_auth::AuthError!prov_auth::AuthManager {
+        prov_auth::AuthManager::load(self.env.snapshot())
+    }
+
+    // The lane signing in, or "" when idle.
+    pub fn active_lane(&self) -> &'static str {
+        match &self.active {
+            Idle => {
+                return "";
+            },
+            _ => {
+                return prov_auth::lane_id(self.lane);
+            }
+        }
+    }
+
+    pub fn start(
+        &mut self,
+        lane_name: &[u8],
+        account: &[u8],
+        now_ms: u64
+    ) -> prov_auth::AuthError!LoginEvent[] {
+        if self.active_lane().len() > 0 {
+            return prov_auth::AuthError::Locked(
+                f"Finish the {prov_auth::lane_label(self.lane)} sign-in first."
+            );
+        }
+        let Some(lane) = prov_auth::parse_lane(lane_name) else {
+            return prov_auth::AuthError::Invalid(f"unknown provider {lane_name.text()}");
+        };
+        if (account.len() > 0) && prov_auth::oauth_provider(lane).is_none() {
+            return prov_auth::AuthError::Invalid(
+                "named OAuth accounts are supported only for Claude and ChatGPT".text()
+            );
+        }
+        if (account.len() > 0) && !prov_auth::valid_account_name(account) {
+            return prov_auth::AuthError::Invalid(f"invalid login name {account.text()}");
+        }
+        auth := self.auth()?;
+        mut events := LoginEvent[];
+        match lane {
+            .Claude => {
+                login := ClaudePkceLogin::begin(
+                    &auth.claude_login_dir(account),
+                    account,
+                    browser_elsewhere(&self.env),
+                    now_ms
+                )?;
+                mut line := f"Open {login.authorize_url} to connect your Claude subscription";
+                if login.pastes_code() {
+                    line.append(", then paste the code it shows (expires in 10 minutes).");
+                } else {
+                    line.append(
+                        " (expires in 10 minutes). On another device, paste the address the browser lands on after you approve; that page does not load."
+                    );
+                }
+                events.push(status(&line, &login.authorize_url, "", true));
+                self.active = .Claude(login);
+            },
+            .Codex => {
+                login := begin_codex_device(
+                    &auth.openai_login_file(account),
+                    account,
+                    &auth.openai_auth_file(),
+                    &self.base,
+                    now_ms
+                )?;
+                line := f"Open {login.verification_url} and enter code {login.user_code} (expires in 15 minutes).";
+                events.push(status(&line, &login.verification_url, &login.user_code, false));
+                self.active = .Codex(login);
+            },
+            .Gemini | .Grok | .Muse => {
+                login := begin_vendor_login(lane)?;
+                events.push(
+                    status(
+                        &f"Starting the {prov_auth::lane_label(lane)} sign-in.",
+                        "",
+                        "",
+                        lane == .Gemini
+                    )
+                );
+                self.active = .Vendor(login);
+            },
+            _ => {
+                return prov_auth::AuthError::Invalid(
+                    f"{prov_auth::lane_label(lane)} is connected with a key, not by signing in"
+                );
+            }
+        }
+        self.lane = lane;
+        events
+    }
+
+    fn finish_claude(&mut self, login: ClaudePkceLogin, code: &[u8], now_ms: u64) -> LoginEvent {
+        mut l := login;
+        l.close();
+        match exchange_claude_code(&l, code, &self.base, now_ms) {
+            e: prov_auth::AuthError => {
+                return .Failed(e.message());
+            },
+            _ => {}
+        }
+        match self.auth() {
+            a: prov_auth::AuthManager => {
+                mut auth := a;
+                match auth.register_login(.Claude, &l.account, &l.dir) {
+                    e: prov_auth::AuthError => {
+                        return .Failed(e.message());
+                    },
+                    _ => {}
+                }
+            },
+            e: prov_auth::AuthError => {
+                return .Failed(e.message());
+            }
+        }
+        connected("Claude subscription", &l.account)
+    }
+
+    fn finish_codex(&self, login: &CodexDeviceLogin) -> LoginEvent {
+        match self.auth() {
+            a: prov_auth::AuthManager => {
+                mut auth := a;
+                match auth.update_store("openai_auth_mode", "subscription") {
+                    e: prov_auth::AuthError => {
+                        return .Failed(e.message());
+                    },
+                    _ => {}
+                }
+                match auth.register_login(.OpenAI, &login.account, &login.file) {
+                    e: prov_auth::AuthError => {
+                        return .Failed(e.message());
+                    },
+                    _ => {}
+                }
+            },
+            e: prov_auth::AuthError => {
+                return .Failed(e.message());
+            }
+        }
+        connected("ChatGPT subscription", &login.account)
+    }
+
+    // Advances the running sign-in.
+    pub fn poll(&mut self, now_ms: u64) -> LoginEvent[] {
+        mut events := LoginEvent[];
+        active := self.active.replace(.Idle);
+        match active {
+            Idle => {},
+            Claude(login) => {
+                mut l := login;
+                if l.expired(now_ms) {
+                    l.close();
+                    events.push(.Failed("Claude browser login expired; restart login".text()));
+                    return events;
+                }
+                match l.poll_callback(now_ms) {
+                    Waiting => {
+                        self.active = .Claude(l);
+                    },
+                    Denied => {
+                        l.close();
+                        events.push(
+                            .Failed("Claude browser login was not authorized; restart login".text())
+                        );
+                    },
+                    Code(c) => {
+                        events.push(self.finish_claude(l, &c.code, now_ms));
+                    }
+                }
+            },
+            Codex(login) => {
+                mut l := login;
+                mut selection := "".text();
+                match self.auth() {
+                    a: prov_auth::AuthManager => {
+                        selection = a.openai_auth_file();
+                    },
+                    e: prov_auth::AuthError => {
+                        events.push(.Failed(e.message()));
+                        return events;
+                    }
+                }
+                match poll_codex_device(&mut l, &selection, &self.base, now_ms) {
+                    p: DevicePoll => {
+                        match p {
+                            Pending => {
+                                self.active = .Codex(l);
+                            },
+                            Approved(_) => {
+                                events.push(self.finish_codex(&l));
+                            }
+                        }
+                    },
+                    e: prov_auth::AuthError => {
+                        events.push(.Failed(e.message()));
+                    }
+                }
+            },
+            Vendor(login) => {
+                mut v := login;
+                accepts := v.lane == .Gemini;
+                mut lines := string[];
+                exit := v.poll(&mut lines);
+                for line in &lines {
+                    events.push(.Status(status_of_line(line, accepts)));
+                }
+                match exit {
+                    None => {
+                        self.active = .Vendor(v);
+                    },
+                    Some(code) => {
+                        label := prov_auth::lane_label(v.lane);
+                        if code == 0 {
+                            events.push(.Connected(f"Connected {label}."));
+                        } else {
+                            tail := v.stderr_tail();
+                            events.push(.Failed(f"{label} sign-in exited with {code}: {tail}"));
+                        }
+                        v.close();
+                    }
+                }
+            }
+        }
+        events
+    }
+
+    // Text the user pasted: Claude's code or the address the browser landed on (anything else is
+    // refused and the sign-in keeps waiting), or a code for a vendor CLI that asks for one.
+    pub fn submit_code(&mut self, text: &[u8], now_ms: u64) -> LoginEvent[] {
+        mut events := LoginEvent[];
+        active := self.active.replace(.Idle);
+        match active {
+            Claude(login) => {
+                if login.expired(now_ms) {
+                    mut l := login;
+                    l.close();
+                    events.push(.Failed("Claude browser login expired; restart login".text()));
+                    return events;
+                }
+                match login.accept_pasted(text) {
+                    Some(code) => {
+                        events.push(self.finish_claude(login, &code, now_ms));
+                    },
+                    None => {
+                        events.push(
+                            status(paste_rejected().bytes(), &login.authorize_url, "", true)
+                        );
+                        self.active = .Claude(login);
+                    }
+                }
+            },
+            Vendor(login) => {
+                mut v := login;
+                match v.send(text.trim()) {
+                    e: prov_router::NetError => {
+                        events.push(
+                            .Failed(f"{prov_auth::lane_label(v.lane)} sign-in closed its input")
+                        );
+                        v.close();
+                        return events;
+                    },
+                    _ => {}
+                }
+                self.active = .Vendor(v);
+            },
+            Codex(login) => {
+                self.active = .Codex(login);
+            },
+            Idle => {}
+        }
+        events
+    }
+
+    // Abandons the running sign-in; nothing it started is saved.
+    pub fn cancel(&mut self) {
+        active := self.active.replace(.Idle);
+        match active {
+            Claude(login) => {
+                mut l := login;
+                l.close();
+            },
+            Vendor(login) => {
+                mut v := login;
+                v.close();
+            },
+            _ => {}
+        }
+    }
+}

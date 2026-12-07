@@ -1,4 +1,4 @@
-/* test_e2e_native.c - cross-library end-to-end test of the Borg 2.0 native stack.
+/* test_e2e_native.c - cross-library end-to-end test of the Borg native stack.
  *
  * Everything runs for real in this process and its children: loopback TCP sockets wrapped in
  * borg_tls (TLS 1.3, X25519MLKEM768, ML-DSA-65 certificate), borg_crypto's hybrid PQC 1-RTT

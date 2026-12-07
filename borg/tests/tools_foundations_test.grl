@@ -1,0 +1,1535 @@
+// Tool foundations: HumanConfirmationToken binding/linearity, consequential classification,
+// permission containment, the registry, every search fixture in tests/fixtures/search, and strict
+// extension manifest / SKILL.md parsing. Run from the repository root.
+module tools_foundations_test;
+use fs;
+use json;
+use process;
+use sha256;
+use strings;
+use tool_registry;
+use tool_search;
+use tool_extensions;
+
+struct Tally {
+    pass: u64,
+    fail: u64
+}
+
+fn check(t: &mut Tally, ok: bool, what: &str) {
+    if ok {
+        t.pass += 1;
+    } else {
+        t.fail += 1;
+        println("FAIL {}", what);
+    }
+}
+
+fn unhex32(text: &[u8]) -> [32]u8 {
+    mut out: [32]u8 = [0u8; 32];
+    for i in 32 {
+        out[i] = (nibble(text[2 * i]) * 16 + nibble(text[2 * i + 1])).u8();
+    }
+    out
+}
+
+fn nibble(c: u8) -> u64 {
+    if c <= '9' {
+        return (c - '0').u64();
+    }
+    (c - 'a').u64() + 10
+}
+
+fn fixture(name: &str) -> u8[] {
+    fs::read(f"tests/fixtures/search/{name}".bytes())!
+}
+
+// ---------- HumanConfirmationToken ----------
+
+// Vectors produced by native/borg_media borg_cua_action_hash / borg_cua_confirm_token for
+// session "sess-1", call "call-9", op "click", secret 00..1f.
+fn confirm_tests(t: &mut Tally) {
+    canon := "{\"element_id\":\"e42\",\"window_id\":\"pd:3\",\"x\":10}";
+    hash := tool_registry::action_hash(b"sess-1", b"call-9", b"click", canon.bytes())!;
+    want_hash := unhex32(b"4a27287ab0d6fc7c5d22274c3c8a3c83bed86fe8d8114f9ee53dcd84b8a2c6b1");
+    check(
+        t,
+        tool_registry::ct_eq32(&hash, &want_hash),
+        "action hash matches native borg_cua_action_hash"
+    );
+    mut secret := u8[];
+    for i in 32 {
+        secret.push(i.u8());
+    }
+    mut v := tool_registry::ConfirmationVerifier::new(&secret)!;
+    mac := v.approval_mac(&hash);
+    want_mac := unhex32(b"b2f6d27adef7f39c5dad00dd6ddb3c35154ad74d880c47e547cb797b7e686245");
+    check(
+        t,
+        tool_registry::ct_eq32(&mac, &want_mac),
+        "approval MAC matches native borg_cua_confirm_token"
+    );
+
+    match tool_registry::ConfirmationVerifier::new(b"too-short") {
+        e: tool_registry::ConfirmError => {
+            check(t, e.show().contains("16 bytes"), "short secret rejected");
+        },
+        _ => {
+            check(t, false, "short secret rejected");
+        }
+    }
+    match tool_registry::action_hash(b"", b"call-9", b"click", canon.bytes()) {
+        e: tool_registry::ConfirmError => {
+            check(t, true, "empty session rejected");
+        },
+        _ => {
+            check(t, false, "empty session rejected");
+        }
+    }
+
+    nonce: [16]u8 = [9u8; 16];
+    // Wrong MAC (one bit flipped) never mints a token.
+    mut bad_mac := mac;
+    bad_mac[31] = bad_mac[31] ^ 1u8;
+    match tool_registry::verify_human_approval(&mut v, &hash, &bad_mac, nonce, 1000, 60000) {
+        e: tool_registry::ConfirmError => {
+            check(t, e.show() == "confirmation does not match this action", "wrong MAC rejected");
+        },
+        _ => {
+            check(t, false, "wrong MAC rejected");
+        }
+    }
+    // A MAC from another secret is a forgery.
+    mut other_secret := secret.copy();
+    other_secret[0] = 255u8;
+    forged := tool_registry::hmac_sha256(&other_secret, &hash);
+    match tool_registry::verify_human_approval(&mut v, &hash, &forged, nonce, 1000, 60000) {
+        e: tool_registry::ConfirmError => {
+            check(t, true, "foreign-secret MAC rejected");
+        },
+        _ => {
+            check(t, false, "foreign-secret MAC rejected");
+        }
+    }
+    match tool_registry::verify_human_approval(&mut v, &hash, &mac, nonce, 1000, 120001) {
+        e: tool_registry::ConfirmError => {
+            check(t, true, "TTL above 120 s rejected");
+        },
+        _ => {
+            check(t, false, "TTL above 120 s rejected");
+        }
+    }
+
+    // Mint, then consume for the exact action.
+    tok := tool_registry::verify_human_approval(&mut v, &hash, &mac, nonce, 1000, 60000)!;
+    match tool_registry::consume_confirmation(tok, &hash, 2000) {
+        n: [16]u8 => {
+            check(t, n[0] == 9u8, "token consumed for its action");
+        },
+        _ => {
+            check(t, false, "token consumed for its action");
+        }
+    }
+    // The same approval cannot mint a second token.
+    match tool_registry::verify_human_approval(&mut v, &hash, &mac, nonce, 1000, 60000) {
+        e: tool_registry::ConfirmError => {
+            check(t, e.show() == "confirmation already used", "approval replay rejected");
+        },
+        _ => {
+            check(t, false, "approval replay rejected");
+        }
+    }
+
+    // A token is bound to its action hash: the same args under another call id do not match.
+    other := tool_registry::action_hash(b"sess-1", b"call-10", b"click", canon.bytes())!;
+    other_tok := tool_registry::verify_human_approval(
+        &mut v,
+        &other,
+        &v.approval_mac(&other),
+        nonce,
+        1000,
+        60000
+    )!;
+    match tool_registry::consume_confirmation(other_tok, &hash, 2000) {
+        e: tool_registry::ConfirmError => {
+            check(
+                t,
+                e.show() == "confirmation is bound to a different action",
+                "wrong action hash rejected"
+            );
+        },
+        _ => {
+            check(t, false, "wrong action hash rejected");
+        }
+    }
+
+    // Expiry.
+    late := tool_registry::action_hash(b"sess-1", b"call-11", b"click", canon.bytes())!;
+    late_tok := tool_registry::verify_human_approval(
+        &mut v,
+        &late,
+        &v.approval_mac(&late),
+        nonce,
+        1000,
+        5000
+    )!;
+    match tool_registry::consume_confirmation(late_tok, &late, 6000) {
+        e: tool_registry::ConfirmError => {
+            check(t, e.show() == "confirmation expired", "expired token rejected");
+        },
+        _ => {
+            check(t, false, "expired token rejected");
+        }
+    }
+}
+
+// ---------- consequential classification ----------
+
+fn target(
+    op: &str,
+    name: &str,
+    role: &str,
+    keys: &str,
+    private: bool,
+    resolvable: bool
+) -> tool_registry::CuaTarget {
+    tool_registry::CuaTarget {
+        op: op.to_string(),
+        private_display: private,
+        resolvable: resolvable,
+        element_name: name.to_string(),
+        element_role: role.to_string(),
+        keys: keys.to_string(),
+    }
+}
+
+fn needs_token(g: tool_registry::CuaGate) -> bool {
+    match g {
+        .RequiresToken => {
+            return true;
+        },
+        _ => {
+            return false;
+        }
+    }
+}
+
+fn classify_tests(t: &mut Tally) {
+    check(t, tool_registry::action_is_consequential(b"click", b"Send message"), "click Send");
+    check(t, tool_registry::action_is_consequential(b"click", b"PAY NOW"), "case-insensitive Pay");
+    check(t, tool_registry::action_is_consequential(b"set_value", b"Credit card number"), "card");
+    check(t, tool_registry::action_is_consequential(b"type_text", b"checkout"), "checkout");
+    check(
+        t,
+        tool_registry::action_is_consequential(b"pointer_click", b"Wire transfer"),
+        "transfer"
+    );
+    check(
+        t,
+        !tool_registry::action_is_consequential(b"click", b"Sender list"),
+        "whole word only (Sender)"
+    );
+    check(t, !tool_registry::action_is_consequential(b"click", b"Open file"), "benign click");
+    check(
+        t,
+        !tool_registry::action_is_consequential(b"observe", b"Delete"),
+        "observation never consequential"
+    );
+    check(
+        t,
+        !tool_registry::action_is_consequential(b"click", "Envoyér".bytes()),
+        "non-ASCII is a word byte"
+    );
+
+    check(
+        t,
+        needs_token(
+            tool_registry::classify_cua(
+                &target("click", "Delete account", "PushButton", "", false, true)
+            )
+        ),
+        "click Delete gated"
+    );
+    check(
+        t,
+        !needs_token(
+            tool_registry::classify_cua(
+                &target("click", "Delete account", "PushButton", "", true, true)
+            )
+        ),
+        "private display free"
+    );
+    check(
+        t,
+        needs_token(
+            tool_registry::classify_cua(&target("pointer_click", "", "", "", false, false))
+        ),
+        "unresolvable desktop pointer_click gated"
+    );
+    check(
+        t,
+        needs_token(
+            tool_registry::classify_cua(
+                &target("type_text", "Field", "PasswordText", "", false, true)
+            )
+        ),
+        "type into password gated"
+    );
+    check(
+        t,
+        needs_token(
+            tool_registry::classify_cua(&target("key", "Send", "PushButton", "Return", false, true))
+        ),
+        "Return on Send gated"
+    );
+    check(
+        t,
+        needs_token(
+            tool_registry::classify_cua(&target("key", "Editor", "Text", "ctrl+enter", false, true))
+        ),
+        "ctrl+enter gated"
+    );
+    check(
+        t,
+        !needs_token(
+            tool_registry::classify_cua(&target("key", "Editor", "Text", "ctrl+s", false, true))
+        ),
+        "ctrl+s in editor free"
+    );
+    check(
+        t,
+        needs_token(tool_registry::classify_cua(&target("drag", "Trash", "Icon", "", false, true))),
+        "drag onto Trash gated"
+    );
+    check(
+        t,
+        !needs_token(
+            tool_registry::classify_cua(&target("screenshot", "Pay", "", "", false, true))
+        ),
+        "screenshot free"
+    );
+    match tool_registry::classify_cua(
+        &target("set_value", "Password", "PasswordText", "", false, true)
+    ) {
+        .HumanOnly => {
+            check(t, true, "set_value on password is human-only");
+        },
+        _ => {
+            check(t, false, "set_value on password is human-only");
+        }
+    }
+}
+
+// ---------- permission policy ----------
+
+fn call(tool: &str, effect: tool_registry::ToolEffectClass, path: &str) -> tool_registry::ToolCall {
+    tool_registry::ToolCall {
+        tool: tool.to_string(),
+        effect: effect,
+        paths: string[path.to_string()],
+        consequential: false,
+    }
+}
+
+fn decision(d: tool_registry::PermissionDecision) -> u64 {
+    match d {
+        .Allow => {
+            return 0;
+        },
+        .Deny(_) => {
+            return 1;
+        },
+        .RequireApproval(req) => {
+            if req.needs_human_token {
+                return 3;
+            }
+            return 2;
+        }
+    }
+}
+
+fn policy_tests(t: &mut Tally) {
+    mut p := tool_registry::PermissionPolicy::new(.Auto, b"/work/repo");
+    check(t, p.contains_path(b"/work/repo/src/main.grl"), "inside root");
+    check(t, p.contains_path(b"src/../README.md"), "relative inside root");
+    check(t, p.contains_path(b"/work/repo"), "root itself");
+    check(t, !p.contains_path(b"/work/repo2/x"), "sibling prefix is outside");
+    check(t, !p.contains_path(b"/work/repo/../other/x"), "dotdot escape is outside");
+    check(t, !p.contains_path(b"../../etc/passwd"), "relative escape is outside");
+    check(t, !p.contains_path(b"/../../.."), "climb above / is outside");
+
+    check(
+        t,
+        decision(p.evaluate(&call("edit_file", .LocalWrite, "src/a.grl"))) == 0,
+        "auto write in workspace allowed"
+    );
+    check(
+        t,
+        decision(p.evaluate(&call("edit_file", .LocalWrite, "/etc/passwd"))) == 1,
+        "write outside workspace denied"
+    );
+    check(
+        t,
+        decision(p.evaluate(&call("read_file", .ReadOnly, "/etc/hosts"))) == 2,
+        "read outside needs approval"
+    );
+    check(
+        t,
+        decision(p.evaluate(&call("exec", .ExecProcess, "/work/repo"))) == 2,
+        "auto exec needs approval"
+    );
+    p.grant(b"exec");
+    check(
+        t,
+        decision(p.evaluate(&call("exec", .ExecProcess, "/work/repo"))) == 0,
+        "granted exec allowed"
+    );
+    check(
+        t,
+        decision(p.evaluate(&call("computer_use", .ConsequentialDesktop, "/work/repo"))) == 3,
+        "consequential needs token"
+    );
+
+    manual := tool_registry::PermissionPolicy::new(.Manual, b"/work/repo");
+    check(
+        t,
+        decision(manual.evaluate(&call("edit_file", .LocalWrite, "a"))) == 2,
+        "manual write needs approval"
+    );
+    full := tool_registry::PermissionPolicy::new(.FullAccess, b"/work/repo");
+    check(
+        t,
+        decision(full.evaluate(&call("edit_file", .LocalWrite, "/tmp/x"))) == 0,
+        "full access writes anywhere"
+    );
+    mut ext := call("lane_submit", .ExternalSideEffect, "/work/repo");
+    check(t, decision(full.evaluate(&ext)) == 3, "full access still needs token for side effects");
+    ext.effect = .ReadOnly;
+    ext.consequential = true;
+    check(t, decision(full.evaluate(&ext)) == 3, "consequential flag needs token");
+}
+
+// ---------- registry ----------
+
+fn def(name: &str, source: tool_registry::ToolSource) -> tool_registry::ToolDef {
+    tool_registry::ToolDef {
+        name: name.to_string(),
+        description: "d".to_string(),
+        input_schema: "{\"type\":\"object\"}".to_string(),
+        effect: .ReadOnly,
+        source: source,
+    }
+}
+
+fn registers(r: &mut tool_registry::ToolRegistry, d: tool_registry::ToolDef) -> bool {
+    match r.register(d) {
+        e: tool_registry::RegistryError => {
+            return false;
+        },
+        _ => {
+            return true;
+        }
+    }
+}
+
+fn registry_tests(t: &mut Tally) {
+    mut r := tool_registry::ToolRegistry::new();
+    check(t, registers(&mut r, def("read_file", .Native)), "native tool");
+    check(
+        t,
+        registers(&mut r, def("ext__native__run", .Extension("native".to_string()))),
+        "extension tool"
+    );
+    check(
+        t,
+        registers(&mut r, def("extcmd__native__run", .Extension("native".to_string()))),
+        "extension command"
+    );
+    check(t, registers(&mut r, def("mcp__borg__search", .Mcp("borg".to_string()))), "mcp tool");
+    check(t, !registers(&mut r, def("read_file", .Native)), "collision rejected");
+    check(
+        t,
+        !registers(&mut r, def("ext__native__run", .Extension("native".to_string()))),
+        "extension collision rejected"
+    );
+    check(
+        t,
+        !registers(&mut r, def("ext__other__run", .Extension("native".to_string()))),
+        "foreign extension namespace rejected"
+    );
+    check(t, !registers(&mut r, def("mcp__x__y", .Native)), "native in mcp namespace rejected");
+    check(t, !registers(&mut r, def("bad name", .Native)), "invalid name rejected");
+    check(t, r.len() == 4, "four tools registered");
+    match r.get(b"mcp__borg__search") {
+        Some(d) => {
+            match &d.source {
+                .Mcp(s) => {
+                    check(t, s == "borg", "mcp lookup routes to its server");
+                },
+                _ => {
+                    check(t, false, "mcp lookup routes to its server");
+                }
+            }
+        },
+        None => {
+            check(t, false, "mcp lookup");
+        }
+    }
+    check(t, r.get(b"missing") == None, "unknown tool");
+}
+
+// ---------- web search ----------
+
+fn search_req(max: u64) -> tool_search::SearchRequest {
+    tool_search::new_request(b"  borg agent ", max, string[], string[])!
+}
+
+fn mock_creds() -> tool_search::Credentials {
+    mut c := tool_search::Credentials::none();
+    c.set(.Exa, b"exa-mock");
+    c.set(.Firecrawl, b"fc-mock");
+    c.set(.Parallel, b"par-mock");
+    c.set(.Brave, b"brave-mock");
+    c.set(.Tavily, b"tvly-mock");
+    c
+}
+
+fn parsed(
+    backend: tool_search::Backend,
+    name: &str,
+    max: u64,
+    creds: &tool_search::Credentials
+) -> tool_search::SearchError!tool_search::SearchResponse {
+    body := fixture(name);
+    tool_search::parse_response(backend, &search_req(max), creds, 200, &body)
+}
+
+// Every keyed JSON fixture maps to `borg agent - result N` / example.com/borg-agent/N.
+fn check_fixture(
+    t: &mut Tally,
+    backend: tool_search::Backend,
+    name: &str,
+    count: u64,
+    request_id: &str,
+    dated: bool,
+    snippets: bool
+) {
+    match parsed(backend, name, 5, &tool_search::Credentials::none()) {
+        r: tool_search::SearchResponse => {
+            mut ok := (r.results.len() == count) && (r.backend == backend.name()) && (
+                r.query == "borg agent"
+            );
+            for i, item in &r.results {
+                n := i + 1;
+                ok = ok && (item.title == f"borg agent - result {n}") && (
+                    item.url == f"https://example.com/borg-agent/{n}"
+                );
+                if snippets {
+                    ok = ok && (
+                        item.snippet == f"Deterministic mock snippet {n} about borg agent."
+                    );
+                }
+                if dated {
+                    ok = ok && opt_starts(&item.published_at, f"2025-01-0{n}".bytes());
+                }
+            }
+            if request_id.len() == 0 {
+                ok = ok && (r.request_id == None);
+            } else {
+                ok = ok && (r.request_id! == request_id);
+            }
+            check(t, ok, name);
+        },
+        e: tool_search::SearchError => {
+            check(t, false, name);
+            println("  {}", e.message);
+        }
+    }
+}
+
+fn opt_starts(o: &(string?), prefix: &[u8]) -> bool {
+    match o {
+        Some(s) => {
+            return s.starts_with(prefix);
+        },
+        None => {
+            return false;
+        }
+    }
+}
+
+fn body_of(r: &tool_search::HttpRequest) -> string {
+    match &r.body {
+        Some(b) => {
+            return b.text();
+        },
+        None => {
+            return "".to_string();
+        }
+    }
+}
+
+fn backend_of(file: &[u8]) -> tool_search::Backend {
+    match file {
+        "brave.json" => {
+            return .Brave;
+        },
+        "exa.json" => {
+            return .Exa;
+        },
+        "tavily.json" => {
+            return .Tavily;
+        },
+        "firecrawl.json" => {
+            return .Firecrawl;
+        },
+        _ => {
+            return .Parallel;
+        }
+    }
+}
+
+// requests.json pins method, path, headers and JSON body of each keyed request.
+fn request_tests(t: &mut Tally) {
+    spec := json::parse(&fixture("requests.json"))!;
+    creds := mock_creds();
+    req := search_req(3);
+    members := spec.as_object()!;
+    check(t, members.len() == 5, "requests.json has five backends");
+    for m in members {
+        want := &m.value;
+        got := tool_search::build_request(backend_of(&m.key), &req, &creds, b"2.0.0");
+        mut ok := (got.method == want.get(b"method")!.as_str()!) && (
+            got.path() == want.get(b"path")!.as_str()!
+        );
+        for h in want.get(b"headers")!.as_object()! {
+            ok = ok && (got.header(&h.key) ?? "".to_string()) == h.value.as_str()!;
+        }
+        wbody := want.get(b"body")!;
+        if wbody.is_null() {
+            ok = ok && (got.body == None);
+        } else {
+            gbody := json::parse(body_of(&got).bytes())!;
+            ok = ok && json::equal(&gbody, wbody);
+        }
+        check(t, ok, f"request matches requests.json[{m.key}]");
+    }
+    mcp := tool_search::build_request(.ExaMcp, &req, &creds, b"2.0.0");
+    mcp_body := json::parse(body_of(&mcp).bytes())!;
+    check(
+        t,
+        (mcp.header(b"user-agent")! == "borg/2.0.0") && (
+            mcp.header(b"accept")! == "application/json, text/event-stream"
+        ),
+        "exa-mcp headers"
+    );
+    check(
+        t,
+        json::to_text(&mcp_body)
+            == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"web_search_exa\",\"arguments\":{\"query\":\"borg agent\",\"numResults\":3}}}",
+        "exa-mcp JSON-RPC body"
+    );
+    ddg := tool_search::build_request(.DuckDuckGo, &req, &creds, b"2.0.0");
+    check(t, ddg.url == "https://html.duckduckgo.com/html/?q=borg+agent", "duckduckgo request URL");
+    check(t, tool_search::form_encode("a&b c/é".bytes()) == "a%26b+c%2F%C3%A9", "form encoding");
+}
+
+fn is_retryable(r: tool_search::SearchError!tool_search::SearchResponse) -> bool {
+    match r {
+        e: tool_search::SearchError => {
+            return e.retryable;
+        },
+        _ => {
+            return false;
+        }
+    }
+}
+
+fn response_tests(t: &mut Tally) {
+    check_fixture(t, .Tavily, "tavily.json", 3, "5335f471c3426cc934b5a559", false, true);
+    check_fixture(t, .Brave, "brave.json", 3, "", true, true);
+    check_fixture(t, .Exa, "exa.json", 3, "1f9bd4284d3112bb158aa976", true, true);
+    check_fixture(t, .Firecrawl, "firecrawl.json", 3, "45827c40302f351480c3a529", false, true);
+    check_fixture(t, .Parallel, "parallel.json", 3, "search_7b15b27820bcc48b1c97b643", true, true);
+    check_fixture(
+        t,
+        .Perplexity,
+        "perplexity.json",
+        2,
+        "chatcmpl-mock-5690fac0d59aa1218df48cda",
+        true,
+        false
+    );
+    check_fixture(t, .ExaMcp, "exa_mcp.sse", 3, "", true, true);
+
+    // Ten DuckDuckGo results, capped at max_results, with uddg targets decoded.
+    match parsed(.DuckDuckGo, "duckduckgo.html", 20, &tool_search::Credentials::none()) {
+        r: tool_search::SearchResponse => {
+            mut ok := r.results.len() == 10;
+            for i, item in &r.results {
+                n := i + 1;
+                ok = ok
+                    && (item.url == f"https://example.com/borg-agent/{n}")
+                    && (item.title == f"borg agent - result {n}")
+                    && (item.snippet == f"Deterministic mock snippet {n} about borg agent.");
+            }
+            check(t, ok, "duckduckgo.html");
+        },
+        e: tool_search::SearchError => {
+            check(t, false, "duckduckgo.html");
+            println("  {}", e.message);
+        }
+    }
+    match parsed(.DuckDuckGo, "duckduckgo.html", 4, &tool_search::Credentials::none()) {
+        r: tool_search::SearchResponse => {
+            check(t, r.results.len() == 4, "max_results caps results");
+        },
+        _ => {
+            check(t, false, "max_results caps results");
+        }
+    }
+
+    // Fallback triggers.
+    anomaly := parsed(.DuckDuckGo, "duckduckgo_anomaly.html", 5, &tool_search::Credentials::none());
+    check(t, is_retryable(anomaly), "duckduckgo anomaly page is a retryable failure");
+    mut one_key := tool_search::Credentials::none();
+    one_key.set(.Brave, b"k");
+    match parsed(.ExaMcp, "exa_mcp_rate_limited.sse", 5, &one_key) {
+        e: tool_search::SearchError => {
+            check(
+                t,
+                e.retryable
+                    && e.message.contains("rate limited")
+                    && e.message.contains("keyed backends configured on this host: brave"),
+                "exa-mcp rate limit names keyed alternatives"
+            );
+        },
+        _ => {
+            check(t, false, "exa-mcp rate limit names keyed alternatives");
+        }
+    }
+    req := search_req(5);
+    none := tool_search::Credentials::none();
+    check(
+        t,
+        is_retryable(tool_search::parse_response(.Exa, &req, &none, 429, b"{}")),
+        "HTTP 429 retryable"
+    );
+    check(
+        t,
+        is_retryable(tool_search::parse_response(.Exa, &req, &none, 503, b"")),
+        "HTTP 5xx retryable"
+    );
+    check(
+        t,
+        is_retryable(tool_search::parse_response(.Exa, &req, &none, 200, b"{not json")),
+        "malformed JSON retryable"
+    );
+    check(
+        t,
+        !is_retryable(tool_search::parse_response(.Exa, &req, &none, 400, b"{}")),
+        "HTTP 400 final"
+    );
+    check(
+        t,
+        !is_retryable(
+            tool_search::parse_response(
+                .ExaMcp,
+                &req,
+                &none,
+                200,
+                b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602}}\n"
+            )
+        ),
+        "JSON-RPC invalid params final"
+    );
+    check(
+        t,
+        !is_retryable(
+            tool_search::parse_response(
+                .ExaMcp,
+                &req,
+                &none,
+                200,
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"  \"}]}}"
+            )
+        ),
+        "empty MCP text is an error"
+    );
+}
+
+fn chain_tests(t: &mut Tally) {
+    none := tool_search::Credentials::none();
+    keyless := tool_search::SearchChain::plan(.Auto, &none)!;
+    check(
+        t,
+        (keyless.routes().len() == 1)
+            && (keyless.routes()[0] == tool_search::Backend::ExaMcp)
+            && !keyless.federated(),
+        "auto without keys is exa-mcp only"
+    );
+    full := tool_search::SearchChain::plan(.Auto, &mock_creds())!;
+    r := full.routes();
+    check(
+        t,
+        full.federated()
+            && (r.len() == 5)
+            && (r[0] == tool_search::Backend::Exa)
+            && (r[1] == tool_search::Backend::Firecrawl)
+            && (r[2] == tool_search::Backend::Parallel)
+            && (r[3] == tool_search::Backend::Brave)
+            && (r[4] == tool_search::Backend::Tavily),
+        "auto federates keyed backends in fixed order"
+    );
+
+    // Explicit keyless route: rate limited, falls back to the keyed Exa backend.
+    mut creds := tool_search::Credentials::none();
+    creds.set(.Exa, b"k");
+    creds.set(.Brave, b"k");
+    mut chain := tool_search::SearchChain::plan(.Only(.ExaMcp), &creds)!;
+    mut step := chain.start();
+    match step {
+        .Try(b) => {
+            check(t, b == tool_search::Backend::ExaMcp, "explicit choice tried first");
+        },
+        _ => {
+            check(t, false, "explicit choice tried first");
+        }
+    }
+    step = chain.on_result(parsed(.ExaMcp, "exa_mcp_rate_limited.sse", 5, &creds));
+    match step {
+        .Try(b) => {
+            check(t, b == tool_search::Backend::Exa, "rate limit falls back to next keyed backend");
+        },
+        _ => {
+            check(t, false, "rate limit falls back to next keyed backend");
+        }
+    }
+    step = chain.on_result(parsed(.Exa, "exa.json", 5, &creds));
+    match step {
+        .Done(resp) => {
+            check(
+                t,
+                (resp.backend == "exa")
+                    && (resp.results.len() == 3)
+                    && (resp.warnings.len() == 1)
+                    && resp.warnings[0].starts_with("exa-mcp: Exa MCP web search is rate limited"),
+                "fallback success keeps the failure warning"
+            );
+        },
+        _ => {
+            check(t, false, "fallback success keeps the failure warning");
+        }
+    }
+
+    // Explicit scraping route: anomaly page falls back to a keyed backend.
+    mut tav := tool_search::Credentials::none();
+    tav.set(.Tavily, b"k");
+    mut ddg := tool_search::SearchChain::plan(.Only(.DuckDuckGo), &tav)!;
+    ddg.start();
+    match ddg.on_result(parsed(.DuckDuckGo, "duckduckgo_anomaly.html", 5, &tav)) {
+        .Try(b) => {
+            check(t, b == tool_search::Backend::Tavily, "anomaly falls back");
+        },
+        _ => {
+            check(t, false, "anomaly falls back");
+        }
+    }
+    match ddg.on_result(parsed(.Tavily, "tavily.json", 5, &tav)) {
+        .Done(resp) => {
+            check(t, resp.backend == "tavily", "anomaly fallback completes");
+        },
+        _ => {
+            check(t, false, "anomaly fallback completes");
+        }
+    }
+
+    // A non-retryable failure stops the chain.
+    mut stop := tool_search::SearchChain::plan(.Only(.Exa), &creds)!;
+    stop.start();
+    match stop.on_result(tool_search::parse_response(.Exa, &search_req(5), &creds, 400, b"")) {
+        .Failed(e) => {
+            check(
+                t,
+                e.message == "web search stopped: exa: Exa web search returned HTTP 400",
+                "non-retryable stops"
+            );
+        },
+        _ => {
+            check(t, false, "non-retryable stops");
+        }
+    }
+    // Missing preferred key: skipped with a warning; no keys at all: error.
+    mut skip := tool_search::SearchChain::plan(.Only(.Parallel), &creds)!;
+    match skip.start() {
+        .Try(b) => {
+            check(
+                t,
+                b == tool_search::Backend::Exa,
+                "missing preferred key routes to keyed fallback"
+            );
+        },
+        _ => {
+            check(t, false, "missing preferred key routes to keyed fallback");
+        }
+    }
+    match skip.on_result(parsed(.Exa, "exa.json", 5, &creds)) {
+        .Done(resp) => {
+            check(
+                t,
+                resp.warnings[0] == "parallel: skipped (credential unavailable)",
+                "skipped warning first"
+            );
+        },
+        _ => {
+            check(t, false, "skipped warning first");
+        }
+    }
+    match tool_search::SearchChain::plan(.Only(.Brave), &none) {
+        e: tool_search::SearchError => {
+            check(
+                t,
+                e.message.contains("BRAVE_SEARCH_API_KEY"),
+                "explicit choice without any key fails"
+            );
+        },
+        _ => {
+            check(t, false, "explicit choice without any key fails");
+        }
+    }
+
+    // Federated merge: dedup by canonical URL, failures become warnings.
+    mut outcomes: (tool_search::SearchError!tool_search::SearchResponse)[] = [];
+    outcomes.push(parsed(.Exa, "exa.json", 5, &creds));
+    outcomes.push(parsed(.Firecrawl, "firecrawl.json", 5, &creds));
+    outcomes.push(tool_search::parse_response(.Brave, &search_req(5), &creds, 429, b""));
+    outcomes.push(parsed(.Parallel, "parallel.json", 5, &creds));
+    match tool_search::merge(&search_req(2), outcomes) {
+        m: tool_search::SearchResponse => {
+            check(
+                t,
+                (m.backend == "federated") && (m.results.len() == 2) && (m.backends.len() == 3),
+                "merge dedups and caps"
+            );
+            check(
+                t,
+                (m.warnings.len() == 1) && (
+                    m.warnings[0] == "search failed: brave: Brave web search returned HTTP 429"
+                ),
+                "merge failure warning"
+            );
+        },
+        e: tool_search::SearchError => {
+            check(t, false, "merge");
+        }
+    }
+    mut all_failed: (tool_search::SearchError!tool_search::SearchResponse)[] = [];
+    all_failed.push(tool_search::parse_response(.Exa, &search_req(5), &creds, 500, b""));
+    match tool_search::merge(&search_req(5), all_failed) {
+        e: tool_search::SearchError => {
+            check(
+                t,
+                e.message.starts_with("all configured web-search backends failed"),
+                "merge needs one success"
+            );
+        },
+        _ => {
+            check(t, false, "merge needs one success");
+        }
+    }
+
+    check(
+        t,
+        tool_search::result_key(b"https://Example.COM/a/b/#frag") == "https://example.com/a/b",
+        "url key strips fragment and slash"
+    );
+    check(
+        t,
+        tool_search::result_key(b"https://example.com") == "https://example.com/",
+        "url key empty path"
+    );
+    check(
+        t,
+        tool_search::result_key(b"https://example.com:443/x?q=1") == "https://example.com/x?q=1",
+        "url key default port and query"
+    );
+    filtered := tool_search::new_request(
+        b"q",
+        5,
+        string["*.example.com/path".to_string()],
+        string[]
+    )!;
+    check(
+        t,
+        tool_search::domain_allowed(b"https://docs.example.com/x", &filtered)
+            && !tool_search::domain_allowed(b"https://badexample.com/", &filtered),
+        "include filter by host suffix"
+    );
+    excluded := tool_search::new_request(b"q", 5, string[], string["example.com".to_string()])!;
+    check(
+        t,
+        !tool_search::domain_allowed(b"https://example.com/", &excluded)
+            && !tool_search::domain_allowed(b"not a url", &excluded),
+        "exclude filter and unparsable URL"
+    );
+
+    match tool_search::new_request(b"   ", 5, string[], string[]) {
+        e: tool_search::SearchError => {
+            check(t, true, "empty query rejected");
+        },
+        _ => {
+            check(t, false, "empty query rejected");
+        }
+    }
+    match tool_search::new_request(b"q", 21, string[], string[]) {
+        e: tool_search::SearchError => {
+            check(t, true, "max_results above 20 rejected");
+        },
+        _ => {
+            check(t, false, "max_results above 20 rejected");
+        }
+    }
+    match tool_search::parse_choice(b" Keyless ") {
+        c: tool_search::Choice => {
+            match c {
+                .Only(b) => {
+                    check(t, b == tool_search::Backend::ExaMcp, "keyless spelling");
+                },
+                _ => {
+                    check(t, false, "keyless spelling");
+                }
+            }
+        },
+        _ => {
+            check(t, false, "keyless spelling");
+        }
+    }
+    mut long := u8[];
+    for i in 2001 {
+        long.push('x');
+    }
+    check(t, tool_search::truncate_snippet(&long) == f"{long[..2000].text()}…", "snippet cap");
+}
+
+// ---------- extensions ----------
+
+fn manifest_ok(text: &[u8]) -> tool_extensions::ManifestError!tool_extensions::Manifest {
+    tool_extensions::parse_manifest(text)
+}
+
+fn rejects(t: &mut Tally, text: &str, needle: &str, what: &str) {
+    match tool_extensions::parse_manifest(text.bytes()) {
+        e: tool_extensions::ManifestError => {
+            ok := e.message.contains(needle);
+            if !ok {
+                println("  got: {}", e.message);
+            }
+            check(t, ok, what);
+        },
+        _ => {
+            check(t, false, what);
+        }
+    }
+}
+
+fn host(version: &str) -> tool_extensions::HostPolicy {
+    tool_extensions::HostPolicy {
+        borg_version: version.to_string(),
+        capabilities: string["subagents".to_string()],
+        project_access: .Sandboxed,
+        default_access: .Trusted,
+        allow_project_mcp: false,
+        native_access: .Prompt,
+    }
+}
+
+fn active(a: tool_extensions::Activation) -> bool {
+    match a {
+        .Active => {
+            return true;
+        },
+        .Inactive(_) => {
+            return false;
+        }
+    }
+}
+
+const MINIMAL: string = "manifest_version = 1\nid = \"demo\"\nversion = \"1.0.0\"\n";
+
+fn capture_manifest() -> string {
+    "# First-party `borg capture` packaged as an extension (contract §7.5).
+manifest_version = 1
+id = \"capture\"
+version = \"0.1.0\"
+name = \"Borg capture\"
+description = \"Screen, voice and selection capture delivered to a session as host Prompt commands.\"
+runtime_access = \"trusted\"
+borg_version = \">=2.0.0\"
+
+[workflows.capture]
+description = \"Exec `borg capture` with the requested subcommand.\"
+entrypoint = \"workflows/capture.py\"
+runtime = \"python\"
+command = \"python3\"
+args = [
+  \"${extension_dir}/workflows/capture.py\",
+  \"--borg\", \"${env.BORG_AGENT_CLI}\",  # the exact Borg executable
+]
+
+[api]
+version = 1
+
+[api.commands.capture]
+workflow = \"capture\"
+description = \"Start capturing; frames and transcripts arrive as attachments of a host Prompt.\"
+effect = \"at_most_once\"
+scope = \"session\"
+
+[api.commands.stop]
+workflow = \"capture\"
+description = \"Stop capturing and deliver what was captured.\"
+effect = \"at_most_once\"
+
+[api.commands.cancel]
+workflow = \"capture\"
+description = \"Discard the capture in progress.\"
+
+[api.commands.status]
+workflow = \"capture\"
+description = \"Report whether a capture is running.\"
+effect = \"pure\"
+
+[api.commands.doctor]
+workflow = \"capture\"
+description = \"Diagnose capture prerequisites.\"
+effect = \"pure\"
+
+[api.transforms.capture]
+append_context = '''
+Captured frames and transcripts arrive as attachments of a host Prompt (steer or queue).
+'''
+".to_string()
+}
+
+fn manifest_tests(t: &mut Tally) {
+    // The shipped packages parse under the strict schema.
+    native := manifest_ok(&fs::read(b".borg/extensions/native/blu.toml")!)!;
+    check(
+        t,
+        (native.id == "native")
+            && (native.runtime_access == tool_extensions::RuntimeAccess::Sandboxed)
+            && (native.skill_roots.len() == 1),
+        "native blu.toml"
+    );
+    check(
+        t,
+        (native.api.tools.len() == 1)
+            && (native.api.tools[0].effect == tool_extensions::EffectClass::AtMostOnce)
+            && (native.api.commands.len() == 1),
+        "native tool and command"
+    );
+    schema := json::parse(native.api.tools[0].input_schema.bytes())!;
+    check(
+        t,
+        (schema.get(b"type")!.as_str()! == "object") && (schema.get(b"required")!.len() == 2) && (
+            schema.get(b"properties")!.get(b"request_id")!.get(b"type")!.as_str()! == "string"
+        ),
+        "input_schema TOML tree becomes JSON Schema"
+    );
+    names := tool_extensions::wire_names(&native)!;
+    check(
+        t,
+        (names.len() == 2) && (names[0] == "ext__native__run") && (
+            names[1] == "extcmd__native__run"
+        ),
+        "native wire names"
+    );
+    match tool_extensions::check_package_files(&native, b".borg/extensions/native") {
+        e: tool_extensions::ManifestError => {
+            check(t, false, "native package files");
+            println("  {}", e.message);
+        },
+        _ => {
+            check(t, true, "native package files");
+        }
+    }
+    surf := manifest_ok(&fs::read(b".borg/extensions/surf-lab/blu.toml")!)!;
+    check(
+        t,
+        (surf.runtime_access == tool_extensions::RuntimeAccess::Trusted)
+            && (surf.mcp.len() == 1)
+            && (surf.mcp[0].allowed_tools.len() > 10),
+        "surf-lab MCP server"
+    );
+    audit := manifest_ok(&fs::read(b".borg/extensions/self-audit/blu.toml")!)!;
+    check(
+        t,
+        (audit.workflows.len() == 1) && (
+            audit.workflows[0].runtime == tool_extensions::WorkflowRuntime::Blu
+        ),
+        "self-audit workflow"
+    );
+
+    // `borg capture` as a first-party package.
+    capture := manifest_ok(capture_manifest().bytes())!;
+    check(
+        t,
+        (capture.api.commands.len() == 5)
+            && (capture.workflows[0].runtime == tool_extensions::WorkflowRuntime::Python)
+            && (capture.workflows[0].args.len() == 3),
+        "capture manifest"
+    );
+    check(
+        t,
+        (capture.api.commands[0].scope == tool_extensions::ApiScope::Session) && (
+            capture.api.commands[2].effect == tool_extensions::EffectClass::Idempotent
+        ),
+        "capture command defaults"
+    );
+    check(
+        t,
+        capture.api.transforms[0].append_context.starts_with("Captured frames"),
+        "capture transform literal string"
+    );
+    capture_names := tool_extensions::wire_names(&capture)!;
+    check(
+        t,
+        (capture_names[1] == "extcmd__capture__stop") && (
+            tool_extensions::command_user_name(b"capture", b"doctor") == "/ext:capture:doctor"
+        ),
+        "capture wire names"
+    );
+    check(
+        t,
+        active(tool_extensions::activate(&capture, false, &host("2.0.0"))),
+        "capture active on Borg.0"
+    );
+    check(
+        t,
+        !active(tool_extensions::activate(&capture, false, &host("1.9.9"))),
+        "capture inactive below borg_version"
+    );
+    check(
+        t,
+        !active(tool_extensions::activate(&capture, true, &host("2.0.0"))),
+        "trusted project package capped by sandboxed policy"
+    );
+    mut mcp_host := host("2.0.0");
+    mcp_host.allow_project_mcp = true;
+    check(
+        t,
+        active(tool_extensions::activate(&capture, true, &mcp_host)),
+        "allow_project_mcp raises project access to trusted"
+    );
+    check(
+        t,
+        active(tool_extensions::activate(&native, true, &host("2.0.0"))),
+        "sandboxed project package active"
+    );
+
+    // deny_unknown_fields at every level.
+    rejects(t, f"{MINIMAL}colour = \"red\"\n", "unknown field `colour`", "unknown top-level field");
+    rejects(t, f"{MINIMAL}[extras]\n", "unknown table `extras`", "unknown table");
+    rejects(
+        t,
+        f"{MINIMAL}[workflows.w]\nentrypoint = \"w.blu\"\ntimeout = 5\n",
+        "unknown field `workflows.w.timeout`",
+        "unknown workflow field"
+    );
+    rejects(
+        t,
+        f"{MINIMAL}[workflows.w]\nentrypoint = \"w.blu\"\n[api.tools.t]\nworkflow = \"w\"\ndescription = \"d\"\nretries = 2\n",
+        "unknown field `api.tools.t.retries`",
+        "unknown tool field"
+    );
+    rejects(
+        t,
+        f"{MINIMAL}[native]\nlibrary = \"x.so\"\nsha256 = \"00\"\nextra = 1\n",
+        "unknown field `native.extra`",
+        "unknown native field"
+    );
+    // Schema rules.
+    rejects(
+        t,
+        "id = \"demo\"\nversion = \"1.0.0\"\n",
+        "manifest_version",
+        "manifest_version required"
+    );
+    rejects(
+        t,
+        "manifest_version = 2\nid = \"demo\"\nversion = \"1.0.0\"\n",
+        "must be 1",
+        "manifest_version must be 1"
+    );
+    rejects(
+        t,
+        "manifest_version = 1\nid = \"bad id\"\nversion = \"1.0.0\"\n",
+        "invalid extension id",
+        "id charset"
+    );
+    rejects(
+        t,
+        "manifest_version = 1\nid = \"demo\"\nversion = \"1.0\"\n",
+        "not semver",
+        "semver version"
+    );
+    rejects(t, f"{MINIMAL}id = \"again\"\n", "duplicate", "duplicate key");
+    rejects(
+        t,
+        f"{MINIMAL}runtime_access = \"sandboxed\"\n[mcp.s]\ncommand = \"x\"\n",
+        "cannot launch MCP",
+        "sandboxed forbids MCP"
+    );
+    rejects(
+        t,
+        f"{MINIMAL}runtime_access = \"sandboxed\"\n[workflows.w]\nentrypoint = \"w.py\"\nruntime = \"python\"\n",
+        "Blu/Lua/Luau",
+        "sandboxed forbids python workflows"
+    );
+    rejects(
+        t,
+        f"{MINIMAL}[workflows.w]\nentrypoint = \"w.js\"\n",
+        "does not match its runtime",
+        "entrypoint extension matches runtime"
+    );
+    rejects(
+        t,
+        f"{MINIMAL}[workflows.w]\nentrypoint = \"../w.blu\"\n",
+        "invalid workflow entrypoint",
+        "entrypoint stays in package"
+    );
+    rejects(
+        t,
+        f"{MINIMAL}[mcp.s]\ncommand = \"${{home}}/bin\"\n",
+        "unknown Blu template variable",
+        "template variables"
+    );
+    rejects(
+        t,
+        f"{MINIMAL}[mcp.s]\ncommand = \"${{config.missing}}\"\n",
+        "unknown setting",
+        "template config key must be declared"
+    );
+    rejects(
+        t,
+        f"{MINIMAL}runtime_access = \"native\"\n",
+        "[native]",
+        "native access needs [native]"
+    );
+    rejects(
+        t,
+        f"{MINIMAL}[workflows.w]\nentrypoint = \"w.blu\"\n[api.hooks.h]\nevent = \"turn_started\"\nworkflow = \"nope\"\n",
+        "unknown workflow",
+        "hook workflow must exist"
+    );
+    rejects(
+        t,
+        f"{MINIMAL}[workflows.w]\nentrypoint = \"w.blu\"\n[api.hooks.h]\nevent = \"on_boot\"\nworkflow = \"w\"\n",
+        "unknown event",
+        "hook events"
+    );
+    rejects(
+        t,
+        f"{MINIMAL}required_capabilities = [\"telepathy\"]\n",
+        "unknown capability",
+        "capability set"
+    );
+    rejects(
+        t,
+        f"{MINIMAL}[config.port]\ntype = \"integer\"\ndefault = \"80\"\n",
+        "default must be integer",
+        "config default type"
+    );
+
+    native_ok := f"{MINIMAL}runtime_access = \"native\"\n[native]\nlibrary = \"lib/x.so\"\nsha256 = \"{sha256::hex_digest(b"x")}\"\nabi_version = 2\n";
+    native_pkg := manifest_ok(native_ok.bytes())!;
+    check(
+        t,
+        !active(tool_extensions::activate(&native_pkg, false, &host("2.0.0"))),
+        "native access awaits approval under prompt policy"
+    );
+}
+
+fn toml_tests(t: &mut Tally) {
+    text := "# comment\ntitle = \"caf\\u00e9\\tbar\" # trailing\nraw = 'C:\\path'\nn = 1_000\nh = 0xff\nf = -2.5e3\nmulti = \"\"\"\nline one\nline \\\n    two\"\"\"\nlist = [\n  1,\n  2, # two\n]\ninline = { a = 1, b.c = \"x\" }\n[\"quoted key\".sub]\nok = true\n";
+    match tool_extensions::parse_toml(text.bytes()) {
+        doc: tool_extensions::TomlDoc => {
+            mut ok := doc.entries.len() == 10;
+            ok = ok && match doc.get(b"title")! { .Str(s) => s == "café\tbar", _ => false };
+            ok = ok && match doc.get(b"raw")! { .Str(s) => s == "C:\\path", _ => false };
+            ok = ok && match doc.get(b"n")! { .Int(v) => v == 1000, _ => false };
+            ok = ok && match doc.get(b"h")! { .Int(v) => v == 255, _ => false };
+            ok = ok && match doc.get(b"f")! { .Float(v) => v == -2500.0, _ => false };
+            ok = ok && match doc.get(b"multi")! {
+                .Str(s) => s == "line one\nline two",
+                _ => false
+            };
+            ok = ok && match doc.get(b"list")! { .Array(items) => items.len() == 2, _ => false };
+            ok = ok && match doc.get(b"inline.b.c")! { .Str(s) => s == "x", _ => false };
+            ok = ok && match doc.get(b"quoted key.sub.ok")! { .Bool(b) => b, _ => false };
+            check(t, ok, "TOML values");
+        },
+        e: tool_extensions::TomlError => {
+            check(t, false, "TOML values");
+            println("  line {}: {}", e.line, e.message);
+        }
+    }
+    bad := string[
+        "a = 1\na = 2\n".to_string(),
+        "[t]\n[t]\n".to_string(),
+        "a = 1\n[a]\n".to_string(),
+        "a = 01\n".to_string(),
+        "a = \"open\n".to_string(),
+        "a = 1 b = 2\n".to_string(),
+        "a = 1979-05-27\n".to_string(),
+        "[[arr]]\n".to_string(),
+        "a = [1,,2]\n".to_string(),
+        "a = 1__0\n".to_string()
+    ];
+    mut rejected: u64 = 0;
+    for b in &bad {
+        match tool_extensions::parse_toml(b.bytes()) {
+            e: tool_extensions::TomlError => {
+                rejected += 1;
+            },
+            _ => {
+                println("  accepted: {}", b);
+            }
+        }
+    }
+    check(t, rejected == bad.len(), "malformed TOML rejected");
+}
+
+fn skill_tests(t: &mut Tally) {
+    cargo := tool_extensions::parse_skill(
+        &fs::read(b".borg/extensions/native/skills/cargo-lane/SKILL.md")!,
+        b"cargo-lane",
+        b"x"
+    )!;
+    check(
+        t,
+        (cargo.name == "cargo-lane")
+            && cargo.description.starts_with("Build and test Cargo worktrees")
+            && cargo.body.starts_with("\n# Cargo native lane"),
+        "SKILL.md front matter and body"
+    );
+    plain := tool_extensions::parse_skill(b"# Just a body\n", b"dir-name", b"x")!;
+    check(
+        t,
+        (plain.name == "dir-name") && (plain.description == "Reusable agent workflow"),
+        "SKILL.md fallbacks"
+    );
+    quoted := tool_extensions::parse_skill(
+        b"---\nname: 'renamed'\ndescription:\n---\nbody\n",
+        b"d",
+        b"x"
+    )!;
+    check(
+        t,
+        (quoted.name == "renamed") && (quoted.description == "Reusable agent workflow") && (
+            quoted.body == "body\n"
+        ),
+        "SKILL.md quotes and empty description"
+    );
+
+    roots := tool_extensions::skill_roots(
+        b"/home/u",
+        b"/opt/codex",
+        &string["/repo".to_string(), "/repo/sub".to_string()]
+    );
+    check(
+        t,
+        (roots.len() == 8)
+            && (roots[0] == "/home/u/.agents/skills")
+            && (roots[3] == "/opt/codex/skills")
+            && (roots[7] == "/repo/sub/.borg/skills"),
+        "skill root precedence order"
+    );
+    mut catalog := tool_extensions::Skill[];
+    tool_extensions::add_skill(
+        &mut catalog,
+        tool_extensions::parse_skill(b"---\nname: lint\ndescription: user\n---\n", b"lint", b"a")!
+    );
+    tool_extensions::add_skill(
+        &mut catalog,
+        tool_extensions::parse_skill(
+            b"---\nname: lint\ndescription: project\n---\n",
+            b"lint",
+            b"b"
+        )!
+    );
+    check(
+        t,
+        (catalog.len() == 1) && (catalog[0].description == "project"),
+        "later root overrides by name"
+    );
+    found := tool_extensions::discover_skills(
+        &string[".borg/extensions/native/skills".to_string()]
+    );
+    check(
+        t,
+        (found.len() == 2) && (found[0].name == "cargo-lane") && (found[1].name == "cmake-lane"),
+        "discover SKILL.md files"
+    );
+}
+
+fn wire_tests(t: &mut Tally) {
+    w := tool_extensions::parse_wire_name(b"ext__surf-lab__policy.train")!;
+    check(
+        t,
+        (w.kind == tool_extensions::WireKind::Tool) && (w.extension == "surf-lab") && (
+            w.name == "policy.train"
+        ),
+        "parse tool wire name"
+    );
+    c := tool_extensions::parse_wire_name(b"extcmd__capture__stop")!;
+    check(
+        t,
+        (c.kind == tool_extensions::WireKind::Command) && (c.extension == "capture"),
+        "parse command wire name"
+    );
+    check(
+        t,
+        (tool_extensions::parse_wire_name(b"mcp__x__y") == None) && (
+            tool_extensions::parse_wire_name(b"ext__bad id__x") == None
+        ),
+        "reject foreign wire names"
+    );
+    check(
+        t,
+        tool_extensions::mcp_server_name(b"surf-lab", b"lab") == "surf-lab__lab",
+        "mcp server name"
+    );
+    check(
+        t,
+        tool_extensions::version_req_matches(b">=0.9.5", b"2.0.0")!
+            && !tool_extensions::version_req_matches(b"^0.2", b"0.3.0")!,
+        "version requirements"
+    );
+    check(
+        t,
+        tool_extensions::version_req_matches(b"~1.2", b"1.2.9")!
+            && !tool_extensions::version_req_matches(b">=1.2.3, <1.5", b"1.5.0")!
+            && tool_extensions::version_req_matches(b"1.2.3", b"1.9.0")!,
+        "caret, tilde and ranges"
+    );
+}
+
+fn main() {
+    mut t := Tally { pass: 0, fail: 0 };
+    confirm_tests(&mut t);
+    classify_tests(&mut t);
+    policy_tests(&mut t);
+    registry_tests(&mut t);
+    request_tests(&mut t);
+    response_tests(&mut t);
+    chain_tests(&mut t);
+    manifest_tests(&mut t);
+    toml_tests(&mut t);
+    skill_tests(&mut t);
+    wire_tests(&mut t);
+    println("tools_foundations_test: {} passed, {} failed", t.pass, t.fail);
+    if t.fail != 0 {
+        process::exit(1);
+    }
+}

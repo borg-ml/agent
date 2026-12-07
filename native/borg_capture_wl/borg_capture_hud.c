@@ -1,5 +1,5 @@
 /* borg-capture-hud: Wayland layer-shell recording HUD for `borg capture`.
- * Contract: docs/borg2/tui_capture_contract.md §7.6. Reads NDJSON state on stdin,
+ * Contract: docs/borg/tui_capture_contract.md §7.6. Reads NDJSON state on stdin,
  * writes NDJSON pointer events on stdout; `--render-png` renders offscreen. */
 #define _GNU_SOURCE
 #include "borg_capture_hud.h"

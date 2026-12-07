@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified build of the Borg 2.0 native libraries.
+# Unified build of the Borg native libraries.
 #   ./build_all.sh [all]   build every component (release)
 #   ./build_all.sh dist    all + populate dist/{lib,include,bin} and dist/link_flags.txt
 #   ./build_all.sh test    dist + every component's test suite + tests/test_e2e_native (-O2 and ASan)

@@ -1,4 +1,4 @@
-"""End-to-end check of tools/migrate_v1_to_v2.py against the real Borg 2.0 C store.
+"""End-to-end check of tools/migrate_v1_to_v2.py against the real Borg v0.25 C store.
 
 Failure modes guarded: a v1 journal that does not survive migration (lost or duplicated
 sessions/events on re-run, mutated source), and a v2 store the C engine cannot read

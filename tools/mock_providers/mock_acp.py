@@ -2,7 +2,7 @@
 """Deterministic, stdlib-only mock of the Antigravity ACP CLI (``agy acp``).
 
 Speaks ACP v1 JSON-RPC 2.0 as NDJSON over stdio exactly as
-docs/borg2/providers_tools_contract.md §4.2/§4.4 describes: ``initialize``
+docs/borg/providers_tools_contract.md §4.2/§4.4 describes: ``initialize``
 (advertising ``promptCapabilities.image`` and
 ``_meta.antigravity.systemPrompt.append``), ``session/new`` (recording
 ``mcpServers`` and ``_meta``), ``session/set_mode``, ``session/set_model``,

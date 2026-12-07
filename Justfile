@@ -1,20 +1,20 @@
 set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
 
-# Build all 4 Borg 2.0 release binaries (`borg`, `borgd`, `borg-relay`, `borg-capture`).
+# Build all 4 Borg release binaries (`borg`, `borgd`, `borg-relay`, `borg-capture`).
 bins:
-    ./borg2/tools/build.sh bins --release
+    ./borg/tools/build.sh bins --release
 
 # Build debug binaries.
 bins-dev:
-    ./borg2/tools/build.sh bins
+    ./borg/tools/build.sh bins
 
-# Run all Borg 2.0 Grail test suites (dev).
+# Run all Borg Grail test suites (dev).
 test:
-    ./borg2/tools/build.sh test
+    ./borg/tools/build.sh test
 
-# Run all Borg 2.0 Grail test suites (--release).
+# Run all Borg Grail test suites (--release).
 test-release:
-    ./borg2/tools/build.sh test --release
+    ./borg/tools/build.sh test --release
 
 # Verify the Cap'n Proto v2 wire codecs (C11, Grail, TS, Swift, Kotlin).
 proto-test:
@@ -33,8 +33,8 @@ client-test:
 
 # Run live multi-binary E2E, bad-network chaos, and v1->v2 migration suites.
 e2e:
-    python3 tests/test_borg2_multibin_e2e.py
-    python3 tests/test_borg2_bad_net_chaos.py
+    python3 tests/test_borg_multibin_e2e.py
+    python3 tests/test_borg_bad_net_chaos.py
     python3 tests/test_migrate_v1_to_v2.py
 
 # Verify the headless Wayland compositor sidecar (`crates/borg-display`).
@@ -48,14 +48,14 @@ display-verify:
 verify: display-verify proto-test client-test bins test test-release e2e
     git diff --check
 
-# Build and install Borg 2.0 release binaries + borg-display into ~/.local.
-install: bins
+# Build and install Borg release binaries + borg-display into ~/.local.
+install:
     cargo build --release -p borg-display --locked
-    ./borg2/tools/install.sh
+    ./borg/tools/build.sh install --release
 
 # Aliases kept for scripts that call `just cli` / `just cli-dev`.
 cli: install
 
-cli-dev: bins-dev
+cli-dev:
     cargo build -p borg-display --locked
-    ./borg2/tools/install.sh --dev
+    ./borg/tools/build.sh install

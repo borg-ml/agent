@@ -1,0 +1,2178 @@
+// Extension host foundations (docs/borg/providers_tools_contract.md §7): a strict TOML parser,
+// the `blu.toml`/`extension.toml` manifest schema with `deny_unknown_fields` at every level, the
+// activation/capability gate, extension wire names, and `SKILL.md` front-matter parsing with root
+// precedence.
+module tool_extensions;
+use fs;
+use json;
+use strings;
+use vecs;
+
+// ---------- TOML ----------
+
+pub enum TomlValue {
+    Str(string),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Array(TomlValue[]),
+    // Inline tables inside arrays; every other table is flattened into `TomlDoc.entries`.
+    Table(TomlEntry[])
+}
+
+// One leaf value at its full dotted path.
+pub struct TomlEntry {
+    pub path: string[],
+    pub value: TomlValue
+}
+
+// Leaf values in document order plus every table path a `[header]` declared.
+pub struct TomlDoc {
+    pub entries: TomlEntry[],
+    pub tables: string[][]
+}
+
+pub struct TomlError {
+    pub line: u64,
+    pub message: string
+}
+
+struct Cursor {
+    pos: u64,
+    line: u64
+}
+
+fn terr(cur: &Cursor, message: &str) -> TomlError {
+    TomlError { line: cur.line, message: message.to_string() }
+}
+
+fn peek(text: &[u8], cur: &Cursor) -> u8 {
+    if cur.pos < text.len() {
+        return text[cur.pos];
+    }
+    0u8
+}
+
+fn skip_ws(text: &[u8], cur: &mut Cursor) {
+    while (cur.pos < text.len()) && ((text[cur.pos] == ' ') || (text[cur.pos] == '\t')) {
+        cur.pos += 1;
+    }
+}
+
+fn skip_newline(text: &[u8], cur: &mut Cursor) -> bool {
+    if peek(text, cur) == '\n' {
+        cur.pos += 1;
+        cur.line += 1;
+        return true;
+    }
+    if starts_at(text, cur.pos, b"\r\n") {
+        cur.pos += 2;
+        cur.line += 1;
+        return true;
+    }
+    false
+}
+
+fn skip_comment(text: &[u8], cur: &mut Cursor) -> TomlError!() {
+    while (cur.pos < text.len()) && (text[cur.pos] != '\n') && !starts_at(text, cur.pos, b"\r\n") {
+        c := text[cur.pos];
+        if (c < 32) && (c != '\t') {
+            return terr(cur, "control character in comment");
+        }
+        cur.pos += 1;
+    }
+    return ();
+}
+
+// Whitespace, comments and newlines (between statements and inside arrays).
+fn skip_ws_lines(text: &[u8], cur: &mut Cursor) -> TomlError!() {
+    loop {
+        skip_ws(text, cur);
+        if peek(text, cur) == '#' {
+            skip_comment(text, cur)?;
+        }
+        if !skip_newline(text, cur) {
+            return ();
+        }
+    }
+}
+
+// After a value or header: optional comment, then newline or end of input.
+fn end_line(text: &[u8], cur: &mut Cursor) -> TomlError!() {
+    skip_ws(text, cur);
+    if peek(text, cur) == '#' {
+        skip_comment(text, cur)?;
+    }
+    if (cur.pos >= text.len()) || skip_newline(text, cur) {
+        return ();
+    }
+    terr(cur, "expected end of line")
+}
+
+fn starts_at(text: &[u8], pos: u64, s: &[u8]) -> bool {
+    (pos + s.len() <= text.len()) && (text[pos..pos + s.len()] == s)
+}
+
+fn is_bare(c: u8) -> bool {
+    ((c >= '0') && (c <= '9'))
+        || ((c >= 'a') && (c <= 'z'))
+        || ((c >= 'A') && (c <= 'Z'))
+        || (c == '_')
+        || (c == '-')
+}
+
+fn parse_key(text: &[u8], cur: &mut Cursor) -> TomlError!string[] {
+    mut parts := string[];
+    loop {
+        skip_ws(text, cur);
+        c := peek(text, cur);
+        if c == '"' {
+            parts.push(parse_basic_string(text, cur)?);
+        } else if c == '\'' {
+            parts.push(parse_literal_string(text, cur)?);
+        } else {
+            start := cur.pos;
+            while (cur.pos < text.len()) && is_bare(text[cur.pos]) {
+                cur.pos += 1;
+            }
+            if cur.pos == start {
+                return terr(cur, "expected a key");
+            }
+            parts.push(text[start..cur.pos].text());
+        }
+        skip_ws(text, cur);
+        if peek(text, cur) != '.' {
+            return parts;
+        }
+        cur.pos += 1;
+    }
+}
+
+fn push_utf8(out: &mut u8[], cp: u64) {
+    if cp < 128 {
+        out.push(cp.u8());
+    } else if cp < 2048 {
+        out.push((192 | (cp >> 6)).u8());
+        out.push((128 | (cp & 63)).u8());
+    } else if cp < 65536 {
+        out.push((224 | (cp >> 12)).u8());
+        out.push((128 | ((cp >> 6) & 63)).u8());
+        out.push((128 | (cp & 63)).u8());
+    } else {
+        out.push((240 | (cp >> 18)).u8());
+        out.push((128 | ((cp >> 12) & 63)).u8());
+        out.push((128 | ((cp >> 6) & 63)).u8());
+        out.push((128 | (cp & 63)).u8());
+    }
+}
+
+fn hex_digit(c: u8) -> u64? {
+    if (c >= '0') && (c <= '9') {
+        return (c - '0').u64();
+    }
+    if (c >= 'a') && (c <= 'f') {
+        return (c - 'a').u64() + 10;
+    }
+    if (c >= 'A') && (c <= 'F') {
+        return (c - 'A').u64() + 10;
+    }
+    None
+}
+
+fn parse_escape(text: &[u8], cur: &mut Cursor, out: &mut u8[]) -> TomlError!() {
+    cur.pos += 1;
+    c := peek(text, cur);
+    cur.pos += 1;
+    match c {
+        'b' => {
+            out.push(8u8);
+        },
+        't' => {
+            out.push('\t');
+        },
+        'n' => {
+            out.push('\n');
+        },
+        'f' => {
+            out.push(12u8);
+        },
+        'r' => {
+            out.push('\r');
+        },
+        '"' => {
+            out.push('"');
+        },
+        '\\' => {
+            out.push('\\');
+        },
+        'u' | 'U' => {
+            mut n: u64 = 4;
+            if c == 'U' {
+                n = 8;
+            }
+            mut cp: u64 = 0;
+            for i in n {
+                let Some(d) = hex_digit(peek(text, cur)) else {
+                    return terr(cur, "invalid unicode escape");
+                };
+                cp = cp * 16 + d;
+                cur.pos += 1;
+            }
+            if (cp > 0x10FFFF) || ((cp >= 0xD800) && (cp <= 0xDFFF)) {
+                return terr(cur, "invalid unicode scalar");
+            }
+            push_utf8(out, cp);
+        },
+        _ => {
+            return terr(cur, "invalid escape");
+        }
+    }
+    return ();
+}
+
+fn string_char_ok(c: u8) -> bool {
+    ((c >= 32) && (c != 127)) || (c == '\t')
+}
+
+fn validated(bytes: u8[], cur: &Cursor) -> TomlError!string {
+    if !bytes.is_utf8() {
+        return terr(cur, "invalid UTF-8 in string");
+    }
+    bytes.text()
+}
+
+fn parse_basic_string(text: &[u8], cur: &mut Cursor) -> TomlError!string {
+    multi := starts_at(text, cur.pos, b"\"\"\"");
+    if multi {
+        cur.pos += 3;
+        skip_newline(text, cur);
+    } else {
+        cur.pos += 1;
+    }
+    mut out := u8[];
+    loop {
+        if cur.pos >= text.len() {
+            return terr(cur, "unterminated string");
+        }
+        if multi && starts_at(text, cur.pos, b"\"\"\"") {
+            // Up to two quotes may end the content right before the delimiter.
+            mut extra: u64 = 0;
+            while (extra < 2) && starts_at(text, cur.pos + extra + 1, b"\"\"\"") {
+                extra += 1;
+            }
+            for i in extra {
+                out.push('"');
+            }
+            cur.pos += 3 + extra;
+            return validated(out, cur);
+        }
+        c := text[cur.pos];
+        if !multi && (c == '"') {
+            cur.pos += 1;
+            return validated(out, cur);
+        }
+        if c == '\\' {
+            if multi {
+                // A line-ending backslash trims the newline and the whitespace after it.
+                mut p := cur.pos + 1;
+                while (p < text.len()) && ((text[p] == ' ') || (text[p] == '\t')) {
+                    p += 1;
+                }
+                if (p < text.len()) && ((text[p] == '\n') || starts_at(text, p, b"\r\n")) {
+                    cur.pos = p;
+                    while skip_newline(text, cur) {
+                        skip_ws(text, cur);
+                    }
+                    continue;
+                }
+            }
+            parse_escape(text, cur, &mut out)?;
+            continue;
+        }
+        if multi && skip_newline(text, cur) {
+            out.push('\n');
+            continue;
+        }
+        if !string_char_ok(c) {
+            return terr(cur, "control character in string");
+        }
+        out.push(c);
+        cur.pos += 1;
+    }
+}
+
+fn parse_literal_string(text: &[u8], cur: &mut Cursor) -> TomlError!string {
+    multi := starts_at(text, cur.pos, b"'''");
+    if multi {
+        cur.pos += 3;
+        skip_newline(text, cur);
+    } else {
+        cur.pos += 1;
+    }
+    mut out := u8[];
+    loop {
+        if cur.pos >= text.len() {
+            return terr(cur, "unterminated string");
+        }
+        if multi && starts_at(text, cur.pos, b"'''") {
+            mut extra: u64 = 0;
+            while (extra < 2) && starts_at(text, cur.pos + extra + 1, b"'''") {
+                extra += 1;
+            }
+            for i in extra {
+                out.push('\'');
+            }
+            cur.pos += 3 + extra;
+            return validated(out, cur);
+        }
+        c := text[cur.pos];
+        if !multi && (c == '\'') {
+            cur.pos += 1;
+            return validated(out, cur);
+        }
+        if multi && skip_newline(text, cur) {
+            out.push('\n');
+            continue;
+        }
+        if !string_char_ok(c) {
+            return terr(cur, "control character in string");
+        }
+        out.push(c);
+        cur.pos += 1;
+    }
+}
+
+fn parse_number(text: &[u8], cur: &mut Cursor) -> TomlError!TomlValue {
+    start := cur.pos;
+    while cur.pos < text.len() {
+        c := text[cur.pos];
+        if is_bare(c) || (c == '.') || (c == '+') || (c == ':') {
+            cur.pos += 1;
+        } else {
+            break;
+        }
+    }
+    raw := &text[start..cur.pos];
+    if raw.contains(b":") || ((raw.len() >= 10) && (raw[4] == '-') && (raw[7] == '-')) {
+        return terr(cur, "date-time values are not supported");
+    }
+    match raw {
+        "inf" | "+inf" => {
+            return TomlValue::Float(1.0 / 0.0);
+        },
+        "-inf" => {
+            return TomlValue::Float(-1.0 / 0.0);
+        },
+        "nan" | "+nan" | "-nan" => {
+            return TomlValue::Float(0.0 / 0.0);
+        },
+        _ => {}
+    }
+    // Underscores only between two digits.
+    mut digits := u8[];
+    for i, c in raw {
+        if c == '_' {
+            ok := (i > 0) && (i + 1 < raw.len()) && (hex_digit(raw[i - 1]) != None) && (
+                hex_digit(raw[i + 1]) != None
+            );
+            if !ok {
+                return terr(cur, "invalid number");
+            }
+            continue;
+        }
+        digits.push(c);
+    }
+    if (digits.len() > 2)
+        && (digits[0] == '0')
+        && ((digits[1] == 'x') || (digits[1] == 'o') || (digits[1] == 'b')) {
+        mut base: u64 = 16;
+        if digits[1] == 'o' {
+            base = 8;
+        } else if digits[1] == 'b' {
+            base = 2;
+        }
+        mut v: u64 = 0;
+        for c in &digits[2..] {
+            let Some(d) = hex_digit(c) else {
+                return terr(cur, "invalid number");
+            };
+            if (d >= base) || (v > (9223372036854775807 - d) / base) {
+                return terr(cur, "invalid number");
+            }
+            v = v * base + d;
+        }
+        return TomlValue::Int(v.i64());
+    }
+    mut unsigned := &digits[..];
+    if (unsigned.len() > 0) && ((unsigned[0] == '+') || (unsigned[0] == '-')) {
+        unsigned = &unsigned[1..];
+    }
+    leading_zero := (unsigned.len() > 1) && (unsigned[0] == '0') && (unsigned[1] >= '0') && (
+        unsigned[1] <= '9'
+    );
+    if (unsigned.len() == 0) || (unsigned[0] < '0') || (unsigned[0] > '9') || leading_zero {
+        return terr(cur, "invalid number");
+    }
+    if digits.contains(b".") || digits.contains(b"e") || digits.contains(b"E") {
+        if let Some(f) = digits.parse_f64() {
+            return TomlValue::Float(f);
+        }
+        return terr(cur, "invalid float");
+    }
+    mut signed := digits.copy();
+    if signed[0] == '+' {
+        signed = digits[1..].copy();
+    }
+    if let Some(n) = signed.parse_i64() {
+        return TomlValue::Int(n);
+    }
+    terr(cur, "invalid integer")
+}
+
+fn keyword_at(text: &[u8], pos: u64, word: &[u8]) -> bool {
+    end := pos + word.len();
+    starts_at(text, pos, word) && ((end >= text.len()) || !is_bare(text[end]))
+}
+
+fn parse_value(text: &[u8], cur: &mut Cursor) -> TomlError!TomlValue {
+    c := peek(text, cur);
+    if c == '"' {
+        return TomlValue::Str(parse_basic_string(text, cur)?);
+    }
+    if c == '\'' {
+        return TomlValue::Str(parse_literal_string(text, cur)?);
+    }
+    if keyword_at(text, cur.pos, b"true") {
+        cur.pos += 4;
+        return TomlValue::Bool(true);
+    }
+    if keyword_at(text, cur.pos, b"false") {
+        cur.pos += 5;
+        return TomlValue::Bool(false);
+    }
+    if c == '[' {
+        cur.pos += 1;
+        mut items := TomlValue[];
+        loop {
+            skip_ws_lines(text, cur)?;
+            if peek(text, cur) == ']' {
+                cur.pos += 1;
+                return TomlValue::Array(items);
+            }
+            items.push(parse_value(text, cur)?);
+            skip_ws_lines(text, cur)?;
+            if peek(text, cur) == ',' {
+                cur.pos += 1;
+            } else if peek(text, cur) != ']' {
+                return terr(cur, "expected `,` or `]` in array");
+            }
+        }
+    }
+    if c == '{' {
+        cur.pos += 1;
+        mut members := TomlEntry[];
+        skip_ws(text, cur);
+        if peek(text, cur) == '}' {
+            cur.pos += 1;
+            return TomlValue::Table(members);
+        }
+        loop {
+            key := parse_key(text, cur)?;
+            if peek(text, cur) != '=' {
+                return terr(cur, "expected `=`");
+            }
+            cur.pos += 1;
+            skip_ws(text, cur);
+            value := parse_value(text, cur)?;
+            add_entry(&mut members, key, value, cur)?;
+            skip_ws(text, cur);
+            if peek(text, cur) == '}' {
+                cur.pos += 1;
+                return TomlValue::Table(members);
+            }
+            if peek(text, cur) != ',' {
+                return terr(cur, "expected `,` or `}` in inline table");
+            }
+            cur.pos += 1;
+        }
+    }
+    if ((c >= '0') && (c <= '9')) || (c == '+') || (c == '-') || (c == 'i') || (c == 'n') {
+        return parse_number(text, cur);
+    }
+    terr(cur, "expected a value")
+}
+
+fn is_prefix(short: &string[], long: &string[]) -> bool {
+    if short.len() > long.len() {
+        return false;
+    }
+    for i, s in short {
+        if s != long[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn concat_path(base: &string[], key: &string[]) -> string[] {
+    mut out := string[];
+    for p in base {
+        out.push(p.text());
+    }
+    for p in key {
+        out.push(p.text());
+    }
+    out
+}
+
+// Adds a leaf, flattening inline tables; duplicate keys and key/table conflicts are errors.
+fn add_entry(
+    entries: &mut TomlEntry[],
+    path: string[],
+    value: TomlValue,
+    cur: &Cursor
+) -> TomlError!() {
+    is_table := match &value { .Table(_) => true, _ => false };
+    if !is_table {
+        for e in entries {
+            if is_prefix(&e.path, &path) || is_prefix(&path, &e.path) {
+                return TomlError {
+                    line: cur.line,
+                    message: f"duplicate or conflicting key `{path.join(".")}`",
+                };
+            }
+        }
+        entries.push(TomlEntry { path: path, value: value });
+        return ();
+    }
+    match value {
+        .Table(members) => {
+            if members.len() == 0 {
+                return TomlError {
+                    line: cur.line,
+                    message: f"empty inline table `{path.join(".")}` is not supported",
+                };
+            }
+            for m in members {
+                add_entry(entries, concat_path(&path, &m.path), m.value, cur)?;
+            }
+        },
+        _ => {}
+    }
+    return ();
+}
+
+pub fn parse_toml(text: &[u8]) -> TomlError!TomlDoc {
+    mut cur := Cursor { pos: 0, line: 1 };
+    if !text.is_utf8() {
+        return terr(&cur, "document is not valid UTF-8");
+    }
+    mut doc := TomlDoc { entries: TomlEntry[], tables: string[][] };
+    mut table := string[];
+    loop {
+        skip_ws_lines(text, &mut cur)?;
+        if cur.pos >= text.len() {
+            return doc;
+        }
+        if text[cur.pos] == '[' {
+            if starts_at(text, cur.pos, b"[[") {
+                return terr(&cur, "arrays of tables are not supported");
+            }
+            cur.pos += 1;
+            path := parse_key(text, &mut cur)?;
+            if peek(text, &cur) != ']' {
+                return terr(&cur, "expected `]`");
+            }
+            cur.pos += 1;
+            for t in &doc.tables {
+                if is_prefix(t, &path) && is_prefix(&path, t) {
+                    return TomlError {
+                        line: cur.line,
+                        message: f"table `{path.join(".")}` defined twice",
+                    };
+                }
+            }
+            for e in &doc.entries {
+                if is_prefix(&e.path, &path) {
+                    return TomlError {
+                        line: cur.line,
+                        message: f"table `{path.join(".")}` conflicts with a key",
+                    };
+                }
+            }
+            doc.tables.push(concat_path(&path, &string[]));
+            table = path;
+            end_line(text, &mut cur)?;
+            continue;
+        }
+        key := parse_key(text, &mut cur)?;
+        if peek(text, &cur) != '=' {
+            return terr(&cur, "expected `=` after key");
+        }
+        cur.pos += 1;
+        skip_ws(text, &mut cur);
+        value := parse_value(text, &mut cur)?;
+        full := concat_path(&table, &key);
+        for t in &doc.tables {
+            if is_prefix(&full, t) {
+                return TomlError {
+                    line: cur.line,
+                    message: f"key `{full.join(".")}` conflicts with a table",
+                };
+            }
+        }
+        add_entry(&mut doc.entries, full, value, &cur)?;
+        end_line(text, &mut cur)?;
+    }
+}
+
+impl TomlDoc {
+    pub fn get(&self, dotted: &[u8]) -> (&TomlValue)? {
+        for e in &self.entries {
+            if e.path.join(".") == dotted {
+                return Some(&e.value);
+            }
+        }
+        None
+    }
+}
+
+fn copy_value(v: &TomlValue) -> TomlValue {
+    match v {
+        .Str(s) => {
+            return TomlValue::Str(s.text());
+        },
+        .Int(n) => {
+            return TomlValue::Int(n);
+        },
+        .Float(f) => {
+            return TomlValue::Float(f);
+        },
+        .Bool(b) => {
+            return TomlValue::Bool(b);
+        },
+        .Array(items) => {
+            mut out := TomlValue[];
+            for item in items {
+                out.push(copy_value(item));
+            }
+            return TomlValue::Array(out);
+        },
+        .Table(members) => {
+            mut out := TomlEntry[];
+            for m in members {
+                out.push(
+                    TomlEntry { path: concat_path(&m.path, &string[]), value: copy_value(&m.value) }
+                );
+            }
+            return TomlValue::Table(out);
+        }
+    }
+}
+
+fn toml_to_json(v: &TomlValue) -> json::Value {
+    match v {
+        .Str(s) => {
+            return json::Value::Str(s.text());
+        },
+        .Int(n) => {
+            return json::Value::Int(n);
+        },
+        .Float(f) => {
+            return json::Value::Float(f);
+        },
+        .Bool(b) => {
+            return json::Value::Bool(b);
+        },
+        .Array(items) => {
+            mut out := json::Value[];
+            for item in items {
+                out.push(toml_to_json(item));
+            }
+            return json::Value::Array(out);
+        },
+        .Table(members) => {
+            return entries_to_json(members, 0);
+        }
+    }
+}
+
+// The nested object for entries below `depth` path segments, keys in first-appearance order.
+fn entries_to_json(entries: &TomlEntry[], depth: u64) -> json::Value {
+    mut members := json::Member[];
+    mut done := string[];
+    for e in entries {
+        key := &e.path[depth];
+        mut seen := false;
+        for d in &done {
+            if d == key {
+                seen = true;
+            }
+        }
+        if seen {
+            continue;
+        }
+        done.push(key.text());
+        if e.path.len() == depth + 1 {
+            members.push(json::Member { key: key.text(), value: toml_to_json(&e.value) });
+            continue;
+        }
+        mut sub := TomlEntry[];
+        for f in entries {
+            if (f.path.len() > depth + 1) && (f.path[depth] == key) {
+                sub.push(
+                    TomlEntry { path: concat_path(&f.path, &string[]), value: copy_value(&f.value) }
+                );
+            }
+        }
+        members.push(json::Member { key: key.text(), value: entries_to_json(&sub, depth + 1) });
+    }
+    json::Value::Object(members)
+}
+
+// ---------- manifest schema (§7.2) ----------
+
+pub const MANIFEST_VERSION: i64 = 1;
+pub const MAX_REGISTRATIONS: u64 = 256;
+pub const MAX_NAME_BYTES: u64 = 128;
+pub const MAX_DESCRIPTION_BYTES: u64 = 4096;
+pub const MAX_TRANSFORM_BYTES: u64 = 16384;
+pub const MAX_WORKFLOW_BYTES: u64 = 262144;
+
+// Ordered: a package may not request more access than policy allows.
+pub enum RuntimeAccess: u8 {
+    Sandboxed = 0,
+    Trusted = 1,
+    Native = 2
+}
+
+pub enum EffectClass: u8 {
+    Pure = 0,
+    Idempotent = 1,
+    AtMostOnce = 2
+}
+
+pub enum ApiScope: u8 {
+    Session = 0,
+    Project = 1,
+    User = 2
+}
+
+pub enum WorkflowRuntime: u8 {
+    Blu = 0,
+    Python = 1,
+    IPython = 2,
+    JavaScript = 3,
+    TypeScript = 4
+}
+
+pub struct KeyValue {
+    pub key: string,
+    pub value: string
+}
+
+pub struct ConfigField {
+    pub key: string,
+    pub kind: string,
+    pub description: string?,
+    pub required: bool,
+    pub secret: bool,
+    // The default as JSON text.
+    pub default_json: string?
+}
+
+pub struct McpServer {
+    pub name: string,
+    pub command: string,
+    pub args: string[],
+    pub env: KeyValue[],
+    pub allowed_tools: string[]
+}
+
+pub struct Workflow {
+    pub name: string,
+    pub entrypoint: string,
+    pub description: string?,
+    pub runtime: WorkflowRuntime,
+    pub command: string?,
+    pub args: string[]
+}
+
+pub struct NativeLibrary {
+    pub library: string,
+    pub sha256: string,
+    pub abi_version: i64
+}
+
+pub struct Keybinding {
+    pub action: string,
+    pub chords: string[]
+}
+
+pub struct Transform {
+    pub name: string,
+    pub append_system_prompt: string,
+    pub append_context: string,
+    pub scope: ApiScope
+}
+
+pub struct Hook {
+    pub name: string,
+    pub event: string,
+    pub workflow: string,
+    pub effect: EffectClass,
+    pub scope: ApiScope
+}
+
+pub struct ApiTool {
+    pub name: string,
+    pub workflow: string,
+    pub description: string,
+    // JSON Schema as JSON text (default `{"type":"object"}`).
+    pub input_schema: string,
+    pub effect: EffectClass,
+    pub scope: ApiScope
+}
+
+pub struct ApiCommand {
+    pub name: string,
+    pub workflow: string,
+    pub description: string,
+    pub effect: EffectClass,
+    pub scope: ApiScope
+}
+
+pub struct Api {
+    pub version: i64,
+    // Partial editor.toml tree (paths relative to `api.editor`), validated by the editor owner.
+    pub editor: TomlEntry[],
+    pub keybindings: Keybinding[],
+    pub aliases: KeyValue[],
+    pub transforms: Transform[],
+    pub hooks: Hook[],
+    pub tools: ApiTool[],
+    pub commands: ApiCommand[]
+}
+
+pub struct Manifest {
+    pub id: string,
+    pub version: string,
+    pub name: string?,
+    pub description: string?,
+    pub enabled: bool,
+    pub runtime_access: RuntimeAccess,
+    pub borg_version: string?,
+    pub required_capabilities: string[],
+    pub skill_roots: string[],
+    pub dependencies: KeyValue[],
+    pub config: ConfigField[],
+    pub mcp: McpServer[],
+    pub workflows: Workflow[],
+    pub native: NativeLibrary?,
+    pub api: Api
+}
+
+pub struct ManifestError {
+    pub message: string
+}
+
+fn merr(message: string) -> ManifestError {
+    ManifestError { message: message }
+}
+
+// `*` matches one segment, `**` any remainder (free-form subtrees such as input_schema).
+fn schema_patterns() -> string[] {
+    string[
+        "manifest_version",
+        "id",
+        "name",
+        "version",
+        "description",
+        "enabled",
+        "runtime_access",
+        "borg_version",
+        "required_capabilities",
+        "skill_roots",
+        "dependencies.*",
+        "config.*.type",
+        "config.*.description",
+        "config.*.required",
+        "config.*.secret",
+        "config.*.default",
+        "mcp.*.command",
+        "mcp.*.args",
+        "mcp.*.env.*",
+        "mcp.*.allowed_tools",
+        "workflows.*.entrypoint",
+        "workflows.*.description",
+        "workflows.*.runtime",
+        "workflows.*.command",
+        "workflows.*.args",
+        "native.library",
+        "native.sha256",
+        "native.abi_version",
+        "api.version",
+        "api.editor.**",
+        "api.keybindings.*",
+        "api.aliases.*",
+        "api.transforms.*.append_system_prompt",
+        "api.transforms.*.append_context",
+        "api.transforms.*.scope",
+        "api.hooks.*.event",
+        "api.hooks.*.workflow",
+        "api.hooks.*.effect",
+        "api.hooks.*.scope",
+        "api.tools.*.workflow",
+        "api.tools.*.description",
+        "api.tools.*.input_schema.**",
+        "api.tools.*.effect",
+        "api.tools.*.scope",
+        "api.commands.*.workflow",
+        "api.commands.*.description",
+        "api.commands.*.effect",
+        "api.commands.*.scope"
+    ]
+}
+
+// `table`: the path is a `[header]`, which may stop above a pattern's leaf.
+fn pattern_matches(pattern: &[u8], path: &string[], table: bool) -> bool {
+    segs := pattern.split_byte('.');
+    for i, s in &segs {
+        if s == "**" {
+            return true;
+        }
+        if i >= path.len() {
+            return table;
+        }
+        if (s != "*") && (s != path[i].bytes()) {
+            return false;
+        }
+    }
+    segs.len() == path.len()
+}
+
+fn known_path(path: &string[], table: bool) -> bool {
+    for p in schema_patterns() {
+        if pattern_matches(p.bytes(), path, table) {
+            return true;
+        }
+    }
+    false
+}
+
+fn valid_id(s: &[u8]) -> bool {
+    if (s.len() == 0) || (s.len() > 64) {
+        return false;
+    }
+    for c in s {
+        if !is_bare(c) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn valid_api_name(s: &[u8]) -> bool {
+    if (s.len() == 0) || (s.len() > MAX_NAME_BYTES) {
+        return false;
+    }
+    for c in s {
+        if !is_bare(c) && (c != '.') && (c != ':') {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_allowed_tool(s: &[u8]) -> bool {
+    if (s.len() == 0) || (s.len() > 256) {
+        return false;
+    }
+    for c in s {
+        if !is_bare(c) && (c != '.') {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_env_name(s: &[u8]) -> bool {
+    if s.len() == 0 {
+        return false;
+    }
+    for i, c in s {
+        alpha := ((c >= 'a') && (c <= 'z')) || ((c >= 'A') && (c <= 'Z')) || (c == '_');
+        digit := (c >= '0') && (c <= '9');
+        if !alpha && ((i == 0) || !digit) {
+            return false;
+        }
+    }
+    true
+}
+
+fn safe_relative(s: &[u8]) -> bool {
+    if (s.len() == 0) || (s[0] == '/') || s.contains(b"\\") || s.contains(b"\x00") {
+        return false;
+    }
+    for seg in s.split_byte('/') {
+        if seg == ".." {
+            return false;
+        }
+    }
+    true
+}
+
+// MAJOR.MINOR.PATCH[-pre][+build], numeric parts without leading zeros.
+pub fn parse_semver(s: &[u8]) -> (u64, u64, u64)? {
+    mut core := s;
+    if let Some(plus) = core.find(b"+") {
+        core = &core[..plus];
+    }
+    if let Some(dash) = core.find(b"-") {
+        if dash + 1 >= core.len() {
+            return None;
+        }
+        core = &core[..dash];
+    }
+    parts := core.split_byte('.');
+    if parts.len() != 3 {
+        return None;
+    }
+    mut nums := u64[];
+    for p in &parts {
+        if (p.len() == 0) || ((p.len() > 1) && (p[0] == '0')) {
+            return None;
+        }
+        nums.push(p.parse_u64()?);
+    }
+    (nums[0], nums[1], nums[2])
+}
+
+struct Comparator {
+    op: u8,
+    major: u64,
+    minor: u64,
+    patch: u64,
+    parts: u64
+}
+
+// `>=`, `<=`, `>`, `<`, `=`, `~`, `^` (the default) or `*`, with 1-3 version parts.
+fn parse_comparator(raw: &[u8]) -> Comparator? {
+    mut s := raw.trim();
+    mut op: u8 = '^';
+    if s.starts_with(b">=") {
+        op = 'g';
+        s = &s[2..];
+    } else if s.starts_with(b"<=") {
+        op = 'l';
+        s = &s[2..];
+    } else if (s.len() > 0)
+        && ((s[0] == '>') || (s[0] == '<') || (s[0] == '=') || (s[0] == '~') || (s[0] == '^')) {
+        op = s[0];
+        s = &s[1..];
+    }
+    s = s.trim();
+    if s == "*" {
+        return Comparator { op: '*', major: 0, minor: 0, patch: 0, parts: 0 };
+    }
+    mut core := s;
+    if let Some(dash) = core.find(b"-") {
+        core = &core[..dash];
+    }
+    mut nums := u64[];
+    for p in core.split_byte('.') {
+        if (p == "*") || (p == "x") || (p == "X") {
+            break;
+        }
+        nums.push(p.parse_u64()?);
+    }
+    n := nums.len();
+    if (n == 0) || (n > 3) {
+        return None;
+    }
+    while nums.len() < 3 {
+        nums.push(0);
+    }
+    Comparator { op: op, major: nums[0], minor: nums[1], patch: nums[2], parts: n }
+}
+
+fn cmp3(a0: u64, a1: u64, a2: u64, b0: u64, b1: u64, b2: u64) -> i64 {
+    if a0 != b0 {
+        if a0 < b0 {
+            return -1;
+        }
+        return 1;
+    }
+    if a1 != b1 {
+        if a1 < b1 {
+            return -1;
+        }
+        return 1;
+    }
+    if a2 != b2 {
+        if a2 < b2 {
+            return -1;
+        }
+        return 1;
+    }
+    0
+}
+
+fn comparator_matches(c: &Comparator, v0: u64, v1: u64, v2: u64) -> bool {
+    d := cmp3(v0, v1, v2, c.major, c.minor, c.patch);
+    match c.op {
+        '*' => {
+            return true;
+        },
+        'g' => {
+            return d >= 0;
+        },
+        'l' => {
+            return d <= 0;
+        },
+        '>' => {
+            return d > 0;
+        },
+        '<' => {
+            return d < 0;
+        },
+        '=' => {
+            return (v0 == c.major) && ((c.parts < 2) || (v1 == c.minor)) && (
+                (c.parts < 3) || (v2 == c.patch)
+            );
+        },
+        '~' => {
+            if c.parts >= 2 {
+                return (d >= 0) && (cmp3(v0, v1, v2, c.major, c.minor + 1, 0) < 0);
+            }
+            return (d >= 0) && (cmp3(v0, v1, v2, c.major + 1, 0, 0) < 0);
+        },
+        _ => {
+            if (c.major != 0) || (c.parts == 1) {
+                return (d >= 0) && (cmp3(v0, v1, v2, c.major + 1, 0, 0) < 0);
+            }
+            if (c.minor != 0) || (c.parts == 2) {
+                return (d >= 0) && (cmp3(v0, v1, v2, 0, c.minor + 1, 0) < 0);
+            }
+            return (d >= 0) && (cmp3(v0, v1, v2, 0, 0, c.patch + 1) < 0);
+        }
+    }
+}
+
+// Cargo-style requirement: comma-separated comparators; `None` when either side is malformed.
+pub fn version_req_matches(req: &[u8], version: &[u8]) -> bool? {
+    (v0, v1, v2) := parse_semver(version)?;
+    mut all := true;
+    for part in req.split_byte(',') {
+        c := parse_comparator(part)?;
+        all = all && comparator_matches(&c, v0, v1, v2);
+    }
+    all
+}
+
+fn valid_version_req(req: &[u8]) -> bool {
+    version_req_matches(req, b"0.0.0") != None
+}
+
+fn str_value(v: (&TomlValue)?, path: &[u8]) -> ManifestError!string? {
+    mut out: string? = None;
+    if let Some(x) = v {
+        match x {
+            .Str(s) => {
+                out = s.text();
+            },
+            _ => {
+                return merr(f"`{path.text()}` must be a string");
+            }
+        }
+    }
+    out
+}
+
+fn opt_str(doc: &TomlDoc, path: &[u8]) -> ManifestError!string? {
+    str_value(doc.get(path), path)
+}
+
+fn req_str(doc: &TomlDoc, path: &[u8]) -> ManifestError!string {
+    let Some(s) = opt_str(doc, path)? else {
+        return merr(f"missing required field `{path.text()}`");
+    };
+    s
+}
+
+fn str_or(doc: &TomlDoc, path: &[u8], fallback: &str) -> ManifestError!string {
+    let Some(s) = opt_str(doc, path)? else {
+        return fallback.to_string();
+    };
+    s
+}
+
+fn bool_or(doc: &TomlDoc, path: &[u8], fallback: bool) -> ManifestError!bool {
+    let Some(v) = doc.get(path) else {
+        return fallback;
+    };
+    match v {
+        .Bool(b) => {
+            return b;
+        },
+        _ => {
+            return merr(f"`{path.text()}` must be a boolean");
+        }
+    }
+}
+
+fn int_or(doc: &TomlDoc, path: &[u8], fallback: i64) -> ManifestError!i64 {
+    let Some(v) = doc.get(path) else {
+        return fallback;
+    };
+    match v {
+        .Int(n) => {
+            return n;
+        },
+        _ => {
+            return merr(f"`{path.text()}` must be an integer");
+        }
+    }
+}
+
+fn str_list(doc: &TomlDoc, path: &[u8]) -> ManifestError!string[] {
+    mut out := string[];
+    let Some(v) = doc.get(path) else {
+        return out;
+    };
+    match v {
+        .Array(items) => {
+            for item in items {
+                match item {
+                    .Str(s) => {
+                        out.push(s.text());
+                    },
+                    _ => {
+                        return merr(f"`{path.text()}` must be an array of strings");
+                    }
+                }
+            }
+            return out;
+        },
+        _ => {
+            return merr(f"`{path.text()}` must be an array of strings");
+        }
+    }
+}
+
+// The first `n` segments joined by `.`.
+fn dotted(path: &string[], n: u64) -> string {
+    mut out := "".to_string();
+    for i in n {
+        if i > 0 {
+            out.append(".");
+        }
+        out.append(&path[i]);
+    }
+    out
+}
+
+fn add_name(out: &mut string[], path: &string[], prefix: &[u8], depth: u64) {
+    if (path.len() <= depth) || (dotted(path, depth) != prefix) {
+        return;
+    }
+    name := &path[depth];
+    for n in out {
+        if n == name {
+            return;
+        }
+    }
+    out.push(name.text());
+}
+
+// Distinct names at `prefix.<name>`, in document order (leaf entries and header tables).
+fn names(doc: &TomlDoc, prefix: &[u8]) -> string[] {
+    depth := prefix.split_byte('.').len();
+    mut out := string[];
+    for e in &doc.entries {
+        add_name(&mut out, &e.path, prefix, depth);
+    }
+    for t in &doc.tables {
+        add_name(&mut out, t, prefix, depth);
+    }
+    out
+}
+
+fn string_map(doc: &TomlDoc, prefix: &[u8]) -> ManifestError!KeyValue[] {
+    mut out := KeyValue[];
+    for name in names(doc, prefix) {
+        path := f"{prefix.text()}.{name}";
+        out.push(KeyValue { key: name, value: req_str(doc, path.bytes())? });
+    }
+    out
+}
+
+// Entries strictly below `prefix`, with paths relative to it.
+fn subtree(doc: &TomlDoc, prefix: &[u8]) -> TomlEntry[] {
+    depth := prefix.split_byte('.').len();
+    mut out := TomlEntry[];
+    for e in &doc.entries {
+        if (e.path.len() > depth) && (dotted(&e.path, depth) == prefix) {
+            mut rel := string[];
+            for p in &e.path[depth..] {
+                rel.push(p.text());
+            }
+            out.push(TomlEntry { path: rel, value: copy_value(&e.value) });
+        }
+    }
+    out
+}
+
+fn parse_access(s: &[u8]) -> ManifestError!RuntimeAccess {
+    match s {
+        "sandboxed" => {
+            return RuntimeAccess::Sandboxed;
+        },
+        "trusted" => {
+            return RuntimeAccess::Trusted;
+        },
+        "native" => {
+            return RuntimeAccess::Native;
+        },
+        _ => {
+            return merr(f"unknown runtime_access `{s.text()}`");
+        }
+    }
+}
+
+fn parse_effect(s: &[u8]) -> ManifestError!EffectClass {
+    match s {
+        "pure" => {
+            return EffectClass::Pure;
+        },
+        "idempotent" => {
+            return EffectClass::Idempotent;
+        },
+        "at_most_once" | "at-most-once" => {
+            return EffectClass::AtMostOnce;
+        },
+        _ => {
+            return merr(f"unknown effect `{s.text()}`");
+        }
+    }
+}
+
+fn parse_scope(s: &[u8]) -> ManifestError!ApiScope {
+    match s {
+        "session" => {
+            return ApiScope::Session;
+        },
+        "project" => {
+            return ApiScope::Project;
+        },
+        "user" => {
+            return ApiScope::User;
+        },
+        _ => {
+            return merr(f"unknown scope `{s.text()}`");
+        }
+    }
+}
+
+fn parse_runtime(s: &[u8]) -> ManifestError!WorkflowRuntime {
+    match s {
+        "blu" => {
+            return WorkflowRuntime::Blu;
+        },
+        "python" => {
+            return WorkflowRuntime::Python;
+        },
+        "ipython" => {
+            return WorkflowRuntime::IPython;
+        },
+        "javascript" => {
+            return WorkflowRuntime::JavaScript;
+        },
+        "typescript" => {
+            return WorkflowRuntime::TypeScript;
+        },
+        _ => {
+            return merr(f"unknown workflow runtime `{s.text()}`");
+        }
+    }
+}
+
+fn runtime_accepts(rt: WorkflowRuntime, entrypoint: &[u8]) -> bool {
+    match rt {
+        .Blu => {
+            return entrypoint.ends_with(b".blu")
+                || entrypoint.ends_with(b".lua")
+                || entrypoint.ends_with(b".luau");
+        },
+        .Python | .IPython => {
+            return entrypoint.ends_with(b".py");
+        },
+        .JavaScript => {
+            return entrypoint.ends_with(b".js");
+        },
+        .TypeScript => {
+            return entrypoint.ends_with(b".ts");
+        }
+    }
+}
+
+fn hook_event_known(e: &[u8]) -> bool {
+    match e {
+        "turn_started"
+            | "turn_completed"
+            | "tool_execute_before"
+            | "tool_execute_after"
+            | "command_execute_before"
+            | "command_execute_after"
+            | "before_compaction" => {
+            return true;
+        },
+        _ => {
+            return false;
+        }
+    }
+}
+
+fn capability_known(c: &[u8]) -> bool {
+    match c {
+        "multiplayer"
+            | "subagents"
+            | "autonomous_team"
+            | "shared_work"
+            | "presence"
+            | "cloud_sync"
+            | "web_relay" => {
+            return true;
+        },
+        _ => {
+            return false;
+        }
+    }
+}
+
+// Only `${extension_dir}`, `${config.<declared key>}` and `${env.<NAME>}`; NUL is forbidden.
+fn validate_template(input: &[u8], config: &ConfigField[]) -> ManifestError!() {
+    if input.contains(b"\x00") {
+        return merr("template contains NUL".to_string());
+    }
+    mut pos: u64 = 0;
+    while let Some(rel) = input[pos..].find(b"${") {
+        start := pos + rel + 2;
+        let Some(len) = input[start..].find(b"}") else {
+            return merr("unterminated Blu template variable".to_string());
+        };
+        var := &input[start..start + len];
+        if var.starts_with(b"config.") {
+            key := &var[7..];
+            mut declared := false;
+            for c in config {
+                if c.key == key {
+                    declared = true;
+                }
+            }
+            if !declared {
+                return merr(f"template references unknown setting `{key.text()}`");
+            }
+        } else if var.starts_with(b"env.") {
+            if !valid_env_name(&var[4..]) {
+                return merr(f"invalid environment variable `{var[4..].text()}`");
+            }
+        } else if var != "extension_dir" {
+            return merr(f"unknown Blu template variable `{var.text()}`");
+        }
+        pos = start + len + 1;
+    }
+    return ();
+}
+
+fn workflow_declared(workflows: &Workflow[], name: &[u8]) -> bool {
+    for w in workflows {
+        if w.name == name {
+            return true;
+        }
+    }
+    false
+}
+
+fn api_description(doc: &TomlDoc, path: &[u8]) -> ManifestError!string {
+    d := req_str(doc, path)?;
+    if (d.len() == 0) || (d.len() > MAX_DESCRIPTION_BYTES) {
+        return merr(f"`{path.text()}` must be 1..4096 bytes");
+    }
+    d
+}
+
+fn check_api_name(kind: &str, name: &[u8]) -> ManifestError!() {
+    if !valid_api_name(name) {
+        return merr(f"invalid {kind} name `{name.text()}`");
+    }
+    return ();
+}
+
+fn config_default_ok(kind: &[u8], v: &TomlValue) -> bool {
+    match v {
+        .Str(_) => {
+            return kind == "string";
+        },
+        .Int(_) => {
+            return kind == "integer";
+        },
+        .Float(_) => {
+            return kind == "float";
+        },
+        .Bool(_) => {
+            return kind == "boolean";
+        },
+        .Array(_) => {
+            return kind == "array";
+        },
+        .Table(_) => {
+            return false;
+        }
+    }
+}
+
+fn parse_config(doc: &TomlDoc) -> ManifestError!ConfigField[] {
+    mut config := ConfigField[];
+    for key in names(doc, b"config") {
+        if !valid_id(&key) {
+            return merr(f"invalid extension setting name `{key}`");
+        }
+        base := f"config.{key}";
+        kind := str_or(doc, f"{base}.type".bytes(), "string")?;
+        if (kind != "string")
+            && (kind != "integer")
+            && (kind != "float")
+            && (kind != "boolean")
+            && (kind != "array") {
+            return merr(f"setting `{key}` has unsupported type `{kind}`");
+        }
+        mut default_json: string? = None;
+        if let Some(d) = doc.get(f"{base}.default".bytes()) {
+            if !config_default_ok(&kind, d) {
+                return merr(f"setting `{key}` default must be {kind}");
+            }
+            default_json = json::to_text(&toml_to_json(d));
+        }
+        config.push(
+            ConfigField {
+                key: key.text(),
+                kind: kind,
+                description: opt_str(doc, f"{base}.description".bytes())?,
+                required: bool_or(doc, f"{base}.required".bytes(), false)?,
+                secret: bool_or(doc, f"{base}.secret".bytes(), false)?,
+                default_json: default_json,
+            }
+        );
+    }
+    config
+}
+
+fn parse_mcp(doc: &TomlDoc, config: &ConfigField[]) -> ManifestError!McpServer[] {
+    mut out := McpServer[];
+    for name in names(doc, b"mcp") {
+        base := f"mcp.{name}";
+        command := req_str(doc, f"{base}.command".bytes())?;
+        validate_template(&command, config)?;
+        args := str_list(doc, f"{base}.args".bytes())?;
+        for a in &args {
+            validate_template(a, config)?;
+        }
+        env := string_map(doc, f"{base}.env".bytes())?;
+        for kv in &env {
+            if !valid_env_name(&kv.key) {
+                return merr(f"invalid environment variable `{kv.key}`");
+            }
+            validate_template(&kv.value, config)?;
+        }
+        allowed := str_list(doc, f"{base}.allowed_tools".bytes())?;
+        for t in &allowed {
+            if !valid_allowed_tool(t) {
+                return merr(f"invalid allowed tool `{t}`");
+            }
+        }
+        out.push(
+            McpServer { name: name, command: command, args: args, env: env, allowed_tools: allowed }
+        );
+    }
+    out
+}
+
+fn parse_workflows(doc: &TomlDoc, config: &ConfigField[]) -> ManifestError!Workflow[] {
+    mut out := Workflow[];
+    for name in names(doc, b"workflows") {
+        base := f"workflows.{name}";
+        entrypoint := req_str(doc, f"{base}.entrypoint".bytes())?;
+        if !safe_relative(&entrypoint) {
+            return merr(f"invalid workflow entrypoint `{entrypoint}`");
+        }
+        runtime := parse_runtime(str_or(doc, f"{base}.runtime".bytes(), "blu")?.bytes())?;
+        if !runtime_accepts(runtime, &entrypoint) {
+            return merr(f"workflow `{name}` entrypoint does not match its runtime");
+        }
+        command := opt_str(doc, f"{base}.command".bytes())?;
+        match &command {
+            Some(c) => {
+                validate_template(c, config)?;
+            },
+            None => {}
+        }
+        args := str_list(doc, f"{base}.args".bytes())?;
+        for a in &args {
+            validate_template(a, config)?;
+        }
+        out.push(
+            Workflow {
+                name: name,
+                entrypoint: entrypoint,
+                description: opt_str(doc, f"{base}.description".bytes())?,
+                runtime: runtime,
+                command: command,
+                args: args,
+            }
+        );
+    }
+    out
+}
+
+fn parse_native(doc: &TomlDoc) -> ManifestError!NativeLibrary? {
+    if names(doc, b"native").len() == 0 {
+        absent: NativeLibrary? = None;
+        return absent;
+    }
+    library := req_str(doc, b"native.library")?;
+    if !safe_relative(&library) {
+        return merr("invalid native library path".to_string());
+    }
+    sha := req_str(doc, b"native.sha256")?;
+    mut hex_ok := sha.len() == 64;
+    for c in sha.bytes() {
+        hex_ok = hex_ok && (hex_digit(c) != None);
+    }
+    if !hex_ok {
+        return merr("native sha256 must be 64 hexadecimal characters".to_string());
+    }
+    abi := int_or(doc, b"native.abi_version", 1)?;
+    if (abi != 1) && (abi != 2) {
+        return merr(f"native ABI {abi} is unsupported; Borg supports 1 and 2");
+    }
+    found: NativeLibrary? = NativeLibrary { library: library, sha256: sha, abi_version: abi };
+    found
+}
+
+fn parse_api(doc: &TomlDoc, workflows: &Workflow[]) -> ManifestError!Api {
+    version := int_or(doc, b"api.version", 0)?;
+    if (version != 0) && (version != 1) {
+        return merr("api.version must be 0 or 1".to_string());
+    }
+    mut keybindings := Keybinding[];
+    for action in names(doc, b"api.keybindings") {
+        chords := str_list(doc, f"api.keybindings.{action}".bytes())?;
+        keybindings.push(Keybinding { action: action, chords: chords });
+    }
+    aliases := string_map(doc, b"api.aliases")?;
+    for a in &aliases {
+        if !valid_id(&a.key) || !a.value.starts_with("/") {
+            return merr(f"alias `{a.key}` must be a valid name targeting a slash command");
+        }
+    }
+    mut transforms := Transform[];
+    for name in names(doc, b"api.transforms") {
+        check_api_name("transform", &name)?;
+        base := f"api.transforms.{name}";
+        sys := str_or(doc, f"{base}.append_system_prompt".bytes(), "")?;
+        ctx := str_or(doc, f"{base}.append_context".bytes(), "")?;
+        if (sys.len() > MAX_TRANSFORM_BYTES) || (ctx.len() > MAX_TRANSFORM_BYTES) {
+            return merr(f"transform `{name}` exceeds 16384 bytes");
+        }
+        scope := parse_scope(str_or(doc, f"{base}.scope".bytes(), "project")?.bytes())?;
+        transforms.push(
+            Transform { name: name, append_system_prompt: sys, append_context: ctx, scope: scope }
+        );
+    }
+    mut hooks := Hook[];
+    for name in names(doc, b"api.hooks") {
+        check_api_name("hook", &name)?;
+        base := f"api.hooks.{name}";
+        event := req_str(doc, f"{base}.event".bytes())?;
+        if !hook_event_known(&event) {
+            return merr(f"hook `{name}` has unknown event `{event}`");
+        }
+        workflow := req_str(doc, f"{base}.workflow".bytes())?;
+        if !workflow_declared(workflows, &workflow) {
+            return merr(f"hook `{name}` references unknown workflow `{workflow}`");
+        }
+        effect := parse_effect(str_or(doc, f"{base}.effect".bytes(), "idempotent")?.bytes())?;
+        scope := parse_scope(str_or(doc, f"{base}.scope".bytes(), "project")?.bytes())?;
+        hooks.push(
+            Hook { name: name, event: event, workflow: workflow, effect: effect, scope: scope }
+        );
+    }
+    mut tools := ApiTool[];
+    for name in names(doc, b"api.tools") {
+        check_api_name("tool", &name)?;
+        base := f"api.tools.{name}";
+        workflow := req_str(doc, f"{base}.workflow".bytes())?;
+        if !workflow_declared(workflows, &workflow) {
+            return merr(f"tool `{name}` references unknown workflow `{workflow}`");
+        }
+        schema_entries := subtree(doc, f"{base}.input_schema".bytes());
+        mut schema := "{\"type\":\"object\"}".to_string();
+        if schema_entries.len() != 0 {
+            schema = json::to_text(&entries_to_json(&schema_entries, 0));
+        }
+        description := api_description(doc, f"{base}.description".bytes())?;
+        effect := parse_effect(str_or(doc, f"{base}.effect".bytes(), "idempotent")?.bytes())?;
+        scope := parse_scope(str_or(doc, f"{base}.scope".bytes(), "project")?.bytes())?;
+        tools.push(
+            ApiTool {
+                name: name,
+                workflow: workflow,
+                description: description,
+                input_schema: schema,
+                effect: effect,
+                scope: scope,
+            }
+        );
+    }
+    mut commands := ApiCommand[];
+    for name in names(doc, b"api.commands") {
+        check_api_name("command", &name)?;
+        base := f"api.commands.{name}";
+        workflow := req_str(doc, f"{base}.workflow".bytes())?;
+        if !workflow_declared(workflows, &workflow) {
+            return merr(f"command `{name}` references unknown workflow `{workflow}`");
+        }
+        description := api_description(doc, f"{base}.description".bytes())?;
+        effect := parse_effect(str_or(doc, f"{base}.effect".bytes(), "idempotent")?.bytes())?;
+        scope := parse_scope(str_or(doc, f"{base}.scope".bytes(), "project")?.bytes())?;
+        commands.push(
+            ApiCommand {
+                name: name,
+                workflow: workflow,
+                description: description,
+                effect: effect,
+                scope: scope,
+            }
+        );
+    }
+    if transforms.len() + hooks.len() + tools.len() + commands.len() > MAX_REGISTRATIONS {
+        return merr("extension API exceeds 256 registrations".to_string());
+    }
+    Api {
+        version: version,
+        editor: subtree(doc, b"api.editor"),
+        keybindings: keybindings,
+        aliases: aliases,
+        transforms: transforms,
+        hooks: hooks,
+        tools: tools,
+        commands: commands,
+    }
+}
+
+fn toml_doc(text: &[u8]) -> ManifestError!TomlDoc {
+    match parse_toml(text) {
+        d: TomlDoc => {
+            return d;
+        },
+        e: TomlError => {
+            return merr(f"TOML line {e.line}: {e.message}");
+        }
+    }
+}
+
+// Parses and validates `blu.toml`/`extension.toml`. Any key outside the §7.2 schema is an error.
+pub fn parse_manifest(text: &[u8]) -> ManifestError!Manifest {
+    doc := toml_doc(text)?;
+    for e in &doc.entries {
+        if !known_path(&e.path, false) {
+            return merr(f"unknown field `{e.path.join(".")}`");
+        }
+    }
+    for t in &doc.tables {
+        if !known_path(t, true) {
+            return merr(f"unknown table `{t.join(".")}`");
+        }
+    }
+    if doc.get(b"manifest_version") == None {
+        return merr("missing required field `manifest_version`".to_string());
+    }
+    if int_or(&doc, b"manifest_version", 0)? != MANIFEST_VERSION {
+        return merr("manifest_version must be 1".to_string());
+    }
+    id := req_str(&doc, b"id")?;
+    if !valid_id(&id) {
+        return merr(f"invalid extension id `{id}`");
+    }
+    version := req_str(&doc, b"version")?;
+    if parse_semver(&version) == None {
+        return merr(f"version `{version}` is not semver");
+    }
+    access := parse_access(str_or(&doc, b"runtime_access", "trusted")?.bytes())?;
+    borg_version := opt_str(&doc, b"borg_version")?;
+    match &borg_version {
+        Some(req) => {
+            if !valid_version_req(req) {
+                return merr(f"invalid borg_version `{req}`");
+            }
+        },
+        None => {}
+    }
+    caps := str_list(&doc, b"required_capabilities")?;
+    for c in &caps {
+        if !capability_known(c) {
+            return merr(f"unknown capability `{c}`");
+        }
+    }
+    skill_roots := str_list(&doc, b"skill_roots")?;
+    for s in &skill_roots {
+        if !safe_relative(s) {
+            return merr(f"invalid skill root `{s}`");
+        }
+    }
+    dependencies := string_map(&doc, b"dependencies")?;
+    for d in &dependencies {
+        if !valid_id(&d.key) || !valid_version_req(&d.value) {
+            return merr(f"invalid dependency `{d.key}`");
+        }
+    }
+    config := parse_config(&doc)?;
+    mcp := parse_mcp(&doc, &config)?;
+    workflows := parse_workflows(&doc, &config)?;
+    native := parse_native(&doc)?;
+    if (access == RuntimeAccess::Native) != (native != None) {
+        return merr(f"extension `{id}` must declare both runtime_access = \"native\" and [native]");
+    }
+    if access == RuntimeAccess::Sandboxed {
+        if mcp.len() != 0 {
+            return merr(f"sandboxed extension `{id}` cannot launch MCP processes");
+        }
+        for w in &workflows {
+            if w.runtime != WorkflowRuntime::Blu {
+                return merr(
+                    f"sandboxed extension `{id}` can only run embedded Blu/Lua/Luau workflows"
+                );
+            }
+        }
+    }
+    api := parse_api(&doc, &workflows)?;
+    Manifest {
+        id: id,
+        version: version,
+        name: opt_str(&doc, b"name")?,
+        description: opt_str(&doc, b"description")?,
+        enabled: bool_or(&doc, b"enabled", true)?,
+        runtime_access: access,
+        borg_version: borg_version,
+        required_capabilities: caps,
+        skill_roots: skill_roots,
+        dependencies: dependencies,
+        config: config,
+        mcp: mcp,
+        workflows: workflows,
+        native: native,
+        api: api,
+    }
+}
+
+// Manifest file names in a package directory, preferred first (§7.1).
+pub fn manifest_file_names() -> string[] {
+    string["blu.toml".to_string(), "extension.toml".to_string()]
+}
+
+// Package-tree checks the schema cannot make: skill roots exist and workflow entrypoints are
+// files of at most 256 KiB without NUL bytes.
+pub fn check_package_files(m: &Manifest, package_dir: &[u8]) -> ManifestError!() {
+    for root in &m.skill_roots {
+        p := fs::join(package_dir, root.bytes());
+        if !fs::exists(p.bytes()) {
+            return merr(f"skill root `{root}` does not exist");
+        }
+    }
+    for w in &m.workflows {
+        p := fs::join(package_dir, w.entrypoint.bytes());
+        let Some(data) = read_file(p.bytes()) else {
+            return merr(f"workflow `{w.name}` entrypoint is unreadable");
+        };
+        if (data.len() > MAX_WORKFLOW_BYTES) || data.contains(b"\x00") {
+            return merr(f"workflow `{w.name}` entrypoint must be text of at most 256 KiB");
+        }
+    }
+    return ();
+}
+
+fn read_file(path: &[u8]) -> u8[]? {
+    match fs::read(path) {
+        d: u8[] => {
+            return d;
+        },
+        _ => {
+            return None;
+        }
+    }
+}
+
+// ---------- activation gate ----------
+
+pub enum NativeAccess: u8 {
+    Allow = 0,
+    Prompt = 1,
+    Deny = 2
+}
+
+pub struct HostPolicy {
+    pub borg_version: string,
+    pub capabilities: string[],
+    pub project_access: RuntimeAccess,
+    pub default_access: RuntimeAccess,
+    pub allow_project_mcp: bool,
+    pub native_access: NativeAccess
+}
+
+pub enum Activation {
+    Active,
+    Inactive(string)
+}
+
+// Disabled, version-, capability- or access-gated packages stay inspectable but inactive.
+pub fn activate(m: &Manifest, project: bool, host: &HostPolicy) -> Activation {
+    if !m.enabled {
+        return Activation::Inactive("disabled by Blu state".to_string());
+    }
+    match &m.borg_version {
+        Some(req) => {
+            if !(version_req_matches(req, &host.borg_version) ?? false) {
+                return Activation::Inactive(f"requires Borg {req}; running {host.borg_version}");
+            }
+        },
+        None => {}
+    }
+    for c in &m.required_capabilities {
+        mut has := false;
+        for h in &host.capabilities {
+            if h == c {
+                has = true;
+            }
+        }
+        if !has {
+            return Activation::Inactive(f"requires capability `{c}`");
+        }
+    }
+    mut allowed := host.default_access;
+    if project {
+        allowed = host.project_access;
+        if host.allow_project_mcp && (allowed == RuntimeAccess::Sandboxed) {
+            allowed = RuntimeAccess::Trusted;
+        }
+    }
+    if m.runtime_access.u8() > allowed.u8() {
+        return Activation::Inactive("requested access exceeds user policy".to_string());
+    }
+    if m.runtime_access == RuntimeAccess::Native {
+        match host.native_access {
+            .Deny => {
+                return Activation::Inactive(
+                    "native extension access is denied by user policy".to_string()
+                );
+            },
+            .Prompt => {
+                return Activation::Inactive(
+                    "native extension awaits approval; set [extensions].native_access = \"allow\" for prompt-free loading".to_string()
+                );
+            },
+            .Allow => {}
+        }
+    }
+    Activation::Active
+}
+
+// ---------- wire names (§7.3) ----------
+
+pub fn tool_wire_name(id: &[u8], tool: &[u8]) -> string {
+    f"ext__{id.text()}__{tool.text()}"
+}
+
+pub fn command_wire_name(id: &[u8], command: &[u8]) -> string {
+    f"extcmd__{id.text()}__{command.text()}"
+}
+
+pub fn command_user_name(id: &[u8], command: &[u8]) -> string {
+    f"/ext:{id.text()}:{command.text()}"
+}
+
+pub fn mcp_server_name(id: &[u8], server: &[u8]) -> string {
+    f"{id.text()}__{server.text()}"
+}
+
+pub enum WireKind: u8 {
+    Tool = 0,
+    Command = 1
+}
+
+pub struct WireName {
+    pub kind: WireKind,
+    pub extension: string,
+    pub name: string
+}
+
+// The first `__` after the prefix ends the id; both parts must be valid names.
+pub fn parse_wire_name(wire: &[u8]) -> WireName? {
+    mut kind := WireKind::Tool;
+    mut rest := wire;
+    if wire.starts_with(b"ext__") {
+        rest = &wire[5..];
+    } else if wire.starts_with(b"extcmd__") {
+        kind = WireKind::Command;
+        rest = &wire[8..];
+    } else {
+        return None;
+    }
+    sep := rest.find(b"__")?;
+    id := &rest[..sep];
+    name := &rest[sep + 2..];
+    if !valid_id(id) || !valid_api_name(name) {
+        return None;
+    }
+    WireName { kind: kind, extension: id.text(), name: name.text() }
+}
+
+// Tool then command wire names a package registers; duplicates are an error.
+pub fn wire_names(m: &Manifest) -> ManifestError!string[] {
+    mut out := string[];
+    for t in &m.api.tools {
+        out.push(tool_wire_name(&m.id, &t.name));
+    }
+    for c in &m.api.commands {
+        out.push(command_wire_name(&m.id, &c.name));
+    }
+    for i, a in &out {
+        for j in i {
+            if out[j] == a {
+                return merr(f"duplicate wire name `{a}`");
+            }
+        }
+    }
+    out
+}
+
+// ---------- skills (§7.4) ----------
+
+pub const MAX_SKILL_BYTES: u64 = 524288;
+pub const MAX_SKILLS: u64 = 128;
+
+pub struct Skill {
+    pub name: string,
+    pub description: string,
+    pub path: string,
+    pub body: string
+}
+
+fn unquote(v: &[u8]) -> string {
+    t := v.trim();
+    quoted := (t.len() >= 2) && (
+        ((t[0] == '"') && (t[t.len() - 1] == '"')) || ((t[0] == '\'') && (t[t.len() - 1] == '\''))
+    );
+    if quoted {
+        return t[1..t.len() - 1].text();
+    }
+    t.text()
+}
+
+// Front matter between leading `---` lines supplies `name:` and `description:` (quotes trimmed);
+// the fallbacks are the directory name and "Reusable agent workflow".
+pub fn parse_skill(text: &[u8], dir_name: &[u8], path: &[u8]) -> ManifestError!Skill {
+    if text.len() > MAX_SKILL_BYTES {
+        return merr("SKILL.md exceeds 512 KiB".to_string());
+    }
+    if !text.is_utf8() {
+        return merr("SKILL.md is not valid UTF-8".to_string());
+    }
+    mut name := dir_name.text();
+    mut desc := "Reusable agent workflow".to_string();
+    mut body := text.text();
+    lines := text.lines();
+    if (lines.len() > 0) && (lines[0].trim_end() == "---") {
+        mut close: u64 = 0;
+        for i, l in &lines {
+            if (i > 0) && (close == 0) && (l.trim_end() == "---") {
+                close = i;
+            }
+        }
+        if close != 0 {
+            for l in &lines[1..close] {
+                if let Some(colon) = l.find(b":") {
+                    key := l[..colon].trim();
+                    value := unquote(&l[colon + 1..]);
+                    if (key == "name") && (value.len() != 0) {
+                        name = value;
+                    } else if (key == "description") && (value.len() != 0) {
+                        desc = value;
+                    }
+                }
+            }
+            mut rest := u8[];
+            for l in &lines[close + 1..] {
+                rest.append(l);
+                rest.push('\n');
+            }
+            body = rest.text();
+        }
+    }
+    Skill { name: name, description: desc, path: path.text(), body: body }
+}
+
+// Roots in precedence order (later overrides earlier by name): user roots, then `.agents/skills`
+// and `.borg/skills` for each directory from the git root down to cwd (`project_chain`).
+pub fn skill_roots(home: &[u8], codex_home: &[u8], project_chain: &string[]) -> string[] {
+    mut roots := string[
+        fs::join(home, b".agents/skills").show(),
+        fs::join(home, b".borg/skills").show(),
+        fs::join(home, b".codex/skills").show()
+    ];
+    if codex_home.len() != 0 {
+        roots.push(fs::join(codex_home, b"skills").show());
+    }
+    for dir in project_chain {
+        roots.push(fs::join(dir.bytes(), b".agents/skills").show());
+        roots.push(fs::join(dir.bytes(), b".borg/skills").show());
+    }
+    roots
+}
+
+// Adds a skill, replacing an earlier one of the same name; false when the catalog is full.
+pub fn add_skill(catalog: &mut Skill[], skill: Skill) -> bool {
+    for i in catalog.len() {
+        if catalog[i].name == skill.name {
+            catalog[i] = skill;
+            return true;
+        }
+    }
+    if catalog.len() >= MAX_SKILLS {
+        return false;
+    }
+    catalog.push(skill);
+    true
+}
+
+// Every `<root>/<dir>/SKILL.md`, roots in precedence order; unreadable entries are skipped.
+pub fn discover_skills(roots: &string[]) -> Skill[] {
+    mut catalog := Skill[];
+    for root in roots {
+        mut dirs := match fs::list_dir(root.bytes()) { n: u8[][] => n, _ => u8[][] };
+        dirs.sort();
+        for dir in &dirs {
+            p := fs::join(root.bytes(), dir).join(b"SKILL.md");
+            let Some(data) = read_file(p.bytes()) else {
+                continue;
+            };
+            match parse_skill(&data, dir, p.bytes()) {
+                s: Skill => {
+                    add_skill(&mut catalog, s);
+                },
+                _ => {}
+            }
+        }
+    }
+    catalog
+}

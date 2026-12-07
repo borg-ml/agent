@@ -1,0 +1,484 @@
+module borgd_main;
+
+// `borgd`: the Borg daemon binary. `start` runs the rt_daemon poll loop until SIGINT/SIGTERM;
+// `pair`, `status` talk to a running borgd over its local JSON-RPC socket; `doctor` checks the
+// host, and asks a running borgd about its MCP, language servers, remote peers and dictation.
+
+use env;
+use fs;
+use json;
+use process;
+use ffi_sys;
+use ffi_crypto;
+use ffi_media;
+use net_tunnel;
+use prov_types;
+use tool_dictation;
+use tui_qr;
+use rt_daemon;
+
+extern "C" lib "c" as "signal" fn c_signal(sig: i32, handler: u64) -> u64;
+extern "C" lib "c" as "sigemptyset" fn c_sigemptyset(set: CMutPtr) -> i32;
+extern "C" lib "c" as "sigaddset" fn c_sigaddset(set: CMutPtr, sig: i32) -> i32;
+extern "C" lib "c" as "pthread_sigmask" fn c_pthread_sigmask(how: i32, set: CPtr, old: CMutPtr) -> i32;
+extern "C" lib "c" as "signalfd" fn c_signalfd(fd: i32, set: CPtr, flags: i32) -> i32;
+
+fn help() {
+    v := rt_daemon::VERSION;
+    println(f"borgd {v} - Borg daemon
+
+Usage:
+  borgd [start] [OPTIONS]        run the daemon (until SIGINT/SIGTERM)
+      --data-dir DIR             durable store (default $XDG_DATA_HOME/borg/v2/borgd)
+      --config-dir DIR           identity and pairing (default $XDG_CONFIG_HOME/borg/v2)
+      --socket PATH              local socket (default $XDG_RUNTIME_DIR/borg/borgd.sock)
+      --listen HOST:PORT         direct LAN / Tailscale TLS 1.3 listener
+      --ephemeral-tls            self-signed ML-DSA-65 certificate for --listen (default)
+      --tls-cert PATH --tls-key PATH   PEM certificate and key for --listen
+      --relay WSS_URL            register at a borg-relay (wss://host:port)
+      --relay-ca PATH            CA bundle for the relay and push endpoints
+      --provider-base URL        provider endpoint override (mocks, gateways)
+      --provider NAME            default provider: claude | openai | opencode-go | gemini
+                                 (default: agent.toml `provider`, else claude)
+      --model NAME               default model (default: agent.toml `model`)
+      --search-base URL          web_search endpoint override (mocks, gateways)
+      --cua-socket PATH          borg-display control socket for computer_use
+                                 (default: start a private display on first use)
+      --acp-cmd CMD              ACP agent command for gemini sessions
+      --push-url URL             relay whose /push/wake dispatches wakes
+      --workspace DIR            default session working directory
+      --no-local-provision       do not create the local device credentials
+  borgd pair [--socket PATH] [--relay URL] [--ttl-secs N] [--json]
+                                 a single-use pairing URI and its QR code
+  borgd status [--socket PATH] [--json]
+  borgd doctor [--data-dir DIR] [--config-dir DIR] [--socket PATH] [--json]
+  borgd --version | --help");
+}
+
+fn text(b: &[u8]) -> string {
+    b.to_text_lossy()
+}
+
+struct Cli {
+    command: string,
+    cfg: rt_daemon::DaemonConfig,
+    json: bool,
+    relay: string,
+    ttl: u64,
+    error: string
+}
+
+fn parse(args: &string[]) -> Cli {
+    mut cli := Cli { command: "start".to_string(), cfg: rt_daemon::default_config(), json: false, relay: "".to_string(), ttl: 0, error: "".to_string() };
+    mut i: u64 = 0;
+    if (args.len() > 0) && !args[0].starts_with("-") {
+        cli.command = args[0].bytes().text();
+        i = 1;
+    }
+    while i < args.len() {
+        a := args[i].bytes().text();
+        takes := (a == "--data-dir") || (a == "--config-dir") || (a == "--socket") || (a == "--listen") || (a == "--tls-cert") || (a == "--tls-key") || (a == "--relay") || (a == "--relay-ca") || (a == "--provider-base") || (a == "--provider") || (a == "--model") || (a == "--acp-cmd") || (a == "--push-url") || (a == "--workspace") || (a == "--ttl-secs") || (a == "--search-base") || (a == "--cua-socket");
+        if takes {
+            if i + 1 >= args.len() {
+                cli.error = f"{a} needs a value";
+                return cli;
+            }
+            v := args[i + 1].bytes().text();
+            i += 2;
+            if a == "--data-dir" {
+                cli.cfg.data_dir = v;
+            } else if a == "--config-dir" {
+                cli.cfg.config_dir = v;
+            } else if a == "--socket" {
+                cli.cfg.socket_path = v;
+            } else if a == "--listen" {
+                cli.cfg.listen = v;
+            } else if a == "--tls-cert" {
+                cli.cfg.tls_cert = v;
+            } else if a == "--tls-key" {
+                cli.cfg.tls_key = v;
+            } else if a == "--relay" {
+                cli.relay = v.bytes().text();
+                cli.cfg.relay_url = v;
+            } else if a == "--relay-ca" {
+                cli.cfg.relay_ca = v;
+            } else if a == "--provider-base" {
+                cli.cfg.provider_base = v;
+            } else if a == "--provider" {
+                cli.cfg.provider = v;
+            } else if a == "--model" {
+                cli.cfg.model = v;
+            } else if a == "--acp-cmd" {
+                cli.cfg.acp_cmd = v;
+            } else if a == "--push-url" {
+                cli.cfg.push_url = v;
+            } else if a == "--workspace" {
+                cli.cfg.workspace = v;
+            } else if a == "--search-base" {
+                cli.cfg.search_base = v;
+            } else if a == "--cua-socket" {
+                cli.cfg.cua_socket = v;
+            } else {
+                cli.ttl = net_tunnel::parse_dec(v.bytes()) ?? 0;
+            }
+            continue;
+        }
+        if a == "--json" {
+            cli.json = true;
+        } else if a == "--ephemeral-tls" {
+            cli.cfg.ephemeral_tls = true;
+        } else if a == "--no-local-provision" {
+            cli.cfg.no_local_provision = true;
+        } else if (a == "--help") || (a == "-h") {
+            cli.command = "help".to_string();
+        } else if (a == "--version") || (a == "-V") {
+            cli.command = "version".to_string();
+        } else {
+            cli.error = f"unknown option {a}";
+            return cli;
+        }
+        i += 1;
+    }
+    cli
+}
+
+fn install_signals() -> i64 {
+    mut set := u8[0; 128];
+    mut fd: i32 = -1;
+    unsafe {
+        c_signal(13, 1);
+        c_sigemptyset(set.cptr_mut());
+        c_sigaddset(set.cptr_mut(), 2);
+        c_sigaddset(set.cptr_mut(), 15);
+        c_pthread_sigmask(0, set.cptr(), CMutPtr::null());
+        fd = c_signalfd(-1, set.cptr(), 526336);
+    }
+    fd.i64()
+}
+
+fn start(cli: Cli) -> u64 {
+    sigfd := install_signals();
+    mut d := match rt_daemon::Daemon::start(cli.cfg) {
+        x: rt_daemon::Daemon => x,
+        e: rt_daemon::DaemonError => {
+            m := e.message;
+            println(f"borgd: {m}");
+            return 1;
+        }
+    };
+    d.sigfd = sigfd;
+    sock := d.cfg.socket_path.bytes().text();
+    host := net_tunnel::hex(&d.keys.host_id).text();
+    println(f"borgd {rt_daemon::VERSION}: listening on {sock} (host {host})");
+    if d.direct_port() != 0 {
+        println(f"borgd: direct TLS 1.3 listener on port {d.direct_port()}");
+    }
+    d.run();
+    if sigfd >= 0 {
+        unsafe {
+            ffi_sys::borg_fd_close(sigfd);
+        }
+    }
+    0
+}
+
+// One JSON-RPC request over the local socket; the parsed reply line.
+fn rpc(sock: &[u8], method: &[u8], params: json::Value) -> json::Value? {
+    p := rt_daemon::cz(sock);
+    mut fd := ffi_sys::FdOut { val: -1 };
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_sys::borg_ipc_connect(p.cstr(), &mut fd);
+    }
+    if (rc != 0) || (fd.val < 0) {
+        return None;
+    }
+    mut s := net_tunnel::TcpStream { fd: fd.val.wrap_i32() };
+    mut line := json::to_text(&rt_daemon::jobj(json::Member[rt_daemon::jm("id", rt_daemon::jint(1)), rt_daemon::jm("method", rt_daemon::jstr(method)), rt_daemon::jm("params", params)]));
+    line.append("\n");
+    mut off: u64 = 0;
+    bytes := line.bytes().copy();
+    while off < bytes.len() {
+        r := s.write(&bytes[off..]);
+        if r.st != .Ok {
+            s.close();
+            return None;
+        }
+        off += r.n;
+    }
+    mut buf := u8[];
+    mut chunk := u8[0; 65536];
+    deadline := rt_daemon::mono_ms() + 10000;
+    loop {
+        if rt_daemon::mono_ms() > deadline {
+            break;
+        }
+        if !net_tunnel::wait_fd(s.fd, net_tunnel::POLLIN, 500) {
+            continue;
+        }
+        r := s.read(&mut chunk);
+        if r.st != .Ok {
+            break;
+        }
+        buf.append(&chunk[..r.n]);
+        mut done := false;
+        mut end: u64 = 0;
+        for k, c in &buf {
+            if c == 10 {
+                done = true;
+                end = k;
+                break;
+            }
+        }
+        if done {
+            s.close();
+            return prov_types::parse_json(&buf[..end]);
+        }
+    }
+    s.close();
+    None
+}
+
+fn print_value(v: &json::Value) {
+    println(json::to_text(v));
+}
+
+fn status(cli: &Cli) -> u64 {
+    sock := cli.cfg.socket_path.bytes().copy();
+    let Some(v) = rpc(&sock, b"daemon.status", rt_daemon::jobj(json::Member[])) else {
+        if cli.json {
+            println("{\"ok\":false,\"running\":false}");
+        } else {
+            s := text(&sock);
+            println(f"borgd: not running ({s})");
+        }
+        return 1;
+    };
+    let Some(r) = v.get(b"result") else {
+        print_value(&v);
+        return 1;
+    };
+    if cli.json {
+        print_value(r);
+        return 0;
+    }
+    pid := rt_daemon::jget_u64(r, b"pid", 0);
+    host := rt_daemon::jget_str(r, b"host_id");
+    sessions := rt_daemon::jget_u64(r, b"sessions", 0);
+    clients := rt_daemon::jget_u64(r, b"clients", 0);
+    relay := rt_daemon::jget_bool(r, b"relay_connected");
+    recovered := rt_daemon::jget_u64(r, b"recovered_effects", 0);
+    s := text(&sock);
+    println(f"borgd: running (pid {pid}, {s})");
+    println(f"  host id    {host}");
+    println(f"  sessions   {sessions}");
+    println(f"  clients    {clients}");
+    rs := if relay { "connected" } else { "not connected" };
+    println(f"  relay      {rs}");
+    println(f"  recovered  {recovered} interrupted effect(s)");
+    0
+}
+
+fn pair(cli: &Cli) -> u64 {
+    sock := cli.cfg.socket_path.bytes().copy();
+    params := rt_daemon::jobj(json::Member[rt_daemon::jm("relay_url", rt_daemon::jstr(cli.relay.bytes())), rt_daemon::jm("ttl_secs", rt_daemon::jint(cli.ttl))]);
+    let Some(v) = rpc(&sock, b"pair.create", params) else {
+        s := text(&sock);
+        println(f"borgd pair: borgd is not running ({s}); start it with `borgd`");
+        return 1;
+    };
+    let Some(r) = v.get(b"result") else {
+        e := rt_daemon::jget_str(&v, b"error");
+        println(f"borgd pair: {e}");
+        return 1;
+    };
+    if cli.json {
+        print_value(r);
+        return 0;
+    }
+    uri := rt_daemon::jget_str(r, b"uri");
+    exp := rt_daemon::jget_u64(r, b"expires_ms", 0);
+    print(tui_qr::terminal_text(uri.bytes()).to_text_lossy());
+    println("Scan the QR code with the Borg app, or paste this single-use pairing URI on the new device:");
+    println(f"  {uri}");
+    println(f"Expires at {exp} (unix ms). Connect with: borg --pair <uri>");
+    0
+}
+
+struct Check {
+    name: string,
+    ok: bool,
+    required: bool,
+    detail: string
+}
+
+// A running borgd's answer to a status call: whether it answered, and its result's `summary`
+// (or the error).
+fn summary_of(sock: &[u8], method: &[u8]) -> (bool, string) {
+    let Some(v) = rpc(sock, method, rt_daemon::jobj(json::Member[])) else {
+        return (false, "borgd did not answer".to_string());
+    };
+    match v.get(b"result") {
+        Some(r) => {
+            s := rt_daemon::jget_str(r, b"summary");
+            return (true, if s.len() > 0 { s } else { "ok".to_string() });
+        },
+        None => { return (false, rt_daemon::jget_str(&v, b"error")); }
+    }
+}
+
+fn json_str(out: &mut u8[], s: &[u8]) {
+    v := json::to_text(&rt_daemon::jstr(s));
+    out.append(v.bytes());
+}
+
+fn doctor(cli: &Cli) -> u64 {
+    mut checks := Check[];
+    mut sys_abi: u32 = 0;
+    mut media_abi: i32 = 0;
+    unsafe {
+        sys_abi = ffi_sys::borg_sys_abi_version();
+        media_abi = ffi_media::borg_media_abi_version();
+    }
+    checks.push(Check { name: "borg_sys abi".to_string(), ok: sys_abi == ffi_sys::BORG_SYS_ABI_VERSION, required: true, detail: f"{sys_abi}" });
+    checks.push(Check { name: "borg_media abi".to_string(), ok: media_abi == ffi_media::BORG_MEDIA_ABI_VERSION, required: true, detail: f"{media_abi}" });
+    crypto := ffi_crypto::version();
+    checks.push(Check { name: "borg_crypto".to_string(), ok: crypto.len() > 0, required: true, detail: text(&crypto) });
+    id := rt_daemon::new_identity();
+    checks.push(Check { name: "pqc identity".to_string(), ok: id != 0, required: true, detail: if id != 0 { "Ed25519 + ML-DSA-65 keygen ok".to_string() } else { "keygen failed".to_string() } });
+    rt_daemon::free_identity(id);
+    cfg := cli.cfg.config_dir.bytes().copy();
+    mut have := true;
+    for f in [b"root.key", b"host.key", b"host.pub", b"host_cert.sig", b"host_id"] {
+        mut p := cfg.copy();
+        p.push(47);
+        p.append(f);
+        have = have && fs::exists(&p);
+    }
+    hs := if have { "present" } else { "created on first start" };
+    checks.push(Check { name: "host identity".to_string(), ok: have, required: false, detail: f"{text(&cfg)} ({hs})" });
+    mut local := true;
+    for f in [b"device.key", b"psk"] {
+        mut p := cfg.copy();
+        p.push(47);
+        p.append(f);
+        local = local && fs::exists(&p);
+    }
+    checks.push(Check { name: "local device".to_string(), ok: local, required: false, detail: if local { "provisioned".to_string() } else { "provisioned on first start".to_string() } });
+    checks.push(Check { name: "data dir".to_string(), ok: fs::exists(cli.cfg.data_dir.bytes()), required: false, detail: cli.cfg.data_dir.bytes().text() });
+    sock := cli.cfg.socket_path.bytes().copy();
+    running := rpc(&sock, b"daemon.status", rt_daemon::jobj(json::Member[])).is_some();
+    rn := if running { "running" } else { "not running" };
+    checks.push(Check { name: "borgd socket".to_string(), ok: running, required: false, detail: f"{text(&sock)} ({rn})" });
+    worker := fs::exists(cli.cfg.worker_script.bytes());
+    checks.push(Check { name: "code mode".to_string(), ok: worker, required: false, detail: cli.cfg.worker_script.bytes().text() });
+    if running {
+        (mcp_ok, mcp) := summary_of(&sock, b"mcp.status");
+        checks.push(Check { name: "mcp servers".to_string(), ok: mcp_ok, required: false, detail: mcp });
+        (lsp_ok, lsp) := summary_of(&sock, b"lsp.status");
+        checks.push(Check { name: "language servers".to_string(), ok: lsp_ok, required: false, detail: lsp });
+        (remote_ok, remote) := summary_of(&sock, b"remote.status");
+        checks.push(Check { name: "remote peers".to_string(), ok: remote_ok, required: false, detail: remote });
+    } else {
+        for name in ["mcp servers", "language servers", "remote peers"] {
+            checks.push(Check { name: name.to_string(), ok: false, required: false, detail: "borgd not running".to_string() });
+        }
+    }
+    // Dictation: what the running borgd has set up, else what this host could run.
+    mut dict_ok := false;
+    mut dict_detail := "".to_string();
+    mut asked := false;
+    if running {
+        if let Some(v) = rpc(&sock, b"dictation.ensure", rt_daemon::jobj(json::Member[])) {
+            if let Some(r) = v.get(b"result") {
+                asked = true;
+                dict_ok = rt_daemon::jget_bool(r, b"ready");
+                backend := rt_daemon::jget_str(r, b"backend");
+                missing := rt_daemon::jget_str(r, b"missing");
+                enabled := if rt_daemon::jget_bool(r, b"enabled") { "enabled" } else { "not enabled" };
+                dict_detail = if dict_ok { f"ready ({backend}, {enabled})" } else if missing.len() > 0 { missing } else { f"not ready ({enabled})" };
+            }
+        }
+    }
+    if !asked {
+        probe := tool_dictation::probe_runtime();
+        dict_ok = probe.ready();
+        dict_detail = if dict_ok { "ready".to_string() } else { probe.missing() };
+    }
+    checks.push(Check { name: "dictation".to_string(), ok: dict_ok, required: false, detail: dict_detail });
+    mut failed := false;
+    for c in &checks {
+        if c.required && !c.ok {
+            failed = true;
+        }
+    }
+    if cli.json {
+        mut out := "{\"ok\":".bytes().copy();
+        out.append(if failed { b"false" } else { b"true" });
+        out.append(b",\"version\":");
+        json_str(&mut out, rt_daemon::VERSION.bytes());
+        out.append(b",\"checks\":[");
+        for k, c in &checks {
+            if k != 0 {
+                out.push(44);
+            }
+            out.append(b"{\"name\":");
+            json_str(&mut out, c.name.bytes());
+            out.append(b",\"ok\":");
+            out.append(if c.ok { b"true" } else { b"false" });
+            out.append(b",\"required\":");
+            out.append(if c.required { b"true" } else { b"false" });
+            out.append(b",\"detail\":");
+            json_str(&mut out, c.detail.bytes());
+            out.push(125);
+        }
+        out.append(b"]}");
+        println(text(&out));
+    } else {
+        println(f"borgd doctor ({rt_daemon::VERSION})");
+        for c in &checks {
+            mark := if c.ok { "ok  " } else if c.required { "FAIL" } else { "warn" };
+            println(f"  {mark} {c.name}: {c.detail}");
+        }
+    }
+    if failed { 1 } else { 0 }
+}
+
+fn main() -> u64 {
+    all := env::args();
+    mut args := string[];
+    for i, a in &all {
+        if i != 0 {
+            args.push(a.bytes().text());
+        }
+    }
+    cli := parse(&args);
+    if cli.error.len() > 0 {
+        e := cli.error.bytes().text();
+        println(f"borgd: {e} (see borgd --help)");
+        return 2;
+    }
+    if cli.command == "help" {
+        help();
+        return 0;
+    }
+    if cli.command == "version" {
+        println(f"borgd {rt_daemon::VERSION} (grail 0.4.0)");
+        return 0;
+    }
+    if cli.command == "status" {
+        return status(&cli);
+    }
+    if cli.command == "pair" {
+        return pair(&cli);
+    }
+    if cli.command == "doctor" {
+        return doctor(&cli);
+    }
+    if cli.command == "start" {
+        return start(cli);
+    }
+    c := cli.command.bytes().text();
+    println(f"borgd: unknown command {c} (see borgd --help)");
+    2
+}

@@ -1,0 +1,1086 @@
+module rt_durable_undo_test;
+
+// End-to-end tests of rt_durable and rt_undo against a real borg_store in a temporary directory:
+// the store API, fenced leases, the effect sandwich across a real SIGKILL and store restart, and
+// multi-file undo/redo with conflict guards and restart persistence.
+
+use fs;
+use time;
+use strings;
+use ffi_store;
+use ffi_sys;
+use borg_types;
+use borg_state_machines;
+use rt_durable;
+use rt_undo;
+use borg_types::BorgError;
+use borg_types::ErrorKind;
+use borg_types::SessionId;
+use borg_types::Uuid;
+use borg_types::TurnId;
+use borg_types::BlockId;
+use borg_types::Seq;
+use borg_types::LeaseToken;
+use borg_types::Block;
+use borg_types::ThinkingBlock;
+use borg_state_machines::EffectState;
+use borg_state_machines::EffectEvent;
+use borg_state_machines::RecoveryHint;
+use borg_state_machines::UndoPointState;
+use rt_durable::DurableStore;
+use rt_durable::DurableLease;
+use rt_durable::Device;
+use rt_durable::ReplayClass;
+use rt_durable::RecoveryAction;
+use rt_durable::RecoveredEffect;
+use rt_durable::ProcessIdentity;
+use rt_undo::UndoEngine;
+use rt_undo::UndoOutcome;
+
+@move struct Tally {
+    passed: u64,
+    failed: u64
+}
+
+fn check(t: &mut Tally, ok: bool, what: &str) {
+    if ok {
+        t.passed += 1;
+    } else {
+        t.failed += 1;
+        println(f"FAIL {what}");
+    }
+}
+
+fn report(t: &mut Tally, what: &str, r: BorgError!()) {
+    match r {
+        e: BorgError => {
+            t.failed += 1;
+            println(f"FAIL {what}: {e.show()}");
+        },
+        _ => {}
+    }
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i, x in a {
+        if x != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn sid(n: u8) -> SessionId {
+    noise: [10]u8 = [n; 10];
+    SessionId { uuid: Uuid::v7(1700000000000 + n.u64(), noise[0..10])! }
+}
+
+fn pattern(n: u64, salt: u64) -> u8[] {
+    mut out := u8[];
+    for i in n {
+        out.push(((i * 7 + salt) % 251).wrap_u8());
+    }
+    out
+}
+
+fn read_file(path: &str) -> u8[]? {
+    data := fs::read(path.bytes()) ?? return None;
+    Some(data)
+}
+
+fn file_is(path: &str, want: &[u8], mode: u64) -> bool {
+    data := fs::read(path.bytes()) ?? return false;
+    meta := fs::metadata(path.bytes()) ?? return false;
+    same(&data, want) && meta.permissions() == mode
+}
+
+fn write_file(path: &str, data: &[u8], mode: u32) -> bool {
+    p := ffi_store::cstring(path.bytes());
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_sys::borg_fs_write_atomic(p.cstr(), data, mode);
+    }
+    rc == 0
+}
+
+fn failed_with<T>(r: BorgError!T, kind: ErrorKind) -> bool {
+    match r {
+        e: BorgError => {
+            return e.kind == kind;
+        },
+        _ => {
+            return false;
+        }
+    }
+}
+
+// ---- Sessions, events, commands, snapshots ----------------------------------------------------
+
+fn sessions(t: &mut Tally, st: &DurableStore) -> BorgError!() {
+    a := sid(1);
+    b := sid(2);
+    c1 := st.upsert_session(&a, None, "/root/a", "/tmp/a", "claude", "opus")?;
+    c2 := st.upsert_session(&b, &a, "/root/a/b", "/tmp/b", "claude", "opus")?;
+    check(t, c2 > c1, "catalog_seq is monotonic");
+    st.set_session_phase(&a, "running")?;
+    st.set_session_title(&a, "Pinned title", true)?;
+    check(
+        t,
+        failed_with(st.set_session_title(&a, "auto title", false), .IllegalTransition),
+        "auto title cannot replace a frozen title"
+    );
+    st.set_session_model(&a, "codex", "gpt-5")?;
+    info := st.get_session(&a)?;
+    check(t, info.session.eq(&a) && !present(&info.parent), "get_session id");
+    check(
+        t,
+        info.phase == "running" && info.title == "Pinned title" && info.title_frozen,
+        "get_session phase/title"
+    );
+    check(
+        t,
+        info.provider
+            == "codex"
+            && info.model
+            == "gpt-5"
+            && info.cwd
+            == "/tmp/a"
+            && info.team_path
+            == "/root/a",
+        "get_session model/cwd"
+    );
+    child := st.get_session(&b)?;
+    mut parent_ok := false;
+    if let Some(p) = child.parent {
+        parent_ok = p.eq(&a);
+    }
+    check(t, parent_ok, "get_session parent");
+    check(t, failed_with(st.get_session(&sid(99)), .NotFound), "get_session unknown is NotFound");
+
+    first := st.list_sessions(0, 1)?;
+    check(t, first.sessions.len() == 1 && first.more, "list_sessions first page");
+    mut seen := first.sessions.len();
+    mut after := first.next_after;
+    mut more := first.more;
+    while more {
+        page := st.list_sessions(after, 1)?;
+        seen += page.sessions.len();
+        after = page.next_after;
+        more = page.more;
+    }
+    check(t, seen == 2, "list_sessions pages through every session");
+    return ();
+}
+
+fn events(t: &mut Tally, st: &DurableStore) -> BorgError!() {
+    s := sid(3);
+    st.upsert_session(&s, None, "/root/e", "/tmp", "claude", "opus")?;
+    for i in 5 {
+        st.append_event(
+            &s,
+            ffi_store::BORG_EV_USER_TEXT,
+            Some(TurnId(7)),
+            f"event {i}".bytes(),
+            false
+        )?;
+    }
+    first := st.read_events(&s, Seq(0), 2, 0)?;
+    check(
+        t,
+        first.events.len() == 2 && first.more && first.next_after.u64() == 2,
+        "read_events first page"
+    );
+    mut total: u64 = 0;
+    mut ordered := true;
+    mut after := Seq(0);
+    loop {
+        page := st.read_events(&s, after, 2, 0)?;
+        after = page.next_after;
+        for ev in &page.events {
+            mut turn: u64 = 0;
+            match &ev.turn {
+                Some(x) => {
+                    turn = x.u64();
+                },
+                None => {}
+            }
+            ordered = ordered
+                && ev.seq.u64()
+                == total
+                + 1
+                && ev.kind
+                == ffi_store::BORG_EV_USER_TEXT
+                && turn
+                == 7
+                && same(&ev.payload, f"event {total}".bytes());
+            total += 1;
+        }
+        if !page.more {
+            break;
+        }
+    }
+    check(t, total == 5, "read_events pagination returns every event");
+    check(t, ordered, "events keep seq, kind, turn and payload");
+
+    // Idempotent command commit: the retry replays the original seq, status and cached reply.
+    reply := pattern(5000, 3);
+    fresh := st.commit_command(
+        "cmd-1",
+        &s,
+        ffi_store::BORG_EV_COMMAND_COMMIT,
+        Some(TurnId(7)),
+        b"{\"cmd\":1}",
+        0,
+        &reply
+    )?;
+    check(
+        t,
+        !fresh.duplicate && fresh.seq.u64() == 6 && same(&fresh.reply, &reply),
+        "commit_command fresh"
+    );
+    again := st.commit_command(
+        "cmd-1",
+        &s,
+        ffi_store::BORG_EV_COMMAND_COMMIT,
+        Some(TurnId(7)),
+        b"{\"cmd\":1}",
+        1,
+        b"different"
+    )?;
+    check(
+        t,
+        again.duplicate && again.seq.u64() == fresh.seq.u64() && again.status == 0,
+        "commit_command duplicate replays seq/status"
+    );
+    check(
+        t,
+        same(&again.reply, &reply),
+        "commit_command duplicate returns the identical cached reply"
+    );
+    check(
+        t,
+        failed_with(
+            st.commit_command(
+                "cmd-1",
+                &sid(1),
+                ffi_store::BORG_EV_COMMAND_COMMIT,
+                None,
+                b"x",
+                0,
+                b"y"
+            ),
+            .Conflict
+        ),
+        "idempotency key bound to its session"
+    );
+    head := st.get_session(&s)?.head_seq;
+    check(t, head.u64() == 6, "duplicate commit appended nothing");
+
+    // Snapshots.
+    check(t, failed_with(st.get_snapshot(&s), .NotFound), "no snapshot yet");
+    folded := pattern(9000, 11);
+    st.save_snapshot(&s, head, &folded)?;
+    snap := st.get_snapshot(&s)?;
+    check(t, snap.seq.u64() == head.u64() && same(&snap.bytes, &folded), "snapshot round trip");
+    check(
+        t,
+        failed_with(st.save_snapshot(&s, Seq(head.u64() + 1), b"ahead"), .IllegalTransition),
+        "snapshot beyond head is refused"
+    );
+
+    // Async FTS5 search.
+    hit_seq := st.append_event(
+        &s,
+        ffi_store::BORG_EV_ASSISTANT_TEXT,
+        Some(TurnId(8)),
+        b"the quick zebra crosses the durable road",
+        false
+    )?;
+    st.search_wait(5000)?;
+    hits := st.search("zebra", &s, 10)?;
+    check(t, hits.len() == 1, "search finds the indexed event");
+    if hits.len() == 1 {
+        h := &hits[0];
+        check(
+            t,
+            h.session.eq(&s)
+                && h.seq.u64()
+                == hit_seq.u64()
+                && h.kind
+                == ffi_store::BORG_EV_ASSISTANT_TEXT,
+            "search hit identity"
+        );
+        check(t, h.snippet.bytes().find(b"[zebra]") != None, "search snippet marks the match");
+    }
+    check(t, st.search("zebra", &sid(1), 10)?.len() == 0, "search scoped to another session");
+    check(
+        t,
+        failed_with(st.search("\"unbalanced", None, 10), .Invalid),
+        "search syntax error is Invalid"
+    );
+    stats := st.stats()?;
+    check(t, stats.ops > 0 && stats.fts_rows_indexed > 0, "stats");
+    return ();
+}
+
+fn blobs(t: &mut Tally, st: &DurableStore) -> BorgError!() {
+    data := pattern(100000, 5);
+    sha := st.put_blob(&data, "application/octet-stream")?;
+    check(t, sha.len() == 64, "put_blob sha256");
+    back := st.get_blob(&sha)?;
+    check(t, same(&back, &data), "get_blob grows its buffer and round-trips");
+    info := st.blob_info(&sha)?;
+    check(t, info.raw_size == 100000 && info.ref_count == 1, "blob_info");
+    again := st.put_blob(&data, "application/octet-stream")?;
+    check(t, again == sha && st.blob_info(&sha)?.ref_count == 2, "put_blob deduplicates");
+    check(t, st.blob_unref(&sha)? == 1 && st.blob_unref(&sha)? == 0, "blob_unref counts down");
+    check(t, failed_with(st.get_blob(&sha), .NotFound), "unreferenced blob is deleted");
+    return ();
+}
+
+fn device(id: &str, role: &str, salt: u64) -> Device {
+    Device {
+        device_id: id.to_string(),
+        name: f"device {id}",
+        suite_id: 1,
+        root_slh_pub: pattern(32, salt),
+        root_cert: pattern(96, salt + 1),
+        ed25519_pub: pattern(32, salt + 2),
+        mldsa_pub: pattern(1952, salt + 3),
+        psk_keychain_ref: f"keychain:{id}",
+        role: role.to_string(),
+        revoked: false,
+        last_seen_ms: 1700000000000,
+    }
+}
+
+fn devices(t: &mut Tally, st: &DurableStore) -> BorgError!() {
+    phone := device("dev-phone", "owner", 1);
+    tablet := device("dev-tablet", "viewer", 9);
+    st.upsert_device(&phone)?;
+    st.upsert_device(&tablet)?;
+    got := st.get_device("dev-phone")?;
+    check(
+        t,
+        got.name == "device dev-phone" && got.suite_id == 1 && got.role == "owner" && !got.revoked,
+        "get_device fields"
+    );
+    check(
+        t,
+        same(&got.mldsa_pub, &phone.mldsa_pub)
+            && same(&got.root_slh_pub, &phone.root_slh_pub)
+            && same(&got.ed25519_pub, &phone.ed25519_pub),
+        "get_device keys"
+    );
+    check(t, st.list_devices(false)?.len() == 2, "list_devices grows past 4 KiB");
+    st.revoke_device("dev-phone")?;
+    live := st.list_devices(false)?;
+    check(t, live.len() == 1 && live[0].device_id == "dev-tablet", "revoked device hidden");
+    mut revoked_seen := false;
+    for d in &st.list_devices(true)? {
+        if d.device_id == "dev-phone" {
+            revoked_seen = d.revoked;
+        }
+    }
+    check(t, revoked_seen, "list_devices(include_revoked)");
+    check(
+        t,
+        failed_with(st.upsert_device(&phone), .IllegalTransition),
+        "revoked device cannot be re-paired"
+    );
+    return ();
+}
+
+fn blocks(t: &mut Tally, st: &DurableStore) -> BorgError!() {
+    s := sid(4);
+    st.upsert_session(&s, None, "/root/b", "/tmp", "claude", "opus")?;
+    st.append_event(&s, ffi_store::BORG_EV_USER_TEXT, Some(TurnId(1)), b"render something", false)?;
+    s1 := rt_durable::commit_block(
+        st,
+        &s,
+        TurnId(1),
+        BlockId(1),
+        &Block::Markdown("hello **world**".to_string())
+    )?;
+    thinking := Block::Thinking(
+        ThinkingBlock { text: "pondering".to_string(), collapsed: true, duration_ms: Some(1200) }
+    );
+    s2 := rt_durable::commit_block(st, &s, TurnId(1), BlockId(2), &thinking)?;
+    check(t, s1.u64() == 2 && s2.u64() == 3, "commit_block seqs");
+    read := rt_durable::read_blocks(st, &s, Seq(0))?;
+    check(
+        t,
+        read.len() == 2 && read[0].seq.u64() == 2 && read[1].block_id.u64() == 2,
+        "read_blocks"
+    );
+    snap := rt_durable::snapshot_blocks(st, &s)?;
+    check(t, snap.u64() == 3 && st.get_snapshot(&s)?.seq.u64() == 3, "snapshot_blocks at head");
+    s3 := rt_durable::commit_block(
+        st,
+        &s,
+        TurnId(2),
+        BlockId(3),
+        &Block::Markdown("after snapshot".to_string())
+    )?;
+    restored := rt_durable::restore_blocks(st, &s)?;
+    check(t, restored.len() == 3, "restore_blocks = snapshot + tail");
+    if restored.len() == 3 {
+        mut ok := restored[0].seq.u64()
+            == 2
+            && restored[1].seq.u64()
+            == 3
+            && restored[2].seq.u64()
+            == s3.u64();
+        ok = ok && restored[2].turn.u64() == 2 && restored[2].block_id.u64() == 3;
+        match &restored[0].block {
+            .Markdown(text) => {
+                ok = ok && text == "hello **world**";
+            },
+            _ => {
+                ok = false;
+            }
+        }
+        match &restored[1].block {
+            .Thinking(th) => {
+                ok = ok && th.text == "pondering" && th.collapsed;
+                match &th.duration_ms {
+                    Some(ms) => {
+                        ok = ok && ms == 1200;
+                    },
+                    None => {
+                        ok = false;
+                    }
+                }
+            },
+            _ => {
+                ok = false;
+            }
+        }
+        match &restored[2].block {
+            .Markdown(text) => {
+                ok = ok && text == "after snapshot";
+            },
+            _ => {
+                ok = false;
+            }
+        }
+        check(t, ok, "restored blocks are canonical");
+    }
+    return ();
+}
+
+fn leases(t: &mut Tally, st: &DurableStore) -> BorgError!() {
+    mut a := DurableLease::acquire(st, "lease:turn", "owner-a", 60000, LeaseToken(0))?;
+    t1 := a.token();
+    check(t, t1.u64() > 0 && a.owner() == "owner-a" && a.key() == "lease:turn", "lease acquired");
+    check(
+        t,
+        failed_with(
+            DurableLease::acquire(st, "lease:turn", "owner-b", 60000, LeaseToken(0)),
+            .Conflict
+        ),
+        "competing owner is fenced out"
+    );
+    before := a.expires_ms();
+    a = a.renew(st)?;
+    check(t, a.token().u64() == t1.u64() && a.expires_ms() >= before, "renew keeps the token");
+    released := a.release(st)?;
+    check(t, released.u64() == t1.u64(), "release returns the token");
+    b := DurableLease::acquire(st, "lease:turn", "owner-b", 60000, released)?;
+    check(t, b.token().u64() > t1.u64(), "re-acquire has a strictly higher fence token");
+    check(
+        t,
+        failed_with(
+            DurableLease::acquire(st, "lease:turn", "owner-b", 60000, b.token()),
+            .IllegalTransition
+        ),
+        "a token that does not beat the fence is stale"
+    );
+    b.release(st)?;
+    return ();
+}
+
+// ---- Effect sandwich and SIGKILL crash recovery -----------------------------------------------
+
+@c struct Argv {
+    a0: CPtr,
+    a1: CPtr,
+    a2: CPtr
+}
+
+fn spawn_sleep() -> ffi_sys::BorgProc? {
+    path := ffi_store::cstring(b"/bin/sleep");
+    secs := ffi_store::cstring(b"30");
+    mut proc: ffi_sys::BorgProc;
+    mut rc: i32 = 0;
+    unsafe {
+        argv := Argv { a0: path.cptr(), a1: secs.cptr(), a2: CPtr::null() };
+        opts := ffi_sys::BorgSpawnOpts {
+            path: path.cptr(),
+            argv: argv.cptr(),
+            envp: CPtr::null(),
+            cwd: CPtr::null(),
+            flags: 0,
+            stdin_mode: ffi_sys::BORG_STDIO_NULL,
+            stdout_mode: ffi_sys::BORG_STDIO_NULL,
+            stderr_mode: ffi_sys::BORG_STDIO_NULL,
+            rlimit_as_bytes: 0,
+            rlimit_nofile: 0,
+        };
+        rc = ffi_sys::borg_proc_spawn(opts, &mut proc);
+    }
+    if rc != 0 {
+        return None;
+    }
+    Some(proc)
+}
+
+// SIGKILL and reap; true once the child is reported killed by signal 9.
+fn kill_and_reap(proc: &ffi_sys::BorgProc) -> bool {
+    mut status := ffi_sys::BorgExitStatus { state: 0, code: 0 };
+    unsafe {
+        if ffi_sys::borg_proc_signal_group(proc.id, proc.pgid, 9) != 0 {
+            return false;
+        }
+        for _ in 500 {
+            ffi_sys::borg_proc_try_wait(proc.id, &mut status);
+            if status.state != ffi_sys::BORG_PROC_RUNNING {
+                break;
+            }
+            time::sleep_ms(10);
+        }
+    }
+    status.state == ffi_sys::BORG_PROC_SIGNALED && status.code == 9
+}
+
+fn find(rs: &RecoveredEffect[], id: &str) -> u64? {
+    for i, r in rs {
+        if r.handle.effect_id == id {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn hint_is(state: &EffectState, want: RecoveryHint) -> bool {
+    match state {
+        .Interrupted(i) => {
+            return i.hint == want;
+        },
+        _ => {
+            return false;
+        }
+    }
+}
+
+fn present<T>(v: &(T?)) -> bool {
+    match v {
+        Some(_) => {
+            return true;
+        },
+        None => {
+            return false;
+        }
+    }
+}
+
+fn rejected(r: borg_state_machines::TransitionError!EffectState) -> bool {
+    match r {
+        borg_state_machines::TransitionError => {
+            return true;
+        },
+        _ => {
+            return false;
+        }
+    }
+}
+
+fn effects_happy(t: &mut Tally, st: &DurableStore) -> BorgError!() {
+    s := sid(5);
+    st.upsert_session(&s, None, "/root/fx", "/tmp", "claude", "opus")?;
+    mut h := rt_durable::effect_log_intent(
+        st,
+        "eff-ok",
+        &s,
+        TurnId(1),
+        "write_file",
+        .Idempotent,
+        b"{\"path\":\"x\"}",
+        b""
+    )?;
+    check(t, h.state.tag() == 0 && !h.duplicate, "intent logged");
+    rt_durable::effect_mark_executing(st, &mut h, 0)?;
+    check(t, h.state.tag() == 1 && !present(&h.child), "executing in-process");
+    rt_durable::effect_settle(st, &mut h, true, b"post", b"{\"ok\":true}")?;
+    check(t, h.state.tag() == 2, "settled");
+    again := rt_durable::effect_log_intent(
+        st,
+        "eff-ok",
+        &s,
+        TurnId(1),
+        "write_file",
+        .Idempotent,
+        b"{\"path\":\"x\"}",
+        b""
+    )?;
+    check(
+        t,
+        again.duplicate && again.state.key().seq.u64() == h.state.key().seq.u64(),
+        "re-logged intent is a duplicate"
+    );
+    check(t, rt_durable::reconcile_inflight(st, &s)?.len() == 0, "settled effect is not in flight");
+    check(
+        t,
+        failed_with(rt_durable::effect_settle(st, &mut h, true, b"", b""), .IllegalTransition),
+        "a settled effect cannot settle again"
+    );
+    check(
+        t,
+        failed_with(
+            rt_durable::effect_log_intent(
+                st,
+                "eff-bad",
+                &s,
+                TurnId(1),
+                "deploy",
+                .Compensatable,
+                b"{}",
+                b""
+            ),
+            .Invalid
+        ),
+        "compensatable needs a compensation snapshot"
+    );
+    return ();
+}
+
+fn effects_crash(t: &mut Tally, st: &mut DurableStore, dir: &str) -> BorgError!() {
+    s := sid(6);
+    st.upsert_session(&s, None, "/root/crash", "/tmp", "claude", "opus")?;
+    proc := spawn_sleep() ?? return BorgError::new(.Internal, "spawn /bin/sleep failed");
+    pid := proc.id.pid.i32();
+    live := rt_durable::process_identity(pid) ?? return BorgError::new(
+        .Internal,
+        "child identity unavailable"
+    );
+    check(
+        t,
+        live.start_ticks == proc.id.start_ticks && live.boot_id.len() == 36,
+        "process identity matches borg_sys"
+    );
+
+    mut idem := rt_durable::effect_log_intent(
+        st,
+        "eff-idem",
+        &s,
+        TurnId(1),
+        "fetch",
+        .Idempotent,
+        b"{}",
+        b""
+    )?;
+    rt_durable::effect_mark_executing(st, &mut idem, pid)?;
+    mut comp := rt_durable::effect_log_intent(
+        st,
+        "eff-comp",
+        &s,
+        TurnId(1),
+        "apply_patch",
+        .Compensatable,
+        b"{}",
+        b"compensation-snapshot"
+    )?;
+    rt_durable::effect_mark_executing(st, &mut comp, pid)?;
+    mut nonidem := rt_durable::effect_log_intent(
+        st,
+        "eff-nonidem",
+        &s,
+        TurnId(1),
+        "send_email",
+        .NonIdempotent,
+        b"{}",
+        b""
+    )?;
+    rt_durable::effect_mark_executing(st, &mut nonidem, pid)?;
+    rt_durable::effect_log_intent(
+        st,
+        "eff-intent",
+        &s,
+        TurnId(1),
+        "send_email",
+        .NonIdempotent,
+        b"{}",
+        b""
+    )?;
+    // The same live PID with the wrong start time: what a recycled PID looks like.
+    mut forged := rt_durable::effect_log_intent(
+        st,
+        "eff-forged",
+        &s,
+        TurnId(1),
+        "send_email",
+        .NonIdempotent,
+        b"{}",
+        b""
+    )?;
+    reused := ProcessIdentity {
+        pid: pid,
+        start_ticks: live.start_ticks + 1,
+        boot_id: live.boot_id.bytes().text(),
+    };
+    rt_durable::effect_mark_executing_as(st, &mut forged, Some(reused))?;
+    mut captured := false;
+    match &idem.child {
+        Some(c) => {
+            captured = c.same(&live);
+        },
+        None => {}
+    }
+    check(t, captured, "executing captured the child identity");
+
+    alive := rt_durable::reconcile_inflight(st, &s)?;
+    check(t, alive.len() == 5, "five effects in flight");
+    for id in ["eff-idem", "eff-comp", "eff-nonidem"] {
+        i := find(&alive, id) ?? return BorgError::new(.NotFound, id);
+        r := &alive[i];
+        mut matches := false;
+        match &r.live {
+            Some(l) => {
+                matches = l.same(&live);
+            },
+            None => {}
+        }
+        check(
+            t,
+            r.action == .StillRunning && r.handle.state.tag() == 1 && r.store_alive && matches,
+            f"{id}: live child is StillRunning"
+        );
+    }
+    i := find(&alive, "eff-forged") ?? return BorgError::new(.NotFound, "eff-forged");
+    check(
+        t,
+        alive[i].action
+            == .RequireHumanDecision
+            && !alive[i].store_alive
+            && present(&alive[i].live),
+        "PID reuse: wrong start_ticks is not StillRunning"
+    );
+    i2 := find(&alive, "eff-intent") ?? return BorgError::new(.NotFound, "eff-intent");
+    check(
+        t,
+        alive[i2].action == .AutoRetry && hint_is(&alive[i2].handle.state, .NeverStarted),
+        "intent-only effect never started"
+    );
+
+    check(t, kill_and_reap(&proc), "SIGKILL child and reap");
+    check(t, !present(&rt_durable::process_identity(pid)), "killed child has no identity");
+    st.close();
+    st.* = DurableStore::open(dir.bytes())?;
+
+    mut rs := rt_durable::reconcile_inflight(st, &s)?;
+    check(t, rs.len() == 5, "five effects in flight after restart");
+    a := find(&rs, "eff-idem") ?? return BorgError::new(.NotFound, "eff-idem");
+    check(
+        t,
+        rs[a].action
+            == .AutoRetry
+            && hint_is(&rs[a].handle.state, .RetryIdempotent)
+            && !present(&rs[a].live),
+        "idempotent: AutoRetry"
+    );
+    b := find(&rs, "eff-comp") ?? return BorgError::new(.NotFound, "eff-comp");
+    check(
+        t,
+        rs[b].action
+            == .CompensateAndRetry
+            && hint_is(&rs[b].handle.state, .Ambiguous)
+            && same(&rs[b].pre_snapshot, b"compensation-snapshot"),
+        "compensatable: CompensateAndRetry with its snapshot"
+    );
+    c := find(&rs, "eff-nonidem") ?? return BorgError::new(.NotFound, "eff-nonidem");
+    check(
+        t,
+        rs[c].action == .RequireHumanDecision && hint_is(&rs[c].handle.state, .Ambiguous),
+        "non-idempotent: RequireHumanDecision"
+    );
+    d := find(&rs, "eff-intent") ?? return BorgError::new(.NotFound, "eff-intent");
+    check(
+        t,
+        rs[d].action == .AutoRetry && hint_is(&rs[d].handle.state, .NeverStarted),
+        "intent-only: AutoRetry after restart"
+    );
+    e := find(&rs, "eff-forged") ?? return BorgError::new(.NotFound, "eff-forged");
+    check(
+        t,
+        rs[e].action == .RequireHumanDecision && !rs[e].store_alive,
+        "forged identity stays a human decision"
+    );
+
+    // The state machine enforces the classification.
+    check(
+        t,
+        rejected(rs[c].handle.state.next(&EffectEvent::Retry)),
+        "ambiguous effect cannot be blindly retried"
+    );
+    mut retried := rs[a].handle.state.next(&EffectEvent::Retry)!;
+    check(t, retried.tag() == 0, "idempotent effect retries from its intent");
+    // A human resolves the ambiguous one; it leaves the in-flight set.
+    rt_durable::effect_settle(st, &mut rs[c].handle, false, b"", b"{\"resolved\":\"human\"}")?;
+    check(t, rs[c].handle.state.tag() == 2, "human resolution settles");
+    after := rt_durable::reconcile_inflight(st, &s)?;
+    check(
+        t,
+        after.len() == 4 && !present(&find(&after, "eff-nonidem")),
+        "resolved effect no longer in flight"
+    );
+    return ();
+}
+
+// ---- Multi-file undo / redo -------------------------------------------------------------------
+
+fn applied(o: &UndoOutcome, state_tag: u8) -> bool {
+    match o {
+        .Applied(a) => {
+            return a.state.tag() == state_tag && a.files == 3;
+        },
+        _ => {
+            return false;
+        }
+    }
+}
+
+fn is_nothing(o: &UndoOutcome) -> bool {
+    match o {
+        .Nothing => {
+            return true;
+        },
+        _ => {
+            return false;
+        }
+    }
+}
+
+fn undo_redo(t: &mut Tally, st: &mut DurableStore, dir: &str) -> BorgError!() {
+    work := f"{dir}/work";
+    fs::create_dir_all(work.bytes()) ?? return BorgError::new(.Io, "mkdir work");
+    a := f"{work}/a.txt";
+    b := f"{work}/b.txt";
+    c := f"{work}/c.sh";
+    b_orig := b"b original contents\n";
+    c_orig := b"#!/bin/sh\necho c\n";
+    check(t, write_file(&b, b_orig, 416) && write_file(&c, c_orig, 493), "seed files");
+    s := sid(7);
+    st.upsert_session(&s, None, "/root/undo", &work, "claude", "opus")?;
+
+    // One turn: create A, modify B (bytes and mode), delete C.
+    mut eng := UndoEngine::new();
+    eng.begin_turn_capture();
+    eng.capture_pre(st, &a)?;
+    eng.capture_pre(st, &b)?;
+    eng.capture_pre(st, &c)?;
+    check(
+        t,
+        write_file(&a, b"a created\n", 384) && write_file(&b, b"b modified\n", 420),
+        "turn edits"
+    );
+    fs::remove_file(c.bytes()) ?? return BorgError::new(.Io, "rm c");
+    eng.capture_post(st, &a)?;
+    eng.capture_post(st, &b)?;
+    eng.capture_post(st, &c)?;
+    id := eng.commit_checkpoint(st, &s, TurnId(1), Seq(1))? ?? return BorgError::new(
+        .Internal,
+        "no checkpoint"
+    );
+    cps := rt_undo::list_checkpoints(st, &s)?;
+    check(
+        t,
+        cps.len()
+            == 1
+            && cps[0].checkpoint_id
+            == id
+            && cps[0].active
+            && cps[0].files.len()
+            == 3
+            && cps[0].turn_seq.u64()
+            == 1,
+        "checkpoint persisted"
+    );
+
+    fn pre_state(a: &str, b: &str, c: &str, b_orig: &[u8], c_orig: &[u8]) -> bool {
+        !fs::exists(a.bytes()) && file_is(b, b_orig, 416) && file_is(c, c_orig, 493)
+    }
+    fn post_state(a: &str, b: &str, c: &str) -> bool {
+        file_is(a, b"a created\n", 384) && file_is(b, b"b modified\n", 420) && !fs::exists(
+            c.bytes()
+        )
+    }
+
+    check(t, post_state(&a, &b, &c), "turn applied on disk");
+    check(
+        t,
+        applied(&rt_undo::undo_latest(st, &s, false)?, UndoPointState::Undone.tag()),
+        "undo applied"
+    );
+    check(
+        t,
+        pre_state(&a, &b, &c, b_orig, c_orig),
+        "undo restores exact bytes, existence and modes"
+    );
+    check(t, is_nothing(&rt_undo::undo_latest(st, &s, false)?), "nothing left to undo");
+    check(
+        t,
+        applied(&rt_undo::redo_latest(st, &s, false)?, UndoPointState::Active.tag()),
+        "redo applied"
+    );
+    check(t, post_state(&a, &b, &c), "redo re-applies all three files");
+    check(t, is_nothing(&rt_undo::redo_latest(st, &s, false)?), "nothing left to redo");
+
+    // An external edit blocks the whole undo without touching any file.
+    check(t, write_file(&b, b"edited outside borg\n", 420), "external edit");
+    match rt_undo::undo_latest(st, &s, false)? {
+        .Conflicted(cf) => {
+            check(
+                t,
+                cf.state.tag() == 2 && cf.checkpoint_id == id && cf.conflicts.len() == 1,
+                "undo conflict reported"
+            );
+            if cf.conflicts.len() == 1 {
+                check(
+                    t,
+                    cf.conflicts[0].path
+                        == b
+                        && cf.conflicts[0].actual_sha256.len()
+                        == 64
+                        && cf.conflicts[0].actual_sha256
+                        != cf.conflicts[0].expected_sha256,
+                    "conflict names file B"
+                );
+            }
+        },
+        _ => {
+            check(t, false, "undo conflict reported");
+        }
+    }
+    check(
+        t,
+        file_is(&a, b"a created\n", 384)
+            && file_is(&b, b"edited outside borg\n", 420)
+            && !fs::exists(c.bytes()),
+        "conflicted undo mutated nothing"
+    );
+    check(t, rt_undo::list_checkpoints(st, &s)? [0].active, "conflicted checkpoint stays active");
+    check(
+        t,
+        applied(&rt_undo::undo_latest(st, &s, true)?, UndoPointState::Undone.tag()),
+        "forced undo applied"
+    );
+    check(t, pre_state(&a, &b, &c, b_orig, c_orig), "forced undo overrides the external edit");
+
+    // Undo history survives a store restart.
+    st.close();
+    st.* = DurableStore::open(dir.bytes())?;
+    persisted := rt_undo::list_checkpoints(st, &s)?;
+    check(t, persisted.len() == 1 && !persisted[0].active, "undone state persisted");
+    check(
+        t,
+        applied(&rt_undo::redo_latest(st, &s, false)?, UndoPointState::Active.tag()) && post_state(
+            &a,
+            &b,
+            &c
+        ),
+        "redo after restart"
+    );
+    check(
+        t,
+        applied(&rt_undo::undo_latest(st, &s, false)?, UndoPointState::Undone.tag()) && pre_state(
+            &a,
+            &b,
+            &c,
+            b_orig,
+            c_orig
+        ),
+        "undo after restart"
+    );
+
+    // An unchanged capture makes no checkpoint.
+    eng.begin_turn_capture();
+    eng.capture_pre(st, &b)?;
+    eng.capture_post(st, &b)?;
+    check(
+        t,
+        !present(&eng.commit_checkpoint(st, &s, TurnId(2), Seq(2))?),
+        "unchanged turn makes no checkpoint"
+    );
+
+    // A new turn after an undo forks the timeline: the undone checkpoint can no longer be redone.
+    eng.begin_turn_capture();
+    eng.capture_pre(st, &b)?;
+    check(t, write_file(&b, b"b turn three\n", 416), "turn three edit");
+    eng.capture_post(st, &b)?;
+    id3 := eng.commit_checkpoint(st, &s, TurnId(3), Seq(3))? ?? return BorgError::new(
+        .Internal,
+        "no checkpoint"
+    );
+    remaining := rt_undo::list_checkpoints(st, &s)?;
+    check(
+        t,
+        remaining.len() == 1 && remaining[0].checkpoint_id == id3 && remaining[0].active,
+        "new turn supersedes the undone checkpoint"
+    );
+    check(
+        t,
+        is_nothing(&rt_undo::redo_latest(st, &s, false)?),
+        "superseded checkpoint cannot be redone"
+    );
+    match rt_undo::undo_latest(st, &s, false)? {
+        .Applied(x) => {
+            check(t, x.checkpoint_id == id3 && x.files == 1, "undo of the new turn");
+        },
+        _ => {
+            check(t, false, "undo of the new turn");
+        }
+    }
+    check(t, file_is(&b, b_orig, 416), "new turn undone");
+    return ();
+}
+
+fn main() -> u64 {
+    mut t := Tally { passed: 0, failed: 0 };
+    mut me: ffi_sys::BorgProcId;
+    mut stamp: u64 = 0;
+    unsafe {
+        ffi_sys::borg_proc_self_id(&mut me);
+        stamp = ffi_sys::borg_mono_ns();
+    }
+    dir := f"/tmp/borg-rt-durable-undo-{me.pid}-{stamp}";
+    mut st := DurableStore::open(dir.bytes())!;
+    r1 := sessions(&mut t, &st);
+    report(&mut t, "sessions", r1);
+    r2 := events(&mut t, &st);
+    report(&mut t, "events", r2);
+    r3 := blobs(&mut t, &st);
+    report(&mut t, "blobs", r3);
+    r4 := devices(&mut t, &st);
+    report(&mut t, "devices", r4);
+    r5 := blocks(&mut t, &st);
+    report(&mut t, "blocks", r5);
+    r6 := leases(&mut t, &st);
+    report(&mut t, "leases", r6);
+    r7 := effects_happy(&mut t, &st);
+    report(&mut t, "effects", r7);
+    r8 := effects_crash(&mut t, &mut st, &dir);
+    report(&mut t, "effect crash recovery", r8);
+    r9 := undo_redo(&mut t, &mut st, &dir);
+    report(&mut t, "undo/redo", r9);
+    st.close();
+    fs::remove_dir_all(dir.bytes()) ?? ();
+    check(&mut t, !fs::exists(dir.bytes()), "temp dir removed");
+    println(f"rt_durable_undo_test: {t.passed} passed, {t.failed} failed");
+    if t.failed != 0 {
+        return 1;
+    }
+    0
+}

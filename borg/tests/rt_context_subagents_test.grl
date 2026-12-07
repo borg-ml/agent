@@ -1,0 +1,648 @@
+module rt_context_subagents_test;
+
+// End-to-end tests of the context engine and subagent runtime against a real borg_store
+// (SQLite WAL journal) in a temp dir: prefix-cache stability, pair-safe compaction committed to
+// the journal and restored after reopen, the /root supervisor tree and its FSM, event-driven
+// watcher/wait_agent wakeups, durable goals and plans, and the team bus.
+
+use fs;
+use strings;
+use ffi_sys;
+use ffi_store;
+use borg_types;
+use borg_config;
+use borg_state_machines;
+use rt_context;
+use rt_subagents;
+
+@move struct Tally {
+    passed: u64,
+    failed: u64
+}
+
+fn check(t: &mut Tally, ok: bool, what: &str) {
+    if ok {
+        t.passed += 1;
+    } else {
+        t.failed += 1;
+        println(f"FAIL {what}");
+    }
+}
+
+fn cs(text: &[u8]) -> u8[] {
+    ffi_store::cstring(text)
+}
+
+fn open_store(dir: &str) -> u64 {
+    fs::create_dir_all(dir.bytes()) ?? ();
+    db := cs(f"{dir}/journal.db".bytes());
+    search := cs(f"{dir}/search.db".bytes());
+    blobs := cs(f"{dir}/blobs".bytes());
+    mut st := ffi_store::PtrOut { val: 0 };
+    unsafe {
+        ffi_store::borg_store_open(db.cstr(), search.cstr(), blobs.cstr(), 2, &mut st);
+    }
+    st.val
+}
+
+fn close_store(st: u64) {
+    unsafe {
+        ffi_store::borg_store_close(st);
+    }
+}
+
+fn new_session() -> borg_types::SessionId {
+    borg_types::SessionId { uuid: rt_subagents::new_uuid() }
+}
+
+fn upsert(st: u64, s: &borg_types::SessionId, path: &str) -> bool {
+    sid := cs(s.uuid.format().bytes());
+    team := cs(path.bytes());
+    mut cat := ffi_store::SizeOut { val: 0 };
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_store::borg_store_upsert_session(st, sid.cstr(), CPtr::null(), team.cstr(), "/tmp\0".cstr(), "claude\0".cstr(), "opus\0".cstr(), &mut cat);
+    }
+    rc == ffi_store::BORG_OK
+}
+
+// (parent_session_id, team_path, phase) of a stored SESSION record.
+struct StoredSession {
+    parent: string,
+    team_path: string,
+    phase: string
+}
+
+fn stored_session(st: u64, s: &borg_types::SessionId) -> StoredSession? {
+    sid := cs(s.uuid.format().bytes());
+    mut buf := u8[0; 4096];
+    mut len := ffi_store::SizeOut { val: 0 };
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_store::borg_store_get_session(st, sid.cstr(), &mut buf, &mut len);
+    }
+    if rc != ffi_store::BORG_OK {
+        return None;
+    }
+    mut d := rt_context::Dec::new(&buf[0..len.val]);
+    d.u32()?;
+    d.text()?;
+    parent := d.text()?;
+    team := d.text()?;
+    d.text()?;
+    d.text()?;
+    d.text()?;
+    phase := d.text()?;
+    StoredSession { parent: parent, team_path: team, phase: phase }
+}
+
+fn has_watch(v: &(borg_types::WatchId?), w: borg_types::WatchId) -> bool {
+    match v {
+        Some(x) => { return x.eq(&w); },
+        None => { return false; }
+    }
+}
+
+fn has_session(v: &(borg_types::SessionId?), w: borg_types::SessionId) -> bool {
+    match v {
+        Some(x) => { return x.eq(&w); },
+        None => { return false; }
+    }
+}
+
+fn has_approval(v: &(borg_types::ApprovalId?), w: borg_types::ApprovalId) -> bool {
+    match v {
+        Some(x) => { return x.eq(&w); },
+        None => { return false; }
+    }
+}
+
+fn has_uuid(v: &(borg_types::Uuid?), w: borg_types::Uuid) -> bool {
+    match v {
+        Some(x) => { return x.eq(&w); },
+        None => { return false; }
+    }
+}
+
+fn watch_of(v: &(borg_types::WatchId?)) -> borg_types::WatchId {
+    match v {
+        Some(x) => { return x.*; },
+        None => { return borg_types::WatchId { uuid: borg_types::Uuid::nil() }; }
+    }
+}
+
+fn failed<T>(r: borg_types::BorgError!T) -> bool {
+    match r {
+        _v: T => { return false; },
+        _e: borg_types::BorgError => { return true; }
+    }
+}
+
+fn plan_failed(r: rt_subagents::PlanError!rt_subagents::PlanSnapshot) -> bool {
+    match r {
+        _p: rt_subagents::PlanSnapshot => { return false; },
+        _e: rt_subagents::PlanError => { return true; }
+    }
+}
+
+fn starts_with(a: &[u8], prefix: &[u8]) -> bool {
+    if a.len() < prefix.len() {
+        return false;
+    }
+    for i, x in prefix {
+        if a[i] != x {
+            return false;
+        }
+    }
+    true
+}
+
+fn schema(name: &str) -> rt_context::ToolSchema {
+    rt_context::ToolSchema { name: name.to_string(), description: f"the {name} tool", input_schema_json: "{\"type\":\"object\"}".to_string() }
+}
+
+fn make_prefix(order: u64) -> rt_context::StaticPrefix {
+    mut tools := rt_context::ToolSchema[];
+    if order == 0 {
+        tools.push(schema("read_file"));
+        tools.push(schema("exec"));
+        tools.push(schema("write_file"));
+    } else {
+        tools.push(schema("write_file"));
+        tools.push(schema("read_file"));
+        tools.push(schema("exec"));
+    }
+    rt_context::StaticPrefix::new("You are Borg.", "Keep changes small.", tools)
+}
+
+fn user(text: &str) -> rt_context::ContextMessage {
+    rt_context::ContextMessage::text(.User, text)
+}
+
+fn tool_use(call: &str, thinking: bool) -> rt_context::ContextMessage {
+    mut parts := rt_context::ContextPart[];
+    if thinking {
+        parts.push(rt_context::ContextPart::Thinking(rt_context::ThinkingPart { text: "plan the call".to_string(), signature: f"sig-{call}==".to_string(), encrypted_content: f"gAAAA{call}opaque/+=".to_string() }));
+    }
+    parts.push(rt_context::ContextPart::ToolUse(rt_context::ToolUsePart { call_id: call.to_string(), tool_name: "exec".to_string(), args_json: "{\"cmd\":\"ls\"}".to_string() }));
+    rt_context::ContextMessage { role: .Assistant, parts: parts, seq: 0 }
+}
+
+fn tool_out(call: &str, content: &str) -> rt_context::ContextMessage {
+    rt_context::ContextMessage { role: .ToolResult, parts: [rt_context::ContextPart::ToolOutput(rt_context::ToolOutputPart { call_id: call.to_string(), content: content.to_string(), is_error: false, truncated: false })], seq: 0 }
+}
+
+fn thinking_of(m: &rt_context::ContextMessage) -> string {
+    for p in &m.parts {
+        match p {
+            .Thinking(th) => { return th.signature.to_string() + "|" + &th.encrypted_content; },
+            _ => {}
+        }
+    }
+    "".to_string()
+}
+
+fn output_of(m: &rt_context::ContextMessage) -> string {
+    for p in &m.parts {
+        match p {
+            .ToolOutput(o) => {
+                if o.truncated {
+                    return "T:" + &o.content;
+                }
+                return "F:" + &o.content;
+            },
+            _ => {}
+        }
+    }
+    "".to_string()
+}
+
+// ---- Prefix cache stability, reasoning continuity, truncation -----------------------------------
+
+fn prefix_cache(t: &mut Tally) {
+    a := make_prefix(0);
+    b := make_prefix(1);
+    check(t, a.bytes() == b.bytes() && a.fingerprint() == b.fingerprint(), "prefix: tool order does not change bytes");
+    check(t, a.tools[0].name == "exec" && a.tools[2].name == "write_file", "prefix: tools sorted by name");
+    check(t, a.fingerprint().len() == 64 && starts_with(a.cache_key().bytes(), b"borg-"), "prefix: fingerprint and cache key");
+    c := rt_context::StaticPrefix::new("You are Borg!", "Keep changes small.", rt_context::ToolSchema[]);
+    check(t, c.fingerprint() != a.fingerprint(), "prefix: content change changes fingerprint");
+
+    first_bytes := a.bytes().copy();
+    first_fp := a.fingerprint().to_string();
+    mut p := rt_context::PromptProjector::new(a, 256);
+    breakpoint := p.cache_breakpoint();
+    mut previous := p.projection();
+    mut stable := true;
+    mut append_only := true;
+    for turn in 10 {
+        p.push(user(&f"turn {turn}: please list files"));
+        p.push(tool_use(&f"call-{turn}", true));
+        p.push(tool_out(&f"call-{turn}", "a.txt\nb.txt"));
+        p.push(rt_context::ContextMessage::text(.Assistant, &f"done with turn {turn}"));
+        now := p.projection();
+        if p.prefix.bytes() != &first_bytes || p.prefix.fingerprint() != first_fp || p.cache_breakpoint() != breakpoint {
+            stable = false;
+        }
+        if now.len() <= previous.len() || !starts_with(&now, &previous) {
+            append_only = false;
+        }
+        previous = now;
+    }
+    check(t, stable, "prefix: bytes, hash and breakpoint identical across 10 turns");
+    check(t, append_only, "prefix: each turn's request extends the previous one byte for byte");
+    check(t, p.history.len() == 40, "prefix: history appended");
+    check(t, thinking_of(&p.history[1]) == "sig-call-0==|gAAAAcall-0opaque/+=", "thinking: signature and encrypted_content kept");
+
+    // Round trip through the snapshot codec keeps reasoning blobs verbatim.
+    snap := p.encode_snapshot();
+    restored := rt_context::PromptProjector::decode_snapshot(make_prefix(1), 256, &snap)!;
+    check(t, restored.projection() == p.projection(), "snapshot: codec round trip is byte-identical");
+    check(t, thinking_of(&restored.history[37]) == "sig-call-9==|gAAAAcall-9opaque/+=", "thinking: survives snapshot");
+
+    // Head + tail truncation with an explicit omission marker.
+    mut big := "".to_string();
+    for _ in 500 {
+        big.append("AAAAAAAAAA");
+    }
+    for _ in 500 {
+        big.append("BBBBBBBBBB");
+    }
+    cut := rt_context::truncate_tool_output(&big, 200);
+    check(t, cut.truncated && cut.content.len() <= 200, "truncate: within budget");
+    check(t, starts_with(cut.content.bytes(), b"AAAAAAAAAA") && cut.content.ends_with("BBBBBBBBBB"), "truncate: keeps head and tail");
+    check(t, cut.content.contains(f"[... {cut.omitted_bytes} bytes omitted ...]") && cut.omitted_bytes > 9800, "truncate: omission marker");
+    again := rt_context::truncate_tool_output(&big, 200);
+    check(t, again.content == cut.content, "truncate: deterministic");
+    small := rt_context::truncate_tool_output("short", 200);
+    check(t, !small.truncated && small.content == "short", "truncate: small output untouched");
+    mut wide := "".to_string();
+    for _ in 300 {
+        wide.append("é");
+    }
+    wcut := rt_context::truncate_tool_output(&wide, 101);
+    check(t, wcut.truncated && wcut.content.is_utf8() && wcut.content.len() <= 101, "truncate: never splits UTF-8");
+    p.push(tool_out("call-big", &big));
+    out := output_of(&p.history[40]);
+    check(t, starts_with(out.bytes(), b"T:AAAA") && out.len() <= 258, "truncate: oversized tool output truncated on push");
+}
+
+// ---- Compaction ---------------------------------------------------------------------------------
+
+fn compaction(t: &mut Tally, dir: &str) {
+    st := open_store(dir);
+    check(t, st != 0, "compaction: store open");
+    session := new_session();
+    sid := session.uuid.format();
+    check(t, upsert(st, &session, "/root"), "compaction: session");
+
+    mut p := rt_context::PromptProjector::new(make_prefix(0), 4096);
+    mut long := "".to_string();
+    for _ in 60 {
+        long.append("context line for the compaction budget test\n");
+    }
+    p.record(st, &sid, user(&long))!;
+    p.record(st, &sid, tool_use("c1", true))!;
+    p.record(st, &sid, tool_out("c1", &long))!;
+    p.record(st, &sid, rt_context::ContextMessage::text(.Assistant, "first answer"))!;
+    p.record(st, &sid, user("second question"))!;
+    mut both := tool_use("c2", false);
+    both.parts.push(rt_context::ContextPart::ToolUse(rt_context::ToolUsePart { call_id: "c3".to_string(), tool_name: "read_file".to_string(), args_json: "{}".to_string() }));
+    p.record(st, &sid, both)!;
+    p.record(st, &sid, tool_out("c2", &long))!;
+    p.record(st, &sid, tool_out("c3", "ok"))!;
+    p.record(st, &sid, rt_context::ContextMessage::text(.Assistant, "second answer"))!;
+    p.record(st, &sid, user("third question"))!;
+    p.record(st, &sid, tool_use("c4", true))!;
+    check(t, p.history.len() == 11 && p.last_seq == 11, "compaction: 11 journaled messages");
+
+    check(t, !rt_context::split_is_pair_safe(&p.history, 2), "split: use/output pair not separable");
+    check(t, !rt_context::split_is_pair_safe(&p.history, 7), "split: multi-call batch not separable");
+    check(t, rt_context::split_is_pair_safe(&p.history, 4), "split: turn boundary is safe");
+    check(t, !rt_context::split_is_pair_safe(&p.history, 11), "split: pending call never dropped");
+    split := rt_context::plan_compaction_split(&p.history, 1)!;
+    check(t, split.index == 9, "split: keeps the latest user turn and its pending call");
+    mut from4: u64 = 0;
+    for k, m in &p.history {
+        if k >= 4 {
+            from4 += rt_context::message_tokens(m);
+        }
+    }
+    big_keep := rt_context::plan_compaction_split(&p.history, from4)!;
+    check(t, big_keep.index == 4 && big_keep.kept_tokens == from4, "split: honors keep_recent_tokens at a safe boundary");
+    check(t, rt_context::plan_compaction_split(&p.history, from4 + 1)!.index == 3, "split: more kept tokens move the split earlier");
+    check(t, rt_context::split_is_pair_safe(&p.history, big_keep.index) && p.history[big_keep.index].role != .ToolResult, "split: chosen boundary is pair safe");
+    check(t, rt_context::plan_compaction_split(&p.history, 1000000) == None, "split: nothing to compact when keeping everything");
+    pending := [user("go"), tool_use("x", false), user("steer while x runs")];
+    pend := rt_context::plan_compaction_split(&pending, 1)!;
+    check(t, pend.index == 1, "split: uncompleted turn keeps its pending tool call");
+
+    cfg := borg_config::CompactionConfig { after_answer: false, idle_before_cache_expiry: false, idle_min_context_tokens: 100 };
+    budget := rt_context::TokenBudget::new(&cfg, 3000, 1000);
+    check(t, budget.usable() == 2000 && budget.soft_limit() == 1600 && budget.hard_limit() == 1900, "budget: limits");
+    check(t, budget.pressure(50) == .Nominal && budget.pressure(1700) == .Soft && budget.pressure(1950) == .Hard, "budget: pressure");
+    mut mgr := rt_context::CompactionManager::new(budget, 20);
+    check(t, failed(mgr.finish(10)), "fsm: finish without a run is illegal");
+    before := p.total_tokens();
+    check(t, before > 1600, "compaction: context over the soft trigger");
+    pressure := mgr.observe(before)!;
+    check(t, pressure != .Nominal && mgr.state.tag() == 1, "fsm: threshold moves to Pending");
+    prefix_before := p.prefix.bytes().copy();
+    commit := mgr.run(&mut p, st, &sid, "Summary: listed files, answered two questions.")!!;
+    check(t, mgr.state.tag() == 0, "fsm: completed and settled back to Nominal");
+    check(t, commit.dropped_count == 9 && commit.after_tokens < commit.before_tokens, "compaction: dropped prefix history");
+    check(t, p.history.len() == 3 && p.history[0].role == .CompactionSummary && p.history[0].seq == commit.event_seq, "compaction: one summary entry heads the history");
+    check(t, p.compacted_through_seq == 9, "compaction: boundary is the last dropped seq");
+    check(t, p.prefix.bytes() == &prefix_before, "compaction: static prefix untouched");
+    check(t, thinking_of(&p.history[2]) == "sig-c4==|gAAAAc4opaque/+=", "compaction: kept turn keeps its reasoning blobs");
+    check(t, failed(p.commit_compaction(st, &sid, "bad", 3, 0)), "compaction: unsafe commit refused");
+
+    p.record(st, &sid, tool_out("c4", "late output"))!;
+    expected := p.projection();
+    expected_len := p.history.len();
+    close_store(st);
+
+    st2 := open_store(dir);
+    back := rt_context::PromptProjector::restore(st2, &sid, make_prefix(1), 4096)!;
+    check(t, back.projection() == expected && back.history.len() == expected_len, "restore: identical context after reopen");
+    check(t, back.compacted_through_seq == 9 && back.last_seq == commit.event_seq + 1, "restore: compaction boundary and head");
+    check(t, back.history[0].role == .CompactionSummary, "restore: summary entry first");
+    other := rt_context::StaticPrefix::new("A different system prompt", "", rt_context::ToolSchema[]);
+    match rt_context::PromptProjector::restore(st2, &sid, other, 4096) {
+        _p: rt_context::PromptProjector => { check(t, false, "restore: prefix mismatch refused"); },
+        e: borg_types::BorgError => { check(t, e.kind == .Conflict, "restore: prefix mismatch refused"); }
+    }
+    close_store(st2);
+
+    frame := rt_context::encode_compaction_block(&session, 7, commit.event_seq, 3, "Summary: listed files, answered two questions.")!;
+    decoded := rt_context::decode_compaction_block(&frame) ?? "".to_string();
+    check(t, decoded == "Summary: listed files, answered two questions.", "wire: CompactionSummary RenderBlock round trip");
+    check(t, rt_context::decode_compaction_block(b"not a frame") == None, "wire: garbage frame rejected");
+}
+
+// ---- Supervisor, FSM and watchers ---------------------------------------------------------------
+
+fn find_reason(ns: &rt_subagents::WakeupNotification[], reason: rt_subagents::WakeReason) -> u64 {
+    mut n: u64 = 0;
+    for w in ns {
+        if w.reason == reason {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn supervisor(t: &mut Tally, dir: &str) {
+    st := open_store(dir);
+    root := new_session();
+    mut sup := rt_subagents::SubagentSupervisor::new(st, root, "/tmp", "claude", "opus", 3)!;
+    sa := new_session();
+    ssub := new_session();
+    sb := new_session();
+    check(t, sup.spawn("/root", "a", sa)! == "/root/a", "tree: spawn /root/a");
+    check(t, sup.spawn("/root/a", "sub", ssub)! == "/root/a/sub", "tree: spawn nested /root/a/sub");
+    check(t, sup.spawn("/root", "b", sb)! == "/root/b", "tree: spawn /root/b");
+    check(t, failed(sup.spawn("/root", "a", new_session())), "tree: duplicate sibling refused");
+    check(t, failed(sup.spawn("/root", "Bad!", new_session())), "tree: invalid name refused");
+    check(t, failed(sup.spawn("/root/zz", "x", new_session())), "tree: unknown parent refused");
+    check(t, failed(sup.spawn("/root/b", "again", sa)), "tree: session reuse (cycle) refused");
+    check(t, failed(sup.spawn("root/b", "x", new_session())), "tree: malformed path refused");
+    match sup.spawn("/root", "c", new_session()) {
+        _p: string => { check(t, false, "tree: concurrency cap"); },
+        e: borg_types::BorgError => { check(t, e.kind == .Conflict && sup.active_count() == 3, "tree: concurrency cap"); }
+    }
+    stored := stored_session(st, &ssub)!;
+    check(t, stored.team_path == "/root/a/sub" && stored.parent == sa.uuid.format() && stored.phase == "idle", "store: nested session persisted");
+    check(t, sup.list_agents(None).len() == 4 && sup.list_agents(Some("/root/a".to_string())).len() == 2, "list_agents: prefix filter");
+    check(t, sup.list_agents(Some("/root/a".to_string()))[1].depth == 2, "list_agents: depth");
+
+    mut hub := rt_subagents::WatcherHub::new();
+    any_id := hub.register_agent_watch(rt_subagents::AgentWatch { watch_id: rt_subagents::new_watch_id(), owner_session: root, label: "any".to_string(), targets: [ssub, sb], aggregate: .Any })!;
+    all_id := hub.register_agent_watch(rt_subagents::AgentWatch { watch_id: rt_subagents::new_watch_id(), owner_session: root, label: "all".to_string(), targets: [ssub, sb], aggregate: .All })!;
+    check(t, hub.list_watchers(Some(root)).len() == 2, "watchers: registered");
+
+    // sub settles: Any fires, All keeps waiting on b.
+    ph := sup.apply("/root/a/sub", &.Ready)!;
+    ns := hub.on_subagent_phase(ssub, &ph);
+    check(t, ns.len() == 1 && ns[0].reason == .WatcherSettled && has_watch(&ns[0].watch_id, any_id) && has_session(&ns[0].subject, ssub), "watchers: aggregate=Any settles on first target");
+    ws := hub.list_watchers(None);
+    check(t, ws.len() == 1 && ws[0].watch_id.eq(&all_id) && ws[0].pending == 1, "watchers: aggregate=All still pending one");
+    ph2 := sup.apply("/root/b", &.Run(borg_types::TurnId(1)))!;
+    check(t, hub.on_subagent_phase(sb, &ph2).len() == 0, "watchers: running target settles nothing");
+    check(t, sup.interrupt_agent("/root/b")!, "interrupt: running turn cancelled");
+    check(t, sup.phase_of("/root/b")!.tag() == 4 && !sup.interrupt_agent("/root/b")!, "interrupt: idle agent untouched");
+    ns2 := hub.on_subagent_phase(sb, &sup.phase_of("/root/b")!);
+    check(t, ns2.len() == 1 && has_watch(&ns2[0].watch_id, all_id) && hub.list_watchers(None).len() == 0, "watchers: aggregate=All settles when every target is settled");
+
+    // FSM: illegal transitions are refused and leave the phase alone.
+    sup.apply("/root/a", &.Run(borg_types::TurnId(2)))!;
+    check(t, failed(sup.apply("/root/a", &.Ready)), "fsm: Ready while Running refused");
+    check(t, sup.phase_of("/root/a")!.tag() == 1, "fsm: phase unchanged after refusal");
+
+    // wait_agent wakes on AwaitingApproval.
+    hub.wait_agent(root, [sa, sb]);
+    check(t, hub.is_waiting(&root), "wait_agent: parked");
+    approval := borg_types::ApprovalId { uuid: rt_subagents::new_uuid() };
+    ph3 := sup.apply("/root/a", &.NeedApproval(approval))!;
+    check(t, stored_session(st, &sa)!.phase == "waiting_approval", "store: approval phase persisted");
+    ns3 := hub.on_subagent_phase(sa, &ph3);
+    check(t, ns3.len() == 1 && ns3[0].reason == .ApprovalRequested && ns3[0].recipient.eq(&root) && has_approval(&ns3[0].approval, approval), "wait_agent: wakes on child AwaitingApproval");
+    check(t, !hub.is_waiting(&root), "wait_agent: one-shot");
+
+    // Recursive cancel: deepest first, and wait_agent wakes on Exited.
+    hub.wait_agent(root, [ssub]);
+    killed := sup.kill_subtree("/root/a", .Stopped)!;
+    check(t, killed.len() == 2 && killed[0].eq(&ssub) && killed[1].eq(&sa), "kill: subtree deepest first");
+    mut exits := rt_subagents::WakeupNotification[];
+    for k in &killed {
+        for n in hub.on_subagent_phase(k.*, &sup.phase_of(&sup.path_of(k)!)!) {
+            exits.push(n);
+        }
+    }
+    check(t, exits.len() == 1 && exits[0].reason == .ChildExited && has_session(&exits[0].subject, ssub), "wait_agent: wakes on child Exited");
+    check(t, sup.phase_of("/root/a/sub")!.tag() == 6 && stored_session(st, &sa)!.phase == "closed", "kill: exited and persisted closed");
+    check(t, sup.active_count() == 1, "kill: frees concurrency slots");
+    check(t, failed(sup.spawn("/root/a", "late", new_session())), "kill: exited parent takes no children");
+    sc := new_session();
+    check(t, sup.spawn("/root", "c", sc)! == "/root/c", "tree: spawn after cap freed");
+
+    // wait_agent wakes on a wake=true team message, not wake=false.
+    mut bus := rt_subagents::TeamBus::new(st);
+    hub.wait_agent(root, [sc]);
+    quiet := bus.send_message(sc, root, "fyi", false, .Queue, None)!;
+    check(t, hub.on_team_message(root, quiet, false).len() == 0 && hub.is_waiting(&root), "wait_agent: wake=false message does not wake");
+    loud := bus.send_message(sc, root, "need you", true, .Steer, None)!;
+    ns4 := hub.on_team_message(root, loud, true);
+    check(t, ns4.len() == 1 && ns4[0].reason == .TeamMessage && has_uuid(&ns4[0].message_id, loud), "wait_agent: wakes on wake=true message");
+
+    // A parked agent resumes when its watcher settles.
+    sup.apply("/root/c", &.Run(borg_types::TurnId(3)))!;
+    park := rt_subagents::new_watch_id();
+    hub.register_agent_watch(rt_subagents::AgentWatch { watch_id: park, owner_session: sc, label: "b done".to_string(), targets: [sb], aggregate: .Any })!;
+    sup.apply("/root/c", &.Park([park]))!;
+    check(t, sup.phase_of("/root/c")!.tag() == 2, "fsm: parked on watchers");
+    sup.apply("/root/b", &.Run(borg_types::TurnId(4)))!;
+    ph5 := sup.apply("/root/b", &.TurnDone)!;
+    ns5 := hub.on_subagent_phase(sb, &ph5);
+    check(t, ns5.len() == 1 && ns5[0].recipient.eq(&sc), "watchers: parked owner notified");
+    sup.apply("/root/c", &.WatcherDone(watch_of(&ns5[0].watch_id)))!;
+    check(t, sup.phase_of("/root/c")!.tag() == 4, "fsm: watcher report returns parked agent to IdleReady");
+
+    // External watches.
+    exit_w := hub.register_external_watch(rt_subagents::ExternalWatch { watch_id: rt_subagents::new_watch_id(), owner_session: root, label: "build".to_string(), notify_on: .Exit });
+    attn_w := hub.register_external_watch(rt_subagents::ExternalWatch { watch_id: rt_subagents::new_watch_id(), owner_session: root, label: "logs".to_string(), notify_on: .Attention });
+    check(t, hub.on_external_event(&exit_w, "50%", false).len() == 0, "external: Exit watch ignores progress");
+    ne := hub.on_external_event(&exit_w, "exit 0", true);
+    check(t, ne.len() == 1 && ne[0].reason == .External && ne[0].detail == "exit 0", "external: Exit watch reports the exit");
+    check(t, hub.on_external_event(&attn_w, "warn", false).len() == 1 && hub.on_external_event(&attn_w, "error", false).len() == 1, "external: Attention reports every event");
+    check(t, hub.list_watchers(Some(root)).len() == 1 && hub.stop_watcher(&attn_w) && !hub.stop_watcher(&attn_w), "watchers: stop_watcher");
+    check(t, hub.list_watchers(None).len() == 0, "watchers: none left");
+    killed_all := sup.kill_subtree("/root", .Completed)!;
+    check(t, killed_all.len() == 3 && killed_all[2].eq(&root), "kill: whole tree, root last");
+    close_store(st);
+}
+
+// ---- Goals and plans ----------------------------------------------------------------------------
+
+fn item(id: borg_types::Uuid?, content: &str, status: rt_subagents::PlanStatus) -> rt_subagents::PlanItemInput {
+    rt_subagents::PlanItemInput { id: id, content: content.to_string(), status: status }
+}
+
+fn goals_plans(t: &mut Tally, dir: &str) {
+    st := open_store(dir);
+    s := new_session();
+    check(t, upsert(st, &s, "/root"), "goal: session");
+    mut gm := rt_subagents::GoalPlanManager::new(st);
+    check(t, gm.get_goal(&s)! == None, "goal: none initially");
+    g := gm.create_goal(&s, "ship the runtime", Some(50000))!;
+    check(t, g.status == .Active && g.token_budget! == 50000, "goal: created active");
+    check(t, failed(gm.create_goal(&s, "another", None)), "goal: second open goal refused");
+    gm.update_goal(&s, .Blocked, false)!;
+    match gm.update_goal(&s, .Active, false) {
+        _g: rt_subagents::Goal => { check(t, false, "goal: blocked resume needs authorization"); },
+        e: borg_types::BorgError => { check(t, e.kind == .Conflict, "goal: blocked resume needs authorization"); }
+    }
+    check(t, gm.update_goal(&s, .Active, true)!.status == .Active, "goal: authorized resume");
+    gm.update_goal(&s, .Complete, false)!;
+
+    p1 := gm.update_plan(&s, &[item(None, "read references", .Completed), item(None, "write modules", .InProgress), item(None, "write tests", .Pending)], Some(0))!;
+    check(t, p1.revision == 1 && p1.items.len() == 3 && !p1.items[0].id.eq(&p1.items[1].id), "plan: new items get UUIDs");
+    a := p1.items[0].id;
+    b := p1.items[1].id;
+    c := p1.items[2].id;
+    p2 := gm.update_plan(&s, &[item(Some(c), "write tests", .InProgress), item(Some(a), "read references", .Completed), item(Some(b), "write modules", .InProgress), item(None, "land", .Pending)], Some(1))!;
+    check(t, p2.revision == 2 && p2.items[0].id.eq(&c) && p2.items[1].id.eq(&a) && p2.items[2].id.eq(&b), "plan: reorder preserves exact UUIDs");
+    check(t, p2.items[0].status == .InProgress && p2.items[2].status == .InProgress, "plan: several items in progress");
+    match gm.update_plan(&s, &[item(Some(a), "x", .Pending)], Some(1)) {
+        e: rt_subagents::PlanError => {
+            match e {
+                .RevisionConflict(cur) => { check(t, cur == 2, "plan: stale revision conflict"); },
+                _ => { check(t, false, "plan: stale revision conflict"); }
+            }
+        },
+        _p: rt_subagents::PlanSnapshot => { check(t, false, "plan: stale revision conflict"); }
+    }
+    mut long := "".to_string();
+    for _ in 501 {
+        long.append("x");
+    }
+    mut wide := "".to_string();
+    for _ in 500 {
+        wide.append("é");
+    }
+    match gm.update_plan(&s, &[item(None, &long, .Pending)], Some(2)) {
+        e: rt_subagents::PlanError => {
+            match e {
+                .ContentTooLong(i) => { check(t, i == 0, "plan: >500 chars refused"); },
+                _ => { check(t, false, "plan: >500 chars refused"); }
+            }
+        },
+        _p: rt_subagents::PlanSnapshot => { check(t, false, "plan: >500 chars refused"); }
+    }
+    match gm.update_plan(&s, &[item(Some(rt_subagents::new_uuid()), "ghost", .Pending)], None) {
+        e: rt_subagents::PlanError => {
+            match e {
+                .UnknownItem(_) => { check(t, true, "plan: unknown id refused"); },
+                _ => { check(t, false, "plan: unknown id refused"); }
+            }
+        },
+        _p: rt_subagents::PlanSnapshot => { check(t, false, "plan: unknown id refused"); }
+    }
+    p3 := gm.update_plan(&s, &[item(Some(c), "write tests", .Completed), item(Some(b), &wide, .AwaitingReview), item(Some(p2.items[3].id), "land", .Blocked)], Some(2))!;
+    check(t, p3.revision == 3 && p3.items.len() == 3 && p3.items[1].content.char_count() == 500, "plan: removal and 500-char content");
+    close_store(st);
+
+    st2 := open_store(dir);
+    mut gm2 := rt_subagents::GoalPlanManager::new(st2);
+    g2 := gm2.get_goal(&s)!!;
+    check(t, g2.goal_id.eq(&g.goal_id) && g2.status == .Complete && g2.objective == "ship the runtime" && g2.token_budget! == 50000, "goal: reloaded after reopen");
+    p4 := gm2.get_plan(&s)!;
+    check(t, p4.revision == 3 && p4.items.len() == 3 && p4.items[0].id.eq(&c) && p4.items[1].id.eq(&b) && p4.items[2].id.eq(&p2.items[3].id), "plan: reloaded from plan_items in order");
+    check(t, p4.items[1].status == .AwaitingReview && p4.items[2].status == .Blocked && p4.items[1].content == wide, "plan: statuses and content reloaded");
+    check(t, plan_failed(gm2.update_plan(&s, &[item(Some(a), "deleted item", .Pending)], Some(3))), "plan: deleted item id no longer known");
+    close_store(st2);
+}
+
+// ---- Team bus -----------------------------------------------------------------------------------
+
+fn team_bus(t: &mut Tally, dir: &str) {
+    st := open_store(dir);
+    root := new_session();
+    x := new_session();
+    y := new_session();
+    upsert(st, &root, "/root");
+    upsert(st, &x, "/root/x");
+    upsert(st, &y, "/root/y");
+    mut bus := rt_subagents::TeamBus::new(st);
+    bus.join(root);
+    bus.join(x);
+    bus.join(y);
+    steer := bus.send_message(root, x, "change course", true, .Steer, None)!;
+    queued := bus.send_message(root, x, "when you can", false, .Queue, None)!;
+    s1 := bus.get_message_status(&steer)!;
+    s2 := bus.get_message_status(&queued)!;
+    check(t, s1.state == .Delivered && s1.wake && s1.delivery == .Steer, "bus: steer delivered at once");
+    check(t, s2.state == .Queued && !s2.wake && s2.delivery == .Queue, "bus: queue held");
+    reply := bus.send_message(x, root, "on it", false, .Queue, Some(steer))!;
+    check(t, has_uuid(&bus.get_message_status(&reply)!.reply_to, steer), "bus: reply_to recorded");
+    check(t, failed(bus.send_message(x, root, "?", false, .Queue, Some(rt_subagents::new_uuid()))), "bus: reply_to unknown refused");
+    unread := bus.list_unread(&x, false)!;
+    check(t, unread.len() == 2 && unread[0].message_id.eq(&steer) && unread[1].body == "when you can", "bus: unread in order");
+    check(t, bus.get_message_status(&queued)!.state == .Delivered, "bus: reading delivers queued");
+    check(t, failed(bus.ack_message(&root, &steer)), "bus: only recipient acks");
+    bus.ack_message(&x, &steer)!;
+    check(t, bus.get_message_status(&steer)!.state == .Acked, "bus: acked");
+    check(t, bus.list_unread(&x, true)!.len() == 1 && bus.list_unread(&x, false)!.len() == 0, "bus: ack on read clears inbox");
+    sent := bus.broadcast_team(root, "all hands", .Queue)!;
+    check(t, sent.len() == 2 && !bus.get_message_status(&sent[0])!.wake && bus.get_message_status(&sent[1])!.to.eq(&y), "bus: broadcast to every other member");
+    close_store(st);
+
+    st2 := open_store(dir);
+    back := rt_subagents::TeamBus::restore(st2, &[root, x, y])!;
+    check(t, back.get_message_status(&steer)!.state == .Acked && back.get_message_status(&queued)!.state == .Acked, "bus: delivery state durable");
+    check(t, back.get_message_status(&sent[1])!.state == .Queued && has_uuid(&back.get_message_status(&reply)!.reply_to, steer), "bus: messages durable");
+    close_store(st2);
+}
+
+fn main() -> u64 {
+    mut t := Tally { passed: 0, failed: 0 };
+    mut me: ffi_sys::BorgProcId;
+    mut stamp: u64 = 0;
+    unsafe {
+        ffi_sys::borg_proc_self_id(&mut me);
+        stamp = ffi_sys::borg_mono_ns();
+    }
+    dir := f"/tmp/borg-rt-ctx-sub-{me.pid}-{stamp}";
+    prefix_cache(&mut t);
+    compaction(&mut t, &f"{dir}/ctx");
+    supervisor(&mut t, &f"{dir}/sup");
+    goals_plans(&mut t, &f"{dir}/goal");
+    team_bus(&mut t, &f"{dir}/bus");
+    fs::remove_dir_all(dir.bytes()) ?? ();
+    check(&mut t, !fs::exists(dir.bytes()), "temp dir removed");
+    println(f"rt_context_subagents_test: {t.passed} passed, {t.failed} failed");
+    if t.failed != 0 {
+        return 1;
+    }
+    0
+}

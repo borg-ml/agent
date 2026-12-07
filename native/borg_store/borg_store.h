@@ -1,5 +1,5 @@
 /*
- * borg_store: durable embedded storage engine for Borg 2.0 (journal.db + search.db + blobs/).
+ * borg_store: durable embedded storage engine for Borg (journal.db + search.db + blobs/).
  *
  * ABI conventions
  *   - Every entry point except borg_store_close/borg_store_strerror returns an int32_t

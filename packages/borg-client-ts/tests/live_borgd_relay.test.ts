@@ -1,4 +1,4 @@
-// Live wire E2E: the real borg-relay and borgd binaries (borg2/build) with the mock Anthropic
+// Live wire E2E: the real borg-relay and borgd binaries (borg/build) with the mock Anthropic
 // provider (tools/mock_providers/server.py). BorgClient + WebSocketTransport pair through the relay
 // from a borg-pair://v2/ QR (pairing handshake, X-Borg-Pair-Ticket), create a session, stream a
 // reply as RenderBlockDeltas, then come back on Day-2 from persisted credentials (flags = 0 handshake,
@@ -14,8 +14,8 @@ import { tunnelFromPairingUri, WebSocketTransport } from "../src/transport.ts";
 import { bytesToHex } from "../src/uuidv7.ts";
 
 const repo = new URL("../../../", import.meta.url).pathname;
-const BORGD = `${repo}borg2/build/borgd`;
-const RELAY = `${repo}borg2/build/borg-relay`;
+const BORGD = `${repo}borg/build/borgd`;
+const RELAY = `${repo}borg/build/borg-relay`;
 const MOCK = `${repo}tools/mock_providers/server.py`;
 const exists = (p: string) => Bun.spawnSync(["test", "-e", p]).exitCode === 0;
 const skip = process.env.BORG_SKIP_LIVE === "1" || ![BORGD, RELAY, MOCK].every(exists) || !Bun.which("python3");
