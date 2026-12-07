@@ -1,0 +1,15 @@
+{
+  "status": 529,
+  "headers": {
+    "request-id": "req_mock_6a6327b4b046248c7bc87832",
+    "x-should-retry": "true"
+  },
+  "body": {
+    "type": "error",
+    "error": {
+      "type": "overloaded_error",
+      "message": "Overloaded"
+    },
+    "request_id": "req_mock_6a6327b4b046248c7bc87832"
+  }
+}

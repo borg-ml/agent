@@ -1,0 +1,12 @@
+{
+  "status": 401,
+  "headers": {},
+  "body": {
+    "error": {
+      "message": "Provided authentication token is expired. Please try signing in again.",
+      "type": "invalid_request_error",
+      "param": null,
+      "code": "token_expired"
+    }
+  }
+}

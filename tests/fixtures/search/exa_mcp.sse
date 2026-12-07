@@ -1,0 +1,3 @@
+event: message
+data: {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"Title: borg agent - result 1\nURL: https://example.com/borg-agent/1\nPublished: 2025-01-01T00:00:00.000Z\nAuthor: N/A\nHighlights:\nDeterministic mock snippet 1 about borg agent.\n\nTitle: borg agent - result 2\nURL: https://example.com/borg-agent/2\nPublished: 2025-01-02T00:00:00.000Z\nAuthor: N/A\nHighlights:\nDeterministic mock snippet 2 about borg agent.\n\nTitle: borg agent - result 3\nURL: https://example.com/borg-agent/3\nPublished: 2025-01-03T00:00:00.000Z\nAuthor: N/A\nHighlights:\nDeterministic mock snippet 3 about borg agent.\n\n"}]}}
+

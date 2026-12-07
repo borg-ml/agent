@@ -1,0 +1,52 @@
+{
+  "headers": {
+    "authorization": "Bearer mock-access-token",
+    "chatgpt-account-id": "acct-mock",
+    "originator": "borg",
+    "accept": "text/event-stream",
+    "session-id": "cache-key-1"
+  },
+  "body": {
+    "model": "gpt-6.1",
+    "instructions": "You are Borg.",
+    "stream": true,
+    "store": false,
+    "input": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "List the workspace."
+          }
+        ]
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "name": "exec",
+        "description": "Run a command",
+        "strict": false,
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "cmd": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": true,
+    "reasoning": {
+      "effort": "high",
+      "summary": "detailed"
+    },
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "prompt_cache_key": "cache-key-1"
+  }
+}

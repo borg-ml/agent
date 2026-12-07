@@ -1,0 +1,30 @@
+{
+  "search_id": "search_7b15b27820bcc48b1c97b643",
+  "results": [
+    {
+      "url": "https://example.com/borg-agent/1",
+      "title": "borg agent - result 1",
+      "publish_date": "2025-01-01",
+      "excerpts": [
+        "Deterministic mock snippet 1 about borg agent."
+      ]
+    },
+    {
+      "url": "https://example.com/borg-agent/2",
+      "title": "borg agent - result 2",
+      "publish_date": "2025-01-02",
+      "excerpts": [
+        "Deterministic mock snippet 2 about borg agent."
+      ]
+    },
+    {
+      "url": "https://example.com/borg-agent/3",
+      "title": "borg agent - result 3",
+      "publish_date": "2025-01-03",
+      "excerpts": [
+        "Deterministic mock snippet 3 about borg agent."
+      ]
+    }
+  ],
+  "warnings": []
+}

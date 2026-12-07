@@ -1,0 +1,14 @@
+{
+  "status": 429,
+  "headers": {
+    "retry-after": "7"
+  },
+  "body": {
+    "error": {
+      "type": "usage_limit_reached",
+      "message": "The usage limit has been reached",
+      "plan_type": "pro",
+      "resets_in_seconds": 7
+    }
+  }
+}

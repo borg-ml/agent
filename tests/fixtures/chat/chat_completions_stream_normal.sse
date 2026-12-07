@@ -1,0 +1,20 @@
+data: {"id":"chatcmpl-mock-af66e7a092ae8f25ac414c10","created":1767225600,"model":"sonar","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-mock-af66e7a092ae8f25ac414c10","created":1767225600,"model":"sonar","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Mock "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-mock-af66e7a092ae8f25ac414c10","created":1767225600,"model":"sonar","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"answer "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-mock-af66e7a092ae8f25ac414c10","created":1767225600,"model":"sonar","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"for: "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-mock-af66e7a092ae8f25ac414c10","created":1767225600,"model":"sonar","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"borg "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-mock-af66e7a092ae8f25ac414c10","created":1767225600,"model":"sonar","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"agent "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-mock-af66e7a092ae8f25ac414c10","created":1767225600,"model":"sonar","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"[1][2]"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-mock-af66e7a092ae8f25ac414c10","created":1767225600,"model":"sonar","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"citations":["https://example.com/borg-agent/1","https://example.com/borg-agent/2"],"search_results":[{"title":"borg agent - result 1","url":"https://example.com/borg-agent/1","date":"2025-01-01"},{"title":"borg agent - result 2","url":"https://example.com/borg-agent/2","date":"2025-01-02"}]}
+
+data: {"id":"chatcmpl-mock-af66e7a092ae8f25ac414c10","created":1767225600,"model":"sonar","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":9,"total_tokens":19}}
+
+data: [DONE]
+

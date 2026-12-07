@@ -1,0 +1,31 @@
+{
+  "query": "borg agent",
+  "follow_up_questions": null,
+  "answer": null,
+  "images": [],
+  "results": [
+    {
+      "title": "borg agent - result 1",
+      "url": "https://example.com/borg-agent/1",
+      "content": "Deterministic mock snippet 1 about borg agent.",
+      "score": 0.9,
+      "raw_content": null
+    },
+    {
+      "title": "borg agent - result 2",
+      "url": "https://example.com/borg-agent/2",
+      "content": "Deterministic mock snippet 2 about borg agent.",
+      "score": 0.85,
+      "raw_content": null
+    },
+    {
+      "title": "borg agent - result 3",
+      "url": "https://example.com/borg-agent/3",
+      "content": "Deterministic mock snippet 3 about borg agent.",
+      "score": 0.8,
+      "raw_content": null
+    }
+  ],
+  "response_time": 0.42,
+  "request_id": "5335f471c3426cc934b5a559"
+}

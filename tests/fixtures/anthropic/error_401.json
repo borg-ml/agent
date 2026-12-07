@@ -1,0 +1,15 @@
+{
+  "status": 401,
+  "headers": {
+    "request-id": "req_mock_6a6327b4b046248c7bc87832",
+    "x-should-retry": "false"
+  },
+  "body": {
+    "type": "error",
+    "error": {
+      "type": "authentication_error",
+      "message": "OAuth token has expired"
+    },
+    "request_id": "req_mock_6a6327b4b046248c7bc87832"
+  }
+}

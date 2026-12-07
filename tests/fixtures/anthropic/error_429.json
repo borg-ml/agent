@@ -1,0 +1,17 @@
+{
+  "status": 429,
+  "headers": {
+    "request-id": "req_mock_6a6327b4b046248c7bc87832",
+    "x-should-retry": "true",
+    "retry-after": "7",
+    "anthropic-ratelimit-unified-status": "rejected"
+  },
+  "body": {
+    "type": "error",
+    "error": {
+      "type": "rate_limit_error",
+      "message": "Number of request tokens has exceeded your rate limit."
+    },
+    "request_id": "req_mock_6a6327b4b046248c7bc87832"
+  }
+}

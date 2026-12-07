@@ -1,0 +1,777 @@
+{
+  "inputs": [
+    {
+      "name": "enter",
+      "hex": "0d",
+      "escaped": "\\r",
+      "protocol": "legacy",
+      "event": {
+        "key": "Enter"
+      }
+    },
+    {
+      "name": "ctrl_j_newline",
+      "hex": "0a",
+      "escaped": "\\n",
+      "protocol": "legacy",
+      "event": {
+        "key": "j",
+        "mods": [
+          "ctrl"
+        ]
+      }
+    },
+    {
+      "name": "tab",
+      "hex": "09",
+      "escaped": "\\t",
+      "protocol": "legacy",
+      "event": {
+        "key": "Tab"
+      }
+    },
+    {
+      "name": "shift_tab",
+      "hex": "1b5b5a",
+      "escaped": "\\x1b[Z",
+      "protocol": "legacy",
+      "event": {
+        "key": "Tab",
+        "mods": [
+          "shift"
+        ]
+      }
+    },
+    {
+      "name": "backspace",
+      "hex": "7f",
+      "escaped": "\\x7f",
+      "protocol": "legacy",
+      "event": {
+        "key": "Backspace"
+      }
+    },
+    {
+      "name": "ctrl_h",
+      "hex": "08",
+      "escaped": "\\x08",
+      "protocol": "legacy",
+      "event": {
+        "key": "h",
+        "mods": [
+          "ctrl"
+        ]
+      }
+    },
+    {
+      "name": "escape",
+      "hex": "1b",
+      "escaped": "\\x1b",
+      "protocol": "legacy",
+      "event": {
+        "key": "Escape"
+      }
+    },
+    {
+      "name": "ctrl_c",
+      "hex": "03",
+      "escaped": "\\x03",
+      "protocol": "legacy",
+      "event": {
+        "key": "c",
+        "mods": [
+          "ctrl"
+        ]
+      }
+    },
+    {
+      "name": "ctrl_d",
+      "hex": "04",
+      "escaped": "\\x04",
+      "protocol": "legacy",
+      "event": {
+        "key": "d",
+        "mods": [
+          "ctrl"
+        ]
+      }
+    },
+    {
+      "name": "ctrl_u",
+      "hex": "15",
+      "escaped": "\\x15",
+      "protocol": "legacy",
+      "event": {
+        "key": "u",
+        "mods": [
+          "ctrl"
+        ]
+      }
+    },
+    {
+      "name": "ctrl_v",
+      "hex": "16",
+      "escaped": "\\x16",
+      "protocol": "legacy",
+      "event": {
+        "key": "v",
+        "mods": [
+          "ctrl"
+        ]
+      }
+    },
+    {
+      "name": "ctrl_w",
+      "hex": "17",
+      "escaped": "\\x17",
+      "protocol": "legacy",
+      "event": {
+        "key": "w",
+        "mods": [
+          "ctrl"
+        ]
+      }
+    },
+    {
+      "name": "alt_b",
+      "hex": "1b62",
+      "escaped": "\\x1bb",
+      "protocol": "legacy",
+      "event": {
+        "key": "b",
+        "mods": [
+          "alt"
+        ]
+      }
+    },
+    {
+      "name": "alt_enter",
+      "hex": "1b0d",
+      "escaped": "\\x1b\\r",
+      "protocol": "legacy",
+      "event": {
+        "key": "Enter",
+        "mods": [
+          "alt"
+        ]
+      }
+    },
+    {
+      "name": "up",
+      "hex": "1b5b41",
+      "escaped": "\\x1b[A",
+      "protocol": "legacy",
+      "event": {
+        "key": "Up"
+      }
+    },
+    {
+      "name": "down",
+      "hex": "1b5b42",
+      "escaped": "\\x1b[B",
+      "protocol": "legacy",
+      "event": {
+        "key": "Down"
+      }
+    },
+    {
+      "name": "right",
+      "hex": "1b5b43",
+      "escaped": "\\x1b[C",
+      "protocol": "legacy",
+      "event": {
+        "key": "Right"
+      }
+    },
+    {
+      "name": "left",
+      "hex": "1b5b44",
+      "escaped": "\\x1b[D",
+      "protocol": "legacy",
+      "event": {
+        "key": "Left"
+      }
+    },
+    {
+      "name": "up_ss3",
+      "hex": "1b4f41",
+      "escaped": "\\x1bOA",
+      "protocol": "legacy",
+      "event": {
+        "key": "Up"
+      }
+    },
+    {
+      "name": "home",
+      "hex": "1b5b48",
+      "escaped": "\\x1b[H",
+      "protocol": "legacy",
+      "event": {
+        "key": "Home"
+      }
+    },
+    {
+      "name": "end",
+      "hex": "1b5b46",
+      "escaped": "\\x1b[F",
+      "protocol": "legacy",
+      "event": {
+        "key": "End"
+      }
+    },
+    {
+      "name": "page_up",
+      "hex": "1b5b357e",
+      "escaped": "\\x1b[5~",
+      "protocol": "legacy",
+      "event": {
+        "key": "PageUp"
+      }
+    },
+    {
+      "name": "page_down",
+      "hex": "1b5b367e",
+      "escaped": "\\x1b[6~",
+      "protocol": "legacy",
+      "event": {
+        "key": "PageDown"
+      }
+    },
+    {
+      "name": "delete",
+      "hex": "1b5b337e",
+      "escaped": "\\x1b[3~",
+      "protocol": "legacy",
+      "event": {
+        "key": "Delete"
+      }
+    },
+    {
+      "name": "f1",
+      "hex": "1b4f50",
+      "escaped": "\\x1bOP",
+      "protocol": "legacy",
+      "event": {
+        "key": "F1"
+      }
+    },
+    {
+      "name": "f12",
+      "hex": "1b5b32347e",
+      "escaped": "\\x1b[24~",
+      "protocol": "legacy",
+      "event": {
+        "key": "F12"
+      }
+    },
+    {
+      "name": "shift_up",
+      "hex": "1b5b313b3241",
+      "escaped": "\\x1b[1;2A",
+      "protocol": "legacy",
+      "event": {
+        "key": "Up",
+        "mods": [
+          "shift"
+        ]
+      }
+    },
+    {
+      "name": "alt_up",
+      "hex": "1b5b313b3341",
+      "escaped": "\\x1b[1;3A",
+      "protocol": "legacy",
+      "event": {
+        "key": "Up",
+        "mods": [
+          "alt"
+        ]
+      }
+    },
+    {
+      "name": "ctrl_left",
+      "hex": "1b5b313b3544",
+      "escaped": "\\x1b[1;5D",
+      "protocol": "legacy",
+      "event": {
+        "key": "Left",
+        "mods": [
+          "ctrl"
+        ]
+      }
+    },
+    {
+      "name": "ctrl_shift_right",
+      "hex": "1b5b313b3643",
+      "escaped": "\\x1b[1;6C",
+      "protocol": "legacy",
+      "event": {
+        "key": "Right",
+        "mods": [
+          "shift",
+          "ctrl"
+        ]
+      }
+    },
+    {
+      "name": "utf8_char",
+      "hex": "c3a9",
+      "escaped": "\\xc3\\xa9",
+      "protocol": "legacy",
+      "event": {
+        "key": "é"
+      }
+    },
+    {
+      "name": "kitty_enter",
+      "hex": "1b5b313375",
+      "escaped": "\\x1b[13u",
+      "protocol": "kitty",
+      "event": {
+        "key": "Enter",
+        "kind": "press"
+      }
+    },
+    {
+      "name": "kitty_shift_enter",
+      "hex": "1b5b31333b3275",
+      "escaped": "\\x1b[13;2u",
+      "protocol": "kitty",
+      "event": {
+        "key": "Enter",
+        "mods": [
+          "shift"
+        ],
+        "kind": "press"
+      }
+    },
+    {
+      "name": "kitty_alt_enter",
+      "hex": "1b5b31333b3375",
+      "escaped": "\\x1b[13;3u",
+      "protocol": "kitty",
+      "event": {
+        "key": "Enter",
+        "mods": [
+          "alt"
+        ],
+        "kind": "press"
+      }
+    },
+    {
+      "name": "kitty_ctrl_enter",
+      "hex": "1b5b31333b3575",
+      "escaped": "\\x1b[13;5u",
+      "protocol": "kitty",
+      "event": {
+        "key": "Enter",
+        "mods": [
+          "ctrl"
+        ],
+        "kind": "press"
+      }
+    },
+    {
+      "name": "kitty_escape",
+      "hex": "1b5b323775",
+      "escaped": "\\x1b[27u",
+      "protocol": "kitty",
+      "event": {
+        "key": "Escape",
+        "kind": "press"
+      }
+    },
+    {
+      "name": "kitty_tab",
+      "hex": "1b5b3975",
+      "escaped": "\\x1b[9u",
+      "protocol": "kitty",
+      "event": {
+        "key": "Tab",
+        "kind": "press"
+      }
+    },
+    {
+      "name": "kitty_backspace",
+      "hex": "1b5b31323775",
+      "escaped": "\\x1b[127u",
+      "protocol": "kitty",
+      "event": {
+        "key": "Backspace",
+        "kind": "press"
+      }
+    },
+    {
+      "name": "kitty_a",
+      "hex": "1b5b393775",
+      "escaped": "\\x1b[97u",
+      "protocol": "kitty",
+      "event": {
+        "key": "a",
+        "kind": "press"
+      }
+    },
+    {
+      "name": "kitty_a_repeat",
+      "hex": "1b5b39373b313a3275",
+      "escaped": "\\x1b[97;1:2u",
+      "protocol": "kitty",
+      "event": {
+        "key": "a",
+        "kind": "repeat"
+      }
+    },
+    {
+      "name": "kitty_a_release",
+      "hex": "1b5b39373b313a3375",
+      "escaped": "\\x1b[97;1:3u",
+      "protocol": "kitty",
+      "event": {
+        "key": "a",
+        "kind": "release"
+      }
+    },
+    {
+      "name": "kitty_ctrl_c",
+      "hex": "1b5b39393b3575",
+      "escaped": "\\x1b[99;5u",
+      "protocol": "kitty",
+      "event": {
+        "key": "c",
+        "mods": [
+          "ctrl"
+        ],
+        "kind": "press"
+      }
+    },
+    {
+      "name": "kitty_ctrl_c_release",
+      "hex": "1b5b39393b353a3375",
+      "escaped": "\\x1b[99;5:3u",
+      "protocol": "kitty",
+      "event": {
+        "key": "c",
+        "mods": [
+          "ctrl"
+        ],
+        "kind": "release"
+      }
+    },
+    {
+      "name": "kitty_ctrl_shift_c_alternate",
+      "hex": "1b5b39393a36373b3675",
+      "escaped": "\\x1b[99:67;6u",
+      "protocol": "kitty",
+      "event": {
+        "key": "c",
+        "shifted": "C",
+        "mods": [
+          "shift",
+          "ctrl"
+        ],
+        "kind": "press"
+      }
+    },
+    {
+      "name": "kitty_ctrl_j",
+      "hex": "1b5b3130363b3575",
+      "escaped": "\\x1b[106;5u",
+      "protocol": "kitty",
+      "event": {
+        "key": "j",
+        "mods": [
+          "ctrl"
+        ],
+        "kind": "press"
+      }
+    },
+    {
+      "name": "kitty_left_ctrl_press",
+      "hex": "1b5b35373434323b3575",
+      "escaped": "\\x1b[57442;5u",
+      "protocol": "kitty",
+      "event": {
+        "key": "LeftControl",
+        "mods": [
+          "ctrl"
+        ],
+        "kind": "press"
+      }
+    },
+    {
+      "name": "kitty_left_ctrl_release",
+      "hex": "1b5b35373434323b313a3375",
+      "escaped": "\\x1b[57442;1:3u",
+      "protocol": "kitty",
+      "event": {
+        "key": "LeftControl",
+        "kind": "release"
+      }
+    },
+    {
+      "name": "kitty_up_release",
+      "hex": "1b5b313b313a3341",
+      "escaped": "\\x1b[1;1:3A",
+      "protocol": "kitty",
+      "event": {
+        "key": "Up",
+        "kind": "release"
+      }
+    },
+    {
+      "name": "kitty_f12",
+      "hex": "1b5b32347e",
+      "escaped": "\\x1b[24~",
+      "protocol": "kitty",
+      "event": {
+        "key": "F12",
+        "kind": "press"
+      }
+    },
+    {
+      "name": "kitty_flags_reply",
+      "hex": "1b5b3f313575",
+      "escaped": "\\x1b[?15u",
+      "protocol": "kitty",
+      "event": {
+        "reply": "keyboard_flags",
+        "flags": 15
+      }
+    },
+    {
+      "name": "sgr_left_press",
+      "hex": "1b5b3c303b31303b354d",
+      "escaped": "\\x1b[<0;10;5M",
+      "protocol": "sgr-mouse",
+      "event": {
+        "mouse": "press",
+        "button": "left",
+        "col": 10,
+        "row": 5
+      }
+    },
+    {
+      "name": "sgr_left_release",
+      "hex": "1b5b3c303b31303b356d",
+      "escaped": "\\x1b[<0;10;5m",
+      "protocol": "sgr-mouse",
+      "event": {
+        "mouse": "release",
+        "button": "left",
+        "col": 10,
+        "row": 5
+      }
+    },
+    {
+      "name": "sgr_right_press",
+      "hex": "1b5b3c323b31303b354d",
+      "escaped": "\\x1b[<2;10;5M",
+      "protocol": "sgr-mouse",
+      "event": {
+        "mouse": "press",
+        "button": "right",
+        "col": 10,
+        "row": 5
+      }
+    },
+    {
+      "name": "sgr_shift_left_press",
+      "hex": "1b5b3c343b31303b354d",
+      "escaped": "\\x1b[<4;10;5M",
+      "protocol": "sgr-mouse",
+      "event": {
+        "mouse": "press",
+        "button": "left",
+        "mods": [
+          "shift"
+        ],
+        "col": 10,
+        "row": 5
+      }
+    },
+    {
+      "name": "sgr_left_drag",
+      "hex": "1b5b3c33323b31313b354d",
+      "escaped": "\\x1b[<32;11;5M",
+      "protocol": "sgr-mouse",
+      "event": {
+        "mouse": "drag",
+        "button": "left",
+        "col": 11,
+        "row": 5
+      }
+    },
+    {
+      "name": "sgr_motion",
+      "hex": "1b5b3c33353b31323b364d",
+      "escaped": "\\x1b[<35;12;6M",
+      "protocol": "sgr-mouse",
+      "event": {
+        "mouse": "move",
+        "col": 12,
+        "row": 6
+      }
+    },
+    {
+      "name": "sgr_wheel_up",
+      "hex": "1b5b3c36343b31303b354d",
+      "escaped": "\\x1b[<64;10;5M",
+      "protocol": "sgr-mouse",
+      "event": {
+        "mouse": "scroll_up",
+        "col": 10,
+        "row": 5
+      }
+    },
+    {
+      "name": "sgr_wheel_down",
+      "hex": "1b5b3c36353b31303b354d",
+      "escaped": "\\x1b[<65;10;5M",
+      "protocol": "sgr-mouse",
+      "event": {
+        "mouse": "scroll_down",
+        "col": 10,
+        "row": 5
+      }
+    },
+    {
+      "name": "sgr_ctrl_wheel_up",
+      "hex": "1b5b3c38303b31303b354d",
+      "escaped": "\\x1b[<80;10;5M",
+      "protocol": "sgr-mouse",
+      "event": {
+        "mouse": "scroll_up",
+        "mods": [
+          "ctrl"
+        ],
+        "col": 10,
+        "row": 5
+      }
+    },
+    {
+      "name": "bracketed_paste",
+      "hex": "1b5b3230307e68656c6c6f0a776f726c641b5b3230317e",
+      "escaped": "\\x1b[200~hello\\nworld\\x1b[201~",
+      "protocol": "paste",
+      "event": {
+        "paste": "hello\nworld"
+      }
+    },
+    {
+      "name": "focus_in",
+      "hex": "1b5b49",
+      "escaped": "\\x1b[I",
+      "protocol": "focus",
+      "event": {
+        "focus": true
+      }
+    },
+    {
+      "name": "focus_out",
+      "hex": "1b5b4f",
+      "escaped": "\\x1b[O",
+      "protocol": "focus",
+      "event": {
+        "focus": false
+      }
+    },
+    {
+      "name": "cursor_position_report",
+      "hex": "1b5b32343b383052",
+      "escaped": "\\x1b[24;80R",
+      "protocol": "reply",
+      "event": {
+        "reply": "cursor_position",
+        "row": 24,
+        "col": 80
+      }
+    }
+  ],
+  "outputs": [
+    {
+      "name": "enter_alt_screen",
+      "hex": "1b5b3f3130343968",
+      "escaped": "\\x1b[?1049h"
+    },
+    {
+      "name": "leave_alt_screen",
+      "hex": "1b5b3f313034396c",
+      "escaped": "\\x1b[?1049l"
+    },
+    {
+      "name": "enable_bracketed_paste",
+      "hex": "1b5b3f3230303468",
+      "escaped": "\\x1b[?2004h"
+    },
+    {
+      "name": "disable_bracketed_paste",
+      "hex": "1b5b3f323030346c",
+      "escaped": "\\x1b[?2004l"
+    },
+    {
+      "name": "enable_mouse_sgr",
+      "hex": "1b5b3f31303030681b5b3f31303032681b5b3f31303033681b5b3f3130303668",
+      "escaped": "\\x1b[?1000h\\x1b[?1002h\\x1b[?1003h\\x1b[?1006h"
+    },
+    {
+      "name": "disable_mouse_sgr",
+      "hex": "1b5b3f313030366c1b5b3f313030336c1b5b3f313030326c1b5b3f313030306c",
+      "escaped": "\\x1b[?1006l\\x1b[?1003l\\x1b[?1002l\\x1b[?1000l"
+    },
+    {
+      "name": "enable_focus_change",
+      "hex": "1b5b3f3130303468",
+      "escaped": "\\x1b[?1004h"
+    },
+    {
+      "name": "steady_underscore_cursor",
+      "hex": "1b5b342071",
+      "escaped": "\\x1b[4 q"
+    },
+    {
+      "name": "kitty_push_flags_15",
+      "hex": "1b5b3e313575",
+      "escaped": "\\x1b[>15u"
+    },
+    {
+      "name": "kitty_pop_flags",
+      "hex": "1b5b3c3175",
+      "escaped": "\\x1b[<1u"
+    },
+    {
+      "name": "kitty_query_flags",
+      "hex": "1b5b3f75",
+      "escaped": "\\x1b[?u"
+    },
+    {
+      "name": "sgr_reset",
+      "hex": "1b5b306d",
+      "escaped": "\\x1b[0m"
+    },
+    {
+      "name": "sgr_bold_ansi_red",
+      "hex": "1b5b313b33316d",
+      "escaped": "\\x1b[1;31m"
+    },
+    {
+      "name": "sgr_truecolor_fg",
+      "hex": "1b5b33383b323b3235353b3132383b306d",
+      "escaped": "\\x1b[38;2;255;128;0m"
+    },
+    {
+      "name": "sgr_indexed_bg",
+      "hex": "1b5b34383b353b3233366d",
+      "escaped": "\\x1b[48;5;236m"
+    },
+    {
+      "name": "osc52_copy",
+      "hex": "1b5d35323b633b614756736247383d07",
+      "escaped": "\\x1b]52;c;aGVsbG8=\\x07"
+    },
+    {
+      "name": "osc52_copy_tmux",
+      "hex": "1b50746d75783b1b1b5d35323b633b614756736247383d071b5c",
+      "escaped": "\\x1bPtmux;\\x1b\\x1b]52;c;aGVsbG8=\\x07\\x1b\\\\"
+    }
+  ]
+}

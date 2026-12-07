@@ -1,0 +1,40 @@
+{
+  "type": "search",
+  "query": {
+    "original": "borg agent",
+    "more_results_available": false
+  },
+  "web": {
+    "type": "search",
+    "family_friendly": true,
+    "results": [
+      {
+        "type": "search_result",
+        "title": "borg agent - result 1",
+        "url": "https://example.com/borg-agent/1",
+        "description": "Deterministic mock snippet 1 about borg agent.",
+        "page_age": "2025-01-01T00:00:00",
+        "age": "January 1, 2025",
+        "language": "en"
+      },
+      {
+        "type": "search_result",
+        "title": "borg agent - result 2",
+        "url": "https://example.com/borg-agent/2",
+        "description": "Deterministic mock snippet 2 about borg agent.",
+        "page_age": "2025-01-02T00:00:00",
+        "age": "January 1, 2025",
+        "language": "en"
+      },
+      {
+        "type": "search_result",
+        "title": "borg agent - result 3",
+        "url": "https://example.com/borg-agent/3",
+        "description": "Deterministic mock snippet 3 about borg agent.",
+        "page_age": "2025-01-03T00:00:00",
+        "age": "January 1, 2025",
+        "language": "en"
+      }
+    ]
+  }
+}

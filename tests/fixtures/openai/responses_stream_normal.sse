@@ -1,0 +1,54 @@
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_mock_5afd1469eb032b9920cd8d77","object":"response","created_at":1767225600,"status":"in_progress","error":null,"incomplete_details":null,"instructions":"You are Borg.","model":"gpt-6.1","output":[],"parallel_tool_calls":true,"reasoning":{"effort":"high","summary":"detailed"},"store":false,"tool_choice":"auto","tools":[{"type":"function","name":"exec","description":"Run a command","strict":false,"parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}],"prompt_cache_key":"cache-key-1","usage":null}}
+
+event: response.in_progress
+data: {"type":"response.in_progress","sequence_number":1,"response":{"id":"resp_mock_5afd1469eb032b9920cd8d77","object":"response","created_at":1767225600,"status":"in_progress","error":null,"incomplete_details":null,"instructions":"You are Borg.","model":"gpt-6.1","output":[],"parallel_tool_calls":true,"reasoning":{"effort":"high","summary":"detailed"},"store":false,"tool_choice":"auto","tools":[{"type":"function","name":"exec","description":"Run a command","strict":false,"parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}],"prompt_cache_key":"cache-key-1","usage":null}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"msg_mock_5afd1469eb032b9920cd8d77","type":"message","status":"in_progress","role":"assistant","content":[]}}
+
+event: response.content_part.added
+data: {"type":"response.content_part.added","sequence_number":3,"item_id":"msg_mock_5afd1469eb032b9920cd8d77","output_index":0,"content_index":0,"part":{"type":"output_text","annotations":[],"logprobs":[],"text":""}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":4,"item_id":"msg_mock_5afd1469eb032b9920cd8d77","output_index":0,"content_index":0,"delta":"Hello ","logprobs":[]}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":5,"item_id":"msg_mock_5afd1469eb032b9920cd8d77","output_index":0,"content_index":0,"delta":"from ","logprobs":[]}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":6,"item_id":"msg_mock_5afd1469eb032b9920cd8d77","output_index":0,"content_index":0,"delta":"the ","logprobs":[]}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":7,"item_id":"msg_mock_5afd1469eb032b9920cd8d77","output_index":0,"content_index":0,"delta":"Borg ","logprobs":[]}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":8,"item_id":"msg_mock_5afd1469eb032b9920cd8d77","output_index":0,"content_index":0,"delta":"mock ","logprobs":[]}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":9,"item_id":"msg_mock_5afd1469eb032b9920cd8d77","output_index":0,"content_index":0,"delta":"provider. ","logprobs":[]}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":10,"item_id":"msg_mock_5afd1469eb032b9920cd8d77","output_index":0,"content_index":0,"delta":"This ","logprobs":[]}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":11,"item_id":"msg_mock_5afd1469eb032b9920cd8d77","output_index":0,"content_index":0,"delta":"reply ","logprobs":[]}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":12,"item_id":"msg_mock_5afd1469eb032b9920cd8d77","output_index":0,"content_index":0,"delta":"is ","logprobs":[]}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":13,"item_id":"msg_mock_5afd1469eb032b9920cd8d77","output_index":0,"content_index":0,"delta":"deterministic.","logprobs":[]}
+
+event: response.output_text.done
+data: {"type":"response.output_text.done","sequence_number":14,"item_id":"msg_mock_5afd1469eb032b9920cd8d77","output_index":0,"content_index":0,"text":"Hello from the Borg mock provider. This reply is deterministic.","logprobs":[]}
+
+event: response.content_part.done
+data: {"type":"response.content_part.done","sequence_number":15,"item_id":"msg_mock_5afd1469eb032b9920cd8d77","output_index":0,"content_index":0,"part":{"type":"output_text","annotations":[],"logprobs":[],"text":"Hello from the Borg mock provider. This reply is deterministic."}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":16,"output_index":0,"item":{"id":"msg_mock_5afd1469eb032b9920cd8d77","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","annotations":[],"logprobs":[],"text":"Hello from the Borg mock provider. This reply is deterministic."}]}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":17,"response":{"id":"resp_mock_5afd1469eb032b9920cd8d77","object":"response","created_at":1767225600,"status":"completed","error":null,"incomplete_details":null,"instructions":"You are Borg.","model":"gpt-6.1","output":[{"id":"msg_mock_5afd1469eb032b9920cd8d77","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","annotations":[],"logprobs":[],"text":"Hello from the Borg mock provider. This reply is deterministic."}]}],"parallel_tool_calls":true,"reasoning":{"effort":"high","summary":"detailed"},"store":false,"tool_choice":"auto","tools":[{"type":"function","name":"exec","description":"Run a command","strict":false,"parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}],"prompt_cache_key":"cache-key-1","usage":{"input_tokens":62,"input_tokens_details":{"cached_tokens":0},"output_tokens":60,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":122}}}
+

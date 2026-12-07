@@ -1,0 +1,57 @@
+{
+  "apns_unregistered": {
+    "status": 403,
+    "headers": {
+      "apns-id": "71D22984-5B2D-D193-1038-354CE192FC83"
+    },
+    "body": {
+      "reason": "InvalidProviderToken"
+    }
+  },
+  "apns_bad_device_token": {
+    "status": 400,
+    "headers": {
+      "apns-id": "8A548F0B-F404-D759-7B0D-AE692A647C2A"
+    },
+    "body": {
+      "reason": "BadDeviceToken"
+    }
+  },
+  "apns_missing_provider_token": {
+    "status": 403,
+    "headers": {
+      "apns-id": "87CAE096-EFF4-21D8-4C91-1AB81FB99AB0"
+    },
+    "body": {
+      "reason": "MissingProviderToken"
+    }
+  },
+  "fcm_unregistered": {
+    "status": 404,
+    "headers": {},
+    "body": {
+      "error": {
+        "code": 404,
+        "message": "Requested entity was not found.",
+        "status": "NOT_FOUND",
+        "details": [
+          {
+            "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError",
+            "errorCode": "UNREGISTERED"
+          }
+        ]
+      }
+    }
+  },
+  "fcm_unauthenticated": {
+    "status": 401,
+    "headers": {},
+    "body": {
+      "error": {
+        "code": 401,
+        "message": "Request had invalid authentication credentials.",
+        "status": "UNAUTHENTICATED"
+      }
+    }
+  }
+}

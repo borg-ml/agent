@@ -1,0 +1,66 @@
+{
+  "brave.json": {
+    "method": "GET",
+    "path": "/res/v1/web/search?q=borg+agent&count=3&result_filter=web",
+    "headers": {
+      "x-subscription-token": "brave-mock",
+      "accept": "application/json"
+    },
+    "body": null
+  },
+  "exa.json": {
+    "method": "POST",
+    "path": "/search",
+    "headers": {
+      "x-api-key": "exa-mock"
+    },
+    "body": {
+      "query": "borg agent",
+      "numResults": 3,
+      "contents": {
+        "highlights": true
+      }
+    }
+  },
+  "tavily.json": {
+    "method": "POST",
+    "path": "/search",
+    "headers": {
+      "authorization": "Bearer tvly-mock"
+    },
+    "body": {
+      "query": "borg agent",
+      "max_results": 3
+    }
+  },
+  "firecrawl.json": {
+    "method": "POST",
+    "path": "/v2/search",
+    "headers": {
+      "authorization": "Bearer fc-mock"
+    },
+    "body": {
+      "query": "borg agent",
+      "limit": 3,
+      "sources": [
+        "web"
+      ],
+      "highlights": true
+    }
+  },
+  "parallel.json": {
+    "method": "POST",
+    "path": "/v1/search",
+    "headers": {
+      "x-api-key": "par-mock"
+    },
+    "body": {
+      "objective": "borg agent",
+      "search_queries": [
+        "borg agent"
+      ],
+      "mode": "turbo",
+      "max_chars_total": 6000
+    }
+  }
+}
