@@ -5598,35 +5598,40 @@ pub struct Message<a> {
     pub nesting_limit: u64
 }
 
+fn validate_header(buf: &[u8]) -> Status!() {
+    n := buf.len();
+    if n < 8 {
+        return Status::ERR_TRUNCATED;
+    }
+    count := rd32(buf, 0) + 1;
+    if count > MAX_SEGMENTS {
+        return Status::ERR_LIMIT;
+    }
+    header := (4 * (count + 1) + 7) / 8 * 8;
+    if n < header {
+        return Status::ERR_TRUNCATED;
+    }
+    mut total: u64 = header;
+    for i in count {
+        words := rd32(buf, 4 + 4 * i);
+        if total + words * 8 > n {
+            return Status::ERR_TRUNCATED;
+        }
+        total += words * 8;
+    }
+    if total != n {
+        return Status::ERR_FORMAT;
+    }
+    if rd32(buf, 4) == 0 {
+        return Status::ERR_BOUNDS;
+    }
+    return ();
+}
+
 impl<a> Message<a> {
     // Parses the standard segment table (no copy).
     pub fn parse(buf: &a [u8]) -> Status!Message<a> {
-        n := buf.len();
-        if n < 8 {
-            return Status::ERR_TRUNCATED;
-        }
-        count := rd32(buf, 0) + 1;
-        if count > MAX_SEGMENTS {
-            return Status::ERR_LIMIT;
-        }
-        header := (4 * (count + 1) + 7) / 8 * 8;
-        if n < header {
-            return Status::ERR_TRUNCATED;
-        }
-        mut total: u64 = header;
-        for i in count {
-            words := rd32(buf, 4 + 4 * i);
-            if total + words * 8 > n {
-                return Status::ERR_TRUNCATED;
-            }
-            total += words * 8;
-        }
-        if total != n {
-            return Status::ERR_FORMAT;
-        }
-        if rd32(buf, 4) == 0 {
-            return Status::ERR_BOUNDS;
-        }
+        validate_header(buf)?;
         return Message { buf: buf, traversal_limit_words: TRAVERSAL_LIMIT_WORDS, nesting_limit: NESTING_LIMIT };
     }
 
@@ -6023,9 +6028,10 @@ pub fn frame_check(kind: u64, lane: u64, len: u64) -> Status!() {
     return ();
 }
 
-fn check_message<a>(bytes: &a [u8], desc: u64) -> Status!() {
-    m := Message::parse(bytes)?;
-    return m.validate(desc);
+fn check_message(bytes: &[u8], desc: u64) -> Status!() {
+    validate_header(bytes)?;
+    mut w := Walk { buf: bytes, nesting: NESTING_LIMIT, left: TRAVERSAL_LIMIT_WORDS };
+    return w.walk_struct(0, 0, desc, 0);
 }
 
 // Checks kind/lane/size, parses and validates a frame body; returns the zero-copy message.
@@ -6405,7 +6411,7 @@ def grail_enum_value(model, ename, i):
     e = model.enums[ename]
     if e.get("closed"):
         return f"{ename}::{pascal(e['values'][i])}"
-    return f"{upper(ename)}_{upper(e['values'][i])}"
+    return f"{ename}({upper(ename)}_{upper(e['values'][i])})"
 
 
 def grail_scalar_type(model, f):
@@ -6439,6 +6445,7 @@ def gen_grail(model, vecs):
 // Zero-dependency Grail 0.4.0 module: zero-copy readers over `&[u8]`, arena builders writing
 // `u8[]`, standard packing, traversal and nesting limits, far pointers and UTF-8 validation.
 module borg_proto;
+use strings;
 
 pub const PROTO_VERSION: u64 = {model.version};
 pub const MAX_FRAME_PAYLOAD: u64 = {model.max_payload};
@@ -6463,7 +6470,7 @@ const BULK_LANE: u64 = {model.lanes.index("l3Bulk")};
         else:
             w(f"// Open enum: readers keep unknown values.\npub distinct {n} = u16;")
             for i, v in enumerate(e["values"]):
-                w(f"pub const {upper(n)}_{upper(v)}: {n} = {n}({i});")
+                w(f"pub const {upper(n)}_{upper(v)}: u16 = {i};")
             w("")
     w("pub enum Kind: u8 {")
     w(",\n".join(f"    {m.name} = {m.kind}" for m in model.messages))

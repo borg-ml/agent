@@ -4,6 +4,7 @@
 // Zero-dependency Grail 0.4.0 module: zero-copy readers over `&[u8]`, arena builders writing
 // `u8[]`, standard packing, traversal and nesting limits, far pointers and UTF-8 validation.
 module borg_proto;
+use strings;
 
 pub const PROTO_VERSION: u64 = 2;
 pub const MAX_FRAME_PAYLOAD: u64 = 65535;
@@ -32,8 +33,8 @@ pub enum Status: i32 {
 
 // Open enum: readers keep unknown values.
 pub distinct Direction = u16;
-pub const DIRECTION_CLIENT_TO_DAEMON: Direction = Direction(0);
-pub const DIRECTION_DAEMON_TO_CLIENT: Direction = Direction(1);
+pub const DIRECTION_CLIENT_TO_DAEMON: u16 = 0;
+pub const DIRECTION_DAEMON_TO_CLIENT: u16 = 1;
 
 // Closed enum.
 pub enum Lane: u8 {
@@ -45,143 +46,143 @@ pub enum Lane: u8 {
 
 // Open enum: readers keep unknown values.
 pub distinct Platform = u16;
-pub const PLATFORM_UNKNOWN: Platform = Platform(0);
-pub const PLATFORM_IOS: Platform = Platform(1);
-pub const PLATFORM_ANDROID: Platform = Platform(2);
-pub const PLATFORM_WEB: Platform = Platform(3);
-pub const PLATFORM_DESKTOP: Platform = Platform(4);
-pub const PLATFORM_TUI: Platform = Platform(5);
+pub const PLATFORM_UNKNOWN: u16 = 0;
+pub const PLATFORM_IOS: u16 = 1;
+pub const PLATFORM_ANDROID: u16 = 2;
+pub const PLATFORM_WEB: u16 = 3;
+pub const PLATFORM_DESKTOP: u16 = 4;
+pub const PLATFORM_TUI: u16 = 5;
 
 // Open enum: readers keep unknown values.
 pub distinct TurnState = u16;
-pub const TURN_STATE_IDLE: TurnState = TurnState(0);
-pub const TURN_STATE_QUEUED: TurnState = TurnState(1);
-pub const TURN_STATE_RUNNING: TurnState = TurnState(2);
-pub const TURN_STATE_AWAITING_APPROVAL: TurnState = TurnState(3);
-pub const TURN_STATE_AWAITING_INPUT: TurnState = TurnState(4);
-pub const TURN_STATE_CANCELLING: TurnState = TurnState(5);
-pub const TURN_STATE_COMPLETED: TurnState = TurnState(6);
-pub const TURN_STATE_FAILED: TurnState = TurnState(7);
-pub const TURN_STATE_CANCELLED: TurnState = TurnState(8);
+pub const TURN_STATE_IDLE: u16 = 0;
+pub const TURN_STATE_QUEUED: u16 = 1;
+pub const TURN_STATE_RUNNING: u16 = 2;
+pub const TURN_STATE_AWAITING_APPROVAL: u16 = 3;
+pub const TURN_STATE_AWAITING_INPUT: u16 = 4;
+pub const TURN_STATE_CANCELLING: u16 = 5;
+pub const TURN_STATE_COMPLETED: u16 = 6;
+pub const TURN_STATE_FAILED: u16 = 7;
+pub const TURN_STATE_CANCELLED: u16 = 8;
 
 // Open enum: readers keep unknown values.
 pub distinct ToolStatus = u16;
-pub const TOOL_STATUS_PENDING: ToolStatus = ToolStatus(0);
-pub const TOOL_STATUS_RUNNING: ToolStatus = ToolStatus(1);
-pub const TOOL_STATUS_SUCCEEDED: ToolStatus = ToolStatus(2);
-pub const TOOL_STATUS_FAILED: ToolStatus = ToolStatus(3);
-pub const TOOL_STATUS_CANCELLED: ToolStatus = ToolStatus(4);
+pub const TOOL_STATUS_PENDING: u16 = 0;
+pub const TOOL_STATUS_RUNNING: u16 = 1;
+pub const TOOL_STATUS_SUCCEEDED: u16 = 2;
+pub const TOOL_STATUS_FAILED: u16 = 3;
+pub const TOOL_STATUS_CANCELLED: u16 = 4;
 
 // Open enum: readers keep unknown values.
 pub distinct RiskLevel = u16;
-pub const RISK_LEVEL_LOW: RiskLevel = RiskLevel(0);
-pub const RISK_LEVEL_MEDIUM: RiskLevel = RiskLevel(1);
-pub const RISK_LEVEL_HIGH: RiskLevel = RiskLevel(2);
-pub const RISK_LEVEL_CRITICAL: RiskLevel = RiskLevel(3);
+pub const RISK_LEVEL_LOW: u16 = 0;
+pub const RISK_LEVEL_MEDIUM: u16 = 1;
+pub const RISK_LEVEL_HIGH: u16 = 2;
+pub const RISK_LEVEL_CRITICAL: u16 = 3;
 
 // Open enum: readers keep unknown values.
 pub distinct ApprovalDecision = u16;
-pub const APPROVAL_DECISION_UNSPECIFIED: ApprovalDecision = ApprovalDecision(0);
-pub const APPROVAL_DECISION_APPROVE_ONCE: ApprovalDecision = ApprovalDecision(1);
-pub const APPROVAL_DECISION_APPROVE_SESSION: ApprovalDecision = ApprovalDecision(2);
-pub const APPROVAL_DECISION_DENY: ApprovalDecision = ApprovalDecision(3);
+pub const APPROVAL_DECISION_UNSPECIFIED: u16 = 0;
+pub const APPROVAL_DECISION_APPROVE_ONCE: u16 = 1;
+pub const APPROVAL_DECISION_APPROVE_SESSION: u16 = 2;
+pub const APPROVAL_DECISION_DENY: u16 = 3;
 
 // Open enum: readers keep unknown values.
 pub distinct DictationState = u16;
-pub const DICTATION_STATE_IDLE: DictationState = DictationState(0);
-pub const DICTATION_STATE_LISTENING: DictationState = DictationState(1);
-pub const DICTATION_STATE_TRANSCRIBING: DictationState = DictationState(2);
-pub const DICTATION_STATE_DONE: DictationState = DictationState(3);
-pub const DICTATION_STATE_ERROR: DictationState = DictationState(4);
+pub const DICTATION_STATE_IDLE: u16 = 0;
+pub const DICTATION_STATE_LISTENING: u16 = 1;
+pub const DICTATION_STATE_TRANSCRIBING: u16 = 2;
+pub const DICTATION_STATE_DONE: u16 = 3;
+pub const DICTATION_STATE_ERROR: u16 = 4;
 
 // Open enum: readers keep unknown values.
 pub distinct HealthState = u16;
-pub const HEALTH_STATE_CONNECTED: HealthState = HealthState(0);
-pub const HEALTH_STATE_DEGRADED: HealthState = HealthState(1);
-pub const HEALTH_STATE_RECONNECTING: HealthState = HealthState(2);
-pub const HEALTH_STATE_OFFLINE: HealthState = HealthState(3);
+pub const HEALTH_STATE_CONNECTED: u16 = 0;
+pub const HEALTH_STATE_DEGRADED: u16 = 1;
+pub const HEALTH_STATE_RECONNECTING: u16 = 2;
+pub const HEALTH_STATE_OFFLINE: u16 = 3;
 
 // Open enum: readers keep unknown values.
 pub distinct NoticeLevel = u16;
-pub const NOTICE_LEVEL_INFO: NoticeLevel = NoticeLevel(0);
-pub const NOTICE_LEVEL_WARNING: NoticeLevel = NoticeLevel(1);
-pub const NOTICE_LEVEL_ERROR: NoticeLevel = NoticeLevel(2);
+pub const NOTICE_LEVEL_INFO: u16 = 0;
+pub const NOTICE_LEVEL_WARNING: u16 = 1;
+pub const NOTICE_LEVEL_ERROR: u16 = 2;
 
 // Open enum: readers keep unknown values.
 pub distinct GoalAction = u16;
-pub const GOAL_ACTION_UNSPECIFIED: GoalAction = GoalAction(0);
-pub const GOAL_ACTION_SET: GoalAction = GoalAction(1);
-pub const GOAL_ACTION_PAUSE: GoalAction = GoalAction(2);
-pub const GOAL_ACTION_RESUME: GoalAction = GoalAction(3);
-pub const GOAL_ACTION_COMPLETE: GoalAction = GoalAction(4);
-pub const GOAL_ACTION_ABANDON: GoalAction = GoalAction(5);
+pub const GOAL_ACTION_UNSPECIFIED: u16 = 0;
+pub const GOAL_ACTION_SET: u16 = 1;
+pub const GOAL_ACTION_PAUSE: u16 = 2;
+pub const GOAL_ACTION_RESUME: u16 = 3;
+pub const GOAL_ACTION_COMPLETE: u16 = 4;
+pub const GOAL_ACTION_ABANDON: u16 = 5;
 
 // Open enum: readers keep unknown values.
 pub distinct PlanItemStatus = u16;
-pub const PLAN_ITEM_STATUS_PENDING: PlanItemStatus = PlanItemStatus(0);
-pub const PLAN_ITEM_STATUS_IN_PROGRESS: PlanItemStatus = PlanItemStatus(1);
-pub const PLAN_ITEM_STATUS_BLOCKED: PlanItemStatus = PlanItemStatus(2);
-pub const PLAN_ITEM_STATUS_AWAITING_REVIEW: PlanItemStatus = PlanItemStatus(3);
-pub const PLAN_ITEM_STATUS_COMPLETED: PlanItemStatus = PlanItemStatus(4);
+pub const PLAN_ITEM_STATUS_PENDING: u16 = 0;
+pub const PLAN_ITEM_STATUS_IN_PROGRESS: u16 = 1;
+pub const PLAN_ITEM_STATUS_BLOCKED: u16 = 2;
+pub const PLAN_ITEM_STATUS_AWAITING_REVIEW: u16 = 3;
+pub const PLAN_ITEM_STATUS_COMPLETED: u16 = 4;
 
 // Open enum: readers keep unknown values.
 pub distinct PushProvider = u16;
-pub const PUSH_PROVIDER_UNSPECIFIED: PushProvider = PushProvider(0);
-pub const PUSH_PROVIDER_APNS: PushProvider = PushProvider(1);
-pub const PUSH_PROVIDER_FCM: PushProvider = PushProvider(2);
-pub const PUSH_PROVIDER_WEB_PUSH: PushProvider = PushProvider(3);
+pub const PUSH_PROVIDER_UNSPECIFIED: u16 = 0;
+pub const PUSH_PROVIDER_APNS: u16 = 1;
+pub const PUSH_PROVIDER_FCM: u16 = 2;
+pub const PUSH_PROVIDER_WEB_PUSH: u16 = 3;
 
 // Open enum: readers keep unknown values.
 pub distinct CaptureKind = u16;
-pub const CAPTURE_KIND_UNSPECIFIED: CaptureKind = CaptureKind(0);
-pub const CAPTURE_KIND_SCREENSHOT: CaptureKind = CaptureKind(1);
-pub const CAPTURE_KIND_CLIPBOARD: CaptureKind = CaptureKind(2);
-pub const CAPTURE_KIND_FILE: CaptureKind = CaptureKind(3);
-pub const CAPTURE_KIND_CAMERA: CaptureKind = CaptureKind(4);
-pub const CAPTURE_KIND_SELECTION: CaptureKind = CaptureKind(5);
+pub const CAPTURE_KIND_UNSPECIFIED: u16 = 0;
+pub const CAPTURE_KIND_SCREENSHOT: u16 = 1;
+pub const CAPTURE_KIND_CLIPBOARD: u16 = 2;
+pub const CAPTURE_KIND_FILE: u16 = 3;
+pub const CAPTURE_KIND_CAMERA: u16 = 4;
+pub const CAPTURE_KIND_SELECTION: u16 = 5;
 
 // Open enum: readers keep unknown values.
 pub distinct DeltaOp = u16;
-pub const DELTA_OP_UNSPECIFIED: DeltaOp = DeltaOp(0);
-pub const DELTA_OP_APPEND_TEXT: DeltaOp = DeltaOp(1);
-pub const DELTA_OP_REPLACE: DeltaOp = DeltaOp(2);
-pub const DELTA_OP_SET_TOOL_STATUS: DeltaOp = DeltaOp(3);
+pub const DELTA_OP_UNSPECIFIED: u16 = 0;
+pub const DELTA_OP_APPEND_TEXT: u16 = 1;
+pub const DELTA_OP_REPLACE: u16 = 2;
+pub const DELTA_OP_SET_TOOL_STATUS: u16 = 3;
 
 // Open enum: readers keep unknown values.
 pub distinct AckStatus = u16;
-pub const ACK_STATUS_ACCEPTED: AckStatus = AckStatus(0);
-pub const ACK_STATUS_DUPLICATE: AckStatus = AckStatus(1);
-pub const ACK_STATUS_REJECTED: AckStatus = AckStatus(2);
+pub const ACK_STATUS_ACCEPTED: u16 = 0;
+pub const ACK_STATUS_DUPLICATE: u16 = 1;
+pub const ACK_STATUS_REJECTED: u16 = 2;
 
 // Open enum: readers keep unknown values.
 pub distinct ResyncReason = u16;
-pub const RESYNC_REASON_UNSPECIFIED: ResyncReason = ResyncReason(0);
-pub const RESYNC_REASON_SEQ_GAP: ResyncReason = ResyncReason(1);
-pub const RESYNC_REASON_BUFFER_OVERFLOW: ResyncReason = ResyncReason(2);
-pub const RESYNC_REASON_SCHEMA_CHANGE: ResyncReason = ResyncReason(3);
-pub const RESYNC_REASON_SERVER_RESTART: ResyncReason = ResyncReason(4);
+pub const RESYNC_REASON_UNSPECIFIED: u16 = 0;
+pub const RESYNC_REASON_SEQ_GAP: u16 = 1;
+pub const RESYNC_REASON_BUFFER_OVERFLOW: u16 = 2;
+pub const RESYNC_REASON_SCHEMA_CHANGE: u16 = 3;
+pub const RESYNC_REASON_SERVER_RESTART: u16 = 4;
 
 // Open enum: readers keep unknown values.
 pub distinct WakeReason = u16;
-pub const WAKE_REASON_UNSPECIFIED: WakeReason = WakeReason(0);
-pub const WAKE_REASON_APPROVAL_NEEDED: WakeReason = WakeReason(1);
-pub const WAKE_REASON_QUESTION: WakeReason = WakeReason(2);
-pub const WAKE_REASON_TURN_COMPLETED: WakeReason = WakeReason(3);
-pub const WAKE_REASON_TURN_FAILED: WakeReason = WakeReason(4);
-pub const WAKE_REASON_MENTION: WakeReason = WakeReason(5);
+pub const WAKE_REASON_UNSPECIFIED: u16 = 0;
+pub const WAKE_REASON_APPROVAL_NEEDED: u16 = 1;
+pub const WAKE_REASON_QUESTION: u16 = 2;
+pub const WAKE_REASON_TURN_COMPLETED: u16 = 3;
+pub const WAKE_REASON_TURN_FAILED: u16 = 4;
+pub const WAKE_REASON_MENTION: u16 = 5;
 
 // Open enum: readers keep unknown values.
 pub distinct ErrorCode = u16;
-pub const ERROR_CODE_UNSPECIFIED: ErrorCode = ErrorCode(0);
-pub const ERROR_CODE_UNSUPPORTED_VERSION: ErrorCode = ErrorCode(1);
-pub const ERROR_CODE_MALFORMED: ErrorCode = ErrorCode(2);
-pub const ERROR_CODE_LANE_VIOLATION: ErrorCode = ErrorCode(3);
-pub const ERROR_CODE_TOO_LARGE: ErrorCode = ErrorCode(4);
-pub const ERROR_CODE_UNKNOWN_KIND: ErrorCode = ErrorCode(5);
-pub const ERROR_CODE_UNAUTHORIZED: ErrorCode = ErrorCode(6);
-pub const ERROR_CODE_RATE_LIMITED: ErrorCode = ErrorCode(7);
-pub const ERROR_CODE_INVALID_TOKEN: ErrorCode = ErrorCode(8);
-pub const ERROR_CODE_INTERNAL: ErrorCode = ErrorCode(9);
+pub const ERROR_CODE_UNSPECIFIED: u16 = 0;
+pub const ERROR_CODE_UNSUPPORTED_VERSION: u16 = 1;
+pub const ERROR_CODE_MALFORMED: u16 = 2;
+pub const ERROR_CODE_LANE_VIOLATION: u16 = 3;
+pub const ERROR_CODE_TOO_LARGE: u16 = 4;
+pub const ERROR_CODE_UNKNOWN_KIND: u16 = 5;
+pub const ERROR_CODE_UNAUTHORIZED: u16 = 6;
+pub const ERROR_CODE_RATE_LIMITED: u16 = 7;
+pub const ERROR_CODE_INVALID_TOKEN: u16 = 8;
+pub const ERROR_CODE_INTERNAL: u16 = 9;
 
 pub enum Kind: u8 {
     Hello = 1,
@@ -572,35 +573,40 @@ pub struct Message<a> {
     pub nesting_limit: u64
 }
 
+fn validate_header(buf: &[u8]) -> Status!() {
+    n := buf.len();
+    if n < 8 {
+        return Status::ERR_TRUNCATED;
+    }
+    count := rd32(buf, 0) + 1;
+    if count > MAX_SEGMENTS {
+        return Status::ERR_LIMIT;
+    }
+    header := (4 * (count + 1) + 7) / 8 * 8;
+    if n < header {
+        return Status::ERR_TRUNCATED;
+    }
+    mut total: u64 = header;
+    for i in count {
+        words := rd32(buf, 4 + 4 * i);
+        if total + words * 8 > n {
+            return Status::ERR_TRUNCATED;
+        }
+        total += words * 8;
+    }
+    if total != n {
+        return Status::ERR_FORMAT;
+    }
+    if rd32(buf, 4) == 0 {
+        return Status::ERR_BOUNDS;
+    }
+    return ();
+}
+
 impl<a> Message<a> {
     // Parses the standard segment table (no copy).
     pub fn parse(buf: &a [u8]) -> Status!Message<a> {
-        n := buf.len();
-        if n < 8 {
-            return Status::ERR_TRUNCATED;
-        }
-        count := rd32(buf, 0) + 1;
-        if count > MAX_SEGMENTS {
-            return Status::ERR_LIMIT;
-        }
-        header := (4 * (count + 1) + 7) / 8 * 8;
-        if n < header {
-            return Status::ERR_TRUNCATED;
-        }
-        mut total: u64 = header;
-        for i in count {
-            words := rd32(buf, 4 + 4 * i);
-            if total + words * 8 > n {
-                return Status::ERR_TRUNCATED;
-            }
-            total += words * 8;
-        }
-        if total != n {
-            return Status::ERR_FORMAT;
-        }
-        if rd32(buf, 4) == 0 {
-            return Status::ERR_BOUNDS;
-        }
+        validate_header(buf)?;
         return Message { buf: buf, traversal_limit_words: TRAVERSAL_LIMIT_WORDS, nesting_limit: NESTING_LIMIT };
     }
 
@@ -997,9 +1003,10 @@ pub fn frame_check(kind: u64, lane: u64, len: u64) -> Status!() {
     return ();
 }
 
-fn check_message<a>(bytes: &a [u8], desc: u64) -> Status!() {
-    m := Message::parse(bytes)?;
-    return m.validate(desc);
+fn check_message(bytes: &[u8], desc: u64) -> Status!() {
+    validate_header(bytes)?;
+    mut w := Walk { buf: bytes, nesting: NESTING_LIMIT, left: TRAVERSAL_LIMIT_WORDS };
+    return w.walk_struct(0, 0, desc, 0);
 }
 
 // Checks kind/lane/size, parses and validates a frame body; returns the zero-copy message.
@@ -2345,151 +2352,151 @@ pub struct MessageInfo {
 
 pub fn message_info(kind: u64) -> MessageInfo? {
     if kind == 1 {
-        return Some(MessageInfo { kind: Kind::Hello, name: "Hello", lane: Lane::L0Control, mutating: false, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_HELLO });
+        return Some(MessageInfo { kind: Kind::Hello, name: "Hello", lane: Lane::L0Control, mutating: false, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_HELLO });
     }
     if kind == 2 {
-        return Some(MessageInfo { kind: Kind::SubscribeSession, name: "SubscribeSession", lane: Lane::L0Control, mutating: false, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_SUBSCRIBE_SESSION });
+        return Some(MessageInfo { kind: Kind::SubscribeSession, name: "SubscribeSession", lane: Lane::L0Control, mutating: false, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_SUBSCRIBE_SESSION });
     }
     if kind == 3 {
-        return Some(MessageInfo { kind: Kind::FocusSession, name: "FocusSession", lane: Lane::L0Control, mutating: false, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_FOCUS_SESSION });
+        return Some(MessageInfo { kind: Kind::FocusSession, name: "FocusSession", lane: Lane::L0Control, mutating: false, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_FOCUS_SESSION });
     }
     if kind == 4 {
-        return Some(MessageInfo { kind: Kind::SendPrompt, name: "SendPrompt", lane: Lane::L1Focused, mutating: true, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_SEND_PROMPT });
+        return Some(MessageInfo { kind: Kind::SendPrompt, name: "SendPrompt", lane: Lane::L1Focused, mutating: true, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_SEND_PROMPT });
     }
     if kind == 5 {
-        return Some(MessageInfo { kind: Kind::SteerTurn, name: "SteerTurn", lane: Lane::L0Control, mutating: true, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_STEER_TURN });
+        return Some(MessageInfo { kind: Kind::SteerTurn, name: "SteerTurn", lane: Lane::L0Control, mutating: true, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_STEER_TURN });
     }
     if kind == 6 {
-        return Some(MessageInfo { kind: Kind::CancelTurn, name: "CancelTurn", lane: Lane::L0Control, mutating: true, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_CANCEL_TURN });
+        return Some(MessageInfo { kind: Kind::CancelTurn, name: "CancelTurn", lane: Lane::L0Control, mutating: true, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_CANCEL_TURN });
     }
     if kind == 7 {
-        return Some(MessageInfo { kind: Kind::ApproveAction, name: "ApproveAction", lane: Lane::L0Control, mutating: true, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_APPROVE_ACTION });
+        return Some(MessageInfo { kind: Kind::ApproveAction, name: "ApproveAction", lane: Lane::L0Control, mutating: true, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_APPROVE_ACTION });
     }
     if kind == 8 {
-        return Some(MessageInfo { kind: Kind::AnswerQuestion, name: "AnswerQuestion", lane: Lane::L1Focused, mutating: true, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_ANSWER_QUESTION });
+        return Some(MessageInfo { kind: Kind::AnswerQuestion, name: "AnswerQuestion", lane: Lane::L1Focused, mutating: true, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_ANSWER_QUESTION });
     }
     if kind == 9 {
-        return Some(MessageInfo { kind: Kind::ProvideSecret, name: "ProvideSecret", lane: Lane::L0Control, mutating: true, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_PROVIDE_SECRET });
+        return Some(MessageInfo { kind: Kind::ProvideSecret, name: "ProvideSecret", lane: Lane::L0Control, mutating: true, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_PROVIDE_SECRET });
     }
     if kind == 10 {
-        return Some(MessageInfo { kind: Kind::UndoTo, name: "UndoTo", lane: Lane::L1Focused, mutating: true, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_UNDO_TO });
+        return Some(MessageInfo { kind: Kind::UndoTo, name: "UndoTo", lane: Lane::L1Focused, mutating: true, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_UNDO_TO });
     }
     if kind == 11 {
-        return Some(MessageInfo { kind: Kind::RedoTo, name: "RedoTo", lane: Lane::L1Focused, mutating: true, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_REDO_TO });
+        return Some(MessageInfo { kind: Kind::RedoTo, name: "RedoTo", lane: Lane::L1Focused, mutating: true, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_REDO_TO });
     }
     if kind == 12 {
-        return Some(MessageInfo { kind: Kind::ForkSession, name: "ForkSession", lane: Lane::L1Focused, mutating: true, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_FORK_SESSION });
+        return Some(MessageInfo { kind: Kind::ForkSession, name: "ForkSession", lane: Lane::L1Focused, mutating: true, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_FORK_SESSION });
     }
     if kind == 13 {
-        return Some(MessageInfo { kind: Kind::SpawnSubagent, name: "SpawnSubagent", lane: Lane::L1Focused, mutating: true, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_SPAWN_SUBAGENT });
+        return Some(MessageInfo { kind: Kind::SpawnSubagent, name: "SpawnSubagent", lane: Lane::L1Focused, mutating: true, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_SPAWN_SUBAGENT });
     }
     if kind == 14 {
-        return Some(MessageInfo { kind: Kind::ControlGoal, name: "ControlGoal", lane: Lane::L1Focused, mutating: true, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_CONTROL_GOAL });
+        return Some(MessageInfo { kind: Kind::ControlGoal, name: "ControlGoal", lane: Lane::L1Focused, mutating: true, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_CONTROL_GOAL });
     }
     if kind == 15 {
-        return Some(MessageInfo { kind: Kind::UpdatePlan, name: "UpdatePlan", lane: Lane::L1Focused, mutating: true, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_UPDATE_PLAN });
+        return Some(MessageInfo { kind: Kind::UpdatePlan, name: "UpdatePlan", lane: Lane::L1Focused, mutating: true, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_UPDATE_PLAN });
     }
     if kind == 16 {
-        return Some(MessageInfo { kind: Kind::StartBlobUpload, name: "StartBlobUpload", lane: Lane::L3Bulk, mutating: true, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_START_BLOB_UPLOAD });
+        return Some(MessageInfo { kind: Kind::StartBlobUpload, name: "StartBlobUpload", lane: Lane::L3Bulk, mutating: true, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_START_BLOB_UPLOAD });
     }
     if kind == 17 {
-        return Some(MessageInfo { kind: Kind::BlobChunkCmd, name: "BlobChunkCmd", lane: Lane::L3Bulk, mutating: true, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_BLOB_CHUNK_CMD });
+        return Some(MessageInfo { kind: Kind::BlobChunkCmd, name: "BlobChunkCmd", lane: Lane::L3Bulk, mutating: true, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_BLOB_CHUNK_CMD });
     }
     if kind == 18 {
-        return Some(MessageInfo { kind: Kind::FinishBlobUpload, name: "FinishBlobUpload", lane: Lane::L3Bulk, mutating: true, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_FINISH_BLOB_UPLOAD });
+        return Some(MessageInfo { kind: Kind::FinishBlobUpload, name: "FinishBlobUpload", lane: Lane::L3Bulk, mutating: true, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_FINISH_BLOB_UPLOAD });
     }
     if kind == 19 {
-        return Some(MessageInfo { kind: Kind::RequestBlob, name: "RequestBlob", lane: Lane::L3Bulk, mutating: false, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_REQUEST_BLOB });
+        return Some(MessageInfo { kind: Kind::RequestBlob, name: "RequestBlob", lane: Lane::L3Bulk, mutating: false, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_REQUEST_BLOB });
     }
     if kind == 20 {
-        return Some(MessageInfo { kind: Kind::TranscribeAudio, name: "TranscribeAudio", lane: Lane::L1Focused, mutating: true, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_TRANSCRIBE_AUDIO });
+        return Some(MessageInfo { kind: Kind::TranscribeAudio, name: "TranscribeAudio", lane: Lane::L1Focused, mutating: true, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_TRANSCRIBE_AUDIO });
     }
     if kind == 21 {
-        return Some(MessageInfo { kind: Kind::CaptureInject, name: "CaptureInject", lane: Lane::L1Focused, mutating: true, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_CAPTURE_INJECT });
+        return Some(MessageInfo { kind: Kind::CaptureInject, name: "CaptureInject", lane: Lane::L1Focused, mutating: true, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_CAPTURE_INJECT });
     }
     if kind == 22 {
-        return Some(MessageInfo { kind: Kind::InvokeExtension, name: "InvokeExtension", lane: Lane::L1Focused, mutating: true, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_INVOKE_EXTENSION });
+        return Some(MessageInfo { kind: Kind::InvokeExtension, name: "InvokeExtension", lane: Lane::L1Focused, mutating: true, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_INVOKE_EXTENSION });
     }
     if kind == 23 {
-        return Some(MessageInfo { kind: Kind::RegisterPushToken, name: "RegisterPushToken", lane: Lane::L0Control, mutating: true, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_REGISTER_PUSH_TOKEN });
+        return Some(MessageInfo { kind: Kind::RegisterPushToken, name: "RegisterPushToken", lane: Lane::L0Control, mutating: true, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_REGISTER_PUSH_TOKEN });
     }
     if kind == 24 {
-        return Some(MessageInfo { kind: Kind::GrantCredit, name: "GrantCredit", lane: Lane::L0Control, mutating: false, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_GRANT_CREDIT });
+        return Some(MessageInfo { kind: Kind::GrantCredit, name: "GrantCredit", lane: Lane::L0Control, mutating: false, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_GRANT_CREDIT });
     }
     if kind == 25 {
-        return Some(MessageInfo { kind: Kind::Ping, name: "Ping", lane: Lane::L0Control, mutating: false, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_PING });
+        return Some(MessageInfo { kind: Kind::Ping, name: "Ping", lane: Lane::L0Control, mutating: false, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_PING });
     }
     if kind == 26 {
-        return Some(MessageInfo { kind: Kind::CreateSession, name: "CreateSession", lane: Lane::L1Focused, mutating: true, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_CREATE_SESSION });
+        return Some(MessageInfo { kind: Kind::CreateSession, name: "CreateSession", lane: Lane::L1Focused, mutating: true, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_CREATE_SESSION });
     }
     if kind == 27 {
-        return Some(MessageInfo { kind: Kind::ListSessions, name: "ListSessions", lane: Lane::L0Control, mutating: false, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_LIST_SESSIONS });
+        return Some(MessageInfo { kind: Kind::ListSessions, name: "ListSessions", lane: Lane::L0Control, mutating: false, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_LIST_SESSIONS });
     }
     if kind == 28 {
-        return Some(MessageInfo { kind: Kind::ConfigureSession, name: "ConfigureSession", lane: Lane::L0Control, mutating: true, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_CONFIGURE_SESSION });
+        return Some(MessageInfo { kind: Kind::ConfigureSession, name: "ConfigureSession", lane: Lane::L0Control, mutating: true, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_CONFIGURE_SESSION });
     }
     if kind == 29 {
-        return Some(MessageInfo { kind: Kind::UnsubscribeSession, name: "UnsubscribeSession", lane: Lane::L0Control, mutating: false, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_UNSUBSCRIBE_SESSION });
+        return Some(MessageInfo { kind: Kind::UnsubscribeSession, name: "UnsubscribeSession", lane: Lane::L0Control, mutating: false, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_UNSUBSCRIBE_SESSION });
     }
     if kind == 30 {
-        return Some(MessageInfo { kind: Kind::SearchSessions, name: "SearchSessions", lane: Lane::L1Focused, mutating: false, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_SEARCH_SESSIONS });
+        return Some(MessageInfo { kind: Kind::SearchSessions, name: "SearchSessions", lane: Lane::L1Focused, mutating: false, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_SEARCH_SESSIONS });
     }
     if kind == 31 {
-        return Some(MessageInfo { kind: Kind::TokenRefresh, name: "TokenRefresh", lane: Lane::L0Control, mutating: false, direction: DIRECTION_CLIENT_TO_DAEMON, desc: DESC_TOKEN_REFRESH });
+        return Some(MessageInfo { kind: Kind::TokenRefresh, name: "TokenRefresh", lane: Lane::L0Control, mutating: false, direction: Direction(DIRECTION_CLIENT_TO_DAEMON), desc: DESC_TOKEN_REFRESH });
     }
     if kind == 64 {
-        return Some(MessageInfo { kind: Kind::Welcome, name: "Welcome", lane: Lane::L0Control, mutating: false, direction: DIRECTION_DAEMON_TO_CLIENT, desc: DESC_WELCOME });
+        return Some(MessageInfo { kind: Kind::Welcome, name: "Welcome", lane: Lane::L0Control, mutating: false, direction: Direction(DIRECTION_DAEMON_TO_CLIENT), desc: DESC_WELCOME });
     }
     if kind == 65 {
-        return Some(MessageInfo { kind: Kind::SessionSummary, name: "SessionSummary", lane: Lane::L2BgSummary, mutating: false, direction: DIRECTION_DAEMON_TO_CLIENT, desc: DESC_SESSION_SUMMARY });
+        return Some(MessageInfo { kind: Kind::SessionSummary, name: "SessionSummary", lane: Lane::L2BgSummary, mutating: false, direction: Direction(DIRECTION_DAEMON_TO_CLIENT), desc: DESC_SESSION_SUMMARY });
     }
     if kind == 66 {
-        return Some(MessageInfo { kind: Kind::RenderBlockDelta, name: "RenderBlockDelta", lane: Lane::L1Focused, mutating: false, direction: DIRECTION_DAEMON_TO_CLIENT, desc: DESC_RENDER_BLOCK_DELTA });
+        return Some(MessageInfo { kind: Kind::RenderBlockDelta, name: "RenderBlockDelta", lane: Lane::L1Focused, mutating: false, direction: Direction(DIRECTION_DAEMON_TO_CLIENT), desc: DESC_RENDER_BLOCK_DELTA });
     }
     if kind == 67 {
-        return Some(MessageInfo { kind: Kind::RenderBlockCommit, name: "RenderBlockCommit", lane: Lane::L1Focused, mutating: false, direction: DIRECTION_DAEMON_TO_CLIENT, desc: DESC_RENDER_BLOCK_COMMIT });
+        return Some(MessageInfo { kind: Kind::RenderBlockCommit, name: "RenderBlockCommit", lane: Lane::L1Focused, mutating: false, direction: Direction(DIRECTION_DAEMON_TO_CLIENT), desc: DESC_RENDER_BLOCK_COMMIT });
     }
     if kind == 68 {
-        return Some(MessageInfo { kind: Kind::SnapshotBegin, name: "SnapshotBegin", lane: Lane::L1Focused, mutating: false, direction: DIRECTION_DAEMON_TO_CLIENT, desc: DESC_SNAPSHOT_BEGIN });
+        return Some(MessageInfo { kind: Kind::SnapshotBegin, name: "SnapshotBegin", lane: Lane::L1Focused, mutating: false, direction: Direction(DIRECTION_DAEMON_TO_CLIENT), desc: DESC_SNAPSHOT_BEGIN });
     }
     if kind == 69 {
-        return Some(MessageInfo { kind: Kind::SnapshotChunk, name: "SnapshotChunk", lane: Lane::L1Focused, mutating: false, direction: DIRECTION_DAEMON_TO_CLIENT, desc: DESC_SNAPSHOT_CHUNK });
+        return Some(MessageInfo { kind: Kind::SnapshotChunk, name: "SnapshotChunk", lane: Lane::L1Focused, mutating: false, direction: Direction(DIRECTION_DAEMON_TO_CLIENT), desc: DESC_SNAPSHOT_CHUNK });
     }
     if kind == 70 {
-        return Some(MessageInfo { kind: Kind::SnapshotEnd, name: "SnapshotEnd", lane: Lane::L1Focused, mutating: false, direction: DIRECTION_DAEMON_TO_CLIENT, desc: DESC_SNAPSHOT_END });
+        return Some(MessageInfo { kind: Kind::SnapshotEnd, name: "SnapshotEnd", lane: Lane::L1Focused, mutating: false, direction: Direction(DIRECTION_DAEMON_TO_CLIENT), desc: DESC_SNAPSHOT_END });
     }
     if kind == 71 {
-        return Some(MessageInfo { kind: Kind::ResyncRequired, name: "ResyncRequired", lane: Lane::L0Control, mutating: false, direction: DIRECTION_DAEMON_TO_CLIENT, desc: DESC_RESYNC_REQUIRED });
+        return Some(MessageInfo { kind: Kind::ResyncRequired, name: "ResyncRequired", lane: Lane::L0Control, mutating: false, direction: Direction(DIRECTION_DAEMON_TO_CLIENT), desc: DESC_RESYNC_REQUIRED });
     }
     if kind == 72 {
-        return Some(MessageInfo { kind: Kind::ApprovalRequested, name: "ApprovalRequested", lane: Lane::L0Control, mutating: false, direction: DIRECTION_DAEMON_TO_CLIENT, desc: DESC_APPROVAL_REQUESTED });
+        return Some(MessageInfo { kind: Kind::ApprovalRequested, name: "ApprovalRequested", lane: Lane::L0Control, mutating: false, direction: Direction(DIRECTION_DAEMON_TO_CLIENT), desc: DESC_APPROVAL_REQUESTED });
     }
     if kind == 73 {
-        return Some(MessageInfo { kind: Kind::TurnStateChanged, name: "TurnStateChanged", lane: Lane::L0Control, mutating: false, direction: DIRECTION_DAEMON_TO_CLIENT, desc: DESC_TURN_STATE_CHANGED });
+        return Some(MessageInfo { kind: Kind::TurnStateChanged, name: "TurnStateChanged", lane: Lane::L0Control, mutating: false, direction: Direction(DIRECTION_DAEMON_TO_CLIENT), desc: DESC_TURN_STATE_CHANGED });
     }
     if kind == 74 {
-        return Some(MessageInfo { kind: Kind::SubagentTreeDelta, name: "SubagentTreeDelta", lane: Lane::L2BgSummary, mutating: false, direction: DIRECTION_DAEMON_TO_CLIENT, desc: DESC_SUBAGENT_TREE_DELTA });
+        return Some(MessageInfo { kind: Kind::SubagentTreeDelta, name: "SubagentTreeDelta", lane: Lane::L2BgSummary, mutating: false, direction: Direction(DIRECTION_DAEMON_TO_CLIENT), desc: DESC_SUBAGENT_TREE_DELTA });
     }
     if kind == 75 {
-        return Some(MessageInfo { kind: Kind::BlobChunkEvt, name: "BlobChunkEvt", lane: Lane::L3Bulk, mutating: false, direction: DIRECTION_DAEMON_TO_CLIENT, desc: DESC_BLOB_CHUNK_EVT });
+        return Some(MessageInfo { kind: Kind::BlobChunkEvt, name: "BlobChunkEvt", lane: Lane::L3Bulk, mutating: false, direction: Direction(DIRECTION_DAEMON_TO_CLIENT), desc: DESC_BLOB_CHUNK_EVT });
     }
     if kind == 76 {
-        return Some(MessageInfo { kind: Kind::TranscriptResult, name: "TranscriptResult", lane: Lane::L1Focused, mutating: false, direction: DIRECTION_DAEMON_TO_CLIENT, desc: DESC_TRANSCRIPT_RESULT });
+        return Some(MessageInfo { kind: Kind::TranscriptResult, name: "TranscriptResult", lane: Lane::L1Focused, mutating: false, direction: Direction(DIRECTION_DAEMON_TO_CLIENT), desc: DESC_TRANSCRIPT_RESULT });
     }
     if kind == 77 {
-        return Some(MessageInfo { kind: Kind::CommandAck, name: "CommandAck", lane: Lane::L0Control, mutating: false, direction: DIRECTION_DAEMON_TO_CLIENT, desc: DESC_COMMAND_ACK });
+        return Some(MessageInfo { kind: Kind::CommandAck, name: "CommandAck", lane: Lane::L0Control, mutating: false, direction: Direction(DIRECTION_DAEMON_TO_CLIENT), desc: DESC_COMMAND_ACK });
     }
     if kind == 78 {
-        return Some(MessageInfo { kind: Kind::PushWakeEvent, name: "PushWakeEvent", lane: Lane::L0Control, mutating: false, direction: DIRECTION_DAEMON_TO_CLIENT, desc: DESC_PUSH_WAKE_EVENT });
+        return Some(MessageInfo { kind: Kind::PushWakeEvent, name: "PushWakeEvent", lane: Lane::L0Control, mutating: false, direction: Direction(DIRECTION_DAEMON_TO_CLIENT), desc: DESC_PUSH_WAKE_EVENT });
     }
     if kind == 79 {
-        return Some(MessageInfo { kind: Kind::Pong, name: "Pong", lane: Lane::L0Control, mutating: false, direction: DIRECTION_DAEMON_TO_CLIENT, desc: DESC_PONG });
+        return Some(MessageInfo { kind: Kind::Pong, name: "Pong", lane: Lane::L0Control, mutating: false, direction: Direction(DIRECTION_DAEMON_TO_CLIENT), desc: DESC_PONG });
     }
     if kind == 80 {
-        return Some(MessageInfo { kind: Kind::ProtocolError, name: "ProtocolError", lane: Lane::L0Control, mutating: false, direction: DIRECTION_DAEMON_TO_CLIENT, desc: DESC_PROTOCOL_ERROR });
+        return Some(MessageInfo { kind: Kind::ProtocolError, name: "ProtocolError", lane: Lane::L0Control, mutating: false, direction: Direction(DIRECTION_DAEMON_TO_CLIENT), desc: DESC_PROTOCOL_ERROR });
     }
     if kind == 81 {
-        return Some(MessageInfo { kind: Kind::SearchResults, name: "SearchResults", lane: Lane::L1Focused, mutating: false, direction: DIRECTION_DAEMON_TO_CLIENT, desc: DESC_SEARCH_RESULTS });
+        return Some(MessageInfo { kind: Kind::SearchResults, name: "SearchResults", lane: Lane::L1Focused, mutating: false, direction: Direction(DIRECTION_DAEMON_TO_CLIENT), desc: DESC_SEARCH_RESULTS });
     }
     return None;
 }
