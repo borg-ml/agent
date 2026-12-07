@@ -1,0 +1,4113 @@
+module capture_main;
+
+// `borg-capture`: the first-party screenshot + dictation capture extension
+// (docs/borg2/tui_capture_contract.md §7). It never links the agent loop: session lookup, dictation
+// and delivery go through borgd's local JSON-lines IPC (§7.4), the HUD and the zero-grab evdev
+// reader are the prebuilt `borg-capture-hud` / `borg-evdev` helpers driven over NDJSON pipes
+// (native/borg_capture_wl), and dictation falls back to in-process ffi_media when borgd is absent.
+//
+// The pure decision logic (CLI, control protocol, tap/hold classification, burst state machine,
+// subsampling, prompt and HUD serialization, delivery encoding) is public for tests; `main` wires it
+// to processes, sockets and the clock.
+
+use ffi_sys;
+use ffi_media;
+use borg_proto;
+use json;
+use fs;
+use env;
+use time;
+use bytes;
+use strings;
+use process;
+use vecs;
+
+pub const VERSION: string = "borg-capture 2.0.0-dev (grail 0.4.0)";
+
+pub const HOLD_THRESHOLD_DEFAULT: u64 = 260;
+pub const HOLD_THRESHOLD_MIN: u64 = 100;
+pub const HOLD_THRESHOLD_MAX: u64 = 2000;
+pub const FPS_DEFAULT: u64 = 4;
+pub const FPS_MIN: u64 = 1;
+pub const FPS_MAX: u64 = 10;
+pub const MAX_FRAMES_DEFAULT: u64 = 8;
+pub const MAX_FRAMES_MIN: u64 = 2;
+pub const MAX_FRAMES_MAX: u64 = 16;
+pub const MAX_DURATION_MS: u64 = 10000;
+pub const CONTEXT_MAX_AGE_SECS: u64 = 15;
+pub const MAX_CONTEXT_FILE_BYTES: u64 = 32768;
+pub const MAX_CONTEXT_CMD_BYTES: u64 = 16384;
+pub const CONTEXT_CMD_TIMEOUT_MS: u64 = 2000;
+pub const CONTROL_TIMEOUT_MS: u64 = 200;
+pub const LOCK_RETRY_MS: u64 = 30;
+pub const WINDOW_INFO_TIMEOUT_MS: u64 = 250;
+pub const HUD_READY_TIMEOUT_MS: u64 = 2500;
+pub const SENT_LINGER_MS: u64 = 1350;
+pub const ERROR_LINGER_MS: u64 = 1600;
+pub const CLASSIFY_TICK_MS: u64 = 10;
+pub const RELEASE_POLL_MS: u64 = 15;
+pub const MIN_FRAME_INTERVAL_MS: u64 = 80;
+pub const DELIVERY_ATTEMPTS: u64 = 3;
+pub const DELIVERY_TIMEOUT_MS: u64 = 10000;
+pub const CONTEXT_FILE_NAME: string = ".borg/capture-context.json";
+
+extern "C" lib "c" as "read" fn c_read(fd: i32, buf: &mut [u8]) -> i64;
+extern "C" lib "c" as "write" fn c_write(fd: i32, buf: &[u8]) -> i64;
+extern "C" lib "c" as "poll" fn c_poll(fds: CMutPtr, count: u64, timeout: i32) -> i32;
+extern "C" lib "c" as "getuid" fn c_getuid() -> u32;
+extern "C" lib "c" as "signal" fn c_signal(sig: i32, handler: u64) -> u64;
+extern "C" lib "c" as "sigemptyset" fn c_sigemptyset(set: CMutPtr) -> i32;
+extern "C" lib "c" as "sigaddset" fn c_sigaddset(set: CMutPtr, sig: i32) -> i32;
+extern "C" lib "c" as "pthread_sigmask" fn c_pthread_sigmask(how: i32, set: CPtr, old: CMutPtr) -> i32;
+extern "C" lib "c" as "signalfd" fn c_signalfd(fd: i32, set: CPtr, flags: i32) -> i32;
+extern "C" lib "c" as "localtime_r" fn c_localtime_r(t: CPtr, out: CMutPtr) -> CMutPtr;
+extern "C" lib "c" as "strlen" fn c_strlen(p: CMutPtr) -> u64;
+extern "C" lib "c" as "__errno_location" fn c_errno_location() -> CPtr;
+
+// ---------------------------------------------------------------- errors
+
+pub struct CapErr {
+    pub msg: string
+}
+
+pub fn err(msg: &[u8]) -> CapErr {
+    CapErr { msg: msg.text() }
+}
+
+// ---------------------------------------------------------------- CLI (§7.1)
+
+pub enum Command: u8 {
+    Run = 0,
+    Stop = 1,
+    Cancel = 2,
+    Status = 3,
+    Doctor = 4,
+    Help = 5,
+    Version = 6
+}
+
+pub enum Mode: u8 {
+    Auto = 0,
+    Still = 1,
+    Multiframe = 2
+}
+
+pub enum HoldButton: u8 {
+    Forward = 0,
+    Back = 1,
+    Off = 2
+}
+
+pub enum MfTarget: u8 {
+    Full = 0,
+    Window = 1
+}
+
+pub enum Delivery: u8 {
+    Steer = 0,
+    Queue = 1
+}
+
+pub enum ScrollSwitch: u8 {
+    Global = 0,
+    HudOnly = 1,
+    Off = 2
+}
+
+pub struct Cli {
+    pub command: Command,
+    pub mode: Mode,
+    pub target: string,
+    pub session: string,
+    pub hold_button: HoldButton,
+    pub hold_threshold_ms: u64,
+    pub region_confirm: bool,
+    pub multiframe_target: MfTarget,
+    pub fps: u64,
+    pub max_frames: u64,
+    pub max_duration_ms: u64,
+    pub dictation: bool,
+    pub hud: bool,
+    pub delivery: Delivery,
+    pub context_file: string,
+    pub context_command: string,
+    pub dir: string,
+    pub note: string,
+    pub has_note: bool,
+    pub dry_run: bool,
+    pub json: bool,
+    pub sounds: bool,
+    pub notifications: bool,
+    pub scroll_switch: ScrollSwitch,
+    pub context_max_age_secs: u64,
+    pub screenshot_command: string
+}
+
+pub enum Parsed {
+    Ok(Cli),
+    Err(string)
+}
+
+// Defaults of editor.toml `[capture]` (§7.1).
+pub fn default_cli() -> Cli {
+    Cli {
+        command: Command::Run,
+        mode: Mode::Auto,
+        target: "".to_string(),
+        session: "".to_string(),
+        hold_button: HoldButton::Forward,
+        hold_threshold_ms: HOLD_THRESHOLD_DEFAULT,
+        region_confirm: true,
+        multiframe_target: MfTarget::Full,
+        fps: FPS_DEFAULT,
+        max_frames: MAX_FRAMES_DEFAULT,
+        max_duration_ms: MAX_DURATION_MS,
+        dictation: true,
+        hud: true,
+        delivery: Delivery::Steer,
+        context_file: "".to_string(),
+        context_command: "".to_string(),
+        dir: "".to_string(),
+        note: "".to_string(),
+        has_note: false,
+        dry_run: false,
+        json: false,
+        sounds: true,
+        notifications: true,
+        scroll_switch: ScrollSwitch::Global,
+        context_max_age_secs: CONTEXT_MAX_AGE_SECS,
+        screenshot_command: "".to_string()
+    }
+}
+
+pub fn clamp(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo {
+        return lo;
+    }
+    if v > hi {
+        return hi;
+    }
+    v
+}
+
+pub fn is_uuid(s: &[u8]) -> bool {
+    if s.len() != 36 {
+        return false;
+    }
+    for i, c in s {
+        dash := (i == 8) || (i == 13) || (i == 18) || (i == 23);
+        if dash {
+            if c != '-' {
+                return false;
+            }
+        } else if hex_val(c) > 15 {
+            return false;
+        }
+    }
+    true
+}
+
+fn hex_val(c: u8) -> u64 {
+    if (c >= '0') && (c <= '9') {
+        return (c - '0').u64();
+    }
+    if (c >= 'a') && (c <= 'f') {
+        return (c - 'a').u64() + 10;
+    }
+    if (c >= 'A') && (c <= 'F') {
+        return (c - 'A').u64() + 10;
+    }
+    99
+}
+
+fn flag_number(value: &[u8], lo: u64, hi: u64) -> u64? {
+    let Some(n) = value.trim().parse_u64() else {
+        return None;
+    };
+    Some(clamp(n, lo, hi))
+}
+
+// Parses the arguments after the program name. Numeric flags clamp into their ranges; unknown
+// flags, missing values and malformed enumerations are errors.
+pub fn parse_args(args: &string[]) -> Parsed {
+    mut cli := default_cli();
+    mut i: u64 = 0;
+    while i < args.len() {
+        raw := args[i].bytes();
+        i += 1;
+        mut name := raw.text();
+        mut inline := "".to_string();
+        mut has_inline := false;
+        if raw.starts_with(b"--") {
+            if let Some(eq) = raw.find(b"=") {
+                name = raw[0..eq].text();
+                inline = raw[eq + 1..raw.len()].text();
+                has_inline = true;
+            }
+        }
+        match name.bytes() {
+            "stop" => { cli.command = Command::Stop; continue; },
+            "cancel" => { cli.command = Command::Cancel; continue; },
+            "status" => { cli.command = Command::Status; continue; },
+            "doctor" => { cli.command = Command::Doctor; continue; },
+            "--help" | "-h" | "help" => { cli.command = Command::Help; continue; },
+            "--version" | "-V" => { cli.command = Command::Version; continue; },
+            "--region-confirm" => { cli.region_confirm = true; continue; },
+            "--no-region-confirm" => { cli.region_confirm = false; continue; },
+            "--no-dictation" => { cli.dictation = false; continue; },
+            "--no-hud" => { cli.hud = false; continue; },
+            "--dry-run" => { cli.dry_run = true; continue; },
+            "--json" => { cli.json = true; continue; },
+            _ => {}
+        }
+        takes_value := match name.bytes() {
+            "--mode" | "--target" | "--session" | "--hold-button" | "--hold-threshold-ms"
+                | "--multiframe-target" | "--fps" | "--max-frames" | "--delivery" | "--context-file"
+                | "--context-command" | "--dir" | "--note" => true,
+            _ => false
+        };
+        if !takes_value {
+            return Parsed::Err(f"unknown argument `{raw.text()}` (see --help)");
+        }
+        mut value := inline;
+        if !has_inline {
+            if i >= args.len() {
+                return Parsed::Err(f"`{name.text()}` needs a value");
+            }
+            value = args[i].bytes().text();
+            i += 1;
+        }
+        v := value.bytes();
+        match name.bytes() {
+            "--mode" => {
+                match v {
+                    "auto" => { cli.mode = Mode::Auto; },
+                    "still" => { cli.mode = Mode::Still; },
+                    "multiframe" => { cli.mode = Mode::Multiframe; },
+                    _ => { return Parsed::Err(f"--mode must be auto|still|multiframe, got `{v.text()}`"); }
+                }
+            },
+            "--hold-button" => {
+                match v {
+                    "forward" => { cli.hold_button = HoldButton::Forward; },
+                    "back" => { cli.hold_button = HoldButton::Back; },
+                    "none" => { cli.hold_button = HoldButton::Off; },
+                    _ => { return Parsed::Err(f"--hold-button must be forward|back|none, got `{v.text()}`"); }
+                }
+            },
+            "--multiframe-target" => {
+                match v {
+                    "full" => { cli.multiframe_target = MfTarget::Full; },
+                    "window" => { cli.multiframe_target = MfTarget::Window; },
+                    _ => { return Parsed::Err(f"--multiframe-target must be full|window, got `{v.text()}`"); }
+                }
+            },
+            "--delivery" => {
+                match v {
+                    "steer" => { cli.delivery = Delivery::Steer; },
+                    "queue" => { cli.delivery = Delivery::Queue; },
+                    _ => { return Parsed::Err(f"--delivery must be steer|queue, got `{v.text()}`"); }
+                }
+            },
+            "--hold-threshold-ms" => {
+                let Some(n) = flag_number(v, HOLD_THRESHOLD_MIN, HOLD_THRESHOLD_MAX) else {
+                    return Parsed::Err(f"--hold-threshold-ms needs a number, got `{v.text()}`");
+                };
+                cli.hold_threshold_ms = n;
+            },
+            "--fps" => {
+                let Some(n) = flag_number(v, FPS_MIN, FPS_MAX) else {
+                    return Parsed::Err(f"--fps needs a number, got `{v.text()}`");
+                };
+                cli.fps = n;
+            },
+            "--max-frames" => {
+                let Some(n) = flag_number(v, MAX_FRAMES_MIN, MAX_FRAMES_MAX) else {
+                    return Parsed::Err(f"--max-frames needs a number, got `{v.text()}`");
+                };
+                cli.max_frames = n;
+            },
+            "--session" => {
+                t := v.trim();
+                if !is_uuid(t) {
+                    return Parsed::Err(f"--session needs a session UUID, got `{v.text()}`");
+                }
+                cli.session = t.to_lower().text();
+            },
+            "--target" => { cli.target = v.trim().text(); },
+            "--context-file" => { cli.context_file = expand_tilde(v.trim()); },
+            "--context-command" => { cli.context_command = v.trim().text(); },
+            "--dir" => { cli.dir = expand_tilde(v.trim()); },
+            "--note" => {
+                cli.note = v.text();
+                cli.has_note = true;
+            },
+            _ => {}
+        }
+    }
+    if cli.has_note {
+        cli.dictation = false;
+    }
+    Parsed::Ok(cli)
+}
+
+pub fn usage() -> string {
+    mut s := "Usage: borg-capture [stop|cancel|status|doctor] [OPTIONS]\n\n".to_string();
+    s = s + "Screenshot (tap) or multi-frame burst (hold), dictate a note and send it to a live Borg session.\n";
+    s = s + "A second invocation toggles the running capture (stop dictation / end the burst).\n\n";
+    s = s + "Subcommands:\n";
+    s = s + "  stop                      Stop an active burst or recording and send\n";
+    s = s + "  cancel                    Cancel the active capture without sending\n";
+    s = s + "  status                    Report the active capture phase and target session\n";
+    s = s + "  doctor                    Check helpers, screenshot tools, dictation and borgd\n\n";
+    s = s + "Options:\n";
+    s = s + "  --mode auto|still|multiframe      auto = tap for still, hold for burst (default auto)\n";
+    s = s + "  --target WORKSPACE|PATH|ID        Live session by workspace, directory or id prefix\n";
+    s = s + "  --session UUID                    Explicit live session id\n";
+    s = s + "  --hold-button forward|back|none   Mouse side button for tap/hold (default forward)\n";
+    s = s + "  --hold-threshold-ms N             Hold threshold, clamped to 100..2000 (default 260)\n";
+    s = s + "  --region-confirm | --no-region-confirm\n";
+    s = s + "  --multiframe-target full|window   Burst surface (default full)\n";
+    s = s + "  --fps N                           Burst rate, clamped to 1..10 (default 4)\n";
+    s = s + "  --max-frames N                    Frames attached, clamped to 2..16 (default 8)\n";
+    s = s + "  --no-dictation                    Deliver without voice dictation\n";
+    s = s + "  --no-hud                          Use desktop notifications instead of the HUD\n";
+    s = s + "  --delivery steer|queue            Delivery while the target is busy (default steer)\n";
+    s = s + "  --context-file PATH               Live state file (default <cwd>/.borg/capture-context.json)\n";
+    s = s + "  --context-command CMD             Shell hook whose stdout is attached as context\n";
+    s = s + "  --dir PATH                        Screenshot directory (default ~/Pictures/Screenshots)\n";
+    s = s + "  --note TEXT                       Note text (skips dictation)\n";
+    s = s + "  --dry-run                         Capture and build the prompt without delivering\n";
+    s = s + "  --json                            Machine-readable output\n";
+    s = s + "  --version, --help\n\n";
+    s = s + "Environment: BORG_CAPTURE_SCREENSHOT_COMMAND (custom tool, {dir}/{output} expanded),\n";
+    s = s + "BORG_CAPTURE_SOUNDS=0, BORG_CAPTURE_NOTIFICATIONS=0, BORG_CAPTURE_HUD_BIN,\n";
+    s = s + "BORG_CAPTURE_EVDEV_BIN, XDG_RUNTIME_DIR.\n";
+    s
+}
+
+pub fn mode_name(m: Mode) -> string {
+    match m {
+        Mode::Auto => "auto".to_string(),
+        Mode::Still => "still".to_string(),
+        Mode::Multiframe => "multiframe".to_string()
+    }
+}
+
+pub fn delivery_name(d: Delivery) -> string {
+    match d {
+        Delivery::Steer => "steer".to_string(),
+        Delivery::Queue => "queue".to_string()
+    }
+}
+
+pub fn hold_button_name(b: HoldButton) -> string {
+    match b {
+        HoldButton::Forward => "forward".to_string(),
+        HoldButton::Back => "back".to_string(),
+        HoldButton::Off => "none".to_string()
+    }
+}
+
+// borg-evdev's name for the hold button (`extra` = BTN_EXTRA forward, `side` = BTN_SIDE back).
+pub fn evdev_button(b: HoldButton) -> string {
+    match b {
+        HoldButton::Forward => "extra".to_string(),
+        HoldButton::Back => "side".to_string(),
+        HoldButton::Off => "".to_string()
+    }
+}
+
+fn home_dir() -> string {
+    env::var(b"HOME") ?? "/tmp".to_string()
+}
+
+pub fn expand_tilde(raw: &[u8]) -> string {
+    if raw == b"~" {
+        return home_dir();
+    }
+    if raw.starts_with(b"~/") {
+        return home_dir() + "/" + raw[2..raw.len()].text();
+    }
+    raw.text()
+}
+
+pub fn screenshot_dir(cli: &Cli) -> string {
+    if cli.dir.len() > 0 {
+        return cli.dir.bytes().text();
+    }
+    home_dir() + "/Pictures/Screenshots"
+}
+
+// ---------------------------------------------------------------- runtime dir & control (§7.2)
+
+pub fn current_uid() -> u32 {
+    mut u: u32 = 0;
+    unsafe {
+        u = c_getuid();
+    }
+    u
+}
+
+// `$XDG_RUNTIME_DIR/borg/capture`, else `/tmp/borg-capture-<uid>`.
+pub fn runtime_dir_for(xdg: &[u8], uid: u32) -> string {
+    if xdg.len() > 0 {
+        return xdg.text() + "/borg/capture";
+    }
+    f"/tmp/borg-capture-{uid}"
+}
+
+pub fn runtime_dir() -> string {
+    xdg := env::var(b"XDG_RUNTIME_DIR") ?? "".to_string();
+    runtime_dir_for(xdg.bytes(), current_uid())
+}
+
+pub fn borgd_socket_path() -> string {
+    xdg := env::var(b"XDG_RUNTIME_DIR") ?? "".to_string();
+    if xdg.len() > 0 {
+        return xdg + "/borg/borgd.sock";
+    }
+    f"/tmp/borg-{current_uid()}/borgd.sock"
+}
+
+pub enum Phase: u8 {
+    Starting = 0,
+    CapturingStill = 1,
+    CapturingMultiframe = 2,
+    Recording = 3,
+    Transcribing = 4,
+    Delivering = 5
+}
+
+pub fn phase_name(p: Phase) -> string {
+    match p {
+        Phase::Starting => "starting".to_string(),
+        Phase::CapturingStill => "capturing_still".to_string(),
+        Phase::CapturingMultiframe => "capturing_multiframe".to_string(),
+        Phase::Recording => "recording".to_string(),
+        Phase::Transcribing => "transcribing".to_string(),
+        Phase::Delivering => "delivering".to_string()
+    }
+}
+
+// What a control request does to the running capture.
+pub enum Signal: u8 {
+    Nothing = 0,
+    StopDictation = 1,
+    StopMultiframe = 2,
+    Cancel = 3
+}
+
+pub struct ControlDecision {
+    pub action: string,
+    pub signal: Signal
+}
+
+// The §7.2 mapping: stop|toggle while recording -> stopping_dictation, while multiframe ->
+// stopping_multiframe; toggle while still-selecting -> cancelling_still; cancel -> cancelling;
+// other stop|toggle -> busy; status -> status; anything else -> ignored.
+pub fn control_decide(phase: Phase, action: &[u8]) -> ControlDecision {
+    match action {
+        "status" => { return ControlDecision { action: "status".to_string(), signal: Signal::Nothing }; },
+        "cancel" => { return ControlDecision { action: "cancelling".to_string(), signal: Signal::Cancel }; },
+        "stop" | "toggle" => {
+            if phase == Phase::Recording {
+                return ControlDecision { action: "stopping_dictation".to_string(), signal: Signal::StopDictation };
+            }
+            if phase == Phase::CapturingMultiframe {
+                return ControlDecision { action: "stopping_multiframe".to_string(), signal: Signal::StopMultiframe };
+            }
+            if (phase == Phase::CapturingStill) && (action == b"toggle") {
+                return ControlDecision { action: "cancelling_still".to_string(), signal: Signal::Cancel };
+            }
+            return ControlDecision { action: "busy".to_string(), signal: Signal::Nothing };
+        },
+        _ => { return ControlDecision { action: "ignored".to_string(), signal: Signal::Nothing }; }
+    }
+}
+
+pub fn control_request_line(action: &[u8]) -> string {
+    v := jobj(json::Member[jm("action", jstr(action))]);
+    json::to_text(&v) + "\n"
+}
+
+pub fn control_response_line(phase: Phase, action: &[u8]) -> string {
+    v := jobj(json::Member[
+        jm("ok", json::Value::Bool(true)),
+        jm("phase", jstr(phase_name(phase).bytes())),
+        jm("action", jstr(action))
+    ]);
+    json::to_text(&v) + "\n"
+}
+
+pub struct ControlReply {
+    pub ok: bool,
+    pub phase: string,
+    pub action: string
+}
+
+pub fn parse_control_reply(line: &[u8]) -> ControlReply? {
+    let Some(v) = parse_json(line) else {
+        return None;
+    };
+    if jget_str(&v, b"phase").len() == 0 {
+        return None;
+    }
+    Some(ControlReply { ok: jget_bool(&v, b"ok"), phase: jget_str(&v, b"phase"), action: jget_str(&v, b"action") })
+}
+
+pub fn control_reply_json(r: &ControlReply) -> json::Value {
+    jobj(json::Member[
+        jm("ok", json::Value::Bool(r.ok)),
+        jm("phase", jstr(r.phase.bytes())),
+        jm("action", jstr(r.action.bytes()))
+    ])
+}
+
+pub fn parse_control_request(line: &[u8]) -> string {
+    let Some(v) = parse_json(line) else {
+        return "".to_string();
+    };
+    jget_str(&v, b"action")
+}
+
+// ---------------------------------------------------------------- JSON helpers
+
+pub fn jm(key: &str, value: json::Value) -> json::Member {
+    json::Member { key: key.to_string(), value: value }
+}
+
+pub fn jobj(members: json::Member[]) -> json::Value {
+    json::Value::Object(members)
+}
+
+pub fn jstr(s: &[u8]) -> json::Value {
+    json::Value::Str(s.to_text_lossy())
+}
+
+pub fn jint(n: u64) -> json::Value {
+    json::Value::Int(n.i64())
+}
+
+pub fn jstrs(items: &string[]) -> json::Value {
+    mut out := json::Value[];
+    for s in items {
+        out.push(jstr(s.bytes()));
+    }
+    json::Value::Array(out)
+}
+
+pub fn parse_json(text: &[u8]) -> json::Value? {
+    t := text.trim();
+    if t.len() == 0 {
+        return None;
+    }
+    match json::parse(t) {
+        e: json::Error => { return None; },
+        v: json::Value => { return Some(v); }
+    }
+}
+
+pub fn jget_str(v: &json::Value, key: &[u8]) -> string {
+    if let Some(x) = v.get(key) {
+        if let Some(s) = x.as_str() {
+            return s.bytes().text();
+        }
+    }
+    "".to_string()
+}
+
+pub fn jget_bool(v: &json::Value, key: &[u8]) -> bool {
+    if let Some(x) = v.get(key) {
+        if let Some(b) = x.as_bool() {
+            return b;
+        }
+    }
+    false
+}
+
+pub fn jget_i64(v: &json::Value, key: &[u8], fallback: i64) -> i64 {
+    if let Some(x) = v.get(key) {
+        if let Some(n) = x.as_i64() {
+            return n;
+        }
+    }
+    fallback
+}
+
+pub fn jget_f64(v: &json::Value, key: &[u8], fallback: f64) -> f64 {
+    if let Some(x) = v.get(key) {
+        if let Some(n) = x.as_f64() {
+            return n;
+        }
+        if let Some(n) = x.as_i64() {
+            return n.f64();
+        }
+    }
+    fallback
+}
+
+// ---------------------------------------------------------------- fd helpers
+
+fn cstr_of(s: &[u8]) -> u8[] {
+    mut out := u8[];
+    out.append(s);
+    out.push(0);
+    out
+}
+
+fn errno() -> i32 {
+    mut e: i32 = 0;
+    unsafe {
+        raw := c_errno_location().to_vec<u8>(4);
+        e = (raw[0].u32() | (raw[1].u32() << 8) | (raw[2].u32() << 16) | (raw[3].u32() << 24)).wrap_i32();
+    }
+    e
+}
+
+fn put_u64(v: &mut u8[], x: u64) {
+    for i in 8 {
+        v.push(((x >> (i * 8)) & 255).wrap_u8());
+    }
+}
+
+fn now_ms() -> u64 {
+    mut t: u64 = 0;
+    unsafe {
+        t = ffi_sys::borg_mono_ms();
+    }
+    t
+}
+
+fn wall_ms() -> u64 {
+    mut t: i64 = 0;
+    unsafe {
+        t = ffi_sys::borg_wall_ms();
+    }
+    t.u64()
+}
+
+fn close_fd(fd: i64) {
+    if fd >= 0 {
+        unsafe {
+            ffi_sys::borg_fd_close(fd);
+        }
+    }
+}
+
+// poll(2) for readability (POLLIN) or hang-up on each fd; negative fds never fire.
+pub fn poll_readable(fds: &i64[], timeout_ms: u64) -> bool[] {
+    mut buf := u8[];
+    for fd in fds {
+        mut v: u64 = 0;
+        if fd >= 0 {
+            v = fd.u64();
+        } else {
+            v = 4294967295;
+        }
+        for i in 4 {
+            buf.push(((v >> (i * 8)) & 255).wrap_u8());
+        }
+        buf.push(1);
+        buf.push(0);
+        buf.push(0);
+        buf.push(0);
+    }
+    mut out := bool[];
+    if fds.len() == 0 {
+        time::sleep_ms(timeout_ms);
+        return out;
+    }
+    mut n: i32 = 0;
+    unsafe {
+        n = c_poll(buf.cptr_mut(), fds.len(), timeout_ms.i32());
+    }
+    for i in fds.len() {
+        revents := buf[i * 8 + 6].u64() | (buf[i * 8 + 7].u64() << 8);
+        out.push((n > 0) && (revents != 0));
+    }
+    out
+}
+
+fn wait_readable(fd: i64, timeout_ms: u64) -> bool {
+    fds := i64[fd];
+    r := poll_readable(&fds, timeout_ms);
+    (r.len() == 1) && r[0]
+}
+
+// Appends whatever is available on a non-blocking fd; true at EOF or on a hard error.
+pub fn drain_fd(fd: i64, out: &mut u8[]) -> bool {
+    if fd < 0 {
+        return true;
+    }
+    mut chunk := u8[0; 4096];
+    loop {
+        mut n: i64 = 0;
+        unsafe {
+            n = c_read(fd.i32(), &mut chunk);
+        }
+        if n == 0 {
+            return true;
+        }
+        if n < 0 {
+            // EAGAIN / EINTR leave the stream open; anything else is a dead pipe.
+            e := errno();
+            return (e != 11) && (e != 4);
+        }
+        for i in n.u64() {
+            out.push(chunk[i]);
+        }
+        if n.u64() < chunk.len() {
+            return false;
+        }
+    }
+}
+
+// Removes and returns every complete line in `buf` (without the newline).
+pub fn take_lines(buf: &mut u8[]) -> string[] {
+    mut lines := string[];
+    mut start: u64 = 0;
+    for i, b in buf {
+        if b == 10 {
+            lines.push(buf[start..i].to_text_lossy());
+            start = i + 1;
+        }
+    }
+    if start > 0 {
+        mut rest := u8[];
+        rest.append(buf[start..buf.len()]);
+        buf.* = rest;
+    }
+    lines
+}
+
+// Writes all of `data`, waiting out EAGAIN on non-blocking pipes for at most `timeout_ms`.
+pub fn write_all(fd: i64, data: &[u8], timeout_ms: u64) -> bool {
+    if fd < 0 {
+        return false;
+    }
+    mut off: u64 = 0;
+    deadline := now_ms() + timeout_ms;
+    while off < data.len() {
+        mut n: i64 = 0;
+        unsafe {
+            n = c_write(fd.i32(), data[off..data.len()]);
+        }
+        if n > 0 {
+            off += n.u64();
+        } else {
+            if now_ms() >= deadline {
+                return false;
+            }
+            time::sleep_ms(1);
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------- child processes
+
+pub struct Child {
+    pub proc: ffi_sys::BorgProc,
+    pub running: bool,
+    pub out: u8[],
+    pub err: u8[],
+    pub out_eof: bool,
+    pub err_eof: bool,
+    pub exit_code: i64
+}
+
+pub fn no_child() -> Child {
+    p := ffi_sys::BorgProc {
+        id: ffi_sys::BorgProcId { pid: 0, start_ticks: 0, boot_hash: 0 },
+        pgid: -1,
+        stdin_fd: -1,
+        stdout_fd: -1,
+        stderr_fd: -1
+    };
+    Child { proc: p, running: false, out: u8[], err: u8[], out_eof: true, err_eof: true, exit_code: -1 }
+}
+
+// Spawns `argv` (PATH-searched) in its own process group, dying with us. `envp` empty inherits.
+pub fn spawn(argv: &string[], envp: &string[], pipe_in: bool, pipe_out: bool, pipe_err: bool) -> Child {
+    mut child := no_child();
+    if argv.len() == 0 {
+        return child;
+    }
+    mut holders := u8[][];
+    for a in argv {
+        holders.push(cstr_of(a.bytes()));
+    }
+    mut env_holders := u8[][];
+    for e in envp {
+        env_holders.push(cstr_of(e.bytes()));
+    }
+    mut av := u8[];
+    for h in &holders {
+        put_u64(&mut av, h.data_addr());
+    }
+    put_u64(&mut av, 0);
+    mut ev := u8[];
+    for h in &env_holders {
+        put_u64(&mut ev, h.data_addr());
+    }
+    put_u64(&mut ev, 0);
+    mut p: ffi_sys::BorgProc;
+    mut rc: i32 = 0;
+    unsafe {
+        mut opts := ffi_sys::BorgSpawnOpts {
+            path: holders[0].cptr(),
+            argv: av.cptr(),
+            envp: CPtr::null(),
+            cwd: CPtr::null(),
+            flags: ffi_sys::BORG_SPAWN_PDEATHSIG,
+            stdin_mode: ffi_sys::BORG_STDIO_NULL,
+            stdout_mode: ffi_sys::BORG_STDIO_NULL,
+            stderr_mode: ffi_sys::BORG_STDIO_NULL,
+            ..
+        };
+        if envp.len() > 0 {
+            opts.envp = ev.cptr();
+        }
+        if pipe_in {
+            opts.stdin_mode = ffi_sys::BORG_STDIO_PIPE;
+        }
+        if pipe_out {
+            opts.stdout_mode = ffi_sys::BORG_STDIO_PIPE;
+        }
+        if pipe_err {
+            opts.stderr_mode = ffi_sys::BORG_STDIO_PIPE;
+        }
+        rc = ffi_sys::borg_proc_spawn(opts, &mut p);
+    }
+    if rc != 0 {
+        return child;
+    }
+    child.proc = p;
+    child.running = true;
+    child.out_eof = !pipe_out;
+    child.err_eof = !pipe_err;
+    child
+}
+
+impl Child {
+    pub fn pump(&mut self) {
+        if !self.out_eof {
+            if drain_fd(self.proc.stdout_fd, &mut self.out) {
+                self.out_eof = true;
+            }
+        }
+        if !self.err_eof {
+            if drain_fd(self.proc.stderr_fd, &mut self.err) {
+                self.err_eof = true;
+            }
+        }
+        if self.running {
+            mut st: ffi_sys::BorgExitStatus;
+            mut rc: i32 = 0;
+            unsafe {
+                rc = ffi_sys::borg_proc_try_wait(self.proc.id, &mut st);
+            }
+            if (rc == 0) && (st.state != ffi_sys::BORG_PROC_RUNNING) {
+                self.running = false;
+                if st.state == ffi_sys::BORG_PROC_EXITED {
+                    self.exit_code = st.code.i64();
+                } else {
+                    self.exit_code = 128 + st.code.i64();
+                }
+            } else if rc < 0 {
+                self.running = false;
+            }
+        }
+    }
+
+    pub fn write_line(&mut self, line: &[u8]) -> bool {
+        if !self.running || (self.proc.stdin_fd < 0) {
+            return false;
+        }
+        mut data := u8[];
+        data.append(line);
+        if (data.len() == 0) || (data[data.len() - 1] != 10) {
+            data.push(10);
+        }
+        write_all(self.proc.stdin_fd, &data, 200)
+    }
+
+    pub fn close_stdin(&mut self) {
+        close_fd(self.proc.stdin_fd);
+        self.proc.stdin_fd = -1;
+    }
+
+    // SIGTERM to the whole group, SIGKILL after `grace_ms`; then reaps and closes the pipes.
+    pub fn kill(&mut self, grace_ms: u64) {
+        self.close_stdin();
+        if self.running {
+            unsafe {
+                ffi_sys::borg_proc_signal_group(self.proc.id, self.proc.pgid, 15);
+            }
+            deadline := now_ms() + grace_ms;
+            while self.running && (now_ms() < deadline) {
+                time::sleep_ms(5);
+                self.pump();
+            }
+            if self.running {
+                unsafe {
+                    ffi_sys::borg_proc_signal_group(self.proc.id, self.proc.pgid, 9);
+                }
+                deadline2 := now_ms() + 500;
+                while self.running && (now_ms() < deadline2) {
+                    time::sleep_ms(5);
+                    self.pump();
+                }
+            }
+        }
+        self.release_pipes();
+    }
+
+    pub fn release_pipes(&mut self) {
+        close_fd(self.proc.stdout_fd);
+        close_fd(self.proc.stderr_fd);
+        self.proc.stdout_fd = -1;
+        self.proc.stderr_fd = -1;
+        self.out_eof = true;
+        self.err_eof = true;
+    }
+
+    pub fn finished(&self) -> bool {
+        !self.running && self.out_eof && self.err_eof
+    }
+}
+
+// ---------------------------------------------------------------- single-instance control (§7.2)
+
+pub struct Instance {
+    pub dir: string,
+    pub lock_fd: i64,
+    pub listen_fd: i64,
+    pub phase: Phase,
+    pub stop_dictation: u64,
+    pub stop_multiframe: bool,
+    pub cancel: bool,
+    pub handled: u64
+}
+
+pub enum Acquire {
+    Owner(Instance),
+    Held,
+    Failed(string)
+}
+
+pub fn control_socket(dir: &[u8]) -> string {
+    dir.text() + "/control.sock"
+}
+
+pub fn lock_path(dir: &[u8]) -> string {
+    dir.text() + "/capture.lock"
+}
+
+pub fn idle_instance() -> Instance {
+    Instance {
+        dir: "".to_string(),
+        lock_fd: -1,
+        listen_fd: -1,
+        phase: Phase::Starting,
+        stop_dictation: 0,
+        stop_multiframe: false,
+        cancel: false,
+        handled: 0
+    }
+}
+
+// Takes `capture.lock` (non-blocking flock) and binds `control.sock`.
+pub fn try_acquire(dir: &[u8]) -> Acquire {
+    d := cstr_of(dir);
+    lp := cstr_of(lock_path(dir).bytes());
+    mut lock := ffi_sys::FdOut { val: -1 };
+    mut rc: i32 = 0;
+    unsafe {
+        ffi_sys::borg_fs_mkdir_p(d.cstr(), 448);
+        rc = ffi_sys::borg_fs_flock_open(lp.cstr(), &mut lock);
+    }
+    if rc != 0 {
+        return Acquire::Failed(f"cannot open {lock_path(dir)} (errno {0 - rc})");
+    }
+    mut locked: i32 = 0;
+    unsafe {
+        locked = ffi_sys::borg_fs_flock_try(lock.val);
+    }
+    if locked != 0 {
+        close_fd(lock.val);
+        return Acquire::Held;
+    }
+    sp := cstr_of(control_socket(dir).bytes());
+    mut listen := ffi_sys::FdOut { val: -1 };
+    unsafe {
+        rc = ffi_sys::borg_ipc_listen(sp.cstr(), &mut listen);
+    }
+    if rc != 0 {
+        // A dead owner's socket file is removed by borg_ipc_listen's probe; anything else is real.
+        unsafe {
+            ffi_sys::borg_fs_flock_unlock(lock.val);
+        }
+        close_fd(lock.val);
+        return Acquire::Failed(f"cannot listen on {control_socket(dir)} (errno {0 - rc})");
+    }
+    mut inst := idle_instance();
+    inst.dir = dir.text();
+    inst.lock_fd = lock.val;
+    inst.listen_fd = listen.val;
+    Acquire::Owner(inst)
+}
+
+impl Instance {
+    pub fn set_phase(&mut self, p: Phase) {
+        self.phase = p;
+    }
+
+    pub fn apply(&mut self, s: Signal) {
+        match s {
+            Signal::StopDictation => { self.stop_dictation += 1; },
+            Signal::StopMultiframe => { self.stop_multiframe = true; },
+            Signal::Cancel => { self.cancel = true; },
+            Signal::Nothing => {}
+        }
+    }
+
+    // Answers every pending control client; returns how many were handled.
+    pub fn pump(&mut self) -> u64 {
+        if self.listen_fd < 0 {
+            return 0;
+        }
+        mut handled: u64 = 0;
+        loop {
+            mut client := ffi_sys::FdOut { val: -1 };
+            mut uid := ffi_sys::U32Out { val: 0 };
+            mut pid := ffi_sys::U32Out { val: 0 };
+            mut rc: i32 = 0;
+            unsafe {
+                rc = ffi_sys::borg_ipc_accept(self.listen_fd, &mut client, &mut uid, &mut pid);
+            }
+            if rc != 0 {
+                break;
+            }
+            fd := client.val;
+            mut buf := u8[];
+            deadline := now_ms() + CONTROL_TIMEOUT_MS;
+            mut line := "".to_string();
+            mut got := false;
+            while !got && (now_ms() < deadline) {
+                if wait_readable(fd, 10) {
+                    eof := drain_fd(fd, &mut buf);
+                    lines := take_lines(&mut buf);
+                    if lines.len() > 0 {
+                        line = lines[0].bytes().text();
+                        got = true;
+                    } else if eof {
+                        if buf.len() > 0 {
+                            line = buf.to_text_lossy();
+                            got = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if got {
+                action := parse_control_request(line.bytes());
+                if action.len() > 0 {
+                    d := control_decide(self.phase, action.bytes());
+                    self.apply(d.signal);
+                    reply := control_response_line(self.phase, d.action.bytes());
+                    write_all(fd, reply.bytes(), CONTROL_TIMEOUT_MS);
+                    handled += 1;
+                }
+            }
+            close_fd(fd);
+        }
+        self.handled += handled;
+        handled
+    }
+
+    // Pending toggles that arrived before Recording was armed must not stop dictation unseen.
+    pub fn drain_stop_dictation(&mut self) {
+        self.stop_dictation = 0;
+    }
+
+    pub fn take_stop_dictation(&mut self) -> bool {
+        if self.stop_dictation > 0 {
+            self.stop_dictation = 0;
+            return true;
+        }
+        false
+    }
+
+    // Unbinds the socket and drops the lock so the next press starts a fresh capture at once.
+    pub fn release(&mut self) {
+        if self.listen_fd >= 0 {
+            unsafe {
+                ffi_sys::borg_ipc_close_listener(self.listen_fd);
+            }
+            self.listen_fd = -1;
+            fs::remove_file(control_socket(self.dir.bytes()).bytes()) ?? ();
+        }
+        if self.lock_fd >= 0 {
+            unsafe {
+                ffi_sys::borg_fs_flock_unlock(self.lock_fd);
+            }
+            close_fd(self.lock_fd);
+            self.lock_fd = -1;
+        }
+    }
+
+    pub fn is_released(&self) -> bool {
+        (self.listen_fd < 0) && (self.lock_fd < 0)
+    }
+}
+
+// Client side: connects to `control.sock`; a negative result means no live instance.
+pub fn control_connect(dir: &[u8]) -> i64 {
+    sp := cstr_of(control_socket(dir).bytes());
+    mut out := ffi_sys::FdOut { val: -1 };
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_sys::borg_ipc_connect(sp.cstr(), &mut out);
+    }
+    if rc != 0 {
+        return rc.i64();
+    }
+    unsafe {
+        ffi_sys::borg_ipc_set_nonblocking(out.val, 1);
+    }
+    out.val
+}
+
+pub fn control_send(fd: i64, action: &[u8]) -> bool {
+    write_all(fd, control_request_line(action).bytes(), CONTROL_TIMEOUT_MS)
+}
+
+pub fn control_receive(fd: i64, timeout_ms: u64) -> ControlReply? {
+    mut buf := u8[];
+    deadline := now_ms() + timeout_ms;
+    loop {
+        if wait_readable(fd, 10) {
+            eof := drain_fd(fd, &mut buf);
+            lines := take_lines(&mut buf);
+            if lines.len() > 0 {
+                return parse_control_reply(lines[0].bytes());
+            }
+            if eof {
+                return parse_control_reply(&buf);
+            }
+        }
+        if now_ms() >= deadline {
+            return None;
+        }
+    }
+}
+
+// One JSON-lines exchange with the running instance (200 ms budget), or None when none runs.
+pub fn send_control(dir: &[u8], action: &[u8]) -> ControlReply? {
+    fd := control_connect(dir);
+    if fd < 0 {
+        return None;
+    }
+    mut reply: ControlReply? = None;
+    if control_send(fd, action) {
+        reply = control_receive(fd, CONTROL_TIMEOUT_MS);
+    }
+    close_fd(fd);
+    reply
+}
+
+// ---------------------------------------------------------------- borg-evdev NDJSON
+
+pub struct ButtonEvent {
+    pub btn: string,
+    pub down: bool
+}
+
+pub enum EvdevEvent {
+    Button(ButtonEvent),
+    Wheel(i64),
+    Other
+}
+
+// `{"btn":"extra|side","down":bool}` and `{"wheel":±1}` (native/borg_capture_wl/borg_evdev.c).
+pub fn parse_evdev_line(line: &[u8]) -> EvdevEvent {
+    let Some(v) = parse_json(line) else {
+        return EvdevEvent::Other;
+    };
+    btn := jget_str(&v, b"btn");
+    if btn.len() > 0 {
+        return EvdevEvent::Button(ButtonEvent { btn: btn, down: jget_bool(&v, b"down") });
+    }
+    w := jget_i64(&v, b"wheel", 0);
+    if w != 0 {
+        return EvdevEvent::Wheel(w);
+    }
+    EvdevEvent::Other
+}
+
+// ---------------------------------------------------------------- tap vs hold (§7.3)
+
+pub enum Classify: u8 {
+    Pending = 0,
+    Still = 1,
+    Multiframe = 2
+}
+
+pub struct HoldClassifier {
+    pub threshold_ms: u64,
+    pub started_ms: u64,
+    pub result: Classify
+}
+
+// Button not down at start -> Still; otherwise pending until released (Still) or held for the
+// threshold (Multiframe). Callers sample every CLASSIFY_TICK_MS.
+pub fn hold_classifier(threshold_ms: u64, now: u64, down_at_start: bool) -> HoldClassifier {
+    mut c := HoldClassifier { threshold_ms: threshold_ms, started_ms: now, result: Classify::Pending };
+    if !down_at_start {
+        c.result = Classify::Still;
+    }
+    c
+}
+
+impl HoldClassifier {
+    pub fn step(&mut self, now: u64, down: bool) -> Classify {
+        if self.result != Classify::Pending {
+            return self.result;
+        }
+        if !down {
+            self.result = Classify::Still;
+        } else if now - self.started_ms >= self.threshold_ms {
+            self.result = Classify::Multiframe;
+        }
+        self.result
+    }
+}
+
+// ---------------------------------------------------------------- multiframe burst (§7.3)
+
+pub enum BurstStep: u8 {
+    Frame = 0,
+    FrameWithCue = 1,
+    Wait = 2,
+    Stop = 3,
+    FallbackStill = 4,
+    Cancel = 5
+}
+
+pub struct Burst {
+    pub use_release: bool,
+    pub interval_ms: u64,
+    pub max_duration_ms: u64,
+    pub started_ms: u64,
+    pub next_due_ms: u64,
+    pub frames: u64,
+    pub released: bool,
+    pub ipc_stop: bool,
+    pub cancelled: bool,
+    pub announced: bool
+}
+
+pub fn frame_interval_ms(fps: u64) -> u64 {
+    mut i := 1000 / clamp(fps, FPS_MIN, FPS_MAX);
+    if i < MIN_FRAME_INTERVAL_MS {
+        i = MIN_FRAME_INTERVAL_MS;
+    }
+    i
+}
+
+// `use_release` is mode=auto with an evdev hold device: the burst then ends on button release,
+// and the BurstStart cue waits for frame 2 so a borderline slow tap never announces a burst.
+pub fn new_burst(use_release: bool, fps: u64, max_duration_ms: u64, now: u64) -> Burst {
+    Burst {
+        use_release: use_release,
+        interval_ms: frame_interval_ms(fps),
+        max_duration_ms: max_duration_ms,
+        started_ms: now,
+        next_due_ms: now,
+        frames: 0,
+        released: false,
+        ipc_stop: false,
+        cancelled: false,
+        announced: false
+    }
+}
+
+impl Burst {
+    // True when the BurstStart cue/notification fires before the first frame (no evdev release).
+    pub fn begin(&mut self) -> bool {
+        if !self.use_release {
+            self.announced = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn next(&mut self, now: u64) -> BurstStep {
+        if self.cancelled {
+            return BurstStep::Cancel;
+        }
+        if self.frames > 0 {
+            timed_out := now - self.started_ms >= self.max_duration_ms;
+            released := self.use_release && self.released;
+            if self.ipc_stop || released || timed_out {
+                if self.use_release && self.released && !self.ipc_stop && (self.frames <= 1) {
+                    return BurstStep::FallbackStill;
+                }
+                return BurstStep::Stop;
+            }
+        }
+        if now < self.next_due_ms {
+            return BurstStep::Wait;
+        }
+        self.next_due_ms = now + self.interval_ms;
+        if !self.announced && (self.frames + 1 == 2) {
+            self.announced = true;
+            return BurstStep::FrameWithCue;
+        }
+        BurstStep::Frame
+    }
+
+    pub fn frame_done(&mut self) {
+        self.frames += 1;
+    }
+
+    pub fn wait_ms(&self, now: u64) -> u64 {
+        if self.next_due_ms <= now {
+            return 0;
+        }
+        mut w := self.next_due_ms - now;
+        if w > RELEASE_POLL_MS {
+            w = RELEASE_POLL_MS;
+        }
+        w
+    }
+}
+
+// Cancel and the slow-tap fallback discard the burst directory (no frame survives either).
+pub fn burst_discard(step: BurstStep, burst_dir: &[u8]) -> bool {
+    if (step == BurstStep::Cancel) || (step == BurstStep::FallbackStill) {
+        fs::remove_dir_all(burst_dir) ?? ();
+        return true;
+    }
+    false
+}
+
+// Indices of at most `max` of `n` frames, evenly spaced and always keeping the first and last.
+pub fn select_evenly(n: u64, max: u64) -> u64[] {
+    mut out := u64[];
+    if (n <= max) || (max == 0) {
+        for i in n {
+            out.push(i);
+        }
+        return out;
+    }
+    if max == 1 {
+        out.push(0);
+        return out;
+    }
+    for k in max {
+        idx := (k * (n - 1) + (max - 1) / 2) / (max - 1);
+        if (out.len() == 0) || (out[out.len() - 1] != idx) {
+            out.push(idx);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- frames, context, prompt
+
+pub struct Frame {
+    pub path: string,
+    pub elapsed_ms: u64,
+    pub snapshot: string
+}
+
+pub struct WindowInfo {
+    pub app_id: string,
+    pub title: string
+}
+
+pub fn no_window() -> WindowInfo {
+    WindowInfo { app_id: "".to_string(), title: "".to_string() }
+}
+
+// `niri msg -j focused-window` output.
+pub fn parse_window_json(text: &[u8]) -> WindowInfo {
+    let Some(v) = parse_json(text) else {
+        return no_window();
+    };
+    WindowInfo { app_id: jget_str(&v, b"app_id").bytes().trim().text(), title: jget_str(&v, b"title").bytes().trim().text() }
+}
+
+// Trims to ≤ 32 KiB, makes valid UTF-8 and compacts valid JSON onto one line; "" when empty.
+pub fn compact_context(raw: &[u8]) -> string {
+    mut n := raw.len();
+    if n > MAX_CONTEXT_FILE_BYTES {
+        n = MAX_CONTEXT_FILE_BYTES;
+    }
+    text := raw[0..n].to_text_lossy();
+    t := text.bytes().trim();
+    if t.len() == 0 {
+        return "".to_string();
+    }
+    if let Some(v) = parse_json(t) {
+        return json::to_text(&v);
+    }
+    t.text()
+}
+
+// The state file's compacted snapshot, or "" when missing, empty or older than `max_age_secs`
+// (0 disables the age check) at wall-clock `now_ms`.
+pub fn read_context_file(path: &[u8], max_age_secs: u64, now_wall_ms: u64) -> string {
+    if path.len() == 0 {
+        return "".to_string();
+    }
+    meta := fs::metadata(path) ?? return "".to_string();
+    if !meta.is_file() || (meta.size() == 0) {
+        return "".to_string();
+    }
+    if max_age_secs > 0 {
+        mtime := meta.modified.unix_millis();
+        if mtime > 0 {
+            age := now_wall_ms.i64() - mtime;
+            if age > (max_age_secs * 1000).i64() {
+                return "".to_string();
+            }
+        }
+    }
+    raw := fs::read(path) ?? return "".to_string();
+    compact_context(&raw)
+}
+
+// `--context-file`, else `<target cwd>/.borg/capture-context.json` when it exists.
+pub fn resolve_context_file(configured: &[u8], target_cwd: &[u8]) -> string {
+    if configured.len() > 0 {
+        return configured.text();
+    }
+    if target_cwd.len() == 0 {
+        return "".to_string();
+    }
+    candidate := target_cwd.text() + "/" + CONTEXT_FILE_NAME;
+    if fs::exists(candidate.bytes()) {
+        return candidate;
+    }
+    "".to_string()
+}
+
+pub fn secs2(ms: u64) -> string {
+    format("{:.2}", ms.f64() / 1000.0)
+}
+
+pub fn secs1(ms: u64) -> string {
+    format("{:.1}", ms.f64() / 1000.0)
+}
+
+fn file_name(path: &[u8]) -> string {
+    mut start: u64 = 0;
+    for i, b in path {
+        if b == '/' {
+            start = i + 1;
+        }
+    }
+    if start >= path.len() {
+        return "frame".to_string();
+    }
+    path[start..path.len()].text()
+}
+
+// The exact §7.3 prompt text.
+pub fn build_prompt(
+    transcript: &[u8],
+    is_multiframe: bool,
+    total_captured: u64,
+    span_ms: u64,
+    frames: &Frame[],
+    window: &WindowInfo,
+    context_file: &[u8],
+    hook: &[u8]
+) -> string {
+    mut out := "".to_string();
+    t := transcript.trim();
+    if t.len() > 0 {
+        out = t.text();
+    } else if is_multiframe {
+        out = f"Captured a {frames.len()}-frame sequence ({secs2(span_ms)}s) for review.";
+    } else {
+        out = "Captured screenshot for review.".to_string();
+    }
+    mut any_ctx := false;
+    for f in frames {
+        if f.snapshot.len() > 0 {
+            any_ctx = true;
+        }
+    }
+    hook_t := hook.trim();
+    if !is_multiframe && !any_ctx && (hook_t.len() == 0) {
+        return out;
+    }
+    out = out + "\n\n[Capture context]";
+    if is_multiframe {
+        mut note := f"{frames.len()} frame(s)";
+        if total_captured > frames.len() {
+            note = f"{frames.len()} of {total_captured} captured frames evenly sampled";
+        }
+        out = out + f"\n- Sequence: {note} over {secs2(span_ms)}s (attached in chronological order)";
+    }
+    if (window.app_id.len() > 0) && (window.title.len() > 0) {
+        out = out + f"\n- Window: {window.app_id} — {window.title}";
+    } else if window.app_id.len() > 0 {
+        out = out + f"\n- Window: {window.app_id}";
+    } else if window.title.len() > 0 {
+        out = out + f"\n- Window: {window.title}";
+    }
+    if (context_file.len() > 0) && any_ctx {
+        out = out + "\n- State file: " + context_file.text();
+    }
+    if is_multiframe {
+        mut distinct := string[];
+        for f in frames {
+            if f.snapshot.len() > 0 {
+                mut seen := false;
+                for d in &distinct {
+                    if d == f.snapshot {
+                        seen = true;
+                    }
+                }
+                if !seen {
+                    distinct.push(f.snapshot.bytes().text());
+                }
+            }
+        }
+        if distinct.len() == 1 {
+            out = out + "\n- State: " + distinct[0];
+        }
+        out = out + "\n- Frames:";
+        mut last := "".to_string();
+        mut has_last := false;
+        for i, f in frames {
+            out = out + f"\n  {i + 1}. +{secs2(f.elapsed_ms)}s ({file_name(f.path.bytes())})";
+            if (distinct.len() > 1) && (f.snapshot.len() > 0) && (!has_last || (last != f.snapshot)) {
+                out = out + " — " + f.snapshot;
+                last = f.snapshot.bytes().text();
+                has_last = true;
+            }
+        }
+    } else if (frames.len() > 0) && (frames[0].snapshot.len() > 0) {
+        out = out + "\n- State: " + frames[0].snapshot;
+    }
+    if hook_t.len() > 0 {
+        out = out + "\n- Hook context:\n" + hook_t.text();
+    }
+    out
+}
+
+// Context hook environment (§7.3): BORG_CAPTURE_MODE|DIR|FILES|TARGET_*|WINDOW_*.
+pub fn context_env(is_multiframe: bool, dir: &[u8], frames: &Frame[], target: &Target, has_target: bool, window: &WindowInfo) -> string[] {
+    mut envs := string[];
+    for e in process::environment_entries() {
+        if e.starts_with(b"BORG_CAPTURE_") {
+            continue;
+        }
+        envs.push(e.to_text_lossy());
+    }
+    if is_multiframe {
+        envs.push("BORG_CAPTURE_MODE=multiframe".to_string());
+    } else {
+        envs.push("BORG_CAPTURE_MODE=still".to_string());
+    }
+    envs.push("BORG_CAPTURE_DIR=" + dir.text());
+    mut files := "".to_string();
+    for i, f in frames {
+        if i > 0 {
+            files = files + "\n";
+        }
+        files = files + f.path;
+    }
+    envs.push("BORG_CAPTURE_FILES=" + files);
+    if has_target {
+        envs.push("BORG_CAPTURE_TARGET_SESSION=" + target.session_id);
+        envs.push("BORG_CAPTURE_TARGET_WORKSPACE=" + target_label(target));
+        if target.cwd.len() > 0 {
+            envs.push("BORG_CAPTURE_TARGET_CWD=" + target.cwd);
+        }
+    }
+    if window.app_id.len() > 0 {
+        envs.push("BORG_CAPTURE_WINDOW_APP_ID=" + window.app_id);
+    }
+    if window.title.len() > 0 {
+        envs.push("BORG_CAPTURE_WINDOW_TITLE=" + window.title);
+    }
+    envs
+}
+
+// ---------------------------------------------------------------- targets (§7.4 sessions.list)
+
+pub struct Target {
+    pub session_id: string,
+    pub parent_session_id: string,
+    pub workspace: string,
+    pub cwd: string,
+    pub title: string,
+    pub status: string,
+    pub pending_approval: bool,
+    pub attached_viewers: i64,
+    pub last_focus_at: string,
+    pub activity_at: string,
+    pub latest_prompt: string,
+    pub latest_response: string
+}
+
+pub fn empty_target() -> Target {
+    Target {
+        session_id: "".to_string(),
+        parent_session_id: "".to_string(),
+        workspace: "".to_string(),
+        cwd: "".to_string(),
+        title: "".to_string(),
+        status: "".to_string(),
+        pending_approval: false,
+        attached_viewers: -1,
+        last_focus_at: "".to_string(),
+        activity_at: "".to_string(),
+        latest_prompt: "".to_string(),
+        latest_response: "".to_string()
+    }
+}
+
+// Strips a `[Capture context]` block and collapses whitespace (§7.4 previews).
+pub fn clean_preview(raw: &[u8]) -> string {
+    mut head := raw;
+    if let Some(at) = raw.find(b"\n\n[Capture context]") {
+        head = raw[0..at];
+    }
+    words := head.split_whitespace();
+    mut out := u8[];
+    for i, w in words {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.append(w);
+    }
+    out.to_text_lossy()
+}
+
+pub fn parse_target(v: &json::Value) -> Target {
+    mut t := empty_target();
+    t.session_id = jget_str(v, b"session_id").to_lower();
+    t.parent_session_id = jget_str(v, b"parent_session_id");
+    t.workspace = jget_str(v, b"workspace_label");
+    t.cwd = jget_str(v, b"cwd");
+    t.title = clean_preview(jget_str(v, b"title").bytes());
+    t.status = jget_str(v, b"status");
+    t.pending_approval = jget_bool(v, b"pending_approval");
+    t.attached_viewers = jget_i64(v, b"attached_viewers", -1);
+    t.last_focus_at = jget_str(v, b"last_focus_at");
+    t.activity_at = jget_str(v, b"activity_at");
+    t.latest_prompt = clean_preview(jget_str(v, b"latest_prompt").bytes());
+    t.latest_response = clean_preview(jget_str(v, b"latest_response").bytes());
+    t
+}
+
+pub fn parse_targets(v: &json::Value) -> Target[] {
+    mut out := Target[];
+    if let Some(items) = v.as_array() {
+        for item in items {
+            t := parse_target(item);
+            if t.session_id.len() > 0 {
+                out.push(t);
+            }
+        }
+    }
+    out
+}
+
+fn basename(path: &[u8]) -> string {
+    mut end := path.len();
+    while (end > 1) && (path[end - 1] == '/') {
+        end -= 1;
+    }
+    mut start: u64 = 0;
+    for i in end {
+        if path[i] == '/' {
+            start = i + 1;
+        }
+    }
+    path[start..end].text()
+}
+
+pub fn target_matches(t: &Target, needle: &[u8]) -> bool {
+    lower := needle.text().to_lower();
+    if t.session_id.bytes().starts_with(lower.bytes()) {
+        return true;
+    }
+    if (t.workspace.len() > 0) && (t.workspace.to_lower() == lower) {
+        return true;
+    }
+    if t.cwd.len() > 0 {
+        expanded := expand_tilde(needle);
+        if t.cwd == expanded {
+            return true;
+        }
+        if basename(t.cwd.bytes()).to_lower() == lower {
+            return true;
+        }
+    }
+    false
+}
+
+fn ranks_before(a: &Target, b: &Target) -> bool {
+    a_att := a.attached_viewers > 0;
+    b_att := b.attached_viewers > 0;
+    if a_att != b_att {
+        return a_att;
+    }
+    if a.last_focus_at != b.last_focus_at {
+        return a.last_focus_at > b.last_focus_at;
+    }
+    if a.activity_at != b.activity_at {
+        return a.activity_at > b.activity_at;
+    }
+    a.session_id < b.session_id
+}
+
+// §7.4 ranking: match filter -> top-level before children -> attached viewers -> most recent
+// human focus -> activity -> session id. (borgd already ranks; this keeps the order stable.)
+pub fn rank_targets(list: &Target[], needle: &[u8]) -> Target[] {
+    mut pool := Target[];
+    for t in list {
+        if (needle.len() == 0) || target_matches(t, needle) {
+            pool.push(t.clone_target());
+        }
+    }
+    mut any_top := false;
+    for t in &pool {
+        if t.parent_session_id.len() == 0 {
+            any_top = true;
+        }
+    }
+    if any_top {
+        mut top := Target[];
+        for t in &pool {
+            if t.parent_session_id.len() == 0 {
+                top.push(t.clone_target());
+            }
+        }
+        pool = top;
+    }
+    pool.sort_by(|a, b| ranks_before(a, b));
+    pool
+}
+
+impl Target {
+    pub fn clone_target(&self) -> Target {
+        Target {
+            session_id: self.session_id.bytes().text(),
+            parent_session_id: self.parent_session_id.bytes().text(),
+            workspace: self.workspace.bytes().text(),
+            cwd: self.cwd.bytes().text(),
+            title: self.title.bytes().text(),
+            status: self.status.bytes().text(),
+            pending_approval: self.pending_approval,
+            attached_viewers: self.attached_viewers,
+            last_focus_at: self.last_focus_at.bytes().text(),
+            activity_at: self.activity_at.bytes().text(),
+            latest_prompt: self.latest_prompt.bytes().text(),
+            latest_response: self.latest_response.bytes().text()
+        }
+    }
+}
+
+pub fn target_label(t: &Target) -> string {
+    if t.workspace.len() > 0 {
+        return t.workspace.bytes().text();
+    }
+    if t.cwd.len() > 0 {
+        b := basename(t.cwd.bytes());
+        if b.len() > 0 {
+            return b;
+        }
+    }
+    short_id(t.session_id.bytes())
+}
+
+fn short_id(id: &[u8]) -> string {
+    if id.len() <= 8 {
+        return id.text();
+    }
+    id[0..8].text()
+}
+
+pub fn target_title(t: &Target) -> string {
+    if t.title.bytes().trim().len() > 0 {
+        return t.title.bytes().trim().text();
+    }
+    if t.latest_prompt.bytes().trim().len() > 0 {
+        return t.latest_prompt.bytes().trim().text();
+    }
+    "session " + short_id(t.session_id.bytes())
+}
+
+// HUD status label and kind (§7.4): approval => attention; 0 viewers => running/detached;
+// running => running; failed => attention; ready/completed => idle; stopped => detached.
+pub fn hud_status(t: &Target) -> string {
+    if t.pending_approval {
+        return "approval".to_string();
+    }
+    running := (t.status == "running") || (t.status == "starting");
+    if t.attached_viewers == 0 {
+        if running {
+            return "running".to_string();
+        }
+        return "detached".to_string();
+    }
+    if running {
+        return "running".to_string();
+    }
+    match t.status.bytes() {
+        "waiting_for_approval" => "approval".to_string(),
+        "failed" => "failed".to_string(),
+        "stopped" => "stopped".to_string(),
+        _ => "idle".to_string()
+    }
+}
+
+pub fn hud_kind(status: &[u8]) -> string {
+    match status {
+        "approval" | "failed" => "attention".to_string(),
+        "running" => "running".to_string(),
+        "detached" | "stopped" => "detached".to_string(),
+        _ => "idle".to_string()
+    }
+}
+
+// Wheel/scroll selection wraps (rem_euclid).
+pub fn step_selection(selected: u64, delta: i64, n: u64) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    m := n.i64();
+    r := (selected.i64() + delta) % m;
+    if r < 0 {
+        return (r + m).u64();
+    }
+    r.u64()
+}
+
+pub fn target_json(t: &Target) -> json::Value {
+    jobj(json::Member[
+        jm("session_id", jstr(t.session_id.bytes())),
+        jm("workspace", jstr(target_label(t).bytes())),
+        jm("title", jstr(target_title(t).bytes())),
+        jm("cwd", jstr(t.cwd.bytes())),
+        jm("status", jstr(hud_status(t).bytes()))
+    ])
+}
+
+// ---------------------------------------------------------------- HUD NDJSON (borg_capture_hud.h)
+
+pub struct HudItem {
+    pub workspace: string,
+    pub title: string,
+    pub status: string,
+    pub kind: string,
+    pub prompt: string,
+    pub response: string,
+    pub focused: bool
+}
+
+pub fn hud_item(t: &Target, focused: bool) -> HudItem {
+    s := hud_status(t);
+    HudItem {
+        workspace: target_label(t),
+        title: target_title(t),
+        kind: hud_kind(s.bytes()),
+        status: s,
+        prompt: t.latest_prompt.bytes().text(),
+        response: t.latest_response.bytes().text(),
+        focused: focused
+    }
+}
+
+pub fn hud_targets_json(items: &HudItem[]) -> json::Value {
+    mut arr := json::Value[];
+    for it in items {
+        mut m := json::Member[
+            jm("workspace", jstr(it.workspace.bytes())),
+            jm("title", jstr(it.title.bytes())),
+            jm("status", jstr(it.status.bytes())),
+            jm("kind", jstr(it.kind.bytes())),
+            jm("focused", json::Value::Bool(it.focused))
+        ];
+        if it.prompt.len() > 0 {
+            m.push(jm("prompt", jstr(it.prompt.bytes())));
+        }
+        if it.response.len() > 0 {
+            m.push(jm("response", jstr(it.response.bytes())));
+        }
+        arr.push(jobj(m));
+    }
+    json::Value::Array(arr)
+}
+
+pub struct HudInit {
+    pub summary: string,
+    pub context: string,
+    pub message: string,
+    pub frame_count: u64,
+    pub duration_ms: u64,
+    pub thumbnail: string,
+    pub scroll_switch: bool,
+    pub scroll_hint: string
+}
+
+// The first state line: phase recording with the capture preview and target list.
+pub fn hud_init_line(init: &HudInit, items: &HudItem[], selected: u64) -> string {
+    mut m := json::Member[
+        jm("phase", jstr(b"recording")),
+        jm("level", json::Value::Float(0.0)),
+        jm("elapsed_ms", jint(0)),
+        jm("targets", hud_targets_json(items)),
+        jm("selected_idx", jint(selected)),
+        jm("frame_count", jint(init.frame_count)),
+        jm("duration_ms", jint(init.duration_ms)),
+        jm("summary", jstr(init.summary.bytes())),
+        jm("message", jstr(init.message.bytes())),
+        jm("scroll_switch", json::Value::Bool(init.scroll_switch)),
+        jm("scroll_hint", jstr(init.scroll_hint.bytes()))
+    ];
+    if init.context.len() > 0 {
+        m.push(jm("context", jstr(init.context.bytes())));
+    } else {
+        m.push(jm("context", json::Value::Null));
+    }
+    if init.thumbnail.len() > 0 {
+        m.push(jm("thumbnail", jstr(init.thumbnail.bytes())));
+    }
+    json::to_text(&jobj(m))
+}
+
+pub fn hud_level_line(level: f64, elapsed_ms: u64) -> string {
+    mut l := level;
+    if l < 0.0 {
+        l = 0.0;
+    }
+    if l > 1.0 {
+        l = 1.0;
+    }
+    json::to_text(&jobj(json::Member[jm("level", json::Value::Float(l)), jm("elapsed_ms", jint(elapsed_ms))]))
+}
+
+pub fn hud_select_line(selected: u64) -> string {
+    json::to_text(&jobj(json::Member[jm("selected_idx", jint(selected))]))
+}
+
+pub fn hud_phase_line(phase: &[u8], message: &[u8]) -> string {
+    json::to_text(&jobj(json::Member[jm("phase", jstr(phase)), jm("message", jstr(message))]))
+}
+
+pub fn hud_error_line(error: &[u8]) -> string {
+    json::to_text(&jobj(json::Member[jm("phase", jstr(b"error")), jm("error", jstr(error))]))
+}
+
+pub fn hud_sent_line(target: &HudItem, transcript: &[u8]) -> string {
+    mut m := json::Member[
+        jm("phase", jstr(b"sent")),
+        jm("message", jstr(("Delivered to " + target.workspace).bytes()))
+    ];
+    if transcript.len() > 0 {
+        m.push(jm("transcript", jstr(transcript)));
+    } else {
+        m.push(jm("transcript", json::Value::Null));
+    }
+    json::to_text(&jobj(m))
+}
+
+pub fn hud_close_line() -> string {
+    json::to_text(&jobj(json::Member[jm("close", json::Value::Bool(true))]))
+}
+
+pub enum HudEvent {
+    Ready,
+    Unavailable(string),
+    Select(u64),
+    Wheel(i64),
+    Stop,
+    Cancel,
+    Hover(bool),
+    Other
+}
+
+pub fn parse_hud_event(line: &[u8]) -> HudEvent {
+    let Some(v) = parse_json(line) else {
+        return HudEvent::Other;
+    };
+    ev := jget_str(&v, b"event");
+    match ev.bytes() {
+        "ready" => HudEvent::Ready,
+        "unavailable" => HudEvent::Unavailable(jget_str(&v, b"reason")),
+        "select" => HudEvent::Select(jget_i64(&v, b"index", 0).u64()),
+        "wheel" => HudEvent::Wheel(jget_i64(&v, b"delta", 0)),
+        "stop" => HudEvent::Stop,
+        "cancel" => HudEvent::Cancel,
+        "hover" => HudEvent::Hover(jget_bool(&v, b"over_hud")),
+        _ => HudEvent::Other
+    }
+}
+
+// ---------------------------------------------------------------- delivery (§7.4 session.prompt)
+
+// UUIDv7 from a millisecond timestamp and 10 random bytes (RFC 9562 §5.7).
+pub fn uuid_v7(ms: u64, rand: &[u8]) -> u8[] {
+    mut b := u8[0; 16];
+    for i in 6 {
+        b[i] = ((ms >> ((5 - i) * 8)) & 255).wrap_u8();
+    }
+    for i in 10 {
+        if i < rand.len() {
+            b[6 + i] = rand[i];
+        }
+    }
+    b[6] = (b[6] & 15) | 112;
+    b[8] = (b[8] & 63) | 128;
+    b
+}
+
+pub fn new_message_id() -> u8[] {
+    mut r := u8[0; 10];
+    unsafe {
+        ffi_sys::borg_csprng(&mut r);
+    }
+    uuid_v7(wall_ms(), &r)
+}
+
+pub fn uuid_string(b: &[u8]) -> string {
+    digits := b"0123456789abcdef";
+    mut out := u8[];
+    for i, x in b {
+        if (i == 4) || (i == 6) || (i == 8) || (i == 10) {
+            out.push('-');
+        }
+        out.push(digits[(x >> 4).u64()]);
+        out.push(digits[(x & 15).u64()]);
+    }
+    out.text()
+}
+
+pub fn parse_uuid(s: &[u8]) -> u8[]? {
+    if !is_uuid(s) {
+        return None;
+    }
+    mut out := u8[];
+    mut hi: u64 = 0;
+    mut half := false;
+    for c in s {
+        if c == '-' {
+            continue;
+        }
+        if half {
+            out.push((hi * 16 + hex_val(c)).wrap_u8());
+            half = false;
+        } else {
+            hi = hex_val(c);
+            half = true;
+        }
+    }
+    Some(out)
+}
+
+pub struct PromptRequest {
+    pub session_id: string,
+    pub message_id: u8[],
+    pub text: string,
+    pub attachments: string[],
+    pub delivery: Delivery
+}
+
+pub fn session_prompt_params(r: &PromptRequest) -> json::Value {
+    jobj(json::Member[
+        jm("session_id", jstr(r.session_id.bytes())),
+        jm("message_id", jstr(uuid_string(&r.message_id).bytes())),
+        jm("text", jstr(r.text.bytes())),
+        jm("attachments", jstrs(&r.attachments)),
+        jm("delivery", jstr(delivery_name(r.delivery).bytes()))
+    ])
+}
+
+pub fn borgd_request_line(id: u64, method: &[u8], params: json::Value) -> string {
+    json::to_text(&jobj(json::Member[jm("id", jint(id)), jm("method", jstr(method)), jm("params", params)])) + "\n"
+}
+
+pub fn command_kind_name(d: Delivery) -> string {
+    match d {
+        Delivery::Steer => "SteerTurn".to_string(),
+        Delivery::Queue => "SendPrompt".to_string()
+    }
+}
+
+// The Borg Protocol v2 command for the same delivery: SteerTurn (steer, turn 0 = active turn) or
+// SendPrompt (queue), keyed by the message id as `client_cmd_id` so every retry is the same command.
+pub fn encode_prompt_command(r: &PromptRequest) -> borg_proto::Status!u8[] {
+    session := parse_uuid(r.session_id.bytes()) ?? u8[0; 16];
+    mut b := borg_proto::Builder::new();
+    match r.delivery {
+        Delivery::Steer => {
+            root := borg_proto::SteerTurnBuilder::init_root(&mut b)?;
+            root.set_client_cmd_id(&mut b, &r.message_id)?;
+            root.set_session_id(&mut b, &session)?;
+            root.set_turn_id(&mut b, 0)?;
+            root.set_text(&mut b, r.text.bytes())?;
+            b.finish(borg_proto::Kind::SteerTurn.u8().u64())?;
+        },
+        Delivery::Queue => {
+            root := borg_proto::SendPromptBuilder::init_root(&mut b)?;
+            root.set_client_cmd_id(&mut b, &r.message_id)?;
+            root.set_session_id(&mut b, &session)?;
+            root.set_text(&mut b, r.text.bytes())?;
+            b.finish(borg_proto::Kind::SendPrompt.u8().u64())?;
+        }
+    }
+    b.bytes().copy()
+}
+
+// ---------------------------------------------------------------- environment helpers
+
+pub fn command_path(name: &[u8]) -> string {
+    if name.contains(b"/") {
+        if fs::exists(name) {
+            return name.text();
+        }
+        return "".to_string();
+    }
+    path := env::var(b"PATH") ?? "".to_string();
+    for dir in path.bytes().split_byte(':') {
+        if dir.len() == 0 {
+            continue;
+        }
+        candidate := dir.text() + "/" + name.text();
+        meta := fs::metadata(candidate.bytes()) ?? continue;
+        if meta.is_file() {
+            return candidate;
+        }
+    }
+    "".to_string()
+}
+
+pub fn command_exists(name: &[u8]) -> bool {
+    command_path(name).len() > 0
+}
+
+// A native helper: `$<env_var>`, beside this executable, the repo's native/dist/bin (dev builds in
+// borg2/build), then PATH.
+pub fn helper_path(name: &[u8], env_var: &[u8]) -> string {
+    if let Some(v) = env::var(env_var) {
+        if fs::exists(v.bytes()) {
+            return v;
+        }
+    }
+    exe := process::executable();
+    mut dir := exe.copy();
+    while (dir.len() > 0) && (dir[dir.len() - 1] != '/') {
+        dir.pop();
+    }
+    candidates := string[
+        dir.text() + name.text(),
+        dir.text() + "../../native/dist/bin/" + name.text(),
+        dir.text() + "../native/dist/bin/" + name.text()
+    ];
+    for c in &candidates {
+        if fs::exists(c.bytes()) {
+            return fs::normalize(c.bytes()).show();
+        }
+    }
+    command_path(name)
+}
+
+fn eprint_line(text: &[u8]) {
+    mut data := u8[];
+    data.append(text);
+    data.push(10);
+    write_all(2, &data, 1000);
+}
+
+fn pad2(n: i32) -> string {
+    format("{:02}", n)
+}
+
+fn i32_at(buf: &[u8], at: u64) -> i32 {
+    v := buf[at].u32() | (buf[at + 1].u32() << 8) | (buf[at + 2].u32() << 16) | (buf[at + 3].u32() << 24);
+    v.wrap_i32()
+}
+
+// Local time `YYYYmmdd-HHMMSS` for screenshot and burst names.
+pub fn local_stamp() -> string {
+    secs := time::unix_seconds();
+    mut tbuf := u8[];
+    put_u64(&mut tbuf, secs);
+    mut tm := u8[0; 64];
+    unsafe {
+        c_localtime_r(tbuf.cptr(), tm.cptr_mut());
+    }
+    year := i32_at(&tm, 20) + 1900;
+    f"{year}{pad2(i32_at(&tm, 16) + 1)}{pad2(i32_at(&tm, 12))}-{pad2(i32_at(&tm, 8))}{pad2(i32_at(&tm, 4))}{pad2(i32_at(&tm, 0))}"
+}
+
+pub enum Cue: u8 {
+    BurstStart = 0,
+    RecordStart = 1,
+    RecordStop = 2,
+    ScrollTick = 3,
+    Delivered = 4,
+    Error = 5
+}
+
+fn cue_file(c: Cue) -> string {
+    match c {
+        Cue::BurstStart => "/usr/share/sounds/freedesktop/stereo/camera-shutter.oga".to_string(),
+        Cue::RecordStart => "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga".to_string(),
+        Cue::RecordStop => "/usr/share/sounds/freedesktop/stereo/audio-volume-change.oga".to_string(),
+        Cue::ScrollTick => "/usr/share/sounds/freedesktop/stereo/audio-volume-change.oga".to_string(),
+        Cue::Delivered => "/usr/share/sounds/freedesktop/stereo/complete.oga".to_string(),
+        Cue::Error => "/usr/share/sounds/freedesktop/stereo/dialog-error.oga".to_string()
+    }
+}
+
+// Fire-and-forget: the player is reaped by init when we exit (PDEATHSIG only on our death).
+pub fn play_cue(enabled: bool, c: Cue) {
+    if !enabled {
+        return;
+    }
+    file := cue_file(c);
+    if !fs::exists(file.bytes()) {
+        return;
+    }
+    tick := c == Cue::ScrollTick;
+    none := string[];
+    if command_exists(b"paplay") {
+        mut vol := "--volume=24576".to_string();
+        if tick {
+            vol = "--volume=15000".to_string();
+        }
+        spawn(&string["paplay".to_string(), vol, file], &none, false, false, false);
+        return;
+    }
+    if command_exists(b"pw-play") {
+        mut vol := "--volume=0.38".to_string();
+        if tick {
+            vol = "--volume=0.22".to_string();
+        }
+        spawn(&string["pw-play".to_string(), vol, file], &none, false, false, false);
+    }
+}
+
+pub fn notify(enabled: bool, summary: &[u8], body: &[u8], critical: bool) {
+    if !enabled || !command_exists(b"notify-send") {
+        return;
+    }
+    mut argv := string[
+        "notify-send".to_string(), "-a".to_string(), "Borg Capture".to_string(), "-h".to_string(),
+        "string:x-canonical-private-synchronous:borg-capture".to_string(), "-t".to_string()
+    ];
+    if critical {
+        argv.push("5000".to_string());
+        argv.push("-u".to_string());
+        argv.push("critical".to_string());
+    } else {
+        argv.push("2500".to_string());
+    }
+    argv.push(summary.text());
+    argv.push(body.text());
+    none := string[];
+    spawn(&argv, &none, false, false, false);
+}
+
+pub fn copy_to_clipboard(text: &[u8]) {
+    if (text.len() == 0) || !command_exists(b"wl-copy") {
+        return;
+    }
+    none := string[];
+    mut c := spawn(&string["wl-copy".to_string()], &none, true, false, false);
+    if !c.running {
+        return;
+    }
+    write_all(c.proc.stdin_fd, text, 1000);
+    c.close_stdin();
+    deadline := now_ms() + 1000;
+    while c.running && (now_ms() < deadline) {
+        time::sleep_ms(10);
+        c.pump();
+    }
+}
+
+pub fn format_delivery_notification(workspace: &[u8], frames: u64, transcript: &[u8]) -> string {
+    mut tag := f"{frames} frames";
+    if frames == 1 {
+        tag = "1 frame".to_string();
+    }
+    t := transcript.trim();
+    if t.len() == 0 {
+        return f"{workspace.text()} ({tag})";
+    }
+    mut snippet := u8[];
+    mut count: u64 = 0;
+    for ch in t.chars() {
+        if count < 90 {
+            snippet.push_char(ch);
+        }
+        count += 1;
+    }
+    mut ellipsis := "".to_string();
+    if count > 90 {
+        ellipsis = "…".to_string();
+    }
+    f"{workspace.text()} ({tag}): \"{snippet.text()}{ellipsis}\""
+}
+
+// ---------------------------------------------------------------- the running capture
+
+@move struct Rt {
+    cli: Cli,
+    inst: Instance,
+    sigfd: i64,
+    interrupted: bool,
+    evdev: Child,
+    hold_btn: string,
+    hold_down: bool,
+    hold_seen: bool,
+    wheel: i64,
+    hud: Child,
+    hud_state: u8,
+    hud_deadline: u64,
+    hud_over: bool,
+    hud_stop: bool,
+    hud_cancel: bool,
+    hud_select: i64,
+    hud_wheel: i64
+}
+
+const HUD_OFF: u8 = 0;
+const HUD_STARTING: u8 = 1;
+const HUD_READY: u8 = 2;
+const HUD_FAILED: u8 = 3;
+
+// Blocks SIGINT/SIGTERM and reads them from a signalfd so Ctrl-C cancels like ✕ does.
+fn install_signals() -> i64 {
+    mut set := u8[0; 128];
+    mut fd: i32 = -1;
+    unsafe {
+        c_signal(13, 1);
+        c_sigemptyset(set.cptr_mut());
+        c_sigaddset(set.cptr_mut(), 2);
+        c_sigaddset(set.cptr_mut(), 15);
+        c_pthread_sigmask(0, set.cptr(), CMutPtr::null());
+        fd = c_signalfd(-1, set.cptr(), 526336);
+    }
+    fd.i64()
+}
+
+fn new_rt(cli: Cli, inst: Instance) -> Rt {
+    Rt {
+        cli: cli,
+        inst: inst,
+        sigfd: -1,
+        interrupted: false,
+        evdev: no_child(),
+        hold_btn: "".to_string(),
+        hold_down: false,
+        hold_seen: false,
+        wheel: 0,
+        hud: no_child(),
+        hud_state: HUD_OFF,
+        hud_deadline: 0,
+        hud_over: false,
+        hud_stop: false,
+        hud_cancel: false,
+        hud_select: -1,
+        hud_wheel: 0
+    }
+}
+
+impl Rt {
+    // Waits up to `wait_ms` for any input, then handles control clients, signals, evdev and HUD.
+    fn tick(&mut self, wait_ms: u64) {
+        fds := i64[self.inst.listen_fd, self.sigfd, self.evdev.proc.stdout_fd, self.hud.proc.stdout_fd];
+        poll_readable(&fds, wait_ms);
+        self.inst.pump();
+        if self.sigfd >= 0 {
+            mut info := u8[0; 128];
+            mut n: i64 = 0;
+            unsafe {
+                n = c_read(self.sigfd.i32(), &mut info);
+            }
+            if n > 0 {
+                self.interrupted = true;
+            }
+        }
+        if self.evdev.proc.stdout_fd >= 0 {
+            self.evdev.pump();
+            for line in take_lines(&mut self.evdev.out) {
+                match parse_evdev_line(line.bytes()) {
+                    EvdevEvent::Button(b) => {
+                        if b.btn == self.hold_btn {
+                            self.hold_down = b.down;
+                            self.hold_seen = true;
+                        }
+                    },
+                    EvdevEvent::Wheel(d) => { self.wheel += d; },
+                    EvdevEvent::Other => {}
+                }
+            }
+            if self.evdev.out_eof {
+                // Without the reader no release can be seen; treat the button as released.
+                self.evdev.kill(100);
+                self.hold_down = false;
+            }
+        }
+        if self.hud_state == HUD_STARTING || self.hud_state == HUD_READY {
+            self.hud.pump();
+            for line in take_lines(&mut self.hud.out) {
+                match parse_hud_event(line.bytes()) {
+                    HudEvent::Ready => { self.hud_state = HUD_READY; },
+                    HudEvent::Unavailable(r) => {
+                        self.hud_state = HUD_FAILED;
+                        eprint_line(("borg capture: HUD unavailable: " + r).bytes());
+                    },
+                    HudEvent::Select(i) => { self.hud_select = i.i64(); },
+                    HudEvent::Wheel(d) => { self.hud_wheel += d; },
+                    HudEvent::Stop => { self.hud_stop = true; },
+                    HudEvent::Cancel => { self.hud_cancel = true; },
+                    HudEvent::Hover(o) => { self.hud_over = o; },
+                    HudEvent::Other => {}
+                }
+            }
+            if self.hud_state == HUD_STARTING && now_ms() >= self.hud_deadline {
+                // Never stall on a HUD that is still loading fonts or waiting for configure.
+                eprint_line(b"borg capture: HUD did not become ready in time");
+                self.hud_state = HUD_FAILED;
+            }
+            if self.hud.out_eof && !self.hud.running {
+                self.hud_state = HUD_FAILED;
+            }
+            if self.hud_state == HUD_FAILED {
+                self.hud.kill(100);
+            }
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.inst.cancel || self.hud_cancel || self.interrupted
+    }
+
+    fn start_evdev(&mut self) -> bool {
+        if self.evdev.running {
+            return true;
+        }
+        bin := helper_path(b"borg-evdev", b"BORG_CAPTURE_EVDEV_BIN");
+        if bin.len() == 0 {
+            return false;
+        }
+        none := string[];
+        self.evdev = spawn(&string[bin], &none, true, true, false);
+        self.hold_btn = evdev_button(self.cli.hold_button);
+        self.evdev.running
+    }
+
+    // Spawns the HUD and sends the first state; readiness arrives through `tick`.
+    fn start_hud(&mut self, init_line: &[u8]) {
+        bin := helper_path(b"borg-capture-hud", b"BORG_CAPTURE_HUD_BIN");
+        if bin.len() == 0 {
+            self.hud_state = HUD_FAILED;
+            return;
+        }
+        none := string[];
+        self.hud = spawn(&string[bin], &none, true, true, false);
+        if !self.hud.running {
+            self.hud_state = HUD_FAILED;
+            return;
+        }
+        self.hud_state = HUD_STARTING;
+        self.hud_deadline = now_ms() + HUD_READY_TIMEOUT_MS;
+        if !self.hud.write_line(init_line) {
+            self.hud_state = HUD_FAILED;
+            self.hud.kill(100);
+        }
+    }
+
+    fn hud_send(&mut self, line: &[u8]) {
+        if self.hud_state == HUD_STARTING || self.hud_state == HUD_READY {
+            if !self.hud.write_line(line) {
+                self.hud_state = HUD_FAILED;
+                self.hud.kill(100);
+            }
+        }
+    }
+
+    fn hud_live(&self) -> bool {
+        self.hud_state == HUD_READY
+    }
+
+    fn close_hud(&mut self) {
+        if self.hud.running {
+            self.hud.write_line(hud_close_line().bytes());
+            self.hud.close_stdin();
+            self.hud.kill(300);
+        }
+        self.hud_state = HUD_OFF;
+    }
+
+    fn shutdown(&mut self) {
+        self.close_hud();
+        self.evdev.kill(100);
+        self.inst.release();
+    }
+}
+
+// Runs a tool to completion while serving control requests; cancellation kills it.
+pub struct ToolResult {
+    pub code: i64,
+    pub out: u8[],
+    pub err: u8[],
+    pub cancelled: bool,
+    pub timed_out: bool
+}
+
+fn run_tool(rt: &mut Rt, argv: &string[], envp: &string[], timeout_ms: u64, cancellable: bool, out_cap: u64) -> ToolResult {
+    mut c := spawn(argv, envp, false, true, true);
+    mut r := ToolResult { code: -1, out: u8[], err: u8[], cancelled: false, timed_out: false };
+    if !c.running {
+        return r;
+    }
+    deadline := now_ms() + timeout_ms;
+    loop {
+        c.pump();
+        if c.finished() {
+            break;
+        }
+        if cancellable && rt.cancelled() {
+            r.cancelled = true;
+            c.kill(200);
+            break;
+        }
+        if (timeout_ms > 0) && (now_ms() >= deadline) {
+            r.timed_out = true;
+            c.kill(200);
+            break;
+        }
+        if (out_cap > 0) && (c.out.len() > out_cap) {
+            c.kill(200);
+            break;
+        }
+        fds := i64[c.proc.stdout_fd, c.proc.stderr_fd, rt.inst.listen_fd, rt.sigfd, rt.evdev.proc.stdout_fd, rt.hud.proc.stdout_fd];
+        poll_readable(&fds, 10);
+        rt.tick(0);
+    }
+    c.pump();
+    c.release_pipes();
+    r.code = c.exit_code;
+    r.out = c.out;
+    r.err = c.err;
+    if (out_cap > 0) && (r.out.len() > out_cap) {
+        r.out.truncate(out_cap);
+    }
+    r
+}
+
+pub enum DmsResult {
+    Path(string),
+    Cancelled,
+    Unknown
+}
+
+// `dms screenshot --json`: success -> path, cancelled -> Cancelled, anything else -> Unknown.
+pub fn parse_dms_output(stdout: &[u8]) -> DmsResult {
+    mut last := "".to_string();
+    for line in stdout.lines() {
+        if line.trim().starts_with(b"{") {
+            last = line.trim().text();
+        }
+    }
+    let Some(v) = parse_json(last.bytes()) else {
+        return DmsResult::Unknown;
+    };
+    match jget_str(&v, b"status").bytes() {
+        "success" => {
+            p := jget_str(&v, b"path");
+            if p.len() == 0 {
+                return DmsResult::Unknown;
+            }
+            return DmsResult::Path(p);
+        },
+        "cancelled" => { return DmsResult::Cancelled; },
+        _ => { return DmsResult::Unknown; }
+    }
+}
+
+pub fn screenshot_backend(custom: &[u8]) -> string {
+    if custom.trim().len() > 0 {
+        return "custom command".to_string();
+    }
+    if command_exists(b"dms") {
+        return "dms screenshot".to_string();
+    }
+    if command_exists(b"grim") && command_exists(b"slurp") {
+        return "grim + slurp".to_string();
+    }
+    if command_exists(b"grim") {
+        return "grim".to_string();
+    }
+    "".to_string()
+}
+
+// STILL: interactive region selection. "" means cancelled or nothing selected.
+fn capture_still(rt: &mut Rt, dir: &[u8]) -> CapErr!string {
+    custom := rt.cli.screenshot_command.bytes().text();
+    backend := screenshot_backend(custom.bytes());
+    if backend.len() == 0 {
+        return err(b"no screenshot tool found; install `dms` or `grim`+`slurp`, or set BORG_CAPTURE_SCREENSHOT_COMMAND");
+    }
+    output := dir.text() + "/borg-capture-" + local_stamp() + ".png";
+    none := string[];
+    if backend == "custom command" {
+        script := custom.replace("{dir}", dir.text()).replace("{output}", output.bytes().text());
+        r := run_tool(rt, &string["sh".to_string(), "-c".to_string(), script], &none, 0, true, 0);
+        if r.cancelled || (r.code != 0) {
+            return "".to_string();
+        }
+        match parse_dms_output(&r.out) {
+            DmsResult::Path(p) => { return p; },
+            DmsResult::Cancelled => { return "".to_string(); },
+            DmsResult::Unknown => {}
+        }
+        printed := r.out.trim().text();
+        if (printed.len() > 0) && fs::exists(printed.bytes()) {
+            return printed;
+        }
+        if fs::exists(output.bytes()) {
+            return output;
+        }
+        return err(b"custom screenshot command did not produce an output file");
+    }
+    if backend == "dms screenshot" {
+        mut argv := string["dms".to_string(), "screenshot".to_string(), "region".to_string(), "--no-notify".to_string(), "--json".to_string(), "--dir".to_string(), dir.text()];
+        if !rt.cli.region_confirm {
+            argv.push("--no-confirm".to_string());
+        }
+        r := run_tool(rt, &argv, &none, 0, true, 0);
+        if r.cancelled {
+            return "".to_string();
+        }
+        match parse_dms_output(&r.out) {
+            DmsResult::Path(p) => { return p; },
+            _ => {}
+        }
+        if r.code != 0 {
+            e := r.err.trim().text();
+            if (e.len() == 0) || e.to_lower().contains("cancel") {
+                return "".to_string();
+            }
+            return CapErr { msg: "dms screenshot failed: " + e };
+        }
+        return "".to_string();
+    }
+    if backend == "grim + slurp" {
+        g := run_tool(rt, &string["slurp".to_string()], &none, 0, true, 0);
+        if g.cancelled || (g.code != 0) {
+            return "".to_string();
+        }
+        geom := g.out.trim().text();
+        if geom.len() == 0 {
+            return "".to_string();
+        }
+        r := run_tool(rt, &string["grim".to_string(), "-g".to_string(), geom, output.bytes().text()], &none, 0, false, 0);
+        if r.code != 0 {
+            return CapErr { msg: f"grim failed with status {r.code}" };
+        }
+        return output;
+    }
+    r := run_tool(rt, &string["grim".to_string(), output.bytes().text()], &none, 0, false, 0);
+    if r.code != 0 {
+        return CapErr { msg: f"grim failed with status {r.code}" };
+    }
+    output
+}
+
+fn capture_burst_frame(rt: &mut Rt, burst_dir: &[u8], name: &[u8]) -> CapErr!string {
+    dest := burst_dir.text() + "/" + name.text();
+    none := string[];
+    if command_exists(b"dms") {
+        mut sub := "full".to_string();
+        if rt.cli.multiframe_target == MfTarget::Window {
+            sub = "window".to_string();
+        }
+        argv := string[
+            "dms".to_string(), "screenshot".to_string(), sub, "--no-clipboard".to_string(), "--no-notify".to_string(),
+            "-f".to_string(), "jpg".to_string(), "-q".to_string(), "88".to_string(), "--json".to_string(),
+            "--dir".to_string(), burst_dir.text(), "--filename".to_string(), name.text()
+        ];
+        r := run_tool(rt, &argv, &none, 5000, false, 0);
+        match parse_dms_output(&r.out) {
+            DmsResult::Path(p) => { return p; },
+            _ => {}
+        }
+        if fs::exists(dest.bytes()) {
+            return dest;
+        }
+        return CapErr { msg: "dms multi-frame capture failed: " + r.err.trim().text() };
+    }
+    if command_exists(b"grim") {
+        r := run_tool(rt, &string["grim".to_string(), "-t".to_string(), "jpeg".to_string(), "-q".to_string(), "88".to_string(), dest.bytes().text()], &none, 5000, false, 0);
+        if r.code != 0 {
+            return CapErr { msg: f"grim frame capture failed with status {r.code}" };
+        }
+        return dest;
+    }
+    err(b"no screenshot tool found for multi-frame capture; install `dms` or `grim`")
+}
+
+pub enum BurstOutcome {
+    Captured(Frame[]),
+    FallbackStill,
+    Cancelled
+}
+
+fn wait_burst(rt: &mut Rt, burst: &mut Burst) {
+    burst.released = rt.hold_seen && !rt.hold_down;
+    burst.ipc_stop = rt.inst.stop_multiframe;
+    burst.cancelled = rt.cancelled();
+}
+
+// MULTIFRAME: frames every max(1000/fps, 80) ms until release / control stop / max duration.
+fn capture_multiframe(rt: &mut Rt, dir: &[u8], use_release: bool, context_file: &[u8], span_out: &mut u64) -> CapErr!BurstOutcome {
+    burst_dir := dir.text() + "/burst-" + local_stamp();
+    bd := cstr_of(burst_dir.bytes());
+    unsafe {
+        ffi_sys::borg_fs_mkdir_p(bd.cstr(), 493);
+    }
+    mut burst := new_burst(use_release, rt.cli.fps, rt.cli.max_duration_ms, now_ms());
+    if burst.begin() {
+        announce_burst(rt, use_release);
+    }
+    mut frames := Frame[];
+    loop {
+        rt.tick(0);
+        wait_burst(rt, &mut burst);
+        now := now_ms();
+        step := burst.next(now);
+        if burst_discard(step, burst_dir.bytes()) {
+            if step == BurstStep::Cancel {
+                return BurstOutcome::Cancelled;
+            }
+            return BurstOutcome::FallbackStill;
+        }
+        if step == BurstStep::Stop {
+            break;
+        }
+        if step == BurstStep::Wait {
+            rt.tick(burst.wait_ms(now));
+            continue;
+        }
+        if step == BurstStep::FrameWithCue {
+            announce_burst(rt, use_release);
+        }
+        name := format("frame-{:03}.jpg", burst.frames + 1);
+        elapsed := now - burst.started_ms;
+        path := capture_burst_frame(rt, burst_dir.bytes(), name.bytes())?;
+        snapshot := read_context_file(context_file, rt.cli.context_max_age_secs, wall_ms());
+        frames.push(Frame { path: path, elapsed_ms: elapsed, snapshot: snapshot });
+        burst.frame_done();
+    }
+    span_out.* = now_ms() - burst.started_ms;
+    BurstOutcome::Captured(frames)
+}
+
+fn announce_burst(rt: &mut Rt, use_release: bool) {
+    play_cue(rt.cli.sounds, Cue::BurstStart);
+    mut hint := "Capturing frames — press hotkey again to dictate".to_string();
+    if use_release {
+        hint = "Capturing frames — release button to dictate".to_string();
+    }
+    notify(rt.cli.notifications, b"Borg Capture", hint.bytes(), false);
+}
+
+// ---------------------------------------------------------------- borgd JSON-lines client (§7.4)
+
+pub struct Pending {
+    pub fd: i64,
+    pub buf: u8[],
+    pub line: string,
+    pub done: bool
+}
+
+pub fn borgd_send(sock: &[u8], id: u64, method: &[u8], params: json::Value) -> Pending {
+    mut p := Pending { fd: -1, buf: u8[], line: "".to_string(), done: true };
+    sp := cstr_of(sock);
+    mut out := ffi_sys::FdOut { val: -1 };
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_sys::borg_ipc_connect(sp.cstr(), &mut out);
+    }
+    if rc != 0 {
+        return p;
+    }
+    unsafe {
+        ffi_sys::borg_ipc_set_nonblocking(out.val, 1);
+    }
+    if !write_all(out.val, borgd_request_line(id, method, params).bytes(), 1000) {
+        close_fd(out.val);
+        return p;
+    }
+    p.fd = out.val;
+    p.done = false;
+    p
+}
+
+impl Pending {
+    // Reads the next response line if one is ready; true once a line or EOF arrived.
+    pub fn poll(&mut self) -> bool {
+        if self.done {
+            return true;
+        }
+        eof := drain_fd(self.fd, &mut self.buf);
+        lines := take_lines(&mut self.buf);
+        if lines.len() > 0 {
+            self.line = lines[0].bytes().text();
+            mut rest := u8[];
+            for i, l in lines {
+                if i > 0 {
+                    rest.append(l.bytes());
+                    rest.push(10);
+                }
+            }
+            rest.append(&self.buf);
+            self.buf = rest;
+            self.done = true;
+            return true;
+        }
+        if eof {
+            self.done = true;
+            close_fd(self.fd);
+            self.fd = -1;
+            return true;
+        }
+        false
+    }
+
+    pub fn close(&mut self) {
+        close_fd(self.fd);
+        self.fd = -1;
+        self.done = true;
+    }
+}
+
+pub struct BorgdReply {
+    pub answered: bool,
+    pub ok: bool,
+    pub result: json::Value,
+    pub error: string
+}
+
+pub fn parse_borgd_reply(line: &[u8]) -> BorgdReply {
+    mut r := BorgdReply { answered: false, ok: false, result: json::Value::Null, error: "no reply from borgd".to_string() };
+    let Some(v) = parse_json(line) else {
+        return r;
+    };
+    r.answered = true;
+    if let Some(e) = v.get(b"error") {
+        if let Some(s) = e.as_str() {
+            r.error = s.bytes().text();
+        } else {
+            msg := jget_str(e, b"message");
+            if msg.len() > 0 {
+                r.error = msg;
+            } else {
+                r.error = json::to_text(e);
+            }
+        }
+        return r;
+    }
+    if let Some(res) = v.get(b"result") {
+        r.result = json::parse(json::to_text(res).bytes()) ?? json::Value::Null;
+        r.ok = true;
+        r.error = "".to_string();
+    }
+    r
+}
+
+fn wait_pending(rt: &mut Rt, p: &mut Pending, timeout_ms: u64, cancellable: bool) -> BorgdReply {
+    deadline := now_ms() + timeout_ms;
+    while !p.poll() {
+        if (now_ms() >= deadline) || (cancellable && rt.cancelled()) {
+            p.close();
+            return BorgdReply { answered: false, ok: false, result: json::Value::Null, error: "borgd timed out".to_string() };
+        }
+        fds := i64[p.fd, rt.inst.listen_fd, rt.sigfd, rt.evdev.proc.stdout_fd, rt.hud.proc.stdout_fd];
+        poll_readable(&fds, 10);
+        rt.tick(0);
+    }
+    r := parse_borgd_reply(p.line.bytes());
+    r
+}
+
+pub fn borgd_available() -> bool {
+    fs::exists(borgd_socket_path().bytes())
+}
+
+pub fn sessions_list_params(cli: &Cli) -> json::Value {
+    mut m := json::Member[jm("live", json::Value::Bool(true)), jm("top_level_first", json::Value::Bool(true))];
+    if cli.target.len() > 0 {
+        m.push(jm("match", jstr(cli.target.bytes())));
+    }
+    if cli.session.len() > 0 {
+        m.push(jm("session", jstr(cli.session.bytes())));
+    }
+    jobj(m)
+}
+
+// Resolves the target list from a sessions.list reply, honouring --session / --target.
+pub fn targets_from_reply(cli: &Cli, reply: &BorgdReply) -> CapErr!Target[] {
+    if !reply.ok {
+        if reply.answered {
+            return CapErr { msg: "borgd sessions.list failed: " + reply.error };
+        }
+        return CapErr { msg: "borgd is not running (" + borgd_socket_path() + "); start Borg first" };
+    }
+    all := parse_targets(&reply.result);
+    if cli.session.len() > 0 {
+        mut only := Target[];
+        for t in &all {
+            if t.session_id == cli.session {
+                only.push(t.clone_target());
+            }
+        }
+        if only.len() == 0 {
+            return CapErr { msg: "live session " + cli.session + " not found" };
+        }
+        return only;
+    }
+    ranked := rank_targets(&all, cli.target.bytes());
+    if ranked.len() == 0 {
+        if cli.target.len() > 0 {
+            return CapErr { msg: "no live Borg session matched `" + cli.target + "` — start Borg in that workspace or check `borg-capture doctor`" };
+        }
+        return err(b"no live Borg sessions found");
+    }
+    ranked
+}
+
+fn fetch_targets(rt: &mut Rt) -> CapErr!Target[] {
+    mut p := borgd_send(borgd_socket_path().bytes(), 1, b"sessions.list", sessions_list_params(&rt.cli));
+    reply := wait_pending(rt, &mut p, 2000, false);
+    p.close();
+    targets_from_reply(&rt.cli, &reply)
+}
+
+// session.prompt with a stable message_id: a timeout keeps the id and retries, borgd dedups.
+fn deliver(rt: &mut Rt, req: &PromptRequest) -> CapErr!() {
+    mut last := "borgd unreachable".to_string();
+    for attempt in DELIVERY_ATTEMPTS {
+        mut p := borgd_send(borgd_socket_path().bytes(), 10 + attempt, b"session.prompt", session_prompt_params(req));
+        reply := wait_pending(rt, &mut p, DELIVERY_TIMEOUT_MS, false);
+        p.close();
+        if reply.ok {
+            return ();
+        }
+        if reply.answered {
+            return CapErr { msg: "borgd rejected the prompt: " + reply.error };
+        }
+        last = reply.error;
+        time::sleep_ms(200);
+    }
+    CapErr { msg: last }
+}
+
+// ---------------------------------------------------------------- dictation
+
+// borgd's `dictation.*` when borgd runs, else in-process ffi_media (parakeet server + recorder).
+@move struct Dict {
+    via_borgd: bool,
+    ensure: Pending,
+    stream: Pending,
+    recording_id: string,
+    server: u64,
+    base_url: string,
+    model: string,
+    cap: u64,
+    samples: u8[],
+    level: f64,
+    error: string
+}
+
+fn new_dict(via_borgd: bool) -> Dict {
+    Dict {
+        via_borgd: via_borgd,
+        ensure: Pending { fd: -1, buf: u8[], line: "".to_string(), done: true },
+        stream: Pending { fd: -1, buf: u8[], line: "".to_string(), done: true },
+        recording_id: "".to_string(),
+        server: 0,
+        base_url: "".to_string(),
+        model: "".to_string(),
+        cap: 0,
+        samples: u8[],
+        level: 0.0,
+        error: "".to_string()
+    }
+}
+
+// RMS of the newest 40 ms (640 samples at 16 kHz s16le) -> sqrt(rms·6.5) clamped to 0..1 (§7.4).
+pub fn level_from_samples(pcm: &[u8]) -> f64 {
+    n := pcm.len() / 2;
+    if n == 0 {
+        return 0.0;
+    }
+    mut take := n;
+    if take > 640 {
+        take = 640;
+    }
+    mut sum := 0.0;
+    for i in take {
+        at := (n - take + i) * 2;
+        raw := pcm[at].u64() | (pcm[at + 1].u64() << 8);
+        mut s := raw.i64();
+        if s >= 32768 {
+            s -= 65536;
+        }
+        x := s.f64() / 32768.0;
+        sum += x * x;
+    }
+    rms := (sum / take.f64()).sqrt();
+    mut l := (rms * 6.5).sqrt();
+    if l > 1.0 {
+        l = 1.0;
+    }
+    l
+}
+
+impl Dict {
+    // dictation.ensure starts warming the shared GPU server; in-process warming happens in `ready`.
+    fn warm(&mut self) {
+        if self.via_borgd {
+            self.ensure = borgd_send(borgd_socket_path().bytes(), 2, b"dictation.ensure", jobj(json::Member[]));
+        }
+    }
+
+    fn ready(&mut self, rt: &mut Rt) -> CapErr!() {
+        if self.via_borgd {
+            mut e := self.ensure.replace(Pending { fd: -1, buf: u8[], line: "".to_string(), done: true });
+            if e.fd < 0 && e.line.len() == 0 {
+                e = borgd_send(borgd_socket_path().bytes(), 2, b"dictation.ensure", jobj(json::Member[]));
+            }
+            reply := wait_pending(rt, &mut e, 60000, true);
+            e.close();
+            if !reply.ok {
+                return CapErr { msg: "failed to prepare dictation: " + reply.error };
+            }
+            return ();
+        }
+        mut drt: ffi_media::BorgDictRuntime;
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_media::borg_dict_discover_env(&mut drt);
+        }
+        if rc != 0 || drt.model_installed == 0 || drt.runtime_installed == 0 {
+            return err(b"local GPU dictation is not installed (run `borg dictation install`), or pass --note / --no-dictation");
+        }
+        mut out := ffi_media::PtrOut { val: 0 };
+        unsafe {
+            rc = ffi_media::borg_dict_server_open(drt, 1, 60000, &mut out);
+        }
+        if rc != 0 || out.val == 0 {
+            return CapErr { msg: "failed to start the dictation server: " + ffi_media::strerror(rc).text() };
+        }
+        self.server = out.val;
+        unsafe {
+            self.base_url = ffi_media::borg_dict_server_base_url(out.val).to_bytes().text();
+            self.model = ffi_media::borg_dict_model_id(drt.model).to_bytes().text();
+        }
+        ()
+    }
+
+    fn start(&mut self) -> CapErr!() {
+        if self.via_borgd {
+            self.stream = borgd_send(borgd_socket_path().bytes(), 3, b"dictation.start", jobj(json::Member[]));
+            if self.stream.done {
+                return err(b"borgd refused dictation.start");
+            }
+            return ();
+        }
+        mut out := ffi_media::PtrOut { val: 0 };
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_media::borg_audio_capture_start(ffi_media::BorgAudioBackend::Auto, &mut out);
+        }
+        if rc != 0 || out.val == 0 {
+            return CapErr { msg: "failed to start the microphone recorder: " + ffi_media::strerror(rc).text() };
+        }
+        self.cap = out.val;
+        ()
+    }
+
+    fn fd(&self) -> i64 {
+        if self.via_borgd {
+            return self.stream.fd;
+        }
+        if self.cap == 0 {
+            return -1;
+        }
+        mut fd: i32 = -1;
+        unsafe {
+            fd = ffi_media::borg_audio_capture_fd(self.cap);
+        }
+        fd.i64()
+    }
+
+    // Collects audio / level events; updates `level`.
+    fn pump(&mut self) {
+        if self.via_borgd {
+            if self.stream.fd < 0 {
+                return;
+            }
+            eof := drain_fd(self.stream.fd, &mut self.stream.buf);
+            for line in take_lines(&mut self.stream.buf) {
+                let Some(v) = parse_json(line.bytes()) else {
+                    continue;
+                };
+                if jget_str(&v, b"event") == "level" {
+                    self.level = jget_f64(&v, b"value", 0.0);
+                } else if let Some(res) = v.get(b"result") {
+                    rid := jget_str(res, b"recording_id");
+                    if rid.len() > 0 {
+                        self.recording_id = rid;
+                    }
+                } else if let Some(e) = v.get(b"error") {
+                    self.error = json::to_text(e);
+                }
+            }
+            if eof {
+                close_fd(self.stream.fd);
+                self.stream.fd = -1;
+            }
+            return;
+        }
+        if self.cap == 0 {
+            return;
+        }
+        mut chunk := u8[0; 8192];
+        loop {
+            mut n: i32 = 0;
+            unsafe {
+                n = ffi_media::borg_audio_capture_read(self.cap, chunk.cptr_mut(), 4096, 0);
+            }
+            if n <= 0 {
+                break;
+            }
+            for i in (n.u64() * 2) {
+                self.samples.push(chunk[i]);
+            }
+            self.level = level_from_samples(&self.samples);
+        }
+    }
+
+    fn stop(&mut self, rt: &mut Rt) -> CapErr!string {
+        if self.via_borgd {
+            self.pump();
+            mut p := borgd_send(
+                borgd_socket_path().bytes(), 4, b"dictation.stop",
+                jobj(json::Member[jm("recording_id", jstr(self.recording_id.bytes()))])
+            );
+            reply := wait_pending(rt, &mut p, 120000, false);
+            p.close();
+            self.stream.close();
+            if !reply.ok {
+                if reply.error.to_lower().contains("empty") {
+                    return "".to_string();
+                }
+                return CapErr { msg: "transcription failed: " + reply.error };
+            }
+            return jget_str(&reply.result, b"text").bytes().trim().text();
+        }
+        self.pump();
+        unsafe {
+            ffi_media::borg_audio_capture_stop(self.cap);
+        }
+        self.cap = 0;
+        if self.samples.len() < 3200 {
+            return "".to_string();
+        }
+        mut wav: ffi_media::BorgBuf;
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_media::borg_audio_wav_encode_i16(self.samples.cptr(), self.samples.len() / 2, ffi_media::BORG_AUDIO_SAMPLE_RATE, &mut wav);
+        }
+        if rc != 0 {
+            return CapErr { msg: "failed to encode audio: " + ffi_media::strerror(rc).text() };
+        }
+        data := ffi_media::take_buf(&mut wav);
+        url := cstr_of(self.base_url.bytes());
+        model := cstr_of(self.model.bytes());
+        mut res: ffi_media::BorgDictResult;
+        unsafe {
+            rc = ffi_media::borg_dict_transcribe_wav(url.cstr(), model.cstr(), CPtr::null(), &data, 120000, &mut res);
+        }
+        if rc != 0 {
+            return CapErr { msg: "transcription failed: " + ffi_media::strerror(rc).text() };
+        }
+        mut text := "".to_string();
+        unsafe {
+            n := c_strlen(res.text);
+            raw := res.text.to_vec<u8>(n);
+            text = raw.trim().to_text_lossy();
+            ffi_media::borg_dict_result_free(&mut res);
+        }
+        text
+    }
+
+    fn cancel(&mut self) {
+        if self.via_borgd {
+            if self.recording_id.len() > 0 {
+                mut p := borgd_send(
+                    borgd_socket_path().bytes(), 5, b"dictation.cancel",
+                    jobj(json::Member[jm("recording_id", jstr(self.recording_id.bytes()))])
+                );
+                if wait_readable(p.fd, 500) {
+                    p.poll();
+                }
+                p.close();
+            }
+            self.stream.close();
+            return;
+        }
+        if self.cap != 0 {
+            unsafe {
+                ffi_media::borg_audio_capture_stop(self.cap);
+            }
+            self.cap = 0;
+        }
+    }
+}
+
+// A ≤ 176×100 PNG of the first frame for the HUD (it only decodes PNG).
+fn hud_thumbnail(rt_dir: &[u8], frame: &[u8]) -> string {
+    if frame.to_lower().ends_with(b".png") {
+        return frame.text();
+    }
+    path := cstr_of(frame);
+    mut img: ffi_media::BorgImg;
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_media::borg_img_decode_file(path.cstr(), &mut img);
+    }
+    if rc != 0 {
+        return "".to_string();
+    }
+    mut w: u32 = 176;
+    mut h: u32 = (img.height.u64() * 176 / img.width.u64().max(1)).u32();
+    if h > 200 {
+        h = 200;
+    }
+    if h == 0 {
+        h = 1;
+    }
+    mut small: ffi_media::BorgImg;
+    mut png: ffi_media::BorgBuf;
+    unsafe {
+        rc = ffi_media::borg_img_resize(img, w, h, ffi_media::BorgImgFilter::Box, &mut small);
+        ffi_media::borg_img_free(&mut img);
+    }
+    if rc != 0 {
+        return "".to_string();
+    }
+    unsafe {
+        rc = ffi_media::borg_img_encode_png(small, &mut png);
+        ffi_media::borg_img_free(&mut small);
+    }
+    if rc != 0 {
+        return "".to_string();
+    }
+    data := ffi_media::take_buf(&mut png);
+    mut me: ffi_sys::BorgProcId;
+    unsafe {
+        ffi_sys::borg_proc_self_id(&mut me);
+    }
+    out := rt_dir.text() + f"/thumb-{me.pid}.png";
+    match fs::write(out.bytes(), &data) {
+        e: fs::Error => { return "".to_string(); },
+        _ => {}
+    }
+    out
+}
+
+fn query_window_start() -> Child {
+    none := string[];
+    if (env::var(b"NIRI_SOCKET") ?? "".to_string()).len() == 0 || !command_exists(b"niri") {
+        return no_child();
+    }
+    spawn(&string["niri".to_string(), "msg".to_string(), "-j".to_string(), "focused-window".to_string()], &none, false, true, false)
+}
+
+fn query_window_finish(c: &mut Child, deadline: u64) -> WindowInfo {
+    if !c.running && c.out_eof {
+        c.release_pipes();
+        return parse_window_json(&c.out);
+    }
+    while !c.finished() && (now_ms() < deadline) {
+        wait_readable(c.proc.stdout_fd, 10);
+        c.pump();
+    }
+    if !c.finished() {
+        c.kill(50);
+        return no_window();
+    }
+    c.release_pipes();
+    if c.exit_code != 0 {
+        return no_window();
+    }
+    parse_window_json(&c.out)
+}
+
+fn run_context_command(rt: &mut Rt, cmd: &[u8], envs: &string[]) -> string {
+    if cmd.trim().len() == 0 {
+        return "".to_string();
+    }
+    r := run_tool(rt, &string["sh".to_string(), "-c".to_string(), cmd.text()], envs, CONTEXT_CMD_TIMEOUT_MS, false, MAX_CONTEXT_CMD_BYTES);
+    if r.timed_out || (r.code != 0) {
+        return "".to_string();
+    }
+    mut n := r.out.len();
+    if n > MAX_CONTEXT_CMD_BYTES {
+        n = MAX_CONTEXT_CMD_BYTES;
+    }
+    r.out[0..n].to_text_lossy().bytes().trim().text()
+}
+
+fn canonical(path: &[u8]) -> string {
+    match fs::path(path).canonicalize() {
+        e: fs::Error => { return path.text(); },
+        p: fs::Path => { return p.show(); }
+    }
+}
+
+fn print_json(v: &json::Value) {
+    println("{}", json::to_pretty(v));
+}
+
+// ---------------------------------------------------------------- the capture flow (§7.3)
+
+pub enum Launch {
+    Owner(Instance),
+    Toggled(ControlReply)
+}
+
+// A press first toggles a running capture; otherwise it takes the lock. When the lock is held but
+// the socket is not up yet it waits 30 ms and toggles once more before giving up.
+pub fn launch(dir: &[u8]) -> CapErr!Launch {
+    if let Some(reply) = send_control(dir, b"toggle") {
+        return Launch::Toggled(reply);
+    }
+    match try_acquire(dir) {
+        Acquire::Owner(i) => { return Launch::Owner(i); },
+        Acquire::Held => {
+            time::sleep_ms(LOCK_RETRY_MS);
+            if let Some(reply) = send_control(dir, b"toggle") {
+                return Launch::Toggled(reply);
+            }
+            return err(b"another `borg capture` is already starting");
+        },
+        Acquire::Failed(m) => { return CapErr { msg: m }; }
+    }
+}
+
+pub fn run_capture(cli: Cli) -> CapErr!() {
+    dir := runtime_dir();
+    mut inst := idle_instance();
+    match launch(dir.bytes())? {
+        Launch::Owner(i) => { inst = i; },
+        Launch::Toggled(reply) => {
+            if cli.json {
+                print_json(&control_reply_json(&reply));
+            }
+            return ();
+        }
+    }
+    mut rt := new_rt(cli, inst);
+    rt.sigfd = install_signals();
+    result := capture_flow(&mut rt, dir.bytes());
+    rt.shutdown();
+    close_fd(rt.sigfd);
+    result
+}
+
+fn capture_flow(rt: &mut Rt, rdir: &[u8]) -> CapErr!() {
+    shots := screenshot_dir(&rt.cli);
+    sd := cstr_of(shots.bytes());
+    unsafe {
+        ffi_sys::borg_fs_mkdir_p(sd.cstr(), 493);
+    }
+    has_borgd := borgd_available();
+    // Parallel starts: session ranking, dictation warm-up and the focused window.
+    mut sessions := borgd_send(borgd_socket_path().bytes(), 1, b"sessions.list", sessions_list_params(&rt.cli));
+    dictating := rt.cli.dictation && !rt.cli.has_note;
+    mut dict := new_dict(has_borgd);
+    if dictating {
+        dict.warm();
+    }
+    mut window_child := query_window_start();
+    window_deadline := now_ms() + WINDOW_INFO_TIMEOUT_MS;
+
+    // Classify tap vs hold.
+    mut multiframe := rt.cli.mode == Mode::Multiframe;
+    mut use_release := false;
+    if (rt.cli.mode == Mode::Auto) && (rt.cli.hold_button != HoldButton::Off) && rt.start_evdev() {
+        first := now_ms() + 150;
+        while !rt.hold_seen && (now_ms() < first) && rt.evdev.running {
+            rt.tick(5);
+        }
+        mut c := hold_classifier(rt.cli.hold_threshold_ms, now_ms(), rt.hold_seen && rt.hold_down);
+        while c.result == Classify::Pending {
+            rt.tick(CLASSIFY_TICK_MS);
+            if rt.cancelled() {
+                return ();
+            }
+            c.step(now_ms(), rt.hold_down);
+        }
+        multiframe = c.result == Classify::Multiframe;
+        use_release = multiframe;
+    }
+
+    mut targets_done := false;
+    mut targets: Target[] = Target[];
+    mut targets_err := "".to_string();
+    mut frames := Frame[];
+    mut total: u64 = 0;
+    mut span: u64 = 0;
+    mut context_path := rt.cli.context_file.bytes().text();
+    if multiframe {
+        rt.inst.set_phase(Phase::CapturingMultiframe);
+        if sessions.poll() {
+            collect_targets(rt, &mut sessions, &mut targets, &mut targets_err);
+            targets_done = true;
+            if targets.len() > 0 {
+                context_path = resolve_context_file(rt.cli.context_file.bytes(), targets[0].cwd.bytes());
+            }
+        }
+        mut burst_span: u64 = 0;
+        outcome := capture_multiframe(rt, shots.bytes(), use_release, context_path.bytes(), &mut burst_span)?;
+        match outcome {
+            BurstOutcome::Captured(all) => {
+                total = all.len();
+                for i in select_evenly(all.len(), rt.cli.max_frames) {
+                    f := &all[i];
+                    frames.push(Frame { path: f.path.bytes().text(), elapsed_ms: f.elapsed_ms, snapshot: f.snapshot.bytes().text() });
+                }
+                span = burst_span;
+            },
+            BurstOutcome::FallbackStill => {},
+            BurstOutcome::Cancelled => {
+                notify(rt.cli.notifications, b"Borg Capture", b"Capture cancelled", false);
+                return ();
+            }
+        }
+    }
+    is_multiframe := frames.len() > 0;
+    if !is_multiframe {
+        rt.inst.set_phase(Phase::CapturingStill);
+        path := capture_still(rt, shots.bytes())?;
+        if path.len() == 0 || rt.cancelled() {
+            return ();
+        }
+        if !targets_done {
+            reply := wait_pending(rt, &mut sessions, 2000, false);
+            sessions.close();
+            match targets_from_reply(&rt.cli, &reply) {
+                e: CapErr => { targets_err = e.msg; },
+                list: Target[] => { targets = list; }
+            }
+            targets_done = true;
+        }
+        mut cwd := "".to_string();
+        if targets.len() > 0 {
+            cwd = targets[0].cwd.bytes().text();
+        }
+        context_path = resolve_context_file(rt.cli.context_file.bytes(), cwd.bytes());
+        snapshot := read_context_file(context_path.bytes(), rt.cli.context_max_age_secs, wall_ms());
+        frames.push(Frame { path: path, elapsed_ms: 0, snapshot: snapshot });
+        total = 1;
+    }
+    if !targets_done {
+        reply := wait_pending(rt, &mut sessions, 2000, false);
+        sessions.close();
+        match targets_from_reply(&rt.cli, &reply) {
+            e: CapErr => { targets_err = e.msg; },
+            list: Target[] => { targets = list; }
+        }
+    }
+    if context_path.len() == 0 && targets.len() > 0 {
+        context_path = resolve_context_file(rt.cli.context_file.bytes(), targets[0].cwd.bytes());
+    }
+    window := query_window_finish(&mut window_child, window_deadline);
+
+    mut selected: u64 = 0;
+    mut transcript := "".to_string();
+    if rt.cli.has_note {
+        transcript = rt.cli.note.bytes().trim().text();
+    } else if dictating {
+        rt.inst.set_phase(Phase::Starting);
+        match record(rt, &mut dict, rdir, &frames, is_multiframe, span, &targets, &mut selected) {
+            e: CapErr => {
+                if rt.hud_live() {
+                    rt.hud_send(hud_error_line(e.msg.bytes()).bytes());
+                    time::sleep_ms(ERROR_LINGER_MS);
+                }
+                return e;
+            },
+            text: string => {
+                if rt.cancelled() {
+                    return ();
+                }
+                transcript = text;
+            }
+        }
+        if rt.cancelled() {
+            return ();
+        }
+    }
+
+    rt.inst.set_phase(Phase::Delivering);
+    rt.hud_send(hud_phase_line(b"sending", b"Delivering capture to session…").bytes());
+
+    mut target := empty_target();
+    mut has_target := false;
+    if targets.len() > 0 {
+        mut idx := selected;
+        if idx >= targets.len() {
+            idx = 0;
+        }
+        target = targets[idx].clone_target();
+        has_target = true;
+    } else if !rt.cli.dry_run {
+        match fetch_targets(rt) {
+            e: CapErr => {
+                copy_to_clipboard(transcript.bytes());
+                return CapErr { msg: targets_err + " (saved capture in " + frames[0].path + ")" };
+            },
+            list: Target[] => {
+                target = list[0].clone_target();
+                has_target = true;
+            }
+        }
+    }
+
+    hook_cmd := rt.cli.context_command.bytes().text();
+    hook_env := context_env(is_multiframe, shots.bytes(), &frames, &target, has_target, &window);
+    hook := run_context_command(rt, hook_cmd.bytes(), &hook_env);
+    prompt := build_prompt(transcript.bytes(), is_multiframe, total, span, &frames, &window, context_path.bytes(), hook.bytes());
+    mut attachments := string[];
+    for f in &frames {
+        attachments.push(canonical(f.path.bytes()));
+    }
+    req := PromptRequest {
+        session_id: target.session_id.bytes().text(),
+        message_id: new_message_id(),
+        text: prompt.bytes().text(),
+        attachments: attachments,
+        delivery: rt.cli.delivery
+    };
+    mut mode_label := "still".to_string();
+    if is_multiframe {
+        mode_label = "multiframe".to_string();
+    }
+
+    if rt.cli.dry_run {
+        if rt.cli.json {
+            mut frame_len: u64 = 0;
+            if has_target {
+                frame_len = (encode_prompt_command(&req) ?? u8[]).len();
+            }
+            mut tj := json::Value::Null;
+            if has_target {
+                tj = target_json(&target);
+            }
+            print_json(&jobj(json::Member[
+                jm("dry_run", json::Value::Bool(true)),
+                jm("mode", jstr(mode_label.bytes())),
+                jm("target", tj),
+                jm("attachments", jstrs(&req.attachments)),
+                jm("transcript", jstr(transcript.bytes())),
+                jm("prompt", jstr(prompt.bytes())),
+                jm("delivery", jstr(delivery_name(req.delivery).bytes())),
+                jm("message_id", jstr(uuid_string(&req.message_id).bytes())),
+                jm("command", jobj(json::Member[
+                    jm("kind", jstr(command_kind_name(req.delivery).bytes())),
+                    jm("client_cmd_id", jstr(uuid_string(&req.message_id).bytes())),
+                    jm("frame_bytes", jint(frame_len))
+                ]))
+            ]));
+        } else {
+            println("=== DRY RUN ===");
+            println("Attachments ({}):", req.attachments.len());
+            for a in &req.attachments {
+                println("  {}", a);
+            }
+            println("\nPrompt:\n{}", prompt);
+        }
+        return ();
+    }
+    if !has_target {
+        copy_to_clipboard(transcript.bytes());
+        return CapErr { msg: "no live target Borg session resolved (saved capture in " + frames[0].path + ")" };
+    }
+    match deliver(rt, &req) {
+        e: CapErr => {
+            copy_to_clipboard(transcript.bytes());
+            return CapErr { msg: "failed delivering capture to " + target_label(&target) + ": " + e.msg + " (saved at " + req.attachments[0] + ")" };
+        },
+        _ => {}
+    }
+    play_cue(rt.cli.sounds, Cue::Delivered);
+    if rt.cli.json {
+        print_json(&jobj(json::Member[
+            jm("status", jstr(b"delivered")),
+            jm("message_id", jstr(uuid_string(&req.message_id).bytes())),
+            jm("session_id", jstr(target.session_id.bytes())),
+            jm("workspace", jstr(target_label(&target).bytes())),
+            jm("title", jstr(target_title(&target).bytes())),
+            jm("mode", jstr(mode_label.bytes())),
+            jm("attachments", jstrs(&req.attachments)),
+            jm("transcript", jstr(transcript.bytes()))
+        ]));
+    }
+    // Release the lock and socket before the linger so the next press starts at once.
+    rt.inst.release();
+    if rt.hud_live() {
+        rt.hud_send(hud_sent_line(&hud_item(&target, false), transcript.bytes()).bytes());
+        linger := now_ms() + SENT_LINGER_MS;
+        while now_ms() < linger {
+            rt.tick(20);
+        }
+    } else {
+        label := target_label(&target) + " · " + target_title(&target);
+        notify(rt.cli.notifications, b"Sent to Borg", format_delivery_notification(label.bytes(), frames.len(), transcript.bytes()).bytes(), false);
+    }
+    ()
+}
+
+fn collect_targets(rt: &mut Rt, p: &mut Pending, targets: &mut Target[], targets_err: &mut string) {
+    reply := parse_borgd_reply(p.line.bytes());
+    p.close();
+    match targets_from_reply(&rt.cli, &reply) {
+        e: CapErr => { targets_err.* = e.msg; },
+        list: Target[] => { targets.* = list; }
+    }
+}
+
+fn button_hint(b: HoldButton) -> string {
+    match b {
+        HoldButton::Forward => "Click MouseForward to stop & send".to_string(),
+        HoldButton::Back => "Click MouseBack to stop & send".to_string(),
+        HoldButton::Off => "Press hotkey again to stop & send".to_string()
+    }
+}
+
+// RECORD + TRANSCRIBE. Returns the transcript; on cancel returns "" with rt.cancelled() set.
+fn record(rt: &mut Rt, dict: &mut Dict, rdir: &[u8], frames: &Frame[], is_multiframe: bool, span: u64, targets: &Target[], selected: &mut u64) -> CapErr!string {
+    thumb := hud_thumbnail(rdir, frames[0].path.bytes());
+    dict.ready(rt)?;
+    if rt.cancelled() {
+        return "".to_string();
+    }
+    hint := button_hint(rt.cli.hold_button);
+    mut summary := "Screenshot captured".to_string();
+    if is_multiframe {
+        mut s := "s".to_string();
+        if frames.len() == 1 {
+            s = "".to_string();
+        }
+        summary = f"{frames.len()} frame{s} · {secs1(span)}s";
+    }
+    mut any_ctx := false;
+    for f in frames {
+        if f.snapshot.len() > 0 {
+            any_ctx = true;
+        }
+    }
+    mut ctx := "".to_string();
+    if any_ctx {
+        ctx = "+ state".to_string();
+    }
+    mut items := HudItem[];
+    for i, t in targets {
+        items.push(hud_item(t, (i == 0) && (t.last_focus_at.len() > 0)));
+    }
+    mut fc: u64 = 1;
+    if is_multiframe {
+        fc = frames.len();
+    }
+    scroll_on := rt.cli.scroll_switch != ScrollSwitch::Off;
+    mut scroll_hint := "Scroll to switch".to_string();
+    if rt.cli.scroll_switch == ScrollSwitch::HudOnly {
+        scroll_hint = "Hover & scroll".to_string();
+    } else if rt.cli.scroll_switch == ScrollSwitch::Off {
+        scroll_hint = "Click to switch".to_string();
+    }
+    init := HudInit {
+        summary: summary,
+        context: ctx,
+        message: hint + " · Right-click to cancel",
+        frame_count: fc,
+        duration_ms: span,
+        thumbnail: thumb,
+        scroll_switch: scroll_on,
+        scroll_hint: scroll_hint
+    };
+    dict.start()?;
+    if rt.cli.hud {
+        rt.start_hud(hud_init_line(&init, &items, 0).bytes());
+        while rt.hud_state == HUD_STARTING {
+            rt.tick(10);
+            dict.pump();
+            if rt.cancelled() {
+                break;
+            }
+        }
+    }
+    if !rt.hud_live() {
+        if rt.cli.hud {
+            eprint_line(b"borg capture: Wayland recording HUD unavailable; falling back to desktop notifications");
+        }
+        mut target_hint := "".to_string();
+        if targets.len() > 0 {
+            target_hint = " → " + target_label(&targets[0]) + " · \"" + target_title(&targets[0]) + "\"";
+        }
+        mut body := "Listening" + target_hint + " — " + hint;
+        if is_multiframe {
+            mut s := "s".to_string();
+            if frames.len() == 1 {
+                s = "".to_string();
+            }
+            body = f"Listening ({frames.len()} frame{s})" + target_hint + " — " + hint;
+        }
+        notify(rt.cli.notifications, b"Borg Dictation", body.bytes(), false);
+    }
+    // Arm Recording only once the HUD / notification is live, dropping stale toggles.
+    rt.inst.drain_stop_dictation();
+    rt.hud_stop = false;
+    play_cue(rt.cli.sounds, Cue::RecordStart);
+    rt.inst.set_phase(Phase::Recording);
+    started := now_ms();
+    if (rt.cli.scroll_switch == ScrollSwitch::Global) && (targets.len() > 1) && rt.hud_live() {
+        rt.start_evdev();
+    }
+    rt.wheel = 0;
+    rt.hud_wheel = 0;
+    rt.hud_select = -1;
+    mut last_level := 0;
+    mut stopped := false;
+    loop {
+        fds := i64[dict.fd(), rt.inst.listen_fd, rt.sigfd, rt.evdev.proc.stdout_fd, rt.hud.proc.stdout_fd];
+        poll_readable(&fds, 16);
+        rt.tick(0);
+        dict.pump();
+        if rt.cancelled() {
+            break;
+        }
+        if rt.inst.take_stop_dictation() || rt.hud_stop {
+            stopped = true;
+            break;
+        }
+        n := targets.len();
+        mut delta: i64 = 0;
+        if rt.cli.scroll_switch != ScrollSwitch::Off {
+            delta += rt.hud_wheel;
+        }
+        if (rt.cli.scroll_switch == ScrollSwitch::Global) && !rt.hud_over {
+            delta += rt.wheel;
+        }
+        rt.hud_wheel = 0;
+        rt.wheel = 0;
+        mut changed := false;
+        if (n > 1) && (delta != 0) {
+            selected.* = step_selection(selected.*, delta, n);
+            changed = true;
+        }
+        if (rt.hud_select >= 0) && (rt.hud_select.u64() < n) {
+            selected.* = rt.hud_select.u64();
+            changed = true;
+        }
+        rt.hud_select = -1;
+        if changed {
+            rt.hud_send(hud_select_line(selected.*).bytes());
+            play_cue(rt.cli.sounds, Cue::ScrollTick);
+        }
+        now := now_ms();
+        if now - last_level >= 33 {
+            last_level = now;
+            rt.hud_send(hud_level_line(dict.level, now - started).bytes());
+        }
+    }
+    if !stopped {
+        dict.cancel();
+        if rt.hud_live() {
+            rt.close_hud();
+        } else {
+            notify(rt.cli.notifications, b"Borg Capture", b"Capture cancelled", false);
+        }
+        return "".to_string();
+    }
+    rt.inst.set_phase(Phase::Transcribing);
+    play_cue(rt.cli.sounds, Cue::RecordStop);
+    if rt.hud_live() {
+        rt.hud_send(hud_phase_line(b"transcribing", b"Transcribing speech on local GPU…").bytes());
+    } else {
+        notify(rt.cli.notifications, b"Borg Dictation", b"Transcribing…", false);
+    }
+    dict.stop(rt)
+}
+
+// ---------------------------------------------------------------- subcommands
+
+fn run_control_command(cli: &Cli, action: &[u8]) -> u64 {
+    match send_control(runtime_dir().bytes(), action) {
+        Some(reply) => {
+            if cli.json {
+                print_json(&control_reply_json(&reply));
+            } else {
+                println("{} (phase: {})", reply.action, reply.phase);
+            }
+        },
+        None => {
+            if cli.json {
+                print_json(&jobj(json::Member[jm("ok", json::Value::Bool(false)), jm("active", json::Value::Bool(false)), jm("action", jstr(action))]));
+            } else {
+                println("No active `borg capture` session.");
+            }
+        }
+    }
+    0
+}
+
+fn run_status(cli: Cli) -> u64 {
+    active := send_control(runtime_dir().bytes(), b"status");
+    mut rt := new_rt(cli, idle_instance());
+    targets := fetch_targets(&mut rt);
+    mut target := json::Value::Null;
+    mut target_line := "Target session: none live".to_string();
+    match targets {
+        e: CapErr => {},
+        list: Target[] => {
+            target = target_json(&list[0]);
+            t := &list[0];
+            mut cwd := t.cwd.bytes().text();
+            if cwd.len() == 0 {
+                cwd = "unknown".to_string();
+            }
+            target_line = f"Target session: {t.session_id} ({target_label(t)}, cwd={cwd})";
+        }
+    }
+    mut a := json::Value::Null;
+    mut active_line := "Active capture: idle".to_string();
+    match active {
+        Some(r) => {
+            a = control_reply_json(&r);
+            active_line = f"Active capture: {r.phase} ({r.action})";
+        },
+        None => {}
+    }
+    if rt.cli.json {
+        print_json(&jobj(json::Member[
+            jm("active", a),
+            jm("target", target),
+            jm("screenshot_dir", jstr(screenshot_dir(&rt.cli).bytes())),
+            jm("mode", jstr(mode_name(rt.cli.mode).bytes())),
+            jm("hold_button", jstr(hold_button_name(rt.cli.hold_button).bytes())),
+            jm("dictation", json::Value::Bool(rt.cli.dictation))
+        ]));
+    } else {
+        println("{}", active_line);
+        println("{}", target_line);
+    }
+    0
+}
+
+fn helper_report(path: &[u8]) -> json::Value {
+    jobj(json::Member[jm("path", jstr(path)), jm("present", json::Value::Bool(path.len() > 0))])
+}
+
+fn run_doctor(cli: Cli) -> u64 {
+    mut rt := new_rt(cli, idle_instance());
+    none := string[];
+    hud := helper_path(b"borg-capture-hud", b"BORG_CAPTURE_HUD_BIN");
+    evdev := helper_path(b"borg-evdev", b"BORG_CAPTURE_EVDEV_BIN");
+    mut evdev_report := json::Value::Null;
+    mut hold_devices: i64 = 0;
+    mut evdev_hint := "".to_string();
+    if evdev.len() > 0 {
+        r := run_tool(&mut rt, &string[evdev.bytes().text(), "--doctor".to_string()], &none, 3000, false, 0);
+        if let Some(v) = parse_json(&r.out) {
+            hold_devices = jget_i64(&v, b"hold_devices", 0);
+            evdev_hint = jget_str(&v, b"hint");
+            evdev_report = v;
+        }
+    }
+    backend := screenshot_backend(rt.cli.screenshot_command.bytes());
+    tools := string["dms".to_string(), "slurp".to_string(), "grim".to_string(), "wl-copy".to_string(), "notify-send".to_string(), "niri".to_string(), "paplay".to_string(), "pw-play".to_string()];
+    mut tool_members := json::Member[];
+    for t in &tools {
+        tool_members.push(jm(t, json::Value::Bool(command_exists(t.bytes()))));
+    }
+    mut drt: ffi_media::BorgDictRuntime;
+    mut drc: i32 = 0;
+    mut audio_backend := "".to_string();
+    unsafe {
+        drc = ffi_media::borg_dict_discover_env(&mut drt);
+        b := ffi_media::borg_audio_backend_detect(ffi_media::BorgAudioBackend::Auto);
+        if b.i32() != 0 {
+            audio_backend = ffi_media::borg_audio_backend_name(b).to_bytes().text();
+        }
+    }
+    mut model := "".to_string();
+    unsafe {
+        model = ffi_media::borg_dict_model_id(drt.model).to_bytes().text();
+    }
+    dict_ready := (drc == 0) && (drt.model_installed != 0) && (drt.runtime_installed != 0);
+    sock := borgd_socket_path();
+    mut borgd_ok := false;
+    sp := cstr_of(sock.bytes());
+    mut out := ffi_sys::FdOut { val: -1 };
+    unsafe {
+        if ffi_sys::borg_ipc_connect(sp.cstr(), &mut out) == 0 {
+            borgd_ok = true;
+            ffi_sys::borg_fd_close(out.val);
+        }
+    }
+    mut target_err := "".to_string();
+    mut target := json::Value::Null;
+    if borgd_ok {
+        match fetch_targets(&mut rt) {
+            e: CapErr => { target_err = e.msg; },
+            list: Target[] => { target = target_json(&list[0]); }
+        }
+    }
+    mut control_active := json::Value::Null;
+    if let Some(r) = send_control(runtime_dir().bytes(), b"status") {
+        control_active = control_reply_json(&r);
+    }
+    if rt.cli.json {
+        print_json(&jobj(json::Member[
+            jm("version", jstr(VERSION.bytes())),
+            jm("hud", helper_report(hud.bytes())),
+            jm("evdev", helper_report(evdev.bytes())),
+            jm("evdev_doctor", evdev_report),
+            jm("hold_button", jstr(hold_button_name(rt.cli.hold_button).bytes())),
+            jm("hold_evdev_devices", json::Value::Int(hold_devices)),
+            jm("screenshot_backend", jstr(backend.bytes())),
+            jm("screenshot_dir", jstr(screenshot_dir(&rt.cli).bytes())),
+            jm("tools", jobj(tool_members)),
+            jm("dictation", jobj(json::Member[
+                jm("enabled", json::Value::Bool(rt.cli.dictation)),
+                jm("ready", json::Value::Bool(dict_ready)),
+                jm("model", jstr(model.bytes())),
+                jm("model_installed", json::Value::Bool(drt.model_installed != 0)),
+                jm("runtime_installed", json::Value::Bool(drt.runtime_installed != 0)),
+                jm("gpu_nvidia", json::Value::Bool(drt.gpu_nvidia != 0)),
+                jm("gpu_vulkan", json::Value::Bool(drt.gpu_vulkan != 0)),
+                jm("audio_backend", jstr(audio_backend.bytes()))
+            ])),
+            jm("borgd", jobj(json::Member[jm("socket", jstr(sock.bytes())), jm("reachable", json::Value::Bool(borgd_ok))])),
+            jm("target_session", target),
+            jm("target_error", jstr(target_err.bytes())),
+            jm("runtime_dir", jstr(runtime_dir().bytes())),
+            jm("active", control_active)
+        ]));
+        return 0;
+    }
+    mut hud_s := hud.bytes().text();
+    if hud_s.len() == 0 {
+        hud_s = "MISSING (build native/borg_capture_wl)".to_string();
+    }
+    mut evdev_s := evdev.bytes().text();
+    if evdev_s.len() == 0 {
+        evdev_s = "MISSING (build native/borg_capture_wl)".to_string();
+    }
+    mut backend_s := backend.bytes().text();
+    if backend_s.len() == 0 {
+        backend_s = "NONE FOUND (install dms or grim+slurp)".to_string();
+    }
+    println("HUD helper         : {}", hud_s);
+    println("evdev helper       : {}", evdev_s);
+    println("Hold detection     : {} ({} readable hold device(s)){}", hold_button_name(rt.cli.hold_button), hold_devices, evdev_hint);
+    println("Screenshot backend : {}", backend_s);
+    println("Screenshot dir     : {}", screenshot_dir(&rt.cli));
+    println("Clipboard (wl-copy): {}", command_exists(b"wl-copy"));
+    println("Dictation          : ready={} model={} audio={}", dict_ready, model, audio_backend);
+    println("borgd              : {} ({})", sock, borgd_ok);
+    if target_err.len() > 0 {
+        println("Target session     : NOT READY ({})", target_err);
+    }
+    0
+}
+
+fn report_failure(cli: &Cli, msg: &[u8]) {
+    play_cue(cli.sounds, Cue::Error);
+    notify(cli.notifications, b"Borg capture failed", msg, true);
+    eprint_line(("borg-capture: " + msg.text()).bytes());
+}
+
+// Stand-ins for editor.toml `[capture]` keys until borg2 loads that file.
+pub fn apply_env(cli: &mut Cli) {
+    if let Some(c) = env::var(b"BORG_CAPTURE_SCREENSHOT_COMMAND") {
+        cli.screenshot_command = c;
+    }
+    if (env::var(b"BORG_CAPTURE_SOUNDS") ?? "".to_string()) == "0" {
+        cli.sounds = false;
+    }
+    if (env::var(b"BORG_CAPTURE_NOTIFICATIONS") ?? "".to_string()) == "0" {
+        cli.notifications = false;
+    }
+}
+
+fn main() -> u64 {
+    all := env::args();
+    mut rest := string[];
+    for i, a in &all {
+        if i > 0 {
+            rest.push(a.bytes().text());
+        }
+    }
+    mut cli := default_cli();
+    match parse_args(&rest) {
+        Parsed::Ok(c) => { cli = c; },
+        Parsed::Err(m) => {
+            eprint_line(("borg-capture: " + m).bytes());
+            return 2;
+        }
+    }
+    apply_env(&mut cli);
+    match cli.command {
+        Command::Help => {
+            print("{}", usage());
+            return 0;
+        },
+        Command::Version => {
+            println("{}", VERSION);
+            return 0;
+        },
+        Command::Stop => { return run_control_command(&cli, b"stop"); },
+        Command::Cancel => { return run_control_command(&cli, b"cancel"); },
+        Command::Status => { return run_status(cli); },
+        Command::Doctor => { return run_doctor(cli); },
+        Command::Run => {}
+    }
+    notify_on := cli.notifications;
+    sounds_on := cli.sounds;
+    mut failure := default_cli();
+    failure.notifications = notify_on;
+    failure.sounds = sounds_on;
+    match run_capture(cli) {
+        e: CapErr => {
+            report_failure(&failure, e.msg.bytes());
+            return 1;
+        },
+        _ => {}
+    }
+    0
+}
