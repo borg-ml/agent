@@ -212,7 +212,7 @@ impl CaptureHudHandle {
                     wayland::run_hud_thread(thread_shared, ready_tx);
                 })
                 .ok()?;
-            match ready_rx.recv_timeout(Duration::from_millis(600)) {
+            match ready_rx.recv_timeout(Duration::from_millis(2500)) {
                 Ok(true) => Some(Self {
                     shared,
                     thread: Some(thread),
@@ -312,8 +312,11 @@ fn sample_wav_rms(path: &Path, last_len: &mut u64) -> Option<f32> {
 
 #[cfg(target_os = "linux")]
 mod wayland {
+    use std::collections::HashSet;
     use std::fs::File;
     use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::SyncSender;
@@ -906,7 +909,7 @@ mod wayland {
             return;
         };
 
-        let mut font_system = FontSystem::new();
+        let mut font_system = build_hud_font_system();
         let mut swash_cache = SwashCache::new();
 
         let initial_snapshot = match shared.state.lock() {
@@ -936,7 +939,7 @@ mod wayland {
         set_card_input_region(&compositor, &surface, &qh, initial_height);
         surface.commit();
 
-        let deadline = Instant::now() + Duration::from_millis(500);
+        let deadline = Instant::now() + Duration::from_millis(2000);
         while !app.configured && !app.closed && Instant::now() < deadline {
             if event_queue.roundtrip(&mut app).is_err() {
                 let _ = ready_tx.send(false);
@@ -2252,6 +2255,90 @@ mod wayland {
         }
     }
 
+    /// Build a lightweight `FontSystem` containing only the sans-serif weights
+    /// the HUD renders, avoiding `FontSystem::new()`'s full-system font scan
+    /// (which can read >1 GB of fonts and trip the Wayland HUD startup timeout).
+    pub(super) fn build_hud_font_system() -> FontSystem {
+        let mut db = cosmic_text::fontdb::Database::new();
+        let mut loaded_paths = HashSet::<PathBuf>::new();
+        let mut primary_family: Option<String> = None;
+
+        fn load_file(
+            db: &mut cosmic_text::fontdb::Database,
+            loaded_paths: &mut HashSet<PathBuf>,
+            primary_family: &mut Option<String>,
+            path: PathBuf,
+        ) {
+            if !path.is_file() || !loaded_paths.insert(path.clone()) {
+                return;
+            }
+            if db.load_font_file(&path).is_ok() && primary_family.is_none() {
+                *primary_family = db
+                    .faces()
+                    .next()
+                    .and_then(|face| face.families.first())
+                    .map(|(name, _)| name.clone());
+            }
+        }
+
+        for pattern in [
+            "sans-serif:weight=regular",
+            "sans-serif:weight=medium",
+            "sans-serif:weight=semibold",
+            "sans-serif:weight=bold",
+            "DejaVu Sans:weight=regular",
+        ] {
+            if let Ok(output) = Command::new("fc-match")
+                .args(["-f", "%{file}\n", pattern])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                && output.status.success()
+            {
+                let raw = String::from_utf8_lossy(&output.stdout);
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    load_file(
+                        &mut db,
+                        &mut loaded_paths,
+                        &mut primary_family,
+                        PathBuf::from(trimmed),
+                    );
+                }
+            }
+        }
+
+        if db.is_empty() {
+            for candidate in [
+                "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/noto/NotoSans-Medium.ttf",
+                "/usr/share/fonts/noto/NotoSans-SemiBold.ttf",
+                "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+                "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+            ] {
+                load_file(
+                    &mut db,
+                    &mut loaded_paths,
+                    &mut primary_family,
+                    PathBuf::from(candidate),
+                );
+            }
+        }
+
+        if db.is_empty() {
+            return FontSystem::new();
+        }
+        if let Some(family) = primary_family {
+            db.set_sans_serif_family(family);
+        }
+        FontSystem::new_with_locale_and_db("en-US".to_string(), db)
+    }
+
     #[cfg(test)]
     pub(super) fn render_preview_png(
         state: &HudState,
@@ -2259,7 +2346,7 @@ mod wayland {
         anim: RenderAnim,
         out_path: &std::path::Path,
     ) -> anyhow::Result<HudLayout> {
-        let mut fs = FontSystem::new();
+        let mut fs = build_hud_font_system();
         let mut sc = SwashCache::new();
         let (pixmap, layout) = render_hud_pixmap(state, scale, anim, &mut fs, &mut sc)
             .ok_or_else(|| anyhow::anyhow!("failed to render HUD pixmap"))?;
@@ -2312,6 +2399,20 @@ mod tests {
                 was_last_focused: false,
             },
         ]
+    }
+
+    #[test]
+    fn hud_font_system_loads_targeted_sans_fonts_not_full_system_db() {
+        let fs = wayland::build_hud_font_system();
+        assert!(
+            !fs.db().is_empty(),
+            "HUD font system must load at least one face"
+        );
+        assert!(
+            fs.db().len() <= 32,
+            "HUD font system loaded {} faces; expected targeted sans-serif subset",
+            fs.db().len()
+        );
     }
 
     #[test]

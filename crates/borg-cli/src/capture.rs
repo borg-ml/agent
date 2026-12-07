@@ -740,8 +740,56 @@ async fn run_capture_flow(cfg: &EffectiveConfig) -> Result<()> {
     let mut targets_res: Option<Result<Vec<ResolvedTarget>>> = None;
     let mut context_file_path = cfg.context_file.clone();
 
-    let (frames, total_captured, span_ms, is_multiframe) = match chosen_mode {
-        CaptureMode::Still | CaptureMode::Auto => {
+    let mut multiframe_result: Option<(Vec<CapturedFrame>, usize, u64)> = None;
+    if chosen_mode == CaptureMode::Multiframe {
+        set_phase(&phase, CapturePhase::CapturingMultiframe);
+
+        // If early target lookup already finished during the hold threshold,
+        // discover `<workspace>/.borg/capture-context.json` for per-frame sampling.
+        if early_targets.as_ref().is_some_and(|h| h.is_finished())
+            && let Some(handle) = early_targets.take()
+            && let Ok(res) = handle.await
+        {
+            let cwd = res
+                .as_ref()
+                .ok()
+                .and_then(|list| list.first())
+                .and_then(|t| t.cwd.as_deref());
+            context_file_path = resolve_context_file_path(cfg.context_file.as_deref(), cwd);
+            targets_res = Some(res);
+        }
+
+        match capture_multiframe(
+            cfg,
+            &hold_detector,
+            context_file_path.as_deref(),
+            &mut signals,
+        )
+        .await?
+        {
+            MultiframeOutcome::Captured {
+                frames: all_frames,
+                span_ms,
+            } => {
+                let total = all_frames.len();
+                let selected =
+                    select_evenly_spaced(all_frames, usize::from(cfg.multiframe_max_frames));
+                multiframe_result = Some((selected, total, span_ms));
+            }
+            MultiframeOutcome::FallbackToStill => {
+                // Borderline slow tap released during frame 1: fall through to
+                // normal interactive region capture below.
+            }
+            MultiframeOutcome::Cancelled => {
+                drop(control_guard);
+                return Ok(());
+            }
+        }
+    }
+
+    let (frames, total_captured, span_ms, is_multiframe) = match multiframe_result {
+        Some((selected, total, span_ms)) => (selected, total, span_ms, true),
+        None => {
             // Launch the region selector immediately with zero wait on session lookup.
             set_phase(&phase, CapturePhase::CapturingStill);
             match capture_still(cfg, &mut signals).await? {
@@ -780,46 +828,6 @@ async fn run_capture_flow(cfg: &EffectiveConfig) -> Result<()> {
                 }
             }
         }
-        CaptureMode::Multiframe => {
-            set_phase(&phase, CapturePhase::CapturingMultiframe);
-            play_cue(cfg.sounds, AudioCue::BurstStart);
-            let hint = if hold_detector.is_available() && cfg.mode == CaptureMode::Auto {
-                "Capturing frames — release button to dictate"
-            } else {
-                "Capturing frames — press hotkey again to dictate"
-            };
-            notify(cfg.notifications, "Borg Capture", hint, false);
-
-            // If early target lookup already finished during the hold threshold,
-            // discover `<workspace>/.borg/capture-context.json` for per-frame sampling.
-            if early_targets.as_ref().is_some_and(|h| h.is_finished())
-                && let Some(handle) = early_targets.take()
-                && let Ok(res) = handle.await
-            {
-                let cwd = res
-                    .as_ref()
-                    .ok()
-                    .and_then(|list| list.first())
-                    .and_then(|t| t.cwd.as_deref());
-                context_file_path = resolve_context_file_path(cfg.context_file.as_deref(), cwd);
-                targets_res = Some(res);
-            }
-
-            let burst = capture_multiframe(
-                cfg,
-                &hold_detector,
-                context_file_path.as_deref(),
-                &mut signals,
-            )
-            .await?;
-            let Some((all_frames, span_ms)) = burst else {
-                drop(control_guard);
-                return Ok(());
-            };
-            let total = all_frames.len();
-            let selected = select_evenly_spaced(all_frames, usize::from(cfg.multiframe_max_frames));
-            (selected, total, span_ms, true)
-        }
     };
 
     let targets_res = match targets_res {
@@ -850,13 +858,18 @@ async fn run_capture_flow(cfg: &EffectiveConfig) -> Result<()> {
         explicit.trim().to_string()
     } else if let Some(warmup) = dictation_warmup {
         set_phase(&phase, CapturePhase::Starting);
+        let thumb_task = cfg.hud.then(|| {
+            let thumb_path = frames[0].path.clone();
+            tokio::task::spawn_blocking(move || HudThumbnail::from_path(&thumb_path))
+        });
         let backend: LocalDictationBackend = warmup
             .await
             .context("dictation setup task panicked")?
             .context("failed to prepare local GPU dictation backend")?;
-        play_cue(cfg.sounds, AudioCue::RecordStart);
-        let recorder = LocalDictationRecorder::start(&backend.config())?;
-        set_phase(&phase, CapturePhase::Recording);
+        let thumbnail = match thumb_task {
+            Some(handle) => handle.await.ok().flatten(),
+            None => None,
+        };
 
         let button_hint = match cfg.hold_button {
             CaptureHoldButton::Forward => "Click MouseForward to stop & send",
@@ -889,13 +902,9 @@ async fn run_capture_flow(cfg: &EffectiveConfig) -> Result<()> {
             })
             .unwrap_or_default();
 
+        let recorder = LocalDictationRecorder::start(&backend.config())?;
+
         if cfg.hud {
-            let thumb_path = frames[0].path.clone();
-            let thumbnail =
-                tokio::task::spawn_blocking(move || HudThumbnail::from_path(&thumb_path))
-                    .await
-                    .ok()
-                    .flatten();
             let scroll_enabled = cfg.scroll_switch != CaptureScrollSwitch::Off;
             let scroll_hint = match cfg.scroll_switch {
                 CaptureScrollSwitch::Global => "Scroll to switch".to_string(),
@@ -928,6 +937,11 @@ async fn run_capture_flow(cfg: &EffectiveConfig) -> Result<()> {
         }
 
         if hud.is_none() {
+            if cfg.hud {
+                eprintln!(
+                    "borg capture: Wayland recording HUD unavailable; falling back to desktop notifications"
+                );
+            }
             let target_hint = targets_res
                 .as_ref()
                 .ok()
@@ -945,6 +959,12 @@ async fn run_capture_flow(cfg: &EffectiveConfig) -> Result<()> {
             };
             notify(cfg.notifications, "Borg Dictation", &rec_body, false);
         }
+
+        // Only arm `CapturePhase::Recording` after the HUD / notification is live
+        // so an early toggle press cannot prematurely stop dictation unseen.
+        while signals.stop_dictation.try_recv().is_ok() {}
+        play_cue(cfg.sounds, AudioCue::RecordStart);
+        set_phase(&phase, CapturePhase::Recording);
 
         let candidate_count = targets_res.as_ref().map_or(0, Vec::len);
         let global_wheel = if cfg.scroll_switch == CaptureScrollSwitch::Global
@@ -1847,12 +1867,37 @@ async fn run_cancellable_command(
     }
 }
 
+enum MultiframeOutcome {
+    Captured {
+        frames: Vec<CapturedFrame>,
+        span_ms: u64,
+    },
+    /// In `Auto` mode, the button was already released before a second frame
+    /// could start (borderline slow tap rather than an intentional burst).
+    FallbackToStill,
+    Cancelled,
+}
+
+fn should_fallback_multiframe_to_still(
+    mode: CaptureMode,
+    use_evdev_release: bool,
+    frame_count: usize,
+    stopped_via_ipc: bool,
+    still_pressed: bool,
+) -> bool {
+    mode == CaptureMode::Auto
+        && use_evdev_release
+        && frame_count <= 1
+        && !stopped_via_ipc
+        && !still_pressed
+}
+
 async fn capture_multiframe(
     cfg: &EffectiveConfig,
     hold_detector: &HoldDetector,
     context_file: Option<&Path>,
     signals: &mut ControlSignals,
-) -> Result<Option<(Vec<CapturedFrame>, u64)>> {
+) -> Result<MultiframeOutcome> {
     let backend = detect_screenshot_backend(None)
         .context("no screenshot tool found for multi-frame capture; install `dms` or `grim`")?;
     let stamp = Local::now().format("%Y%m%d-%H%M%S");
@@ -1863,6 +1908,23 @@ async fn capture_multiframe(
     let interval = Duration::from_millis((1000 / u64::from(cfg.multiframe_fps)).max(80));
     let max_duration = Duration::from_secs(u64::from(cfg.multiframe_max_duration_secs));
     let use_evdev_release = cfg.mode == CaptureMode::Auto && hold_detector.is_available();
+    let mut announced = false;
+    let announce_burst = |announced: &mut bool| {
+        if *announced {
+            return;
+        }
+        *announced = true;
+        play_cue(cfg.sounds, AudioCue::BurstStart);
+        let hint = if use_evdev_release {
+            "Capturing frames — release button to dictate"
+        } else {
+            "Capturing frames — press hotkey again to dictate"
+        };
+        notify(cfg.notifications, "Borg Capture", hint, false);
+    };
+    if !use_evdev_release {
+        announce_burst(&mut announced);
+    }
 
     let started = Instant::now();
     let mut frames = Vec::new();
@@ -1870,9 +1932,13 @@ async fn capture_multiframe(
 
     loop {
         if *signals.cancel.borrow() {
-            return Ok(None);
+            let _ = fs::remove_dir_all(&burst_dir);
+            return Ok(MultiframeOutcome::Cancelled);
         }
         index += 1;
+        if index == 2 {
+            announce_burst(&mut announced);
+        }
         let frame_start = Instant::now();
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let filename = format!("frame-{index:03}.jpg");
@@ -1902,7 +1968,8 @@ async fn capture_multiframe(
         let next_due = frame_start + interval;
         loop {
             if *signals.cancel.borrow() {
-                return Ok(None);
+                let _ = fs::remove_dir_all(&burst_dir);
+                return Ok(MultiframeOutcome::Cancelled);
             }
             if *signals.stop_multiframe.borrow() {
                 break;
@@ -1918,7 +1985,10 @@ async fn capture_multiframe(
             tokio::select! {
                 _ = tokio::time::sleep(step) => {}
                 _ = wait_watch_true(&mut signals.stop_multiframe) => break,
-                _ = wait_watch_true(&mut signals.cancel) => return Ok(None),
+                _ = wait_watch_true(&mut signals.cancel) => {
+                    let _ = fs::remove_dir_all(&burst_dir);
+                    return Ok(MultiframeOutcome::Cancelled);
+                }
             }
         }
         if *signals.stop_multiframe.borrow()
@@ -1929,8 +1999,19 @@ async fn capture_multiframe(
         }
     }
 
+    if should_fallback_multiframe_to_still(
+        cfg.mode,
+        use_evdev_release,
+        frames.len(),
+        *signals.stop_multiframe.borrow(),
+        hold_detector.is_pressed(),
+    ) {
+        let _ = fs::remove_dir_all(&burst_dir);
+        return Ok(MultiframeOutcome::FallbackToStill);
+    }
+
     let span_ms = started.elapsed().as_millis() as u64;
-    Ok(Some((frames, span_ms)))
+    Ok(MultiframeOutcome::Captured { frames, span_ms })
 }
 
 async fn capture_single_burst_frame(
@@ -2844,6 +2925,49 @@ fn shell_command(script: &str) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_multiframe_single_frame_evdev_release_falls_back_to_still() {
+        // Releasing a borderline slow tap before frame 2 falls back to interactive still capture.
+        assert!(should_fallback_multiframe_to_still(
+            CaptureMode::Auto,
+            true,
+            1,
+            false,
+            false
+        ));
+        // Real multi-frame bursts (>=2 frames) stay multiframe.
+        assert!(!should_fallback_multiframe_to_still(
+            CaptureMode::Auto,
+            true,
+            2,
+            false,
+            false
+        ));
+        // Explicit `--mode multiframe` or IPC-stopped bursts never silently switch to still.
+        assert!(!should_fallback_multiframe_to_still(
+            CaptureMode::Multiframe,
+            false,
+            1,
+            false,
+            false
+        ));
+        assert!(!should_fallback_multiframe_to_still(
+            CaptureMode::Auto,
+            true,
+            1,
+            true,
+            false
+        ));
+        // Button still held (e.g. max_duration cutoff) stays multiframe.
+        assert!(!should_fallback_multiframe_to_still(
+            CaptureMode::Auto,
+            true,
+            1,
+            false,
+            true
+        ));
+    }
 
     #[test]
     fn sysfs_bitmask_detects_mouse_side_and_extra_buttons() {

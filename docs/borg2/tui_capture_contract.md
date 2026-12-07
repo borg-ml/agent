@@ -502,10 +502,13 @@ start ─┬─ spawn: dictation.ensure (warm GPU)   ─┐  (parallel)
             poll every 10 ms; released before threshold → STILL; held ≥ threshold → MULTIFRAME
 STILL: region select (dms screenshot region --json [--no-confirm] | slurp→grim -g | grim | screencapture -i | custom {dir}/{output});
        cancel/Ctrl-C kills the tool; "cancelled"/empty ⇒ exit silently
-MULTIFRAME: cue BurstStart; frame every max(1000/fps, 80) ms → burst-YYYYmmdd-HHMMSS/frame-NNN.jpg (jpg q88; dms full|window or grim);
-       stop when: button released (evdev, polled ≤ 15 ms) | control stop | max duration; cancel ⇒ exit;
+MULTIFRAME: frame every max(1000/fps, 80) ms → burst-YYYYmmdd-HHMMSS/frame-NNN.jpg (jpg q88; dms full|window or grim);
+       in mode=auto with evdev release: delay BurstStart cue/notification until frame 2 starts; if button is already released
+       with ≤1 frame (and not IPC-stopped), delete burst dir and fall back to STILL (region selection);
+       stop when: button released (evdev, polled ≤ 15 ms) | control stop | max duration; cancel ⇒ delete burst dir & exit;
        subsample to max_frames evenly, keeping first and last
-RECORD (if dictation & no --note): cue RecordStart; HUD Recording; wait stop(toggle/second click) | cancel(right-click/✕/Ctrl-C);
+RECORD (if dictation & no --note): decode thumbnail + start recorder + start HUD first; drain stale stop_dictation;
+       then cue RecordStart & arm Recording phase; wait stop(toggle/second click) | cancel(right-click/✕/Ctrl-C);
        wheel cycles targets (global evdev unless pointer over HUD; hud_only ⇒ HUD wheel only; off ⇒ click only); cue ScrollTick
 TRANSCRIBE: cue RecordStop; HUD Transcribing; "empty" ⇒ ""; error ⇒ HUD Error 1600 ms, fail
 DELIVER: HUD Sending; build prompt; session.prompt; cue Delivered; HUD Sent 1350 ms (or notify-send "Sent to Borg")
@@ -556,7 +559,7 @@ If borgd is absent, capture falls back to the legacy per-session socket protocol
 ### 7.6 HUD exact spec (logical px; multiply by `wl_output` scale 1–4, `set_buffer_scale`)
 * Layer **Overlay**, namespace `borg-capture-hud`, anchor **Top**, top margin 10, exclusive zone 0, keyboard interactivity **None**,
   input region = card rect only. Surface width 456 + 2·12 shadow pad = **480**; height = card + 24. Double-buffered wl_shm (memfd) slots;
-  configure must arrive within 500 ms, ready within 600 ms, else HUD off.
+  configure must arrive within 2000 ms, ready within 2500 ms, else HUD off. Never scan/mmap all system fonts on HUD startup; resolve only the active sans-serif family weights (fontconfig/Pango).
 * Loop: redraw on state revision, hover change, or every **33 ms** while Recording/Transcribing; poll 28 ms animating / 40 ms idle.
 * Card: radius 16, fill rgba(17,20,27,242), 1 px border rgba(255,255,255,34); 6-layer shadow (spread,yoff,alpha) =
   (9.5,4.5,7) (7.2,3.4,10) (5.2,2.5,13) (3.5,1.7,17) (2.0,1.0,22) (0.9,0.5,28), black, radius 16+0.45·spread. Horizontal pad 16.
