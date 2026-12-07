@@ -253,9 +253,13 @@ export class NativeBorgClient extends BorgClientBase {
   // ---- commands ----
 
   protected submitCommand(entry: OutboxEntry): void {
-    const rc = this.bridge.enqueueCommand(entry.kind, entry.cmdId, exactBuffer(entry.payload));
-    if (rc < 0) throw new NativeClientError(rc, `enqueue_command(${kindName(entry.kind)})`);
+    // Recorded first: a synchronous bridge may deliver the CommandAck before enqueueCommand returns.
     this.store.dispatch({ type: "enqueue", entry: this.online ? { ...entry, status: "sent" } : entry });
+    const rc = this.bridge.enqueueCommand(entry.kind, entry.cmdId, exactBuffer(entry.payload));
+    if (rc < 0) {
+      this.store.dispatch({ type: "dequeue", cmdId: entry.cmdId });
+      throw new NativeClientError(rc, `enqueue_command(${kindName(entry.kind)})`);
+    }
   }
 
   protected sendRequest(kind: number, payload: Uint8Array): boolean {

@@ -28,6 +28,8 @@ export type StoreAction =
   | { readonly type: "link"; readonly link: LinkState; readonly route?: RouteKind }
   | { readonly type: "enqueue"; readonly entry: OutboxEntry }
   | { readonly type: "markSent"; readonly cmdIds: readonly string[] }
+  /** Drops an entry the outbox refused. */
+  | { readonly type: "dequeue"; readonly cmdId: string }
   | { readonly type: "subscribe"; readonly sessionId: string }
   | { readonly type: "unsubscribe"; readonly sessionId: string }
   /** A SubscribeSession(wantSnapshot) went out: the session now waits for a snapshot. */
@@ -608,6 +610,17 @@ export function reduce(s: BorgClientSnapshot, a: StoreAction): BorgClientSnapsho
       const ap = e.approvalId !== undefined ? approvals.get(e.approvalId) : undefined;
       if (ap && e.approvalId !== undefined) approvals = withEntry(approvals, e.approvalId, { ...ap, answeringCmdId: e.cmdId });
       return { ...s, approvals, pendingOutbox: [...s.pendingOutbox, e] };
+    }
+    case "dequeue": {
+      const e = s.pendingOutbox.find((x) => x.cmdId === a.cmdId);
+      if (!e) return s;
+      let approvals = s.approvals;
+      const ap = e.approvalId !== undefined ? approvals.get(e.approvalId) : undefined;
+      if (ap?.answeringCmdId === a.cmdId) {
+        const { answeringCmdId: _drop, ...rest } = ap;
+        approvals = withEntry(approvals, ap.approvalId, rest);
+      }
+      return { ...s, approvals, pendingOutbox: s.pendingOutbox.filter((x) => x !== e) };
     }
     case "markSent": {
       const ids = new Set(a.cmdIds);

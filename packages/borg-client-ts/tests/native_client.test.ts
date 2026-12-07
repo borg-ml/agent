@@ -339,7 +339,9 @@ describe("NativeBorgClient", () => {
     }
     expect(bridge.enqueued.filter((e) => e.cmdId === "").map((e) => e.kind)).toEqual([P.Kind.ListSessions, P.Kind.SearchSessions, P.Kind.FocusSession]);
     bridge.commandRc = -10;
+    const pending = client.getSnapshot().pendingOutbox.length;
     expect(() => client.sendPrompt(s1, "x")).toThrow(NativeClientError);
+    expect(client.getSnapshot().pendingOutbox).toHaveLength(pending);
   });
 
   test("daemon events map onto the same store views as the web client", () => {

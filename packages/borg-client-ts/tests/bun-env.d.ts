@@ -33,6 +33,16 @@ declare module "bun:test" {
   export function expect(v: unknown): Matchers;
 }
 
+declare module "bun:ffi" {
+  type FfiFn = (...args: any[]) => any;
+  export function dlopen<T extends Record<string, { args: readonly string[]; returns: string }>>(
+    path: string,
+    symbols: T,
+  ): { symbols: { [K in keyof T]: FfiFn }; close(): void };
+  export function ptr(view: ArrayBufferView, byteOffset?: number): number;
+  export function toArrayBuffer(p: number, byteOffset: number, byteLength: number): ArrayBuffer;
+}
+
 interface BunServerWebSocket {
   send(data: Uint8Array): number;
   close(code?: number, reason?: string): void;

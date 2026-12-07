@@ -39,4 +39,10 @@ tsc --noEmit -p tsconfig.json                    # any local TypeScript >= 5.x
 ```
 
 The native pairing interop test compiles `native/borg_push/borg_push.c` with `cc -lcrypto`.
-It is skipped when `cc` is missing or when `BORG_SKIP_NATIVE=1` is set.
+`tests/native_bridge.test.ts` loads `native/dist/lib/libborg_client.so` (built by
+`./native/build_all.sh dist`) through `bun:ffi`. It converts events exactly as the JSI module
+does and runs `NativeBorgClient` against a real `BorgClient*` and an in-process borgd that does
+the real PQC handshake and AEAD frames. It covers cold start from the SQLite cache, snapshots,
+deltas, confirmation token echo, `CommandAck`, the durable outbox, resume and resync. Both
+native tests are skipped when their toolchain or library is missing, or when
+`BORG_SKIP_NATIVE=1` is set.
