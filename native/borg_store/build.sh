@@ -30,7 +30,7 @@ echo "built: $OUT/libborg_store.so $OUT/libborg_store.a $OUT/test_borg_store $OU
 if [ "${1:-}" = "test" ]; then
     DATA="$PWD/$OUT/testdata"
     echo "== -O2 suite (strict benchmark) =="
-    BORG_BENCH_STRICT=1 "$OUT/test_borg_store" "$DATA"
+    BORG_BENCH_STRICT=${BORG_BENCH_STRICT:-1} "$OUT/test_borg_store" "$DATA"
     echo "== ASan + UBSan suite =="
     ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
         "$OUT/test_borg_store_asan" "$DATA"
