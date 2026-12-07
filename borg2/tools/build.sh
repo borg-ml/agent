@@ -67,20 +67,50 @@ case "$cmd" in
     ;;
   test-one)
     # Build and run a single test .grl file cleanly into borg2/build/<stem>
-    src="$1"
-    shift || true
+    rel_flags=()
+    src=""
+    bin_args=()
+    for arg in "$@"; do
+      if [ "$arg" = "--release" ] && [ ${#bin_args[@]} -eq 0 ]; then
+        rel_flags+=(--release)
+      elif [ -z "$src" ]; then
+        src="$arg"
+      else
+        bin_args+=("$arg")
+      fi
+    done
+    if [ -z "$src" ]; then
+      echo "Usage: $0 test-one [--release] FILE [ARGS...]" >&2
+      exit 2
+    fi
     stem="$(basename "$src" .grl)"
-    out="$BORG2_DIR/build/$stem"
-    "$GRAIL_COMPILER" build --cache "${MODULE_ROOTS[@]}" -o "$out" "$src"
-    exec "$out" "$@"
+    suffix=""
+    if [ ${#rel_flags[@]} -gt 0 ]; then
+      suffix="_rel"
+    fi
+    out="$BORG2_DIR/build/${stem}${suffix}"
+    "$GRAIL_COMPILER" build --cache "${rel_flags[@]}" "${MODULE_ROOTS[@]}" -o "$out" "$src"
+    exec "$out" "${bin_args[@]}"
     ;;
   test)
-    filter="${1:-}"
+    rel_flags=()
+    filter=""
+    for arg in "$@"; do
+      if [ "$arg" = "--release" ]; then
+        rel_flags+=(--release)
+      elif [ -z "$filter" ]; then
+        filter="$arg"
+      fi
+    done
     shopt -s nullglob
     tests=("$BORG2_DIR"/tests/*_test.grl)
     if [ ${#tests[@]} -eq 0 ]; then
       echo "No tests in $BORG2_DIR/tests/*_test.grl"
       exit 0
+    fi
+    suffix=""
+    if [ ${#rel_flags[@]} -gt 0 ]; then
+      suffix="_rel"
     fi
     passed=0
     failed=0
@@ -89,9 +119,9 @@ case "$cmd" in
       if [ -n "$filter" ] && [[ "$stem" != *"$filter"* ]]; then
         continue
       fi
-      out="$BORG2_DIR/build/$stem"
-      echo "=== TEST $stem ==="
-      if "$GRAIL_COMPILER" build --cache "${MODULE_ROOTS[@]}" -o "$out" "$t" && "$out"; then
+      out="$BORG2_DIR/build/${stem}${suffix}"
+      echo "=== TEST $stem${suffix} ==="
+      if "$GRAIL_COMPILER" build --cache "${rel_flags[@]}" "${MODULE_ROOTS[@]}" -o "$out" "$t" && "$out"; then
         passed=$((passed + 1))
       else
         failed=$((failed + 1))
