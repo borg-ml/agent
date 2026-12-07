@@ -1486,6 +1486,18 @@ impl AppController {
         if c.has_block() {
             self.apply_block(&c.block(), c.block_id());
         }
+        if !self.turn_active() {
+            mut any_streaming := false;
+            for it in &self.model.items {
+                if it.streaming {
+                    any_streaming = true;
+                    break;
+                }
+            }
+            if !any_streaming {
+                self.state.set_streaming(false);
+            }
+        }
     }
 
     fn apply_delta_bytes(&mut self, capnp: &[u8]) {
@@ -1531,6 +1543,9 @@ impl AppController {
         op := d.op().u16();
         id := d.block_id();
         if op == borg_proto::DELTA_OP_APPEND_TEXT {
+            // L0 TurnStateChanged(Completed/Failed/Cancelled) can arrive before trailing L1 deltas;
+            // never re-arm the spinner once the turn has already terminated.
+            active := self.turn_active() || (self.turn_state == tui_widgets::TURN_IDLE);
             match self.model.find_block(id) {
                 Some(i) => {
                     if self.model.items[i].kind == .Tool {
@@ -1539,16 +1554,18 @@ impl AppController {
                     } else {
                         self.model.items[i].append_text(d.text_bytes());
                     }
-                    self.model.items[i].streaming = true;
+                    self.model.items[i].streaming = active;
                 },
                 None => {
                     mut it := tui_widgets::Item::message(.Assistant, id, d.text_bytes());
-                    it.streaming = true;
+                    it.streaming = active;
                     it.at_ms = self.wall_ms();
                     self.model.items.push(it);
                 }
             }
-            self.state.set_streaming(true);
+            if active {
+                self.state.set_streaming(true);
+            }
             self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
         } else if op == borg_proto::DELTA_OP_REPLACE {
             if d.has_block() {
@@ -2193,26 +2210,23 @@ struct Link {
 }
 
 impl Link {
-    fn pump(&mut self, app: &mut AppController, now: u64) {
-        if self.client == 0 {
-            return;
-        }
+    fn flush_pending(&mut self, app: &mut AppController, now: u64) {
         c := self.client;
-        flush_outbox(app, c, now);
         if app.subscribe.len() == 16 {
             sub := app.subscribe.replace(u8[]);
             unsafe {
                 ffi_client::borg_client_subscribe(c, sub.cptr(), 1, 0, now);
             }
         }
-        mut outbox := ffi_client::U32Out { val: 0 };
-        unsafe {
-            ffi_client::borg_client_outbox_count(c, &mut outbox);
+        flush_outbox(app, c, now);
+    }
+
+    fn pump(&mut self, app: &mut AppController, now: u64) {
+        if self.client == 0 {
+            return;
         }
-        if app.model.header.outbox != outbox.val.u64() {
-            app.model.header.outbox = outbox.val.u64();
-            app.state.dirty.mark(tui_state::DIRTY_STATUS);
-        }
+        c := self.client;
+        self.flush_pending(app, now);
         // Events.
         mut ev: ffi_client::BorgClientEvent;
         loop {
@@ -2231,6 +2245,17 @@ impl Link {
             } else {
                 app.ingest(&e);
             }
+        }
+        // Flush any SubscribeSession/SendPrompt queued by event handlers (e.g. CreateSession ack)
+        // before transmitting and before poll(2) sleeps.
+        self.flush_pending(app, now);
+        mut outbox := ffi_client::U32Out { val: 0 };
+        unsafe {
+            ffi_client::borg_client_outbox_count(c, &mut outbox);
+        }
+        if app.model.header.outbox != outbox.val.u64() {
+            app.model.header.outbox = outbox.val.u64();
+            app.state.dirty.mark(tui_state::DIRTY_STATUS);
         }
         // Transmit.
         if self.fd >= 0 {

@@ -8,9 +8,11 @@ directory on loopback ports and reaps every process group it started.
 
 import base64
 import ctypes
+import fcntl
 import hashlib
 import json
 import os
+import pty
 import select
 import signal
 import socket
@@ -19,6 +21,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 import uuid
@@ -1076,6 +1079,127 @@ class DirectTlsConcurrencyTest(LiveCase):
         self.assertEqual(sorted(sizes), sorted(BINARIES), f"all release binaries present in {BIN_DIR}")
         for name, size in sizes.items():
             self.assertLess(size, MAX_BINARY_BYTES, f"{name} under 10 MB")
+
+
+class BorgTuiPtyTest(LiveCase):
+    """6: live compiled `borg` CLI/TUI inside a real PTY against live `borgd` + idle quiescence."""
+
+    def test_live_tui_pty_turn_and_idle_quiescence(self):
+        mock = self.start_mock()
+        xdg_rt = self.root / "xdg_rt"
+        xdg_cfg = self.root / "xdg_cfg"
+        xdg_data = self.root / "xdg_data"
+        for d in (xdg_rt, xdg_cfg, xdg_data):
+            d.mkdir(parents=True, exist_ok=True)
+        tui_env = dict(
+            self.env,
+            XDG_RUNTIME_DIR=str(xdg_rt),
+            XDG_CONFIG_HOME=str(xdg_cfg),
+            XDG_DATA_HOME=str(xdg_data),
+            TERM="xterm-256color",
+        )
+        sock = str(xdg_rt / "borg" / "borgd.sock")
+
+        stopped = subprocess.run([str(BIN_DIR / "borg"), "status"], env=tui_env, capture_output=True, text=True,
+                                 stdin=subprocess.DEVNULL, timeout=10, check=False)
+        self.assertNotEqual(stopped.returncode, 0, "borg status reports non-zero before borgd starts")
+
+        self.spawn("borgd_tui", [
+            str(BIN_DIR / "borgd"),
+            "--provider", "claude", "--model", "mock-model",
+            "--provider-base", mock, "--workspace", str(self.root / "ws"),
+        ], env=tui_env)
+        self.wait_log("borgd_tui", "listening on")
+
+        running = subprocess.run([str(BIN_DIR / "borg"), "status"], env=tui_env, capture_output=True, text=True,
+                                 stdin=subprocess.DEVNULL, timeout=10, check=False)
+        self.assertEqual(running.returncode, 0, running.stdout + running.stderr)
+
+        doc = subprocess.run([str(BIN_DIR / "borg"), "doctor", "--json"], env=tui_env, capture_output=True, text=True,
+                             stdin=subprocess.DEVNULL, timeout=10, check=False)
+        self.assertEqual(doc.returncode, 0, doc.stdout + doc.stderr)
+        self.assertTrue(json.loads(doc.stdout)["ok"], doc.stdout)
+
+        pair = subprocess.run([str(BIN_DIR / "borgd"), "pair", "--socket", sock, "--json"], env=tui_env,
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10, check=False)
+        self.assertEqual(pair.returncode, 0, pair.stdout + pair.stderr)
+        uri = json.loads(pair.stdout)["uri"]
+        dec = subprocess.run([str(BIN_DIR / "borg"), "pair", "--decode", uri, "--json"], env=tui_env,
+                             capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10, check=False)
+        self.assertEqual(dec.returncode, 0, dec.stdout + dec.stderr)
+        dec_json = json.loads(dec.stdout)
+        self.assertEqual(dec_json["version"], 2)
+        self.assertTrue(dec_json["psk_wiped"])
+
+        master_fd, slave_fd = pty.openpty()
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+        tui = subprocess.Popen(
+            [str(BIN_DIR / "borg"), "hello from live pty"],
+            env=tui_env, cwd=str(self.root / "ws"),
+            stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+            close_fds=True, start_new_session=True,
+        )
+        os.close(slave_fd)
+        self.procs.append((tui, open(os.devnull, "rb")))
+        try:
+            captured = bytearray()
+            t0 = time.perf_counter()
+            deadline = t0 + 10.0
+            while time.perf_counter() < deadline:
+                if select.select([master_fd], [], [], 0.05)[0]:
+                    try:
+                        chunk = os.read(master_fd, 65536)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    captured.extend(chunk)
+                if ANTHROPIC_REPLY in captured:
+                    break
+            reply_ms = (time.perf_counter() - t0) * 1000
+            self.assertIn(ANTHROPIC_REPLY, captured, "live PTY rendered the streaming mock reply")
+            metric("live borg TUI PTY launch -> reply rendered (ms)", round(reply_ms, 1))
+
+            # Drain any immediate final commit/status frame (200 ms), then verify true idle quiescence:
+            # no spinner frames or timer redraws emitted for 350 ms once the turn has completed.
+            settle_end = time.perf_counter() + 0.2
+            while time.perf_counter() < settle_end:
+                if select.select([master_fd], [], [], 0.02)[0]:
+                    try:
+                        chunk = os.read(master_fd, 65536)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    captured.extend(chunk)
+
+            idle_bytes = bytearray()
+            quiet_end = time.perf_counter() + 0.35
+            while time.perf_counter() < quiet_end:
+                if select.select([master_fd], [], [], 0.05)[0]:
+                    try:
+                        chunk = os.read(master_fd, 65536)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    idle_bytes.extend(chunk)
+            self.assertEqual(len(idle_bytes), 0, f"TUI must emit 0 bytes while idle, got {idle_bytes!r}")
+
+            # Clean double Ctrl-C exit.
+            os.write(master_fd, b"\x03")
+            time.sleep(0.1)
+            os.write(master_fd, b"\x03")
+            rc = tui.wait(timeout=5)
+            self.assertEqual(rc, 0, "borg TUI exits cleanly with rc=0 on double Ctrl-C")
+        finally:
+            os.close(master_fd)
+
+        st = subprocess.run([str(BIN_DIR / "borgd"), "status", "--socket", sock, "--json"], env=tui_env,
+                            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10, check=False)
+        self.assertEqual(st.returncode, 0, st.stdout + st.stderr)
+        st_json = json.loads(st.stdout)
+        self.assertEqual(st_json["turns_completed"], 1)
 
 
 if __name__ == "__main__":
