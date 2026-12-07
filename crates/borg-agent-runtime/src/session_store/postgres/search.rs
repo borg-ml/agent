@@ -33,15 +33,6 @@ const PROJECTION_BATCH: i64 = 256;
 /// Wall-clock indexing a single all-sessions search may spend before answering.
 const GLOBAL_PROJECTION_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// One search row, before it is written.
-struct ProjectedRow {
-    sequence: i64,
-    event_id: Uuid,
-    event_kind: String,
-    actor: Option<String>,
-    body: String,
-}
-
 /// Translate a user's words into a tsquery.
 ///
 /// `websearch_to_tsquery` is used rather than `plainto_tsquery` because it
@@ -239,59 +230,84 @@ impl PostgresSessionStore {
     /// transactions and never inside an append.
     pub async fn ensure_history_projection(&self, session_id: Uuid) -> Result<u64> {
         let mut projected = 0u64;
+        let mut after_sequence = -1i64;
+        let batch_limit = usize::try_from(PROJECTION_BATCH).unwrap_or(usize::MAX);
         loop {
+            // Find missing sequences through the narrow `(session_id, sequence)`
+            // indexes before touching event bodies, and advance by sequence
+            // cursor so a multi-batch backfill scans the session once instead
+            // of re-checking already-projected prefixes on every batch.
             // Cold rows have to be decoded in Rust, so this cannot be a pure
             // `insert ... select`; the decode is why the projection exists.
             let rows = sqlx::query(
-                "select e.sequence, e.event_id, e.event_kind, e.event_json, e.event_body, \
+                "with missing as ( \
+                     select e.sequence \
+                     from session_events e \
+                     where e.session_id = $1 \
+                       and e.sequence > $2 \
+                       and not exists (select 1 from session_event_search s \
+                         where s.session_id = e.session_id and s.sequence = e.sequence \
+                           and s.sequence > $2) \
+                     order by e.sequence limit $3 \
+                 ) \
+                 select e.sequence, e.event_id, e.event_kind, e.event_json, e.event_body, \
                         e.dict_id \
-                 from session_events e \
-                 where e.session_id = $1 \
-                   and not exists (select 1 from session_event_search s \
-                     where s.session_id = e.session_id and s.event_id = e.event_id) \
-                 order by e.sequence limit $2",
+                 from missing m \
+                 join session_events e \
+                   on e.session_id = $1 and e.sequence = m.sequence \
+                 order by e.sequence",
             )
             .bind(session_id)
+            .bind(after_sequence)
             .bind(PROJECTION_BATCH)
             .fetch_all(self.pool())
             .await?;
             if rows.is_empty() {
                 return Ok(projected);
             }
-            let mut batch = Vec::with_capacity(rows.len());
+            let row_count = rows.len();
+            let mut sequences = Vec::with_capacity(row_count);
+            let mut event_ids = Vec::with_capacity(row_count);
+            let mut event_kinds = Vec::with_capacity(row_count);
+            let mut actors = Vec::with_capacity(row_count);
+            let mut bodies = Vec::with_capacity(row_count);
             for row in &rows {
+                let sequence: i64 = row.try_get("sequence")?;
+                let event_id: Uuid = row.try_get("event_id")?;
+                let event_kind: String = row.try_get("event_kind")?;
                 let json: Option<serde_json::Value> = row.try_get("event_json")?;
                 let bytes: Option<Vec<u8>> = row.try_get("event_body")?;
                 let dict_id: Option<i32> = row.try_get("dict_id")?;
                 let value = self.decode_body(json, bytes, dict_id).await?;
                 let event: SessionEvent = serde_json::from_value(value)?;
-                batch.push(ProjectedRow {
-                    sequence: row.try_get("sequence")?,
-                    event_id: row.try_get("event_id")?,
-                    event_kind: row.try_get("event_kind")?,
-                    actor: event_actor(&event.kind).map(str::to_string),
-                    body: self.history_event_body(&event).await?,
-                });
+                sequences.push(sequence);
+                event_ids.push(event_id);
+                event_kinds.push(event_kind);
+                actors.push(event_actor(&event.kind).map(str::to_string));
+                bodies.push(self.history_event_body(&event).await?);
+                after_sequence = sequence;
             }
-            let mut transaction = self.pool().begin().await?;
-            for projected_row in &batch {
-                sqlx::query(
-                    "insert into session_event_search \
-                     (session_id, sequence, event_id, event_kind, actor, body) \
-                     values ($1, $2, $3, $4, $5, $6) \
-                     on conflict (session_id, event_id) do nothing",
-                )
-                .bind(session_id)
-                .bind(projected_row.sequence)
-                .bind(projected_row.event_id)
-                .bind(&projected_row.event_kind)
-                .bind(projected_row.actor.as_deref())
-                .bind(&projected_row.body)
-                .execute(&mut *transaction)
-                .await?;
+            let inserted = sqlx::query(
+                "insert into session_event_search \
+                 (session_id, sequence, event_id, event_kind, actor, body) \
+                 select $1, seq, eid, kind, actor, body \
+                 from unnest($2::bigint[], $3::uuid[], $4::text[], $5::text[], $6::text[]) \
+                   as t(seq, eid, kind, actor, body) \
+                 on conflict (session_id, event_id) do nothing",
+            )
+            .bind(session_id)
+            .bind(&sequences)
+            .bind(&event_ids)
+            .bind(&event_kinds)
+            .bind(&actors)
+            .bind(&bodies)
+            .execute(self.pool())
+            .await?
+            .rows_affected();
+            projected += inserted;
+            if row_count < batch_limit {
+                return Ok(projected);
             }
-            transaction.commit().await?;
-            projected += batch.len() as u64;
         }
     }
 
@@ -426,7 +442,7 @@ impl PostgresSessionStore {
                  where inherited_event_count = 0 \
                  and exists (select 1 from session_events e where e.session_id = sessions.id \
                    and not exists (select 1 from session_event_search s \
-                     where s.session_id = e.session_id and s.event_id = e.event_id)) \
+                     where s.session_id = e.session_id and s.sequence = e.sequence)) \
                  order by updated_at desc",
             )
             .bind(i32::try_from(super::storage::IDLE_CACHE_DAYS)?)
@@ -1465,6 +1481,142 @@ mod tests {
                 .expect("reproject"),
             0
         );
+        scratch.discard().await;
+    }
+
+    #[tokio::test]
+    async fn ensure_history_projection_projects_multiple_batches_and_fills_gaps() {
+        let Some(url) = test_url() else {
+            eprintln!("skipping: BORG_TEST_SESSIONS_URL is not set");
+            return;
+        };
+        let scratch = ScratchDatabase::create(&url).await;
+        let store = PostgresSessionStore::connect_with_pool_size(&scratch.url, 4)
+            .await
+            .expect("connect");
+        let session_id = Uuid::new_v4();
+        store.create_session(session_id).await.expect("create");
+        let extra_messages = usize::try_from(PROJECTION_BATCH).unwrap() + 50;
+        let mut events = Vec::with_capacity(extra_messages + 2);
+        events.push(SessionEvent::new(
+            session_id,
+            0,
+            SessionEventKind::SessionStarted,
+        ));
+        for index in 0..extra_messages {
+            events.push(SessionEvent::new(
+                session_id,
+                0,
+                SessionEventKind::Message {
+                    message_id: Uuid::new_v4(),
+                    actor: if index % 2 == 0 {
+                        EventActor::User
+                    } else {
+                        EventActor::Assistant
+                    },
+                    text: format!("batchmarker_{index:04}"),
+                    attachments: Vec::new(),
+                    status: MessageStatus::Complete,
+                    delivery: None,
+                },
+            ));
+        }
+        // Include an actor-less event to exercise NULLs in the bulk UNNEST text[] binding.
+        events.push(SessionEvent::new(
+            session_id,
+            0,
+            SessionEventKind::ToolCompleted {
+                tool_call_id: "tool-batch-tail".into(),
+                output: "toolbatchneedle".into(),
+                output_ref: None,
+                input: None,
+                input_ref: None,
+                parent_tool_call_id: None,
+                is_error: false,
+            },
+        ));
+        let appended = store.append_batch(events).await.expect("append batch");
+        let total = u64::try_from(appended.len()).unwrap();
+
+        assert_eq!(
+            store
+                .ensure_history_projection(session_id)
+                .await
+                .expect("initial multi-batch projection"),
+            total
+        );
+        assert_eq!(
+            store
+                .ensure_history_projection(session_id)
+                .await
+                .expect("idempotent second pass"),
+            0
+        );
+
+        // Simulate a partial projection gap in the first batch plus new tail events.
+        let gap_sequence = appended[5].sequence;
+        let second_gap_sequence =
+            appended[usize::try_from(PROJECTION_BATCH).unwrap() + 10].sequence;
+        sqlx::query(
+            "delete from session_event_search where session_id = $1 and sequence in ($2, $3)",
+        )
+        .bind(session_id)
+        .bind(i64::try_from(gap_sequence).unwrap())
+        .bind(i64::try_from(second_gap_sequence).unwrap())
+        .execute(store.pool())
+        .await
+        .expect("delete gap rows");
+
+        store
+            .append(SessionEvent::new(
+                session_id,
+                0,
+                SessionEventKind::Message {
+                    message_id: Uuid::new_v4(),
+                    actor: EventActor::User,
+                    text: "postgap_tail_needle".into(),
+                    attachments: Vec::new(),
+                    status: MessageStatus::Complete,
+                    delivery: None,
+                },
+            ))
+            .await
+            .expect("append tail");
+
+        assert_eq!(
+            store
+                .ensure_history_projection(session_id)
+                .await
+                .expect("gap + tail projection"),
+            3
+        );
+        assert_eq!(
+            store
+                .ensure_history_projection(session_id)
+                .await
+                .expect("clean after repair"),
+            0
+        );
+
+        let gap_hit = store
+            .query_history(session_id, lexical("batchmarker_0004"))
+            .await
+            .expect("search repaired gap");
+        assert_eq!(gap_hit.hits.len(), 1);
+        assert_eq!(gap_hit.hits[0].event.sequence, gap_sequence);
+
+        let tail_hit = store
+            .query_history(session_id, lexical("postgap_tail_needle"))
+            .await
+            .expect("search tail");
+        assert_eq!(tail_hit.hits.len(), 1);
+
+        let actorless_hit = store
+            .query_history(session_id, lexical("toolbatchneedle"))
+            .await
+            .expect("search actorless tool event");
+        assert_eq!(actorless_hit.hits.len(), 1);
+
         scratch.discard().await;
     }
 
