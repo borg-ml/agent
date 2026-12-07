@@ -223,6 +223,51 @@ pub(crate) struct PersistentRuntimeWorker {
     process: Mutex<Option<PythonProcess>>,
     /// The action (watch) job currently holding `process`, if it runs as one.
     active_job: std::sync::Mutex<Option<Uuid>>,
+    /// Recorded synchronously if an in-flight execution future is dropped
+    /// (for example when a turn task is aborted on interrupt) before async
+    /// cleanup can update `metadata.namespace_lost`.
+    dropped_namespace_lost: std::sync::Mutex<Option<String>>,
+}
+
+/// Ensures that if `execute_as` is dropped mid-request before the cancellation
+/// branch runs, nested host calls see cancellation and the next call learns
+/// that the live worker was killed and replaced.
+struct InFlightExecution<'a> {
+    dropped_namespace_lost: &'a std::sync::Mutex<Option<String>>,
+    cancellation: tokio_util::sync::CancellationToken,
+    armed: bool,
+}
+
+impl<'a> InFlightExecution<'a> {
+    fn arm(
+        dropped_namespace_lost: &'a std::sync::Mutex<Option<String>>,
+        cancellation: tokio_util::sync::CancellationToken,
+    ) -> Self {
+        Self {
+            dropped_namespace_lost,
+            cancellation,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for InFlightExecution<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancellation.cancel();
+            *self
+                .dropped_namespace_lost
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(format!(
+                "was stopped at {} (the call was cancelled)",
+                now_utc()
+            ));
+        }
+    }
 }
 
 /// Records the action job holding a worker's process lock for as long as it
@@ -337,6 +382,7 @@ impl PersistentRuntimeWorker {
             metadata: Mutex::new(RuntimeMetadata::default()),
             process: Mutex::new(None),
             active_job: std::sync::Mutex::new(None),
+            dropped_namespace_lost: std::sync::Mutex::new(None),
         }
     }
 
@@ -444,6 +490,7 @@ impl PersistentRuntimeWorker {
         );
         let mut process =
             spawn_worker(&self.root, &self.command, self.worker_source, self.runtime)?;
+        let cancel_on_drop = cancellation.clone().drop_guard();
         let request_id = Uuid::new_v4().to_string();
         let mut chain = RUNTIME_HOST_CALL_CHAIN
             .try_with(Clone::clone)
@@ -463,6 +510,7 @@ impl PersistentRuntimeWorker {
             )) => result,
         };
         process.stop().await;
+        cancel_on_drop.disarm();
         let mut result = result?;
         result.persistent = false;
         result.execution_count = self.metadata.lock().await.execution_count;
@@ -519,9 +567,16 @@ impl PersistentRuntimeWorker {
             if process_exited {
                 *process = None;
             }
+            let dropped_lost = self
+                .dropped_namespace_lost
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
             let namespace_lost = if process.is_none() {
                 let mut metadata = self.metadata.lock().await;
-                if process_exited && metadata.namespace_lost.is_none() {
+                if let Some(lost) = dropped_lost {
+                    metadata.namespace_lost = Some(lost);
+                } else if process_exited && metadata.namespace_lost.is_none() {
                     metadata.namespace_lost = Some(format!(
                         "exited on its own between calls (noticed at {})",
                         now_utc()
@@ -543,14 +598,19 @@ impl PersistentRuntimeWorker {
             } else {
                 None
             };
-            if process.is_none() {
-                *process = Some(spawn_worker(
-                    &self.root,
-                    &self.command,
-                    self.worker_source,
-                    self.runtime,
-                )?);
-            }
+            // Take ownership of the live worker for the duration of this
+            // request. If the future is dropped/aborted mid-execution (for
+            // example when `interrupt_agent` aborts the turn task after the
+            // brief cooperative drain window), dropping `running_process`
+            // synchronously force-kills the worker process group and leaves
+            // `*process == None` rather than stranding a busy worker inside
+            // `self.process` for the next call to wedge on.
+            let mut running_process = match process.take() {
+                Some(existing) => existing,
+                None => spawn_worker(&self.root, &self.command, self.worker_source, self.runtime)?,
+            };
+            let mut in_flight =
+                InFlightExecution::arm(&self.dropped_namespace_lost, cancellation.clone());
 
             let request_id = Uuid::new_v4().to_string();
             let mut chain = RUNTIME_HOST_CALL_CHAIN
@@ -561,7 +621,7 @@ impl PersistentRuntimeWorker {
                 biased;
                 _ = cancellation.cancelled() => Err(anyhow::anyhow!("persistent runtime was cancelled; execution may be partial, effects are not rolled back and the live namespace is lost. Reconcile partial effects before resuming; do not rerun the whole batch")),
                 result = RUNTIME_HOST_CALL_CHAIN.scope(chain, execute_request(
-                    process.as_mut().expect("persistent Python process exists"),
+                    &mut running_process,
                     &request_id,
                     requested_runtime,
                     code,
@@ -575,9 +635,12 @@ impl PersistentRuntimeWorker {
                 .as_ref()
                 .err()
                 .is_some_and(|error| !error.is::<RuntimeExecutionError>());
-            if worker_failed && let Some(mut process) = process.take() {
+            if worker_failed {
                 cancellation.cancel();
-                process.stop().await;
+                running_process.stop().await;
+            } else {
+                *process = Some(running_process);
+                in_flight.disarm();
             }
             {
                 let mut metadata = self.metadata.lock().await;
@@ -595,6 +658,7 @@ impl PersistentRuntimeWorker {
                     metadata.namespace_lost = None;
                 }
             }
+            in_flight.disarm();
             (
                 result,
                 worker_failed,
@@ -3831,6 +3895,86 @@ borg = _sdk_module"#
                 .is_some_and(|note| note.contains("re-define what you need")),
             "{fresh}"
         );
+        runtime.stop().await;
+    }
+
+    #[tokio::test]
+    async fn aborting_runtime_exec_task_kills_worker_and_unblocks_next_call() {
+        if !python_available().await {
+            return;
+        }
+        let root = tempdir().unwrap();
+        let runtime = Arc::new(PersistentRuntimeWorker::new(root.path().to_path_buf()));
+        let host = Arc::new(TestHost);
+
+        let initial = runtime
+            .execute("import os\nkeep = 99\nos.getpid()", None, host.clone())
+            .await
+            .unwrap();
+        let old_pid = initial.value.as_u64().unwrap() as u32;
+
+        let marker = root.path().join("busy_started");
+        let busy_code = format!(
+            "import pathlib, time\npathlib.Path({:?}).write_text('1')\ntime.sleep(30)\n",
+            marker.to_string_lossy()
+        );
+        let busy_runtime = runtime.clone();
+        let busy_host = host.clone();
+        let handle = tokio::spawn(async move {
+            busy_runtime
+                .execute(&busy_code, Some(30_000), busy_host)
+                .await
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(marker.exists(), "worker did not enter busy code");
+
+        // Abort the task directly without cancelling a token, reproducing
+        // `running.0.abort()` after the 10 ms cooperative interrupt drain.
+        handle.abort();
+        let _ = handle.await;
+
+        let fresh = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime.execute(
+                "import os\n[os.getpid(), 'keep' in globals()]",
+                None,
+                host.clone(),
+            ),
+        )
+        .await
+        .expect("next call must not wedge behind an aborted worker")
+        .unwrap();
+        let new_pid = fresh.value[0].as_u64().unwrap() as u32;
+        assert_ne!(new_pid, old_pid, "aborted worker must be replaced");
+        assert_eq!(fresh.value[1], false, "old namespace must be reset");
+        assert!(fresh.namespace_reset, "expected namespace_reset: {fresh:?}");
+        assert!(
+            fresh
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("the call was cancelled")),
+            "expected cancellation note, got {:?}",
+            fresh.note
+        );
+
+        #[cfg(unix)]
+        {
+            let mut gone = false;
+            for _ in 0..50 {
+                // SAFETY: signal 0 only probes process existence.
+                if unsafe { libc::kill(old_pid as libc::pid_t, 0) } != 0 {
+                    gone = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(gone, "aborted worker pid {old_pid} was leaked");
+        }
+
         runtime.stop().await;
     }
 
