@@ -1,0 +1,498 @@
+module tui_core_test;
+use tui_markdown;
+use tui_state;
+use tui_term;
+
+// Contracts of the TUI core: zero idle bytes, exact terminal mode teardown, input decoding across
+// chunk boundaries, and width-exact rendering.
+
+struct Stats {
+    passed: u64,
+    failed: u64
+}
+
+fn check(st: &mut Stats, name: &[u8], ok: bool) {
+    if ok {
+        st.passed += 1;
+    } else {
+        st.failed += 1;
+        println(f"FAIL {name.text()}");
+    }
+}
+
+fn cell(cp: u32, style: tui_term::Style) -> tui_term::Cell {
+    return tui_term::Cell { codepoint: cp, fg: style.fg, bg: style.bg, attrs: style.attrs, width: 1 };
+}
+
+fn count(hay: &[u8], needle: &[u8]) -> u64 {
+    mut n: u64 = 0;
+    mut i: u64 = 0;
+    while i + needle.len() <= hay.len() {
+        if hay[i..i + needle.len()] == needle {
+            n += 1;
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    return n;
+}
+
+fn grid(st: &mut Stats) {
+    mut g := tui_term::CellGrid::new(10, 4);
+    mut out := u8[];
+    first := g.render(&mut out);
+    check(st, "first frame paints every cell", first == 40);
+    out.clear();
+    check(st, "identical frame writes zero bytes", (g.render(&mut out) == 0) && (out.len() == 0));
+
+    orange := tui_term::fg_attrs(tui_term::BORG_ORANGE, tui_term::ATTR_BOLD);
+    g.set(2, 1, cell(88, orange));
+    n := g.render(&mut out);
+    check(st, "single-cell change is minimal and synchronized", (n == 1) && (out == "\x1b[?2026h\x1b[2;3H\x1b[0;1;38;2;255;142;36mX\x1b[0m\x1b[?2026l"));
+    out.clear();
+    check(st, "settled frame is idle again", (g.render(&mut out) == 0) && (out.len() == 0));
+
+    g.put_text(0, 3, 10, "abc", tui_term::fg(tui_term::LIGHT_CYAN));
+    g.render(&mut out);
+    check(st, "a styled run gets one move and one SGR", (count(&out, "H") == 1) && (count(&out, "\x1b[0;96m") == 1) && (count(&out, "abc") == 1));
+    out.clear();
+
+    wide := g.put_text(0, 0, 10, "日本", tui_term::PLAIN);
+    check(st, "wide characters take two cells", (wide == 4) && (g.get(1, 0).width == 0) && (g.get(0, 0).width == 2));
+    g.render(&mut out);
+    check(st, "wide characters are written once", count(&out, "日本") == 1);
+    out.clear();
+
+    g.next.cursor = tui_term::CursorState { x: 3, y: 2, visible: true };
+    g.render(&mut out);
+    check(st, "cursor change alone is a small update", out == "\x1b[?2026h\x1b[3;4H\x1b[?25h\x1b[?2026l");
+    out.clear();
+
+    check(st, "resize to the same size is a no-op", !g.resize(10, 4));
+    check(st, "resize reports a change", g.resize(12, 3));
+    full := g.render(&mut out);
+    check(st, "resize repaints every cell", (full == 36) && out.starts_with("\x1b[?2026h") && out.ends_with("\x1b[?2026l"));
+    out.clear();
+    check(st, "after the repaint the grid is idle", g.render(&mut out) == 0);
+
+    mut sgr := u8[];
+    tui_term::push_sgr_delta(&mut sgr, Some(tui_term::fg(tui_term::RED)), tui_term::fg_attrs(tui_term::RED, tui_term::ATTR_UNDERLINE));
+    check(st, "adding an attribute emits only that attribute", sgr == "\x1b[4m");
+    sgr.clear();
+    tui_term::push_sgr_delta(&mut sgr, Some(tui_term::fg_attrs(tui_term::RED, tui_term::ATTR_BOLD)), tui_term::fg(tui_term::DARK_GRAY));
+    check(st, "removing an attribute resets", sgr == "\x1b[0;90m");
+}
+
+fn modes(st: &mut Stats) {
+    mut enter := u8[];
+    tui_term::enter_modes(&mut enter, true);
+    check(st, "enter sequence", enter == "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[4 q\x1b[>15u");
+    mut exit := u8[];
+    tui_term::exit_modes(&mut exit, true);
+    check(st, "exit sequence", exit == "\x1b[<u\x1b[0 q\x1b[?1004l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l");
+    // Step by step, exit is enter reversed with each switch undone.
+    steps := tui_term::mode_steps(true);
+    mut reversed := u8[];
+    mut i := steps.len();
+    while i > 0 {
+        i -= 1;
+        tui_term::push_mode(&mut reversed, steps[i], false);
+    }
+    check(st, "exit undoes enter in reverse order", reversed == exit);
+    mut inline := u8[];
+    tui_term::enter_modes(&mut inline, false);
+    check(st, "inline viewport keeps the main screen", inline.find("1049").is_none());
+    check(st, "dumb terminals refuse the rich TUI", !tui_term::rich_tui_allowed("dumb", "") && !tui_term::rich_tui_allowed("xterm", "off") && tui_term::rich_tui_allowed("xterm-kitty", ""));
+}
+
+fn parse_all(bytes: &[u8]) -> tui_term::TermEvent[] {
+    mut p := tui_term::InputParser::new();
+    mut evs := tui_term::TermEvent[];
+    p.feed(bytes, &mut evs);
+    return evs;
+}
+
+// Feeds one byte per chunk.
+fn parse_bytewise(bytes: &[u8]) -> tui_term::TermEvent[] {
+    mut p := tui_term::InputParser::new();
+    mut evs := tui_term::TermEvent[];
+    for k in bytes.len() {
+        p.feed(bytes[k..k + 1], &mut evs);
+    }
+    return evs;
+}
+
+fn one_key(evs: &tui_term::TermEvent[], code: tui_term::KeyCode, mods: u8, kind: tui_term::KeyKind) -> bool {
+    return (evs.len() == 1) && key_is(&evs[0], code, mods, kind);
+}
+
+fn key_is(ev: &tui_term::TermEvent, code: tui_term::KeyCode, mods: u8, kind: tui_term::KeyKind) -> bool {
+    match ev {
+        .Key(k) => { return (k.code == code) && (k.mods == mods) && (k.kind == kind); },
+        _ => { return false; }
+    }
+}
+
+fn focus_is(ev: &tui_term::TermEvent, on: bool) -> bool {
+    match ev {
+        .Focus(f) => { return f == on; },
+        _ => { return false; }
+    }
+}
+
+fn one_mouse(evs: &tui_term::TermEvent[], kind: tui_term::MouseKind, button: tui_term::MouseButton, x: u16, y: u16, mods: u8) -> bool {
+    if evs.len() != 1 {
+        return false;
+    }
+    match &evs[0] {
+        .Mouse(m) => { return (m.kind == kind) && (m.button == button) && (m.x == x) && (m.y == y) && (m.mods == mods); },
+        _ => { return false; }
+    }
+}
+
+fn input(st: &mut Stats) {
+    shift_enter := parse_all("\x1b[13;2u");
+    check(st, "kitty Shift+Enter", one_key(&shift_enter, .Enter, tui_term::MOD_SHIFT, .Press));
+    match &shift_enter[0] {
+        .Key(k) => { check(st, "Shift+Enter inserts a newline", tui_term::is_newline_key(k)); },
+        _ => { check(st, "Shift+Enter is a key", false); }
+    }
+    ctrl_enter := parse_all("\x1b[13;5u");
+    match &ctrl_enter[0] {
+        .Key(k) => { check(st, "Ctrl+Enter does not insert a newline", (k.mods == tui_term::MOD_CTRL) && !tui_term::is_newline_key(k)); },
+        _ => { check(st, "Ctrl+Enter is a key", false); }
+    }
+    alt_enter := parse_all("\x1b[13;3u");
+    match &alt_enter[0] {
+        .Key(k) => { check(st, "Alt+Enter inserts a newline", tui_term::is_newline_key(k)); },
+        _ => { check(st, "Alt+Enter is a key", false); }
+    }
+    check(st, "kitty Ctrl+C", one_key(&parse_all("\x1b[99;5u"), .Char(99), tui_term::MOD_CTRL, .Press));
+    check(st, "legacy Ctrl+C", one_key(&parse_all("\x03"), .Char(99), tui_term::MOD_CTRL, .Press));
+    check(st, "kitty Alt+Backspace", one_key(&parse_all("\x1b[127;3u"), .Backspace, tui_term::MOD_ALT, .Press));
+    check(st, "legacy Alt+Backspace", one_key(&parse_all("\x1b\x7f"), .Backspace, tui_term::MOD_ALT, .Press));
+    check(st, "kitty release event", one_key(&parse_all("\x1b[97;1:3u"), .Char(97), 0, .Release));
+    check(st, "kitty repeat event", one_key(&parse_all("\x1b[97;1:2u"), .Char(97), 0, .Repeat));
+    check(st, "kitty shifted alternate key", one_key(&parse_all("\x1b[97:65;2u"), .Char(65), tui_term::MOD_SHIFT, .Press));
+    check(st, "kitty Esc arrives undelayed", one_key(&parse_all("\x1b[27u"), .Esc, 0, .Press));
+    check(st, "kitty bare modifier key", one_key(&parse_all("\x1b[57442;5u"), .Modifier(57442), tui_term::MOD_CTRL, .Press));
+    check(st, "kitty Shift+Tab is BackTab", one_key(&parse_all("\x1b[9;2u"), .BackTab, tui_term::MOD_SHIFT, .Press));
+    check(st, "Ctrl+Up", one_key(&parse_all("\x1b[1;5A"), .Up, tui_term::MOD_CTRL, .Press));
+    check(st, "SS3 arrow", one_key(&parse_all("\x1bOB"), .Down, 0, .Press));
+    check(st, "PageUp", one_key(&parse_all("\x1b[5~"), .PageUp, 0, .Press));
+    check(st, "Shift+Delete", one_key(&parse_all("\x1b[3;2~"), .Delete, tui_term::MOD_SHIFT, .Press));
+    check(st, "F5", one_key(&parse_all("\x1b[15~"), .F(5), 0, .Press));
+    check(st, "Ctrl+J is a newline", one_key(&parse_all("\n"), .Char(106), tui_term::MOD_CTRL, .Press));
+    check(st, "CR is Enter", one_key(&parse_all("\r"), .Enter, 0, .Press));
+    check(st, "UTF-8 split across chunks", one_key(&parse_bytewise("é"), .Char(233), 0, .Press));
+    check(st, "Alt+letter", one_key(&parse_all("\x1bx"), .Char(120), tui_term::MOD_ALT, .Press));
+
+    check(st, "SGR mouse press", one_mouse(&parse_all("\x1b[<0;10;5M"), .Down, .Left, 9, 4, 0));
+    check(st, "SGR mouse release", one_mouse(&parse_all("\x1b[<0;10;5m"), .Up, .Left, 9, 4, 0));
+    check(st, "SGR mouse drag", one_mouse(&parse_all("\x1b[<32;11;5M"), .Drag, .Left, 10, 4, 0));
+    check(st, "SGR mouse move", one_mouse(&parse_all("\x1b[<35;1;2M"), .Moved, .None, 0, 1, 0));
+    check(st, "SGR wheel up", one_mouse(&parse_all("\x1b[<64;3;3M"), .ScrollUp, .None, 2, 2, 0));
+    check(st, "SGR wheel down with Ctrl", one_mouse(&parse_all("\x1b[<81;3;3M"), .ScrollDown, .None, 2, 2, tui_term::MOD_CTRL));
+    check(st, "SGR right press split bytewise", one_mouse(&parse_bytewise("\x1b[<2;200;100M"), .Down, .Right, 199, 99, 0));
+
+    paste := parse_bytewise("\x1b[200~line one\r\n\x1b[A tail\x1b[201~x");
+    mut paste_ok := paste.len() == 2;
+    if paste_ok {
+        match &paste[0] {
+            .Paste(p) => { paste_ok = p == "line one\r\n\x1b[A tail"; },
+            _ => { paste_ok = false; }
+        }
+    }
+    check(st, "bracketed paste split into 1-byte chunks", paste_ok && key_is(&paste[1], .Char(120), 0, .Press));
+
+    focus := parse_all("\x1b[I\x1b[O");
+    check(st, "focus in and out", (focus.len() == 2) && focus_is(&focus[0], true) && focus_is(&focus[1], false));
+
+    mut p := tui_term::InputParser::new();
+    mut evs := tui_term::TermEvent[];
+    p.feed("\x1b", &mut evs);
+    check(st, "lone ESC waits for more bytes", (evs.len() == 0) && p.has_pending());
+    p.flush(&mut evs);
+    check(st, "lone ESC flushes as Esc", one_key(&evs, .Esc, 0, .Press) && !p.has_pending());
+    evs.clear();
+    p.feed("\x1b[1;", &mut evs);
+    p.feed("5C", &mut evs);
+    check(st, "CSI split mid-parameters", one_key(&evs, .Right, tui_term::MOD_CTRL, .Press));
+    evs.clear();
+    p.feed("\x1b[?1u", &mut evs);
+    mut unknown := false;
+    if evs.len() == 1 {
+        match &evs[0] {
+            .Unknown(b) => { unknown = b == "\x1b[?1u"; },
+            _ => {}
+        }
+    }
+    check(st, "flag reports are not keys", unknown);
+}
+
+fn has_span(line: &tui_markdown::StyledLine, text: &[u8], style: tui_term::Style) -> bool {
+    for s in &line.spans {
+        if (s.text == text) && (s.style == style) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn find_line(lines: &tui_markdown::StyledLine[], text: &[u8]) -> u64? {
+    for i, l in lines {
+        if l.plain() == text {
+            return Some(i);
+        }
+    }
+    return None;
+}
+
+fn markdown(st: &mut Stats) {
+    accent := tui_term::BORG_ORANGE_HOVER;
+    doc := "# Title\n\nSome **bold** and *it* and `code` and ~~gone~~ [link](https://x.y).\n\n- one\n- two\n  1. a\n  2. b\n\n> quoted\n\n---\n";
+    r := tui_markdown::render_markdown(doc, 60, tui_term::PLAIN, false);
+    check(st, "H1 bold underlined accent", has_span(&r.lines[0], "Title", tui_term::fg_attrs(accent, tui_term::ATTR_BOLD | tui_term::ATTR_UNDERLINE)));
+    p := &r.lines[2];
+    check(st, "bold span", has_span(p, "bold", tui_term::fg_attrs(tui_term::RESET, tui_term::ATTR_BOLD)));
+    check(st, "italic span", has_span(p, "it", tui_term::fg_attrs(tui_term::RESET, tui_term::ATTR_ITALIC)));
+    check(st, "inline code", has_span(p, "code", tui_term::fg_attrs(tui_term::LIGHT_CYAN, tui_term::ATTR_BOLD)));
+    check(st, "strikethrough", has_span(p, "gone", tui_term::fg_attrs(tui_term::RESET, tui_term::ATTR_STRIKE)));
+    check(st, "link span and target", has_span(p, "link", tui_term::fg_attrs(tui_term::LIGHT_BLUE, tui_term::ATTR_UNDERLINE)) && (r.links.len() == 1) && (r.links[0] == "https://x.y"));
+    check(st, "paragraph text", p.plain() == "Some bold and it and code and gone link.");
+    check(st, "bullets", find_line(&r.lines, "• one").is_some() && find_line(&r.lines, "• two").is_some());
+    check(st, "nested ordered list", find_line(&r.lines, "  1. a").is_some() && find_line(&r.lines, "  2. b").is_some());
+    check(st, "blockquote gutter", find_line(&r.lines, "│ quoted").is_some());
+    rule := r.lines[r.lines.len() - 1].plain();
+    check(st, "rule is 48 cells", (tui_term::text_width(&rule) == 48) && rule.starts_with("─"));
+
+    code := tui_markdown::render_markdown("```rust\nfn main() { // hi\n    let s = \"x\"; 42\n}\n```", 80, tui_term::PLAIN, false);
+    check(st, "code block rows", code.lines.len() == 3);
+    l0 := &code.lines[0];
+    check(st, "code gutter", has_span(l0, "1 │ ", tui_term::fg(tui_term::DARK_GRAY)));
+    check(st, "keyword highlight", has_span(l0, "fn", tui_term::fg(tui_term::SYNTAX_KEYWORD)));
+    check(st, "comment highlight", has_span(l0, "// hi", tui_term::fg_attrs(tui_term::SYNTAX_COMMENT, tui_term::ATTR_ITALIC)));
+    check(st, "string highlight", has_span(&code.lines[1], "\"x\"", tui_term::fg(tui_term::SYNTAX_STRING)));
+    check(st, "number highlight", has_span(&code.lines[1], "42", tui_term::fg(tui_term::SYNTAX_NUMBER)));
+    py := tui_markdown::render_markdown("```python\ndef f(): # c\n```", 80, tui_term::PLAIN, false);
+    check(st, "python keyword and hash comment", has_span(&py.lines[0], "def", tui_term::fg(tui_term::SYNTAX_KEYWORD)) && has_span(&py.lines[0], "# c", tui_term::fg_attrs(tui_term::SYNTAX_COMMENT, tui_term::ATTR_ITALIC)));
+    empty := tui_markdown::render_markdown("```\n```", 80, tui_term::PLAIN, false);
+    check(st, "empty code block", (empty.lines.len() == 1) && (empty.lines[0].plain() == "  · │ "));
+    wrapped := tui_markdown::render_markdown("```\nabcdefghijkl\n```", 10, tui_term::PLAIN, false);
+    check(st, "code wraps, never clips", (wrapped.lines.len() == 2) && (wrapped.lines[0].plain() == "1 │ abcdef") && (wrapped.lines[1].plain() == "  ┊ ghijkl"));
+
+    table := tui_markdown::render_markdown("| a | bb |\n|---|---:|\n| 1 | 2 |", 40, tui_term::PLAIN, false);
+    check(st, "table box", (table.lines.len() == 5) && (table.lines[0].plain() == "┌───┬────┐") && (table.lines[1].plain() == "│ a │ bb │") && (table.lines[3].plain() == "│ 1 │  2 │") && (table.lines[4].plain() == "└───┴────┘"));
+    stacked := tui_markdown::render_markdown("| name | value |\n|---|---|\n| k | v |", 8, tui_term::PLAIN, false);
+    check(st, "narrow table stacks", (find_line(&stacked.lines, "name: k").is_some()) && (find_line(&stacked.lines, "value: v").is_some()));
+}
+
+fn diff(st: &mut Stats) {
+    src := "diff --git a/x.rs b/x.rs\nindex 1..2 100644\n--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,2 @@\n let a = 1;\n-let b = 2;\n+let b = 3;\n";
+    mut lines := tui_markdown::StyledLine[];
+    tui_markdown::render_diff(src, 80, &mut lines);
+    check(st, "diff rows (headers hidden)", lines.len() == 5);
+    check(st, "file header", lines[0].plain() == "x.rs");
+    check(st, "hunk header", lines[1].plain() == "@@ -1,2 +1,2 @@");
+    check(st, "context gutter", lines[2].plain().starts_with("   1    1 │   let"));
+    check(st, "removed gutter", lines[3].plain().starts_with("   2      │ − let"));
+    check(st, "added gutter", lines[4].plain().starts_with("        2 │ + let"));
+    check(st, "removed marker", has_span(&lines[3], "−", tui_term::Style { fg: tui_term::LIGHT_RED, bg: tui_term::DIFF_REMOVED_BG, attrs: tui_term::ATTR_BOLD }) && (lines[3].fill == tui_term::DIFF_REMOVED_BG));
+    check(st, "added marker", has_span(&lines[4], "+", tui_term::Style { fg: tui_term::LIGHT_GREEN, bg: tui_term::DIFF_ADDED_BG, attrs: tui_term::ATTR_BOLD }) && (lines[4].fill == tui_term::DIFF_ADDED_BG));
+    check(st, "diff text highlighted by extension", has_span(&lines[4], "let", tui_term::Style { fg: tui_term::SYNTAX_KEYWORD, bg: tui_term::DIFF_ADDED_BG, attrs: 0 }));
+    mut narrow := tui_markdown::StyledLine[];
+    tui_markdown::render_diff("@@ -1 +1 @@\n+abcdefghijklmnop\n", 24, &mut narrow);
+    check(st, "wrapped diff row continues with ┊", (narrow.len() == 3) && narrow[2].plain().starts_with("          │ ┊ ") && (narrow[1].width() <= 24));
+    mut bare := tui_markdown::StyledLine[];
+    tui_markdown::render_diff("+new\n-old\n", 40, &mut bare);
+    check(st, "diff without hunks has a bare marker gutter", (bare.len() == 2) && (bare[0].plain() == "+ new") && (bare[1].plain() == "− old"));
+}
+
+fn wrap(st: &mut Stats) {
+    text := "Wrapping **keeps bold across lines** and handles 日本語のテキスト plus e\u{301}e\u{301} combining marks in a long sentence";
+    for width in [8, 13, 20, 33] {
+        r := tui_markdown::render_markdown(text, width, tui_term::PLAIN, false);
+        mut ok := r.lines.len() > 1;
+        for l in &r.lines {
+            ok = ok && (l.width() <= width);
+        }
+        check(st, "wrapped lines fit the width", ok);
+    }
+    r := tui_markdown::render_markdown("aa **bb cc dd** ee", 8, tui_term::PLAIN, false);
+    bold := tui_term::fg_attrs(tui_term::RESET, tui_term::ATTR_BOLD);
+    check(st, "bold survives the wrap", (r.lines.len() == 2) && has_span(&r.lines[0], "bb cc", bold) && has_span(&r.lines[1], "dd", bold) && (r.lines[1].plain() == "dd ee"));
+    long := tui_markdown::render_markdown("abcdefghijklmnopqrstuvwxyz", 10, tui_term::PLAIN, false);
+    check(st, "over-long word splits", (long.lines.len() == 3) && (long.lines[0].plain() == "abcdefghij"));
+    cjk := tui_markdown::render_markdown("日本語日本語", 5, tui_term::PLAIN, false);
+    check(st, "wide characters never straddle", (cjk.lines.len() == 3) && (cjk.lines[0].plain() == "日本") && (cjk.lines[0].width() == 4));
+    check(st, "combining marks take no cells", tui_term::text_width("e\u{301}") == 1);
+    list := tui_markdown::render_markdown("- alpha beta gamma", 14, tui_term::PLAIN, false);
+    check(st, "list continuation aligns under the text", (list.lines.len() == 2) && (list.lines[0].plain() == "• alpha beta") && (list.lines[1].plain() == "  gamma"));
+}
+
+fn same_line(a: &tui_markdown::StyledLine, b: &tui_markdown::StyledLine) -> bool {
+    if (a.fill != b.fill) || (a.spans.len() != b.spans.len()) {
+        return false;
+    }
+    for k in a.spans.len() {
+        if (a.spans[k].text != b.spans[k].text) || (a.spans[k].style != b.spans[k].style) || (a.spans[k].link != b.spans[k].link) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn stream(st: &mut Stats) {
+    doc := "# T\n\npara one **b**\n\n```c\nint x; /* c */\n\nint y;\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\ntail [l](u) text";
+    whole := tui_markdown::render_markdown(doc, 30, tui_term::PLAIN, false);
+    mut s := tui_markdown::MarkdownStream::new(30, tui_term::PLAIN, false);
+    for k in doc.len() {
+        s.push(doc[k..k + 1]);
+        if k % 7 == 0 {
+            s.update();
+        }
+    }
+    s.update();
+    mut same := s.line_count() == whole.lines.len();
+    mut i: u64 = 0;
+    for l in &s.stable.lines {
+        same = same && same_line(l, &whole.lines[i]);
+        i += 1;
+    }
+    for l in &s.tail.lines {
+        same = same && same_line(l, &whole.lines[i]);
+        i += 1;
+    }
+    check(st, "streamed render equals the whole render", same);
+    check(st, "streaming keeps finished blocks stable", s.stable.lines.len() > 0);
+    mut link_id: u32 = 0;
+    for l in &s.tail.lines {
+        for sp in &l.spans {
+            if sp.link != 0 {
+                link_id = sp.link;
+            }
+        }
+    }
+    check(st, "stream link ids are global", (link_id == 1) && (s.stable.links.len() + s.tail.links.len() == 1));
+}
+
+fn state(st: &mut Stats) {
+    mut s := tui_state::TuiState::new(80, 24);
+    first := s.dirty.take();
+    check(st, "first frame is a full redraw", first.has(tui_state::DIRTY_STATUS) && first.has(tui_state::DIRTY_COMPOSER));
+    check(st, "taken regions leave the set clean", s.dirty.is_clean());
+
+    s.type_text("hi");
+    d1 := s.dirty.take();
+    check(st, "typing dirties only composer and cursor", d1.bits == (tui_state::DIRTY_COMPOSER | tui_state::DIRTY_CURSOR));
+
+    s.viewport.set_content_lines(100);
+    s.dirty.take();
+    s.scroll_up(5);
+    d2 := s.dirty.take();
+    check(st, "scrolling dirties only the transcript", d2.bits == tui_state::DIRTY_TRANSCRIPT);
+    check(st, "scrolling up unfollows the tail", !s.viewport.follow_tail && (s.viewport.scroll == 5));
+    s.viewport.set_content_lines(110);
+    check(st, "scrolled-up view stays anchored as content grows", s.viewport.scroll == 15);
+    s.scroll_down(100);
+    s.dirty.take();
+    check(st, "scrolling to the bottom follows the tail", s.viewport.follow_tail && (s.viewport.scroll == 0));
+
+    s.viewport.begin_hits();
+    s.viewport.push_hit(tui_state::Rect { x: 0, y: 23, w: 80, h: 1 }, .StatusItem(1));
+    s.viewport.push_hit(tui_state::Rect { x: 10, y: 23, w: 5, h: 1 }, .Link(7));
+    s.pointer_at(12, 23);
+    check(st, "last pushed hit region wins", s.hover == tui_state::HoverTarget::Link(7));
+    s.dirty.take();
+    s.pointer_at(13, 23);
+    check(st, "moving within the same target redraws nothing", s.dirty.is_clean());
+    s.pointer_at(2, 23);
+    check(st, "hover change redraws", !s.dirty.is_clean() && (s.hover == tui_state::HoverTarget::StatusItem(1)));
+    s.dirty.take();
+
+    s.open_overlay(.CommandPalette(tui_state::Picker::new()));
+    check(st, "overlay dirties only the overlay", s.dirty.take().bits == tui_state::DIRTY_OVERLAY);
+    s.pointer_at(12, 23);
+    check(st, "hover is suppressed under a modal", (s.hover == tui_state::HoverTarget::None) && s.dirty.is_clean());
+    check(st, "Esc pops the overlay", s.close_overlay() && !s.overlays.is_open());
+    s.dirty.take();
+
+    // Idle: no tick changes anything and no wake is requested.
+    mut idle_ticks: u64 = 0;
+    for t in 100 {
+        s.tick(t * 37);
+        if !s.dirty.is_clean() {
+            idle_ticks += 1;
+        }
+    }
+    check(st, "idle pulse never redraws", (idle_ticks == 0) && s.pulse.next_wake_ms(5000).is_none());
+    s.set_streaming(true);
+    s.dirty.take();
+    check(st, "streaming pulse wakes on the next 120 ms frame", s.pulse.next_wake_ms(1000) == Some(1080));
+    s.tick(1080);
+    d3 := s.dirty.take();
+    check(st, "spinner frame dirties only the status row", (d3.bits == tui_state::DIRTY_STATUS) && (s.pulse.glyph() == tui_state::SPINNER[1]));
+    s.tick(1100);
+    check(st, "same spinner phase redraws nothing", s.dirty.is_clean());
+    s.set_streaming(false);
+    s.dirty.take();
+    s.tick(5000);
+    check(st, "stopped pulse is idle again", s.dirty.is_clean() && s.pulse.next_wake_ms(5000).is_none());
+}
+
+fn composer(st: &mut Stats) {
+    mut c := tui_state::ComposerState::new();
+    c.insert("ae\u{301}b");
+    c.move_left();
+    c.move_left();
+    check(st, "cursor moves by grapheme", c.cursor == 1);
+    c.delete_forward();
+    check(st, "delete removes the whole grapheme", c.text == "ab");
+    c.cursor = c.text.len();
+    big := u8[120; 1500];
+    c.paste(big.copy());
+    check(st, "long paste collapses into a token", (c.text == "ab[Pasted Text 1]") && (c.attachments.len() == 1));
+    c.insert(" end");
+    c.cursor = 17;
+    check(st, "backspace at a token end removes it", c.backspace() && (c.text == "ab end") && (c.attachments.len() == 0));
+    c.cursor = 2;
+    c.paste(big.copy());
+    sent := c.submit();
+    check(st, "submit expands pasted text", (sent.len() == 2 + 1500 + 4) && c.is_empty());
+    check(st, "submit records history", (c.history.len() == 1) && c.history_prev() && (c.text == "ab[Pasted Text 2] end"));
+    c.history_next();
+    check(st, "history returns to the draft", c.is_empty());
+    c.insert("one two  ");
+    check(st, "delete word back", c.delete_word_back() && (c.text == "one "));
+}
+
+fn palette(st: &mut Stats) {
+    user := tui_term::message_badge_colors(tui_term::USER_LABEL_BLUE);
+    borg := tui_term::message_badge_colors(tui_term::BORG_ORANGE);
+    director := tui_term::message_badge_colors(tui_term::SUBAGENT_PURPLE);
+    check(st, "user badge", (user.bg == tui_term::Color::rgb(39, 47, 65)) && (user.text == tui_term::Color::rgb(186, 220, 255)));
+    check(st, "borg badge", (borg.bg == tui_term::Color::rgb(68, 43, 30)) && (borg.text == tui_term::Color::rgb(255, 212, 171)));
+    check(st, "director badge", (director.bg == tui_term::Color::rgb(61, 41, 52)) && (director.text == tui_term::Color::rgb(239, 205, 225)));
+    check(st, "hex color", tui_term::parse_hex_color("#ff8e24") == Some(tui_term::BORG_ORANGE));
+    check(st, "bad hex color", tui_term::parse_hex_color("#ff8e2").is_none() && tui_term::parse_hex_color("#gg8e24").is_none());
+}
+
+fn main() -> u64 {
+    mut st := Stats { passed: 0, failed: 0 };
+    grid(&mut st);
+    modes(&mut st);
+    input(&mut st);
+    markdown(&mut st);
+    diff(&mut st);
+    wrap(&mut st);
+    stream(&mut st);
+    state(&mut st);
+    composer(&mut st);
+    palette(&mut st);
+    println(f"tui_core_test: {st.passed} passed, {st.failed} failed");
+    if st.failed != 0 {
+        return 1;
+    }
+    return 0;
+}

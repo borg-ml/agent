@@ -1,0 +1,1306 @@
+module tui_term;
+use strings;
+
+// Terminal surface of the Borg TUI (tui_capture_contract.md §0.3, §0.4, §1, §4, §5): the color
+// tokens, the mode enter/exit sequences, a double-buffered cell grid whose diff emits only changed
+// cells inside one synchronized update, and an incremental parser from tty bytes to typed events.
+// Pure byte logic: the termios/raw-mode switch and the tty fd belong to the app's FFI layer.
+
+// ---- colors (§1) ----
+
+// `kind` is COLOR_RESET (the terminal default), COLOR_ANSI (`r` is the 0-15 index, so the user's
+// terminal theme applies) or COLOR_RGB (truecolor).
+pub struct Color {
+    pub kind: u8,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8
+}
+
+pub const COLOR_RESET: u8 = 0;
+pub const COLOR_ANSI: u8 = 1;
+pub const COLOR_RGB: u8 = 2;
+
+impl Color {
+    pub fn rgb(r: u8, g: u8, b: u8) -> Color {
+        return Color { kind: COLOR_RGB, r: r, g: g, b: b };
+    }
+    pub fn ansi(index: u8) -> Color {
+        return Color { kind: COLOR_ANSI, r: index, g: 0, b: 0 };
+    }
+}
+
+pub const RESET: Color = Color { kind: 0, r: 0, g: 0, b: 0 };
+pub const BLACK: Color = Color { kind: 1, r: 0, g: 0, b: 0 };
+pub const RED: Color = Color { kind: 1, r: 1, g: 0, b: 0 };
+pub const GREEN: Color = Color { kind: 1, r: 2, g: 0, b: 0 };
+pub const YELLOW: Color = Color { kind: 1, r: 3, g: 0, b: 0 };
+pub const BLUE: Color = Color { kind: 1, r: 4, g: 0, b: 0 };
+pub const MAGENTA: Color = Color { kind: 1, r: 5, g: 0, b: 0 };
+pub const CYAN: Color = Color { kind: 1, r: 6, g: 0, b: 0 };
+pub const GRAY: Color = Color { kind: 1, r: 7, g: 0, b: 0 };
+pub const DARK_GRAY: Color = Color { kind: 1, r: 8, g: 0, b: 0 };
+pub const LIGHT_RED: Color = Color { kind: 1, r: 9, g: 0, b: 0 };
+pub const LIGHT_GREEN: Color = Color { kind: 1, r: 10, g: 0, b: 0 };
+pub const LIGHT_YELLOW: Color = Color { kind: 1, r: 11, g: 0, b: 0 };
+pub const LIGHT_BLUE: Color = Color { kind: 1, r: 12, g: 0, b: 0 };
+pub const LIGHT_MAGENTA: Color = Color { kind: 1, r: 13, g: 0, b: 0 };
+pub const LIGHT_CYAN: Color = Color { kind: 1, r: 14, g: 0, b: 0 };
+pub const WHITE: Color = Color { kind: 1, r: 15, g: 0, b: 0 };
+
+// Truecolor tokens (§1.1).
+pub const BORG_ORANGE: Color = Color { kind: 2, r: 255, g: 142, b: 36 };
+pub const BORG_ORANGE_HOVER: Color = Color { kind: 2, r: 255, g: 184, b: 92 };
+pub const RUNNING_STATUS_PEACH: Color = Color { kind: 2, r: 255, g: 132, b: 112 };
+pub const SUBAGENT_PURPLE: Color = Color { kind: 2, r: 213, g: 126, b: 177 };
+pub const WATCH_PURPLE: Color = Color { kind: 2, r: 213, g: 126, b: 177 };
+pub const PEER_PURPLE: Color = Color { kind: 2, r: 167, g: 139, b: 250 };
+pub const SUBAGENT_WAITING: Color = Color { kind: 2, r: 110, g: 190, b: 210 };
+pub const TODO_ORANGE: Color = Color { kind: 2, r: 255, g: 177, b: 76 };
+pub const USER_LABEL_BLUE: Color = Color { kind: 2, r: 74, g: 163, b: 255 };
+pub const USER_TEXT: Color = Color { kind: 2, r: 198, g: 228, b: 255 };
+pub const BACKGROUND_RUNNING_TEXT: Color = Color { kind: 2, r: 142, g: 199, b: 255 };
+pub const MESSAGE_BG: Color = Color { kind: 2, r: 33, g: 25, b: 29 };
+pub const MESSAGE_HOVER_BG: Color = Color { kind: 2, r: 48, g: 36, b: 41 };
+pub const COMMAND_PANEL_BG: Color = Color { kind: 2, r: 31, g: 24, b: 27 };
+pub const COMPOSER_BG: Color = Color { kind: 2, r: 35, g: 27, b: 31 };
+pub const COMPOSER_INPUT_BG: Color = Color { kind: 2, r: 20, g: 20, b: 22 };
+pub const SUBAGENT_COMPOSER_BG: Color = Color { kind: 2, r: 49, g: 27, b: 40 };
+pub const DIFF_ADDED_BG: Color = Color { kind: 2, r: 25, g: 57, b: 39 };
+pub const DIFF_REMOVED_BG: Color = Color { kind: 2, r: 67, g: 31, b: 34 };
+pub const SELECTION_BG: Color = Color { kind: 2, r: 45, g: 83, b: 120 };
+pub const SCROLLBAR_THUMB: Color = Color { kind: 2, r: 155, g: 165, b: 180 };
+pub const SCROLLBAR_THUMB_HOVER: Color = Color { kind: 2, r: 205, g: 214, b: 226 };
+pub const SETTINGS_PANEL: Color = Color { kind: 2, r: 28, g: 28, b: 30 };
+pub const SETTINGS_ROW_SELECTED: Color = Color { kind: 2, r: 36, g: 36, b: 40 };
+pub const SETTINGS_SEGMENT: Color = Color { kind: 2, r: 48, g: 48, b: 52 };
+pub const SETTINGS_SEGMENT_HOVER: Color = Color { kind: 2, r: 72, g: 72, b: 78 };
+pub const SETTINGS_MUTED: Color = Color { kind: 2, r: 128, g: 128, b: 134 };
+pub const SETTINGS_LIST_PANEL: Color = Color { kind: 2, r: 40, g: 40, b: 44 };
+pub const SETTINGS_RULE: Color = Color { kind: 2, r: 54, g: 54, b: 58 };
+pub const SETTINGS_RULE_SOFT: Color = Color { kind: 2, r: 44, g: 44, b: 48 };
+pub const SIGN_IN_MUTED: Color = Color { kind: 2, r: 140, g: 140, b: 148 };
+pub const SIGN_IN_ACCENT: Color = Color { kind: 2, r: 255, g: 155, b: 104 };
+pub const SIGN_IN_FIELD: Color = Color { kind: 2, r: 36, g: 36, b: 40 };
+
+// Syntax colors: syntect `base16-ocean.dark` foregrounds (§3.6, §3.7).
+pub const SYNTAX_PLAIN: Color = Color { kind: 2, r: 192, g: 197, b: 206 };
+pub const SYNTAX_KEYWORD: Color = Color { kind: 2, r: 180, g: 142, b: 173 };
+pub const SYNTAX_STRING: Color = Color { kind: 2, r: 163, g: 190, b: 140 };
+pub const SYNTAX_COMMENT: Color = Color { kind: 2, r: 101, g: 115, b: 126 };
+pub const SYNTAX_NUMBER: Color = Color { kind: 2, r: 208, g: 135, b: 112 };
+
+// GUI/HUD-neutral palette (borg-ui `palette`, §1.3), for the capture HUD port.
+pub const HUD_CANVAS: Color = Color { kind: 2, r: 18, g: 15, b: 16 };
+pub const HUD_SURFACE: Color = Color { kind: 2, r: 24, g: 19, b: 21 };
+pub const HUD_SURFACE_RAISED: Color = Color { kind: 2, r: 33, g: 25, b: 29 };
+pub const HUD_BORDER: Color = Color { kind: 2, r: 73, g: 54, b: 61 };
+pub const HUD_TEXT: Color = Color { kind: 2, r: 232, g: 224, b: 223 };
+pub const HUD_TEXT_MUTED: Color = Color { kind: 2, r: 149, g: 135, b: 139 };
+pub const HUD_PINK: Color = Color { kind: 2, r: 255, g: 105, b: 180 };
+pub const HUD_GREEN: Color = Color { kind: 2, r: 159, g: 203, b: 103 };
+pub const HUD_RED: Color = Color { kind: 2, r: 236, g: 106, b: 118 };
+
+// ANSI role tokens (§1.2).
+pub const ROLE_MUTED: Color = DARK_GRAY;
+pub const ROLE_SECONDARY: Color = GRAY;
+pub const ROLE_PRIMARY: Color = WHITE;
+pub const ROLE_DIFF_ADDED: Color = LIGHT_GREEN;
+pub const ROLE_DIFF_REMOVED: Color = LIGHT_RED;
+pub const ROLE_FAILED: Color = RED;
+pub const ROLE_ATTENTION: Color = YELLOW;
+pub const ROLE_TIER: Color = LIGHT_YELLOW;
+pub const ROLE_EFFORT: Color = LIGHT_MAGENTA;
+pub const ROLE_CODE: Color = LIGHT_CYAN;
+pub const ROLE_LINK: Color = LIGHT_BLUE;
+pub const ROLE_RESPONDING: Color = CYAN;
+pub const ROLE_TOOL_ACTOR: Color = BLUE;
+
+// Reference RGB for ANSI roles (§1.2), for code that must compute with them.
+pub fn reference_rgb(c: Color) -> Color {
+    if c.kind != COLOR_ANSI {
+        return c;
+    }
+    if c.r == 8 {
+        return Color::rgb(100, 100, 100);
+    }
+    if c.r == 7 {
+        return Color::rgb(170, 170, 170);
+    }
+    if c.r == 15 {
+        return Color::rgb(255, 255, 255);
+    }
+    if c.r == 0 {
+        return Color::rgb(0, 0, 0);
+    }
+    return c;
+}
+
+// The hover lift for an arbitrary foreground: muted steps to secondary, secondary to primary, and
+// each dark ANSI color to its light twin.
+pub fn hover_lift(c: Color) -> Color {
+    if c.kind != COLOR_ANSI {
+        return c;
+    }
+    if c.r == 8 {
+        return GRAY;
+    }
+    if c.r == 7 {
+        return WHITE;
+    }
+    if (c.r >= 1) && (c.r <= 6) {
+        return Color::ansi(c.r + 8);
+    }
+    return c;
+}
+
+// Message badge colors (§1.1): bg = 84% MESSAGE_BG + 16% accent, text = 38% accent + 62% white,
+// truncated per channel (user → bg 39,47,65 / text 186,220,255).
+pub struct Badge {
+    pub bg: Color,
+    pub text: Color
+}
+
+fn mix(a: u8, b: u8, pa: u64) -> u8 {
+    return ((a.u64() * pa + b.u64() * (100 - pa)) / 100).u8();
+}
+
+pub fn message_badge_colors(accent: Color) -> Badge {
+    bg := Color::rgb(mix(MESSAGE_BG.r, accent.r, 84), mix(MESSAGE_BG.g, accent.g, 84), mix(MESSAGE_BG.b, accent.b, 84));
+    text := Color::rgb(mix(accent.r, 255, 38), mix(accent.g, 255, 38), mix(accent.b, 255, 38));
+    return Badge { bg: bg, text: text };
+}
+
+// The one built-in theme (§1.3: no presets in 0.4.0) with its user-overridable tokens.
+pub struct Theme {
+    pub user_label_color: Color,
+    pub user_message_color: Color,
+    pub assistant_label_color: Color,
+    pub assistant_message_color: Color
+}
+
+impl Theme {
+    pub fn builtin() -> Theme {
+        return Theme {
+            user_label_color: USER_LABEL_BLUE,
+            user_message_color: USER_TEXT,
+            assistant_label_color: BORG_ORANGE,
+            assistant_message_color: Color::rgb(255, 255, 255)
+        };
+    }
+}
+
+// `#RRGGBB` → color, as the settings validator accepts it.
+pub fn parse_hex_color(text: &[u8]) -> Color? {
+    if (text.len() != 7) || (text[0] != 35) {
+        return None;
+    }
+    mut v: [3]u8 = [0; 3];
+    for k in 3 {
+        hi := hex_digit(text[1 + 2 * k]) ?? return None;
+        lo := hex_digit(text[2 + 2 * k]) ?? return None;
+        v[k] = hi * 16 + lo;
+    }
+    return Some(Color::rgb(v[0], v[1], v[2]));
+}
+
+fn hex_digit(c: u8) -> u8? {
+    if (c >= 48) && (c <= 57) {
+        return Some(c - 48);
+    }
+    l := c | 32;
+    if (l >= 97) && (l <= 102) {
+        return Some(l - 87);
+    }
+    return None;
+}
+
+// ---- styles and cells ----
+
+pub const ATTR_BOLD: u16 = 1;
+pub const ATTR_DIM: u16 = 2;
+pub const ATTR_ITALIC: u16 = 4;
+pub const ATTR_UNDERLINE: u16 = 8;
+pub const ATTR_BLINK: u16 = 16;
+pub const ATTR_REVERSE: u16 = 32;
+pub const ATTR_HIDDEN: u16 = 64;
+pub const ATTR_STRIKE: u16 = 128;
+
+pub struct Style {
+    pub fg: Color,
+    pub bg: Color,
+    pub attrs: u16
+}
+
+pub const PLAIN: Style = Style { fg: RESET, bg: RESET, attrs: 0 };
+
+pub fn fg(c: Color) -> Style {
+    return Style { fg: c, bg: RESET, attrs: 0 };
+}
+
+pub fn fg_attrs(c: Color, attrs: u16) -> Style {
+    return Style { fg: c, bg: RESET, attrs: attrs };
+}
+
+// One terminal cell. A wide character's lead cell has width 2 and is followed by a continuation
+// cell of width 0 that is never written on its own.
+pub struct Cell {
+    pub codepoint: u32,
+    pub fg: Color,
+    pub bg: Color,
+    pub attrs: u16,
+    pub width: u8
+}
+
+pub const BLANK: Cell = Cell { codepoint: 32, fg: RESET, bg: RESET, attrs: 0, width: 1 };
+// What `prev` holds after a resize: unequal to every drawable cell, so the next diff repaints all.
+const STALE: Cell = Cell { codepoint: 4294967295, fg: RESET, bg: RESET, attrs: 65535, width: 1 };
+
+impl Cell {
+    pub fn style(&self) -> Style {
+        return Style { fg: self.fg, bg: self.bg, attrs: self.attrs };
+    }
+}
+
+// ---- cell widths (ASCII, East Asian wide, combining) ----
+
+// Terminal columns of one code point: 0 for controls and combining/zero-width marks, 2 for East
+// Asian wide/fullwidth and emoji presentation blocks, 1 otherwise.
+pub fn char_width(cp: u32) -> u64 {
+    if cp < 32 {
+        return 0;
+    }
+    if cp < 127 {
+        return 1;
+    }
+    if cp < 160 {
+        return 0;
+    }
+    if is_zero_width(cp) {
+        return 0;
+    }
+    if is_wide(cp) {
+        return 2;
+    }
+    return 1;
+}
+
+fn is_zero_width(cp: u32) -> bool {
+    return ((cp >= 768) && (cp <= 879))
+        || ((cp >= 1155) && (cp <= 1161))
+        || ((cp >= 1425) && (cp <= 1469))
+        || ((cp >= 1552) && (cp <= 1562))
+        || ((cp >= 1611) && (cp <= 1631))
+        || ((cp >= 2304) && (cp <= 2307))
+        || ((cp >= 6832) && (cp <= 6911))
+        || ((cp >= 7616) && (cp <= 7679))
+        || ((cp >= 8203) && (cp <= 8207))
+        || ((cp >= 8400) && (cp <= 8447))
+        || ((cp >= 65024) && (cp <= 65039))
+        || ((cp >= 65056) && (cp <= 65071))
+        || (cp == 65279)
+        || ((cp >= 917760) && (cp <= 917999));
+}
+
+fn is_wide(cp: u32) -> bool {
+    return ((cp >= 4352) && (cp <= 4447))
+        || ((cp >= 8986) && (cp <= 8987))
+        || ((cp >= 9001) && (cp <= 9002))
+        || ((cp >= 9193) && (cp <= 9196))
+        || ((cp >= 9725) && (cp <= 9726))
+        || ((cp >= 9748) && (cp <= 9749))
+        || ((cp >= 9800) && (cp <= 9811))
+        || ((cp >= 9989) && (cp <= 9989))
+        || ((cp >= 10024) && (cp <= 10024))
+        || ((cp >= 11904) && (cp <= 12350))
+        || ((cp >= 12353) && (cp <= 13311))
+        || ((cp >= 13312) && (cp <= 19903))
+        || ((cp >= 19968) && (cp <= 40959))
+        || ((cp >= 40960) && (cp <= 42191))
+        || ((cp >= 43360) && (cp <= 43391))
+        || ((cp >= 44032) && (cp <= 55203))
+        || ((cp >= 63744) && (cp <= 64255))
+        || ((cp >= 65040) && (cp <= 65049))
+        || ((cp >= 65072) && (cp <= 65135))
+        || ((cp >= 65280) && (cp <= 65376))
+        || ((cp >= 65504) && (cp <= 65510))
+        || ((cp >= 126976) && (cp <= 129791))
+        || ((cp >= 131072) && (cp <= 262141));
+}
+
+// One decoded code point: `len` 0 means the sequence is cut short by the end of the input;
+// an ill-formed byte decodes as U+FFFD of length 1.
+pub struct Decoded {
+    pub cp: u32,
+    pub len: u64
+}
+
+pub fn decode_utf8(s: &[u8], at: u64) -> Decoded {
+    b0 := s[at].u32();
+    if b0 < 128 {
+        return Decoded { cp: b0, len: 1 };
+    }
+    mut need: u64 = 0;
+    mut cp: u32 = 0;
+    if (b0 >= 194) && (b0 <= 223) {
+        need = 2;
+        cp = b0 & 31;
+    } else if (b0 >= 224) && (b0 <= 239) {
+        need = 3;
+        cp = b0 & 15;
+    } else if (b0 >= 240) && (b0 <= 244) {
+        need = 4;
+        cp = b0 & 7;
+    } else {
+        return Decoded { cp: 65533, len: 1 };
+    }
+    for k in 1..need {
+        if at + k >= s.len() {
+            return Decoded { cp: 0, len: 0 };
+        }
+        c := s[at + k].u32();
+        if (c & 192) != 128 {
+            return Decoded { cp: 65533, len: 1 };
+        }
+        cp = (cp << 6) | (c & 63);
+    }
+    if ((need == 3) && ((cp < 2048) || ((cp >= 55296) && (cp <= 57343)))) || ((need == 4) && ((cp < 65536) || (cp > 1114111))) {
+        return Decoded { cp: 65533, len: 1 };
+    }
+    return Decoded { cp: cp, len: need };
+}
+
+pub fn push_utf8(out: &mut u8[], cp: u32) {
+    if cp < 128 {
+        out.push(cp.u8());
+    } else if cp < 2048 {
+        out.push((192 | (cp >> 6)).u8());
+        out.push((128 | (cp & 63)).u8());
+    } else if cp < 65536 {
+        out.push((224 | (cp >> 12)).u8());
+        out.push((128 | ((cp >> 6) & 63)).u8());
+        out.push((128 | (cp & 63)).u8());
+    } else {
+        out.push((240 | (cp >> 18)).u8());
+        out.push((128 | ((cp >> 12) & 63)).u8());
+        out.push((128 | ((cp >> 6) & 63)).u8());
+        out.push((128 | (cp & 63)).u8());
+    }
+}
+
+// Display width of UTF-8 text in cells.
+pub fn text_width(s: &[u8]) -> u64 {
+    mut w: u64 = 0;
+    mut i: u64 = 0;
+    while i < s.len() {
+        d := decode_utf8(s, i);
+        if d.len == 0 {
+            return w;
+        }
+        w += char_width(d.cp);
+        i += d.len;
+    }
+    return w;
+}
+
+pub fn push_dec(out: &mut u8[], n: u64) {
+    if n >= 10 {
+        push_dec(out, n / 10);
+    }
+    out.push((48 + n % 10).u8());
+}
+
+// ---- terminal modes (§0.4) ----
+
+// The mode switches in setup order. `enter_modes` writes them in this order and `exit_modes`
+// writes their undos in reverse, so teardown (exit or panic) unwinds exactly what setup did. Raw
+// mode is the termios step before the first of these and after the last undo.
+pub enum Mode: u8 {
+    AltScreen = 0,
+    HideCursor = 1,
+    BracketedPaste = 2,
+    MouseButtons = 3,
+    MouseDrag = 4,
+    MouseMotion = 5,
+    MouseSgr = 6,
+    FocusChange = 7,
+    CursorShape = 8,
+    // DISAMBIGUATE_ESCAPE_CODES | REPORT_EVENT_TYPES | REPORT_ALTERNATE_KEYS |
+    // REPORT_ALL_KEYS_AS_ESCAPE_CODES = 15, pushed on Kitty's flag stack and popped on exit.
+    KittyKeyboard = 9
+}
+
+// `alt_screen` false is the inline viewport (`BORG_TUI_SCREEN=inline`).
+pub fn mode_steps(alt_screen: bool) -> Mode[] {
+    mut steps := Mode[];
+    if alt_screen {
+        steps.push(.AltScreen);
+    }
+    for m in Mode[.HideCursor, .BracketedPaste, .MouseButtons, .MouseDrag, .MouseMotion, .MouseSgr, .FocusChange, .CursorShape, .KittyKeyboard] {
+        steps.push(m);
+    }
+    return steps;
+}
+
+pub fn push_mode(out: &mut u8[], m: Mode, enable: bool) {
+    match m {
+        .CursorShape => {
+            if enable {
+                out.append("\x1b[4 q");
+            } else {
+                out.append("\x1b[0 q");
+            }
+            return;
+        },
+        .KittyKeyboard => {
+            if enable {
+                out.append("\x1b[>15u");
+            } else {
+                out.append("\x1b[<u");
+            }
+            return;
+        },
+        _ => {}
+    }
+    mut n: u64 = 0;
+    match m {
+        .AltScreen => { n = 1049; },
+        .HideCursor => { n = 25; },
+        .BracketedPaste => { n = 2004; },
+        .MouseButtons => { n = 1000; },
+        .MouseDrag => { n = 1002; },
+        .MouseMotion => { n = 1003; },
+        .MouseSgr => { n = 1006; },
+        .FocusChange => { n = 1004; },
+        _ => {}
+    }
+    out.append("\x1b[?");
+    push_dec(out, n);
+    // Hiding the cursor is the "enable" of its step, so its letters are inverted.
+    if enable != (m == .HideCursor) {
+        out.push(104);
+    } else {
+        out.push(108);
+    }
+}
+
+pub fn enter_modes(out: &mut u8[], alt_screen: bool) {
+    for m in mode_steps(alt_screen) {
+        push_mode(out, m, true);
+    }
+}
+
+pub fn exit_modes(out: &mut u8[], alt_screen: bool) {
+    steps := mode_steps(alt_screen);
+    mut i := steps.len();
+    while i > 0 {
+        i -= 1;
+        push_mode(out, steps[i], false);
+    }
+}
+
+// Composer cursor shapes, all steady (DECSCUSR): underline (default), bar, block.
+pub enum CursorShape: u8 {
+    Underline = 4,
+    Bar = 6,
+    Block = 2
+}
+
+pub fn push_cursor_shape(out: &mut u8[], shape: CursorShape) {
+    out.append("\x1b[");
+    push_dec(out, shape.u8().u64());
+    out.append(" q");
+}
+
+// `TERM` in {"", dumb, unknown} or `BORG_TUI` in {plain, off, false, 0} refuses the rich TUI.
+pub fn rich_tui_allowed(term: &[u8], borg_tui: &[u8]) -> bool {
+    if (term.len() == 0) || (term == "dumb") || (term == "unknown") {
+        return false;
+    }
+    return !((borg_tui == "plain") || (borg_tui == "off") || (borg_tui == "false") || (borg_tui == "0"));
+}
+
+// ---- SGR ----
+
+fn push_color(out: &mut u8[], c: Color, background: bool) {
+    if c.kind == COLOR_RGB {
+        if background {
+            out.append("48;2;");
+        } else {
+            out.append("38;2;");
+        }
+        push_dec(out, c.r.u64());
+        out.push(59);
+        push_dec(out, c.g.u64());
+        out.push(59);
+        push_dec(out, c.b.u64());
+    } else if c.kind == COLOR_ANSI {
+        mut base: u64 = 30;
+        if c.r >= 8 {
+            base = 90;
+        }
+        if background {
+            base += 10;
+        }
+        push_dec(out, base + (c.r.u64() & 7));
+    } else if background {
+        out.append("49");
+    } else {
+        out.append("39");
+    }
+}
+
+const ATTR_CODES: [8]u8 = [1, 2, 3, 4, 5, 7, 8, 9];
+
+// The SGR that turns `from` into `to`: only added attributes and changed colors when no
+// attribute is removed, else a reset followed by the whole of `to`. `from` None means the
+// terminal's current style is unknown.
+pub fn push_sgr_delta(out: &mut u8[], from: Style?, to: Style) {
+    mut base := PLAIN;
+    mut reset := true;
+    if let Some(f) = from {
+        if f == to {
+            return;
+        }
+        if (f.attrs & to.attrs) == f.attrs {
+            base = f;
+            reset = false;
+        }
+    }
+    out.append("\x1b[");
+    mut first := true;
+    if reset {
+        out.push(48);
+        first = false;
+    }
+    added := to.attrs & ~base.attrs;
+    for k in 8 {
+        if (added & (1 << k).u16()) != 0 {
+            if !first {
+                out.push(59);
+            }
+            push_dec(out, ATTR_CODES[k].u64());
+            first = false;
+        }
+    }
+    if (to.fg != base.fg) && !(reset && (to.fg.kind == COLOR_RESET)) {
+        if !first {
+            out.push(59);
+        }
+        push_color(out, to.fg, false);
+        first = false;
+    }
+    if (to.bg != base.bg) && !(reset && (to.bg.kind == COLOR_RESET)) {
+        if !first {
+            out.push(59);
+        }
+        push_color(out, to.bg, true);
+    }
+    out.push(109);
+}
+
+// ---- double-buffered cell grid ----
+
+pub struct CursorState {
+    pub x: u16,
+    pub y: u16,
+    pub visible: bool
+}
+
+pub struct Frame {
+    pub cols: u16,
+    pub rows: u16,
+    pub cells: Cell[],
+    pub cursor: CursorState
+}
+
+impl Frame {
+    pub fn new(cols: u16, rows: u16, fill: Cell) -> Frame {
+        return Frame {
+            cols: cols,
+            rows: rows,
+            cells: Cell[fill; cols.u64() * rows.u64()],
+            cursor: CursorState { x: 0, y: 0, visible: false }
+        };
+    }
+}
+
+
+fn push_cup(out: &mut u8[], x: u64, y: u64) {
+    out.append("\x1b[");
+    push_dec(out, y + 1);
+    out.push(59);
+    push_dec(out, x + 1);
+    out.push(72);
+}
+
+// Writes the bytes that turn the screen showing `prev` into `next`: each run of changed cells
+// gets one cursor move and one SGR delta, unchanged cells are skipped, and everything is wrapped
+// in a `?2026` synchronized update. Writes nothing at all when the frames are equal. Frames of
+// different sizes repaint every cell. Returns the number of cells written.
+pub fn diff_render(prev: &Frame, next: &Frame, out: &mut u8[]) -> u64 {
+    cols := next.cols.u64();
+    total := next.cells.len();
+    same_size := (prev.cols == next.cols) && (prev.rows == next.rows) && (prev.cells.len() == total);
+    start := out.len();
+    out.append("\x1b[?2026h");
+    body := out.len();
+    mut written: u64 = 0;
+    // Where the terminal cursor is (None: unknown, e.g. after a pending-wrap write at the margin).
+    mut at: u64? = None;
+    mut style: Style? = None;
+    mut i: u64 = 0;
+    while i < total {
+        c := next.cells[i];
+        if (c.width == 0) || (same_size && (prev.cells[i] == c)) {
+            i += 1;
+            continue;
+        }
+        x := i % cols;
+        if at != Some(i) {
+            push_cup(out, x, i / cols);
+        }
+        push_sgr_delta(out, style, c.style());
+        style = Some(c.style());
+        push_utf8(out, c.codepoint);
+        written += 1;
+        step := (c.width.u64()).max(1);
+        if x + step >= cols {
+            at = None;
+        } else {
+            at = Some(i + step);
+        }
+        i += step;
+    }
+    cursor_moved := !same_size || (prev.cursor != next.cursor);
+    if (written == 0) && !cursor_moved {
+        out.truncate(start);
+        return 0;
+    }
+    if written > 0 {
+        out.append("\x1b[0m");
+    }
+    if next.cursor.visible && ((written > 0) || cursor_moved) {
+        push_cup(out, next.cursor.x.u64(), next.cursor.y.u64());
+    }
+    if !same_size || (prev.cursor.visible != next.cursor.visible) {
+        if next.cursor.visible {
+            out.append("\x1b[?25h");
+        } else {
+            out.append("\x1b[?25l");
+        }
+    }
+    if out.len() == body {
+        out.truncate(start);
+        return 0;
+    }
+    out.append("\x1b[?2026l");
+    return written;
+}
+
+// `prev` is what the terminal shows, `next` what the app draws into. `render` emits the diff and
+// then makes `prev` equal to `next` without reallocating.
+pub struct CellGrid {
+    pub prev: Frame,
+    pub next: Frame
+}
+
+impl CellGrid {
+    pub fn new(cols: u16, rows: u16) -> CellGrid {
+        return CellGrid { prev: Frame::new(cols, rows, STALE), next: Frame::new(cols, rows, BLANK) };
+    }
+    pub fn cols(&self) -> u16 {
+        return self.next.cols;
+    }
+    pub fn rows(&self) -> u16 {
+        return self.next.rows;
+    }
+    // New size: both buffers are rebuilt and the next render repaints every cell. False (and no
+    // change) when the size is the same.
+    pub fn resize(&mut self, cols: u16, rows: u16) -> bool {
+        if (cols == self.next.cols) && (rows == self.next.rows) {
+            return false;
+        }
+        self.prev = Frame::new(cols, rows, STALE);
+        self.next = Frame::new(cols, rows, BLANK);
+        return true;
+    }
+    pub fn render(&mut self, out: &mut u8[]) -> u64 {
+        written := diff_render(&self.prev, &self.next, out);
+        for i in self.next.cells.len() {
+            self.prev.cells[i] = self.next.cells[i];
+        }
+        self.prev.cursor = self.next.cursor;
+        return written;
+    }
+    pub fn set(&mut self, x: u16, y: u16, cell: Cell) {
+        if (x < self.next.cols) && (y < self.next.rows) {
+            self.next.cells[y.u64() * self.next.cols.u64() + x.u64()] = cell;
+        }
+    }
+    pub fn get(&self, x: u16, y: u16) -> Cell {
+        return self.next.cells[y.u64() * self.next.cols.u64() + x.u64()];
+    }
+    pub fn fill(&mut self, x: u16, y: u16, w: u16, h: u16, style: Style) {
+        cell := Cell { codepoint: 32, fg: style.fg, bg: style.bg, attrs: style.attrs, width: 1 };
+        for dy in h.u64() {
+            for dx in w.u64() {
+                self.set((x.u64() + dx).u16(), (y.u64() + dy).u16(), cell);
+            }
+        }
+    }
+    // Draws UTF-8 text at (x, y) clipped at column `max_x`; returns the column after the text.
+    // A wide character that would straddle the clip edge is replaced by a space; zero-width code
+    // points are not drawn (a cell holds one code point).
+    pub fn put_text(&mut self, x: u16, y: u16, max_x: u16, text: &[u8], style: Style) -> u16 {
+        limit := max_x.u64().min(self.next.cols.u64());
+        mut cx := x.u64();
+        mut i: u64 = 0;
+        while (i < text.len()) && (cx < limit) {
+            d := decode_utf8(text, i);
+            if d.len == 0 {
+                break;
+            }
+            i += d.len;
+            w := char_width(d.cp);
+            if w == 0 {
+                continue;
+            }
+            if cx + w > limit {
+                self.set(cx.u16(), y, Cell { codepoint: 32, fg: style.fg, bg: style.bg, attrs: style.attrs, width: 1 });
+                cx += 1;
+                break;
+            }
+            self.set(cx.u16(), y, Cell { codepoint: d.cp, fg: style.fg, bg: style.bg, attrs: style.attrs, width: w.u8() });
+            if w == 2 {
+                self.set((cx + 1).u16(), y, Cell { codepoint: 0, fg: style.fg, bg: style.bg, attrs: style.attrs, width: 0 });
+            }
+            cx += w;
+        }
+        return cx.u16();
+    }
+}
+
+// ---- input events (§0.3, §4, §5) ----
+
+pub const MOD_SHIFT: u8 = 1;
+pub const MOD_ALT: u8 = 2;
+pub const MOD_CTRL: u8 = 4;
+pub const MOD_SUPER: u8 = 8;
+pub const MOD_HYPER: u8 = 16;
+pub const MOD_META: u8 = 32;
+pub const MOD_CAPS_LOCK: u8 = 64;
+pub const MOD_NUM_LOCK: u8 = 128;
+
+pub enum KeyKind: u8 {
+    Press = 1,
+    Repeat = 2,
+    Release = 3
+}
+
+pub enum KeyCode {
+    Char(u32),
+    Enter,
+    Tab,
+    BackTab,
+    Backspace,
+    Esc,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Insert,
+    Delete,
+    F(u8),
+    // A bare modifier key (Kitty code 57441..57452), reported for hold-to-hint detection.
+    Modifier(u32),
+    Unknown(u32)
+}
+
+// `text` is the first code point the key produces (Kitty's text field), 0 when not reported.
+pub struct KeyEvent {
+    pub code: KeyCode,
+    pub mods: u8,
+    pub kind: KeyKind,
+    pub text: u32
+}
+
+pub enum MouseKind: u8 {
+    Down = 0,
+    Up = 1,
+    Drag = 2,
+    Moved = 3,
+    ScrollUp = 4,
+    ScrollDown = 5,
+    ScrollLeft = 6,
+    ScrollRight = 7
+}
+
+pub enum MouseButton: u8 {
+    Left = 0,
+    Middle = 1,
+    Right = 2,
+    None = 3
+}
+
+// Zero-based cell coordinates.
+pub struct MouseEvent {
+    pub kind: MouseKind,
+    pub button: MouseButton,
+    pub x: u16,
+    pub y: u16,
+    pub mods: u8
+}
+
+pub struct Size {
+    pub cols: u16,
+    pub rows: u16
+}
+
+// `Resize` never comes from the byte stream: the app injects it on SIGWINCH.
+pub enum TermEvent {
+    Key(KeyEvent),
+    Mouse(MouseEvent),
+    Paste(u8[]),
+    Focus(bool),
+    Resize(Size),
+    Unknown(u8[])
+}
+
+pub fn key(code: KeyCode, mods: u8) -> KeyEvent {
+    return KeyEvent { code: code, mods: mods, kind: .Press, text: 0 };
+}
+
+// Whether a key inserts a newline (§5): Enter with Shift or Alt (not Ctrl, any extra protocol
+// bits), or Ctrl+J / raw LF.
+pub fn is_newline_key(k: &KeyEvent) -> bool {
+    if k.kind == .Release {
+        return false;
+    }
+    if k.code == .Enter {
+        return ((k.mods & (MOD_SHIFT | MOD_ALT)) != 0) && ((k.mods & MOD_CTRL) == 0);
+    }
+    return (k.code == KeyCode::Char(106)) && ((k.mods & (MOD_CTRL | MOD_ALT | MOD_SUPER)) == MOD_CTRL);
+}
+
+// A CSI/SS3 longer than this is not a sequence the terminal sends; it is dropped as Unknown.
+const MAX_SEQUENCE: u64 = 256;
+
+// Incremental tty byte parser. Bytes may arrive in any chunking: an incomplete UTF-8 character,
+// escape sequence or paste terminator is kept until the next `feed`. A lone ESC at the end of a
+// chunk stays pending too; the reader calls `flush` once the tty has been quiet (with the Kitty
+// protocol Esc arrives as `CSI 27 u`, so this only matters for legacy terminals).
+pub struct InputParser {
+    pending: u8[],
+    paste: u8[],
+    in_paste: bool
+}
+
+impl InputParser {
+    pub fn new() -> InputParser {
+        return InputParser { pending: u8[], paste: u8[], in_paste: false };
+    }
+
+    pub fn has_pending(&self) -> bool {
+        return (self.pending.len() != 0) || self.in_paste;
+    }
+
+    pub fn feed(&mut self, data: &[u8], out: &mut TermEvent[]) {
+        self.pending.append(data);
+        mut i: u64 = 0;
+        n := self.pending.len();
+        while i < n {
+            if self.in_paste {
+                rest := self.pending[i..n];
+                match rest.find("\x1b[201~") {
+                    Some(end) => {
+                        self.paste.append(rest[0..end]);
+                        out.push(.Paste(self.paste.replace(u8[])));
+                        self.in_paste = false;
+                        i += end + 6;
+                    },
+                    None => {
+                        // Keep a tail that may be the start of the terminator.
+                        keep := rest.len().min(5);
+                        self.paste.append(rest[0..rest.len() - keep]);
+                        i = n - keep;
+                        break;
+                    }
+                }
+                continue;
+            }
+            used := parse_one(self.pending[i..n], out);
+            if used == 0 {
+                break;
+            }
+            if used == PASTE_START {
+                self.in_paste = true;
+                i += 6;
+                continue;
+            }
+            i += used;
+        }
+        if i == n {
+            self.pending.clear();
+        } else if i > 0 {
+            self.pending = self.pending[i..n].copy();
+        }
+    }
+
+    // The tty went quiet: whatever is pending is complete as it stands. A lone ESC is the Esc
+    // key; ESC + a partial sequence is Alt+its first byte followed by the rest as Unknown.
+    pub fn flush(&mut self, out: &mut TermEvent[]) {
+        if self.in_paste || (self.pending.len() == 0) {
+            return;
+        }
+        p := self.pending.replace(u8[]);
+        if p.len() == 1 && (p[0] == 27) {
+            out.push(.Key(key(.Esc, 0)));
+            return;
+        }
+        out.push(.Unknown(p));
+    }
+}
+
+// `parse_one` returns this for `CSI 200 ~` (6 bytes), which switches the parser into paste mode.
+const PASTE_START: u64 = 18446744073709551615;
+
+// Parses one event at the start of `s`, pushing it to `out`; returns the bytes consumed, 0 when
+// `s` holds only the start of an event.
+fn parse_one(s: &[u8], out: &mut TermEvent[]) -> u64 {
+    b := s[0];
+    if b != 27 {
+        return parse_plain(s, 0, out);
+    }
+    if s.len() == 1 {
+        return 0;
+    }
+    c := s[1];
+    if c == 91 {
+        return parse_csi(s, out);
+    }
+    if c == 79 {
+        if s.len() < 3 {
+            return 0;
+        }
+        code := ss3_key(s[2]) ?? KeyCode::Unknown(s[2].u32());
+        out.push(.Key(key(code, 0)));
+        return 3;
+    }
+    if c == 27 {
+        out.push(.Key(key(.Esc, 0)));
+        return 1;
+    }
+    // ESC + key: Alt+key.
+    used := parse_plain(s, 1, out);
+    if used == 0 {
+        return 0;
+    }
+    last := out.len() - 1;
+    match &mut out[last] {
+        .Key(k) => { k.mods = k.mods | MOD_ALT; },
+        _ => {}
+    }
+    return used + 1;
+}
+
+// A key from one plain byte or UTF-8 character at `s[at]`.
+fn parse_plain(s: &[u8], at: u64, out: &mut TermEvent[]) -> u64 {
+    b := s[at];
+    mut k := key(.Char(b.u32()), 0);
+    if b == 13 {
+        k.code = .Enter;
+    } else if b == 9 {
+        k.code = .Tab;
+    } else if b == 127 {
+        k.code = .Backspace;
+    } else if b == 0 {
+        k = key(.Char(32), MOD_CTRL);
+    } else if b < 27 {
+        k = key(.Char(96 + b.u32()), MOD_CTRL);
+    } else if b < 32 {
+        k = key(.Char(24 + b.u32()), MOD_CTRL);
+    } else if b >= 128 {
+        d := decode_utf8(s, at);
+        if d.len == 0 {
+            return 0;
+        }
+        if d.cp == 65533 && (d.len == 1) {
+            out.push(.Unknown(s[at..at + 1].copy()));
+            return 1;
+        }
+        k.code = .Char(d.cp);
+        k.text = d.cp;
+        out.push(.Key(k));
+        return d.len;
+    } else {
+        k.text = b.u32();
+    }
+    out.push(.Key(k));
+    return 1;
+}
+
+fn ss3_key(b: u8) -> KeyCode? {
+    if b == 65 { return Some(.Up); }
+    if b == 66 { return Some(.Down); }
+    if b == 67 { return Some(.Right); }
+    if b == 68 { return Some(.Left); }
+    if b == 72 { return Some(.Home); }
+    if b == 70 { return Some(.End); }
+    if (b >= 80) && (b <= 83) { return Some(.F(b - 79)); }
+    return None;
+}
+
+// One `;`-separated CSI parameter with up to three `:` sub-values; absent values are 0.
+struct Param {
+    v: [3]u32,
+    subs: u64
+}
+
+fn parse_params(p: &[u8]) -> Param[] {
+    mut out := Param[];
+    mut cur := Param { v: [0; 3], subs: 1 };
+    for b in p {
+        if b == 59 {
+            out.push(cur);
+            cur = Param { v: [0; 3], subs: 1 };
+        } else if b == 58 {
+            cur.subs += 1;
+        } else if (b >= 48) && (b <= 57) && (cur.subs <= 3) {
+            k := cur.subs - 1;
+            cur.v[k] = cur.v[k] * 10 + (b - 48).u32();
+        }
+    }
+    out.push(cur);
+    return out;
+}
+
+// Modifier bits and event kind from an xterm/Kitty modifier parameter (`1 + bits[:event]`).
+fn mods_of(ps: &Param[], index: u64) -> KeyEvent {
+    mut k := key(.Unknown(0), 0);
+    if index < ps.len() {
+        m := ps[index].v[0];
+        if m >= 1 {
+            k.mods = (m - 1).wrap_u8();
+        }
+        e := ps[index].v[1];
+        if e == 2 {
+            k.kind = .Repeat;
+        } else if e == 3 {
+            k.kind = .Release;
+        }
+    }
+    return k;
+}
+
+fn parse_csi(s: &[u8], out: &mut TermEvent[]) -> u64 {
+    mut j: u64 = 2;
+    while (j < s.len()) && (s[j] >= 32) && (s[j] <= 63) {
+        j += 1;
+        if j > MAX_SEQUENCE {
+            out.push(.Unknown(s[0..j].copy()));
+            return j;
+        }
+    }
+    if j == s.len() {
+        return 0;
+    }
+    fin := s[j];
+    len := j + 1;
+    if (fin < 64) || (fin > 126) {
+        // A control byte inside the sequence: drop what came before it.
+        out.push(.Unknown(s[0..j].copy()));
+        return j;
+    }
+    p := s[2..j];
+    if (p.len() > 0) && (p[0] == 60) && ((fin == 77) || (fin == 109)) {
+        return push_or_unknown(sgr_mouse(p[1..p.len()], fin == 77), s, len, out);
+    }
+    if p.len() == 0 {
+        if fin == 73 {
+            out.push(.Focus(true));
+            return len;
+        }
+        if fin == 79 {
+            out.push(.Focus(false));
+            return len;
+        }
+        if fin == 90 {
+            out.push(.Key(key(.BackTab, MOD_SHIFT)));
+            return len;
+        }
+    }
+    if (p.len() > 0) && ((p[0] < 48) || (p[0] > 59)) {
+        // Private replies (`CSI ? … u` flag reports, DA) are not input.
+        out.push(.Unknown(s[0..len].copy()));
+        return len;
+    }
+    ps := parse_params(p);
+    if fin == 126 {
+        n := ps[0].v[0];
+        if n == 200 {
+            return PASTE_START;
+        }
+        match tilde_key(n) {
+            Some(code) => {
+                mut k := mods_of(&ps, 1);
+                k.code = code;
+                out.push(.Key(k));
+            },
+            None => { out.push(.Unknown(s[0..len].copy())); }
+        }
+        return len;
+    }
+    if fin == 117 {
+        out.push(.Key(kitty_key(&ps)));
+        return len;
+    }
+    match csi_letter_key(fin) {
+        Some(code) => {
+            mut k := mods_of(&ps, 1);
+            k.code = code;
+            out.push(.Key(k));
+        },
+        None => { out.push(.Unknown(s[0..len].copy())); }
+    }
+    return len;
+}
+
+fn push_or_unknown(ev: MouseEvent?, s: &[u8], len: u64, out: &mut TermEvent[]) -> u64 {
+    match ev {
+        Some(m) => { out.push(.Mouse(m)); },
+        None => { out.push(.Unknown(s[0..len].copy())); }
+    }
+    return len;
+}
+
+fn csi_letter_key(fin: u8) -> KeyCode? {
+    if fin == 80 { return Some(.F(1)); }
+    if fin == 81 { return Some(.F(2)); }
+    if fin == 82 { return Some(.F(3)); }
+    if fin == 83 { return Some(.F(4)); }
+    return ss3_key(fin);
+}
+
+fn tilde_key(n: u32) -> KeyCode? {
+    if (n == 1) || (n == 7) { return Some(.Home); }
+    if n == 2 { return Some(.Insert); }
+    if n == 3 { return Some(.Delete); }
+    if (n == 4) || (n == 8) { return Some(.End); }
+    if n == 5 { return Some(.PageUp); }
+    if n == 6 { return Some(.PageDown); }
+    if (n >= 11) && (n <= 15) { return Some(.F((n - 10).u8())); }
+    if (n >= 17) && (n <= 21) { return Some(.F((n - 11).u8())); }
+    if (n >= 23) && (n <= 26) { return Some(.F((n - 12).u8())); }
+    if (n == 28) || (n == 29) { return Some(.F((n - 13).u8())); }
+    if (n >= 31) && (n <= 34) { return Some(.F((n - 14).u8())); }
+    return None;
+}
+
+// `CSI code[:shifted[:base]] ; mods[:event] ; text u` (Kitty keyboard protocol).
+fn kitty_key(ps: &Param[]) -> KeyEvent {
+    mut k := mods_of(ps, 1);
+    code := ps[0].v[0];
+    shifted := ps[0].v[1];
+    if ps.len() > 2 {
+        k.text = ps[2].v[0];
+    }
+    k.code = kitty_code(code);
+    if code == 9 && ((k.mods & MOD_SHIFT) != 0) {
+        k.code = .BackTab;
+    }
+    if (shifted != 0) && ((k.mods & MOD_SHIFT) != 0) && (k.code == KeyCode::Char(code)) {
+        k.code = .Char(shifted);
+    }
+    return k;
+}
+
+fn kitty_code(c: u32) -> KeyCode {
+    if (c == 13) || (c == 57414) { return .Enter; }
+    if c == 9 { return .Tab; }
+    if (c == 127) || (c == 8) { return .Backspace; }
+    if c == 27 { return .Esc; }
+    if (c >= 57399) && (c <= 57408) { return .Char(c - 57351); }
+    if c == 57409 { return .Char(46); }
+    if c == 57410 { return .Char(47); }
+    if c == 57411 { return .Char(42); }
+    if c == 57412 { return .Char(45); }
+    if c == 57413 { return .Char(43); }
+    if c == 57415 { return .Char(61); }
+    if c == 57417 { return .Left; }
+    if c == 57418 { return .Right; }
+    if c == 57419 { return .Up; }
+    if c == 57420 { return .Down; }
+    if c == 57421 { return .PageUp; }
+    if c == 57422 { return .PageDown; }
+    if c == 57423 { return .Home; }
+    if c == 57424 { return .End; }
+    if c == 57425 { return .Insert; }
+    if c == 57426 { return .Delete; }
+    if (c >= 57376) && (c <= 57398) { return .F((c - 57363).u8()); }
+    if (c >= 57441) && (c <= 57452) { return .Modifier(c); }
+    if (c >= 57344) && (c <= 63743) { return .Unknown(c); }
+    return .Char(c);
+}
+
+// `CSI < b ; x ; y M|m` with 1-based x/y.
+fn sgr_mouse(p: &[u8], press: bool) -> MouseEvent? {
+    ps := parse_params(p);
+    if (ps.len() != 3) || (ps[1].v[0] == 0) || (ps[2].v[0] == 0) {
+        return None;
+    }
+    b := ps[0].v[0];
+    mut mods: u8 = 0;
+    if (b & 4) != 0 {
+        mods = mods | MOD_SHIFT;
+    }
+    if (b & 8) != 0 {
+        mods = mods | MOD_ALT;
+    }
+    if (b & 16) != 0 {
+        mods = mods | MOD_CTRL;
+    }
+    x := (ps[1].v[0] - 1).min(65535).u16();
+    y := (ps[2].v[0] - 1).min(65535).u16();
+    low := b & 3;
+    mut ev := MouseEvent { kind: .Down, button: .None, x: x, y: y, mods: mods };
+    if (b & 128) != 0 {
+        return None;
+    }
+    if (b & 64) != 0 {
+        if low == 0 {
+            ev.kind = .ScrollUp;
+        } else if low == 1 {
+            ev.kind = .ScrollDown;
+        } else if low == 2 {
+            ev.kind = .ScrollLeft;
+        } else {
+            ev.kind = .ScrollRight;
+        }
+        return Some(ev);
+    }
+    ev.button = button_of(low);
+    if (b & 32) != 0 {
+        if low == 3 {
+            ev.kind = .Moved;
+        } else {
+            ev.kind = .Drag;
+        }
+    } else if press {
+        ev.kind = .Down;
+    } else {
+        ev.kind = .Up;
+    }
+    return Some(ev);
+}
+
+fn button_of(low: u32) -> MouseButton {
+    if low == 0 { return .Left; }
+    if low == 1 { return .Middle; }
+    if low == 2 { return .Right; }
+    return .None;
+}

@@ -1,0 +1,1467 @@
+module tui_markdown;
+use strings;
+use tui_term;
+
+// Markdown, code and diff rendering to styled lines (tui_capture_contract.md §3.6, §3.7, §3.9).
+// Everything wraps to an exact cell width (East Asian wide characters take two cells, combining
+// marks none) and a wrapped line keeps the inline styles of the text it continues. Streaming text
+// re-renders only its unfinished last block (`MarkdownStream`).
+
+pub struct StyledSpan {
+    pub text: u8[],
+    pub style: tui_term::Style,
+    // 1-based index into `Rendered.links`; 0 is no link.
+    pub link: u32
+}
+
+// `fill` paints the rest of the row past the spans (diff rows fill the full width).
+pub struct StyledLine {
+    pub spans: StyledSpan[],
+    pub fill: tui_term::Color
+}
+
+impl StyledLine {
+    pub fn empty() -> StyledLine {
+        return StyledLine { spans: StyledSpan[], fill: tui_term::RESET };
+    }
+    pub fn width(&self) -> u64 {
+        mut w: u64 = 0;
+        for s in &self.spans {
+            w += tui_term::text_width(&s.text);
+        }
+        return w;
+    }
+    // The line's text without styles.
+    pub fn plain(&self) -> u8[] {
+        mut out := u8[];
+        for s in &self.spans {
+            out.append(&s.text);
+        }
+        return out;
+    }
+}
+
+pub struct Rendered {
+    pub lines: StyledLine[],
+    pub links: u8[][]
+}
+
+impl Rendered {
+    pub fn new() -> Rendered {
+        return Rendered { lines: StyledLine[], links: u8[][] };
+    }
+}
+
+fn span(text: &[u8], style: tui_term::Style) -> StyledSpan {
+    return StyledSpan { text: text.copy(), style: style, link: 0 };
+}
+
+fn spaces(n: u64) -> u8[] {
+    return u8[32; n];
+}
+
+// Right-aligned decimal in `w` columns.
+fn pad_num(n: u64, w: u64) -> u8[] {
+    mut digits := u8[];
+    tui_term::push_dec(&mut digits, n);
+    mut out := spaces(w - w.min(digits.len()));
+    out.append(&digits);
+    return out;
+}
+
+fn digits_of(n: u64) -> u64 {
+    mut d: u64 = 1;
+    mut v := n;
+    while v >= 10 {
+        v /= 10;
+        d += 1;
+    }
+    return d;
+}
+
+fn spans_width(spans: &StyledSpan[]) -> u64 {
+    mut w: u64 = 0;
+    for s in spans {
+        w += tui_term::text_width(&s.text);
+    }
+    return w;
+}
+
+fn copy_spans(spans: &StyledSpan[]) -> StyledSpan[] {
+    mut out := StyledSpan[];
+    for s in spans {
+        out.push(StyledSpan { text: s.text.copy(), style: s.style, link: s.link });
+    }
+    return out;
+}
+
+// ---- wrapping ----
+
+// One code point of the text being wrapped: where it is and how wide.
+struct Glyph {
+    span: u32,
+    start: u32,
+    len: u8,
+    width: u8,
+    space: bool,
+    newline: bool
+}
+
+fn glyphs_of(content: &StyledSpan[]) -> Glyph[] {
+    mut out := Glyph[];
+    for si, s in content {
+        mut i: u64 = 0;
+        while i < s.text.len() {
+            d := tui_term::decode_utf8(&s.text, i);
+            n := d.len.max(1);
+            out.push(Glyph {
+                span: si.u32(),
+                start: i.u32(),
+                len: n.u8(),
+                width: tui_term::char_width(d.cp).u8(),
+                space: (d.cp == 32) || (d.cp == 9),
+                newline: d.cp == 10
+            });
+            i += n;
+        }
+    }
+    return out;
+}
+
+// Wraps `content` into lines at most `width` cells wide. The first line starts with `first`,
+// later lines with `cont`. `words` breaks at spaces (dropping the space at a break) and splits a
+// word only when it is wider than a line; otherwise lines break at any character and keep every
+// space (code). A newline in the text forces a break. Always emits at least one line.
+pub fn wrap_spans(content: &StyledSpan[], width: u64, first: &StyledSpan[], cont: &StyledSpan[], fill: tui_term::Color, words: bool, out: &mut StyledLine[]) {
+    gs := glyphs_of(content);
+    avail_first := width - width.min(spans_width(first));
+    avail_cont := (width - width.min(spans_width(cont))).max(1);
+    mut avail := avail_first.max(1);
+    mut on_first := true;
+    mut line_a: u64 = 0;
+    mut w: u64 = 0;
+    mut i: u64 = 0;
+    n := gs.len();
+    while i < n {
+        g := gs[i];
+        if g.newline {
+            emit(content, &gs, line_a, i, first, cont, on_first, fill, words, out);
+            on_first = false;
+            avail = avail_cont;
+            i += 1;
+            line_a = i;
+            w = 0;
+            continue;
+        }
+        if !words || g.space {
+            if w + g.width.u64() <= avail {
+                w += g.width.u64();
+                i += 1;
+                continue;
+            }
+            if w == 0 {
+                // Wider than a whole line: place it anyway rather than loop.
+                i += 1;
+            }
+            emit(content, &gs, line_a, i, first, cont, on_first, fill, words, out);
+            on_first = false;
+            avail = avail_cont;
+            if words {
+                while (i < n) && gs[i].space {
+                    i += 1;
+                }
+            }
+            line_a = i;
+            w = 0;
+            continue;
+        }
+        mut j := i;
+        mut ww: u64 = 0;
+        while (j < n) && !gs[j].space && !gs[j].newline {
+            ww += gs[j].width.u64();
+            j += 1;
+        }
+        if w + ww <= avail {
+            w += ww;
+            i = j;
+            continue;
+        }
+        if (w > 0) && (ww <= avail_cont) {
+            emit(content, &gs, line_a, i, first, cont, on_first, fill, words, out);
+            on_first = false;
+            avail = avail_cont;
+            line_a = i;
+            w = 0;
+            continue;
+        }
+        // A word wider than a line: split it at characters.
+        while i < j {
+            gw := gs[i].width.u64();
+            if (w + gw > avail) && (w > 0) {
+                emit(content, &gs, line_a, i, first, cont, on_first, fill, words, out);
+                on_first = false;
+                avail = avail_cont;
+                line_a = i;
+                w = 0;
+            }
+            w += gw;
+            i += 1;
+        }
+    }
+    emit(content, &gs, line_a, n, first, cont, on_first, fill, words, out);
+}
+
+fn emit(content: &StyledSpan[], gs: &Glyph[], a: u64, b0: u64, first: &StyledSpan[], cont: &StyledSpan[], on_first: bool, fill: tui_term::Color, words: bool, out: &mut StyledLine[]) {
+    mut b := b0;
+    if words {
+        while (b > a) && gs[b - 1].space {
+            b -= 1;
+        }
+    }
+    mut spans := StyledSpan[];
+    if on_first {
+        spans = copy_spans(first);
+    } else {
+        spans = copy_spans(cont);
+    }
+    mut i := a;
+    while i < b {
+        si := gs[i].span;
+        mut j := i;
+        while (j < b) && (gs[j].span == si) && !gs[j].newline {
+            j += 1;
+        }
+        if j > i {
+            src := &content[si.u64()];
+            lo := gs[i].start.u64();
+            hi := gs[j - 1].start.u64() + gs[j - 1].len.u64();
+            spans.push(StyledSpan { text: src.text[lo..hi].copy(), style: src.style, link: src.link });
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    out.push(StyledLine { spans: spans, fill: fill });
+}
+
+// ---- inline markdown ----
+
+fn is_punct(b: u8) -> bool {
+    return ((b >= 33) && (b <= 47)) || ((b >= 58) && (b <= 64)) || ((b >= 91) && (b <= 96)) || ((b >= 123) && (b <= 126));
+}
+
+fn is_alnum(b: u8) -> bool {
+    return ((b >= 48) && (b <= 57)) || (((b | 32) >= 97) && ((b | 32) <= 122)) || (b >= 128);
+}
+
+fn run_len(s: &[u8], at: u64, b: u8) -> u64 {
+    mut j := at;
+    while (j < s.len()) && (s[j] == b) {
+        j += 1;
+    }
+    return j - at;
+}
+
+// Where `delim` next occurs in `s` after `from`, if anywhere.
+fn find_from(s: &[u8], from: u64, delim: &[u8]) -> u64? {
+    if from >= s.len() {
+        return None;
+    }
+    match s[from..s.len()].find(delim) {
+        Some(k) => { return Some(from + k); },
+        None => { return None; }
+    }
+}
+
+// Accumulates text under a changing style and cuts a span whenever the style changes.
+struct InlineOut {
+    spans: StyledSpan[],
+    buf: u8[],
+    style: tui_term::Style,
+    link: u32
+}
+
+impl InlineOut {
+    fn flush(&mut self) {
+        if self.buf.len() != 0 {
+            self.spans.push(StyledSpan { text: self.buf.replace(u8[]), style: self.style, link: self.link });
+        }
+    }
+    fn set(&mut self, style: tui_term::Style, link: u32) {
+        if (style != self.style) || (link != self.link) {
+            self.flush();
+            self.style = style;
+            self.link = link;
+        }
+    }
+}
+
+// Parses inline markdown (bold, italic, strikethrough, code, links, escapes) into spans over
+// `base`. Link targets are appended to `links`; a span's `link` is `link_base` + its 1-based index.
+pub fn parse_inline(s: &[u8], base: tui_term::Style, links: &mut u8[][], link_base: u32) -> StyledSpan[] {
+    mut o := InlineOut { spans: StyledSpan[], buf: u8[], style: base, link: 0 };
+    mut bold := false;
+    mut italic := false;
+    mut strike := false;
+    mut i: u64 = 0;
+    n := s.len();
+    while i < n {
+        b := s[i];
+        if (b == 92) && (i + 1 < n) && is_punct(s[i + 1]) {
+            o.buf.push(s[i + 1]);
+            i += 2;
+            continue;
+        }
+        if b == 96 {
+            k := run_len(s, i, 96);
+            ticks := s[i..i + k].copy();
+            if let Some(close) = find_from(s, i + k, &ticks) {
+                mut lo := i + k;
+                mut hi := close;
+                if (hi - lo >= 2) && (s[lo] == 32) && (s[hi - 1] == 32) {
+                    lo += 1;
+                    hi -= 1;
+                }
+                saved := o.style;
+                o.set(tui_term::Style { fg: tui_term::LIGHT_CYAN, bg: base.bg, attrs: tui_term::ATTR_BOLD }, 0);
+                o.buf.append(s[lo..hi]);
+                o.set(saved, 0);
+                i = close + k;
+                continue;
+            }
+            o.buf.append(&ticks);
+            i += k;
+            continue;
+        }
+        if (b == 42) || (b == 95) {
+            k := run_len(s, i, b);
+            prev_alnum := (i > 0) && is_alnum(s[i - 1]);
+            next_alnum := (i + k < n) && is_alnum(s[i + k]);
+            if (b == 95) && prev_alnum && next_alnum {
+                o.buf.append(s[i..i + k]);
+                i += k;
+                continue;
+            }
+            mut used: u64 = 0;
+            if k >= 2 {
+                delim := s[i..i + 2].copy();
+                if bold || (next_alnum || ((i + 2 < n) && (s[i + 2] != 32))) && find_from(s, i + 2, &delim).is_some() {
+                    bold = !bold;
+                    used = 2;
+                }
+            }
+            if (k - used >= 1) && (used < k) {
+                at := i + used;
+                if italic || ((at + 1 < n) && (s[at + 1] != 32) && find_from(s, at + 1, s[at..at + 1]).is_some()) {
+                    italic = !italic;
+                    used += 1;
+                }
+            }
+            if used == 0 {
+                o.buf.append(s[i..i + k]);
+                i += k;
+                continue;
+            }
+            o.set(emphasis(base, bold, italic, strike), 0);
+            i += used;
+            continue;
+        }
+        if (b == 126) && (i + 1 < n) && (s[i + 1] == 126) {
+            if strike || find_from(s, i + 2, "~~").is_some() {
+                strike = !strike;
+                o.set(emphasis(base, bold, italic, strike), 0);
+                i += 2;
+                continue;
+            }
+        }
+        if b == 91 {
+            if let Some(close) = find_from(s, i + 1, "](") {
+                if let Some(end) = find_from(s, close + 2, ")") {
+                    if s[i + 1..close].find("\n").is_none() {
+                        links.push(s[close + 2..end].copy());
+                        id := link_base + links.len().u32();
+                        saved := o.style;
+                        st := emphasis(base, bold, italic, strike);
+                        o.set(tui_term::Style { fg: tui_term::LIGHT_BLUE, bg: st.bg, attrs: st.attrs | tui_term::ATTR_UNDERLINE }, id);
+                        o.buf.append(s[i + 1..close]);
+                        o.set(saved, 0);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if (b == 60) && (i + 1 < n) && (s[i + 1..n].starts_with("http") || s[i + 1..n].starts_with("file:")) {
+            if let Some(end) = find_from(s, i + 1, ">") {
+                url := s[i + 1..end].copy();
+                links.push(url.copy());
+                id := link_base + links.len().u32();
+                saved := o.style;
+                o.set(tui_term::Style { fg: tui_term::LIGHT_BLUE, bg: saved.bg, attrs: saved.attrs | tui_term::ATTR_UNDERLINE }, id);
+                o.buf.append(&url);
+                o.set(saved, 0);
+                i = end + 1;
+                continue;
+            }
+        }
+        o.buf.push(b);
+        i += 1;
+    }
+    o.flush();
+    return o.spans;
+}
+
+fn emphasis(base: tui_term::Style, bold: bool, italic: bool, strike: bool) -> tui_term::Style {
+    mut st := base;
+    if bold {
+        st.attrs = st.attrs | tui_term::ATTR_BOLD;
+    }
+    if italic {
+        st.attrs = st.attrs | tui_term::ATTR_ITALIC;
+    }
+    if strike {
+        st.attrs = st.attrs | tui_term::ATTR_STRIKE;
+    }
+    return st;
+}
+
+// ---- syntax highlighting ----
+
+pub enum Lang: u8 {
+    Plain = 0,
+    Grail = 1,
+    Rust = 2,
+    C = 3,
+    Python = 4,
+    TypeScript = 5,
+    Bash = 6,
+    Json = 7
+}
+
+// The fence's first word, trimmed of `{}.` and lowercased, or a file extension.
+pub fn lang_of(name: &[u8]) -> Lang {
+    mut lo: u64 = 0;
+    mut hi := name.len();
+    while (lo < hi) && ((name[lo] == 123) || (name[lo] == 46)) {
+        lo += 1;
+    }
+    while (hi > lo) && (name[hi - 1] == 125) {
+        hi -= 1;
+    }
+    l := name[lo..hi].to_lower();
+    match l[..] {
+        "grail" | "grl" => { return .Grail; },
+        "rust" | "rs" => { return .Rust; },
+        "c" | "h" | "cpp" | "c++" | "cc" | "hpp" | "cxx" => { return .C; },
+        "python" | "py" => { return .Python; },
+        "ts" | "typescript" | "tsx" | "js" | "javascript" | "jsx" | "mjs" | "cjs" => { return .TypeScript; },
+        "bash" | "sh" | "shell" | "zsh" | "console" => { return .Bash; },
+        "json" | "jsonc" | "json5" => { return .Json; },
+        _ => { return .Plain; }
+    }
+}
+
+fn keywords(lang: Lang) -> &'static [u8] {
+    match lang {
+        .Grail => { return " fn pub mut const static struct enum impl trait use module match if else while for in loop return break continue let unsafe defer errdefer distinct true false None Some self Self type where requires ensures move "; },
+        .Rust => { return " as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while None Some Ok Err "; },
+        .C => { return " auto break case char const continue default do double else enum extern float for goto if inline int long register return short signed sizeof static struct switch typedef union unsigned void volatile while bool true false NULL nullptr class namespace template public private protected include define ifdef ifndef endif "; },
+        .Python => { return " and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return True try while with yield self "; },
+        .TypeScript => { return " abstract any as async await boolean break case catch class const continue default delete do else enum export extends false finally for from function if implements import in instanceof interface let new null number of private protected public readonly return static string super switch this throw true try type typeof undefined var void while yield "; },
+        .Bash => { return " if then else elif fi for while until do done case esac function in return local export exit set unset readonly shift source true false "; },
+        .Json => { return " true false null "; },
+        _ => { return " "; }
+    }
+}
+
+fn is_keyword(lang: Lang, word: &[u8]) -> bool {
+    mut probe := u8[32];
+    probe.append(word);
+    probe.push(32);
+    return keywords(lang).find(&probe).is_some();
+}
+
+fn is_ident(b: u8) -> bool {
+    return is_alnum(b) || (b == 95);
+}
+
+// Highlights one code line. `in_block` carries an open `/* … */` comment across lines.
+pub fn highlight_line(line: &[u8], lang: Lang, bg: tui_term::Color, in_block: &mut bool) -> StyledSpan[] {
+    plain := tui_term::Style { fg: tui_term::SYNTAX_PLAIN, bg: bg, attrs: 0 };
+    comment := tui_term::Style { fg: tui_term::SYNTAX_COMMENT, bg: bg, attrs: tui_term::ATTR_ITALIC };
+    string_st := tui_term::Style { fg: tui_term::SYNTAX_STRING, bg: bg, attrs: 0 };
+    keyword := tui_term::Style { fg: tui_term::SYNTAX_KEYWORD, bg: bg, attrs: 0 };
+    number := tui_term::Style { fg: tui_term::SYNTAX_NUMBER, bg: bg, attrs: 0 };
+    mut out := StyledSpan[];
+    if lang == .Plain {
+        out.push(span(line, plain));
+        return out;
+    }
+    c_like := (lang == .Grail) || (lang == .Rust) || (lang == .C) || (lang == .TypeScript);
+    hash_comments := (lang == .Python) || (lang == .Bash);
+    n := line.len();
+    mut i: u64 = 0;
+    mut text_start: u64 = 0;
+    while i < n {
+        if in_block.* {
+            end := find_from(line, i, "*/").map(|e| e + 2) ?? n;
+            flush_plain(line, text_start, i, plain, &mut out);
+            out.push(span(line[i..end], comment));
+            in_block.* = end == n && !line.ends_with("*/");
+            i = end;
+            text_start = i;
+            continue;
+        }
+        b := line[i];
+        if (c_like && (b == 47) && (i + 1 < n) && (line[i + 1] == 47)) || (hash_comments && (b == 35) && ((i == 0) || (line[i - 1] == 32) || (line[i - 1] == 9))) {
+            flush_plain(line, text_start, i, plain, &mut out);
+            out.push(span(line[i..n], comment));
+            return out;
+        }
+        if c_like && (b == 47) && (i + 1 < n) && (line[i + 1] == 42) {
+            flush_plain(line, text_start, i, plain, &mut out);
+            in_block.* = true;
+            text_start = i;
+            continue;
+        }
+        if (b == 34) || ((b == 39) && quote_ok(line, i, lang)) || ((b == 96) && ((lang == .TypeScript) || (lang == .Bash))) {
+            mut j := i + 1;
+            while (j < n) && (line[j] != b) {
+                if (line[j] == 92) && (lang != .Bash || (b == 34)) {
+                    j += 1;
+                }
+                j += 1;
+            }
+            end := (j + 1).min(n);
+            flush_plain(line, text_start, i, plain, &mut out);
+            out.push(span(line[i..end], string_st));
+            i = end;
+            text_start = i;
+            continue;
+        }
+        if (b >= 48) && (b <= 57) && ((i == 0) || !is_ident(line[i - 1])) {
+            mut j := i + 1;
+            while (j < n) && (is_ident(line[j]) || (line[j] == 46)) {
+                j += 1;
+            }
+            flush_plain(line, text_start, i, plain, &mut out);
+            out.push(span(line[i..j], number));
+            i = j;
+            text_start = i;
+            continue;
+        }
+        if is_ident(b) && ((i == 0) || !is_ident(line[i - 1])) {
+            mut j := i + 1;
+            while (j < n) && is_ident(line[j]) {
+                j += 1;
+            }
+            if is_keyword(lang, line[i..j]) {
+                flush_plain(line, text_start, i, plain, &mut out);
+                out.push(span(line[i..j], keyword));
+                text_start = j;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    flush_plain(line, text_start, n, plain, &mut out);
+    return out;
+}
+
+// `'` opens a string except where Rust/Grail use it for lifetimes: there only a char literal
+// closing within four bytes counts.
+fn quote_ok(line: &[u8], at: u64, lang: Lang) -> bool {
+    if (lang != .Rust) && (lang != .Grail) {
+        return lang != .Json;
+    }
+    end := (at + 5).min(line.len());
+    for k in at + 2..end {
+        if line[k] == 39 {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn flush_plain(line: &[u8], a: u64, b: u64, style: tui_term::Style, out: &mut StyledSpan[]) {
+    if b > a {
+        out.push(span(line[a..b], style));
+    }
+}
+
+// ---- code blocks (§3.7) ----
+
+struct Range {
+    start: u64,
+    end: u64
+}
+
+// Line ranges of `src`, without the `\n` and a trailing `\r`.
+fn line_ranges(src: &[u8]) -> Range[] {
+    mut out := Range[];
+    mut start: u64 = 0;
+    mut i: u64 = 0;
+    while i <= src.len() {
+        if (i == src.len()) || (src[i] == 10) {
+            mut end := i;
+            if (end > start) && (src[end - 1] == 13) {
+                end -= 1;
+            }
+            if (i < src.len()) || (start < src.len()) {
+                out.push(Range { start: start, end: end });
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// A code block: `n │ ` gutter (DarkGray), continuation rows `  ┊ `, wrapped and never clipped;
+// an empty block is `  · │ `.
+pub fn render_code(src: &[u8], lang: Lang, width: u64, out: &mut StyledLine[]) {
+    muted := tui_term::fg(tui_term::DARK_GRAY);
+    lines := line_ranges(src);
+    if lines.len() == 0 {
+        mut spans := StyledSpan[];
+        spans.push(span("  · │ ", muted));
+        out.push(StyledLine { spans: spans, fill: tui_term::RESET });
+        return;
+    }
+    digits := digits_of(lines.len());
+    mut cont_text := spaces(digits);
+    cont_text.append(" ┊ ");
+    cont := StyledSpan[span(&cont_text, muted)];
+    mut in_block := false;
+    for k, r in &lines {
+        mut gutter := pad_num(k + 1, digits);
+        gutter.append(" │ ");
+        first := StyledSpan[span(&gutter, muted)];
+        content := highlight_line(src[r.start..r.end], lang, tui_term::RESET, &mut in_block);
+        wrap_spans(&content, width, &first, &cont, tui_term::RESET, false, out);
+    }
+}
+
+// ---- unified diffs (§3.6) ----
+
+// `@@ -a[,b] +c[,d] @@`: (old start, old count, new start, new count).
+struct Hunk {
+    old: u64,
+    old_n: u64,
+    new: u64,
+    new_n: u64
+}
+
+fn parse_num(s: &[u8], at: &mut u64) -> u64 {
+    mut v: u64 = 0;
+    while (at.* < s.len()) && (s[at.*] >= 48) && (s[at.*] <= 57) {
+        v = v * 10 + (s[at.*] - 48).u64();
+        at.* += 1;
+    }
+    return v;
+}
+
+fn parse_hunk(line: &[u8]) -> Hunk? {
+    if !line.starts_with("@@ -") {
+        return None;
+    }
+    mut at: u64 = 4;
+    old := parse_num(line, &mut at);
+    mut old_n: u64 = 1;
+    if (at < line.len()) && (line[at] == 44) {
+        at += 1;
+        old_n = parse_num(line, &mut at);
+    }
+    if !line[at..line.len()].starts_with(" +") {
+        return None;
+    }
+    at += 2;
+    new := parse_num(line, &mut at);
+    mut new_n: u64 = 1;
+    if (at < line.len()) && (line[at] == 44) {
+        at += 1;
+        new_n = parse_num(line, &mut at);
+    }
+    return Some(Hunk { old: old, old_n: old_n, new: new, new_n: new_n });
+}
+
+fn is_hidden_diff_line(l: &[u8]) -> bool {
+    return l.starts_with("diff --git ") || l.starts_with("index ") || l.starts_with("--- ")
+        || l.starts_with("new file mode") || l.starts_with("deleted file mode") || l.starts_with("old mode")
+        || l.starts_with("new mode") || l.starts_with("similarity index") || l.starts_with("rename from")
+        || l.starts_with("rename to") || l.starts_with("*** Begin Patch") || l.starts_with("*** End Patch")
+        || l.starts_with("*** End of File") || (l == "@@");
+}
+
+// The path a file header names (`+++ b/path`, `*** Update File: path`), if this is one.
+fn file_header(l: &[u8]) -> u8[]? {
+    if l.starts_with("+++ ") {
+        mut p := l[4..l.len()];
+        if p.starts_with("b/") {
+            p = p[2..p.len()];
+        }
+        return Some(p.copy());
+    }
+    for prefix in ["*** Update File: ", "*** Add File: ", "*** Delete File: "] {
+        if l.starts_with(prefix) {
+            return Some(l[prefix.len()..l.len()].copy());
+        }
+    }
+    return None;
+}
+
+fn extension_lang(path: &[u8]) -> Lang {
+    mut dot := path.len();
+    for i in path.len() {
+        if path[i] == 46 {
+            dot = i;
+        } else if path[i] == 47 {
+            dot = path.len();
+        }
+    }
+    if dot >= path.len() {
+        return .Plain;
+    }
+    return lang_of(path[dot + 1..path.len()]);
+}
+
+// A unified diff: file paths (DarkGray), hunk headers (DarkGray), and rows with an
+// `old new │ m ` gutter (w = max(digits, 4)): `+` LightGreen bold on DIFF_ADDED_BG, `−` (U+2212)
+// LightRed bold on DIFF_REMOVED_BG, context ` ` DarkGray. Without hunk headers the gutter is just
+// `m `. Wrapped rows continue with `┊` in the marker column; row backgrounds fill the width; text is
+// highlighted by the file's extension, else Gray.
+pub fn render_diff(src: &[u8], width: u64, out: &mut StyledLine[]) {
+    muted := tui_term::fg(tui_term::DARK_GRAY);
+    lines := line_ranges(src);
+    mut has_hunks := false;
+    mut max_line: u64 = 0;
+    for r in &lines {
+        if let Some(h) = parse_hunk(src[r.start..r.end]) {
+            has_hunks = true;
+            max_line = max_line.max(h.old + h.old_n).max(h.new + h.new_n);
+        }
+    }
+    w := digits_of(max_line).max(4);
+    mut lang := Lang::Plain;
+    mut old: u64 = 0;
+    mut new: u64 = 0;
+    mut in_hunk := !has_hunks;
+    mut in_block := false;
+    for r in &lines {
+        l := src[r.start..r.end];
+        if let Some(path) = file_header(l) {
+            lang = extension_lang(&path);
+            out.push(StyledLine { spans: StyledSpan[span(&path, muted)], fill: tui_term::RESET });
+            continue;
+        }
+        if is_hidden_diff_line(l) {
+            continue;
+        }
+        if let Some(h) = parse_hunk(l) {
+            old = h.old;
+            new = h.new;
+            in_hunk = true;
+            in_block = false;
+            wrap_spans(&StyledSpan[span(l, muted)], width, &StyledSpan[], &StyledSpan[], tui_term::RESET, true, out);
+            continue;
+        }
+        if !in_hunk || (l.len() == 0) || (l[0] == 92) {
+            wrap_spans(&StyledSpan[span(l, muted)], width, &StyledSpan[], &StyledSpan[], tui_term::RESET, true, out);
+            continue;
+        }
+        mut bg := tui_term::RESET;
+        mut marker := span(" ", muted);
+        mut old_col := spaces(w);
+        mut new_col := spaces(w);
+        if l[0] == 43 {
+            bg = tui_term::DIFF_ADDED_BG;
+            marker = span("+", tui_term::Style { fg: tui_term::LIGHT_GREEN, bg: bg, attrs: tui_term::ATTR_BOLD });
+            new_col = pad_num(new, w);
+            new += 1;
+        } else if l[0] == 45 {
+            bg = tui_term::DIFF_REMOVED_BG;
+            marker = span("−", tui_term::Style { fg: tui_term::LIGHT_RED, bg: bg, attrs: tui_term::ATTR_BOLD });
+            old_col = pad_num(old, w);
+            old += 1;
+        } else {
+            old_col = pad_num(old, w);
+            new_col = pad_num(new, w);
+            old += 1;
+            new += 1;
+        }
+        row_muted := tui_term::Style { fg: tui_term::DARK_GRAY, bg: bg, attrs: 0 };
+        mut first := StyledSpan[];
+        mut cont := StyledSpan[];
+        if has_hunks {
+            mut g := old_col;
+            g.push(32);
+            g.append(&new_col);
+            g.append(" │ ");
+            first.push(span(&g, row_muted));
+            mut c := spaces(w * 2 + 1);
+            c.append(" │ ");
+            cont.push(span(&c, row_muted));
+        }
+        first.push(marker);
+        first.push(span(" ", row_muted));
+        cont.push(span("┊ ", row_muted));
+        mut content := StyledSpan[];
+        if lang == .Plain {
+            content.push(span(l[1..l.len()], tui_term::Style { fg: tui_term::GRAY, bg: bg, attrs: 0 }));
+        } else {
+            content = highlight_line(l[1..l.len()], lang, bg, &mut in_block);
+        }
+        wrap_spans(&content, width, &first, &cont, bg, false, out);
+    }
+}
+
+// ---- tables (§3.9) ----
+
+pub enum Align: u8 {
+    Left = 0,
+    Center = 1,
+    Right = 2
+}
+
+// Splits a table row on unescaped `|`, without the outer pipes; cells are trimmed.
+fn table_cells(line: &[u8]) -> u8[][] {
+    mut t := line.trim();
+    if t.starts_with("|") {
+        t = t[1..t.len()];
+    }
+    if t.ends_with("|") && !t.ends_with("\\|") {
+        t = t[0..t.len() - 1];
+    }
+    mut out := u8[][];
+    mut cur := u8[];
+    mut i: u64 = 0;
+    while i < t.len() {
+        if (t[i] == 92) && (i + 1 < t.len()) && (t[i + 1] == 124) {
+            cur.push(124);
+            i += 2;
+            continue;
+        }
+        if t[i] == 124 {
+            out.push(cur.trim().copy());
+            cur.clear();
+        } else {
+            cur.push(t[i]);
+        }
+        i += 1;
+    }
+    out.push(cur.trim().copy());
+    return out;
+}
+
+fn separator_aligns(line: &[u8]) -> Align[]? {
+    if line.find("-").is_none() {
+        return None;
+    }
+    mut out := Align[];
+    for c in table_cells(line) {
+        if c.len() == 0 {
+            return None;
+        }
+        for b in &c {
+            if (b != 45) && (b != 58) {
+                return None;
+            }
+        }
+        left := c[0] == 58;
+        right := c[c.len() - 1] == 58;
+        if left && right {
+            out.push(.Center);
+        } else if right {
+            out.push(.Right);
+        } else {
+            out.push(.Left);
+        }
+    }
+    return Some(out);
+}
+
+fn rule_line(widths: &u64[], left: &[u8], mid: &[u8], right: &[u8]) -> StyledLine {
+    mut t := left.copy();
+    for k, w in widths {
+        if k > 0 {
+            t.append(mid);
+        }
+        for _ in w + 2 {
+            t.append("─");
+        }
+    }
+    t.append(right);
+    return StyledLine { spans: StyledSpan[span(&t, tui_term::fg(tui_term::DARK_GRAY))], fill: tui_term::RESET };
+}
+
+// Box-drawn table with fitted column widths (cells wrap inside their column); too narrow for
+// three cells a column, it stacks as `Header: value` blocks.
+fn render_table(rows: &u8[][][], aligns: &Align[], width: u64, base: tui_term::Style, ctx: &mut Ctx) {
+    ncols := rows[0].len();
+    mut cells := StyledSpan[][][];
+    mut natural := u64[0; ncols];
+    for ri, row in rows {
+        mut rc := StyledSpan[][];
+        for c in 0..ncols {
+            mut st := base;
+            if ri == 0 {
+                st.attrs = st.attrs | tui_term::ATTR_BOLD;
+            }
+            mut text := u8[];
+            if c < row.len() {
+                text = row[c].copy();
+            }
+            spans := parse_inline(&text, st, &mut ctx.out.links, ctx.link_base);
+            natural[c] = natural[c].max(spans_width(&spans)).max(1);
+            rc.push(spans);
+        }
+        cells.push(rc);
+    }
+    chrome := 3 * ncols + 1;
+    mut widths := natural.copy();
+    mut total: u64 = chrome;
+    for c in ncols {
+        total += natural[c];
+    }
+    if total > width {
+        if width < chrome + 3 * ncols {
+            render_stacked(&cells, width, ctx);
+            return;
+        }
+        // The largest per-column cap whose capped widths still fit.
+        avail := width - chrome;
+        mut lo: u64 = 1;
+        mut hi: u64 = avail;
+        while lo < hi {
+            mid := (lo + hi + 1) / 2;
+            mut sum: u64 = 0;
+            for w in &natural {
+                sum += w.min(mid);
+            }
+            if sum <= avail {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        for c in ncols {
+            widths[c] = natural[c].min(lo);
+        }
+    }
+    rule := tui_term::fg(tui_term::DARK_GRAY);
+    ctx.out.lines.push(rule_line(&widths, "┌", "┬", "┐"));
+    for ri, row in &cells {
+        mut wrapped := StyledLine[][];
+        mut height: u64 = 1;
+        for c in ncols {
+            mut ls := StyledLine[];
+            wrap_spans(&row[c], widths[c], &StyledSpan[], &StyledSpan[], tui_term::RESET, true, &mut ls);
+            height = height.max(ls.len());
+            wrapped.push(ls);
+        }
+        for h in height {
+            mut spans := StyledSpan[span("│ ", rule)];
+            for c in ncols {
+                if c > 0 {
+                    spans.push(span(" │ ", rule));
+                }
+                mut cell_w: u64 = 0;
+                mut parts := StyledSpan[];
+                if h < wrapped[c].len() {
+                    cell_w = wrapped[c][h].width();
+                    parts = copy_spans(&wrapped[c][h].spans);
+                }
+                gap := widths[c] - widths[c].min(cell_w);
+                mut left: u64 = 0;
+                mut align := Align::Left;
+                if c < aligns.len() {
+                    align = aligns[c];
+                }
+                if align == .Right {
+                    left = gap;
+                } else if align == .Center {
+                    left = gap / 2;
+                }
+                if left > 0 {
+                    spans.push(span(&spaces(left), tui_term::PLAIN));
+                }
+                for p in parts {
+                    spans.push(p);
+                }
+                if gap - left > 0 {
+                    spans.push(span(&spaces(gap - left), tui_term::PLAIN));
+                }
+            }
+            spans.push(span(" │", rule));
+            ctx.out.lines.push(StyledLine { spans: spans, fill: tui_term::RESET });
+        }
+        if (ri == 0) && (cells.len() > 1) {
+            ctx.out.lines.push(rule_line(&widths, "├", "┼", "┤"));
+        }
+    }
+    ctx.out.lines.push(rule_line(&widths, "└", "┴", "┘"));
+}
+
+fn render_stacked(cells: &StyledSpan[][][], width: u64, ctx: &mut Ctx) {
+    for ri in 1..cells.len() {
+        if ri > 1 {
+            ctx.out.lines.push(StyledLine::empty());
+        }
+        for c in cells[ri].len() {
+            mut content := copy_spans(&cells[0][c]);
+            content.push(span(": ", tui_term::PLAIN));
+            for s in &cells[ri][c] {
+                content.push(StyledSpan { text: s.text.copy(), style: s.style, link: s.link });
+            }
+            wrap_spans(&content, width, &StyledSpan[], &StyledSpan[], tui_term::RESET, true, &mut ctx.out.lines);
+        }
+    }
+}
+
+// ---- blocks (§3.9) ----
+
+struct Ctx {
+    out: Rendered,
+    link_base: u32,
+    width: u64,
+    base: tui_term::Style,
+    keep_breaks: bool,
+    gap: bool
+}
+
+impl Ctx {
+    // One blank row between blocks, none before the first.
+    fn begin_block(&mut self) {
+        if self.gap {
+            self.out.lines.push(StyledLine::empty());
+        }
+        self.gap = true;
+    }
+}
+
+fn indent_of(l: &[u8]) -> u64 {
+    mut i: u64 = 0;
+    while (i < l.len()) && (l[i] == 32) {
+        i += 1;
+    }
+    return i;
+}
+
+fn is_blank(l: &[u8]) -> bool {
+    return l.trim().len() == 0;
+}
+
+// A fence (```` ``` ```` or `~~~`, three or more) and its length.
+fn fence_of(l: &[u8]) -> u64 {
+    t := l[indent_of(l).min(3)..l.len()];
+    if (t.len() < 3) || ((t[0] != 96) && (t[0] != 126)) {
+        return 0;
+    }
+    k := run_len(t, 0, t[0]);
+    if k < 3 {
+        return 0;
+    }
+    return k;
+}
+
+fn is_rule(l: &[u8]) -> bool {
+    t := l.trim();
+    if t.len() < 3 {
+        return false;
+    }
+    c := t[0];
+    if (c != 45) && (c != 42) && (c != 95) {
+        return false;
+    }
+    mut count: u64 = 0;
+    for b in t {
+        if b == c {
+            count += 1;
+        } else if b != 32 {
+            return false;
+        }
+    }
+    return count >= 3;
+}
+
+fn heading_level(l: &[u8]) -> u64 {
+    k := run_len(l, 0, 35);
+    if (k >= 1) && (k <= 6) && ((k == l.len()) || (l[k] == 32)) {
+        return k;
+    }
+    return 0;
+}
+
+// A list item: (indent, marker width, ordered number or 0 for bullets), marker width 0 if none.
+struct Item {
+    indent: u64,
+    content: u64,
+    number: u64,
+    ordered: bool
+}
+
+fn list_item(l: &[u8]) -> Item? {
+    ind := indent_of(l);
+    if ind >= l.len() {
+        return None;
+    }
+    c := l[ind];
+    if ((c == 45) || (c == 42) || (c == 43)) && (ind + 1 < l.len()) && (l[ind + 1] == 32) {
+        return Some(Item { indent: ind, content: ind + 2, number: 0, ordered: false });
+    }
+    mut j := ind;
+    while (j < l.len()) && (l[j] >= 48) && (l[j] <= 57) && (j - ind < 9) {
+        j += 1;
+    }
+    if (j > ind) && (j + 1 < l.len()) && ((l[j] == 46) || (l[j] == 41)) && (l[j + 1] == 32) {
+        mut at := ind;
+        num := parse_num(l, &mut at);
+        return Some(Item { indent: ind, content: j + 2, number: num, ordered: true });
+    }
+    return None;
+}
+
+fn quote_depth(l: &[u8]) -> u64 {
+    mut i := indent_of(l).min(3);
+    mut depth: u64 = 0;
+    while (i < l.len()) && (l[i] == 62) {
+        depth += 1;
+        i += 1;
+        while (i < l.len()) && (l[i] == 32) {
+            i += 1;
+        }
+    }
+    return depth;
+}
+
+fn strip_quote(l: &[u8]) -> &[u8] {
+    mut i := indent_of(l).min(3);
+    while (i < l.len()) && (l[i] == 62) {
+        i += 1;
+        if (i < l.len()) && (l[i] == 32) {
+            i += 1;
+        }
+    }
+    return l[i..l.len()];
+}
+
+fn starts_block(l: &[u8]) -> bool {
+    return (fence_of(l) > 0) || (heading_level(l) > 0) || is_rule(l) || (quote_depth(l) > 0) || list_item(l).is_some();
+}
+
+// Appends `line` to a paragraph being joined: soft breaks are spaces (kept as newlines for user
+// messages); a line ending in two spaces or `\` is a hard break.
+fn join_line(buf: &mut u8[], line: &[u8], keep_breaks: bool) {
+    if buf.len() != 0 {
+        if keep_breaks || buf.ends_with("  ") || buf.ends_with("\\") {
+            while buf.ends_with(" ") || buf.ends_with("\\") {
+                buf.pop();
+            }
+            buf.push(10);
+        } else {
+            buf.push(32);
+        }
+    }
+    buf.append(line.trim_start());
+}
+
+fn render_paragraph(text: &[u8], style: tui_term::Style, first: &StyledSpan[], cont: &StyledSpan[], ctx: &mut Ctx) {
+    spans := parse_inline(text, style, &mut ctx.out.links, ctx.link_base);
+    wrap_spans(&spans, ctx.width, first, cont, tui_term::RESET, true, &mut ctx.out.lines);
+}
+
+fn render_blocks(src: &[u8], ctx: &mut Ctx) {
+    lines := line_ranges(src);
+    accent := tui_term::BORG_ORANGE_HOVER;
+    marker_style := tui_term::fg_attrs(accent, tui_term::ATTR_BOLD);
+    mut counters := u64[0; 8];
+    mut i: u64 = 0;
+    n := lines.len();
+    while i < n {
+        l := src[lines[i].start..lines[i].end];
+        if is_blank(l) {
+            i += 1;
+            continue;
+        }
+        fence := fence_of(l);
+        if fence > 0 {
+            fc := l[indent_of(l)];
+            info := l[indent_of(l) + fence..l.len()].trim();
+            mut word_end: u64 = 0;
+            while (word_end < info.len()) && (info[word_end] != 32) {
+                word_end += 1;
+            }
+            mut name := info[0..word_end];
+            if let Some(colon) = name.find(":") {
+                name = name[0..colon];
+            }
+            mut body := u8[];
+            mut j := i + 1;
+            while j < n {
+                bl := src[lines[j].start..lines[j].end];
+                if (fence_of(bl) >= fence) && (bl.trim()[0] == fc) && (bl.trim().len() == run_len(bl.trim(), 0, fc)) {
+                    break;
+                }
+                if body.len() != 0 || (j > i + 1) {
+                    body.push(10);
+                }
+                body.append(bl);
+                j += 1;
+            }
+            ctx.begin_block();
+            lower := name.to_lower();
+            if (lower == "diff") || (lower == "patch") || (lower == "udiff") {
+                render_diff(&body, ctx.width, &mut ctx.out.lines);
+            } else {
+                render_code(&body, lang_of(name), ctx.width, &mut ctx.out.lines);
+            }
+            i = j + 1;
+            continue;
+        }
+        level := heading_level(l);
+        if level > 0 {
+            mut attrs := tui_term::ATTR_ITALIC;
+            if level == 1 {
+                attrs = tui_term::ATTR_BOLD | tui_term::ATTR_UNDERLINE;
+            } else if level == 2 {
+                attrs = tui_term::ATTR_BOLD;
+            } else if level == 3 {
+                attrs = tui_term::ATTR_BOLD | tui_term::ATTR_ITALIC;
+            }
+            whole := l[level..l.len()].trim();
+            mut end := whole.len();
+            while (end > 0) && (whole[end - 1] == 35) {
+                end -= 1;
+            }
+            text := whole[0..end];
+            ctx.begin_block();
+            render_paragraph(text.trim_end(), tui_term::Style { fg: accent, bg: ctx.base.bg, attrs: attrs }, &StyledSpan[], &StyledSpan[], ctx);
+            i += 1;
+            continue;
+        }
+        if is_rule(l) {
+            ctx.begin_block();
+            mut t := u8[];
+            for _ in ctx.width.min(48) {
+                t.append("─");
+            }
+            ctx.out.lines.push(StyledLine { spans: StyledSpan[span(&t, tui_term::fg(tui_term::DARK_GRAY))], fill: tui_term::RESET });
+            i += 1;
+            continue;
+        }
+        if (i + 1 < n) && (l.find("|").is_some()) {
+            if let Some(aligns) = separator_aligns(src[lines[i + 1].start..lines[i + 1].end]) {
+                mut rows := u8[][][];
+                rows.push(table_cells(l));
+                mut j := i + 2;
+                while j < n {
+                    rl := src[lines[j].start..lines[j].end];
+                    if is_blank(rl) || rl.find("|").is_none() {
+                        break;
+                    }
+                    rows.push(table_cells(rl));
+                    j += 1;
+                }
+                ctx.begin_block();
+                render_table(&rows, &aligns, ctx.width, ctx.base, ctx);
+                i = j;
+                continue;
+            }
+        }
+        depth := quote_depth(l);
+        if depth > 0 {
+            ctx.begin_block();
+            mut j := i;
+            mut gutter := u8[];
+            for _ in depth {
+                gutter.append("│ ");
+            }
+            prefix := StyledSpan[span(&gutter, tui_term::fg(accent))];
+            quote_style := tui_term::Style { fg: tui_term::GRAY, bg: ctx.base.bg, attrs: tui_term::ATTR_ITALIC };
+            mut para := u8[];
+            while (j < n) && (quote_depth(src[lines[j].start..lines[j].end]) == depth) {
+                inner := strip_quote(src[lines[j].start..lines[j].end]);
+                if is_blank(inner) {
+                    if para.len() != 0 {
+                        render_paragraph(&para, quote_style, &prefix, &prefix, ctx);
+                        para.clear();
+                        ctx.out.lines.push(StyledLine { spans: copy_spans(&prefix), fill: tui_term::RESET });
+                    }
+                } else {
+                    join_line(&mut para, inner, ctx.keep_breaks);
+                }
+                j += 1;
+            }
+            if para.len() != 0 {
+                render_paragraph(&para, quote_style, &prefix, &prefix, ctx);
+            }
+            i = j;
+            continue;
+        }
+        if list_item(l).is_some() {
+            ctx.begin_block();
+            for d in 8 {
+                counters[d] = 0;
+            }
+            mut j := i;
+            while j < n {
+                il := src[lines[j].start..lines[j].end];
+                let Some(item) = list_item(il) else {
+                    break;
+                };
+                d := (item.indent / 2).min(7);
+                mut marker := u8[];
+                if item.ordered {
+                    if counters[d] == 0 {
+                        counters[d] = item.number;
+                    } else {
+                        counters[d] += 1;
+                    }
+                    tui_term::push_dec(&mut marker, counters[d]);
+                    marker.append(". ");
+                } else {
+                    marker.append("• ");
+                }
+                for k in d + 1..8 {
+                    counters[k] = 0;
+                }
+                mut text := il[item.content..il.len()].copy();
+                j += 1;
+                // Lazy continuation lines belong to the item.
+                while j < n {
+                    cl := src[lines[j].start..lines[j].end];
+                    if is_blank(cl) || starts_block(cl) {
+                        break;
+                    }
+                    join_line(&mut text, cl, ctx.keep_breaks);
+                    j += 1;
+                }
+                ind := spaces(2 * d);
+                mut first := StyledSpan[span(&ind, tui_term::PLAIN), span(&marker, marker_style)];
+                mut cont_pad := spaces(2 * d);
+                cont_pad.append(&spaces(tui_term::text_width(&marker)));
+                cont := StyledSpan[span(&cont_pad, tui_term::PLAIN)];
+                if ind.len() == 0 {
+                    first.remove(0);
+                }
+                render_paragraph(&text, ctx.base, &first, &cont, ctx);
+                // A blank line between items keeps the list going (loose list).
+                if (j + 1 < n) && is_blank(src[lines[j].start..lines[j].end]) && list_item(src[lines[j + 1].start..lines[j + 1].end]).is_some() {
+                    j += 1;
+                }
+            }
+            i = j;
+            continue;
+        }
+        // Paragraph.
+        mut para := u8[];
+        mut j := i;
+        while j < n {
+            pl := src[lines[j].start..lines[j].end];
+            if is_blank(pl) || ((j > i) && starts_block(pl)) {
+                break;
+            }
+            if (j + 1 < n) && pl.find("|").is_some() && separator_aligns(src[lines[j + 1].start..lines[j + 1].end]).is_some() && (j > i) {
+                break;
+            }
+            join_line(&mut para, pl, ctx.keep_breaks);
+            j += 1;
+        }
+        ctx.begin_block();
+        render_paragraph(&para, ctx.base, &StyledSpan[], &StyledSpan[], ctx);
+        i = j;
+    }
+}
+
+// Renders a whole markdown document at `width` cells. `keep_line_breaks` is for user messages,
+// whose single line breaks are kept.
+pub fn render_markdown(src: &[u8], width: u64, base: tui_term::Style, keep_line_breaks: bool) -> Rendered {
+    mut ctx := Ctx { out: Rendered::new(), link_base: 0, width: width.max(1), base: base, keep_breaks: keep_line_breaks, gap: false };
+    render_blocks(src, &mut ctx);
+    return ctx.out;
+}
+
+// ---- streaming ----
+
+// Markdown that grows by deltas. Blocks that are finished (followed by a blank line outside a code
+// fence) are rendered once into `stable`; each `update` re-renders only the text after the last
+// finished block into `tail`. Draw `stable.lines` then `tail.lines`; link ids are global across
+// both. A width change re-renders everything (the cache key is the width).
+pub struct MarkdownStream {
+    pub source: u8[],
+    pub stable: Rendered,
+    pub tail: Rendered,
+    stable_end: u64,
+    width: u64,
+    base: tui_term::Style,
+    keep_breaks: bool
+}
+
+impl MarkdownStream {
+    pub fn new(width: u64, base: tui_term::Style, keep_line_breaks: bool) -> MarkdownStream {
+        return MarkdownStream { source: u8[], stable: Rendered::new(), tail: Rendered::new(), stable_end: 0, width: width.max(1), base: base, keep_breaks: keep_line_breaks };
+    }
+
+    pub fn push(&mut self, delta: &[u8]) {
+        self.source.append(delta);
+    }
+
+    pub fn set_width(&mut self, width: u64) {
+        if width.max(1) != self.width {
+            self.width = width.max(1);
+            self.stable = Rendered::new();
+            self.stable_end = 0;
+        }
+    }
+
+    pub fn line_count(&self) -> u64 {
+        return self.stable.lines.len() + self.tail.lines.len();
+    }
+
+    // Offset after the last blank line that is outside a fence, at or after `stable_end`.
+    fn boundary(&self) -> u64 {
+        s := self.source[..];
+        mut fence: u64 = 0;
+        mut fence_char: u8 = 0;
+        mut last := self.stable_end;
+        mut at := self.stable_end;
+        while at < s.len() {
+            mut end := at;
+            while (end < s.len()) && (s[end] != 10) {
+                end += 1;
+            }
+            if end == s.len() {
+                break;
+            }
+            l := s[at..end];
+            f := fence_of(l);
+            if fence == 0 {
+                if f > 0 {
+                    fence = f;
+                    fence_char = l.trim()[0];
+                } else if is_blank(l) {
+                    last = end + 1;
+                }
+            } else if (f >= fence) && (l.trim()[0] == fence_char) && (l.trim().len() == f) {
+                fence = 0;
+            }
+            at = end + 1;
+        }
+        return last;
+    }
+
+    pub fn update(&mut self) {
+        b := self.boundary();
+        if b > self.stable_end {
+            mut ctx := Ctx { out: self.stable.replace(Rendered::new()), link_base: 0, width: self.width, base: self.base, keep_breaks: self.keep_breaks, gap: false };
+            ctx.gap = ctx.out.lines.len() != 0;
+            render_blocks(self.source[self.stable_end..b], &mut ctx);
+            self.stable = ctx.out;
+            self.stable_end = b;
+        }
+        mut ctx := Ctx { out: Rendered::new(), link_base: self.stable.links.len().u32(), width: self.width, base: self.base, keep_breaks: self.keep_breaks, gap: self.stable.lines.len() != 0 };
+        render_blocks(self.source[self.stable_end..self.source.len()], &mut ctx);
+        self.tail = ctx.out;
+    }
+}

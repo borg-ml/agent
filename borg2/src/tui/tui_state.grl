@@ -1,0 +1,703 @@
+module tui_state;
+use tui_term;
+
+// TUI state as disjoint values (tui_capture_contract.md §0.1, §0.2): the composer, the viewport
+// with its per-frame hit map, the overlay stack, the hover target, the stream pulse and the dirty
+// regions. Each mutation reports the one region it changed, so a frame redraws only those and an
+// unchanged region costs zero bytes. Nothing here runs on a timer: the pulse asks to be woken only
+// while something animates.
+
+// ---- dirty regions ----
+
+pub const DIRTY_STATUS: u8 = 1;
+pub const DIRTY_TRANSCRIPT: u8 = 2;
+pub const DIRTY_COMPOSER: u8 = 4;
+pub const DIRTY_OVERLAY: u8 = 8;
+pub const DIRTY_CURSOR: u8 = 16;
+pub const DIRTY_FULL_REDRAW: u8 = 32;
+
+pub struct DirtyRegions {
+    pub bits: u8
+}
+
+impl DirtyRegions {
+    pub fn clean() -> DirtyRegions {
+        return DirtyRegions { bits: 0 };
+    }
+    pub fn mark(&mut self, regions: u8) {
+        self.bits = self.bits | regions;
+    }
+    // A full redraw implies every region.
+    pub fn has(&self, region: u8) -> bool {
+        return ((self.bits & region) != 0) || ((self.bits & DIRTY_FULL_REDRAW) != 0);
+    }
+    pub fn is_clean(&self) -> bool {
+        return self.bits == 0;
+    }
+    // The regions to draw this frame; the set is clean afterwards.
+    pub fn take(&mut self) -> DirtyRegions {
+        out := DirtyRegions { bits: self.bits };
+        self.bits = 0;
+        return out;
+    }
+}
+
+// ---- composer ----
+
+pub enum AttachmentKind: u8 {
+    Image = 0,
+    PastedText = 1
+}
+
+// An attachment behind a `[Image N]` / `[Pasted Text N]` token in the composer text.
+pub struct Attachment {
+    pub kind: AttachmentKind,
+    pub number: u32,
+    pub data: u8[]
+}
+
+// Where a token sits in the composer text, byte range `[start, end)`.
+pub struct PasteMarker {
+    pub start: u64,
+    pub end: u64,
+    pub attachment: u64
+}
+
+// Pasted text longer than this collapses into a `[Pasted Text N]` token (§3.11).
+pub const PASTE_COLLAPSE_CHARS: u64 = 1000;
+pub const HISTORY_LIMIT: u64 = 200;
+
+pub struct ComposerState {
+    pub text: u8[],
+    // Byte offset, always on a grapheme boundary.
+    pub cursor: u64,
+    pub history: u8[][],
+    // Index into `history` while recalling, with the unsent draft stashed.
+    pub history_index: u64?,
+    pub draft: u8[],
+    // In text order.
+    pub markers: PasteMarker[],
+    pub attachments: Attachment[],
+    // Numbering continues across restore, so it is state rather than derived.
+    pub next_image: u32,
+    pub next_paste: u32,
+    // The dictation button pulses while recording (30 fps only then).
+    pub dictation_pulse: bool
+}
+
+fn is_continuation(b: u8) -> bool {
+    return (b & 192) == 128;
+}
+
+// Whether the code point at `at` attaches to the previous one (combining mark, ZWJ, VS).
+fn attaches(text: &[u8], at: u64) -> bool {
+    if at >= text.len() {
+        return false;
+    }
+    d := tui_term::decode_utf8(text, at);
+    return (d.len != 0) && (d.cp >= 768) && (tui_term::char_width(d.cp) == 0);
+}
+
+impl ComposerState {
+    pub fn new() -> ComposerState {
+        return ComposerState {
+            text: u8[],
+            cursor: 0,
+            history: u8[][],
+            history_index: None,
+            draft: u8[],
+            markers: PasteMarker[],
+            attachments: Attachment[],
+            next_image: 1,
+            next_paste: 1,
+            dictation_pulse: false
+        };
+    }
+
+    pub fn is_empty(&self) -> bool {
+        return self.text.len() == 0;
+    }
+
+    // The grapheme boundary after `at`: one code point plus any marks attached to it.
+    pub fn next_boundary(&self, at: u64) -> u64 {
+        n := self.text.len();
+        if at >= n {
+            return n;
+        }
+        mut i := at + 1;
+        while (i < n) && is_continuation(self.text[i]) {
+            i += 1;
+        }
+        while attaches(&self.text, i) {
+            i += 1;
+            while (i < n) && is_continuation(self.text[i]) {
+                i += 1;
+            }
+        }
+        return i;
+    }
+
+    // The grapheme boundary before `at`.
+    pub fn prev_boundary(&self, at: u64) -> u64 {
+        mut i := at;
+        loop {
+            if i == 0 {
+                return 0;
+            }
+            i -= 1;
+            while (i > 0) && is_continuation(self.text[i]) {
+                i -= 1;
+            }
+            if !attaches(&self.text, i) {
+                return i;
+            }
+        }
+    }
+
+    pub fn move_left(&mut self) -> bool {
+        to := self.prev_boundary(self.cursor);
+        changed := to != self.cursor;
+        self.cursor = to;
+        return changed;
+    }
+
+    pub fn move_right(&mut self) -> bool {
+        to := self.next_boundary(self.cursor);
+        changed := to != self.cursor;
+        self.cursor = to;
+        return changed;
+    }
+
+    // Shifts markers at or after `at` by an insertion of `n` bytes.
+    fn shift_markers(&mut self, at: u64, n: u64) {
+        for i in self.markers.len() {
+            if self.markers[i].start >= at {
+                self.markers[i].start += n;
+                self.markers[i].end += n;
+            }
+        }
+    }
+
+    pub fn insert(&mut self, s: &[u8]) {
+        at := self.cursor;
+        mut out := self.text[0..at].copy();
+        out.append(s);
+        out.append(self.text[at..self.text.len()]);
+        self.text = out;
+        self.cursor = at + s.len();
+        self.shift_markers(at, s.len());
+        self.history_index = None;
+    }
+
+    // Removes `[lo, hi)`, together with every token it touches and the token's attachment.
+    fn remove_range(&mut self, lo0: u64, hi0: u64) {
+        mut lo := lo0;
+        mut hi := hi0;
+        mut k: u64 = 0;
+        while k < self.markers.len() {
+            m := self.markers[k];
+            if (m.start < hi) && (m.end > lo) {
+                lo = lo.min(m.start);
+                hi = hi.max(m.end);
+                self.markers.remove(k);
+                self.drop_attachment(m.attachment);
+                k = 0;
+                continue;
+            }
+            k += 1;
+        }
+        mut out := self.text[0..lo].copy();
+        out.append(self.text[hi..self.text.len()]);
+        self.text = out;
+        n := hi - lo;
+        for i in self.markers.len() {
+            if self.markers[i].start >= hi {
+                self.markers[i].start -= n;
+                self.markers[i].end -= n;
+            }
+        }
+        if self.cursor >= hi {
+            self.cursor -= n;
+        } else if self.cursor > lo {
+            self.cursor = lo;
+        }
+        self.history_index = None;
+    }
+
+    fn drop_attachment(&mut self, index: u64) {
+        self.attachments.remove(index);
+        for i in self.markers.len() {
+            if self.markers[i].attachment > index {
+                self.markers[i].attachment -= 1;
+            }
+        }
+    }
+
+    // Backspace: the grapheme before the cursor, or the whole token whose end the cursor is at.
+    pub fn backspace(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        self.remove_range(self.prev_boundary(self.cursor), self.cursor);
+        return true;
+    }
+
+    pub fn delete_forward(&mut self) -> bool {
+        if self.cursor >= self.text.len() {
+            return false;
+        }
+        self.remove_range(self.cursor, self.next_boundary(self.cursor));
+        return true;
+    }
+
+    // Ctrl+W / Alt+Backspace: whitespace before the cursor, then the word before that.
+    pub fn delete_word_back(&mut self) -> bool {
+        mut i := self.cursor;
+        while (i > 0) && (self.text[i - 1] == 32) {
+            i -= 1;
+        }
+        while (i > 0) && (self.text[i - 1] != 32) && (self.text[i - 1] != 10) {
+            i -= 1;
+        }
+        if i == self.cursor {
+            return false;
+        }
+        self.remove_range(i, self.cursor);
+        return true;
+    }
+
+    fn insert_token(&mut self, kind: AttachmentKind, data: u8[]) {
+        mut label := u8[];
+        mut number: u32 = 0;
+        if kind == .Image {
+            label.append("[Image ");
+            number = self.next_image;
+            self.next_image += 1;
+        } else {
+            label.append("[Pasted Text ");
+            number = self.next_paste;
+            self.next_paste += 1;
+        }
+        tui_term::push_dec(&mut label, number.u64());
+        label.push(93);
+        at := self.cursor;
+        self.insert(&label);
+        self.attachments.push(Attachment { kind: kind, number: number, data: data });
+        mut k: u64 = 0;
+        while (k < self.markers.len()) && (self.markers[k].start < at) {
+            k += 1;
+        }
+        self.markers.insert(k, PasteMarker { start: at, end: at + label.len(), attachment: self.attachments.len() - 1 });
+    }
+
+    // Bracketed or clipboard paste: inline when short, else a `[Pasted Text N]` token.
+    pub fn paste(&mut self, data: u8[]) {
+        if data.char_count() > PASTE_COLLAPSE_CHARS {
+            self.insert_token(.PastedText, data);
+        } else {
+            self.insert(&data);
+        }
+    }
+
+    pub fn attach_image(&mut self, data: u8[]) {
+        self.insert_token(.Image, data);
+    }
+
+    // The text to send: `[Pasted Text N]` tokens expanded to what was pasted, `[Image N]` tokens
+    // kept (their attachments go through `take_attachments`). The raw text is recorded in history
+    // and the composer is empty afterwards.
+    pub fn submit(&mut self) -> u8[] {
+        mut sent := u8[];
+        mut at: u64 = 0;
+        for m in &self.markers {
+            if self.attachments[m.attachment].kind == .PastedText {
+                sent.append(self.text[at..m.start]);
+                sent.append(&self.attachments[m.attachment].data);
+                at = m.end;
+            }
+        }
+        sent.append(self.text[at..self.text.len()]);
+        text := self.text.replace(u8[]);
+        if text.len() != 0 {
+            if self.history.len() == HISTORY_LIMIT {
+                self.history.remove(0);
+            }
+            self.history.push(text);
+        }
+        self.cursor = 0;
+        self.markers.clear();
+        self.history_index = None;
+        return sent;
+    }
+
+    pub fn take_attachments(&mut self) -> Attachment[] {
+        return self.attachments.replace(Attachment[]);
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+        self.markers.clear();
+        self.attachments.clear();
+        self.history_index = None;
+    }
+
+    // Up through history: the draft is stashed on the first step.
+    pub fn history_prev(&mut self) -> bool {
+        n := self.history.len();
+        if n == 0 {
+            return false;
+        }
+        mut idx := n;
+        match &self.history_index {
+            Some(i) => { idx = i; },
+            None => { self.draft = self.text.copy(); }
+        }
+        if idx == 0 {
+            return false;
+        }
+        idx -= 1;
+        self.set_recalled(idx);
+        return true;
+    }
+
+    pub fn history_next(&mut self) -> bool {
+        let Some(r) = &self.history_index else {
+            return false;
+        };
+        i := r;
+        if i + 1 < self.history.len() {
+            self.set_recalled(i + 1);
+        } else {
+            self.text = self.draft.replace(u8[]);
+            self.cursor = self.text.len();
+            self.history_index = None;
+        }
+        return true;
+    }
+
+    fn set_recalled(&mut self, idx: u64) {
+        self.text = self.history[idx].copy();
+        self.cursor = self.text.len();
+        self.markers.clear();
+        self.history_index = Some(idx);
+    }
+}
+
+// ---- overlays and hover ----
+
+// A picker's cursor and typed filter.
+pub struct Picker {
+    pub selected: u32,
+    pub filter: u8[]
+}
+
+impl Picker {
+    pub fn new() -> Picker {
+        return Picker { selected: 0, filter: u8[] };
+    }
+}
+
+pub enum OverlayModal {
+    None,
+    // Pending approval request id.
+    ApprovalModal(u64),
+    UndoModal(Picker),
+    SessionPicker(Picker),
+    ModelPicker(Picker),
+    CommandPalette(Picker),
+    PairingQrModal,
+    TeamDrawer,
+    HelpModal
+}
+
+// The overlay stack: the top owns the keyboard and Esc pops it.
+pub struct OverlayStack {
+    pub items: OverlayModal[]
+}
+
+impl OverlayStack {
+    pub fn new() -> OverlayStack {
+        return OverlayStack { items: OverlayModal[] };
+    }
+    pub fn is_open(&self) -> bool {
+        return self.items.len() != 0;
+    }
+    pub fn push(&mut self, overlay: OverlayModal) {
+        self.items.push(overlay);
+    }
+    pub fn pop(&mut self) -> OverlayModal {
+        return self.items.pop() ?? OverlayModal::None;
+    }
+}
+
+pub enum HoverTarget {
+    None,
+    StatusItem(u8),
+    ToolCard(u64),
+    Link(u32),
+    Scrollbar,
+    CopyButton(u64)
+}
+
+// ---- viewport ----
+
+pub struct Rect {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16
+}
+
+impl Rect {
+    pub fn contains(&self, x: u16, y: u16) -> bool {
+        return (x >= self.x) && (y >= self.y) && (x.u64() < self.x.u64() + self.w.u64()) && (y.u64() < self.y.u64() + self.h.u64());
+    }
+}
+
+pub struct HitRegion {
+    pub rect: Rect,
+    pub target: HoverTarget
+}
+
+// A point in transcript content: absolute line and display column.
+pub struct TextPos {
+    pub line: u64,
+    pub col: u16
+}
+
+pub struct Selection {
+    pub anchor: TextPos,
+    pub extent: TextPos
+}
+
+pub struct ViewportState {
+    pub cols: u16,
+    pub rows: u16,
+    // Lines scrolled up from the bottom; 0 is the tail.
+    pub scroll: u64,
+    pub follow_tail: bool,
+    pub content_lines: u64,
+    pub selection: Selection?,
+    // Rebuilt by the renderer each frame; the last region pushed wins on overlap.
+    pub hit_map: HitRegion[]
+}
+
+impl ViewportState {
+    pub fn new(cols: u16, rows: u16) -> ViewportState {
+        return ViewportState { cols: cols, rows: rows, scroll: 0, follow_tail: true, content_lines: 0, selection: None, hit_map: HitRegion[] };
+    }
+
+    pub fn max_scroll(&self) -> u64 {
+        if self.content_lines <= self.rows.u64() {
+            return 0;
+        }
+        return self.content_lines - self.rows.u64();
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) -> bool {
+        if (cols == self.cols) && (rows == self.rows) {
+            return false;
+        }
+        self.cols = cols;
+        self.rows = rows;
+        self.scroll = self.scroll.min(self.max_scroll());
+        return true;
+    }
+
+    // New content height. Following the tail keeps the bottom in view; scrolled up keeps the
+    // lines on screen where they are by scrolling with the growth.
+    pub fn set_content_lines(&mut self, lines: u64) -> bool {
+        if lines == self.content_lines {
+            return false;
+        }
+        if !self.follow_tail && (lines > self.content_lines) {
+            self.scroll += lines - self.content_lines;
+        }
+        self.content_lines = lines;
+        self.scroll = self.scroll.min(self.max_scroll());
+        return true;
+    }
+
+    pub fn scroll_up(&mut self, lines: u64) -> bool {
+        to := (self.scroll + lines).min(self.max_scroll());
+        if to == self.scroll {
+            return false;
+        }
+        self.scroll = to;
+        self.follow_tail = false;
+        return true;
+    }
+
+    // Down to 0 resumes following the tail.
+    pub fn scroll_down(&mut self, lines: u64) -> bool {
+        before := self.scroll;
+        if lines >= self.scroll {
+            self.scroll = 0;
+        } else {
+            self.scroll -= lines;
+        }
+        if self.scroll == 0 {
+            self.follow_tail = true;
+        }
+        return before != self.scroll;
+    }
+
+    // Index of the first content line on screen.
+    pub fn first_visible_line(&self) -> u64 {
+        return self.max_scroll() - self.scroll.min(self.max_scroll());
+    }
+
+    pub fn begin_hits(&mut self) {
+        self.hit_map.clear();
+    }
+
+    pub fn push_hit(&mut self, rect: Rect, target: HoverTarget) {
+        self.hit_map.push(HitRegion { rect: rect, target: target });
+    }
+
+    pub fn hit_test(&self, x: u16, y: u16) -> HoverTarget {
+        mut i := self.hit_map.len();
+        while i > 0 {
+            i -= 1;
+            if self.hit_map[i].rect.contains(x, y) {
+                return self.hit_map[i].target;
+            }
+        }
+        return .None;
+    }
+}
+
+// ---- stream pulse ----
+
+// Spinner glyphs (§0.2), 120 ms per frame, phase from wall-clock so all spinners agree.
+pub const SPINNER_FRAME_MS: u64 = 120;
+pub const SPINNER: [8]u32 = [10251, 10265, 10297, 10296, 10300, 10292, 10278, 10279];
+
+pub struct StreamPulse {
+    pub streaming: bool,
+    pub warming: bool,
+    pub frame: u8
+}
+
+impl StreamPulse {
+    pub fn idle() -> StreamPulse {
+        return StreamPulse { streaming: false, warming: false, frame: 0 };
+    }
+    pub fn is_active(&self) -> bool {
+        return self.streaming || self.warming;
+    }
+    pub fn glyph(&self) -> u32 {
+        return SPINNER[self.frame.u64()];
+    }
+    // Advances to the wall-clock frame; true when the glyph changed. Idle never changes.
+    pub fn tick(&mut self, unix_ms: u64) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        phase := ((unix_ms / SPINNER_FRAME_MS) % 8).u8();
+        if phase == self.frame {
+            return false;
+        }
+        self.frame = phase;
+        return true;
+    }
+    // When to wake for the next frame; None while idle, so an idle TUI runs no timer at all.
+    pub fn next_wake_ms(&self, unix_ms: u64) -> u64? {
+        if !self.is_active() {
+            return None;
+        }
+        return Some((unix_ms / SPINNER_FRAME_MS + 1) * SPINNER_FRAME_MS);
+    }
+}
+
+// ---- the state, composed ----
+
+// The disjoint sub-states side by side, with mutations that mark exactly the region they touch.
+pub struct TuiState {
+    pub composer: ComposerState,
+    pub viewport: ViewportState,
+    pub overlays: OverlayStack,
+    pub hover: HoverTarget,
+    pub pulse: StreamPulse,
+    pub dirty: DirtyRegions
+}
+
+impl TuiState {
+    pub fn new(cols: u16, rows: u16) -> TuiState {
+        return TuiState {
+            composer: ComposerState::new(),
+            viewport: ViewportState::new(cols, rows),
+            overlays: OverlayStack::new(),
+            hover: .None,
+            pulse: StreamPulse::idle(),
+            dirty: DirtyRegions { bits: DIRTY_FULL_REDRAW }
+        };
+    }
+
+    pub fn type_text(&mut self, s: &[u8]) {
+        self.composer.insert(s);
+        self.dirty.mark(DIRTY_COMPOSER | DIRTY_CURSOR);
+    }
+
+    pub fn scroll_up(&mut self, lines: u64) {
+        if self.viewport.scroll_up(lines) {
+            self.dirty.mark(DIRTY_TRANSCRIPT);
+        }
+    }
+
+    pub fn scroll_down(&mut self, lines: u64) {
+        if self.viewport.scroll_down(lines) {
+            self.dirty.mark(DIRTY_TRANSCRIPT);
+        }
+    }
+
+    // Pointer moved: redraws only when the hovered target changed; hover is suppressed under a
+    // modal overlay.
+    pub fn pointer_at(&mut self, x: u16, y: u16) {
+        mut target := self.viewport.hit_test(x, y);
+        if self.overlays.is_open() {
+            target = .None;
+        }
+        if target == self.hover {
+            return;
+        }
+        self.hover = target;
+        self.dirty.mark(DIRTY_STATUS | DIRTY_TRANSCRIPT);
+    }
+
+    pub fn open_overlay(&mut self, overlay: OverlayModal) {
+        self.overlays.push(overlay);
+        self.hover = .None;
+        self.dirty.mark(DIRTY_OVERLAY);
+    }
+
+    // Esc on an overlay: closing it uncovers what was under it.
+    pub fn close_overlay(&mut self) -> bool {
+        if !self.overlays.is_open() {
+            return false;
+        }
+        self.overlays.pop();
+        self.dirty.mark(DIRTY_FULL_REDRAW);
+        return true;
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        if self.viewport.resize(cols, rows) {
+            self.dirty.mark(DIRTY_FULL_REDRAW);
+        }
+    }
+
+    pub fn set_streaming(&mut self, on: bool) {
+        if self.pulse.streaming != on {
+            self.pulse.streaming = on;
+            self.dirty.mark(DIRTY_STATUS);
+        }
+    }
+
+    pub fn tick(&mut self, unix_ms: u64) {
+        if self.pulse.tick(unix_ms) {
+            self.dirty.mark(DIRTY_STATUS);
+        }
+    }
+}
