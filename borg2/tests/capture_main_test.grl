@@ -133,6 +133,55 @@ fn cli_tests(t: &mut Tally) {
     return;
 }
 
+// ---------------------------------------------------------------- config precedence (§7.1)
+
+fn resolve(args: &[&str], config: &str, envs: &[&str], ok: &mut bool) -> capture_main::Cli {
+    match capture_main::resolve_cli(&args_of(args), config, &args_of(envs), ok) {
+        capture_main::Parsed::Ok(c) => { return c; },
+        capture_main::Parsed::Err(m) => {
+            println(f"unexpected resolve error: {m}");
+            return capture_main::default_cli();
+        }
+    }
+}
+
+fn config_tests(t: &mut Tally) {
+    full := "[interaction]\nactive_messages = \"queue\"\n\n[capture]\nmode = \"still\"\nhold_button = \"back\"\nhold_threshold_ms = 5000\nregion_confirm = false\nmultiframe_target = \"window\"\nmultiframe_fps = 6\nmultiframe_max_frames = 1\nmultiframe_max_duration_secs = 20\ndictation = false\nsounds = false\nnotifications = false\nhud = false\nscroll_switch = \"hud_only\"\ncontext_max_age_secs = 0\nscreenshot_dir = \"~/caps\"\nscreenshot_command = \"shot {output}\"\ntarget_workspace = \"agent\"\ncontext_command = \"echo ctx\"\n";
+    mut ok := false;
+    c := resolve(&[], full, &[], &mut ok);
+    home := env::var(b"HOME") ?? "".to_string();
+    check(t, ok, "config: valid editor.toml parses");
+    check(t, c.mode == capture_main::Mode::Still && c.hold_button == capture_main::HoldButton::Back, "config: mode / hold_button");
+    check(t, c.hold_threshold_ms == 2000 && c.max_frames == 2 && c.fps == 6 && c.max_duration_ms == 20000, "config: numbers clamp like their flags");
+    check(t, !c.region_confirm && c.multiframe_target == capture_main::MfTarget::Window && !c.dictation, "config: region_confirm / multiframe_target / dictation");
+    check(t, !c.sounds && !c.notifications && !c.hud && c.scroll_switch == capture_main::ScrollSwitch::HudOnly, "config: sounds / notifications / hud / scroll_switch");
+    check(t, c.context_max_age_secs == 0 && c.dir == home + "/caps" && c.screenshot_command == "shot {output}", "config: context age / screenshot_dir / screenshot_command");
+    check(t, c.target == "agent" && c.context_command == "echo ctx", "config: target_workspace / context_command");
+    check(t, c.delivery == capture_main::Delivery::Queue, "config: delivery follows interaction.active_messages");
+    check(t, resolve(&[], "[interaction]\nactive_messages = \"queue\"\n[capture]\ndelivery = \"steer\"\n", &[], &mut ok).delivery == capture_main::Delivery::Steer, "config: capture.delivery overrides interaction");
+
+    // Precedence: CLI > env > TOML > defaults.
+    toml := "[capture]\nsounds = false\nnotifications = false\nscreenshot_command = \"from-toml\"\nhold_threshold_ms = 900\nmode = \"still\"\n";
+    e := resolve(&[], toml, &["BORG_CAPTURE_SOUNDS=1", "BORG_CAPTURE_SCREENSHOT_COMMAND=from-env", "UNRELATED=1"], &mut ok);
+    check(t, e.sounds && !e.notifications && e.screenshot_command == "from-env", "precedence: env overrides TOML");
+    f := resolve(&["--hold-threshold-ms", "300", "--mode", "auto"], toml, &["BORG_CAPTURE_SOUNDS=0"], &mut ok);
+    check(t, f.hold_threshold_ms == 300 && f.mode == capture_main::Mode::Auto && !f.sounds, "precedence: CLI overrides TOML, env still applies");
+    g := resolve(&["--delivery", "steer"], "[capture]\ndelivery = \"queue\"\n", &[], &mut ok);
+    check(t, g.delivery == capture_main::Delivery::Steer, "precedence: --delivery overrides TOML");
+    check(t, resolve(&[], "", &["BORG_CAPTURE_NOTIFICATIONS=0"], &mut ok).notifications == false && ok, "precedence: env over defaults without a file");
+
+    // Malformed or ill-typed config degrades to defaults; it never fails the run.
+    bad := resolve(&["--fps", "3"], "[capture\nsounds = nope", &["BORG_CAPTURE_SOUNDS=0"], &mut ok);
+    check(t, !ok && bad.fps == 3 && !bad.sounds && bad.hold_threshold_ms == 260 && bad.mode == capture_main::Mode::Auto, "malformed TOML: defaults + env + CLI");
+    typed := resolve(&[], "[capture]\nsounds = \"no\"\nhold_threshold_ms = \"fast\"\nmode = \"video\"\ntarget_session = \"nope\"\n", &[], &mut ok);
+    check(t, ok && typed.sounds && typed.hold_threshold_ms == 260 && typed.mode == capture_main::Mode::Auto && typed.session == "", "ill-typed keys keep their defaults");
+
+    paths := capture_main::config_candidates(b"/x/cfg", b"/home/u");
+    check(t, paths.len() == 2 && paths[0] == "/x/cfg/borg/editor.toml" && paths[1] == "/x/cfg/borg/config.toml", "config: XDG_CONFIG_HOME candidates");
+    check(t, capture_main::config_candidates(b"", b"/home/u")[0] == "/home/u/.config/borg/editor.toml", "config: ~/.config fallback");
+    return;
+}
+
 // ---------------------------------------------------------------- control protocol
 
 fn decide(p: capture_main::Phase, action: &[u8]) -> string {
@@ -610,7 +659,11 @@ fn evdev_hud_tests(t: &mut Tally) {
     first := capture_main::hud_init_line(&init, &items, 2);
     check(t, first.starts_with("{\"phase\":\"recording\",\"level\":0.0,\"elapsed_ms\":0,\"targets\":[{\"workspace\":\"ws\",\"title\":\"Session 0\",\"status\":\"idle\",\"kind\":\"idle\",\"focused\":true,\"prompt\":\"make it faster\"}"), "HUD init line shape");
     lines := first + "\n" + capture_main::hud_level_line(0.6, 4200) + "\n" + capture_main::hud_select_line(3) + "\n";
-    hud := capture_main::helper_path(b"borg-capture-hud", b"BORG_CAPTURE_HUD_BIN");
+    // Out-of-tree builds (BORG2_OUT_DIR) are not beside native/dist; build.sh runs from the repo root.
+    mut hud := capture_main::helper_path(b"borg-capture-hud", b"BORG_CAPTURE_HUD_BIN");
+    if (hud.len() == 0) && fs::exists(b"native/dist/bin/borg-capture-hud") {
+        hud = "native/dist/bin/borg-capture-hud".to_string();
+    }
     check(t, hud.len() > 0, "borg-capture-hud found");
     if hud.len() > 0 {
         root := temp_root("hud");
@@ -848,11 +901,10 @@ fn capture_role() -> u64 {
         }
     }
     mut cli := capture_main::default_cli();
-    match capture_main::parse_args(&rest) {
+    match capture_main::load_cli(&rest) {
         capture_main::Parsed::Ok(c) => { cli = c; },
         capture_main::Parsed::Err(m) => { return 2; }
     }
-    capture_main::apply_env(&mut cli);
     match capture_main::run_capture(cli) {
         e: capture_main::CapErr => {
             println(f"capture error: {e.msg}");
@@ -867,7 +919,7 @@ fn spawn_role(role: &str, root: &[u8], args: &string[], extra_env: &string[]) ->
     exe := process::executable().to_text_lossy();
     mut env_s := string[];
     for e in process::environment_entries() {
-        if e.starts_with(b"XDG_RUNTIME_DIR=") || e.starts_with(b"BORG_CAPTURE_") || e.starts_with(b"CAPTURE_TEST_")
+        if e.starts_with(b"XDG_RUNTIME_DIR=") || e.starts_with(b"XDG_CONFIG_HOME=") || e.starts_with(b"BORG_CAPTURE_") || e.starts_with(b"CAPTURE_TEST_")
             || e.starts_with(b"NIRI_SOCKET=") || e.starts_with(b"WAYLAND_DISPLAY=") {
             continue;
         }
@@ -875,6 +927,7 @@ fn spawn_role(role: &str, root: &[u8], args: &string[], extra_env: &string[]) ->
     }
     env_s.push("CAPTURE_TEST_ROLE=" + role);
     env_s.push("XDG_RUNTIME_DIR=" + root.text());
+    env_s.push("XDG_CONFIG_HOME=" + root.text() + "/config");
     env_s.push("CAPTURE_TEST_SOCK=" + root.text() + "/borg/borgd.sock");
     env_s.push("CAPTURE_TEST_LOG=" + root.text() + "/borgd.log");
     env_s.push("BORG_CAPTURE_SCREENSHOT_COMMAND=printf 'PNGDATA' > {output}");
@@ -988,6 +1041,7 @@ fn main() -> u64 {
     }
     mut t := Tally { passed: 0, failed: 0 };
     cli_tests(&mut t);
+    config_tests(&mut t);
     control_table_tests(&mut t);
     live_ipc_tests(&mut t);
     cross_process_tests(&mut t);

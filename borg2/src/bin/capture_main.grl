@@ -21,6 +21,7 @@ use bytes;
 use strings;
 use process;
 use vecs;
+use borg_config;
 
 pub const VERSION: string = "borg-capture 2.0.0-dev (grail 0.4.0)";
 
@@ -227,10 +228,16 @@ fn flag_number(value: &[u8], lo: u64, hi: u64) -> u64? {
     Some(clamp(n, lo, hi))
 }
 
-// Parses the arguments after the program name. Numeric flags clamp into their ranges; unknown
-// flags, missing values and malformed enumerations are errors.
+// Parses the arguments after the program name over the compiled defaults.
 pub fn parse_args(args: &string[]) -> Parsed {
-    mut cli := default_cli();
+    parse_args_over(default_cli(), args)
+}
+
+// Parses the arguments after the program name over `base` (defaults + config + environment), so a
+// flag wins over every other source. Numeric flags clamp into their ranges; unknown flags, missing
+// values and malformed enumerations are errors.
+pub fn parse_args_over(base: Cli, args: &string[]) -> Parsed {
+    mut cli := base;
     mut i: u64 = 0;
     while i < args.len() {
         raw := args[i].bytes();
@@ -380,8 +387,10 @@ pub fn usage() -> string {
     s = s + "  --dry-run                         Capture and build the prompt without delivering\n";
     s = s + "  --json                            Machine-readable output\n";
     s = s + "  --version, --help\n\n";
+    s = s + "Config: $XDG_CONFIG_HOME/borg/editor.toml [capture] (else config.toml); flags override\n";
+    s = s + "the environment, which overrides the file.\n";
     s = s + "Environment: BORG_CAPTURE_SCREENSHOT_COMMAND (custom tool, {dir}/{output} expanded),\n";
-    s = s + "BORG_CAPTURE_SOUNDS=0, BORG_CAPTURE_NOTIFICATIONS=0, BORG_CAPTURE_HUD_BIN,\n";
+    s = s + "BORG_CAPTURE_SOUNDS=0|1, BORG_CAPTURE_NOTIFICATIONS=0|1, BORG_CAPTURE_HUD_BIN,\n";
     s = s + "BORG_CAPTURE_EVDEV_BIN, XDG_RUNTIME_DIR.\n";
     s
 }
@@ -4052,17 +4061,227 @@ fn report_failure(cli: &Cli, msg: &[u8]) {
     eprint_line(("borg-capture: " + msg.text()).bytes());
 }
 
-// Stand-ins for editor.toml `[capture]` keys until borg2 loads that file.
-pub fn apply_env(cli: &mut Cli) {
-    if let Some(c) = env::var(b"BORG_CAPTURE_SCREENSHOT_COMMAND") {
-        cli.screenshot_command = c;
+// ---------------------------------------------------------------- config (§7.1)
+//
+// Precedence: CLI flags > BORG_CAPTURE_* environment > editor.toml `[capture]` > compiled defaults.
+// A missing, unreadable or malformed file leaves the defaults; a key with the wrong type or an
+// unknown value is ignored on its own and numbers clamp like their flags, so config never stops a
+// capture.
+
+// `$XDG_CONFIG_HOME/borg` (else `$HOME/.config/borg`): editor.toml, then config.toml.
+pub fn config_candidates(xdg_config_home: &[u8], home: &[u8]) -> string[] {
+    mut root := xdg_config_home.text();
+    if root.len() == 0 {
+        root = home.text() + "/.config";
     }
-    if (env::var(b"BORG_CAPTURE_SOUNDS") ?? "".to_string()) == "0" {
-        cli.sounds = false;
+    string[root.bytes().text() + "/borg/editor.toml", root.bytes().text() + "/borg/config.toml"]
+}
+
+// The first existing candidate, or "" when there is none.
+pub fn config_path() -> string {
+    xdg := env::var(b"XDG_CONFIG_HOME") ?? "".to_string();
+    for p in &config_candidates(xdg.bytes(), home_dir().bytes()) {
+        if fs::exists(p.bytes()) {
+            return p.bytes().text();
+        }
     }
-    if (env::var(b"BORG_CAPTURE_NOTIFICATIONS") ?? "".to_string()) == "0" {
-        cli.notifications = false;
+    "".to_string()
+}
+
+fn toml_text(sec: &borg_config::Toml, key: &str) -> string? {
+    let Some(v) = sec.get(key) else {
+        return None;
+    };
+    match v {
+        .Str(s) => { return Some(s.bytes().trim().text()); },
+        _ => {}
     }
+    return None;
+}
+
+fn toml_flag(sec: &borg_config::Toml, key: &str, fallback: bool) -> bool {
+    let Some(v) = sec.get(key) else {
+        return fallback;
+    };
+    match v {
+        .Bool(b) => { return b; },
+        _ => {}
+    }
+    return fallback;
+}
+
+fn toml_number(sec: &borg_config::Toml, key: &str, lo: u64, hi: u64, fallback: u64) -> u64 {
+    let Some(v) = sec.get(key) else {
+        return fallback;
+    };
+    match v {
+        .Int(n) => {
+            if n < 0 {
+                return lo;
+            }
+            return clamp(n.u64(), lo, hi);
+        },
+        _ => {}
+    }
+    return fallback;
+}
+
+fn delivery_of(v: &[u8]) -> Delivery? {
+    match v {
+        "steer" => { return Some(Delivery::Steer); },
+        "queue" => { return Some(Delivery::Queue); },
+        _ => {}
+    }
+    return None;
+}
+
+// Applies an editor.toml document's `[capture]` table (and `interaction.active_messages`, the
+// delivery default). Returns false, leaving `cli` untouched, when the text is not valid TOML.
+pub fn apply_config(cli: &mut Cli, text: &str) -> bool {
+    mut doc := borg_config::Toml::Table([]);
+    match borg_config::parse_toml(text) {
+        d: borg_config::Toml => { doc = d; },
+        e: borg_config::TomlError => { return false; }
+    }
+    if let Some(inter) = doc.get("interaction") {
+        if let Some(v) = toml_text(inter, "active_messages") {
+            if let Some(d) = delivery_of(v.bytes()) {
+                cli.delivery = d;
+            }
+        }
+    }
+    let Some(sec) = doc.get("capture") else {
+        return true;
+    };
+    if let Some(v) = toml_text(sec, "target_workspace") {
+        cli.target = v;
+    }
+    if let Some(v) = toml_text(sec, "target_session") {
+        if is_uuid(v.bytes()) {
+            cli.session = v.bytes().to_lower().text();
+        }
+    }
+    if let Some(v) = toml_text(sec, "screenshot_dir") {
+        if v.len() > 0 {
+            cli.dir = expand_tilde(v.bytes());
+        }
+    }
+    if let Some(v) = toml_text(sec, "screenshot_command") {
+        cli.screenshot_command = v;
+    }
+    if let Some(v) = toml_text(sec, "mode") {
+        match v.bytes() {
+            "auto" => { cli.mode = Mode::Auto; },
+            "still" => { cli.mode = Mode::Still; },
+            "multiframe" => { cli.mode = Mode::Multiframe; },
+            _ => {}
+        }
+    }
+    if let Some(v) = toml_text(sec, "hold_button") {
+        match v.bytes() {
+            "forward" => { cli.hold_button = HoldButton::Forward; },
+            "back" => { cli.hold_button = HoldButton::Back; },
+            "none" => { cli.hold_button = HoldButton::Off; },
+            _ => {}
+        }
+    }
+    if let Some(v) = toml_text(sec, "multiframe_target") {
+        match v.bytes() {
+            "full" => { cli.multiframe_target = MfTarget::Full; },
+            "window" => { cli.multiframe_target = MfTarget::Window; },
+            _ => {}
+        }
+    }
+    if let Some(v) = toml_text(sec, "scroll_switch") {
+        match v.bytes() {
+            "global" => { cli.scroll_switch = ScrollSwitch::Global; },
+            "hud_only" => { cli.scroll_switch = ScrollSwitch::HudOnly; },
+            "off" => { cli.scroll_switch = ScrollSwitch::Off; },
+            _ => {}
+        }
+    }
+    if let Some(v) = toml_text(sec, "delivery") {
+        if let Some(d) = delivery_of(v.bytes()) {
+            cli.delivery = d;
+        }
+    }
+    if let Some(v) = toml_text(sec, "context_command") {
+        cli.context_command = v;
+    }
+    if let Some(v) = toml_text(sec, "context_file") {
+        if v.len() > 0 {
+            cli.context_file = expand_tilde(v.bytes());
+        }
+    }
+    cli.hold_threshold_ms = toml_number(sec, "hold_threshold_ms", HOLD_THRESHOLD_MIN, HOLD_THRESHOLD_MAX, cli.hold_threshold_ms);
+    cli.fps = toml_number(sec, "multiframe_fps", FPS_MIN, FPS_MAX, cli.fps);
+    cli.max_frames = toml_number(sec, "multiframe_max_frames", MAX_FRAMES_MIN, MAX_FRAMES_MAX, cli.max_frames);
+    cli.max_duration_ms = toml_number(sec, "multiframe_max_duration_secs", 1, 30, cli.max_duration_ms / 1000) * 1000;
+    cli.context_max_age_secs = toml_number(sec, "context_max_age_secs", 0, 65535, cli.context_max_age_secs);
+    cli.region_confirm = toml_flag(sec, "region_confirm", cli.region_confirm);
+    cli.dictation = toml_flag(sec, "dictation", cli.dictation);
+    cli.sounds = toml_flag(sec, "sounds", cli.sounds);
+    cli.notifications = toml_flag(sec, "notifications", cli.notifications);
+    cli.hud = toml_flag(sec, "hud", cli.hud);
+    true
+}
+
+fn env_switch(value: &[u8], fallback: bool) -> bool {
+    match value.trim() {
+        "0" | "false" | "off" | "no" => false,
+        "1" | "true" | "on" | "yes" => true,
+        _ => fallback
+    }
+}
+
+// Applies BORG_CAPTURE_SCREENSHOT_COMMAND / _SOUNDS / _NOTIFICATIONS from `KEY=VALUE` entries.
+pub fn apply_env(cli: &mut Cli, entries: &string[]) {
+    for e in entries {
+        b := e.bytes();
+        let Some(eq) = b.find(b"=") else {
+            continue;
+        };
+        key := b[0..eq];
+        value := b[eq + 1..b.len()];
+        match key {
+            "BORG_CAPTURE_SCREENSHOT_COMMAND" => { cli.screenshot_command = value.trim().text(); },
+            "BORG_CAPTURE_SOUNDS" => { cli.sounds = env_switch(value, cli.sounds); },
+            "BORG_CAPTURE_NOTIFICATIONS" => { cli.notifications = env_switch(value, cli.notifications); },
+            _ => {}
+        }
+    }
+}
+
+// Defaults, then `config_text` (editor.toml; "" when absent), then `env_entries`, then `args`.
+// `config_ok` reports whether the config text parsed.
+pub fn resolve_cli(args: &string[], config_text: &str, env_entries: &string[], config_ok: &mut bool) -> Parsed {
+    mut base := default_cli();
+    *config_ok = apply_config(&mut base, config_text);
+    apply_env(&mut base, env_entries);
+    parse_args_over(base, args)
+}
+
+pub fn process_env() -> string[] {
+    mut out := string[];
+    for e in process::environment_entries() {
+        out.push(e.to_text_lossy());
+    }
+    out
+}
+
+pub fn load_cli(args: &string[]) -> Parsed {
+    path := config_path();
+    mut text := "".to_string();
+    if path.len() > 0 {
+        raw := fs::read(path.bytes()) ?? u8[];
+        text = raw.to_text_lossy();
+    }
+    mut ok := true;
+    parsed := resolve_cli(args, &text, &process_env(), &mut ok);
+    if !ok {
+        eprint_line(("borg-capture: ignoring malformed " + path + "; using defaults").bytes());
+    }
+    parsed
 }
 
 fn main() -> u64 {
@@ -4074,14 +4293,13 @@ fn main() -> u64 {
         }
     }
     mut cli := default_cli();
-    match parse_args(&rest) {
+    match load_cli(&rest) {
         Parsed::Ok(c) => { cli = c; },
         Parsed::Err(m) => {
             eprint_line(("borg-capture: " + m).bytes());
             return 2;
         }
     }
-    apply_env(&mut cli);
     match cli.command {
         Command::Help => {
             print("{}", usage());
