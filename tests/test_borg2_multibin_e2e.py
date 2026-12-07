@@ -1,0 +1,1082 @@
+"""Live multi-binary end-to-end and SIGKILL chaos suite for the Borg 2.0 release binaries.
+
+Drives the compiled `borgd`, `borg-relay` and `borg-capture` processes (from `BORG2_BIN_DIR`,
+default `borg2/build`) with real `libborg_client.so` engines loaded through ctypes, against the
+deterministic mock providers in `tools/mock_providers`. Every test runs in its own temporary
+directory on loopback ports and reaps every process group it started.
+"""
+
+import base64
+import ctypes
+import hashlib
+import json
+import os
+import select
+import signal
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+BIN_DIR = Path(os.environ.get("BORG2_BIN_DIR") or REPO / "borg2" / "build").resolve()
+LIB_PATH = Path(os.environ.get("BORG_CLIENT_LIB") or REPO / "native" / "dist" / "lib" / "libborg_client.so")
+MOCK_SERVER = REPO / "tools" / "mock_providers" / "server.py"
+MOCK_ACP = REPO / "tools" / "mock_providers" / "mock_acp.py"
+ANTHROPIC_REPLY = b"Hello from the Borg mock provider. This reply is deterministic."
+BINARIES = ("borg", "borgd", "borg-relay", "borg-capture")
+MAX_BINARY_BYTES = 10 * 1024 * 1024
+
+# borg_client.h / borg_proto.h constants.
+OK, IDLE, ERR_NOT_FOUND = 0, 1, -12
+ROUTE_LOCAL_IPC, ROUTE_DIRECT_LAN, ROUTE_THIN_RELAY = 0, 1, 4
+LINK_ONLINE = 3
+EV_DIAL, EV_CLOSE_TRANSPORT, EV_WELCOME = 2, 3, 5
+EV_RENDER_BLOCK_DELTA, EV_RENDER_BLOCK_COMMIT, EV_SNAPSHOT_APPLIED = 7, 8, 9
+EV_COMMAND_ACK, EV_TURN_STATE_CHANGED = 12, 14
+TURN_COMPLETED, TURN_FAILED, TURN_CANCELLED = 6, 7, 8
+ACK_ACCEPTED, ACK_DUPLICATE = 0, 1
+TRANSPORT_IO = 0
+PLATFORM_IOS, PLATFORM_TUI = 1, 5
+SUITE_STANDARD = 1
+MAX_UNIT = 65567
+
+
+class Config(ctypes.Structure):
+    _fields_ = [
+        ("db_path", ctypes.c_char_p),
+        ("identity_private", ctypes.c_char_p), ("identity_private_len", ctypes.c_size_t),
+        ("server_identity_public", ctypes.c_char_p), ("server_identity_public_len", ctypes.c_size_t),
+        ("root_public", ctypes.c_char_p), ("root_public_len", ctypes.c_size_t),
+        ("server_cert_sig", ctypes.c_char_p), ("server_cert_sig_len", ctypes.c_size_t),
+        ("psk", ctypes.c_char_p),
+        ("relay_host_id", ctypes.c_char_p),
+        ("client_version", ctypes.c_char_p),
+        ("device_name", ctypes.c_char_p),
+        ("jitter_seed", ctypes.c_uint64),
+        ("rekey_max_frames", ctypes.c_uint64),
+        ("rekey_max_bytes", ctypes.c_uint64),
+        ("rekey_interval_ms", ctypes.c_uint32),
+        ("backoff_base_ms", ctypes.c_uint32),
+        ("backoff_max_ms", ctypes.c_uint32),
+        ("connect_timeout_ms", ctypes.c_uint32),
+        ("dpop_ttl_ms", ctypes.c_uint32),
+        ("initial_credit", ctypes.c_uint32),
+        ("lane_queue_cap", ctypes.c_uint32 * 4),
+        ("max_snapshot_bytes", ctypes.c_uint32),
+        ("render_caps", ctypes.c_uint32),
+        ("platform", ctypes.c_uint16),
+        ("suite", ctypes.c_uint16),
+    ]
+
+
+class RawEvent(ctypes.Structure):
+    _fields_ = [
+        ("link_gen", ctypes.c_uint64), ("seq", ctypes.c_uint64), ("block_id", ctypes.c_uint64),
+        ("turn_id", ctypes.c_uint64), ("expires_at_ms", ctypes.c_uint64), ("daemon_epoch", ctypes.c_uint64),
+        ("capnp", ctypes.c_void_p), ("capnp_len", ctypes.c_size_t),
+        ("type", ctypes.c_uint32), ("state", ctypes.c_uint32), ("prev_state", ctypes.c_uint32),
+        ("route", ctypes.c_uint32), ("status", ctypes.c_int32), ("kind", ctypes.c_uint32),
+        ("lane", ctypes.c_uint32), ("risk", ctypes.c_uint32), ("ack_status", ctypes.c_uint32),
+        ("has_error_code", ctypes.c_uint32), ("error_code", ctypes.c_uint32),
+        ("heartbeat_ms", ctypes.c_uint32), ("initial_credit", ctypes.c_uint32), ("reserved", ctypes.c_uint32),
+        ("session_id", ctypes.c_uint8 * 16), ("cmd_id", ctypes.c_uint8 * 16),
+        ("approval_id", ctypes.c_uint8 * 16), ("result_id", ctypes.c_uint8 * 16),
+    ]
+
+
+class CachedSession(ctypes.Structure):
+    _fields_ = [
+        ("summary", ctypes.c_void_p), ("summary_len", ctypes.c_size_t),
+        ("updated_at_ms", ctypes.c_uint64), ("last_applied_seq", ctypes.c_uint64),
+        ("sync_state", ctypes.c_uint32), ("subscribed", ctypes.c_uint32), ("turn_state", ctypes.c_uint32),
+        ("unread", ctypes.c_uint32), ("pending_approvals", ctypes.c_uint32), ("archived", ctypes.c_uint32),
+        ("session_id", ctypes.c_uint8 * 16),
+    ]
+
+
+class CachedBlock(ctypes.Structure):
+    _fields_ = [("block", ctypes.c_void_p), ("block_len", ctypes.c_size_t),
+                ("block_id", ctypes.c_uint64), ("seq", ctypes.c_uint64)]
+
+
+def load_lib():
+    lib = ctypes.CDLL(str(LIB_PATH))
+    P, U8P, SZ, U32, U64, I = ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_int
+    sig = {
+        "borg_client_new": (I, [ctypes.POINTER(Config), ctypes.POINTER(P)]),
+        "borg_client_new_pairing": (I, [ctypes.POINTER(Config), U8P, U8P, ctypes.POINTER(P)]),
+        "borg_client_is_paired": (I, [P]),
+        "borg_client_pair_relay_ticket": (I, [P, ctypes.c_char_p, SZ, ctypes.POINTER(SZ)]),
+        "borg_client_relay_token": (I, [P, ctypes.c_char_p, SZ, ctypes.POINTER(SZ)]),
+        "borg_client_free": (None, [P]),
+        "borg_client_set_route": (I, [P, U32, I]),
+        "borg_client_start": (I, [P, U64]),
+        "borg_client_stop": (I, [P, U64]),
+        "borg_client_transport_connected": (I, [P, U64, U64]),
+        "borg_client_transport_recv": (I, [P, U64, U8P, SZ, U64]),
+        "borg_client_transport_failed": (I, [P, U64, U32, U64]),
+        "borg_client_poll_transmit": (I, [P, U64, ctypes.c_char_p, SZ, ctypes.POINTER(SZ)]),
+        "borg_client_tick": (I, [P, U64]),
+        "borg_client_next_deadline_ms": (U64, [P]),
+        "borg_client_poll_event": (I, [P, ctypes.POINTER(RawEvent)]),
+        "borg_client_link_state": (U32, [P]),
+        "borg_client_ready": (I, [P]),
+        "borg_client_outbox_count": (I, [P, ctypes.POINTER(U32)]),
+        "borg_client_send_prompt": (I, [P, U8P, U8P, P, SZ, U64, ctypes.c_char_p]),
+        "borg_client_steer_turn": (I, [P, U8P, U64, U8P, U64, ctypes.c_char_p]),
+        "borg_client_create_session": (I, [P, U8P, U8P, U8P, U8P, U8P, U64, ctypes.c_char_p]),
+        "borg_client_subscribe": (I, [P, U8P, I, U64, U64]),
+        "borg_client_cached_sessions": (I, [P, ctypes.POINTER(ctypes.POINTER(CachedSession)), ctypes.POINTER(SZ)]),
+        "borg_client_cached_blocks": (I, [P, U8P, ctypes.POINTER(ctypes.POINTER(CachedBlock)), ctypes.POINTER(SZ),
+                                          ctypes.POINTER(U64)]),
+        "borg_client_strerror": (ctypes.c_char_p, [I]),
+        "borg_identity_generate": (I, [ctypes.c_uint16, U8P, ctypes.POINTER(P)]),
+        "borg_identity_serialize_private": (I, [P, ctypes.c_char_p, SZ, ctypes.POINTER(SZ)]),
+        "borg_identity_free": (None, [P]),
+    }
+    for name, (res, args) in sig.items():
+        fn = getattr(lib, name)
+        fn.restype, fn.argtypes = res, args
+    return lib
+
+
+def now_ms():
+    return time.time_ns() // 1_000_000
+
+
+def decode_pair_uri(uri):
+    """borg_push.h: borg-pair://v2/ + base64url(body || SHA-256(body)[:4])."""
+    prefix = "borg-pair://v2/"
+    assert uri.startswith(prefix), uri
+    raw = uri[len(prefix):]
+    blob = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+    body, tag = blob[:-4], blob[-4:]
+    assert hashlib.sha256(body).digest()[:4] == tag, "pairing URI integrity tag"
+    version, suite = struct.unpack_from("<HH", body, 0)
+    host_id, root_sha, psk = body[4:20], body[20:52], body[52:84]
+    (expires_ms,) = struct.unpack_from("<Q", body, 84)
+    off, fields = 92, []
+    for _ in range(4):
+        n = body[off]
+        fields.append(body[off + 1:off + 1 + n].decode())
+        off += 1 + n
+    return {"version": version, "suite": suite, "host_id": host_id, "root_sha": root_sha, "psk": psk,
+            "expires_ms": expires_ms, "relay_url": fields[0]}
+
+
+# ------------------------------------------------------------------------------------- transports
+
+class StreamTransport:
+    """A connected byte stream (AF_UNIX or TLS) driven without blocking reads."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        sock.setblocking(False)
+
+    def fileno(self):
+        return self.sock.fileno()
+
+    def send(self, data):
+        view = memoryview(data)
+        deadline = time.monotonic() + 10
+        while view:
+            try:
+                n = self.sock.send(view)
+                view = view[n:]
+            except (BlockingIOError, ssl.SSLWantWriteError, ssl.SSLWantReadError):
+                if time.monotonic() > deadline:
+                    raise ConnectionError("send timed out")
+                select.select([], [self.sock], [], 0.05)
+
+    def recv(self):
+        """Available bytes (b"" when none); raises ConnectionError at EOF."""
+        out = bytearray()
+        while True:
+            try:
+                chunk = self.sock.recv(65536)
+            except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                return bytes(out)
+            if not chunk:
+                if out:
+                    return bytes(out)
+                raise ConnectionError("eof")
+            out += chunk
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class WsTransport(StreamTransport):
+    """RFC 6455 client (masked binary frames) over TLS to borg-relay, `borg.v2` subprotocol."""
+
+    def __init__(self, sock):
+        super().__init__(sock)
+        self.buf = bytearray()
+
+    def send(self, data):
+        mask = os.urandom(4)
+        n = len(data)
+        if n < 126:
+            head = struct.pack("!BB", 0x82, 0x80 | n)
+        elif n < 65536:
+            head = struct.pack("!BBH", 0x82, 0x80 | 126, n)
+        else:
+            head = struct.pack("!BBQ", 0x82, 0x80 | 127, n)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        super().send(head + mask + masked)
+
+    def recv(self):
+        self.buf += super().recv()
+        out = bytearray()
+        while len(self.buf) >= 2:
+            op, ln = self.buf[0] & 0x0F, self.buf[1] & 0x7F
+            off = 2
+            if ln == 126:
+                if len(self.buf) < 4:
+                    break
+                (ln,) = struct.unpack_from("!H", self.buf, 2)
+                off = 4
+            elif ln == 127:
+                if len(self.buf) < 10:
+                    break
+                (ln,) = struct.unpack_from("!Q", self.buf, 2)
+                off = 10
+            if len(self.buf) < off + ln:
+                break
+            payload = bytes(self.buf[off:off + ln])
+            del self.buf[:off + ln]
+            if op == 0x8:
+                raise ConnectionError("websocket closed")
+            if op in (0x2, 0x0):
+                out += payload
+        return bytes(out)
+
+
+def tls_client_context(cafile=None):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    if cafile:
+        ctx.load_verify_locations(cafile)
+    else:
+        # borgd's --ephemeral-tls certificate is self-signed; the inner hybrid PQC handshake pins
+        # the host identity, so the outer TLS only needs to be TLS 1.3.
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def open_tls(host, port, cafile=None, timeout=5):
+    raw = socket.create_connection((host, port), timeout=timeout)
+    try:
+        s = tls_client_context(cafile).wrap_socket(raw, server_hostname=host)
+    except BaseException:
+        raw.close()
+        raise
+    return s
+
+
+def open_ws(host, port, path, headers, cafile, timeout=5):
+    s = open_tls(host, port, cafile, timeout)
+    key = base64.b64encode(os.urandom(16)).decode()
+    lines = [f"GET {path} HTTP/1.1", f"Host: {host}:{port}", "Upgrade: websocket", "Connection: Upgrade",
+             f"Sec-WebSocket-Key: {key}", "Sec-WebSocket-Version: 13", "Sec-WebSocket-Protocol: borg.v2"]
+    lines += [f"{k}: {v}" for k, v in headers.items()]
+    s.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+    head = b""
+    while b"\r\n\r\n" not in head:
+        chunk = s.recv(4096)
+        if not chunk:
+            s.close()
+            raise ConnectionError("relay closed during upgrade")
+        head += chunk
+    status, rest = head.split(b"\r\n\r\n", 1)
+    if b" 101 " not in status.split(b"\r\n", 1)[0] + b" ":
+        s.close()
+        raise ConnectionError(f"relay refused upgrade: {status[:80]!r}")
+    accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+    if accept not in status:
+        s.close()
+        raise ConnectionError("bad Sec-WebSocket-Accept")
+    t = WsTransport(s)
+    t.buf += rest
+    return t
+
+
+# ------------------------------------------------------------------------------------------ engine
+
+class Event:
+    __slots__ = (
+        "ack_status",
+        "block_id",
+        "capnp",
+        "cmd_id",
+        "kind",
+        "link_gen",
+        "result_id",
+        "route",
+        "seq",
+        "session_id",
+        "state",
+        "turn_id",
+        "type",
+    )
+
+    def __init__(self, raw):
+        self.type, self.state, self.ack_status = raw.type, raw.state, raw.ack_status
+        self.seq, self.block_id, self.turn_id, self.kind = raw.seq, raw.block_id, raw.turn_id, raw.kind
+        self.link_gen, self.route = raw.link_gen, raw.route
+        self.capnp = ctypes.string_at(raw.capnp, raw.capnp_len) if raw.capnp and raw.capnp_len else b""
+        self.session_id, self.cmd_id = bytes(raw.session_id), bytes(raw.cmd_id)
+        self.result_id = bytes(raw.result_id)
+
+
+class Engine:
+    """A libborg_client handle plus the host-side transport loop the sans-IO engine asks for."""
+
+    def __init__(self, lib, db, identity_private, psk, *, server_public=None, pairing=None, route,
+                 dial, platform=PLATFORM_TUI, name="borg-e2e/1"):
+        self.lib, self.dial_route, self.route = lib, dial, route
+        self.transport, self.gen, self.events = None, 0, []
+        ident, key = ctypes.create_string_buffer(identity_private), ctypes.create_string_buffer(psk)
+        self._keep = [db.encode(), ident, key, name.encode()]
+        cfg = Config()
+        cfg.db_path = self._keep[0]
+        cfg.identity_private = ctypes.cast(ident, ctypes.c_char_p)
+        cfg.identity_private_len = len(identity_private)
+        cfg.psk = ctypes.cast(key, ctypes.c_char_p)
+        cfg.client_version = self._keep[3]
+        cfg.platform = platform
+        cfg.backoff_base_ms, cfg.backoff_max_ms, cfg.connect_timeout_ms = 200, 600, 5000
+        if server_public is not None:
+            self._keep.append(server_public)
+            cfg.server_identity_public, cfg.server_identity_public_len = server_public, len(server_public)
+        handle = ctypes.c_void_p()
+        t0 = time.perf_counter()
+        if pairing is None:
+            rc = lib.borg_client_new(ctypes.byref(cfg), ctypes.byref(handle))
+        else:
+            rc = lib.borg_client_new_pairing(ctypes.byref(cfg), pairing[0], pairing[1], ctypes.byref(handle))
+        self.open_ms = (time.perf_counter() - t0) * 1000
+        if rc != OK:
+            raise RuntimeError(f"borg_client_new: {lib.borg_client_strerror(rc).decode()}")
+        self.c = handle
+        self.txbuf = ctypes.create_string_buffer(MAX_UNIT)
+        self.dial_started = None
+        self.ready_ms = None
+
+    # -- lifecycle
+    def start(self):
+        self.lib.borg_client_set_route(self.c, self.route, 1)
+        self.lib.borg_client_start(self.c, now_ms())
+
+    def close(self):
+        if self.c:
+            self.lib.borg_client_stop(self.c, now_ms())
+            self.pump()
+            self._drop()
+            self.lib.borg_client_free(self.c)
+            self.c = None
+
+    def _drop(self):
+        if self.transport is not None:
+            self.transport.close()
+            self.transport = None
+
+    def _fail(self):
+        self._drop()
+        self.lib.borg_client_transport_failed(self.c, self.gen, TRANSPORT_IO, now_ms())
+
+    def _dial(self, gen):
+        self._drop()
+        self.gen = gen
+        self.dial_started = time.perf_counter()
+        try:
+            self.transport = self.dial_route(self)
+        except (OSError, ConnectionError, ssl.SSLError):
+            self.lib.borg_client_transport_failed(self.c, gen, TRANSPORT_IO, now_ms())
+            return
+        self.lib.borg_client_transport_connected(self.c, gen, now_ms())
+
+    # -- the host loop
+    def pump(self):
+        raw = RawEvent()
+        while self.lib.borg_client_poll_event(self.c, ctypes.byref(raw)) == OK:
+            ev = Event(raw)
+            if ev.type == EV_DIAL:
+                self._dial(ev.link_gen)
+            elif ev.type == EV_CLOSE_TRANSPORT:
+                self._drop()
+            else:
+                self.events.append(ev)
+        if self.transport is not None:
+            n = ctypes.c_size_t()
+            try:
+                while self.lib.borg_client_poll_transmit(self.c, now_ms(), self.txbuf, MAX_UNIT, ctypes.byref(n)) == OK:
+                    self.transport.send(self.txbuf.raw[:n.value])
+                data = self.transport.recv()
+                if data:
+                    self.lib.borg_client_transport_recv(self.c, self.gen, data, len(data), now_ms())
+            except (OSError, ConnectionError, ssl.SSLError):
+                self._fail()
+        if self.lib.borg_client_next_deadline_ms(self.c) <= now_ms():
+            self.lib.borg_client_tick(self.c, now_ms())
+        if self.ready_ms is None and self.ready() and self.dial_started is not None:
+            self.ready_ms = (time.perf_counter() - self.dial_started) * 1000
+
+    def ready(self):
+        return self.lib.borg_client_ready(self.c) == 1
+
+    def paired(self):
+        return self.lib.borg_client_is_paired(self.c) == 1
+
+    def outbox(self):
+        n = ctypes.c_uint32()
+        self.lib.borg_client_outbox_count(self.c, ctypes.byref(n))
+        return n.value
+
+    def relay_headers(self):
+        headers = {}
+        buf, n = ctypes.create_string_buffer(8192), ctypes.c_size_t()
+        if self.lib.borg_client_relay_token(self.c, buf, 8192, ctypes.byref(n)) == OK and n.value:
+            headers["Authorization"] = "DPoP " + buf.raw[:n.value].rstrip(b"\0").decode()
+        if self.lib.borg_client_pair_relay_ticket(self.c, buf, 8192, ctypes.byref(n)) == OK and n.value:
+            headers["X-Borg-Pair-Ticket"] = buf.raw[:n.value].rstrip(b"\0").decode()
+        return headers
+
+    def has_pair_ticket(self):
+        buf, n = ctypes.create_string_buffer(128), ctypes.c_size_t()
+        return self.lib.borg_client_pair_relay_ticket(self.c, buf, 128, ctypes.byref(n)) == OK
+
+    # -- waiting
+    def wait(self, pred, timeout, others=()):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for e in (self, *others):
+                e.pump()
+            if pred():
+                return True
+            fds = [e.transport for e in (self, *others) if e.transport is not None]
+            select.select(fds, [], [], 0.005)
+        return pred()
+
+    def ack(self, cmd):
+        for e in self.events:
+            if e.type == EV_COMMAND_ACK and e.cmd_id == cmd:
+                return e
+        return None
+
+    def wait_ack(self, cmd, timeout=15):
+        self.wait(lambda: self.ack(cmd) is not None, timeout)
+        return self.ack(cmd)
+
+    def count(self, etype):
+        return sum(1 for e in self.events if e.type == etype)
+
+    def commits(self):
+        return b"\n".join(e.capnp for e in self.events if e.type == EV_RENDER_BLOCK_COMMIT)
+
+    def deltas(self):
+        return b"\n".join(e.capnp for e in self.events if e.type == EV_RENDER_BLOCK_DELTA)
+
+    def turn_states(self, sid):
+        return [e.state for e in self.events if e.type == EV_TURN_STATE_CHANGED and e.session_id == sid]
+
+    # -- commands
+    def create_session(self, cwd, provider, model, timeout=15):
+        cmd = ctypes.create_string_buffer(16)
+        rc = self.lib.borg_client_create_session(self.c, cwd.encode(), b"e2e", provider.encode(),
+                                                 model.encode() if model else None, None, now_ms(), cmd)
+        assert rc == OK, self.lib.borg_client_strerror(rc)
+        ack = self.wait_ack(cmd.raw, timeout)
+        assert ack is not None and ack.ack_status == ACK_ACCEPTED, "CreateSession acked"
+        return ack.result_id
+
+    def subscribe(self, sid, timeout=15):
+        before = self.count(EV_SNAPSHOT_APPLIED)
+        rc = self.lib.borg_client_subscribe(self.c, sid, 1, 0, now_ms())
+        assert rc == OK, self.lib.borg_client_strerror(rc)
+        return self.wait(lambda: self.count(EV_SNAPSHOT_APPLIED) > before, timeout)
+
+    def send_prompt(self, sid, text):
+        cmd = ctypes.create_string_buffer(16)
+        rc = self.lib.borg_client_send_prompt(self.c, sid, text.encode(), None, 0, now_ms(), cmd)
+        assert rc == OK, self.lib.borg_client_strerror(rc)
+        return cmd.raw
+
+    def steer(self, sid, text):
+        cmd = ctypes.create_string_buffer(16)
+        rc = self.lib.borg_client_steer_turn(self.c, sid, 0, text.encode(), now_ms(), cmd)
+        assert rc == OK, self.lib.borg_client_strerror(rc)
+        return cmd.raw
+
+    def wait_turn_end(self, sid, after, timeout=30, others=()):
+        """Waits for a terminal TurnStateChanged beyond the first `after` state changes."""
+        def done():
+            states = self.turn_states(sid)[after:]
+            return any(s in (TURN_COMPLETED, TURN_FAILED, TURN_CANCELLED) for s in states)
+        ok = self.wait(done, timeout, others)
+        return ok, self.turn_states(sid)[after:]
+
+    # -- cold-start cache
+    def cached_blocks(self, sid):
+        arr, n, last = ctypes.POINTER(CachedBlock)(), ctypes.c_size_t(), ctypes.c_uint64()
+        rc = self.lib.borg_client_cached_blocks(self.c, sid, ctypes.byref(arr), ctypes.byref(n), ctypes.byref(last))
+        assert rc == OK, self.lib.borg_client_strerror(rc)
+        return [ctypes.string_at(arr[i].block, arr[i].block_len) for i in range(n.value)], last.value
+
+    def cached_session_ids(self):
+        arr, n = ctypes.POINTER(CachedSession)(), ctypes.c_size_t()
+        rc = self.lib.borg_client_cached_sessions(self.c, ctypes.byref(arr), ctypes.byref(n))
+        assert rc == OK, self.lib.borg_client_strerror(rc)
+        return [bytes(arr[i].session_id) for i in range(n.value)]
+
+
+def new_identity(lib):
+    handle = ctypes.c_void_p()
+    assert lib.borg_identity_generate(SUITE_STANDARD, None, ctypes.byref(handle)) == OK
+    buf, n = ctypes.create_string_buffer(512), ctypes.c_size_t()
+    rc = lib.borg_identity_serialize_private(handle, buf, 512, ctypes.byref(n))
+    lib.borg_identity_free(handle)
+    assert rc == OK
+    return buf.raw[:n.value]
+
+
+def unix_dialer(path):
+    def dial(engine):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.connect(path)
+        except OSError:
+            s.close()
+            raise
+        return StreamTransport(s)
+    return dial
+
+
+def direct_dialer(port):
+    return lambda engine: StreamTransport(open_tls("127.0.0.1", port))
+
+
+def relay_dialer(port, host_id_hex, cafile):
+    return lambda engine: open_ws("127.0.0.1", port, f"/ws/client/{host_id_hex}", engine.relay_headers(), cafile)
+
+
+def uuid_text(raw):
+    return str(uuid.UUID(bytes=raw))
+
+
+# ---------------------------------------------------------------------------------- process harness
+
+class LiveCase(unittest.TestCase):
+    lib = None
+
+    @classmethod
+    def setUpClass(cls):
+        missing = [b for b in ("borgd", "borg-relay", "borg-capture") if not (BIN_DIR / b).is_file()]
+        if missing or not LIB_PATH.is_file():
+            raise unittest.SkipTest(f"build the release binaries first (missing {missing or LIB_PATH})")
+        if LiveCase.lib is None:
+            LiveCase.lib = load_lib()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="borg2-e2e-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.procs = []
+        self.addCleanup(self._reap)
+        for d in ("home", "run", "ws", "xdgcfg"):
+            (self.root / d).mkdir()
+        self.env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.root / "home"),
+            "BORG_HOME": str(self.root / "home" / ".borg"),
+            "CLAUDE_CONFIG_DIR": str(self.root / "home" / ".claude"),
+            "CODEX_HOME": str(self.root / "home" / ".codex"),
+            "XDG_RUNTIME_DIR": str(self.root / "run"),
+            "XDG_CONFIG_HOME": str(self.root / "xdgcfg"),
+            "XDG_DATA_HOME": str(self.root / "home" / ".local" / "share"),
+            "ANTHROPIC_API_KEY": "sk-ant-api-test",
+            "OPENAI_API_KEY": "sk-openai-test",
+        }
+        self.sock = str(self.root / "run" / "borg" / "borgd.sock")
+        self.engines = []
+
+    # -- processes
+    def spawn(self, name, argv, env=None):
+        log = open(self.root / f"{name}.log", "wb")  # noqa: SIM115 - closed by _reap after the process exits
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                env=env or self.env, cwd=str(self.root), start_new_session=True)
+        self.procs.append((proc, log))
+        return proc
+
+    def log_text(self, name):
+        try:
+            return (self.root / f"{name}.log").read_text(errors="replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_log(self, name, needle, timeout=20):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            text = self.log_text(name)
+            if needle in text:
+                return text
+            time.sleep(0.01)
+        self.fail(f"{name} never logged {needle!r}:\n{self.log_text(name)[-2000:]}")
+
+    def _reap(self):
+        for e in self.engines:
+            e.close()
+        for proc, log in self.procs:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(3)
+                except subprocess.TimeoutExpired:
+                    pass
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            proc.wait()
+            log.close()
+
+    def stop(self, proc, sig=signal.SIGTERM):
+        os.killpg(proc.pid, sig)
+        proc.wait(10)
+
+    def start_mock(self):
+        self.spawn("mock", [sys.executable, str(MOCK_SERVER), "--port", "0"])
+        line = self.wait_log("mock", "\n").splitlines()[0]
+        return json.loads(line)["url"]
+
+    def borgd_args(self, mock_url, *extra):
+        return [str(BIN_DIR / "borgd"), "--data-dir", str(self.root / "data"), "--config-dir", str(self.root / "cfg"),
+                "--socket", self.sock, "--provider", "claude", "--model", "mock-model",
+                "--provider-base", mock_url, "--workspace", str(self.root / "ws"), *extra]
+
+    def start_borgd(self, mock_url, *extra, name="borgd"):
+        proc = self.spawn(name, self.borgd_args(mock_url, *extra))
+        self.wait_log(name, "listening on")
+        return proc
+
+    def borgd_cli(self, *args, timeout=20):
+        r = subprocess.run([str(BIN_DIR / "borgd"), *args], env=self.env, capture_output=True, text=True,
+                           timeout=timeout, stdin=subprocess.DEVNULL, check=False)
+        return r
+
+    def status(self):
+        r = self.borgd_cli("status", "--socket", self.sock, "--json")
+        return json.loads(r.stdout) if r.stdout.strip() else {}
+
+    def rpc(self, method, params, timeout=10):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(self.sock)
+            s.sendall((json.dumps({"id": 1, "method": method, "params": params}) + "\n").encode())
+            buf = b""
+            while b"\n" not in buf:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+        return json.loads(buf.split(b"\n", 1)[0])
+
+    # -- engines
+    def local_creds(self):
+        cfg = self.root / "cfg"
+        return (cfg / "device.key").read_bytes(), (cfg / "psk").read_bytes(), (cfg / "host.pub").read_bytes()
+
+    def local_engine(self, db, route=ROUTE_LOCAL_IPC, dial=None):
+        device, psk, host = self.local_creds()
+        e = Engine(self.lib, str(self.root / db), device, psk, server_public=host, route=route,
+                   dial=dial or unix_dialer(self.sock))
+        self.engines.append(e)
+        return e
+
+    def release(self, engine):
+        engine.close()
+        self.engines.remove(engine)
+
+
+def metric(label, value):
+    sys.stderr.write(f"\n    [metric] {label}: {value}\n")
+
+
+def make_cert(root):
+    cert, key = root / "relay-cert.pem", root / "relay-key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                    "-keyout", str(key), "-out", str(cert), "-days", "1", "-subj", "/CN=127.0.0.1",
+                    "-addext", "subjectAltName=IP:127.0.0.1"], check=True, capture_output=True, stdin=subprocess.DEVNULL)
+    return cert, key
+
+
+def log_port(text, marker):
+    tail = text.split(marker, 1)[1]
+    return int(tail.split()[0])
+
+
+class RelayPairingTest(LiveCase):
+    """1: borgd + borg-relay (TLS/WSS), QR-only first contact, live turn, lean flags=0 reconnect."""
+
+    def test_qr_pairing_turn_and_flags0_reconnect(self):
+        mock = self.start_mock()
+        cert, key = make_cert(self.root)
+        self.spawn("relay", [str(BIN_DIR / "borg-relay"), "--listen", "127.0.0.1:0", "--tls-cert", str(cert),
+                             "--tls-key", str(key)])
+        rport = log_port(self.wait_log("relay", "listening on port"), "listening on port")
+        relay_url = f"wss://127.0.0.1:{rport}"
+        self.start_borgd(mock, "--relay", relay_url, "--relay-ca", str(cert))
+        deadline = time.monotonic() + 20
+        while not self.status().get("relay_connected") and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(self.status().get("relay_connected"), "borgd registered at borg-relay")
+
+        r = self.borgd_cli("pair", "--socket", self.sock, "--relay", relay_url, "--json")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        uri = json.loads(r.stdout)["uri"]
+        self.assertTrue(uri.startswith("borg-pair://v2/"))
+        info = decode_pair_uri(uri)
+        self.assertEqual(info["host_id"].hex(), self.status()["host_id"])
+        self.assertEqual(self.status()["pairing_windows"], 1)
+
+        # The phone knows only what the QR carries: host id, root key hash, PSK and relay URL.
+        phone_key = new_identity(self.lib)
+        rhost, rport_qr = info["relay_url"].removeprefix("wss://").rsplit(":", 1)
+        self.assertEqual((rhost, int(rport_qr)), ("127.0.0.1", rport))
+        dial = relay_dialer(rport, info["host_id"].hex(), str(cert))
+        pairing = (info["host_id"], info["root_sha"])
+        db = str(self.root / "phone.db")
+        phone = Engine(self.lib, db, phone_key, info["psk"], pairing=pairing, route=ROUTE_THIN_RELAY, dial=dial,
+                       platform=PLATFORM_IOS)
+        self.engines.append(phone)
+        self.assertFalse(phone.paired())
+        self.assertTrue(phone.has_pair_ticket(), "unpaired engine presents X-Borg-Pair-Ticket")
+        phone.start()
+        self.assertTrue(phone.wait(phone.ready, 30), "Hello -> Welcome through borg-relay after pairing")
+        self.assertTrue(phone.paired(), "BORG_HS_FLAG_PAIRING adopted the root-verified host identity")
+        self.assertTrue(phone.wait(lambda: phone.count(EV_WELCOME) == 1, 5), "one Welcome")
+        st = self.status()
+        self.assertEqual((st["devices"], st["pairing_windows"]), (2, 0), "device persisted, window consumed")
+        metric("relay pairing handshake -> Welcome (ms)", round(phone.ready_ms or -1, 1))
+
+        sid = phone.create_session(str(self.root / "ws"), "claude", "mock-model")
+        self.assertTrue(phone.subscribe(sid))
+        cmd = phone.send_prompt(sid, "hello over the relay")
+        ack = phone.wait_ack(cmd)
+        self.assertIsNotNone(ack)
+        self.assertEqual(ack.ack_status, ACK_ACCEPTED)
+        ok, states = phone.wait_turn_end(sid, 0)
+        self.assertTrue(ok and TURN_COMPLETED in states, f"turn completed through the relay ({states})")
+        phone.wait(lambda: ANTHROPIC_REPLY in phone.commits(), 5)
+        self.assertIn(ANTHROPIC_REPLY, phone.commits(), "RenderBlockCommit over borgd -> relay -> client")
+        self.assertGreaterEqual(phone.count(EV_RENDER_BLOCK_DELTA), 3, "live RenderBlockDelta stream")
+        self.release(phone)
+
+        # Restart on the same cache without the QR (no ticket, no pairing window): only the lean
+        # flags=0 handshake can succeed.
+        reopened = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            e = Engine(self.lib, db, phone_key, info["psk"], pairing=pairing, route=ROUTE_THIN_RELAY, dial=dial,
+                       platform=PLATFORM_IOS)
+            ids = e.cached_session_ids()
+            blocks, last = e.cached_blocks(sid)
+            reopened.append((time.perf_counter() - t0) * 1000)
+            self.assertEqual(ids, [sid])
+            self.assertIn(ANTHROPIC_REPLY, b"".join(blocks), "cached blocks reload from SQLite")
+            self.assertGreater(last, 0)
+            self.assertTrue(e.paired() and not e.has_pair_ticket(), "cache opens paired; no pairing ticket")
+            if len(reopened) < 3:
+                e.close()
+        cold = min(reopened)
+        metric("cold-start SQLite reload, relay phone (ms, best of 3)", f"{cold:.3f} {[round(x, 3) for x in reopened]}")
+        self.assertLess(cold, 5.0, "sub-5 ms cold-start reload")
+        self.engines.append(e)
+        e.start()
+        self.assertTrue(e.wait(e.ready, 30), "paired reconnect with flags=0 through borg-relay")
+        self.assertEqual(self.status()["pairing_windows"], 0)
+        metric("relay flags=0 reconnect -> Welcome (ms)", round(e.ready_ms or -1, 1))
+        cmd2 = e.send_prompt(sid, "and once more")
+        ack2 = e.wait_ack(cmd2)
+        self.assertTrue(ack2 is not None and ack2.ack_status == ACK_ACCEPTED)
+        ok, states = e.wait_turn_end(sid, 0)
+        self.assertTrue(ok and TURN_COMPLETED in states, f"second turn after reconnect ({states})")
+
+
+class AcpSteerTest(LiveCase):
+    """2: Gemini ACP steer through real borgd + mock_acp.py: the CANCELED step is never replayed."""
+
+    def test_steer_omits_canceled_step(self):
+        sys.path.insert(0, str(MOCK_ACP.parent))
+        try:
+            import mock_acp
+        finally:
+            sys.path.remove(str(MOCK_ACP.parent))
+        omitted = mock_acp.STEER_STEP_TEXT
+        mock = self.start_mock()
+        record = self.root / "acp.ndjson"
+        self.start_borgd(mock, "--acp-cmd",
+                         f"{sys.executable} {MOCK_ACP} acp --scenario cancel-omit-history --record {record}")
+        c = self.local_engine("client.db")
+        c.start()
+        self.assertTrue(c.wait(c.ready, 15))
+        sid = c.create_session(str(self.root / "ws"), "gemini", "")
+        self.assertTrue(c.subscribe(sid))
+        first = c.send_prompt(sid, "check the workspace")
+        self.assertTrue(c.wait(lambda: b"green." in c.deltas(), 20), "in-flight ACP step streams")
+        self.assertEqual(c.ack(first).ack_status, ACK_ACCEPTED)
+        steer = c.steer(sid, "focus on the tests")
+        ack = c.wait_ack(steer)
+        self.assertTrue(ack is not None and ack.ack_status == ACK_ACCEPTED, "SteerTurn accepted mid-turn")
+        reply = b"Mock Antigravity reply to: focus on the tests"
+        self.assertTrue(c.wait(lambda: reply in c.commits(), 30), "agent answered the steer")
+        ok, states = c.wait_turn_end(sid, 0)
+        self.assertTrue(ok, f"turn ended ({states})")
+        self.assertEqual(c.commits().count(omitted.strip().encode()), 1, "CANCELED step shown once, never replayed")
+
+        frames = [json.loads(line) for line in record.read_text().splitlines() if line.strip()]
+        prompts = [f["msg"] for f in frames if f["dir"] == "in" and f["msg"].get("method") == "session/prompt"]
+        self.assertGreaterEqual(len(prompts), 2)
+        steer_text = "".join(b.get("text", "") for b in prompts[1]["params"]["prompt"] if isinstance(b, dict))
+        shown = mock_acp.CONTINUITY.search(steer_text)
+        self.assertIsNotNone(shown, "steer prompt carries <already-shown-assistant-reply>")
+        self.assertEqual(shown.group(1).strip(), omitted.strip(), "continuity holds exactly the omitted reply")
+        chunks_after = []
+        seen_steer = False
+        for f in frames:
+            m = f["msg"]
+            if f["dir"] == "in" and m.get("method") == "session/prompt":
+                seen_steer = m is prompts[1] or seen_steer
+                continue
+            if seen_steer and f["dir"] == "out" and m.get("method") == "session/update":
+                upd = m["params"]["update"]
+                if upd.get("sessionUpdate") == "agent_message_chunk":
+                    chunks_after.append(upd["content"].get("text", ""))
+        self.assertNotIn(omitted.strip(), "".join(chunks_after), "agent did not repeat the canceled step")
+
+
+class CaptureDeliveryTest(LiveCase):
+    """3: the compiled borg-capture against the live borgd.sock: dry run, delivery, dedup, cancel."""
+
+    def capture(self, *args, env=None, timeout=30):
+        return subprocess.run([str(BIN_DIR / "borg-capture"), *args], env=env or self.cap_env, capture_output=True,
+                              text=True, timeout=timeout, cwd=str(self.root / "ws"), stdin=subprocess.DEVNULL,
+                              check=False)
+
+    def test_capture_delivers_idempotently_and_cancels(self):
+        mock = self.start_mock()
+        self.start_borgd(mock)
+        c = self.local_engine("client.db")
+        c.start()
+        self.assertTrue(c.wait(c.ready, 15))
+        sid = c.create_session(str(self.root / "ws"), "claude", "mock-model")
+        self.assertTrue(c.subscribe(sid))
+        shots = self.root / "shots"
+        cfg = self.root / "xdgcfg" / "borg"
+        cfg.mkdir(parents=True)
+        # editor.toml [capture] supplies the tool, directory and quiet UI; the environment and flags
+        # layer over it.
+        (cfg / "editor.toml").write_text(
+            "[capture]\n"
+            "screenshot_command = \"printf 'PNGDATA' > {output}\"\n"
+            f"screenshot_dir = \"{shots}\"\n"
+            "mode = \"still\"\nhold_button = \"none\"\nhud = false\ndictation = false\n"
+            "sounds = true\nnotifications = true\n")
+        self.cap_env = dict(self.env, BORG_CAPTURE_SOUNDS="0", BORG_CAPTURE_NOTIFICATIONS="0")
+        sid_text = uuid_text(sid)
+        turns_before = self.status()["turns_completed"]
+
+        dry = self.capture("--dry-run", "--json", "--session", sid_text, "--note", "dry run note")
+        self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+        out = json.loads(dry.stdout)
+        self.assertTrue(out["dry_run"])
+        self.assertEqual(out["mode"], "still", "mode from editor.toml")
+        self.assertEqual((out["target"] or {}).get("session_id"), sid_text)
+        self.assertEqual(len(out["attachments"]), 1)
+        shot = Path(out["attachments"][0])
+        self.assertEqual(shot.parent, shots, "screenshot_dir from editor.toml")
+        self.assertEqual(shot.read_bytes(), b"PNGDATA", "screenshot_command from editor.toml")
+        time.sleep(0.3)
+        c.pump()
+        self.assertEqual(self.status()["turns_completed"], turns_before, "dry run delivers nothing")
+
+        states_before = len(c.turn_states(sid))
+        real = self.capture("--json", "--session", sid_text, "--note", "capture note for borgd", "--delivery", "queue")
+        self.assertEqual(real.returncode, 0, real.stdout + real.stderr)
+        delivered = json.loads(real.stdout)
+        message_id = delivered.get("message_id")
+        self.assertTrue(message_id, f"delivery reports its message_id: {real.stdout}")
+        ok, states = c.wait_turn_end(sid, states_before)
+        self.assertTrue(ok and TURN_COMPLETED in states, f"borgd ran the captured prompt ({states})")
+        listed = self.rpc("sessions.list", {"live": True})["result"]
+        self.assertIn(sid_text, [s["session_id"] for s in listed], "sessions.list reflects the session")
+        turns_after = self.status()["turns_completed"]
+        self.assertEqual(turns_after, turns_before + 1)
+
+        replay = self.rpc("session.prompt", {"session_id": sid_text, "message_id": message_id,
+                                             "text": "capture note for borgd", "attachments": [], "delivery": "queue"})
+        self.assertTrue(replay["result"]["ok"] and replay["result"]["duplicate"], f"message_id dedup: {replay}")
+        time.sleep(0.5)
+        c.pump()
+        self.assertEqual(self.status()["turns_completed"], turns_after, "a replayed message_id starts no turn")
+
+        # Cancel mid-capture. The environment overrides editor.toml's tool with a slow one.
+        slow_env = dict(self.cap_env, BORG_CAPTURE_SCREENSHOT_COMMAND="sleep 30; printf X > {output}")
+        before_files = set(shots.iterdir())
+        slow = self.spawn("capture-slow", [str(BIN_DIR / "borg-capture"), "--session", sid_text, "--note", "never"],
+                          env=slow_env)
+        deadline = time.monotonic() + 15
+        phase = ""
+        while time.monotonic() < deadline:
+            st = json.loads(self.capture("status", "--json", env=slow_env).stdout)
+            self.assertEqual(st["screenshot_dir"], str(shots), "status reports the editor.toml config")
+            phase = (st["active"] or {}).get("phase", "")
+            if phase == "capturing_still":
+                break
+            time.sleep(0.05)
+        self.assertEqual(phase, "capturing_still", "status reports the running capture")
+        cancel = self.capture("cancel", "--json", env=slow_env)
+        self.assertEqual(cancel.returncode, 0, cancel.stdout + cancel.stderr)
+        reply = json.loads(cancel.stdout)
+        self.assertEqual((reply.get("phase"), reply.get("action")), ("capturing_still", "cancelling"))
+        slow.wait(10)
+        self.assertEqual(set(shots.iterdir()), before_files, "cancelled capture left no screenshot")
+        time.sleep(0.3)
+        self.assertEqual(self.status()["turns_completed"], turns_after, "cancelled capture delivered nothing")
+
+
+class SigkillRecoveryTest(LiveCase):
+    """4: SIGKILL borgd after a turn, queue offline, restart on the same dirs, replay the outbox."""
+
+    def test_sigkill_offline_outbox_replay(self):
+        mock = self.start_mock()
+        borgd = self.start_borgd(mock)
+        c = self.local_engine("client.db")
+        c.start()
+        self.assertTrue(c.wait(c.ready, 15))
+        sid = c.create_session(str(self.root / "ws"), "claude", "mock-model")
+        self.assertTrue(c.subscribe(sid))
+        cmd1 = c.send_prompt(sid, "turn one before the crash")
+        self.assertEqual(c.wait_ack(cmd1).ack_status, ACK_ACCEPTED)
+        ok, states = c.wait_turn_end(sid, 0)
+        self.assertTrue(ok and TURN_COMPLETED in states, f"turn 1 ({states})")
+        c.wait(lambda: ANTHROPIC_REPLY in c.commits(), 5)
+        turn1_blocks, _ = c.cached_blocks(sid)
+
+        borgd.send_signal(signal.SIGKILL)
+        borgd.wait(10)
+        self.assertTrue(c.wait(lambda: not c.ready(), 15), "client noticed the dead daemon")
+        cmd2 = c.send_prompt(sid, "turn two queued while borgd was dead")
+        self.assertEqual(c.outbox(), 1, "SendPrompt parked in the SQLite outbox")
+        self.release(c)
+        c2 = self.local_engine("client.db")
+        self.assertEqual(c2.outbox(), 1, "outbox survives an engine restart")
+
+        self.start_borgd(mock, name="borgd2")
+        doctor = self.borgd_cli("doctor", "--socket", self.sock, "--data-dir", str(self.root / "data"),
+                                "--config-dir", str(self.root / "cfg"), "--json")
+        report = json.loads(doctor.stdout)
+        self.assertTrue(report["ok"], doctor.stdout)
+        checks = {ch["name"]: ch["ok"] for ch in report["checks"]}
+        self.assertTrue(checks.get("borgd socket") and checks.get("host identity") and checks.get("data dir"))
+        self.assertEqual(self.status()["sessions"], 1, "session recovered from the SQLite WAL store")
+
+        c2.start()
+        ack = c2.wait_ack(cmd2, 30)
+        self.assertIsNotNone(ack, "outbox replayed after reconnect")
+        self.assertEqual(ack.ack_status, ACK_ACCEPTED)
+        self.assertTrue(c2.wait(lambda: c2.outbox() == 0, 10), "CommandAck retired the outbox entry")
+        ok, states = c2.wait_turn_end(sid, 0)
+        self.assertTrue(ok and TURN_COMPLETED in states, f"turn 2 after restart ({states})")
+        self.assertTrue(c2.wait(lambda: b"".join(c2.cached_blocks(sid)[0]).count(ANTHROPIC_REPLY) >= 2, 10))
+        blocks, _ = c2.cached_blocks(sid)
+        joined = b"".join(blocks)
+        self.assertEqual(joined.count(ANTHROPIC_REPLY), 2, "turn 1 and turn 2 replies both intact")
+        self.assertGreater(len(blocks), len(turn1_blocks), "turn 2 appended to the recovered journal")
+        for b in turn1_blocks:
+            self.assertIn(b, blocks, "every turn 1 block survived the crash byte-for-byte")
+
+
+class DirectTlsConcurrencyTest(LiveCase):
+    """5: four concurrent engines on the direct TLS 1.3 listener, latency and footprint gates."""
+
+    def test_four_clients_direct_tls(self):
+        mock = self.start_mock()
+        self.start_borgd(mock, "--listen", "127.0.0.1:0", "--ephemeral-tls")
+        port = log_port(self.wait_log("borgd", "listener on port"), "listener on port")
+
+        engines = [self.local_engine(f"client{i}.db", route=ROUTE_DIRECT_LAN, dial=direct_dialer(port))
+                   for i in range(4)]
+        lead, rest = engines[0], engines[1:]
+        for e in engines:
+            e.start()
+        self.assertTrue(lead.wait(lambda: all(e.ready() for e in engines), 30, rest), "all four online")
+        latencies = [round(e.ready_ms, 1) for e in engines]
+        metric("direct TLS 1.3 X25519MLKEM768 + hybrid PQC handshake -> Welcome (ms)", latencies)
+        self.assertEqual(self.status()["clients"], 4)
+
+        sids = [e.create_session(str(self.root / "ws"), "claude", "mock-model") for e in engines]
+        for e, sid in zip(engines, sids):
+            self.assertTrue(e.subscribe(sid))
+        t0 = time.perf_counter()
+        cmds = [e.send_prompt(sid, f"parallel prompt {i}") for i, (e, sid) in enumerate(zip(engines, sids))]
+        done = lambda: all(any(s == TURN_COMPLETED for s in e.turn_states(sid)) for e, sid in zip(engines, sids))
+        self.assertTrue(lead.wait(done, 60, rest), "four parallel turns completed without deadlock")
+        wall = (time.perf_counter() - t0) * 1000
+        metric("4 parallel turns wall time (ms)", round(wall, 1))
+        self.assertLess(wall, 10000, "no peer starved while the others streamed")
+        for e, sid, cmd in zip(engines, sids, cmds):
+            self.assertEqual(e.ack(cmd).ack_status, ACK_ACCEPTED)
+            self.assertIn(ANTHROPIC_REPLY, e.commits())
+            self.assertGreaterEqual(e.count(EV_RENDER_BLOCK_DELTA), 3)
+            self.assertEqual(e.count(11), 0, "no ResyncRequired: no dropped frames")
+            self.assertEqual(e.lib.borg_client_link_state(e.c), LINK_ONLINE)
+
+        # Checked after the concurrent phase: a bare TLS probe that hangs up early is known to starve
+        # concurrently dialing peers for ~15 s (reported to the borgd owner).
+        probe = subprocess.run(["openssl", "s_client", "-connect", f"127.0.0.1:{port}", "-groups", "X25519MLKEM768",
+                                "-tls1_3", "-brief"], input="", capture_output=True, text=True, timeout=20, check=False)
+        self.assertIn("X25519MLKEM768", probe.stdout + probe.stderr, "listener negotiates X25519MLKEM768")
+        self.assertIn("TLSv1.3", probe.stdout + probe.stderr)
+
+        cached = len(lead.cached_blocks(sids[0])[0])
+        for e in list(engines):
+            self.release(e)
+        device, psk, host = self.local_creds()
+        reloads = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            e = Engine(self.lib, str(self.root / "client0.db"), device, psk, server_public=host,
+                       route=ROUTE_DIRECT_LAN, dial=direct_dialer(port))
+            ids = e.cached_session_ids()
+            blocks, _ = e.cached_blocks(sids[0])
+            reloads.append((time.perf_counter() - t0) * 1000)
+            e.close()
+            self.assertIn(sids[0], ids)
+            self.assertEqual(len(blocks), cached)
+        metric("cold-start SQLite reload (ms, best of 3)", f"{min(reloads):.3f} {[round(x, 3) for x in reloads]}")
+        self.assertLess(min(reloads), 10.0)
+
+        sizes = {b: (BIN_DIR / b).stat().st_size for b in BINARIES if (BIN_DIR / b).is_file()}
+        metric("release binary sizes (bytes)", sizes)
+        self.assertEqual(sorted(sizes), sorted(BINARIES), f"all release binaries present in {BIN_DIR}")
+        for name, size in sizes.items():
+            self.assertLess(size, MAX_BINARY_BYTES, f"{name} under 10 MB")
+
+
+if __name__ == "__main__":
+    unittest.main()
