@@ -2,10 +2,15 @@ module tui_app;
 use strings;
 use process;
 use fs;
+use json;
 use tui_term;
 use tui_state;
 use tui_markdown;
 use tui_widgets;
+use tui_settings;
+use tui_signin;
+use tui_qr;
+use ultrathink;
 use borg_proto;
 use ffi_client;
 use ffi_crypto;
@@ -23,7 +28,6 @@ use net_tunnel;
 
 extern "C" lib "c" as "poll" fn c_poll(fds: CMutPtr, count: u64, timeout: i32) -> i32;
 extern "C" lib "c" as "read" fn c_read(fd: i32, buf: &mut [u8]) -> i64;
-extern "C" lib "c" as "strlen" fn c_strlen(p: CMutPtr) -> u64;
 extern "C" lib "c" as "getuid" fn c_getuid() -> u32;
 
 // ---- client events ----
@@ -236,6 +240,38 @@ pub fn encode_switch_model(cmd_id: &[u8], session: &[u8], model: &[u8], effort: 
     return finish(&mut b, .ConfigureSession);
 }
 
+// ConfigureSession with only the non-empty fields set, so the session keeps the rest.
+pub fn encode_configure_session(cmd_id: &[u8], session: &[u8], provider: &[u8], model: &[u8], effort: &[u8]) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::ConfigureSessionBuilder::init_root(&mut b)?;
+    r.set_client_cmd_id(&mut b, cmd_id)?;
+    r.set_session_id(&mut b, session)?;
+    if provider.len() != 0 {
+        r.set_provider(&mut b, provider)?;
+    }
+    if model.len() != 0 {
+        r.set_model(&mut b, model)?;
+    }
+    if effort.len() != 0 {
+        r.set_effort(&mut b, effort)?;
+    }
+    return finish(&mut b, .ConfigureSession);
+}
+
+// A call to a borgd extension: `action` with a JSON `payload`, the session when there is one.
+pub fn encode_invoke_extension(cmd_id: &[u8], session: &[u8], extension: &[u8], action: &[u8], payload: &[u8]) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::InvokeExtensionBuilder::init_root(&mut b)?;
+    r.set_client_cmd_id(&mut b, cmd_id)?;
+    r.set_extension_id(&mut b, extension)?;
+    r.set_action(&mut b, action)?;
+    r.set_payload(&mut b, payload)?;
+    if session.len() == 16 {
+        r.set_session_id(&mut b, session)?;
+    }
+    return finish(&mut b, .InvokeExtension);
+}
+
 pub fn encode_provide_secret(cmd_id: &[u8], session: &[u8], request_id: &[u8], secret: &[u8], remember: bool) -> borg_proto::Status!u8[] {
     mut b := borg_proto::Builder::new();
     r := borg_proto::ProvideSecretBuilder::init_root(&mut b)?;
@@ -369,146 +405,558 @@ pub fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms:
     return Some(it);
 }
 
-// ---- dictation (push-to-talk) ----
+// ---- borg.control RPC ----
 
-// Local dictation through ffi_media: available only when a capture backend, the parakeet runtime
-// and its model are present; otherwise every request degrades to a notice.
-pub struct Dictation {
-    pub available: bool,
-    pub reason: u8[],
-    pub recording: bool,
-    pub started_ms: u64,
-    cap: u64,
-    samples: u8[],
-    rt: ffi_media::BorgDictRuntime
+// Settings, sign-in, dictation, MCP/LSP/remote status and pairing are calls to this borgd
+// extension: an InvokeExtension whose action is the method and whose payload is the JSON params.
+// The reply comes back as BlobChunkEvt frames whose transferId is the command's clientCmdId,
+// `{"ok":true,"result":…}` or `{"ok":false,"error":"…"}`.
+pub const CONTROL_EXTENSION: string = "borg.control";
+// How often a running sign-in is polled; nothing polls otherwise.
+pub const LOGIN_POLL_MS: u64 = 400;
+
+// What the model picker chooses: the session's model, the default model, or a helper's.
+const PICK_SESSION: u8 = 0;
+const PICK_DEFAULT: u8 = 1;
+const PICK_COMMIT: u8 = 2;
+const PICK_TITLE: u8 = 3;
+
+// A `borg.control` call awaiting its reply: `total` bytes arrive into `buf`.
+pub struct PendingRpc {
+    pub req_id: u8[],
+    pub method: u8[],
+    pub buf: u8[],
+    pub total: u64
 }
 
-impl Dictation {
-    pub fn unavailable(reason: &[u8]) -> Dictation {
-        rt: ffi_media::BorgDictRuntime = ffi_media::BorgDictRuntime { model: .ParakeetV2, accel: .Auto, .. };
-        return Dictation { available: false, reason: reason.copy(), recording: false, started_ms: 0, cap: 0, samples: u8[], rt: rt };
-    }
+fn jm(key: &str, value: json::Value) -> json::Member {
+    return json::Member { key: key.to_string(), value: value };
+}
 
-    // Discovers the runtime from the environment; never starts anything.
-    pub fn probe() -> Dictation {
-        mut d := Dictation::unavailable("dictation unavailable");
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_media::borg_dict_discover_env(&mut d.rt);
-        }
-        if rc != ffi_media::BORG_OK {
-            d.reason = "dictation unavailable: runtime not found".bytes().copy();
-            return d;
-        }
-        if d.rt.model_installed == 0 {
-            d.reason = "dictation unavailable: model not installed".bytes().copy();
-            return d;
-        }
-        if d.rt.runtime_installed == 0 {
-            d.reason = "dictation unavailable: runtime not installed".bytes().copy();
-            return d;
-        }
-        d.available = true;
-        d.reason.clear();
-        return d;
-    }
+fn js(s: &[u8]) -> json::Value {
+    return json::Value::Str(s.to_text_lossy());
+}
 
-    pub fn capture_fd(&self) -> i32 {
-        if !self.recording {
-            return -1;
-        }
-        mut fd: i32 = -1;
-        unsafe {
-            fd = ffi_media::borg_audio_capture_fd(self.cap);
-        }
-        return fd;
-    }
+fn jn(n: u64) -> json::Value {
+    return json::Value::Int(n.i64());
+}
 
-    pub fn start(&mut self, now_ms: u64) -> u8[]? {
-        if !self.available {
-            return Some(self.reason.copy());
-        }
-        mut out := ffi_media::PtrOut { val: 0 };
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_media::borg_audio_capture_start(.Auto, &mut out);
-        }
-        if (rc != ffi_media::BORG_OK) || (out.val == 0) {
-            mut msg := "dictation unavailable: ".bytes().copy();
-            msg.append(&ffi_media::strerror(rc));
-            return Some(msg);
-        }
-        self.cap = out.val;
-        self.samples.clear();
-        self.recording = true;
-        self.started_ms = now_ms;
+fn jlist(items: &u8[][]) -> json::Value {
+    mut out := json::Value[];
+    for s in items {
+        out.push(js(s));
+    }
+    return json::Value::Array(out);
+}
+
+fn jtext(members: json::Member[]) -> u8[] {
+    return json::to_text(&json::Value::Object(members)).bytes().copy();
+}
+
+fn opt_text(v: &json::Value, key: &[u8]) -> u8[]? {
+    f := v.get(key) ?? return None;
+    s := f.as_str() ?? return None;
+    return Some(s.bytes().copy());
+}
+
+fn text_of(v: &json::Value, key: &[u8]) -> u8[] {
+    return opt_text(v, key) ?? u8[];
+}
+
+fn opt_bool(v: &json::Value, key: &[u8]) -> bool? {
+    f := v.get(key) ?? return None;
+    return f.as_bool();
+}
+
+fn opt_u64(v: &json::Value, key: &[u8]) -> u64? {
+    f := v.get(key) ?? return None;
+    n := f.as_i64() ?? return None;
+    if n < 0 {
         return None;
     }
+    return Some(n.u64());
+}
 
-    // Reads whatever audio is buffered without blocking.
-    pub fn drain(&mut self) {
-        if !self.recording {
-            return;
-        }
-        mut buf := u8[0; 8192];
-        loop {
-            mut n: i32 = 0;
-            unsafe {
-                n = ffi_media::borg_audio_capture_read(self.cap, buf.cptr_mut(), 4096, 0);
-            }
-            if n <= 0 {
-                return;
-            }
-            self.samples.append(buf[0..(n.u64() * 2).min(buf.len())]);
+fn opt_texts(v: &json::Value, key: &[u8]) -> u8[][]? {
+    f := v.get(key) ?? return None;
+    items := f.as_array() ?? return None;
+    mut out := u8[][];
+    for it in items {
+        match it.as_str() {
+            Some(s) => { out.push(s.bytes().copy()); },
+            None => {}
         }
     }
+    return Some(out);
+}
 
-    // Stops recording and transcribes; the text (possibly empty) or an error message.
-    pub fn stop(&mut self) -> (bool, u8[]) {
-        if !self.recording {
-            return (false, "not recording".bytes().copy());
+fn set_text(dst: &mut u8[], v: &json::Value, key: &[u8]) {
+    match opt_text(v, key) {
+        Some(t) => { dst.* = t; },
+        None => {}
+    }
+}
+
+fn set_bool(dst: &mut bool, v: &json::Value, key: &[u8]) {
+    match opt_bool(v, key) {
+        Some(b) => { dst.* = b; },
+        None => {}
+    }
+}
+
+fn set_u64(dst: &mut u64, v: &json::Value, key: &[u8]) {
+    match opt_u64(v, key) {
+        Some(n) => { dst.* = n; },
+        None => {}
+    }
+}
+
+fn set_texts(dst: &mut u8[][], v: &json::Value, key: &[u8]) {
+    match opt_texts(v, key) {
+        Some(t) => { dst.* = t; },
+        None => {}
+    }
+}
+
+// An object member as JSON text (custom headers, request bodies); empty when absent.
+fn object_text(v: &json::Value, key: &[u8]) -> u8[] {
+    f := v.get(key) ?? return u8[];
+    if f.as_object().is_none() {
+        return u8[];
+    }
+    return json::to_text(f).bytes().copy();
+}
+
+// The `tui_settings` lane of a credential-store id (`claude`, `openai`, …) or label; NONE when
+// unknown.
+fn lane_index(name: &[u8]) -> u64 {
+    want := name.trim().to_lower();
+    for i in tui_settings::LANES {
+        if (tui_settings::lane_id(i).bytes() == want[..]) || (tui_settings::lane_label(i).bytes().to_lower() == want) {
+            return i;
         }
-        self.drain();
-        unsafe {
-            ffi_media::borg_audio_capture_stop(self.cap);
-        }
-        self.cap = 0;
-        self.recording = false;
-        if self.samples.len() < 3200 {
-            return (true, u8[]);
-        }
-        mut wav: ffi_media::BorgBuf;
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_media::borg_audio_wav_encode_i16(self.samples.cptr(), self.samples.len() / 2, ffi_media::BORG_AUDIO_SAMPLE_RATE, &mut wav);
-        }
-        if rc != ffi_media::BORG_OK {
-            return (false, ffi_media::strerror(rc));
-        }
-        wav_bytes := ffi_media::take_buf(&mut wav);
-        mut server := ffi_media::PtrOut { val: 0 };
-        unsafe {
-            rc = ffi_media::borg_dict_server_open(self.rt, 1, 20000, &mut server);
-        }
-        if rc != ffi_media::BORG_OK {
-            return (false, ffi_media::strerror(rc));
-        }
-        mut res: ffi_media::BorgDictResult;
-        mut text := u8[];
-        unsafe {
-            url := ffi_media::borg_dict_server_base_url(server.val);
-            name := ffi_media::borg_dict_model_id(self.rt.model);
-            rc = ffi_media::borg_dict_transcribe_wav(url, name, CPtr::null(), &wav_bytes, 60000, &mut res);
-            if rc == ffi_media::BORG_OK {
-                text = res.text.to_vec<u8>(c_strlen(res.text));
-                ffi_media::borg_dict_result_free(&mut res);
+    }
+    return tui_settings::NONE;
+}
+
+fn kind_id(kind: tui_settings::AccountKind) -> &'static str {
+    return if kind == .ApiKey { "api_key" } else { "subscription" };
+}
+
+fn helper_kind(kind: tui_settings::HelperKind) -> &'static str {
+    return if kind == .Commit { "commit" } else { "title" };
+}
+
+fn strategy_of(v: &json::Value) -> u64? {
+    match opt_text(v, "strategy") {
+        Some(t) => {
+            if t == "manual" {
+                return Some(tui_settings::STRATEGY_MANUAL);
             }
-            ffi_media::borg_dict_server_close(server.val);
+            if t == "headroom" {
+                return Some(tui_settings::STRATEGY_HEADROOM);
+            }
+            return Some(tui_settings::STRATEGY_DRAIN);
+        },
+        None => { return opt_u64(v, "strategy"); }
+    }
+}
+
+// A login's quota: the account object itself, or its nested `usage` object.
+fn usage_of<a>(acct: &a json::Value) -> &a json::Value {
+    match acct.get("usage") {
+        Some(u) => {
+            if u.as_object().is_some() {
+                return u;
+            }
+        },
+        None => {}
+    }
+    return acct;
+}
+
+fn account_view(a: &json::Value) -> tui_settings::AccountView {
+    kind_text := text_of(a, "kind");
+    kind := if (kind_text == "api_key") || (kind_text == "api-key") { tui_settings::AccountKind::ApiKey } else { tui_settings::AccountKind::Subscription };
+    u := usage_of(a);
+    mut windows := tui_settings::UsageWindow[];
+    match u.get("windows") {
+        Some(ws) => {
+            match ws.as_array() {
+                Some(items) => {
+                    for w in items {
+                        windows.push(tui_settings::UsageWindow { label: text_of(w, "label"), used_percent: opt_u64(w, "used_percent") ?? 0, resets_at_ms: opt_u64(w, "resets_at_ms") ?? 0 });
+                    }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    mut banked := tui_settings::BankedReset[];
+    match u.get("banked") {
+        Some(bs) => {
+            match bs.as_array() {
+                Some(items) => {
+                    for b in items {
+                        banked.push(tui_settings::BankedReset { usable_now: opt_bool(b, "usable_now") ?? false, expires_at_ms: opt_u64(b, "expires_at_ms") ?? 0, clears: opt_texts(b, "clears") ?? u8[][], reason: text_of(b, "reason") });
+                    }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    status := text_of(a, "status");
+    mut detail := text_of(a, "detail");
+    if (detail.len() == 0) && (status.len() != 0) && (status != "ready") && (status != "ok") {
+        detail = status;
+    }
+    usage := opt_bool(a, "usage") ?? (windows.len() != 0);
+    banked_count := opt_u64(u, "banked_count") ?? banked.len();
+    return tui_settings::AccountView {
+        kind: kind,
+        name: text_of(a, "name"),
+        active: opt_bool(a, "active") ?? false,
+        usage: usage,
+        windows: windows,
+        usage_detail: text_of(u, "usage_detail"),
+        banked_count: banked_count,
+        banked: banked,
+        detail: detail
+    };
+}
+
+fn lane_view(l: &json::Value) -> tui_settings::LaneView {
+    mut accounts := tui_settings::AccountView[];
+    match l.get("accounts") {
+        Some(x) => {
+            match x.as_array() {
+                Some(items) => {
+                    for a in items {
+                        accounts.push(account_view(a));
+                    }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    return tui_settings::LaneView { strategy: strategy_of(l) ?? tui_settings::STRATEGY_DRAIN, accounts: accounts };
+}
+
+fn custom_provider(p: &json::Value) -> tui_settings::CustomProvider {
+    mut models := tui_settings::CustomModel[];
+    match p.get("models") {
+        Some(x) => {
+            match x.as_array() {
+                Some(items) => {
+                    for m in items {
+                        models.push(tui_settings::CustomModel {
+                            id: text_of(m, "id"),
+                            name: text_of(m, "name"),
+                            context_window: opt_u64(m, "context_window") ?? 0,
+                            max_output: opt_u64(m, "max_output") ?? 0,
+                            cache_ttl: opt_u64(m, "cache_ttl") ?? 0,
+                            body: object_text(m, "body"),
+                            variants: object_text(m, "variants")
+                        });
+                    }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    mut logins := tui_settings::CustomLogin[];
+    match p.get("keys") {
+        Some(x) => {
+            match x.as_array() {
+                Some(items) => {
+                    for k in items {
+                        logins.push(tui_settings::CustomLogin { name: text_of(k, "name"), active: opt_bool(k, "active") ?? false });
+                    }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    stored := (opt_bool(p, "stored_key") ?? false) || (logins.len() != 0);
+    return tui_settings::CustomProvider {
+        id: text_of(p, "id"),
+        name: text_of(p, "name"),
+        base_url: text_of(p, "base_url"),
+        api_key_env: text_of(p, "api_key_env"),
+        env_set: opt_bool(p, "env_set") ?? false,
+        api_key: u8[],
+        stored_key: stored,
+        headers: object_text(p, "headers"),
+        models: models,
+        logins: logins
+    };
+}
+
+// `accounts.list` (and the same members of `settings.get`): every lane's logins, by lane id,
+// and the custom providers.
+fn apply_accounts(values: &mut tui_settings::SettingsValues, v: &json::Value) {
+    match v.get("lanes") {
+        Some(l) => {
+            match l.as_array() {
+                Some(items) => {
+                    for k, lane in items {
+                        mut i := lane_index(&text_of(lane, "lane"));
+                        if (i == tui_settings::NONE) && lane.get("lane").is_none() {
+                            i = k;
+                        }
+                        if i < values.lanes.len() {
+                            values.lanes[i] = lane_view(lane);
+                        }
+                    }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    match v.get("custom_providers") {
+        Some(c) => {
+            match c.as_array() {
+                Some(items) => {
+                    mut out := tui_settings::CustomProvider[];
+                    for p in items {
+                        out.push(custom_provider(p));
+                    }
+                    values.custom_providers = out;
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+}
+
+fn helper_view(h: &mut tui_settings::HelperModelView, v: &json::Value) {
+    match opt_text(v, "spec") {
+        Some(spec) => { h.spec = spec; },
+        None => {
+            mut spec := text_of(v, "model");
+            effort := text_of(v, "effort");
+            if (spec.len() != 0) && (effort.len() != 0) {
+                spec.push(64);
+                spec.append(&effort);
+            }
+            h.spec = spec;
         }
-        if rc != ffi_media::BORG_OK {
-            return (false, ffi_media::strerror(rc));
+    }
+    set_texts(&mut h.efforts, v, "efforts");
+    set_bool(&mut h.effort_optional, v, "effort_optional");
+}
+
+fn apply_capture(c: &mut tui_settings::CaptureValues, v: &json::Value) {
+    match opt_text(v, "mode") {
+        Some(m) => { c.mode = if m == "still" { 1 } else if (m == "multiframe") || (m == "multi-frame") { 2 } else { 0 }; },
+        None => { set_u64(&mut c.mode, v, "mode"); }
+    }
+    match opt_text(v, "hold_button") {
+        Some(m) => { c.hold_button = if m == "back" { 1 } else if m == "none" { 2 } else { 0 }; },
+        None => {}
+    }
+    match opt_text(v, "scroll_switch") {
+        Some(m) => { c.scroll_switch = if m == "hud_only" { 1 } else if m == "off" { 2 } else { 0 }; },
+        None => {}
+    }
+    match opt_text(v, "multiframe_target") {
+        Some(m) => { c.multiframe_window = m == "window"; },
+        None => {}
+    }
+    set_text(&mut c.target_workspace, v, "target_workspace");
+    set_bool(&mut c.region_confirm, v, "region_confirm");
+    set_u64(&mut c.multiframe_fps, v, "multiframe_fps");
+    set_u64(&mut c.multiframe_max_frames, v, "multiframe_max_frames");
+    set_bool(&mut c.dictation, v, "dictation");
+    set_bool(&mut c.sounds, v, "sounds");
+    set_bool(&mut c.hud, v, "hud");
+    set_bool(&mut c.notifications, v, "notifications");
+    set_text(&mut c.screenshot_dir, v, "screenshot_dir");
+    set_text(&mut c.context_file, v, "context_file");
+    set_text(&mut c.context_command, v, "context_command");
+}
+
+// Everything `settings.get` reports that the settings screen shows.
+fn apply_settings_values(s: &mut tui_settings::SettingsValues, v: &json::Value) {
+    set_text(&mut s.provider, v, "provider");
+    set_text(&mut s.model, v, "model");
+    set_text(&mut s.effort, v, "effort");
+    set_texts(&mut s.efforts, v, "efforts");
+    set_bool(&mut s.effort_optional, v, "effort_optional");
+    set_bool(&mut s.fast, v, "fast");
+    set_bool(&mut s.ultrafast, v, "ultrafast");
+    set_bool(&mut s.fast_offered, v, "fast_offered");
+    set_bool(&mut s.ultrafast_offered, v, "ultrafast_offered");
+    set_u64(&mut s.access, v, "access");
+    set_u64(&mut s.response_language, v, "response_language");
+    set_bool(&mut s.steer_active, v, "steer_active");
+    match v.get("commit") {
+        Some(h) => { helper_view(&mut s.commit, h); },
+        None => {}
+    }
+    match v.get("title") {
+        Some(h) => { helper_view(&mut s.title, h); },
+        None => {}
+    }
+    set_u64(&mut s.thread_titles, v, "thread_titles");
+    apply_accounts(s, v);
+    set_texts(&mut s.pinned_models, v, "pinned_models");
+    set_texts(&mut s.fallback_chain, v, "fallback_chain");
+    set_bool(&mut s.fallback_editable, v, "fallback_editable");
+    set_bool(&mut s.streaming_word, v, "streaming_word");
+    set_u64(&mut s.diff_expansion, v, "diff_expansion");
+    set_bool(&mut s.auto_expand_tools, v, "auto_expand_tools");
+    set_bool(&mut s.auto_expand_thinking, v, "auto_expand_thinking");
+    set_bool(&mut s.tool_click_inline, v, "tool_click_inline");
+    set_bool(&mut s.action_descriptors, v, "action_descriptors");
+    set_bool(&mut s.wrap_action_rows, v, "wrap_action_rows");
+    set_bool(&mut s.show_done_at, v, "show_done_at");
+    set_text(&mut s.user_label, v, "user_label");
+    set_text(&mut s.assistant_label, v, "assistant_label");
+    match opt_texts(v, "colours") {
+        Some(c) => {
+            if c.len() == 4 {
+                s.colours = c;
+            }
+        },
+        None => {}
+    }
+    set_u64(&mut s.ui_language, v, "ui_language");
+    set_u64(&mut s.cursor, v, "cursor");
+    match opt_text(v, "icons") {
+        Some(i) => { s.icons = if i.starts_with("nerd") { tui_state::IconStyle::NerdFont } else { tui_state::IconStyle::Unicode }; },
+        None => {}
+    }
+    set_bool(&mut s.animations, v, "animations");
+    set_u64(&mut s.refresh_fps, v, "refresh_fps");
+    set_u64(&mut s.streaming_refresh_fps, v, "streaming_refresh_fps");
+    set_u64(&mut s.horizontal_margin, v, "horizontal_margin");
+    set_u64(&mut s.composer_max_height, v, "composer_max_height");
+    set_bool(&mut s.show_footer, v, "show_footer");
+    set_u64(&mut s.recent_directory_limit, v, "recent_directory_limit");
+    set_bool(&mut s.key_hints, v, "key_hints");
+    set_u64(&mut s.notifications, v, "notifications");
+    set_u64(&mut s.sound, v, "sound");
+    set_u64(&mut s.keep_awake, v, "keep_awake");
+    set_bool(&mut s.auto_copy, v, "auto_copy");
+    match v.get("capture") {
+        Some(c) => { apply_capture(&mut s.capture, c); },
+        None => {}
+    }
+    set_text(&mut s.lsp_summary, v, "lsp_summary");
+    set_text(&mut s.mcp_summary, v, "mcp_summary");
+    set_text(&mut s.remote_summary, v, "remote_summary");
+    match v.get("utc_offset_s") {
+        Some(o) => {
+            match o.as_i64() {
+                Some(n) => { s.utc_offset_s = n; },
+                None => {}
+            }
+        },
+        None => {}
+    }
+}
+
+fn login_params(l: &tui_settings::LoginRef) -> json::Member[] {
+    return json::Member[jm("lane", js(tui_settings::lane_id(l.lane).bytes())), jm("kind", js(kind_id(l.kind).bytes())), jm("account", js(&l.account))];
+}
+
+fn custom_key_params(k: &tui_settings::CustomKey) -> json::Member[] {
+    mut out := json::Member[jm("provider_id", js(&k.provider)), jm("name", js(&k.account))];
+    if k.key.len() != 0 {
+        out.push(jm("api_key", js(&k.key)));
+    }
+    return out;
+}
+
+fn json_member(out: &mut json::Member[], key: &str, text: &[u8]) {
+    if text.len() == 0 {
+        return;
+    }
+    match json::parse(text) {
+        v: json::Value => { out.push(jm(key, v)); },
+        e: json::Error => {}
+    }
+}
+
+fn provider_params(d: &tui_settings::ProviderDraft) -> json::Member[] {
+    p := &d.provider;
+    mut models := json::Value[];
+    for m in &p.models {
+        mut o := json::Member[jm("id", js(&m.id)), jm("name", js(&m.name))];
+        if m.context_window != 0 {
+            o.push(jm("context_window", jn(m.context_window)));
         }
-        return (true, text.trim().copy());
+        if m.max_output != 0 {
+            o.push(jm("max_output", jn(m.max_output)));
+        }
+        if m.cache_ttl != 0 {
+            o.push(jm("cache_ttl", jn(m.cache_ttl)));
+        }
+        json_member(&mut o, "body", &m.body);
+        json_member(&mut o, "variants", &m.variants);
+        models.push(json::Value::Object(o));
+    }
+    mut out := json::Member[jm("id", js(&p.id)), jm("name", js(&p.name)), jm("base_url", js(&p.base_url)), jm("api_format", js("openai")), jm("models", json::Value::Array(models))];
+    if d.original.len() != 0 {
+        out.push(jm("original", js(&d.original)));
+    }
+    if d.key_changed {
+        if p.api_key.len() != 0 {
+            out.push(jm("api_key", js(&p.api_key)));
+        }
+        out.push(jm("api_key_env", js(&p.api_key_env)));
+    }
+    json_member(&mut out, "headers", &p.headers);
+    return out;
+}
+
+// A pairing URI for the transcript: its QR code with the light modules drawn as blocks, so in
+// light text on the dark background it scans as the usual dark-on-light code, then the URI.
+pub fn pairing_card(uri: &[u8]) -> u8[] {
+    mut out := "Scan with the Borg app to pair a device:\n".bytes().copy();
+    for row in tui_qr::lines(uri) {
+        mut i: u64 = 0;
+        while i < row.len() {
+            d := tui_term::decode_utf8(&row, i);
+            n := d.len.max(1);
+            if d.cp == 9608 {
+                out.push(32);
+            } else if d.cp == 32 {
+                out.append("█");
+            } else if d.cp == 9600 {
+                out.append("▄");
+            } else if d.cp == 9604 {
+                out.append("▀");
+            } else {
+                out.append(row[i..(i + n).min(row.len())]);
+            }
+            i += n;
+        }
+        out.push(10);
+    }
+    out.append(uri);
+    return out;
+}
+
+// Opens `url` in this machine's browser, detached and silent.
+fn open_in_browser(url: &[u8]) {
+    argv := ["/bin/sh".bytes().copy(), "-c".bytes().copy(), "exec </dev/null >/dev/null 2>&1; (xdg-open \"$1\" || open \"$1\") &".bytes().copy(), "sh".bytes().copy(), url.copy()];
+    match process::spawn(&argv) {
+        c: process::Child => {
+            match c.wait() {
+                s: process::Status => {},
+                e: process::Error => {}
+            }
+        },
+        e: process::Error => {}
     }
 }
 
@@ -580,9 +1028,26 @@ pub struct AppController {
     pub last_ctrl_c_ms: u64,
     pub notice_until_ms: u64,
     pub now_ms: u64,
-    pub dictation: Dictation,
     // A live client handle (0 when headless) for cache refreshes.
-    pub client: u64
+    pub client: u64,
+    // `borg.control` calls awaiting their replies.
+    pub rpcs: PendingRpc[],
+    // An interactive run without a prompt: Settings opens on Providers when borgd has no login.
+    pub first_run: bool,
+    // Sign-in links may open in a browser on this machine.
+    pub browser: bool,
+    // When the running sign-in is polled next (0: no poll due).
+    pub login_poll_ms: u64,
+    // What the open model picker chooses (PICK_*).
+    pub picker_for: u8,
+    // Dictation as borgd reports it, and the recording in progress.
+    pub dict_enabled: bool,
+    pub dict_ready: bool,
+    pub dict_gpu: bool,
+    pub dict_model: u8[],
+    pub recording_id: u8[],
+    // Recording starts once an install begun from the microphone button finishes.
+    pub record_after_install: bool
 }
 
 impl AppController {
@@ -617,8 +1082,18 @@ impl AppController {
             last_ctrl_c_ms: 0,
             notice_until_ms: 0,
             now_ms: 0,
-            dictation: Dictation::unavailable("dictation unavailable"),
-            client: 0
+            client: 0,
+            rpcs: PendingRpc[],
+            first_run: false,
+            browser: false,
+            login_poll_ms: 0,
+            picker_for: PICK_SESSION,
+            dict_enabled: false,
+            dict_ready: false,
+            dict_gpu: false,
+            dict_model: u8[],
+            recording_id: u8[],
+            record_after_install: false
         };
     }
 
@@ -767,6 +1242,7 @@ impl AppController {
         if self.push_cmd(.ConfigureSession, id, r) {
             self.model.header.model = model;
             self.state.dirty.mark(tui_state::DIRTY_STATUS);
+            self.refresh_ultrathink();
         }
     }
 
@@ -840,10 +1316,25 @@ impl AppController {
             if arg.len() != 0 {
                 self.switch_model(&arg);
             } else {
-                self.state.open_overlay(.ModelPicker(tui_state::Picker::new()));
+                self.open_picker(PICK_SESSION);
             }
         } else if cmd == "/pair" {
             self.state.open_overlay(.PairingQrModal);
+            self.rpc("pair.create", json::Member[]);
+        } else if cmd == "/settings" {
+            self.open_settings(false);
+        } else if cmd == "/login" {
+            self.login_command(&arg);
+        } else if (cmd == "/effort") || (cmd == "/thinking") {
+            self.effort_command(&arg);
+        } else if cmd == "/mcp" {
+            self.rpc("mcp.status", json::Member[]);
+        } else if cmd == "/lsp" {
+            self.rpc("lsp.status", json::Member[]);
+        } else if cmd == "/remote" {
+            self.rpc("remote.status", json::Member[]);
+        } else if cmd == "/import" {
+            self.notice("Import Borg 1 sessions with `borg migrate`", false);
         } else if cmd == "/sessions" {
             if self.client != 0 {
                 self.refresh_sessions(self.client);
@@ -883,9 +1374,15 @@ impl AppController {
             .Mouse(m) => { self.handle_mouse(m); },
             .Paste(data) => {
                 (tag, _) := tui_widgets::top_overlay(&self.state);
-                if (tag == 0) || (tag == 8) {
+                if tag == 9 {
+                    self.model.settings.paste(&data, self.now_ms);
+                    self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+                } else if tag == 10 {
+                    self.model.settings.values.sign_in.paste(&data);
+                    self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+                } else if (tag == 0) || (tag == 8) {
                     self.state.composer.paste(data);
-                    self.state.dirty.mark(tui_state::DIRTY_COMPOSER | tui_state::DIRTY_CURSOR);
+                    self.edited(.Discrete);
                 }
             },
             .Resize(sz) => { self.resize(sz.cols, sz.rows); },
@@ -903,6 +1400,39 @@ impl AppController {
 
     fn composer_changed(&mut self) {
         self.state.dirty.mark(tui_state::DIRTY_COMPOSER | tui_state::DIRTY_CURSOR);
+        self.refresh_ultrathink();
+    }
+
+    // An edit of the composer: committed as an undo step (typing and deleting runs coalesce).
+    fn edited(&mut self, kind: tui_state::EditKind) {
+        self.state.composer.checkpoint(kind, self.now_ms);
+        self.composer_changed();
+    }
+
+    // Where the draft says `ultrathink` and the model honours it. The composer paints those
+    // letters, and the shimmer wakes the loop only while there are any.
+    fn refresh_ultrathink(&mut self) {
+        mut model := self.model.header.model.copy();
+        if model.len() == 0 {
+            model = self.model.settings.values.model.copy();
+        }
+        mut ranges := tui_widgets::ByteRange[];
+        text := &self.state.composer.text;
+        if ultrathink::is_ultrathink_model(&model.to_text_lossy()) && text.is_utf8() {
+            for r in ultrathink::ultrathink_ranges(&text.to_text_lossy()) {
+                ranges.push(tui_widgets::ByteRange { start: r.start, end: r.end });
+            }
+        }
+        mut same := ranges.len() == self.model.ultrathink.len();
+        for k in ranges.len() {
+            if same && ((ranges[k].start != self.model.ultrathink[k].start) || (ranges[k].end != self.model.ultrathink[k].end)) {
+                same = false;
+            }
+        }
+        if !same {
+            self.model.ultrathink = ranges;
+            self.state.dirty.mark(tui_state::DIRTY_COMPOSER);
+        }
     }
 
     fn move_picker(&mut self, delta: i64, len: u64) {
@@ -948,8 +1478,18 @@ impl AppController {
             }
         } else if tag == 3 {
             rows := tui_widgets::model_rows(&self.model);
+            target := self.picker_for;
+            self.picker_for = PICK_SESSION;
             if sel < rows.len() {
-                self.switch_model(&rows[sel]);
+                spec := rows[sel].copy();
+                if (target == PICK_COMMIT) || (target == PICK_TITLE) {
+                    kind := if target == PICK_COMMIT { "commit" } else { "title" };
+                    self.rpc("settings.set_helper", json::Member[jm("kind", js(kind)), jm("model", js(&spec))]);
+                } else if target == PICK_DEFAULT {
+                    self.set_default_model(&spec);
+                } else {
+                    self.switch_model(&spec);
+                }
             }
         } else if tag == 4 {
             rows := tui_widgets::slash_help();
@@ -979,6 +1519,22 @@ impl AppController {
         ctrl := (k.mods & tui_term::MOD_CTRL) != 0;
         alt := (k.mods & tui_term::MOD_ALT) != 0;
         (tag, sel) := tui_widgets::top_overlay(&self.state);
+        // Settings, the sign-in view and the dictation setup take every key first (`q` included:
+        // it types into their fields).
+        if tag == 9 {
+            actions := self.model.settings.handle_key(&k, self.now_ms);
+            self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+            self.settings_actions(actions);
+            return;
+        }
+        if tag == 10 {
+            self.sign_in_key(&k);
+            return;
+        }
+        if tag == 11 {
+            self.dictation_setup_key(&k);
+            return;
+        }
         // An open modal owns the keyboard (the team drawer does not).
         if tag == 1 {
             match k.code {
@@ -1015,6 +1571,7 @@ impl AppController {
         }
         if tui_term::is_newline_key(&k) {
             self.state.type_text("\n");
+            self.edited(.WordBreak);
             return;
         }
         match k.code {
@@ -1039,12 +1596,12 @@ impl AppController {
             .Backspace => {
                 changed := if ctrl || alt { self.state.composer.delete_word_back() } else { self.state.composer.backspace() };
                 if changed {
-                    self.composer_changed();
+                    self.edited(if ctrl || alt { tui_state::EditKind::Discrete } else { tui_state::EditKind::Deleting });
                 }
             },
             .Delete => {
                 if self.state.composer.delete_forward() {
-                    self.composer_changed();
+                    self.edited(.Deleting);
                 }
             },
             .Left => {
@@ -1069,14 +1626,14 @@ impl AppController {
                 if alt || ctrl {
                     self.state.scroll_up(1);
                 } else if self.state.composer.history_prev() {
-                    self.composer_changed();
+                    self.edited(.Discrete);
                 }
             },
             .Down => {
                 if alt || ctrl {
                     self.state.scroll_down(1);
                 } else if self.state.composer.history_next() {
-                    self.composer_changed();
+                    self.edited(.Discrete);
                 }
             },
             .PageUp => { self.state.scroll_up(SCROLL_KEY_LINES); },
@@ -1096,12 +1653,12 @@ impl AppController {
                 self.quit = true;
             } else if c == 119 {
                 if self.state.composer.delete_word_back() {
-                    self.composer_changed();
+                    self.edited(.Discrete);
                 }
             } else if c == 117 {
                 if !self.state.composer.is_empty() {
                     self.state.composer.clear();
-                    self.composer_changed();
+                    self.edited(.Discrete);
                 }
             } else if c == 97 {
                 self.state.composer.cursor = line_start(&self.state.composer.text, self.state.composer.cursor);
@@ -1109,14 +1666,26 @@ impl AppController {
             } else if c == 101 {
                 self.state.composer.cursor = line_end(&self.state.composer.text, self.state.composer.cursor);
                 self.state.dirty.mark(tui_state::DIRTY_CURSOR | tui_state::DIRTY_COMPOSER);
+            } else if c == 44 {
+                self.open_settings(false);
+            } else if (c == 122) || (c == 90) {
+                // Ctrl+Z undoes the composer's last step; Ctrl+Shift+Z redoes it.
+                now := self.now_ms;
+                redo := (c == 90) || ((mods & tui_term::MOD_SHIFT) != 0);
+                done := if redo { self.state.composer.redo(now) } else { self.state.composer.undo(now) };
+                if done {
+                    self.composer_changed();
+                }
             }
             return;
         }
-        if (mods & (tui_term::MOD_SUPER | tui_term::MOD_META)) != 0 {
+        // Super+V (Kitty keyboard protocol), or Alt+V where the terminal cannot report Super.
+        super_key := (mods & tui_term::MOD_SUPER) != 0;
+        if ((c == 118) || (c == 86)) && (super_key != alt) {
+            self.toggle_dictation();
             return;
         }
-        if alt && ((c == 118) || (c == 86)) {
-            self.toggle_dictation();
+        if (mods & (tui_term::MOD_SUPER | tui_term::MOD_META)) != 0 {
             return;
         }
         if (c == 63) && self.state.composer.is_empty() {
@@ -1126,6 +1695,7 @@ impl AppController {
         mut s := u8[];
         tui_term::push_utf8(&mut s, c);
         self.state.type_text(&s);
+        self.edited(tui_state::EditKind::of_char(c));
     }
 
     // Ctrl+C ladder (§5): two presses within 1 s quit; a non-empty composer is cleared; while a
@@ -1139,7 +1709,7 @@ impl AppController {
         self.last_ctrl_c_ms = now.max(1);
         if !self.state.composer.is_empty() {
             self.state.composer.clear();
-            self.composer_changed();
+            self.edited(.Discrete);
             self.notice("Prompt cleared", false);
         } else if self.turn_active() {
             self.cancel_turn();
@@ -1150,11 +1720,11 @@ impl AppController {
 
     fn complete_slash(&mut self) {
         prefix := self.state.composer.text.copy();
-        for row in tui_widgets::slash_help() {
-            cmd := row.split(" ")[0].copy();
+        for cmd in slash_commands() {
             if cmd.starts_with(prefix[0..prefix.len()]) && (cmd != prefix) {
                 self.state.composer.clear();
                 self.state.type_text(&cmd);
+                self.edited(.Discrete);
                 return;
             }
         }
@@ -1178,33 +1748,765 @@ impl AppController {
         self.send_prompt(&text);
     }
 
+    // ---- dictation (borgd records and transcribes) ----
+
+    fn set_dictation(&mut self, state: tui_state::DictState) {
+        if self.model.dictation != state {
+            self.model.dictation = state;
+            self.state.dirty.mark(tui_state::DIRTY_COMPOSER);
+        }
+        self.state.composer.dictation_pulse = state == .Recording;
+    }
+
+    fn dictation_rest(&self) -> tui_state::DictState {
+        return if self.dict_enabled && self.dict_ready { tui_state::DictState::Idle } else { tui_state::DictState::Off };
+    }
+
+    // Super+V, Alt+V or a click on the microphone: stops and transcribes a recording, starts one
+    // when dictation is ready, or opens the enable-dictation steps.
     pub fn toggle_dictation(&mut self) {
-        if self.dictation.recording {
-            self.model.dictation = .Transcribing;
-            (ok, text) := self.dictation.stop();
-            self.model.dictation = if self.dictation.available { .Idle } else { .Off };
-            if ok {
-                if text.len() != 0 {
-                    self.state.type_text(&text);
+        match self.model.dictation {
+            .Recording => {
+                if self.recording_id.len() == 0 {
+                    // Stopped before borgd confirmed the start: drop that recording.
+                    self.rpc("dictation.cancel", json::Member[]);
+                    self.set_dictation(self.dictation_rest());
+                    self.notice("Dictation cancelled", false);
+                    return;
                 }
-            } else {
-                self.notice(&text, true);
+                id := self.recording_id.copy();
+                if self.rpc("dictation.stop", json::Member[jm("recording_id", js(&id))]) {
+                    self.set_dictation(.Transcribing);
+                }
+            },
+            .Transcribing | .Installing => { self.notice("Dictation is busy…", false); },
+            _ => {
+                if !(self.dict_enabled && self.dict_ready) {
+                    self.open_dictation_setup(true);
+                    return;
+                }
+                self.recording_id.clear();
+                if self.rpc("dictation.start", json::Member[]) {
+                    self.set_dictation(.Recording);
+                }
             }
-            self.state.composer.dictation_pulse = false;
-            self.composer_changed();
+        }
+    }
+
+    fn open_dictation_setup(&mut self, record: bool) {
+        setup := tui_state::DictationSetup::new(record, self.dict_gpu, &self.dict_model, self.model.settings.values.icons);
+        self.model.dictation_setup = setup;
+        self.state.open_overlay(.DictationSetup);
+    }
+
+    fn dictation_setup_key(&mut self, k: &tui_term::KeyEvent) {
+        r := self.model.dictation_setup.handle_key(k);
+        self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+        match r {
+            .Pending => {},
+            .Cancel => { self.close_overlay_tag(11); },
+            .Enable(choice) => {
+                self.close_overlay_tag(11);
+                if choice.icons != self.model.settings.values.icons {
+                    self.model.settings.values.icons = choice.icons;
+                    self.set_config("icons", if choice.icons == .NerdFont { "nerd_font" } else { "unicode" });
+                }
+                if self.rpc("dictation.install", json::Member[jm("backend", js(&choice.accelerator)), jm("model", js(&choice.model))]) {
+                    self.record_after_install = choice.record;
+                    self.set_dictation(.Installing);
+                    self.notice("Setting up dictation…", false);
+                }
+            }
+        }
+    }
+
+    fn apply_dictation(&mut self, d: &json::Value) {
+        set_bool(&mut self.dict_enabled, d, "enabled");
+        set_bool(&mut self.dict_ready, d, "ready");
+        set_bool(&mut self.dict_gpu, d, "gpu");
+        set_text(&mut self.dict_model, d, "model");
+        // A recording, transcription or install in flight keeps its state.
+        if (self.model.dictation == .Idle) || (self.model.dictation == .Off) {
+            self.set_dictation(self.dictation_rest());
+        }
+    }
+
+    fn dictation_reply(&mut self, method: &[u8], r: &json::Value) {
+        if (method == "dictation.install") || (method == "dictation.ensure") {
+            record := self.record_after_install;
+            self.record_after_install = false;
+            if method == "dictation.install" {
+                self.dict_enabled = true;
+            }
+            installing := self.model.dictation == .Installing;
+            if installing {
+                self.set_dictation(.Off);
+            }
+            self.apply_dictation(r);
+            if !(self.dict_enabled && self.dict_ready) {
+                missing := text_of(r, "missing");
+                mut msg := "Dictation is not ready".bytes().copy();
+                if missing.len() != 0 {
+                    msg.append(": missing ");
+                    msg.append(&missing);
+                }
+                self.notice(&msg, true);
+            } else if record && installing {
+                self.toggle_dictation();
+            } else if installing {
+                self.notice("Dictation is ready · Super+V or click the microphone", false);
+            }
+        } else if method == "dictation.start" {
+            if self.model.dictation == .Recording {
+                self.recording_id = text_of(r, "recording_id");
+                self.notice("Recording · Super+V or click ■ to stop", false);
+            }
+        } else if method == "dictation.stop" {
+            self.recording_id.clear();
+            self.set_dictation(self.dictation_rest());
+            text := text_of(r, "text");
+            if text.trim().len() == 0 {
+                self.notice("Nothing was transcribed", false);
+                return;
+            }
+            msg := self.state.insert_dictation(text.trim(), self.now_ms);
+            self.refresh_ultrathink();
+            self.notice(msg.bytes(), false);
+        }
+    }
+
+    fn dictation_failed(&mut self, method: &[u8], err: &[u8]) {
+        if method == "dictation.cancel" {
             return;
         }
-        match self.dictation.start(self.now_ms) {
-            Some(err) => {
-                self.model.dictation = .Off;
-                self.notice(&err, true);
-            },
-            None => {
-                self.model.dictation = .Recording;
-                self.state.composer.dictation_pulse = true;
-                self.composer_changed();
+        if method == "dictation.install" {
+            self.record_after_install = false;
+        }
+        self.recording_id.clear();
+        self.set_dictation(self.dictation_rest());
+        mut msg := "Dictation: ".bytes().copy();
+        msg.append(err);
+        self.notice(&msg, true);
+    }
+
+    // ---- borg.control RPC ----
+
+    // Whether borgd is reachable: calls are not queued while offline, so a restart never replays
+    // a stale `dictation.start` or `login.start` from the durable outbox.
+    pub fn connected(&self) -> bool {
+        s := self.model.header.sync;
+        return (s == .Live) || (s == .Sync);
+    }
+
+    // Sends `method` with `params_json` to borgd's `borg.control` extension; the reply arrives at
+    // `on_rpc_reply`. Returns the request id, empty when borgd is not connected.
+    pub fn call_rpc(&mut self, method: &[u8], params_json: &[u8]) -> u8[] {
+        if !self.connected() {
+            return u8[];
+        }
+        mut payload := params_json.copy();
+        if payload.len() == 0 {
+            payload.append("{}");
+        }
+        id := new_cmd_id(self.wall_ms().max(1));
+        r := encode_invoke_extension(&id, &self.session_id, CONTROL_EXTENSION.bytes(), method, &payload);
+        if !self.push_cmd(.InvokeExtension, id.copy(), r) {
+            return u8[];
+        }
+        self.rpcs.push(PendingRpc { req_id: id.copy(), method: method.copy(), buf: u8[], total: 0 });
+        return id;
+    }
+
+    // `call_rpc` that says so when borgd cannot be reached.
+    fn rpc(&mut self, method: &str, params: json::Member[]) -> bool {
+        if self.call_rpc(method.bytes(), &jtext(params)).len() != 0 {
+            return true;
+        }
+        self.notice("borgd is not connected", true);
+        return false;
+    }
+
+    fn rpc_pending(&self, method: &[u8]) -> bool {
+        for p in &self.rpcs {
+            if p.method == method {
+                return true;
             }
         }
+        return false;
+    }
+
+    fn session_params(&self) -> u8[] {
+        if self.session_id.len() != 16 {
+            return "{}".bytes().copy();
+        }
+        return jtext(json::Member[jm("session_id", js(&format_uuid(&self.session_id)))]);
+    }
+
+    // One piece of a reply, placed at its offset (a repeat is skipped). Once `total` bytes are in
+    // (an empty reply included) it is parsed and delivered.
+    fn rpc_chunk(&mut self, k: u64, offset: u64, total: u64, data: &[u8]) {
+        if total != 0 {
+            self.rpcs[k].total = total;
+        }
+        have := self.rpcs[k].buf.len();
+        if (offset <= have) && (offset + data.len() > have) {
+            self.rpcs[k].buf.append(data[have - offset..data.len()]);
+        }
+        if self.rpcs[k].buf.len() < self.rpcs[k].total {
+            return;
+        }
+        p := self.rpcs.remove(k);
+        match json::parse(&p.buf) {
+            v: json::Value => {
+                if opt_bool(&v, "ok") ?? false {
+                    match v.get("result") {
+                        Some(r) => { self.on_rpc_reply(&p.method, true, r); },
+                        None => { self.on_rpc_reply(&p.method, true, &json::Value::Null); }
+                    }
+                } else {
+                    err := opt_text(&v, "error") ?? "borgd refused the request".bytes().copy();
+                    self.on_rpc_reply(&p.method, false, &js(&err));
+                }
+            },
+            e: json::Error => { self.on_rpc_reply(&p.method, false, &js("unreadable reply from borgd")); }
+        }
+    }
+
+    fn fail_rpc(&mut self, k: u64, why: &[u8]) {
+        p := self.rpcs.remove(k);
+        self.on_rpc_reply(&p.method, false, &js(why));
+    }
+
+    // The link went down: no reply will come for what is in flight.
+    fn fail_rpcs(&mut self, why: &[u8]) {
+        while self.rpcs.len() != 0 {
+            self.fail_rpc(0, why);
+        }
+    }
+
+    // A `borg.control` reply: `result` is the method's result, or the error text when `!ok`.
+    pub fn on_rpc_reply(&mut self, method: &[u8], ok: bool, result: &json::Value) {
+        self.state.dirty.mark(tui_state::DIRTY_OVERLAY | tui_state::DIRTY_STATUS);
+        if !ok {
+            err := match result.as_str() {
+                Some(s) => s.bytes().copy(),
+                None => "borgd refused the request".bytes().copy()
+            };
+            self.rpc_failed(method, &err);
+            return;
+        }
+        if method.starts_with("settings.") {
+            self.apply_settings(result);
+            if (method == "settings.get") && self.first_run {
+                self.first_run = false;
+                (tag, _) := tui_widgets::top_overlay(&self.state);
+                if !(opt_bool(result, "has_any_credentials") ?? true) && (tag != 9) {
+                    self.model.settings.require_sign_in();
+                    self.show_settings(true);
+                }
+            }
+        } else if method.starts_with("accounts.") || method.starts_with("usage.") {
+            apply_accounts(&mut self.model.settings.values, result);
+            if method.starts_with("accounts.custom_provider.") {
+                self.model.settings.provider_saved("");
+            } else if method == "usage.redeem_reset" {
+                self.notice("Banked reset redeemed", false);
+            }
+        } else if method.starts_with("login.") {
+            self.login_reply(method, result);
+        } else if method.starts_with("dictation.") {
+            self.dictation_reply(method, result);
+        } else if (method == "mcp.status") || (method == "lsp.status") || (method == "remote.status") {
+            self.status_reply(method, result);
+        } else if method == "pair.create" {
+            self.pair_reply(result);
+        }
+    }
+
+    fn rpc_failed(&mut self, method: &[u8], err: &[u8]) {
+        if method.starts_with("dictation.") {
+            self.dictation_failed(method, err);
+            return;
+        }
+        if method.starts_with("login.") {
+            if method == "login.code" {
+                self.model.settings.values.sign_in.status = err.copy();
+                self.login_poll_ms = self.now_ms + LOGIN_POLL_MS;
+                return;
+            }
+            mut msg := "Sign-in: ".bytes().copy();
+            msg.append(err);
+            self.end_sign_in(&msg, true);
+            return;
+        }
+        if method.starts_with("accounts.custom_provider.") {
+            self.model.settings.provider_saved(err);
+        }
+        // The automatic refresh at connect stays quiet; the settings screen says what failed.
+        if method == "settings.get" {
+            (tag, _) := tui_widgets::top_overlay(&self.state);
+            if tag != 9 {
+                return;
+            }
+        }
+        self.notice(err, true);
+    }
+
+    // What `settings.get` (and every `settings.set*`) reports in force.
+    fn apply_settings(&mut self, v: &json::Value) {
+        apply_settings_values(&mut self.model.settings.values, v);
+        match v.get("dictation") {
+            Some(d) => { self.apply_dictation(d); },
+            None => {}
+        }
+        provider := text_of(v, "provider");
+        if provider.len() != 0 {
+            self.model.header.provider = provider;
+        }
+        model := text_of(v, "model");
+        if model.len() != 0 {
+            self.model.header.model = model;
+        }
+        match opt_texts(v, "models") {
+            Some(m) => { self.model.models = m; },
+            None => {
+                mut pinned := u8[][];
+                for p in &self.model.settings.values.pinned_models {
+                    pinned.push(p.copy());
+                }
+                if pinned.len() != 0 {
+                    self.model.models = pinned;
+                }
+            }
+        }
+        self.refresh_ultrathink();
+        self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_COMPOSER | tui_state::DIRTY_OVERLAY);
+    }
+
+    // The link is up (Welcome): load what borgd has in force (and quota for an open Settings).
+    fn on_link_ready(&mut self) {
+        params := self.session_params();
+        self.call_rpc("settings.get", &params);
+        (tag, _) := tui_widgets::top_overlay(&self.state);
+        if tag == 9 {
+            self.call_rpc("usage.fetch", "{}");
+        }
+    }
+
+    // ---- settings ----
+
+    fn show_settings(&mut self, providers: bool) {
+        (tag, _) := tui_widgets::top_overlay(&self.state);
+        if tag != 9 {
+            self.model.settings.open();
+            self.state.open_overlay(.Settings);
+        }
+        if providers {
+            self.model.settings.show_providers();
+        }
+        self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+    }
+
+    // Ctrl+, `/settings`, `/login` or the header's connection badge: the settings screen, with
+    // what borgd has in force and fresh quota.
+    pub fn open_settings(&mut self, providers: bool) {
+        self.show_settings(providers);
+        params := self.session_params();
+        self.call_rpc("settings.get", &params);
+        self.call_rpc("usage.fetch", "{}");
+    }
+
+    fn open_picker(&mut self, target: u8) {
+        self.picker_for = target;
+        self.state.open_overlay(.ModelPicker(tui_state::Picker::new()));
+    }
+
+    // A preference write; the live session follows a provider, model or effort change at once.
+    fn set_config(&mut self, key: &[u8], value: &[u8]) {
+        mut params := json::Member[jm("key", js(key)), jm("value", js(value))];
+        if self.session_id.len() == 16 {
+            params.push(jm("session_id", js(&format_uuid(&self.session_id))));
+        }
+        if !self.rpc("settings.set", params) {
+            return;
+        }
+        if (key == "provider") || (key == "model") || (key == "effort") {
+            empty := u8[];
+            self.configure_session(if key == "provider" { value } else { &empty }, if key == "model" { value } else { &empty }, if key == "effort" { value } else { &empty });
+        }
+    }
+
+    fn configure_session(&mut self, provider: &[u8], model: &[u8], effort: &[u8]) {
+        if self.session_id.len() != 16 {
+            return;
+        }
+        id := new_cmd_id(self.now_ms.max(1));
+        r := encode_configure_session(&id, &self.session_id, provider, model, effort);
+        self.push_cmd(.ConfigureSession, id, r);
+    }
+
+    // The default model chosen in Settings (`MODEL@EFFORT` sets both).
+    fn set_default_model(&mut self, spec: &[u8]) {
+        (model, effort) := match spec.find("@") {
+            Some(at) => (spec[0..at].copy(), spec[at + 1..spec.len()].copy()),
+            None => (spec.copy(), u8[])
+        };
+        self.set_config("model", &model);
+        if effort.len() != 0 {
+            self.set_config("effort", &effort);
+        }
+        self.model.settings.values.model = model.copy();
+        self.model.header.model = model;
+        self.refresh_ultrathink();
+        self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_OVERLAY);
+    }
+
+    fn settings_actions(&mut self, actions: tui_settings::SettingsAction[]) {
+        for a in actions {
+            self.settings_action(a);
+        }
+    }
+
+    // Applies what the settings screen asks for, as `borg.control` calls.
+    pub fn settings_action(&mut self, a: tui_settings::SettingsAction) {
+        match a {
+            .Close => { self.close_overlay_tag(9); },
+            .Quit => { self.quit = true; },
+            .Notice(text) => { self.notice(&text, false); },
+            .OpenModelPicker => { self.open_picker(PICK_DEFAULT); },
+            .OpenHelperModelPicker(kind) => { self.open_picker(if kind == .Commit { PICK_COMMIT } else { PICK_TITLE }); },
+            .OpenDictation => { self.open_dictation_setup(false); },
+            .OpenSignIn => { self.show_sign_in(); },
+            .RunCommand(cmd) => {
+                self.close_overlay_tag(9);
+                self.run_slash(&cmd);
+            },
+            .SetEffort(effort) => { self.set_config("effort", &effort); },
+            .SetSpeed(speed) => {
+                if speed == .Ultrafast {
+                    self.set_config("ultrafast", "true");
+                } else {
+                    self.set_config("ultrafast", "false");
+                    self.set_config("fast", if speed == .Fast { "true" } else { "false" });
+                }
+            },
+            .SetAccess(access) => { self.set_config("access", if access == .FullAccess { "0" } else if access == .Auto { "1" } else { "2" }); },
+            .SetHelperModel(h) => { self.rpc("settings.set_helper", json::Member[jm("kind", js(helper_kind(h.kind).bytes())), jm("model", js(&h.value))]); },
+            .SetHelperEffort(h) => { self.rpc("settings.set_helper", json::Member[jm("kind", js(helper_kind(h.kind).bytes())), jm("effort", js(&h.value))]); },
+            .ConnectAccount(c) => { self.start_login(c.lane, &c.account); },
+            .SwitchAccount(l) => { self.rpc("accounts.switch", login_params(&l)); },
+            .AddKeyAccount(k) => { self.rpc("accounts.add_key", json::Member[jm("lane", js(tui_settings::lane_id(k.lane).bytes())), jm("kind", js(kind_id(k.kind).bytes())), jm("account", js(&k.account)), jm("api_key", js(&k.key))]); },
+            .RemoveAccount(l) => { self.rpc("accounts.remove", login_params(&l)); },
+            .SetAccountStrategy(s) => { self.rpc("accounts.strategy", json::Member[jm("lane", js(tui_settings::lane_id(s.lane).bytes())), jm("strategy", js(tui_settings::strategy_id(s.strategy).bytes()))]); },
+            .RedeemBankedReset(l) => { self.rpc("usage.redeem_reset", login_params(&l)); },
+            .SaveCustomProvider(d) => { self.rpc("accounts.custom_provider.save", provider_params(&d)); },
+            .RemoveCustomProvider(id) => { self.rpc("accounts.custom_provider.remove", json::Member[jm("id", js(&id))]); },
+            .AddCustomKey(k) => { self.rpc("accounts.custom_key.add", custom_key_params(&k)); },
+            .SwitchCustomKey(k) => { self.rpc("accounts.custom_key.switch", custom_key_params(&k)); },
+            .RemoveCustomKey(k) => { self.rpc("accounts.custom_key.remove", custom_key_params(&k)); },
+            .SetPinnedModels(models) => { self.rpc("settings.set_pinned_models", json::Member[jm("models", jlist(&models))]); },
+            .SetModelFallback(models) => { self.rpc("settings.set_fallback_chain", json::Member[jm("models", jlist(&models))]); },
+            .SetConfig(c) => { self.set_config(&c.key, &c.value); }
+        }
+    }
+
+    fn effort_command(&mut self, arg: &[u8]) {
+        mut efforts := u8[][];
+        for e in &self.model.settings.values.efforts {
+            efforts.push(e.copy());
+        }
+        if arg.len() == 0 {
+            mut msg := "Effort: ".bytes().copy();
+            current := self.model.settings.values.effort.copy();
+            if current.len() != 0 {
+                msg.append(&current);
+            } else {
+                msg.append("default");
+            }
+            if efforts.len() != 0 {
+                msg.append(" · /effort ");
+                for i, e in &efforts {
+                    if i != 0 {
+                        msg.push(124);
+                    }
+                    msg.append(e);
+                }
+            }
+            self.notice(&msg, false);
+            return;
+        }
+        mut known := efforts.len() == 0;
+        for e in &efforts {
+            known = known || (e[..] == arg);
+        }
+        if !known {
+            mut msg := "This model has no effort ".bytes().copy();
+            msg.append(arg);
+            self.notice(&msg, true);
+            return;
+        }
+        self.model.settings.values.effort = arg.copy();
+        self.settings_action(.SetEffort(arg.copy()));
+    }
+
+    // ---- sign-in ----
+
+    fn login_command(&mut self, arg: &[u8]) {
+        if arg == "cancel" {
+            self.rpc("login.cancel", json::Member[]);
+            return;
+        }
+        self.open_settings(true);
+        if arg.len() != 0 {
+            lane := lane_index(arg);
+            if lane == tui_settings::NONE {
+                mut msg := "Unknown provider ".bytes().copy();
+                msg.append(arg);
+                self.notice(&msg, true);
+            } else {
+                self.model.settings.show_lane(lane);
+            }
+        }
+    }
+
+    fn start_login(&mut self, lane: u64, account: &[u8]) {
+        mut params := json::Member[jm("lane", js(tui_settings::lane_id(lane).bytes()))];
+        if account.len() != 0 {
+            params.push(jm("account", js(account)));
+        }
+        if self.rpc("login.start", params) {
+            self.model.settings.begin_sign_in(lane);
+            self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+        }
+    }
+
+    fn show_sign_in(&mut self) {
+        (tag, _) := tui_widgets::top_overlay(&self.state);
+        if self.model.settings.values.sign_in.is_showing() && (tag != 10) {
+            self.state.open_overlay(.SignIn);
+        }
+    }
+
+    fn end_sign_in(&mut self, msg: &[u8], warn: bool) {
+        self.model.settings.values.sign_in.finish();
+        self.login_poll_ms = 0;
+        self.close_overlay_tag(10);
+        self.notice(msg, warn);
+        self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+    }
+
+    fn sign_in_key(&mut self, k: &tui_term::KeyEvent) {
+        action := self.model.settings.values.sign_in.handle_key(k);
+        self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+        match action {
+            .None => {},
+            .Hide => { self.close_overlay_tag(10); },
+            .OpenLink(url) => {
+                if self.browser {
+                    open_in_browser(&url);
+                    self.notice("Opened the link in your browser", false);
+                } else {
+                    self.notice("No browser here: scan the QR code, or Ctrl+Y to copy the link", false);
+                }
+            },
+            .CopyLink(url) => { self.copy_text(&url); },
+            .SubmitCode(code) => { self.rpc("login.code", json::Member[jm("code", js(&code))]); }
+        }
+    }
+
+    fn login_reply(&mut self, method: &[u8], r: &json::Value) {
+        if method == "login.cancel" {
+            self.end_sign_in("Sign-in cancelled", false);
+            return;
+        }
+        if (method == "login.start") && !self.model.settings.values.sign_in.active {
+            lane := lane_index(&text_of(r, "lane"));
+            if lane != tui_settings::NONE {
+                self.model.settings.begin_sign_in(lane);
+            }
+        }
+        match r.get("events") {
+            Some(evs) => {
+                match evs.as_array() {
+                    Some(items) => {
+                        for e in items {
+                            self.login_event(e);
+                        }
+                    },
+                    None => {}
+                }
+            },
+            None => {}
+        }
+        if !self.model.settings.values.sign_in.active {
+            return;
+        }
+        if (method == "login.poll") && !(opt_bool(r, "active") ?? true) {
+            self.end_sign_in("The sign-in ended", true);
+            return;
+        }
+        self.login_poll_ms = self.now_ms + LOGIN_POLL_MS;
+    }
+
+    // One `LoginEvent`: links and device codes show the sign-in view with its QR code; an end
+    // closes it and refreshes the logins.
+    fn login_event(&mut self, e: &json::Value) {
+        t := text_of(e, "type");
+        if (t == "succeeded") || (t == "failed") || (t == "cancelled") {
+            mut msg := u8[];
+            if t == "succeeded" {
+                msg.append("Signed in to ");
+                msg.append(&self.model.settings.values.sign_in.provider);
+                account := text_of(e, "account");
+                if account.len() != 0 {
+                    msg.append(" as ");
+                    msg.append(&account);
+                }
+            } else if t == "failed" {
+                msg.append("Sign-in failed");
+                mut why := text_of(e, "error");
+                if why.len() == 0 {
+                    why = text_of(e, "text");
+                }
+                if why.len() != 0 {
+                    msg.append(": ");
+                    msg.append(&why);
+                }
+            } else {
+                msg.append("Sign-in cancelled");
+            }
+            self.end_sign_in(&msg, t == "failed");
+            if t == "succeeded" {
+                params := self.session_params();
+                self.call_rpc("settings.get", &params);
+            }
+            return;
+        }
+        url := text_of(e, "url");
+        code := text_of(e, "code");
+        mut line := text_of(e, "text");
+        if (url.len() != 0) && line.find(&url).is_none() {
+            line.append(if line.len() == 0 { "Open " } else { " " });
+            line.append(&url);
+            if code.len() != 0 {
+                line.append(" and enter code ");
+                line.append(&code);
+            }
+        }
+        if (t == "need_code") && (line.len() == 0) {
+            line = "Paste the code from the browser, then press Enter.".bytes().copy();
+        }
+        mut link := u8[];
+        mut showing := false;
+        {
+            si := &mut self.model.settings.values.sign_in;
+            if t == "need_code" {
+                si.accepts_code = true;
+            }
+            link = si.output(&line);
+            if code.len() != 0 {
+                si.user_code = code.copy();
+            }
+            showing = si.is_showing();
+        }
+        if (link.len() != 0) && self.browser {
+            open_in_browser(&link);
+        }
+        if showing {
+            self.show_sign_in();
+        }
+        self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+    }
+
+    // Timers that send something: the running sign-in's poll. Idle, nothing is due.
+    pub fn tick(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        if (self.login_poll_ms == 0) || (now_ms < self.login_poll_ms) {
+            return;
+        }
+        self.login_poll_ms = 0;
+        if !self.model.settings.values.sign_in.active || self.rpc_pending("login.poll") {
+            return;
+        }
+        if self.call_rpc("login.poll", "{}").len() == 0 {
+            self.end_sign_in("Sign-in interrupted: borgd is not connected", true);
+        }
+    }
+
+    // ---- MCP, LSP, remote and pairing ----
+
+    fn status_reply(&mut self, method: &[u8], r: &json::Value) {
+        mcp := method == "mcp.status";
+        summary := text_of(r, "summary");
+        mut line := (if mcp { "MCP: " } else if method == "lsp.status" { "LSP: " } else { "Remote: " }).bytes().copy();
+        if summary.len() != 0 {
+            line.append(&summary);
+        } else {
+            line.append("no status");
+        }
+        match r.get("servers") {
+            Some(s) => {
+                match s.as_array() {
+                    Some(items) => {
+                        for srv in items {
+                            line.append(" · ");
+                            line.append(&text_of(srv, "name"));
+                            if mcp {
+                                if opt_bool(srv, "connected") ?? false {
+                                    line.append(" ✓ ");
+                                    tui_term::push_dec(&mut line, opt_u64(srv, "tool_count") ?? 0);
+                                    line.append(" tools");
+                                } else {
+                                    line.append(" ✗");
+                                    err := text_of(srv, "error");
+                                    if err.len() != 0 {
+                                        line.push(32);
+                                        line.append(&err);
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    None => {}
+                }
+            },
+            None => {}
+        }
+        s := &mut self.model.settings.values;
+        if mcp {
+            s.mcp_summary = summary;
+        } else if method == "lsp.status" {
+            s.lsp_summary = summary;
+        } else {
+            s.remote_summary = summary;
+        }
+        self.notice(&line, false);
+    }
+
+    // `/pair`: the pairing details, and the QR code in the transcript.
+    fn pair_reply(&mut self, r: &json::Value) {
+        uri := text_of(r, "uri");
+        if uri.len() == 0 {
+            self.notice("borgd returned no pairing URI", true);
+            return;
+        }
+        {
+            p := &mut self.model.pairing;
+            p.ok = true;
+            p.host_id = text_of(r, "host_id");
+            p.relay_url = text_of(r, "relay_url");
+            p.expires_ms = opt_u64(r, "expires_ms") ?? 0;
+            p.status = "pairing URI ready (QR code in the transcript)".bytes().copy();
+        }
+        self.close_overlay_tag(7);
+        mut it := tui_widgets::Item::message(.Notice, 0, &pairing_card(&uri));
+        it.level = 1;
+        it.at_ms = self.wall_ms();
+        self.model.items.push(it);
+        self.state.viewport.follow_tail = true;
+        self.state.viewport.scroll = 0;
+        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+        self.notice("Scan the QR code with the Borg app on the new device", false);
     }
 
     // ---- mouse (§4) ----
@@ -1227,6 +2529,26 @@ impl AppController {
 
     pub fn handle_mouse(&mut self, m: tui_term::MouseEvent) {
         (tag, _) := tui_widgets::top_overlay(&self.state);
+        if tag == 9 {
+            // The settings screen: hover, wheel and clicks on its own hit regions.
+            match m.kind {
+                .Moved => { self.state.pointer_at(m.x, m.y); },
+                .Down | .ScrollUp | .ScrollDown => {
+                    hit: u32? = match self.state.viewport.hit_test(m.x, m.y) {
+                        .Settings(i) => Some(i),
+                        _ => None
+                    };
+                    actions := self.model.settings.handle_mouse(&m, hit, self.now_ms);
+                    self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+                    self.settings_actions(actions);
+                },
+                _ => {}
+            }
+            return;
+        }
+        if (tag == 10) || (tag == 11) {
+            return;
+        }
         modal := (tag != 0) && (tag != 8);
         match m.kind {
             .Moved => {
@@ -1276,9 +2598,12 @@ impl AppController {
                         self.wheel.cancel();
                         self.gesture = .ThumbDrag(grab);
                     },
+                    .Dictation => { self.toggle_dictation(); },
                     .StatusItem(n) => {
                         if n == 1 {
-                            self.state.open_overlay(.ModelPicker(tui_state::Picker::new()));
+                            self.open_picker(PICK_SESSION);
+                        } else if n == 2 {
+                            self.open_settings(false);
                         } else if n == 3 {
                             if tag == 8 {
                                 self.state.close_overlay();
@@ -1451,6 +2776,12 @@ impl AppController {
         tid := c.transfer_id();
         total := c.total_len();
         chunk := c.data();
+        for k in self.rpcs.len() {
+            if self.rpcs[k].req_id == tid {
+                self.rpc_chunk(k, c.offset(), total, chunk);
+                return;
+            }
+        }
         mut idx: u64 = 0;
         mut found := false;
         for i in self.blob_rx.len() {
@@ -1603,6 +2934,11 @@ impl AppController {
             s := ev.state;
             self.model.header.sync = if s == ffi_client::BorgLinkState::Online.u32() { .Sync } else if s == ffi_client::BorgLinkState::AuthBlocked.u32() { .Pair } else { .Offline };
             self.state.dirty.mark(tui_state::DIRTY_STATUS);
+            if s != ffi_client::BorgLinkState::Online.u32() {
+                self.fail_rpcs("connection to borgd lost");
+            }
+        } else if t == ffi_client::BorgEventType::Welcome.u32() {
+            self.on_link_ready();
         } else if t == ffi_client::BorgEventType::SyncState.u32() {
             if (ev.session_id == self.session_id) || (self.session_id.len() == 0) {
                 s := ev.state;
@@ -1872,6 +3208,12 @@ impl AppController {
                 self.notice("could not create a session", true);
             }
         } else if ev.ack_status == borg_proto::ACK_STATUS_REJECTED.u32() {
+            for k in self.rpcs.len() {
+                if self.rpcs[k].req_id == ev.cmd_id {
+                    self.fail_rpc(k, "borgd does not serve this request");
+                    return;
+                }
+            }
             self.notice("command rejected by borgd", true);
         }
     }
@@ -1957,6 +3299,10 @@ impl AppController {
             self.state.dirty.mark(tui_state::DIRTY_STATUS);
         }
         self.state.tick(now_ms);
+        // The ultrathink shimmer repaints the composer on its frames (none when absent).
+        if self.composer_shown() && self.model.shimmer_wake_ms(now_ms).is_some() {
+            self.state.dirty.mark(tui_state::DIRTY_COMPOSER);
+        }
         img_redraw := self.img_dirty;
         if img_redraw {
             self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
@@ -1982,8 +3328,15 @@ impl AppController {
         return n;
     }
 
+    // Whether the composer is in view: nothing covers it but the team drawer.
+    fn composer_shown(&self) -> bool {
+        (tag, _) := tui_widgets::top_overlay(&self.state);
+        return (tag == 0) || (tag == 8);
+    }
+
     // Milliseconds until the controller needs to run again, or -1 to sleep until input: idle
-    // (no animation, no easing, no pending ESC, no notice expiry) never wakes.
+    // (no animation, no easing, no pending ESC, no notice expiry, no sign-in, no ultrathink)
+    // never wakes.
     pub fn next_timeout(&self, now_ms: u64) -> i32 {
         never: u64 = 18446744073709551615;
         mut due := self.state.pulse.next_wake_ms(now_ms) ?? never;
@@ -1996,8 +3349,14 @@ impl AppController {
         if self.notice_until_ms != 0 {
             due = due.min(self.notice_until_ms);
         }
-        if self.dictation.recording {
-            due = due.min(now_ms + 33);
+        if self.login_poll_ms != 0 {
+            due = due.min(self.login_poll_ms);
+        }
+        if self.composer_shown() {
+            match self.model.shimmer_wake_ms(now_ms) {
+                Some(t) => { due = due.min(t); },
+                None => {}
+            }
         }
         if due == never {
             return -1;
@@ -2018,6 +3377,18 @@ impl ClientEvent {
 fn summary_title(capnp: &[u8]) -> u8[] {
     m := decode_message(.SessionSummary, capnp) ?? return u8[];
     return borg_proto::SessionSummary::root(&m).title_bytes().copy();
+}
+
+// Every slash command, for Tab completion.
+fn slash_commands() -> u8[][] {
+    mut out := u8[][];
+    for row in tui_widgets::slash_help() {
+        out.push(row.split(" ")[0].copy());
+    }
+    for cmd in ["/settings", "/login", "/effort", "/thinking", "/mcp", "/lsp", "/remote"] {
+        out.push(cmd.bytes().copy());
+    }
+    return out;
 }
 
 fn line_start(text: &[u8], at: u64) -> u64 {
@@ -2059,7 +3430,9 @@ pub enum CliCommand: u8 {
     Migrate = 5,
     Version = 6,
     Help = 7,
-    Error = 8
+    Error = 8,
+    Remote = 9,
+    Login = 10
 }
 
 pub struct Cli {
@@ -2135,8 +3508,8 @@ pub fn parse_cli(args: &u8[][]) -> Cli {
     while i < args.len() {
         a := args[i].copy();
         // Subcommands that pass everything after them through.
-        if (words.len() == 0) && (c.command == .Tui) && ((a == "capture") || (a == "migrate")) {
-            c.command = if a == "capture" { .Capture } else { .Migrate };
+        if (words.len() == 0) && (c.command == .Tui) && ((a == "capture") || (a == "migrate") || (a == "remote") || (a == "login")) {
+            c.command = if a == "capture" { .Capture } else if a == "migrate" { .Migrate } else if a == "remote" { .Remote } else { .Login };
             for k in (i + 1)..args.len() {
                 c.rest.push(args[k].copy());
             }
@@ -2518,7 +3891,9 @@ pub struct RunOptions {
     pub cwd: u8[],
     pub alt_screen: bool,
     pub pairing: tui_widgets::PairingView,
-    pub offline_reason: u8[]
+    pub offline_reason: u8[],
+    // A slash command to run once the TUI is up (`borg login` opens `/login`).
+    pub slash: u8[]
 }
 
 fn poll_add_events(fds: &mut u8[], fd: i64, events: u64) {
@@ -3102,9 +4477,9 @@ pub fn run(opts: RunOptions) -> i32 {
     app.model.cwd = opts.cwd.copy();
     app.model.header.workspace = basename(&opts.cwd).copy();
     app.model.pairing = opts.pairing;
-    app.dictation = Dictation::probe();
-    app.model.dictation = if app.dictation.available { .Idle } else { .Off };
     app.client = opts.client;
+    app.first_run = opts.prompt.len() == 0;
+    app.browser = (env_or("DISPLAY").len() != 0) || (env_or("WAYLAND_DISPLAY").len() != 0);
     mut link := Link::new(opts.client, opts.target, &opts.ca_file);
     app.now_ms = mono_ms();
     if opts.offline_reason.len() != 0 {
@@ -3125,6 +4500,9 @@ pub fn run(opts: RunOptions) -> i32 {
     if opts.prompt.len() != 0 {
         app.send_prompt(&opts.prompt);
     }
+    if opts.slash.len() != 0 {
+        app.run_slash(&opts.slash);
+    }
     mut out := u8[];
     tui_term::enter_modes(&mut out, opts.alt_screen);
     write_fd(1, &out);
@@ -3132,25 +4510,25 @@ pub fn run(opts: RunOptions) -> i32 {
     while !app.quit {
         now := mono_ms();
         wnow := net_tunnel::wall_ms();
+        app.tick(now);
         link.pump(&mut app, wnow);
         out.clear();
         app.frame(now, &mut out);
         if out.len() != 0 && !write_fd(1, &out) {
             break;
         }
-        // Poll set: stdin, SIGWINCH, the borgd link, the microphone.
+        // Poll set: stdin, SIGWINCH, the borgd link.
         mut fds := u8[];
         poll_add(&mut fds, 0);
         poll_add(&mut fds, winch.val);
         poll_add_events(&mut fds, link.poll_fd(), link.poll_events());
-        poll_add(&mut fds, app.dictation.capture_fd().i64());
         mut timeout := min_timeout(app.next_timeout(now), link.deadline_in(wnow));
         if link.has_pending() {
             timeout = 0;
         }
         mut ready: i32 = 0;
         unsafe {
-            ready = c_poll(fds.cptr_mut(), 4, timeout);
+            ready = c_poll(fds.cptr_mut(), 3, timeout);
         }
         now2 := mono_ms();
         wnow2 := net_tunnel::wall_ms();
@@ -3176,9 +4554,6 @@ pub fn run(opts: RunOptions) -> i32 {
             }
             if (link.poll_fd() >= 0) && (poll_ready_any(&fds, 2) || link.has_pending()) {
                 link.recv(wnow2);
-            }
-            if poll_ready(&fds, 3) {
-                app.dictation.drain();
             }
         } else if ready == 0 {
             if link.has_pending() {

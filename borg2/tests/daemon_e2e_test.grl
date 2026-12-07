@@ -787,16 +787,50 @@ fn test_acp(t: &mut Tally, mock: &str) {
     }
     check(t, dedup, "acp: steer carried the omitted reply (continuity invariant)");
 
-    // ACP permission request -> ApprovalRequested -> token -> agent proceeds.
+    // ACP permission request -> ApprovalRequested -> token -> agent proceeds; meanwhile a
+    // non-preemptive subagent `team_send(..., steer=true)` arrives mid-turn and MUST wait for
+    // `end_turn` without sending `session/cancel`, then continue the same turn cleanly.
+    mut cancels_before: u64 = 0;
+    if let Some(st0) = d.acp_call(si, b"_mock/state") {
+        if let Some(ss) = st0.get(b"sessions") {
+            if let Some(ms) = ss.as_object() {
+                for m in ms {
+                    cancels_before += rt_daemon::jget_u64(&m.value, b"cancels", 0);
+                }
+            }
+        }
+    }
+    child_raw := u8[11, 22, 33, 44, 55, 66, 77, 88, 99, 100, 101, 102, 103, 104, 105, 106];
+    ci := d.create_session(&child_raw, f"{root}/ws".bytes(), b"subagent", b"claude", b"claude-opus-5-5")!;
     before := c.count(.ApprovalRequested);
     send_prompt(&mut c, &sid, b"[[mock:permission]] list files");
     approval := spin_until_approval(&mut c, &mut d, before, 15000);
     check(t, approval.is_some(), "acp: session/request_permission raised an approval");
+    sent_steer := d.team_send(ci, si, b"subagent finished hero assets", true, true);
+    check(t, match sent_steer { s: string => s.len() > 0, e: rt_daemon::DaemonError => false }, "acp: subagent team_send(steer) queued while ACP prompt is active");
+    for _ in 5 {
+        c.pump();
+        d.step(5);
+    }
+    check(t, d.session_busy(si), "acp: non-preemptive subagent steer did not interrupt active ACP turn");
     (aid, token) := approval ?? (u8[], u8[]);
     ok := approve(&mut c, &sid, &aid, &token);
     check(t, ack_status(spin_until_ack(&mut c, &mut d, &ok, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "acp: permission approved with the token");
-    check(t, spin_until_idle(&mut c, &mut d, si, 15000), "acp: permission turn completed");
-    check(t, contains(&commit_texts(&c), b"The command ran and listed three entries."), "acp: agent ran the permitted tool");
+    check(t, spin_until_idle(&mut c, &mut d, si, 15000), "acp: permission turn + queued subagent steer completed");
+    after_texts := commit_texts(&c);
+    check(t, contains(&after_texts, b"The command ran and listed three entries."), "acp: active prompt completed in full without cancellation");
+    check(t, contains(&after_texts, b"subagent finished hero assets"), "acp: queued subagent steer delivered as follow-up session/prompt");
+    mut cancels_after: u64 = 0;
+    if let Some(st1) = d.acp_call(si, b"_mock/state") {
+        if let Some(ss) = st1.get(b"sessions") {
+            if let Some(ms) = ss.as_object() {
+                for m in ms {
+                    cancels_after += rt_daemon::jget_u64(&m.value, b"cancels", 0);
+                }
+            }
+        }
+    }
+    check(t, cancels_after == cancels_before, f"acp: zero session/cancel sent for non-preemptive subagent steer ({cancels_before} -> {cancels_after})");
     c.free();
     d.shutdown();
     rm_rf(root.bytes());

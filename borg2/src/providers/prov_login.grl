@@ -339,8 +339,8 @@ impl LoopbackListener {
     // Accepts and advances callback requests without blocking: this login's code, its denial, or
     // `Waiting`. Every other request is answered 400 and collection continues.
     pub fn poll(&mut self, state: &[u8], now_ms: u64) -> CallbackPoll {
-        loop {
-            match self.listener.accept(0) {
+        while prov_router::wait_fd(self.listener.fd, prov_router::POLLIN, 0) {
+            match self.listener.accept(1) {
                 s: socket::Stream => {
                     mut loopback := false;
                     if let Some(peer) = s.peer() {

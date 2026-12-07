@@ -41,6 +41,8 @@ use prov_anthropic;
 use prov_openai;
 use prov_acp;
 use prov_router;
+use prov_login;
+use ultrathink;
 use tool_registry;
 use tool_builtins;
 use tool_codemode;
@@ -48,6 +50,11 @@ use tool_dictation;
 use tool_search;
 use tool_cua;
 use tool_extensions;
+use tool_mcp;
+use tool_lsp;
+use rt_lsp;
+use rt_peers;
+use tz;
 use borg_types::BorgError;
 use borg_types::SessionId;
 use borg_types::Uuid;
@@ -1043,7 +1050,14 @@ struct Turn {
     call_index: u64,
     steps: u64,
     tool_use: bool,
-    saw_done: bool
+    saw_done: bool,
+    // The effort this turn runs at (the session's, raised by `ultrathink`).
+    effort: string,
+    // The live Thinking block of the step (0 = none) and when it opened.
+    thinking_block: u64,
+    thinking_ms: u64,
+    // Non-preemptive steers (subagent/team/peer messages) queued until the active step ends.
+    pending_steers: string[]
 }
 
 fn idle_turn() -> Turn {
@@ -1062,7 +1076,11 @@ fn idle_turn() -> Turn {
         call_index: 0,
         steps: 0,
         tool_use: false,
-        saw_done: false
+        saw_done: false,
+        effort: "".to_string(),
+        thinking_block: 0,
+        thinking_ms: 0,
+        pending_steers: string[]
     }
 }
 
@@ -1100,7 +1118,16 @@ struct Session {
     // The parent session's raw id for a spawned subagent, else empty.
     parent: u8[],
     // The last assistant text of the newest step (reported to the parent).
-    last_text: string
+    last_text: string,
+    // Reasoning effort ("" = the provider's default), speed and permission mode of new turns.
+    effort: string,
+    fast: bool,
+    ultrafast: bool,
+    access: tool_registry::PermissionMode,
+    // The effort the conversation's earlier Responses requests ran at (subscription caching).
+    baseline_effort: string,
+    // `model@effort` last selected on the session's ACP agent.
+    acp_model: string
 }
 
 fn enc_summary(s: &Session) -> borg_proto::Status!u8[] {
@@ -1523,7 +1550,7 @@ pub struct Daemon {
     tls_ctx: u64,
     pub tls_cert_pem: u8[],
     relay: RelayLink,
-    peers: Peer[],
+    conns: Peer[],
     sessions: Session[],
     pub devices: KnownDevice[],
     pub pairings: PairWindow[],
@@ -1562,7 +1589,64 @@ pub struct Daemon {
     subs: rt_subagents::SubagentSupervisor[],
     bus: rt_subagents::TeamBus,
     watchers: rt_subagents::WatcherHub,
-    tool_results: DirectResult[]
+    tool_results: DirectResult[],
+    // Interactive sign-in (one at a time) and the events `login.poll` has not drained yet.
+    login: prov_login::LoginManager,
+    login_events: json::Value[],
+    login_poll_ms: u64,
+    login_lane: string,
+    login_account: string,
+    // Live quota usage fetched per lane login (`usage.fetch`), merged into `accounts.list`.
+    usage: UsageEntry[],
+    // External MCP servers: every configured entry (http and malformed ones too, for status),
+    // the runtime of the stdio ones and the tools they expose.
+    mcp: tool_mcp::McpRuntime,
+    mcp_servers: borg_config::McpServerConfig[],
+    mcp_tools: rt_context::ToolSchema[],
+    // The native language-server pool and when idle servers are next released.
+    lsp: rt_lsp::LspPool,
+    lsp_reap_ms: u64,
+    // Session roots that have leased language servers (LSP status and releases are per root).
+    lsp_roots: string[],
+    // Cross-instance peers (empty when `<data_dir>/peers.db` cannot open; `peer_error` says why).
+    peers: rt_peers::PeerManager[],
+    peer_error: string,
+    peer_sync_ms: u64
+}
+
+struct UsageEntry {
+    lane: string,
+    account: string,
+    data: json::Value,
+    fetched_ms: u64
+}
+
+// The process environment with the configured credential-discovery variables layered over it.
+fn env_of(cfg: &DaemonConfig) -> prov_auth::EnvVars {
+    mut env := prov_auth::EnvVars::from_process();
+    for h in &cfg.env {
+        env.set(h.name.bytes(), h.value.bytes());
+    }
+    env
+}
+
+// The settings contract's access index (0 full access, 1 auto, 2 manual) as a permission mode.
+fn permission_of(access: u64) -> tool_registry::PermissionMode {
+    if access == 0 {
+        return .FullAccess;
+    }
+    if access == 2 {
+        return .Manual;
+    }
+    .Auto
+}
+
+fn access_of(mode: tool_registry::PermissionMode) -> u64 {
+    match mode {
+        .FullAccess => 0,
+        .Auto => 1,
+        .Manual => 2
+    }
 }
 
 fn open_ctx_store(dir: &[u8]) -> u64 {
@@ -1589,7 +1673,7 @@ fn ctx_upsert(st: u64, s: &SessionId, cwd: &[u8], provider: &[u8], model: &[u8])
     }
 }
 
-fn tool_schemas() -> rt_context::ToolSchema[] {
+fn builtin_tool_schemas() -> rt_context::ToolSchema[] {
     mut t := rt_context::ToolSchema[];
     t.push(rt_context::ToolSchema { name: "read_file".to_string(), description: "Read a UTF-8 file from the workspace.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset_line\":{\"type\":\"integer\"},\"limit_lines\":{\"type\":\"integer\"}},\"required\":[\"path\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "write_file".to_string(), description: "Create or overwrite a workspace file.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}".to_string() });
@@ -1661,6 +1745,10 @@ impl Daemon {
         if cfg.model.len() == 0 {
             cfg.model = if fc.model.len() > 0 { fc.model.bytes().text() } else { "claude-sonnet-4-5".to_string() };
         }
+        if fc.borg.prefs.permission_mode.len() > 0 {
+            cfg.permission = permission_of(fc.borg.prefs.access_index(1));
+        }
+        login := prov_login::LoginManager::new(env_of(&cfg), cfg.provider_base.bytes());
         data := cfg.data_dir.bytes().copy();
         if !mkdir_p(&data) {
             return derr(f"cannot create {cfg.data_dir}".bytes());
@@ -1721,13 +1809,13 @@ impl Daemon {
             tls_ctx: 0,
             tls_cert_pem: u8[],
             relay: new_relay_link(),
-            peers: Peer[],
+            conns: Peer[],
             sessions: Session[],
             devices: KnownDevice[],
             pairings: PairWindow[],
             verifier: verifier,
             goals: rt_subagents::GoalPlanManager::new(ctx_store),
-            prefix_tools: tool_schemas(),
+            prefix_tools: builtin_tool_schemas(),
             worker: tool_codemode::CodeWorker[],
             dict: tool_dictation::Dictation[],
             dict_peer: 0,
@@ -1756,7 +1844,22 @@ impl Daemon {
             subs: rt_subagents::SubagentSupervisor[],
             bus: rt_subagents::TeamBus::new(ctx_store),
             watchers: rt_subagents::WatcherHub::new(),
-            tool_results: DirectResult[]
+            tool_results: DirectResult[],
+            login: login,
+            login_events: json::Value[],
+            login_poll_ms: 0,
+            login_lane: "".to_string(),
+            login_account: "".to_string(),
+            usage: UsageEntry[],
+            mcp: tool_mcp::McpRuntime::new(tool_mcp::McpServerSpec[]),
+            mcp_servers: borg_config::McpServerConfig[],
+            mcp_tools: rt_context::ToolSchema[],
+            lsp: rt_lsp::LspPool::new(),
+            lsp_reap_ms: mono_ms() + 30000,
+            lsp_roots: string[],
+            peers: rt_peers::PeerManager[],
+            peer_error: "".to_string(),
+            peer_sync_ms: 0
         };
         match d.boot() {
             e: DaemonError => {
@@ -1774,6 +1877,8 @@ impl Daemon {
             self.provision_local()?;
         }
         self.load_pairings();
+        self.open_peers();
+        self.load_mcp();
         self.load_extensions();
         self.load_sessions()?;
         self.restore_teams();
@@ -2036,9 +2141,9 @@ impl Daemon {
         }
         fs::remove_file(&psk_path(self.cfg.config_dir.bytes(), &id)) ?? ();
         // Live links of the revoked device end now.
-        for i in self.peers.len() {
-            if (self.peers[i].device_id.len() == 16) && net_tunnel::ct_eq(&self.peers[i].device_id, &id) {
-                self.peers[i].closed = true;
+        for i in self.conns.len() {
+            if (self.conns[i].device_id.len() == 16) && net_tunnel::ct_eq(&self.conns[i].device_id, &id) {
+                self.conns[i].closed = true;
             }
         }
         if public.len() > 0 {
@@ -2062,6 +2167,19 @@ impl Daemon {
         mut title := info.title.bytes().text();
         if title.len() == 0 {
             title = "New session".to_string();
+        }
+        prefs := &self.settings.prefs;
+        mut effort := prefs.effort.bytes().text();
+        mut fast := prefs.fast;
+        mut ultrafast := prefs.ultrafast;
+        mut access := self.cfg.permission;
+        if let Some(raw) = read_file(&self.session_prefs_path(skey.bytes())) {
+            if let Some(v) = prov_types::parse_json(&raw) {
+                effort = jget_str(&v, b"effort");
+                fast = jget_bool(&v, b"fast");
+                ultrafast = jget_bool(&v, b"ultrafast");
+                access = permission_of(jget_u64(&v, b"access", access_of(access)));
+            }
         }
         Session {
             sid: sid,
@@ -2089,8 +2207,30 @@ impl Daemon {
             preview: "".to_string(),
             agent: if info.parent != None { info.team_path.bytes().text() } else { "".to_string() },
             parent: match &info.parent { Some(p) => p.uuid.as_slice().copy(), None => u8[] },
-            last_text: "".to_string()
+            last_text: "".to_string(),
+            effort: effort,
+            fast: fast,
+            ultrafast: ultrafast,
+            access: access,
+            baseline_effort: "".to_string(),
+            acp_model: "".to_string()
         }
+    }
+
+    fn session_prefs_path(&self, key: &[u8]) -> u8[] {
+        dir := path_join(self.cfg.data_dir.bytes(), b"session-prefs");
+        mut name := own(key);
+        name.append(b".json");
+        path_join(&dir, &name)
+    }
+
+    // A session's effort, speed and permission mode outlive the daemon (the journal keeps only
+    // its provider and model).
+    fn save_session_prefs(&self, si: u64) {
+        s := &self.sessions[si];
+        text := json::to_text(&jobj(json::Member[jm("effort", jstr(s.effort.bytes())), jm("fast", jbool(s.fast)), jm("ultrafast", jbool(s.ultrafast)), jm("access", jint(access_of(s.access)))]));
+        mkdir_p(&path_join(self.cfg.data_dir.bytes(), b"session-prefs"));
+        write_mode(&self.session_prefs_path(s.key.bytes()), text.bytes(), MODE_PUBLIC);
     }
 
     fn restore_teams(&mut self) {
@@ -2446,9 +2586,9 @@ impl Daemon {
         self.relay.live = false;
         self.relay.online = false;
         self.relay.upgrading = false;
-        for i in self.peers.len() {
-            if self.peers[i].wire == WIRE_RELAY {
-                self.peers[i].closed = true;
+        for i in self.conns.len() {
+            if self.conns[i].wire == WIRE_RELAY {
+                self.conns[i].closed = true;
             }
         }
     }
@@ -2467,7 +2607,7 @@ impl Daemon {
     }
 
     fn relay_find(&self, chan: u64) -> u64? {
-        for i, p in &self.peers {
+        for i, p in &self.conns {
             if (p.wire == WIRE_RELAY) && (p.chan == chan) && !p.closed {
                 return Some(i);
             }
@@ -2505,11 +2645,11 @@ impl Daemon {
                 if parts[0] == b"open" {
                     id := self.next_peer;
                     self.next_peer += 1;
-                    self.peers.push(new_peer(id, WIRE_RELAY, dummy_conn(), chan));
+                    self.conns.push(new_peer(id, WIRE_RELAY, dummy_conn(), chan));
                 } else if parts[0] == b"close" {
                     if let Some(pi) = self.relay_find(chan) {
-                        self.peers[pi].closed = true;
-                        self.peers[pi].chan = 0;
+                        self.conns[pi].closed = true;
+                        self.conns[pi].chan = 0;
                     }
                 }
             } else if m.opcode == .Ping {
@@ -2598,7 +2738,7 @@ impl Daemon {
                 timeout = 0;
             }
         }
-        for p in &self.peers {
+        for p in &self.conns {
             if !p.closed && (p.wire != WIRE_RELAY) {
                 fds.push(p.conn.fd());
                 ev.push(p.conn.events());
@@ -2625,6 +2765,15 @@ impl Daemon {
         if self.dict.len() > 0 {
             timeout = timeout.min(50);
         }
+        if self.login.active_lane().len() > 0 {
+            timeout = timeout.min(250);
+        }
+        if self.peers.len() > 0 {
+            self.peers[0].add_poll(&mut fds, &mut ev);
+            if self.peers[0].peers().len() > 0 {
+                timeout = timeout.min(1000);
+            }
+        }
         if self.pairings.len() > 0 {
             timeout = timeout.min(1000);
         }
@@ -2645,10 +2794,10 @@ impl Daemon {
         self.accept_local();
         self.accept_direct();
         self.relay_step();
-        for i in self.peers.len() {
+        for i in self.conns.len() {
             self.peer_io(i);
         }
-        for i in self.peers.len() {
+        for i in self.conns.len() {
             self.peer_inbound(i);
         }
         for si in self.sessions.len() {
@@ -2657,8 +2806,11 @@ impl Daemon {
         self.step_draining();
         self.step_pushes();
         self.step_dictation();
+        self.step_login();
+        self.step_peers();
+        self.step_lsp();
         self.expire_pairings();
-        for i in self.peers.len() {
+        for i in self.conns.len() {
             self.flush_peer(i);
         }
         self.reap_peers();
@@ -2696,7 +2848,7 @@ impl Daemon {
             conn := net_tunnel::Conn::new(net_tunnel::TlsStream::plain(net_tunnel::TcpStream { fd: fd.val.wrap_i32() }));
             id := self.next_peer;
             self.next_peer += 1;
-            self.peers.push(new_peer(id, WIRE_LOCAL, conn, 0));
+            self.conns.push(new_peer(id, WIRE_LOCAL, conn, 0));
         }
     }
 
@@ -2709,37 +2861,37 @@ impl Daemon {
             s := net_tunnel::TlsStream::server(tcp, self.tls_ctx) ?? continue;
             id := self.next_peer;
             self.next_peer += 1;
-            self.peers.push(new_peer(id, WIRE_DIRECT, net_tunnel::Conn::new(s), 0));
+            self.conns.push(new_peer(id, WIRE_DIRECT, net_tunnel::Conn::new(s), 0));
         }
     }
 
     fn peer_io(&mut self, i: u64) {
-        if self.peers[i].closed || (self.peers[i].wire == WIRE_RELAY) {
+        if self.conns[i].closed || (self.conns[i].wire == WIRE_RELAY) {
             return;
         }
-        self.peers[i].conn.pump();
-        if self.peers[i].conn.established() {
-            data := self.peers[i].conn.take_rx();
+        self.conns[i].conn.pump();
+        if self.conns[i].conn.established() {
+            data := self.conns[i].conn.take_rx();
             if data.len() > 0 {
                 self.feed_bytes(i, &data);
             }
         }
-        if self.peers[i].conn.is_dead() {
-            self.peers[i].closed = true;
+        if self.conns[i].conn.is_dead() {
+            self.conns[i].closed = true;
         }
     }
 
     fn feed_bytes(&mut self, i: u64, data: &[u8]) {
-        if self.peers[i].closed {
+        if self.conns[i].closed {
             return;
         }
-        if self.peers[i].has_tunnel {
-            self.peers[i].tunnel.feed(data);
+        if self.conns[i].has_tunnel {
+            self.conns[i].tunnel.feed(data);
             return;
         }
-        self.peers[i].rx.append(data);
-        if !self.peers[i].decided {
-            rx := self.peers[i].rx.copy();
+        self.conns[i].rx.append(data);
+        if !self.conns[i].decided {
+            rx := self.conns[i].rx.copy();
             if rx[0] == 123 {
                 if (rx.len() < 4) && !contains(&rx, b"\n") {
                     return;
@@ -2747,12 +2899,12 @@ impl Daemon {
                 second := if rx.len() > 1 { rx[1] } else { 10 };
                 handshake := (rx.len() >= 4) && (rx[3] == 0) && ((rx[2] == 1) || (rx[2] == 2));
                 if ((second == 34) || (second == 32) || (second == 9) || (second == 10) || (second == 13)) && !handshake {
-                    self.peers[i].json = true;
+                    self.conns[i].json = true;
                 }
             }
-            self.peers[i].decided = true;
+            self.conns[i].decided = true;
         }
-        if self.peers[i].json {
+        if self.conns[i].json {
             self.json_lines(i);
             return;
         }
@@ -2762,18 +2914,18 @@ impl Daemon {
     // Builds the server tunnel for the first ClientHello: the named device's own PSK and identity,
     // or (pairing) the PSK of the live window the hello verifies under.
     fn try_handshake(&mut self, i: u64) {
-        if self.peers[i].rx.len() < 2 {
+        if self.conns[i].rx.len() < 2 {
             return;
         }
-        len := self.peers[i].rx[0].u64() | (self.peers[i].rx[1].u64() << 8);
+        len := self.conns[i].rx[0].u64() | (self.conns[i].rx[1].u64() << 8);
         if (len == 0) || (len > ffi_crypto::BORG_HANDSHAKE_MAX_PAIRING_MSG_LEN) {
-            self.peers[i].closed = true;
+            self.conns[i].closed = true;
             return;
         }
-        if self.peers[i].rx.len() < 2 + len {
+        if self.conns[i].rx.len() < 2 + len {
             return;
         }
-        msg := self.peers[i].rx[2..2 + len].copy();
+        msg := self.conns[i].rx[2..2 + len].copy();
         mut suite := ffi_crypto::U16Out { val: 0 };
         mut flags := ffi_crypto::U16Out { val: 0 };
         mut dev := u8[0; 16];
@@ -2782,7 +2934,7 @@ impl Daemon {
             rc = ffi_crypto::borg_handshake_peek_client_hello_flags(&msg, &mut suite, &mut flags, dev.cptr_mut());
         }
         if rc != 0 {
-            self.peers[i].closed = true;
+            self.conns[i].closed = true;
             return;
         }
         mut keys := net_tunnel::ServerKeys { identity: self.keys.identity, psk: u8[], root_pub: self.keys.root_pub.copy(), cert_sig: self.keys.cert_sig.copy(), clients: net_tunnel::PeerIdentity[] };
@@ -2804,56 +2956,56 @@ impl Daemon {
                 }
             }
             if keys.psk.len() != 32 {
-                self.peers[i].closed = true;
+                self.conns[i].closed = true;
                 return;
             }
-            self.peers[i].pair_psk = keys.psk.copy();
+            self.conns[i].pair_psk = keys.psk.copy();
         } else {
             di := match self.find_device(&dev) {
                 Some(x) => x,
                 None => {
-                    self.peers[i].closed = true;
+                    self.conns[i].closed = true;
                     return;
                 }
             };
             keys.psk = self.devices[di].psk.copy();
             keys.clients.push(net_tunnel::PeerIdentity { device_id: dev.copy(), public: self.devices[di].public.copy() });
-            self.peers[i].device_id = dev.copy();
+            self.conns[i].device_id = dev.copy();
         }
-        self.peers[i].tunnel.free();
-        self.peers[i].tunnel = net_tunnel::Tunnel::server(&keys);
+        self.conns[i].tunnel.free();
+        self.conns[i].tunnel = net_tunnel::Tunnel::server(&keys);
         wipe(&mut keys.psk);
-        self.peers[i].has_tunnel = true;
-        mut data := self.peers[i].rx.copy();
-        self.peers[i].rx.clear();
-        self.peers[i].tunnel.feed(&data);
+        self.conns[i].has_tunnel = true;
+        mut data := self.conns[i].rx.copy();
+        self.conns[i].rx.clear();
+        self.conns[i].tunnel.feed(&data);
         wipe(&mut data);
     }
 
     fn peer_inbound(&mut self, i: u64) {
-        if self.peers[i].closed || !self.peers[i].has_tunnel {
+        if self.conns[i].closed || !self.conns[i].has_tunnel {
             return;
         }
-        if self.peers[i].tunnel.state == .Failed {
-            self.peers[i].closed = true;
+        if self.conns[i].tunnel.state == .Failed {
+            self.conns[i].closed = true;
             return;
         }
-        if !self.peers[i].tunnel.established() {
+        if !self.conns[i].tunnel.established() {
             return;
         }
-        if !self.peers[i].announced {
-            self.peers[i].announced = true;
-            if self.peers[i].tunnel.pairing {
-                public := self.peers[i].tunnel.peer_public.copy();
-                mut psk := self.peers[i].pair_psk.copy();
-                wipe(&mut self.peers[i].pair_psk);
-                self.peers[i].pair_psk.clear();
+        if !self.conns[i].announced {
+            self.conns[i].announced = true;
+            if self.conns[i].tunnel.pairing {
+                public := self.conns[i].tunnel.peer_public.copy();
+                mut psk := self.conns[i].pair_psk.copy();
+                wipe(&mut self.conns[i].pair_psk);
+                self.conns[i].pair_psk.clear();
                 match self.register_device(&public, &psk, b"paired device", b"owner") {
                     id: u8[] => {
-                        self.peers[i].device_id = id;
+                        self.conns[i].device_id = id;
                     },
                     e: DaemonError => {
-                        self.peers[i].closed = true;
+                        self.conns[i].closed = true;
                     }
                 }
                 // Single use: the window that admitted this device closes.
@@ -2872,30 +3024,30 @@ impl Daemon {
             }
         }
         loop {
-            if self.peers[i].closed {
+            if self.conns[i].closed {
                 return;
             }
-            f := self.peers[i].tunnel.recv() ?? break;
+            f := self.conns[i].tunnel.recv() ?? break;
             self.on_frame(i, &f);
         }
     }
 
     fn flush_peer(&mut self, i: u64) {
-        if self.peers[i].closed {
+        if self.conns[i].closed {
             return;
         }
-        if self.peers[i].has_tunnel && self.peers[i].tunnel.established() {
-            drain_outq(&mut self.peers[i]);
+        if self.conns[i].has_tunnel && self.conns[i].tunnel.established() {
+            drain_outq(&mut self.conns[i]);
         }
         mut units := u8[][];
-        if self.peers[i].has_tunnel {
+        if self.conns[i].has_tunnel {
             loop {
-                u := self.peers[i].tunnel.poll_transmit() ?? break;
+                u := self.conns[i].tunnel.poll_transmit() ?? break;
                 units.push(u);
             }
         }
-        if self.peers[i].wire == WIRE_RELAY {
-            chan := self.peers[i].chan;
+        if self.conns[i].wire == WIRE_RELAY {
+            chan := self.conns[i].chan;
             for u in &units {
                 mut msg := u8[];
                 net_tunnel::put_be32(&mut msg, chan);
@@ -2910,18 +3062,18 @@ impl Daemon {
             return;
         }
         for u in &units {
-            self.peers[i].conn.send(u);
+            self.conns[i].conn.send(u);
         }
-        if self.peers[i].conn.backlog() > 0 {
-            self.peers[i].conn.flush_tx();
+        if self.conns[i].conn.backlog() > 0 {
+            self.conns[i].conn.flush_tx();
         }
     }
 
     fn reap_peers(&mut self) {
         mut i: u64 = 0;
-        while i < self.peers.len() {
-            if self.peers[i].closed {
-                mut p := self.peers.remove(i);
+        while i < self.conns.len() {
+            if self.conns[i].closed {
+                mut p := self.conns.remove(i);
                 if p.id == self.dict_peer {
                     self.dict_cancel();
                 }
@@ -2945,7 +3097,7 @@ impl Daemon {
     // Established tunnel peers.
     pub fn client_count(&self) -> u64 {
         mut n: u64 = 0;
-        for p in &self.peers {
+        for p in &self.conns {
             if !p.closed && p.has_tunnel && p.tunnel.established() {
                 n += 1;
             }
@@ -2954,7 +3106,7 @@ impl Daemon {
     }
 
     fn device_attached(&self, id: &[u8]) -> bool {
-        for p in &self.peers {
+        for p in &self.conns {
             if !p.closed && p.welcomed && (p.device_id.len() == 16) && (p.device_id[..] == id) {
                 return true;
             }
@@ -2970,13 +3122,13 @@ impl Daemon {
         }
         k := kind_u(kind);
         lane := lane_of(k);
-        if self.peers[i].closed || !self.peers[i].has_tunnel || !self.peers[i].tunnel.established() {
+        if self.conns[i].closed || !self.conns[i].has_tunnel || !self.conns[i].tunnel.established() {
             return;
         }
         if lane == 0 {
-            self.peers[i].tunnel.send(0, k, 0, payload) ?? ();
+            self.conns[i].tunnel.send(0, k, 0, payload) ?? ();
         } else {
-            self.peers[i].outq.push(Out { lane: lane, kind: k, stream: 1, payload: payload });
+            self.conns[i].outq.push(Out { lane: lane, kind: k, stream: 1, payload: payload });
         }
     }
 
@@ -2984,8 +3136,8 @@ impl Daemon {
         if payload.len() == 0 {
             return;
         }
-        for i in self.peers.len() {
-            if self.peers[i].welcomed && self.peers[i].subscribed(sid) {
+        for i in self.conns.len() {
+            if self.conns[i].welcomed && self.conns[i].subscribed(sid) {
                 self.send(i, kind, payload.copy());
             }
         }
@@ -2995,8 +3147,8 @@ impl Daemon {
         if payload.len() == 0 {
             return;
         }
-        for i in self.peers.len() {
-            if self.peers[i].welcomed {
+        for i in self.conns.len() {
+            if self.conns[i].welcomed {
                 self.send(i, kind, payload.copy());
             }
         }
@@ -3051,14 +3203,23 @@ impl Daemon {
     fn block_append(&mut self, si: u64, block_id: u64, text: &[u8]) {
         bi := self.live_index(si, block_id) ?? return;
         mut next := "".to_string();
+        mut thinking := false;
         match &self.sessions[si].blocks[bi].block {
             .Markdown(t) => {
                 next = t.bytes().text();
             },
+            .Thinking(t) => {
+                next = t.text.bytes().text();
+                thinking = true;
+            },
             _ => {}
         }
         next.append(&text.text());
-        self.sessions[si].blocks[bi].block = Block::Markdown(next);
+        if thinking {
+            self.sessions[si].blocks[bi].block = Block::Thinking(borg_types::ThinkingBlock { text: next, collapsed: false, duration_ms: None });
+        } else {
+            self.sessions[si].blocks[bi].block = Block::Markdown(next);
+        }
         seq := self.next_seq(si);
         self.sessions[si].blocks[bi].last_seq = seq;
         raw := self.sessions[si].raw.copy();
@@ -3122,8 +3283,8 @@ impl Daemon {
 
     fn subscribe(&mut self, i: u64, raw: &[u8], want_snapshot: bool, has_from: bool, from: u64) {
         si := self.find_session(raw) ?? return;
-        if !self.peers[i].subscribed(raw) {
-            self.peers[i].subs.push(own(raw));
+        if !self.conns[i].subscribed(raw) {
+            self.conns[i].subs.push(own(raw));
         }
         cur := self.sessions[si].view_seq;
         base_epoch := self.epoch << 32;
@@ -3196,22 +3357,22 @@ impl Daemon {
         k := f.kind.u64();
         lane := f.lane.u64();
         p := &f.payload;
-        if !self.peers[i].welcomed && (k != kind_u(.Hello)) && (k != kind_u(.Ping)) {
+        if !self.conns[i].welcomed && (k != kind_u(.Hello)) && (k != kind_u(.Ping)) {
             self.send(i, .ProtocolError, enc_protocol_error(borg_proto::ERROR_CODE_UNAUTHORIZED, true, b"Hello first", k) ?? u8[]);
-            self.peers[i].closed = true;
+            self.conns[i].closed = true;
             return;
         }
         if k == kind_u(.Hello) {
             h := borg_proto::Hello::decode(lane, p) ?? return;
             if (h.proto_min() > 2) || (h.proto_max() < 2) {
                 self.send(i, .ProtocolError, enc_protocol_error(borg_proto::ERROR_CODE_UNSUPPORTED_VERSION, true, b"borgd speaks protocol v2", k) ?? u8[]);
-                self.peers[i].closed = true;
+                self.conns[i].closed = true;
                 return;
             }
-            if self.peers[i].welcomed {
+            if self.conns[i].welcomed {
                 return;
             }
-            self.peers[i].welcomed = true;
+            self.conns[i].welcomed = true;
             welcome := enc_welcome(&self.keys.host_id, self.epoch) ?? u8[];
             self.send(i, .Welcome, welcome);
             for si in self.sessions.len() {
@@ -3232,7 +3393,7 @@ impl Daemon {
             m := borg_proto::GrantCredit::decode(lane, p) ?? return;
             l := m.lane().u64();
             if (l >= 1) && (l <= 3) {
-                self.peers[i].credit[l] = (self.peers[i].credit[l] + m.credit_bytes().u64()).min(64 << 20);
+                self.conns[i].credit[l] = (self.conns[i].credit[l] + m.credit_bytes().u64()).min(64 << 20);
             }
         } else if k == kind_u(.SubscribeSession) {
             m := borg_proto::SubscribeSession::decode(lane, p) ?? return;
@@ -3242,16 +3403,16 @@ impl Daemon {
             m := borg_proto::UnsubscribeSession::decode(lane, p) ?? return;
             raw := own(m.session_id());
             mut j: u64 = 0;
-            while j < self.peers[i].subs.len() {
-                if self.peers[i].subs[j] == raw {
-                    self.peers[i].subs.remove(j);
+            while j < self.conns[i].subs.len() {
+                if self.conns[i].subs[j] == raw {
+                    self.conns[i].subs.remove(j);
                 } else {
                     j += 1;
                 }
             }
         } else if k == kind_u(.FocusSession) {
             m := borg_proto::FocusSession::decode(lane, p) ?? return;
-            self.peers[i].focus = own(m.session_id());
+            self.conns[i].focus = own(m.session_id());
             if let Some(si) = self.find_session(m.session_id()) {
                 self.sessions[si].unread = 0;
             }
@@ -3301,7 +3462,7 @@ impl Daemon {
         } else if k == kind_u(.RegisterPushToken) {
             m := borg_proto::RegisterPushToken::decode(lane, p) ?? return;
             cmd := own(m.client_cmd_id());
-            dev := self.peers[i].device_id.copy();
+            dev := self.conns[i].device_id.copy();
             di := match self.find_device(&dev) {
                 Some(x) => x,
                 None => {
@@ -3404,6 +3565,8 @@ impl Daemon {
             self.on_goal_plan(i, k, lane, p);
         } else if k == kind_u(.SpawnSubagent) {
             self.on_spawn(i, k, lane, p);
+        } else if k == kind_u(.InvokeExtension) {
+            self.on_invoke(i, f);
         } else if k == kind_u(.TokenRefresh) {
         } else {
             // Mutating commands this daemon does not serve are refused explicitly so the client's
@@ -3580,6 +3743,10 @@ impl Daemon {
             }
         };
         r := self.commit_cmd(si, &cmd, kind_u(.CreateSession), m.cwd_bytes(), 0) ?? return;
+        if !existed && !r.duplicate && m.has_effort() {
+            self.sessions[si].effort = m.effort_bytes().trim().to_lower().text();
+            self.save_session_prefs(si);
+        }
         status := if r.duplicate || existed { borg_proto::ACK_STATUS_DUPLICATE } else { borg_proto::ACK_STATUS_ACCEPTED };
         self.ack(i, &cmd, status, r.seq.u64(), &cmd, 0, b"");
     }
@@ -3610,6 +3777,13 @@ impl Daemon {
             prov := self.sessions[si].provider.bytes().text();
             model := self.sessions[si].model.bytes().text();
             self.store.set_session_model(&sid, &prov, &model) ?? 0;
+            self.sessions[si].baseline_effort = "".to_string();
+            self.sessions[si].acp_model = "".to_string();
+        }
+        if m.has_effort() {
+            self.sessions[si].effort = m.effort_bytes().trim().to_lower().text();
+            self.sessions[si].baseline_effort = "".to_string();
+            self.save_session_prefs(si);
         }
         if m.has_title() {
             self.sessions[si].title = m.title_bytes().text();
@@ -3663,12 +3837,23 @@ impl Daemon {
 
     // Records the user's message and starts, queues or steers the session's turn.
     pub fn submit_prompt(&mut self, si: u64, text: &[u8], steer: bool) {
+        self.submit_message(si, text, steer, steer);
+    }
+
+    // Internal submission distinguishing preemptive human steers (`preempt = true`) from
+    // non-preemptive agent/team/peer steers (`preempt = false`), which wait for the active step
+    // to finish instead of cancelling an in-flight ACP prompt or HTTP stream.
+    fn submit_message(&mut self, si: u64, text: &[u8], steer: bool, preempt: bool) {
         self.sessions[si].preview = trunc_text(text, 200).text();
         turn := if self.sessions[si].turn.active { self.sessions[si].turn.id } else { self.sessions[si].next_turn };
         self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, text, b"user_prompt");
         if self.sessions[si].turn.active {
             if steer {
-                self.steer_turn(si, text);
+                if preempt {
+                    self.steer_turn(si, text);
+                } else {
+                    self.sessions[si].turn.pending_steers.push(text.text());
+                }
             } else {
                 self.sessions[si].queue.push(text.text());
             }
@@ -3694,7 +3879,21 @@ impl Daemon {
         self.sessions[si].undo.begin_turn_capture();
         self.agent_event(si, borg_state_machines::SubagentEvent::Run(TurnId(id)));
         ut := text.text();
-        self.record(si, rt_context::ContextMessage::text(.User, &ut));
+        // `ultrathink` typed as a word runs this turn at xhigh on the Claude models that offer it,
+        // with Claude Code's reminder beside the prompt (the session's own effort is unchanged).
+        mut effort := self.sessions[si].effort.bytes().text();
+        ultra := ultrathink::is_ultrathink_model(&self.sessions[si].model) && (ultrathink::ultrathink_ranges(&ut).len() > 0);
+        if ultra {
+            raised := ultrathink::effective_ultrathink_effort(&effort);
+            effort = raised;
+        }
+        self.sessions[si].turn.effort = effort;
+        mut parts := rt_context::ContextPart[];
+        parts.push(rt_context::ContextPart::Text(ut.bytes().text()));
+        if ultra {
+            parts.push(rt_context::ContextPart::Text(f"<system-reminder>{ultrathink::ULTRATHINK_REMINDER}</system-reminder>"));
+        }
+        self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
         self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"");
         if self.is_acp(si) {
             self.sessions[si].turn.phase = PH_ACP;
@@ -3777,8 +3976,9 @@ impl Daemon {
             system: prefix.system_prompt.bytes().text(),
             messages: self.history(si),
             tools: tools,
-            thinking: prov_types::ThinkingConfig { mode: .Off, effort: "".to_string(), budget_tokens: 0 },
-            max_tokens: 8192,
+            thinking: prov_router::thinking_for(&self.provider_id(si), &self.sessions[si].model, &self.turn_effort(si)),
+            // 0 = the model's own output limit.
+            max_tokens: 0,
             cache: .Ephemeral,
             session_id: self.sessions[si].key.bytes().text(),
             request_id: uuid_text(&new_uuid()),
@@ -3786,25 +3986,41 @@ impl Daemon {
         }
     }
 
+    fn provider_id(&self, si: u64) -> string {
+        self.sessions[si].provider.bytes().trim().to_lower().text()
+    }
+
+    // The effort the session's current (or next) turn runs at.
+    fn turn_effort(&self, si: u64) -> string {
+        if self.sessions[si].turn.active {
+            return self.sessions[si].turn.effort.bytes().text();
+        }
+        self.sessions[si].effort.bytes().text()
+    }
+
+    // The HTTP request of the session's next step. Subscription credentials are refreshed first
+    // when they are within their refresh skew; nothing falls back to an API key or another lane.
     fn build_http(&self, si: u64) -> DaemonError!(prov_router::Family, prov_types::HttpRequest) {
         req := self.turn_request(si);
-        auth := match prov_auth::AuthManager::load(self.auth_env()) {
-            a: prov_auth::AuthManager => a,
-            e: prov_auth::AuthError => {
-                return derr(f"credentials: {e.message()}".bytes());
-            }
-        };
+        auth := self.auth()?;
         base := self.cfg.provider_base.bytes().copy();
-        p := self.sessions[si].provider.bytes().text();
+        p := self.provider_id(si);
         now := prov_auth::now_ms();
+        fast := self.sessions[si].fast;
+        ultrafast := self.sessions[si].ultrafast;
         if (p == "openai") || (p == "codex") {
-            cred := match auth.resolve(.OpenAI, now) {
-                c: prov_auth::Credential => c,
-                e: prov_auth::AuthError => {
-                    return derr(f"OpenAI credentials: {e.message()}".bytes());
-                }
-            };
-            route := prov_router::responses_route(&cred) ?? return derr(b"OpenAI route");
+            cred := fresh_credential(&auth, .OpenAI, &base, now, "OpenAI")?;
+            mut route := prov_router::responses_route(&cred) ?? return derr(b"OpenAI route");
+            mut speed := prov_types::Speed::Standard;
+            if ultrafast {
+                speed = .Ultrafast;
+            } else if fast {
+                speed = .Fast;
+            }
+            route.service_tier = prov_openai::service_tier(speed).to_string();
+            if cred.billing == .Subscription {
+                route.baseline_effort = self.sessions[si].baseline_effort.bytes().text();
+            }
             mut http := prov_openai::build_responses_request(&req, &route);
             if base.len() > 0 {
                 http = prov_router::with_base(http, &base);
@@ -3812,38 +4028,74 @@ impl Daemon {
             return (prov_router::Family::Responses, http);
         }
         if (p == "opencode-go") || (p == "opencode") {
-            cred := match auth.resolve(.OpenCodeGo, now) {
-                c: prov_auth::Credential => c,
-                e: prov_auth::AuthError => {
-                    return derr(f"OpenCode Go credentials: {e.message()}".bytes());
-                }
-            };
+            cred := fresh_credential(&auth, .OpenCodeGo, &base, now, "OpenCode Go")?;
             mut route := prov_router::opencode_go_route(&cred) ?? return derr(b"OpenCode Go route");
             if base.len() > 0 {
                 route.base_url = f"{base.text()}/v1";
             }
             return (prov_router::Family::Chat, prov_openai::build_chat_request(&req, &route));
         }
-        cred := match auth.resolve(.Claude, now) {
-            c: prov_auth::Credential => c,
-            e: prov_auth::AuthError => {
-                return derr(f"Claude credentials: {e.message()}".bytes());
+        if let Some(lane) = chat_lane(p.bytes()) {
+            mut key := "".to_string();
+            if p == "mistral" {
+                key = auth.env.get(b"MISTRAL_API_KEY");
+            } else {
+                key = auth.lane_key(lane_registry(p.bytes()).bytes()).0;
             }
-        };
-        mut route := prov_router::anthropic_route(&cred) ?? return derr(b"Claude route");
-        mut http := prov_anthropic::build_request(&req, &route);
-        if base.len() > 0 {
-            http = prov_router::with_base(http, &base);
+            if key.len() == 0 {
+                return derr(f"{p}: no key is connected; add one in Settings > Providers".bytes());
+            }
+            mut route := prov_openai::chat_route(lane, lane_endpoint(p.bytes()).bytes(), key.bytes(), string[]);
+            if base.len() > 0 {
+                route.base_url = f"{base.text()}/v1";
+            }
+            return (prov_router::Family::Chat, prov_openai::build_chat_request(&req, &route));
         }
-        (prov_router::Family::Anthropic, http)
+        for cp in &self.settings.custom_providers {
+            if cp.id != p {
+                continue;
+            }
+            key := auth.store_value(custom_key_slot(cp.id.bytes(), cp.active_key.bytes()).bytes());
+            if cp.api_format == "anthropic" {
+                route := prov_anthropic::Route { auth: prov_anthropic::Auth::ApiKey(key), base_url: cp.base_url.bytes().text(), betas: string[], parent_agent_id: "".to_string(), fast: false };
+                mut http := prov_anthropic::build_request(&req, &route);
+                if base.len() > 0 {
+                    http = prov_router::with_base(http, &base);
+                }
+                return (prov_router::Family::Anthropic, http);
+            }
+            mut route := prov_openai::chat_route(.Generic, cp.base_url.bytes(), key.bytes(), string[]);
+            if base.len() > 0 {
+                route.base_url = f"{base.text()}/v1";
+            }
+            return (prov_router::Family::Chat, prov_openai::build_chat_request(&req, &route));
+        }
+        if (p == "claude") || (p == "anthropic") {
+            cred := fresh_credential(&auth, .Claude, &base, now, "Claude")?;
+            mut route := prov_router::anthropic_route(&cred) ?? return derr(b"Claude route");
+            route.fast = fast || ultrafast;
+            mut http := prov_anthropic::build_request(&req, &route);
+            if base.len() > 0 {
+                http = prov_router::with_base(http, &base);
+            }
+            return (prov_router::Family::Anthropic, http);
+        }
+        derr(f"provider `{p}` is not available on this borgd".bytes())
     }
 
     fn auth_env(&self) -> prov_auth::EnvVars {
-        mut env := prov_auth::EnvVars::from_process();
-        for h in &self.cfg.env {
-            env.set(h.name.bytes(), h.value.bytes());
+        env_of(&self.cfg)
+    }
+
+    fn auth(&self) -> DaemonError!prov_auth::AuthManager {
+        match prov_auth::AuthManager::load(self.auth_env()) {
+            a: prov_auth::AuthManager => {
+                return a;
+            },
+            e: prov_auth::AuthError => {
+                return derr(f"credentials: {e.message()}".bytes());
+            }
         }
-        env
     }
 
     // Folds old history into a summary once the context nears the window. The static prefix (system
@@ -3895,6 +4147,10 @@ impl Daemon {
         match self.build_http(si) {
             pair: (prov_router::Family, prov_types::HttpRequest) => {
                 (family, http) := pair;
+                if self.sessions[si].baseline_effort.len() == 0 {
+                    first := prov_router::thinking_for(&self.provider_id(si), &self.sessions[si].model, &self.turn_effort(si));
+                    self.sessions[si].baseline_effort = first.effort;
+                }
                 mut limits := prov_router::default_limits();
                 limits.connect_timeout_ms = 10000;
                 limits.read_timeout_ms = 120000;
@@ -3945,6 +4201,7 @@ impl Daemon {
                 if t.len() == 0 {
                     return;
                 }
+                self.close_thinking(si);
                 turn := self.sessions[si].turn.id;
                 self.sessions[si].turn.text.append(&t);
                 if self.sessions[si].turn.text_block == 0 {
@@ -3956,7 +4213,19 @@ impl Daemon {
                 }
             },
             .ThinkingDelta(t) => {
+                if t.len() == 0 {
+                    return;
+                }
                 self.sessions[si].turn.thinking.append(&t);
+                turn := self.sessions[si].turn.id;
+                if self.sessions[si].turn.thinking_block == 0 {
+                    id := self.block_open(si, turn, Block::Thinking(borg_types::ThinkingBlock { text: t.bytes().text(), collapsed: false, duration_ms: None }));
+                    self.sessions[si].turn.thinking_block = id;
+                    self.sessions[si].turn.thinking_ms = mono_ms();
+                } else {
+                    id := self.sessions[si].turn.thinking_block;
+                    self.block_append(si, id, t.bytes());
+                }
             },
             .ThinkingSignature(s) => {
                 self.sessions[si].turn.signature.append(&s);
@@ -3979,8 +4248,29 @@ impl Daemon {
         }
     }
 
+    // Commits the step's live Thinking block, collapsed, with how long it ran.
+    fn close_thinking(&mut self, si: u64) {
+        id := self.sessions[si].turn.thinking_block;
+        if id == 0 {
+            return;
+        }
+        self.sessions[si].turn.thinking_block = 0;
+        bi := self.live_index(si, id) ?? return;
+        mut text := "".to_string();
+        match &self.sessions[si].blocks[bi].block {
+            .Thinking(t) => {
+                text = t.text.bytes().text();
+            },
+            _ => {}
+        }
+        dur := (mono_ms() - self.sessions[si].turn.thinking_ms).min(4294967295).wrap_u32();
+        self.block_replace(si, id, Block::Thinking(borg_types::ThinkingBlock { text: text, collapsed: true, duration_ms: Some(dur) }));
+        self.block_commit(si, id);
+    }
+
     // Commits the step's streamed text and records the assistant message.
     fn close_step(&mut self, si: u64, with_calls: bool) {
+        self.close_thinking(si);
         id := self.sessions[si].turn.text_block;
         if id != 0 {
             self.block_commit(si, id);
@@ -4014,6 +4304,36 @@ impl Daemon {
             self.sessions[si].turn.phase = PH_TOOLS;
             self.sessions[si].turn.call_index = 0;
             self.sessions[si].turn.results.clear();
+            return;
+        }
+        if !cancelled && (self.sessions[si].turn.pending_steers.len() > 0) {
+            mut combined := "".to_string();
+            while self.sessions[si].turn.pending_steers.len() > 0 {
+                msg := self.sessions[si].turn.pending_steers.remove(0);
+                if combined.len() > 0 {
+                    combined.append("\n\n");
+                }
+                combined.append(&msg);
+            }
+            self.record(si, rt_context::ContextMessage::text(.User, &combined));
+            self.sessions[si].turn.steps += 1;
+            if self.sessions[si].turn.steps >= MAX_TOOL_STEPS {
+                self.fail_turn(si, b"tool step limit reached");
+                return;
+            }
+            self.sessions[si].turn.saw_done = false;
+            self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
+            if self.is_acp(si) {
+                self.sessions[si].turn.phase = PH_ACP;
+                match self.acp_prompt(si, combined.bytes()) {
+                    e: DaemonError => {
+                        self.fail_turn(si, e.message.bytes());
+                    },
+                    _ => {}
+                }
+            } else {
+                self.open_stream(si);
+            }
             return;
         }
         if cancelled {
@@ -4141,12 +4461,24 @@ impl Daemon {
     // SteerTurn (L0): the in-flight step stops where it is, its visible text stays in history and
     // the steer becomes the next user message of the same turn.
     fn steer_turn(&mut self, si: u64, text: &[u8]) {
+        mut combined := "".to_string();
+        while self.sessions[si].turn.pending_steers.len() > 0 {
+            msg := self.sessions[si].turn.pending_steers.remove(0);
+            if combined.len() > 0 {
+                combined.append("\n\n");
+            }
+            combined.append(&msg);
+        }
+        if combined.len() > 0 {
+            combined.append("\n\n");
+        }
+        combined.append(&text.text());
         if self.sessions[si].turn.phase == PH_ACP {
             if self.sessions[si].acp.len() == 0 {
                 return;
             }
             mut proc := self.sessions[si].acp.remove(0);
-            r := proc.steer(text, prov_router::STEER_DRAIN_MS);
+            r := proc.steer(combined.bytes(), prov_router::STEER_DRAIN_MS);
             self.sessions[si].acp.push(proc);
             id := self.sessions[si].turn.text_block;
             if id != 0 {
@@ -4154,8 +4486,7 @@ impl Daemon {
                 self.sessions[si].turn.text_block = 0;
             }
             self.sessions[si].turn.text = "".to_string();
-            ut := text.text();
-        self.record(si, rt_context::ContextMessage::text(.User, &ut));
+            self.record(si, rt_context::ContextMessage::text(.User, &combined));
             match r {
                 events: prov_acp::AcpEvent[] => {
                     // The cancelled prompt's own end is not the turn's end: the steer continues it.
@@ -4196,8 +4527,7 @@ impl Daemon {
                 }
             }
         }
-        ut := text.text();
-        self.record(si, rt_context::ContextMessage::text(.User, &ut));
+        self.record(si, rt_context::ContextMessage::text(.User, &combined));
         self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
         self.open_stream(si);
     }
@@ -4221,6 +4551,15 @@ impl Daemon {
         idx := self.sessions[si].turn.call_index;
         if idx >= self.sessions[si].turn.calls.len() {
             self.record_results(si);
+            mut steered := false;
+            while self.sessions[si].turn.pending_steers.len() > 0 {
+                msg := self.sessions[si].turn.pending_steers.remove(0);
+                self.record(si, rt_context::ContextMessage::text(.User, &msg));
+                steered = true;
+            }
+            if steered {
+                self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
+            }
             self.sessions[si].turn.steps += 1;
             if self.sessions[si].turn.steps >= MAX_TOOL_STEPS {
                 self.fail_turn(si, b"tool step limit reached");
@@ -4293,7 +4632,7 @@ impl Daemon {
             }
         }
         cwd := self.sessions[si].cwd.bytes().copy();
-        policy := tool_registry::PermissionPolicy::new(self.cfg.permission, &cwd);
+        policy := tool_registry::PermissionPolicy::new(self.sessions[si].access, &cwd);
         mut paths := string[];
         path := jget_str(&args, b"path");
         if path.len() > 0 {
@@ -4442,6 +4781,14 @@ impl Daemon {
             (o, text) := self.run_extension(si, name.bytes(), &args);
             ok = o;
             content = text;
+        } else if tool_lsp::is_lsp_tool(name.bytes()) {
+            (o, text) := self.lsp_tool(si, name.bytes(), c.arguments.bytes());
+            ok = o;
+            content = text;
+        } else if name.starts_with("mcp__") {
+            (o, text) := self.mcp_call(name.bytes(), c.arguments.bytes());
+            ok = o;
+            content = text;
         } else {
             match self.tool_context(si) {
                 ctx: tool_builtins::ToolContext => {
@@ -4521,7 +4868,12 @@ impl Daemon {
     fn eval_cell(&mut self, si: u64, w: &mut tool_codemode::CodeWorker, ctx: &tool_builtins::ToolContext, code: &[u8]) -> tool_codemode::EvalOutcome {
         me := self;
         mut bridge := |op: &[u8], hargs: &json::Value| -> tool_codemode::HostReply {
-            if op != b"borg_tool" {
+            if op == b"mcp_tools" {
+                listed := me.mcp.tools_list_json(mono_ms());
+                return tool_codemode::HostReply::Ok(prov_types::parse_json(listed.bytes()) ?? json::Value::Array(json::Value[]));
+            }
+            // `borg.mcp(name, args)`: the same gate and dispatch as a model's `mcp__*` call.
+            if (op != b"borg_tool") && (op != b"mcp_call") {
                 return tool_codemode::HostReply::Unhandled;
             }
             empty := jobj(json::Member[]);
@@ -4961,11 +5313,33 @@ impl Daemon {
         self.skills = skills;
         self.prefix_notes = notes;
         self.ext_tools.sort_by(|a, b| a.wire < b.wire);
-        mut tools := tool_schemas();
+        self.rebuild_prefix();
+    }
+
+    // Everything the model may call: the built-in tools, the cross-instance peer tools, the nine
+    // LSP tools (unless `[lsp] enabled = false`), the external MCP servers' tools and the active
+    // extensions' tools. StaticPrefix sorts them, so the prefix depends only on what is loaded.
+    fn tool_schemas(&self) -> rt_context::ToolSchema[] {
+        mut tools := builtin_tool_schemas();
+        for s in rt_peers::tool_schemas() {
+            tools.push(s);
+        }
+        if self.settings.lsp.enabled {
+            for s in tool_lsp::lsp_tool_schemas() {
+                tools.push(s);
+            }
+        }
+        for t in &self.mcp_tools {
+            tools.push(rt_context::ToolSchema { name: t.name.bytes().text(), description: t.description.bytes().text(), input_schema_json: t.input_schema_json.bytes().text() });
+        }
         for t in &self.ext_tools {
             tools.push(rt_context::ToolSchema { name: t.wire.bytes().text(), description: t.description.bytes().text(), input_schema_json: t.schema.bytes().text() });
         }
-        self.prefix_tools = tools;
+        tools
+    }
+
+    fn rebuild_prefix(&mut self) {
+        self.prefix_tools = self.tool_schemas();
         for si in self.sessions.len() {
             self.sessions[si].projector.prefix = static_prefix(&self.prefix_tools, &self.prefix_notes);
         }
@@ -5243,8 +5617,9 @@ impl Daemon {
     }
 
     // Journals a team message; `wake` starts the recipient's turn when idle and otherwise
-    // steers (`steer`) or queues it.
-    fn team_send(&mut self, from: u64, to: u64, body: &[u8], wake: bool, steer: bool) -> DaemonError!string {
+    // delivers non-preemptively (`steer` waits for the active step's end_turn; `queue` waits for
+    // the whole turn).
+    pub fn team_send(&mut self, from: u64, to: u64, body: &[u8], wake: bool, steer: bool) -> DaemonError!string {
         from_sid := self.sessions[from].sid;
         to_sid := self.sessions[to].sid;
         self.bus.join(from_sid);
@@ -5263,7 +5638,7 @@ impl Daemon {
                 who = self.sessions[from].key.bytes().text();
             }
             text := f"[team message from {who}]\n{body.text()}";
-            self.submit_prompt(to, text.bytes(), steer);
+            self.submit_message(to, text.bytes(), steer, false);
         }
         id.format()
     }
@@ -5382,11 +5757,27 @@ impl Daemon {
             done := self.cancel_turn(ci, b"interrupted by the parent agent");
             return jobj(json::Member[jm("interrupted", jbool(done))]);
         }
-        if name == b"send_message" {
-            ti_ := self.resolve_target(si, jget_str(args, b"target").bytes()) ?? return derr(b"unknown target");
-            body := jget_str(args, b"message");
-            id := self.team_send(si, ti_, body.bytes(), jget_bool(args, b"wake"), jget_str(args, b"delivery") == "steer")?;
-            return jobj(json::Member[jm("message_id", jstr(id.bytes()))]);
+        if (name == b"send_message") || (name == b"followup_task") {
+            target := jget_str(args, b"target");
+            wake := (name == b"followup_task") || jget_bool(args, b"wake");
+            match self.resolve_target(si, target.bytes()) {
+                Some(ti_) => {
+                    body := jget_str(args, b"message");
+                    id := self.team_send(si, ti_, body.bytes(), wake, jget_str(args, b"delivery") == "steer")?;
+                    return jobj(json::Member[jm("message_id", jstr(id.bytes()))]);
+                },
+                None => {
+                    // `participant:<id>` (or a bare session id) this host does not have: a peer's.
+                    t: &[u8] = target.bytes();
+                    if t.starts_with(b"participant:") || parse_uuid_text(t).is_some() {
+                        return self.peer_send(si, args, wake);
+                    }
+                    return derr(b"unknown target");
+                }
+            }
+        }
+        if (name == b"list_instances") || (name == b"get_message_status") {
+            return self.peer_tool(si, name, args);
         }
         if name == b"list_unread_team_messages" {
             msgs := match self.bus.list_unread(&sid, jget_bool(args, b"ack")) {
@@ -5741,6 +6132,22 @@ impl Daemon {
             self.sessions[si].acp.push(proc);
         }
         mut proc := self.sessions[si].acp.remove(0);
+        // ACP agents take the effort folded into the model id (`gemini-4-neon` + `high`).
+        model := self.sessions[si].model.bytes().text();
+        effort := self.sessions[si].turn.effort.bytes().text();
+        want := f"{model}@{effort}";
+        if (model.len() > 0) && (proc.client.models.len() > 0) && (want != self.sessions[si].acp_model) {
+            match proc.client.set_model_effort(model.bytes(), effort.bytes()) {
+                line: string => {
+                    proc.child.write_line(line.bytes()) ?? ();
+                    self.sessions[si].acp_model = want;
+                },
+                e: prov_acp::AcpError => {
+                    turn := self.sessions[si].turn.id;
+                    self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, e.message.bytes(), b"acp_model");
+                }
+            }
+        }
         pr := proc.prompt(text);
         self.sessions[si].acp.push(proc);
         match pr {
@@ -5910,9 +6317,9 @@ impl Daemon {
         level := self.dict[0].level.rms;
         mut line := json::to_text(&jobj(json::Member[jm("event", jstr(b"level")), jm("value", json::Value::Float(level.f64()))]));
         line.append("\n");
-        for i in self.peers.len() {
-            if (self.peers[i].id == self.dict_peer) && !self.peers[i].closed {
-                self.peers[i].conn.send(line.bytes());
+        for i in self.conns.len() {
+            if (self.conns[i].id == self.dict_peer) && !self.conns[i].closed && self.conns[i].json {
+                self.conns[i].conn.send(line.bytes());
             }
         }
     }
@@ -5922,7 +6329,7 @@ impl Daemon {
     fn json_lines(&mut self, i: u64) {
         loop {
             mut nl: u64? = None;
-            for k, c in &self.peers[i].rx {
+            for k, c in &self.conns[i].rx {
                 if c == 10 {
                     nl = Some(k);
                     break;
@@ -5931,21 +6338,21 @@ impl Daemon {
             at := match nl {
                 Some(x) => x,
                 None => {
-                    if self.peers[i].rx.len() > 1048576 {
-                        self.peers[i].closed = true;
+                    if self.conns[i].rx.len() > 1048576 {
+                        self.conns[i].closed = true;
                     }
                     return;
                 }
             };
-            line := self.peers[i].rx[..at].copy();
-            rest := self.peers[i].rx[at + 1..].copy();
-            self.peers[i].rx = rest;
+            line := self.conns[i].rx[..at].copy();
+            rest := self.conns[i].rx[at + 1..].copy();
+            self.conns[i].rx = rest;
             if line.trim().len() == 0 {
                 continue;
             }
             mut reply := self.rpc(i, &line);
             reply.append("\n");
-            self.peers[i].conn.send(reply.bytes());
+            self.conns[i].conn.send(reply.bytes());
         }
     }
 
@@ -6063,7 +6470,7 @@ impl Daemon {
                 parent_id := if s.parent.len() > 0 { uuid_text(&s.parent) } else { "".to_string() };
                 ws := basename(s.cwd.bytes());
                 mut viewers: u64 = 0;
-                for p in &self.peers {
+                for p in &self.conns {
                     if !p.closed && p.subscribed(&s.raw) {
                         viewers += 1;
                     }
@@ -6138,12 +6545,25 @@ impl Daemon {
             return jobj(json::Member[jm("ok", jbool(true))]);
         }
         if method == b"dictation.ensure" {
-            probe := tool_dictation::probe_runtime();
-            mut backend := probe.audio_backend.bytes().copy();
-            if backend.len() == 0 {
-                backend = probe.accel.bytes().copy();
+            return self.dictation_json();
+        }
+        if method == b"dictation.install" {
+            self.write_setting(b"dictation.enabled", b"true")?;
+            backend := jget_str(params, b"backend");
+            if backend.len() > 0 {
+                self.write_setting(b"dictation.backend", backend.bytes())?;
             }
-            return jobj(json::Member[jm("ok", jbool(true)), jm("ready", jbool(probe.ready() && probe.audio_available)), jm("backend", jstr(&backend)), jm("missing", jstr(probe.missing().bytes()))]);
+            model := jget_str(params, b"model");
+            if model.len() > 0 {
+                self.write_setting(b"dictation.model", model.bytes())?;
+            }
+            return self.dictation_json();
+        }
+        if method.starts_with(b"settings.") || method.starts_with(b"accounts.") || method.starts_with(b"login.") || method.starts_with(b"usage.") {
+            return self.settings_rpc(method, params);
+        }
+        if method.starts_with(b"mcp.") || method.starts_with(b"lsp.") || method.starts_with(b"remote.") {
+            return self.services_rpc(method, params);
         }
         if method == b"dictation.start" {
             if self.dict.len() > 0 {
@@ -6161,7 +6581,7 @@ impl Daemon {
                 return derr(&why);
             }
             self.dict.push(d);
-            self.dict_peer = self.peers[i].id;
+            self.dict_peer = self.conns[i].id;
             self.dict_rec = uuid_text(&new_uuid());
             return jobj(json::Member[jm("recording_id", jstr(self.dict_rec.bytes()))]);
         }
@@ -6189,6 +6609,1354 @@ impl Daemon {
                 self.dict_cancel();
             }
             return jobj(json::Member[jm("ok", jbool(true))]);
+        }
+        derr(f"unknown method {method.text()}".bytes())
+    }
+
+    // ---- cross-instance peers (rt_peers) ----------------------------------------------------------
+
+    fn open_peers(&mut self) {
+        match rt_peers::PeerManager::open(self.cfg.data_dir.bytes(), self.keys.identity, self.cfg.relay_ca.bytes(), mono_ms()) {
+            pm: rt_peers::PeerManager => {
+                self.peers.push(pm);
+            },
+            e: rt_peers::PeerError => {
+                self.peer_error = e.message;
+            }
+        }
+    }
+
+    // The sessions this host advertises to its peers.
+    fn local_instances(&self) -> rt_peers::Instance[] {
+        host := net_tunnel::hex(&self.keys.host_id).text();
+        mut out := rt_peers::Instance[];
+        for s in &self.sessions {
+            if s.archived {
+                continue;
+            }
+            mut viewers: u64 = 0;
+            for p in &self.conns {
+                if !p.closed && p.subscribed(&s.raw) {
+                    viewers += 1;
+                }
+            }
+            mut name := s.agent.bytes().text();
+            if name.len() == 0 {
+                name = s.title.bytes().text();
+            }
+            out.push(rt_peers::Instance { id: s.key.bytes().text(), display_name: trunc_text(name.bytes(), 250).text(), host_id: host.bytes().text(), cwd: trunc_text(s.cwd.bytes(), 4000).text(), title: trunc_text(s.title.bytes(), 250).text(), live: true, running: s.turn.active, local: true, attached_viewers: viewers, activity_at_ms: s.updated_ms, exited_at_ms: 0 });
+        }
+        out
+    }
+
+    fn step_peers(&mut self) {
+        if self.peers.len() == 0 {
+            return;
+        }
+        now := mono_ms();
+        if now >= self.peer_sync_ms {
+            self.peer_sync_ms = now + 1000;
+            local := self.local_instances();
+            self.peers[0].set_local_instances(local);
+        }
+        self.peers[0].step(now);
+        events := self.peers[0].take_events();
+        for ev in events {
+            match ev {
+                .Admit(m) => {
+                    self.admit_peer_message(&m);
+                },
+                .OfflineWakeNeeded(host) => {}
+            }
+        }
+    }
+
+    // A `borg.peer` frame from a paired peer host on its tunnel: directory, message or ack.
+    fn on_peer_frame(&mut self, i: u64, pf: rt_peers::PeerFrame) {
+        if (self.peers.len() == 0) || (self.conns[i].device_id.len() != 16) {
+            return;
+        }
+        host := net_tunnel::hex(&self.conns[i].device_id);
+        local := self.local_instances();
+        self.peers[0].set_local_instances(local);
+        actions := self.peers[0].on_inbound_frame(&host, pf.kind, &pf.payload, mono_ms());
+        for a in actions {
+            match a {
+                .AdmitMessage(m) => {
+                    self.admit_peer_message(&m);
+                },
+                .Reply(r) => {
+                    wire := rt_peers::wrap_frame(&r) ?? continue;
+                    self.send(i, .InvokeExtension, wire);
+                }
+            }
+        }
+    }
+
+    // An admitted peer message lands in the recipient's team inbox; `wake` starts (or steers) its
+    // turn exactly as a local team message does.
+    fn admit_peer_message(&mut self, m: &rt_peers::PeerMessage) {
+        raw := parse_uuid_text(m.to_participant.bytes()) ?? return;
+        si := self.find_session(&raw) ?? return;
+        from_raw := parse_uuid_text(m.from_participant.bytes()) ?? return;
+        from_sid := sid_of(&from_raw) ?? return;
+        to_sid := self.sessions[si].sid;
+        steer := m.delivery == "steer";
+        self.bus.join(from_sid);
+        self.bus.join(to_sid);
+        delivery := if steer { rt_subagents::Delivery::Steer } else { rt_subagents::Delivery::Queue };
+        match self.bus.send_message(from_sid, to_sid, &m.text, m.wake, delivery, None) {
+            id: Uuid => {
+                self.watchers.on_team_message(to_sid, id, m.wake);
+            },
+            e: BorgError => {}
+        }
+        if m.wake {
+            text := f"[peer message from participant:{m.from_participant} on host {m.peer_host_hex}]\n{m.text}";
+            self.submit_message(si, text.bytes(), steer, false);
+        }
+    }
+
+    // `send_message` / `followup_task` to a participant on a paired peer host.
+    fn peer_send(&mut self, si: u64, args: &json::Value, wake: bool) -> DaemonError!json::Value {
+        if self.peers.len() == 0 {
+            return derr(f"cross-instance messaging is unavailable: {self.peer_error}".bytes());
+        }
+        mut delivery := jget_str(args, b"delivery");
+        if delivery.len() == 0 {
+            delivery = "queue".to_string();
+        }
+        from := f"participant:{self.sessions[si].key}";
+        target := jget_str(args, b"target");
+        match self.peers[0].queue_message(from.bytes(), target.bytes(), jget_str(args, b"message").bytes(), delivery.bytes(), wake, jget_str(args, b"reply_to_message_id").bytes(), mono_ms()) {
+            r: rt_peers::PeerReceipt => {
+                return jobj(json::Member[jm("message_id", jstr(r.msg_id.bytes())), jm("status", jstr(r.status.bytes())), jm("peer", jbool(true))]);
+            },
+            e: rt_peers::PeerError => {
+                return derr(e.message.bytes());
+            }
+        }
+    }
+
+    fn peer_tool(&mut self, si: u64, name: &[u8], args: &json::Value) -> DaemonError!json::Value {
+        if name == b"list_instances" {
+            local := self.local_instances();
+            if self.peers.len() == 0 {
+                filter := rt_peers::InstanceFilter::parse(args) ?? return derr(b"invalid list_instances arguments");
+                return rt_peers::PeerDirectory::new().list_instances(&local, &filter, &string[]);
+            }
+            match self.peers[0].list_instances(&local, args) {
+                v: json::Value => {
+                    return v;
+                },
+                e: rt_peers::PeerError => {
+                    return derr(e.message.bytes());
+                }
+            }
+        }
+        // get_message_status
+        if self.peers.len() == 0 {
+            return derr(f"cross-instance messaging is unavailable: {self.peer_error}".bytes());
+        }
+        limit := jget_u64(args, b"text_limit_chars", rt_peers::MAX_STATUS_TEXT_CHARS);
+        match self.peers[0].get_message_status(jget_str(args, b"message_id").bytes(), jget_bool(args, b"include_message"), jget_u64(args, b"text_offset_chars", 0), limit) {
+            v: json::Value => {
+                return v;
+            },
+            e: rt_peers::PeerError => {
+                return derr(e.message.bytes());
+            }
+        }
+    }
+
+    fn remote_status(&self) -> json::Value {
+        mut peers := json::Value::Array(json::Value[]);
+        mut online: u64 = 0;
+        mut total: u64 = 0;
+        if self.peers.len() > 0 {
+            peers = self.peers[0].status_json();
+            if let Some(rows) = peers.as_array() {
+                total = rows.len();
+                for r in rows {
+                    if jget_bool(r, b"online") {
+                        online += 1;
+                    }
+                }
+            }
+        }
+        mut parts := string[];
+        if self.cfg.relay_url.len() > 0 {
+            parts.push(if self.relay_online() { "relay online".to_string() } else { "relay offline".to_string() });
+        }
+        if self.direct_port() > 0 {
+            parts.push(f"direct :{self.direct_port()}");
+        }
+        parts.push(f"{self.devices.len()} paired device(s)");
+        if total > 0 {
+            parts.push(f"{online}/{total} peer host(s) online");
+        }
+        if self.peer_error.len() > 0 {
+            parts.push(f"peers unavailable: {self.peer_error}");
+        }
+        jobj(json::Member[
+            jm("summary", jstr(parts.join(b", ").bytes())),
+            jm("host_id", jstr(&net_tunnel::hex(&self.keys.host_id))),
+            jm("relay_url", jstr(self.cfg.relay_url.bytes())),
+            jm("relay_online", jbool(self.relay_online())),
+            jm("direct_port", jint(self.direct_port())),
+            jm("paired_devices", jint(self.devices.len())),
+            jm("peers", peers)
+        ])
+    }
+
+    // ---- external MCP servers (tool_mcp) ----------------------------------------------------------
+
+    // The user's agent.toml (`config.toml` when only that exists): settings writes go here.
+    fn user_config_path(&self) -> string {
+        dir := self.cfg.config_dir.bytes();
+        agent := path_join(dir, b"agent.toml");
+        if !fs::exists(&agent) {
+            legacy := path_join(dir, b"config.toml");
+            if fs::exists(&legacy) {
+                return legacy.text();
+            }
+        }
+        agent.text()
+    }
+
+    // `[mcp.*]` of the user's agent.toml, plus the project overlay's servers and
+    // `<workspace>/.borg/mcp.json` when the user's own `[extensions] allow_project_mcp` opts in (a
+    // project cannot opt itself in). Starts the enabled stdio servers and lists their tools.
+    fn load_mcp(&mut self) {
+        user := borg_config::load_toml_file(&self.user_config_path()) ?? borg_config::Toml::Table(borg_config::TomlEntry[]);
+        mut servers := borg_config::mcp_servers_from_toml(&user);
+        mut allow := false;
+        if let Some(ext) = user.get("extensions") {
+            if let Some(flag) = ext.get("allow_project_mcp") {
+                match flag {
+                    .Bool(b) => {
+                        allow = b;
+                    },
+                    _ => {}
+                }
+            }
+        }
+        if allow {
+            for s in &self.settings.mcp_servers {
+                if !has_server(&servers, s.name.bytes()) {
+                    servers.push(clone_mcp(s));
+                }
+            }
+            for s in project_mcp_servers(self.cfg.workspace.bytes()) {
+                if !has_server(&servers, s.name.bytes()) {
+                    servers.push(s);
+                }
+            }
+        }
+        mut specs := tool_mcp::McpServerSpec[];
+        for s in &servers {
+            if s.transport != "stdio" {
+                continue;
+            }
+            mut keys := string[];
+            mut vals := string[];
+            for kv in &s.env {
+                keys.push(kv.key.bytes().text());
+                vals.push(kv.value.bytes().text());
+            }
+            mut args := string[];
+            for a in &s.args {
+                args.push(a.bytes().text());
+            }
+            mut allowed := string[];
+            for a in &s.allowed_tools {
+                allowed.push(a.bytes().text());
+            }
+            specs.push(tool_mcp::McpServerSpec { name: s.name.bytes().text(), enabled: s.enabled, command: s.command.bytes().text(), args: args, env_keys: keys, env_vals: vals, allowed_tools: allowed, config_error: s.config_error.bytes().text() });
+        }
+        self.mcp.reconfigure(specs);
+        self.mcp_tools = self.mcp.tool_schemas(mono_ms());
+        self.mcp_servers = servers;
+    }
+
+    fn mcp_call(&mut self, name: &[u8], args_json: &[u8]) -> (bool, string) {
+        r := self.mcp.call_tool(name, args_json, mono_ms());
+        (r.ok, r.content)
+    }
+
+    pub fn mcp_status(&self) -> json::Value {
+        runtime := prov_types::parse_json(self.mcp.status_json(mono_ms()).bytes()) ?? jobj(json::Member[]);
+        mut rows := json::Value[];
+        mut connected: u64 = 0;
+        mut tools: u64 = 0;
+        for s in &self.mcp_servers {
+            mut state := "not_started".to_string();
+            mut count: u64 = 0;
+            mut error := s.config_error.bytes().text();
+            if let Some(list) = runtime.get(b"servers") {
+                if let Some(items) = list.as_array() {
+                    for it in items {
+                        if jget_str(it, b"name") == s.name {
+                            state = jget_str(it, b"state");
+                            count = jget_u64(it, b"tools", 0);
+                            if error.len() == 0 {
+                                error = jget_str(it, b"error");
+                            }
+                        }
+                    }
+                }
+            }
+            if s.transport == "http" {
+                state = "unsupported".to_string();
+                if error.len() == 0 {
+                    error = "HTTP MCP servers are not supported by this borgd; configure a stdio server".to_string();
+                }
+            }
+            if !s.enabled {
+                state = "disabled".to_string();
+            }
+            live := state == "running";
+            if live {
+                connected += 1;
+                tools += count;
+            }
+            rows.push(jobj(json::Member[jm("name", jstr(s.name.bytes())), jm("transport", jstr(s.transport.bytes())), jm("enabled", jbool(s.enabled)), jm("state", jstr(state.bytes())), jm("connected", jbool(live)), jm("tool_count", jint(count)), jm("error", jstr(error.bytes()))]));
+        }
+        mut summary := "No MCP servers configured".to_string();
+        if self.mcp_servers.len() > 0 {
+            summary = f"{self.mcp_servers.len()} MCP server(s), {connected} connected, {tools} tool(s)";
+        }
+        jobj(json::Member[jm("summary", jstr(summary.bytes())), jm("servers", json::Value::Array(rows))])
+    }
+
+    // ---- native language servers (rt_lsp + tool_lsp) ------------------------------------------------
+
+    fn borg_home(&self) -> u8[] {
+        b := self.env_var(b"BORG_HOME");
+        if b.len() > 0 {
+            return b;
+        }
+        path_join(&self.env_var(b"HOME"), b".borg")
+    }
+
+    // Trusted (full-access) sessions may analyse other local projects; others stay in their cwd.
+    fn lsp_tool(&mut self, si: u64, name: &[u8], args_json: &[u8]) -> (bool, string) {
+        if !self.settings.lsp.enabled {
+            return (false, "language servers are turned off ([lsp] enabled = false)".to_string());
+        }
+        cwd := self.sessions[si].cwd.bytes().copy();
+        home := self.borg_home();
+        trusted := self.sessions[si].access == .FullAccess;
+        root := cwd.text();
+        if !self.lsp_roots.contains(&root) {
+            self.lsp_roots.push(root);
+        }
+        r := self.lsp.execute_tool(name, args_json, &cwd, &home, trusted, mono_ms());
+        (r.ok, r.content)
+    }
+
+    // Servers are leased per session root; these are the roots whose sessions used them.
+    fn lsp_roots(&self) -> string[] {
+        mut out := string[];
+        for r in &self.lsp_roots {
+            out.push(r.bytes().text());
+        }
+        out
+    }
+
+    fn lsp_release(&mut self, idle_seconds: u64) -> u64 {
+        home := self.borg_home();
+        now := mono_ms();
+        args := f"{{\"idle_seconds\":{idle_seconds}}}";
+        mut released: u64 = 0;
+        for root in self.lsp_roots() {
+            r := self.lsp.execute_tool(b"lsp_release_idle", args.bytes(), root.bytes(), &home, false, now);
+            if r.ok {
+                if let Some(v) = prov_types::parse_json(r.content.bytes()) {
+                    if let Some(list) = v.get(b"released") {
+                        released += list.len();
+                    }
+                }
+            }
+        }
+        released
+    }
+
+    // Every 30 s: stop servers idle past rt_lsp's limits, and past `[lsp] idle_timeout_secs`.
+    fn step_lsp(&mut self) {
+        now := mono_ms();
+        if now < self.lsp_reap_ms {
+            return;
+        }
+        self.lsp_reap_ms = now + 30000;
+        self.lsp.reap_idle(now);
+        idle := self.settings.lsp.idle_timeout_secs;
+        if idle < rt_lsp::IDLE_TIMEOUT_MS / 1000 {
+            self.lsp_release(idle);
+        }
+    }
+
+    pub fn lsp_status(&mut self) -> json::Value {
+        home := self.borg_home();
+        now := mono_ms();
+        mut servers := json::Value[];
+        mut seen := string[];
+        for root in self.lsp_roots() {
+            r := self.lsp.execute_tool(b"lsp_status", b"{}", root.bytes(), &home, false, now);
+            v := prov_types::parse_json(r.content.bytes()) ?? continue;
+            if let Some(ws) = v.get(b"active_workspaces") {
+                if let Some(items) = ws.as_array() {
+                    for w in items {
+                        key := json::to_text(w);
+                        if !seen.contains(&key) {
+                            seen.push(key);
+                            servers.push(prov_types::json_clone(w));
+                        }
+                    }
+                }
+            }
+        }
+        mut summary := "No language servers running".to_string();
+        if !self.settings.lsp.enabled {
+            summary = "Language servers are off".to_string();
+        } else if servers.len() > 0 {
+            summary = f"{servers.len()} language server(s) running";
+        }
+        jobj(json::Member[jm("summary", jstr(summary.bytes())), jm("enabled", jbool(self.settings.lsp.enabled)), jm("servers", json::Value::Array(servers)), jm("supported", tool_lsp::supported_servers_json())])
+    }
+
+    // ---- interactive sign-in (prov_login) ---------------------------------------------------------
+
+    fn step_login(&mut self) {
+        if self.login.active_lane().len() == 0 {
+            return;
+        }
+        now := mono_ms();
+        if now < self.login_poll_ms {
+            return;
+        }
+        self.login_poll_ms = now + 250;
+        events := self.login.poll(prov_auth::now_ms());
+        self.push_login_events(&events);
+    }
+
+    fn push_login_events(&mut self, events: &prov_login::LoginEvent[]) {
+        for ev in events {
+            mut v := login_event_json(ev);
+            if (jget_str(&v, b"type") == "succeeded") && (self.login_account.len() > 0) {
+                mut ms := json::Member[];
+                if let Some(members) = v.as_object() {
+                    for m in members {
+                        ms.push(json::Member { key: m.key.bytes().text(), value: prov_types::json_clone(&m.value) });
+                    }
+                }
+                ms.push(jm("account", jstr(self.login_account.bytes())));
+                v = jobj(ms);
+            }
+            self.login_events.push(v);
+        }
+    }
+
+    // ---- borg.control: settings, accounts, sign-in, usage, MCP, LSP, remote ------------------------
+
+    // InvokeExtension: `borg.peer` frames from a paired peer host, and `borg.control` calls. A
+    // control call runs `rpc_call`; its `{"ok":true,"result":..}` / `{"ok":false,"error":..}` answer
+    // streams back as BlobChunkEvt frames (transferId = the command id), then the command is acked.
+    fn on_invoke(&mut self, i: u64, f: &net_tunnel::Inbound) {
+        if let Some(pf) = rt_peers::unwrap_frame(f) {
+            self.on_peer_frame(i, pf);
+            return;
+        }
+        m := borg_proto::InvokeExtension::decode(f.lane.u64(), &f.payload) ?? return;
+        cmd := own(m.client_cmd_id());
+        if m.extension_id_bytes() != b"borg.control" {
+            self.ack(i, &cmd, borg_proto::ACK_STATUS_REJECTED, 0, b"", borg_proto::ERROR_CODE_UNKNOWN_KIND, b"unknown extension");
+            return;
+        }
+        action := own(m.action_bytes());
+        payload := own(m.payload());
+        mut session := u8[];
+        if m.has_session_id() {
+            session = own(m.session_id());
+        }
+        mut body := json::Value::Null;
+        match control_params(&payload, &session) {
+            Some(params) => {
+                match self.rpc_call(i, &action, &params) {
+                    v: json::Value => {
+                        body = jobj(json::Member[jm("ok", jbool(true)), jm("result", v)]);
+                    },
+                    e: DaemonError => {
+                        body = jobj(json::Member[jm("ok", jbool(false)), jm("error", jstr(e.message.bytes()))]);
+                    }
+                }
+            },
+            None => {
+                body = jobj(json::Member[jm("ok", jbool(false)), jm("error", jstr(b"payload must be a JSON object"))]);
+            }
+        }
+        text := json::to_text(&body);
+        data := text.bytes();
+        total := data.len();
+        mut off: u64 = 0;
+        while off < total {
+            n := (total - off).min(net_tunnel::BLOB_CHUNK_DATA);
+            self.send(i, .BlobChunkEvt, enc_blob_chunk(&cmd, off, total, &data[off..off + n]) ?? u8[]);
+            off += n;
+        }
+        self.ack(i, &cmd, borg_proto::ACK_STATUS_ACCEPTED, 0, b"", 0, b"");
+    }
+
+    // The session a control call names (`session_id`: UUID text or 32 hex digits).
+    fn param_session(&self, params: &json::Value) -> u64? {
+        text := jget_str(params, b"session_id");
+        if text.len() == 0 {
+            return None;
+        }
+        mut raw := u8[];
+        match parse_uuid_text(text.bytes()) {
+            Some(r) => {
+                raw = r;
+            },
+            None => {
+                raw = net_tunnel::unhex(text.bytes()) ?? return None;
+            }
+        }
+        self.find_session(&raw)
+    }
+
+    // Re-reads agent.toml (user overlaid by project) after a settings write.
+    fn reload_settings(&mut self) {
+        match load_file_config(&self.cfg) {
+            fc: FileConfig => {
+                self.settings = fc.borg;
+                self.search_backend = fc.search_backend;
+                self.search_keys = fc.search_keys;
+            },
+            e: DaemonError => {}
+        }
+    }
+
+    fn write_setting(&mut self, key: &[u8], value: &[u8]) -> DaemonError!() {
+        match borg_config::set_config_key(&self.user_config_path(), &key.text(), &value.text()) {
+            e: BorgError => {
+                return derr(e.show().bytes());
+            },
+            _ => {}
+        }
+        self.reload_settings();
+        ()
+    }
+
+    // Sets (`Some`) or removes (`None`) one path of the user's agent.toml, atomically.
+    fn edit_user_config(&mut self, path: &string[], value: borg_config::Toml?) -> DaemonError!() {
+        file := self.user_config_path();
+        doc := match borg_config::load_toml_file(&file) {
+            t: borg_config::Toml => t,
+            e: BorgError => {
+                return derr(e.show().bytes());
+            }
+        };
+        next := match &value {
+            Some(v) => borg_config::toml_set(&doc, path, v),
+            None => borg_config::toml_remove(&doc, path)
+        };
+        match borg_config::save_config(&file, &next) {
+            e: BorgError => {
+                return derr(e.show().bytes());
+            },
+            _ => {}
+        }
+        self.reload_settings();
+        ()
+    }
+
+    // A settings write's effect on the running daemon and the session it names.
+    fn apply_setting(&mut self, si: u64?, key: &[u8], value: &[u8]) {
+        if (key == b"provider") || (key == b"model") {
+            if value.trim().len() == 0 {
+                return;
+            }
+            match si {
+                Some(x) => {
+                    if key == b"provider" {
+                        self.sessions[x].provider = value.trim().text();
+                    } else {
+                        self.sessions[x].model = value.trim().text();
+                    }
+                    sid := self.sessions[x].sid;
+                    prov := self.sessions[x].provider.bytes().text();
+                    model := self.sessions[x].model.bytes().text();
+                    self.store.set_session_model(&sid, &prov, &model) ?? 0;
+                    self.sessions[x].baseline_effort = "".to_string();
+                    self.sessions[x].acp_model = "".to_string();
+                    self.broadcast_summary(x);
+                },
+                None => {
+                    if key == b"provider" {
+                        self.cfg.provider = value.trim().text();
+                    } else {
+                        self.cfg.model = value.trim().text();
+                    }
+                }
+            }
+            return;
+        }
+        if (key == b"access") || (key == b"permission_mode") {
+            mode := permission_of(self.settings.prefs.access_index(access_of(self.cfg.permission)));
+            self.cfg.permission = mode;
+            if let Some(x) = si {
+                self.sessions[x].access = mode;
+                self.save_session_prefs(x);
+            }
+            return;
+        }
+        if key == b"lsp.enabled" {
+            self.rebuild_prefix();
+            return;
+        }
+        let Some(x) = si else {
+            return;
+        };
+        if key == b"effort" {
+            self.sessions[x].effort = self.settings.prefs.effort.bytes().text();
+            self.save_session_prefs(x);
+        } else if (key == b"fast") || (key == b"ultrafast") || (key == b"speed") {
+            self.sessions[x].fast = self.settings.prefs.fast;
+            self.sessions[x].ultrafast = self.settings.prefs.ultrafast;
+            self.save_session_prefs(x);
+        }
+    }
+
+    fn dictation_json(&self) -> json::Value {
+        probe := tool_dictation::probe_runtime();
+        ds := &self.settings.dictation;
+        mut backend := ds.backend.bytes().text();
+        if backend.len() == 0 {
+            backend = probe.audio_backend.bytes().text();
+        }
+        if backend.len() == 0 {
+            backend = probe.accel.bytes().text();
+        }
+        mut model := ds.model.bytes().text();
+        if model.len() == 0 {
+            model = probe.model_id.bytes().text();
+        }
+        mut missing := probe.missing();
+        if (missing.len() == 0) && !probe.audio_available {
+            missing = "no audio recorder is available".to_string();
+        }
+        jobj(json::Member[
+            jm("ok", jbool(true)),
+            jm("ready", jbool(probe.ready() && probe.audio_available)),
+            jm("enabled", jbool(ds.enabled)),
+            jm("backend", jstr(backend.bytes())),
+            jm("accel", jstr(probe.accel.bytes())),
+            jm("gpu", jbool(probe.gpu_nvidia || probe.gpu_vulkan || probe.gpu_metal)),
+            jm("model", jstr(model.bytes())),
+            jm("hotkey", jstr(ds.hotkey.bytes())),
+            jm("missing", jstr(missing.bytes()))
+        ])
+    }
+
+    // Each lane's logins (prov_auth) with the live usage fetched for them.
+    fn lanes_json(&self, auth: &prov_auth::AuthManager) -> json::Value {
+        views := auth.lane_views_json(prov_auth::now_ms());
+        mut lanes := json::Value[];
+        empty := json::Value[];
+        items := views.as_array() ?? &empty;
+        for lane in items {
+            id := jget_str(lane, b"lane");
+            mut ms := json::Member[];
+            if let Some(members) = lane.as_object() {
+                for m in members {
+                    if m.key != "accounts" {
+                        ms.push(json::Member { key: m.key.bytes().text(), value: prov_types::json_clone(&m.value) });
+                        continue;
+                    }
+                    mut accounts := json::Value[];
+                    if let Some(list) = m.value.as_array() {
+                        for a in list {
+                            mut am := json::Member[];
+                            if let Some(fields) = a.as_object() {
+                                for fld in fields {
+                                    am.push(json::Member { key: fld.key.bytes().text(), value: prov_types::json_clone(&fld.value) });
+                                }
+                            }
+                            name := jget_str(a, b"name");
+                            for u in &self.usage {
+                                if (u.lane == id) && (u.account == name) && (jget_str(a, b"kind") == "subscription") {
+                                    am.push(jm("usage", prov_types::json_clone(&u.data)));
+                                    am.push(jm("usage_fetched_ms", jint(u.fetched_ms)));
+                                }
+                            }
+                            accounts.push(jobj(am));
+                        }
+                    }
+                    ms.push(jm("accounts", json::Value::Array(accounts)));
+                }
+            }
+            lanes.push(jobj(ms));
+        }
+        json::Value::Array(lanes)
+    }
+
+    fn custom_providers_json(&self, auth: &prov_auth::AuthManager) -> json::Value {
+        mut out := json::Value[];
+        for cp in &self.settings.custom_providers {
+            mut keys := json::Value[];
+            for k in &cp.keys {
+                secret := auth.store_value(custom_key_slot(cp.id.bytes(), k.bytes()).bytes());
+                keys.push(jobj(json::Member[jm("name", jstr(k.bytes())), jm("active", jbool(k == cp.active_key)), jm("masked", jstr(mask_secret(secret.bytes()).bytes()))]));
+            }
+            mut models := json::Value[];
+            for m in &cp.models {
+                models.push(jobj(json::Member[jm("id", jstr(m.id.bytes())), jm("name", jstr(m.name.bytes())), jm("context_window", jint(m.context_window)), jm("max_output", jint(m.max_output)), jm("thinking", jbool(m.thinking))]));
+            }
+            out.push(jobj(json::Member[jm("id", jstr(cp.id.bytes())), jm("name", jstr(cp.name.bytes())), jm("base_url", jstr(cp.base_url.bytes())), jm("api_format", jstr(cp.api_format.bytes())), jm("keys", json::Value::Array(keys)), jm("models", json::Value::Array(models))]));
+        }
+        json::Value::Array(out)
+    }
+
+    pub fn accounts_json(&self) -> json::Value {
+        match self.auth() {
+            a: prov_auth::AuthManager => {
+                return jobj(json::Member[jm("lanes", self.lanes_json(&a)), jm("custom_providers", self.custom_providers_json(&a))]);
+            },
+            e: DaemonError => {
+                return jobj(json::Member[jm("lanes", json::Value::Array(json::Value[])), jm("custom_providers", json::Value::Array(json::Value[])), jm("error", jstr(e.message.bytes()))]);
+            }
+        }
+    }
+
+    pub fn settings_json(&mut self, si: u64?) -> json::Value {
+        lsp_summary := jget_str(&self.lsp_status(), b"summary");
+        mcp_summary := jget_str(&self.mcp_status(), b"summary");
+        remote_summary := jget_str(&self.remote_status(), b"summary");
+        mut lanes := json::Value::Array(json::Value[]);
+        mut customs := json::Value::Array(json::Value[]);
+        match self.auth() {
+            a: prov_auth::AuthManager => {
+                lanes = self.lanes_json(&a);
+                customs = self.custom_providers_json(&a);
+            },
+            e: DaemonError => {}
+        }
+        mut any := false;
+        if let Some(items) = lanes.as_array() {
+            for l in items {
+                if let Some(accts) = l.get(b"accounts") {
+                    any = any || (accts.len() > 0);
+                }
+            }
+        }
+        if let Some(items) = customs.as_array() {
+            for c in items {
+                if let Some(keys) = c.get(b"keys") {
+                    any = any || (keys.len() > 0);
+                }
+            }
+        }
+        prefs := &self.settings.prefs;
+        mut provider := self.cfg.provider.bytes().text();
+        mut model := self.cfg.model.bytes().text();
+        mut effort := prefs.effort.bytes().text();
+        mut fast := prefs.fast;
+        mut ultrafast := prefs.ultrafast;
+        mut access := access_of(self.cfg.permission);
+        if let Some(x) = si {
+            s := &self.sessions[x];
+            provider = s.provider.bytes().text();
+            model = s.model.bytes().text();
+            effort = s.effort.bytes().text();
+            fast = s.fast;
+            ultrafast = s.ultrafast;
+            access = access_of(s.access);
+        }
+        (efforts, optional, fast_offered, ultra_offered) := model_offers(provider.bytes(), model.bytes());
+        mut chain := string[];
+        for r in &self.settings.models.fallback {
+            chain.push(r.spec.bytes().text());
+        }
+        cap := &self.settings.capture;
+        jobj(json::Member[
+            jm("provider", jstr(provider.bytes())),
+            jm("model", jstr(model.bytes())),
+            jm("effort", jstr(effort.bytes())),
+            jm("efforts", strings_json(&efforts)),
+            jm("effort_optional", jbool(optional)),
+            jm("fast", jbool(fast)),
+            jm("ultrafast", jbool(ultrafast)),
+            jm("fast_offered", jbool(fast_offered)),
+            jm("ultrafast_offered", jbool(ultra_offered)),
+            jm("access", jint(access)),
+            jm("response_language", jint(borg_config::language_index(&prefs.response_language, false) ?? 0)),
+            jm("steer_active", jbool(prefs.steer_active)),
+            jm("commit", jobj(json::Member[jm("model", jstr(prefs.commit_model.bytes())), jm("effort", jstr(prefs.commit_effort.bytes()))])),
+            jm("title", jobj(json::Member[jm("model", jstr(prefs.title_model.bytes())), jm("effort", jstr(prefs.title_effort.bytes()))])),
+            jm("thread_titles", jint(prefs.thread_titles)),
+            jm("lanes", lanes),
+            jm("custom_providers", customs),
+            jm("pinned_models", strings_json(&prefs.pinned_models)),
+            jm("fallback_chain", strings_json(&chain)),
+            jm("fallback_editable", jbool(self.settings.fallback_editable())),
+            jm("streaming_word", jbool(prefs.streaming_word)),
+            jm("diff_expansion", jint(prefs.diff_expansion)),
+            jm("auto_expand_tools", jbool(prefs.auto_expand_tools)),
+            jm("auto_expand_thinking", jbool(prefs.auto_expand_thinking)),
+            jm("tool_click_inline", jbool(prefs.tool_click_inline)),
+            jm("action_descriptors", jbool(prefs.action_descriptors)),
+            jm("wrap_action_rows", jbool(prefs.wrap_action_rows)),
+            jm("show_done_at", jbool(prefs.show_done_at)),
+            jm("user_label", jstr(prefs.user_label.bytes())),
+            jm("assistant_label", jstr(prefs.assistant_label.bytes())),
+            jm("colours", strings_json(&prefs.colours)),
+            jm("ui_language", jint(borg_config::language_index(&prefs.ui_language, true) ?? 0)),
+            jm("cursor", jint(prefs.cursor)),
+            jm("icons", jstr(prefs.icons.bytes())),
+            jm("animations", jbool(prefs.animations)),
+            jm("refresh_fps", jint(prefs.refresh_fps)),
+            jm("streaming_refresh_fps", jint(prefs.streaming_refresh_fps)),
+            jm("horizontal_margin", jint(prefs.horizontal_margin)),
+            jm("composer_max_height", jint(prefs.composer_max_height)),
+            jm("show_footer", jbool(prefs.show_footer)),
+            jm("recent_directory_limit", jint(prefs.recent_directory_limit)),
+            jm("key_hints", jbool(prefs.key_hints)),
+            jm("notifications", jint(prefs.notifications)),
+            jm("sound", jint(prefs.sound)),
+            jm("keep_awake", jint(prefs.keep_awake)),
+            jm("auto_copy", jbool(prefs.auto_copy)),
+            jm("capture", jobj(json::Member[jm("mode", jstr(cap.mode.bytes())), jm("hotkey", jstr(cap.hotkey.bytes())), jm("hud", jbool(cap.hud)), jm("include_cursor", jbool(cap.include_cursor))])),
+            jm("dictation", self.dictation_json()),
+            jm("lsp_summary", jstr(lsp_summary.bytes())),
+            jm("mcp_summary", jstr(mcp_summary.bytes())),
+            jm("remote_summary", jstr(remote_summary.bytes())),
+            jm("has_any_credentials", jbool(any)),
+            jm("utc_offset_s", json::Value::Int(utc_offset_s()))
+        ])
+    }
+
+    fn find_custom(&self, id: &[u8]) -> borg_config::CustomProvider? {
+        for cp in &self.settings.custom_providers {
+            if cp.id.bytes() == id {
+                return Some(clone_custom(cp));
+            }
+        }
+        None
+    }
+
+    fn put_custom(&mut self, cp: &borg_config::CustomProvider) -> DaemonError!() {
+        path := string["custom_providers".to_string(), cp.id.bytes().text()];
+        self.edit_user_config(&path, Some(borg_config::custom_provider_toml(cp)))
+    }
+
+    fn store_secret(&self, slot: &[u8], value: &[u8]) -> DaemonError!() {
+        mut auth := self.auth()?;
+        auth_ok(auth.update_store(slot, value))
+    }
+
+    fn save_custom_provider(&mut self, params: &json::Value) -> DaemonError!() {
+        id := jget_str(params, b"id").bytes().trim().to_lower().text();
+        if !borg_config::valid_provider_id(&id) {
+            return derr(b"provider id must be 1..40 of [a-z0-9_-]");
+        }
+        base_url := jget_str(params, b"base_url").bytes().trim().text();
+        if !base_url.starts_with("https://") && !base_url.starts_with("http://") {
+            return derr(b"base_url must be an http(s) URL");
+        }
+        mut cp := match self.find_custom(id.bytes()) {
+            Some(c) => c,
+            None => borg_config::CustomProvider { id: id.bytes().text(), name: "".to_string(), base_url: "".to_string(), api_format: "openai".to_string(), keys: string[], active_key: "".to_string(), models: borg_config::CustomModel[] }
+        };
+        cp.base_url = base_url;
+        mut name := jget_str(params, b"name").bytes().trim().text();
+        if name.len() == 0 {
+            name = id.bytes().text();
+        }
+        cp.name = name;
+        format := jget_str(params, b"api_format").bytes().trim().to_lower().text();
+        if format.len() > 0 {
+            if (format != "openai") && (format != "anthropic") {
+                return derr(b"api_format must be openai or anthropic");
+            }
+            cp.api_format = format;
+        }
+        if let Some(list) = params.get(b"models") {
+            mut models := borg_config::CustomModel[];
+            if let Some(items) = list.as_array() {
+                for m in items {
+                    mid := jget_str(m, b"id").bytes().trim().text();
+                    if mid.len() == 0 {
+                        return derr(b"every model needs an id");
+                    }
+                    mut mname := jget_str(m, b"name");
+                    if mname.len() == 0 {
+                        mname = mid.bytes().text();
+                    }
+                    models.push(borg_config::CustomModel { id: mid, name: mname, context_window: jget_u64(m, b"context_window", 0), max_output: jget_u64(m, b"max_output", 0), thinking: jget_bool(m, b"thinking") });
+                }
+            }
+            cp.models = models;
+        }
+        key := jget_str(params, b"api_key").bytes().trim().text();
+        if key.len() > 0 {
+            mut key_name := jget_str(params, b"key_name").bytes().trim().text();
+            if key_name.len() == 0 {
+                key_name = "default".to_string();
+            }
+            if !prov_auth::valid_account_name(key_name.bytes()) {
+                return derr(f"invalid key name {key_name}".bytes());
+            }
+            self.store_secret(custom_key_slot(id.bytes(), key_name.bytes()).bytes(), key.bytes())?;
+            if !cp.keys.contains(&key_name) {
+                cp.keys.push(key_name.bytes().text());
+            }
+            cp.active_key = key_name;
+        }
+        if (cp.active_key.len() == 0) && (cp.keys.len() > 0) {
+            cp.active_key = cp.keys[0].bytes().text();
+        }
+        self.put_custom(&cp)
+    }
+
+    fn custom_key_call(&mut self, method: &[u8], params: &json::Value) -> DaemonError!() {
+        id := jget_str(params, b"provider_id");
+        name := jget_str(params, b"name").bytes().trim().text();
+        mut cp := self.find_custom(id.bytes()) ?? return derr(f"unknown custom provider {id}".bytes());
+        if !prov_auth::valid_account_name(name.bytes()) {
+            return derr(f"invalid key name {name}".bytes());
+        }
+        slot := custom_key_slot(cp.id.bytes(), name.bytes());
+        if method == b"accounts.custom_key.add" {
+            key := jget_str(params, b"api_key").bytes().trim().text();
+            if key.len() == 0 {
+                return derr(b"the key cannot be empty");
+            }
+            self.store_secret(slot.bytes(), key.bytes())?;
+            if !cp.keys.contains(&name) {
+                cp.keys.push(name.bytes().text());
+            }
+            cp.active_key = name;
+        } else if method == b"accounts.custom_key.switch" {
+            if !cp.keys.contains(&name) {
+                return derr(f"{cp.name} has no key named {name}".bytes());
+            }
+            cp.active_key = name;
+        } else {
+            mut at := cp.keys.len();
+            for k, n in &cp.keys {
+                if n == name {
+                    at = k;
+                }
+            }
+            if at == cp.keys.len() {
+                return derr(f"{cp.name} has no key named {name}".bytes());
+            }
+            cp.keys.remove(at);
+            self.store_secret(slot.bytes(), b"")?;
+            if cp.active_key == name {
+                cp.active_key = if cp.keys.len() > 0 { cp.keys[0].bytes().text() } else { "".to_string() };
+            }
+        }
+        self.put_custom(&cp)
+    }
+
+    fn accounts_call(&mut self, method: &[u8], params: &json::Value) -> DaemonError!() {
+        if method.starts_with(b"accounts.custom_key.") {
+            return self.custom_key_call(method, params);
+        }
+        if method == b"accounts.custom_provider.save" {
+            return self.save_custom_provider(params);
+        }
+        if method == b"accounts.custom_provider.remove" {
+            id := jget_str(params, b"id");
+            cp := self.find_custom(id.bytes()) ?? return derr(f"unknown custom provider {id}".bytes());
+            for k in &cp.keys {
+                self.store_secret(custom_key_slot(cp.id.bytes(), k.bytes()).bytes(), b"")?;
+            }
+            path := string["custom_providers".to_string(), cp.id.bytes().text()];
+            return self.edit_user_config(&path, None);
+        }
+        lane_name := jget_str(params, b"lane");
+        lane := prov_auth::parse_lane(lane_name.bytes()) ?? return derr(f"unknown provider {lane_name}".bytes());
+        mut auth := self.auth()?;
+        now := prov_auth::now_ms();
+        account := jget_str(params, b"account");
+        kind_text := jget_str(params, b"kind");
+        mut kind := prov_auth::AccountKind::Subscription;
+        if kind_text.len() > 0 {
+            kind = prov_auth::parse_kind(kind_text.bytes()) ?? return derr(b"kind must be subscription or api_key");
+        } else if prov_auth::key_registry(lane, .Subscription).len() == 0 && (method == b"accounts.add_key") {
+            kind = .ApiKey;
+        }
+        if method == b"accounts.switch" {
+            return auth_ok(auth.switch_account(lane, kind, account.bytes(), now));
+        }
+        if method == b"accounts.add_key" {
+            mut name := account.bytes().trim().text();
+            if name.len() == 0 {
+                name = "default".to_string();
+            }
+            return auth_ok(auth.add_key_account(lane, kind, name.bytes(), jget_str(params, b"api_key").bytes()));
+        }
+        if method == b"accounts.remove" {
+            return auth_ok(auth.remove_account(lane, kind, account.bytes(), now));
+        }
+        if method == b"accounts.strategy" {
+            s := prov_auth::parse_strategy(jget_str(params, b"strategy").bytes()) ?? return derr(b"strategy must be manual, headroom or drain");
+            return auth_ok(auth.set_account_strategy(lane, s));
+        }
+        derr(f"unknown method {method.text()}".bytes())
+    }
+
+    // Live quota usage of the lane's active subscription login (Claude or ChatGPT).
+    fn fetch_usage(&mut self, lane_name: &[u8], account: &[u8]) -> DaemonError!() {
+        lane := prov_auth::parse_lane(lane_name) ?? return derr(f"unknown provider {lane_name.text()}".bytes());
+        auth := self.auth()?;
+        base := self.cfg.provider_base.bytes().copy();
+        now := prov_auth::now_ms();
+        provider := prov_auth::oauth_provider(lane) ?? return derr(b"live usage is reported for Claude and ChatGPT subscriptions");
+        cred := fresh_credential(&auth, provider, &base, now, prov_auth::lane_label(lane))?;
+        if cred.billing != .Subscription {
+            return derr(b"live usage is reported for subscription logins only");
+        }
+        mut active := cred.account.bytes().text();
+        for a in auth.accounts(provider, now) {
+            if a.active {
+                active = a.name;
+            }
+        }
+        if (account.len() > 0) && (account != active.bytes()) {
+            return derr(f"{account.text()} is not the active login; switch to it to read its usage".bytes());
+        }
+        token := cred.expose_secret();
+        fetched := if provider == .Claude { prov_login::fetch_claude_usage(token.bytes(), &base) } else { prov_login::fetch_codex_usage(token.bytes(), cred.account_id.bytes(), &base) };
+        data := match fetched {
+            v: json::Value => v,
+            e: prov_auth::AuthError => {
+                return derr(e.message().bytes());
+            }
+        };
+        id := prov_auth::lane_id(lane).to_string();
+        mut i: u64 = 0;
+        while i < self.usage.len() {
+            if (self.usage[i].lane == id) && (self.usage[i].account == active) {
+                self.usage.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        norm := normalize_usage(id.bytes(), &data, now);
+        self.usage.push(UsageEntry { lane: id, account: active, data: norm, fetched_ms: now });
+        ()
+    }
+
+    fn pick_claude_reset(&self, account: &[u8]) -> (string, string)? {
+        for u in &self.usage {
+            if (u.lane == "claude") && ((account.len() == 0) || (u.account.bytes() == account)) {
+                if let Some(bs) = u.data.get(b"banked") {
+                    if let Some(items) = bs.as_array() {
+                        for b in items {
+                            if jget_bool(b, b"usable_now") {
+                                p := jget_str(b, b"program");
+                                if p.len() > 0 {
+                                    gid := if p == "cedar_ember" { jget_str(b, b"id") } else { "".to_string() };
+                                    return Some((p, gid));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn redeem_reset(&mut self, params: &json::Value) -> DaemonError!() {
+        lane := prov_auth::parse_lane(jget_str(params, b"lane").bytes()) ?? return derr(b"unknown provider");
+        if lane != .Claude {
+            return derr(b"banked resets are redeemed on Claude subscriptions");
+        }
+        account := jget_str(params, b"account");
+        mut program := jget_str(params, b"program");
+        mut grant_id := jget_str(params, b"grant_id");
+        if program.len() == 0 {
+            if self.pick_claude_reset(account.bytes()).is_none() {
+                self.fetch_usage(b"claude", account.bytes()) ?? ();
+            }
+            match self.pick_claude_reset(account.bytes()) {
+                Some(pair) => {
+                    (p, g) := pair;
+                    program = p;
+                    if grant_id.len() == 0 {
+                        grant_id = g;
+                    }
+                },
+                None => {
+                    return derr(b"no usable banked reset available for this Claude login (pass program explicitly or refresh usage)");
+                }
+            }
+        }
+        auth := self.auth()?;
+        base := self.cfg.provider_base.bytes().copy();
+        now := prov_auth::now_ms();
+        cred := fresh_credential(&auth, .Claude, &base, now, "Claude")?;
+        login := match prov_auth::load_claude(auth.claude_dir().bytes()) {
+            c: prov_auth::ClaudeOAuth => c,
+            e: prov_auth::AuthError => {
+                return derr(e.message().bytes());
+            }
+        };
+        match prov_login::redeem_claude_reset(cred.expose_secret().bytes(), login.organization_uuid.bytes(), program.bytes(), grant_id.bytes(), &base) {
+            e: prov_auth::AuthError => {
+                return derr(e.message().bytes());
+            },
+            _ => {}
+        }
+        self.fetch_usage(b"claude", account.bytes()) ?? ();
+        ()
+    }
+
+    fn settings_rpc(&mut self, method: &[u8], params: &json::Value) -> DaemonError!json::Value {
+        si := self.param_session(params);
+        if method == b"settings.get" {
+            return self.settings_json(si);
+        }
+        if method == b"settings.set" {
+            key := jget_str(params, b"key").bytes().trim().to_lower().text();
+            if key.len() == 0 {
+                return derr(b"settings.set needs a key");
+            }
+            value := param_text(params, b"value");
+            self.write_setting(key.bytes(), value.bytes())?;
+            self.apply_setting(self.param_session(params), key.bytes(), value.bytes());
+            return self.settings_json(si);
+        }
+        if method == b"settings.set_helper" {
+            kind := jget_str(params, b"kind");
+            if (kind != "commit") && (kind != "title") {
+                return derr(b"kind must be commit or title");
+            }
+            if params.get(b"model").is_some() {
+                self.write_setting(f"{kind}_model".bytes(), param_text(params, b"model").bytes())?;
+            }
+            if params.get(b"effort").is_some() {
+                self.write_setting(f"{kind}_effort".bytes(), param_text(params, b"effort").bytes())?;
+            }
+            return self.settings_json(si);
+        }
+        if method == b"settings.set_pinned_models" {
+            models := jget_strs(params, b"models");
+            self.edit_user_config(&string["pinned_models".to_string()], Some(borg_config::strings_toml(&models)))?;
+            return self.settings_json(si);
+        }
+        if method == b"settings.set_fallback_chain" {
+            if !self.settings.fallback_editable() {
+                return derr(b"[models] fallback uses chain: includes or billing opt-ins; edit agent.toml by hand");
+            }
+            models := jget_strs(params, b"models");
+            self.edit_user_config(&string["models".to_string(), "fallback".to_string()], Some(borg_config::strings_toml(&models)))?;
+            return self.settings_json(si);
+        }
+        if method == b"accounts.list" {
+            return self.accounts_json();
+        }
+        if method.starts_with(b"accounts.") {
+            self.accounts_call(method, params)?;
+            return self.accounts_json();
+        }
+        now := prov_auth::now_ms();
+        if method == b"login.start" {
+            lane := jget_str(params, b"lane");
+            account := jget_str(params, b"account");
+            events := match self.login.start(lane.bytes(), account.bytes(), now) {
+                ev: prov_login::LoginEvent[] => ev,
+                e: prov_auth::AuthError => {
+                    return derr(e.message().bytes());
+                }
+            };
+            self.login_lane = self.login.active_lane().to_string();
+            self.login_account = account;
+            self.login_poll_ms = 0;
+            mut out := json::Value[];
+            for ev in &events {
+                out.push(login_event_json(ev));
+            }
+            return jobj(json::Member[jm("started", jbool(true)), jm("lane", jstr(self.login_lane.bytes())), jm("events", json::Value::Array(out))]);
+        }
+        if method == b"login.poll" {
+            self.login_poll_ms = 0;
+            self.step_login();
+            events := self.login_events.replace(json::Value[]);
+            active := self.login.active_lane().len() > 0;
+            return jobj(json::Member[jm("active", jbool(active)), jm("lane", jstr(self.login_lane.bytes())), jm("events", json::Value::Array(events))]);
+        }
+        if method == b"login.code" {
+            events := self.login.submit_code(jget_str(params, b"code").bytes(), now);
+            self.push_login_events(&events);
+            out := self.login_events.replace(json::Value[]);
+            return jobj(json::Member[jm("ok", jbool(true)), jm("events", json::Value::Array(out))]);
+        }
+        if method == b"login.cancel" {
+            if self.login.active_lane().len() > 0 {
+                self.login.cancel();
+                self.login_events.push(jobj(json::Member[jm("type", jstr(b"cancelled")), jm("text", jstr(b"Sign-in cancelled."))]));
+            }
+            return jobj(json::Member[jm("ok", jbool(true))]);
+        }
+        if method == b"usage.fetch" {
+            lane := jget_str(params, b"lane");
+            if lane.len() == 0 {
+                self.fetch_usage(b"claude", b"") ?? ();
+                self.fetch_usage(b"codex", b"") ?? ();
+            } else {
+                self.fetch_usage(lane.bytes(), jget_str(params, b"account").bytes())?;
+            }
+            return self.accounts_json();
+        }
+        if method == b"usage.redeem_reset" {
+            self.redeem_reset(params)?;
+            return self.accounts_json();
+        }
+        derr(f"unknown method {method.text()}".bytes())
+    }
+
+    fn services_rpc(&mut self, method: &[u8], params: &json::Value) -> DaemonError!json::Value {
+        if method == b"mcp.status" {
+            return self.mcp_status();
+        }
+        if method == b"mcp.reload" {
+            self.reload_settings();
+            self.load_mcp();
+            self.rebuild_prefix();
+            return self.mcp_status();
+        }
+        if method == b"mcp.add" {
+            name := jget_str(params, b"name").bytes().trim().text();
+            if !borg_config::valid_provider_id(&name.bytes().to_lower().text()) {
+                return derr(b"MCP server names are 1..40 of [A-Za-z0-9_-]");
+            }
+            url := jget_str(params, b"url");
+            command := jget_str(params, b"command");
+            mut transport := jget_str(params, b"transport").bytes().trim().to_lower().text();
+            if transport.len() == 0 {
+                transport = if (url.len() > 0) && (command.len() == 0) { "http".to_string() } else { "stdio".to_string() };
+            }
+            if (transport != "stdio") && (transport != "http") {
+                return derr(b"transport must be stdio or http");
+            }
+            if (transport == "stdio") && (command.len() == 0) {
+                return derr(b"a stdio MCP server needs a command");
+            }
+            if (transport == "http") && (url.len() == 0) {
+                return derr(b"an http MCP server needs a url");
+            }
+            mut enabled := true;
+            if let Some(e) = params.get(b"enabled") {
+                enabled = e.as_bool() ?? true;
+            }
+            s := borg_config::McpServerConfig { name: name.bytes().text(), transport: transport, enabled: enabled, command: command, args: jget_strs(params, b"args"), env: json_pairs(params.get(b"env")), url: url, headers: json_pairs(params.get(b"headers")), timeout_ms: jget_u64(params, b"timeout_ms", 0), allowed_tools: jget_strs(params, b"allowed_tools"), config_error: "".to_string() };
+            self.edit_user_config(&string["mcp".to_string(), name.bytes().text()], Some(borg_config::mcp_server_toml(&s)))?;
+            self.load_mcp();
+            self.rebuild_prefix();
+            return self.mcp_status();
+        }
+        if method == b"mcp.remove" {
+            name := jget_str(params, b"name").bytes().trim().text();
+            file := self.user_config_path();
+            doc := borg_config::load_toml_file(&file) ?? borg_config::Toml::Table(borg_config::TomlEntry[]);
+            mut known := false;
+            for s in borg_config::mcp_servers_from_toml(&doc) {
+                known = known || (s.name == name);
+            }
+            if !known {
+                return derr(f"no MCP server named {name} in {file}".bytes());
+            }
+            self.edit_user_config(&string["mcp".to_string(), name.bytes().text()], None)?;
+            self.edit_user_config(&string["mcp".to_string(), "servers".to_string(), name.bytes().text()], None)?;
+            self.load_mcp();
+            self.rebuild_prefix();
+            return self.mcp_status();
+        }
+        if method == b"lsp.status" {
+            return self.lsp_status();
+        }
+        if method == b"lsp.release_idle" {
+            released := self.lsp_release(jget_u64(params, b"idle_seconds", rt_lsp::DEFAULT_RELEASE_IDLE_SECONDS));
+            return jobj(json::Member[jm("released", jint(released)), jm("status", self.lsp_status())]);
+        }
+        if method == b"remote.status" {
+            return self.remote_status();
+        }
+        if method == b"remote.unpair" {
+            device := jget_str(params, b"device_id");
+            if device.len() > 0 {
+                self.revoke_device(device.bytes())?;
+                return jobj(json::Member[jm("ok", jbool(true)), jm("revoked", jstr(device.bytes()))]);
+            }
+            peer := jget_str(params, b"peer_id").bytes().trim().text();
+            if peer.len() > 0 {
+                if self.peers.len() == 0 {
+                    return derr(f"cross-instance peers are unavailable: {self.peer_error}".bytes());
+                }
+                removed := match self.peers[0].remove_peer(peer.bytes()) {
+                    b: bool => b,
+                    e: rt_peers::PeerError => {
+                        return derr(e.message.bytes());
+                    }
+                };
+                if !removed {
+                    return derr(f"unknown peer host {peer}".bytes());
+                }
+                return jobj(json::Member[jm("ok", jbool(true)), jm("removed", jstr(peer.bytes()))]);
+            }
+            return derr(b"remote.unpair needs device_id or peer_id");
+        }
+        if self.peers.len() == 0 {
+            return derr(f"cross-instance peers are unavailable: {self.peer_error}".bytes());
+        }
+        if method == b"remote.enroll" {
+            mut rec := match rt_peers::peer_from_pair_uri(jget_str(params, b"pair_uri").bytes().trim(), wall_ms()) {
+                r: rt_peers::PeerRecord => r,
+                e: rt_peers::PeerError => {
+                    return derr(e.message.bytes());
+                }
+            };
+            name := jget_str(params, b"name");
+            if name.len() > 0 {
+                rec.display_name = name;
+            }
+            info := jobj(json::Member[jm("host_id", jstr(rec.host_id_hex.bytes())), jm("display_name", jstr(rec.display_name.bytes())), jm("relay_url", jstr(rec.relay_url.bytes())), jm("direct_addr", jstr(rec.direct_addr.bytes())), jm("paired", jbool(false))]);
+            match self.peers[0].add_peer(rec, mono_ms()) {
+                e: rt_peers::PeerError => {
+                    return derr(e.message.bytes());
+                },
+                _ => {}
+            }
+            return info;
+        }
+        if method == b"remote.sync" {
+            mut session := jget_str(params, b"session_id");
+            if let Some(si) = self.param_session(params) {
+                session = self.sessions[si].key.bytes().text();
+            }
+            match self.peers[0].force_sync(session.bytes(), jget_bool(params, b"send_pending"), mono_ms()) {
+                v: json::Value => {
+                    return v;
+                },
+                e: rt_peers::PeerError => {
+                    return derr(e.message.bytes());
+                }
+            }
+        }
+        if method == b"remote.peers" {
+            local := self.local_instances();
+            args := jobj(json::Member[jm("include_stale", jbool(true))]);
+            instances := match self.peers[0].list_instances(&local, &args) {
+                v: json::Value => v,
+                e: rt_peers::PeerError => json::Value::Null
+            };
+            return jobj(json::Member[jm("peers", self.peers[0].status_json()), jm("instances", instances)]);
         }
         derr(f"unknown method {method.text()}".bytes())
     }
@@ -6221,9 +7989,16 @@ impl Daemon {
             w.shutdown(2000);
         }
         self.dict_cancel();
-        for i in self.peers.len() {
+        self.login.cancel();
+        self.mcp.shutdown();
+        self.lsp.shutdown_all();
+        while self.peers.len() > 0 {
+            mut pm := self.peers.remove(0);
+            pm.close();
+        }
+        for i in self.conns.len() {
             self.flush_peer(i);
-            self.peers[i].closed = true;
+            self.conns[i].closed = true;
         }
         self.reap_peers();
         if self.relay.live {
@@ -6303,6 +8078,543 @@ impl Daemon {
 // ---- free helpers -----------------------------------------------------------------------------
 
 // Hands queued L1..L3 frames to the tunnel as the peer's receive credit allows (per-lane FIFO).
+fn fresh_credential(auth: &prov_auth::AuthManager, provider: prov_auth::Provider, base: &[u8], now: u64, label: &str) -> DaemonError!prov_auth::Credential {
+    match prov_router::ensure_fresh_credential(auth, provider, base, now) {
+        c: prov_auth::Credential => {
+            return c;
+        },
+        e: prov_auth::AuthError => {
+            return derr(f"{label} credentials: {e.message()}".bytes());
+        }
+    }
+}
+
+// The key-billed OpenAI-compatible lanes.
+fn chat_lane(p: &[u8]) -> prov_openai::ChatLane? {
+    match p {
+        "kimi" => Some(.Kimi),
+        "glm" => Some(.Glm),
+        "qwen" => Some(.Qwen),
+        "openrouter" => Some(.OpenRouter),
+        "vercel" => Some(.Vercel),
+        "mistral" => Some(.Mistral),
+        _ => None
+    }
+}
+
+// The credential-store key registry a lane's turns spend (prov_auth::key_registry).
+fn lane_registry(p: &[u8]) -> &'static str {
+    match p {
+        "kimi" => "kimi",
+        "glm" => "glm",
+        "qwen" => "qwen",
+        "openrouter" => "openrouter",
+        _ => "vercel"
+    }
+}
+
+fn lane_endpoint(p: &[u8]) -> &'static str {
+    match p {
+        "kimi" => "https://api.kimi.com/coding/v1",
+        "glm" => "https://api.z.ai/api/coding/paas/v4",
+        "qwen" => "https://coding.dashscope.aliyuncs.com/v1",
+        "openrouter" => "https://openrouter.ai/api/v1",
+        "vercel" => "https://ai-gateway.vercel.sh/v1",
+        _ => "https://api.mistral.ai/v1"
+    }
+}
+
+// Where the credential store keeps a custom provider's named key.
+fn custom_key_slot(id: &[u8], name: &[u8]) -> string {
+    f"custom_provider_{id.text()}_key_{name.text()}"
+}
+
+// The parameters of a `borg.control` call: its JSON object payload (empty = `{}`), with the
+// envelope's session id as `session_id` when the payload names none. None when not an object.
+fn control_params(payload: &[u8], session: &[u8]) -> json::Value? {
+    mut params := jobj(json::Member[]);
+    if payload.trim().len() > 0 {
+        params = prov_types::parse_json(payload)?;
+    }
+    members := params.as_object()?;
+    if (session.len() != 16) || params.get(b"session_id").is_some() {
+        return Some(prov_types::json_clone(&params));
+    }
+    mut ms := json::Member[];
+    for m in members {
+        ms.push(json::Member { key: m.key.bytes().text(), value: prov_types::json_clone(&m.value) });
+    }
+    ms.push(jm("session_id", jstr(uuid_text(session).bytes())));
+    Some(jobj(ms))
+}
+
+// A parameter as the text settings take: strings as is, booleans and numbers spelled out, string
+// arrays comma-joined.
+fn param_text(v: &json::Value, key: &[u8]) -> string {
+    if let Some(x) = v.get(key) {
+        if let Some(s) = x.as_str() {
+            return s.text();
+        }
+        if let Some(b) = x.as_bool() {
+            return if b { "true".to_string() } else { "false".to_string() };
+        }
+        if let Some(n) = x.as_i64() {
+            return f"{n}";
+        }
+        if x.as_array().is_some() {
+            return jget_strs(v, key).join(b",");
+        }
+    }
+    "".to_string()
+}
+
+fn strings_json(items: &string[]) -> json::Value {
+    mut out := json::Value[];
+    for s in items {
+        out.push(jstr(s.bytes()));
+    }
+    json::Value::Array(out)
+}
+
+fn auth_ok(r: prov_auth::AuthError!()) -> DaemonError!() {
+    match r {
+        e: prov_auth::AuthError => {
+            return derr(e.message().bytes());
+        },
+        _ => {}
+    }
+    ()
+}
+
+// A key as the settings screen shows it: never more than its first and last few characters.
+fn mask_secret(secret: &[u8]) -> string {
+    s := secret.trim();
+    if s.len() == 0 {
+        return "".to_string();
+    }
+    if s.len() <= 10 {
+        return "****".to_string();
+    }
+    mut out := own(&s[..3]);
+    out.append(b"...");
+    out.append(&s[s.len() - 4..]);
+    out.text()
+}
+
+// The reasoning levels a model offers, whether `none` may be chosen, and the speeds it offers.
+fn model_offers(provider: &[u8], model: &[u8]) -> (string[], bool, bool, bool) {
+    p := provider.trim().to_lower().text();
+    if (p == "claude") || (p == "anthropic") {
+        let Some(caps) = prov_types::claude_caps(model) else {
+            return (string[], true, false, false);
+        };
+        mut efforts := string[];
+        for e in &caps.efforts {
+            efforts.push(e.bytes().text());
+        }
+        return (efforts, !caps.required, caps.fast, false);
+    }
+    if (p == "openai") || (p == "codex") {
+        return (string["low", "medium", "high", "xhigh"], true, true, true);
+    }
+    if p == "kimi" {
+        return (string["low", "high", "max"], true, false, false);
+    }
+    if (p == "glm") || (p == "openrouter") || (p == "vercel") {
+        return (string["low", "medium", "high"], true, false, false);
+    }
+    (string[], true, false, false)
+}
+
+// The local time's offset from UTC (`$TZ`, else /etc/localtime), for quota reset times.
+fn utc_offset_s() -> i64 {
+    now := (wall_ms() / 1000).i64();
+    zone := env_or(b"TZ");
+    mut name := zone.copy();
+    if name.starts_with(b":") {
+        name = own(&zone[1..]);
+    }
+    if name.len() > 0 {
+        if let Some(z) = tz::available(&name) {
+            return z.offset_at(now);
+        }
+    }
+    raw := read_file(b"/etc/localtime") ?? return 0;
+    z := tz::parse(&raw) ?? return 0;
+    z.offset_at(now)
+}
+
+fn clone_custom(cp: &borg_config::CustomProvider) -> borg_config::CustomProvider {
+    mut models := borg_config::CustomModel[];
+    for m in &cp.models {
+        models.push(borg_config::CustomModel { id: m.id.bytes().text(), name: m.name.bytes().text(), context_window: m.context_window, max_output: m.max_output, thinking: m.thinking });
+    }
+    borg_config::CustomProvider { id: cp.id.bytes().text(), name: cp.name.bytes().text(), base_url: cp.base_url.bytes().text(), api_format: cp.api_format.bytes().text(), keys: copy_strings(&cp.keys), active_key: cp.active_key.bytes().text(), models: models }
+}
+
+fn parse_digits(s: &[u8], off: u64, n: u64) -> i64? {
+    if (off + n) > s.len() {
+        return None;
+    }
+    mut acc: i64 = 0;
+    for k in n {
+        c := s[off + k];
+        if (c < '0') || (c > '9') {
+            return None;
+        }
+        acc = (acc * 10) + (c - '0').i64();
+    }
+    Some(acc)
+}
+
+// Parses an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.fff)?(Z|±HH:MM)`) or unix seconds/ms into unix ms.
+fn parse_timestamp_ms(v: &json::Value) -> u64 {
+    if let Some(n) = v.as_i64() {
+        if n <= 0 {
+            return 0;
+        }
+        return if n < 100000000000 { (n * 1000).u64() } else { n.u64() };
+    }
+    if let Some(f) = v.as_f64() {
+        if f <= 0.0 {
+            return 0;
+        }
+        return if f < 100000000000.0 { (f * 1000.0).u64() } else { f.u64() };
+    }
+    s := v.as_str() ?? return 0;
+    b := s.bytes();
+    if b.len() < 19 {
+        return 0;
+    }
+    mut y := parse_digits(b, 0, 4) ?? return 0;
+    m := parse_digits(b, 5, 2) ?? return 0;
+    d := parse_digits(b, 8, 2) ?? return 0;
+    hh := parse_digits(b, 11, 2) ?? return 0;
+    mm := parse_digits(b, 14, 2) ?? return 0;
+    ss := parse_digits(b, 17, 2) ?? return 0;
+    if (m < 1) || (m > 12) || (d < 1) || (d > 31) || (hh > 23) || (mm > 59) || (ss > 60) {
+        return 0;
+    }
+    if m <= 2 {
+        y -= 1;
+    }
+    era := if y >= 0 { y / 400 } else { (y - 399) / 400 };
+    yoe := y - (era * 400);
+    mp := if m > 2 { m - 3 } else { m + 9 };
+    doy := (((153 * mp) + 2) / 5) + d - 1;
+    doe := (yoe * 365) + (yoe / 4) - (yoe / 100) + doy;
+    days := (era * 146097) + doe - 719468;
+    mut secs := (days * 86400) + (hh * 3600) + (mm * 60) + ss;
+    mut pos: u64 = 19;
+    if (pos < b.len()) && (b[pos] == '.') {
+        pos += 1;
+        while (pos < b.len()) && (b[pos] >= '0') && (b[pos] <= '9') {
+            pos += 1;
+        }
+    }
+    if (pos < b.len()) && ((b[pos] == '+') || (b[pos] == '-')) {
+        sign: i64 = if b[pos] == '+' { 1 } else { -1 };
+        oh := parse_digits(b, pos + 1, 2) ?? 0;
+        om := parse_digits(b, pos + 4, 2) ?? 0;
+        secs -= sign * ((oh * 3600) + (om * 60));
+    }
+    if secs <= 0 {
+        return 0;
+    }
+    (secs * 1000).u64()
+}
+
+fn clamp_percent(v: &json::Value) -> u64? {
+    if let Some(n) = v.as_i64() {
+        if n <= 0 {
+            return Some(0);
+        }
+        return Some(n.u64().min(100));
+    }
+    if let Some(f) = v.as_f64() {
+        if f <= 0.0 {
+            return Some(0);
+        }
+        if f >= 100.0 {
+            return Some(100);
+        }
+        return Some((f + 0.5).u64().min(100));
+    }
+    None
+}
+
+fn claude_window_label(raw: &[u8]) -> string {
+    if (raw == b"five_hour") || (raw == b"session") {
+        return "5-hour".to_string();
+    }
+    if raw == b"seven_day" {
+        return "Weekly".to_string();
+    }
+    if raw == b"seven_day_opus" {
+        return "Weekly · Opus".to_string();
+    }
+    if raw == b"seven_day_sonnet" {
+        return "Weekly · Sonnet".to_string();
+    }
+    raw.text()
+}
+
+fn push_usage_window(out: &mut json::Value[], label: &[u8], w: &json::Value, pct_key: &[u8], reset_key: &[u8]) {
+    if let Some(pv) = w.get(pct_key) {
+        if let Some(pct) = clamp_percent(pv) {
+            mut resets: u64 = 0;
+            if let Some(rv) = w.get(reset_key) {
+                resets = parse_timestamp_ms(rv);
+            }
+            out.push(jobj(json::Member[jm("label", jstr(label)), jm("used_percent", jint(pct)), jm("resets_at_ms", jint(resets))]));
+        }
+    }
+}
+
+// Preserves every raw provider field while appending the TUI's normalized `windows`, `banked`, and
+// `banked_count` views for Claude and ChatGPT/Codex subscriptions.
+fn normalize_usage(lane: &[u8], raw: &json::Value, now_ms: u64) -> json::Value {
+    mut ms := json::Member[];
+    if let Some(fields) = raw.as_object() {
+        for fld in fields {
+            ms.push(json::Member { key: fld.key.bytes().text(), value: prov_types::json_clone(&fld.value) });
+        }
+    } else {
+        return prov_types::json_clone(raw);
+    }
+    if raw.get(b"windows").is_none() {
+        mut windows := json::Value[];
+        if lane == b"claude" {
+            limits := match raw.get(b"rate_limits") {
+                Some(rl) => if rl.as_object().is_some() { rl } else { raw },
+                None => raw
+            };
+            if let Some(w) = limits.get(b"five_hour") { push_usage_window(&mut windows, b"5-hour", w, b"utilization", b"resets_at"); }
+            if let Some(w) = limits.get(b"seven_day") { push_usage_window(&mut windows, b"Weekly", w, b"utilization", b"resets_at"); }
+            if let Some(w) = limits.get(b"seven_day_opus") { push_usage_window(&mut windows, b"Weekly · Opus", w, b"utilization", b"resets_at"); }
+            if let Some(w) = limits.get(b"seven_day_sonnet") { push_usage_window(&mut windows, b"Weekly · Sonnet", w, b"utilization", b"resets_at"); }
+            if let Some(scoped) = limits.get(b"model_scoped") {
+                if let Some(items) = scoped.as_array() {
+                    for s in items {
+                        name := jget_str(s, b"display_name");
+                        if name.len() > 0 {
+                            push_usage_window(&mut windows, f"Weekly · {name}".bytes(), s, b"utilization", b"resets_at");
+                        }
+                    }
+                }
+            }
+        } else if lane == b"codex" {
+            limits := match raw.get(b"rate_limit") {
+                Some(rl) => if rl.as_object().is_some() { rl } else { raw },
+                None => raw
+            };
+            if let Some(w) = limits.get(b"primary_window") { push_usage_window(&mut windows, b"5-hour", w, b"used_percent", b"reset_at"); }
+            if let Some(w) = limits.get(b"secondary_window") { push_usage_window(&mut windows, b"Weekly", w, b"used_percent", b"reset_at"); }
+        }
+        ms.push(jm("windows", json::Value::Array(windows)));
+    }
+    if (lane == b"claude") && raw.get(b"banked").is_none() {
+        limits := match raw.get(b"rate_limits") {
+            Some(rl) => if rl.as_object().is_some() { rl } else { raw },
+            None => raw
+        };
+        mut banked := json::Value[];
+        mut total: u64 = 0;
+        if let Some(j) = limits.get(b"juniper_tide") {
+            if jget_bool(j, b"eligible") && (jget_str(j, b"arm") == "reset") && jget_bool(j, b"available") {
+                mut exp: u64 = 0;
+                if let Some(ev) = j.get(b"weekly_resets_at") {
+                    exp = parse_timestamp_ms(ev);
+                }
+                banked.push(jobj(json::Member[
+                    jm("id", jstr(b"juniper_tide")),
+                    jm("program", jstr(b"juniper_tide")),
+                    jm("usable_now", jbool(true)),
+                    jm("expires_at_ms", jint(exp)),
+                    jm("clears", json::Value::Array(json::Value[jstr(b"5-hour")])),
+                    jm("reason", jstr(b""))
+                ]));
+                total += 1;
+            }
+        }
+        if let Some(c) = limits.get(b"cedar_ember") {
+            next_id := jget_str(c, b"next_grant_id");
+            mut cooldown: u64 = 0;
+            if let Some(cv) = c.get(b"cooldown_until") {
+                cooldown = parse_timestamp_ms(cv);
+            }
+            in_cooldown := (cooldown > 0) && (cooldown > now_ms);
+            if let Some(gs) = c.get(b"grants") {
+                if let Some(items) = gs.as_array() {
+                    for g in items {
+                        gid := jget_str(g, b"id").bytes().trim().text();
+                        left := jget_u64(g, b"resets_left", 0);
+                        if (gid.len() == 0) || (left == 0) {
+                            continue;
+                        }
+                        mut exp: u64 = 0;
+                        if let Some(ev) = g.get(b"ends_at") {
+                            exp = parse_timestamp_ms(ev);
+                        }
+                        if (exp > 0) && (exp <= now_ms) {
+                            continue;
+                        }
+                        paused := jget_bool(g, b"paused");
+                        req_limit := jget_bool(g, b"use_requires_limit");
+                        server_usable := match g.get(b"usable_now") {
+                            Some(v) => v.as_bool() ?? !paused,
+                            None => !paused
+                        };
+                        is_next := (next_id.len() == 0) || (next_id == gid);
+                        mut clears := json::Value[];
+                        for raw_c in jget_strs(g, b"clears") {
+                            clears.push(jstr(claude_window_label(raw_c.bytes()).bytes()));
+                        }
+                        mut usable := false;
+                        mut reason := "".to_string();
+                        if paused {
+                            reason = "paused by provider".to_string();
+                        } else if in_cooldown {
+                            reason = "cooldown active".to_string();
+                        } else if !is_next {
+                            reason = "queued".to_string();
+                        } else if !server_usable {
+                            reason = if req_limit { "usable once a covered limit is reached".to_string() } else { "not currently usable".to_string() };
+                        } else {
+                            usable = true;
+                        }
+                        banked.push(jobj(json::Member[
+                            jm("id", jstr(gid.bytes())),
+                            jm("program", jstr(b"cedar_ember")),
+                            jm("usable_now", jbool(usable)),
+                            jm("expires_at_ms", jint(exp)),
+                            jm("clears", json::Value::Array(clears)),
+                            jm("reason", jstr(reason.bytes()))
+                        ]));
+                        total += left;
+                    }
+                }
+            }
+        }
+        ms.push(jm("banked", json::Value::Array(banked)));
+        ms.push(jm("banked_count", jint(total)));
+    }
+    jobj(ms)
+}
+
+fn login_event_json(ev: &prov_login::LoginEvent) -> json::Value {
+    match ev {
+        .Status(s) => {
+            mut kind := "output";
+            if s.user_code.len() > 0 {
+                kind = "device_code";
+            } else if s.url.len() > 0 {
+                kind = "url";
+            } else if s.accepts_code {
+                kind = "need_code";
+            }
+            mut ms := json::Member[jm("type", jstr(kind.bytes())), jm("text", jstr(s.line.bytes()))];
+            if s.url.len() > 0 {
+                ms.push(jm("url", jstr(s.url.bytes())));
+            }
+            if s.user_code.len() > 0 {
+                ms.push(jm("code", jstr(s.user_code.bytes())));
+            }
+            ms.push(jm("accepts_code", jbool(s.accepts_code)));
+            return jobj(ms);
+        },
+        .Connected(line) => {
+            return jobj(json::Member[jm("type", jstr(b"succeeded")), jm("text", jstr(line.bytes()))]);
+        },
+        .Failed(why) => {
+            return jobj(json::Member[jm("type", jstr(b"failed")), jm("text", jstr(why.bytes())), jm("error", jstr(why.bytes()))]);
+        }
+    }
+}
+
+fn has_server(list: &borg_config::McpServerConfig[], name: &[u8]) -> bool {
+    for s in list {
+        if s.name.bytes() == name {
+            return true;
+        }
+    }
+    false
+}
+
+fn copy_pairs(pairs: &borg_config::KeyValue[]) -> borg_config::KeyValue[] {
+    mut out := borg_config::KeyValue[];
+    for p in pairs {
+        out.push(borg_config::KeyValue { key: p.key.bytes().text(), value: p.value.bytes().text() });
+    }
+    out
+}
+
+fn copy_strings(items: &string[]) -> string[] {
+    mut out := string[];
+    for s in items {
+        out.push(s.bytes().text());
+    }
+    out
+}
+
+fn clone_mcp(s: &borg_config::McpServerConfig) -> borg_config::McpServerConfig {
+    borg_config::McpServerConfig { name: s.name.bytes().text(), transport: s.transport.bytes().text(), enabled: s.enabled, command: s.command.bytes().text(), args: copy_strings(&s.args), env: copy_pairs(&s.env), url: s.url.bytes().text(), headers: copy_pairs(&s.headers), timeout_ms: s.timeout_ms, allowed_tools: copy_strings(&s.allowed_tools), config_error: s.config_error.bytes().text() }
+}
+
+fn json_pairs(v: (&json::Value)?) -> borg_config::KeyValue[] {
+    mut out := borg_config::KeyValue[];
+    if let Some(obj) = v {
+        if let Some(members) = obj.as_object() {
+            for m in members {
+                if let Some(s) = m.value.as_str() {
+                    out.push(borg_config::KeyValue { key: m.key.bytes().text(), value: s.text() });
+                }
+            }
+        }
+    }
+    out
+}
+
+// `<workspace>/.borg/mcp.json` in the common `{"mcpServers": {name: {command, args, env} |
+// {url, headers}}}` shape (`servers` is accepted too).
+fn project_mcp_servers(workspace: &[u8]) -> borg_config::McpServerConfig[] {
+    mut out := borg_config::McpServerConfig[];
+    raw := read_file(&path_join(workspace, b".borg/mcp.json")) ?? return out;
+    v := prov_types::parse_json(&raw) ?? return out;
+    mut key := b"mcpServers";
+    if v.get(b"mcpServers").is_none() {
+        key = b"servers";
+    }
+    if let Some(table) = v.get(key) {
+        if let Some(members) = table.as_object() {
+            for m in members {
+                out.push(mcp_json_server(&m.key, &m.value));
+            }
+        }
+    }
+    out
+}
+
+fn mcp_json_server(name: &string, s: &json::Value) -> borg_config::McpServerConfig {
+    command := jget_str(s, b"command");
+    url := jget_str(s, b"url");
+    mut transport := jget_str(s, b"type").bytes().trim().to_lower().text();
+    if transport.len() == 0 {
+        transport = if (url.len() > 0) && (command.len() == 0) { "http".to_string() } else { "stdio".to_string() };
+    } else if (transport == "sse") || (transport == "streamable-http") || (transport == "streamable_http") {
+        transport = "http".to_string();
+    }
+    mut enabled := !jget_bool(s, b"disabled");
+    if let Some(e) = s.get(b"enabled") {
+        enabled = e.as_bool() ?? enabled;
+    }
+    mut error := "".to_string();
+    if (transport == "stdio") && (command.len() == 0) {
+        error = f".borg/mcp.json: {name}.command is required";
+    }
+    borg_config::McpServerConfig { name: name.bytes().text(), transport: transport, enabled: enabled, command: command, args: jget_strs(s, b"args"), env: json_pairs(s.get(b"env")), url: url, headers: json_pairs(s.get(b"headers")), timeout_ms: jget_u64(s, b"timeout_ms", 0), allowed_tools: jget_strs(s, b"allowed_tools"), config_error: error }
+}
+
 fn drain_outq(p: &mut Peer) {
     mut blocked := [false; 4];
     mut i: u64 = 0;
@@ -6404,7 +8716,7 @@ fn empty_call() -> prov_types::ToolCall {
 
 fn is_coordination_tool(name: &[u8]) -> bool {
     match name {
-        "spawn_agent" | "list_agents" | "interrupt_agent" | "send_message" | "list_unread_team_messages" | "get_goal" | "create_goal" | "update_goal" | "get_plan" | "update_plan" | "list_watchers" | "stop_watcher" => {
+        "spawn_agent" | "list_agents" | "interrupt_agent" | "send_message" | "list_unread_team_messages" | "get_goal" | "create_goal" | "update_goal" | "get_plan" | "update_plan" | "list_watchers" | "stop_watcher" | "followup_task" | "list_instances" | "get_message_status" => {
             return true;
         },
         _ => {
@@ -6426,8 +8738,15 @@ fn tool_effect(name: &[u8]) -> tool_registry::ToolEffectClass {
     if (name == b"read_file") || (name == b"list_files") || (name == b"search_files") {
         return .ReadOnly;
     }
-    if (name == b"web_search") || (name == b"show_image") || (name == b"list_agents") || (name == b"list_unread_team_messages") || (name == b"get_goal") || (name == b"get_plan") || (name == b"list_watchers") || (name == b"list_extensions") {
+    if (name == b"web_search") || (name == b"show_image") || (name == b"list_agents") || (name == b"list_unread_team_messages") || (name == b"get_goal") || (name == b"get_plan") || (name == b"list_watchers") || (name == b"list_extensions") || (name == b"list_instances") || (name == b"get_message_status") {
         return .ReadOnly;
+    }
+    if tool_lsp::is_lsp_tool(name) || tool_mcp::is_mcp_exempt(name) {
+        return .ReadOnly;
+    }
+    // An external MCP server is a local process the user configured: gated like `exec`.
+    if name.starts_with(b"mcp__") {
+        return .ExecProcess;
     }
     if (name == b"write_file") || (name == b"edit_file") {
         return .LocalWrite;

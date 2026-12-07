@@ -723,6 +723,13 @@ impl PeerStore {
         return ();
     }
 
+    pub fn remove_peer(&self, host_id_hex: &[u8]) -> PeerError!bool {
+        st := self.prepare(b"DELETE FROM peers WHERE host_id_hex = ?1")?;
+        st.text(1, host_id_hex);
+        st.row()?;
+        return self.changes() > 0;
+    }
+
     pub fn peers(&self) -> PeerError!PeerRecord[] {
         st := self.prepare(b"SELECT host_id_hex, display_name, relay_url, direct_addr, root_sha256_hex, psk_hex, server_public_hex, role, added_at_ms FROM peers ORDER BY added_at_ms, host_id_hex")?;
         mut out := PeerRecord[];
@@ -1143,6 +1150,17 @@ impl PeerDirectory {
         }
     }
 
+    pub fn remove_host(&mut self, host: &[u8]) {
+        mut i: u64 = 0;
+        while i < self.rows.len() {
+            if self.rows[i].inst.host_id.bytes() == host {
+                self.rows.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     // The host owning `participant` (`participant:<id>` or a bare id), if a peer reported it.
     pub fn host_of(&self, participant: &[u8]) -> string? {
         id := participant_id(participant) ?? return None;
@@ -1481,6 +1499,17 @@ impl PeerManager {
             self.links.push(new_link(rec, now_ms));
         }
         return ();
+    }
+
+    // Removes an enrolled peer host, closing any live tunnel and clearing its directory entries.
+    pub fn remove_peer(&mut self, host_id_hex: &[u8]) -> PeerError!bool {
+        removed := self.store.remove_peer(host_id_hex)?;
+        if let Some(i) = self.link_index(host_id_hex) {
+            self.links[i].drop_conn();
+            self.links.remove(i);
+        }
+        self.directory.remove_host(host_id_hex);
+        return removed;
     }
 
     // The sessions this host advertises; peers get the new directory when it changed.

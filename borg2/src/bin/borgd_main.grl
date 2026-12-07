@@ -2,7 +2,7 @@ module borgd_main;
 
 // `borgd`: the Borg 2.0 daemon binary. `start` runs the rt_daemon poll loop until SIGINT/SIGTERM;
 // `pair`, `status` talk to a running borgd over its local JSON-RPC socket; `doctor` checks the
-// host without one.
+// host, and asks a running borgd about its MCP, language servers, remote peers and dictation.
 
 use env;
 use fs;
@@ -14,6 +14,7 @@ use ffi_media;
 use net_tunnel;
 use prov_types;
 use tool_dictation;
+use tui_qr;
 use rt_daemon;
 
 extern "C" lib "c" as "signal" fn c_signal(sig: i32, handler: u64) -> u64;
@@ -48,6 +49,7 @@ Usage:
       --workspace DIR            default session working directory
       --no-local-provision       do not create the local device credentials
   borgd pair [--socket PATH] [--relay URL] [--ttl-secs N] [--json]
+                                 a single-use pairing URI and its QR code
   borgd status [--socket PATH] [--json]
   borgd doctor [--data-dir DIR] [--config-dir DIR] [--socket PATH] [--json]
   borgd --version | --help");
@@ -296,7 +298,8 @@ fn pair(cli: &Cli) -> u64 {
     }
     uri := rt_daemon::jget_str(r, b"uri");
     exp := rt_daemon::jget_u64(r, b"expires_ms", 0);
-    println("Scan or paste this single-use pairing URI on the new device:");
+    print(tui_qr::terminal_text(uri.bytes()).to_text_lossy());
+    println("Scan the QR code with the Borg app, or paste this single-use pairing URI on the new device:");
     println(f"  {uri}");
     println(f"Expires at {exp} (unix ms). Connect with: borg --pair <uri>");
     0
@@ -307,6 +310,21 @@ struct Check {
     ok: bool,
     required: bool,
     detail: string
+}
+
+// A running borgd's answer to a status call: whether it answered, and its result's `summary`
+// (or the error).
+fn summary_of(sock: &[u8], method: &[u8]) -> (bool, string) {
+    let Some(v) = rpc(sock, method, rt_daemon::jobj(json::Member[])) else {
+        return (false, "borgd did not answer".to_string());
+    };
+    match v.get(b"result") {
+        Some(r) => {
+            s := rt_daemon::jget_str(r, b"summary");
+            return (true, if s.len() > 0 { s } else { "ok".to_string() });
+        },
+        None => { return (false, rt_daemon::jget_str(&v, b"error")); }
+    }
 }
 
 fn json_str(out: &mut u8[], s: &[u8]) {
@@ -354,8 +372,40 @@ fn doctor(cli: &Cli) -> u64 {
     checks.push(Check { name: "borgd socket".to_string(), ok: running, required: false, detail: f"{text(&sock)} ({rn})" });
     worker := fs::exists(cli.cfg.worker_script.bytes());
     checks.push(Check { name: "code mode".to_string(), ok: worker, required: false, detail: cli.cfg.worker_script.bytes().text() });
-    probe := tool_dictation::probe_runtime();
-    checks.push(Check { name: "dictation".to_string(), ok: probe.ready(), required: false, detail: if probe.ready() { "ready".to_string() } else { probe.missing() } });
+    if running {
+        (mcp_ok, mcp) := summary_of(&sock, b"mcp.status");
+        checks.push(Check { name: "mcp servers".to_string(), ok: mcp_ok, required: false, detail: mcp });
+        (lsp_ok, lsp) := summary_of(&sock, b"lsp.status");
+        checks.push(Check { name: "language servers".to_string(), ok: lsp_ok, required: false, detail: lsp });
+        (remote_ok, remote) := summary_of(&sock, b"remote.status");
+        checks.push(Check { name: "remote peers".to_string(), ok: remote_ok, required: false, detail: remote });
+    } else {
+        for name in ["mcp servers", "language servers", "remote peers"] {
+            checks.push(Check { name: name.to_string(), ok: false, required: false, detail: "borgd not running".to_string() });
+        }
+    }
+    // Dictation: what the running borgd has set up, else what this host could run.
+    mut dict_ok := false;
+    mut dict_detail := "".to_string();
+    mut asked := false;
+    if running {
+        if let Some(v) = rpc(&sock, b"dictation.ensure", rt_daemon::jobj(json::Member[])) {
+            if let Some(r) = v.get(b"result") {
+                asked = true;
+                dict_ok = rt_daemon::jget_bool(r, b"ready");
+                backend := rt_daemon::jget_str(r, b"backend");
+                missing := rt_daemon::jget_str(r, b"missing");
+                enabled := if rt_daemon::jget_bool(r, b"enabled") { "enabled" } else { "not enabled" };
+                dict_detail = if dict_ok { f"ready ({backend}, {enabled})" } else if missing.len() > 0 { missing } else { f"not ready ({enabled})" };
+            }
+        }
+    }
+    if !asked {
+        probe := tool_dictation::probe_runtime();
+        dict_ok = probe.ready();
+        dict_detail = if dict_ok { "ready".to_string() } else { probe.missing() };
+    }
+    checks.push(Check { name: "dictation".to_string(), ok: dict_ok, required: false, detail: dict_detail });
     mut failed := false;
     for c in &checks {
         if c.required && !c.ok {

@@ -1,0 +1,1070 @@
+module daemon_parity_test;
+
+// Borg 2.0 daemon parity: thinking and `ultrathink` on the wire with Thinking render blocks, OAuth
+// auto-refresh before a turn, key-billed lanes, `borg.control` over the PQC tunnel
+// (InvokeExtension -> BlobChunkEvt + CommandAck) for settings, accounts, sign-in, usage and
+// dictation, a real stdio MCP server (model tools and the Code Mode bridge), a fake language server
+// across the lsp_* tools, and two daemons messaging each other through PeerManager.
+
+use fs;
+use json;
+use process;
+use strings;
+use ffi_sys;
+use ffi_crypto;
+use borg_proto;
+use borg_types;
+use net_tunnel;
+use prov_types;
+use prov_auth;
+use prov_router;
+use rt_durable;
+use rt_daemon;
+
+extern "C" lib "c" as "setenv" fn c_setenv(name: CStr, value: CStr, overwrite: i32) -> i32;
+
+struct Tally {
+    passed: u64,
+    failed: u64
+}
+
+fn check(t: &mut Tally, ok: bool, what: &str) {
+    if ok {
+        t.passed += 1;
+    } else {
+        t.failed += 1;
+        println(f"FAIL {what}");
+    }
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.find(needle).is_some()
+}
+
+fn now() -> u64 {
+    rt_daemon::mono_ms()
+}
+
+fn cstring(text: &[u8]) -> u8[] {
+    mut out := text.copy();
+    out.push(0);
+    out
+}
+
+fn repo_root() -> string {
+    mut candidate := ".".to_string();
+    for i in 4 {
+        if fs::exists(f"{candidate}/python/borg_worker.py".bytes()) {
+            return candidate;
+        }
+        candidate = f"{candidate}/..";
+    }
+    ".".to_string()
+}
+
+fn absolute(path: &[u8]) -> string {
+    if path.starts_with(b"/") {
+        return path.text();
+    }
+    match fs::current_dir() {
+        p: fs::Path => {
+            return f"{p.show()}/{path.text()}";
+        },
+        e: fs::Error => {
+            return path.text();
+        }
+    }
+}
+
+fn rm_rf(path: &[u8]) {
+    argv := [b"rm".copy(), b"-rf".copy(), path.copy()];
+    match process::run(&argv) {
+        o: process::Output => {},
+        e: process::Error => {}
+    }
+}
+
+fn tmp_root(name: &str) -> string {
+    root := f"/tmp/borg2-parity-{rt_daemon::self_pid()}-{name}";
+    rm_rf(root.bytes());
+    fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
+    fs::create_dir_all(f"{root}/home/.claude".bytes()) ?? ();
+    fs::create_dir_all(f"{root}/home/.borg".bytes()) ?? ();
+    fs::create_dir_all(f"{root}/cfg".bytes()) ?? ();
+    root
+}
+
+fn write_text(path: &str, text: &str) {
+    mut end: u64 = 0;
+    for k, b in path.bytes() {
+        if b == 47 {
+            end = k;
+        }
+    }
+    fs::create_dir_all(&path.bytes()[..end]) ?? ();
+    fs::write(path.bytes(), text.bytes()) ?? ();
+}
+
+fn read_text(path: &str) -> string {
+    (fs::read(path.bytes()) ?? u8[]).to_text_lossy()
+}
+
+fn set_env(name: &str, value: &[u8]) {
+    n := cstring(name.bytes());
+    v := cstring(value);
+    unsafe {
+        c_setenv(n.cstr(), v.cstr(), 1);
+    }
+}
+
+fn get_env(name: &[u8]) -> string {
+    for e in process::environment_entries() {
+        if (e.len() > name.len()) && (e[name.len()] == '=') && (e[0..name.len()] == name) {
+            return e[name.len() + 1..].text();
+        }
+    }
+    "".to_string()
+}
+
+fn hdr(name: &str, value: &str) -> prov_types::Header {
+    prov_types::Header { name: name.to_string(), value: value.to_string() }
+}
+
+// A daemon on temp dirs whose only credentials are the ones a test writes.
+fn daemon_cfg(root: &str, mock: &str) -> rt_daemon::DaemonConfig {
+    mut c := rt_daemon::default_config();
+    c.data_dir = f"{root}/data";
+    c.config_dir = f"{root}/cfg";
+    c.socket_path = f"{root}/run/borgd.sock";
+    c.provider = "claude".to_string();
+    c.model = "claude-opus-5-5".to_string();
+    c.provider_base = mock.to_string();
+    c.workspace = f"{root}/ws";
+    c.worker_script = absolute(f"{repo_root()}/python/borg_worker.py".bytes());
+    mut env := prov_types::Header[];
+    env.push(hdr("HOME", &f"{root}/home"));
+    env.push(hdr("BORG_HOME", &f"{root}/home/.borg"));
+    env.push(hdr("BORG_CLAUDE_CONFIG_DIR", &f"{root}/home/.claude"));
+    env.push(hdr("CLAUDE_CONFIG_DIR", &f"{root}/home/.claude"));
+    env.push(hdr("CODEX_HOME", &f"{root}/home/.codex"));
+    env.push(hdr("BORG_OPENAI_AUTH_FILE", &f"{root}/home/.codex/auth.json"));
+    env.push(hdr("XDG_CONFIG_HOME", &f"{root}/home/.config"));
+    env.push(hdr("ANTHROPIC_API_KEY", ""));
+    env.push(hdr("OPENAI_API_KEY", ""));
+    c.env = env;
+    c
+}
+
+// A Claude subscription login (`expires_ms` wall clock).
+fn write_claude_login(root: &str, expires_ms: u64) {
+    prov_auth::write_secret_file(&f"{root}/home/.claude/.credentials.json", &f"{{\"claudeAiOauth\":{{\"accessToken\":\"sk-ant-oat-OLD\",\"refreshToken\":\"rt-OLD\",\"expiresAt\":{expires_ms},\"scopes\":[\"user:inference\",\"user:profile\"],\"subscriptionType\":\"max\"}},\"borgClaudeSubscription\":{{\"accountUuid\":\"acct-test-1\",\"organizationUuid\":\"org-test-1\"}}}}") ?? ();
+}
+
+fn start_script(path: &str) -> (prov_router::Child, string) {
+    mut argv := string[];
+    argv.push("python3".to_string());
+    argv.push(path.to_string());
+    mut child := prov_router::spawn_child(&argv, b"")!;
+    line := child.read_line(20000) ?? "".to_string();
+    doc := prov_types::parse_json(line.bytes()) ?? json::Value::Null;
+    (child, prov_types::text_of(&doc, b"url"))
+}
+
+// Every request the mock provider saw.
+fn seen(mock: &str) -> json::Value[] {
+    req := prov_types::HttpRequest { method: "GET".to_string(), url: f"{mock}/_seen", headers: prov_types::Header[], body: "".to_string() };
+    mut out := json::Value[];
+    mut conn := prov_router::send(&req, &prov_router::default_limits()) ?? return out;
+    body := conn.read_body() ?? u8[];
+    conn.close();
+    doc := prov_types::parse_json(&body) ?? return out;
+    if let Some(list) = doc.get(b"seen") {
+        if let Some(items) = list.as_array() {
+            for it in items {
+                out.push(prov_types::json_clone(it));
+            }
+        }
+    }
+    out
+}
+
+fn text_at(v: &json::Value, key: &[u8]) -> string {
+    prov_types::text_of(v, key)
+}
+
+fn sub(v: &json::Value, key: &[u8]) -> json::Value {
+    match v.get(key) {
+        Some(x) => prov_types::json_clone(x),
+        None => json::Value::Null
+    }
+}
+
+fn last_of(v: &json::Value) -> string {
+    if let Some(items) = v.as_array() {
+        if items.len() > 0 {
+            return json::to_text(&items[items.len() - 1]);
+        }
+    }
+    "".to_string()
+}
+
+fn body_of(entry: &json::Value) -> json::Value {
+    prov_types::parse_json(text_at(entry, b"body").bytes()) ?? json::Value::Null
+}
+
+fn spin_idle(d: &mut rt_daemon::Daemon, si: u64, ms: u64) -> bool {
+    deadline := now() + ms;
+    while now() < deadline {
+        d.step(5);
+        if !d.session_busy(si) {
+            return true;
+        }
+    }
+    false
+}
+
+struct Journal {
+    thinking: string,
+    collapsed: bool,
+    timed: bool,
+    text: string
+}
+
+fn journal(d: &rt_daemon::Daemon, raw: &[u8]) -> Journal {
+    mut j := Journal { thinking: "".to_string(), collapsed: false, timed: false, text: "".to_string() };
+    u := borg_types::Uuid::from_slice(raw) ?? return j;
+    sid := borg_types::SessionId { uuid: u };
+    rows := rt_durable::restore_blocks(&d.store, &sid) ?? rt_durable::JournalBlock[];
+    for jb in &rows {
+        match &jb.block {
+            .Thinking(tb) => {
+                j.thinking = tb.text.bytes().text();
+                j.collapsed = tb.collapsed;
+                j.timed = match &tb.duration_ms { Some(x) => true, None => false };
+            },
+            .Markdown(m) => {
+                j.text.append(m);
+                j.text.append("\n");
+            },
+            .Notice(n) => {
+                j.text.append(&n.text);
+                j.text.append("\n");
+            },
+            _ => {}
+        }
+    }
+    j
+}
+
+// ---- 1: thinking, ultrathink, OAuth auto-refresh and key-billed lanes on the wire ---------------
+
+fn test_thinking(t: &mut Tally, mock: &str) {
+    root := tmp_root("think");
+    // Inside Claude's five-minute refresh skew: the next turn refreshes first.
+    write_claude_login(&root, prov_auth::now_ms() + 60000);
+    write_text(&f"{root}/cfg/agent.toml", "effort = \"high\"\n");
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.env.push(hdr("KIMI_API_KEY", "kimi-test-key"));
+    mut d := rt_daemon::Daemon::start(cfg)!;
+    raw := rt_daemon::new_uuid();
+    si := d.create_session(&raw, f"{root}/ws".bytes(), b"think", b"claude", b"claude-opus-5-5")!;
+    base := seen(mock).len();
+    d.submit_prompt(si, b"Please ultrathink about the rollout plan.", false);
+    check(t, spin_idle(&mut d, si, 20000), "thinking: ultrathink turn completed");
+    d.submit_prompt(si, b"And now a quick answer.", false);
+    check(t, spin_idle(&mut d, si, 20000), "thinking: second turn completed");
+    all := seen(mock);
+    mut token := json::Value[];
+    mut turns := json::Value[];
+    for k in all.len() {
+        if k < base {
+            continue;
+        }
+        path := text_at(&all[k], b"path");
+        if path == "/v1/oauth/token" {
+            token.push(prov_types::json_clone(&all[k]));
+        } else if path.starts_with("/v1/messages") {
+            turns.push(prov_types::json_clone(&all[k]));
+        }
+    }
+    check(t, (token.len() == 1) && contains(text_at(&token[0], b"body").bytes(), b"rt-OLD"), "oauth: the expiring login was refreshed once, with its refresh token");
+    check(t, turns.len() == 2, f"thinking: two Messages requests ({turns.len()})");
+    if turns.len() == 2 {
+        check(t, text_at(&turns[0], b"auth") == "Bearer sk-ant-oat-FRESH", "oauth: the turn bills the refreshed access token");
+        b0 := body_of(&turns[0]);
+        b1 := body_of(&turns[1]);
+        want_out := match prov_types::claude_caps(b"claude-opus-5-5") {
+            Some(c) => c.default_out,
+            None => 0
+        };
+        check(t, (want_out > 0) && ((prov_types::uint_of(&b0, b"max_tokens") ?? 0) == want_out), "thinking: max_tokens is the model's own output limit");
+        check(t, text_at(&sub(&b0, b"thinking"), b"type") == "adaptive", "thinking: adaptive thinking for claude-opus-5-5");
+        oc0 := sub(&b0, b"output_config");
+        check(t, text_at(&oc0, b"effort") == "xhigh", f"ultrathink: the keyword raised high to xhigh ({json::to_text(&oc0)})");
+        last0 := last_of(&sub(&b0, b"messages"));
+        check(t, contains(last0.bytes(), b"requesting deeper reasoning on this turn") && contains(last0.bytes(), b"ultrathink about the rollout"), f"ultrathink: the reminder rides beside the prompt ({last0})");
+        check(t, text_at(&sub(&b1, b"output_config"), b"effort") == "high", "ultrathink: the next turn is back at the session effort");
+        msgs1 := sub(&b1, b"messages");
+        check(t, !contains(last_of(&msgs1).bytes(), b"requesting deeper reasoning"), "ultrathink: a prompt without the keyword gets no reminder");
+        check(t, contains(json::to_text(&msgs1).bytes(), b"\"signature\":\"sig-parity\""), "thinking: the signed thinking block is replayed in history");
+    }
+    creds := read_text(&f"{root}/home/.claude/.credentials.json");
+    check(t, contains(creds.bytes(), b"rt-FRESH") && contains(creds.bytes(), b"sk-ant-oat-FRESH"), "oauth: the rotated login was saved");
+    j := journal(&d, &raw);
+    check(t, (j.thinking == "Weighing the options. Settled.") && j.collapsed && j.timed, f"thinking: a collapsed, timed Thinking block was committed ({j.thinking})");
+    check(t, contains(j.text.bytes(), b"Thought it through."), "thinking: the answer follows its thinking");
+
+    // A key-billed lane: Kimi through Chat Completions with its effort ladder.
+    kraw := rt_daemon::new_uuid();
+    ki := d.create_session(&kraw, f"{root}/ws".bytes(), b"kimi", b"kimi", b"kimi-k2")!;
+    kbase := seen(mock).len();
+    d.submit_prompt(ki, b"hello kimi", false);
+    check(t, spin_idle(&mut d, ki, 20000), "lanes: kimi turn completed");
+    kall := seen(mock);
+    mut chat := json::Value::Null;
+    for k in kall.len() {
+        if (k >= kbase) && text_at(&kall[k], b"path").starts_with("/v1/chat/completions") {
+            chat = prov_types::json_clone(&kall[k]);
+        }
+    }
+    check(t, text_at(&chat, b"auth") == "Bearer kimi-test-key", "lanes: kimi bills its own key");
+    chat_body := text_at(&chat, b"body");
+    check(t, text_at(&body_of(&chat), b"reasoning_effort") == "high", f"lanes: kimi takes the session effort on its ladder ({chat_body})");
+    check(t, contains(journal(&d, &kraw).text.bytes(), b"Chat lane says hi."), "lanes: the chat stream was rendered");
+
+    // A provider this daemon does not serve fails the turn instead of billing another lane.
+    nraw := rt_daemon::new_uuid();
+    ni := d.create_session(&nraw, f"{root}/ws".bytes(), b"none", b"nonesuch", b"x")!;
+    nbase := seen(mock).len();
+    d.submit_prompt(ni, b"hello", false);
+    spin_idle(&mut d, ni, 5000);
+    check(t, contains(journal(&d, &nraw).text.bytes(), b"provider `nonesuch` is not available") && (seen(mock).len() == nbase), "lanes: an unknown provider fails explicitly with no request sent");
+    d.shutdown();
+    rm_rf(root.bytes());
+}
+
+// ---- borg.control over the PQC tunnel ------------------------------------------------------------
+
+fn msg_hello() -> u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::HelloBuilder::init_root(&mut b)!;
+    m.set_proto_min(&mut b, 2)!;
+    m.set_proto_max(&mut b, 2)!;
+    m.set_platform(&mut b, borg_proto::Platform(borg_proto::PLATFORM_DESKTOP))!;
+    m.set_client_version(&mut b, b"parity")!;
+    b.finish(borg_proto::Kind::Hello.u8().u64())!;
+    b.bytes().copy()
+}
+
+fn invoke_frame(cmd: &[u8], action: &str, payload: &str, sid: &[u8]) -> u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::InvokeExtensionBuilder::init_root(&mut b)!;
+    m.set_client_cmd_id(&mut b, cmd)!;
+    m.set_extension_id(&mut b, b"borg.control")!;
+    m.set_action(&mut b, action.bytes())!;
+    m.set_payload(&mut b, payload.bytes())!;
+    if sid.len() == 16 {
+        m.set_session_id(&mut b, sid)!;
+    }
+    b.finish(borg_proto::Kind::InvokeExtension.u8().u64())!;
+    b.bytes().copy()
+}
+
+struct Ctl {
+    c: net_tunnel::TunnelClient,
+    identity: u64,
+    cctx: u64,
+    welcomed: bool
+}
+
+// A device connected over the daemon's direct TLS 1.3 listener with its provisioned identity.
+fn ctl_open(root: &str, d: &mut rt_daemon::Daemon) -> Ctl {
+    ca := f"{root}/direct-ca.pem";
+    fs::write(ca.bytes(), &d.tls_cert_pem) ?? ();
+    cctx := net_tunnel::tls_client_ctx(ca.bytes(), b"")!;
+    mut raw := fs::read(f"{root}/cfg/device.key".bytes()) ?? u8[];
+    mut h := ffi_crypto::PtrOut { val: 0 };
+    unsafe {
+        ffi_crypto::borg_identity_deserialize_private(&raw, &mut h);
+    }
+    for i in raw.len() {
+        raw[i] = 0;
+    }
+    keys := net_tunnel::ClientKeys { suite: ffi_crypto::BORG_SUITE_STANDARD, identity: h.val, psk: fs::read(f"{root}/cfg/psk".bytes()) ?? u8[], server_public: fs::read(f"{root}/cfg/host.pub".bytes()) ?? u8[], host_id: u8[], root_sha256: u8[] };
+    c := net_tunnel::TunnelClient::connect(f"127.0.0.1:{d.direct_port()}".bytes(), cctx, b"127.0.0.1", &keys, 3000)!;
+    mut ctl := Ctl { c: c, identity: h.val, cctx: cctx, welcomed: false };
+    mut deadline := now() + 10000;
+    while !ctl.c.link.tunnel.established() && !ctl.c.link.closed && (now() < deadline) {
+        ctl.c.step();
+        d.step(5);
+    }
+    ctl.c.tunnel().send(0, borg_proto::Kind::Hello.u8().u64(), 0, msg_hello()) ?? ();
+    deadline = now() + 5000;
+    while !ctl.welcomed && (now() < deadline) {
+        ctl.c.step();
+        d.step(5);
+        while let Some(f) = ctl.c.tunnel().recv() {
+            if f.kind.u64() == borg_proto::Kind::Welcome.u8().u64() {
+                ctl.welcomed = true;
+            }
+        }
+    }
+    ctl
+}
+
+fn ctl_close(ctl: &mut Ctl) {
+    ctl.c.close();
+    unsafe {
+        ffi_crypto::borg_identity_free(ctl.identity);
+    }
+    net_tunnel::tls_client_ctx_free(ctl.cctx);
+}
+
+// A BlobChunkEvt of transfer `cmd`: its data and the transfer's total length.
+fn chunk_of(lane: u64, payload: &[u8], cmd: &[u8]) -> (u8[], u64)? {
+    m := borg_proto::BlobChunkEvt::decode(lane, payload) ?? return None;
+    if m.transfer_id() != cmd {
+        return None;
+    }
+    Some((m.data().copy(), m.total_len()))
+}
+
+// The status of the CommandAck for `cmd`.
+fn ack_of(lane: u64, payload: &[u8], cmd: &[u8]) -> u16? {
+    m := borg_proto::CommandAck::decode(lane, payload) ?? return None;
+    if m.client_cmd_id() != cmd {
+        return None;
+    }
+    Some(m.status().u16())
+}
+
+// One `borg.control` call: the answer reassembled from BlobChunkEvt frames, and its CommandAck.
+fn control(ctl: &mut Ctl, d: &mut rt_daemon::Daemon, t: &mut Tally, action: &str, payload: &str, sid: &[u8]) -> json::Value {
+    cmd := rt_daemon::new_uuid();
+    ctl.c.tunnel().send(1, borg_proto::Kind::InvokeExtension.u8().u64(), 0, invoke_frame(&cmd, action, payload, sid)) ?? ();
+    mut data := u8[];
+    mut total: u64 = 0;
+    mut chunked := false;
+    mut acked := false;
+    mut status: u16 = 0;
+    deadline := now() + 20000;
+    while (now() < deadline) && !(acked && chunked && (data.len() >= total)) {
+        ctl.c.step();
+        d.step(5);
+        while let Some(f) = ctl.c.tunnel().recv() {
+            k := f.kind.u64();
+            if k == borg_proto::Kind::BlobChunkEvt.u8().u64() {
+                if let Some(c) = chunk_of(f.lane.u64(), &f.payload, &cmd) {
+                    (part, len) := c;
+                    data.append(&part);
+                    total = len;
+                    chunked = true;
+                }
+            } else if k == borg_proto::Kind::CommandAck.u8().u64() {
+                if let Some(s) = ack_of(f.lane.u64(), &f.payload, &cmd) {
+                    acked = true;
+                    status = s;
+                }
+            }
+        }
+    }
+    check(t, acked && (status == borg_proto::ACK_STATUS_ACCEPTED) && chunked, f"control: {action} answered and acked Accepted");
+    prov_types::parse_json(&data) ?? json::Value::Null
+}
+
+// A call expected to succeed: its `result`.
+fn control_ok(ctl: &mut Ctl, d: &mut rt_daemon::Daemon, t: &mut Tally, action: &str, payload: &str, sid: &[u8]) -> json::Value {
+    v := control(ctl, d, t, action, payload, sid);
+    check(t, rt_daemon::jget_bool(&v, b"ok"), &f"control: {action} ok ({json::to_text(&v)})");
+    sub(&v, b"result")
+}
+
+fn lane_of(lanes: &json::Value, id: &[u8]) -> json::Value {
+    if let Some(items) = lanes.as_array() {
+        for l in items {
+            if prov_types::text_of(l, b"lane").bytes() == id {
+                return prov_types::json_clone(l);
+            }
+        }
+    }
+    json::Value::Null
+}
+
+struct Rpc {
+    fd: i64,
+    buf: u8[]
+}
+
+fn rpc_open(sock: &str) -> Rpc {
+    p := cstring(sock.bytes());
+    mut fd := ffi_sys::FdOut { val: -1 };
+    unsafe {
+        ffi_sys::borg_ipc_connect(p.cstr(), &mut fd);
+        ffi_sys::borg_ipc_set_nonblocking(fd.val, 1);
+    }
+    Rpc { fd: fd.val, buf: u8[] }
+}
+
+fn rpc_close(r: &Rpc) {
+    unsafe {
+        ffi_sys::borg_fd_close(r.fd);
+    }
+}
+
+// One line-JSON-RPC call on borgd.sock (the same `rpc_call` as borg.control).
+fn rpc(r: &mut Rpc, d: &mut rt_daemon::Daemon, id: u64, method: &str, params: &str) -> json::Value {
+    line := f"{{\"id\":{id},\"method\":\"{method}\",\"params\":{params}}}\n";
+    unsafe {
+        ffi_sys::borg_tty_write_all(r.fd, line.bytes());
+    }
+    deadline := now() + 10000;
+    mut chunk := u8[0; 65536];
+    while now() < deadline {
+        d.step(5);
+        s := net_tunnel::TcpStream { fd: r.fd.wrap_i32() };
+        rd := s.read(&mut chunk);
+        if rd.st == .Ok {
+            r.buf.append(&chunk[..rd.n]);
+        }
+        loop {
+            mut nl: u64 = 0;
+            mut found := false;
+            for k, b in &r.buf {
+                if b == 10 {
+                    nl = k;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                break;
+            }
+            one := r.buf[..nl].copy();
+            r.buf = r.buf[nl + 1..].copy();
+            v := prov_types::parse_json(&one) ?? continue;
+            if rt_daemon::jget_u64(&v, b"id", 0) == id {
+                return v;
+            }
+        }
+    }
+    json::Value::Null
+}
+
+fn test_control(t: &mut Tally, mock: &str) {
+    root := tmp_root("control");
+    write_claude_login(&root, prov_auth::now_ms() + 86400000);
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.listen = "127.0.0.1:0".to_string();
+    cfg.ephemeral_tls = true;
+    mut d := rt_daemon::Daemon::start(cfg)!;
+    raw := rt_daemon::new_uuid();
+    si := d.create_session(&raw, f"{root}/ws".bytes(), b"control", b"claude", b"claude-opus-5-5")!;
+    mut ctl := ctl_open(&root, &mut d);
+    check(t, ctl.welcomed, "control: device welcomed over the direct tunnel");
+    none := u8[];
+
+    s := control_ok(&mut ctl, &mut d, t, "settings.get", "", &raw);
+    check(t, (text_at(&s, b"provider") == "claude") && (text_at(&s, b"model") == "claude-opus-5-5") && (sub(&s, b"efforts").len() == 5), "settings.get: the envelope's session names provider, model and efforts");
+    check(t, (rt_daemon::jget_bool(&s, b"fast_offered")) && !rt_daemon::jget_bool(&s, b"effort_optional") && (rt_daemon::jget_u64(&s, b"access", 9) == 1), "settings.get: speed, mandatory thinking and access");
+    check(t, (sub(&s, b"lanes").len() == 11) && rt_daemon::jget_bool(&s, b"has_any_credentials"), "settings.get: eleven lanes and the Claude login");
+    check(t, (sub(&s, b"colours").len() == 4) && (rt_daemon::jget_u64(&s, b"refresh_fps", 0) == 120) && (text_at(&sub(&s, b"capture"), b"mode") == "auto") && s.get(b"utc_offset_s").is_some() && sub(&s, b"dictation").get(b"missing").is_some(), "settings.get: appearance, capture, dictation and clock");
+    check(t, (text_at(&s, b"mcp_summary") == "No MCP servers configured") && (text_at(&s, b"lsp_summary").len() > 0) && contains(text_at(&s, b"remote_summary").bytes(), b"paired device"), "settings.get: service summaries");
+
+    e := control_ok(&mut ctl, &mut d, t, "settings.set", "{\"key\":\"effort\",\"value\":\"max\"}", &raw);
+    check(t, (text_at(&e, b"effort") == "max") && (d.settings.prefs.effort == "max") && contains(read_text(&f"{root}/cfg/agent.toml").bytes(), b"effort = \"max\""), "settings.set: the session and agent.toml take the effort");
+    st := control_ok(&mut ctl, &mut d, t, "settings.set", "{\"key\":\"response_streaming\",\"value\":\"token\"}", &none);
+    check(t, rt_daemon::jget_bool(&st, b"streaming_word"), "settings.set: the screen's alias lands on streaming_word");
+    a := control_ok(&mut ctl, &mut d, t, "settings.set", "{\"key\":\"access\",\"value\":0}", &raw);
+    check(t, rt_daemon::jget_u64(&a, b"access", 9) == 0, "settings.set: full access for the session");
+    bad := control(&mut ctl, &mut d, t, "settings.set", "{\"key\":\"refresh_fps\",\"value\":\"0\"}", &none);
+    check(t, !rt_daemon::jget_bool(&bad, b"ok") && contains(text_at(&bad, b"error").bytes(), b"refresh_fps"), "settings.set: an invalid value is refused with its key");
+    p := control_ok(&mut ctl, &mut d, t, "settings.set_pinned_models", "{\"models\":[\"claude-opus-5-5\",\"gpt-6-sol\"]}", &none);
+    check(t, sub(&p, b"pinned_models").len() == 2, "settings: pinned models persisted");
+    fb := control_ok(&mut ctl, &mut d, t, "settings.set_fallback_chain", "{\"models\":[\"claude-opus-5-5@max\",\"gpt-6-sol@xhigh\"]}", &none);
+    check(t, (sub(&fb, b"fallback_chain").len() == 2) && rt_daemon::jget_bool(&fb, b"fallback_editable"), "settings: fallback chain persisted");
+    hp := control_ok(&mut ctl, &mut d, t, "settings.set_helper", "{\"kind\":\"commit\",\"model\":\"claude-haiku-5-5\",\"effort\":\"low\"}", &none);
+    check(t, (text_at(&sub(&hp, b"commit"), b"model") == "claude-haiku-5-5") && (text_at(&sub(&hp, b"commit"), b"effort") == "low"), "settings: the commit helper route");
+
+    k := control_ok(&mut ctl, &mut d, t, "accounts.add_key", "{\"lane\":\"openrouter\",\"account\":\"work\",\"api_key\":\"sk-or-test-1234567890\"}", &none);
+    orl := lane_of(&sub(&k, b"lanes"), b"openrouter");
+    check(t, contains(json::to_text(&orl).bytes(), b"\"name\":\"work\",\"active\":true"), f"accounts: the OpenRouter key is connected and active ({json::to_text(&orl)})");
+    cp := control_ok(&mut ctl, &mut d, t, "accounts.custom_provider.save", "{\"id\":\"myco\",\"name\":\"MyCo\",\"base_url\":\"https://api.myco.dev/v1\",\"api_key\":\"sk-myco-0123456789abcdef\",\"key_name\":\"work\",\"models\":[{\"id\":\"m1\",\"context_window\":1000}]}", &none);
+    cps := json::to_text(&sub(&cp, b"custom_providers"));
+    check(t, contains(cps.bytes(), b"\"masked\":\"sk-...cdef\"") && contains(cps.bytes(), b"\"context_window\":1000") && !contains(cps.bytes(), b"0123456789"), f"accounts: custom provider saved with a masked key ({cps})");
+    check(t, !contains(read_text(&f"{root}/cfg/agent.toml").bytes(), b"sk-myco") && contains(read_text(&f"{root}/home/.borg/credentials.json").bytes(), b"sk-myco-0123456789abcdef"), "accounts: the custom key lives in the credential store, not agent.toml");
+    ck := control_ok(&mut ctl, &mut d, t, "accounts.custom_key.add", "{\"provider_id\":\"myco\",\"name\":\"alt\",\"api_key\":\"sk-myco-alt-9999999999\"}", &none);
+    check(t, contains(json::to_text(&ck).bytes(), b"\"name\":\"alt\",\"active\":true"), "accounts: a second custom key becomes active");
+    control(&mut ctl, &mut d, t, "accounts.custom_key.switch", "{\"provider_id\":\"myco\",\"name\":\"work\"}", &none);
+    cr := control_ok(&mut ctl, &mut d, t, "accounts.custom_key.remove", "{\"provider_id\":\"myco\",\"name\":\"alt\"}", &none);
+    check(t, contains(json::to_text(&cr).bytes(), b"\"name\":\"work\",\"active\":true") && !contains(json::to_text(&cr).bytes(), b"\"alt\""), "accounts: switching and removing custom keys");
+    sg := control_ok(&mut ctl, &mut d, t, "accounts.strategy", "{\"lane\":\"claude\",\"strategy\":\"manual\"}", &none);
+    check(t, text_at(&lane_of(&sub(&sg, b"lanes"), b"claude"), b"strategy") == "manual", "accounts: the switching strategy");
+
+    ls := control_ok(&mut ctl, &mut d, t, "login.start", "{\"lane\":\"claude\"}", &none);
+    first := json::to_text(&sub(&ls, b"events"));
+    check(t, rt_daemon::jget_bool(&ls, b"started") && contains(first.bytes(), b"\"type\":\"url\"") && contains(first.bytes(), b"\"url\":\"https://"), f"login: Claude sign-in shows its link ({first})");
+    lp := control_ok(&mut ctl, &mut d, t, "login.poll", "", &none);
+    check(t, rt_daemon::jget_bool(&lp, b"active") && (text_at(&lp, b"lane") == "claude"), "login: the sign-in is active");
+    control_ok(&mut ctl, &mut d, t, "login.cancel", "", &none);
+    lp2 := control_ok(&mut ctl, &mut d, t, "login.poll", "", &none);
+    check(t, !rt_daemon::jget_bool(&lp2, b"active") && contains(json::to_text(&lp2).bytes(), b"\"type\":\"cancelled\""), "login: cancelled");
+    kl := control(&mut ctl, &mut d, t, "login.start", "{\"lane\":\"openrouter\"}", &none);
+    check(t, !rt_daemon::jget_bool(&kl, b"ok") && contains(text_at(&kl, b"error").bytes(), b"key"), "login: key lanes are not signed into");
+
+    u := control_ok(&mut ctl, &mut d, t, "usage.fetch", "{\"lane\":\"claude\"}", &none);
+    cl_usage := json::to_text(&lane_of(&sub(&u, b"lanes"), b"claude"));
+    check(t, contains(cl_usage.bytes(), b"\"usage\":{\"five_hour\":{\"utilization\":"), "usage: live Claude usage joins accounts.list");
+    check(t, contains(cl_usage.bytes(), b"\"windows\":[{\"label\":\"5-hour\",\"used_percent\":42,") && contains(cl_usage.bytes(), b"\"banked_count\":1"), f"usage: normalized TUI windows and banked resets ({cl_usage})");
+    rr := control_ok(&mut ctl, &mut d, t, "usage.redeem_reset", "{\"lane\":\"claude\"}", &none);
+    check(t, rr.get(b"lanes").is_some(), "usage.redeem_reset: TUI call without explicit program redeems usable banked grant");
+
+    de := control_ok(&mut ctl, &mut d, t, "dictation.ensure", "", &none);
+    check(t, de.get(b"ready").is_some() && de.get(b"accel").is_some() && de.get(b"gpu").is_some() && de.get(b"hotkey").is_some() && !rt_daemon::jget_bool(&de, b"enabled"), "dictation.ensure: the shared contract");
+    di := control_ok(&mut ctl, &mut d, t, "dictation.install", "{\"backend\":\"parakeet\",\"model\":\"parakeet-tdt\"}", &none);
+    check(t, rt_daemon::jget_bool(&di, b"enabled") && (text_at(&di, b"model") == "parakeet-tdt") && contains(read_text(&f"{root}/cfg/agent.toml").bytes(), b"[dictation]\nenabled = true"), "dictation.install: persisted and enabled");
+
+    rs := control_ok(&mut ctl, &mut d, t, "remote.status", "", &none);
+    check(t, (text_at(&rs, b"host_id") == net_tunnel::hex(&d.keys.host_id).text()) && (rt_daemon::jget_u64(&rs, b"direct_port", 0) == d.direct_port()), "remote.status: host and listener");
+    lsp := control_ok(&mut ctl, &mut d, t, "lsp.status", "", &none);
+    check(t, sub(&lsp, b"supported").len() == 17, "lsp.status: supported servers");
+    unknown := control(&mut ctl, &mut d, t, "no.such", "", &none);
+    check(t, !rt_daemon::jget_bool(&unknown, b"ok") && contains(text_at(&unknown, b"error").bytes(), b"unknown method"), "control: unknown methods answer an error");
+
+    // The same calls on the local JSON-RPC socket.
+    mut r := rpc_open(&f"{root}/run/borgd.sock");
+    gs := rpc(&mut r, &mut d, 1, "settings.get", &f"{{\"session_id\":\"{rt_daemon::uuid_text(&raw)}\"}}");
+    check(t, (text_at(&sub(&gs, b"result"), b"effort") == "max") && rt_daemon::jget_bool(&sub(&gs, b"result"), b"streaming_word"), "rpc: settings.get over borgd.sock");
+    rpc_close(&r);
+    ctl_close(&mut ctl);
+    d.shutdown();
+
+    // Settings survive a restart: the session keeps its effort and access.
+    mut d2 := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
+    mut r2 := rpc_open(&f"{root}/run/borgd.sock");
+    g2 := sub(&rpc(&mut r2, &mut d2, 2, "settings.get", &f"{{\"session_id\":\"{rt_daemon::uuid_text(&raw)}\"}}"), b"result");
+    check(t, (text_at(&g2, b"effort") == "max") && (rt_daemon::jget_u64(&g2, b"access", 9) == 0) && (sub(&g2, b"pinned_models").len() == 2), "settings: session and agent.toml settings survive a restart");
+    rpc_close(&r2);
+    d2.shutdown();
+    rm_rf(root.bytes());
+}
+
+// ---- MCP host and the native LSP pool ------------------------------------------------------------
+
+fn has_tool(d: &rt_daemon::Daemon, name: &str) -> bool {
+    for n in &d.tool_names() {
+        if n == name {
+            return true;
+        }
+    }
+    false
+}
+
+fn server_row(status: &json::Value, name: &str) -> json::Value {
+    if let Some(list) = status.get(b"servers") {
+        if let Some(items) = list.as_array() {
+            for s in items {
+                if prov_types::text_of(s, b"name") == name {
+                    return prov_types::json_clone(s);
+                }
+            }
+        }
+    }
+    json::Value::Null
+}
+
+fn test_mcp_lsp(t: &mut Tally, mock: &str) {
+    root := tmp_root("mcp");
+    server := f"{root}/fake_mcp.py";
+    write_text(&server, FAKE_MCP);
+    // The fake language server answers as `gopls`; python3 stays reachable for its shebang.
+    fs::create_dir_all(f"{root}/bin".bytes()) ?? ();
+    gopls := cstring(f"{root}/bin/gopls".bytes());
+    unsafe {
+        ffi_sys::borg_fs_write_atomic(gopls.cstr(), FAKE_LSP.bytes(), 493);
+    }
+    old_path := get_env(b"PATH");
+    set_env("PATH", f"{root}/bin:{old_path}".bytes());
+    write_text(&f"{root}/cfg/agent.toml", &f"[extensions]\nallow_project_mcp = true\n\n[mcp.fake]\ncommand = \"python3\"\nargs = [\"{server}\"]\n");
+    write_text(&f"{root}/ws/.borg/mcp.json", &f"{{\"mcpServers\": {{\"proj\": {{\"command\": \"python3\", \"args\": [\"{server}\"]}}}}}}");
+    write_text(&f"{root}/ws/go/go.mod", "module x\n");
+    write_text(&f"{root}/ws/go/main.go", "package main\nfunc main() {}\n");
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.permission = .FullAccess;
+    mut d := rt_daemon::Daemon::start(cfg)!;
+    check(t, has_tool(&d, "mcp__fake__echo") && has_tool(&d, "mcp__proj__echo"), "mcp: agent.toml and .borg/mcp.json servers expose their tools to the model");
+    check(t, has_tool(&d, "lsp_hover") && has_tool(&d, "lsp_workspace_symbols") && has_tool(&d, "list_instances") && has_tool(&d, "followup_task") && has_tool(&d, "get_message_status"), "tools: LSP and peer tools are offered");
+    raw := rt_daemon::new_uuid();
+    si := d.create_session(&raw, f"{root}/ws".bytes(), b"mcp", b"", b"")!;
+    (ok, out) := d.dispatch_tool(si, b"mcp__fake__echo", b"{\"text\":\"hi\"}");
+    check(t, ok && contains(out.bytes(), b"echo:hi"), f"mcp: a model call reaches the stdio server ({out})");
+    (cok, cout) := d.dispatch_tool(si, b"python", b"{\"code\":\"r = borg.mcp('mcp__fake__echo', {'text': 'from cell'})\\nnames = sorted(x['name'] for x in borg.mcp_tools())\\nl = borg.lsp_status()\\n[r['content'][0]['text'], names, len(l['supported_servers'])]\"}");
+    check(t, cok && contains(cout.bytes(), b"echo:from cell") && contains(cout.bytes(), b"mcp__proj__echo") && contains(cout.bytes(), b"17"), f"mcp: Code Mode borg.mcp / borg.mcp_tools / borg.lsp_status ({cout})");
+
+    mut r := rpc_open(&f"{root}/run/borgd.sock");
+    st := sub(&rpc(&mut r, &mut d, 1, "mcp.status", "{}"), b"result");
+    fake := server_row(&st, "fake");
+    check(t, rt_daemon::jget_bool(&fake, b"connected") && (rt_daemon::jget_u64(&fake, b"tool_count", 0) == 1) && (text_at(&fake, b"transport") == "stdio"), f"mcp.status: the server is connected ({json::to_text(&st)})");
+    added := sub(&rpc(&mut r, &mut d, 2, "mcp.add", "{\"name\":\"web\",\"transport\":\"http\",\"url\":\"https://mcp.example.com\"}"), b"result");
+    web := server_row(&added, "web");
+    check(t, (text_at(&web, b"transport") == "http") && !rt_daemon::jget_bool(&web, b"connected") && contains(text_at(&web, b"error").bytes(), b"not supported"), "mcp.add: an http server is persisted and reported, not silently dropped");
+    check(t, contains(read_text(&f"{root}/cfg/agent.toml").bytes(), b"[mcp.web]"), "mcp.add: written to agent.toml");
+    removed := sub(&rpc(&mut r, &mut d, 3, "mcp.remove", "{\"name\":\"web\"}"), b"result");
+    check(t, (server_row(&removed, "web").get(b"name").is_none()) && !contains(read_text(&f"{root}/cfg/agent.toml").bytes(), b"[mcp.web]"), "mcp.remove: gone from status and agent.toml");
+    reloaded := sub(&rpc(&mut r, &mut d, 4, "mcp.reload", "{}"), b"result");
+    check(t, rt_daemon::jget_bool(&server_row(&reloaded, "proj"), b"connected"), "mcp.reload: servers come back");
+
+    (dok, dout) := d.dispatch_tool(si, b"lsp_diagnostics", b"{\"path\":\"go/main.go\"}");
+    check(t, dok && contains(dout.bytes(), b"package main"), f"lsp: diagnostics from the fake server ({dout})");
+    (hok, hout) := d.dispatch_tool(si, b"lsp_hover", b"{\"path\":\"go/main.go\",\"line\":2,\"character\":6}");
+    check(t, hok && contains(hout.bytes(), b"hover 1:5"), f"lsp: hover at a one-based position ({hout})");
+    (sok, sout) := d.dispatch_tool(si, b"lsp_document_symbols", b"{\"path\":\"go/main.go\"}");
+    check(t, sok && contains(sout.bytes(), b"\"name\":\"main\""), "lsp: document symbols");
+    (wok, wout) := d.dispatch_tool(si, b"lsp_workspace_symbols", b"{\"query\":\"foo\"}");
+    check(t, wok && contains(wout.bytes(), b"foo-gopls"), "lsp: workspace symbols");
+    ls := sub(&rpc(&mut r, &mut d, 5, "lsp.status", "{}"), b"result");
+    check(t, (sub(&ls, b"servers").len() == 1) && contains(text_at(&ls, b"summary").bytes(), b"1 language server"), f"lsp.status: one running server ({json::to_text(&ls)})");
+    rel := sub(&rpc(&mut r, &mut d, 6, "lsp.release_idle", "{\"idle_seconds\":0}"), b"result");
+    check(t, (rt_daemon::jget_u64(&rel, b"released", 0) == 1) && (sub(&sub(&rel, b"status"), b"servers").len() == 0), "lsp.release_idle: the idle server is stopped");
+    off := sub(&rpc(&mut r, &mut d, 7, "settings.set", "{\"key\":\"lsp.enabled\",\"value\":\"false\"}"), b"result");
+    check(t, !has_tool(&d, "lsp_hover") && (text_at(&off, b"lsp_summary") == "Language servers are off"), "lsp: [lsp] enabled = false withdraws the tools");
+    rpc_close(&r);
+    d.shutdown();
+    set_env("PATH", old_path.bytes());
+    rm_rf(root.bytes());
+}
+
+// ---- two daemons: PeerManager discovery and messaging ----------------------------------------------
+
+fn free_port() -> u64 {
+    mut l := net_tunnel::TcpListener::bind(b"127.0.0.1:0")!;
+    p := l.port;
+    l.close();
+    p
+}
+
+fn instances_of(d: &mut rt_daemon::Daemon, si: u64) -> string {
+    (ok, out) := d.dispatch_tool(si, b"list_instances", b"{}");
+    if ok {
+        return out;
+    }
+    "".to_string()
+}
+
+fn test_peers(t: &mut Tally, mock: &str) {
+    root_b := tmp_root("peer-b");
+    root_a := tmp_root("peer-a");
+    mut cfg_b := daemon_cfg(&root_b, mock);
+    cfg_b.listen = f"127.0.0.1:{free_port()}";
+    cfg_b.ephemeral_tls = true;
+    cfg_b.env.push(hdr("ANTHROPIC_API_KEY", "sk-ant-api-peer"));
+    mut b := rt_daemon::Daemon::start(cfg_b)!;
+    ca := f"{root_b}/direct-ca.pem";
+    fs::write(ca.bytes(), &b.tls_cert_pem) ?? ();
+    mut cfg_a := daemon_cfg(&root_a, mock);
+    cfg_a.relay_ca = ca;
+    mut a := rt_daemon::Daemon::start(cfg_a)!;
+    braw := rt_daemon::new_uuid();
+    bi := b.create_session(&braw, f"{root_b}/ws".bytes(), b"peer-b-session", b"claude", b"claude-opus-5-5")!;
+    bkey := rt_daemon::uuid_text(&braw);
+    araw := rt_daemon::new_uuid();
+    ai := a.create_session(&araw, f"{root_a}/ws".bytes(), b"peer-a-session", b"claude", b"claude-opus-5-5")!;
+
+    uri := b.create_pairing_uri(b"", 600)!;
+    mut ra := rpc_open(&f"{root_a}/run/borgd.sock");
+    en := rpc(&mut ra, &mut a, 1, "remote.enroll", &f"{{\"pair_uri\":\"{uri.uri}\",\"name\":\"host-b\"}}");
+    bhost := net_tunnel::hex(&b.keys.host_id).text();
+    check(t, text_at(&sub(&en, b"result"), b"host_id") == bhost, f"remote.enroll: the pairing URI names host B ({json::to_text(&en)})");
+    mut seen_b := false;
+    deadline := now() + 20000;
+    while !seen_b && (now() < deadline) {
+        for k in 20 {
+            a.step(5);
+            b.step(5);
+        }
+        seen_b = contains(instances_of(&mut a, ai).bytes(), bkey.bytes());
+    }
+    check(t, seen_b, "peers: A pairs with B and discovers B's session through list_instances");
+    listing := instances_of(&mut a, ai);
+    check(t, contains(listing.bytes(), bhost.bytes()) && contains(listing.bytes(), b"peer-b-session"), "peers: the peer row names its host and title");
+    check(t, b.devices.len() == 2, "peers: B registered A as a paired device");
+
+    (sok, sout) := a.dispatch_tool(ai, b"send_message", f"{{\"target\":\"participant:{bkey}\",\"message\":\"hello from A\",\"wake\":false}}".bytes());
+    check(t, sok && contains(sout.bytes(), b"\"peer\":true"), f"peers: send_message to participant:<id> goes through the peer outbox ({sout})");
+    msg_id := text_at(&(prov_types::parse_json(sout.bytes()) ?? json::Value::Null), b"message_id");
+    mut inbox := "".to_string();
+    deadline2 := now() + 15000;
+    while !contains(inbox.bytes(), b"hello from A") && (now() < deadline2) {
+        for k in 20 {
+            a.step(5);
+            b.step(5);
+        }
+        (iok, iout) := b.dispatch_tool(bi, b"list_unread_team_messages", b"{}");
+        inbox = iout;
+    }
+    check(t, contains(inbox.bytes(), b"hello from A") && !b.session_busy(bi), f"peers: B admits the message to its session's inbox without waking it ({inbox})");
+    mut state := "".to_string();
+    deadline3 := now() + 10000;
+    while (now() < deadline3) && (state != "admitted") && (state != "acknowledged") {
+        a.step(5);
+        b.step(5);
+        (gok, gout) := a.dispatch_tool(ai, b"get_message_status", f"{{\"message_id\":\"{msg_id}\"}}".bytes());
+        if contains(gout.bytes(), b"\"state\":\"admitted\"") {
+            state = "admitted".to_string();
+        } else if contains(gout.bytes(), b"\"state\":\"acknowledged\"") {
+            state = "acknowledged".to_string();
+        }
+    }
+    check(t, state.len() > 0, "peers: get_message_status shows B durably admitted it");
+
+    before := b.turns_completed;
+    (fok, fout) := a.dispatch_tool(ai, b"followup_task", f"{{\"target\":\"participant:{bkey}\",\"message\":\"please run the suite\"}}".bytes());
+    check(t, fok, f"peers: followup_task queued ({fout})");
+    deadline4 := now() + 20000;
+    while (b.turns_completed == before) && (now() < deadline4) {
+        a.step(5);
+        b.step(5);
+    }
+    spin_idle(&mut b, bi, 10000);
+    check(t, (b.turns_completed > before) && contains(journal(&b, &braw).text.bytes(), b"please run the suite"), "peers: followup_task wakes the peer session's turn");
+
+    pr := sub(&rpc(&mut ra, &mut a, 2, "remote.peers", "{}"), b"result");
+    check(t, contains(json::to_text(&sub(&pr, b"peers")).bytes(), b"\"online\":true") && contains(json::to_text(&pr).bytes(), bkey.bytes()), "remote.peers: the online host and its instances");
+    sy := sub(&rpc(&mut ra, &mut a, 3, "remote.sync", "{\"send_pending\":true}"), b"result");
+    check(t, rt_daemon::jget_u64(&sy, b"inbox_synced", 0) == 1, f"remote.sync: the online peer is asked for its directory ({json::to_text(&sy)})");
+    rs := sub(&rpc(&mut ra, &mut a, 4, "remote.status", "{}"), b"result");
+    summary := text_at(&rs, b"summary");
+    check(t, contains(summary.bytes(), b"1/1 peer host(s) online"), f"remote.status: peer summary ({summary})");
+    rpc_close(&ra);
+
+    mut ra2 := rpc_open(&f"{root_a}/run/borgd.sock");
+    bhost := net_tunnel::hex(&b.keys.host_id).text();
+    up := rpc(&mut ra2, &mut a, 5, "remote.unpair", &f"{{\"peer_id\":\"{bhost}\"}}");
+    check(t, rt_daemon::jget_bool(&sub(&up, b"result"), b"ok") && (text_at(&sub(&up, b"result"), b"removed") == bhost), "remote.unpair: A removes enrolled peer B");
+    rs2 := sub(&rpc(&mut ra2, &mut a, 6, "remote.status", "{}"), b"result");
+    check(t, !contains(text_at(&rs2, b"summary").bytes(), b"1/1 peer host"), "remote.unpair: peer removed from remote.status");
+    rpc_close(&ra2);
+
+    mut rb := rpc_open(&f"{root_b}/run/borgd.sock");
+    ahost := net_tunnel::hex(&a.keys.host_id).text();
+    un := rpc(&mut rb, &mut b, 1, "remote.unpair", &f"{{\"device_id\":\"{ahost}\"}}");
+    check(t, rt_daemon::jget_bool(&sub(&un, b"result"), b"ok") && (b.devices.len() == 1), "remote.unpair: B revokes A's device");
+    rpc_close(&rb);
+    a.shutdown();
+    b.shutdown();
+    rm_rf(root_a.bytes());
+    rm_rf(root_b.bytes());
+}
+
+fn main() -> u64 {
+    net_tunnel::ignore_sigpipe();
+    mut t := Tally { passed: 0, failed: 0 };
+    scratch := f"/tmp/borg2-parity-{rt_daemon::self_pid()}";
+    rm_rf(scratch.bytes());
+    fs::create_dir_all(scratch.bytes()) ?? ();
+    provider := f"{scratch}/provider.py";
+    write_text(&provider, PROVIDER_PY);
+    (child, mock) := start_script(&provider);
+    mut mc := child;
+    check(&mut t, mock.len() > 0, "mock provider started");
+    test_thinking(&mut t, &mock);
+    test_control(&mut t, &mock);
+    test_mcp_lsp(&mut t, &mock);
+    test_peers(&mut t, &mock);
+    mc.close(2000);
+    rm_rf(scratch.bytes());
+    println(f"daemon_parity_test: {t.passed} passed, {t.failed} failed");
+    if t.failed != 0 {
+        return 1;
+    }
+    0
+}
+
+const PROVIDER_PY: string = "import json, sys, threading, http.server
+seen = []
+def sse(events):
+    return ''.join('event: %s\\ndata: %s\\n\\n' % (n, json.dumps(d)) for n, d in events).encode()
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    def log_message(self, *a):
+        pass
+    def send_body(self, code, ctype, data):
+        self.send_response(code)
+        self.send_header('content-type', ctype)
+        self.send_header('content-length', str(len(data)))
+        self.send_header('connection', 'close')
+        self.end_headers()
+        self.wfile.write(data)
+    def reply(self, code, obj):
+        self.send_body(code, 'application/json', json.dumps(obj).encode())
+    def note(self, method, body):
+        seen.append({'method': method, 'path': self.path, 'body': body, 'auth': self.headers.get('authorization') or self.headers.get('x-api-key') or ''})
+    def do_GET(self):
+        if self.path == '/_seen':
+            return self.reply(200, {'seen': seen})
+        self.note('GET', '')
+        if self.path.startswith('/api/oauth/usage'):
+            return self.reply(200, {'five_hour': {'utilization': 42.0, 'resets_at': '2030-01-01T00:00:00Z'}, 'cedar_ember': {'next_grant_id': 'grant-1', 'grants': [{'id': 'grant-1', 'resets_left': 1, 'ends_at': '2030-01-01T00:00:00Z', 'clears': ['five_hour'], 'usable_now': True}]}})
+        return self.reply(404, {'error': 'no route'})
+    def do_POST(self):
+        n = int(self.headers.get('content-length') or 0)
+        raw = self.rfile.read(n).decode()
+        self.note('POST', raw)
+        if self.path == '/v1/oauth/token':
+            return self.reply(200, {'access_token': 'sk-ant-oat-FRESH', 'refresh_token': 'rt-FRESH', 'expires_in': 7200, 'scope': 'user:profile user:inference'})
+        if self.path.endswith('/reset_rate_limits'):
+            body = json.loads(raw)
+            if body.get('program') == 'cedar_ember' and body.get('grant_id') == 'grant-1':
+                return self.reply(200, {'ok': True})
+            return self.reply(400, {'error': 'unexpected reset payload'})
+        if self.path.startswith('/v1/messages'):
+            body = json.loads(raw)
+            ev = [('message_start', {'type': 'message_start', 'message': {'id': 'msg_p', 'type': 'message', 'role': 'assistant', 'model': body.get('model'), 'content': [], 'stop_reason': None, 'stop_sequence': None, 'usage': {'input_tokens': 1, 'output_tokens': 1}}}),
+                  ('content_block_start', {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'thinking', 'thinking': '', 'signature': ''}}),
+                  ('content_block_delta', {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'thinking_delta', 'thinking': 'Weighing the options. '}}),
+                  ('content_block_delta', {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'thinking_delta', 'thinking': 'Settled.'}}),
+                  ('content_block_delta', {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'signature_delta', 'signature': 'sig-parity'}}),
+                  ('content_block_stop', {'type': 'content_block_stop', 'index': 0}),
+                  ('content_block_start', {'type': 'content_block_start', 'index': 1, 'content_block': {'type': 'text', 'text': ''}}),
+                  ('content_block_delta', {'type': 'content_block_delta', 'index': 1, 'delta': {'type': 'text_delta', 'text': 'Thought it through.'}}),
+                  ('content_block_stop', {'type': 'content_block_stop', 'index': 1}),
+                  ('message_delta', {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn', 'stop_sequence': None}, 'usage': {'output_tokens': 5}}),
+                  ('message_stop', {'type': 'message_stop'})]
+            return self.send_body(200, 'text/event-stream', sse(ev))
+        if self.path.startswith('/v1/chat/completions'):
+            chunks = [{'id': 'c1', 'object': 'chat.completion.chunk', 'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'Chat lane says hi.'}, 'finish_reason': None}]},
+                      {'id': 'c1', 'object': 'chat.completion.chunk', 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]}]
+            data = ''.join('data: %s\\n\\n' % json.dumps(c) for c in chunks) + 'data: [DONE]\\n\\n'
+            return self.send_body(200, 'text/event-stream', data.encode())
+        return self.reply(404, {'error': 'no route'})
+srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+print(json.dumps({'url': 'http://127.0.0.1:%d' % srv.server_address[1]}), flush=True)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+sys.stdin.read()
+";
+
+const FAKE_MCP: string = "import json, sys
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + '\\n')
+    sys.stdout.flush()
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method = msg.get('method', '')
+    params = msg.get('params') or {}
+    if 'id' not in msg:
+        continue
+    rid = msg['id']
+    if method == 'initialize':
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'fake', 'version': '1'}}})
+    elif method == 'tools/list':
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {'tools': [{'name': 'echo', 'description': 'Echo the text back', 'inputSchema': {'type': 'object', 'properties': {'text': {'type': 'string'}}}}]}})
+    elif method == 'tools/call':
+        args = params.get('arguments') or {}
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {'content': [{'type': 'text', 'text': 'echo:' + str(args.get('text'))}]}})
+    else:
+        send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32601, 'message': 'no such method'}})
+";
+
+const FAKE_LSP: string = "#!/usr/bin/env python3
+import json, os, sys, time
+name = os.path.basename(sys.argv[0])
+pull = name == 'rust-analyzer'
+log = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[0]))), 'lsp.log')
+inp = sys.stdin.buffer
+out = sys.stdout.buffer
+def note(text):
+    with open(log, 'a') as f:
+        f.write(name + ' ' + text + '\\n')
+def send(obj, split=False):
+    body = json.dumps(obj).encode()
+    head = ('Content-Length: %d\\r\\n\\r\\n' % len(body)).encode()
+    if split:
+        out.write(head[:7]); out.flush(); time.sleep(0.01)
+        out.write(head[7:] + body[:5]); out.flush(); time.sleep(0.01)
+        out.write(body[5:]); out.flush()
+    else:
+        out.write(head + body); out.flush()
+def read():
+    length = None
+    while True:
+        line = inp.readline()
+        if not line:
+            sys.exit(0)
+        line = line.strip()
+        if not line:
+            break
+        k, v = line.split(b':', 1)
+        if k.lower() == b'content-length':
+            length = int(v)
+    return json.loads(inp.read(length))
+texts = {}
+def rng(l, c):
+    return {'start': {'line': l, 'character': c}, 'end': {'line': l, 'character': c + 1}}
+def diags(uri, tag):
+    text = texts.get(uri, '')
+    first = text.split('\\n')[0]
+    if 'big' in uri:
+        return [{'range': rng(i, 0), 'severity': 2, 'message': 'warning ' + 'w' * 300} for i in range(200)] + [{'range': rng(7, 1), 'severity': 1, 'message': 'late error'}]
+    return [{'range': rng(0, 0), 'severity': 1, 'message': tag + ': ' + first}]
+def publish(uri, version, tag):
+    params = {'uri': uri, 'diagnostics': diags(uri, tag)}
+    if version is not None:
+        params['version'] = version
+    send({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': params}, split=True)
+note('started cwd=' + os.getcwd() + ' tmp=' + os.environ.get('TMPDIR', ''))
+while True:
+    msg = read()
+    method = msg.get('method')
+    params = msg.get('params') or {}
+    rid = msg.get('id')
+    if method is None:
+        note('reply ' + json.dumps(msg.get('result')))
+        continue
+    doc = params.get('textDocument', {})
+    note(method + ' ' + json.dumps(doc.get('version', '')) + ' ' + doc.get('uri', '').rsplit('/', 1)[-1])
+    if method == 'initialize':
+        note('init-options ' + json.dumps('initializationOptions' in params) + ' root ' + params['rootUri'])
+        send({'jsonrpc': '2.0', 'id': 'c1', 'method': 'workspace/configuration', 'params': {'items': [{}, {}]}})
+        send({'jsonrpc': '2.0', 'id': 'c2', 'method': 'window/workDoneProgress/create', 'params': {'token': 't'}})
+        send({'jsonrpc': '2.0', 'id': 'c3', 'method': 'client/registerCapability', 'params': {'registrations': []}})
+        caps = {'hoverProvider': True}
+        if pull:
+            caps['diagnosticProvider'] = {'interFileDependencies': False, 'workspaceDiagnostics': True}
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {'capabilities': caps}}, split=True)
+    elif method == 'shutdown':
+        send({'jsonrpc': '2.0', 'id': rid, 'result': None})
+    elif method == 'textDocument/didOpen':
+        doc = params['textDocument']
+        texts[doc['uri']] = doc['text']
+        if name == 'clangd':
+            publish(doc['uri'], doc['version'], 'clangd v%d' % doc['version'])
+        elif not pull:
+            publish(doc['uri'], None, 'unversioned v1')
+    elif method == 'textDocument/didChange':
+        doc = params['textDocument']
+        texts[doc['uri']] = params['contentChanges'][0]['text']
+        if not pull:
+            publish(doc['uri'], 999, 'stale')
+            publish(doc['uri'], doc['version'], 'fresh v%d' % doc['version'])
+    elif method == 'textDocument/didClose':
+        texts.pop(params['textDocument']['uri'], None)
+    elif method == 'textDocument/diagnostic':
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {'kind': 'full', 'items': diags(params['textDocument']['uri'], 'pull')}})
+    elif method == 'workspace/diagnostic':
+        send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32601, 'message': 'unknown request'}})
+    elif method == 'textDocument/hover':
+        p = params['position']
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {'contents': {'kind': 'markdown', 'value': 'hover %d:%d' % (p['line'], p['character'])}}})
+    elif method == 'textDocument/definition':
+        send({'jsonrpc': '2.0', 'id': rid, 'result': [{'uri': params['textDocument']['uri'], 'range': rng(0, 0)}]})
+    elif method == 'textDocument/references':
+        inc = params.get('context', {}).get('includeDeclaration')
+        send({'jsonrpc': '2.0', 'id': rid, 'result': [{'uri': params['textDocument']['uri'], 'range': rng(0, 0)}, {'uri': params['textDocument']['uri'], 'range': rng(1, 2)}] if inc else []})
+    elif method == 'textDocument/documentSymbol':
+        send({'jsonrpc': '2.0', 'id': rid, 'result': [{'name': 'main', 'kind': 12, 'range': rng(0, 0), 'selectionRange': rng(0, 0), 'children': []}]})
+    elif method == 'workspace/symbol':
+        if params['query'] == 'hang':
+            continue
+        send({'jsonrpc': '2.0', 'id': rid, 'result': [{'name': params['query'] + '-' + name, 'kind': 12, 'location': {'uri': 'file:///x', 'range': rng(0, 0)}}]})
+    elif rid is not None:
+        send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32601, 'message': 'unknown request'}})
+";

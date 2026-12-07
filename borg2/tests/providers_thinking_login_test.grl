@@ -823,6 +823,11 @@ fn pkce_suite(t: &mut Suite) {
         "pkce: 32-byte challenge and state"
     );
     t.check(url.contains("&code_challenge_method=S256&state="), "pkce: S256 method before state");
+    idle := match login.poll_callback(0) {
+        Waiting => true,
+        _ => false
+    };
+    t.check(idle, "loopback: idle poll returns Waiting without blocking");
     (wrong, wrong_reply) := callback(&mut login, port, "/callback?code=owned-fake&state=wrong");
     t.check(
         (wrong == "waiting") && (wrong_reply == "HTTP/1.1 400 Bad Request"),

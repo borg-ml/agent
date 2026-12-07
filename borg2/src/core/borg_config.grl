@@ -1,6 +1,7 @@
 module borg_config;
 use json;
 use strings;
+use fs;
 use borg_types;
 
 // Borg's `agent.toml` and Day-1 credential discovery, as pure functions over text and an
@@ -681,7 +682,13 @@ pub struct BorgConfig {
     pub shell_command: string?,
     pub git_identity: string?,
     pub approvals: ApprovalConfig,
-    pub models: ModelsConfig
+    pub models: ModelsConfig,
+    pub prefs: Preferences,
+    pub capture: CaptureSettings,
+    pub dictation: DictationSettings,
+    pub mcp_servers: McpServerConfig[],
+    pub lsp: LspSettings,
+    pub custom_providers: CustomProvider[]
 }
 
 fn wrong_type(path: &str, want: &str) -> borg_types::BorgError {
@@ -701,9 +708,20 @@ fn section_check(root: &Toml, name: &str) -> borg_types::BorgError!() {
     return ();
 }
 
+// `section` "" is the document root.
 fn lookup<a>(root: &a Toml, section: &str, key: &str) -> (&a Toml)? {
+    if section.len() == 0 {
+        return root.get(key);
+    }
     table := root.get(section) ?? return None;
     return table.get(key);
+}
+
+fn path_of(section: &str, key: &str) -> string {
+    if section.len() == 0 {
+        return key.to_string();
+    }
+    return f"{section}.{key}";
 }
 
 fn flag(root: &Toml, section: &str, key: &str, fallback: bool) -> borg_types::BorgError!bool {
@@ -712,7 +730,7 @@ fn flag(root: &Toml, section: &str, key: &str, fallback: bool) -> borg_types::Bo
             match node {
                 .Bool(b) => { return b; },
                 _ => {
-                    path := f"{section}.{key}";
+                    path := path_of(section, key);
                     return wrong_type(&path, "a boolean");
                 }
             }
@@ -732,7 +750,7 @@ fn count(root: &Toml, section: &str, key: &str, fallback: u64) -> borg_types::Bo
                 },
                 _ => {}
             }
-            path := f"{section}.{key}";
+            path := path_of(section, key);
             return wrong_type(&path, "a non-negative integer");
         },
         None => { return fallback; }
@@ -746,7 +764,7 @@ fn text_value(root: &Toml, section: &str, key: &str) -> borg_types::BorgError!st
             match node {
                 .Str(s) => { out = Some(owned(s.bytes())); },
                 _ => {
-                    path := f"{section}.{key}";
+                    path := path_of(section, key);
                     return wrong_type(&path, "a string");
                 }
             }
@@ -821,7 +839,13 @@ impl BorgConfig {
             shell_command: None,
             git_identity: None,
             approvals: ApprovalConfig { reviewer_model: None, reviewer_effort: None },
-            models: ModelsConfig { fallback: [], chains: [] }
+            models: ModelsConfig { fallback: [], chains: [] },
+            prefs: Preferences::defaults(),
+            capture: CaptureSettings::defaults(),
+            dictation: DictationSettings::defaults(),
+            mcp_servers: [],
+            lsp: LspSettings { enabled: true, idle_timeout_secs: 600 },
+            custom_providers: []
         };
     }
 
@@ -839,7 +863,7 @@ impl BorgConfig {
             .Table(_) => {},
             _ => { return wrong_type("$", "a table"); }
         }
-        for name in ["capabilities", "prompt", "updates", "compaction", "warming", "extensions", "shell", "git", "approvals", "models"] {
+        for name in ["capabilities", "prompt", "updates", "compaction", "warming", "extensions", "shell", "git", "approvals", "models", "capture", "dictation", "mcp", "lsp", "remote", "custom_providers"] {
             section_check(root, name)?;
         }
         d := BorgConfig::defaults();
@@ -904,8 +928,29 @@ impl BorgConfig {
             shell_command: text_value(root, "shell", "command")?,
             git_identity: text_value(root, "git", "identity")?,
             approvals: ApprovalConfig { reviewer_model: text_value(root, "approvals", "reviewer_model")?, reviewer_effort: text_value(root, "approvals", "reviewer_effort")? },
-            models: ModelsConfig { fallback: fallback, chains: chains }
+            models: ModelsConfig { fallback: fallback, chains: chains },
+            prefs: Preferences::from_toml(root)?,
+            capture: CaptureSettings::from_toml(root)?,
+            dictation: DictationSettings::from_toml(root)?,
+            mcp_servers: mcp_servers_from_toml(root),
+            lsp: LspSettings {
+                enabled: flag(root, "lsp", "enabled", true)?,
+                idle_timeout_secs: count(root, "lsp", "idle_timeout_secs", 600)?
+            },
+            custom_providers: custom_providers_from_toml(root)?
         };
+    }
+
+    // Whether `[models] fallback` is a plain list of routes a settings screen may rewrite:
+    // `chain:` includes and billing opt-ins carry intent a flat editor would drop.
+    pub fn fallback_editable(&self) -> bool {
+        for r in &self.models.fallback {
+            spec: &str = &r.spec;
+            if r.allow_api_billing || spec.starts_with("chain:") {
+                return false;
+            }
+        }
+        return true;
     }
 
     // `ModelsConfig::resolve`: expands `chain:<name>` includes depth-first, rejects unknown and
@@ -953,6 +998,1356 @@ impl BorgConfig {
         }
         return ();
     }
+}
+
+// ================================================================================================
+// Settings: preferences, [capture], [dictation], [mcp.<name>], [lsp], [custom_providers.<id>]
+// ================================================================================================
+//
+// The settings screen's values live in agent.toml beside the sections above: top-level preference
+// keys and the [capture], [dictation], [lsp], [mcp.<name>] and [custom_providers.<id>] tables.
+// Enumerated preferences are written as words (`thread_titles = "same_provider"`) and read as a
+// word or its index. Custom-provider keys are only named here; their secrets stay in the
+// credential store. MCP entries are read leniently: a malformed server keeps its error for status
+// instead of stopping the daemon.
+
+pub fn response_language_code(index: u64) -> &'static str {
+    match index {
+        0 => { return "auto"; },
+        1 => { return "en"; },
+        2 => { return "zh-Hans"; },
+        3 => { return "zh-Hant"; },
+        4 => { return "es"; },
+        5 => { return "pt-BR"; },
+        6 => { return "fr"; },
+        7 => { return "de"; },
+        8 => { return "ja"; },
+        9 => { return "ko"; },
+        10 => { return "ru"; },
+        11 => { return "ar"; },
+        _ => { return ""; }
+    }
+}
+
+pub fn ui_language_code(index: u64) -> &'static str {
+    match index {
+        0 => { return "auto"; },
+        1 => { return "en"; },
+        2 => { return "zh-Hans"; },
+        3 => { return "es"; },
+        4 => { return "ru"; },
+        _ => { return ""; }
+    }
+}
+
+// The index of a language code (any case) or of its decimal index.
+pub fn language_index(code: &str, ui: bool) -> u64? {
+    want := lowered(code);
+    mut count: u64 = 12;
+    if ui {
+        count = 5;
+    }
+    for i in count {
+        mut c: &str = response_language_code(i);
+        if ui {
+            c = ui_language_code(i);
+        }
+        if c.to_lower() == want {
+            return Some(i);
+        }
+    }
+    n := want.bytes().parse_u64() ?? return None;
+    if n < count {
+        return Some(n);
+    }
+    return None;
+}
+
+fn lowered(text: &str) -> string {
+    view: &str = text.trim();
+    return view.to_lower();
+}
+
+fn word_index(words: &[&str], text: &str) -> u64? {
+    want := lowered(text);
+    for i, w in words {
+        if want.bytes() == w.bytes() {
+            return Some(i);
+        }
+    }
+    n := want.bytes().parse_u64() ?? return None;
+    if n < words.len() {
+        return Some(n);
+    }
+    return None;
+}
+
+fn join_words(words: &[&str]) -> string {
+    mut out: u8[] = [];
+    for i, w in words {
+        if i > 0 {
+            out.append(b", ");
+        }
+        out.append(w.bytes());
+    }
+    return out.text();
+}
+
+// `true`/`false` and their switch-like spellings.
+fn parse_switch(text: &str) -> bool? {
+    match lowered(text) {
+        "true" | "on" | "1" | "yes" | "enabled" => { return Some(true); },
+        "false" | "off" | "0" | "no" | "disabled" => { return Some(false); },
+        _ => { return None; }
+    }
+}
+
+fn hex_colour(text: &str) -> string? {
+    t := lowered(text);
+    raw := t.bytes();
+    if raw.len() != 7 || raw[0] != 35 {
+        return None;
+    }
+    for i in 6 {
+        hex_digit(raw[i + 1]) ?? return None;
+    }
+    return Some(t);
+}
+
+fn choice(root: &Toml, section: &str, key: &str, words: &[&str], fallback: u64) -> borg_types::BorgError!u64 {
+    match lookup(root, section, key) {
+        Some(node) => {
+            match node {
+                .Str(s) => {
+                    match word_index(words, s) {
+                        Some(i) => { return i; },
+                        None => {}
+                    }
+                },
+                .Int(n) => {
+                    if n >= 0 && n.u64() < words.len() {
+                        return n.u64();
+                    }
+                },
+                _ => {}
+            }
+            path := path_of(section, key);
+            return wrong_type(&path, &f"one of {join_words(words)}");
+        },
+        None => { return fallback; }
+    }
+}
+
+fn text_or(root: &Toml, section: &str, key: &str, fallback: &str) -> borg_types::BorgError!string {
+    match text_value(root, section, key)? {
+        Some(s) => { return s; },
+        None => { return fallback.to_string(); }
+    }
+}
+
+fn strings_of(node: &Toml, out: &mut string[]) -> bool {
+    match node {
+        .Arr(items) => {
+            for item in items {
+                match item {
+                    .Str(s) => { out.push(owned(s.bytes())); },
+                    _ => { return false; }
+                }
+            }
+            return true;
+        },
+        _ => { return false; }
+    }
+}
+
+fn string_list(root: &Toml, section: &str, key: &str) -> borg_types::BorgError!string[] {
+    mut out: string[] = [];
+    match lookup(root, section, key) {
+        Some(node) => {
+            if !strings_of(node, &mut out) {
+                path := path_of(section, key);
+                return wrong_type(&path, "an array of strings");
+            }
+        },
+        None => {}
+    }
+    return out;
+}
+
+fn language(root: &Toml, key: &str, ui: bool) -> borg_types::BorgError!string {
+    match lookup(root, "", key) {
+        Some(node) => {
+            match node {
+                .Str(s) => {
+                    match language_index(s, ui) {
+                        Some(i) => {
+                            if ui {
+                                return ui_language_code(i).to_string();
+                            }
+                            return response_language_code(i).to_string();
+                        },
+                        None => {}
+                    }
+                },
+                .Int(n) => {
+                    if n >= 0 {
+                        match language_index(&f"{n}", ui) {
+                            Some(i) => {
+                                if ui {
+                                    return ui_language_code(i).to_string();
+                                }
+                                return response_language_code(i).to_string();
+                            },
+                            None => {}
+                        }
+                    }
+                },
+                _ => {}
+            }
+            return wrong_type(key, "a known language code");
+        },
+        None => { return "auto".to_string(); }
+    }
+}
+
+fn bounded(root: &Toml, key: &str, fallback: u64, low: u64, high: u64) -> borg_types::BorgError!u64 {
+    n := count(root, "", key, fallback)?;
+    if n < low || n > high {
+        return wrong_type(key, &f"an integer in {low}..{high}");
+    }
+    return n;
+}
+
+fn default_colours() -> string[] {
+    return ["#4aa3ff".to_string(), "#c6e4ff".to_string(), "#ff8e24".to_string(), "#ffffff".to_string()];
+}
+
+// The settings screen's preferences (top-level agent.toml keys).
+pub struct Preferences {
+    pub effort: string,
+    pub fast: bool,
+    pub ultrafast: bool,
+    // "" (the daemon's default), "full_access", "auto" or "manual".
+    pub permission_mode: string,
+    pub response_language: string,
+    pub steer_active: bool,
+    pub commit_model: string,
+    pub commit_effort: string,
+    pub title_model: string,
+    pub title_effort: string,
+    // 0 off, 1 same provider, 2 all providers.
+    pub thread_titles: u64,
+    pub pinned_models: string[],
+    pub streaming_word: bool,
+    // 0 expanded, 1 collapsed, 2 until the next action.
+    pub diff_expansion: u64,
+    pub auto_expand_tools: bool,
+    pub auto_expand_thinking: bool,
+    pub tool_click_inline: bool,
+    pub action_descriptors: bool,
+    pub wrap_action_rows: bool,
+    pub show_done_at: bool,
+    pub user_label: string,
+    pub assistant_label: string,
+    // `#rrggbb`: user label, user message, assistant label, assistant message.
+    pub colours: string[],
+    pub ui_language: string,
+    // 0 underline, 1 bar, 2 block.
+    pub cursor: u64,
+    // "unicode", "ascii" or "nerd".
+    pub icons: string,
+    pub animations: bool,
+    pub refresh_fps: u64,
+    pub streaming_refresh_fps: u64,
+    pub horizontal_margin: u64,
+    pub composer_max_height: u64,
+    pub show_footer: bool,
+    pub recent_directory_limit: u64,
+    pub key_hints: bool,
+    // 0 off, 1 when unfocused, 2 always.
+    pub notifications: u64,
+    pub sound: u64,
+    // 0 off, 1 on, 2 even with the lid closed.
+    pub keep_awake: u64,
+    pub auto_copy: bool
+}
+
+impl Preferences {
+    pub fn defaults() -> Preferences {
+        return Preferences {
+            effort: "".to_string(),
+            fast: false,
+            ultrafast: false,
+            permission_mode: "".to_string(),
+            response_language: "auto".to_string(),
+            steer_active: true,
+            commit_model: "".to_string(),
+            commit_effort: "".to_string(),
+            title_model: "".to_string(),
+            title_effort: "".to_string(),
+            thread_titles: 1,
+            pinned_models: [],
+            streaming_word: false,
+            diff_expansion: 2,
+            auto_expand_tools: false,
+            auto_expand_thinking: false,
+            tool_click_inline: false,
+            action_descriptors: true,
+            wrap_action_rows: false,
+            show_done_at: false,
+            user_label: "user".to_string(),
+            assistant_label: "borg".to_string(),
+            colours: default_colours(),
+            ui_language: "auto".to_string(),
+            cursor: 0,
+            icons: "unicode".to_string(),
+            animations: true,
+            refresh_fps: 120,
+            streaming_refresh_fps: 120,
+            horizontal_margin: 0,
+            composer_max_height: 8,
+            show_footer: true,
+            recent_directory_limit: 5,
+            key_hints: true,
+            notifications: 1,
+            sound: 0,
+            keep_awake: 0,
+            auto_copy: false
+        };
+    }
+
+    pub fn from_toml(root: &Toml) -> borg_types::BorgError!Preferences {
+        d := Preferences::defaults();
+        mut access := text_or(root, "", "permission_mode", "")?;
+        if access.len() > 0 {
+            i := word_index(&["full_access", "auto", "manual"], &access) ?? return wrong_type("permission_mode", "full_access, auto or manual");
+            access = access_word(i).to_string();
+        }
+        mut colours := default_colours();
+        match lookup(root, "", "colours") {
+            Some(node) => {
+                mut given: string[] = [];
+                if !strings_of(node, &mut given) || given.len() != 4 {
+                    return wrong_type("colours", "four #rrggbb colours");
+                }
+                mut checked: string[] = [];
+                for c in &given {
+                    checked.push(hex_colour(c) ?? return wrong_type("colours", "four #rrggbb colours"));
+                }
+                colours = checked;
+            },
+            None => {}
+        }
+        mut icons := lowered(&text_or(root, "", "icons", "unicode")?);
+        if icons == "nerd_font" {
+            icons = "nerd".to_string();
+        }
+        i := word_index(&["unicode", "ascii", "nerd"], &icons) ?? return wrong_type("icons", "unicode, ascii or nerd");
+        icons = icon_word(i).to_string();
+        return Preferences {
+            effort: lowered(&text_or(root, "", "effort", "")?),
+            fast: flag(root, "", "fast", d.fast)?,
+            ultrafast: flag(root, "", "ultrafast", d.ultrafast)?,
+            permission_mode: access,
+            response_language: language(root, "response_language", false)?,
+            steer_active: flag(root, "", "steer_active", d.steer_active)?,
+            commit_model: text_or(root, "", "commit_model", "")?,
+            commit_effort: text_or(root, "", "commit_effort", "")?,
+            title_model: text_or(root, "", "title_model", "")?,
+            title_effort: text_or(root, "", "title_effort", "")?,
+            thread_titles: choice(root, "", "thread_titles", &["off", "same_provider", "all_providers"], d.thread_titles)?,
+            pinned_models: string_list(root, "", "pinned_models")?,
+            streaming_word: flag(root, "", "streaming_word", d.streaming_word)?,
+            diff_expansion: choice(root, "", "diff_expansion", &["expanded", "collapsed", "until_next_action"], d.diff_expansion)?,
+            auto_expand_tools: flag(root, "", "auto_expand_tools", d.auto_expand_tools)?,
+            auto_expand_thinking: flag(root, "", "auto_expand_thinking", d.auto_expand_thinking)?,
+            tool_click_inline: flag(root, "", "tool_click_inline", d.tool_click_inline)?,
+            action_descriptors: flag(root, "", "action_descriptors", d.action_descriptors)?,
+            wrap_action_rows: flag(root, "", "wrap_action_rows", d.wrap_action_rows)?,
+            show_done_at: flag(root, "", "show_done_at", d.show_done_at)?,
+            user_label: text_or(root, "", "user_label", "user")?,
+            assistant_label: text_or(root, "", "assistant_label", "borg")?,
+            colours: colours,
+            ui_language: language(root, "ui_language", true)?,
+            cursor: choice(root, "", "cursor", &["underline", "bar", "block"], d.cursor)?,
+            icons: icons,
+            animations: flag(root, "", "animations", d.animations)?,
+            refresh_fps: bounded(root, "refresh_fps", d.refresh_fps, 1, 1000)?,
+            streaming_refresh_fps: bounded(root, "streaming_refresh_fps", d.streaming_refresh_fps, 1, 1000)?,
+            horizontal_margin: bounded(root, "horizontal_margin", d.horizontal_margin, 0, 40)?,
+            composer_max_height: bounded(root, "composer_max_height", d.composer_max_height, 3, 30)?,
+            show_footer: flag(root, "", "show_footer", d.show_footer)?,
+            recent_directory_limit: bounded(root, "recent_directory_limit", d.recent_directory_limit, 0, 20)?,
+            key_hints: flag(root, "", "key_hints", d.key_hints)?,
+            notifications: choice(root, "", "notifications", &["off", "unfocused", "always"], d.notifications)?,
+            sound: choice(root, "", "sound", &["off", "unfocused", "always"], d.sound)?,
+            keep_awake: choice(root, "", "keep_awake", &["off", "on", "lid"], d.keep_awake)?,
+            auto_copy: flag(root, "", "auto_copy", d.auto_copy)?
+        };
+    }
+
+    // The permission mode as the settings contract numbers it: 0 full access, 1 auto, 2 manual
+    // (`fallback` when the file names none).
+    pub fn access_index(&self, fallback: u64) -> u64 {
+        return word_index(&["full_access", "auto", "manual"], &self.permission_mode) ?? fallback;
+    }
+}
+
+fn access_word(index: u64) -> &'static str {
+    match index {
+        0 => { return "full_access"; },
+        1 => { return "auto"; },
+        _ => { return "manual"; }
+    }
+}
+
+fn icon_word(index: u64) -> &'static str {
+    match index {
+        0 => { return "unicode"; },
+        1 => { return "ascii"; },
+        _ => { return "nerd"; }
+    }
+}
+
+pub struct CaptureSettings {
+    // "auto", "still" or "multiframe".
+    pub mode: string,
+    pub hotkey: string,
+    pub hud: bool,
+    pub include_cursor: bool
+}
+
+impl CaptureSettings {
+    pub fn defaults() -> CaptureSettings {
+        return CaptureSettings { mode: "auto".to_string(), hotkey: "".to_string(), hud: true, include_cursor: false };
+    }
+
+    pub fn from_toml(root: &Toml) -> borg_types::BorgError!CaptureSettings {
+        mode := choice(root, "capture", "mode", &["auto", "still", "multiframe"], 0)?;
+        mut word := "auto";
+        if mode == 1 {
+            word = "still";
+        } else if mode == 2 {
+            word = "multiframe";
+        }
+        return CaptureSettings {
+            mode: word.to_string(),
+            hotkey: text_or(root, "capture", "hotkey", "")?,
+            hud: flag(root, "capture", "hud", true)?,
+            include_cursor: flag(root, "capture", "include_cursor", false)?
+        };
+    }
+}
+
+pub struct DictationSettings {
+    pub enabled: bool,
+    pub backend: string,
+    pub model: string,
+    pub hotkey: string,
+    pub language: string
+}
+
+impl DictationSettings {
+    pub fn defaults() -> DictationSettings {
+        return DictationSettings { enabled: false, backend: "".to_string(), model: "".to_string(), hotkey: "".to_string(), language: "".to_string() };
+    }
+
+    pub fn from_toml(root: &Toml) -> borg_types::BorgError!DictationSettings {
+        return DictationSettings {
+            enabled: flag(root, "dictation", "enabled", false)?,
+            backend: text_or(root, "dictation", "backend", "")?,
+            model: text_or(root, "dictation", "model", "")?,
+            hotkey: text_or(root, "dictation", "hotkey", "")?,
+            language: text_or(root, "dictation", "language", "")?
+        };
+    }
+}
+
+pub struct LspSettings {
+    pub enabled: bool,
+    pub idle_timeout_secs: u64
+}
+
+pub struct KeyValue {
+    pub key: string,
+    pub value: string
+}
+
+// One `[mcp.<name>]` server (`[mcp.servers.<name>]` is read too): a stdio child
+// (`command`, `args`, `env`) or an HTTP endpoint (`url`, `headers`).
+pub struct McpServerConfig {
+    pub name: string,
+    // "stdio" or "http".
+    pub transport: string,
+    pub enabled: bool,
+    pub command: string,
+    pub args: string[],
+    pub env: KeyValue[],
+    pub url: string,
+    pub headers: KeyValue[],
+    // 0 = the client's default.
+    pub timeout_ms: u64,
+    pub allowed_tools: string[],
+    // Why the entry is malformed ("" when it is not).
+    pub config_error: string
+}
+
+fn pairs_of(node: &Toml, out: &mut KeyValue[]) -> bool {
+    match node {
+        .Table(entries) => {
+            for e in entries {
+                match &e.value {
+                    .Str(s) => { out.push(KeyValue { key: owned(e.key.bytes()), value: owned(s.bytes()) }); },
+                    _ => { return false; }
+                }
+            }
+            return true;
+        },
+        _ => { return false; }
+    }
+}
+
+fn mcp_server(name: &str, node: &Toml, base: &str) -> McpServerConfig {
+    mut s := McpServerConfig {
+        name: name.to_string(),
+        transport: "".to_string(),
+        enabled: true,
+        command: "".to_string(),
+        args: [],
+        env: [],
+        url: "".to_string(),
+        headers: [],
+        timeout_ms: 0,
+        allowed_tools: [],
+        config_error: "".to_string()
+    };
+    match node {
+        .Table(entries) => {
+            for e in entries {
+                key: &str = &e.key;
+                mut ok := false;
+                match &e.value {
+                    .Bool(b) => {
+                        if key == "enabled" {
+                            s.enabled = b;
+                            ok = true;
+                        }
+                    },
+                    .Str(text) => {
+                        if key == "command" {
+                            s.command = owned(text.bytes());
+                            ok = true;
+                        } else if key == "url" {
+                            s.url = owned(text.bytes());
+                            ok = true;
+                        } else if key == "transport" {
+                            s.transport = lowered(text);
+                            ok = true;
+                        }
+                    },
+                    .Int(n) => {
+                        if key == "timeout_ms" && n >= 0 {
+                            s.timeout_ms = n.u64();
+                            ok = true;
+                        }
+                    },
+                    .Arr(_) => {
+                        if key == "args" {
+                            ok = strings_of(&e.value, &mut s.args);
+                        } else if key == "allowed_tools" {
+                            ok = strings_of(&e.value, &mut s.allowed_tools);
+                        }
+                    },
+                    .Table(_) => {
+                        if key == "env" {
+                            ok = pairs_of(&e.value, &mut s.env);
+                        } else if key == "headers" {
+                            ok = pairs_of(&e.value, &mut s.headers);
+                        }
+                    }
+                }
+                if !ok {
+                    s.config_error = f"{base}.{key} is not a valid setting";
+                    return s;
+                }
+            }
+        },
+        _ => {
+            s.config_error = f"{base} must be a table";
+            return s;
+        }
+    }
+    if s.transport.len() == 0 {
+        if s.url.len() > 0 && s.command.len() == 0 {
+            s.transport = "http".to_string();
+        } else {
+            s.transport = "stdio".to_string();
+        }
+    }
+    if s.transport == "stdio" {
+        if s.command.len() == 0 {
+            s.config_error = f"{base}.command is required";
+        }
+    } else if s.transport == "http" {
+        if s.url.len() == 0 {
+            s.config_error = f"{base}.url is required";
+        }
+    } else {
+        s.config_error = f"{base}.transport must be stdio or http";
+    }
+    return s;
+}
+
+// Whether a `[mcp.servers]` table is Borg 1's nest of servers rather than one named `servers`.
+fn server_nest(node: &Toml) -> bool {
+    match node {
+        .Table(entries) => {
+            for e in entries {
+                match &e.value {
+                    .Table(_) => {},
+                    _ => { return false; }
+                }
+            }
+            return entries.len() > 0;
+        },
+        _ => { return false; }
+    }
+}
+
+// Every MCP server of the document in source order, disabled and malformed ones included.
+pub fn mcp_servers_from_toml(root: &Toml) -> McpServerConfig[] {
+    mut out: McpServerConfig[] = [];
+    mcp := root.get("mcp") ?? return out;
+    match mcp {
+        .Table(entries) => {
+            for e in entries {
+                if e.key == "servers" && server_nest(&e.value) {
+                    match &e.value {
+                        .Table(inner) => {
+                            for s in inner {
+                                base := f"mcp.servers.{s.key}";
+                                out.push(mcp_server(&s.key, &s.value, &base));
+                            }
+                        },
+                        _ => {}
+                    }
+                    continue;
+                }
+                base := f"mcp.{e.key}";
+                out.push(mcp_server(&e.key, &e.value, &base));
+            }
+        },
+        _ => {}
+    }
+    return out;
+}
+
+// The `[mcp.<name>]` table of a server, as `mcp.add` writes it.
+pub fn mcp_server_toml(s: &McpServerConfig) -> Toml {
+    mut entries: TomlEntry[] = [];
+    entries.push(TomlEntry { key: "transport".to_string(), value: Toml::Str(owned(s.transport.bytes())) });
+    if s.command.len() > 0 {
+        entries.push(TomlEntry { key: "command".to_string(), value: Toml::Str(owned(s.command.bytes())) });
+    }
+    if s.args.len() > 0 {
+        entries.push(TomlEntry { key: "args".to_string(), value: strings_toml(&s.args) });
+    }
+    if s.env.len() > 0 {
+        entries.push(TomlEntry { key: "env".to_string(), value: pairs_toml(&s.env) });
+    }
+    if s.url.len() > 0 {
+        entries.push(TomlEntry { key: "url".to_string(), value: Toml::Str(owned(s.url.bytes())) });
+    }
+    if s.headers.len() > 0 {
+        entries.push(TomlEntry { key: "headers".to_string(), value: pairs_toml(&s.headers) });
+    }
+    if s.timeout_ms > 0 {
+        entries.push(TomlEntry { key: "timeout_ms".to_string(), value: Toml::Int(s.timeout_ms.i64()) });
+    }
+    if s.allowed_tools.len() > 0 {
+        entries.push(TomlEntry { key: "allowed_tools".to_string(), value: strings_toml(&s.allowed_tools) });
+    }
+    entries.push(TomlEntry { key: "enabled".to_string(), value: Toml::Bool(s.enabled) });
+    return Toml::Table(entries);
+}
+
+fn pairs_toml(pairs: &KeyValue[]) -> Toml {
+    mut entries: TomlEntry[] = [];
+    for p in pairs {
+        entries.push(TomlEntry { key: owned(p.key.bytes()), value: Toml::Str(owned(p.value.bytes())) });
+    }
+    return Toml::Table(entries);
+}
+
+pub fn strings_toml(items: &string[]) -> Toml {
+    mut out: Toml[] = [];
+    for s in items {
+        out.push(Toml::Str(owned(s.bytes())));
+    }
+    return Toml::Arr(out);
+}
+
+pub struct CustomModel {
+    pub id: string,
+    pub name: string,
+    pub context_window: u64,
+    pub max_output: u64,
+    pub thinking: bool
+}
+
+// An OpenAI- or Anthropic-compatible endpoint. `keys` names the logins whose secrets the
+// credential store keeps; `active_key` is the one turns spend.
+pub struct CustomProvider {
+    pub id: string,
+    pub name: string,
+    pub base_url: string,
+    // "openai" (Chat Completions) or "anthropic" (Messages).
+    pub api_format: string,
+    pub keys: string[],
+    pub active_key: string,
+    pub models: CustomModel[]
+}
+
+// Provider ids name a TOML table and a credential-store key: [a-z0-9_-], 1..40.
+pub fn valid_provider_id(id: &str) -> bool {
+    raw := id.bytes();
+    if raw.len() == 0 || raw.len() > 40 {
+        return false;
+    }
+    for c in raw {
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn custom_model(node: &Toml, base: &str) -> borg_types::BorgError!CustomModel {
+    match node {
+        .Table(_) => {},
+        _ => { return wrong_type(base, "a model table"); }
+    }
+    id := text_value(node, "", "id")? ?? return wrong_type(base, "a model with an `id`");
+    mut name := text_value(node, "", "name")? ?? "".to_string();
+    if name.len() == 0 {
+        name = owned(id.bytes());
+    }
+    return CustomModel {
+        id: id,
+        name: name,
+        context_window: count(node, "", "context_window", 0)?,
+        max_output: count(node, "", "max_output", 0)?,
+        thinking: flag(node, "", "thinking", false)?
+    };
+}
+
+fn custom_provider(id: &str, node: &Toml) -> borg_types::BorgError!CustomProvider {
+    base := f"custom_providers.{id}";
+    match node {
+        .Table(_) => {},
+        _ => { return wrong_type(&base, "a table"); }
+    }
+    if !valid_provider_id(id) {
+        return wrong_type(&base, "an id of [a-z0-9_-]");
+    }
+    mut format := lowered(&text_or(node, "", "api_format", "openai")?);
+    if format != "openai" && format != "anthropic" {
+        path := f"{base}.api_format";
+        return wrong_type(&path, "openai or anthropic");
+    }
+    base_url := text_value(node, "", "base_url")? ?? "".to_string();
+    mut keys: string[] = [];
+    match node.get("keys") {
+        Some(k) => {
+            if !strings_of(k, &mut keys) {
+                path := f"{base}.keys";
+                return wrong_type(&path, "an array of key names");
+            }
+        },
+        None => {}
+    }
+    mut models: CustomModel[] = [];
+    match node.get("models") {
+        Some(m) => {
+            match m {
+                .Arr(items) => {
+                    for i, item in items {
+                        path := f"{base}.models[{i}]";
+                        models.push(custom_model(item, &path)?);
+                    }
+                },
+                _ => {
+                    path := f"{base}.models";
+                    return wrong_type(&path, "an array of model tables");
+                }
+            }
+        },
+        None => {}
+    }
+    mut name := text_value(node, "", "name")? ?? "".to_string();
+    if name.len() == 0 {
+        name = id.to_string();
+    }
+    return CustomProvider {
+        id: id.to_string(),
+        name: name,
+        base_url: base_url,
+        api_format: format,
+        keys: keys,
+        active_key: text_value(node, "", "active_key")? ?? "".to_string(),
+        models: models
+    };
+}
+
+pub fn custom_providers_from_toml(root: &Toml) -> borg_types::BorgError!CustomProvider[] {
+    mut out: CustomProvider[] = [];
+    table := root.get("custom_providers") ?? return out;
+    match table {
+        .Table(entries) => {
+            for e in entries {
+                out.push(custom_provider(&e.key, &e.value)?);
+            }
+        },
+        _ => {}
+    }
+    return out;
+}
+
+// The `[custom_providers.<id>]` table of a provider.
+pub fn custom_provider_toml(p: &CustomProvider) -> Toml {
+    mut entries: TomlEntry[] = [];
+    entries.push(TomlEntry { key: "name".to_string(), value: Toml::Str(owned(p.name.bytes())) });
+    entries.push(TomlEntry { key: "base_url".to_string(), value: Toml::Str(owned(p.base_url.bytes())) });
+    entries.push(TomlEntry { key: "api_format".to_string(), value: Toml::Str(owned(p.api_format.bytes())) });
+    entries.push(TomlEntry { key: "keys".to_string(), value: strings_toml(&p.keys) });
+    if p.active_key.len() > 0 {
+        entries.push(TomlEntry { key: "active_key".to_string(), value: Toml::Str(owned(p.active_key.bytes())) });
+    }
+    mut models: Toml[] = [];
+    for m in &p.models {
+        mut me: TomlEntry[] = [];
+        me.push(TomlEntry { key: "id".to_string(), value: Toml::Str(owned(m.id.bytes())) });
+        me.push(TomlEntry { key: "name".to_string(), value: Toml::Str(owned(m.name.bytes())) });
+        if m.context_window > 0 {
+            me.push(TomlEntry { key: "context_window".to_string(), value: Toml::Int(m.context_window.i64()) });
+        }
+        if m.max_output > 0 {
+            me.push(TomlEntry { key: "max_output".to_string(), value: Toml::Int(m.max_output.i64()) });
+        }
+        me.push(TomlEntry { key: "thinking".to_string(), value: Toml::Bool(m.thinking) });
+        models.push(Toml::Table(me));
+    }
+    entries.push(TomlEntry { key: "models".to_string(), value: Toml::Arr(models) });
+    return Toml::Table(entries);
+}
+
+// ---- Serialization and persistence ------------------------------------------------------------
+
+fn is_table_node(v: &Toml) -> bool {
+    match v {
+        .Table(_) => { return true; },
+        _ => { return false; }
+    }
+}
+
+fn push_key(out: &mut u8[], key: &str) {
+    raw := key.bytes();
+    mut bare := raw.len() > 0;
+    for c in raw {
+        if !is_bare(c) {
+            bare = false;
+        }
+    }
+    if bare {
+        out.append(raw);
+        return;
+    }
+    push_quoted(out, key);
+}
+
+fn hex_nibble(n: u64) -> u8 {
+    if n < 10 {
+        return (48 + n).wrap_u8();
+    }
+    return (87 + n).wrap_u8();
+}
+
+fn push_quoted(out: &mut u8[], text: &str) {
+    out.push(34);
+    for c in text.bytes() {
+        if c == 34 {
+            out.append(b"\\\"");
+        } else if c == 92 {
+            out.append(b"\\\\");
+        } else if c == 10 {
+            out.append(b"\\n");
+        } else if c == 9 {
+            out.append(b"\\t");
+        } else if c == 13 {
+            out.append(b"\\r");
+        } else if c == 8 {
+            out.append(b"\\b");
+        } else if c == 12 {
+            out.append(b"\\f");
+        } else if c < 32 || c == 127 {
+            out.append(b"\\u00");
+            out.push(hex_nibble((c >> 4).u64()));
+            out.push(hex_nibble((c & 15).u64()));
+        } else {
+            out.push(c);
+        }
+    }
+    out.push(34);
+}
+
+fn push_value(out: &mut u8[], v: &Toml) {
+    match v {
+        .Str(s) => { push_quoted(out, s); },
+        .Int(n) => { out.append(f"{n}".bytes()); },
+        .Bool(b) => {
+            if b {
+                out.append(b"true");
+            } else {
+                out.append(b"false");
+            }
+        },
+        .Arr(items) => {
+            out.push(91);
+            for i, item in items {
+                if i > 0 {
+                    out.append(b", ");
+                }
+                push_value(out, item);
+            }
+            out.push(93);
+        },
+        .Table(entries) => {
+            if entries.len() == 0 {
+                out.append(b"{}");
+                return;
+            }
+            out.append(b"{ ");
+            for i, e in entries {
+                if i > 0 {
+                    out.append(b", ");
+                }
+                push_key(out, &e.key);
+                out.append(b" = ");
+                push_value(out, &e.value);
+            }
+            out.append(b" }");
+        }
+    }
+}
+
+fn emit_table(out: &mut u8[], path: &string[], node: &Toml) {
+    match node {
+        .Table(entries) => {
+            mut leaves: u64 = 0;
+            for e in entries {
+                if !is_table_node(&e.value) {
+                    leaves += 1;
+                }
+            }
+            if path.len() > 0 && (leaves > 0 || entries.len() == 0) {
+                if out.len() > 0 {
+                    out.push(10);
+                }
+                out.push(91);
+                for i, seg in path {
+                    if i > 0 {
+                        out.push(46);
+                    }
+                    push_key(out, seg);
+                }
+                out.append(b"]\n");
+            }
+            for e in entries {
+                if !is_table_node(&e.value) {
+                    push_key(out, &e.key);
+                    out.append(b" = ");
+                    push_value(out, &e.value);
+                    out.push(10);
+                }
+            }
+            for e in entries {
+                if is_table_node(&e.value) {
+                    mut child: string[] = [];
+                    for seg in path {
+                        child.push(owned(seg.bytes()));
+                    }
+                    child.push(owned(e.key.bytes()));
+                    emit_table(out, &child, &e.value);
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+// The document as TOML text this module parses back to the same tree: leaves first, then each
+// table as a `[dotted.header]`; tables inside arrays become inline tables. Comments are not kept.
+pub fn toml_to_text(doc: &Toml) -> string {
+    mut out: u8[] = [];
+    root: string[] = [];
+    emit_table(&mut out, &root, doc);
+    return out.text();
+}
+
+// `a.b.c` as its segments.
+pub fn dotted(key: &str) -> string[] {
+    mut out: string[] = [];
+    for part in key.bytes().split(b".") {
+        out.push(owned(part.trim()));
+    }
+    return out;
+}
+
+fn set_at(node: &Toml, path: &string[], depth: u64, value: &Toml) -> Toml {
+    if depth >= path.len() {
+        return copy_toml(value);
+    }
+    mut entries: TomlEntry[] = [];
+    mut found := false;
+    match node {
+        .Table(old) => {
+            for e in old {
+                if &e.key == &path[depth] {
+                    found = true;
+                    entries.push(TomlEntry { key: owned(e.key.bytes()), value: set_at(&e.value, path, depth + 1, value) });
+                } else {
+                    entries.push(TomlEntry { key: owned(e.key.bytes()), value: copy_toml(&e.value) });
+                }
+            }
+        },
+        _ => {}
+    }
+    if !found {
+        empty := Toml::Table([]);
+        entries.push(TomlEntry { key: owned(path[depth].bytes()), value: set_at(&empty, path, depth + 1, value) });
+    }
+    return Toml::Table(entries);
+}
+
+// A copy of `doc` with `value` at `path`; missing tables on the way are created and a non-table in
+// the way becomes one.
+pub fn toml_set(doc: &Toml, path: &string[], value: &Toml) -> Toml {
+    return set_at(doc, path, 0, value);
+}
+
+fn remove_at(node: &Toml, path: &string[], depth: u64) -> Toml {
+    match node {
+        .Table(old) => {
+            mut entries: TomlEntry[] = [];
+            for e in old {
+                if &e.key == &path[depth] {
+                    if depth + 1 >= path.len() {
+                        continue;
+                    }
+                    entries.push(TomlEntry { key: owned(e.key.bytes()), value: remove_at(&e.value, path, depth + 1) });
+                } else {
+                    entries.push(TomlEntry { key: owned(e.key.bytes()), value: copy_toml(&e.value) });
+                }
+            }
+            return Toml::Table(entries);
+        },
+        _ => { return copy_toml(node); }
+    }
+}
+
+// A copy of `doc` without the value at `path` (unchanged when it is absent).
+pub fn toml_remove(doc: &Toml, path: &string[]) -> Toml {
+    if path.len() == 0 {
+        return copy_toml(doc);
+    }
+    return remove_at(doc, path, 0);
+}
+
+fn parent_dir(path: &str) -> string {
+    raw := path.bytes();
+    mut end: u64 = 0;
+    for i, c in raw {
+        if c == 47 {
+            end = i;
+        }
+    }
+    return owned(raw[0..end]);
+}
+
+// The document at `path`; a missing file is an empty document.
+pub fn load_toml_file(path: &str) -> borg_types::BorgError!Toml {
+    if !fs::exists(path.bytes()) {
+        return Toml::Table([]);
+    }
+    raw := match fs::read(path.bytes()) {
+        b: u8[] => b,
+        e: fs::Error => { return borg_types::BorgError::about(.Io, path, "cannot read"); }
+    };
+    match parse_toml(&raw.to_text_lossy()) {
+        doc: Toml => { return doc; },
+        err: TomlError => {
+            return borg_types::BorgError::about(.Config, path, f"TOML error {err.fault.u8()} at byte {err.offset}");
+        }
+    }
+}
+
+// Writes `doc` to `path` atomically (a temporary file renamed over it), after checking the text
+// parses back.
+pub fn save_toml(path: &str, doc: &Toml) -> borg_types::BorgError!() {
+    text := toml_to_text(doc);
+    match parse_toml(&text) {
+        d: Toml => {},
+        err: TomlError => { return borg_types::BorgError::about(.Internal, path, "serialized TOML does not parse back"); }
+    }
+    dir := parent_dir(path);
+    if dir.len() > 0 {
+        fs::create_dir_all(dir.bytes()) ?? ();
+    }
+    match fs::write_atomic(path.bytes(), text.bytes()) {
+        e: fs::Error => { return borg_types::BorgError::about(.Io, path, "cannot write"); },
+        _ => {}
+    }
+    return ();
+}
+
+// Persists `doc` only if it is still a loadable agent.toml.
+pub fn save_config(path: &str, doc: &Toml) -> borg_types::BorgError!() {
+    BorgConfig::from_toml(doc)?;
+    return save_toml(path, doc);
+}
+
+// ---- Settings writes --------------------------------------------------------------------------
+
+// One change a settings write makes to the document.
+pub struct SettingWrite {
+    pub path: string[],
+    pub value: Toml,
+    pub remove: bool
+}
+
+fn put(out: &mut SettingWrite[], path: &str, value: Toml) {
+    out.push(SettingWrite { path: dotted(path), value: value, remove: false });
+}
+
+fn drop_key(out: &mut SettingWrite[], path: &str) {
+    out.push(SettingWrite { path: dotted(path), value: Toml::Bool(false), remove: true });
+}
+
+fn bad_value(key: &str, want: &str) -> borg_types::BorgError {
+    return borg_types::BorgError::about(.Invalid, key, f"expected {want}");
+}
+
+fn switch_of(key: &str, value: &str) -> borg_types::BorgError!bool {
+    b := parse_switch(value) ?? return bad_value(key, "true or false");
+    return b;
+}
+
+fn choice_word(key: &str, value: &str, words: &[&str]) -> borg_types::BorgError!Toml {
+    i := word_index(words, value) ?? return bad_value(key, &f"one of {join_words(words)}");
+    return Toml::Str(owned(words[i].bytes()));
+}
+
+fn number_in(key: &str, value: &str, low: u64, high: u64) -> borg_types::BorgError!Toml {
+    n := value.bytes().trim().parse_u64() ?? return bad_value(key, &f"an integer in {low}..{high}");
+    if n < low || n > high {
+        return bad_value(key, &f"an integer in {low}..{high}");
+    }
+    return Toml::Int(n.i64());
+}
+
+fn list_of(value: &str) -> string[] {
+    mut out: string[] = [];
+    for part in value.bytes().split(b",") {
+        t := part.trim();
+        if t.len() > 0 {
+            out.push(owned(t));
+        }
+    }
+    return out;
+}
+
+fn colour_slot(key: &str) -> u64? {
+    match key {
+        "user_label_color" | "user_label_colour" => { return Some(0); },
+        "user_message_color" | "user_message_colour" => { return Some(1); },
+        "assistant_label_color" | "assistant_label_colour" => { return Some(2); },
+        "assistant_message_color" | "assistant_message_colour" => { return Some(3); },
+        _ => { return None; }
+    }
+}
+
+// The document changes one settings write makes: `key` as `settings.set` (or the settings screen)
+// names it, `value` its text form. Aliases the screen sends (`response_streaming`,
+// `composer_cursor`, `prevent_sleep`, ...) land on their agent.toml keys; an empty text clears a
+// text setting. `doc` supplies the colours a single-colour write keeps.
+pub fn setting_writes(doc: &Toml, key: &str, value: &str) -> borg_types::BorgError!SettingWrite[] {
+    k := lowered(key);
+    view: &str = value.trim();
+    v := owned(view.bytes());
+    mut out: SettingWrite[] = [];
+    match k {
+        "provider" | "model" | "commit_model" | "commit_effort" | "title_model" | "title_effort" | "user_label" | "assistant_label" => {
+            if v.len() == 0 {
+                drop_key(&mut out, &k);
+            } else {
+                put(&mut out, &k, Toml::Str(v));
+            }
+        },
+        "effort" => {
+            if v.len() == 0 {
+                drop_key(&mut out, "effort");
+            } else {
+                put(&mut out, "effort", Toml::Str(lowered(&v)));
+            }
+        },
+        "fast" | "ultrafast" => {
+            on := switch_of(&k, &v)?;
+            put(&mut out, &k, Toml::Bool(on));
+            if on {
+                if k == "fast" {
+                    put(&mut out, "ultrafast", Toml::Bool(false));
+                } else {
+                    put(&mut out, "fast", Toml::Bool(false));
+                }
+            }
+        },
+        "speed" => {
+            i := word_index(&["standard", "fast", "ultrafast"], &v) ?? return bad_value("speed", "standard, fast or ultrafast");
+            put(&mut out, "fast", Toml::Bool(i == 1));
+            put(&mut out, "ultrafast", Toml::Bool(i == 2));
+        },
+        "steer_active" | "streaming_word" | "auto_expand_tools" | "auto_expand_thinking" | "tool_click_inline" | "action_descriptors" | "wrap_action_rows" | "show_done_at" | "animations" | "show_footer" | "key_hints" | "auto_copy" => {
+            put(&mut out, &k, Toml::Bool(switch_of(&k, &v)?));
+        },
+        "auto_copy_selection" => { put(&mut out, "auto_copy", Toml::Bool(switch_of(&k, &v)?)); },
+        "running_sweeps" => { put(&mut out, "animations", Toml::Bool(switch_of(&k, &v)?)); },
+        "show_action_done_at" => { put(&mut out, "show_done_at", Toml::Bool(switch_of(&k, &v)?)); },
+        "response_streaming" => {
+            i := word_index(&["paragraph", "token"], &v) ?? return bad_value(&k, "token or paragraph");
+            put(&mut out, "streaming_word", Toml::Bool(i == 1));
+        },
+        "tool_click" => {
+            i := word_index(&["fullscreen", "inline"], &v) ?? return bad_value(&k, "inline or fullscreen");
+            put(&mut out, "tool_click_inline", Toml::Bool(i == 1));
+        },
+        "access" | "permission_mode" => {
+            mut text := lowered(&v);
+            if text == "full" || text == "full-access" {
+                text = "full_access".to_string();
+            }
+            i := word_index(&["full_access", "auto", "manual"], &text) ?? return bad_value(&k, "full_access, auto or manual");
+            put(&mut out, "permission_mode", Toml::Str(access_word(i).to_string()));
+        },
+        "response_language" => {
+            i := language_index(&v, false) ?? return bad_value(&k, "a known language code");
+            put(&mut out, "response_language", Toml::Str(response_language_code(i).to_string()));
+        },
+        "ui_language" => {
+            i := language_index(&v, true) ?? return bad_value(&k, "a known language code");
+            put(&mut out, "ui_language", Toml::Str(ui_language_code(i).to_string()));
+        },
+        "thread_titles" => { put(&mut out, "thread_titles", choice_word(&k, &v, &["off", "same_provider", "all_providers"])?); },
+        "diff_expansion" => { put(&mut out, "diff_expansion", choice_word(&k, &v, &["expanded", "collapsed", "until_next_action"])?); },
+        "cursor" | "composer_cursor" => { put(&mut out, "cursor", choice_word(&k, &v, &["underline", "bar", "block"])?); },
+        "notifications" | "completion_notifications" => { put(&mut out, "notifications", choice_word(&k, &v, &["off", "unfocused", "always"])?); },
+        "sound" | "completion_sound" => { put(&mut out, "sound", choice_word(&k, &v, &["off", "unfocused", "always"])?); },
+        "keep_awake" | "prevent_sleep" => { put(&mut out, "keep_awake", choice_word(&k, &v, &["off", "on", "lid"])?); },
+        "icons" => {
+            mut text := lowered(&v);
+            if text == "nerd_font" || text == "nerd-font" {
+                text = "nerd".to_string();
+            }
+            put(&mut out, "icons", choice_word(&k, &text, &["unicode", "ascii", "nerd"])?);
+        },
+        "refresh_fps" | "streaming_refresh_fps" => { put(&mut out, &k, number_in(&k, &v, 1, 1000)?); },
+        "horizontal_margin" => { put(&mut out, &k, number_in(&k, &v, 0, 40)?); },
+        "composer_max_height" => { put(&mut out, &k, number_in(&k, &v, 3, 30)?); },
+        "recent_directory_limit" => { put(&mut out, &k, number_in(&k, &v, 0, 20)?); },
+        "colours" | "colors" => {
+            items := list_of(&v);
+            if items.len() != 4 {
+                return bad_value(&k, "four #rrggbb colours");
+            }
+            mut checked: string[] = [];
+            for c in &items {
+                checked.push(hex_colour(c) ?? return bad_value(&k, "four #rrggbb colours"));
+            }
+            put(&mut out, "colours", strings_toml(&checked));
+        },
+        "pinned_models" => { put(&mut out, "pinned_models", strings_toml(&list_of(&v))); },
+        "capture.mode" => { put(&mut out, &k, choice_word(&k, &v, &["auto", "still", "multiframe"])?); },
+        "capture.hud" | "capture.include_cursor" | "dictation.enabled" | "lsp.enabled" => {
+            put(&mut out, &k, Toml::Bool(switch_of(&k, &v)?));
+        },
+        "capture.hotkey" | "dictation.backend" | "dictation.model" | "dictation.hotkey" | "dictation.language" | "remote.relay_url" | "remote.relay_ca" | "remote.listen" | "remote.push_url" => {
+            if v.len() == 0 {
+                drop_key(&mut out, &k);
+            } else {
+                put(&mut out, &k, Toml::Str(v));
+            }
+        },
+        "lsp.idle_timeout_secs" => { put(&mut out, &k, number_in(&k, &v, 0, 86400)?); },
+        _ => {
+            match colour_slot(&k) {
+                Some(slot) => {
+                    c := hex_colour(&v) ?? return bad_value(&k, "a #rrggbb colour");
+                    mut colours := default_colours();
+                    match Preferences::from_toml(doc) {
+                        p: Preferences => { colours = p.colours; },
+                        e: borg_types::BorgError => {}
+                    }
+                    colours[slot] = c;
+                    put(&mut out, "colours", strings_toml(&colours));
+                    return out;
+                },
+                None => {}
+            }
+            kv: &str = &k;
+            if !kv.starts_with("capture.") || k.len() <= 8 {
+                return borg_types::BorgError::about(.Invalid, &k, "unknown setting");
+            }
+            // Other capture preferences keep the type their text names.
+            if v.len() == 0 {
+                drop_key(&mut out, &k);
+            } else {
+                match parse_switch(&v) {
+                    Some(b) => { put(&mut out, &k, Toml::Bool(b)); },
+                    None => {
+                        match v.bytes().parse_u64() {
+                            Some(n) => { put(&mut out, &k, Toml::Int(n.i64())); },
+                            None => { put(&mut out, &k, Toml::Str(owned(v.bytes()))); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// Applies the writes to a copy of `doc`.
+fn apply_writes(doc: &Toml, writes: &SettingWrite[]) -> Toml {
+    mut next := copy_toml(doc);
+    for w in writes {
+        if w.remove {
+            updated := toml_remove(&next, &w.path);
+            next = updated;
+        } else {
+            updated := toml_set(&next, &w.path, &w.value);
+            next = updated;
+        }
+    }
+    return next;
+}
+
+// One settings write to the agent.toml at `path`, persisted atomically; the written document must
+// still load as a config. Answers the new document.
+pub fn set_config_key(path: &str, key: &str, value: &str) -> borg_types::BorgError!Toml {
+    doc := load_toml_file(path)?;
+    writes := setting_writes(&doc, key, value)?;
+    next := apply_writes(&doc, &writes);
+    save_config(path, &next)?;
+    return next;
 }
 
 // ================================================================================================

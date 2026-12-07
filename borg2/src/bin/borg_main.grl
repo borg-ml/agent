@@ -4,8 +4,10 @@ use env;
 use process;
 use fs;
 use time;
+use json;
 use tui_term;
 use tui_widgets;
+use tui_qr;
 use tui_app;
 use ffi_client;
 use ffi_crypto;
@@ -29,12 +31,17 @@ Usage:
   borg --ca <pem-path>            TLS CA certificate for remote --connect (or BORG_TLS_CA)
   borg --pair <borg-pair://v2/..> first contact with a host from its pairing URI
   borg --db <path>                client cache database
-  borg pair [--decode <uri>] [--json]   show what a pairing URI contains
+  borg login [PROVIDER]           open Settings › Providers to sign in (claude, openai, ...)
+  borg pair [--json]              create a pairing URI on the local borgd and show its QR code
+  borg pair --decode <uri> [--json]   show what a pairing URI contains
+  borg remote <command> [--json]  remote access: status, enroll, sync, pair, peers, unpair
   borg doctor [--json]            check libraries, terminal and borgd
   borg status                     is the local borgd running?
   borg capture [ARGS...]          run borg-capture
   borg migrate [ARGS...]          migrate Borg 1 data to v2
-  borg --version | --help");
+  borg --version | --help
+
+In the TUI: Ctrl+, or /settings opens Settings, Super+V (or the microphone) dictates.");
 }
 
 fn text(b: &[u8]) -> string {
@@ -176,13 +183,363 @@ fn run_sibling(name: &[u8], rest: &u8[][]) -> u64 {
     return wait(&p);
 }
 
+// ---- borgd JSON-RPC (borgd.sock) ----
+
+fn jm(key: &str, value: json::Value) -> json::Member {
+    return json::Member { key: key.to_string(), value: value };
+}
+
+fn js(s: &[u8]) -> json::Value {
+    return json::Value::Str(s.to_text_lossy());
+}
+
+fn field_text(v: &json::Value, key: &[u8]) -> u8[] {
+    match v.get(key) {
+        Some(f) => {
+            match f.as_str() {
+                Some(s) => { return s.bytes().copy(); },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    return u8[];
+}
+
+fn field_u64(v: &json::Value, key: &[u8]) -> u64 {
+    match v.get(key) {
+        Some(f) => {
+            match f.as_i64() {
+                Some(n) => { return n.max(0).u64(); },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    return 0;
+}
+
+fn field_bool(v: &json::Value, key: &[u8]) -> bool {
+    match v.get(key) {
+        Some(f) => { return f.as_bool() ?? false; },
+        None => {}
+    }
+    return false;
+}
+
+// One request to the local borgd; its reply object (`result` or `error`), None when borgd does
+// not answer within 30 s.
+fn local_rpc(method: &[u8], params: json::Value) -> json::Value? {
+    sock := tui_app::cstring(&tui_app::borgd_socket());
+    mut fd := ffi_sys::FdOut { val: -1 };
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_sys::borg_ipc_connect(sock.cstr(), &mut fd);
+    }
+    if (rc != 0) || (fd.val < 0) {
+        return None;
+    }
+    mut s := net_tunnel::TcpStream { fd: fd.val.wrap_i32() };
+    mut line := json::to_text(&json::Value::Object(json::Member[jm("id", json::Value::Int(1)), jm("method", js(method)), jm("params", params)])).bytes().copy();
+    line.push(10);
+    mut off: u64 = 0;
+    while off < line.len() {
+        r := s.write(&line[off..]);
+        if r.st != .Ok {
+            s.close();
+            return None;
+        }
+        off += r.n;
+    }
+    mut buf := u8[];
+    mut chunk := u8[0; 65536];
+    mut now: u64 = 0;
+    unsafe {
+        now = ffi_sys::borg_mono_ms();
+    }
+    deadline := now + 30000;
+    loop {
+        unsafe {
+            now = ffi_sys::borg_mono_ms();
+        }
+        if now > deadline {
+            break;
+        }
+        if !net_tunnel::wait_fd(s.fd, net_tunnel::POLLIN, 500) {
+            continue;
+        }
+        r := s.read(&mut chunk);
+        if (r.st != .Ok) || (r.n == 0) {
+            break;
+        }
+        buf.append(&chunk[..r.n]);
+        match buf.find("\n") {
+            Some(end) => {
+                s.close();
+                return match json::parse(&buf[..end]) {
+                    v: json::Value => Some(v),
+                    e: json::Error => None
+                };
+            },
+            None => {}
+        }
+    }
+    s.close();
+    return None;
+}
+
+// A borgd call for a subcommand: the reply when it carries a `result`, or None after saying why.
+fn call_borgd(label: &str, method: &[u8], params: json::Value) -> json::Value? {
+    let Some(v) = local_rpc(method, params) else {
+        s := text(&tui_app::borgd_socket());
+        println(f"{label}: borgd is not running ({s}); start it with `borgd`");
+        return None;
+    };
+    if v.get("result").is_some() {
+        return Some(v);
+    }
+    mut e := field_text(&v, "error");
+    if e.len() == 0 {
+        e = "no reply".bytes().copy();
+    }
+    et := text(&e);
+    println(f"{label}: {et}");
+    return None;
+}
+
+// A pairing URI as a scannable QR code above the URI itself.
+fn show_pairing(r: &json::Value) {
+    uri := field_text(r, "uri");
+    print(text(&tui_qr::terminal_text(&uri)));
+    println("Scan the QR code with the Borg app, or paste this single-use pairing URI on the new device:");
+    u := text(&uri);
+    println(f"  {u}");
+    exp := field_u64(r, "expires_ms");
+    println(f"Expires at {exp} (unix ms). Connect with: borg --pair <uri>");
+}
+
+// ---- borg remote ----
+
+fn remote_usage() {
+    println("usage: borg remote <command> [--json]
+
+Commands:
+  status                                   relay, direct listener, paired devices and peers
+  enroll <borg-pair://v2/...> [--name L]   enroll another host as a remote peer
+  sync [--session <id>] [--send-pending]   refresh peer discovery, retry pending messages
+  pair [--relay <url>] [--ttl <secs>]      create a pairing URI and show its QR code
+  peers                                    enrolled peer hosts and their instances
+  unpair [--device <id>] [--peer <id>]     revoke a paired device or remove a peer host");
+}
+
+fn remote(rest: &u8[][]) -> u64 {
+    if rest.len() == 0 {
+        remote_usage();
+        return 2;
+    }
+    sub := rest[0].copy();
+    for a in rest {
+        if (a == "--help") || (a == "-h") || (a == "help") {
+            remote_usage();
+            return 0;
+        }
+    }
+    mut json_out := false;
+    mut send_pending := false;
+    mut words := u8[][];
+    mut name := u8[];
+    mut session := u8[];
+    mut relay := u8[];
+    mut ttl := u8[];
+    mut device := u8[];
+    mut peer := u8[];
+    mut i: u64 = 1;
+    while i < rest.len() {
+        a := rest[i].copy();
+        i += 1;
+        if a == "--json" {
+            json_out = true;
+            continue;
+        }
+        if a == "--send-pending" {
+            send_pending = true;
+            continue;
+        }
+        if !a.starts_with("--") {
+            words.push(a);
+            continue;
+        }
+        (flag, inline) := match a.find("=") {
+            Some(e) => (a[0..e].copy(), Some(a[e + 1..a.len()].copy())),
+            None => (a.copy(), None)
+        };
+        takes := (flag == "--name") || (flag == "--session") || (flag == "--relay") || (flag == "--ttl") || (flag == "--device") || (flag == "--peer");
+        if !takes {
+            f := text(&flag);
+            println(f"borg remote: unknown option {f} (see borg remote --help)");
+            return 2;
+        }
+        mut value := u8[];
+        match inline {
+            Some(v) => { value = v; },
+            None => {
+                if i >= rest.len() {
+                    f := text(&flag);
+                    println(f"borg remote: {f} needs a value");
+                    return 2;
+                }
+                value = rest[i].copy();
+                i += 1;
+            }
+        }
+        if flag == "--name" {
+            name = value;
+        } else if flag == "--session" {
+            session = value;
+        } else if flag == "--relay" {
+            relay = value;
+        } else if flag == "--ttl" {
+            ttl = value;
+        } else if flag == "--device" {
+            device = value;
+        } else {
+            peer = value;
+        }
+    }
+    mut method := u8[];
+    mut params := json::Member[];
+    if sub == "status" {
+        method = "remote.status".bytes().copy();
+    } else if sub == "enroll" {
+        if (words.len() != 1) || !words[0].starts_with(ffi_push::BORG_PAIR_URI_PREFIX.bytes()) {
+            println("usage: borg remote enroll <borg-pair://v2/...> [--name <label>] [--json]");
+            return 2;
+        }
+        method = "remote.enroll".bytes().copy();
+        params.push(jm("pair_uri", js(&words[0])));
+        if name.len() != 0 {
+            params.push(jm("name", js(&name)));
+        }
+    } else if sub == "sync" {
+        method = "remote.sync".bytes().copy();
+        if session.len() != 0 {
+            params.push(jm("session_id", js(&session)));
+        }
+        params.push(jm("send_pending", json::Value::Bool(send_pending)));
+    } else if sub == "pair" {
+        method = "pair.create".bytes().copy();
+        params.push(jm("relay_url", js(&relay)));
+        if ttl.len() != 0 {
+            let Some(secs) = net_tunnel::parse_dec(&ttl) else {
+                println("borg remote pair: --ttl needs a number of seconds");
+                return 2;
+            };
+            params.push(jm("ttl_secs", json::Value::Int(secs.i64())));
+        }
+    } else if sub == "peers" {
+        method = "remote.peers".bytes().copy();
+    } else if sub == "unpair" {
+        if (device.len() == 0) && (peer.len() == 0) {
+            println("usage: borg remote unpair [--device <id>] [--peer <id>] [--json]");
+            return 2;
+        }
+        method = "remote.unpair".bytes().copy();
+        if device.len() != 0 {
+            params.push(jm("device_id", js(&device)));
+        }
+        if peer.len() != 0 {
+            params.push(jm("peer_id", js(&peer)));
+        }
+    } else {
+        s := text(&sub);
+        println(f"borg remote: unknown command {s} (see borg remote --help)");
+        return 2;
+    }
+    if (words.len() != 0) && (sub != "enroll") {
+        w := text(&words[0]);
+        println(f"borg remote: unexpected argument {w}");
+        return 2;
+    }
+    let Some(reply) = call_borgd("borg remote", &method, json::Value::Object(params)) else {
+        return 1;
+    };
+    let Some(r) = reply.get("result") else {
+        return 1;
+    };
+    if json_out {
+        println(json::to_text(r));
+    } else if sub == "pair" {
+        show_pairing(r);
+    } else if sub == "status" {
+        summary := text(&field_text(r, "summary"));
+        host := text(&field_text(r, "host_id"));
+        relay_url := text(&field_text(r, "relay_url"));
+        online := if field_bool(r, "relay_online") { "online" } else { "offline" };
+        port := field_u64(r, "direct_port");
+        devices := field_u64(r, "paired_devices");
+        peers := match r.get("peers") { Some(p) => p.len(), None => 0 };
+        println(f"remote: {summary}");
+        println(f"  host id         {host}");
+        if relay_url.len() != 0 {
+            println(f"  relay           {relay_url} ({online})");
+        }
+        if port != 0 {
+            println(f"  direct port     {port}");
+        }
+        println(f"  paired devices  {devices}");
+        println(f"  peers           {peers}");
+    } else {
+        println(json::to_pretty(r));
+    }
+    return 0;
+}
+
+// ---- borg login ----
+
+fn login(cli: &tui_app::Cli) -> u64 {
+    mut lane := u8[];
+    for a in &cli.rest {
+        if (a == "--help") || (a == "-h") {
+            println("usage: borg login [PROVIDER]
+
+Opens Settings › Providers in the TUI, where each provider signs in with a browser (a QR code
+and link for another device, a device code, or a pasted code) or an API key. PROVIDER opens
+that provider's page: claude, openai, google, opencode, glm, kimi, qwen, openrouter, vercel,
+grok or muse.");
+            return 0;
+        }
+        if a.starts_with("-") {
+            o := text(a);
+            println(f"borg login: unknown option {o} (see borg login --help)");
+            return 2;
+        }
+        lane = a.copy();
+    }
+    mut slash := "/login".bytes().copy();
+    if lane.len() != 0 {
+        slash.push(32);
+        slash.append(&lane);
+    }
+    return tui(cli, &slash);
+}
+
 // ---- borg pair ----
 
 fn pair(cli: &tui_app::Cli) -> u64 {
     if cli.decode.len() == 0 {
-        println("usage: borg pair --decode <borg-pair://v2/...>");
-        println("Scan or paste the pairing URI that `borgd pair` shows on the host.");
-        return 2;
+        // Without a URI: a fresh one from the local borgd, as a QR code to scan.
+        let Some(reply) = call_borgd("borg pair", "pair.create", json::Value::Object(json::Member[])) else {
+            return 1;
+        };
+        let Some(r) = reply.get("result") else {
+            return 1;
+        };
+        if cli.json {
+            println(json::to_text(r));
+        } else {
+            show_pairing(r);
+        }
+        return 0;
     }
     uri := cli.decode.trim().copy();
     mut info: ffi_push::BorgPairInfo;
@@ -333,9 +690,25 @@ fn doctor(cli: &tui_app::Cli) -> u64 {
     check(&mut checks, "config", have_identity, false, &cfg_detail);
     db := if cli.db.len() != 0 { cli.db.copy() } else { tui_app::default_db() };
     check(&mut checks, "client db", true, false, &db);
-    d := tui_app::Dictation::probe();
-    dict_detail := if d.available { "ready".bytes().copy() } else { d.reason.copy() };
-    check(&mut checks, "dictation", d.available, false, &dict_detail);
+    // Dictation runs in borgd: ask it what is installed.
+    mut dict_ok := false;
+    mut dict_detail := "borgd not running".bytes().copy();
+    if alive {
+        match local_rpc("dictation.ensure", json::Value::Object(json::Member[])) {
+            Some(v) => {
+                match v.get("result") {
+                    Some(r) => {
+                        dict_ok = field_bool(r, "ready");
+                        missing := field_text(r, "missing");
+                        dict_detail = if dict_ok { "ready".bytes().copy() } else if missing.len() != 0 { missing } else { "not set up (Super+V in the TUI)".bytes().copy() };
+                    },
+                    None => { dict_detail = field_text(&v, "error"); }
+                }
+            },
+            None => { dict_detail = "borgd did not answer".bytes().copy(); }
+        }
+    }
+    check(&mut checks, "dictation", dict_ok, false, &dict_detail);
     mut failed := false;
     for c in &checks {
         if c.required && !c.ok {
@@ -681,7 +1054,7 @@ fn open_client(cli: &tui_app::Cli) -> OpenedClient {
     };
 }
 
-fn tui(cli: &tui_app::Cli) -> u64 {
+fn tui(cli: &tui_app::Cli, slash: &[u8]) -> u64 {
     term := process::var("TERM") ?? u8[];
     borg_tui := process::var("BORG_TUI") ?? u8[];
     if !tui_term::rich_tui_allowed(&term, &borg_tui) {
@@ -737,7 +1110,8 @@ fn tui(cli: &tui_app::Cli) -> u64 {
         cwd: cwd,
         alt_screen: screen != "inline",
         pairing: pairing,
-        offline_reason: reason
+        offline_reason: reason,
+        slash: slash.copy()
     };
     code := tui_app::run(opts);
     if opened.from_pair_uri && (client != 0) {
@@ -786,6 +1160,8 @@ fn main() -> u64 {
         .Status => { return status(); },
         .Capture => { return run_sibling("borg-capture", &cli.rest); },
         .Migrate => { return migrate(&cli.rest); },
-        .Tui => { return tui(&cli); }
+        .Remote => { return remote(&cli.rest); },
+        .Login => { return login(&cli); },
+        .Tui => { return tui(&cli, ""); }
     }
 }

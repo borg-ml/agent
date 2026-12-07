@@ -1,4 +1,6 @@
 module core_config_test;
+use fs;
+use host;
 use borg_types;
 use borg_config;
 use borg_types::AuthMethod;
@@ -479,10 +481,141 @@ fn codex_checks(t: &mut Tally) {
     check(t, none.login == .None && method_code(none.method()) == 255, "codex: no login at all");
 }
 
+// ---- settings: the settings screen's agent.toml keys, serialization and atomic writes ----------
+
+fn write_fails(path: &str, key: &str, value: &str) -> bool {
+    match borg_config::set_config_key(path, key, value) {
+        doc: Toml => { return false; },
+        e: BorgError => { return true; }
+    }
+}
+
+fn settings_checks(t: &mut Tally) {
+    d := BorgConfig::defaults();
+    check(t, d.prefs.steer_active && d.prefs.thread_titles == 1 && d.prefs.colours.len() == 4 && d.prefs.icons == "unicode" && d.prefs.refresh_fps == 120 && d.capture.hud && !d.dictation.enabled && d.lsp.enabled && d.lsp.idle_timeout_secs == 600 && d.mcp_servers.len() == 0, "settings: defaults match the settings screen's");
+
+    text := "effort = \"high\"
+fast = true
+permission_mode = \"manual\"
+response_language = \"de\"
+thread_titles = 2
+pinned_models = [\"claude-opus-5-5\", \"gpt-6-sol\"]
+diff_expansion = \"collapsed\"
+colours = [\"#000000\", \"#111111\", \"#222222\", \"#333333\"]
+ui_language = \"es\"
+cursor = \"block\"
+icons = \"nerd\"
+refresh_fps = 60
+notifications = \"always\"
+keep_awake = \"lid\"
+auto_copy = true
+user_label = \"me \\\"quoted\\\"\"
+
+[capture]
+mode = \"still\"
+hotkey = \"Super+Shift+S\"
+include_cursor = true
+region_confirm = false
+
+[dictation]
+enabled = true
+backend = \"parakeet\"
+model = \"parakeet-tdt\"
+
+[lsp]
+idle_timeout_secs = 120
+
+[mcp.docs]
+command = \"docs-mcp\"
+args = [\"--stdio\"]
+env = { TOKEN = \"t\" }
+
+[mcp.web]
+url = \"https://mcp.example.com\"
+headers = { Authorization = \"Bearer x\" }
+timeout_ms = 5000
+
+[mcp.broken]
+args = 7
+
+[mcp.servers.legacy]
+command = \"legacy-mcp\"
+
+[custom_providers.myco]
+name = \"MyCo\"
+base_url = \"https://api.myco.dev/v1\"
+keys = [\"work\"]
+active_key = \"work\"
+models = [{ id = \"m1\", name = \"Model One\", context_window = 128000, max_output = 8192, thinking = true }]
+";
+    c := BorgConfig::parse(text)!;
+    p := &c.prefs;
+    check(t, p.effort == "high" && p.fast && p.permission_mode == "manual" && p.access_index(1) == 2 && p.response_language == "de" && p.thread_titles == 2, "settings: agent and model preferences");
+    check(t, p.pinned_models.len() == 2 && p.pinned_models[1] == "gpt-6-sol" && p.diff_expansion == 1 && p.colours[3] == "#333333" && p.ui_language == "es" && p.cursor == 2 && p.icons == "nerd", "settings: transcript and appearance preferences");
+    check(t, p.refresh_fps == 60 && p.notifications == 2 && p.keep_awake == 2 && p.auto_copy && p.user_label == "me \"quoted\"" && p.assistant_label == "borg", "settings: numbers, alerts and labels");
+    check(t, c.capture.mode == "still" && c.capture.hotkey == "Super+Shift+S" && c.capture.include_cursor && c.capture.hud, "settings: [capture]");
+    check(t, c.dictation.enabled && c.dictation.backend == "parakeet" && c.dictation.model == "parakeet-tdt", "settings: [dictation]");
+    check(t, c.lsp.enabled && c.lsp.idle_timeout_secs == 120, "settings: [lsp]");
+    m := &c.mcp_servers;
+    check(t, m.len() == 4 && m[0].name == "docs" && m[0].transport == "stdio" && m[0].args.len() == 1 && m[0].env[0].key == "TOKEN" && m[0].config_error.len() == 0, "settings: a stdio [mcp.<name>] server");
+    check(t, m[1].transport == "http" && m[1].url == "https://mcp.example.com" && m[1].headers[0].value == "Bearer x" && m[1].timeout_ms == 5000, "settings: an http [mcp.<name>] server");
+    check(t, m[2].config_error == "mcp.broken.args is not a valid setting" && m[3].name == "legacy" && m[3].command == "legacy-mcp", "settings: a malformed server keeps its error; [mcp.servers.*] is still read");
+    cp := &c.custom_providers;
+    check(t, cp.len() == 1 && cp[0].id == "myco" && cp[0].api_format == "openai" && cp[0].active_key == "work" && cp[0].models.len() == 1 && cp[0].models[0].context_window == 128000 && cp[0].models[0].thinking, "settings: [custom_providers.<id>]");
+
+    check(t, BorgConfig::parse("icons = \"nerd_font\"\nthread_titles = \"same_provider\"\n")!.prefs.icons == "nerd", "settings: the settings screen's own spellings load");
+    check(t, config_error("refresh_fps = 0\n") == "refresh_fps", "settings: out-of-range number refused");
+    check(t, config_error("cursor = \"wide\"\n") == "cursor", "settings: unknown choice refused");
+    check(t, config_error("colours = [\"#fff\"]\n") == "colours", "settings: colours need four #rrggbb");
+    check(t, config_error("[custom_providers.x]\napi_format = \"soap\"\n") == "custom_providers.x.api_format", "settings: unknown api_format refused");
+
+    // Serialization: the written text loads back to the same settings and is stable.
+    doc := parse_toml(text)!;
+    out := borg_config::toml_to_text(&doc);
+    again := parse_toml(&out)!;
+    check(t, borg_config::toml_to_text(&again) == out, "settings: serialization is stable");
+    c2 := BorgConfig::from_toml(&again)!;
+    check(t, c2.prefs.user_label == "me \"quoted\"" && c2.prefs.pinned_models.len() == 2 && c2.mcp_servers.len() == 4 && c2.mcp_servers[1].headers.len() == 1 && c2.custom_providers[0].models[0].max_output == 8192 && c2.capture.include_cursor, "settings: the serialized document loads the same settings");
+    check(t, str_at(&again, "capture", "region_confirm") == "<not a string>", "settings: unknown capture keys survive a rewrite");
+
+    added := borg_config::toml_set(&doc, &borg_config::dotted("mcp.added"), &borg_config::mcp_server_toml(&c.mcp_servers[1]));
+    removed := borg_config::toml_remove(&added, &borg_config::dotted("mcp.docs"));
+    c3 := BorgConfig::from_toml(&parse_toml(&borg_config::toml_to_text(&removed))!)!;
+    check(t, c3.mcp_servers.len() == 4 && c3.mcp_servers[0].name == "web" && c3.mcp_servers[3].name == "added" && c3.mcp_servers[3].url == "https://mcp.example.com", "settings: mcp servers are added and removed by path");
+
+    // Atomic writes through settings keys (and the settings screen's aliases).
+    dir := f"/tmp/borg2-core-config-{host::now_ms()}";
+    path := f"{dir}/agent.toml";
+    fs::create_dir_all(dir.bytes()) ?? ();
+    fs::write(path.bytes(), b"# mine\nmodel = \"m\"\n\n[search]\nbackend = \"exa\"\n") ?? ();
+    borg_config::set_config_key(&path, "effort", "XHigh")!;
+    borg_config::set_config_key(&path, "response_streaming", "token")!;
+    borg_config::set_config_key(&path, "prevent_sleep", "lid")!;
+    borg_config::set_config_key(&path, "speed", "ultrafast")!;
+    borg_config::set_config_key(&path, "assistant_label_color", "#ABCDEF")!;
+    borg_config::set_config_key(&path, "capture.region_confirm", "false")!;
+    borg_config::set_config_key(&path, "dictation.enabled", "on")!;
+    borg_config::set_config_key(&path, "access", "0")!;
+    borg_config::set_config_key(&path, "thread_titles", "off")!;
+    written := fs::read_text(path.bytes()) ?? "".to_string();
+    w := BorgConfig::parse(&written)!;
+    check(t, w.prefs.effort == "xhigh" && w.prefs.streaming_word && w.prefs.keep_awake == 2 && w.prefs.ultrafast && !w.prefs.fast && w.prefs.colours[2] == "#abcdef" && w.prefs.colours[0] == "#4aa3ff", "settings: set_config_key writes typed values under their agent.toml keys");
+    check(t, w.dictation.enabled && w.prefs.permission_mode == "full_access" && w.prefs.thread_titles == 0, "settings: tables and choices are written");
+    wdoc := parse_toml(&written)!;
+    check(t, str_at(&wdoc, "search", "backend") == "exa" && str_at(&wdoc, "capture", "region_confirm") == "<not a string>", "settings: unrelated sections are preserved");
+    check(t, write_fails(&path, "refresh_fps", "0") && write_fails(&path, "no_such_setting", "1") && write_fails(&path, "cursor", "wide"), "settings: invalid writes are refused");
+    check(t, (fs::read_text(path.bytes()) ?? "".to_string()) == written, "settings: a refused write leaves the file untouched");
+    borg_config::set_config_key(&path, "effort", "")!;
+    cleared := BorgConfig::parse(&(fs::read_text(path.bytes()) ?? "".to_string()))!;
+    check(t, cleared.prefs.effort == "" && cleared.prefs.ultrafast, "settings: an empty text clears its key");
+    fs::remove_dir_all(dir.bytes()) ?? ();
+}
+
 fn main() -> u64 {
     mut t := Tally { pass: 0, fail: 0 };
     toml_checks(&mut t);
     config_checks(&mut t);
+    settings_checks(&mut t);
     discovery_checks(&mut t);
     claude_checks(&mut t);
     codex_checks(&mut t);
