@@ -799,8 +799,36 @@ fn cli(st: &mut Stats) {
     c2 := tui_app::parse_cli(&args(&["--session", "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b", "--db=/tmp/x.db", "hi"]));
     check(st, "--session, --db=, prompt", (c2.session == "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b") && (c2.db == "/tmp/x.db") && (c2.prompt == "hi"));
     check(st, "bad --session rejected", tui_app::parse_cli(&args(&["--session", "nope"])).command == .Error);
-    c3 := tui_app::parse_cli(&args(&["--connect", "unix:/run/borgd.sock"]));
+    c3 := tui_app::parse_cli(&args(&["--connect", "unix:/run/borgd.sock", "--ca", "/tmp/ca.pem"]));
     check(st, "--connect", c3.connect == "unix:/run/borgd.sock");
+    check(st, "--ca", c3.ca_file == "/tmp/ca.pem");
+    hid := b"0123456789abcdef0123456789abcdef";
+    match tui_app::parse_connect_target(b"", b"/run/borgd.sock", hid) {
+        Some(t) => { check(st, "target default local", (t.kind == .Local) && (t.socket_path == "/run/borgd.sock")); },
+        None => { check(st, "target default local", false); }
+    }
+    match tui_app::parse_connect_target(b"unix:/tmp/b.sock", b"/run/borgd.sock", hid) {
+        Some(t) => { check(st, "target unix:", (t.kind == .Local) && (t.socket_path == "/tmp/b.sock")); },
+        None => { check(st, "target unix:", false); }
+    }
+    match tui_app::parse_connect_target(b"tls://127.0.0.1:9443", b"/run/borgd.sock", hid) {
+        Some(t) => { check(st, "target tls://", (t.kind == .Direct) && t.tls && (t.addr == "127.0.0.1:9443") && (t.sni == "127.0.0.1")); },
+        None => { check(st, "target tls://", false); }
+    }
+    match tui_app::parse_connect_target(b"tls://[::1]:9443", b"/run/borgd.sock", hid) {
+        Some(t) => { check(st, "target tls ipv6", (t.kind == .Direct) && t.tls && (t.addr == "[::1]:9443") && (t.sni == "::1")); },
+        None => { check(st, "target tls ipv6", false); }
+    }
+    match tui_app::parse_connect_target(b"wss://relay.example:8443", b"/run/borgd.sock", hid) {
+        Some(t) => { check(st, "target wss auto path", (t.kind == .Relay) && t.tls && (t.addr == "relay.example:8443") && (t.ws_path == "/ws/client/0123456789abcdef0123456789abcdef")); },
+        None => { check(st, "target wss auto path", false); }
+    }
+    match tui_app::parse_connect_target(b"ws://127.0.0.1:8080/ws?host=abc", b"/run/borgd.sock", b"") {
+        Some(t) => { check(st, "target ws explicit path", (t.kind == .Relay) && !t.tls && (t.addr == "127.0.0.1:8080") && (t.ws_path == "/ws?host=abc")); },
+        None => { check(st, "target ws explicit path", false); }
+    }
+    check(st, "target bad scheme rejected", tui_app::parse_connect_target(b"ftp://x:21", b"/run/borgd.sock", hid).is_none());
+    check(st, "target tls without port rejected", tui_app::parse_connect_target(b"tls://host", b"/run/borgd.sock", hid).is_none());
     check(st, "--pair needs a v2 URI", tui_app::parse_cli(&args(&["--pair", "http://x"])).command == .Error);
     check(st, "--pair accepts borg-pair://v2/", tui_app::parse_cli(&args(&["--pair", "borg-pair://v2/abc"])).pair_uri == "borg-pair://v2/abc");
     c4 := tui_app::parse_cli(&args(&["pair", "--decode", "borg-pair://v2/abc", "--json"]));

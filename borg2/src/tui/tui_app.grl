@@ -8,9 +8,12 @@ use tui_markdown;
 use tui_widgets;
 use borg_proto;
 use ffi_client;
+use ffi_crypto;
 use ffi_sys;
 use ffi_media;
 use ffi_push;
+use net_http;
+use net_tunnel;
 
 // The Borg TUI runtime: an `AppController` that turns terminal input and `borg_client` events
 // into state changes and Borg Protocol v2 commands, and a zero-idle-CPU loop over `poll(2)` that
@@ -1891,6 +1894,7 @@ pub struct Cli {
     pub command: CliCommand,
     pub session: u8[],
     pub connect: u8[],
+    pub ca_file: u8[],
     pub pair_uri: u8[],
     pub db: u8[],
     pub prompt: u8[],
@@ -1946,14 +1950,14 @@ pub fn format_uuid(id: &[u8]) -> u8[] {
 }
 
 fn cli_error(msg: &[u8]) -> Cli {
-    mut c := Cli { command: .Error, session: u8[], connect: u8[], pair_uri: u8[], db: u8[], prompt: u8[], decode: u8[], json: false, rest: u8[][], error: msg.copy() };
+    mut c := Cli { command: .Error, session: u8[], connect: u8[], ca_file: u8[], pair_uri: u8[], db: u8[], prompt: u8[], decode: u8[], json: false, rest: u8[][], error: msg.copy() };
     c.command = .Error;
     return c;
 }
 
 // Parses `borg` arguments (without argv[0]).
 pub fn parse_cli(args: &u8[][]) -> Cli {
-    mut c := Cli { command: .Tui, session: u8[], connect: u8[], pair_uri: u8[], db: u8[], prompt: u8[], decode: u8[], json: false, rest: u8[][], error: u8[] };
+    mut c := Cli { command: .Tui, session: u8[], connect: u8[], ca_file: u8[], pair_uri: u8[], db: u8[], prompt: u8[], decode: u8[], json: false, rest: u8[][], error: u8[] };
     mut words := u8[][];
     mut i: u64 = 0;
     while i < args.len() {
@@ -1997,7 +2001,7 @@ pub fn parse_cli(args: &u8[][]) -> Cli {
                 i += 1;
                 continue;
             }
-            takes := (name == "--session") || (name == "--connect") || (name == "--pair") || (name == "--db") || (name == "--decode");
+            takes := (name == "--session") || (name == "--connect") || (name == "--ca") || (name == "--pair") || (name == "--db") || (name == "--decode");
             if !takes {
                 mut msg := "unknown option ".bytes().copy();
                 msg.append(&name);
@@ -2025,6 +2029,8 @@ pub fn parse_cli(args: &u8[][]) -> Cli {
                 c.session = value;
             } else if name == "--connect" {
                 c.connect = value;
+            } else if name == "--ca" {
+                c.ca_file = value;
             } else if name == "--pair" {
                 if !value.starts_with(ffi_push::BORG_PAIR_URI_PREFIX.bytes()) {
                     return cli_error("--pair needs a borg-pair://v2/ URI");
@@ -2135,12 +2141,207 @@ pub fn socket_alive(path: &[u8]) -> bool {
     return true;
 }
 
+// ---- transport targets ----
+
+pub enum TransportKind: u8 {
+    Local = 0,
+    Direct = 1,
+    Relay = 2
+}
+
+pub struct ConnectTarget {
+    pub kind: TransportKind,
+    pub tls: bool,
+    pub socket_path: u8[],
+    pub addr: u8[],
+    pub sni: u8[],
+    pub authority: u8[],
+    pub ws_path: u8[]
+}
+
+pub fn local_target(sock: &[u8]) -> ConnectTarget {
+    return ConnectTarget {
+        kind: .Local,
+        tls: false,
+        socket_path: sock.copy(),
+        addr: u8[],
+        sni: u8[],
+        authority: u8[],
+        ws_path: u8[]
+    };
+}
+
+fn split_host_and_port(hostport: &[u8], default_port: u64, port_required: bool) -> (u8[], u8[], u64)? {
+    if hostport.len() == 0 {
+        return None;
+    }
+    if hostport[0] == 91 {
+        // Bracketed IPv6 literal: `[::1]` or `[::1]:443`
+        mut close: u64 = 0;
+        for i, c in hostport {
+            if c == 93 {
+                close = i;
+                break;
+            }
+        }
+        if close <= 1 {
+            return None;
+        }
+        sni := hostport[1..close].copy();
+        bracketed := hostport[0..close + 1].copy();
+        if close + 1 == hostport.len() {
+            if port_required {
+                return None;
+            }
+            return Some((bracketed, sni, default_port));
+        }
+        if hostport[close + 1] != 58 {
+            return None;
+        }
+        p := net_tunnel::parse_dec(hostport[close + 2..hostport.len()]) ?? return None;
+        if (p == 0) || (p > 65535) {
+            return None;
+        }
+        return Some((bracketed, sni, p));
+    }
+    mut colon: u64? = None;
+    for i, c in hostport {
+        if c == 58 {
+            if colon.is_some() {
+                return None;
+            }
+            colon = Some(i);
+        }
+    }
+    match colon {
+        Some(pos) => {
+            if (pos == 0) || (pos + 1 >= hostport.len()) {
+                return None;
+            }
+            host := hostport[0..pos].copy();
+            p := net_tunnel::parse_dec(hostport[pos + 1..hostport.len()]) ?? return None;
+            if (p == 0) || (p > 65535) {
+                return None;
+            }
+            return Some((host.copy(), host, p));
+        },
+        None => {
+            if port_required {
+                return None;
+            }
+            return Some((hostport.copy(), hostport.copy(), default_port));
+        }
+    }
+}
+
+// Parses `unix:PATH`, `/PATH`, `tls://HOST:PORT`, `direct://HOST:PORT`, `tcp://HOST:PORT`,
+// `wss://HOST[:PORT][/PATH]`, or `ws://HOST[:PORT][/PATH]` into a ConnectTarget.
+pub fn parse_connect_target(raw: &[u8], default_sock: &[u8], host_id_hex: &[u8]) -> ConnectTarget? {
+    if raw.len() == 0 {
+        return Some(local_target(default_sock));
+    }
+    if raw.starts_with(b"unix:") {
+        p := raw[5..raw.len()];
+        if p.len() == 0 {
+            return None;
+        }
+        return Some(local_target(p));
+    }
+    if raw.starts_with(b"/") || raw.starts_with(b"./") {
+        return Some(local_target(raw));
+    }
+    mut kind := TransportKind::Local;
+    mut tls := false;
+    mut default_port: u64 = 0;
+    mut port_required := false;
+    mut rest := u8[];
+    if raw.starts_with(b"tls://") {
+        kind = .Direct;
+        tls = true;
+        port_required = true;
+        rest = raw[6..raw.len()].copy();
+    } else if raw.starts_with(b"direct://") {
+        kind = .Direct;
+        tls = true;
+        port_required = true;
+        rest = raw[9..raw.len()].copy();
+    } else if raw.starts_with(b"tcp://") {
+        kind = .Direct;
+        tls = false;
+        port_required = true;
+        rest = raw[6..raw.len()].copy();
+    } else if raw.starts_with(b"wss://") {
+        kind = .Relay;
+        tls = true;
+        default_port = 443;
+        rest = raw[6..raw.len()].copy();
+    } else if raw.starts_with(b"https://") {
+        kind = .Relay;
+        tls = true;
+        default_port = 443;
+        rest = raw[8..raw.len()].copy();
+    } else if raw.starts_with(b"ws://") {
+        kind = .Relay;
+        tls = false;
+        default_port = 80;
+        rest = raw[5..raw.len()].copy();
+    } else if raw.starts_with(b"http://") {
+        kind = .Relay;
+        tls = false;
+        default_port = 80;
+        rest = raw[7..raw.len()].copy();
+    } else {
+        return None;
+    }
+    mut end: u64 = 0;
+    while (end < rest.len()) && (rest[end] != 47) && (rest[end] != 63) {
+        end += 1;
+    }
+    hostport := rest[0..end];
+    (host_addr, sni, port) := split_host_and_port(hostport, default_port, port_required) ?? return None;
+    mut addr := host_addr.copy();
+    addr.push(58);
+    net_tunnel::push_dec(&mut addr, port);
+    mut authority := addr.copy();
+    mut ws_path := u8[];
+    if kind == .Relay {
+        tail := rest[end..rest.len()];
+        if (tail.len() == 0) || (tail == b"/") {
+            if host_id_hex.len() != 32 {
+                return None;
+            }
+            ws_path.append(b"/ws/client/");
+            ws_path.append(host_id_hex);
+        } else if tail[0] == 63 {
+            ws_path.push(47);
+            ws_path.append(tail);
+        } else {
+            ws_path = tail.copy();
+        }
+    } else if end < rest.len() {
+        // Direct TLS/TCP endpoints take no URL path (allow bare trailing '/').
+        if rest[end..rest.len()] != b"/" {
+            return None;
+        }
+    }
+    return Some(ConnectTarget {
+        kind: kind,
+        tls: tls,
+        socket_path: u8[],
+        addr: addr,
+        sni: sni,
+        authority: authority,
+        ws_path: ws_path
+    });
+}
+
 // ---- the tty loop ----
 
 pub struct RunOptions {
     pub client: u64,
     pub session_id: u8[],
-    pub socket_path: u8[],
+    pub target: ConnectTarget,
+    pub ca_file: u8[],
     pub prompt: u8[],
     pub cwd: u8[],
     pub alt_screen: bool,
@@ -2148,22 +2349,31 @@ pub struct RunOptions {
     pub offline_reason: u8[]
 }
 
-fn poll_add(fds: &mut u8[], fd: i64) {
+fn poll_add_events(fds: &mut u8[], fd: i64, events: u64) {
     v := fd.wrap_u32();
     fds.push((v & 255).wrap_u8());
     fds.push(((v >> 8) & 255).wrap_u8());
     fds.push(((v >> 16) & 255).wrap_u8());
     fds.push(((v >> 24) & 255).wrap_u8());
-    // events = POLLIN
-    fds.push(1);
+    ev := events.wrap_u16();
+    fds.push((ev & 255).wrap_u8());
+    fds.push(((ev >> 8) & 255).wrap_u8());
     fds.push(0);
     fds.push(0);
-    fds.push(0);
+}
+
+fn poll_add(fds: &mut u8[], fd: i64) {
+    poll_add_events(fds, fd, 1);
 }
 
 fn poll_ready(fds: &u8[], k: u64) -> bool {
     // revents: POLLIN | POLLHUP | POLLERR
     return (fds[8 * k + 6] & 25) != 0;
+}
+
+fn poll_ready_any(fds: &u8[], k: u64) -> bool {
+    // revents: POLLIN | POLLOUT | POLLHUP | POLLERR
+    return (fds[8 * k + 6] & 29) != 0;
 }
 
 fn write_fd(fd: i64, bytes: &[u8]) -> bool {
@@ -2200,16 +2410,90 @@ fn mono_ms() -> u64 {
     return t;
 }
 
-// The client side of the loop: transport and outbox plumbing between `borg_client` and a local
-// IPC socket.
+fn dummy_conn() -> net_tunnel::Conn {
+    mut c := net_tunnel::Conn::new(net_tunnel::TlsStream::plain(net_tunnel::TcpStream { fd: -1 }));
+    c.failed = true;
+    return c;
+}
+
+// The client side of the loop: transport and outbox plumbing between `borg_client` and local IPC,
+// direct TLS 1.3 (`tls://`/`tcp://`), or the thin relay (`wss://`/`ws://`).
 struct Link {
     client: u64,
-    socket_path: u8[],
+    target: ConnectTarget,
+    tls_ctx: u64,
+    tls_error: u8[],
     fd: i64,
+    has_conn: bool,
+    conn: net_tunnel::Conn,
+    ws_upgrading: bool,
+    ws_upgrader: net_tunnel::WsUpgrader,
+    ws_dec: net_http::WsDecoder,
+    transport_up: bool,
     gen: u64
 }
 
 impl Link {
+    fn new(client: u64, target: ConnectTarget, ca_file: &[u8]) -> Link {
+        mut ctx: u64 = 0;
+        mut tls_err := u8[];
+        if target.tls && (target.kind != .Local) {
+            match net_tunnel::tls_client_ctx(ca_file, b"") {
+                h: u64 => { ctx = h; },
+                e: net_tunnel::NetError => {
+                    _ := e;
+                    tls_err = "cannot create TLS client context (check --ca)".bytes().copy();
+                }
+            }
+        }
+        return Link {
+            client: client,
+            target: target,
+            tls_ctx: ctx,
+            tls_error: tls_err,
+            fd: -1,
+            has_conn: false,
+            conn: dummy_conn(),
+            ws_upgrading: false,
+            ws_upgrader: net_tunnel::WsUpgrader::new(u8[]),
+            ws_dec: net_http::WsDecoder::client(),
+            transport_up: false,
+            gen: 0
+        };
+    }
+
+    fn route_id(&self) -> u32 {
+        return match self.target.kind {
+            .Local => ffi_client::BorgRoute::LocalIpc.u32(),
+            .Direct => ffi_client::BorgRoute::DirectLan.u32(),
+            .Relay => ffi_client::BorgRoute::ThinRelay.u32()
+        };
+    }
+
+    fn poll_fd(&self) -> i64 {
+        if self.target.kind == .Local {
+            return self.fd;
+        }
+        if self.has_conn {
+            return self.conn.fd().i64();
+        }
+        return -1;
+    }
+
+    fn poll_events(&self) -> u64 {
+        if self.target.kind == .Local {
+            return 1;
+        }
+        if self.has_conn {
+            return self.conn.events();
+        }
+        return 0;
+    }
+
+    fn has_pending(&self) -> bool {
+        return self.has_conn && self.conn.has_pending();
+    }
+
     fn flush_pending(&mut self, app: &mut AppController, now: u64) {
         c := self.client;
         if app.subscribe.len() == 16 {
@@ -2258,7 +2542,7 @@ impl Link {
             app.state.dirty.mark(tui_state::DIRTY_STATUS);
         }
         // Transmit.
-        if self.fd >= 0 {
+        if self.transport_up {
             mut buf := u8[0; ffi_client::BORG_CLIENT_MAX_UNIT];
             loop {
                 mut n := ffi_client::SizeOut { val: 0 };
@@ -2269,10 +2553,22 @@ impl Link {
                 if rc != ffi_client::BORG_CLIENT_OK {
                     break;
                 }
-                if !write_fd(self.fd, buf[0..n.val]) {
-                    self.fail(now);
-                    break;
+                if self.target.kind == .Local {
+                    if !write_fd(self.fd, buf[0..n.val]) {
+                        self.fail(now);
+                        break;
+                    }
+                } else if self.target.kind == .Direct {
+                    self.conn.send(buf[0..n.val]);
+                } else {
+                    self.conn.send(&net_tunnel::ws_message(true, .Binary, buf[0..n.val]));
                 }
+            }
+        }
+        if self.has_conn {
+            self.conn.flush_tx();
+            if self.conn.failed {
+                self.fail(now);
             }
         }
         mut stats: ffi_client::BorgClientStats;
@@ -2286,30 +2582,124 @@ impl Link {
         }
     }
 
+    fn dial_remote_stream(&mut self) -> net_tunnel::TlsStream? {
+        tcp := net_tunnel::TcpStream::open(&self.target.addr) ?? return None;
+        if self.target.tls {
+            if self.tls_ctx == 0 {
+                return None;
+            }
+            return match net_tunnel::TlsStream::client(tcp, self.tls_ctx, &self.target.sni) {
+                s: net_tunnel::TlsStream => Some(s),
+                e: net_tunnel::NetError => {
+                    _ := e;
+                    None
+                }
+            };
+        }
+        return Some(net_tunnel::TlsStream::plain(tcp));
+    }
+
     fn dial(&mut self, gen: u64, route: u32, now: u64) {
         self.close();
         self.gen = gen;
-        if route != ffi_client::BorgRoute::LocalIpc.u32() {
+        if route != self.route_id() {
+            self.fail(now);
+            return;
+        }
+        if self.target.kind == .Local {
+            p := cstring(&self.target.socket_path);
+            mut fd := ffi_sys::FdOut { val: -1 };
+            mut rc: i32 = 0;
             unsafe {
-                ffi_client::borg_client_transport_failed(self.client, gen, ffi_client::BorgTransportError::Io.u32(), now);
+                rc = ffi_sys::borg_ipc_connect(p.cstr(), &mut fd);
+            }
+            if (rc != 0) || (fd.val < 0) {
+                self.fail(now);
+                return;
+            }
+            self.fd = fd.val;
+            self.transport_up = true;
+            unsafe {
+                ffi_client::borg_client_transport_connected(self.client, gen, now);
             }
             return;
         }
-        p := cstring(&self.socket_path);
-        mut fd := ffi_sys::FdOut { val: -1 };
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_sys::borg_ipc_connect(p.cstr(), &mut fd);
-        }
-        if (rc != 0) || (fd.val < 0) {
-            unsafe {
-                ffi_client::borg_client_transport_failed(self.client, gen, ffi_client::BorgTransportError::Io.u32(), now);
+        let Some(stream) = self.dial_remote_stream() else {
+            self.fail(now);
+            return;
+        };
+        if self.target.kind == .Direct {
+            self.conn = net_tunnel::Conn::pending(stream);
+            self.has_conn = true;
+            self.ws_upgrading = false;
+            self.conn.flush_tx();
+            if self.conn.failed {
+                self.fail(now);
+                return;
+            }
+            if self.conn.established() {
+                self.transport_up = true;
+                unsafe {
+                    ffi_client::borg_client_transport_connected(self.client, gen, now);
+                }
             }
             return;
         }
-        self.fd = fd.val;
+        // ThinRelay: RFC 6455 WebSocket upgrade with DPoP and/or pairing relay ticket.
+        mut extra := net_http::Header[];
+        mut tok := u8[0; 8192];
+        mut tok_len := ffi_client::SizeOut { val: 0 };
+        mut tok_rc: i32 = 0;
         unsafe {
-            ffi_client::borg_client_transport_connected(self.client, gen, now);
+            tok_rc = ffi_client::borg_client_relay_token(self.client, &mut tok, &mut tok_len);
+        }
+        if (tok_rc == ffi_client::BORG_CLIENT_OK) && (tok_len.val > 0) {
+            extra.push(net_tunnel::dpop_header(tok[0..tok_len.val]));
+        }
+        mut ticket := u8[0; 128];
+        mut ticket_len := ffi_client::SizeOut { val: 0 };
+        mut ticket_rc: i32 = 0;
+        unsafe {
+            ticket_rc = ffi_client::borg_client_pair_relay_ticket(self.client, &mut ticket, &mut ticket_len);
+        }
+        if (ticket_rc == ffi_client::BORG_CLIENT_OK) && (ticket_len.val > 0) {
+            extra.push(net_http::Header::new(b"X-Borg-Pair-Ticket", ticket[0..ticket_len.val]));
+        }
+        mut rnd := u8[0; 16];
+        unsafe {
+            ffi_crypto::borg_random_bytes(&mut rnd);
+        }
+        key := match net_http::ws_key(&rnd) {
+            k: u8[] => k,
+            e: net_http::WsError => {
+                _ := e;
+                mut c := net_tunnel::Conn::pending(stream);
+                c.close();
+                self.fail(now);
+                return;
+            }
+        };
+        ws_req := net_tunnel::ws_upgrade_request(&self.target.authority, &self.target.ws_path, &key, &extra);
+        req := match ws_req {
+            r: u8[] => r,
+            e: net_tunnel::NetError => {
+                _ := e;
+                mut c := net_tunnel::Conn::pending(stream);
+                c.close();
+                self.fail(now);
+                return;
+            }
+        };
+        mut conn := net_tunnel::Conn::pending(stream);
+        conn.send(&req);
+        self.conn = conn;
+        self.has_conn = true;
+        self.ws_upgrading = true;
+        self.ws_upgrader = net_tunnel::WsUpgrader::new(key);
+        self.ws_dec = net_http::WsDecoder::client();
+        self.conn.flush_tx();
+        if self.conn.failed {
+            self.fail(now);
         }
     }
 
@@ -2320,27 +2710,124 @@ impl Link {
             }
             self.fd = -1;
         }
+        if self.has_conn {
+            self.conn.close();
+            self.has_conn = false;
+        }
+        self.ws_upgrading = false;
+        self.transport_up = false;
+    }
+
+    fn destroy(&mut self) {
+        self.close();
+        if self.tls_ctx != 0 {
+            net_tunnel::tls_client_ctx_free(self.tls_ctx);
+            self.tls_ctx = 0;
+        }
+    }
+
+    fn fail_with(&mut self, err: u32, now: u64) {
+        self.close();
+        unsafe {
+            ffi_client::borg_client_transport_failed(self.client, self.gen, err, now);
+        }
     }
 
     fn fail(&mut self, now: u64) {
-        self.close();
-        unsafe {
-            ffi_client::borg_client_transport_failed(self.client, self.gen, ffi_client::BorgTransportError::Io.u32(), now);
+        self.fail_with(ffi_client::BorgTransportError::Io.u32(), now);
+    }
+
+    fn feed_ws(&mut self, data: &[u8], now: u64) {
+        if data.len() == 0 {
+            return;
+        }
+        match self.ws_dec.feed(data) {
+            e: net_http::WsError => {
+                _ := e;
+                self.fail(now);
+                return;
+            },
+            _ => {}
+        }
+        loop {
+            m := self.ws_dec.next() ?? break;
+            if m.opcode == .Binary {
+                if m.data.len() > 0 {
+                    unsafe {
+                        ffi_client::borg_client_transport_recv(self.client, self.gen, &m.data, now);
+                    }
+                }
+            } else if m.opcode == .Ping {
+                self.conn.send(&net_tunnel::ws_message(true, .Pong, &m.data));
+            } else if m.opcode == .Close {
+                self.fail(now);
+                return;
+            }
         }
     }
 
     fn recv(&mut self, now: u64) {
-        mut buf := u8[0; 65536];
-        mut n: i64 = 0;
-        unsafe {
-            n = c_read(self.fd.wrap_i32(), &mut buf);
-        }
-        if n <= 0 {
-            self.fail(now);
+        if self.target.kind == .Local {
+            mut buf := u8[0; 65536];
+            mut n: i64 = 0;
+            unsafe {
+                n = c_read(self.fd.wrap_i32(), &mut buf);
+            }
+            if n <= 0 {
+                self.fail(now);
+                return;
+            }
+            unsafe {
+                ffi_client::borg_client_transport_recv(self.client, self.gen, buf[0..n.u64()], now);
+            }
             return;
         }
-        unsafe {
-            ffi_client::borg_client_transport_recv(self.client, self.gen, buf[0..n.u64()], now);
+        if !self.has_conn {
+            return;
+        }
+        self.conn.pump();
+        if self.target.kind == .Direct {
+            if !self.transport_up && self.conn.established() {
+                self.transport_up = true;
+                unsafe {
+                    ffi_client::borg_client_transport_connected(self.client, self.gen, now);
+                }
+            }
+            data := self.conn.take_rx();
+            if data.len() > 0 {
+                unsafe {
+                    ffi_client::borg_client_transport_recv(self.client, self.gen, &data, now);
+                }
+            }
+        } else if self.conn.established() {
+            data := self.conn.take_rx();
+            if data.len() > 0 {
+                if self.ws_upgrading {
+                    leftover := self.ws_upgrader.feed(&data);
+                    if self.ws_upgrader.done {
+                        self.ws_upgrading = false;
+                        if !self.ws_upgrader.ok {
+                            err := if (self.ws_upgrader.status == 401) || (self.ws_upgrader.status == 403) {
+                                ffi_client::BorgTransportError::Auth.u32()
+                            } else {
+                                ffi_client::BorgTransportError::Io.u32()
+                            };
+                            self.fail_with(err, now);
+                            return;
+                        }
+                        self.transport_up = true;
+                        unsafe {
+                            ffi_client::borg_client_transport_connected(self.client, self.gen, now);
+                        }
+                        self.feed_ws(&leftover, now);
+                    }
+                } else {
+                    self.feed_ws(&data, now);
+                }
+            }
+        }
+        if self.has_conn && self.conn.is_dead() {
+            self.fail(now);
         }
     }
 
@@ -2421,10 +2908,12 @@ pub fn run(opts: RunOptions) -> i32 {
     app.dictation = Dictation::probe();
     app.model.dictation = if app.dictation.available { .Idle } else { .Off };
     app.client = opts.client;
-    mut link := Link { client: opts.client, socket_path: opts.socket_path.copy(), fd: -1, gen: 0 };
+    mut link := Link::new(opts.client, opts.target, &opts.ca_file);
     app.now_ms = mono_ms();
     if opts.offline_reason.len() != 0 {
         app.notice(&opts.offline_reason, true);
+    } else if link.tls_error.len() != 0 {
+        app.notice(&link.tls_error, true);
     }
     if opts.client != 0 {
         app.refresh_sessions(opts.client);
@@ -2432,8 +2921,8 @@ pub fn run(opts: RunOptions) -> i32 {
             app.switch_session(&opts.session_id);
         }
         unsafe {
-            ffi_client::borg_client_set_route(opts.client, ffi_client::BorgRoute::LocalIpc.u32(), 1);
-            ffi_client::borg_client_start(opts.client, mono_ms());
+            ffi_client::borg_client_set_route(opts.client, link.route_id(), 1);
+            ffi_client::borg_client_start(opts.client, net_tunnel::wall_ms());
         }
     }
     if opts.prompt.len() != 0 {
@@ -2445,7 +2934,8 @@ pub fn run(opts: RunOptions) -> i32 {
     mut input := u8[0; 65536];
     while !app.quit {
         now := mono_ms();
-        link.pump(&mut app, now);
+        wnow := net_tunnel::wall_ms();
+        link.pump(&mut app, wnow);
         out.clear();
         app.frame(now, &mut out);
         if out.len() != 0 && !write_fd(1, &out) {
@@ -2455,14 +2945,18 @@ pub fn run(opts: RunOptions) -> i32 {
         mut fds := u8[];
         poll_add(&mut fds, 0);
         poll_add(&mut fds, winch.val);
-        poll_add(&mut fds, link.fd);
+        poll_add_events(&mut fds, link.poll_fd(), link.poll_events());
         poll_add(&mut fds, app.dictation.capture_fd().i64());
-        timeout := min_timeout(app.next_timeout(now), link.deadline_in(now));
+        mut timeout := min_timeout(app.next_timeout(now), link.deadline_in(wnow));
+        if link.has_pending() {
+            timeout = 0;
+        }
         mut ready: i32 = 0;
         unsafe {
             ready = c_poll(fds.cptr_mut(), 4, timeout);
         }
         now2 := mono_ms();
+        wnow2 := net_tunnel::wall_ms();
         if ready > 0 {
             if poll_ready(&fds, 0) {
                 mut n: i64 = 0;
@@ -2483,30 +2977,33 @@ pub fn run(opts: RunOptions) -> i32 {
                 sz := tty_size();
                 app.resize(sz.cols, sz.rows);
             }
-            if (link.fd >= 0) && poll_ready(&fds, 2) {
-                link.recv(now2);
+            if (link.poll_fd() >= 0) && (poll_ready_any(&fds, 2) || link.has_pending()) {
+                link.recv(wnow2);
             }
             if poll_ready(&fds, 3) {
                 app.dictation.drain();
             }
         } else if ready == 0 {
+            if link.has_pending() {
+                link.recv(wnow2);
+            }
             if app.parser.has_pending() {
                 app.flush_input();
             }
         }
-        if link.client != 0 && (link.deadline_in(now2) == 0) {
+        if link.client != 0 && (link.deadline_in(wnow2) == 0) {
             unsafe {
-                ffi_client::borg_client_tick(link.client, now2);
+                ffi_client::borg_client_tick(link.client, wnow2);
             }
         }
     }
     out.clear();
     tui_term::exit_modes(&mut out, opts.alt_screen);
     write_fd(1, &out);
-    link.close();
+    link.destroy();
     if opts.client != 0 {
         unsafe {
-            ffi_client::borg_client_stop(opts.client, mono_ms());
+            ffi_client::borg_client_stop(opts.client, net_tunnel::wall_ms());
         }
     }
     unsafe {

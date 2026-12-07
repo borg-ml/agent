@@ -197,6 +197,13 @@ case "$cmd" in
         echo "Installed $pydir/$py"
       fi
     done
+    toolsdir="$prefix/share/borg/tools"
+    mkdir -p "$toolsdir"
+    if [ -f "$REPO_ROOT/tools/migrate_v1_to_v2.py" ]; then
+      install -m 0755 "$REPO_ROOT/tools/migrate_v1_to_v2.py" "$toolsdir/migrate_v1_to_v2.py.new"
+      mv -f "$toolsdir/migrate_v1_to_v2.py.new" "$toolsdir/migrate_v1_to_v2.py"
+      echo "Installed $toolsdir/migrate_v1_to_v2.py"
+    fi
     ;;
   *)
     echo "Usage: $0 {which|check|build|run|test-one FILE|test [FILTER]|bins [--release]|install [--release] [PREFIX]}" >&2

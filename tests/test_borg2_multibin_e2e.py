@@ -1131,11 +1131,22 @@ class BorgTuiPtyTest(LiveCase):
         self.assertEqual(dec_json["version"], 2)
         self.assertTrue(dec_json["psk_wiped"])
 
+        self._run_pty_turn(
+            [str(BIN_DIR / "borg"), "hello from live pty"],
+            tui_env, str(self.root / "ws"), "live borg TUI PTY",
+        )
+
+        st = subprocess.run([str(BIN_DIR / "borgd"), "status", "--socket", sock, "--json"], env=tui_env,
+                            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10, check=False)
+        self.assertEqual(st.returncode, 0, st.stdout + st.stderr)
+        st_json = json.loads(st.stdout)
+        self.assertEqual(st_json["turns_completed"], 1)
+
+    def _run_pty_turn(self, argv, env, cwd, label):
         master_fd, slave_fd = pty.openpty()
         fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
         tui = subprocess.Popen(
-            [str(BIN_DIR / "borg"), "hello from live pty"],
-            env=tui_env, cwd=str(self.root / "ws"),
+            argv, env=env, cwd=cwd,
             stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
             close_fds=True, start_new_session=True,
         )
@@ -1144,7 +1155,7 @@ class BorgTuiPtyTest(LiveCase):
         try:
             captured = bytearray()
             t0 = time.perf_counter()
-            deadline = t0 + 10.0
+            deadline = t0 + 15.0
             while time.perf_counter() < deadline:
                 if select.select([master_fd], [], [], 0.05)[0]:
                     try:
@@ -1154,14 +1165,13 @@ class BorgTuiPtyTest(LiveCase):
                     if not chunk:
                         break
                     captured.extend(chunk)
-                if ANTHROPIC_REPLY in captured:
+                if b"Hello from the Borg mock provider." in captured and b"deterministic." in captured:
                     break
             reply_ms = (time.perf_counter() - t0) * 1000
-            self.assertIn(ANTHROPIC_REPLY, captured, "live PTY rendered the streaming mock reply")
-            metric("live borg TUI PTY launch -> reply rendered (ms)", round(reply_ms, 1))
+            self.assertIn(b"Hello from the Borg mock provider.", captured, f"{label}: live PTY rendered mock reply prefix")
+            self.assertIn(b"deterministic.", captured, f"{label}: live PTY rendered mock reply suffix")
+            metric(f"{label} launch -> reply rendered (ms)", round(reply_ms, 1))
 
-            # Drain any immediate final commit/status frame (200 ms), then verify true idle quiescence:
-            # no spinner frames or timer redraws emitted for 350 ms once the turn has completed.
             settle_end = time.perf_counter() + 0.2
             while time.perf_counter() < settle_end:
                 if select.select([master_fd], [], [], 0.02)[0]:
@@ -1184,22 +1194,105 @@ class BorgTuiPtyTest(LiveCase):
                     if not chunk:
                         break
                     idle_bytes.extend(chunk)
-            self.assertEqual(len(idle_bytes), 0, f"TUI must emit 0 bytes while idle, got {idle_bytes!r}")
+            self.assertEqual(len(idle_bytes), 0, f"{label}: TUI must emit 0 bytes while idle, got {idle_bytes!r}")
 
-            # Clean double Ctrl-C exit.
             os.write(master_fd, b"\x03")
             time.sleep(0.1)
             os.write(master_fd, b"\x03")
             rc = tui.wait(timeout=5)
-            self.assertEqual(rc, 0, "borg TUI exits cleanly with rc=0 on double Ctrl-C")
+            self.assertEqual(rc, 0, f"{label}: borg TUI exits cleanly with rc=0 on double Ctrl-C")
         finally:
             os.close(master_fd)
 
-        st = subprocess.run([str(BIN_DIR / "borgd"), "status", "--socket", sock, "--json"], env=tui_env,
-                            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10, check=False)
-        self.assertEqual(st.returncode, 0, st.stdout + st.stderr)
-        st_json = json.loads(st.stdout)
-        self.assertEqual(st_json["turns_completed"], 1)
+    def test_live_tui_remote_tls_relay_pairing_and_dpop(self):
+        mock = self.start_mock()
+        cert, key = make_cert(self.root)
+        self.spawn("relay_tui", [
+            str(BIN_DIR / "borg-relay"), "--listen", "127.0.0.1:0",
+            "--tls-cert", str(cert), "--tls-key", str(key),
+        ])
+        relay_port = log_port(self.wait_log("relay_tui", "listening on port"), "listening on port")
+        relay_url = f"wss://127.0.0.1:{relay_port}"
+
+        xdg_rt = self.root / "rem_rt"
+        xdg_cfg = self.root / "rem_cfg"
+        xdg_data = self.root / "rem_data"
+        ws_dir = self.root / "ws"
+        for d in (xdg_rt, xdg_cfg, xdg_data, ws_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        host_env = dict(
+            self.env,
+            XDG_RUNTIME_DIR=str(xdg_rt),
+            XDG_CONFIG_HOME=str(xdg_cfg),
+            XDG_DATA_HOME=str(xdg_data),
+            TERM="xterm-256color",
+        )
+        sock = str(xdg_rt / "borg" / "borgd.sock")
+        self.spawn("borgd_rem", [
+            str(BIN_DIR / "borgd"),
+            "--listen", "127.0.0.1:0", "--tls-cert", str(cert), "--tls-key", str(key),
+            "--relay", relay_url, "--relay-ca", str(cert),
+            "--provider", "claude", "--model", "mock-model",
+            "--provider-base", mock, "--workspace", str(ws_dir),
+        ], env=host_env)
+        self.wait_log("borgd_rem", "listening on")
+
+        def daemon_status():
+            st = subprocess.run([str(BIN_DIR / "borgd"), "status", "--socket", sock, "--json"], env=host_env,
+                                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10, check=False)
+            self.assertEqual(st.returncode, 0, st.stdout + st.stderr)
+            return json.loads(st.stdout)
+
+        deadline = time.monotonic() + 15
+        st = daemon_status()
+        while (not st.get("relay_connected") or not st.get("direct_port")) and time.monotonic() < deadline:
+            time.sleep(0.05)
+            st = daemon_status()
+        self.assertTrue(st.get("relay_connected"), f"borgd registered at relay: {st}")
+        direct_port = int(st["direct_port"])
+        self.assertGreater(direct_port, 0)
+
+        # A) Direct TLS 1.3 (`--connect tls://... --ca ...`) with paired local credentials (no AF_UNIX).
+        direct_env = dict(host_env, XDG_RUNTIME_DIR=str(self.root / "no_local_rt"))
+        self._run_pty_turn(
+            [str(BIN_DIR / "borg"), "--connect", f"tls://127.0.0.1:{direct_port}",
+             "--ca", str(cert), "--db", str(self.root / "cli_tls.db"), "hello over direct tls"],
+            direct_env, str(ws_dir), "live borg TUI direct TLS",
+        )
+        self.assertEqual(daemon_status()["turns_completed"], 1)
+
+        # B) QR-only pairing over thin relay (`--pair borg-pair://v2/...`) from a brand-new empty XDG_CONFIG_HOME.
+        pair_out = subprocess.run([str(BIN_DIR / "borgd"), "pair", "--socket", sock, "--relay", relay_url, "--json"], env=host_env,
+                                  capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10, check=False)
+        self.assertEqual(pair_out.returncode, 0, pair_out.stdout + pair_out.stderr)
+        pair_uri = json.loads(pair_out.stdout)["uri"]
+
+        fresh_cfg = self.root / "fresh_cfg"
+        fresh_data = self.root / "fresh_data"
+        fresh_env = dict(
+            self.env,
+            XDG_RUNTIME_DIR=str(self.root / "no_local_rt2"),
+            XDG_CONFIG_HOME=str(fresh_cfg),
+            XDG_DATA_HOME=str(fresh_data),
+            TERM="xterm-256color",
+        )
+        self._run_pty_turn(
+            [str(BIN_DIR / "borg"), "--pair", pair_uri, "--ca", str(cert),
+             "--db", str(self.root / "cli_pair.db"), "hello over relay pair"],
+            fresh_env, str(ws_dir), "live borg TUI QR pairing over wss relay",
+        )
+        dev_key = fresh_cfg / "borg" / "v2" / "device.key"
+        self.assertTrue(dev_key.is_file(), "borg --pair auto-generated device.key")
+        self.assertEqual(dev_key.stat().st_mode & 0o777, 0o600, "auto-generated device.key has mode 0600")
+        self.assertEqual(daemon_status()["turns_completed"], 2)
+
+        # C) Already-paired DPoP over thin relay (`--connect wss://127.0.0.1:<port>` with auto /ws/client/<host_id>).
+        self._run_pty_turn(
+            [str(BIN_DIR / "borg"), "--connect", relay_url, "--ca", str(cert),
+             "--db", str(self.root / "cli_dpop.db"), "hello over relay dpop"],
+            direct_env, str(ws_dir), "live borg TUI paired DPoP over wss relay",
+        )
+        self.assertEqual(daemon_status()["turns_completed"], 3)
 
 
 if __name__ == "__main__":

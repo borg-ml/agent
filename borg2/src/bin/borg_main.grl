@@ -8,9 +8,11 @@ use tui_term;
 use tui_widgets;
 use tui_app;
 use ffi_client;
+use ffi_crypto;
 use ffi_sys;
 use ffi_media;
 use ffi_push;
+use net_tunnel;
 
 // `borg`: the Borg 2.0 terminal client. The TUI talks to borgd over the local socket through
 // borg_client; the subcommands are thin diagnostics and dispatchers to sibling binaries.
@@ -23,7 +25,8 @@ fn help() {
 Usage:
   borg [PROMPT]                   open the TUI (and send PROMPT)
   borg --session <uuid>           open a session
-  borg --connect <unix-path>      use this borgd socket (unix:PATH or /PATH)
+  borg --connect <target>         connect via unix:PATH, tls://HOST:PORT, or wss://URL
+  borg --ca <pem-path>            TLS CA certificate for remote --connect (or BORG_TLS_CA)
   borg --pair <borg-pair://v2/..> first contact with a host from its pairing URI
   borg --db <path>                client cache database
   borg pair [--decode <uri>] [--json]   show what a pairing URI contains
@@ -395,6 +398,9 @@ fn status() -> u64 {
 fn migrate(rest: &u8[][]) -> u64 {
     exe_dir := dir_of(&process::executable());
     mut candidates := u8[][];
+    mut s := exe_dir.copy();
+    s.append("/../share/borg/tools/migrate_v1_to_v2.py");
+    candidates.push(s);
     mut a := exe_dir.copy();
     a.append("/../../tools/migrate_v1_to_v2.py");
     candidates.push(a);
@@ -455,14 +461,68 @@ fn read_file(dir: &[u8], name: &[u8]) -> u8[] {
     return fs::read(&p) ?? u8[];
 }
 
-// Opens the client cache with this device's identity; 0 and a reason when it cannot.
-fn open_client(cli: &tui_app::Cli) -> (u64, u8[]) {
+struct OpenedClient {
+    client: u64,
+    host_id_hex: u8[],
+    pair_relay_url: u8[],
+    reason: u8[]
+}
+
+fn open_err(why: u8[]) -> OpenedClient {
+    return OpenedClient { client: 0, host_id_hex: u8[], pair_relay_url: u8[], reason: why };
+}
+
+fn ensure_device_key(cfg: &[u8]) -> u8[] {
+    existing := read_file(cfg, "device.key");
+    if existing.len() != 0 {
+        return existing;
+    }
+    cfg_c := tui_app::cstring(cfg);
+    unsafe {
+        ffi_sys::borg_fs_mkdir_p(cfg_c.cstr(), 448);
+    }
+    mut id := ffi_crypto::PtrOut { val: 0 };
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_crypto::borg_identity_generate(ffi_crypto::BORG_SUITE_STANDARD, CPtr::null(), &mut id);
+    }
+    if (rc != 0) || (id.val == 0) {
+        return u8[];
+    }
+    mut priv_buf := u8[0; ffi_crypto::BORG_IDENTITY_PRIVATE_LEN];
+    mut n := ffi_crypto::SizeOut { val: 0 };
+    unsafe {
+        rc = ffi_crypto::borg_identity_serialize_private(id.val, &mut priv_buf, &mut n);
+        ffi_crypto::borg_identity_free(id.val);
+    }
+    if (rc != 0) || (n.val == 0) {
+        return u8[];
+    }
+    raw := priv_buf[0..n.val].copy();
+    mut path := cfg.copy();
+    path.push(47);
+    path.append("device.key");
+    path_c := tui_app::cstring(&path);
+    unsafe {
+        rc = ffi_sys::borg_fs_write_atomic(path_c.cstr(), &raw, 384);
+    }
+    if rc != 0 {
+        return u8[];
+    }
+    return raw;
+}
+
+// Opens the client cache with this device's identity; client == 0 and a reason when it cannot.
+fn open_client(cli: &tui_app::Cli) -> OpenedClient {
     cfg := tui_app::config_dir();
-    device := read_file(&cfg, "device.key");
+    mut device := read_file(&cfg, "device.key");
+    if (device.len() == 0) && (cli.pair_uri.len() != 0) {
+        device = ensure_device_key(&cfg);
+    }
     if device.len() == 0 {
         mut why := "not paired: no device identity in ".bytes().copy();
         why.append(&cfg);
-        return (0, why);
+        return open_err(why);
     }
     db := if cli.db.len() != 0 { cli.db.copy() } else { tui_app::default_db() };
     db_dir := tui_app::cstring(&dir_of(&db));
@@ -473,17 +533,21 @@ fn open_client(cli: &tui_app::Cli) -> (u64, u8[]) {
     version := tui_app::cstring(f"borg/{VERSION}".bytes());
     mut out := ffi_client::PtrOut { val: 0 };
     mut rc: i32 = 0;
+    mut host_id_hex := u8[];
+    mut pair_relay_url := u8[];
     if cli.pair_uri.len() != 0 {
         mut info: ffi_push::BorgPairInfo;
         unsafe {
             rc = ffi_push::borg_pair_decode_uri(&cli.pair_uri, &mut info);
         }
         if rc != ffi_push::BORG_PUSH_OK {
-            return (0, "invalid pairing URI".bytes().copy());
+            return open_err("invalid pairing URI".bytes().copy());
         }
         host_id := vec_of(&info.host_id);
         root := vec_of(&info.root_pubkey_sha256);
         psk := vec_of(&info.psk);
+        pair_relay_url = until_nul(&info.relay_url);
+        host_id_hex = net_tunnel::hex(&host_id);
         unsafe {
             ffi_push::borg_pair_info_wipe(&mut info);
         }
@@ -494,6 +558,7 @@ fn open_client(cli: &tui_app::Cli) -> (u64, u8[]) {
             cfgc.db_path = db_c.cptr();
             cfgc.identity_private = device.cptr();
             cfgc.psk = psk.cptr();
+            cfgc.relay_host_id = host_id.cptr();
             cfgc.client_version = version.cptr();
             rc = ffi_client::borg_client_new_pairing(cfgc, host_id.cptr(), root.cptr(), &mut out);
         }
@@ -501,7 +566,18 @@ fn open_client(cli: &tui_app::Cli) -> (u64, u8[]) {
         host := read_file(&cfg, "host.pub");
         psk := read_file(&cfg, "psk");
         if (host.len() == 0) || (psk.len() != 32) {
-            return (0, "not paired: run `borg --pair <uri>` or start borgd".bytes().copy());
+            return open_err("not paired: run `borg --pair <uri>` or start borgd".bytes().copy());
+        }
+        mut host_id := u8[];
+        hid := net_tunnel::identity_from_public(&host);
+        if hid != 0 {
+            host_id = net_tunnel::identity_device_id(hid);
+            if host_id.len() == 16 {
+                host_id_hex = net_tunnel::hex(&host_id);
+            }
+            unsafe {
+                ffi_crypto::borg_identity_free(hid);
+            }
         }
         mut cfgc := ffi_client::config();
         cfgc.identity_private_len = device.len();
@@ -512,6 +588,9 @@ fn open_client(cli: &tui_app::Cli) -> (u64, u8[]) {
             cfgc.identity_private = device.cptr();
             cfgc.server_identity_public = host.cptr();
             cfgc.psk = psk.cptr();
+            if host_id.len() == 16 {
+                cfgc.relay_host_id = host_id.cptr();
+            }
             cfgc.client_version = version.cptr();
             rc = ffi_client::borg_client_new(cfgc, &mut out);
         }
@@ -519,9 +598,9 @@ fn open_client(cli: &tui_app::Cli) -> (u64, u8[]) {
     if rc != ffi_client::BORG_CLIENT_OK {
         mut why := "client cache: ".bytes().copy();
         why.append(&ffi_client::strerror(rc));
-        return (0, why);
+        return open_err(why);
     }
-    return (out.val, u8[]);
+    return OpenedClient { client: out.val, host_id_hex: host_id_hex, pair_relay_url: pair_relay_url, reason: u8[] };
 }
 
 fn tui(cli: &tui_app::Cli) -> u64 {
@@ -540,30 +619,37 @@ fn tui(cli: &tui_app::Cli) -> u64 {
         return 2;
     }
     mut reason := u8[];
-    mut sock := tui_app::borgd_socket();
-    if cli.connect.len() != 0 {
-        if cli.connect.starts_with("unix:") {
-            sock = cli.connect[5..cli.connect.len()].copy();
-        } else if cli.connect.starts_with("/") {
-            sock = cli.connect.copy();
-        } else {
-            reason = "remote --connect URLs need the relay transport; using the local socket".bytes().copy();
+    default_sock := tui_app::borgd_socket();
+    if (cli.connect.len() == 0) && (cli.pair_uri.len() == 0) {
+        if !ensure_borgd(&default_sock) {
+            reason = "borgd is not running (offline)".bytes().copy();
         }
-    } else if !ensure_borgd(&sock) {
-        reason = "borgd is not running (offline)".bytes().copy();
     }
-    (client, why) := open_client(cli);
+    opened := open_client(cli);
+    client := opened.client;
     if (client == 0) && (reason.len() == 0) {
-        reason = why;
+        reason = opened.reason.copy();
     }
+    connect_raw := if cli.connect.len() != 0 { cli.connect.copy() } else { opened.pair_relay_url.copy() };
+    mut target := tui_app::local_target(&default_sock);
+    match tui_app::parse_connect_target(&connect_raw, &default_sock, &opened.host_id_hex) {
+        Some(t) => { target = t; },
+        None => {
+            mut msg := "invalid --connect target: ".bytes().copy();
+            msg.append(&connect_raw);
+            reason = msg;
+        }
+    }
+    ca_file := if cli.ca_file.len() != 0 { cli.ca_file.copy() } else { process::var("BORG_TLS_CA") ?? u8[] };
     mut pairing := tui_widgets::PairingView::empty();
-    pairing.status = if client == 0 { "not paired".bytes().copy() } else { "paired".bytes().copy() };
+    pairing.status = if client == 0 { "not paired".bytes().copy() } else if cli.pair_uri.len() != 0 { "pairing".bytes().copy() } else { "paired".bytes().copy() };
     cwd := process::var("PWD") ?? "/".bytes().copy();
     screen := process::var("BORG_TUI_SCREEN") ?? u8[];
     opts := tui_app::RunOptions {
         client: client,
         session_id: tui_app::parse_uuid(&cli.session) ?? u8[],
-        socket_path: sock,
+        target: target,
+        ca_file: ca_file,
         prompt: cli.prompt.copy(),
         cwd: cwd,
         alt_screen: screen != "inline",
