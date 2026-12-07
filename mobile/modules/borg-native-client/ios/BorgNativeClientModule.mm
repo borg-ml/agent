@@ -158,6 +158,22 @@ RCT_EXPORT_SYNCHRONOUS_TYPED_METHOD(NSNumber *, install) {
 
 RCT_EXPORT_METHOD(setPushWakeKeys : (NSString *)pskBase64 deviceIdHex : (NSString *)deviceIdHex resolve : (
     RCTPromiseResolveBlock)resolve reject : (RCTPromiseRejectBlock)reject) {
+    NSString *group = [NSBundle.mainBundle objectForInfoDictionaryKey:@"BorgKeychainAccessGroup"];
+    NSMutableDictionary *query = [@{
+        (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService : kPushKeysService,
+        (__bridge id)kSecAttrAccount : kPushKeysAccount,
+    } mutableCopy];
+    if (group.length) query[(__bridge id)kSecAttrAccessGroup] = group;
+    if (pskBase64.length == 0 && deviceIdHex.length == 0) {  // unpaired: stop opening wakes
+        OSStatus st = SecItemDelete((__bridge CFDictionaryRef)query);
+        if (st != errSecSuccess && st != errSecItemNotFound) {
+            reject(@"E_KEYCHAIN", [NSString stringWithFormat:@"SecItemDelete failed (%d)", (int)st], nil);
+            return;
+        }
+        resolve(@YES);
+        return;
+    }
     NSData *psk = [[NSData alloc] initWithBase64EncodedString:pskBase64 options:0];
     NSMutableData *blob = [NSMutableData dataWithData:psk ?: [NSData data]];
     if (psk.length != 32 || deviceIdHex.length != 32) {
@@ -174,13 +190,6 @@ RCT_EXPORT_METHOD(setPushWakeKeys : (NSString *)pskBase64 deviceIdHex : (NSStrin
         uint8_t b = (uint8_t)byte;
         [blob appendBytes:&b length:1];
     }
-    NSString *group = [NSBundle.mainBundle objectForInfoDictionaryKey:@"BorgKeychainAccessGroup"];
-    NSMutableDictionary *query = [@{
-        (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
-        (__bridge id)kSecAttrService : kPushKeysService,
-        (__bridge id)kSecAttrAccount : kPushKeysAccount,
-    } mutableCopy];
-    if (group.length) query[(__bridge id)kSecAttrAccessGroup] = group;
     SecItemDelete((__bridge CFDictionaryRef)query);
     query[(__bridge id)kSecValueData] = blob;
     query[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;

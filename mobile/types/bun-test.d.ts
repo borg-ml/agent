@@ -20,4 +20,5 @@ declare module "bun:test" {
   export function test(name: string, fn: Fn): void;
   export function describe(name: string, fn: () => void): void;
   export function expect(v: unknown): Matchers;
+  export const mock: { module(specifier: string, factory: () => object): void };
 }

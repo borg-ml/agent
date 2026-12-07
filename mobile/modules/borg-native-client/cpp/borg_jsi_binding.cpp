@@ -3,6 +3,10 @@
 
 #include "borg_jsi_binding.h"
 
+#include <openssl/crypto.h>
+
+#include "borg_crypto.h"
+
 #include <cmath>
 #include <cstring>
 #include <utility>
@@ -18,20 +22,25 @@ namespace {
 const char *const kMethods[] = {"configure",       "start",          "stop",          "notifyNetworkChange",
                                 "setRoute",        "enqueueCommand", "subscribe",     "unsubscribe",
                                 "requestSnapshot", "cachedSessions", "cachedBlocks",  "stats",
-                                "setListener",     "decodePairingUri", "openPushWake"};
+                                "setListener",     "decodePairingUri", "openPushWake",  "generateIdentity"};
 
+// secret: wiped with OPENSSL_cleanse when the JS ArrayBuffer is collected.
 class OwnedBuffer : public jsi::MutableBuffer {
   public:
-    explicit OwnedBuffer(std::vector<uint8_t> &&v) : v_(std::move(v)) {}
+    OwnedBuffer(std::vector<uint8_t> &&v, bool secret) : v_(std::move(v)), secret_(secret) {}
+    ~OwnedBuffer() override {
+        if (secret_ && !v_.empty()) OPENSSL_cleanse(v_.data(), v_.size());
+    }
     size_t size() const override { return v_.size(); }
     uint8_t *data() override { return v_.data(); }
 
   private:
     std::vector<uint8_t> v_;
+    bool secret_;
 };
 
-jsi::ArrayBuffer buffer(jsi::Runtime &rt, std::vector<uint8_t> &&v) {
-    return jsi::ArrayBuffer(rt, std::make_shared<OwnedBuffer>(std::move(v)));
+jsi::ArrayBuffer buffer(jsi::Runtime &rt, std::vector<uint8_t> &&v, bool secret = false) {
+    return jsi::ArrayBuffer(rt, std::make_shared<OwnedBuffer>(std::move(v), secret));
 }
 
 [[noreturn]] void fail(jsi::Runtime &rt, const std::string &method, const std::string &msg) {
@@ -221,6 +230,7 @@ jsi::Value BorgNativeClientHostObject::get(jsi::Runtime &rt, const jsi::PropName
     if (!known) return jsi::Value::undefined();
     if (name == "setRoute" || name == "requestSnapshot") params = 2;
     if (name == "enqueueCommand" || name == "subscribe" || name == "openPushWake") params = 3;
+    if (name == "generateIdentity") params = 2;
     if (name == "configure" || name == "unsubscribe" || name == "cachedBlocks" || name == "setListener" ||
         name == "decodePairingUri")
         params = 1;
@@ -369,6 +379,36 @@ jsi::Value BorgNativeClientHostObject::call(jsi::Runtime &rt, const std::string 
         o.setProperty(rt, "lanHint", str(rt, info.lanHint));
         o.setProperty(rt, "tailscaleHint", str(rt, info.tailscaleHint));
         o.setProperty(rt, "hostLabel", str(rt, info.hostLabel));
+        return jsi::Value(std::move(o));
+    }
+    if (m == "generateIdentity") {
+        uint32_t suite = a0.isUndefined() ? BORG_SUITE_STANDARD : u32Arg(rt, m, a0, "suite");
+        if (suite != BORG_SUITE_STANDARD && suite != BORG_SUITE_HIGH)
+            fail(rt, m, "suite must be BORG_SUITE_STANDARD (1) or BORG_SUITE_HIGH (2)");
+        bool hasDevice = !a1.isUndefined() && !a1.isNull();
+        Id16 device{};
+        if (hasDevice && !parseHexId(strArg(rt, m, a1, "deviceIdHex"), device))
+            fail(rt, m, "deviceIdHex must be 32 hex chars");
+        BorgIdentity *id = nullptr;
+        int rc = borg_identity_generate((uint16_t)suite, hasDevice ? device.data() : nullptr, &id);
+        if (rc) fail(rt, m, std::string(borg_crypto_strerror(rc)) + " (" + std::to_string(rc) + ")");
+        uint8_t priv[BORG_IDENTITY_PRIVATE_LEN];
+        std::vector<uint8_t> pub(BORG_IDENTITY_PUBLIC_MAX_LEN);
+        uint8_t dev[BORG_DEVICE_ID_LEN];
+        size_t privLen = 0, pubLen = 0;
+        rc = borg_identity_serialize_private(id, priv, sizeof(priv), &privLen);
+        if (!rc) rc = borg_identity_serialize_public(id, pub.data(), pub.size(), &pubLen);
+        if (!rc) rc = borg_identity_device_id(id, dev);
+        borg_identity_free(id);
+        std::vector<uint8_t> privOut;
+        if (!rc) privOut.assign(priv, priv + privLen);
+        OPENSSL_cleanse(priv, sizeof(priv));
+        if (rc) fail(rt, m, std::string(borg_crypto_strerror(rc)) + " (" + std::to_string(rc) + ")");
+        pub.resize(pubLen);
+        jsi::Object o(rt);
+        o.setProperty(rt, "identityPrivate", buffer(rt, std::move(privOut), true));
+        o.setProperty(rt, "identityPublic", buffer(rt, std::move(pub)));
+        o.setProperty(rt, "deviceIdHex", str(rt, hexId(dev)));
         return jsi::Value(std::move(o));
     }
     if (m == "openPushWake") {

@@ -70,10 +70,30 @@ export interface NativePushWake {
   readonly createdMs: string;
 }
 
+/** generateIdentity() result; identityPrivate is keychain-only secret material. */
+export interface NativeIdentity {
+  readonly identityPrivate: ArrayBuffer;
+  readonly identityPublic: ArrayBuffer;
+  readonly deviceIdHex: string;
+}
+
 export interface BorgJsiGlobal extends BorgNativeBridge {
   configure(config: BorgNativeConfig): number;
   decodePairingUri(uri: string): NativePairing;
   openPushWake(psk: Bytes, deviceIdHex: string, blob: Bytes | string): NativePushWake;
+  /** Fresh PQC device identity for `suite` (default 1) bound to deviceIdHex (random when omitted). */
+  generateIdentity(suite?: number, deviceIdHex?: string): NativeIdentity;
+}
+
+/** OS integrations of the BorgNativeClient TurboModule (modules/borg-native-client NativeBorgNativeClient.ts). */
+export interface NativeOsModule {
+  /** Installs globalThis.__borgNativeClient (legacy bridge; bridgeless installs it automatically). */
+  install(): boolean;
+  /** Pairing PSK + device id for push-wake decryption while the app is killed; ("", "") clears them. */
+  setPushWakeKeys(pskBase64: string, deviceIdHex: string): Promise<boolean>;
+  updateStatusWidget(sessionTitle: string, turnState: number, activeSessions: number, pendingApprovals: number): void;
+  updateLiveActivity(sessionIdHex: string, title: string, turnState: number, subagents: number, pendingApprovals: number): void;
+  endLiveActivity(sessionIdHex: string): void;
 }
 
 const METHODS = [
@@ -92,14 +112,42 @@ const METHODS = [
   "setListener",
   "decodePairingUri",
   "openPushWake",
+  "generateIdentity",
 ] as const;
 
-/** The installed JSI host object, or undefined (Expo Go, web, tests without a fake). */
-export function getNativeBridge(scope: object = globalThis): BorgJsiGlobal | undefined {
+// Loaded lazily so headless tests (no react-native install) and web never evaluate it.
+declare const require: (id: string) => unknown;
+
+/** The BorgNativeClient TurboModule, or undefined (Expo Go, web, headless tests). */
+export function getNativeOsModule(): NativeOsModule | undefined {
+  try {
+    const rn = require("react-native") as Pick<typeof import("react-native"), "TurboModuleRegistry">;
+    return rn.TurboModuleRegistry.get<NativeOsModule>("BorgNativeClient") ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function jsiIn(scope: object): BorgJsiGlobal | undefined {
   const b = (scope as { __borgNativeClient?: unknown }).__borgNativeClient;
   if (typeof b !== "object" || b === null) return undefined;
   const o = b as Record<string, unknown>;
   return METHODS.every((m) => typeof o[m] === "function") ? (b as BorgJsiGlobal) : undefined;
+}
+
+/**
+ * The installed JSI host object, installing it through the TurboModule first on legacy-bridge
+ * builds; undefined in Expo Go, web and tests without a fake.
+ */
+export function getNativeBridge(scope: object = globalThis): BorgJsiGlobal | undefined {
+  const b = jsiIn(scope);
+  if (b) return b;
+  try {
+    getNativeOsModule()?.install();
+  } catch {
+    return undefined;
+  }
+  return jsiIn(scope);
 }
 
 export class NativeUnavailableError extends Error {

@@ -6,7 +6,7 @@ import { TurboModuleRegistry } from "react-native";
 export interface Spec extends TurboModule {
   /** Installs global.__borgNativeClient (legacy bridge; bridgeless installs it automatically). */
   install(): boolean;
-  /** Stores the pairing PSK and device id for background push-wake decryption (keychain / Keystore). */
+  /** Stores the pairing PSK and device id for background push-wake decryption (keychain / Keystore); ("", "") clears them. */
   setPushWakeKeys(pskBase64: string, deviceIdHex: string): Promise<boolean>;
   /** Android home-screen widget (no-op on iOS). */
   updateStatusWidget(sessionTitle: string, turnState: number, activeSessions: number, pendingApprovals: number): void;

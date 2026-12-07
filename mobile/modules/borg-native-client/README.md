@@ -7,7 +7,7 @@ the shared `BorgNativeBridge` contract of `packages/borg-client-ts`.
 | Path | Role |
 | --- | --- |
 | `cpp/borg_jsi_host.{h,cpp}` | `BorgJsiHost`: engine + one poll() I/O thread (self-pipe wake, non-blocking TCP, TLS 1.3, WebSocket relay with DPoP), engine timers, event fan-out. No React Native dependency. |
-| `cpp/borg_jsi_binding.{h,cpp}` | `jsi::HostObject` (`BORG_HAS_RN_JSI`): bridge methods + `configure`, `decodePairingUri`, `openPushWake`; events reach JS via `CallInvoker::invokeAsync`. |
+| `cpp/borg_jsi_binding.{h,cpp}` | `jsi::HostObject` (`BORG_HAS_RN_JSI`): bridge methods + `configure`, `decodePairingUri`, `openPushWake`, `generateIdentity`; events reach JS via `CallInvoker::invokeAsync`. |
 | `cpp/test_borg_jsi_host.cpp`, `cpp/build_host_test.sh` | Linux end-to-end test (mock JSI in `cpp/test/jsi_mock`, mock borgd over TLS 1.3 + PQC, mock WebSocket relay). |
 | `ios/` | Podspec, TurboModule (`NWPathMonitor` → `notifyNetworkChange`), Live Activity / Dynamic Island, push-wake notification service extension. |
 | `android/` | CMake + JNI, Kotlin TurboModule (`ConnectivityManager` → `notifyNetworkChange`), FCM wake decryptor, status widget. |

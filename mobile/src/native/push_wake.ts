@@ -1,7 +1,9 @@
 // APNs/FCM wake handling. Pushes carry only an opaque 88-byte sealed envelope (base64url in the
 // "borgWake" data field); libborg_push opens it with the pairing PSK. The resulting local alert
 // and route never contain prompt, transcript or secret text.
-import type { Bytes, BorgJsiGlobal, NativePushWake } from "./bridge.ts";
+import { hexToBytes } from "@borg/client";
+import type { Bytes, BorgJsiGlobal, NativeOsModule, NativePushWake } from "./bridge.ts";
+import { bytesToBase64, type HostSecrets } from "./pairing.ts";
 
 /** BORG_WAKE_* (native/borg_push/borg_push.h). */
 export const WakeKind = { approvalNeeded: 1, turnDone: 2, agentBlocked: 3, ping: 4 } as const;
@@ -17,6 +19,26 @@ export interface WakeAlert {
 
 export function openWake(bridge: BorgJsiGlobal, psk: Bytes, deviceIdHex: string, blob: Bytes | string): NativePushWake {
   return bridge.openPushWake(psk, deviceIdHex, blob);
+}
+
+/**
+ * Hands the pairing PSK and device id to the OS module so the iOS notification service extension /
+ * Android FCM service can open wakes while the app is killed; no secrets clears them (unpair).
+ * Best effort: a failure leaves foreground wake handling intact.
+ */
+export async function syncPushWakeKeys(os: NativeOsModule | undefined, secrets: Pick<HostSecrets, "pskHex" | "deviceIdHex"> | undefined): Promise<void> {
+  if (!os) return;
+  let psk = "";
+  if (secrets) {
+    const raw = hexToBytes(secrets.pskHex);
+    psk = bytesToBase64(raw);
+    raw.fill(0);
+  }
+  try {
+    await os.setPushWakeKeys(psk, secrets?.deviceIdHex ?? "");
+  } catch {
+    // older native build or keychain unavailable
+  }
 }
 
 /** Notification data -> opaque wake blob, or undefined for non-Borg notifications. */

@@ -116,4 +116,9 @@ declare module "react-native" {
   };
 
   export function useColorScheme(): "light" | "dark" | null | undefined;
+
+  export const TurboModuleRegistry: {
+    get<T>(name: string): T | null;
+    getEnforcing<T>(name: string): T;
+  };
 }

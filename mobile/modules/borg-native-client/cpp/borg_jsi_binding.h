@@ -9,6 +9,7 @@
 //   requestSnapshot(sessionIdHex, fromSeq) -> number
 //   cachedSessions() cachedBlocks(sessionIdHex) stats() setListener(fn | null)
 //   decodePairingUri(uri) openPushWake(psk, deviceIdHex, blob: ArrayBuffer | base64url string)
+//   generateIdentity(suite = 1, deviceIdHex?) -> {identityPrivate, identityPublic, deviceIdHex}
 // u64 values cross as base-10 strings, 16-byte ids as 32-char lowercase hex ("" / omitted when
 // absent). Engine events arrive on the I/O thread and are delivered to the listener on the JS
 // thread through react::CallInvoker::invokeAsync, in engine order.

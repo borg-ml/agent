@@ -1,7 +1,7 @@
 // In-memory stand-in for globalThis.__borgNativeClient plus daemon frame builders.
 import * as P from "@borg/client";
 import { bytesToHex, decodePairingUri, encodeMessage as enc, encodePairingUri, type BorgNativeCachedBlock, type BorgNativeCachedSession, type BorgNativeEvent, type BorgNativeStats } from "@borg/client";
-import type { BorgJsiGlobal, BorgNativeConfig, Bytes, NativePairing, NativePushWake } from "../src/native/bridge.ts";
+import type { BorgJsiGlobal, BorgNativeConfig, Bytes, NativeIdentity, NativeOsModule, NativePairing, NativePushWake } from "../src/native/bridge.ts";
 
 export const sid = (n: number): Uint8Array => new Uint8Array(16).fill(n);
 export const sidHex = (n: number): string => bytesToHex(sid(n));
@@ -94,6 +94,8 @@ export class FakeJsi implements BorgJsiGlobal {
   readonly enqueued: { kind: number; cmdId: string; capnp: Uint8Array }[] = [];
   readonly routes: [number, boolean][] = [];
   readonly snapshots: [string, string][] = [];
+  /** generateIdentity() calls as [suite, deviceIdHex]. */
+  readonly identities: [number, string][] = [];
   stat: BorgNativeStats = { framesTx: [0, 0, 0, 0], framesRx: [0, 0, 0, 0], bytesQueued: [0, 0, 0, 0], deltasApplied: 0, snapshotsApplied: 0, resyncs: 0, srttMs: 0, outboxCount: 0 };
   private readonly sealed = new Map<string, { psk: string; device: string; wake: NativePushWake }>();
 
@@ -160,6 +162,13 @@ export class FakeJsi implements BorgJsiGlobal {
       hostLabel: i.hostLabel,
     };
   }
+  /** Distinct 88-byte private form per call, bound to the given (or a minted) device id. */
+  generateIdentity(suite = 1, deviceIdHex?: string): NativeIdentity {
+    const device = deviceIdHex ?? sidHex(0x40 + this.identities.length);
+    this.identities.push([suite, device]);
+    const n = this.identities.length;
+    return { identityPrivate: buf(new Uint8Array(88).fill(n)), identityPublic: buf(new Uint8Array(64).fill(0x80 + n)), deviceIdHex: device };
+  }
   /** Test side of borg_push_seal_wake: returns the opaque base64url blob. */
   seal(psk: Uint8Array, deviceIdHex: string, wake: NativePushWake): string {
     const blob = `blob${this.sealed.size}AAAA`;
@@ -195,6 +204,33 @@ export class FakeJsi implements BorgJsiGlobal {
   /** Daemon frame delivered through the engine (approval, ack, summary, turn state). */
   frame(type: number, kind: number, payload: Uint8Array, over: Partial<BorgNativeEvent> = {}): void {
     this.emit(ev(type, { kind, capnp: buf(payload), ...over }));
+  }
+}
+
+/** Records the TurboModule's OS calls; setPushWakeKeys resolves to `keysResult` or rejects with it. */
+export class FakeOs implements NativeOsModule {
+  readonly calls: unknown[][] = [];
+  keysResult: boolean | Error = true;
+  install(): boolean {
+    this.calls.push(["install"]);
+    return true;
+  }
+  async setPushWakeKeys(pskBase64: string, deviceIdHex: string): Promise<boolean> {
+    this.calls.push(["setPushWakeKeys", pskBase64, deviceIdHex]);
+    if (this.keysResult instanceof Error) throw this.keysResult;
+    return this.keysResult;
+  }
+  updateStatusWidget(...a: [string, number, number, number]): void {
+    this.calls.push(["updateStatusWidget", ...a]);
+  }
+  updateLiveActivity(...a: [string, string, number, number, number]): void {
+    this.calls.push(["updateLiveActivity", ...a]);
+  }
+  endLiveActivity(sessionIdHex: string): void {
+    this.calls.push(["endLiveActivity", sessionIdHex]);
+  }
+  take(): unknown[][] {
+    return this.calls.splice(0);
   }
 }
 

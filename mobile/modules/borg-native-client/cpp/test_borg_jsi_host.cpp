@@ -1056,7 +1056,7 @@ int main() {
     std::string sidHex = hex(srv->sid, 16), deviceHex = hex(k.deviceId, 16), hostHex = hex(k.hostId, 16);
 
     // ---- surface
-    CHECK(js->client().getPropertyNames(rt).size(rt) == 15);
+    CHECK(js->client().getPropertyNames(rt).size(rt) == 16);
     CHECK(js->client().getProperty(rt, "nope").isUndefined());
     CHECK(js->thrown("start").find("not configured") != std::string::npos);
     bool setThrew = false;
@@ -1066,6 +1066,51 @@ int main() {
         setThrew = true;
     }
     CHECK(setThrew);
+
+    // ---- identity: generateIdentity() output round-trips through borg_crypto and becomes the client
+    // identity the mock borgd pins for every handshake and DPoP proof below.
+    {
+        auto pubOf = [](const Bytes &priv) {
+            BorgIdentity *id = nullptr;
+            uint8_t buf[BORG_IDENTITY_PUBLIC_MAX_LEN];
+            size_t n = 0;
+            OK(borg_identity_deserialize_private(priv.data(), priv.size(), &id));
+            OK(borg_identity_serialize_public(id, buf, sizeof(buf), &n));
+            uint16_t suite = borg_identity_suite(id);
+            borg_identity_free(id);
+            return std::make_pair(suite, Bytes(buf, buf + n));
+        };
+        jsi::Object std1 = js->call("generateIdentity").getObject(rt);
+        jsi::Object std2 = js->call("generateIdentity", V(1.0, jsi::Value::undefined())).getObject(rt);
+        Bytes p1 = bytesOf(rt, std1.getProperty(rt, "identityPrivate"));
+        CHECK(p1.size() == BORG_IDENTITY_PRIVATE_LEN && isHexId(Js::str(rt, std1, "deviceIdHex")));
+        CHECK(pubOf(p1) == std::make_pair((uint16_t)BORG_SUITE_STANDARD, bytesOf(rt, std1.getProperty(rt, "identityPublic"))));
+        CHECK(Js::str(rt, std1, "deviceIdHex") != Js::str(rt, std2, "deviceIdHex"));  // random device ids
+        CHECK(p1 != bytesOf(rt, std2.getProperty(rt, "identityPrivate")));
+
+        jsi::Object high = js->call("generateIdentity", V((double)BORG_SUITE_HIGH, s(rt, deviceHex))).getObject(rt);
+        Bytes highPub = bytesOf(rt, high.getProperty(rt, "identityPublic"));
+        CHECK(Js::str(rt, high, "deviceIdHex") == deviceHex && highPub.size() == BORG_IDENTITY_PUBLIC_MAX_LEN);
+        CHECK(pubOf(bytesOf(rt, high.getProperty(rt, "identityPrivate"))) == std::make_pair((uint16_t)BORG_SUITE_HIGH, highPub));
+
+        auto rejects = [&](std::vector<jsi::Value> a) {
+            return js->thrown("generateIdentity", std::move(a)).rfind("BorgNativeClient.generateIdentity: ", 0) == 0;
+        };
+        CHECK(rejects(V(0.0)) && rejects(V(3.0)) && rejects(V(1.5)) && rejects(V(s(rt, "1"))));
+        CHECK(rejects(V(1.0, s(rt, "abc"))) && rejects(V(1.0, s(rt, std::string(32, 'g')))) && rejects(V(1.0, 7.0)));
+
+        jsi::Object mine = js->call("generateIdentity", V(1.0, s(rt, deviceHex))).getObject(rt);
+        CHECK(Js::str(rt, mine, "deviceIdHex") == deviceHex);
+        Bytes minePub = bytesOf(rt, mine.getProperty(rt, "identityPublic"));
+        BorgIdentity *pinned = nullptr;
+        OK(borg_identity_deserialize_public(minePub.data(), minePub.size(), &pinned));
+        borg_identity_free(k.clientPubId);  // the mock borgd is idle until configure() + start()
+        k.clientPubId = pinned;
+        k.clientPriv = bytesOf(rt, mine.getProperty(rt, "identityPrivate"));
+        k.clientPub = minePub;
+    }
+    std::printf("ok  identity) generateIdentity: default / explicit device id / HIGH suite, bad args rejected; "
+                "the generated identity drives every handshake + DPoP below\n");
 
     // ---- a) pairing URI
     std::string uri = pairUri(k, deadPort, srv->tsPort, srv->relayPort, true);

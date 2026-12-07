@@ -85,6 +85,10 @@ object BorgPushKeys {
       .apply()
   }
 
+  fun clear(context: Context) {
+    prefs(context).edit().clear().apply()
+  }
+
   fun load(context: Context): Pair<ByteArray, ByteArray>? {
     val p = prefs(context)
     val psk = p.getString("psk", null) ?: return null
@@ -117,6 +121,11 @@ class BorgNativeClientModule(reactContext: ReactApplicationContext) :
 
   override fun setPushWakeKeys(pskBase64: String, deviceIdHex: String, promise: Promise) {
     try {
+      if (pskBase64.isEmpty() && deviceIdHex.isEmpty()) { // unpaired: stop opening wakes
+        BorgPushKeys.clear(reactApplicationContext)
+        promise.resolve(true)
+        return
+      }
       val psk = Base64.decode(pskBase64, Base64.NO_WRAP)
       require(deviceIdHex.length == 32) { "deviceIdHex must be 32 hex chars" }
       val dev = ByteArray(16) { i -> deviceIdHex.substring(2 * i, 2 * i + 2).toInt(16).toByte() }

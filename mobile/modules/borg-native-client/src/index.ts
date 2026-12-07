@@ -142,6 +142,17 @@ export interface BorgNativeClient extends BorgNativeBridge {
   decodePairingUri(uri: string): BorgPairingPayload;
   /** Throws unless the envelope authenticates. blob: 88-byte envelope or its 118-char base64url. */
   openPushWake(psk: ArrayBuffer, deviceIdHex: string, blob: ArrayBuffer | string): BorgPushWake;
+  /**
+   * Fresh PQC device identity (suite 1 standard / 2 high, default 1) bound to deviceIdHex, or to a
+   * random device id when omitted. identityPrivate is keychain material for configure().
+   */
+  generateIdentity(suite?: number, deviceIdHex?: string): BorgIdentity;
+}
+
+export interface BorgIdentity {
+  readonly identityPrivate: ArrayBuffer;
+  readonly identityPublic: ArrayBuffer;
+  readonly deviceIdHex: string;
 }
 
 declare global {

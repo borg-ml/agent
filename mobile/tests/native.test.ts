@@ -1,10 +1,10 @@
 import { BorgEventType as E, bytesToHex, Kind, NativeClientError, selectSessionBlocks, TurnState } from "@borg/client";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import { inboxRows, statusBanner } from "../src/models/inbox.ts";
 import { configureAndCreateClient, getNativeBridge, NativeUnavailableError, requireNativeBridge } from "../src/native/bridge.ts";
 import { deepLinkRoute, parseDeepLink } from "../src/native/deep_links.ts";
 import { buildNativeConfig, buildRoutes, decodePairing, extractPairingUri, forgetHost, loadHost, MemorySecretStore, PairingInputError, saveHost } from "../src/native/pairing.ts";
-import { cachedSession, FakeJsi, frames, md, pairingUri, PSK, ROOT, sidHex } from "./fixtures.ts";
+import { cachedSession, FakeJsi, FakeOs, frames, md, pairingUri, PSK, ROOT, sidHex } from "./fixtures.ts";
 
 const ID = { clientVersion: "borg-mobile/test", deviceName: "Borg test" };
 
@@ -15,6 +15,29 @@ describe("bridge + cold start", () => {
     const fake = new FakeJsi();
     expect(getNativeBridge({ __borgNativeClient: fake })).toBe(fake);
     expect(() => requireNativeBridge({})).toThrow(NativeUnavailableError);
+  });
+
+  test("legacy-bridge builds install the JSI host through the BorgNativeClient TurboModule", () => {
+    const g = globalThis as { __borgNativeClient?: unknown };
+    expect(getNativeBridge()).toBeUndefined(); // headless: no react-native, no module
+    const fake = new FakeJsi();
+    const os = new FakeOs();
+    let registered: FakeOs | null = os;
+    os.install = () => {
+      os.calls.push(["install"]);
+      g.__borgNativeClient = fake;
+      return true;
+    };
+    mock.module("react-native", () => ({ TurboModuleRegistry: { get: (name: string) => (name === "BorgNativeClient" ? registered : null) } }));
+    try {
+      expect(getNativeBridge()).toBe(fake);
+      expect(getNativeBridge()).toBe(fake);
+      expect(os.take()).toEqual([["install"]]);
+    } finally {
+      registered = null;
+      delete g.__borgNativeClient;
+    }
+    expect(getNativeBridge()).toBeUndefined(); // module absent (Expo Go): unavailable, no throw
   });
 
   test("hydrates the inbox and subscribed transcript from the SQLite cache before any network event", () => {
@@ -103,6 +126,39 @@ describe("pairing", () => {
     expect(await loadHost(store)).toBeUndefined();
     const s2 = await saveHost(store, preview.profile, secrets.pskHex, mint);
     expect([minted, s2.deviceIdHex]).toEqual([1, s1.deviceIdHex]);
+  });
+
+  test("one PQC identity per suite is generated for this device id, persisted, reused and handed to configure()", async () => {
+    const store = new MemorySecretStore();
+    const jsi = new FakeJsi();
+    const { preview, secrets } = decodePairing(pairingUri());
+    const mint = () => new Uint8Array(16).fill(0xab);
+    const s1 = await saveHost(store, preview.profile, secrets.pskHex, mint, jsi);
+    expect(jsi.identities).toEqual([[1, s1.deviceIdHex]]);
+    expect(s1.identityPrivateHex).toBe(bytesToHex(new Uint8Array(88).fill(1)));
+    expect(store.items.get("borg.client.identity.1")).toBe(s1.identityPrivateHex);
+
+    // Cold start and re-pairing reuse it; a HIGH-suite host gets its own, for the same device.
+    expect((await loadHost(store, jsi))!.secrets).toEqual(s1);
+    await forgetHost(store);
+    expect(await saveHost(store, preview.profile, secrets.pskHex, mint, jsi)).toEqual(s1);
+    const high = await saveHost(store, { ...preview.profile, suite: 2 }, secrets.pskHex, mint, jsi);
+    expect(jsi.identities).toEqual([
+      [1, s1.deviceIdHex],
+      [2, s1.deviceIdHex],
+    ]);
+    expect(high.identityPrivateHex).not.toBe(s1.identityPrivateHex);
+
+    const cfg = buildNativeConfig(preview.profile, s1, ID);
+    expect(bytesToHex(cfg.identityPrivate as Uint8Array)).toBe(s1.identityPrivateHex);
+    configureAndCreateClient(cfg, jsi);
+    expect(jsi.configs[0]!.identityPrivate).toBe(cfg.identityPrivate);
+    expect("identityPrivate" in buildNativeConfig(preview.profile, { pskHex: secrets.pskHex, deviceIdHex: s1.deviceIdHex }, ID)).toBe(false);
+
+    // Installs paired before identities existed get one on the next cold start.
+    await store.deleteItem("borg.client.identity.2");
+    expect((await loadHost(store, jsi))!.secrets.identityPrivateHex).toBe(bytesToHex(new Uint8Array(88).fill(3)));
+    expect(jsi.identities.at(-1)).toEqual([2, s1.deviceIdHex]);
   });
 });
 

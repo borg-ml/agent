@@ -16,9 +16,10 @@ import { router } from "expo-router";
 import * as Notifications from "expo-notifications";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { AppState, Platform } from "react-native";
-import { configureAndCreateClient, getNativeBridge, type BorgJsiGlobal } from "../native/bridge.ts";
+import { configureAndCreateClient, getNativeBridge, getNativeOsModule, type BorgJsiGlobal } from "../native/bridge.ts";
+import { deriveLiveActivity, syncNativeStatus, type LiveActivityState } from "../native/live_activity.ts";
 import { buildNativeConfig, forgetHost, loadHost, saveHost, type HostProfile, type HostSecrets } from "../native/pairing.ts";
-import { openWake, WAKE_DATA_KEY, wakeAlert, wakeBlob, wakeRoute } from "../native/push_wake.ts";
+import { openWake, syncPushWakeKeys, WAKE_DATA_KEY, wakeAlert, wakeBlob, wakeRoute } from "../native/push_wake.ts";
 import { secureStore } from "../native/secure_store.ts";
 
 export type BorgStatus = "loading" | "unavailable" | "unpaired" | "ready" | "error";
@@ -55,6 +56,7 @@ async function registerPush(client: NativeBorgClient): Promise<void> {
 }
 
 export function BorgProvider({ children }: { readonly children?: ReactNode }) {
+  const osModule = useMemo(() => getNativeOsModule(), []);
   const bridge = useMemo(() => getNativeBridge(), []);
   const [status, setStatus] = useState<BorgStatus>(bridge ? "loading" : "unavailable");
   const [error, setError] = useState<string>();
@@ -75,19 +77,20 @@ export function BorgProvider({ children }: { readonly children?: ReactNode }) {
         setStatus("ready");
         void c.connect();
         void registerPush(c).catch(() => undefined);
+        void syncPushWakeKeys(osModule, secrets);
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
         setStatus("error");
       }
     },
-    [bridge],
+    [bridge, osModule],
   );
 
   // Cold start: the secure-store read is the only wait; the engine then hydrates synchronously.
   useEffect(() => {
     if (!bridge) return;
     let live = true;
-    loadHost(secureStore)
+    loadHost(secureStore, bridge)
       .then((h) => {
         if (!live) return;
         if (h) start(h.profile, h.secrets);
@@ -114,6 +117,23 @@ export function BorgProvider({ children }: { readonly children?: ReactNode }) {
     });
     return () => sub.remove();
   }, []);
+
+  // Home-screen widget + Live Activity follow the store; ended / reset when the client goes away.
+  useEffect(() => {
+    if (!client || !osModule) return;
+    let prev: LiveActivityState | undefined;
+    const sync = () => {
+      const next = deriveLiveActivity(client.getSnapshot());
+      syncNativeStatus(osModule, prev, next);
+      prev = next;
+    };
+    sync();
+    const unsubscribe = client.subscribe(sync);
+    return () => {
+      unsubscribe();
+      syncNativeStatus(osModule, prev, undefined);
+    };
+  }, [client, osModule]);
 
   // Push wakes: open the sealed envelope locally, show a scrubbed alert, route on tap.
   useEffect(() => {
@@ -157,11 +177,11 @@ export function BorgProvider({ children }: { readonly children?: ReactNode }) {
 
   const pair = useCallback(
     async (profile: HostProfile, pskHex: string) => {
-      const secrets = await saveHost(secureStore, profile, pskHex, () => randomBytes(16));
+      const secrets = await saveHost(secureStore, profile, pskHex, () => randomBytes(16), bridge);
       setDisabledRoutes(NO_ROUTES);
       start(profile, secrets);
     },
-    [start],
+    [bridge, start],
   );
 
   const unpair = useCallback(async () => {
@@ -170,8 +190,9 @@ export function BorgProvider({ children }: { readonly children?: ReactNode }) {
     setClient(undefined);
     setHost(undefined);
     await forgetHost(secureStore);
+    await syncPushWakeKeys(osModule, undefined);
     setStatus("unpaired");
-  }, []);
+  }, [osModule]);
 
   const value = useMemo<BorgContextValue>(
     () => ({
