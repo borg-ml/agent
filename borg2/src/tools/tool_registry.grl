@@ -65,7 +65,7 @@ impl PermissionPolicy {
     pub fn new(mode: PermissionMode, workspace_root: &[u8]) -> PermissionPolicy {
         mut policy := PermissionPolicy { mode: mode, roots: string[], grants: string[] };
         policy.add_root(workspace_root);
-        return policy;
+        policy
     }
     pub fn add_root(&mut self, root: &[u8]) {
         if let Some(norm) = normalize_path(root) {
@@ -84,7 +84,7 @@ impl PermissionPolicy {
                 return true;
             }
         }
-        return false;
+        false
     }
     // Relative paths resolve against the first workspace root.
     pub fn contains_path(&self, path: &[u8]) -> bool {
@@ -103,11 +103,15 @@ impl PermissionPolicy {
                 return true;
             }
         }
-        return false;
+        false
     }
     pub fn evaluate(&self, call: &ToolCall) -> PermissionDecision {
-        if call.consequential || (call.effect == ToolEffectClass::ConsequentialDesktop) || (call.effect == ToolEffectClass::ExternalSideEffect) {
-            return PermissionDecision::RequireApproval(approval(call, "consequential action requires human confirmation", true));
+        if call.consequential
+            || (call.effect == ToolEffectClass::ConsequentialDesktop)
+            || (call.effect == ToolEffectClass::ExternalSideEffect) {
+            return PermissionDecision::RequireApproval(
+                approval(call, "consequential action requires human confirmation", true)
+            );
         }
         mut escapes := false;
         for p in &call.paths {
@@ -118,7 +122,9 @@ impl PermissionPolicy {
         full := self.mode == PermissionMode::FullAccess;
         if escapes && !full {
             if call.effect == ToolEffectClass::ReadOnly {
-                return PermissionDecision::RequireApproval(approval(call, "read outside the workspace", false));
+                return PermissionDecision::RequireApproval(
+                    approval(call, "read outside the workspace", false)
+                );
             }
             return PermissionDecision::Deny("path escapes the workspace".to_string());
         }
@@ -128,12 +134,17 @@ impl PermissionPolicy {
         if (self.mode == PermissionMode::Auto) && (call.effect == ToolEffectClass::LocalWrite) {
             return PermissionDecision::Allow;
         }
-        return PermissionDecision::RequireApproval(approval(call, "tool requires approval", false));
+        PermissionDecision::RequireApproval(approval(call, "tool requires approval", false))
     }
 }
 
 fn approval(call: &ToolCall, reason: &str, token: bool) -> ApprovalRequest {
-    return ApprovalRequest { tool: call.tool.text(), effect: call.effect, reason: reason.to_string(), needs_human_token: token };
+    ApprovalRequest {
+        tool: call.tool.text(),
+        effect: call.effect,
+        reason: reason.to_string(),
+        needs_human_token: token,
+    }
 }
 
 // Absolute paths only; `None` when `..` climbs above `/`.
@@ -155,26 +166,69 @@ pub fn normalize_path(path: &[u8]) -> string? {
         }
         parts.push(seg.text());
     }
-    return "/".to_string() + parts.join("/");
+    "/".to_string() + parts.join("/")
 }
 
 fn path_within(path: &string, root: &string) -> bool {
     if (path == root) || (root == "/") {
         return true;
     }
-    return path.starts_with(root.bytes()) && (path.len() > root.len()) && (path.bytes()[root.len()] == '/');
+    path.starts_with(root.bytes()) && (path.len() > root.len()) && (path.bytes()[root.len()] == '/')
 }
 
 // ---------- consequential-action classification (§6.5) ----------
 
 fn is_consequential_word(word: &[u8]) -> bool {
     match word {
-        "send" | "submit" | "post" | "publish" | "share" | "reply" | "tweet" | "buy" | "purchase" | "pay"
-            | "checkout" | "order" | "subscribe" | "donate" | "transfer" | "withdraw" | "delete" | "remove"
-            | "erase" | "discard" | "uninstall" | "format" | "reset" | "wipe" | "empty" | "confirm" | "agree"
-            | "accept" | "apply" | "install" | "sign" | "authorize" | "approve" | "grant" | "allow" | "revoke"
-            | "permission" | "permissions" | "privacy" | "security" | "password" | "passcode" | "pin"
-            | "unlock" | "login" | "logout" | "card" | "cvv" | "iban" => {
+        "send"
+            | "submit"
+            | "post"
+            | "publish"
+            | "share"
+            | "reply"
+            | "tweet"
+            | "buy"
+            | "purchase"
+            | "pay"
+            | "checkout"
+            | "order"
+            | "subscribe"
+            | "donate"
+            | "transfer"
+            | "withdraw"
+            | "delete"
+            | "remove"
+            | "erase"
+            | "discard"
+            | "uninstall"
+            | "format"
+            | "reset"
+            | "wipe"
+            | "empty"
+            | "confirm"
+            | "agree"
+            | "accept"
+            | "apply"
+            | "install"
+            | "sign"
+            | "authorize"
+            | "approve"
+            | "grant"
+            | "allow"
+            | "revoke"
+            | "permission"
+            | "permissions"
+            | "privacy"
+            | "security"
+            | "password"
+            | "passcode"
+            | "pin"
+            | "unlock"
+            | "login"
+            | "logout"
+            | "card"
+            | "cvv"
+            | "iban" => {
             return true;
         },
         _ => {
@@ -184,13 +238,15 @@ fn is_consequential_word(word: &[u8]) -> bool {
 }
 
 fn is_word_byte(b: u8) -> bool {
-    return ((b >= '0') && (b <= '9')) || ((b >= 'a') && (b <= 'z')) || ((b >= 'A') && (b <= 'Z')) || (b >= 128);
+    ((b >= '0') && (b <= '9')) || ((b >= 'a') && (b <= 'z')) || ((b >= 'A') && (b <= 'Z')) || (
+        b >= 128
+    )
 }
 
 // Whole-word, ASCII-case-insensitive match against the consequential word list. Non-ASCII bytes are
 // word characters and words longer than 31 bytes never match (as `borg_cua_action_is_consequential`).
 pub fn is_consequential_name(name: &[u8]) -> bool {
-    return scan_words(name, false);
+    scan_words(name, false)
 }
 
 // Drop targets additionally gate on the trash words (§6.5 `drag` row).
@@ -208,11 +264,12 @@ fn scan_words(name: &[u8], drop_target: bool) -> bool {
             continue;
         }
         word := name[start..i].to_lower();
-        if is_consequential_word(&word) || (drop_target && ((word == "trash") || (word == "bin") || (word == "recycle"))) {
+        if is_consequential_word(&word)
+            || (drop_target && ((word == "trash") || (word == "bin") || (word == "recycle"))) {
             return true;
         }
     }
-    return false;
+    false
 }
 
 // Exact port of `borg_cua_action_is_consequential`.
@@ -220,7 +277,7 @@ pub fn action_is_consequential(op: &[u8], element_name: &[u8]) -> bool {
     if (op != "click") && (op != "set_value") && (op != "pointer_click") && (op != "type_text") {
         return false;
     }
-    return is_consequential_name(element_name);
+    is_consequential_name(element_name)
 }
 
 pub enum CuaGate {
@@ -233,10 +290,12 @@ pub enum CuaGate {
 pub struct CuaTarget {
     pub op: string,
     pub private_display: bool,
-    // For `drag`, the drop target. False when the op addresses raw desktop coordinates whose element cannot be hit-tested.
+    // False when the op addresses raw desktop coordinates whose element cannot be hit-tested.
     pub resolvable: bool,
+    // The target element (the focused element for `type_text`/`key`, the drop target for `drag`).
     pub element_name: string,
     pub element_role: string,
+    // `key` chord, e.g. `ctrl+enter`.
     pub keys: string
 }
 
@@ -249,7 +308,14 @@ pub fn classify_cua(t: &CuaTarget) -> CuaGate {
     named := is_consequential_name(&t.element_name);
     password := t.element_role == "PasswordText";
     match t.op.bytes() {
-        "capabilities" | "list_windows" | "observe" | "screenshot" | "launch" | "start_display" | "stop_display" | "attach_display" => {
+        "capabilities"
+            | "list_windows"
+            | "observe"
+            | "screenshot"
+            | "launch"
+            | "start_display"
+            | "stop_display"
+            | "attach_display" => {
             return CuaGate::Free;
         },
         "set_value" => {
@@ -273,7 +339,9 @@ pub fn classify_cua(t: &CuaTarget) -> CuaGate {
         "key" => {
             keys := t.keys.to_lower();
             submit := (keys == "enter") || (keys == "return") || (keys == "space");
-            chord := (keys == "ctrl+enter") || (keys == "cmd+enter") || (keys == "ctrl+return") || (keys == "cmd+return");
+            chord := (keys == "ctrl+enter") || (keys == "cmd+enter") || (keys == "ctrl+return") || (
+                keys == "cmd+return"
+            );
             save := (keys == "ctrl+s") || (keys == "cmd+s");
             return gate(chord || ((submit || save) && named));
         },
@@ -287,7 +355,7 @@ fn gate(token: bool) -> CuaGate {
     if token {
         return CuaGate::RequiresToken;
     }
-    return CuaGate::Free;
+    CuaGate::Free
 }
 
 // ---------- HumanConfirmationToken ----------
@@ -308,13 +376,27 @@ pub enum ConfirmError {
 impl ConfirmError {
     pub fn show(&self) -> string {
         match self {
-            .ShortSecret => { return "confirmation secret shorter than 16 bytes".to_string(); },
-            .InvalidAction => { return "session, call and op must be non-empty".to_string(); },
-            .BadMac => { return "confirmation does not match this action".to_string(); },
-            .Replayed => { return "confirmation already used".to_string(); },
-            .BadTtl => { return "confirmation lifetime must be 1..120000 ms".to_string(); },
-            .Expired => { return "confirmation expired".to_string(); },
-            .WrongAction => { return "confirmation is bound to a different action".to_string(); }
+            .ShortSecret => {
+                return "confirmation secret shorter than 16 bytes".to_string();
+            },
+            .InvalidAction => {
+                return "session, call and op must be non-empty".to_string();
+            },
+            .BadMac => {
+                return "confirmation does not match this action".to_string();
+            },
+            .Replayed => {
+                return "confirmation already used".to_string();
+            },
+            .BadTtl => {
+                return "confirmation lifetime must be 1..120000 ms".to_string();
+            },
+            .Expired => {
+                return "confirmation expired".to_string();
+            },
+            .WrongAction => {
+                return "confirmation is bound to a different action".to_string();
+            }
         }
     }
 }
@@ -344,12 +426,12 @@ impl ConfirmationVerifier {
         if secret.len() < MIN_SECRET_LEN {
             return ConfirmError::ShortSecret;
         }
-        return ConfirmationVerifier { secret: secret.copy(), confirmed: [:] };
+        ConfirmationVerifier { secret: secret.copy(), confirmed: [:] }
     }
     // The MAC the human-facing UI attaches after the human approves the rendered action
     // (`borg_cua_confirm_token`).
     pub fn approval_mac(&self, action_hash: &[32]u8) -> [32]u8 {
-        return hmac_sha256(&self.secret, action_hash);
+        hmac_sha256(&self.secret, action_hash)
     }
 }
 
@@ -368,10 +450,15 @@ fn to32(v: &u8[]) -> [32]u8 {
     for i in 32 {
         out[i] = v[i];
     }
-    return out;
+    out
 }
 
-pub fn action_hash(session_id: &[u8], call_id: &[u8], op: &[u8], canonical_args: &[u8]) -> ConfirmError![32]u8 {
+pub fn action_hash(
+    session_id: &[u8],
+    call_id: &[u8],
+    op: &[u8],
+    canonical_args: &[u8]
+) -> ConfirmError![32]u8 {
     if (session_id.len() == 0) || (call_id.len() == 0) || (op.len() == 0) {
         return ConfirmError::InvalidAction;
     }
@@ -381,7 +468,7 @@ pub fn action_hash(session_id: &[u8], call_id: &[u8], op: &[u8], canonical_args:
     hash_field(&mut h, call_id);
     hash_field(&mut h, op);
     hash_field(&mut h, canonical_args);
-    return to32(&h.finish());
+    to32(&h.finish())
 }
 
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [32]u8 {
@@ -409,7 +496,7 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [32]u8 {
     mut outer := sha256::Sha256::new();
     outer.update(&opad);
     outer.update(&inner_digest);
-    return to32(&outer.finish());
+    to32(&outer.finish())
 }
 
 pub fn ct_eq32(a: &[32]u8, b: &[32]u8) -> bool {
@@ -417,12 +504,19 @@ pub fn ct_eq32(a: &[32]u8, b: &[32]u8) -> bool {
     for i in 32 {
         diff = diff | (a[i] ^ b[i]);
     }
-    return diff == 0;
+    diff == 0
 }
 
 // The only way to obtain a HumanConfirmationToken. `mac` must be the UI's HMAC over `action_hash`
 // (constant-time compared); `nonce` comes from the host CSPRNG; `ttl_ms` is at most 120 s.
-pub fn verify_human_approval(verifier: &mut ConfirmationVerifier, action_hash: &[32]u8, mac: &[32]u8, nonce: [16]u8, now_ms: i64, ttl_ms: i64) -> ConfirmError!HumanConfirmationToken {
+pub fn verify_human_approval(
+    verifier: &mut ConfirmationVerifier,
+    action_hash: &[32]u8,
+    mac: &[32]u8,
+    nonce: [16]u8,
+    now_ms: i64,
+    ttl_ms: i64
+) -> ConfirmError!HumanConfirmationToken {
     if (ttl_ms <= 0) || (ttl_ms > MAX_CONFIRM_TTL_MS) {
         return ConfirmError::BadTtl;
     }
@@ -436,18 +530,27 @@ pub fn verify_human_approval(verifier: &mut ConfirmationVerifier, action_hash: &
     }
     expires := now_ms + ttl_ms;
     verifier.confirmed.insert(key, expires);
-    return HumanConfirmationToken { action_hash: action_hash.*, nonce: nonce, expires_ms: expires, minted: Minted {} };
+    HumanConfirmationToken {
+        action_hash: action_hash.*,
+        nonce: nonce,
+        expires_ms: expires,
+        minted: Minted {},
+    }
 }
 
 // Consumes the token for the action about to execute. Success returns the nonce for the journal.
-pub fn consume_confirmation(tok: HumanConfirmationToken, expected_action_hash: &[32]u8, now_ms: i64) -> ConfirmError![16]u8 {
+pub fn consume_confirmation(
+    tok: HumanConfirmationToken,
+    expected_action_hash: &[32]u8,
+    now_ms: i64
+) -> ConfirmError![16]u8 {
     if !ct_eq32(&tok.action_hash, expected_action_hash) {
         return ConfirmError::WrongAction;
     }
     if now_ms >= tok.expires_ms {
         return ConfirmError::Expired;
     }
-    return tok.nonce;
+    tok.nonce
 }
 
 // ---------- unified tool registry ----------
@@ -475,9 +578,15 @@ pub enum RegistryError {
 impl RegistryError {
     pub fn show(&self) -> string {
         match self {
-            .InvalidName(n) => { return f"invalid tool name `{n}`"; },
-            .ReservedPrefix(n) => { return f"tool name `{n}` does not match its source namespace"; },
-            .Collision(n) => { return f"tool `{n}` is already registered"; }
+            .InvalidName(n) => {
+                return f"invalid tool name `{n}`";
+            },
+            .ReservedPrefix(n) => {
+                return f"tool name `{n}` does not match its source namespace";
+            },
+            .Collision(n) => {
+                return f"tool `{n}` is already registered";
+            }
         }
     }
 }
@@ -489,12 +598,18 @@ pub fn valid_tool_name(name: &[u8]) -> bool {
         return false;
     }
     for b in name {
-        ok := ((b >= '0') && (b <= '9')) || ((b >= 'a') && (b <= 'z')) || ((b >= 'A') && (b <= 'Z')) || (b == '_') || (b == '-') || (b == '.') || (b == ':');
+        ok := ((b >= '0') && (b <= '9'))
+            || ((b >= 'a') && (b <= 'z'))
+            || ((b >= 'A') && (b <= 'Z'))
+            || (b == '_')
+            || (b == '-')
+            || (b == '.')
+            || (b == ':');
         if !ok {
             return false;
         }
     }
-    return true;
+    true
 }
 
 // Each source owns a namespace: extension tools/commands are `ext__<id>__`/`extcmd__<id>__`, MCP
@@ -503,11 +618,16 @@ fn namespace_ok(name: &[u8], source: &ToolSource) -> bool {
     ext := name.starts_with("ext__") || name.starts_with("extcmd__");
     mcp := name.starts_with("mcp__");
     match source {
-        .Native => { return !ext && !mcp; },
-        .Extension(id) => {
-            return name.starts_with(f"ext__{id}__".bytes()) || name.starts_with(f"extcmd__{id}__".bytes());
+        .Native => {
+            return !ext && !mcp;
         },
-        .Mcp(server) => { return name.starts_with(f"mcp__{server}__".bytes()); }
+        .Extension(id) => {
+            return name.starts_with(f"ext__{id}__".bytes())
+                || name.starts_with(f"extcmd__{id}__".bytes());
+        },
+        .Mcp(server) => {
+            return name.starts_with(f"mcp__{server}__".bytes());
+        }
     }
 }
 
@@ -518,7 +638,7 @@ pub struct ToolRegistry {
 
 impl ToolRegistry {
     pub fn new() -> ToolRegistry {
-        return ToolRegistry { tools: ToolDef[], index: [:] };
+        ToolRegistry { tools: ToolDef[], index: [:] }
     }
     pub fn register(&mut self, def: ToolDef) -> RegistryError!() {
         if !valid_tool_name(&def.name) {
@@ -538,12 +658,12 @@ impl ToolRegistry {
         if let Some(i) = self.index.get(&name.text()) {
             return Some(&self.tools[i.*]);
         }
-        return None;
+        None
     }
     pub fn len(&self) -> u64 {
-        return self.tools.len();
+        self.tools.len()
     }
     pub fn defs(&self) -> &ToolDef[] {
-        return &self.tools;
+        &self.tools
     }
 }

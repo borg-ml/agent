@@ -35,47 +35,105 @@ pub enum Backend: u8 {
 const BACKEND_COUNT: u64 = 8;
 
 fn keyed_order() -> Backend[] {
-    return Backend[.Exa, .Firecrawl, .Parallel, .Brave, .Tavily, .Perplexity];
+    Backend[.Exa, .Firecrawl, .Parallel, .Brave, .Tavily, .Perplexity]
 }
 
 impl Backend {
     pub fn name(&self) -> string {
         match self {
-            .Exa => { return "exa".to_string(); },
-            .Firecrawl => { return "firecrawl".to_string(); },
-            .Parallel => { return "parallel".to_string(); },
-            .Brave => { return "brave".to_string(); },
-            .Tavily => { return "tavily".to_string(); },
-            .Perplexity => { return "perplexity".to_string(); },
-            .ExaMcp => { return "exa-mcp".to_string(); },
-            .DuckDuckGo => { return "duckduckgo".to_string(); }
+            .Exa => {
+                return "exa".to_string();
+            },
+            .Firecrawl => {
+                return "firecrawl".to_string();
+            },
+            .Parallel => {
+                return "parallel".to_string();
+            },
+            .Brave => {
+                return "brave".to_string();
+            },
+            .Tavily => {
+                return "tavily".to_string();
+            },
+            .Perplexity => {
+                return "perplexity".to_string();
+            },
+            .ExaMcp => {
+                return "exa-mcp".to_string();
+            },
+            .DuckDuckGo => {
+                return "duckduckgo".to_string();
+            }
         }
     }
     pub fn keyless(&self) -> bool {
-        return (self.* == Backend::ExaMcp) || (self.* == Backend::DuckDuckGo);
+        (self.* == Backend::ExaMcp) || (self.* == Backend::DuckDuckGo)
     }
     // Credential variables, first non-empty wins (§5.1).
     pub fn credential_envs(&self) -> string[] {
         match self {
-            .Exa => { return string["EXA_API_KEY".to_string(), "BORG_EXA_API_KEY".to_string()]; },
-            .Firecrawl => { return string["FIRECRAWL_API_KEY".to_string(), "FIRECRAWL_KEY".to_string(), "BORG_FIRECRAWL_API_KEY".to_string()]; },
-            .Parallel => { return string["PARALLEL_API_KEY".to_string(), "BORG_PARALLEL_API_KEY".to_string()]; },
-            .Brave => { return string["BRAVE_SEARCH_API_KEY".to_string(), "BRAVE_API_KEY".to_string(), "BORG_BRAVE_SEARCH_API_KEY".to_string()]; },
-            .Tavily => { return string["TAVILY_API_KEY".to_string(), "BORG_TAVILY_API_KEY".to_string()]; },
-            .Perplexity => { return string["PERPLEXITY_API_KEY".to_string(), "PPLX_API_KEY".to_string(), "BORG_PERPLEXITY_API_KEY".to_string()]; },
-            _ => { return string[]; }
+            .Exa => {
+                return string["EXA_API_KEY".to_string(), "BORG_EXA_API_KEY".to_string()];
+            },
+            .Firecrawl => {
+                return string[
+                    "FIRECRAWL_API_KEY".to_string(),
+                    "FIRECRAWL_KEY".to_string(),
+                    "BORG_FIRECRAWL_API_KEY".to_string()
+                ];
+            },
+            .Parallel => {
+                return string["PARALLEL_API_KEY".to_string(), "BORG_PARALLEL_API_KEY".to_string()];
+            },
+            .Brave => {
+                return string[
+                    "BRAVE_SEARCH_API_KEY".to_string(),
+                    "BRAVE_API_KEY".to_string(),
+                    "BORG_BRAVE_SEARCH_API_KEY".to_string()
+                ];
+            },
+            .Tavily => {
+                return string["TAVILY_API_KEY".to_string(), "BORG_TAVILY_API_KEY".to_string()];
+            },
+            .Perplexity => {
+                return string[
+                    "PERPLEXITY_API_KEY".to_string(),
+                    "PPLX_API_KEY".to_string(),
+                    "BORG_PERPLEXITY_API_KEY".to_string()
+                ];
+            },
+            _ => {
+                return string[];
+            }
         }
     }
     fn label(&self) -> string {
         match self {
-            .Exa => { return "Exa web search".to_string(); },
-            .Firecrawl => { return "Firecrawl web search".to_string(); },
-            .Parallel => { return "Parallel web search".to_string(); },
-            .Brave => { return "Brave web search".to_string(); },
-            .Tavily => { return "Tavily web search".to_string(); },
-            .Perplexity => { return "Perplexity web search".to_string(); },
-            .ExaMcp => { return "web search".to_string(); },
-            .DuckDuckGo => { return "DuckDuckGo web search".to_string(); }
+            .Exa => {
+                return "Exa web search".to_string();
+            },
+            .Firecrawl => {
+                return "Firecrawl web search".to_string();
+            },
+            .Parallel => {
+                return "Parallel web search".to_string();
+            },
+            .Brave => {
+                return "Brave web search".to_string();
+            },
+            .Tavily => {
+                return "Tavily web search".to_string();
+            },
+            .Perplexity => {
+                return "Perplexity web search".to_string();
+            },
+            .ExaMcp => {
+                return "web search".to_string();
+            },
+            .DuckDuckGo => {
+                return "DuckDuckGo web search".to_string();
+            }
         }
     }
 }
@@ -96,7 +154,7 @@ impl Credentials {
         for i in BACKEND_COUNT {
             keys.push("".to_string());
         }
-        return Credentials { keys: keys };
+        Credentials { keys: keys }
     }
     pub fn from_env() -> Credentials {
         mut creds := Credentials::none();
@@ -110,16 +168,16 @@ impl Credentials {
                 }
             }
         }
-        return creds;
+        creds
     }
     pub fn set(&mut self, backend: Backend, key: &[u8]) {
         self.keys[backend.u8().u64()] = key.text();
     }
     pub fn has(&self, backend: Backend) -> bool {
-        return !backend.keyless() && (self.keys[backend.u8().u64()].len() != 0);
+        !backend.keyless() && (self.keys[backend.u8().u64()].len() != 0)
     }
     fn key(&self, backend: Backend) -> string {
-        return self.keys[backend.u8().u64()].text();
+        self.keys[backend.u8().u64()].text()
     }
     pub fn keyed(&self) -> Backend[] {
         mut out := Backend[];
@@ -128,7 +186,7 @@ impl Credentials {
                 out.push(b);
             }
         }
-        return out;
+        out
     }
 }
 
@@ -142,27 +200,47 @@ pub struct SearchError {
 }
 
 fn failure(backend: Backend, retryable: bool, message: string) -> SearchError {
-    return SearchError { backend: backend.name(), retryable: retryable, message: message };
+    SearchError { backend: backend.name(), retryable: retryable, message: message }
 }
 
 fn usage_error(message: string) -> SearchError {
-    return SearchError { backend: "".to_string(), retryable: false, message: message };
+    SearchError { backend: "".to_string(), retryable: false, message: message }
 }
 
 pub fn parse_choice(spelling: &[u8]) -> SearchError!Choice {
     s := spelling.trim().to_lower().text();
     match s.bytes() {
-        "" | "auto" => { return Choice::Auto; },
-        "exa" => { return Choice::Only(.Exa); },
-        "firecrawl" => { return Choice::Only(.Firecrawl); },
-        "parallel" => { return Choice::Only(.Parallel); },
-        "brave" => { return Choice::Only(.Brave); },
-        "tavily" => { return Choice::Only(.Tavily); },
-        "perplexity" => { return Choice::Only(.Perplexity); },
-        "exa-mcp" | "exa_mcp" | "keyless" => { return Choice::Only(.ExaMcp); },
-        "duckduckgo" | "ddg" => { return Choice::Only(.DuckDuckGo); },
+        "" | "auto" => {
+            return Choice::Auto;
+        },
+        "exa" => {
+            return Choice::Only(.Exa);
+        },
+        "firecrawl" => {
+            return Choice::Only(.Firecrawl);
+        },
+        "parallel" => {
+            return Choice::Only(.Parallel);
+        },
+        "brave" => {
+            return Choice::Only(.Brave);
+        },
+        "tavily" => {
+            return Choice::Only(.Tavily);
+        },
+        "perplexity" => {
+            return Choice::Only(.Perplexity);
+        },
+        "exa-mcp" | "exa_mcp" | "keyless" => {
+            return Choice::Only(.ExaMcp);
+        },
+        "duckduckgo" | "ddg" => {
+            return Choice::Only(.DuckDuckGo);
+        },
         _ => {
-            return usage_error(f"unsupported search backend `{s}`; expected auto, exa, firecrawl, parallel, brave, tavily, perplexity, exa-mcp or duckduckgo");
+            return usage_error(
+                f"unsupported search backend `{s}`; expected auto, exa, firecrawl, parallel, brave, tavily, perplexity, exa-mcp or duckduckgo"
+            );
         }
     }
 }
@@ -193,7 +271,12 @@ fn validate_domains(domains: &string[], field: &str) -> SearchError!() {
 }
 
 // Validates the §5.1 bounds; the stored query is trimmed. `max_results` 0 means the default (5).
-pub fn new_request(query: &[u8], max_results: u64, include_domains: string[], exclude_domains: string[]) -> SearchError!SearchRequest {
+pub fn new_request(
+    query: &[u8],
+    max_results: u64,
+    include_domains: string[],
+    exclude_domains: string[]
+) -> SearchError!SearchRequest {
     q := query.trim();
     if q.len() == 0 {
         return usage_error("web search query cannot be empty".to_string());
@@ -210,7 +293,12 @@ pub fn new_request(query: &[u8], max_results: u64, include_domains: string[], ex
     }
     validate_domains(&include_domains, "include_domains")?;
     validate_domains(&exclude_domains, "exclude_domains")?;
-    return SearchRequest { query: q.text(), max_results: n, include_domains: include_domains, exclude_domains: exclude_domains };
+    SearchRequest {
+        query: q.text(),
+        max_results: n,
+        include_domains: include_domains,
+        exclude_domains: exclude_domains,
+    }
 }
 
 pub struct Header {
@@ -233,7 +321,7 @@ impl HttpRequest {
                 return h.value.text();
             }
         }
-        return None;
+        None
     }
     // Path and query after the authority.
     pub fn path(&self) -> string {
@@ -241,24 +329,24 @@ impl HttpRequest {
         start := (u.find(b"://") ?? 0) + 3;
         rest := &u[start..];
         slash := rest.find(b"/") ?? rest.len();
-        return rest[slash..].text();
+        rest[slash..].text()
     }
 }
 
 fn header(name: &str, value: &[u8]) -> Header {
-    return Header { name: name.to_string(), value: value.text() };
+    Header { name: name.to_string(), value: value.text() }
 }
 
 fn jstr(s: &[u8]) -> json::Value {
-    return json::Value::Str(s.text());
+    json::Value::Str(s.text())
 }
 
 fn jint(n: u64) -> json::Value {
-    return json::Value::Int(n.i64());
+    json::Value::Int(n.i64())
 }
 
 fn member(key: &str, value: json::Value) -> json::Member {
-    return json::Member { key: key.to_string(), value: value };
+    json::Member { key: key.to_string(), value: value }
 }
 
 fn jlist(items: &string[]) -> json::Value {
@@ -266,16 +354,16 @@ fn jlist(items: &string[]) -> json::Value {
     for s in items {
         out.push(jstr(s));
     }
-    return json::Value::Array(out);
+    json::Value::Array(out)
 }
 
 fn post_json(url: &str, auth: Header, body: json::Value) -> HttpRequest {
-    return HttpRequest {
+    HttpRequest {
         method: "POST".to_string(),
         url: url.to_string(),
         headers: Header[auth, header("content-type", b"application/json")],
         body: json::to_text(&body),
-    };
+    }
 }
 
 // application/x-www-form-urlencoded value (space is `+`).
@@ -283,7 +371,13 @@ pub fn form_encode(s: &[u8]) -> string {
     digits := b"0123456789ABCDEF";
     mut out := u8[];
     for b in s {
-        unreserved := ((b >= '0') && (b <= '9')) || ((b >= 'a') && (b <= 'z')) || ((b >= 'A') && (b <= 'Z')) || (b == '-') || (b == '.') || (b == '_') || (b == '*');
+        unreserved := ((b >= '0') && (b <= '9'))
+            || ((b >= 'a') && (b <= 'z'))
+            || ((b >= 'A') && (b <= 'Z'))
+            || (b == '-')
+            || (b == '.')
+            || (b == '_')
+            || (b == '*');
         if unreserved {
             out.push(b);
         } else if b == ' ' {
@@ -294,12 +388,17 @@ pub fn form_encode(s: &[u8]) -> string {
             out.push(digits[(b & 15).u64()]);
         }
     }
-    return out.text();
+    out.text()
 }
 
 // The request for one backend. Keyless backends ignore `creds`; `version` is Borg's package
 // version for the exa-mcp user agent (required: Cloudflare 1010 without one).
-pub fn build_request(backend: Backend, req: &SearchRequest, creds: &Credentials, version: &[u8]) -> HttpRequest {
+pub fn build_request(
+    backend: Backend,
+    req: &SearchRequest,
+    creds: &Credentials,
+    version: &[u8]
+) -> HttpRequest {
     q := req.query.bytes();
     key := creds.key(backend);
     match backend {
@@ -307,7 +406,10 @@ pub fn build_request(backend: Backend, req: &SearchRequest, creds: &Credentials,
             mut m := json::Member[
                 member("query", jstr(q)),
                 member("numResults", jint(req.max_results)),
-                member("contents", json::Value::Object(json::Member[member("highlights", json::Value::Bool(true))]))
+                member(
+                    "contents",
+                    json::Value::Object(json::Member[member("highlights", json::Value::Bool(true))])
+                )
             ];
             if req.include_domains.len() != 0 {
                 m.push(member("includeDomains", jlist(&req.include_domains)));
@@ -315,7 +417,11 @@ pub fn build_request(backend: Backend, req: &SearchRequest, creds: &Credentials,
             if req.exclude_domains.len() != 0 {
                 m.push(member("excludeDomains", jlist(&req.exclude_domains)));
             }
-            return post_json("https://api.exa.ai/search", header("x-api-key", key.bytes()), json::Value::Object(m));
+            return post_json(
+                "https://api.exa.ai/search",
+                header("x-api-key", key.bytes()),
+                json::Value::Object(m)
+            );
         },
         .Firecrawl => {
             mut m := json::Member[
@@ -330,7 +436,11 @@ pub fn build_request(backend: Backend, req: &SearchRequest, creds: &Credentials,
             if req.exclude_domains.len() != 0 {
                 m.push(member("excludeDomains", jlist(&req.exclude_domains)));
             }
-            return post_json("https://api.firecrawl.dev/v2/search", header("authorization", f"Bearer {key}".bytes()), json::Value::Object(m));
+            return post_json(
+                "https://api.firecrawl.dev/v2/search",
+                header("authorization", f"Bearer {key}".bytes()),
+                json::Value::Object(m)
+            );
         },
         .Parallel => {
             m := json::Member[
@@ -339,30 +449,50 @@ pub fn build_request(backend: Backend, req: &SearchRequest, creds: &Credentials,
                 member("mode", jstr(b"turbo")),
                 member("max_chars_total", jint(req.max_results * MAX_SNIPPET_CHARS))
             ];
-            return post_json("https://api.parallel.ai/v1/search", header("x-api-key", key.bytes()), json::Value::Object(m));
+            return post_json(
+                "https://api.parallel.ai/v1/search",
+                header("x-api-key", key.bytes()),
+                json::Value::Object(m)
+            );
         },
         .Brave => {
             url := f"https://api.search.brave.com/res/v1/web/search?q={form_encode(q)}&count={req.max_results}&result_filter=web";
             return HttpRequest {
                 method: "GET".to_string(),
                 url: url,
-                headers: Header[header("accept", b"application/json"), header("accept-encoding", b"gzip"), header("x-subscription-token", key.bytes())],
+                headers: Header[
+                    header("accept", b"application/json"),
+                    header("accept-encoding", b"gzip"),
+                    header("x-subscription-token", key.bytes())
+                ],
                 body: None,
             };
         },
         .Tavily => {
-            mut m := json::Member[member("query", jstr(q)), member("max_results", jint(req.max_results))];
+            mut m := json::Member[
+                member("query", jstr(q)),
+                member("max_results", jint(req.max_results))
+            ];
             if req.include_domains.len() != 0 {
                 m.push(member("include_domains", jlist(&req.include_domains)));
             }
             if req.exclude_domains.len() != 0 {
                 m.push(member("exclude_domains", jlist(&req.exclude_domains)));
             }
-            return post_json("https://api.tavily.com/search", header("authorization", f"Bearer {key}".bytes()), json::Value::Object(m));
+            return post_json(
+                "https://api.tavily.com/search",
+                header("authorization", f"Bearer {key}".bytes()),
+                json::Value::Object(m)
+            );
         },
         .Perplexity => {
-            message := json::Value::Object(json::Member[member("role", jstr(b"user")), member("content", jstr(q))]);
-            mut m := json::Member[member("model", jstr(b"sonar")), member("messages", json::Value::Array(json::Value[message]))];
+            message := json::Value::Object(
+                json::Member[member("role", jstr(b"user")), member("content", jstr(q))]
+            );
+            mut m := json::Member[
+                member("model", jstr(b"sonar")),
+                member("messages", json::Value::Array(json::Value[message]))
+            ];
             mut filter := json::Value[];
             for d in &req.include_domains {
                 filter.push(jstr(d));
@@ -373,17 +503,27 @@ pub fn build_request(backend: Backend, req: &SearchRequest, creds: &Credentials,
             if filter.len() != 0 {
                 m.push(member("search_domain_filter", json::Value::Array(filter)));
             }
-            return post_json("https://api.perplexity.ai/chat/completions", header("authorization", f"Bearer {key}".bytes()), json::Value::Object(m));
+            return post_json(
+                "https://api.perplexity.ai/chat/completions",
+                header("authorization", f"Bearer {key}".bytes()),
+                json::Value::Object(m)
+            );
         },
         .ExaMcp => {
-            args := json::Value::Object(json::Member[member("query", jstr(q)), member("numResults", jint(req.max_results))]);
-            params := json::Value::Object(json::Member[member("name", jstr(b"web_search_exa")), member("arguments", args)]);
-            body := json::Value::Object(json::Member[
-                member("jsonrpc", jstr(b"2.0")),
-                member("id", jint(1)),
-                member("method", jstr(b"tools/call")),
-                member("params", params)
-            ]);
+            args := json::Value::Object(
+                json::Member[member("query", jstr(q)), member("numResults", jint(req.max_results))]
+            );
+            params := json::Value::Object(
+                json::Member[member("name", jstr(b"web_search_exa")), member("arguments", args)]
+            );
+            body := json::Value::Object(
+                json::Member[
+                    member("jsonrpc", jstr(b"2.0")),
+                    member("id", jint(1)),
+                    member("method", jstr(b"tools/call")),
+                    member("params", params)
+                ]
+            );
             return HttpRequest {
                 method: "POST".to_string(),
                 url: "https://mcp.exa.ai/mcp".to_string(),
@@ -399,7 +539,10 @@ pub fn build_request(backend: Backend, req: &SearchRequest, creds: &Credentials,
             return HttpRequest {
                 method: "GET".to_string(),
                 url: f"https://html.duckduckgo.com/html/?q={form_encode(q)}",
-                headers: Header[header("accept", b"text/html"), header("user-agent", f"borg/{version.text()}".bytes())],
+                headers: Header[
+                    header("accept", b"text/html"),
+                    header("user-agent", f"borg/{version.text()}".bytes())
+                ],
                 body: None,
             };
         }
@@ -436,7 +579,7 @@ pub fn truncate_snippet(text: &[u8]) -> string {
         i += strings::utf8_width(text[i]);
         chars += 1;
     }
-    return text[..i].text() + "…";
+    text[..i].text() + "…"
 }
 
 fn str_field(v: &json::Value, key: &str) -> string? {
@@ -445,7 +588,7 @@ fn str_field(v: &json::Value, key: &str) -> string? {
             return s.text();
         }
     }
-    return None;
+    None
 }
 
 fn first_str(v: &json::Value, keys: &string[]) -> string? {
@@ -456,7 +599,7 @@ fn first_str(v: &json::Value, keys: &string[]) -> string? {
             }
         }
     }
-    return None;
+    None
 }
 
 // First field that is a string, or a non-empty array of strings joined by `\n`.
@@ -481,7 +624,7 @@ fn first_text(v: &json::Value, keys: &string[]) -> string {
             }
         }
     }
-    return "".to_string();
+    "".to_string()
 }
 
 fn keys(names: &str) -> string[] {
@@ -489,14 +632,14 @@ fn keys(names: &str) -> string[] {
     for n in names.bytes().split_byte(',') {
         out.push(n.text());
     }
-    return out;
+    out
 }
 
 fn at_path<a>(v: &a json::Value, outer: &str, inner: &str) -> (&a json::Value)? {
     if let Some(x) = v.get(outer.bytes()) {
         return x.get(inner.bytes());
     }
-    return None;
+    None
 }
 
 // Results whose `title` and `url` are strings, mapped with the backend's field fallbacks.
@@ -566,7 +709,7 @@ fn map_results(items: (&json::Value)?, backend: Backend) -> SearchResult[] {
         };
         out.push(SearchResult { title: t, url: u, snippet: snippet, published_at: published });
     }
-    return out;
+    out
 }
 
 fn string_list(v: (&json::Value)?) -> string[] {
@@ -580,28 +723,43 @@ fn string_list(v: (&json::Value)?) -> string[] {
             }
         }
     }
-    return out;
+    out
 }
 
 fn http_failure(backend: Backend, status: u64) -> SearchError {
-    retryable := (status == 401) || (status == 402) || (status == 403) || (status == 408) || (status == 429) || ((status >= 500) && (status <= 599));
-    return failure(backend, retryable, f"{backend.label()} returned HTTP {status}");
+    retryable := (status == 401)
+        || (status == 402)
+        || (status == 403)
+        || (status == 408)
+        || (status == 429)
+        || ((status >= 500) && (status <= 599));
+    failure(backend, retryable, f"{backend.label()} returned HTTP {status}")
 }
 
 fn transport_failure(backend: Backend) -> SearchError {
-    return failure(backend, true, "provider transport or response failure".to_string());
+    failure(backend, true, "provider transport or response failure".to_string())
 }
 
 fn parse_json_body(backend: Backend, body: &[u8]) -> SearchError!json::Value {
     match json::parse(body) {
-        v: json::Value => { return v; },
-        _ => { return transport_failure(backend); }
+        v: json::Value => {
+            return v;
+        },
+        _ => {
+            return transport_failure(backend);
+        }
     }
 }
 
 // Normalizes one HTTP exchange. Retryable failures: HTTP 401/402/403/408/429/5xx, malformed
 // bodies, exa-mcp rate limits/tool errors and DuckDuckGo anomaly (bot challenge) pages.
-pub fn parse_response(backend: Backend, req: &SearchRequest, creds: &Credentials, status: u64, body: &[u8]) -> SearchError!SearchResponse {
+pub fn parse_response(
+    backend: Backend,
+    req: &SearchRequest,
+    creds: &Credentials,
+    status: u64,
+    body: &[u8]
+) -> SearchError!SearchResponse {
     if (status < 200) || (status > 299) {
         return http_failure(backend, status);
     }
@@ -646,7 +804,14 @@ pub fn parse_response(backend: Backend, req: &SearchRequest, creds: &Credentials
             results = map_results(v.get(b"search_results"), backend);
             if results.len() == 0 {
                 for u in string_list(v.get(b"citations")) {
-                    results.push(SearchResult { title: u.text(), url: u, snippet: "".to_string(), published_at: None });
+                    results.push(
+                        SearchResult {
+                            title: u.text(),
+                            url: u,
+                            snippet: "".to_string(),
+                            published_at: None,
+                        }
+                    );
                 }
             }
         },
@@ -659,14 +824,14 @@ pub fn parse_response(backend: Backend, req: &SearchRequest, creds: &Credentials
             results = parse_duckduckgo(body)?;
         }
     }
-    return SearchResponse {
+    SearchResponse {
         backend: backend.name(),
         query: req.query.text(),
         request_id: request_id,
         results: normalize_results(req, results),
         backends: string[],
         warnings: warnings,
-    };
+    }
 }
 
 // ---------- exa-mcp (JSON-RPC over SSE) ----------
@@ -687,8 +852,12 @@ fn mcp_payload(body: &[u8]) -> SearchError!json::Value {
         }
     }
     match json::parse(body.trim()) {
-        v: json::Value => { return v; },
-        _ => { return transport_failure(Backend::ExaMcp); }
+        v: json::Value => {
+            return v;
+        },
+        _ => {
+            return transport_failure(Backend::ExaMcp);
+        }
     }
 }
 
@@ -696,7 +865,7 @@ fn bool_at(v: (&json::Value)?) -> bool {
     if let Some(x) = v {
         return x.as_bool() ?? false;
     }
-    return false;
+    false
 }
 
 fn mcp_result_text(payload: &json::Value, creds: &Credentials) -> SearchError!string {
@@ -704,9 +873,15 @@ fn mcp_result_text(payload: &json::Value, creds: &Credentials) -> SearchError!st
         mut retryable := true;
         if let Some(c) = err.get(b"code") {
             code := c.as_i64() ?? 0;
-            retryable = (code != -32700) && (code != -32600) && (code != -32601) && (code != -32602);
+            retryable = (code != -32700) && (code != -32600) && (code != -32601) && (
+                code != -32602
+            );
         }
-        return failure(.ExaMcp, retryable, "Exa MCP web search failed (possibly rate limited)".to_string());
+        return failure(
+            .ExaMcp,
+            retryable,
+            "Exa MCP web search failed (possibly rate limited)".to_string()
+        );
     }
     let Some(result) = payload.get(b"result") else {
         return failure(.ExaMcp, false, "Exa MCP web search returned no content".to_string());
@@ -734,7 +909,11 @@ fn mcp_result_text(payload: &json::Value, creds: &Credentials) -> SearchError!st
             }
             retry = f"keyed backends configured on this host: {names.join(", ")}; retry with backend set to one of them";
         }
-        return failure(.ExaMcp, true, f"Exa MCP web search is rate limited on the keyless route; {retry}");
+        return failure(
+            .ExaMcp,
+            true,
+            f"Exa MCP web search is rate limited on the keyless route; {retry}"
+        );
     }
     if bool_at(result.get(b"isError")) {
         return failure(.ExaMcp, true, "Exa MCP web search failed".to_string());
@@ -743,12 +922,12 @@ fn mcp_result_text(payload: &json::Value, creds: &Credentials) -> SearchError!st
     if text.bytes().trim().len() == 0 {
         return failure(.ExaMcp, false, "Exa MCP web search returned empty content".to_string());
     }
-    return text;
+    text
 }
 
 fn missing_value(v: &[u8]) -> bool {
     t := v.trim().to_lower();
-    return (t.len() == 0) || (t == "n/a") || (t == "na") || (t == "none") || (t == "unknown") || (t == "-");
+    (t.len() == 0) || (t == "n/a") || (t == "na") || (t == "none") || (t == "unknown") || (t == "-")
 }
 
 fn append_snippet(results: &mut SearchResult[], line: &[u8]) {
@@ -770,11 +949,24 @@ pub fn parse_exa_mcp_text(text: &[u8]) -> SearchResult[] {
         if let Some(colon) = line.find(b":") {
             label := line[..colon].trim().to_lower();
             value := line[colon + 1..].trim();
-            known := (label == "title") || (label == "url") || (label == "published") || (label == "author") || (label == "highlights") || (label == "text") || (label == "summary");
+            known := (label == "title")
+                || (label == "url")
+                || (label == "published")
+                || (label == "author")
+                || (label == "highlights")
+                || (label == "text")
+                || (label == "summary");
             if known {
                 last := results.len();
                 if label == "title" {
-                    results.push(SearchResult { title: value.text(), url: "".to_string(), snippet: "".to_string(), published_at: None });
+                    results.push(
+                        SearchResult {
+                            title: value.text(),
+                            url: "".to_string(),
+                            snippet: "".to_string(),
+                            published_at: None,
+                        }
+                    );
                 } else if (label == "url") && (last != 0) {
                     results[last - 1].url = value.text();
                 } else if (label == "published") && (last != 0) {
@@ -796,15 +988,24 @@ pub fn parse_exa_mcp_text(text: &[u8]) -> SearchResult[] {
         if r.url.bytes().trim().len() == 0 {
             continue;
         }
-        out.push(SearchResult { title: r.title, url: r.url, snippet: truncate_snippet(r.snippet.bytes().trim()), published_at: r.published_at });
+        out.push(
+            SearchResult {
+                title: r.title,
+                url: r.url,
+                snippet: truncate_snippet(r.snippet.bytes().trim()),
+                published_at: r.published_at,
+            }
+        );
     }
-    return out;
+    out
 }
 
 // ---------- DuckDuckGo HTML ----------
 
 fn ddg_anomaly(body: &[u8]) -> bool {
-    return body.contains(b"anomaly-modal") || body.contains(b"challenge-form") || body.contains(b"bots use DuckDuckGo");
+    body.contains(b"anomaly-modal")
+        || body.contains(b"challenge-form")
+        || body.contains(b"bots use DuckDuckGo")
 }
 
 fn hex_val(c: u8) -> u64? {
@@ -817,7 +1018,7 @@ fn hex_val(c: u8) -> u64? {
     if (c >= 'A') && (c <= 'F') {
         return (c - 'A').u64() + 10;
     }
-    return None;
+    None
 }
 
 pub fn percent_decode(s: &[u8]) -> u8[] {
@@ -841,7 +1042,7 @@ pub fn percent_decode(s: &[u8]) -> u8[] {
         }
         i += 1;
     }
-    return out;
+    out
 }
 
 // Tag-stripped, entity-decoded, whitespace-collapsed text.
@@ -857,12 +1058,20 @@ fn html_text(s: &[u8]) -> string {
             raw.push(b);
         }
     }
-    decoded := raw.text().replace("&quot;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&nbsp;", " ").replace("&amp;", "&");
+    decoded := raw
+        .text()
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&");
     mut words := string[];
     for w in decoded.bytes().split_whitespace() {
         words.push(w.text());
     }
-    return words.join(" ");
+    words.join(" ")
 }
 
 fn attr_value(tag: &[u8], name: &str) -> u8[]? {
@@ -872,7 +1081,7 @@ fn attr_value(tag: &[u8], name: &str) -> u8[]? {
     };
     start := at + needle.len();
     end := start + (tag[start..].find(b"\"") ?? 0);
-    return tag[start..end].copy();
+    tag[start..end].copy()
 }
 
 // DuckDuckGo wraps targets as `//duckduckgo.com/l/?uddg=<percent-encoded>&rut=...`.
@@ -885,7 +1094,7 @@ fn ddg_target(href: &[u8]) -> string {
     if href.starts_with(b"//") {
         return "https:".to_string() + href.text();
     }
-    return href.text();
+    href.text()
 }
 
 // The element whose class attribute contains `class_name`, from `from`: (tag, inner html, end).
@@ -901,12 +1110,16 @@ fn find_element(html: &[u8], from: u64, class_name: &str) -> (u8[], u8[], u64)? 
     }
     tag_end := at + (html[at..].find(b">") ?? 0);
     close := tag_end + (html[tag_end..].find(b"</") ?? (html.len() - tag_end));
-    return (html[open..tag_end].copy(), html[tag_end + 1..close].copy(), close);
+    (html[open..tag_end].copy(), html[tag_end + 1..close].copy(), close)
 }
 
 pub fn parse_duckduckgo(body: &[u8]) -> SearchError!SearchResult[] {
     if ddg_anomaly(body) {
-        return failure(.DuckDuckGo, true, "DuckDuckGo returned a bot challenge (anomaly page)".to_string());
+        return failure(
+            .DuckDuckGo,
+            true,
+            "DuckDuckGo returned a bot challenge (anomaly page)".to_string()
+        );
     }
     mut out := SearchResult[];
     mut pos: u64 = 0;
@@ -922,9 +1135,16 @@ pub fn parse_duckduckgo(body: &[u8]) -> SearchError!SearchResult[] {
                 snippet = truncate_snippet(html_text(&sinner).bytes());
             }
         }
-        out.push(SearchResult { title: html_text(&inner), url: ddg_target(&href), snippet: snippet, published_at: None });
+        out.push(
+            SearchResult {
+                title: html_text(&inner),
+                url: ddg_target(&href),
+                snippet: snippet,
+                published_at: None,
+            }
+        );
     }
-    return out;
+    out
 }
 
 // ---------- normalization, URL keys and domain filters ----------
@@ -966,7 +1186,13 @@ fn parse_url(raw: &[u8]) -> UrlParts? {
     }
     tail := &rest[auth_end..];
     q := tail.find(b"?") ?? tail.len();
-    return UrlParts { scheme: scheme.text(), host: host.text(), port: port, path: tail[..q].text(), query: tail[q..].text() };
+    UrlParts {
+        scheme: scheme.text(),
+        host: host.text(),
+        port: port,
+        path: tail[..q].text(),
+        query: tail[q..].text(),
+    }
 }
 
 fn trim_trailing_slashes(s: &[u8]) -> &[u8] {
@@ -974,7 +1200,7 @@ fn trim_trailing_slashes(s: &[u8]) -> &[u8] {
     while (end > 0) && (s[end - 1] == '/') {
         end -= 1;
     }
-    return &s[..end];
+    & s[..end]
 }
 
 // Dedup key: fragment removed, trailing `/` stripped, empty path => `/`, scheme/host lowercased.
@@ -994,7 +1220,7 @@ pub fn result_key(raw: &[u8]) -> string {
     if !default_port {
         authority = authority + ":" + u.port;
     }
-    return u.scheme + "://" + authority + path + u.query;
+    u.scheme + "://" + authority + path + u.query
 }
 
 fn host_matches(host: &[u8], raw_domain: &[u8]) -> bool {
@@ -1006,7 +1232,7 @@ fn host_matches(host: &[u8], raw_domain: &[u8]) -> bool {
         d = &d[..slash];
     }
     domain := d.to_lower();
-    return (host == domain) || host.ends_with(f".{domain.text()}".bytes());
+    (host == domain) || host.ends_with(f".{domain.text()}".bytes())
 }
 
 pub fn domain_allowed(url: &[u8], req: &SearchRequest) -> bool {
@@ -1026,7 +1252,7 @@ pub fn domain_allowed(url: &[u8], req: &SearchRequest) -> bool {
             return true;
         }
     }
-    return false;
+    false
 }
 
 fn normalize_results(req: &SearchRequest, results: SearchResult[]) -> SearchResult[] {
@@ -1039,7 +1265,7 @@ fn normalize_results(req: &SearchRequest, results: SearchResult[]) -> SearchResu
             out.push(r);
         }
     }
-    return out;
+    out
 }
 
 // ---------- chain ----------
@@ -1066,10 +1292,22 @@ impl SearchChain {
         match choice {
             .Auto => {
                 if keyed.len() == 0 {
-                    return SearchChain { routes: Backend[.ExaMcp], federated: false, next: 0, warnings: string[], skipped: None };
+                    return SearchChain {
+                        routes: Backend[.ExaMcp],
+                        federated: false,
+                        next: 0,
+                        warnings: string[],
+                        skipped: None,
+                    };
                 }
                 many := keyed.len() > 1;
-                return SearchChain { routes: keyed, federated: many, next: 0, warnings: string[], skipped: None };
+                return SearchChain {
+                    routes: keyed,
+                    federated: many,
+                    next: 0,
+                    warnings: string[],
+                    skipped: None,
+                };
             },
             .Only(preferred) => {
                 available := preferred.keyless() || creds.has(preferred);
@@ -1084,25 +1322,33 @@ impl SearchChain {
                 }
                 if routes.len() == 0 {
                     envs := preferred.credential_envs();
-                    return usage_error(f"the {preferred.name()} search backend is selected but {envs[0]} is not set on this host and no keyed fallback is configured");
+                    return usage_error(
+                        f"the {preferred.name()} search backend is selected but {envs[0]} is not set on this host and no keyed fallback is configured"
+                    );
                 }
                 mut skipped: string? = None;
                 if !available {
                     skipped = f"{preferred.name()}: skipped (credential unavailable)";
                 }
-                return SearchChain { routes: routes, federated: false, next: 0, warnings: string[], skipped: skipped };
+                return SearchChain {
+                    routes: routes,
+                    federated: false,
+                    next: 0,
+                    warnings: string[],
+                    skipped: skipped,
+                };
             }
         }
     }
     pub fn routes(&self) -> &Backend[] {
-        return &self.routes;
+        &self.routes
     }
     pub fn federated(&self) -> bool {
-        return self.federated;
+        self.federated
     }
     pub fn start(&mut self) -> ChainStep {
         self.next = 1;
-        return ChainStep::Try(self.routes[0]);
+        ChainStep::Try(self.routes[0])
     }
     // Feeds the outcome of the route last returned by `Try`. Each route is tried once; a successful
     // (even empty) response is final; a non-retryable failure stops the chain.
@@ -1126,14 +1372,20 @@ impl SearchChain {
             e: SearchError => {
                 self.warnings.push(f"{e.backend}: {e.message}");
                 if !e.retryable {
-                    return ChainStep::Failed(usage_error(f"web search stopped: {self.warnings.join("; ")}"));
+                    return ChainStep::Failed(
+                        usage_error(f"web search stopped: {self.warnings.join("; ")}")
+                    );
                 }
                 if self.next < self.routes.len() {
                     b := self.routes[self.next];
                     self.next += 1;
                     return ChainStep::Try(b);
                 }
-                return ChainStep::Failed(usage_error(f"all available web-search routes failed: {self.warnings.join("; ")}"));
+                return ChainStep::Failed(
+                    usage_error(
+                        f"all available web-search routes failed: {self.warnings.join("; ")}"
+                    )
+                );
             }
         }
     }
@@ -1141,7 +1393,10 @@ impl SearchChain {
 
 // Federated merge (§5.3): outcomes in route order; at least one success; results concatenated,
 // de-duplicated by `result_key`, truncated to `max_results`.
-pub fn merge(req: &SearchRequest, outcomes: (SearchError!SearchResponse)[]) -> SearchError!SearchResponse {
+pub fn merge(
+    req: &SearchRequest,
+    outcomes: (SearchError!SearchResponse)[]
+) -> SearchError!SearchResponse {
     mut responses := SearchResponse[];
     mut warnings := string[];
     mut failures := string[];
@@ -1180,12 +1435,12 @@ pub fn merge(req: &SearchRequest, outcomes: (SearchError!SearchResponse)[]) -> S
             }
         }
     }
-    return SearchResponse {
+    SearchResponse {
         backend: "federated".to_string(),
         query: req.query.text(),
         request_id: None,
         results: results,
         backends: backends,
         warnings: warnings,
-    };
+    }
 }
