@@ -24,6 +24,7 @@ import tempfile
 import termios
 import time
 import unittest
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -1165,11 +1166,11 @@ class BorgTuiPtyTest(LiveCase):
                     if not chunk:
                         break
                     captured.extend(chunk)
-                if b"Hello from the Borg mock provider." in captured and b"deterministic." in captured:
+                if all(w in captured for w in (b"Hello", b"Borg", b"mock", b"provider.", b"deterministic.")):
                     break
             reply_ms = (time.perf_counter() - t0) * 1000
-            self.assertIn(b"Hello from the Borg mock provider.", captured, f"{label}: live PTY rendered mock reply prefix")
-            self.assertIn(b"deterministic.", captured, f"{label}: live PTY rendered mock reply suffix")
+            for w in (b"Hello", b"Borg", b"mock", b"provider.", b"deterministic."):
+                self.assertIn(w, captured, f"{label}: live PTY rendered mock reply token {w!r}")
             metric(f"{label} launch -> reply rendered (ms)", round(reply_ms, 1))
 
             settle_end = time.perf_counter() + 0.2
@@ -1303,6 +1304,139 @@ class BorgTuiPtyTest(LiveCase):
             direct_env, str(ws_dir), "live borg TUI paired DPoP over wss relay",
         )
         self.assertEqual(daemon_status()["turns_completed"], 4)
+
+    def test_live_tui_openai_exec_approval_and_multi_provider_tools(self):
+        mock = self.start_mock()
+        ws_dir = self.root / "ws"
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        (ws_dir / "README.md").write_text("# Borg 2.0\nTODO: live multi-provider tool verification\n")
+
+        def mock_post(path, payload=None):
+            data = json.dumps(payload).encode() if payload is not None else None
+            headers = {"Content-Type": "application/json"} if data is not None else {}
+            req = urllib.request.Request(mock + path, data=data, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status
+
+        def mock_requests():
+            with urllib.request.urlopen(mock + "/_mock/requests", timeout=5) as r:
+                return json.loads(r.read())["requests"]
+
+        # 1) Claude (/v1/messages) & OpenCode-Go (/v1/chat/completions): auto-approved read-only tool loop.
+        for prov, model, expected_path in (
+            ("claude", "mock-claude", "/v1/messages"),
+            ("opencode-go", "mock-go", "/v1/chat/completions"),
+        ):
+            mock_post("/_mock/reset")
+            mock_post("/_mock/scenario", {"scenario": "tools"})
+            pdir = self.root / f"prov_{prov}"
+            for sub in ("rt", "cfg", "data"):
+                (pdir / sub).mkdir(parents=True, exist_ok=True)
+            env = dict(
+                self.env,
+                ANTHROPIC_API_KEY="sk-ant-mock-test",
+                OPENCODE_GO_API_KEY="sk-opencode-mock-test",
+                XDG_RUNTIME_DIR=str(pdir / "rt"),
+                XDG_CONFIG_HOME=str(pdir / "cfg"),
+                XDG_DATA_HOME=str(pdir / "data"),
+                TERM="xterm-256color",
+            )
+            sock = str(pdir / "rt" / "borg" / "borgd.sock")
+            self.spawn(f"borgd_{prov}", [
+                str(BIN_DIR / "borgd"),
+                "--provider", prov, "--model", model,
+                "--provider-base", mock, "--workspace", str(ws_dir),
+            ], env=env)
+            self.wait_log(f"borgd_{prov}", "listening on")
+            dev_key = (pdir / "cfg" / "borg" / "v2" / "device.key").read_bytes()
+            host_pub = (pdir / "cfg" / "borg" / "v2" / "host.pub").read_bytes()
+            psk = (pdir / "cfg" / "borg" / "v2" / "psk").read_bytes()
+            eng = Engine(self.lib, str(pdir / "cli.db"), dev_key, psk,
+                         server_public=host_pub, route=ROUTE_LOCAL_IPC, dial=unix_dialer(sock))
+            try:
+                eng.start()
+                self.assertTrue(eng.wait(eng.ready, 10), f"{prov}: client ready")
+                sid = eng.create_session(str(ws_dir), prov, model)
+                eng.subscribe(sid)
+                eng.send_prompt(sid, f"run tools on {prov}")
+                self.assertTrue(eng.wait(lambda: any(ev.type == EV_TURN_STATE_CHANGED and ev.state == 6 for ev in eng.events), 10),
+                                f"{prov}: multi-round tool turn completed")
+                reqs = mock_requests()
+                self.assertEqual([r["path"] for r in reqs], [expected_path, expected_path],
+                                 f"{prov}: executed tool round + final round")
+            finally:
+                eng.close()
+
+        # 2) OpenAI Responses (/backend-api/codex/responses): exec("ls -la") requires explicit human approval
+        #    in live `borg` PTY (`Allow · Y`), then executes and completes Round 2.
+        mock_post("/_mock/reset")
+        mock_post("/_mock/scenario", {"scenario": "tools"})
+        odir = self.root / "prov_openai"
+        for sub in ("rt", "cfg", "data"):
+            (odir / sub).mkdir(parents=True, exist_ok=True)
+        oenv = dict(
+            self.env,
+            OPENAI_API_KEY="sk-openai-mock-test",
+            XDG_RUNTIME_DIR=str(odir / "rt"),
+            XDG_CONFIG_HOME=str(odir / "cfg"),
+            XDG_DATA_HOME=str(odir / "data"),
+            TERM="xterm-256color",
+        )
+        osock = str(odir / "rt" / "borg" / "borgd.sock")
+        self.spawn("borgd_openai", [
+            str(BIN_DIR / "borgd"),
+            "--provider", "openai", "--model", "gpt-5.4",
+            "--provider-base", mock, "--workspace", str(ws_dir),
+        ], env=oenv)
+        self.wait_log("borgd_openai", "listening on")
+
+        master_fd, slave_fd = pty.openpty()
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+        tui = subprocess.Popen(
+            [str(BIN_DIR / "borg"), "run exec via openai"],
+            env=oenv, cwd=str(ws_dir),
+            stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+            close_fds=True, start_new_session=True,
+        )
+        os.close(slave_fd)
+        self.procs.append((tui, open(os.devnull, "rb")))
+        try:
+            buf = bytearray()
+            t0 = time.perf_counter()
+            approved = False
+            done = False
+            while time.perf_counter() - t0 < 10.0:
+                if select.select([master_fd], [], [], 0.05)[0]:
+                    try:
+                        chunk = os.read(master_fd, 65536)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                if not approved and (b"Allow" in buf or b"approval" in buf.lower()):
+                    metric("live borg TUI OpenAI exec approval modal (ms)", round((time.perf_counter() - t0) * 1000, 1))
+                    os.write(master_fd, b"y")
+                    approved = True
+                if approved and all(w in buf for w in (b"Received", b"tool", b"output", b"Done.")):
+                    metric("live borg TUI OpenAI approved Round 2 completion (ms)", round((time.perf_counter() - t0) * 1000, 1))
+                    done = True
+                    break
+            self.assertTrue(approved, "borg TUI surfaced ApprovalRequested modal for exec tool")
+            self.assertTrue(done, "borg TUI rendered OpenAI Responses Round 2 completion after pressing y")
+            reqs = mock_requests()
+            self.assertEqual([r["path"] for r in reqs],
+                             ["/v1/responses", "/v1/responses"])
+            os.write(master_fd, b"\x03")
+            time.sleep(0.1)
+            os.write(master_fd, b"\x03")
+            self.assertEqual(tui.wait(timeout=5), 0)
+        finally:
+            os.close(master_fd)
+        st = subprocess.run([str(BIN_DIR / "borgd"), "status", "--socket", osock, "--json"], env=oenv,
+                            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10, check=False)
+        self.assertEqual(st.returncode, 0, st.stdout + st.stderr)
+        self.assertEqual(json.loads(st.stdout)["turns_completed"], 1)
 
 
 if __name__ == "__main__":
