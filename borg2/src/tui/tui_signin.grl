@@ -1,0 +1,333 @@
+module tui_signin;
+use strings;
+use tui_term;
+use tui_qr;
+
+// The full-screen sign-in view: a QR code and the link for a browser on another device,
+// ChatGPT's device code, and the field Claude and Gemini codes are pasted back into. Only one
+// sign-in runs at a time; it lives in Settings › Providers while the rest of Borg stays usable.
+
+pub const MAX_WIDTH: u16 = 100;
+
+pub struct SignIn {
+    // Whether a sign-in runs, and the Settings provider (`tui_settings` lane index) it is for.
+    pub active: bool,
+    pub lane: u64,
+    pub provider: u8[],
+    // The provider's latest instruction.
+    pub status: u8[],
+    pub url: u8[],
+    // The code ChatGPT's device page asks for.
+    pub user_code: u8[],
+    // Claude and Gemini finish from a code, or the address the browser landed on, pasted here.
+    pub accepts_code: bool,
+    pub pasted: u8[],
+    // Put away with Esc; the Signing in row in Settings brings it back.
+    pub hidden: bool,
+    // Dense1x2 rows of `qr_url`, encoded once per link.
+    qr_url: u8[],
+    qr: u8[][]
+}
+
+pub enum SignInAction {
+    None,
+    // Esc or Ctrl+C put the view away; the sign-in keeps running.
+    Hide,
+    OpenLink(u8[]),
+    CopyLink(u8[]),
+    SubmitCode(u8[])
+}
+
+// `text` cut into rows of at most `width` characters: links have no spaces to wrap at.
+fn chunks(text: &[u8], width: u64) -> u8[][] {
+    mut rows := u8[][];
+    mut row := u8[];
+    mut n: u64 = 0;
+    mut i: u64 = 0;
+    while i < text.len() {
+        d := tui_term::decode_utf8(text, i);
+        step := d.len.max(1);
+        if n == width.max(1) {
+            rows.push(row.replace(u8[]));
+            n = 0;
+        }
+        row.append(text[i..(i + step).min(text.len())]);
+        n += 1;
+        i += step;
+    }
+    if row.len() != 0 {
+        rows.push(row);
+    }
+    return rows;
+}
+
+// `text` wrapped at spaces into rows of at most `width` characters.
+fn words(text: &[u8], width: u64) -> u8[][] {
+    mut rows := u8[][];
+    mut row := u8[];
+    for word in text.split_whitespace() {
+        if (row.len() != 0) && (row.char_count() + 1 + word.char_count() > width) {
+            rows.push(row.replace(u8[]));
+        }
+        if row.len() != 0 {
+            row.push(32);
+        }
+        row.append(word);
+    }
+    if row.len() != 0 {
+        rows.push(row);
+    }
+    return rows;
+}
+
+// The last `width` characters of `s`, so the end of a long paste stays in view.
+fn tail(s: &[u8], width: u64) -> u8[] {
+    mut skip := s.char_count().max(width) - width;
+    mut i: u64 = 0;
+    while (skip > 0) && (i < s.len()) {
+        i += tui_term::decode_utf8(s, i).len.max(1);
+        skip -= 1;
+    }
+    return s[i..s.len()].copy();
+}
+
+// A word that ends a sentence (`.`, `,` or `)`) without that punctuation.
+fn without_trailing_punctuation(word: &[u8]) -> u8[] {
+    mut end := word.len();
+    while (end > 0) && ((word[end - 1] == 46) || (word[end - 1] == 44) || (word[end - 1] == 41)) {
+        end -= 1;
+    }
+    return word[0..end].copy();
+}
+
+// `status` with each occurrence of the link replaced by "the link above".
+fn without_link(status: &[u8], url: &[u8]) -> u8[] {
+    if url.len() == 0 {
+        return status.copy();
+    }
+    mut out := u8[];
+    mut i: u64 = 0;
+    while i < status.len() {
+        if (i + url.len() <= status.len()) && (status[i..i + url.len()] == url) {
+            out.append("the link above");
+            i += url.len();
+        } else {
+            out.push(status[i]);
+            i += 1;
+        }
+    }
+    return out;
+}
+
+struct Row {
+    text: u8[],
+    style: tui_term::Style
+}
+
+fn row(text: &[u8], style: tui_term::Style) -> Row {
+    return Row { text: text.copy(), style: style };
+}
+
+impl SignIn {
+    pub fn idle() -> SignIn {
+        return SignIn { active: false, lane: 0, provider: u8[], status: u8[], url: u8[], user_code: u8[], accepts_code: false, pasted: u8[], hidden: false, qr_url: u8[], qr: u8[][] };
+    }
+
+    // A sign-in started on the host; nothing shows until it prints a link.
+    pub fn begin(&mut self, lane: u64, provider: &[u8], accepts_code: bool) {
+        self.finish();
+        self.active = true;
+        self.lane = lane;
+        self.provider = provider.copy();
+        self.status = "Starting sign-in…".bytes().copy();
+        self.accepts_code = accepts_code;
+    }
+
+    // A line the running sign-in printed. It becomes the status; the first `https://` word is
+    // the link (and `enter code X` the device code), which shows the view. Returns the link the
+    // first time one appears, for the host to open in a browser; empty otherwise.
+    pub fn output(&mut self, line: &[u8]) -> u8[] {
+        text := line.trim();
+        if !self.active || (text.len() == 0) {
+            return u8[];
+        }
+        self.status = text.copy();
+        if self.url.len() != 0 {
+            return u8[];
+        }
+        mut url := u8[];
+        for word in text.split_whitespace() {
+            if word.starts_with("https://") {
+                url = without_trailing_punctuation(word);
+                break;
+            }
+        }
+        if url.len() == 0 {
+            return u8[];
+        }
+        match text.find("enter code ") {
+            Some(at) => {
+                rest := text[at + 11..text.len()];
+                for word in rest.split_whitespace() {
+                    self.user_code = without_trailing_punctuation(word);
+                    break;
+                }
+            },
+            None => {}
+        }
+        self.url = url.copy();
+        self.hidden = false;
+        return url;
+    }
+
+    // The sign-in ended (the host reports how in a notice).
+    pub fn finish(&mut self) {
+        self.active = false;
+        self.provider.clear();
+        self.status.clear();
+        self.url.clear();
+        self.user_code.clear();
+        self.accepts_code = false;
+        self.pasted.clear();
+        self.hidden = false;
+    }
+
+    // Whether the full-screen view is up: a link exists and it was not put away.
+    pub fn is_showing(&self) -> bool {
+        return self.active && (self.url.len() != 0) && !self.hidden;
+    }
+
+    pub fn handle_key(&mut self, k: &tui_term::KeyEvent) -> SignInAction {
+        if k.kind == .Release {
+            return .None;
+        }
+        ctrl := (k.mods & tui_term::MOD_CTRL) != 0;
+        match k.code {
+            .Esc => {
+                self.hidden = true;
+                return .Hide;
+            },
+            .Backspace => {
+                if self.pasted.len() != 0 {
+                    mut end := self.pasted.len() - 1;
+                    while (end > 0) && ((self.pasted[end] & 192) == 128) {
+                        end -= 1;
+                    }
+                    self.pasted.truncate(end);
+                }
+            },
+            .Enter => {
+                if self.pasted.trim().len() != 0 {
+                    self.status = "Checking the pasted code…".bytes().copy();
+                    return .SubmitCode(self.pasted.replace(u8[]));
+                }
+            },
+            .Char(c) => {
+                if ctrl && (c == 99) {
+                    self.hidden = true;
+                    return .Hide;
+                } else if ctrl && (c == 111) {
+                    return .OpenLink(self.url.copy());
+                } else if ctrl && (c == 121) {
+                    return .CopyLink(self.url.copy());
+                } else if ctrl && (c == 117) {
+                    self.pasted.clear();
+                } else if !ctrl && self.accepts_code {
+                    tui_term::push_utf8(&mut self.pasted, c);
+                }
+            },
+            _ => {}
+        }
+        return .None;
+    }
+
+    pub fn paste(&mut self, text: &[u8]) {
+        if self.accepts_code {
+            self.pasted.append(text.trim());
+        }
+    }
+
+    // Draws the whole screen. The QR code may use the full width (a long link makes it wider
+    // than the text column); when the screen is short, the link gives way to the code because
+    // Ctrl+Y copies it.
+    pub fn render(&mut self, grid: &mut tui_term::CellGrid) {
+        cols := grid.cols();
+        height := grid.rows();
+        grid.fill(0, 0, cols, height, tui_term::PLAIN);
+        width := cols.min(MAX_WIDTH).max(5) - 4;
+        x0 := (cols - width.min(cols)) / 2;
+        right := x0 + width;
+        text_w := width.u64();
+        muted := tui_term::fg(tui_term::SIGN_IN_MUTED);
+        if self.qr_url != self.url {
+            self.qr = if self.url.len() == 0 { u8[][] } else { tui_qr::lines(&self.url) };
+            self.qr_url = self.url.copy();
+        }
+        mut rows := Row[];
+        if self.user_code.len() != 0 {
+            rows.push(row("", tui_term::PLAIN));
+            mut code := "Enter code  ".bytes().copy();
+            code.append(&self.user_code);
+            rows.push(row(&code, tui_term::fg_attrs(tui_term::WHITE, tui_term::ATTR_BOLD)));
+        }
+        link_at := rows.len();
+        mut link := [row("", tui_term::PLAIN), row("Scan with your phone, or open:", muted)];
+        for piece in chunks(&self.url, text_w) {
+            link.push(row(&piece, tui_term::fg_attrs(tui_term::WHITE, tui_term::ATTR_UNDERLINE)));
+        }
+        status := without_link(&self.status, &self.url);
+        rows.push(row("", tui_term::PLAIN));
+        for line in words(&status, text_w) {
+            rows.push(row(&line, tui_term::fg(tui_term::GRAY)));
+        }
+        if self.accepts_code {
+            rows.push(row("", tui_term::PLAIN));
+            rows.push(row("Paste the code, or the address the browser landed on, then press Enter:", muted));
+            mut field := "› ".bytes().copy();
+            field.append(&self.pasted);
+            field.append("▏");
+            rows.push(row(&tail(&field, text_w), tui_term::Style { fg: tui_term::WHITE, bg: tui_term::SIGN_IN_FIELD, attrs: 0 }));
+        }
+        footer := if self.accepts_code { "Enter submit · Ctrl+Y copy link · Ctrl+O open in browser · Esc hide" } else { "Ctrl+Y copy link · Ctrl+O open in browser · Esc hide" };
+        chrome := rows.len() + 4;
+        qr_w := if self.qr.len() == 0 { 0 } else { tui_term::text_width(&self.qr[0]) };
+        show_qr := (self.qr.len() != 0) && (qr_w <= cols.u64()) && (self.qr.len() + chrome + 2 <= height.u64());
+        if show_qr && (self.qr.len() + chrome + link.len() > height.u64()) {
+            link = [row("", tui_term::PLAIN), row("Scan with your phone · Ctrl+Y copies the link", muted)];
+        }
+        mut ordered := Row[];
+        for i, r in rows {
+            if i == link_at {
+                for l in link.replace(Row[]) {
+                    ordered.push(l);
+                }
+            }
+            ordered.push(r);
+        }
+        mut y: u16 = 1;
+        mut title := "Sign in to ".bytes().copy();
+        title.append(&self.provider);
+        grid.put_text(x0, y, right, &title, tui_term::fg_attrs(tui_term::SIGN_IN_ACCENT, tui_term::ATTR_BOLD));
+        y += 2;
+        if show_qr {
+            qx := ((cols.u64() - qr_w) / 2).u16();
+            for line in &self.qr {
+                grid.put_text(qx, y, cols, line, tui_term::Style { fg: tui_term::BLACK, bg: tui_term::WHITE, attrs: 0 });
+                y += 1;
+            }
+        } else {
+            grid.put_text(x0, y, right, "Enlarge the terminal to show a QR code.", muted);
+            y += 1;
+        }
+        for r in &ordered {
+            if y < height {
+                grid.put_text(x0, y, right, &r.text, r.style);
+            }
+            y += 1;
+        }
+        footer_y := (height.max(1) - 1).max(y + 1);
+        if footer_y < height {
+            grid.put_text(x0, footer_y, right, footer, muted);
+        }
+    }
+}

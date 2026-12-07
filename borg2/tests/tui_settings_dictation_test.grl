@@ -1,0 +1,985 @@
+module tui_settings_dictation_test;
+use strings;
+use tui_term;
+use tui_state;
+use tui_qr;
+use tui_signin;
+use tui_settings;
+use tui_widgets;
+
+// Contracts of the settings screen, the sign-in view and the composer's dictation path: QR codes
+// a phone can scan, every settings section reachable by key and mouse, secrets that never reach
+// the search box or the screen, guarded removals and sign-ins, the clickable microphone in each
+// state, composer undo around dictation, and the ultrathink rainbow.
+
+struct Stats {
+    passed: u64,
+    failed: u64
+}
+
+fn check(st: &mut Stats, name: &[u8], ok: bool) {
+    if ok {
+        st.passed += 1;
+    } else {
+        st.failed += 1;
+        println(f"FAIL {name.text()}");
+    }
+}
+
+// ---- helpers ----
+
+fn row_of(g: &tui_term::CellGrid, y: u64) -> u8[] {
+    return tui_widgets::row_text(g, y.u16()).trim_end().copy();
+}
+
+fn find(g: &tui_term::CellGrid, needle: &[u8]) -> u64? {
+    for y in g.rows().u64() {
+        if row_of(g, y).find(needle).is_some() {
+            return Some(y);
+        }
+    }
+    return None;
+}
+
+fn shows(g: &tui_term::CellGrid, needle: &[u8]) -> bool {
+    return find(g, needle).is_some();
+}
+
+// Column of the first cell of `needle` on row `y`.
+fn col_of(g: &tui_term::CellGrid, y: u64, needle: &[u8]) -> u16 {
+    r := tui_widgets::row_text(g, y.u16());
+    at := r.find(needle) ?? 0;
+    return tui_term::text_width(r[0..at]).u16();
+}
+
+fn key(code: tui_term::KeyCode) -> tui_term::KeyEvent {
+    return tui_term::key(code, 0);
+}
+
+fn press(s: &mut tui_settings::SettingsScreen, code: tui_term::KeyCode) -> tui_settings::SettingsAction[] {
+    return s.handle_key(&key(code), 1000);
+}
+
+fn type_in(s: &mut tui_settings::SettingsScreen, text: &[u8]) {
+    mut i: u64 = 0;
+    while i < text.len() {
+        d := tui_term::decode_utf8(text, i);
+        s.handle_key(&key(.Char(d.cp)), 1000);
+        i += d.len.max(1);
+    }
+}
+
+fn draw(s: &mut tui_settings::SettingsScreen, cols: u16, rows: u16, hover: u32?, now_ms: u64) -> tui_term::CellGrid {
+    mut g := tui_term::CellGrid::new(cols, rows);
+    s.render(&mut g, hover, "", now_ms);
+    return g;
+}
+
+fn goto(s: &mut tui_settings::SettingsScreen, section: u64) {
+    while s.section() != section {
+        press(s, .Tab);
+    }
+}
+
+fn hit(s: &tui_settings::SettingsScreen, target: tui_settings::Target) -> u32? {
+    for i, h in &s.hits {
+        if h.target == target {
+            return Some(i.u32());
+        }
+    }
+    return None;
+}
+
+fn click(s: &mut tui_settings::SettingsScreen, index: u32?, now_ms: u64) -> tui_settings::SettingsAction[] {
+    mut x: u16 = 0;
+    mut y: u16 = 0;
+    match &index {
+        Some(i) => {
+            r := s.hits[i.u64()].rect;
+            x = r.x;
+            y = r.y;
+        },
+        None => {}
+    }
+    ev := tui_term::MouseEvent { kind: .Down, button: .Left, x: x, y: y, mods: 0 };
+    return s.handle_mouse(&ev, index, now_ms);
+}
+
+fn has_config(actions: &tui_settings::SettingsAction[], k: &[u8], v: &[u8]) -> bool {
+    for a in actions {
+        match a {
+            .SetConfig(c) => {
+                if (c.key == k) && (c.value == v) {
+                    return true;
+                }
+            },
+            _ => {}
+        }
+    }
+    return false;
+}
+
+fn notice_of(actions: &tui_settings::SettingsAction[]) -> u8[] {
+    for a in actions {
+        match a {
+            .Notice(n) => { return n.copy(); },
+            _ => {}
+        }
+    }
+    return u8[];
+}
+
+fn has_close(actions: &tui_settings::SettingsAction[]) -> bool {
+    for a in actions {
+        match a {
+            .Close => { return true; },
+            _ => {}
+        }
+    }
+    return false;
+}
+
+fn window(label: &str, used: u64) -> tui_settings::UsageWindow {
+    return tui_settings::UsageWindow { label: label.bytes().copy(), used_percent: used, resets_at_ms: 1794149940000 };
+}
+
+fn account(kind: tui_settings::AccountKind, name: &str, active: bool, used: u64) -> tui_settings::AccountView {
+    mut windows := tui_settings::UsageWindow[];
+    if kind == .Subscription {
+        windows.push(window("5-hour", used));
+    }
+    return tui_settings::AccountView {
+        kind: kind,
+        name: name.bytes().copy(),
+        active: active,
+        usage: kind == .Subscription,
+        windows: windows,
+        usage_detail: u8[],
+        banked_count: 0,
+        banked: tui_settings::BankedReset[],
+        detail: u8[]
+    };
+}
+
+// Claude with two subscriptions and an Anthropic key; OpenRouter with one key.
+fn connected() -> tui_settings::SettingsValues {
+    mut v := tui_settings::SettingsValues::defaults();
+    v.lanes[tui_settings::LANE_CLAUDE].accounts.push(account(.Subscription, "default", true, 100));
+    v.lanes[tui_settings::LANE_CLAUDE].accounts.push(account(.Subscription, "work", false, 38));
+    v.lanes[tui_settings::LANE_CLAUDE].accounts.push(account(.ApiKey, "default", false, 0));
+    v.lanes[tui_settings::LANE_OPENROUTER].accounts.push(account(.ApiKey, "Profile 1", true, 0));
+    return v;
+}
+
+fn screen_with(v: tui_settings::SettingsValues) -> tui_settings::SettingsScreen {
+    mut s := tui_settings::SettingsScreen::new();
+    s.values = v;
+    s.open();
+    return s;
+}
+
+// ---- QR codes ----
+
+fn payload(n: u64) -> u8[] {
+    alphabet := "abcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;=%".bytes();
+    mut out := u8[];
+    for i in n {
+        out.push(alphabet[(i * 7 + i / 3) % alphabet.len()]);
+    }
+    return out;
+}
+
+fn gap(a: u64, b: u64) -> u64 {
+    return if a > b { a - b } else { b - a };
+}
+
+fn finder_at(c: &tui_qr::QrCode, x0: u64, y0: u64) -> bool {
+    for dy in 7 {
+        for dx in 7 {
+            if c.is_dark(x0 + dx, y0 + dy) != (gap(dx, 3).max(gap(dy, 3)) != 2) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn qr(st: &mut Stats) {
+    // A symbol checked module for module against Nayuki's qrcodegen and decoded by zxing.
+    known: u64[] = [33361791, 17120321, 24483677, 24501853, 24434525, 17157441, 33379711, 25600, 27021871, 7997978, 29739868, 32543302, 5713647, 28497810, 3555004, 6400758, 32791548, 68880, 33309008, 17110302, 24456703, 24433127, 24394954, 17132094, 33380487];
+    c := tui_qr::encode("https://borg.ml/pair".bytes())!;
+    mut same := (c.version == 2) && (c.size == 25) && (c.mask == 4);
+    for y in 25 {
+        mut bits: u64 = 0;
+        for x in 25 {
+            if c.is_dark(x, y) {
+                bits = bits | (1 << (24 - x));
+            }
+        }
+        same = same && (bits == known[y]);
+    }
+    check(st, "known-answer symbol", same);
+
+    mut ok := true;
+    for n in [1, 17, 18, 32, 100, 271, 272, 444, 1000, 2953] {
+        data := payload(n);
+        code := tui_qr::encode(&data)!;
+        v := code.version;
+        minimal := (tui_qr::byte_capacity(v) >= n) && ((v == 1) || (tui_qr::byte_capacity(v - 1) < n));
+        last := code.size - 7;
+        mut timing := true;
+        for i in 8..code.size - 8 {
+            timing = timing && (code.is_dark(i, 6) == (i % 2 == 0)) && (code.is_dark(6, i) == (i % 2 == 0));
+        }
+        rows := tui_qr::dense_rows(&code);
+        mut widths := rows.len() == (code.size + 1) / 2 + 2;
+        for r in &rows {
+            widths = widths && (tui_term::text_width(r) == code.size + 2);
+        }
+        ok = ok && minimal && (code.size == v * 4 + 17) && finder_at(&code, 0, 0) && finder_at(&code, last, 0) && finder_at(&code, 0, last) && !code.is_dark(7, 7) && timing && widths;
+        ok = ok && (rows[0].trim().len() == 0) && (rows[rows.len() - 1].trim().len() == 0) && rows[1].starts_with(" █▀▀▀▀▀█");
+    }
+    check(st, "smallest version, finders, timing and Dense1x2 geometry across lengths", ok);
+    check(st, "byte capacities at level L", (tui_qr::byte_capacity(1) == 17) && (tui_qr::byte_capacity(10) == 271) && (tui_qr::byte_capacity(14) == 458) && (tui_qr::byte_capacity(40) == 2953));
+    check(st, "too long for any version", tui_qr::encode(&payload(2954)).is_none() && (tui_qr::lines(&payload(2954)).len() == 0));
+    claude := "https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=user%3Aprofile+user%3Ainference+user%3Asessions%3Aclaude_code+user%3Amcp_servers+user%3Afile_upload+user%3Aplugins&code_challenge=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&code_challenge_method=S256&state=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    lines := tui_qr::lines(claude.bytes());
+    check(st, "Claude's sign-in link fits an 80-column terminal", (lines.len() != 0) && (tui_term::text_width(&lines[0]) <= 80));
+    text := tui_qr::terminal_text("borg-pair://v2/abc".bytes());
+    pair := tui_qr::lines("borg-pair://v2/abc".bytes());
+    check(st, "terminal text paints each row black on white", text.starts_with("\x1b[30;107m") && (text.split("\n").len() == pair.len() + 1));
+}
+
+// ---- settings ----
+
+fn sections(st: &mut Stats) {
+    mut s := screen_with(connected());
+    g := draw(&mut s, 120, 40, None, 1000);
+    mut sidebar := true;
+    for i in tui_settings::SECTIONS {
+        sidebar = sidebar && shows(&g, tui_settings::section_label(i).bytes());
+    }
+    check(st, "sidebar lists the ten sections", sidebar);
+    check(st, "title, search and close", shows(&g, "⚙ Settings") && shows(&g, "⌕ Type to search") && shows(&g, "✕ Close"));
+    head := find(&g, "Agent  Model, reasoning and how Borg works") ?? 0;
+    check(st, "current section marked orange on ROW_SELECTED", (head != 0) && (g.get(col_of(&g, head, "▌ Agent"), head.u16()).fg == tui_term::BORG_ORANGE) && (g.get(col_of(&g, head, "▌ Agent"), head.u16()).bg == tui_term::SETTINGS_ROW_SELECTED));
+    expect := [
+        "Model|Reasoning effort|Speed|Access|Reply language|Messages while working",
+        "Commit model|Commit model route|Commit reasoning|Thread titles|Title model|Title model route|Title reasoning",
+        "Claude|ChatGPT|Gemini|OpenCode Go|GLM Coding Plan|Kimi Code|Qwen Coding Plan|OpenRouter|Vercel AI Gateway|Grok Build|Muse Code|Add custom provider",
+        "Pinned models|Fallback chain|New fallback|Add fallback",
+        "Replies appear|File edits|Open tool details|Show thinking|Clicking a tool|Action summaries|Wrap long actions|Completion times",
+        "Your name|Borg's name|Your name colour|Your message colour|Borg's name colour|Borg's message colour",
+        "Interface language|Cursor|Icons|Animations|Refresh rate|Streaming refresh rate|Horizontal margin|Message box height|Status footer|Recent directories|Shortcut numbers",
+        "Desktop notification|Sound",
+        "Target workspace|Capture mode|Hold button|Region confirm|Multi-frame surface|Multi-frame FPS|Max attached frames|Voice dictation|Capture sounds|Recording HUD|Scroll session switch|Capture notifications|Screenshot directory|Context state file|Context hook command",
+        "Dictation|Keep computer awake|Copy on select|Language servers|MCP servers|Remote & pairing|Import"
+    ];
+    for i in tui_settings::SECTIONS {
+        goto(&mut s, i);
+        page := draw(&mut s, 120, 48, None, 1000);
+        mut all := true;
+        for label in expect[i].split("|") {
+            all = all && shows(&page, label);
+        }
+        check(st, f"section {tui_settings::section_label(i)} shows every row".bytes(), all);
+    }
+    press(&mut s, .Tab);
+    check(st, "Tab wraps to the first section", s.section() == 0);
+    press(&mut s, .BackTab);
+    check(st, "BackTab goes to the previous section", s.section() == 9);
+    names := screen_with(tui_settings::SettingsValues::defaults());
+    mut n := names;
+    goto(&mut n, tui_settings::SECTION_NAMES);
+    ng := draw(&mut n, 120, 40, None, 1000);
+    y := find(&ng, "Your name colour") ?? 0;
+    sw := col_of(&ng, y, "██");
+    check(st, "colour rows draw a swatch in their colour", (y != 0) && (ng.get(sw, y.u16()).fg == tui_term::Color::rgb(74, 163, 255)));
+    small := draw(&mut n, 30, 9, None, 1000);
+    check(st, "tiny window asks for more room", shows(&small, "Settings need a larger"));
+}
+
+fn notices(st: &mut Stats) {
+    mut s := screen_with(connected());
+    mut ok := tui_term::CellGrid::new(120, 40);
+    s.render(&mut ok, None, "Saved", 1000);
+    y := find(&ok, "✓ Saved") ?? 0;
+    check(st, "a confirmation is green with ✓", (y != 0) && (ok.get(col_of(&ok, y, "✓"), y.u16()).fg == tui_term::LIGHT_GREEN));
+    mut bad := tui_term::CellGrid::new(120, 40);
+    s.render(&mut bad, None, "could not save the key", 1000);
+    y2 := find(&bad, "✗ could not save the key") ?? 0;
+    check(st, "an error is red with ✗", (y2 != 0) && (bad.get(col_of(&bad, y2, "✗"), y2.u16()).fg == tui_term::LIGHT_RED));
+}
+
+fn search(st: &mut Stats) {
+    mut s := screen_with(connected());
+    type_in(&mut s, "sound");
+    g := draw(&mut s, 120, 40, None, 1000);
+    check(st, "typing goes to the search box", (s.query() == "sound") && shows(&g, "⌕ sound▏"));
+    check(st, "results name their section", shows(&g, "Sound  Notifications") && shows(&g, "Capture sounds  Capture") && shows(&g, " settings"));
+    press(&mut s, .Backspace);
+    check(st, "Backspace edits the search", s.query() == "soun");
+    press(&mut s, .Esc);
+    check(st, "Esc clears the search first", (s.query().len() == 0) && (s.section() == 0));
+    type_in(&mut s, "zzqx");
+    g2 := draw(&mut s, 120, 40, None, 1000);
+    check(st, "no match says so", shows(&g2, "Nothing matches “zzqx”"));
+}
+
+fn mouse(st: &mut Stats) {
+    mut s := screen_with(connected());
+    draw(&mut s, 120, 40, None, 1000);
+    close := hit(&s, .Close);
+    hovered := draw(&mut s, 120, 40, close, 1000);
+    y := find(&hovered, "✕ Close") ?? 0;
+    cx := col_of(&hovered, y, "✕");
+    check(st, "hovered close is black on white", (hovered.get(cx, y.u16()).fg == tui_term::BLACK) && (hovered.get(cx, y.u16()).bg == tui_term::WHITE));
+    check(st, "close button closes", has_close(&click(&mut s, hit(&s, .Close), 1000)));
+    click(&mut s, hit(&s, .Section(4)), 1000);
+    check(st, "a section click opens it", s.section() == 4);
+    draw(&mut s, 120, 40, None, 1000);
+    word := hit(&s, .Option(tui_settings::OptionAt { row: 0, option: 1 }));
+    acts := click(&mut s, word, 1000);
+    check(st, "a segment click applies its choice", has_config(&acts, "response_streaming", "token"));
+    g := draw(&mut s, 120, 40, None, 1500);
+    r := s.hits[(hit(&s, .Option(tui_settings::OptionAt { row: 0, option: 1 })) ?? 0).u64()].rect;
+    check(st, "the choice shows as applied before the host confirms", g.get(r.x + 1, r.y).bg == tui_term::BORG_ORANGE);
+    later := draw(&mut s, 120, 40, None, 1000 + tui_settings::PENDING_TTL_MS + 1);
+    check(st, "an unconfirmed choice reverts after 3 s", later.get(r.x + 1, r.y).bg == tui_term::SETTINGS_SEGMENT);
+
+    goto(&mut s, tui_settings::SECTION_AGENT);
+    draw(&mut s, 120, 40, None, 1000);
+    open := click(&mut s, hit(&s, .Value(4)), 1000);
+    list := draw(&mut s, 120, 40, None, 1000);
+    check(st, "a long choice opens a list", (open.len() == 0) && shows(&list, "✓ Auto") && shows(&list, "Simplified Chinese"));
+    lang := click(&mut s, hit(&s, .ListOption(1)), 1000);
+    check(st, "a list option applies", has_config(&lang, "response_language", "en"));
+    draw(&mut s, 120, 40, None, 1000);
+    next := click(&mut s, hit(&s, .Next(4)), 1000);
+    check(st, "› steps past the pending choice", has_config(&next, "response_language", "zh-Hans"));
+
+    goto(&mut s, tui_settings::SECTION_NAMES);
+    s.select(.UserLabel, 1000);
+    press(&mut s, .Enter);
+    for _ in 4 {
+        press(&mut s, .Backspace);
+    }
+    type_in(&mut s, "Ada");
+    check(st, "Enter edits a text row", s.is_editing());
+    blur := s.handle_mouse(&tui_term::MouseEvent { kind: .Down, button: .Left, x: 0, y: 0, mods: 0 }, None, 1000);
+    check(st, "clicking elsewhere saves the field", has_config(&blur, "user_label", "Ada") && !s.is_editing());
+    s.select(.AssistantLabelColour, 1000);
+    press(&mut s, .Enter);
+    for _ in 7 {
+        press(&mut s, .Backspace);
+    }
+    type_in(&mut s, "00FF00");
+    live := draw(&mut s, 120, 40, None, 1000);
+    ly := find(&live, "Borg's name colour") ?? 0;
+    check(st, "the swatch previews a typed colour", live.get(col_of(&live, ly, "██"), ly.u16()).fg == tui_term::Color::rgb(0, 255, 0));
+    check(st, "colours are saved lower-case with #", has_config(&press(&mut s, .Enter), "assistant_label_color", "#00ff00"));
+    s.select(.UserLabelColour, 1000);
+    press(&mut s, .Enter);
+    type_in(&mut s, "zz");
+    press(&mut s, .Enter);
+    check(st, "a bad colour keeps the field open with the rule", s.is_editing() && (s.error() == "Use a hex colour such as #4aa3ff."));
+}
+
+fn lanes(st: &mut Stats) {
+    mut s := screen_with(connected());
+    s.show_providers();
+    g := draw(&mut s, 120, 48, None, 1000);
+    check(st, "every lane on the overview", shows(&g, "Claude") && shows(&g, "Muse Code") && shows(&g, "Vercel AI Gateway"));
+    check(st, "a lane names the login it spends and its quota", shows(&g, "default · 5-hour 0%  ›") && shows(&g, "Not connected  ›"));
+    s.values.sign_in.begin(tui_settings::LANE_CODEX, "ChatGPT", false);
+    g2 := draw(&mut s, 120, 48, None, 1000);
+    check(st, "a running sign-in shows on its lane", shows(&g2, "Signing in…"));
+    s.select(.Lane(tui_settings::LANE_CLAUDE), 1000);
+    press(&mut s, .Enter);
+    page := draw(&mut s, 120, 48, None, 1000);
+    check(st, "Enter opens the lane page", (s.open_lane() == tui_settings::LANE_CLAUDE) && shows(&page, "Providers › Claude") && shows(&page, "● default") && shows(&page, "○ work") && shows(&page, "API key · pay per use"));
+    check(st, "two subscriptions offer a switching strategy", shows(&page, "Switching") && shows(&page, "Soonest reset"));
+    s.select(.LaneStrategy(tui_settings::LANE_CLAUDE), 1000);
+    mut strategy := false;
+    for a in &press(&mut s, .Left) {
+        match a {
+            .SetAccountStrategy(c) => { strategy = (c.lane == tui_settings::LANE_CLAUDE) && (tui_settings::strategy_id(c.strategy) == "headroom") && (tui_settings::lane_id(c.lane) == "claude"); },
+            _ => {}
+        }
+    }
+    check(st, "← switches the strategy", strategy);
+    s.select(.LaneSignIn(tui_settings::LANE_CLAUDE), 1000);
+    busy := press(&mut s, .Enter);
+    check(st, "only one sign-in at a time", notice_of(&busy) == "Finish the ChatGPT sign-in first.");
+    s.select(.LaneAccount(tui_settings::At { lane: tui_settings::LANE_CLAUDE, index: 1 }), 1000);
+    first := press(&mut s, .Delete);
+    armed := draw(&mut s, 120, 48, None, 1000);
+    check(st, "the first Delete only arms", (first.len() == 0) && shows(&armed, "Press Delete or Enter to remove work"));
+    second := press(&mut s, .Delete);
+    mut removed := false;
+    for a in &second {
+        match a {
+            .RemoveAccount(l) => { removed = (l.lane == tui_settings::LANE_CLAUDE) && (l.kind == .Subscription) && (l.account == "work"); },
+            _ => {}
+        }
+    }
+    check(st, "the second Delete removes", removed);
+    s.select(.LaneAccount(tui_settings::At { lane: tui_settings::LANE_CLAUDE, index: 2 }), 1000);
+    mut switched := false;
+    for a in &press(&mut s, .Enter) {
+        match a {
+            .SwitchAccount(l) => { switched = (l.kind == .ApiKey) && (l.account == "default"); },
+            _ => {}
+        }
+    }
+    check(st, "Enter on another login switches to it with its kind", switched);
+    s.select(.LaneName(tui_settings::LANE_CLAUDE), 1000);
+    press(&mut s, .Enter);
+    type_in(&mut s, "bad/name");
+    press(&mut s, .Enter);
+    check(st, "login names are validated", s.is_editing() && s.error().starts_with("login name must be 1-40 printable ASCII"));
+    press(&mut s, .Esc);
+    press(&mut s, .Esc);
+    check(st, "Esc leaves the lane page onto its row", (s.open_lane() == tui_settings::NONE) && (s.section() == tui_settings::SECTION_PROVIDERS));
+    check(st, "login names", tui_settings::valid_login_name("sasha@borg.ml") && tui_settings::valid_login_name("Profile 2") && !tui_settings::valid_login_name(" x") && !tui_settings::valid_login_name("a  b") && !tui_settings::valid_login_name("a.") && !tui_settings::valid_login_name("a:b"));
+    check(st, "unnamed logins take the first free profile", tui_settings::default_name(&["Profile 1".bytes().copy(), "profile 2".bytes().copy()]) == "Profile 3");
+
+    s.values.sign_in.output("Open https://auth.openai.com/codex/device and enter code ABCD-1234");
+    s.values.sign_in.hidden = true;
+    s.show_lane(tui_settings::LANE_CODEX);
+    s.select(.LaneSignIn(tui_settings::LANE_CODEX), 1000);
+    mut show := false;
+    for a in &press(&mut s, .Enter) {
+        match a {
+            .OpenSignIn => { show = true; },
+            _ => {}
+        }
+    }
+    check(st, "the Signing in row brings the view back", show && s.values.sign_in.is_showing());
+
+    mut fresh := screen_with(connected());
+    fresh.begin_sign_in(tui_settings::LANE_GEMINI);
+    check(st, "a sign-in opens its lane's page", fresh.values.sign_in.active && fresh.values.sign_in.accepts_code && (fresh.values.sign_in.provider == "Gemini") && (fresh.open_lane() == tui_settings::LANE_GEMINI));
+    gp := draw(&mut fresh, 120, 40, None, 1000);
+    check(st, "the page shows the sign-in starting", shows(&gp, "Signing in") && shows(&gp, "Starting…"));
+}
+
+fn secrets(st: &mut Stats) {
+    mut s := screen_with(connected());
+    s.show_lane(tui_settings::LANE_OPENROUTER);
+    s.select(.LaneSaveKey(tui_settings::KeyAt { lane: tui_settings::LANE_OPENROUTER, kind: .ApiKey }), 1000);
+    s.paste("sk-or-secret-123\nsecond line", 1000);
+    g := draw(&mut s, 120, 40, None, 1000);
+    check(st, "a paste on a key row never reaches the search box", (s.query().len() == 0) && s.is_editing() && !shows(&g, "sk-or") && shows(&g, "••••••••••••••••"));
+    mut added := false;
+    for a in &press(&mut s, .Enter) {
+        match a {
+            .AddKeyAccount(k) => { added = (k.lane == tui_settings::LANE_OPENROUTER) && (k.kind == .ApiKey) && (k.account == "Profile 2") && (k.key == "sk-or-secret-123"); },
+            _ => {}
+        }
+    }
+    check(st, "Enter saves the key under the next free name", added);
+    s.select(.LaneSaveKey(tui_settings::KeyAt { lane: tui_settings::LANE_OPENROUTER, kind: .ApiKey }), 1000);
+    press(&mut s, .Enter);
+    press(&mut s, .Enter);
+    check(st, "an empty key is refused", s.is_editing() && (s.error() == "Paste a OpenRouter key and press Enter to save (Esc cancels)."));
+    press(&mut s, .Esc);
+    s.select(.LaneAccount(tui_settings::At { lane: tui_settings::LANE_OPENROUTER, index: 0 }), 1000);
+    press(&mut s, .Enter);
+    field := draw(&mut s, 120, 40, None, 1000);
+    check(st, "Enter on the active key opens a masked replace field", s.is_editing() && shows(&field, "Paste new key…"));
+    type_in(&mut s, "k2");
+    mut replaced := false;
+    for a in &press(&mut s, .Enter) {
+        match a {
+            .AddKeyAccount(k) => { replaced = (k.account == "Profile 1") && (k.key == "k2"); },
+            _ => {}
+        }
+    }
+    check(st, "the replacement key keeps the login's name", replaced);
+    s.select(.LaneBack, 1000);
+    s.paste("abc", 1000);
+    check(st, "a paste elsewhere searches", s.query() == "abc");
+}
+
+fn redeem(st: &mut Stats) {
+    mut v := connected();
+    mut banked := account(.Subscription, "default", true, 100);
+    banked.banked_count = 1;
+    banked.banked.push(tui_settings::BankedReset { usable_now: true, expires_at_ms: 0, clears: ["5-hour".bytes().copy(), "Weekly".bytes().copy()], reason: u8[] });
+    v.lanes[tui_settings::LANE_CLAUDE].accounts[0] = banked;
+    mut s := screen_with(v);
+    s.show_lane(tui_settings::LANE_CLAUDE);
+    g := draw(&mut s, 120, 48, None, 1000);
+    check(st, "a banked reset shows on its login", shows(&g, "1 banked reset") && shows(&g, "Redeem banked reset · default") && shows(&g, "Redeem reset  ›"));
+    s.select(.LaneRedeemReset(tui_settings::At { lane: tui_settings::LANE_CLAUDE, index: 0 }), 1000);
+    first := press(&mut s, .Enter);
+    armed := draw(&mut s, 120, 48, None, 1000);
+    check(st, "the first Enter asks again", (first.len() == 0) && shows(&armed, "Press Enter again to redeem (cannot be undone)"));
+    mut redeemed := false;
+    for a in &press(&mut s, .Enter) {
+        match a {
+            .RedeemBankedReset(l) => { redeemed = l.account == "default"; },
+            _ => {}
+        }
+    }
+    check(st, "the second Enter redeems", redeemed);
+}
+
+fn escape_order(st: &mut Stats) {
+    mut s := screen_with(connected());
+    s.show_providers();
+    s.select(.ProviderAdd, 1000);
+    press(&mut s, .Enter);
+    form := draw(&mut s, 120, 48, None, 1000);
+    check(st, "Add custom provider opens the form", shows(&form, "Provider ID") && shows(&form, "Base URL"));
+    type_in(&mut s, "q");
+    press(&mut s, .Esc);
+    still := draw(&mut s, 120, 48, None, 1000);
+    check(st, "Esc clears the search before leaving the form", shows(&still, "Provider ID"));
+    press(&mut s, .Esc);
+    back := draw(&mut s, 120, 48, None, 1000);
+    check(st, "then Esc leaves the form", !shows(&back, "Provider ID") && shows(&back, "Add custom provider"));
+    check(st, "then Esc closes", has_close(&press(&mut s, .Esc)));
+
+    mut first := screen_with(tui_settings::SettingsValues::defaults());
+    first.require_sign_in();
+    check(st, "first run blocks closing", first.blocks_close());
+    blocked := press(&mut first, .Esc);
+    check(st, "Esc on first run returns to providers", (notice_of(&blocked) == "Welcome to Borg. Sign in to any provider to start.") && (first.section() == tui_settings::SECTION_PROVIDERS));
+    mut quit := false;
+    for a in &first.handle_key(&tui_term::key(.Char(99), tui_term::MOD_CTRL), 1000) {
+        match a {
+            .Quit => { quit = true; },
+            _ => {}
+        }
+    }
+    check(st, "Ctrl+C on first run quits", quit);
+}
+
+// Replaces a field's text and commits it.
+fn edit_field(s: &mut tui_settings::SettingsScreen, id: tui_settings::SettingId, text: &[u8]) -> tui_settings::SettingsAction[] {
+    s.select(id, 1000);
+    press(s, .Enter);
+    for _ in 64 {
+        press(s, .Backspace);
+    }
+    type_in(s, text);
+    return press(s, .Enter);
+}
+
+fn custom_provider(st: &mut Stats) {
+    mut s := screen_with(tui_settings::SettingsValues::defaults());
+    s.show_providers();
+    s.select(.ProviderAdd, 1000);
+    press(&mut s, .Enter);
+    edit_field(&mut s, .ProviderId, "work");
+    edit_field(&mut s, .ProviderEndpoint, "http://localhost:11434/v1");
+    edit_field(&mut s, .ProviderKey, "saved-secret-token");
+    g := draw(&mut s, 120, 48, None, 1000);
+    check(st, "provider keys are never painted", !shows(&g, "saved-secret") && shows(&g, "••••••••"));
+    s.select(.ProviderModelAdd, 1000);
+    press(&mut s, .Enter);
+    edit_field(&mut s, .ProviderModelId, "vendor/model");
+    edit_field(&mut s, .ProviderModelContext, "-1");
+    check(st, "token counts must be positive", s.is_editing() && (s.error() == "Enter a positive token count, or leave blank."));
+    press(&mut s, .Esc);
+    edit_field(&mut s, .ProviderModelContext, "32768");
+    edit_field(&mut s, .ProviderModelCache, "5");
+    check(st, "cache lifetime over 10 s", s.error() == "Cache lifetime must be greater than 10 seconds.");
+    press(&mut s, .Esc);
+    edit_field(&mut s, .ProviderModelVariants, "{\"Creative\":{\"temperature\":0.8}}");
+    s.select(.ProviderModelSave, 1000);
+    press(&mut s, .Enter);
+    back := draw(&mut s, 120, 48, None, 1000);
+    check(st, "kept models list on the provider form", shows(&back, "vendor/model") && shows(&back, "Save provider"));
+    s.select(.ProviderSave, 1000);
+    mut saved := false;
+    for a in &press(&mut s, .Enter) {
+        match a {
+            .SaveCustomProvider(d) => {
+                p := &d.provider;
+                saved = (d.original.len() == 0) && (p.id == "work") && (p.base_url == "http://localhost:11434/v1") && (p.api_key == "saved-secret-token") && d.key_changed && (p.models.len() == 1) && (p.models[0].context_window == 32768) && (p.models[0].variants == "{\"Creative\":{\"temperature\":0.8}}");
+            },
+            _ => {}
+        }
+    }
+    check(st, "Save provider sends the whole draft", saved);
+    s.provider_saved("A provider named work already exists.");
+    refused := s.error() == "A provider named work already exists.";
+    kept := draw(&mut s, 120, 48, None, 1000);
+    check(st, "a refused save keeps the draft and says why", refused && shows(&kept, "Provider ID") && shows(&kept, "A provider named work already exists."));
+    s.provider_saved("");
+    closed := draw(&mut s, 120, 48, None, 1000);
+    check(st, "a saved provider closes the form", !shows(&closed, "Provider ID"));
+}
+
+fn numbers_and_models(st: &mut Stats) {
+    mut s := screen_with(tui_settings::SettingsValues::defaults());
+    goto(&mut s, tui_settings::SECTION_APPEARANCE);
+    s.select(.RecentDirectories, 1000);
+    press(&mut s, .Enter);
+    press(&mut s, .Backspace);
+    type_in(&mut s, "12");
+    check(st, "numbers in range save", has_config(&press(&mut s, .Enter), "recent_directory_limit", "12"));
+    s.select(.RecentDirectories, 1000);
+    press(&mut s, .Enter);
+    press(&mut s, .Backspace);
+    type_in(&mut s, "21");
+    press(&mut s, .Enter);
+    check(st, "numbers out of range are refused", s.is_editing() && (s.error() == "Enter a number from 0 to 20."));
+    press(&mut s, .Esc);
+    s.select(.Cursor, 1000);
+    check(st, "→ steps a choice", has_config(&press(&mut s, .Right), "composer_cursor", "bar"));
+
+    mut v := tui_settings::SettingsValues::defaults();
+    v.fallback_chain.push("claude-opus-5-5@max".bytes().copy());
+    v.fallback_chain.push("gpt-6-sol@xhigh".bytes().copy());
+    v.pinned_models.push("claude-opus-5-5".bytes().copy());
+    mut m := screen_with(v);
+    goto(&mut m, tui_settings::SECTION_MODELS);
+    g := draw(&mut m, 120, 40, None, 1000);
+    check(st, "fallbacks list in order with moves", shows(&g, "1. claude-opus-5-5@max") && shows(&g, "↓ down") && shows(&g, "✕ remove"));
+    m.select(.FallbackEntry(1), 1000);
+    mut moved := false;
+    for a in &press(&mut m, .Right) {
+        match a {
+            .SetModelFallback(chain) => { moved = (chain.len() == 2) && (chain[0] == "gpt-6-sol@xhigh"); },
+            _ => {}
+        }
+    }
+    check(st, "→ on a fallback moves it up", moved);
+    edit_field(&mut m, .FallbackNew, "not a/model");
+    m.select(.FallbackAdd, 1000);
+    check(st, "an invalid route is refused", notice_of(&press(&mut m, .Enter)).starts_with("Invalid model route"));
+    m.select(.ModelPin(0), 1000);
+    mut unpinned := false;
+    for a in &press(&mut m, .Enter) {
+        match a {
+            .SetPinnedModels(p) => { unpinned = p.len() == 0; },
+            _ => {}
+        }
+    }
+    check(st, "Enter unpins a model", unpinned);
+    goto(&mut m, tui_settings::SECTION_SYSTEM);
+    m.select(.Dictation, 1000);
+    mut dictation := false;
+    for a in &press(&mut m, .Enter) {
+        match a {
+            .OpenDictation => { dictation = true; },
+            _ => {}
+        }
+    }
+    check(st, "System › Dictation opens the dictation setup", dictation);
+    m.select(.LanguageServers, 1000);
+    mut lsp := false;
+    for a in &press(&mut m, .Enter) {
+        match a {
+            .RunCommand(c) => { lsp = c == "/lsp"; },
+            _ => {}
+        }
+    }
+    check(st, "Language servers runs /lsp", lsp);
+    goto(&mut m, tui_settings::SECTION_HELPERS);
+    edit_field(&mut m, .CustomCommitModel, "grok::grok-code");
+    check(st, "helper routes must be model-only", m.error() == "Use a model-only route, not an external agent loop.");
+}
+
+// ---- sign-in view ----
+
+fn sign_in_key(si: &mut tui_signin::SignIn, code: tui_term::KeyCode, mods: u8) -> tui_signin::SignInAction {
+    return si.handle_key(&tui_term::key(code, mods));
+}
+
+fn sign_in(st: &mut Stats) {
+    mut si := tui_signin::SignIn::idle();
+    si.begin(tui_settings::LANE_CODEX, "ChatGPT", false);
+    check(st, "nothing shows before the link", si.active && !si.is_showing() && (si.status == "Starting sign-in…"));
+    url := si.output("Open https://auth.openai.com/codex/device and enter code ABCD-1234.");
+    check(st, "the first link and device code are taken", (url == "https://auth.openai.com/codex/device") && (si.user_code == "ABCD-1234") && si.is_showing());
+    mut g := tui_term::CellGrid::new(100, 50);
+    si.render(&mut g);
+    t := find(&g, "Sign in to ChatGPT") ?? 0;
+    check(st, "title in the sign-in accent, bold", (t != 0) && (g.get(col_of(&g, t, "Sign"), t.u16()).fg == tui_term::SIGN_IN_ACCENT));
+    q := find(&g, "█▀▀▀▀▀█") ?? 0;
+    check(st, "QR code black on white", (q != 0) && (g.get(col_of(&g, q, "█"), q.u16()).fg == tui_term::BLACK) && (g.get(col_of(&g, q, "█"), q.u16()).bg == tui_term::WHITE));
+    check(st, "device code, link and status", shows(&g, "Enter code  ABCD-1234") && shows(&g, "Scan with your phone, or open:") && shows(&g, "the link above"));
+    l := find(&g, "https://auth.openai.com/codex/device") ?? 0;
+    check(st, "the link is underlined", (g.get(col_of(&g, l, "https"), l.u16()).attrs & tui_term::ATTR_UNDERLINE) != 0);
+    mut opened := false;
+    match sign_in_key(&mut si, .Char(111), tui_term::MOD_CTRL) {
+        .OpenLink(u) => { opened = u == "https://auth.openai.com/codex/device"; },
+        _ => {}
+    }
+    mut copied := false;
+    match sign_in_key(&mut si, .Char(121), tui_term::MOD_CTRL) {
+        .CopyLink(u) => { copied = u == "https://auth.openai.com/codex/device"; },
+        _ => {}
+    }
+    check(st, "Ctrl+O opens and Ctrl+Y copies the link", opened && copied);
+    sign_in_key(&mut si, .Char(120), 0);
+    check(st, "device-code flows take no typed code", si.pasted.len() == 0);
+
+    si.begin(tui_settings::LANE_CLAUDE, "Claude", true);
+    si.output("Open https://claude.com/cai/oauth/authorize?x=1 to sign in");
+    si.paste("  abc#state \n");
+    sign_in_key(&mut si, .Char(120), 0);
+    sign_in_key(&mut si, .Backspace, 0);
+    mut g2 := tui_term::CellGrid::new(100, 50);
+    si.render(&mut g2);
+    f := find(&g2, "› abc#state▏") ?? 0;
+    check(st, "pasted code in its field", (si.pasted == "abc#state") && (f != 0) && (g2.get(col_of(&g2, f, "›"), f.u16()).bg == tui_term::SIGN_IN_FIELD));
+    sign_in_key(&mut si, .Char(117), tui_term::MOD_CTRL);
+    mut nothing := false;
+    match sign_in_key(&mut si, .Enter, 0) {
+        .None => { nothing = true; },
+        _ => {}
+    }
+    check(st, "Ctrl+U clears; Enter needs a code", (si.pasted.len() == 0) && nothing);
+    si.paste("the-code");
+    mut submitted := false;
+    match sign_in_key(&mut si, .Enter, 0) {
+        .SubmitCode(c) => { submitted = c == "the-code"; },
+        _ => {}
+    }
+    check(st, "Enter submits the pasted code", submitted && (si.status == "Checking the pasted code…") && (si.pasted.len() == 0));
+    mut hidden := false;
+    match sign_in_key(&mut si, .Esc, 0) {
+        .Hide => { hidden = true; },
+        _ => {}
+    }
+    check(st, "Esc hides the view, the sign-in keeps running", hidden && si.active && !si.is_showing());
+    mut tight := tui_term::CellGrid::new(60, 14);
+    si.render(&mut tight);
+    check(st, "a short terminal gets a hint instead of a QR code", shows(&tight, "Enlarge the terminal to show a QR code."));
+    si.finish();
+    check(st, "finish ends the sign-in", !si.active && (si.url.len() == 0));
+}
+
+// ---- the frame: overlays, the microphone, the composer ----
+
+fn frame(s: &mut tui_state::TuiState, m: &mut tui_widgets::Model, g: &mut tui_term::CellGrid) {
+    s.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+    tui_widgets::draw(g, s, m);
+}
+
+fn overlays(st: &mut Stats) {
+    mut s := tui_state::TuiState::new(120, 40);
+    mut m := tui_widgets::Model::new();
+    mut g := tui_term::CellGrid::new(120, 40);
+    m.settings.values = connected();
+    m.settings.open();
+    s.open_overlay(.Settings);
+    frame(&mut s, &mut m, &mut g);
+    check(st, "Settings overlay tag", tui_widgets::top_overlay(&s).0 == 9);
+    y := find(&g, "✕ Close") ?? 0;
+    x := col_of(&g, y, "✕");
+    target := s.viewport.hit_test(x, y.u16());
+    mut index: u32 = 9999;
+    match target {
+        .Settings(i) => { index = i; },
+        _ => {}
+    }
+    check(st, "settings regions are frame hit targets", (index != 9999) && (m.settings.hits[index.u64()].target == tui_settings::Target::Close));
+    s.dirty.take();
+    s.pointer_at(x, y.u16());
+    check(st, "hovering a settings control redraws the overlay", (s.hover == target) && s.dirty.has(tui_state::DIRTY_OVERLAY));
+    tui_widgets::draw(&mut g, &mut s, &mut m);
+    check(st, "the hover shows on the frame", g.get(x, y.u16()).bg == tui_term::WHITE);
+
+    s.close_overlay();
+    m.settings.values.sign_in.begin(tui_settings::LANE_CLAUDE, "Claude", true);
+    m.settings.values.sign_in.output("Open https://claude.com/cai/oauth/authorize?x=2 to sign in");
+    s.open_overlay(.SignIn);
+    frame(&mut s, &mut m, &mut g);
+    check(st, "Sign-in overlay draws the view", (tui_widgets::top_overlay(&s).0 == 10) && shows(&g, "Sign in to Claude"));
+    s.close_overlay();
+    m.dictation_setup = tui_state::DictationSetup::new(true, true, "", .Unicode);
+    s.open_overlay(.DictationSetup);
+    frame(&mut s, &mut m, &mut g);
+    check(st, "dictation setup panel", (tui_widgets::top_overlay(&s).0 == 11) && shows(&g, "Enable dictation · choose a model") && shows(&g, "Parakeet V2 · balanced, recommended (~609 MB)"));
+}
+
+fn mic(st: &mut Stats) {
+    mut s := tui_state::TuiState::new(80, 24);
+    mut m := tui_widgets::Model::new();
+    mut g := tui_term::CellGrid::new(80, 24);
+    frame(&mut s, &mut m, &mut g);
+    y := m.layout.composer_y;
+    check(st, "the mic button is a 6-column hit region", (s.viewport.hit_test(74, y) == .Dictation) && (s.viewport.hit_test(79, y) == .Dictation) && !(s.viewport.hit_test(73, y) == .Dictation));
+    idle := g.get(76, y);
+    check(st, "before setup the mic shows, orange and bold", (idle.codepoint == 127908) && (idle.fg == tui_term::BORG_ORANGE) && ((idle.attrs & tui_term::ATTR_BOLD) != 0) && (g.get(74, y).bg == tui_term::COMPOSER_BG));
+    m.settings.values.icons = .NerdFont;
+    frame(&mut s, &mut m, &mut g);
+    row := tui_widgets::row_text(&g, y);
+    check(st, "Nerd Font microphone glyph", (g.get(76, y).codepoint == 983916) && (row.find(&u8[243, 176, 141, 172]).is_some()));
+    m.dictation = .Installing;
+    frame(&mut s, &mut m, &mut g);
+    check(st, "installing shows yellow dots", (g.get(75, y).codepoint == 46) && (g.get(75, y).fg == tui_term::YELLOW) && ((g.get(75, y).attrs & tui_term::ATTR_BOLD) != 0));
+    m.dictation = .Transcribing;
+    frame(&mut s, &mut m, &mut g);
+    check(st, "transcribing shows yellow dots", (g.get(76, y).codepoint == 46) && (g.get(76, y).fg == tui_term::YELLOW));
+    m.dictation = .Recording;
+    frame(&mut s, &mut m, &mut g);
+    check(st, "recording shows a light red stop", (g.get(76, y).codepoint == 9632) && (g.get(76, y).fg == tui_term::LIGHT_RED));
+    s.dirty.take();
+    s.pointer_at(77, y);
+    check(st, "hovering the mic redraws the composer", (s.hover == .Dictation) && s.dirty.has(tui_state::DIRTY_COMPOSER));
+    tui_widgets::draw(&mut g, &mut s, &mut m);
+    check(st, "hovered: black on the state colour", (g.get(76, y).fg == tui_term::BLACK) && (g.get(74, y).bg == tui_term::LIGHT_RED) && (g.get(79, y).bg == tui_term::LIGHT_RED));
+    s.open_overlay(.CommandPalette(tui_state::Picker::new()));
+    frame(&mut s, &mut m, &mut g);
+    check(st, "no mic target under a picker", !(s.viewport.hit_test(76, y) == .Dictation));
+}
+
+fn ultrathink(st: &mut Stats) {
+    check(st, "rainbow at rest", (tui_widgets::ultrathink_color(0, 10, None) == tui_term::Color::rgb(235, 95, 87)) && (tui_widgets::ultrathink_color(7, 10, None) == tui_term::Color::rgb(235, 95, 87)) && (tui_widgets::ultrathink_color(4, 10, None) == tui_term::Color::rgb(95, 165, 235)));
+    check(st, "the crest lifts toward white", (tui_widgets::ultrathink_color(0, 10, Some(300)) == tui_term::Color::rgb(251, 223, 221)) && (tui_widgets::ultrathink_color(1, 10, Some(300)) == tui_term::Color::rgb(251, 211, 181)) && (tui_widgets::ultrathink_color(5, 10, Some(300)) == tui_term::Color::rgb(125, 120, 225)));
+    mut s := tui_state::TuiState::new(80, 24);
+    mut m := tui_widgets::Model::new();
+    mut g := tui_term::CellGrid::new(80, 24);
+    s.type_text("please ultrathink now");
+    m.ultrathink.push(tui_widgets::ByteRange { start: 7, end: 17 });
+    m.settings.values.animations = false;
+    frame(&mut s, &mut m, &mut g);
+    y := m.layout.composer_y;
+    text_y := y + 1;
+    mut rainbow := true;
+    for k in 10 {
+        c := g.get(10 + k.u16(), text_y);
+        rainbow = rainbow && (c.fg == tui_widgets::ultrathink_color(k, 10, None)) && ((c.attrs & tui_term::ATTR_BOLD) != 0);
+    }
+    check(st, "each letter of the keyword takes its colour", rainbow && (g.get(9, text_y).fg == tui_term::WHITE) && (g.get(20, text_y).fg == tui_term::WHITE));
+    check(st, "the hint sits above the message", tui_widgets::row_text(&g, y).starts_with("   Deeper reasoning requested for this turn") && (g.get(3, y).fg == tui_term::GRAY));
+    check(st, "no animation wake while at rest", m.shimmer_wake_ms(1000).is_none());
+    m.settings.values.animations = true;
+    check(st, "animation wakes on the next frame", m.shimmer_wake_ms(1000) == Some(1050));
+}
+
+fn typed(c: &mut tui_state::ComposerState, text: &[u8], at_ms: u64) {
+    for b in text {
+        c.insert(&[b]);
+        c.checkpoint(tui_state::EditKind::of_char(b.u32()), at_ms);
+    }
+}
+
+fn undo(st: &mut Stats) {
+    mut c := tui_state::ComposerState::new();
+    typed(&mut c, "hello world", 0);
+    check(st, "undo removes the last word", c.undo(10) && (c.text == "hello "));
+    check(st, "then the first", c.undo(10) && (c.text.len() == 0) && !c.undo(10));
+    check(st, "redo reapplies in order", c.redo(10) && (c.text == "hello ") && c.redo(10) && (c.text == "hello world") && !c.redo(10));
+    c.undo(10);
+    c.insert("X");
+    check(st, "an edit after undo drops the redo branch", !c.redo(20) && c.undo(20) && (c.text == "hello "));
+
+    mut p := tui_state::ComposerState::new();
+    typed(&mut p, "ab", 0);
+    typed(&mut p, "cd", 5000);
+    check(st, "a pause over 2 s starts a new step", p.undo(5000) && (p.text == "ab"));
+
+    mut a := tui_state::ComposerState::new();
+    a.insert("see ");
+    a.checkpoint_discrete(0);
+    a.attach_image(u8[1, 2, 3]);
+    a.checkpoint_discrete(0);
+    a.backspace();
+    a.checkpoint(.Deleting, 0);
+    check(st, "undo restores a deleted image with its data", a.undo(0) && (a.text == "see [Image 1]") && (a.attachments.len() == 1) && (a.attachments[0].data == u8[1, 2, 3]) && (a.markers.len() == 1));
+    sent := a.submit();
+    check(st, "the restored token submits", (sent == "see [Image 1]") && !a.undo(0));
+
+    mut many := tui_state::ComposerState::new();
+    for i in 205 {
+        many.insert("x");
+        many.checkpoint_discrete(i);
+    }
+    mut steps: u64 = 0;
+    while many.undo(1000) {
+        steps += 1;
+    }
+    check(st, "at most 200 steps are kept", steps == tui_state::UNDO_STEPS);
+}
+
+fn dictation_insert(st: &mut Stats) {
+    mut s := tui_state::TuiState::new(80, 24);
+    s.composer.insert("note");
+    s.composer.checkpoint_discrete(0);
+    s.viewport.selection = Some(tui_state::Selection { anchor: tui_state::TextPos { line: 0, col: 0 }, extent: tui_state::TextPos { line: 1, col: 3 } });
+    s.dirty.take();
+    notice := s.insert_dictation("dictated", 10);
+    check(st, "dictation lands with a separating space", (s.composer.text == "note dictated") && (notice == "Dictation added to composer"));
+    check(st, "it clears the selection and redraws the composer", s.viewport.selection.is_none() && s.dirty.has(tui_state::DIRTY_COMPOSER));
+    check(st, "one undo removes the whole dictation", s.composer.undo(20) && (s.composer.text == "note"));
+
+    mut c := tui_state::ComposerState::new();
+    c.insert("alpha beta ");
+    c.cursor = 5;
+    c.insert_dictation("dictated", 0);
+    check(st, "the byte before the cursor decides the space", c.text == "alpha dictated beta ");
+    mut d := tui_state::ComposerState::new();
+    d.insert("note ");
+    d.insert_dictation("x", 0);
+    d.cursor = 0;
+    d.insert_dictation("y", 0);
+    check(st, "no space after whitespace or at the start", d.text == "ynote x");
+    mut e := tui_state::ComposerState::new();
+    e.insert("a");
+    e.paste(u8[120; 1500]);
+    e.cursor = 1;
+    e.insert_dictation("hi", 0);
+    check(st, "paste markers shift past the dictation", (e.text == "a hi[Pasted Text 1]") && (e.markers[0].start == 4) && (e.submit().len() == 4 + 1500));
+}
+
+fn dictation_setup(st: &mut Stats) {
+    mut d := tui_state::DictationSetup::new(true, true, "parakeet-v3", .Unicode);
+    check(st, "the current model is highlighted", (d.selected == 1) && (d.options().len() == 3));
+    d.handle_key(&key(.Enter));
+    check(st, "a GPU platform asks for the accelerator", d.step == .Accelerator);
+    d.handle_key(&key(.Down));
+    d.handle_key(&key(.Enter));
+    check(st, "then the icons, on the current set", (d.step == .Icons) && (d.selected == 1));
+    d.handle_key(&key(.Up));
+    mut enabled := false;
+    match d.handle_key(&key(.Enter)) {
+        .Enable(c) => { enabled = (c.model == "parakeet-v3") && (c.accelerator == "nvidia") && (c.icons == .NerdFont) && c.record; },
+        _ => {}
+    }
+    check(st, "the last step enables dictation", enabled);
+    mut cpu := tui_state::DictationSetup::new(false, false, "", .NerdFont);
+    cpu.handle_key(&key(.Enter));
+    check(st, "without GPU runtimes the accelerator is automatic", (cpu.step == .Icons) && (cpu.accelerator == "auto") && (cpu.selected == 0));
+    mut cancelled := false;
+    match cpu.handle_key(&key(.Esc)) {
+        .Cancel => { cancelled = true; },
+        _ => {}
+    }
+    check(st, "Esc cancels", cancelled);
+}
+
+fn main() -> u64 {
+    mut st := Stats { passed: 0, failed: 0 };
+    qr(&mut st);
+    sections(&mut st);
+    search(&mut st);
+    notices(&mut st);
+    mouse(&mut st);
+    lanes(&mut st);
+    secrets(&mut st);
+    redeem(&mut st);
+    escape_order(&mut st);
+    custom_provider(&mut st);
+    numbers_and_models(&mut st);
+    sign_in(&mut st);
+    overlays(&mut st);
+    mic(&mut st);
+    ultrathink(&mut st);
+    undo(&mut st);
+    dictation_insert(&mut st);
+    dictation_setup(&mut st);
+    println(f"tui_settings_dictation_test: {st.passed} passed, {st.failed} failed");
+    if st.failed != 0 {
+        return 1;
+    }
+    return 0;
+}

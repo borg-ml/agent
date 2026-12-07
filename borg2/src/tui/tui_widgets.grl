@@ -3,6 +3,7 @@ use strings;
 use tui_term;
 use tui_state;
 use tui_markdown;
+use tui_settings;
 use ffi_media;
 
 // Widgets of the Borg TUI (tui_capture_contract.md §1–§5): the header, the virtualized transcript
@@ -331,13 +332,6 @@ impl PairingView {
     }
 }
 
-pub enum DictState: u8 {
-    Off = 0,
-    Idle = 1,
-    Recording = 2,
-    Transcribing = 3
-}
-
 // Turn states, the `TurnState` values of borg_proto.
 pub const TURN_IDLE: u16 = 0;
 pub const TURN_QUEUED: u16 = 1;
@@ -396,6 +390,19 @@ pub const COMPOSER_MAX_LINES: u64 = 8;
 pub const DICTATION_COLS: u16 = 6;
 pub const PROMPT_COLS: u16 = 3;
 
+// A byte range `[start, end)` of the composer text.
+pub struct ByteRange {
+    pub start: u64,
+    pub end: u64
+}
+
+// `ultrathink` in the draft raises the next turn's reasoning: the word shows as a rainbow swept
+// by a lighter crest (one 1.6 s pass, then a rest) and this hint sits above the message box.
+pub const ULTRATHINK_HINT: string = "Deeper reasoning requested for this turn";
+pub const SHIMMER_PASS_MS: u64 = 1600;
+pub const SHIMMER_INTERVAL_MS: u64 = 2400;
+pub const SHIMMER_FRAME_MS: u64 = 50;
+
 // Everything the widgets draw besides `TuiState`.
 pub struct Model {
     pub header: Header,
@@ -412,7 +419,13 @@ pub struct Model {
     pub turn_active: bool,
     pub turn_started_ms: u64,
     pub status_label: u8[],
-    pub dictation: DictState,
+    pub dictation: tui_state::DictState,
+    // Where the draft says `ultrathink` and the model will honour it (computed by the caller).
+    pub ultrathink: ByteRange[],
+    // The settings screen, which also holds the preferences drawn here (icons, animations) and
+    // the running sign-in.
+    pub settings: tui_settings::SettingsScreen,
+    pub dictation_setup: tui_state::DictationSetup,
     pub cwd: u8[],
     pub now_ms: u64,
     pub layout: Layout,
@@ -447,6 +460,9 @@ impl Model {
             turn_started_ms: 0,
             status_label: u8[],
             dictation: .Off,
+            ultrathink: ByteRange[],
+            settings: tui_settings::SettingsScreen::new(),
+            dictation_setup: tui_state::DictationSetup::new(true, false, "", .Unicode),
             cwd: u8[],
             now_ms: 0,
             layout: Layout { cols: 0, rows: 0, transcript_y: 0, transcript_h: 0, text_w: 0, status_y: 0, composer_y: 0, composer_h: 0, footer_y: 0 },
@@ -458,6 +474,14 @@ impl Model {
             scrollbar_hover: false,
             drawn_follow: true
         };
+    }
+
+    // When to wake for the next shimmer frame; None unless an `ultrathink` animates.
+    pub fn shimmer_wake_ms(&self, now_ms: u64) -> u64? {
+        if (self.ultrathink.len() == 0) || !self.settings.values.animations {
+            return None;
+        }
+        return Some((now_ms / SHIMMER_FRAME_MS + 1) * SHIMMER_FRAME_MS);
     }
 
     pub fn find_block(&self, block_id: u64) -> u64? {
@@ -1168,9 +1192,12 @@ pub fn composer_layout(text: &[u8], cursor: u64, w: u64) -> ComposerLayout {
     return ComposerLayout { lines: lines, starts: starts, cursor_row: crow, cursor_col: ccol };
 }
 
+// Text columns of the composer: the prompt marker on the left, the microphone button's width
+// kept free on the right.
 fn composer_text_w(cols: u16) -> u64 {
     c := cols.u64();
-    return if c > PROMPT_COLS.u64() + 1 { c - PROMPT_COLS.u64() - 1 } else { 1 };
+    reserved := PROMPT_COLS.u64() + DICTATION_COLS.u64() + 1;
+    return if c > reserved { c - reserved } else { 1 };
 }
 
 pub fn compute_layout(cols: u16, rows: u16, s: &tui_state::TuiState) -> Layout {
@@ -1543,13 +1570,15 @@ fn draw_composer(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::Tu
     if h > 1 {
         grid.fill(0, y0 + 1, cols, h - 1, st(tui_term::RESET, well_bg, 0));
     }
-    // Dictation button, top-right of the band row.
-    if m.dictation != .Off && cols > DICTATION_COLS {
-        dx := cols - DICTATION_COLS;
-        match m.dictation {
-            .Recording => { put(grid, dx, y0, cols, "  ■   ", st(tui_term::LIGHT_RED, tui_term::COMPOSER_BG, tui_term::ATTR_BOLD)); },
-            .Transcribing => { put(grid, dx, y0, cols, " ...  ", st(tui_term::YELLOW, tui_term::COMPOSER_BG, 0)); },
-            _ => { put(grid, dx, y0, cols, "  🎤  ", st(tui_term::BORG_ORANGE, tui_term::COMPOSER_BG, tui_term::ATTR_BOLD)); }
+    // The microphone button and the ultrathink hint share the band row; both give way to an
+    // open picker.
+    if cursor_free {
+        match dictation_button(lay) {
+            Some(r) => { draw_dictation_button(grid, m, s, r); },
+            None => {}
+        }
+        if (m.ultrathink.len() != 0) && (h > 1) {
+            put(grid, PROMPT_COLS, y0, cols - DICTATION_COLS.min(cols), ULTRATHINK_HINT.bytes(), st(tui_term::GRAY, tui_term::COMPOSER_BG, 0));
         }
     }
     text_y := if h > 1 { y0 + 1 } else { y0 };
@@ -1602,10 +1631,111 @@ fn draw_composer(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::Tu
             x = put(grid, x, y, max_x, line[off..seg_end], if in_token { token } else { plain });
             off = seg_end;
         }
+        paint_ultrathink(grid, m, &c.text, start, line, tx, y, max_x);
     }
     if cursor_free {
         cy := cl.cursor_row - first;
         grid.next.cursor = tui_term::CursorState { x: (tx.u64() + cl.cursor_col).min(cols.u64() - 1).u16(), y: text_y + cy.min(rows.u64() - 1).u16(), visible: true };
+    }
+}
+
+// ---- microphone button and ultrathink ----
+
+// The button's cells: the right end of the composer's band row.
+pub fn dictation_button(lay: Layout) -> tui_state::Rect? {
+    if (lay.cols <= DICTATION_COLS) || (lay.composer_h == 0) {
+        return None;
+    }
+    return Some(tui_state::Rect { x: lay.cols - DICTATION_COLS, y: lay.composer_y, w: DICTATION_COLS, h: 1 });
+}
+
+// Idle shows the microphone (also before dictation is set up: a click starts the enable flow),
+// preparing or transcribing shows dots, recording shows a stop square. Hovered, the label is
+// black on the state's colour.
+fn draw_dictation_button(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::TuiState, r: tui_state::Rect) {
+    mut label := u8[];
+    mut color := tui_term::BORG_ORANGE;
+    match m.dictation {
+        .Recording => {
+            label.append("  ■   ");
+            color = tui_term::LIGHT_RED;
+        },
+        .Transcribing | .Installing => {
+            label.append(" ...  ");
+            color = tui_term::YELLOW;
+        },
+        _ => {
+            icon := m.settings.values.icons.dictation().bytes();
+            iw := tui_term::text_width(icon).min(DICTATION_COLS.u64());
+            lead := (DICTATION_COLS.u64() - iw) / 2;
+            label.append(&spaces(lead));
+            label.append(icon);
+            label.append(&spaces(DICTATION_COLS.u64() - iw - lead));
+        }
+    }
+    style := if s.hover == tui_state::HoverTarget::Dictation { st(tui_term::BLACK, color, tui_term::ATTR_BOLD) } else { st(color, tui_term::COMPOSER_BG, tui_term::ATTR_BOLD) };
+    grid.fill(r.x, r.y, r.w, 1, style);
+    put(grid, r.x, r.y, r.x + r.w, &label, style);
+}
+
+const RAINBOW: [7]tui_term::Color = [
+    tui_term::Color { kind: 2, r: 235, g: 95, b: 87 },
+    tui_term::Color { kind: 2, r: 245, g: 145, b: 70 },
+    tui_term::Color { kind: 2, r: 240, g: 200, b: 80 },
+    tui_term::Color { kind: 2, r: 120, g: 200, b: 120 },
+    tui_term::Color { kind: 2, r: 95, g: 165, b: 235 },
+    tui_term::Color { kind: 2, r: 125, g: 120, b: 225 },
+    tui_term::Color { kind: 2, r: 190, g: 115, b: 210 }
+];
+
+// The colour of letter `letter` of a `letters`-long keyword: its rainbow colour, lifted toward
+// white near the crest. `phase` is the time into the sweep interval; None draws it at rest. The
+// lift is 0.8 × ½(1 + cos(π·d/3)) at crest distance d, which is 8, 6, 2 and 0 tenths.
+pub fn ultrathink_color(letter: u64, letters: u64, phase: u64?) -> tui_term::Color {
+    base := RAINBOW[letter % 7];
+    mut tenths: u64 = 0;
+    match &phase {
+        Some(p) => {
+            center := p * (letters + 6) / SHIMMER_PASS_MS;
+            at := letter + 3;
+            distance := if at > center { at - center } else { center - at };
+            tenths = if distance == 0 { 8 } else if distance == 1 { 6 } else if distance == 2 { 2 } else { 0 };
+        },
+        None => {}
+    }
+    lift := |v: u8| -> u8 { (v.u64() + (255 - v.u64()) * tenths / 10).u8() };
+    return tui_term::Color::rgb(lift(base.r), lift(base.g), lift(base.b));
+}
+
+// Recolours the `ultrathink` letters on one visual composer line (`line` starts at byte `start`
+// of `text` and is drawn from column `x0`).
+fn paint_ultrathink(grid: &mut tui_term::CellGrid, m: &Model, text: &[u8], start: u64, line: &[u8], x0: u16, y: u16, max_x: u16) {
+    animate := m.settings.values.animations;
+    phase := m.now_ms % SHIMMER_INTERVAL_MS;
+    end := start + line.len();
+    for r in &m.ultrathink {
+        lo := r.start.max(start);
+        hi := r.end.min(end).min(text.len());
+        if lo >= hi {
+            continue;
+        }
+        letters := text[r.start..r.end.min(text.len())].char_count();
+        mut letter := text[r.start..lo].char_count();
+        mut x := x0.u64() + tui_term::text_width(text[start..lo]);
+        mut i := lo;
+        while i < hi {
+            d := tui_term::decode_utf8(text, i);
+            if x >= max_x.u64() {
+                break;
+            }
+            mut cell := grid.get(x.u16(), y);
+            cell.fg = ultrathink_color(letter, letters, if animate { Some(phase) } else { None });
+            cell.attrs = cell.attrs | tui_term::ATTR_BOLD;
+            grid.set(x.u16(), y, cell);
+            x += tui_term::char_width(d.cp);
+            i += d.len.max(1);
+            letter += 1;
+        }
     }
 }
 
@@ -1849,7 +1979,7 @@ pub fn session_rows(m: &Model) -> u8[][] {
 }
 
 // The top overlay as a tag (1 approval, 2 sessions, 3 model, 4 palette, 5 help, 6 undo,
-// 7 pairing, 8 team drawer) and its picker cursor.
+// 7 pairing, 8 team drawer, 9 settings, 10 sign-in, 11 dictation setup) and its picker cursor.
 pub fn top_overlay(s: &tui_state::TuiState) -> (u8, u64) {
     if s.overlays.items.len() == 0 {
         return (0, 0);
@@ -1865,6 +1995,9 @@ pub fn top_overlay(s: &tui_state::TuiState) -> (u8, u64) {
         .UndoModal(_) => { return (6, sel); },
         .PairingQrModal => { return (7, sel); },
         .TeamDrawer => { return (8, sel); },
+        .Settings => { return (9, sel); },
+        .SignIn => { return (10, sel); },
+        .DictationSetup => { return (11, sel); },
         .None => { return (0, 0); }
     }
 }
@@ -1894,7 +2027,7 @@ pub fn undo_rows(m: &Model) -> u8[][] {
     return rows;
 }
 
-fn draw_overlay(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::TuiState) {
+fn draw_overlay(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state::TuiState) {
     (tag, sel) := top_overlay(s);
     if tag == 1 {
         draw_approval(grid, m);
@@ -1912,7 +2045,59 @@ fn draw_overlay(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::Tui
         draw_pairing(grid, m);
     } else if tag == 8 {
         draw_team(grid, m, s);
+    } else if tag == 9 {
+        draw_settings_modal(grid, m, s);
+    } else if tag == 10 {
+        draw_signin_modal(grid, m);
+    } else if tag == 11 {
+        draw_dictation_setup_modal(grid, m);
     }
+}
+
+// The settings screen over the whole terminal. Its hit regions go into the frame's hit map as
+// `HoverTarget::Settings(index)`, and the hovered one follows its target across the redraw.
+pub fn draw_settings_modal(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state::TuiState) {
+    hover: u32? = match s.hover {
+        .Settings(i) => Some(i),
+        _ => None
+    };
+    next := m.settings.render(grid, hover, &m.notice, m.now_ms);
+    for i, h in &m.settings.hits {
+        s.viewport.push_hit(h.rect, .Settings(i.u32()));
+    }
+    s.hover = match next {
+        Some(i) => .Settings(i),
+        None => .None
+    };
+}
+
+// The running sign-in's QR code, link and pasted-code field over the whole terminal.
+pub fn draw_signin_modal(grid: &mut tui_term::CellGrid, m: &mut Model) {
+    m.settings.values.sign_in.render(grid);
+}
+
+// The enable-dictation steps as a list panel, with the step's explanation wrapped under the
+// options.
+pub fn draw_dictation_setup_modal(grid: &mut tui_term::CellGrid, m: &Model) {
+    d := &m.dictation_setup;
+    mut rows := d.options();
+    rows.push(u8[]);
+    inner := (grid.cols().u64().min(96).max(10) - 6).max(1);
+    mut hint := tui_markdown::StyledLine[];
+    tui_markdown::wrap_spans(&[sp(d.hint().bytes(), tui_term::PLAIN)], inner, &tui_markdown::StyledSpan[], &tui_markdown::StyledSpan[], tui_term::RESET, true, &mut hint);
+    for l in &hint {
+        rows.push(l.plain());
+    }
+    mut title := " ".bytes().copy();
+    title.append(d.title());
+    title.push(32);
+    draw_list_panel(grid, &title, &rows, d.selected);
+}
+
+// Whether the top overlay covers the whole screen, so nothing under it can be hit.
+fn overlay_is_full_screen(s: &tui_state::TuiState) -> bool {
+    (tag, _) := top_overlay(s);
+    return (tag == 9) || (tag == 10);
 }
 
 fn overlay_is_modal(s: &tui_state::TuiState) -> bool {
@@ -1944,6 +2129,12 @@ pub fn draw(grid: &mut tui_term::CellGrid, s: &mut tui_state::TuiState, m: &mut 
         grid.fill(0, 0, grid.cols(), grid.rows(), tui_term::PLAIN);
     }
     s.viewport.begin_hits();
+    if overlay_is_full_screen(s) {
+        // Settings and sign-in cover everything: they redraw whole and own every hit.
+        grid.next.cursor.visible = false;
+        draw_overlay(grid, m, s);
+        return d.bits;
+    }
     if d.has(tui_state::DIRTY_TRANSCRIPT) {
         draw_transcript(grid, m, s);
     }
@@ -1963,6 +2154,12 @@ pub fn draw(grid: &mut tui_term::CellGrid, s: &mut tui_state::TuiState, m: &mut 
     modal := overlay_is_modal(s);
     if d.has(tui_state::DIRTY_COMPOSER) || d.has(tui_state::DIRTY_CURSOR) {
         draw_composer(grid, m, s, !modal);
+    }
+    if !modal {
+        match dictation_button(m.layout) {
+            Some(r) => { s.viewport.push_hit(r, .Dictation); },
+            None => {}
+        }
     }
     if modal {
         grid.next.cursor.visible = false;

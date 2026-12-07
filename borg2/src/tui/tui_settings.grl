@@ -1,0 +1,3691 @@
+module tui_settings;
+use strings;
+use json;
+use time;
+use tui_term;
+use tui_state;
+use tui_signin;
+
+// The full-screen settings screen: every interactive preference in ten sections, changed in place
+// with the keyboard or mouse. Rows are rebuilt from `values` (what the host reports is in force)
+// on every event and frame; a change leaves as a typed `SettingsAction` for the host to apply and
+// persist. Choices show as applied at once and stay so until the host confirms them or 3 s pass.
+
+pub const MAX_WIDTH: u16 = 140;
+// Taller windows grow the panel for the rows they hold, up to this.
+const MAX_HEIGHT: u16 = 44;
+// Below this the panel cannot show a section and its description at all.
+const MIN_HEIGHT: u16 = 12;
+// The blank, title and rule at the top, then the description rule, two lines, a blank and keys.
+const BODY_CHROME: u16 = 10;
+const SIDEBAR_WIDTH: u16 = 18;
+// Choices with more options than this open a list instead of a segment row.
+const MAX_SEGMENTS: u64 = 4;
+// An optimistic choice is shown until the host confirms it, or this long.
+pub const PENDING_TTL_MS: u64 = 3000;
+// No option selected, no lane page open.
+pub const NONE: u64 = 18446744073709551615;
+const WELCOME_SIGN_IN: string = "Welcome to Borg. Sign in to any provider to start.";
+const DEFAULT_HELPER_MODEL: string = "gpt-6-luna@low";
+
+// ---- sections ----
+
+pub const SECTIONS: u64 = 10;
+pub const SECTION_AGENT: u64 = 0;
+pub const SECTION_HELPERS: u64 = 1;
+pub const SECTION_PROVIDERS: u64 = 2;
+pub const SECTION_MODELS: u64 = 3;
+pub const SECTION_TRANSCRIPT: u64 = 4;
+pub const SECTION_NAMES: u64 = 5;
+pub const SECTION_APPEARANCE: u64 = 6;
+pub const SECTION_NOTIFICATIONS: u64 = 7;
+pub const SECTION_CAPTURE: u64 = 8;
+pub const SECTION_SYSTEM: u64 = 9;
+
+pub fn section_label(section: u64) -> &'static str {
+    if section == SECTION_AGENT { return "Agent"; }
+    if section == SECTION_HELPERS { return "Helper models"; }
+    if section == SECTION_PROVIDERS { return "Providers"; }
+    if section == SECTION_MODELS { return "Models"; }
+    if section == SECTION_TRANSCRIPT { return "Transcript"; }
+    if section == SECTION_NAMES { return "Names & colours"; }
+    if section == SECTION_APPEARANCE { return "Appearance"; }
+    if section == SECTION_NOTIFICATIONS { return "Notifications"; }
+    if section == SECTION_CAPTURE { return "Capture"; }
+    return "System";
+}
+
+fn section_summary(section: u64) -> &'static str {
+    if section == SECTION_AGENT { return "Model, reasoning and how Borg works"; }
+    if section == SECTION_HELPERS { return "Models that write commit messages and thread titles"; }
+    if section == SECTION_PROVIDERS { return "Logins, API keys, quota and custom endpoints"; }
+    if section == SECTION_MODELS { return "Pinned models and the fallback chain"; }
+    if section == SECTION_TRANSCRIPT { return "What the conversation shows"; }
+    if section == SECTION_NAMES { return "How you and Borg appear in the conversation"; }
+    if section == SECTION_APPEARANCE { return "Language, cursor, icons and motion"; }
+    if section == SECTION_NOTIFICATIONS { return "How Borg tells you it is done"; }
+    if section == SECTION_CAPTURE { return "Screenshot, multi-frame burst, voice note and context hooks"; }
+    return "Your machine, clipboard, servers, pairing and imports";
+}
+
+// ---- providers with logins ("lanes") ----
+
+pub const LANES: u64 = 11;
+pub const LANE_CLAUDE: u64 = 0;
+pub const LANE_CODEX: u64 = 1;
+pub const LANE_GEMINI: u64 = 2;
+pub const LANE_OPENCODE: u64 = 3;
+pub const LANE_GLM: u64 = 4;
+pub const LANE_KIMI: u64 = 5;
+pub const LANE_QWEN: u64 = 6;
+pub const LANE_OPENROUTER: u64 = 7;
+pub const LANE_VERCEL: u64 = 8;
+pub const LANE_GROK: u64 = 9;
+pub const LANE_MUSE: u64 = 10;
+
+pub fn lane_label(lane: u64) -> &'static str {
+    if lane == LANE_CLAUDE { return "Claude"; }
+    if lane == LANE_CODEX { return "ChatGPT"; }
+    if lane == LANE_GEMINI { return "Gemini"; }
+    if lane == LANE_OPENCODE { return "OpenCode Go"; }
+    if lane == LANE_GLM { return "GLM Coding Plan"; }
+    if lane == LANE_KIMI { return "Kimi Code"; }
+    if lane == LANE_QWEN { return "Qwen Coding Plan"; }
+    if lane == LANE_OPENROUTER { return "OpenRouter"; }
+    if lane == LANE_VERCEL { return "Vercel AI Gateway"; }
+    if lane == LANE_GROK { return "Grok Build"; }
+    return "Muse Code";
+}
+
+// The credential-store id, shared with `borg login` and the daemon.
+pub fn lane_id(lane: u64) -> &'static str {
+    if lane == LANE_CLAUDE { return "claude"; }
+    if lane == LANE_CODEX { return "openai"; }
+    if lane == LANE_GEMINI { return "google"; }
+    if lane == LANE_OPENCODE { return "opencode"; }
+    if lane == LANE_GLM { return "glm"; }
+    if lane == LANE_KIMI { return "kimi"; }
+    if lane == LANE_QWEN { return "qwen"; }
+    if lane == LANE_OPENROUTER { return "openrouter"; }
+    if lane == LANE_VERCEL { return "vercel"; }
+    if lane == LANE_GROK { return "grok"; }
+    return "muse";
+}
+
+// Claude and ChatGPT keep named OAuth logins.
+fn lane_oauth(lane: u64) -> bool {
+    return (lane == LANE_CLAUDE) || (lane == LANE_CODEX);
+}
+
+// Subscriptions billed by a key: OpenCode Go and the coding plans.
+fn lane_subscription_keys(lane: u64) -> bool {
+    return (lane >= LANE_OPENCODE) && (lane <= LANE_QWEN);
+}
+
+// Pay-per-use API keys.
+fn lane_api_keys(lane: u64) -> bool {
+    return (lane == LANE_CLAUDE) || (lane == LANE_CODEX) || (lane == LANE_OPENROUTER) || (lane == LANE_VERCEL);
+}
+
+// Whether logins of `kind` on this lane are keys (rather than OAuth authorities).
+fn lane_keys(lane: u64, kind: AccountKind) -> bool {
+    return if kind == .Subscription { lane_subscription_keys(lane) } else { lane_api_keys(lane) };
+}
+
+// Connected by signing in with a browser.
+fn lane_signs_in(lane: u64) -> bool {
+    return (lane <= LANE_GEMINI) || (lane == LANE_GROK) || (lane == LANE_MUSE);
+}
+
+fn lane_has_subscriptions(lane: u64) -> bool {
+    return lane_oauth(lane) || lane_subscription_keys(lane) || (lane == LANE_GROK) || (lane == LANE_MUSE);
+}
+
+fn lane_banked_resets(lane: u64) -> bool {
+    return lane_oauth(lane);
+}
+
+// Claude and Gemini finish a sign-in from a code pasted back into the sign-in view.
+pub fn lane_accepts_code(lane: u64) -> bool {
+    return (lane == LANE_CLAUDE) || (lane == LANE_GEMINI);
+}
+
+pub const STRATEGY_MANUAL: u64 = 0;
+pub const STRATEGY_HEADROOM: u64 = 1;
+pub const STRATEGY_DRAIN: u64 = 2;
+
+pub fn strategy_id(strategy: u64) -> &'static str {
+    if strategy == STRATEGY_MANUAL { return "manual"; }
+    if strategy == STRATEGY_HEADROOM { return "headroom"; }
+    return "drain";
+}
+
+// ---- what the host reports ----
+
+pub enum AccountKind: u8 {
+    Subscription = 0,
+    ApiKey = 1
+}
+
+pub struct UsageWindow {
+    pub label: u8[],
+    pub used_percent: u64,
+    // Unix ms; 0 when the provider gives no reset time.
+    pub resets_at_ms: u64
+}
+
+pub struct BankedReset {
+    pub usable_now: bool,
+    // Unix ms; 0 when it does not expire.
+    pub expires_at_ms: u64,
+    // The windows a redeem clears.
+    pub clears: u8[][],
+    // Why it is not usable now.
+    pub reason: u8[]
+}
+
+// One login on a lane.
+pub struct AccountView {
+    pub kind: AccountKind,
+    pub name: u8[],
+    pub active: bool,
+    // Whether the provider reports usage for this login, and its quota windows.
+    pub usage: bool,
+    pub windows: UsageWindow[],
+    pub usage_detail: u8[],
+    pub banked_count: u64,
+    pub banked: BankedReset[],
+    // Why usage is missing, when it is.
+    pub detail: u8[]
+}
+
+// One lane's logins, subscriptions first; `SettingsValues.lanes` is indexed by lane.
+pub struct LaneView {
+    pub strategy: u64,
+    pub accounts: AccountView[]
+}
+
+pub struct CustomModel {
+    pub id: u8[],
+    pub name: u8[],
+    // Token counts and cache seconds; 0 is unset.
+    pub context_window: u64,
+    pub max_output: u64,
+    pub cache_ttl: u64,
+    // JSON objects as text; empty is none.
+    pub body: u8[],
+    pub variants: u8[]
+}
+
+pub struct CustomLogin {
+    pub name: u8[],
+    pub active: bool
+}
+
+// An OpenAI-compatible endpoint from the agent config.
+pub struct CustomProvider {
+    pub id: u8[],
+    pub name: u8[],
+    pub base_url: u8[],
+    pub api_key_env: u8[],
+    // Whether `$api_key_env` is set and non-empty in Borg's environment.
+    pub env_set: bool,
+    // A key inline in the config file.
+    pub api_key: u8[],
+    // Whether a key for it is in the credential store.
+    pub stored_key: bool,
+    // Header object as JSON text; values may be credentials.
+    pub headers: u8[],
+    pub models: CustomModel[],
+    // Named keys of a saved provider.
+    pub logins: CustomLogin[]
+}
+
+fn copy_model(m: &CustomModel) -> CustomModel {
+    return CustomModel { id: m.id.copy(), name: m.name.copy(), context_window: m.context_window, max_output: m.max_output, cache_ttl: m.cache_ttl, body: m.body.copy(), variants: m.variants.copy() };
+}
+
+fn copy_provider(p: &CustomProvider) -> CustomProvider {
+    mut models := CustomModel[];
+    for m in &p.models {
+        models.push(copy_model(m));
+    }
+    mut logins := CustomLogin[];
+    for l in &p.logins {
+        logins.push(CustomLogin { name: l.name.copy(), active: l.active });
+    }
+    return CustomProvider { id: p.id.copy(), name: p.name.copy(), base_url: p.base_url.copy(), api_key_env: p.api_key_env.copy(), env_set: p.env_set, api_key: p.api_key.copy(), stored_key: p.stored_key, headers: p.headers.copy(), models: models, logins: logins };
+}
+
+fn empty_provider() -> CustomProvider {
+    return CustomProvider { id: u8[], name: u8[], base_url: u8[], api_key_env: u8[], env_set: false, api_key: u8[], stored_key: false, headers: u8[], models: CustomModel[], logins: CustomLogin[] };
+}
+
+fn empty_model() -> CustomModel {
+    return CustomModel { id: u8[], name: u8[], context_window: 0, max_output: 0, cache_ttl: 0, body: u8[], variants: u8[] };
+}
+
+// A background helper's route (`MODEL@EFFORT` or `PROVIDER::MODEL@EFFORT`) and the reasoning
+// levels its model offers.
+pub struct HelperModelView {
+    pub spec: u8[],
+    pub efforts: u8[][],
+    pub effort_optional: bool
+}
+
+pub struct CaptureValues {
+    pub target_workspace: u8[],
+    // 0 auto, 1 still, 2 multi-frame.
+    pub mode: u64,
+    // 0 forward, 1 back, 2 none.
+    pub hold_button: u64,
+    pub region_confirm: bool,
+    pub multiframe_window: bool,
+    pub multiframe_fps: u64,
+    pub multiframe_max_frames: u64,
+    pub dictation: bool,
+    pub sounds: bool,
+    pub hud: bool,
+    // 0 anywhere while recording, 1 hover HUD only, 2 off.
+    pub scroll_switch: u64,
+    pub notifications: bool,
+    pub screenshot_dir: u8[],
+    pub context_file: u8[],
+    pub context_command: u8[]
+}
+
+// Everything the screen displays. Index fields use `NONE` when unknown.
+pub struct SettingsValues {
+    // The provider's label (`Claude`), the model id (empty: the default) and its reasoning.
+    pub provider: u8[],
+    pub model: u8[],
+    pub effort: u8[],
+    // The model's reasoning levels; empty when it has none to adjust.
+    pub efforts: u8[][],
+    // Whether `none` may be chosen (a mandatory model refuses it).
+    pub effort_optional: bool,
+    pub fast: bool,
+    pub ultrafast: bool,
+    pub fast_offered: bool,
+    pub ultrafast_offered: bool,
+    // 0 full access, 1 auto approvals, 2 manual approvals.
+    pub access: u64,
+    // Index into the reply languages.
+    pub response_language: u64,
+    pub steer_active: bool,
+    pub commit: HelperModelView,
+    pub title: HelperModelView,
+    // 0 off, 1 same provider, 2 all providers.
+    pub thread_titles: u64,
+    // Indexed by lane (`LANE_*`).
+    pub lanes: LaneView[],
+    // The one sign-in that may run.
+    pub sign_in: tui_signin::SignIn,
+    pub custom_providers: CustomProvider[],
+    pub pinned_models: u8[][],
+    pub fallback_chain: u8[][],
+    // Whether the chain is a plain list this screen may rewrite.
+    pub fallback_editable: bool,
+    pub streaming_word: bool,
+    // 0 expanded, 1 collapsed, 2 until next action.
+    pub diff_expansion: u64,
+    pub auto_expand_tools: bool,
+    pub auto_expand_thinking: bool,
+    pub tool_click_inline: bool,
+    pub action_descriptors: bool,
+    pub wrap_action_rows: bool,
+    pub show_done_at: bool,
+    pub user_label: u8[],
+    pub assistant_label: u8[],
+    // `#rrggbb`: user label, user message, assistant label, assistant message.
+    pub colours: u8[][],
+    pub ui_language: u64,
+    // 0 underline, 1 bar, 2 block.
+    pub cursor: u64,
+    pub icons: tui_state::IconStyle,
+    pub animations: bool,
+    pub refresh_fps: u64,
+    pub streaming_refresh_fps: u64,
+    pub horizontal_margin: u64,
+    pub composer_max_height: u64,
+    pub show_footer: bool,
+    pub recent_directory_limit: u64,
+    pub key_hints: bool,
+    // 0 off, 1 when unfocused, 2 always.
+    pub notifications: u64,
+    pub sound: u64,
+    pub capture: CaptureValues,
+    // 0 off, 1 on, 2 even with the lid closed.
+    pub keep_awake: u64,
+    pub auto_copy: bool,
+    // One-line status of the language servers, MCP servers and remote access; empty: unknown.
+    pub lsp_summary: u8[],
+    pub mcp_summary: u8[],
+    pub remote_summary: u8[],
+    // Local time offset for quota reset times.
+    pub utc_offset_s: i64
+}
+
+fn empty_lanes() -> LaneView[] {
+    mut out := LaneView[];
+    for _ in LANES {
+        out.push(LaneView { strategy: STRATEGY_DRAIN, accounts: AccountView[] });
+    }
+    return out;
+}
+
+impl SettingsValues {
+    // Borg's defaults, before the host reports anything.
+    pub fn defaults() -> SettingsValues {
+        return SettingsValues {
+            provider: u8[],
+            model: u8[],
+            effort: u8[],
+            efforts: u8[][],
+            effort_optional: false,
+            fast: false,
+            ultrafast: false,
+            fast_offered: false,
+            ultrafast_offered: false,
+            access: NONE,
+            response_language: 0,
+            steer_active: true,
+            commit: HelperModelView { spec: u8[], efforts: u8[][], effort_optional: false },
+            title: HelperModelView { spec: u8[], efforts: u8[][], effort_optional: false },
+            thread_titles: 1,
+            lanes: empty_lanes(),
+            sign_in: tui_signin::SignIn::idle(),
+            custom_providers: CustomProvider[],
+            pinned_models: u8[][],
+            fallback_chain: u8[][],
+            fallback_editable: true,
+            streaming_word: false,
+            diff_expansion: 2,
+            auto_expand_tools: false,
+            auto_expand_thinking: false,
+            tool_click_inline: false,
+            action_descriptors: true,
+            wrap_action_rows: false,
+            show_done_at: false,
+            user_label: "user".bytes().copy(),
+            assistant_label: "borg".bytes().copy(),
+            colours: ["#4aa3ff".bytes().copy(), "#c6e4ff".bytes().copy(), "#ff8e24".bytes().copy(), "#ffffff".bytes().copy()],
+            ui_language: 0,
+            cursor: 0,
+            icons: .Unicode,
+            animations: true,
+            refresh_fps: 120,
+            streaming_refresh_fps: 120,
+            horizontal_margin: 0,
+            composer_max_height: 8,
+            show_footer: true,
+            recent_directory_limit: 5,
+            key_hints: true,
+            notifications: 1,
+            sound: 0,
+            capture: CaptureValues {
+                target_workspace: u8[],
+                mode: 0,
+                hold_button: 0,
+                region_confirm: true,
+                multiframe_window: false,
+                multiframe_fps: 4,
+                multiframe_max_frames: 8,
+                dictation: true,
+                sounds: true,
+                hud: true,
+                scroll_switch: 0,
+                notifications: true,
+                screenshot_dir: u8[],
+                context_file: u8[],
+                context_command: u8[]
+            },
+            keep_awake: 0,
+            auto_copy: false,
+            lsp_summary: u8[],
+            mcp_summary: u8[],
+            remote_summary: u8[],
+            utc_offset_s: 0
+        };
+    }
+}
+
+// ---- rows ----
+
+pub struct At {
+    pub lane: u64,
+    pub index: u64
+}
+
+pub struct KeyAt {
+    pub lane: u64,
+    pub kind: AccountKind
+}
+
+pub enum SettingId {
+    ProviderAdd,
+    ProviderEntry(u64),
+    ProviderBack,
+    ProviderId,
+    ProviderName,
+    ProviderEndpoint,
+    ProviderKeyEnv,
+    ProviderKey,
+    ProviderClearAuth,
+    // A saved custom provider's named key, by position.
+    ProviderLogin(u64),
+    ProviderLoginName,
+    ProviderLoginKey,
+    ProviderLoginSave,
+    ProviderHeaders,
+    ProviderModelAdd,
+    ProviderModelEntry(u64),
+    ProviderSave,
+    ProviderDelete,
+    ProviderModelId,
+    ProviderModelName,
+    ProviderModelContext,
+    ProviderModelOutput,
+    ProviderModelCache,
+    ProviderModelBody,
+    ProviderModelVariants,
+    ProviderModelSave,
+    ProviderModelDelete,
+    // A lane on the overview, and the rows of its page.
+    Lane(u64),
+    LaneBack,
+    LaneAccount(At),
+    LaneRedeemReset(At),
+    LaneStrategy(u64),
+    LaneName(u64),
+    LaneSignIn(u64),
+    LaneReSignIn(u64),
+    LaneSaveKey(KeyAt),
+    LaneRemoveActive(u64),
+    ModelPin(u64),
+    FallbackEntry(u64),
+    FallbackNew,
+    FallbackAdd,
+    Model,
+    CommitModel,
+    CustomCommitModel,
+    CommitEffort,
+    ThreadTitles,
+    TitleModel,
+    CustomTitleModel,
+    TitleEffort,
+    StreamingRefreshRate,
+    HorizontalMargin,
+    ComposerHeight,
+    Footer,
+    RecentDirectories,
+    Dictation,
+    Effort,
+    Speed,
+    Access,
+    ResponseLanguage,
+    ActiveMessages,
+    Streaming,
+    EditDiffs,
+    ToolDetails,
+    Thinking,
+    ToolClick,
+    ActionDescriptors,
+    WrapActionRows,
+    CompletionTimes,
+    UiLanguage,
+    UserLabel,
+    AssistantLabel,
+    UserLabelColour,
+    UserMessageColour,
+    AssistantLabelColour,
+    AssistantMessageColour,
+    Cursor,
+    Icons,
+    Animations,
+    RefreshRate,
+    Notifications,
+    Sound,
+    KeepAwake,
+    AutoCopy,
+    KeyHints,
+    LanguageServers,
+    McpServers,
+    Remote,
+    Import,
+    CaptureTargetWorkspace,
+    CaptureScreenshotDir,
+    CaptureMode,
+    CaptureHoldButton,
+    CaptureRegionConfirm,
+    CaptureMultiframeTarget,
+    CaptureMultiframeFps,
+    CaptureMultiframeMaxFrames,
+    CaptureDictation,
+    CaptureSounds,
+    CaptureNotifications,
+    CaptureHud,
+    CaptureScrollSwitch,
+    CaptureContextFile,
+    CaptureContextCommand
+}
+
+pub struct Choice {
+    pub options: u8[][],
+    // NONE when no option is current.
+    pub selected: u64,
+    pub disabled: bool[]
+}
+
+pub enum Control {
+    Choice(Choice),
+    Text(u8[]),
+    Secret(u8[]),
+    // A `#rrggbb` value, drawn with a live swatch.
+    Colour(u8[]),
+    Action(u8[])
+}
+
+pub struct SettingRow {
+    pub id: SettingId,
+    pub section: u64,
+    pub label: u8[],
+    pub description: u8[],
+    pub control: Control,
+    pub enabled: bool
+}
+
+// ---- what the host must do ----
+
+pub enum HelperKind: u8 {
+    Commit = 0,
+    Title = 1
+}
+
+pub enum Speed: u8 {
+    Standard = 0,
+    Fast = 1,
+    Ultrafast = 2
+}
+
+pub enum Access: u8 {
+    FullAccess = 0,
+    Auto = 1,
+    Manual = 2
+}
+
+pub struct HelperChange {
+    pub kind: HelperKind,
+    pub value: u8[]
+}
+
+// A login on a lane (`lane_id(lane)` is its credential-store id).
+pub struct LoginRef {
+    pub lane: u64,
+    pub kind: AccountKind,
+    pub account: u8[]
+}
+
+pub struct KeyLogin {
+    pub lane: u64,
+    pub kind: AccountKind,
+    pub account: u8[],
+    pub key: u8[]
+}
+
+// A browser sign-in; an empty account renews the login turns use now.
+pub struct Connect {
+    pub lane: u64,
+    pub account: u8[]
+}
+
+pub struct StrategyChange {
+    pub lane: u64,
+    pub strategy: u64
+}
+
+// A named key on a custom provider (`key` empty when switching or removing).
+pub struct CustomKey {
+    pub provider: u8[],
+    pub account: u8[],
+    pub key: u8[]
+}
+
+// The provider draft to validate and write; `original` is the id it was saved under (empty for a
+// new provider). `key_changed` says the inline key or its environment reference changed.
+pub struct ProviderDraft {
+    pub original: u8[],
+    pub provider: CustomProvider,
+    pub key_changed: bool
+}
+
+// A preference write: `key` names it as the agent config does, `value` is its text form.
+pub struct ConfigChange {
+    pub key: u8[],
+    pub value: u8[]
+}
+
+pub enum SettingsAction {
+    Close,
+    // Ctrl+C on the first-run screen, which cannot close before a login exists.
+    Quit,
+    // Show a confirmation or error in the notice bar.
+    Notice(u8[]),
+    OpenModelPicker,
+    OpenHelperModelPicker(HelperKind),
+    OpenDictation,
+    // Bring the running sign-in's view back.
+    OpenSignIn,
+    // Close the screen, then run this slash command.
+    RunCommand(u8[]),
+    SetEffort(u8[]),
+    SetSpeed(Speed),
+    SetAccess(Access),
+    SetHelperModel(HelperChange),
+    SetHelperEffort(HelperChange),
+    ConnectAccount(Connect),
+    SwitchAccount(LoginRef),
+    AddKeyAccount(KeyLogin),
+    RemoveAccount(LoginRef),
+    SetAccountStrategy(StrategyChange),
+    RedeemBankedReset(LoginRef),
+    SaveCustomProvider(ProviderDraft),
+    RemoveCustomProvider(u8[]),
+    AddCustomKey(CustomKey),
+    SwitchCustomKey(CustomKey),
+    RemoveCustomKey(CustomKey),
+    SetPinnedModels(u8[][]),
+    SetModelFallback(u8[][]),
+    SetConfig(ConfigChange)
+}
+
+fn config(key: &str, value: &[u8]) -> SettingsAction {
+    return .SetConfig(ConfigChange { key: key.bytes().copy(), value: value.copy() });
+}
+
+fn config_bool(key: &str, on: bool) -> SettingsAction {
+    return config(key, if on { "true" } else { "false" });
+}
+
+fn config_num(key: &str, n: u64) -> SettingsAction {
+    mut v := u8[];
+    tui_term::push_dec(&mut v, n);
+    return config(key, &v);
+}
+
+// ---- text helpers ----
+
+fn txt(s: &str) -> u8[] {
+    return s.bytes().copy();
+}
+
+fn cat(parts: &[&[u8]]) -> u8[] {
+    mut out := u8[];
+    for p in parts {
+        out.append(p);
+    }
+    return out;
+}
+
+fn dec(n: u64) -> u8[] {
+    mut out := u8[];
+    tui_term::push_dec(&mut out, n);
+    return out;
+}
+
+fn has(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.len() > hay.len() {
+        return false;
+    }
+    for i in hay.len() - needle.len() + 1 {
+        if hay[i..i + needle.len()] == needle {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn lower(s: &[u8]) -> u8[] {
+    mut out := s.copy();
+    for i in out.len() {
+        if (out[i] >= 65) && (out[i] <= 90) {
+            out[i] = out[i] + 32;
+        }
+    }
+    return out;
+}
+
+fn dup(items: &u8[][]) -> u8[][] {
+    mut out := u8[][];
+    for item in items {
+        out.push(item.copy());
+    }
+    return out;
+}
+
+fn join(parts: &u8[][], sep: &str) -> u8[] {
+    mut out := u8[];
+    for i, p in parts {
+        if i != 0 {
+            out.append(sep);
+        }
+        out.append(p);
+    }
+    return out;
+}
+
+fn pop_char(s: &mut u8[]) {
+    if s.len() == 0 {
+        return;
+    }
+    mut end := s.len() - 1;
+    while (end > 0) && ((s[end] & 192) == 128) {
+        end -= 1;
+    }
+    s.truncate(end);
+}
+
+fn plural(count: u64, noun: &str) -> u8[] {
+    if count == 0 {
+        return cat(&["no ".bytes(), noun.bytes(), "s".bytes()]);
+    }
+    if count == 1 {
+        return cat(&["1 ".bytes(), noun.bytes()]);
+    }
+    return cat(&[&dec(count), " ".bytes(), noun.bytes(), "s".bytes()]);
+}
+
+fn month(m: u64) -> &'static str {
+    if m == 1 { return "Jan"; }
+    if m == 2 { return "Feb"; }
+    if m == 3 { return "Mar"; }
+    if m == 4 { return "Apr"; }
+    if m == 5 { return "May"; }
+    if m == 6 { return "Jun"; }
+    if m == 7 { return "Jul"; }
+    if m == 8 { return "Aug"; }
+    if m == 9 { return "Sep"; }
+    if m == 10 { return "Oct"; }
+    if m == 11 { return "Nov"; }
+    return "Dec";
+}
+
+fn two(n: u64) -> u8[] {
+    mut out := if n < 10 { txt("0") } else { u8[] };
+    out.append(&dec(n));
+    return out;
+}
+
+// `08 Nov`, or `14:59 on 08 Nov` with the clock, in local time.
+fn when(unix_ms: u64, offset_s: i64, clock: bool) -> u8[] {
+    d := time::date_time_at((unix_ms / 1000).i64() + offset_s, 0);
+    mut out := u8[];
+    if clock {
+        out.append(&two(d.hour));
+        out.push(58);
+        out.append(&two(d.minute));
+        out.append(" on ");
+    }
+    out.append(&two(d.day));
+    out.push(32);
+    out.append(month(d.month));
+    return out;
+}
+
+// A login name the credential store and `~/.borg/accounts/<provider>/<name>` can carry: 1–40
+// printable ASCII characters starting with a letter or digit, none of `/\:*?"<>|`, no trailing
+// space or `.`, and no double space.
+pub fn valid_login_name(name: &[u8]) -> bool {
+    if (name.len() == 0) || (name.len() > 40) {
+        return false;
+    }
+    first := name[0];
+    if !(((first >= 48) && (first <= 57)) || ((first >= 65) && (first <= 90)) || ((first >= 97) && (first <= 122))) {
+        return false;
+    }
+    for c in name {
+        if c == 32 {
+            continue;
+        }
+        if (c < 33) || (c > 126) || (c == 47) || (c == 92) || (c == 58) || (c == 42) || (c == 63) || (c == 34) || (c == 60) || (c == 62) || (c == 124) {
+            return false;
+        }
+    }
+    last := name[name.len() - 1];
+    return (last != 32) && (last != 46) && !has(name, "  ");
+}
+
+const NAME_RULE: string = "login name must be 1-40 printable ASCII characters starting with a letter or digit; path separators and the reserved \":*?<>|\" set are not allowed";
+
+// The first free `Profile N` among `names` (case-insensitive), the name a login gets when the
+// name field is left blank.
+pub fn default_name(names: &u8[][]) -> u8[] {
+    mut n: u64 = 1;
+    loop {
+        candidate := cat(&["Profile ".bytes(), &dec(n)]);
+        mut taken := false;
+        for name in names {
+            if lower(name) == lower(&candidate) {
+                taken = true;
+            }
+        }
+        if !taken {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn account_names(view: &LaneView) -> u8[][] {
+    mut out := u8[][];
+    for a in &view.accounts {
+        out.push(a.name.copy());
+    }
+    return out;
+}
+
+// The name the next login takes: what was typed, or the first free default.
+fn named(view: &LaneView, typed: &[u8]) -> u8[] {
+    t := typed.trim();
+    if t.len() != 0 {
+        return t.copy();
+    }
+    return default_name(&account_names(view));
+}
+
+fn left_percent(w: &UsageWindow) -> u64 {
+    return 100 - w.used_percent.min(100);
+}
+
+// One short line per login: what each quota window has left, and banked resets.
+pub fn capacity(a: &AccountView) -> u8[] {
+    if a.kind == .ApiKey {
+        return txt("API key · pay per use");
+    }
+    if !a.usage {
+        return txt("no quota reported");
+    }
+    if a.windows.len() == 0 {
+        return if a.usage_detail.len() != 0 { a.usage_detail.copy() } else { txt("no quota reported") };
+    }
+    mut parts := u8[][];
+    for w in &a.windows {
+        parts.push(cat(&[&w.label, " ".bytes(), &dec(left_percent(w)), "%".bytes()]));
+    }
+    if a.banked_count > 0 {
+        parts.push(plural(a.banked_count, "banked reset"));
+    }
+    return join(&parts, " · ");
+}
+
+// The focused login's full picture, with when each window resets.
+fn account_detail(a: &AccountView, offset_s: i64) -> u8[] {
+    mut text := u8[];
+    if a.usage && (a.windows.len() != 0) {
+        for w in &a.windows {
+            if text.len() != 0 {
+                text.append(" · ");
+            }
+            text.append(&w.label);
+            text.push(32);
+            text.append(&dec(left_percent(w)));
+            text.append("% left");
+            if w.resets_at_ms != 0 {
+                text.append(" (resets ");
+                text.append(&when(w.resets_at_ms, offset_s, true));
+                text.push(41);
+            }
+        }
+    } else {
+        text = capacity(a);
+    }
+    if a.usage && (a.banked_count > 0) {
+        text.append(" · ");
+        text.append(&plural(a.banked_count, "banked reset"));
+        mut soonest: u64 = 0;
+        for b in &a.banked {
+            if (b.expires_at_ms != 0) && ((soonest == 0) || (b.expires_at_ms < soonest)) {
+                soonest = b.expires_at_ms;
+            }
+        }
+        if soonest != 0 {
+            text.append(" (next expires ");
+            text.append(&when(soonest, offset_s, false));
+            text.push(41);
+        }
+    }
+    if (a.detail.len() != 0) && !has(&text, &a.detail) {
+        text.append(" · ");
+        text.append(&a.detail);
+    }
+    return text;
+}
+
+fn subscriptions(view: &LaneView) -> u64 {
+    mut n: u64 = 0;
+    for a in &view.accounts {
+        if a.kind == .Subscription {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+// Key-backed logins can always be removed (a dead key must be disconnectable); a browser login
+// only while another of its kind remains.
+fn removable(view: &LaneView, lane: u64, index: u64) -> bool {
+    kind := view.accounts[index].kind;
+    if lane_keys(lane, kind) {
+        return true;
+    }
+    mut same: u64 = 0;
+    for a in &view.accounts {
+        if a.kind == kind {
+            same += 1;
+        }
+    }
+    return same > 1;
+}
+
+fn active_removable(view: &LaneView, lane: u64) -> u64 {
+    for i, a in &view.accounts {
+        if a.active && removable(view, lane, i) {
+            return i;
+        }
+    }
+    if (view.accounts.len() == 1) && removable(view, lane, 0) {
+        return 0;
+    }
+    return NONE;
+}
+
+fn usable_reset(a: &AccountView) -> bool {
+    if !a.usage || (a.banked_count == 0) {
+        return false;
+    }
+    if a.banked.len() == 0 {
+        return true;
+    }
+    for b in &a.banked {
+        if b.usable_now {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---- row builders ----
+
+fn row(id: SettingId, section: u64, label: &[u8], description: &[u8], control: Control) -> SettingRow {
+    return SettingRow { id: id, section: section, label: label.copy(), description: description.copy(), control: control, enabled: true };
+}
+
+fn options(items: &[&str]) -> u8[][] {
+    mut out := u8[][];
+    for item in items {
+        out.push(item.bytes().copy());
+    }
+    return out;
+}
+
+fn choice_of(opts: u8[][], selected: u64) -> Control {
+    n := opts.len();
+    return .Choice(Choice { options: opts, selected: selected, disabled: bool[false; n] });
+}
+
+fn choice(items: &[&str], selected: u64) -> Control {
+    return choice_of(options(items), selected);
+}
+
+fn toggle(on: bool) -> Control {
+    return choice(&["Off", "On"], if on { 1 } else { 0 });
+}
+
+fn action(text: &[u8]) -> Control {
+    return .Action(text.copy());
+}
+
+fn position(items: &u8[][], value: &[u8]) -> u64 {
+    for i, item in items {
+        if item == value {
+            return i;
+        }
+    }
+    return NONE;
+}
+
+fn response_languages() -> u8[][] {
+    return options(&["Auto", "English", "Simplified Chinese", "Traditional Chinese", "Spanish", "Portuguese (Brazil)", "French", "German", "Japanese", "Korean", "Russian", "Arabic"]);
+}
+
+fn response_language_code(index: u64) -> &'static str {
+    match index {
+        0 => { return "auto"; },
+        1 => { return "en"; },
+        2 => { return "zh-Hans"; },
+        3 => { return "zh-Hant"; },
+        4 => { return "es"; },
+        5 => { return "pt-BR"; },
+        6 => { return "fr"; },
+        7 => { return "de"; },
+        8 => { return "ja"; },
+        9 => { return "ko"; },
+        10 => { return "ru"; },
+        _ => { return "ar"; }
+    }
+}
+
+fn ui_languages() -> u8[][] {
+    return options(&["Automatic", "English", "简体中文", "Español", "Русский"]);
+}
+
+fn ui_language_code(index: u64) -> &'static str {
+    match index {
+        0 => { return "auto"; },
+        1 => { return "en"; },
+        2 => { return "zh-Hans"; },
+        3 => { return "es"; },
+        _ => { return "ru"; }
+    }
+}
+
+fn refresh_rate(index: u64) -> u64 {
+    rates := [30, 60, 90, 120, 144, 165, 240];
+    return rates[index.min(rates.len() - 1)];
+}
+
+fn refresh_labels() -> u8[][] {
+    mut out := u8[][];
+    for i in 7 {
+        out.push(cat(&[&dec(refresh_rate(i)), " fps".bytes()]));
+    }
+    return out;
+}
+
+fn refresh_index(fps: u64) -> u64 {
+    for i in 7 {
+        if refresh_rate(i) == fps {
+            return i;
+        }
+    }
+    return NONE;
+}
+
+fn alert_value(index: u64) -> &'static str {
+    return if index == 0 { "off" } else if index == 2 { "always" } else { "unfocused" };
+}
+
+// A helper route split into model and effort; a blank effort takes `low` when offered, else the
+// first level other than `none`.
+struct HelperRoute {
+    model: u8[],
+    effort: u8[]
+}
+
+fn helper_route(spec: &[u8], efforts: &u8[][]) -> HelperRoute {
+    mut s := spec.trim().copy();
+    if s.len() == 0 {
+        s = txt(DEFAULT_HELPER_MODEL);
+    }
+    mut model := s.copy();
+    mut effort := u8[];
+    mut at := s.len();
+    while at > 0 {
+        at -= 1;
+        if s[at] == 64 {
+            model = s[0..at].trim().copy();
+            effort = s[at + 1..s.len()].trim().copy();
+            break;
+        }
+    }
+    if effort.len() == 0 {
+        if position(efforts, "low") != NONE {
+            effort = txt("low");
+        } else {
+            for e in efforts {
+                if e != "none" {
+                    effort = e.copy();
+                    break;
+                }
+            }
+        }
+    }
+    return HelperRoute { model: model, effort: effort };
+}
+
+fn route_label(r: &HelperRoute) -> u8[] {
+    if r.effort.len() == 0 {
+        return r.model.copy();
+    }
+    return cat(&[&r.model, "@".bytes(), &r.effort]);
+}
+
+// Helper routes must be model-only: no external agent loop (Grok, Muse, OpenCode's own CLI).
+fn model_only(model: &[u8]) -> bool {
+    mut provider := u8[];
+    mut id := model.copy();
+    match model.find("::") {
+        Some(at) => {
+            provider = model[0..at].copy();
+            id = model[at + 2..model.len()].copy();
+        },
+        None => {}
+    }
+    if (id.len() == 0) || (provider == "grok") || (provider == "muse") {
+        return false;
+    }
+    if id.starts_with("grok") || id.starts_with("muse") {
+        return false;
+    }
+    return !id.starts_with("opencode/");
+}
+
+fn efforts_choice(efforts: &u8[][], current: &[u8], optional: bool) -> Control {
+    mut disabled := bool[];
+    for e in efforts {
+        disabled.push(!optional && (e == "none"));
+    }
+    return .Choice(Choice { options: dup(efforts), selected: position(efforts, current), disabled: disabled });
+}
+
+fn either(cond: bool, a: &'static str, b: &'static str) -> &'static str {
+    return if cond { a } else { b };
+}
+
+fn pick(cond: bool, a: &[u8], b: &[u8]) -> u8[] {
+    return if cond { a.copy() } else { b.copy() };
+}
+
+fn colour_id(k: u64) -> SettingId {
+    if k == 0 { return .UserLabelColour; }
+    if k == 1 { return .UserMessageColour; }
+    if k == 2 { return .AssistantLabelColour; }
+    return .AssistantMessageColour;
+}
+
+fn colour_key(id: SettingId) -> &'static str {
+    match id {
+        .UserLabelColour => { return "user_label_color"; },
+        .UserMessageColour => { return "user_message_color"; },
+        .AssistantLabelColour => { return "assistant_label_color"; },
+        _ => { return "assistant_message_color"; }
+    }
+}
+
+fn helper_rows(kind: HelperKind, view: &HelperModelView, out: &mut SettingRow[]) {
+    commit := kind == .Commit;
+    purpose := if commit { "click-to-commit messages" } else { "thread titles" };
+    r := helper_route(&view.spec, &view.efforts);
+    out.push(row(if commit { SettingId::CommitModel } else { SettingId::TitleModel }, SECTION_HELPERS, if commit { "Commit model" } else { "Title model" },
+        &cat(&["The model that writes ".bytes(), purpose.bytes(), ", independent of chat. Search every supported model and configured provider.".bytes()]),
+        action(&r.model)));
+    out.push(row(if commit { SettingId::CustomCommitModel } else { SettingId::CustomTitleModel }, SECTION_HELPERS, if commit { "Commit model route" } else { "Title model route" },
+        &cat(&["Type any model-only route for ".bytes(), purpose.bytes(), ": MODEL@EFFORT or PROVIDER::MODEL@EFFORT (for example open_router::vendor/model). External agent-loop routes cannot run in the background.".bytes()]),
+        .Text(route_label(&r))));
+    mut effort := row(if commit { SettingId::CommitEffort } else { SettingId::TitleEffort }, SECTION_HELPERS, if commit { "Commit reasoning" } else { "Title reasoning" },
+        &cat(&["How much the model reasons for ".bytes(), purpose.bytes(), ". Does not change chat reasoning.".bytes()]),
+        efforts_choice(&view.efforts, &r.effort, view.effort_optional));
+    effort.enabled = view.efforts.len() != 0;
+    out.push(effort);
+}
+
+// Every row outside the Providers pages, in display order (search results keep this order).
+fn setting_rows(v: &SettingsValues) -> SettingRow[] {
+    mut rows := SettingRow[];
+    mut model := u8[];
+    if (v.model.len() != 0) && (v.provider.len() != 0) {
+        model = cat(&[&v.model, " · ".bytes(), &v.provider]);
+    } else if v.model.len() != 0 {
+        model = v.model.copy();
+    } else if v.provider.len() != 0 {
+        model = cat(&["Default · ".bytes(), &v.provider]);
+    } else {
+        model = txt("Default");
+    }
+    rows.push(row(.Model, SECTION_AGENT, "Model", "The model this session uses. Opens the model list.", action(&model)));
+    if v.efforts.len() == 0 {
+        mut r := row(.Effort, SECTION_AGENT, "Reasoning effort", "This model has no adjustable reasoning effort.", choice(&["Not adjustable"], 0));
+        r.enabled = false;
+        rows.push(r);
+    } else {
+        rows.push(row(.Effort, SECTION_AGENT, "Reasoning effort", "How long the model thinks before it answers. Higher is slower and more thorough.", efforts_choice(&v.efforts, &v.effort, v.effort_optional)));
+    }
+    mut speeds := options(&["Standard"]);
+    if v.fast_offered {
+        speeds.push(txt("Fast"));
+    }
+    if v.ultrafast_offered {
+        speeds.push(txt("Ultrafast"));
+    }
+    now := if v.ultrafast { "Ultrafast" } else if v.fast { "Fast" } else { "Standard" };
+    offered := speeds.len() > 1;
+    current := position(&speeds, now);
+    mut speed := row(.Speed, SECTION_AGENT, "Speed", if offered { "Faster tiers answer sooner where the model offers them." } else { "This model offers no faster tier." }, choice_of(speeds, current));
+    speed.enabled = offered;
+    rows.push(speed);
+    rows.push(row(.Access, SECTION_AGENT, "Access", "How much Borg may do before it asks you first.", choice(&["Full access", "Auto approvals", "Manual approvals"], v.access)));
+    rows.push(row(.ResponseLanguage, SECTION_AGENT, "Reply language", "The language Borg replies and drafts in.", choice_of(response_languages(), v.response_language)));
+    rows.push(row(.ActiveMessages, SECTION_AGENT, "Messages while working", "A message sent while Borg works can redirect it right away, or wait until the turn ends.", choice(&["Send right away", "Wait until done"], if v.steer_active { 0 } else { 1 })));
+    rows.push(row(.Streaming, SECTION_TRANSCRIPT, "Replies appear", "Show replies a paragraph at a time, or word by word as they arrive.", choice(&["By paragraph", "Word by word"], if v.streaming_word { 1 } else { 0 })));
+    rows.push(row(.EditDiffs, SECTION_TRANSCRIPT, "File edits", "How file changes appear. \"Until next action\" keeps the latest edit open until Borg moves on.", choice(&["Expanded", "Collapsed", "Until next action"], v.diff_expansion)));
+    rows.push(row(.ToolDetails, SECTION_TRANSCRIPT, "Open tool details", "Expand the details of every tool call automatically, not just edits.", toggle(v.auto_expand_tools)));
+    rows.push(row(.Thinking, SECTION_TRANSCRIPT, "Show thinking", "Keep the model's reasoning expanded while it streams.", toggle(v.auto_expand_thinking)));
+    rows.push(row(.ToolClick, SECTION_TRANSCRIPT, "Clicking a tool", "Open a tool's details fullscreen, or expand them where they are.", choice(&["Fullscreen", "In place"], if v.tool_click_inline { 1 } else { 0 })));
+    rows.push(row(.ActionDescriptors, SECTION_TRANSCRIPT, "Action summaries", "Show the short line Borg writes before each tool call.", toggle(v.action_descriptors)));
+    rows.push(row(.WrapActionRows, SECTION_TRANSCRIPT, "Wrap long actions", "Let long action rows wrap onto more lines instead of being cut off.", toggle(v.wrap_action_rows)));
+    rows.push(row(.CompletionTimes, SECTION_TRANSCRIPT, "Completion times", "Show when each group of actions finished.", toggle(v.show_done_at)));
+    rows.push(row(.UiLanguage, SECTION_APPEARANCE, "Interface language", "The language of menus, hints and labels.", choice_of(ui_languages(), v.ui_language)));
+    rows.push(row(.UserLabel, SECTION_NAMES, "Your name", "The name shown above your messages.", .Text(v.user_label.copy())));
+    rows.push(row(.AssistantLabel, SECTION_NAMES, "Borg's name", "The name shown above Borg's replies.", .Text(v.assistant_label.copy())));
+    colour_labels := ["Your name colour", "Your message colour", "Borg's name colour", "Borg's message colour"];
+    colour_hints := [
+        "Colour of your name. Type a hex colour such as #4aa3ff.",
+        "Colour of your message text. Type a hex colour such as #ffffff.",
+        "Colour of Borg's name. Type a hex colour such as #ff8e24.",
+        "Colour of Borg's reply text. Type a hex colour such as #ffffff."
+    ];
+    for k in 4 {
+        hex := if k < v.colours.len() { v.colours[k].copy() } else { u8[] };
+        rows.push(row(colour_id(k), SECTION_NAMES, colour_labels[k].bytes(), colour_hints[k].bytes(), .Colour(hex)));
+    }
+    rows.push(row(.Cursor, SECTION_APPEARANCE, "Cursor", "The shape of the text cursor in the message box.", choice(&["Underline", "Bar", "Block"], v.cursor)));
+    rows.push(row(.Icons, SECTION_APPEARANCE, "Icons", "Pick the set that draws correctly in your terminal font. Used for the microphone, settings and search icons.",
+        choice_of([tui_state::IconStyle::NerdFont.preview(), tui_state::IconStyle::Unicode.preview()], if v.icons == .Unicode { 1 } else { 0 })));
+    rows.push(row(.Animations, SECTION_APPEARANCE, "Animations", "Animate the sweep across rows that are still running.", toggle(v.animations)));
+    rows.push(row(.RefreshRate, SECTION_APPEARANCE, "Refresh rate", "How often the screen redraws. Match your display for the smoothest scrolling.", choice_of(refresh_labels(), refresh_index(v.refresh_fps))));
+    rows.push(row(.StreamingRefreshRate, SECTION_APPEARANCE, "Streaming refresh rate", "Independent redraw rate while replies stream.", choice_of(refresh_labels(), refresh_index(v.streaming_refresh_fps))));
+    rows.push(row(.HorizontalMargin, SECTION_APPEARANCE, "Horizontal margin", "Space on each side of the conversation, in columns.", .Text(dec(v.horizontal_margin))));
+    rows.push(row(.ComposerHeight, SECTION_APPEARANCE, "Message box height", "Maximum composer height, in rows (3–30).", .Text(dec(v.composer_max_height))));
+    rows.push(row(.Footer, SECTION_APPEARANCE, "Status footer", "Show the bottom status line and working directory.", toggle(v.show_footer)));
+    rows.push(row(.RecentDirectories, SECTION_APPEARANCE, "Recent directories", "How many recent session directories to show in the /cd picker (0–20).", .Text(dec(v.recent_directory_limit))));
+    rows.push(row(.Dictation, SECTION_SYSTEM, "Dictation", "Choose local speech recognition, accelerator and icons without starting the microphone.", action("Configure…")));
+    rows.push(row(.Notifications, SECTION_NOTIFICATIONS, "Desktop notification", "Show a desktop notification when Borg finishes a turn.", choice(&["Off", "When unfocused", "Always"], v.notifications)));
+    rows.push(row(.Sound, SECTION_NOTIFICATIONS, "Sound", "Play a sound when Borg finishes a turn.", choice(&["Off", "When unfocused", "Always"], v.sound)));
+    rows.push(row(.KeepAwake, SECTION_SYSTEM, "Keep computer awake", "Stop the computer from sleeping while Borg is working.", choice(&["Off", "On", "Even with lid closed"], v.keep_awake)));
+    rows.push(row(.AutoCopy, SECTION_SYSTEM, "Copy on select", "Copy text to the clipboard as soon as you select it with the mouse.", toggle(v.auto_copy)));
+    rows.push(row(.KeyHints, SECTION_APPEARANCE, "Shortcut numbers", "Show numbered Ctrl/Cmd shortcuts on the status controls.", toggle(v.key_hints)));
+    rows.push(row(.LanguageServers, SECTION_SYSTEM, "Language servers", "See which language servers Borg can use for code navigation and diagnostics.",
+        action(&pick(v.lsp_summary.len() != 0, &v.lsp_summary, "Show status"))));
+    rows.push(row(.McpServers, SECTION_SYSTEM, "MCP servers", "See the MCP servers Borg connects to and the tools each one offers.",
+        action(&pick(v.mcp_summary.len() != 0, &v.mcp_summary, "Show servers"))));
+    rows.push(row(.Remote, SECTION_SYSTEM, "Remote & pairing", "Pair a phone or another computer with this machine over borg-pair://v2, and see how it is reachable.",
+        action(&pick(v.remote_summary.len() != 0, &v.remote_summary, "Pair a device"))));
+    rows.push(row(.Import, SECTION_SYSTEM, "Import", "Bring threads and memory over from Codex, Claude Code, Claude Desktop or other apps. Originals stay untouched.", action("Choose a source")));
+    c := &v.capture;
+    rows.push(row(.CaptureTargetWorkspace, SECTION_CAPTURE, "Target workspace", "Live Borg workspace name or path for `borg capture` (blank = most recently active session).", .Text(c.target_workspace.copy())));
+    rows.push(row(.CaptureMode, SECTION_CAPTURE, "Capture mode", "Auto uses tap for still screenshot and hold for multi-frame burst; or lock to one mode.", choice(&["Auto (tap / hold)", "Still only", "Multi-frame"], c.mode)));
+    rows.push(row(.CaptureHoldButton, SECTION_CAPTURE, "Hold button", "Mouse side button watched on Linux for tap-vs-hold detection.", choice(&["MouseForward", "MouseBack", "Off"], c.hold_button)));
+    rows.push(row(.CaptureRegionConfirm, SECTION_CAPTURE, "Region confirm", "Off captures as soon as you release the drag; On keeps the selector confirmation step.", toggle(c.region_confirm)));
+    rows.push(row(.CaptureMultiframeTarget, SECTION_CAPTURE, "Multi-frame surface", "Focused display is fastest (~35 ms/frame); focused window crops to the active window.", choice(&["Focused display", "Focused window"], if c.multiframe_window { 1 } else { 0 })));
+    rows.push(row(.CaptureMultiframeFps, SECTION_CAPTURE, "Multi-frame FPS", "Frames captured per second while holding the button (1–10).", .Text(dec(c.multiframe_fps))));
+    rows.push(row(.CaptureMultiframeMaxFrames, SECTION_CAPTURE, "Max attached frames", "Maximum frames attached per multi-frame prompt (2–16); longer holds subsample evenly.", .Text(dec(c.multiframe_max_frames))));
+    rows.push(row(.CaptureDictation, SECTION_CAPTURE, "Voice dictation", "Start Borg's warm local GPU dictation after capturing; press the hotkey again to stop and send.", toggle(c.dictation)));
+    rows.push(row(.CaptureSounds, SECTION_CAPTURE, "Capture sounds", "Play crisp audio cues when recording starts, stops, or delivers.", toggle(c.sounds)));
+    rows.push(row(.CaptureHud, SECTION_CAPTURE, "Recording HUD", "Show the floating Wayland recording HUD with thumbnail, live mic meter, and target session switcher.", toggle(c.hud)));
+    rows.push(row(.CaptureScrollSwitch, SECTION_CAPTURE, "Scroll session switch", "Use the mouse wheel while recording to cycle between multiple open sessions in the target workspace.", choice(&["Anywhere while recording", "Hover HUD only", "Off"], c.scroll_switch)));
+    rows.push(row(.CaptureNotifications, SECTION_CAPTURE, "Capture notifications", "Show desktop notifications while recording, transcribing, and sending (also fallback without HUD).", toggle(c.notifications)));
+    rows.push(row(.CaptureScreenshotDir, SECTION_CAPTURE, "Screenshot directory", "Where `borg capture` saves screenshots and multi-frame bursts (blank = default Screenshots dir).", .Text(c.screenshot_dir.copy())));
+    rows.push(row(.CaptureContextFile, SECTION_CAPTURE, "Context state file", "Optional live JSON/text file (e.g. game camera/coords/FPS) attached to captures; blank also checks <workspace>/.borg/capture-context.json.", .Text(c.context_file.copy())));
+    rows.push(row(.CaptureContextCommand, SECTION_CAPTURE, "Context hook command", "Optional shell command whose stdout is attached as structured capture context.", .Text(c.context_command.copy())));
+    helper_rows(.Commit, &v.commit, &mut rows);
+    rows.push(row(.ThreadTitles, SECTION_HELPERS, "Thread titles", "Which new threads send their first message to the title model. \"Same provider\" only titles threads already running on that model's provider.", choice(&["Off", "Same provider", "All providers"], v.thread_titles)));
+    helper_rows(.Title, &v.title, &mut rows);
+    return rows;
+}
+
+// The Providers overview: one row per lane saying which login it spends.
+fn overview_rows(v: &SettingsValues, out: &mut SettingRow[]) {
+    for lane in LANES {
+        if lane >= v.lanes.len() {
+            break;
+        }
+        view := &v.lanes[lane];
+        n := view.accounts.len();
+        mut summary := u8[];
+        mut active := NONE;
+        for i, a in &view.accounts {
+            if a.active && (active == NONE) {
+                active = i;
+            }
+        }
+        if n == 0 {
+            summary = txt("Not connected");
+        } else if active != NONE {
+            a := &view.accounts[active];
+            summary = cat(&[&a.name, " · ".bytes(), &capacity(a)]);
+        } else if n == 1 {
+            summary = txt("1 login, none selected");
+        } else {
+            summary = cat(&[&dec(n), " logins, none selected".bytes()]);
+        }
+        subs := subscriptions(view);
+        description := cat(&[lane_label(lane).bytes(), " · ".bytes(), &plural(subs, "subscription login"), " · ".bytes(), &plural(n - subs, "API key"), ". Enter to add, select or remove logins.".bytes()]);
+        signing := v.sign_in.active && (v.sign_in.lane == lane);
+        out.push(row(.Lane(lane), SECTION_PROVIDERS, lane_label(lane).bytes(), &description, action(&pick(signing, "Signing in…", &summary))));
+    }
+}
+
+fn strategy_hint(strategy: u64) -> &'static str {
+    if strategy == STRATEGY_MANUAL {
+        return "Manual keeps the subscription you pick until you pick another.";
+    }
+    if strategy == STRATEGY_HEADROOM {
+        return "Most headroom spends the subscription with the most quota left, switching only when the selected one runs out or falls well behind.";
+    }
+    return "Soonest reset spends the subscription whose remaining allowance expires first, so quota that would be lost at its reset is used before quota that has longer to live. On a plan that reports no quota, turns rotate instead.";
+}
+
+// One lane's page; rows for a kind of login the lane does not offer are absent.
+fn detail_rows(v: &SettingsValues, lane: u64, typed_name: &[u8], confirm_remove: SettingId?, confirm_redeem: SettingId?, out: &mut SettingRow[]) {
+    view := &v.lanes[lane];
+    label := lane_label(lane);
+    out.push(row(.LaneBack, SECTION_PROVIDERS, "Back to providers", "Return to every provider.", action("‹ Providers")));
+    signing := v.sign_in.active && (v.sign_in.lane == lane);
+    if signing {
+        out.push(row(.LaneSignIn(lane), SECTION_PROVIDERS, "Signing in",
+            &cat(&[label.bytes(), " · ".bytes(), &v.sign_in.status, " · Borg keeps working while it waits, and the current login keeps working until the new one succeeds.".bytes()]),
+            action(either(v.sign_in.url.len() != 0, "Show sign-in", "Starting…").bytes())));
+    }
+    for i, a in &view.accounts {
+        id := SettingId::LaneAccount(At { lane: lane, index: i });
+        key_backed := lane_keys(lane, a.kind);
+        state := if a.active && key_backed {
+            "Active login. Enter replaces its key."
+        } else if a.active {
+            "Turns on this provider use this login now."
+        } else if (a.kind == .ApiKey) && lane_has_subscriptions(lane) {
+            "Enter bills turns to this key instead of the subscription."
+        } else {
+            "Enter makes this the login turns spend."
+        };
+        mut description := account_detail(a, v.utc_offset_s);
+        description.append(" · ");
+        description.append(state);
+        if removable(view, lane, i) {
+            description.append(" Delete removes it.");
+        }
+        control := if confirm_remove == Some(id) { cat(&["Press Delete or Enter to remove ".bytes(), &a.name]) } else { capacity(a) };
+        out.push(row(id, SECTION_PROVIDERS, &cat(&[either(a.active, "● ", "○ ").bytes(), &a.name]), &description, .Action(control)));
+        if (a.kind == .Subscription) && lane_banked_resets(lane) && a.usage && (a.banked_count > 0) {
+            redeem := SettingId::LaneRedeemReset(At { lane: lane, index: i });
+            usable := usable_reset(a);
+            mut next := NONE;
+            for k, b in &a.banked {
+                if b.usable_now && (next == NONE) {
+                    next = k;
+                }
+            }
+            if (next == NONE) && (a.banked.len() != 0) {
+                next = 0;
+            }
+            mut desc := cat(&[&a.name, " · ".bytes(), &plural(a.banked_count, "banked reset"), " available.".bytes()]);
+            mut reason := u8[];
+            if next != NONE {
+                b := &a.banked[next];
+                if b.clears.len() != 0 {
+                    desc.append(" Clears ");
+                    desc.append(&join(&b.clears, " + "));
+                    desc.push(46);
+                }
+                if b.expires_at_ms != 0 {
+                    desc.append(" Expires ");
+                    desc.append(&when(b.expires_at_ms, v.utc_offset_s, true));
+                    desc.push(46);
+                }
+                if b.reason.len() != 0 {
+                    desc.append(" Currently ");
+                    desc.append(&b.reason);
+                    desc.push(46);
+                    reason = b.reason.copy();
+                }
+            }
+            if usable {
+                desc.append(" Redeeming consumes one reset and cannot be undone.");
+            }
+            control := if !usable {
+                if reason.len() != 0 { reason } else { txt("Not currently usable") }
+            } else if confirm_redeem == Some(redeem) {
+                txt("Press Enter again to redeem (cannot be undone)")
+            } else if a.banked_count == 1 {
+                txt("Redeem reset")
+            } else {
+                cat(&["Redeem reset (".bytes(), &dec(a.banked_count), " left)".bytes()])
+            };
+            mut r := row(redeem, SECTION_PROVIDERS, &cat(&["  Redeem banked reset · ".bytes(), &a.name]), &desc, .Action(control));
+            r.enabled = usable;
+            out.push(r);
+        }
+    }
+    subs := subscriptions(view);
+    if subs > 1 {
+        out.push(row(.LaneStrategy(lane), SECTION_PROVIDERS, "Switching", &cat(&[strategy_hint(view.strategy).bytes(), " API keys are never switched to automatically.".bytes()]),
+            choice(&["Manual", "Most headroom", "Soonest reset"], view.strategy)));
+    }
+    next_name := named(view, typed_name);
+    if lane_signs_in(lane) && !signing {
+        if (subs > 0) || !lane_oauth(lane) {
+            out.push(row(.LaneReSignIn(lane), SECTION_PROVIDERS, if subs > 0 { "Sign in again" } else { "Sign in" },
+                &cat(&["Sign in to ".bytes(), label.bytes(), " with your browser".bytes(), either(subs > 0, ", renewing the login turns use now", "").bytes(), ". Borg keeps working while it waits.".bytes()]),
+                action("Sign in with browser")));
+        }
+        if lane_oauth(lane) {
+            description := if subs == 0 {
+                cat(&["Sign in to a ".bytes(), label.bytes(), " subscription. Your browser opens.".bytes()])
+            } else {
+                cat(&["Sign in to another ".bytes(), label.bytes(), " subscription and keep it as ".bytes(), &next_name, ". Your browser opens; the current login keeps working until the new one succeeds.".bytes()])
+            };
+            out.push(row(.LaneSignIn(lane), SECTION_PROVIDERS, "Add subscription", &description, action("Sign in with browser")));
+        }
+    }
+    hint := if lane == LANE_OPENCODE { "Get it at opencode.ai/auth. " } else { "" };
+    if lane_subscription_keys(lane) {
+        out.push(row(.LaneSaveKey(KeyAt { lane: lane, kind: .Subscription }), SECTION_PROVIDERS, "Add subscription key",
+            &cat(&["Press Enter, paste a ".bytes(), label.bytes(), " subscription key, and press Enter to save it as ".bytes(), &next_name, ". ".bytes(), hint.bytes(), "Stored only in Borg's credential store.".bytes()]),
+            .Secret(u8[])));
+    }
+    if lane_api_keys(lane) {
+        description := if lane_has_subscriptions(lane) {
+            cat(&["Press Enter, paste a pay-per-use ".bytes(), label.bytes(), " API key, and press Enter to save it as ".bytes(), &next_name, ". Turns keep spending the subscription until you select the key.".bytes()])
+        } else {
+            cat(&["Press Enter, paste a ".bytes(), label.bytes(), " API key, and press Enter to save and select it as ".bytes(), &next_name, ". ".bytes(), hint.bytes(), "Stored only in Borg's credential store.".bytes()])
+        };
+        out.push(row(.LaneSaveKey(KeyAt { lane: lane, kind: .ApiKey }), SECTION_PROVIDERS, "Add API key", &description, .Secret(u8[])));
+    }
+    if lane_oauth(lane) || lane_subscription_keys(lane) || lane_api_keys(lane) {
+        out.push(row(.LaneName(lane), SECTION_PROVIDERS, "Login name (optional)",
+            &cat(&["Optional name for the next login, up to 40 printable characters. Leave blank to auto-name it ".bytes(), &default_name(&account_names(view)), ".".bytes()]),
+            .Text(typed_name.copy())));
+    }
+    active := active_removable(view, lane);
+    if active != NONE {
+        name := &view.accounts[active].name;
+        id := SettingId::LaneRemoveActive(lane);
+        out.push(row(id, SECTION_PROVIDERS, &cat(&["Remove ".bytes(), name]),
+            &cat(&["Delete ".bytes(), name, " from Borg's credential store. Existing session history stays intact. Press Enter again to confirm.".bytes()]),
+            action(either(confirm_remove == Some(id), "Confirm removal", "Remove key…").bytes())));
+    }
+}
+
+fn pinned_and_fallback_rows(v: &SettingsValues, new_route: &[u8], out: &mut SettingRow[]) {
+    if v.pinned_models.len() == 0 {
+        mut r := row(.ModelPin(NONE), SECTION_MODELS, "Pinned models", "No models pinned yet. Open the model picker and press Ctrl+P on a model to pin it here, first in every picker on this machine.", action("None"));
+        r.enabled = false;
+        out.push(r);
+    }
+    for i, m in &v.pinned_models {
+        out.push(row(.ModelPin(i), SECTION_MODELS, "Pinned model", &cat(&[m, " · pinned, so it appears first in every model picker. Press Enter to unpin it.".bytes()]), action(m)));
+    }
+    chain := &v.fallback_chain;
+    if chain.len() == 0 {
+        mut r := row(.FallbackEntry(NONE), SECTION_MODELS, "Fallback chain", "No fallback chain. A session runs the first route that has quota; when that route reaches its usage limit it continues on the next one, and only waits when every route is limited.", action("Empty"));
+        r.enabled = false;
+        out.push(r);
+    }
+    for i, spec in chain {
+        step := cat(&[&dec(i + 1), ". ".bytes(), spec]);
+        mut opts := u8[][];
+        mut disabled := bool[];
+        opts.push(step);
+        disabled.push(true);
+        if v.fallback_editable {
+            for m in ["↑ up", "↓ down", "✕ remove"] {
+                opts.push(txt(m));
+            }
+            disabled.push(i == 0);
+            disabled.push(i + 1 == chain.len());
+            disabled.push(false);
+        } else {
+            opts.push(txt("edit in agent.toml"));
+            disabled.push(true);
+        }
+        mut r := row(.FallbackEntry(i), SECTION_MODELS, "Fallback",
+            &cat(&["Step ".bytes(), &dec(i + 1), " of ".bytes(), &dec(chain.len()), ": ".bytes(), spec, ". A turn runs the first route with quota and continues down the chain when a route hits its usage limit. “↑ up” moves it earlier, “↓ down” later, “✕ remove” drops it.".bytes()]),
+            .Choice(Choice { options: opts, selected: 0, disabled: disabled }));
+        r.enabled = v.fallback_editable;
+        out.push(r);
+    }
+    if v.fallback_editable {
+        out.push(row(.FallbackNew, SECTION_MODELS, "New fallback", "A route to add at the end of the chain: a model id, `model@effort`, or `provider/model@effort`.", .Text(new_route.copy())));
+        out.push(row(.FallbackAdd, SECTION_MODELS, "Add fallback", "Append the route above to the chain. It is saved to the agent configuration, so sessions started afterwards use it.", action("Add")));
+    }
+}
+
+fn provider_auth(p: &CustomProvider) -> u8[] {
+    if p.api_key_env.len() != 0 {
+        mut out := cat(&["key from $".bytes(), &p.api_key_env]);
+        if !p.env_set {
+            out.append(" (not set)");
+        }
+        return out;
+    }
+    if (p.api_key.len() != 0) || p.stored_key || (p.logins.len() != 0) {
+        return txt("saved key");
+    }
+    return txt("no API key");
+}
+
+fn provider_list_rows(v: &SettingsValues, out: &mut SettingRow[]) {
+    for i, p in &v.custom_providers {
+        auth := provider_auth(p);
+        description := cat(&[&p.id, " · ".bytes(), &p.base_url, " · ".bytes(), &auth, " · ".bytes(), &dec(p.models.len()), " models. Enter to edit; changes apply after Save provider.".bytes()]);
+        out.push(row(.ProviderEntry(i), SECTION_PROVIDERS, &pick(p.name.len() != 0, &p.name, &p.id), &description, .Action(cat(&["Custom endpoint · ".bytes(), &auth]))));
+    }
+    out.push(row(.ProviderAdd, SECTION_PROVIDERS, "Add custom provider", "Connect any OpenAI-compatible endpoint: local servers, cloud APIs or your own gateway. No API key is required for an unauthenticated local server.", action("Add provider…")));
+}
+
+fn opt_num(n: u64) -> u8[] {
+    return if n == 0 { u8[] } else { dec(n) };
+}
+
+fn masked(n: u64) -> u8[] {
+    mut out := u8[];
+    for _ in n {
+        out.append("•");
+    }
+    return out;
+}
+
+// The provider form, or the model form inside it.
+fn editor_rows(e: &ProviderEditor, saved: (&CustomProvider)?, confirm_remove: SettingId?, out: &mut SettingRow[]) {
+    s := SECTION_PROVIDERS;
+    if e.model_open {
+        m := &e.model;
+        out.push(row(.ProviderBack, s, "Back to provider", "Discard this model's unsaved changes and return to the provider form.", action("Cancel model edit")));
+        out.push(row(.ProviderModelId, s, "Model ID", "Exact upstream model ID, including any slashes. Borg exposes it as provider/model.", .Text(m.id.copy())));
+        out.push(row(.ProviderModelName, s, "Display name", "Optional friendly name for the model picker.", .Text(m.name.copy())));
+        out.push(row(.ProviderModelContext, s, "Context window", "Optional positive token count. Set the real limit so automatic compaction works correctly.", .Text(opt_num(m.context_window))));
+        out.push(row(.ProviderModelOutput, s, "Maximum output", "Optional positive output-token limit supported by this endpoint.", .Text(opt_num(m.max_output))));
+        out.push(row(.ProviderModelCache, s, "Cache lifetime (seconds)", "Optional documented cache retention, greater than 10 seconds. Leave blank if unknown.", .Text(opt_num(m.cache_ttl))));
+        out.push(row(.ProviderModelBody, s, "Request options (JSON)", "Extra request fields, e.g. {\"temperature\":0.2}. Conversation and tool fields remain protected.", .Text(m.body.copy())));
+        out.push(row(.ProviderModelVariants, s, "Variants (JSON)", "Named reasoning presets, e.g. {\"high\":{\"reasoning_effort\":\"high\"}}. Available in reasoning controls.", .Text(m.variants.copy())));
+        out.push(row(.ProviderModelSave, s, "Keep model changes", "Keep this model in the provider draft. Save provider to write all changes to disk.", action("Keep model")));
+        out.push(row(.ProviderModelDelete, s, "Remove model", "Remove this model from the provider draft. Save provider to apply.", action("Remove from draft")));
+        return;
+    }
+    p := &e.provider;
+    out.push(row(.ProviderBack, s, "Back to providers", "Discard the draft and return to configured providers. Nothing is written until Save provider.", action("Cancel provider edit")));
+    out.push(row(.ProviderId, s, "Provider ID", "Stable alias: letters, digits, hyphens or underscores. For example work or ollama. Built-in provider names are reserved.", .Text(p.id.copy())));
+    out.push(row(.ProviderName, s, "Display name", "Optional friendly connection name shown in model pickers.", .Text(p.name.copy())));
+    out.push(row(.ProviderEndpoint, s, "Base URL", "OpenAI-compatible base URL, e.g. http://localhost:11434/v1, or a complete /chat/completions URL. No connection is made when saving.", .Text(p.base_url.copy())));
+    out.push(row(.ProviderKeyEnv, s, "API key environment", "Recommended: environment-variable name, e.g. WORK_API_KEY. Choosing this removes any inline key. Leave both key fields blank for no authentication.", .Text(p.api_key_env.copy())));
+    // A saved provider keeps named keys like every other provider; a draft, or one whose key is
+    // inline in the config file, edits the single key.
+    match saved {
+        Some(original) => {
+            if p.api_key.len() == 0 {
+                login_rows(original, e, confirm_remove, out);
+            } else {
+                key_row(e, out);
+            }
+        },
+        None => { key_row(e, out); }
+    }
+    out.push(row(.ProviderClearAuth, s, "Clear authentication", "Remove the saved key and environment reference from this draft. Save provider to apply.", action("Use no API key")));
+    out.push(row(.ProviderHeaders, s, "Headers (private JSON)", "Header values may be credentials and stay masked. Paste a replacement JSON object; blank keeps existing headers and {} clears them.", .Secret(p.headers.copy())));
+    out.push(row(.ProviderModelAdd, s, "Add model", "Add an upstream model ID and optional limits, request options and variants.", action("Add model…")));
+    for i, m in &p.models {
+        out.push(row(.ProviderModelEntry(i), s, "Model", &cat(&[&m.id, " · edit limits, request options and reasoning variants.".bytes()]), action(&pick(m.name.len() != 0, &m.name, &m.id))));
+    }
+    out.push(row(.ProviderSave, s, "Save provider", "Validate and save this connection and its models. Updates model and commit-model pickers without switching the active chat model.", action("Save provider")));
+    if e.original.len() != 0 {
+        out.push(row(.ProviderDelete, s, "Remove provider", "Removes this provider configuration and its saved key. Existing session history stays intact. Press again to confirm.", action(either(e.confirm_delete, "Confirm removal", "Remove provider…").bytes())));
+    }
+}
+
+fn key_row(e: &ProviderEditor, out: &mut SettingRow[]) {
+    p := &e.provider;
+    value := if p.api_key.len() != 0 { p.api_key.copy() } else if !e.key_changed && p.stored_key { txt("saved in credential store") } else { u8[] };
+    out.push(row(.ProviderKey, SECTION_PROVIDERS, "API key", "Paste a replacement key into your private agent config. Blank keeps the saved key; Clear authentication removes it. Keys stay masked. A new key clears the environment reference.", .Secret(value)));
+}
+
+fn login_rows(saved: &CustomProvider, e: &ProviderEditor, confirm_remove: SettingId?, out: &mut SettingRow[]) {
+    s := SECTION_PROVIDERS;
+    mut names := u8[][];
+    for i, l in &saved.logins {
+        names.push(l.name.copy());
+        id := SettingId::ProviderLogin(i);
+        mut description := txt(either(l.active, "Turns on this provider use this key now.", "Enter makes this the key turns spend."));
+        if e.provider.api_key_env.len() != 0 {
+            description.append(" The environment variable above takes precedence.");
+        }
+        description.append(" Delete removes it.");
+        control := if confirm_remove == Some(id) { cat(&["Press Delete again to remove ".bytes(), &l.name]) } else { txt("API key") };
+        out.push(row(id, s, &cat(&[either(l.active, "● ", "○ ").bytes(), &l.name]), &description, .Action(control)));
+    }
+    out.push(row(.ProviderLoginName, s, "New login name",
+        &cat(&["Optional name for the key below, up to 40 printable characters — letters, digits, spaces, and punctuation such as '.' or '@'. Leave it blank to call it ".bytes(), &default_name(&names), ".".bytes()]),
+        .Text(e.login_name.copy())));
+    out.push(row(.ProviderLoginKey, s, "Key to connect", "Paste the key here, then use the button below to add it under the name above. It is kept in Borg's credential store, never in a session or a journal.",
+        .Secret(masked(e.login_key.char_count().min(24)))));
+    out.push(row(.ProviderLoginSave, s, "Add API key", "Keep this key under the name above and select it. Takes effect at once; nothing else in the draft is saved.", action("Save API key")));
+}
+
+// ---- the screen ----
+
+struct ProviderEditor {
+    open: bool,
+    // The id it was saved under; empty for a new provider.
+    original: u8[],
+    provider: CustomProvider,
+    model_open: bool,
+    // The model's id before this edit; empty for a new model.
+    model_original: u8[],
+    model: CustomModel,
+    confirm_delete: bool,
+    key_changed: bool,
+    // The next named key, typed on a saved provider's page.
+    login_name: u8[],
+    login_key: u8[]
+}
+
+impl ProviderEditor {
+    fn closed() -> ProviderEditor {
+        return ProviderEditor { open: false, original: u8[], provider: empty_provider(), model_open: false, model_original: u8[], model: empty_model(), confirm_delete: false, key_changed: false, login_name: u8[], login_key: u8[] };
+    }
+}
+
+pub struct OptionAt {
+    pub row: u64,
+    pub option: u64
+}
+
+// What a hit region does: rows and options are positions among the visible rows.
+pub enum Target {
+    Close,
+    Section(u64),
+    Row(u64),
+    Option(OptionAt),
+    Previous(u64),
+    Next(u64),
+    Value(u64),
+    ListOption(u64)
+}
+
+pub struct Hit {
+    pub rect: tui_state::Rect,
+    pub target: Target
+}
+
+struct Pending {
+    id: SettingId,
+    index: u64,
+    at_ms: u64
+}
+
+pub struct SettingsScreen {
+    pub values: SettingsValues,
+    // First run: the screen stays until some login exists.
+    pub sign_in_required: bool,
+    // Hit regions as last drawn, checked last first.
+    pub hits: Hit[],
+    section: u64,
+    // Index into the visible rows.
+    selected: u64,
+    scroll: u64,
+    query: u8[],
+    editing: bool,
+    edit_id: SettingId,
+    edit: u8[],
+    error: u8[],
+    // An open option list: its row and highlighted option.
+    list: bool,
+    list_id: SettingId,
+    list_at: u64,
+    // The lane whose page is open, or NONE.
+    open_lane: u64,
+    // A row armed for removal by one Delete (a second removes it), and one armed for redeeming.
+    remove_armed: bool,
+    remove_id: SettingId,
+    redeem_armed: bool,
+    redeem_id: SettingId,
+    pending: Pending[],
+    // A name typed for each lane's next login, kept between frames.
+    lane_names: u8[][],
+    // The route being typed on the Models page.
+    new_route: u8[],
+    editor: ProviderEditor
+}
+
+fn plain(k: &tui_term::KeyEvent) -> bool {
+    return (k.mods & (tui_term::MOD_CTRL | tui_term::MOD_ALT | tui_term::MOD_SUPER)) == 0;
+}
+
+// The removal a Delete (or a Remove row) on `id` asks for, if it is removable.
+fn removal(v: &SettingsValues, id: SettingId) -> SettingsAction? {
+    match id {
+        .LaneAccount(at) => {
+            if (at.lane >= v.lanes.len()) || (at.index >= v.lanes[at.lane].accounts.len()) || !removable(&v.lanes[at.lane], at.lane, at.index) {
+                return None;
+            }
+            a := &v.lanes[at.lane].accounts[at.index];
+            return Some(.RemoveAccount(LoginRef { lane: at.lane, kind: a.kind, account: a.name.copy() }));
+        },
+        .LaneRemoveActive(lane) => {
+            if lane >= v.lanes.len() {
+                return None;
+            }
+            i := active_removable(&v.lanes[lane], lane);
+            if i == NONE {
+                return None;
+            }
+            a := &v.lanes[lane].accounts[i];
+            return Some(.RemoveAccount(LoginRef { lane: lane, kind: a.kind, account: a.name.copy() }));
+        },
+        _ => { return None; }
+    }
+}
+
+// Whether Enter on `id` opens an inline masked field to replace the active login's key.
+fn opens_key_replace(v: &SettingsValues, id: SettingId) -> bool {
+    match id {
+        .LaneAccount(at) => {
+            if (at.lane >= v.lanes.len()) || (at.index >= v.lanes[at.lane].accounts.len()) {
+                return false;
+            }
+            a := &v.lanes[at.lane].accounts[at.index];
+            return a.active && lane_keys(at.lane, a.kind);
+        },
+        _ => { return false; }
+    }
+}
+
+// The route checks a fallback entry must pass before it is written.
+fn route_error(spec: &[u8]) -> &'static str {
+    for c in spec {
+        if (c == 32) || (c == 9) {
+            return "a route has no spaces";
+        }
+    }
+    if spec.starts_with("/") || spec.ends_with("/") || has(spec, "//") {
+        return "the provider and model around `/` must not be empty";
+    }
+    mut ats: u64 = 0;
+    for c in spec {
+        if c == 64 {
+            ats += 1;
+        }
+    }
+    if (ats > 1) || spec.starts_with("@") || spec.ends_with("@") {
+        return "write the effort once, after the model: MODEL@EFFORT";
+    }
+    return "";
+}
+
+fn parse_num(s: &[u8]) -> u64? {
+    if (s.len() == 0) || (s.len() > 18) {
+        return None;
+    }
+    mut n: u64 = 0;
+    for c in s {
+        if (c < 48) || (c > 57) {
+            return None;
+        }
+        n = n * 10 + (c - 48).u64();
+    }
+    return Some(n);
+}
+
+// A JSON object as compact text, when `text` is one whose values are all objects (`nested`) or
+// all strings (`strings`).
+fn json_object(text: &[u8], nested: bool, strings: bool) -> u8[]? {
+    v := json::parse(text) ?? return None;
+    mut ok := false;
+    match v.as_object() {
+        Some(members) => {
+            ok = true;
+            for m in members {
+                if (nested && m.value.as_object().is_none()) || (strings && m.value.as_str().is_none()) {
+                    ok = false;
+                }
+            }
+        },
+        None => {}
+    }
+    if !ok {
+        return None;
+    }
+    return Some(json::to_text(&v).bytes().copy());
+}
+
+impl SettingsScreen {
+    pub fn new() -> SettingsScreen {
+        mut names := u8[][];
+        for _ in LANES {
+            names.push(u8[]);
+        }
+        return SettingsScreen {
+            values: SettingsValues::defaults(),
+            sign_in_required: false,
+            hits: Hit[],
+            section: 0,
+            selected: 0,
+            scroll: 0,
+            query: u8[],
+            editing: false,
+            edit_id: .Model,
+            edit: u8[],
+            error: u8[],
+            list: false,
+            list_id: .Model,
+            list_at: 0,
+            open_lane: NONE,
+            remove_armed: false,
+            remove_id: .Model,
+            redeem_armed: false,
+            redeem_id: .Model,
+            pending: Pending[],
+            lane_names: names,
+            new_route: u8[],
+            editor: ProviderEditor::closed()
+        };
+    }
+
+    // Opening the screen starts on the first section with nothing typed, drafted or armed.
+    pub fn open(&mut self) {
+        self.set_section(0);
+        self.editor = ProviderEditor::closed();
+        self.pending.clear();
+        for n in &mut self.lane_names {
+            n.clear();
+        }
+        self.new_route.clear();
+    }
+
+    fn armed_remove(&self) -> SettingId? {
+        return if self.remove_armed { Some(self.remove_id) } else { None };
+    }
+
+    fn armed_redeem(&self) -> SettingId? {
+        return if self.redeem_armed { Some(self.redeem_id) } else { None };
+    }
+
+    fn arm_remove(&mut self, id: SettingId) {
+        self.remove_armed = true;
+        self.remove_id = id;
+    }
+
+    fn arm_redeem(&mut self, id: SettingId) {
+        self.redeem_armed = true;
+        self.redeem_id = id;
+    }
+
+    pub fn section(&self) -> u64 {
+        return self.section;
+    }
+
+    pub fn query(&self) -> &[u8] {
+        return &self.query;
+    }
+
+    pub fn is_editing(&self) -> bool {
+        return self.editing;
+    }
+
+    pub fn open_lane(&self) -> u64 {
+        return self.open_lane;
+    }
+
+    pub fn error(&self) -> &[u8] {
+        return &self.error;
+    }
+
+    // First run: closing would leave a session that cannot answer.
+    pub fn require_sign_in(&mut self) {
+        self.sign_in_required = true;
+    }
+
+    pub fn blocks_close(&self) -> bool {
+        if !self.sign_in_required {
+            return false;
+        }
+        for l in &self.values.lanes {
+            if l.accounts.len() != 0 {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    pub fn show_providers(&mut self) {
+        self.set_section(SECTION_PROVIDERS);
+        self.editor = ProviderEditor::closed();
+    }
+
+    pub fn show_lane(&mut self, lane: u64) {
+        self.show_providers();
+        self.open_lane = lane.min(LANES - 1);
+    }
+
+    // A sign-in started on the host for `lane`; it shows on that lane's page.
+    pub fn begin_sign_in(&mut self, lane: u64) {
+        self.values.sign_in.begin(lane, lane_label(lane).bytes(), lane_accepts_code(lane));
+        if (self.section != SECTION_PROVIDERS) || (self.open_lane != lane) {
+            self.show_lane(lane);
+        }
+    }
+
+    // The host saved the provider draft (`error` empty) or refused it.
+    pub fn provider_saved(&mut self, error: &[u8]) {
+        if error.len() != 0 {
+            self.error = error.copy();
+            return;
+        }
+        self.editor = ProviderEditor::closed();
+        self.selected = 0;
+        self.scroll = 0;
+        self.query.clear();
+        self.error.clear();
+    }
+
+    // The saved provider the editor was opened on.
+    fn saved_provider(&self) -> (&CustomProvider)? {
+        if !self.editor.open || (self.editor.original.len() == 0) {
+            return None;
+        }
+        for p in &self.values.custom_providers {
+            if p.id == self.editor.original {
+                return Some(p);
+            }
+        }
+        return None;
+    }
+
+    // The rows to show, with choices the host has not confirmed yet shown as chosen so a click
+    // never appears to bounce back.
+    pub fn rows(&mut self, now_ms: u64) -> SettingRow[] {
+        mut rows := setting_rows(&self.values);
+        mut providers := SettingRow[];
+        if self.editor.open {
+            editor_rows(&self.editor, self.saved_provider(), self.armed_remove(), &mut providers);
+        } else if (self.open_lane != NONE) && (self.open_lane < self.values.lanes.len()) {
+            detail_rows(&self.values, self.open_lane, &self.lane_names[self.open_lane], self.armed_remove(), self.armed_redeem(), &mut providers);
+        } else {
+            overview_rows(&self.values, &mut providers);
+            provider_list_rows(&self.values, &mut providers);
+        }
+        for p in providers {
+            rows.push(p);
+        }
+        pinned_and_fallback_rows(&self.values, &self.new_route, &mut rows);
+        mut out := rows;
+        mut k: u64 = 0;
+        while k < self.pending.len() {
+            p := &self.pending[k];
+            mut keep := now_ms.max(p.at_ms) - p.at_ms <= PENDING_TTL_MS;
+            if keep {
+                keep = false;
+                for r in &mut out {
+                    if r.id == p.id {
+                        match &mut r.control {
+                            .Choice(c) => {
+                                if c.selected != p.index {
+                                    c.selected = p.index;
+                                    keep = true;
+                                }
+                            },
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if keep {
+                k += 1;
+            } else {
+                self.pending.remove(k);
+            }
+        }
+        return out;
+    }
+
+    // Focuses the visible row `id`; false when it is not on screen.
+    pub fn select(&mut self, id: SettingId, now_ms: u64) -> bool {
+        rows := self.rows(now_ms);
+        visible := self.visible(&rows);
+        for i in visible.len() {
+            if rows[visible[i]].id == id {
+                self.selected = i;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Positions of the rows on screen: the current section, or every match of the search.
+    fn visible(&self, rows: &SettingRow[]) -> u64[] {
+        q := lower(self.query.trim());
+        mut out := u64[];
+        for i, r in rows {
+            show := if q.len() == 0 {
+                r.section == self.section
+            } else {
+                has(&lower(&r.label), &q) || has(&lower(&r.description), &q) || has(&lower(section_label(r.section).bytes()), &q)
+            };
+            if show {
+                out.push(i);
+            }
+        }
+        return out;
+    }
+
+    fn selected_row(&self, rows: &SettingRow[]) -> u64 {
+        visible := self.visible(rows);
+        return if self.selected < visible.len() { visible[self.selected] } else { NONE };
+    }
+
+    fn set_section(&mut self, section: u64) {
+        self.section = section % SECTIONS;
+        self.open_lane = NONE;
+        self.remove_armed = false;
+        self.redeem_armed = false;
+        self.query.clear();
+        self.selected = 0;
+        self.scroll = 0;
+        self.list = false;
+        self.editing = false;
+        self.error.clear();
+    }
+
+    // Leave a lane's page for the overview, focused on that lane.
+    fn close_lane(&mut self) {
+        if self.open_lane != NONE {
+            self.selected = self.open_lane;
+            self.scroll = 0;
+            self.open_lane = NONE;
+        }
+        self.remove_armed = false;
+        self.redeem_armed = false;
+    }
+
+    fn move_selection(&mut self, rows: &SettingRow[], delta: i64) {
+        count := self.visible(rows).len();
+        if count == 0 {
+            return;
+        }
+        to := (self.selected.i64() + delta).max(0).min((count - 1).i64());
+        self.selected = to.u64();
+        self.error.clear();
+        self.remove_armed = false;
+        self.redeem_armed = false;
+    }
+
+    // The next enabled option after the current one, wrapping or not.
+    fn step(r: &SettingRow, forward: bool, wrap: bool) -> u64 {
+        match &r.control {
+            .Choice(c) => {
+                n := c.options.len();
+                if n == 0 {
+                    return NONE;
+                }
+                mut index := if c.selected != NONE { c.selected } else if forward { n - 1 } else { 0 };
+                for _ in n {
+                    if forward && (index + 1 < n) {
+                        index += 1;
+                    } else if forward && wrap {
+                        index = 0;
+                    } else if !forward && (index == 0) && wrap {
+                        index = n - 1;
+                    } else if !forward && (index > 0) {
+                        index -= 1;
+                    } else {
+                        return NONE;
+                    }
+                    if !c.disabled[index] {
+                        return index;
+                    }
+                }
+                return NONE;
+            },
+            _ => { return NONE; }
+        }
+    }
+
+    fn choose(&mut self, r: &SettingRow, index: u64, now_ms: u64, out: &mut SettingsAction[]) {
+        self.list = false;
+        if !r.enabled {
+            return;
+        }
+        match &r.control {
+            .Choice(c) => {
+                if (index >= c.options.len()) || c.disabled[index] || (c.selected == index) {
+                    return;
+                }
+            },
+            _ => { return; }
+        }
+        match r.id {
+            .FallbackEntry(position) => {
+                chain := &self.values.fallback_chain;
+                if chain.len() == 0 {
+                    return;
+                }
+                pos := position.min(chain.len() - 1);
+                mut next := dup(chain);
+                if (index == 1) && (pos > 0) {
+                    next.swap(pos, pos - 1);
+                } else if (index == 2) && (pos + 1 < next.len()) {
+                    next.swap(pos, pos + 1);
+                } else if index == 3 {
+                    next.remove(pos);
+                } else {
+                    return;
+                }
+                out.push(.SetModelFallback(next));
+                return;
+            },
+            _ => {}
+        }
+        match self.choice_action(r, index) {
+            Some(a) => {
+                mut k: u64 = 0;
+                while k < self.pending.len() {
+                    if self.pending[k].id == r.id {
+                        self.pending.remove(k);
+                    } else {
+                        k += 1;
+                    }
+                }
+                self.pending.push(Pending { id: r.id, index: index, at_ms: now_ms });
+                out.push(a);
+            },
+            None => {}
+        }
+    }
+
+    // The action that applies option `index` of a choice row.
+    fn choice_action(&self, r: &SettingRow, index: u64) -> SettingsAction? {
+        mut option := u8[];
+        match &r.control {
+            .Choice(c) => { option = c.options[index].copy(); },
+            _ => { return None; }
+        }
+        on := index == 1;
+        match r.id {
+            .Effort => { return Some(.SetEffort(option)); },
+            .Speed => { return Some(.SetSpeed(if option == "Ultrafast" { Speed::Ultrafast } else if option == "Fast" { Speed::Fast } else { Speed::Standard })); },
+            .Access => { return Some(.SetAccess(if index == 0 { Access::FullAccess } else if index == 1 { Access::Auto } else { Access::Manual })); },
+            .ResponseLanguage => { return Some(config("response_language", response_language_code(index).bytes())); },
+            .ActiveMessages => { return Some(config_bool("steer_active", index == 0)); },
+            .CommitEffort => { return Some(.SetHelperEffort(HelperChange { kind: .Commit, value: option })); },
+            .TitleEffort => { return Some(.SetHelperEffort(HelperChange { kind: .Title, value: option })); },
+            .ThreadTitles => { return Some(config("thread_titles", if index == 0 { "off" } else if index == 2 { "all_providers" } else { "same_provider" })); },
+            .LaneStrategy(lane) => { return Some(.SetAccountStrategy(StrategyChange { lane: lane, strategy: index })); },
+            .Streaming => { return Some(config("response_streaming", if on { "token" } else { "paragraph" })); },
+            .EditDiffs => { return Some(config("diff_expansion", if index == 0 { "expanded" } else if index == 1 { "collapsed" } else { "until_next_action" })); },
+            .ToolDetails => { return Some(config_bool("auto_expand_tools", on)); },
+            .Thinking => { return Some(config_bool("auto_expand_thinking", on)); },
+            .ToolClick => { return Some(config("tool_click", if on { "inline" } else { "fullscreen" })); },
+            .ActionDescriptors => { return Some(config_bool("action_descriptors", on)); },
+            .WrapActionRows => { return Some(config_bool("wrap_action_rows", on)); },
+            .CompletionTimes => { return Some(config_bool("show_action_done_at", on)); },
+            .UiLanguage => { return Some(config("ui_language", ui_language_code(index).bytes())); },
+            .Cursor => { return Some(config("composer_cursor", if index == 0 { "underline" } else if index == 1 { "bar" } else { "block" })); },
+            .Icons => { return Some(config("icons", if on { "unicode" } else { "nerd_font" })); },
+            .Animations => { return Some(config_bool("running_sweeps", on)); },
+            .RefreshRate => { return Some(config_num("refresh_fps", refresh_rate(index))); },
+            .StreamingRefreshRate => { return Some(config_num("streaming_refresh_fps", refresh_rate(index))); },
+            .Footer => { return Some(config_bool("show_footer", on)); },
+            .KeyHints => { return Some(config_bool("key_hints", on)); },
+            .Notifications => { return Some(config("completion_notifications", alert_value(index).bytes())); },
+            .Sound => { return Some(config("completion_sound", alert_value(index).bytes())); },
+            .KeepAwake => { return Some(config("prevent_sleep", if index == 0 { "off" } else if index == 1 { "on" } else { "lid" })); },
+            .AutoCopy => { return Some(config_bool("auto_copy_selection", on)); },
+            .CaptureMode => { return Some(config("capture.mode", if index == 1 { "still" } else if index == 2 { "multiframe" } else { "auto" })); },
+            .CaptureHoldButton => { return Some(config("capture.hold_button", if index == 1 { "back" } else if index == 2 { "none" } else { "forward" })); },
+            .CaptureRegionConfirm => { return Some(config_bool("capture.region_confirm", on)); },
+            .CaptureMultiframeTarget => { return Some(config("capture.multiframe_target", if on { "window" } else { "full" })); },
+            .CaptureDictation => { return Some(config_bool("capture.dictation", on)); },
+            .CaptureSounds => { return Some(config_bool("capture.sounds", on)); },
+            .CaptureHud => { return Some(config_bool("capture.hud", on)); },
+            .CaptureScrollSwitch => { return Some(config("capture.scroll_switch", if index == 1 { "hud_only" } else if index == 2 { "off" } else { "global" })); },
+            .CaptureNotifications => { return Some(config_bool("capture.notifications", on)); },
+            _ => { return None; }
+        }
+    }
+
+    fn close(&mut self, ctrl_c: bool, out: &mut SettingsAction[]) {
+        if !self.blocks_close() {
+            out.push(.Close);
+        } else if ctrl_c {
+            out.push(.Quit);
+        } else {
+            self.show_providers();
+            out.push(.Notice(txt(WELCOME_SIGN_IN)));
+        }
+    }
+
+    fn sign_in_action(&self, lane: u64, add: bool) -> SettingsAction? {
+        v := &self.values;
+        if v.sign_in.active {
+            if v.sign_in.lane == lane {
+                if v.sign_in.url.len() != 0 {
+                    return Some(.OpenSignIn);
+                }
+                return None;
+            }
+            return Some(.Notice(cat(&["Finish the ".bytes(), lane_label(v.sign_in.lane).bytes(), " sign-in first.".bytes()])));
+        }
+        view := &v.lanes[lane];
+        typed := &self.lane_names[lane];
+        // Renewing, or a first login, needs no name; another one does.
+        account := if !add { u8[] } else if subscriptions(view) > 0 { named(view, typed) } else { typed.trim().copy() };
+        return Some(.ConnectAccount(Connect { lane: lane, account: account }));
+    }
+
+    // The action a lane row performs, if it acts on a login rather than a field.
+    fn lane_action(&self, id: SettingId) -> SettingsAction? {
+        v := &self.values;
+        match id {
+            .LaneAccount(at) => {
+                if (at.lane >= v.lanes.len()) || (at.index >= v.lanes[at.lane].accounts.len()) {
+                    return None;
+                }
+                a := &v.lanes[at.lane].accounts[at.index];
+                if a.active {
+                    return None;
+                }
+                return Some(.SwitchAccount(LoginRef { lane: at.lane, kind: a.kind, account: a.name.copy() }));
+            },
+            .LaneRedeemReset(at) => {
+                if (at.lane >= v.lanes.len()) || (at.index >= v.lanes[at.lane].accounts.len()) {
+                    return None;
+                }
+                a := &v.lanes[at.lane].accounts[at.index];
+                if (a.kind != .Subscription) || !usable_reset(a) {
+                    return None;
+                }
+                return Some(.RedeemBankedReset(LoginRef { lane: at.lane, kind: a.kind, account: a.name.copy() }));
+            },
+            .LaneSignIn(lane) => { return self.sign_in_action(lane, true); },
+            .LaneReSignIn(lane) => { return self.sign_in_action(lane, false); },
+            .LaneRemoveActive(_) => { return removal(v, id); },
+            _ => { return None; }
+        }
+    }
+
+    // The removal Delete asks for on a saved custom provider's key row.
+    fn custom_removal(&self, id: SettingId) -> SettingsAction? {
+        match id {
+            .ProviderLogin(i) => {
+                match self.saved_provider() {
+                    Some(p) => {
+                        if i < p.logins.len() {
+                            return Some(.RemoveCustomKey(CustomKey { provider: p.id.copy(), account: p.logins[i].name.copy(), key: u8[] }));
+                        }
+                    },
+                    None => {}
+                }
+                return None;
+            },
+            _ => { return None; }
+        }
+    }
+
+    fn removal_of(&self, id: SettingId) -> SettingsAction? {
+        match removal(&self.values, id) {
+            Some(a) => { return Some(a); },
+            None => { return self.custom_removal(id); }
+        }
+    }
+
+    // Delete (or Backspace with nothing searched): the first press arms, the second removes.
+    fn remove_twice(&mut self, rows: &SettingRow[], out: &mut SettingsAction[]) {
+        at := self.selected_row(rows);
+        if at == NONE {
+            return;
+        }
+        id := rows[at].id;
+        match self.removal_of(id) {
+            Some(a) => {
+                if self.armed_remove() == Some(id) {
+                    self.remove_armed = false;
+                    self.redeem_armed = false;
+                    out.push(a);
+                } else {
+                    self.arm_remove(id);
+                }
+            },
+            None => {}
+        }
+    }
+
+    fn start_edit(&mut self, id: SettingId, text: &[u8]) {
+        self.editing = true;
+        self.edit_id = id;
+        self.edit = text.copy();
+        self.error.clear();
+    }
+
+    fn saved_logins(&self) -> u8[][] {
+        mut names := u8[][];
+        match self.saved_provider() {
+            Some(p) => {
+                for l in &p.logins {
+                    names.push(l.name.copy());
+                }
+            },
+            None => {}
+        }
+        return names;
+    }
+
+    // The provider form's buttons; true when `id` is one of them.
+    fn provider_action(&mut self, id: SettingId, out: &mut SettingsAction[]) -> bool {
+        match id {
+            .ProviderAdd => {
+                self.editor = ProviderEditor::closed();
+                self.editor.open = true;
+            },
+            .ProviderEntry(i) => {
+                if i >= self.values.custom_providers.len() {
+                    return false;
+                }
+                p := copy_provider(&self.values.custom_providers[i]);
+                self.editor = ProviderEditor::closed();
+                self.editor.open = true;
+                self.editor.original = p.id.copy();
+                self.editor.provider = p;
+            },
+            .ProviderBack => {
+                if !self.editor.open {
+                    return false;
+                }
+                if self.editor.model_open {
+                    self.editor.model_open = false;
+                } else {
+                    self.editor = ProviderEditor::closed();
+                }
+            },
+            .ProviderLogin(i) => {
+                match self.saved_provider() {
+                    Some(p) => {
+                        if (i < p.logins.len()) && !p.logins[i].active {
+                            out.push(.SwitchCustomKey(CustomKey { provider: p.id.copy(), account: p.logins[i].name.copy(), key: u8[] }));
+                        }
+                    },
+                    None => {}
+                }
+                return true;
+            },
+            .ProviderLoginSave => {
+                if self.editor.login_key.trim().len() == 0 {
+                    out.push(.Notice(txt("Paste the key for that login first.")));
+                    return true;
+                }
+                typed := self.editor.login_name.trim().copy();
+                account := if typed.len() != 0 { typed } else { default_name(&self.saved_logins()) };
+                key := self.editor.login_key.trim().copy();
+                self.editor.login_name.clear();
+                self.editor.login_key.clear();
+                out.push(.AddCustomKey(CustomKey { provider: self.editor.original.copy(), account: account, key: key }));
+                return true;
+            },
+            .ProviderClearAuth => {
+                self.editor.provider.api_key.clear();
+                self.editor.provider.api_key_env.clear();
+                self.editor.key_changed = true;
+                return true;
+            },
+            .ProviderModelAdd => {
+                self.editor.model_open = true;
+                self.editor.model_original.clear();
+                self.editor.model = empty_model();
+            },
+            .ProviderModelEntry(i) => {
+                if i >= self.editor.provider.models.len() {
+                    return false;
+                }
+                self.editor.model = copy_model(&self.editor.provider.models[i]);
+                self.editor.model_original = self.editor.model.id.copy();
+                self.editor.model_open = true;
+            },
+            .ProviderModelSave => {
+                id_text := self.editor.model.id.trim().copy();
+                if id_text.len() == 0 {
+                    self.error = txt("Enter an upstream model ID.");
+                    return true;
+                }
+                if id_text != self.editor.model_original {
+                    for m in &self.editor.provider.models {
+                        if m.id == id_text {
+                            self.error = txt("That model ID already exists.");
+                            return true;
+                        }
+                    }
+                }
+                self.drop_draft_model();
+                mut model := copy_model(&self.editor.model);
+                model.id = id_text;
+                // Models stay sorted by id, as the config file keeps them.
+                mut at: u64 = 0;
+                while (at < self.editor.provider.models.len()) && (self.editor.provider.models[at].id < model.id) {
+                    at += 1;
+                }
+                self.editor.provider.models.insert(at, model);
+                self.editor.model_open = false;
+            },
+            .ProviderModelDelete => {
+                self.drop_draft_model();
+                self.editor.model_open = false;
+            },
+            .ProviderSave => {
+                out.push(.SaveCustomProvider(ProviderDraft { original: self.editor.original.copy(), provider: copy_provider(&self.editor.provider), key_changed: self.editor.key_changed }));
+                return true;
+            },
+            .ProviderDelete => {
+                if self.editor.confirm_delete {
+                    out.push(.RemoveCustomProvider(self.editor.original.copy()));
+                } else {
+                    self.editor.confirm_delete = true;
+                }
+                return true;
+            },
+            _ => { return false; }
+        }
+        self.section = SECTION_PROVIDERS;
+        self.query.clear();
+        self.selected = 0;
+        self.scroll = 0;
+        self.error.clear();
+        self.editing = false;
+        return true;
+    }
+
+    fn drop_draft_model(&mut self) {
+        original := self.editor.model_original.copy();
+        if original.len() == 0 {
+            return;
+        }
+        mut k: u64 = 0;
+        while k < self.editor.provider.models.len() {
+            if self.editor.provider.models[k].id == original {
+                self.editor.provider.models.remove(k);
+            } else {
+                k += 1;
+            }
+        }
+    }
+
+    fn activate(&mut self, r: &SettingRow, now_ms: u64, out: &mut SettingsAction[]) {
+        if !r.enabled {
+            return;
+        }
+        is_action := match &r.control { .Action(_) => true, _ => false };
+        if is_action && self.provider_action(r.id, out) {
+            return;
+        }
+        match r.id {
+            .FallbackAdd => {
+                spec := self.new_route.trim().copy();
+                if spec.len() == 0 {
+                    out.push(.Notice(txt("Type a model route to add, such as claude-opus-5-5@max.")));
+                    return;
+                }
+                problem := route_error(&spec);
+                if problem.len() != 0 {
+                    out.push(.Notice(cat(&["Invalid model route: ".bytes(), problem.bytes()])));
+                    return;
+                }
+                if position(&self.values.fallback_chain, &spec) != NONE {
+                    out.push(.Notice(cat(&[&spec, " is already in the chain.".bytes()])));
+                    return;
+                }
+                mut next := dup(&self.values.fallback_chain);
+                next.push(spec);
+                out.push(.SetModelFallback(next));
+                return;
+            },
+            .ModelPin(i) => {
+                if i < self.values.pinned_models.len() {
+                    mut pinned := dup(&self.values.pinned_models);
+                    pinned.remove(i);
+                    out.push(.SetPinnedModels(pinned));
+                }
+                return;
+            },
+            .Lane(lane) => {
+                self.open_lane = lane;
+                self.selected = 0;
+                self.scroll = 0;
+                return;
+            },
+            .LaneBack => {
+                self.close_lane();
+                return;
+            },
+            _ => {}
+        }
+        // Enter on an armed deletion confirms it.
+        if self.armed_remove() == Some(r.id) {
+            match self.removal_of(r.id) {
+                Some(a) => {
+                    self.remove_armed = false;
+                    self.redeem_armed = false;
+                    out.push(a);
+                    return;
+                },
+                None => {}
+            }
+        }
+        // Enter on the active key-backed login replaces its key in a masked field.
+        if opens_key_replace(&self.values, r.id) {
+            self.remove_armed = false;
+            self.start_edit(r.id, "");
+            return;
+        }
+        if is_action {
+            match self.lane_action(r.id) {
+                Some(a) => {
+                    match r.id {
+                        .LaneRemoveActive(_) => {
+                            self.arm_remove(r.id);
+                            return;
+                        },
+                        .LaneRedeemReset(_) => {
+                            if self.armed_redeem() == Some(r.id) {
+                                self.redeem_armed = false;
+                                out.push(a);
+                            } else {
+                                self.arm_redeem(r.id);
+                            }
+                            return;
+                        },
+                        _ => {}
+                    }
+                    match &a {
+                        .ConnectAccount(c) => { self.lane_names[c.lane].clear(); },
+                        .OpenSignIn => { self.values.sign_in.hidden = false; },
+                        _ => {}
+                    }
+                    out.push(a);
+                    return;
+                },
+                None => {}
+            }
+        }
+        match &r.control {
+            .Secret(_) => { self.start_edit(r.id, ""); },
+            .Choice(c) => {
+                if c.options.len() > MAX_SEGMENTS {
+                    self.list = true;
+                    self.list_id = r.id;
+                    self.list_at = if c.selected != NONE { c.selected } else { 0 };
+                } else {
+                    index := SettingsScreen::step(r, true, true);
+                    if index != NONE {
+                        self.choose(r, index, now_ms, out);
+                    }
+                }
+            },
+            .Text(value) => { self.start_edit(r.id, value); },
+            .Colour(value) => { self.start_edit(r.id, value); },
+            .Action(_) => {
+                match r.id {
+                    .CommitModel => { out.push(.OpenHelperModelPicker(.Commit)); },
+                    .TitleModel => { out.push(.OpenHelperModelPicker(.Title)); },
+                    .Dictation => { out.push(.OpenDictation); },
+                    .Model => { out.push(.OpenModelPicker); },
+                    .LanguageServers => { out.push(.RunCommand(txt("/lsp"))); },
+                    .McpServers => { out.push(.RunCommand(txt("/mcp"))); },
+                    .Remote => { out.push(.RunCommand(txt("/pair"))); },
+                    .Import => { out.push(.RunCommand(txt("/import"))); },
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Keeps the field open with what was typed and says what is wrong.
+    fn fail_edit(&mut self, id: SettingId, message: &[u8], keep: &[u8]) {
+        self.start_edit(id, keep);
+        self.error = message.copy();
+    }
+
+    // A provider-form field; false when `id` is not one.
+    fn provider_edit(&mut self, id: SettingId, value: &[u8]) -> bool {
+        bad_json := "Enter a valid JSON object with the expected value types.";
+        bad_count := "Enter a positive token count, or leave blank.";
+        e := &mut self.editor;
+        mut problem := u8[];
+        match id {
+            .ProviderId => { e.provider.id = value.copy(); },
+            .ProviderName => { e.provider.name = value.copy(); },
+            .ProviderEndpoint => { e.provider.base_url = value.copy(); },
+            .ProviderKeyEnv => {
+                e.provider.api_key_env = value.copy();
+                if value.len() != 0 {
+                    e.provider.api_key.clear();
+                    e.key_changed = true;
+                }
+            },
+            .ProviderKey => {
+                if value.len() != 0 {
+                    e.provider.api_key = value.copy();
+                    e.provider.api_key_env.clear();
+                    e.key_changed = true;
+                }
+            },
+            .ProviderLoginName => {
+                if (value.len() != 0) && !valid_login_name(value) {
+                    problem = txt(NAME_RULE);
+                } else {
+                    e.login_name = value.copy();
+                }
+            },
+            .ProviderLoginKey => {
+                if value.len() != 0 {
+                    e.login_key = value.copy();
+                }
+            },
+            .ProviderHeaders => {
+                if value.len() != 0 {
+                    match json_object(value, false, true) {
+                        Some(h) => { e.provider.headers = h; },
+                        None => { problem = txt(bad_json); }
+                    }
+                }
+            },
+            .ProviderModelId | .ProviderModelName | .ProviderModelContext | .ProviderModelOutput | .ProviderModelCache | .ProviderModelBody | .ProviderModelVariants => {
+                if !e.model_open {
+                    problem = txt("No model is being edited.");
+                } else {
+                    m := &mut e.model;
+                    number := if value.len() == 0 { Some(0) } else { match parse_num(value) { Some(n) => if n > 0 { Some(n) } else { None }, None => None } };
+                    match id {
+                        .ProviderModelId => { m.id = value.copy(); },
+                        .ProviderModelName => { m.name = value.copy(); },
+                        .ProviderModelContext => {
+                            match number {
+                                Some(n) => { m.context_window = n; },
+                                None => { problem = txt(bad_count); }
+                            }
+                        },
+                        .ProviderModelOutput => {
+                            match number {
+                                Some(n) => { m.max_output = n; },
+                                None => { problem = txt(bad_count); }
+                            }
+                        },
+                        .ProviderModelCache => {
+                            match number {
+                                Some(n) => {
+                                    if (n != 0) && (n <= 10) {
+                                        problem = txt("Cache lifetime must be greater than 10 seconds.");
+                                    } else {
+                                        m.cache_ttl = n;
+                                    }
+                                },
+                                None => { problem = txt(bad_count); }
+                            }
+                        },
+                        .ProviderModelBody => {
+                            if value.len() == 0 {
+                                m.body.clear();
+                            } else {
+                                match json_object(value, false, false) {
+                                    Some(b) => { m.body = b; },
+                                    None => { problem = txt(bad_json); }
+                                }
+                            }
+                        },
+                        _ => {
+                            if value.len() == 0 {
+                                m.variants.clear();
+                            } else {
+                                match json_object(value, true, false) {
+                                    Some(b) => { m.variants = b; },
+                                    None => { problem = txt(bad_json); }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            _ => { return false; }
+        }
+        if problem.len() != 0 {
+            self.fail_edit(id, &problem, value);
+        } else {
+            self.error.clear();
+        }
+        return true;
+    }
+
+    fn number_edit(&mut self, id: SettingId, value: &[u8], min: u64, max: u64, key: &str, out: &mut SettingsAction[]) {
+        match parse_num(value) {
+            Some(n) => {
+                if (n >= min) && (n <= max) {
+                    self.error.clear();
+                    out.push(config_num(key, n));
+                    return;
+                }
+            },
+            None => {}
+        }
+        self.fail_edit(id, &cat(&["Enter a number from ".bytes(), &dec(min), " to ".bytes(), &dec(max), ".".bytes()]), value);
+    }
+
+    // Enter (or a click elsewhere) on the field being edited.
+    fn commit_edit(&mut self, out: &mut SettingsAction[]) {
+        if !self.editing {
+            return;
+        }
+        self.editing = false;
+        id := self.edit_id;
+        value := self.edit.trim().copy();
+        self.edit.clear();
+        if self.provider_edit(id, &value) {
+            return;
+        }
+        match id {
+            .FallbackNew => {
+                self.new_route = value;
+                self.error.clear();
+            },
+            .LaneSaveKey(k) => {
+                if value.len() == 0 {
+                    self.fail_edit(id, &cat(&["Paste a ".bytes(), lane_label(k.lane).bytes(), " key and press Enter to save (Esc cancels).".bytes()]), "");
+                    return;
+                }
+                account := named(&self.values.lanes[k.lane], &self.lane_names[k.lane]);
+                self.lane_names[k.lane].clear();
+                self.error.clear();
+                out.push(.AddKeyAccount(KeyLogin { lane: k.lane, kind: k.kind, account: account, key: value }));
+            },
+            .LaneAccount(at) => {
+                if (at.lane >= self.values.lanes.len()) || (at.index >= self.values.lanes[at.lane].accounts.len()) {
+                    return;
+                }
+                a := &self.values.lanes[at.lane].accounts[at.index];
+                if !lane_keys(at.lane, a.kind) {
+                    return;
+                }
+                kind := a.kind;
+                name := a.name.copy();
+                if value.len() == 0 {
+                    self.fail_edit(id, &cat(&["Paste the new key for ".bytes(), &name, " and press Enter to save (Esc cancels).".bytes()]), "");
+                    return;
+                }
+                self.error.clear();
+                out.push(.AddKeyAccount(KeyLogin { lane: at.lane, kind: kind, account: name, key: value }));
+            },
+            .LaneName(lane) => {
+                if (value.len() != 0) && !valid_login_name(&value) {
+                    self.fail_edit(id, NAME_RULE.bytes(), &value);
+                    return;
+                }
+                self.lane_names[lane] = value;
+                self.error.clear();
+            },
+            .CustomCommitModel | .CustomTitleModel => {
+                r := helper_route(&value, &u8[][]);
+                if (value.len() == 0) || !model_only(&r.model) {
+                    self.fail_edit(id, "Use a model-only route, not an external agent loop.", &value);
+                    return;
+                }
+                self.error.clear();
+                kind := if id == SettingId::CustomCommitModel { HelperKind::Commit } else { HelperKind::Title };
+                out.push(.SetHelperModel(HelperChange { kind: kind, value: route_label(&r) }));
+            },
+            .HorizontalMargin => { self.number_edit(id, &value, 0, 40, "horizontal_margin", out); },
+            .ComposerHeight => { self.number_edit(id, &value, 3, 30, "composer_max_height", out); },
+            .RecentDirectories => { self.number_edit(id, &value, 0, 20, "recent_directory_limit", out); },
+            .CaptureMultiframeFps => { self.number_edit(id, &value, 1, 10, "capture.multiframe_fps", out); },
+            .CaptureMultiframeMaxFrames => { self.number_edit(id, &value, 2, 16, "capture.multiframe_max_frames", out); },
+            .CaptureTargetWorkspace => { out.push(config("capture.target_workspace", &value)); },
+            .CaptureScreenshotDir => { out.push(config("capture.screenshot_dir", &value)); },
+            .CaptureContextFile => { out.push(config("capture.context_file", &value)); },
+            .CaptureContextCommand => { out.push(config("capture.context_command", &value)); },
+            .UserLabel | .AssistantLabel => {
+                if value.len() == 0 {
+                    self.fail_edit(id, "A name can't be empty.", "");
+                    return;
+                }
+                self.error.clear();
+                out.push(config(if id == SettingId::UserLabel { "user_label" } else { "assistant_label" }, &value));
+            },
+            .UserLabelColour | .UserMessageColour | .AssistantLabelColour | .AssistantMessageColour => {
+                hex := if value.starts_with("#") { value.copy() } else { cat(&["#".bytes(), &value]) };
+                if tui_term::parse_hex_color(&hex).is_none() {
+                    self.fail_edit(id, "Use a hex colour such as #4aa3ff.", &value);
+                    return;
+                }
+                self.error.clear();
+                out.push(config(colour_key(id), &lower(&hex)));
+            },
+            _ => {}
+        }
+    }
+
+    // Pasted text goes to the field being edited. On a secret or replaceable-key row it opens
+    // masked editing directly, so a pasted key never lands in the plain-text search box.
+    pub fn paste(&mut self, text: &[u8], now_ms: u64) {
+        multiline := self.editing && ((self.edit_id == SettingId::ProviderHeaders) || (self.edit_id == SettingId::ProviderModelBody) || (self.edit_id == SettingId::ProviderModelVariants));
+        mut piece := u8[];
+        if multiline {
+            for c in text {
+                if (c == 10) || (c == 13) {
+                    piece.push(32);
+                } else {
+                    piece.push(c);
+                }
+            }
+        } else {
+            for l in text.lines() {
+                piece = l.trim_end().copy();
+                break;
+            }
+        }
+        if self.editing {
+            self.edit.append(&piece);
+            return;
+        }
+        rows := self.rows(now_ms);
+        at := self.selected_row(&rows);
+        if at != NONE {
+            r := &rows[at];
+            secret := match &r.control { .Secret(_) => true, _ => false };
+            if secret || opens_key_replace(&self.values, r.id) {
+                self.remove_armed = false;
+                self.redeem_armed = false;
+                self.start_edit(r.id, &piece);
+                return;
+            }
+        }
+        self.query.append(&piece);
+        self.selected = 0;
+        self.scroll = 0;
+    }
+
+    pub fn handle_key(&mut self, k: &tui_term::KeyEvent, now_ms: u64) -> SettingsAction[] {
+        mut out := SettingsAction[];
+        if k.kind == .Release {
+            return out;
+        }
+        rows := self.rows(now_ms);
+        ctrl := (k.mods & tui_term::MOD_CTRL) != 0;
+        if self.editing {
+            match k.code {
+                .Esc => {
+                    self.editing = false;
+                    self.edit.clear();
+                    self.error.clear();
+                },
+                .Enter => { self.commit_edit(&mut out); },
+                .Backspace => { pop_char(&mut self.edit); },
+                .Char(c) => {
+                    if plain(k) {
+                        tui_term::push_utf8(&mut self.edit, c);
+                    }
+                },
+                _ => {}
+            }
+            return out;
+        }
+        if self.list {
+            mut found := NONE;
+            for i, r in &rows {
+                if r.id == self.list_id {
+                    found = i;
+                }
+            }
+            n := if found == NONE { 0 } else { match &rows[found].control { .Choice(c) => c.options.len(), _ => 0 } };
+            if n == 0 {
+                self.list = false;
+                return out;
+            }
+            match k.code {
+                .Esc => { self.list = false; },
+                .Up => { self.list_at = self.list_at.max(1) - 1; },
+                .Down => { self.list_at = (self.list_at + 1).min(n - 1); },
+                .Home => { self.list_at = 0; },
+                .End => { self.list_at = n - 1; },
+                .Enter => { self.choose(&rows[found], self.list_at, now_ms, &mut out); },
+                .Char(c) => {
+                    if c == 32 {
+                        self.choose(&rows[found], self.list_at, now_ms, &mut out);
+                    }
+                },
+                _ => {}
+            }
+            return out;
+        }
+        match k.code {
+            .Esc => {
+                if self.query.len() != 0 {
+                    self.query.clear();
+                    self.selected = 0;
+                    self.scroll = 0;
+                } else if self.editor.open {
+                    self.provider_action(.ProviderBack, &mut out);
+                } else if self.open_lane != NONE {
+                    self.close_lane();
+                } else {
+                    self.close(false, &mut out);
+                }
+            },
+            .Delete => { self.remove_twice(&rows, &mut out); },
+            .Up => { self.move_selection(&rows, -1); },
+            .Down => { self.move_selection(&rows, 1); },
+            .Home => { self.selected = 0; },
+            .End => { self.move_selection(&rows, 1000000); },
+            .Tab | .PageDown => { self.set_section(self.section + 1); },
+            .BackTab | .PageUp => { self.set_section(self.section + SECTIONS - 1); },
+            .Left | .Right => {
+                at := self.selected_row(&rows);
+                if (at != NONE) && rows[at].enabled {
+                    forward := k.code == .Right;
+                    index := SettingsScreen::step(&rows[at], forward, false);
+                    if index != NONE {
+                        self.choose(&rows[at], index, now_ms, &mut out);
+                    } else if forward {
+                        match &rows[at].control {
+                            .Action(_) => { self.activate(&rows[at], now_ms, &mut out); },
+                            _ => {}
+                        }
+                    }
+                }
+            },
+            .Enter => {
+                at := self.selected_row(&rows);
+                if at != NONE {
+                    self.activate(&rows[at], now_ms, &mut out);
+                }
+            },
+            .Backspace => {
+                if self.query.len() == 0 {
+                    self.remove_twice(&rows, &mut out);
+                } else {
+                    pop_char(&mut self.query);
+                    self.selected = 0;
+                    self.scroll = 0;
+                }
+            },
+            .Char(c) => {
+                if ctrl && (c == 99) {
+                    self.close(true, &mut out);
+                } else if (c == 32) && (self.query.len() == 0) {
+                    at := self.selected_row(&rows);
+                    if at != NONE {
+                        self.activate(&rows[at], now_ms, &mut out);
+                    }
+                } else if plain(k) {
+                    tui_term::push_utf8(&mut self.query, c);
+                    self.selected = 0;
+                    self.scroll = 0;
+                    self.error.clear();
+                }
+            },
+            _ => {}
+        }
+        return out;
+    }
+
+    // Wheel moves the selection; a left press on `hit` (an index into `hits`) clicks. Hover
+    // comes from the frame's hover target when the screen is drawn.
+    pub fn handle_mouse(&mut self, ev: &tui_term::MouseEvent, hit: u32?, now_ms: u64) -> SettingsAction[] {
+        mut out := SettingsAction[];
+        rows := self.rows(now_ms);
+        match ev.kind {
+            .ScrollUp => { self.move_selection(&rows, -1); },
+            .ScrollDown => { self.move_selection(&rows, 1); },
+            .Down => {
+                if ev.button == .Left {
+                    target := self.target_of(hit);
+                    self.click(target, &rows, now_ms, &mut out);
+                }
+            },
+            _ => {}
+        }
+        return out;
+    }
+
+    fn target_of(&self, hit: u32?) -> Target? {
+        match &hit {
+            Some(i) => {
+                if i.u64() < self.hits.len() {
+                    return Some(self.hits[i.u64()].target);
+                }
+                return None;
+            },
+            None => { return None; }
+        }
+    }
+
+    fn step_click(&mut self, rows: &SettingRow[], visible: &u64[], i: u64, forward: bool, now_ms: u64, out: &mut SettingsAction[]) {
+        self.selected = i;
+        if i < visible.len() {
+            r := &rows[visible[i]];
+            index := SettingsScreen::step(r, forward, false);
+            if index != NONE {
+                self.choose(r, index, now_ms, out);
+            }
+        }
+    }
+
+    fn editing_row(&self, rows: &SettingRow[], index: u64) -> bool {
+        visible := self.visible(rows);
+        return self.editing && (index < visible.len()) && (rows[visible[index]].id == self.edit_id);
+    }
+
+    fn click(&mut self, target: Target?, rows: &SettingRow[], now_ms: u64, out: &mut SettingsAction[]) {
+        // Clicking away from the field being edited saves it, like a blur.
+        if self.editing {
+            mut inside := false;
+            match &target {
+                Some(t) => {
+                    match t {
+                        .Value(i) => { inside = self.editing_row(rows, i); },
+                        _ => {}
+                    }
+                },
+                None => {}
+            }
+            if !inside {
+                self.commit_edit(out);
+                return;
+            }
+        }
+        visible := self.visible(rows);
+        list_open := self.list;
+        list_id := self.list_id;
+        self.list = false;
+        let Some(t) = target else {
+            return;
+        };
+        match t {
+            .Close => { self.close(false, out); },
+            .Section(section) => { self.set_section(section); },
+            .ListOption(option) => {
+                if list_open {
+                    for r in rows {
+                        if r.id == list_id {
+                            self.choose(r, option, now_ms, out);
+                        }
+                    }
+                }
+            },
+            .Row(i) => {
+                self.selected = i;
+                self.error.clear();
+                if i < visible.len() {
+                    r := &rows[visible[i]];
+                    match &r.control {
+                        .Action(_) => { self.activate(r, now_ms, out); },
+                        _ => {}
+                    }
+                }
+            },
+            .Option(o) => {
+                self.selected = o.row;
+                if o.row < visible.len() {
+                    self.choose(&rows[visible[o.row]], o.option, now_ms, out);
+                }
+            },
+            .Previous(i) => { self.step_click(rows, &visible, i, false, now_ms, out); },
+            .Next(i) => { self.step_click(rows, &visible, i, true, now_ms, out); },
+            .Value(i) => {
+                self.selected = i;
+                if i >= visible.len() {
+                    return;
+                }
+                r := &rows[visible[i]];
+                // A second click on an open list's value closes it.
+                if (list_open && (list_id == r.id)) || self.editing_row(rows, i) {
+                    return;
+                }
+                self.activate(r, now_ms, out);
+            }
+        }
+    }
+
+    // ---- drawing ----
+
+    // The hit index (into `hits`) of the hovered target after a redraw.
+    fn hit_of(&self, target: Target?) -> u32? {
+        let Some(t) = target else {
+            return None;
+        };
+        mut i := self.hits.len();
+        while i > 0 {
+            i -= 1;
+            if self.hits[i].target == t {
+                return Some(i.u32());
+            }
+        }
+        return None;
+    }
+
+    // Draws the whole screen. `hover` indexes the hits of the previous frame (the frame's hover
+    // target); the result is the same target's index among the new hits.
+    pub fn render(&mut self, grid: &mut tui_term::CellGrid, hover: u32?, notice: &[u8], now_ms: u64) -> u32? {
+        hovered := self.target_of(hover);
+        self.hits.clear();
+        rows := self.rows(now_ms);
+        visible := self.visible(&rows);
+        cols := grid.cols();
+        full_h := grid.rows();
+        grid.fill(0, 0, cols, full_h, tui_term::PLAIN);
+        grid.next.cursor.visible = false;
+        width := cols.min(MAX_WIDTH);
+        margin: u16 = if width >= 48 { 2 } else { 0 };
+        sidebar_need: u64 = if width >= 60 { SECTIONS * 2 - 1 } else { 0 };
+        rows_need: u64 = if visible.len() == 0 { 0 } else { 2 + visible.len() * 2 - 1 };
+        height := (BODY_CHROME.u64() + sidebar_need.max(rows_need)).min(MAX_HEIGHT.u64()).min(full_h.u64()).u16();
+        area := tui_state::Rect { x: (cols - width) / 2 + margin, y: (full_h - height) / 2, w: width - margin * 2, h: height };
+        right := area.x + area.w;
+        if (area.w < 20) || (area.h < MIN_HEIGHT) {
+            put(grid, area.x, area.y, cols, "Settings need a larger window · Esc to close", tui_term::fg(tui_term::SETTINGS_MUTED));
+            return None;
+        }
+        self.selected = self.selected.min(visible.len().max(1) - 1);
+
+        // Header: title, search, close.
+        header_y := area.y + 1;
+        title := cat(&[self.values.icons.settings().bytes(), " Settings".bytes()]);
+        x := put(grid, area.x, header_y, right, &title, bold(tui_term::WHITE));
+        close := " ✕ Close ";
+        close_w := tui_term::text_width(close.bytes()).u16();
+        close_x := right - close_w.min(right);
+        close_style := if hov(&hovered, Target::Close) { st(tui_term::BLACK, tui_term::WHITE, 0) } else { tui_term::fg(tui_term::SETTINGS_MUTED) };
+        put(grid, close_x, header_y, right, close, close_style);
+        self.push_hit(close_x, header_y, close_w, .Close);
+        search_right := close_x.max(2) - 2;
+        search_w := (search_right.max(x + 3) - (x + 3)).min(34);
+        if search_w >= 12 {
+            search_x := search_right - search_w;
+            grid.fill(search_x, header_y, search_w, 1, st(tui_term::RESET, tui_term::SETTINGS_PANEL, 0));
+            if self.query.len() == 0 {
+                put(grid, search_x + 1, header_y, search_right, "⌕ Type to search", st(tui_term::SETTINGS_MUTED, tui_term::SETTINGS_PANEL, 0));
+            } else {
+                put(grid, search_x + 1, header_y, search_right, &cat(&["⌕ ".bytes(), &self.query, "▏".bytes()]), st(tui_term::WHITE, tui_term::SETTINGS_PANEL, 0));
+            }
+        }
+        rule_y := header_y + 1;
+        put(grid, area.x, rule_y, right, &repeat("─", area.w.u64()), tui_term::fg(tui_term::SETTINGS_RULE));
+
+        // The description and the keys take the bottom, with a blank row between them.
+        footer_y := area.y + area.h - 1;
+        description_y := footer_y - 4;
+        body := tui_state::Rect { x: area.x, y: rule_y + 2, w: area.w, h: description_y.max(rule_y + 3) - (rule_y + 3) };
+
+        sidebar: u16 = if area.w >= 60 { SIDEBAR_WIDTH } else { 0 };
+        if sidebar > 0 {
+            spacing: u16 = if body.h.u64() >= SECTIONS * 2 - 1 { 2 } else { 1 };
+            for index in SECTIONS {
+                y := body.y + index.u16() * spacing;
+                if y >= body.y + body.h {
+                    break;
+                }
+                current := (self.query.len() == 0) && (index == self.section);
+                mut marker := "  ";
+                mut style := tui_term::fg(tui_term::GRAY);
+                if current {
+                    marker = "▌ ";
+                    style = st(tui_term::BORG_ORANGE, tui_term::SETTINGS_ROW_SELECTED, tui_term::ATTR_BOLD);
+                } else if hov(&hovered, Target::Section(index)) {
+                    style = st(tui_term::WHITE, tui_term::SETTINGS_PANEL, 0);
+                }
+                grid.fill(body.x, y, sidebar, 1, style);
+                put(grid, body.x, y, body.x + sidebar, &cat(&[marker.bytes(), section_label(index).bytes()]), style);
+                self.push_hit(body.x, y, sidebar, .Section(index));
+            }
+        }
+        indent: u16 = if sidebar > 0 { sidebar + 3 } else { 0 };
+        content := tui_state::Rect { x: body.x + indent, y: body.y, w: body.w - indent.min(body.w), h: body.h };
+        content_right := content.x + content.w;
+
+        // Heading.
+        if self.query.len() == 0 {
+            page := (self.section == SECTION_PROVIDERS) && (self.open_lane != NONE);
+            mut heading := txt(section_label(self.section));
+            if page {
+                heading.append(" › ");
+                heading.append(lane_label(self.open_lane));
+            }
+            hx := put(grid, content.x + 2, content.y, content_right, &heading, bold(tui_term::WHITE));
+            if !page {
+                put(grid, hx + 2, content.y, content_right, section_summary(self.section).bytes(), tui_term::fg(tui_term::SETTINGS_MUTED));
+            }
+        } else {
+            heading := if visible.len() == 0 {
+                cat(&["Nothing matches “".bytes(), self.query.trim(), "”".bytes()])
+            } else if visible.len() == 1 {
+                txt("1 setting")
+            } else {
+                cat(&[&dec(visible.len()), " settings".bytes()])
+            };
+            put(grid, content.x + 2, content.y, content_right, &heading, bold(tui_term::WHITE));
+        }
+
+        // Rows, scrolled to keep the selection in view.
+        list := tui_state::Rect { x: content.x, y: content.y + 2, w: content.w, h: content.h.max(2) - 2 };
+        list_right := list.x + list.w;
+        spacing: u64 = if list.h.u64() >= (visible.len() * 2).max(1) - 1 { 2 } else { 1 };
+        capacity := ((list.h.u64() + spacing - 1) / spacing).max(1);
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + capacity {
+            self.scroll = self.selected + 1 - capacity;
+        }
+        self.scroll = self.scroll.min(visible.len().max(capacity) - capacity);
+        mut list_anchor := NONE;
+        mut list_y: u16 = 0;
+        mut caret: tui_term::CursorState? = None;
+        mut slot: u64 = 0;
+        while (slot < capacity) && (self.scroll + slot < visible.len()) {
+            index := self.scroll + slot;
+            r := &rows[visible[index]];
+            y := list.y + (slot * spacing).u16();
+            selected := index == self.selected;
+            if selected {
+                grid.fill(list.x, y, list.w, 1, st(tui_term::RESET, tui_term::SETTINGS_ROW_SELECTED, 0));
+            }
+            self.push_hit(list.x, y, list.w, .Row(index));
+            label_style := if !r.enabled { tui_term::fg(tui_term::DARK_GRAY) } else if selected { bold(tui_term::WHITE) } else { tui_term::fg(tui_term::GRAY) };
+            lx := put(grid, list.x, y, list_right, if selected { "▌ " } else { "  " }, tui_term::fg(tui_term::BORG_ORANGE));
+            mut label := r.label.copy();
+            if self.query.len() != 0 {
+                label.append("  ");
+            }
+            after := put(grid, lx, y, list_right, &label, label_style);
+            if self.query.len() != 0 {
+                put(grid, after, y, list_right, section_label(r.section).bytes(), tui_term::fg(tui_term::DARK_GRAY));
+            }
+            control_right := list_right.max(1) - 1;
+            control_left := (list.x + 28).min(control_right);
+            editing := self.editing && (self.edit_id == r.id);
+            match self.render_control(grid, r, index, y, control_left, control_right, editing, &hovered) {
+                Some(c) => { caret = Some(c); },
+                None => {}
+            }
+            if self.list && (self.list_id == r.id) {
+                list_anchor = visible[index];
+                list_y = y;
+            }
+            slot += 1;
+        }
+        more := visible.len() > self.scroll + capacity;
+
+        // The focused row's description, under a rule that carries the overflow marker.
+        put(grid, content.x, description_y, content_right, &repeat("─", content.w.u64()), tui_term::fg(tui_term::SETTINGS_RULE_SOFT));
+        if more {
+            put(grid, content_right.max(8) - 8, description_y, content_right, "↓ more", tui_term::fg(tui_term::DARK_GRAY));
+        }
+        at := self.selected_row(&rows);
+        (description, description_style) := if self.error.len() != 0 {
+            (self.error.copy(), tui_term::fg(tui_term::LIGHT_RED))
+        } else if self.editing {
+            (txt("Type, then Enter to save · Esc to cancel"), tui_term::fg(tui_term::GRAY))
+        } else if at != NONE {
+            (rows[at].description.copy(), tui_term::fg(tui_term::GRAY))
+        } else {
+            (u8[], tui_term::fg(tui_term::GRAY))
+        };
+        lines := wrap(&description, (content.w.max(2) - 2).u64());
+        band := (footer_y.max(description_y + 1) - (description_y + 1)).u64();
+        room := if lines.len() > band.max(1) - 1 { band } else { band.max(1) - 1 };
+        truncated := lines.len() > room;
+        for i in lines.len().min(room) {
+            text := if truncated && (i + 1 == room) { cat(&[&first_chars(&lines[i], (content.w.max(3) - 3).u64()), "…".bytes()]) } else { lines[i].copy() };
+            put(grid, content.x + 2, description_y + 1 + i.u16(), content_right, &text, description_style);
+        }
+
+        // Keys on the left, the latest confirmation or error on the right.
+        removable_row := (at != NONE) && !is_remove_active(rows[at].id) && self.removal_of(rows[at].id).is_some();
+        keys := if self.editing {
+            options(&["Enter save", "Esc cancel"])
+        } else if self.list {
+            options(&["↑↓ choose", "Enter select", "Esc close list"])
+        } else if self.query.len() != 0 {
+            options(&["↑↓ move", "←→ change", "Enter select", "Esc clear search"])
+        } else if self.blocks_close() {
+            options(&["↑↓ move", "Enter select", "Tab next section", "Esc back · Ctrl+C quit"])
+        } else if removable_row {
+            options(&["↑↓ move", "Enter select", "Del remove", "Tab next section", "Esc close"])
+        } else {
+            options(&["↑↓ move", "←→ change", "Enter select", "Tab next section", "type to search", "Esc close"])
+        };
+        error := notice_is_error(notice);
+        shown_notice := if notice.len() == 0 { u8[] } else { cat(&[either(error, "✗ ", "✓ ").bytes(), notice]) };
+        notice_w := if shown_notice.len() == 0 { 0 } else { tui_term::text_width(&shown_notice) + 3 };
+        mut shown := keys;
+        while (shown.len() > 1) && (tui_term::text_width(&join(&shown, " · ")) + notice_w > area.w.u64()) {
+            shown.remove(shown.len() - 2);
+        }
+        keys_end := put(grid, area.x, footer_y, right, &join(&shown, " · "), tui_term::fg(tui_term::DARK_GRAY));
+        if shown_notice.len() != 0 {
+            room_w := right.max(keys_end + 3) - (keys_end + 3);
+            if room_w > 8 {
+                text := fit(&shown_notice, room_w.u64());
+                nx := right - tui_term::text_width(&text).u16();
+                put(grid, nx, footer_y, right, &text, tui_term::fg(if error { tui_term::LIGHT_RED } else { tui_term::LIGHT_GREEN }));
+            }
+        }
+        if list_anchor != NONE {
+            self.render_list(grid, &rows[list_anchor], list_y, list, area.y + area.h - 1, &hovered);
+        }
+        match caret {
+            Some(c) => { grid.next.cursor = c; },
+            None => {}
+        }
+        return self.hit_of(hovered);
+    }
+
+    fn push_hit(&mut self, x: u16, y: u16, w: u16, target: Target) {
+        self.hits.push(Hit { rect: tui_state::Rect { x: x, y: y, w: w, h: 1 }, target: target });
+    }
+
+    fn render_control(&mut self, grid: &mut tui_term::CellGrid, r: &SettingRow, index: u64, y: u16, left: u16, right: u16, editing: bool, hovered: &(Target?)) -> tui_term::CursorState? {
+        enabled := r.enabled;
+        match &r.control {
+            .Choice(c) => {
+                mut segments: u64 = 0;
+                for o in &c.options {
+                    segments += tui_term::text_width(o) + 2;
+                }
+                segments += c.options.len().max(1) - 1;
+                room := (right - left.min(right)).u64();
+                if (c.options.len().u64() <= MAX_SEGMENTS) && (segments <= room) {
+                    mut x := right - segments.u16();
+                    for j, o in &c.options {
+                        text := cat(&[" ".bytes(), o, " ".bytes()]);
+                        w := tui_term::text_width(&text).u16();
+                        target := Target::Option(OptionAt { row: index, option: j });
+                        style := segment_style(enabled && !c.disabled[j], c.selected == j, hov(hovered, target));
+                        put(grid, x, y, right, &text, style);
+                        self.push_hit(x, y, w, target);
+                        x += w + 1;
+                    }
+                } else {
+                    current := if c.selected < c.options.len() { c.options[c.selected].copy() } else { txt("Choose") };
+                    value := cat(&[" ".bytes(), &current, " ▾ ".bytes()]);
+                    w := tui_term::text_width(&value).u16();
+                    start := right.max(w + 4) - (w + 4);
+                    put(grid, start, y, right, "‹ ", arrow_style(enabled, hov(hovered, Target::Previous(index))));
+                    self.push_hit(start, y, 2, .Previous(index));
+                    put(grid, start + 2, y, right, &value, segment_style(enabled, c.selected != NONE, hov(hovered, Target::Value(index))));
+                    self.push_hit(start + 2, y, w, .Value(index));
+                    put(grid, start + 2 + w, y, right + 1, " ›", arrow_style(enabled, hov(hovered, Target::Next(index))));
+                    self.push_hit(start + 2 + w, y, 2, .Next(index));
+                }
+                return None;
+            },
+            .Action(value) => {
+                if editing {
+                    // Replacing a login's key: a masked field.
+                    dots := masked(self.edit.char_count());
+                    display := if dots.len() == 0 { txt(" Paste new key… ") } else { cat(&[" ".bytes(), &dots, " ".bytes()]) };
+                    w := tui_term::text_width(&display).max(18).min((right - left.min(right)).u64()).u16();
+                    start := (right.max(w) - w).max(left);
+                    style := if dots.len() == 0 { st(tui_term::GRAY, tui_term::SETTINGS_SEGMENT_HOVER, 0) } else { st(tui_term::WHITE, tui_term::SETTINGS_SEGMENT_HOVER, 0) };
+                    grid.fill(start, y, right - start, 1, style);
+                    put(grid, start, y, right, &display, style);
+                    return Some(tui_term::CursorState { x: (start + 1 + tui_term::text_width(&dots).u16()).min(right), y: y, visible: true });
+                }
+                text := cat(&[value, "  ›".bytes()]);
+                start := (right.max(tui_term::text_width(&text).u16()) - tui_term::text_width(&text).u16()).max(left);
+                style := if self.armed_remove() == Some(r.id) {
+                    bold(tui_term::LIGHT_RED)
+                } else if hov(hovered, Target::Row(index)) {
+                    bold(tui_term::BORG_ORANGE)
+                } else {
+                    tui_term::fg(tui_term::GRAY)
+                };
+                put(grid, start, y, right, &text, style);
+                return None;
+            },
+            _ => {}
+        }
+        // Text, Colour and Secret fields.
+        mut value := u8[];
+        mut secret := false;
+        mut swatch := false;
+        match &r.control {
+            .Text(v) => { value = v.copy(); },
+            .Colour(v) => {
+                value = v.copy();
+                swatch = true;
+            },
+            .Secret(v) => {
+                value = v.copy();
+                secret = true;
+            },
+            _ => {}
+        }
+        shown := if value.len() == 0 {
+            match r.id { .LaneSaveKey(_) => txt("Paste key"), _ => txt("Not set") }
+        } else if secret {
+            txt("••••••••")
+        } else {
+            value.copy()
+        };
+        typed := if secret { masked(self.edit.char_count()) } else { self.edit.copy() };
+        // While a colour is typed, the swatch previews it once it parses.
+        mut colour := tui_term::parse_hex_color(&value) ?? tui_term::WHITE;
+        if swatch && editing {
+            hex := if self.edit.starts_with("#") { self.edit.copy() } else { cat(&["#".bytes(), &self.edit]) };
+            colour = tui_term::parse_hex_color(&hex) ?? colour;
+        }
+        (text, style) := if editing {
+            (cat(&[" ".bytes(), &typed, " ".bytes()]), st(tui_term::WHITE, tui_term::SETTINGS_SEGMENT_HOVER, 0))
+        } else {
+            (cat(&[" ".bytes(), &shown, " ✎ ".bytes()]), segment_style(enabled, false, hov(hovered, Target::Value(index))))
+        };
+        field_w := tui_term::text_width(&text).max(16).u16();
+        swatch_w: u16 = if swatch { 3 } else { 0 };
+        start := (right.max(field_w + swatch_w) - (field_w + swatch_w)).max(left);
+        if swatch {
+            put(grid, start, y, right, "██ ", tui_term::fg(colour));
+        }
+        field_x := start + swatch_w;
+        field_w2 := right.max(field_x) - field_x;
+        grid.fill(field_x, y, field_w2, 1, style);
+        put(grid, field_x, y, right, &text, style);
+        self.push_hit(field_x, y, field_w2, .Value(index));
+        if editing {
+            return Some(tui_term::CursorState { x: (field_x + 1 + tui_term::text_width(&typed).u16()).min(right), y: y, visible: true });
+        }
+        return None;
+    }
+
+    fn render_list(&mut self, grid: &mut tui_term::CellGrid, r: &SettingRow, y: u16, list: tui_state::Rect, bottom: u16, hovered: &(Target?)) {
+        let Control::Choice(c) = &r.control else {
+            return;
+        };
+        mut width: u64 = 10;
+        for o in &c.options {
+            width = width.max(tui_term::text_width(o) + 6);
+        }
+        w := width.max(18).min(list.w.u64()).u16();
+        x := (list.x + list.w).max(w + 1) - (w + 1);
+        below := bottom.max(y + 1) - (y + 1);
+        above := y.max(list.y) - list.y;
+        height := (c.options.len() + 2).min(below.max(above).u64()).u16();
+        if height < 3 {
+            return;
+        }
+        top := if below >= height { y + 1 } else { y - height };
+        grid.fill(x, top, w, height, st(tui_term::RESET, tui_term::SETTINGS_LIST_PANEL, 0));
+        capacity := (height - 2).u64();
+        first := self.list_at.max(capacity - 1) - (capacity - 1);
+        mut slot: u64 = 0;
+        while (slot < capacity) && (first + slot < c.options.len()) {
+            option := first + slot;
+            line_y := top + 1 + slot.u16();
+            cell_x := x + 1;
+            cell_w := w - 2;
+            target := Target::ListOption(option);
+            style := if c.disabled[option] {
+                st(tui_term::DARK_GRAY, tui_term::SETTINGS_LIST_PANEL, 0)
+            } else if (option == self.list_at) || (hov(hovered, target)) {
+                st(tui_term::BLACK, tui_term::BORG_ORANGE, 0)
+            } else {
+                st(tui_term::GRAY, tui_term::SETTINGS_LIST_PANEL, 0)
+            };
+            grid.fill(cell_x, line_y, cell_w, 1, style);
+            mark := if c.selected == option { "✓ " } else { "  " };
+            put(grid, cell_x + 1, line_y, cell_x + cell_w, &cat(&[mark.bytes(), &c.options[option]]), style);
+            self.push_hit(cell_x, line_y, cell_w, target);
+            slot += 1;
+        }
+    }
+}
+
+fn hov(hovered: &(Target?), target: Target) -> bool {
+    match hovered {
+        Some(t) => { return t.* == target; },
+        None => { return false; }
+    }
+}
+
+fn is_remove_active(id: SettingId) -> bool {
+    match id {
+        .LaneRemoveActive(_) => { return true; },
+        _ => { return false; }
+    }
+}
+
+fn st(fg: tui_term::Color, bg: tui_term::Color, attrs: u16) -> tui_term::Style {
+    return tui_term::Style { fg: fg, bg: bg, attrs: attrs };
+}
+
+fn bold(c: tui_term::Color) -> tui_term::Style {
+    return tui_term::fg_attrs(c, tui_term::ATTR_BOLD);
+}
+
+fn segment_style(enabled: bool, selected: bool, hovered: bool) -> tui_term::Style {
+    if !enabled {
+        return if selected { st(tui_term::GRAY, tui_term::SETTINGS_SEGMENT, 0) } else { st(tui_term::DARK_GRAY, tui_term::SETTINGS_PANEL, 0) };
+    }
+    if selected {
+        return st(tui_term::BLACK, tui_term::BORG_ORANGE, tui_term::ATTR_BOLD);
+    }
+    if hovered {
+        return st(tui_term::WHITE, tui_term::SETTINGS_SEGMENT_HOVER, 0);
+    }
+    return st(tui_term::GRAY, tui_term::SETTINGS_SEGMENT, 0);
+}
+
+fn arrow_style(enabled: bool, hovered: bool) -> tui_term::Style {
+    if !enabled {
+        return tui_term::fg(tui_term::DARK_GRAY);
+    }
+    return if hovered { bold(tui_term::WHITE) } else { tui_term::fg(tui_term::SETTINGS_MUTED) };
+}
+
+// Text at (x, y) clipped before `right`; a style without a background keeps the one painted
+// there (the selected row's band). Returns the column after the text.
+fn put(grid: &mut tui_term::CellGrid, x: u16, y: u16, right: u16, text: &[u8], style: tui_term::Style) -> u16 {
+    if (x >= right) || (x >= grid.cols()) || (y >= grid.rows()) {
+        return x;
+    }
+    mut s := style;
+    if s.bg == tui_term::RESET {
+        s.bg = grid.get(x, y).bg;
+    }
+    return grid.put_text(x, y, right, text, s);
+}
+
+fn repeat(piece: &str, n: u64) -> u8[] {
+    mut out := u8[];
+    for _ in n {
+        out.append(piece);
+    }
+    return out;
+}
+
+// The first `n` characters of `s`.
+fn first_chars(s: &[u8], n: u64) -> u8[] {
+    mut i: u64 = 0;
+    mut k: u64 = 0;
+    while (i < s.len()) && (k < n) {
+        i += tui_term::decode_utf8(s, i).len.max(1);
+        k += 1;
+    }
+    return s[0..i.min(s.len())].copy();
+}
+
+// `s` cut to `w` cells, ending in `…` when cut.
+fn fit(s: &[u8], w: u64) -> u8[] {
+    if tui_term::text_width(s) <= w {
+        return s.copy();
+    }
+    mut out := u8[];
+    mut used: u64 = 0;
+    mut i: u64 = 0;
+    while i < s.len() {
+        d := tui_term::decode_utf8(s, i);
+        step := d.len.max(1);
+        cw := tui_term::char_width(d.cp);
+        if used + cw + 1 > w {
+            break;
+        }
+        out.append(s[i..(i + step).min(s.len())]);
+        used += cw;
+        i += step;
+    }
+    out.append("…");
+    return out;
+}
+
+// Words wrapped to `width` cells; a word longer than a line is split.
+fn wrap(text: &[u8], width: u64) -> u8[][] {
+    w := width.max(1);
+    mut lines := u8[][];
+    mut line := u8[];
+    mut line_w: u64 = 0;
+    for word in text.split_whitespace() {
+        mut piece := word.copy();
+        mut pw := tui_term::text_width(&piece);
+        if (line_w != 0) && (line_w + 1 + pw > w) {
+            lines.push(line.replace(u8[]));
+            line_w = 0;
+        }
+        while pw > w {
+            head := first_cells(&piece, w);
+            if line_w != 0 {
+                lines.push(line.replace(u8[]));
+                line_w = 0;
+            }
+            lines.push(head.copy());
+            piece = piece[head.len()..piece.len()].copy();
+            pw = tui_term::text_width(&piece);
+        }
+        if line_w != 0 {
+            line.push(32);
+            line_w += 1;
+        }
+        line.append(&piece);
+        line_w += pw;
+    }
+    if line.len() != 0 {
+        lines.push(line);
+    }
+    return lines;
+}
+
+fn first_cells(s: &[u8], w: u64) -> u8[] {
+    mut used: u64 = 0;
+    mut i: u64 = 0;
+    while i < s.len() {
+        d := tui_term::decode_utf8(s, i);
+        cw := tui_term::char_width(d.cp);
+        if (used + cw > w) && (i != 0) {
+            break;
+        }
+        used += cw;
+        i += d.len.max(1);
+    }
+    return s[0..i.min(s.len())].copy();
+}
+
+// A notice reads as an error by its first word.
+fn notice_is_error(notice: &[u8]) -> bool {
+    l := lower(notice.trim());
+    for prefix in ["could not ", "failed ", "cannot ", "error", "invalid ", "paste ", "no "] {
+        if l.starts_with(prefix) {
+            return true;
+        }
+    }
+    return false;
+}

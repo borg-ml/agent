@@ -82,7 +82,9 @@ pub struct ComposerState {
     pub next_image: u32,
     pub next_paste: u32,
     // The dictation button pulses while recording (30 fps only then).
-    pub dictation_pulse: bool
+    pub dictation_pulse: bool,
+    // Checkpointed undo/redo of the text and its tokens.
+    pub undo: ComposerUndo
 }
 
 fn is_continuation(b: u8) -> bool {
@@ -110,7 +112,8 @@ impl ComposerState {
             attachments: Attachment[],
             next_image: 1,
             next_paste: 1,
-            dictation_pulse: false
+            dictation_pulse: false,
+            undo: ComposerUndo::new()
         };
     }
 
@@ -327,6 +330,8 @@ impl ComposerState {
         self.cursor = 0;
         self.markers.clear();
         self.history_index = None;
+        // Undoing past a submission would resurrect a prompt already in the transcript.
+        self.undo = ComposerUndo::new();
         return sent;
     }
 
@@ -382,6 +387,227 @@ impl ComposerState {
         self.markers.clear();
         self.history_index = Some(idx);
     }
+
+    // ---- undo (checkpoint based: the frontend calls `checkpoint` after each edit) ----
+
+    // The text and its tokens; a step refers to each token's attachment by kind and number, in
+    // text order.
+    fn snapshot(&self) -> Snapshot {
+        mut markers := PasteMarker[];
+        mut tokens := TokenRef[];
+        for k, m in &self.markers {
+            a := &self.attachments[m.attachment];
+            markers.push(PasteMarker { start: m.start, end: m.end, attachment: k });
+            tokens.push(TokenRef { kind: a.kind, number: a.number });
+        }
+        return Snapshot { text: self.text.copy(), cursor: self.cursor, markers: markers, tokens: tokens };
+    }
+
+    fn at_baseline(&self) -> bool {
+        b := &self.undo.baseline;
+        if (b.text != self.text) || (b.tokens.len() != self.markers.len()) {
+            return false;
+        }
+        for k, m in &self.markers {
+            a := &self.attachments[m.attachment];
+            if (a.kind != b.tokens[k].kind) || (a.number != b.tokens[k].number) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Commits the composer as an undo step when it differs from the last committed state.
+    pub fn checkpoint(&mut self, kind: EditKind, now_ms: u64) {
+        if self.at_baseline() {
+            return;
+        }
+        for k in self.markers.len() {
+            self.undo.remember(&self.attachments[self.markers[k].attachment]);
+        }
+        snap := self.snapshot();
+        self.undo.commit(snap, kind, now_ms);
+    }
+
+    pub fn checkpoint_discrete(&mut self, now_ms: u64) {
+        self.checkpoint(.Discrete, now_ms);
+    }
+
+    // Ctrl+Z: back to the state before the latest step (uncommitted edits are that step).
+    pub fn undo(&mut self, now_ms: u64) -> bool {
+        self.checkpoint(.Discrete, now_ms);
+        let Some(previous) = self.undo.back.pop() else {
+            return false;
+        };
+        current := self.undo.baseline.replace(previous.dup());
+        self.undo.forward.push(current);
+        self.undo.coalescing = false;
+        self.restore(&previous);
+        return true;
+    }
+
+    // Reapplies the latest undone step; an edit since the undo discards the redo branch.
+    pub fn redo(&mut self, now_ms: u64) -> bool {
+        if !self.at_baseline() {
+            self.checkpoint(.Discrete, now_ms);
+            return false;
+        }
+        let Some(next) = self.undo.forward.pop() else {
+            return false;
+        };
+        current := self.undo.baseline.replace(next.dup());
+        self.undo.back.push(current);
+        self.undo.coalescing = false;
+        self.restore(&next);
+        return true;
+    }
+
+    fn restore(&mut self, snap: &Snapshot) {
+        self.text = snap.text.copy();
+        mut cursor := snap.cursor.min(self.text.len());
+        while (cursor > 0) && (cursor < self.text.len()) && is_continuation(self.text[cursor]) {
+            cursor -= 1;
+        }
+        self.cursor = cursor;
+        self.markers = snap.markers.copy();
+        mut attachments := Attachment[];
+        for t in &snap.tokens {
+            attachments.push(self.undo.recall(t));
+        }
+        self.attachments = attachments;
+        self.history_index = None;
+    }
+
+    // Dictated text at the cursor as an undo step of its own. A space separates it from a word
+    // that ends right before the cursor (the byte before the cursor, not the end of the text).
+    pub fn insert_dictation(&mut self, text: &[u8], now_ms: u64) {
+        if text.len() == 0 {
+            return;
+        }
+        self.checkpoint(.Discrete, now_ms);
+        if (self.cursor > 0) && !is_space(self.text[self.cursor - 1]) && !is_space(text[0]) {
+            self.insert(" ");
+        }
+        self.insert(text);
+        self.checkpoint(.Discrete, now_ms);
+    }
+}
+
+fn is_space(b: u8) -> bool {
+    return (b == 32) || (b == 9) || (b == 10) || (b == 13);
+}
+
+// ---- composer undo ----
+
+// What produced the edit being checkpointed.
+pub enum EditKind: u8 {
+    // A printable non-whitespace character.
+    Typing = 0,
+    // Typed whitespace: it joins the word before it, so the next word starts a new step.
+    WordBreak = 1,
+    // Plain Backspace or Delete.
+    Deleting = 2,
+    // Anything else: pastes, word or line deletion, dictation, recalls, clears.
+    Discrete = 3
+}
+
+impl EditKind {
+    // The kind of typing one character.
+    pub fn of_char(c: u32) -> EditKind {
+        if (c < 128) && is_space(c.u8()) {
+            return .WordBreak;
+        }
+        return .Typing;
+    }
+
+    fn continues(self, next: EditKind) -> bool {
+        return ((self == .Typing) && ((next == .Typing) || (next == .WordBreak)))
+            || ((self == .WordBreak) && (next == .WordBreak))
+            || ((self == .Deleting) && (next == .Deleting));
+    }
+}
+
+pub const UNDO_STEPS: u64 = 200;
+pub const UNDO_COALESCE_MS: u64 = 2000;
+
+struct TokenRef {
+    kind: AttachmentKind,
+    number: u32
+}
+
+struct Snapshot {
+    text: u8[],
+    cursor: u64,
+    markers: PasteMarker[],
+    tokens: TokenRef[]
+}
+
+impl Snapshot {
+    fn dup(&self) -> Snapshot {
+        return Snapshot { text: self.text.copy(), cursor: self.cursor, markers: self.markers.copy(), tokens: self.tokens.copy() };
+    }
+}
+
+// Composer undo/redo: every checkpoint that differs from the last committed state is one step,
+// at most 200 kept; typing and deleting runs within 2 s coalesce, so Ctrl+Z removes a word or a
+// deletion run rather than a character. Steps refer to attachments by number and each attachment
+// is kept once in `pool`, so an image is never copied per step.
+pub struct ComposerUndo {
+    baseline: Snapshot,
+    back: Snapshot[],
+    forward: Snapshot[],
+    // The kind and time of the last checkpoint; a step after undo/redo never coalesces.
+    last: EditKind,
+    last_ms: u64,
+    coalescing: bool,
+    pool: Attachment[]
+}
+
+impl ComposerUndo {
+    pub fn new() -> ComposerUndo {
+        return ComposerUndo {
+            baseline: Snapshot { text: u8[], cursor: 0, markers: PasteMarker[], tokens: TokenRef[] },
+            back: Snapshot[],
+            forward: Snapshot[],
+            last: .Discrete,
+            last_ms: 0,
+            coalescing: false,
+            pool: Attachment[]
+        };
+    }
+
+    fn remember(&mut self, a: &Attachment) {
+        for p in &self.pool {
+            if (p.kind == a.kind) && (p.number == a.number) {
+                return;
+            }
+        }
+        self.pool.push(Attachment { kind: a.kind, number: a.number, data: a.data.copy() });
+    }
+
+    fn recall(&self, t: &TokenRef) -> Attachment {
+        for p in &self.pool {
+            if (p.kind == t.kind) && (p.number == t.number) {
+                return Attachment { kind: p.kind, number: p.number, data: p.data.copy() };
+            }
+        }
+        return Attachment { kind: t.kind, number: t.number, data: u8[] };
+    }
+
+    fn commit(&mut self, snap: Snapshot, kind: EditKind, now_ms: u64) {
+        coalesce := (self.back.len() != 0) && self.coalescing && self.last.continues(kind) && (now_ms.max(self.last_ms) - self.last_ms <= UNDO_COALESCE_MS);
+        previous := self.baseline.replace(snap);
+        if !coalesce {
+            self.back.push(previous);
+            if self.back.len() > UNDO_STEPS {
+                self.back.remove(0);
+            }
+        }
+        self.forward.clear();
+        self.last = kind;
+        self.last_ms = now_ms;
+        self.coalescing = true;
+    }
 }
 
 // ---- overlays and hover ----
@@ -408,7 +634,13 @@ pub enum OverlayModal {
     CommandPalette(Picker),
     PairingQrModal,
     TeamDrawer,
-    HelpModal
+    HelpModal,
+    // Full-screen settings; its state is `tui_widgets::Model.settings`.
+    Settings,
+    // The running sign-in's QR code, link and pasted-code field (`Model.settings.values.sign_in`).
+    SignIn,
+    // Enabling dictation: model, accelerator, icons (`Model.dictation_setup`).
+    DictationSetup
 }
 
 // The overlay stack: the top owns the keyboard and Esc pops it.
@@ -437,7 +669,198 @@ pub enum HoverTarget {
     ToolCard(u64),
     Link(u32),
     Scrollbar,
-    CopyButton(u64)
+    CopyButton(u64),
+    // The composer's microphone button.
+    Dictation,
+    // An index into the settings screen's hit list as last drawn.
+    Settings(u32)
+}
+
+// The microphone button's state: Off is not yet set up here (a click starts the enable flow).
+pub enum DictState: u8 {
+    Off = 0,
+    Idle = 1,
+    Recording = 2,
+    Transcribing = 3,
+    Installing = 4
+}
+
+// Icon glyphs: Nerd Font when the terminal font has them, plain Unicode otherwise.
+pub enum IconStyle: u8 {
+    Unicode = 0,
+    NerdFont = 1
+}
+
+impl IconStyle {
+    pub fn dictation(self) -> &'static str {
+        return if self == .NerdFont { "\u{f036c}" } else { "🎤" };
+    }
+    pub fn settings(self) -> &'static str {
+        return if self == .NerdFont { "\u{f013}" } else { "⚙" };
+    }
+    pub fn search(self) -> &'static str {
+        return if self == .NerdFont { "\u{f002}" } else { "⌕" };
+    }
+    // The set's name followed by its microphone, settings and search glyphs, as the icon
+    // choices show it.
+    pub fn preview(self) -> u8[] {
+        mut out := (if self == .NerdFont { "Nerd Font " } else { "Unicode " }).bytes().copy();
+        out.append(self.dictation());
+        out.push(32);
+        out.append(self.settings());
+        out.push(32);
+        out.append(self.search());
+        return out;
+    }
+}
+
+// The enable-dictation flow: a model, then an accelerator where the platform ships GPU runtimes
+// (Linux and Windows on x86_64), then the icon set.
+pub enum DictationStep: u8 {
+    Model = 0,
+    Accelerator = 1,
+    Icons = 2
+}
+
+pub struct DictationSetup {
+    pub step: DictationStep,
+    pub selected: u64,
+    pub model: u8[],
+    pub accelerator: u8[],
+    // From the mic button recording starts once enabled; from Settings it only configures.
+    pub record: bool,
+    pub gpu: bool,
+    // The icon set in use, highlighted when the icon step opens.
+    pub icons: IconStyle
+}
+
+pub struct DictationChoice {
+    pub model: u8[],
+    pub accelerator: u8[],
+    pub icons: IconStyle,
+    pub record: bool
+}
+
+pub enum DictationSetupResult {
+    Pending,
+    Cancel,
+    Enable(DictationChoice)
+}
+
+fn dictation_models() -> u8[][] {
+    return ["parakeet-v2".bytes().copy(), "parakeet-v3".bytes().copy(), "lightweight".bytes().copy()];
+}
+
+fn dictation_accelerators() -> u8[][] {
+    return ["auto".bytes().copy(), "nvidia".bytes().copy(), "vulkan".bytes().copy()];
+}
+
+impl DictationSetup {
+    // Starts on the current model and icon set.
+    pub fn new(record: bool, gpu: bool, current_model: &[u8], icons: IconStyle) -> DictationSetup {
+        mut selected: u64 = 0;
+        for i, m in &dictation_models() {
+            if m == current_model {
+                selected = i;
+            }
+        }
+        return DictationSetup { step: .Model, selected: selected, model: u8[], accelerator: u8[], record: record, gpu: gpu, icons: icons };
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self.step {
+            .Model => { return "Enable dictation · choose a model"; },
+            .Accelerator => { return "Enable dictation · choose an accelerator"; },
+            .Icons => { return "Choose icon set"; }
+        }
+    }
+
+    pub fn hint(&self) -> &'static str {
+        match self.step {
+            .Model => { return "Local speech-to-text · the model downloads once, then transcription stays on-device"; },
+            .Accelerator => { return "NVIDIA/Vulkan builds run on your GPU; Automatic uses CPU here"; },
+            .Icons => { return "Choose the preview that renders correctly in this terminal"; }
+        }
+    }
+
+    pub fn options(&self) -> u8[][] {
+        match self.step {
+            .Model => {
+                return [
+                    "Parakeet V2 · balanced, recommended (~609 MB)".bytes().copy(),
+                    "Parakeet V3 · newest, most accurate (~644 MB)".bytes().copy(),
+                    "Lightweight · faster CTC decoding (~582 MB)".bytes().copy()
+                ];
+            },
+            .Accelerator => {
+                return [
+                    "Automatic · CPU on this platform".bytes().copy(),
+                    "NVIDIA GPU · CUDA 12 (~891 MB)".bytes().copy(),
+                    "GPU · Vulkan, cross-vendor (~35 MB)".bytes().copy()
+                ];
+            },
+            .Icons => { return [IconStyle::NerdFont.preview(), IconStyle::Unicode.preview()]; }
+        }
+    }
+
+    // Takes option `index` of the current step; the last step enables dictation.
+    pub fn choose(&mut self, index: u64) -> DictationSetupResult {
+        if index >= self.options().len() {
+            return .Pending;
+        }
+        match self.step {
+            .Model => {
+                self.model = dictation_models()[index].copy();
+                if self.gpu {
+                    self.step = .Accelerator;
+                    self.selected = 0;
+                } else {
+                    self.accelerator = "auto".bytes().copy();
+                    self.open_icons();
+                }
+                return .Pending;
+            },
+            .Accelerator => {
+                self.accelerator = dictation_accelerators()[index].copy();
+                self.open_icons();
+                return .Pending;
+            },
+            .Icons => {
+                icons := if index == 0 { IconStyle::NerdFont } else { IconStyle::Unicode };
+                return .Enable(DictationChoice { model: self.model.copy(), accelerator: self.accelerator.copy(), icons: icons, record: self.record });
+            }
+        }
+    }
+
+    fn open_icons(&mut self) {
+        self.step = .Icons;
+        self.selected = if self.icons == .NerdFont { 0 } else { 1 };
+    }
+
+    pub fn handle_key(&mut self, k: &tui_term::KeyEvent) -> DictationSetupResult {
+        if k.kind == .Release {
+            return .Pending;
+        }
+        n := self.options().len();
+        match k.code {
+            .Up => { self.selected = self.selected.max(1) - 1; },
+            .Down | .Tab => { self.selected = (self.selected + 1).min(n - 1); },
+            .Home => { self.selected = 0; },
+            .End => { self.selected = n - 1; },
+            .Enter => { return self.choose(self.selected); },
+            .Esc => { return .Cancel; },
+            .Char(c) => {
+                if (c == 99) && ((k.mods & tui_term::MOD_CTRL) != 0) {
+                    return .Cancel;
+                }
+                if c == 32 {
+                    return self.choose(self.selected);
+                }
+            },
+            _ => {}
+        }
+        return .Pending;
+    }
 }
 
 // ---- viewport ----
@@ -640,6 +1063,18 @@ impl TuiState {
         self.dirty.mark(DIRTY_COMPOSER | DIRTY_CURSOR);
     }
 
+    // A finished dictation: any selection is dropped and the text lands at the composer cursor
+    // as one undo step. Returns the notice to show.
+    pub fn insert_dictation(&mut self, text: &[u8], now_ms: u64) -> &'static str {
+        if self.viewport.selection.is_some() {
+            self.viewport.selection = None;
+            self.dirty.mark(DIRTY_TRANSCRIPT);
+        }
+        self.composer.insert_dictation(text, now_ms);
+        self.dirty.mark(DIRTY_COMPOSER | DIRTY_CURSOR);
+        return "Dictation added to composer";
+    }
+
     pub fn scroll_up(&mut self, lines: u64) {
         if self.viewport.scroll_up(lines) {
             self.dirty.mark(DIRTY_TRANSCRIPT);
@@ -652,18 +1087,25 @@ impl TuiState {
         }
     }
 
-    // Pointer moved: redraws only when the hovered target changed; hover is suppressed under a
-    // modal overlay.
+    // Pointer moved: redraws only when the hovered target changed. Under an overlay only the
+    // settings screen's own controls hover; the mic button lives in the composer region.
     pub fn pointer_at(&mut self, x: u16, y: u16) {
         mut target := self.viewport.hit_test(x, y);
         if self.overlays.is_open() {
-            target = .None;
+            match target {
+                .Settings(_) => {},
+                _ => { target = .None; }
+            }
         }
         if target == self.hover {
             return;
         }
+        mut regions := if self.overlays.is_open() { DIRTY_OVERLAY } else { DIRTY_STATUS | DIRTY_TRANSCRIPT };
+        if (target == .Dictation) || (self.hover == .Dictation) {
+            regions = regions | DIRTY_COMPOSER;
+        }
         self.hover = target;
-        self.dirty.mark(DIRTY_STATUS | DIRTY_TRANSCRIPT);
+        self.dirty.mark(regions);
     }
 
     pub fn open_overlay(&mut self, overlay: OverlayModal) {
