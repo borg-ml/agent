@@ -47,10 +47,37 @@ fn data_url(img: &prov_types::ImagePart) -> string {
     f"data:{img.media_type};base64,{img.data}"
 }
 
-fn reasoning_enabled(req: &prov_types::TurnRequest) -> bool {
-    (req.thinking.mode.u8() != prov_types::ThinkingMode::Off.u8()) && (
-        req.thinking.effort.len() > 0
-    )
+// The Responses effort a turn sends, or "" when it sends no reasoning: no thinking mode, no
+// effort, or `none`/`off`. `ultra`, Borg's step above max, is sent as `max`.
+fn wire_effort(req: &prov_types::TurnRequest) -> string {
+    mode := req.thinking.mode.u8();
+    effort := &req.thinking.effort;
+    if (mode == prov_types::ThinkingMode::Off.u8())
+        || (mode == prov_types::ThinkingMode::Disabled.u8())
+        || (effort.len() == 0)
+        || (effort == "none")
+        || (effort == "off") {
+        return "".text();
+    }
+    if effort == "ultra" {
+        return "max".text();
+    }
+    effort.text()
+}
+
+// The Responses `service_tier` of a speed: fast runs at priority.
+pub fn service_tier(speed: prov_types::Speed) -> &'static str {
+    match speed {
+        .Standard => {
+            return "";
+        },
+        .Fast => {
+            return "priority";
+        },
+        .Ultrafast => {
+            return "ultrafast";
+        }
+    }
 }
 
 // ---- Responses request ---------------------------------------------------------------------
@@ -62,7 +89,11 @@ pub struct ResponsesRoute {
     // `x-codex-turn-state` returned by the previous response of this turn, echoed for routing.
     pub turn_state: string,
     // "" | "priority" | "ultrafast"
-    pub service_tier: string
+    pub service_tier: string,
+    // Subscription only: the effort this conversation's earlier requests ran at. When the turn's
+    // effort differs, the top-level reasoning keeps it (the cached prefix stays valid) and a
+    // trailing `configuration_update` input item moves the effort.
+    pub baseline_effort: string
 }
 
 pub fn build_responses_request(
@@ -103,7 +134,7 @@ pub fn build_responses_request(
     if subscription {
         url = codex_url().text();
     }
-    body := build_responses_body(req, &route.service_tier);
+    body := build_responses_body(req, route);
     prov_types::HttpRequest {
         method: "POST".text(),
         url: url,
@@ -189,13 +220,28 @@ fn input_items(messages: &prov_types::Message[]) -> json::Value[] {
     items
 }
 
-pub fn build_responses_body(req: &prov_types::TurnRequest, service_tier: &[u8]) -> json::Value {
+pub fn build_responses_body(req: &prov_types::TurnRequest, route: &ResponsesRoute) -> json::Value {
+    effort := wire_effort(req);
+    mut input := input_items(&req.messages);
+    mut top := effort.text();
+    if effort.len() > 0 {
+        baseline := &route.baseline_effort;
+        if (route.account_id.len() > 0) && (baseline.len() > 0) && (baseline != effort) {
+            top = baseline.text();
+            mut r := prov_types::JsonObject::new();
+            r.str("effort", &effort);
+            mut update := prov_types::JsonObject::new();
+            update.str("type", "configuration_update");
+            update.set("reasoning", r.value());
+            input.push(update.value());
+        }
+    }
     mut body := prov_types::JsonObject::new();
     body.str("model", &req.model);
     body.str("instructions", &req.system);
     body.set("stream", .Bool(true));
     body.set("store", .Bool(false));
-    body.set("input", .Array(input_items(&req.messages)));
+    body.set("input", .Array(input));
     if req.tools.len() > 0 {
         mut tools := json::Value[];
         for tool in &req.tools {
@@ -211,15 +257,15 @@ pub fn build_responses_body(req: &prov_types::TurnRequest, service_tier: &[u8]) 
     }
     body.str("tool_choice", "auto");
     body.set("parallel_tool_calls", .Bool(true));
-    if reasoning_enabled(req) {
+    if top.len() > 0 {
         mut r := prov_types::JsonObject::new();
-        r.str("effort", &req.thinking.effort);
+        r.str("effort", &top);
         r.str("summary", "detailed");
         body.set("reasoning", r.value());
         body.set("include", .Array(json::Value[prov_types::jstr("reasoning.encrypted_content")]));
     }
-    if service_tier.len() > 0 {
-        body.str("service_tier", service_tier);
+    if route.service_tier.len() > 0 {
+        body.str("service_tier", &route.service_tier);
     }
     if req.prompt_cache_key.len() > 0 {
         body.str("prompt_cache_key", &req.prompt_cache_key);
@@ -620,7 +666,12 @@ impl ResponsesStream {
 pub enum ChatLane: u8 {
     Generic = 0,
     OpenCodeGo = 1,
-    OpenRouter = 2
+    OpenRouter = 2,
+    Kimi = 3,
+    Glm = 4,
+    Qwen = 5,
+    Vercel = 6,
+    Mistral = 7
 }
 
 // Where a lane takes the reasoning effort.
@@ -629,14 +680,110 @@ pub enum ReasoningField: u8 {
     // top-level `reasoning_effort` (Kimi, GLM, Qwen with an effort ladder)
     Effort = 1,
     // `reasoning: {effort}` (OpenRouter, Vercel)
-    Nested = 2
+    Nested = 2,
+    // boolean `enable_thinking` (Qwen models without a ladder)
+    ThinkingToggle = 3
 }
 
 pub struct ChatRoute {
     pub base_url: string,
     pub api_key: string,
     pub lane: ChatLane,
-    pub reasoning: ReasoningField
+    pub reasoning: ReasoningField,
+    // The model's effort ladder; empty forwards a known level unchanged.
+    pub efforts: string[],
+    // Level sent when the turn names none, or none the ladder can rank.
+    pub default_effort: string,
+    // Custom model variants, `{effort: {field: value}}`: the selected effort's fields are merged
+    // over the body instead of the lane's reasoning field.
+    pub variants: json::Value
+}
+
+fn ladder(levels: &[u8]) -> string[] {
+    mut out := string[];
+    for level in levels.split_whitespace() {
+        out.push(level.text());
+    }
+    out
+}
+
+// A lane's route. `efforts` is the model's catalog ladder; a lane that declares one (Kimi
+// low/high/max, GLM low/medium/high) uses it when the catalog has none, and Qwen takes
+// `reasoning_effort` only for a model with a ladder, the `enable_thinking` toggle otherwise.
+pub fn chat_route(lane: ChatLane, base_url: &[u8], api_key: &[u8], efforts: string[]) -> ChatRoute {
+    mut route := ChatRoute {
+        base_url: base_url.text(),
+        api_key: api_key.text(),
+        lane: lane,
+        reasoning: .None,
+        efforts: efforts,
+        default_effort: "".text(),
+        variants: .Null,
+    };
+    match lane {
+        .Kimi => {
+            route.reasoning = .Effort;
+            route.default_effort = "high".text();
+            if route.efforts.len() == 0 {
+                route.efforts = ladder("low high max");
+            }
+        },
+        .Glm => {
+            route.reasoning = .Effort;
+            route.default_effort = "medium".text();
+            if route.efforts.len() == 0 {
+                route.efforts = ladder("low medium high");
+            }
+        },
+        .Qwen => {
+            route.default_effort = "xhigh".text();
+            if route.efforts.len() > 0 {
+                route.reasoning = .Effort;
+            } else {
+                route.reasoning = .ThinkingToggle;
+            }
+        },
+        .OpenRouter | .Vercel => {
+            route.reasoning = .Nested;
+            route.default_effort = "high".text();
+        },
+        .Generic | .OpenCodeGo | .Mistral => {}
+    }
+    route
+}
+
+// A requested level on a route's ladder: the nearest rung by rank (ties upward), `default` for a
+// level the ladder cannot rank. With no ladder a known level passes unchanged (`ultra` as `max`).
+pub fn clamp_effort(requested: &[u8], allowed: &string[], default: &[u8]) -> string {
+    if allowed.len() > 0 {
+        return prov_types::snap_effort(requested, allowed, default);
+    }
+    if requested == "ultra" {
+        return "max".text();
+    }
+    if prov_types::effort_rank(requested).is_some() {
+        return requested.text();
+    }
+    default.text()
+}
+
+// Fields a variant may not replace: the conversation, the stream and the tool contract.
+fn protected_field(key: &[u8]) -> bool {
+    match key {
+        "model"
+            | "messages"
+            | "stream"
+            | "stream_options"
+            | "tools"
+            | "tool_choice"
+            | "response_format"
+            | "provider" => {
+            return true;
+        },
+        _ => {
+            return false;
+        }
+    }
 }
 
 pub fn chat_url(base: &[u8]) -> string {
@@ -759,7 +906,44 @@ fn chat_messages(req: &prov_types::TurnRequest) -> json::Value[] {
     out
 }
 
+fn apply_reasoning(
+    body: &mut prov_types::JsonObject,
+    req: &prov_types::TurnRequest,
+    route: &ChatRoute
+) {
+    if req.thinking.mode.u8() == prov_types::ThinkingMode::Off.u8() {
+        return;
+    }
+    effort := &req.thinking.effort;
+    match route.reasoning {
+        .None => {},
+        .Effort => {
+            body.str(
+                "reasoning_effort",
+                &clamp_effort(effort, &route.efforts, &route.default_effort)
+            );
+        },
+        .Nested => {
+            if (effort.len() > 0)
+                && (effort != "none")
+                && prov_types::effort_rank(effort).is_some() {
+                mut wire := effort.text();
+                if wire == "ultra" {
+                    wire = "max".text();
+                }
+                mut r := prov_types::JsonObject::new();
+                r.str("effort", &wire);
+                body.set("reasoning", r.value());
+            }
+        },
+        .ThinkingToggle => {
+            body.set("enable_thinking", .Bool((effort != "none") && (effort != "off")));
+        }
+    }
+}
+
 pub fn build_chat_body(req: &prov_types::TurnRequest, route: &ChatRoute) -> json::Value {
+    mistral := route.lane.u8() == ChatLane::Mistral.u8();
     mut model := req.model.text();
     if (route.lane.u8() == ChatLane::OpenCodeGo.u8()) && model.starts_with("opencode-go/") {
         model = model["opencode-go/".len()..].text();
@@ -768,9 +952,11 @@ pub fn build_chat_body(req: &prov_types::TurnRequest, route: &ChatRoute) -> json
     body.str("model", &model);
     body.set("messages", .Array(chat_messages(req)));
     body.set("stream", .Bool(true));
-    mut so := prov_types::JsonObject::new();
-    so.set("include_usage", .Bool(true));
-    body.set("stream_options", so.value());
+    if !mistral {
+        mut so := prov_types::JsonObject::new();
+        so.set("include_usage", .Bool(true));
+        body.set("stream_options", so.value());
+    }
     if req.tools.len() > 0 {
         mut tools := json::Value[];
         for tool in &req.tools {
@@ -785,14 +971,28 @@ pub fn build_chat_body(req: &prov_types::TurnRequest, route: &ChatRoute) -> json
         }
         body.set("tools", .Array(tools));
     }
-    if reasoning_enabled(req) {
-        field := route.reasoning.u8();
-        if field == ReasoningField::Effort.u8() {
-            body.str("reasoning_effort", &req.thinking.effort);
-        } else if field == ReasoningField::Nested.u8() {
-            mut r := prov_types::JsonObject::new();
-            r.str("effort", &req.thinking.effort);
-            body.set("reasoning", r.value());
+    if mistral {
+        // Mistral Vibe: usage arrives without stream_options; its non-thinking mode until Borg
+        // replays Mistral's signed thinking blocks.
+        body.set("temperature", .Float(1.0));
+        body.str("reasoning_effort", "none");
+        if req.tools.len() > 0 {
+            body.set("parallel_tool_calls", .Bool(true));
+        }
+        return body.value();
+    }
+    match route.variants.get(&req.thinking.effort) {
+        Some(variant) => {
+            if let Some(fields) = variant.as_object() {
+                for m in fields {
+                    if !protected_field(&m.key) {
+                        body.put(&m.key, prov_types::json_clone(&m.value));
+                    }
+                }
+            }
+        },
+        None => {
+            apply_reasoning(&mut body, req, route);
         }
     }
     body.value()

@@ -35,7 +35,9 @@ pub struct Route {
     // Approved extra betas, appended after the mandatory ones.
     pub betas: string[],
     // Subagents only.
-    pub parent_agent_id: string
+    pub parent_agent_id: string,
+    // Fast mode (`speed: "fast"`), sent only to models that offer it.
+    pub fast: bool
 }
 
 fn push_header(headers: &mut prov_types::Header[], name: &str, value: &str) {
@@ -49,6 +51,101 @@ fn beta_header(base: &str, extra: &string[]) -> string {
             out.append(",");
         }
         out.append(b);
+    }
+    out
+}
+
+fn push_unique(list: &mut string[], beta: &[u8]) {
+    for b in list.iter() {
+        if b == beta {
+            return;
+        }
+    }
+    list.push(beta.text());
+}
+
+fn subscription(route: &Route) -> bool {
+    match &route.auth {
+        OAuth(_) => {
+            return true;
+        },
+        ApiKey(_) => {
+            return false;
+        }
+    }
+}
+
+// Thinking actually requested: a thinking mode whose effort does not turn it off.
+fn thinking_on(req: &prov_types::TurnRequest) -> bool {
+    mode := req.thinking.mode.u8();
+    (
+        (mode == prov_types::ThinkingMode::Adaptive.u8()) || (
+            mode == prov_types::ThinkingMode::Budget.u8()
+        )
+    )
+        && !prov_types::disables_thinking(&req.thinking.effort)
+}
+
+// `output_config.effort` is sent with thinking on, an effort set, and a model with an effort
+// control (models outside the facts table are trusted with the effort they were given).
+fn sends_effort(req: &prov_types::TurnRequest) -> bool {
+    if !thinking_on(req) || (req.thinking.effort.len() == 0) {
+        return false;
+    }
+    match prov_types::claude_caps(&req.model) {
+        Some(caps) => {
+            return caps.efforts.len() > 0;
+        },
+        None => {
+            return true;
+        }
+    }
+}
+
+fn sends_fast(req: &prov_types::TurnRequest, route: &Route) -> bool {
+    if !route.fast {
+        return false;
+    }
+    match prov_types::claude_caps(&req.model) {
+        Some(caps) => {
+            return caps.fast;
+        },
+        None => {
+            return true;
+        }
+    }
+}
+
+fn interleaved(model: &[u8]) -> bool {
+    match prov_types::claude_caps(model) {
+        Some(caps) => {
+            return caps.thinking;
+        },
+        None => {
+            return !model.trim().to_lower().starts_with("claude-3-");
+        }
+    }
+}
+
+// Betas the request needs after the mandatory route ones, in order and without repeats: the
+// route's approved betas, interleaved thinking (every model but Claude 3), effort when the body
+// sends one, fast mode when it asks for it, and the 1-hour cache TTL the subscription route uses.
+pub fn effective_betas(req: &prov_types::TurnRequest, route: &Route) -> string[] {
+    mut out := string[];
+    for b in &route.betas {
+        push_unique(&mut out, b);
+    }
+    if interleaved(&req.model) {
+        push_unique(&mut out, "interleaved-thinking-2025-05-14");
+    }
+    if sends_effort(req) {
+        push_unique(&mut out, "effort-2025-11-24");
+    }
+    if sends_fast(req, route) {
+        push_unique(&mut out, "fast-mode-2026-02-01");
+    }
+    if subscription(route) {
+        push_unique(&mut out, "extended-cache-ttl-2025-04-11");
     }
     out
 }
@@ -75,7 +172,11 @@ pub fn build_request(req: &prov_types::TurnRequest, route: &Route) -> prov_types
             if req.request_id.len() > 0 {
                 push_header(&mut headers, "x-client-request-id", &req.request_id);
             }
-            push_header(&mut headers, "anthropic-beta", &beta_header(oauth_betas(), &route.betas));
+            push_header(
+                &mut headers,
+                "anthropic-beta",
+                &beta_header(oauth_betas(), &effective_betas(req, route))
+            );
         },
         ApiKey(key) => {
             mut base := route.base_url.text();
@@ -89,12 +190,13 @@ pub fn build_request(req: &prov_types::TurnRequest, route: &Route) -> prov_types
             push_header(&mut headers, "x-api-key", key);
             push_header(&mut headers, "anthropic-version", api_version());
             push_header(&mut headers, "content-type", "application/json");
-            if route.betas.len() > 0 {
-                push_header(&mut headers, "anthropic-beta", &beta_header("", &route.betas));
+            betas := effective_betas(req, route);
+            if betas.len() > 0 {
+                push_header(&mut headers, "anthropic-beta", &beta_header("", &betas));
             }
         }
     }
-    body := build_body(req);
+    body := build_body(req, route);
     prov_types::HttpRequest {
         method: "POST".text(),
         url: url,
@@ -103,14 +205,14 @@ pub fn build_request(req: &prov_types::TurnRequest, route: &Route) -> prov_types
     }
 }
 
-fn ephemeral() -> json::Value {
+// The cache marker; the subscription route keeps entries for an hour.
+fn ephemeral(hour: bool) -> json::Value {
     mut o := prov_types::JsonObject::new();
     o.str("type", "ephemeral");
+    if hour {
+        o.str("ttl", "1h");
+    }
     o.value()
-}
-
-fn thinking_disabled(effort: &[u8]) -> bool {
-    (effort == "none") || (effort == "off") || (effort == "minimal")
 }
 
 // One wire message under construction; `tail_cacheable` says whether its last block may carry
@@ -230,17 +332,39 @@ fn wire_messages(messages: &prov_types::Message[]) -> WireMessage[] {
     out
 }
 
-pub fn build_body(req: &prov_types::TurnRequest) -> json::Value {
+// The Messages body. Known Claude models get their wire id, an output limit of the smaller of
+// their default and maximum (or the request's own, capped at the maximum), and thinking as the
+// request's mode says: `Disabled` (or an effort that turns thinking off) sends
+// `{"type":"disabled"}`, `Adaptive` and `Budget` send summarized thinking plus
+// `output_config.effort` when the model has an effort control, `Off` sends no thinking field.
+pub fn build_body(req: &prov_types::TurnRequest, route: &Route) -> json::Value {
     cache := req.cache.u8() == prov_types::CacheControl::Ephemeral.u8();
-    mut body := prov_types::JsonObject::new();
-    body.str("model", &req.model);
+    hour := subscription(route);
+    caps := prov_types::claude_caps(&req.model);
+    mut model := req.model.text();
     mut max_tokens := req.max_tokens;
-    if (max_tokens == 0) && (req.thinking.mode.u8() == prov_types::ThinkingMode::Budget.u8()) {
-        max_tokens = 8192 + req.thinking.budget_tokens;
+    match &caps {
+        Some(c) => {
+            model = c.model.text();
+            if max_tokens == 0 {
+                max_tokens = c.default_out;
+            }
+            if max_tokens > c.max_out {
+                max_tokens = c.max_out;
+            }
+        },
+        None => {
+            if (max_tokens == 0)
+                && (req.thinking.mode.u8() == prov_types::ThinkingMode::Budget.u8()) {
+                max_tokens = 8192 + req.thinking.budget_tokens;
+            }
+            if max_tokens == 0 {
+                max_tokens = 8192;
+            }
+        }
     }
-    if max_tokens == 0 {
-        max_tokens = 8192;
-    }
+    mut body := prov_types::JsonObject::new();
+    body.str("model", &model);
     body.set("max_tokens", prov_types::jint(max_tokens));
     body.set("stream", .Bool(true));
     if req.system.len() > 0 {
@@ -248,7 +372,7 @@ pub fn build_body(req: &prov_types::TurnRequest) -> json::Value {
         block.str("type", "text");
         block.str("text", &req.system);
         if cache {
-            block.set("cache_control", ephemeral());
+            block.set("cache_control", ephemeral(hour));
         }
         body.set("system", .Array(json::Value[block.value()]));
     }
@@ -259,7 +383,7 @@ pub fn build_body(req: &prov_types::TurnRequest) -> json::Value {
             t.str("name", &tool.name);
             t.str("description", &tool.description);
             if cache && (i + 1 == req.tools.len()) {
-                t.set("cache_control", ephemeral());
+                t.set("cache_control", ephemeral(hour));
             }
             t.set("input_schema", prov_types::json_clone(&tool.input_schema));
             tools.push(t.value());
@@ -267,22 +391,32 @@ pub fn build_body(req: &prov_types::TurnRequest) -> json::Value {
         body.set("tools", .Array(tools));
     }
     mode := req.thinking.mode.u8();
-    if (mode == prov_types::ThinkingMode::Adaptive.u8())
-        && !thinking_disabled(&req.thinking.effort) {
+    if thinking_on(req) {
         mut t := prov_types::JsonObject::new();
-        t.str("type", "adaptive");
+        if mode == prov_types::ThinkingMode::Adaptive.u8() {
+            t.str("type", "adaptive");
+        } else {
+            mut budget := req.thinking.budget_tokens;
+            if budget >= max_tokens {
+                budget = max_tokens - 1;
+            }
+            t.str("type", "enabled");
+            t.set("budget_tokens", prov_types::jint(budget));
+        }
         t.str("display", "summarized");
         body.set("thinking", t.value());
-        if req.thinking.effort.len() > 0 {
+        if sends_effort(req) {
             mut oc := prov_types::JsonObject::new();
             oc.str("effort", &req.thinking.effort);
             body.set("output_config", oc.value());
         }
-    } else if mode == prov_types::ThinkingMode::Budget.u8() {
+    } else if mode != prov_types::ThinkingMode::Off.u8() {
         mut t := prov_types::JsonObject::new();
-        t.str("type", "enabled");
-        t.set("budget_tokens", prov_types::jint(req.thinking.budget_tokens));
+        t.str("type", "disabled");
         body.set("thinking", t.value());
+    }
+    if sends_fast(req, route) {
+        body.str("speed", "fast");
     }
     mut wire := wire_messages(&req.messages);
     if cache {
@@ -291,7 +425,7 @@ pub fn build_body(req: &prov_types::TurnRequest) -> json::Value {
             if last.tail_cacheable {
                 if let Some(tail) = last.blocks.pop() {
                     mut block := tail;
-                    block.set("cache_control", ephemeral());
+                    block.set("cache_control", ephemeral(hour));
                     last.blocks.push(block);
                 }
             }

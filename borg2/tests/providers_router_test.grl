@@ -278,6 +278,7 @@ fn anthropic_request(url: &[u8], name: &[u8]) -> prov_types::HttpRequest {
         base_url: url.text(),
         betas: string[],
         parent_agent_id: "".text(),
+        fast: false,
     };
     scenario(prov_anthropic::build_request(&turn_request("hello"), &route), name)
 }
@@ -341,6 +342,7 @@ fn responses_request(url: &[u8], name: &[u8]) -> prov_types::HttpRequest {
         account_id: "acct-mock".text(),
         turn_state: "".text(),
         service_tier: "".text(),
+        baseline_effort: "".text(),
     };
     req := prov_openai::build_responses_request(&turn_request("hello"), &route);
     scenario(prov_router::with_base(req, url), name)
@@ -375,12 +377,7 @@ fn responses_suite(t: &mut Suite, url: &[u8]) {
 // ---- Chat Completions SSE (OpenCode Go lane) -----------------------------------------------
 
 fn chat_request(url: &[u8], name: &[u8]) -> prov_types::HttpRequest {
-    route := prov_openai::ChatRoute {
-        base_url: f"{url.text()}/v1",
-        api_key: "oc-go-key".text(),
-        lane: .OpenCodeGo,
-        reasoning: .None,
-    };
+    route := prov_openai::chat_route(.OpenCodeGo, &f"{url.text()}/v1", "oc-go-key", string[]);
     scenario(prov_openai::build_chat_request(&turn_request("what is grail"), &route), name)
 }
 
@@ -808,14 +805,17 @@ fn auth_suite(t: &mut Suite, url: &[u8]) {
     );
     t.eq(&read(&claude_file), &before, "refresh: credentials untouched");
 
-    // Serialized rotation: flock contention, compare-and-swap, atomic 0600 save.
-    lock_path := prov_auth::claude_lock_path(&f"{home}/.claude");
-    held := prov_auth::lock_file(&lock_path, 1000)!;
-    match prov_auth::lock_file(&lock_path, 50) {
+    // Serialized rotation: Claude Code's lock directories, compare-and-swap, atomic 0600 save.
+    held := prov_auth::claude_refresh_lock(&f"{home}/.claude", 1000)!;
+    t.check(
+        fs::exists(&f"{home}/.claude/.oauth_refresh.lock") && fs::exists(&f"{home}/.claude.lock"),
+        "rotation: v1 lock directories"
+    );
+    match prov_auth::claude_refresh_lock(&f"{home}/.claude", 50) {
         e: prov_auth::AuthError => {
             t.eq(e.code().bytes(), "locked", "rotation: second locker waits and fails");
         },
-        other: prov_auth::FileLock => {
+        other: prov_auth::DirLock => {
             other.release();
             t.check(false, "rotation: second locker waits and fails");
         }
@@ -833,7 +833,7 @@ fn auth_suite(t: &mut Suite, url: &[u8]) {
         "rotation: unknown fields kept"
     );
     t.check(mode_of(&claude_file) == 384, "rotation: credentials are 0600");
-    again := prov_auth::lock_file(&lock_path, 50)!;
+    again := prov_auth::claude_refresh_lock(&f"{home}/.claude", 50)!;
     stale := prov_auth::parse_grant(
         "{\"access_token\":\"sk-ant-oat-STALE-SECRET\",\"expires_in\":60}"
     )!;

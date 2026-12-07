@@ -31,7 +31,7 @@ use tool_search;
 
 extern "C" lib "c" as "poll" fn c_poll(fds: CMutPtr, count: u64, timeout: i32) -> i32;
 
-const POLLIN: u64 = 1;
+pub const POLLIN: u64 = 1;
 const POLLOUT: u64 = 4;
 
 pub struct NetError {
@@ -43,8 +43,8 @@ fn net_error(code: &[u8], message: &[u8]) -> NetError {
     NetError { code: code.text(), message: message.text() }
 }
 
-// Waits until `fd` is ready for `events` (or hung up); false on timeout.
-fn wait_fd(fd: u64, events: u64, timeout_ms: u64) -> bool {
+// Waits until `fd` is ready for `events` (or hung up); false on timeout (0 polls once).
+pub fn wait_fd(fd: u64, events: u64, timeout_ms: u64) -> bool {
     mut buf := u8[0; 8];
     buf[0] = (fd & 255).u8();
     buf[1] = ((fd >> 8) & 255).u8();
@@ -791,6 +791,7 @@ pub fn anthropic_route(cred: &prov_auth::Credential) -> prov_auth::AuthError!pro
         base_url: "".text(),
         betas: string[],
         parent_agent_id: "".text(),
+        fast: false,
     }
 }
 
@@ -812,6 +813,7 @@ pub fn responses_route(
         account_id: account,
         turn_state: "".text(),
         service_tier: "".text(),
+        baseline_effort: "".text(),
     }
 }
 
@@ -821,11 +823,75 @@ pub fn opencode_go_route(
     if cred.provider != .OpenCodeGo {
         return route_error("not an OpenCode Go credential");
     }
-    prov_openai::ChatRoute {
-        base_url: "".text(),
-        api_key: cred.expose_secret(),
-        lane: .OpenCodeGo,
-        reasoning: .None,
+    prov_openai::chat_route(.OpenCodeGo, "", &cred.expose_secret(), string[])
+}
+
+// ---- Thinking per provider -----------------------------------------------------------------
+
+fn thinking(
+    mode: prov_types::ThinkingMode,
+    effort: &[u8],
+    budget: u64
+) -> prov_types::ThinkingConfig {
+    prov_types::ThinkingConfig { mode: mode, effort: effort.text(), budget_tokens: budget }
+}
+
+// The thinking a turn on `provider`/`model` sends for the session's `effort` ("" = the provider's
+// default). Claude: the model's facts decide; a disabling effort turns thinking off (`Disabled`)
+// unless the model requires thinking, where its lowest effort runs instead; otherwise adaptive
+// thinking where offered, else a 4096-token budget (below the default output), with the effort
+// snapped onto the model's ladder; a model outside the facts table sends no thinking field.
+// Codex: the effort as given (`medium` by default; none/off send no reasoning). OpenAI-compatible
+// lanes: the effort for the route to clamp. OpenCode Go and ACP agents (effort in the model id)
+// send no thinking control.
+pub fn thinking_for(provider: &str, model: &str, effort: &str) -> prov_types::ThinkingConfig {
+    match provider.bytes() {
+        "claude" | "anthropic" => {
+            mut wanted := effort.text();
+            if wanted.len() == 0 {
+                wanted = prov_types::claude_default_effort().text();
+            }
+            let Some(caps) = prov_types::claude_caps(model.bytes()) else {
+                return thinking(.Off, "", 0);
+            };
+            off := prov_types::disables_thinking(&wanted) || !caps.thinking;
+            if off && !caps.required {
+                return thinking(.Disabled, "", 0);
+            }
+            mut level := "".text();
+            if caps.efforts.len() > 0 {
+                if off {
+                    level = caps.efforts[0].text();
+                } else {
+                    level = prov_types::snap_effort(&wanted, &caps.efforts, &caps.efforts[0]);
+                }
+            }
+            if caps.adaptive {
+                return thinking(.Adaptive, &level, 0);
+            }
+            mut budget: u64 = 4096;
+            if budget >= caps.default_out {
+                budget = caps.default_out - 1;
+            }
+            thinking(.Budget, &level, budget)
+        },
+        "openai" | "codex" => {
+            mut wanted := effort.text();
+            if wanted.len() == 0 {
+                wanted = "medium".text();
+            }
+            if (wanted == "none") || (wanted == "off") {
+                return thinking(.Off, "", 0);
+            }
+            thinking(.Adaptive, &wanted, 0)
+        },
+        "kimi" | "glm" | "qwen" | "openrouter" | "vercel" => {
+            thinking(.Adaptive, effort.bytes(), 0)
+        },
+        _ => {
+            // Custom routes keep the effort so a model variant can be selected by it.
+            thinking(.Off, effort.bytes(), 0)
+        }
     }
 }
 
@@ -886,7 +952,7 @@ pub fn refresh_claude(
     now: u64
 ) -> prov_auth::AuthError!() {
     dir := auth.claude_dir();
-    lock := prov_auth::lock_file(&prov_auth::claude_lock_path(&dir), prov_auth::LOCK_TIMEOUT_MS)?;
+    lock := prov_auth::claude_refresh_lock(&dir, prov_auth::LOCK_TIMEOUT_MS)?;
     defer lock.release();
     current := prov_auth::load_claude(&dir)?;
     if !current.needs_refresh(now) {
@@ -975,6 +1041,43 @@ pub fn refresh_openai(
     }
 }
 
+// Refresh calls are bounded well inside Claude Code's 60 s stale-lock window.
+fn refresh_limits() -> Limits {
+    mut l := default_limits();
+    l.connect_timeout_ms = 10000;
+    l.read_timeout_ms = 30000;
+    l
+}
+
+// The credential the next turn bills, refreshing a subscription token first when it is within
+// its refresh skew (5 min Claude, 1 min ChatGPT) or expired. `token_base` overrides the token
+// endpoints' origin ("" = production). Refresh failures are explicit; nothing falls back to an
+// API key.
+pub fn ensure_fresh_credential(
+    auth: &prov_auth::AuthManager,
+    provider: prov_auth::Provider,
+    token_base: &[u8],
+    now: u64
+) -> prov_auth::AuthError!prov_auth::Credential {
+    match auth.resolve(provider, now) {
+        c: prov_auth::Credential => {
+            return c;
+        },
+        e: prov_auth::AuthError => {
+            if e.code() != "refresh_required" {
+                return e;
+            }
+        }
+    }
+    limits := refresh_limits();
+    if provider == .Claude {
+        refresh_claude(auth, &rebase_url(claude_token_url().bytes(), token_base), &limits, now)?;
+    } else {
+        refresh_openai(auth, &rebase_url(openai_token_url().bytes(), token_base), &limits, now)?;
+    }
+    auth.resolve(provider, now)
+}
+
 // ---- Child processes and the ACP driver ----------------------------------------------------
 
 fn put_word(out: &mut u8[], v: u64) {
@@ -998,16 +1101,38 @@ fn find_program(name: &[u8]) -> string {
     name.text()
 }
 
-// A child with piped stdin/stdout (stderr discarded), its own process group, and a parent-death
-// signal; stdout is read as newline-delimited lines.
+// Lines and bytes of a child's stderr kept for diagnostics.
+pub const STDERR_TAIL_LINES: u64 = 10;
+pub const STDERR_TAIL_BYTES: u64 = 2048;
+
+// A child with piped stdin/stdout, its own process group, and a parent-death signal; stdout is
+// read as newline-delimited lines. Stderr is discarded, or (`spawn_child_env`) piped into a bounded
+// tail of its last lines.
 pub struct Child {
     pub proc: ffi_sys::BorgProc,
     lines: prov_types::LineFeed,
     queue: string[],
-    open: bool
+    open: bool,
+    err_lines: prov_types::LineFeed,
+    err_tail: string[],
+    // Trailing tail lines `drain_stderr` has not returned yet.
+    err_unread: u64,
+    // Set once `poll_exit` has reaped the child.
+    exited: bool,
+    exit_code: i32
 }
 
-pub fn spawn_child(argv: &string[], cwd: &[u8]) -> NetError!Child {
+// The NULL-terminated pointer table of C strings `strings` (which must outlive its use).
+fn pointer_table(strings: &u8[][]) -> u8[] {
+    mut table := u8[];
+    for s in strings {
+        put_word(&mut table, s.data_addr());
+    }
+    put_word(&mut table, 0);
+    table
+}
+
+fn spawn_with(argv: &string[], cwd: &[u8], envp: &u8[][], stderr_mode: u32) -> NetError!Child {
     if argv.len() == 0 {
         return net_error("spawn", "empty argv");
     }
@@ -1015,11 +1140,8 @@ pub fn spawn_child(argv: &string[], cwd: &[u8]) -> NetError!Child {
     for a in argv {
         args.push(cstring(a));
     }
-    mut table := u8[];
-    for a in &args {
-        put_word(&mut table, a.data_addr());
-    }
-    put_word(&mut table, 0);
+    table := pointer_table(&args);
+    env_table := pointer_table(envp);
     path := cstring(&find_program(&argv[0]));
     dir := cstring(cwd);
     mut proc: ffi_sys::BorgProc;
@@ -1029,15 +1151,19 @@ pub fn spawn_child(argv: &string[], cwd: &[u8]) -> NetError!Child {
         if cwd.len() > 0 {
             cwd_ptr = dir.cptr();
         }
+        mut env_ptr := CPtr::null();
+        if envp.len() > 0 {
+            env_ptr = env_table.cptr();
+        }
         opts := ffi_sys::BorgSpawnOpts {
             path: path.cptr(),
             argv: table.cptr(),
-            envp: CPtr::null(),
+            envp: env_ptr,
             cwd: cwd_ptr,
             flags: ffi_sys::BORG_SPAWN_NEW_SESSION | ffi_sys::BORG_SPAWN_PDEATHSIG,
             stdin_mode: ffi_sys::BORG_STDIO_PIPE,
             stdout_mode: ffi_sys::BORG_STDIO_PIPE,
-            stderr_mode: ffi_sys::BORG_STDIO_NULL,
+            stderr_mode: stderr_mode,
             rlimit_as_bytes: 0,
             rlimit_nofile: 0,
         };
@@ -1046,10 +1172,131 @@ pub fn spawn_child(argv: &string[], cwd: &[u8]) -> NetError!Child {
     if rc != 0 {
         return net_error("spawn", &f"cannot start {argv[0]} (errno {0 - rc})");
     }
-    Child { proc: proc, lines: prov_types::LineFeed::new(), queue: string[], open: true }
+    if stderr_mode != ffi_sys::BORG_STDIO_PIPE {
+        proc.stderr_fd = -1;
+    }
+    Child {
+        proc: proc,
+        lines: prov_types::LineFeed::new(),
+        queue: string[],
+        open: true,
+        err_lines: prov_types::LineFeed::new(),
+        err_tail: string[],
+        err_unread: 0,
+        exited: false,
+        exit_code: -1,
+    }
+}
+
+pub fn spawn_child(argv: &string[], cwd: &[u8]) -> NetError!Child {
+    spawn_with(argv, cwd, &u8[][], ffi_sys::BORG_STDIO_NULL)
+}
+
+// Like `spawn_child`, with this process's environment where each `env_keys[i]` is set to
+// `env_vals[i]` (an empty value removes the variable), and stderr kept as a bounded tail.
+pub fn spawn_child_env(
+    argv: &string[],
+    cwd: &[u8],
+    env_keys: &string[],
+    env_vals: &string[]
+) -> NetError!Child {
+    if env_keys.len() != env_vals.len() {
+        return net_error("spawn", "environment keys and values differ in length");
+    }
+    mut envp := u8[][];
+    for entry in host::environment() {
+        mut keep := true;
+        for k in env_keys {
+            keep = keep && !(
+                entry.starts_with(k.bytes()) && (entry.len() > k.len()) && (entry[k.len()] == '=')
+            );
+        }
+        if keep {
+            mut c := entry.copy();
+            c.push(0);
+            envp.push(c);
+        }
+    }
+    for i, k in env_keys {
+        if env_vals[i].len() > 0 {
+            envp.push(cstring(&f"{k}={env_vals[i]}"));
+        }
+    }
+    spawn_with(argv, cwd, &envp, ffi_sys::BORG_STDIO_PIPE)
 }
 
 impl Child {
+    // Reads whatever stderr has, without waiting, into the bounded tail.
+    fn pump_stderr(&mut self) {
+        fd := self.proc.stderr_fd;
+        if fd < 0 {
+            return;
+        }
+        mut fresh := string[];
+        while wait_fd(fd.u64(), POLLIN, 0) {
+            data := host::read_fd(fd.u64(), 4096);
+            if data.len() == 0 {
+                break;
+            }
+            self.err_lines.push(&data, &mut fresh);
+        }
+        for line in fresh {
+            self.err_tail.push(line);
+            self.err_unread += 1;
+        }
+        mut bytes: u64 = 0;
+        for line in &self.err_tail {
+            bytes += line.len() + 1;
+        }
+        while (self.err_tail.len() > STDERR_TAIL_LINES)
+            || ((bytes > STDERR_TAIL_BYTES) && (self.err_tail.len() > 1)) {
+            first := self.err_tail.remove(0);
+            bytes -= first.len() + 1;
+        }
+        if self.err_unread > self.err_tail.len() {
+            self.err_unread = self.err_tail.len();
+        }
+    }
+
+    // Stderr lines not returned before (at most the tail's last 10), without waiting.
+    pub fn drain_stderr(&mut self) -> string[] {
+        self.pump_stderr();
+        mut out := string[];
+        start := self.err_tail.len() - self.err_unread;
+        for i in self.err_unread {
+            out.push(self.err_tail[start + i].text());
+        }
+        self.err_unread = 0;
+        out
+    }
+
+    // The kept stderr tail, newline-joined, capped at 2 KiB.
+    pub fn stderr_tail(&self) -> string {
+        tail := self.err_tail.join("\n");
+        if tail.len() <= STDERR_TAIL_BYTES {
+            return tail;
+        }
+        tail[tail.len() - STDERR_TAIL_BYTES..].to_text_lossy()
+    }
+
+    // The exit code once the child has exited (-1 when a signal ended it); None while it runs.
+    pub fn poll_exit(&mut self) -> i32? {
+        if !self.exited {
+            mut status := ffi_sys::BorgExitStatus { state: 0, code: 0 };
+            unsafe {
+                ffi_sys::borg_proc_try_wait(self.proc.id, &mut status);
+            }
+            if status.state == ffi_sys::BORG_PROC_RUNNING {
+                return None;
+            }
+            self.exited = true;
+            if status.state == ffi_sys::BORG_PROC_EXITED {
+                self.exit_code = status.code;
+            }
+        }
+        Some(self.exit_code)
+    }
+
     pub fn write_line(&mut self, line: &[u8]) -> NetError!() {
         mut data := line.text().bytes().copy();
         data.push(10);
@@ -1059,16 +1306,25 @@ impl Child {
         ()
     }
 
-    // The next stdout line within `timeout_ms`.
+    // The next stdout line within `timeout_ms` (0 takes one only if it is already there). A piped
+    // stderr is drained meanwhile, so a chatty child never blocks on it.
     pub fn read_line(&mut self, timeout_ms: u64) -> NetError!string {
         deadline := host::now_ms() + timeout_ms;
         while self.queue.len() == 0 {
+            self.pump_stderr();
             now := host::now_ms();
-            if now >= deadline {
-                return net_error("timeout", "child produced no line in time");
+            mut slice: u64 = 0;
+            if deadline > now {
+                slice = deadline - now;
             }
-            if !wait_fd(self.proc.stdout_fd.u64(), POLLIN, deadline - now) {
-                return net_error("timeout", "child produced no line in time");
+            if (self.proc.stderr_fd >= 0) && (slice > 50) {
+                slice = 50;
+            }
+            if !wait_fd(self.proc.stdout_fd.u64(), POLLIN, slice) {
+                if host::now_ms() >= deadline {
+                    return net_error("timeout", "child produced no line in time");
+                }
+                continue;
             }
             data := host::read_fd(self.proc.stdout_fd.u64(), 65536);
             if data.len() == 0 {
@@ -1088,33 +1344,31 @@ impl Child {
             return -1;
         }
         self.open = false;
-        mut status := ffi_sys::BorgExitStatus { state: 0, code: 0 };
         unsafe {
             ffi_sys::borg_fd_close(self.proc.stdin_fd);
-            deadline := host::now_ms() + grace_ms;
-            loop {
-                ffi_sys::borg_proc_try_wait(self.proc.id, &mut status);
-                if (status.state != ffi_sys::BORG_PROC_RUNNING) || (host::now_ms() >= deadline) {
+        }
+        deadline := host::now_ms() + grace_ms;
+        while self.poll_exit().is_none() && (host::now_ms() < deadline) {
+            host::sleep_ms(5);
+        }
+        if self.poll_exit().is_none() {
+            unsafe {
+                ffi_sys::borg_proc_signal_group(self.proc.id, self.proc.pgid, 9);
+            }
+            for i in 200 {
+                if self.poll_exit().is_some() {
                     break;
                 }
                 host::sleep_ms(5);
             }
-            if status.state == ffi_sys::BORG_PROC_RUNNING {
-                ffi_sys::borg_proc_signal_group(self.proc.id, self.proc.pgid, 9);
-                for i in 200 {
-                    ffi_sys::borg_proc_try_wait(self.proc.id, &mut status);
-                    if status.state != ffi_sys::BORG_PROC_RUNNING {
-                        break;
-                    }
-                    host::sleep_ms(5);
-                }
-            }
+        }
+        unsafe {
             ffi_sys::borg_fd_close(self.proc.stdout_fd);
+            if self.proc.stderr_fd >= 0 {
+                ffi_sys::borg_fd_close(self.proc.stderr_fd);
+            }
         }
-        if status.state == ffi_sys::BORG_PROC_EXITED {
-            return status.code;
-        }
-        - 1
+        self.poll_exit() ?? -1
     }
 }
 

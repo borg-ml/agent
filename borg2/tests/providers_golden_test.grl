@@ -481,27 +481,47 @@ fn anthropic_suite(t: &mut Suite) {
         base_url: "".text(),
         betas: string[],
         parent_agent_id: "".text(),
+        fast: false,
     };
     built := prov_anthropic::build_request(&req, &route);
     t.eq(&built.url, "https://api.anthropic.com/v1/messages?beta=true", "anthropic oauth url");
-    body := json::parse(&built.body)!;
-    if let Some(want) = golden.get("body") {
-        if !prov_types::json_same(&body, want) {
-            println(f"  built: {built.body}");
-        }
-        t.check(prov_types::json_same(&body, want), "anthropic request body matches golden");
-    }
-    if let Some(want) = golden.get("headers") {
-        headers_match(t, &built, want, "anthropic request");
-    }
-    t.check(built.header("x-api-key").is_none(), "anthropic oauth route never sends x-api-key");
-
     key_route := prov_anthropic::Route {
         auth: .ApiKey("sk-mock".text()),
         base_url: "".text(),
         betas: string[],
         parent_agent_id: "".text(),
+        fast: false,
     };
+    // The canonical body is the API-key wire; the subscription route adds the 1-hour cache TTL
+    // and its betas (providers_thinking_login_test).
+    body := prov_anthropic::build_body(&req, &key_route);
+    if let Some(want) = golden.get("body") {
+        if !prov_types::json_same(&body, want) {
+            println(f"  built: {json::to_text(&body)}");
+        }
+        t.check(prov_types::json_same(&body, want), "anthropic request body matches golden");
+    }
+    if let Some(want) = golden.get("headers") {
+        mut fixed := json::Member[];
+        if let Some(members) = want.as_object() {
+            for m in members {
+                if m.key != "anthropic-beta" {
+                    fixed.push(
+                        json::Member { key: m.key.text(), value: prov_types::json_clone(&m.value) }
+                    );
+                }
+            }
+        }
+        headers_match(t, &built, &json::Value::Object(fixed), "anthropic request");
+        mandatory := prov_types::text_of(want, "anthropic-beta");
+        t.eq(
+            built.header("anthropic-beta") ?? "",
+            &f"{mandatory},interleaved-thinking-2025-05-14,extended-cache-ttl-2025-04-11",
+            "anthropic request header anthropic-beta"
+        );
+    }
+    t.check(built.header("x-api-key").is_none(), "anthropic oauth route never sends x-api-key");
+
     keyed := prov_anthropic::build_request(&req, &key_route);
     t.eq(&keyed.url, "https://api.anthropic.com/v1/messages", "anthropic api-key url");
     t.check(
@@ -555,7 +575,7 @@ fn anthropic_suite(t: &mut Suite) {
                 ]
             }
         );
-    replay_body := prov_anthropic::build_body(&replay);
+    replay_body := prov_anthropic::build_body(&replay, &key_route);
     want_messages := schema(
         "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"List the workspace.\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"plan\",\"signature\":\"sig\"},{\"type\":\"tool_use\",\"id\":\"a\",\"name\":\"read_file\",\"input\":{\"path\":\"x\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"a\",\"content\":\"ok\",\"cache_control\":{\"type\":\"ephemeral\"}}]}]"
     );
@@ -594,6 +614,7 @@ fn openai_suite(t: &mut Suite) {
         account_id: "acct-mock".text(),
         turn_state: "".text(),
         service_tier: "".text(),
+        baseline_effort: "".text(),
     };
     built := prov_openai::build_responses_request(&req, &route);
     t.eq(&built.url, "https://chatgpt.com/backend-api/codex/responses", "codex url");
@@ -612,6 +633,7 @@ fn openai_suite(t: &mut Suite) {
         account_id: "".text(),
         turn_state: "".text(),
         service_tier: "".text(),
+        baseline_effort: "".text(),
     };
     api := prov_openai::build_responses_request(&req, &api_route);
     t.eq(&api.url, "https://api.openai.com/v1/responses", "openai api url");
@@ -742,12 +764,7 @@ fn openai_suite(t: &mut Suite) {
         "chat truncation is a lost connection"
     );
 
-    go_route := prov_openai::ChatRoute {
-        base_url: "".text(),
-        api_key: "go-key".text(),
-        lane: .OpenCodeGo,
-        reasoning: .None,
-    };
+    go_route := prov_openai::chat_route(.OpenCodeGo, "", "go-key", string[]);
     mut go_req := base_request("opencode-go/kimi-k2");
     go_req.session_id = "session-1".text();
     go := prov_openai::build_chat_request(&go_req, &go_route);

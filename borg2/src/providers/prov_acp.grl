@@ -386,6 +386,17 @@ impl AcpClient {
         self.request("session/set_model", p.value())
     }
 
+    // Folds the reasoning effort into the model id (`gemini-4-neon` + `high` selects
+    // `gemini-4-neon-high`), which must be one of the session's available models. An empty effort,
+    // or a model id that already ends in it, selects `model` as is.
+    pub fn set_model_effort(&mut self, model: &[u8], effort: &[u8]) -> AcpError!string {
+        suffix := f"-{effort.text()}";
+        if (effort.len() == 0) || model.ends_with(suffix.bytes()) {
+            return self.set_model(model);
+        }
+        self.set_model(&f"{model.text()}{suffix}")
+    }
+
     pub fn set_mode(&mut self, mode: &[u8]) -> string {
         mut p := session_params(&self.session_id);
         p.str("modeId", mode);

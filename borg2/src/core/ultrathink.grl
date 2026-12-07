@@ -1,0 +1,170 @@
+// Claude Code's `ultrathink` keyword: typed as a word in a prompt, it runs that turn at xhigh
+// effort on the Claude models that offer it.
+module ultrathink;
+use strings;
+
+// What the model is told when a turn's prompt asks for it, in Claude Code's words.
+pub const ULTRATHINK_REMINDER: string = "The user included the keyword \"ultrathink\", requesting deeper reasoning on this turn. Reason as thoroughly as the task warrants.";
+
+// Whether typing the keyword can take effect on this Claude model: the models Claude Code
+// raises (Claude's selectable catalog).
+pub fn is_ultrathink_model(model: &str) -> bool {
+    match model.bytes() {
+        "claude-opus-5-5" | "claude-sonnet-5-5" | "claude-haiku-5-5" | "claude-fable-5-2" => {
+            return true;
+        },
+        _ => {
+            return false;
+        }
+    }
+}
+
+// The effort a turn that asks for it runs at: xhigh, unless the session is already at xhigh or
+// max, where the turn stays as it is. An empty effort is Claude's default (medium).
+pub fn effective_ultrathink_effort(current: &str) -> string {
+    if (current == "xhigh") || (current == "max") {
+        return current.text();
+    }
+    "xhigh".text()
+}
+
+// A byte range of the prompt text.
+pub struct TextRange {
+    pub start: u64,
+    pub end: u64
+}
+
+// Characters outside the text read as NUL, which is neither word-like nor any delimiter tested here.
+fn at(chars: &char[], index: u64) -> char {
+    if index < chars.len() {
+        return chars[index];
+    }
+    '\0'
+}
+
+fn before(chars: &char[], index: u64) -> char {
+    if index == 0 {
+        return '\0';
+    }
+    chars[index - 1]
+}
+
+fn wordlike(c: char) -> bool {
+    c.is_alphanumeric() || (c == '_')
+}
+
+fn ascii_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || (c == '_')
+}
+
+fn closer(opener: char) -> char {
+    if opener == '<' {
+        return '>';
+    }
+    if opener == '{' {
+        return '}';
+    }
+    if opener == '[' {
+        return ']';
+    }
+    if opener == '(' {
+        return ')';
+    }
+    opener
+}
+
+// Whether `c` opens a quoted or bracketed span: `<` before a tag-like character, an apostrophe not
+// inside a word, or one of `` ` " { [ ( ``.
+fn opens(chars: &char[], index: u64) -> bool {
+    c := chars[index];
+    if c == '<' {
+        next := at(chars, index + 1);
+        return next.is_ascii_alphabetic() || (next == '/');
+    }
+    if c == '\'' {
+        return !wordlike(before(chars, index));
+    }
+    (c == '`') || (c == '"') || (c == '{') || (c == '[') || (c == '(')
+}
+
+// Byte ranges of the keyword in `text`, by Claude Code's rule: a whole word in any case, not in a
+// slash command, not inside closed quotes or brackets, and not part of something that looks like
+// a path or file name.
+pub fn ultrathink_ranges(text: &str) -> TextRange[] {
+    word := "ultrathink".bytes();
+    bytes := text.bytes();
+    mut found := TextRange[];
+    if bytes.starts_with("/") || !bytes.to_lower().contains(word) {
+        return found;
+    }
+    mut offsets := u64[];
+    mut chars := char[];
+    for (offset, c) in bytes.char_indices() {
+        offsets.push(offset);
+        chars.push(c);
+    }
+    n := chars.len();
+    // Quoted and bracketed spans as character index ranges; an opener that never closes quotes
+    // nothing.
+    mut quoted := TextRange[];
+    mut open := false;
+    mut opener := ' ';
+    mut start: u64 = 0;
+    for index in n {
+        c := chars[index];
+        if open {
+            if (opener == '[') && (c == '[') {
+                start = index;
+                continue;
+            }
+            if (c != closer(opener)) || ((opener == '\'') && wordlike(at(&chars, index + 1))) {
+                continue;
+            }
+            quoted.push(TextRange { start: start, end: index + 1 });
+            open = false;
+        } else if opens(&chars, index) {
+            open = true;
+            opener = c;
+            start = index;
+        }
+    }
+    for first in n {
+        end := first + word.len();
+        if end > n {
+            break;
+        }
+        mut same := true;
+        for k in word.len() {
+            same = same && (chars[first + k].to_ascii_lowercase().u64() == word[k].u64());
+        }
+        if !same {
+            continue;
+        }
+        prev := before(&chars, first);
+        next := at(&chars, end);
+        if ascii_word(prev) || ascii_word(next) {
+            continue;
+        }
+        mut inside := false;
+        for span in &quoted {
+            inside = inside || ((span.start <= first) && (first < span.end));
+        }
+        if inside
+            || (prev == '/')
+            || (prev == '\\')
+            || (prev == '-')
+            || (next == '/')
+            || (next == '\\')
+            || (next == '-')
+            || (next == '?')
+            || ((next == '.') && wordlike(at(&chars, end + 1))) {
+            continue;
+        }
+        mut byte_end := bytes.len();
+        if end < n {
+            byte_end = offsets[end];
+        }
+        found.push(TextRange { start: offsets[first], end: byte_end });
+    }
+    found
+}

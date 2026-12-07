@@ -62,16 +62,438 @@ pub struct ToolSpec {
     pub input_schema: json::Value
 }
 
+// `Off` sends no thinking control at all (the provider's default); `Disabled` turns thinking off
+// explicitly (`{"type":"disabled"}` on Claude).
 pub enum ThinkingMode: u8 {
     Off = 0,
     Adaptive = 1,
-    Budget = 2
+    Budget = 2,
+    Disabled = 3
 }
 
 pub struct ThinkingConfig {
     pub mode: ThinkingMode,
     pub effort: string,
     pub budget_tokens: u64
+}
+
+// ---- Model capabilities and reasoning effort -----------------------------------------------
+
+// What a model accepts. `efforts` is its effort ladder (empty: no effort control); `required`
+// models cannot run with thinking disabled; `fast` models offer fast mode.
+pub struct ModelCaps {
+    // First-party wire id the request names.
+    pub model: string,
+    pub thinking: bool,
+    pub adaptive: bool,
+    pub required: bool,
+    pub efforts: string[],
+    pub default_out: u64,
+    pub max_out: u64,
+    pub fast: bool
+}
+
+pub fn claude_default_effort() -> &'static str {
+    "medium"
+}
+
+fn claude_efforts(count: u64) -> string[] {
+    mut out := string[];
+    mut names := "low medium high xhigh max";
+    if count == 3 {
+        names = "low medium high";
+    } else if count == 4 {
+        names = "low medium high max";
+    } else if count == 0 {
+        names = "";
+    }
+    for name in names.bytes().split_whitespace() {
+        out.push(name.text());
+    }
+    out
+}
+
+fn claude_row(
+    id: &[u8],
+    wire: &[u8],
+    default_out: u64,
+    max_out: u64,
+    efforts: u64,
+    adaptive: bool,
+    required: bool,
+    fast: bool
+) -> ModelCaps? {
+    Some(
+        ModelCaps {
+            model: wire.text(),
+            thinking: !id.starts_with("claude-3-"),
+            adaptive: adaptive,
+            required: required,
+            efforts: claude_efforts(efforts),
+            default_out: default_out,
+            max_out: max_out,
+            fast: fast,
+        }
+    )
+}
+
+// The verified first-party baseline for a Claude model (id or wire id, any case), or None for a
+// model it does not describe. Facts only, never proof of account entitlement.
+pub fn claude_caps(model: &[u8]) -> ModelCaps? {
+    key := model.trim().to_lower();
+    match key.text().bytes() {
+        "claude-3-5-haiku" | "claude-3-5-haiku-20241022" => {
+            return claude_row(
+                "claude-3-5-haiku",
+                "claude-3-5-haiku-20241022",
+                8192,
+                8192,
+                0,
+                false,
+                false,
+                false
+            );
+        },
+        "claude-haiku-4-5" | "claude-haiku-4-5-20251001" => {
+            return claude_row(
+                "claude-haiku-4-5",
+                "claude-haiku-4-5-20251001",
+                32000,
+                64000,
+                0,
+                false,
+                false,
+                false
+            );
+        },
+        "claude-haiku-5-5" => {
+            return claude_row(
+                "claude-haiku-5-5",
+                "claude-haiku-5-5",
+                128000,
+                128000,
+                5,
+                true,
+                true,
+                false
+            );
+        },
+        "claude-3-5-sonnet" | "claude-3-5-sonnet-20241022" => {
+            return claude_row(
+                "claude-3-5-sonnet",
+                "claude-3-5-sonnet-20241022",
+                8192,
+                8192,
+                0,
+                false,
+                false,
+                false
+            );
+        },
+        "claude-3-7-sonnet" | "claude-3-7-sonnet-20250219" => {
+            return claude_row(
+                "claude-3-7-sonnet",
+                "claude-3-7-sonnet-20250219",
+                32000,
+                64000,
+                0,
+                false,
+                false,
+                false
+            );
+        },
+        "claude-sonnet-4-0" | "claude-sonnet-4-20250514" => {
+            return claude_row(
+                "claude-sonnet-4-0",
+                "claude-sonnet-4-20250514",
+                32000,
+                64000,
+                0,
+                false,
+                false,
+                false
+            );
+        },
+        "claude-sonnet-4-5" | "claude-sonnet-4-5-20250929" => {
+            return claude_row(
+                "claude-sonnet-4-5",
+                "claude-sonnet-4-5-20250929",
+                32000,
+                64000,
+                0,
+                false,
+                false,
+                false
+            );
+        },
+        "claude-sonnet-4-6" => {
+            return claude_row(
+                "claude-sonnet-4-6",
+                "claude-sonnet-4-6",
+                32000,
+                128000,
+                4,
+                true,
+                false,
+                false
+            );
+        },
+        "claude-sonnet-5" => {
+            return claude_row(
+                "claude-sonnet-5",
+                "claude-sonnet-5",
+                64000,
+                128000,
+                5,
+                true,
+                false,
+                false
+            );
+        },
+        "claude-sonnet-5-5" => {
+            return claude_row(
+                "claude-sonnet-5-5",
+                "claude-sonnet-5-5",
+                128000,
+                128000,
+                5,
+                true,
+                true,
+                false
+            );
+        },
+        "claude-opus-4-0" | "claude-opus-4-20250514" => {
+            return claude_row(
+                "claude-opus-4-0",
+                "claude-opus-4-20250514",
+                32000,
+                32000,
+                0,
+                false,
+                false,
+                false
+            );
+        },
+        "claude-opus-4-1" | "claude-opus-4-1-20250805" => {
+            return claude_row(
+                "claude-opus-4-1",
+                "claude-opus-4-1-20250805",
+                32000,
+                32000,
+                0,
+                false,
+                false,
+                false
+            );
+        },
+        "claude-opus-4-5" | "claude-opus-4-5-20251101" => {
+            return claude_row(
+                "claude-opus-4-5",
+                "claude-opus-4-5-20251101",
+                32000,
+                64000,
+                3,
+                false,
+                false,
+                false
+            );
+        },
+        "claude-opus-4-6" => {
+            return claude_row(
+                "claude-opus-4-6",
+                "claude-opus-4-6",
+                64000,
+                128000,
+                4,
+                true,
+                false,
+                false
+            );
+        },
+        "claude-opus-4-7" => {
+            return claude_row(
+                "claude-opus-4-7",
+                "claude-opus-4-7",
+                64000,
+                128000,
+                5,
+                true,
+                false,
+                false
+            );
+        },
+        "claude-opus-4-8" => {
+            return claude_row(
+                "claude-opus-4-8",
+                "claude-opus-4-8",
+                64000,
+                128000,
+                5,
+                true,
+                false,
+                true
+            );
+        },
+        "claude-opus-5" => {
+            return claude_row(
+                "claude-opus-5",
+                "claude-opus-5",
+                64000,
+                128000,
+                5,
+                true,
+                false,
+                true
+            );
+        },
+        "claude-opus-5-5" => {
+            return claude_row(
+                "claude-opus-5-5",
+                "claude-opus-5-5",
+                128000,
+                128000,
+                5,
+                true,
+                true,
+                true
+            );
+        },
+        "claude-fable-5" => {
+            return claude_row(
+                "claude-fable-5",
+                "claude-fable-5",
+                64000,
+                128000,
+                5,
+                true,
+                true,
+                false
+            );
+        },
+        "claude-fable-5-1" => {
+            return claude_row(
+                "claude-fable-5-1",
+                "claude-fable-5-1",
+                64000,
+                128000,
+                5,
+                true,
+                true,
+                false
+            );
+        },
+        "claude-fable-5-2" => {
+            return claude_row(
+                "claude-fable-5-2",
+                "claude-fable-5-2",
+                64000,
+                128000,
+                5,
+                true,
+                true,
+                false
+            );
+        },
+        "claude-mythos-5" => {
+            return claude_row(
+                "claude-mythos-5",
+                "claude-mythos-5",
+                64000,
+                128000,
+                5,
+                true,
+                false,
+                false
+            );
+        },
+        "claude-mythos-5-1" => {
+            return claude_row(
+                "claude-mythos-5-1",
+                "claude-mythos-5-1",
+                64000,
+                128000,
+                5,
+                true,
+                true,
+                false
+            );
+        },
+        _ => {
+            return None;
+        }
+    }
+}
+
+// Efforts that turn Claude thinking off.
+pub fn disables_thinking(effort: &[u8]) -> bool {
+    (effort == "none") || (effort == "off") || (effort == "minimal")
+}
+
+// Borg's effort ladder, cheapest first: none, minimal, low, medium, high, xhigh, max, ultra.
+pub fn effort_rank(effort: &[u8]) -> u64? {
+    match effort {
+        "none" => {
+            return Some(0);
+        },
+        "minimal" => {
+            return Some(1);
+        },
+        "low" => {
+            return Some(2);
+        },
+        "medium" => {
+            return Some(3);
+        },
+        "high" => {
+            return Some(4);
+        },
+        "xhigh" => {
+            return Some(5);
+        },
+        "max" => {
+            return Some(6);
+        },
+        "ultra" => {
+            return Some(7);
+        },
+        _ => {
+            return None;
+        }
+    }
+}
+
+// The `allowed` level nearest `requested` by rank, an exact tie resolving upward (a caller asking
+// for xhigh where high and max exist meant "at least this much"); `fallback` when `requested` is
+// not a level or nothing is allowed.
+pub fn snap_effort(requested: &[u8], allowed: &string[], fallback: &[u8]) -> string {
+    let Some(want) = effort_rank(requested) else {
+        return fallback.text();
+    };
+    mut best := fallback.text();
+    mut best_gap: u64 = 8;
+    mut best_rank: u64 = 0;
+    for level in allowed {
+        rank := effort_rank(level) ?? 0;
+        mut gap: u64 = 0;
+        if rank > want {
+            gap = rank - want;
+        } else {
+            gap = want - rank;
+        }
+        if (gap < best_gap) || ((gap == best_gap) && (rank > best_rank)) {
+            best = level.text();
+            best_gap = gap;
+            best_rank = rank;
+        }
+    }
+    best
+}
+
+// Service tiers a subscription can run a turn at.
+pub enum Speed: u8 {
+    Standard = 0,
+    Fast = 1,
+    Ultrafast = 2
 }
 
 pub struct TurnRequest {
@@ -390,6 +812,16 @@ impl JsonObject {
     }
     pub fn str(&mut self, key: &[u8], value: &[u8]) {
         self.set(key, jstr(value));
+    }
+    // Sets `key`, replacing an existing member in place.
+    pub fn put(&mut self, key: &[u8], value: json::Value) {
+        for m in &mut self.members {
+            if m.key == key {
+                m.value = value;
+                return;
+            }
+        }
+        self.set(key, value);
     }
     pub fn value(self) -> json::Value {
         .Object(self.members)

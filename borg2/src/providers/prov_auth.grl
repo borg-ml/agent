@@ -1,6 +1,8 @@
 // Provider credentials and accounts for Borg 2.0 (providers_tools_contract.md §0-§2): day-1
-// discovery of Claude, ChatGPT/Codex, OpenCode Go and the Borg multi-account store, billing-safe
-// route resolution, serialized OAuth rotation storage and a secret-free readiness snapshot.
+// discovery of Claude, ChatGPT/Codex, OpenCode Go and the Borg multi-account store, the eleven
+// login lanes with their named subscription and API keys, billing-safe route resolution,
+// serialized OAuth rotation and login storage under v1's lock names, and a secret-free readiness
+// snapshot.
 //
 // Billing invariant: a configured subscription route never falls back to an API key. An expired,
 // exhausted or refresh-pending subscription is an explicit `AuthError`; API-key billing is used
@@ -11,14 +13,18 @@ use strings;
 use fs;
 use env;
 use time;
+use host;
 use ffi_sys;
 use prov_types;
 
 pub const CLAUDE_REFRESH_SKEW_MS: u64 = 300000;
 pub const OPENAI_REFRESH_SKEW_MS: u64 = 60000;
 pub const LOCK_TIMEOUT_MS: u64 = 10000;
+// Claude Code's lock directories are stale once unrefreshed this long.
+const STALE_LOCK_SECS: u64 = 60;
 const FILE_MODE: u32 = 384;
 const DIR_MODE: u32 = 448;
+const EEXIST: u64 = 17;
 
 pub enum Provider: u8 {
     Claude = 0,
@@ -153,7 +159,7 @@ fn mono_ms() -> u64 {
 
 fn env_names() -> string[] {
     mut out := string[];
-    for name in "HOME BORG_HOME CODEX_HOME XDG_DATA_HOME CLAUDE_CONFIG_DIR BORG_CLAUDE_CONFIG_DIR BORG_OPENAI_AUTH_FILE ANTHROPIC_API_KEY OPENAI_API_KEY OPENCODE_GO_API_KEY OPENCODE_AUTH_CONTENT"
+    for name in "HOME BORG_HOME CODEX_HOME XDG_DATA_HOME CLAUDE_CONFIG_DIR CLAUDE_SECURESTORAGE_CONFIG_DIR BORG_CLAUDE_CONFIG_DIR BORG_OPENAI_AUTH_FILE BORG_SUBSCRIPTION ANTHROPIC_API_KEY OPENAI_API_KEY OPENCODE_GO_API_KEY OPENCODE_AUTH_CONTENT OPENROUTER_API_KEY VERCEL_AI_GATEWAY_API_KEY ZAI_API_KEY KIMI_API_KEY BAILIAN_CODING_PLAN_API_KEY SSH_CONNECTION SSH_TTY DISPLAY WAYLAND_DISPLAY"
         .bytes()
         .split_whitespace() {
         out.push(name.text());
@@ -187,6 +193,13 @@ impl EnvVars {
             }
         }
         self.vars.push(prov_types::Header { name: name.text(), value: value.text() });
+    }
+    pub fn snapshot(&self) -> EnvVars {
+        mut out := EnvVars::empty();
+        for h in &self.vars {
+            out.set(&h.name, &h.value);
+        }
+        out
     }
     // The trimmed value, "" when unset.
     pub fn get(&self, name: &[u8]) -> string {
@@ -299,6 +312,129 @@ impl FileLock {
     }
 }
 
+// Lock directories in Claude Code's proper-lockfile format (mkdir, not flock), so Borg and
+// Claude Code never refresh one authority at once. A directory left unrefreshed for 60 s belongs
+// to a dead process and is reclaimed; release removes only the directories this lock created.
+pub struct DirLock {
+    paths: string[],
+    inodes: u64[]
+}
+
+fn inode_of(path: &[u8]) -> u64 {
+    match fs::symlink_metadata(path) {
+        m: fs::Metadata => {
+            return m.inode();
+        },
+        e: fs::Error => {
+            return 0;
+        }
+    }
+}
+
+fn stale_lock(path: &[u8]) -> bool {
+    match fs::symlink_metadata(path) {
+        m: fs::Metadata => {
+            modified := m.modified.unix_seconds();
+            now := (now_ms() / 1000).i64();
+            return m.is_dir() && (modified + STALE_LOCK_SECS.i64() < now);
+        },
+        e: fs::Error => {
+            return false;
+        }
+    }
+}
+
+// Creates every directory of `paths` or none: 0 once all exist, else the errno of the first that
+// could not be made (EEXIST: another process holds it).
+fn try_dirs(paths: &string[], lock: &mut DirLock) -> u64 {
+    for p in paths {
+        code := host::create_dir(p);
+        if code != 0 {
+            lock.release();
+            lock.paths.clear();
+            lock.inodes.clear();
+            return code;
+        }
+        lock.paths.push(p.text());
+        lock.inodes.push(inode_of(p));
+    }
+    0
+}
+
+fn lock_dirs(paths: &string[], timeout_ms: u64) -> AuthError!DirLock {
+    deadline := mono_ms() + timeout_ms;
+    mut lock := DirLock { paths: string[], inodes: u64[] };
+    loop {
+        code := try_dirs(paths, &mut lock);
+        if code == 0 {
+            return lock;
+        }
+        names := paths.join(", ");
+        if code != EEXIST {
+            return AuthError::Io(f"cannot create lock {names} (errno {code})");
+        }
+        mut reclaimed := false;
+        for p in paths {
+            if stale_lock(p) {
+                fs::remove_dir_all(p);
+                reclaimed = true;
+            }
+        }
+        if !reclaimed {
+            if mono_ms() >= deadline {
+                return AuthError::Locked(f"{names} is held by another process");
+            }
+            time::sleep_ms(10);
+        }
+    }
+}
+
+impl DirLock {
+    pub fn release(&self) {
+        for i, p in &self.paths {
+            if inode_of(p) == self.inodes[i] {
+                fs::remove_dir(p);
+            }
+        }
+    }
+}
+
+fn canonical_dir(dir: &[u8]) -> AuthError!string {
+    p := cpath(dir);
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_sys::borg_fs_mkdir_p(p.cstr(), DIR_MODE);
+    }
+    if rc != 0 {
+        return AuthError::Io(f"cannot create {dir.text()} (errno {0 - rc})");
+    }
+    match fs::path(dir).canonicalize() {
+        c: fs::Path => {
+            return c.show();
+        },
+        e: fs::Error => {
+            return AuthError::Io(f"cannot resolve {dir.text()}");
+        }
+    }
+}
+
+// The refresh lock of a Claude authority: `<dir>/.oauth_refresh.lock` and `<dir>.lock`.
+pub fn claude_refresh_lock(dir: &[u8], timeout_ms: u64) -> AuthError!DirLock {
+    real := canonical_dir(dir)?;
+    mut paths := string[];
+    paths.push(f"{real}/.oauth_refresh.lock");
+    paths.push(f"{real}.lock");
+    lock_dirs(&paths, timeout_ms)
+}
+
+// The write lock serializing saves of a Claude authority: `<dir>/.storage-write.lock`.
+pub fn claude_write_lock(dir: &[u8], timeout_ms: u64) -> AuthError!DirLock {
+    real := canonical_dir(dir)?;
+    mut paths := string[];
+    paths.push(f"{real}/.storage-write.lock");
+    lock_dirs(&paths, timeout_ms)
+}
+
 // ---- Borg credential store (`<borg_home>/credentials.json`) --------------------------------
 
 // Flat JSON object; non-string members are preserved untouched.
@@ -378,7 +514,11 @@ pub struct ClaudeOAuth {
     pub refresh_expires_at_ms: u64,
     pub scopes: string[],
     pub subscription_type: string,
-    pub rate_limit_tier: string
+    pub rate_limit_tier: string,
+    // The account and organization the login is bound to (`borgClaudeSubscription`); "" before
+    // the first verified profile.
+    pub account_uuid: string,
+    pub organization_uuid: string
 }
 
 fn number_of(v: &json::Value, key: &[u8]) -> u64 {
@@ -413,11 +553,6 @@ pub fn claude_credentials_path(dir: &[u8]) -> string {
     f"{dir.text()}/.credentials.json"
 }
 
-// Sibling lock serializing Borg's refresh of one authority (never Claude Code's directory locks).
-pub fn claude_lock_path(dir: &[u8]) -> string {
-    f"{dir.text()}/.credentials.json.borg-lock"
-}
-
 fn parse_claude(doc: &json::Value, path: &[u8]) -> AuthError!ClaudeOAuth {
     let Some(o) = doc.get("claudeAiOauth") else {
         return AuthError::NotConfigured(f"{path.text()} has no claudeAiOauth login");
@@ -426,7 +561,7 @@ fn parse_claude(doc: &json::Value, path: &[u8]) -> AuthError!ClaudeOAuth {
     if access.len() == 0 {
         return AuthError::Invalid(f"{path.text()} has no Claude access token");
     }
-    ClaudeOAuth {
+    mut login := ClaudeOAuth {
         access_token: access,
         refresh_token: prov_types::text_of(o, "refreshToken"),
         expires_at_ms: number_of(o, "expiresAt"),
@@ -434,7 +569,14 @@ fn parse_claude(doc: &json::Value, path: &[u8]) -> AuthError!ClaudeOAuth {
         scopes: strings_of(o, "scopes"),
         subscription_type: prov_types::text_of(o, "subscriptionType"),
         rate_limit_tier: prov_types::text_of(o, "rateLimitTier"),
+        account_uuid: "".text(),
+        organization_uuid: "".text(),
+    };
+    if let Some(binding) = doc.get("borgClaudeSubscription") {
+        login.account_uuid = prov_types::text_of(binding, "accountUuid");
+        login.organization_uuid = prov_types::text_of(binding, "organizationUuid");
     }
+    login
 }
 
 pub fn load_claude(dir: &[u8]) -> AuthError!ClaudeOAuth {
@@ -489,6 +631,9 @@ impl ClaudeOAuth {
     pub fn refresh_token_matches(&self, other: &ClaudeOAuth) -> bool {
         self.refresh_token == other.refresh_token
     }
+    pub fn access_token(&self) -> string {
+        self.access_token.text()
+    }
 }
 
 pub fn claude_client_id() -> &'static str {
@@ -506,7 +651,11 @@ pub struct TokenGrant {
     id_token: string,
     pub expires_in_secs: u64,
     pub refresh_expires_in_secs: u64,
-    pub scope: string
+    pub scope: string,
+    // Claude names the login's account and organization in the exchange (`account.uuid`,
+    // `organization.uuid`); "" when absent.
+    pub account_uuid: string,
+    pub organization_uuid: string
 }
 
 pub fn parse_grant(body: &[u8]) -> AuthError!TokenGrant {
@@ -517,14 +666,23 @@ pub fn parse_grant(body: &[u8]) -> AuthError!TokenGrant {
     if access.len() == 0 {
         return AuthError::Invalid("token endpoint returned no access_token".text());
     }
-    TokenGrant {
+    mut grant := TokenGrant {
         access_token: access,
         refresh_token: prov_types::text_of(&doc, "refresh_token"),
         id_token: prov_types::text_of(&doc, "id_token"),
         expires_in_secs: number_of(&doc, "expires_in"),
         refresh_expires_in_secs: number_of(&doc, "refresh_token_expires_in"),
         scope: prov_types::text_of(&doc, "scope"),
+        account_uuid: "".text(),
+        organization_uuid: "".text(),
+    };
+    if let Some(account) = doc.get("account") {
+        grant.account_uuid = prov_types::text_of(account, "uuid");
     }
+    if let Some(org) = doc.get("organization") {
+        grant.organization_uuid = prov_types::text_of(org, "uuid");
+    }
+    grant
 }
 
 fn has_word(text: &[u8], word: &[u8]) -> bool {
@@ -579,15 +737,18 @@ fn replace_member(doc: &json::Value, key: &[u8], value: json::Value) -> json::Va
     .Object(top)
 }
 
-// Persists a Claude refresh grant. The caller holds `claude_lock_path(dir)`. Compare-and-swap:
-// when the stored refresh token is no longer the one that was posted, a sibling already rotated
-// it, so the stored login is adopted and nothing is written. Unknown fields are preserved.
+// Persists a Claude refresh grant. The caller holds `claude_refresh_lock(dir)`; the save itself
+// runs under `claude_write_lock(dir)`. Compare-and-swap: when the stored refresh token is no
+// longer the one that was posted, a sibling already rotated it, so the stored login is adopted and
+// nothing is written. Unknown fields are preserved.
 pub fn store_claude_grant(
     dir: &[u8],
     posted: &ClaudeOAuth,
     grant: &TokenGrant,
     now: u64
 ) -> AuthError!ClaudeOAuth {
+    write := claude_write_lock(dir, LOCK_TIMEOUT_MS)?;
+    defer write.release();
     path := claude_credentials_path(dir);
     let Some(data) = read_file(&path) else {
         return AuthError::NotConfigured(f"Claude login at {path} disappeared during refresh");
@@ -624,6 +785,132 @@ pub fn store_claude_grant(
     updated := replace_member(&doc, "claudeAiOauth", .Object(o));
     write_secret_file(&path, &json::to_text(&updated))?;
     parse_claude(&updated, &path)
+}
+
+// Saves an authorization-code grant as the authority's login, replacing any previous one (other
+// top-level fields are kept), under the write lock. The grant must carry a refresh token, a
+// lifetime and the inference scope; the account it names is bound as `borgClaudeSubscription`.
+pub fn store_claude_login(dir: &[u8], grant: &TokenGrant, now: u64) -> AuthError!() {
+    if grant.refresh_token.len() == 0 {
+        return AuthError::Invalid("Claude login omitted refresh token; not persisted".text());
+    }
+    if grant.expires_in_secs == 0 {
+        return AuthError::Invalid("Claude login has no token lifetime; not persisted".text());
+    }
+    if !has_word(&grant.scope, "user:inference") {
+        return AuthError::Invalid("Claude login lacks user:inference; not persisted".text());
+    }
+    write := claude_write_lock(dir, LOCK_TIMEOUT_MS)?;
+    defer write.release();
+    path := claude_credentials_path(dir);
+    mut doc: json::Value = .Object(json::Member[]);
+    if let Some(data) = read_file(&path) {
+        if let Some(existing) = prov_types::parse_json(&data) {
+            if prov_types::is_object(&existing) {
+                doc = existing;
+            }
+        }
+    }
+    mut o := json::Member[];
+    put_member(&mut o, "clientId", prov_types::jstr(claude_client_id().bytes()));
+    put_member(&mut o, "accessToken", prov_types::jstr(&grant.access_token));
+    put_member(&mut o, "expiresAt", prov_types::jint(now + grant.expires_in_secs * 1000));
+    put_member(&mut o, "scopes", split_scopes(&grant.scope));
+    put_member(&mut o, "refreshToken", prov_types::jstr(&grant.refresh_token));
+    if grant.refresh_expires_in_secs > 0 {
+        put_member(
+            &mut o,
+            "refreshTokenExpiresAt",
+            prov_types::jint(now + grant.refresh_expires_in_secs * 1000)
+        );
+    }
+    mut top := json::Member[];
+    if let Some(members) = doc.as_object() {
+        for m in members {
+            if m.key != "borgClaudeSubscription" {
+                top.push(
+                    json::Member { key: m.key.text(), value: prov_types::json_clone(&m.value) }
+                );
+            }
+        }
+    }
+    put_member(&mut top, "claudeAiOauth", .Object(o));
+    if (grant.account_uuid.len() > 0) && (grant.organization_uuid.len() > 0) {
+        put_member(
+            &mut top,
+            "borgClaudeSubscription",
+            binding(&grant.account_uuid, &grant.organization_uuid)
+        );
+    }
+    write_secret_file(&path, &json::to_text(&json::Value::Object(top)))
+}
+
+fn binding(account: &[u8], organization: &[u8]) -> json::Value {
+    mut b := prov_types::JsonObject::new();
+    b.str("accountUuid", account);
+    b.str("organizationUuid", organization);
+    b.value()
+}
+
+// Records a verified profile (`/api/oauth/profile`) on the login: its plan and rate-limit tier,
+// and the account it belongs to. A profile of another account than the one already bound is
+// refused and nothing is written.
+pub fn apply_claude_profile(dir: &[u8], profile: &json::Value) -> AuthError!() {
+    mut account := "".text();
+    if let Some(a) = profile.get("account") {
+        account = prov_types::text_of(a, "uuid");
+    }
+    mut org := "".text();
+    mut kind := "".text();
+    mut tier := "".text();
+    if let Some(o) = profile.get("organization") {
+        org = prov_types::text_of(o, "uuid");
+        tier = prov_types::text_of(o, "rate_limit_tier");
+        match prov_types::text_of(o, "organization_type").bytes() {
+            "claude_max" => {
+                kind = "max".text();
+            },
+            "claude_pro" => {
+                kind = "pro".text();
+            },
+            "claude_enterprise" => {
+                kind = "enterprise".text();
+            },
+            "claude_team" => {
+                kind = "team".text();
+            },
+            _ => {}
+        }
+    }
+    if (account.len() == 0) || (org.len() == 0) {
+        return AuthError::Invalid("Claude profile omitted its account or organization".text());
+    }
+    write := claude_write_lock(dir, LOCK_TIMEOUT_MS)?;
+    defer write.release();
+    path := claude_credentials_path(dir);
+    let Some(data) = read_file(&path) else {
+        return AuthError::NotConfigured(f"no Claude subscription login at {path}");
+    };
+    let Some(doc) = prov_types::parse_json(&data) else {
+        return AuthError::Invalid(f"{path} is not valid JSON");
+    };
+    stored := parse_claude(&doc, &path)?;
+    if (stored.account_uuid.len() > 0)
+        && ((stored.account_uuid != account) || (stored.organization_uuid != org)) {
+        return AuthError::Invalid(
+            "Claude subscription account/organization changed; reconnect explicitly".text()
+        );
+    }
+    mut o := object_members(&doc, "claudeAiOauth");
+    if kind.len() > 0 {
+        put_member(&mut o, "subscriptionType", prov_types::jstr(&kind));
+    }
+    if tier.len() > 0 {
+        put_member(&mut o, "rateLimitTier", prov_types::jstr(&tier));
+    }
+    mut updated := replace_member(&doc, "claudeAiOauth", .Object(o));
+    updated = replace_member(&updated, "borgClaudeSubscription", binding(&account, &org));
+    write_secret_file(&path, &json::to_text(&updated))
 }
 
 // ---- ChatGPT / Codex subscription (`auth.json`) --------------------------------------------
@@ -690,8 +977,18 @@ fn jwt_claims(token: &[u8]) -> json::Value? {
     prov_types::parse_json(&payload)
 }
 
+// The flock beside a ChatGPT `auth.json`: the file's extension replaced by `borg-lock`, as v1 names
+// it (`auth.json` -> `auth.borg-lock`).
 pub fn codex_lock_path(file: &[u8]) -> string {
-    f"{file.text()}.borg-lock"
+    mut cut := file.len();
+    for i, b in file {
+        if b == '/' {
+            cut = file.len();
+        } else if b == '.' {
+            cut = i;
+        }
+    }
+    f"{file[..cut].text()}.borg-lock"
 }
 
 fn parse_codex(doc: &json::Value, path: &[u8]) -> AuthError!CodexAuth {
@@ -815,6 +1112,39 @@ pub fn store_openai_grant(
     next
 }
 
+// Saves a device-login token exchange as the ChatGPT authority `file` (0600, atomic, pretty JSON)
+// under its lock. Access, refresh and id tokens are required, and the access token must name its
+// ChatGPT account.
+pub fn store_codex_login(file: &[u8], grant: &TokenGrant, stamp: &[u8]) -> AuthError!CodexAuth {
+    if (grant.refresh_token.len() == 0) || (grant.id_token.len() == 0) {
+        return AuthError::Invalid("ChatGPT login omitted a required token".text());
+    }
+    mut account := "".text();
+    if let Some(claims) = jwt_claims(&grant.access_token) {
+        if let Some(a) = claims.get("https://api.openai.com/auth") {
+            account = prov_types::text_of(a, "chatgpt_account_id");
+        }
+    }
+    if account.len() == 0 {
+        return AuthError::Invalid("ChatGPT access token omitted account identity".text());
+    }
+    mut tokens := prov_types::JsonObject::new();
+    tokens.str("access_token", &grant.access_token);
+    tokens.str("refresh_token", &grant.refresh_token);
+    tokens.str("id_token", &grant.id_token);
+    tokens.str("account_id", &account);
+    mut doc := prov_types::JsonObject::new();
+    doc.str("auth_mode", "chatgpt");
+    doc.set("tokens", tokens.value());
+    doc.str("last_refresh", stamp);
+    value := doc.value();
+    login := parse_codex(&value, file)?;
+    lock := lock_file(&codex_lock_path(file), LOCK_TIMEOUT_MS)?;
+    defer lock.release();
+    write_secret_file(file, &json::to_pretty(&value))?;
+    login
+}
+
 // ---- Resolved credentials ------------------------------------------------------------------
 
 // The route a turn bills to. `secret` leaves this struct only through `expose_secret`.
@@ -904,6 +1234,373 @@ pub fn valid_account_name(name: &[u8]) -> bool {
     true
 }
 
+// ---- Login lanes -----------------------------------------------------------------------------
+
+// A built-in provider whose logins Borg keeps: browser sign-ins, OAuth authorities, named
+// subscription keys and pay-per-use API keys.
+pub enum Lane: u8 {
+    Claude = 0,
+    Codex = 1,
+    Gemini = 2,
+    OpenCode = 3,
+    Glm = 4,
+    Kimi = 5,
+    Qwen = 6,
+    OpenRouter = 7,
+    Vercel = 8,
+    Grok = 9,
+    Muse = 10
+}
+
+pub fn all_lanes() -> Lane[] {
+    Lane[
+        .Claude,
+        .Codex,
+        .Gemini,
+        .OpenCode,
+        .Glm,
+        .Kimi,
+        .Qwen,
+        .OpenRouter,
+        .Vercel,
+        .Grok,
+        .Muse
+    ]
+}
+
+// Storage id, shared with the credential store keys.
+pub fn lane_id(lane: Lane) -> &'static str {
+    match lane {
+        .Claude => {
+            return "claude";
+        },
+        .Codex => {
+            return "openai";
+        },
+        .Gemini => {
+            return "google";
+        },
+        .OpenCode => {
+            return "opencode";
+        },
+        .Glm => {
+            return "glm";
+        },
+        .Kimi => {
+            return "kimi";
+        },
+        .Qwen => {
+            return "qwen";
+        },
+        .OpenRouter => {
+            return "openrouter";
+        },
+        .Vercel => {
+            return "vercel";
+        },
+        .Grok => {
+            return "grok";
+        },
+        .Muse => {
+            return "muse";
+        }
+    }
+}
+
+pub fn lane_label(lane: Lane) -> &'static str {
+    match lane {
+        .Claude => {
+            return "Claude";
+        },
+        .Codex => {
+            return "ChatGPT";
+        },
+        .Gemini => {
+            return "Gemini";
+        },
+        .OpenCode => {
+            return "OpenCode Go";
+        },
+        .Glm => {
+            return "GLM Coding Plan";
+        },
+        .Kimi => {
+            return "Kimi Code";
+        },
+        .Qwen => {
+            return "Qwen Coding Plan";
+        },
+        .OpenRouter => {
+            return "OpenRouter";
+        },
+        .Vercel => {
+            return "Vercel AI Gateway";
+        },
+        .Grok => {
+            return "Grok Build";
+        },
+        .Muse => {
+            return "Muse Code";
+        }
+    }
+}
+
+// What a user types to name a lane (storage ids and their aliases, `opencode-go` included).
+pub fn parse_lane(text: &[u8]) -> Lane? {
+    key := text.trim().to_lower();
+    match key.text().bytes() {
+        "claude" | "anthropic" => {
+            return Some(.Claude);
+        },
+        "codex" | "openai" | "chatgpt" => {
+            return Some(.Codex);
+        },
+        "gemini" | "google" => {
+            return Some(.Gemini);
+        },
+        "opencode" | "opencode-go" | "go" => {
+            return Some(.OpenCode);
+        },
+        "glm" | "zai" => {
+            return Some(.Glm);
+        },
+        "kimi" | "moonshot" => {
+            return Some(.Kimi);
+        },
+        "qwen" | "alibaba" => {
+            return Some(.Qwen);
+        },
+        "openrouter" => {
+            return Some(.OpenRouter);
+        },
+        "vercel" => {
+            return Some(.Vercel);
+        },
+        "grok" | "xai" => {
+            return Some(.Grok);
+        },
+        "muse" | "meta" => {
+            return Some(.Muse);
+        },
+        _ => {
+            return None;
+        }
+    }
+}
+
+// Whether a subscription on this lane is connected by signing in with a browser.
+pub fn signs_in(lane: Lane) -> bool {
+    (lane == .Claude) || (lane == .Codex) || (lane == .Gemini) || (lane == .Grok) || (lane == .Muse)
+}
+
+// The OAuth login registry behind a lane, for lanes whose logins are authority paths.
+pub fn oauth_provider(lane: Lane) -> Provider? {
+    if lane == .Claude {
+        return Some(.Claude);
+    }
+    if lane == .Codex {
+        return Some(.OpenAI);
+    }
+    None
+}
+
+// Whether a login spends a subscription's allowance or is billed per use through an API key.
+pub enum AccountKind: u8 {
+    Subscription = 0,
+    ApiKey = 1
+}
+
+pub fn kind_name(kind: AccountKind) -> &'static str {
+    if kind == .Subscription {
+        return "subscription";
+    }
+    "api_key"
+}
+
+pub fn parse_kind(text: &[u8]) -> AccountKind? {
+    match text {
+        "subscription" => {
+            return Some(.Subscription);
+        },
+        "api_key" | "api-key" => {
+            return Some(.ApiKey);
+        },
+        _ => {
+            return None;
+        }
+    }
+}
+
+// The key registry that keeps a lane's `kind` logins as keys, or "" when that kind is not a key
+// on the lane: subscription keys for OpenCode Go and the coding plans, pay-per-use API keys for
+// Claude, ChatGPT, OpenRouter and Vercel.
+pub fn key_registry(lane: Lane, kind: AccountKind) -> &'static str {
+    if kind == .Subscription {
+        match lane {
+            .OpenCode => {
+                return "opencode";
+            },
+            .Glm => {
+                return "glm";
+            },
+            .Kimi => {
+                return "kimi";
+            },
+            .Qwen => {
+                return "qwen";
+            },
+            _ => {
+                return "";
+            }
+        }
+    }
+    match lane {
+        .Claude => {
+            return "anthropic_key";
+        },
+        .Codex => {
+            return "openai_key";
+        },
+        .OpenRouter => {
+            return "openrouter";
+        },
+        .Vercel => {
+            return "vercel";
+        },
+        _ => {
+            return "";
+        }
+    }
+}
+
+// The environment variable that overrides a key registry's stored keys.
+fn key_env(registry: &[u8]) -> &'static str {
+    match registry {
+        "opencode" => {
+            return "OPENCODE_GO_API_KEY";
+        },
+        "glm" => {
+            return "ZAI_API_KEY";
+        },
+        "kimi" => {
+            return "KIMI_API_KEY";
+        },
+        "qwen" => {
+            return "BAILIAN_CODING_PLAN_API_KEY";
+        },
+        "anthropic_key" => {
+            return "ANTHROPIC_API_KEY";
+        },
+        "openai_key" => {
+            return "OPENAI_API_KEY";
+        },
+        "openrouter" => {
+            return "OPENROUTER_API_KEY";
+        },
+        _ => {
+            return "VERCEL_AI_GATEWAY_API_KEY";
+        }
+    }
+}
+
+// The single key a registry kept before named keys existed, reported as the `default` login.
+fn key_legacy(registry: &[u8]) -> &'static str {
+    match registry {
+        "opencode" => {
+            return "opencode_go_api_key";
+        },
+        "glm" => {
+            return "zai_api_key";
+        },
+        "kimi" => {
+            return "kimi_api_key";
+        },
+        "qwen" => {
+            return "qwen_api_key";
+        },
+        "anthropic_key" => {
+            return "anthropic_api_key";
+        },
+        "openai_key" => {
+            return "openai_api_key";
+        },
+        "openrouter" => {
+            return "openrouter_api_key";
+        },
+        _ => {
+            return "vercel_ai_gateway_api_key";
+        }
+    }
+}
+
+fn plan_lane(lane: Lane) -> bool {
+    (lane == .Glm) || (lane == .Kimi) || (lane == .Qwen)
+}
+
+// One named key.
+pub struct KeyAccount {
+    pub name: string,
+    pub active: bool
+}
+
+// What happens when a lane has several connected subscriptions. Stored with v1's ids.
+pub enum Strategy: u8 {
+    Manual = 0,
+    MostHeadroom = 1,
+    SoonestReset = 2
+}
+
+pub fn strategy_id(s: Strategy) -> &'static str {
+    match s {
+        .Manual => {
+            return "manual";
+        },
+        .MostHeadroom => {
+            return "headroom";
+        },
+        .SoonestReset => {
+            return "drain";
+        }
+    }
+}
+
+pub fn parse_strategy(text: &[u8]) -> Strategy? {
+    key := text.trim().to_lower();
+    match key.text().bytes() {
+        "manual" | "manual-only" | "off" => {
+            return Some(.Manual);
+        },
+        "headroom" | "most-headroom" | "most_headroom" | "most" => {
+            return Some(.MostHeadroom);
+        },
+        "drain"
+            | "soonest"
+            | "soonest-reset"
+            | "soonest_reset"
+            | "auto"
+            | "automatic"
+            | "on"
+            | "balance" => {
+            return Some(.SoonestReset);
+        },
+        _ => {
+            return None;
+        }
+    }
+}
+
+fn kv(key: &[u8], value: &[u8]) -> prov_types::Header {
+    prov_types::Header { name: key.text(), value: value.text() }
+}
+
+// The variable that pins a provider's selected authority over every stored selection.
+fn override_env(provider: Provider) -> &'static str {
+    if provider == .Claude {
+        return "BORG_CLAUDE_CONFIG_DIR";
+    }
+    "BORG_OPENAI_AUTH_FILE"
+}
+
 pub struct AuthManager {
     pub env: EnvVars,
     pub home: string,
@@ -947,23 +1644,59 @@ impl AuthManager {
         self.store.get(key)
     }
 
-    // Read-modify-write of the store under `<borg_home>/credentials.lock`.
+    // Read-modify-write of the store under `<borg_home>/credentials.lock`; "" removes `key`.
     pub fn update_store(&mut self, key: &[u8], value: &[u8]) -> AuthError!() {
+        if value.len() == 0 {
+            return self.write_store(&prov_types::Header[], &string[key.text()]);
+        }
+        self.write_store(&prov_types::Header[kv(key, value)], &string[])
+    }
+
+    // One locked update: `removes` deleted, then `sets` written, so a login and its selection are
+    // never observed half-written.
+    fn write_store(&mut self, sets: &prov_types::Header[], removes: &string[]) -> AuthError!() {
         lock := lock_file(&f"{self.borg_home}/credentials.lock", LOCK_TIMEOUT_MS)?;
         defer lock.release();
         mut fresh := load_store(&self.store.path)?;
-        if value.len() == 0 {
+        for key in removes {
             fresh.remove(key);
-        } else {
-            fresh.set(key, value);
+        }
+        for h in sets {
+            fresh.set(&h.name, &h.value);
         }
         write_secret_file(&fresh.path, &fresh.text())?;
         self.store = fresh;
         ()
     }
 
+    // Claude Code's discovery: CLAUDE_SECURESTORAGE_CONFIG_DIR, CLAUDE_CONFIG_DIR, ~/.claude.
     fn default_claude_dir(&self) -> string {
-        or_default(self.env.get("CLAUDE_CONFIG_DIR"), f"{self.home}/.claude")
+        or_default(
+            self.env.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"),
+            or_default(self.env.get("CLAUDE_CONFIG_DIR"), f"{self.home}/.claude")
+        )
+    }
+
+    // Where a new Claude login is written: a named account's own directory, or for a re-login the
+    // selected Borg authority, `<borg_home>/claude` when none is selected (never Claude Code's
+    // directory: two programs refreshing one login invalidate each other's tokens).
+    pub fn claude_login_dir(&self, name: &[u8]) -> string {
+        if name.len() > 0 {
+            return f"{self.borg_home}/accounts/claude/{name.text()}";
+        }
+        explicit := or_default(
+            self.env.get("BORG_CLAUDE_CONFIG_DIR"),
+            self.store.get("claude_subscription_config_dir")
+        );
+        or_default(explicit, f"{self.borg_home}/claude")
+    }
+
+    // Where a new ChatGPT login is written: a named account's own `auth.json`, or the selected one.
+    pub fn openai_login_file(&self, name: &[u8]) -> string {
+        if name.len() > 0 {
+            return f"{self.borg_home}/accounts/openai/{name.text()}/auth.json";
+        }
+        self.openai_auth_file()
     }
 
     // The selected Claude authority directory (contract §0.2).
@@ -1053,28 +1786,35 @@ impl AuthManager {
         "default".text()
     }
 
-    fn api_key(&self, env_name: &[u8], store_key: &[u8]) -> (string, string) {
-        from_env := self.env.get(env_name);
+    // The key a registry's turns spend and where it came from: the environment wins, then the
+    // selected named key, then the single legacy key ("" when none).
+    pub fn lane_key(&self, registry: &[u8]) -> (string, string) {
+        env_name := key_env(registry);
+        from_env := self.env.get(env_name.bytes());
         if from_env.len() > 0 {
             return (from_env, env_name.text());
         }
-        stored := self.store.get(store_key);
+        id := registry.text();
+        selected := self.store.get(&f"{id}_account");
+        if selected.len() > 0 {
+            named := self.store.get(&f"{id}_account_{selected}");
+            if named.len() > 0 {
+                return (named, f"credentials.json:{id}_account_{selected}");
+            }
+        }
+        legacy := key_legacy(registry);
+        stored := self.store.get(legacy.bytes());
         if stored.len() > 0 {
-            return (stored, f"credentials.json:{store_key.text()}");
+            return (stored, f"credentials.json:{legacy}");
         }
         ("".text(), "".text())
     }
 
-    fn key_credential(
-        &self,
-        provider: Provider,
-        env_name: &[u8],
-        store_key: &[u8]
-    ) -> AuthError!Credential {
-        (key, source) := self.api_key(env_name, store_key);
+    fn key_credential(&self, provider: Provider, registry: &[u8]) -> AuthError!Credential {
+        (key, source) := self.lane_key(registry);
         if key.len() == 0 {
             return AuthError::NotConfigured(
-                f"{provider_name(provider)}: no subscription login and no {env_name.text()}"
+                f"{provider_name(provider)}: no subscription login and no {key_env(registry)}"
             );
         }
         Credential {
@@ -1116,7 +1856,7 @@ impl AuthManager {
     fn resolve_claude(&self, now: u64) -> AuthError!Credential {
         mode := self.store.get("claude_auth_mode");
         if mode == "api-key" {
-            return self.key_credential(.Claude, "ANTHROPIC_API_KEY", "anthropic_api_key");
+            return self.key_credential(.Claude, "anthropic_key");
         }
         dir := self.claude_dir();
         match load_claude(&dir) {
@@ -1137,7 +1877,7 @@ impl AuthManager {
                 if (e.code() != "not_configured") || (mode == "subscription") {
                     return e;
                 }
-                return self.key_credential(.Claude, "ANTHROPIC_API_KEY", "anthropic_api_key");
+                return self.key_credential(.Claude, "anthropic_key");
             }
         }
     }
@@ -1188,7 +1928,7 @@ impl AuthManager {
                 );
             }
         }
-        mut cred := self.key_credential(.OpenAI, "OPENAI_API_KEY", "openai_api_key");
+        mut cred := self.key_credential(.OpenAI, "openai_key");
         match cred {
             c: Credential => {
                 return c;
@@ -1232,7 +1972,7 @@ impl AuthManager {
 
     // OpenCode Go keys are Go-plan keys: every source bills the subscription.
     fn resolve_opencode(&self) -> AuthError!Credential {
-        (env_key, env_source) := self.api_key("OPENCODE_GO_API_KEY", "opencode_go_api_key");
+        (env_key, env_source) := self.lane_key("opencode");
         mut key := env_key;
         mut source := env_source;
         if key.len() == 0 {
@@ -1282,11 +2022,8 @@ impl AuthManager {
         if provider == .OpenCodeGo {
             return AuthError::UnknownAccount("OpenCode Go has no named accounts".text());
         }
-        mut env_name := "BORG_OPENAI_AUTH_FILE";
-        if provider == .Claude {
-            env_name = "BORG_CLAUDE_CONFIG_DIR";
-        }
-        if self.env.get(env_name).len() > 0 {
+        env_name := override_env(provider);
+        if self.env.get(env_name.bytes()).len() > 0 {
             return AuthError::EnvOverride(f"{env_name} is set; unset it to switch accounts");
         }
         if !valid_account_name(name) {
@@ -1390,6 +2127,443 @@ impl AuthManager {
             );
         }
         out
+    }
+
+    // Names of a key registry's named logins (`<id>_account_<name>`, not the `used_` stamps or
+    // the lane's switching strategy).
+    fn named_keys(&self, registry: &[u8]) -> string[] {
+        prefix := f"{registry.text()}_account_";
+        mut out := string[];
+        for key in self.store.keys() {
+            if key.bytes().starts_with(prefix.bytes()) {
+                name := key[prefix.len()..].text();
+                if !name.starts_with("used_") && (name != "strategy") {
+                    out.push(name);
+                }
+            }
+        }
+        out
+    }
+
+    fn registry_accounts(&self, registry: &[u8]) -> KeyAccount[] {
+        mut names := self.named_keys(registry);
+        if (names.len() == 0) && (self.store.get(key_legacy(registry).bytes()).len() > 0) {
+            names.push("default".text());
+        }
+        mut selected := self.store.get(&f"{registry.text()}_account");
+        if selected.len() == 0 {
+            selected = "default".text();
+        }
+        mut out := KeyAccount[];
+        for name in names {
+            mut at := out.len();
+            for i, a in &out {
+                if name.bytes() < a.name.bytes() {
+                    at = i;
+                    break;
+                }
+            }
+            active := name == selected;
+            out.insert(at, KeyAccount { name: name, active: active });
+        }
+        out
+    }
+
+    // The named keys of a lane's `kind` logins, sorted, the one turns spend marked active. A
+    // registry that only has its legacy single key reports it as `default`.
+    pub fn key_accounts(&self, lane: Lane, kind: AccountKind) -> KeyAccount[] {
+        registry := key_registry(lane, kind);
+        if registry.len() == 0 {
+            return KeyAccount[];
+        }
+        self.registry_accounts(registry.bytes())
+    }
+
+    fn key_registry_for(lane: Lane, kind: AccountKind) -> AuthError!string {
+        registry := key_registry(lane, kind);
+        if registry.len() == 0 {
+            return AuthError::Invalid(
+                f"{lane_label(lane)} keeps no {kind_name(kind)} keys; it is connected by signing in"
+            );
+        }
+        registry.text()
+    }
+
+    // Connects `key` under `name` and selects it, in one locked write. A registry that still has
+    // its legacy single key keeps it as `default`. A subscription key also routes its coding plan.
+    pub fn add_key_account(
+        &mut self,
+        lane: Lane,
+        kind: AccountKind,
+        name: &[u8],
+        key: &[u8]
+    ) -> AuthError!() {
+        registry := AuthManager::key_registry_for(lane, kind)?;
+        if !valid_account_name(name) {
+            return AuthError::Invalid(f"invalid login name {name.text()}");
+        }
+        secret := key.trim();
+        if secret.len() == 0 {
+            return AuthError::Invalid("the key cannot be empty".text());
+        }
+        mut sets := prov_types::Header[];
+        legacy := self.store.get(key_legacy(&registry).bytes());
+        if (self.named_keys(&registry).len() == 0) && (legacy.len() > 0) {
+            sets.push(kv(&f"{registry}_account_default", &legacy));
+        }
+        sets.push(kv(&f"{registry}_account_{name.text()}", secret));
+        sets.push(kv(&f"{registry}_account", name));
+        if (kind == .Subscription) && plan_lane(lane) {
+            sets.push(kv("active_subscription", lane_id(lane).bytes()));
+        }
+        self.write_store(&sets, &string[])
+    }
+
+    // Replaces the key of a connected login, keeping the selection.
+    pub fn replace_key_account(
+        &mut self,
+        lane: Lane,
+        kind: AccountKind,
+        name: &[u8],
+        key: &[u8]
+    ) -> AuthError!() {
+        registry := AuthManager::key_registry_for(lane, kind)?;
+        secret := key.trim();
+        if secret.len() == 0 {
+            return AuthError::Invalid("the key cannot be empty".text());
+        }
+        mut known := false;
+        for a in &self.registry_accounts(&registry) {
+            known = known || (a.name == name);
+        }
+        if !known {
+            return AuthError::UnknownAccount(
+                f"no connected {lane_label(lane)} key named {name.text()}"
+            );
+        }
+        mut slot := f"{registry}_account_{name.text()}";
+        if self.store.get(&slot).len() == 0 {
+            slot = key_legacy(&registry).text();
+        }
+        self.write_store(&prov_types::Header[kv(&slot, secret)], &string[])
+    }
+
+    // Disconnects a login. A removed key that was selected hands the selection to another key (or
+    // clears it); removing the last key also forgets the legacy one. An OAuth login is forgotten
+    // with the directory Borg created for it; the last one is a sign-out the provider's own
+    // client does.
+    pub fn remove_account(
+        &mut self,
+        lane: Lane,
+        kind: AccountKind,
+        name: &[u8],
+        now: u64
+    ) -> AuthError!() {
+        registry := key_registry(lane, kind);
+        if registry.len() > 0 {
+            accounts := self.registry_accounts(registry.bytes());
+            mut removed: u64 = accounts.len();
+            for i, a in &accounts {
+                if a.name == name {
+                    removed = i;
+                }
+            }
+            if removed == accounts.len() {
+                return AuthError::UnknownAccount(
+                    f"no connected {lane_label(lane)} key named {name.text()}"
+                );
+            }
+            mut removes := string[];
+            removes.push(f"{registry}_account_{name.text()}");
+            removes.push(f"{registry}_account_used_{name.text()}");
+            if (name == "default") || (accounts.len() == 1) {
+                removes.push(key_legacy(registry.bytes()).text());
+            }
+            mut sets := prov_types::Header[];
+            if accounts[removed].active {
+                if accounts.len() == 1 {
+                    removes.push(f"{registry}_account");
+                } else {
+                    mut next := 0;
+                    if removed == 0 {
+                        next = 1;
+                    }
+                    sets.push(kv(&f"{registry}_account", &accounts[next].name));
+                }
+            }
+            return self.write_store(&sets, &removes);
+        }
+        let Some(provider) = oauth_provider(lane) else {
+            return AuthError::UnknownAccount(f"{lane_label(lane)} keeps no such login");
+        };
+        if kind != .Subscription {
+            return AuthError::UnknownAccount(f"{lane_label(lane)} keeps no such login");
+        }
+        self.remove_login(provider, name, now)
+    }
+
+    fn remove_login(&mut self, provider: Provider, name: &[u8], now: u64) -> AuthError!() {
+        if !valid_account_name(name) {
+            return AuthError::UnknownAccount(f"invalid account name {name.text()}");
+        }
+        accounts := self.accounts(provider, now);
+        mut removed: u64 = accounts.len();
+        for i, a in &accounts {
+            if a.name == name {
+                removed = i;
+            }
+        }
+        if removed == accounts.len() {
+            return AuthError::UnknownAccount(
+                f"no connected {provider_name(provider)} login named {name.text()}"
+            );
+        }
+        if accounts.len() == 1 {
+            return AuthError::Invalid(
+                f"cannot remove the only connected {provider_name(provider)} login"
+            );
+        }
+        if accounts[removed].active && (self.env.get(override_env(provider).bytes()).len() > 0) {
+            return AuthError::EnvOverride(
+                f"{override_env(provider)} selects this login; unset it before removing one"
+            );
+        }
+        mut sets := prov_types::Header[];
+        if accounts[removed].active {
+            mut next := 0;
+            if removed == 0 {
+                next = 1;
+            }
+            authority := &accounts[next].authority;
+            sets.push(kv(&f"{provider_name(provider)}_account_{accounts[next].name}", authority));
+            sets.push(kv(AuthManager::selection_key(provider).bytes(), authority));
+        }
+        mut removes := string[];
+        removes.push(f"{provider_name(provider)}_account_{name.text()}");
+        self.write_store(&sets, &removes)?;
+        owned := f"{self.borg_home}/accounts/{provider_name(provider)}/{name.text()}";
+        mut owned_authority := owned.text();
+        if provider == .OpenAI {
+            owned_authority.append("/auth.json");
+        }
+        if accounts[removed].authority == owned_authority {
+            fs::remove_dir_all(&owned);
+        }
+        ()
+    }
+
+    // Makes `name` the login the lane's next turn spends; on a lane with both kinds this also
+    // chooses how its turns are billed.
+    pub fn switch_account(
+        &mut self,
+        lane: Lane,
+        kind: AccountKind,
+        name: &[u8],
+        now: u64
+    ) -> AuthError!() {
+        registry := key_registry(lane, kind);
+        if registry.len() > 0 {
+            mut found := false;
+            mut active := false;
+            for a in &self.registry_accounts(registry.bytes()) {
+                if a.name == name {
+                    found = true;
+                    active = a.active;
+                }
+            }
+            if !found {
+                return AuthError::UnknownAccount(
+                    f"no connected {lane_label(lane)} key named {name.text()}"
+                );
+            }
+            if !active {
+                mut sets := prov_types::Header[];
+                sets.push(kv(&f"{registry}_account", name));
+                sets.push(kv(&f"{registry}_account_used_{name.text()}", &f"{now / 1000}"));
+                self.write_store(&sets, &string[])?;
+            }
+        } else {
+            let Some(provider) = oauth_provider(lane) else {
+                return AuthError::UnknownAccount(f"{lane_label(lane)} keeps no such login");
+            };
+            if kind != .Subscription {
+                return AuthError::UnknownAccount(f"{lane_label(lane)} keeps no such login");
+            }
+            self.select_account(provider, name)?;
+        }
+        self.set_billing(lane, kind)
+    }
+
+    fn set_billing(&mut self, lane: Lane, kind: AccountKind) -> AuthError!() {
+        mut mode := "subscription";
+        if kind == .ApiKey {
+            mode = "api-key";
+        }
+        if lane == .Claude {
+            return self.update_store("claude_auth_mode", mode.bytes());
+        }
+        if lane == .Codex {
+            return self.update_store("openai_auth_mode", mode.bytes());
+        }
+        if plan_lane(lane) && (kind == .Subscription) {
+            return self.update_store("active_subscription", lane_id(lane).bytes());
+        }
+        ()
+    }
+
+    // The lane's switching policy; a lane that never chose one spends the allowance that resets
+    // first.
+    pub fn account_strategy(&self, lane: Lane) -> Strategy {
+        parse_strategy(&self.store.get(&f"{lane_id(lane)}_account_strategy")) ?? .SoonestReset
+    }
+
+    pub fn set_account_strategy(&mut self, lane: Lane, strategy: Strategy) -> AuthError!() {
+        self.update_store(&f"{lane_id(lane)}_account_strategy", strategy_id(strategy).bytes())
+    }
+
+    // How the lane's next turn bills: "subscription", "api_key", or "none" for a coding plan that
+    // is not the active one.
+    fn billing_of(&self, lane: Lane, now: u64) -> &'static str {
+        if plan_lane(lane) {
+            plan := or_default(
+                self.env.get("BORG_SUBSCRIPTION"),
+                self.store.get("active_subscription")
+            );
+            if plan == lane_id(lane) {
+                return "subscription";
+            }
+            return "none";
+        }
+        if (lane == .OpenRouter) || (lane == .Vercel) {
+            return "api_key";
+        }
+        let Some(provider) = oauth_provider(lane) else {
+            return "subscription";
+        };
+        mut mode := self.store.get("claude_auth_mode");
+        if provider == .OpenAI {
+            mode = self.store.get("openai_auth_mode");
+        }
+        if mode == "api-key" {
+            return "api_key";
+        }
+        if mode.len() == 0 {
+            match self.resolve(provider, now) {
+                c: Credential => {
+                    if c.billing == .ApiKey {
+                        return "api_key";
+                    }
+                },
+                e: AuthError => {}
+            }
+        }
+        "subscription"
+    }
+
+    fn key_views(&self, lane: Lane, kind: AccountKind, billing: &[u8], out: &mut json::Value[]) {
+        for a in self.key_accounts(lane, kind) {
+            mut o := prov_types::JsonObject::new();
+            o.str("kind", kind_name(kind).bytes());
+            o.str("name", &a.name);
+            o.set("active", .Bool(a.active && (billing == kind_name(kind))));
+            out.push(o.value());
+        }
+    }
+
+    // Every lane's logins for the settings screen (`accounts.list`), secret-free: lane id and
+    // label, how it connects, the switching strategy, how turns bill, and each login with the
+    // one the next turn spends marked active (subscriptions first, then API keys).
+    pub fn lane_views_json(&self, now: u64) -> json::Value {
+        mut lanes := json::Value[];
+        for lane in all_lanes() {
+            billing := self.billing_of(lane, now);
+            mut accounts := json::Value[];
+            if let Some(provider) = oauth_provider(lane) {
+                logins := self.accounts(provider, now);
+                // A host with no login reports a not-configured `default`: nothing is connected.
+                unconnected := (logins.len() == 1) && (logins[0].status == "not-configured");
+                for a in logins {
+                    if unconnected {
+                        break;
+                    }
+                    mut o := prov_types::JsonObject::new();
+                    o.str("kind", "subscription");
+                    o.str("name", &a.name);
+                    o.set("active", .Bool(a.active && (billing == "subscription")));
+                    o.str("status", &a.status);
+                    o.str("plan", &a.plan);
+                    accounts.push(o.value());
+                }
+            }
+            self.key_views(lane, .Subscription, billing.bytes(), &mut accounts);
+            self.key_views(lane, .ApiKey, billing.bytes(), &mut accounts);
+            mut v := prov_types::JsonObject::new();
+            v.str("lane", lane_id(lane).bytes());
+            v.str("label", lane_label(lane).bytes());
+            v.set("signs_in", .Bool(signs_in(lane)));
+            v.set("oauth", .Bool(oauth_provider(lane).is_some()));
+            v.str("subscription_keys", key_registry(lane, .Subscription).bytes());
+            v.str("api_keys", key_registry(lane, .ApiKey).bytes());
+            v.str("strategy", strategy_id(self.account_strategy(lane)).bytes());
+            v.str("billing", billing.bytes());
+            v.set("accounts", .Array(accounts));
+            lanes.push(v.value());
+        }
+        .Array(lanes)
+    }
+
+    // Records a finished sign-in. A named login is registered and selected (the login selected
+    // until now is kept as `default` the first time a name is used); an unnamed Claude login
+    // becomes the selected authority. A selection pinned by the environment refuses another one.
+    pub fn register_login(
+        &mut self,
+        provider: Provider,
+        name: &[u8],
+        authority: &[u8]
+    ) -> AuthError!() {
+        pinned := self.env.get(override_env(provider).bytes());
+        if (pinned.len() > 0) && (pinned != authority) {
+            return AuthError::EnvOverride(
+                f"{override_env(provider)} selects another authority; unset it to switch logins"
+            );
+        }
+        key := AuthManager::selection_key(provider);
+        if name.len() == 0 {
+            if provider == .Claude {
+                return self.update_store(key.bytes(), authority);
+            }
+            return ();
+        }
+        if !valid_account_name(name) {
+            return AuthError::UnknownAccount(f"invalid account name {name.text()}");
+        }
+        prefix := f"{provider_name(provider)}_account_";
+        mut named := false;
+        for k in self.store.keys() {
+            named = named || (k.bytes().starts_with(prefix.bytes()) && (k != f"{prefix}strategy"));
+        }
+        mut sets := prov_types::Header[];
+        current := self.authority(provider);
+        if !named && (current != authority) && self.login_present(provider, &current) {
+            sets.push(kv(&f"{prefix}default", &current));
+        }
+        sets.push(kv(&f"{prefix}{name.text()}", authority));
+        sets.push(kv(key.bytes(), authority));
+        self.write_store(&sets, &string[])
+    }
+
+    fn login_present(&self, provider: Provider, authority: &[u8]) -> bool {
+        if provider == .Claude {
+            match load_claude(authority) {
+                c: ClaudeOAuth => {
+                    return true;
+                },
+                e: AuthError => {
+                    return false;
+                }
+            }
+        }
+        fs::exists(authority)
     }
 
     // Secret-free readiness of every provider route.

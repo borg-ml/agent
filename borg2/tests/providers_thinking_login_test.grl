@@ -1,0 +1,1109 @@
+// Thinking/effort wire, ultrathink, the login lanes and the interactive sign-in engine: v1's
+// ultrathink cases, the reasoning each provider sends, named keys and switching, and the Claude
+// PKCE / ChatGPT device logins end to end against a local OAuth stub (exchange bodies, saved
+// documents, registry and selection), plus automatic refresh inside the refresh skew.
+module providers_thinking_login_test;
+use json;
+use strings;
+use fs;
+use ip;
+use socket;
+use host;
+use ffi_sys;
+use prov_types;
+use prov_anthropic;
+use prov_openai;
+use prov_acp;
+use prov_auth;
+use prov_router;
+use prov_login;
+use ultrathink;
+
+struct Suite {
+    passed: u64,
+    failed: u64
+}
+
+impl Suite {
+    fn check(&mut self, ok: bool, name: &[u8]) {
+        if ok {
+            self.passed += 1;
+        } else {
+            self.failed += 1;
+            println(f"FAIL {name.text()}");
+        }
+    }
+    fn eq(&mut self, got: &[u8], want: &[u8], name: &[u8]) {
+        if got != want {
+            println(f"  got:  {got.text()}");
+            println(f"  want: {want.text()}");
+        }
+        self.check(got == want, name);
+    }
+}
+
+// ---- ultrathink ------------------------------------------------------------------------------
+
+fn words(text: &str) -> string {
+    mut out := "".text();
+    for r in ultrathink::ultrathink_ranges(text) {
+        if out.len() > 0 {
+            out.append(",");
+        }
+        out.append(&text.bytes()[r.start..r.end]);
+    }
+    out
+}
+
+fn ultrathink_suite(t: &mut Suite) {
+    t.eq(&words("ultrathink about this"), "ultrathink", "ultrathink: leading word");
+    t.eq(&words("please UltraThink, then fix it."), "UltraThink", "ultrathink: any case");
+    t.eq(&words("ultrathink."), "ultrathink", "ultrathink: sentence end");
+    for ignored in string[
+        "/model ultrathink".text(),
+        "ultrathinking".text(),
+        "`ultrathink`".text(),
+        "\"ultrathink\"".text(),
+        "see (ultrathink) notes".text(),
+        "docs/ultrathink.md".text(),
+        "ultrathink/notes".text(),
+        "pre-ultrathink".text(),
+        "ultrathink?".text(),
+        "ultrathink.md".text()
+    ] {
+        t.check(
+            ultrathink::ultrathink_ranges(&ignored).len() == 0,
+            &f"ultrathink: ignores {ignored}"
+        );
+    }
+    t.eq(&words("don't ultrathink"), "ultrathink", "ultrathink: apostrophe quotes nothing");
+    t.eq(&words("\"ultrathink it"), "ultrathink", "ultrathink: unclosed quote is text");
+    r := ultrathink::ultrathink_ranges("é ultrathink");
+    t.check((r.len() == 1) && (r[0].start == 3) && (r[0].end == 13), "ultrathink: byte ranges");
+    t.eq(&ultrathink::effective_ultrathink_effort(""), "xhigh", "ultrathink: default rises");
+    t.eq(&ultrathink::effective_ultrathink_effort("low"), "xhigh", "ultrathink: low rises");
+    t.eq(&ultrathink::effective_ultrathink_effort("xhigh"), "xhigh", "ultrathink: xhigh stays");
+    t.eq(&ultrathink::effective_ultrathink_effort("max"), "max", "ultrathink: max never falls");
+    t.check(
+        ultrathink::is_ultrathink_model("claude-opus-5-5") && !ultrathink::is_ultrathink_model(
+            "claude-opus-4-8"
+        ),
+        "ultrathink: selectable models only"
+    );
+    t.check(ultrathink::ULTRATHINK_REMINDER.contains("\"ultrathink\""), "ultrathink: reminder");
+}
+
+// ---- Thinking wire ---------------------------------------------------------------------------
+
+fn request(model: &[u8], thinking: prov_types::ThinkingConfig) -> prov_types::TurnRequest {
+    prov_types::TurnRequest {
+        model: model.text(),
+        system: "You are Borg.".text(),
+        messages: prov_types::Message[
+            prov_types::Message {
+                role: .User,
+                content: prov_types::ContentPart[.Text("hi".text())],
+            }
+        ],
+        tools: prov_types::ToolSpec[],
+        thinking: thinking,
+        max_tokens: 0,
+        cache: .Ephemeral,
+        session_id: "s".text(),
+        request_id: "r".text(),
+        prompt_cache_key: "".text(),
+    }
+}
+
+fn claude_route(fast: bool) -> prov_anthropic::Route {
+    prov_anthropic::Route {
+        auth: .OAuth("tok".text()),
+        base_url: "".text(),
+        betas: string[],
+        parent_agent_id: "".text(),
+        fast: fast,
+    }
+}
+
+fn claude_wire(model: &[u8], effort: &str, fast: bool) -> (json::Value, string) {
+    req := request(model, prov_router::thinking_for("claude", &model.text(), effort));
+    built := prov_anthropic::build_request(&req, &claude_route(fast));
+    (json::parse(&built.body)!, (built.header("anthropic-beta") ?? "").text())
+}
+
+fn member(doc: &json::Value, path: &[u8]) -> string {
+    mut at := prov_types::json_clone(doc);
+    for key in path.split(".") {
+        let Some(next) = at.get(key) else {
+            return "<none>".text();
+        };
+        cloned := prov_types::json_clone(next);
+        at = cloned;
+    }
+    if let Some(s) = at.as_str() {
+        return s.text();
+    }
+    json::to_text(&at)
+}
+
+fn claude_suite(t: &mut Suite) {
+    // Required adaptive thinking: the default effort, the model's output limit, 1-hour cache.
+    (body, betas) := claude_wire("claude-opus-5-5", "", false);
+    t.eq(
+        &member(&body, "thinking"),
+        "{\"type\":\"adaptive\",\"display\":\"summarized\"}",
+        "claude: adaptive summarized"
+    );
+    t.eq(&member(&body, "output_config.effort"), "medium", "claude: default effort medium");
+    t.eq(&member(&body, "max_tokens"), "128000", "claude: max_tokens = min(default, max)");
+    t.eq(
+        &member(&body, "system"),
+        "[{\"type\":\"text\",\"text\":\"You are Borg.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]",
+        "claude: 1h cache ttl"
+    );
+    t.eq(
+        &betas,
+        "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,effort-2025-11-24,extended-cache-ttl-2025-04-11",
+        "claude: subscription betas"
+    );
+    (required, _) := claude_wire("claude-opus-5-5", "none", false);
+    t.eq(
+        &member(&required, "output_config.effort"),
+        "low",
+        "claude: required thinking runs at its lowest effort"
+    );
+    // Disabled thinking is sent explicitly, with no effort.
+    (off, off_betas) := claude_wire("claude-sonnet-4-6", "none", false);
+    t.eq(&member(&off, "thinking"), "{\"type\":\"disabled\"}", "claude: disabled thinking sent");
+    t.check(
+        !off.get("output_config").is_some() && !off_betas.contains("effort-"),
+        "claude: no effort when disabled"
+    );
+    // Budget thinking with the effort snapped up onto a three-rung ladder.
+    (budget, _) := claude_wire("claude-opus-4-5-20251101", "xhigh", false);
+    t.eq(
+        &member(&budget, "thinking"),
+        "{\"type\":\"enabled\",\"budget_tokens\":4096,\"display\":\"summarized\"}",
+        "claude: budget thinking"
+    );
+    t.eq(&member(&budget, "output_config.effort"), "high", "claude: effort snapped to the ladder");
+    t.eq(&member(&budget, "model"), "claude-opus-4-5-20251101", "claude: wire id");
+    // Fast mode only where the model offers it; Claude 3 has neither thinking nor interleaving.
+    (fast, fast_betas) := claude_wire("claude-opus-5-5", "high", true);
+    t.check(
+        (member(&fast, "speed") == "fast") && fast_betas.contains("fast-mode-2026-02-01"),
+        "claude: fast mode"
+    );
+    (slow, slow_betas) := claude_wire("claude-sonnet-5-5", "high", true);
+    t.check(
+        !slow.get("speed").is_some() && !slow_betas.contains("fast-mode"),
+        "claude: no fast on sonnet-5-5"
+    );
+    (old, old_betas) := claude_wire("claude-3-5-haiku", "high", false);
+    t.check(
+        (member(&old, "thinking") == "{\"type\":\"disabled\"}") && !old_betas.contains(
+            "interleaved"
+        ),
+        "claude: claude-3 has no thinking"
+    );
+    t.check(
+        prov_types::claude_caps("claude-opus-4-6")!.efforts.join(",") == "low,medium,high,max",
+        "claude: four-effort ladder"
+    );
+    t.eq(
+        &prov_types::snap_effort("xhigh", &string["high".text(), "max".text()], "x"),
+        "max",
+        "effort: ties snap upward"
+    );
+}
+
+fn responses_suite(t: &mut Suite) {
+    mut route := prov_openai::ResponsesRoute {
+        bearer: "b".text(),
+        account_id: "acct".text(),
+        turn_state: "".text(),
+        service_tier: prov_openai::service_tier(.Ultrafast).text(),
+        baseline_effort: "".text(),
+    };
+    ultra := request("gpt-6.1", prov_router::thinking_for("codex", "gpt-6.1", "ultra"));
+    body := prov_openai::build_responses_body(&ultra, &route);
+    t.eq(&member(&body, "reasoning.effort"), "max", "responses: ultra is sent as max");
+    t.eq(&member(&body, "service_tier"), "ultrafast", "responses: ultrafast tier");
+    none := request("gpt-6.1", prov_router::thinking_for("codex", "gpt-6.1", "none"));
+    quiet := prov_openai::build_responses_body(&none, &route);
+    t.check(
+        !quiet.get("reasoning").is_some() && !quiet.get("include").is_some(),
+        "responses: none omits reasoning"
+    );
+    t.eq(
+        &member(
+            &prov_openai::build_responses_body(
+                &request("gpt-6.1", prov_router::thinking_for("codex", "gpt-6.1", "")),
+                &route
+            ),
+            "reasoning.effort"
+        ),
+        "medium",
+        "responses: default effort"
+    );
+    route.baseline_effort = "high".text();
+    high := request("gpt-6.1", prov_router::thinking_for("codex", "gpt-6.1", "low"));
+    moved := prov_openai::build_responses_body(&high, &route);
+    t.eq(&member(&moved, "reasoning.effort"), "high", "responses: baseline effort kept on top");
+    t.check(
+        json::to_text(moved.get("input")!).ends_with(
+            "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"low\"}}]"
+        ),
+        "responses: configuration_update item"
+    );
+    route.account_id = "".text();
+    keyed := prov_openai::build_responses_body(&high, &route);
+    t.eq(
+        &member(&keyed, "reasoning.effort"),
+        "low",
+        "responses: API key route has no effort updates"
+    );
+}
+
+fn chat_effort(
+    lane: prov_openai::ChatLane,
+    efforts: string[],
+    provider: &str,
+    effort: &str,
+    path: &[u8]
+) -> string {
+    route := prov_openai::chat_route(lane, "http://127.0.0.1:9", "k", efforts);
+    req := request("m", prov_router::thinking_for(provider, "m", effort));
+    member(&prov_openai::build_chat_body(&req, &route), path)
+}
+
+fn chat_suite(t: &mut Suite) {
+    t.eq(
+        &chat_effort(.Kimi, string[], "kimi", "xhigh", "reasoning_effort"),
+        "max",
+        "kimi: xhigh -> max"
+    );
+    t.eq(
+        &chat_effort(.Kimi, string[], "kimi", "", "reasoning_effort"),
+        "high",
+        "kimi: default high"
+    );
+    t.eq(
+        &chat_effort(.Glm, string[], "glm", "ultra", "reasoning_effort"),
+        "high",
+        "glm: ultra -> high"
+    );
+    t.eq(
+        &chat_effort(.Glm, string[], "glm", "none", "reasoning_effort"),
+        "low",
+        "glm: none -> low"
+    );
+    t.eq(
+        &chat_effort(.Glm, string[], "glm", "", "reasoning_effort"),
+        "medium",
+        "glm: default medium"
+    );
+    t.eq(
+        &chat_effort(.Qwen, string[], "qwen", "none", "enable_thinking"),
+        "false",
+        "qwen: toggle off"
+    );
+    t.eq(
+        &chat_effort(.Qwen, string[], "qwen", "low", "enable_thinking"),
+        "true",
+        "qwen: toggle on"
+    );
+    t.eq(
+        &chat_effort(
+            .Qwen,
+            string["low".text(), "high".text(), "xhigh".text()],
+            "qwen",
+            "max",
+            "reasoning_effort"
+        ),
+        "xhigh",
+        "qwen: a laddered model takes reasoning_effort, clamped"
+    );
+    t.eq(
+        &chat_effort(.Qwen, string["low".text(), "xhigh".text()], "qwen", "", "reasoning_effort"),
+        "xhigh",
+        "qwen: default xhigh"
+    );
+    t.eq(
+        &chat_effort(.OpenRouter, string[], "openrouter", "ultra", "reasoning.effort"),
+        "max",
+        "openrouter: nested ultra -> max"
+    );
+    t.eq(
+        &chat_effort(.Vercel, string[], "vercel", "none", "reasoning"),
+        "<none>",
+        "vercel: none omits reasoning"
+    );
+    t.eq(
+        &chat_effort(.Mistral, string[], "mistral", "high", "reasoning_effort"),
+        "none",
+        "mistral: reasoning none"
+    );
+    t.eq(
+        &chat_effort(.Mistral, string[], "mistral", "high", "stream_options"),
+        "<none>",
+        "mistral: no stream_options"
+    );
+    t.eq(
+        &chat_effort(.OpenCodeGo, string[], "opencode", "high", "reasoning_effort"),
+        "<none>",
+        "opencode go: no reasoning field"
+    );
+    mut custom := prov_openai::chat_route(.Generic, "http://127.0.0.1:9", "k", string[]);
+    custom.variants = json::parse(
+        "{\"high\":{\"reasoning_effort\":\"high\",\"top_k\":4,\"model\":\"evil\"}}"
+    )!;
+    body := prov_openai::build_chat_body(
+        &request("m", prov_router::thinking_for("custom", "m", "high")),
+        &custom
+    );
+    t.check(
+        (member(&body, "reasoning_effort") == "high") && (member(&body, "top_k") == "4") && (
+            member(&body, "model") == "m"
+        ),
+        "custom variant: merged, protected fields kept"
+    );
+    t.eq(
+        &prov_openai::clamp_effort("ultra", &string[], "high"),
+        "max",
+        "clamp: no ladder maps ultra"
+    );
+    mut acp := prov_acp::AcpClient::new(prov_acp::antigravity());
+    acp.models.push("gemini-4-neon-high".text());
+    line := acp.set_model_effort("gemini-4-neon", "high") ?? "".text();
+    t.check(
+        line.contains("\"modelId\":\"gemini-4-neon-high\""),
+        "acp: effort folded into the model id"
+    );
+    again := acp.set_model_effort("gemini-4-neon-high", "high") ?? "".text();
+    t.check(again.contains("\"modelId\":\"gemini-4-neon-high\""), "acp: suffix not doubled");
+}
+
+// ---- Lanes and named keys ---------------------------------------------------------------------
+
+fn scratch_home(tag: &[u8]) -> string {
+    mut seed: u64 = 0;
+    unsafe {
+        seed = ffi_sys::borg_mono_ns();
+    }
+    f"/tmp/borg-thinking-login-{tag.text()}-{seed}"
+}
+
+fn env_for(home: &[u8]) -> prov_auth::EnvVars {
+    mut vars := prov_auth::EnvVars::empty();
+    vars.set("HOME", home);
+    vars
+}
+
+fn names(accounts: &prov_auth::KeyAccount[]) -> string {
+    mut out := "".text();
+    for a in accounts {
+        if out.len() > 0 {
+            out.append(",");
+        }
+        out.append(&a.name);
+        if a.active {
+            out.append("*");
+        }
+    }
+    out
+}
+
+fn code_of(r: prov_auth::AuthError!()) -> string {
+    match r {
+        e: prov_auth::AuthError => {
+            return e.code().text();
+        },
+        _ => {
+            return "ok".text();
+        }
+    }
+}
+
+fn lane_view(views: &json::Value, lane: &[u8]) -> json::Value {
+    for i in views.len() {
+        if let Some(v) = views.at(i) {
+            if prov_types::text_of(v, "lane") == lane {
+                return prov_types::json_clone(v);
+            }
+        }
+    }
+    json::Value::Null
+}
+
+fn lanes_suite(t: &mut Suite) {
+    mut ids := "".text();
+    for lane in prov_auth::all_lanes() {
+        ids.append(prov_auth::lane_id(lane));
+        ids.append(" ");
+    }
+    t.eq(
+        &ids,
+        "claude openai google opencode glm kimi qwen openrouter vercel grok muse ",
+        "lanes: the eleven ids"
+    );
+    t.check(prov_auth::parse_lane("opencode-go")! == .OpenCode, "lanes: opencode-go alias");
+    t.eq(
+        prov_auth::key_registry(.Claude, .ApiKey).bytes(),
+        "anthropic_key",
+        "lanes: Claude API keys"
+    );
+    t.eq(prov_auth::key_registry(.Codex, .ApiKey).bytes(), "openai_key", "lanes: ChatGPT API keys");
+
+    home := scratch_home("lanes");
+    prov_auth::write_secret_file(
+        &f"{home}/.borg/credentials.json",
+        "{\"opencode_go_api_key\":\"sk-legacy\"}"
+    )!;
+    mut m := prov_auth::AuthManager::load(env_for(&home))!;
+    t.eq(
+        &names(&m.key_accounts(.OpenCode, .Subscription)),
+        "default*",
+        "keys: legacy key is the default login"
+    );
+    m.add_key_account(.OpenCode, .Subscription, "work", "sk-work")!;
+    t.eq(
+        &names(&m.key_accounts(.OpenCode, .Subscription)),
+        "default,work*",
+        "keys: adding adopts the legacy key"
+    );
+    t.eq(
+        &m.resolve(.OpenCodeGo, prov_auth::now_ms())!.expose_secret(),
+        "sk-work",
+        "keys: turns spend the selected key"
+    );
+    m.switch_account(.OpenCode, .Subscription, "default", prov_auth::now_ms())!;
+    t.eq(&m.lane_key("opencode").0, "sk-legacy", "keys: switching selects another key");
+    m.replace_key_account(.OpenCode, .Subscription, "default", "sk-legacy-2")!;
+    t.eq(&m.lane_key("opencode").0, "sk-legacy-2", "keys: replace keeps the selection");
+    m.remove_account(.OpenCode, .Subscription, "default", 0)!;
+    t.eq(
+        &names(&m.key_accounts(.OpenCode, .Subscription)),
+        "work*",
+        "keys: removing the selected key selects another"
+    );
+    m.remove_account(.OpenCode, .Subscription, "work", 0)!;
+    t.check(
+        (m.key_accounts(.OpenCode, .Subscription).len() == 0) && (
+            m.lane_key("opencode").0.len() == 0
+        ),
+        "keys: the last removal disconnects the lane"
+    );
+    t.eq(
+        &code_of(m.add_key_account(.Gemini, .Subscription, "x", "k")),
+        "invalid",
+        "keys: signed-in lanes keep no keys"
+    );
+    t.eq(
+        &code_of(m.add_key_account(.Kimi, .Subscription, "../x", "k")),
+        "invalid",
+        "keys: login names are validated"
+    );
+
+    m.add_key_account(.Kimi, .Subscription, "plan", "sk-kimi")!;
+    m.add_key_account(.Claude, .ApiKey, "team", "sk-ant-team")!;
+    m.switch_account(.Claude, .ApiKey, "team", prov_auth::now_ms())!;
+    keyed := m.resolve(.Claude, prov_auth::now_ms())!;
+    t.check(
+        (keyed.billing == .ApiKey) && (keyed.expose_secret() == "sk-ant-team"),
+        "keys: a selected Anthropic key bills Claude turns"
+    );
+    t.check(m.account_strategy(.Claude) == .SoonestReset, "strategy: soonest reset by default");
+    m.set_account_strategy(.Claude, prov_auth::parse_strategy("most_headroom")!)!;
+    t.eq(&m.store_value("claude_account_strategy"), "headroom", "strategy: stored with v1's id");
+    views := m.lane_views_json(prov_auth::now_ms());
+    claude := lane_view(&views, "claude");
+    t.check(
+        (member(&claude, "strategy") == "headroom") && (member(&claude, "billing") == "api_key"),
+        "views: claude strategy and billing"
+    );
+    t.eq(
+        &member(&claude, "accounts"),
+        "[{\"kind\":\"api_key\",\"name\":\"team\",\"active\":true}]",
+        "views: claude logins"
+    );
+    t.eq(
+        &member(&lane_view(&views, "kimi"), "billing"),
+        "subscription",
+        "views: a subscription key routes its plan"
+    );
+    t.eq(&member(&lane_view(&views, "grok"), "signs_in"), "true", "views: grok signs in");
+    t.check(views.len() == 11, "views: every lane");
+
+    mut secure := env_for(&home);
+    secure.set("CLAUDE_SECURESTORAGE_CONFIG_DIR", &f"{home}/secure");
+    secure.set("CLAUDE_CONFIG_DIR", &f"{home}/config");
+    pinned := prov_auth::AuthManager::load(secure)!;
+    t.eq(
+        &pinned.claude_dir(),
+        &f"{home}/secure",
+        "discovery: CLAUDE_SECURESTORAGE_CONFIG_DIR first"
+    );
+    t.eq(
+        &pinned.claude_login_dir(""),
+        &f"{home}/.borg/claude",
+        "discovery: Borg-owned re-login directory"
+    );
+    t.eq(
+        &pinned.claude_login_dir("work"),
+        &f"{home}/.borg/accounts/claude/work",
+        "discovery: named login directory"
+    );
+    t.eq(
+        &prov_auth::codex_lock_path("/x/.codex/auth.json"),
+        "/x/.codex/auth.borg-lock",
+        "locks: v1 ChatGPT lock name"
+    );
+    fs::remove_dir_all(&home);
+}
+
+// ---- Children --------------------------------------------------------------------------------
+
+fn child_suite(t: &mut Suite) {
+    argv := string[
+        "sh".text(),
+        "-c".text(),
+        "echo $BORG_T-$HOME; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo e$i >&2; done; exit 4".text()
+    ];
+    mut c := prov_router::spawn_child_env(
+        &argv,
+        "",
+        &string["BORG_T".text(), "HOME".text()],
+        &string["set".text(), "".text()]
+    )!;
+    t.eq(&(c.read_line(5000) ?? "".text()), "set-", "child: environment overridden and removed");
+    for i in 500 {
+        if c.poll_exit().is_some() {
+            break;
+        }
+        host::sleep_ms(5);
+    }
+    c.drain_stderr();
+    tail := c.stderr_tail();
+    t.check(
+        tail.starts_with("e3\n") && tail.ends_with("e12") && (tail.bytes().split("\n").len() == 10),
+        "child: stderr tail keeps the last 10 lines"
+    );
+    t.check(c.close(100) == 4, "child: exit code");
+}
+
+// ---- Sign-in ---------------------------------------------------------------------------------
+
+fn stub_script() -> string {
+    mut s := "".text();
+    s.append("import base64, json, sys, threading\n");
+    s.append("from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n");
+    s.append("seen = []\n");
+    s.append("device = [0]\n");
+    s.append("def jwt(acct):\n");
+    s.append(
+        "    claims = {'exp': 4102444800, 'https://api.openai.com/auth': {'chatgpt_account_id': acct, 'chatgpt_plan_type': 'pro'}}\n"
+    );
+    s.append(
+        "    return 'e30.' + base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip('=') + '.c2ln'\n"
+    );
+    s.append("class H(BaseHTTPRequestHandler):\n");
+    s.append("    def log_message(self, *a):\n");
+    s.append("        pass\n");
+    s.append("    def reply(self, code, doc):\n");
+    s.append("        b = json.dumps(doc).encode()\n");
+    s.append("        self.send_response(code)\n");
+    s.append("        self.send_header('Content-Type', 'application/json')\n");
+    s.append("        self.send_header('Content-Length', str(len(b)))\n");
+    s.append("        self.end_headers()\n");
+    s.append("        self.wfile.write(b)\n");
+    s.append("    def do_GET(self):\n");
+    s.append("        self.route('GET', '')\n");
+    s.append("    def do_POST(self):\n");
+    s.append(
+        "        self.route('POST', self.rfile.read(int(self.headers.get('Content-Length') or 0)).decode())\n"
+    );
+    s.append("    def route(self, m, b):\n");
+    s.append("        p = self.path\n");
+    s.append("        if p == '/_seen':\n");
+    s.append("            return self.reply(200, {'seen': seen})\n");
+    s.append(
+        "        seen.append({'method': m, 'path': p, 'body': b, 'headers': {k.lower(): v for k, v in self.headers.items()}})\n"
+    );
+    s.append("        if p == '/v1/oauth/token':\n");
+    s.append("            if json.loads(b)['grant_type'] == 'authorization_code':\n");
+    s.append(
+        "                return self.reply(200, {'access_token': 'sk-ant-oat-LOGIN', 'refresh_token': 'rt-LOGIN', 'expires_in': 3600, 'scope': 'user:profile user:inference', 'account': {'uuid': 'acct-uuid'}, 'organization': {'uuid': 'org-uuid'}})\n"
+    );
+    s.append(
+        "            return self.reply(200, {'access_token': 'sk-ant-oat-FRESH', 'refresh_token': 'rt-FRESH', 'expires_in': 7200, 'scope': 'user:profile user:inference'})\n"
+    );
+    s.append("        if p == '/api/oauth/profile':\n");
+    s.append(
+        "            return self.reply(200, {'account': {'uuid': 'acct-uuid'}, 'organization': {'uuid': 'org-uuid', 'organization_type': 'claude_max', 'rate_limit_tier': 'default_claude_max_20x'}})\n"
+    );
+    s.append("        if p.startswith('/api/oauth/usage'):\n");
+    s.append("            return self.reply(200, {'five_hour': {'utilization': 12.0}})\n");
+    s.append("        if p == '/api/organizations/org-uuid/reset_rate_limits':\n");
+    s.append("            return self.reply(200, {'redeemed': True})\n");
+    s.append("        if p == '/api/accounts/deviceauth/usercode':\n");
+    s.append(
+        "            return self.reply(200, {'user_code': 'ABCD-1234', 'device_auth_id': 'dev-1', 'interval': '1'})\n"
+    );
+    s.append("        if p == '/api/accounts/deviceauth/token':\n");
+    s.append("            device[0] += 1\n");
+    s.append("            if device[0] == 1:\n");
+    s.append("                return self.reply(403, {'error': 'authorization_pending'})\n");
+    s.append(
+        "            return self.reply(200, {'authorization_code': 'auth-code', 'code_verifier': 'server-verifier'})\n"
+    );
+    s.append("        if p == '/oauth/token':\n");
+    s.append(
+        "            return self.reply(200, {'access_token': jwt('acct-work'), 'refresh_token': 'rt-codex', 'id_token': 'id-codex'})\n"
+    );
+    s.append("        if p == '/backend-api/wham/usage':\n");
+    s.append("            return self.reply(200, {'plan_type': 'pro'})\n");
+    s.append("        self.reply(404, {})\n");
+    s.append("server = ThreadingHTTPServer(('127.0.0.1', 0), H)\n");
+    s.append(
+        "print(json.dumps({'url': 'http://127.0.0.1:%d' % server.server_address[1]}), flush=True)\n"
+    );
+    s.append("threading.Thread(target=server.serve_forever, daemon=True).start()\n");
+    s.append("sys.stdin.read()\n");
+    s
+}
+
+fn start_stub() -> (prov_router::Child, string) {
+    argv := string["python3".text(), "-c".text(), stub_script()];
+    mut child := prov_router::spawn_child(&argv, "")!;
+    line := child.read_line(20000)!;
+    doc := prov_types::parse_json(&line) ?? json::Value::Null;
+    (child, prov_types::text_of(&doc, "url"))
+}
+
+// Requests the stub received, oldest first.
+fn seen(base: &[u8]) -> json::Value {
+    req := prov_types::HttpRequest {
+        method: "GET".text(),
+        url: f"{base.text()}/_seen",
+        headers: prov_types::Header[],
+        body: "".text(),
+    };
+    mut conn := prov_router::send(&req, &prov_router::default_limits())!;
+    body := conn.read_body()!;
+    conn.close();
+    doc := json::parse(&body)!;
+    prov_types::json_clone(doc.get("seen")!)
+}
+
+// The last request whose path starts with `path`.
+fn request_at(requests: &json::Value, path: &[u8]) -> json::Value {
+    mut found := json::Value::Null;
+    for i in requests.len() {
+        if let Some(r) = requests.at(i) {
+            if prov_types::text_of(r, "path").starts_with(path) {
+                found = prov_types::json_clone(r);
+            }
+        }
+    }
+    found
+}
+
+fn query_value(url: &[u8], key: &[u8]) -> string {
+    marker := f"&{key.text()}=";
+    let Some(at) = url.find(marker.bytes()) else {
+        return "".text();
+    };
+    rest := &url[at + marker.len()..];
+    rest[..(rest.find("&") ?? rest.len())].text()
+}
+
+fn read_doc(path: &[u8]) -> json::Value {
+    prov_types::parse_json(&(fs::read(path) ?? u8[])) ?? json::Value::Null
+}
+
+fn mode_of(path: &[u8]) -> u64 {
+    match fs::metadata(path) {
+        m: fs::Metadata => {
+            return m.permissions() & 511;
+        },
+        e: fs::Error => {
+            return 0;
+        }
+    }
+}
+
+fn first_status(events: &prov_login::LoginEvent[]) -> prov_login::LoginStatus {
+    for e in events {
+        match e {
+            Status(s) => {
+                return prov_login::LoginStatus {
+                    line: s.line.text(),
+                    url: s.url.text(),
+                    user_code: s.user_code.text(),
+                    accepts_code: s.accepts_code,
+                };
+            },
+            _ => {}
+        }
+    }
+    prov_login::LoginStatus {
+        line: "".text(),
+        url: "".text(),
+        user_code: "".text(),
+        accepts_code: false,
+    }
+}
+
+fn outcome(events: &prov_login::LoginEvent[]) -> string {
+    for e in events {
+        match e {
+            Connected(m) => {
+                return f"connected:{m}";
+            },
+            Failed(m) => {
+                return f"failed:{m}";
+            },
+            _ => {}
+        }
+    }
+    "".text()
+}
+
+// Sends one callback request to the login's loopback port and polls until it is answered: the
+// poll outcome and the reply's status line.
+fn callback(login: &mut prov_login::ClaudePkceLogin, port: u64, target: &[u8]) -> (string, string) {
+    mut client := socket::connect(&ip::parse("127.0.0.1")!, port, 2000)!;
+    client.write_all(f"GET {target.text()} HTTP/1.1\r\nHost: localhost\r\n\r\n".bytes());
+    mut result := "waiting".text();
+    for i in 1000 {
+        match login.poll_callback(0) {
+            Code(c) => {
+                result = f"code:{c.code}";
+                break;
+            },
+            Denied => {
+                result = "denied".text();
+                break;
+            },
+            Waiting => {}
+        }
+        if prov_router::wait_fd(client.fd, prov_router::POLLIN, 0) {
+            break;
+        }
+        host::sleep_ms(2);
+    }
+    reply := client.read_all(1000);
+    client.close();
+    (result, reply[..(reply.find("\r\n") ?? reply.len())].text())
+}
+
+fn pkce_suite(t: &mut Suite) {
+    t.eq(
+        &prov_login::pkce_challenge("borg-pkce-verifier"),
+        "Rm76-8iXjrnSI30CZGcOqYj53E7ig-KU0YQ_plDU598",
+        "pkce: S256 challenge"
+    );
+    home := scratch_home("pkce");
+    mut login := prov_login::ClaudePkceLogin::begin(&f"{home}/claude", "", false, 0)!;
+    url := login.authorize_url.text();
+    redirect := query_value(&url, "redirect_uri");
+    port := redirect[
+        "http%3A%2F%2Flocalhost%3A".len()..(redirect.find("%2Fcallback") ?? 0)
+    ].parse_u64()
+        ?? 0;
+    state := query_value(&url, "state");
+    prefix := f"https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A{port}%2Fcallback&scope=user%3Aprofile+user%3Ainference+user%3Asessions%3Aclaude_code+user%3Amcp_servers+user%3Afile_upload+user%3Aplugins&code_challenge=";
+    t.check(
+        url.starts_with(prefix.bytes()) && (port > 0),
+        "pkce: authorize URL in v1's parameter order"
+    );
+    t.check(
+        (query_value(&url, "code_challenge").len() == 43) && (state.len() == 43),
+        "pkce: 32-byte challenge and state"
+    );
+    t.check(url.contains("&code_challenge_method=S256&state="), "pkce: S256 method before state");
+    (wrong, wrong_reply) := callback(&mut login, port, "/callback?code=owned-fake&state=wrong");
+    t.check(
+        (wrong == "waiting") && (wrong_reply == "HTTP/1.1 400 Bad Request"),
+        "loopback: wrong state rejected, login waits"
+    );
+    (other, _) := callback(&mut login, port, &f"/other?code=x&state={state}");
+    t.eq(&other, "waiting", "loopback: only /callback");
+    (twice, _) := callback(&mut login, port, &f"/callback?code=x&state={state}&state={state}");
+    t.eq(&twice, "waiting", "loopback: duplicate parameters rejected");
+    (good, good_reply) := callback(
+        &mut login,
+        port,
+        &f"/callback?code=owned%2Bfake+code&state={state}"
+    );
+    t.check(
+        (good == "code:owned+fake code") && (good_reply == "HTTP/1.1 200 OK"),
+        "loopback: valid callback decodes"
+    );
+    (denied, _) := callback(&mut login, port, &f"/callback?error=access_denied&state={state}");
+    t.eq(&denied, "denied", "loopback: denial with this login's state ends it");
+    login.close();
+    t.eq(&(login.accept_pasted(&f" abc#{state}\n") ?? "".text()), "abc", "paste: code#state");
+    t.check(
+        login.accept_pasted("abc#wrong").is_none()
+            && login.accept_pasted("code-without-state").is_none(),
+        "paste: foreign text refused"
+    );
+    pasted := prov_login::parse_pasted_code("http://localhost:4242/callback?code=a%2Fb&state=S")!;
+    t.check((pasted.code == "a/b") && (pasted.state == "S"), "paste: landed address");
+    mut headless := env_for(&home);
+    t.check(prov_login::browser_elsewhere(&headless), "paste: headless host pastes");
+    headless.set("DISPLAY", ":0");
+    t.check(!prov_login::browser_elsewhere(&headless), "paste: desktop uses the loopback");
+    headless.set("SSH_CONNECTION", "1.2.3.4 22");
+    t.check(prov_login::browser_elsewhere(&headless), "paste: SSH pastes");
+}
+
+fn login_suite(t: &mut Suite) {
+    home := scratch_home("login");
+    (server, base) := start_stub();
+    mut stub := server;
+    t.check(base.starts_with("http://127.0.0.1:"), "stub: url");
+    now := prov_auth::now_ms();
+    mut mgr := prov_login::LoginManager::new(env_for(&home), &base);
+
+    // Claude, paste-only on a headless host.
+    started := first_status(&mgr.start("claude", "", now)!);
+    t.check(
+        started.accepts_code
+            && started
+                .url
+                .contains(
+                    "redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback"
+                ),
+        "claude login: paste-only redirect"
+    );
+    t.check(
+        started.line.contains("then paste the code it shows"),
+        "claude login: paste instructions"
+    );
+    state := query_value(&started.url, "state");
+    match mgr.start("codex", "", now) {
+        e: prov_auth::AuthError => {
+            t.eq(&e.message(), "Finish the Claude sign-in first.", "login: one sign-in at a time");
+        },
+        _ => {
+            t.check(false, "login: one sign-in at a time");
+        }
+    }
+    rejected := first_status(&mgr.submit_code("login-code#wrong", now));
+    t.check(
+        rejected.line.starts_with("That text is not from this sign-in")
+            && (mgr.active_lane() == "claude"),
+        "claude login: foreign paste keeps waiting"
+    );
+    done := outcome(&mgr.submit_code(&f"login-code#{state}", now));
+    t.eq(
+        &done,
+        "connected:Connected Claude subscription. Saved API credentials were kept.",
+        "claude login: connected"
+    );
+    dir := f"{home}/.borg/claude";
+    doc := read_doc(&f"{dir}/.credentials.json");
+    t.check(
+        (member(&doc, "claudeAiOauth.accessToken") == "sk-ant-oat-LOGIN") && (
+            member(&doc, "claudeAiOauth.refreshToken") == "rt-LOGIN"
+        ),
+        "claude login: grant saved"
+    );
+    t.eq(
+        &member(&doc, "claudeAiOauth.scopes"),
+        "[\"user:profile\",\"user:inference\"]",
+        "claude login: scopes saved"
+    );
+    t.check(
+        (member(&doc, "claudeAiOauth.subscriptionType") == "max") && (
+            member(&doc, "claudeAiOauth.rateLimitTier") == "default_claude_max_20x"
+        ),
+        "claude login: profile recorded"
+    );
+    t.eq(
+        &member(&doc, "borgClaudeSubscription"),
+        "{\"accountUuid\":\"acct-uuid\",\"organizationUuid\":\"org-uuid\"}",
+        "claude login: account binding"
+    );
+    t.check(mode_of(&f"{dir}/.credentials.json") == 384, "claude login: 0600");
+    t.check(
+        !fs::exists(&f"{dir}/.oauth_refresh.lock") && !fs::exists(&f"{dir}.lock") && !fs::exists(
+            &f"{dir}/.storage-write.lock"
+        ),
+        "claude login: locks released"
+    );
+    auth := prov_auth::AuthManager::load(env_for(&home))!;
+    t.eq(
+        &auth.store_value("claude_subscription_config_dir"),
+        &dir,
+        "claude login: Borg-owned authority selected"
+    );
+    t.eq(&auth.resolve(.Claude, now)!.expose_secret(), "sk-ant-oat-LOGIN", "claude login: usable");
+
+    // Inside the refresh skew the next turn refreshes first.
+    prov_auth::write_secret_file(
+        &f"{dir}/.credentials.json",
+        &f"{{\"claudeAiOauth\":{{\"accessToken\":\"sk-ant-oat-LOGIN\",\"refreshToken\":\"rt-LOGIN\",\"expiresAt\":{now + 60000},\"scopes\":[\"user:inference\",\"user:profile\"]}}}}"
+    )!;
+    fresh := prov_router::ensure_fresh_credential(&auth, .Claude, &base, now)!;
+    t.eq(
+        &fresh.expose_secret(),
+        "sk-ant-oat-FRESH",
+        "refresh: within the skew the token is refreshed"
+    );
+    t.eq(
+        &member(&read_doc(&f"{dir}/.credentials.json"), "claudeAiOauth.refreshToken"),
+        "rt-FRESH",
+        "refresh: rotation saved"
+    );
+
+    // ChatGPT device login into a named account.
+    device := first_status(&mgr.start("codex", "work", now)!);
+    t.check(
+        (device.user_code == "ABCD-1234")
+            && (device.url == "https://auth.openai.com/codex/device")
+            && !device.accepts_code,
+        "codex login: device code shown"
+    );
+    t.eq(&outcome(&mgr.poll(now)), "", "codex login: waits for the interval");
+    t.eq(&outcome(&mgr.poll(now + 1000)), "", "codex login: 403 is pending");
+    t.eq(
+        &outcome(&mgr.poll(now + 2000)),
+        "connected:Connected ChatGPT subscription account work. Saved API credentials were kept.",
+        "codex login: connected"
+    );
+    file := f"{home}/.borg/accounts/openai/work/auth.json";
+    codex := read_doc(&file);
+    t.check(
+        (member(&codex, "auth_mode") == "chatgpt")
+            && (member(&codex, "tokens.account_id") == "acct-work")
+            && (member(&codex, "tokens.id_token") == "id-codex"),
+        "codex login: auth.json saved"
+    );
+    t.check(
+        member(&codex, "last_refresh").ends_with("Z") && (mode_of(&file) == 384),
+        "codex login: stamped 0600"
+    );
+    after := prov_auth::AuthManager::load(env_for(&home))!;
+    t.check(
+        (after.store_value("openai_account_work") == file)
+            && (after.openai_auth_file() == file)
+            && (after.store_value("openai_auth_mode") == "subscription"),
+        "codex login: registered and selected"
+    );
+    t.eq(&after.resolve(.OpenAI, now)!.account_id, "acct-work", "codex login: usable");
+
+    // Usage and banked resets.
+    t.check(
+        prov_login::fetch_claude_usage("sk-ant-oat-FRESH", &base)!.get("five_hour").is_some(),
+        "usage: claude"
+    );
+    t.eq(
+        &code_of_value(prov_login::redeem_claude_reset("t", "../x", "cedar_ember", "", &base)),
+        "invalid",
+        "reset: organization validated"
+    );
+    t.eq(
+        &member(
+            &prov_login::redeem_claude_reset("t", "org-uuid", "cedar_ember", "", &base)!,
+            "redeemed"
+        ),
+        "true",
+        "reset: redeemed"
+    );
+    t.eq(
+        &member(&prov_login::fetch_codex_usage("t", "acct-work", &base)!, "plan_type"),
+        "pro",
+        "usage: codex"
+    );
+
+    requests := seen(&base);
+    // The last token call is the refresh; the login's exchange came before it.
+    refresh := request_at(&requests, "/v1/oauth/token");
+    refresh_body := prov_types::parse_json(member(&refresh, "body").bytes()) ?? json::Value::Null;
+    mut grant := json::Value::Null;
+    for i in requests.len() {
+        if let Some(r) = requests.at(i) {
+            if member(r, "path") == "/v1/oauth/token" {
+                body := prov_types::parse_json(member(r, "body").bytes()) ?? json::Value::Null;
+                if member(&body, "grant_type") == "authorization_code" {
+                    grant = body;
+                }
+            }
+        }
+    }
+    t.check(
+        (member(&grant, "code") == "login-code")
+            && (member(&grant, "state") == state)
+            && (member(&grant, "redirect_uri") == "https://platform.claude.com/oauth/code/callback")
+            && (member(&grant, "client_id") == "9d1c250a-e61b-44d9-88ed-5944d1962f5e"),
+        "claude exchange: JSON grant"
+    );
+    t.eq(
+        &prov_login::pkce_challenge(member(&grant, "code_verifier").bytes()),
+        &query_value(&started.url, "code_challenge"),
+        "claude exchange: verifier matches the challenge"
+    );
+    t.check(
+        (member(&refresh, "headers.user-agent") == "axios/1.15.2") && (
+            member(&refresh_body, "grant_type") == "refresh_token"
+        ),
+        "claude refresh: token endpoint identity"
+    );
+    form := request_at(&requests, "/oauth/token");
+    t.eq(
+        &member(&form, "body"),
+        "grant_type=authorization_code&client_id=app_EMoamEEZ73f0CkXaXp7hrann&code=auth-code&code_verifier=server-verifier&redirect_uri=https%3A%2F%2Fauth.openai.com%2Fdeviceauth%2Fcallback",
+        "codex exchange: form body"
+    );
+    t.eq(
+        &member(&form, "headers.content-type"),
+        "application/x-www-form-urlencoded",
+        "codex exchange: form content type"
+    );
+    usage := request_at(&requests, "/api/oauth/usage");
+    t.check(
+        (member(&usage, "path") == "/api/oauth/usage?cedar_ember=1&at_wall=1&skip_spend=1")
+            && (member(&usage, "headers.anthropic-beta") == "oauth-2025-04-20")
+            && (member(&usage, "headers.user-agent") == "claude-cli/2.1.332 (external, cli)"),
+        "usage: claude CLI identity"
+    );
+    t.eq(
+        &member(&request_at(&requests, "/backend-api/wham/usage"), "headers.chatgpt-account-id"),
+        "acct-work",
+        "usage: codex account header"
+    );
+    t.check(stub.close(5000) == 0, "stub: exits on stdin EOF");
+    fs::remove_dir_all(&home);
+}
+
+fn code_of_value(r: prov_auth::AuthError!json::Value) -> string {
+    match r {
+        e: prov_auth::AuthError => {
+            return e.code().text();
+        },
+        _ => {
+            return "ok".text();
+        }
+    }
+}
+
+fn main() -> u64 {
+    mut t := Suite { passed: 0, failed: 0 };
+    ultrathink_suite(&mut t);
+    claude_suite(&mut t);
+    responses_suite(&mut t);
+    chat_suite(&mut t);
+    lanes_suite(&mut t);
+    child_suite(&mut t);
+    pkce_suite(&mut t);
+    login_suite(&mut t);
+    println(f"providers_thinking_login_test: {t.passed} passed, {t.failed} failed");
+    if t.failed > 0 {
+        return 1;
+    }
+    0
+}
