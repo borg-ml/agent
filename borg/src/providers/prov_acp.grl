@@ -478,6 +478,10 @@ impl AcpClient {
     // interrupted step is omitted by the agent its visible text travels with the steer, and a
     // replay of it at the start of the new turn is suppressed.
     pub fn steer(&mut self, text: &[u8]) -> AcpError!string {
+        self.steer_parts(text, &prov_types::ContentPart[])
+    }
+
+    pub fn steer_parts(&mut self, text: &[u8], images: &prov_types::ContentPart[]) -> AcpError!string {
         if self.prompting() {
             return acp_error("steer before the cancelled prompt answered");
         }
@@ -488,7 +492,7 @@ impl AcpClient {
         if self.vendor.steer_continuity {
             body = steer_with_canceled_reply(text, &canceled);
         }
-        self.prompt_line(&body, &prov_types::ContentPart[])
+        self.prompt_line(&body, images)
     }
 
     pub fn answer_permission(&self, request: &PermissionRequest, approved: bool) -> string {

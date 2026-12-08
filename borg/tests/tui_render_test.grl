@@ -320,7 +320,7 @@ fn accordion(st: &mut Stats) {
     opts.runs[0].follow = true;
     e3 := tui_render::render_transcript(&entries, &opts);
     r3 := &e3.runs[0];
-    check(st, "following keeps the tail in view", (r3.offset == r3.total_rows - 6) && has(&e3.lines[r3.content_end - 1].plain(), "› Ran  just test"));
+    check(st, "following keeps the tail in view", (r3.offset == r3.total_rows - 6) && has(&e3.lines[r3.content_end - 1].plain(), "› Ran        just test"));
     opts.viewport_h = 100;
     e4 := tui_render::render_transcript(&entries, &opts);
     opts.viewport_h = 1;
@@ -451,7 +451,7 @@ fn cards(st: &mut Stats) {
             think_row = rr.start;
         }
     }
-    check(st, "collapsed thinking summary", r.lines[think_row].plain() == "  ◇ Thought for 4s · Checking layout" && has_span(&r.lines[think_row], "Checking layout", tui_term::fg_attrs(tui_term::GRAY, tui_term::ATTR_BOLD)));
+    check(st, "collapsed thinking summary", r.lines[think_row].plain().starts_with("  ◦ Reasoned   Checking layout") && r.lines[think_row].plain().ends_with("4s") && has_span(&r.lines[think_row], "Reasoned ", tui_term::fg_attrs(tui_term::GRAY, tui_term::ATTR_BOLD | tui_term::ATTR_ITALIC)));
     entries[2].expanded = true;
     ex := tui_render::render_transcript(&entries, &tui_render::RenderOptions::new(60));
     mut tr := &ex.rows[0];

@@ -15,6 +15,7 @@ use ffi_sys;
 use ffi_crypto;
 use ffi_client;
 use ffi_push;
+use ffi_media;
 use borg_proto;
 use borg_types;
 use net_http;
@@ -568,6 +569,7 @@ fn main() -> u64 {
     test_jsonrpc(&mut t, &mock);
     test_relay_pairing(&mut t);
     test_recovery(&mut t, &mock);
+    test_images_and_background_steer(&mut t);
     mc.close(2000);
     check(&mut t, open_fds() == fds_before, f"no leaked descriptors ({open_fds()} vs {fds_before})");
     println(f"daemon_e2e_test: {t.passed} passed, {t.failed} failed");
@@ -1578,5 +1580,122 @@ fn test_direct(t: &mut Tally, mock: &str) {
     }
     net_tunnel::tls_client_ctx_free(cctx);
     d.shutdown();
+    rm_rf(root.bytes());
+}
+
+
+fn img_bg_provider_script() -> &'static str {
+    "import json, os, sys, threading, http.server\nLOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), \"requests.jsonl\")\nclass H(http.server.BaseHTTPRequestHandler):\n    protocol_version = \"HTTP/1.1\"\n    def log_message(self, *a):\n        pass\n    def do_POST(self):\n        n = int(self.headers.get(\"content-length\") or 0)\n        raw = self.rfile.read(n) or b\"{}\"\n        with open(LOG_PATH, \"ab\") as f:\n            f.write(raw + b\"\\n\")\n        body = json.loads(raw)\n        msgs = body.get(\"messages\") or []\n        last = msgs[-1] if msgs else {}\n        blocks = last.get(\"content\") if isinstance(last.get(\"content\"), list) else []\n        txt_all = \" \".join(b.get(\"text\", \"\") for b in blocks if isinstance(b, dict) and b.get(\"type\") == \"text\")\n        has_tr = any(isinstance(b, dict) and b.get(\"type\") == \"tool_result\" for b in blocks)\n        has_img = any(isinstance(b, dict) and b.get(\"type\") == \"image\" for b in blocks)\n        if has_img:\n            content = [{\"type\": \"text\", \"text\": \"I can see the screenshot!\"}]\n            stop = \"end_turn\"\n        elif (\"run slow job\" in txt_all) and (not has_tr):\n            content = [{\"type\": \"tool_use\", \"id\": \"toolu_bg1\", \"name\": \"exec\", \"input\": {\"cmd\": \"echo started > bg_started.txt; sleep 0.45; echo bg-finished > bg_marker.txt\"}}]\n            stop = \"tool_use\"\n        elif has_tr:\n            content = [{\"type\": \"text\", \"text\": \"Answered immediately while job runs in background.\"}]\n            stop = \"end_turn\"\n        else:\n            content = [{\"type\": \"text\", \"text\": \"ok\"}]\n            stop = \"end_turn\"\n        out = []\n        def ev(name, data):\n            out.append(\"event: %s\\ndata: %s\\n\\n\" % (name, json.dumps(data)))\n        ev(\"message_start\", {\"type\": \"message_start\", \"message\": {\"id\": \"msg_bg\", \"type\": \"message\", \"role\": \"assistant\", \"model\": body.get(\"model\"), \"content\": [], \"stop_reason\": None, \"stop_sequence\": None, \"usage\": {\"input_tokens\": 1200, \"output_tokens\": 10}}})\n        for i, b in enumerate(content):\n            if b[\"type\"] == \"text\":\n                ev(\"content_block_start\", {\"type\": \"content_block_start\", \"index\": i, \"content_block\": {\"type\": \"text\", \"text\": \"\"}})\n                ev(\"content_block_delta\", {\"type\": \"content_block_delta\", \"index\": i, \"delta\": {\"type\": \"text_delta\", \"text\": b[\"text\"]}})\n            else:\n                ev(\"content_block_start\", {\"type\": \"content_block_start\", \"index\": i, \"content_block\": {\"type\": \"tool_use\", \"id\": b[\"id\"], \"name\": b[\"name\"], \"input\": {}}})\n                ev(\"content_block_delta\", {\"type\": \"content_block_delta\", \"index\": i, \"delta\": {\"type\": \"input_json_delta\", \"partial_json\": json.dumps(b[\"input\"])}})\n            ev(\"content_block_stop\", {\"type\": \"content_block_stop\", \"index\": i})\n        ev(\"message_delta\", {\"type\": \"message_delta\", \"delta\": {\"stop_reason\": stop, \"stop_sequence\": None}, \"usage\": {\"output_tokens\": 15}})\n        ev(\"message_stop\", {\"type\": \"message_stop\"})\n        data = \"\".join(out).encode()\n        self.send_response(200)\n        self.send_header(\"content-type\", \"text/event-stream\")\n        self.send_header(\"content-length\", str(len(data)))\n        self.send_header(\"connection\", \"close\")\n        self.end_headers()\n        self.wfile.write(data)\nsrv = http.server.ThreadingHTTPServer((\"127.0.0.1\", 0), H)\nprint(json.dumps({\"url\": \"http://127.0.0.1:%d\" % srv.server_address[1]}), flush=True)\nthreading.Thread(target=srv.serve_forever, daemon=True).start()\nsys.stdin.read()\n"
+}
+
+fn write_img_bg_provider(root: &str) -> string {
+    path := f"{root}/img_bg_provider.py";
+    fs::write(path.bytes(), img_bg_provider_script().bytes()) ?? ();
+    path
+}
+
+fn enqueue_raw(c: &mut Client, kind: borg_proto::Kind, cmd_id: &[u8], capnp: &[u8]) {
+    unsafe {
+        ffi_client::borg_client_enqueue_command(c.c, kind.u8().u32(), cmd_id.cptr(), capnp, now());
+    }
+}
+
+// End-to-end contract for:
+// 1. Uploaded image blob -> SendPrompt.attachments -> provider HTTP base64 image block + settings telemetry.
+// 2. SteerTurn while `exec` is running -> command moves to background without being killed while
+//    the model immediately answers the user's message, then completes in background.
+fn test_images_and_background_steer(t: &mut Tally) {
+    root := tmp_root("img_bg");
+    (child, url) := start_mock(&write_img_bg_provider(&root));
+    mut prov := child;
+    mut cfg := daemon_cfg(&root, &url);
+    cfg.permission = .FullAccess;
+    mut d := rt_daemon::Daemon::start(cfg)!;
+    mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
+    c.start();
+    check(t, spin_until_ready(&mut c, &mut d, 10000), "img_bg: client online");
+    sid := create_session(&mut c, &mut d, &f"{root}/ws", "claude", "claude-opus-5-5");
+    si := d.session_index(&sid) ?? 0;
+    subscribe(&mut c, &mut d, &sid);
+
+    // 1. Upload a valid 1x1 PNG over the blob upload protocol, then SendPrompt referencing its sha256.
+    png := net_http::base64_decode(b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==") ?? u8[];
+    mut sha := u8[0; 32];
+    unsafe {
+        ffi_media::borg_sha256(&png, sha.cptr_mut());
+    }
+    tid := new_cmd();
+    scmd := new_cmd();
+    sbuf := tui_app::encode_start_blob_upload(&scmd, &tid, png.len(), &sha, b"image/png", b"[Image #1]")!;
+    enqueue_raw(&mut c, .StartBlobUpload, &scmd, &sbuf);
+    ccmd := new_cmd();
+    cbuf := tui_app::encode_blob_chunk_cmd(&ccmd, &tid, 0, &png)!;
+    enqueue_raw(&mut c, .BlobChunkCmd, &ccmd, &cbuf);
+    fcmd := new_cmd();
+    fbuf := tui_app::encode_finish_blob_upload(&fcmd, &tid)!;
+    enqueue_raw(&mut c, .FinishBlobUpload, &fcmd, &fbuf);
+    check(t, ack_status(spin_until_ack(&mut c, &mut d, &fcmd, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "img_bg: FinishBlobUpload accepted");
+
+    mut atts := u8[][];
+    atts.push(sha.copy());
+    pcmd := new_cmd();
+    pbuf := tui_app::encode_send_prompt_attachments(&pcmd, &sid, b"[Image #1] describe this", &atts)!;
+    enqueue_raw(&mut c, .SendPrompt, &pcmd, &pbuf);
+    check(t, ack_status(spin_until_ack(&mut c, &mut d, &pcmd, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "img_bg: SendPrompt with image accepted");
+    check(t, spin_until_idle(&mut c, &mut d, si, 15000), "img_bg: image turn completed");
+
+    texts1 := commit_texts(&c);
+    check(t, contains(&texts1, b"I can see the screenshot!"), "img_bg: provider saw image block and replied");
+    req_log := fs::read(f"{root}/requests.jsonl".bytes()) ?? u8[];
+    check(t, contains(&req_log, b"\"type\": \"image\"") || contains(&req_log, b"\"type\":\"image\""), "img_bg: HTTP request contained image block");
+    check(t, contains(&req_log, b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB"), "img_bg: HTTP request contained base64 PNG data");
+
+    // Verify settings_json telemetry & aligned model catalog.
+    sj := d.settings_json(Some(si));
+    sj_txt := json::to_text(&sj);
+    check(t, contains(sj_txt.bytes(), b"\"context_used\":1200") && contains(sj_txt.bytes(), b"\"context_max\":1000000"), "img_bg: settings_json reports context_used and context_max");
+    check(t, contains(sj_txt.bytes(), b"\"gemini-4-neon\"") && !contains(sj_txt.bytes(), b"\"gemini-3.5-pro\"") && contains(sj_txt.bytes(), b"\"claude-fable-5-2\"") && contains(sj_txt.bytes(), b"\"gpt-6.2-sol\"") && contains(sj_txt.bytes(), b"\"gpt-6.2-astra\""), "img_bg: settings_json offers aligned model catalog");
+
+    // 2. Start a slow `exec` command, wait until it is actively running, then steer with a new message.
+    started_file := f"{root}/ws/bg_started.txt";
+    marker_file := f"{root}/ws/bg_marker.txt";
+    send_prompt(&mut c, &sid, b"run slow job");
+    mut deadline := now() + 8000;
+    while !fs::exists(started_file.bytes()) && (now() < deadline) {
+        c.pump();
+        d.step(5);
+    }
+    check(t, fs::exists(started_file.bytes()) && !fs::exists(marker_file.bytes()), "img_bg: slow exec is actively running");
+
+    // Send SteerTurn while exec is mid-run: daemon must background exec (NOT kill it) and answer immediately.
+    st_cmd := new_cmd();
+    st_buf := tui_app::encode_steer_turn(&st_cmd, &sid, 2, b"hey answer me while that runs")!;
+    enqueue_raw(&mut c, .SteerTurn, &st_cmd, &st_buf);
+    check(t, ack_status(spin_until_ack(&mut c, &mut d, &st_cmd, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "img_bg: SteerTurn accepted while exec running");
+
+    // Immediately after steering, shells_count reports the backgrounded shell.
+    sj_mid := json::to_text(&d.settings_json(Some(si)));
+    check(t, contains(sj_mid.bytes(), b"\"shells_count\":1"), "img_bg: shells_count is 1 while backgrounded exec runs");
+
+    // Turn finishes answering the user's message!
+    check(t, spin_until_idle(&mut c, &mut d, si, 10000), "img_bg: steered turn answered promptly");
+    texts2 := commit_texts(&c);
+    check(t, contains(&texts2, b"Answered immediately while job runs in background."), "img_bg: model responded to user message");
+    req_log2 := fs::read(f"{root}/requests.jsonl".bytes()) ?? u8[];
+    check(t, contains(&req_log2, b"running_in_background") && !contains(&req_log2, b"interrupted: the user steered"), "img_bg: exec was backgrounded instead of interrupted");
+
+    // Keep stepping until the backgrounded shell finishes on its own (proving it was NOT killed!).
+    deadline = now() + 5000;
+    while (!fs::exists(marker_file.bytes()) || contains(json::to_text(&d.settings_json(Some(si))).bytes(), b"\"shells_count\":1")) && (now() < deadline) {
+        c.pump();
+        d.step(10);
+    }
+    check(t, (fs::read(marker_file.bytes()) ?? u8[]) == b"bg-finished\n", "img_bg: backgrounded exec completed and wrote marker file");
+    sj_end := json::to_text(&d.settings_json(Some(si)));
+    check(t, contains(sj_end.bytes(), b"\"shells_count\":0"), "img_bg: shells_count returned to 0 after bg shell exited");
+
+    c.free();
+    d.shutdown();
+    prov.close(2000);
     rm_rf(root.bytes());
 }

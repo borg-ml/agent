@@ -1057,6 +1057,54 @@ const PH_STREAM: u8 = 1;
 const PH_TOOLS: u8 = 2;
 const PH_APPROVAL: u8 = 3;
 const PH_ACP: u8 = 4;
+const PH_EXEC: u8 = 5;
+const PH_PYTHON: u8 = 6;
+
+struct QueuedPrompt {
+    text: string,
+    blobs: string[],
+    emit_blocks: bool
+}
+
+struct BgShell {
+    id: string,
+    turn_id: u64,
+    call_id: string,
+    block_id: u64,
+    cmd: string,
+    proc: ffi_sys::BorgProc,
+    started_ms: u64,
+    deadline_ms: u64,
+    cap: u64,
+    stdout: u8[],
+    stderr: u8[],
+    stdout_dropped: u64,
+    stderr_dropped: u64,
+    out_open: bool,
+    err_open: bool,
+    exited: bool,
+    exited_at: u64,
+    exit_code: i64,
+    signal: i64,
+    timed_out: bool,
+    backgrounded: bool,
+    handle: rt_durable::EffectHandle[],
+    done: bool
+}
+
+struct BgCell {
+    id: string,
+    turn_id: u64,
+    call_id: string,
+    block_id: u64,
+    code: string,
+    worker: tool_codemode::CodeWorker,
+    run: tool_codemode::EvalRun,
+    started_ms: u64,
+    backgrounded: bool,
+    handle: rt_durable::EffectHandle[],
+    done: bool
+}
 
 struct Turn {
     active: bool,
@@ -1080,7 +1128,10 @@ struct Turn {
     thinking_block: u64,
     thinking_ms: u64,
     // Non-preemptive steers (subagent/team/peer messages) queued until the active step ends.
-    pending_steers: string[]
+    pending_steers: QueuedPrompt[],
+    // Active foreground non-blocking shell (`PH_EXEC`) or python cell (`PH_PYTHON`).
+    running_shell: BgShell[],
+    running_cell: BgCell[]
 }
 
 fn idle_turn() -> Turn {
@@ -1103,7 +1154,9 @@ fn idle_turn() -> Turn {
         effort: "".to_string(),
         thinking_block: 0,
         thinking_ms: 0,
-        pending_steers: string[]
+        pending_steers: QueuedPrompt[],
+        running_shell: BgShell[],
+        running_cell: BgCell[]
     }
 }
 
@@ -1126,7 +1179,7 @@ struct Session {
     view_seq: u64,
     blocks: LiveBlock[],
     turn: Turn,
-    queue: string[],
+    queue: QueuedPrompt[],
     projector: rt_context::PromptProjector,
     compaction: rt_context::CompactionManager[],
     approvals: Approval[],
@@ -1152,7 +1205,14 @@ struct Session {
     // `model@effort` last selected on the session's ACP agent.
     acp_model: string,
     // The default `agy` ACP agent was started with `--dangerously-skip-permissions`.
-    acp_full: bool
+    acp_full: bool,
+    // Last reported input/cached token count from provider usage updates.
+    context_used: u64,
+    // Commands and Python cells moved to the background when the user sent a message mid-run.
+    bg_shells: BgShell[],
+    bg_cells: BgCell[],
+    next_shell_id: u64,
+    pending_bg_notes: string[]
 }
 
 fn enc_summary(s: &Session) -> borg_proto::Status!u8[] {
@@ -2284,7 +2344,7 @@ impl Daemon {
             view_seq: self.epoch << 32,
             blocks: LiveBlock[],
             turn: idle_turn(),
-            queue: string[],
+            queue: QueuedPrompt[],
             projector: projector,
             compaction: [new_compaction(&self.settings.compaction)],
             approvals: Approval[],
@@ -2303,7 +2363,12 @@ impl Daemon {
             access: access,
             baseline_effort: "".to_string(),
             acp_model: "".to_string(),
-            acp_full: false
+            acp_full: false,
+            context_used: 0,
+            bg_shells: BgShell[],
+            bg_cells: BgCell[],
+            next_shell_id: 1,
+            pending_bg_notes: string[]
         }
     }
 
@@ -2799,8 +2864,20 @@ impl Daemon {
 
     fn busy(&self) -> bool {
         for s in &self.sessions {
-            if s.turn.active && ((s.turn.phase == PH_STREAM) || (s.turn.phase == PH_TOOLS) || (s.turn.phase == PH_ACP)) {
+            if s.turn.active && ((s.turn.phase == PH_STREAM) || (s.turn.phase == PH_TOOLS) || (s.turn.phase == PH_ACP) || (s.turn.phase == PH_EXEC) || (s.turn.phase == PH_PYTHON)) {
                 return true;
+            }
+        }
+        false
+    }
+
+    fn has_live_bg(&self) -> bool {
+        for s in &self.sessions {
+            for sh in &s.bg_shells {
+                if !sh.done { return true; }
+            }
+            for c in &s.bg_cells {
+                if !c.done { return true; }
             }
         }
         false
@@ -2850,8 +2927,66 @@ impl Daemon {
                 timeout = 0;
             }
         }
+        for s in &self.sessions {
+            for sh in &s.turn.running_shell {
+                if sh.out_open && (sh.proc.stdout_fd >= 0) {
+                    fds.push(sh.proc.stdout_fd.wrap_i32());
+                    ev.push(net_tunnel::POLLIN);
+                }
+                if sh.err_open && (sh.proc.stderr_fd >= 0) {
+                    fds.push(sh.proc.stderr_fd.wrap_i32());
+                    ev.push(net_tunnel::POLLIN);
+                }
+            }
+            for c in &s.turn.running_cell {
+                sfd := c.worker.stdout_fd();
+                if sfd >= 0 {
+                    fds.push(sfd);
+                    ev.push(net_tunnel::POLLIN);
+                }
+            }
+            for sh in &s.bg_shells {
+                if !sh.done {
+                    if sh.out_open && (sh.proc.stdout_fd >= 0) {
+                        fds.push(sh.proc.stdout_fd.wrap_i32());
+                        ev.push(net_tunnel::POLLIN);
+                    }
+                    if sh.err_open && (sh.proc.stderr_fd >= 0) {
+                        fds.push(sh.proc.stderr_fd.wrap_i32());
+                        ev.push(net_tunnel::POLLIN);
+                    }
+                }
+            }
+            for c in &s.bg_cells {
+                if !c.done {
+                    sfd := c.worker.stdout_fd();
+                    if sfd >= 0 {
+                        fds.push(sfd);
+                        ev.push(net_tunnel::POLLIN);
+                    }
+                }
+            }
+        }
         if self.busy() {
-            timeout = 0;
+            mut running_io := false;
+            mut non_io := false;
+            for s in &self.sessions {
+                if s.turn.active {
+                    if (s.turn.phase == PH_EXEC) || (s.turn.phase == PH_PYTHON) {
+                        running_io = true;
+                    } else if (s.turn.phase == PH_STREAM) || (s.turn.phase == PH_TOOLS) || (s.turn.phase == PH_ACP) {
+                        non_io = true;
+                    }
+                }
+            }
+            if non_io {
+                timeout = 0;
+            } else if running_io {
+                timeout = timeout.min(20);
+            }
+        }
+        if self.has_live_bg() {
+            timeout = timeout.min(25);
         }
         if self.relay.enabled && !self.relay.live {
             now := mono_ms();
@@ -2910,6 +3045,8 @@ impl Daemon {
         for si in self.sessions.len() {
             self.advance_turn(si);
         }
+        self.step_bg_shells();
+        self.step_bg_cells();
         self.step_draining();
         self.step_pushes();
         self.step_dictation();
@@ -2970,6 +3107,12 @@ impl Daemon {
         for s in &self.sessions {
             if s.turn.active || (s.turn.pending_steers.len() > 0) || (s.queue.len() > 0) || (s.approvals.len() > 0) {
                 return false;
+            }
+            for sh in &s.bg_shells {
+                if !sh.done { return false; }
+            }
+            for c in &s.bg_cells {
+                if !c.done { return false; }
             }
         }
         if (self.draining.len() > 0) || (self.pushes.len() > 0) || (self.uploads.len() > 0) {
@@ -4085,6 +4228,7 @@ impl Daemon {
         mut cmd := u8[];
         mut raw := u8[];
         mut text := u8[];
+        mut blobs := string[];
         if steer {
             m := borg_proto::SteerTurn::decode(lane, p) ?? return;
             cmd = own(m.client_cmd_id());
@@ -4095,6 +4239,13 @@ impl Daemon {
             cmd = own(m.client_cmd_id());
             raw = own(m.session_id());
             text = own(m.text_bytes());
+            atts := m.attachments();
+            for ai in atts.len() {
+                bid := atts.data(ai);
+                if bid.len() == 32 {
+                    blobs.push(net_tunnel::hex(bid).text());
+                }
+            }
         }
         si := match self.find_session(&raw) {
             Some(x) => x,
@@ -4115,18 +4266,26 @@ impl Daemon {
             return;
         }
         self.ack(i, &cmd, borg_proto::ACK_STATUS_ACCEPTED, r.seq.u64(), b"", 0, b"");
-        self.submit_prompt(si, &text, steer);
+        self.submit_prompt_with_blobs(si, &text, steer, &blobs, true);
     }
 
     // Records the user's message and starts, queues or steers the session's turn.
     pub fn submit_prompt(&mut self, si: u64, text: &[u8], steer: bool) {
-        self.submit_message(si, text, steer, steer);
+        self.submit_message_with_blobs(si, text, steer, steer, &string[], true);
+    }
+
+    pub fn submit_prompt_with_blobs(&mut self, si: u64, text: &[u8], steer: bool, blobs: &string[], emit_blocks: bool) {
+        self.submit_message_with_blobs(si, text, steer, steer, blobs, emit_blocks);
+    }
+
+    fn submit_message(&mut self, si: u64, text: &[u8], steer: bool, preempt: bool) {
+        self.submit_message_with_blobs(si, text, steer, preempt, &string[], true);
     }
 
     // Internal submission distinguishing preemptive human steers (`preempt = true`) from
     // non-preemptive agent/team/peer steers (`preempt = false`), which wait for the active step
     // to finish instead of cancelling an in-flight ACP prompt or HTTP stream.
-    fn submit_message(&mut self, si: u64, text: &[u8], steer: bool, preempt: bool) {
+    fn submit_message_with_blobs(&mut self, si: u64, text: &[u8], steer: bool, preempt: bool, blobs: &string[], emit_blocks: bool) {
         self.sessions[si].preview = trunc_text(text, 200).text();
         if (self.sessions[si].title.len() == 0) || (self.sessions[si].title == "New session") {
             mut first := text.trim();
@@ -4149,16 +4308,92 @@ impl Daemon {
         if self.sessions[si].turn.active {
             if steer {
                 if preempt {
-                    self.steer_turn(si, text);
+                    self.steer_turn_with_blobs(si, text, blobs, emit_blocks);
                 } else {
-                    self.sessions[si].turn.pending_steers.push(text.text());
+                    self.sessions[si].turn.pending_steers.push(QueuedPrompt { text: text.text(), blobs: copy_strings(blobs), emit_blocks: emit_blocks });
                 }
             } else {
-                self.sessions[si].queue.push(text.text());
+                self.sessions[si].queue.push(QueuedPrompt { text: text.text(), blobs: copy_strings(blobs), emit_blocks: emit_blocks });
             }
             return;
         }
-        self.start_turn(si, text);
+        self.start_turn_with_blobs(si, text, blobs, emit_blocks);
+    }
+
+    fn detect_mime(bytes: &[u8]) -> string {
+        if (bytes.len() >= 8) && (bytes[0] == 137) && (bytes[1] == 80) && (bytes[2] == 78) && (bytes[3] == 71) {
+            return "image/png".to_string();
+        }
+        if (bytes.len() >= 3) && (bytes[0] == 255) && (bytes[1] == 216) && (bytes[2] == 255) {
+            return "image/jpeg".to_string();
+        }
+        if (bytes.len() >= 4) && (bytes[0] == 71) && (bytes[1] == 73) && (bytes[2] == 70) && (bytes[3] == 56) {
+            return "image/gif".to_string();
+        }
+        if (bytes.len() >= 12) && (bytes[0] == 82) && (bytes[1] == 73) && (bytes[2] == 70) && (bytes[3] == 70) && (bytes[8] == 87) && (bytes[9] == 69) && (bytes[10] == 66) && (bytes[11] == 80) {
+            return "image/webp".to_string();
+        }
+        "image/png".to_string()
+    }
+
+    // Attaches uploaded image blobs to the durable context message and ACP prompt parts,
+    // optionally emitting `ImageRef` render blocks in the transcript.
+    fn collect_blob_parts(&mut self, si: u64, turn: u64, blobs: &string[], emit_blocks: bool, ctx_parts: &mut rt_context::ContextPart[], acp_parts: &mut prov_types::ContentPart[]) {
+        for hex_id in blobs {
+            if hex_id.len() == 0 {
+                continue;
+            }
+            bytes := match self.store.get_blob(hex_id) {
+                b: u8[] => b,
+                e: BorgError => { continue; }
+            };
+            if bytes.len() == 0 {
+                continue;
+            }
+            mut store_hex := hex_id.bytes().text();
+            mut mime := Daemon::detect_mime(&bytes);
+            mut send_bytes := bytes.copy();
+            mut w: u32 = 0;
+            mut h: u32 = 0;
+            match tool_builtins::inspect_image_bytes(hex_id.bytes().text(), &bytes, 0, 0) {
+                im: tool_builtins::ImageInfo => {
+                    w = im.out_width.min(4294967295).wrap_u32();
+                    h = im.out_height.min(4294967295).wrap_u32();
+                    // Normalize oversized or downscaled images into PNG in the blob store.
+                    if (bytes.len() > 4194304) || ((im.png.len() > 0) && im.resized) {
+                        match self.store.put_blob(&im.png, "image/png") {
+                            nh: string => {
+                                store_hex = nh;
+                                mime = "image/png".to_string();
+                                send_bytes = im.png.copy();
+                            },
+                            _ => {}
+                        }
+                    }
+                },
+                _ => {}
+            }
+            if emit_blocks {
+                bid := net_tunnel::unhex(store_hex.bytes()) ?? u8[0; 32];
+                blk := Block::ImageRef(borg_types::ImageRefBlock {
+                    blob_id: bid,
+                    mime: mime.bytes().text(),
+                    width: w,
+                    height: h,
+                    byte_len: send_bytes.len(),
+                    alt: "attached image".to_string()
+                });
+                self.commit_new(si, turn, blk);
+            }
+            ctx_parts.push(rt_context::ContextPart::ImageRef(rt_context::ImageRefPart {
+                blob_sha256: store_hex,
+                media_type: mime.bytes().text()
+            }));
+            acp_parts.push(prov_types::ContentPart::Image(prov_types::ImagePart {
+                media_type: mime,
+                data: net_http::base64_encode(&send_bytes).text()
+            }));
+        }
     }
 
     // ---- turns ---------------------------------------------------------------------------------
@@ -4168,7 +4403,23 @@ impl Daemon {
         (p == "gemini") || (p == "acp") || (p == "antigravity")
     }
 
+    fn drain_bg_notes(&mut self, si: u64) -> string {
+        mut notes := "".to_string();
+        while self.sessions[si].pending_bg_notes.len() > 0 {
+            n := self.sessions[si].pending_bg_notes.remove(0);
+            if notes.len() > 0 {
+                notes.append("\n");
+            }
+            notes.append(&n);
+        }
+        notes
+    }
+
     fn start_turn(&mut self, si: u64, text: &[u8]) {
+        self.start_turn_with_blobs(si, text, &string[], true);
+    }
+
+    fn start_turn_with_blobs(&mut self, si: u64, text: &[u8], blobs: &string[], emit_blocks: bool) {
         id := self.sessions[si].next_turn;
         self.sessions[si].next_turn += 1;
         self.sessions[si].turn = idle_turn();
@@ -4188,15 +4439,21 @@ impl Daemon {
         }
         self.sessions[si].turn.effort = effort;
         mut parts := rt_context::ContextPart[];
+        bg_notes := self.drain_bg_notes(si);
+        if bg_notes.len() > 0 {
+            parts.push(rt_context::ContextPart::Text(f"<background-updates>\n{bg_notes}\n</background-updates>"));
+        }
         parts.push(rt_context::ContextPart::Text(ut.bytes().text()));
         if ultra {
             parts.push(rt_context::ContextPart::Text(f"<system-reminder>{ultrathink::ULTRATHINK_REMINDER}</system-reminder>"));
         }
+        mut acp_images := prov_types::ContentPart[];
+        self.collect_blob_parts(si, id, blobs, emit_blocks, &mut parts, &mut acp_images);
         self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
         self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"");
         if self.is_acp(si) {
             self.sessions[si].turn.phase = PH_ACP;
-            match self.acp_prompt(si, text) {
+            match self.acp_prompt_with_images(si, text, &acp_images) {
                 e: DaemonError => {
                     self.fail_turn(si, e.message.bytes());
                 },
@@ -4246,7 +4503,20 @@ impl Daemon {
                     .ToolOutput(o) => {
                         parts.push(prov_types::ContentPart::ToolResult(prov_types::ToolResultPart { tool_use_id: o.call_id.bytes().text(), content: o.content.bytes().text(), is_error: o.is_error }));
                     },
-                    .ImageRef(_) => {}
+                    .ImageRef(im) => {
+                        match self.store.get_blob(&im.blob_sha256) {
+                            bytes: u8[] => {
+                                if bytes.len() > 0 {
+                                    mime := if im.media_type.len() > 0 { im.media_type.bytes().text() } else { Daemon::detect_mime(&bytes) };
+                                    parts.push(prov_types::ContentPart::Image(prov_types::ImagePart {
+                                        media_type: mime,
+                                        data: net_http::base64_encode(&bytes).text()
+                                    }));
+                                }
+                            },
+                            e: BorgError => {}
+                        }
+                    }
                 }
             }
             if parts.len() == 0 {
@@ -4499,6 +4769,10 @@ impl Daemon {
             }
         } else if ph == PH_TOOLS {
             self.run_next_tool(si);
+        } else if ph == PH_EXEC {
+            self.step_running_exec(si);
+        } else if ph == PH_PYTHON {
+            self.step_running_python(si);
         } else if ph == PH_ACP {
             self.acp_pump(si);
         }
@@ -4549,6 +4823,12 @@ impl Daemon {
             },
             .ProviderError(f) => {
                 self.fail_turn(si, f"{f.code}: {f.message}".bytes());
+            },
+            .UsageUpdate(u) => {
+                used := u.input_tokens + u.cache_read_tokens + u.cache_write_tokens;
+                if used > 0 {
+                    self.sessions[si].context_used = used;
+                }
             },
             .RateLimited(r) => {
                 self.fail_turn(si, f"rate limited ({r.code}): {r.message}".bytes());
@@ -4617,14 +4897,23 @@ impl Daemon {
         }
         if !cancelled && (self.sessions[si].turn.pending_steers.len() > 0) {
             mut combined := "".to_string();
+            mut blobs := string[];
+            mut emit_any := false;
             while self.sessions[si].turn.pending_steers.len() > 0 {
-                msg := self.sessions[si].turn.pending_steers.remove(0);
+                qp := self.sessions[si].turn.pending_steers.remove(0);
                 if combined.len() > 0 {
                     combined.append("\n\n");
                 }
-                combined.append(&msg);
+                combined.append(&qp.text);
+                for b in &qp.blobs { blobs.push(b.bytes().text()); }
+                emit_any = emit_any || qp.emit_blocks;
             }
-            self.record(si, rt_context::ContextMessage::text(.User, &combined));
+            turn := self.sessions[si].turn.id;
+            mut parts := rt_context::ContextPart[];
+            parts.push(rt_context::ContextPart::Text(combined.bytes().text()));
+            mut acp_images := prov_types::ContentPart[];
+            self.collect_blob_parts(si, turn, &blobs, emit_any, &mut parts, &mut acp_images);
+            self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
             self.sessions[si].turn.steps += 1;
             if self.sessions[si].turn.steps >= MAX_TOOL_STEPS {
                 self.fail_turn(si, b"tool step limit reached");
@@ -4634,7 +4923,7 @@ impl Daemon {
             self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
             if self.is_acp(si) {
                 self.sessions[si].turn.phase = PH_ACP;
-                match self.acp_prompt(si, combined.bytes()) {
+                match self.acp_prompt_with_images(si, combined.bytes(), &acp_images) {
                     e: DaemonError => {
                         self.fail_turn(si, e.message.bytes());
                     },
@@ -4710,7 +4999,7 @@ impl Daemon {
         }
         if self.sessions[si].queue.len() > 0 {
             next := self.sessions[si].queue.remove(0);
-            self.start_turn(si, next.bytes());
+            self.start_turn_with_blobs(si, next.text.bytes(), &next.blobs, next.emit_blocks);
         }
     }
 
@@ -4760,6 +5049,28 @@ impl Daemon {
             proc.child.write_line(line.bytes()) ?? ();
             self.sessions[si].acp.push(proc);
         }
+        while self.sessions[si].turn.running_shell.len() > 0 {
+            mut sh := self.sessions[si].turn.running_shell.remove(0);
+            tool_builtins::terminate(&sh.proc, tool_builtins::TERM_GRACE_MS);
+            tool_builtins::close_fd(sh.proc.stdout_fd);
+            tool_builtins::close_fd(sh.proc.stderr_fd);
+            if sh.handle.len() > 0 {
+                rt_durable::effect_settle(&self.store, &mut sh.handle[0], false, b"cancelled", b"{\"ok\":false}") ?? ();
+            }
+            done := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(sh.call_id.bytes(), 120).text(), tool_name: "exec".to_string(), status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_CANCELLED), summary: trunc_text(sh.cmd.bytes(), 1000).text(), exit_code: None, duration_ms: Some((mono_ms() - sh.started_ms).min(4294967295).wrap_u32()) });
+            self.block_replace(si, sh.block_id, done);
+            self.block_commit(si, sh.block_id);
+        }
+        while self.sessions[si].turn.running_cell.len() > 0 {
+            mut cell := self.sessions[si].turn.running_cell.remove(0);
+            cell.worker.kill();
+            if cell.handle.len() > 0 {
+                rt_durable::effect_settle(&self.store, &mut cell.handle[0], false, b"cancelled", b"{\"ok\":false}") ?? ();
+            }
+            done := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(cell.call_id.bytes(), 120).text(), tool_name: "python".to_string(), status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_CANCELLED), summary: "python".to_string(), exit_code: None, duration_ms: Some((mono_ms() - cell.started_ms).min(4294967295).wrap_u32()) });
+            self.block_replace(si, cell.block_id, done);
+            self.block_commit(si, cell.block_id);
+        }
         self.close_step(si, false);
         self.retire_stream(si);
         self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, why, b"turn_cancelled");
@@ -4767,27 +5078,41 @@ impl Daemon {
         true
     }
 
-    // SteerTurn (L0): the in-flight step stops where it is, its visible text stays in history and
-    // the steer becomes the next user message of the same turn.
+    // SteerTurn (L0): any running command or Python cell is moved to the background so it keeps
+    // running while the agent immediately responds to the user's new message.
     fn steer_turn(&mut self, si: u64, text: &[u8]) {
+        self.steer_turn_with_blobs(si, text, &string[], true);
+    }
+
+    fn steer_turn_with_blobs(&mut self, si: u64, text: &[u8], blobs: &string[], emit_blocks: bool) {
         mut combined := "".to_string();
+        mut all_blobs := string[];
+        mut emit_any := emit_blocks;
         while self.sessions[si].turn.pending_steers.len() > 0 {
-            msg := self.sessions[si].turn.pending_steers.remove(0);
+            qp := self.sessions[si].turn.pending_steers.remove(0);
             if combined.len() > 0 {
                 combined.append("\n\n");
             }
-            combined.append(&msg);
+            combined.append(&qp.text);
+            for b in &qp.blobs { all_blobs.push(b.bytes().text()); }
+            emit_any = emit_any || qp.emit_blocks;
         }
         if combined.len() > 0 {
             combined.append("\n\n");
         }
         combined.append(&text.text());
+        for b in blobs { all_blobs.push(b.bytes().text()); }
+        turn := self.sessions[si].turn.id;
         if self.sessions[si].turn.phase == PH_ACP {
             if self.sessions[si].acp.len() == 0 {
                 return;
             }
+            mut parts := rt_context::ContextPart[];
+            parts.push(rt_context::ContextPart::Text(combined.bytes().text()));
+            mut acp_images := prov_types::ContentPart[];
+            self.collect_blob_parts(si, turn, &all_blobs, emit_any, &mut parts, &mut acp_images);
             mut proc := self.sessions[si].acp.remove(0);
-            r := proc.steer(combined.bytes(), prov_router::STEER_DRAIN_MS);
+            r := proc.steer_parts(combined.bytes(), &acp_images, prov_router::STEER_DRAIN_MS);
             self.sessions[si].acp.push(proc);
             id := self.sessions[si].turn.text_block;
             if id != 0 {
@@ -4795,7 +5120,7 @@ impl Daemon {
                 self.sessions[si].turn.text_block = 0;
             }
             self.sessions[si].turn.text = "".to_string();
-            self.record(si, rt_context::ContextMessage::text(.User, &combined));
+            self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
             match r {
                 events: prov_acp::AcpEvent[] => {
                     // The cancelled prompt's own end is not the turn's end: the steer continues it.
@@ -4816,6 +5141,75 @@ impl Daemon {
             self.close_step(si, false);
             self.retire_stream(si);
             self.sessions[si].turn.calls.clear();
+        } else if ph == PH_EXEC {
+            // Move the running command to the background instead of killing it.
+            if self.sessions[si].turn.running_shell.len() > 0 {
+                mut sh := self.sessions[si].turn.running_shell.remove(0);
+                sh.backgrounded = true;
+                sh.deadline_ms = mono_ms() + tool_builtins::MAX_EXEC_TIMEOUT_MS;
+                bg_summary := f"[background] {sh.cmd}";
+                card := Block::ToolCall(borg_types::ToolCallBlock {
+                    call_id: trunc_text(sh.call_id.bytes(), 120).text(),
+                    tool_name: "exec".to_string(),
+                    status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_RUNNING),
+                    summary: trunc_text(bg_summary.bytes(), 1000).text(),
+                    exit_code: None,
+                    duration_ms: None
+                });
+                self.block_replace(si, sh.block_id, card);
+                res_doc := jobj(json::Member[
+                    jm("status", jstr(b"running_in_background")),
+                    jm("shell_id", jstr(sh.id.bytes())),
+                    jm("pid", jint(sh.proc.id.pid.u64())),
+                    jm("cmd", jstr(sh.cmd.bytes())),
+                    jm("stdout_so_far", jstr(&trunc_text(&sh.stdout, 4000))),
+                    jm("stderr_so_far", jstr(&trunc_text(&sh.stderr, 2000))),
+                    jm("note", jstr(b"Command moved to background so you can answer the user's new message while it keeps running."))
+                ]);
+                cid := sh.call_id.bytes().text();
+                self.sessions[si].bg_shells.push(sh);
+                self.sessions[si].turn.results.push(ToolResult { id: cid, content: json::to_text(&res_doc), is_error: false });
+            }
+            n := self.sessions[si].turn.calls.len();
+            mut k := self.sessions[si].turn.results.len();
+            while k < n {
+                id := self.sessions[si].turn.calls[k].id.bytes().text();
+                self.sessions[si].turn.results.push(ToolResult { id: id, content: "deferred: the user sent a new message".to_string(), is_error: false });
+                k += 1;
+            }
+            self.record_results(si);
+        } else if ph == PH_PYTHON {
+            // Move the running Python cell to the background instead of killing it.
+            if self.sessions[si].turn.running_cell.len() > 0 {
+                mut cell := self.sessions[si].turn.running_cell.remove(0);
+                cell.backgrounded = true;
+                cell.run.deadline_ms = tool_builtins::now_ms() + 600000;
+                card := Block::ToolCall(borg_types::ToolCallBlock {
+                    call_id: trunc_text(cell.call_id.bytes(), 120).text(),
+                    tool_name: "python".to_string(),
+                    status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_RUNNING),
+                    summary: "[background] python".to_string(),
+                    exit_code: None,
+                    duration_ms: None
+                });
+                self.block_replace(si, cell.block_id, card);
+                res_doc := jobj(json::Member[
+                    jm("status", jstr(b"running_in_background")),
+                    jm("cell_id", jstr(cell.id.bytes())),
+                    jm("note", jstr(b"Python cell moved to background so you can answer the user's new message while it keeps running."))
+                ]);
+                cid := cell.call_id.bytes().text();
+                self.sessions[si].bg_cells.push(cell);
+                self.sessions[si].turn.results.push(ToolResult { id: cid, content: json::to_text(&res_doc), is_error: false });
+            }
+            n := self.sessions[si].turn.calls.len();
+            mut k := self.sessions[si].turn.results.len();
+            while k < n {
+                id := self.sessions[si].turn.calls[k].id.bytes().text();
+                self.sessions[si].turn.results.push(ToolResult { id: id, content: "deferred: the user sent a new message".to_string(), is_error: false });
+                k += 1;
+            }
+            self.record_results(si);
         } else if (ph == PH_TOOLS) || (ph == PH_APPROVAL) {
             // Every announced call needs its result; the ones not run are reported interrupted.
             n := self.sessions[si].turn.calls.len();
@@ -4826,7 +5220,6 @@ impl Daemon {
                 k += 1;
             }
             self.record_results(si);
-            turn := self.sessions[si].turn.id;
             mut ai: u64 = 0;
             while ai < self.sessions[si].approvals.len() {
                 if (self.sessions[si].approvals[ai].kind == 0) && (self.sessions[si].approvals[ai].turn == turn) {
@@ -4836,7 +5229,15 @@ impl Daemon {
                 }
             }
         }
-        self.record(si, rt_context::ContextMessage::text(.User, &combined));
+        mut parts := rt_context::ContextPart[];
+        bg_notes := self.drain_bg_notes(si);
+        if bg_notes.len() > 0 {
+            parts.push(rt_context::ContextPart::Text(f"<background-updates>\n{bg_notes}\n</background-updates>"));
+        }
+        parts.push(rt_context::ContextPart::Text(combined.bytes().text()));
+        mut unused_acp := prov_types::ContentPart[];
+        self.collect_blob_parts(si, turn, &all_blobs, emit_any, &mut parts, &mut unused_acp);
+        self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
         self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
         self.open_stream(si);
     }
@@ -4860,11 +5261,20 @@ impl Daemon {
         idx := self.sessions[si].turn.call_index;
         if idx >= self.sessions[si].turn.calls.len() {
             self.record_results(si);
+            turn := self.sessions[si].turn.id;
             mut steered := false;
             while self.sessions[si].turn.pending_steers.len() > 0 {
-                msg := self.sessions[si].turn.pending_steers.remove(0);
-                self.record(si, rt_context::ContextMessage::text(.User, &msg));
+                qp := self.sessions[si].turn.pending_steers.remove(0);
+                mut parts := rt_context::ContextPart[];
+                parts.push(rt_context::ContextPart::Text(qp.text));
+                mut unused_acp := prov_types::ContentPart[];
+                self.collect_blob_parts(si, turn, &qp.blobs, qp.emit_blocks, &mut parts, &mut unused_acp);
+                self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
                 steered = true;
+            }
+            bg_notes := self.drain_bg_notes(si);
+            if bg_notes.len() > 0 {
+                self.record(si, rt_context::ContextMessage::text(.User, &f"<background-updates>\n{bg_notes}\n</background-updates>"));
             }
             if steered {
                 self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
@@ -4880,9 +5290,7 @@ impl Daemon {
         c := clone_call(&self.sessions[si].turn.calls[idx]);
         match self.gate_call(si, &c, 0) {
             .Allow => {
-                r := self.execute_tool(si, &c);
-                self.sessions[si].turn.results.push(r);
-                self.sessions[si].turn.call_index += 1;
+                self.start_or_execute_tool(si, &c, None);
             },
             .Deny(why) => {
                 self.sessions[si].turn.results.push(ToolResult { id: c.id.bytes().text(), content: f"denied: {why}", is_error: true });
@@ -4890,6 +5298,456 @@ impl Daemon {
             },
             .Ask(a) => {
                 self.raise_approval(si, a);
+            }
+        }
+    }
+
+    // Dispatches an approved turn tool: `exec` and `python` run non-blockingly so incoming user
+    // messages can background them without blocking or killing the child process.
+    fn start_or_execute_tool(&mut self, si: u64, c: &prov_types::ToolCall, conf: tool_cua::Confirmation?) {
+        if c.name == "exec" {
+            self.start_exec_tool(si, c);
+            return;
+        }
+        if c.name == "python" {
+            self.start_python_tool(si, c);
+            return;
+        }
+        r := self.execute_tool_with(si, c, conf);
+        self.sessions[si].turn.results.push(r);
+        self.sessions[si].turn.call_index += 1;
+    }
+
+    fn tool_card_summary(name: &[u8], args: &json::Value, raw_args: &[u8]) -> string {
+        if name == b"exec" {
+            cmd := jget_str(args, b"cmd");
+            if cmd.len() > 0 { return trunc_text(cmd.bytes(), 1000).text(); }
+        } else if (name == b"read_file") || (name == b"write_file") || (name == b"edit_file") || (name == b"list_files") {
+            path := jget_str(args, b"path");
+            if path.len() > 0 { return trunc_text(path.bytes(), 1000).text(); }
+        } else if name == b"search_files" {
+            pat := jget_str(args, b"pattern");
+            if pat.len() > 0 { return trunc_text(pat.bytes(), 1000).text(); }
+        } else if name == b"web_search" {
+            q := jget_str(args, b"query");
+            if q.len() > 0 { return trunc_text(q.bytes(), 1000).text(); }
+        } else if name == b"python" {
+            code := jget_str(args, b"code");
+            mut first := code.bytes().trim();
+            if let Some(nl) = first.find("\n") { first = first[0..nl].trim(); }
+            if first.len() > 0 { return trunc_text(first, 120).text(); }
+            return "python".to_string();
+        }
+        trunc_text(raw_args, 1000).text()
+    }
+
+    fn start_exec_tool(&mut self, si: u64, c: &prov_types::ToolCall) {
+        turn := self.sessions[si].turn.id;
+        args := prov_types::parse_json(c.arguments.bytes()) ?? jobj(json::Member[]);
+        cmd := jget_str(&args, b"cmd");
+        mut cwd_rel := jget_str(&args, b"workdir");
+        if cwd_rel.len() == 0 {
+            cwd_rel = jget_str(&args, b"cwd");
+        }
+        timeout_req := jget_u64(&args, b"timeout_ms", 0);
+        cap_req := jget_u64(&args, b"max_output_bytes", 0);
+        started := mono_ms();
+        summary := Daemon::tool_card_summary(b"exec", &args, c.arguments.bytes());
+        card := Block::ToolCall(borg_types::ToolCallBlock {
+            call_id: trunc_text(c.id.bytes(), 120).text(),
+            tool_name: "exec".to_string(),
+            status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_RUNNING),
+            summary: summary.bytes().text(),
+            exit_code: None,
+            duration_ms: None
+        });
+        block := self.block_open(si, turn, card);
+        sid := self.sessions[si].sid;
+        mut handle: rt_durable::EffectHandle[] = [];
+        eid := uuid_text(&new_uuid());
+        match rt_durable::effect_log_intent(&self.store, &eid, &sid, TurnId(turn), "exec", rt_durable::ReplayClass::NonIdempotent, c.arguments.bytes(), b"") {
+            h: rt_durable::EffectHandle => {
+                mut hh := h;
+                rt_durable::effect_mark_executing(&self.store, &mut hh, 0) ?? ();
+                handle.push(hh);
+            },
+            e: BorgError => {}
+        }
+        ctx := match self.tool_context(si) {
+            x: tool_builtins::ToolContext => x,
+            e: tool_builtins::ToolError => {
+                err := e.show();
+                if handle.len() > 0 {
+                    rt_durable::effect_settle(&self.store, &mut handle[0], false, b"", b"{\"ok\":false}") ?? ();
+                }
+                done := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(c.id.bytes(), 120).text(), tool_name: "exec".to_string(), status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_FAILED), summary: summary, exit_code: None, duration_ms: Some(0) });
+                self.block_replace(si, block, done);
+                self.block_commit(si, block);
+                self.sessions[si].turn.results.push(ToolResult { id: c.id.bytes().text(), content: err, is_error: true });
+                self.sessions[si].turn.call_index += 1;
+                return;
+            }
+        };
+        req := tool_builtins::ExecRequest { cmd: cmd.bytes().text(), cwd: cwd_rel, timeout_ms: timeout_req, max_output_bytes: cap_req };
+        match tool_builtins::spawn_exec(&ctx, &req) {
+            spawned: (ffi_sys::BorgProc, u64, u64) => {
+                sh_num := self.sessions[si].next_shell_id;
+                self.sessions[si].next_shell_id += 1;
+                sh := BgShell {
+                    id: f"sh-{sh_num}",
+                    turn_id: turn,
+                    call_id: c.id.bytes().text(),
+                    block_id: block,
+                    cmd: cmd,
+                    proc: spawned.0,
+                    started_ms: started,
+                    deadline_ms: started + spawned.1,
+                    cap: spawned.2,
+                    stdout: u8[],
+                    stderr: u8[],
+                    stdout_dropped: 0,
+                    stderr_dropped: 0,
+                    out_open: true,
+                    err_open: true,
+                    exited: false,
+                    exited_at: 0,
+                    exit_code: -1,
+                    signal: 0,
+                    timed_out: false,
+                    backgrounded: false,
+                    handle: handle,
+                    done: false
+                };
+                self.sessions[si].turn.running_shell.push(sh);
+                self.sessions[si].turn.phase = PH_EXEC;
+            },
+            e: tool_builtins::ToolError => {
+                err := e.show();
+                if handle.len() > 0 {
+                    rt_durable::effect_settle(&self.store, &mut handle[0], false, b"", b"{\"ok\":false}") ?? ();
+                }
+                done := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(c.id.bytes(), 120).text(), tool_name: "exec".to_string(), status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_FAILED), summary: summary, exit_code: None, duration_ms: Some(0) });
+                self.block_replace(si, block, done);
+                self.block_commit(si, block);
+                self.sessions[si].turn.results.push(ToolResult { id: c.id.bytes().text(), content: err, is_error: true });
+                self.sessions[si].turn.call_index += 1;
+            }
+        }
+    }
+
+    fn poll_shell(sh: &mut BgShell) -> bool {
+        if sh.done {
+            return true;
+        }
+        if sh.out_open {
+            sh.out_open = tool_builtins::drain_fd(sh.proc.stdout_fd, &mut sh.stdout, sh.cap, &mut sh.stdout_dropped);
+        }
+        if sh.err_open {
+            sh.err_open = tool_builtins::drain_fd(sh.proc.stderr_fd, &mut sh.stderr, sh.cap, &mut sh.stderr_dropped);
+        }
+        now := mono_ms();
+        if !sh.exited {
+            (done, code, sig) := tool_builtins::try_wait(&sh.proc);
+            if done {
+                sh.exited = true;
+                sh.exited_at = now;
+                sh.exit_code = code;
+                sh.signal = sig;
+            }
+        }
+        if (sh.exited && !sh.out_open && !sh.err_open) || (sh.exited && (now >= sh.exited_at + 250)) {
+            if tool_builtins::group_alive(sh.proc.pgid) {
+                tool_builtins::signal_group(&sh.proc, 9);
+            }
+            tool_builtins::close_fd(sh.proc.stdout_fd);
+            tool_builtins::close_fd(sh.proc.stderr_fd);
+            sh.done = true;
+            return true;
+        }
+        if !sh.exited && (now >= sh.deadline_ms) {
+            sh.timed_out = true;
+            (code, sig) := tool_builtins::terminate(&sh.proc, tool_builtins::TERM_GRACE_MS);
+            sh.exited = true;
+            sh.exit_code = code;
+            sh.signal = sig;
+            if sh.out_open {
+                tool_builtins::drain_fd(sh.proc.stdout_fd, &mut sh.stdout, sh.cap, &mut sh.stdout_dropped);
+            }
+            if sh.err_open {
+                tool_builtins::drain_fd(sh.proc.stderr_fd, &mut sh.stderr, sh.cap, &mut sh.stderr_dropped);
+            }
+            tool_builtins::close_fd(sh.proc.stdout_fd);
+            tool_builtins::close_fd(sh.proc.stderr_fd);
+            sh.done = true;
+            return true;
+        }
+        false
+    }
+
+    fn format_shell_result(sh: &BgShell, dur: u64) -> (bool, string) {
+        ok := !sh.timed_out && (sh.exit_code == 0);
+        doc := jobj(json::Member[
+            jm("exit_code", json::Value::Int(sh.exit_code)),
+            jm("signal", json::Value::Int(sh.signal)),
+            jm("timed_out", jbool(sh.timed_out)),
+            jm("stdout", jstr(&sh.stdout)),
+            jm("stderr", jstr(&sh.stderr)),
+            jm("stdout_dropped", jint(sh.stdout_dropped)),
+            jm("stderr_dropped", jint(sh.stderr_dropped)),
+            jm("duration_ms", jint(dur))
+        ]);
+        (ok, json::to_text(&doc))
+    }
+
+    fn step_running_exec(&mut self, si: u64) {
+        if self.sessions[si].turn.running_shell.len() == 0 {
+            self.sessions[si].turn.phase = PH_TOOLS;
+            return;
+        }
+        if !Daemon::poll_shell(&mut self.sessions[si].turn.running_shell[0]) {
+            return;
+        }
+        mut sh := self.sessions[si].turn.running_shell.remove(0);
+        dur := (mono_ms() - sh.started_ms).min(4294967295);
+        (ok, content) := Daemon::format_shell_result(&sh, dur);
+        if sh.handle.len() > 0 {
+            outcome := json::to_text(&jobj(json::Member[jm("ok", jbool(ok))]));
+            rt_durable::effect_settle(&self.store, &mut sh.handle[0], ok, b"", outcome.bytes()) ?? ();
+        }
+        status := if ok { borg_proto::TOOL_STATUS_SUCCEEDED } else { borg_proto::TOOL_STATUS_FAILED };
+        mut done_sum := f"exec: {sh.cmd}";
+        if sh.stdout.len() > 0 {
+            done_sum.append("\n");
+            done_sum.append(&trunc_text(&sh.stdout, 700).text());
+        } else if sh.stderr.len() > 0 {
+            done_sum.append("\n");
+            done_sum.append(&trunc_text(&sh.stderr, 700).text());
+        }
+        done := Block::ToolCall(borg_types::ToolCallBlock {
+            call_id: trunc_text(sh.call_id.bytes(), 120).text(),
+            tool_name: "exec".to_string(),
+            status: borg_proto::ToolStatus(status),
+            summary: trunc_text(done_sum.bytes(), 1000).text(),
+            exit_code: Some(sh.exit_code.wrap_i32()),
+            duration_ms: Some(dur.wrap_u32())
+        });
+        self.block_replace(si, sh.block_id, done);
+        self.block_commit(si, sh.block_id);
+        self.sessions[si].turn.results.push(ToolResult {
+            id: sh.call_id,
+            content: rt_context::truncate_tool_output(&content, 65536).content,
+            is_error: !ok
+        });
+        self.sessions[si].turn.call_index += 1;
+        self.sessions[si].turn.phase = PH_TOOLS;
+    }
+
+    fn step_bg_shells(&mut self) {
+        for si in self.sessions.len() {
+            mut k: u64 = 0;
+            while k < self.sessions[si].bg_shells.len() {
+                if self.sessions[si].bg_shells[k].done {
+                    k += 1;
+                    continue;
+                }
+                if !Daemon::poll_shell(&mut self.sessions[si].bg_shells[k]) {
+                    k += 1;
+                    continue;
+                }
+                mut sh := self.sessions[si].bg_shells.remove(k);
+                dur := (mono_ms() - sh.started_ms).min(4294967295);
+                ok := !sh.timed_out && (sh.exit_code == 0);
+                if sh.handle.len() > 0 {
+                    outcome := json::to_text(&jobj(json::Member[jm("ok", jbool(ok))]));
+                    rt_durable::effect_settle(&self.store, &mut sh.handle[0], ok, b"", outcome.bytes()) ?? ();
+                }
+                status := if ok { borg_proto::TOOL_STATUS_SUCCEEDED } else { borg_proto::TOOL_STATUS_FAILED };
+                mut done_sum := f"exec: {sh.cmd}";
+                if sh.stdout.len() > 0 {
+                    done_sum.append("\n");
+                    done_sum.append(&trunc_text(&sh.stdout, 700).text());
+                } else if sh.stderr.len() > 0 {
+                    done_sum.append("\n");
+                    done_sum.append(&trunc_text(&sh.stderr, 700).text());
+                }
+                done := Block::ToolCall(borg_types::ToolCallBlock {
+                    call_id: trunc_text(sh.call_id.bytes(), 120).text(),
+                    tool_name: "exec".to_string(),
+                    status: borg_proto::ToolStatus(status),
+                    summary: trunc_text(done_sum.bytes(), 1000).text(),
+                    exit_code: Some(sh.exit_code.wrap_i32()),
+                    duration_ms: Some(dur.wrap_u32())
+                });
+                self.block_replace(si, sh.block_id, done);
+                self.block_commit(si, sh.block_id);
+                out_tail := trunc_text(&sh.stdout, 1000).text();
+                err_tail := trunc_text(&sh.stderr, 500).text();
+                note := f"Background shell {sh.id} (`{sh.cmd}`) finished with exit {sh.exit_code}. stdout: {out_tail} stderr: {err_tail}";
+                self.sessions[si].pending_bg_notes.push(note.bytes().text());
+                self.notice(si, sh.turn_id, if ok { borg_proto::NOTICE_LEVEL_INFO } else { borg_proto::NOTICE_LEVEL_WARNING }, f"Background shell {sh.id} exited ({sh.exit_code}): {sh.cmd}".bytes(), b"background_done");
+                self.sessions[si].bg_shells.push(sh);
+                k += 1;
+            }
+        }
+    }
+
+    fn start_python_tool(&mut self, si: u64, c: &prov_types::ToolCall) {
+        turn := self.sessions[si].turn.id;
+        args := prov_types::parse_json(c.arguments.bytes()) ?? jobj(json::Member[]);
+        code := jget_str(&args, b"code");
+        started := mono_ms();
+        summary := Daemon::tool_card_summary(b"python", &args, c.arguments.bytes());
+        card := Block::ToolCall(borg_types::ToolCallBlock {
+            call_id: trunc_text(c.id.bytes(), 120).text(),
+            tool_name: "python".to_string(),
+            status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_RUNNING),
+            summary: summary.bytes().text(),
+            exit_code: None,
+            duration_ms: None
+        });
+        block := self.block_open(si, turn, card);
+        sid := self.sessions[si].sid;
+        mut handle: rt_durable::EffectHandle[] = [];
+        eid := uuid_text(&new_uuid());
+        match rt_durable::effect_log_intent(&self.store, &eid, &sid, TurnId(turn), "python", rt_durable::ReplayClass::NonIdempotent, c.arguments.bytes(), b"") {
+            h: rt_durable::EffectHandle => {
+                mut hh := h;
+                rt_durable::effect_mark_executing(&self.store, &mut hh, 0) ?? ();
+                handle.push(hh);
+            },
+            e: BorgError => {}
+        }
+        if self.worker.len() == 0 {
+            mut wc := tool_codemode::default_config(self.cfg.worker_script.bytes(), self.sessions[si].cwd.bytes());
+            wc.python = self.cfg.python.bytes().text();
+            self.worker.push(tool_codemode::CodeWorker::new(wc));
+        }
+        mut w := self.worker.remove(0);
+        run := w.begin_eval(code.bytes(), tool_codemode::DEFAULT_EVAL_TIMEOUT_MS);
+        py_num := self.sessions[si].next_shell_id;
+        self.sessions[si].next_shell_id += 1;
+        cell := BgCell {
+            id: f"py-{py_num}",
+            turn_id: turn,
+            call_id: c.id.bytes().text(),
+            block_id: block,
+            code: code,
+            worker: w,
+            run: run,
+            started_ms: started,
+            backgrounded: false,
+            handle: handle,
+            done: false
+        };
+        self.sessions[si].turn.running_cell.push(cell);
+        self.sessions[si].turn.phase = PH_PYTHON;
+    }
+
+    fn poll_cell_step(&mut self, si: u64, cell: &mut BgCell) -> bool {
+        if cell.done {
+            return true;
+        }
+        ctx := match self.tool_context(si) {
+            c: tool_builtins::ToolContext => c,
+            e: tool_builtins::ToolError => {
+                cell.run.outcome.error = e.show();
+                cell.run.done = true;
+                cell.done = true;
+                return true;
+            }
+        };
+        me := self;
+        mut bridge := |op: &[u8], hargs: &json::Value| -> tool_codemode::HostReply {
+            if op == b"mcp_tools" {
+                listed := me.mcp.tools_list_json(mono_ms());
+                return tool_codemode::HostReply::Ok(prov_types::parse_json(listed.bytes()) ?? json::Value::Array(json::Value[]));
+            }
+            if (op != b"borg_tool") && (op != b"mcp_call") {
+                return tool_codemode::HostReply::Unhandled;
+            }
+            empty := jobj(json::Member[]);
+            inner := hargs.get(b"arguments") ?? &empty;
+            me.code_tool(si, jget_str(hargs, b"name").bytes(), inner)
+        };
+        if cell.worker.poll_eval(&mut cell.run, &ctx, &mut bridge) {
+            cell.done = true;
+            return true;
+        }
+        false
+    }
+
+    fn step_running_python(&mut self, si: u64) {
+        if self.sessions[si].turn.running_cell.len() == 0 {
+            self.sessions[si].turn.phase = PH_TOOLS;
+            return;
+        }
+        mut cell := self.sessions[si].turn.running_cell.remove(0);
+        finished := self.poll_cell_step(si, &mut cell);
+        if !finished {
+            self.sessions[si].turn.running_cell.push(cell);
+            return;
+        }
+        self.record_captures(si, &cell.run.outcome.captures);
+        out := &cell.run.outcome;
+        doc := jobj(json::Member[jm("ok", jbool(out.ok)), jm("stdout", jstr(out.stdout.bytes())), jm("stderr", jstr(out.stderr.bytes())), jm("value", tool_codemode::clone_value(&out.value)), jm("error", jstr(out.error.bytes()))]);
+        ok := out.ok;
+        content := json::to_text(&doc);
+        if cell.handle.len() > 0 {
+            outcome := json::to_text(&jobj(json::Member[jm("ok", jbool(ok))]));
+            rt_durable::effect_settle(&self.store, &mut cell.handle[0], ok, b"", outcome.bytes()) ?? ();
+        }
+        dur := (mono_ms() - cell.started_ms).min(4294967295).wrap_u32();
+        status := if ok { borg_proto::TOOL_STATUS_SUCCEEDED } else { borg_proto::TOOL_STATUS_FAILED };
+        done := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(cell.call_id.bytes(), 120).text(), tool_name: "python".to_string(), status: borg_proto::ToolStatus(status), summary: "python".to_string(), exit_code: None, duration_ms: Some(dur) });
+        self.block_replace(si, cell.block_id, done);
+        self.block_commit(si, cell.block_id);
+        if self.worker.len() == 0 {
+            self.worker.push(cell.worker);
+        } else {
+            cell.worker.shutdown(1000);
+        }
+        self.sessions[si].turn.results.push(ToolResult { id: cell.call_id, content: rt_context::truncate_tool_output(&content, 65536).content, is_error: !ok });
+        self.sessions[si].turn.call_index += 1;
+        self.sessions[si].turn.phase = PH_TOOLS;
+    }
+
+    fn step_bg_cells(&mut self) {
+        for si in self.sessions.len() {
+            mut k: u64 = 0;
+            while k < self.sessions[si].bg_cells.len() {
+                if self.sessions[si].bg_cells[k].done {
+                    k += 1;
+                    continue;
+                }
+                mut cell := self.sessions[si].bg_cells.remove(k);
+                finished := self.poll_cell_step(si, &mut cell);
+                if !finished {
+                    self.sessions[si].bg_cells.insert(k, cell);
+                    k += 1;
+                    continue;
+                }
+                self.record_captures(si, &cell.run.outcome.captures);
+                ok := cell.run.outcome.ok;
+                if cell.handle.len() > 0 {
+                    outcome := json::to_text(&jobj(json::Member[jm("ok", jbool(ok))]));
+                    rt_durable::effect_settle(&self.store, &mut cell.handle[0], ok, b"", outcome.bytes()) ?? ();
+                }
+                dur := (mono_ms() - cell.started_ms).min(4294967295).wrap_u32();
+                status := if ok { borg_proto::TOOL_STATUS_SUCCEEDED } else { borg_proto::TOOL_STATUS_FAILED };
+                done := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(cell.call_id.bytes(), 120).text(), tool_name: "python".to_string(), status: borg_proto::ToolStatus(status), summary: "python".to_string(), exit_code: None, duration_ms: Some(dur) });
+                self.block_replace(si, cell.block_id, done);
+                self.block_commit(si, cell.block_id);
+                out_tail := trunc_text(cell.run.outcome.stdout.bytes(), 1000).text();
+                err_tail := trunc_text(cell.run.outcome.error.bytes(), 500).text();
+                self.sessions[si].pending_bg_notes.push(f"Background python cell {cell.id} finished (ok={ok}). stdout: {out_tail} error: {err_tail}");
+                self.notice(si, cell.turn_id, if ok { borg_proto::NOTICE_LEVEL_INFO } else { borg_proto::NOTICE_LEVEL_WARNING }, f"Background python cell {cell.id} finished".bytes(), b"background_done");
+                if self.worker.len() == 0 {
+                    mut cw := cell.worker;
+                    self.worker.push(cw);
+                } else {
+                    cell.worker.shutdown(1000);
+                }
+                // Drop completed cell from bg_cells so active count decrements cleanly.
             }
         }
     }
@@ -5036,9 +5894,10 @@ impl Daemon {
         turn := self.sessions[si].turn.id;
         name := c.name.bytes().text();
         started := mono_ms();
-        card := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(c.id.bytes(), 120).text(), tool_name: trunc_text(name.bytes(), 120).text(), status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_RUNNING), summary: trunc_text(c.arguments.bytes(), 1000).text(), exit_code: None, duration_ms: None });
-        block := self.block_open(si, turn, card);
         args := prov_types::parse_json(c.arguments.bytes()) ?? jobj(json::Member[]);
+        card_summary := Daemon::tool_card_summary(name.bytes(), &args, c.arguments.bytes());
+        card := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(c.id.bytes(), 120).text(), tool_name: trunc_text(name.bytes(), 120).text(), status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_RUNNING), summary: card_summary.bytes().text(), exit_code: None, duration_ms: None });
+        block := self.block_open(si, turn, card);
         effect := self.effect_of(name.bytes());
         side_effect := (effect != .ReadOnly);
         sid := self.sessions[si].sid;
@@ -5136,9 +5995,14 @@ impl Daemon {
         }
         dur := (mono_ms() - started).min(4294967295).wrap_u32();
         status := if ok { borg_proto::TOOL_STATUS_SUCCEEDED } else { borg_proto::TOOL_STATUS_FAILED };
-        mut summary := f"{name}: ";
-        summary.append(&trunc_text(content.bytes(), 900).text());
-        done := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(c.id.bytes(), 120).text(), tool_name: trunc_text(name.bytes(), 120).text(), status: borg_proto::ToolStatus(status), summary: trunc_text(summary.bytes(), 1000).text(), exit_code: exit, duration_ms: Some(dur) });
+        done_summary := if name == "exec" {
+            f"exec: {card_summary}\n{trunc_text(content.bytes(), 700).text()}"
+        } else if card_summary.len() > 0 {
+            card_summary
+        } else {
+            f"{name}: {trunc_text(content.bytes(), 900).text()}"
+        };
+        done := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(c.id.bytes(), 120).text(), tool_name: trunc_text(name.bytes(), 120).text(), status: borg_proto::ToolStatus(status), summary: trunc_text(done_summary.bytes(), 1000).text(), exit_code: exit, duration_ms: Some(dur) });
         self.block_replace(si, block, done);
         self.block_commit(si, block);
         ToolResult { id: c.id.bytes().text(), content: rt_context::truncate_tool_output(&content, 65536).content, is_error: !ok }
@@ -6367,15 +7231,14 @@ impl Daemon {
         a := self.sessions[si].approvals.remove(ai);
         if a.kind == 0 {
             if (self.sessions[si].turn.active) && (self.sessions[si].turn.id == a.turn) {
-                if deny {
-                    self.sessions[si].turn.results.push(ToolResult { id: a.call.id.bytes().text(), content: "denied by the user".to_string(), is_error: true });
-                } else {
-                    res := self.execute_tool_with(si, &a.call, conf);
-                    self.sessions[si].turn.results.push(res);
-                }
-                self.sessions[si].turn.call_index += 1;
                 self.sessions[si].turn.phase = PH_TOOLS;
                 self.set_state(si, borg_proto::TURN_STATE_RUNNING, if deny { b"denied" } else { b"approved" });
+                if deny {
+                    self.sessions[si].turn.results.push(ToolResult { id: a.call.id.bytes().text(), content: "denied by the user".to_string(), is_error: true });
+                    self.sessions[si].turn.call_index += 1;
+                } else {
+                    self.start_or_execute_tool(si, &a.call, conf);
+                }
             }
         } else if a.kind == 3 {
             res := if deny { ToolResult { id: a.call.id.bytes().text(), content: "denied by the user".to_string(), is_error: true } } else { self.run_direct(si, &a.call, conf) };
@@ -6472,6 +7335,10 @@ impl Daemon {
     // ---- ACP agents (Gemini / Antigravity) -----------------------------------------------------
 
     fn acp_prompt(&mut self, si: u64, text: &[u8]) -> DaemonError!() {
+        self.acp_prompt_with_images(si, text, &prov_types::ContentPart[])
+    }
+
+    fn acp_prompt_with_images(&mut self, si: u64, text: &[u8], images: &prov_types::ContentPart[]) -> DaemonError!() {
         // Without `--acp-cmd` the agent is Antigravity's `agy`, whose permission flag is fixed at
         // spawn: an access change restarts it.
         full := self.sessions[si].access == .FullAccess;
@@ -6532,7 +7399,33 @@ impl Daemon {
                 }
             }
         }
-        pr := proc.prompt(text);
+        mut prompt_text := text.text();
+        mut parts := prov_types::ContentPart[];
+        for idx, im in images {
+            match im {
+                .Image(ip) => {
+                    if !proc.client.image_support {
+                        if let Some(raw_img) = net_http::base64_decode(ip.data.bytes()) {
+                            ext := if ip.media_type == "image/jpeg" { "jpg" } else if ip.media_type == "image/webp" { "webp" } else if ip.media_type == "image/gif" { "gif" } else { "png" };
+                            fpath := f"/tmp/borg-acp-image-{mono_ms()}-{idx}.{ext}";
+                            fs::write(fpath.bytes(), &raw_img) ?? ();
+                            prompt_text.append(&f"\n[Attached image saved at: {fpath}]");
+                        }
+                    }
+                    parts.push(prov_types::ContentPart::Image(prov_types::ImagePart {
+                        media_type: ip.media_type.bytes().text(),
+                        data: ip.data.bytes().text()
+                    }));
+                },
+                _ => {}
+            }
+        }
+        mut ordered := prov_types::ContentPart[];
+        ordered.push(prov_types::ContentPart::Text(prompt_text));
+        for pt in parts {
+            ordered.push(pt);
+        }
+        pr := proc.prompt_parts(&ordered);
         self.sessions[si].acp.push(proc);
         match pr {
             e: prov_router::NetError => {
@@ -6794,18 +7687,20 @@ impl Daemon {
             mid := parse_uuid_text(jget_str(params, b"message_id").bytes()) ?? return derr(b"message_id must be a UUID");
             text := jget_str(params, b"text");
             attachments := jget_strs(params, b"attachments");
-            if (text.len() == 0) && (attachments.len() == 0) {
+            blob_ids := jget_strs(params, b"blob_ids");
+            if (text.len() == 0) && (attachments.len() == 0) && (blob_ids.len() == 0) {
                 return derr(b"empty prompt");
             }
             steer := jget_str(params, b"delivery") == "steer";
             kind := if steer { kind_u(.SteerTurn) } else { kind_u(.SendPrompt) };
             mut prompt_buf := text.bytes().copy();
-            if (prompt_buf.len() == 0) && (attachments.len() > 0) {
+            if (prompt_buf.len() == 0) && ((attachments.len() > 0) || (blob_ids.len() > 0)) {
                 prompt_buf.append(b"Attached capture.");
             }
             r := self.commit_cmd(si, &mid, kind, &prompt_buf, 0) ?? return derr(b"journal write failed");
             if !r.duplicate {
                 turn := if self.sessions[si].turn.active { self.sessions[si].turn.id } else { self.sessions[si].next_turn };
+                mut all_blobs := string[];
                 for att in &attachments {
                     if att.len() == 0 {
                         continue;
@@ -6827,6 +7722,7 @@ impl Daemon {
                                                 alt: trunc_text(att.bytes(), 1000).text()
                                             });
                                             self.commit_new(si, turn, blk);
+                                            all_blobs.push(hex_id.bytes().text());
                                             prompt_buf.append(f"\n[Attachment: {att} (image {im.out_width}x{im.out_height}, blob {hex_id})]".bytes());
                                             noted = true;
                                         },
@@ -6841,7 +7737,14 @@ impl Daemon {
                         prompt_buf.append(f"\n[Attachment: {att}]".bytes());
                     }
                 }
-                self.submit_prompt(si, &prompt_buf, steer);
+                mut emit_from_ids := false;
+                for bid in &blob_ids {
+                    if bid.len() > 0 {
+                        all_blobs.push(bid.bytes().text());
+                        emit_from_ids = true;
+                    }
+                }
+                self.submit_prompt_with_blobs(si, &prompt_buf, steer, &all_blobs, emit_from_ids && (attachments.len() == 0));
             }
             return jobj(json::Member[jm("ok", jbool(true)), jm("duplicate", jbool(r.duplicate)), jm("seq", jint(r.seq.u64())), jm("session_id", jstr(self.sessions[si].key.bytes()))]);
         }
@@ -7760,8 +8663,14 @@ impl Daemon {
         mut fast := prefs.fast;
         mut ultrafast := prefs.ultrafast;
         mut access := access_of(self.cfg.permission);
+        mut has_si := false;
+        mut si_idx: u64 = 0;
         if let Some(x) = si {
-            s := &self.sessions[x];
+            has_si = true;
+            si_idx = x;
+        }
+        if has_si {
+            s := &self.sessions[si_idx];
             provider = s.provider.bytes().text();
             model = s.model.bytes().text();
             effort = s.effort.bytes().text();
@@ -7801,15 +8710,31 @@ impl Daemon {
             }
         }
         defaults := string[
-            "claude-opus-5-5".to_string(),
-            "claude-sonnet-4-6".to_string(),
-            "claude-haiku-4-5".to_string(),
-            "gpt-6.1-sol".to_string(),
-            "gpt-5.4".to_string(),
-            "gpt-5.4-mini".to_string(),
             "gemini-4-neon".to_string(),
-            "gemini-3.5-pro".to_string(),
-            "gemini-3.5-flash".to_string()
+            "claude-opus-5-5".to_string(),
+            "claude-fable-5-2".to_string(),
+            "claude-sonnet-5-5".to_string(),
+            "claude-haiku-5-5".to_string(),
+            "gpt-6.2-sol".to_string(),
+            "gpt-6.2-astra".to_string(),
+            "gpt-6.1-sol".to_string(),
+            "gpt-6.1-terra".to_string(),
+            "gpt-6-astra".to_string(),
+            "gpt-6-sol".to_string(),
+            "gpt-6-luna".to_string(),
+            "muse-wonder-1.0".to_string(),
+            "muse-wonder-full-1.0".to_string(),
+            "muse-spark-1.3".to_string(),
+            "muse-spark-1.2".to_string(),
+            "glm-5.3".to_string(),
+            "glm-5.3-flash".to_string(),
+            "kimi-k3".to_string(),
+            "qwen3.7-plus".to_string(),
+            "qwen3.6-plus".to_string(),
+            "qwen3-coder-plus".to_string(),
+            "qwen3-coder-next".to_string(),
+            "grok-4.6".to_string(),
+            "openrouter/auto".to_string()
         ];
         for dm in &defaults {
             mut seen := false;
@@ -7834,6 +8759,24 @@ impl Daemon {
                 }
             }
         }
+        mut context_used: u64 = 0;
+        mut watches_count: u64 = 0;
+        mut shells_count: u64 = 0;
+        if has_si {
+            s := &self.sessions[si_idx];
+            context_used = if s.context_used > 0 { s.context_used } else { s.projector.total_tokens() };
+            watches_count = self.watchers.list_watchers(Some(s.sid)).len();
+            for sh in &s.bg_shells {
+                if !sh.done { shells_count += 1; }
+            }
+            for c in &s.bg_cells {
+                if !c.done { shells_count += 1; }
+            }
+        } else {
+            watches_count = self.watchers.list_watchers(None).len();
+        }
+        context_max := model_context_window(model.bytes(), &self.settings.custom_providers);
+        billing_label := active_billing_label(provider.bytes(), &lanes);
         cap := &self.settings.capture;
         jobj(json::Member[
             jm("provider", jstr(provider.bytes())),
@@ -7889,7 +8832,12 @@ impl Daemon {
             jm("mcp_summary", jstr(mcp_summary.bytes())),
             jm("remote_summary", jstr(remote_summary.bytes())),
             jm("has_any_credentials", jbool(any)),
-            jm("utc_offset_s", json::Value::Int(utc_offset_s()))
+            jm("utc_offset_s", json::Value::Int(utc_offset_s())),
+            jm("context_used", jint(context_used)),
+            jm("context_max", jint(context_max)),
+            jm("watches_count", jint(watches_count)),
+            jm("shells_count", jint(shells_count)),
+            jm("billing_label", jstr(billing_label.bytes()))
         ])
     }
 
@@ -8429,6 +9377,30 @@ impl Daemon {
                 mut proc := self.sessions[si].acp.remove(0);
                 proc.close();
             }
+            while self.sessions[si].turn.running_shell.len() > 0 {
+                sh := self.sessions[si].turn.running_shell.remove(0);
+                tool_builtins::terminate(&sh.proc, 200);
+                tool_builtins::close_fd(sh.proc.stdout_fd);
+                tool_builtins::close_fd(sh.proc.stderr_fd);
+            }
+            while self.sessions[si].bg_shells.len() > 0 {
+                sh := self.sessions[si].bg_shells.remove(0);
+                if !sh.done {
+                    tool_builtins::terminate(&sh.proc, 200);
+                    tool_builtins::close_fd(sh.proc.stdout_fd);
+                    tool_builtins::close_fd(sh.proc.stderr_fd);
+                }
+            }
+            while self.sessions[si].turn.running_cell.len() > 0 {
+                mut cell := self.sessions[si].turn.running_cell.remove(0);
+                cell.worker.shutdown(1000);
+            }
+            while self.sessions[si].bg_cells.len() > 0 {
+                mut cell := self.sessions[si].bg_cells.remove(0);
+                if !cell.done {
+                    cell.worker.shutdown(1000);
+                }
+            }
             self.sessions[si].turn.stream.clear();
         }
         self.draining.clear();
@@ -8672,18 +9644,94 @@ fn model_offers(provider: &[u8], model: &[u8]) -> (string[], bool, bool, bool) {
         return (efforts, !caps.required, caps.fast, false);
     }
     if (p == "openai") || (p == "codex") {
-        return (string["low", "medium", "high", "xhigh"], true, true, true);
+        m := model.trim().to_lower();
+        opt := (m != b"gpt-6-astra") && (m != b"gpt-6.2-astra");
+        return (string["none", "low", "medium", "high", "xhigh", "max", "ultra"], opt, true, true);
     }
     if (p == "gemini") || (p == "antigravity") {
         return (string["low", "medium", "high", "xhigh"], true, false, false);
     }
+    if p == "muse" {
+        return (string["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"], true, false, false);
+    }
     if p == "kimi" {
         return (string["low", "high", "max"], true, false, false);
     }
-    if (p == "glm") || (p == "openrouter") || (p == "vercel") {
+    if (p == "glm") || (p == "qwen") || (p == "grok") || (p == "openrouter") || (p == "vercel") {
         return (string["low", "medium", "high"], true, false, false);
     }
     (string[], true, false, false)
+}
+
+fn model_context_window(model: &[u8], custom: &borg_config::CustomProvider[]) -> u64 {
+    for cp in custom {
+        for cm in &cp.models {
+            if (cm.id.bytes() == model) && (cm.context_window > 0) {
+                return cm.context_window;
+            }
+        }
+    }
+    m := model.trim().to_lower();
+    if m.starts_with(b"gemini-4") || m.starts_with(b"claude-opus-5") || m.starts_with(b"claude-sonnet-5") || m.starts_with(b"claude-fable-5") {
+        return 1000000;
+    }
+    if m.starts_with(b"gpt-6") {
+        return 400000;
+    }
+    200000
+}
+
+fn active_billing_label(provider: &[u8], lanes: &json::Value) -> string {
+    p := provider.trim().to_lower();
+    want := if (p == b"anthropic") || (p == b"claude") {
+        b"claude"
+    } else if (p == b"openai") || (p == b"codex") {
+        b"openai"
+    } else if (p == b"gemini") || (p == b"google") || (p == b"antigravity") || (p == b"acp") {
+        b"google"
+    } else if p == b"opencode-go" {
+        b"opencode"
+    } else {
+        &p[..]
+    };
+    if let Some(items) = lanes.as_array() {
+        for l in items {
+            if jget_str(l, b"lane").bytes() != want {
+                continue;
+            }
+            billing := jget_str(l, b"billing");
+            mut has_active := false;
+            mut active_kind := "".to_string();
+            if let Some(accts) = l.get(b"accounts") {
+                if let Some(list) = accts.as_array() {
+                    for a in list {
+                        if jget_bool(a, b"active") {
+                            has_active = true;
+                            active_kind = jget_str(a, b"kind");
+                            break;
+                        }
+                    }
+                }
+            }
+            if !has_active {
+                continue;
+            }
+            if (active_kind == "api_key") || (billing == "api_key") {
+                return "API key".to_string();
+            }
+            if want == b"claude" { return "Claude sub".to_string(); }
+            if want == b"openai" { return "Codex sub".to_string(); }
+            if want == b"google" { return "Gemini sub".to_string(); }
+            if want == b"opencode" { return "OpenCode Go".to_string(); }
+            if want == b"glm" { return "GLM Coding Plan".to_string(); }
+            if want == b"kimi" { return "Kimi Code".to_string(); }
+            if want == b"qwen" { return "Qwen Coding Plan".to_string(); }
+            if want == b"grok" { return "Grok Build".to_string(); }
+            if want == b"muse" { return "Muse Code".to_string(); }
+            return jget_str(l, b"label");
+        }
+    }
+    "".to_string()
 }
 
 // The local time's offset from UTC (`$TZ`, else /etc/localtime), for quota reset times.
@@ -9307,7 +10355,7 @@ pub fn infer_builtin_provider(model: &[u8]) -> string {
         if (pref == b"opencode") || (pref == b"opencode-go") {
             return "opencode-go".to_string();
         }
-        if (pref == b"kimi") || (pref == b"openrouter") || (pref == b"glm") || (pref == b"vercel") || (pref == b"mistral") || (pref == b"local") {
+        if (pref == b"kimi") || (pref == b"openrouter") || (pref == b"glm") || (pref == b"qwen") || (pref == b"grok") || (pref == b"muse") || (pref == b"vercel") || (pref == b"mistral") || (pref == b"local") {
             return pref.text();
         }
     }
@@ -9322,6 +10370,15 @@ pub fn infer_builtin_provider(model: &[u8]) -> string {
     }
     if m.starts_with(b"kimi") {
         return "kimi".to_string();
+    }
+    if m.starts_with(b"qwen") {
+        return "qwen".to_string();
+    }
+    if m.starts_with(b"grok") {
+        return "grok".to_string();
+    }
+    if m.starts_with(b"muse") {
+        return "muse".to_string();
     }
     if m.starts_with(b"glm-") {
         return "glm".to_string();

@@ -506,6 +506,115 @@ pub fn apply_running_pulse(line: &mut tui_markdown::StyledLine, phase_ms: u64) {
     line.spans = out;
 }
 
+// Replaces the first running marker (`◇` or `↗`) in `line` with the live spinner glyph (OG `replace_tool_activity_glyph`).
+pub fn replace_activity_glyph(line: &mut tui_markdown::StyledLine, glyph: &[u8]) {
+    if glyph.len() == 0 {
+        return;
+    }
+    for k in line.spans.len() {
+        t := &line.spans[k].text;
+        mut found: u64? = t.find("◇");
+        mlen: u64 = 3;
+        if found.is_none() {
+            found = t.find("↗");
+        }
+        if let Some(at) = found {
+            mut out := u8[];
+            out.append(t[0..at]);
+            out.append(glyph);
+            out.append(t[at + mlen..t.len()]);
+            line.spans[k].text = out;
+            return;
+        }
+    }
+}
+
+// OG `tool_lifecycle_label`: progressive gerund + `…` while running, past tense when finished.
+pub fn tool_lifecycle_label(name: &[u8], complete: bool) -> u8[] {
+    if (name == "Reasoning") || (name == "Reasoned") || (name == "Thinking") {
+        return (if complete { "Reasoned" } else { "Reasoning" }).bytes().copy();
+    }
+    if name == "Generate image" {
+        return (if complete { "Generated image" } else { "Generating image…" }).bytes().copy();
+    }
+    if name == "Git add" {
+        return (if complete { "Updated Git index" } else { "Updating Git index…" }).bytes().copy();
+    }
+    mut split := name.len();
+    if let Some(sp) = name.find(" ") {
+        split = sp;
+    }
+    verb := name[0..split];
+    rest := if split < name.len() { name[split + 1..name.len()] } else { b"" };
+    mut run_form: &[u8] = b"";
+    mut done_form: &[u8] = b"";
+    match verb {
+        "Run" | "Ran" | "Running" => { run_form = "Running"; done_form = "Ran"; },
+        "Read" | "Reading" => { run_form = "Reading"; done_form = "Read"; },
+        "Edit" | "Edited" | "Editing" => { run_form = "Editing"; done_form = "Edited"; },
+        "Write" | "Wrote" | "Writing" => { run_form = "Writing"; done_form = "Wrote"; },
+        "Search" | "Searched" | "Searching" => { run_form = "Searching"; done_form = "Searched"; },
+        "List" | "Listed" | "Listing" => { run_form = "Listing"; done_form = "Listed"; },
+        "Inspect" | "Inspected" | "Inspecting" => { run_form = "Inspecting"; done_form = "Inspected"; },
+        "Check" | "Checked" | "Checking" => { run_form = "Checking"; done_form = "Checked"; },
+        "Build" | "Built" | "Building" => { run_form = "Building"; done_form = "Built"; },
+        "Test" | "Tested" | "Testing" => { run_form = "Testing"; done_form = "Tested"; },
+        "Create" | "Created" | "Creating" => { run_form = "Creating"; done_form = "Created"; },
+        "Delete" | "Deleted" | "Deleting" => { run_form = "Deleting"; done_form = "Deleted"; },
+        "Update" | "Updated" | "Updating" => { run_form = "Updating"; done_form = "Updated"; },
+        "View" | "Viewed" | "Viewing" => { run_form = "Viewing"; done_form = "Viewed"; },
+        "Find" | "Found" | "Finding" => { run_form = "Finding"; done_form = "Found"; },
+        "Wait" | "Waiting" => { run_form = "Waiting"; done_form = "Finished waiting"; },
+        "Send" | "Sent" | "Sending" => { run_form = "Sending"; done_form = "Sent"; },
+        "Spawn" | "Spawned" | "Spawning" => { run_form = "Spawning"; done_form = "Spawned"; },
+        "Show" | "Shown" | "Showing" => { run_form = "Showing"; done_form = "Shown"; },
+        "Watch" | "Watched" | "Watching" => { run_form = "Watching"; done_form = "Watched"; },
+        "Stop" | "Stopped" | "Stopping" => { run_form = "Stopping"; done_form = "Stopped"; },
+        "Cancel" | "Cancelled" | "Cancelling" => { run_form = "Cancelling"; done_form = "Cancelled"; },
+        "Apply" | "Applied" | "Applying" => { run_form = "Applying"; done_form = "Applied"; },
+        "Execute" | "Executed" | "Executing" => { run_form = "Executing"; done_form = "Executed"; },
+        "Fetch" | "Fetched" | "Fetching" => { run_form = "Fetching"; done_form = "Fetched"; },
+        "Commit" | "Committed" | "Committing" => { run_form = "Committing"; done_form = "Committed"; },
+        "Pull" | "Pulled" | "Pulling" => { run_form = "Pulling"; done_form = "Pulled"; },
+        "Push" | "Pushed" | "Pushing" => { run_form = "Pushing"; done_form = "Pushed"; },
+        "Consult" | "Consulted" | "Consulting" => { run_form = "Consulting"; done_form = "Consulted"; },
+        "Delegate" | "Delegated" | "Delegating" => { run_form = "Delegating"; done_form = "Delegated"; },
+        "Get" | "Retrieved" | "Retrieving" => { run_form = "Retrieving"; done_form = "Retrieved"; },
+        "Set" | "Setting" => { run_form = "Setting"; done_form = "Set"; },
+        "Save" | "Saved" | "Saving" => { run_form = "Saving"; done_form = "Saved"; },
+        _ => {}
+    }
+    if run_form.len() != 0 {
+        mut out := u8[];
+        out.append(if complete { done_form } else { run_form });
+        if rest.len() != 0 {
+            out.push(32);
+            out.append(rest);
+        }
+        if !complete && !out.ends_with("…") {
+            out.append("…");
+        }
+        return out;
+    }
+    if complete {
+        return name.copy();
+    }
+    mut out := name.copy();
+    if !out.ends_with("…") {
+        out.append("…");
+    }
+    return out;
+}
+
+fn pad_op_name(name: &[u8]) -> u8[] {
+    w := tui_term::text_width(name);
+    mut out := name.copy();
+    if w < 9 {
+        out.append(&spaces(9 - w));
+    }
+    return out;
+}
+
 // ---- output builder ----
 
 struct Out {
@@ -737,43 +846,48 @@ pub fn thought_headline(text: &[u8]) -> u8[] {
     return u8[];
 }
 
-fn thinking_header(e: &RenderEntry, opts: &RenderOptions, prefix: &[u8], expanded: bool) -> tui_markdown::StyledLine {
-    w := opts.width;
-    mut spans := tui_markdown::StyledSpan[span(prefix, tui_term::fg(tui_term::DARK_GRAY))];
-    if expanded {
-        spans.push(span("▾ ", tui_term::fg(tui_term::DARK_GRAY)));
+// OG `OperationKind::Reasoning` header: `  {HH:MM}  ◇ Reasoning  {preview}          {elapsed}`
+// while running (`◇` replaced live by the braille spinner + pulse), `  {HH:MM}  ◦ Reasoned   {preview}  {elapsed}`
+// when done. Inside a tool run, the per-row timestamp is omitted.
+fn thinking_header(e: &RenderEntry, prefix: &[u8], nested: bool, width: u64, hovered: bool) -> tui_markdown::StyledLine {
+    gutter_color := if hovered { tui_term::GRAY } else { tui_term::DARK_GRAY };
+    mut spans := tui_markdown::StyledSpan[span(prefix, tui_term::fg(gutter_color))];
+    if !nested && (e.time.len() != 0) {
+        mut ts := e.time.copy();
+        ts.append("  ");
+        spans.push(span(&ts, tui_term::fg(gutter_color)));
     }
-    spans.push(span("◇ ", tui_term::fg(tui_term::DARK_GRAY)));
-    elapsed := elapsed_between(e.started_ms, e.ended_ms, opts.now_ms);
-    mut label := u8[];
-    if e.running {
-        label.append("Thinking");
-    } else {
-        label.append("Thought");
-    }
-    if elapsed.len() != 0 {
-        label.append(" for ");
-        label.append(&elapsed);
-    }
-    spans.push(span(&label, tui_term::fg(tui_term::DARK_GRAY)));
+    glyph := if e.running { "◇ " } else { "◦ " };
+    spans.push(span(glyph, tui_term::fg(gutter_color)));
+    label: &[u8] = if e.running { "Reasoning" } else { "Reasoned" };
     headline := thought_headline(&e.text);
+    name_style := sty(tui_term::GRAY, tui_term::ATTR_BOLD | tui_term::ATTR_ITALIC);
     if headline.len() != 0 {
-        spans.push(span(" · ", tui_term::fg(tui_term::DARK_GRAY)));
-        spans.push(span(&headline, sty(tui_term::GRAY, tui_term::ATTR_BOLD)));
+        padded := pad_op_name(label);
+        spans.push(span(&padded, name_style));
+        mut d := spaces(2);
+        d.append(&headline);
+        spans.push(span(&d, tui_term::fg(gutter_color)));
+    } else {
+        spans.push(span(label, name_style));
     }
-    return line_of(clip_spans(&spans, w));
+    mut line := line_of(clip_spans(&spans, width));
+    if hovered {
+        paint_bg(&mut line, tui_term::MESSAGE_HOVER_BG);
+    }
+    return line;
 }
 
 fn render_thinking(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
+    w := opts.width;
     start := o.lines.len();
-    mut head := thinking_header(e, opts, "  ", e.expanded);
+    mut head := thinking_header(e, "  ", false, w, opts.hovered_entry == idx);
+    mut hm := text_meta(idx, &head);
+    hm.content_start = 2;
+    add_elapsed_tail(&mut head, &elapsed_between(e.started_ms, e.ended_ms, opts.now_ms), w, &mut hm);
     if e.running && opts.animate {
         apply_running_pulse(&mut head, opts.pulse_phase_ms);
     }
-    if opts.hovered_entry == idx {
-        paint_bg(&mut head, tui_term::MESSAGE_HOVER_BG);
-    }
-    hm := text_meta(idx, &head);
     o.push(head, hm);
     if e.expanded {
         gutter := tui_markdown::StyledSpan[span("  │ ", tui_term::fg(tui_term::DARK_GRAY))];
@@ -824,7 +938,7 @@ fn tool_glyph(t: &ToolCallView) -> &'static [u8] {
     return tool_kind_marker(&t.name);
 }
 
-fn tool_header(idx: u64, t: &ToolCallView, opts: &RenderOptions, prefix: &[u8], width: u64, hovered: bool) -> tui_markdown::StyledLine {
+fn tool_header(idx: u64, t: &ToolCallView, time: &[u8], nested: bool, prefix: &[u8], width: u64, hovered: bool) -> tui_markdown::StyledLine {
     mut gutter_color := tui_term::DARK_GRAY;
     if hovered {
         gutter_color = tui_term::GRAY;
@@ -840,20 +954,32 @@ fn tool_header(idx: u64, t: &ToolCallView, opts: &RenderOptions, prefix: &[u8], 
         glyph_style = tui_term::fg(tui_term::USER_LABEL_BLUE);
         name_style = sty(tui_term::USER_LABEL_BLUE, tui_term::ATTR_BOLD);
     }
+    mut spans := tui_markdown::StyledSpan[span(prefix, tui_term::fg(gutter_color))];
+    if !nested && (time.len() != 0) {
+        mut ts := time.copy();
+        ts.append("  ");
+        spans.push(span(&ts, tui_term::fg(gutter_color)));
+    }
     mut g := tool_glyph(t).copy();
     g.push(32);
-    mut spans := tui_markdown::StyledSpan[span(prefix, tui_term::fg(gutter_color)), span(&g, glyph_style), span(&t.name, name_style)];
+    spans.push(span(&g, glyph_style));
+    complete := !tool_running(t) && (t.status != TOOL_BACKGROUND);
+    shown_name := tool_lifecycle_label(&t.name, complete);
     if t.detail.len() != 0 {
+        padded := pad_op_name(&shown_name);
+        spans.push(span(&padded, name_style));
         mut d := spaces(2);
         d.append(&t.detail);
         spans.push(span(&d, tui_term::fg(tui_term::GRAY)));
+    } else {
+        spans.push(span(&shown_name, name_style));
     }
     if t.status == TOOL_CANCELLED {
         spans.push(span(" · user interrupted", tui_term::fg(tui_term::RED)));
     } else if t.status == TOOL_BACKGROUND {
         spans.push(span(" · Running in background", tui_term::fg(tui_term::BACKGROUND_RUNNING_TEXT)));
     }
-    mut line := line_of(spans);
+    mut line := line_of(clip_spans(&spans, width));
     if hovered {
         paint_bg(&mut line, tui_term::MESSAGE_HOVER_BG);
     }
@@ -967,11 +1093,11 @@ fn render_solo_tool(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions
     w := opts.width;
     start := o.lines.len();
     t := &e.tool;
-    mut head := tool_header(idx, t, opts, "  ", w, opts.hovered_entry == idx);
+    mut head := tool_header(idx, t, &e.time, false, "  ", w, opts.hovered_entry == idx);
     mut hm := text_meta(idx, &head);
     hm.content_start = 2;
     add_elapsed_tail(&mut head, &elapsed_between(t.started_ms, t.ended_ms, opts.now_ms), w, &mut hm);
-    if tool_running(t) && opts.animate {
+    if (tool_running(t) || (t.status == TOOL_BACKGROUND)) && opts.animate {
         apply_running_pulse(&mut head, opts.pulse_phase_ms);
     }
     o.push(head, hm);
@@ -995,10 +1121,18 @@ fn run_state(opts: &RenderOptions, start: u64) -> RunView? {
     return None;
 }
 
+fn is_operation_entry(e: &RenderEntry) -> bool {
+    return (e.kind == .Tool) || (e.kind == .Thinking);
+}
+
 fn verb_summary(entries: &RenderEntry[], a: u64, b: u64) -> u8[] {
     mut names := u8[][];
     for k in a..b {
-        n := &entries[k].tool.name;
+        n := if entries[k].kind == .Thinking {
+            (if entries[k].running { "Reasoning" } else { "Reasoned" }).bytes().copy()
+        } else {
+            entries[k].tool.name.copy()
+        };
         mut seen := false;
         for x in &names {
             if x == n {
@@ -1006,7 +1140,7 @@ fn verb_summary(entries: &RenderEntry[], a: u64, b: u64) -> u8[] {
             }
         }
         if !seen && (n.len() != 0) {
-            names.push(n.copy());
+            names.push(n);
         }
     }
     mut out := u8[];
@@ -1030,22 +1164,41 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
     mut failed := false;
     mut started: u64 = 0;
     mut ended: u64 = 0;
+    mut first_time := u8[];
     for k in a..b {
-        t := &entries[k].tool;
-        if tool_running(t) {
-            running = true;
+        ek := &entries[k];
+        if (first_time.len() == 0) && (ek.time.len() != 0) {
+            first_time = ek.time.copy();
         }
-        if t.status == TOOL_FAILED {
-            failed = true;
+        if ek.kind == .Thinking {
+            if ek.running {
+                running = true;
+            }
+            if (ek.started_ms != 0) && ((started == 0) || (ek.started_ms < started)) {
+                started = ek.started_ms;
+            }
+            mut end := ek.ended_ms;
+            if end == 0 {
+                end = opts.now_ms;
+            }
+            ended = ended.max(end);
+        } else {
+            t := &ek.tool;
+            if tool_running(t) {
+                running = true;
+            }
+            if t.status == TOOL_FAILED {
+                failed = true;
+            }
+            if (t.started_ms != 0) && ((started == 0) || (t.started_ms < started)) {
+                started = t.started_ms;
+            }
+            mut end := t.ended_ms;
+            if end == 0 {
+                end = opts.now_ms;
+            }
+            ended = ended.max(end);
         }
-        if (t.started_ms != 0) && ((started == 0) || (t.started_ms < started)) {
-            started = t.started_ms;
-        }
-        mut end := t.ended_ms;
-        if end == 0 {
-            end = opts.now_ms;
-        }
-        ended = ended.max(end);
     }
     if running {
         ended = 0;
@@ -1064,25 +1217,48 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
     mut tool_rows := RowRange[];
     cw := (w - w.min(4)).max(1);
     for k in a..b {
-        t := &entries[k].tool;
+        ek := &entries[k];
         s := c.lines.len();
-        mut head := tool_header(k, t, opts, "", cw, opts.hovered_entry == k);
-        mut hm := text_meta(k, &head);
-        add_elapsed_tail(&mut head, &elapsed_between(t.started_ms, t.ended_ms, opts.now_ms), cw, &mut hm);
-        if tool_running(t) && opts.animate {
-            head.spans.insert(0, span("", tui_term::PLAIN));
-            apply_running_pulse(&mut head, opts.pulse_phase_ms);
-        }
-        c.lines.push(head);
-        c.meta.push(hm);
-        mut body := Rows { lines: tui_markdown::StyledLine[], meta: LineMeta[] };
-        tool_body(k, t, (cw - cw.min(2)).max(1), &mut body);
-        indent := tui_markdown::StyledSpan[span("  ", tui_term::PLAIN)];
-        for j in body.lines.len() {
-            mut m := body.meta[j];
-            l := prefix_row(&indent, &body.lines[j], &mut m);
-            c.lines.push(l);
-            c.meta.push(m);
+        if ek.kind == .Thinking {
+            mut head := thinking_header(ek, "", true, cw, opts.hovered_entry == k);
+            mut hm := text_meta(k, &head);
+            add_elapsed_tail(&mut head, &elapsed_between(ek.started_ms, ek.ended_ms, opts.now_ms), cw, &mut hm);
+            if ek.running && opts.animate {
+                head.spans.insert(0, span("", tui_term::PLAIN));
+                apply_running_pulse(&mut head, opts.pulse_phase_ms);
+            }
+            c.lines.push(head);
+            c.meta.push(hm);
+            if ek.expanded {
+                indent := tui_markdown::StyledSpan[span("  │ ", tui_term::fg(tui_term::DARK_GRAY))];
+                bw := (cw - cw.min(4)).max(1);
+                for rl in &tui_markdown::reasoning_lines(&ek.text, bw) {
+                    mut m := text_meta(k, rl);
+                    l := prefix_row(&indent, rl, &mut m);
+                    c.lines.push(l);
+                    c.meta.push(m);
+                }
+            }
+        } else {
+            t := &ek.tool;
+            mut head := tool_header(k, t, &ek.time, true, "", cw, opts.hovered_entry == k);
+            mut hm := text_meta(k, &head);
+            add_elapsed_tail(&mut head, &elapsed_between(t.started_ms, t.ended_ms, opts.now_ms), cw, &mut hm);
+            if (tool_running(t) || (t.status == TOOL_BACKGROUND)) && opts.animate {
+                head.spans.insert(0, span("", tui_term::PLAIN));
+                apply_running_pulse(&mut head, opts.pulse_phase_ms);
+            }
+            c.lines.push(head);
+            c.meta.push(hm);
+            mut body := Rows { lines: tui_markdown::StyledLine[], meta: LineMeta[] };
+            tool_body(k, t, (cw - cw.min(2)).max(1), &mut body);
+            indent := tui_markdown::StyledSpan[span("  ", tui_term::PLAIN)];
+            for j in body.lines.len() {
+                mut m := body.meta[j];
+                l := prefix_row(&indent, &body.lines[j], &mut m);
+                c.lines.push(l);
+                c.meta.push(m);
+            }
         }
         tool_rows.push(RowRange { entry_idx: k, start: s, end: c.lines.len() });
     }
@@ -1130,7 +1306,16 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
     if expanded && (offset > 0) {
         summary.append(" · ↑ scroll");
     }
-    mut head := line_of(tui_markdown::StyledSpan[span("  ", tui_term::PLAIN), span(tri, tui_term::fg(tui_term::DARK_GRAY)), span(glyph, glyph_style), span(&count, sty(tui_term::WHITE, tui_term::ATTR_BOLD)), span(&summary, tui_term::fg(tui_term::DARK_GRAY))]);
+    mut hspans := tui_markdown::StyledSpan[span("  ", tui_term::PLAIN), span(tri, tui_term::fg(tui_term::DARK_GRAY))];
+    if first_time.len() != 0 {
+        mut tp := first_time.copy();
+        tp.append(" · ");
+        hspans.push(span(&tp, tui_term::fg(tui_term::DARK_GRAY)));
+    }
+    hspans.push(span(glyph, glyph_style));
+    hspans.push(span(&count, sty(tui_term::WHITE, tui_term::ATTR_BOLD)));
+    hspans.push(span(&summary, tui_term::fg(tui_term::DARK_GRAY)));
+    mut head := line_of(hspans);
     mut hm := text_meta(a, &head);
     hm.content_start = 2;
     add_elapsed_tail(&mut head, &elapsed_between(started, ended, opts.now_ms), w, &mut hm);
@@ -1440,13 +1625,17 @@ pub fn render_transcript(entries: &RenderEntry[], opts: &RenderOptions) -> Rende
         if o.lines.len() != 0 {
             o.blank();
         }
-        if e.kind == .Tool {
+        if is_operation_entry(e) {
             mut j := i + 1;
-            while (j < n) && (entries[j].kind == .Tool) {
+            while (j < n) && is_operation_entry(&entries[j]) {
                 j += 1;
             }
             if j - i == 1 {
-                render_solo_tool(&mut o, i, e, &op);
+                if e.kind == .Thinking {
+                    render_thinking(&mut o, i, e, &op);
+                } else {
+                    render_solo_tool(&mut o, i, e, &op);
+                }
             } else {
                 render_run(&mut o, entries, i, j, &op);
             }

@@ -284,7 +284,7 @@ pub fn mic_glyph(style: IconStyle, recording: bool) -> &'static str {
     return "mic";
 }
 
-fn spinner_frame_glyph(frame: u8) -> &'static str {
+pub fn spinner_frame_glyph(frame: u8) -> &'static str {
     f := frame % 8;
     if f == 0 { return "⠋"; }
     if f == 1 { return "⠙"; }
@@ -1979,7 +1979,8 @@ pub enum PillKind: u8 {
     Resume = 14,
     BackToDirector = 15,
     JumpToBottom = 16,
-    KeyHints = 17
+    KeyHints = 17,
+    Shells = 18
 }
 
 pub enum RunState: u8 {
@@ -1987,7 +1988,9 @@ pub enum RunState: u8 {
     Busy = 1,
     Stopping = 2,
     Reconnecting = 3,
-    Offline = 4
+    Offline = 4,
+    Waiting = 5,
+    Approval = 6
 }
 
 // What the footer's left side explains: the context-sensitive key hints.
@@ -2012,6 +2015,7 @@ pub struct StatusInput {
     pub fast_label: u8[],
     pub access: u8[],
     pub agents_running: u64,
+    pub agents_waiting: u64,
     pub agents_total: u64,
     pub goal_status: u8[],
     pub plan_done: u64,
@@ -2020,7 +2024,9 @@ pub struct StatusInput {
     pub ctx_max: u64,
     pub ctx_cached: u64,
     pub billing_label: u8[],
+    pub shells_count: u64,
     pub watches_count: u64,
+    pub todos_open: u64,
     pub cwd: u8[],
     pub home: u8[],
     pub git: GitWorktreeStatus?,
@@ -2049,6 +2055,7 @@ impl StatusInput {
             fast_label: u8[],
             access: u8[],
             agents_running: 0,
+            agents_waiting: 0,
             agents_total: 0,
             goal_status: u8[],
             plan_done: 0,
@@ -2057,7 +2064,9 @@ impl StatusInput {
             ctx_max: 0,
             ctx_cached: 0,
             billing_label: u8[],
+            shells_count: 0,
             watches_count: 0,
+            todos_open: 0,
             cwd: u8[],
             home: u8[],
             git: None,
@@ -2122,7 +2131,13 @@ fn seg(text: &[u8], style: tui_term::Style, kind: PillKind, prio: u64) -> Seg {
 
 fn state_word(s: RunState) -> &'static str {
     if s == .Busy {
-        return "working";
+        return "running";
+    }
+    if s == .Waiting {
+        return "waiting";
+    }
+    if s == .Approval {
+        return "approval";
     }
     if s == .Stopping {
         return "stopping";
@@ -2136,12 +2151,12 @@ fn state_word(s: RunState) -> &'static str {
     return "ready";
 }
 
-// OG `session_status_color`: running peach, attention yellow, failed/offline light red.
+// OG `session_status_color`: running peach, attention yellow, failed/offline light red, waiting/ready gray.
 fn state_color(s: RunState) -> tui_term::Color {
     if s == .Busy {
         return tui_term::RUNNING_STATUS_PEACH;
     }
-    if (s == .Stopping) || (s == .Reconnecting) {
+    if (s == .Approval) || (s == .Stopping) || (s == .Reconnecting) {
         return tui_term::YELLOW;
     }
     if s == .Offline {
@@ -2186,6 +2201,33 @@ pub fn fmt_elapsed(ms: u64) -> u8[] {
             out.push(48);
         }
         out.append(&dec((s / 60) % 60));
+        out.push(109);
+    }
+    return out;
+}
+
+// OG `format_elapsed_duration` for the goal badge: omitted under 60 s, then `Nm`, `Nh Nm`, `Nd Nh Nm`.
+pub fn fmt_goal_elapsed(ms: u64) -> u8[] {
+    secs := ms / 1000;
+    if secs < 60 {
+        return u8[];
+    }
+    days := secs / 86400;
+    hours := (secs % 86400) / 3600;
+    mins := (secs % 3600) / 60;
+    mut out := u8[];
+    if days > 0 {
+        out.append(&dec(days));
+        out.push(100);
+    }
+    if (hours > 0) || (days > 0) {
+        if out.len() != 0 { out.push(32); }
+        out.append(&dec(hours));
+        out.push(104);
+    }
+    if (mins > 0) || (hours > 0) || (days > 0) {
+        if out.len() != 0 { out.push(32); }
+        out.append(&dec(mins));
         out.push(109);
     }
     return out;
@@ -2278,6 +2320,7 @@ pub fn pill_tooltip(kind: PillKind, input: &StatusInput) -> u8[] {
             t.append(&context_label(input));
         },
         .Billing => { t.append("Billing: "); t.append(&input.billing_label); t.append(" · click to switch (/login)"); },
+        .Shells => { t.append(&dec(input.shells_count)); t.append(" background shell(s) running"); },
         .Watches => { t.append(&dec(input.watches_count)); t.append(" active watchers · click to list"); },
         .Cwd => { t.append(&input.cwd); t.append(" · click to change directory (/dir)"); },
         .Git => {
@@ -2353,39 +2396,48 @@ fn draw_segs(grid: &mut tui_term::CellGrid, segs: &Seg[], x0: u64, y: u64, max_x
 // OG `status_control_spans`: ` {glyph} {label}` plus ` {elapsed}` while working.
 fn status_seg(input: &StatusInput) -> Seg {
     hovered := input.is_hovered(.Status);
-    color := state_color(input.state);
+    waiting := (input.state == .Waiting) || (input.turn_label == "waiting");
+    color := if waiting { tui_term::GRAY } else { state_color(input.state) };
+    actionable := (input.state == .Busy) || (input.state == .Approval) || (input.state == .Offline);
+    highlight := hovered && actionable;
     mut fgc := color;
-    if hovered {
+    if highlight {
         fgc = tui_term::WHITE;
     }
     mut glyph := bytes_of(" ");
-    glyph.append(status_glyph(input.state == .Busy, input.spinner_frame, input.state == .Offline).bytes());
+    if waiting {
+        glyph.append("◔");
+    } else if input.state == .Approval {
+        glyph.append("●");
+    } else {
+        glyph.append(status_glyph(input.state == .Busy, input.spinner_frame, input.state == .Offline).bytes());
+    }
     glyph.push(32);
     mut label := input.turn_label.copy();
     if label.len() == 0 {
         label = bytes_of(state_word(input.state).bytes());
     }
     mut attrs: u16 = 0;
-    if hovered {
+    if highlight {
         attrs = tui_term::ATTR_BOLD;
     }
     mut spans := tui_markdown::StyledSpan[];
     spans.push(sp(&glyph, st(fgc, tui_term::RESET, attrs)));
     mut lattrs: u16 = 0;
-    if hovered {
+    if highlight {
         lattrs = tui_term::ATTR_BOLD | tui_term::ATTR_UNDERLINE;
     }
     spans.push(sp(&label, st(fgc, tui_term::RESET, lattrs)));
-    if (input.state == .Busy) && (input.elapsed_ms >= 1000) {
+    if (input.state == .Busy) && !waiting && (input.elapsed_ms >= 1000) {
         mut e := bytes_of(" ");
         e.append(&fmt_elapsed(input.elapsed_ms));
         spans.push(sp(&e, st(fgc, tui_term::RESET, attrs)));
     }
     // Running sweep (OG `apply_running_status_shimmer`): per cell sunburst color, bold.
-    if (input.state == .Busy) && input.animations && !hovered {
+    if (input.state == .Busy) && !waiting && input.animations && !highlight {
         spans = shimmer_spans(&spans, input.phase_ms);
     }
-    return Seg { spans: spans, kind: .Status, clickable: (input.state == .Busy) || (input.state == .Offline), prio: 1000 };
+    return Seg { spans: spans, kind: .Status, clickable: actionable, prio: 1000 };
 }
 
 fn shimmer_spans(spans: &tui_markdown::StyledSpan[], phase_ms: u64) -> tui_markdown::StyledSpan[] {
@@ -2417,17 +2469,27 @@ fn agents_seg(input: &StatusInput) -> Seg {
     mut glyph := u8[];
     if input.agents_running > 0 {
         glyph.append(spinner_frame_glyph(input.spinner_frame).bytes());
+    } else if input.agents_waiting > 0 {
+        glyph.append("◔");
     } else {
         glyph.append("●");
     }
     glyph.push(32);
-    mut label := dec(input.agents_total);
-    if input.agents_running == 0 {
-        label.append(" inactive");
-    } else if input.agents_total == 1 {
-        label.append(" subagent");
+    active_and_waiting := input.agents_running + input.agents_waiting;
+    mut label := u8[];
+    if input.agents_running > 0 {
+        label = dec(input.agents_total);
+        if input.agents_total == 1 {
+            label.append(" subagent");
+        } else {
+            label.append(" subagents");
+        }
+    } else if active_and_waiting > 0 {
+        label = dec(active_and_waiting);
+        label.append(" waiting");
     } else {
-        label.append(" subagents");
+        label = dec(input.agents_total);
+        label.append(" inactive");
     }
     mut gc := tui_term::SUBAGENT_PURPLE;
     if hovered {
@@ -2451,8 +2513,24 @@ fn core_segs(input: &StatusInput, launch: bool) -> Seg[] {
         segs.push(agents_seg(input));
     }
     if !launch && (input.goal_status.len() > 0) {
-        mut g := bytes_of("goal ");
-        g.append(&input.goal_status);
+        mut g := u8[];
+        if input.goal_status.starts_with("▶") || input.goal_status.starts_with("▮▮") {
+            g = input.goal_status.copy();
+        } else if input.goal_status == "active" {
+            g = bytes_of("▶ active /goal");
+        } else if input.goal_status == "paused" {
+            g = bytes_of("▮▮ paused /goal");
+        } else if input.goal_status == "blocked" {
+            g = bytes_of("▮▮ blocked /goal");
+        } else if input.goal_status == "usage_limited" {
+            g = bytes_of("▮▮ usage limit reached /goal");
+        } else if input.goal_status == "budget_limited" {
+            g = bytes_of("▮▮ token budget reached /goal");
+        } else {
+            g = bytes_of("▶ ");
+            g.append(&input.goal_status);
+            g.append(" /goal");
+        }
         segs.push(value_seg(input, .Goal, &g, tui_term::TODO_ORANGE, 300));
     }
     if !launch && (input.plan_total > 0) {
@@ -2639,7 +2717,16 @@ pub fn draw_active_footer(grid: &mut tui_term::CellGrid, y: u16, input: &StatusI
     fill_row(grid, 0, y.u64(), cols, tui_term::RESET);
     mut segs := Seg[];
     if input.billing_label.len() > 0 {
-        segs.push(value_seg(input, .Billing, &input.billing_label, tui_term::LIGHT_MAGENTA, 300));
+        segs.push(value_seg(input, .Billing, &input.billing_label, tui_term::LIGHT_MAGENTA, 350));
+    }
+    if input.shells_count > 0 {
+        mut sh := dec(input.shells_count);
+        if input.shells_count == 1 {
+            sh.append(" shell");
+        } else {
+            sh.append(" shells");
+        }
+        segs.push(value_seg(input, .Shells, &sh, tui_term::USER_LABEL_BLUE, 250));
     }
     if input.watches_count > 0 {
         mut w := dec(input.watches_count);
@@ -2650,11 +2737,24 @@ pub fn draw_active_footer(grid: &mut tui_term::CellGrid, y: u16, input: &StatusI
         }
         segs.push(value_seg(input, .Watches, &w, tui_term::WATCH_PURPLE, 200));
     }
+    if input.todos_open > 0 {
+        mut td := dec(input.todos_open);
+        if input.todos_open == 1 {
+            td.append(" to-do");
+        } else {
+            td.append(" to-dos");
+        }
+        segs.push(value_seg(input, .Plan, &td, tui_term::TODO_ORANGE, 280));
+    }
     if input.cwd.len() > 0 {
         segs.push(value_seg(input, .Cwd, &cwd_display(input), tui_term::GRAY, 1000));
     }
     match &input.git {
-        Some(g) => { segs.push(Seg { spans: git_status_spans(g, input.is_hovered(.Git)), kind: .Git, clickable: true, prio: 500 }); },
+        Some(g) => {
+            if (g.branch.len() > 0) || (g.ahead > 0) || (g.behind > 0) {
+                segs.push(Seg { spans: git_status_spans(g, input.is_hovered(.Git)), kind: .Git, clickable: true, prio: 500 });
+            }
+        },
         None => {}
     }
     segs.push(value_seg(input, .Settings, settings_glyph(input.icon_style).bytes(), tui_term::DARK_GRAY, 100));

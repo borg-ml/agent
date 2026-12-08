@@ -1481,7 +1481,11 @@ impl AcpProcess {
     pub fn prompt(&mut self, text: &[u8]) -> NetError!() {
         mut parts := prov_types::ContentPart[];
         parts.push(prov_types::ContentPart::Text(text.text()));
-        line := acp_line(self.client.prompt(&parts))?;
+        self.prompt_parts(&parts)
+    }
+
+    pub fn prompt_parts(&mut self, parts: &prov_types::ContentPart[]) -> NetError!() {
+        line := acp_line(self.client.prompt(parts))?;
         self.child.write_line(&line)
     }
 
@@ -1499,6 +1503,10 @@ impl AcpProcess {
     // carries the CANCELED step's already-shown text with the steer, preserving continuity for
     // agents that drop cancelled steps from their history. Events seen meanwhile are returned.
     pub fn steer(&mut self, text: &[u8], drain_ms: u64) -> NetError!prov_acp::AcpEvent[] {
+        self.steer_parts(text, &prov_types::ContentPart[], drain_ms)
+    }
+
+    pub fn steer_parts(&mut self, text: &[u8], images: &prov_types::ContentPart[], drain_ms: u64) -> NetError!prov_acp::AcpEvent[] {
         mut seen := prov_acp::AcpEvent[];
         if self.client.prompting() {
             cancel := self.client.cancel();
@@ -1520,7 +1528,7 @@ impl AcpProcess {
                 }
             }
         }
-        line := acp_line(self.client.steer(text))?;
+        line := acp_line(self.client.steer_parts(text, images))?;
         self.child.write_line(&line)?;
         seen
     }

@@ -225,7 +225,7 @@ fn launch_88x56(st: &mut Stats) {
     app.settings_action(.OpenModelPicker);
     frame(&mut app, 5002);
     full := match &app.model.picker { Some(p) => (p.frame.x == 2) && (p.frame.w == 84) && (p.frame.y == 1) && (p.frame.h == 54), None => false };
-    check(st, "the launch model menu covers nearly the screen", full && find_row(&app, "Choose model").is_some() && find_row(&app, "OPENAI").is_some());
+    check(st, "the launch model menu covers nearly the screen", full && find_row(&app, "Choose model").is_some() && find_row(&app, "GEMINI").is_some() && find_row(&app, "CODEX").is_some());
     type_str(&mut app, "\x1b[27u");
     frame(&mut app, 5002);
     hover(&mut app, 80, 1);
@@ -306,7 +306,8 @@ fn chat_88x56(st: &mut Stats) {
     mut app := scenario(88, 56);
     frame(&mut app, 1000);
     lay := app.model.layout;
-    check(st, "chat layout rows", !lay.launch && (lay.transcript_y == 0) && (lay.footer_y == 55) && (lay.composer_h == 3) && (lay.composer_y == 52) && (lay.status_y == 51) && (lay.transcript_h == 50) && (lay.text_w == 86));
+    check(st, "chat layout rows", !lay.launch && (lay.transcript_y == 0) && (lay.footer_y == 55) && (lay.composer_h == 3) && (lay.composer_y == 52) && (lay.status_y == 51) && (lay.transcript_h == 50) && (lay.text_w == 88));
+    check(st, "no right-side gutter on message cards", (cell_at(&app, 86, 0).bg == tui_term::MESSAGE_BG) && (cell_at(&app, 87, 0).bg == tui_term::MESSAGE_BG) && (cell_at(&app, 87, 1).bg == tui_term::MESSAGE_BG));
     check(st, "no header bar", find_row(&app, "LIVE").is_none() && find_row(&app, "borg agent").is_none() && find_row(&app, "fix tui").is_none());
     row_is(st, &app, 0, "");
     row_is(st, &app, 1, "  ▌ user ▐  22:13");
@@ -319,10 +320,10 @@ fn chat_88x56(st: &mut Stats) {
     code := find_row(&app, "1 │ fn main() {}") ?? 0;
     check(st, "code block: gutter and highlighting", (code != 0) && (cell_at(&app, col_of(&app, code, "1 │"), code).fg == tui_term::DARK_GRAY) && (cell_at(&app, col_of(&app, code, "fn"), code).fg == tui_term::SYNTAX_KEYWORD));
     check(st, "table box", find_row(&app, "┌───┬───┐").is_some());
-    t := find_row(&app, "read_file") ?? 0;
-    check(st, "tool row with its elapsed time right-aligned", row(&app, t).starts_with("  ✓ read_file  src/main.rs") && row(&app, t).ends_with("3s") && (col_of(&app, t, "3s") == 84));
+    t := find_row(&app, "src/main.rs") ?? 0;
+    check(st, "tool row with its elapsed time right-aligned", row(&app, t).starts_with("  22:15  ≡ Read       src/main.rs") && row(&app, t).ends_with("3s") && (col_of(&app, t, "3s") == 86));
     e := find_row(&app, "Edited") ?? 0;
-    row_is(st, &app, e, "  ◈ Edited  x.rs");
+    row_is(st, &app, e, "  ◈ Edited     x.rs");
     rm := find_row(&app, "let b = 2;") ?? 0;
     check(st, "unified diff under 120 columns", (rm != 0) && row(&app, rm).find("let b = 3;").is_none() && (cell_at(&app, 40, rm).bg == tui_term::DIFF_REMOVED_BG));
     p := find_row(&app, "Plan") ?? 0;
@@ -372,35 +373,36 @@ fn runs_and_cards(st: &mut Stats) {
     mut single := tui_widgets::Item::tool(12, "grep", "TODO", tui_widgets::TOOL_SUCCEEDED);
     single.output = "a.rs:1: TODO".bytes().copy();
     app.model.items.push(single);
+    app.model.items.push(tui_widgets::Item::message(.Assistant, 15, "next"));
     mut th := tui_widgets::Item::new(.Thinking, 14);
     th.text = "**Pondering**\nthe options".bytes().copy();
     app.model.items.push(th);
     frame(&mut app, 1000);
     head := find_row(&app, "2 actions") ?? 0;
-    check(st, "a run of two calls is one collapsed accordion", row(&app, head).starts_with("  ▸ ! 2 actions · run, edit_file") && row(&app, head).ends_with("1m 11s") && find_row(&app, "cargo test").is_none());
-    check(st, "the failed run marks its glyph red", cell_at(&app, 4, head).fg == tui_term::RED);
+    check(st, "a run of two calls is one collapsed accordion", row(&app, head).starts_with("  ▸ 22:15 · ! 2 actions · Run, Edit") && row(&app, head).ends_with("1m 11s") && find_row(&app, "cargo test").is_none());
+    check(st, "the failed run marks its glyph red", cell_at(&app, col_of(&app, head, "!"), head).fg == tui_term::RED);
     hover(&mut app, 10, head);
     frame(&mut app, 1001);
     check(st, "hovering the run header lifts it", (app.model.hovered_run != tui_render::NO_INDEX) && (cell_at(&app, 40, head).bg == tui_term::MESSAGE_HOVER_BG));
     click(&mut app, 10, head);
     frame(&mut app, 1002);
     h2 := find_row(&app, "2 actions") ?? 0;
-    check(st, "click opens the accordion", row(&app, h2).starts_with("  ▾ ! 2 actions") && row(&app, h2 + 1).starts_with("  │ ✓ run  cargo test") && row(&app, h2 + 2).starts_with("  │ ! edit_file  src/lib.rs"));
-    check(st, "failed call LightRed bold", (cell_at(&app, col_of(&app, h2 + 2, "edit_file"), h2 + 2).fg == tui_term::LIGHT_RED) && bold(cell_at(&app, col_of(&app, h2 + 2, "edit_file"), h2 + 2)));
+    check(st, "click opens the accordion", row(&app, h2).starts_with("  ▾ 22:15 · ! 2 actions") && row(&app, h2 + 1).starts_with("  │ › Ran        cargo test") && row(&app, h2 + 2).starts_with("  │ ! Edited     src/lib.rs"));
+    check(st, "failed call LightRed bold", (cell_at(&app, col_of(&app, h2 + 2, "Edited"), h2 + 2).fg == tui_term::LIGHT_RED) && bold(cell_at(&app, col_of(&app, h2 + 2, "Edited"), h2 + 2)));
     click(&mut app, 10, h2 + 1);
     frame(&mut app, 1003);
     check(st, "clicking a call inside the run expands its body", app.model.items[0].expanded && find_row(&app, "test result: ok").is_some());
-    g := find_row(&app, "grep") ?? 0;
-    check(st, "a lone call is a plain row", row(&app, g).starts_with("  ✓ grep  TODO"));
+    g := find_row(&app, "TODO") ?? 0;
+    check(st, "a lone call is a plain row", row(&app, g).starts_with("  ⌕ Searched   TODO"));
     click(&mut app, 10, g);
     frame(&mut app, 1004);
-    g2 := find_row(&app, "grep  TODO") ?? 0;
+    g2 := find_row(&app, "TODO") ?? 0;
     check(st, "its body under the gutter", row(&app, g2 + 1).starts_with("  │") && find_row(&app, "a.rs:1: TODO").is_some() && (cell_at(&app, 2, g2 + 1).fg == tui_term::DARK_GRAY));
     tr := find_row(&app, "Pondering") ?? 0;
-    check(st, "reasoning shows its bold headline", row(&app, tr).starts_with("  ◇ Thought · Pondering") && bold(cell_at(&app, col_of(&app, tr, "Pondering"), tr)));
+    check(st, "reasoning shows OG Reasoned label and headline", row(&app, tr).starts_with("  ◦ Reasoned   Pondering") && bold(cell_at(&app, col_of(&app, tr, "Reasoned"), tr)));
     click(&mut app, 10, tr);
     frame(&mut app, 1005);
-    check(st, "clicking reasoning expands it", app.model.items[4].expanded && find_row(&app, "the options").is_some());
+    check(st, "clicking reasoning expands it", app.model.items[5].expanded && find_row(&app, "the options").is_some());
 
     // The agents pill opens the team drawer.
     app.model.team.push(tui_widgets::TeamRow { id: u8[1; 16], name: "explorer".bytes().copy(), model: "opus".bytes().copy(), state: tui_widgets::TURN_RUNNING, summary: u8[] });
@@ -737,12 +739,12 @@ fn selection_tests(st: &mut Stats) {
     click(&mut c, 20, add);
     check(st, "a diff row copies without its numbers and marker", ends_with_bytes(&c.clipboard, &osc("let b = 3;")));
     c.clipboard.clear();
-    tool := find_row(&c, "read_file") ?? 0;
+    tool := find_row(&c, "src/main.rs") ?? 0;
     c.now_ms = 5000;
     c.handle_event(mouse(.Down, .Left, 2, tool.u16()));
     c.handle_event(mouse(.Drag, .Left, 79, tool.u16()));
     c.handle_event(mouse(.Up, .Left, 79, tool.u16()));
-    check(st, "a tool row copies without its timer", (c.clipboard == osc("✓ read_file  src/main.rs")) && (c.model.notice == "Copied 24 chars"));
+    check(st, "a tool row copies without its timer", (c.clipboard == osc("22:15  ≡ Read       src/main.rs")) && (c.model.notice == "Copied 31 chars"));
 }
 
 fn composer_selection(st: &mut Stats) {
@@ -910,13 +912,16 @@ fn keys_and_slash(st: &mut Stats) {
     check(st, "/model NAME@EFFORT switches via ConfigureSession", last_cmd(&app) == borg_proto::Kind::ConfigureSession.u8().u32());
     type_str(&mut app, "/model\r");
     frame(&mut app, 2050);
-    check(st, "/model opens the model picker with the frontier catalog", picker_is(&app, .Model) && find_row(&app, "gpt-6.1-sol").is_some() && find_row(&app, "gemini-3.5-pro").is_some());
+    gem_row := find_row(&app, "GEMINI") ?? 99;
+    claude_row := find_row(&app, "CLAUDE") ?? 0;
+    codex_row := find_row(&app, "CODEX") ?? 0;
+    check(st, "/model opens the model picker with Gemini 4 Neon on top and OG models", picker_is(&app, .Model) && (gem_row < claude_row) && (claude_row < codex_row) && find_row(&app, "gemini-4-neon").is_some() && find_row(&app, "gemini-3.5-pro").is_none() && find_row(&app, "claude-opus-5-5").is_some() && find_row(&app, "claude-fable-5-2").is_some() && find_row(&app, "gpt-6.2-sol").is_some() && find_row(&app, "gpt-6.2-astra").is_some());
     full := match &app.model.picker { Some(mp) => (mp.frame.x == 2) && (mp.frame.w == 76) && (mp.frame.y == 1) && (mp.frame.h == 22), None => false };
     check(st, "in a chat the model menu covers nearly the screen, sectioned by provider", full && !app.model.layout.launch && find_row(&app, "CLAUDE").is_some() && find_row(&app, "GEMINI").is_some());
     click(&mut app, 10, 1);
     check(st, "a click on its title keeps the menu open", picker_is(&app, .Model));
-    hover(&mut app, 10, find_row(&app, "gemini-3.5-pro") ?? 0);
-    check(st, "hover selects a model", match &app.model.picker { Some(mp) => mp.selected_id() == "gemini-3.5-pro", None => false });
+    hover(&mut app, 10, find_row(&app, "gemini-4-neon") ?? 0);
+    check(st, "hover selects a model", match &app.model.picker { Some(mp) => mp.selected_id() == "gemini-4-neon", None => false });
     type_str(&mut app, "\x1b[27u");
     type_str(&mut app, "/pair\r");
     check(st, "/pair opens the pairing modal", tag(&app) == 7);
@@ -1563,7 +1568,7 @@ fn og_commands(st: &mut Stats) {
     app.ingest(&notice_event(&sid(), 900, "goal", "Goal blocked: ship the release"));
     it := &app.model.items[app.model.items.len() - 1];
     check(st, "borgd's goal notice is a Goal card", (it.kind == .Goal) && (it.status == tui_render::GOAL_BLOCKED) && (it.text == "ship the release"));
-    check(st, "the status bar shows the goal", tui_widgets::status_input(&app.model, &app.state).goal_status == "blocked");
+    check(st, "the status bar shows the goal", tui_widgets::status_input(&app.model, &app.state).goal_status == "▮▮ blocked /goal");
 
     // /queue waits for the running turn; /steer and /stop act on it.
     app.ingest(&turn_event(&sid(), tui_widgets::TURN_RUNNING));
@@ -2096,6 +2101,76 @@ fn cli(st: &mut Stats) {
     check(st, "uuid round trip", tui_app::format_uuid(&sid()) == "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b");
 }
 
+
+// High-signal contract checks: live braille spinners on active reasoning/tools, OG running/waiting/goal
+// statusline + rich footer, and image attachment blob upload -> SendPrompt.attachments delivery.
+fn og_parity_and_image_upload(st: &mut Stats) {
+    mut app := tui_app::AppController::new(100, 30);
+    header(&mut app);
+    app.model.settings.values.animations = true;
+    app.session_id = u8[7; 16];
+    app.model.cwd = "/home/shulgin/agent".bytes().copy();
+    app.model.home = "/home/shulgin".bytes().copy();
+    app.model.billing_label = "Claude sub".bytes().copy();
+    app.model.shells_count = 1;
+    app.model.watches_count = 2;
+
+    mut th := tui_widgets::Item::new(.Thinking, 40);
+    th.text = "**Analyzing**\nchecking".bytes().copy();
+    th.streaming = true;
+    app.model.items.push(th);
+    app.model.items.push(tui_widgets::Item::message(.Assistant, 41, "ok"));
+    mut bg := tui_widgets::Item::tool(42, "exec", "[background] sleep 5", tui_widgets::TOOL_RUNNING);
+    app.model.items.push(bg);
+    app.state.pulse.frame = 2;
+    app.set_turn(1, tui_widgets::TURN_RUNNING);
+    frame(&mut app, 2000);
+    r_th := find_row(&app, "Reasoning") ?? 0;
+    r_bg := find_row(&app, "Running in background") ?? 0;
+    sy := app.model.layout.status_y.u64();
+    fy := app.model.layout.footer_y.u64();
+    spin := tui_chrome::spinner_frame_glyph(app.state.pulse.frame);
+    check(st, "live reasoning shows braille spinner", row(&app, r_th).find(spin.bytes()).is_some() && row(&app, r_th).find("◇").is_none());
+    check(st, "backgrounded tool shows braille spinner and label", row(&app, r_bg).find(spin.bytes()).is_some() && row(&app, r_bg).find("Running in background").is_some());
+    check(st, "running statusline uses OG 'running' word", row(&app, sy).find("running").is_some() && row(&app, sy).find("working").is_none());
+    check(st, "footer shows billing, shells, watches, and path", row(&app, fy).find("Claude sub").is_some() && row(&app, fy).find("1 shell").is_some() && row(&app, fy).find("2 watches").is_some() && row(&app, fy).find("~/agent").is_some());
+
+    app.set_turn(1, tui_widgets::TURN_COMPLETED);
+    app.ingest(&notice_event(&u8[7; 16], 43, "goal", "Goal active: ship parity"));
+    frame(&mut app, 2100);
+    check(st, "idle with active shells/watches renders OG waiting and goal", row(&app, sy).find("◔ waiting").is_some() && row(&app, sy).find("▶ active /goal").is_some());
+
+    app.outbox.clear();
+    png := u8[137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82];
+    app.state.composer.image_chip(png.copy());
+    app.state.composer.insert(" pls fix".bytes());
+    app.submit();
+    mut has_start := false;
+    mut has_chunk := false;
+    mut finish_id := u8[];
+    mut has_prompt_early := false;
+    for o in &app.outbox {
+        if o.kind == borg_proto::Kind::StartBlobUpload.u8().u32() { has_start = true; }
+        if o.kind == borg_proto::Kind::BlobChunkCmd.u8().u32() { has_chunk = true; }
+        if o.kind == borg_proto::Kind::FinishBlobUpload.u8().u32() { finish_id = o.cmd_id.copy(); }
+        if o.kind == borg_proto::Kind::SendPrompt.u8().u32() { has_prompt_early = true; }
+    }
+    check(st, "image submit uploads blob before sending SendPrompt", has_start && has_chunk && (finish_id.len() == 16) && !has_prompt_early);
+    app.outbox.clear();
+    mut ack := tui_app::ClientEvent::new(ffi_client::BorgEventType::CommandAck.u32());
+    ack.cmd_id = finish_id;
+    ack.ack_status = borg_proto::ACK_STATUS_ACCEPTED.u32();
+    app.ingest(&ack);
+    mut sent_att_count: u64 = 0;
+    for o in &app.outbox {
+        if o.kind == borg_proto::Kind::SendPrompt.u8().u32() {
+            sp := borg_proto::SendPrompt::decode(lane_of(o.kind), &o.capnp) ?? panic("decode SendPrompt");
+            sent_att_count = sp.attachments().len();
+        }
+    }
+    check(st, "SendPrompt carries uploaded image blob sha256 after FinishBlobUpload ack", sent_att_count == 1);
+}
+
 fn main() -> u64 {
     mut st := Stats { passed: 0, failed: 0 };
     launch_88x56(&mut st);
@@ -2124,6 +2199,7 @@ fn main() -> u64 {
     images(&mut st);
     export_flow(&mut st);
     cli(&mut st);
+    og_parity_and_image_upload(&mut st);
     println(f"tui_app_test: {st.passed} passed, {st.failed} failed");
     if st.failed != 0 {
         return 1;

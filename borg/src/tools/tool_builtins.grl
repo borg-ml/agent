@@ -1117,6 +1117,29 @@ pub struct ExecRequest {
 }
 
 // `/bin/sh -c cmd` in the workspace (or `cwd` inside it), supervised as `run_argv`.
+// Spawns `/bin/sh -c cmd` in the workspace non-blockingly, returning `(proc, timeout_ms, cap)`.
+pub fn spawn_exec(ctx: &ToolContext, req: &ExecRequest) -> ToolError!(ffi_sys::BorgProc, u64, u64) {
+    if req.cmd.len() == 0 {
+        return invalid(b"cmd must not be empty");
+    }
+    mut dir := ctx.root.text();
+    if req.cwd.len() != 0 {
+        dir = req.cwd.text();
+    }
+    abs := resolve(ctx, b"exec", tool_registry::ToolEffectClass::ExecProcess, dir.bytes())?;
+    mut timeout := ctx.exec_timeout_ms;
+    if req.timeout_ms != 0 {
+        timeout = req.timeout_ms;
+    }
+    mut cap := ctx.exec_output_bytes;
+    if req.max_output_bytes != 0 {
+        cap = req.max_output_bytes;
+    }
+    argv := string["/bin/sh".to_string(), "-c", req.cmd.text()];
+    proc := spawn(&argv, abs.bytes(), false)?;
+    (proc, timeout.min(MAX_EXEC_TIMEOUT_MS).max(1), cap.min(MAX_EXEC_OUTPUT_BYTES))
+}
+
 pub fn exec_cmd(ctx: &ToolContext, req: &ExecRequest) -> ToolError!ProcOutput {
     if req.cmd.len() == 0 {
         return invalid(b"cmd must not be empty");

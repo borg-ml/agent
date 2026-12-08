@@ -36,6 +36,16 @@ pub fn default_config(script: &[u8], cwd: &[u8]) -> WorkerConfig {
 }
 
 // The caller's answer to a host operation the supervisor does not serve itself.
+pub struct EvalRun {
+    pub id: string,
+    pub started_ms: u64,
+    pub limit_ms: u64,
+    pub deadline_ms: u64,
+    pub cancel_sent: bool,
+    pub done: bool,
+    pub outcome: EvalOutcome
+}
+
 pub enum HostReply {
     Unhandled,
     Ok(json::Value),
@@ -349,6 +359,138 @@ impl CodeWorker {
     fn next(&mut self, prefix: &str) -> string {
         self.next_id += 1;
         f"{prefix}{self.next_id}"
+    }
+
+    pub fn stdout_fd(&self) -> i32 {
+        if self.running { self.proc.stdout_fd.wrap_i32() } else { -1 }
+    }
+
+    pub fn stderr_fd(&self) -> i32 {
+        if self.running { self.proc.stderr_fd.wrap_i32() } else { -1 }
+    }
+
+    // Starts a cell evaluation without blocking; drive it with `poll_eval`.
+    pub fn begin_eval(&mut self, code: &[u8], timeout_ms: u64) -> EvalRun {
+        mut out := blank_outcome();
+        started := tool_builtins::now_ms();
+        mut limit := timeout_ms;
+        if limit == 0 {
+            limit = DEFAULT_EVAL_TIMEOUT_MS;
+        }
+        match self.start() {
+            e: tool_builtins::ToolError => {
+                out.error = e.show();
+                out.error_type = "WorkerStartError".to_string();
+                return EvalRun { id: "".to_string(), started_ms: started, limit_ms: limit, deadline_ms: started, cancel_sent: false, done: true, outcome: out };
+            },
+            _ => {}
+        }
+        out.namespace_reset = self.reset_pending;
+        self.reset_pending = false;
+        id := self.next("e");
+        frame := json::Value::Object(
+            json::Member[
+                member("type", json::Value::Str("eval".to_string())),
+                member("id", json::Value::Str(id.text())),
+                member("code", json::Value::Str(code.to_text_lossy()))
+            ]
+        );
+        if !self.send(&frame) {
+            self.kill();
+            self.reset_pending = true;
+            out.error = "Code Mode worker control channel closed".to_string();
+            out.error_type = "WorkerCrashed".to_string();
+            out.worker_killed = true;
+            out.namespace_reset = true;
+            return EvalRun { id: id, started_ms: started, limit_ms: limit, deadline_ms: started, cancel_sent: false, done: true, outcome: out };
+        }
+        EvalRun { id: id, started_ms: started, limit_ms: limit, deadline_ms: started + limit, cancel_sent: false, done: false, outcome: out }
+    }
+
+    // Non-blocking poll of an active `EvalRun`. Returns true once `run.done` is reached.
+    pub fn poll_eval < F: FnMut(
+        &[u8],
+        &json::Value
+    ) -> HostReply > (
+        &mut self,
+        run: &mut EvalRun,
+        ctx: &tool_builtins::ToolContext,
+        fallback: &mut F
+    ) -> bool {
+        if run.done {
+            return true;
+        }
+        mut steps: u64 = 0;
+        while steps < 32 {
+            steps += 1;
+            match self.read_frame(0) {
+                .Frame(m) => {
+                    kind := field_str(&m, b"type");
+                    if kind == "host_call" {
+                        self.serve_host_call(ctx, &m, &mut run.outcome, fallback);
+                    } else if (kind == "result") && (field_str(&m, b"id") == run.id) {
+                        run.outcome.ok = field_bool(&m, b"ok");
+                        if let Some(v) = m.get(b"value") {
+                            run.outcome.value = clone_value(v);
+                        }
+                        run.outcome.stdout = field_str(&m, b"stdout");
+                        run.outcome.stderr = field_str(&m, b"stderr");
+                        run.outcome.error = field_str(&m, b"error");
+                        run.outcome.error_type = field_str(&m, b"error_type");
+                        run.outcome.cancelled = field_bool(&m, b"cancelled");
+                        run.outcome.execution_count = field_u64(&m, b"execution_count");
+                        run.outcome.rss_bytes = field_u64(&m, b"rss_bytes");
+                        run.done = true;
+                        break;
+                    }
+                },
+                .Timeout => {
+                    now := tool_builtins::now_ms();
+                    if now >= run.deadline_ms {
+                        if !run.cancel_sent {
+                            run.cancel_sent = true;
+                            run.outcome.timed_out = true;
+                            cancel := json::Value::Object(
+                                json::Member[
+                                    member("type", json::Value::Str("cancel".to_string())),
+                                    member("target", json::Value::Str(run.id.text()))
+                                ]
+                            );
+                            if self.send(&cancel) {
+                                run.deadline_ms = now + self.config.cancel_grace_ms;
+                                break;
+                            }
+                        }
+                        self.kill();
+                        self.reset_pending = true;
+                        run.outcome.ok = false;
+                        run.outcome.worker_killed = true;
+                        run.outcome.namespace_reset = true;
+                        run.outcome.error_type = "TimeoutError".to_string();
+                        run.outcome.error = f"cell exceeded {run.limit_ms} ms and ignored cancellation; the worker was restarted";
+                        run.done = true;
+                    }
+                    break;
+                },
+                .Eof => {
+                    self.crashed(&mut run.outcome, "the Code Mode worker exited");
+                    run.done = true;
+                    break;
+                },
+                .Bad(e) => {
+                    self.crashed(&mut run.outcome, f"Code Mode protocol error: {e}".bytes());
+                    run.done = true;
+                    break;
+                }
+            }
+        }
+        if run.done {
+            if run.outcome.timed_out && run.outcome.cancelled && (run.outcome.error_type.len() == 0) {
+                run.outcome.error_type = "cancelled".to_string();
+            }
+            run.outcome.duration_ms = tool_builtins::now_ms() - run.started_ms;
+        }
+        run.done
     }
 
     // Runs one cell with only the builtin tools and checkpoints served.

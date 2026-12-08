@@ -126,12 +126,79 @@ fn finish(b: &mut borg_proto::Builder, kind: borg_proto::Kind) -> borg_proto::St
 }
 
 pub fn encode_send_prompt(cmd_id: &[u8], session: &[u8], text: &[u8]) -> borg_proto::Status!u8[] {
+    return encode_send_prompt_attachments(cmd_id, session, text, &u8[][]);
+}
+
+pub fn encode_send_prompt_attachments(cmd_id: &[u8], session: &[u8], text: &[u8], attachments: &u8[][]) -> borg_proto::Status!u8[] {
     mut b := borg_proto::Builder::new();
     r := borg_proto::SendPromptBuilder::init_root(&mut b)?;
     r.set_client_cmd_id(&mut b, cmd_id)?;
     r.set_session_id(&mut b, session)?;
     r.set_text(&mut b, text)?;
+    count := attachments.len().min(16);
+    if count > 0 {
+        list := r.init_attachments(&mut b, count)?;
+        for i in count {
+            list.set_data(&mut b, i, &attachments[i])?;
+        }
+    }
     return finish(&mut b, .SendPrompt);
+}
+
+pub fn encode_start_blob_upload(cmd_id: &[u8], transfer_id: &[u8], total_len: u64, sha: &[u8], mime: &[u8], name: &[u8]) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::StartBlobUploadBuilder::init_root(&mut b)?;
+    r.set_client_cmd_id(&mut b, cmd_id)?;
+    r.set_transfer_id(&mut b, transfer_id)?;
+    r.set_total_len(&mut b, total_len)?;
+    r.set_sha256(&mut b, sha)?;
+    r.set_mime(&mut b, mime)?;
+    if name.len() != 0 {
+        r.set_name(&mut b, name)?;
+    }
+    return finish(&mut b, .StartBlobUpload);
+}
+
+pub fn encode_blob_chunk_cmd(cmd_id: &[u8], transfer_id: &[u8], offset: u64, data: &[u8]) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::BlobChunkCmdBuilder::init_root(&mut b)?;
+    r.set_client_cmd_id(&mut b, cmd_id)?;
+    r.set_transfer_id(&mut b, transfer_id)?;
+    r.set_offset(&mut b, offset)?;
+    r.set_data(&mut b, data)?;
+    return finish(&mut b, .BlobChunkCmd);
+}
+
+pub fn encode_finish_blob_upload(cmd_id: &[u8], transfer_id: &[u8]) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::FinishBlobUploadBuilder::init_root(&mut b)?;
+    r.set_client_cmd_id(&mut b, cmd_id)?;
+    r.set_transfer_id(&mut b, transfer_id)?;
+    return finish(&mut b, .FinishBlobUpload);
+}
+
+fn sha256_bytes(data: &[u8]) -> u8[] {
+    mut out := u8[0; 32];
+    unsafe {
+        ffi_media::borg_sha256(data, out.cptr_mut());
+    }
+    return out;
+}
+
+fn detect_image_mime(data: &[u8]) -> &'static str {
+    if (data.len() >= 8) && (data[0] == 137) && (data[1] == 80) && (data[2] == 78) && (data[3] == 71) {
+        return "image/png";
+    }
+    if (data.len() >= 3) && (data[0] == 255) && (data[1] == 216) && (data[2] == 255) {
+        return "image/jpeg";
+    }
+    if (data.len() >= 4) && (data[0] == 71) && (data[1] == 73) && (data[2] == 70) && (data[3] == 56) {
+        return "image/gif";
+    }
+    if (data.len() >= 12) && (data[0] == 82) && (data[1] == 73) && (data[2] == 70) && (data[3] == 70) && (data[8] == 87) && (data[9] == 69) && (data[10] == 66) && (data[11] == 80) {
+        return "image/webp";
+    }
+    return "image/png";
 }
 
 pub fn encode_steer_turn(cmd_id: &[u8], session: &[u8], turn_id: u64, text: &[u8]) -> borg_proto::Status!u8[] {
@@ -344,7 +411,7 @@ fn goal_item(block_id: u64, text: &[u8]) -> tui_widgets::Item {
     if let Some(i) = text.find(": ") {
         head := text[0..i];
         it.text = text[i + 2..text.len()].copy();
-        it.status = if head == "Goal complete" { tui_render::GOAL_COMPLETE } else if head == "Goal blocked" { tui_render::GOAL_BLOCKED } else { tui_render::GOAL_ACTIVE };
+        it.status = if head == "Goal complete" { tui_render::GOAL_COMPLETE } else if head == "Goal paused" { tui_render::GOAL_PAUSED } else if head == "Goal blocked" { tui_render::GOAL_BLOCKED } else { tui_render::GOAL_ACTIVE };
     }
     return it;
 }
@@ -1021,20 +1088,63 @@ pub const AUTOSCROLL_MS: u64 = 50;
 pub const DRAFT_SAVE_MS: u64 = 1000;
 const NO_SHAPE: u64 = 255;
 
-// Models offered beside what borgd reports and the custom providers' models.
+// Models offered beside what borgd reports and the custom providers' models, aligned with OG:
+// Gemini 4 Neon on top (only Gemini model offered), then Claude, Codex, Muse Code, GLM, Kimi,
+// Qwen, Grok, and OpenRouter.
 pub fn frontier_models() -> u8[][] {
     mut out := u8[][];
-    for m in ["claude-opus-5-5", "claude-sonnet-4-6", "claude-haiku-4-5", "gpt-6.1-sol", "gpt-5.4", "gpt-5.4-mini", "gemini-4-neon", "gemini-3.5-pro", "gemini-3.5-flash"] {
+    for m in [
+        "gemini-4-neon",
+        "claude-opus-5-5",
+        "claude-fable-5-2",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6-luna",
+        "muse-wonder-1.0",
+        "muse-wonder-full-1.0",
+        "muse-spark-1.3",
+        "muse-spark-1.2",
+        "glm-5.3",
+        "glm-5.3-flash",
+        "kimi-k3",
+        "qwen3.7-plus",
+        "qwen3.6-plus",
+        "qwen3-coder-plus",
+        "qwen3-coder-next",
+        "grok-4.6",
+        "openrouter/auto"
+    ] {
         out.push(m.bytes().copy());
     }
     return out;
 }
+
 fn provider_name(p: &tui_settings::CustomProvider) -> u8[] {
     return if p.name.len() != 0 { p.name.copy() } else { p.id.copy() };
 }
 
-// A model's provider (its section in the model menu) and a short description: the custom
-// model's name and context window, or the frontier model's tier.
+fn lane_for_section(sec: &[u8]) -> u64? {
+    if sec == "Gemini" { return Some(tui_settings::LANE_GEMINI); }
+    if sec == "Claude" { return Some(tui_settings::LANE_CLAUDE); }
+    if sec == "Codex" { return Some(tui_settings::LANE_CODEX); }
+    if sec == "OpenCode Go" { return Some(tui_settings::LANE_OPENCODE); }
+    if sec == "GLM" { return Some(tui_settings::LANE_GLM); }
+    if sec == "Kimi" { return Some(tui_settings::LANE_KIMI); }
+    if sec == "Qwen" { return Some(tui_settings::LANE_QWEN); }
+    if sec == "OpenRouter" { return Some(tui_settings::LANE_OPENROUTER); }
+    if sec == "Vercel" { return Some(tui_settings::LANE_VERCEL); }
+    if sec == "Grok" { return Some(tui_settings::LANE_GROK); }
+    if sec == "Muse Code" { return Some(tui_settings::LANE_MUSE); }
+    return None;
+}
+
+// A model's provider (its section in the model menu) and a short OG display name/description.
 fn model_meta(id: &[u8], custom: &tui_settings::CustomProvider[]) -> (u8[], u8[]) {
     for p in custom {
         for cm in &p.models {
@@ -1051,17 +1161,84 @@ fn model_meta(id: &[u8], custom: &tui_settings::CustomProvider[]) -> (u8[], u8[]
             }
         }
     }
-    provider := if id.starts_with("claude") { "Claude" } else if id.starts_with("gpt") { "OpenAI" } else if id.starts_with("gemini") { "Gemini" } else { "Other" };
-    tier := if (id.find("opus").is_some()) || (id.find("-sol").is_some()) || (id.find("-pro").is_some()) || (id.find("-neon").is_some()) {
+    provider := if id.starts_with("gemini") {
+        "Gemini"
+    } else if id.starts_with("claude") {
+        "Claude"
+    } else if id.starts_with("gpt-") || id.starts_with("gpt") || id.starts_with("o1") || id.starts_with("o3") || id.starts_with("o4") || id.starts_with("codex") {
+        "Codex"
+    } else if id.starts_with("muse") {
+        "Muse Code"
+    } else if id.starts_with("opencode") {
+        "OpenCode Go"
+    } else if id.starts_with("glm") {
+        "GLM"
+    } else if id.starts_with("kimi") {
+        "Kimi"
+    } else if id.starts_with("qwen") {
+        "Qwen"
+    } else if id.starts_with("grok") {
+        "Grok"
+    } else if id.starts_with("openrouter/") {
+        "OpenRouter"
+    } else if id.starts_with("vercel/") {
+        "Vercel"
+    } else {
+        "Other"
+    };
+    about := if id == "gemini-4-neon" {
+        "Gemini 4 Neon"
+    } else if id == "claude-opus-5-5" {
+        "Opus 5.5"
+    } else if id == "claude-fable-5-2" {
+        "Fable 5.2"
+    } else if id == "claude-sonnet-5-5" {
+        "Sonnet 5.5"
+    } else if id == "claude-haiku-5-5" {
+        "Haiku 5.5"
+    } else if id == "gpt-6.2-sol" {
+        "Sol 6.2"
+    } else if id == "gpt-6.2-astra" {
+        "Astra 6.2"
+    } else if id == "gpt-6.1-sol" {
+        "Sol 6.1"
+    } else if id == "gpt-6.1-terra" {
+        "Terra 6.1"
+    } else if id == "gpt-6-astra" {
+        "Astra"
+    } else if id == "gpt-6-sol" {
+        "Sol"
+    } else if id == "gpt-6-luna" {
+        "Luna"
+    } else if id == "muse-wonder-1.0" {
+        "Muse Wonder"
+    } else if id == "muse-wonder-full-1.0" {
+        "Muse Wonder Full"
+    } else if id == "muse-spark-1.3" {
+        "Muse Spark 1.3"
+    } else if id == "muse-spark-1.2" {
+        "Muse Spark 1.2"
+    } else if id == "openrouter/auto" {
+        "Auto router"
+    } else if (id.find("opus").is_some()) || (id.find("-sol").is_some()) || (id.find("-pro").is_some()) || (id.find("-neon").is_some()) {
         "flagship"
-    } else if (id.find("sonnet").is_some()) {
+    } else if id.find("sonnet").is_some() {
         "balanced"
     } else if (id.find("haiku").is_some()) || (id.find("mini").is_some()) || (id.find("flash").is_some()) {
         "fast"
     } else {
         ""
     };
-    return (provider.bytes().copy(), tier.bytes().copy());
+    return (provider.bytes().copy(), about.bytes().copy());
+}
+
+// A prompt waiting for its uploaded image blobs (and optional CreateSession) before dispatching.
+pub struct PendingUploadPrompt {
+    pub text: u8[],
+    pub queue: bool,
+    pub blob_ids: u8[][],
+    pub finish_cmds: u8[][],
+    pub waiting_session: bool
 }
 
 pub const DOUBLE_CTRL_C_MS: u64 = 1000;
@@ -1111,6 +1288,7 @@ pub struct AppController {
     // A prompt waiting for CreateSession's ack (and the CreateSession command id).
     pub pending_prompt: u8[],
     pub pending_create: u8[],
+    pub pending_uploads: PendingUploadPrompt[],
     pub redo_stack: u8[][],
     // Image blob requests, in-flight downloads, and decoded-ready raw blob cache.
     pub img_proto: ffi_media::BorgImgProtocol,
@@ -1187,6 +1365,7 @@ impl AppController {
             subscribe: u8[],
             pending_prompt: u8[],
             pending_create: u8[],
+            pending_uploads: PendingUploadPrompt[],
             redo_stack: u8[][],
             img_proto: .Halfblock,
             pending_blobs: PendingBlob[],
@@ -1297,6 +1476,115 @@ impl AppController {
         }
     }
 
+    // Sends `text` together with pasted/attached images (uploading each blob before sending the prompt).
+    pub fn send_prompt_with_images(&mut self, text: &[u8], queue: bool, images: tui_state::Attachment[]) {
+        if images.len() == 0 {
+            self.send_prompt(text, queue);
+            return;
+        }
+        mut body := text.copy();
+        if body.trim().len() == 0 {
+            body = "Attached image.".bytes().copy();
+        }
+        mut labels := u8[][];
+        mut blobs := u8[][];
+        mut finishes := u8[][];
+        count := images.len().min(16);
+        for k in count {
+            img := &images[k];
+            if img.data.len() == 0 {
+                continue;
+            }
+            lbl := tui_select::image_chip_label(img.number.u64());
+            labels.push(lbl.copy());
+            sha := sha256_bytes(&img.data);
+            tid := new_cmd_id(self.now_ms.max(1));
+            mime := detect_image_mime(&img.data);
+            sid := new_cmd_id(self.now_ms.max(1));
+            sr := encode_start_blob_upload(&sid, &tid, img.data.len(), &sha, mime.bytes(), &lbl);
+            if !self.push_cmd(.StartBlobUpload, sid, sr) {
+                continue;
+            }
+            mut off: u64 = 0;
+            while off < img.data.len() {
+                end := (off + 3500).min(img.data.len());
+                cid := new_cmd_id(self.now_ms.max(1));
+                cr := encode_blob_chunk_cmd(&cid, &tid, off, img.data[off..end]);
+                self.push_cmd(.BlobChunkCmd, cid, cr);
+                off = end;
+            }
+            fid := new_cmd_id(self.now_ms.max(1));
+            fr := encode_finish_blob_upload(&fid, &tid);
+            if self.push_cmd(.FinishBlobUpload, fid.copy(), fr) {
+                blobs.push(sha);
+                finishes.push(fid);
+            }
+        }
+        if blobs.len() == 0 {
+            self.send_prompt(&body, queue);
+            return;
+        }
+        mut user := tui_widgets::Item::message(.User, 0, &body);
+        user.at_ms = self.wall_ms();
+        user.attachments = labels;
+        self.model.items.push(user);
+        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+        self.state.viewport.follow_tail = true;
+        self.state.viewport.scroll = 0;
+        self.redo_stack.clear();
+        mut waiting_session := false;
+        if self.session_id.len() != 16 {
+            waiting_session = true;
+            if self.pending_create.len() == 0 {
+                id := new_cmd_id(self.now_ms.max(1));
+                self.pending_create = id.copy();
+                cwd := self.model.cwd.copy();
+                r := encode_create_session(&id, &cwd, "", "");
+                self.push_cmd(.CreateSession, id, r);
+            }
+        }
+        self.pending_uploads.push(PendingUploadPrompt {
+            text: body,
+            queue: queue,
+            blob_ids: blobs,
+            finish_cmds: finishes,
+            waiting_session: waiting_session
+        });
+    }
+
+    fn flush_pending_uploads(&mut self) {
+        if self.session_id.len() != 16 {
+            return;
+        }
+        mut i: u64 = 0;
+        while i < self.pending_uploads.len() {
+            if !self.pending_uploads[i].waiting_session && (self.pending_uploads[i].finish_cmds.len() == 0) {
+                p := self.pending_uploads.remove(i);
+                if self.turn_active() && (self.turn_id != 0) && !p.queue {
+                    mut hex_blobs := json::Value[];
+                    for bid in &p.blob_ids {
+                        hex_blobs.push(js(&net_tunnel::hex(bid)));
+                    }
+                    mid := new_cmd_id(self.now_ms.max(1));
+                    params := json::to_text(&json::Value::Object(json::Member[
+                        jm("session_id", js(&format_uuid(&self.session_id))),
+                        jm("message_id", js(&format_uuid(&mid))),
+                        jm("text", js(&p.text)),
+                        jm("delivery", js("steer".bytes())),
+                        jm("blob_ids", json::Value::Array(hex_blobs))
+                    ]));
+                    self.call_rpc("session.prompt", params.bytes());
+                } else {
+                    id := new_cmd_id(self.now_ms.max(1));
+                    r := encode_send_prompt_attachments(&id, &self.session_id, &p.text, &p.blob_ids);
+                    self.push_cmd(.SendPrompt, id, r);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     pub fn cancel_turn(&mut self) {
         if !self.require_session() {
             return;
@@ -1404,6 +1692,8 @@ impl AppController {
         }
         if self.client != 0 {
             self.hydrate(self.client);
+            params := self.session_params();
+            self.call_rpc("settings.get", &params);
         }
         self.load_draft();
     }
@@ -1431,6 +1721,10 @@ impl AppController {
         self.model.run_views.clear();
         self.model.find = None;
         self.model.render_key = 0;
+        self.model.header.context_used = 0;
+        self.model.header.context_max = 0;
+        self.model.watches_count = 0;
+        self.model.shells_count = 0;
         self.turn_id = 0;
         self.turn_state = 0;
         self.model.turn_active = false;
@@ -1889,7 +2183,7 @@ impl AppController {
             }
         }
         mut sections := u8[][];
-        for sec in ["Pinned", "Claude", "OpenAI", "Gemini"] {
+        for sec in ["Pinned", "Gemini", "Claude", "Codex", "Muse Code", "OpenCode Go", "GLM", "Kimi", "Qwen", "Grok", "OpenRouter", "Vercel"] {
             sections.push(sec.bytes().copy());
         }
         for p in &v.custom_providers {
@@ -1903,20 +2197,35 @@ impl AppController {
                 for prev in 0..i {
                     dup = dup || (names[prev] == n);
                 }
-                (provider, about) := model_meta(n, &v.custom_providers);
-                mut section := provider.copy();
+                mut pinned := false;
                 for pin in &v.pinned_models {
                     if pin == n {
-                        section = "Pinned".bytes().copy();
+                        pinned = true;
                     }
                 }
+                // Only Gemini 4 Neon is offered under Gemini right now (unless active/pinned).
+                if n.starts_with("gemini") && (n != "gemini-4-neon") && (n != current) && !pinned {
+                    continue;
+                }
+                (provider, about) := model_meta(n, &v.custom_providers);
+                section := if pinned { "Pinned".bytes().copy() } else { provider.copy() };
                 if dup || (section != sec) {
                     continue;
                 }
-                mut detail := provider;
+                mut detail := provider.copy();
                 if about.len() != 0 {
                     detail.append(" · ");
                     detail.append(&about);
+                }
+                match lane_for_section(&provider) {
+                    Some(li) => {
+                        if li < v.lanes.len() {
+                            if v.lanes[li].accounts.len() > 0 {
+                                detail.append(" · connected");
+                            }
+                        }
+                    },
+                    None => {}
                 }
                 mut o := tui_chrome::PickerOption::new(n, n, &detail);
                 o.category = section;
@@ -2890,15 +3199,21 @@ impl AppController {
             self.run_slash(&line);
             return;
         }
-        // Collapsed pastes expand to what was pasted; image chips stay as their labels.
+        // Collapsed pastes expand to what was pasted; image chips stay as their labels and upload as blobs.
         text := self.state.composer.submit();
-        self.state.composer.take_attachments();
+        atts := self.state.composer.take_attachments();
+        mut images := tui_state::Attachment[];
+        for a in atts {
+            if a.kind == .Image {
+                images.push(a);
+            }
+        }
         self.composer_changed();
         if self.draft_dir.len() != 0 {
             tui_select::clear_draft(&self.draft_dir, &self.draft_name());
             self.draft_due_ms = 0;
         }
-        self.send_prompt(&text, false);
+        self.send_prompt_with_images(&text, false, images);
     }
 
     // ---- dictation (borgd records and transcribes) ----
@@ -3287,6 +3602,26 @@ impl AppController {
         model := text_of(v, "model");
         if model.len() != 0 {
             self.model.header.model = model;
+        }
+        match opt_u64(v, "context_used") {
+            Some(u) => { self.model.header.context_used = u; },
+            None => {}
+        }
+        match opt_u64(v, "context_max") {
+            Some(mx) => { self.model.header.context_max = mx; },
+            None => {}
+        }
+        match opt_u64(v, "watches_count") {
+            Some(wc) => { self.model.watches_count = wc; },
+            None => {}
+        }
+        match opt_u64(v, "shells_count") {
+            Some(sc) => { self.model.shells_count = sc; },
+            None => {}
+        }
+        match opt_text(v, "billing_label") {
+            Some(bl) => { self.model.billing_label = bl; },
+            None => {}
         }
         match opt_texts(v, "models") {
             Some(m) => { self.model.models = m; },
@@ -4573,6 +4908,11 @@ impl AppController {
                         if self.model.items[k].at_ms != 0 {
                             it.at_ms = self.model.items[k].at_ms;
                         }
+                        if (it.attachments.len() == 0) && (self.model.items[k].attachments.len() != 0) {
+                            for att in &self.model.items[k].attachments {
+                                it.attachments.push(att.copy());
+                            }
+                        }
                         it.rev = self.model.items[k].rev + 1;
                         self.model.items[k] = it;
                     },
@@ -4696,17 +5036,8 @@ impl AppController {
         if c.has_block() {
             self.apply_block(&c.block(), c.block_id());
         }
-        if !self.turn_active() {
-            mut any_streaming := false;
-            for it in &self.model.items {
-                if it.streaming {
-                    any_streaming = true;
-                    break;
-                }
-            }
-            if !any_streaming {
-                self.state.set_streaming(false);
-            }
+        if !self.turn_active() && !self.any_running() {
+            self.state.set_streaming(false);
         }
     }
 
@@ -4771,6 +5102,19 @@ impl AppController {
         } else if op == borg_proto::DELTA_OP_REPLACE {
             if d.has_block() {
                 self.apply_block(&d.block(), id);
+                active := self.turn_active() || (self.turn_state == tui_widgets::TURN_IDLE);
+                match self.model.find_block(id) {
+                    Some(i) => {
+                        if (self.model.items[i].kind == .Thinking) && (self.model.items[i].elapsed_ms == 0) && active {
+                            self.model.items[i].streaming = true;
+                            self.model.items[i].touch();
+                            self.state.set_streaming(true);
+                        } else if self.model.items[i].is_running() {
+                            self.state.set_streaming(true);
+                        }
+                    },
+                    None => {}
+                }
             }
         } else if op == borg_proto::DELTA_OP_SET_TOOL_STATUS {
             match self.model.find_block(id) {
@@ -4831,8 +5175,7 @@ impl AppController {
         if now_active && !was {
             self.model.turn_started_ms = self.now_ms;
         }
-        self.model.status_label = if state == tui_widgets::TURN_AWAITING_APPROVAL { "waiting for approval".bytes().copy() } else if now_active { u8[] } else if (state == tui_widgets::TURN_FAILED) || (state == tui_widgets::TURN_CANCELLED) { tui_widgets::turn_state_name(state).bytes().copy() } else { u8[] };
-        self.state.set_streaming(now_active);
+        self.model.status_label = if state == tui_widgets::TURN_AWAITING_APPROVAL { "approval".bytes().copy() } else if now_active { u8[] } else if (state == tui_widgets::TURN_FAILED) || (state == tui_widgets::TURN_CANCELLED) { tui_widgets::turn_state_name(state).bytes().copy() } else { u8[] };
         if !now_active {
             for i in self.model.items.len() {
                 if self.model.items[i].streaming {
@@ -4841,7 +5184,13 @@ impl AppController {
                     self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
                 }
             }
+            if was && (self.client != 0) && (self.session_id.len() == 16) {
+                params := self.session_params();
+                self.call_rpc("settings.get", &params);
+            }
         }
+        keep_pulse := now_active || self.any_running();
+        self.state.set_streaming(keep_pulse);
         self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_COMPOSER);
     }
 
@@ -4901,20 +5250,56 @@ impl AppController {
                 self.session_id = ev.result_id.copy();
                 self.subscribe = ev.result_id.copy();
                 text := self.pending_prompt.replace(u8[]);
-                id := new_cmd_id(self.now_ms.max(1));
-                r := encode_send_prompt(&id, &self.session_id, &text);
-                self.push_cmd(.SendPrompt, id, r);
+                if text.len() != 0 {
+                    id := new_cmd_id(self.now_ms.max(1));
+                    r := encode_send_prompt(&id, &self.session_id, &text);
+                    self.push_cmd(.SendPrompt, id, r);
+                }
+                for u in self.pending_uploads.len() {
+                    self.pending_uploads[u].waiting_session = false;
+                }
+                self.flush_pending_uploads();
             } else {
+                self.pending_uploads.clear();
                 self.notice("could not create a session", true);
             }
-        } else if ev.ack_status == borg_proto::ACK_STATUS_REJECTED.u32() {
-            for k in self.rpcs.len() {
-                if self.rpcs[k].req_id == ev.cmd_id {
-                    self.fail_rpc(k, "borgd does not serve this request");
-                    return;
+        } else {
+            mut matched_upload := false;
+            mut ui: u64 = 0;
+            while ui < self.pending_uploads.len() {
+                mut fi: u64 = 0;
+                mut hit := false;
+                while fi < self.pending_uploads[ui].finish_cmds.len() {
+                    if self.pending_uploads[ui].finish_cmds[fi] == ev.cmd_id {
+                        self.pending_uploads[ui].finish_cmds.remove(fi);
+                        hit = true;
+                    } else {
+                        fi += 1;
+                    }
                 }
+                if hit {
+                    matched_upload = true;
+                    if ev.ack_status == borg_proto::ACK_STATUS_REJECTED.u32() {
+                        self.pending_uploads.remove(ui);
+                        self.notice("image upload failed", true);
+                        continue;
+                    }
+                }
+                ui += 1;
             }
-            self.notice("command rejected by borgd", true);
+            if matched_upload {
+                self.flush_pending_uploads();
+                return;
+            }
+            if ev.ack_status == borg_proto::ACK_STATUS_REJECTED.u32() {
+                for k in self.rpcs.len() {
+                    if self.rpcs[k].req_id == ev.cmd_id {
+                        self.fail_rpc(k, "borgd does not serve this request");
+                        return;
+                    }
+                }
+                self.notice("command rejected by borgd", true);
+            }
         }
     }
 
