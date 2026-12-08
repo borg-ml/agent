@@ -1100,6 +1100,7 @@ struct BgCell {
     turn_id: u64,
     call_id: string,
     block_id: u64,
+    summary: string,
     code: string,
     worker: tool_codemode::CodeWorker,
     run: tool_codemode::EvalRun,
@@ -1150,7 +1151,9 @@ struct Turn {
     running_shell: BgShell[],
     running_cell: BgCell[],
     // Live tool-call cards emitted by an ACP agent during this turn.
-    acp_tools: AcpToolBlock[]
+    acp_tools: AcpToolBlock[],
+    // A preemptive ACP steer deferred until the currently executing ACP tool finishes.
+    acp_steer_after_tool: bool
 }
 
 fn idle_turn() -> Turn {
@@ -1179,7 +1182,8 @@ fn idle_turn() -> Turn {
         pending_steers: QueuedPrompt[],
         running_shell: BgShell[],
         running_cell: BgCell[],
-        acp_tools: AcpToolBlock[]
+        acp_tools: AcpToolBlock[],
+        acp_steer_after_tool: false
     }
 }
 
@@ -5436,6 +5440,7 @@ impl Daemon {
             return;
         }
         if !cancelled && (self.sessions[si].turn.pending_steers.len() > 0) {
+            self.sessions[si].turn.acp_steer_after_tool = false;
             mut combined := "".to_string();
             mut blobs := string[];
             mut emit_any := false;
@@ -5535,6 +5540,7 @@ impl Daemon {
     // Abandons a failed step's partial output before it is re-run: what streamed stays on screen
     // and the model produces the step again.
     fn drop_step(&mut self, si: u64) {
+        self.sessions[si].turn.acp_steer_after_tool = false;
         self.finalize_acp_tools(si, true);
         self.close_thinking(si);
         id := self.sessions[si].turn.text_block;
@@ -5746,11 +5752,182 @@ impl Daemon {
             self.block_replace(si, cell.block_id, done);
             self.block_commit(si, cell.block_id);
         }
+        self.sessions[si].turn.acp_steer_after_tool = false;
+        self.sessions[si].turn.pending_steers.clear();
         self.close_step(si, false);
         self.retire_stream(si);
         self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, why, b"turn_cancelled");
         self.complete_turn(si, borg_proto::TURN_STATE_CANCELLED, why);
         true
+    }
+
+    fn has_running_acp_tool(&self, si: u64) -> bool {
+        for at in &self.sessions[si].turn.acp_tools {
+            if !at.terminal {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn execute_acp_steer(&mut self, si: u64, text: &[u8], blobs: &string[], emit_blocks: bool) {
+        if self.sessions[si].acp.len() == 0 {
+            return;
+        }
+        turn := self.sessions[si].turn.id;
+        self.close_thinking(si);
+        mut parts := rt_context::ContextPart[];
+        parts.push(rt_context::ContextPart::Text(text.text()));
+        mut acp_images := prov_types::ContentPart[];
+        self.collect_blob_parts(si, turn, blobs, emit_blocks, &mut parts, &mut acp_images);
+        mut proc := self.sessions[si].acp.remove(0);
+        r := proc.steer_parts(text, &acp_images, prov_router::STEER_DRAIN_MS);
+        self.sessions[si].acp.push(proc);
+        id := self.sessions[si].turn.text_block;
+        if id != 0 {
+            self.block_commit(si, id);
+            self.sessions[si].turn.text_block = 0;
+        }
+        self.sessions[si].turn.text = "".to_string();
+        self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
+        match r {
+            events: prov_acp::AcpEvent[] => {
+                // The cancelled prompt's own end is not the turn's end: the steer continues it.
+                for ev in events {
+                    if !is_turn_done(&ev) {
+                        self.on_acp_event(si, ev);
+                    }
+                }
+            },
+            e: prov_router::NetError => {
+                self.recover_turn(si, b"", f"steer: {e.message}".bytes(), false, 0);
+            }
+        }
+    }
+
+    fn flush_deferred_acp_steer(&mut self, si: u64) {
+        self.sessions[si].turn.acp_steer_after_tool = false;
+        mut combined := "".to_string();
+        mut all_blobs := string[];
+        mut emit_any := false;
+        while self.sessions[si].turn.pending_steers.len() > 0 {
+            qp := self.sessions[si].turn.pending_steers.remove(0);
+            if combined.len() > 0 {
+                combined.append("\n\n");
+            }
+            combined.append(&qp.text);
+            for b in &qp.blobs { all_blobs.push(b.bytes().text()); }
+            emit_any = emit_any || qp.emit_blocks;
+        }
+        if combined.len() > 0 {
+            self.execute_acp_steer(si, combined.bytes(), &all_blobs, emit_any);
+        }
+    }
+
+    fn background_running_shell(&mut self, si: u64, note: &[u8]) -> (bool, u64, string) {
+        if self.sessions[si].turn.running_shell.len() == 0 {
+            return (false, 0, "".to_string());
+        }
+        mut sh := self.sessions[si].turn.running_shell.remove(0);
+        sh.backgrounded = true;
+        sh.deadline_ms = mono_ms() + tool_builtins::MAX_EXEC_TIMEOUT_MS;
+        bg_summary := f"[background] {sh.cmd}";
+        card := Block::ToolCall(borg_types::ToolCallBlock {
+            call_id: trunc_text(sh.call_id.bytes(), 120).text(),
+            tool_name: "exec".to_string(),
+            status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_RUNNING),
+            summary: trunc_text(bg_summary.bytes(), 1000).text(),
+            exit_code: None,
+            duration_ms: None
+        });
+        self.block_replace(si, sh.block_id, card);
+        res_doc := jobj(json::Member[
+            jm("status", jstr(b"running_in_background")),
+            jm("shell_id", jstr(sh.id.bytes())),
+            jm("pid", jint(sh.proc.id.pid.u64())),
+            jm("cmd", jstr(sh.cmd.bytes())),
+            jm("stdout_so_far", jstr(&trunc_text(&sh.stdout, 4000))),
+            jm("stderr_so_far", jstr(&trunc_text(&sh.stderr, 2000))),
+            jm("note", jstr(note))
+        ]);
+        cid := sh.call_id.bytes().text();
+        bid := sh.block_id;
+        sid_label := sh.id.bytes().text();
+        self.sessions[si].bg_shells.push(sh);
+        self.sessions[si].turn.results.push(ToolResult { id: cid, content: json::to_text(&res_doc), is_error: false });
+        (true, bid, sid_label)
+    }
+
+    fn background_running_cell(&mut self, si: u64, note: &[u8]) -> (bool, u64, string) {
+        if self.sessions[si].turn.running_cell.len() == 0 {
+            return (false, 0, "".to_string());
+        }
+        mut cell := self.sessions[si].turn.running_cell.remove(0);
+        cell.backgrounded = true;
+        cell.run.deadline_ms = tool_builtins::now_ms() + 600000;
+        label := if cell.summary.len() > 0 { cell.summary.bytes().text() } else { "python".to_string() };
+        bg_summary := f"[background] {label}";
+        card := Block::ToolCall(borg_types::ToolCallBlock {
+            call_id: trunc_text(cell.call_id.bytes(), 120).text(),
+            tool_name: "python".to_string(),
+            status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_RUNNING),
+            summary: trunc_text(bg_summary.bytes(), 1000).text(),
+            exit_code: None,
+            duration_ms: None
+        });
+        self.block_replace(si, cell.block_id, card);
+        res_doc := jobj(json::Member[
+            jm("status", jstr(b"running_in_background")),
+            jm("cell_id", jstr(cell.id.bytes())),
+            jm("note", jstr(note))
+        ]);
+        cid := cell.call_id.bytes().text();
+        bid := cell.block_id;
+        cid_label := cell.id.bytes().text();
+        self.sessions[si].bg_cells.push(cell);
+        self.sessions[si].turn.results.push(ToolResult { id: cid, content: json::to_text(&res_doc), is_error: false });
+        (true, bid, cid_label)
+    }
+
+    // Moves the session's active foreground shell or Python cell to the background without
+    // killing it, returning a `running_in_background` result to the agent so the turn keeps going.
+    pub fn background_foreground_action(&mut self, si: u64, block_id: u64) -> DaemonError!json::Value {
+        if !self.sessions[si].turn.active {
+            return derr(b"no running foreground action to background");
+        }
+        ph := self.sessions[si].turn.phase;
+        if (ph == PH_EXEC) && (self.sessions[si].turn.running_shell.len() > 0) {
+            if (block_id != 0) && (self.sessions[si].turn.running_shell[0].block_id != block_id) {
+                return derr(b"that action is not the active foreground command");
+            }
+            (_, bid, sh_id) := self.background_running_shell(si, b"Command moved to background by the user while it keeps running.");
+            self.sessions[si].turn.call_index += 1;
+            self.sessions[si].turn.phase = PH_TOOLS;
+            return jobj(json::Member[
+                jm("backgrounded", jbool(true)),
+                jm("id", jstr(sh_id.bytes())),
+                jm("block_id", jint(bid)),
+                jm("shells", self.shells_json(si))
+            ]);
+        }
+        if (ph == PH_PYTHON) && (self.sessions[si].turn.running_cell.len() > 0) {
+            if (block_id != 0) && (self.sessions[si].turn.running_cell[0].block_id != block_id) {
+                return derr(b"that action is not the active foreground Python cell");
+            }
+            (_, bid, cell_id) := self.background_running_cell(si, b"Python cell moved to background by the user while it keeps running.");
+            self.sessions[si].turn.call_index += 1;
+            self.sessions[si].turn.phase = PH_TOOLS;
+            return jobj(json::Member[
+                jm("backgrounded", jbool(true)),
+                jm("id", jstr(cell_id.bytes())),
+                jm("block_id", jint(bid)),
+                jm("shells", self.shells_json(si))
+            ]);
+        }
+        if (ph == PH_ACP) && self.has_running_acp_tool(si) {
+            return derr(b"ACP-managed actions cannot be backgrounded independently");
+        }
+        derr(b"no running foreground action to background")
     }
 
     // SteerTurn (L0): any running command or Python cell is moved to the background so it keeps
@@ -5778,37 +5955,17 @@ impl Daemon {
         combined.append(&text.text());
         for b in blobs { all_blobs.push(b.bytes().text()); }
         turn := self.sessions[si].turn.id;
-        if self.sessions[si].turn.phase == PH_ACP {
+        if (self.sessions[si].turn.phase == PH_ACP) || (self.is_acp(si) && (self.sessions[si].turn.phase == PH_APPROVAL)) {
             if self.sessions[si].acp.len() == 0 {
                 return;
             }
-            mut parts := rt_context::ContextPart[];
-            parts.push(rt_context::ContextPart::Text(combined.bytes().text()));
-            mut acp_images := prov_types::ContentPart[];
-            self.collect_blob_parts(si, turn, &all_blobs, emit_any, &mut parts, &mut acp_images);
-            mut proc := self.sessions[si].acp.remove(0);
-            r := proc.steer_parts(combined.bytes(), &acp_images, prov_router::STEER_DRAIN_MS);
-            self.sessions[si].acp.push(proc);
-            id := self.sessions[si].turn.text_block;
-            if id != 0 {
-                self.block_commit(si, id);
-                self.sessions[si].turn.text_block = 0;
+            if (self.sessions[si].turn.phase == PH_APPROVAL) || self.has_running_acp_tool(si) {
+                // Never cancel an actively executing or pending ACP action on steer; deliver once it finishes.
+                self.sessions[si].turn.pending_steers.push(QueuedPrompt { text: combined, blobs: all_blobs, emit_blocks: emit_any });
+                self.sessions[si].turn.acp_steer_after_tool = true;
+                return;
             }
-            self.sessions[si].turn.text = "".to_string();
-            self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
-            match r {
-                events: prov_acp::AcpEvent[] => {
-                    // The cancelled prompt's own end is not the turn's end: the steer continues it.
-                    for ev in events {
-                        if !is_turn_done(&ev) {
-                            self.on_acp_event(si, ev);
-                        }
-                    }
-                },
-                e: prov_router::NetError => {
-                    self.recover_turn(si, b"", f"steer: {e.message}".bytes(), false, 0);
-                }
-            }
+            self.execute_acp_steer(si, combined.bytes(), &all_blobs, emit_any);
             return;
         }
         ph := self.sessions[si].turn.phase;
@@ -5818,33 +5975,7 @@ impl Daemon {
             self.sessions[si].turn.calls.clear();
         } else if ph == PH_EXEC {
             // Move the running command to the background instead of killing it.
-            if self.sessions[si].turn.running_shell.len() > 0 {
-                mut sh := self.sessions[si].turn.running_shell.remove(0);
-                sh.backgrounded = true;
-                sh.deadline_ms = mono_ms() + tool_builtins::MAX_EXEC_TIMEOUT_MS;
-                bg_summary := f"[background] {sh.cmd}";
-                card := Block::ToolCall(borg_types::ToolCallBlock {
-                    call_id: trunc_text(sh.call_id.bytes(), 120).text(),
-                    tool_name: "exec".to_string(),
-                    status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_RUNNING),
-                    summary: trunc_text(bg_summary.bytes(), 1000).text(),
-                    exit_code: None,
-                    duration_ms: None
-                });
-                self.block_replace(si, sh.block_id, card);
-                res_doc := jobj(json::Member[
-                    jm("status", jstr(b"running_in_background")),
-                    jm("shell_id", jstr(sh.id.bytes())),
-                    jm("pid", jint(sh.proc.id.pid.u64())),
-                    jm("cmd", jstr(sh.cmd.bytes())),
-                    jm("stdout_so_far", jstr(&trunc_text(&sh.stdout, 4000))),
-                    jm("stderr_so_far", jstr(&trunc_text(&sh.stderr, 2000))),
-                    jm("note", jstr(b"Command moved to background so you can answer the user's new message while it keeps running."))
-                ]);
-                cid := sh.call_id.bytes().text();
-                self.sessions[si].bg_shells.push(sh);
-                self.sessions[si].turn.results.push(ToolResult { id: cid, content: json::to_text(&res_doc), is_error: false });
-            }
+            self.background_running_shell(si, b"Command moved to background so you can answer the user's new message while it keeps running.");
             n := self.sessions[si].turn.calls.len();
             mut k := self.sessions[si].turn.results.len();
             while k < n {
@@ -5855,28 +5986,7 @@ impl Daemon {
             self.record_results(si);
         } else if ph == PH_PYTHON {
             // Move the running Python cell to the background instead of killing it.
-            if self.sessions[si].turn.running_cell.len() > 0 {
-                mut cell := self.sessions[si].turn.running_cell.remove(0);
-                cell.backgrounded = true;
-                cell.run.deadline_ms = tool_builtins::now_ms() + 600000;
-                card := Block::ToolCall(borg_types::ToolCallBlock {
-                    call_id: trunc_text(cell.call_id.bytes(), 120).text(),
-                    tool_name: "python".to_string(),
-                    status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_RUNNING),
-                    summary: "[background] python".to_string(),
-                    exit_code: None,
-                    duration_ms: None
-                });
-                self.block_replace(si, cell.block_id, card);
-                res_doc := jobj(json::Member[
-                    jm("status", jstr(b"running_in_background")),
-                    jm("cell_id", jstr(cell.id.bytes())),
-                    jm("note", jstr(b"Python cell moved to background so you can answer the user's new message while it keeps running."))
-                ]);
-                cid := cell.call_id.bytes().text();
-                self.sessions[si].bg_cells.push(cell);
-                self.sessions[si].turn.results.push(ToolResult { id: cid, content: json::to_text(&res_doc), is_error: false });
-            }
+            self.background_running_cell(si, b"Python cell moved to background so you can answer the user's new message while it keeps running.");
             n := self.sessions[si].turn.calls.len();
             mut k := self.sessions[si].turn.results.len();
             while k < n {
@@ -5886,12 +5996,12 @@ impl Daemon {
             }
             self.record_results(si);
         } else if (ph == PH_TOOLS) || (ph == PH_APPROVAL) {
-            // Every announced call needs its result; the ones not run are reported interrupted.
+            // Every announced call needs its result; unstarted calls are deferred cleanly.
             n := self.sessions[si].turn.calls.len();
             mut k := self.sessions[si].turn.results.len();
             while k < n {
                 id := self.sessions[si].turn.calls[k].id.bytes().text();
-                self.sessions[si].turn.results.push(ToolResult { id: id, content: "interrupted: the user steered the turn".to_string(), is_error: true });
+                self.sessions[si].turn.results.push(ToolResult { id: id, content: "deferred: the user sent a new message".to_string(), is_error: false });
                 k += 1;
             }
             self.record_results(si);
@@ -6275,8 +6385,7 @@ impl Daemon {
                 note := f"Background shell {sh.id} (`{sh.cmd}`) finished with exit {sh.exit_code}. stdout: {out_tail} stderr: {err_tail}";
                 self.sessions[si].pending_bg_notes.push(note.bytes().text());
                 self.notice(si, sh.turn_id, if ok { borg_proto::NOTICE_LEVEL_INFO } else { borg_proto::NOTICE_LEVEL_WARNING }, f"Background shell {sh.id} exited ({sh.exit_code}): {sh.cmd}".bytes(), b"background_done");
-                self.sessions[si].bg_shells.push(sh);
-                k += 1;
+                // Drop completed shell from bg_shells so active count decrements cleanly.
             }
         }
     }
@@ -6321,6 +6430,7 @@ impl Daemon {
             turn_id: turn,
             call_id: c.id.bytes().text(),
             block_id: block,
+            summary: summary,
             code: code,
             worker: w,
             run: run,
@@ -6388,7 +6498,8 @@ impl Daemon {
         }
         dur := (mono_ms() - cell.started_ms).min(4294967295).wrap_u32();
         status := if ok { borg_proto::TOOL_STATUS_SUCCEEDED } else { borg_proto::TOOL_STATUS_FAILED };
-        done := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(cell.call_id.bytes(), 120).text(), tool_name: "python".to_string(), status: borg_proto::ToolStatus(status), summary: "python".to_string(), exit_code: None, duration_ms: Some(dur) });
+        py_sum := if cell.summary.len() > 0 { cell.summary.bytes().text() } else { "python".to_string() };
+        done := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(cell.call_id.bytes(), 120).text(), tool_name: "python".to_string(), status: borg_proto::ToolStatus(status), summary: trunc_text(py_sum.bytes(), 1000).text(), exit_code: None, duration_ms: Some(dur) });
         self.block_replace(si, cell.block_id, done);
         self.block_commit(si, cell.block_id);
         if self.worker.len() == 0 {
@@ -6424,7 +6535,8 @@ impl Daemon {
                 }
                 dur := (mono_ms() - cell.started_ms).min(4294967295).wrap_u32();
                 status := if ok { borg_proto::TOOL_STATUS_SUCCEEDED } else { borg_proto::TOOL_STATUS_FAILED };
-                done := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(cell.call_id.bytes(), 120).text(), tool_name: "python".to_string(), status: borg_proto::ToolStatus(status), summary: "python".to_string(), exit_code: None, duration_ms: Some(dur) });
+                py_sum := if cell.summary.len() > 0 { cell.summary.bytes().text() } else { "python".to_string() };
+                done := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(cell.call_id.bytes(), 120).text(), tool_name: "python".to_string(), status: borg_proto::ToolStatus(status), summary: trunc_text(py_sum.bytes(), 1000).text(), exit_code: None, duration_ms: Some(dur) });
                 self.block_replace(si, cell.block_id, done);
                 self.block_commit(si, cell.block_id);
                 out_tail := trunc_text(cell.run.outcome.stdout.bytes(), 1000).text();
@@ -6536,7 +6648,9 @@ impl Daemon {
 
     fn new_approval(&mut self, turn: u64, title: &[u8], detail: &[u8], tool: &[u8], risk: u16, kind: u8, call: prov_types::ToolCall) -> Approval {
         id := new_uuid();
-        hash := tool_registry::action_hash(&id, call.id.bytes(), tool, call.arguments.bytes()) ?? [0; 32];
+        cid := if call.id.len() > 0 { call.id.bytes() } else { &id[..] };
+        op := if tool.len() > 0 { tool } else { b"action" };
+        hash := tool_registry::action_hash(&id, cid, op, call.arguments.bytes()) ?? [0; 32];
         mac := self.verifier.approval_mac(&hash);
         mut token := u8[];
         for b in mac {
@@ -7602,9 +7716,10 @@ impl Daemon {
         }
         for c in &s.bg_cells {
             if !c.done {
+                lbl := if c.summary.len() > 0 { c.summary.bytes() } else { b"python" };
                 items.push(jobj(json::Member[
                     jm("id", jstr(c.id.bytes())),
-                    jm("label", jstr(b"python")),
+                    jm("label", jstr(lbl)),
                     jm("block_id", jint(c.block_id)),
                     jm("started_ms", jint(c.started_ms)),
                     jm("running", jbool(true))
@@ -7882,6 +7997,10 @@ impl Daemon {
         }
         if method == b"shells.list" {
             return self.shells_json(si);
+        }
+        if method == b"shells.background" {
+            bid := jget_u64(params, b"block_id", 0);
+            return self.background_foreground_action(si, bid);
         }
         return derr(b"unknown method");
     }
@@ -8777,6 +8896,9 @@ impl Daemon {
                     }
                     self.on_acp_event(si, ev);
                 }
+                if self.sessions[si].turn.active && (self.sessions[si].turn.phase == PH_ACP) && self.sessions[si].turn.acp_steer_after_tool && !self.has_running_acp_tool(si) && (self.sessions[si].turn.pending_steers.len() > 0) {
+                    self.flush_deferred_acp_steer(si);
+                }
             },
             e: prov_router::NetError => {
                 if e.code != "timeout" {
@@ -8903,7 +9025,8 @@ impl Daemon {
             },
             .Permission(req) => {
                 turn := self.sessions[si].turn.id;
-                mut a := self.new_approval(turn, req.title.bytes(), req.raw_input.bytes(), req.title.bytes(), borg_proto::RISK_LEVEL_MEDIUM, 1, empty_call());
+                acp_call := prov_types::ToolCall { index: 0, id: req.tool_call_id.bytes().text(), name: req.title.bytes().text(), arguments: req.raw_input.bytes().text() };
+                mut a := self.new_approval(turn, req.title.bytes(), req.raw_input.bytes(), req.title.bytes(), borg_proto::RISK_LEVEL_MEDIUM, 1, acp_call);
                 a.acp.push(req);
                 self.raise_approval(si, a);
             },

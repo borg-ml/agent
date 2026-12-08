@@ -10,8 +10,8 @@ use tui_markdown;
 pub const NO_INDEX: u64 = 18446744073709551615;
 
 pub const MAX_COLLAPSED_PLAN_ITEMS: u64 = 5;
-pub const RUN_VIEWPORT_MIN: u64 = 6;
-pub const RUN_VIEWPORT_MAX: u64 = 30;
+pub const RUN_VIEWPORT_MIN: u64 = 3;
+pub const RUN_VIEWPORT_MAX: u64 = 15;
 const MESSAGE_PAD: u64 = 2;
 
 // Tool status, the `ToolStatus` values of borg_proto (plus a backgrounded call).
@@ -139,14 +139,14 @@ pub struct RenderOptions {
     pub hovered_link: u32,
     pub pulse_phase_ms: u64,
     pub animate: bool,
-    // Height of an expanded run's nested viewport, clamped to 6..30.
+    // Height of an expanded run's nested viewport, clamped to 3..15.
     pub viewport_h: u64,
     pub runs: RunView[]
 }
 
 impl RenderOptions {
     pub fn new(width: u64) -> RenderOptions {
-        return RenderOptions { width: width, now_ms: 0, hovered_entry: NO_INDEX, hovered_link: 0, pulse_phase_ms: 0, animate: true, viewport_h: 12, runs: RunView[] };
+        return RenderOptions { width: width, now_ms: 0, hovered_entry: NO_INDEX, hovered_link: 0, pulse_phase_ms: 0, animate: true, viewport_h: 6, runs: RunView[] };
     }
 }
 
@@ -387,16 +387,22 @@ fn elapsed_between(started: u64, ended: u64, now: u64) -> u8[] {
     return format_elapsed(end - started);
 }
 
-// Right-aligns `right` (DarkGray) after the row. The row is clipped to leave the timer column
-// (at least `TAIL_RESERVE` cells) free even when there is no timer yet, so every row's text ends
-// at the same column instead of running to the edge.
+// Right-aligns `right` (DarkGray) after the row. Every action row clips its text consistently
+// before the reserved timer column (`TAIL_RESERVE`) plus breathing room (`TAIL_GAP`) even when
+// there is no timer yet, so every row's text ends at the same column with clean separation.
 const TAIL_MARGIN: u64 = 1;
-const TAIL_RESERVE: u64 = 4;
+const TAIL_RESERVE: u64 = 7;
+const TAIL_GAP: u64 = 4;
+
+fn action_text_budget(width: u64, right_w: u64) -> u64 {
+    rw := right_w.max(TAIL_RESERVE) + TAIL_MARGIN;
+    return width - width.min(rw + TAIL_GAP);
+}
 
 fn add_elapsed_tail(line: &mut tui_markdown::StyledLine, right: &[u8], width: u64, m: &mut LineMeta) {
     // One blank cell after the timer keeps it off the scrollbar and the screen edge.
-    rw := tui_term::text_width(right).max(TAIL_RESERVE) + TAIL_MARGIN;
-    avail := width - width.min(rw + 2);
+    right_w := tui_term::text_width(right);
+    avail := action_text_budget(width, right_w);
     if line.width() > avail {
         line.spans = clip_spans(&line.spans, avail);
     }
@@ -405,7 +411,7 @@ fn add_elapsed_tail(line: &mut tui_markdown::StyledLine, right: &[u8], width: u6
     if right.len() == 0 {
         return;
     }
-    mut tail := spaces((width - width.min(lw + tui_term::text_width(right) + TAIL_MARGIN)).max(2));
+    mut tail := spaces((width - width.min(lw + right_w + TAIL_MARGIN)).max(TAIL_GAP));
     tail.append(right);
     tail.append(&spaces(TAIL_MARGIN));
     line.spans.push(span(&tail, tui_term::fg(tui_term::DARK_GRAY)));
@@ -547,23 +553,39 @@ pub fn replace_activity_glyph(line: &mut tui_markdown::StyledLine, glyph: &[u8])
     }
 }
 
+fn capitalize_first(s: &[u8]) -> u8[] {
+    mut out := s.copy();
+    for i in out.len() {
+        b := out[i];
+        if b == 32 {
+            continue;
+        }
+        if (b >= 97) && (b <= 122) {
+            out[i] = b - 32;
+        }
+        break;
+    }
+    return out;
+}
+
 // OG `tool_lifecycle_label`: progressive gerund + `…` while running, past tense when finished.
 pub fn tool_lifecycle_label(name: &[u8], complete: bool) -> u8[] {
-    if (name == "Reasoning") || (name == "Reasoned") || (name == "Thinking") {
+    norm := capitalize_first(name);
+    if (norm == "Reasoning") || (norm == "Reasoned") || (norm == "Thinking") || (norm == "Think") {
         return (if complete { "Reasoned" } else { "Reasoning" }).bytes().copy();
     }
-    if name == "Generate image" {
+    if norm == "Generate image" {
         return (if complete { "Generated image" } else { "Generating image…" }).bytes().copy();
     }
-    if name == "Git add" {
+    if norm == "Git add" {
         return (if complete { "Updated Git index" } else { "Updating Git index…" }).bytes().copy();
     }
-    mut split := name.len();
-    if let Some(sp) = name.find(" ") {
+    mut split := norm.len();
+    if let Some(sp) = norm.find(" ") {
         split = sp;
     }
-    verb := name[0..split];
-    rest := if split < name.len() { name[split + 1..name.len()] } else { b"" };
+    verb := norm[0..split];
+    rest := if split < norm.len() { norm[split + 1..norm.len()] } else { b"" };
     mut run_form: &[u8] = b"";
     mut done_form: &[u8] = b"";
     match verb {
@@ -579,6 +601,10 @@ pub fn tool_lifecycle_label(name: &[u8], complete: bool) -> u8[] {
         "Test" | "Tested" | "Testing" => { run_form = "Testing"; done_form = "Tested"; },
         "Create" | "Created" | "Creating" => { run_form = "Creating"; done_form = "Created"; },
         "Delete" | "Deleted" | "Deleting" => { run_form = "Deleting"; done_form = "Deleted"; },
+        "Remove" | "Removed" | "Removing" => { run_form = "Removing"; done_form = "Removed"; },
+        "Move" | "Moved" | "Moving" => { run_form = "Moving"; done_form = "Moved"; },
+        "Rename" | "Renamed" | "Renaming" => { run_form = "Renaming"; done_form = "Renamed"; },
+        "Open" | "Opened" | "Opening" => { run_form = "Opening"; done_form = "Opened"; },
         "Update" | "Updated" | "Updating" => { run_form = "Updating"; done_form = "Updated"; },
         "View" | "Viewed" | "Viewing" => { run_form = "Viewing"; done_form = "Viewed"; },
         "Find" | "Found" | "Finding" => { run_form = "Finding"; done_form = "Found"; },
@@ -597,6 +623,12 @@ pub fn tool_lifecycle_label(name: &[u8], complete: bool) -> u8[] {
         "Push" | "Pushed" | "Pushing" => { run_form = "Pushing"; done_form = "Pushed"; },
         "Consult" | "Consulted" | "Consulting" => { run_form = "Consulting"; done_form = "Consulted"; },
         "Delegate" | "Delegated" | "Delegating" => { run_form = "Delegating"; done_form = "Delegated"; },
+        "Follow" | "Followed" | "Following" => { run_form = "Following"; done_form = "Followed"; },
+        "Broadcast" | "Broadcasted" | "Broadcasting" => { run_form = "Broadcasting"; done_form = "Broadcasted"; },
+        "Acknowledge" | "Acknowledged" | "Acknowledging" => { run_form = "Acknowledging"; done_form = "Acknowledged"; },
+        "Switch" | "Switched" | "Switching" => { run_form = "Switching"; done_form = "Switched"; },
+        "Scout" | "Scouted" | "Scouting" => { run_form = "Scouting"; done_form = "Scouted"; },
+        "Recall" | "Recalled" | "Recalling" => { run_form = "Recalling"; done_form = "Recalled"; },
         "Get" | "Retrieved" | "Retrieving" => { run_form = "Retrieving"; done_form = "Retrieved"; },
         "Set" | "Setting" => { run_form = "Setting"; done_form = "Set"; },
         "Save" | "Saved" | "Saving" => { run_form = "Saving"; done_form = "Saved"; },
@@ -615,9 +647,9 @@ pub fn tool_lifecycle_label(name: &[u8], complete: bool) -> u8[] {
         return out;
     }
     if complete {
-        return name.copy();
+        return norm;
     }
-    mut out := name.copy();
+    mut out := norm;
     if !out.ends_with("…") {
         out.append("…");
     }
@@ -923,16 +955,17 @@ fn render_thinking(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions)
 // ---- tools ----
 
 fn tool_kind_marker(name: &[u8]) -> &'static [u8] {
-    mut end := name.len();
-    if let Some(sp) = name.find(" ") {
+    norm := capitalize_first(name);
+    mut end := norm.len();
+    if let Some(sp) = norm.find(" ") {
         end = sp;
     }
-    verb := name[0..end];
+    verb := norm[0..end];
     match verb {
-        "Read" | "Reading" | "List" | "View" | "Open" | "Inspect" => { return "≡"; },
-        "Search" | "Searched" | "Find" | "Grep" => { return "⌕"; },
-        "Write" | "Wrote" | "Edit" | "Edited" | "Update" | "Updated" | "Create" | "Created" | "Delete" | "Deleted" | "Apply" | "Applied" | "Rename" | "Move" => { return "◈"; },
-        "Run" | "Ran" | "Wait" | "Send" | "Sent" | "Stop" | "Build" | "Test" => { return "›"; },
+        "Read" | "Reading" | "List" | "Listed" | "Listing" | "View" | "Viewed" | "Viewing" | "Open" | "Opened" | "Opening" | "Inspect" | "Inspected" | "Inspecting" | "Fetch" | "Fetched" | "Fetching" => { return "≡"; },
+        "Search" | "Searched" | "Searching" | "Find" | "Found" | "Finding" | "Grep" => { return "⌕"; },
+        "Write" | "Wrote" | "Writing" | "Edit" | "Edited" | "Editing" | "Update" | "Updated" | "Updating" | "Create" | "Created" | "Creating" | "Delete" | "Deleted" | "Deleting" | "Remove" | "Removed" | "Removing" | "Apply" | "Applied" | "Applying" | "Rename" | "Renamed" | "Renaming" | "Move" | "Moved" | "Moving" => { return "◈"; },
+        "Run" | "Ran" | "Running" | "Execute" | "Executed" | "Executing" | "Wait" | "Waiting" | "Send" | "Sent" | "Sending" | "Stop" | "Stopped" | "Stopping" | "Build" | "Built" | "Building" | "Test" | "Tested" | "Testing" => { return "›"; },
         _ => { return "✓"; }
     }
 }
@@ -1004,19 +1037,40 @@ fn tool_header(idx: u64, t: &ToolCallView, time: &[u8], nested: bool, prefix: &[
     spans.push(span(&g, glyph_style));
     complete := !tool_running(t) && (t.status != TOOL_BACKGROUND);
     shown_name := tool_lifecycle_label(&t.name, complete);
+    suffix: &[u8] = if t.status == TOOL_CANCELLED {
+        " · User interrupted"
+    } else if t.status == TOOL_BACKGROUND {
+        " · Running in background"
+    } else {
+        b""
+    };
     if t.detail.len() != 0 {
         padded := pad_op_name(&shown_name);
         spans.push(span(&padded, name_style));
+        mut lead_w: u64 = 0;
+        for s in &spans {
+            lead_w += tui_term::text_width(&s.text);
+        }
         mut d := spaces(2);
-        d.append(&t.detail);
+        if suffix.len() != 0 {
+            avail := action_text_budget(width, 0);
+            need := lead_w + 2 + tui_term::text_width(suffix);
+            if avail > need {
+                d.append(&truncate_cells(&t.detail, avail - need));
+            } else {
+                d.append(&t.detail);
+            }
+        } else {
+            d.append(&t.detail);
+        }
         spans.push(span(&d, tui_term::fg(tui_term::GRAY)));
     } else {
         spans.push(span(&shown_name, name_style));
     }
     if t.status == TOOL_CANCELLED {
-        spans.push(span(" · user interrupted", tui_term::fg(tui_term::RED)));
+        spans.push(span(suffix, tui_term::fg(tui_term::RED)));
     } else if t.status == TOOL_BACKGROUND {
-        spans.push(span(" · Running in background", tui_term::fg(tui_term::BACKGROUND_RUNNING_TEXT)));
+        spans.push(span(suffix, tui_term::fg(tui_term::BACKGROUND_RUNNING_TEXT)));
     }
     mut line := line_of(clip_spans(&spans, width));
     if hovered {
@@ -1178,15 +1232,15 @@ fn message_rows(idx: u64, e: &RenderEntry, prefix: &[u8], width: u64, hovered: b
     mut color := tui_term::SUBAGENT_PURPLE;
     if e.kind == .UserNotice {
         glyph = "@ ";
-        label = "you".bytes().copy();
+        label = "You".bytes().copy();
         color = tui_term::BORG_ORANGE;
     } else if e.kind == .PeerMsg {
         color = tui_term::PEER_PURPLE;
         if label.len() == 0 {
-            label = "peer".bytes().copy();
+            label = "Peer".bytes().copy();
         }
     } else if label.len() == 0 {
-        label = "agent".bytes().copy();
+        label = "Agent".bytes().copy();
     }
     // An agent path names the agent by its last segment.
     mut cut := label.len();
@@ -1200,7 +1254,8 @@ fn message_rows(idx: u64, e: &RenderEntry, prefix: &[u8], width: u64, hovered: b
     name.append("  ");
     lead := tui_term::text_width(prefix) + tui_term::text_width(glyph) + tui_term::text_width(&name);
     // Text stops where a call row's timer column starts, so all rows of a run end together.
-    tw := (width - width.min(lead + TAIL_RESERVE + TAIL_MARGIN + 2)).max(8);
+    avail := action_text_budget(width, 0);
+    tw := (avail - avail.min(lead)).max(8);
     base := tui_term::Style { fg: tui_term::USER_TEXT, bg: tui_term::RESET, attrs: 0 };
     mut info := tui_markdown::LineInfo[];
     r := tui_markdown::render_markdown_lines(&e.text, tw, base, false, &mut info);
@@ -1233,7 +1288,7 @@ fn message_rows(idx: u64, e: &RenderEntry, prefix: &[u8], width: u64, hovered: b
         if (n == 0) && !whole && (rows.len() > 1) {
             spans.push(span(" …", tui_term::fg(tui_term::DARK_GRAY)));
         }
-        mut line := line_of(clip_spans(&spans, width));
+        mut line := line_of(clip_spans(&spans, avail.max(1)));
         mut m := text_meta(idx, &line);
         m.content_start = lead;
         m.is_wrapped_cont = n > 0;
@@ -1265,7 +1320,7 @@ fn verb_summary(entries: &RenderEntry[], a: u64, b: u64) -> u8[] {
         } else if is_message_row(&entries[k]) {
             "Messaged".bytes().copy()
         } else {
-            entries[k].tool.name.copy()
+            capitalize_first(&entries[k].tool.name)
         };
         mut seen := false;
         for x in &names {

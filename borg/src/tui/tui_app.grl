@@ -419,14 +419,14 @@ fn parse_agent_notice(code: &[u8], text: &[u8]) -> (tui_widgets::ItemKind, u8[],
         kind = .PeerMsg;
         prefix = "[peer message from ".bytes().copy();
     } else if code == "team_message" {
-        return Some((.AgentMsg, "agent".bytes().copy(), text.copy()));
+        return Some((.AgentMsg, "Agent".bytes().copy(), text.copy()));
     } else if code == "peer_message" {
-        return Some((.PeerMsg, "peer".bytes().copy(), text.copy()));
+        return Some((.PeerMsg, "Peer".bytes().copy(), text.copy()));
     } else {
         return None;
     }
     rest := text[prefix.len()..text.len()];
-    close := rest.find("]") ?? return Some((kind, (if kind == .PeerMsg { "peer" } else { "agent" }).bytes().copy(), text.copy()));
+    close := rest.find("]") ?? return Some((kind, (if kind == .PeerMsg { "Peer" } else { "Agent" }).bytes().copy(), text.copy()));
     sender := rest[0..close].trim().copy();
     mut after := rest[close + 1..rest.len()];
     if after.starts_with("\r\n") {
@@ -437,7 +437,7 @@ fn parse_agent_notice(code: &[u8], text: &[u8]) -> (tui_widgets::ItemKind, u8[],
     if (code == "peer_message") && (kind == .AgentMsg) {
         kind = .PeerMsg;
     }
-    lbl := if sender.len() != 0 { sender } else if kind == .PeerMsg { "peer".bytes().copy() } else { "agent".bytes().copy() };
+    lbl := if sender.len() != 0 { sender } else if kind == .PeerMsg { "Peer".bytes().copy() } else { "Agent".bytes().copy() };
     return Some((kind, lbl, after.copy()));
 }
 
@@ -1780,7 +1780,7 @@ impl AppController {
             return;
         }
         id := new_cmd_id(self.now_ms.max(1));
-        if self.turn_active() && (self.turn_id != 0) && !queue {
+        if self.turn_active() && !queue {
             r := encode_steer_turn(&id, &self.session_id, self.turn_id, text);
             self.push_cmd(.SteerTurn, id, r);
         } else {
@@ -1873,7 +1873,7 @@ impl AppController {
         while i < self.pending_uploads.len() {
             if !self.pending_uploads[i].waiting_session && (self.pending_uploads[i].finish_cmds.len() == 0) {
                 p := self.pending_uploads.remove(i);
-                if self.turn_active() && (self.turn_id != 0) && !p.queue {
+                if self.turn_active() && !p.queue {
                     mut hex_blobs := json::Value[];
                     for bid in &p.blob_ids {
                         hex_blobs.push(js(&net_tunnel::hex(bid)));
@@ -2922,6 +2922,8 @@ impl AppController {
             }
         } else if (cmd == "/team") || (cmd == "/broadcast") {
             self.team_command(&arg);
+        } else if (cmd == "/background") || (cmd == "/bg") {
+            self.background_action(0);
         } else if (cmd == "/interrupt") || (cmd == "/stop") {
             if self.turn_active() {
                 self.cancel_turn();
@@ -3591,22 +3593,65 @@ impl AppController {
         self.show_picker(tui_chrome::PickerState::new(.Rewind, "Rewind to", opts));
     }
 
-    // Right click on a transcript entry: copy it, expand or collapse it, rewind before it.
+    fn is_foreground_running_tool(it: &tui_widgets::Item) -> bool {
+        if it.kind != .Tool {
+            return false;
+        }
+        if (it.status != tui_widgets::TOOL_PENDING) && (it.status != tui_widgets::TOOL_RUNNING) {
+            return false;
+        }
+        return !it.text.starts_with("[background]") && it.text.find("Running in background").is_none();
+    }
+
+    pub fn background_action(&mut self, block_id: u64) {
+        if !self.require_session() {
+            return;
+        }
+        mut params := json::Member[];
+        if block_id != 0 {
+            params.push(jm("block_id", jn(block_id)));
+        }
+        self.rpc("shells.background", params);
+    }
+
+    fn foreground_tool_in_run(&self, start_entry: u64) -> u64? {
+        for r in &self.model.rendered.runs {
+            if r.start_entry == start_entry {
+                mut e := r.end_entry;
+                while e > r.start_entry {
+                    e -= 1;
+                    if let Some(i) = self.model.item_of(e) {
+                        if AppController::is_foreground_running_tool(&self.model.items[i]) {
+                            return Some(e);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        return None;
+    }
+
+    // Right click on a transcript entry: background a running action, copy it, expand/collapse, rewind.
     fn open_entry_actions(&mut self, entry: u64) {
         let Some(i) = self.model.item_of(entry) else {
             return;
         };
         kind := self.model.items[i].kind;
         mut opts := tui_chrome::PickerOption[];
-        opts.push(tui_chrome::PickerOption::new("copy", if kind == .Goal { "Copy goal" } else { "Copy message" }, ""));
-        if (kind == .Tool) || (kind == .Diff) || (kind == .Thinking) || (kind == .Plan) {
+        if AppController::is_foreground_running_tool(&self.model.items[i]) {
+            opts.push(tui_chrome::PickerOption::new("background", "Send to background", "keep running while Borg continues"));
+        }
+        copy_label := if kind == .Goal { "Copy goal" } else if (kind == .Tool) || (kind == .Diff) || (kind == .Thinking) { "Copy details" } else { "Copy message" };
+        opts.push(tui_chrome::PickerOption::new("copy", copy_label, ""));
+        if (kind == .Tool) || (kind == .Diff) || (kind == .Thinking) || (kind == .Plan) || (kind == .AgentMsg) || (kind == .PeerMsg) {
             opts.push(tui_chrome::PickerOption::new("toggle", if self.model.items[i].expanded { "Collapse" } else { "Expand" }, ""));
         }
         if self.checkpoint_before(i).len() != 0 {
             opts.push(tui_chrome::PickerOption::new("rewind", "Rewind to checkpoint", ""));
         }
         self.picker_entry = entry;
-        self.show_picker(tui_chrome::PickerState::new(.EntryActions, "Entry actions", opts));
+        self.show_picker(tui_chrome::PickerState::new(.EntryActions, "Action menu", opts));
     }
 
     // The newest checkpoint at or before item `i` (empty when none).
@@ -3729,7 +3774,10 @@ impl AppController {
             let Some(i) = self.model.item_of(entry) else {
                 return;
             };
-            if id == "copy" {
+            if id == "background" {
+                bid := self.model.items[i].block_id;
+                self.background_action(bid);
+            } else if id == "copy" {
                 self.copy_item(i);
             } else if id == "toggle" {
                 self.toggle_item(i);
@@ -4693,7 +4741,7 @@ impl AppController {
             self.draft_due_ms = 0;
             tui_select::save_prompt_history(&self.draft_dir, &self.state.composer.history);
         }
-        self.send_prompt_with_images(&text, false, images);
+        self.send_prompt_with_images(&text, !self.model.settings.values.steer_active, images);
     }
 
     // ---- dictation (borgd records and transcribes) ----
@@ -5015,6 +5063,12 @@ impl AppController {
             self.notice("Watcher stopped", false);
         } else if method == "shells.list" {
             self.apply_shells_json(result);
+        } else if method == "shells.background" {
+            match result.get("shells") {
+                Some(sh) => { self.apply_shells_json(sh); },
+                None => {}
+            }
+            self.notice("Moved action to background", false);
         }
     }
 
@@ -5867,6 +5921,10 @@ impl AppController {
         if m.button == .Right {
             match hit {
                 .Entry(e) => { self.open_entry_actions(e); },
+                .RunHeader(a) => {
+                    target := self.foreground_tool_in_run(a) ?? a;
+                    self.open_entry_actions(target);
+                },
                 .StatusItem(k) => {
                     if tui_widgets::pill_kind(k) == .Goal {
                         self.goal_command("clear");
@@ -6678,9 +6736,12 @@ impl AppController {
         }
         match self.model.find_block(item.block_id) {
             Some(i) => {
-                // Keep the user's expansion choices across commits.
+                // Keep the user's expansion choices and original timestamp across commits.
                 mut it := item;
                 it.expanded = self.model.items[i].expanded;
+                if self.model.items[i].at_ms != 0 {
+                    it.at_ms = self.model.items[i].at_ms;
+                }
                 it.rev = self.model.items[i].rev + 1;
                 self.model.items[i] = it;
             },

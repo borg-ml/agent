@@ -837,6 +837,36 @@ fn test_acp(t: &mut Tally, mock: &str) {
         }
     }
     check(t, cancels_after == cancels_before, f"acp: zero session/cancel sent for non-preemptive subagent steer ({cancels_before} -> {cancels_after})");
+
+    // Preemptive human SteerTurn while an ACP tool is open MUST NOT cancel it; once approved and
+    // finished, the steer is delivered cleanly without sending session/cancel.
+    before2 := c.count(.ApprovalRequested);
+    send_prompt(&mut c, &sid, b"[[mock:permission]] keep tool alive");
+    approval2 := spin_until_approval(&mut c, &mut d, before2, 15000);
+    check(t, approval2.is_some(), "acp: second permission raised for human steer test");
+    mut scmd := u8[0; 16];
+    stxt := ffi_client::cstring(b"follow up without cancelling tool");
+    unsafe {
+        ffi_client::borg_client_steer_turn(c.c, sid.cptr(), 0, stxt.cstr(), now(), scmd.cptr_mut());
+    }
+    check(t, ack_status(spin_until_ack(&mut c, &mut d, &scmd, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "acp: human SteerTurn accepted while tool open");
+    (aid2, token2) := approval2 ?? (u8[], u8[]);
+    ok2 := approve(&mut c, &sid, &aid2, &token2);
+    check(t, ack_status(spin_until_ack(&mut c, &mut d, &ok2, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "acp: second permission approved after human steer");
+    check(t, spin_until_idle(&mut c, &mut d, si, 15000), "acp: tool + deferred human steer completed");
+    after_texts2 := commit_texts(&c);
+    check(t, contains(&after_texts2, b"Mock Antigravity reply to: follow up without cancelling tool"), "acp: deferred human steer answered after tool finished");
+    mut cancels_after2: u64 = 0;
+    if let Some(st2) = d.acp_call(si, b"_mock/state") {
+        if let Some(ss) = st2.get(b"sessions") {
+            if let Some(ms) = ss.as_object() {
+                for m in ms {
+                    cancels_after2 += rt_daemon::jget_u64(&m.value, b"cancels", 0);
+                }
+            }
+        }
+    }
+    check(t, cancels_after2 == cancels_after, f"acp: zero session/cancel sent for human steer while tool active ({cancels_after} -> {cancels_after2})");
     c.free();
     d.shutdown();
     rm_rf(root.bytes());
@@ -1714,6 +1744,33 @@ fn test_images_and_background_steer(t: &mut Tally) {
     check(t, (fs::read(marker_file.bytes()) ?? u8[]) == b"bg-finished\n", "img_bg: backgrounded exec completed and wrote marker file");
     sj_end := json::to_text(&d.settings_json(Some(si)));
     check(t, contains(sj_end.bytes(), b"\"shells_count\":0"), "img_bg: shells_count returned to 0 after bg shell exited");
+
+    // 3. Explicit backgrounding (`shells.background` / action menu) moves a running foreground
+    //    `exec` to background without killing it and lets the turn continue immediately.
+    rm_rf(started_file.bytes());
+    rm_rf(marker_file.bytes());
+    send_prompt(&mut c, &sid, b"run slow job");
+    deadline = now() + 8000;
+    while !fs::exists(started_file.bytes()) && (now() < deadline) {
+        c.pump();
+        d.step(5);
+    }
+    check(t, fs::exists(started_file.bytes()) && !fs::exists(marker_file.bytes()), "img_bg: second slow exec running for explicit background");
+    bg_res := d.background_foreground_action(si, 0);
+    bg_ok := match bg_res {
+        v: json::Value => contains(json::to_text(&v).bytes(), b"\"backgrounded\":true"),
+        e: rt_daemon::DaemonError => false
+    };
+    check(t, bg_ok, "img_bg: explicit background_foreground_action succeeds");
+    check(t, contains(json::to_text(&d.settings_json(Some(si))).bytes(), b"\"shells_count\":1"), "img_bg: shells_count is 1 after explicit background");
+    check(t, spin_until_idle(&mut c, &mut d, si, 10000), "img_bg: turn completes after explicit background");
+    deadline = now() + 5000;
+    while (!fs::exists(marker_file.bytes()) || contains(json::to_text(&d.settings_json(Some(si))).bytes(), b"\"shells_count\":1")) && (now() < deadline) {
+        c.pump();
+        d.step(10);
+    }
+    check(t, (fs::read(marker_file.bytes()) ?? u8[]) == b"bg-finished\n", "img_bg: explicitly backgrounded exec finished without being killed");
+    check(t, contains(json::to_text(&d.settings_json(Some(si))).bytes(), b"\"shells_count\":0"), "img_bg: shells_count returned to 0 after explicit bg shell exited");
 
     c.free();
     d.shutdown();

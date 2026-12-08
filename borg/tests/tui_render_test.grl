@@ -325,7 +325,28 @@ fn accordion(st: &mut Stats) {
     e4 := tui_render::render_transcript(&entries, &opts);
     opts.viewport_h = 1;
     e5 := tui_render::render_transcript(&entries, &opts);
-    check(st, "viewport height clamps to 6..30", (e4.runs[0].viewport_h == 30) && (e5.runs[0].viewport_h == 6));
+    check(st, "viewport height clamps to 3..15", (e4.runs[0].viewport_h == 15) && (e5.runs[0].viewport_h == 3));
+
+    // Lowercase ACP tool names capitalize consistently in headers and rows, and all actions cut off
+    // at the same column with breathing room before timestamps while keeping background suffixes.
+    mut acp := tui_render::RenderEntry[];
+    long_cmd := "grep -rn \"very_long_pattern_one|very_long_pattern_two|very_long_pattern_three|very_long_pattern_four\" src/engine_ui_canvas.grl";
+    acp.push(tool("execute", long_cmd, "command", "", 0, 0));
+    acp.push(tool("read", long_cmd, "text", "", 1000, 23000));
+    mut bg_call := tool("execute", long_cmd, "command", "", 1000, 0);
+    bg_call.tool.status = tui_render::TOOL_BACKGROUND;
+    acp.push(bg_call);
+    mut ao := tui_render::RenderOptions::new(100);
+    ao.now_ms = 25000;
+    ao.animate = false;
+    ao.runs.push(tui_render::RunView { start: 0, expanded: true, scroll: 0, follow: false });
+    ar := tui_render::render_transcript(&acp, &ao);
+    ah := ar.lines[ar.runs[0].header_row].plain();
+    r_exec := ar.lines[ar.runs[0].content_start].plain();
+    r_read := ar.lines[ar.runs[0].content_start + 1].plain();
+    r_bg := ar.lines[ar.runs[0].content_start + 2].plain();
+    check(st, "lowercase tool names capitalize in run header and rows", has(&ah, "Execute, Read") && has(&r_exec, "› Executed") && has(&r_read, "≡ Read") && has(&r_bg, "↗ Executing…"));
+    check(st, "all action rows cut off consistently before the timestamp column", (ar.meta[ar.runs[0].content_start].content_end == 88) && (ar.meta[ar.runs[0].content_start + 1].content_end == 88) && (ar.meta[ar.runs[0].content_start + 2].content_end == 88) && has(&r_bg, " · Running in background") && r_read.ends_with("        22s "));
 
     // An inline diff preview is capped; expanding the call shows all of it.
     mut long := u8[];

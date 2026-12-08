@@ -2180,7 +2180,42 @@ fn og_parity_and_image_upload(st: &mut Stats) {
     fy := app.model.layout.footer_y.u64();
     spin := tui_chrome::spinner_frame_glyph(app.state.pulse.frame);
     check(st, "live reasoning shows braille spinner", row(&app, r_th).find(spin.bytes()).is_some() && row(&app, r_th).find("◇").is_none());
-    check(st, "backgrounded tool shows braille spinner and label", row(&app, r_bg).find(spin.bytes()).is_some() && row(&app, r_bg).find("Running in background").is_some());
+    check(st, "backgrounded tool shows braille spinner and label", row(&app, r_bg).find(spin.bytes()).is_some() && row(&app, r_bg).find("Running in background").is_some() && row(&app, r_bg).find("[background]").is_none());
+
+    // Running foreground tool: right-click opens Action menu with "Send to background" first,
+    // accepting invokes `shells.background` with its block_id, and `/background` targets the active action.
+    mut fg_app := connected_app(100, 48);
+    fg_app.session_id = sid();
+    fg_app.model.settings.values.animations = false;
+    mut fg := tui_widgets::Item::tool(77, "exec", "sleep 30", tui_widgets::TOOL_RUNNING);
+    fg.at_ms = 1700000000000;
+    fg_app.model.items.push(fg);
+    fg_app.set_turn(1, tui_widgets::TURN_RUNNING);
+    frame(&mut fg_app, 1000);
+    check(st, "expanded run viewport uses quarter transcript height", tui_widgets::run_viewport_h(&fg_app.model) == (fg_app.model.layout.transcript_h.u64() / 4).max(tui_render::RUN_VIEWPORT_MIN).min(tui_render::RUN_VIEWPORT_MAX));
+    r_fg := find_row(&fg_app, "sleep 30") ?? 0;
+    fg_app.handle_event(mouse(.Down, .Right, 8, r_fg.u16()));
+    check(st, "right-clicking a running tool offers Send to background first", picker_is(&fg_app, .EntryActions) && match &fg_app.model.picker { Some(p) => p.selected_id() == "background", None => false });
+    type_str(&mut fg_app, "\r");
+    check(st, "accepting Send to background calls shells.background for that block", (count_calls(&fg_app, "shells.background") == 1) && (param(&fg_app, "shells.background", "block_id") == "77"));
+    answer(&mut fg_app, "shells.background", "{\"backgrounded\":true,\"id\":\"sh-1\",\"block_id\":77,\"shells\":{\"shells\":[{\"id\":\"sh-1\",\"label\":\"sleep 30\",\"block_id\":77,\"started_ms\":1000,\"running\":true}]}}");
+    check(st, "shells.background reply updates shells_count and notices user", (fg_app.model.shells_count == 1) && (fg_app.model.notice == "Moved action to background"));
+    fg_app.run_slash("/background");
+    check(st, "/background calls shells.background", count_calls(&fg_app, "shells.background") == 2);
+
+    // Right-clicking a run header whose run contains a running foreground tool also offers Send to background.
+    mut run_app := connected_app(100, 48);
+    run_app.session_id = sid();
+    run_app.model.settings.values.animations = false;
+    run_app.model.items.push(tui_widgets::Item::tool(80, "read", "src/a.grl", tui_widgets::TOOL_SUCCEEDED));
+    run_app.model.items.push(tui_widgets::Item::tool(81, "execute", "bun test", tui_widgets::TOOL_RUNNING));
+    run_app.set_turn(2, tui_widgets::TURN_RUNNING);
+    frame(&mut run_app, 1000);
+    r_hdr := find_row(&run_app, "2 actions") ?? 0;
+    run_app.handle_event(mouse(.Down, .Right, 8, r_hdr.u16()));
+    check(st, "right-clicking a running run header offers Send to background for its active tool", picker_is(&run_app, .EntryActions) && match &run_app.model.picker { Some(p) => p.selected_id() == "background", None => false });
+    type_str(&mut run_app, "\r");
+    check(st, "run-header background targets the running tool block", (count_calls(&run_app, "shells.background") == 1) && (param(&run_app, "shells.background", "block_id") == "81"));
     check(st, "running statusline uses OG 'running' word", row(&app, sy).find("running").is_some() && row(&app, sy).find("working").is_none());
     check(st, "footer shows billing, shells, watchers, and path", row(&app, fy).find("Claude sub").is_some() && row(&app, fy).find("1 shell").is_some() && row(&app, fy).find("2 watchers").is_some() && row(&app, fy).find("~/agent").is_some());
 

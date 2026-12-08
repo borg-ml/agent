@@ -937,6 +937,7 @@ pub fn slash_commands() -> PickerOption[] {
     cmd(&mut v, "/queue", "send after the current turn finishes", "");
     cmd(&mut v, "/steer", "send now and redirect the current turn", "");
     cmd(&mut v, "/team", "view subagents, or steer the running ones", "");
+    cmd(&mut v, "/background", "send the currently running action to the background", "");
     cmd(&mut v, "/interrupt", "interrupt the current turn", "");
     cmd(&mut v, "/quit", "close this view; active work continues", "");
     cmd(&mut v, "/exit", "alias for /quit", "");
