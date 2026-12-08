@@ -23,7 +23,7 @@ use process;
 use vecs;
 use borg_config;
 
-pub const VERSION: string = "borg-capture 0.25.0 (grail 0.4.0)";
+pub const VERSION: string = "borg-capture 0.26.0-dev (grail 0.4.0)";
 
 pub const HOLD_THRESHOLD_DEFAULT: u64 = 260;
 pub const HOLD_THRESHOLD_MIN: u64 = 100;

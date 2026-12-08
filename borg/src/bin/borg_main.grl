@@ -19,7 +19,7 @@ use net_tunnel;
 // `borg`: the Borg terminal client. The TUI talks to borgd over the local socket through
 // borg_client; the subcommands are thin diagnostics and dispatchers to sibling binaries.
 
-const VERSION: string = "0.25.0";
+const VERSION: string = "0.26.0-dev";
 
 fn help() {
     println(f"borg {VERSION} - Borg terminal client
