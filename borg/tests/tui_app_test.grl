@@ -2602,6 +2602,105 @@ fn goal_ui_controls(st: &mut Stats) {
     check(st, "right-click goal pill sends ABANDON and clears pill", (goal_action(&app) == borg_proto::GOAL_ACTION_ABANDON) && (tui_widgets::status_input(&app.model, &app.state).goal_status.len() == 0));
 }
 
+fn thinking_replace_event(session: &[u8], block_id: u64, text: &[u8], collapsed: bool, has_dur: bool, dur_ms: u32) -> tui_app::ClientEvent {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::RenderBlockDeltaBuilder::init_root(&mut b) ?? panic("init");
+    r.set_session_id(&mut b, session) ?? panic("sid");
+    r.set_block_id(&mut b, block_id) ?? panic("bid");
+    r.set_seq(&mut b, 1) ?? panic("seq");
+    r.set_op(&mut b, borg_proto::DeltaOp(borg_proto::DELTA_OP_REPLACE)) ?? panic("op");
+    slot := r.init_block(&mut b) ?? panic("slot");
+    w := slot.init_thinking(&mut b) ?? panic("thinking");
+    w.set_text(&mut b, text) ?? panic("text");
+    w.set_collapsed(&mut b, collapsed) ?? panic("collapsed");
+    if has_dur {
+        w.set_has_duration_ms(&mut b, true) ?? panic("hdur");
+        w.set_duration_ms(&mut b, dur_ms) ?? panic("dur");
+    }
+    b.finish(borg_proto::Kind::RenderBlockDelta.u8().u64()) ?? panic("finish");
+    mut ev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockDelta.u32());
+    ev.session_id = session.copy();
+    ev.capnp = b.bytes().copy();
+    return ev;
+}
+
+fn summary_event(session: &[u8], title: &[u8], state: u16) -> tui_app::ClientEvent {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::SessionSummaryBuilder::init_root(&mut b) ?? panic("init");
+    m.set_session_id(&mut b, session) ?? panic("sid");
+    m.set_title(&mut b, title) ?? panic("title");
+    m.set_state(&mut b, borg_proto::TurnState(state)) ?? panic("state");
+    b.finish(borg_proto::Kind::SessionSummary.u8().u64()) ?? panic("finish");
+    mut ev := tui_app::ClientEvent::new(ffi_client::BorgEventType::SessionSummary.u32());
+    ev.session_id = session.copy();
+    ev.capnp = b.bytes().copy();
+    return ev;
+}
+
+fn turn_state_sync_never_shows_ready_while_streaming(st: &mut Stats) {
+    // 1. Live Thinking delta arriving when client is TURN_IDLE must promote to running (never `ready`).
+    mut app := scenario(100, 30);
+    app.session_id = sid();
+    app.model.header.sync = .Live;
+    frame(&mut app, 1000);
+    app.ingest(&thinking_replace_event(&sid(), 801, "Targeting the actions window height reduction...", false, false, 0));
+    frame(&mut app, 1200);
+    sy := app.model.layout.status_y.u64();
+    srow := row(&app, sy);
+    check(st, "live Thinking delta promotes TURN_IDLE to running (not ready)", app.turn_active() && app.model.turn_active && srow.find("running").is_some() && srow.find("ready").is_none() && find_row(&app, "Redirect the current task").is_some());
+
+    // Finalizing Thinking and ending the turn returns to ready; trailing L1 deltas must NOT re-arm.
+    app.ingest(&thinking_replace_event(&sid(), 801, "Targeting the actions window height reduction...", true, true, 0));
+    app.ingest(&turn_event(&sid(), tui_widgets::TURN_COMPLETED));
+    frame(&mut app, 1500);
+    check(st, "completed turn returns to ready and stops streaming", !app.turn_active() && !app.model.turn_active && row(&app, sy).find("ready").is_some());
+    app.ingest(&thinking_replace_event(&sid(), 802, "Late trailing delta", false, false, 0));
+    frame(&mut app, 1600);
+    check(st, "trailing delta after TURN_COMPLETED does not re-arm running", !app.turn_active() && !app.model.turn_active && row(&app, sy).find("ready").is_some());
+
+    // 2. Backgrounded tool output while TURN_IDLE does NOT promote turn_active.
+    mut bg := scenario(100, 30);
+    bg.session_id = sid();
+    bg.model.header.sync = .Live;
+    mut bg_tool := tui_widgets::Item::tool(901, "exec", "[background] sleep 5", tui_render::TOOL_BACKGROUND);
+    bg.model.items.push(bg_tool);
+    bg.ingest(&delta_event(&sid(), 901, "still running\n"));
+    check(st, "background tool delta does not mark turn running", !bg.turn_active() && !bg.model.turn_active);
+
+    // 3. switch_session restores active turn state from cached SessionRow, and SessionSummary / settings.get sync it.
+    mut sw := scenario(100, 30);
+    sw.session_id = sid();
+    sw.model.header.sync = .Live;
+    sid2 := u8[9; 16];
+    sw.model.sessions.push(tui_widgets::SessionRow {
+        session_id: sid2.copy(),
+        title: "Running task".bytes().copy(),
+        state: tui_widgets::TURN_RUNNING,
+        unread: 0,
+        pending: 0,
+        cwd: "/tmp".bytes().copy(),
+        model: "gemini-4-neon".bytes().copy(),
+        updated_ms: 100,
+        prompt: u8[],
+        response: u8[]
+    });
+    sw.switch_session(&sid2);
+    check(st, "switch_session restores active turn state from session list", sw.turn_active() && sw.model.turn_active && sw.state.pulse.is_active());
+
+    mut ss := scenario(100, 30);
+    ss.session_id = sid();
+    ss.model.header.sync = .Live;
+    ss.ingest(&summary_event(&sid(), "Running task", tui_widgets::TURN_RUNNING));
+    check(st, "SessionSummary(RUNNING) promotes TURN_IDLE active session", ss.turn_active() && ss.model.turn_active);
+
+    mut sg := scenario(100, 30);
+    sg.session_id = sid();
+    sg.model.header.sync = .Live;
+    sg.call_rpc("settings.get", "{}");
+    answer(&mut sg, "settings.get", "{\"model\":\"gemini-4-neon\",\"turn_active\":true,\"turn_state\":2,\"turn_id\":9}");
+    check(st, "settings.get turn_active=true promotes TURN_IDLE and sets turn_id", sg.turn_active() && sg.model.turn_active && (sg.turn_id == 9));
+}
+
 fn main() -> u64 {
     mut st := Stats { passed: 0, failed: 0 };
     launch_88x56(&mut st);
@@ -2635,6 +2734,7 @@ fn main() -> u64 {
     dynamic_model_menu_and_vibe(&mut st);
     composer_wrap_drag_history_drafts(&mut st);
     goal_ui_controls(&mut st);
+    turn_state_sync_never_shows_ready_while_streaming(&mut st);
     println(f"tui_app_test: {st.passed} passed, {st.failed} failed");
     if st.failed != 0 {
         return 1;

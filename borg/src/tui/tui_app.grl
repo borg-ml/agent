@@ -453,6 +453,10 @@ fn goal_item(block_id: u64, text: &[u8]) -> tui_widgets::Item {
     return it;
 }
 
+fn is_active_turn_state(s: u16) -> bool {
+    return (s == tui_widgets::TURN_QUEUED) || (s == tui_widgets::TURN_RUNNING) || (s == tui_widgets::TURN_AWAITING_APPROVAL) || (s == tui_widgets::TURN_AWAITING_INPUT) || (s == tui_widgets::TURN_CANCELLING);
+}
+
 pub fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms: u64) -> tui_widgets::Item? {
     w := rb.which();
     mut it := tui_widgets::Item::new(.Notice, block_id);
@@ -2062,13 +2066,18 @@ impl AppController {
         self.model.shell_menu_open = false;
         self.subscribe = session.copy();
         self.reset_view();
+        mut restored_state: u16 = tui_widgets::TURN_IDLE;
         for srow in &self.model.sessions {
             if srow.session_id == session {
                 self.model.header.title = srow.title.copy();
                 if srow.cwd.len() != 0 {
                     self.model.cwd = srow.cwd.copy();
                 }
+                restored_state = srow.state;
             }
+        }
+        if is_active_turn_state(restored_state) {
+            self.set_turn(0, restored_state);
         }
         if self.client != 0 {
             self.hydrate(self.client);
@@ -2821,8 +2830,7 @@ impl AppController {
     }
 
     pub fn turn_active(&self) -> bool {
-        s := self.turn_state;
-        return (s == tui_widgets::TURN_QUEUED) || (s == tui_widgets::TURN_RUNNING) || (s == tui_widgets::TURN_AWAITING_APPROVAL) || (s == tui_widgets::TURN_AWAITING_INPUT) || (s == tui_widgets::TURN_CANCELLING);
+        return is_active_turn_state(self.turn_state);
     }
 
     fn wall_ms(&self) -> u64 {
@@ -5181,6 +5189,15 @@ impl AppController {
             Some(sc) => { self.model.shells_count = sc; },
             None => {}
         }
+        if opt_bool(v, "turn_active") ?? false {
+            tst := (opt_u64(v, "turn_state") ?? tui_widgets::TURN_RUNNING.u64()).wrap_u16();
+            tid := opt_u64(v, "turn_id") ?? 0;
+            if self.turn_state == tui_widgets::TURN_IDLE {
+                self.set_turn(tid, if is_active_turn_state(tst) { tst } else { tui_widgets::TURN_RUNNING });
+            } else if self.turn_active() && (self.turn_id == 0) && (tid != 0) {
+                self.turn_id = tid;
+            }
+        }
         match opt_text(v, "billing_label") {
             Some(bl) => { self.model.billing_label = bl; },
             None => {}
@@ -6908,6 +6925,7 @@ impl AppController {
     }
 
     fn apply_summary(&mut self, capnp: &[u8]) {
+        mut adopt_state: u16 = tui_widgets::TURN_IDLE;
         {
             m := decode_message(.SessionSummary, capnp) ?? return;
             {
@@ -6924,10 +6942,17 @@ impl AppController {
                         cwd := s.cwd_bytes();
                         self.model.header.workspace = basename(cwd).copy();
                     }
+                    st := s.state().u16();
+                    if (self.turn_state == tui_widgets::TURN_IDLE) && is_active_turn_state(st) {
+                        adopt_state = st;
+                    }
                     self.state.dirty.mark(tui_state::DIRTY_STATUS);
                 }
                 self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
             }
+        }
+        if is_active_turn_state(adopt_state) {
+            self.set_turn(self.turn_id, adopt_state);
         }
     }
 
@@ -6938,9 +6963,11 @@ impl AppController {
             // L0 TurnStateChanged(Completed/Failed/Cancelled) can arrive before trailing L1 deltas;
             // never re-arm the spinner once the turn has already terminated.
             active := self.turn_active() || (self.turn_state == tui_widgets::TURN_IDLE);
+            mut bg_tool := false;
             match self.model.find_block(id) {
                 Some(i) => {
                     if self.model.items[i].kind == .Tool {
+                        bg_tool = !AppController::is_foreground_running_tool(&self.model.items[i]);
                         self.model.items[i].output.append(d.text_bytes());
                         self.model.items[i].touch();
                     } else {
@@ -6955,25 +6982,40 @@ impl AppController {
                     self.model.items.push(it);
                 }
             }
+            if active && !bg_tool && (self.turn_state == tui_widgets::TURN_IDLE) {
+                self.set_turn(self.turn_id, tui_widgets::TURN_RUNNING);
+            }
             if active {
                 self.state.set_streaming(true);
             }
             self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
         } else if op == borg_proto::DELTA_OP_REPLACE {
             if d.has_block() {
-                self.apply_block(&d.block(), id);
+                rb := d.block();
+                live_thinking := (rb.which() == borg_proto::RENDER_BLOCK_WHICH_THINKING) && !rb.thinking().collapsed() && !rb.thinking().has_duration_ms();
+                self.apply_block(&rb, id);
                 active := self.turn_active() || (self.turn_state == tui_widgets::TURN_IDLE);
                 match self.model.find_block(id) {
                     Some(i) => {
-                        if (self.model.items[i].kind == .Thinking) && (self.model.items[i].elapsed_ms == 0) && active {
+                        if live_thinking && active {
                             self.model.items[i].streaming = true;
                             self.model.items[i].touch();
+                            if self.turn_state == tui_widgets::TURN_IDLE {
+                                self.set_turn(self.turn_id, tui_widgets::TURN_RUNNING);
+                            }
                             self.state.set_streaming(true);
                         } else if (self.model.items[i].kind == .Assistant) && active {
                             self.model.items[i].streaming = true;
                             self.model.items[i].touch();
+                            if self.turn_state == tui_widgets::TURN_IDLE {
+                                self.set_turn(self.turn_id, tui_widgets::TURN_RUNNING);
+                            }
                             self.state.set_streaming(true);
                         } else if self.model.items[i].is_running() {
+                            fg_running := AppController::is_foreground_running_tool(&self.model.items[i]);
+                            if fg_running && (self.turn_state == tui_widgets::TURN_IDLE) {
+                                self.set_turn(self.turn_id, tui_widgets::TURN_RUNNING);
+                            }
                             self.state.set_streaming(true);
                         }
                     },
@@ -6985,6 +7027,10 @@ impl AppController {
                 Some(i) => {
                     self.model.items[i].status = d.tool_status().u16();
                     self.model.items[i].touch();
+                    fg_running := AppController::is_foreground_running_tool(&self.model.items[i]);
+                    if fg_running && (self.turn_state == tui_widgets::TURN_IDLE) {
+                        self.set_turn(self.turn_id, tui_widgets::TURN_RUNNING);
+                    }
                     self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
                 },
                 None => {}
@@ -7244,7 +7290,18 @@ impl AppController {
         m := borg_proto::Message::parse(bytes) ?? return false;
         m.validate(borg_proto::DESC_RENDER_BLOCK) ?? return false;
         rb := borg_proto::RenderBlock { s: m.root() };
+        live_thinking := (rb.which() == borg_proto::RENDER_BLOCK_WHICH_THINKING) && !rb.thinking().collapsed() && !rb.thinking().has_duration_ms();
         self.apply_block(&rb, block_id);
+        if live_thinking && self.turn_active() {
+            match self.model.find_block(block_id) {
+                Some(i) => {
+                    self.model.items[i].streaming = true;
+                    self.model.items[i].touch();
+                    self.state.set_streaming(true);
+                },
+                None => {}
+            }
+        }
         return true;
     }
 

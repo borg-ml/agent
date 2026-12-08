@@ -4014,6 +4014,16 @@ impl Daemon {
 
     // ---- subscriptions and snapshots -----------------------------------------------------------
 
+    fn send_turn_state(&mut self, i: u64, si: u64) {
+        raw := self.sessions[si].raw.copy();
+        state := self.sessions[si].state;
+        turn_id := self.sessions[si].turn.id;
+        payload := enc_turn_state(&raw, turn_id, state, b"") ?? u8[];
+        if payload.len() > 0 {
+            self.send(i, .TurnStateChanged, payload);
+        }
+    }
+
     fn subscribe(&mut self, i: u64, raw: &[u8], want_snapshot: bool, has_from: bool, from: u64) {
         si := self.find_session(raw) ?? return;
         if !self.conns[i].subscribed(raw) {
@@ -4023,6 +4033,7 @@ impl Daemon {
         base_epoch := self.epoch << 32;
         if !want_snapshot {
             if has_from && (from == cur) {
+                self.send_turn_state(i, si);
                 return;
             }
             mut reason := borg_proto::RESYNC_REASON_SEQ_GAP;
@@ -4079,6 +4090,7 @@ impl Daemon {
         }
         self.send(i, .SnapshotEnd, enc_snap_end(raw, snap, cur) ?? u8[]);
         self.send_team_snapshot(i, si);
+        self.send_turn_state(i, si);
     }
 
     // ---- the Cap'n Proto v2 command router -----------------------------------------------------
@@ -10458,9 +10470,15 @@ impl Daemon {
         mut context_used: u64 = 0;
         mut watches_count: u64 = 0;
         mut shells_count: u64 = 0;
+        mut turn_active := false;
+        mut turn_state: u16 = borg_proto::TURN_STATE_IDLE;
+        mut turn_id: u64 = 0;
         if has_si {
             s := &self.sessions[si_idx];
             context_used = if s.context_used > 0 { s.context_used } else { s.projector.total_tokens() };
+            turn_active = s.turn.active;
+            turn_state = s.state;
+            turn_id = s.turn.id;
             watches_count = self.watchers.list_watchers(Some(s.sid)).len();
             for sh in &s.bg_shells {
                 if !sh.done { shells_count += 1; }
@@ -10547,6 +10565,9 @@ impl Daemon {
             jm("context_max", jint(context_max)),
             jm("watches_count", jint(watches_count)),
             jm("shells_count", jint(shells_count)),
+            jm("turn_active", jbool(turn_active)),
+            jm("turn_state", jint(turn_state.u64())),
+            jm("turn_id", jint(turn_id)),
             jm("billing_label", jstr(billing_label.bytes())),
             jm("team", if has_si { self.team_roster_json(si_idx) } else { json::Value::Null })
         ])
