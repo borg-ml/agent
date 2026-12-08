@@ -1376,6 +1376,8 @@ class BorgTuiPtyTest(LiveCase):
         odir = self.root / "prov_openai"
         for sub in ("rt", "cfg", "data"):
             (odir / sub).mkdir(parents=True, exist_ok=True)
+        (odir / "cfg" / "borg" / "v2").mkdir(parents=True, exist_ok=True)
+        (odir / "cfg" / "borg" / "v2" / "agent.toml").write_text('permission_mode = "auto"\n')
         oenv = dict(
             self.env,
             OPENAI_API_KEY="sk-openai-mock-test",
@@ -1530,6 +1532,8 @@ class CodeModeImageUndoMigrateAcpTest(LiveCase):
             pdir = self.root / "img_undo"
             for sub in ("rt", "cfg", "data"):
                 (pdir / sub).mkdir(parents=True, exist_ok=True)
+            (pdir / "cfg" / "borg" / "v2").mkdir(parents=True, exist_ok=True)
+            (pdir / "cfg" / "borg" / "v2" / "agent.toml").write_text('permission_mode = "auto"\n')
             env = dict(self.env)
             env.pop("PWD", None)  # ensure borg uses fs::current_dir() / getcwd(2)
             env.update(

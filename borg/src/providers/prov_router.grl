@@ -1394,7 +1394,10 @@ fn acp_line(r: prov_acp::AcpError!string) -> NetError!string {
 }
 
 pub fn spawn_acp(argv: &string[], cwd: &[u8], vendor: prov_acp::Vendor) -> NetError!AcpProcess {
-    child := spawn_child(argv, cwd)?;
+    // The agent bills its own subscription login, never an inherited API key.
+    keys := ["GEMINI_API_KEY".to_string(), "GOOGLE_API_KEY".to_string()];
+    vals := ["".to_string(), "".to_string()];
+    child := spawn_child_env(argv, cwd, &keys, &vals)?;
     AcpProcess { child: child, client: prov_acp::AcpClient::new(vendor), raw_id: RAW_ID_BASE }
 }
 

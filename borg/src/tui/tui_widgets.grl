@@ -159,7 +159,9 @@ pub enum ItemKind: u8 {
     Error = 6,
     Image = 7,
     Notice = 8,
-    Checkpoint = 9
+    Checkpoint = 9,
+    // The session goal: `text` is the objective, `status` a `tui_render::GOAL_*`.
+    Goal = 10
 }
 
 // Plan item status, the `PlanItemStatus` values of borg_proto.
@@ -297,7 +299,12 @@ pub struct SessionRow {
     pub state: u16,
     pub unread: u32,
     pub pending: u32,
-    pub cwd: u8[]
+    pub cwd: u8[],
+    pub model: u8[],
+    pub updated_ms: u64,
+    pub prompt: u8[],
+    // The latest response, from `sessions.list` (summaries do not carry it).
+    pub response: u8[]
 }
 
 pub struct PairingView {
@@ -740,6 +747,9 @@ fn build_entries(m: &Model, width: u64, items: &mut u64[]) -> tui_render::Render
             for p in &it.plan {
                 e.steps.push(tui_render::PlanStepView { content: p.text.copy(), status: p.status });
             }
+        } else if k == .Goal {
+            e = tui_render::RenderEntry::new(.Goal, &it.text);
+            e.status = it.status;
         } else if k == .Error {
             e = tui_render::RenderEntry::new(.Error, &it.text);
             e.label = it.label.copy();
@@ -1354,6 +1364,17 @@ pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInp
                 if p.status == PLAN_COMPLETED {
                     i.plan_done += 1;
                 }
+            }
+            break;
+        }
+    }
+    k = m.items.len();
+    while k > 0 {
+        k -= 1;
+        if m.items[k].kind == .Goal {
+            g := m.items[k].status;
+            if g != tui_render::GOAL_COMPLETE {
+                i.goal_status = (if g == tui_render::GOAL_ACTIVE { "active" } else { "blocked" }).bytes().copy();
             }
             break;
         }
@@ -2058,15 +2079,14 @@ fn picker_anchor(lay: Layout) -> u16 {
 }
 
 // Where a picker may draw: popups above the composer, the palette and setting pickers over the
-// content column, Resume up to 140 wide (OG `composer_area_width`).
+// content column, Resume and the model menu over nearly the whole terminal.
 fn picker_bounds(lay: Layout, kind: tui_chrome::PickerKind) -> (u16, u16) {
     rows := lay.rows.u64();
     if (kind == .SlashComplete) || (kind == .FileMention) {
         return (sub(lay.composer_w.u64(), 4).max(4).u16(), picker_anchor(lay));
     }
-    if kind == .Resume {
-        w := if lay.launch { sub(lay.w.u64(), 6).max(1).min(140) } else { lay.w.u64().min(140) };
-        return (w.u16(), sub(rows, 4).min(22).max(6).min(rows).u16());
+    if (kind == .Resume) || (kind == .Model) {
+        return (sub(lay.cols.u64(), 4).max(4).u16(), sub(rows, 2).max(1).u16());
     }
     return (lay.w, sub(rows, 2).max(1).u16());
 }

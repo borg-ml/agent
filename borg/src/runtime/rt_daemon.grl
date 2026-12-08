@@ -479,7 +479,7 @@ pub fn default_config() -> DaemonConfig {
         workspace: cwd.text(),
         python: "python3".to_string(),
         worker_script: default_worker_script(),
-        permission: .Auto,
+        permission: .FullAccess,
         search_base: "".to_string(),
         cua_socket: "".to_string(),
         env: prov_types::Header[]
@@ -1138,7 +1138,9 @@ struct Session {
     // The effort the conversation's earlier Responses requests ran at (subscription caching).
     baseline_effort: string,
     // `model@effort` last selected on the session's ACP agent.
-    acp_model: string
+    acp_model: string,
+    // The default `agy` ACP agent was started with `--dangerously-skip-permissions`.
+    acp_full: bool
 }
 
 fn enc_summary(s: &Session) -> borg_proto::Status!u8[] {
@@ -1481,6 +1483,11 @@ fn goal_status_name(s: rt_subagents::GoalStatus) -> &'static str {
     }
 }
 
+// The transcript notice (code `goal`) of a goal change; clients read the status word after "Goal ".
+fn goal_text(g: &rt_subagents::Goal) -> u8[] {
+    return f"Goal {goal_status_name(g.status)}: {g.objective}".bytes().copy();
+}
+
 fn goal_json(g: &rt_subagents::Goal) -> json::Value {
     mut ms := json::Member[jm("goal_id", jstr(g.goal_id.format().bytes())), jm("objective", jstr(g.objective.bytes())), jm("status", jstr(goal_status_name(g.status).bytes())), jm("updated_ms", jint(g.updated_ms.wrap_u64()))];
     match &g.token_budget {
@@ -1783,7 +1790,7 @@ impl Daemon {
             };
         }
         if fc.borg.prefs.permission_mode.len() > 0 {
-            cfg.permission = permission_of(fc.borg.prefs.access_index(1));
+            cfg.permission = permission_of(fc.borg.prefs.access_index(0));
         }
         login := prov_login::LoginManager::new(env_of(&cfg), cfg.provider_base.bytes());
         data := cfg.data_dir.bytes().copy();
@@ -2250,7 +2257,8 @@ impl Daemon {
             ultrafast: ultrafast,
             access: access,
             baseline_effort: "".to_string(),
-            acp_model: "".to_string()
+            acp_model: "".to_string(),
+            acp_full: false
         }
     }
 
@@ -3303,6 +3311,11 @@ impl Daemon {
         self.commit_new(si, turn, b)
     }
 
+    fn goal_notice(&mut self, si: u64, g: &rt_subagents::Goal) {
+        turn := self.sessions[si].turn.id;
+        self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, &goal_text(g), b"goal");
+    }
+
     fn set_state(&mut self, si: u64, state: u16, detail: &[u8]) {
         self.sessions[si].state = state;
         sid := self.sessions[si].sid;
@@ -3693,9 +3706,17 @@ impl Daemon {
         }
         sid := self.sessions[si].sid;
         mut text := u8[];
+        mut kickoff := u8[];
         mut ok := true;
         if goal {
             ot := objective.text();
+            if (action == borg_proto::GOAL_ACTION_SET) && (ot.len() != 0) {
+                // The human's goal replaces an open one (the model's create_goal does not).
+                match self.goals.update_goal(&sid, .Complete, false) {
+                    g: rt_subagents::Goal => {},
+                    e: BorgError => {}
+                }
+            }
             res := if action == borg_proto::GOAL_ACTION_SET {
                 self.goals.create_goal(&sid, &ot, None)
             } else if action == borg_proto::GOAL_ACTION_PAUSE {
@@ -3707,7 +3728,11 @@ impl Daemon {
             };
             match res {
                 g: rt_subagents::Goal => {
-                    text = f"Goal ({g.status.u8()}): {g.objective}".bytes().copy();
+                    text = goal_text(&g);
+                    // Setting or resuming a goal works on it at once when the session is idle.
+                    if (g.status == .Active) && !self.sessions[si].turn.active {
+                        kickoff = f"Work on the session goal until it is complete; call update_goal when it is complete or blocked.\nGoal: {g.objective}".bytes().copy();
+                    }
                 },
                 e: BorgError => {
                     ok = false;
@@ -3732,6 +3757,9 @@ impl Daemon {
             self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, &text, code);
         }
         self.ack(i, &cmd, if ok { borg_proto::ACK_STATUS_ACCEPTED } else { borg_proto::ACK_STATUS_REJECTED }, r.seq.u64(), b"", 0, if ok { b"" } else { &text });
+        if kickoff.len() != 0 {
+            self.start_turn(si, &kickoff);
+        }
     }
 
     // SpawnSubagent: a child of the session (or of `parentAgentId`, one of its team's agents);
@@ -4151,18 +4179,26 @@ impl Daemon {
         }
     }
 
-    // Folds old history into a summary once the context nears the window. The static prefix (system
-    // prompt and tool schemas) is never touched, so the provider's prompt cache keeps hitting.
-    fn maybe_compact(&mut self, si: u64) {
+    // Folds old history into a summary once the context nears the window, or at once for a
+    // `manual` /compact; true when it compacted. The static prefix (system prompt and tool schemas)
+    // is never touched, so the provider's prompt cache keeps hitting.
+    fn compact(&mut self, si: u64, manual: bool) -> bool {
         if self.sessions[si].compaction.len() == 0 {
-            return;
+            return false;
         }
         total := self.sessions[si].projector.total_tokens();
         mut mgr := self.sessions[si].compaction.remove(0);
-        pressure := mgr.observe(total) ?? rt_context::Pressure::Nominal;
-        if pressure == .Nominal {
+        due := if manual {
+            match mgr.request(total) {
+                e: BorgError => false,
+                _ => true
+            }
+        } else {
+            (mgr.observe(total) ?? rt_context::Pressure::Nominal) != .Nominal
+        };
+        if !due {
             self.sessions[si].compaction.push(mgr);
-            return;
+            return false;
         }
         mut summary := "Earlier in this session the user asked:".to_string();
         for m in &self.sessions[si].projector.history {
@@ -4189,14 +4225,16 @@ impl Daemon {
                 if let Some(done) = c {
                     turn := self.sessions[si].turn.id;
                     self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, f"Compacted {done.dropped_count} earlier messages ({done.before_tokens} -> {done.after_tokens} tokens).".bytes(), rt_context::COMPACTION_NOTICE_CODE.bytes());
+                    return true;
                 }
             },
             e: BorgError => {}
         }
+        return false;
     }
 
     fn open_stream(&mut self, si: u64) {
-        self.maybe_compact(si);
+        self.compact(si, false);
         match self.build_http(si) {
             pair: (prov_router::Family, prov_types::HttpRequest) => {
                 (family, http) := pair;
@@ -5785,6 +5823,64 @@ impl Daemon {
         }
     }
 
+    // The TUI's `/compact`, `/goal`, `/plan` and `/team` on session `si`.
+    fn session_rpc(&mut self, si: u64, method: &[u8], params: &json::Value) -> DaemonError!json::Value {
+        if method == b"session.compact" {
+            if self.sessions[si].turn.active {
+                return derr(b"wait for the current turn to finish");
+            }
+            return jobj(json::Member[jm("compacted", jbool(self.compact(si, true)))]);
+        }
+        if method == b"goal.get" {
+            return self.team_call(si, b"get_goal", params);
+        }
+        if method == b"plan.get" {
+            return self.team_call(si, b"get_plan", params);
+        }
+        if method == b"plan.add" {
+            content := jget_str(params, b"content");
+            if content.len() == 0 {
+                return derr(b"empty plan item");
+            }
+            sid := self.sessions[si].sid;
+            p := match self.goals.get_plan(&sid) {
+                x: rt_subagents::PlanSnapshot => x,
+                e: BorgError => {
+                    return berr("plan", &e);
+                }
+            };
+            mut items := rt_subagents::PlanItemInput[];
+            for it in &p.items {
+                items.push(rt_subagents::PlanItemInput { id: Some(it.id), content: it.content.to_string(), status: it.status });
+            }
+            items.push(rt_subagents::PlanItemInput { id: None, content: content, status: .Pending });
+            match self.goals.update_plan(&sid, &items, Some(p.revision)) {
+                snap: rt_subagents::PlanSnapshot => {
+                    return plan_json(&snap);
+                },
+                err: rt_subagents::PlanError => {
+                    return derr(b"plan update refused (stale revision or content over 500 characters)");
+                }
+            }
+        }
+        if method == b"team.broadcast" {
+            body := jget_str(params, b"text");
+            if body.len() == 0 {
+                return derr(b"empty message");
+            }
+            raw := self.sessions[si].raw.copy();
+            mut sent: u64 = 0;
+            for ci in self.sessions.len() {
+                if (self.sessions[ci].parent == raw) && self.sessions[ci].turn.active {
+                    self.team_send(si, ci, body.bytes(), true, true)?;
+                    sent += 1;
+                }
+            }
+            return jobj(json::Member[jm("sent", jint(sent))]);
+        }
+        return derr(b"unknown method");
+    }
+
     fn team_call(&mut self, si: u64, name: &[u8], args: &json::Value) -> DaemonError!json::Value {
         sid := self.sessions[si].sid;
         if name == b"spawn_agent" {
@@ -5872,6 +5968,7 @@ impl Daemon {
                     return berr("goal", &e);
                 }
             };
+            self.goal_notice(si, &g);
             return jobj(json::Member[jm("goal", goal_json(&g))]);
         }
         if name == b"update_goal" {
@@ -5891,6 +5988,7 @@ impl Daemon {
                     return berr("goal", &e);
                 }
             };
+            self.goal_notice(si, &g);
             return jobj(json::Member[jm("goal", goal_json(&g))]);
         }
         if name == b"get_plan" {
@@ -6156,11 +6254,24 @@ impl Daemon {
     // ---- ACP agents (Gemini / Antigravity) -----------------------------------------------------
 
     fn acp_prompt(&mut self, si: u64, text: &[u8]) -> DaemonError!() {
-        if self.cfg.acp_cmd.len() == 0 {
-            return derr(b"no --acp-cmd configured for ACP sessions");
+        // Without `--acp-cmd` the agent is Antigravity's `agy`, whose permission flag is fixed at
+        // spawn: an access change restarts it.
+        full := self.sessions[si].access == .FullAccess;
+        default_cmd := self.cfg.acp_cmd.len() == 0;
+        if default_cmd && (self.sessions[si].acp.len() > 0) && (self.sessions[si].acp_full != full) {
+            mut old := self.sessions[si].acp.remove(0);
+            old.close();
         }
         if self.sessions[si].acp.len() == 0 {
             mut argv := string[];
+            if default_cmd {
+                argv.push("agy".to_string());
+                argv.push("acp".to_string());
+                argv.push("--sandbox".to_string());
+                if full {
+                    argv.push("--dangerously-skip-permissions".to_string());
+                }
+            }
             for part in self.cfg.acp_cmd.bytes().split_byte(32) {
                 if part.len() > 0 {
                     argv.push(part.text());
@@ -6183,6 +6294,8 @@ impl Daemon {
                 _ => {}
             }
             self.sessions[si].acp.push(proc);
+            self.sessions[si].acp_full = full;
+            self.sessions[si].acp_model = "".to_string();
         }
         mut proc := self.sessions[si].acp.remove(0);
         // ACP agents take the effort folded into the model id (`gemini-4-neon` + `high`).
@@ -6585,6 +6698,10 @@ impl Daemon {
         if method == b"device.revoke" {
             self.revoke_device(jget_str(params, b"device_id").bytes())?;
             return jobj(json::Member[jm("ok", jbool(true))]);
+        }
+        if (method == b"session.compact") || method.starts_with(b"goal.") || method.starts_with(b"plan.") || (method == b"team.broadcast") {
+            si := self.param_session(params) ?? return derr(b"unknown session");
+            return self.session_rpc(si, method, params);
         }
         if method == b"extensions.list" {
             return self.extensions_json();

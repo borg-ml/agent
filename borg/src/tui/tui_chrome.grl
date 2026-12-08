@@ -34,10 +34,6 @@ fn sub(a: u64, b: u64) -> u64 {
     return 0;
 }
 
-fn spaces(n: u64) -> u8[] {
-    return u8[32; n];
-}
-
 fn bytes_of(s: &[u8]) -> u8[] {
     return s.copy();
 }
@@ -70,16 +66,6 @@ pub fn fit_width(s: &[u8], w: u64) -> u8[] {
         i += d.len;
     }
     out.append("…");
-    return out;
-}
-
-// `s` padded with spaces (or cut) to exactly `w` cells.
-pub fn pad_to(s: &[u8], w: u64) -> u8[] {
-    mut out := fit_width(s, w);
-    tw := tui_term::text_width(&out);
-    if tw < w {
-        out.append(&spaces(w - tw));
-    }
     return out;
 }
 
@@ -339,12 +325,33 @@ pub fn responsive_launch_width(cols: u16) -> u16 {
     return w.max(1).u16();
 }
 
-// OG `resume_left_width`.
+// OG `resume_left_width`, allowed wider in the near-fullscreen modal so titles stay readable.
 pub fn resume_left_width(width: u64) -> u64 {
-    return (width * 2 / 5).max(28).min(44);
+    return (width * 2 / 5).max(28).min(56);
 }
 
 pub const RESUME_TWO_PANE_MIN_COLS: u16 = 104;
+
+// How long before `now_ms` the epoch-ms `ms` was: `just now`, `5m ago`, `3h ago`, `2d ago`.
+pub fn time_ago(ms: u64, now_ms: u64) -> u8[] {
+    secs := sub(now_ms, ms) / 1000;
+    if secs < 60 {
+        return bytes_of("just now");
+    }
+    mut out := u8[];
+    if secs < 3600 {
+        out = dec(secs / 60);
+        out.append("m");
+    } else if secs < 86400 {
+        out = dec(secs / 3600);
+        out.append("h");
+    } else {
+        out = dec(secs / 86400);
+        out.append("d");
+    }
+    out.append(" ago");
+    return out;
+}
 
 // `/home/u/agent` -> `~/agent`; the home itself is `~`; anything else is unchanged.
 pub fn shorten_home(path: &[u8], home: &[u8]) -> u8[] {
@@ -397,7 +404,6 @@ pub struct PickerOption {
     pub shortcut: u8[],
     pub category: u8[],
     pub preview: u8[],
-    pub pinned: bool,
     pub current: bool,
     pub disabled: bool
 }
@@ -411,7 +417,6 @@ impl PickerOption {
             shortcut: u8[],
             category: u8[],
             preview: u8[],
-            pinned: false,
             current: false,
             disabled: false
         };
@@ -455,6 +460,8 @@ pub struct PickerState {
     pub scroll: u64,
     pub hovered: u64?,
     pub hits: PickerHit[],
+    // The panel drawn last; a click inside it never dismisses the picker.
+    pub frame: PickerHit,
     // List rows visible in the last draw (the PgUp/PgDn step).
     pub page_rows: u64,
     pub two_pane: bool
@@ -477,6 +484,7 @@ impl PickerState {
             scroll: 0,
             hovered: None,
             hits: PickerHit[],
+            frame: PickerHit { x: 0, y: 0, w: 0, h: 0, option_idx: NO_OPTION },
             page_rows: 8,
             two_pane: false
         };
@@ -497,6 +505,11 @@ impl PickerState {
         }
         if self.kind == .SlashComplete {
             return starts_with_ci(&o.id, q);
+        }
+        if self.kind == .Resume {
+            // A preview is long enough to fuzzy-match nearly anything: ids, workspaces and
+            // responses match as substrings.
+            return fuzzy_matches(&o.label, q) || find_from(&o.id, q, 0, false).is_some() || find_from(&o.detail, q, 0, false).is_some() || find_from(&o.preview, q, 0, false).is_some();
         }
         if fuzzy_matches(&o.label, q) || fuzzy_matches(&o.id, q) || fuzzy_matches(&o.category, q) {
             return true;
@@ -524,6 +537,19 @@ impl PickerState {
                 }
             },
             None => {}
+        }
+    }
+
+    // Swaps in fresh options (a newer session list), keeping the filter and the selected id.
+    pub fn replace_options(&mut self, options: PickerOption[]) {
+        keep := self.selected_id();
+        self.options = options;
+        self.filtered.clear();
+        self.refilter();
+        for pos in self.filtered.len() {
+            if self.options[self.filtered[pos]].id == keep {
+                self.selected = pos;
+            }
         }
     }
 
@@ -669,6 +695,11 @@ impl PickerState {
             Some(x) => { return x; },
             None => { return NO_OPTION; }
         }
+    }
+
+    pub fn inside(&self, x: u16, y: u16) -> bool {
+        f := &self.frame;
+        return (x >= f.x) && (x.u64() < f.x.u64() + f.w.u64()) && (y >= f.y) && (y.u64() < f.y.u64() + f.h.u64());
     }
 
     pub fn hit_test(&self, x: u16, y: u16) -> u64? {
@@ -850,6 +881,7 @@ pub fn slash_commands() -> PickerOption[] {
     cmd(&mut v, "/effort", "choose reasoning effort", "");
     cmd(&mut v, "/access", "choose approvals and sandbox access", "");
     cmd(&mut v, "/fast", "choose a speed tier the model offers", "");
+    cmd(&mut v, "/ultrafast", "ultrafast tier, where the model offers it; on|off", "");
     cmd(&mut v, "/dir", "start a new session in another directory", "");
     cmd(&mut v, "/cd", "alias for /dir", "");
     cmd(&mut v, "/find", "find text in this thread", "");
@@ -863,14 +895,17 @@ pub fn slash_commands() -> PickerOption[] {
     cmd(&mut v, "/agents", "view and steer subagents", "");
     cmd(&mut v, "/mcp", "view MCP servers and tools", "");
     cmd(&mut v, "/lsp", "view language server support", "");
+    cmd(&mut v, "/extensions", "view the live Blu extension runtime", "");
     cmd(&mut v, "/remote", "share this chat in Borg Remote", "");
     cmd(&mut v, "/pair", "pair a phone or another machine", "");
     cmd(&mut v, "/dictation", "start or stop local dictation", "");
     cmd(&mut v, "/doctor", "diagnose providers, daemon and terminal", "");
     cmd(&mut v, "/usage", "view account limits and session usage", "");
     cmd(&mut v, "/login", "switch subscription / API key billing", "");
+    cmd(&mut v, "/connect", "manage provider connections", "");
     cmd(&mut v, "/queue", "send after the current turn finishes", "");
     cmd(&mut v, "/steer", "send now and redirect the current turn", "");
+    cmd(&mut v, "/team", "view subagents, or steer the running ones", "");
     cmd(&mut v, "/interrupt", "interrupt the current turn", "");
     cmd(&mut v, "/quit", "close this view; active work continues", "");
     cmd(&mut v, "/exit", "alias for /quit", "");
@@ -915,7 +950,7 @@ pub fn command_palette_options() -> PickerOption[] {
         v[i].category = bytes_of("Commands");
     }
     for o in &keybinding_reference() {
-        v.push(PickerOption { id: o.id.copy(), label: o.label.copy(), detail: o.detail.copy(), shortcut: o.shortcut.copy(), category: o.category.copy(), preview: u8[], pinned: false, current: false, disabled: false });
+        v.push(PickerOption { id: o.id.copy(), label: o.label.copy(), detail: o.detail.copy(), shortcut: o.shortcut.copy(), category: o.category.copy(), preview: u8[], current: false, disabled: false });
     }
     return v;
 }
@@ -1630,7 +1665,12 @@ fn draw_option_row(grid: &mut tui_term::CellGrid, p: &PickerState, option: u64, 
         badge_w += 2;
     }
     avail := sub(right, cx + badge_w + 1);
-    mut lab_w := tui_term::text_width(&o.label).min(avail);
+    // Resume keeps its right-aligned metadata (up to half the row) and shortens the title.
+    mut keep: u64 = 0;
+    if (p.kind == .Resume) && (o.detail.len() > 0) {
+        keep = (tui_term::text_width(&o.detail) + 3).min(avail / 2);
+    }
+    mut lab_w := tui_term::text_width(&o.label).min(sub(avail, keep));
     if (label_w > 2) && (o.detail.len() > 0) {
         lab_w = lab_w.min(label_w - 2);
     }
@@ -1640,8 +1680,12 @@ fn draw_option_row(grid: &mut tui_term::CellGrid, p: &PickerState, option: u64, 
         dx = dx.max(cx + label_w);
     }
     if (o.detail.len() > 0) && (dx + 2 < right) {
-        dw := sub(right, dx + badge_w + 1);
-        grid.put_text(dx.u16(), y.u16(), right.u16(), &fit_width(&o.detail, dw), detail_style);
+        dw := sub(right, dx + badge_w + 2);
+        detail := fit_width(&o.detail, dw);
+        if (p.kind == .Model) || (p.kind == .Resume) {
+            dx = sub(right, badge_w + 2 + tui_term::text_width(&detail));
+        }
+        grid.put_text(dx.u16(), y.u16(), right.u16(), &detail, detail_style);
     }
     mut bx := sub(right, badge_w + 1);
     if o.shortcut.len() > 0 {
@@ -1715,9 +1759,11 @@ fn label_column(p: &PickerState, cap: u64) -> u64 {
 
 // Draws `picker` and returns its row hitboxes (also kept in `picker.hits`). `anchor_y` is the
 // composer's top row: slash and `@` popups sit directly above it, the other pickers anchor above
-// it in a chat and center on the launch screen; the palette and Resume always center.
+// it in a chat and center on the launch screen; the palette, Resume and the model menu always
+// center.
 pub fn draw_picker(grid: &mut tui_term::CellGrid, picker: &mut PickerState, anchor_y: u16, max_w: u16, max_h: u16, is_launch: bool) -> PickerHit[] {
     picker.hits.clear();
+    picker.frame.w = 0;
     cols := grid.cols().u64();
     rows := grid.rows().u64();
     mw := max_w.u64().min(cols);
@@ -1732,6 +1778,8 @@ pub fn draw_picker(grid: &mut tui_term::CellGrid, picker: &mut PickerState, anch
         draw_palette(grid, picker, mw, mh);
     } else if k == .Resume {
         draw_resume(grid, picker, mw, mh);
+    } else if k == .Model {
+        draw_model_menu(grid, picker, mw, mh);
     } else {
         draw_panel(grid, picker, anchor_y.u64(), mw, mh, is_launch);
     }
@@ -1753,7 +1801,7 @@ fn draw_popup(grid: &mut tui_term::CellGrid, p: &mut PickerState, anchor_y: u64,
     x := (cols - w) / 2;
     y := anchor_y - h;
     bg := tui_term::COMMAND_PANEL_BG;
-    grid.fill(x.u16(), y.u16(), w.u16(), h.u16(), st(tui_term::RESET, bg, 0));
+    fill_panel(grid, p, x, y, w, h, bg);
     lw := label_column(p, w / 2);
     draw_list(grid, p, &rows, x, y, w, h, lw, w, bg);
 }
@@ -1769,9 +1817,20 @@ fn draw_palette(grid: &mut tui_term::CellGrid, p: &mut PickerState, max_w: u64, 
     x := (cols - w) / 2;
     y := (rows_n - h) / 2;
     bg := tui_term::COMMAND_PANEL_BG;
-    grid.fill(x.u16(), y.u16(), w.u16(), h.u16(), st(tui_term::RESET, bg, 0));
+    fill_panel(grid, p, x, y, w, h, bg);
+    draw_modal_head(grid, p, x, y, w, h, "Type a command or keybinding…", bg);
+    content_h := sub(h, 4);
+    if content_h == 0 {
+        return;
+    }
+    lw := label_column(p, 18);
+    draw_list(grid, p, &rows, x + 1, y + 3, sub(w, 2), content_h, lw, sub(w, 2), bg);
+}
+
+// Title row (with `Esc close` on the right) and the filter input with its cursor below it.
+fn draw_modal_head(grid: &mut tui_term::CellGrid, p: &PickerState, x: u64, y: u64, w: u64, h: u64, placeholder: &[u8], bg: tui_term::Color) {
     right := x + w;
-    grid.put_text((x + 2).u16(), y.u16(), right.u16(), "Command palette", st(tui_term::WHITE, bg, tui_term::ATTR_BOLD));
+    grid.put_text((x + 2).u16(), y.u16(), right.u16(), &fit_width(&p.title, sub(w, 4)), st(tui_term::WHITE, bg, tui_term::ATTR_BOLD));
     esc := "Esc close";
     if w > 30 {
         grid.put_text((right - tui_term::text_width(esc) - 2).u16(), y.u16(), right.u16(), esc, st(tui_term::DARK_GRAY, bg, 0));
@@ -1784,18 +1843,49 @@ fn draw_palette(grid: &mut tui_term::CellGrid, p: &mut PickerState, max_w: u64, 
     fill_row(grid, x + 1, iy, sub(w, 2), ibg);
     mut cx := grid.put_text((x + 2).u16(), iy.u16(), (right - 1).u16(), "› ", st(tui_term::BORG_ORANGE, ibg, tui_term::ATTR_BOLD)).u64();
     if p.filter.len() == 0 {
-        grid.put_text(cx.u16(), iy.u16(), (right - 1).u16(), "Type a command or keybinding…", st(tui_term::DARK_GRAY, ibg, 0));
+        grid.put_text(cx.u16(), iy.u16(), (right - 1).u16(), placeholder, st(tui_term::DARK_GRAY, ibg, 0));
     } else {
         q := fit_width(&p.filter, sub(right, cx + 2));
         cx = grid.put_text(cx.u16(), iy.u16(), (right - 1).u16(), &q, st(tui_term::WHITE, ibg, 0)).u64();
     }
     grid.next.cursor = tui_term::CursorState { x: cx.min(right - 2).u16(), y: iy.u16(), visible: true };
+}
+
+// The model menu: a near-fullscreen modal with the palette's head, provider sections with
+// right-aligned metadata, and a key hint row that also shows the scroll position.
+fn draw_model_menu(grid: &mut tui_term::CellGrid, p: &mut PickerState, w: u64, h: u64) {
+    x := (grid.cols().u64() - w) / 2;
+    y := (grid.rows().u64() - h) / 2;
+    bg := tui_term::COMMAND_PANEL_BG;
+    fill_panel(grid, p, x, y, w, h, bg);
+    draw_modal_head(grid, p, x, y, w, h, "Type to filter models or providers…", bg);
     content_h := sub(h, 4);
     if content_h == 0 {
         return;
     }
-    lw := label_column(p, 18);
+    rows := p.display_rows();
+    lw := label_column(p, w / 2);
     draw_list(grid, p, &rows, x + 1, y + 3, sub(w, 2), content_h, lw, sub(w, 2), bg);
+    draw_modal_foot(grid, p, x, y + h - 1, w, "↑↓ move · Enter choose · Esc close", rows.len(), content_h, bg);
+}
+
+// The key hint row of a near-fullscreen modal, with `first–last of total` once the list scrolls.
+fn draw_modal_foot(grid: &mut tui_term::CellGrid, p: &PickerState, x: u64, y: u64, w: u64, hint: &[u8], total: u64, content_h: u64, bg: tui_term::Color) {
+    right := x + w;
+    grid.put_text((x + 2).u16(), y.u16(), right.u16(), &fit_width(hint, sub(w, 4)), st(tui_term::DARK_GRAY, bg, 0));
+    if total > content_h {
+        mut pos := dec(p.scroll + 1);
+        pos.append("–");
+        pos.append(&dec((p.scroll + content_h).min(total)));
+        pos.append(" of ");
+        pos.append(&dec(total));
+        grid.put_text(sub(right, tui_term::text_width(&pos) + 2).u16(), y.u16(), right.u16(), &pos, st(tui_term::GRAY, bg, 0));
+    }
+}
+
+fn fill_panel(grid: &mut tui_term::CellGrid, p: &mut PickerState, x: u64, y: u64, w: u64, h: u64, bg: tui_term::Color) {
+    grid.fill(x.u16(), y.u16(), w.u16(), h.u16(), st(tui_term::RESET, bg, 0));
+    p.frame = PickerHit { x: x.u16(), y: y.u16(), w: w.u16(), h: h.u16(), option_idx: NO_OPTION };
 }
 
 // Generic setting pickers: `> Title` header and numbered rows; above the composer in a chat.
@@ -1811,7 +1901,7 @@ fn draw_panel(grid: &mut tui_term::CellGrid, p: &mut PickerState, anchor_y: u64,
         y = anchor_y - h;
     }
     bg := tui_term::COMMAND_PANEL_BG;
-    grid.fill(x.u16(), y.u16(), w.u16(), h.u16(), st(tui_term::RESET, bg, 0));
+    fill_panel(grid, p, x, y, w, h, bg);
     grid.put_text((x + 1).u16(), y.u16(), (x + w).u16(), &fit_width(&p.header(), sub(w, 2)), st(tui_term::WHITE, bg, tui_term::ATTR_BOLD));
     content_h := sub(h, 2);
     if content_h == 0 {
@@ -1821,58 +1911,51 @@ fn draw_panel(grid: &mut tui_term::CellGrid, p: &mut PickerState, anchor_y: u64,
     draw_list(grid, p, &rows, x, y + 1, w, content_h, lw, w, bg);
 }
 
-// Resume: two panes (sessions | latest response preview) on terminals at least
-// RESUME_TWO_PANE_MIN_COLS wide; a single list with inline details below that, so a vertical
-// half-screen never squeezes the preview.
-fn draw_resume(grid: &mut tui_term::CellGrid, p: &mut PickerState, max_w: u64, max_h: u64) {
-    cols := grid.cols().u64();
-    rows_n := grid.rows().u64();
-    w := max_w;
-    h := max_h;
-    x := (cols - w) / 2;
-    y := (rows_n - h) / 2;
+// Resume: a near-fullscreen modal with the palette's head and hint row. Terminals at least
+// RESUME_TWO_PANE_MIN_COLS wide split it into the session list and the selected session's preview
+// (title, metadata, latest response); narrower ones keep one list whose rows carry the metadata.
+fn draw_resume(grid: &mut tui_term::CellGrid, p: &mut PickerState, w: u64, h: u64) {
+    x := (grid.cols().u64() - w) / 2;
+    y := (grid.rows().u64() - h) / 2;
     bg := tui_term::COMMAND_PANEL_BG;
-    grid.fill(x.u16(), y.u16(), w.u16(), h.u16(), st(tui_term::RESET, bg, 0));
-    rows := p.display_rows();
-    p.two_pane = cols >= RESUME_TWO_PANE_MIN_COLS.u64();
-    inner := sub(w, 2);
-    if !p.two_pane {
-        grid.put_text((x + 1).u16(), y.u16(), (x + w).u16(), &fit_width(&p.header(), inner), st(tui_term::WHITE, bg, tui_term::ATTR_BOLD));
-        content_h := sub(h, 1);
-        if content_h > 0 {
-            lw := label_column(p, w / 2);
-            draw_list(grid, p, &rows, x, y + 1, w, content_h, lw, w, bg);
-        }
-        return;
-    }
-    left_w := resume_left_width(sub(w, 4));
-    sep_x := x + 1 + left_w;
-    right_x := sep_x + 3;
-    right_w := sub(x + w, right_x + 1).max(1);
-    grid.put_text((x + 1).u16(), y.u16(), sep_x.u16(), &pad_to(&p.header(), sub(left_w, 1)), st(tui_term::WHITE, bg, tui_term::ATTR_BOLD));
-    for r in h {
-        grid.put_text((sep_x + 1).u16(), (y + r).u16(), (sep_x + 2).u16(), "│", st(tui_term::DARK_GRAY, bg, 0));
-    }
-    grid.put_text(right_x.u16(), y.u16(), (x + w).u16(), &fit_width("Latest response · PgUp/PgDn older", right_w), st(tui_term::BORG_ORANGE, bg, tui_term::ATTR_BOLD));
-    content_h := sub(h, 1);
+    fill_panel(grid, p, x, y, w, h, bg);
+    draw_modal_head(grid, p, x, y, w, h, "Filter sessions by title, workspace, or id…", bg);
+    p.two_pane = grid.cols() >= RESUME_TWO_PANE_MIN_COLS;
+    content_h := sub(h, 4);
     if content_h == 0 {
         return;
     }
-    draw_list(grid, p, &rows, x, y + 1, left_w + 1, content_h, 0, left_w + 1, bg);
-    mut preview := bytes_of("No matching session");
-    match p.selected_option() {
-        Some(i) => {
-            if p.options[i].preview.len() > 0 {
-                preview = p.options[i].preview.copy();
-            } else if p.options[i].detail.len() > 0 {
-                preview = p.options[i].detail.copy();
-            }
-        },
-        None => {}
+    rows := p.display_rows();
+    top := y + 3;
+    if !p.two_pane {
+        draw_list(grid, p, &rows, x + 1, top, sub(w, 2), content_h, 0, sub(w, 2), bg);
+    } else {
+        left_w := resume_left_width(sub(w, 4));
+        draw_list(grid, p, &rows, x + 1, top, left_w, content_h, 0, left_w, bg);
+        sep_x := x + 2 + left_w;
+        for r in content_h {
+            grid.put_text(sep_x.u16(), (top + r).u16(), (sep_x + 1).u16(), "│", st(tui_term::SETTINGS_RULE, bg, 0));
+        }
+        draw_resume_preview(grid, p, sep_x + 2, top, sub(x + w, sep_x + 4), content_h, bg);
     }
-    rendered := tui_markdown::render_markdown(&preview, right_w, tui_term::fg(tui_term::WHITE), false);
-    for r in rendered.lines.len().min(content_h) {
-        draw_spans(grid, right_x, y + 1 + r, right_x + right_w, &rendered.lines[r].spans, bg);
+    draw_modal_foot(grid, p, x, y + h - 1, w, "↑↓ move · Enter resume · PgUp/PgDn older · Esc close", rows.len(), content_h, bg);
+}
+
+// The selected session's title, its metadata row and its markdown preview.
+fn draw_resume_preview(grid: &mut tui_term::CellGrid, p: &PickerState, x: u64, y: u64, w: u64, h: u64, bg: tui_term::Color) {
+    right := x + w;
+    if p.selected_option().is_none() {
+        grid.put_text(x.u16(), y.u16(), right.u16(), &fit_width("No matching session", w), st(tui_term::DARK_GRAY, bg, 0));
+        return;
+    }
+    o := &p.options[p.selected_option() ?? 0];
+    grid.put_text(x.u16(), y.u16(), right.u16(), &fit_width(&o.label, w), st(tui_term::WHITE, bg, tui_term::ATTR_BOLD));
+    if h > 1 {
+        grid.put_text(x.u16(), (y + 1).u16(), right.u16(), &fit_width(&o.detail, w), st(tui_term::GRAY, bg, 0));
+    }
+    rendered := tui_markdown::render_markdown(&o.preview, w, tui_term::fg(tui_term::WHITE), false);
+    for r in rendered.lines.len().min(sub(h, 3)) {
+        draw_spans(grid, x, y + 3 + r, right, &rendered.lines[r].spans, bg);
     }
 }
 

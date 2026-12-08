@@ -653,7 +653,9 @@ fn test_tools(t: &mut Tally) {
     mut prov := child;
     notes := f"{root}/ws/notes.txt";
     fs::write(notes.bytes(), b"original\n") ?? ();
-    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, &url))!;
+    mut cfg := daemon_cfg(&root, &url);
+    cfg.permission = .Auto;
+    mut d := rt_daemon::Daemon::start(cfg)!;
     mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
     c.start();
     check(t, spin_until_ready(&mut c, &mut d, 10000), "tools: client online");
@@ -1225,6 +1227,7 @@ fn test_relay_pairing(t: &mut Tally) {
     mut cfg := daemon_cfg(&root, &url);
     cfg.relay_url = relay_url.bytes().text();
     cfg.relay_ca = ca.bytes().text();
+    cfg.permission = .Auto;
     mut d := rt_daemon::Daemon::start(cfg)!;
     mut deadline := now() + 10000;
     while !d.relay_online() && (now() < deadline) {

@@ -133,7 +133,7 @@ fn lane_keys(lane: u64, kind: AccountKind) -> bool {
 }
 
 // Connected by signing in with a browser.
-fn lane_signs_in(lane: u64) -> bool {
+pub fn lane_signs_in(lane: u64) -> bool {
     return (lane <= LANE_GEMINI) || (lane == LANE_GROK) || (lane == LANE_MUSE);
 }
 
@@ -387,7 +387,8 @@ impl SettingsValues {
             ultrafast: false,
             fast_offered: false,
             ultrafast_offered: false,
-            access: NONE,
+            // borgd's default until its settings arrive.
+            access: 0,
             response_language: 0,
             steer_active: true,
             commit: HelperModelView { spec: u8[], efforts: u8[][], effort_optional: false },

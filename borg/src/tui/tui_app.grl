@@ -144,6 +144,18 @@ pub fn encode_steer_turn(cmd_id: &[u8], session: &[u8], turn_id: u64, text: &[u8
     return finish(&mut b, .SteerTurn);
 }
 
+pub fn encode_control_goal(cmd_id: &[u8], session: &[u8], action: u16, objective: &[u8]) -> borg_proto::Status!u8[] {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::ControlGoalBuilder::init_root(&mut b)?;
+    r.set_client_cmd_id(&mut b, cmd_id)?;
+    r.set_session_id(&mut b, session)?;
+    r.set_action(&mut b, borg_proto::GoalAction(action))?;
+    if objective.len() != 0 {
+        r.set_objective(&mut b, objective)?;
+    }
+    return finish(&mut b, .ControlGoal);
+}
+
 pub fn encode_cancel_turn(cmd_id: &[u8], session: &[u8], turn_id: u64?) -> borg_proto::Status!u8[] {
     mut b := borg_proto::Builder::new();
     r := borg_proto::CancelTurnBuilder::init_root(&mut b)?;
@@ -325,6 +337,18 @@ pub enum BlockEffect: u8 {
     Dictation = 4
 }
 
+// borgd's goal notice, "Goal <status>: <objective>", as the Goal card.
+fn goal_item(block_id: u64, text: &[u8]) -> tui_widgets::Item {
+    mut it := tui_widgets::Item::new(.Goal, block_id);
+    it.text = text.copy();
+    if let Some(i) = text.find(": ") {
+        head := text[0..i];
+        it.text = text[i + 2..text.len()].copy();
+        it.status = if head == "Goal complete" { tui_render::GOAL_COMPLETE } else if head == "Goal blocked" { tui_render::GOAL_BLOCKED } else { tui_render::GOAL_ACTIVE };
+    }
+    return it;
+}
+
 pub fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms: u64) -> tui_widgets::Item? {
     w := rb.which();
     mut it := tui_widgets::Item::new(.Notice, block_id);
@@ -396,6 +420,8 @@ pub fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms:
         level := n.level().u16();
         if n.code_bytes() == "user_prompt" {
             it = tui_widgets::Item::message(.User, block_id, n.text_bytes());
+        } else if n.code_bytes() == "goal" {
+            it = goal_item(block_id, n.text_bytes());
         } else {
             if level == 2 {
                 it = tui_widgets::Item::new(.Error, block_id);
@@ -424,6 +450,8 @@ pub const CONTROL_EXTENSION: string = "borg.control";
 pub const LOGIN_POLL_MS: u64 = 400;
 
 // What the model picker chooses: the session's model, the default model, or a helper's.
+const GOAL_USAGE: string = "Usage: /goal <objective> · /goal pause · /goal resume · /goal clear";
+
 const PICK_SESSION: u8 = 0;
 const PICK_DEFAULT: u8 = 1;
 const PICK_COMMIT: u8 = 2;
@@ -539,6 +567,9 @@ fn object_text(v: &json::Value, key: &[u8]) -> u8[] {
 // unknown.
 fn lane_index(name: &[u8]) -> u64 {
     want := name.trim().to_lower();
+    if want == "codex" {
+        return tui_settings::LANE_CODEX;
+    }
     for i in tui_settings::LANES {
         if (tui_settings::lane_id(i).bytes() == want[..]) || (tui_settings::lane_label(i).bytes().to_lower() == want) {
             return i;
@@ -993,11 +1024,46 @@ const NO_SHAPE: u64 = 255;
 // Models offered beside what borgd reports and the custom providers' models.
 pub fn frontier_models() -> u8[][] {
     mut out := u8[][];
-    for m in ["claude-opus-5-5", "claude-sonnet-4-6", "claude-haiku-4-5", "gpt-6.1-sol", "gpt-5.4", "gemini-4-neon", "gemini-3.5-pro"] {
+    for m in ["claude-opus-5-5", "claude-sonnet-4-6", "claude-haiku-4-5", "gpt-6.1-sol", "gpt-5.4", "gpt-5.4-mini", "gemini-4-neon", "gemini-3.5-pro", "gemini-3.5-flash"] {
         out.push(m.bytes().copy());
     }
     return out;
 }
+fn provider_name(p: &tui_settings::CustomProvider) -> u8[] {
+    return if p.name.len() != 0 { p.name.copy() } else { p.id.copy() };
+}
+
+// A model's provider (its section in the model menu) and a short description: the custom
+// model's name and context window, or the frontier model's tier.
+fn model_meta(id: &[u8], custom: &tui_settings::CustomProvider[]) -> (u8[], u8[]) {
+    for p in custom {
+        for cm in &p.models {
+            if cm.id == id {
+                mut about := if cm.name != id { cm.name.copy() } else { u8[] };
+                if cm.context_window != 0 {
+                    if about.len() != 0 {
+                        about.append(" · ");
+                    }
+                    tui_term::push_dec(&mut about, cm.context_window / 1000);
+                    about.append("k context");
+                }
+                return (provider_name(p), about);
+            }
+        }
+    }
+    provider := if id.starts_with("claude") { "Claude" } else if id.starts_with("gpt") { "OpenAI" } else if id.starts_with("gemini") { "Gemini" } else { "Other" };
+    tier := if (id.find("opus").is_some()) || (id.find("-sol").is_some()) || (id.find("-pro").is_some()) || (id.find("-neon").is_some()) {
+        "flagship"
+    } else if (id.find("sonnet").is_some()) {
+        "balanced"
+    } else if (id.find("haiku").is_some()) || (id.find("mini").is_some()) || (id.find("flash").is_some()) {
+        "fast"
+    } else {
+        ""
+    };
+    return (provider.bytes().copy(), tier.bytes().copy());
+}
+
 pub const DOUBLE_CTRL_C_MS: u64 = 1000;
 pub const ESC_FLUSH_MS: u64 = 25;
 pub const SCROLL_KEY_LINES: u64 = 8;
@@ -1199,7 +1265,8 @@ impl AppController {
         return false;
     }
 
-    pub fn send_prompt(&mut self, text: &[u8]) {
+    // Sends `text`; during a turn it steers that turn, or waits for it to finish when `queue`.
+    pub fn send_prompt(&mut self, text: &[u8], queue: bool) {
         if text.trim().len() == 0 {
             return;
         }
@@ -1221,7 +1288,7 @@ impl AppController {
             return;
         }
         id := new_cmd_id(self.now_ms.max(1));
-        if self.turn_active() && (self.turn_id != 0) {
+        if self.turn_active() && (self.turn_id != 0) && !queue {
             r := encode_steer_turn(&id, &self.session_id, self.turn_id, text);
             self.push_cmd(.SteerTurn, id, r);
         } else {
@@ -1448,6 +1515,8 @@ impl AppController {
             self.open_access_picker();
         } else if cmd == "/fast" {
             self.toggle_fast();
+        } else if cmd == "/ultrafast" {
+            self.ultrafast_command(&arg);
         } else if (cmd == "/resume") || (cmd == "/sessions") {
             self.open_resume_picker();
         } else if cmd == "/new" {
@@ -1466,25 +1535,43 @@ impl AppController {
             self.export_command(&arg);
         } else if cmd == "/icons" {
             self.open_icon_picker();
-        } else if cmd == "/agents" {
+        } else if (cmd == "/agents") || ((cmd == "/team") && (arg.len() == 0)) {
             self.state.open_overlay(.TeamDrawer);
-        } else if cmd == "/interrupt" {
+        } else if (cmd == "/team") || (cmd == "/broadcast") {
+            self.team_command(&arg);
+        } else if (cmd == "/interrupt") || (cmd == "/stop") {
             if self.turn_active() {
                 self.cancel_turn();
             }
         } else if cmd == "/steer" {
-            self.send_prompt(&arg);
-        } else if cmd == "/dictation" {
+            self.send_prompt(&arg, false);
+        } else if cmd == "/queue" {
+            if arg.len() == 0 {
+                self.notice("Usage: /queue <message>", true);
+            } else {
+                self.send_prompt(&arg, true);
+            }
+        } else if cmd == "/goal" {
+            self.goal_command(&arg);
+        } else if (cmd == "/plan") || (cmd == "/todo") || (cmd == "/todos") {
+            self.plan_command(&arg);
+        } else if cmd == "/compact" {
+            if self.require_session() {
+                self.rpc("session.compact", json::Member[]);
+            }
+        } else if (cmd == "/dictation") || (cmd == "/dictate") {
             self.toggle_dictation();
         } else if cmd == "/pair" {
             self.state.open_overlay(.PairingQrModal);
             self.rpc("pair.create", json::Member[]);
         } else if cmd == "/settings" {
             self.open_settings(false);
-        } else if (cmd == "/login") || (cmd == "/usage") {
-            self.login_command(&arg);
+        } else if (cmd == "/login") || (cmd == "/usage") || (cmd == "/status") || (cmd == "/connect") {
+            self.login_command(&arg, cmd == "/connect");
         } else if cmd == "/mcp" {
             self.rpc("mcp.status", json::Member[]);
+        } else if cmd == "/extensions" {
+            self.rpc("extensions.list", json::Member[]);
         } else if cmd == "/lsp" {
             self.rpc("lsp.status", json::Member[]);
         } else if cmd == "/remote" {
@@ -1496,20 +1583,127 @@ impl AppController {
         } else if (cmd == "/quit") || (cmd == "/exit") {
             self.quit = true;
         } else {
-            mut known := false;
-            for o in &tui_chrome::slash_commands() {
-                known = known || (o.id == cmd);
-            }
-            mut msg := u8[];
-            if known {
-                msg.append(&cmd);
-                msg.append(" is not available in Borg 0.25 yet");
-            } else {
-                msg.append("Unknown command ");
-                msg.append(&cmd);
-            }
+            mut msg := "Unknown command ".bytes().copy();
+            msg.append(&cmd);
             self.notice(&msg, true);
         }
+    }
+
+    // `/goal OBJECTIVE|pause|resume|clear`; bare `/goal` offers the open goal's actions.
+    fn goal_command(&mut self, arg: &[u8]) {
+        if (arg.len() == 0) || (arg == "view") {
+            if self.session_id.len() == 16 {
+                self.rpc("goal.get", json::Member[]);
+            } else {
+                self.notice(GOAL_USAGE.bytes(), false);
+            }
+            return;
+        }
+        if !self.require_session() {
+            return;
+        }
+        mut objective := u8[];
+        action := if arg == "pause" {
+            borg_proto::GOAL_ACTION_PAUSE
+        } else if arg == "resume" {
+            borg_proto::GOAL_ACTION_RESUME
+        } else if (arg == "clear") || (arg == "stop") {
+            borg_proto::GOAL_ACTION_ABANDON
+        } else if (arg == "done") || (arg == "complete") {
+            borg_proto::GOAL_ACTION_COMPLETE
+        } else {
+            objective = if arg.starts_with("set ") { arg[4..arg.len()].trim().copy() } else { arg.copy() };
+            borg_proto::GOAL_ACTION_SET
+        };
+        id := new_cmd_id(self.now_ms.max(1));
+        r := encode_control_goal(&id, &self.session_id, action, &objective);
+        self.push_cmd(.ControlGoal, id, r);
+    }
+
+    // `goal.get`: the open goal's actions, else how to set one.
+    fn goal_reply(&mut self, r: &json::Value) {
+        (status, objective) := match r.get("goal") {
+            Some(g) => (text_of(g, "status"), text_of(g, "objective")),
+            None => (u8[], u8[])
+        };
+        if (status != "active") && (status != "blocked") {
+            self.notice(GOAL_USAGE.bytes(), false);
+            return;
+        }
+        mut title := "Goal: ".bytes().copy();
+        title.append(&objective);
+        self.show_picker(tui_chrome::PickerState::new(.Goal, &title, tui_chrome::goal_options(status == "blocked")));
+    }
+
+    // `/plan` shows the session plan; `/plan ITEM` (or `/todo add ITEM`) appends a pending item.
+    fn plan_command(&mut self, arg: &[u8]) {
+        if !self.require_session() {
+            return;
+        }
+        if (arg.len() == 0) || (arg == "view") {
+            self.rpc("plan.get", json::Member[]);
+            return;
+        }
+        item := if arg.starts_with("add ") { arg[4..arg.len()].trim() } else { arg };
+        self.rpc("plan.add", json::Member[jm("content", js(item))]);
+    }
+
+    // A `plan.get`/`plan.add` reply as a Plan card in the transcript.
+    fn plan_reply(&mut self, r: &json::Value) {
+        mut it := tui_widgets::Item::new(.Plan, 0);
+        it.at_ms = self.wall_ms();
+        match r.get("items") {
+            Some(list) => {
+                match list.as_array() {
+                    Some(items) => {
+                        for p in items {
+                            s := text_of(p, "status");
+                            status := if s == "completed" { tui_widgets::PLAN_COMPLETED } else if s == "in_progress" { tui_widgets::PLAN_IN_PROGRESS } else if s == "blocked" { tui_widgets::PLAN_BLOCKED } else if s == "awaiting_review" { tui_widgets::PLAN_AWAITING_REVIEW } else { tui_widgets::PLAN_PENDING };
+                            it.plan.push(tui_widgets::PlanEntry { text: text_of(p, "content"), status: status });
+                        }
+                    },
+                    None => {}
+                }
+            },
+            None => {}
+        }
+        if it.plan.len() == 0 {
+            self.notice("No plan yet · /plan <item> adds one", false);
+            return;
+        }
+        it.expanded = true;
+        it.touch();
+        self.model.items.push(it);
+        self.state.viewport.follow_tail = true;
+        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+    }
+
+    // `/team MESSAGE` and `/broadcast MESSAGE` steer the focused session's running subagents.
+    fn team_command(&mut self, arg: &[u8]) {
+        if arg.len() == 0 {
+            self.notice("Usage: /broadcast <message>", true);
+            return;
+        }
+        if self.require_session() {
+            self.rpc("team.broadcast", json::Member[jm("text", js(arg))]);
+        }
+    }
+
+    // `/ultrafast [on|off]`; bare toggles.
+    fn ultrafast_command(&mut self, arg: &[u8]) {
+        current := self.model.settings.values.ultrafast;
+        on := if arg == "on" { true } else if arg == "off" { false } else if arg.len() == 0 { !current } else {
+            self.notice("Usage: /ultrafast [on|off]", true);
+            return;
+        };
+        if on && !self.model.settings.values.ultrafast_offered {
+            self.notice("This model has no ultrafast tier", true);
+            return;
+        }
+        self.model.settings.values.ultrafast = on;
+        fast := self.model.settings.values.fast;
+        self.settings_action(.SetSpeed(if on { tui_settings::Speed::Ultrafast } else if fast { tui_settings::Speed::Fast } else { tui_settings::Speed::Standard }));
+        self.state.dirty.mark(tui_state::DIRTY_STATUS);
     }
 
     // ---- pickers (tui_chrome) ----
@@ -1543,34 +1737,145 @@ impl AppController {
         if self.client != 0 {
             self.refresh_sessions(self.client);
         }
-        mut opts := tui_chrome::PickerOption[];
-        for srow in &self.model.sessions {
-            title := if srow.title.len() != 0 { srow.title.copy() } else { "untitled".bytes().copy() };
-            mut detail := tui_widgets::turn_state_name(srow.state).bytes().copy();
-            if srow.pending != 0 {
-                detail.append(" · ! approval");
-            }
-            if srow.unread != 0 {
-                detail.append(" · ");
-                tui_term::push_dec(&mut detail, srow.unread.u64());
-                detail.append(" new");
-            }
-            if srow.cwd.len() != 0 {
-                detail.append(" · ");
-                detail.append(&tui_chrome::shorten_home(&srow.cwd, &self.model.home));
-            }
-            mut o := tui_chrome::PickerOption::new(&format_uuid(&srow.session_id), &title, &detail);
-            o.preview = detail.copy();
-            o.current = srow.session_id == self.session_id;
-            opts.push(o);
-        }
-        self.show_picker(tui_chrome::PickerState::new(.Resume, "Resume", opts));
+        // The latest responses come with borgd's session list and refresh the open picker.
+        self.call_rpc("sessions.list", "{}");
+        self.show_picker(tui_chrome::PickerState::new(.Resume, "Resume session", self.resume_options()));
     }
 
-    // The model picker for the session (or the default / a helper model, `target`).
+    // Resume rows, most recent first: the current directory's sessions, then the rest (OG
+    // sections). The focused session is left out.
+    fn resume_options(&self) -> tui_chrome::PickerOption[] {
+        now := self.wall_ms();
+        mut order := u64[];
+        for i in self.model.sessions.len() {
+            s := &self.model.sessions[i];
+            if s.session_id == self.session_id {
+                continue;
+            }
+            here := (self.model.cwd.len() != 0) && (s.cwd == self.model.cwd);
+            mut at := order.len();
+            while at > 0 {
+                o := &self.model.sessions[order[at - 1]];
+                o_here := (self.model.cwd.len() != 0) && (o.cwd == self.model.cwd);
+                if (o_here && !here) || ((o_here == here) && (o.updated_ms >= s.updated_ms)) {
+                    break;
+                }
+                at -= 1;
+            }
+            order.insert(at, i);
+        }
+        mut opts := tui_chrome::PickerOption[];
+        for i in order {
+            s := &self.model.sessions[i];
+            title := if s.title.len() != 0 { s.title.copy() } else if s.prompt.len() != 0 { s.prompt.copy() } else { "untitled".bytes().copy() };
+            mut parts := u8[][];
+            if s.updated_ms != 0 {
+                parts.push(tui_chrome::time_ago(s.updated_ms, now));
+            }
+            if s.pending != 0 {
+                parts.push("! approval".bytes().copy());
+            } else if (s.state != tui_widgets::TURN_IDLE) && (s.state < tui_widgets::TURN_COMPLETED) {
+                mut st := "● ".bytes().copy();
+                st.append(tui_widgets::turn_state_name(s.state).bytes());
+                parts.push(st);
+            }
+            if s.unread != 0 {
+                mut n := u8[];
+                tui_term::push_dec(&mut n, s.unread.u64());
+                n.append(" new");
+                parts.push(n);
+            }
+            if s.cwd.len() != 0 {
+                parts.push(tui_chrome::shorten_home(&s.cwd, &self.model.home));
+            }
+            mut detail := u8[];
+            for part in &parts {
+                if detail.len() != 0 {
+                    detail.append(" · ");
+                }
+                detail.append(part);
+            }
+            // The latest prompt quoted above its response, then the model and session id.
+            mut preview := u8[];
+            if (s.response.len() != 0) && (s.prompt.len() != 0) {
+                preview.append("> ");
+                preview.append(&s.prompt);
+                preview.append("\n\n");
+            }
+            if s.response.len() != 0 {
+                preview.append(&s.response);
+            } else if s.prompt.len() != 0 {
+                preview.append(&s.prompt);
+            } else {
+                preview.append("_No messages yet._");
+            }
+            id := format_uuid(&s.session_id);
+            preview.append("\n\n---\n\n");
+            if s.model.len() != 0 {
+                preview.append("`");
+                preview.append(&s.model);
+                preview.append("` · ");
+            }
+            preview.append("`");
+            preview.append(&id);
+            preview.append("`");
+            mut o := tui_chrome::PickerOption::new(&id, &title, &detail);
+            o.preview = preview;
+            if self.model.cwd.len() != 0 {
+                o.category = if s.cwd == self.model.cwd { "Current directory".bytes().copy() } else { "All directories".bytes().copy() };
+            }
+            opts.push(o);
+        }
+        return opts;
+    }
+
+    // A newer session list reaches an open Resume picker without losing its filter or selection.
+    fn refresh_resume_picker(&mut self) {
+        if (self.model.picker_kind() ?? tui_chrome::PickerKind::Model) != .Resume {
+            return;
+        }
+        opts := self.resume_options();
+        match &mut self.model.picker {
+            Some(p) => { p.replace_options(opts); },
+            None => {}
+        }
+        self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+    }
+
+    // The index of the `id` row in `model.sessions`, appending an empty row for a new session.
+    fn session_row(&mut self, id: &[u8]) -> u64 {
+        for k in self.model.sessions.len() {
+            if self.model.sessions[k].session_id == id {
+                return k;
+            }
+        }
+        self.model.sessions.push(tui_widgets::SessionRow { session_id: id.copy(), title: u8[], state: 0, unread: 0, pending: 0, cwd: u8[], model: u8[], updated_ms: 0, prompt: u8[], response: u8[] });
+        return self.model.sessions.len() - 1;
+    }
+
+    // borgd's `sessions.list`: the same sessions with their latest responses.
+    fn apply_session_list(&mut self, v: &json::Value) {
+        items := v.as_array() ?? return;
+        for it in items {
+            id := parse_uuid(&text_of(it, "session_id")) ?? continue;
+            k := self.session_row(&id);
+            r := &mut self.model.sessions[k];
+            r.title = text_of(it, "title");
+            r.cwd = text_of(it, "cwd");
+            r.model = text_of(it, "model");
+            r.prompt = text_of(it, "latest_prompt");
+            r.response = text_of(it, "latest_response");
+            r.updated_ms = opt_u64(it, "updated_ms") ?? r.updated_ms;
+        }
+        self.refresh_resume_picker();
+    }
+
+    // The model menu for the session (or the default / a helper model, `target`): pinned models
+    // first, then one section per provider, custom providers' models under their names.
     fn open_model_picker(&mut self, target: u8) {
         self.picker_for = target;
         current := if self.model.header.model.len() != 0 { self.model.header.model.copy() } else { self.model.settings.values.model.copy() };
+        v := &self.model.settings.values;
         mut names := u8[][];
         for n in &self.model.models {
             names.push(n.copy());
@@ -1578,28 +1883,48 @@ impl AppController {
         for n in frontier_models() {
             names.push(n);
         }
-        for p in &self.model.settings.values.custom_providers {
+        for p in &v.custom_providers {
             for cm in &p.models {
                 names.push(cm.id.copy());
             }
         }
-        mut opts := tui_chrome::PickerOption[];
-        for n in &names {
-            mut seen := false;
-            for o in &opts {
-                seen = seen || (o.id == n);
-            }
-            if seen || (n.len() == 0) {
-                continue;
-            }
-            mut o := tui_chrome::PickerOption::new(n, n, "");
-            o.current = n == current;
-            for p in &self.model.settings.values.pinned_models {
-                o.pinned = o.pinned || (p == n);
-            }
-            opts.push(o);
+        mut sections := u8[][];
+        for sec in ["Pinned", "Claude", "OpenAI", "Gemini"] {
+            sections.push(sec.bytes().copy());
         }
-        self.show_picker(tui_chrome::PickerState::new(.Model, "Model", opts));
+        for p in &v.custom_providers {
+            sections.push(provider_name(p));
+        }
+        sections.push("Other".bytes().copy());
+        mut opts := tui_chrome::PickerOption[];
+        for sec in &sections {
+            for i, n in &names {
+                mut dup := n.len() == 0;
+                for prev in 0..i {
+                    dup = dup || (names[prev] == n);
+                }
+                (provider, about) := model_meta(n, &v.custom_providers);
+                mut section := provider.copy();
+                for pin in &v.pinned_models {
+                    if pin == n {
+                        section = "Pinned".bytes().copy();
+                    }
+                }
+                if dup || (section != sec) {
+                    continue;
+                }
+                mut detail := provider;
+                if about.len() != 0 {
+                    detail.append(" · ");
+                    detail.append(&about);
+                }
+                mut o := tui_chrome::PickerOption::new(n, n, &detail);
+                o.category = section;
+                o.current = n == current;
+                opts.push(o);
+            }
+        }
+        self.show_picker(tui_chrome::PickerState::new(.Model, "Choose model", opts));
     }
 
     fn open_effort_picker(&mut self) {
@@ -1812,7 +2137,7 @@ impl AppController {
             self.state.composer.clear();
             self.state.type_text(draft.bytes());
             self.edited(.Discrete);
-        } else if kind == .Goal {
+        } else if (kind == .Goal) && (id != "cancel") {
             self.run_slash(&id);
         } else if kind == .Rewind {
             for k in self.model.checkpoints.len() {
@@ -2573,7 +2898,7 @@ impl AppController {
             tui_select::clear_draft(&self.draft_dir, &self.draft_name());
             self.draft_due_ms = 0;
         }
-        self.send_prompt(&text);
+        self.send_prompt(&text, false);
     }
 
     // ---- dictation (borgd records and transcribes) ----
@@ -2849,7 +3174,74 @@ impl AppController {
             self.status_reply(method, result);
         } else if method == "pair.create" {
             self.pair_reply(result);
+        } else if method == "sessions.list" {
+            self.apply_session_list(result);
+        } else if method == "goal.get" {
+            self.goal_reply(result);
+        } else if method.starts_with("plan.") {
+            self.plan_reply(result);
+        } else if method == "session.compact" {
+            if !(opt_bool(result, "compacted") ?? false) {
+                self.notice("Nothing to compact yet", false);
+            }
+        } else if method == "team.broadcast" {
+            n := opt_u64(result, "sent") ?? 0;
+            if n == 0 {
+                self.notice("No running subagents to message", true);
+            } else {
+                mut msg := "Sent to ".bytes().copy();
+                tui_term::push_dec(&mut msg, n);
+                msg.append(if n == 1 { " subagent" } else { " subagents" });
+                self.notice(&msg, false);
+            }
+        } else if method == "extensions.list" {
+            self.extensions_reply(result);
         }
+    }
+
+    // `/extensions`: each Blu extension with its state and tool count, and the skill count.
+    fn extensions_reply(&mut self, r: &json::Value) {
+        mut line := "Extensions:".bytes().copy();
+        mut skills: u64 = 0;
+        match r.get("extensions") {
+            Some(list) => {
+                match list.as_array() {
+                    Some(items) => {
+                        if items.len() == 0 {
+                            line.append(" none");
+                        }
+                        for x in items {
+                            line.push(32);
+                            line.append(&text_of(x, "id"));
+                            if opt_bool(x, "active") ?? false {
+                                line.append(" ✓ ");
+                                tui_term::push_dec(&mut line, match x.get("tools") { Some(t) => match t.as_array() { Some(a) => a.len(), None => 0 }, None => 0 });
+                                line.append(" tools");
+                            } else {
+                                line.append(" ✗ ");
+                                line.append(&text_of(x, "reason"));
+                            }
+                            line.append(" ·");
+                        }
+                    },
+                    None => {}
+                }
+            },
+            None => {}
+        }
+        match r.get("skills") {
+            Some(list) => {
+                match list.as_array() {
+                    Some(items) => { skills = items.len(); },
+                    None => {}
+                }
+            },
+            None => {}
+        }
+        line.push(32);
+        tui_term::push_dec(&mut line, skills);
+        line.append(" skills");
+        self.notice(&line, false);
     }
 
     fn rpc_failed(&mut self, method: &[u8], err: &[u8]) {
@@ -3061,7 +3453,9 @@ impl AppController {
 
     // ---- sign-in ----
 
-    fn login_command(&mut self, arg: &[u8]) {
+    // `/login`, `/usage`, `/status` and `/connect` open Settings on the providers (on PROVIDER's
+    // page when named); `/connect PROVIDER` also starts its browser sign-in.
+    fn login_command(&mut self, arg: &[u8], connect: bool) {
         if arg == "cancel" {
             self.rpc("login.cancel", json::Member[]);
             return;
@@ -3073,6 +3467,8 @@ impl AppController {
                 mut msg := "Unknown provider ".bytes().copy();
                 msg.append(arg);
                 self.notice(&msg, true);
+            } else if connect && tui_settings::lane_signs_in(lane) {
+                self.start_login(lane, "");
             } else {
                 self.model.settings.show_lane(lane);
             }
@@ -3419,7 +3815,8 @@ impl AppController {
             self.handle_export_action(act);
             return;
         }
-        // A modal picker: hover selects, the wheel scrolls, a click accepts; outside dismisses.
+        // A modal picker: hover selects, the wheel scrolls, a click accepts; outside its panel
+        // dismisses.
         if tag == 4 {
             self.picker_mouse(&m, true);
             return;
@@ -3464,7 +3861,8 @@ impl AppController {
     }
 
     fn picker_mouse(&mut self, m: &tui_term::MouseEvent, modal: bool) {
-        if modal && (m.kind == .Down) && !self.over_picker(m.x, m.y) {
+        inside := match &self.model.picker { Some(p) => p.inside(m.x, m.y), None => false };
+        if modal && (m.kind == .Down) && !inside {
             self.close_picker();
             return;
         }
@@ -3817,7 +4215,7 @@ impl AppController {
                     self.state.open_overlay(.TeamDrawer);
                 }
             },
-            .Goal => { self.show_picker(tui_chrome::PickerState::new(.Goal, "Goal", tui_chrome::goal_options(false))); },
+            .Goal => { self.goal_command(""); },
             .Cwd => { self.open_dir_picker(); },
             .Git => { self.open_git_picker(); },
             .Settings => { self.open_settings(false); },
@@ -4324,18 +4722,8 @@ impl AppController {
             {
                 s := borg_proto::SessionSummary::root(&m);
                 id := s.session_id().copy();
-                cwd := if s.has_cwd() { s.cwd_bytes().copy() } else { u8[] };
-                row := tui_widgets::SessionRow { session_id: id.copy(), title: s.title_bytes().copy(), state: s.state().u16(), unread: s.unread(), pending: s.pending_approvals().u32(), cwd: cwd.copy() };
-                mut found := false;
-                for k in self.model.sessions.len() {
-                    if self.model.sessions[k].session_id == id {
-                        self.model.sessions[k] = tui_widgets::SessionRow { session_id: id.copy(), title: row.title.copy(), state: row.state, unread: row.unread, pending: row.pending, cwd: row.cwd.copy() };
-                        found = true;
-                    }
-                }
-                if !found {
-                    self.model.sessions.push(row);
-                }
+                k := self.session_row(&id);
+                fill_from_summary(&mut self.model.sessions[k], capnp);
                 if id == self.session_id {
                     self.model.header.title = s.title_bytes().copy();
                     if s.has_model() {
@@ -4551,8 +4939,13 @@ impl AppController {
                     summary = r.summary.to_vec<u8>(r.summary_len);
                 }
             }
-            title := summary_title(&summary);
-            self.model.sessions.push(tui_widgets::SessionRow { session_id: id16(r.session_id), title: title, state: r.turn_state.wrap_u16(), unread: r.unread, pending: r.pending_approvals, cwd: u8[] });
+            k := self.session_row(&id16(r.session_id));
+            fill_from_summary(&mut self.model.sessions[k], &summary);
+            row := &mut self.model.sessions[k];
+            row.state = r.turn_state.wrap_u16();
+            row.unread = r.unread;
+            row.pending = r.pending_approvals;
+            row.updated_ms = r.updated_at_ms;
         }
         self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
     }
@@ -4736,9 +5129,19 @@ impl ClientEvent {
     }
 }
 
-fn summary_title(capnp: &[u8]) -> u8[] {
-    m := decode_message(.SessionSummary, capnp) ?? return u8[];
-    return borg_proto::SessionSummary::root(&m).title_bytes().copy();
+// Title, state, workspace, model, activity time and latest prompt from a SessionSummary; the
+// latest response stays (only `sessions.list` carries it).
+fn fill_from_summary(row: &mut tui_widgets::SessionRow, capnp: &[u8]) {
+    m := decode_message(.SessionSummary, capnp) ?? return;
+    s := borg_proto::SessionSummary::root(&m);
+    row.title = s.title_bytes().copy();
+    row.state = s.state().u16();
+    row.unread = s.unread();
+    row.pending = s.pending_approvals().u32();
+    row.cwd = s.cwd_bytes().copy();
+    row.model = s.model_bytes().copy();
+    row.updated_ms = s.updated_at_ms();
+    row.prompt = s.preview_bytes().copy();
 }
 
 fn sub(a: u64, b: u64) -> u64 {
@@ -5978,7 +6381,7 @@ pub fn run(opts: RunOptions) -> i32 {
         }
     }
     if opts.prompt.len() != 0 {
-        app.send_prompt(&opts.prompt);
+        app.send_prompt(&opts.prompt, false);
     } else {
         app.load_draft();
     }

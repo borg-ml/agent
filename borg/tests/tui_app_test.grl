@@ -222,6 +222,11 @@ fn launch_88x56(st: &mut Stats) {
     check(st, "clicking Resume opens the resume picker", (tag(&app) == 4) && picker_is(&app, .Resume));
     type_str(&mut app, "\x1b[27u");
     check(st, "Esc closes it", (tag(&app) == 0) && app.model.picker.is_none());
+    app.settings_action(.OpenModelPicker);
+    frame(&mut app, 5002);
+    full := match &app.model.picker { Some(p) => (p.frame.x == 2) && (p.frame.w == 84) && (p.frame.y == 1) && (p.frame.h == 54), None => false };
+    check(st, "the launch model menu covers nearly the screen", full && find_row(&app, "Choose model").is_some() && find_row(&app, "OPENAI").is_some());
+    type_str(&mut app, "\x1b[27u");
     frame(&mut app, 5002);
     hover(&mut app, 80, 1);
     frame(&mut app, 5003);
@@ -253,24 +258,44 @@ fn launch_88x56(st: &mut Stats) {
     check(st, "no animation: no wakes", g.next_timeout(11400) == -1);
 }
 
-// The launch column on a wide terminal caps at 84 and Resume gets two panes.
+fn srow(id: u8, title: &[u8], cwd: &[u8], updated_ms: u64) -> tui_widgets::SessionRow {
+    return tui_widgets::SessionRow { session_id: u8[id; 16], title: title.copy(), state: 0, unread: 0, pending: 0, cwd: cwd.copy(), model: u8[], updated_ms: updated_ms, prompt: u8[], response: u8[] };
+}
+
+// The launch column on a wide terminal caps at 84; Resume covers nearly the whole terminal with
+// the modal head, the current directory's sessions first and the latest response beside them.
 fn launch_130x48(st: &mut Stats) {
     mut app := tui_app::AppController::new(130, 48);
     prefs(&mut app);
-    app.model.sessions.push(tui_widgets::SessionRow { session_id: u8[3; 16], title: "older work".bytes().copy(), state: 0, unread: 1, pending: 0, cwd: "/home/u/agent".bytes().copy() });
+    app.model.cwd = "/home/u/agent".bytes().copy();
+    app.model.sessions.push(srow(3, "older work", "/home/u/other", 1000));
+    app.model.sessions.push(srow(4, "newest elsewhere", "/home/u/other", 3000));
+    app.model.sessions.push(srow(5, "here work", "/home/u/agent", 2000));
     frame(&mut app, 5000);
     lay := app.model.layout;
     check(st, "wide launch column", lay.launch && (lay.composer_w == 84) && (lay.composer_x == 23) && (row(&app, lay.hero_y.u64()).trim() == "B O R G"));
     type_str(&mut app, "/resume\r");
     frame(&mut app, 5001);
-    two := match &app.model.picker { Some(p) => p.two_pane, None => false };
-    check(st, "Resume is two-pane at 130 columns", picker_is(&app, .Resume) && two && find_row(&app, "older work").is_some() && find_row(&app, "Latest response").is_some());
+    (two, full, sel) := match &app.model.picker { Some(p) => (p.two_pane, (p.frame.w == 126) && (p.frame.h == 46), p.selected_id()), None => (false, false, u8[]) };
+    check(st, "Resume is near-fullscreen and two-pane at 130 columns", picker_is(&app, .Resume) && two && full && (find_row(&app, "Resume session") == Some(1)) && (find_row(&app, "Filter sessions by title") == Some(2)) && (find_row(&app, "Enter resume") == Some(46)));
+    here := find_row(&app, "CURRENT DIRECTORY") ?? 99;
+    check(st, "the current directory comes first, then the rest by recency", (sel == tui_app::format_uuid(&u8[5; 16])) && (here < (find_row(&app, "ALL DIRECTORIES") ?? 0)) && ((find_row(&app, "newest elsewhere") ?? 99) < (find_row(&app, "older work") ?? 0)));
+    reply := json::parse("[{\"session_id\":\"05050505-0505-0505-0505-050505050505\",\"title\":\"here work\",\"cwd\":\"/home/u/agent\",\"model\":\"opus\",\"latest_prompt\":\"fix it\",\"latest_response\":\"**Fixed** the resume menu\",\"updated_ms\":2000}]") ?? panic("json");
+    app.on_rpc_reply("sessions.list", true, &reply);
+    frame(&mut app, 5002);
+    y := find_row(&app, "Fixed the resume menu") ?? 0;
+    check(st, "borgd's latest response fills the preview pane", (y > 3) && (col_of(&app, y, "Fixed") == 54) && find_row(&app, "opus · 05050505-0505").is_some() && find_row(&app, "fix it").is_some());
+    click(&mut app, 100, 30);
+    check(st, "a click in the preview pane keeps Resume open", picker_is(&app, .Resume));
+    type_str(&mut app, "other");
+    frame(&mut app, 5003);
+    check(st, "the filter matches workspaces", find_row(&app, "older work").is_some() && find_row(&app, "here work").is_none());
     mut narrow := tui_app::AppController::new(88, 56);
-    narrow.model.sessions.push(tui_widgets::SessionRow { session_id: u8[3; 16], title: "older work".bytes().copy(), state: 0, unread: 0, pending: 0, cwd: u8[] });
+    narrow.model.sessions.push(srow(3, "older work", "", 0));
     type_str(&mut narrow, "/resume\r");
     frame(&mut narrow, 5000);
-    one := match &narrow.model.picker { Some(p) => !p.two_pane, None => false };
-    check(st, "Resume is one pane on a vertical half-screen", one && find_row(&narrow, "older work").is_some() && find_row(&narrow, "Latest response").is_none());
+    one := match &narrow.model.picker { Some(p) => !p.two_pane && (p.frame.h == 54), None => false };
+    check(st, "Resume is one full-height pane on a vertical half-screen", one && find_row(&narrow, "older work").is_some() && find_row(&narrow, "Filter sessions").is_some() && find_row(&narrow, "Enter resume").is_some());
     type_str(&mut narrow, "\r");
     check(st, "Enter resumes the session", (narrow.session_id == u8[3; 16]) && (narrow.subscribe == u8[3; 16]) && (tag(&narrow) == 0));
 }
@@ -283,10 +308,10 @@ fn chat_88x56(st: &mut Stats) {
     lay := app.model.layout;
     check(st, "chat layout rows", !lay.launch && (lay.transcript_y == 0) && (lay.footer_y == 55) && (lay.composer_h == 3) && (lay.composer_y == 52) && (lay.status_y == 51) && (lay.transcript_h == 50) && (lay.text_w == 86));
     check(st, "no header bar", find_row(&app, "LIVE").is_none() && find_row(&app, "borg agent").is_none() && find_row(&app, "fix tui").is_none());
-    row_is(st, &app, 0, " │");
-    row_is(st, &app, 1, " │ user  22:13");
-    row_is(st, &app, 2, " │ hello there");
-    check(st, "user card: blue rail on MESSAGE_BG, user text", (cell_at(&app, 1, 1).fg == tui_term::USER_LABEL_BLUE) && (cell_at(&app, 40, 1).bg == tui_term::MESSAGE_BG) && (cell_at(&app, 3, 2).fg == tui_term::USER_TEXT) && bold(cell_at(&app, 9, 2)));
+    row_is(st, &app, 0, "");
+    row_is(st, &app, 1, "  ▌ user ▐  22:13");
+    row_is(st, &app, 2, "  hello there");
+    check(st, "user card: blue badge on MESSAGE_BG, user text", (cell_at(&app, 2, 1).fg == tui_term::USER_LABEL_BLUE) && (cell_at(&app, 40, 0).bg == tui_term::MESSAGE_BG) && (cell_at(&app, 40, 1).bg == tui_term::MESSAGE_BG) && (cell_at(&app, 2, 2).fg == tui_term::USER_TEXT) && bold(cell_at(&app, 8, 2)));
     b := find_row(&app, "▌ borg ▐") ?? 0;
     row_is(st, &app, b, "  ▌ borg ▐  opus  22:14");
     badge := tui_term::message_badge_colors(tui_term::BORG_ORANGE);
@@ -321,7 +346,7 @@ fn chat_88x56(st: &mut Stats) {
     mut m := scenario(88, 56);
     m.model.settings.values.horizontal_margin = 2;
     frame(&mut m, 1000);
-    check(st, "horizontal margin", (m.model.layout.x0 == 2) && (m.model.layout.w == 84) && row(&m, 1).starts_with("   │ user") && (cell_at(&m, 1, 53).bg == tui_term::RESET) && (cell_at(&m, 2, 53).bg == tui_term::COMPOSER_INPUT_BG) && (cell_at(&m, 82, 53).codepoint == 127908));
+    check(st, "horizontal margin", (m.model.layout.x0 == 2) && (m.model.layout.w == 84) && row(&m, 1).starts_with("    ▌ user ▐") && (cell_at(&m, 1, 53).bg == tui_term::RESET) && (cell_at(&m, 2, 53).bg == tui_term::COMPOSER_INPUT_BG) && (cell_at(&m, 82, 53).codepoint == 127908));
     // Footer off: the composer sits on the last rows.
     mut nf := scenario(80, 24);
     nf.model.settings.values.show_footer = false;
@@ -633,19 +658,20 @@ fn mouse_tests(st: &mut Stats) {
 fn selection_tests(st: &mut Stats) {
     mut app := lines_app();
     frame(&mut app, 1000);
-    // Entry k is rows 3k (badge), 3k+1 (text), 3k+2 (gap): put `line 30` on row 5.
-    up := app.state.viewport.max_scroll() - 86;
+    // Entry k is rows 5k (pad), 5k+1 (badge), 5k+2 (text), 5k+3 (pad), 5k+4 (gap): put `line 30`
+    // on row 5.
+    up := app.state.viewport.max_scroll() - 147;
     app.state.scroll_up(up);
     frame(&mut app, 1001);
     y0 := find_row(&app, "line 30") ?? 0;
     app.now_ms = 2000;
     app.handle_event(mouse(.Down, .Left, 2, y0.u16()));
-    app.handle_event(mouse(.Drag, .Left, 10, (y0 + 3).u16()));
+    app.handle_event(mouse(.Drag, .Left, 10, (y0 + 5).u16()));
     frame(&mut app, 2001);
     check(st, "selection painted SELECTION_BG / White", (cell_at(&app, 4, y0).bg == tui_term::SELECTION_BG) && (cell_at(&app, 4, y0).fg == tui_term::WHITE) && (cell_at(&app, 1, y0).bg != tui_term::SELECTION_BG));
-    app.handle_event(mouse(.Up, .Left, 10, (y0 + 3).u16()));
+    app.handle_event(mouse(.Up, .Left, 10, (y0 + 5).u16()));
     out := frame(&mut app, 2002);
-    // The badge row between them and the gaps are chrome, not text.
+    // The padding, badge and gap rows between them are chrome, not text.
     want := osc("line 30\nline 31");
     check(st, "release copies the selection via OSC 52", (y0 == 5) && out.find(&want).is_some() && want.starts_with("\x1b]52;c;"));
     check(st, "OG copy notice in the footer", app.model.notice_copy && (app.model.notice == "Copied 2 lines") && (row(&app, 23).starts_with("   Copied 2 lines")) && (cell_at(&app, 3, 23).bg == tui_term::LIGHT_GREEN) && (cell_at(&app, 3, 23).fg == tui_term::BLACK));
@@ -885,13 +911,19 @@ fn keys_and_slash(st: &mut Stats) {
     type_str(&mut app, "/model\r");
     frame(&mut app, 2050);
     check(st, "/model opens the model picker with the frontier catalog", picker_is(&app, .Model) && find_row(&app, "gpt-6.1-sol").is_some() && find_row(&app, "gemini-3.5-pro").is_some());
+    full := match &app.model.picker { Some(mp) => (mp.frame.x == 2) && (mp.frame.w == 76) && (mp.frame.y == 1) && (mp.frame.h == 22), None => false };
+    check(st, "in a chat the model menu covers nearly the screen, sectioned by provider", full && !app.model.layout.launch && find_row(&app, "CLAUDE").is_some() && find_row(&app, "GEMINI").is_some());
+    click(&mut app, 10, 1);
+    check(st, "a click on its title keeps the menu open", picker_is(&app, .Model));
+    hover(&mut app, 10, find_row(&app, "gemini-3.5-pro") ?? 0);
+    check(st, "hover selects a model", match &app.model.picker { Some(mp) => mp.selected_id() == "gemini-3.5-pro", None => false });
     type_str(&mut app, "\x1b[27u");
     type_str(&mut app, "/pair\r");
     check(st, "/pair opens the pairing modal", tag(&app) == 7);
     frame(&mut app, 2100);
     check(st, "pairing modal shows status", find_row(&app, "not paired").is_some());
     type_str(&mut app, "\x1b[27u");
-    app.model.sessions.push(tui_widgets::SessionRow { session_id: u8[3; 16], title: "other".bytes().copy(), state: 0, unread: 2, pending: 0, cwd: u8[] });
+    app.model.sessions.push(srow(3, "other", "", 0));
     type_str(&mut app, "/sessions\r");
     check(st, "/sessions opens the resume picker", picker_is(&app, .Resume));
     frame(&mut app, 2200);
@@ -906,8 +938,6 @@ fn keys_and_slash(st: &mut Stats) {
     check(st, "/clear empties the transcript", app.model.items.len() == 0);
     type_str(&mut app, "/bogus\r");
     check(st, "unknown command warns", app.model.notice.starts_with("Unknown command /bogus"));
-    type_str(&mut app, "/compact\r");
-    check(st, "OG commands Borg 0.25 lacks say so", app.model.notice == "/compact is not available in Borg 0.25 yet");
     type_str(&mut app, "/quit\r");
     check(st, "/quit quits", app.quit);
 
@@ -1108,7 +1138,7 @@ fn cursor_and_settings(st: &mut Stats) {
     answer(&mut app, "settings.get", "{\"horizontal_margin\":2,\"user_label\":\"me\",\"icons\":\"ascii\",\"show_footer\":false,\"cursor\":2,\"composer_max_height\":3}");
     out := frame(&mut app, 1002);
     v := &app.model.settings.values;
-    check(st, "settings.get applies at once", (v.icons == .Ascii) && (app.model.layout.x0 == 2) && (app.model.layout.footer_h == 0) && out.ends_with("\x1b[2 q") && find_row(&app, "│ me  ").is_some());
+    check(st, "settings.get applies at once", (v.icons == .Ascii) && (app.model.layout.x0 == 2) && (app.model.layout.footer_h == 0) && out.ends_with("\x1b[2 q") && find_row(&app, "▌ me ▐").is_some());
     type_str(&mut app, "1\n2\n3\n4\n5");
     frame(&mut app, 1003);
     check(st, "composer_max_height caps the band", app.model.layout.composer_h == 5);
@@ -1473,6 +1503,101 @@ fn rpc_client(st: &mut Stats) {
     check(st, "a prompt run (no first-run flag) never opens Settings", tui_widgets::top_overlay(&prompt.state).0 == 0);
 }
 
+fn notice_event(session: &[u8], block_id: u64, code: &[u8], text: &[u8]) -> tui_app::ClientEvent {
+    mut b := borg_proto::Builder::new();
+    r := borg_proto::RenderBlockCommitBuilder::init_root(&mut b) ?? panic("init");
+    r.set_session_id(&mut b, session) ?? panic("sid");
+    r.set_block_id(&mut b, block_id) ?? panic("bid");
+    blk := r.init_block(&mut b) ?? panic("block");
+    n := blk.init_system_notice(&mut b) ?? panic("notice");
+    n.set_code(&mut b, code) ?? panic("code");
+    n.set_text(&mut b, text) ?? panic("text");
+    b.finish(borg_proto::Kind::RenderBlockCommit.u8().u64()) ?? panic("finish");
+    mut ev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockCommit.u32());
+    ev.session_id = session.copy();
+    ev.block_id = block_id;
+    ev.capnp = b.bytes().copy();
+    return ev;
+}
+
+fn goal_action(app: &tui_app::AppController) -> u16 {
+    o := &app.outbox[app.outbox.len() - 1];
+    g := borg_proto::ControlGoal::decode(lane_of(o.kind), &o.capnp) ?? panic("decode");
+    return g.action().u16();
+}
+
+// The OG slash commands: each listed one is handled, and the goal, connect, queue, compact and
+// plan commands reach borgd as the right command or call.
+fn og_commands(st: &mut Stats) {
+    mut unhandled := u8[];
+    for o in &tui_chrome::slash_commands() {
+        mut app := connected_app(100, 30);
+        app.session_id = sid();
+        app.run_slash(&o.id);
+        if app.model.notice.starts_with("Unknown command") {
+            unhandled.append(&o.id);
+        }
+    }
+    check(st, "every listed slash command is handled", unhandled.len() == 0);
+
+    mut app := connected_app(100, 30);
+    app.session_id = sid();
+    app.run_slash("/goal ship the release");
+    o := &app.outbox[app.outbox.len() - 1];
+    g := borg_proto::ControlGoal::decode(lane_of(o.kind), &o.capnp) ?? panic("decode");
+    check(st, "/goal OBJECTIVE sets the goal", (g.action().u16() == borg_proto::GOAL_ACTION_SET) && (g.objective_bytes() == "ship the release") && (g.session_id() == sid()));
+    app.run_slash("/goal pause");
+    check(st, "/goal pause", goal_action(&app) == borg_proto::GOAL_ACTION_PAUSE);
+    app.run_slash("/goal resume");
+    check(st, "/goal resume", goal_action(&app) == borg_proto::GOAL_ACTION_RESUME);
+    app.run_slash("/goal clear");
+    check(st, "/goal clear", goal_action(&app) == borg_proto::GOAL_ACTION_ABANDON);
+    app.run_slash("/goal");
+    answer(&mut app, "goal.get", "{\"goal\":{\"objective\":\"ship\",\"status\":\"blocked\"}}");
+    check(st, "bare /goal offers the open goal's actions", picker_is(&app, .Goal) && match &app.model.picker { Some(p) => p.selected_id() == "/goal resume", None => false });
+    type_str(&mut app, "\r");
+    check(st, "choosing an action sends it", goal_action(&app) == borg_proto::GOAL_ACTION_RESUME);
+    app.run_slash("/goal");
+    answer(&mut app, "goal.get", "{\"goal\":null}");
+    check(st, "bare /goal without a goal says how to set one", app.model.notice.starts_with("Usage: /goal <objective>"));
+    app.ingest(&notice_event(&sid(), 900, "goal", "Goal blocked: ship the release"));
+    it := &app.model.items[app.model.items.len() - 1];
+    check(st, "borgd's goal notice is a Goal card", (it.kind == .Goal) && (it.status == tui_render::GOAL_BLOCKED) && (it.text == "ship the release"));
+    check(st, "the status bar shows the goal", tui_widgets::status_input(&app.model, &app.state).goal_status == "blocked");
+
+    // /queue waits for the running turn; /steer and /stop act on it.
+    app.ingest(&turn_event(&sid(), tui_widgets::TURN_RUNNING));
+    app.run_slash("/queue after this");
+    check(st, "/queue sends a prompt borgd queues", last_cmd(&app) == borg_proto::Kind::SendPrompt.u8().u32());
+    app.run_slash("/steer now");
+    check(st, "/steer steers", last_cmd(&app) == borg_proto::Kind::SteerTurn.u8().u32());
+    app.run_slash("/stop");
+    check(st, "/stop interrupts", last_cmd(&app) == borg_proto::Kind::CancelTurn.u8().u32());
+
+    app.run_slash("/compact");
+    answer(&mut app, "session.compact", "{\"compacted\":false}");
+    check(st, "/compact asks borgd and says when there is nothing to fold", (count_calls(&app, "session.compact") == 1) && (app.model.notice == "Nothing to compact yet"));
+    app.run_slash("/todo add write tests");
+    check(st, "/todo add appends a plan item", param(&app, "plan.add", "content") == "write tests");
+    app.run_slash("/plan");
+    answer(&mut app, "plan.get", "{\"revision\":2,\"items\":[{\"content\":\"a\",\"status\":\"completed\"},{\"content\":\"write tests\",\"status\":\"pending\"}]}");
+    p := &app.model.items[app.model.items.len() - 1];
+    check(st, "/plan shows the plan card", (p.kind == .Plan) && (p.plan.len() == 2) && (p.plan[0].status == tui_widgets::PLAN_COMPLETED));
+
+    // /connect is the provider screen; naming a browser lane starts its sign-in.
+    mut c := connected_app(100, 40);
+    c.run_slash("/connect");
+    check(st, "/connect opens Settings on the providers", (tag(&c) == 9) && (c.model.settings.section() == tui_settings::SECTION_PROVIDERS) && (count_calls(&c, "login.start") == 0));
+    c.run_slash("/connect codex");
+    check(st, "/connect PROVIDER starts its sign-in", (param(&c, "login.start", "lane") == "openai") && c.model.settings.values.sign_in.active);
+    mut k := connected_app(100, 40);
+    k.run_slash("/connect openrouter");
+    check(st, "/connect on a key lane opens its page instead", (tag(&k) == 9) && (count_calls(&k, "login.start") == 0));
+    mut s := connected_app(100, 40);
+    s.run_slash("/status");
+    check(st, "/status is /usage", tag(&s) == 9);
+}
+
 fn has_cmd(app: &tui_app::AppController, kind: borg_proto::Kind) -> bool {
     for o in &app.outbox {
         if o.kind == kind.u8().u32() {
@@ -1561,7 +1686,7 @@ fn settings_flow(st: &mut Stats) {
     app.outbox.clear();
     app.settings_action(.OpenModelPicker);
     check(st, "OpenModelPicker opens the picker", picker_is(&app, .Model));
-    type_str(&mut app, "\x1b[B\r");
+    type_str(&mut app, "gpt-6-sol\r");
     check(st, "choosing the default model sets it and the session", (param(&app, "settings.set", "value") == "gpt-6-sol") && has_cmd(&app, .ConfigureSession) && (app.model.header.model == "gpt-6-sol"));
     app.open_settings(false);
     app.settings_action(.RunCommand("/mcp".bytes().copy()));
@@ -1871,7 +1996,7 @@ fn export_flow(st: &mut Stats) {
     // 4b. Daemon SystemNotice(code="user_prompt") maps to ItemKind::User and coalesces with optimistic send_prompt.
     mut uapp := tui_app::AppController::new(88, 56);
     uapp.session_id = sid();
-    uapp.send_prompt("hello borg 2");
+    uapp.send_prompt("hello borg 2", false);
     check(st, "optimistic prompt creates 1 user item", (uapp.model.items.len() == 1) && (uapp.model.items[0].kind == .User) && (uapp.model.items[0].block_id == 0));
     mut ub := borg_proto::Builder::new();
     ur := borg_proto::RenderBlockCommitBuilder::init_root(&mut ub) ?? panic("init");
@@ -1990,6 +2115,7 @@ fn main() -> u64 {
     proto_round_trip(&mut st);
     client_smoke(&mut st);
     rpc_client(&mut st);
+    og_commands(&mut st);
     settings_flow(&mut st);
     sign_in_flow(&mut st);
     dictation(&mut st);

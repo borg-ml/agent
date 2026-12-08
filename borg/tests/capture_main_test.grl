@@ -605,6 +605,22 @@ fn target_tests(t: &mut Tally) {
     check(t, reply.ok && parsed.len() == 1 && parsed[0].session_id == "eeee0000-0000-7000-8000-000000000005" && parsed[0].latest_prompt == "p", "sessions.list reply parsed");
     err := capture_main::parse_borgd_reply(b"{\"id\":1,\"error\":{\"code\":-1,\"message\":\"nope\"}}");
     check(t, err.answered && !err.ok && err.error == "nope", "borgd error reply");
+
+    // target_workspace without a session: a name under $HOME or a path becomes a new-session target.
+    home := temp_root("ws");
+    fs::create_dir_all((home + "/abundance").bytes()) ?? ();
+    check(t, capture_main::workspace_dir(b"abundance", home.bytes()) == home + "/abundance", "workspace name resolves under home");
+    check(t, capture_main::workspace_dir((home + "/abundance").bytes(), b"/nowhere") == home + "/abundance", "workspace path resolves");
+    check(t, capture_main::workspace_dir(b"missing", home.bytes()) == "", "missing workspace does not resolve");
+    mut cli := capture_main::default_cli();
+    cli.target = home + "/abundance";
+    match capture_main::targets_from_reply(&cli, &reply) {
+        e: capture_main::CapErr => { check(t, false, "unmatched target_workspace yields a new-session target"); },
+        list: capture_main::Target[] => {
+            check(t, list.len() == 1 && list[0].session_id == "" && capture_main::target_label(&list[0]) == "abundance" && capture_main::hud_status(&list[0]) == "new", "unmatched target_workspace yields a new-session target");
+        }
+    }
+    fs::remove_dir_all(home.bytes()) ?? ();
     return;
 }
 
@@ -778,7 +794,7 @@ fn delivery_tests(t: &mut Tally) {
 
 // ---------------------------------------------------------------- end to end against a fake borgd
 
-// CAPTURE_TEST_ROLE=borgd: answers sessions.list / dictation.* / session.prompt on
+// CAPTURE_TEST_ROLE=borgd: answers sessions.list / session.create / dictation.* / session.prompt on
 // CAPTURE_TEST_SOCK, logging `method message_id text` lines to CAPTURE_TEST_LOG. The first
 // session.prompt connection is dropped unanswered to force a retry.
 fn borgd_role() -> u64 {
@@ -841,6 +857,7 @@ fn borgd_role() -> u64 {
                     "sessions.list" => {
                         reply = f"{{\"id\":{id},\"result\":[{{\"session_id\":\"0190f0e0-1234-7abc-8def-0123456789ab\",\"workspace_label\":\"agent\",\"cwd\":\"/tmp\",\"title\":\"Fix HUD\",\"status\":\"ready\",\"attached_viewers\":1}},{{\"session_id\":\"0190f0e0-1234-7abc-8def-0123456789ac\",\"workspace_label\":\"grail\",\"cwd\":\"/tmp\",\"title\":\"Other\",\"status\":\"running\",\"attached_viewers\":0}}]}}";
                     },
+                    "session.create" => { reply = f"{{\"id\":{id},\"result\":{{\"ok\":true,\"session_id\":\"0190F0E0-1234-7ABC-8DEF-0123456789AD\"}}}}"; },
                     "dictation.ensure" => { reply = f"{{\"id\":{id},\"result\":{{\"ready\":true}}}}"; },
                     "dictation.start" => {
                         reply = f"{{\"id\":{id},\"result\":{{\"recording_id\":\"rec-1\"}}}}\n{{\"event\":\"level\",\"value\":0.4}}";
@@ -861,7 +878,8 @@ fn borgd_role() -> u64 {
                 mid := capture_main::jget_str(&params, b"message_id");
                 text := capture_main::jget_str(&params, b"text").replace("\n", "|");
                 rid := capture_main::jget_str(&params, b"recording_id");
-                lines_log = lines_log + method + " " + mid + rid + " " + text + "\n";
+                cwd := capture_main::jget_str(&params, b"cwd");
+                lines_log = lines_log + method + " " + mid + rid + cwd + " " + text + "\n";
                 fs::write(log.bytes(), lines_log.bytes()) ?? ();
                 if reply.len() > 0 {
                     capture_main::write_all(fd, (reply + "\n").bytes(), 500);
@@ -1024,6 +1042,31 @@ fn e2e_tests(t: &mut Tally) {
     fs::write((root + "/borg/borgd.sock.stop").bytes(), b"") ?? ();
     wait_exit(&mut borgd, 3000);
     borgd.kill(100);
+
+    // MouseForward with borgd down and no session for editor.toml's target_workspace: the capture
+    // starts borgd, creates a session in that directory and delivers to it.
+    fs::remove_file((root + "/borg/borgd.sock.stop").bytes()) ?? ();
+    fs::remove_file((root + "/borgd.log").bytes()) ?? ();
+    ws := root + "/abundance";
+    fs::create_dir_all(ws.bytes()) ?? ();
+    fs::create_dir_all((root + "/config/borg").bytes()) ?? ();
+    fs::write((root + "/config/borg/editor.toml").bytes(), ("[capture]\ntarget_workspace = \"" + ws + "\"\n").bytes()) ?? ();
+    starter := root + "/borgd.sh";
+    fs::write(starter.bytes(), ("#!/bin/sh\nCAPTURE_TEST_ROLE=borgd exec " + process::executable().to_text_lossy() + "\n").bytes()) ?? ();
+    match process::run(&u8[][b"chmod".copy(), b"+x".copy(), starter.bytes().copy()]) {
+        e: process::Error => { check(t, false, "chmod borgd starter"); },
+        _ => {}
+    }
+    mut a3 := args_of(&["--mode", "still", "--json", "--note", "look here", "--dir"]);
+    a3.push(shots.bytes().text());
+    mut cap3 := spawn_role("capture", root.bytes(), &a3, &string["BORG_CAPTURE_BORGD_BIN=" + starter]);
+    check(t, wait_exit(&mut cap3, 15000) && cap3.exit_code == 0, "e2e: capture without borgd or a session exits cleanly");
+    out3 := cap3.out.to_text_lossy();
+    check(t, out3.contains("\"session_id\": \"0190f0e0-1234-7abc-8def-0123456789ad\"") && out3.contains("\"workspace\": \"abundance\""), "e2e: delivered to the session created for target_workspace");
+    log3 := (fs::read_text((root + "/borgd.log").bytes()) ?? "".to_string());
+    check(t, log3.contains("session.create " + ws + " ") && log3.contains("look here"), "e2e: borgd auto-started and session.create got the workspace cwd");
+    fs::write((root + "/borg/borgd.sock.stop").bytes(), b"") ?? ();
+    time::sleep_ms(100);
     fs::remove_dir_all(root.bytes()) ?? ();
     return;
 }

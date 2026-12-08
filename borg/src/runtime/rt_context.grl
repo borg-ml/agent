@@ -915,6 +915,13 @@ impl CompactionManager {
         }
         p
     }
+    // A manual compaction (`/compact`) is due whatever the pressure.
+    pub fn request(&mut self, total_tokens: u64) -> borg_types::BorgError!() {
+        if self.state.tag() <= 1 {
+            self.step(.Threshold(total_tokens))?;
+        }
+        return ();
+    }
     pub fn plan(&self, messages: &ContextMessage[]) -> CompactionSplit? {
         plan_compaction_split(messages, self.keep_recent_tokens)
     }

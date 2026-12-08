@@ -86,7 +86,7 @@ fn sizing(st: &mut Stats) {
     check(st, "launch width 120", tui_chrome::responsive_launch_width(120) == 80);
     check(st, "launch width caps at 84", tui_chrome::responsive_launch_width(200) == 84);
     check(st, "launch width never exceeds tiny terminals", (tui_chrome::responsive_launch_width(16) == 16) && (tui_chrome::responsive_launch_width(0) == 1));
-    check(st, "resume left width", (tui_chrome::resume_left_width(60) == 28) && (tui_chrome::resume_left_width(100) == 40) && (tui_chrome::resume_left_width(200) == 44));
+    check(st, "resume left width", (tui_chrome::resume_left_width(60) == 28) && (tui_chrome::resume_left_width(100) == 40) && (tui_chrome::resume_left_width(200) == 56));
     check(st, "shorten home", tui_chrome::shorten_home("/home/shulgin/agent", "/home/shulgin") == "~/agent");
     check(st, "home itself and trailing slash", (tui_chrome::shorten_home("/home/shulgin", "/home/shulgin/") == "~") && (tui_chrome::shorten_home("/home/shulginx/a", "/home/shulgin") == "/home/shulginx/a"));
 }
@@ -131,7 +131,7 @@ fn palette(st: &mut Stats) {
     }
     check(st, "palette lists the keybindings", keys == 10);
 
-    mut p := tui_chrome::PickerState::new(.CommandPalette, "Commands", opts);
+    mut p := tui_chrome::PickerState::new(.CommandPalette, "Command palette", opts);
     for c in "resu" {
         p.handle_key(&chr(c.u32()));
     }
@@ -204,10 +204,10 @@ fn slash(st: &mut Stats) {
     check(st, "bare slash lists everything", tui_chrome::slash_autocomplete_options("/").len() == tui_chrome::slash_commands().len());
     mut p := tui_chrome::PickerState::new(.SlashComplete, "", tui_chrome::slash_autocomplete_options("/"));
     p.set_filter("/co");
-    check(st, "slash picker filters by prefix", (p.filtered.len() == 2) && (p.selected_id() == "/copy"));
+    check(st, "slash picker filters by prefix", (p.filtered.len() == 3) && (p.selected_id() == "/copy") && (p.options[p.filtered[2]].id == "/connect"));
     mut g := tui_term::CellGrid::new(80, 24);
     hits := tui_chrome::draw_picker(&mut g, &mut p, 20, 80, 10, false);
-    check(st, "slash popup sits directly above the composer", (hits.len() == 2) && (hits[1].y == 19) && (hits[0].y == 18) && (hits[0].w == 80));
+    check(st, "slash popup sits directly above the composer", (hits.len() == 3) && (hits[2].y == 19) && (hits[0].y == 17) && (hits[0].w == 80));
     check(st, "slash popup uses the panel background", g.get(70, 19).bg == tui_term::COMMAND_PANEL_BG);
 }
 
@@ -244,16 +244,66 @@ fn resume_opts() -> tui_chrome::PickerOption[] {
 
 fn resume(st: &mut Stats) {
     mut narrow := tui_term::CellGrid::new(88, 30);
-    mut p := tui_chrome::PickerState::new(.Resume, "Resume", resume_opts());
-    hits := tui_chrome::draw_picker(&mut narrow, &mut p, 26, 88, 24, false);
-    check(st, "resume is one pane at 88 cols", !p.two_pane && !grid_has(&narrow, "Latest response") && (hits.len() == 6) && (hits[0].w == 88));
-    check(st, "one pane keeps the details", grid_has(&narrow, "Session number 0 title") && grid_has(&narrow, "2h ago"));
+    mut p := tui_chrome::PickerState::new(.Resume, "Resume session", resume_opts());
+    hits := tui_chrome::draw_picker(&mut narrow, &mut p, 26, 84, 28, false);
+    check(st, "resume is one pane at 88 cols", !p.two_pane && (hits.len() == 6) && (hits[0].w == 82) && (hits[0].y == 4));
+    check(st, "resume has the modal head, filter bar and hints", (row_text(&narrow, 1).find("Resume session").is_some()) && (row_text(&narrow, 1).find("Esc close").is_some()) && (row_text(&narrow, 2).find("Filter sessions").is_some()) && (narrow.next.cursor.y == 2) && (row_text(&narrow, 28).find("PgUp/PgDn older").is_some()));
+    r := row_text(&narrow, hits[0].y);
+    check(st, "one pane keeps the details, right-aligned", (r.find("Session number 0 title").is_some()) && (tui_term::text_width(r[0..(r.find("~/agent") ?? 0)]) + 7 == 83));
+    check(st, "clicks inside the panel stay in Resume", p.inside(3, 1) && p.inside(85, 28) && !p.inside(1, 1) && !p.inside(3, 29));
     mut wide := tui_term::CellGrid::new(130, 30);
-    mut q := tui_chrome::PickerState::new(.Resume, "Resume", resume_opts());
+    mut q := tui_chrome::PickerState::new(.Resume, "Resume session", resume_opts());
     q.handle_key(&tui_term::key(.Down, 0));
-    whits := tui_chrome::draw_picker(&mut wide, &mut q, 26, 130, 24, false);
-    check(st, "resume is two panes at 130 cols", q.two_pane && grid_has(&wide, "Latest response") && grid_has(&wide, "response of session 1"));
-    check(st, "two-pane hits cover only the session list", (whits.len() == 6) && (whits[0].w.u64() == tui_chrome::resume_left_width(126) + 1));
+    whits := tui_chrome::draw_picker(&mut wide, &mut q, 26, 126, 28, false);
+    check(st, "resume is two panes at 130 cols", q.two_pane && grid_has(&wide, "Latest response of session 1") && (row_text(&wide, 4).find("│ Session number 1 title").is_some()));
+    check(st, "two-pane hits cover only the session list", (whits.len() == 6) && (whits[0].w.u64() == tui_chrome::resume_left_width(122)));
+    q.handle_key(&chr(115));
+    q.handle_key(&chr(51));
+    check(st, "the filter matches ids and titles", (q.filtered.len() == 1) && (q.selected_id() == "s3"));
+    q.set_filter("~/agent");
+    check(st, "the filter matches workspaces", q.filtered.len() == 6);
+    q.set_filter("zzz");
+    tui_chrome::draw_picker(&mut wide, &mut q, 26, 126, 28, false);
+    check(st, "no match empties the preview", grid_has(&wide, "No matching session"));
+    mut many := tui_chrome::PickerOption[];
+    for i in 40 {
+        many.push(tui_chrome::PickerOption::new(&f"s{i}".bytes().copy(), &f"Session {i}".bytes().copy(), "1h ago"));
+    }
+    mut l := tui_chrome::PickerState::new(.Resume, "Resume session", many);
+    mut g := tui_term::CellGrid::new(130, 22);
+    tui_chrome::draw_picker(&mut g, &mut l, 18, 126, 20, false);
+    check(st, "a long session list shows its position", grid_has(&g, "1–16 of 40"));
+    check(st, "relative times", (tui_chrome::time_ago(0, 30000) == "just now") && (tui_chrome::time_ago(0, 300000) == "5m ago") && (tui_chrome::time_ago(0, 3 * 3600000) == "3h ago") && (tui_chrome::time_ago(0, 2 * 86400000) == "2d ago"));
+}
+
+// The model menu is a near-fullscreen modal: the whole panel is clickable without dismissing it,
+// rows carry right-aligned provider metadata, and a long catalog scrolls with a position readout.
+fn model_menu(st: &mut Stats) {
+    mut opts := tui_chrome::PickerOption[];
+    for i in 60 {
+        id := f"model-{i}".bytes().copy();
+        mut o := tui_chrome::PickerOption::new(&id, &id, if i < 30 { "Claude · flagship" } else { "OpenAI · fast" });
+        o.category = (if i < 30 { "Claude" } else { "OpenAI" }).bytes().copy();
+        o.current = i == 40;
+        opts.push(o);
+    }
+    mut p := tui_chrome::PickerState::new(.Model, "Choose model", opts);
+    mut g := tui_term::CellGrid::new(120, 40);
+    hits := tui_chrome::draw_picker(&mut g, &mut p, 36, 116, 38, false);
+    check(st, "model menu covers nearly the whole terminal", (p.frame.x == 2) && (p.frame.y == 1) && (p.frame.w == 116) && (p.frame.h == 38) && (hits.len() > 30) && (hits[0].w == 113));
+    check(st, "model menu has a title, filter, sections and hints", grid_has(&g, "Choose model") && grid_has(&g, "Type to filter models") && grid_has(&g, "OPENAI") && grid_has(&g, "Esc close") && grid_has(&g, "of 62"));
+    check(st, "the current model starts selected and checkmarked", (p.selected_id() == "model-40") && grid_has(&g, "✓"));
+    r := row_text(&g, hits[0].y);
+    at := r.find("flagship") ?? 0;
+    check(st, "metadata is right-aligned", tui_term::text_width(r[0..at]) + 8 == 114);
+    check(st, "clicks inside the panel stay in the menu", p.inside(3, 1) && p.inside(117, 38) && !p.inside(1, 1) && !p.inside(3, 39));
+    top := p.scroll;
+    p.handle_mouse(&mouse(.ScrollUp, hits[0].x, hits[0].y));
+    check(st, "the wheel scrolls the model list", p.scroll + 3 == top);
+    p.handle_key(&chr(51));
+    p.handle_key(&chr(49));
+    tui_chrome::draw_picker(&mut g, &mut p, 36, 116, 38, false);
+    check(st, "typing filters the models", (p.filtered.len() == 1) && (p.selected_id() == "model-31") && (g.next.cursor.y == 2));
 }
 
 fn line(text: &[u8]) -> tui_markdown::StyledLine {
@@ -502,6 +552,7 @@ fn main() -> u64 {
     slash(&mut st);
     mention(&mut st);
     resume(&mut st);
+    model_menu(&mut st);
     find(&mut st);
     git(&mut st);
     status(&mut st);

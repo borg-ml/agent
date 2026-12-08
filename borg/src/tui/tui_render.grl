@@ -394,7 +394,11 @@ fn add_elapsed_tail(line: &mut tui_markdown::StyledLine, right: &[u8], width: u6
     m.has_elapsed_tail = true;
 }
 
+// OG apply_line_background: a diff row keeps its own full-width tint.
 fn paint_bg(line: &mut tui_markdown::StyledLine, bg: tui_term::Color) {
+    if (line.fill == tui_term::DIFF_ADDED_BG) || (line.fill == tui_term::DIFF_REMOVED_BG) {
+        return;
+    }
     for k in line.spans.len() {
         if line.spans[k].style.bg == tui_term::RESET {
             line.spans[k].style.bg = bg;
@@ -573,132 +577,116 @@ fn push_markdown(o: &mut Out, entry: u64, r: &tui_markdown::Rendered, info: &tui
 
 // ---- messages ----
 
-fn render_user(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
-    w := opts.width;
-    mut bg := tui_term::MESSAGE_BG;
-    if opts.hovered_entry == idx {
-        bg = tui_term::MESSAGE_HOVER_BG;
-    }
-    rail := tui_markdown::StyledSpan[span(" │ ", tui_term::Style { fg: tui_term::USER_LABEL_BLUE, bg: bg, attrs: 0 })];
-    start := o.lines.len();
-    mut pad := line_of(rail_copy(&rail));
-    paint_bg(&mut pad, bg);
-    o.push(pad, LineMeta { entry_idx: idx, is_code_gutter: false, is_wrapped_cont: false, diff_kind: 0, split_divider_col: 0, content_start: 3, content_end: 3, has_elapsed_tail: false });
-    mut label := e.label.copy();
-    if label.len() == 0 {
-        label.append("You");
-    }
-    mut head := rail_copy(&rail);
-    head.push(span(&label, tui_term::Style { fg: tui_term::USER_LABEL_BLUE, bg: bg, attrs: tui_term::ATTR_BOLD }));
-    if e.time.len() != 0 {
-        mut t := spaces(2);
-        t.append(&e.time);
-        head.push(span(&t, tui_term::Style { fg: tui_term::DARK_GRAY, bg: bg, attrs: 0 }));
-    }
-    mut hl := line_of(head);
-    paint_bg(&mut hl, bg);
-    hm := text_meta(idx, &hl);
-    o.push(hl, LineMeta { entry_idx: idx, is_code_gutter: false, is_wrapped_cont: false, diff_kind: 0, split_divider_col: 0, content_start: 3, content_end: hm.content_end, has_elapsed_tail: false });
-    mut info := tui_markdown::LineInfo[];
-    body_w := (w - w.min(3 + MESSAGE_PAD)).max(1);
-    r := tui_markdown::render_markdown_lines(&e.text, body_w, tui_term::Style { fg: tui_term::USER_TEXT, bg: bg, attrs: 0 }, true, &mut info);
-    push_markdown(o, idx, &r, &info, &rail, bg, true, opts.hovered_link);
-    if e.attachments.len() != 0 {
-        badge := tui_term::message_badge_colors(tui_term::USER_LABEL_BLUE);
-        mut row := rail_copy(&rail);
-        mut used: u64 = 3;
-        for a in &e.attachments {
-            mut chip := u8[];
-            if a.starts_with("Pasted") || a.starts_with("[Pasted") {
-                chip.append(" ⧉ ");
-            } else {
-                chip.append(" ⎘ ");
-            }
-            chip.append(a);
-            chip.push(32);
-            chip2 := truncate_cells(&chip, (w - w.min(5)).max(4));
-            cw := tui_term::text_width(&chip2);
-            if (used > 3) && (used + cw + 1 > w) {
-                mut l := line_of(row.replace(rail_copy(&rail)));
-                paint_bg(&mut l, bg);
-                m := text_meta(idx, &l);
-                o.push(l, m);
-                used = 3;
-            }
-            if used > 3 {
-                row.push(span(" ", tui_term::Style { fg: tui_term::RESET, bg: bg, attrs: 0 }));
-                used += 1;
-            }
-            row.push(span(&chip2, tui_term::Style { fg: badge.text, bg: badge.bg, attrs: tui_term::ATTR_BOLD }));
-            used += cw;
-        }
-        mut l := line_of(row);
-        paint_bg(&mut l, bg);
-        m := text_meta(idx, &l);
-        o.push(l, m);
-    }
-    mut tail := line_of(rail_copy(&rail));
-    paint_bg(&mut tail, bg);
-    o.push(tail, LineMeta { entry_idx: idx, is_code_gutter: false, is_wrapped_cont: false, diff_kind: 0, split_divider_col: 0, content_start: 3, content_end: 3, has_elapsed_tail: false });
-    o.rows.push(RowRange { entry_idx: idx, start: start, end: o.lines.len() });
-}
-
-fn rail_copy(rail: &tui_markdown::StyledSpan[]) -> tui_markdown::StyledSpan[] {
-    mut out := tui_markdown::StyledSpan[];
-    for s in rail {
-        out.push(copy_span(s));
-    }
-    return out;
-}
-
-fn badge_header(label: &[u8], accent: tui_term::Color) -> tui_markdown::StyledSpan[] {
+fn badge_header(label: &[u8], accent: tui_term::Color, bg: tui_term::Color) -> tui_markdown::StyledSpan[] {
     badge := tui_term::message_badge_colors(accent);
     mut t := u8[32];
     t.append(label);
     t.push(32);
     return tui_markdown::StyledSpan[
-        span("  ", tui_term::PLAIN),
+        span("  ", tui_term::Style { fg: tui_term::RESET, bg: bg, attrs: 0 }),
         span("▌", tui_term::Style { fg: accent, bg: badge.bg, attrs: 0 }),
         span(&t, tui_term::Style { fg: badge.text, bg: badge.bg, attrs: tui_term::ATTR_BOLD }),
         span("▐", tui_term::Style { fg: accent, bg: badge.bg, attrs: 0 })
     ];
 }
 
-fn render_assistant(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
-    w := opts.width;
-    start := o.lines.len();
-    mut label := e.label.copy();
-    if label.len() == 0 {
-        label.append("Borg");
+fn pad_meta(idx: u64) -> LineMeta {
+    return LineMeta { entry_idx: idx, is_code_gutter: false, is_wrapped_cont: false, diff_kind: 0, split_divider_col: 0, content_start: MESSAGE_PAD, content_end: MESSAGE_PAD, has_elapsed_tail: false };
+}
+
+fn push_painted(o: &mut Out, idx: u64, spans: tui_markdown::StyledSpan[], bg: tui_term::Color) {
+    mut l := line_of(spans);
+    paint_bg(&mut l, bg);
+    mut m := text_meta(idx, &l);
+    m.content_start = MESSAGE_PAD.min(m.content_end);
+    o.push(l, m);
+}
+
+fn attachment_rows(o: &mut Out, idx: u64, e: &RenderEntry, w: u64, bg: tui_term::Color) {
+    badge := tui_term::message_badge_colors(tui_term::USER_LABEL_BLUE);
+    mut row := tui_markdown::StyledSpan[span("  ", tui_term::PLAIN)];
+    mut used := MESSAGE_PAD;
+    for a in &e.attachments {
+        mut chip := u8[];
+        if a.starts_with("Pasted") || a.starts_with("[Pasted") {
+            chip.append(" ⧉ ");
+        } else {
+            chip.append(" ⎘ ");
+        }
+        chip.append(a);
+        chip.push(32);
+        chip2 := truncate_cells(&chip, (w - w.min(MESSAGE_PAD * 2)).max(4));
+        cw := tui_term::text_width(&chip2);
+        if (used > MESSAGE_PAD) && (used + cw + 1 > w) {
+            push_painted(o, idx, row.replace(tui_markdown::StyledSpan[span("  ", tui_term::PLAIN)]), bg);
+            used = MESSAGE_PAD;
+        }
+        if used > MESSAGE_PAD {
+            row.push(span(" ", tui_term::PLAIN));
+            used += 1;
+        }
+        row.push(span(&chip2, tui_term::Style { fg: badge.text, bg: badge.bg, attrs: tui_term::ATTR_BOLD }));
+        used += cw;
     }
-    mut head := badge_header(&label, tui_term::BORG_ORANGE);
+    push_painted(o, idx, row, bg);
+}
+
+// A user or assistant message (OG transcript.rs `is_chat_message`): a full-width MESSAGE_BG card
+// (MESSAGE_HOVER_BG under the pointer) of a blank row, the badge header, the body indented two
+// cells, and a closing blank row.
+fn render_message(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
+    w := opts.width;
+    user := e.kind == .User;
+    mut bg := tui_term::MESSAGE_BG;
+    if opts.hovered_entry == idx {
+        bg = tui_term::MESSAGE_HOVER_BG;
+    }
+    start := o.lines.len();
+    mut top := tui_markdown::StyledLine::empty();
+    paint_bg(&mut top, bg);
+    o.push(top, pad_meta(idx));
+    mut label := e.label.copy();
+    mut accent := tui_term::BORG_ORANGE;
+    mut text := tui_term::Style { fg: tui_term::RESET, bg: bg, attrs: 0 };
+    if user {
+        accent = tui_term::USER_LABEL_BLUE;
+        text.fg = tui_term::USER_TEXT;
+        if label.len() == 0 {
+            label.append("You");
+        }
+    } else if label.len() == 0 {
+        label.append("borg");
+    }
+    mut head := badge_header(&label, accent, bg);
+    dim := tui_term::Style { fg: tui_term::DARK_GRAY, bg: bg, attrs: 0 };
     if e.meta.len() != 0 {
         mut t := spaces(2);
         t.append(&e.meta);
-        head.push(span(&t, tui_term::fg(tui_term::DARK_GRAY)));
+        head.push(span(&t, dim));
     }
     if e.time.len() != 0 {
         mut t := spaces(2);
         t.append(&e.time);
-        head.push(span(&t, tui_term::fg(tui_term::DARK_GRAY)));
+        head.push(span(&t, dim));
     }
-    hl := line_of(head);
-    hm := text_meta(idx, &hl);
-    o.push(hl, hm);
+    push_painted(o, idx, head, bg);
+    body_start := o.lines.len();
     mut info := tui_markdown::LineInfo[];
-    body_w := (w - w.min(MESSAGE_PAD * 2)).max(1);
-    r := tui_markdown::render_markdown_lines(&e.text, body_w, tui_term::PLAIN, false, &mut info);
-    pad := tui_markdown::StyledSpan[span("  ", tui_term::PLAIN)];
-    hovered := opts.hovered_entry == idx;
-    push_markdown(o, idx, &r, &info, &pad, tui_term::MESSAGE_HOVER_BG, hovered, opts.hovered_link);
-    if e.running {
-        l := line_of(tui_markdown::StyledSpan[span("    ◌ responding", tui_term::fg(tui_term::CYAN))]);
-        m := text_meta(idx, &l);
-        o.push(l, m);
+    r := tui_markdown::render_markdown_lines(&e.text, (w - w.min(MESSAGE_PAD * 2)).max(1), text, user, &mut info);
+    push_markdown(o, idx, &r, &info, &tui_markdown::StyledSpan[span("  ", tui_term::PLAIN)], bg, true, opts.hovered_link);
+    if e.attachments.len() != 0 {
+        attachment_rows(o, idx, e, w, bg);
     }
-    if hovered {
-        paint_bg(&mut o.lines[start], tui_term::MESSAGE_HOVER_BG);
+    if e.running && !user {
+        push_painted(o, idx, tui_markdown::StyledSpan[span("    ◌ responding", tui_term::fg(tui_term::CYAN))], bg);
     }
+    while (o.lines.len() > body_start) && (o.lines[o.lines.len() - 1].plain().trim().len() == 0) {
+        o.lines.pop();
+        o.meta.pop();
+    }
+    mut bottom := tui_markdown::StyledLine::empty();
+    paint_bg(&mut bottom, bg);
+    o.push(bottom, pad_meta(idx));
     o.rows.push(RowRange { entry_idx: idx, start: start, end: o.lines.len() });
 }
 
@@ -1195,14 +1183,48 @@ fn card_header(accent: tui_term::Color, title: &[u8], meta: &[u8]) -> tui_markdo
     return line_of(tui_markdown::StyledSpan[span(&t, sty(accent, tui_term::ATTR_BOLD)), span(meta, tui_term::fg(tui_term::DARK_GRAY))]);
 }
 
+// Where an indented card row's wrapped text continues (OG card_hanging_indent): after a `• `
+// bullet, or after the column gap of a `Label    value` row. Unindented prose never hangs.
+fn card_hang(line: &[u8]) -> u64 {
+    mut indent: u64 = 0;
+    while (indent < line.len()) && (line[indent] == 32) {
+        indent += 1;
+    }
+    if indent == 0 {
+        return 0;
+    }
+    body := line[indent..line.len()];
+    if body.starts_with("• ") {
+        return indent + 2;
+    }
+    if let Some(gap) = body.find("  ") {
+        mut v := gap;
+        while (v < body.len()) && (body[v] == 32) {
+            v += 1;
+        }
+        return indent + tui_term::text_width(body[0..gap]) + v - gap;
+    }
+    return indent;
+}
+
 fn card_text(o: &mut Out, idx: u64, text: &[u8], width: u64, style: tui_term::Style) {
     pad := tui_markdown::StyledSpan[span("  ", tui_term::PLAIN)];
+    tw := width - width.min(4);
     for l in &line_ranges_of(text) {
+        mut hang := card_hang(l);
+        if hang * 2 > tw {
+            hang = 0;
+        }
+        mut cont := spaces(2);
+        cont.append(&spaces(hang));
         mut rows := tui_markdown::StyledLine[];
-        tui_markdown::wrap_spans(&tui_markdown::StyledSpan[span(l, style)], width - width.min(2), &pad, &pad, tui_term::RESET, true, &mut rows);
+        tui_markdown::wrap_spans(&tui_markdown::StyledSpan[span(l, style)], width - width.min(2), &pad, &tui_markdown::StyledSpan[span(&cont, tui_term::PLAIN)], tui_term::RESET, true, &mut rows);
         for k, r in &rows {
             mut m := text_meta(idx, r);
             m.content_start = 2;
+            if k > 0 {
+                m.content_start += hang;
+            }
             m.is_wrapped_cont = k > 0;
             o.push(tui_markdown::StyledLine { spans: tui_markdown_copy(&r.spans), fill: r.fill }, m);
         }
@@ -1431,10 +1453,8 @@ pub fn render_transcript(entries: &RenderEntry[], opts: &RenderOptions) -> Rende
             i = j;
             continue;
         }
-        if e.kind == .User {
-            render_user(&mut o, i, e, &op);
-        } else if e.kind == .Assistant {
-            render_assistant(&mut o, i, e, &op);
+        if (e.kind == .User) || (e.kind == .Assistant) {
+            render_message(&mut o, i, e, &op);
         } else if e.kind == .Thinking {
             render_thinking(&mut o, i, e, &op);
         } else {

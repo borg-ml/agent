@@ -370,6 +370,17 @@ fn invoke_frame(cmd: &[u8], action: &str, payload: &str, sid: &[u8]) -> u8[] {
     b.bytes().copy()
 }
 
+fn set_goal_frame(sid: &[u8], objective: &[u8]) -> u8[] {
+    mut b := borg_proto::Builder::new();
+    m := borg_proto::ControlGoalBuilder::init_root(&mut b)!;
+    m.set_client_cmd_id(&mut b, &rt_daemon::new_uuid())!;
+    m.set_session_id(&mut b, sid)!;
+    m.set_action(&mut b, borg_proto::GoalAction(borg_proto::GOAL_ACTION_SET))!;
+    m.set_objective(&mut b, objective)!;
+    b.finish(borg_proto::Kind::ControlGoal.u8().u64())!;
+    b.bytes().copy()
+}
+
 struct Ctl {
     c: net_tunnel::TunnelClient,
     identity: u64,
@@ -565,7 +576,7 @@ fn test_control(t: &mut Tally, mock: &str) {
 
     s := control_ok(&mut ctl, &mut d, t, "settings.get", "", &raw);
     check(t, (text_at(&s, b"provider") == "claude") && (text_at(&s, b"model") == "claude-opus-5-5") && (sub(&s, b"efforts").len() == 5), "settings.get: the envelope's session names provider, model and efforts");
-    check(t, (rt_daemon::jget_bool(&s, b"fast_offered")) && !rt_daemon::jget_bool(&s, b"effort_optional") && (rt_daemon::jget_u64(&s, b"access", 9) == 1), "settings.get: speed, mandatory thinking and access");
+    check(t, (rt_daemon::jget_bool(&s, b"fast_offered")) && !rt_daemon::jget_bool(&s, b"effort_optional") && (rt_daemon::jget_u64(&s, b"access", 9) == 0), "settings.get: speed, mandatory thinking and access");
     check(t, (sub(&s, b"lanes").len() == 11) && rt_daemon::jget_bool(&s, b"has_any_credentials"), "settings.get: eleven lanes and the Claude login");
     check(t, (sub(&s, b"colours").len() == 4) && (rt_daemon::jget_u64(&s, b"refresh_fps", 0) == 120) && (text_at(&sub(&s, b"capture"), b"mode") == "auto") && s.get(b"utc_offset_s").is_some() && sub(&s, b"dictation").get(b"missing").is_some(), "settings.get: appearance, capture, dictation and clock");
     check(t, (text_at(&s, b"mcp_summary") == "No MCP servers configured") && (text_at(&s, b"lsp_summary").len() > 0) && contains(text_at(&s, b"remote_summary").bytes(), b"paired device"), "settings.get: service summaries");
@@ -574,8 +585,8 @@ fn test_control(t: &mut Tally, mock: &str) {
     check(t, (text_at(&e, b"effort") == "max") && (d.settings.prefs.effort == "max") && contains(read_text(&f"{root}/cfg/agent.toml").bytes(), b"effort = \"max\""), "settings.set: the session and agent.toml take the effort");
     st := control_ok(&mut ctl, &mut d, t, "settings.set", "{\"key\":\"response_streaming\",\"value\":\"token\"}", &none);
     check(t, rt_daemon::jget_bool(&st, b"streaming_word"), "settings.set: the screen's alias lands on streaming_word");
-    a := control_ok(&mut ctl, &mut d, t, "settings.set", "{\"key\":\"access\",\"value\":0}", &raw);
-    check(t, rt_daemon::jget_u64(&a, b"access", 9) == 0, "settings.set: full access for the session");
+    a := control_ok(&mut ctl, &mut d, t, "settings.set", "{\"key\":\"access\",\"value\":2}", &raw);
+    check(t, rt_daemon::jget_u64(&a, b"access", 9) == 2, "settings.set: manual access for the session");
     bad := control(&mut ctl, &mut d, t, "settings.set", "{\"key\":\"refresh_fps\",\"value\":\"0\"}", &none);
     check(t, !rt_daemon::jget_bool(&bad, b"ok") && contains(text_at(&bad, b"error").bytes(), b"refresh_fps"), "settings.set: an invalid value is refused with its key");
     p := control_ok(&mut ctl, &mut d, t, "settings.set_pinned_models", "{\"models\":[\"claude-opus-5-5\",\"gpt-6-sol\"]}", &none);
@@ -630,6 +641,31 @@ fn test_control(t: &mut Tally, mock: &str) {
     unknown := control(&mut ctl, &mut d, t, "no.such", "", &none);
     check(t, !rt_daemon::jget_bool(&unknown, b"ok") && contains(text_at(&unknown, b"error").bytes(), b"unknown method"), "control: unknown methods answer an error");
 
+    // The TUI's /goal, /plan and /compact.
+    before := seen(mock).len();
+    ctl.c.tunnel().send(1, borg_proto::Kind::ControlGoal.u8().u64(), 0, set_goal_frame(&raw, b"ship it")) ?? ();
+    gdeadline := now() + 5000;
+    while !contains(journal(&d, &raw).text.bytes(), b"Goal active: ship it") && (now() < gdeadline) {
+        ctl.c.step();
+        d.step(5);
+    }
+    check(t, spin_idle(&mut d, si, 20000) && (seen(mock).len() > before) && contains(journal(&d, &raw).text.bytes(), b"Goal active: ship it"), "goal: ControlGoal SET shows the goal and starts working on it");
+    ctl.c.tunnel().send(1, borg_proto::Kind::ControlGoal.u8().u64(), 0, set_goal_frame(&raw, b"ship it twice")) ?? ();
+    rdeadline := now() + 5000;
+    while !contains(journal(&d, &raw).text.bytes(), b"Goal active: ship it twice") && (now() < rdeadline) {
+        ctl.c.step();
+        d.step(5);
+    }
+    spin_idle(&mut d, si, 20000);
+    gg := control_ok(&mut ctl, &mut d, t, "goal.get", "", &raw);
+    check(t, (text_at(&sub(&gg, b"goal"), b"status") == "active") && (text_at(&sub(&gg, b"goal"), b"objective") == "ship it twice"), "goal: a new /goal replaces the open one");
+    pa := control_ok(&mut ctl, &mut d, t, "plan.add", "{\"content\":\"write tests\"}", &raw);
+    check(t, (sub(&pa, b"items").len() == 1) && (rt_daemon::jget_u64(&pa, b"revision", 0) == 1), "plan.add: a pending item");
+    pg := control_ok(&mut ctl, &mut d, t, "plan.get", "", &raw);
+    check(t, contains(json::to_text(&pg).bytes(), b"\"content\":\"write tests\",\"status\":\"pending\""), "plan.get: the plan");
+    cm := control_ok(&mut ctl, &mut d, t, "session.compact", "", &raw);
+    check(t, cm.get(b"compacted").is_some(), "session.compact: answers whether it compacted");
+
     // The same calls on the local JSON-RPC socket.
     mut r := rpc_open(&f"{root}/run/borgd.sock");
     gs := rpc(&mut r, &mut d, 1, "settings.get", &f"{{\"session_id\":\"{rt_daemon::uuid_text(&raw)}\"}}");
@@ -642,7 +678,7 @@ fn test_control(t: &mut Tally, mock: &str) {
     mut d2 := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
     mut r2 := rpc_open(&f"{root}/run/borgd.sock");
     g2 := sub(&rpc(&mut r2, &mut d2, 2, "settings.get", &f"{{\"session_id\":\"{rt_daemon::uuid_text(&raw)}\"}}"), b"result");
-    check(t, (text_at(&g2, b"effort") == "max") && (rt_daemon::jget_u64(&g2, b"access", 9) == 0) && (sub(&g2, b"pinned_models").len() == 2), "settings: session and agent.toml settings survive a restart");
+    check(t, (text_at(&g2, b"effort") == "max") && (rt_daemon::jget_u64(&g2, b"access", 9) == 2) && (sub(&g2, b"pinned_models").len() == 2), "settings: session and agent.toml settings survive a restart");
     rpc_close(&r2);
     d2.shutdown();
     rm_rf(root.bytes());

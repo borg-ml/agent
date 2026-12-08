@@ -50,6 +50,7 @@ pub const RELEASE_POLL_MS: u64 = 15;
 pub const MIN_FRAME_INTERVAL_MS: u64 = 80;
 pub const DELIVERY_ATTEMPTS: u64 = 3;
 pub const DELIVERY_TIMEOUT_MS: u64 = 10000;
+pub const BORGD_START_MS: u64 = 5000;
 pub const CONTEXT_FILE_NAME: string = ".borg/capture-context.json";
 
 extern "C" lib "c" as "read" fn c_read(fd: i32, buf: &mut [u8]) -> i64;
@@ -360,7 +361,7 @@ pub fn parse_args_over(base: Cli, args: &string[]) -> Parsed {
 
 pub fn usage() -> string {
     mut s := "Usage: borg-capture [stop|cancel|status|doctor] [OPTIONS]\n\n".to_string();
-    s = s + "Screenshot (tap) or multi-frame burst (hold), dictate a note and send it to a live Borg session.\n";
+    s = s + "Screenshot (tap) or multi-frame burst (hold), dictate a note and send it to a Borg session.\n";
     s = s + "A second invocation toggles the running capture (stop dictation / end the burst).\n\n";
     s = s + "Subcommands:\n";
     s = s + "  stop                      Stop an active burst or recording and send\n";
@@ -369,7 +370,8 @@ pub fn usage() -> string {
     s = s + "  doctor                    Check helpers, screenshot tools, dictation and borgd\n\n";
     s = s + "Options:\n";
     s = s + "  --mode auto|still|multiframe      auto = tap for still, hold for burst (default auto)\n";
-    s = s + "  --target WORKSPACE|PATH|ID        Live session by workspace, directory or id prefix\n";
+    s = s + "  --target WORKSPACE|PATH|ID        Session by workspace, directory or id prefix; a new\n";
+    s = s + "                                    session in that directory (or ~/WORKSPACE) when none\n";
     s = s + "  --session UUID                    Explicit live session id\n";
     s = s + "  --hold-button forward|back|none   Mouse side button for tap/hold (default forward)\n";
     s = s + "  --hold-threshold-ms N             Hold threshold, clamped to 100..2000 (default 260)\n";
@@ -391,7 +393,7 @@ pub fn usage() -> string {
     s = s + "the environment, which overrides the file.\n";
     s = s + "Environment: BORG_CAPTURE_SCREENSHOT_COMMAND (custom tool, {dir}/{output} expanded),\n";
     s = s + "BORG_CAPTURE_SOUNDS=0|1, BORG_CAPTURE_NOTIFICATIONS=0|1, BORG_CAPTURE_HUD_BIN,\n";
-    s = s + "BORG_CAPTURE_EVDEV_BIN, XDG_RUNTIME_DIR.\n";
+    s = s + "BORG_CAPTURE_EVDEV_BIN, BORG_CAPTURE_BORGD_BIN, XDG_RUNTIME_DIR.\n";
     s
 }
 
@@ -441,6 +443,13 @@ pub fn expand_tilde(raw: &[u8]) -> string {
     raw.text()
 }
 
+fn is_dir(path: &[u8]) -> bool {
+    match fs::metadata(path) {
+        m: fs::Metadata => { return m.is_dir(); },
+        e: fs::Error => { return false; }
+    }
+}
+
 pub fn screenshot_dir(cli: &Cli) -> string {
     if cli.dir.len() > 0 {
         return cli.dir.bytes().text();
@@ -479,6 +488,10 @@ pub fn borgd_socket_path() -> string {
     xdg := env::var(b"XDG_RUNTIME_DIR") ?? "".to_string();
     if xdg.len() > 0 {
         return xdg + "/borg/borgd.sock";
+    }
+    run := f"/run/user/{current_uid()}";
+    if is_dir(run.bytes()) {
+        return run + "/borg/borgd.sock";
     }
     f"/tmp/borg-{current_uid()}/borgd.sock"
 }
@@ -843,6 +856,10 @@ pub fn no_child() -> Child {
 
 // Spawns `argv` (PATH-searched) in its own process group, dying with us. `envp` empty inherits.
 pub fn spawn(argv: &string[], envp: &string[], pipe_in: bool, pipe_out: bool, pipe_err: bool) -> Child {
+    spawn_flags(argv, envp, ffi_sys::BORG_SPAWN_PDEATHSIG, pipe_in, pipe_out, pipe_err)
+}
+
+fn spawn_flags(argv: &string[], envp: &string[], flags: u32, pipe_in: bool, pipe_out: bool, pipe_err: bool) -> Child {
     mut child := no_child();
     if argv.len() == 0 {
         return child;
@@ -873,7 +890,7 @@ pub fn spawn(argv: &string[], envp: &string[], pipe_in: bool, pipe_out: bool, pi
             argv: av.cptr(),
             envp: CPtr::null(),
             cwd: CPtr::null(),
-            flags: ffi_sys::BORG_SPAWN_PDEATHSIG,
+            flags: flags,
             stdin_mode: ffi_sys::BORG_STDIO_NULL,
             stdout_mode: ffi_sys::BORG_STDIO_NULL,
             stderr_mode: ffi_sys::BORG_STDIO_NULL,
@@ -1868,7 +1885,7 @@ pub fn hud_status(t: &Target) -> string {
     if t.pending_approval {
         return "approval".to_string();
     }
-    running := (t.status == "running") || (t.status == "starting");
+    running := (t.status == "running") || (t.status == "starting") || (t.status == "working");
     if t.attached_viewers == 0 {
         if running {
             return "running".to_string();
@@ -1882,6 +1899,7 @@ pub fn hud_status(t: &Target) -> string {
         "waiting_for_approval" => "approval".to_string(),
         "failed" => "failed".to_string(),
         "stopped" => "stopped".to_string(),
+        "new" => "new".to_string(),
         _ => "idle".to_string()
     }
 }
@@ -2962,8 +2980,83 @@ fn wait_pending(rt: &mut Rt, p: &mut Pending, timeout_ms: u64, cancellable: bool
     r
 }
 
-pub fn borgd_available() -> bool {
-    fs::exists(borgd_socket_path().bytes())
+pub fn borgd_alive() -> bool {
+    sp := cstr_of(borgd_socket_path().bytes());
+    mut out := ffi_sys::FdOut { val: -1 };
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_sys::borg_ipc_connect(sp.cstr(), &mut out);
+    }
+    if rc != 0 {
+        return false;
+    }
+    close_fd(out.val);
+    true
+}
+
+// Starts borgd (beside this binary, else on PATH) detached when its socket does not answer, so a
+// capture works before any Borg window was opened. Does not wait; see `wait_borgd`.
+fn start_borgd() -> bool {
+    if borgd_alive() {
+        return true;
+    }
+    bin := helper_path(b"borgd", b"BORG_CAPTURE_BORGD_BIN");
+    if bin.len() == 0 {
+        return false;
+    }
+    spawn_flags(&string[bin], &string[], ffi_sys::BORG_SPAWN_NEW_SESSION, false, false, false).running
+}
+
+fn wait_borgd(rt: &mut Rt) -> bool {
+    deadline := now_ms() + BORGD_START_MS;
+    while !borgd_alive() {
+        if now_ms() >= deadline {
+            return false;
+        }
+        rt.tick(50);
+    }
+    true
+}
+
+// The sessions.list reply, asked again once a just-started borgd accepts connections.
+fn list_reply(rt: &mut Rt, p: &mut Pending) -> BorgdReply {
+    mut reply := wait_pending(rt, p, 2000, false);
+    p.close();
+    if !reply.answered && wait_borgd(rt) {
+        mut again := borgd_send(borgd_socket_path().bytes(), 1, b"sessions.list", sessions_list_params(&rt.cli));
+        reply = wait_pending(rt, &mut again, 2000, false);
+        again.close();
+    }
+    reply
+}
+
+// The directory a `--target` / `target_workspace` names: an existing absolute path (`~`
+// expanded), else `<home>/<name>`; "" when neither is a directory.
+pub fn workspace_dir(target: &[u8], home: &[u8]) -> string {
+    path := expand_tilde(target);
+    if path.bytes().starts_with(b"/") {
+        if is_dir(path.bytes()) {
+            return canonical(path.bytes());
+        }
+        return "".to_string();
+    }
+    if (target.len() > 0) && !target.contains(b"/") {
+        under := home.text() + "/" + target.text();
+        if is_dir(under.bytes()) {
+            return canonical(under.bytes());
+        }
+    }
+    "".to_string()
+}
+
+// The target for a workspace without a session: no id yet; delivery creates the session.
+pub fn new_session_target(dir: &[u8]) -> Target {
+    mut t := empty_target();
+    t.workspace = basename(dir);
+    t.cwd = dir.text();
+    t.title = "New session".to_string();
+    t.status = "new".to_string();
+    t
 }
 
 pub fn sessions_list_params(cli: &Cli) -> json::Value {
@@ -3001,7 +3094,11 @@ pub fn targets_from_reply(cli: &Cli, reply: &BorgdReply) -> CapErr!Target[] {
     ranked := rank_targets(&all, cli.target.bytes());
     if ranked.len() == 0 {
         if cli.target.len() > 0 {
-            return CapErr { msg: "no live Borg session matched `" + cli.target + "` — start Borg in that workspace or check `borg-capture doctor`" };
+            dir := workspace_dir(cli.target.bytes(), home_dir().bytes());
+            if dir.len() > 0 {
+                return Target[new_session_target(dir.bytes())];
+            }
+            return CapErr { msg: "no Borg session or workspace directory matched `" + cli.target + "` — set capture.target_workspace to a directory or check `borg-capture doctor`" };
         }
         return err(b"no live Borg sessions found");
     }
@@ -3010,9 +3107,23 @@ pub fn targets_from_reply(cli: &Cli, reply: &BorgdReply) -> CapErr!Target[] {
 
 fn fetch_targets(rt: &mut Rt) -> CapErr!Target[] {
     mut p := borgd_send(borgd_socket_path().bytes(), 1, b"sessions.list", sessions_list_params(&rt.cli));
-    reply := wait_pending(rt, &mut p, 2000, false);
-    p.close();
+    reply := list_reply(rt, &mut p);
     targets_from_reply(&rt.cli, &reply)
+}
+
+// session.create in `cwd`; the new session's id. borgd titles it from the first prompt.
+fn create_session(rt: &mut Rt, cwd: &[u8]) -> CapErr!string {
+    mut p := borgd_send(borgd_socket_path().bytes(), 20, b"session.create", jobj(json::Member[jm("cwd", jstr(cwd))]));
+    reply := wait_pending(rt, &mut p, DELIVERY_TIMEOUT_MS, false);
+    p.close();
+    if !reply.ok {
+        return CapErr { msg: "borgd session.create failed: " + reply.error };
+    }
+    id := jget_str(&reply.result, b"session_id").to_lower();
+    if !is_uuid(id.bytes()) {
+        return err(b"borgd session.create returned no session id");
+    }
+    id
 }
 
 // session.prompt with a stable message_id: a timeout keeps the id and retries, borgd dedups.
@@ -3108,6 +3219,7 @@ impl Dict {
         if self.via_borgd {
             mut e := self.ensure.replace(Pending { fd: -1, buf: u8[], line: "".to_string(), done: true });
             if e.fd < 0 && e.line.len() == 0 {
+                wait_borgd(rt);
                 e = borgd_send(borgd_socket_path().bytes(), 2, b"dictation.ensure", jobj(json::Member[]));
             }
             reply := wait_pending(rt, &mut e, 60000, true);
@@ -3463,7 +3575,7 @@ fn capture_flow(rt: &mut Rt, rdir: &[u8]) -> CapErr!() {
     unsafe {
         ffi_sys::borg_fs_mkdir_p(sd.cstr(), 493);
     }
-    has_borgd := borgd_available();
+    has_borgd := start_borgd();
     // Parallel starts: session ranking, dictation warm-up and the focused window.
     mut sessions := borgd_send(borgd_socket_path().bytes(), 1, b"sessions.list", sessions_list_params(&rt.cli));
     dictating := rt.cli.dictation && !rt.cli.has_note;
@@ -3503,7 +3615,7 @@ fn capture_flow(rt: &mut Rt, rdir: &[u8]) -> CapErr!() {
     mut context_path := rt.cli.context_file.bytes().text();
     if multiframe {
         rt.inst.set_phase(Phase::CapturingMultiframe);
-        if sessions.poll() {
+        if sessions.poll() && (sessions.line.len() > 0) {
             collect_targets(rt, &mut sessions, &mut targets, &mut targets_err);
             targets_done = true;
             if targets.len() > 0 {
@@ -3536,8 +3648,7 @@ fn capture_flow(rt: &mut Rt, rdir: &[u8]) -> CapErr!() {
             return ();
         }
         if !targets_done {
-            reply := wait_pending(rt, &mut sessions, 2000, false);
-            sessions.close();
+            reply := list_reply(rt, &mut sessions);
             match targets_from_reply(&rt.cli, &reply) {
                 e: CapErr => { targets_err = e.msg; },
                 list: Target[] => { targets = list; }
@@ -3554,8 +3665,7 @@ fn capture_flow(rt: &mut Rt, rdir: &[u8]) -> CapErr!() {
         total = 1;
     }
     if !targets_done {
-        reply := wait_pending(rt, &mut sessions, 2000, false);
-        sessions.close();
+        reply := list_reply(rt, &mut sessions);
         match targets_from_reply(&rt.cli, &reply) {
             e: CapErr => { targets_err = e.msg; },
             list: Target[] => { targets = list; }
@@ -3614,6 +3724,15 @@ fn capture_flow(rt: &mut Rt, rdir: &[u8]) -> CapErr!() {
                 target = list[0].clone_target();
                 has_target = true;
             }
+        }
+    }
+    if has_target && (target.session_id.len() == 0) && !rt.cli.dry_run {
+        match create_session(rt, target.cwd.bytes()) {
+            e: CapErr => {
+                copy_to_clipboard(transcript.bytes());
+                return CapErr { msg: "failed starting a Borg session in " + target.cwd + ": " + e.msg + " (saved capture in " + frames[0].path + ")" };
+            },
+            id: string => { target.session_id = id; }
         }
     }
 
@@ -3990,15 +4109,7 @@ fn run_doctor(cli: Cli) -> u64 {
     }
     dict_ready := (drc == 0) && (drt.model_installed != 0) && (drt.runtime_installed != 0);
     sock := borgd_socket_path();
-    mut borgd_ok := false;
-    sp := cstr_of(sock.bytes());
-    mut out := ffi_sys::FdOut { val: -1 };
-    unsafe {
-        if ffi_sys::borg_ipc_connect(sp.cstr(), &mut out) == 0 {
-            borgd_ok = true;
-            ffi_sys::borg_fd_close(out.val);
-        }
-    }
+    borgd_ok := borgd_alive();
     mut target_err := "".to_string();
     mut target := json::Value::Null;
     if borgd_ok {

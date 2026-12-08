@@ -402,8 +402,15 @@ fn cards(st: &mut Stats) {
         card_bg = card_bg && (r.lines[k].fill == tui_term::MESSAGE_BG);
     }
     check(st, "user card is a full-width MESSAGE_BG block", card_bg && (ue - us == 6));
-    check(st, "user rail and text colours", has_span(&r.lines[1], " │ ", tui_term::Style { fg: tui_term::USER_LABEL_BLUE, bg: tui_term::MESSAGE_BG, attrs: 0 }) && has_span(&r.lines[2], "hello there", tui_term::Style { fg: tui_term::USER_TEXT, bg: tui_term::MESSAGE_BG, attrs: 0 }) && has(&r.lines[1].plain(), "You  12:01"));
-    check(st, "attachment chip", has(&r.lines[4].plain(), "⎘ shot.png"));
+    check(st, "user badge header and text colours", (r.lines[1].plain() == "  ▌ You ▐  12:01") && has_span(&r.lines[1], "▌", tui_term::Style { fg: tui_term::USER_LABEL_BLUE, bg: tui_term::message_badge_colors(tui_term::USER_LABEL_BLUE).bg, attrs: 0 }) && (r.lines[2].plain() == "  hello there") && has_span(&r.lines[2], "hello there", tui_term::Style { fg: tui_term::USER_TEXT, bg: tui_term::MESSAGE_BG, attrs: 0 }));
+    check(st, "attachment chip", r.lines[4].plain().starts_with("   ⎘ shot.png"));
+    as := r.rows[1].start;
+    ae := r.rows[1].end;
+    mut assistant_bg := true;
+    for k in as..ae {
+        assistant_bg = assistant_bg && (r.lines[k].fill == tui_term::MESSAGE_BG);
+    }
+    check(st, "assistant card matches the user card", assistant_bg && (r.lines[as].plain() == "") && (r.lines[as + 1].plain() == "  ▌ borg ▐  opus high") && (r.lines[ae - 1].plain() == "") && (r.lines[ae - 2].plain().trim().len() != 0));
     opts.hovered_entry = 0;
     h := tui_render::render_transcript(&entries, &opts);
     mut hover_bg := true;

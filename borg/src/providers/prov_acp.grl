@@ -387,14 +387,29 @@ impl AcpClient {
     }
 
     // Folds the reasoning effort into the model id (`gemini-4-neon` + `high` selects
-    // `gemini-4-neon-high`), which must be one of the session's available models. An empty effort,
-    // or a model id that already ends in it, selects `model` as is.
+    // `gemini-4-neon-high`), which must be one of the session's available models. A model offered
+    // only without the suffix (`gemini-pro-orchestrator`) is selected as is; with no effort, a model
+    // offered only with one selects its first listed variant.
     pub fn set_model_effort(&mut self, model: &[u8], effort: &[u8]) -> AcpError!string {
-        suffix := f"-{effort.text()}";
-        if (effort.len() == 0) || model.ends_with(suffix.bytes()) {
-            return self.set_model(model);
+        mut want := model.text();
+        if (effort.len() > 0) && !model.ends_with(f"-{effort.text()}".bytes()) {
+            want = f"{model.text()}-{effort.text()}";
         }
-        self.set_model(&f"{model.text()}{suffix}")
+        prefix := f"{model.text()}-";
+        mut fallback := "".text();
+        for m in &self.models {
+            if m == want {
+                fallback = m.text();
+                break;
+            }
+            if (fallback.len() == 0) && ((m == model) || ((effort.len() == 0) && m.bytes().starts_with(prefix.bytes()))) {
+                fallback = m.text();
+            }
+        }
+        if fallback.len() == 0 {
+            return self.set_model(&want);
+        }
+        self.set_model(&fallback)
     }
 
     pub fn set_mode(&mut self, mode: &[u8]) -> string {
