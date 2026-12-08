@@ -662,11 +662,20 @@ impl AcpClient {
             }
         } else if method == "session/new" {
             self.session_id = prov_types::text_of(r, "sessionId");
+            self.prompt_id = 0;
+            self.turn_text = "".text();
+            self.step_text = "".text();
+            self.step_break = false;
+            self.canceled_reply = "".text();
+            self.replay_guard = "".text();
+            self.replay_held = "".text();
+            self.history.clear();
             if let Some(modes) = r.get("modes") {
                 self.current_mode = prov_types::text_of(modes, "currentModeId");
             }
             if let Some(models) = r.get("models") {
                 if let Some(list) = models.get("availableModels") {
+                    self.models.clear();
                     for i in list.len() {
                         if let Some(m) = list.at(i) {
                             self.models.push(prov_types::text_of(m, "modelId"));

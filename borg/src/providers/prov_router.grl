@@ -30,9 +30,14 @@ use prov_auth;
 use tool_search;
 
 extern "C" lib "c" as "poll" fn c_poll(fds: CMutPtr, count: u64, timeout: i32) -> i32;
+extern "C" lib "c" as "setsockopt" fn c_setsockopt(fd: i32, level: i32, name: i32, val: CPtr, len: u32) -> i32;
 
 pub const POLLIN: u64 = 1;
 const POLLOUT: u64 = 4;
+const POLLERR: u64 = 8;
+const POLLHUP: u64 = 16;
+const IPPROTO_TCP: i32 = 6;
+const TCP_NODELAY: i32 = 1;
 
 pub struct NetError {
     pub code: string,
@@ -43,6 +48,13 @@ fn net_error(code: &[u8], message: &[u8]) -> NetError {
     NetError { code: code.text(), message: message.text() }
 }
 
+fn set_tcp_nodelay(fd: u64) {
+    mut val := u8[1, 0, 0, 0];
+    unsafe {
+        _ := c_setsockopt(fd.wrap_i32(), IPPROTO_TCP, TCP_NODELAY, val.cptr(), 4);
+    }
+}
+
 // Waits until `fd` is ready for `events` (or hung up); false on timeout (0 polls once).
 pub fn wait_fd(fd: u64, events: u64, timeout_ms: u64) -> bool {
     mut buf := u8[0; 8];
@@ -50,20 +62,37 @@ pub fn wait_fd(fd: u64, events: u64, timeout_ms: u64) -> bool {
     buf[1] = ((fd >> 8) & 255).u8();
     buf[2] = ((fd >> 16) & 255).u8();
     buf[3] = ((fd >> 24) & 255).u8();
-    buf[4] = events.u8();
-    deadline := host::now_ms() + timeout_ms;
-    loop {
+    buf[4] = (events & 255).u8();
+    buf[5] = ((events >> 8) & 255).u8();
+    if timeout_ms == 0 {
         mut ready: i32 = 0;
         unsafe {
             ready = c_poll(buf.cptr_mut(), 1, 0);
         }
+        return ready > 0;
+    }
+    deadline := host::now_ms() + timeout_ms;
+    loop {
+        now := host::now_ms();
+        mut rem: u64 = 0;
+        if deadline > now {
+            rem = deadline - now;
+        }
+        if rem > 2000000000 {
+            rem = 2000000000;
+        }
+        buf[6] = 0;
+        buf[7] = 0;
+        mut ready: i32 = 0;
+        unsafe {
+            ready = c_poll(buf.cptr_mut(), 1, rem.wrap_i32());
+        }
         if ready > 0 {
             return true;
         }
-        if host::now_ms() >= deadline {
+        if (ready == 0) || (host::now_ms() >= deadline) {
             return false;
         }
-        host::sleep_ms(1);
     }
 }
 
@@ -209,12 +238,178 @@ pub enum BodyRead {
     End
 }
 
-// One request/response exchange (`Connection: close`).
+enum RawRead {
+    Data(u8[]),
+    Eof,
+    WouldBlock
+}
+
+enum ChunkPoll {
+    Data(u8[]),
+    End,
+    WouldBlock
+}
+
+const DNS_TTL_MS: u64 = 60000;
+const IDLE_TTL_MS: u64 = 60000;
+const MAX_IDLE_CONNS: u64 = 8;
+const MAX_DNS_ENTRIES: u64 = 32;
+
+struct DnsEntry {
+    host: string,
+    addr: ip::Ip,
+    expires_ms: u64
+}
+
+struct IdleConn {
+    tls: bool,
+    host: string,
+    port: u64,
+    fd: u64,
+    tls_handle: u64,
+    last_used_ms: u64
+}
+
+// Shared TLS client context, short-lived DNS cache, and HTTP/1.1 keep-alive connection pool.
+pub struct HttpPool {
+    tls_ctx: u64,
+    dns: DnsEntry[],
+    idle: IdleConn[]
+}
+
+impl HttpPool {
+    pub fn new() -> HttpPool {
+        HttpPool {
+            tls_ctx: 0,
+            dns: DnsEntry[],
+            idle: IdleConn[],
+        }
+    }
+
+    pub fn warm_tls(&mut self) -> u64 {
+        if self.tls_ctx != 0 {
+            return self.tls_ctx;
+        }
+        alpn := ffi_tls::alpn_wire("http/1.1");
+        unsafe {
+            self.tls_ctx = ffi_tls::borg_tls_client_ctx_new(CPtr::null(), alpn.cptr(), alpn.len(), 1);
+        }
+        self.tls_ctx
+    }
+
+    fn resolve(&mut self, host: &[u8]) -> NetError!ip::Ip {
+        if let Some(addr) = ip::parse(host) {
+            return addr;
+        }
+        if host == "localhost" {
+            return ip::parse("127.0.0.1")!;
+        }
+        now := host::now_ms();
+        for e in &self.dns {
+            if (e.host.bytes() == host) && (now < e.expires_ms) {
+                return e.addr;
+            }
+        }
+        addr := resolve_host(host)?;
+        mut i: u64 = 0;
+        while i < self.dns.len() {
+            if (self.dns[i].host.bytes() == host) || (now >= self.dns[i].expires_ms) {
+                self.dns.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        if self.dns.len() >= MAX_DNS_ENTRIES {
+            self.dns.remove(0);
+        }
+        self.dns.push(DnsEntry { host: host.text(), addr: addr, expires_ms: now + DNS_TTL_MS });
+        addr
+    }
+
+    fn close_idle(c: IdleConn) {
+        unsafe {
+            if c.tls_handle != 0 {
+                ffi_tls::borg_tls_shutdown(c.tls_handle);
+                ffi_tls::borg_tls_free(c.tls_handle);
+            }
+        }
+        host::close(c.fd);
+    }
+
+    fn take_idle(&mut self, tls: bool, host: &[u8], port: u64) -> (u64, u64)? {
+        now := host::now_ms();
+        mut i: u64 = 0;
+        while i < self.idle.len() {
+            expired := now >= self.idle[i].last_used_ms + IDLE_TTL_MS;
+            if expired {
+                c := self.idle.remove(i);
+                HttpPool::close_idle(c);
+                continue;
+            }
+            if (self.idle[i].tls == tls) && (self.idle[i].port == port) && (self.idle[i].host.bytes() == host) {
+                c := self.idle.remove(i);
+                // On an idle HTTP/1.1 connection, any readable byte / EOF / HUP / ERR means the
+                // server closed it or sent unsolicited bytes: discard it cleanly.
+                dead := wait_fd(c.fd, POLLIN | POLLERR | POLLHUP, 0);
+                if dead {
+                    HttpPool::close_idle(c);
+                    continue;
+                }
+                return Some((c.fd, c.tls_handle));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn put_idle(&mut self, tls: bool, host: &[u8], port: u64, fd: u64, tls_handle: u64) {
+        now := host::now_ms();
+        mut i: u64 = 0;
+        while i < self.idle.len() {
+            if now >= self.idle[i].last_used_ms + IDLE_TTL_MS {
+                c := self.idle.remove(i);
+                HttpPool::close_idle(c);
+            } else {
+                i += 1;
+            }
+        }
+        if self.idle.len() >= MAX_IDLE_CONNS {
+            oldest := self.idle.remove(0);
+            HttpPool::close_idle(oldest);
+        }
+        self.idle.push(IdleConn {
+            tls: tls,
+            host: host.text(),
+            port: port,
+            fd: fd,
+            tls_handle: tls_handle,
+            last_used_ms: now,
+        });
+    }
+
+    pub fn close(&mut self) {
+        while self.idle.len() > 0 {
+            c := self.idle.remove(0);
+            HttpPool::close_idle(c);
+        }
+        if self.tls_ctx != 0 {
+            unsafe {
+                ffi_tls::borg_tls_client_ctx_free(self.tls_ctx);
+            }
+            self.tls_ctx = 0;
+        }
+        self.dns.clear();
+    }
+}
+
+// One request/response exchange.
 pub struct Connection {
     fd: u64,
     ctx: u64,
+    shared_ctx: bool,
     tls: u64,
     open: bool,
+    keep_alive: bool,
     parser: net_http::HttpParser,
     read_timeout_ms: u64
 }
@@ -253,11 +448,67 @@ impl Connection {
         Connection {
             fd: 0,
             ctx: 0,
+            shared_ctx: false,
             tls: 0,
             open: false,
+            keep_alive: false,
             parser: net_http::HttpParser::response(),
             read_timeout_ms: 0,
         }
+    }
+
+    fn has_pending(&self) -> bool {
+        if !self.open {
+            return false;
+        }
+        if self.parser.has_body() {
+            return true;
+        }
+        if self.tls != 0 {
+            mut pend: u64 = 0;
+            unsafe {
+                pend = ffi_tls::borg_tls_pending(self.tls);
+            }
+            if pend > 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn can_reuse(&mut self) -> bool {
+        if !self.open || !self.keep_alive || !self.parser.is_done() {
+            return false;
+        }
+        if self.parser.framing == .UntilClose {
+            return false;
+        }
+        if self.parser.head.minor_version < 1 {
+            return false;
+        }
+        if self.parser.head.has_token(b"connection", b"close") {
+            return false;
+        }
+        if self.parser.take_remaining().len() > 0 {
+            return false;
+        }
+        true
+    }
+
+    fn detach_for_pool(&mut self) -> (u64, u64) {
+        fd := self.fd;
+        tls := self.tls;
+        self.open = false;
+        self.fd = 0;
+        self.tls = 0;
+        if !self.shared_ctx && (self.ctx != 0) {
+            unsafe {
+                ffi_tls::borg_tls_client_ctx_free(self.ctx);
+            }
+        }
+        self.ctx = 0;
+        self.shared_ctx = false;
+        (fd, tls)
     }
 
     pub fn status(&self) -> u64 {
@@ -271,13 +522,20 @@ impl Connection {
         "".text()
     }
 
-    fn handshake(&mut self, host: &[u8], timeout_ms: u64) -> NetError!() {
-        alpn := ffi_tls::alpn_wire("http/1.1");
+    fn handshake(&mut self, host: &[u8], timeout_ms: u64, pooled_ctx: u64) -> NetError!() {
         sni := cstring(host);
         unsafe {
-            self.ctx = ffi_tls::borg_tls_client_ctx_new(CPtr::null(), alpn.cptr(), alpn.len(), 1);
-            if self.ctx == 0 {
-                return tls_failure(0, "TLS context");
+            _ := ffi_sys::borg_ipc_set_nonblocking(self.fd.i64(), 1);
+            if pooled_ctx != 0 {
+                self.ctx = pooled_ctx;
+                self.shared_ctx = true;
+            } else {
+                alpn := ffi_tls::alpn_wire("http/1.1");
+                self.ctx = ffi_tls::borg_tls_client_ctx_new(CPtr::null(), alpn.cptr(), alpn.len(), 1);
+                self.shared_ctx = false;
+                if self.ctx == 0 {
+                    return tls_failure(0, "TLS context");
+                }
             }
             self.tls = ffi_tls::borg_tls_connect_fd(self.ctx, self.fd.i32(), sni.cstr());
             if self.tls == 0 {
@@ -367,6 +625,71 @@ impl Connection {
         }
     }
 
+    // Non-blocking raw read; returns `WouldBlock` immediately if no bytes are ready.
+    fn read_raw_nowait(&mut self) -> NetError!RawRead {
+        if self.tls == 0 {
+            if !wait_fd(self.fd, POLLIN | POLLHUP | POLLERR, 0) {
+                return RawRead::WouldBlock;
+            }
+            data := host::read_fd(self.fd, 16384);
+            if data.len() == 0 {
+                return RawRead::Eof;
+            }
+            return RawRead::Data(data);
+        }
+        mut buf := u8[0; 16384];
+        mut n := ffi_tls::SizeOut { val: 0 };
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_tls::borg_tls_read(self.tls, &mut buf, &mut n);
+        }
+        if rc == ffi_tls::BORG_TLS_OK {
+            return RawRead::Data(buf[..n.val].copy());
+        }
+        if (rc == ffi_tls::BORG_TLS_EOF)
+            || (rc == ffi_tls::BORG_TLS_ERR_TRUNCATED)
+            || (rc == ffi_tls::BORG_TLS_ERR_CLOSED) {
+            return RawRead::Eof;
+        }
+        if (rc == ffi_tls::BORG_TLS_WANT_READ) || (rc == ffi_tls::BORG_TLS_WANT_WRITE) {
+            return RawRead::WouldBlock;
+        }
+        tls_failure(self.tls, "TLS read")
+    }
+
+    fn read_chunk_nowait(&mut self) -> NetError!ChunkPoll {
+        loop {
+            pending := self.parser.take_body();
+            if pending.len() > 0 {
+                return ChunkPoll::Data(pending);
+            }
+            if self.parser.is_done() {
+                return ChunkPoll::End;
+            }
+            match self.read_raw_nowait()? {
+                Data(d) => {
+                    match self.parser.feed(&d) {
+                        e: net_http::HttpError => {
+                            return http_failure(e);
+                        },
+                        _ => {}
+                    }
+                },
+                Eof => {
+                    match self.parser.finish() {
+                        e: net_http::HttpError => {
+                            return http_failure(e);
+                        },
+                        _ => {}
+                    }
+                },
+                WouldBlock => {
+                    return ChunkPoll::WouldBlock;
+                }
+            }
+        }
+    }
+
     fn read_head(&mut self) -> NetError!() {
         while !self.parser.head_complete() {
             data := self.read_raw()?;
@@ -437,10 +760,13 @@ impl Connection {
                 ffi_tls::borg_tls_shutdown(self.tls);
                 ffi_tls::borg_tls_free(self.tls);
             }
-            if self.ctx != 0 {
+            if !self.shared_ctx && (self.ctx != 0) {
                 ffi_tls::borg_tls_client_ctx_free(self.ctx);
             }
         }
+        self.tls = 0;
+        self.ctx = 0;
+        self.shared_ctx = false;
         host::close(self.fd);
     }
 }
@@ -457,10 +783,10 @@ fn reserved_header(name: &[u8]) -> bool {
     }
 }
 
-fn connect_tcp(url: &Url, timeout_ms: u64) -> NetError!socket::Stream {
-    addr := resolve_host(&url.host)?;
-    match socket::connect(&addr, url.port, timeout_ms) {
+fn connect_tcp_addr(addr: &ip::Ip, url: &Url, timeout_ms: u64) -> NetError!socket::Stream {
+    match socket::connect(addr, url.port, timeout_ms) {
         s: socket::Stream => {
+            set_tcp_nodelay(s.fd);
             return s;
         },
         e: io::Error => {
@@ -469,7 +795,12 @@ fn connect_tcp(url: &Url, timeout_ms: u64) -> NetError!socket::Stream {
     }
 }
 
-fn encode_request(req: &prov_types::HttpRequest, url: &Url) -> NetError!u8[] {
+fn connect_tcp(url: &Url, timeout_ms: u64) -> NetError!socket::Stream {
+    addr := resolve_host(&url.host)?;
+    connect_tcp_addr(&addr, url, timeout_ms)
+}
+
+fn encode_request_mode(req: &prov_types::HttpRequest, url: &Url, keep_alive: bool) -> NetError!u8[] {
     mut host_header := url.host.text();
     if (url.tls && (url.port != 443)) || (!url.tls && (url.port != 80)) {
         host_header = f"{url.host}:{url.port}";
@@ -480,7 +811,11 @@ fn encode_request(req: &prov_types::HttpRequest, url: &Url) -> NetError!u8[] {
             headers.push(net_http::Header::new(&h.name, &h.value));
         }
     }
-    headers.push(net_http::Header::new("Connection", "close"));
+    if keep_alive {
+        headers.push(net_http::Header::new("Connection", "keep-alive"));
+    } else {
+        headers.push(net_http::Header::new("Connection", "close"));
+    }
     match net_http::write_request(&req.method, &url.target, &host_header, &headers, &req.body) {
         b: u8[] => {
             return b;
@@ -491,22 +826,43 @@ fn encode_request(req: &prov_types::HttpRequest, url: &Url) -> NetError!u8[] {
     }
 }
 
-// Connects, sends `req` and reads the response head.
-pub fn send(req: &prov_types::HttpRequest, limits: &Limits) -> NetError!Connection {
-    url := parse_url(&req.url)?;
-    bytes := encode_request(req, &url)?;
-    stream := connect_tcp(&url, limits.connect_timeout_ms)?;
+fn open_connection_fresh(
+    url: &Url,
+    limits: &Limits,
+    pool: (&mut HttpPool)?,
+    keep_alive: bool
+) -> NetError!Connection {
+    mut addr_res: NetError!ip::Ip = resolve_host(&url.host);
+    mut pooled_ctx: u64 = 0;
+    if let Some(p) = pool {
+        addr_res = p.resolve(&url.host);
+        if url.tls {
+            pooled_ctx = p.warm_tls();
+        }
+    }
+    addr := addr_res?;
+    stream := connect_tcp_addr(&addr, url, limits.connect_timeout_ms)?;
     mut conn := Connection::closed();
     conn.fd = stream.fd;
     conn.open = true;
+    conn.keep_alive = keep_alive;
     conn.read_timeout_ms = limits.read_timeout_ms;
     conn.parser.max_head = limits.max_head;
     conn.parser.max_headers = limits.max_headers;
     conn.parser.max_body = limits.max_body;
     errdefer conn.close();
     if url.tls {
-        conn.handshake(&url.host, limits.connect_timeout_ms)?;
+        conn.handshake(&url.host, limits.connect_timeout_ms, pooled_ctx)?;
     }
+    conn
+}
+
+// Connects, sends `req` and reads the response head.
+pub fn send(req: &prov_types::HttpRequest, limits: &Limits) -> NetError!Connection {
+    url := parse_url(&req.url)?;
+    bytes := encode_request_mode(req, &url, false)?;
+    mut conn := open_connection_fresh(&url, limits, None, false)?;
+    errdefer conn.close();
     conn.write_all(&bytes)?;
     conn.read_head()?;
     conn
@@ -591,6 +947,15 @@ pub enum Family: u8 {
     Chat = 2
 }
 
+enum StreamPhase: u8 {
+    Connect = 0,
+    ReadHead = 1,
+    ReadBody = 2,
+    ReadErrorBody = 3,
+    Backoff = 4,
+    Done = 5
+}
+
 // One streaming turn: connects (with retries) and yields normalized events as they arrive.
 pub struct TurnStream {
     family: Family,
@@ -601,6 +966,14 @@ pub struct TurnStream {
     anthropic: prov_anthropic::Stream,
     responses: prov_openai::ResponsesStream,
     chat: prov_openai::ChatStream,
+    phase: StreamPhase,
+    reused: bool,
+    retry_at_ms: u64,
+    last_io_ms: u64,
+    url_tls: bool,
+    url_host: string,
+    url_port: u64,
+    err_body: u8[],
     done: bool,
     pub attempts: u64,
     pub status: u64,
@@ -624,6 +997,14 @@ pub fn start_turn(
         anthropic: prov_anthropic::Stream::new(),
         responses: prov_openai::ResponsesStream::new(),
         chat: prov_openai::ChatStream::new(),
+        phase: .Connect,
+        reused: false,
+        retry_at_ms: 0,
+        last_io_ms: 0,
+        url_tls: false,
+        url_host: "".text(),
+        url_port: 0,
+        err_body: u8[],
         done: false,
         attempts: 0,
         status: 0,
@@ -636,6 +1017,52 @@ pub fn start_turn(
 impl TurnStream {
     pub fn finished(&self) -> bool {
         self.done
+    }
+
+    pub fn close(&mut self) {
+        self.conn.close();
+        self.phase = .Done;
+        self.done = true;
+    }
+
+    pub fn poll_fd(&self) -> i32 {
+        if self.conn.open
+            && ((self.phase == .ReadHead) || (self.phase == .ReadBody) || (self.phase == .ReadErrorBody)) {
+            return self.conn.fd.wrap_i32();
+        }
+        -1
+    }
+
+    pub fn has_pending(&self) -> bool {
+        if self.done {
+            return false;
+        }
+        if self.phase == .Connect {
+            return true;
+        }
+        if self.phase == .Backoff {
+            return host::now_ms() >= self.retry_at_ms;
+        }
+        self.conn.has_pending()
+    }
+
+    pub fn poll_wait_ms(&self, now_ms: u64) -> u64 {
+        if self.done {
+            return 1000;
+        }
+        if self.phase == .Connect {
+            return 0;
+        }
+        if self.phase == .Backoff {
+            if self.retry_at_ms > now_ms {
+                return self.retry_at_ms - now_ms;
+            }
+            return 0;
+        }
+        if self.conn.has_pending() {
+            return 0;
+        }
+        1000
     }
 
     fn feed(&mut self, chunk: &[u8], out: &mut prov_types::ProviderEvent[]) {
@@ -760,6 +1187,269 @@ impl TurnStream {
         out
     }
 
+    fn schedule_retry_or_fail(
+        &mut self,
+        status: u64,
+        retry_after_secs: u64,
+        ev: prov_types::ProviderEvent,
+        out: &mut prov_types::ProviderEvent[]
+    ) {
+        if let Some(d) = self.policy.delay_ms(self.attempts, status, retry_after_secs, &event_code(&ev)) {
+            self.delays_ms.push(d);
+            self.retry_at_ms = host::now_ms() + d;
+            self.phase = .Backoff;
+            return;
+        }
+        out.push(ev);
+        self.phase = .Done;
+        self.done = true;
+    }
+
+    fn connect_pooled(&mut self, pool: &mut HttpPool, allow_reuse: bool) -> NetError!() {
+        url := parse_url(&self.request.url)?;
+        bytes := encode_request_mode(&self.request, &url, true)?;
+        self.url_tls = url.tls;
+        self.url_host = url.host.text();
+        self.url_port = url.port;
+        if allow_reuse {
+            if let Some(pair) = pool.take_idle(url.tls, &url.host, url.port) {
+                mut conn := Connection::closed();
+                conn.fd = pair.0;
+                conn.tls = pair.1;
+                conn.ctx = if url.tls { pool.tls_ctx } else { 0 };
+                conn.shared_ctx = url.tls;
+                conn.open = true;
+                conn.keep_alive = true;
+                conn.read_timeout_ms = self.limits.read_timeout_ms;
+                conn.parser.max_head = self.limits.max_head;
+                conn.parser.max_headers = self.limits.max_headers;
+                conn.parser.max_body = self.limits.max_body;
+                match conn.write_all(&bytes) {
+                    e: NetError => {
+                        _ := e;
+                        conn.close();
+                    },
+                    _ => {
+                        self.conn = conn;
+                        self.reused = true;
+                        self.last_io_ms = host::now_ms();
+                        self.phase = .ReadHead;
+                        return ();
+                    }
+                }
+            }
+        }
+        mut conn := open_connection_fresh(&url, &self.limits, Some(pool), true)?;
+        errdefer conn.close();
+        conn.write_all(&bytes)?;
+        self.conn = conn;
+        self.reused = false;
+        self.last_io_ms = host::now_ms();
+        self.phase = .ReadHead;
+        ()
+    }
+
+    // Event-driven non-blocking step for daemon poll loops: opens/reuses a keep-alive connection,
+    // reads headers & body chunks without blocking, and returns any parsed events immediately.
+    pub fn poll_step(&mut self, pool: &mut HttpPool) -> prov_types::ProviderEvent[] {
+        mut out := prov_types::ProviderEvent[];
+        loop {
+            if self.done || (self.phase == .Done) {
+                self.done = true;
+                return out;
+            }
+            if self.phase == .Backoff {
+                if host::now_ms() < self.retry_at_ms {
+                    return out;
+                }
+                self.phase = .Connect;
+            }
+            if self.phase == .Connect {
+                self.attempts += 1;
+                match self.connect_pooled(pool, true) {
+                    e: NetError => {
+                        self.schedule_retry_or_fail(0, 0, prov_types::connection_lost(&f"{e.code}: {e.message}"), &mut out);
+                        return out;
+                    },
+                    _ => {}
+                }
+            }
+            if self.phase == .ReadHead {
+                mut head_blocked := false;
+                while !self.conn.parser.head_complete() {
+                    match self.conn.read_raw_nowait() {
+                        r: RawRead => {
+                            match r {
+                                Data(d) => {
+                                    self.last_io_ms = host::now_ms();
+                                    match self.conn.parser.feed(&d) {
+                                        e: net_http::HttpError => {
+                                            he := http_failure(e);
+                                            self.conn.close();
+                                            self.schedule_retry_or_fail(0, 0, prov_types::connection_lost(&f"{he.code}: {he.message}"), &mut out);
+                                            return out;
+                                        },
+                                        _ => {}
+                                    }
+                                },
+                                Eof => {
+                                    stale := self.reused && (self.conn.parser.head_bytes_len() == 0);
+                                    self.conn.close();
+                                    if stale {
+                                        // Idle keep-alive peer closed cleanly before answering: retry fresh immediately.
+                                        self.reused = false;
+                                        match self.connect_pooled(pool, false) {
+                                            e: NetError => {
+                                                self.schedule_retry_or_fail(0, 0, prov_types::connection_lost(&f"{e.code}: {e.message}"), &mut out);
+                                                return out;
+                                            },
+                                            _ => {
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    self.schedule_retry_or_fail(0, 0, prov_types::connection_lost("truncated: connection closed before the response head"), &mut out);
+                                    return out;
+                                },
+                                WouldBlock => {
+                                    if host::now_ms() >= self.last_io_ms + self.limits.read_timeout_ms {
+                                        self.conn.close();
+                                        self.schedule_retry_or_fail(0, 0, prov_types::connection_lost("timeout: no response bytes before the read timeout"), &mut out);
+                                        return out;
+                                    }
+                                    head_blocked = true;
+                                    break;
+                                }
+                            }
+                        },
+                        e: NetError => {
+                            stale := self.reused && (self.conn.parser.head_bytes_len() == 0);
+                            self.conn.close();
+                            if stale {
+                                self.reused = false;
+                                match self.connect_pooled(pool, false) {
+                                    e2: NetError => {
+                                        self.schedule_retry_or_fail(0, 0, prov_types::connection_lost(&f"{e2.code}: {e2.message}"), &mut out);
+                                        return out;
+                                    },
+                                    _ => {
+                                        continue;
+                                    }
+                                }
+                            }
+                            self.schedule_retry_or_fail(0, 0, prov_types::connection_lost(&f"{e.code}: {e.message}"), &mut out);
+                            return out;
+                        }
+                    }
+                }
+                if head_blocked {
+                    return out;
+                }
+                status := self.conn.status();
+                self.status = status;
+                if (status >= 200) && (status <= 299) {
+                    self.turn_state = self.conn.header("x-codex-turn-state");
+                    self.phase = .ReadBody;
+                } else {
+                    self.conn.parser.max_body = 1048576;
+                    self.err_body.clear();
+                    self.phase = .ReadErrorBody;
+                }
+            }
+            if self.phase == .ReadErrorBody {
+                loop {
+                    match self.conn.read_chunk_nowait() {
+                        r: ChunkPoll => {
+                            match r {
+                                Data(d) => {
+                                    self.last_io_ms = host::now_ms();
+                                    self.err_body.append(&d);
+                                },
+                                WouldBlock => {
+                                    if host::now_ms() >= self.last_io_ms + self.limits.read_timeout_ms {
+                                        self.conn.close();
+                                        self.schedule_retry_or_fail(0, 0, prov_types::connection_lost("timeout: error body read timed out"), &mut out);
+                                    }
+                                    return out;
+                                },
+                                End => {
+                                    retry_after := self.conn.header("retry-after");
+                                    status := self.status;
+                                    body := self.err_body.replace(u8[]);
+                                    self.conn.close();
+                                    ev := self.error_event(status, &retry_after, &body);
+                                    secs := retry_after.trim().parse_u64() ?? 0;
+                                    self.schedule_retry_or_fail(status, secs, ev, &mut out);
+                                    return out;
+                                }
+                            }
+                        },
+                        e: NetError => {
+                            _ := e;
+                            retry_after := self.conn.header("retry-after");
+                            status := self.status;
+                            body := self.err_body.replace(u8[]);
+                            self.conn.close();
+                            ev := self.error_event(status, &retry_after, &body);
+                            secs := retry_after.trim().parse_u64() ?? 0;
+                            self.schedule_retry_or_fail(status, secs, ev, &mut out);
+                            return out;
+                        }
+                    }
+                }
+            }
+            if self.phase == .ReadBody {
+                loop {
+                    match self.conn.read_chunk_nowait() {
+                        r: ChunkPoll => {
+                            match r {
+                                Data(d) => {
+                                    self.last_io_ms = host::now_ms();
+                                    self.feed(&d, &mut out);
+                                },
+                                WouldBlock => {
+                                    if host::now_ms() >= self.last_io_ms + self.limits.read_timeout_ms {
+                                        self.finish(&mut out);
+                                        if out.len() == 0 {
+                                            out.push(prov_types::connection_lost("timeout: no response bytes before the read timeout"));
+                                        }
+                                        self.conn.close();
+                                        self.phase = .Done;
+                                        self.done = true;
+                                    }
+                                    return out;
+                                },
+                                End => {
+                                    self.finish(&mut out);
+                                    if self.conn.can_reuse() {
+                                        (fd, tls_h) := self.conn.detach_for_pool();
+                                        pool.put_idle(self.url_tls, &self.url_host, self.url_port, fd, tls_h);
+                                    } else {
+                                        self.conn.close();
+                                    }
+                                    self.phase = .Done;
+                                    self.done = true;
+                                    return out;
+                                }
+                            }
+                        },
+                        e: NetError => {
+                            self.truncated = e.code == "truncated";
+                            self.finish(&mut out);
+                            if out.len() == 0 {
+                                out.push(prov_types::connection_lost(&f"{e.code}: {e.message}"));
+                            }
+                            self.conn.close();
+                            self.phase = .Done;
+                            self.done = true;
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Drains the turn.
     pub fn collect(&mut self) -> prov_types::ProviderEvent[] {
         mut all := prov_types::ProviderEvent[];
@@ -792,6 +1482,8 @@ pub fn anthropic_route(cred: &prov_auth::Credential) -> prov_auth::AuthError!pro
         betas: string[],
         parent_agent_id: "".text(),
         fast: false,
+        device_id: "".text(),
+        account_uuid: cred.account_id.text(),
     }
 }
 
@@ -899,6 +1591,62 @@ pub fn thinking_for(provider: &str, model: &str, effort: &str) -> prov_types::Th
 
 pub fn claude_token_url() -> &'static str {
     "https://platform.claude.com/v1/oauth/token"
+}
+
+pub fn claude_profile_url() -> &'static str {
+    "https://api.anthropic.com/api/oauth/profile"
+}
+
+// Fetches `/api/oauth/profile` once when a Claude subscription login lacks a saved account_uuid,
+// persists `borgClaudeSubscription` back into `.credentials.json`, and returns the account UUID.
+pub fn ensure_claude_account_uuid(
+    auth: &prov_auth::AuthManager,
+    cred: &prov_auth::Credential,
+    base: &[u8]
+) -> string {
+    if cred.account_id.len() > 0 {
+        return cred.account_id.text();
+    }
+    if cred.billing != .Subscription {
+        return "".text();
+    }
+    mut headers := prov_types::Header[];
+    headers.push(prov_types::Header { name: "authorization".text(), value: f"Bearer {cred.expose_secret()}" });
+    headers.push(prov_types::Header { name: "anthropic-beta".text(), value: "oauth-2025-04-20".text() });
+    headers.push(prov_types::Header { name: "accept".text(), value: "application/json".text() });
+    headers.push(prov_types::Header { name: "user-agent".text(), value: f"claude-code/{prov_anthropic::CC_VERSION}" });
+    req := prov_types::HttpRequest {
+        method: "GET".text(),
+        url: rebase_url(claude_profile_url().bytes(), base),
+        headers: headers,
+        body: "".text(),
+    };
+    limits := refresh_limits();
+    match send(&req, &limits) {
+        c: Connection => {
+            mut conn := c;
+            defer conn.close();
+            if (conn.status() < 200) || (conn.status() > 299) {
+                return "".text();
+            }
+            body := conn.read_body() ?? return "".text();
+            let Some(doc) = prov_types::parse_json(&body) else {
+                return "".text();
+            };
+            dir := auth.claude_dir();
+            match prov_auth::apply_claude_profile(&dir, &doc) {
+                e: prov_auth::AuthError => {},
+                _ => {}
+            }
+            if let Some(acct) = doc.get("account") {
+                return prov_types::text_of(acct, "uuid");
+            }
+            return "".text();
+        },
+        e: NetError => {
+            return "".text();
+        }
+    }
 }
 
 pub fn openai_token_url() -> &'static str {
@@ -1297,6 +2045,17 @@ impl Child {
         Some(self.exit_code)
     }
 
+    pub fn stdout_fd(&self) -> i32 {
+        if !self.open || (self.proc.stdout_fd < 0) {
+            return -1;
+        }
+        self.proc.stdout_fd.wrap_i32()
+    }
+
+    pub fn has_queued(&self) -> bool {
+        self.queue.len() > 0
+    }
+
     pub fn write_line(&mut self, line: &[u8]) -> NetError!() {
         mut data := line.text().bytes().copy();
         data.push(10);
@@ -1304,6 +2063,29 @@ impl Child {
             return net_error("closed", "child stdin is closed");
         }
         ()
+    }
+
+    // Non-blocking next stdout line; `None` if no complete line is ready yet.
+    pub fn read_line_nowait(&mut self) -> NetError!string? {
+        self.pump_stderr();
+        while self.queue.len() == 0 {
+            if !self.open || (self.proc.stdout_fd < 0) {
+                return net_error("closed", "child closed stdout");
+            }
+            if !wait_fd(self.proc.stdout_fd.u64(), POLLIN | POLLHUP | POLLERR, 0) {
+                none: string? = None;
+                return none;
+            }
+            data := host::read_fd(self.proc.stdout_fd.u64(), 65536);
+            if data.len() == 0 {
+                return net_error("closed", "child closed stdout");
+            }
+            self.lines.push(&data, &mut self.queue);
+        }
+        mut rest := self.queue.replace(string[]);
+        first := rest.remove(0);
+        self.queue = rest;
+        Some(first)
     }
 
     // The next stdout line within `timeout_ms` (0 takes one only if it is already there). A piped
@@ -1402,13 +2184,17 @@ pub fn spawn_acp(argv: &string[], cwd: &[u8], vendor: prov_acp::Vendor) -> NetEr
 }
 
 impl AcpProcess {
-    // Reads one line and applies it. Lines the client must answer now are written back here;
-    // everything else is returned.
-    pub fn pump(&mut self, timeout_ms: u64) -> NetError!prov_acp::AcpEvent[] {
-        line := self.child.read_line(timeout_ms)?;
+    pub fn stdout_fd(&self) -> i32 {
+        self.child.stdout_fd()
+    }
+
+    pub fn has_queued(&self) -> bool {
+        self.child.has_queued()
+    }
+
+    fn apply_line(&mut self, line: &[u8], out: &mut prov_acp::AcpEvent[]) -> NetError!() {
         mut events := prov_acp::AcpEvent[];
-        self.client.handle(&line, &mut events);
-        mut out := prov_acp::AcpEvent[];
+        self.client.handle(line, &mut events);
         for ev in events {
             mut reply := "".text();
             match &ev {
@@ -1423,7 +2209,58 @@ impl AcpProcess {
                 out.push(ev);
             }
         }
+        ()
+    }
+
+    // Reads one line and applies it. Lines the client must answer now are written back here;
+    // everything else is returned.
+    pub fn pump(&mut self, timeout_ms: u64) -> NetError!prov_acp::AcpEvent[] {
+        line := self.child.read_line(timeout_ms)?;
+        mut out := prov_acp::AcpEvent[];
+        self.apply_line(&line, &mut out)?;
         out
+    }
+
+    // Drains all currently readable stdout lines without blocking.
+    pub fn pump_nowait(&mut self) -> NetError!prov_acp::AcpEvent[] {
+        mut out := prov_acp::AcpEvent[];
+        loop {
+            let Some(line) = self.child.read_line_nowait()? else {
+                break;
+            };
+            self.apply_line(&line, &mut out)?;
+        }
+        out
+    }
+
+    pub fn start_initialize(&mut self, version: &[u8]) -> NetError!() {
+        line := self.client.initialize(version);
+        self.child.write_line(&line)
+    }
+
+    pub fn start_new_session(
+        &mut self,
+        cwd: &[u8],
+        servers: &prov_acp::McpServerSpec[],
+        system: &[u8]
+    ) -> NetError!() {
+        session := self.client.new_session(cwd, servers, system);
+        self.child.write_line(&session)
+    }
+
+    pub fn await_ready(&mut self, method: &[u8], timeout_ms: u64) -> NetError!() {
+        self.await_setup(method, timeout_ms)
+    }
+
+    pub fn new_session_sync(
+        &mut self,
+        cwd: &[u8],
+        servers: &prov_acp::McpServerSpec[],
+        system: &[u8],
+        timeout_ms: u64
+    ) -> NetError!() {
+        self.start_new_session(cwd, servers, system)?;
+        self.await_setup("session/new", timeout_ms)
     }
 
     fn await_setup(&mut self, method: &[u8], timeout_ms: u64) -> NetError!() {

@@ -279,6 +279,8 @@ fn anthropic_request(url: &[u8], name: &[u8]) -> prov_types::HttpRequest {
         betas: string[],
         parent_agent_id: "".text(),
         fast: false,
+        device_id: "".text(),
+        account_uuid: "".text(),
     };
     scenario(prov_anthropic::build_request(&turn_request("hello"), &route), name)
 }

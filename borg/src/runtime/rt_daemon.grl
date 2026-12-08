@@ -394,6 +394,8 @@ pub struct DaemonConfig {
     // set `self_update_no_debounce = true` in tests for immediate handoff).
     pub self_update_debounce_ms: u64,
     pub self_update_no_debounce: bool,
+    // Pre-warm an idle `agy acp` process asynchronously on startup/connect for minimal Gemini TTFT.
+    pub warm_acp: bool,
     // Credential discovery variables (HOME, *_API_KEY ...) layered over the process environment.
     pub env: prov_types::Header[]
 }
@@ -495,6 +497,7 @@ pub fn default_config() -> DaemonConfig {
         self_update_check_ms: 2000,
         self_update_debounce_ms: 1000,
         self_update_no_debounce: false,
+        warm_acp: false,
         env: prov_types::Header[]
     }
 }
@@ -1356,6 +1359,7 @@ struct Upload {
 struct FileConfig {
     borg: borg_config::BorgConfig,
     provider: string,
+    provider_explicit: bool,
     model: string,
     search_backend: string,
     search_keys: prov_types::Header[]
@@ -1450,6 +1454,8 @@ fn load_file_config(cfg: &DaemonConfig) -> DaemonError!FileConfig {
             }
         }
     }
+    mut agent_provider := false;
+    mut agent_model := false;
     for dir in [cfg.config_dir.bytes().copy(), path_join(cfg.workspace.bytes(), b".borg")] {
         for name in [b"agent.toml", b"config.toml"] {
             p := path_join(&dir, name);
@@ -1466,6 +1472,12 @@ fn load_file_config(cfg: &DaemonConfig) -> DaemonError!FileConfig {
                 },
                 _ => {}
             }
+            if toml_text(&doc, "", "provider").len() > 0 {
+                agent_provider = true;
+            }
+            if toml_text(&doc, "", "model").len() > 0 {
+                agent_model = true;
+            }
             root = toml_merge(&root, &doc);
             break;
         }
@@ -1478,7 +1490,13 @@ fn load_file_config(cfg: &DaemonConfig) -> DaemonError!FileConfig {
             keys.push(prov_types::Header { name: b.name(), value: v });
         }
     }
-    FileConfig { borg: borg, provider: toml_text(&root, "", "provider"), model: toml_text(&root, "", "model"), search_backend: toml_text(&root, "search", "backend"), search_keys: keys }
+    // Do not carry a stale `provider` from v1 `editor.toml` when `agent.toml` sets `model`
+    // without an explicit `provider`: infer from `agent.toml`'s model instead.
+    mut prov := toml_text(&root, "", "provider");
+    if agent_model && !agent_provider {
+        prov = "".to_string();
+    }
+    FileConfig { borg: borg, provider: prov, provider_explicit: agent_provider, model: toml_text(&root, "", "model"), search_backend: toml_text(&root, "search", "backend"), search_keys: keys }
 }
 
 // ---- extensions --------------------------------------------------------------------------------
@@ -1673,7 +1691,6 @@ pub struct Daemon {
     pub wakes: WakeRecord[],
     pub recovered: RecoveryRecord[],
     uploads: Upload[],
-    draining: prov_router::TurnStream[],
     next_peer: u64,
     next_snap: u64,
     pub stopping: bool,
@@ -1741,9 +1758,30 @@ pub struct Daemon {
     pub startup_memory_only: bool,
     disk_full_notified: u8[][],
     mem_cmd_seq: u64,
+    // Cached Claude subscription attribution identity (avoid disk/profile I/O on every turn).
+    claude_device_id: string,
+    claude_account_cache: prov_types::Header[],
+    http_pool: prov_router::HttpPool,
+    // At most one pre-warmed standby ACP process (`agy acp`), progressed non-blockingly in step().
+    warm_acp: WarmAcp[],
+    warm_acp_unavailable: bool,
     mem_cmds: string[],
     mem_blobs: MemBlob[],
     mem_blobs_bytes: u64
+}
+
+const WARM_INIT: u8 = 0;
+const WARM_SESSION: u8 = 1;
+const WARM_READY: u8 = 2;
+
+struct WarmAcp {
+    proc: prov_router::AcpProcess,
+    state: u8,
+    cwd: string,
+    pending_cwd: string,
+    full: bool,
+    acp_cmd: string,
+    started_ms: u64
 }
 
 struct UsageEntry {
@@ -1880,7 +1918,7 @@ impl Daemon {
         net_tunnel::ignore_sigpipe();
         fc := load_file_config(&given)?;
         mut cfg := given;
-        explicit_provider := (cfg.provider.len() > 0) || (fc.provider.len() > 0);
+        explicit_provider := (cfg.provider.len() > 0) || fc.provider_explicit;
         if cfg.provider.len() == 0 {
             cfg.provider = if fc.provider.len() > 0 { fc.provider.bytes().text() } else { "claude".to_string() };
         }
@@ -2006,7 +2044,6 @@ impl Daemon {
             wakes: WakeRecord[],
             recovered: RecoveryRecord[],
             uploads: Upload[],
-            draining: prov_router::TurnStream[],
             next_peer: 1,
             next_snap: 1,
             stopping: false,
@@ -2059,6 +2096,11 @@ impl Daemon {
             startup_memory_only: disk_full,
             disk_full_notified: u8[][],
             mem_cmd_seq: 0,
+            claude_device_id: "".to_string(),
+            claude_account_cache: prov_types::Header[],
+            http_pool: prov_router::HttpPool::new(),
+            warm_acp: WarmAcp[],
+            warm_acp_unavailable: false,
             mem_cmds: string[],
             mem_blobs: MemBlob[],
             mem_blobs_bytes: 0
@@ -2098,6 +2140,11 @@ impl Daemon {
         }
         if self.cfg.relay_url.len() > 0 {
             self.open_relay()?;
+        }
+        self.http_pool.warm_tls();
+        if self.cfg.warm_acp {
+            ws := self.cfg.workspace.bytes().copy();
+            self.ensure_warm_acp(&ws, self.cfg.permission == .FullAccess);
         }
         ()
     }
@@ -3023,7 +3070,42 @@ impl Daemon {
                 timeout = 0;
             }
         }
+        if self.warm_acp.len() > 0 {
+            wfd := self.warm_acp[0].proc.stdout_fd();
+            if wfd >= 0 {
+                fds.push(wfd);
+                ev.push(net_tunnel::POLLIN);
+            }
+            if self.warm_acp[0].proc.has_queued() {
+                timeout = 0;
+            } else if self.warm_acp[0].state != WARM_READY {
+                timeout = timeout.min(1000);
+            }
+        }
         for s in &self.sessions {
+            if s.turn.active && (s.turn.phase == PH_ACP) && (s.acp.len() > 0) {
+                afd := s.acp[0].stdout_fd();
+                if afd >= 0 {
+                    fds.push(afd);
+                    ev.push(net_tunnel::POLLIN);
+                }
+                if s.acp[0].has_queued() {
+                    timeout = 0;
+                }
+            }
+            if s.turn.active && (s.turn.phase == PH_STREAM) && (s.turn.stream.len() > 0) {
+                sfd := s.turn.stream[0].poll_fd();
+                if sfd >= 0 {
+                    fds.push(sfd);
+                    ev.push(net_tunnel::POLLIN);
+                }
+                if s.turn.stream[0].has_pending() {
+                    timeout = 0;
+                } else {
+                    w := s.turn.stream[0].poll_wait_ms(host::now_ms());
+                    timeout = timeout.min(w);
+                }
+            }
             for sh in &s.turn.running_shell {
                 if sh.out_open && (sh.proc.stdout_fd >= 0) {
                     fds.push(sh.proc.stdout_fd.wrap_i32());
@@ -3070,8 +3152,16 @@ impl Daemon {
                 if s.turn.active {
                     if (s.turn.phase == PH_EXEC) || (s.turn.phase == PH_PYTHON) {
                         running_io = true;
-                    } else if (s.turn.phase == PH_STREAM) || (s.turn.phase == PH_TOOLS) || (s.turn.phase == PH_ACP) {
+                    } else if s.turn.phase == PH_TOOLS {
                         non_io = true;
+                    } else if s.turn.phase == PH_ACP {
+                        if (s.acp.len() == 0) || s.acp[0].has_queued() {
+                            non_io = true;
+                        }
+                    } else if s.turn.phase == PH_STREAM {
+                        if (s.turn.stream.len() == 0) || s.turn.stream[0].has_pending() {
+                            non_io = true;
+                        }
                     }
                 }
             }
@@ -3138,12 +3228,17 @@ impl Daemon {
         for i in self.conns.len() {
             self.peer_inbound(i);
         }
+        // Flush CommandAck, user blocks, and TurnState(RUNNING) before opening/advancing turns
+        // so the TUI sees immediate feedback before any provider connect work runs.
+        for i in self.conns.len() {
+            self.flush_peer(i);
+        }
         for si in self.sessions.len() {
             self.advance_turn(si);
         }
+        self.step_warm_acp();
         self.step_bg_shells();
         self.step_bg_cells();
-        self.step_draining();
         self.step_pushes();
         self.step_dictation();
         self.step_login();
@@ -3211,7 +3306,7 @@ impl Daemon {
                 if !c.done { return false; }
             }
         }
-        if (self.draining.len() > 0) || (self.pushes.len() > 0) || (self.uploads.len() > 0) {
+        if (self.pushes.len() > 0) || (self.uploads.len() > 0) {
             return false;
         }
         if (self.dict.len() > 0) || (self.login.active_lane().len() > 0) || (self.login_events.len() > 0) {
@@ -4390,6 +4485,11 @@ impl Daemon {
             self.sessions[si].effort = m.effort_bytes().trim().to_lower().text();
             self.save_session_prefs(si);
         }
+        if !existed && !r.duplicate && self.cfg.warm_acp && self.is_acp(si) {
+            scwd := self.sessions[si].cwd.bytes().copy();
+            sfull := self.sessions[si].access == .FullAccess;
+            self.ensure_warm_acp(&scwd, sfull);
+        }
         status := if r.duplicate || existed { borg_proto::ACK_STATUS_DUPLICATE } else { borg_proto::ACK_STATUS_ACCEPTED };
         self.ack(i, &cmd, status, r.seq.u64(), &cmd, 0, b"");
     }
@@ -4808,7 +4908,30 @@ impl Daemon {
 
     // The HTTP request of the session's next step. Subscription credentials are refreshed first
     // when they are within their refresh skew; nothing falls back to an API key or another lane.
-    fn build_http(&self, si: u64) -> DaemonError!(prov_router::Family, prov_types::HttpRequest) {
+    fn claude_device_id_cached(&mut self, auth: &prov_auth::AuthManager) -> string {
+        if self.claude_device_id.len() == 0 {
+            self.claude_device_id = auth.claude_device_id();
+        }
+        self.claude_device_id.bytes().text()
+    }
+
+    fn claude_account_uuid_cached(&mut self, auth: &prov_auth::AuthManager, cred: &prov_auth::Credential, base: &[u8]) -> string {
+        if cred.account_id.len() > 0 {
+            return cred.account_id.bytes().text();
+        }
+        for h in &self.claude_account_cache {
+            if h.name.bytes() == cred.source.bytes() {
+                return h.value.bytes().text();
+            }
+        }
+        id := prov_router::ensure_claude_account_uuid(auth, cred, base);
+        if id.len() > 0 {
+            self.claude_account_cache.push(prov_types::Header { name: cred.source.bytes().text(), value: id.bytes().text() });
+        }
+        id
+    }
+
+    fn build_http(&mut self, si: u64) -> DaemonError!(prov_router::Family, prov_types::HttpRequest) {
         req := self.turn_request(si);
         auth := self.auth()?;
         base := self.cfg.provider_base.bytes().copy();
@@ -4896,7 +5019,9 @@ impl Daemon {
                     base_url: api_base,
                     betas: string[],
                     parent_agent_id: "".to_string(),
-                    fast: false
+                    fast: false,
+                    device_id: "".to_string(),
+                    account_uuid: "".to_string()
                 };
                 mut http := prov_anthropic::build_request(&wire_req, &aroute);
                 http.headers.push(prov_types::Header { name: "x-opencode-session".to_string(), value: wire_req.session_id.bytes().text() });
@@ -4944,7 +5069,7 @@ impl Daemon {
             }
             key := auth.store_value(custom_key_slot(cp.id.bytes(), cp.active_key.bytes()).bytes());
             if cp.api_format == "anthropic" {
-                route := prov_anthropic::Route { auth: prov_anthropic::Auth::ApiKey(key), base_url: cp.base_url.bytes().text(), betas: string[], parent_agent_id: "".to_string(), fast: false };
+                route := prov_anthropic::Route { auth: prov_anthropic::Auth::ApiKey(key), base_url: cp.base_url.bytes().text(), betas: string[], parent_agent_id: "".to_string(), fast: false, device_id: "".to_string(), account_uuid: "".to_string() };
                 mut http := prov_anthropic::build_request(&req, &route);
                 if base.len() > 0 {
                     http = prov_router::with_base(http, &base);
@@ -4961,6 +5086,10 @@ impl Daemon {
             cred := fresh_credential(&auth, .Claude, &base, now, "Claude")?;
             mut route := prov_router::anthropic_route(&cred) ?? return derr(b"Claude route");
             route.fast = fast || ultrafast;
+            if cred.billing == .Subscription {
+                route.device_id = self.claude_device_id_cached(&auth);
+                route.account_uuid = self.claude_account_uuid_cached(&auth, &cred, &base);
+            }
             mut http := prov_anthropic::build_request(&req, &route);
             if base.len() > 0 {
                 http = prov_router::with_base(http, &base);
@@ -5074,7 +5203,7 @@ impl Daemon {
                 return;
             }
             mut stream := self.sessions[si].turn.stream.remove(0);
-            events := stream.next_events();
+            events := stream.poll_step(&mut self.http_pool);
             self.sessions[si].turn.stream.push(stream);
             for ev in events {
                 if !self.sessions[si].turn.active || (self.sessions[si].turn.phase != PH_STREAM) {
@@ -5259,28 +5388,17 @@ impl Daemon {
         }
     }
 
-    // A finished stream is dropped; an unfinished one keeps draining in the background so its
-    // connection closes (TurnStream has no explicit close).
+    // Closes any active provider stream immediately so cancelled turns drop their socket cleanly.
     fn retire_stream(&mut self, si: u64) {
         while self.sessions[si].turn.stream.len() > 0 {
-            s := self.sessions[si].turn.stream.remove(0);
+            mut s := self.sessions[si].turn.stream.remove(0);
             if !s.finished() {
-                self.draining.push(s);
+                s.close();
             }
         }
     }
 
-    fn step_draining(&mut self) {
-        mut i: u64 = 0;
-        while i < self.draining.len() {
-            if self.draining[i].finished() {
-                self.draining.remove(i);
-            } else {
-                self.draining[i].next_events();
-                i += 1;
-            }
-        }
-    }
+
 
     fn fail_turn(&mut self, si: u64, why: &[u8]) {
         if !self.sessions[si].turn.active {
@@ -7959,6 +8077,254 @@ impl Daemon {
 
     // ---- ACP agents (Gemini / Antigravity) -----------------------------------------------------
 
+    fn acp_argv(&self, full: bool) -> string[] {
+        mut argv := string[];
+        if self.cfg.acp_cmd.len() == 0 {
+            argv.push("agy".to_string());
+            argv.push("acp".to_string());
+            argv.push("--sandbox".to_string());
+            if full {
+                argv.push("--dangerously-skip-permissions".to_string());
+            }
+            return argv;
+        }
+        for part in self.cfg.acp_cmd.bytes().split_byte(32) {
+            if part.len() > 0 {
+                argv.push(part.text());
+            }
+        }
+        argv
+    }
+
+    pub fn warm_acp_ready(&self) -> bool {
+        (self.warm_acp.len() > 0) && (self.warm_acp[0].state == WARM_READY)
+    }
+
+    fn close_warm_acp(&mut self) {
+        while self.warm_acp.len() > 0 {
+            mut w := self.warm_acp.remove(0);
+            w.proc.close();
+        }
+    }
+
+    // Starts or retargets one non-blocking standby ACP process so the first Gemini turn skips
+    // `spawn` + `initialize` + `session/new` without delaying daemon or TUI startup.
+    fn ensure_warm_acp(&mut self, cwd: &[u8], full: bool) {
+        if !self.cfg.warm_acp || self.warm_acp_unavailable {
+            return;
+        }
+        target_cwd := if cwd.len() > 0 { cwd.text() } else { self.cfg.workspace.bytes().text() };
+        if self.warm_acp.len() > 0 {
+            same_cmd := self.warm_acp[0].acp_cmd == self.cfg.acp_cmd;
+            same_full := (self.cfg.acp_cmd.len() > 0) || (self.warm_acp[0].full == full);
+            if !same_cmd || !same_full {
+                self.close_warm_acp();
+            } else {
+                st := self.warm_acp[0].state;
+                if self.warm_acp[0].cwd == target_cwd {
+                    self.warm_acp[0].pending_cwd = "".to_string();
+                    return;
+                }
+                if st == WARM_INIT {
+                    self.warm_acp[0].cwd = target_cwd;
+                    self.warm_acp[0].pending_cwd = "".to_string();
+                    return;
+                }
+                if st == WARM_SESSION {
+                    self.warm_acp[0].pending_cwd = target_cwd;
+                    return;
+                }
+                // WARM_READY for an older cwd: send a fast (~64ms) `session/new` on the warm proc.
+                servers := prov_acp::McpServerSpec[];
+                prefix := static_prefix(&self.prefix_tools, &self.prefix_notes);
+                mut w := self.warm_acp.remove(0);
+                match w.proc.start_new_session(target_cwd.bytes(), &servers, prefix.system_prompt.bytes()) {
+                    e: prov_router::NetError => {
+                        _ := e;
+                        w.proc.close();
+                    },
+                    _ => {
+                        w.cwd = target_cwd;
+                        w.pending_cwd = "".to_string();
+                        w.state = WARM_SESSION;
+                        w.started_ms = mono_ms();
+                        self.warm_acp.push(w);
+                        return;
+                    }
+                }
+            }
+        }
+        argv := self.acp_argv(full);
+        mut proc := match prov_router::spawn_acp(&argv, target_cwd.bytes(), prov_acp::antigravity()) {
+            p: prov_router::AcpProcess => p,
+            e: prov_router::NetError => {
+                _ := e;
+                self.warm_acp_unavailable = true;
+                return;
+            }
+        };
+        match proc.start_initialize(f"borgd/{VERSION}".bytes()) {
+            e: prov_router::NetError => {
+                _ := e;
+                proc.close();
+                return;
+            },
+            _ => {}
+        }
+        self.warm_acp.push(WarmAcp {
+            proc: proc,
+            state: WARM_INIT,
+            cwd: target_cwd,
+            pending_cwd: "".to_string(),
+            full: full,
+            acp_cmd: self.cfg.acp_cmd.bytes().text(),
+            started_ms: mono_ms(),
+        });
+    }
+
+    fn step_warm_acp(&mut self) {
+        if self.warm_acp.len() == 0 {
+            return;
+        }
+        mut w := self.warm_acp.remove(0);
+        if (w.state != WARM_READY) && (mono_ms() >= w.started_ms + 25000) {
+            w.proc.close();
+            return;
+        }
+        pumped := w.proc.pump_nowait();
+        match pumped {
+            events: prov_acp::AcpEvent[] => {
+                mut ok := true;
+                for ev in events {
+                    match ev {
+                        .SetupDone(m) => {
+                            if (w.state == WARM_INIT) && (m == "initialize") {
+                                servers := prov_acp::McpServerSpec[];
+                                prefix := static_prefix(&self.prefix_tools, &self.prefix_notes);
+                                match w.proc.start_new_session(w.cwd.bytes(), &servers, prefix.system_prompt.bytes()) {
+                                    e: prov_router::NetError => {
+                                        _ := e;
+                                        ok = false;
+                                        break;
+                                    },
+                                    _ => {
+                                        w.state = WARM_SESSION;
+                                        w.started_ms = mono_ms();
+                                    }
+                                }
+                            } else if (w.state == WARM_SESSION) && (m == "session/new") {
+                                if (w.pending_cwd.len() > 0) && (w.pending_cwd != w.cwd) {
+                                    next_cwd := w.pending_cwd.bytes().text();
+                                    w.pending_cwd = "".to_string();
+                                    servers := prov_acp::McpServerSpec[];
+                                    prefix := static_prefix(&self.prefix_tools, &self.prefix_notes);
+                                    match w.proc.start_new_session(next_cwd.bytes(), &servers, prefix.system_prompt.bytes()) {
+                                        e: prov_router::NetError => {
+                                            _ := e;
+                                            ok = false;
+                                            break;
+                                        },
+                                        _ => {
+                                            w.cwd = next_cwd;
+                                            w.state = WARM_SESSION;
+                                            w.started_ms = mono_ms();
+                                        }
+                                    }
+                                } else {
+                                    w.state = WARM_READY;
+                                }
+                            }
+                        },
+                        .Provider(p) => {
+                            match p {
+                                .ProviderError(_) => {
+                                    ok = false;
+                                    break;
+                                },
+                                _ => {}
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+                if ok {
+                    self.warm_acp.push(w);
+                } else {
+                    w.proc.close();
+                }
+            },
+            e: prov_router::NetError => {
+                _ := e;
+                w.proc.close();
+            }
+        }
+    }
+
+    fn take_warm_acp(&mut self, cwd: &[u8], full: bool, system: &[u8]) -> prov_router::AcpProcess? {
+        if self.warm_acp.len() == 0 {
+            return None;
+        }
+        same_cmd := self.warm_acp[0].acp_cmd == self.cfg.acp_cmd;
+        same_full := (self.cfg.acp_cmd.len() > 0) || (self.warm_acp[0].full == full);
+        if !same_cmd || !same_full {
+            return None;
+        }
+        mut w := self.warm_acp.remove(0);
+        servers := prov_acp::McpServerSpec[];
+        if w.state == WARM_INIT {
+            match w.proc.await_ready("initialize", 20000) {
+                e: prov_router::NetError => {
+                    _ := e;
+                    w.proc.close();
+                    return None;
+                },
+                _ => {}
+            }
+            match w.proc.new_session_sync(cwd, &servers, system, 20000) {
+                e: prov_router::NetError => {
+                    _ := e;
+                    w.proc.close();
+                    return None;
+                },
+                _ => {}
+            }
+            return Some(w.proc);
+        }
+        if w.state == WARM_SESSION {
+            match w.proc.await_ready("session/new", 20000) {
+                e: prov_router::NetError => {
+                    _ := e;
+                    w.proc.close();
+                    return None;
+                },
+                _ => {}
+            }
+            if w.cwd.bytes() != cwd {
+                match w.proc.new_session_sync(cwd, &servers, system, 20000) {
+                    e: prov_router::NetError => {
+                        _ := e;
+                        w.proc.close();
+                        return None;
+                    },
+                    _ => {}
+                }
+            }
+            return Some(w.proc);
+        }
+        // WARM_READY: 0 ms if cwd matches, ~64 ms `session/new` on the warm proc if cwd differs!
+        if w.cwd.bytes() != cwd {
+            match w.proc.new_session_sync(cwd, &servers, system, 20000) {
+                e: prov_router::NetError => {
+                    _ := e;
+                    w.proc.close();
+                    return None;
+                },
+                _ => {}
+            }
+        }
+        Some(w.proc)
+    }
+
     fn acp_prompt(&mut self, si: u64, text: &[u8]) -> DaemonError!() {
         self.acp_prompt_with_images(si, text, &prov_types::ContentPart[])
     }
@@ -7973,39 +8339,33 @@ impl Daemon {
             old.close();
         }
         if self.sessions[si].acp.len() == 0 {
-            mut argv := string[];
-            if default_cmd {
-                argv.push("agy".to_string());
-                argv.push("acp".to_string());
-                argv.push("--sandbox".to_string());
-                if full {
-                    argv.push("--dangerously-skip-permissions".to_string());
-                }
-            }
-            for part in self.cfg.acp_cmd.bytes().split_byte(32) {
-                if part.len() > 0 {
-                    argv.push(part.text());
-                }
-            }
             cwd := self.sessions[si].cwd.bytes().copy();
-            mut proc := match prov_router::spawn_acp(&argv, &cwd, prov_acp::antigravity()) {
-                p: prov_router::AcpProcess => p,
-                e: prov_router::NetError => {
-                    return derr(f"ACP agent: {e.message}".bytes());
-                }
-            };
-            servers := prov_acp::McpServerSpec[];
             prefix := static_prefix(&self.prefix_tools, &self.prefix_notes);
-            match proc.setup(f"borgd/{VERSION}".bytes(), &cwd, &servers, prefix.system_prompt.bytes(), b"", 20000) {
-                e: prov_router::NetError => {
-                    proc.close();
-                    return derr(f"ACP setup: {e.message}".bytes());
-                },
-                _ => {}
+            mut proc_opt := self.take_warm_acp(&cwd, full, prefix.system_prompt.bytes());
+            if let Some(warm_proc) = proc_opt {
+                self.sessions[si].acp.push(warm_proc);
+                self.sessions[si].acp_full = full;
+                self.sessions[si].acp_model = "".to_string();
+            } else {
+                argv := self.acp_argv(full);
+                mut proc := match prov_router::spawn_acp(&argv, &cwd, prov_acp::antigravity()) {
+                    p: prov_router::AcpProcess => p,
+                    e: prov_router::NetError => {
+                        return derr(f"ACP agent: {e.message}".bytes());
+                    }
+                };
+                servers := prov_acp::McpServerSpec[];
+                match proc.setup(f"borgd/{VERSION}".bytes(), &cwd, &servers, prefix.system_prompt.bytes(), b"", 20000) {
+                    e: prov_router::NetError => {
+                        proc.close();
+                        return derr(f"ACP setup: {e.message}".bytes());
+                    },
+                    _ => {}
+                }
+                self.sessions[si].acp.push(proc);
+                self.sessions[si].acp_full = full;
+                self.sessions[si].acp_model = "".to_string();
             }
-            self.sessions[si].acp.push(proc);
-            self.sessions[si].acp_full = full;
-            self.sessions[si].acp_model = "".to_string();
         }
         mut proc := self.sessions[si].acp.remove(0);
         // ACP agents take the effort folded into the model id (`gemini-4-neon` + `high`).
@@ -8076,7 +8436,7 @@ impl Daemon {
             return;
         }
         mut proc := self.sessions[si].acp.remove(0);
-        pumped := proc.pump(2);
+        pumped := proc.pump_nowait();
         self.sessions[si].acp.push(proc);
         match pumped {
             events: prov_acp::AcpEvent[] => {
@@ -9113,20 +9473,16 @@ impl Daemon {
         if value.trim().len() == 0 {
             return;
         }
-        match si {
-            Some(x) => {
-                self.sessions[x].model = value.trim().text();
-                sid := self.sessions[x].sid;
-                prov := self.sessions[x].provider.bytes().text();
-                model := self.sessions[x].model.bytes().text();
-                self.store.set_session_model(&sid, &prov, &model) ?? 0;
-                self.sessions[x].baseline_effort = "".to_string();
-                self.sessions[x].acp_model = "".to_string();
-                self.broadcast_summary(x);
-            },
-            None => {
-                self.cfg.model = value.trim().text();
-            }
+        self.cfg.model = value.trim().text();
+        if let Some(x) = si {
+            self.sessions[x].model = value.trim().text();
+            sid := self.sessions[x].sid;
+            prov := self.sessions[x].provider.bytes().text();
+            model := self.sessions[x].model.bytes().text();
+            self.store.set_session_model(&sid, &prov, &model) ?? 0;
+            self.sessions[x].baseline_effort = "".to_string();
+            self.sessions[x].acp_model = "".to_string();
+            self.broadcast_summary(x);
         }
     }
 
@@ -9136,36 +9492,32 @@ impl Daemon {
             if value.trim().len() == 0 {
                 return;
             }
-            match si {
-                Some(x) => {
-                    if key == b"provider" {
-                        self.sessions[x].provider = value.trim().text();
-                    } else {
-                        self.sessions[x].model = value.trim().text();
-                        inferred := self.infer_provider_for_model(value);
-                        if inferred.len() > 0 {
-                            self.sessions[x].provider = inferred;
-                        }
-                    }
-                    sid := self.sessions[x].sid;
-                    prov := self.sessions[x].provider.bytes().text();
-                    model := self.sessions[x].model.bytes().text();
-                    self.store.set_session_model(&sid, &prov, &model) ?? 0;
-                    self.sessions[x].baseline_effort = "".to_string();
-                    self.sessions[x].acp_model = "".to_string();
-                    self.broadcast_summary(x);
-                },
-                None => {
-                    if key == b"provider" {
-                        self.cfg.provider = value.trim().text();
-                    } else {
-                        self.cfg.model = value.trim().text();
-                        inferred := self.infer_provider_for_model(value);
-                        if inferred.len() > 0 {
-                            self.cfg.provider = inferred;
-                        }
+            if key == b"provider" {
+                self.cfg.provider = value.trim().text();
+            } else {
+                self.cfg.model = value.trim().text();
+                inferred := self.infer_provider_for_model(value);
+                if inferred.len() > 0 {
+                    self.cfg.provider = inferred;
+                }
+            }
+            if let Some(x) = si {
+                if key == b"provider" {
+                    self.sessions[x].provider = value.trim().text();
+                } else {
+                    self.sessions[x].model = value.trim().text();
+                    inferred := self.infer_provider_for_model(value);
+                    if inferred.len() > 0 {
+                        self.sessions[x].provider = inferred;
                     }
                 }
+                sid := self.sessions[x].sid;
+                prov := self.sessions[x].provider.bytes().text();
+                model := self.sessions[x].model.bytes().text();
+                self.store.set_session_model(&sid, &prov, &model) ?? 0;
+                self.sessions[x].baseline_effort = "".to_string();
+                self.sessions[x].acp_model = "".to_string();
+                self.broadcast_summary(x);
             }
             return;
         }
@@ -9964,6 +10316,23 @@ impl Daemon {
     fn settings_rpc(&mut self, method: &[u8], params: &json::Value) -> DaemonError!json::Value {
         si := self.param_session(params);
         if method == b"settings.get" {
+            if self.cfg.warm_acp {
+                mut needs_warm := true;
+                if let Some(x) = self.param_session(params) {
+                    if self.sessions[x].acp.len() > 0 {
+                        needs_warm = false;
+                    }
+                }
+                if needs_warm {
+                    req_cwd := jget_str(params, b"cwd");
+                    if req_cwd.len() > 0 {
+                        self.ensure_warm_acp(req_cwd.bytes(), self.cfg.permission == .FullAccess);
+                    } else {
+                        ws := self.cfg.workspace.bytes().copy();
+                        self.ensure_warm_acp(&ws, self.cfg.permission == .FullAccess);
+                    }
+                }
+            }
             return self.settings_json(si);
         }
         if method == b"models.list" {
@@ -9989,10 +10358,24 @@ impl Daemon {
                 self.write_setting(b"model", value.bytes())?;
                 self.apply_setting(self.param_session(params), b"provider", explicit_prov.bytes());
                 self.apply_model_only(self.param_session(params), value.bytes());
+                if self.cfg.warm_acp && ((explicit_prov == "gemini") || (explicit_prov == "acp") || (explicit_prov == "antigravity")) {
+                    ws := self.cfg.workspace.bytes().copy();
+                    self.ensure_warm_acp(&ws, self.cfg.permission == .FullAccess);
+                }
                 return self.settings_json(si);
+            }
+            if key == "model" {
+                inferred := self.infer_provider_for_model(value.bytes());
+                if inferred.len() > 0 {
+                    self.write_setting(b"provider", inferred.bytes())?;
+                }
             }
             self.write_setting(key.bytes(), value.bytes())?;
             self.apply_setting(self.param_session(params), key.bytes(), value.bytes());
+            if self.cfg.warm_acp && ((self.cfg.provider == "gemini") || (self.cfg.provider == "acp") || (self.cfg.provider == "antigravity")) {
+                ws := self.cfg.workspace.bytes().copy();
+                self.ensure_warm_acp(&ws, self.cfg.permission == .FullAccess);
+            }
             return self.settings_json(si);
         }
         if method == b"settings.set_helper" {
@@ -10259,9 +10642,13 @@ impl Daemon {
                     cell.worker.shutdown(1000);
                 }
             }
-            self.sessions[si].turn.stream.clear();
+            while self.sessions[si].turn.stream.len() > 0 {
+                mut s := self.sessions[si].turn.stream.remove(0);
+                s.close();
+            }
         }
-        self.draining.clear();
+        self.close_warm_acp();
+        self.http_pool.close();
         while self.cua.len() > 0 {
             mut c := self.cua.remove(0);
             c.close();

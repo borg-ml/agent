@@ -336,6 +336,12 @@ impl HttpParser {
     pub fn is_done(&self) -> bool {
         return self.state == .Done;
     }
+    pub fn has_body(&self) -> bool {
+        return self.body.len() > 0;
+    }
+    pub fn head_bytes_len(&self) -> u64 {
+        return self.head_bytes;
+    }
     // Decoded body bytes received since the previous call.
     pub fn take_body(&mut self) -> u8[] {
         return self.body.replace(u8[]);

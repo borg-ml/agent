@@ -4994,8 +4994,19 @@ impl AppController {
     }
 
     // The link is up (Welcome): load what borgd has in force (and quota for an open Settings).
+    fn settings_get_params(&self) -> u8[] {
+        mut m := json::Member[];
+        if self.session_id.len() == 16 {
+            m.push(jm("session_id", js(&format_uuid(&self.session_id))));
+        }
+        if self.model.cwd.len() != 0 {
+            m.push(jm("cwd", js(&self.model.cwd)));
+        }
+        return jtext(m);
+    }
+
     fn on_link_ready(&mut self) {
-        params := self.session_params();
+        params := self.settings_get_params();
         self.call_rpc("settings.get", &params);
         (tag, _) := tui_widgets::top_overlay(&self.state);
         if tag == 9 {

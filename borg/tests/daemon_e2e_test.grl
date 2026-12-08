@@ -570,6 +570,7 @@ fn main() -> u64 {
     test_relay_pairing(&mut t);
     test_recovery(&mut t, &mock);
     test_images_and_background_steer(&mut t);
+    test_warm_acp_and_provider_config(&mut t, &mock);
     mc.close(2000);
     check(&mut t, open_fds() == fds_before, f"no leaked descriptors ({open_fds()} vs {fds_before})");
     println(f"daemon_e2e_test: {t.passed} passed, {t.failed} failed");
@@ -1697,5 +1698,69 @@ fn test_images_and_background_steer(t: &mut Tally) {
     c.free();
     d.shutdown();
     prov.close(2000);
+    rm_rf(root.bytes());
+}
+
+fn test_warm_acp_and_provider_config(t: &mut Tally, mock: &str) {
+    // 1. Stale `editor.toml` `provider = "gemini"` must NOT override `v2/agent.toml`'s
+    // `model = "claude-opus-5-5"` when `v2/agent.toml` omits `provider`.
+    root_cfg := tmp_root("cfg_infer");
+    fs::create_dir_all(f"{root_cfg}/cfg/v2".bytes()) ?? ();
+    fs::create_dir_all(f"{root_cfg}/ws".bytes()) ?? ();
+    fs::write(
+        f"{root_cfg}/cfg/editor.toml".bytes(),
+        b"[interaction.last_model]\nprovider = \"gemini\"\nmodel = \"gemini-4-neon\"\neffort = \"xhigh\"\n"
+    ) ?? ();
+    fs::write(
+        f"{root_cfg}/cfg/v2/agent.toml".bytes(),
+        b"permission_mode = \"full_access\"\neffort = \"medium\"\nmodel = \"claude-opus-5-5\"\n"
+    ) ?? ();
+    mut cfg0 := rt_daemon::default_config();
+    cfg0.data_dir = f"{root_cfg}/data";
+    cfg0.config_dir = f"{root_cfg}/cfg/v2";
+    cfg0.socket_path = f"{root_cfg}/run/borgd.sock";
+    cfg0.workspace = f"{root_cfg}/ws";
+    cfg0.provider_base = mock.bytes().text();
+    mut d0 := rt_daemon::Daemon::start(cfg0)!;
+    check(t, d0.cfg.provider == "claude", f"cfg_infer: agent.toml model overrides stale editor.toml provider (got {d0.cfg.provider})");
+    check(t, d0.cfg.model == "claude-opus-5-5", f"cfg_infer: model is claude-opus-5-5 (got {d0.cfg.model})");
+    d0.shutdown();
+    rm_rf(root_cfg.bytes());
+
+    // 2. Non-blocking startup `warm_acp`: Daemon::start returns immediately, background poll
+    // drives initialize + session/new to ready, and first Gemini prompt claims the warm process
+    // (including fast retargeting to a different cwd).
+    root := tmp_root("warm_acp");
+    rr := absolute(repo_root().bytes());
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.acp_cmd = f"python3 {rr}/tools/mock_providers/mock_acp.py acp";
+    cfg.warm_acp = true;
+    fs::create_dir_all(f"{root}/ws2".bytes()) ?? ();
+    mut d := rt_daemon::Daemon::start(cfg)!;
+    mut deadline := now() + 10000;
+    while !d.warm_acp_ready() && (now() < deadline) {
+        d.step(10);
+    }
+    check(t, d.warm_acp_ready(), "warm_acp: background startup warmup reached ready");
+    mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
+    c.start();
+    check(t, spin_until_ready(&mut c, &mut d, 10000), "warm_acp: client online");
+    sid := create_session(&mut c, &mut d, &f"{root}/ws2", "gemini", "gemini-4-neon");
+    si := d.session_index(&sid) ?? 0;
+    subscribe(&mut c, &mut d, &sid);
+    // Let the retargeted session/new for ws2 finish in the background before prompting.
+    deadline = now() + 5000;
+    while !d.warm_acp_ready() && (now() < deadline) {
+        c.pump();
+        d.step(10);
+    }
+    check(t, d.warm_acp_ready(), "warm_acp: retargeted cwd warmup reached ready");
+    send_prompt(&mut c, &sid, b"hello warm gemini");
+    check(t, spin_until_idle(&mut c, &mut d, si, 15000), "warm_acp: warm gemini turn completed");
+    check(t, !d.warm_acp_ready(), "warm_acp: warm standby was claimed by the session");
+    texts := commit_texts(&c);
+    check(t, contains(&texts, b"Mock Antigravity reply to: hello warm gemini"), "warm_acp: reply received from claimed warm process");
+    c.free();
+    d.shutdown();
     rm_rf(root.bytes());
 }

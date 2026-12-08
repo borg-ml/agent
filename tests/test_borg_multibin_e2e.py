@@ -1590,6 +1590,15 @@ class CodeModeImageUndoMigrateAcpTest(LiveCase):
                     ),
                     "borg TUI rendered half-block image, caption, and assistant reply",
                 )
+                # Streaming deltas arrive before message_stop commits the undo checkpoint; wait for
+                # the turn to finish (`ready` after `Edited`) before invoking `/undo`.
+                self.assertTrue(
+                    drain_until(
+                        lambda: b"ready" in buf[buf.rfind(b"Edited"):] or b"Checkpoint" in buf,
+                        5.0,
+                    ),
+                    "turn finished and committed undo checkpoint before /undo",
+                )
                 metric("live borg TUI Code Mode show_image + halfblock (ms)",
                        round((time.perf_counter() - t0) * 1000, 1))
                 self.assertEqual(demo.read_text(), "after-edit\n")

@@ -482,6 +482,8 @@ fn anthropic_suite(t: &mut Suite) {
         betas: string[],
         parent_agent_id: "".text(),
         fast: false,
+        device_id: "".text(),
+        account_uuid: "".text(),
     };
     built := prov_anthropic::build_request(&req, &route);
     t.eq(&built.url, "https://api.anthropic.com/v1/messages?beta=true", "anthropic oauth url");
@@ -491,6 +493,8 @@ fn anthropic_suite(t: &mut Suite) {
         betas: string[],
         parent_agent_id: "".text(),
         fast: false,
+        device_id: "".text(),
+        account_uuid: "".text(),
     };
     // The canonical body is the API-key wire; the subscription route adds the 1-hour cache TTL
     // and its betas (providers_thinking_login_test).

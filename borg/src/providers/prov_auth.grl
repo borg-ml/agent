@@ -1631,6 +1631,19 @@ pub struct AuthManager {
     exhausted: Exhausted[]
 }
 
+fn is_hex_id(s: &[u8]) -> bool {
+    if s.len() != 64 {
+        return false;
+    }
+    for b in s {
+        ok := ((b >= 48) && (b <= 57)) || ((b >= 97) && (b <= 102)) || ((b >= 65) && (b <= 70));
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
 fn or_default(value: string, fallback: string) -> string {
     if value.len() > 0 {
         return value;
@@ -1717,6 +1730,41 @@ impl AuthManager {
             return f"{self.borg_home}/accounts/openai/{name.text()}/auth.json";
         }
         self.openai_auth_file()
+    }
+
+    // Persistent 64-hex installation device id for Claude subscription attribution
+    // (`~/.config/borg/claude-subscription/device-id`, matching legacy-v1).
+    pub fn claude_device_id(&self) -> string {
+        if self.home.len() == 0 {
+            return "".text();
+        }
+        path := f"{self.home}/.config/borg/claude-subscription/device-id";
+        if let Some(raw) = read_file(&path) {
+            trimmed := raw.trim();
+            if is_hex_id(trimmed) {
+                return trimmed.text();
+            }
+        }
+        mut buf := u8[0; 32];
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_sys::borg_csprng(&mut buf);
+        }
+        if rc != 0 {
+            return "".text();
+        }
+        hex := "0123456789abcdef".bytes();
+        mut out := u8[];
+        for b in &buf {
+            out.push(hex[(b >> 4).u64()]);
+            out.push(hex[(b & 15).u64()]);
+        }
+        id := out.text();
+        match write_secret_file(&path, id.bytes()) {
+            e: AuthError => {},
+            _ => {}
+        }
+        id
     }
 
     // The selected Claude authority directory (contract §0.2).
@@ -1887,7 +1935,7 @@ impl AuthManager {
                     provider: .Claude,
                     billing: .Subscription,
                     account: self.account_name(.Claude, &dir),
-                    account_id: "".text(),
+                    account_id: c.account_uuid.text(),
                     source: claude_credentials_path(&dir),
                     expires_at_ms: c.expires_at_ms,
                     secret: c.access_token.text(),

@@ -51,6 +51,7 @@ Usage:
       --workspace DIR            default session working directory
       --no-local-provision       do not create the local device credentials
       --no-self-update           do not re-exec when the borgd binary is replaced while idle
+      --no-warm-acp              do not pre-warm agy acp in the background on startup
   borgd pair [--socket PATH] [--relay URL] [--ttl-secs N] [--json]
                                  a single-use pairing URI and its QR code
   borgd status [--socket PATH] [--json]
@@ -67,13 +68,14 @@ struct Cli {
     cfg: rt_daemon::DaemonConfig,
     json: bool,
     no_self_update: bool,
+    no_warm_acp: bool,
     relay: string,
     ttl: u64,
     error: string
 }
 
 fn parse(args: &string[]) -> Cli {
-    mut cli := Cli { command: "start".to_string(), cfg: rt_daemon::default_config(), json: false, no_self_update: false, relay: "".to_string(), ttl: 0, error: "".to_string() };
+    mut cli := Cli { command: "start".to_string(), cfg: rt_daemon::default_config(), json: false, no_self_update: false, no_warm_acp: false, relay: "".to_string(), ttl: 0, error: "".to_string() };
     mut i: u64 = 0;
     if (args.len() > 0) && !args[0].starts_with("-") {
         cli.command = args[0].bytes().text();
@@ -135,6 +137,8 @@ fn parse(args: &string[]) -> Cli {
             cli.cfg.no_local_provision = true;
         } else if a == "--no-self-update" {
             cli.no_self_update = true;
+        } else if a == "--no-warm-acp" {
+            cli.no_warm_acp = true;
         } else if (a == "--help") || (a == "-h") {
             cli.command = "help".to_string();
         } else if (a == "--version") || (a == "-V") {
@@ -233,6 +237,9 @@ fn reexec(exe: &[u8], raw_argv: &string[]) {
 
 fn start(given: Cli, raw_argv: &string[]) -> u64 {
     mut cli := given;
+    if !cli.no_warm_acp && !env_disabled(b"BORG_NO_WARM_ACP") && (cli.cfg.provider_base.len() == 0) {
+        cli.cfg.warm_acp = true;
+    }
     if !cli.no_self_update && !env_disabled(b"BORG_NO_SELF_UPDATE") {
         cli.cfg.self_update_path = resolve_self_exe(raw_argv);
         if let Some(ms) = env_u64(b"BORG_SELF_UPDATE_CHECK_MS") {

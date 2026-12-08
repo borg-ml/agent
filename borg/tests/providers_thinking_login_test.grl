@@ -123,6 +123,8 @@ fn claude_route(fast: bool) -> prov_anthropic::Route {
         betas: string[],
         parent_agent_id: "".text(),
         fast: fast,
+        device_id: "".text(),
+        account_uuid: "".text(),
     }
 }
 
@@ -216,6 +218,24 @@ fn claude_suite(t: &mut Suite) {
         "max",
         "effort: ties snap upward"
     );
+    // Claude subscription wire checksum goldens (xxHash64 + normalization + cch stamp).
+    t.check(prov_anthropic::xxh64(b"", 0) == 0xef46db3751d8e999, "claude: xxh64 empty golden");
+    t.check(prov_anthropic::xxh64(b"abc", 0) == 0x44bc2cf5ad770999, "claude: xxh64 abc golden");
+    mut g1 := b"{\"model\":\"owned-fixture\",\"max_tokens\":1,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"owned offline fixture sample 1\"}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.296.a1b; cc_entrypoint=cli; cch=00000;\"}]}".copy();
+    t.check(prov_anthropic::stamp_cch(&mut g1), "claude: stamp_cch sample1 succeeds");
+    t.check(g1.text().contains("cch=94113;"), "claude: stamp_cch sample1 matches 94113");
+    mut g2 := b"{\"model\":\"owned-fixture\",\"max_tokens\":1,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"owned \xcf\x80 \xf0\x9f\xa7\xaa fixture\"}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.296.a1b; cc_entrypoint=cli; cch=00000;\"}]}".copy();
+    t.check(prov_anthropic::stamp_cch(&mut g2), "claude: stamp_cch unicode succeeds");
+    t.check(g2.text().contains("cch=bdd0b;"), "claude: stamp_cch unicode matches bdd0b");
+    mut attr_req := request("claude-opus-5-5", prov_router::thinking_for("claude", "claude-opus-5-5", "medium"));
+    attr_req.session_id = "sess-attr-1".text();
+    mut attr_route := claude_route(false);
+    attr_route.device_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".text();
+    attr_route.account_uuid = "acct-uuid-1".text();
+    attr_built := prov_anthropic::build_request(&attr_req, &attr_route);
+    t.check(attr_built.body.contains("x-anthropic-billing-header: cc_version=2.1.296."), "claude: attribution billing header");
+    t.check(!attr_built.body.contains("cch=00000"), "claude: attribution cch stamped");
+    t.check(attr_built.body.contains("acct-uuid-1") && attr_built.body.contains("sess-attr-1"), "claude: metadata user_id");
 }
 
 fn responses_suite(t: &mut Suite) {
