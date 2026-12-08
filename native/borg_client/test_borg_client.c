@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,7 @@
 #include <unistd.h>
 
 #include <openssl/evp.h>
+#include <sqlite3.h>
 
 #include "borg_crypto.h"
 #include "borg_proto.h"
@@ -1893,6 +1895,202 @@ static void test_first_contact_pairing(const Keys *k) {
            "wrong root digest AUTH_BLOCKED, nothing persisted\n");
 }
 
+typedef struct {
+    const char *db_path;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool locked;
+    int rc;
+} LockHolder;
+
+static void *hold_write_lock_thread(void *arg) {
+    LockHolder *lh = arg;
+    sqlite3 *db = NULL;
+    int rc = sqlite3_open_v2(lh->db_path, &db, SQLITE_OPEN_READWRITE, NULL);
+    if (rc == SQLITE_OK) {
+        sqlite3_busy_timeout(db, 5000);
+        rc = sqlite3_exec(db, "BEGIN IMMEDIATE; INSERT OR REPLACE INTO meta(k,v) VALUES('lock_probe', X'01');",
+                          NULL, NULL, NULL);
+    }
+    pthread_mutex_lock(&lh->mu);
+    lh->rc = rc;
+    lh->locked = true;
+    pthread_cond_signal(&lh->cv);
+    pthread_mutex_unlock(&lh->mu);
+    if (rc == SQLITE_OK) {
+        struct timespec slp = {0, 80 * 1000 * 1000L}; /* 80 ms write lock */
+        nanosleep(&slp, NULL);
+        sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
+    }
+    if (db) sqlite3_close(db);
+    return NULL;
+}
+
+static void enqueue_blob_chunk(BorgClient *c, const uint8_t tid[16], uint64_t off, uint64_t now, uint8_t out_id[16]) {
+    uint8_t data[256];
+    memset(data, (int)(off & 0xff), sizeof(data));
+    OK(borg_client_generate_uuidv7(out_id, now));
+    BorgBuilder b;
+    borg_builder_init(&b, NULL, 0);
+    BorgBlobChunkCmdBuilder bc = borg_blob_chunk_cmd_init_root(&b);
+    borg_blob_chunk_cmd_set_client_cmd_id(bc, out_id, 16);
+    borg_blob_chunk_cmd_set_transfer_id(bc, tid, 16);
+    borg_blob_chunk_cmd_set_offset(bc, off);
+    borg_blob_chunk_cmd_set_data(bc, data, sizeof(data));
+    Buf msg = {0};
+    finish(&b, BORG_KIND_BLOB_CHUNK_CMD, &msg);
+    OK(borg_client_enqueue_command(c, BORG_KIND_BLOB_CHUNK_CMD, out_id, msg.d, msg.len, now));
+    buf_free(&msg);
+}
+
+/* Shared client.db contract across multiple live BorgClient instances:
+ * 1. Transient SQLite write-lock contention waits via busy_timeout + BEGIN IMMEDIATE instead of
+ *    dropping the daemon link (which would miss TurnStateChanged / leave TUI stuck ready).
+ * 2. Live clients sharing client.db do not steal each other's in-flight outbox commands (including
+ *    chunked blob uploads) or count them in outbox_count; clean exit releases rows for replay.
+ * 3. Disk-full/read-only DB during live on_summary and on_ack falls back to :memory: instead of
+ *    tearing down the connection. */
+static void test_shared_db_concurrency_and_outbox(const Keys *k) {
+    char dir[] = "/tmp/borg-client-shared-XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    char db[256];
+    snprintf(db, sizeof db, "%s/client.db", dir);
+    BorgClientConfig cfg = base_cfg(k, db);
+
+    Srv s1, s2;
+    srv_init(&s1, k);
+    srv_init(&s2, k);
+    memcpy(s2.sid, s1.sid, 16);
+    uint8_t sid2[16];
+    memcpy(sid2, s1.sid, 16);
+    sid2[0] ^= 0x55;
+    Pipe p1, p2;
+    uint64_t now = 50000;
+
+    BorgClient *c1 = client_new(&cfg);
+    OK(borg_client_set_route(c1, BORG_ROUTE_DIRECT_LAN, 1));
+    OK(borg_client_subscribe(c1, s1.sid, 1, 0, now));
+    go_online(c1, &s1, &p1, now, false);
+    drain(c1);
+
+    /* Hold a real write lock on client.db from another connection while c1 uploads chunks,
+     * sends a prompt, and receives SessionSummary + TurnStateChanged(RUNNING) + CommandAck. */
+    LockHolder lh = {.db_path = db, .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, hold_write_lock_thread, &lh) == 0);
+    pthread_mutex_lock(&lh.mu);
+    while (!lh.locked) pthread_cond_wait(&lh.cv, &lh.mu);
+    pthread_mutex_unlock(&lh.mu);
+    CHECK(lh.rc == SQLITE_OK);
+
+    uint8_t tid[16] = {7}, cid[16], prompt_id[16];
+    enqueue_blob_chunk(c1, tid, 0, now, cid);
+    OK(borg_client_send_prompt(c1, s1.sid, "contended prompt", NULL, 0, now + 1, prompt_id));
+
+    BorgBuilder b;
+    borg_builder_init(&b, NULL, 0);
+    BorgTurnStateChangedBuilder ts = borg_turn_state_changed_init_root(&b);
+    borg_turn_state_changed_set_session_id(ts, s1.sid, 16);
+    borg_turn_state_changed_set_turn_id(ts, 1);
+    borg_turn_state_changed_set_state(ts, BORG_TURN_STATE_RUNNING);
+    Buf ts_msg = {0};
+    finish(&b, BORG_KIND_TURN_STATE_CHANGED, &ts_msg);
+    srv_send(&s1, BORG_KIND_TURN_STATE_CHANGED, &ts_msg);
+    buf_free(&ts_msg);
+
+    borg_builder_init(&b, NULL, 0);
+    BorgSessionSummaryBuilder sm = borg_session_summary_init_root(&b);
+    borg_session_summary_set_session_id(sm, s1.sid, 16);
+    borg_session_summary_set_title(sm, "agent running", 13);
+    borg_session_summary_set_updated_at_ms(sm, now + 2);
+    borg_session_summary_set_state(sm, BORG_TURN_STATE_RUNNING);
+    Buf sm_msg = {0};
+    finish(&b, BORG_KIND_SESSION_SUMMARY, &sm_msg);
+    srv_send(&s1, BORG_KIND_SESSION_SUMMARY, &sm_msg);
+    buf_free(&sm_msg);
+
+    pump(c1, &s1, &p1, now + 2);
+    OK(p1.last_rc);
+    CHECK(pthread_join(th, NULL) == 0);
+    CHECK(borg_client_link_state(c1) == BORG_LINK_ONLINE);
+    drain(c1);
+    const BorgClientEvent *tev = find_ev(BORG_EV_TURN_STATE_CHANGED, NULL);
+    CHECK(tev && tev->turn_id == 1 && tev->state == BORG_TURN_STATE_RUNNING);
+    uint32_t pending = 99;
+    OK(borg_client_outbox_count(c1, &pending));
+    CHECK(pending == 0);
+
+    /* Multi-client outbox isolation: c1 has 5 un-acked commands (4 blob chunks + 1 prompt) in
+     * shared client.db while c2 opens the same DB, connects, and sends its own prompt. */
+    s1.ack_commands = false;
+    size_t s1_before = s1.ncmds_rx;
+    uint8_t c1_ids[5][16];
+    for (int i = 0; i < 4; i++) enqueue_blob_chunk(c1, tid, (uint64_t)i * 256, now + 10 + (uint64_t)i, c1_ids[i]);
+    OK(borg_client_send_prompt(c1, s1.sid, "c1 prompt", NULL, 0, now + 15, c1_ids[4]));
+    pump(c1, &s1, &p1, now + 15);
+    OK(p1.last_rc);
+    CHECK(s1.ncmds_rx == s1_before + 5);
+    OK(borg_client_outbox_count(c1, &pending));
+    CHECK(pending == 5);
+
+    BorgClient *c2 = client_new(&cfg);
+    OK(borg_client_set_route(c2, BORG_ROUTE_DIRECT_LAN, 1));
+    go_online(c2, &s2, &p2, now + 20, false);
+    OK(borg_client_outbox_count(c2, &pending));
+    CHECK(pending == 0); /* c2 does not count c1's live in-flight outbox rows */
+    CHECK(s2.ncmds_rx == 0); /* c2 did not steal c1's in-flight commands on Welcome */
+
+    uint8_t c2_id[16];
+    OK(borg_client_send_prompt(c2, sid2, "c2 prompt", NULL, 0, now + 25, c2_id));
+    pump(c2, &s2, &p2, now + 25);
+    OK(p2.last_rc);
+    CHECK(s2.ncmds_rx == 1 && !memcmp(s2.cmds_rx[0], c2_id, 16));
+    OK(borg_client_outbox_count(c2, &pending));
+    CHECK(pending == 0);
+    OK(borg_client_outbox_count(c1, &pending));
+    CHECK(pending == 5);
+
+    /* c1 reconnects with acks enabled: replays and retires all 5 of its own commands. */
+    s1.ack_commands = true;
+    OK(borg_client_transport_failed(c1, borg_client_link_gen(c1), BORG_TRANSPORT_IO, now + 30));
+    pipe_close(&p1);
+    OK(borg_client_notify_network_change(c1, now + 35));
+    drain(c1);
+    go_online(c1, &s1, &p1, now + 35, false);
+    OK(borg_client_outbox_count(c1, &pending));
+    CHECK(pending == 0);
+
+    /* Clean exit of c1 releases an un-acked command so a fresh c3 can replay it. */
+    s1.ack_commands = false;
+    uint8_t orphan_id[16];
+    OK(borg_client_send_prompt(c1, s1.sid, "after c1 exit", NULL, 0, now + 40, orphan_id));
+    OK(borg_client_outbox_count(c1, &pending));
+    CHECK(pending == 1);
+    pipe_close(&p1);
+    borg_client_free(c1);
+
+    BorgClient *c3 = client_new(&cfg);
+    OK(borg_client_outbox_count(c3, &pending));
+    CHECK(pending == 1);
+    s1.ack_commands = true;
+    OK(borg_client_set_route(c3, BORG_ROUTE_DIRECT_LAN, 1));
+    go_online(c3, &s1, &p1, now + 50, false);
+    OK(borg_client_outbox_count(c3, &pending));
+    CHECK(pending == 0);
+
+    pipe_close(&p1);
+    pipe_close(&p2);
+    borg_client_free(c2);
+    borg_client_free(c3);
+    srv_free(&s1);
+    srv_free(&s2);
+    char rm_cmd[300];
+    snprintf(rm_cmd, sizeof rm_cmd, "rm -rf '%s'", dir);
+    CHECK(system(rm_cmd) == 0);
+    printf("ok  shared client.db: concurrent writer waits without link drop, outbox isolated across live clients, "
+           "clean exit releases for replay\n");
+}
+
 static void test_disk_full_fallback(const Keys *k) {
     char dir[] = "/tmp/borg-client-ro-XXXXXX";
     CHECK(mkdtemp(dir) != NULL);
@@ -1901,8 +2099,12 @@ static void test_disk_full_fallback(const Keys *k) {
     BorgClientConfig cfg = base_cfg(k, db);
     BorgClient *c = NULL;
     OK(borg_client_new(&cfg, &c));
-    uint8_t sid[16] = {9};
-    OK(borg_client_subscribe(c, sid, 1, 0, 100));
+    Srv s;
+    srv_init(&s, k);
+    Pipe p;
+    OK(borg_client_set_route(c, BORG_ROUTE_DIRECT_LAN, 1));
+    OK(borg_client_subscribe(c, s.sid, 1, 0, 100));
+    go_online(c, &s, &p, 150, false);
     /* Make the database + WAL files read-only so subsequent disk writes fail like a full/RO disk. */
     char wal[280], shm[280];
     snprintf(wal, sizeof wal, "%s-wal", db);
@@ -1911,15 +2113,32 @@ static void test_disk_full_fallback(const Keys *k) {
     (void)chmod(wal, 0444);
     (void)chmod(shm, 0444);
     CHECK(chmod(dir, 0555) == 0);
-    /* Enqueueing a prompt and subscribing to another session must fall back cleanly to :memory:. */
+    /* Enqueueing a prompt, receiving SessionSummary + CommandAck, and subscribing must fall back
+     * cleanly to :memory: without dropping the live link. */
     uint8_t cmd_id[16] = {0};
-    OK(borg_client_send_prompt(c, sid, "free disk space", NULL, 0, 200, cmd_id));
-    uint32_t pending = 0;
+    OK(borg_client_send_prompt(c, s.sid, "free disk space", NULL, 0, 200, cmd_id));
+    BorgBuilder b;
+    borg_builder_init(&b, NULL, 0);
+    BorgSessionSummaryBuilder sm = borg_session_summary_init_root(&b);
+    borg_session_summary_set_session_id(sm, s.sid, 16);
+    borg_session_summary_set_title(sm, "ro fallback", 11);
+    borg_session_summary_set_updated_at_ms(sm, 205);
+    borg_session_summary_set_state(sm, BORG_TURN_STATE_RUNNING);
+    Buf sm_msg = {0};
+    finish(&b, BORG_KIND_SESSION_SUMMARY, &sm_msg);
+    srv_send(&s, BORG_KIND_SESSION_SUMMARY, &sm_msg);
+    buf_free(&sm_msg);
+    pump(c, &s, &p, 205);
+    OK(p.last_rc);
+    CHECK(borg_client_link_state(c) == BORG_LINK_ONLINE);
+    uint32_t pending = 99;
     OK(borg_client_outbox_count(c, &pending));
-    CHECK(pending == 1);
+    CHECK(pending == 0);
     uint8_t sid2[16] = {10};
     OK(borg_client_subscribe(c, sid2, 1, 0, 210));
+    pipe_close(&p);
     borg_client_free(c);
+    srv_free(&s);
     CHECK(chmod(dir, 0700) == 0);
     (void)chmod(db, 0600);
     (void)chmod(wal, 0600);
@@ -1927,7 +2146,7 @@ static void test_disk_full_fallback(const Keys *k) {
     char rm_cmd[300];
     snprintf(rm_cmd, sizeof rm_cmd, "rm -rf '%s'", dir);
     CHECK(system(rm_cmd) == 0);
-    printf("ok  mid-session disk-full/read-only DB seamlessly falls back to :memory:\n");
+    printf("ok  mid-session disk-full/read-only DB seamlessly falls back to :memory: (outbox, summary, ack)\n");
 }
 
 int main(void) {
@@ -1945,6 +2164,7 @@ int main(void) {
     test_outbox_cold_restart(&k);
     test_supervisor(&k);
     test_first_contact_pairing(&k);
+    test_shared_db_concurrency_and_outbox(&k);
     test_disk_full_fallback(&k);
     for (size_t i = 0; i < EVS_MAX; i++) buf_free(&g_ev.capnp[i]);
     keys_free(&k);

@@ -36,9 +36,9 @@ ASAN="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-
     TLS_LIB="$TLS/build/libborg_tls.a"
     [[ -f "$TLS_LIB" ]] || TLS_LIB="$TLS/borg_tls.c"
     $CC $WARN -O2 $DEPS_CFLAGS $INC test_borg_client.c "$OUT/libborg_client.a" "$OUT/libborg_proto.a" \
-        "$OUT/libborg_crypto.a" "$TLS_LIB" -o "$OUT/test_borg_client" $DEPS_LIBS
+        "$OUT/libborg_crypto.a" "$TLS_LIB" -o "$OUT/test_borg_client" $DEPS_LIBS -lpthread
     $CC $WARN $ASAN $DEPS_CFLAGS $INC borg_client.c test_borg_client.c "$PROTO/borg_proto.c" \
-        "$CRYPTO/borg_crypto.c" "$TLS/borg_tls.c" -o "$OUT/test_borg_client_asan" $DEPS_LIBS
+        "$CRYPTO/borg_crypto.c" "$TLS/borg_tls.c" -o "$OUT/test_borg_client_asan" $DEPS_LIBS -lpthread
 }
 echo "built: $OUT/libborg_client.a $OUT/libborg_proto.a $OUT/libborg_client.so $OUT/test_borg_client" \
     "$OUT/test_borg_client_asan"

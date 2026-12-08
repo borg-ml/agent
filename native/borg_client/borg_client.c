@@ -1,4 +1,15 @@
 /* borg_client.c - shared Borg Protocol v2 client engine (sans-IO, single-threaded, no globals). */
+#ifndef _WIN32
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <errno.h>
+#include <signal.h>
+#include <unistd.h>
+#else
+#include <windows.h>
+#endif
+
 #include "borg_client.h"
 
 #include <stdbool.h>
@@ -14,6 +25,7 @@
 #define RX_CAP (BORG_CLIENT_MAX_UNIT + 2u)
 #define HS_RECORD_MAX (2u + BORG_HANDSHAKE_MAX_MSG_LEN)
 #define EVENTS_MAX 65536u
+#define DB_BUSY_TIMEOUT_MS 5000
 #define PING_IDLE_MS 5000u /* keepalive before Welcome negotiates heartbeatMs */
 #define HEARTBEAT_MIN_MS 1000u
 #define LIVENESS_MIN_MS 12000u
@@ -155,7 +167,7 @@ typedef struct {
 
 enum {
     S_SESS_ENSURE, S_SESS_SEQ, S_SESS_SUB, S_SUMMARY_PUT, S_SESS_LIST, S_BLOCK_PUT, S_BLOCK_GET, S_BLOCK_DEL_ALL,
-    S_BLOCK_LIST, S_OB_PUT, S_OB_NEXT, S_OB_MARK, S_OB_DEL, S_OB_DROP, S_OB_COUNT, S_META_PUT, S_COUNT
+    S_BLOCK_LIST, S_OB_PUT, S_OB_NEXT, S_OB_CLAIM, S_OB_RELEASE, S_OB_DEL, S_OB_DROP, S_OB_COUNT, S_META_PUT, S_COUNT
 };
 static const char *const SQL[S_COUNT] = {
     [S_SESS_ENSURE] = "INSERT OR IGNORE INTO sessions(session_id) VALUES(?1)",
@@ -174,12 +186,13 @@ static const char *const SQL[S_COUNT] = {
     [S_BLOCK_GET] = "SELECT block FROM blocks WHERE session_id=?1 AND block_id=?2",
     [S_BLOCK_DEL_ALL] = "DELETE FROM blocks WHERE session_id=?1",
     [S_BLOCK_LIST] = "SELECT block_id,seq,block FROM blocks WHERE session_id=?1 ORDER BY block_id",
-    [S_OB_PUT] = "INSERT OR IGNORE INTO outbox(cmd_id,kind,payload,created_ms) VALUES(?1,?2,?3,?4)",
-    [S_OB_NEXT] = "SELECT seq,kind,payload FROM outbox WHERE sent_gen!=?1 AND seq>?2 ORDER BY seq LIMIT 1",
-    [S_OB_MARK] = "UPDATE outbox SET sent_gen=?2 WHERE seq=?1",
+    [S_OB_PUT] = "INSERT OR IGNORE INTO outbox(cmd_id,kind,payload,created_ms,sent_gen) VALUES(?1,?2,?3,?4,?5)",
+    [S_OB_NEXT] = "SELECT seq,kind,payload,sent_gen FROM outbox WHERE seq>?1 ORDER BY seq LIMIT 1",
+    [S_OB_CLAIM] = "UPDATE outbox SET sent_gen=?2 WHERE seq=?1 AND sent_gen=?3",
+    [S_OB_RELEASE] = "UPDATE outbox SET sent_gen=0 WHERE sent_gen=?1",
     [S_OB_DEL] = "DELETE FROM outbox WHERE cmd_id=?1",
     [S_OB_DROP] = "DELETE FROM outbox WHERE seq=?1",
-    [S_OB_COUNT] = "SELECT count(*) FROM outbox",
+    [S_OB_COUNT] = "SELECT sent_gen FROM outbox",
     [S_META_PUT] = "INSERT OR REPLACE INTO meta(k,v) VALUES(?1,?2)",
 };
 
@@ -232,6 +245,9 @@ struct BorgClient {
     sqlite3_stmt *st[S_COUNT];
     bool in_batch;
     bool memory_only;
+    int64_t owner_id;
+    int64_t ob_cursor[4];
+    bool ob_has_owned;
 
     /* link supervisor */
     uint32_t link, route, attempt;
@@ -305,6 +321,17 @@ static bool db_err_is_disk_full(const BorgClient *c) {
     int base = sqlite3_errcode(c->db) & 0xff;
     return base == SQLITE_FULL || base == SQLITE_IOERR || base == SQLITE_READONLY ||
            base == SQLITE_CANTOPEN || base == SQLITE_NOLFS;
+}
+
+/* 2: owned by c, 1: unowned/legacy or owned by a dead process (claimable), 0: owned by another live client. */
+static int outbox_owner_state(const BorgClient *c, int64_t row_owner) {
+    if (row_owner == c->owner_id) return 2;
+    if (row_owner <= 0 || ((uint64_t)row_owner >> 32) == 0) return 1;
+#ifndef _WIN32
+    uint32_t pid = (uint32_t)((uint64_t)row_owner >> 32);
+    if (pid != (uint32_t)getpid() && kill((pid_t)pid, 0) == -1 && errno == ESRCH) return 1;
+#endif
+    return 0;
 }
 
 /* Switches an active file-backed client DB to an in-memory SQLite DB when disk writes hit
@@ -406,21 +433,24 @@ static int db_switch_to_memory(BorgClient *c) {
         }
         sqlite3_finalize(q);
     }
-    if (sqlite3_prepare_v2(c->db, "SELECT cmd_id,kind,payload,created_ms,sent_gen FROM outbox ORDER BY seq", -1, &q,
-                           NULL) == SQLITE_OK) {
+    if (sqlite3_prepare_v2(c->db, "SELECT seq,cmd_id,kind,payload,created_ms,sent_gen FROM outbox ORDER BY seq", -1,
+                           &q, NULL) == SQLITE_OK) {
         sqlite3_stmt *ins = NULL;
         if (sqlite3_prepare_v2(mem,
-                               "INSERT OR IGNORE INTO outbox(cmd_id,kind,payload,created_ms,sent_gen) VALUES(?1,?2,?3,?4,?5)",
+                               "INSERT OR IGNORE INTO outbox(seq,cmd_id,kind,payload,created_ms,sent_gen) "
+                               "VALUES(?1,?2,?3,?4,?5,?6)",
                                -1, &ins, NULL) == SQLITE_OK) {
             while (sqlite3_step(q) == SQLITE_ROW) {
+                if (outbox_owner_state(c, sqlite3_column_int64(q, 5)) == 0) continue;
                 sqlite3_reset(ins);
                 sqlite3_clear_bindings(ins);
-                sqlite3_bind_blob(ins, 1, sqlite3_column_blob(q, 0), sqlite3_column_bytes(q, 0), SQLITE_TRANSIENT);
-                sqlite3_bind_int(ins, 2, sqlite3_column_int(q, 1));
-                const void *pb = sqlite3_column_blob(q, 2);
-                sqlite3_bind_blob(ins, 3, pb ? pb : "", sqlite3_column_bytes(q, 2), SQLITE_TRANSIENT);
-                sqlite3_bind_int64(ins, 4, sqlite3_column_int64(q, 3));
+                sqlite3_bind_int64(ins, 1, sqlite3_column_int64(q, 0));
+                sqlite3_bind_blob(ins, 2, sqlite3_column_blob(q, 1), sqlite3_column_bytes(q, 1), SQLITE_TRANSIENT);
+                sqlite3_bind_int(ins, 3, sqlite3_column_int(q, 2));
+                const void *pb = sqlite3_column_blob(q, 3);
+                sqlite3_bind_blob(ins, 4, pb ? pb : "", sqlite3_column_bytes(q, 3), SQLITE_TRANSIENT);
                 sqlite3_bind_int64(ins, 5, sqlite3_column_int64(q, 4));
+                sqlite3_bind_int64(ins, 6, c->owner_id);
                 sqlite3_step(ins);
             }
             sqlite3_finalize(ins);
@@ -461,7 +491,7 @@ static int db_switch_to_memory(BorgClient *c) {
  * transport_recv call; each logical mutation is an all-or-nothing savepoint. */
 static int mut_begin(BorgClient *c) {
     if (!c->in_batch) {
-        if (db_exec(c, "BEGIN")) return BORG_CLIENT_ERR_DB;
+        if (db_exec(c, "BEGIN IMMEDIATE")) return BORG_CLIENT_ERR_DB;
         c->in_batch = true;
     }
     return db_exec(c, "SAVEPOINT m");
@@ -726,42 +756,106 @@ static int send_subscribe(BorgClient *c, Session *s, bool want_snapshot, uint64_
 
 /* --------------------------------------------------------------- outbox */
 
+static void ob_advance_ready(BorgClient *c, int64_t seq) {
+    for (int i = 0; i < 4; i++)
+        if (!c->lanes[i].more && c->ob_cursor[i] < seq) c->ob_cursor[i] = seq;
+}
+
 /* Moves unsent outbox rows (FIFO) onto their kind's lane; a full lane is skipped (and
- * refilled as it drains) so a backlog of bulk commands never holds back a lane-0 Cancel. */
+ * refilled as it drains) so a backlog of bulk commands never holds back a lane-0 Cancel.
+ * Rows owned by another live client sharing the cache DB are skipped without stealing. */
 static int outbox_refill(BorgClient *c) {
-    for (int i = 0; i < 4; i++) c->lanes[i].more = false;
     if (c->link != BORG_LINK_ONLINE || !c->welcomed) return BORG_CLIENT_OK;
-    sqlite3_int64 cursor = 0;
+    for (int i = 0; i < 4; i++)
+        if (c->lanes[i].more && !c->lanes[i].head) c->lanes[i].more = false;
+    int64_t cursor = INT64_MAX;
+    for (int i = 0; i < 4; i++)
+        if (!c->lanes[i].more && c->ob_cursor[i] < cursor) cursor = c->ob_cursor[i];
+    if (cursor == INT64_MAX) return BORG_CLIENT_OK;
     for (;;) {
         sqlite3_stmt *s = stmt(c, S_OB_NEXT);
-        sqlite3_bind_int64(s, 1, (sqlite3_int64)c->gen);
-        sqlite3_bind_int64(s, 2, cursor);
+        sqlite3_bind_int64(s, 1, cursor);
         int rc = sqlite3_step(s);
-        if (rc == SQLITE_DONE) break;
+        if (rc == SQLITE_DONE) {
+            sqlite3_reset(s);
+            break;
+        }
         if (rc != SQLITE_ROW) {
             sqlite3_reset(s);
             return BORG_CLIENT_ERR_DB;
         }
-        cursor = sqlite3_column_int64(s, 0);
+        int64_t seq = sqlite3_column_int64(s, 0);
         int kind = sqlite3_column_int(s, 1);
         const uint8_t *p = sqlite3_column_blob(s, 2);
         size_t n = (size_t)sqlite3_column_bytes(s, 2);
+        int64_t row_owner = sqlite3_column_int64(s, 3);
+        cursor = seq;
+
+        int own = outbox_owner_state(c, row_owner);
+        if (own == 0) {
+            sqlite3_reset(s);
+            ob_advance_ready(c, seq);
+            continue;
+        }
         const BorgMessageInfo *info = kind > 0 && kind < 256 ? borg_message_info((uint8_t)kind) : NULL;
+        if (info && (c->lanes[info->lane].more || seq <= c->ob_cursor[info->lane])) {
+            sqlite3_reset(s);
+            ob_advance_ready(c, seq);
+            continue;
+        }
         if (info && c->lanes[info->lane].head && c->lanes[info->lane].bytes + n > c->lane_cap[info->lane]) {
             sqlite3_reset(s);
             c->lanes[info->lane].more = true;
+            ob_advance_ready(c, seq);
             continue;
         }
-        rc = info && info->mutating ? lane_push(c, (uint8_t)kind, p, n, true) : BORG_CLIENT_ERR_PROTOCOL;
-        sqlite3_reset(s);
-        if (rc == BORG_CLIENT_ERR_NOMEM) return rc;
-        s = stmt(c, rc ? S_OB_DROP : S_OB_MARK); /* a row that no longer validates is dropped */
-        sqlite3_bind_int64(s, 1, cursor);
-        if (!rc) sqlite3_bind_int64(s, 2, (sqlite3_int64)c->gen);
-        if (step_done(s)) {
-            if (db_switch_to_memory(c) != BORG_CLIENT_OK) return BORG_CLIENT_ERR_DB;
-            return BORG_CLIENT_OK;
+        if (own == 1) {
+            uint8_t *copy = malloc(n ? n : 1);
+            if (!copy) {
+                sqlite3_reset(s);
+                return BORG_CLIENT_ERR_NOMEM;
+            }
+            if (n) memcpy(copy, p, n);
+            sqlite3_reset(s);
+            int claimed = 0;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                sqlite3_stmt *cs = stmt(c, S_OB_CLAIM);
+                sqlite3_bind_int64(cs, 1, seq);
+                sqlite3_bind_int64(cs, 2, c->owner_id);
+                sqlite3_bind_int64(cs, 3, row_owner);
+                int crc = step_done(cs);
+                if (!crc) {
+                    claimed = sqlite3_changes(c->db);
+                    break;
+                }
+                if (attempt != 0 || db_switch_to_memory(c) != BORG_CLIENT_OK) {
+                    free(copy);
+                    return BORG_CLIENT_ERR_DB;
+                }
+            }
+            if (!claimed) {
+                free(copy);
+                ob_advance_ready(c, seq);
+                continue;
+            }
+            c->ob_has_owned = true;
+            rc = info && info->mutating ? lane_push(c, (uint8_t)kind, copy, n, true) : BORG_CLIENT_ERR_PROTOCOL;
+            free(copy);
+        } else {
+            rc = info && info->mutating ? lane_push(c, (uint8_t)kind, p, n, true) : BORG_CLIENT_ERR_PROTOCOL;
+            sqlite3_reset(s);
         }
+        if (rc == BORG_CLIENT_ERR_NOMEM) return rc;
+        if (rc) {
+            /* A row that no longer validates is dropped from the outbox. */
+            for (int attempt = 0; attempt < 2; attempt++) {
+                sqlite3_stmt *ds = stmt(c, S_OB_DROP);
+                sqlite3_bind_int64(ds, 1, seq);
+                if (!step_done(ds)) break;
+                if (attempt != 0 || db_switch_to_memory(c) != BORG_CLIENT_OK) return BORG_CLIENT_ERR_DB;
+            }
+        }
+        ob_advance_ready(c, seq);
     }
     return BORG_CLIENT_OK;
 }
@@ -799,6 +893,7 @@ static void teardown(BorgClient *c) {
     c->frame_credit = 0;
     for (int i = 0; i < 4; i++) {
         lane_clear(&c->lanes[i]);
+        c->ob_cursor[i] = 0;
         c->rx_credit[i] = c->rx_consumed[i] = c->rx_frames[i] = 0;
     }
     for (size_t i = 0; i < c->nsess; i++)
@@ -1442,20 +1537,24 @@ static int on_summary(BorgClient *c, const BorgMsg *m, const uint8_t *capnp, siz
     const uint8_t *sid = borg_session_summary_session_id(r).ptr;
     if (!sess_add(c, sid)) return BORG_CLIENT_ERR_NOMEM;
     BorgText title = borg_session_summary_title(r);
-    int rc = mut_begin(c);
-    if (!rc) {
-        sqlite3_stmt *s = stmt(c, S_SUMMARY_PUT);
-        bind_id(s, 1, sid);
-        sqlite3_bind_int64(s, 2, (sqlite3_int64)borg_session_summary_updated_at_ms(r));
-        sqlite3_bind_int(s, 3, borg_session_summary_state(r));
-        sqlite3_bind_int64(s, 4, borg_session_summary_unread(r));
-        sqlite3_bind_int(s, 5, borg_session_summary_pending_approvals(r));
-        sqlite3_bind_int(s, 6, borg_session_summary_archived(r));
-        sqlite3_bind_text(s, 7, title.ptr, (int)title.len, SQLITE_STATIC);
-        sqlite3_bind_blob(s, 8, capnp, (int)n, SQLITE_STATIC);
-        rc = step_done(s);
+    int rc = BORG_CLIENT_OK;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        rc = mut_begin(c);
+        if (!rc) {
+            sqlite3_stmt *s = stmt(c, S_SUMMARY_PUT);
+            bind_id(s, 1, sid);
+            sqlite3_bind_int64(s, 2, (sqlite3_int64)borg_session_summary_updated_at_ms(r));
+            sqlite3_bind_int(s, 3, borg_session_summary_state(r));
+            sqlite3_bind_int64(s, 4, borg_session_summary_unread(r));
+            sqlite3_bind_int(s, 5, borg_session_summary_pending_approvals(r));
+            sqlite3_bind_int(s, 6, borg_session_summary_archived(r));
+            sqlite3_bind_text(s, 7, title.ptr, (int)title.len, SQLITE_STATIC);
+            sqlite3_bind_blob(s, 8, capnp, (int)n, SQLITE_STATIC);
+            rc = step_done(s);
+        }
+        rc = mut_end(c, rc);
+        if (!rc || attempt != 0 || db_switch_to_memory(c) != BORG_CLIENT_OK) break;
     }
-    rc = mut_end(c, rc);
     if (rc) return rc;
     BorgClientEvent e = ev_new(c, BORG_EV_SESSION_SUMMARY);
     memcpy(e.session_id, sid, 16);
@@ -1470,13 +1569,18 @@ static int on_ack(BorgClient *c, const BorgMsg *m, const uint8_t *capnp, size_t 
     const uint8_t *id = borg_command_ack_client_cmd_id(r).ptr;
     uint16_t status = borg_command_ack_status(r);
     if (status <= BORG_ACK_STATUS_REJECTED) { /* unknown (newer) statuses keep the command pending */
-        int rc = mut_begin(c);
-        if (!rc) {
-            sqlite3_stmt *s = stmt(c, S_OB_DEL);
-            bind_id(s, 1, id);
-            rc = step_done(s);
+        int rc = BORG_CLIENT_OK;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            rc = mut_begin(c);
+            if (!rc) {
+                sqlite3_stmt *s = stmt(c, S_OB_DEL);
+                bind_id(s, 1, id);
+                rc = step_done(s);
+            }
+            rc = mut_end(c, rc);
+            if (!rc || attempt != 0 || db_switch_to_memory(c) != BORG_CLIENT_OK) break;
         }
-        if ((rc = mut_end(c, rc))) return rc;
+        if (rc) return rc;
     }
     BorgClientEvent e = ev_new(c, BORG_EV_COMMAND_ACK);
     memcpy(e.cmd_id, id, 16);
@@ -1864,7 +1968,10 @@ int borg_client_poll_transmit(BorgClient *c, uint64_t now_ms, uint8_t *out, size
         l->head = m->next;
         if (!l->head) l->tail = NULL;
         free(m);
-        if (l->more && l->bytes <= c->lane_cap[lane] / 2) outbox_refill(c);
+        if (l->more && l->bytes <= c->lane_cap[lane] / 2) {
+            l->more = false;
+            outbox_refill(c);
+        }
         return BORG_CLIENT_OK;
     }
     return BORG_CLIENT_IDLE;
@@ -1971,21 +2078,33 @@ int borg_client_enqueue_command(BorgClient *c, uint32_t kind, const uint8_t *cli
     }
     BorgData id = borg_rd_data(borg_msg_root(&m), 0); /* clientCmdId @0 of every mutating command */
     if (!client_cmd_id || id.len != 16 || memcmp(id.ptr, client_cmd_id, 16)) return BORG_CLIENT_ERR_ARG;
+    int inserted = 0;
+    bool sync_full = !c->memory_only && info->lane != BORG_LANE_L3_BULK;
     for (int attempt = 0; attempt < 2; attempt++) {
-        rc = c->memory_only ? BORG_CLIENT_OK : db_exec(c, "PRAGMA synchronous=FULL");
+        rc = sync_full ? db_exec(c, "PRAGMA synchronous=FULL") : BORG_CLIENT_OK;
         if (!rc) {
             sqlite3_stmt *s = stmt(c, S_OB_PUT);
             sqlite3_bind_blob(s, 1, client_cmd_id, 16, SQLITE_STATIC);
             sqlite3_bind_int(s, 2, (int)kind);
             sqlite3_bind_blob(s, 3, capnp, (int)capnp_len, SQLITE_STATIC);
             sqlite3_bind_int64(s, 4, (sqlite3_int64)now_ms);
+            sqlite3_bind_int64(s, 5, c->owner_id);
             rc = step_done(s);
-            if (!c->memory_only) db_exec(c, "PRAGMA synchronous=NORMAL");
+            if (!rc) inserted = sqlite3_changes(c->db);
         }
-        if (!rc) break;
-        if (attempt != 0 || db_switch_to_memory(c) != BORG_CLIENT_OK) return rc;
+        if (!rc) {
+            if (sync_full && !c->memory_only) db_exec(c, "PRAGMA synchronous=NORMAL");
+            break;
+        }
+        int switched = attempt == 0 ? db_switch_to_memory(c) : BORG_CLIENT_ERR_DB;
+        if (switched != BORG_CLIENT_OK) {
+            if (sync_full && !c->memory_only) db_exec(c, "PRAGMA synchronous=NORMAL");
+            return rc;
+        }
+        sync_full = false;
     }
-    if (!sqlite3_changes(c->db)) return BORG_CLIENT_OK; /* same clientCmdId already pending */
+    if (!inserted) return BORG_CLIENT_OK; /* same clientCmdId already pending */
+    c->ob_has_owned = true;
     return outbox_refill(c);
 }
 
@@ -1993,10 +2112,16 @@ int borg_client_outbox_count(const BorgClient *c, uint32_t *count) {
     if (!c || !count) return BORG_CLIENT_ERR_ARG;
     sqlite3_stmt *s = c->st[S_OB_COUNT];
     sqlite3_reset(s);
-    int rc = sqlite3_step(s);
-    if (rc == SQLITE_ROW) *count = (uint32_t)sqlite3_column_int64(s, 0);
+    sqlite3_clear_bindings(s);
+    uint32_t n = 0;
+    int rc;
+    while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
+        if (outbox_owner_state(c, sqlite3_column_int64(s, 0)) != 0) n++;
+    }
     sqlite3_reset(s);
-    return rc == SQLITE_ROW ? BORG_CLIENT_OK : BORG_CLIENT_ERR_DB;
+    if (rc != SQLITE_DONE) return BORG_CLIENT_ERR_DB;
+    *count = n;
+    return BORG_CLIENT_OK;
 }
 
 /* ----------------------------------------------------- typed commands */
@@ -2446,23 +2571,41 @@ int borg_client_stats(const BorgClient *c, BorgClientStats *out) {
 
 /* ------------------------------------------------------------ lifecycle */
 
+static int db_read_user_version(sqlite3 *db, int *out) {
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &s, NULL) != SQLITE_OK) return BORG_CLIENT_ERR_DB;
+    int version = sqlite3_step(s) == SQLITE_ROW ? sqlite3_column_int(s, 0) : -1;
+    sqlite3_finalize(s);
+    if (version < 0) return BORG_CLIENT_ERR_DB;
+    *out = version;
+    return BORG_CLIENT_OK;
+}
+
 static int db_open(BorgClient *c, const char *path) {
     c->memory_only = strcmp(path, ":memory:") == 0;
     if (sqlite3_open_v2(path, &c->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, NULL) !=
         SQLITE_OK)
         return BORG_CLIENT_ERR_DB;
+    sqlite3_busy_timeout(c->db, DB_BUSY_TIMEOUT_MS);
     if (db_exec(c, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY;"))
         return BORG_CLIENT_ERR_DB;
+    int version = 0;
+    if (db_read_user_version(c->db, &version)) return BORG_CLIENT_ERR_DB;
+    if (version != SCHEMA_VERSION) {
+        if (db_exec(c, "BEGIN IMMEDIATE")) return BORG_CLIENT_ERR_DB;
+        int vrc = db_read_user_version(c->db, &version);
+        /* A cache from another wire format is disposable: start clean. */
+        if (!vrc && version != 0 && version != SCHEMA_VERSION)
+            vrc = db_exec(c, "DROP TABLE IF EXISTS sessions; DROP TABLE IF EXISTS blocks; DROP TABLE IF EXISTS outbox;"
+                             "DROP TABLE IF EXISTS meta;");
+        if (!vrc && version != SCHEMA_VERSION) vrc = db_exec(c, SCHEMA);
+        if (!vrc) vrc = db_exec(c, "COMMIT");
+        if (vrc) {
+            db_exec(c, "ROLLBACK");
+            return BORG_CLIENT_ERR_DB;
+        }
+    }
     sqlite3_stmt *s;
-    if (sqlite3_prepare_v2(c->db, "PRAGMA user_version", -1, &s, NULL) != SQLITE_OK) return BORG_CLIENT_ERR_DB;
-    int version = sqlite3_step(s) == SQLITE_ROW ? sqlite3_column_int(s, 0) : -1;
-    sqlite3_finalize(s);
-    /* A cache from another wire format is disposable: start clean. */
-    if (version != 0 && version != SCHEMA_VERSION &&
-        db_exec(c, "DROP TABLE IF EXISTS sessions; DROP TABLE IF EXISTS blocks; DROP TABLE IF EXISTS outbox;"
-                   "DROP TABLE IF EXISTS meta;"))
-        return BORG_CLIENT_ERR_DB;
-    if (db_exec(c, SCHEMA) || db_exec(c, "UPDATE outbox SET sent_gen=0 WHERE sent_gen!=0")) return BORG_CLIENT_ERR_DB;
     for (int i = 0; i < S_COUNT; i++)
         if (sqlite3_prepare_v3(c->db, SQL[i], -1, SQLITE_PREPARE_PERSISTENT, &c->st[i], NULL) != SQLITE_OK)
             return BORG_CLIENT_ERR_DB;
@@ -2597,6 +2740,17 @@ static int client_open(const BorgClientConfig *cfg, const uint8_t *host_id, cons
     c->snap_max = DEF(cfg->max_snapshot_bytes, 64u << 20);
     c->rng = cfg->jitter_seed;
     if (!c->rng && borg_random_bytes((uint8_t *)&c->rng, sizeof(c->rng))) rc = BORG_CLIENT_ERR_CRYPTO;
+    uint32_t owner_nonce = 0;
+    if (!rc && borg_random_bytes((uint8_t *)&owner_nonce, sizeof(owner_nonce))) rc = BORG_CLIENT_ERR_CRYPTO;
+    if (!rc) {
+#ifdef _WIN32
+        uint32_t pid = (uint32_t)GetCurrentProcessId() & 0x7fffffffu;
+#else
+        uint32_t pid = (uint32_t)getpid() & 0x7fffffffu;
+#endif
+        if (!pid) pid = 1u;
+        c->owner_id = ((int64_t)pid << 32) | (int64_t)(owner_nonce | 1u);
+    }
     c->route = BORG_ROUTE_NONE;
     if (!rc) rc = db_open(c, cfg->db_path);
     if (!rc && host_id) rc = load_paired(c);
@@ -2638,6 +2792,15 @@ void borg_client_free(BorgClient *c) {
     free(c->view_sess_data);
     free(c->view_blocks);
     free(c->view_blocks_data);
+    if (c->db && !c->memory_only && c->ob_has_owned && c->st[S_OB_RELEASE]) {
+        if (c->in_batch) {
+            sqlite3_exec(c->db, "ROLLBACK", NULL, NULL, NULL);
+            c->in_batch = false;
+        }
+        sqlite3_stmt *s = stmt(c, S_OB_RELEASE);
+        sqlite3_bind_int64(s, 1, c->owner_id);
+        (void)step_done(s);
+    }
     for (int i = 0; i < S_COUNT; i++) sqlite3_finalize(c->st[i]);
     sqlite3_close(c->db);
     if (c->pt) wipe(c->pt, BORG_FRAME_MAX_PAYLOAD + 1);
