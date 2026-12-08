@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -1014,6 +1015,105 @@ static void test_stress(int ops, bool strict) {
     printf("ok   concurrency stress (%s)\n", strict ? "strict: >=10k events/s, p99<15ms" : "reported only");
 }
 
+static void test_memory_only_store(void) {
+    BorgStore *st = NULL;
+    OK(borg_store_open(":memory:", ":memory:", ":memory:", 2, &st));
+    uint64_t cat = 0;
+    OK(borg_store_upsert_session(st, "mem-s1", NULL, "/root", "/tmp", "claude", "opus", &cat));
+    BorgCommitResult eres = {0};
+    const uint8_t payload[] = "hello memory-only journal";
+    OK(borg_store_append_event(st, "mem-s1", 1, "t1", payload, sizeof payload - 1, 0, &eres));
+    CHECK(eres.seq == 1);
+    size_t len = 0;
+    uint32_t count = 0;
+    OK(borg_store_read_events(st, "mem-s1", 0, 0, 10, g_buf, sizeof g_buf, &len, &count));
+    CHECK(count == 1);
+    BorgCommitResult cres = {0};
+    OK(borg_store_commit_command(st, "mem-cmd-1", "mem-s1", 1, "t1", payload, sizeof payload - 1, 0,
+                                 NULL, 0, &cres, NULL, 0, NULL));
+    CHECK(!cres.duplicate);
+    OK(borg_store_commit_command(st, "mem-cmd-1", "mem-s1", 1, "t1", payload, sizeof payload - 1, 0,
+                                 NULL, 0, &cres, NULL, 0, NULL));
+    CHECK(cres.duplicate);
+    const uint8_t img[] = {137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4};
+    char sha[65];
+    OK(borg_store_put_blob(st, img, sizeof img, "image/png", sha));
+    uint8_t got[32];
+    size_t got_len = 0;
+    OK(borg_store_get_blob(st, sha, got, sizeof got, &got_len));
+    CHECK(got_len == sizeof img && memcmp(got, img, sizeof img) == 0);
+    uint64_t refs = 99;
+    OK(borg_store_blob_unref(st, sha, &refs));
+    CHECK(refs == 0);
+    CHECK_RC(borg_store_get_blob(st, sha, got, sizeof got, &got_len), BORG_ERR_NOT_FOUND);
+    CHECK(borg_store_is_degraded(st) == 1);
+    borg_store_close(st);
+    printf("ok   memory-only store (sessions, events, commands, blobs, unref with zero disk I/O)\n");
+}
+
+static void test_mid_session_db_writer_failover(void) {
+    char dir[1200], db[1300], sdb[1300], blobs[1300];
+    snprintf(dir, sizeof dir, "%s/failover", g_root);
+    CHECK(mkdir(dir, 0700) == 0);
+    snprintf(db, sizeof db, "%s/journal.db", dir);
+    snprintf(sdb, sizeof sdb, "%s/search.db", dir);
+    snprintf(blobs, sizeof blobs, "%s/blobs", dir);
+
+    /* Run in a forked child so RLIMIT_FSIZE simulates a 0-bytes-free filesystem on live open FDs. */
+    fflush(stdout);
+    pid_t kid = fork();
+    CHECK(kid >= 0);
+    if (kid == 0) {
+        BorgStore *st = NULL;
+        OK(borg_store_open(db, sdb, blobs, 4, &st));
+        CHECK(borg_store_is_degraded(st) == 0);
+        uint64_t cat = 0;
+        OK(borg_store_upsert_session(st, "pre-s1", NULL, "/root", "/tmp", "claude", "opus", &cat));
+        BorgCommitResult r1 = {0};
+        const uint8_t p1[] = "before disk full";
+        OK(borg_store_append_event(st, "pre-s1", 1, "t1", p1, sizeof p1 - 1, 1, &r1));
+        CHECK(r1.seq == 1);
+        const uint8_t pre_blob[] = "pre-failover-blob-data";
+        char pre_sha[65];
+        OK(borg_store_put_blob(st, pre_blob, sizeof pre_blob - 1, "text/plain", pre_sha));
+
+        /* Enforce a 1-byte file size limit: every subsequent write() on open WAL/DB/blob FDs fails (EFBIG -> SQLITE_IOERR). */
+        signal(SIGXFSZ, SIG_IGN);
+        struct rlimit rl;
+        CHECK(getrlimit(RLIMIT_FSIZE, &rl) == 0);
+        rl.rlim_cur = 1;
+        CHECK(setrlimit(RLIMIT_FSIZE, &rl) == 0);
+
+        /* Next writes must NOT fail with a DB writer error; writer fails over via sqlite3_backup to :memory:. */
+        BorgCommitResult r2 = {0};
+        const uint8_t p2[] = "after disk full - still works!";
+        OK(borg_store_append_event(st, "pre-s1", 1, "t2", p2, sizeof p2 - 1, 1, &r2));
+        CHECK(r2.seq == 2);
+        CHECK(borg_store_is_degraded(st) == 1);
+        OK(borg_store_upsert_session(st, "post-s2", NULL, "/root", "/tmp", "claude", "opus", &cat));
+        OK(borg_store_upsert_plan_item(st, "pre-s1", "item-1", 0, "Free disk space", "in_progress"));
+        size_t len = 0;
+        uint32_t count = 0;
+        OK(borg_store_read_events(st, "pre-s1", 0, 10, 0, g_buf, sizeof g_buf, &len, &count));
+        CHECK(count == 2);
+        uint8_t got[64];
+        size_t got_len = 0;
+        OK(borg_store_get_blob(st, pre_sha, got, sizeof got, &got_len));
+        CHECK(got_len == sizeof pre_blob - 1 && memcmp(got, pre_blob, got_len) == 0);
+        const uint8_t post_blob[] = "post-failover-mem-blob";
+        char post_sha[65];
+        OK(borg_store_put_blob(st, post_blob, sizeof post_blob - 1, "image/png", post_sha));
+        OK(borg_store_get_blob(st, post_sha, got, sizeof got, &got_len));
+        CHECK(got_len == sizeof post_blob - 1 && memcmp(got, post_blob, got_len) == 0);
+        borg_store_close(st);
+        _exit(0);
+    }
+    int status = 0;
+    CHECK(waitpid(kid, &status, 0) == kid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    printf("ok   mid-session DB writer error (RLIMIT_FSIZE) seamlessly fails over via sqlite3_backup to :memory:\n");
+}
+
 int main(int argc, char **argv) {
     const char *base = argc > 1 ? argv[1] : "./testdata";
     snprintf(g_root, sizeof g_root, "%s/run-%d", base, (int)getpid());
@@ -1031,6 +1131,8 @@ int main(int argc, char **argv) {
     test_blobs();
     test_plans_leases_devices();
     test_search();
+    test_memory_only_store();
+    test_mid_session_db_writer_failover();
     test_stress(ops, strict);
     printf("ALL PASSED (%d checks)\n", g_checks);
     char cmd[1200];

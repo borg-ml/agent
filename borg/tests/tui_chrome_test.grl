@@ -497,12 +497,41 @@ fn status(st: &mut Stats) {
     check(st, "context tooltip has tokens", wh[ci].tooltip.find("150k used of 200k window · 90k cached").is_some());
     wf := tui_chrome::draw_active_footer(&mut wide, 3, &busy);
     ft := row_text(&wide, 3);
-    check(st, "wide footer shows billing, watches, path, git, hints", (ft.find("max sub · 2 watches · ~/agent · main").is_some()) && (ft.find("interrupt esc").is_some()) && hit_of(&wf, .KeyHints).is_some());
+    check(st, "wide footer shows billing, watchers, path, git, hints", (ft.find("max sub · 2 watchers · ~/agent · main").is_some()) && (ft.find("interrupt esc").is_some()) && hit_of(&wf, .KeyHints).is_some());
     mut note := input_full();
     note.copy_notice = "Copied response".bytes().copy();
     mut ng := tui_term::CellGrid::new(80, 2);
     tui_chrome::draw_active_footer(&mut ng, 0, &note);
     check(st, "copy notice replaces the hints", (row_text(&ng, 0).find("  Copied response  ").is_some()) && (ng.get(2, 0).bg == tui_term::LIGHT_GREEN));
+
+    // Separate clickable footer git pills (dirty branch* -> GitCommit, ↑N -> GitPush, ↓N -> GitPull).
+    mut gf := input_full();
+    gf.git = Some(tui_chrome::GitWorktreeStatus { branch: "main".bytes().copy(), short_sha: u8[], upstream: "origin/main".bytes().copy(), ahead: 2, behind: 1, staged: 0, unstaged: 1, untracked: 0, conflicted: 0, dirty: true });
+    mut ggrid := tui_term::CellGrid::new(140, 2);
+    ghits := tui_chrome::draw_active_footer(&mut ggrid, 0, &gf);
+    gc_i := hit_of(&ghits, .GitCommit) ?? 999;
+    gp_i := hit_of(&ghits, .GitPush) ?? 999;
+    gl_i := hit_of(&ghits, .GitPull) ?? 999;
+    check(st, "footer splits dirty branch*, ↑N, ↓N into separate clickable pills",
+        (gc_i != 999) && (gp_i != 999) && (gl_i != 999) &&
+        (ghits[gc_i].x < ghits[gp_i].x) && (ghits[gp_i].x < ghits[gl_i].x) &&
+        ghits[gc_i].tooltip.find("commit and push").is_some() &&
+        ghits[gp_i].tooltip.find("push").is_some() &&
+        ghits[gl_i].tooltip.find("pull").is_some());
+
+    // Focused subagent status bar: purple indicator, `to <name>`, promoted director label, and `← director` button.
+    mut sub := input_full();
+    sub.focused_subagent = true;
+    sub.focused_agent_name = "explorer".bytes().copy();
+    sub.back_to_director = "director".bytes().copy();
+    sub.director_status = "lead".bytes().copy();
+    mut sgrid := tui_term::CellGrid::new(140, 2);
+    shits := tui_chrome::draw_active_status_bar(&mut sgrid, 0, &sub);
+    stxt := row_text(&sgrid, 0);
+    bi := hit_of(&shits, .BackToDirector) ?? 999;
+    check(st, "focused subagent status bar shows to <name>, director, and ← director pill",
+        stxt.find("to explorer").is_some() && stxt.find("director lead").is_some() &&
+        (bi != 999) && (cells_text(&sgrid, shits[bi].x, 0, shits[bi].w).find("← director").is_some()));
 }
 
 fn dist(a: u64, b: u64) -> u64 {

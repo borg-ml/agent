@@ -713,7 +713,11 @@ pub enum HoverTarget {
     // A launch-screen hint: 0 commands (`/`), 1 the palette.
     Hint(u8),
     // An index into the settings screen's hit list as last drawn.
-    Settings(u32)
+    Settings(u32),
+    // An index into the Team switcher / Watchers / Shells popup rows as last drawn.
+    TeamRow(u32),
+    WatchRow(u32),
+    ShellRow(u32)
 }
 
 // The microphone button's state: Off is not yet set up here (a click starts the enable flow).

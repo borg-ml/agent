@@ -118,6 +118,7 @@ pub extern "C" lib "borg_store" fn borg_store_open(
 pub extern "C" lib "borg_store" fn borg_store_close(st: u64);
 pub extern "C" lib "borg_store" fn borg_store_strerror(code: i32) -> CStr;
 pub extern "C" lib "borg_store" fn borg_store_stats(st: u64, out: &mut BorgStoreStats) -> i32;
+pub extern "C" lib "borg_store" fn borg_store_is_degraded(st: u64) -> i32;
 
 // ---- Sessions
 pub extern "C" lib "borg_store" fn borg_store_upsert_session(

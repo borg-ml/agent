@@ -713,8 +713,8 @@ int borg_img_encode_kitty(const borg_img *img, uint32_t cols, uint32_t rows, uin
     }
     b64_encode(raw, raw_len, b64);
     char keys[160];
-    int k = png ? snprintf(keys, sizeof keys, "a=T,f=100,q=2")
-                : snprintf(keys, sizeof keys, "a=T,f=32,s=%u,v=%u,q=2", img->width, img->height);
+    int k = png ? snprintf(keys, sizeof keys, "a=T,f=100,C=1,q=2")
+                : snprintf(keys, sizeof keys, "a=T,f=32,s=%u,v=%u,C=1,q=2", img->width, img->height);
     if (image_id)
         k += snprintf(keys + k, sizeof keys - (size_t)k, ",i=%u", image_id);
     if (cols && rows)
@@ -1045,7 +1045,7 @@ int borg_img_render(const uint8_t *data, size_t len, borg_img_protocol protocol,
         return rc;
     switch (protocol) {
     case BORG_IMG_KITTY:
-        rc = borg_img_encode_kitty(&fitted, 0, 0, 0, 1, out);
+        rc = borg_img_encode_kitty(&fitted, cols, rows, 0, 1, out);
         break;
     case BORG_IMG_ITERM2:
         rc = borg_img_encode_iterm2(&fitted, cols, rows, out);

@@ -289,10 +289,84 @@ pub struct ApprovalPrompt {
 
 pub struct TeamRow {
     pub id: u8[],
+    pub parent_id: u8[],
     pub name: u8[],
     pub model: u8[],
+    pub effort: u8[],
+    pub fast: bool,
+    pub ultrafast: bool,
     pub state: u16,
-    pub summary: u8[]
+    pub summary: u8[],
+    pub usage: u8[],
+    pub is_root: bool,
+    pub is_director: bool,
+    pub waiting: bool
+}
+
+impl TeamRow {
+    pub fn basic(id: u8[], name: u8[], model: u8[], state: u16, summary: u8[]) -> TeamRow {
+        waiting := (state == TURN_AWAITING_INPUT) || (state == TURN_AWAITING_APPROVAL) || (summary == "parked_on_watchers") || (summary == "awaiting_approval");
+        return TeamRow {
+            id: id,
+            parent_id: u8[],
+            name: name,
+            model: model,
+            effort: u8[],
+            fast: false,
+            ultrafast: false,
+            state: state,
+            summary: summary,
+            usage: u8[],
+            is_root: false,
+            is_director: false,
+            waiting: waiting
+        };
+    }
+
+    pub fn is_active(&self) -> bool {
+        return (self.state == TURN_RUNNING) || (self.state == TURN_QUEUED) || (self.state == TURN_AWAITING_APPROVAL) || (self.state == TURN_AWAITING_INPUT) || self.waiting || (self.summary == "starting") || (self.summary == "running");
+    }
+
+    pub fn is_working(&self) -> bool {
+        return (self.state == TURN_RUNNING) || (self.state == TURN_QUEUED) || (self.summary == "starting") || (self.summary == "running");
+    }
+
+    pub fn is_waiting(&self) -> bool {
+        return !self.is_working() && ((self.state == TURN_AWAITING_INPUT) || (self.state == TURN_AWAITING_APPROVAL) || self.waiting || (self.summary == "parked_on_watchers") || (self.summary == "awaiting_approval"));
+    }
+}
+
+pub const TEAM_TARGET_DIRECTOR: u8 = 0;
+pub const TEAM_TARGET_CHILD: u8 = 1;
+pub const TEAM_TARGET_INACTIVE: u8 = 2;
+
+pub struct TeamVisibleRow {
+    pub target_kind: u8,
+    pub session_id: u8[],
+    pub name: u8[],
+    pub model: u8[],
+    pub effort: u8[],
+    pub mode: u8[],
+    pub state_label: u8[],
+    pub usage: u8[],
+    pub is_focused: bool,
+    pub is_waiting: bool,
+    pub shortcut_idx: u64
+}
+
+pub struct WatchRow {
+    pub watch_id: u8[],
+    pub label: u8[],
+    pub pending: u64,
+    pub running: bool
+}
+
+pub struct ShellRow {
+    pub id: u8[],
+    pub label: u8[],
+    pub block_id: u64,
+    pub started_ms: u64,
+    pub running: bool
 }
 
 pub struct SessionRow {
@@ -485,7 +559,32 @@ pub struct Model {
     // The launch logo: when the current glitch pass started, its seed, and the frame drawn.
     pub splash_ms: u64,
     pub splash_seed: u64,
-    pub splash_frame: u64
+    pub splash_frame: u64,
+    // Focused subagent thread view + OG Team / Watchers / Shells popups + git progress.
+    pub focused_subagent: bool,
+    pub focused_child_id: u8[],
+    pub focused_agent_name: u8[],
+    pub back_to_director: u8[],
+    pub director_status: u8[],
+    pub director_session_id: u8[],
+    pub team_inactive_expanded: bool,
+    pub team_scroll: u64,
+    pub team_selected: u64,
+    pub team_hover_row: u64,
+    pub team_hover_open: bool,
+    pub team_rows: TeamVisibleRow[],
+    pub team_box: tui_state::Rect,
+    pub watch_rows: WatchRow[],
+    pub shell_rows: ShellRow[],
+    pub watch_menu_open: bool,
+    pub shell_menu_open: bool,
+    pub watch_hover_row: u64,
+    pub shell_hover_row: u64,
+    pub watch_box: tui_state::Rect,
+    pub shell_box: tui_state::Rect,
+    pub git_committing: bool,
+    pub git_pushing: bool,
+    pub git_pulling: bool
 }
 
 impl Model {
@@ -541,7 +640,31 @@ impl Model {
             pills: tui_chrome::PillHit[],
             splash_ms: 0,
             splash_seed: 0,
-            splash_frame: SPLASH_FRAMES
+            splash_frame: SPLASH_FRAMES,
+            focused_subagent: false,
+            focused_child_id: u8[],
+            focused_agent_name: u8[],
+            back_to_director: u8[],
+            director_status: u8[],
+            director_session_id: u8[],
+            team_inactive_expanded: false,
+            team_scroll: 0,
+            team_selected: tui_render::NO_INDEX,
+            team_hover_row: tui_render::NO_INDEX,
+            team_hover_open: false,
+            team_rows: TeamVisibleRow[],
+            team_box: tui_state::Rect { x: 0, y: 0, w: 0, h: 0 },
+            watch_rows: WatchRow[],
+            shell_rows: ShellRow[],
+            watch_menu_open: false,
+            shell_menu_open: false,
+            watch_hover_row: tui_render::NO_INDEX,
+            shell_hover_row: tui_render::NO_INDEX,
+            watch_box: tui_state::Rect { x: 0, y: 0, w: 0, h: 0 },
+            shell_box: tui_state::Rect { x: 0, y: 0, w: 0, h: 0 },
+            git_committing: false,
+            git_pushing: false,
+            git_pulling: false
         };
     }
 
@@ -600,7 +723,7 @@ pub fn chrome_icons(icons: tui_state::IconStyle) -> tui_chrome::IconStyle {
 
 // The `tui_chrome::PillKind` behind a `HoverTarget::StatusItem` code.
 pub fn pill_kind(code: u8) -> tui_chrome::PillKind {
-    kinds := tui_chrome::PillKind[.Status, .Model, .Effort, .Fast, .Access, .Agents, .Goal, .Plan, .Context, .Billing, .Watches, .Cwd, .Git, .Settings, .Resume, .BackToDirector, .JumpToBottom, .KeyHints, .Shells];
+    kinds := tui_chrome::PillKind[.Status, .Model, .Effort, .Fast, .Access, .Agents, .Goal, .Plan, .Context, .Billing, .Watches, .Cwd, .Git, .Settings, .Resume, .BackToDirector, .JumpToBottom, .KeyHints, .Shells, .GitCommit, .GitPush, .GitPull];
     return kinds[code.u64().min(kinds.len() - 1)];
 }
 
@@ -1230,7 +1353,7 @@ pub fn compute_layout(cols: u16, rows: u16, s: &tui_state::TuiState, m: &Model) 
     x0 := (c - w.min(c)) / 2;
     max_lines := v.composer_max_height.max(1);
     footer_h: u64 = if v.show_footer && (r > 4) { 1 } else { 0 };
-    launch := m.items.len() == 0;
+    launch := (m.items.len() == 0) && !m.focused_subagent;
     if launch {
         lw := tui_chrome::responsive_launch_width(w.u16()).u64().min(w);
         cl := composer_layout(&s.composer.text, s.composer.cursor, launch_text_w(lw));
@@ -1360,13 +1483,21 @@ fn draw_transcript(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_sta
             paint_row_bg(grid, lay.x0, lay.transcript_y + (run.header_row - first).u16(), lay.w, tui_term::MESSAGE_HOVER_BG);
         }
     }
-    // Image tiles are drawn over the blank rows under their card's header.
+    // Image tiles are drawn over the blank rows under their card's header, strictly clamped
+    // inside the transcript viewport so an image never overlaps the status bar or composer.
     for r in &m.rendered.rows {
         match m.item_of(r.entry_idx) {
             Some(i) => {
                 if (m.items[i].kind == .Image) && (r.start + 1 >= first) && (r.start + 1 < first + h) {
-                    fit := image_cells(m.items[i].img_w, m.items[i].img_h, sub(lay.text_w.u64(), 4).max(1).u32(), 24);
-                    m.image_slots.push(ImageSlot { item: i, x: lay.x0 + 2, y: lay.transcript_y + (r.start + 1 - first).u16(), cols: fit.cols.u16(), rows: fit.rows.u16() });
+                    iw := if m.items[i].img_w != 0 { m.items[i].img_w } else { 320 };
+                    ih := if m.items[i].img_h != 0 { m.items[i].img_h } else { 200 };
+                    avail_rows := sub(first + h, r.start + 1);
+                    if avail_rows >= 1 {
+                        fit := image_cells(iw, ih, sub(lay.text_w.u64(), 4).max(1).u32(), avail_rows.min(24).u32());
+                        if fit.rows <= avail_rows.u32() {
+                            m.image_slots.push(ImageSlot { item: i, x: lay.x0 + 2, y: lay.transcript_y + (r.start + 1 - first).u16(), cols: fit.cols.u16(), rows: fit.rows.u16() });
+                        }
+                    }
                 }
             },
             None => {}
@@ -1572,10 +1703,13 @@ pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInp
     i.fast_label = (if v.ultrafast { "ultrafast" } else { "fast" }).bytes().copy();
     i.access = access_label(v.access).bytes().copy();
     for t in &m.team {
+        if t.is_root {
+            continue;
+        }
         i.agents_total += 1;
-        if (t.state == TURN_RUNNING) || (t.state == TURN_QUEUED) {
+        if t.is_working() {
             i.agents_running += 1;
-        } else if (t.state == TURN_AWAITING_INPUT) || (t.state == TURN_AWAITING_APPROVAL) {
+        } else if t.is_waiting() {
             i.agents_waiting += 1;
         }
     }
@@ -1637,6 +1771,13 @@ pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInp
     i.animations = v.animations;
     i.hint_context = if m.picker.is_some() { tui_chrome::HintContext::Picker } else if m.find.is_some() { tui_chrome::HintContext::Find } else if s.viewport.selection.is_some() { tui_chrome::HintContext::Selecting } else if m.turn_active { tui_chrome::HintContext::Busy } else if !s.composer.is_empty() { tui_chrome::HintContext::Composing } else { tui_chrome::HintContext::Idle };
     i.jump_to_bottom = jump_visible(s);
+    i.back_to_director = m.back_to_director.copy();
+    i.focused_subagent = m.focused_subagent;
+    i.focused_agent_name = m.focused_agent_name.copy();
+    i.director_status = m.director_status.copy();
+    i.git_committing = m.git_committing;
+    i.git_pushing = m.git_pushing;
+    i.git_pulling = m.git_pulling;
     return i;
 }
 
@@ -1715,6 +1856,16 @@ fn draw_tooltip(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::TuiStat
     if m.layout.launch && ((kind == .Resume) || (kind == .Settings)) {
         return;
     }
+    (otag, _) := top_overlay(s);
+    if (kind == .Agents) && ((otag == 8) || m.team_hover_open) {
+        return;
+    }
+    if (kind == .Watches) && m.watch_menu_open {
+        return;
+    }
+    if (kind == .Shells) && m.shell_menu_open {
+        return;
+    }
     for p in &m.pills {
         if (p.kind == kind) && (p.tooltip.len() != 0) {
             tui_chrome::draw_hover_tooltip(grid, p.x, p.y, &p.tooltip, gc, gr);
@@ -1735,10 +1886,30 @@ fn draw_composer_text(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::T
     rows := tr.h.max(1).u64();
     c := &s.composer;
     if c.is_empty() {
-        placeholder := if attention { "Allow · Y   Deny · N" } else if m.turn_active { (if m.settings.values.steer_active { "Redirect the current task…" } else { "Queue a follow-up…" }) } else if launch { "" } else { "Message Borg…" };
-        muted := st(tui_term::DARK_GRAY, bg, 0);
+        mut placeholder := u8[];
+        if attention {
+            placeholder.append("Allow · Y   Deny · N");
+        } else if m.focused_subagent && !launch {
+            who := if m.focused_agent_name.len() > 0 { m.focused_agent_name.copy() } else { "subagent".bytes().copy() };
+            if m.turn_active {
+                if m.settings.values.steer_active {
+                    placeholder.append("Redirect ");
+                } else {
+                    placeholder.append("Queue follow-up for ");
+                }
+            } else {
+                placeholder.append("Message ");
+            }
+            placeholder.append(&who);
+            placeholder.append("…");
+        } else if m.turn_active {
+            placeholder.append(if m.settings.values.steer_active { "Redirect the current task…" } else { "Queue a follow-up…" });
+        } else if !launch {
+            placeholder.append("Message Borg…");
+        }
+        muted := st(if m.focused_subagent && !attention { tui_term::SUBAGENT_PURPLE } else { tui_term::DARK_GRAY }, bg, 0);
         put(grid, marker_x, tr.y, tr.x, marker.bytes(), muted);
-        put(grid, tr.x, tr.y, max_x, placeholder.bytes(), muted);
+        put(grid, tr.x, tr.y, max_x, &placeholder, muted);
         if cursor_free {
             grid.next.cursor = tui_term::CursorState { x: tr.x, y: tr.y, visible: true };
         }
@@ -1797,7 +1968,7 @@ fn draw_composer_text(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::T
 // pad row above and below, the microphone at the right of the first text row.
 fn draw_composer(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state::TuiState, cursor_free: bool) {
     lay := m.layout;
-    bg := tui_term::COMPOSER_INPUT_BG;
+    bg := if m.focused_subagent { tui_term::SUBAGENT_COMPOSER_BG } else { tui_term::COMPOSER_INPUT_BG };
     grid.fill(lay.composer_x, lay.composer_y, lay.composer_w, lay.composer_h, st(tui_term::RESET, bg, 0));
     first := draw_composer_text(grid, m, s, lay.composer_x, composer_text_rect(lay), bg, false, cursor_free);
     m.composer_first = first;
@@ -2243,15 +2414,255 @@ fn draw_pairing(grid: &mut tui_term::CellGrid, m: &Model) {
     draw_list_panel(grid, " Pairing · borg-pair://v2 ", &rows, 9999);
 }
 
-fn draw_team(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::TuiState) {
+pub fn short_agent_name(path: &[u8]) -> u8[] {
+    if path.starts_with("/root/") {
+        return path[6..].copy();
+    }
+    if path == "/root" {
+        return "director".bytes().copy();
+    }
+    return path.copy();
+}
+
+fn team_state_label(t: &TeamRow) -> &'static str {
+    if t.summary == "starting" {
+        return "starting";
+    }
+    if (t.state == TURN_RUNNING) || (t.state == TURN_QUEUED) || (t.summary == "running") {
+        return "working";
+    }
+    if (t.state == TURN_AWAITING_APPROVAL) || (t.summary == "awaiting_approval") {
+        return "approval";
+    }
+    if (t.state == TURN_AWAITING_INPUT) || t.waiting || (t.summary == "parked_on_watchers") {
+        return "waiting";
+    }
+    if t.state == TURN_FAILED {
+        return "failed";
+    }
+    if (t.state == TURN_CANCELLED) || (t.summary == "exited") {
+        return "stopped";
+    }
+    return "ready";
+}
+
+fn team_mode_label(fast: bool, ultrafast: bool) -> u8[] {
+    if ultrafast {
+        return "ultrafast".bytes().copy();
+    }
+    if fast {
+        return "fast".bytes().copy();
+    }
+    return u8[];
+}
+
+pub fn build_visible_team_rows(m: &Model) -> TeamVisibleRow[] {
+    mut out := TeamVisibleRow[];
+    // Row 0: Host / director row.
+    mut has_root_row := false;
+    mut root_is_dir := true;
+    for t in &m.team {
+        if !t.is_root && t.is_director {
+            root_is_dir = false;
+        }
+    }
+    for t in &m.team {
+        if t.is_root {
+            has_root_row = true;
+            lbl := if root_is_dir { "director".bytes().copy() } else { "host".bytes().copy() };
+            out.push(TeamVisibleRow {
+                target_kind: TEAM_TARGET_DIRECTOR,
+                session_id: t.id.copy(),
+                name: lbl,
+                model: t.model.copy(),
+                effort: t.effort.copy(),
+                mode: team_mode_label(t.fast, t.ultrafast),
+                state_label: team_state_label(t).bytes().copy(),
+                usage: t.usage.copy(),
+                is_focused: !m.focused_subagent,
+                is_waiting: false,
+                shortcut_idx: 0
+            });
+            break;
+        }
+    }
+    if !has_root_row {
+        v := &m.settings.values;
+        rm := if m.header.model.len() != 0 { m.header.model.copy() } else { v.model.copy() };
+        rst := if m.turn_active { "working" } else { "ready" };
+        out.push(TeamVisibleRow {
+            target_kind: TEAM_TARGET_DIRECTOR,
+            session_id: u8[],
+            name: (if root_is_dir { "director" } else { "host" }).bytes().copy(),
+            model: rm,
+            effort: v.effort.copy(),
+            mode: team_mode_label(v.fast, v.ultrafast),
+            state_label: rst.bytes().copy(),
+            usage: u8[],
+            is_focused: !m.focused_subagent,
+            is_waiting: false,
+            shortcut_idx: 0
+        });
+    }
+    // Active children first (working, then waiting), then inactive behind collapsible header.
+    mut working_idx := u64[];
+    mut waiting_idx := u64[];
+    mut inactive_idx := u64[];
+    for idx, t in &m.team {
+        if t.is_root {
+            continue;
+        }
+        if t.is_working() {
+            working_idx.push(idx);
+        } else if t.is_waiting() {
+            waiting_idx.push(idx);
+        } else {
+            inactive_idx.push(idx);
+        }
+    }
+    mut sc: u64 = 1;
+    for idx in working_idx {
+        t := &m.team[idx];
+        mut nm := short_agent_name(&t.name);
+        if t.is_director {
+            nm.append(" · director");
+        }
+        foc := m.focused_subagent && (m.focused_child_id == t.id);
+        out.push(TeamVisibleRow {
+            target_kind: TEAM_TARGET_CHILD,
+            session_id: t.id.copy(),
+            name: nm,
+            model: t.model.copy(),
+            effort: t.effort.copy(),
+            mode: team_mode_label(t.fast, t.ultrafast),
+            state_label: team_state_label(t).bytes().copy(),
+            usage: t.usage.copy(),
+            is_focused: foc,
+            is_waiting: false,
+            shortcut_idx: sc
+        });
+        sc += 1;
+    }
+    for idx in waiting_idx {
+        t := &m.team[idx];
+        mut nm := short_agent_name(&t.name);
+        if t.is_director {
+            nm.append(" · director");
+        }
+        foc := m.focused_subagent && (m.focused_child_id == t.id);
+        out.push(TeamVisibleRow {
+            target_kind: TEAM_TARGET_CHILD,
+            session_id: t.id.copy(),
+            name: nm,
+            model: t.model.copy(),
+            effort: t.effort.copy(),
+            mode: team_mode_label(t.fast, t.ultrafast),
+            state_label: team_state_label(t).bytes().copy(),
+            usage: t.usage.copy(),
+            is_focused: foc,
+            is_waiting: true,
+            shortcut_idx: sc
+        });
+        sc += 1;
+    }
+    if inactive_idx.len() > 0 {
+        mut ih := (if m.team_inactive_expanded { "▾ Inactive · " } else { "▸ Inactive · " }).bytes().copy();
+        ih.append(&dec(inactive_idx.len()));
+        out.push(TeamVisibleRow {
+            target_kind: TEAM_TARGET_INACTIVE,
+            session_id: u8[],
+            name: ih,
+            model: u8[],
+            effort: u8[],
+            mode: u8[],
+            state_label: u8[],
+            usage: u8[],
+            is_focused: false,
+            is_waiting: false,
+            shortcut_idx: tui_render::NO_INDEX
+        });
+        if m.team_inactive_expanded {
+            for idx in inactive_idx {
+                t := &m.team[idx];
+                mut nm := short_agent_name(&t.name);
+                if t.is_director {
+                    nm.append(" · director");
+                }
+                foc := m.focused_subagent && (m.focused_child_id == t.id);
+                out.push(TeamVisibleRow {
+                    target_kind: TEAM_TARGET_CHILD,
+                    session_id: t.id.copy(),
+                    name: nm,
+                    model: t.model.copy(),
+                    effort: t.effort.copy(),
+                    mode: team_mode_label(t.fast, t.ultrafast),
+                    state_label: team_state_label(t).bytes().copy(),
+                    usage: t.usage.copy(),
+                    is_focused: foc,
+                    is_waiting: false,
+                    shortcut_idx: sc
+                });
+                sc += 1;
+            }
+        }
+    }
+    return out;
+}
+
+fn roster_cols_width(nw: u64, mw: u64, ew: u64, mdw: u64, sw: u64, uw: u64) -> u64 {
+    mut vis: u64 = 2;
+    if ew > 0 { vis += 1; }
+    if mdw > 0 { vis += 1; }
+    if sw > 0 { vis += 1; }
+    if uw > 0 { vis += 1; }
+    return 2 + nw + mw + ew + mdw + sw + uw + sub(vis, 1) * 2;
+}
+
+fn format_roster_row(marker: &[u8], name: &[u8], model: &[u8], effort: &[u8], mode: &[u8], state: &[u8], usage: &[u8], nw: u64, mw: u64, ew: u64, mdw: u64, sw: u64, uw: u64) -> u8[] {
+    mut out := marker.copy();
+    out.append(&pad_to(name, nw));
+    out.append("  ");
+    out.append(&pad_to(model, mw));
+    if ew > 0 {
+        out.append("  ");
+        out.append(&pad_to(effort, ew));
+    }
+    if mdw > 0 {
+        out.append("  ");
+        out.append(&pad_to(mode, mdw));
+    }
+    if sw > 0 {
+        out.append("  ");
+        out.append(&pad_to(state, sw));
+    }
+    if uw > 0 {
+        out.append("  ");
+        out.append(&pad_to(usage, uw));
+    }
+    return out;
+}
+
+fn pill_x_for(m: &Model, kind: tui_chrome::PillKind, fallback: u16) -> u16 {
+    for p in &m.pills {
+        if p.kind == kind {
+            return p.x;
+        }
+    }
+    return fallback;
+}
+
+fn draw_team(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state::TuiState) {
     lay := m.layout;
-    cols := lay.cols;
+    cols := lay.cols.u64();
     mut working: u64 = 0;
     mut waiting: u64 = 0;
     for t in &m.team {
-        if (t.state == TURN_RUNNING) || (t.state == TURN_QUEUED) {
+        if t.is_root {
+            continue;
+        }
+        if t.is_working() {
             working += 1;
-        } else if (t.state == TURN_AWAITING_APPROVAL) || (t.state == TURN_AWAITING_INPUT) {
+        } else if t.is_waiting() {
             waiting += 1;
         }
     }
@@ -2264,34 +2675,187 @@ fn draw_team(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::TuiSta
         title.append(" waiting");
     }
     title.push(32);
-    w := (cols.u64().min(96).min(60).max(30.min(cols.u64()))).u16();
-    rows_n := m.team.len().min(lay.transcript_h.u64().max(4) - 3);
-    h := (rows_n + 3).u16().min(lay.transcript_h.max(3));
-    r := if m.team_side {
-        tui_state::Rect { x: cols - w, y: lay.transcript_y, w: w, h: h }
-    } else {
-        tui_state::Rect { x: 0, y: lay.status_y - h.min(lay.status_y), w: cols, h: h }
-    };
-    draw_box(grid, r, &title, st(tui_term::SUBAGENT_PURPLE, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD));
-    inner := (r.w - 4).u64();
-    name_w := (inner * 2 / 5).max(8);
-    model_w := (inner / 4).max(5);
-    mut hdr := pad_to("AGENT", name_w);
-    hdr.push(32);
-    hdr.append(&pad_to("MODEL", model_w));
-    hdr.append(" STATE");
-    panel_text(grid, r, 0, &hdr, tui_term::fg_attrs(tui_term::DARK_GRAY, tui_term::ATTR_BOLD));
-    for k in rows_n {
-        t := &m.team[k];
-        mut row := pad_to(&t.name, name_w);
-        row.push(32);
-        row.append(&pad_to(&t.model, model_w));
-        row.push(32);
-        row.append(turn_state_name(t.state).bytes());
-        color := if (t.state == TURN_AWAITING_APPROVAL) || (t.state == TURN_AWAITING_INPUT) { tui_term::SUBAGENT_WAITING } else if t.state == TURN_RUNNING { tui_term::SUBAGENT_PURPLE } else { tui_term::WHITE };
-        panel_text(grid, r, 1 + k.u16(), &row, tui_term::fg(color));
+    visible := build_visible_team_rows(m);
+    mut nw: u64 = 5;
+    mut mw: u64 = 5;
+    mut ew: u64 = 0;
+    mut mdw: u64 = 0;
+    mut sw: u64 = 5;
+    mut uw: u64 = 0;
+    for r in &visible {
+        if r.target_kind == TEAM_TARGET_INACTIVE {
+            nw = nw.max(tui_term::text_width(&r.name));
+            continue;
+        }
+        nw = nw.max(tui_term::text_width(&r.name));
+        mw = mw.max(tui_term::text_width(&r.model));
+        if r.effort.len() > 0 {
+            ew = ew.max(tui_term::text_width(&r.effort)).max(6);
+        }
+        if r.mode.len() > 0 {
+            mdw = mdw.max(tui_term::text_width(&r.mode)).max(4);
+        }
+        sw = sw.max(tui_term::text_width(&r.state_label));
+        if r.usage.len() > 0 {
+            uw = uw.max(tui_term::text_width(&r.usage)).max(4);
+        }
     }
-    s.viewport.push_hit(r, .StatusItem(tui_chrome::PillKind::Agents.u8()));
+    nw = nw.min(34);
+    mw = mw.min(20);
+    if ew > 8 { ew = 8; }
+    if sw > 17 { sw = 17; }
+    if uw > 24 { uw = 24; }
+    want_w := (roster_cols_width(nw, mw, ew, mdw, sw, uw) + 2).max(tui_term::text_width(&title) + 4);
+    max_w := cols.min(96);
+    w := want_w.max(30.min(cols)).min(max_w);
+    inner := sub(w, 2);
+    while (roster_cols_width(nw, mw, ew, mdw, sw, uw) > inner) && (nw > 12) {
+        nw -= 1;
+    }
+    if roster_cols_width(nw, mw, ew, mdw, sw, uw) > inner { mdw = 0; }
+    if roster_cols_width(nw, mw, ew, mdw, sw, uw) > inner { ew = 0; }
+    if roster_cols_width(nw, mw, ew, mdw, sw, uw) > inner { uw = 0; }
+    if roster_cols_width(nw, mw, ew, mdw, sw, uw) > inner { sw = 0; }
+    while (roster_cols_width(nw, mw, ew, mdw, sw, uw) > inner) && (mw > 5) {
+        mw -= 1;
+    }
+    max_h := lay.status_y.u64().max(4);
+    h := (visible.len() + 3).min(max_h);
+    cap := sub(h, 3).max(1);
+    max_scroll := sub(visible.len(), cap);
+    if m.team_scroll > max_scroll {
+        m.team_scroll = max_scroll;
+    }
+    ax := pill_x_for(m, .Agents, lay.x0).u64();
+    bx := ax.min(sub(cols, w)).u16();
+    by := sub(lay.status_y.u64(), h).u16();
+    box := tui_state::Rect { x: bx, y: by, w: w.u16(), h: h.u16() };
+    m.team_box = box;
+    m.team_rows = visible;
+    draw_box(grid, box, &title, st(tui_term::SUBAGENT_PURPLE, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD));
+    hdr := format_roster_row("  ".bytes(), "AGENT".bytes(), "MODEL".bytes(), "EFFORT".bytes(), "MODE".bytes(), "STATE".bytes(), "COST".bytes(), nw, mw, ew, mdw, sw, uw);
+    grid.fill(box.x + 1, box.y + 1, sub(box.w.u64(), 2).u16(), 1, st(tui_term::DARK_GRAY, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD));
+    put(grid, box.x + 1, box.y + 1, box.x + box.w - 1, &hdr, st(tui_term::DARK_GRAY, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD));
+    active_hl := if m.team_hover_row != tui_render::NO_INDEX { m.team_hover_row } else { m.team_selected };
+    for k in cap {
+        idx := m.team_scroll + k;
+        if idx >= m.team_rows.len() {
+            break;
+        }
+        r := &m.team_rows[idx];
+        ry := box.y + 2 + k.u16();
+        hovered := active_hl == idx;
+        mut row_st := st(tui_term::WHITE, tui_term::COMMAND_PANEL_BG, 0);
+        if hovered {
+            row_st = st(tui_term::BLACK, tui_term::SUBAGENT_PURPLE, tui_term::ATTR_BOLD);
+        } else if r.is_focused {
+            row_st = st(tui_term::SUBAGENT_PURPLE, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD);
+        } else if r.is_waiting {
+            row_st = st(tui_term::SUBAGENT_WAITING, tui_term::COMMAND_PANEL_BG, 0);
+        }
+        grid.fill(box.x + 1, ry, sub(box.w.u64(), 2).u16(), 1, row_st);
+        if r.target_kind == TEAM_TARGET_INACTIVE {
+            mut line := "  ".bytes().copy();
+            line.append(&r.name);
+            put(grid, box.x + 1, ry, box.x + box.w - 1, &line, row_st);
+        } else {
+            mut marker := "  ".bytes().copy();
+            if r.shortcut_idx < 10 {
+                d := ((r.shortcut_idx + 1) % 10);
+                marker = u8[(48 + d).u8(), 32];
+            } else if r.is_focused {
+                marker = "› ".bytes().copy();
+            }
+            line := format_roster_row(&marker, &r.name, &r.model, &r.effort, &r.mode, &r.state_label, &r.usage, nw, mw, ew, mdw, sw, uw);
+            put(grid, box.x + 1, ry, box.x + box.w - 1, &line, row_st);
+        }
+        s.viewport.push_hit(tui_state::Rect { x: box.x + 1, y: ry, w: sub(box.w.u64(), 2).u16(), h: 1 }, .TeamRow(idx.u32()));
+    }
+}
+
+fn draw_watch_menu(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state::TuiState) {
+    lay := m.layout;
+    cols := lay.cols.u64();
+    mut running: u64 = 0;
+    for w in &m.watch_rows {
+        if w.running { running += 1; }
+    }
+    mut title := " Watchers · ".bytes().copy();
+    title.append(&dec(running));
+    title.append(" running · click to stop ");
+    mut lw: u64 = 7;
+    for w in &m.watch_rows {
+        lw = lw.max(tui_term::text_width(&w.label));
+    }
+    lw = lw.min(44);
+    w := (lw + 24).max(34.min(cols)).min(cols.min(96));
+    rows_n := m.watch_rows.len().max(1).min(sub(lay.footer_y.u64(), 4).max(1));
+    h := rows_n + 3;
+    ax := pill_x_for(m, .Watches, lay.x0).u64();
+    bx := ax.min(sub(cols, w)).u16();
+    by := sub(lay.footer_y.u64(), h).u16();
+    box := tui_state::Rect { x: bx, y: by, w: w.u16(), h: h.u16() };
+    m.watch_box = box;
+    draw_box(grid, box, &title, st(tui_term::WATCH_PURPLE, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD));
+    mut hdr := "  ".bytes().copy();
+    hdr.append(&pad_to("WATCHER", lw));
+    hdr.append("  ");
+    hdr.append(&pad_to("STATE", 8));
+    hdr.append("  EVENTS");
+    put(grid, box.x + 1, box.y + 1, box.x + box.w - 1, &hdr, st(tui_term::DARK_GRAY, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD));
+    if m.watch_rows.len() == 0 {
+        put(grid, box.x + 1, box.y + 2, box.x + box.w - 1, "  No active watchers".bytes(), st(tui_term::GRAY, tui_term::COMMAND_PANEL_BG, 0));
+        return;
+    }
+    for k in rows_n {
+        wr := &m.watch_rows[k];
+        ry := box.y + 2 + k.u16();
+        hov := m.watch_hover_row == k;
+        row_st := if hov { st(tui_term::BLACK, tui_term::WATCH_PURPLE, tui_term::ATTR_BOLD) } else if wr.running { st(tui_term::WATCH_PURPLE, tui_term::COMMAND_PANEL_BG, 0) } else { st(tui_term::GRAY, tui_term::COMMAND_PANEL_BG, 0) };
+        grid.fill(box.x + 1, ry, sub(box.w.u64(), 2).u16(), 1, row_st);
+        mut line := "  ".bytes().copy();
+        line.append(&pad_to(&wr.label, lw));
+        line.append("  ");
+        line.append(&pad_to(if wr.running { "running" } else { "exited" }, 8));
+        line.append("  ");
+        line.append(&dec(wr.pending));
+        put(grid, box.x + 1, ry, box.x + box.w - 1, &line, row_st);
+        s.viewport.push_hit(tui_state::Rect { x: box.x + 1, y: ry, w: sub(box.w.u64(), 2).u16(), h: 1 }, .WatchRow(k.u32()));
+    }
+}
+
+fn draw_shell_menu(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state::TuiState) {
+    lay := m.layout;
+    cols := lay.cols.u64();
+    mut lw: u64 = 24;
+    for sh in &m.shell_rows {
+        lw = lw.max(tui_term::text_width(&sh.label));
+    }
+    lw = lw.min(64);
+    w := (lw + 6).max(30.min(cols)).min(cols.min(96));
+    rows_n := m.shell_rows.len().max(1).min(sub(lay.footer_y.u64(), 3).max(1));
+    h := rows_n + 2;
+    ax := pill_x_for(m, .Shells, lay.x0).u64();
+    bx := ax.min(sub(cols, w)).u16();
+    by := sub(lay.footer_y.u64(), h).u16();
+    box := tui_state::Rect { x: bx, y: by, w: w.u16(), h: h.u16() };
+    m.shell_box = box;
+    draw_box(grid, box, " Shells · click to inspect ".bytes(), st(tui_term::USER_LABEL_BLUE, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD));
+    if m.shell_rows.len() == 0 {
+        put(grid, box.x + 1, box.y + 1, box.x + box.w - 1, "  No background shells".bytes(), st(tui_term::GRAY, tui_term::COMMAND_PANEL_BG, 0));
+        return;
+    }
+    for k in rows_n {
+        sh := &m.shell_rows[k];
+        ry := box.y + 1 + k.u16();
+        hov := m.shell_hover_row == k;
+        row_st := if hov { st(tui_term::BLACK, tui_term::USER_LABEL_BLUE, tui_term::ATTR_BOLD) } else { st(tui_term::WHITE, tui_term::COMMAND_PANEL_BG, 0) };
+        grid.fill(box.x + 1, ry, sub(box.w.u64(), 2).u16(), 1, row_st);
+        mut line := "  ".bytes().copy();
+        line.append(&sh.label);
+        put(grid, box.x + 1, ry, box.x + box.w - 1, &line, row_st);
+        s.viewport.push_hit(tui_state::Rect { x: box.x + 1, y: ry, w: sub(box.w.u64(), 2).u16(), h: 1 }, .ShellRow(k.u32()));
+    }
 }
 
 // The top overlay as a tag (1 approval, 4 picker, 7 pairing, 8 team drawer, 9 settings,
@@ -2469,6 +3033,16 @@ pub fn draw(grid: &mut tui_term::CellGrid, s: &mut tui_state::TuiState, m: &mut 
         draw_tooltip(grid, m, s);
     } else {
         grid.next.cursor.visible = false;
+    }
+    (otag, _) := top_overlay(s);
+    if !modal && (otag != 8) && m.team_hover_open && (m.team.len() != 0) {
+        draw_team(grid, m, s);
+    }
+    if !modal && m.watch_menu_open {
+        draw_watch_menu(grid, m, s);
+    }
+    if !modal && m.shell_menu_open {
+        draw_shell_menu(grid, m, s);
     }
     if s.overlays.is_open() {
         draw_overlay(grid, m, s);

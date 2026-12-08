@@ -1262,6 +1262,216 @@ pub struct BlobEntry {
     pub data: u8[]
 }
 
+// Cached transcript/view state for fast switching between host/director and subagent threads.
+pub struct SavedThread {
+    pub session_id: u8[],
+    pub items: tui_widgets::Item[],
+    pub checkpoints: u64[],
+    pub run_views: tui_widgets::RunUi[],
+    pub turn_id: u64,
+    pub turn_state: u16,
+    pub turn_active: bool,
+    pub scroll: u64,
+    pub follow_tail: bool,
+    pub model: u8[],
+    pub provider: u8[],
+    pub context_used: u64,
+    pub context_max: u64,
+    pub watches_count: u64,
+    pub shells_count: u64,
+    pub title: u8[]
+}
+
+pub const GIT_JOB_COMMIT: u8 = 1;
+pub const GIT_JOB_PUSH: u8 = 2;
+pub const GIT_JOB_PULL: u8 = 3;
+
+// A non-blocking background git command (push, pull, or staged commit & push).
+pub struct GitJob {
+    pub kind: u8,
+    pub cwd: u8[],
+    pub proc: ffi_sys::BorgProc,
+    pub out: u8[],
+    pub err: u8[],
+    pub started_ms: u64,
+    pub stage: u8,
+    pub subject: u8[]
+}
+
+fn spawn_bg_cmd(argv: &u8[][], cwd: &[u8]) -> ffi_sys::BorgProc? {
+    if argv.len() == 0 {
+        return None;
+    }
+    mut cargs := u8[][];
+    for a in argv {
+        cargs.push(cstring(a));
+    }
+    mut ptrs := u8[];
+    for a in &cargs {
+        w := a.data_addr();
+        for k in 8 {
+            ptrs.push(((w >> (8 * k)) & 255).u8());
+        }
+    }
+    for k in 8 {
+        ptrs.push(0);
+    }
+    cwd_c := cstring(cwd);
+    mut proc: ffi_sys::BorgProc;
+    mut rc: i32 = 0;
+    unsafe {
+        mut cwd_ptr := CPtr::null();
+        if cwd.len() != 0 {
+            cwd_ptr = cwd_c.cptr();
+        }
+        opts := ffi_sys::BorgSpawnOpts {
+            path: cargs[0].cptr(),
+            argv: ptrs.cptr(),
+            envp: CPtr::null(),
+            cwd: cwd_ptr,
+            flags: ffi_sys::BORG_SPAWN_NEW_SESSION | ffi_sys::BORG_SPAWN_PDEATHSIG,
+            stdin_mode: ffi_sys::BORG_STDIO_NULL,
+            stdout_mode: ffi_sys::BORG_STDIO_PIPE,
+            stderr_mode: ffi_sys::BORG_STDIO_PIPE,
+            rlimit_as_bytes: 0,
+            rlimit_nofile: 0
+        };
+        rc = ffi_sys::borg_proc_spawn(opts, &mut proc);
+    }
+    if rc != 0 {
+        return None;
+    }
+    unsafe {
+        if proc.stdout_fd >= 0 {
+            ffi_sys::borg_ipc_set_nonblocking(proc.stdout_fd, 1);
+        }
+        if proc.stderr_fd >= 0 {
+            ffi_sys::borg_ipc_set_nonblocking(proc.stderr_fd, 1);
+        }
+    }
+    return Some(proc);
+}
+
+fn drain_pipe(fd: i64, dst: &mut u8[]) {
+    if fd < 0 {
+        return;
+    }
+    mut buf := u8[0; 4096];
+    for _ in 16 {
+        mut n: i64 = 0;
+        unsafe {
+            n = c_read(fd.wrap_i32(), &mut buf);
+        }
+        if n <= 0 {
+            break;
+        }
+        if dst.len() < 16384 {
+            take := n.u64().min(16384 - dst.len());
+            dst.append(&buf[0..take]);
+        }
+    }
+}
+
+fn close_proc_pipes(proc: &mut ffi_sys::BorgProc) {
+    unsafe {
+        if proc.stdin_fd >= 0 {
+            ffi_sys::borg_fd_close(proc.stdin_fd);
+            proc.stdin_fd = -1;
+        }
+        if proc.stdout_fd >= 0 {
+            ffi_sys::borg_fd_close(proc.stdout_fd);
+            proc.stdout_fd = -1;
+        }
+        if proc.stderr_fd >= 0 {
+            ffi_sys::borg_fd_close(proc.stderr_fd);
+            proc.stderr_fd = -1;
+        }
+    }
+}
+
+fn last_nonempty_line(text: &[u8]) -> u8[] {
+    mut last := u8[];
+    mut start: u64 = 0;
+    for i in text.len() + 1 {
+        if (i == text.len()) || (text[i] == 10) || (text[i] == 13) {
+            if i > start {
+                trimmed := text[start..i].trim();
+                if trimmed.len() != 0 {
+                    last = trimmed.copy();
+                }
+            }
+            start = i + 1;
+        }
+    }
+    return last;
+}
+
+fn fallback_commit_subject(names_out: &[u8]) -> u8[] {
+    mut files := u8[][];
+    mut start: u64 = 0;
+    for i in names_out.len() + 1 {
+        if (i == names_out.len()) || (names_out[i] == 10) || (names_out[i] == 13) {
+            if i > start {
+                t := names_out[start..i].trim();
+                if t.len() != 0 {
+                    files.push(t.copy());
+                }
+            }
+            start = i + 1;
+        }
+    }
+    if files.len() == 0 {
+        return u8[];
+    }
+    mut out := "Update ".bytes().copy();
+    out.append(basename(&files[0]));
+    if files.len() == 2 {
+        out.append(", ");
+        out.append(basename(&files[1]));
+    } else if files.len() > 2 {
+        out.append(", ");
+        out.append(basename(&files[1]));
+        out.append(" (+");
+        tui_term::push_dec(&mut out, files.len() - 2);
+        out.append(" more)");
+    }
+    return out;
+}
+
+fn rect_contains(r: tui_state::Rect, x: u16, y: u16) -> bool {
+    return (r.w > 0) && (r.h > 0) && (x >= r.x) && (x < r.x + r.w) && (y >= r.y) && (y < r.y + r.h);
+}
+
+fn format_tok_compact(n: u64) -> u8[] {
+    if n == 0 {
+        return u8[];
+    }
+    mut out := u8[];
+    if n >= 1000000 {
+        tui_term::push_dec(&mut out, n / 1000000);
+        out.push(46);
+        tui_term::push_dec(&mut out, (n % 1000000) / 100000);
+        out.push(77);
+    } else if n >= 1000 {
+        tui_term::push_dec(&mut out, n / 1000);
+        out.push(107);
+    } else {
+        tui_term::push_dec(&mut out, n);
+    }
+    return out;
+}
+
+pub fn detect_image_protocol_with_env(requested: &[u8], term: &[u8], term_program: &[u8], ghostty_dir: &[u8], kitty_win: &[u8], wezterm_pane: &[u8]) -> ffi_media::BorgImgProtocol {
+    p := tui_widgets::detect_image_protocol(requested, term, term_program);
+    if (requested.len() != 0) || (p != .Halfblock) {
+        return p;
+    }
+    if (ghostty_dir.len() != 0) || (kitty_win.len() != 0) || (wezterm_pane.len() != 0) {
+        return .Kitty;
+    }
+    return p;
+}
+
 pub struct AppController {
     pub state: tui_state::TuiState,
     pub model: tui_widgets::Model,
@@ -1339,7 +1549,17 @@ pub struct AppController {
     pub picker_entry: u64,
     // Pending path for `/export --editor` (or the modal's Open in $EDITOR button).
     pub pending_editor: u8[],
-    pub pending_editor_cleanup: bool
+    pub pending_editor_cleanup: bool,
+    // Root/host session vs focused subagent thread switching, plus team director metadata.
+    pub root_session_id: u8[],
+    pub director_session_id: u8[],
+    pub director_path: u8[],
+    pub director_epoch: u64,
+    pub saved_threads: SavedThread[],
+    // Non-blocking background git actions (commit & push, push, pull).
+    pub git_jobs: GitJob[],
+    // True once Kitty graphics have been emitted to the terminal (cleared on redraw/scroll/overlay).
+    pub kitty_drawn: bool
 }
 
 impl AppController {
@@ -1400,7 +1620,14 @@ impl AppController {
             cursor_sent: NO_SHAPE,
             picker_entry: tui_render::NO_INDEX,
             pending_editor: u8[],
-            pending_editor_cleanup: false
+            pending_editor_cleanup: false,
+            root_session_id: u8[],
+            director_session_id: u8[],
+            director_path: u8[],
+            director_epoch: 0,
+            saved_threads: SavedThread[],
+            git_jobs: GitJob[],
+            kitty_drawn: false
         };
     }
 
@@ -1680,6 +1907,20 @@ impl AppController {
         }
         self.save_draft_now();
         self.session_id = session.copy();
+        self.root_session_id = session.copy();
+        self.director_session_id = session.copy();
+        self.director_path = "/root".bytes().copy();
+        self.director_epoch = 0;
+        self.saved_threads.clear();
+        self.model.focused_subagent = false;
+        self.model.focused_child_id.clear();
+        self.model.focused_agent_name.clear();
+        self.model.back_to_director.clear();
+        self.model.director_status.clear();
+        self.model.director_session_id = session.copy();
+        self.close_team_menu();
+        self.model.watch_menu_open = false;
+        self.model.shell_menu_open = false;
         self.subscribe = session.copy();
         self.reset_view();
         for srow in &self.model.sessions {
@@ -1694,6 +1935,7 @@ impl AppController {
             self.hydrate(self.client);
             params := self.session_params();
             self.call_rpc("settings.get", &params);
+            self.call_rpc("team.roster", &params);
         }
         self.load_draft();
     }
@@ -1702,6 +1944,20 @@ impl AppController {
     fn new_session(&mut self, cwd: &[u8]) {
         self.save_draft_now();
         self.session_id.clear();
+        self.root_session_id.clear();
+        self.director_session_id.clear();
+        self.director_path.clear();
+        self.director_epoch = 0;
+        self.saved_threads.clear();
+        self.model.focused_subagent = false;
+        self.model.focused_child_id.clear();
+        self.model.focused_agent_name.clear();
+        self.model.back_to_director.clear();
+        self.model.director_status.clear();
+        self.model.director_session_id.clear();
+        self.close_team_menu();
+        self.model.watch_menu_open = false;
+        self.model.shell_menu_open = false;
         self.subscribe.clear();
         if cwd.len() != 0 {
             self.model.cwd = cwd.copy();
@@ -1713,11 +1969,10 @@ impl AppController {
         self.load_draft();
     }
 
-    // An empty view of the focused session: transcript, team, turn, selection, find, runs.
-    fn reset_view(&mut self) {
+    // Reset transcript & per-thread chrome while preserving team roster (for subagent switching).
+    fn reset_thread_view(&mut self) {
         self.model.items.clear();
         self.model.checkpoints.clear();
-        self.model.team.clear();
         self.model.run_views.clear();
         self.model.find = None;
         self.model.render_key = 0;
@@ -1725,6 +1980,8 @@ impl AppController {
         self.model.header.context_max = 0;
         self.model.watches_count = 0;
         self.model.shells_count = 0;
+        self.model.watch_rows.clear();
+        self.model.shell_rows.clear();
         self.turn_id = 0;
         self.turn_state = 0;
         self.model.turn_active = false;
@@ -1732,7 +1989,661 @@ impl AppController {
         self.state.viewport.selection = None;
         self.state.viewport.scroll = 0;
         self.state.viewport.follow_tail = true;
+        self.img_dirty = true;
         self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+    }
+
+    // An empty view of the focused session: transcript, team, turn, selection, find, runs.
+    fn reset_view(&mut self) {
+        self.model.team.clear();
+        self.model.team_rows.clear();
+        self.model.team_inactive_expanded = false;
+        self.model.team_scroll = 0;
+        self.model.team_selected = 0;
+        self.reset_thread_view();
+    }
+
+    // ---- subagent main-thread replacement & interactive Team/Watchers/Shells popups ----
+
+    fn save_current_thread(&mut self) {
+        if self.session_id.len() != 16 {
+            return;
+        }
+        sid := self.session_id.copy();
+        snap := SavedThread {
+            session_id: sid.copy(),
+            items: self.model.items.replace(tui_widgets::Item[]),
+            checkpoints: self.model.checkpoints.replace(u64[]),
+            run_views: self.model.run_views.replace(tui_widgets::RunUi[]),
+            turn_id: self.turn_id,
+            turn_state: self.turn_state,
+            turn_active: self.model.turn_active,
+            scroll: self.state.viewport.scroll,
+            follow_tail: self.state.viewport.follow_tail,
+            model: self.model.header.model.copy(),
+            provider: self.model.header.provider.copy(),
+            context_used: self.model.header.context_used,
+            context_max: self.model.header.context_max,
+            watches_count: self.model.watches_count,
+            shells_count: self.model.shells_count,
+            title: self.model.header.title.copy()
+        };
+        mut k: u64 = 0;
+        while k < self.saved_threads.len() {
+            if self.saved_threads[k].session_id == sid {
+                self.saved_threads.remove(k);
+            } else {
+                k += 1;
+            }
+        }
+        self.saved_threads.push(snap);
+    }
+
+    fn restore_saved_thread(&mut self, sid: &[u8]) -> bool {
+        mut idx: u64? = None;
+        for k in self.saved_threads.len() {
+            if self.saved_threads[k].session_id == sid {
+                idx = Some(k);
+                break;
+            }
+        }
+        let Some(k) = idx else {
+            return false;
+        };
+        snap := self.saved_threads.remove(k);
+        self.model.items = snap.items;
+        self.model.checkpoints = snap.checkpoints;
+        self.model.run_views = snap.run_views;
+        self.turn_id = snap.turn_id;
+        self.turn_state = snap.turn_state;
+        self.model.turn_active = snap.turn_active;
+        self.state.set_streaming(snap.turn_active);
+        self.state.viewport.scroll = snap.scroll;
+        self.state.viewport.follow_tail = snap.follow_tail;
+        if snap.model.len() != 0 {
+            self.model.header.model = snap.model;
+        }
+        if snap.provider.len() != 0 {
+            self.model.header.provider = snap.provider;
+        }
+        self.model.header.context_used = snap.context_used;
+        self.model.header.context_max = snap.context_max;
+        self.model.watches_count = snap.watches_count;
+        self.model.shells_count = snap.shells_count;
+        self.model.header.title = snap.title;
+        self.model.render_key = 0;
+        self.img_dirty = true;
+        self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+        return true;
+    }
+
+    fn focus_session_in_team(&mut self, target_sid: &[u8], subagent: bool, name: &[u8]) {
+        if target_sid.len() != 16 {
+            return;
+        }
+        if (self.root_session_id.len() != 16) && (self.session_id.len() == 16) {
+            self.root_session_id = self.session_id.copy();
+        }
+        self.close_team_menu();
+        self.model.watch_menu_open = false;
+        self.model.shell_menu_open = false;
+        if self.session_id == target_sid {
+            self.model.focused_subagent = subagent;
+            self.model.focused_child_id = if subagent { target_sid.copy() } else { u8[] };
+            self.model.focused_agent_name = if subagent { name.copy() } else { u8[] };
+            self.model.back_to_director = if subagent {
+                if (self.director_path.len() != 0) && (self.director_path != "/root") {
+                    tui_widgets::short_agent_name(&self.director_path)
+                } else {
+                    "director".bytes().copy()
+                }
+            } else {
+                u8[]
+            };
+            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+            return;
+        }
+        self.save_draft_now();
+        self.save_current_thread();
+        self.session_id = target_sid.copy();
+        self.subscribe = target_sid.copy();
+        self.model.focused_subagent = subagent;
+        self.model.focused_child_id = if subagent { target_sid.copy() } else { u8[] };
+        self.model.focused_agent_name = if subagent { name.copy() } else { u8[] };
+        self.model.back_to_director = if subagent {
+            if (self.director_path.len() != 0) && (self.director_path != "/root") {
+                tui_widgets::short_agent_name(&self.director_path)
+            } else {
+                "director".bytes().copy()
+            }
+        } else {
+            u8[]
+        };
+        self.reset_thread_view();
+        if !self.restore_saved_thread(target_sid) {
+            if subagent {
+                for t in &self.model.team {
+                    if t.id == target_sid {
+                        if t.model.len() != 0 {
+                            self.model.header.model = t.model.copy();
+                        }
+                        self.model.turn_active = t.is_working();
+                        self.turn_state = t.state;
+                        self.state.set_streaming(t.is_working());
+                        break;
+                    }
+                }
+            }
+            if self.client != 0 {
+                self.hydrate(self.client);
+            }
+        }
+        if self.client != 0 {
+            params := self.session_params();
+            self.call_rpc("settings.get", &params);
+            self.call_rpc("team.roster", &params);
+        }
+        self.load_draft();
+    }
+
+    pub fn focus_subagent(&mut self, target_sid: &[u8]) {
+        if target_sid.len() != 16 {
+            return;
+        }
+        if (self.root_session_id.len() == 16) && (target_sid == self.root_session_id) {
+            self.focus_host();
+            return;
+        }
+        mut name := u8[];
+        for t in &self.model.team {
+            if t.id == target_sid {
+                name = tui_widgets::short_agent_name(&t.name);
+                break;
+            }
+        }
+        if name.len() == 0 {
+            name = "subagent".bytes().copy();
+        }
+        self.focus_session_in_team(target_sid, true, &name);
+    }
+
+    pub fn focus_host(&mut self) {
+        if self.root_session_id.len() == 16 {
+            root := self.root_session_id.copy();
+            self.focus_session_in_team(&root, false, u8[]);
+            return;
+        }
+        self.close_team_menu();
+        self.model.focused_subagent = false;
+        self.model.focused_child_id.clear();
+        self.model.focused_agent_name.clear();
+        self.model.back_to_director.clear();
+        self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+    }
+
+    pub fn focus_director(&mut self) {
+        if (self.director_session_id.len() == 16) && (self.director_session_id != self.root_session_id) && (self.root_session_id.len() == 16) {
+            dir_id := self.director_session_id.copy();
+            self.focus_subagent(&dir_id);
+            return;
+        }
+        self.focus_host();
+    }
+
+    pub fn open_team_drawer(&mut self, hover_only: bool) {
+        self.model.watch_menu_open = false;
+        self.model.shell_menu_open = false;
+        self.model.team_rows = tui_widgets::build_visible_team_rows(&self.model);
+        if self.model.team_selected >= self.model.team_rows.len() {
+            self.model.team_selected = 0;
+        }
+        if hover_only {
+            self.model.team_hover_open = true;
+            self.state.dirty.mark(tui_state::DIRTY_OVERLAY | tui_state::DIRTY_STATUS);
+        } else {
+            self.model.team_hover_open = false;
+            (tag, _) := tui_widgets::top_overlay(&self.state);
+            if tag != 8 {
+                self.state.open_overlay(.TeamDrawer);
+            }
+        }
+        if (self.client != 0) && (self.session_id.len() == 16) && !self.rpc_pending("team.roster") {
+            params := self.session_params();
+            self.call_rpc("team.roster", &params);
+        }
+    }
+
+    pub fn close_team_menu(&mut self) {
+        mut changed := false;
+        if self.model.team_hover_open {
+            self.model.team_hover_open = false;
+            changed = true;
+        }
+        if self.model.team_hover_row != tui_render::NO_INDEX {
+            self.model.team_hover_row = tui_render::NO_INDEX;
+            changed = true;
+        }
+        (tag, _) := tui_widgets::top_overlay(&self.state);
+        if tag == 8 {
+            self.state.close_overlay();
+            changed = true;
+        }
+        if changed {
+            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+        }
+    }
+
+    pub fn activate_team_row(&mut self, row_idx: u64) {
+        rows := tui_widgets::build_visible_team_rows(&self.model);
+        if row_idx >= rows.len() {
+            return;
+        }
+        r := &rows[row_idx];
+        if r.target_kind == tui_widgets::TEAM_TARGET_INACTIVE {
+            self.model.team_inactive_expanded = !self.model.team_inactive_expanded;
+            self.model.team_rows = tui_widgets::build_visible_team_rows(&self.model);
+            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+            return;
+        }
+        if r.target_kind == tui_widgets::TEAM_TARGET_DIRECTOR {
+            self.focus_host();
+            return;
+        }
+        if r.session_id.len() == 16 {
+            sid := r.session_id.copy();
+            self.focus_subagent(&sid);
+        }
+    }
+
+    fn apply_team_json(&mut self, t: &json::Value) {
+        if t.is_null() {
+            return;
+        }
+        root_s := text_of(t, "root_session_id");
+        if root_s.len() != 0 {
+            match parse_uuid(&root_s) {
+                Some(u) => { self.root_session_id = u; },
+                None => {}
+            }
+        }
+        dir_s := text_of(t, "director_session_id");
+        if dir_s.len() != 0 {
+            match parse_uuid(&dir_s) {
+                Some(u) => {
+                    self.director_session_id = u.copy();
+                    self.model.director_session_id = u;
+                },
+                None => {}
+            }
+        }
+        dir_p := text_of(t, "director_path");
+        if dir_p.len() != 0 {
+            self.director_path = dir_p.copy();
+            if dir_p != "/root" {
+                self.model.director_status = tui_widgets::short_agent_name(&dir_p);
+            } else {
+                self.model.director_status.clear();
+            }
+        }
+        match opt_u64(t, "director_epoch") {
+            Some(ep) => { self.director_epoch = ep; },
+            None => {}
+        }
+        match t.get("agents") {
+            Some(list) => {
+                match list.as_array() {
+                    Some(items) => {
+                        self.model.team.clear();
+                        for a in items {
+                            sid_bytes := match parse_uuid(&text_of(a, "session_id")) {
+                                Some(u) => u,
+                                None => u8[]
+                            };
+                            if sid_bytes.len() != 16 {
+                                continue;
+                            }
+                            pid_bytes := match parse_uuid(&text_of(a, "parent_id")) {
+                                Some(u) => u,
+                                None => u8[]
+                            };
+                            st := (opt_u64(a, "state") ?? 0).u16();
+                            ctx := opt_u64(a, "context_used") ?? 0;
+                            self.model.team.push(tui_widgets::TeamRow {
+                                id: sid_bytes,
+                                parent_id: pid_bytes,
+                                name: text_of(a, "path"),
+                                model: text_of(a, "model"),
+                                effort: text_of(a, "effort"),
+                                fast: opt_bool(a, "fast") ?? false,
+                                ultrafast: opt_bool(a, "ultrafast") ?? false,
+                                state: st,
+                                summary: text_of(a, "phase"),
+                                usage: format_tok_compact(ctx),
+                                is_root: opt_bool(a, "is_root") ?? false,
+                                is_director: opt_bool(a, "is_director") ?? false,
+                                waiting: opt_bool(a, "waiting") ?? false
+                            });
+                        }
+                    },
+                    None => {}
+                }
+            },
+            None => {}
+        }
+        self.model.team_rows = tui_widgets::build_visible_team_rows(&self.model);
+        self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_OVERLAY);
+    }
+
+    fn apply_watchers_json(&mut self, v: &json::Value) {
+        self.model.watch_rows.clear();
+        match v.get("watchers") {
+            Some(list) => {
+                match list.as_array() {
+                    Some(items) => {
+                        for w in items {
+                            self.model.watch_rows.push(tui_widgets::WatchRow {
+                                watch_id: text_of(w, "watch_id"),
+                                label: text_of(w, "label"),
+                                pending: opt_u64(w, "pending") ?? 0,
+                                running: opt_bool(w, "running") ?? true
+                            });
+                        }
+                    },
+                    None => {}
+                }
+            },
+            None => {}
+        }
+        self.model.watches_count = self.model.watch_rows.len();
+        self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_OVERLAY);
+    }
+
+    fn apply_shells_json(&mut self, v: &json::Value) {
+        self.model.shell_rows.clear();
+        match v.get("shells") {
+            Some(list) => {
+                match list.as_array() {
+                    Some(items) => {
+                        for sh in items {
+                            self.model.shell_rows.push(tui_widgets::ShellRow {
+                                id: text_of(sh, "id"),
+                                label: text_of(sh, "label"),
+                                block_id: opt_u64(sh, "block_id") ?? 0,
+                                started_ms: opt_u64(sh, "started_ms") ?? 0,
+                                running: opt_bool(sh, "running") ?? true
+                            });
+                        }
+                    },
+                    None => {}
+                }
+            },
+            None => {}
+        }
+        self.model.shells_count = self.model.shell_rows.len();
+        self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_OVERLAY);
+    }
+
+    fn resolve_team_target(&self, query: &[u8]) -> u8[]? {
+        q := query.trim();
+        if q.len() == 0 {
+            return None;
+        }
+        match parse_uuid(q) {
+            Some(u) => {
+                for t in &self.model.team {
+                    if t.id == u {
+                        return Some(u);
+                    }
+                }
+            },
+            None => {}
+        }
+        for t in &self.model.team {
+            if (t.name == q) || (tui_widgets::short_agent_name(&t.name) == q) {
+                return Some(t.id.copy());
+            }
+        }
+        return None;
+    }
+
+    fn open_subagent_from_item(&mut self, i: u64) -> bool {
+        if (i >= self.model.items.len()) || (self.model.team.len() == 0) {
+            return false;
+        }
+        it := &self.model.items[i];
+        if it.kind != .Tool {
+            return false;
+        }
+        lbl := &it.label;
+        is_agent_tool := (lbl == "spawn_agent") || (lbl == "scout") || (lbl == "send_message") || (lbl == "followup_task") || (lbl == "Subagent");
+        if !is_agent_tool {
+            return false;
+        }
+        mut found_id := u8[];
+        for t in &self.model.team {
+            if t.is_root || (t.id.len() != 16) {
+                continue;
+            }
+            uid := format_uuid(&t.id);
+            short := tui_widgets::short_agent_name(&t.name);
+            if it.output.find(&uid).is_some() || it.text.find(&uid).is_some() || it.input.find(&uid).is_some() || ((t.name.len() > 1) && (it.output.find(&t.name).is_some() || it.text.find(&t.name).is_some() || it.input.find(&t.name).is_some())) || ((short.len() > 0) && (it.text.find(&short).is_some() || it.input.find(&short).is_some())) {
+                found_id = t.id.copy();
+                break;
+            }
+        }
+        if found_id.len() == 16 {
+            self.focus_subagent(&found_id);
+            return true;
+        }
+        return false;
+    }
+
+    // ---- non-blocking footer git actions (commit & push, push, pull) ----
+
+    fn has_git_job(&self, kind: u8) -> bool {
+        for j in &self.git_jobs {
+            if j.kind == kind {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn sync_git_flags(&mut self) {
+        self.model.git_committing = self.has_git_job(GIT_JOB_COMMIT);
+        self.model.git_pushing = self.has_git_job(GIT_JOB_PUSH);
+        self.model.git_pulling = self.has_git_job(GIT_JOB_PULL);
+        self.state.dirty.mark(tui_state::DIRTY_STATUS);
+    }
+
+    pub fn start_git_push(&mut self) {
+        if self.model.cwd.len() == 0 {
+            self.notice("No working directory", true);
+            return;
+        }
+        if self.has_git_job(GIT_JOB_PUSH) {
+            self.notice("Already pushing…", false);
+            return;
+        }
+        cwd := self.model.cwd.copy();
+        argv := u8[][ "git".bytes().copy(), "-C".bytes().copy(), cwd.copy(), "push".bytes().copy() ];
+        match spawn_bg_cmd(&argv, &cwd) {
+            Some(proc) => {
+                self.git_jobs.push(GitJob { kind: GIT_JOB_PUSH, cwd: cwd.copy(), proc: proc, out: u8[], err: u8[], started_ms: self.now_ms, stage: 0, subject: u8[] });
+                self.sync_git_flags();
+                self.notice("Pushing…", false);
+            },
+            None => { self.notice("Could not spawn git push", true); }
+        }
+    }
+
+    pub fn start_git_pull(&mut self) {
+        if self.model.cwd.len() == 0 {
+            self.notice("No working directory", true);
+            return;
+        }
+        if self.has_git_job(GIT_JOB_PULL) {
+            self.notice("Already pulling…", false);
+            return;
+        }
+        cwd := self.model.cwd.copy();
+        argv := u8[][ "git".bytes().copy(), "-C".bytes().copy(), cwd.copy(), "pull".bytes().copy() ];
+        match spawn_bg_cmd(&argv, &cwd) {
+            Some(proc) => {
+                self.git_jobs.push(GitJob { kind: GIT_JOB_PULL, cwd: cwd.copy(), proc: proc, out: u8[], err: u8[], started_ms: self.now_ms, stage: 0, subject: u8[] });
+                self.sync_git_flags();
+                self.notice("Pulling…", false);
+            },
+            None => { self.notice("Could not spawn git pull", true); }
+        }
+    }
+
+    pub fn start_git_commit_push(&mut self) {
+        if self.model.cwd.len() == 0 {
+            self.notice("No working directory", true);
+            return;
+        }
+        if self.has_git_job(GIT_JOB_COMMIT) {
+            self.notice("Already committing and pushing…", false);
+            return;
+        }
+        cwd := self.model.cwd.copy();
+        argv := u8[][ "git".bytes().copy(), "-C".bytes().copy(), cwd.copy(), "add".bytes().copy(), "-A".bytes().copy() ];
+        match spawn_bg_cmd(&argv, &cwd) {
+            Some(proc) => {
+                self.git_jobs.push(GitJob { kind: GIT_JOB_COMMIT, cwd: cwd.copy(), proc: proc, out: u8[], err: u8[], started_ms: self.now_ms, stage: 1, subject: u8[] });
+                self.sync_git_flags();
+                self.notice("Committing and pushing…", false);
+            },
+            None => { self.notice("Could not spawn git add", true); }
+        }
+    }
+
+    pub fn step_git_jobs(&mut self, now_ms: u64) {
+        if self.git_jobs.len() == 0 {
+            return;
+        }
+        mut i: u64 = 0;
+        while i < self.git_jobs.len() {
+            out_fd := self.git_jobs[i].proc.stdout_fd;
+            err_fd := self.git_jobs[i].proc.stderr_fd;
+            drain_pipe(out_fd, &mut self.git_jobs[i].out);
+            drain_pipe(err_fd, &mut self.git_jobs[i].err);
+            mut st := ffi_sys::BorgExitStatus { state: 0, code: 0 };
+            mut rc: i32 = 0;
+            unsafe {
+                rc = ffi_sys::borg_proc_try_wait(self.git_jobs[i].proc.id, &mut st);
+            }
+            done := (rc != 0) || (st.state == ffi_sys::BORG_PROC_EXITED) || (st.state == ffi_sys::BORG_PROC_SIGNALED);
+            if !done {
+                i += 1;
+                continue;
+            }
+            drain_pipe(out_fd, &mut self.git_jobs[i].out);
+            drain_pipe(err_fd, &mut self.git_jobs[i].err);
+            close_proc_pipes(&mut self.git_jobs[i].proc);
+            ok := (rc == 0) && (st.state == ffi_sys::BORG_PROC_EXITED) && (st.code == 0);
+            job := self.git_jobs.remove(i);
+            if job.kind == GIT_JOB_COMMIT {
+                if !ok {
+                    err := last_nonempty_line(&job.err);
+                    mut msg := (if job.stage == 4 { "Committed, but push failed · " } else { "Git commit failed · " }).bytes().copy();
+                    if err.len() != 0 { msg.append(&err); } else { msg.append("git error"); }
+                    self.git.invalidate(&job.cwd);
+                    self.sync_git_flags();
+                    self.refresh_git(now_ms);
+                    self.notice(&msg, true);
+                    continue;
+                }
+                if job.stage == 1 {
+                    // Stage 2: inspect staged file names to build commit subject.
+                    argv := u8[][ "git".bytes().copy(), "-C".bytes().copy(), job.cwd.copy(), "diff".bytes().copy(), "--cached".bytes().copy(), "--name-only".bytes().copy() ];
+                    match spawn_bg_cmd(&argv, &job.cwd) {
+                        Some(p2) => {
+                            self.git_jobs.push(GitJob { kind: GIT_JOB_COMMIT, cwd: job.cwd.copy(), proc: p2, out: u8[], err: u8[], started_ms: now_ms, stage: 2, subject: u8[] });
+                        },
+                        None => {
+                            self.sync_git_flags();
+                            self.notice("Could not spawn git diff", true);
+                        }
+                    }
+                    continue;
+                }
+                if job.stage == 2 {
+                    subj := fallback_commit_subject(&job.out);
+                    if subj.len() == 0 {
+                        self.git.invalidate(&job.cwd);
+                        self.sync_git_flags();
+                        self.refresh_git(now_ms);
+                        self.notice("Nothing to commit", false);
+                        continue;
+                    }
+                    argv := u8[][ "git".bytes().copy(), "-C".bytes().copy(), job.cwd.copy(), "commit".bytes().copy(), "-m".bytes().copy(), subj.copy() ];
+                    match spawn_bg_cmd(&argv, &job.cwd) {
+                        Some(p3) => {
+                            self.git_jobs.push(GitJob { kind: GIT_JOB_COMMIT, cwd: job.cwd.copy(), proc: p3, out: u8[], err: u8[], started_ms: now_ms, stage: 3, subject: subj });
+                        },
+                        None => {
+                            self.sync_git_flags();
+                            self.notice("Could not spawn git commit", true);
+                        }
+                    }
+                    continue;
+                }
+                if job.stage == 3 {
+                    argv := u8[][ "git".bytes().copy(), "-C".bytes().copy(), job.cwd.copy(), "push".bytes().copy() ];
+                    match spawn_bg_cmd(&argv, &job.cwd) {
+                        Some(p4) => {
+                            self.git_jobs.push(GitJob { kind: GIT_JOB_COMMIT, cwd: job.cwd.copy(), proc: p4, out: u8[], err: u8[], started_ms: now_ms, stage: 4, subject: job.subject });
+                        },
+                        None => {
+                            self.git.invalidate(&job.cwd);
+                            self.sync_git_flags();
+                            self.refresh_git(now_ms);
+                            self.notice("Committed, but could not spawn git push", true);
+                        }
+                    }
+                    continue;
+                }
+                // Stage 4 finished successfully.
+                summary := last_nonempty_line(&job.err);
+                mut msg := "Committed ".bytes().copy();
+                msg.append(&job.subject);
+                msg.append(" · ");
+                if summary.len() != 0 { msg.append(&summary); } else { msg.append("Pushed"); }
+                self.git.invalidate(&job.cwd);
+                self.sync_git_flags();
+                self.refresh_git(now_ms);
+                self.notice(&msg, false);
+                continue;
+            }
+            if job.kind == GIT_JOB_PUSH {
+                self.git.invalidate(&job.cwd);
+                self.sync_git_flags();
+                self.refresh_git(now_ms);
+                if ok {
+                    summary := last_nonempty_line(&job.err);
+                    if summary.len() != 0 { self.notice(&summary, false); } else { self.notice("Pushed", false); }
+                } else {
+                    err := last_nonempty_line(&job.err);
+                    if err.len() != 0 { self.notice(&err, true); } else { self.notice("git push failed", true); }
+                }
+                continue;
+            }
+            if job.kind == GIT_JOB_PULL {
+                self.git.invalidate(&job.cwd);
+                self.sync_git_flags();
+                self.refresh_git(now_ms);
+                if ok {
+                    summary := last_nonempty_line(&job.out);
+                    if summary.len() != 0 { self.notice(&summary, false); } else { self.notice("Pulled", false); }
+                } else {
+                    err := last_nonempty_line(&job.err);
+                    if err.len() != 0 { self.notice(&err, true); } else { self.notice("git pull failed", true); }
+                }
+                continue;
+            }
+        }
     }
 
     // ---- composer drafts (per cwd and session) ----
@@ -1830,7 +2741,35 @@ impl AppController {
         } else if cmd == "/icons" {
             self.open_icon_picker();
         } else if (cmd == "/agents") || ((cmd == "/team") && (arg.len() == 0)) {
-            self.state.open_overlay(.TeamDrawer);
+            self.open_team_drawer(false);
+        } else if cmd == "/main" {
+            self.focus_host();
+        } else if cmd == "/focus" {
+            if (arg.len() == 0) || (arg == "main") || (arg == "root") || (arg == "host") {
+                self.focus_host();
+            } else if arg == "director" {
+                self.focus_director();
+            } else {
+                match self.resolve_team_target(&arg) {
+                    Some(sid) => { self.focus_subagent(&sid); },
+                    None => { self.notice("Unknown team agent", true); }
+                }
+            }
+        } else if cmd == "/director" {
+            if arg.len() == 0 {
+                self.focus_director();
+            } else {
+                self.focus_director();
+                self.send_prompt(&arg, false);
+            }
+        } else if cmd == "/promote" {
+            if self.require_session() {
+                mut params := json::Member[jm("expected_epoch", jn(self.director_epoch))];
+                if arg.len() != 0 {
+                    params.push(jm("target", js(&arg)));
+                }
+                self.rpc("team.promote", params);
+            }
         } else if (cmd == "/team") || (cmd == "/broadcast") {
             self.team_command(&arg);
         } else if (cmd == "/interrupt") || (cmd == "/stop") {
@@ -2442,10 +3381,13 @@ impl AppController {
             msg.append(&tui_chrome::shorten_home(&id, &self.model.home));
             self.notice(&msg, false);
         } else if kind == .GitActions {
-            draft := if id == "commit" { "Commit the current changes with a clear message" } else if id == "push" { "Push the current branch to its upstream" } else { "Pull the latest changes from upstream" };
-            self.state.composer.clear();
-            self.state.type_text(draft.bytes());
-            self.edited(.Discrete);
+            if id == "commit" {
+                self.start_git_commit_push();
+            } else if id == "push" {
+                self.start_git_push();
+            } else {
+                self.start_git_pull();
+            }
         } else if (kind == .Goal) && (id != "cancel") {
             self.run_slash(&id);
         } else if kind == .Rewind {
@@ -2754,6 +3696,62 @@ impl AppController {
                 return;
             }
             self.picker_key(&k);
+            return;
+        }
+        if tag == 8 {
+            rows := tui_widgets::build_visible_team_rows(&self.model);
+            self.model.team_rows = rows;
+            match k.code {
+                .Esc => {
+                    self.close_team_menu();
+                    return;
+                },
+                .Up => {
+                    if self.model.team_rows.len() > 0 {
+                        if self.model.team_selected > 0 {
+                            self.model.team_selected -= 1;
+                        } else {
+                            self.model.team_selected = self.model.team_rows.len() - 1;
+                        }
+                        self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+                    }
+                    return;
+                },
+                .Down => {
+                    if self.model.team_rows.len() > 0 {
+                        self.model.team_selected = (self.model.team_selected + 1) % self.model.team_rows.len();
+                        self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+                    }
+                    return;
+                },
+                .Enter => {
+                    sel := self.model.team_selected;
+                    self.activate_team_row(sel);
+                    return;
+                },
+                .Char(c) => {
+                    if ctrl && (c == 99) {
+                        self.close_team_menu();
+                        return;
+                    }
+                    if !ctrl && !alt && (c >= 48) && (c <= 57) {
+                        want: u64 = if c == 48 { 9 } else { (c - 49).u64() };
+                        for ridx in self.model.team_rows.len() {
+                            if self.model.team_rows[ridx].shortcut_idx == want {
+                                self.activate_team_row(ridx);
+                                return;
+                            }
+                        }
+                        return;
+                    }
+                },
+                _ => {}
+            }
+        }
+        if (self.model.watch_menu_open || self.model.shell_menu_open) && (k.code == tui_term::KeyCode::Esc) {
+            self.model.watch_menu_open = false;
+            self.model.shell_menu_open = false;
+            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
             return;
         }
         if (tag != 0) && (tag != 8) {
@@ -3511,6 +4509,27 @@ impl AppController {
             }
         } else if method == "extensions.list" {
             self.extensions_reply(result);
+        } else if method == "team.roster" {
+            self.apply_team_json(result);
+        } else if method == "team.promote" {
+            match result.get("team") {
+                Some(tm) => { self.apply_team_json(tm); },
+                None => {}
+            }
+            dp := text_of(result, "director_path");
+            mut msg := "Director promoted to ".bytes().copy();
+            if dp.len() != 0 { msg.append(&dp); } else { msg.append("/root"); }
+            self.notice(&msg, false);
+        } else if method == "watchers.list" {
+            self.apply_watchers_json(result);
+        } else if method == "watchers.stop" {
+            match result.get("watchers") {
+                Some(w) => { self.apply_watchers_json(w); },
+                None => {}
+            }
+            self.notice("Watcher stopped", false);
+        } else if method == "shells.list" {
+            self.apply_shells_json(result);
         }
     }
 
@@ -3621,6 +4640,10 @@ impl AppController {
         }
         match opt_text(v, "billing_label") {
             Some(bl) => { self.model.billing_label = bl; },
+            None => {}
+        }
+        match v.get("team") {
+            Some(tm) => { self.apply_team_json(tm); },
             None => {}
         }
         match opt_texts(v, "models") {
@@ -3965,6 +4988,7 @@ impl AppController {
         if (self.draft_due_ms != 0) && (now_ms >= self.draft_due_ms) {
             self.save_draft_now();
         }
+        self.step_git_jobs(now_ms);
         self.refresh_git(now_ms);
         self.autoscroll_step(now_ms);
         if (self.login_poll_ms == 0) || (now_ms < self.login_poll_ms) {
@@ -4081,15 +5105,28 @@ impl AppController {
         }
     }
 
-    // What the pointer is over, mirrored into what the transcript renders hovered.
+    // What the pointer is over, mirrored into what the transcript renders hovered,
+    // plus OG hover-to-open Team switcher and popup row highlights.
     fn sync_hover(&mut self) {
         mut entry := tui_render::NO_INDEX;
         mut link: u32 = 0;
         mut run := tui_render::NO_INDEX;
+        mut team_row := tui_render::NO_INDEX;
+        mut watch_row := tui_render::NO_INDEX;
+        mut shell_row := tui_render::NO_INDEX;
+        mut over_agents_pill := false;
         match self.state.hover {
             .Entry(e) => { entry = e; },
             .Link(id) => { link = id; },
             .RunHeader(a) => { run = a; },
+            .TeamRow(r) => { team_row = r.u64(); },
+            .WatchRow(r) => { watch_row = r.u64(); },
+            .ShellRow(r) => { shell_row = r.u64(); },
+            .StatusItem(k) => {
+                if tui_widgets::pill_kind(k) == .Agents {
+                    over_agents_pill = true;
+                }
+            },
             _ => {}
         }
         if (entry != self.model.hovered_entry) || (link != self.model.hovered_link) || (run != self.model.hovered_run) {
@@ -4097,6 +5134,26 @@ impl AppController {
             self.model.hovered_link = link;
             self.model.hovered_run = run;
             self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+        }
+        if (team_row != self.model.team_hover_row) || (watch_row != self.model.watch_hover_row) || (shell_row != self.model.shell_hover_row) {
+            self.model.team_hover_row = team_row;
+            if team_row != tui_render::NO_INDEX {
+                self.model.team_selected = team_row;
+            }
+            self.model.watch_hover_row = watch_row;
+            self.model.shell_hover_row = shell_row;
+            self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+        }
+        (tag, _) := tui_widgets::top_overlay(&self.state);
+        if (tag == 0) && (self.model.team.len() != 0) && over_agents_pill && !self.model.team_hover_open {
+            self.open_team_drawer(true);
+        } else if self.model.team_hover_open && (tag != 8) {
+            in_box := rect_contains(self.model.team_box, self.pointer_x, self.pointer_y);
+            if !over_agents_pill && !in_box && (team_row == tui_render::NO_INDEX) {
+                self.model.team_hover_open = false;
+                self.model.team_hover_row = tui_render::NO_INDEX;
+                self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+            }
         }
     }
 
@@ -4177,7 +5234,14 @@ impl AppController {
             },
             .ScrollUp | .ScrollDown => {
                 up := m.kind == .ScrollUp;
-                if !self.scroll_run_at(m.x, m.y, up) {
+                if ((tag == 8) || self.model.team_hover_open) && rect_contains(self.model.team_box, m.x, m.y) {
+                    if up {
+                        self.model.team_scroll = sub(self.model.team_scroll, 1);
+                    } else if self.model.team_scroll + 1 < self.model.team_rows.len() {
+                        self.model.team_scroll += 1;
+                    }
+                    self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+                } else if !self.scroll_run_at(m.x, m.y, up) {
                     self.wheel.queue(up, 1, self.model.layout.transcript_h.u64());
                 }
             },
@@ -4221,8 +5285,19 @@ impl AppController {
         if m.button != .Left {
             return;
         }
-        if (tag == 8) && !(hit == tui_state::HoverTarget::StatusItem(tui_chrome::PillKind::Agents.u8())) {
-            self.state.close_overlay();
+        is_team_hit := match hit { .TeamRow(_) => true, _ => false };
+        is_watch_hit := match hit { .WatchRow(_) => true, _ => false };
+        is_shell_hit := match hit { .ShellRow(_) => true, _ => false };
+        if ((tag == 8) || self.model.team_hover_open) && !is_team_hit && !(hit == tui_state::HoverTarget::StatusItem(tui_chrome::PillKind::Agents.u8())) && !rect_contains(self.model.team_box, m.x, m.y) {
+            self.close_team_menu();
+        }
+        if self.model.watch_menu_open && !is_watch_hit && !(hit == tui_state::HoverTarget::StatusItem(tui_chrome::PillKind::Watches.u8())) && !rect_contains(self.model.watch_box, m.x, m.y) {
+            self.model.watch_menu_open = false;
+            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+        }
+        if self.model.shell_menu_open && !is_shell_hit && !(hit == tui_state::HoverTarget::StatusItem(tui_chrome::PillKind::Shells.u8())) && !rect_contains(self.model.shell_box, m.x, m.y) {
+            self.model.shell_menu_open = false;
+            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
         }
         // Multi-click: within 400 ms on the same cell.
         now := self.now_ms;
@@ -4242,6 +5317,41 @@ impl AppController {
                 }
                 self.wheel.cancel();
                 self.gesture = .ThumbDrag(grab);
+            },
+            .TeamRow(r) => { self.activate_team_row(r.u64()); },
+            .WatchRow(r) => {
+                idx := r.u64();
+                if idx < self.model.watch_rows.len() {
+                    wid := self.model.watch_rows[idx].watch_id.copy();
+                    self.model.watch_menu_open = false;
+                    self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+                    if self.require_session() {
+                        self.rpc("watchers.stop", json::Member[jm("watch_id", js(&wid))]);
+                    }
+                }
+            },
+            .ShellRow(r) => {
+                idx := r.u64();
+                if idx < self.model.shell_rows.len() {
+                    bid := self.model.shell_rows[idx].block_id;
+                    lbl := self.model.shell_rows[idx].label.copy();
+                    self.model.shell_menu_open = false;
+                    mut opened := false;
+                    for k in self.model.items.len() {
+                        if (bid != 0) && (self.model.items[k].block_id == bid) {
+                            self.model.items[k].expanded = true;
+                            self.model.items[k].touch();
+                            opened = true;
+                            break;
+                        }
+                    }
+                    self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+                    if !opened {
+                        mut msg := "Shell: ".bytes().copy();
+                        msg.append(&lbl);
+                        self.notice(&msg, false);
+                    }
+                }
             },
             .Dictation => { self.toggle_dictation(); },
             .StatusItem(k) => { self.pill_click(tui_widgets::pill_kind(k)); },
@@ -4422,6 +5532,9 @@ impl AppController {
             .Entry(e) => {
                 match self.model.item_of(e) {
                     Some(i) => {
+                        if self.open_subagent_from_item(i) {
+                            return;
+                        }
                         kind := self.model.items[i].kind;
                         if (kind == .Tool) || (kind == .Diff) || (kind == .Thinking) || (kind == .Plan) {
                             self.toggle_item(i);
@@ -4545,14 +5658,38 @@ impl AppController {
             .Agents => {
                 (tag, _) := tui_widgets::top_overlay(&self.state);
                 if tag == 8 {
-                    self.state.close_overlay();
+                    self.close_team_menu();
                 } else {
-                    self.state.open_overlay(.TeamDrawer);
+                    self.open_team_drawer(false);
                 }
             },
+            .BackToDirector => { self.focus_director(); },
             .Goal => { self.goal_command(""); },
             .Cwd => { self.open_dir_picker(); },
             .Git => { self.open_git_picker(); },
+            .GitCommit => { self.start_git_commit_push(); },
+            .GitPush => { self.start_git_push(); },
+            .GitPull => { self.start_git_pull(); },
+            .Watches => {
+                self.model.shell_menu_open = false;
+                self.close_team_menu();
+                self.model.watch_menu_open = !self.model.watch_menu_open;
+                self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+                if self.model.watch_menu_open && (self.client != 0) && (self.session_id.len() == 16) {
+                    params := self.session_params();
+                    self.call_rpc("watchers.list", &params);
+                }
+            },
+            .Shells => {
+                self.model.watch_menu_open = false;
+                self.close_team_menu();
+                self.model.shell_menu_open = !self.model.shell_menu_open;
+                self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+                if self.model.shell_menu_open && (self.client != 0) && (self.session_id.len() == 16) {
+                    params := self.session_params();
+                    self.call_rpc("shells.list", &params);
+                }
+            },
             .Settings => { self.open_settings(false); },
             .Billing => { self.open_settings(true); },
             .Resume => { self.open_resume_picker(); },
@@ -4821,7 +5958,7 @@ impl AppController {
         }
     }
 
-    fn draw_images(&self, out: &mut u8[]) {
+    fn draw_images(&mut self, out: &mut u8[]) {
         mut any := false;
         for slot in &self.model.image_slots {
             if slot.item >= self.model.items.len() {
@@ -4871,6 +6008,9 @@ impl AppController {
             }
         }
         if any {
+            if self.img_proto == .Kitty {
+                self.kitty_drawn = true;
+            }
             out.append("\x1b8\x1b[?2026l");
         }
     }
@@ -4953,8 +6093,9 @@ impl AppController {
             self.model.team.clear();
             for k in nodes.len() {
                 n := nodes.get(k);
-                self.model.team.push(tui_widgets::TeamRow { id: n.agent_id().copy(), name: n.name_bytes().copy(), model: n.model_bytes().copy(), state: n.state().u16(), summary: n.summary_bytes().copy() });
+                self.model.team.push(tui_widgets::TeamRow::basic(n.agent_id().copy(), n.name_bytes().copy(), n.model_bytes().copy(), n.state().u16(), n.summary_bytes().copy()));
             }
+            self.model.team_rows = tui_widgets::build_visible_team_rows(&self.model);
             self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_OVERLAY);
             return;
         }
@@ -5199,17 +6340,23 @@ impl AppController {
             m := decode_message(.SubagentTreeDelta, capnp) ?? return;
             {
                 d := borg_proto::SubagentTreeDelta::root(&m);
-                if d.session_id() != self.session_id {
+                if (d.session_id() != self.session_id) && ((self.root_session_id.len() != 16) || (d.session_id() != self.root_session_id)) {
                     return;
                 }
                 ups := d.upserts();
                 for k in ups.len() {
                     n := ups.get(k);
-                    row := tui_widgets::TeamRow { id: n.agent_id().copy(), name: n.name_bytes().copy(), model: n.model_bytes().copy(), state: n.state().u16(), summary: n.summary_bytes().copy() };
+                    row := tui_widgets::TeamRow::basic(n.agent_id().copy(), n.name_bytes().copy(), n.model_bytes().copy(), n.state().u16(), n.summary_bytes().copy());
                     mut found := false;
                     for j in self.model.team.len() {
                         if self.model.team[j].id == row.id {
-                            self.model.team[j] = tui_widgets::TeamRow { id: row.id.copy(), name: row.name.copy(), model: row.model.copy(), state: row.state, summary: row.summary.copy() };
+                            self.model.team[j].name = row.name.copy();
+                            if row.model.len() != 0 {
+                                self.model.team[j].model = row.model.copy();
+                            }
+                            self.model.team[j].state = row.state;
+                            self.model.team[j].summary = row.summary.copy();
+                            self.model.team[j].waiting = row.waiting;
                             found = true;
                         }
                     }
@@ -5229,6 +6376,7 @@ impl AppController {
                         }
                     }
                 }
+                self.model.team_rows = tui_widgets::build_visible_team_rows(&self.model);
                 self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_OVERLAY);
             }
         }
@@ -5248,6 +6396,10 @@ impl AppController {
             self.pending_create.clear();
             if (ev.ack_status != borg_proto::ACK_STATUS_REJECTED.u32()) && (ev.result_id.len() == 16) && (ev.result_id != u8[0; 16]) {
                 self.session_id = ev.result_id.copy();
+                self.root_session_id = ev.result_id.copy();
+                self.director_session_id = ev.result_id.copy();
+                self.director_path = "/root".bytes().copy();
+                self.model.director_session_id = ev.result_id.copy();
                 self.subscribe = ev.result_id.copy();
                 text := self.pending_prompt.replace(u8[]);
                 if text.len() != 0 {
@@ -5380,6 +6532,7 @@ impl AppController {
         self.now_ms = now_ms;
         self.model.now_ms = now_ms;
         self.model.wall_ms = self.wall_ms();
+        self.step_git_jobs(now_ms);
         if self.wheel.is_active() {
             n := self.wheel.step();
             self.apply_scroll(n);
@@ -5423,7 +6576,13 @@ impl AppController {
         self.grid.render(out);
         if (out.len() != start) || img_redraw {
             self.img_dirty = false;
-            if self.model.image_slots.len() != 0 {
+            (otag, _) := tui_widgets::top_overlay(&self.state);
+            overlay_blocks := (otag != 0) || self.model.team_hover_open || self.model.watch_menu_open || self.model.shell_menu_open || self.model.popup_open();
+            if (self.img_proto == .Kitty) && self.kitty_drawn {
+                out.append("\x1b_Ga=d,d=a,q=2\x1b\\");
+                self.kitty_drawn = false;
+            }
+            if !overlay_blocks && (self.model.image_slots.len() != 0) {
                 self.draw_images(out);
             }
         }
@@ -5489,6 +6648,9 @@ impl AppController {
         }
         if self.draft_due_ms != 0 {
             due = due.min(self.draft_due_ms);
+        }
+        if self.git_jobs.len() != 0 {
+            due = due.min(now_ms + 50);
         }
         // The launch logo's next glitch frame, or its next pass.
         if (self.model.items.len() == 0) && self.model.settings.values.animations && (self.model.splash_ms != 0) {
@@ -6729,7 +7891,7 @@ pub fn run(opts: RunOptions) -> i32 {
     }
     size := tty_size();
     mut app := AppController::new(size.cols, size.rows);
-    app.img_proto = tui_widgets::detect_image_protocol(&env_or("BORG_IMAGE_PROTOCOL"), &env_or("TERM"), &env_or("TERM_PROGRAM"));
+    app.img_proto = detect_image_protocol_with_env(&env_or("BORG_IMAGE_PROTOCOL"), &env_or("TERM"), &env_or("TERM_PROGRAM"), &env_or("GHOSTTY_RESOURCES_DIR"), &env_or("KITTY_WINDOW_ID"), &env_or("WEZTERM_PANE"));
     app.tmux = env_or("TMUX").len() != 0;
     app.model.cwd = opts.cwd.copy();
     app.model.home = home();

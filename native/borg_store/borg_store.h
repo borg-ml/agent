@@ -140,6 +140,8 @@ BORG_STORE_API int32_t borg_store_open(const char *db_path, const char *search_d
 BORG_STORE_API void borg_store_close(BorgStore *st);
 BORG_STORE_API const char *borg_store_strerror(int32_t code);
 BORG_STORE_API int32_t borg_store_stats(BorgStore *st, BorgStoreStats *out);
+/* Returns 1 when the store opened :memory: or failed over to memory-only due to disk full/DB writer error. */
+BORG_STORE_API int32_t borg_store_is_degraded(const BorgStore *st);
 
 /* ---- Sessions (every mutation bumps the host-wide monotonic catalog_seq) ------------- */
 BORG_STORE_API int32_t borg_store_upsert_session(BorgStore *st, const char *session_id,

@@ -380,10 +380,26 @@ typedef struct {
     bool sync_init;
 } Pool;
 
+typedef struct MemBlob {
+    char sha[65];
+    uint8_t *data;
+    size_t len;
+    struct MemBlob *next;
+} MemBlob;
+
+static _Atomic uint64_t g_mem_store_seq = 0;
+
 struct BorgStore {
     char *db_path;
     char *search_path;
     char *blob_dir;
+    atomic_bool memory_only;
+    bool started_memory_only;
+    atomic_bool mem_blobs_active;
+    atomic_bool degraded_disk_full;
+    pthread_mutex_t mem_blob_mu;
+    bool mem_blob_init;
+    MemBlob *mem_blobs;
 
     sqlite3 *wdb;
     sqlite3_stmt *wstmt[W_COUNT];
@@ -508,14 +524,16 @@ static int32_t exec_sql(BorgStore *st, sqlite3 *db, const char *sql) {
 }
 
 static int32_t apply_common_pragmas(BorgStore *st, sqlite3 *db) {
-    int32_t e = exec_sql(st, db,
-                         "PRAGMA busy_timeout=5000;PRAGMA temp_store=MEMORY;"
-                         "PRAGMA mmap_size=268435456;PRAGMA cache_size=-65536;");
-    return e;
+    const char *sql = atomic_load(&st->memory_only)
+                          ? "PRAGMA busy_timeout=5000;PRAGMA temp_store=MEMORY;PRAGMA cache_size=-16384;"
+                          : "PRAGMA busy_timeout=5000;PRAGMA temp_store=MEMORY;"
+                            "PRAGMA mmap_size=268435456;PRAGMA cache_size=-65536;";
+    return exec_sql(st, db, sql);
 }
 
 static int32_t open_db(BorgStore *st, const char *path, int flags, sqlite3 **out) {
-    int rc = sqlite3_open_v2(path, out, flags | SQLITE_OPEN_NOMUTEX, NULL);
+    int open_flags = flags | SQLITE_OPEN_NOMUTEX | (atomic_load(&st->memory_only) ? SQLITE_OPEN_URI : 0);
+    int rc = sqlite3_open_v2(path, out, open_flags, NULL);
     if (rc != SQLITE_OK) return map_rc(st, rc);
     sqlite3_extended_result_codes(*out, 0);
     return apply_common_pragmas(st, *out);
@@ -771,8 +789,12 @@ static int32_t pool_open(BorgStore *st, Pool *p, const char *path, int n, const 
     for (int i = 0; i < n; i++) {
         p->conns[i].stmts = calloc((size_t)nsql, sizeof(sqlite3_stmt *));
         if (!p->conns[i].stmts) return BORG_ERR_NOMEM;
-        int32_t e = open_db(st, path, SQLITE_OPEN_READONLY, &p->conns[i].db);
-        if (e == BORG_OK) e = exec_sql(st, p->conns[i].db, "PRAGMA query_only=ON;");
+        int rflags = atomic_load(&st->memory_only) ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY;
+        int32_t e = open_db(st, path, rflags, &p->conns[i].db);
+        if (e == BORG_OK && atomic_load(&st->memory_only))
+            e = exec_sql(st, p->conns[i].db, "PRAGMA read_uncommitted=ON;PRAGMA query_only=ON;");
+        else if (e == BORG_OK)
+            e = exec_sql(st, p->conns[i].db, "PRAGMA query_only=ON;");
         if (e == BORG_OK && journal &&
             sqlite3_create_function(p->conns[i].db, "borg_proc_alive", 3, SQLITE_UTF8, NULL,
                                     sql_proc_alive, NULL, NULL) != SQLITE_OK)
@@ -787,42 +809,188 @@ static int32_t pool_open(BorgStore *st, Pool *p, const char *path, int n, const 
 /* Group-commit writer                                                                  */
 
 static int32_t set_sync(BorgStore *st, bool full) {
-    if (st->sync_full == full) return BORG_OK;
+    if (atomic_load(&st->memory_only) || st->sync_full == full) return BORG_OK;
     int32_t e = exec_sql(st, st->wdb, full ? "PRAGMA synchronous=FULL;" : "PRAGMA synchronous=NORMAL;");
     if (e == BORG_OK) st->sync_full = full;
     return e;
 }
 
+static bool wdb_err_is_disk_full(sqlite3 *db) {
+    if (!db) return false;
+    int base = sqlite3_errcode(db) & 0xff;
+    return base == SQLITE_FULL || base == SQLITE_IOERR || base == SQLITE_READONLY ||
+           base == SQLITE_NOLFS || base == SQLITE_CANTOPEN;
+}
+
+/* Live writer-thread failover from a full/unwritable on-disk journal.db to a private shared-cache
+ * :memory: SQLite DB, preserving all readable tables via SQLite's read-only online backup API. */
+static int32_t store_failover_to_memory(BorgStore *st) {
+    if (atomic_load(&st->memory_only)) return BORG_ERR_IO;
+    uint64_t id = atomic_fetch_add(&g_mem_store_seq, 1) + 1;
+    char juri[96];
+    snprintf(juri, sizeof juri, "file:borg_mem_j_%llu?mode=memory&cache=shared", (unsigned long long)id);
+
+    sqlite3 *mem_db = NULL;
+    if (sqlite3_open_v2(juri, &mem_db,
+                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX,
+                        NULL) != SQLITE_OK) {
+        if (mem_db) sqlite3_close(mem_db);
+        return BORG_ERR_NOMEM;
+    }
+    sqlite3_extended_result_codes(mem_db, 0);
+    (void)sqlite3_exec(st->wdb, "ROLLBACK;", NULL, NULL, NULL);
+
+    /* Copy all readable tables/rows from the full on-disk DB into memory (pure read-only on source). */
+    bool copied = false;
+    sqlite3_backup *bk = sqlite3_backup_init(mem_db, "main", st->wdb, "main");
+    if (bk) {
+        int brc = sqlite3_backup_step(bk, -1);
+        int frc = sqlite3_backup_finish(bk);
+        copied = (brc == SQLITE_DONE && frc == SQLITE_OK);
+    }
+    if (sqlite3_exec(mem_db,
+                     "PRAGMA busy_timeout=5000;PRAGMA temp_store=MEMORY;PRAGMA cache_size=-16384;"
+                     "PRAGMA journal_mode=MEMORY;PRAGMA synchronous=OFF;PRAGMA foreign_keys=ON;",
+                     NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_close(mem_db);
+        return BORG_ERR_SQLITE;
+    }
+    if (!copied && sqlite3_exec(mem_db, JOURNAL_SCHEMA, NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_close(mem_db);
+        return BORG_ERR_SQLITE;
+    }
+
+    sqlite3_stmt *nwstmt[W_COUNT] = {0};
+    for (int i = 0; i < W_COUNT; i++) {
+        if (sqlite3_prepare_v3(mem_db, WRITER_SQL[i], -1, SQLITE_PREPARE_PERSISTENT, &nwstmt[i], NULL) !=
+            SQLITE_OK) {
+            for (int j = 0; j < i; j++) sqlite3_finalize(nwstmt[j]);
+            sqlite3_close(mem_db);
+            return BORG_ERR_SQLITE;
+        }
+    }
+
+    /* Acquire every journal reader slot so no concurrent reader touches jpool while we swap DBs. */
+    int nreaders = st->jpool.n;
+    int held[MAX_READERS];
+    for (int i = 0; i < nreaders; i++) held[i] = pool_acquire(&st->jpool);
+
+    sqlite3 *new_readers[MAX_READERS] = {0};
+    bool readers_ok = true;
+    for (int i = 0; i < nreaders; i++) {
+        if (sqlite3_open_v2(juri, &new_readers[i],
+                            SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX, NULL) != SQLITE_OK ||
+            sqlite3_exec(new_readers[i],
+                         "PRAGMA busy_timeout=5000;PRAGMA temp_store=MEMORY;PRAGMA cache_size=-16384;"
+                         "PRAGMA read_uncommitted=ON;PRAGMA query_only=ON;",
+                         NULL, NULL, NULL) != SQLITE_OK ||
+            sqlite3_create_function(new_readers[i], "borg_proc_alive", 3, SQLITE_UTF8, NULL, sql_proc_alive,
+                                    NULL, NULL) != SQLITE_OK) {
+            readers_ok = false;
+            break;
+        }
+        sqlite3_extended_result_codes(new_readers[i], 0);
+    }
+    if (!readers_ok) {
+        for (int i = 0; i < nreaders; i++) {
+            if (new_readers[i]) sqlite3_close(new_readers[i]);
+            pool_release(&st->jpool, held[i]);
+        }
+        for (int i = 0; i < W_COUNT; i++) sqlite3_finalize(nwstmt[i]);
+        sqlite3_close(mem_db);
+        return BORG_ERR_SQLITE;
+    }
+
+    for (int i = 0; i < nreaders; i++) {
+        PoolConn *c = &st->jpool.conns[i];
+        if (c->stmts) {
+            for (int j = 0; j < st->jpool.nsql; j++) {
+                sqlite3_finalize(c->stmts[j]);
+                c->stmts[j] = NULL;
+            }
+        }
+        sqlite3_close(c->db);
+        c->db = new_readers[i];
+    }
+    for (int i = 0; i < nreaders; i++) pool_release(&st->jpool, held[i]);
+
+    for (int i = 0; i < W_COUNT; i++) {
+        sqlite3_finalize(st->wstmt[i]);
+        st->wstmt[i] = nwstmt[i];
+    }
+    sqlite3_close(st->wdb);
+    st->wdb = mem_db;
+    st->sync_full = false;
+    char *njuri = strdup(juri);
+    if (njuri) {
+        free(st->db_path);
+        st->db_path = njuri;
+    }
+    atomic_store(&st->memory_only, true);
+    atomic_store(&st->mem_blobs_active, true);
+    atomic_store(&st->degraded_disk_full, true);
+    return BORG_OK;
+}
+
 static void process_batch(BorgStore *st, Req **batch, size_t n) {
     bool barrier = false;
     for (size_t i = 0; i < n; i++) barrier |= batch[i]->barrier != 0;
-    int32_t e = set_sync(st, barrier);
-    if (e == BORG_OK) e = run(st, ws(st, W_BEGIN));
-    if (e != BORG_OK) {
-        for (size_t i = 0; i < n; i++) batch[i]->err = e;
-    } else {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        for (size_t i = 0; i < n; i++) batch[i]->err = BORG_OK;
+        int32_t e = set_sync(st, barrier);
+        if (e == BORG_OK) e = run(st, ws(st, W_BEGIN));
+        if (e != BORG_OK) {
+            if (attempt == 0 && !atomic_load(&st->memory_only) && wdb_err_is_disk_full(st->wdb) &&
+                store_failover_to_memory(st) == BORG_OK)
+                continue;
+            for (size_t i = 0; i < n; i++) batch[i]->err = e;
+            break;
+        }
+        bool need_failover = false;
         for (size_t i = 0; i < n; i++) {
             Req *r = batch[i];
             r->err = run(st, ws(st, W_SAVEPOINT));
-            if (r->err != BORG_OK) continue;
+            if (r->err != BORG_OK) {
+                if (!atomic_load(&st->memory_only) && wdb_err_is_disk_full(st->wdb)) {
+                    need_failover = true;
+                    break;
+                }
+                continue;
+            }
             r->err = r->fn(st, r->arg);
-            if (r->err != BORG_OK) run(st, ws(st, W_ROLLBACK_TO));
+            if (r->err != BORG_OK) {
+                if (!atomic_load(&st->memory_only) && wdb_err_is_disk_full(st->wdb)) {
+                    need_failover = true;
+                    break;
+                }
+                run(st, ws(st, W_ROLLBACK_TO));
+            }
             run(st, ws(st, W_RELEASE));
+        }
+        if (need_failover) {
+            run(st, ws(st, W_ROLLBACK));
+            if (attempt == 0 && store_failover_to_memory(st) == BORG_OK) continue;
+            for (size_t i = 0; i < n; i++)
+                if (batch[i]->err == BORG_OK) batch[i]->err = BORG_ERR_IO;
+            break;
         }
         e = run(st, ws(st, W_COMMIT));
         if (e != BORG_OK) {
+            bool df = !atomic_load(&st->memory_only) && wdb_err_is_disk_full(st->wdb);
             run(st, ws(st, W_ROLLBACK));
+            if (attempt == 0 && df && store_failover_to_memory(st) == BORG_OK) continue;
             for (size_t i = 0; i < n; i++)
                 if (batch[i]->err == BORG_OK) batch[i]->err = e;
-        } else {
-            atomic_fetch_add(&st->st_batches, 1);
-            atomic_fetch_add(&st->commits, 1);
-            if (barrier) atomic_fetch_add(&st->st_barrier_batches, 1);
-            uint64_t mb = atomic_load(&st->st_max_batch);
-            if (n > mb) atomic_store(&st->st_max_batch, n);
-            for (size_t i = 0; i < n; i++)
-                if (batch[i]->err == BORG_OK && batch[i]->post) batch[i]->post(st, batch[i]->arg);
+            break;
         }
+        atomic_fetch_add(&st->st_batches, 1);
+        atomic_fetch_add(&st->commits, 1);
+        if (barrier) atomic_fetch_add(&st->st_barrier_batches, 1);
+        uint64_t mb = atomic_load(&st->st_max_batch);
+        if (n > mb) atomic_store(&st->st_max_batch, n);
+        for (size_t i = 0; i < n; i++)
+            if (batch[i]->err == BORG_OK && batch[i]->post) batch[i]->post(st, batch[i]->arg);
+        break;
     }
     atomic_fetch_add(&st->st_ops, n);
     for (size_t i = 0; i < n; i++) {
@@ -1250,12 +1418,13 @@ typedef struct {
     char alt_path[PATH_MAX];
     uint64_t raw, stored, refs;
     int codec;
+    bool in_mem;
 } BlobArg;
 
 static int32_t op_blob_put(BorgStore *st, void *arg) {
     BlobArg *a = arg;
     /* A concurrent unref may have removed the file after the caller's existence check. */
-    if (access(a->path, F_OK) != 0) return BORG_RETRY_INTERNAL;
+    if (!atomic_load(&st->memory_only) && !a->in_mem && access(a->path, F_OK) != 0) return BORG_RETRY_INTERNAL;
     sqlite3_stmt *s = ws(st, W_BLOB_PUT);
     bind_text(s, 1, a->sha);
     bind_i64(s, 2, (int64_t)a->raw);
@@ -1298,8 +1467,25 @@ static void post_blob_unref(BorgStore *st, void *arg) {
         return;
     }
     if (e != BORG_ERR_NOT_FOUND) return;
-    unlink(a->path);
-    unlink(a->alt_path);
+    if (atomic_load(&st->mem_blobs_active)) {
+        pthread_mutex_lock(&st->mem_blob_mu);
+        MemBlob **pp = &st->mem_blobs;
+        while (*pp) {
+            if (strcmp((*pp)->sha, a->sha) == 0) {
+                MemBlob *dead = *pp;
+                *pp = dead->next;
+                free(dead->data);
+                free(dead);
+                break;
+            }
+            pp = &(*pp)->next;
+        }
+        pthread_mutex_unlock(&st->mem_blob_mu);
+    }
+    if (!atomic_load(&st->memory_only)) {
+        unlink(a->path);
+        unlink(a->alt_path);
+    }
 }
 
 typedef struct {
@@ -1436,6 +1622,7 @@ static void *ckpt_main(void *arg) {
         deadline_after(&dl, 100);
         pthread_cond_timedwait(&st->ckpt_cv, &st->bg_mu, &dl);
         if (atomic_load(&st->bg_stop)) break;
+        if (atomic_load(&st->memory_only)) continue;
         uint64_t commits = atomic_load(&st->commits);
         uint64_t frames = atomic_load(&st->wal_frames);
         /* WAL growth since the last checkpoint (the WAL restarts from 0 after a reset). Active
@@ -1569,6 +1756,7 @@ static int32_t fts_index_session(BorgStore *st, const Changed *c) {
 
 /* One tailer pass. Returns true when more changed sessions are likely pending. */
 static bool fts_pass(BorgStore *st) {
+    if (atomic_load(&st->memory_only) && !st->started_memory_only) return false;
     uint64_t cursor;
     pthread_mutex_lock(&st->bg_mu);
     cursor = st->fts_cursor;
@@ -1696,6 +1884,17 @@ static void store_destroy(BorgStore *st) {
         pthread_cond_destroy(&st->fts_cv);
         pthread_cond_destroy(&st->fts_done_cv);
     }
+    if (st->mem_blob_init) {
+        MemBlob *cur = st->mem_blobs;
+        while (cur) {
+            MemBlob *next = cur->next;
+            free(cur->data);
+            free(cur);
+            cur = next;
+        }
+        st->mem_blobs = NULL;
+        pthread_mutex_destroy(&st->mem_blob_mu);
+    }
     free(st->db_path);
     free(st->search_path);
     free(st->blob_dir);
@@ -1713,15 +1912,21 @@ static int32_t store_init(BorgStore *st, int readers) {
     cond_init_mono(&st->fts_done_cv);
     st->bg_init = true;
 
-    if (mkdir_p(st->blob_dir) != 0) return BORG_ERR_IO;
+    if (pthread_mutex_init(&st->mem_blob_mu, NULL) != 0) return BORG_ERR_NOMEM;
+    st->mem_blob_init = true;
+    bool mem = atomic_load(&st->memory_only);
+    if (!mem && mkdir_p(st->blob_dir) != 0) return BORG_ERR_IO;
 
-    /* Writer connection: owns schema, WAL mode and all writes. */
+    /* Writer connection: owns schema, WAL mode (or memory journal) and all writes. */
     int32_t e = open_db(st, st->db_path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &st->wdb);
-    if (e == BORG_OK)
-        e = exec_sql(st, st->wdb,
-                     "PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL;"
-                     "PRAGMA wal_autocheckpoint=0;PRAGMA journal_size_limit=67108864;"
-                     "PRAGMA foreign_keys=ON;");
+    if (e == BORG_OK) {
+        const char *pragmas =
+            mem ? "PRAGMA journal_mode=MEMORY;PRAGMA synchronous=OFF;PRAGMA foreign_keys=ON;"
+                : "PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL;"
+                  "PRAGMA wal_autocheckpoint=0;PRAGMA journal_size_limit=67108864;"
+                  "PRAGMA foreign_keys=ON;";
+        e = exec_sql(st, st->wdb, pragmas);
+    }
     if (e == BORG_OK) e = exec_sql(st, st->wdb, JOURNAL_SCHEMA);
     for (int i = 0; e == BORG_OK && i < W_COUNT; i++) {
         int rc = sqlite3_prepare_v3(st->wdb, WRITER_SQL[i], -1, SQLITE_PREPARE_PERSISTENT,
@@ -1738,16 +1943,19 @@ static int32_t store_init(BorgStore *st, int readers) {
     if (sqlite3_prepare_v2(st->wdb, "PRAGMA page_size", -1, &q, NULL) != SQLITE_OK) return BORG_ERR_SQLITE;
     st->page_size = sqlite3_step(q) == SQLITE_ROW ? sqlite3_column_int64(q, 0) : 4096;
     sqlite3_finalize(q);
-    sqlite3_wal_hook(st->wdb, wal_hook, st);
-
-    if ((e = open_db(st, st->db_path, SQLITE_OPEN_READWRITE, &st->ckpt_db)) != BORG_OK) return e;
+    if (!mem) {
+        sqlite3_wal_hook(st->wdb, wal_hook, st);
+        if ((e = open_db(st, st->db_path, SQLITE_OPEN_READWRITE, &st->ckpt_db)) != BORG_OK) return e;
+    }
     if ((e = pool_open(st, &st->jpool, st->db_path, readers, READER_SQL, R_COUNT, true)) != BORG_OK)
         return e;
 
     /* search.db: written only by the tailer thread. */
     e = open_db(st, st->search_path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &st->fts_db);
     if (e == BORG_OK)
-        e = exec_sql(st, st->fts_db, "PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL;");
+        e = exec_sql(st, st->fts_db,
+                     mem ? "PRAGMA journal_mode=MEMORY;PRAGMA synchronous=OFF;"
+                         : "PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL;");
     if (e == BORG_OK) e = exec_sql(st, st->fts_db, SEARCH_SCHEMA);
     for (int i = 0; e == BORG_OK && i < F_COUNT; i++) {
         int rc = sqlite3_prepare_v3(st->fts_db, FTS_SQL[i], -1, SQLITE_PREPARE_PERSISTENT,
@@ -1772,8 +1980,10 @@ static int32_t store_init(BorgStore *st, int readers) {
 
     if (pthread_create(&st->writer_tid, NULL, writer_main, st) != 0) return BORG_ERR_NOMEM;
     st->writer_started = true;
-    if (pthread_create(&st->ckpt_tid, NULL, ckpt_main, st) != 0) return BORG_ERR_NOMEM;
-    st->ckpt_started = true;
+    if (!mem) {
+        if (pthread_create(&st->ckpt_tid, NULL, ckpt_main, st) != 0) return BORG_ERR_NOMEM;
+        st->ckpt_started = true;
+    }
     if (pthread_create(&st->fts_tid, NULL, fts_main, st) != 0) return BORG_ERR_NOMEM;
     st->fts_started = true;
     return BORG_OK;
@@ -1789,16 +1999,31 @@ int32_t borg_store_open(const char *db_path, const char *search_db_path, const c
                         int32_t reader_count, BorgStore **out_store) {
     if (!out_store) return BORG_ERR_INVALID;
     *out_store = NULL;
+    bool mem = valid_text(db_path) && strcmp(db_path, ":memory:") == 0;
     if (!valid_text(db_path) || !valid_text(search_db_path) || !valid_text(blob_dir) ||
-        reader_count > MAX_READERS || strcmp(db_path, search_db_path) == 0)
+        reader_count > MAX_READERS || (!mem && strcmp(db_path, search_db_path) == 0))
         return BORG_ERR_INVALID;
-    if (reader_count <= 0) reader_count = 8;
+    if (reader_count <= 0) reader_count = mem ? 2 : 8;
     pthread_once(&g_sqlite_tuned, tune_sqlite);
     BorgStore *st = calloc(1, sizeof *st);
     if (!st) return BORG_ERR_NOMEM;
-    st->db_path = strdup(db_path);
-    st->search_path = strdup(search_db_path);
-    st->blob_dir = strdup(blob_dir);
+    if (mem) {
+        uint64_t id = atomic_fetch_add(&g_mem_store_seq, 1) + 1;
+        char juri[96], suri[96];
+        snprintf(juri, sizeof juri, "file:borg_mem_j_%llu?mode=memory&cache=shared", (unsigned long long)id);
+        snprintf(suri, sizeof suri, "file:borg_mem_s_%llu?mode=memory&cache=shared", (unsigned long long)id);
+        atomic_store(&st->memory_only, true);
+        st->started_memory_only = true;
+        atomic_store(&st->mem_blobs_active, true);
+        atomic_store(&st->degraded_disk_full, true);
+        st->db_path = strdup(juri);
+        st->search_path = strdup(suri);
+        st->blob_dir = strdup(":memory:");
+    } else {
+        st->db_path = strdup(db_path);
+        st->search_path = strdup(search_db_path);
+        st->blob_dir = strdup(blob_dir);
+    }
     int32_t e = (st->db_path && st->search_path && st->blob_dir) ? store_init(st, reader_count)
                                                                  : BORG_ERR_NOMEM;
     if (e != BORG_OK) {
@@ -1849,6 +2074,11 @@ int32_t borg_store_stats(BorgStore *st, BorgStoreStats *out) {
     out->fts_catalog_cursor = st->fts_cursor;
     pthread_mutex_unlock(&st->bg_mu);
     return BORG_OK;
+}
+
+int32_t borg_store_is_degraded(const BorgStore *st) {
+    if (!st) return 0;
+    return atomic_load(&st->degraded_disk_full) ? 1 : 0;
 }
 
 static void fill_result(BorgCommitResult *out, uint64_t seq, int32_t status, bool dup) {
@@ -2303,53 +2533,126 @@ int32_t borg_store_put_blob(BorgStore *st, const uint8_t *data, size_t len, cons
     char sha[65];
     int32_t e = sha256_hex(data, len, sha);
     if (e != BORG_OK) return e;
-    for (int attempt = 0; attempt < 4; attempt++) {
-        BlobArg a = {.sha = sha, .media = media_type, .raw = len};
-        if ((e = blob_paths(st, sha, a.path, a.alt_path, true)) != BORG_OK) return e;
-        struct stat sb;
-        if (stat(a.path, &sb) == 0) {
-            a.codec = BORG_CODEC_ZSTD;
-            a.stored = (uint64_t)sb.st_size;
-        } else if (stat(a.alt_path, &sb) == 0) {
-            a.codec = BORG_CODEC_RAW;
-            a.stored = (uint64_t)sb.st_size;
-        } else {
-            uint8_t *z = NULL;
-            size_t zn = 0;
-            if (!precompressed_media(media_type)) {
-                size_t bound = ZSTD_compressBound(len);
-                z = malloc(bound ? bound : 1);
-                if (!z) return BORG_ERR_NOMEM;
-                zn = ZSTD_compress(z, bound, data ? (const void *)data : "", len, ZSTD_LEVEL);
-                if (ZSTD_isError(zn) || zn >= len) { /* incompressible: keep raw */
-                    free(z);
-                    z = NULL;
+    bool store_in_mem = atomic_load(&st->memory_only);
+    if (!store_in_mem) {
+        for (int attempt = 0; attempt < 4; attempt++) {
+            BlobArg a = {.sha = sha, .media = media_type, .raw = len};
+            if ((e = blob_paths(st, sha, a.path, a.alt_path, true)) != BORG_OK) {
+                if (e == BORG_ERR_IO && (errno == ENOSPC || errno == EROFS || errno == EDQUOT || errno == EACCES)) {
+                    store_in_mem = true;
+                    break;
+                }
+                return e;
+            }
+            struct stat sb;
+            if (stat(a.path, &sb) == 0) {
+                a.codec = BORG_CODEC_ZSTD;
+                a.stored = (uint64_t)sb.st_size;
+            } else if (stat(a.alt_path, &sb) == 0) {
+                a.codec = BORG_CODEC_RAW;
+                a.stored = (uint64_t)sb.st_size;
+            } else {
+                uint8_t *z = NULL;
+                size_t zn = 0;
+                if (!precompressed_media(media_type)) {
+                    size_t bound = ZSTD_compressBound(len);
+                    z = malloc(bound ? bound : 1);
+                    if (!z) return BORG_ERR_NOMEM;
+                    zn = ZSTD_compress(z, bound, data ? (const void *)data : "", len, ZSTD_LEVEL);
+                    if (ZSTD_isError(zn) || zn >= len) { /* incompressible: keep raw */
+                        free(z);
+                        z = NULL;
+                    }
+                }
+                a.codec = z ? BORG_CODEC_ZSTD : BORG_CODEC_RAW;
+                a.stored = z ? zn : len;
+                e = write_atomic(z ? a.path : a.alt_path, z ? (const void *)z : (const void *)data,
+                                 (size_t)a.stored, 0600);
+                int werr = errno;
+                free(z);
+                if (e != BORG_OK) {
+                    if (e == BORG_ERR_IO && (werr == ENOSPC || werr == EROFS || werr == EDQUOT || werr == EACCES || werr == EFBIG)) {
+                        store_in_mem = true;
+                        break;
+                    }
+                    return e;
                 }
             }
-            a.codec = z ? BORG_CODEC_ZSTD : BORG_CODEC_RAW;
-            a.stored = z ? zn : len;
-            e = write_atomic(z ? a.path : a.alt_path, z ? (const void *)z : (const void *)data,
-                             (size_t)a.stored, 0600);
-            free(z);
-            if (e != BORG_OK) return e;
+            if (a.codec == BORG_CODEC_RAW) { /* op_blob_put checks a.path */
+                char tmp[PATH_MAX];
+                memcpy(tmp, a.path, PATH_MAX);
+                memcpy(a.path, a.alt_path, PATH_MAX);
+                memcpy(a.alt_path, tmp, PATH_MAX);
+            }
+            e = submit(st, op_blob_put, NULL, &a, 0);
+            if (e == BORG_RETRY_INTERNAL) continue;
+            if (e == BORG_OK) memcpy(out_sha256, sha, 65);
+            return e;
         }
-        if (a.codec == BORG_CODEC_RAW) { /* op_blob_put checks a.path */
-            char tmp[PATH_MAX];
-            memcpy(tmp, a.path, PATH_MAX);
-            memcpy(a.path, a.alt_path, PATH_MAX);
-            memcpy(a.alt_path, tmp, PATH_MAX);
-        }
-        e = submit(st, op_blob_put, NULL, &a, 0);
-        if (e == BORG_RETRY_INTERNAL) continue;
-        if (e == BORG_OK) memcpy(out_sha256, sha, 65);
-        return e;
+        if (!store_in_mem) return BORG_ERR_IO;
     }
-    return BORG_ERR_IO;
+    pthread_mutex_lock(&st->mem_blob_mu);
+    bool exists = false;
+    for (MemBlob *b = st->mem_blobs; b; b = b->next) {
+        if (strcmp(b->sha, sha) == 0) {
+            exists = true;
+            break;
+        }
+    }
+    if (!exists) {
+        MemBlob *nb = calloc(1, sizeof *nb);
+        if (!nb) {
+            pthread_mutex_unlock(&st->mem_blob_mu);
+            return BORG_ERR_NOMEM;
+        }
+        if (len) {
+            nb->data = malloc(len);
+            if (!nb->data) {
+                free(nb);
+                pthread_mutex_unlock(&st->mem_blob_mu);
+                return BORG_ERR_NOMEM;
+            }
+            memcpy(nb->data, data, len);
+        }
+        memcpy(nb->sha, sha, 65);
+        nb->len = len;
+        nb->next = st->mem_blobs;
+        st->mem_blobs = nb;
+    }
+    pthread_mutex_unlock(&st->mem_blob_mu);
+    atomic_store(&st->mem_blobs_active, true);
+    atomic_store(&st->degraded_disk_full, true);
+    BlobArg a = {.sha = sha, .media = media_type, .raw = len, .stored = len, .codec = BORG_CODEC_RAW, .in_mem = true};
+    e = submit(st, op_blob_put, NULL, &a, 0);
+    if (e == BORG_OK) memcpy(out_sha256, sha, 65);
+    return e;
 }
 
 int32_t borg_store_get_blob(BorgStore *st, const char *sha256, uint8_t *out_buf, size_t out_cap,
                             size_t *out_len) {
     if (!st || !valid_sha_hex(sha256) || !out_len || (!out_buf && out_cap)) return BORG_ERR_INVALID;
+    if (atomic_load(&st->mem_blobs_active)) {
+        pthread_mutex_lock(&st->mem_blob_mu);
+        MemBlob *found = NULL;
+        for (MemBlob *b = st->mem_blobs; b; b = b->next) {
+            if (strcmp(b->sha, sha256) == 0) {
+                found = b;
+                break;
+            }
+        }
+        if (found) {
+            *out_len = found->len;
+            if (found->len > out_cap) {
+                pthread_mutex_unlock(&st->mem_blob_mu);
+                return BORG_ERR_BUFFER_TOO_SMALL;
+            }
+            if (found->len) memcpy(out_buf, found->data, found->len);
+            pthread_mutex_unlock(&st->mem_blob_mu);
+            return BORG_OK;
+        }
+        pthread_mutex_unlock(&st->mem_blob_mu);
+        if (st->started_memory_only) return BORG_ERR_NOT_FOUND;
+    }
     char zpath[PATH_MAX], rpath[PATH_MAX];
     int32_t e = blob_paths(st, sha256, zpath, rpath, false);
     if (e != BORG_OK) return e;
@@ -2414,8 +2717,11 @@ int32_t borg_store_blob_info(BorgStore *st, const char *sha256, BorgBlobInfo *ou
 int32_t borg_store_blob_unref(BorgStore *st, const char *sha256, uint64_t *out_ref_count) {
     if (!st || !valid_sha_hex(sha256)) return BORG_ERR_INVALID;
     BlobArg a = {.sha = sha256};
-    int32_t e = blob_paths(st, sha256, a.path, a.alt_path, false);
-    if (e != BORG_OK) return e;
+    int32_t e = BORG_OK;
+    if (!atomic_load(&st->memory_only)) {
+        e = blob_paths(st, sha256, a.path, a.alt_path, false);
+        if (e != BORG_OK) return e;
+    }
     e = submit(st, op_blob_unref, post_blob_unref, &a, 0);
     if (e == BORG_OK && out_ref_count) *out_ref_count = a.refs;
     return e;

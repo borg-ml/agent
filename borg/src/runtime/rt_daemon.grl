@@ -567,9 +567,7 @@ pub fn free_identity(id: u64) {
 }
 
 pub fn load_host_keys(config_dir: &[u8]) -> DaemonError!HostKeys {
-    if !mkdir_p(config_dir) {
-        return derr(f"cannot create {config_dir.text()}".bytes());
-    }
+    _ := mkdir_p(config_dir);
     root_key_path := path_join(config_dir, b"root.key");
     mut root: u64 = 0;
     if let Some(raw) = read_file(&root_key_path) {
@@ -599,11 +597,8 @@ pub fn load_host_keys(config_dir: &[u8]) -> DaemonError!HostKeys {
         }
         mut priv := own(out[..n.val]);
         wipe(&mut out);
-        ok := write_mode(&root_key_path, &priv, MODE_SECRET);
+        _ := write_mode(&root_key_path, &priv, MODE_SECRET);
         wipe(&mut priv);
-        if !ok {
-            return derr(b"cannot write root.key");
-        }
     }
     mut rp := u8[0; 64];
     mut rn := ffi_crypto::SizeOut { val: 0 };
@@ -628,11 +623,8 @@ pub fn load_host_keys(config_dir: &[u8]) -> DaemonError!HostKeys {
             return derr(b"cannot generate the host identity");
         }
         mut priv := identity_private(identity);
-        ok := write_mode(&host_key_path, &priv, MODE_SECRET);
+        _ := write_mode(&host_key_path, &priv, MODE_SECRET);
         wipe(&mut priv);
-        if !ok {
-            return derr(b"cannot write host.key");
-        }
     }
     public := net_tunnel::identity_public(identity);
     write_mode(&path_join(config_dir, b"host.pub"), &public, MODE_PUBLIC);
@@ -1023,7 +1015,13 @@ struct LiveBlock {
     turn: u64,
     block: Block,
     last_seq: u64,
-    open: bool
+    open: bool,
+    mem_only: bool
+}
+
+struct MemBlob {
+    sha: string,
+    data: u8[]
 }
 
 pub struct Approval {
@@ -1732,7 +1730,15 @@ pub struct Daemon {
     update_seen_since_ms: u64,
     update_candidate_ready: bool,
     update_next_check_ms: u64,
-    pub update_ready: bool
+    pub update_ready: bool,
+    // Disk-full resilience: memory-only fallback when journal/blob disk writes fail (ENOSPC/SQLITE_FULL).
+    pub disk_full: bool,
+    pub startup_memory_only: bool,
+    disk_full_notified: u8[][],
+    mem_cmd_seq: u64,
+    mem_cmds: string[],
+    mem_blobs: MemBlob[],
+    mem_blobs_bytes: u64
 }
 
 struct UsageEntry {
@@ -1771,13 +1777,19 @@ fn access_of(mode: tool_registry::PermissionMode) -> u64 {
 }
 
 fn open_ctx_store(dir: &[u8]) -> u64 {
-    mkdir_p(dir);
+    _ := mkdir_p(dir);
     db := cz(&path_join(dir, b"journal.db"));
     search := cz(&path_join(dir, b"search.db"));
     blobs := cz(&path_join(dir, b"blobs"));
     mut st := ffi_store::PtrOut { val: 0 };
     unsafe {
         ffi_store::borg_store_open(db.cstr(), search.cstr(), blobs.cstr(), 2, &mut st);
+    }
+    if st.val == 0 {
+        mem := cz(b":memory:");
+        unsafe {
+            ffi_store::borg_store_open(mem.cstr(), mem.cstr(), mem.cstr(), 2, &mut st);
+        }
     }
     st.val
 }
@@ -1804,13 +1816,19 @@ fn builtin_tool_schemas() -> rt_context::ToolSchema[] {
     t.push(rt_context::ToolSchema { name: "exec".to_string(), description: "Run a shell command in the workspace.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"},\"workdir\":{\"type\":\"string\"}},\"required\":[\"cmd\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "python".to_string(), description: "Run a Code Mode cell in the persistent Python worker.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "web_search".to_string(), description: "Search the web; returns titles, URLs and snippets.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"max_results\":{\"type\":\"integer\"},\"include_domains\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"exclude_domains\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"query\"]}".to_string() });
-    t.push(rt_context::ToolSchema { name: "show_image".to_string(), description: "Display one or more workspace PNG/JPEG images in the human's transcript.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"caption\":{\"type\":\"string\"}},\"required\":[\"paths\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "show_image".to_string(), description: "Display one or more workspace PNG/JPEG/WebP/GIF images in the human's transcript.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"caption\":{\"type\":\"string\"}},\"required\":[\"paths\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "computer_use".to_string(), description: "Drive the private borg-display desktop: capabilities, health, list_windows, launch, screenshot, pointer_move, pointer_click, scroll, drag, key, type_text, clipboard_get, clipboard_set, close_window. Consequential actions wait for the human.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"dx\":{\"type\":\"number\"},\"dy\":{\"type\":\"number\"},\"from_x\":{\"type\":\"number\"},\"from_y\":{\"type\":\"number\"},\"to_x\":{\"type\":\"number\"},\"to_y\":{\"type\":\"number\"},\"button\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"keys\":{\"type\":\"string\"},\"hold_ms\":{\"type\":\"integer\"},\"text\":{\"type\":\"string\"},\"window_id\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"op\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "spawn_agent".to_string(), description: "Start a subagent session under this one with its own turn; its result arrives as a team message.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"task_name\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"}},\"required\":[\"task_name\",\"message\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "scout".to_string(), description: "Start a bounded exploration subagent session under this one.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"task_name\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"}},\"required\":[\"task_name\",\"message\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "list_agents".to_string(), description: "List this team's agents with their paths and phases.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"path_prefix\":{\"type\":\"string\"}}}".to_string() });
     t.push(rt_context::ToolSchema { name: "interrupt_agent".to_string(), description: "Cancel a subagent's running turn.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"}},\"required\":[\"target\"]}".to_string() });
-    t.push(rt_context::ToolSchema { name: "send_message".to_string(), description: "Send a team message to an agent path or session id; wake starts or steers its turn.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"wake\":{\"type\":\"boolean\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"queue\",\"steer\"]}},\"required\":[\"target\",\"message\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "send_message".to_string(), description: "Send a team or cross-instance message to an agent path, session id, or participant:<id>; wake starts or steers its turn.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"wake\":{\"type\":\"boolean\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"queue\",\"steer\"]},\"reply_to_message_id\":{\"type\":\"string\"}},\"required\":[\"target\",\"message\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "broadcast_team".to_string(), description: "Send a message to every other member of this team; steer delivery wakes recipients.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"queue\",\"steer\"]}},\"required\":[\"message\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "list_unread_team_messages".to_string(), description: "Read (and optionally acknowledge) this session's unread team messages.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"ack\":{\"type\":\"boolean\"}}}".to_string() });
+    t.push(rt_context::ToolSchema { name: "acknowledge_team_message".to_string(), description: "Acknowledge one unread team message by message_id or all unread messages with all=true.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"message_id\":{\"type\":\"string\"},\"all\":{\"type\":\"boolean\"}}}".to_string() });
+    t.push(rt_context::ToolSchema { name: "followup_task".to_string(), description: "Send a wake-on-delivery follow-up task message to an agent path, session id, or participant:<id>.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"queue\",\"steer\"]},\"reply_to_message_id\":{\"type\":\"string\"}},\"required\":[\"target\",\"message\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "list_instances".to_string(), description: "Discover live local and paired remote Borg instances/sessions for cross-instance communication.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"include_exited\":{\"type\":\"boolean\"},\"limit\":{\"type\":\"integer\"}}}".to_string() });
+    t.push(rt_context::ToolSchema { name: "get_message_status".to_string(), description: "Inspect delivery/acknowledgement status and optional reply content of a local or cross-instance message.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"message_id\":{\"type\":\"string\"},\"include_message\":{\"type\":\"boolean\"},\"text_offset_chars\":{\"type\":\"integer\"},\"text_limit_chars\":{\"type\":\"integer\"}},\"required\":[\"message_id\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "get_goal".to_string(), description: "Read this session's durable goal.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
     t.push(rt_context::ToolSchema { name: "create_goal".to_string(), description: "Create this session's durable goal.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"objective\":{\"type\":\"string\"},\"token_budget\":{\"type\":\"integer\"}},\"required\":[\"objective\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "update_goal".to_string(), description: "Mark the goal active, complete or blocked. Resuming a blocked goal needs the human.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\",\"enum\":[\"active\",\"complete\",\"blocked\"]}},\"required\":[\"status\"]}".to_string() });
@@ -1886,42 +1904,67 @@ impl Daemon {
         }
         login := prov_login::LoginManager::new(env_of(&cfg), cfg.provider_base.bytes());
         data := cfg.data_dir.bytes().copy();
-        if !mkdir_p(&data) {
-            return derr(f"cannot create {cfg.data_dir}".bytes());
-        }
+        mut disk_full := !mkdir_p(&data);
         mut lock := ffi_sys::FdOut { val: -1 };
-        lock_path := cz(&path_join(&data, b"borgd.lock"));
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_sys::borg_fs_flock_open(lock_path.cstr(), &mut lock);
-            if rc == 0 {
-                rc = ffi_sys::borg_fs_flock_try(lock.val);
-            }
-        }
-        if rc != 0 {
-            if lock.val >= 0 {
-                unsafe {
-                    ffi_sys::borg_fd_close(lock.val);
+        if !disk_full {
+            lock_path := cz(&path_join(&data, b"borgd.lock"));
+            mut open_rc: i32 = 0;
+            mut try_rc: i32 = 0;
+            unsafe {
+                open_rc = ffi_sys::borg_fs_flock_open(lock_path.cstr(), &mut lock);
+                if open_rc == 0 {
+                    try_rc = ffi_sys::borg_fs_flock_try(lock.val);
                 }
             }
-            return derr(f"another borgd owns {cfg.data_dir} (borgd.lock)".bytes());
-        }
-        store := match DurableStore::open(&data) {
-            s: DurableStore => s,
-            e: BorgError => {
-                unsafe {
-                    ffi_sys::borg_fs_flock_unlock(lock.val);
-                    ffi_sys::borg_fd_close(lock.val);
+            if open_rc != 0 {
+                // Could not open/create lock file (e.g. ENOSPC or read-only filesystem): degrade to memory-only.
+                disk_full = true;
+                lock.val = -1;
+            } else if try_rc != 0 {
+                // Another borgd instance actively holds borgd.lock.
+                if lock.val >= 0 {
+                    unsafe {
+                        ffi_sys::borg_fd_close(lock.val);
+                    }
                 }
-                return berr("open store", &e);
+                return derr(f"another borgd owns {cfg.data_dir} (borgd.lock)".bytes());
+            }
+        }
+        store := if disk_full {
+            match DurableStore::open_memory() {
+                s: DurableStore => s,
+                e: BorgError => {
+                    return berr("open memory store", &e);
+                }
+            }
+        } else {
+            match DurableStore::open(&data) {
+                s: DurableStore => s,
+                e: BorgError => {
+                    disk_full = true;
+                    match DurableStore::open_memory() {
+                        ms: DurableStore => ms,
+                        me: BorgError => {
+                            if lock.val >= 0 {
+                                unsafe {
+                                    ffi_sys::borg_fs_flock_unlock(lock.val);
+                                    ffi_sys::borg_fd_close(lock.val);
+                                }
+                            }
+                            return berr("open store", &me);
+                        }
+                    }
+                }
             }
         };
         keys := match load_host_keys(cfg.config_dir.bytes()) {
             k: HostKeys => k,
             e: DaemonError => {
-                unsafe {
-                    ffi_sys::borg_fs_flock_unlock(lock.val);
-                    ffi_sys::borg_fd_close(lock.val);
+                if lock.val >= 0 {
+                    unsafe {
+                        ffi_sys::borg_fs_flock_unlock(lock.val);
+                        ffi_sys::borg_fd_close(lock.val);
+                    }
                 }
                 return e;
             }
@@ -2007,7 +2050,14 @@ impl Daemon {
             update_seen_since_ms: 0,
             update_candidate_ready: false,
             update_next_check_ms: 0,
-            update_ready: false
+            update_ready: false,
+            disk_full: disk_full,
+            startup_memory_only: disk_full,
+            disk_full_notified: u8[][],
+            mem_cmd_seq: 0,
+            mem_cmds: string[],
+            mem_blobs: MemBlob[],
+            mem_blobs_bytes: 0
         };
         d.init_self_update();
         match d.boot() {
@@ -2093,15 +2143,15 @@ impl Daemon {
         id := net_tunnel::identity_device_id(h);
         free_identity(h);
         cfgdir := self.cfg.config_dir.bytes().copy();
-        mkdir_p(&device_dir(&cfgdir));
+        _ := mkdir_p(&device_dir(&cfgdir));
         if !write_mode(&psk_path(&cfgdir, &id), psk, MODE_SECRET) {
-            return derr(b"cannot write the device PSK");
+            self.disk_full = true;
         }
         dev := KnownDevice { device_id: id.copy(), public: own(public), psk: own(psk), name: name.text(), role: role.text(), push_provider: 0, push_token: u8[], push_app: "".to_string() };
         rec := device_record(&dev, &self.keys.root_pub);
         match self.store.upsert_device(&rec) {
             e: BorgError => {
-                return berr("upsert_device", &e);
+                self.disk_full = true;
             },
             _ => {}
         }
@@ -2143,10 +2193,12 @@ impl Daemon {
             wipe(&mut priv);
             psk = random_bytes(32);
             if !ok || !write_mode(&psk_file, &psk, MODE_SECRET) {
+                self.disk_full = true;
                 free_identity(id);
-                return derr(b"cannot write the local device credentials");
+                wipe(&mut psk);
+                return ();
             }
-            write_mode(&path_join(&cfgdir, b"host.pub"), &self.keys.public, MODE_PUBLIC);
+            _ := write_mode(&path_join(&cfgdir, b"host.pub"), &self.keys.public, MODE_PUBLIC);
         }
         public := net_tunnel::identity_public(id);
         dev_id := net_tunnel::identity_device_id(id);
@@ -2518,26 +2570,65 @@ impl Daemon {
         ct := c.text();
         pt := p.text();
         mt := m.text();
-        match self.store.upsert_session(&sid, None, "/root", &ct, &pt, &mt) {
-            e: BorgError => {
-                return berr("upsert_session", &e);
-            },
-            _ => {}
-        }
-        if title.len() > 0 {
+        mut store_ok := match self.store.upsert_session(&sid, None, "/root", &ct, &pt, &mt) {
+            e: BorgError => false,
+            _ => true
+        };
+        if store_ok && (title.len() > 0) {
             tt := title.text();
             self.store.set_session_title(&sid, &tt, true) ?? 0;
         }
-        info := match self.store.get_session(&sid) {
-            i: rt_durable::SessionInfo => i,
-            e: BorgError => {
-                return berr("get_session", &e);
+        mut mem_fallback := !store_ok;
+        info := if store_ok {
+            match self.store.get_session(&sid) {
+                i: rt_durable::SessionInfo => i,
+                e: BorgError => {
+                    mem_fallback = true;
+                    now := wall_ms().i64();
+                    rt_durable::SessionInfo {
+                        session: sid,
+                        parent: None,
+                        team_path: "/root".to_string(),
+                        cwd: ct.bytes().text(),
+                        provider: pt.bytes().text(),
+                        model: mt.bytes().text(),
+                        phase: "idle".to_string(),
+                        head_seq: Seq(0),
+                        catalog_seq: 0,
+                        snapshot_seq: Seq(0),
+                        title: if title.len() > 0 { title.text() } else { "".to_string() },
+                        title_frozen: title.len() > 0,
+                        created_ms: now,
+                        updated_ms: now
+                    }
+                }
+            }
+        } else {
+            now := wall_ms().i64();
+            rt_durable::SessionInfo {
+                session: sid,
+                parent: None,
+                team_path: "/root".to_string(),
+                cwd: ct.bytes().text(),
+                provider: pt.bytes().text(),
+                model: mt.bytes().text(),
+                phase: "idle".to_string(),
+                head_seq: Seq(0),
+                catalog_seq: 0,
+                snapshot_seq: Seq(0),
+                title: if title.len() > 0 { title.text() } else { "".to_string() },
+                title_frozen: title.len() > 0,
+                created_ms: now,
+                updated_ms: now
             }
         };
         s := self.new_session(&info);
         self.sessions.push(s);
         idx := self.sessions.len() - 1;
         self.broadcast_summary(idx);
+        if mem_fallback || self.disk_full {
+            self.mark_disk_full(Some(idx));
+        }
         idx
     }
 
@@ -3595,7 +3686,7 @@ impl Daemon {
         seq := self.next_seq(si);
         raw := self.sessions[si].raw.copy();
         payload := enc_delta(&raw, id, seq, true, b"", &block) ?? u8[];
-        self.sessions[si].blocks.push(LiveBlock { block_id: id, turn: turn, block: block, last_seq: seq, open: true });
+        self.sessions[si].blocks.push(LiveBlock { block_id: id, turn: turn, block: block, last_seq: seq, open: true, mem_only: false });
         self.to_subscribers(&raw, .RenderBlockDelta, &payload);
         id
     }
@@ -3637,6 +3728,97 @@ impl Daemon {
         self.to_subscribers(&raw, .RenderBlockDelta, &payload);
     }
 
+    pub fn is_disk_full(&self) -> bool {
+        if self.disk_full || self.store.is_degraded() {
+            return true;
+        }
+        if self.ctx_store != 0 {
+            mut d: i32 = 0;
+            unsafe {
+                d = ffi_store::borg_store_is_degraded(self.ctx_store);
+            }
+            if d != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn check_store_degraded(&mut self, si: u64?) {
+        if self.is_disk_full() {
+            self.mark_disk_full(si);
+        }
+    }
+
+    fn mark_disk_full(&mut self, si: u64?) {
+        self.disk_full = true;
+        let Some(idx) = si else {
+            return;
+        };
+        if idx >= self.sessions.len() {
+            return;
+        }
+        raw := self.sessions[idx].raw.copy();
+        for seen in &self.disk_full_notified {
+            if seen[..] == raw[..] {
+                return;
+            }
+        }
+        self.disk_full_notified.push(raw);
+        turn := self.sessions[idx].turn.id;
+        id := self.new_block_id();
+        blk := Block::Notice(borg_types::NoticeBlock {
+            level: borg_proto::NoticeLevel(borg_proto::NOTICE_LEVEL_WARNING),
+            text: "Disk full — persistence paused, running in memory-only mode until space is freed.".to_string(),
+            code: "disk_full".to_string()
+        });
+        seq := self.next_seq(idx);
+        sid := self.sessions[idx].sid;
+        payload := borg_types::encode_commit(&sid, BlockId(id), Seq(seq), TurnId(turn), &blk) ?? u8[];
+        self.sessions[idx].blocks.push(LiveBlock { block_id: id, turn: turn, block: blk, last_seq: seq, open: false, mem_only: true });
+        sraw := self.sessions[idx].raw.copy();
+        self.to_subscribers(&sraw, .RenderBlockCommit, &payload);
+    }
+
+    fn store_put_blob(&mut self, data: &[u8], mime: &str, si: u64?) -> string {
+        match self.store.put_blob(data, mime) {
+            h: string => { return h; },
+            e: BorgError => {
+                _ := e;
+                self.mark_disk_full(si);
+                hex := net_tunnel::hex(&sha256(data)).text();
+                for mb in &self.mem_blobs {
+                    if mb.sha == hex {
+                        return hex;
+                    }
+                }
+                while (self.mem_blobs.len() > 0) && (self.mem_blobs_bytes + data.len() > 67108864) {
+                    old := self.mem_blobs.remove(0);
+                    if self.mem_blobs_bytes >= old.data.len() {
+                        self.mem_blobs_bytes -= old.data.len();
+                    } else {
+                        self.mem_blobs_bytes = 0;
+                    }
+                }
+                self.mem_blobs_bytes += data.len();
+                self.mem_blobs.push(MemBlob { sha: hex.bytes().text(), data: own(data) });
+                return hex;
+            }
+        }
+    }
+
+    fn store_get_blob(&self, hex_id: &str) -> u8[]? {
+        for mb in &self.mem_blobs {
+            if mb.sha == hex_id {
+                return Some(mb.data.copy());
+            }
+        }
+        match self.store.get_blob(hex_id) {
+            b: u8[] => Some(b),
+            e: BorgError => None
+        }
+    }
+
     // Commits a block to the journal and fans out its RenderBlockCommit. Returns the journal seq.
     fn block_commit(&mut self, si: u64, block_id: u64) -> u64 {
         bi := self.live_index(si, block_id) ?? return 0;
@@ -3645,19 +3827,33 @@ impl Daemon {
         }
         turn := self.sessions[si].blocks[bi].turn;
         sid := self.sessions[si].sid;
-        jseq := rt_durable::commit_block(&self.store, &sid, TurnId(turn), BlockId(block_id), &self.sessions[si].blocks[bi].block) ?? Seq(0);
+        mut failed := false;
+        jseq := match rt_durable::commit_block(&self.store, &sid, TurnId(turn), BlockId(block_id), &self.sessions[si].blocks[bi].block) {
+            sq: Seq => sq,
+            e: BorgError => {
+                _ := e;
+                failed = true;
+                Seq(0)
+            }
+        };
         seq := self.next_seq(si);
         self.sessions[si].blocks[bi].open = false;
         self.sessions[si].blocks[bi].last_seq = seq;
+        if failed {
+            self.sessions[si].blocks[bi].mem_only = true;
+        }
         payload := borg_types::encode_commit(&sid, BlockId(block_id), Seq(seq), TurnId(turn), &self.sessions[si].blocks[bi].block) ?? u8[];
         raw := self.sessions[si].raw.copy();
         self.to_subscribers(&raw, .RenderBlockCommit, &payload);
+        if failed || self.is_disk_full() {
+            self.mark_disk_full(Some(si));
+        }
         jseq.u64()
     }
 
     fn commit_new(&mut self, si: u64, turn: u64, block: Block) -> u64 {
         id := self.new_block_id();
-        self.sessions[si].blocks.push(LiveBlock { block_id: id, turn: turn, block: block, last_seq: 0, open: true });
+        self.sessions[si].blocks.push(LiveBlock { block_id: id, turn: turn, block: block, last_seq: 0, open: true, mem_only: false });
         self.block_commit(si, id)
     }
 
@@ -3682,6 +3878,9 @@ impl Daemon {
         payload := enc_turn_state(&raw, self.sessions[si].turn.id, state, detail) ?? u8[];
         self.to_all(.TurnStateChanged, &payload);
         self.broadcast_summary(si);
+        if self.sessions[si].parent.len() > 0 {
+            self.tree_delta(si);
+        }
     }
 
     // ---- subscriptions and snapshots -----------------------------------------------------------
@@ -3726,10 +3925,19 @@ impl Daemon {
                 blocks.push(clone_block(&jb.block));
             }
             for b in &self.sessions[si].blocks {
-                if b.open {
-                    ids.push(b.block_id);
-                    seqs.push(b.last_seq);
-                    blocks.push(clone_block(&b.block));
+                if b.open || b.mem_only {
+                    mut dup := false;
+                    for existing in &ids {
+                        if existing == b.block_id {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if !dup {
+                        ids.push(b.block_id);
+                        seqs.push(b.last_seq);
+                        blocks.push(clone_block(&b.block));
+                    }
                 }
             }
         }
@@ -3741,6 +3949,7 @@ impl Daemon {
             self.send(i, .SnapshotChunk, enc_snap_chunk(raw, snap, k, ids[k], seqs[k], b) ?? u8[]);
         }
         self.send(i, .SnapshotEnd, enc_snap_end(raw, snap, cur) ?? u8[]);
+        self.send_team_snapshot(i, si);
     }
 
     // ---- the Cap'n Proto v2 command router -----------------------------------------------------
@@ -3750,10 +3959,25 @@ impl Daemon {
         key := uuid_text(cmd);
         match self.store.commit_command(&key, &sid, kind.wrap_u32(), None, payload, status, b"") {
             r: rt_durable::CommandReply => {
+                if self.is_disk_full() {
+                    self.mark_disk_full(Some(si));
+                }
                 return Some(r);
             },
             e: BorgError => {
-                return None;
+                _ := e;
+                self.mark_disk_full(Some(si));
+                for seen in &self.mem_cmds {
+                    if seen == key {
+                        return Some(rt_durable::CommandReply { seq: Seq(self.mem_cmd_seq), duplicate: true, status: status, reply: u8[] });
+                    }
+                }
+                if self.mem_cmds.len() >= 4096 {
+                    self.mem_cmds.remove(0);
+                }
+                self.mem_cmds.push(key.bytes().text());
+                self.mem_cmd_seq += 1;
+                return Some(rt_durable::CommandReply { seq: Seq(self.mem_cmd_seq), duplicate: false, status: status, reply: u8[] });
             }
         }
     }
@@ -3921,15 +4145,9 @@ impl Daemon {
                 if self.uploads[ui].transfer[..] == m.transfer_id() {
                     u := self.uploads.remove(ui);
                     if (u.data.len() == u.total) && (sha256(&u.data) == u.sha) {
-                        match self.store.put_blob(&u.data, &u.mime) {
-                            h: string => {
-                                status = borg_proto::ACK_STATUS_ACCEPTED;
-                                why = h.bytes().copy();
-                            },
-                            e: BorgError => {
-                                why = e.show().bytes().copy();
-                            }
-                        }
+                        h := self.store_put_blob(&u.data, &u.mime, None);
+                        status = borg_proto::ACK_STATUS_ACCEPTED;
+                        why = h.bytes().copy();
                     } else {
                         why = own(b"length or sha256 mismatch");
                     }
@@ -3942,7 +4160,7 @@ impl Daemon {
             m := borg_proto::RequestBlob::decode(lane, p) ?? return;
             transfer := own(m.transfer_id());
             bh := net_tunnel::hex(m.blob_id()).text();
-            blob := self.store.get_blob(&bh) ?? u8[];
+            blob := self.store_get_blob(&bh) ?? u8[];
             total := blob.len();
             mut off := m.offset().min(total);
             mut end := total;
@@ -4220,6 +4438,9 @@ impl Daemon {
             self.store.set_session_phase(&sid, if m.archived() { "closed" } else { "idle" }) ?? 0;
         }
         self.broadcast_summary(si);
+        if self.sessions[si].parent.len() > 0 {
+            self.tree_delta(si);
+        }
         self.ack(i, &cmd, borg_proto::ACK_STATUS_ACCEPTED, r.seq.u64(), b"", 0, b"");
     }
 
@@ -4343,9 +4564,9 @@ impl Daemon {
             if hex_id.len() == 0 {
                 continue;
             }
-            bytes := match self.store.get_blob(hex_id) {
-                b: u8[] => b,
-                e: BorgError => { continue; }
+            bytes := match self.store_get_blob(hex_id) {
+                Some(b) => b,
+                None => { continue; }
             };
             if bytes.len() == 0 {
                 continue;
@@ -4361,13 +4582,11 @@ impl Daemon {
                     h = im.out_height.min(4294967295).wrap_u32();
                     // Normalize oversized or downscaled images into PNG in the blob store.
                     if (bytes.len() > 4194304) || ((im.png.len() > 0) && im.resized) {
-                        match self.store.put_blob(&im.png, "image/png") {
-                            nh: string => {
-                                store_hex = nh;
-                                mime = "image/png".to_string();
-                                send_bytes = im.png.copy();
-                            },
-                            _ => {}
+                        nh := self.store_put_blob(&im.png, "image/png", Some(si));
+                        if nh.len() > 0 {
+                            store_hex = nh;
+                            mime = "image/png".to_string();
+                            send_bytes = im.png.copy();
                         }
                     }
                 },
@@ -4504,17 +4723,14 @@ impl Daemon {
                         parts.push(prov_types::ContentPart::ToolResult(prov_types::ToolResultPart { tool_use_id: o.call_id.bytes().text(), content: o.content.bytes().text(), is_error: o.is_error }));
                     },
                     .ImageRef(im) => {
-                        match self.store.get_blob(&im.blob_sha256) {
-                            bytes: u8[] => {
-                                if bytes.len() > 0 {
-                                    mime := if im.media_type.len() > 0 { im.media_type.bytes().text() } else { Daemon::detect_mime(&bytes) };
-                                    parts.push(prov_types::ContentPart::Image(prov_types::ImagePart {
-                                        media_type: mime,
-                                        data: net_http::base64_encode(&bytes).text()
-                                    }));
-                                }
-                            },
-                            e: BorgError => {}
+                        if let Some(bytes) = self.store_get_blob(&im.blob_sha256) {
+                            if bytes.len() > 0 {
+                                mime := if im.media_type.len() > 0 { im.media_type.bytes().text() } else { Daemon::detect_mime(&bytes) };
+                                parts.push(prov_types::ContentPart::Image(prov_types::ImagePart {
+                                    media_type: mime,
+                                    data: net_http::base64_encode(&bytes).text()
+                                }));
+                            }
                         }
                     }
                 }
@@ -4534,16 +4750,34 @@ impl Daemon {
         out
     }
 
-    fn turn_request(&self, si: u64) -> prov_types::TurnRequest {
+    fn disk_full_agent_note(&self) -> string {
+        if self.startup_memory_only {
+            return "[System notice: Host filesystem is full (ENOSPC / SQLITE_FULL). Borg started in memory-only mode — durable persistence is paused until disk space is freed and borgd restarts. Make sure the user is aware and help inspect/free disk space (e.g. df -h, du) if needed.]".to_string();
+        }
+        "[System notice: Host filesystem is full (ENOSPC / SQLITE_FULL). Borg has switched to memory-only mode — durable persistence is paused until disk space is freed. Make sure the user is aware and help inspect/free disk space (e.g. df -h, du) if needed.]".to_string()
+    }
+
+    pub fn turn_request(&self, si: u64) -> prov_types::TurnRequest {
         prefix := static_prefix(&self.prefix_tools, &self.prefix_notes);
         mut tools := prov_types::ToolSpec[];
         for t in &self.prefix_tools {
             tools.push(prov_types::ToolSpec { name: t.name.bytes().text(), description: t.description.bytes().text(), input_schema: prov_types::parse_json(t.input_schema_json.bytes()) ?? jobj(json::Member[]) });
         }
+        mut msgs := self.history(si);
+        if self.is_disk_full() {
+            note := self.disk_full_agent_note();
+            if (msgs.len() > 0) && (msgs[msgs.len() - 1].role == prov_types::Role::User) {
+                msgs[msgs.len() - 1].content.push(prov_types::ContentPart::Text(note));
+            } else {
+                mut parts := prov_types::ContentPart[];
+                parts.push(prov_types::ContentPart::Text(note));
+                msgs.push(prov_types::Message { role: prov_types::Role::User, content: parts });
+            }
+        }
         prov_types::TurnRequest {
             model: self.sessions[si].model.bytes().text(),
             system: prefix.system_prompt.bytes().text(),
-            messages: self.history(si),
+            messages: msgs,
             tools: tools,
             thinking: prov_router::thinking_for(&self.provider_id(si), &self.sessions[si].model, &self.turn_effort(si)),
             // 0 = the model's own output limit.
@@ -6235,12 +6469,13 @@ impl Daemon {
         op := jget_str(args, b"op");
         mut ctx := tool_cua::call_ctx(call_id);
         ctx.confirmation = conf;
-        match self.cua[0].execute(&ctx, op.bytes(), args) {
+        cua_res := self.cua[0].execute(&ctx, op.bytes(), args);
+        match cua_res {
             o: tool_cua::CuaOutcome => {
                 if o.png.len() == 0 {
                     return (true, json::to_text(&o.result));
                 }
-                blob := self.store.put_blob(&o.png, "image/png") ?? "".to_string();
+                blob := self.store_put_blob(&o.png, "image/png", None);
                 return (true, json::to_text(&jobj(json::Member[jm("result", tool_codemode::clone_value(&o.result)), jm("png_blob", jstr(blob.bytes())), jm("png_bytes", jint(o.png.len()))])));
             },
             e: tool_cua::CuaError => {
@@ -6292,12 +6527,7 @@ impl Daemon {
                     return (false, e.show());
                 }
             };
-            hex_id := match self.store.put_blob(&info.png, "image/png") {
-                h: string => h,
-                e: BorgError => {
-                    return (false, e.show());
-                }
-            };
+            hex_id := self.store_put_blob(&info.png, "image/png", Some(si));
             bid := net_tunnel::unhex(hex_id.bytes()) ?? u8[0; 32];
             alt := if caption.len() > 0 { caption.bytes().text() } else { info.path.bytes().text() };
             blk := Block::ImageRef(borg_types::ImageRefBlock {
@@ -6770,8 +7000,145 @@ impl Daemon {
         path := self.sessions[si].agent.bytes().text();
         phase := self.subs[ti].phase_of(&path) ?? return;
         root := self.subs[ti].session_of("/root") ?? return;
-        payload := enc_tree_delta(root.uuid.as_slice(), &self.sessions[si].raw, &self.sessions[si].parent, path.bytes(), phase_state(&phase), rt_subagents::phase_name(&phase).bytes(), self.sessions[si].model.bytes()) ?? return;
+        st := if self.sessions[si].approvals.len() > 0 { borg_proto::TURN_STATE_AWAITING_APPROVAL } else if self.sessions[si].turn.active { borg_proto::TURN_STATE_RUNNING } else { phase_state(&phase) };
+        payload := enc_tree_delta(root.uuid.as_slice(), &self.sessions[si].raw, &self.sessions[si].parent, path.bytes(), st, rt_subagents::phase_name(&phase).bytes(), self.sessions[si].model.bytes()) ?? return;
         self.to_all(.SubagentTreeDelta, &payload);
+    }
+
+    fn send_team_snapshot(&mut self, conn_i: u64, si: u64) {
+        sid := self.sessions[si].sid;
+        ti := self.team_of(&sid) ?? return;
+        root := self.subs[ti].session_of("/root") ?? return;
+        agents := self.subs[ti].list_agents(None);
+        mut frames := u8[][];
+        for a in &agents {
+            if a.path == rt_subagents::ROOT_PATH {
+                continue;
+            }
+            if let Some(ai) = self.find_session(a.session.uuid.as_slice()) {
+                st := if self.sessions[ai].approvals.len() > 0 { borg_proto::TURN_STATE_AWAITING_APPROVAL } else if self.sessions[ai].turn.active { borg_proto::TURN_STATE_RUNNING } else { phase_state(&a.phase) };
+                match enc_tree_delta(root.uuid.as_slice(), &self.sessions[ai].raw, &self.sessions[ai].parent, a.path.bytes(), st, rt_subagents::phase_name(&a.phase).bytes(), self.sessions[ai].model.bytes()) {
+                    payload: u8[] => { frames.push(payload); },
+                    _ => {}
+                }
+            }
+        }
+        for payload in frames {
+            self.send(conn_i, .SubagentTreeDelta, payload);
+        }
+    }
+
+    fn team_roster_json(&self, si: u64) -> json::Value {
+        sid := self.sessions[si].sid;
+        ti := self.team_of(&sid) ?? return json::Value::Null;
+        root := self.subs[ti].session_of("/root") ?? return json::Value::Null;
+        (dir_sid, dir_path, dir_epoch) := self.subs[ti].director_info();
+        mut items := json::Value[];
+        for a in self.subs[ti].list_agents(None) {
+            is_root := a.path == rt_subagents::ROOT_PATH;
+            is_dir := a.session.eq(&dir_sid);
+            mut parent_hex := "".to_string();
+            mut mdl := "".to_string();
+            mut eff := "".to_string();
+            mut fast := false;
+            mut ultrafast := false;
+            mut st := phase_state(&a.phase);
+            mut ctx_used: u64 = 0;
+            mut active := false;
+            mut waiting := false;
+            if let Some(ai) = self.find_session(a.session.uuid.as_slice()) {
+                s := &self.sessions[ai];
+                if s.parent.len() > 0 {
+                    parent_hex = uuid_text(&s.parent);
+                }
+                mdl = s.model.bytes().text();
+                eff = s.effort.bytes().text();
+                fast = s.fast;
+                ultrafast = s.ultrafast;
+                ctx_used = if s.context_used > 0 { s.context_used } else { s.projector.total_tokens() };
+                if s.approvals.len() > 0 {
+                    st = borg_proto::TURN_STATE_AWAITING_APPROVAL;
+                    waiting = true;
+                } else if s.turn.active {
+                    st = borg_proto::TURN_STATE_RUNNING;
+                    active = true;
+                } else if self.watchers.list_watchers(Some(s.sid)).len() > 0 {
+                    st = borg_proto::TURN_STATE_AWAITING_INPUT;
+                    waiting = true;
+                }
+            }
+            ph := rt_subagents::phase_name(&a.phase);
+            if (ph == "starting") || (ph == "running") {
+                active = true;
+            } else if (ph == "parked_on_watchers") || (ph == "awaiting_approval") {
+                waiting = true;
+            }
+            items.push(jobj(json::Member[
+                jm("session_id", jstr(a.session.uuid.format().bytes())),
+                jm("parent_id", jstr(parent_hex.bytes())),
+                jm("path", jstr(a.path.bytes())),
+                jm("model", jstr(mdl.bytes())),
+                jm("effort", jstr(eff.bytes())),
+                jm("fast", jbool(fast)),
+                jm("ultrafast", jbool(ultrafast)),
+                jm("state", jint(st.u64())),
+                jm("phase", jstr(ph.bytes())),
+                jm("active", jbool(active)),
+                jm("waiting", jbool(waiting)),
+                jm("is_root", jbool(is_root)),
+                jm("is_director", jbool(is_dir)),
+                jm("context_used", jint(ctx_used))
+            ]));
+        }
+        jobj(json::Member[
+            jm("root_session_id", jstr(root.uuid.format().bytes())),
+            jm("director_session_id", jstr(dir_sid.uuid.format().bytes())),
+            jm("director_path", jstr(dir_path.bytes())),
+            jm("director_epoch", jint(dir_epoch)),
+            jm("agents", json::Value::Array(items))
+        ])
+    }
+
+    fn watchers_json(&self, si: u64) -> json::Value {
+        sid := self.sessions[si].sid;
+        mut items := json::Value[];
+        for w in self.watchers.list_watchers(Some(sid)) {
+            items.push(jobj(json::Member[
+                jm("watch_id", jstr(w.watch_id.uuid.format().bytes())),
+                jm("label", jstr(w.label.bytes())),
+                jm("pending", jint(w.pending)),
+                jm("running", jbool(true))
+            ]));
+        }
+        jobj(json::Member[jm("watchers", json::Value::Array(items))])
+    }
+
+    fn shells_json(&self, si: u64) -> json::Value {
+        s := &self.sessions[si];
+        mut items := json::Value[];
+        for sh in &s.bg_shells {
+            if !sh.done {
+                items.push(jobj(json::Member[
+                    jm("id", jstr(sh.id.bytes())),
+                    jm("label", jstr(sh.cmd.bytes())),
+                    jm("block_id", jint(sh.block_id)),
+                    jm("started_ms", jint(sh.started_ms)),
+                    jm("running", jbool(true))
+                ]));
+            }
+        }
+        for c in &s.bg_cells {
+            if !c.done {
+                items.push(jobj(json::Member[
+                    jm("id", jstr(c.id.bytes())),
+                    jm("label", jstr(b"python")),
+                    jm("block_id", jint(c.block_id)),
+                    jm("started_ms", jint(c.started_ms)),
+                    jm("running", jbool(true))
+                ]));
+            }
+        }
+        jobj(json::Member[jm("shells", json::Value::Array(items))])
     }
 
     fn report_to_parent(&mut self, si: u64, state: u16, detail: &[u8]) {
@@ -6816,7 +7183,7 @@ impl Daemon {
         id.format()
     }
 
-    // An agent path of the caller's team, a session UUID or `participant:<uuid>`.
+    // An agent path of the caller's team, short task name, a session UUID, `session:<uuid>` or `participant:<uuid>`.
     fn resolve_target(&self, si: u64, target: &[u8]) -> u64? {
         if target.starts_with(b"/root") {
             ti := self.team_of(&self.sessions[si].sid)?;
@@ -6826,9 +7193,53 @@ impl Daemon {
         mut t := target;
         if t.starts_with(b"participant:") {
             t = &target[12..];
+        } else if t.starts_with(b"session:") {
+            t = &target[8..];
         }
-        raw := parse_uuid_text(t)?;
-        self.find_session(&raw)
+        if let Some(raw) = parse_uuid_text(t) {
+            return self.find_session(&raw);
+        }
+        if let Some(ti) = self.team_of(&self.sessions[si].sid) {
+            if target == b"director" {
+                (dir_sid, _, _) := self.subs[ti].director_info();
+                return self.find_session(dir_sid.uuid.as_slice());
+            }
+            if target == b"root" {
+                if let Some(rsid) = self.subs[ti].session_of(rt_subagents::ROOT_PATH) {
+                    return self.find_session(rsid.uuid.as_slice());
+                }
+            }
+            caller_path := self.subs[ti].path_of(&self.sessions[si].sid) ?? rt_subagents::ROOT_PATH.to_string();
+            direct := f"{caller_path}/{target.text()}";
+            if let Some(sid) = self.subs[ti].session_of(&direct) {
+                return self.find_session(sid.uuid.as_slice());
+            }
+            from_root := f"/root/{target.text()}";
+            if let Some(sid) = self.subs[ti].session_of(&from_root) {
+                return self.find_session(sid.uuid.as_slice());
+            }
+            mut matched: u64? = None;
+            mut hits: u64 = 0;
+            for a in self.subs[ti].list_agents(None) {
+                pb := a.path.bytes();
+                mut last := pb;
+                for k in pb.len() {
+                    if pb[k] == 47 {
+                        last = pb[k + 1..];
+                    }
+                }
+                if last == target {
+                    if let Some(idx) = self.find_session(a.session.uuid.as_slice()) {
+                        matched = Some(idx);
+                        hits += 1;
+                    }
+                }
+            }
+            if hits == 1 {
+                return matched;
+            }
+        }
+        None
     }
 
     // Creates the child session, places it at `<caller path>/<name>` (the caller becomes a team
@@ -6945,6 +7356,33 @@ impl Daemon {
                 }
             }
         }
+        if method == b"team.roster" {
+            return self.team_roster_json(si);
+        }
+        if method == b"team.promote" {
+            sid := self.sessions[si].sid;
+            ti := self.team_of(&sid) ?? return derr(b"session has no team");
+            target_str := jget_str(params, b"target");
+            target_idx := if target_str.len() == 0 {
+                si
+            } else {
+                self.resolve_target(si, target_str.bytes()) ?? return derr(b"unknown team target")
+            };
+            expected := jget_u64(params, b"expected_epoch", self.subs[ti].director_epoch);
+            tsid := self.sessions[target_idx].sid;
+            (epoch, path) := match self.subs[ti].promote(tsid, expected) {
+                x: (u64, string) => x,
+                e: BorgError => { return berr("team.promote", &e); }
+            };
+            self.tree_delta(target_idx);
+            return jobj(json::Member[
+                jm("ok", jbool(true)),
+                jm("director_session_id", jstr(self.sessions[target_idx].key.bytes())),
+                jm("director_path", jstr(path.bytes())),
+                jm("director_epoch", jint(epoch)),
+                jm("team", self.team_roster_json(si))
+            ]);
+        }
         if method == b"team.broadcast" {
             body := jget_str(params, b"text");
             if body.len() == 0 {
@@ -6960,12 +7398,23 @@ impl Daemon {
             }
             return jobj(json::Member[jm("sent", jint(sent))]);
         }
+        if method == b"watchers.list" {
+            return self.watchers_json(si);
+        }
+        if method == b"watchers.stop" {
+            u := Uuid::parse(&jget_str(params, b"watch_id")) ?? return derr(b"watch_id must be a UUID");
+            stopped := self.watchers.stop_watcher(&borg_types::WatchId { uuid: u });
+            return jobj(json::Member[jm("stopped", jbool(stopped)), jm("watchers", self.watchers_json(si))]);
+        }
+        if method == b"shells.list" {
+            return self.shells_json(si);
+        }
         return derr(b"unknown method");
     }
 
     fn team_call(&mut self, si: u64, name: &[u8], args: &json::Value) -> DaemonError!json::Value {
         sid := self.sessions[si].sid;
-        if name == b"spawn_agent" {
+        if (name == b"spawn_agent") || (name == b"scout") {
             (ci, path) := self.spawn_agent(si, jget_str(args, b"task_name").bytes(), jget_str(args, b"message").bytes(), jget_str(args, b"provider").bytes(), jget_str(args, b"model").bytes())?;
             return jobj(json::Member[jm("ok", jbool(true)), jm("session_id", jstr(self.sessions[ci].key.bytes())), jm("path", jstr(path.bytes()))]);
         }
@@ -7007,7 +7456,86 @@ impl Daemon {
                 }
             }
         }
-        if (name == b"list_instances") || (name == b"get_message_status") {
+        if name == b"broadcast_team" {
+            body := jget_str(args, b"message");
+            if body.len() == 0 {
+                return derr(b"broadcast_team needs a non-empty message");
+            }
+            steer := jget_str(args, b"delivery") == "steer";
+            mut targets := u64[];
+            if let Some(ti) = self.team_of(&sid) {
+                for a in self.subs[ti].list_agents(None) {
+                    if !a.session.eq(&sid) {
+                        if let Some(ci) = self.find_session(a.session.uuid.as_slice()) {
+                            targets.push(ci);
+                        }
+                    }
+                }
+            }
+            mut ids := json::Value[];
+            for ci in targets {
+                id := self.team_send(si, ci, body.bytes(), steer, steer)?;
+                ids.push(jstr(id.bytes()));
+            }
+            return jobj(json::Member[jm("sent", jint(ids.len())), jm("message_ids", json::Value::Array(ids))]);
+        }
+        if name == b"acknowledge_team_message" {
+            if jget_bool(args, b"all") {
+                n := match self.bus.ack_all(&sid) {
+                    c: u64 => c,
+                    e: BorgError => { return berr("team", &e); }
+                };
+                return jobj(json::Member[jm("acknowledged", jint(n))]);
+            }
+            mid := Uuid::parse(&jget_str(args, b"message_id")) ?? return derr(b"message_id must be a UUID (or pass all=true)");
+            match self.bus.ack_message(&sid, &mid) {
+                e: BorgError => { return berr("team", &e); },
+                _ => {}
+            }
+            return jobj(json::Member[jm("acknowledged", jint(1)), jm("message_id", jstr(mid.format().bytes()))]);
+        }
+        if name == b"list_instances" {
+            return self.peer_tool(si, name, args);
+        }
+        if name == b"get_message_status" {
+            mid_str := jget_str(args, b"message_id");
+            mut parsed_uid: Uuid? = None;
+            match Uuid::parse(&mid_str) {
+                u: Uuid => { parsed_uid = Some(u); },
+                _ => {}
+            }
+            if let Some(uid) = parsed_uid {
+                if let Some(m) = self.bus.get_message_full(&uid) {
+                    st_name := match m.state {
+                        .Queued => "queued",
+                        .Delivered => "delivered",
+                        .Acked => "acknowledged"
+                    };
+                    deliv_name := if m.delivery == .Steer { "steer" } else { "queue" };
+                    mut members := json::Member[
+                        jm("message_id", jstr(m.message_id.format().bytes())),
+                        jm("status", jstr(st_name.bytes())),
+                        jm("delivery", jstr(deliv_name.bytes())),
+                        jm("wake", jbool(m.wake)),
+                        jm("from", jstr(f"participant:{m.from.uuid.format()}".bytes())),
+                        jm("target", jstr(f"participant:{m.to.uuid.format()}".bytes())),
+                        jm("local", jbool(true))
+                    ];
+                    match m.reply_to {
+                        Some(rt) => { members.push(jm("reply_to_message_id", jstr(rt.format().bytes()))); },
+                        None => {}
+                    }
+                    if jget_bool(args, b"include_message") {
+                        off := jget_u64(args, b"text_offset_chars", 0);
+                        lim := jget_u64(args, b"text_limit_chars", rt_peers::MAX_STATUS_TEXT_CHARS).min(rt_peers::MAX_STATUS_TEXT_CHARS);
+                        raw_body := m.body.bytes();
+                        start := off.min(raw_body.len());
+                        end := (start + lim).min(raw_body.len());
+                        members.push(jm("message", jstr(raw_body[start..end])));
+                    }
+                    return jobj(members);
+                }
+            }
             return self.peer_tool(si, name, args);
         }
         if name == b"list_unread_team_messages" {
@@ -7399,7 +7927,11 @@ impl Daemon {
                 }
             }
         }
-        mut prompt_text := text.text();
+        mut prompt_text := if self.is_disk_full() {
+            f"{self.disk_full_agent_note()}\n\n{text.text()}"
+        } else {
+            text.text()
+        };
         mut parts := prov_types::ContentPart[];
         for idx, im in images {
             match im {
@@ -7408,8 +7940,13 @@ impl Daemon {
                         if let Some(raw_img) = net_http::base64_decode(ip.data.bytes()) {
                             ext := if ip.media_type == "image/jpeg" { "jpg" } else if ip.media_type == "image/webp" { "webp" } else if ip.media_type == "image/gif" { "gif" } else { "png" };
                             fpath := f"/tmp/borg-acp-image-{mono_ms()}-{idx}.{ext}";
-                            fs::write(fpath.bytes(), &raw_img) ?? ();
-                            prompt_text.append(&f"\n[Attached image saved at: {fpath}]");
+                            wrote_tmp := match fs::write(fpath.bytes(), &raw_img) {
+                                e: fs::Error => false,
+                                _ => true
+                            };
+                            if wrote_tmp {
+                                prompt_text.append(&f"\n[Attached image saved at: {fpath}]");
+                            }
                         }
                     }
                     parts.push(prov_types::ContentPart::Image(prov_types::ImagePart {
@@ -7710,23 +8247,21 @@ impl Daemon {
                         if (bytes.len() > 0) && (bytes.len() <= 16777216) {
                             match tool_builtins::inspect_image_bytes(att.bytes().text(), &bytes, 0, 0) {
                                 im: tool_builtins::ImageInfo => {
-                                    match self.store.put_blob(&im.png, "image/png") {
-                                        hex_id: string => {
-                                            bid := net_tunnel::unhex(hex_id.bytes()) ?? u8[0; 32];
-                                            blk := Block::ImageRef(borg_types::ImageRefBlock {
-                                                blob_id: bid,
-                                                mime: "image/png".to_string(),
-                                                width: im.out_width.min(4294967295).wrap_u32(),
-                                                height: im.out_height.min(4294967295).wrap_u32(),
-                                                byte_len: im.png.len(),
-                                                alt: trunc_text(att.bytes(), 1000).text()
-                                            });
-                                            self.commit_new(si, turn, blk);
-                                            all_blobs.push(hex_id.bytes().text());
-                                            prompt_buf.append(f"\n[Attachment: {att} (image {im.out_width}x{im.out_height}, blob {hex_id})]".bytes());
-                                            noted = true;
-                                        },
-                                        _ => {}
+                                    hex_id := self.store_put_blob(&im.png, "image/png", Some(si));
+                                    if hex_id.len() > 0 {
+                                        bid := net_tunnel::unhex(hex_id.bytes()) ?? u8[0; 32];
+                                        blk := Block::ImageRef(borg_types::ImageRefBlock {
+                                            blob_id: bid,
+                                            mime: "image/png".to_string(),
+                                            width: im.out_width.min(4294967295).wrap_u32(),
+                                            height: im.out_height.min(4294967295).wrap_u32(),
+                                            byte_len: im.png.len(),
+                                            alt: trunc_text(att.bytes(), 1000).text()
+                                        });
+                                        self.commit_new(si, turn, blk);
+                                        all_blobs.push(hex_id.bytes().text());
+                                        prompt_buf.append(f"\n[Attachment: {att} (image {im.out_width}x{im.out_height}, blob {hex_id})]".bytes());
+                                        noted = true;
                                     }
                                 },
                                 _ => {}
@@ -7820,7 +8355,7 @@ impl Daemon {
             self.revoke_device(jget_str(params, b"device_id").bytes())?;
             return jobj(json::Member[jm("ok", jbool(true))]);
         }
-        if (method == b"session.compact") || method.starts_with(b"goal.") || method.starts_with(b"plan.") || (method == b"team.broadcast") {
+        if (method == b"session.compact") || method.starts_with(b"goal.") || method.starts_with(b"plan.") || method.starts_with(b"team.") || method.starts_with(b"watchers.") || method.starts_with(b"shells.") {
             si := self.param_session(params) ?? return derr(b"unknown session");
             return self.session_rpc(si, method, params);
         }
@@ -8837,7 +9372,8 @@ impl Daemon {
             jm("context_max", jint(context_max)),
             jm("watches_count", jint(watches_count)),
             jm("shells_count", jint(shells_count)),
-            jm("billing_label", jstr(billing_label.bytes()))
+            jm("billing_label", jstr(billing_label.bytes())),
+            jm("team", if has_si { self.team_roster_json(si_idx) } else { json::Value::Null })
         ])
     }
 
@@ -10224,7 +10760,7 @@ fn empty_call() -> prov_types::ToolCall {
 
 fn is_coordination_tool(name: &[u8]) -> bool {
     match name {
-        "spawn_agent" | "list_agents" | "interrupt_agent" | "send_message" | "list_unread_team_messages" | "get_goal" | "create_goal" | "update_goal" | "get_plan" | "update_plan" | "list_watchers" | "stop_watcher" | "followup_task" | "list_instances" | "get_message_status" => {
+        "spawn_agent" | "scout" | "list_agents" | "interrupt_agent" | "send_message" | "broadcast_team" | "list_unread_team_messages" | "acknowledge_team_message" | "get_goal" | "create_goal" | "update_goal" | "get_plan" | "update_plan" | "list_watchers" | "stop_watcher" | "followup_task" | "list_instances" | "get_message_status" => {
             return true;
         },
         _ => {

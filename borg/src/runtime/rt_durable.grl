@@ -492,6 +492,32 @@ impl DurableStore {
         DurableStore { handle: out.val }
     }
 
+    // Opens a zero-disk in-memory durable store (fallback when the filesystem is full/read-only).
+    pub fn open_memory() -> BorgError!DurableStore {
+        mem := cs(b":memory:");
+        mut out := ffi_store::PtrOut { val: 0 };
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_store::borg_store_open(mem.cstr(), mem.cstr(), mem.cstr(), 2, &mut out);
+        }
+        if rc != ffi_store::BORG_OK {
+            return store_error("open_memory", rc);
+        }
+        DurableStore { handle: out.val }
+    }
+
+    // True when the store opened :memory: or failed over mid-session due to disk-full / DB writer error.
+    pub fn is_degraded(&self) -> bool {
+        if self.handle == 0 {
+            return false;
+        }
+        mut d: i32 = 0;
+        unsafe {
+            d = ffi_store::borg_store_is_degraded(self.handle);
+        }
+        d != 0
+    }
+
     // Drains queued writes and releases the handle. Idempotent; also run on drop.
     pub fn close(&mut self) {
         if self.handle != 0 {

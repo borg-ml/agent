@@ -908,9 +908,8 @@ fn ensure_device_key(cfg: &[u8]) -> u8[] {
     unsafe {
         rc = ffi_sys::borg_fs_write_atomic(path_c.cstr(), &raw, 384);
     }
-    if rc != 0 {
-        return u8[];
-    }
+    // Even if disk is full/read-only (ENOSPC), keep the generated key in memory for this run.
+    _ := rc;
     return raw;
 }
 
@@ -932,9 +931,11 @@ fn open_client(cli: &tui_app::Cli) -> OpenedClient {
         ffi_sys::borg_fs_mkdir_p(db_dir.cstr(), 448);
     }
     db_c := tui_app::cstring(&db);
+    mem_db_c := tui_app::cstring(":memory:".bytes());
     version := tui_app::cstring(f"borg/{VERSION}".bytes());
     mut out := ffi_client::PtrOut { val: 0 };
     mut rc: i32 = 0;
+    mut mem_fallback_reason := u8[];
     mut host_id_hex := u8[];
     mut pair_relay_url := u8[];
     mut pair_host_id := u8[];
@@ -968,6 +969,13 @@ fn open_client(cli: &tui_app::Cli) -> OpenedClient {
             cfgc.relay_host_id = pair_host_id.cptr();
             cfgc.client_version = version.cptr();
             rc = ffi_client::borg_client_new_pairing(cfgc, pair_host_id.cptr(), pair_root_sha.cptr(), &mut out);
+            if (rc == ffi_client::BORG_CLIENT_ERR_DB) && (db != ":memory:") {
+                cfgc.db_path = mem_db_c.cptr();
+                rc = ffi_client::borg_client_new_pairing(cfgc, pair_host_id.cptr(), pair_root_sha.cptr(), &mut out);
+                if rc == ffi_client::BORG_CLIENT_OK {
+                    mem_fallback_reason = "Disk full — client cache running in memory-only mode".bytes().copy();
+                }
+            }
         }
     } else {
         host := read_file(&cfg, "host.pub");
@@ -998,6 +1006,13 @@ fn open_client(cli: &tui_app::Cli) -> OpenedClient {
                 }
                 cfgc.client_version = version.cptr();
                 rc = ffi_client::borg_client_new(cfgc, &mut out);
+                if (rc == ffi_client::BORG_CLIENT_ERR_DB) && (db != ":memory:") {
+                    cfgc.db_path = mem_db_c.cptr();
+                    rc = ffi_client::borg_client_new(cfgc, &mut out);
+                    if rc == ffi_client::BORG_CLIENT_OK {
+                        mem_fallback_reason = "Disk full — client cache running in memory-only mode".bytes().copy();
+                    }
+                }
             }
             wipe_bytes(&mut psk);
         } else {
@@ -1050,7 +1065,7 @@ fn open_client(cli: &tui_app::Cli) -> OpenedClient {
         pair_root_sha: pair_root_sha,
         pair_psk: pair_psk,
         from_pair_uri: from_pair_uri,
-        reason: u8[]
+        reason: mem_fallback_reason
     };
 }
 
@@ -1080,7 +1095,7 @@ fn tui(cli: &tui_app::Cli, slash: &[u8]) -> u64 {
     }
     mut opened := open_client(cli);
     client := opened.client;
-    if (client == 0) && (reason.len() == 0) {
+    if (reason.len() == 0) && (opened.reason.len() != 0) {
         reason = opened.reason.copy();
     }
     connect_raw := if cli.connect.len() != 0 { cli.connect.copy() } else { opened.pair_relay_url.copy() };

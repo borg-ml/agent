@@ -978,6 +978,124 @@ fn test_team(t: &mut Tally, mock: &str) {
     rm_rf(root.bytes());
 }
 
+fn test_team_image_and_disk_full(t: &mut Tally, mock: &str) {
+    root := tmp_root("parity2");
+    fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
+    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
+    mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
+    c.start();
+    check(t, spin_until_ready(&mut c, &mut d, 10000), "parity2: client connected");
+    sid := create_session(&mut c, &mut d, &f"{root}/ws", "claude", "mock-model");
+    check(t, subscribe(&mut c, &mut d, &sid), "parity2: subscribed");
+    pi := d.session_index(&sid) ?? 0;
+
+    // 1. Tool schemas expose show_image + full cross-agent/cross-instance suite.
+    req := d.turn_request(pi);
+    mut has_show := false;
+    mut has_li := false;
+    mut has_gms := false;
+    mut has_ft := false;
+    mut has_bt := false;
+    mut has_ack := false;
+    mut has_scout := false;
+    for ts in &req.tools {
+        if ts.name == "show_image" { has_show = true; }
+        if ts.name == "list_instances" { has_li = true; }
+        if ts.name == "get_message_status" { has_gms = true; }
+        if ts.name == "followup_task" { has_ft = true; }
+        if ts.name == "broadcast_team" { has_bt = true; }
+        if ts.name == "acknowledge_team_message" { has_ack = true; }
+        if ts.name == "scout" { has_scout = true; }
+    }
+    check(t, has_show && has_li && has_gms && has_ft && has_bt && has_ack && has_scout,
+        "parity2: builtin tool schemas include show_image + cross-agent/cross-instance tools");
+
+    // 2. scout + local get_message_status + acknowledge_team_message + broadcast_team + list_instances + team.roster/promote.
+    (sc_ok, sc_out) := tool(&mut d, pi, "scout", "{\"task_name\":\"scout1\",\"message\":\"inspect store\"}");
+    check(t, sc_ok && contains(sc_out.bytes(), b"/root/scout1"), f"parity2: scout spawned ({sc_out})");
+    (li_ok, li_out) := tool(&mut d, pi, "list_instances", "{}");
+    check(t, li_ok && contains(li_out.bytes(), b"instances"), f"parity2: list_instances works ({li_out})");
+    (sm_ok, sm_out) := tool(&mut d, pi, "send_message", "{\"target\":\"scout1\",\"message\":\"hello via short name\",\"wake\":false}");
+    check(t, sm_ok && contains(sm_out.bytes(), b"message_id"), f"parity2: send_message by short name ({sm_out})");
+    sm_doc := prov_types::parse_json(sm_out.bytes()) ?? json::Value::Null;
+    mid := prov_types::text_of(&sm_doc, b"message_id");
+    (ms_ok, ms_out) := tool(&mut d, pi, "get_message_status", &f"{{\"message_id\":\"{mid}\",\"include_message\":true}}");
+    check(t, ms_ok && contains(ms_out.bytes(), b"\"local\":true") && contains(ms_out.bytes(), b"hello via short name"),
+        f"parity2: local get_message_status returns queued message ({ms_out})");
+    // Acknowledge from scout1's session and verify get_message_status transitions to acknowledged.
+    sc_doc := prov_types::parse_json(sc_out.bytes()) ?? json::Value::Null;
+    sc_sid := tui_app::parse_uuid(prov_types::text_of(&sc_doc, b"session_id").bytes()) ?? u8[];
+    sci := d.session_index(&sc_sid) ?? 0;
+    (ak_ok, ak_out) := tool(&mut d, sci, "acknowledge_team_message", &f"{{\"message_id\":\"{mid}\"}}");
+    check(t, ak_ok && contains(ak_out.bytes(), b"\"acknowledged\":1"), f"parity2: acknowledge_team_message ({ak_out})");
+    (ms2_ok, ms2_out) := tool(&mut d, pi, "get_message_status", &f"{{\"message_id\":\"{mid}\"}}");
+    check(t, ms2_ok && contains(ms2_out.bytes(), b"\"status\":\"acknowledged\""), f"parity2: get_message_status shows acknowledged ({ms2_out})");
+    (bt_ok, bt_out) := tool(&mut d, pi, "broadcast_team", "{\"message\":\"sync up\",\"delivery\":\"queue\"}");
+    check(t, bt_ok && contains(bt_out.bytes(), b"\"sent\":1"), f"parity2: broadcast_team delivers to team ({bt_out})");
+
+    mut rpc := rpc_open(&f"{root}/run/borgd.sock");
+    skey := tui_app::format_uuid(&sid);
+    sparam := prov_types::parse_json(f"{{\"session_id\":\"{skey.text()}\"}}".bytes()) ?? json::Value::Null;
+    roster := rpc_call(&mut rpc, &mut c, &mut d, 10, "team.roster", sparam);
+    rtxt := json::to_text(&roster);
+    check(t, contains(rtxt.bytes(), b"/root/scout1") && contains(rtxt.bytes(), b"director_session_id"),
+        f"parity2: team.roster returns enriched team ({rtxt})");
+    pparam := prov_types::parse_json(f"{{\"session_id\":\"{skey.text()}\",\"target\":\"scout1\",\"expected_epoch\":0}}".bytes()) ?? json::Value::Null;
+    prom := rpc_call(&mut rpc, &mut c, &mut d, 11, "team.promote", pparam);
+    ptxt := json::to_text(&prom);
+    check(t, contains(ptxt.bytes(), b"\"director_path\":\"/root/scout1\"") && contains(ptxt.bytes(), b"\"director_epoch\":1"),
+        f"parity2: team.promote promotes scout1 to director ({ptxt})");
+
+    // 3. show_image with a real 1x1 GIF89a image (validating GIF/WebP format support).
+    gif1 := u8[71,73,70,56,57,97,1,0,1,0,128,0,0,255,0,0,0,0,0,44,0,0,0,0,1,0,1,0,0,2,2,68,1,0,59];
+    _ := fs::write(f"{root}/ws/dot.gif".bytes(), &gif1);
+    (gi_ok, gi_out) := tool(&mut d, pi, "show_image", "{\"paths\":[\"dot.gif\"],\"caption\":\"red dot\"}");
+    check(t, gi_ok && contains(gi_out.bytes(), b"\"width\":1") && contains(gi_out.bytes(), b"\"blob_id\""),
+        f"parity2: show_image decodes GIF and stores blob ({gi_out})");
+
+    c.free();
+    d.shutdown();
+    rm_rf(root.bytes());
+
+    // 4. Disk-full startup resilience + agent awareness: unwritable 0555 parent dir forces memory-only failover.
+    df_root := tmp_root("diskfull");
+    ro_parent := f"{df_root}/ro";
+    fs::create_dir_all(ro_parent.bytes()) ?? ();
+    fs::create_dir_all(f"{df_root}/run".bytes()) ?? ();
+    fs::create_dir_all(f"{df_root}/ws".bytes()) ?? ();
+    _ := process::run(&[b"chmod".copy(), b"0555".copy(), ro_parent.bytes().copy()]);
+    mut df_cfg := daemon_cfg(&df_root, mock);
+    df_cfg.data_dir = f"{ro_parent}/data";
+    df_cfg.config_dir = f"{ro_parent}/cfg";
+    mut dd := rt_daemon::Daemon::start(df_cfg)!;
+    check(t, dd.is_disk_full() && dd.startup_memory_only, "diskfull: daemon boots cleanly into memory-only mode when data/config dirs are unwritable");
+    df_sid := u8[42; 16];
+    df_si := dd.create_session(&df_sid, f"{df_root}/ws".bytes(), b"disk full test", b"claude", b"mock-model")!;
+    // Model request MUST include explicit disk-full notice so the agent is aware and can address it!
+    df_req := dd.turn_request(df_si);
+    mut agent_notified := false;
+    for msg in &df_req.messages {
+        for part in &msg.content {
+            match part {
+                .Text(tx) => {
+                    if contains(tx.bytes(), b"filesystem is full") && contains(tx.bytes(), b"memory-only mode") {
+                        agent_notified = true;
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+    check(t, agent_notified, "diskfull: turn_request injects disk-full notice directly into agent context");
+    // show_image also works with zero disk I/O via in-memory blobs!
+    _ := fs::write(f"{df_root}/ws/dot.gif".bytes(), &gif1);
+    (df_im_ok, df_im_out) := tool(&mut dd, df_si, "show_image", "{\"paths\":[\"dot.gif\"]}");
+    check(t, df_im_ok && contains(df_im_out.bytes(), b"\"blob_id\""), f"diskfull: show_image succeeds in memory-only mode ({df_im_out})");
+    dd.shutdown();
+    _ := process::run(&[b"chmod".copy(), b"0700".copy(), ro_parent.bytes().copy()]);
+    rm_rf(df_root.bytes());
+}
+
 fn main() -> u64 {
     net_tunnel::ignore_sigpipe();
     mut t := Tally { passed: 0, failed: 0 };
@@ -990,6 +1108,7 @@ fn main() -> u64 {
     test_extensions(&mut t, &mock);
     test_codemode(&mut t, &mock);
     test_team(&mut t, &mock);
+    test_team_image_and_disk_full(&mut t, &mock);
     mc.close(2000);
     println(f"daemon_full_capabilities_test: {t.passed} passed, {t.failed} failed");
     if t.failed != 0 {

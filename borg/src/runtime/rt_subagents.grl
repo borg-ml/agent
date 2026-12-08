@@ -158,6 +158,8 @@ pub struct SubagentSupervisor {
     pub cwd: string,
     pub provider: string,
     pub model: string,
+    pub director: borg_types::SessionId,
+    pub director_epoch: u64,
     nodes: AgentNode[]
 }
 
@@ -178,7 +180,7 @@ fn depth_of(path: &[u8]) -> u64 {
 impl SubagentSupervisor {
     // Registers (and persists) the `/root` session.
     pub fn new(store: u64, root: borg_types::SessionId, cwd: &str, provider: &str, model: &str, max_active: u64) -> borg_types::BorgError!SubagentSupervisor {
-        mut sup := SubagentSupervisor { store: store, max_active: max_active, cwd: cwd.to_string(), provider: provider.to_string(), model: model.to_string(), nodes: AgentNode[] };
+        mut sup := SubagentSupervisor { store: store, max_active: max_active, cwd: cwd.to_string(), provider: provider.to_string(), model: model.to_string(), director: root, director_epoch: 0, nodes: AgentNode[] };
         sup.persist_session(&root, None, ROOT_PATH.bytes())?;
         sup.nodes.push(AgentNode { session: root, parent: None, path: ROOT_PATH.to_string(), phase: .IdleReady });
         sup.persist_phase(0)?;
@@ -187,9 +189,24 @@ impl SubagentSupervisor {
 
     // Restores a persisted `/root` node into memory without rewriting SQLite.
     pub fn restore_root(store: u64, root: borg_types::SessionId, cwd: &str, provider: &str, model: &str, max_active: u64, phase: borg_state_machines::SubagentPhase) -> SubagentSupervisor {
-        mut sup := SubagentSupervisor { store: store, max_active: max_active, cwd: cwd.to_string(), provider: provider.to_string(), model: model.to_string(), nodes: AgentNode[] };
+        mut sup := SubagentSupervisor { store: store, max_active: max_active, cwd: cwd.to_string(), provider: provider.to_string(), model: model.to_string(), director: root, director_epoch: 0, nodes: AgentNode[] };
         sup.nodes.push(AgentNode { session: root, parent: None, path: ROOT_PATH.to_string(), phase: phase });
         sup
+    }
+
+    pub fn director_info(&self) -> (borg_types::SessionId, string, u64) {
+        path := self.path_of(&self.director) ?? ROOT_PATH.to_string();
+        (self.director, path, self.director_epoch)
+    }
+
+    pub fn promote(&mut self, target: borg_types::SessionId, expected_epoch: u64) -> borg_types::BorgError!(u64, string) {
+        if expected_epoch != self.director_epoch {
+            return err(.Conflict, "team", f"stale director epoch (expected {expected_epoch}, current {self.director_epoch})");
+        }
+        i := self.index_of_session(&target) ?? return err(.NotFound, "team", "target is not in this team");
+        self.director = target;
+        self.director_epoch += 1;
+        (self.director_epoch, self.nodes[i].path.to_string())
     }
 
     // Restores a persisted child node once its parent has been restored.
@@ -1020,10 +1037,26 @@ impl TeamBus {
         self.set_state(i, .Acked)
     }
 
+    pub fn ack_all(&mut self, session: &borg_types::SessionId) -> borg_types::BorgError!u64 {
+        mut count: u64 = 0;
+        for i in self.messages.len() {
+            if self.messages[i].to.eq(session) && (self.messages[i].state != .Acked) {
+                self.set_state(i, .Acked)?;
+                count += 1;
+            }
+        }
+        count
+    }
+
     pub fn get_message_status(&self, message_id: &borg_types::Uuid) -> MessageStatus? {
         i := self.index_of(message_id)?;
         m := &self.messages[i];
         MessageStatus { message_id: m.message_id, to: m.to, state: m.state, delivery: m.delivery, wake: m.wake, reply_to: opt_uuid(&m.reply_to) }
+    }
+
+    pub fn get_message_full(&self, message_id: &borg_types::Uuid) -> TeamMessage? {
+        i := self.index_of(message_id)?;
+        self.messages[i].clone()
     }
 
     // Sends `body` to every other member; Steer broadcasts also wake their recipients.

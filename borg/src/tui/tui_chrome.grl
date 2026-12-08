@@ -893,6 +893,9 @@ pub fn slash_commands() -> PickerOption[] {
     cmd(&mut v, "/goal", "view or update the durable goal", "");
     cmd(&mut v, "/plan", "view or update the durable plan", "");
     cmd(&mut v, "/agents", "view and steer subagents", "");
+    cmd(&mut v, "/main", "return to the current director thread", "");
+    cmd(&mut v, "/director", "send text to the current director thread", "");
+    cmd(&mut v, "/promote", "make the focused agent (or TARGET) team director", "");
     cmd(&mut v, "/mcp", "view MCP servers and tools", "");
     cmd(&mut v, "/lsp", "view language server support", "");
     cmd(&mut v, "/extensions", "view the live Blu extension runtime", "");
@@ -914,7 +917,7 @@ pub fn slash_commands() -> PickerOption[] {
 
 // OG `slash_command_needs_argument`: the palette puts these in the composer to finish.
 pub fn slash_command_needs_argument(command: &[u8]) -> bool {
-    return (command == "/queue") || (command == "/steer") || (command == "/ask") || (command == "/team") || (command == "/broadcast");
+    return (command == "/queue") || (command == "/steer") || (command == "/ask") || (command == "/team") || (command == "/broadcast") || (command == "/director");
 }
 
 // The one list of bindings, shared by the keybindings tooltip and the command palette.
@@ -1980,7 +1983,10 @@ pub enum PillKind: u8 {
     BackToDirector = 15,
     JumpToBottom = 16,
     KeyHints = 17,
-    Shells = 18
+    Shells = 18,
+    GitCommit = 19,
+    GitPush = 20,
+    GitPull = 21
 }
 
 pub enum RunState: u8 {
@@ -2039,7 +2045,15 @@ pub struct StatusInput {
     pub hint_context: HintContext,
     pub jump_to_bottom: bool,
     // Label of the director thread to return to; empty when this is the director.
-    pub back_to_director: u8[]
+    pub back_to_director: u8[],
+    // Focused subagent thread view metadata (OG purple status + `to <name>` + `director <path>`).
+    pub focused_subagent: bool,
+    pub focused_agent_name: u8[],
+    pub director_status: u8[],
+    // In-flight footer git command progress indicators.
+    pub git_committing: bool,
+    pub git_pushing: bool,
+    pub git_pulling: bool
 }
 
 impl StatusInput {
@@ -2078,7 +2092,13 @@ impl StatusInput {
             animations: true,
             hint_context: .Idle,
             jump_to_bottom: false,
-            back_to_director: u8[]
+            back_to_director: u8[],
+            focused_subagent: false,
+            focused_agent_name: u8[],
+            director_status: u8[],
+            git_committing: false,
+            git_pushing: false,
+            git_pulling: false
         };
     }
 
@@ -2320,8 +2340,8 @@ pub fn pill_tooltip(kind: PillKind, input: &StatusInput) -> u8[] {
             t.append(&context_label(input));
         },
         .Billing => { t.append("Billing: "); t.append(&input.billing_label); t.append(" · click to switch (/login)"); },
-        .Shells => { t.append(&dec(input.shells_count)); t.append(" background shell(s) running"); },
-        .Watches => { t.append(&dec(input.watches_count)); t.append(" active watchers · click to list"); },
+        .Shells => { t.append(&dec(input.shells_count)); t.append(" background shell(s) · click to inspect"); },
+        .Watches => { t.append(&dec(input.watches_count)); t.append(" active watcher(s) · click to manage"); },
         .Cwd => { t.append(&input.cwd); t.append(" · click to change directory (/dir)"); },
         .Git => {
             match &input.git {
@@ -2329,9 +2349,58 @@ pub fn pill_tooltip(kind: PillKind, input: &StatusInput) -> u8[] {
                 None => { t.append("Not a git repository"); }
             }
         },
+        .GitCommit => {
+            match &input.git {
+                Some(g) => {
+                    if input.git_committing {
+                        t.append("Committing on ");
+                        t.append(&g.branch);
+                        t.append("…");
+                    } else {
+                        t.append("Commit · click to commit and push all changes on ");
+                        t.append(&g.branch);
+                    }
+                },
+                None => { t.append("Commit changes"); }
+            }
+        },
+        .GitPush => {
+            match &input.git {
+                Some(g) => {
+                    if input.git_pushing {
+                        t.append("Pushing ");
+                        t.append(&g.branch);
+                        t.append(" to upstream…");
+                    } else {
+                        t.append("Push · click to push ");
+                        t.append(&dec(g.ahead));
+                        t.append(if g.ahead == 1 { " commit on " } else { " commits on " });
+                        t.append(&g.branch);
+                    }
+                },
+                None => { t.append("Push to upstream"); }
+            }
+        },
+        .GitPull => {
+            match &input.git {
+                Some(g) => {
+                    if input.git_pulling {
+                        t.append("Pulling ");
+                        t.append(&g.branch);
+                        t.append(" from upstream…");
+                    } else {
+                        t.append("Pull · click to pull ");
+                        t.append(&dec(g.behind));
+                        t.append(if g.behind == 1 { " upstream commit onto " } else { " upstream commits onto " });
+                        t.append(&g.branch);
+                    }
+                },
+                None => { t.append("Pull from upstream"); }
+            }
+        },
         .Settings => { t.append("Settings (/settings)"); },
         .Resume => { t.append("Resume a saved session (Ctrl+R)"); },
-        .BackToDirector => { t.append("Return to the director thread"); },
+        .BackToDirector => { t.append("Return to the director thread (/main)"); },
         .JumpToBottom => { t.append("Jump to the latest message"); },
         .KeyHints => { t.append("Keybindings and commands (Tab or ?)"); }
     }
@@ -2397,7 +2466,7 @@ fn draw_segs(grid: &mut tui_term::CellGrid, segs: &Seg[], x0: u64, y: u64, max_x
 fn status_seg(input: &StatusInput) -> Seg {
     hovered := input.is_hovered(.Status);
     waiting := (input.state == .Waiting) || (input.turn_label == "waiting");
-    color := if waiting { tui_term::GRAY } else { state_color(input.state) };
+    color := if waiting { tui_term::GRAY } else if input.focused_subagent && ((input.state == .Ready) || (input.state == .Busy)) { tui_term::SUBAGENT_PURPLE } else { state_color(input.state) };
     actionable := (input.state == .Busy) || (input.state == .Approval) || (input.state == .Offline);
     highlight := hovered && actionable;
     mut fgc := color;
@@ -2434,7 +2503,7 @@ fn status_seg(input: &StatusInput) -> Seg {
         spans.push(sp(&e, st(fgc, tui_term::RESET, attrs)));
     }
     // Running sweep (OG `apply_running_status_shimmer`): per cell sunburst color, bold.
-    if (input.state == .Busy) && !waiting && input.animations && !highlight {
+    if (input.state == .Busy) && !waiting && !input.focused_subagent && input.animations && !highlight {
         spans = shimmer_spans(&spans, input.phase_ms);
     }
     return Seg { spans: spans, kind: .Status, clickable: actionable, prio: 1000 };
@@ -2568,6 +2637,23 @@ fn core_segs(input: &StatusInput, launch: bool) -> Seg[] {
         }
         segs.push(value_seg(input, .Context, &ctx, c, prio));
     }
+    if !launch && (input.director_status.len() > 0) {
+        mut dlbl := u8[];
+        if !input.director_status.starts_with("director ") {
+            dlbl.append("director ");
+        }
+        dlbl.append(&input.director_status);
+        mut dseg := seg(&dlbl, st(tui_term::SUBAGENT_PURPLE, tui_term::RESET, tui_term::ATTR_BOLD), .Agents, 450);
+        dseg.clickable = false;
+        segs.push(dseg);
+    }
+    if !launch && input.focused_subagent && (input.focused_agent_name.len() > 0) {
+        mut to_lbl := bytes_of("to ");
+        to_lbl.append(&input.focused_agent_name);
+        mut fseg := seg(&to_lbl, st(tui_term::SUBAGENT_PURPLE, tui_term::RESET, tui_term::ATTR_BOLD), .Agents, 950);
+        fseg.clickable = false;
+        segs.push(fseg);
+    }
     return segs;
 }
 
@@ -2634,7 +2720,7 @@ pub fn draw_active_status_bar(grid: &mut tui_term::CellGrid, y: u16, input: &Sta
         bx := right - w;
         mut style := st(tui_term::GRAY, tui_term::MESSAGE_HOVER_BG, 0);
         if b == .BackToDirector {
-            style = st(tui_term::SUBAGENT_PURPLE, tui_term::RESET, tui_term::ATTR_BOLD);
+            style = st(tui_term::SUBAGENT_PURPLE, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD);
         }
         if input.is_hovered(b) {
             style = st(tui_term::WHITE, tui_term::MESSAGE_HOVER_BG, tui_term::ATTR_BOLD | tui_term::ATTR_UNDERLINE);
@@ -2731,9 +2817,9 @@ pub fn draw_active_footer(grid: &mut tui_term::CellGrid, y: u16, input: &StatusI
     if input.watches_count > 0 {
         mut w := dec(input.watches_count);
         if input.watches_count == 1 {
-            w.append(" watch");
+            w.append(" watcher");
         } else {
-            w.append(" watches");
+            w.append(" watchers");
         }
         segs.push(value_seg(input, .Watches, &w, tui_term::WATCH_PURPLE, 200));
     }
@@ -2751,8 +2837,36 @@ pub fn draw_active_footer(grid: &mut tui_term::CellGrid, y: u16, input: &StatusI
     }
     match &input.git {
         Some(g) => {
-            if (g.branch.len() > 0) || (g.ahead > 0) || (g.behind > 0) {
-                segs.push(Seg { spans: git_status_spans(g, input.is_hovered(.Git)), kind: .Git, clickable: true, prio: 500 });
+            if g.branch.len() > 0 {
+                mut bl := g.branch_label();
+                if input.git_committing {
+                    bl.append("…");
+                }
+                if g.dirty {
+                    segs.push(value_seg(input, .GitCommit, &bl, tui_term::GRAY, 520));
+                } else {
+                    mut clean_s := seg(&bl, tui_term::fg(tui_term::GRAY), .Git, 500);
+                    clean_s.clickable = true;
+                    segs.push(clean_s);
+                }
+            }
+            if g.ahead > 0 {
+                mut pu := bytes_of("↑");
+                if input.git_pushing {
+                    pu.append("…");
+                } else {
+                    pu.append(&dec(g.ahead));
+                }
+                segs.push(value_seg(input, .GitPush, &pu, tui_term::GRAY, 515));
+            }
+            if g.behind > 0 {
+                mut pl := bytes_of("↓");
+                if input.git_pulling {
+                    pl.append("…");
+                } else {
+                    pl.append(&dec(g.behind));
+                }
+                segs.push(value_seg(input, .GitPull, &pl, tui_term::GRAY, 510));
             }
         },
         None => {}

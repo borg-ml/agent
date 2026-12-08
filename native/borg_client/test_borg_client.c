@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <time.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <openssl/evp.h>
@@ -1892,6 +1893,43 @@ static void test_first_contact_pairing(const Keys *k) {
            "wrong root digest AUTH_BLOCKED, nothing persisted\n");
 }
 
+static void test_disk_full_fallback(const Keys *k) {
+    char dir[] = "/tmp/borg-client-ro-XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    char db[256];
+    snprintf(db, sizeof db, "%s/client.db", dir);
+    BorgClientConfig cfg = base_cfg(k, db);
+    BorgClient *c = NULL;
+    OK(borg_client_new(&cfg, &c));
+    uint8_t sid[16] = {9};
+    OK(borg_client_subscribe(c, sid, 1, 0, 100));
+    /* Make the database + WAL files read-only so subsequent disk writes fail like a full/RO disk. */
+    char wal[280], shm[280];
+    snprintf(wal, sizeof wal, "%s-wal", db);
+    snprintf(shm, sizeof shm, "%s-shm", db);
+    CHECK(chmod(db, 0444) == 0);
+    (void)chmod(wal, 0444);
+    (void)chmod(shm, 0444);
+    CHECK(chmod(dir, 0555) == 0);
+    /* Enqueueing a prompt and subscribing to another session must fall back cleanly to :memory:. */
+    uint8_t cmd_id[16] = {0};
+    OK(borg_client_send_prompt(c, sid, "free disk space", NULL, 0, 200, cmd_id));
+    uint32_t pending = 0;
+    OK(borg_client_outbox_count(c, &pending));
+    CHECK(pending == 1);
+    uint8_t sid2[16] = {10};
+    OK(borg_client_subscribe(c, sid2, 1, 0, 210));
+    borg_client_free(c);
+    CHECK(chmod(dir, 0700) == 0);
+    (void)chmod(db, 0600);
+    (void)chmod(wal, 0600);
+    (void)chmod(shm, 0600);
+    char rm_cmd[300];
+    snprintf(rm_cmd, sizeof rm_cmd, "rm -rf '%s'", dir);
+    CHECK(system(rm_cmd) == 0);
+    printf("ok  mid-session disk-full/read-only DB seamlessly falls back to :memory:\n");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     Keys k;
@@ -1907,6 +1945,7 @@ int main(void) {
     test_outbox_cold_restart(&k);
     test_supervisor(&k);
     test_first_contact_pairing(&k);
+    test_disk_full_fallback(&k);
     for (size_t i = 0; i < EVS_MAX; i++) buf_free(&g_ev.capnp[i]);
     keys_free(&k);
     printf("all borg_client tests passed\n");

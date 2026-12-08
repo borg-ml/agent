@@ -1188,6 +1188,12 @@ pub fn image_format(data: &[u8]) -> string? {
     if (data.len() >= 3) && (data[0] == 0xffu8) && (data[1] == 0xd8u8) && (data[2] == 0xffu8) {
         return "jpeg".to_string();
     }
+    if (data.len() >= 12) && (data[0..4] == b"RIFF") && (data[8..12] == b"WEBP") {
+        return "webp".to_string();
+    }
+    if (data.len() >= 6) && ((data[0..6] == b"GIF87a") || (data[0..6] == b"GIF89a")) {
+        return "gif".to_string();
+    }
     None
 }
 
@@ -1215,7 +1221,7 @@ pub fn inspect_image_bytes(
     max_bytes: u64
 ) -> ToolError!ImageInfo {
     let Some(format) = image_format(data) else {
-        return ToolError::Invalid(f"{shown} is not a PNG or JPEG image");
+        return ToolError::Invalid(f"{shown} is not a PNG, JPEG, WebP, or GIF image");
     };
     mut dim := DEFAULT_IMAGE_DIM;
     if max_dim != 0 {

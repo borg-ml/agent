@@ -1,5 +1,7 @@
 module tui_app_test;
 use fs;
+use process;
+use time;
 use strings;
 use json;
 use tui_term;
@@ -405,8 +407,8 @@ fn runs_and_cards(st: &mut Stats) {
     check(st, "clicking reasoning expands it", app.model.items[5].expanded && find_row(&app, "the options").is_some());
 
     // The agents pill opens the team drawer.
-    app.model.team.push(tui_widgets::TeamRow { id: u8[1; 16], name: "explorer".bytes().copy(), model: "opus".bytes().copy(), state: tui_widgets::TURN_RUNNING, summary: u8[] });
-    app.model.team.push(tui_widgets::TeamRow { id: u8[2; 16], name: "reviewer".bytes().copy(), model: "sonnet".bytes().copy(), state: tui_widgets::TURN_AWAITING_INPUT, summary: u8[] });
+    app.model.team.push(tui_widgets::TeamRow::basic(u8[1; 16], "explorer".bytes().copy(), "opus".bytes().copy(), tui_widgets::TURN_RUNNING, u8[]));
+    app.model.team.push(tui_widgets::TeamRow::basic(u8[2; 16], "reviewer".bytes().copy(), "sonnet".bytes().copy(), tui_widgets::TURN_AWAITING_INPUT, u8[]));
     app.state.dirty.mark(tui_state::DIRTY_STATUS);
     frame(&mut app, 1006);
     sy := app.model.layout.status_y.u64();
@@ -2133,7 +2135,7 @@ fn og_parity_and_image_upload(st: &mut Stats) {
     check(st, "live reasoning shows braille spinner", row(&app, r_th).find(spin.bytes()).is_some() && row(&app, r_th).find("◇").is_none());
     check(st, "backgrounded tool shows braille spinner and label", row(&app, r_bg).find(spin.bytes()).is_some() && row(&app, r_bg).find("Running in background").is_some());
     check(st, "running statusline uses OG 'running' word", row(&app, sy).find("running").is_some() && row(&app, sy).find("working").is_none());
-    check(st, "footer shows billing, shells, watches, and path", row(&app, fy).find("Claude sub").is_some() && row(&app, fy).find("1 shell").is_some() && row(&app, fy).find("2 watches").is_some() && row(&app, fy).find("~/agent").is_some());
+    check(st, "footer shows billing, shells, watchers, and path", row(&app, fy).find("Claude sub").is_some() && row(&app, fy).find("1 shell").is_some() && row(&app, fy).find("2 watchers").is_some() && row(&app, fy).find("~/agent").is_some());
 
     app.set_turn(1, tui_widgets::TURN_COMPLETED);
     app.ingest(&notice_event(&u8[7; 16], 43, "goal", "Goal active: ship parity"));
@@ -2171,6 +2173,175 @@ fn og_parity_and_image_upload(st: &mut Stats) {
     check(st, "SendPrompt carries uploaded image blob sha256 after FinishBlobUpload ack", sent_att_count == 1);
 }
 
+fn subagent_git_watchers_kitty(st: &mut Stats) {
+    // 1. OG Team switcher popup & subagent main-thread view replacement.
+    mut app := tui_app::AppController::new(110, 32);
+    header(&mut app);
+    root_id := tui_app::parse_uuid("00000000-0000-0000-0000-000000000001") ?? u8[1; 16];
+    child1 := tui_app::parse_uuid("00000000-0000-0000-0000-000000000002") ?? u8[2; 16];
+    child2 := tui_app::parse_uuid("00000000-0000-0000-0000-000000000003") ?? u8[3; 16];
+    app.switch_session(&root_id);
+    app.model.items.push(tui_widgets::Item::message(.User, 10, "host main message"));
+    mut sp_tool := tui_widgets::Item::tool(11, "spawn_agent", "worker1: audit store", tui_widgets::TOOL_SUCCEEDED);
+    sp_tool.output = "{\"session_id\":\"00000000-0000-0000-0000-000000000002\",\"path\":\"/root/worker1\"}".bytes().copy();
+    app.model.items.push(sp_tool);
+    roster_json := "{\"root_session_id\":\"00000000-0000-0000-0000-000000000001\",\"director_session_id\":\"00000000-0000-0000-0000-000000000001\",\"director_path\":\"/root\",\"director_epoch\":0,\"agents\":[{\"session_id\":\"00000000-0000-0000-0000-000000000001\",\"parent_id\":\"\",\"path\":\"/root\",\"model\":\"gemini-4-neon\",\"effort\":\"high\",\"fast\":false,\"ultrafast\":false,\"state\":0,\"phase\":\"idle\",\"active\":false,\"waiting\":false,\"is_root\":true,\"is_director\":true,\"context_used\":12000},{\"session_id\":\"00000000-0000-0000-0000-000000000002\",\"parent_id\":\"00000000-0000-0000-0000-000000000001\",\"path\":\"/root/worker1\",\"model\":\"claude-opus-5-5\",\"effort\":\"high\",\"fast\":true,\"ultrafast\":false,\"state\":2,\"phase\":\"running\",\"active\":true,\"waiting\":false,\"is_root\":false,\"is_director\":false,\"context_used\":4500},{\"session_id\":\"00000000-0000-0000-0000-000000000003\",\"parent_id\":\"00000000-0000-0000-0000-000000000001\",\"path\":\"/root/old_scout\",\"model\":\"gpt-6.2-sol\",\"effort\":\"medium\",\"fast\":false,\"ultrafast\":false,\"state\":6,\"phase\":\"done\",\"active\":false,\"waiting\":false,\"is_root\":false,\"is_director\":false,\"context_used\":900}]}";
+    roster_val := json::parse(roster_json.bytes()) ?? json::Value::Null;
+    app.on_rpc_reply("team.roster", true, &roster_val);
+    frame(&mut app, 1000);
+    sy := app.model.layout.status_y.u64();
+    ag := pill(&app, .Agents) ?? panic("agents pill missing");
+    // Hover over Agents pill opens the OG Team table popup with director row + collapsible Inactive section.
+    hover(&mut app, ag.x + 1, sy);
+    frame(&mut app, 1010);
+    check(st, "hovering Agents opens OG Team table with director and collapsible Inactive",
+        app.model.team_hover_open && find_row(&app, "AGENT").is_some() &&
+        find_row(&app, "director").is_some() && find_row(&app, "worker1").is_some() &&
+        find_row(&app, "Inactive · 1").is_some());
+    // Click Agents to pin drawer, press '2' to jump into worker1 replacing main thread view.
+    click(&mut app, ag.x + 1, sy);
+    frame(&mut app, 1020);
+    app.handle_event(key(.Char(50), 0));
+    frame(&mut app, 1030);
+    check(st, "selecting subagent replaces main thread view with purple composer and ← director",
+        app.model.focused_subagent && (app.session_id == child1) && (app.subscribe == child1) &&
+        (app.model.focused_agent_name == "worker1") &&
+        (cell_at(&app, app.model.layout.composer_x + 1, app.model.layout.composer_y.u64()).bg == tui_term::SUBAGENT_COMPOSER_BG) &&
+        find_row(&app, "Redirect worker1").is_some() &&
+        pill(&app, .BackToDirector).is_some() && find_row(&app, "host main message").is_none());
+    // Click ← director to return to host and restore cached transcript.
+    back := pill(&app, .BackToDirector) ?? panic("back_to_director pill");
+    click(&mut app, back.x + 1, sy);
+    frame(&mut app, 1040);
+    check(st, "clicking ← director restores host session and cached transcript",
+        !app.model.focused_subagent && (app.session_id == root_id) && find_row(&app, "host main message").is_some());
+    // Clicking spawn_agent card in transcript jumps straight into that subagent thread!
+    sp_row := find_row(&app, "worker1: audit store") ?? 0;
+    click(&mut app, 8, sp_row);
+    frame(&mut app, 1050);
+    check(st, "clicking spawn_agent card opens that subagent thread",
+        app.model.focused_subagent && (app.session_id == child1));
+    // /main also returns to host.
+    app.run_slash("/main");
+    frame(&mut app, 1060);
+    check(st, "/main returns from subagent to host thread", !app.model.focused_subagent && (app.session_id == root_id));
+    // Expanding Inactive row reveals inactive child2.
+    app.open_team_drawer(false);
+    frame(&mut app, 1070);
+    inact_r := find_row(&app, "Inactive · 1") ?? 0;
+    click(&mut app, app.model.team_box.x + 2, inact_r);
+    frame(&mut app, 1080);
+    check(st, "clicking Inactive header expands inactive subagents",
+        app.model.team_inactive_expanded && find_row(&app, "old_scout").is_some());
+    app.close_team_menu();
+    _ := child2;
+
+    // 2. Watchers and Shells popups.
+    wval := json::parse("{\"watchers\":[{\"watch_id\":\"00000000-0000-0000-0000-000000000099\",\"label\":\"cargo test\",\"pending\":1,\"running\":true}]}".bytes()) ?? json::Value::Null;
+    sval := json::parse("{\"shells\":[{\"id\":\"sh-1\",\"label\":\"sleep 30\",\"block_id\":0,\"started_ms\":1000,\"running\":true}]}".bytes()) ?? json::Value::Null;
+    app.on_rpc_reply("watchers.list", true, &wval);
+    app.on_rpc_reply("shells.list", true, &sval);
+    frame(&mut app, 1100);
+    fy := app.model.layout.footer_y.u64();
+    wp := pill(&app, .Watches) ?? panic("watches pill");
+    click(&mut app, wp.x + 1, fy);
+    frame(&mut app, 1110);
+    check(st, "clicking watchers pill opens Watchers popup", app.model.watch_menu_open && find_row(&app, "cargo test").is_some());
+    sp := pill(&app, .Shells) ?? panic("shells pill");
+    click(&mut app, sp.x + 1, fy);
+    frame(&mut app, 1120);
+    check(st, "clicking shells pill opens Shells popup", app.model.shell_menu_open && !app.model.watch_menu_open && find_row(&app, "sleep 30").is_some());
+    app.model.shell_menu_open = false;
+
+    // 3. Non-blocking footer git commit & push + pull against a real temp git repo & bare remote.
+    base := "/tmp/borg-tui-git-test".to_string();
+    _ := process::run(&args(&["rm", "-rf", &base]));
+    remote := f"{base}/remote.git";
+    work := f"{base}/work";
+    work2 := f"{base}/work2";
+    _ := process::run(&args(&["mkdir", "-p", &base]));
+    _ := process::run(&args(&["git", "init", "--bare", &remote]));
+    _ := process::run(&args(&["git", "clone", &remote, &work]));
+    _ := process::run(&args(&["git", "-C", &work, "config", "user.name", "Test"]));
+    _ := process::run(&args(&["git", "-C", &work, "config", "user.email", "t@example.com"]));
+    _ := fs::write(f"{work}/a.txt".bytes(), b"v1\n");
+    _ := process::run(&args(&["git", "-C", &work, "add", "-A"]));
+    _ := process::run(&args(&["git", "-C", &work, "commit", "-m", "init"]));
+    _ := process::run(&args(&["git", "-C", &work, "push", "-u", "origin", "HEAD"]));
+    _ := fs::write(f"{work}/b.txt".bytes(), b"dirty change\n");
+    app.model.cwd = work.bytes().copy();
+    app.git_enabled = true;
+    app.git.invalidate(work.bytes());
+    app.refresh_git(2000);
+    frame(&mut app, 2000);
+    gcommit := pill(&app, .GitCommit);
+    check(st, "dirty git repo exposes GitCommit pill", gcommit.is_some());
+    app.start_git_commit_push();
+    check(st, "git commit & push runs asynchronously without blocking UI", app.model.git_committing && (app.git_jobs.len() == 1));
+    mut tms: u64 = 2050;
+    for _ in 120 {
+        if app.git_jobs.len() == 0 {
+            break;
+        }
+        time::sleep_ms(20);
+        tms += 20;
+        app.tick(tms);
+    }
+    check(st, "non-blocking git commit & push finishes and clears dirty status",
+        !app.model.git_committing && (app.git_jobs.len() == 0) &&
+        match &app.model.git { Some(g) => !g.dirty && (g.ahead == 0), None => false });
+    // Push a commit from a second clone, then test non-blocking GitPull.
+    _ := process::run(&args(&["git", "clone", &remote, &work2]));
+    _ := process::run(&args(&["git", "-C", &work2, "config", "user.name", "Test"]));
+    _ := process::run(&args(&["git", "-C", &work2, "config", "user.email", "t@example.com"]));
+    _ := fs::write(f"{work2}/c.txt".bytes(), b"from remote\n");
+    _ := process::run(&args(&["git", "-C", &work2, "add", "-A"]));
+    _ := process::run(&args(&["git", "-C", &work2, "commit", "-m", "remote commit"]));
+    _ := process::run(&args(&["git", "-C", &work2, "push"]));
+    app.start_git_pull();
+    check(st, "git pull starts asynchronously", app.model.git_pulling && (app.git_jobs.len() == 1));
+    for _ in 120 {
+        if app.git_jobs.len() == 0 {
+            break;
+        }
+        time::sleep_ms(20);
+        tms += 20;
+        app.tick(tms);
+    }
+    check(st, "non-blocking git pull fetches remote file",
+        !app.model.git_pulling && fs::exists(f"{work}/c.txt".bytes()));
+    _ := process::run(&args(&["rm", "-rf", &base]));
+
+    // 4. Kitty protocol env fallback, viewport clamping, and overlay graphics clearing.
+    check(st, "GHOSTTY_RESOURCES_DIR selects Kitty protocol",
+        tui_app::detect_image_protocol_with_env("", "xterm-256color", "", "/usr/share/ghostty", "", "") == .Kitty);
+    check(st, "KITTY_WINDOW_ID selects Kitty protocol",
+        tui_app::detect_image_protocol_with_env("", "xterm-256color", "", "", "1", "") == .Kitty);
+    mut kapp := tui_app::AppController::new(80, 14);
+    kapp.img_proto = .Kitty;
+    // Valid 1x1 red PNG
+    png1 := u8[137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,2,0,0,0,144,119,83,222,0,0,0,12,73,68,65,84,120,156,99,248,207,192,0,0,3,1,1,0,201,254,146,239,0,0,0,0,73,69,78,68,174,66,96,130];
+    kapp.state.viewport.follow_tail = false;
+    bid := u8[7; 32];
+    kapp.blob_cache.push(tui_app::BlobEntry { blob_id: bid.copy(), data: png1 });
+    mut kim := tui_widgets::Item::new(.Image, 50);
+    kim.img_w = 800;
+    kim.img_h = 800;
+    kim.ref_id = bid;
+    kim.text = "tall.png".bytes().copy();
+    kapp.model.items.push(kim);
+    out1 := frame(&mut kapp, 3000);
+    check(st, "Kitty image slot clamps strictly inside transcript viewport and emits C=1 Kitty sequence",
+        (kapp.model.image_slots.len() == 1) &&
+        (kapp.model.image_slots[0].y + kapp.model.image_slots[0].rows <= kapp.model.layout.transcript_y + kapp.model.layout.transcript_h) &&
+        kapp.kitty_drawn && out1.find("\x1b_G").is_some() && out1.find(",C=1").is_some());
+    // Opening an overlay emits Kitty delete-all and suppresses redrawing image over the popup.
+    kapp.open_palette();
+    out2 := frame(&mut kapp, 3010);
+    check(st, "opening an overlay clears Kitty graphics and suppresses redrawing over modal",
+        !kapp.kitty_drawn && out2.find("\x1b_Ga=d,d=a,q=2\x1b\\").is_some());
+}
+
 fn main() -> u64 {
     mut st := Stats { passed: 0, failed: 0 };
     launch_88x56(&mut st);
@@ -2200,6 +2371,7 @@ fn main() -> u64 {
     export_flow(&mut st);
     cli(&mut st);
     og_parity_and_image_upload(&mut st);
+    subagent_git_watchers_kitty(&mut st);
     println(f"tui_app_test: {st.passed} passed, {st.failed} failed");
     if st.failed != 0 {
         return 1;
