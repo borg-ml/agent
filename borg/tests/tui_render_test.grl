@@ -500,6 +500,60 @@ fn cards(st: &mut Stats) {
     check(st, "subagent card", sub_head == "▌ w_tui_render  ◌ waiting");
 }
 
+fn rich_tool_outcomes(st: &mut Stats) {
+    mut read_v := tui_render::ToolCallView::new("Read", "src/engine_ui_canvas.grl:100-180", "rs", "");
+    read_v.outcome = "81 lines".bytes().copy();
+    read_v.output = "fn draw_hud() {\n    let x = 1;\n}\n".bytes().copy();
+    read_v.expanded = true;
+
+    mut search_v := tui_render::ToolCallView::new("Search", "\"draw_field_hud\" in src/", "text", "");
+    search_v.outcome = "14 matches".bytes().copy();
+    search_v.started_ms = 1000;
+    search_v.ended_ms = 3000;
+
+    mut edit_v := tui_render::ToolCallView::new("Edit", "src/hud.rs", "diff:rs", "--- src/hud.rs\n+++ src/hud.rs\n@@ -1,1 +1,2 @@\n-old\n+new1\n+new2\n");
+    edit_v.outcome = "+2 -1".bytes().copy();
+
+    mut fail_v := tui_render::ToolCallView::new("Run", "cargo test", "command", "cargo test");
+    fail_v.status = tui_render::TOOL_FAILED;
+    fail_v.outcome = "exit 101".bytes().copy();
+
+    entries := tui_render::RenderEntry[
+        tui_render::RenderEntry::tool(read_v),
+        tui_render::RenderEntry::tool(search_v),
+        tui_render::RenderEntry::tool(edit_v),
+        tui_render::RenderEntry::tool(fail_v)
+    ];
+    mut opts := tui_render::RenderOptions::new(88);
+    opts.viewport_h = 15;
+    opts.runs.push(tui_render::RunView { start: 0, expanded: true, scroll: 0, follow: true });
+    r := tui_render::render_transcript(&entries, &opts);
+    mut read_line := u8[];
+    mut search_line := u8[];
+    mut edit_idx: u64 = 0;
+    mut fail_idx: u64 = 0;
+    mut saw_numbered_code := false;
+    for li, l in &r.lines {
+        p := l.plain();
+        if has(&p, "src/engine_ui_canvas.grl:100-180") {
+            read_line = p;
+        } else if has(&p, "\"draw_field_hud\"") {
+            search_line = p;
+        } else if has(&p, "src/hud.rs") && has(&p, "+2") {
+            edit_idx = li;
+        } else if has(&p, "cargo test") && has(&p, "exit 101") {
+            fail_idx = li;
+        } else if has(&p, "1 │ fn draw_hud()") {
+            saw_numbered_code = true;
+        }
+    }
+    check(st, "read row shows path:start-end and right-aligned line count", has(&read_line, "src/engine_ui_canvas.grl:100-180") && read_line.ends_with("81 lines "));
+    check(st, "expanded read renders syntax-highlighted numbered source", saw_numbered_code);
+    check(st, "search row combines outcome and elapsed timer", has(&search_line, "\"draw_field_hud\" in src/") && search_line.ends_with("14 matches  2s "));
+    check(st, "edit outcome colours +added green and -removed red", has_span(&r.lines[edit_idx], "+2", tui_term::fg(tui_term::ROLE_DIFF_ADDED)) && has_span(&r.lines[edit_idx], "-1", tui_term::fg(tui_term::ROLE_DIFF_REMOVED)));
+    check(st, "failed exit outcome renders in light red", has_span(&r.lines[fail_idx], "exit 101", tui_term::fg(tui_term::LIGHT_RED)));
+}
+
 fn main() -> u64 {
     mut st := Stats { passed: 0, failed: 0 };
     diffs(&mut st);
@@ -508,6 +562,7 @@ fn main() -> u64 {
     reasoning(&mut st);
     accordion(&mut st);
     cards(&mut st);
+    rich_tool_outcomes(&mut st);
     println(f"tui_render_test: {st.passed} passed, {st.failed} failed");
     if st.failed != 0 {
         return 1;

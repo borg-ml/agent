@@ -179,11 +179,25 @@ pub struct HistoryEntry {
     pub text: string
 }
 
+pub struct ToolLocation {
+    pub path: string,
+    pub line: u64?,
+    pub end_line: u64?
+}
+
 pub struct ToolRow {
     pub id: string,
     pub title: string,
     pub kind: string,
-    pub status: string
+    pub status: string,
+    pub name: string,
+    pub raw_input: string,
+    pub raw_output: string,
+    pub content_text: string,
+    pub diff_path: string,
+    pub diff_old: string,
+    pub diff_new: string,
+    pub locations: ToolLocation[]
 }
 
 pub struct PlanEntry {
@@ -720,6 +734,94 @@ impl AcpClient {
                 held := self.release_replay();
                 self.visible(held, out);
                 self.commit_step();
+                mut name := prov_types::text_of(update, "name");
+                if name.len() == 0 {
+                    if let Some(meta) = update.get("_meta") {
+                        name = prov_types::text_of(meta, "toolName");
+                        if name.len() == 0 {
+                            if let Some(cc) = meta.get("claudeCode") {
+                                name = prov_types::text_of(cc, "toolName");
+                            }
+                        }
+                    }
+                }
+                mut raw_input := "".text();
+                if let Some(ri) = update.get("rawInput") {
+                    if !ri.is_null() {
+                        raw_input = match ri.as_str() {
+                            Some(s) => s.bytes().text(),
+                            None => json::to_text(ri)
+                        };
+                    }
+                }
+                mut raw_output := "".text();
+                if let Some(ro) = update.get("rawOutput") {
+                    if !ro.is_null() {
+                        raw_output = match ro.as_str() {
+                            Some(s) => s.bytes().text(),
+                            None => json::to_text(ro)
+                        };
+                    }
+                }
+                mut locs := ToolLocation[];
+                if let Some(list) = update.get("locations") {
+                    for i in list.len() {
+                        if let Some(loc) = list.at(i) {
+                            mut p := prov_types::text_of(loc, "path");
+                            if p.len() == 0 {
+                                p = prov_types::text_of(loc, "uri");
+                            }
+                            if p.len() > 0 {
+                                mut line := prov_types::uint_of(loc, "line");
+                                if line.is_none() {
+                                    line = prov_types::uint_of(loc, "startLine");
+                                }
+                                if line.is_none() {
+                                    line = prov_types::uint_of(loc, "start_line");
+                                }
+                                mut end_line := prov_types::uint_of(loc, "endLine");
+                                if end_line.is_none() {
+                                    end_line = prov_types::uint_of(loc, "end_line");
+                                }
+                                locs.push(ToolLocation { path: p, line: line, end_line: end_line });
+                            }
+                        }
+                    }
+                }
+                mut content_text := "".text();
+                mut diff_path := "".text();
+                mut diff_old := "".text();
+                mut diff_new := "".text();
+                if let Some(content) = update.get("content") {
+                    if let Some(arr) = content.as_array() {
+                        for item in arr {
+                            ct := prov_types::text_of(item, "type");
+                            if ct == "diff" {
+                                dp := prov_types::text_of(item, "path");
+                                if dp.len() > 0 {
+                                    diff_path = dp;
+                                    diff_old = prov_types::text_of(item, "oldText");
+                                    diff_new = prov_types::text_of(item, "newText");
+                                }
+                            } else {
+                                mut piece := prov_types::text_of(item, "text");
+                                if piece.len() == 0 {
+                                    if let Some(inner) = item.get("content") {
+                                        piece = prov_types::text_of(inner, "text");
+                                    }
+                                }
+                                if (piece.len() > 0) && (content_text.len() < 16384) {
+                                    if content_text.len() > 0 {
+                                        content_text.append("\n");
+                                    }
+                                    content_text.append(&piece);
+                                }
+                            }
+                        }
+                    } else if delta.len() > 0 {
+                        content_text = delta.bytes().text();
+                    }
+                }
                 out.push(
                     .ToolRow(
                         ToolRow {
@@ -727,6 +829,14 @@ impl AcpClient {
                             title: prov_types::text_of(update, "title"),
                             kind: prov_types::text_of(update, "kind"),
                             status: prov_types::text_of(update, "status"),
+                            name: name,
+                            raw_input: raw_input,
+                            raw_output: raw_output,
+                            content_text: content_text,
+                            diff_path: diff_path,
+                            diff_old: diff_old,
+                            diff_new: diff_new,
+                            locations: locs
                         }
                     )
                 );

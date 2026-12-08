@@ -1306,6 +1306,7 @@ fn model_meta(id: &[u8], custom: &tui_settings::CustomProvider[]) -> (u8[], u8[]
 
 // A prompt waiting for its uploaded image blobs (and optional CreateSession) before dispatching.
 pub struct PendingUploadPrompt {
+    pub session_id: u8[],
     pub text: u8[],
     pub queue: bool,
     pub blob_ids: u8[][],
@@ -1833,6 +1834,7 @@ impl AppController {
             fid := new_cmd_id(self.now_ms.max(1));
             fr := encode_finish_blob_upload(&fid, &tid);
             if self.push_cmd(.FinishBlobUpload, fid.copy(), fr) {
+                self.cache_blob(&sha, &img.data);
                 blobs.push(sha);
                 finishes.push(fid);
             }
@@ -1861,6 +1863,7 @@ impl AppController {
             }
         }
         self.pending_uploads.push(PendingUploadPrompt {
+            session_id: self.session_id.copy(),
             text: body,
             queue: queue,
             blob_ids: blobs,
@@ -1870,30 +1873,33 @@ impl AppController {
     }
 
     fn flush_pending_uploads(&mut self) {
-        if self.session_id.len() != 16 {
-            return;
-        }
         mut i: u64 = 0;
         while i < self.pending_uploads.len() {
-            if !self.pending_uploads[i].waiting_session && (self.pending_uploads[i].finish_cmds.len() == 0) {
+            has_sid := (self.pending_uploads[i].session_id.len() == 16) || (self.session_id.len() == 16);
+            if !self.pending_uploads[i].waiting_session && has_sid && (self.pending_uploads[i].finish_cmds.len() == 0) {
                 p := self.pending_uploads.remove(i);
-                if self.turn_active() && !p.queue {
+                target_sid := if p.session_id.len() == 16 { p.session_id } else { self.session_id.copy() };
+                mut dispatched := false;
+                if self.turn_active() && !p.queue && (target_sid == self.session_id) {
                     mut hex_blobs := json::Value[];
                     for bid in &p.blob_ids {
                         hex_blobs.push(js(&net_tunnel::hex(bid)));
                     }
                     mid := new_cmd_id(self.now_ms.max(1));
                     params := json::to_text(&json::Value::Object(json::Member[
-                        jm("session_id", js(&format_uuid(&self.session_id))),
+                        jm("session_id", js(&format_uuid(&target_sid))),
                         jm("message_id", js(&format_uuid(&mid))),
                         jm("text", js(&p.text)),
                         jm("delivery", js("steer".bytes())),
                         jm("blob_ids", json::Value::Array(hex_blobs))
                     ]));
-                    self.call_rpc("session.prompt", params.bytes());
-                } else {
+                    if self.call_rpc("session.prompt", params.bytes()).len() != 0 {
+                        dispatched = true;
+                    }
+                }
+                if !dispatched {
                     id := new_cmd_id(self.now_ms.max(1));
-                    r := encode_send_prompt_attachments(&id, &self.session_id, &p.text, &p.blob_ids);
+                    r := encode_send_prompt_attachments(&id, &target_sid, &p.text, &p.blob_ids);
                     self.push_cmd(.SendPrompt, id, r);
                 }
             } else {
@@ -6622,6 +6628,21 @@ impl AppController {
 
     // ---- client events ----
 
+    fn cache_blob(&mut self, blob_id: &[u8], data: &[u8]) {
+        if (blob_id.len() != 32) || (data.len() == 0) {
+            return;
+        }
+        for e in &self.blob_cache {
+            if e.blob_id == blob_id {
+                return;
+            }
+        }
+        if self.blob_cache.len() >= 16 {
+            self.blob_cache.remove(0);
+        }
+        self.blob_cache.push(BlobEntry { blob_id: blob_id.copy(), data: data.copy() });
+    }
+
     fn queue_image_blob(&mut self, blob_id: &[u8]) {
         if blob_id.len() != 32 {
             return;
@@ -6679,10 +6700,7 @@ impl AppController {
         if done {
             rx := self.blob_rx.remove(idx);
             if rx.data.len() != 0 {
-                if self.blob_cache.len() >= 16 {
-                    self.blob_cache.remove(0);
-                }
-                self.blob_cache.push(BlobEntry { blob_id: rx.blob_id, data: rx.data });
+                self.cache_blob(&rx.blob_id, &rx.data);
                 self.img_dirty = true;
                 self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
             }
@@ -6808,6 +6826,7 @@ impl AppController {
         }
         if img_blob.len() == 32 {
             self.queue_image_blob(&img_blob);
+            self.img_dirty = true;
         }
         self.reindex_checkpoints();
         self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
@@ -7177,7 +7196,10 @@ impl AppController {
                     self.push_cmd(.SendPrompt, id, r);
                 }
                 for u in self.pending_uploads.len() {
-                    self.pending_uploads[u].waiting_session = false;
+                    if self.pending_uploads[u].waiting_session {
+                        self.pending_uploads[u].session_id = ev.result_id.copy();
+                        self.pending_uploads[u].waiting_session = false;
+                    }
                 }
                 self.flush_pending_uploads();
             } else {
@@ -7376,7 +7398,7 @@ impl AppController {
                     kkey = (kkey ^ ((sl.x.u64() << 48) | (sl.y.u64() << 32) | (sl.cols.u64() << 16) | sl.rows.u64())).wrap_mul(1099511628211);
                 }
             }
-            if img_redraw || (kkey != self.last_kitty_key) {
+            if img_redraw || (kkey != self.last_kitty_key) || (self.img_proto != .Kitty) {
                 self.last_kitty_key = kkey;
                 if (self.img_proto == .Kitty) && self.kitty_drawn {
                     out.append("\x1b_Ga=d,d=a,q=2\x1b\\");

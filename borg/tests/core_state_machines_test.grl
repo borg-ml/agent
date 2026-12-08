@@ -1033,12 +1033,15 @@ fn block_checks(t: &mut Tally) {
         tool_name: "exec".to_string(),
         status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_FAILED),
         summary: "cargo test".to_string(),
+        input_preview: "cargo test --workspace".to_string(),
+        output_preview: "test result: FAILED".to_string(),
         exit_code: Some(-2),
         duration_ms: Some(1500)
     });
     match commit_round_trip(t, &card, "block: tool card frame") {
         .ToolCall(c) => {
             check(t, c.call_id == "call_1" && c.tool_name == "exec" && c.summary == "cargo test", "block: tool card text");
+            check(t, c.input_preview == "cargo test --workspace" && c.output_preview == "test result: FAILED", "block: tool card previews");
             check(t, c.status.u16() == borg_proto::TOOL_STATUS_FAILED && (c.exit_code ?? 0) == -2 && (c.duration_ms ?? 0) == 1500, "block: tool card fields");
         },
         _ => { check(t, false, "block: tool card variant"); }

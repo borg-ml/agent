@@ -569,11 +569,24 @@ pub struct ThinkingBlock {
     pub duration_ms: u32?
 }
 
+fn trunc_utf8(b: &[u8], max_len: u64) -> &[u8] {
+    if b.len() <= max_len {
+        return b;
+    }
+    mut n := max_len;
+    while (n > 0) && ((b[n] & 192) == 128) {
+        n -= 1;
+    }
+    return b[0..n];
+}
+
 pub struct ToolCallBlock {
     pub call_id: string,
     pub tool_name: string,
     pub status: borg_proto::ToolStatus,
     pub summary: string,
+    pub input_preview: string,
+    pub output_preview: string,
     pub exit_code: i32?,
     pub duration_ms: u32?
 }
@@ -654,6 +667,8 @@ impl Block {
                 tool_name: c.tool_name().to_string(),
                 status: c.status(),
                 summary: c.summary().to_string(),
+                input_preview: c.input_preview().to_string(),
+                output_preview: c.output_preview().to_string(),
                 exit_code: exit,
                 duration_ms: duration
             });
@@ -715,7 +730,13 @@ impl Block {
                 w.set_call_id(b, c.call_id.bytes())?;
                 w.set_tool_name(b, c.tool_name.bytes())?;
                 w.set_status(b, c.status)?;
-                w.set_summary(b, c.summary.bytes())?;
+                w.set_summary(b, trunc_utf8(c.summary.bytes(), 1024))?;
+                if c.input_preview.len() != 0 {
+                    w.set_input_preview(b, trunc_utf8(c.input_preview.bytes(), 8192))?;
+                }
+                if c.output_preview.len() != 0 {
+                    w.set_output_preview(b, trunc_utf8(c.output_preview.bytes(), 16384))?;
+                }
                 match &c.exit_code {
                     Some(code) => {
                         w.set_has_exit_code(b, true)?;

@@ -1014,6 +1014,59 @@ fn acp_suite(t: &mut Suite) {
         "initialize;session/new;session/set_model;thinking Considering the request.;tool call-1 pending;permission proceed_once;tool call-1 completed;done end_turn;",
         "acp permission event sequence"
     );
+    mut saw_raw_in := false;
+    mut saw_content := false;
+    for e in &perm.events {
+        match e {
+            ToolRow(r) => {
+                if r.raw_input.contains("ls -la") {
+                    saw_raw_in = true;
+                }
+                if r.content_text.contains("README.md") {
+                    saw_content = true;
+                }
+            },
+            _ => {}
+        }
+    }
+    t.check(saw_raw_in && saw_content, "acp tool_call preserves rawInput and tool_call_update content text");
+
+    // Rich ACP tool_call with locations + rawInput line range + diff content block.
+    mut rich_client := prov_acp::AcpClient::new(prov_acp::antigravity());
+    rich_client.session_id = "s1".text();
+    mut rich_evs := prov_acp::AcpEvent[];
+    rich_client.handle(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"r1\",\"title\":\"File src/engine_ui_canvas.grl\",\"kind\":\"read\",\"status\":\"in_progress\",\"rawInput\":{\"Path\":\"src/engine_ui_canvas.grl\",\"StartLine\":100,\"EndLine\":180},\"locations\":[{\"path\":\"src/engine_ui_canvas.grl\",\"line\":100}]}}}",
+        &mut rich_evs
+    );
+    rich_client.handle(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"e1\",\"kind\":\"edit\",\"status\":\"completed\",\"content\":[{\"type\":\"diff\",\"path\":\"src/hud.rs\",\"oldText\":\"old\",\"newText\":\"new1\\nnew2\"}]}}}",
+        &mut rich_evs
+    );
+    mut rich_read_ok := false;
+    mut rich_diff_ok := false;
+    for e in &rich_evs {
+        match e {
+            ToolRow(r) => {
+                line_ok := if r.locations.len() == 1 {
+                    match &r.locations[0].line {
+                        Some(l) => l == 100,
+                        None => false
+                    }
+                } else {
+                    false
+                };
+                if (r.id == "r1") && (r.locations.len() == 1) && (r.locations[0].path == "src/engine_ui_canvas.grl") && line_ok && r.raw_input.contains("\"EndLine\":180") {
+                    rich_read_ok = true;
+                }
+                if (r.id == "e1") && (r.diff_path == "src/hud.rs") && (r.diff_old == "old") && (r.diff_new == "new1\nnew2") {
+                    rich_diff_ok = true;
+                }
+            },
+            _ => {}
+        }
+    }
+    t.check(rich_read_ok && rich_diff_ok, "acp parses tool_call locations/line, rawInput range, and diff content blocks");
 
     // 8a95b25d: the CANCELED step is omitted from projected history and its already-shown text
     // travels with the steer, which the agent then answers without repeating it.

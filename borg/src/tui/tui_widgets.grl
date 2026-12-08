@@ -829,21 +829,20 @@ fn json_str_field(src: &[u8], key: &[u8]) -> u8[] {
 fn human_tool_name(raw: &[u8]) -> u8[] {
     lower := raw.to_lower();
     match &lower[..] {
-        "read_file" | "read" => { return "Read".bytes().copy(); },
-        "write_file" | "write" => { return "Write".bytes().copy(); },
-        "edit_file" | "edit" | "apply_patch" => { return "Edit".bytes().copy(); },
+        "read_file" | "read" | "view_file" => { return "Read".bytes().copy(); },
+        "write_file" | "write" | "write_to_file" => { return "Write".bytes().copy(); },
+        "edit_file" | "edit" | "apply_patch" | "replace_file_content" | "multi_replace_file_content" => { return "Edit".bytes().copy(); },
         "delete_file" | "delete" | "remove" => { return "Delete".bytes().copy(); },
         "move_file" | "move" | "rename" => { return "Move".bytes().copy(); },
-        "search_files" | "grep" | "search" => { return "Search".bytes().copy(); },
-        "find_files" | "glob" | "find" => { return "Find".bytes().copy(); },
-        "list_files" | "list" | "ls" => { return "List".bytes().copy(); },
-        "exec" | "shell" | "bash" | "run" | "run_command" => { return "Run".bytes().copy(); },
-        "execute" => { return "Execute".bytes().copy(); },
-        "fetch" | "web_fetch" => { return "Fetch".bytes().copy(); },
+        "search_files" | "grep" | "grep_search" | "search" => { return "Search".bytes().copy(); },
+        "find_files" | "find_by_name" | "glob" | "find" => { return "Find".bytes().copy(); },
+        "list_files" | "list_dir" | "list" | "ls" => { return "List".bytes().copy(); },
+        "exec" | "execute" | "shell" | "bash" | "run" | "run_command" => { return "Run".bytes().copy(); },
+        "fetch" | "web_fetch" | "read_url_content" => { return "Fetch".bytes().copy(); },
         "think" => { return "Reasoning".bytes().copy(); },
         "switch_mode" => { return "Switch mode".bytes().copy(); },
         "python" | "runtime_exec" => { return "Run Python".bytes().copy(); },
-        "web_search" => { return "Search web".bytes().copy(); },
+        "web_search" | "search_web" => { return "Search web".bytes().copy(); },
         "show_image" => { return "Show image".bytes().copy(); },
         "spawn_agent" => { return "Spawn".bytes().copy(); },
         "list_agents" => { return "List agents".bytes().copy(); },
@@ -866,14 +865,25 @@ fn human_tool_name(raw: &[u8]) -> u8[] {
         "lsp_definition" => { return "Find definition".bytes().copy(); },
         "lsp_references" => { return "Find references".bytes().copy(); },
         "lsp_hover" => { return "Inspect symbol".bytes().copy(); },
-        "get_goal" | "create_goal" | "update_goal" => { return "Update goal".bytes().copy(); },
-        "get_plan" | "update_plan" => { return "Update plan".bytes().copy(); },
+        "lsp_document_symbols" => { return "List symbols".bytes().copy(); },
+        "lsp_workspace_symbols" => { return "Search symbols".bytes().copy(); },
+        "get_goal" => { return "Read goal".bytes().copy(); },
+        "create_goal" => { return "Create goal".bytes().copy(); },
+        "update_goal" => { return "Update goal".bytes().copy(); },
+        "get_plan" => { return "Read plan".bytes().copy(); },
+        "update_plan" => { return "Update plan".bytes().copy(); },
         "list_extensions" | "reload_extensions" => { return "Manage extensions".bytes().copy(); },
         "other" | "tool" => { return "Action".bytes().copy(); },
         _ => {
+            mut src := raw;
+            if lower.starts_with("mcp__") && (raw.len() > 5) {
+                src = raw[5..raw.len()];
+            } else if lower.starts_with("ext__") && (raw.len() > 5) {
+                src = raw[5..raw.len()];
+            }
             mut out := u8[];
             mut cap_next := true;
-            for b in raw {
+            for b in src {
                 if b == 95 {
                     if (out.len() != 0) && (out[out.len() - 1] != 32) {
                         out.push(32);
@@ -893,10 +903,49 @@ fn human_tool_name(raw: &[u8]) -> u8[] {
     }
 }
 
-fn human_tool_detail(raw_name: &[u8], text: &[u8]) -> u8[] {
+fn path_without_range(s: &[u8]) -> &[u8] {
+    mut end := s.len();
+    if let Some(sp) = s.find(" ") {
+        end = sp;
+    }
+    head := s[0..end];
+    mut i := head.len();
+    while i > 0 {
+        i -= 1;
+        b := head[i];
+        if b == 58 {
+            return head[0..i];
+        }
+        if ((b < 48) || (b > 57)) && (b != 45) {
+            break;
+        }
+    }
+    return head;
+}
+
+fn strip_redundant_detail_prefix<a>(human_name: &[u8], text: &a [u8]) -> &a [u8] {
+    mut t := text.trim();
+    if human_name == "Read" {
+        if t.starts_with("File ") || t.starts_with("file ") || t.starts_with("Read ") || t.starts_with("read ") {
+            t = t[5..t.len()].trim();
+        }
+    } else if (human_name == "Run") || (human_name == "Execute") {
+        if t.starts_with("Run `") && t.ends_with("`") && (t.len() > 6) {
+            t = t[5..t.len() - 1].trim();
+        } else if t.starts_with("Execute `") && t.ends_with("`") && (t.len() > 10) {
+            t = t[9..t.len() - 1].trim();
+        }
+    }
+    return t;
+}
+
+fn human_tool_detail(raw_name: &[u8], human_name: &[u8], text: &[u8]) -> u8[] {
     t := text.trim();
+    if t == "{}" {
+        return u8[];
+    }
     if t.starts_with("{") {
-        for k in ["path", "cmd", "command", "pattern", "query", "task_name", "label", "op", "url", "code"] {
+        for k in ["path", "Path", "file_path", "cmd", "command", "CommandLine", "pattern", "query", "Query", "task_name", "objective", "label", "op", "url", "code"] {
             v := json_str_field(t, k.bytes());
             if v.len() != 0 {
                 return first_line(&v);
@@ -909,8 +958,11 @@ fn human_tool_detail(raw_name: &[u8], text: &[u8]) -> u8[] {
     mut clean := t;
     if clean.starts_with(&pref[..]) {
         clean = clean[pref.len()..clean.len()].trim();
+        if clean == "{}" {
+            return u8[];
+        }
         if clean.starts_with("{") {
-            for k in ["path", "cmd", "command", "pattern", "query", "label", "status"] {
+            for k in ["path", "Path", "cmd", "command", "pattern", "query", "label", "status"] {
                 v := json_str_field(clean, k.bytes());
                 if v.len() != 0 {
                     return first_line(&v);
@@ -918,7 +970,7 @@ fn human_tool_detail(raw_name: &[u8], text: &[u8]) -> u8[] {
             }
         }
     }
-    return first_line(clean);
+    return first_line(strip_redundant_detail_prefix(human_name, clean));
 }
 
 // OG OperationKind: subagent-management calls are delegations (pink), watches pink, peers violet.
@@ -935,15 +987,28 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
     mut name := human_tool_name(&it.label);
     mut first_line := it.text.copy();
     mut extra_out := u8[];
-    if (it.kind != .Diff) {
+    mut outcome := u8[];
+    if it.kind != .Diff {
         if let Some(nl) = it.text.find("\n") {
             first_line = it.text[0..nl].copy();
             if nl + 1 < it.text.len() {
-                extra_out = it.text[nl + 1..it.text.len()].copy();
+                rest := it.text[nl + 1..it.text.len()];
+                if rest.starts_with("outcome: ") {
+                    if let Some(nl2) = rest.find("\n") {
+                        outcome = rest[9..nl2].trim().copy();
+                        if nl2 + 1 < rest.len() {
+                            extra_out = rest[nl2 + 1..rest.len()].copy();
+                        }
+                    } else {
+                        outcome = rest[9..rest.len()].trim().copy();
+                    }
+                } else {
+                    extra_out = rest.copy();
+                }
             }
         }
     }
-    mut detail := human_tool_detail(&it.label, &first_line);
+    mut detail := human_tool_detail(&it.label, &name, &first_line);
     mut body := it.input.copy();
     mut output := if it.output.len() != 0 { it.output.copy() } else { extra_out };
     mut lang := u8[];
@@ -956,6 +1021,7 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
             detail = u8[];
         }
     }
+    lower := it.label.to_lower();
     if it.kind == .Diff {
         name = "Edited".bytes().copy();
         detail = it.label.copy();
@@ -972,10 +1038,26 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
         body = it.output.copy();
         output = u8[];
         lang = "diff".bytes().copy();
+        e := ext_of(path_without_range(&detail));
+        if e.len() != 0 {
+            lang.push(58);
+            lang.append(&e);
+        }
     } else if looks_like_diff(&it.input) {
         lang = "diff".bytes().copy();
+        e := ext_of(path_without_range(&detail));
+        if e.len() != 0 {
+            lang.push(58);
+            lang.append(&e);
+        }
+    } else if (lower == "python") || (lower == "runtime_exec") {
+        lang = "python".bytes().copy();
+    } else if lower.starts_with("lsp_diagnostic") || (lower == "lsp_workspace_diagnostics") {
+        lang = "diagnostic".bytes().copy();
+    } else if (lower == "read") || (lower == "read_file") || (lower == "view_file") {
+        e := ext_of(path_without_range(&detail));
+        lang = if e.len() != 0 { e } else { "text".bytes().copy() };
     } else {
-        lower := it.label.to_lower();
         mut command := false;
         for v in ["bash", "shell", "exec", "run", "command", "terminal"] {
             if lower.starts_with(v) {
@@ -985,7 +1067,18 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
         t := it.input.trim();
         lang = (if command { "command" } else if t.starts_with("{") || t.starts_with("[") { "json" } else { "text" }).bytes().copy();
     }
+    running := (status == TOOL_PENDING) || (status == TOOL_RUNNING) || (status == tui_render::TOOL_BACKGROUND);
+    if (outcome.len() == 0) && !running && it.has_exit && (it.exit_code != 0) {
+        outcome = "exit ".bytes().copy();
+        if it.exit_code < 0 {
+            outcome.push(45);
+            outcome.append(&dec((0 - it.exit_code.i64()).u64()));
+        } else {
+            outcome.append(&dec(it.exit_code.u64()));
+        }
+    }
     mut v := tui_render::ToolCallView::new(&name, &detail, &lang, &body);
+    v.outcome = outcome;
     v.kind = tool_kind(&it.label);
     v.output = output;
     v.status = status;

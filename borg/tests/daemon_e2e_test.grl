@@ -432,7 +432,16 @@ fn block_text(capnp: &[u8]) -> u8[] {
             return n.text.bytes().copy();
         },
         .ToolCall(tc) => {
-            return tc.summary.bytes().copy();
+            mut out := tc.summary.bytes().copy();
+            if tc.input_preview.len() > 0 {
+                out.push(10);
+                out.append(tc.input_preview.bytes());
+            }
+            if tc.output_preview.len() > 0 {
+                out.push(10);
+                out.append(tc.output_preview.bytes());
+            }
+            return out;
         },
         .UndoCheckpoint(u) => {
             return u.label.bytes().copy();
@@ -444,6 +453,24 @@ fn block_text(capnp: &[u8]) -> u8[] {
             return u8[];
         }
     }
+}
+
+fn is_image_ref_commit(capnp: &[u8]) -> bool {
+    m := borg_proto::RenderBlockCommit::decode(1, capnp) ?? return false;
+    match borg_types::Block::read(&m.block()) {
+        .ImageRef(_) => true,
+        _ => false
+    }
+}
+
+fn count_image_refs(c: &Client) -> u64 {
+    mut n: u64 = 0;
+    for e in &c.events {
+        if (e.type == ffi_client::BorgEventType::RenderBlockCommit.u32()) && (e.capnp.len() > 0) && is_image_ref_commit(&e.capnp) {
+            n += 1;
+        }
+    }
+    n
 }
 
 fn commit_texts(c: &Client) -> u8[] {
@@ -683,7 +710,7 @@ fn test_tools(t: &mut Tally) {
     check(t, ack_status(spin_until_ack(&mut c, &mut d, &good, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "tools: exact token accepted");
     check(t, spin_until_idle(&mut c, &mut d, si, 15000), "tools: turn resumed and completed");
     texts := commit_texts(&c);
-    check(t, contains(&texts, b"exec: ") && contains(&texts, b"new contents"), "tools: exec result card committed");
+    check(t, contains(&texts, b"cat notes.txt") && contains(&texts, b"new contents"), "tools: exec result card committed with clean summary and output_preview");
     check(t, contains(&texts, b"Wrote the file and ran it. Done."), "tools: final answer after tool results");
     check(t, contains(&texts, b"can be undone"), "tools: undo checkpoint committed");
     again := approve(&mut c, &sid, &aid, &token);
@@ -823,7 +850,7 @@ fn test_acp(t: &mut Tally, mock: &str) {
     check(t, ack_status(spin_until_ack(&mut c, &mut d, &ok, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "acp: permission approved with the token");
     check(t, spin_until_idle(&mut c, &mut d, si, 15000), "acp: permission turn + queued subagent steer completed");
     after_texts := commit_texts(&c);
-    check(t, contains(&after_texts, b"Run `ls -la`"), "acp: tool_call update committed a live ToolCall card");
+    check(t, contains(&after_texts, b"ls -la") && contains(&after_texts, b"outcome: 3 lines") && contains(&after_texts, b"README.md"), "acp: tool_call update committed a rich ToolCall card with outcome and output_preview");
     check(t, contains(&after_texts, b"The command ran and listed three entries."), "acp: active prompt completed in full without cancellation");
     check(t, contains(&after_texts, b"subagent finished hero assets"), "acp: queued subagent steer delivered as follow-up session/prompt");
     mut cancels_after: u64 = 0;
@@ -1774,6 +1801,16 @@ fn test_images_and_background_steer(t: &mut Tally) {
     }
     check(t, saw_running_on_sub, "img_bg: subscribing mid-turn immediately delivers TurnStateChanged(RUNNING) with turn_id");
     c2.free();
+    // 3b. Sending a second image while a turn is actively running must commit its ImageRef preview
+    // immediately (not wait until the active turn ends) and never emit a duplicate when the queued turn runs.
+    img_before := count_image_refs(&c);
+    qcmd := new_cmd();
+    qbuf := tui_app::encode_send_prompt_attachments(&qcmd, &sid, b"[Image #2] queued image while busy", &atts)!;
+    enqueue_raw(&mut c, .SendPrompt, &qcmd, &qbuf);
+    check(t, ack_status(spin_until_ack(&mut c, &mut d, &qcmd, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "img_bg: queued SendPrompt with 2nd image accepted while busy");
+    spin(&mut c, &mut d, 150);
+    img_mid := count_image_refs(&c);
+    check(t, d.session_busy(si) && (img_mid == img_before + 1), "img_bg: 2nd image ImageRef preview committed immediately while first turn is still running");
     bg_res := d.background_foreground_action(si, 0);
     bg_ok := match bg_res {
         v: json::Value => contains(json::to_text(&v).bytes(), b"\"backgrounded\":true"),
@@ -1781,7 +1818,9 @@ fn test_images_and_background_steer(t: &mut Tally) {
     };
     check(t, bg_ok, "img_bg: explicit background_foreground_action succeeds");
     check(t, contains(json::to_text(&d.settings_json(Some(si))).bytes(), b"\"shells_count\":1"), "img_bg: shells_count is 1 after explicit background");
-    check(t, spin_until_idle(&mut c, &mut d, si, 10000), "img_bg: turn completes after explicit background");
+    check(t, spin_until_idle(&mut c, &mut d, si, 10000), "img_bg: turn and queued 2nd image turn complete after explicit background");
+    img_after := count_image_refs(&c);
+    check(t, img_after == img_mid, "img_bg: queued 2nd image turn did not emit a duplicate ImageRef");
     check(t, contains(json::to_text(&d.settings_json(Some(si))).bytes(), b"\"turn_active\":false"), "img_bg: settings_json reports turn_active=false once turn finishes");
     deadline = now() + 5000;
     while (!fs::exists(marker_file.bytes()) || contains(json::to_text(&d.settings_json(Some(si))).bytes(), b"\"shells_count\":1")) && (now() < deadline) {

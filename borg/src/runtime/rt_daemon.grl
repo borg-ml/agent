@@ -1115,7 +1115,20 @@ struct AcpToolBlock {
     block_id: u64,
     started_ms: u64,
     tool_name: string,
+    raw_name: string,
+    title: string,
+    raw_input: string,
+    raw_output: string,
+    content_text: string,
+    diff_path: string,
+    diff_old: string,
+    diff_new: string,
+    loc_path: string,
+    loc_line: u64?,
+    loc_end_line: u64?,
     summary: string,
+    input_preview: string,
+    output_preview: string,
     terminal: bool
 }
 
@@ -3656,14 +3669,21 @@ impl Daemon {
         if self.conns[i].closed {
             return;
         }
-        if self.conns[i].has_tunnel && self.conns[i].tunnel.established() {
-            drain_outq(&mut self.conns[i]);
-        }
         mut units := u8[][];
         if self.conns[i].has_tunnel {
             loop {
-                u := self.conns[i].tunnel.poll_transmit() ?? break;
-                units.push(u);
+                if self.conns[i].tunnel.established() {
+                    drain_outq(&mut self.conns[i]);
+                }
+                mut got: u64 = 0;
+                loop {
+                    u := self.conns[i].tunnel.poll_transmit() ?? break;
+                    units.push(u);
+                    got += 1;
+                }
+                if got == 0 {
+                    break;
+                }
             }
         }
         if self.conns[i].wire == WIRE_RELAY {
@@ -3746,7 +3766,27 @@ impl Daemon {
             return;
         }
         if lane == 0 {
-            self.conns[i].tunnel.send(0, k, 0, payload) ?? ();
+            mut queued_l0 := false;
+            for o in &self.conns[i].outq {
+                if o.lane == 0 {
+                    queued_l0 = true;
+                    break;
+                }
+            }
+            if !queued_l0 {
+                sent := match self.conns[i].tunnel.send(0, k, 0, payload.copy()) {
+                    e: net_mux::MuxError => {
+                        _ := e;
+                        false
+                    },
+                    _ => true
+                };
+                if !sent {
+                    self.conns[i].outq.push(Out { lane: 0, kind: k, stream: 0, payload: payload });
+                }
+            } else {
+                self.conns[i].outq.push(Out { lane: 0, kind: k, stream: 0, payload: payload });
+            }
         } else {
             self.conns[i].outq.push(Out { lane: lane, kind: k, stream: 1, payload: payload });
         }
@@ -4686,19 +4726,81 @@ impl Daemon {
         }
         turn := if self.sessions[si].turn.active { self.sessions[si].turn.id } else { self.sessions[si].next_turn };
         self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, if shown.len() > 0 { shown } else { text }, code);
+        mut ready_blobs := copy_strings(blobs);
+        mut pass_emit := emit_blocks;
+        if emit_blocks && (blobs.len() > 0) {
+            ready_blobs = self.emit_blob_blocks(si, turn, blobs);
+            pass_emit = false;
+        }
         if self.sessions[si].turn.active {
             if steer {
                 if preempt {
-                    self.steer_turn_with_blobs(si, text, blobs, emit_blocks);
+                    self.steer_turn_with_blobs(si, text, &ready_blobs, pass_emit);
                 } else {
-                    self.sessions[si].turn.pending_steers.push(QueuedPrompt { text: text.text(), blobs: copy_strings(blobs), emit_blocks: emit_blocks });
+                    self.sessions[si].turn.pending_steers.push(QueuedPrompt { text: text.text(), blobs: ready_blobs, emit_blocks: pass_emit });
                 }
             } else {
-                self.sessions[si].queue.push(QueuedPrompt { text: text.text(), blobs: copy_strings(blobs), emit_blocks: emit_blocks });
+                self.sessions[si].queue.push(QueuedPrompt { text: text.text(), blobs: ready_blobs, emit_blocks: pass_emit });
             }
             return;
         }
-        self.start_turn_with_blobs(si, text, blobs, emit_blocks);
+        self.start_turn_with_blobs(si, text, &ready_blobs, pass_emit);
+    }
+
+    // Validates/normalizes uploaded image blobs and immediately commits `ImageRef` render blocks
+    // right under the user's message so previews appear immediately even while a turn is queued/steered.
+    fn emit_blob_blocks(&mut self, si: u64, turn: u64, blobs: &string[]) -> string[] {
+        mut out := string[];
+        for hex_id in blobs {
+            if hex_id.len() == 0 {
+                continue;
+            }
+            bytes := match self.store_get_blob(hex_id) {
+                Some(b) => b,
+                None => { continue; }
+            };
+            if bytes.len() == 0 {
+                continue;
+            }
+            mut store_hex := hex_id.bytes().text();
+            mut mime := Daemon::detect_mime(&bytes);
+            mut send_bytes := bytes.copy();
+            mut w: u32 = 0;
+            mut h: u32 = 0;
+            mut decoded_ok := false;
+            match tool_builtins::inspect_image_bytes(hex_id.bytes().text(), &bytes, 0, 0) {
+                im: tool_builtins::ImageInfo => {
+                    decoded_ok = true;
+                    w = im.out_width.min(4294967295).wrap_u32();
+                    h = im.out_height.min(4294967295).wrap_u32();
+                    if (bytes.len() > 4194304) || ((im.png.len() > 0) && im.resized) {
+                        nh := self.store_put_blob(&im.png, "image/png", Some(si));
+                        if nh.len() > 0 {
+                            store_hex = nh;
+                            mime = "image/png".to_string();
+                            send_bytes = im.png.copy();
+                        }
+                    }
+                },
+                _ => {}
+            }
+            if !decoded_ok {
+                self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, b"Skipped corrupted or truncated attached image so the conversation stays usable.", b"invalid_image");
+                continue;
+            }
+            bid := net_tunnel::unhex(store_hex.bytes()) ?? u8[0; 32];
+            blk := Block::ImageRef(borg_types::ImageRefBlock {
+                blob_id: bid,
+                mime: mime.bytes().text(),
+                width: w,
+                height: h,
+                byte_len: send_bytes.len(),
+                alt: "attached image".to_string()
+            });
+            self.commit_new(si, turn, blk);
+            out.push(store_hex);
+        }
+        out
     }
 
     fn valid_image_bytes(bytes: &[u8]) -> bool {
@@ -5750,7 +5852,7 @@ impl Daemon {
             if sh.handle.len() > 0 {
                 rt_durable::effect_settle(&self.store, &mut sh.handle[0], false, b"cancelled", b"{\"ok\":false}") ?? ();
             }
-            done := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(sh.call_id.bytes(), 120).text(), tool_name: "exec".to_string(), status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_CANCELLED), summary: trunc_text(sh.cmd.bytes(), 1000).text(), exit_code: None, duration_ms: Some((mono_ms() - sh.started_ms).min(4294967295).wrap_u32()) });
+            done := make_tool_card(sh.call_id.bytes(), b"exec", borg_proto::TOOL_STATUS_CANCELLED, unwrap_shell_cmd(sh.cmd.bytes()).bytes(), sh.cmd.bytes(), format_shell_output_preview(&sh.stdout, &sh.stderr, None, false).bytes(), None, Some((mono_ms() - sh.started_ms).min(4294967295).wrap_u32()));
             self.block_replace(si, sh.block_id, done);
             self.block_commit(si, sh.block_id);
         }
@@ -5760,7 +5862,8 @@ impl Daemon {
             if cell.handle.len() > 0 {
                 rt_durable::effect_settle(&self.store, &mut cell.handle[0], false, b"cancelled", b"{\"ok\":false}") ?? ();
             }
-            done := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(cell.call_id.bytes(), 120).text(), tool_name: "python".to_string(), status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_CANCELLED), summary: "python".to_string(), exit_code: None, duration_ms: Some((mono_ms() - cell.started_ms).min(4294967295).wrap_u32()) });
+            py_lbl := if cell.summary.len() > 0 { cell.summary.bytes() } else { b"python" };
+            done := make_tool_card(cell.call_id.bytes(), b"python", borg_proto::TOOL_STATUS_CANCELLED, py_lbl, cell.code.bytes(), b"", None, Some((mono_ms() - cell.started_ms).min(4294967295).wrap_u32()));
             self.block_replace(si, cell.block_id, done);
             self.block_commit(si, cell.block_id);
         }
@@ -5793,7 +5896,28 @@ impl Daemon {
         mut acp_images := prov_types::ContentPart[];
         self.collect_blob_parts(si, turn, blobs, emit_blocks, &mut parts, &mut acp_images);
         mut proc := self.sessions[si].acp.remove(0);
-        r := proc.steer_parts(text, &acp_images, prov_router::STEER_DRAIN_MS);
+        mut steer_text := text.text();
+        if !proc.client.image_support {
+            for idx, im in &acp_images {
+                match im {
+                    .Image(ip) => {
+                        if let Some(raw_img) = net_http::base64_decode(ip.data.bytes()) {
+                            ext := if ip.media_type == "image/jpeg" { "jpg" } else if ip.media_type == "image/webp" { "webp" } else if ip.media_type == "image/gif" { "gif" } else { "png" };
+                            fpath := f"/tmp/borg-acp-image-{mono_ms()}-{idx}.{ext}";
+                            wrote_tmp := match fs::write(fpath.bytes(), &raw_img) {
+                                e: fs::Error => false,
+                                _ => true
+                            };
+                            if wrote_tmp {
+                                steer_text.append(&f"\n[Attached image saved at: {fpath}]");
+                            }
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+        r := proc.steer_parts(steer_text.bytes(), &acp_images, prov_router::STEER_DRAIN_MS);
         self.sessions[si].acp.push(proc);
         id := self.sessions[si].turn.text_block;
         if id != 0 {
@@ -5843,15 +5967,8 @@ impl Daemon {
         mut sh := self.sessions[si].turn.running_shell.remove(0);
         sh.backgrounded = true;
         sh.deadline_ms = mono_ms() + tool_builtins::MAX_EXEC_TIMEOUT_MS;
-        bg_summary := f"[background] {sh.cmd}";
-        card := Block::ToolCall(borg_types::ToolCallBlock {
-            call_id: trunc_text(sh.call_id.bytes(), 120).text(),
-            tool_name: "exec".to_string(),
-            status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_RUNNING),
-            summary: trunc_text(bg_summary.bytes(), 1000).text(),
-            exit_code: None,
-            duration_ms: None
-        });
+        bg_summary := f"[background] {unwrap_shell_cmd(sh.cmd.bytes())}";
+        card := make_tool_card(sh.call_id.bytes(), b"exec", borg_proto::TOOL_STATUS_RUNNING, bg_summary.bytes(), sh.cmd.bytes(), format_shell_output_preview(&sh.stdout, &sh.stderr, None, false).bytes(), None, None);
         self.block_replace(si, sh.block_id, card);
         res_doc := jobj(json::Member[
             jm("status", jstr(b"running_in_background")),
@@ -5879,14 +5996,7 @@ impl Daemon {
         cell.run.deadline_ms = tool_builtins::now_ms() + 600000;
         label := if cell.summary.len() > 0 { cell.summary.bytes().text() } else { "python".to_string() };
         bg_summary := f"[background] {label}";
-        card := Block::ToolCall(borg_types::ToolCallBlock {
-            call_id: trunc_text(cell.call_id.bytes(), 120).text(),
-            tool_name: "python".to_string(),
-            status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_RUNNING),
-            summary: trunc_text(bg_summary.bytes(), 1000).text(),
-            exit_code: None,
-            duration_ms: None
-        });
+        card := make_tool_card(cell.call_id.bytes(), b"python", borg_proto::TOOL_STATUS_RUNNING, bg_summary.bytes(), cell.code.bytes(), b"", None, None);
         self.block_replace(si, cell.block_id, card);
         res_doc := jobj(json::Member[
             jm("status", jstr(b"running_in_background")),
@@ -5969,6 +6079,7 @@ impl Daemon {
         turn := self.sessions[si].turn.id;
         if (self.sessions[si].turn.phase == PH_ACP) || (self.is_acp(si) && (self.sessions[si].turn.phase == PH_APPROVAL)) {
             if self.sessions[si].acp.len() == 0 {
+                self.sessions[si].turn.pending_steers.push(QueuedPrompt { text: combined, blobs: all_blobs, emit_blocks: emit_any });
                 return;
             }
             if (self.sessions[si].turn.phase == PH_APPROVAL) || self.has_running_acp_tool(si) {
@@ -6130,29 +6241,6 @@ impl Daemon {
         self.sessions[si].turn.call_index += 1;
     }
 
-    fn tool_card_summary(name: &[u8], args: &json::Value, raw_args: &[u8]) -> string {
-        if name == b"exec" {
-            cmd := jget_str(args, b"cmd");
-            if cmd.len() > 0 { return trunc_text(cmd.bytes(), 1000).text(); }
-        } else if (name == b"read_file") || (name == b"write_file") || (name == b"edit_file") || (name == b"list_files") {
-            path := jget_str(args, b"path");
-            if path.len() > 0 { return trunc_text(path.bytes(), 1000).text(); }
-        } else if name == b"search_files" {
-            pat := jget_str(args, b"pattern");
-            if pat.len() > 0 { return trunc_text(pat.bytes(), 1000).text(); }
-        } else if name == b"web_search" {
-            q := jget_str(args, b"query");
-            if q.len() > 0 { return trunc_text(q.bytes(), 1000).text(); }
-        } else if name == b"python" {
-            code := jget_str(args, b"code");
-            mut first := code.bytes().trim();
-            if let Some(nl) = first.find("\n") { first = first[0..nl].trim(); }
-            if first.len() > 0 { return trunc_text(first, 120).text(); }
-            return "python".to_string();
-        }
-        trunc_text(raw_args, 1000).text()
-    }
-
     fn start_exec_tool(&mut self, si: u64, c: &prov_types::ToolCall) {
         turn := self.sessions[si].turn.id;
         args := prov_types::parse_json(c.arguments.bytes()) ?? jobj(json::Member[]);
@@ -6164,15 +6252,9 @@ impl Daemon {
         timeout_req := jget_u64(&args, b"timeout_ms", 0);
         cap_req := jget_u64(&args, b"max_output_bytes", 0);
         started := mono_ms();
-        summary := Daemon::tool_card_summary(b"exec", &args, c.arguments.bytes());
-        card := Block::ToolCall(borg_types::ToolCallBlock {
-            call_id: trunc_text(c.id.bytes(), 120).text(),
-            tool_name: "exec".to_string(),
-            status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_RUNNING),
-            summary: summary.bytes().text(),
-            exit_code: None,
-            duration_ms: None
-        });
+        cwd_bytes := self.sessions[si].cwd.bytes().copy();
+        (summary, inp) := tool_start_view(&cwd_bytes, b"exec", &args, c.arguments.bytes());
+        card := make_tool_card(c.id.bytes(), b"exec", borg_proto::TOOL_STATUS_RUNNING, summary.bytes(), inp.bytes(), b"", None, None);
         block := self.block_open(si, turn, card);
         sid := self.sessions[si].sid;
         mut handle: rt_durable::EffectHandle[] = [];
@@ -6192,7 +6274,7 @@ impl Daemon {
                 if handle.len() > 0 {
                     rt_durable::effect_settle(&self.store, &mut handle[0], false, b"", b"{\"ok\":false}") ?? ();
                 }
-                done := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(c.id.bytes(), 120).text(), tool_name: "exec".to_string(), status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_FAILED), summary: summary, exit_code: None, duration_ms: Some(0) });
+                done := make_tool_card(c.id.bytes(), b"exec", borg_proto::TOOL_STATUS_FAILED, summary.bytes(), inp.bytes(), err.bytes(), None, Some(0));
                 self.block_replace(si, block, done);
                 self.block_commit(si, block);
                 self.sessions[si].turn.results.push(ToolResult { id: c.id.bytes().text(), content: err, is_error: true });
@@ -6238,7 +6320,7 @@ impl Daemon {
                 if handle.len() > 0 {
                     rt_durable::effect_settle(&self.store, &mut handle[0], false, b"", b"{\"ok\":false}") ?? ();
                 }
-                done := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(c.id.bytes(), 120).text(), tool_name: "exec".to_string(), status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_FAILED), summary: summary, exit_code: None, duration_ms: Some(0) });
+                done := make_tool_card(c.id.bytes(), b"exec", borg_proto::TOOL_STATUS_FAILED, summary.bytes(), inp.bytes(), err.bytes(), None, Some(0));
                 self.block_replace(si, block, done);
                 self.block_commit(si, block);
                 self.sessions[si].turn.results.push(ToolResult { id: c.id.bytes().text(), content: err, is_error: true });
@@ -6327,22 +6409,12 @@ impl Daemon {
             rt_durable::effect_settle(&self.store, &mut sh.handle[0], ok, b"", outcome.bytes()) ?? ();
         }
         status := if ok { borg_proto::TOOL_STATUS_SUCCEEDED } else { borg_proto::TOOL_STATUS_FAILED };
-        mut done_sum := f"exec: {sh.cmd}";
-        if sh.stdout.len() > 0 {
-            done_sum.append("\n");
-            done_sum.append(&trunc_text(&sh.stdout, 700).text());
-        } else if sh.stderr.len() > 0 {
-            done_sum.append("\n");
-            done_sum.append(&trunc_text(&sh.stderr, 700).text());
-        }
-        done := Block::ToolCall(borg_types::ToolCallBlock {
-            call_id: trunc_text(sh.call_id.bytes(), 120).text(),
-            tool_name: "exec".to_string(),
-            status: borg_proto::ToolStatus(status),
-            summary: trunc_text(done_sum.bytes(), 1000).text(),
-            exit_code: Some(sh.exit_code.wrap_i32()),
-            duration_ms: Some(dur.wrap_u32())
-        });
+        ec: i32? = Some(sh.exit_code.wrap_i32());
+        sh_detail := trunc_text(unwrap_shell_cmd(sh.cmd.bytes()).bytes(), 240).text();
+        sh_out := shell_outcome(sh.cmd.bytes(), &sh.stdout, &sh.stderr, opt_i32(&ec), sh.timed_out, sh.stdout_dropped > 0);
+        done_sum := with_outcome(sh_detail.bytes(), sh_out.bytes());
+        out_prev := format_shell_output_preview(&sh.stdout, &sh.stderr, opt_i32(&ec), sh.timed_out);
+        done := make_tool_card(sh.call_id.bytes(), b"exec", status, done_sum.bytes(), sh.cmd.bytes(), out_prev.bytes(), opt_i32(&ec), Some(dur.wrap_u32()));
         self.block_replace(si, sh.block_id, done);
         self.block_commit(si, sh.block_id);
         self.sessions[si].turn.results.push(ToolResult {
@@ -6374,22 +6446,12 @@ impl Daemon {
                     rt_durable::effect_settle(&self.store, &mut sh.handle[0], ok, b"", outcome.bytes()) ?? ();
                 }
                 status := if ok { borg_proto::TOOL_STATUS_SUCCEEDED } else { borg_proto::TOOL_STATUS_FAILED };
-                mut done_sum := f"exec: {sh.cmd}";
-                if sh.stdout.len() > 0 {
-                    done_sum.append("\n");
-                    done_sum.append(&trunc_text(&sh.stdout, 700).text());
-                } else if sh.stderr.len() > 0 {
-                    done_sum.append("\n");
-                    done_sum.append(&trunc_text(&sh.stderr, 700).text());
-                }
-                done := Block::ToolCall(borg_types::ToolCallBlock {
-                    call_id: trunc_text(sh.call_id.bytes(), 120).text(),
-                    tool_name: "exec".to_string(),
-                    status: borg_proto::ToolStatus(status),
-                    summary: trunc_text(done_sum.bytes(), 1000).text(),
-                    exit_code: Some(sh.exit_code.wrap_i32()),
-                    duration_ms: Some(dur.wrap_u32())
-                });
+                ec: i32? = Some(sh.exit_code.wrap_i32());
+                sh_detail := trunc_text(unwrap_shell_cmd(sh.cmd.bytes()).bytes(), 240).text();
+                sh_out := shell_outcome(sh.cmd.bytes(), &sh.stdout, &sh.stderr, opt_i32(&ec), sh.timed_out, sh.stdout_dropped > 0);
+                done_sum := with_outcome(sh_detail.bytes(), sh_out.bytes());
+                out_prev := format_shell_output_preview(&sh.stdout, &sh.stderr, opt_i32(&ec), sh.timed_out);
+                done := make_tool_card(sh.call_id.bytes(), b"exec", status, done_sum.bytes(), sh.cmd.bytes(), out_prev.bytes(), opt_i32(&ec), Some(dur.wrap_u32()));
                 self.block_replace(si, sh.block_id, done);
                 self.block_commit(si, sh.block_id);
                 out_tail := trunc_text(&sh.stdout, 1000).text();
@@ -6407,15 +6469,9 @@ impl Daemon {
         args := prov_types::parse_json(c.arguments.bytes()) ?? jobj(json::Member[]);
         code := jget_str(&args, b"code");
         started := mono_ms();
-        summary := Daemon::tool_card_summary(b"python", &args, c.arguments.bytes());
-        card := Block::ToolCall(borg_types::ToolCallBlock {
-            call_id: trunc_text(c.id.bytes(), 120).text(),
-            tool_name: "python".to_string(),
-            status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_RUNNING),
-            summary: summary.bytes().text(),
-            exit_code: None,
-            duration_ms: None
-        });
+        cwd_bytes := self.sessions[si].cwd.bytes().copy();
+        (summary, inp) := tool_start_view(&cwd_bytes, b"python", &args, c.arguments.bytes());
+        card := make_tool_card(c.id.bytes(), b"python", borg_proto::TOOL_STATUS_RUNNING, summary.bytes(), inp.bytes(), b"", None, None);
         block := self.block_open(si, turn, card);
         sid := self.sessions[si].sid;
         mut handle: rt_durable::EffectHandle[] = [];
@@ -6511,7 +6567,12 @@ impl Daemon {
         dur := (mono_ms() - cell.started_ms).min(4294967295).wrap_u32();
         status := if ok { borg_proto::TOOL_STATUS_SUCCEEDED } else { borg_proto::TOOL_STATUS_FAILED };
         py_sum := if cell.summary.len() > 0 { cell.summary.bytes().text() } else { "python".to_string() };
-        done := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(cell.call_id.bytes(), 120).text(), tool_name: "python".to_string(), status: borg_proto::ToolStatus(status), summary: trunc_text(py_sum.bytes(), 1000).text(), exit_code: None, duration_ms: Some(dur) });
+        mut py_out := format_shell_output_preview(out.stdout.bytes(), out.stderr.bytes(), None, false);
+        if out.error.len() > 0 {
+            if py_out.len() > 0 { py_out.append("\n"); }
+            py_out.append(&out.error);
+        }
+        done := make_tool_card(cell.call_id.bytes(), b"python", status, py_sum.bytes(), cell.code.bytes(), py_out.bytes(), None, Some(dur));
         self.block_replace(si, cell.block_id, done);
         self.block_commit(si, cell.block_id);
         if self.worker.len() == 0 {
@@ -6548,7 +6609,12 @@ impl Daemon {
                 dur := (mono_ms() - cell.started_ms).min(4294967295).wrap_u32();
                 status := if ok { borg_proto::TOOL_STATUS_SUCCEEDED } else { borg_proto::TOOL_STATUS_FAILED };
                 py_sum := if cell.summary.len() > 0 { cell.summary.bytes().text() } else { "python".to_string() };
-                done := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(cell.call_id.bytes(), 120).text(), tool_name: "python".to_string(), status: borg_proto::ToolStatus(status), summary: trunc_text(py_sum.bytes(), 1000).text(), exit_code: None, duration_ms: Some(dur) });
+                mut py_out := format_shell_output_preview(cell.run.outcome.stdout.bytes(), cell.run.outcome.stderr.bytes(), None, false);
+                if cell.run.outcome.error.len() > 0 {
+                    if py_out.len() > 0 { py_out.append("\n"); }
+                    py_out.append(&cell.run.outcome.error);
+                }
+                done := make_tool_card(cell.call_id.bytes(), b"python", status, py_sum.bytes(), cell.code.bytes(), py_out.bytes(), None, Some(dur));
                 self.block_replace(si, cell.block_id, done);
                 self.block_commit(si, cell.block_id);
                 out_tail := trunc_text(cell.run.outcome.stdout.bytes(), 1000).text();
@@ -6714,8 +6780,9 @@ impl Daemon {
         name := c.name.bytes().text();
         started := mono_ms();
         args := prov_types::parse_json(c.arguments.bytes()) ?? jobj(json::Member[]);
-        card_summary := Daemon::tool_card_summary(name.bytes(), &args, c.arguments.bytes());
-        card := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(c.id.bytes(), 120).text(), tool_name: trunc_text(name.bytes(), 120).text(), status: borg_proto::ToolStatus(borg_proto::TOOL_STATUS_RUNNING), summary: card_summary.bytes().text(), exit_code: None, duration_ms: None });
+        cwd_bytes := self.sessions[si].cwd.bytes().copy();
+        (card_summary, card_input) := tool_start_view(&cwd_bytes, name.bytes(), &args, c.arguments.bytes());
+        card := make_tool_card(c.id.bytes(), name.bytes(), borg_proto::TOOL_STATUS_RUNNING, card_summary.bytes(), card_input.bytes(), b"", None, None);
         block := self.block_open(si, turn, card);
         effect := self.effect_of(name.bytes());
         side_effect := (effect != .ReadOnly);
@@ -6814,14 +6881,8 @@ impl Daemon {
         }
         dur := (mono_ms() - started).min(4294967295).wrap_u32();
         status := if ok { borg_proto::TOOL_STATUS_SUCCEEDED } else { borg_proto::TOOL_STATUS_FAILED };
-        done_summary := if name == "exec" {
-            f"exec: {card_summary}\n{trunc_text(content.bytes(), 700).text()}"
-        } else if card_summary.len() > 0 {
-            card_summary
-        } else {
-            f"{name}: {trunc_text(content.bytes(), 900).text()}"
-        };
-        done := Block::ToolCall(borg_types::ToolCallBlock { call_id: trunc_text(c.id.bytes(), 120).text(), tool_name: trunc_text(name.bytes(), 120).text(), status: borg_proto::ToolStatus(status), summary: trunc_text(done_summary.bytes(), 1000).text(), exit_code: exit, duration_ms: Some(dur) });
+        (done_summary, done_input, done_output) := tool_done_view(&cwd_bytes, name.bytes(), &args, card_summary.bytes(), card_input.bytes(), ok, content.bytes(), opt_i32(&exit));
+        done := make_tool_card(c.id.bytes(), name.bytes(), status, done_summary.bytes(), done_input.bytes(), done_output.bytes(), opt_i32(&exit), Some(dur));
         self.block_replace(si, block, done);
         self.block_commit(si, block);
         ToolResult { id: c.id.bytes().text(), content: rt_context::truncate_tool_output(&content, 65536).content, is_error: !ok }
@@ -8940,85 +9001,130 @@ impl Daemon {
             borg_proto::TOOL_STATUS_RUNNING
         };
         terminal := status != borg_proto::TOOL_STATUS_RUNNING;
-        cid := if row.id.len() > 0 { row.id.bytes().text() } else { f"acp-{mono_ms()}" };
+        mut cid := row.id.bytes().text();
         mut found: u64? = None;
-        for i, at in &self.sessions[si].turn.acp_tools {
-            if at.call_id == cid {
-                found = Some(i);
-                break;
+        if cid.len() > 0 {
+            for i, at in &self.sessions[si].turn.acp_tools {
+                if at.call_id == cid {
+                    found = Some(i);
+                    break;
+                }
+            }
+        } else {
+            // If an ACP completion update omits toolCallId, match the latest open tool call.
+            mut k := self.sessions[si].turn.acp_tools.len();
+            while k > 0 {
+                k -= 1;
+                if !self.sessions[si].turn.acp_tools[k].terminal {
+                    found = Some(k);
+                    cid = self.sessions[si].turn.acp_tools[k].call_id.bytes().text();
+                    break;
+                }
+            }
+            if cid.len() == 0 {
+                cid = f"acp-{mono_ms()}";
             }
         }
+        cwd_bytes := self.sessions[si].cwd.bytes().copy();
         if let Some(idx) = found {
             if row.kind.len() > 0 {
                 self.sessions[si].turn.acp_tools[idx].tool_name = row.kind.bytes().text();
             }
+            if row.name.len() > 0 {
+                self.sessions[si].turn.acp_tools[idx].raw_name = row.name.bytes().text();
+            }
             if row.title.len() > 0 {
-                self.sessions[si].turn.acp_tools[idx].summary = row.title.bytes().text();
+                self.sessions[si].turn.acp_tools[idx].title = row.title.bytes().text();
+            }
+            if row.raw_input.len() > 0 {
+                self.sessions[si].turn.acp_tools[idx].raw_input = row.raw_input.bytes().text();
+            }
+            if row.raw_output.len() > 0 {
+                self.sessions[si].turn.acp_tools[idx].raw_output = row.raw_output.bytes().text();
+            }
+            if row.content_text.len() > 0 {
+                self.sessions[si].turn.acp_tools[idx].content_text = row.content_text.bytes().text();
+            }
+            if row.diff_path.len() > 0 {
+                self.sessions[si].turn.acp_tools[idx].diff_path = row.diff_path.bytes().text();
+                self.sessions[si].turn.acp_tools[idx].diff_old = row.diff_old.bytes().text();
+                self.sessions[si].turn.acp_tools[idx].diff_new = row.diff_new.bytes().text();
+            }
+            if row.locations.len() > 0 {
+                self.sessions[si].turn.acp_tools[idx].loc_path = row.locations[0].path.bytes().text();
+                if row.locations[0].line.is_some() {
+                    self.sessions[si].turn.acp_tools[idx].loc_line = opt_u64(&row.locations[0].line);
+                }
+                if row.locations[0].end_line.is_some() {
+                    self.sessions[si].turn.acp_tools[idx].loc_end_line = opt_u64(&row.locations[0].end_line);
+                }
             }
             self.sessions[si].turn.acp_tools[idx].terminal = terminal;
             bid := self.sessions[si].turn.acp_tools[idx].block_id;
-            tname := self.sessions[si].turn.acp_tools[idx].tool_name.bytes().text();
-            summ := self.sessions[si].turn.acp_tools[idx].summary.bytes().text();
+            (eff_name, summ, inp, outp, ec) := format_acp_tool_block(&cwd_bytes, &self.sessions[si].turn.acp_tools[idx], status);
+            self.sessions[si].turn.acp_tools[idx].summary = summ.bytes().text();
+            self.sessions[si].turn.acp_tools[idx].input_preview = inp.bytes().text();
+            self.sessions[si].turn.acp_tools[idx].output_preview = outp.bytes().text();
             dur: u32? = if terminal { Some((mono_ms() - self.sessions[si].turn.acp_tools[idx].started_ms).min(4294967295).wrap_u32()) } else { None };
-            card := Block::ToolCall(borg_types::ToolCallBlock {
-                call_id: trunc_text(cid.bytes(), 120).text(),
-                tool_name: trunc_text(tname.bytes(), 120).text(),
-                status: borg_proto::ToolStatus(status),
-                summary: trunc_text(summ.bytes(), 1000).text(),
-                exit_code: None,
-                duration_ms: dur
-            });
+            card := make_tool_card(cid.bytes(), eff_name.bytes(), status, summ.bytes(), inp.bytes(), outp.bytes(), ec, dur);
             self.block_replace(si, bid, card);
             if terminal {
                 self.block_commit(si, bid);
             }
             return;
         }
-        tname := if row.kind.len() > 0 { row.kind.bytes().text() } else if row.title.len() > 0 { row.title.bytes().text() } else { "tool".to_string() };
-        summ := if row.title.len() > 0 { row.title.bytes().text() } else { tname.bytes().text() };
+        tname := if row.kind.len() > 0 { row.kind.bytes().text() } else if row.name.len() > 0 { row.name.bytes().text() } else if row.title.len() > 0 { row.title.bytes().text() } else { "tool".to_string() };
+        loc_path := if row.locations.len() > 0 { row.locations[0].path.bytes().text() } else { "".to_string() };
+        loc_line: u64? = if row.locations.len() > 0 { opt_u64(&row.locations[0].line) } else { None };
+        loc_end: u64? = if row.locations.len() > 0 { opt_u64(&row.locations[0].end_line) } else { None };
+        mut at := AcpToolBlock {
+            call_id: cid.bytes().text(),
+            block_id: 0,
+            started_ms: mono_ms(),
+            tool_name: tname,
+            raw_name: row.name,
+            title: row.title,
+            raw_input: row.raw_input,
+            raw_output: row.raw_output,
+            content_text: row.content_text,
+            diff_path: row.diff_path,
+            diff_old: row.diff_old,
+            diff_new: row.diff_new,
+            loc_path: loc_path,
+            loc_line: loc_line,
+            loc_end_line: loc_end,
+            summary: "".to_string(),
+            input_preview: "".to_string(),
+            output_preview: "".to_string(),
+            terminal: terminal
+        };
+        (eff_name, summ, inp, outp, ec) := format_acp_tool_block(&cwd_bytes, &at, status);
+        at.summary = summ.bytes().text();
+        at.input_preview = inp.bytes().text();
+        at.output_preview = outp.bytes().text();
         turn := self.sessions[si].turn.id;
         dur: u32? = if terminal { Some(0) } else { None };
-        card := Block::ToolCall(borg_types::ToolCallBlock {
-            call_id: trunc_text(cid.bytes(), 120).text(),
-            tool_name: trunc_text(tname.bytes(), 120).text(),
-            status: borg_proto::ToolStatus(status),
-            summary: trunc_text(summ.bytes(), 1000).text(),
-            exit_code: None,
-            duration_ms: dur
-        });
+        card := make_tool_card(cid.bytes(), eff_name.bytes(), status, summ.bytes(), inp.bytes(), outp.bytes(), ec, dur);
         bid := self.block_open(si, turn, card);
         if terminal {
             self.block_commit(si, bid);
         }
-        self.sessions[si].turn.acp_tools.push(AcpToolBlock {
-            call_id: cid,
-            block_id: bid,
-            started_ms: mono_ms(),
-            tool_name: tname,
-            summary: summ,
-            terminal: terminal
-        });
+        at.block_id = bid;
+        self.sessions[si].turn.acp_tools.push(at);
     }
 
     fn finalize_acp_tools(&mut self, si: u64, cancelled: bool) {
         st := if cancelled { borg_proto::TOOL_STATUS_CANCELLED } else { borg_proto::TOOL_STATUS_SUCCEEDED };
+        cwd_bytes := self.sessions[si].cwd.bytes().copy();
         mut k: u64 = 0;
         while k < self.sessions[si].turn.acp_tools.len() {
             if !self.sessions[si].turn.acp_tools[k].terminal {
                 self.sessions[si].turn.acp_tools[k].terminal = true;
                 bid := self.sessions[si].turn.acp_tools[k].block_id;
                 cid := self.sessions[si].turn.acp_tools[k].call_id.bytes().text();
-                tname := self.sessions[si].turn.acp_tools[k].tool_name.bytes().text();
-                summ := self.sessions[si].turn.acp_tools[k].summary.bytes().text();
+                (eff_name, summ, inp, outp, ec) := format_acp_tool_block(&cwd_bytes, &self.sessions[si].turn.acp_tools[k], st);
                 dur := (mono_ms() - self.sessions[si].turn.acp_tools[k].started_ms).min(4294967295).wrap_u32();
-                card := Block::ToolCall(borg_types::ToolCallBlock {
-                    call_id: trunc_text(cid.bytes(), 120).text(),
-                    tool_name: trunc_text(tname.bytes(), 120).text(),
-                    status: borg_proto::ToolStatus(st),
-                    summary: trunc_text(summ.bytes(), 1000).text(),
-                    exit_code: None,
-                    duration_ms: Some(dur)
-                });
+                card := make_tool_card(cid.bytes(), eff_name.bytes(), st, summ.bytes(), inp.bytes(), outp.bytes(), ec, Some(dur));
                 self.block_replace(si, bid, card);
                 self.block_commit(si, bid);
             }
@@ -9317,14 +9423,24 @@ impl Daemon {
                         prompt_buf.append(f"\n[Attachment: {att}]".bytes());
                     }
                 }
-                mut emit_from_ids := false;
+                mut id_blobs := string[];
                 for bid in &blob_ids {
                     if bid.len() > 0 {
-                        all_blobs.push(bid.bytes().text());
-                        emit_from_ids = true;
+                        id_blobs.push(bid.bytes().text());
                     }
                 }
-                self.submit_prompt_with_blobs(si, &prompt_buf, steer, &all_blobs, emit_from_ids && (attachments.len() == 0));
+                if (attachments.len() > 0) && (id_blobs.len() > 0) {
+                    emitted := self.emit_blob_blocks(si, turn, &id_blobs);
+                    for eb in &emitted {
+                        all_blobs.push(eb.bytes().text());
+                    }
+                    self.submit_prompt_with_blobs(si, &prompt_buf, steer, &all_blobs, false);
+                } else {
+                    for bid in &id_blobs {
+                        all_blobs.push(bid.bytes().text());
+                    }
+                    self.submit_prompt_with_blobs(si, &prompt_buf, steer, &all_blobs, (id_blobs.len() > 0) && (attachments.len() == 0));
+                }
             }
             return jobj(json::Member[jm("ok", jbool(true)), jm("duplicate", jbool(r.duplicate)), jm("seq", jint(r.seq.u64())), jm("session_id", jstr(self.sessions[si].key.bytes()))]);
         }
@@ -11990,22 +12106,874 @@ fn drain_outq(p: &mut Peer) {
             continue;
         }
         n := p.outq[i].payload.len();
-        if p.credit[lane] < n {
+        if (lane > 0) && (p.credit[lane] < n) {
             blocked[lane] = true;
             i += 1;
             continue;
         }
-        p.credit[lane] -= n;
         o := p.outq.remove(i);
-        p.tunnel.send(o.lane, o.kind, o.stream, o.payload) ?? ();
+        sent := match p.tunnel.send(o.lane, o.kind, o.stream, o.payload.copy()) {
+            e: net_mux::MuxError => {
+                _ := e;
+                false
+            },
+            _ => true
+        };
+        if !sent {
+            p.outq.insert(i, o);
+            blocked[lane] = true;
+            i += 1;
+            continue;
+        }
+        if lane > 0 {
+            p.credit[lane] -= n;
+        }
     }
+}
+
+fn make_tool_card(call_id: &[u8], tool_name: &[u8], status: u16, summary: &[u8], input_preview: &[u8], output_preview: &[u8], exit_code: i32?, duration_ms: u32?) -> Block {
+    Block::ToolCall(borg_types::ToolCallBlock {
+        call_id: trunc_text(call_id, 120).text(),
+        tool_name: trunc_text(tool_name, 120).text(),
+        status: borg_proto::ToolStatus(status),
+        summary: trunc_text(summary, 1000).text(),
+        input_preview: trunc_text(input_preview, 8192).text(),
+        output_preview: trunc_text(output_preview, 16384).text(),
+        exit_code: exit_code,
+        duration_ms: duration_ms
+    })
+}
+
+fn opt_u64(o: &(u64?)) -> u64? {
+    match o {
+        Some(x) => {
+            v: u64 = x;
+            return Some(v);
+        },
+        None => {
+            return None;
+        }
+    }
+}
+
+fn rel_display_path(cwd: &[u8], raw: &[u8]) -> string {
+    mut p := raw.trim();
+    if p.starts_with(b"file://") && (p.len() > 7) {
+        p = p[7..p.len()];
+    }
+    c0 := cwd.trim();
+    mut clen := c0.len();
+    while (clen > 1) && (c0[clen - 1] == 47) {
+        clen -= 1;
+    }
+    c := c0[0..clen];
+    if (c.len() > 0) && (p == c) {
+        return ".".to_string();
+    }
+    if (c.len() > 0) && (p.len() > c.len()) && p.starts_with(c) && (p[c.len()] == 47) {
+        p = p[c.len() + 1..p.len()];
+    }
+    p.text()
+}
+
+fn first_json_str(v: &json::Value, keys: &[&str]) -> string {
+    for k in keys {
+        s := jget_str(v, k.bytes());
+        if s.len() > 0 {
+            return s;
+        }
+    }
+    "".to_string()
+}
+
+fn first_json_u64(v: &json::Value, keys: &[&str]) -> u64? {
+    for k in keys {
+        if let Some(val) = v.get(k.bytes()) {
+            if let Some(i) = val.as_i64() {
+                if i >= 0 {
+                    return Some(i.u64());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_range_from_json(v: &json::Value) -> (u64?, u64?) {
+    start := first_json_u64(v, &["offset_line", "start_line", "line_start", "offsetLine", "startLine", "StartLine", "line", "Line"]);
+    end := first_json_u64(v, &["end_line", "line_end", "endLine", "EndLine"]);
+    limit := first_json_u64(v, &["limit_lines", "line_count", "num_lines", "limitLines", "LimitLines", "lines", "limit"]);
+    if let Some(s) = start {
+        if let Some(e) = end {
+            return (Some(s), Some(e.max(s)));
+        }
+        if let Some(lim) = limit {
+            if lim > 0 {
+                return (Some(s), Some(s + lim - 1));
+            }
+        }
+        return (Some(s), None);
+    }
+    if let Some(e) = end {
+        return (Some(1), Some(e.max(1)));
+    }
+    if let Some(lim) = limit {
+        if lim > 0 {
+            return (Some(1), Some(lim));
+        }
+    }
+    (None, None)
+}
+
+fn parse_dec_at(b: &[u8], start: u64) -> (u64, u64) {
+    mut i := start;
+    mut val: u64 = 0;
+    mut digits: u64 = 0;
+    while i < b.len() {
+        c := b[i];
+        if (c >= 48) && (c <= 57) {
+            val = val.wrap_mul(10).wrap_add((c - 48).u64());
+            digits += 1;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    (val, digits)
+}
+
+// Extracts line range from ACP read_file / view_file headers (`Showing lines A to B` or numbered `A: ...`).
+fn parse_read_range_from_text(text: &[u8]) -> (u64?, u64?) {
+    if let Some(pos) = text.find(b"Showing lines ") {
+        (a, da) := parse_dec_at(text, pos + 14);
+        if da > 0 {
+            mut j := pos + 14 + da;
+            if (j + 4 <= text.len()) && (text[j..j + 4] == b" to ") {
+                j += 4;
+            } else if (j < text.len()) && (text[j] == 45) {
+                j += 1;
+            } else {
+                return (Some(a), None);
+            }
+            (b, db) := parse_dec_at(text, j);
+            if db > 0 {
+                return (Some(a), Some(b.max(a)));
+            }
+            return (Some(a), None);
+        }
+    }
+    // Check numbered lines (`123: code`) across first and last lines.
+    mut first_n: u64? = None;
+    mut last_n: u64? = None;
+    mut numbered: u64 = 0;
+    for raw in text.lines() {
+        mut i: u64 = 0;
+        while (i < raw.len()) && (raw[i] == 32) { i += 1; }
+        (num, d) := parse_dec_at(raw, i);
+        if (d > 0) && (num > 0) && (i + d < raw.len()) && ((raw[i + d] == 58) || (raw[i + d] == 124)) {
+            if first_n.is_none() {
+                first_n = Some(num);
+            }
+            last_n = Some(num);
+            numbered += 1;
+        }
+    }
+    if numbered >= 2 {
+        return (first_n, last_n);
+    }
+    (None, None)
+}
+
+fn format_path_range(cwd: &[u8], path: &[u8], start: u64?, end: u64?) -> string {
+    rel := rel_display_path(cwd, path);
+    if rel.len() == 0 {
+        return "".to_string();
+    }
+    if let Some(s) = start {
+        if let Some(e) = end {
+            if e > s {
+                return f"{rel}:{s}-{e}";
+            }
+        }
+        return f"{rel}:{s}";
+    }
+    rel
+}
+
+fn count_text_lines(s: &[u8]) -> u64 {
+    if s.len() == 0 {
+        return 0;
+    }
+    mut n: u64 = 0;
+    for b in s {
+        if b == 10 {
+            n += 1;
+        }
+    }
+    if s[s.len() - 1] != 10 {
+        n += 1;
+    }
+    n
+}
+
+fn count_nonempty_lines(s: &[u8]) -> u64 {
+    mut n: u64 = 0;
+    for line in s.lines() {
+        if line.trim().len() > 0 {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn format_diff_outcome(added: u64, removed: u64) -> string {
+    if (added > 0) && (removed > 0) {
+        return f"+{added} -{removed}";
+    }
+    if added > 0 {
+        return f"+{added}";
+    }
+    if removed > 0 {
+        return f"-{removed}";
+    }
+    "no change".to_string()
+}
+
+fn synthesize_unified_diff(path: &[u8], old_text: &[u8], new_text: &[u8], created: bool) -> (string, u64, u64) {
+    removed := if created { 0 } else { count_text_lines(old_text) };
+    added := count_text_lines(new_text);
+    if (removed == 0) && (added == 0) {
+        return ("".to_string(), 0, 0);
+    }
+    old_hdr := if created { "/dev/null".to_string() } else { path.text() };
+    mut out := f"--- {old_hdr}\n+++ {path.text()}\n@@ -1,{removed} +1,{added} @@\n";
+    if !created && (old_text.len() > 0) {
+        for line in old_text.lines() {
+            if out.len() > 7400 {
+                break;
+            }
+            out.append("-");
+            out.append(&line.text());
+            out.append("\n");
+        }
+    }
+    if new_text.len() > 0 {
+        for line in new_text.lines() {
+            if out.len() > 7400 {
+                break;
+            }
+            out.append("+");
+            out.append(&line.text());
+            out.append("\n");
+        }
+    }
+    (out, added, removed)
+}
+
+fn unwrap_shell_cmd(cmd: &[u8]) -> string {
+    mut s := cmd.trim();
+    if s.starts_with(b"bash -lc ") {
+        s = s[9..s.len()].trim();
+    } else if s.starts_with(b"sh -c ") {
+        s = s[6..s.len()].trim();
+    }
+    if (s.len() >= 2) && (((s[0] == 39) && (s[s.len() - 1] == 39)) || ((s[0] == 34) && (s[s.len() - 1] == 34))) {
+        s = s[1..s.len() - 1].trim();
+    }
+    if s.starts_with(b"cd ") {
+        if let Some(pos) = s.find(b"&&") {
+            s = s[pos + 2..s.len()].trim();
+        }
+    }
+    s.text()
+}
+
+fn shell_is_search(cmd: &[u8]) -> bool {
+    c := unwrap_shell_cmd(cmd);
+    b := c.bytes();
+    b.starts_with(b"rg ") || b.starts_with(b"grep ") || b.starts_with(b"git grep ") || b.starts_with(b"ag ") || b.starts_with(b"ack ")
+}
+
+fn shell_is_readonly(cmd: &[u8]) -> bool {
+    c := unwrap_shell_cmd(cmd);
+    b := c.bytes();
+    b.starts_with(b"cat ") || b.starts_with(b"head ") || b.starts_with(b"tail ") || b.starts_with(b"sed -n ") || b.starts_with(b"nl ") || b.starts_with(b"bat ") || b.starts_with(b"ls ") || (b == b"ls") || b.starts_with(b"find ") || b.starts_with(b"wc ") || b.starts_with(b"git status") || b.starts_with(b"git diff") || b.starts_with(b"git log") || b.starts_with(b"git show")
+}
+
+fn parse_test_counts(text: &[u8]) -> (u64, u64) {
+    mut passed: u64 = 0;
+    mut failed: u64 = 0;
+    mut i: u64 = 0;
+    while i < text.len() {
+        c := text[i];
+        if (c >= 48) && (c <= 57) && ((i == 0) || (text[i - 1] < 48) || (text[i - 1] > 57)) {
+            (num, d) := parse_dec_at(text, i);
+            j := i + d;
+            if (j + 7 <= text.len()) && (text[j..j + 7] == b" passed") {
+                passed += num;
+            } else if (j + 7 <= text.len()) && (text[j..j + 7] == b" failed") {
+                failed += num;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    (passed, failed)
+}
+
+fn shell_outcome(cmd: &[u8], stdout: &[u8], stderr: &[u8], exit_code: i32?, timed_out: bool, truncated: bool) -> string {
+    if timed_out {
+        return "timed out".to_string();
+    }
+    more := if truncated { "+" } else { "" };
+    lines := count_nonempty_lines(stdout);
+    if shell_is_search(cmd) {
+        if lines == 0 {
+            return "no matches".to_string();
+        }
+        if (lines == 1) && !truncated {
+            return "1 match".to_string();
+        }
+        return f"{lines}{more} matches";
+    }
+    if let Some(code) = exit_code {
+        if code != 0 {
+            return f"exit {code}";
+        }
+    }
+    mut combined := u8[];
+    combined.append(stdout);
+    combined.push(10);
+    combined.append(stderr);
+    (passed, failed) := parse_test_counts(&combined);
+    if failed > 0 {
+        return f"{failed} failed";
+    }
+    if passed > 0 {
+        return f"{passed} passed";
+    }
+    if shell_is_readonly(cmd) && (lines > 0) {
+        if (lines == 1) && !truncated {
+            return "1 line".to_string();
+        }
+        return f"{lines}{more} lines";
+    }
+    "".to_string()
+}
+
+fn format_shell_output_preview(stdout: &[u8], stderr: &[u8], exit_code: i32?, timed_out: bool) -> string {
+    mut out := "".to_string();
+    if stdout.len() > 0 {
+        out.append(&trunc_text(stdout, 10000).text());
+    }
+    if stderr.len() > 0 {
+        if out.len() > 0 {
+            out.append("\nstderr:\n");
+        }
+        out.append(&trunc_text(stderr, 4000).text());
+    }
+    if timed_out {
+        if out.len() > 0 { out.append("\n"); }
+        out.append("Timed out.");
+    } else if let Some(code) = exit_code {
+        if code != 0 {
+            if out.len() > 0 { out.append("\n"); }
+            out.append(&f"Exit code: {code}");
+        }
+    }
+    out
+}
+
+fn is_noise_arg_key(k: &[u8]) -> bool {
+    (k == b"id") || (k == b"uuid") || (k == b"token") || (k == b"cursor") || (k == b"limit") || (k == b"offset") || (k == b"page") || (k == b"timeout_ms") || (k == b"max_output_bytes") || (k == b"max_bytes") || (k == b"overwrite") || (k == b"create_parent_dirs")
+}
+
+fn concise_json_detail(v: &json::Value) -> string {
+    let Some(ms) = v.as_object() else {
+        return "".to_string();
+    };
+    mut out := "".to_string();
+    mut count: u64 = 0;
+    for m in ms {
+        if count >= 3 {
+            break;
+        }
+        kb := m.key.bytes();
+        if is_noise_arg_key(kb) {
+            continue;
+        }
+        mut val_s := "".to_string();
+        if let Some(s) = m.value.as_str() {
+            mut first := s.bytes().trim();
+            if let Some(nl) = first.find("\n") {
+                first = first[0..nl].trim();
+            }
+            if first.len() > 0 {
+                val_s = trunc_text(first, 60).text();
+            }
+        } else if let Some(arr) = m.value.as_array() {
+            if arr.len() > 0 {
+                val_s = f"{arr.len()} items";
+            }
+        } else if let Some(b) = m.value.as_bool() {
+            if b {
+                val_s = "true".to_string();
+            }
+        } else if let Some(n) = m.value.as_i64() {
+            val_s = f"{n}";
+        }
+        if val_s.len() == 0 {
+            continue;
+        }
+        if out.len() > 0 {
+            out.append(" · ");
+        }
+        out.append(&m.key);
+        out.append(": ");
+        out.append(&val_s);
+        count += 1;
+    }
+    trunc_text(out.bytes(), 160).text()
+}
+
+fn first_meaningful_code_line(code: &[u8]) -> string {
+    for raw in code.lines() {
+        t := raw.trim();
+        if (t.len() == 0) || t.starts_with(b"#") || t.starts_with(b"//") || t.starts_with(b"import ") || t.starts_with(b"from ") {
+            continue;
+        }
+        return trunc_text(t, 120).text();
+    }
+    for raw in code.lines() {
+        t := raw.trim();
+        if t.len() > 0 {
+            return trunc_text(t, 120).text();
+        }
+    }
+    "".to_string()
+}
+
+fn with_outcome(detail: &[u8], outcome: &[u8]) -> string {
+    if outcome.len() == 0 {
+        return detail.text();
+    }
+    f"{detail.text()}\noutcome: {outcome.text()}"
+}
+
+fn tool_start_view(cwd: &[u8], name: &[u8], args: &json::Value, raw_args: &[u8]) -> (string, string) {
+    if name == b"exec" {
+        cmd := jget_str(args, b"cmd");
+        if cmd.len() > 0 {
+            return (trunc_text(unwrap_shell_cmd(cmd.bytes()).bytes(), 240).text(), trunc_text(cmd.bytes(), 8192).text());
+        }
+    } else if name == b"read_file" {
+        path := first_json_str(args, &["path", "Path", "file_path"]);
+        if path.len() > 0 {
+            (s, e) := read_range_from_json(args);
+            return (trunc_text(format_path_range(cwd, path.bytes(), s, e).bytes(), 240).text(), "".to_string());
+        }
+    } else if name == b"edit_file" {
+        path := first_json_str(args, &["path", "Path", "file_path"]);
+        if path.len() > 0 {
+            rel := rel_display_path(cwd, path.bytes());
+            old_t := first_json_str(args, &["old_text", "old_string", "Target"]);
+            new_t := first_json_str(args, &["new_text", "new_string", "Replacement"]);
+            (diff, _, _) := synthesize_unified_diff(rel.bytes(), old_t.bytes(), new_t.bytes(), false);
+            return (trunc_text(rel.bytes(), 240).text(), diff);
+        }
+    } else if name == b"write_file" {
+        path := first_json_str(args, &["path", "Path", "file_path"]);
+        if path.len() > 0 {
+            rel := rel_display_path(cwd, path.bytes());
+            content := first_json_str(args, &["content", "Content"]);
+            (diff, _, _) := synthesize_unified_diff(rel.bytes(), b"", content.bytes(), true);
+            return (trunc_text(rel.bytes(), 240).text(), diff);
+        }
+    } else if name == b"list_files" {
+        path := jget_str(args, b"path");
+        rel := if path.len() > 0 { rel_display_path(cwd, path.bytes()) } else { ".".to_string() };
+        return (trunc_text(rel.bytes(), 240).text(), "".to_string());
+    } else if name == b"search_files" {
+        pat := first_json_str(args, &["pattern", "query"]);
+        path := jget_str(args, b"path");
+        if pat.len() > 0 {
+            mut d := f"\"{trunc_text(pat.bytes(), 120).text()}\"";
+            if (path.len() > 0) && (path != ".") {
+                d.append(&f" in {rel_display_path(cwd, path.bytes())}");
+            }
+            return (trunc_text(d.bytes(), 240).text(), "".to_string());
+        }
+    } else if name == b"web_search" {
+        q := first_json_str(args, &["query", "q"]);
+        if q.len() > 0 {
+            return (f"\"{trunc_text(q.bytes(), 160).text()}\"", "".to_string());
+        }
+    } else if name == b"python" {
+        code := jget_str(args, b"code");
+        act := jget_str(args, b"action");
+        line := if act.len() > 0 { trunc_text(act.bytes(), 120).text() } else { first_meaningful_code_line(code.bytes()) };
+        return (if line.len() > 0 { line } else { "python".to_string() }, trunc_text(code.bytes(), 8192).text());
+    } else if (name == b"spawn_agent") || (name == b"scout") {
+        task := first_json_str(args, &["task_name", "role", "name"]);
+        model := jget_str(args, b"model");
+        if task.len() > 0 {
+            d := if model.len() > 0 { f"{task} · {model}" } else { task };
+            return (trunc_text(d.bytes(), 200).text(), trunc_text(raw_args, 4096).text());
+        }
+    } else if (name == b"send_message") || (name == b"followup_task") {
+        tgt := first_json_str(args, &["target", "agent", "to", "session_id"]);
+        msg := first_json_str(args, &["message", "text", "prompt"]);
+        if tgt.len() > 0 {
+            d := if msg.len() > 0 { f"{tgt} · {trunc_text(msg.bytes(), 90).text()}" } else { tgt };
+            return (trunc_text(d.bytes(), 200).text(), trunc_text(raw_args, 4096).text());
+        }
+    } else if name == b"update_plan" {
+        if let Some(steps) = args.get(b"steps") {
+            if let Some(arr) = steps.as_array() {
+                return (f"{arr.len()} steps", trunc_text(raw_args, 4096).text());
+            }
+        }
+    } else if (name == b"create_goal") || (name == b"update_goal") {
+        obj := first_json_str(args, &["objective", "status"]);
+        if obj.len() > 0 {
+            return (trunc_text(obj.bytes(), 160).text(), trunc_text(raw_args, 4096).text());
+        }
+    } else if name == b"show_image" {
+        path := jget_str(args, b"path");
+        if path.len() > 0 {
+            return (rel_display_path(cwd, path.bytes()), "".to_string());
+        }
+    } else if name.starts_with(b"lsp_") {
+        path := first_json_str(args, &["path", "file_path"]);
+        q := jget_str(args, b"query");
+        if path.len() > 0 {
+            rel := rel_display_path(cwd, path.bytes());
+            if let Some(ln) = first_json_u64(args, &["line"]) {
+                if let Some(col) = first_json_u64(args, &["character", "column"]) {
+                    return (f"{rel}:{ln}:{col}", "".to_string());
+                }
+                return (f"{rel}:{ln}", "".to_string());
+            }
+            return (rel, "".to_string());
+        }
+        if q.len() > 0 {
+            return (f"\"{trunc_text(q.bytes(), 120).text()}\"", "".to_string());
+        }
+    }
+    concise := concise_json_detail(args);
+    inp := if (raw_args.len() > 0) && (raw_args.trim() != b"{}") { trunc_text(raw_args, 4096).text() } else { "".to_string() };
+    (concise, inp)
+}
+
+fn tool_done_view(cwd: &[u8], name: &[u8], args: &json::Value, start_detail: &[u8], start_input: &[u8], ok: bool, content: &[u8], exit_code: i32?) -> (string, string, string) {
+    mut detail := start_detail.text();
+    mut inp := start_input.text();
+    mut out_prev := "".to_string();
+    mut outcome := "".to_string();
+    if !ok {
+        out_prev = trunc_text(content, 12000).text();
+        if (name == b"edit_file") || (name == b"write_file") {
+            inp = "".to_string();
+        }
+        if let Some(code) = exit_code {
+            if code != 0 {
+                outcome = f"exit {code}";
+            }
+        }
+        return (with_outcome(detail.bytes(), outcome.bytes()), inp, out_prev);
+    }
+    if name == b"read_file" {
+        if let Some(v) = prov_types::parse_json(content) {
+            off := jget_u64(&v, b"offset_line", 1).max(1);
+            lines := jget_u64(&v, b"lines", 0);
+            trunc := jget_bool(&v, b"truncated");
+            bin := jget_bool(&v, b"binary");
+            path := first_json_str(args, &["path", "Path", "file_path"]);
+            if (path.len() > 0) && (lines > 0) {
+                detail = format_path_range(cwd, path.bytes(), Some(off), Some(off + lines - 1));
+            }
+            if bin {
+                outcome = "binary".to_string();
+            } else if lines == 0 {
+                outcome = "empty".to_string();
+            } else {
+                more := if trunc { "+" } else { "" };
+                outcome = if (lines == 1) && !trunc { "1 line".to_string() } else { f"{lines}{more} lines" };
+            }
+            out_prev = trunc_text(jget_str(&v, b"text").bytes(), 12000).text();
+        }
+    } else if name == b"search_files" {
+        if let Some(v) = prov_types::parse_json(content) {
+            trunc := jget_bool(&v, b"truncated");
+            if let Some(arr_v) = v.get(b"matches") {
+                if let Some(arr) = arr_v.as_array() {
+                    n := arr.len();
+                    more := if trunc { "+" } else { "" };
+                    outcome = if n == 0 { "no matches".to_string() } else if (n == 1) && !trunc { "1 match".to_string() } else { f"{n}{more} matches" };
+                    for m in arr {
+                        if out_prev.len() > 11500 {
+                            break;
+                        }
+                        mp := rel_display_path(cwd, jget_str(m, b"path").bytes());
+                        ml := jget_u64(m, b"line", 0);
+                        mt := jget_str(m, b"text");
+                        if out_prev.len() > 0 { out_prev.append("\n"); }
+                        out_prev.append(&f"{mp}:{ml}: {mt}");
+                    }
+                }
+            }
+        }
+    } else if name == b"list_files" {
+        if let Some(v) = prov_types::parse_json(content) {
+            trunc := jget_bool(&v, b"truncated");
+            if let Some(arr_v) = v.get(b"entries") {
+                if let Some(arr) = arr_v.as_array() {
+                    n := arr.len();
+                    more := if trunc { "+" } else { "" };
+                    outcome = if n == 0 { "empty".to_string() } else if (n == 1) && !trunc { "1 entry".to_string() } else { f"{n}{more} entries" };
+                    for e in arr {
+                        if out_prev.len() > 11500 {
+                            break;
+                        }
+                        ep := jget_str(e, b"path");
+                        ek := jget_str(e, b"kind");
+                        if out_prev.len() > 0 { out_prev.append("\n"); }
+                        out_prev.append(&ep);
+                        if ek == "dir" { out_prev.append("/"); }
+                    }
+                }
+            }
+        }
+    } else if name == b"edit_file" {
+        old_t := first_json_str(args, &["old_text", "old_string", "Target"]);
+        new_t := first_json_str(args, &["new_text", "new_string", "Replacement"]);
+        added := count_text_lines(new_t.bytes());
+        removed := count_text_lines(old_t.bytes());
+        outcome = format_diff_outcome(added, removed);
+    } else if name == b"write_file" {
+        lines := count_text_lines(first_json_str(args, &["content", "Content"]).bytes());
+        outcome = f"+{lines}";
+    } else if name == b"web_search" {
+        if let Some(v) = prov_types::parse_json(content) {
+            if let Some(arr_v) = v.get(b"results") {
+                if let Some(arr) = arr_v.as_array() {
+                    n := arr.len();
+                    outcome = if n == 0 { "no results".to_string() } else if n == 1 { "1 result".to_string() } else { f"{n} results" };
+                    for r in arr {
+                        if out_prev.len() > 11500 { break; }
+                        rt := jget_str(r, b"title");
+                        ru := jget_str(r, b"url");
+                        if out_prev.len() > 0 { out_prev.append("\n"); }
+                        if rt.len() > 0 {
+                            out_prev.append(&f"{rt} — {ru}");
+                        } else {
+                            out_prev.append(&ru);
+                        }
+                    }
+                }
+            }
+        }
+    } else if name == b"exec" {
+        cmd := jget_str(args, b"cmd");
+        if let Some(v) = prov_types::parse_json(content) {
+            so := jget_str(&v, b"stdout");
+            se := jget_str(&v, b"stderr");
+            to := jget_bool(&v, b"timed_out");
+            om := jget_u64(&v, b"stdout_omitted_bytes", 0) > 0;
+            outcome = shell_outcome(cmd.bytes(), so.bytes(), se.bytes(), opt_i32(&exit_code), to, om);
+            out_prev = format_shell_output_preview(so.bytes(), se.bytes(), opt_i32(&exit_code), to);
+        } else {
+            out_prev = trunc_text(content, 12000).text();
+        }
+    } else if name.starts_with(b"lsp_") {
+        if let Some(v) = prov_types::parse_json(content) {
+            if let Some(dv) = v.get(b"diagnostics") {
+                if let Some(arr) = dv.as_array() {
+                    n := arr.len();
+                    outcome = if n == 0 { "clean".to_string() } else if n == 1 { "1 diagnostic".to_string() } else { f"{n} diagnostics" };
+                }
+            } else if let Some(rv) = v.get(b"locations") {
+                if let Some(arr) = rv.as_array() {
+                    n := arr.len();
+                    outcome = if n == 0 { "none".to_string() } else if n == 1 { "1 match".to_string() } else { f"{n} matches" };
+                }
+            } else if let Some(sv) = v.get(b"symbols") {
+                if let Some(arr) = sv.as_array() {
+                    n := arr.len();
+                    outcome = if n == 0 { "none".to_string() } else if n == 1 { "1 symbol".to_string() } else { f"{n} symbols" };
+                }
+            }
+        }
+        out_prev = trunc_text(content, 12000).text();
+    } else {
+        out_prev = trunc_text(content, 12000).text();
+    }
+    (with_outcome(detail.bytes(), outcome.bytes()), inp, out_prev)
+}
+
+fn format_acp_tool_block(cwd: &[u8], at: &AcpToolBlock, status: u16) -> (string, string, string, string, i32?) {
+    terminal := status != borg_proto::TOOL_STATUS_RUNNING;
+    raw_kind := at.tool_name.bytes().to_lower();
+    raw_nm := at.raw_name.bytes().to_lower();
+    args := if at.raw_input.len() > 0 { prov_types::parse_json(at.raw_input.bytes()) ?? jobj(json::Member[]) } else { jobj(json::Member[]) };
+    out_text := if at.content_text.len() > 0 { at.content_text.bytes().text() } else { at.raw_output.bytes().text() };
+    is_read := (raw_kind == b"read") || (raw_nm == b"read_file") || (raw_nm == b"view_file") || (raw_nm == b"read");
+    is_search := (raw_kind == b"search") || (raw_nm == b"search_files") || (raw_nm == b"grep") || (raw_nm == b"grep_search") || (raw_nm == b"find_by_name") || (raw_nm == b"glob");
+    is_edit := (at.diff_path.len() > 0) || (raw_kind == b"edit") || (raw_kind == b"write") || (raw_nm == b"edit_file") || (raw_nm == b"write_file") || (raw_nm == b"replace_file_content") || (raw_nm == b"multi_replace_file_content") || (raw_nm == b"write_to_file");
+    is_exec := (raw_kind == b"execute") || (raw_nm == b"run_command") || (raw_nm == b"exec") || (raw_nm == b"bash") || (raw_nm == b"shell");
+    mut eff_name := if at.tool_name.len() > 0 { at.tool_name.bytes().text() } else if at.raw_name.len() > 0 { at.raw_name.bytes().text() } else { "tool".to_string() };
+    mut detail := at.title.bytes().text();
+    mut outcome := "".to_string();
+    mut inp := "".to_string();
+    mut outp := trunc_text(out_text.bytes(), 12000).text();
+    mut exit_code: i32? = None;
+
+    if is_read {
+        eff_name = "read".to_string();
+        mut path := first_json_str(&args, &["Path", "path", "file_path", "filePath", "AbsolutePath", "TargetFile", "uri"]);
+        if (path.len() == 0) && (at.loc_path.len() > 0) {
+            path = at.loc_path.bytes().text();
+        }
+        if path.len() == 0 {
+            mut t := at.title.bytes().trim();
+            if t.starts_with(b"File ") || t.starts_with(b"file ") || t.starts_with(b"Read ") || t.starts_with(b"read ") {
+                t = t[5..t.len()].trim();
+            }
+            path = t.text();
+        }
+        (mut s, mut e) := read_range_from_json(&args);
+        if s.is_none() && at.loc_line.is_some() {
+            s = opt_u64(&at.loc_line);
+            e = opt_u64(&at.loc_end_line);
+        }
+        if s.is_none() && (out_text.len() > 0) {
+            (ts, te) := parse_read_range_from_text(out_text.bytes());
+            s = ts;
+            e = te;
+        }
+        nlines := count_text_lines(out_text.bytes());
+        if let Some(sv) = opt_u64(&s) {
+            if e.is_none() && terminal && (nlines > 1) {
+                e = Some(sv + nlines - 1);
+            }
+        } else if terminal && (nlines > 0) {
+            s = Some(1);
+            e = Some(nlines);
+        }
+        if path.len() > 0 {
+            detail = format_path_range(cwd, path.bytes(), opt_u64(&s), opt_u64(&e));
+        }
+        if terminal {
+            mut shown_lines := nlines;
+            if let Some(sv) = opt_u64(&s) {
+                if let Some(ev) = opt_u64(&e) {
+                    if ev >= sv {
+                        shown_lines = ev - sv + 1;
+                    }
+                }
+            }
+            if shown_lines > 0 {
+                outcome = if shown_lines == 1 { "1 line".to_string() } else { f"{shown_lines} lines" };
+            }
+        }
+    } else if is_edit {
+        mut path := if at.diff_path.len() > 0 { at.diff_path.bytes().text() } else { first_json_str(&args, &["Path", "TargetFile", "path", "file_path", "filePath", "AbsolutePath"]) };
+        if (path.len() == 0) && (at.loc_path.len() > 0) {
+            path = at.loc_path.bytes().text();
+        }
+        rel := if path.len() > 0 { rel_display_path(cwd, path.bytes()) } else { detail.bytes().text() };
+        (s, e) := read_range_from_json(&args);
+        if path.len() > 0 {
+            detail = format_path_range(cwd, path.bytes(), s, e);
+        }
+        if at.diff_path.len() > 0 {
+            created := at.diff_old.len() == 0;
+            (diff, added, removed) := synthesize_unified_diff(rel.bytes(), at.diff_old.bytes(), at.diff_new.bytes(), created);
+            inp = diff;
+            if terminal {
+                outcome = format_diff_outcome(added, removed);
+            }
+        } else {
+            old_t := first_json_str(&args, &["Target", "TargetContent", "old_text", "old_string", "oldText"]);
+            new_t := first_json_str(&args, &["Replacement", "ReplacementContent", "new_text", "new_string", "newText", "Content", "CodeContent", "content"]);
+            if (old_t.len() > 0) || (new_t.len() > 0) {
+                created := (old_t.len() == 0) && ((raw_kind == b"write") || (raw_nm == b"write_file") || (raw_nm == b"write_to_file"));
+                (diff, added, removed) := synthesize_unified_diff(rel.bytes(), old_t.bytes(), new_t.bytes(), created);
+                inp = diff;
+                if terminal {
+                    outcome = format_diff_outcome(added, removed);
+                }
+            } else if at.raw_input.len() > 0 {
+                inp = trunc_text(at.raw_input.bytes(), 4096).text();
+            }
+        }
+    } else if is_search {
+        q := first_json_str(&args, &["Query", "query", "pattern", "Pattern", "glob"]);
+        sp := first_json_str(&args, &["SearchPath", "DirectoryPath", "path", "Path", "SearchDirectory"]);
+        if q.len() > 0 {
+            mut d := f"\"{trunc_text(q.bytes(), 120).text()}\"";
+            if (sp.len() > 0) && (sp != ".") {
+                d.append(&f" in {rel_display_path(cwd, sp.bytes())}");
+            }
+            detail = d;
+        }
+        if terminal && (out_text.len() > 0) {
+            n := count_nonempty_lines(out_text.bytes());
+            outcome = if n == 0 { "no matches".to_string() } else if n == 1 { "1 match".to_string() } else { f"{n} matches" };
+        }
+    } else if is_exec {
+        cmd := first_json_str(&args, &["CommandLine", "command", "cmd"]);
+        if cmd.len() > 0 {
+            detail = trunc_text(unwrap_shell_cmd(cmd.bytes()).bytes(), 240).text();
+            inp = trunc_text(cmd.bytes(), 8192).text();
+        }
+        if terminal {
+            mut so := out_text.bytes().text();
+            mut se := "".to_string();
+            mut to := false;
+            if at.raw_output.len() > 0 {
+                if let Some(ov) = prov_types::parse_json(at.raw_output.bytes()) {
+                    if let Some(ec) = ov.get(b"exit_code") {
+                        if let Some(n) = ec.as_i64() { exit_code = Some(n.wrap_i32()); }
+                    } else if let Some(ec2) = ov.get(b"exitCode") {
+                        if let Some(n) = ec2.as_i64() { exit_code = Some(n.wrap_i32()); }
+                    }
+                    s1 := jget_str(&ov, b"stdout");
+                    s2 := jget_str(&ov, b"stderr");
+                    if (s1.len() > 0) || (s2.len() > 0) {
+                        so = s1;
+                        se = s2;
+                        outp = format_shell_output_preview(so.bytes(), se.bytes(), opt_i32(&exit_code), jget_bool(&ov, b"timed_out"));
+                    }
+                    to = jget_bool(&ov, b"timed_out");
+                }
+            }
+            chk_cmd := if cmd.len() > 0 { cmd.bytes() } else { detail.bytes() };
+            outcome = shell_outcome(chk_cmd, so.bytes(), se.bytes(), opt_i32(&exit_code), to, false);
+        }
+    } else {
+        if (detail.len() == 0) || (detail == eff_name) {
+            c := concise_json_detail(&args);
+            if c.len() > 0 {
+                detail = c;
+            }
+        }
+        if (at.raw_input.len() > 0) && (at.raw_input.bytes().trim() != b"{}") {
+            inp = trunc_text(at.raw_input.bytes(), 4096).text();
+        }
+    }
+    if detail.len() == 0 {
+        detail = eff_name.bytes().text();
+    }
+    (eff_name, with_outcome(detail.bytes(), outcome.bytes()), inp, outp, exit_code)
 }
 
 fn clone_block(b: &Block) -> Block {
     match b {
         .Markdown(t) => Block::Markdown(t.bytes().text()),
         .Thinking(t) => Block::Thinking(borg_types::ThinkingBlock { text: t.text.bytes().text(), collapsed: t.collapsed, duration_ms: opt_u32(&t.duration_ms) }),
-        .ToolCall(c) => Block::ToolCall(borg_types::ToolCallBlock { call_id: c.call_id.bytes().text(), tool_name: c.tool_name.bytes().text(), status: c.status, summary: c.summary.bytes().text(), exit_code: opt_i32(&c.exit_code), duration_ms: opt_u32(&c.duration_ms) }),
+        .ToolCall(c) => Block::ToolCall(borg_types::ToolCallBlock { call_id: c.call_id.bytes().text(), tool_name: c.tool_name.bytes().text(), status: c.status, summary: c.summary.bytes().text(), input_preview: c.input_preview.bytes().text(), output_preview: c.output_preview.bytes().text(), exit_code: opt_i32(&c.exit_code), duration_ms: opt_u32(&c.duration_ms) }),
         .ImageRef(im) => Block::ImageRef(borg_types::ImageRefBlock { blob_id: own(&im.blob_id), mime: im.mime.bytes().text(), width: im.width, height: im.height, byte_len: im.byte_len, alt: im.alt.bytes().text() }),
         .UndoCheckpoint(c) => Block::UndoCheckpoint(borg_types::UndoCheckpointBlock { checkpoint_id: own(&c.checkpoint_id), label: c.label.bytes().text(), created_at_ms: c.created_at_ms, files_changed: c.files_changed, can_redo: c.can_redo }),
         .Notice(n) => Block::Notice(borg_types::NoticeBlock { level: n.level, text: n.text.bytes().text(), code: n.code.bytes().text() }),

@@ -63,6 +63,7 @@ pub enum RenderEntryKind: u8 {
 pub struct ToolCallView {
     pub name: u8[],
     pub detail: u8[],
+    pub outcome: u8[],
     pub lang: u8[],
     pub body: u8[],
     pub output: u8[],
@@ -81,7 +82,7 @@ pub const TOOL_KIND_PEER: u8 = 3;
 
 impl ToolCallView {
     pub fn new(name: &[u8], detail: &[u8], lang: &[u8], body: &[u8]) -> ToolCallView {
-        return ToolCallView { name: name.copy(), detail: detail.copy(), lang: lang.copy(), body: body.copy(), output: u8[], status: TOOL_SUCCEEDED, started_ms: 0, ended_ms: 0, expanded: false, kind: TOOL_KIND_PLAIN };
+        return ToolCallView { name: name.copy(), detail: detail.copy(), outcome: u8[], lang: lang.copy(), body: body.copy(), output: u8[], status: TOOL_SUCCEEDED, started_ms: 0, ended_ms: 0, expanded: false, kind: TOOL_KIND_PLAIN };
     }
 }
 
@@ -415,6 +416,62 @@ fn add_elapsed_tail(line: &mut tui_markdown::StyledLine, right: &[u8], width: u6
     tail.append(right);
     tail.append(&spaces(TAIL_MARGIN));
     line.spans.push(span(&tail, tui_term::fg(tui_term::DARK_GRAY)));
+    m.has_elapsed_tail = true;
+}
+
+fn push_outcome_spans(spans: &mut tui_markdown::StyledSpan[], outcome: &[u8]) {
+    if outcome.starts_with("+") {
+        if let Some(sp) = outcome.find(" -") {
+            spans.push(span(outcome[0..sp], tui_term::fg(tui_term::ROLE_DIFF_ADDED)));
+            spans.push(span(" ", tui_term::fg(tui_term::DARK_GRAY)));
+            spans.push(span(outcome[sp + 1..outcome.len()], tui_term::fg(tui_term::ROLE_DIFF_REMOVED)));
+            return;
+        }
+        if outcome.find(" ").is_none() {
+            spans.push(span(outcome, tui_term::fg(tui_term::ROLE_DIFF_ADDED)));
+            return;
+        }
+    }
+    if outcome.starts_with("-") && outcome.find(" ").is_none() {
+        spans.push(span(outcome, tui_term::fg(tui_term::ROLE_DIFF_REMOVED)));
+        return;
+    }
+    if outcome.starts_with("exit ") || (outcome == "timed out") || outcome.ends_with(" failed") {
+        spans.push(span(outcome, tui_term::fg(tui_term::LIGHT_RED)));
+        return;
+    }
+    spans.push(span(outcome, tui_term::fg(tui_term::DARK_GRAY)));
+}
+
+// Right-aligns optional compact `outcome` (e.g. `12 matches`, `+8 -3`, `exit 1`) alongside `elapsed`.
+fn add_tool_tail(line: &mut tui_markdown::StyledLine, outcome: &[u8], elapsed: &[u8], width: u64, m: &mut LineMeta) {
+    if outcome.len() == 0 {
+        add_elapsed_tail(line, elapsed, width, m);
+        return;
+    }
+    out_w := tui_term::text_width(outcome);
+    el_w := tui_term::text_width(elapsed);
+    right_w := if el_w != 0 { out_w + 2 + el_w } else { out_w };
+    avail := action_text_budget(width, right_w);
+    if avail < 20 {
+        add_elapsed_tail(line, elapsed, width, m);
+        return;
+    }
+    if line.width() > avail {
+        line.spans = clip_spans(&line.spans, avail);
+    }
+    lw := line.width();
+    m.content_end = lw;
+    pad := spaces((width - width.min(lw + right_w + TAIL_MARGIN)).max(TAIL_GAP));
+    line.spans.push(span(&pad, tui_term::fg(tui_term::DARK_GRAY)));
+    push_outcome_spans(&mut line.spans, outcome);
+    mut end_tail := u8[];
+    if elapsed.len() != 0 {
+        end_tail.append("  ");
+        end_tail.append(elapsed);
+    }
+    end_tail.append(&spaces(TAIL_MARGIN));
+    line.spans.push(span(&end_tail, tui_term::fg(tui_term::DARK_GRAY)));
     m.has_elapsed_tail = true;
 }
 
@@ -1172,13 +1229,16 @@ fn tool_body(idx: u64, t: &ToolCallView, width: u64, r: &mut Rows) {
         }
     }
     if t.expanded && (t.output.len() != 0) {
-        mut olang: &[u8] = "text";
+        lk := lang_kind(&t.lang);
+        mut olang := "text".bytes().copy();
         if tui_markdown::json_tree_lines(&t.output, width).is_some() {
-            olang = "json";
-        } else if lang_kind(&t.lang) == "diagnostic" {
-            olang = "diagnostic";
+            olang = "json".bytes().copy();
+        } else if (lk == "diagnostic") || (lk == "diagnostics") || (lk == "lsp") {
+            olang = "diagnostic".bytes().copy();
+        } else if (t.body.len() == 0) && (lk.len() != 0) && (lk != "command") && (lk != "text") && (lk != "output") && (lk != "json") && (lk != "reasoning") && !is_diff_lang(&t.lang) {
+            olang = t.lang.copy();
         }
-        view_rows(r, idx, olang, &t.output, width);
+        view_rows(r, idx, &olang, &t.output, width);
     }
 }
 
@@ -1189,7 +1249,7 @@ fn render_solo_tool(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions
     mut head := tool_header(idx, t, &e.time, false, "  ", w, opts.hovered_entry == idx);
     mut hm := text_meta(idx, &head);
     hm.content_start = 2;
-    add_elapsed_tail(&mut head, &elapsed_between(t.started_ms, t.ended_ms, opts.now_ms), w, &mut hm);
+    add_tool_tail(&mut head, &t.outcome, &elapsed_between(t.started_ms, t.ended_ms, opts.now_ms), w, &mut hm);
     if (tool_running(t) || (t.status == TOOL_BACKGROUND)) && opts.animate {
         apply_running_pulse(&mut head, opts.pulse_phase_ms);
     }
@@ -1436,7 +1496,7 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
             t := &ek.tool;
             mut head := tool_header(k, t, &ek.time, true, "", cw, opts.hovered_entry == k);
             mut hm := text_meta(k, &head);
-            add_elapsed_tail(&mut head, &elapsed_between(t.started_ms, t.ended_ms, opts.now_ms), cw, &mut hm);
+            add_tool_tail(&mut head, &t.outcome, &elapsed_between(t.started_ms, t.ended_ms, opts.now_ms), cw, &mut hm);
             if (tool_running(t) || (t.status == TOOL_BACKGROUND)) && opts.animate {
                 head.spans.insert(0, span("", tui_term::PLAIN));
                 apply_running_pulse(&mut head, opts.pulse_phase_ms);
