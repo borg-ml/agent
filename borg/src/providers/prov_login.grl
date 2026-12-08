@@ -54,6 +54,15 @@ fn codex_device_redirect() -> &'static str {
 fn codex_usage_url() -> &'static str {
     "https://chatgpt.com/backend-api/wham/usage"
 }
+fn mistral_vibe_sign_in_url() -> &'static str {
+    "https://console.mistral.ai/api/vibe/sign-in"
+}
+fn mistral_vibe_console_origin() -> &'static str {
+    "https://console.mistral.ai"
+}
+fn mistral_vibe_whoami_url() -> &'static str {
+    "https://chat.mistral.ai/api/vibe/whoami"
+}
 
 fn paste_rejected() -> &'static str {
     "That text is not from this sign-in. Paste the code or address from the newest link."
@@ -894,6 +903,166 @@ pub fn fetch_codex_usage(
 
 // A sign-in that belongs to the vendor's own CLI (Gemini through `agy`, Grok, Muse), streamed
 // line by line from its stdout and stderr.
+// ---- Mistral Vibe browser sign-in (PKCE + poll + exchange -> Vibe subscription key) ----------
+
+pub struct MistralVibeLogin {
+    pub process_id: string,
+    pub sign_in_url: string,
+    pub poll_url: string,
+    code_verifier: string,
+    pub account: string,
+    pub interval_ms: u64,
+    next_poll_ms: u64,
+    deadline_ms: u64
+}
+
+pub enum MistralVibePoll {
+    Pending,
+    Completed(string)
+}
+
+fn mistral_url_allowed(url: &[u8], base: &[u8]) -> bool {
+    if base.len() > 0 {
+        b := base.trim();
+        return url.starts_with(b) && ((url.len() == b.len()) || (url[b.len()] == '/'));
+    }
+    origin := mistral_vibe_console_origin().bytes();
+    url.starts_with(origin) && ((url.len() == origin.len()) || (url[origin.len()] == '/'))
+}
+
+pub fn begin_mistral_vibe_login(
+    account: &[u8],
+    base: &[u8],
+    now_ms: u64
+) -> prov_auth::AuthError!MistralVibeLogin {
+    verifier := random_token()?;
+    challenge := pkce_challenge(&verifier);
+    mut body := prov_types::JsonObject::new();
+    body.str("code_challenge", &challenge);
+    body.str("code_challenge_method", "S256");
+    url := prov_router::rebase_url(mistral_vibe_sign_in_url().bytes(), base);
+    doc := json_answer(
+        fetch("POST", &url, json_headers(), &json::to_text(&body.value()), "Mistral Vibe sign-in")?,
+        "Mistral Vibe sign-in"
+    )?;
+    pid := prov_types::text_of(&doc, "process_id");
+    sign_in := prov_types::text_of(&doc, "sign_in_url");
+    poll := prov_types::text_of(&doc, "poll_url");
+    if (pid.len() == 0) || (sign_in.len() == 0) || (poll.len() == 0) {
+        return prov_auth::AuthError::Invalid(
+            "Mistral Vibe sign-in omitted process_id, sign_in_url, or poll_url".text()
+        );
+    }
+    if !mistral_url_allowed(&sign_in, base) || !mistral_url_allowed(&poll, base) {
+        return prov_auth::AuthError::Invalid(
+            "Mistral Vibe sign-in returned an unexpected origin".text()
+        );
+    }
+    MistralVibeLogin {
+        process_id: pid,
+        sign_in_url: sign_in,
+        poll_url: poll,
+        code_verifier: verifier,
+        account: account.text(),
+        interval_ms: 3000,
+        next_poll_ms: now_ms + 3000,
+        deadline_ms: now_ms + LOGIN_TIMEOUT_MS,
+    }
+}
+
+pub fn poll_mistral_vibe_login(
+    login: &mut MistralVibeLogin,
+    base: &[u8],
+    now_ms: u64
+) -> prov_auth::AuthError!MistralVibePoll {
+    if now_ms >= login.deadline_ms {
+        return prov_auth::AuthError::Invalid(
+            "Mistral Vibe sign-in expired; start login again".text()
+        );
+    }
+    if now_ms < login.next_poll_ms {
+        return MistralVibePoll::Pending;
+    }
+    login.next_poll_ms = now_ms + login.interval_ms;
+    poll_url := prov_router::rebase_url(&login.poll_url, base);
+    mut h := prov_types::Header[];
+    h.push(header("Accept", "application/json"));
+    answer := fetch("GET", &poll_url, h, "", "Mistral Vibe sign-in status")?;
+    if answer.0 == 410 {
+        return prov_auth::AuthError::Invalid(
+            "Mistral Vibe sign-in expired; start login again".text()
+        );
+    }
+    doc := json_answer(answer, "Mistral Vibe sign-in status")?;
+    st := prov_types::text_of(&doc, "status");
+    if st == "pending" {
+        return MistralVibePoll::Pending;
+    }
+    if st == "expired" {
+        return prov_auth::AuthError::Invalid(
+            "Mistral Vibe sign-in expired; start login again".text()
+        );
+    }
+    if (st == "denied") || (st == "error") {
+        msg := prov_types::text_of(&doc, "message");
+        if msg.len() > 0 {
+            return prov_auth::AuthError::Invalid(f"Mistral Vibe sign-in failed: {msg}");
+        }
+        return prov_auth::AuthError::Invalid(f"Mistral Vibe sign-in {st}".text());
+    }
+    if st != "completed" {
+        return prov_auth::AuthError::Invalid(f"Mistral Vibe sign-in returned unknown state `{st}`");
+    }
+    exchange_token := prov_types::text_of(&doc, "exchange_token");
+    if exchange_token.len() == 0 {
+        return prov_auth::AuthError::Invalid(
+            "Mistral Vibe sign-in completed without an exchange token".text()
+        );
+    }
+    mut ex_body := prov_types::JsonObject::new();
+    ex_body.str("exchange_token", &exchange_token);
+    ex_body.str("code_verifier", &login.code_verifier);
+    ex_url := prov_router::rebase_url(
+        f"{mistral_vibe_sign_in_url()}/{login.process_id}/exchange".bytes(),
+        base
+    );
+    ex_ans := fetch(
+        "POST",
+        &ex_url,
+        json_headers(),
+        &json::to_text(&ex_body.value()),
+        "Mistral Vibe token exchange"
+    )?;
+    if ex_ans.0 == 403 {
+        if let Some(err_doc) = prov_types::parse_json(&ex_ans.1) {
+            if (prov_types::uint_of(&err_doc, "error_code") ?? 0) == 9004 {
+                return prov_auth::AuthError::Invalid(
+                    "Your current Mistral workspace can't be used for Mistral Vibe. Sign in again and choose another workspace.".text()
+                );
+            }
+        }
+    }
+    ex_doc := json_answer(ex_ans, "Mistral Vibe token exchange")?;
+    api_key := prov_types::text_of(&ex_doc, "api_key");
+    if api_key.len() == 0 {
+        return prov_auth::AuthError::Invalid(
+            "Mistral Vibe token exchange did not return a subscription key".text()
+        );
+    }
+    MistralVibePoll::Completed(api_key)
+}
+
+pub fn fetch_mistral_vibe_whoami(
+    api_key: &[u8],
+    base: &[u8]
+) -> prov_auth::AuthError!json::Value {
+    mut h := prov_types::Header[];
+    h.push(header("Authorization", &f"Bearer {api_key.text()}"));
+    h.push(header("Accept", "application/json"));
+    url := prov_router::rebase_url(mistral_vibe_whoami_url().bytes(), base);
+    json_answer(fetch("GET", &url, h, "", "Mistral Vibe account")?, "Mistral Vibe account")
+}
+
 pub struct VendorCliLogin {
     pub lane: prov_auth::Lane,
     child: prov_router::Child
@@ -1005,6 +1174,7 @@ enum Active {
     Idle,
     Claude(ClaudePkceLogin),
     Codex(CodexDeviceLogin),
+    MistralVibe(MistralVibeLogin),
     Vendor(VendorCliLogin)
 }
 
@@ -1102,9 +1272,9 @@ impl LoginManager {
         let Some(lane) = prov_auth::parse_lane(lane_name) else {
             return prov_auth::AuthError::Invalid(f"unknown provider {lane_name.text()}");
         };
-        if (account.len() > 0) && prov_auth::oauth_provider(lane).is_none() {
+        if (account.len() > 0) && prov_auth::oauth_provider(lane).is_none() && (lane != .MistralVibe) {
             return prov_auth::AuthError::Invalid(
-                "named OAuth accounts are supported only for Claude and ChatGPT".text()
+                "named accounts are supported only for Claude, ChatGPT, and Mistral Vibe".text()
             );
         }
         if (account.len() > 0) && !prov_auth::valid_account_name(account) {
@@ -1142,6 +1312,12 @@ impl LoginManager {
                 line := f"Open {login.verification_url} and enter code {login.user_code} (expires in 15 minutes).";
                 events.push(status(&line, &login.verification_url, &login.user_code, false));
                 self.active = .Codex(login);
+            },
+            .MistralVibe => {
+                login := begin_mistral_vibe_login(account, &self.base, now_ms)?;
+                line := f"Open {login.sign_in_url} to connect your Mistral Vibe subscription (expires in 10 minutes).";
+                events.push(status(&line, &login.sign_in_url, "", false));
+                self.active = .MistralVibe(login);
             },
             .Gemini | .Grok | .Muse => {
                 login := begin_vendor_login(lane)?;
@@ -1189,6 +1365,38 @@ impl LoginManager {
             }
         }
         connected("Claude subscription", &l.account)
+    }
+
+    fn finish_mistral_vibe(&self, account: &[u8], api_key: &[u8]) -> LoginEvent {
+        name := if account.len() > 0 { account.text() } else { "default".text() };
+        match self.auth() {
+            a: prov_auth::AuthManager => {
+                mut auth := a;
+                mut exists := false;
+                for existing in &auth.key_accounts(.MistralVibe, .Subscription) {
+                    if existing.name == name {
+                        exists = true;
+                        break;
+                    }
+                }
+                res := if exists {
+                    auth.replace_key_account(.MistralVibe, .Subscription, &name, api_key)
+                } else {
+                    auth.add_key_account(.MistralVibe, .Subscription, &name, api_key)
+                };
+                match res {
+                    e: prov_auth::AuthError => {
+                        return .Failed(e.message());
+                    },
+                    _ => {}
+                }
+                _ := auth.switch_account(.MistralVibe, .Subscription, &name, prov_auth::now_ms());
+            },
+            e: prov_auth::AuthError => {
+                return .Failed(e.message());
+            }
+        }
+        connected("Mistral Vibe subscription", account)
     }
 
     fn finish_codex(&self, login: &CodexDeviceLogin) -> LoginEvent {
@@ -1271,6 +1479,24 @@ impl LoginManager {
                     }
                 }
             },
+            MistralVibe(login) => {
+                mut l := login;
+                match poll_mistral_vibe_login(&mut l, &self.base, now_ms) {
+                    p: MistralVibePoll => {
+                        match p {
+                            Pending => {
+                                self.active = .MistralVibe(l);
+                            },
+                            Completed(api_key) => {
+                                events.push(self.finish_mistral_vibe(&l.account, &api_key));
+                            }
+                        }
+                    },
+                    e: prov_auth::AuthError => {
+                        events.push(.Failed(e.message()));
+                    }
+                }
+            },
             Vendor(login) => {
                 mut v := login;
                 accepts := v.lane == .Gemini;
@@ -1340,6 +1566,9 @@ impl LoginManager {
             },
             Codex(login) => {
                 self.active = .Codex(login);
+            },
+            MistralVibe(login) => {
+                self.active = .MistralVibe(login);
             },
             Idle => {}
         }

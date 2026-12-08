@@ -84,12 +84,27 @@ pub struct ComposerState {
     pub next_paste: u32,
     // The dictation button pulses while recording (30 fps only then).
     pub dictation_pulse: bool,
+    // Preferred visual column while moving vertically across lines.
+    pub preferred_column: u64?,
     // Checkpointed undo/redo of the text and its tokens.
     pub undo: ComposerUndo
 }
 
 fn is_continuation(b: u8) -> bool {
     return (b & 192) == 128;
+}
+
+fn is_word_cp(cp: u32) -> bool {
+    if ((cp >= 48) && (cp <= 57)) || ((cp >= 65) && (cp <= 90)) || ((cp >= 97) && (cp <= 122)) || (cp == 95) {
+        return true;
+    }
+    if cp < 128 {
+        return false;
+    }
+    if (cp == 160) || ((cp >= 8192) && (cp <= 8303)) || (cp == 12288) {
+        return false;
+    }
+    return true;
 }
 
 // Whether the code point at `at` attaches to the previous one (combining mark, ZWJ, VS).
@@ -114,6 +129,7 @@ impl ComposerState {
             next_image: 1,
             next_paste: 1,
             dictation_pulse: false,
+            preferred_column: None,
             undo: ComposerUndo::new()
         };
     }
@@ -158,17 +174,154 @@ impl ComposerState {
         }
     }
 
+    pub fn prev_step(&self, at: u64) -> u64 {
+        for m in &self.markers {
+            if (m.start < at) && (at <= m.end) {
+                return m.start;
+            }
+        }
+        return self.prev_boundary(at);
+    }
+
+    pub fn next_step(&self, at: u64) -> u64 {
+        for m in &self.markers {
+            if (m.start <= at) && (at < m.end) {
+                return m.end;
+            }
+        }
+        return self.next_boundary(at);
+    }
+
     pub fn move_left(&mut self) -> bool {
-        to := self.prev_boundary(self.cursor);
+        to := self.prev_step(self.cursor);
         changed := to != self.cursor;
         self.cursor = to;
+        self.preferred_column = None;
         return changed;
     }
 
     pub fn move_right(&mut self) -> bool {
-        to := self.next_boundary(self.cursor);
+        to := self.next_step(self.cursor);
         changed := to != self.cursor;
         self.cursor = to;
+        self.preferred_column = None;
+        return changed;
+    }
+
+    // Start of the word before `at`, mirroring legacy `move_word_left`: skips non-word
+    // characters (whitespace, newlines, punctuation) backward, then skips word characters to the
+    // word's start; inline paste/image tokens step atomically.
+    pub fn word_left_boundary(&self, at: u64) -> u64 {
+        mut i := at.min(self.text.len());
+        if i == 0 {
+            return 0;
+        }
+        for m in &self.markers {
+            if (m.start < i) && (i <= m.end) {
+                return m.start;
+            }
+        }
+        while i > 0 {
+            mut token_start: u64? = None;
+            for m in &self.markers {
+                if (m.start < i) && (i <= m.end) {
+                    token_start = Some(m.start);
+                    break;
+                }
+            }
+            if let Some(ts) = token_start {
+                return ts;
+            }
+            prev := self.prev_boundary(i);
+            d := tui_term::decode_utf8(&self.text, prev);
+            if is_word_cp(d.cp) {
+                break;
+            }
+            i = prev;
+        }
+        while i > 0 {
+            mut hit_token := false;
+            for m in &self.markers {
+                if (m.start < i) && (i <= m.end) {
+                    hit_token = true;
+                    break;
+                }
+            }
+            if hit_token {
+                break;
+            }
+            prev := self.prev_boundary(i);
+            d := tui_term::decode_utf8(&self.text, prev);
+            if !is_word_cp(d.cp) {
+                break;
+            }
+            i = prev;
+        }
+        return i;
+    }
+
+    // End of the current or next word after `at`, mirroring legacy `move_word_right`.
+    pub fn word_right_boundary(&self, at: u64) -> u64 {
+        n := self.text.len();
+        mut i := at.min(n);
+        if i >= n {
+            return n;
+        }
+        for m in &self.markers {
+            if (m.start <= i) && (i < m.end) {
+                return m.end;
+            }
+        }
+        while i < n {
+            mut token_end: u64? = None;
+            for m in &self.markers {
+                if (m.start <= i) && (i < m.end) {
+                    token_end = Some(m.end);
+                    break;
+                }
+            }
+            if let Some(te) = token_end {
+                return te;
+            }
+            d := tui_term::decode_utf8(&self.text, i);
+            if is_word_cp(d.cp) {
+                break;
+            }
+            i = self.next_boundary(i);
+        }
+        while i < n {
+            mut hit_token := false;
+            for m in &self.markers {
+                if (m.start <= i) && (i < m.end) {
+                    hit_token = true;
+                    break;
+                }
+            }
+            if hit_token {
+                break;
+            }
+            d := tui_term::decode_utf8(&self.text, i);
+            if !is_word_cp(d.cp) {
+                break;
+            }
+            i = self.next_boundary(i);
+        }
+        return i;
+    }
+
+    pub fn move_word_left(&mut self) -> bool {
+        to := self.word_left_boundary(self.cursor);
+        changed := to != self.cursor;
+        self.cursor = to;
+        self.preferred_column = None;
+        return changed;
+    }
+
+    pub fn move_word_right(&mut self) -> bool {
+        to := self.word_right_boundary(self.cursor);
+        changed := to != self.cursor;
+        self.cursor = to;
+        self.preferred_column = None;
         return changed;
     }
 
@@ -191,6 +344,7 @@ impl ComposerState {
         self.cursor = at + s.len();
         self.shift_markers(at, s.len());
         self.history_index = None;
+        self.preferred_column = None;
     }
 
     // Removes `[lo, hi)`, together with every token it touches and the token's attachment.
@@ -226,6 +380,7 @@ impl ComposerState {
             self.cursor = lo;
         }
         self.history_index = None;
+        self.preferred_column = None;
     }
 
     fn drop_attachment(&mut self, index: u64) {
@@ -254,19 +409,39 @@ impl ComposerState {
         return true;
     }
 
-    // Ctrl+W / Alt+Backspace: whitespace before the cursor, then the word before that.
+    // Ctrl+W / Ctrl+H / Ctrl+Backspace / Alt+Backspace: deletes back to the previous word start.
     pub fn delete_word_back(&mut self) -> bool {
-        mut i := self.cursor;
-        while (i > 0) && (self.text[i - 1] == 32) {
-            i -= 1;
-        }
-        while (i > 0) && (self.text[i - 1] != 32) && (self.text[i - 1] != 10) {
-            i -= 1;
-        }
-        if i == self.cursor {
+        start := self.word_left_boundary(self.cursor);
+        if start == self.cursor {
             return false;
         }
-        self.remove_range(i, self.cursor);
+        self.remove_range(start, self.cursor);
+        self.preferred_column = None;
+        return true;
+    }
+
+    // Ctrl+Delete / Alt+Delete / Alt+D: deletes forward to the end of the current or next word.
+    pub fn delete_word_forward(&mut self) -> bool {
+        end := self.word_right_boundary(self.cursor);
+        if end == self.cursor {
+            return false;
+        }
+        self.remove_range(self.cursor, end);
+        self.preferred_column = None;
+        return true;
+    }
+
+    // Ctrl+U / Super+Backspace: deletes from the start of the current logical line to the cursor.
+    pub fn delete_line_back(&mut self) -> bool {
+        mut start := self.cursor.min(self.text.len());
+        while (start > 0) && (self.text[start - 1] != 10) {
+            start -= 1;
+        }
+        if start == self.cursor {
+            return false;
+        }
+        self.remove_range(start, self.cursor);
+        self.preferred_column = None;
         return true;
     }
 

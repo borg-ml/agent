@@ -637,6 +637,9 @@ fn lane_index(name: &[u8]) -> u64 {
     if want == "codex" {
         return tui_settings::LANE_CODEX;
     }
+    if (want == "mistral") || (want == "vibe") || (want == "mistral_vibe") {
+        return tui_settings::LANE_MISTRAL_VIBE;
+    }
     for i in tui_settings::LANES {
         if (tui_settings::lane_id(i).bytes() == want[..]) || (tui_settings::lane_label(i).bytes().to_lower() == want) {
             return i;
@@ -1118,6 +1121,8 @@ pub fn frontier_models() -> u8[][] {
         "qwen3-coder-plus",
         "qwen3-coder-next",
         "grok-4.6",
+        "mistral-vibe/mistral-large-4-0",
+        "mistral-vibe/mistral-vibe-cli-latest",
         "openrouter/auto"
     ] {
         out.push(m.bytes().copy());
@@ -1133,15 +1138,25 @@ fn lane_for_section(sec: &[u8]) -> u64? {
     if sec == "Gemini" { return Some(tui_settings::LANE_GEMINI); }
     if sec == "Claude" { return Some(tui_settings::LANE_CLAUDE); }
     if sec == "Codex" { return Some(tui_settings::LANE_CODEX); }
-    if sec == "OpenCode Go" { return Some(tui_settings::LANE_OPENCODE); }
+    if (sec == "OpenCode Go") || (sec == "OpenCode") { return Some(tui_settings::LANE_OPENCODE); }
     if sec == "GLM" { return Some(tui_settings::LANE_GLM); }
     if sec == "Kimi" { return Some(tui_settings::LANE_KIMI); }
     if sec == "Qwen" { return Some(tui_settings::LANE_QWEN); }
     if sec == "OpenRouter" { return Some(tui_settings::LANE_OPENROUTER); }
-    if sec == "Vercel" { return Some(tui_settings::LANE_VERCEL); }
+    if (sec == "Vercel") || (sec == "Vercel AI Gateway") { return Some(tui_settings::LANE_VERCEL); }
     if sec == "Grok" { return Some(tui_settings::LANE_GROK); }
     if sec == "Muse Code" { return Some(tui_settings::LANE_MUSE); }
+    if sec == "Mistral Vibe" { return Some(tui_settings::LANE_MISTRAL_VIBE); }
     return None;
+}
+
+fn section_for_provider(prov: &[u8]) -> &'static str {
+    if prov == "openrouter" { return "OpenRouter"; }
+    if prov == "vercel" { return "Vercel AI Gateway"; }
+    if prov == "opencode-go" { return "OpenCode Go"; }
+    if prov == "opencode" { return "OpenCode"; }
+    if (prov == "mistral-vibe") || (prov == "mistral") { return "Mistral Vibe"; }
+    return "Other";
 }
 
 // A model's provider (its section in the model menu) and a short OG display name/description.
@@ -1169,8 +1184,12 @@ fn model_meta(id: &[u8], custom: &tui_settings::CustomProvider[]) -> (u8[], u8[]
         "Codex"
     } else if id.starts_with("muse") {
         "Muse Code"
-    } else if id.starts_with("opencode") {
+    } else if id.starts_with("opencode-go/") {
         "OpenCode Go"
+    } else if id.starts_with("opencode/") || id.starts_with("opencode") {
+        "OpenCode"
+    } else if id.starts_with("mistral-vibe/") || id.starts_with("mistral-vibe-cli") || id.starts_with("mistral-large-4") {
+        "Mistral Vibe"
     } else if id.starts_with("glm") {
         "GLM"
     } else if id.starts_with("kimi") {
@@ -1182,7 +1201,7 @@ fn model_meta(id: &[u8], custom: &tui_settings::CustomProvider[]) -> (u8[], u8[]
     } else if id.starts_with("openrouter/") {
         "OpenRouter"
     } else if id.starts_with("vercel/") {
-        "Vercel"
+        "Vercel AI Gateway"
     } else {
         "Other"
     };
@@ -1218,6 +1237,10 @@ fn model_meta(id: &[u8], custom: &tui_settings::CustomProvider[]) -> (u8[], u8[]
         "Muse Spark 1.3"
     } else if id == "muse-spark-1.2" {
         "Muse Spark 1.2"
+    } else if (id == "mistral-vibe/mistral-large-4-0") || (id == "mistral-large-4-0") {
+        "Mistral Large 4 · 1M context"
+    } else if (id == "mistral-vibe/mistral-vibe-cli-latest") || (id == "mistral-vibe-cli-latest") {
+        "Mistral Medium 3.5 · 262k context"
     } else if id == "openrouter/auto" {
         "Auto router"
     } else if (id.find("opus").is_some()) || (id.find("-sol").is_some()) || (id.find("-pro").is_some()) || (id.find("-neon").is_some()) {
@@ -1527,6 +1550,8 @@ pub struct AppController {
     pub login_poll_ms: u64,
     // What the open model picker chooses (PICK_*).
     pub picker_for: u8,
+    // Avoid spamming `models.refresh` before a reply returns.
+    pub catalog_refresh_sent: bool,
     // Dictation as borgd reports it, and the recording in progress.
     pub dict_enabled: bool,
     pub dict_ready: bool,
@@ -1606,6 +1631,7 @@ impl AppController {
             browser: false,
             login_poll_ms: 0,
             picker_for: PICK_SESSION,
+            catalog_refresh_sent: false,
             dict_enabled: false,
             dict_ready: false,
             dict_gpu: false,
@@ -1876,6 +1902,10 @@ impl AppController {
     }
 
     pub fn switch_model(&mut self, spec: &[u8]) {
+        self.switch_model_for(&u8[], spec);
+    }
+
+    pub fn switch_model_for(&mut self, provider: &[u8], spec: &[u8]) {
         if !self.require_session() {
             return;
         }
@@ -1884,8 +1914,15 @@ impl AppController {
             None => (spec.copy(), u8[])
         };
         id := new_cmd_id(self.now_ms.max(1));
-        r := encode_switch_model(&id, &self.session_id, &model, &effort);
+        r := if provider.len() != 0 {
+            encode_configure_session(&id, &self.session_id, provider, &model, &effort)
+        } else {
+            encode_switch_model(&id, &self.session_id, &model, &effort)
+        };
         if self.push_cmd(.ConfigureSession, id, r) {
+            if provider.len() != 0 {
+                self.model.header.provider = provider.copy();
+            }
             self.model.header.model = model;
             self.state.dirty.mark(tui_state::DIRTY_STATUS);
             self.refresh_ultrathink();
@@ -2709,7 +2746,10 @@ impl AppController {
         } else if cmd == "/redo" {
             self.redo();
         } else if cmd == "/model" {
-            if arg.len() != 0 {
+            if arg == "refresh" {
+                self.model.catalog_fetched_ms = 0;
+                self.open_model_picker(PICK_SESSION);
+            } else if arg.len() != 0 {
                 self.switch_model(&arg);
             } else {
                 self.open_model_picker(PICK_SESSION);
@@ -3103,12 +3143,36 @@ impl AppController {
         self.refresh_resume_picker();
     }
 
-    // The model menu for the session (or the default / a helper model, `target`): pinned models
-    // first, then one section per provider, custom providers' models under their names.
-    fn open_model_picker(&mut self, target: u8) {
-        self.picker_for = target;
+    fn lane_connected(v: &tui_settings::SettingsValues, sec: &[u8]) -> bool {
+        match lane_for_section(sec) {
+            Some(li) => {
+                if li < v.lanes.len() {
+                    return v.lanes[li].accounts.len() > 0;
+                }
+            },
+            None => {}
+        }
+        return false;
+    }
+
+    fn build_model_picker_options(&self) -> tui_chrome::PickerOption[] {
         current := if self.model.header.model.len() != 0 { self.model.header.model.copy() } else { self.model.settings.values.model.copy() };
+        cur_prov := if self.model.header.provider.len() != 0 { self.model.header.provider.copy() } else { self.model.settings.values.provider.copy() };
         v := &self.model.settings.values;
+        mut sections := u8[][];
+        for sec in ["Pinned", "Gemini", "Claude", "Codex", "Muse Code", "Mistral Vibe", "OpenCode Go", "OpenCode", "GLM", "Kimi", "Qwen", "Grok", "OpenRouter", "Vercel AI Gateway"] {
+            sections.push(sec.bytes().copy());
+        }
+        for p in &v.custom_providers {
+            sections.push(provider_name(p));
+        }
+        sections.push("Other".bytes().copy());
+        mut buckets := tui_chrome::PickerOption[][];
+        for _ in sections.len() {
+            buckets.push(tui_chrome::PickerOption[]);
+        }
+
+        // 1. Static / frontier / configured / custom models.
         mut names := u8[][];
         for n in &self.model.models {
             names.push(n.copy());
@@ -3121,58 +3185,141 @@ impl AppController {
                 names.push(cm.id.copy());
             }
         }
-        mut sections := u8[][];
-        for sec in ["Pinned", "Gemini", "Claude", "Codex", "Muse Code", "OpenCode Go", "GLM", "Kimi", "Qwen", "Grok", "OpenRouter", "Vercel"] {
-            sections.push(sec.bytes().copy());
-        }
-        for p in &v.custom_providers {
-            sections.push(provider_name(p));
-        }
-        sections.push("Other".bytes().copy());
-        mut opts := tui_chrome::PickerOption[];
-        for sec in &sections {
-            for i, n in &names {
-                mut dup := n.len() == 0;
-                for prev in 0..i {
-                    dup = dup || (names[prev] == n);
+        for i, n in &names {
+            mut dup := n.len() == 0;
+            for prev in 0..i {
+                if names[prev] == n {
+                    dup = true;
+                    break;
                 }
-                mut pinned := false;
-                for pin in &v.pinned_models {
-                    if pin == n {
-                        pinned = true;
+            }
+            if dup {
+                continue;
+            }
+            mut pinned := false;
+            for pin in &v.pinned_models {
+                if pin == n {
+                    pinned = true;
+                    break;
+                }
+            }
+            // Only Gemini 4 Neon is offered under Gemini right now (unless active/pinned).
+            if n.starts_with("gemini") && (n != "gemini-4-neon") && (n != current) && !pinned {
+                continue;
+            }
+            (provider, about) := model_meta(n, &v.custom_providers);
+            section := if pinned { "Pinned".bytes().copy() } else { provider.copy() };
+            mut bi := sections.len() - 1;
+            for si in sections.len() {
+                if sections[si] == section {
+                    bi = si;
+                    break;
+                }
+            }
+            mut detail := provider.copy();
+            if about.len() != 0 {
+                detail.append(" · ");
+                detail.append(&about);
+            }
+            if AppController::lane_connected(v, &provider) {
+                detail.append(" · connected");
+            }
+            mut o := tui_chrome::PickerOption::new(n, n, &detail);
+            o.category = section;
+            o.current = n == current;
+            if provider == "Mistral Vibe" {
+                o.provider = "mistral-vibe".bytes().copy();
+            } else if provider == "OpenRouter" {
+                o.provider = "openrouter".bytes().copy();
+            } else if provider == "Vercel AI Gateway" {
+                o.provider = "vercel".bytes().copy();
+            } else if provider == "OpenCode Go" {
+                o.provider = "opencode-go".bytes().copy();
+            } else if provider == "OpenCode" {
+                o.provider = "opencode".bytes().copy();
+            }
+            buckets[bi].push(o);
+        }
+
+        // 2. Dynamic catalog models (OpenRouter, Vercel AI Gateway, OpenCode Go, OpenCode, Mistral Vibe).
+        for cm in &self.model.catalog_models {
+            if cm.id.len() == 0 {
+                continue;
+            }
+            sec_str := section_for_provider(&cm.provider);
+            sec_bytes := sec_str.bytes();
+            mut pinned := false;
+            for pin in &v.pinned_models {
+                if pin == cm.id {
+                    pinned = true;
+                    break;
+                }
+            }
+            mut bi := sections.len() - 1;
+            if pinned {
+                bi = 0;
+            } else {
+                for si in sections.len() {
+                    if sections[si] == sec_bytes {
+                        bi = si;
+                        break;
                     }
                 }
-                // Only Gemini 4 Neon is offered under Gemini right now (unless active/pinned).
-                if n.starts_with("gemini") && (n != "gemini-4-neon") && (n != current) && !pinned {
-                    continue;
+            }
+            // Skip if already present in this bucket (e.g. openrouter/auto or Mistral Vibe defaults).
+            mut exists := false;
+            for ex in &buckets[bi] {
+                if ex.id == cm.id {
+                    exists = true;
+                    break;
                 }
-                (provider, about) := model_meta(n, &v.custom_providers);
-                section := if pinned { "Pinned".bytes().copy() } else { provider.copy() };
-                if dup || (section != sec) {
-                    continue;
-                }
-                mut detail := provider.copy();
-                if about.len() != 0 {
+            }
+            if exists {
+                continue;
+            }
+            mut detail := u8[];
+            if (cm.label.len() != 0) && (cm.label != cm.id) {
+                detail.append(&cm.label);
+            }
+            if cm.detail.len() != 0 {
+                if detail.len() != 0 {
                     detail.append(" · ");
-                    detail.append(&about);
                 }
-                match lane_for_section(&provider) {
-                    Some(li) => {
-                        if li < v.lanes.len() {
-                            if v.lanes[li].accounts.len() > 0 {
-                                detail.append(" · connected");
-                            }
-                        }
-                    },
-                    None => {}
-                }
-                mut o := tui_chrome::PickerOption::new(n, n, &detail);
-                o.category = section;
-                o.current = n == current;
+                detail.append(&cm.detail);
+            }
+            if detail.len() == 0 {
+                detail.append(sec_bytes);
+            }
+            if AppController::lane_connected(v, sec_bytes) {
+                detail.append(" · connected");
+            }
+            mut o := tui_chrome::PickerOption::new(&cm.id, &cm.id, &detail);
+            o.category = if pinned { "Pinned".bytes().copy() } else { sec_bytes.copy() };
+            o.preview = cm.label.copy();
+            o.provider = cm.provider.copy();
+            o.current = (cm.id == current) && ((cur_prov.len() == 0) || (cur_prov == cm.provider));
+            buckets[bi].push(o);
+        }
+
+        mut opts := tui_chrome::PickerOption[];
+        for b in buckets {
+            for o in b {
                 opts.push(o);
             }
         }
+        return opts;
+    }
+
+    // The model menu for the session (or the default / a helper model, `target`): pinned models
+    // first, then one section per provider, custom providers' models under their names.
+    fn open_model_picker(&mut self, target: u8) {
+        self.picker_for = target;
+        opts := self.build_model_picker_options();
         self.show_picker(tui_chrome::PickerState::new(.Model, "Choose model", opts));
+        if !self.catalog_refresh_sent && (self.model.catalog_fetched_ms == 0) && (self.client != 0) {
+            self.catalog_refresh_sent = true;
+            self.rpc("models.refresh", json::Member[]);
+        }
     }
 
     fn open_effort_picker(&mut self) {
@@ -3304,10 +3451,12 @@ impl AppController {
             return;
         };
         mut id := u8[];
+        mut opt_provider := u8[];
         match &self.model.picker {
             Some(p) => {
                 if option < p.options.len() {
                     id = p.options[option].id.copy();
+                    opt_provider = p.options[option].provider.copy();
                 }
             },
             None => {}
@@ -3358,11 +3507,11 @@ impl AppController {
                 k := if target == PICK_COMMIT { "commit" } else { "title" };
                 self.rpc("settings.set_helper", json::Member[jm("kind", js(k)), jm("model", js(&id))]);
             } else if target == PICK_DEFAULT {
-                self.set_default_model(&id);
+                self.set_default_model_for(&opt_provider, &id);
             } else if self.session_id.len() == 16 {
-                self.switch_model(&id);
+                self.switch_model_for(&opt_provider, &id);
             } else {
-                self.set_default_model(&id);
+                self.set_default_model_for(&opt_provider, &id);
             }
         } else if kind == .Effort {
             self.model.settings.values.effort = id.copy();
@@ -3612,6 +3761,67 @@ impl AppController {
         }
     }
 
+    fn composer_text_width(&self) -> u64 {
+        w := tui_widgets::composer_text_rect(self.model.layout).w.u64();
+        return if w > 0 { w } else { 72 };
+    }
+
+    // Moves the composer cursor by one visual line up or down (respecting wrapping and
+    // `preferred_column`); returns the destination byte offset, or None at the first/last row.
+    fn composer_vertical_target(&mut self, up: bool) -> u64? {
+        w := self.composer_text_width();
+        cl := tui_widgets::composer_layout(&self.state.composer.text, self.state.composer.cursor, w);
+        if cl.lines.len() <= 1 {
+            return None;
+        }
+        mut target_row: u64 = 0;
+        if up {
+            if cl.cursor_row == 0 {
+                return None;
+            }
+            target_row = cl.cursor_row - 1;
+        } else {
+            if cl.cursor_row + 1 >= cl.lines.len() {
+                return None;
+            }
+            target_row = cl.cursor_row + 1;
+        }
+        mut desired := cl.cursor_col;
+        match &self.state.composer.preferred_column {
+            Some(p) => { desired = p; },
+            None => {}
+        }
+        line := &cl.lines[target_row];
+        mut col: u64 = 0;
+        mut off: u64 = 0;
+        while off < line.len() {
+            d := tui_term::decode_utf8(line, off);
+            cw := tui_term::char_width(d.cp);
+            if col + cw > desired {
+                break;
+            }
+            col += cw;
+            off += d.len.max(1);
+        }
+        self.state.composer.preferred_column = Some(desired);
+        return Some((cl.starts[target_row] + off).min(self.state.composer.text.len()));
+    }
+
+    fn move_composer_to(&mut self, to: u64, selecting: bool, keep_pref_col: bool) {
+        if selecting {
+            self.extend_composer_selection(to);
+        } else {
+            self.clear_composer_selection();
+            if self.state.composer.cursor != to {
+                self.state.composer.cursor = to;
+                self.state.dirty.mark(tui_state::DIRTY_CURSOR | tui_state::DIRTY_COMPOSER);
+            }
+        }
+        if !keep_pref_col {
+            self.state.composer.preferred_column = None;
+        }
+    }
+
     // An edit of the composer: committed as an undo step (typing and deleting runs coalesce).
     fn edited(&mut self, kind: tui_state::EditKind) {
         self.state.composer.checkpoint(kind, self.now_ms);
@@ -3847,74 +4057,109 @@ impl AppController {
                     self.edited(.Discrete);
                     return;
                 }
-                changed := if ctrl || alt { self.state.composer.delete_word_back() } else { self.state.composer.backspace() };
+                super_key := (k.mods & (tui_term::MOD_SUPER | tui_term::MOD_META)) != 0;
+                changed := if super_key {
+                    self.state.composer.delete_line_back()
+                } else if ctrl || alt {
+                    self.state.composer.delete_word_back()
+                } else {
+                    self.state.composer.backspace()
+                };
                 if changed {
-                    self.edited(if ctrl || alt { tui_state::EditKind::Discrete } else { tui_state::EditKind::Deleting });
+                    self.edited(if super_key || ctrl || alt { tui_state::EditKind::Discrete } else { tui_state::EditKind::Deleting });
                 }
             },
             .Delete => {
                 if self.delete_composer_selection() {
                     self.edited(.Discrete);
+                } else if ctrl || alt {
+                    if self.state.composer.delete_word_forward() {
+                        self.edited(.Discrete);
+                    }
                 } else if self.state.composer.delete_forward() {
                     self.edited(.Deleting);
                 }
             },
             .Left => {
-                if shift {
-                    c := self.state.composer.cursor;
-                    self.extend_composer_selection(self.state.composer.prev_boundary(c));
+                super_key := (k.mods & (tui_term::MOD_SUPER | tui_term::MOD_META)) != 0;
+                c := self.state.composer.cursor;
+                to := if super_key {
+                    line_start(&self.state.composer.text, c)
+                } else if ctrl || alt {
+                    self.state.composer.word_left_boundary(c)
                 } else {
-                    self.clear_composer_selection();
-                    if self.state.composer.move_left() {
-                        self.state.dirty.mark(tui_state::DIRTY_CURSOR | tui_state::DIRTY_COMPOSER);
-                    }
-                }
+                    self.state.composer.prev_step(c)
+                };
+                self.move_composer_to(to, shift, false);
             },
             .Right => {
-                if shift {
-                    c := self.state.composer.cursor;
-                    self.extend_composer_selection(self.state.composer.next_boundary(c));
+                super_key := (k.mods & (tui_term::MOD_SUPER | tui_term::MOD_META)) != 0;
+                c := self.state.composer.cursor;
+                to := if super_key {
+                    line_end(&self.state.composer.text, c)
+                } else if ctrl || alt {
+                    self.state.composer.word_right_boundary(c)
                 } else {
-                    self.clear_composer_selection();
-                    if self.state.composer.move_right() {
-                        self.state.dirty.mark(tui_state::DIRTY_CURSOR | tui_state::DIRTY_COMPOSER);
-                    }
-                }
+                    self.state.composer.next_step(c)
+                };
+                self.move_composer_to(to, shift, false);
             },
             .Home => {
-                to := line_start(&self.state.composer.text, self.state.composer.cursor);
-                if shift {
-                    self.extend_composer_selection(to);
-                } else {
-                    self.clear_composer_selection();
-                    self.state.composer.cursor = to;
-                    self.state.dirty.mark(tui_state::DIRTY_CURSOR | tui_state::DIRTY_COMPOSER);
-                }
+                to := if ctrl { 0 } else { line_start(&self.state.composer.text, self.state.composer.cursor) };
+                self.move_composer_to(to, shift, false);
             },
             .End => {
-                to := line_end(&self.state.composer.text, self.state.composer.cursor);
-                if shift {
-                    self.extend_composer_selection(to);
-                } else {
-                    self.clear_composer_selection();
-                    self.state.composer.cursor = to;
-                    self.state.dirty.mark(tui_state::DIRTY_CURSOR | tui_state::DIRTY_COMPOSER);
-                }
+                to := if ctrl { self.state.composer.text.len() } else { line_end(&self.state.composer.text, self.state.composer.cursor) };
+                self.move_composer_to(to, shift, false);
             },
             .Up => {
-                if alt || ctrl {
-                    self.state.scroll_up(1);
+                super_key := (k.mods & (tui_term::MOD_SUPER | tui_term::MOD_META)) != 0;
+                if super_key {
+                    self.move_composer_to(0, shift, false);
+                } else if ctrl || alt || shift {
+                    match self.composer_vertical_target(true) {
+                        Some(to) => { self.move_composer_to(to, shift, true); },
+                        None => {}
+                    }
+                } else if self.state.composer.history_index.is_none() {
+                    match self.composer_vertical_target(true) {
+                        Some(to) => { self.move_composer_to(to, false, true); },
+                        None => {
+                            if self.state.composer.history_prev() {
+                                self.clear_composer_selection();
+                                self.edited(.Discrete);
+                            }
+                        }
+                    }
                 } else if self.state.composer.history_prev() {
                     self.clear_composer_selection();
                     self.edited(.Discrete);
                 }
             },
             .Down => {
-                if alt || ctrl {
-                    self.state.scroll_down(1);
-                } else if self.state.composer.history_next() {
-                    self.clear_composer_selection();
-                    self.edited(.Discrete);
+                super_key := (k.mods & (tui_term::MOD_SUPER | tui_term::MOD_META)) != 0;
+                if super_key {
+                    self.move_composer_to(self.state.composer.text.len(), shift, false);
+                } else if ctrl || alt || shift {
+                    match self.composer_vertical_target(false) {
+                        Some(to) => { self.move_composer_to(to, shift, true); },
+                        None => {}
+                    }
+                } else if self.state.composer.history_index.is_some() {
+                    if self.state.composer.history_next() {
+                        self.clear_composer_selection();
+                        self.edited(.Discrete);
+                    }
+                } else {
+                    match self.composer_vertical_target(false) {
+                        Some(to) => { self.move_composer_to(to, false, true); },
+                        None => {
+                            if self.state.composer.history_next() {
+                                self.clear_composer_selection();
+                                self.edited(.Discrete);
+                            }
+                        }
+                    }
                 }
             },
             .PageUp => { self.state.scroll_up(SCROLL_KEY_LINES); },
@@ -4041,15 +4286,17 @@ impl AppController {
                 }
             } else if c == 100 {
                 self.quit = true;
-            } else if c == 119 {
-                self.delete_composer_selection();
-                if self.state.composer.delete_word_back() {
+            } else if (c == 119) || (c == 104) {
+                // Ctrl+W, Ctrl+H (and legacy 0x08 Ctrl+Backspace / ESC 0x08 Alt+Backspace).
+                if self.delete_composer_selection() {
+                    self.edited(.Discrete);
+                } else if self.state.composer.delete_word_back() {
                     self.edited(.Discrete);
                 }
             } else if c == 117 {
-                if !self.state.composer.is_empty() {
-                    self.state.composer_sel.clear();
-                    self.state.composer.clear();
+                if self.delete_composer_selection() {
+                    self.edited(.Discrete);
+                } else if self.state.composer.delete_line_back() {
                     self.edited(.Discrete);
                 }
             } else if c == 97 {
@@ -4086,6 +4333,26 @@ impl AppController {
         }
         if (mods & (tui_term::MOD_SUPER | tui_term::MOD_META)) != 0 {
             return;
+        }
+        if alt {
+            if (c == 98) || (c == 66) {
+                to := self.state.composer.word_left_boundary(self.state.composer.cursor);
+                self.move_composer_to(to, shift || (c == 66), false);
+                return;
+            }
+            if (c == 102) || (c == 70) {
+                to := self.state.composer.word_right_boundary(self.state.composer.cursor);
+                self.move_composer_to(to, shift || (c == 70), false);
+                return;
+            }
+            if (c == 100) || (c == 68) {
+                if self.delete_composer_selection() {
+                    self.edited(.Discrete);
+                } else if self.state.composer.delete_word_forward() {
+                    self.edited(.Discrete);
+                }
+                return;
+            }
         }
         if self.state.composer.is_empty() && !alt {
             if c == 63 {
@@ -4481,6 +4748,9 @@ impl AppController {
             }
         } else if method.starts_with("login.") {
             self.login_reply(method, result);
+        } else if method.starts_with("models.") {
+            self.catalog_refresh_sent = false;
+            self.apply_catalog_entries(result);
         } else if method.starts_with("dictation.") {
             self.dictation_reply(method, result);
         } else if (method == "mcp.status") || (method == "lsp.status") || (method == "remote.status") {
@@ -4579,6 +4849,10 @@ impl AppController {
     }
 
     fn rpc_failed(&mut self, method: &[u8], err: &[u8]) {
+        if method.starts_with("models.") {
+            self.catalog_refresh_sent = false;
+            return;
+        }
         if method.starts_with("dictation.") {
             self.dictation_failed(method, err);
             return;
@@ -4658,10 +4932,65 @@ impl AppController {
                 }
             }
         }
+        self.apply_catalog_entries(v);
         self.refresh_ultrathink();
         // Labels, margin, composer height, footer, hints, icons and cursor take effect at once.
         self.model.render_key = 0;
         self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+    }
+
+    fn apply_catalog_entries(&mut self, v: &json::Value) {
+        match opt_u64(v, "catalog_fetched_ms") {
+            Some(ts) => { self.model.catalog_fetched_ms = ts; },
+            None => {
+                match opt_u64(v, "fetched_ms") {
+                    Some(ts) => { self.model.catalog_fetched_ms = ts; },
+                    None => {}
+                }
+            }
+        }
+        match v.get("model_entries") {
+            Some(arr_v) => {
+                match arr_v.as_array() {
+                    Some(arr) => {
+                        mut out := tui_widgets::CatalogModel[];
+                        for item in arr {
+                            id := text_of(item, "id");
+                            prov := text_of(item, "provider");
+                            if (id.len() == 0) || (prov.len() == 0) {
+                                continue;
+                            }
+                            out.push(tui_widgets::CatalogModel {
+                                id: id,
+                                provider: prov,
+                                label: text_of(item, "label"),
+                                detail: text_of(item, "detail")
+                            });
+                        }
+                        self.model.catalog_models = out;
+                        // If the Model picker is currently open, refresh its options while keeping
+                        // the user's filter text intact.
+                        if (self.model.picker_kind() ?? tui_chrome::PickerKind::CommandPalette) == .Model {
+                            mut keep_filter := u8[];
+                            match &self.model.picker {
+                                Some(p) => { keep_filter = p.filter.copy(); },
+                                None => {}
+                            }
+                            opts := self.build_model_picker_options();
+                            mut next := tui_chrome::PickerState::new(.Model, "Choose model", opts);
+                            if keep_filter.len() != 0 {
+                                next.filter = keep_filter;
+                                next.refilter();
+                            }
+                            self.model.picker = Some(next);
+                            self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+                        }
+                    },
+                    None => {}
+                }
+            },
+            None => {}
+        }
     }
 
     // The link is up (Welcome): load what borgd has in force (and quota for an open Settings).
@@ -4723,11 +5052,25 @@ impl AppController {
 
     // The default model chosen in Settings (`MODEL@EFFORT` sets both).
     fn set_default_model(&mut self, spec: &[u8]) {
+        self.set_default_model_for(&u8[], spec);
+    }
+
+    fn set_default_model_for(&mut self, provider: &[u8], spec: &[u8]) {
         (model, effort) := match spec.find("@") {
             Some(at) => (spec[0..at].copy(), spec[at + 1..spec.len()].copy()),
             None => (spec.copy(), u8[])
         };
-        self.set_config("model", &model);
+        if provider.len() != 0 {
+            mut fields := json::Member[jm("key", js("model")), jm("value", js(&model)), jm("provider", js(provider))];
+            if self.session_id.len() == 16 {
+                fields.push(jm("session_id", js(&format_uuid(&self.session_id))));
+            }
+            self.rpc("settings.set", fields);
+            self.model.settings.values.provider = provider.copy();
+            self.model.header.provider = provider.copy();
+        } else {
+            self.set_config("model", &model);
+        }
         if effort.len() != 0 {
             self.set_config("effort", &effort);
         }

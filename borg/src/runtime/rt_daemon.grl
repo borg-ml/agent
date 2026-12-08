@@ -42,6 +42,7 @@ use prov_openai;
 use prov_acp;
 use prov_router;
 use prov_login;
+use prov_catalog;
 use ultrathink;
 use tool_registry;
 use tool_builtins;
@@ -1704,6 +1705,10 @@ pub struct Daemon {
     login_account: string,
     // Live quota usage fetched per lane login (`usage.fetch`), merged into `accounts.list`.
     usage: UsageEntry[],
+    // Cached dynamic model catalogs (OpenRouter, Vercel AI Gateway, OpenCode Go, OpenCode Zen,
+    // Mistral Vibe), persisted in `<data_dir>/model_catalog_cache.json`.
+    model_catalog: prov_catalog::ModelEntry[],
+    catalog_fetched_ms: u64,
     // External MCP servers: every configured entry (http and malformed ones too, for status),
     // the runtime of the stdio ones and the tools they expose.
     mcp: tool_mcp::McpRuntime,
@@ -1826,9 +1831,6 @@ fn builtin_tool_schemas() -> rt_context::ToolSchema[] {
     t.push(rt_context::ToolSchema { name: "broadcast_team".to_string(), description: "Send a message to every other member of this team; steer delivery wakes recipients.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"queue\",\"steer\"]}},\"required\":[\"message\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "list_unread_team_messages".to_string(), description: "Read (and optionally acknowledge) this session's unread team messages.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"ack\":{\"type\":\"boolean\"}}}".to_string() });
     t.push(rt_context::ToolSchema { name: "acknowledge_team_message".to_string(), description: "Acknowledge one unread team message by message_id or all unread messages with all=true.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"message_id\":{\"type\":\"string\"},\"all\":{\"type\":\"boolean\"}}}".to_string() });
-    t.push(rt_context::ToolSchema { name: "followup_task".to_string(), description: "Send a wake-on-delivery follow-up task message to an agent path, session id, or participant:<id>.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"queue\",\"steer\"]},\"reply_to_message_id\":{\"type\":\"string\"}},\"required\":[\"target\",\"message\"]}".to_string() });
-    t.push(rt_context::ToolSchema { name: "list_instances".to_string(), description: "Discover live local and paired remote Borg instances/sessions for cross-instance communication.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"include_exited\":{\"type\":\"boolean\"},\"limit\":{\"type\":\"integer\"}}}".to_string() });
-    t.push(rt_context::ToolSchema { name: "get_message_status".to_string(), description: "Inspect delivery/acknowledgement status and optional reply content of a local or cross-instance message.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"message_id\":{\"type\":\"string\"},\"include_message\":{\"type\":\"boolean\"},\"text_offset_chars\":{\"type\":\"integer\"},\"text_limit_chars\":{\"type\":\"integer\"}},\"required\":[\"message_id\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "get_goal".to_string(), description: "Read this session's durable goal.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
     t.push(rt_context::ToolSchema { name: "create_goal".to_string(), description: "Create this session's durable goal.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"objective\":{\"type\":\"string\"},\"token_budget\":{\"type\":\"integer\"}},\"required\":[\"objective\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "update_goal".to_string(), description: "Mark the goal active, complete or blocked. Resuming a blocked goal needs the human.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\",\"enum\":[\"active\",\"complete\",\"blocked\"]}},\"required\":[\"status\"]}".to_string() });
@@ -2030,6 +2032,8 @@ impl Daemon {
             login_lane: "".to_string(),
             login_account: "".to_string(),
             usage: UsageEntry[],
+            model_catalog: prov_catalog::ModelEntry[],
+            catalog_fetched_ms: 0,
             mcp: tool_mcp::McpRuntime::new(tool_mcp::McpServerSpec[]),
             mcp_servers: borg_config::McpServerConfig[],
             mcp_tools: rt_context::ToolSchema[],
@@ -2079,6 +2083,7 @@ impl Daemon {
         self.open_peers();
         self.load_mcp();
         self.load_extensions();
+        self.load_model_catalog_cache();
         self.load_sessions()?;
         self.restore_teams();
         mut members := SessionId[];
@@ -4760,7 +4765,7 @@ impl Daemon {
     pub fn turn_request(&self, si: u64) -> prov_types::TurnRequest {
         prefix := static_prefix(&self.prefix_tools, &self.prefix_notes);
         mut tools := prov_types::ToolSpec[];
-        for t in &self.prefix_tools {
+        for t in &prefix.tools {
             tools.push(prov_types::ToolSpec { name: t.name.bytes().text(), description: t.description.bytes().text(), input_schema: prov_types::parse_json(t.input_schema_json.bytes()) ?? jobj(json::Member[]) });
         }
         mut msgs := self.history(si);
@@ -4831,12 +4836,74 @@ impl Daemon {
             return (prov_router::Family::Responses, http);
         }
         if (p == "opencode-go") || (p == "opencode") {
-            cred := fresh_credential(&auth, .OpenCodeGo, &base, now, "OpenCode Go")?;
-            mut route := prov_router::opencode_go_route(&cred) ?? return derr(b"OpenCode Go route");
-            if base.len() > 0 {
-                route.base_url = f"{base.text()}/v1";
+            go := (p == "opencode-go") || req.model.starts_with("opencode-go/");
+            mut wire_model := req.model.bytes().text();
+            if wire_model.starts_with("opencode-go/") {
+                wire_model = wire_model["opencode-go/".len()..].text();
+            } else if wire_model.starts_with("opencode/") {
+                wire_model = wire_model["opencode/".len()..].text();
             }
-            return (prov_router::Family::Chat, prov_openai::build_chat_request(&req, &route));
+            mut rec_api := "chat-completions".to_string();
+            mut api_base := (if go { "https://opencode.ai/zen/go/v1" } else { "https://opencode.ai/zen/v1" }).to_string();
+            mut is_free := wire_model.bytes().ends_with(b"-free") || (wire_model == "big-pickle");
+            mut efforts := string[];
+            if let Some(ce) = self.find_catalog_entry(if go { b"opencode-go" } else { b"opencode" }, req.model.bytes()) {
+                if ce.recommended_api.len() > 0 {
+                    rec_api = ce.recommended_api.bytes().text();
+                }
+                if ce.api_base_url.len() > 0 {
+                    api_base = ce.api_base_url.bytes().text();
+                }
+                is_free = is_free || ce.free;
+                for ef in &ce.efforts {
+                    efforts.push(ef.bytes().text());
+                }
+            }
+            mut key := "".to_string();
+            if go {
+                cred := fresh_credential(&auth, .OpenCodeGo, &base, now, "OpenCode Go")?;
+                key = cred.expose_secret();
+            } else {
+                key = auth.opencode_zen_key().0;
+                if (key.len() == 0) && is_free {
+                    key = "public".to_string();
+                }
+                if key.len() == 0 {
+                    return derr(b"opencode: no OpenCode API key configured (set OPENCODE_API_KEY or pick a free / OpenCode Go model)");
+                }
+            }
+            if base.len() > 0 {
+                api_base = f"{base.text()}/v1";
+            }
+            mut wire_req := req;
+            wire_req.model = wire_model;
+            if rec_api == "responses" {
+                rroute := prov_openai::ResponsesRoute {
+                    bearer: key,
+                    account_id: "".to_string(),
+                    turn_state: "".to_string(),
+                    service_tier: "".to_string(),
+                    baseline_effort: "".to_string()
+                };
+                mut http := prov_openai::build_responses_request(&wire_req, &rroute);
+                http.url = f"{api_base}/responses";
+                http.headers.push(prov_types::Header { name: "x-opencode-session".to_string(), value: wire_req.session_id.bytes().text() });
+                return (prov_router::Family::Responses, http);
+            }
+            if rec_api == "messages" {
+                aroute := prov_anthropic::Route {
+                    auth: prov_anthropic::Auth::ApiKey(key),
+                    base_url: api_base,
+                    betas: string[],
+                    parent_agent_id: "".to_string(),
+                    fast: false
+                };
+                mut http := prov_anthropic::build_request(&wire_req, &aroute);
+                http.headers.push(prov_types::Header { name: "x-opencode-session".to_string(), value: wire_req.session_id.bytes().text() });
+                return (prov_router::Family::Anthropic, http);
+            }
+            mut croute := prov_openai::chat_route(.OpenCodeGo, api_base.bytes(), key.bytes(), efforts);
+            return (prov_router::Family::Chat, prov_openai::build_chat_request(&wire_req, &croute));
         }
         if let Some(lane) = chat_lane(p.bytes()) {
             mut key := "".to_string();
@@ -4846,9 +4913,26 @@ impl Daemon {
                 key = auth.lane_key(lane_registry(p.bytes()).bytes()).0;
             }
             if key.len() == 0 {
+                if p == "mistral-vibe" {
+                    return derr(b"mistral-vibe: not connected; sign in or add a Vibe CLI key in Settings > Providers > Mistral Vibe");
+                }
                 return derr(f"{p}: no key is connected; add one in Settings > Providers".bytes());
             }
-            mut route := prov_openai::chat_route(lane, lane_endpoint(p.bytes()).bytes(), key.bytes(), string[]);
+            mut ep := lane_endpoint(p.bytes()).to_string();
+            if p == "openrouter" {
+                ov := auth.env.get(b"BORG_OPENROUTER_BASE_URL");
+                if ov.trim().len() > 0 { ep = ov.trim().text(); }
+            } else if p == "vercel" {
+                ov := auth.env.get(b"BORG_VERCEL_BASE_URL");
+                if ov.trim().len() > 0 { ep = ov.trim().text(); }
+            }
+            mut efforts := string[];
+            if let Some(ce) = self.find_catalog_entry(p.bytes(), req.model.bytes()) {
+                for ef in &ce.efforts {
+                    efforts.push(ef.bytes().text());
+                }
+            }
+            mut route := prov_openai::chat_route(lane, ep.bytes(), key.bytes(), efforts);
             if base.len() > 0 {
                 route.base_url = f"{base.text()}/v1";
             }
@@ -6723,20 +6807,33 @@ impl Daemon {
     // LSP tools (unless `[lsp] enabled = false`), the external MCP servers' tools and the active
     // extensions' tools. StaticPrefix sorts them, so the prefix depends only on what is loaded.
     fn tool_schemas(&self) -> rt_context::ToolSchema[] {
-        mut tools := builtin_tool_schemas();
+        mut raw := builtin_tool_schemas();
         for s in rt_peers::tool_schemas() {
-            tools.push(s);
+            raw.push(s);
         }
         if self.settings.lsp.enabled {
             for s in tool_lsp::lsp_tool_schemas() {
-                tools.push(s);
+                raw.push(s);
             }
         }
         for t in &self.mcp_tools {
-            tools.push(rt_context::ToolSchema { name: t.name.bytes().text(), description: t.description.bytes().text(), input_schema_json: t.input_schema_json.bytes().text() });
+            raw.push(rt_context::ToolSchema { name: t.name.bytes().text(), description: t.description.bytes().text(), input_schema_json: t.input_schema_json.bytes().text() });
         }
         for t in &self.ext_tools {
-            tools.push(rt_context::ToolSchema { name: t.wire.bytes().text(), description: t.description.bytes().text(), input_schema_json: t.schema.bytes().text() });
+            raw.push(rt_context::ToolSchema { name: t.wire.bytes().text(), description: t.description.bytes().text(), input_schema_json: t.schema.bytes().text() });
+        }
+        mut tools := rt_context::ToolSchema[];
+        for item in raw {
+            mut dup := item.name.len() == 0;
+            for existing in &tools {
+                if existing.name == item.name {
+                    dup = true;
+                    break;
+                }
+            }
+            if !dup {
+                tools.push(item);
+            }
         }
         tools
     }
@@ -8118,11 +8215,25 @@ impl Daemon {
         self.dict_rec = "".to_string();
     }
 
+    fn dictation_probe(&self) -> tool_dictation::RuntimeProbe {
+        ds := &self.settings.dictation;
+        tool_dictation::probe_runtime_configured(ds.model.bytes(), ds.backend.bytes())
+    }
+
     fn step_dictation(&mut self) {
         if self.dict.len() == 0 {
             return;
         }
-        self.dict[0].pump(0);
+        mut reads: u64 = 0;
+        while reads < 16 {
+            if !self.dict[0].is(.Listening) {
+                break;
+            }
+            if self.dict[0].pump(0) == 0 {
+                break;
+            }
+            reads += 1;
+        }
         now := mono_ms();
         if now < self.dict_level_ms + 100 {
             return;
@@ -8385,7 +8496,7 @@ impl Daemon {
             }
             return self.dictation_json();
         }
-        if method.starts_with(b"settings.") || method.starts_with(b"accounts.") || method.starts_with(b"login.") || method.starts_with(b"usage.") {
+        if method.starts_with(b"settings.") || method.starts_with(b"accounts.") || method.starts_with(b"login.") || method.starts_with(b"usage.") || method.starts_with(b"models.") {
             return self.settings_rpc(method, params);
         }
         if method.starts_with(b"mcp.") || method.starts_with(b"lsp.") || method.starts_with(b"remote.") {
@@ -8395,7 +8506,7 @@ impl Daemon {
             if self.dict.len() > 0 {
                 return derr(b"a recording is already active");
             }
-            probe := tool_dictation::probe_runtime();
+            probe := self.dictation_probe();
             if !probe.audio_available {
                 return derr(b"no audio recorder available");
             }
@@ -8416,7 +8527,7 @@ impl Daemon {
                 return derr(b"no such recording");
             }
             mut d := self.dict.remove(0);
-            d.press();
+            d.stop();
             text := d.transcript().bytes().copy();
             why := d.reason().bytes().copy();
             d.shutdown();
@@ -8997,6 +9108,28 @@ impl Daemon {
         ()
     }
 
+    // Sets the model without overwriting an explicitly selected provider.
+    fn apply_model_only(&mut self, si: u64?, value: &[u8]) {
+        if value.trim().len() == 0 {
+            return;
+        }
+        match si {
+            Some(x) => {
+                self.sessions[x].model = value.trim().text();
+                sid := self.sessions[x].sid;
+                prov := self.sessions[x].provider.bytes().text();
+                model := self.sessions[x].model.bytes().text();
+                self.store.set_session_model(&sid, &prov, &model) ?? 0;
+                self.sessions[x].baseline_effort = "".to_string();
+                self.sessions[x].acp_model = "".to_string();
+                self.broadcast_summary(x);
+            },
+            None => {
+                self.cfg.model = value.trim().text();
+            }
+        }
+    }
+
     // A settings write's effect on the running daemon and the session it names.
     fn apply_setting(&mut self, si: u64?, key: &[u8], value: &[u8]) {
         if (key == b"provider") || (key == b"model") {
@@ -9063,7 +9196,7 @@ impl Daemon {
     }
 
     fn dictation_json(&self) -> json::Value {
-        probe := tool_dictation::probe_runtime();
+        probe := self.dictation_probe();
         ds := &self.settings.dictation;
         mut backend := ds.backend.bytes().text();
         if backend.len() == 0 {
@@ -9163,6 +9296,113 @@ impl Daemon {
         }
     }
 
+    fn model_catalog_cache_path(&self) -> u8[] {
+        path_join(self.cfg.data_dir.bytes(), b"model_catalog_cache.json")
+    }
+
+    fn load_model_catalog_cache(&mut self) {
+        (ts, entries) := prov_catalog::load_cache(&self.model_catalog_cache_path());
+        self.catalog_fetched_ms = ts;
+        self.model_catalog = entries;
+    }
+
+    fn effective_catalog(&self) -> prov_catalog::ModelEntry[] {
+        mut out := prov_catalog::ModelEntry[];
+        for e in &self.model_catalog {
+            out.push(prov_catalog::clone_entry(e));
+        }
+        for mv in prov_catalog::default_mistral_vibe_models() {
+            mut seen := false;
+            for existing in &out {
+                if (existing.provider == mv.provider) && (existing.id == mv.id) {
+                    seen = true;
+                    break;
+                }
+            }
+            if !seen {
+                out.push(mv);
+            }
+        }
+        out
+    }
+
+    fn find_catalog_entry(&self, provider: &[u8], model: &[u8]) -> prov_catalog::ModelEntry? {
+        p := provider.trim().to_lower();
+        m := model.trim();
+        if m.len() == 0 {
+            return None;
+        }
+        for e in &self.model_catalog {
+            if (p.len() == 0) || (e.provider.bytes() == p) {
+                if e.id.bytes() == m {
+                    return Some(prov_catalog::clone_entry(e));
+                }
+                if (p == b"openrouter") && m.starts_with(b"openrouter/") && (e.id.bytes() == &m["openrouter/".len()..]) {
+                    return Some(prov_catalog::clone_entry(e));
+                }
+                if (p == b"vercel") && m.starts_with(b"vercel/") && (e.id.bytes() == &m["vercel/".len()..]) {
+                    return Some(prov_catalog::clone_entry(e));
+                }
+            }
+        }
+        for mv in prov_catalog::default_mistral_vibe_models() {
+            if ((p.len() == 0) || (p == b"mistral-vibe")) && (mv.id.bytes() == m) {
+                return Some(mv);
+            }
+        }
+        None
+    }
+
+    fn replace_catalog_provider(&mut self, provider: &[u8], fresh: prov_catalog::ModelEntry[]) {
+        mut i: u64 = 0;
+        while i < self.model_catalog.len() {
+            if self.model_catalog[i].provider.bytes() == provider {
+                self.model_catalog.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        for e in fresh {
+            self.model_catalog.push(e);
+        }
+    }
+
+    fn refresh_model_catalog(&mut self) -> DaemonError!json::Value {
+        auth := self.auth()?;
+        base := self.cfg.provider_base.bytes().copy();
+        or_key := auth.lane_key(b"openrouter").0;
+        or_base := auth.env.get(b"BORG_OPENROUTER_BASE_URL");
+        vc_key := auth.lane_key(b"vercel").0;
+        vc_base := auth.env.get(b"BORG_VERCEL_BASE_URL");
+        mv_key := auth.lane_key(b"mistral_vibe").0;
+        if let Some(or_list) = prov_catalog::fetch_openrouter(or_key.bytes(), or_base.bytes(), &base) {
+            self.replace_catalog_provider(b"openrouter", or_list);
+        }
+        if let Some(vc_list) = prov_catalog::fetch_vercel(vc_key.bytes(), vc_base.bytes(), &base) {
+            self.replace_catalog_provider(b"vercel", vc_list);
+        }
+        if let Some(go_list) = prov_catalog::fetch_opencode_go(&base) {
+            self.replace_catalog_provider(b"opencode-go", go_list);
+        }
+        if let Some(zen_list) = prov_catalog::fetch_opencode_zen(&base) {
+            self.replace_catalog_provider(b"opencode", zen_list);
+        }
+        if let Some(mv_list) = prov_catalog::fetch_mistral_vibe(mv_key.bytes(), &base) {
+            self.replace_catalog_provider(b"mistral-vibe", mv_list);
+        }
+        now := prov_auth::now_ms();
+        self.catalog_fetched_ms = now;
+        if !self.is_disk_full() {
+            prov_catalog::save_cache(&self.model_catalog_cache_path(), now, &self.model_catalog);
+        }
+        eff := self.effective_catalog();
+        jobj(json::Member[
+            jm("ok", jbool(true)),
+            jm("fetched_ms", jint(now)),
+            jm("model_entries", prov_catalog::entries_to_json(&eff))
+        ])
+    }
+
     pub fn settings_json(&mut self, si: u64?) -> json::Value {
         lsp_summary := jget_str(&self.lsp_status(), b"summary");
         mcp_summary := jget_str(&self.mcp_status(), b"summary");
@@ -9213,7 +9453,15 @@ impl Daemon {
             ultrafast = s.ultrafast;
             access = access_of(s.access);
         }
-        (efforts, optional, fast_offered, ultra_offered) := model_offers(provider.bytes(), model.bytes());
+        (efforts0, optional0, fast_offered, ultra_offered) := model_offers(provider.bytes(), model.bytes());
+        mut efforts := efforts0;
+        mut optional := optional0;
+        if let Some(ce) = self.find_catalog_entry(provider.bytes(), model.bytes()) {
+            if ce.efforts.len() > 0 {
+                efforts = ce.efforts;
+                optional = !ce.reasoning_mandatory;
+            }
+        }
         if (effort.len() == 0) && (efforts.len() > 0) {
             mut def_eff := efforts[0].bytes().text();
             for e in &efforts {
@@ -9269,6 +9517,8 @@ impl Daemon {
             "qwen3-coder-plus".to_string(),
             "qwen3-coder-next".to_string(),
             "grok-4.6".to_string(),
+            "mistral-vibe/mistral-large-4-0".to_string(),
+            "mistral-vibe/mistral-vibe-cli-latest".to_string(),
             "openrouter/auto".to_string()
         ];
         for dm in &defaults {
@@ -9310,13 +9560,27 @@ impl Daemon {
         } else {
             watches_count = self.watchers.list_watchers(None).len();
         }
-        context_max := model_context_window(model.bytes(), &self.settings.custom_providers);
+        mut context_max := model_context_window(model.bytes(), &self.settings.custom_providers);
+        if let Some(ce) = self.find_catalog_entry(provider.bytes(), model.bytes()) {
+            if ce.context_window > 0 {
+                context_max = ce.context_window;
+            }
+        }
         billing_label := active_billing_label(provider.bytes(), &lanes);
         cap := &self.settings.capture;
+        eff_cat := self.effective_catalog();
+        now_ms := prov_auth::now_ms();
+        cat_fresh_ms := if (self.catalog_fetched_ms > 0) && (now_ms >= self.catalog_fetched_ms) && ((now_ms - self.catalog_fetched_ms) < 21600000) {
+            self.catalog_fetched_ms
+        } else {
+            0
+        };
         jobj(json::Member[
             jm("provider", jstr(provider.bytes())),
             jm("model", jstr(model.bytes())),
             jm("models", strings_json(&catalog)),
+            jm("model_entries", prov_catalog::entries_to_json(&eff_cat)),
+            jm("catalog_fetched_ms", jint(cat_fresh_ms)),
             jm("effort", jstr(effort.bytes())),
             jm("efforts", strings_json(&efforts)),
             jm("effort_optional", jbool(optional)),
@@ -9556,7 +9820,46 @@ impl Daemon {
         auth := self.auth()?;
         base := self.cfg.provider_base.bytes().copy();
         now := prov_auth::now_ms();
-        provider := prov_auth::oauth_provider(lane) ?? return derr(b"live usage is reported for Claude and ChatGPT subscriptions");
+        if lane == .MistralVibe {
+            key := auth.lane_key(b"mistral_vibe").0;
+            if key.len() == 0 {
+                return derr(b"Mistral Vibe is not connected");
+            }
+            mut active := "default".to_string();
+            for a in &auth.key_accounts(.MistralVibe, .Subscription) {
+                if a.active {
+                    active = a.name.bytes().text();
+                }
+            }
+            data := match prov_login::fetch_mistral_vibe_whoami(key.bytes(), &base) {
+                v: json::Value => v,
+                e: prov_auth::AuthError => {
+                    return derr(e.message().bytes());
+                }
+            };
+            plan_name := jget_str(&data, b"plan_name");
+            mut summary := if plan_name.len() > 0 { plan_name } else { jget_str(&data, b"plan_type") };
+            if summary.len() == 0 {
+                summary = "Mistral Vibe".to_string();
+            }
+            norm := jobj(json::Member[
+                jm("plan", jstr(summary.bytes())),
+                jm("windows", json::Value::Array(json::Value[])),
+                jm("fetched_at_ms", jint(now))
+            ]);
+            id := prov_auth::lane_id(lane).to_string();
+            mut i: u64 = 0;
+            while i < self.usage.len() {
+                if (self.usage[i].lane == id) && (self.usage[i].account == active) {
+                    self.usage.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            self.usage.push(UsageEntry { lane: id, account: active, data: norm, fetched_ms: now });
+            return ();
+        }
+        provider := prov_auth::oauth_provider(lane) ?? return derr(b"live usage is reported for Claude, ChatGPT, and Mistral Vibe subscriptions");
         cred := fresh_credential(&auth, provider, &base, now, prov_auth::lane_label(lane))?;
         if cred.billing != .Subscription {
             return derr(b"live usage is reported for subscription logins only");
@@ -9663,12 +9966,31 @@ impl Daemon {
         if method == b"settings.get" {
             return self.settings_json(si);
         }
+        if method == b"models.list" {
+            eff := self.effective_catalog();
+            return jobj(json::Member[
+                jm("ok", jbool(true)),
+                jm("fetched_ms", jint(self.catalog_fetched_ms)),
+                jm("model_entries", prov_catalog::entries_to_json(&eff))
+            ]);
+        }
+        if method == b"models.refresh" {
+            return self.refresh_model_catalog();
+        }
         if method == b"settings.set" {
             key := jget_str(params, b"key").bytes().trim().to_lower().text();
             if key.len() == 0 {
                 return derr(b"settings.set needs a key");
             }
             value := param_text(params, b"value");
+            explicit_prov := jget_str(params, b"provider").bytes().trim().to_lower().text();
+            if (key == "model") && (explicit_prov.len() > 0) {
+                self.write_setting(b"provider", explicit_prov.bytes())?;
+                self.write_setting(b"model", value.bytes())?;
+                self.apply_setting(self.param_session(params), b"provider", explicit_prov.bytes());
+                self.apply_model_only(self.param_session(params), value.bytes());
+                return self.settings_json(si);
+            }
             self.write_setting(key.bytes(), value.bytes())?;
             self.apply_setting(self.param_session(params), key.bytes(), value.bytes());
             return self.settings_json(si);
@@ -10062,7 +10384,7 @@ fn chat_lane(p: &[u8]) -> prov_openai::ChatLane? {
         "qwen" => Some(.Qwen),
         "openrouter" => Some(.OpenRouter),
         "vercel" => Some(.Vercel),
-        "mistral" => Some(.Mistral),
+        "mistral" | "mistral-vibe" => Some(.Mistral),
         _ => None
     }
 }
@@ -10074,6 +10396,7 @@ fn lane_registry(p: &[u8]) -> &'static str {
         "glm" => "glm",
         "qwen" => "qwen",
         "openrouter" => "openrouter",
+        "mistral-vibe" => "mistral_vibe",
         _ => "vercel"
     }
 }
@@ -10193,6 +10516,13 @@ fn model_offers(provider: &[u8], model: &[u8]) -> (string[], bool, bool, bool) {
     if p == "kimi" {
         return (string["low", "high", "max"], true, false, false);
     }
+    if (p == "mistral-vibe") || (p == "mistral") {
+        ml := model.trim().to_lower();
+        if ml.find(b"mistral-large-4").is_some() {
+            return (string["low", "medium", "high"], false, false, false);
+        }
+        return (string["none", "high"], true, false, false);
+    }
     if (p == "glm") || (p == "qwen") || (p == "grok") || (p == "openrouter") || (p == "vercel") {
         return (string["low", "medium", "high"], true, false, false);
     }
@@ -10208,8 +10538,11 @@ fn model_context_window(model: &[u8], custom: &borg_config::CustomProvider[]) ->
         }
     }
     m := model.trim().to_lower();
-    if m.starts_with(b"gemini-4") || m.starts_with(b"claude-opus-5") || m.starts_with(b"claude-sonnet-5") || m.starts_with(b"claude-fable-5") {
+    if m.starts_with(b"gemini-4") || m.starts_with(b"claude-opus-5") || m.starts_with(b"claude-sonnet-5") || m.starts_with(b"claude-fable-5") || m.find(b"mistral-large-4").is_some() {
         return 1000000;
+    }
+    if m.find(b"mistral-vibe-cli").is_some() {
+        return 262144;
     }
     if m.starts_with(b"gpt-6") {
         return 400000;
@@ -10264,6 +10597,7 @@ fn active_billing_label(provider: &[u8], lanes: &json::Value) -> string {
             if want == b"qwen" { return "Qwen Coding Plan".to_string(); }
             if want == b"grok" { return "Grok Build".to_string(); }
             if want == b"muse" { return "Muse Code".to_string(); }
+            if want == b"mistral-vibe" { return "Vibe sub".to_string(); }
             return jget_str(l, b"label");
         }
     }
@@ -10888,8 +11222,14 @@ pub fn infer_builtin_provider(model: &[u8]) -> string {
         if (pref == b"gemini") || (pref == b"antigravity") || (pref == b"acp") {
             return "gemini".to_string();
         }
-        if (pref == b"opencode") || (pref == b"opencode-go") {
+        if pref == b"opencode-go" {
             return "opencode-go".to_string();
+        }
+        if pref == b"opencode" {
+            return "opencode".to_string();
+        }
+        if (pref == b"mistral-vibe") || (pref == b"mistral_vibe") {
+            return "mistral-vibe".to_string();
         }
         if (pref == b"kimi") || (pref == b"openrouter") || (pref == b"glm") || (pref == b"qwen") || (pref == b"grok") || (pref == b"muse") || (pref == b"vercel") || (pref == b"mistral") || (pref == b"local") {
             return pref.text();
@@ -10918,6 +11258,9 @@ pub fn infer_builtin_provider(model: &[u8]) -> string {
     }
     if m.starts_with(b"glm-") {
         return "glm".to_string();
+    }
+    if m.starts_with(b"mistral-vibe-cli") || m.starts_with(b"mistral-large-4") {
+        return "mistral-vibe".to_string();
     }
     "".to_string()
 }

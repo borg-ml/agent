@@ -785,6 +785,45 @@ fn composer_selection(st: &mut Stats) {
     check(st, "drag selects", (app.state.composer_sel.selected_slice(&app.state.composer.text) == "alpha") && (app.state.composer.cursor == 5));
     type_str(&mut app, "\x1b[200~omega\x1b[201~");
     check(st, "a paste replaces the selection", app.state.composer.text == "omega beta");
+
+    // Ctrl/Alt word & line navigation and deletion (Kitty + legacy terminal sequences).
+    type_str(&mut app, "\x1b[97;5u");
+    app.handle_event(key(.Backspace, 0));
+    type_str(&mut app, "foo/bar baz\nsecond line");
+    frame(&mut app, 21000);
+    // Ctrl+Left and Alt+Left step by word, including across punctuation and newlines.
+    type_str(&mut app, "\x1b[1;5D");
+    check(st, "Ctrl+Left jumps to word start", app.state.composer.cursor == 19);
+    type_str(&mut app, "\x1b[1;3D");
+    check(st, "Alt+Left jumps to previous word start", app.state.composer.cursor == 12);
+    type_str(&mut app, "\x1bb");
+    check(st, "Alt+b crosses newline to previous word", app.state.composer.cursor == 8);
+    type_str(&mut app, "\x1b[1;5D");
+    check(st, "Ctrl+Left stops at slash word boundary", app.state.composer.cursor == 4);
+    type_str(&mut app, "\x1b[1;5C");
+    check(st, "Ctrl+Right jumps to word end", app.state.composer.cursor == 7);
+    type_str(&mut app, "\x1bf");
+    check(st, "Alt+f jumps to next word end", app.state.composer.cursor == 11);
+    // Ctrl+Down / Alt+Up move vertically between composer lines, preserving column.
+    type_str(&mut app, "\x1b[1;5B");
+    check(st, "Ctrl+Down moves to next composer line", app.state.composer.cursor == 23);
+    type_str(&mut app, "\x1b[1;3A");
+    check(st, "Alt+Up moves back to previous composer line", app.state.composer.cursor == 11);
+    // Plain Down/Up also move across multiline composer lines before history recall.
+    app.handle_event(key(.Down, 0));
+    check(st, "Down moves to next line inside multiline draft", app.state.composer.cursor == 23);
+    // Ctrl+Backspace (Kitty + legacy 0x08), Alt+Backspace (Kitty + legacy ESC DEL), Ctrl+Delete, Alt+d.
+    type_str(&mut app, "\x1b[127;5u");
+    check(st, "Kitty Ctrl+Backspace deletes previous word", app.state.composer.text == "foo/bar baz\nsecond ");
+    type_str(&mut app, "\x08");
+    check(st, "legacy 0x08 (Ctrl+H) deletes previous word", app.state.composer.text == "foo/bar baz\n");
+    type_str(&mut app, "\x1b\x7f");
+    check(st, "legacy Alt+Backspace deletes word across newline", app.state.composer.text == "foo/bar ");
+    type_str(&mut app, "\x1b[127;3u");
+    check(st, "Kitty Alt+Backspace deletes previous word", app.state.composer.text == "foo/");
+    app.handle_event(key(.Home, 0));
+    type_str(&mut app, "\x1b[3;5~");
+    check(st, "Ctrl+Delete deletes next word", app.state.composer.text == "/");
 }
 
 fn paste_and_drafts(st: &mut Stats) {
@@ -2342,6 +2381,54 @@ fn subagent_git_watchers_kitty(st: &mut Stats) {
         !kapp.kitty_drawn && out2.find("\x1b_Ga=d,d=a,q=2\x1b\\").is_some());
 }
 
+// Model menu exposes OpenRouter, Vercel AI Gateway, OpenCode Go, OpenCode, and Mistral Vibe
+// listings, preserves provider identity across overlapping model IDs, and live-updates while open.
+fn dynamic_model_menu_and_vibe(st: &mut Stats) {
+    mut app := scenario(110, 44);
+    app.session_id = u8[7; 16];
+    app.run_slash("/model");
+    check(st, "model picker opens with Mistral Vibe built-ins", picker_is(&app, .Model));
+    // Simulate a live `models.refresh` reply arriving while the picker is open.
+    payload := json::parse("{\"ok\":true,\"fetched_ms\":999,\"model_entries\":[{\"id\":\"anthropic/claude-sonnet-4\",\"provider\":\"openrouter\",\"label\":\"Anthropic: Claude Sonnet 4\",\"detail\":\"200k context\"},{\"id\":\"anthropic/claude-sonnet-4\",\"provider\":\"vercel\",\"label\":\"Claude Sonnet 4\",\"detail\":\"200k context\"},{\"id\":\"opencode-go/glm-5.3\",\"provider\":\"opencode-go\",\"label\":\"GLM-5.3\",\"detail\":\"OpenCode Go subscription\"},{\"id\":\"opencode/big-pickle\",\"provider\":\"opencode\",\"label\":\"Big Pickle\",\"detail\":\"OpenCode · free\"},{\"id\":\"mistral-vibe/mistral-large-4-0\",\"provider\":\"mistral-vibe\",\"label\":\"Mistral Large 4\",\"detail\":\"1M context\"}]}") ?? json::Value::Null;
+    app.on_rpc_reply("models.refresh", true, &payload);
+    mut has_or := false;
+    mut has_vc := false;
+    mut has_go := false;
+    mut has_oc := false;
+    mut has_mv := false;
+    match &app.model.picker {
+        Some(p) => {
+            for o in &p.options {
+                if (o.id == "anthropic/claude-sonnet-4") && (o.provider == "openrouter") && (o.category == "OpenRouter") { has_or = true; }
+                if (o.id == "anthropic/claude-sonnet-4") && (o.provider == "vercel") && (o.category == "Vercel AI Gateway") { has_vc = true; }
+                if (o.id == "opencode-go/glm-5.3") && (o.provider == "opencode-go") && (o.category == "OpenCode Go") { has_go = true; }
+                if (o.id == "opencode/big-pickle") && (o.provider == "opencode") && (o.category == "OpenCode") { has_oc = true; }
+                if (o.id == "mistral-vibe/mistral-large-4-0") && (o.provider == "mistral-vibe") && (o.category == "Mistral Vibe") { has_mv = true; }
+            }
+        },
+        None => {}
+    }
+    check(st, "model menu lists OpenRouter, Vercel AI Gateway, OpenCode Go, OpenCode, and Mistral Vibe", has_or && has_vc && has_go && has_oc && has_mv);
+    // Fuzzy-filter to Vercel AI Gateway and pick `anthropic/claude-sonnet-4`: preserves provider="vercel".
+    type_str(&mut app, "vercel sonnet");
+    type_str(&mut app, "\r");
+    check(st, "selecting Vercel model sets provider=vercel (not claude)", (app.model.header.provider == "vercel") && (app.model.header.model == "anthropic/claude-sonnet-4"));
+    // Open again, pick OpenRouter `anthropic/claude-sonnet-4`: preserves provider="openrouter".
+    app.run_slash("/model");
+    type_str(&mut app, "openrouter sonnet");
+    type_str(&mut app, "\r");
+    check(st, "selecting OpenRouter model sets provider=openrouter", (app.model.header.provider == "openrouter") && (app.model.header.model == "anthropic/claude-sonnet-4"));
+    // Pick Mistral Vibe Large 4.
+    app.run_slash("/model");
+    type_str(&mut app, "mistral large");
+    type_str(&mut app, "\r");
+    check(st, "selecting Mistral Vibe model sets provider=mistral-vibe", (app.model.header.provider == "mistral-vibe") && (app.model.header.model == "mistral-vibe/mistral-large-4-0"));
+    // `/login mistral-vibe` opens Settings > Providers > Mistral Vibe.
+    app.run_slash("/login mistral-vibe");
+    frame(&mut app, 25000);
+    check(st, "/login mistral-vibe opens Mistral Vibe lane", (tag(&app) == 9) && find_row(&app, "Mistral Vibe").is_some());
+}
+
 fn main() -> u64 {
     mut st := Stats { passed: 0, failed: 0 };
     launch_88x56(&mut st);
@@ -2372,6 +2459,7 @@ fn main() -> u64 {
     cli(&mut st);
     og_parity_and_image_upload(&mut st);
     subagent_git_watchers_kitty(&mut st);
+    dynamic_model_menu_and_vibe(&mut st);
     println(f"tui_app_test: {st.passed} passed, {st.failed} failed");
     if st.failed != 0 {
         return 1;

@@ -885,7 +885,7 @@ pub fn thinking_for(provider: &str, model: &str, effort: &str) -> prov_types::Th
             }
             thinking(.Adaptive, &wanted, 0)
         },
-        "kimi" | "glm" | "qwen" | "openrouter" | "vercel" => {
+        "kimi" | "glm" | "qwen" | "openrouter" | "vercel" | "mistral-vibe" | "mistral" => {
             thinking(.Adaptive, effort.bytes(), 0)
         },
         _ => {

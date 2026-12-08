@@ -577,7 +577,7 @@ fn test_control(t: &mut Tally, mock: &str) {
     s := control_ok(&mut ctl, &mut d, t, "settings.get", "", &raw);
     check(t, (text_at(&s, b"provider") == "claude") && (text_at(&s, b"model") == "claude-opus-5-5") && (sub(&s, b"efforts").len() == 5), "settings.get: the envelope's session names provider, model and efforts");
     check(t, (rt_daemon::jget_bool(&s, b"fast_offered")) && !rt_daemon::jget_bool(&s, b"effort_optional") && (rt_daemon::jget_u64(&s, b"access", 9) == 0), "settings.get: speed, mandatory thinking and access");
-    check(t, (sub(&s, b"lanes").len() == 11) && rt_daemon::jget_bool(&s, b"has_any_credentials"), "settings.get: eleven lanes and the Claude login");
+    check(t, (sub(&s, b"lanes").len() == 12) && rt_daemon::jget_bool(&s, b"has_any_credentials"), "settings.get: twelve lanes and the Claude login");
     check(t, (sub(&s, b"colours").len() == 4) && (rt_daemon::jget_u64(&s, b"refresh_fps", 0) == 120) && (text_at(&sub(&s, b"capture"), b"mode") == "auto") && s.get(b"utc_offset_s").is_some() && sub(&s, b"dictation").get(b"missing").is_some(), "settings.get: appearance, capture, dictation and clock");
     check(t, (text_at(&s, b"mcp_summary") == "No MCP servers configured") && (text_at(&s, b"lsp_summary").len() > 0) && contains(text_at(&s, b"remote_summary").bytes(), b"paired device"), "settings.get: service summaries");
 

@@ -505,7 +505,7 @@ fn login(cli: &tui_app::Cli) -> u64 {
 Opens Settings › Providers in the TUI, where each provider signs in with a browser (a QR code
 and link for another device, a device code, or a pasted code) or an API key. PROVIDER opens
 that provider's page: claude, openai, google, opencode, glm, kimi, qwen, openrouter, vercel,
-grok or muse.");
+grok, muse or mistral-vibe.");
             return 0;
         }
         if a.starts_with("-") {

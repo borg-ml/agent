@@ -404,6 +404,7 @@ pub struct PickerOption {
     pub shortcut: u8[],
     pub category: u8[],
     pub preview: u8[],
+    pub provider: u8[],
     pub current: bool,
     pub disabled: bool
 }
@@ -417,6 +418,7 @@ impl PickerOption {
             shortcut: u8[],
             category: u8[],
             preview: u8[],
+            provider: u8[],
             current: false,
             disabled: false
         };
@@ -511,10 +513,35 @@ impl PickerState {
             // responses match as substrings.
             return fuzzy_matches(&o.label, q) || find_from(&o.id, q, 0, false).is_some() || find_from(&o.detail, q, 0, false).is_some() || find_from(&o.preview, q, 0, false).is_some();
         }
-        if fuzzy_matches(&o.label, q) || fuzzy_matches(&o.id, q) || fuzzy_matches(&o.category, q) {
+        if fuzzy_matches(&o.label, q) || fuzzy_matches(&o.id, q) || fuzzy_matches(&o.category, q) || fuzzy_matches(&o.preview, q) {
             return true;
         }
-        return (self.kind != .Model) && (fuzzy_matches(&o.detail, q) || fuzzy_matches(&o.preview, q));
+        if self.kind == .Model {
+            // Multi-word queries like "vercel sonnet" or "openrouter opus" match when every
+            // space-separated token matches at least one of label/id/category/provider/preview.
+            mut start: u64 = 0;
+            mut tokens: u64 = 0;
+            while start < q.len() {
+                while (start < q.len()) && (q[start] == 32) {
+                    start += 1;
+                }
+                if start >= q.len() {
+                    break;
+                }
+                mut end := start;
+                while (end < q.len()) && (q[end] != 32) {
+                    end += 1;
+                }
+                tok := q[start..end];
+                tokens += 1;
+                if !(fuzzy_matches(&o.label, tok) || fuzzy_matches(&o.id, tok) || fuzzy_matches(&o.category, tok) || fuzzy_matches(&o.provider, tok) || fuzzy_matches(&o.preview, tok)) {
+                    return false;
+                }
+                start = end;
+            }
+            return tokens > 1;
+        }
+        return fuzzy_matches(&o.detail, q);
     }
 
     // Recomputes `filtered`, keeping the selected option when it still matches.
@@ -953,7 +980,7 @@ pub fn command_palette_options() -> PickerOption[] {
         v[i].category = bytes_of("Commands");
     }
     for o in &keybinding_reference() {
-        v.push(PickerOption { id: o.id.copy(), label: o.label.copy(), detail: o.detail.copy(), shortcut: o.shortcut.copy(), category: o.category.copy(), preview: u8[], current: false, disabled: false });
+        v.push(PickerOption { id: o.id.copy(), label: o.label.copy(), detail: o.detail.copy(), shortcut: o.shortcut.copy(), category: o.category.copy(), preview: u8[], provider: u8[], current: false, disabled: false });
     }
     return v;
 }

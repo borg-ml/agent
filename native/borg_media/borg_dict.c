@@ -876,7 +876,7 @@ int borg_audio_capture_start(borg_audio_backend backend, borg_audio_capture **ou
     borg_audio_backend b = borg_audio_backend_detect(backend);
     if (b == BORG_AUDIO_BACKEND_AUTO)
         return BORG_E_UNAVAILABLE;
-    static const char *const pw[] = {"pw-record", "--rate", "16000", "--channels", "1",
+    static const char *const pw[] = {"pw-record", "--raw", "--rate", "16000", "--channels", "1",
                                      "--format", "s16", "-", NULL};
     static const char *const pa[] = {"parec", "--rate=16000", "--channels=1",
                                      "--format=s16le", "--raw", "--latency-msec=20", NULL};

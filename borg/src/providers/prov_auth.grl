@@ -1249,7 +1249,8 @@ pub enum Lane: u8 {
     OpenRouter = 7,
     Vercel = 8,
     Grok = 9,
-    Muse = 10
+    Muse = 10,
+    MistralVibe = 11
 }
 
 pub fn all_lanes() -> Lane[] {
@@ -1264,7 +1265,8 @@ pub fn all_lanes() -> Lane[] {
         .OpenRouter,
         .Vercel,
         .Grok,
-        .Muse
+        .Muse,
+        .MistralVibe
     ]
 }
 
@@ -1303,6 +1305,9 @@ pub fn lane_id(lane: Lane) -> &'static str {
         },
         .Muse => {
             return "muse";
+        },
+        .MistralVibe => {
+            return "mistral-vibe";
         }
     }
 }
@@ -1341,6 +1346,9 @@ pub fn lane_label(lane: Lane) -> &'static str {
         },
         .Muse => {
             return "Muse Code";
+        },
+        .MistralVibe => {
+            return "Mistral Vibe";
         }
     }
 }
@@ -1382,6 +1390,9 @@ pub fn parse_lane(text: &[u8]) -> Lane? {
         "muse" | "meta" => {
             return Some(.Muse);
         },
+        "mistral-vibe" | "mistral_vibe" | "vibe" | "mistral" => {
+            return Some(.MistralVibe);
+        },
         _ => {
             return None;
         }
@@ -1390,7 +1401,7 @@ pub fn parse_lane(text: &[u8]) -> Lane? {
 
 // Whether a subscription on this lane is connected by signing in with a browser.
 pub fn signs_in(lane: Lane) -> bool {
-    (lane == .Claude) || (lane == .Codex) || (lane == .Gemini) || (lane == .Grok) || (lane == .Muse)
+    (lane == .Claude) || (lane == .Codex) || (lane == .Gemini) || (lane == .Grok) || (lane == .Muse) || (lane == .MistralVibe)
 }
 
 // The OAuth login registry behind a lane, for lanes whose logins are authority paths.
@@ -1449,6 +1460,9 @@ pub fn key_registry(lane: Lane, kind: AccountKind) -> &'static str {
             .Qwen => {
                 return "qwen";
             },
+            .MistralVibe => {
+                return "mistral_vibe";
+            },
             _ => {
                 return "";
             }
@@ -1494,6 +1508,9 @@ fn key_env(registry: &[u8]) -> &'static str {
         "openai_key" => {
             return "OPENAI_API_KEY";
         },
+        "mistral_vibe" => {
+            return "BORG_MISTRAL_VIBE_KEY";
+        },
         "openrouter" => {
             return "OPENROUTER_API_KEY";
         },
@@ -1523,6 +1540,9 @@ fn key_legacy(registry: &[u8]) -> &'static str {
         },
         "openai_key" => {
             return "openai_api_key";
+        },
+        "mistral_vibe" => {
+            return "mistral_vibe_api_key";
         },
         "openrouter" => {
             return "openrouter_api_key";
@@ -1951,7 +1971,7 @@ impl AuthManager {
         }
     }
 
-    fn opencode_key(&self) -> (string, string) {
+    fn opencode_auth_entry(&self, entry: &[u8]) -> (string, string) {
         inline := self.env.get("OPENCODE_AUTH_CONTENT");
         mut source := "OPENCODE_AUTH_CONTENT".text();
         mut data := inline.bytes().copy();
@@ -1960,14 +1980,32 @@ impl AuthManager {
             data = read_file(&source) ?? u8[];
         }
         if let Some(doc) = prov_types::parse_json(&data) {
-            if let Some(go) = doc.get("opencode-go") {
-                key := prov_types::text_of(go, "key");
+            if let Some(obj) = doc.get(entry) {
+                key := prov_types::text_of(obj, "key");
                 if key.len() > 0 {
                     return (key, source);
                 }
             }
         }
         ("".text(), "".text())
+    }
+
+    fn opencode_key(&self) -> (string, string) {
+        self.opencode_auth_entry(b"opencode-go")
+    }
+
+    // OpenCode Zen (non-Go) API key: OPENCODE_API_KEY, stored opencode_api_key, or auth.json["opencode"].
+    // Never falls back to opencode-go so Go subscription allowance is not silently spent.
+    pub fn opencode_zen_key(&self) -> (string, string) {
+        env := self.env.get("OPENCODE_API_KEY");
+        if env.trim().len() > 0 {
+            return (env.trim().text(), "OPENCODE_API_KEY".text());
+        }
+        stored := self.store.get("opencode_api_key");
+        if stored.trim().len() > 0 {
+            return (stored.trim().text(), "credentials.json".text());
+        }
+        self.opencode_auth_entry(b"opencode")
     }
 
     // OpenCode Go keys are Go-plan keys: every source bills the subscription.

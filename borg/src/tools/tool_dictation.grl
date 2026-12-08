@@ -216,6 +216,43 @@ pub fn probe_runtime_for(model: ffi_media::BorgDictModel, model_path: &[u8]) -> 
     probe_from(rc, rt)
 }
 
+// Probe respecting saved model/accelerator settings, picking the best installed GPU runtime when
+// accelerator is empty or "auto".
+pub fn probe_runtime_configured(model_id: &[u8], accel_id: &[u8]) -> RuntimeProbe {
+    base := probe_runtime();
+    mut model := base.rt.model;
+    if model_id == b"parakeet-v2" {
+        model = .ParakeetV2;
+    } else if model_id == b"parakeet-v3" {
+        model = .ParakeetV3;
+    } else if model_id == b"lightweight" {
+        model = .Lightweight;
+    }
+    mut accel := base.rt.accel;
+    mut explicit_accel := false;
+    if accel_id == b"nvidia" {
+        accel = .Nvidia;
+        explicit_accel = true;
+    } else if accel_id == b"vulkan" {
+        accel = .Vulkan;
+        explicit_accel = true;
+    }
+    if !explicit_accel && (accel.i32() == ffi_media::BorgDictAccel::Auto.i32()) {
+        unsafe {
+            accel = ffi_media::borg_dict_pick_accel(model);
+        }
+    }
+    if (model_id.len() == 0) && (accel.i32() == base.rt.accel.i32()) {
+        return base;
+    }
+    mut rt: ffi_media::BorgDictRuntime;
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_media::borg_dict_discover(model, accel, CPtr::null(), &mut rt);
+    }
+    probe_from(rc, rt)
+}
+
 // ---------- PCM ----------
 
 // Level of a block of s16le samples (dBFS floored at -120).
@@ -474,6 +511,21 @@ impl Dictation {
                 }
             },
             .Toggle => {}
+        }
+    }
+
+    // Stops an active recording: drains buffered PCM and transcribes without restarting an
+    // already failed or degraded controller.
+    pub fn stop(&mut self) {
+        if !self.is(.Listening) {
+            return;
+        }
+        mut reads: u64 = 0;
+        while (reads < 64) && self.is(.Listening) && (self.pump(0) > 0) {
+            reads += 1;
+        }
+        if self.is(.Listening) {
+            self.finish();
         }
     }
 

@@ -1009,6 +1009,17 @@ fn test_team_image_and_disk_full(t: &mut Tally, mock: &str) {
     }
     check(t, has_show && has_li && has_gms && has_ft && has_bt && has_ack && has_scout,
         "parity2: builtin tool schemas include show_image + cross-agent/cross-instance tools");
+    mut dup_tool := "".to_string();
+    for a in req.tools.len() {
+        for b in (a + 1)..req.tools.len() {
+            if req.tools[a].name == req.tools[b].name {
+                dup_tool = req.tools[a].name.bytes().text();
+                break;
+            }
+        }
+        if dup_tool.len() > 0 { break; }
+    }
+    check(t, dup_tool.len() == 0, f"parity2: turn_request tool names are strictly unique (dup={dup_tool})");
 
     // 2. scout + local get_message_status + acknowledge_team_message + broadcast_team + list_instances + team.roster/promote.
     (sc_ok, sc_out) := tool(&mut d, pi, "scout", "{\"task_name\":\"scout1\",\"message\":\"inspect store\"}");

@@ -334,8 +334,14 @@ impl StaticPrefix {
     // Tool schemas are sorted by name (stable, byte order), so registration order never changes
     // the prefix bytes.
     pub fn new(system_prompt: &str, project_instructions: &str, tools: ToolSchema[]) -> StaticPrefix {
-        mut sorted := tools;
-        sorted.sort_by(|a, b| a.name < b.name);
+        mut raw := tools;
+        raw.sort_by(|a, b| a.name < b.name);
+        mut sorted := ToolSchema[];
+        for t in raw {
+            if (sorted.len() == 0) || (sorted[sorted.len() - 1].name != t.name) {
+                sorted.push(t);
+            }
+        }
         mut e := Enc::new();
         for b in b"borg.prefix.v1" {
             e.u8(b);

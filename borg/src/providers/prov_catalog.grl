@@ -1,0 +1,742 @@
+// Dynamic model catalog fetchers, parsers, and disk cache for OpenRouter, Vercel AI Gateway,
+// OpenCode Go, OpenCode (Zen), and Mistral Vibe.
+module prov_catalog;
+use fs;
+use json;
+use strings;
+use vecs;
+use prov_types;
+use prov_router;
+
+pub const OPENROUTER_DEFAULT_BASE: string = "https://openrouter.ai/api/v1";
+pub const VERCEL_DEFAULT_BASE: string = "https://ai-gateway.vercel.sh/v1";
+pub const OPENCODE_GO_CATALOG_URL: string = "https://opencode.ai/zen/go/v1/models";
+pub const OPENCODE_ZEN_CATALOG_URL: string = "https://opencode.ai/zen/v1/models";
+pub const MISTRAL_VIBE_CATALOG_URL: string = "https://api.mistral.ai/v1/model-catalog?surface=vibe-code";
+
+pub struct ModelEntry {
+    pub id: string,
+    pub provider: string,
+    pub label: string,
+    pub detail: string,
+    pub context_window: u64,
+    pub efforts: string[],
+    pub reasoning_mandatory: bool,
+    // -1 unknown, 0 text-only, 1 supports images.
+    pub supports_images: i8,
+    pub recommended_api: string,
+    pub api_base_url: string,
+    pub free: bool
+}
+
+fn clone_strings(src: &string[]) -> string[] {
+    mut out := string[];
+    for s in src {
+        out.push(s.bytes().text());
+    }
+    out
+}
+
+pub fn clone_entry(e: &ModelEntry) -> ModelEntry {
+    ModelEntry {
+        id: e.id.bytes().text(),
+        provider: e.provider.bytes().text(),
+        label: e.label.bytes().text(),
+        detail: e.detail.bytes().text(),
+        context_window: e.context_window,
+        efforts: clone_strings(&e.efforts),
+        reasoning_mandatory: e.reasoning_mandatory,
+        supports_images: e.supports_images,
+        recommended_api: e.recommended_api.bytes().text(),
+        api_base_url: e.api_base_url.bytes().text(),
+        free: e.free
+    }
+}
+
+fn trim_slash(s: &[u8]) -> string {
+    t := s.trim();
+    mut end := t.len();
+    while (end > 0) && (t[end - 1] == '/') {
+        end -= 1;
+    }
+    t[0..end].text()
+}
+
+fn format_ctx(ctx: u64) -> string {
+    if ctx == 0 {
+        return "".to_string();
+    }
+    if ctx >= 1000000 {
+        m := ctx / 1000000;
+        r := (ctx % 1000000) / 100000;
+        if r == 0 {
+            return f"{m}M context";
+        }
+        return f"{m}.{r}M context";
+    }
+    if ctx >= 1000 {
+        k := ctx / 1000;
+        return f"{k}k context";
+    }
+    f"{ctx} context"
+}
+
+fn short_desc(s: &[u8], max_bytes: u64) -> string {
+    t := s.trim();
+    if t.len() == 0 {
+        return "".to_string();
+    }
+    mut out := u8[];
+    mut prev_space := false;
+    for b in t {
+        if out.len() >= max_bytes {
+            break;
+        }
+        if (b == 10) || (b == 13) || (b == 9) || (b == 32) {
+            if !prev_space && (out.len() > 0) {
+                out.push(32);
+            }
+            prev_space = true;
+        } else {
+            out.push(b);
+            prev_space = false;
+        }
+    }
+    // Trim any incomplete trailing UTF-8 sequence.
+    while (out.len() > 0) && ((out[out.len() - 1] & 192) == 128) {
+        out.pop();
+    }
+    if (out.len() > 0) && ((out[out.len() - 1] & 128) != 0) {
+        out.pop();
+    }
+    out.to_text_lossy().bytes().trim().text()
+}
+
+fn join_detail(ctx: u64, extra: &[u8]) -> string {
+    mut out := format_ctx(ctx);
+    d := short_desc(extra, 96);
+    if d.len() > 0 {
+        if out.len() > 0 {
+            out.append(" · ");
+        }
+        out.append(&d);
+    }
+    out
+}
+
+fn parse_string_list(obj: &json::Value, key: &[u8]) -> string[] {
+    mut out := string[];
+    let Some(val) = obj.get(key) else {
+        return out;
+    };
+    let Some(arr) = val.as_array() else {
+        return out;
+    };
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            t := s.trim();
+            if t.len() > 0 {
+                out.push(t.text());
+            }
+        }
+    }
+    out
+}
+
+fn parse_reasoning(model: &json::Value) -> (string[], bool) {
+    let Some(r) = model.get("reasoning") else {
+        return (string[], false);
+    };
+    efforts := parse_string_list(r, b"supported_efforts");
+    mandatory := match r.get("mandatory") {
+        Some(v) => v.as_bool() ?? false,
+        None => false
+    };
+    (efforts, mandatory)
+}
+
+fn parse_image_support(model: &json::Value) -> i8 {
+    mut mods: &json::Value? = None;
+    if let Some(m) = model.get("modalities") {
+        if let Some(inp) = m.get("input") {
+            if inp.as_array().is_some() {
+                mods = Some(inp);
+            }
+        }
+    }
+    if mods.is_none() {
+        if let Some(arch) = model.get("architecture") {
+            if let Some(inp) = arch.get("input_modalities") {
+                if inp.as_array().is_some() {
+                    mods = Some(inp);
+                }
+            }
+        }
+    }
+    let Some(val) = mods else {
+        return -1;
+    };
+    let Some(arr) = val.as_array() else {
+        return -1;
+    };
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            if (s == "image") || s.starts_with("image/") {
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+fn sort_and_dedup(entries: &mut ModelEntry[]) {
+    entries.sort_by(|a, b| a.label.bytes().to_lower() < b.label.bytes().to_lower());
+    mut i: u64 = 0;
+    while i < entries.len() {
+        mut dup := false;
+        for prev in 0..i {
+            if entries[prev].id == entries[i].id {
+                dup = true;
+                break;
+            }
+        }
+        if dup {
+            entries.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+// OpenRouter `GET /api/v1/models` parser.
+pub fn parse_openrouter_models(body: &[u8]) -> ModelEntry[] {
+    mut entries := ModelEntry[];
+    let Some(doc) = prov_types::parse_json(body) else {
+        return entries;
+    };
+    let Some(data) = doc.get("data") else {
+        return entries;
+    };
+    let Some(arr) = data.as_array() else {
+        return entries;
+    };
+    mut has_auto := false;
+    for model in arr {
+        id := prov_types::text_of(model, "id").bytes().trim().text();
+        if id.len() == 0 {
+            continue;
+        }
+        if id == "openrouter/auto" {
+            has_auto = true;
+        }
+        mut label := prov_types::text_of(model, "name").bytes().trim().text();
+        if label.len() == 0 {
+            label = id.bytes().text();
+        }
+        ctx := prov_types::uint_of(model, "context_length") ?? 0;
+        desc := prov_types::text_of(model, "description");
+        (efforts, mandatory) := parse_reasoning(model);
+        img := parse_image_support(model);
+        entries.push(ModelEntry {
+            id: id,
+            provider: "openrouter".to_string(),
+            label: label,
+            detail: join_detail(ctx, desc.bytes()),
+            context_window: ctx,
+            efforts: efforts,
+            reasoning_mandatory: mandatory,
+            supports_images: img,
+            recommended_api: "chat-completions".to_string(),
+            api_base_url: "".to_string(),
+            free: false
+        });
+    }
+    sort_and_dedup(&mut entries);
+    if !has_auto {
+        entries.insert(0, ModelEntry {
+            id: "openrouter/auto".to_string(),
+            provider: "openrouter".to_string(),
+            label: "Auto router".to_string(),
+            detail: "Capability-aware OpenRouter router".to_string(),
+            context_window: 200000,
+            efforts: string[],
+            reasoning_mandatory: false,
+            supports_images: -1,
+            recommended_api: "chat-completions".to_string(),
+            api_base_url: "".to_string(),
+            free: false
+        });
+    }
+    entries
+}
+
+// Vercel AI Gateway `GET /v1/models` parser: keeps only `language` models (or entries without
+// `type`), skipping embedding, image, video, speech, realtime and transcription entries.
+pub fn parse_vercel_models(body: &[u8]) -> ModelEntry[] {
+    mut entries := ModelEntry[];
+    let Some(doc) = prov_types::parse_json(body) else {
+        return entries;
+    };
+    let Some(data) = doc.get("data") else {
+        return entries;
+    };
+    let Some(arr) = data.as_array() else {
+        return entries;
+    };
+    for model in arr {
+        kind := prov_types::text_of(model, "type").bytes().trim().text();
+        if (kind.len() > 0) && (kind != "language") {
+            continue;
+        }
+        id := prov_types::text_of(model, "id").bytes().trim().text();
+        if id.len() == 0 {
+            continue;
+        }
+        mut label := prov_types::text_of(model, "name").bytes().trim().text();
+        if label.len() == 0 {
+            label = id.bytes().text();
+        }
+        ctx := prov_types::uint_of(model, "context_window") ?? (prov_types::uint_of(model, "context_length") ?? 0);
+        desc := prov_types::text_of(model, "description");
+        (efforts, mandatory) := parse_reasoning(model);
+        entries.push(ModelEntry {
+            id: id,
+            provider: "vercel".to_string(),
+            label: label,
+            detail: join_detail(ctx, desc.bytes()),
+            context_window: ctx,
+            efforts: efforts,
+            reasoning_mandatory: mandatory,
+            supports_images: -1,
+            recommended_api: "chat-completions".to_string(),
+            api_base_url: "".to_string(),
+            free: false
+        });
+    }
+    sort_and_dedup(&mut entries);
+    entries
+}
+
+fn opencode_is_zero_cost(model: &json::Value) -> bool {
+    let Some(cost) = model.get("cost") else {
+        return false;
+    };
+    let Some(text) = cost.get("text") else {
+        return false;
+    };
+    let Some(inp) = text.get("input") else {
+        return false;
+    };
+    let Some(out) = text.get("output") else {
+        return false;
+    };
+    let Some(ip) = inp.get("price") else {
+        return false;
+    };
+    let Some(op) = out.get("price") else {
+        return false;
+    };
+    in_zero := match ip {
+        .Int(n) => n == 0,
+        .Float(f) => f == 0.0,
+        _ => false
+    };
+    out_zero := match op {
+        .Int(n) => n == 0,
+        .Float(f) => f == 0.0,
+        _ => false
+    };
+    in_zero && out_zero
+}
+
+fn opencode_api_route(model: &json::Value) -> (string, string) {
+    rec := prov_types::text_of(model, "recommended_api").bytes().trim().text();
+    let Some(api) = model.get("api") else {
+        return (rec, "".to_string());
+    };
+    if rec.len() > 0 {
+        if let Some(spec) = api.get(rec.bytes()) {
+            base := trim_slash(prov_types::text_of(spec, "base_url").bytes());
+            return (rec, base);
+        }
+    }
+    for kind in ["chat-completions", "responses", "messages"] {
+        if let Some(spec) = api.get(kind.bytes()) {
+            base := trim_slash(prov_types::text_of(spec, "base_url").bytes());
+            return (kind.to_string(), base);
+        }
+    }
+    (rec, "".to_string())
+}
+
+// OpenCode Go (`go == true`) or OpenCode Zen (`go == false`) `GET /models` parser.
+// Keeps only `chat` models (or entries without `type`) with wire protocols Borg speaks
+// (`chat-completions`, `responses`, `messages`, or omitted).
+pub fn parse_opencode_models(body: &[u8], go: bool) -> ModelEntry[] {
+    mut entries := ModelEntry[];
+    let Some(doc) = prov_types::parse_json(body) else {
+        return entries;
+    };
+    let Some(data) = doc.get("data") else {
+        return entries;
+    };
+    let Some(arr) = data.as_array() else {
+        return entries;
+    };
+    prefix := if go { "opencode-go/" } else { "opencode/" };
+    provider := if go { "opencode-go" } else { "opencode" };
+    for model in arr {
+        kind := prov_types::text_of(model, "type").bytes().trim().text();
+        if (kind.len() > 0) && (kind != "chat") {
+            continue;
+        }
+        raw_id := prov_types::text_of(model, "id").bytes().trim().text();
+        if raw_id.len() == 0 {
+            continue;
+        }
+        (rec_api, base_url) := opencode_api_route(model);
+        if (rec_api.len() > 0) && (rec_api != "chat-completions") && (rec_api != "responses") && (rec_api != "messages") {
+            continue;
+        }
+        mut label := prov_types::text_of(model, "name").bytes().trim().text();
+        if label.len() == 0 {
+            label = raw_id.bytes().text();
+        }
+        mut ctx := prov_types::uint_of(model, "context_length") ?? 0;
+        if ctx == 0 {
+            if let Some(lim) = model.get("limit") {
+                ctx = prov_types::uint_of(lim, "context") ?? 0;
+            }
+        }
+        img := parse_image_support(model);
+        free := raw_id.bytes().ends_with(b"-free") || (raw_id == "big-pickle") || opencode_is_zero_cost(model);
+        mut detail := if go { "OpenCode Go subscription".to_string() } else { "OpenCode".to_string() };
+        if free {
+            detail.append(" · free");
+        }
+        if ctx > 0 {
+            detail.append(" · ");
+            detail.append(&format_ctx(ctx));
+        }
+        if img == 0 {
+            detail.append(" · text-only");
+        }
+        (efforts, mandatory) := parse_reasoning(model);
+        entries.push(ModelEntry {
+            id: f"{prefix}{raw_id}",
+            provider: provider.to_string(),
+            label: label,
+            detail: detail,
+            context_window: ctx,
+            efforts: efforts,
+            reasoning_mandatory: mandatory,
+            supports_images: img,
+            recommended_api: if rec_api.len() > 0 { rec_api } else { "chat-completions".to_string() },
+            api_base_url: base_url,
+            free: free
+        });
+    }
+    sort_and_dedup(&mut entries);
+    entries
+}
+
+pub fn default_mistral_vibe_models() -> ModelEntry[] {
+    mut out := ModelEntry[];
+    out.push(ModelEntry {
+        id: "mistral-vibe/mistral-large-4-0".to_string(),
+        provider: "mistral-vibe".to_string(),
+        label: "Mistral Large 4".to_string(),
+        detail: "1M context · Mistral Vibe subscription".to_string(),
+        context_window: 1048576,
+        efforts: string["low".to_string(), "medium".to_string(), "high".to_string()],
+        reasoning_mandatory: true,
+        supports_images: 1,
+        recommended_api: "chat-completions".to_string(),
+        api_base_url: "https://api.mistral.ai/v1".to_string(),
+        free: false
+    });
+    out.push(ModelEntry {
+        id: "mistral-vibe/mistral-vibe-cli-latest".to_string(),
+        provider: "mistral-vibe".to_string(),
+        label: "Mistral Medium 3.5 (Vibe CLI)".to_string(),
+        detail: "262k context · Mistral Vibe subscription".to_string(),
+        context_window: 262144,
+        efforts: string["none".to_string(), "high".to_string()],
+        reasoning_mandatory: false,
+        supports_images: 1,
+        recommended_api: "chat-completions".to_string(),
+        api_base_url: "https://api.mistral.ai/v1".to_string(),
+        free: false
+    });
+    out
+}
+
+// Mistral Vibe `GET /v1/model-catalog?surface=vibe-code` parser, merged with the built-in Vibe models.
+pub fn parse_mistral_vibe_catalog(body: &[u8]) -> ModelEntry[] {
+    mut entries := default_mistral_vibe_models();
+    let Some(doc) = prov_types::parse_json(body) else {
+        return entries;
+    };
+    let Some(models) = doc.get("models") else {
+        return entries;
+    };
+    let Some(arr) = models.as_array() else {
+        return entries;
+    };
+    for m in arr {
+        raw_id := prov_types::text_of(m, "id").bytes().trim().text();
+        if raw_id.len() == 0 {
+            continue;
+        }
+        if let Some(caps) = m.get("capabilities") {
+            if let Some(cc) = caps.get("completion_chat") {
+                if !(cc.as_bool() ?? true) {
+                    continue;
+                }
+            }
+        }
+        full_id := if raw_id.starts_with("mistral-vibe/") { raw_id.bytes().text() } else { f"mistral-vibe/{raw_id}" };
+        mut label := prov_types::text_of(m, "label").bytes().trim().text();
+        if label.len() == 0 {
+            label = raw_id.bytes().text();
+        }
+        ctx := prov_types::uint_of(m, "max_context_length") ?? 0;
+        desc := prov_types::text_of(m, "description");
+        mut efforts := string[];
+        if let Some(params) = m.get("parameters") {
+            efforts = parse_string_list(params, b"reasoning");
+        }
+        mut img: i8 = -1;
+        if let Some(caps) = m.get("capabilities") {
+            if let Some(vis) = caps.get("vision") {
+                if let Some(b) = vis.as_bool() {
+                    img = if b { 1 } else { 0 };
+                }
+            }
+        }
+        mut found := false;
+        for i in entries.len() {
+            if entries[i].id == full_id {
+                entries[i].label = label.bytes().text();
+                if ctx > 0 {
+                    entries[i].context_window = ctx;
+                }
+                if desc.len() > 0 {
+                    entries[i].detail = join_detail(entries[i].context_window, desc.bytes());
+                }
+                if efforts.len() > 0 {
+                    entries[i].efforts = clone_strings(&efforts);
+                }
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            entries.push(ModelEntry {
+                id: full_id,
+                provider: "mistral-vibe".to_string(),
+                label: label,
+                detail: join_detail(ctx, desc.bytes()),
+                context_window: ctx,
+                efforts: efforts,
+                reasoning_mandatory: false,
+                supports_images: img,
+                recommended_api: "chat-completions".to_string(),
+                api_base_url: "https://api.mistral.ai/v1".to_string(),
+                free: false
+            });
+        }
+    }
+    entries
+}
+
+// ---- JSON serialization & disk cache ---------------------------------------------------------
+
+pub fn entry_to_json(e: &ModelEntry) -> json::Value {
+    mut o := prov_types::JsonObject::new();
+    o.str("id", &e.id);
+    o.str("provider", &e.provider);
+    o.str("label", &e.label);
+    o.str("detail", &e.detail);
+    if e.context_window > 0 {
+        o.set("context_window", prov_types::jint(e.context_window));
+    }
+    if e.efforts.len() > 0 {
+        mut ef := json::Value[];
+        for s in &e.efforts {
+            ef.push(.Str(s.bytes().text()));
+        }
+        o.set("supported_efforts", .Array(ef));
+    }
+    if e.reasoning_mandatory {
+        o.set("reasoning_mandatory", .Bool(true));
+    }
+    if e.supports_images >= 0 {
+        o.set("supports_images", .Bool(e.supports_images == 1));
+    }
+    if e.recommended_api.len() > 0 {
+        o.str("recommended_api", &e.recommended_api);
+    }
+    if e.api_base_url.len() > 0 {
+        o.str("api_base_url", &e.api_base_url);
+    }
+    if e.free {
+        o.set("free", .Bool(true));
+    }
+    o.value()
+}
+
+pub fn entry_from_json(v: &json::Value) -> ModelEntry? {
+    id := prov_types::text_of(v, "id").bytes().trim().text();
+    provider := prov_types::text_of(v, "provider").bytes().trim().text();
+    if (id.len() == 0) || (provider.len() == 0) {
+        return None;
+    }
+    mut label := prov_types::text_of(v, "label").bytes().trim().text();
+    if label.len() == 0 {
+        label = id.bytes().text();
+    }
+    mut img: i8 = -1;
+    if let Some(si) = v.get("supports_images") {
+        if let Some(b) = si.as_bool() {
+            img = if b { 1 } else { 0 };
+        }
+    }
+    Some(ModelEntry {
+        id: id,
+        provider: provider,
+        label: label,
+        detail: prov_types::text_of(v, "detail"),
+        context_window: prov_types::uint_of(v, "context_window") ?? 0,
+        efforts: parse_string_list(v, b"supported_efforts"),
+        reasoning_mandatory: match v.get("reasoning_mandatory") { Some(b) => b.as_bool() ?? false, None => false },
+        supports_images: img,
+        recommended_api: prov_types::text_of(v, "recommended_api"),
+        api_base_url: prov_types::text_of(v, "api_base_url"),
+        free: match v.get("free") { Some(b) => b.as_bool() ?? false, None => false }
+    })
+}
+
+pub fn entries_to_json(entries: &ModelEntry[]) -> json::Value {
+    mut arr := json::Value[];
+    for e in entries {
+        arr.push(entry_to_json(e));
+    }
+    .Array(arr)
+}
+
+pub fn load_cache(path: &[u8]) -> (u64, ModelEntry[]) {
+    mut out := ModelEntry[];
+    raw := fs::read(path) ?? return (0, out);
+    let Some(doc) = prov_types::parse_json(&raw) else {
+        return (0, out);
+    };
+    fetched_ms := prov_types::uint_of(&doc, "fetched_ms") ?? 0;
+    if let Some(arr_v) = doc.get("entries") {
+        if let Some(arr) = arr_v.as_array() {
+            for item in arr {
+                if let Some(e) = entry_from_json(item) {
+                    out.push(e);
+                }
+            }
+        }
+    }
+    (fetched_ms, out)
+}
+
+pub fn save_cache(path: &[u8], fetched_ms: u64, entries: &ModelEntry[]) {
+    mut o := prov_types::JsonObject::new();
+    o.set("fetched_ms", prov_types::jint(fetched_ms));
+    o.set("entries", entries_to_json(entries));
+    text := json::to_text(&o.value());
+    fs::write(path, text.bytes()) ?? ();
+}
+
+// ---- Live HTTP fetchers ----------------------------------------------------------------------
+
+fn fetch_get(url: &[u8], api_key: &[u8]) -> u8[]? {
+    mut headers := prov_types::Header[];
+    headers.push(prov_types::Header { name: "Accept".to_string(), value: "application/json".to_string() });
+    headers.push(prov_types::Header { name: "User-Agent".to_string(), value: "BorgAgent/0.25".to_string() });
+    if api_key.trim().len() > 0 {
+        headers.push(prov_types::Header { name: "Authorization".to_string(), value: f"Bearer {api_key.trim().text()}" });
+    }
+    req := prov_types::HttpRequest {
+        method: "GET".to_string(),
+        url: url.text(),
+        headers: headers,
+        body: "".to_string()
+    };
+    mut limits := prov_router::default_limits();
+    limits.connect_timeout_ms = 5000;
+    limits.read_timeout_ms = 10000;
+    limits.max_body = 8388608;
+    mut conn := match prov_router::send(&req, &limits) {
+        c: prov_router::Connection => c,
+        e: prov_router::NetError => { return None; }
+    };
+    status := conn.status();
+    body := match conn.read_body() {
+        b: u8[] => b,
+        e: prov_router::NetError => {
+            conn.close();
+            return None;
+        }
+    };
+    conn.close();
+    if (status < 200) || (status > 299) {
+        return None;
+    }
+    Some(body)
+}
+
+pub fn fetch_openrouter(api_key: &[u8], base_override: &[u8], test_base: &[u8]) -> ModelEntry[]? {
+    base := if base_override.trim().len() > 0 { trim_slash(base_override) } else { OPENROUTER_DEFAULT_BASE.to_string() };
+    url := prov_router::rebase_url(f"{base}/models".bytes(), test_base);
+    body := fetch_get(url.bytes(), api_key)?;
+    entries := parse_openrouter_models(&body);
+    if entries.len() == 0 {
+        return None;
+    }
+    Some(entries)
+}
+
+pub fn fetch_vercel(api_key: &[u8], base_override: &[u8], test_base: &[u8]) -> ModelEntry[]? {
+    base := if base_override.trim().len() > 0 { trim_slash(base_override) } else { VERCEL_DEFAULT_BASE.to_string() };
+    url := prov_router::rebase_url(f"{base}/models".bytes(), test_base);
+    body := fetch_get(url.bytes(), api_key)?;
+    entries := parse_vercel_models(&body);
+    if entries.len() == 0 {
+        return None;
+    }
+    Some(entries)
+}
+
+pub fn fetch_opencode_go(test_base: &[u8]) -> ModelEntry[]? {
+    url := prov_router::rebase_url(OPENCODE_GO_CATALOG_URL.bytes(), test_base);
+    body := fetch_get(url.bytes(), b"")?;
+    entries := parse_opencode_models(&body, true);
+    if entries.len() == 0 {
+        return None;
+    }
+    Some(entries)
+}
+
+pub fn fetch_opencode_zen(test_base: &[u8]) -> ModelEntry[]? {
+    url := prov_router::rebase_url(OPENCODE_ZEN_CATALOG_URL.bytes(), test_base);
+    body := fetch_get(url.bytes(), b"")?;
+    entries := parse_opencode_models(&body, false);
+    if entries.len() == 0 {
+        return None;
+    }
+    Some(entries)
+}
+
+pub fn fetch_mistral_vibe(api_key: &[u8], test_base: &[u8]) -> ModelEntry[]? {
+    if api_key.trim().len() == 0 {
+        return None;
+    }
+    url := prov_router::rebase_url(MISTRAL_VIBE_CATALOG_URL.bytes(), test_base);
+    body := fetch_get(url.bytes(), api_key)?;
+    Some(parse_mistral_vibe_catalog(&body))
+}

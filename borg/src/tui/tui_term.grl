@@ -987,11 +987,33 @@ fn parse_one(s: &[u8], out: &mut TermEvent[]) -> u64 {
         if s.len() < 3 {
             return 0;
         }
-        code := ss3_key(s[2]) ?? KeyCode::Unknown(s[2].u32());
+        // rxvt sends ESC O a/b/c/d for Ctrl+Up/Down/Right/Left.
+        b2 := s[2];
+        if (b2 >= 97) && (b2 <= 100) {
+            code := ss3_key(b2 - 32) ?? KeyCode::Unknown(b2.u32());
+            out.push(.Key(key(code, MOD_CTRL)));
+            return 3;
+        }
+        code := ss3_key(b2) ?? KeyCode::Unknown(b2.u32());
         out.push(.Key(key(code, 0)));
         return 3;
     }
     if c == 27 {
+        // ESC ESC [ ... : Alt+CSI key (emitted by macOS/iTerm/tmux for Alt+Arrow).
+        if (s.len() >= 3) && (s[2] == 91) {
+            used := parse_csi(s[1..s.len()], out);
+            if used == 0 {
+                return 0;
+            }
+            if (used != PASTE_START) && (out.len() > 0) {
+                last := out.len() - 1;
+                match &mut out[last] {
+                    .Key(k) => { k.mods = k.mods | MOD_ALT; },
+                    _ => {}
+                }
+                return used + 1;
+            }
+        }
         out.push(.Key(key(.Esc, 0)));
         return 1;
     }
@@ -1161,7 +1183,7 @@ fn parse_csi(s: &[u8], out: &mut TermEvent[]) -> u64 {
     }
     match csi_letter_key(fin) {
         Some(code) => {
-            mut k := mods_of(&ps, 1);
+            mut k := if (ps.len() == 1) && (ps[0].v[0] >= 2) { mods_of(&ps, 0) } else { mods_of(&ps, 1) };
             k.code = code;
             out.push(.Key(k));
         },

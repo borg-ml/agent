@@ -947,6 +947,19 @@ pub fn build_chat_body(req: &prov_types::TurnRequest, route: &ChatRoute) -> json
     mut model := req.model.text();
     if (route.lane.u8() == ChatLane::OpenCodeGo.u8()) && model.starts_with("opencode-go/") {
         model = model["opencode-go/".len()..].text();
+    } else if model.starts_with("opencode/") && ((route.lane.u8() == ChatLane::OpenCodeGo.u8()) || (route.lane.u8() == ChatLane::Generic.u8())) {
+        model = model["opencode/".len()..].text();
+    } else if (route.lane.u8() == ChatLane::OpenRouter.u8()) && model.starts_with("openrouter/") {
+        rest := model["openrouter/".len()..].text();
+        if rest.bytes().find(b"/").is_some() {
+            model = rest;
+        }
+    } else if (route.lane.u8() == ChatLane::Vercel.u8()) && model.starts_with("vercel/") {
+        model = model["vercel/".len()..].text();
+    } else if mistral && model.starts_with("mistral-vibe/") {
+        model = model["mistral-vibe/".len()..].text();
+    } else if mistral && model.starts_with("mistral/") {
+        model = model["mistral/".len()..].text();
     }
     mut body := prov_types::JsonObject::new();
     body.str("model", &model);
@@ -972,10 +985,24 @@ pub fn build_chat_body(req: &prov_types::TurnRequest, route: &ChatRoute) -> json
         body.set("tools", .Array(tools));
     }
     if mistral {
-        // Mistral Vibe: usage arrives without stream_options; its non-thinking mode until Borg
-        // replays Mistral's signed thinking blocks.
+        // Mistral Vibe: usage arrives without stream_options. Mistral Large 4 requires
+        // reasoning_effort in {low, medium, high}; mistral-vibe-cli-latest uses non-thinking mode
+        // until Borg replays Mistral's signed thinking blocks.
         body.set("temperature", .Float(1.0));
-        body.str("reasoning_effort", "none");
+        ml := model.bytes().trim().to_lower();
+        if ml.starts_with(b"mistral-large-4") {
+            eff := req.thinking.effort.bytes().trim().to_lower();
+            wire_eff := if eff == b"low" {
+                "low"
+            } else if eff == b"medium" {
+                "medium"
+            } else {
+                "high"
+            };
+            body.str("reasoning_effort", wire_eff.bytes());
+        } else {
+            body.str("reasoning_effort", "none");
+        }
         if req.tools.len() > 0 {
             body.set("parallel_tool_calls", .Bool(true));
         }

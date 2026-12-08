@@ -17,6 +17,7 @@ use prov_acp;
 use prov_auth;
 use prov_router;
 use prov_login;
+use prov_catalog;
 use ultrathink;
 
 struct Suite {
@@ -444,8 +445,8 @@ fn lanes_suite(t: &mut Suite) {
     }
     t.eq(
         &ids,
-        "claude openai google opencode glm kimi qwen openrouter vercel grok muse ",
-        "lanes: the eleven ids"
+        "claude openai google opencode glm kimi qwen openrouter vercel grok muse mistral-vibe ",
+        "lanes: the twelve ids"
     );
     t.check(prov_auth::parse_lane("opencode-go")! == .OpenCode, "lanes: opencode-go alias");
     t.eq(
@@ -533,7 +534,8 @@ fn lanes_suite(t: &mut Suite) {
         "views: a subscription key routes its plan"
     );
     t.eq(&member(&lane_view(&views, "grok"), "signs_in"), "true", "views: grok signs in");
-    t.check(views.len() == 11, "views: every lane");
+    t.eq(&member(&lane_view(&views, "mistral-vibe"), "signs_in"), "true", "views: mistral-vibe signs in");
+    t.check(views.len() == 12, "views: every lane");
 
     mut secure := env_for(&home);
     secure.set("CLAUDE_SECURESTORAGE_CONFIG_DIR", &f"{home}/secure");
@@ -600,6 +602,7 @@ fn stub_script() -> string {
     s.append("from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n");
     s.append("seen = []\n");
     s.append("device = [0]\n");
+    s.append("vibe = [0]\n");
     s.append("def jwt(acct):\n");
     s.append(
         "    claims = {'exp': 4102444800, 'https://api.openai.com/auth': {'chatgpt_account_id': acct, 'chatgpt_plan_type': 'pro'}}\n"
@@ -663,6 +666,18 @@ fn stub_script() -> string {
     );
     s.append("        if p == '/backend-api/wham/usage':\n");
     s.append("            return self.reply(200, {'plan_type': 'pro'})\n");
+    s.append("        if p == '/api/vibe/sign-in':\n");
+    s.append("            u = 'http://127.0.0.1:%d' % self.server.server_address[1]\n");
+    s.append("            return self.reply(200, {'process_id': 'vibe-p1', 'sign_in_url': u + '/vibe/authorize', 'poll_url': u + '/api/vibe/sign-in/poll/vibe-p1'})\n");
+    s.append("        if p == '/api/vibe/sign-in/poll/vibe-p1':\n");
+    s.append("            vibe[0] += 1\n");
+    s.append("            if vibe[0] == 1:\n");
+    s.append("                return self.reply(200, {'status': 'pending'})\n");
+    s.append("            return self.reply(200, {'status': 'completed', 'exchange_token': 'ex-vibe-tok'})\n");
+    s.append("        if p == '/api/vibe/sign-in/vibe-p1/exchange':\n");
+    s.append("            return self.reply(200, {'api_key': 'sk-vibe-exchanged'})\n");
+    s.append("        if p == '/api/vibe/whoami':\n");
+    s.append("            return self.reply(200, {'plan_name': 'Le Chat Pro', 'email': 'u@example.com'})\n");
     s.append("        self.reply(404, {})\n");
     s.append("server = ThreadingHTTPServer(('127.0.0.1', 0), H)\n");
     s.append(
@@ -1025,6 +1040,31 @@ fn login_suite(t: &mut Suite) {
         "usage: codex"
     );
 
+    // Mistral Vibe browser PKCE sign-in into a named subscription account.
+    vibe_start := first_status(&mgr.start("mistral-vibe", "team", now)!);
+    t.check(
+        vibe_start.url.ends_with("/vibe/authorize") && !vibe_start.accepts_code,
+        "mistral-vibe login: sign_in_url shown"
+    );
+    t.eq(&outcome(&mgr.poll(now)), "", "mistral-vibe login: waits for interval");
+    t.eq(&outcome(&mgr.poll(now + 3000)), "", "mistral-vibe login: pending poll");
+    t.eq(
+        &outcome(&mgr.poll(now + 6000)),
+        "connected:Connected Mistral Vibe subscription account team. Saved API credentials were kept.",
+        "mistral-vibe login: exchanged and saved"
+    );
+    after_vibe := prov_auth::AuthManager::load(env_for(&home))!;
+    t.eq(
+        &after_vibe.lane_key("mistral_vibe").0,
+        "sk-vibe-exchanged",
+        "mistral-vibe login: subscription key stored"
+    );
+    t.eq(
+        &member(&prov_login::fetch_mistral_vibe_whoami("sk-vibe-exchanged", &base)!, "plan_name"),
+        "Le Chat Pro",
+        "usage: mistral-vibe whoami"
+    );
+
     requests := seen(&base);
     // The last token call is the refresh; the login's exchange came before it.
     refresh := request_at(&requests, "/v1/oauth/token");
@@ -1081,6 +1121,21 @@ fn login_suite(t: &mut Suite) {
         "acct-work",
         "usage: codex account header"
     );
+    mut vibe_init := json::Value::Null;
+    for i in requests.len() {
+        if let Some(r) = requests.at(i) {
+            if member(r, "path") == "/api/vibe/sign-in" {
+                vibe_init = prov_types::parse_json(member(r, "body").bytes()) ?? json::Value::Null;
+            }
+        }
+    }
+    vibe_ex := prov_types::parse_json(member(&request_at(&requests, "/api/vibe/sign-in/vibe-p1/exchange"), "body").bytes()) ?? json::Value::Null;
+    t.check(
+        (member(&vibe_init, "code_challenge_method") == "S256")
+            && (member(&vibe_ex, "exchange_token") == "ex-vibe-tok")
+            && (prov_login::pkce_challenge(member(&vibe_ex, "code_verifier").bytes()) == member(&vibe_init, "code_challenge")),
+        "mistral-vibe login: PKCE verifier matches challenge"
+    );
     t.check(stub.close(5000) == 0, "stub: exits on stdin EOF");
     fs::remove_dir_all(&home);
 }
@@ -1096,6 +1151,68 @@ fn code_of_value(r: prov_auth::AuthError!json::Value) -> string {
     }
 }
 
+fn catalog_and_vibe_suite(t: &mut Suite) {
+    // 1. OpenRouter catalog parser: preserves context, efforts, image support, dedups, adds openrouter/auto.
+    or_raw := "{\"data\":[{\"id\":\"anthropic/claude-sonnet-4\",\"name\":\"Anthropic: Claude Sonnet 4\",\"context_length\":200000,\"description\":\"Balanced coding model\",\"reasoning\":{\"mandatory\":false,\"supported_efforts\":[\"high\",\"medium\",\"low\"]},\"architecture\":{\"input_modalities\":[\"text\",\"image\"]}},{\"id\":\"anthropic/claude-sonnet-4\",\"name\":\"Duplicate\"}]}";
+    or_entries := prov_catalog::parse_openrouter_models(or_raw.bytes());
+    t.check(or_entries.len() == 2, "catalog: openrouter dedups and keeps openrouter/auto");
+    t.eq(or_entries[0].id.bytes(), "openrouter/auto", "catalog: openrouter/auto first");
+    t.eq(or_entries[1].id.bytes(), "anthropic/claude-sonnet-4", "catalog: openrouter model id");
+    t.eq(or_entries[1].provider.bytes(), "openrouter", "catalog: openrouter provider");
+    t.check((or_entries[1].context_window == 200000) && (or_entries[1].efforts.len() == 3) && (or_entries[1].supports_images == 1), "catalog: openrouter facts");
+
+    // 2. Vercel AI Gateway parser: keeps only language models, filters embedding/video/image.
+    vc_raw := "{\"data\":[{\"id\":\"openai/gpt-6-astra\",\"name\":\"GPT-6 Astra\",\"type\":\"language\",\"context_window\":400000},{\"id\":\"alibaba/qwen-embed\",\"name\":\"Embed\",\"type\":\"embedding\"},{\"id\":\"openai/sora-2\",\"name\":\"Sora 2\",\"type\":\"video\"}]}";
+    vc_entries := prov_catalog::parse_vercel_models(vc_raw.bytes());
+    t.check((vc_entries.len() == 1) && (vc_entries[0].id == "openai/gpt-6-astra") && (vc_entries[0].provider == "vercel"), "catalog: vercel keeps only language models");
+
+    // 3. OpenCode Go & Zen parsers: prefixes opencode-go/ vs opencode/, extracts wire route & free flag, filters non-chat.
+    go_raw := "{\"data\":[{\"id\":\"glm-5.3\",\"name\":\"GLM-5.3\",\"type\":\"chat\",\"recommended_api\":\"chat-completions\",\"api\":{\"chat-completions\":{\"base_url\":\"https://opencode.ai/inference/go/openai/v1/\"}},\"modalities\":{\"input\":[\"text\"]}},{\"id\":\"gpt-6-luna\",\"name\":\"GPT-6 Luna\",\"type\":\"chat\",\"recommended_api\":\"responses\",\"api\":{\"responses\":{\"base_url\":\"https://opencode.ai/inference/go/openai/v1\"}}},{\"id\":\"claude-haiku-5-5\",\"name\":\"Claude Haiku 5.5\",\"type\":\"chat\",\"recommended_api\":\"messages\",\"api\":{\"messages\":{\"base_url\":\"https://opencode.ai/inference/go/anthropic/v1\"}}},{\"id\":\"text-embedding-3-small\",\"type\":\"embedding\"}]}";
+    go_entries := prov_catalog::parse_opencode_models(go_raw.bytes(), true);
+    t.check(go_entries.len() == 3, "catalog: opencode-go filters embedding and keeps chat routes");
+    mut found_resp := false;
+    mut found_msg := false;
+    mut found_text_only := false;
+    for e in &go_entries {
+        if (e.id == "opencode-go/gpt-6-luna") && (e.recommended_api == "responses") && (e.api_base_url == "https://opencode.ai/inference/go/openai/v1") {
+            found_resp = true;
+        }
+        if (e.id == "opencode-go/claude-haiku-5-5") && (e.recommended_api == "messages") {
+            found_msg = true;
+        }
+        if (e.id == "opencode-go/glm-5.3") && (e.supports_images == 0) {
+            found_text_only = true;
+        }
+    }
+    t.check(found_resp && found_msg && found_text_only, "catalog: opencode-go wire routes & modalities");
+
+    zen_raw := "{\"data\":[{\"id\":\"big-pickle\",\"name\":\"Big Pickle\",\"type\":\"chat\",\"recommended_api\":\"chat-completions\",\"cost\":{\"text\":{\"input\":{\"price\":0},\"output\":{\"price\":0}}}},{\"id\":\"jev-1.13\",\"type\":\"decision\",\"recommended_api\":\"systemone\"}]}";
+    zen_entries := prov_catalog::parse_opencode_models(zen_raw.bytes(), false);
+    t.check((zen_entries.len() == 1) && (zen_entries[0].id == "opencode/big-pickle") && (zen_entries[0].provider == "opencode") && zen_entries[0].free, "catalog: opencode zen parses free chat model & drops decision");
+
+    // 4. Mistral Vibe defaults & catalog merge + wire reasoning_effort for Large 4 vs Vibe CLI.
+    mv_entries := prov_catalog::parse_mistral_vibe_catalog("{\"models\":[{\"id\":\"devstral-2\",\"label\":\"Devstral 2\",\"max_context_length\":262144,\"capabilities\":{\"completion_chat\":true,\"vision\":false}}]}".bytes());
+    t.check(mv_entries.len() == 3, "catalog: mistral-vibe merges live models with defaults");
+    mv_route := prov_openai::chat_route(.Mistral, "https://api.mistral.ai/v1", "k", string[]);
+    mv_l4_req := request("mistral-vibe/mistral-large-4-0", prov_router::thinking_for("mistral-vibe", "mistral-vibe/mistral-large-4-0", "medium"));
+    mv_l4_body := prov_openai::build_chat_body(&mv_l4_req, &mv_route);
+    t.eq(&member(&mv_l4_body, "model"), "mistral-large-4-0", "mistral-vibe: strips prefix on wire");
+    t.eq(&member(&mv_l4_body, "reasoning_effort"), "medium", "mistral-vibe: Large 4 sends requested reasoning_effort");
+    mv_cli_req := request("mistral-vibe/mistral-vibe-cli-latest", prov_router::thinking_for("mistral-vibe", "mistral-vibe/mistral-vibe-cli-latest", "high"));
+    mv_cli_body := prov_openai::build_chat_body(&mv_cli_req, &mv_route);
+    t.eq(&member(&mv_cli_body, "model"), "mistral-vibe-cli-latest", "mistral-vibe: vibe-cli strips prefix");
+    t.eq(&member(&mv_cli_body, "reasoning_effort"), "none", "mistral-vibe: vibe-cli-latest keeps non-thinking mode");
+
+    // 5. Mistral Vibe subscription isolation: never reads MISTRAL_API_KEY, only BORG_MISTRAL_VIBE_KEY / Vibe store.
+    home := scratch_home("vibe-iso");
+    mut env := env_for(&home);
+    env.set("MISTRAL_API_KEY", "sk-payg-studio");
+    mut auth := prov_auth::AuthManager::load(env)!;
+    t.eq(&auth.lane_key("mistral_vibe").0, "", "mistral-vibe: ignores pay-as-you-go MISTRAL_API_KEY");
+    auth.add_key_account(.MistralVibe, .Subscription, "default", "sk-vibe-sub")!;
+    t.eq(&auth.lane_key("mistral_vibe").0, "sk-vibe-sub", "mistral-vibe: reads stored Vibe subscription key");
+}
+
 fn main() -> u64 {
     mut t := Suite { passed: 0, failed: 0 };
     ultrathink_suite(&mut t);
@@ -1106,6 +1223,7 @@ fn main() -> u64 {
     child_suite(&mut t);
     pkce_suite(&mut t);
     login_suite(&mut t);
+    catalog_and_vibe_suite(&mut t);
     println(f"providers_thinking_login_test: {t.passed} passed, {t.failed} failed");
     if t.failed > 0 {
         return 1;

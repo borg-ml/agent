@@ -494,6 +494,15 @@ pub struct RunUi {
     pub follow: bool
 }
 
+// One dynamic catalog model reported by borgd (OpenRouter, Vercel AI Gateway, OpenCode Go,
+// OpenCode, Mistral Vibe).
+pub struct CatalogModel {
+    pub id: u8[],
+    pub provider: u8[],
+    pub label: u8[],
+    pub detail: u8[]
+}
+
 // Everything the widgets draw besides `TuiState`.
 pub struct Model {
     pub header: Header,
@@ -504,6 +513,8 @@ pub struct Model {
     pub pairing: PairingView,
     pub sessions: SessionRow[],
     pub models: u8[][],
+    pub catalog_models: CatalogModel[],
+    pub catalog_fetched_ms: u64,
     pub checkpoints: u64[],
     pub notice: u8[],
     pub notice_warn: bool,
@@ -598,6 +609,8 @@ impl Model {
             pairing: PairingView::empty(),
             sessions: SessionRow[],
             models: u8[][],
+            catalog_models: CatalogModel[],
+            catalog_fetched_ms: 0,
             checkpoints: u64[],
             notice: u8[],
             notice_warn: false,
@@ -1615,10 +1628,17 @@ fn billing_for_active(m: &Model, model: &[u8]) -> u8[] {
             prov = "muse".bytes().copy();
         } else if ml.starts_with("openrouter/") {
             prov = "openrouter".bytes().copy();
+        } else if ml.starts_with("vercel/") {
+            prov = "vercel".bytes().copy();
+        } else if ml.starts_with("mistral-vibe/") || ml.starts_with("mistral-vibe-cli") || ml.starts_with("mistral-large-4") {
+            prov = "mistral-vibe".bytes().copy();
         }
     }
     if ml.starts_with("opencode-go/") {
         return "Go sub".bytes().copy();
+    }
+    if (prov == "opencode") && !ml.starts_with("opencode-go/") {
+        return "OpenCode".bytes().copy();
     }
     mut lane: u64 = 99;
     if (prov == "claude") || (prov == "anthropic") {
@@ -1643,6 +1663,8 @@ fn billing_for_active(m: &Model, model: &[u8]) -> u8[] {
         lane = tui_settings::LANE_GROK;
     } else if prov == "muse" {
         lane = tui_settings::LANE_MUSE;
+    } else if (prov == "mistral-vibe") || (prov == "mistral") {
+        lane = tui_settings::LANE_MISTRAL_VIBE;
     }
     if lane < v.lanes.len() {
         for a in &v.lanes[lane].accounts {
@@ -1659,6 +1681,7 @@ fn billing_for_active(m: &Model, model: &[u8]) -> u8[] {
                 if lane == tui_settings::LANE_QWEN { return "Qwen sub".bytes().copy(); }
                 if lane == tui_settings::LANE_GROK { return "Grok sub".bytes().copy(); }
                 if lane == tui_settings::LANE_MUSE { return "Muse sub".bytes().copy(); }
+                if lane == tui_settings::LANE_MISTRAL_VIBE { return "Vibe sub".bytes().copy(); }
                 return "API key".bytes().copy();
             }
         }
