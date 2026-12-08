@@ -1822,5 +1822,134 @@ class BorgCaptureLiveTest(LiveCase):
         self.assertNotEqual(rdict.returncode, 0)
         self.assertIn("not ready", rdict.stderr.lower())
 
+class SelfUpdateTest(LiveCase):
+    """11: borgd self-updates in place via execv when idle and defers while a turn is running."""
+
+    def test_borgd_self_updates_when_idle_and_defers_active_turn(self):
+        import http.server
+        import shutil
+        import threading
+
+        gate = threading.Event()
+        turn_started = threading.Event()
+
+        class GatedHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, *a):
+                pass
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                if n:
+                    self.rfile.read(n)
+                turn_started.set()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                def ev(name, obj):
+                    return (f"event: {name}\ndata: {json.dumps(obj)}\n\n").encode()
+                self.wfile.write(ev("message_start", {"type": "message_start", "message": {"id": "m1", "role": "assistant", "content": [], "model": "claude-opus-5-5", "usage": {"input_tokens": 5, "output_tokens": 1}}}))
+                self.wfile.write(ev("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}))
+                self.wfile.write(ev("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Streaming "}}))
+                self.wfile.flush()
+                gate.wait(timeout=10.0)
+                self.wfile.write(ev("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "complete."}}))
+                self.wfile.write(ev("content_block_stop", {"type": "content_block_stop", "index": 0}))
+                self.wfile.write(ev("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 3}}))
+                self.wfile.write(ev("message_stop", {"type": "message_stop"}))
+                self.wfile.flush()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GatedHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        live_bin = bin_dir / "borgd"
+        raw_bin = (BIN_DIR / "borgd").read_bytes()
+
+        def atomic_install(marker: bytes) -> int:
+            staging = bin_dir / f"borgd.new.{time.time_ns()}"
+            staging.write_bytes(raw_bin + marker)
+            os.chmod(staging, 0o755)
+            os.replace(staging, live_bin)
+            return os.stat(live_bin).st_ino
+
+        ino1 = atomic_install(b"")
+        env = dict(
+            self.env,
+            BORG_SELF_UPDATE_CHECK_MS="100",
+            BORG_SELF_UPDATE_DEBOUNCE_MS="150",
+        )
+        args = self.borgd_args(f"http://127.0.0.1:{port}")
+        args[0] = str(live_bin)
+        proc = self.spawn("borgd-self", args, env=env)
+        self.wait_log("borgd-self", "listening on")
+        pid = proc.pid
+        self.assertEqual(self.status()["pid"], pid)
+        self.assertEqual(os.stat(f"/proc/{pid}/exe").st_ino, ino1)
+
+        # 1. Idle binary replacement triggers in-place execv under the same PID and client reconnects.
+        c = self.local_engine("client.db")
+        c.start()
+        self.assertTrue(c.wait(c.ready, 15))
+
+        ino2 = atomic_install(b"\nBORG_SELF_UPDATE_V2\n")
+        self.assertNotEqual(ino2, ino1)
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            try:
+                if os.stat(f"/proc/{pid}/exe").st_ino == ino2:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.05)
+        self.assertEqual(proc.poll(), None, "borgd stayed alive in-place across execv")
+        self.assertEqual(os.stat(f"/proc/{pid}/exe").st_ino, ino2)
+        self.assertNotIn("(deleted)", os.readlink(f"/proc/{pid}/exe"))
+        deadline = time.monotonic() + 5.0
+        st = {}
+        while time.monotonic() < deadline:
+            st = self.status()
+            if st.get("pid") == pid:
+                break
+            time.sleep(0.05)
+        self.assertEqual(st.get("pid"), pid)
+        self.assertTrue(c.wait(c.ready, 15), "idle client auto-reconnected after borgd self-update")
+
+        # 2. Replacement during an active streaming turn defers until the turn finishes.
+        sid = c.create_session(str(self.root / "ws"), "claude", "claude-opus-5-5")
+        self.assertTrue(c.subscribe(sid))
+        c.send_prompt(sid, "hold this turn open")
+        self.assertTrue(c.wait(lambda: turn_started.is_set(), 10), "provider turn started")
+        self.assertTrue(c.wait(lambda: b"Streaming " in c.deltas(), 10), "first delta received")
+
+        ino3 = atomic_install(b"\nBORG_SELF_UPDATE_V3\n")
+        self.assertNotEqual(ino3, ino2)
+        time.sleep(0.6)
+        self.assertEqual(os.stat(f"/proc/{pid}/exe").st_ino, ino2, "must not self-update mid-turn")
+
+        gate.set()
+        self.assertTrue(c.wait(lambda: b"complete." in c.commits() or b"complete." in c.deltas(), 15))
+        ok, states = c.wait_turn_end(sid, 0)
+        self.assertTrue(ok, f"turn completed cleanly before self-update ({states})")
+
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            try:
+                if os.stat(f"/proc/{pid}/exe").st_ino == ino3:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.05)
+        self.assertEqual(proc.poll(), None)
+        self.assertEqual(os.stat(f"/proc/{pid}/exe").st_ino, ino3)
+        self.assertNotIn("(deleted)", os.readlink(f"/proc/{pid}/exe"))
+        self.release(c)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,7 @@ use env;
 use fs;
 use json;
 use process;
+use time;
 use ffi_sys;
 use ffi_crypto;
 use ffi_media;
@@ -22,6 +23,7 @@ extern "C" lib "c" as "sigemptyset" fn c_sigemptyset(set: CMutPtr) -> i32;
 extern "C" lib "c" as "sigaddset" fn c_sigaddset(set: CMutPtr, sig: i32) -> i32;
 extern "C" lib "c" as "pthread_sigmask" fn c_pthread_sigmask(how: i32, set: CPtr, old: CMutPtr) -> i32;
 extern "C" lib "c" as "signalfd" fn c_signalfd(fd: i32, set: CPtr, flags: i32) -> i32;
+extern "C" lib "c" as "execv" fn c_execv(path: CStr, argv: CPtr) -> i32;
 
 fn help() {
     v := rt_daemon::VERSION;
@@ -48,6 +50,7 @@ Usage:
       --push-url URL             relay whose /push/wake dispatches wakes
       --workspace DIR            default session working directory
       --no-local-provision       do not create the local device credentials
+      --no-self-update           do not re-exec when the borgd binary is replaced while idle
   borgd pair [--socket PATH] [--relay URL] [--ttl-secs N] [--json]
                                  a single-use pairing URI and its QR code
   borgd status [--socket PATH] [--json]
@@ -63,13 +66,14 @@ struct Cli {
     command: string,
     cfg: rt_daemon::DaemonConfig,
     json: bool,
+    no_self_update: bool,
     relay: string,
     ttl: u64,
     error: string
 }
 
 fn parse(args: &string[]) -> Cli {
-    mut cli := Cli { command: "start".to_string(), cfg: rt_daemon::default_config(), json: false, relay: "".to_string(), ttl: 0, error: "".to_string() };
+    mut cli := Cli { command: "start".to_string(), cfg: rt_daemon::default_config(), json: false, no_self_update: false, relay: "".to_string(), ttl: 0, error: "".to_string() };
     mut i: u64 = 0;
     if (args.len() > 0) && !args[0].starts_with("-") {
         cli.command = args[0].bytes().text();
@@ -129,6 +133,8 @@ fn parse(args: &string[]) -> Cli {
             cli.cfg.ephemeral_tls = true;
         } else if a == "--no-local-provision" {
             cli.cfg.no_local_provision = true;
+        } else if a == "--no-self-update" {
+            cli.no_self_update = true;
         } else if (a == "--help") || (a == "-h") {
             cli.command = "help".to_string();
         } else if (a == "--version") || (a == "-V") {
@@ -156,7 +162,89 @@ fn install_signals() -> i64 {
     fd.i64()
 }
 
-fn start(cli: Cli) -> u64 {
+fn resolve_self_exe(raw_argv: &string[]) -> string {
+    if (raw_argv.len() > 0) && raw_argv[0].starts_with("/") && fs::exists(raw_argv[0].bytes()) {
+        return raw_argv[0].bytes().text();
+    }
+    exe := process::executable();
+    suf := b" (deleted)";
+    if (exe.len() > suf.len()) && (exe[exe.len() - suf.len()..exe.len()] == suf) {
+        return exe[0..exe.len() - suf.len()].text();
+    }
+    exe.text()
+}
+
+fn env_disabled(name: &[u8]) -> bool {
+    let Some(v) = env::var(name) else {
+        return false;
+    };
+    t := v.bytes().trim().to_lower();
+    (t == b"1") || (t == b"true") || (t == b"yes")
+}
+
+fn env_u64(name: &[u8]) -> u64? {
+    let Some(v) = env::var(name) else {
+        return None;
+    };
+    net_tunnel::parse_dec(v.bytes().trim())
+}
+
+fn le64(out: &mut u8[], v: u64) {
+    for k in 8 {
+        out.push(((v >> (8 * k)) & 255).wrap_u8());
+    }
+}
+
+fn unmask_signals() {
+    mut empty := u8[0; 128];
+    unsafe {
+        c_sigemptyset(empty.cptr_mut());
+        c_pthread_sigmask(2, empty.cptr(), CMutPtr::null());
+    }
+}
+
+fn reexec(exe: &[u8], raw_argv: &string[]) {
+    path_c := rt_daemon::cz(exe);
+    mut strs := u8[][];
+    if raw_argv.len() == 0 {
+        strs.push(path_c.copy());
+    } else {
+        for a in raw_argv {
+            mut s := a.bytes().copy();
+            s.push(0);
+            strs.push(s);
+        }
+    }
+    mut ptrs := u8[];
+    unsafe {
+        for s in &strs {
+            le64(&mut ptrs, (&s[0]).ptr().addr() & 9223372036854775807);
+        }
+    }
+    le64(&mut ptrs, 0);
+    for attempt in 5 {
+        _ := attempt;
+        unsafe {
+            c_execv(path_c.cstr(), ptrs.cptr());
+        }
+        time::sleep_ms(100);
+    }
+}
+
+fn start(given: Cli, raw_argv: &string[]) -> u64 {
+    mut cli := given;
+    if !cli.no_self_update && !env_disabled(b"BORG_NO_SELF_UPDATE") {
+        cli.cfg.self_update_path = resolve_self_exe(raw_argv);
+        if let Some(ms) = env_u64(b"BORG_SELF_UPDATE_CHECK_MS") {
+            cli.cfg.self_update_check_ms = ms;
+        }
+        if let Some(ms) = env_u64(b"BORG_SELF_UPDATE_DEBOUNCE_MS") {
+            cli.cfg.self_update_debounce_ms = ms;
+            if ms == 0 {
+                cli.cfg.self_update_no_debounce = true;
+            }
+        }
+    }
     sigfd := install_signals();
     mut d := match rt_daemon::Daemon::start(cli.cfg) {
         x: rt_daemon::Daemon => x,
@@ -178,6 +266,15 @@ fn start(cli: Cli) -> u64 {
         unsafe {
             ffi_sys::borg_fd_close(sigfd);
         }
+    }
+    if d.update_ready {
+        exe := d.cfg.self_update_path.bytes().copy();
+        exe_text := exe.text();
+        println(f"borgd: binary updated on disk while idle; restarting {exe_text}");
+        unmask_signals();
+        reexec(&exe, raw_argv);
+        println(f"borgd: self-update execv failed for {exe_text}");
+        return 1;
     }
     0
 }
@@ -476,7 +573,7 @@ fn main() -> u64 {
         return doctor(&cli);
     }
     if cli.command == "start" {
-        return start(cli);
+        return start(cli, &all);
     }
     c := cli.command.bytes().text();
     println(f"borgd: unknown command {c} (see borgd --help)");

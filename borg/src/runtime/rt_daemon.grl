@@ -385,6 +385,14 @@ pub struct DaemonConfig {
     pub search_base: string,
     // A running borg-display control socket for computer_use ("" = start a private display).
     pub cua_socket: string,
+    // Executable path watched for idle self-update ("" = disabled).
+    pub self_update_path: string,
+    // How often to stat `self_update_path` (0 = default 2000 ms).
+    pub self_update_check_ms: u64,
+    // Quiet period after a changed executable is observed before execing it (0 = default 1000 ms;
+    // set `self_update_no_debounce = true` in tests for immediate handoff).
+    pub self_update_debounce_ms: u64,
+    pub self_update_no_debounce: bool,
     // Credential discovery variables (HOME, *_API_KEY ...) layered over the process environment.
     pub env: prov_types::Header[]
 }
@@ -482,6 +490,10 @@ pub fn default_config() -> DaemonConfig {
         permission: .FullAccess,
         search_base: "".to_string(),
         cua_socket: "".to_string(),
+        self_update_path: "".to_string(),
+        self_update_check_ms: 2000,
+        self_update_debounce_ms: 1000,
+        self_update_no_debounce: false,
         env: prov_types::Header[]
     }
 }
@@ -1647,7 +1659,20 @@ pub struct Daemon {
     // Cross-instance peers (empty when `<data_dir>/peers.db` cannot open; `peer_error` says why).
     peers: rt_peers::PeerManager[],
     peer_error: string,
-    peer_sync_ms: u64
+    peer_sync_ms: u64,
+    // Idle self-update watcher state (`update_ready` is set when `run()` stops to exec the new binary).
+    update_exe: string,
+    update_base_size: u64,
+    update_base_mtime_ms: i64,
+    update_base_hash: u8[],
+    update_seen_active: bool,
+    update_seen_size: u64,
+    update_seen_mtime_ms: i64,
+    update_seen_hash: u8[],
+    update_seen_since_ms: u64,
+    update_candidate_ready: bool,
+    update_next_check_ms: u64,
+    pub update_ready: bool
 }
 
 struct UsageEntry {
@@ -1775,6 +1800,7 @@ impl Daemon {
         net_tunnel::ignore_sigpipe();
         fc := load_file_config(&given)?;
         mut cfg := given;
+        explicit_provider := (cfg.provider.len() > 0) || (fc.provider.len() > 0);
         if cfg.provider.len() == 0 {
             cfg.provider = if fc.provider.len() > 0 { fc.provider.bytes().text() } else { "claude".to_string() };
         }
@@ -1788,6 +1814,12 @@ impl Daemon {
             } else {
                 "claude-opus-5-5".to_string()
             };
+        }
+        if !explicit_provider && (cfg.model.len() > 0) {
+            inferred := infer_provider_with_custom(&fc.borg.custom_providers, cfg.model.bytes());
+            if inferred.len() > 0 {
+                cfg.provider = inferred;
+            }
         }
         if fc.borg.prefs.permission_mode.len() > 0 {
             cfg.permission = permission_of(fc.borg.prefs.access_index(0));
@@ -1903,8 +1935,21 @@ impl Daemon {
             lsp_roots: string[],
             peers: rt_peers::PeerManager[],
             peer_error: "".to_string(),
-            peer_sync_ms: 0
+            peer_sync_ms: 0,
+            update_exe: "".to_string(),
+            update_base_size: 0,
+            update_base_mtime_ms: 0,
+            update_base_hash: u8[],
+            update_seen_active: false,
+            update_seen_size: 0,
+            update_seen_mtime_ms: 0,
+            update_seen_hash: u8[],
+            update_seen_since_ms: 0,
+            update_candidate_ready: false,
+            update_next_check_ms: 0,
+            update_ready: false
         };
+        d.init_self_update();
         match d.boot() {
             e: DaemonError => {
                 d.shutdown();
@@ -2391,11 +2436,17 @@ impl Daemon {
         if c.len() == 0 {
             c = self.cfg.workspace.bytes().copy();
         }
+        mut m := own(model);
         mut p := own(provider);
+        if (p.len() == 0) && (m.len() > 0) {
+            inferred := self.infer_provider_for_model(&m);
+            if inferred.len() > 0 {
+                p = inferred.bytes().copy();
+            }
+        }
         if p.len() == 0 {
             p = self.cfg.provider.bytes().copy();
         }
-        mut m := own(model);
         if m.len() == 0 {
             m = self.cfg.model.bytes().copy();
         }
@@ -2822,6 +2873,15 @@ impl Daemon {
         if self.pairings.len() > 0 {
             timeout = timeout.min(1000);
         }
+        if self.update_exe.len() > 0 {
+            now := mono_ms();
+            if self.update_candidate_ready {
+                timeout = timeout.min(100);
+            } else {
+                wait := if self.update_next_check_ms > now { self.update_next_check_ms - now } else { 0 };
+                timeout = timeout.min(wait);
+            }
+        }
         revents := net_tunnel::poll_fds(&fds, &ev, timeout);
         if self.sigfd >= 0 {
             for i, fd in &fds {
@@ -2836,8 +2896,10 @@ impl Daemon {
         if self.stopping {
             return false;
         }
+        prev_conns := self.conns.len();
         self.accept_local();
         self.accept_direct();
+        accepted_new := self.conns.len() > prev_conns;
         self.relay_step();
         for i in self.conns.len() {
             self.peer_io(i);
@@ -2859,7 +2921,157 @@ impl Daemon {
             self.flush_peer(i);
         }
         self.reap_peers();
+        self.step_self_update(accepted_new);
         !self.stopping
+    }
+
+    fn update_check_ms(&self) -> u64 {
+        if self.cfg.self_update_check_ms > 0 { self.cfg.self_update_check_ms } else { 2000 }
+    }
+
+    fn update_debounce_ms(&self) -> u64 {
+        if self.cfg.self_update_no_debounce {
+            return 0;
+        }
+        if self.cfg.self_update_debounce_ms > 0 { self.cfg.self_update_debounce_ms } else { 1000 }
+    }
+
+    fn init_self_update(&mut self) {
+        if self.cfg.self_update_path.len() == 0 {
+            return;
+        }
+        path := self.cfg.self_update_path.bytes().copy();
+        let Some(st) = stat_executable(&path) else {
+            return;
+        };
+        (sz, mt) := st;
+        let Some(h) = read_executable_hash(&path) else {
+            return;
+        };
+        self.update_exe = path.text();
+        self.update_base_size = sz;
+        self.update_base_mtime_ms = mt;
+        self.update_base_hash = h;
+        self.update_next_check_ms = mono_ms() + self.update_check_ms();
+    }
+
+    fn clear_update_candidate(&mut self) {
+        self.update_seen_active = false;
+        self.update_seen_size = 0;
+        self.update_seen_mtime_ms = 0;
+        self.update_seen_hash = u8[];
+        self.update_seen_since_ms = 0;
+        self.update_candidate_ready = false;
+    }
+
+    // True when no session turn, queued follow-up, approval, subagent, watcher, dictation,
+    // interactive login, pairing window, transfer, push, or unflushed peer buffer is active.
+    pub fn is_idle_for_update(&self) -> bool {
+        for s in &self.sessions {
+            if s.turn.active || (s.turn.pending_steers.len() > 0) || (s.queue.len() > 0) || (s.approvals.len() > 0) {
+                return false;
+            }
+        }
+        if (self.draining.len() > 0) || (self.pushes.len() > 0) || (self.uploads.len() > 0) {
+            return false;
+        }
+        if (self.dict.len() > 0) || (self.login.active_lane().len() > 0) || (self.login_events.len() > 0) {
+            return false;
+        }
+        if (self.pairings.len() > 0) || (self.tool_results.len() > 0) {
+            return false;
+        }
+        for sub in &self.subs {
+            if sub.has_running_work() {
+                return false;
+            }
+        }
+        if self.watchers.list_watchers(None).len() > 0 {
+            return false;
+        }
+        for p in &self.conns {
+            if !p.closed && p.conn.has_pending() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn step_self_update(&mut self, accepted_new: bool) {
+        if (self.update_exe.len() == 0) || self.stopping {
+            return;
+        }
+        now := mono_ms();
+        check_ms := self.update_check_ms();
+        debounce_ms := self.update_debounce_ms();
+        if now >= self.update_next_check_ms {
+            self.update_next_check_ms = now + check_ms;
+            path := self.update_exe.bytes().copy();
+            let Some(st) = stat_executable(&path) else {
+                self.clear_update_candidate();
+                return;
+            };
+            (sz, mt) := st;
+            // Fast path: unchanged metadata on a normal binary avoids reading megabytes every tick.
+            if !self.update_seen_active && (sz == self.update_base_size) && (mt == self.update_base_mtime_ms) && (sz > 4096) {
+                return;
+            }
+            if self.update_seen_active && (sz == self.update_seen_size) && (mt == self.update_seen_mtime_ms) && (sz > 4096) {
+                if !self.update_candidate_ready {
+                    if now >= (self.update_seen_since_ms + debounce_ms) {
+                        self.update_candidate_ready = true;
+                    } else {
+                        rem := (self.update_seen_since_ms + debounce_ms) - now;
+                        self.update_next_check_ms = now + rem.min(check_ms);
+                    }
+                }
+            } else {
+                let Some(h) = read_executable_hash(&path) else {
+                    self.clear_update_candidate();
+                    return;
+                };
+                if h == self.update_base_hash {
+                    // Touched or reinstalled with identical bytes: adopt new metadata, do not restart.
+                    self.update_base_size = sz;
+                    self.update_base_mtime_ms = mt;
+                    self.clear_update_candidate();
+                    return;
+                }
+                if self.update_seen_active && (h == self.update_seen_hash) && (sz == self.update_seen_size) && (mt == self.update_seen_mtime_ms) {
+                    if !self.update_candidate_ready {
+                        if now >= (self.update_seen_since_ms + debounce_ms) {
+                            self.update_candidate_ready = true;
+                        } else {
+                            rem := (self.update_seen_since_ms + debounce_ms) - now;
+                            self.update_next_check_ms = now + rem.min(check_ms);
+                        }
+                    }
+                } else {
+                    self.update_seen_active = true;
+                    self.update_seen_size = sz;
+                    self.update_seen_mtime_ms = mt;
+                    self.update_seen_hash = h;
+                    self.update_seen_since_ms = now;
+                    self.update_candidate_ready = debounce_ms == 0;
+                    if !self.update_candidate_ready {
+                        self.update_next_check_ms = now + debounce_ms.min(check_ms);
+                    }
+                }
+            }
+        }
+        if self.update_candidate_ready && !accepted_new && self.is_idle_for_update() {
+            // Re-verify the replacement file still exists and is executable right before stopping.
+            if stat_executable(self.update_exe.bytes()).is_some() {
+                self.update_ready = true;
+                self.stopping = true;
+            } else {
+                self.clear_update_candidate();
+            }
+        }
+    }
+
+    fn infer_provider_for_model(&self, model: &[u8]) -> string {
+        infer_provider_with_custom(&self.settings.custom_providers, model)
     }
 
     // Runs until SIGINT/SIGTERM (via `sigfd`) or `stop`.
@@ -3838,6 +4050,12 @@ impl Daemon {
             }
             if m.has_model() {
                 self.sessions[si].model = m.model_bytes().text();
+                if !m.has_provider() {
+                    inferred := self.infer_provider_for_model(m.model_bytes());
+                    if inferred.len() > 0 {
+                        self.sessions[si].provider = inferred;
+                    }
+                }
             }
             prov := self.sessions[si].provider.bytes().text();
             model := self.sessions[si].model.bytes().text();
@@ -7353,6 +7571,10 @@ impl Daemon {
                         self.sessions[x].provider = value.trim().text();
                     } else {
                         self.sessions[x].model = value.trim().text();
+                        inferred := self.infer_provider_for_model(value);
+                        if inferred.len() > 0 {
+                            self.sessions[x].provider = inferred;
+                        }
                     }
                     sid := self.sessions[x].sid;
                     prov := self.sessions[x].provider.bytes().text();
@@ -7367,6 +7589,10 @@ impl Daemon {
                         self.cfg.provider = value.trim().text();
                     } else {
                         self.cfg.model = value.trim().text();
+                        inferred := self.infer_provider_for_model(value);
+                        if inferred.len() > 0 {
+                            self.cfg.provider = inferred;
+                        }
                     }
                 }
             }
@@ -9016,4 +9242,108 @@ fn basename(path: &[u8]) -> u8[] {
         }
     }
     own(path[start..end])
+}
+
+fn stat_executable(path: &[u8]) -> (u64, i64)? {
+    meta := fs::metadata(path) ?? return None;
+    if !meta.is_file() || (meta.size() == 0) || ((meta.permissions() & 73) == 0) {
+        return None;
+    }
+    Some((meta.size(), meta.modified.unix_millis()))
+}
+
+fn is_valid_executable_header(data: &[u8]) -> bool {
+    if data.len() < 4 {
+        return false;
+    }
+    // ELF binary (`ELF`)
+    if (data[0] == 127) && (data[1] == 69) && (data[2] == 76) && (data[3] == 70) {
+        return true;
+    }
+    // Wrapper script (`#!`)
+    if (data[0] == 35) && (data[1] == 33) {
+        return true;
+    }
+    // Mach-O 64-bit / universal (`0xcffaedfe`, `0xfeedfacf`, `0xcafebabe`)
+    if ((data[0] == 207) && (data[1] == 250) && (data[2] == 237) && (data[3] == 254))
+        || ((data[0] == 254) && (data[1] == 237) && (data[2] == 250) && (data[3] == 207))
+        || ((data[0] == 202) && (data[1] == 254) && (data[2] == 186) && (data[3] == 190)) {
+        return true;
+    }
+    false
+}
+
+fn read_executable_hash(path: &[u8]) -> u8[]? {
+    data := fs::read(path) ?? return None;
+    if !is_valid_executable_header(&data) {
+        return None;
+    }
+    Some(sha256(&data))
+}
+
+pub fn infer_builtin_provider(model: &[u8]) -> string {
+    m := model.trim().to_lower();
+    if m.len() == 0 {
+        return "".to_string();
+    }
+    mut slash: u64 = 0;
+    for k, b in &m {
+        if b == 47 {
+            slash = k;
+            break;
+        }
+    }
+    if slash > 0 {
+        pref := &m[0..slash];
+        if (pref == b"claude") || (pref == b"anthropic") {
+            return "claude".to_string();
+        }
+        if (pref == b"openai") || (pref == b"codex") {
+            return "openai".to_string();
+        }
+        if (pref == b"gemini") || (pref == b"antigravity") || (pref == b"acp") {
+            return "gemini".to_string();
+        }
+        if (pref == b"opencode") || (pref == b"opencode-go") {
+            return "opencode-go".to_string();
+        }
+        if (pref == b"kimi") || (pref == b"openrouter") || (pref == b"glm") || (pref == b"vercel") || (pref == b"mistral") || (pref == b"local") {
+            return pref.text();
+        }
+    }
+    if m.starts_with(b"claude") {
+        return "claude".to_string();
+    }
+    if m.starts_with(b"gemini") {
+        return "gemini".to_string();
+    }
+    if m.starts_with(b"gpt-") || m.starts_with(b"o1") || m.starts_with(b"o3") || m.starts_with(b"o4") || m.starts_with(b"codex") {
+        return "openai".to_string();
+    }
+    if m.starts_with(b"kimi") {
+        return "kimi".to_string();
+    }
+    if m.starts_with(b"glm-") {
+        return "glm".to_string();
+    }
+    "".to_string()
+}
+
+fn infer_provider_with_custom(customs: &borg_config::CustomProvider[], model: &[u8]) -> string {
+    trimmed := model.trim();
+    if trimmed.len() == 0 {
+        return "".to_string();
+    }
+    for cp in customs {
+        id := cp.id.bytes();
+        if (id.len() > 0) && trimmed.starts_with(id) && (trimmed.len() > id.len()) && (trimmed[id.len()] == 47) {
+            return cp.id.bytes().text();
+        }
+        for cm in &cp.models {
+            if cm.id.bytes() == trimmed {
+                return cp.id.bytes().text();
+            }
+        }
+    }
+    infer_builtin_provider(trimmed)
 }

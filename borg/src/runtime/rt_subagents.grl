@@ -291,6 +291,18 @@ impl SubagentSupervisor {
         n
     }
 
+    // Whether any node in this team is starting, running, parked on watchers, awaiting approval
+    // or stopping (i.e. anything other than IdleReady or Exited).
+    pub fn has_running_work(&self) -> bool {
+        for node in &self.nodes {
+            match &node.phase {
+                .IdleReady | .Exited(_) => {},
+                _ => { return true; }
+            }
+        }
+        false
+    }
+
     // Creates `<parent_path>/<name>` for `session` in phase Starting and persists it.
     pub fn spawn(&mut self, parent_path: &str, name: &str, session: borg_types::SessionId) -> borg_types::BorgError!string {
         if !valid_agent_name(name.bytes()) {

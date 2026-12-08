@@ -891,6 +891,98 @@ fn test_peers(t: &mut Tally, mock: &str) {
     rm_rf(root_b.bytes());
 }
 
+fn chmod_exec(path: &str) {
+    argv := [b"chmod".copy(), b"+x".copy(), path.bytes().copy()];
+    match process::run(&argv) {
+        o: process::Output => {},
+        e: process::Error => {}
+    }
+}
+
+fn test_self_update_and_provider_infer(t: &mut Tally, mock: &str) {
+    // 1. Model-only session creation and settings updates infer the matching provider.
+    root := tmp_root("self-update");
+    fake_exe := f"{root}/fake-borgd";
+    write_text(&fake_exe, "#!/bin/sh\necho borgd-v1\n");
+    chmod_exec(&fake_exe);
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.provider = "gemini".to_string();
+    cfg.model = "gemini-4-neon".to_string();
+    cfg.self_update_path = fake_exe.bytes().text();
+    cfg.self_update_check_ms = 20;
+    cfg.self_update_no_debounce = true;
+    mut d := match rt_daemon::Daemon::start(cfg) {
+        x: rt_daemon::Daemon => x,
+        e: rt_daemon::DaemonError => {
+            check(t, false, &f"self-update daemon start failed: {e.message}");
+            rm_rf(root.bytes());
+            return;
+        }
+    };
+    raw_sid := b"0123456789abcdef";
+    match d.create_session(raw_sid, f"{root}/ws".bytes(), b"infer", b"", b"claude-opus-5-5") {
+        si: u64 => {
+            _ := si;
+            match d.store.get_session(&borg_types::SessionId { uuid: borg_types::Uuid::from_slice(raw_sid) ?? borg_types::Uuid::nil() }) {
+                info: rt_durable::SessionInfo => {
+                    check(t, info.provider == "claude", &f"create_session inferred claude provider (got {info.provider})");
+                    check(t, info.model == "claude-opus-5-5", "create_session kept claude-opus-5-5 model");
+                },
+                e: borg_types::BorgError => {
+                    check(t, false, &f"created session persisted: {e.show()}");
+                }
+            }
+        },
+        e: rt_daemon::DaemonError => {
+            check(t, false, &f"create_session failed: {e.message}");
+        }
+    }
+    check(t, rt_daemon::infer_builtin_provider(b"claude-opus-5-5") == "claude", "infer claude");
+    check(t, rt_daemon::infer_builtin_provider(b"gemini-4-neon") == "gemini", "infer gemini");
+    check(t, rt_daemon::infer_builtin_provider(b"gpt-6.1-sol") == "openai", "infer openai");
+    check(t, rt_daemon::infer_builtin_provider(b"opencode-go/hungerg-free") == "opencode-go", "infer opencode-go");
+
+    // 2. Identical content rewrite and non-executable content must NOT trigger self-update.
+    check(t, d.is_idle_for_update(), "daemon starts idle for update");
+    time::sleep_ms(30);
+    check(t, d.step(10), "unchanged exe keeps running");
+    check(t, !d.update_ready, "unchanged exe does not set update_ready");
+
+    write_text(&fake_exe, "#!/bin/sh\necho borgd-v1\n");
+    chmod_exec(&fake_exe);
+    time::sleep_ms(30);
+    check(t, d.step(10), "identical rewrite keeps running");
+    check(t, !d.update_ready, "identical rewrite does not trigger update");
+
+    write_text(&fake_exe, "not-an-executable-header");
+    chmod_exec(&fake_exe);
+    time::sleep_ms(30);
+    check(t, d.step(10), "invalid header keeps running");
+    check(t, !d.update_ready, "invalid header does not trigger update");
+
+    // 3. Valid replacement while busy (active pairing window) must defer until idle.
+    d.pairings.push(rt_daemon::PairWindow {
+        psk: b"0123456789abcdef0123456789abcdef".copy(),
+        ticket: b"pair-1".copy(),
+        expires_ms: rt_daemon::wall_ms() + 60000
+    });
+    check(t, !d.is_idle_for_update(), "active pairing window blocks idle self-update");
+    write_text(&fake_exe, "#!/bin/sh\necho borgd-v2-updated\n");
+    chmod_exec(&fake_exe);
+    time::sleep_ms(30);
+    check(t, d.step(10), "daemon stays running while busy");
+    check(t, !d.update_ready, "update_ready deferred while busy");
+
+    // 4. Once busy work clears, the next step immediately sets update_ready and stops cleanly.
+    d.pairings.clear();
+    check(t, d.is_idle_for_update(), "daemon becomes idle after work clears");
+    check(t, !d.step(10), "daemon stops cleanly once idle with ready update");
+    check(t, d.update_ready, "update_ready set on idle handoff");
+
+    d.shutdown();
+    rm_rf(root.bytes());
+}
+
 fn main() -> u64 {
     net_tunnel::ignore_sigpipe();
     mut t := Tally { passed: 0, failed: 0 };
@@ -906,6 +998,7 @@ fn main() -> u64 {
     test_control(&mut t, &mock);
     test_mcp_lsp(&mut t, &mock);
     test_peers(&mut t, &mock);
+    test_self_update_and_provider_infer(&mut t, &mock);
     mc.close(2000);
     rm_rf(scratch.bytes());
     println(f"daemon_parity_test: {t.passed} passed, {t.failed} failed");
