@@ -54,7 +54,8 @@ pub enum RenderEntryKind: u8 {
     Notice = 8,
     Error = 9,
     AgentMsg = 10,
-    PeerMsg = 11
+    PeerMsg = 11,
+    UserNotice = 12
 }
 
 // One tool call. `lang` names the body view: `diff[:ext]`, `json`, `command`, `text`,
@@ -386,22 +387,25 @@ fn elapsed_between(started: u64, ended: u64, now: u64) -> u8[] {
     return format_elapsed(end - started);
 }
 
-// Right-aligns `right` (DarkGray) after the row, clipping the row to leave it at least two cells.
+// Right-aligns `right` (DarkGray) after the row. The row is clipped to leave the timer column
+// (at least `TAIL_RESERVE` cells) free even when there is no timer yet, so every row's text ends
+// at the same column instead of running to the edge.
 const TAIL_MARGIN: u64 = 1;
+const TAIL_RESERVE: u64 = 4;
 
 fn add_elapsed_tail(line: &mut tui_markdown::StyledLine, right: &[u8], width: u64, m: &mut LineMeta) {
-    if right.len() == 0 {
-        return;
-    }
     // One blank cell after the timer keeps it off the scrollbar and the screen edge.
-    rw := tui_term::text_width(right) + TAIL_MARGIN;
+    rw := tui_term::text_width(right).max(TAIL_RESERVE) + TAIL_MARGIN;
     avail := width - width.min(rw + 2);
     if line.width() > avail {
         line.spans = clip_spans(&line.spans, avail);
     }
     lw := line.width();
     m.content_end = lw;
-    mut tail := spaces((width - width.min(lw + rw)).max(2));
+    if right.len() == 0 {
+        return;
+    }
+    mut tail := spaces((width - width.min(lw + tui_term::text_width(right) + TAIL_MARGIN)).max(2));
     tail.append(right);
     tail.append(&spaces(TAIL_MARGIN));
     line.spans.push(span(&tail, tui_term::fg(tui_term::DARK_GRAY)));
@@ -760,9 +764,7 @@ fn attachment_rows(o: &mut Out, idx: u64, e: &RenderEntry, w: u64, bg: tui_term:
 fn render_message(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
     w := opts.width;
     user := e.kind == .User;
-    agent := e.kind == .AgentMsg;
-    peer := e.kind == .PeerMsg;
-    human_like := user || agent || peer;
+    human_like := user;
     mut bg := tui_term::MESSAGE_BG;
     if opts.hovered_entry == idx {
         bg = tui_term::MESSAGE_HOVER_BG;
@@ -779,18 +781,6 @@ fn render_message(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) 
         text.fg = tui_term::USER_TEXT;
         if label.len() == 0 {
             label.append("You");
-        }
-    } else if agent {
-        accent = tui_term::SUBAGENT_PURPLE;
-        text.fg = tui_term::USER_TEXT;
-        if label.len() == 0 {
-            label.append("agent");
-        }
-    } else if peer {
-        accent = tui_term::PEER_PURPLE;
-        text.fg = tui_term::USER_TEXT;
-        if label.len() == 0 {
-            label.append("peer");
         }
     } else if label.len() == 0 {
         label.append("borg");
@@ -1170,8 +1160,99 @@ fn run_state(opts: &RenderOptions, start: u64) -> RunView? {
     return None;
 }
 
-fn is_operation_entry(e: &RenderEntry) -> bool {
-    return (e.kind == .Tool) || (e.kind == .Thinking);
+// What forms an actions run: calls and reasoning, and the messages exchanged mid-turn (notes to
+// the user and agent/peer messages), which are rows of the run rather than cards between runs.
+pub fn is_operation_entry(e: &RenderEntry) -> bool {
+    return (e.kind == .Tool) || (e.kind == .Thinking) || is_message_row(e);
+}
+
+fn is_message_row(e: &RenderEntry) -> bool {
+    return (e.kind == .UserNotice) || (e.kind == .AgentMsg) || (e.kind == .PeerMsg);
+}
+
+// A message row: `@ you` for a note to the user, `← <sender>` for an agent or peer message, then
+// its text. A note is shown whole; an agent message shows its first line until expanded.
+fn message_rows(idx: u64, e: &RenderEntry, prefix: &[u8], width: u64, hovered: bool, out: &mut Rows) {
+    mut glyph: &[u8] = "← ";
+    mut label := e.label.copy();
+    mut color := tui_term::SUBAGENT_PURPLE;
+    if e.kind == .UserNotice {
+        glyph = "@ ";
+        label = "you".bytes().copy();
+        color = tui_term::BORG_ORANGE;
+    } else if e.kind == .PeerMsg {
+        color = tui_term::PEER_PURPLE;
+        if label.len() == 0 {
+            label = "peer".bytes().copy();
+        }
+    } else if label.len() == 0 {
+        label = "agent".bytes().copy();
+    }
+    // An agent path names the agent by its last segment.
+    mut cut := label.len();
+    while (cut > 0) && (label[cut - 1] != 47) {
+        cut -= 1;
+    }
+    if (cut > 0) && (cut < label.len()) {
+        label = label[cut..label.len()].copy();
+    }
+    mut name := pad_op_name(&label);
+    name.append("  ");
+    lead := tui_term::text_width(prefix) + tui_term::text_width(glyph) + tui_term::text_width(&name);
+    // Text stops where a call row's timer column starts, so all rows of a run end together.
+    tw := (width - width.min(lead + TAIL_RESERVE + TAIL_MARGIN + 2)).max(8);
+    base := tui_term::Style { fg: tui_term::USER_TEXT, bg: tui_term::RESET, attrs: 0 };
+    mut info := tui_markdown::LineInfo[];
+    r := tui_markdown::render_markdown_lines(&e.text, tw, base, false, &mut info);
+    mut rows := u64[];
+    for k in r.lines.len() {
+        if r.lines[k].plain().trim().len() != 0 {
+            rows.push(k);
+        }
+    }
+    whole := (e.kind == .UserNotice) || e.expanded;
+    mut shown := rows.len();
+    if !whole {
+        shown = shown.min(1);
+    }
+    indent := spaces(lead);
+    for n in 0..shown.max(1) {
+        mut spans := tui_markdown::StyledSpan[];
+        if n == 0 {
+            spans.push(span(prefix, tui_term::PLAIN));
+            spans.push(span(glyph, tui_term::fg(color)));
+            spans.push(span(&name, sty(color, tui_term::ATTR_BOLD)));
+        } else {
+            spans.push(span(&indent, tui_term::PLAIN));
+        }
+        if n < rows.len() {
+            for s in &r.lines[rows[n]].spans {
+                spans.push(copy_span(s));
+            }
+        }
+        if (n == 0) && !whole && (rows.len() > 1) {
+            spans.push(span(" …", tui_term::fg(tui_term::DARK_GRAY)));
+        }
+        mut line := line_of(clip_spans(&spans, width));
+        mut m := text_meta(idx, &line);
+        m.content_start = lead;
+        m.is_wrapped_cont = n > 0;
+        if hovered {
+            paint_bg(&mut line, tui_term::MESSAGE_HOVER_BG);
+        }
+        out.lines.push(line);
+        out.meta.push(m);
+    }
+}
+
+fn render_solo_message(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
+    start := o.lines.len();
+    mut rows := Rows { lines: tui_markdown::StyledLine[], meta: LineMeta[] };
+    message_rows(idx, e, "  ", opts.width, opts.hovered_entry == idx, &mut rows);
+    for k in rows.lines.len() {
+        o.push(tui_markdown::StyledLine { spans: tui_markdown_copy(&rows.lines[k].spans), fill: rows.lines[k].fill }, rows.meta[k]);
+    }
+    o.rows.push(RowRange { entry_idx: idx, start: start, end: o.lines.len() });
 }
 
 fn verb_summary(entries: &RenderEntry[], a: u64, b: u64) -> u8[] {
@@ -1179,6 +1260,10 @@ fn verb_summary(entries: &RenderEntry[], a: u64, b: u64) -> u8[] {
     for k in a..b {
         n := if entries[k].kind == .Thinking {
             (if entries[k].running { "Reasoning" } else { "Reasoned" }).bytes().copy()
+        } else if entries[k].kind == .UserNotice {
+            "Noted".bytes().copy()
+        } else if is_message_row(&entries[k]) {
+            "Messaged".bytes().copy()
         } else {
             entries[k].tool.name.copy()
         };
@@ -1219,7 +1304,9 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
         if (first_time.len() == 0) && (ek.time.len() != 0) {
             first_time = ek.time.copy();
         }
-        if ek.kind == .Thinking {
+        if is_message_row(ek) {
+            // A message has no duration of its own.
+        } else if ek.kind == .Thinking {
             if ek.running {
                 running = true;
             }
@@ -1268,7 +1355,9 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
     for k in a..b {
         ek := &entries[k];
         s := c.lines.len();
-        if ek.kind == .Thinking {
+        if is_message_row(ek) {
+            message_rows(k, ek, "", cw, opts.hovered_entry == k, &mut c);
+        } else if ek.kind == .Thinking {
             mut head := thinking_header(ek, "", true, cw, opts.hovered_entry == k);
             mut hm := text_meta(k, &head);
             add_elapsed_tail(&mut head, &elapsed_between(ek.started_ms, ek.ended_ms, opts.now_ms), cw, &mut hm);
@@ -1374,6 +1463,25 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
     o.push(head, hm);
     // The viewport, inside the containment gutter.
     gutter := tui_markdown::StyledSpan[span("  │ ", tui_term::fg(tui_term::DARK_GRAY))];
+    // Collapsed, the run still shows its newest note to the user.
+    if !expanded {
+        mut k := b;
+        while k > a {
+            k -= 1;
+            if entries[k].kind == .UserNotice {
+                ps := o.lines.len();
+                mut rows := Rows { lines: tui_markdown::StyledLine[], meta: LineMeta[] };
+                message_rows(k, &entries[k], "", cw, opts.hovered_entry == k, &mut rows);
+                for r in rows.lines.len() {
+                    mut m := rows.meta[r];
+                    l := prefix_row(&gutter, &rows.lines[r], &mut m);
+                    o.push(l, m);
+                }
+                o.rows.push(RowRange { entry_idx: k, start: ps, end: o.lines.len() });
+                break;
+            }
+        }
+    }
     content_start := o.lines.len();
     mut sticky := NO_INDEX;
     for tr in &tool_rows {
@@ -1684,6 +1792,8 @@ pub fn render_transcript(entries: &RenderEntry[], opts: &RenderOptions) -> Rende
             if j - i == 1 {
                 if e.kind == .Thinking {
                     render_thinking(&mut o, i, e, &op);
+                } else if is_message_row(e) {
+                    render_solo_message(&mut o, i, e, &op);
                 } else {
                     render_solo_tool(&mut o, i, e, &op);
                 }
@@ -1693,7 +1803,7 @@ pub fn render_transcript(entries: &RenderEntry[], opts: &RenderOptions) -> Rende
             i = j;
             continue;
         }
-        if (e.kind == .User) || (e.kind == .Assistant) || (e.kind == .AgentMsg) || (e.kind == .PeerMsg) {
+        if (e.kind == .User) || (e.kind == .Assistant) {
             render_message(&mut o, i, e, &op);
         } else if e.kind == .Thinking {
             render_thinking(&mut o, i, e, &op);

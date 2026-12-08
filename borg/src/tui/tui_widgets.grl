@@ -165,7 +165,9 @@ pub enum ItemKind: u8 {
     // Team/subagent message (`label` is sender path, rendered in SUBAGENT_PURPLE).
     AgentMsg = 11,
     // Cross-host peer message (`label` is sender, rendered in PEER_PURPLE).
-    PeerMsg = 12
+    PeerMsg = 12,
+    // A mid-turn note from the agent to the user (`send_user_message`), shown among the actions.
+    UserNotice = 13
 }
 
 // Plan item status, the `PlanItemStatus` values of borg_proto.
@@ -992,7 +994,7 @@ fn build_entries(m: &Model, width: u64, items: &mut u64[]) -> tui_render::Render
     mut out := tui_render::RenderEntry[];
     for i, it in &m.items {
         k := it.kind;
-        if k == .Checkpoint {
+        if (k == .Checkpoint) || ((k == .Tool) && (it.label == "send_user_message")) {
             continue;
         }
         mut e := tui_render::RenderEntry::new(.Notice, &it.text);
@@ -1005,9 +1007,13 @@ fn build_entries(m: &Model, width: u64, items: &mut u64[]) -> tui_render::Render
         } else if k == .AgentMsg {
             e = tui_render::RenderEntry::new(.AgentMsg, &it.text);
             e.label = it.label.copy();
+            e.expanded = it.expanded;
         } else if k == .PeerMsg {
             e = tui_render::RenderEntry::new(.PeerMsg, &it.text);
             e.label = it.label.copy();
+            e.expanded = it.expanded;
+        } else if k == .UserNotice {
+            e = tui_render::RenderEntry::new(.UserNotice, &it.text);
         } else if k == .Assistant {
             e = tui_render::RenderEntry::new(.Assistant, &it.text);
             e.label = v.assistant_label.copy();
@@ -1061,12 +1067,12 @@ fn run_views(m: &Model, entries: &tui_render::RenderEntry[], items: &u64[], pins
     mut i: u64 = 0;
     n := entries.len();
     while i < n {
-        if (entries[i].kind != .Tool) && (entries[i].kind != .Thinking) {
+        if !tui_render::is_operation_entry(&entries[i]) {
             i += 1;
             continue;
         }
         mut j := i + 1;
-        while (j < n) && ((entries[j].kind == .Tool) || (entries[j].kind == .Thinking)) {
+        while (j < n) && tui_render::is_operation_entry(&entries[j]) {
             j += 1;
         }
         if j - i >= 2 {

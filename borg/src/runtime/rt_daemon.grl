@@ -5987,7 +5987,8 @@ impl Daemon {
             return ToolResult { id: c.id.bytes().text(), content: "send_user_message needs a non-empty string `message`.".to_string(), is_error: true };
         }
         turn := self.sessions[si].turn.id;
-        self.commit_new(si, turn, Block::Markdown(msg.bytes().text()));
+        // A `user_notice` notice, not reply Markdown: clients show it among the turn's actions.
+        self.commit_new(si, turn, Block::Notice(borg_types::NoticeBlock { level: borg_proto::NoticeLevel(borg_proto::NOTICE_LEVEL_INFO), text: msg.bytes().text(), code: "user_notice".to_string() }));
         return ToolResult { id: c.id.bytes().text(), content: "Message delivered to user.".to_string(), is_error: false };
     }
 

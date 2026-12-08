@@ -533,6 +533,8 @@ pub fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms:
                     it = tui_widgets::Item::message(.User, block_id, n.text_bytes());
                 }
             }
+        } else if n.code_bytes() == "user_notice" {
+            it = tui_widgets::Item::message(.UserNotice, block_id, n.text_bytes());
         } else if n.code_bytes() == "goal" {
             it = goal_item(block_id, n.text_bytes());
         } else {
@@ -4587,7 +4589,7 @@ impl AppController {
         while k > 0 {
             k -= 1;
             kind := self.model.items[k].kind;
-            if (kind == .Tool) || (kind == .Diff) || (kind == .Thinking) || (kind == .Plan) {
+            if (kind == .Tool) || (kind == .Diff) || (kind == .Thinking) || (kind == .Plan) || (kind == .AgentMsg) || (kind == .PeerMsg) {
                 self.toggle_item(k);
                 return;
             }
@@ -6176,7 +6178,7 @@ impl AppController {
                             return;
                         }
                         kind := self.model.items[i].kind;
-                        if (kind == .Tool) || (kind == .Diff) || (kind == .Thinking) || (kind == .Plan) {
+                        if (kind == .Tool) || (kind == .Diff) || (kind == .Thinking) || (kind == .Plan) || (kind == .AgentMsg) || (kind == .PeerMsg) {
                             self.toggle_item(i);
                         }
                     },

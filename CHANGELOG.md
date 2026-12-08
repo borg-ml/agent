@@ -5,6 +5,12 @@ Git comparison.
 
 ## Unreleased (since 0.24.3)
 
+- Showed mid-turn notes to the user (`send_user_message`) and agent/peer
+  messages as compact rows inside the actions group (`@ you`, `← <agent>`)
+  instead of full message cards that split the group. A collapsed group keeps
+  its newest note visible; agent messages show their first line until
+  expanded. Action rows now always leave room for the elapsed-time column.
+
 - Fixed 16 KiB Wayland clipboard/subprocess image truncation by capturing child
   stdout over blocking pipes (`ffi_sys::run_capture`), validating image blobs
   before storing/projecting them, and retrying without images if historical
