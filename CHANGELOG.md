@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.24.3)
+## Unreleased (since 0.25.0)
+
+## 0.25.0 (2026-12-08)
 
 - Showed mid-turn notes to the user (`send_user_message`) and agent/peer
   messages as compact rows inside the actions group (`@ you`, `← <agent>`)
