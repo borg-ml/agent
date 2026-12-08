@@ -823,6 +823,7 @@ fn test_acp(t: &mut Tally, mock: &str) {
     check(t, ack_status(spin_until_ack(&mut c, &mut d, &ok, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "acp: permission approved with the token");
     check(t, spin_until_idle(&mut c, &mut d, si, 15000), "acp: permission turn + queued subagent steer completed");
     after_texts := commit_texts(&c);
+    check(t, contains(&after_texts, b"Run `ls -la`"), "acp: tool_call update committed a live ToolCall card");
     check(t, contains(&after_texts, b"The command ran and listed three entries."), "acp: active prompt completed in full without cancellation");
     check(t, contains(&after_texts, b"subagent finished hero assets"), "acp: queued subagent steer delivered as follow-up session/prompt");
     mut cancels_after: u64 = 0;
@@ -1650,6 +1651,25 @@ fn test_images_and_background_steer(t: &mut Tally) {
     req_log := fs::read(f"{root}/requests.jsonl".bytes()) ?? u8[];
     check(t, contains(&req_log, b"\"type\": \"image\"") || contains(&req_log, b"\"type\":\"image\""), "img_bg: HTTP request contained image block");
     check(t, contains(&req_log, b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB"), "img_bg: HTTP request contained base64 PNG data");
+
+    // 1b. A truncated PNG (valid 8-byte header, missing IEND) must be rejected on FinishBlobUpload
+    // so incomplete clipboard captures cannot poison conversation history.
+    trunc_png := png[0..24].copy();
+    mut bad_sha := u8[0; 32];
+    unsafe {
+        ffi_media::borg_sha256(&trunc_png, bad_sha.cptr_mut());
+    }
+    btid := new_cmd();
+    bscmd := new_cmd();
+    bsbuf := tui_app::encode_start_blob_upload(&bscmd, &btid, trunc_png.len(), &bad_sha, b"image/png", b"[Image #2]")!;
+    enqueue_raw(&mut c, .StartBlobUpload, &bscmd, &bsbuf);
+    bccmd := new_cmd();
+    bcbuf := tui_app::encode_blob_chunk_cmd(&bccmd, &btid, 0, &trunc_png)!;
+    enqueue_raw(&mut c, .BlobChunkCmd, &bccmd, &bcbuf);
+    bfcmd := new_cmd();
+    bfbuf := tui_app::encode_finish_blob_upload(&bfcmd, &btid)!;
+    enqueue_raw(&mut c, .FinishBlobUpload, &bfcmd, &bfbuf);
+    check(t, ack_status(spin_until_ack(&mut c, &mut d, &bfcmd, 5000)) == borg_proto::ACK_STATUS_REJECTED.u32(), "img_bg: truncated PNG rejected on FinishBlobUpload");
 
     // Verify settings_json telemetry & aligned model catalog.
     sj := d.settings_json(Some(si));

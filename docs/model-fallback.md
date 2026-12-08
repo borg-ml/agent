@@ -1,16 +1,19 @@
 # Model fallback chains
 
-A session can run on an ordered chain of models. When the model it is on
-reaches a usage limit (a 5-hour window, a weekly cap or a billing limit), Borg
-records when that limit resets, switches to the next model in the chain that
-has quota, and continues the same turn at once. The session stays on that
-model until you change it or it is limited too. Only when every model in
-the chain is limited does the session wait, and then for the one that resets
-first. This is what lets a `/goal` run unattended around the clock.
+A session can run on an ordered chain of models. Borg first retries transient
+provider failures on the same model: a dropped or truncated stream, a malformed
+response, overload or a short rate limit re-opens the step with backoff
+(honouring `Retry-After`, up to 6 times), and a context-length error compacts
+the conversation once and retries. When the model it is on reaches a usage
+limit (a 5-hour window, a weekly cap or a billing limit), cannot be reached
+(missing or rejected credentials) or keeps failing after those retries, Borg
+switches to the next model in the chain the turn has not tried yet and
+continues the same turn at once. The session stays on that model until you
+change it. Only when no route in the chain is left does the turn fail.
 
 ```toml
 [models]
-fallback = ["claude-opus-5-5@max", "gpt-6-sol@xhigh", "opencode-go/deepseek-v4.1"]
+fallback = ["claude-opus-5-5@max", "gpt-6.2-sol@xhigh", "opencode-go/deepseek-v4.1"]
 ```
 
 A new session started without `--provider` or `--model` begins on the model the
@@ -24,7 +27,7 @@ Each entry is a route: `model`, `model@effort`, `provider/model@effort` or
 `provider@effort`.
 
 - `claude-opus-5-5@max` runs Claude (subscription) at `max` effort.
-- `gpt-6-sol@xhigh` runs Codex at `xhigh` effort.
+- `gpt-6.2-sol@xhigh` runs Codex at `xhigh` effort.
 - `opencode-go/deepseek-v4.1` runs OpenCode Go's DeepSeek model.
 - `anthropic/claude-opus-5-5` names the Anthropic API lane explicitly, which is
   a different route from the Claude subscription even for the same model.
@@ -41,7 +44,7 @@ listed twice keeps its first position.
 fallback = ["claude-opus-5-5@max", "chain:subscriptions", "chain:cheap"]
 
 [models.chains]
-subscriptions = ["gpt-6-sol@xhigh"]
+subscriptions = ["gpt-6.2-sol@xhigh"]
 cheap = ["opencode-go/deepseek-v4.1"]
 ```
 
@@ -58,8 +61,7 @@ paid = [{ route = "anthropic/claude-opus-5-5@high", allow_api_billing = true }]
 
 ## What you see
 
-Each switch is journaled and shown in the status line ("… reached its usage
-limit; continuing this turn on …"), and the model shown in the status row
-follows the session. Subagents inherit the chain from their root session. The
-reset deadlines are journaled too, so a restart does not retry a model that is
-still exhausted.
+Each retry and each switch is shown as a notice ("… retrying in 4s", "… failed
+(…); continuing this turn on …"), and the model shown in the status row
+follows the session. ACP routes (Gemini/Antigravity) are skipped as fallback
+targets because their agent does not carry Borg's conversation history.

@@ -71,8 +71,9 @@ extern "C" lib "c" as "gethostname" fn c_gethostname(buf: &mut [u8]) -> i32;
 pub const VERSION: string = "0.25.0-dev";
 pub const HEARTBEAT_MS: u64 = 15000;
 pub const INITIAL_CREDIT: u64 = 4194304;
-pub const MAX_TOOL_STEPS: u64 = 16;
 pub const APPROVAL_TTL_MS: u64 = 120000;
+// Re-opens of one step after transient provider failures, beyond the stream's own connect retries.
+pub const MAX_STEP_RETRIES: u64 = 6;
 pub const PAIR_TTL_DEFAULT_SECS: u64 = 600;
 pub const PAIR_TTL_MAX_SECS: u64 = 3600;
 pub const RELAY_BACKOFF_MIN_MS: u64 = 500;
@@ -484,7 +485,7 @@ pub fn default_config() -> DaemonConfig {
         acp_cmd: "".to_string(),
         push_url: "".to_string(),
         no_local_provision: false,
-        // "" = agent.toml `provider`/`model`, else provider default (claude-opus-5-5 / gpt-6.1-sol / gemini-4-neon).
+        // "" = agent.toml `provider`/`model`, else provider default (claude-opus-5-5 / gpt-6.2-sol / gemini-4-neon).
         provider: "".to_string(),
         model: "".to_string(),
         workspace: cwd.text(),
@@ -1108,6 +1109,15 @@ struct BgCell {
     done: bool
 }
 
+struct AcpToolBlock {
+    call_id: string,
+    block_id: u64,
+    started_ms: u64,
+    tool_name: string,
+    summary: string,
+    terminal: bool
+}
+
 struct Turn {
     active: bool,
     id: u64,
@@ -1121,9 +1131,14 @@ struct Turn {
     calls: prov_types::ToolCall[],
     results: ToolResult[],
     call_index: u64,
-    steps: u64,
     tool_use: bool,
     saw_done: bool,
+    // Recovery since the last finished step: provider retries, a forced compaction, and the
+    // fallback routes (`provider|model`) this turn already ran on.
+    retries: u64,
+    compacted: bool,
+    omit_images: bool,
+    tried_routes: string[],
     // The effort this turn runs at (the session's, raised by `ultrathink`).
     effort: string,
     // The live Thinking block of the step (0 = none) and when it opened.
@@ -1133,7 +1148,9 @@ struct Turn {
     pending_steers: QueuedPrompt[],
     // Active foreground non-blocking shell (`PH_EXEC`) or python cell (`PH_PYTHON`).
     running_shell: BgShell[],
-    running_cell: BgCell[]
+    running_cell: BgCell[],
+    // Live tool-call cards emitted by an ACP agent during this turn.
+    acp_tools: AcpToolBlock[]
 }
 
 fn idle_turn() -> Turn {
@@ -1150,15 +1167,19 @@ fn idle_turn() -> Turn {
         calls: prov_types::ToolCall[],
         results: ToolResult[],
         call_index: 0,
-        steps: 0,
         tool_use: false,
         saw_done: false,
+        retries: 0,
+        compacted: false,
+        omit_images: false,
+        tried_routes: string[],
         effort: "".to_string(),
         thinking_block: 0,
         thinking_ms: 0,
         pending_steers: QueuedPrompt[],
         running_shell: BgShell[],
-        running_cell: BgCell[]
+        running_cell: BgCell[],
+        acp_tools: AcpToolBlock[]
     }
 }
 
@@ -1568,7 +1589,9 @@ fn goal_status_name(s: rt_subagents::GoalStatus) -> &'static str {
     match s {
         .Active => "active",
         .Complete => "complete",
-        .Blocked => "blocked"
+        .Blocked => "blocked",
+        .Paused => "paused",
+        .Cleared => "cleared"
     }
 }
 
@@ -1773,6 +1796,7 @@ pub struct Daemon {
 const WARM_INIT: u8 = 0;
 const WARM_SESSION: u8 = 1;
 const WARM_READY: u8 = 2;
+const WARM_MODEL: u8 = 3;
 
 struct WarmAcp {
     proc: prov_router::AcpProcess,
@@ -1781,6 +1805,7 @@ struct WarmAcp {
     pending_cwd: string,
     full: bool,
     acp_cmd: string,
+    acp_model: string,
     started_ms: u64
 }
 
@@ -1849,8 +1874,11 @@ fn ctx_upsert(st: u64, s: &SessionId, cwd: &[u8], provider: &[u8], model: &[u8])
     }
 }
 
+pub const SEND_USER_MESSAGE_TOOL: string = "send_user_message";
+
 fn builtin_tool_schemas() -> rt_context::ToolSchema[] {
     mut t := rt_context::ToolSchema[];
+    t.push(rt_context::ToolSchema { name: SEND_USER_MESSAGE_TOOL.to_string(), description: "Send a message the user will read verbatim, mid-turn, while you keep working. Use it for content they need to see between tool calls: a progress update, a direct reply to something they asked mid-task, a specific value, options to consider. Don't use it for your final answer; normal text reaches them for that.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\",\"description\":\"The message for the user. Supports markdown.\"}},\"required\":[\"message\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "read_file".to_string(), description: "Read a UTF-8 file from the workspace.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset_line\":{\"type\":\"integer\"},\"limit_lines\":{\"type\":\"integer\"}},\"required\":[\"path\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "write_file".to_string(), description: "Create or overwrite a workspace file.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "edit_file".to_string(), description: "Replace exact text in a workspace file.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"},\"replace_all\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}".to_string() });
@@ -1925,12 +1953,9 @@ impl Daemon {
         if cfg.model.len() == 0 {
             cfg.model = if fc.model.len() > 0 {
                 fc.model.bytes().text()
-            } else if cfg.provider == "openai" || cfg.provider == "codex" {
-                "gpt-6.1-sol".to_string()
-            } else if cfg.provider == "gemini" {
-                "gemini-4-neon".to_string()
             } else {
-                "claude-opus-5-5".to_string()
+                d := provider_default_model(cfg.provider.bytes());
+                if d.len() > 0 { d } else { "claude-opus-5-5".to_string() }
             };
         }
         if !explicit_provider && (cfg.model.len() > 0) {
@@ -4245,9 +4270,13 @@ impl Daemon {
                 if self.uploads[ui].transfer[..] == m.transfer_id() {
                     u := self.uploads.remove(ui);
                     if (u.data.len() == u.total) && (sha256(&u.data) == u.sha) {
-                        h := self.store_put_blob(&u.data, &u.mime, None);
-                        status = borg_proto::ACK_STATUS_ACCEPTED;
-                        why = h.bytes().copy();
+                        if u.mime.bytes().starts_with(b"image/") && !Daemon::valid_image_bytes(&u.data) {
+                            why = own(b"corrupted or truncated image");
+                        } else {
+                            h := self.store_put_blob(&u.data, &u.mime, None);
+                            status = borg_proto::ACK_STATUS_ACCEPTED;
+                            why = h.bytes().copy();
+                        }
                     } else {
                         why = own(b"length or sha256 mismatch");
                     }
@@ -4393,9 +4422,11 @@ impl Daemon {
             res := if action == borg_proto::GOAL_ACTION_SET {
                 self.goals.create_goal(&sid, &ot, None)
             } else if action == borg_proto::GOAL_ACTION_PAUSE {
-                self.goals.update_goal(&sid, .Blocked, false)
+                self.goals.update_goal(&sid, .Paused, false)
             } else if action == borg_proto::GOAL_ACTION_RESUME {
                 self.goals.update_goal(&sid, .Active, true)
+            } else if action == borg_proto::GOAL_ACTION_ABANDON {
+                self.goals.update_goal(&sid, .Cleared, false)
             } else {
                 self.goals.update_goal(&sid, .Complete, false)
             };
@@ -4542,6 +4573,11 @@ impl Daemon {
             self.sessions[si].archived = m.archived();
             self.store.set_session_phase(&sid, if m.archived() { "closed" } else { "idle" }) ?? 0;
         }
+        if self.cfg.warm_acp && self.is_acp(si) && (self.sessions[si].acp.len() == 0) {
+            scwd := self.sessions[si].cwd.bytes().copy();
+            sfull := self.sessions[si].access == .FullAccess;
+            self.ensure_warm_acp(&scwd, sfull);
+        }
         self.broadcast_summary(si);
         if self.sessions[si].parent.len() > 0 {
             self.tree_delta(si);
@@ -4597,23 +4633,26 @@ impl Daemon {
 
     // Records the user's message and starts, queues or steers the session's turn.
     pub fn submit_prompt(&mut self, si: u64, text: &[u8], steer: bool) {
-        self.submit_message_with_blobs(si, text, steer, steer, &string[], true);
+        self.submit_message_with_blobs(si, text, steer, steer, &string[], true, b"user_prompt", b"");
     }
 
     pub fn submit_prompt_with_blobs(&mut self, si: u64, text: &[u8], steer: bool, blobs: &string[], emit_blocks: bool) {
-        self.submit_message_with_blobs(si, text, steer, steer, blobs, emit_blocks);
+        self.submit_message_with_blobs(si, text, steer, steer, blobs, emit_blocks, b"user_prompt", b"");
     }
 
-    fn submit_message(&mut self, si: u64, text: &[u8], steer: bool, preempt: bool) {
-        self.submit_message_with_blobs(si, text, steer, preempt, &string[], true);
+    // An agent-sent message: `code` (`team_message` / `peer_message`) and its `[… from <sender>]`
+    // header line attribute the transcript notice to the sender, not the user.
+    fn submit_message(&mut self, si: u64, text: &[u8], steer: bool, preempt: bool, code: &[u8], shown: &[u8]) {
+        self.submit_message_with_blobs(si, text, steer, preempt, &string[], true, code, shown);
     }
 
     // Internal submission distinguishing preemptive human steers (`preempt = true`) from
     // non-preemptive agent/team/peer steers (`preempt = false`), which wait for the active step
     // to finish instead of cancelling an in-flight ACP prompt or HTTP stream.
-    fn submit_message_with_blobs(&mut self, si: u64, text: &[u8], steer: bool, preempt: bool, blobs: &string[], emit_blocks: bool) {
+    // `shown`, when non-empty, is the transcript notice text in place of `text`.
+    fn submit_message_with_blobs(&mut self, si: u64, text: &[u8], steer: bool, preempt: bool, blobs: &string[], emit_blocks: bool, code: &[u8], shown: &[u8]) {
         self.sessions[si].preview = trunc_text(text, 200).text();
-        if (self.sessions[si].title.len() == 0) || (self.sessions[si].title == "New session") {
+        if (code == b"user_prompt") && ((self.sessions[si].title.len() == 0) || (self.sessions[si].title == "New session")) {
             mut first := text.trim();
             if let Some(nl) = first.find("\n") {
                 first = first[0..nl].trim();
@@ -4630,7 +4669,7 @@ impl Daemon {
             }
         }
         turn := if self.sessions[si].turn.active { self.sessions[si].turn.id } else { self.sessions[si].next_turn };
-        self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, text, b"user_prompt");
+        self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, if shown.len() > 0 { shown } else { text }, code);
         if self.sessions[si].turn.active {
             if steer {
                 if preempt {
@@ -4644,6 +4683,26 @@ impl Daemon {
             return;
         }
         self.start_turn_with_blobs(si, text, blobs, emit_blocks);
+    }
+
+    fn valid_image_bytes(bytes: &[u8]) -> bool {
+        if bytes.len() == 0 {
+            return false;
+        }
+        mut img: ffi_media::BorgImg;
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_media::borg_img_decode(bytes, &mut img);
+            if rc == 0 {
+                ffi_media::borg_img_free(&mut img);
+            }
+        }
+        rc == 0
+    }
+
+    fn contains_image_error(why: &[u8]) -> bool {
+        lo := why.to_lower();
+        lo.find(b"process image").is_some() || lo.find(b"invalid image").is_some() || lo.find(b"corrupt image").is_some() || lo.find(b"could not decode image").is_some()
     }
 
     fn detect_mime(bytes: &[u8]) -> string {
@@ -4681,8 +4740,10 @@ impl Daemon {
             mut send_bytes := bytes.copy();
             mut w: u32 = 0;
             mut h: u32 = 0;
+            mut decoded_ok := false;
             match tool_builtins::inspect_image_bytes(hex_id.bytes().text(), &bytes, 0, 0) {
                 im: tool_builtins::ImageInfo => {
+                    decoded_ok = true;
                     w = im.out_width.min(4294967295).wrap_u32();
                     h = im.out_height.min(4294967295).wrap_u32();
                     // Normalize oversized or downscaled images into PNG in the blob store.
@@ -4696,6 +4757,12 @@ impl Daemon {
                     }
                 },
                 _ => {}
+            }
+            if !decoded_ok {
+                self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, b"Skipped corrupted or truncated attached image so the conversation stays usable.", b"invalid_image");
+                ctx_parts.push(rt_context::ContextPart::Text("[omitted unreadable image]".to_string()));
+                acp_parts.push(prov_types::ContentPart::Text("[omitted unreadable image]".to_string()));
+                continue;
             }
             if emit_blocks {
                 bid := net_tunnel::unhex(store_hex.bytes()) ?? u8[0; 32];
@@ -4776,10 +4843,13 @@ impl Daemon {
         self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
         self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"");
         if self.is_acp(si) {
+            for ci in self.conns.len() {
+                self.flush_peer(ci);
+            }
             self.sessions[si].turn.phase = PH_ACP;
             match self.acp_prompt_with_images(si, text, &acp_images) {
                 e: DaemonError => {
-                    self.fail_turn(si, e.message.bytes());
+                    self.recover_turn(si, b"", e.message.bytes(), false, 0);
                 },
                 _ => {}
             }
@@ -4828,13 +4898,17 @@ impl Daemon {
                         parts.push(prov_types::ContentPart::ToolResult(prov_types::ToolResultPart { tool_use_id: o.call_id.bytes().text(), content: o.content.bytes().text(), is_error: o.is_error }));
                     },
                     .ImageRef(im) => {
-                        if let Some(bytes) = self.store_get_blob(&im.blob_sha256) {
-                            if bytes.len() > 0 {
+                        if self.sessions[si].turn.omit_images {
+                            parts.push(prov_types::ContentPart::Text("[omitted image]".to_string()));
+                        } else if let Some(bytes) = self.store_get_blob(&im.blob_sha256) {
+                            if (bytes.len() > 0) && Daemon::valid_image_bytes(&bytes) {
                                 mime := if im.media_type.len() > 0 { im.media_type.bytes().text() } else { Daemon::detect_mime(&bytes) };
                                 parts.push(prov_types::ContentPart::Image(prov_types::ImagePart {
                                     media_type: mime,
                                     data: net_http::base64_encode(&bytes).text()
                                 }));
+                            } else {
+                                parts.push(prov_types::ContentPart::Text("[omitted unreadable image]".to_string()));
                             }
                         }
                     }
@@ -5169,6 +5243,10 @@ impl Daemon {
     }
 
     fn open_stream(&mut self, si: u64) {
+        self.open_stream_after(si, 0);
+    }
+
+    fn open_stream_after(&mut self, si: u64, delay_ms: u64) {
         self.compact(si, false);
         match self.build_http(si) {
             pair: (prov_router::Family, prov_types::HttpRequest) => {
@@ -5183,12 +5261,14 @@ impl Daemon {
                 policy := prov_router::RetryPolicy { max_attempts: 3, base_delay_ms: 250, max_delay_ms: 4000, max_retry_after_ms: 10000 };
                 self.sessions[si].turn.family = family;
                 self.sessions[si].turn.stream.clear();
-                self.sessions[si].turn.stream.push(prov_router::start_turn(family, http, policy, limits));
+                mut stream := prov_router::start_turn(family, http, policy, limits);
+                stream.defer_ms(delay_ms);
+                self.sessions[si].turn.stream.push(stream);
                 self.sessions[si].turn.phase = PH_STREAM;
                 self.sessions[si].turn.saw_done = false;
             },
             e: DaemonError => {
-                self.fail_turn(si, e.message.bytes());
+                self.recover_turn(si, b"", e.message.bytes(), false, 0);
             }
         }
     }
@@ -5209,10 +5289,19 @@ impl Daemon {
                 if !self.sessions[si].turn.active || (self.sessions[si].turn.phase != PH_STREAM) {
                     break;
                 }
+                // A failure ends this stream: recovery may already have opened the next one.
+                failed := match &ev {
+                    .ProviderError(_) => true,
+                    .RateLimited(_) => true,
+                    _ => false
+                };
                 self.on_provider_event(si, ev);
+                if failed {
+                    break;
+                }
             }
             if self.sessions[si].turn.active && (self.sessions[si].turn.phase == PH_STREAM) && (self.sessions[si].turn.stream.len() > 0) && self.sessions[si].turn.stream[0].finished() && !self.sessions[si].turn.saw_done {
-                self.fail_turn(si, b"the provider stream ended before the turn completed");
+                self.recover_turn(si, b"connection_lost", b"the provider stream ended before the turn completed", true, 0);
             }
         } else if ph == PH_TOOLS {
             self.run_next_tool(si);
@@ -5269,7 +5358,8 @@ impl Daemon {
                 self.finish_step(si, use_tools, stop == .Cancelled);
             },
             .ProviderError(f) => {
-                self.fail_turn(si, f"{f.code}: {f.message}".bytes());
+                transient := (f.class == .RetryAfter) || (f.code == "protocol_error");
+                self.recover_turn(si, f.code.bytes(), f"{f.code}: {f.message}".bytes(), transient, 0);
             },
             .UsageUpdate(u) => {
                 used := u.input_tokens + u.cache_read_tokens + u.cache_write_tokens;
@@ -5278,7 +5368,7 @@ impl Daemon {
                 }
             },
             .RateLimited(r) => {
-                self.fail_turn(si, f"rate limited ({r.code}): {r.message}".bytes());
+                self.recover_turn(si, r.code.bytes(), f"rate limited ({r.code}): {r.message}".bytes(), true, r.retry_after_secs);
             },
             _ => {}
         }
@@ -5334,8 +5424,11 @@ impl Daemon {
     }
 
     fn finish_step(&mut self, si: u64, use_tools: bool, cancelled: bool) {
+        self.finalize_acp_tools(si, cancelled);
         self.close_step(si, use_tools);
         self.retire_stream(si);
+        self.sessions[si].turn.retries = 0;
+        self.sessions[si].turn.compacted = false;
         if use_tools {
             self.sessions[si].turn.phase = PH_TOOLS;
             self.sessions[si].turn.call_index = 0;
@@ -5361,18 +5454,13 @@ impl Daemon {
             mut acp_images := prov_types::ContentPart[];
             self.collect_blob_parts(si, turn, &blobs, emit_any, &mut parts, &mut acp_images);
             self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
-            self.sessions[si].turn.steps += 1;
-            if self.sessions[si].turn.steps >= MAX_TOOL_STEPS {
-                self.fail_turn(si, b"tool step limit reached");
-                return;
-            }
             self.sessions[si].turn.saw_done = false;
             self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
             if self.is_acp(si) {
                 self.sessions[si].turn.phase = PH_ACP;
                 match self.acp_prompt_with_images(si, combined.bytes(), &acp_images) {
                     e: DaemonError => {
-                        self.fail_turn(si, e.message.bytes());
+                        self.recover_turn(si, b"", e.message.bytes(), false, 0);
                     },
                     _ => {}
                 }
@@ -5400,11 +5488,162 @@ impl Daemon {
 
 
 
+    // A step that failed with `why` before finishing. Transient provider failures (dropped or
+    // truncated streams, malformed events, overload and rate limits) re-open the step with
+    // backoff; a context overflow compacts once and re-opens; a spent quota, an unusable route or
+    // exhausted retries continue the turn on the next `[models] fallback` route. Only what none of
+    // these recovers fails the turn.
+    fn recover_turn(&mut self, si: u64, code: &[u8], why: &[u8], transient: bool, retry_after_secs: u64) {
+        if !self.sessions[si].turn.active {
+            return;
+        }
+        turn := self.sessions[si].turn.id;
+        acp := self.is_acp(si);
+        if !acp && !self.sessions[si].turn.omit_images && Daemon::contains_image_error(why) {
+            self.sessions[si].turn.omit_images = true;
+            self.drop_step(si);
+            self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, b"Provider rejected an image in conversation history; retrying without images.", b"turn_retry");
+            self.open_stream(si);
+            return;
+        }
+        if !acp && (code == b"context_length") && !self.sessions[si].turn.compacted {
+            self.sessions[si].turn.compacted = true;
+            self.drop_step(si);
+            if self.compact(si, true) {
+                self.open_stream(si);
+                return;
+            }
+        }
+        if !acp && transient && !prov_router::quota_exhausted(code) {
+            policy := prov_router::RetryPolicy { max_attempts: MAX_STEP_RETRIES, base_delay_ms: 2000, max_delay_ms: 30000, max_retry_after_ms: 60000 };
+            attempt := self.sessions[si].turn.retries + 1;
+            if let Some(d) = policy.delay_ms(attempt, 0, retry_after_secs, code) {
+                self.sessions[si].turn.retries = attempt;
+                self.drop_step(si);
+                self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, f"{why.text()}; retrying in {(d + 999) / 1000}s (attempt {attempt} of {MAX_STEP_RETRIES})".bytes(), b"turn_retry");
+                self.open_stream_after(si, d);
+                return;
+            }
+        }
+        // A content refusal is the answer, not a fault of the model to route around.
+        if !code.ends_with(b"content_filter") && self.fallback_route(si, why) {
+            return;
+        }
+        self.fail_turn(si, why);
+    }
+
+    // Abandons a failed step's partial output before it is re-run: what streamed stays on screen
+    // and the model produces the step again.
+    fn drop_step(&mut self, si: u64) {
+        self.finalize_acp_tools(si, true);
+        self.close_thinking(si);
+        id := self.sessions[si].turn.text_block;
+        if id != 0 {
+            self.block_commit(si, id);
+            self.sessions[si].turn.text_block = 0;
+        }
+        self.sessions[si].turn.text = "".to_string();
+        self.sessions[si].turn.thinking = "".to_string();
+        self.sessions[si].turn.signature = "".to_string();
+        self.sessions[si].turn.calls.clear();
+        self.retire_stream(si);
+    }
+
+    // Moves the session to the next `[models] fallback` route this turn has not run on and
+    // continues the turn there; false when no route is left. ACP routes are skipped (their agent
+    // does not carry Borg's history) as is API billing a route does not opt into.
+    fn fallback_route(&mut self, si: u64, why: &[u8]) -> bool {
+        routes := self.settings.resolve_fallback() ?? return false;
+        cur := f"{self.provider_id(si)}|{self.sessions[si].model}";
+        if !self.sessions[si].turn.tried_routes.contains(&cur) {
+            self.sessions[si].turn.tried_routes.push(cur);
+        }
+        for r in &routes {
+            (prov, model, effort) := self.route_target(r.spec.bytes()) ?? continue;
+            key := f"{prov}|{model}";
+            if self.sessions[si].turn.tried_routes.contains(&key) {
+                continue;
+            }
+            self.sessions[si].turn.tried_routes.push(key);
+            if (prov == "gemini") || (prov == "acp") || (prov == "antigravity") {
+                continue;
+            }
+            if !r.allow_api_billing && self.api_billed(prov.bytes()) {
+                continue;
+            }
+            turn := self.sessions[si].turn.id;
+            old := self.sessions[si].model.bytes().text();
+            self.drop_step(si);
+            if self.sessions[si].acp.len() > 0 {
+                mut proc := self.sessions[si].acp.remove(0);
+                proc.close();
+            }
+            self.sessions[si].provider = prov;
+            self.sessions[si].model = model.bytes().text();
+            if effort.len() > 0 {
+                self.sessions[si].effort = effort.bytes().text();
+                self.sessions[si].turn.effort = effort;
+            }
+            sid := self.sessions[si].sid;
+            sprov := self.sessions[si].provider.bytes().text();
+            self.store.set_session_model(&sid, &sprov, &model) ?? 0;
+            self.sessions[si].baseline_effort = "".to_string();
+            self.sessions[si].acp_model = "".to_string();
+            self.broadcast_summary(si);
+            self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, f"{old} failed ({why.text()}); continuing this turn on {model}".bytes(), b"model_fallback");
+            self.open_stream(si);
+            return true;
+        }
+        false
+    }
+
+    // `model`, `model@effort`, `provider/model@effort` or `provider@effort` as (provider, model,
+    // effort); None for a provider with no default model.
+    fn route_target(&self, spec: &[u8]) -> (string, string, string)? {
+        s := spec.trim();
+        mut at := s.len();
+        for k, b in &s {
+            if b == 64 {
+                at = k;
+            }
+        }
+        left := &s[0..at];
+        effort := if at < s.len() { s[(at + 1)..].trim().to_lower().text() } else { "".to_string() };
+        if left.len() == 0 {
+            return None;
+        }
+        prov := self.infer_provider_for_model(left);
+        if prov.len() > 0 {
+            return Some((prov, left.text(), effort));
+        }
+        p := left.to_lower().text();
+        model := provider_default_model(p.bytes());
+        if model.len() == 0 {
+            return None;
+        }
+        Some((p, model, effort))
+    }
+
+    // Whether the Claude or OpenAI credential a route would spend is an API key.
+    fn api_billed(&self, prov: &[u8]) -> bool {
+        mut which := prov_auth::Provider::Claude;
+        if (prov == b"openai") || (prov == b"codex") {
+            which = .OpenAI;
+        } else if (prov != b"claude") && (prov != b"anthropic") {
+            return false;
+        }
+        auth := self.auth() ?? return false;
+        base := self.cfg.provider_base.bytes().copy();
+        cred := fresh_credential(&auth, which, &base, prov_auth::now_ms(), "route") ?? return false;
+        cred.billing == .ApiKey
+    }
+
     fn fail_turn(&mut self, si: u64, why: &[u8]) {
         if !self.sessions[si].turn.active {
             return;
         }
         turn := self.sessions[si].turn.id;
+        self.finalize_acp_tools(si, true);
         self.close_step(si, false);
         self.retire_stream(si);
         self.notice(si, turn, borg_proto::NOTICE_LEVEL_ERROR, why, b"turn_failed");
@@ -5567,7 +5806,7 @@ impl Daemon {
                     }
                 },
                 e: prov_router::NetError => {
-                    self.fail_turn(si, f"steer: {e.message}".bytes());
+                    self.recover_turn(si, b"", f"steer: {e.message}".bytes(), false, 0);
                 }
             }
             return;
@@ -5715,15 +5954,16 @@ impl Daemon {
             if steered {
                 self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
             }
-            self.sessions[si].turn.steps += 1;
-            if self.sessions[si].turn.steps >= MAX_TOOL_STEPS {
-                self.fail_turn(si, b"tool step limit reached");
-                return;
-            }
             self.open_stream(si);
             return;
         }
         c := clone_call(&self.sessions[si].turn.calls[idx]);
+        if c.name == SEND_USER_MESSAGE_TOOL {
+            r := self.send_user_message(si, &c);
+            self.sessions[si].turn.results.push(r);
+            self.sessions[si].turn.call_index += 1;
+            return;
+        }
         match self.gate_call(si, &c, 0) {
             .Allow => {
                 self.start_or_execute_tool(si, &c, None);
@@ -5736,6 +5976,19 @@ impl Daemon {
                 self.raise_approval(si, a);
             }
         }
+    }
+
+    // OG `SendUserMessage`: the message lands in the transcript as assistant text (no tool row)
+    // while the turn keeps going.
+    fn send_user_message(&mut self, si: u64, c: &prov_types::ToolCall) -> ToolResult {
+        args := prov_types::parse_json(c.arguments.bytes()) ?? jobj(json::Member[]);
+        msg := jget_str(&args, b"message");
+        if msg.bytes().trim().len() == 0 {
+            return ToolResult { id: c.id.bytes().text(), content: "send_user_message needs a non-empty string `message`.".to_string(), is_error: true };
+        }
+        turn := self.sessions[si].turn.id;
+        self.commit_new(si, turn, Block::Markdown(msg.bytes().text()));
+        return ToolResult { id: c.id.bytes().text(), content: "Message delivered to user.".to_string(), is_error: false };
     }
 
     // Dispatches an approved turn tool: `exec` and `python` run non-blockingly so incoming user
@@ -6327,6 +6580,9 @@ impl Daemon {
 
     // `conf` is the human's confirmation of exactly this computer_use action (None otherwise).
     fn execute_tool_with(&mut self, si: u64, c: &prov_types::ToolCall, conf: tool_cua::Confirmation?) -> ToolResult {
+        if c.name == SEND_USER_MESSAGE_TOOL {
+            return self.send_user_message(si, c);
+        }
         turn := self.sessions[si].turn.id;
         name := c.name.bytes().text();
         started := mono_ms();
@@ -7090,19 +7346,20 @@ impl Daemon {
         env.set(b"BORG_EXTENSION_DIR", t.dir.bytes());
         env.set(b"BORG_SESSION_ID", self.sessions[si].key.bytes());
         env.set(b"BORG_WORKDIR", self.sessions[si].cwd.bytes());
-        match process::run_with(&argv, &env, 4194304) {
-            o: process::Output => {
+        env_all := env.all();
+        match ffi_sys::run_capture(&argv, Some(&env_all), 4194304, 65536) {
+            Some(o) => {
                 if !o.succeeded() {
-                    return (false, f"{t.wire} failed ({o.show_status()}): {trunc_text(o.err(), 4000).text()}");
+                    return (false, f"{t.wire} failed (exit {o.code}): {trunc_text(&o.stderr, 4000).text()}");
                 }
-                out := o.out();
+                out := o.stdout[..];
                 if let Some(v) = prov_types::parse_json(out.trim()) {
                     return (true, json::to_text(&v));
                 }
                 return (true, out.to_text_lossy());
             },
-            e: process::Error => {
-                return (false, f"{t.wire}: {e.show()}");
+            None => {
+                return (false, f"{t.wire}: failed to spawn");
             }
         }
     }
@@ -7393,7 +7650,7 @@ impl Daemon {
                 who = self.sessions[from].key.bytes().text();
             }
             text := f"[team message from {who}]\n{body.text()}";
-            self.submit_message(to, text.bytes(), steer, false);
+            self.submit_message(to, text.bytes(), steer, false, b"team_message", b"");
         }
         id.format()
     }
@@ -7515,7 +7772,8 @@ impl Daemon {
         targets.push(csid);
         self.watchers.register_agent_watch(rt_subagents::AgentWatch { watch_id: rt_subagents::new_watch_id(), owner_session: sid, label: path.bytes().text(), targets: targets, aggregate: .Any }) ?? rt_subagents::new_watch_id();
         self.tree_delta(ci);
-        self.submit_prompt(ci, prompt, false);
+        shown := f"[task from {parent_path}]\n{prompt.text()}";
+        self.submit_message(ci, prompt, false, false, b"team_message", shown.bytes());
         (ci, path)
     }
 
@@ -7780,7 +8038,9 @@ impl Daemon {
                 }
             };
             if let Some(goal) = g {
-                return jobj(json::Member[jm("goal", goal_json(&goal))]);
+                if goal.status != .Cleared {
+                    return jobj(json::Member[jm("goal", goal_json(&goal))]);
+                }
             }
             return jobj(json::Member[jm("goal", json::Value::Null)]);
         }
@@ -7803,6 +8063,8 @@ impl Daemon {
                 status = .Complete;
             } else if st == "blocked" {
                 status = .Blocked;
+            } else if st == "paused" {
+                status = .Paused;
             } else if st != "active" {
                 return derr(b"status must be active, complete or blocked");
             }
@@ -8130,7 +8392,7 @@ impl Daemon {
                     self.warm_acp[0].pending_cwd = "".to_string();
                     return;
                 }
-                if st == WARM_SESSION {
+                if (st == WARM_SESSION) || (st == WARM_MODEL) {
                     self.warm_acp[0].pending_cwd = target_cwd;
                     return;
                 }
@@ -8146,6 +8408,7 @@ impl Daemon {
                     _ => {
                         w.cwd = target_cwd;
                         w.pending_cwd = "".to_string();
+                        w.acp_model = "".to_string();
                         w.state = WARM_SESSION;
                         w.started_ms = mono_ms();
                         self.warm_acp.push(w);
@@ -8178,6 +8441,7 @@ impl Daemon {
             pending_cwd: "".to_string(),
             full: full,
             acp_cmd: self.cfg.acp_cmd.bytes().text(),
+            acp_model: "".to_string(),
             started_ms: mono_ms(),
         });
     }
@@ -8231,6 +8495,54 @@ impl Daemon {
                                         }
                                     }
                                 } else {
+                                    // Pre-select the configured Gemini model+effort while idle so the first turn pays 0ms.
+                                    mut wm := self.cfg.model.bytes().text();
+                                    if (wm.len() == 0) || !wm.bytes().starts_with(b"gemini") {
+                                        wm = provider_default_model(b"gemini");
+                                    }
+                                    we := self.settings.prefs.effort.bytes().text();
+                                    want := f"{wm}@{we}";
+                                    if (wm.len() > 0) && (w.proc.client.models.len() > 0) {
+                                        match w.proc.client.set_model_effort(wm.bytes(), we.bytes()) {
+                                            line: string => {
+                                                match w.proc.child.write_line(line.bytes()) {
+                                                    e: prov_router::NetError => { _ := e; w.state = WARM_READY; },
+                                                    _ => {
+                                                        w.acp_model = want;
+                                                        w.state = WARM_MODEL;
+                                                        w.started_ms = mono_ms();
+                                                    }
+                                                }
+                                            },
+                                            e: prov_acp::AcpError => {
+                                                _ := e;
+                                                w.state = WARM_READY;
+                                            }
+                                        }
+                                    } else {
+                                        w.state = WARM_READY;
+                                    }
+                                }
+                            } else if (w.state == WARM_MODEL) && (m == "session/set_model") {
+                                if (w.pending_cwd.len() > 0) && (w.pending_cwd != w.cwd) {
+                                    next_cwd := w.pending_cwd.bytes().text();
+                                    w.pending_cwd = "".to_string();
+                                    w.acp_model = "".to_string();
+                                    servers := prov_acp::McpServerSpec[];
+                                    prefix := static_prefix(&self.prefix_tools, &self.prefix_notes);
+                                    match w.proc.start_new_session(next_cwd.bytes(), &servers, prefix.system_prompt.bytes()) {
+                                        e: prov_router::NetError => {
+                                            _ := e;
+                                            ok = false;
+                                            break;
+                                        },
+                                        _ => {
+                                            w.cwd = next_cwd;
+                                            w.state = WARM_SESSION;
+                                            w.started_ms = mono_ms();
+                                        }
+                                    }
+                                } else {
                                     w.state = WARM_READY;
                                 }
                             }
@@ -8260,7 +8572,7 @@ impl Daemon {
         }
     }
 
-    fn take_warm_acp(&mut self, cwd: &[u8], full: bool, system: &[u8]) -> prov_router::AcpProcess? {
+    fn take_warm_acp(&mut self, cwd: &[u8], full: bool, system: &[u8]) -> (prov_router::AcpProcess, string)? {
         if self.warm_acp.len() == 0 {
             return None;
         }
@@ -8288,7 +8600,7 @@ impl Daemon {
                 },
                 _ => {}
             }
-            return Some(w.proc);
+            return Some((w.proc, "".to_string()));
         }
         if w.state == WARM_SESSION {
             match w.proc.await_ready("session/new", 20000) {
@@ -8309,10 +8621,20 @@ impl Daemon {
                     _ => {}
                 }
             }
-            return Some(w.proc);
+            return Some((w.proc, "".to_string()));
+        }
+        if w.state == WARM_MODEL {
+            match w.proc.await_ready("session/set_model", 5000) {
+                e: prov_router::NetError => {
+                    _ := e;
+                    w.acp_model = "".to_string();
+                },
+                _ => {}
+            }
         }
         // WARM_READY: 0 ms if cwd matches, ~64 ms `session/new` on the warm proc if cwd differs!
         if w.cwd.bytes() != cwd {
+            w.acp_model = "".to_string();
             match w.proc.new_session_sync(cwd, &servers, system, 20000) {
                 e: prov_router::NetError => {
                     _ := e;
@@ -8322,7 +8644,7 @@ impl Daemon {
                 _ => {}
             }
         }
-        Some(w.proc)
+        Some((w.proc, w.acp_model))
     }
 
     fn acp_prompt(&mut self, si: u64, text: &[u8]) -> DaemonError!() {
@@ -8342,10 +8664,11 @@ impl Daemon {
             cwd := self.sessions[si].cwd.bytes().copy();
             prefix := static_prefix(&self.prefix_tools, &self.prefix_notes);
             mut proc_opt := self.take_warm_acp(&cwd, full, prefix.system_prompt.bytes());
-            if let Some(warm_proc) = proc_opt {
+            if let Some(warm_pair) = proc_opt {
+                (warm_proc, warm_model) := warm_pair;
                 self.sessions[si].acp.push(warm_proc);
                 self.sessions[si].acp_full = full;
-                self.sessions[si].acp_model = "".to_string();
+                self.sessions[si].acp_model = warm_model;
             } else {
                 argv := self.acp_argv(full);
                 mut proc := match prov_router::spawn_acp(&argv, &cwd, prov_acp::antigravity()) {
@@ -8375,8 +8698,15 @@ impl Daemon {
         if (model.len() > 0) && (proc.client.models.len() > 0) && (want != self.sessions[si].acp_model) {
             match proc.client.set_model_effort(model.bytes(), effort.bytes()) {
                 line: string => {
-                    proc.child.write_line(line.bytes()) ?? ();
-                    self.sessions[si].acp_model = want;
+                    match proc.child.write_line(line.bytes()) {
+                        e: prov_router::NetError => { _ := e; },
+                        _ => {
+                            match proc.await_ready("session/set_model", 5000) {
+                                e: prov_router::NetError => { _ := e; },
+                                _ => { self.sessions[si].acp_model = want; }
+                            }
+                        }
+                    }
                 },
                 e: prov_acp::AcpError => {
                     turn := self.sessions[si].turn.id;
@@ -8432,7 +8762,7 @@ impl Daemon {
 
     fn acp_pump(&mut self, si: u64) {
         if self.sessions[si].acp.len() == 0 {
-            self.fail_turn(si, b"ACP agent is gone");
+            self.recover_turn(si, b"", b"ACP agent is gone", false, 0);
             return;
         }
         mut proc := self.sessions[si].acp.remove(0);
@@ -8449,18 +8779,126 @@ impl Daemon {
             },
             e: prov_router::NetError => {
                 if e.code != "timeout" {
-                    self.fail_turn(si, f"ACP agent: {e.message}".bytes());
                     mut proc := self.sessions[si].acp.remove(0);
                     proc.close();
+                    self.recover_turn(si, b"", f"ACP agent: {e.message}".bytes(), false, 0);
                 }
             }
         }
+    }
+
+    fn on_acp_tool_row(&mut self, si: u64, row: prov_acp::ToolRow) {
+        self.close_thinking(si);
+        tid := self.sessions[si].turn.text_block;
+        if tid != 0 {
+            self.block_commit(si, tid);
+            self.sessions[si].turn.text_block = 0;
+        }
+        st := row.status.bytes();
+        status: u16 = if (st == b"completed") || (st == b"succeeded") || (st == b"done") {
+            borg_proto::TOOL_STATUS_SUCCEEDED
+        } else if (st == b"failed") || (st == b"error") {
+            borg_proto::TOOL_STATUS_FAILED
+        } else if (st == b"cancelled") || (st == b"canceled") {
+            borg_proto::TOOL_STATUS_CANCELLED
+        } else {
+            borg_proto::TOOL_STATUS_RUNNING
+        };
+        terminal := status != borg_proto::TOOL_STATUS_RUNNING;
+        cid := if row.id.len() > 0 { row.id.bytes().text() } else { f"acp-{mono_ms()}" };
+        mut found: u64? = None;
+        for i, at in &self.sessions[si].turn.acp_tools {
+            if at.call_id == cid {
+                found = Some(i);
+                break;
+            }
+        }
+        if let Some(idx) = found {
+            if row.kind.len() > 0 {
+                self.sessions[si].turn.acp_tools[idx].tool_name = row.kind.bytes().text();
+            }
+            if row.title.len() > 0 {
+                self.sessions[si].turn.acp_tools[idx].summary = row.title.bytes().text();
+            }
+            self.sessions[si].turn.acp_tools[idx].terminal = terminal;
+            bid := self.sessions[si].turn.acp_tools[idx].block_id;
+            tname := self.sessions[si].turn.acp_tools[idx].tool_name.bytes().text();
+            summ := self.sessions[si].turn.acp_tools[idx].summary.bytes().text();
+            dur: u32? = if terminal { Some((mono_ms() - self.sessions[si].turn.acp_tools[idx].started_ms).min(4294967295).wrap_u32()) } else { None };
+            card := Block::ToolCall(borg_types::ToolCallBlock {
+                call_id: trunc_text(cid.bytes(), 120).text(),
+                tool_name: trunc_text(tname.bytes(), 120).text(),
+                status: borg_proto::ToolStatus(status),
+                summary: trunc_text(summ.bytes(), 1000).text(),
+                exit_code: None,
+                duration_ms: dur
+            });
+            self.block_replace(si, bid, card);
+            if terminal {
+                self.block_commit(si, bid);
+            }
+            return;
+        }
+        tname := if row.kind.len() > 0 { row.kind.bytes().text() } else if row.title.len() > 0 { row.title.bytes().text() } else { "tool".to_string() };
+        summ := if row.title.len() > 0 { row.title.bytes().text() } else { tname.bytes().text() };
+        turn := self.sessions[si].turn.id;
+        dur: u32? = if terminal { Some(0) } else { None };
+        card := Block::ToolCall(borg_types::ToolCallBlock {
+            call_id: trunc_text(cid.bytes(), 120).text(),
+            tool_name: trunc_text(tname.bytes(), 120).text(),
+            status: borg_proto::ToolStatus(status),
+            summary: trunc_text(summ.bytes(), 1000).text(),
+            exit_code: None,
+            duration_ms: dur
+        });
+        bid := self.block_open(si, turn, card);
+        if terminal {
+            self.block_commit(si, bid);
+        }
+        self.sessions[si].turn.acp_tools.push(AcpToolBlock {
+            call_id: cid,
+            block_id: bid,
+            started_ms: mono_ms(),
+            tool_name: tname,
+            summary: summ,
+            terminal: terminal
+        });
+    }
+
+    fn finalize_acp_tools(&mut self, si: u64, cancelled: bool) {
+        st := if cancelled { borg_proto::TOOL_STATUS_CANCELLED } else { borg_proto::TOOL_STATUS_SUCCEEDED };
+        mut k: u64 = 0;
+        while k < self.sessions[si].turn.acp_tools.len() {
+            if !self.sessions[si].turn.acp_tools[k].terminal {
+                self.sessions[si].turn.acp_tools[k].terminal = true;
+                bid := self.sessions[si].turn.acp_tools[k].block_id;
+                cid := self.sessions[si].turn.acp_tools[k].call_id.bytes().text();
+                tname := self.sessions[si].turn.acp_tools[k].tool_name.bytes().text();
+                summ := self.sessions[si].turn.acp_tools[k].summary.bytes().text();
+                dur := (mono_ms() - self.sessions[si].turn.acp_tools[k].started_ms).min(4294967295).wrap_u32();
+                card := Block::ToolCall(borg_types::ToolCallBlock {
+                    call_id: trunc_text(cid.bytes(), 120).text(),
+                    tool_name: trunc_text(tname.bytes(), 120).text(),
+                    status: borg_proto::ToolStatus(st),
+                    summary: trunc_text(summ.bytes(), 1000).text(),
+                    exit_code: None,
+                    duration_ms: Some(dur)
+                });
+                self.block_replace(si, bid, card);
+                self.block_commit(si, bid);
+            }
+            k += 1;
+        }
+        self.sessions[si].turn.acp_tools.clear();
     }
 
     fn on_acp_event(&mut self, si: u64, ev: prov_acp::AcpEvent) {
         match ev {
             .Provider(p) => {
                 self.on_provider_event(si, p);
+            },
+            .ToolRow(row) => {
+                self.on_acp_tool_row(si, row);
             },
             .Permission(req) => {
                 turn := self.sessions[si].turn.id;
@@ -9010,7 +9448,7 @@ impl Daemon {
         }
         if m.wake {
             text := f"[peer message from participant:{m.from_participant} on host {m.peer_host_hex}]\n{m.text}";
-            self.submit_message(si, text.bytes(), steer, false);
+            self.submit_message(si, text.bytes(), steer, false, b"peer_message", b"");
         }
     }
 
@@ -9852,10 +10290,7 @@ impl Daemon {
             "claude-haiku-5-5".to_string(),
             "gpt-6.2-sol".to_string(),
             "gpt-6.2-astra".to_string(),
-            "gpt-6.1-sol".to_string(),
             "gpt-6.1-terra".to_string(),
-            "gpt-6-astra".to_string(),
-            "gpt-6-sol".to_string(),
             "gpt-6-luna".to_string(),
             "muse-wonder-1.0".to_string(),
             "muse-wonder-full-1.0".to_string(),
@@ -10318,19 +10753,23 @@ impl Daemon {
         if method == b"settings.get" {
             if self.cfg.warm_acp {
                 mut needs_warm := true;
+                mut warm_cwd := jget_str(params, b"cwd").bytes().copy();
+                mut warm_full := self.cfg.permission == .FullAccess;
                 if let Some(x) = self.param_session(params) {
                     if self.sessions[x].acp.len() > 0 {
                         needs_warm = false;
+                    } else {
+                        if (warm_cwd.len() == 0) && (self.sessions[x].cwd.len() > 0) {
+                            warm_cwd = self.sessions[x].cwd.bytes().copy();
+                        }
+                        warm_full = self.sessions[x].access == .FullAccess;
                     }
                 }
                 if needs_warm {
-                    req_cwd := jget_str(params, b"cwd");
-                    if req_cwd.len() > 0 {
-                        self.ensure_warm_acp(req_cwd.bytes(), self.cfg.permission == .FullAccess);
-                    } else {
-                        ws := self.cfg.workspace.bytes().copy();
-                        self.ensure_warm_acp(&ws, self.cfg.permission == .FullAccess);
+                    if warm_cwd.len() == 0 {
+                        warm_cwd = self.cfg.workspace.bytes().copy();
                     }
+                    self.ensure_warm_acp(&warm_cwd, warm_full);
                 }
             }
             return self.settings_json(si);
@@ -10359,8 +10798,16 @@ impl Daemon {
                 self.apply_setting(self.param_session(params), b"provider", explicit_prov.bytes());
                 self.apply_model_only(self.param_session(params), value.bytes());
                 if self.cfg.warm_acp && ((explicit_prov == "gemini") || (explicit_prov == "acp") || (explicit_prov == "antigravity")) {
-                    ws := self.cfg.workspace.bytes().copy();
-                    self.ensure_warm_acp(&ws, self.cfg.permission == .FullAccess);
+                    if let Some(x) = self.param_session(params) {
+                        if self.sessions[x].acp.len() == 0 {
+                            scwd := self.sessions[x].cwd.bytes().copy();
+                            sfull := self.sessions[x].access == .FullAccess;
+                            self.ensure_warm_acp(&scwd, sfull);
+                        }
+                    } else {
+                        ws := self.cfg.workspace.bytes().copy();
+                        self.ensure_warm_acp(&ws, self.cfg.permission == .FullAccess);
+                    }
                 }
                 return self.settings_json(si);
             }
@@ -10372,9 +10819,17 @@ impl Daemon {
             }
             self.write_setting(key.bytes(), value.bytes())?;
             self.apply_setting(self.param_session(params), key.bytes(), value.bytes());
-            if self.cfg.warm_acp && ((self.cfg.provider == "gemini") || (self.cfg.provider == "acp") || (self.cfg.provider == "antigravity")) {
-                ws := self.cfg.workspace.bytes().copy();
-                self.ensure_warm_acp(&ws, self.cfg.permission == .FullAccess);
+            if self.cfg.warm_acp {
+                if let Some(x) = self.param_session(params) {
+                    if self.is_acp(x) && (self.sessions[x].acp.len() == 0) {
+                        scwd := self.sessions[x].cwd.bytes().copy();
+                        sfull := self.sessions[x].access == .FullAccess;
+                        self.ensure_warm_acp(&scwd, sfull);
+                    }
+                } else if (self.cfg.provider == "gemini") || (self.cfg.provider == "acp") || (self.cfg.provider == "antigravity") {
+                    ws := self.cfg.workspace.bytes().copy();
+                    self.ensure_warm_acp(&ws, self.cfg.permission == .FullAccess);
+                }
             }
             return self.settings_json(si);
         }
@@ -11503,7 +11958,7 @@ fn tool_effect(name: &[u8]) -> tool_registry::ToolEffectClass {
     if (name == b"read_file") || (name == b"list_files") || (name == b"search_files") {
         return .ReadOnly;
     }
-    if (name == b"web_search") || (name == b"show_image") || (name == b"list_agents") || (name == b"list_unread_team_messages") || (name == b"get_goal") || (name == b"get_plan") || (name == b"list_watchers") || (name == b"list_extensions") || (name == b"list_instances") || (name == b"get_message_status") {
+    if (name == b"web_search") || (name == b"show_image") || (name == b"send_user_message") || (name == b"list_agents") || (name == b"list_unread_team_messages") || (name == b"get_goal") || (name == b"get_plan") || (name == b"list_watchers") || (name == b"list_extensions") || (name == b"list_instances") || (name == b"get_message_status") {
         return .ReadOnly;
     }
     if tool_lsp::is_lsp_tool(name) || tool_mcp::is_mcp_exempt(name) {
@@ -11584,6 +12039,16 @@ fn read_executable_hash(path: &[u8]) -> u8[]? {
         return None;
     }
     Some(sha256(&data))
+}
+
+// The model a provider runs when none is named ("" when it has no default).
+fn provider_default_model(provider: &[u8]) -> string {
+    match provider {
+        "openai" | "codex" => "gpt-6.2-sol".to_string(),
+        "gemini" => "gemini-4-neon".to_string(),
+        "claude" | "anthropic" => "claude-opus-5-5".to_string(),
+        _ => "".to_string()
+    }
 }
 
 pub fn infer_builtin_provider(model: &[u8]) -> string {

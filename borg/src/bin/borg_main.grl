@@ -26,6 +26,7 @@ fn help() {
 
 Usage:
   borg [PROMPT]                   open the TUI (and send PROMPT)
+  borg resume [UUID]              resume the latest session (or a specific UUID)
   borg --session <uuid>           open a session
   borg --connect <target>         connect via unix:PATH, tls://HOST:PORT, or wss://URL
   borg --ca <pem-path>            TLS CA certificate for remote --connect (or BORG_TLS_CA)
@@ -1119,6 +1120,7 @@ fn tui(cli: &tui_app::Cli, slash: &[u8]) -> u64 {
     opts := tui_app::RunOptions {
         client: client,
         session_id: tui_app::parse_uuid(&cli.session) ?? u8[],
+        resume_latest: cli.resume_latest,
         target: target,
         ca_file: ca_file,
         prompt: cli.prompt.copy(),

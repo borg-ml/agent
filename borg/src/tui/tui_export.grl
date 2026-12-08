@@ -798,6 +798,7 @@ fn goal_status_word(status: u16) -> u8[] {
     if status == tui_render::GOAL_PAUSED { return "paused".bytes().copy(); }
     if status == tui_render::GOAL_BLOCKED { return "blocked".bytes().copy(); }
     if status == tui_render::GOAL_COMPLETE { return "complete".bytes().copy(); }
+    if status == tui_render::GOAL_CLEARED { return "cleared".bytes().copy(); }
     return "active".bytes().copy();
 }
 
@@ -949,7 +950,7 @@ pub fn format_markdown(entries: &[tui_render::RenderEntry], meta: &ExportSession
     for i in entries.len() {
         e := &entries[i];
         match e.kind {
-            .User => {
+            .User | .AgentMsg | .PeerMsg => {
                 if wrote_any {
                     out.append("\n---\n\n".bytes());
                 }
@@ -1222,7 +1223,9 @@ fn kind_name(k: tui_render::RenderEntryKind) -> u8[] {
         .Subagent => { return "subagent".bytes().copy(); },
         .Peer => { return "peer".bytes().copy(); },
         .Notice => { return "notice".bytes().copy(); },
-        .Error => { return "error".bytes().copy(); }
+        .Error => { return "error".bytes().copy(); },
+        .AgentMsg => { return "agent_message".bytes().copy(); },
+        .PeerMsg => { return "peer_message".bytes().copy(); }
     }
 }
 

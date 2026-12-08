@@ -151,3 +151,194 @@ pub extern "C" lib "borg_sys" fn borg_keychain_get(
     out_len: &mut SizeOut
 ) -> i32;
 pub extern "C" lib "borg_sys" fn borg_keychain_delete(service: CStr, account: CStr) -> i32;
+
+extern "C" lib "c" as "poll" fn c_sys_poll(fds: CMutPtr, count: u64, timeout: i32) -> i32;
+extern "C" lib "c" as "read" fn c_sys_read(fd: i32, buf: &mut [u8]) -> i64;
+
+pub struct CaptureOutput {
+    pub stdout: u8[],
+    pub stderr: u8[],
+    pub state: i32,
+    pub code: i32,
+    pub truncated: bool
+}
+
+impl CaptureOutput {
+    pub fn succeeded(&self) -> bool {
+        return (self.state == BORG_PROC_EXITED) && (self.code == 0);
+    }
+}
+
+fn cap_cstr(s: &[u8]) -> u8[] {
+    mut out := s.copy();
+    out.push(0);
+    return out;
+}
+
+fn cap_ptr_table(items: &u8[][]) -> u8[] {
+    mut ptrs := u8[];
+    for a in items {
+        w := a.data_addr();
+        for k in 8 {
+            ptrs.push(((w >> (8 * k)) & 255).wrap_u8());
+        }
+    }
+    for _ in 8 {
+        ptrs.push(0);
+    }
+    return ptrs;
+}
+
+fn cap_poll_push(fds: &mut u8[], fd: i64) {
+    v := fd.wrap_u32();
+    fds.push((v & 255).wrap_u8());
+    fds.push(((v >> 8) & 255).wrap_u8());
+    fds.push(((v >> 16) & 255).wrap_u8());
+    fds.push(((v >> 24) & 255).wrap_u8());
+    fds.push(1);
+    fds.push(0);
+    fds.push(0);
+    fds.push(0);
+}
+
+// Runs `argv` with blocking stdout/stderr pipes (avoiding Grail's O_NONBLOCK host::pipe, which
+// causes child processes like Wayland wl-paste to hit EAGAIN and silently truncate large images).
+pub fn run_capture(argv: &u8[][], env_entries: &u8[][]?, max_out: u64, max_err: u64) -> CaptureOutput? {
+    if argv.len() == 0 {
+        return None;
+    }
+    mut cargs := u8[][];
+    for a in argv {
+        cargs.push(cap_cstr(a));
+    }
+    arg_ptrs := cap_ptr_table(&cargs);
+    mut cenv := u8[][];
+    mut env_ptrs := u8[];
+    mut has_env := false;
+    match env_entries {
+        Some(es) => {
+            has_env = true;
+            for e in es {
+                cenv.push(cap_cstr(e));
+            }
+            env_ptrs = cap_ptr_table(&cenv);
+        },
+        None => {}
+    }
+    mut proc: BorgProc;
+    mut rc: i32 = 0;
+    unsafe {
+        mut env_ptr := CPtr::null();
+        if has_env {
+            env_ptr = env_ptrs.cptr();
+        }
+        opts := BorgSpawnOpts {
+            path: cargs[0].cptr(),
+            argv: arg_ptrs.cptr(),
+            envp: env_ptr,
+            cwd: CPtr::null(),
+            flags: BORG_SPAWN_PDEATHSIG,
+            stdin_mode: BORG_STDIO_NULL,
+            stdout_mode: BORG_STDIO_PIPE,
+            stderr_mode: BORG_STDIO_PIPE,
+            rlimit_as_bytes: 0,
+            rlimit_nofile: 0
+        };
+        rc = borg_proc_spawn(opts, &mut proc);
+    }
+    if rc != 0 {
+        return None;
+    }
+    mut out := u8[];
+    mut err := u8[];
+    mut out_fd := proc.stdout_fd;
+    mut err_fd := proc.stderr_fd;
+    mut truncated := false;
+    mut buf := u8[0; 32768];
+    while (out_fd >= 0) || (err_fd >= 0) {
+        mut pfds := u8[];
+        mut out_idx: u64 = 99;
+        mut err_idx: u64 = 99;
+        mut nfds: u64 = 0;
+        if out_fd >= 0 {
+            out_idx = nfds;
+            cap_poll_push(&mut pfds, out_fd);
+            nfds += 1;
+        }
+        if err_fd >= 0 {
+            err_idx = nfds;
+            cap_poll_push(&mut pfds, err_fd);
+            nfds += 1;
+        }
+        mut ready: i32 = 0;
+        unsafe {
+            ready = c_sys_poll(pfds.cptr_mut(), nfds, 100);
+        }
+        if ready <= 0 {
+            continue;
+        }
+        if (out_idx < nfds) && ((pfds[8 * out_idx + 6] & 57) != 0) {
+            if (pfds[8 * out_idx + 6] & 32) != 0 {
+                unsafe { borg_fd_close(out_fd); }
+                out_fd = -1;
+            } else {
+                mut n: i64 = 0;
+                unsafe { n = c_sys_read(out_fd.wrap_i32(), &mut buf); }
+                if n > 0 {
+                    nu := n.u64();
+                    if out.len() + nu > max_out {
+                        truncated = true;
+                        unsafe { borg_fd_close(out_fd); }
+                        out_fd = -1;
+                    } else {
+                        out.append(&buf[0..nu]);
+                    }
+                } else if n == 0 {
+                    unsafe { borg_fd_close(out_fd); }
+                    out_fd = -1;
+                }
+            }
+        }
+        if (err_idx < nfds) && ((pfds[8 * err_idx + 6] & 57) != 0) {
+            if (pfds[8 * err_idx + 6] & 32) != 0 {
+                unsafe { borg_fd_close(err_fd); }
+                err_fd = -1;
+            } else {
+                mut n: i64 = 0;
+                unsafe { n = c_sys_read(err_fd.wrap_i32(), &mut buf); }
+                if n > 0 {
+                    nu := n.u64();
+                    if err.len() + nu > max_err {
+                        truncated = true;
+                        unsafe { borg_fd_close(err_fd); }
+                        err_fd = -1;
+                    } else {
+                        err.append(&buf[0..nu]);
+                    }
+                } else if n == 0 {
+                    unsafe { borg_fd_close(err_fd); }
+                    err_fd = -1;
+                }
+            }
+        }
+    }
+    mut st := BorgExitStatus { state: BORG_PROC_RUNNING, code: 0 };
+    mut spins: u64 = 0;
+    while spins < 5000 {
+        mut wrc: i32 = 0;
+        unsafe { wrc = borg_proc_try_wait(proc.id, &mut st); }
+        if (wrc != 0) || (st.state != BORG_PROC_RUNNING) {
+            break;
+        }
+        mut dummy := u8[0; 8];
+        unsafe { c_sys_poll(dummy.cptr_mut(), 0, 2); }
+        spins += 1;
+    }
+    return Some(CaptureOutput {
+        stdout: out,
+        stderr: err,
+        state: st.state,
+        code: st.code,
+        truncated: truncated
+    });
+}

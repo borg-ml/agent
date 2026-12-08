@@ -442,7 +442,9 @@ impl SubagentSupervisor {
 pub enum GoalStatus: u8 {
     Active = 0,
     Complete = 1,
-    Blocked = 2
+    Blocked = 2,
+    Paused = 3,
+    Cleared = 4
 }
 
 impl GoalStatus {
@@ -451,6 +453,8 @@ impl GoalStatus {
             0 => { return Some(.Active); },
             1 => { return Some(.Complete); },
             2 => { return Some(.Blocked); },
+            3 => { return Some(.Paused); },
+            4 => { return Some(.Cleared); },
             _ => { return None; }
         }
     }
@@ -646,7 +650,7 @@ impl GoalPlanManager {
             return err(.Invalid, "goal", "objective is empty");
         }
         if let Some(existing) = self.get_goal(session)? {
-            if existing.status != .Complete {
+            if (existing.status != .Complete) && (existing.status != .Cleared) {
                 return err(.Conflict, "goal", "session already has an open goal");
             }
         }

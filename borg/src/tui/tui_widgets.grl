@@ -161,7 +161,11 @@ pub enum ItemKind: u8 {
     Notice = 8,
     Checkpoint = 9,
     // The session goal: `text` is the objective, `status` a `tui_render::GOAL_*`.
-    Goal = 10
+    Goal = 10,
+    // Team/subagent message (`label` is sender path, rendered in SUBAGENT_PURPLE).
+    AgentMsg = 11,
+    // Cross-host peer message (`label` is sender, rendered in PEER_PURPLE).
+    PeerMsg = 12
 }
 
 // Plan item status, the `PlanItemStatus` values of borg_proto.
@@ -595,7 +599,8 @@ pub struct Model {
     pub shell_box: tui_state::Rect,
     pub git_committing: bool,
     pub git_pushing: bool,
-    pub git_pulling: bool
+    pub git_pulling: bool,
+    pub overflows: bool
 }
 
 impl Model {
@@ -677,7 +682,8 @@ impl Model {
             shell_box: tui_state::Rect { x: 0, y: 0, w: 0, h: 0 },
             git_committing: false,
             git_pushing: false,
-            git_pulling: false
+            git_pulling: false,
+            overflows: false
         };
     }
 
@@ -833,6 +839,12 @@ fn human_tool_name(raw: &[u8]) -> u8[] {
         "list_agents" => { return "List agents".bytes().copy(); },
         "interrupt_agent" => { return "Stop agent".bytes().copy(); },
         "send_message" => { return "Send message".bytes().copy(); },
+        "followup_task" => { return "Follow up".bytes().copy(); },
+        "wait_agent" => { return "Wait for agent".bytes().copy(); },
+        "scout" => { return "Scout".bytes().copy(); },
+        "broadcast_team" => { return "Broadcast".bytes().copy(); },
+        "list_unread_team_messages" => { return "Read team messages".bytes().copy(); },
+        "acknowledge_team_message" => { return "Acknowledge message".bytes().copy(); },
         "watch" => { return "Watch".bytes().copy(); },
         "list_watchers" => { return "List watches".bytes().copy(); },
         "stop_watcher" => { return "Stop watch".bytes().copy(); },
@@ -873,6 +885,16 @@ fn human_tool_detail(raw_name: &[u8], text: &[u8]) -> u8[] {
         }
     }
     return first_line(clean);
+}
+
+// OG OperationKind: subagent-management calls are delegations (pink), watches pink, peers violet.
+fn tool_kind(raw: &[u8]) -> u8 {
+    match raw {
+        "spawn_agent" | "scout" | "list_agents" | "interrupt_agent" | "send_message" | "followup_task" | "wait_agent" | "broadcast_team" | "list_unread_team_messages" | "acknowledge_team_message" => { return tui_render::TOOL_KIND_DELEGATION; },
+        "watch" | "list_watchers" | "stop_watcher" | "await_watchers" => { return tui_render::TOOL_KIND_WATCH; },
+        "list_instances" | "get_message_status" => { return tui_render::TOOL_KIND_PEER; },
+        _ => { return tui_render::TOOL_KIND_PLAIN; }
+    }
 }
 
 fn tool_view(it: &Item) -> tui_render::ToolCallView {
@@ -925,6 +947,7 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
         lang = (if command { "command" } else if t.starts_with("{") || t.starts_with("[") { "json" } else { "text" }).bytes().copy();
     }
     mut v := tui_render::ToolCallView::new(&name, &detail, &lang, &body);
+    v.kind = tool_kind(&it.label);
     v.output = output;
     v.status = status;
     running := (status == TOOL_PENDING) || (status == TOOL_RUNNING);
@@ -979,6 +1002,12 @@ fn build_entries(m: &Model, width: u64, items: &mut u64[]) -> tui_render::Render
             for a in &it.attachments {
                 e.attachments.push(a.copy());
             }
+        } else if k == .AgentMsg {
+            e = tui_render::RenderEntry::new(.AgentMsg, &it.text);
+            e.label = it.label.copy();
+        } else if k == .PeerMsg {
+            e = tui_render::RenderEntry::new(.PeerMsg, &it.text);
+            e.label = it.label.copy();
         } else if k == .Assistant {
             e = tui_render::RenderEntry::new(.Assistant, &it.text);
             e.label = v.assistant_label.copy();
@@ -1005,6 +1034,10 @@ fn build_entries(m: &Model, width: u64, items: &mut u64[]) -> tui_render::Render
         } else if k == .Goal {
             e = tui_render::RenderEntry::new(.Goal, &it.text);
             e.status = it.status;
+            e.started_ms = it.at_ms;
+            if it.elapsed_ms != 0 {
+                e.ended_ms = it.at_ms + it.elapsed_ms;
+            }
         } else if k == .Error {
             e = tui_render::RenderEntry::new(.Error, &it.text);
             e.label = it.label.copy();
@@ -1020,8 +1053,9 @@ fn build_entries(m: &Model, width: u64, items: &mut u64[]) -> tui_render::Render
 }
 
 // Accordion states for the runs of two or more consecutive calls: the user's choice, else open
-// when tools auto-expand (tui_render keeps a run open while it is running).
-fn run_views(m: &Model, entries: &tui_render::RenderEntry[], items: &u64[]) -> tui_render::RunView[] {
+// when tools auto-expand or while the run is running. A run that opens because it is running
+// lands in `pins` so it stays open after its calls finish (until the user collapses it).
+fn run_views(m: &Model, entries: &tui_render::RenderEntry[], items: &u64[], pins: &mut u64[]) -> tui_render::RunView[] {
     mut out := tui_render::RunView[];
     auto := m.settings.values.auto_expand_tools;
     mut i: u64 = 0;
@@ -1044,8 +1078,17 @@ fn run_views(m: &Model, entries: &tui_render::RenderEntry[], items: &u64[]) -> t
                     found = true;
                 }
             }
-            if !found && auto {
-                out.push(tui_render::RunView { start: i, expanded: true, scroll: 0, follow: true });
+            if !found {
+                mut running := false;
+                for k in i..j {
+                    running = running || m.items[items[k]].is_running();
+                }
+                if running {
+                    pins.push(bid);
+                }
+                if auto || running {
+                    out.push(tui_render::RunView { start: i, expanded: true, scroll: 0, follow: true });
+                }
             }
         }
         i = j;
@@ -1146,7 +1189,11 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
     opts.hovered_link = m.hovered_link;
     opts.animate = false;
     opts.viewport_h = run_viewport_h(m);
-    opts.runs = run_views(m, &entries, &items);
+    mut pins := u64[];
+    opts.runs = run_views(m, &entries, &items, &mut pins);
+    for bid in &pins {
+        m.run_views.push(RunUi { block_id: bid.*, expanded: true, scroll: 0, follow: true });
+    }
     m.rendered = tui_render::render_transcript(&entries, &opts);
     m.sel_ranges = selection_ranges(&m.rendered);
     mut flags := bool[];
@@ -1290,55 +1337,104 @@ pub struct ComposerLayout {
     pub cursor_col: u64
 }
 
+struct WrapTok {
+    bs: u64,
+    be: u64,
+    w: u64,
+    ws: bool
+}
+
+fn push_wrapped_line(text: &[u8], line_start: u64, line_end: u64, width: u64, lines: &mut u8[][], starts: &mut u64[]) {
+    if line_start >= line_end {
+        lines.push(u8[]);
+        starts.push(line_start);
+        return;
+    }
+    mut toks := WrapTok[];
+    mut i := line_start;
+    while i < line_end {
+        d := tui_term::decode_utf8(text, i);
+        n := d.len.max(1);
+        be := (i + n).min(line_end);
+        cw := tui_term::char_width(d.cp);
+        ws := (d.cp == 32) || (d.cp == 9);
+        toks.push(WrapTok { bs: i, be: be, w: cw, ws: ws });
+        i = be;
+    }
+    mut start: u64 = 0;
+    while start < toks.len() {
+        mut end := start;
+        mut cells: u64 = 0;
+        while end < toks.len() {
+            next := cells + toks[end].w;
+            if (end > start) && (next > width) {
+                break;
+            }
+            cells = next;
+            end += 1;
+            if cells >= width {
+                break;
+            }
+        }
+        if end < toks.len() {
+            mut k := end;
+            while k > start + 1 {
+                k -= 1;
+                if toks[k].ws {
+                    end = k + 1;
+                    break;
+                }
+            }
+        }
+        bs := toks[start].bs;
+        be := toks[end - 1].be;
+        lines.push(text[bs..be].copy());
+        starts.push(bs);
+        start = end;
+    }
+}
+
 pub fn composer_layout(text: &[u8], cursor: u64, w: u64) -> ComposerLayout {
     width := w.max(1);
     mut lines := u8[][];
     mut starts := u64[];
-    mut cur := u8[];
-    mut cur_start: u64 = 0;
-    mut cur_w: u64 = 0;
+    if text.len() == 0 {
+        lines.push(u8[]);
+        starts.push(0);
+    } else {
+        mut seg_start: u64 = 0;
+        mut i: u64 = 0;
+        while i < text.len() {
+            if text[i] == 10 {
+                push_wrapped_line(text, seg_start, i, width, &mut lines, &mut starts);
+                i += 1;
+                seg_start = i;
+            } else {
+                i += 1;
+            }
+        }
+        if (seg_start < text.len()) || (text[text.len() - 1] == 10) {
+            push_wrapped_line(text, seg_start, text.len(), width, &mut lines, &mut starts);
+        }
+        if text[text.len() - 1] != 10 {
+            last := lines.len() - 1;
+            if (starts[last] + lines[last].len() == text.len()) && (tui_term::text_width(&lines[last]) >= width) {
+                lines.push(u8[]);
+                starts.push(text.len());
+            }
+        }
+    }
+    cur := cursor.min(text.len());
     mut crow: u64 = 0;
     mut ccol: u64 = 0;
-    mut found := false;
-    mut i: u64 = 0;
-    while i <= text.len() {
-        if (i == cursor) && !found {
-            if cur_w >= width {
-                lines.push(cur.replace(u8[]));
-                starts.push(cur_start);
-                cur_start = i;
-                cur_w = 0;
-            }
-            crow = lines.len();
-            ccol = cur_w;
-            found = true;
+    for row in lines.len() {
+        rs := starts[row];
+        re := rs + lines[row].len();
+        if (cur >= rs) && (cur <= re) {
+            crow = row;
+            ccol = tui_term::text_width(text[rs..cur.min(re)]);
         }
-        if i == text.len() {
-            break;
-        }
-        if text[i] == 10 {
-            lines.push(cur.replace(u8[]));
-            starts.push(cur_start);
-            cur_w = 0;
-            i += 1;
-            cur_start = i;
-            continue;
-        }
-        d := tui_term::decode_utf8(text, i);
-        n := d.len.max(1);
-        cw := tui_term::char_width(d.cp);
-        if cur_w + cw > width {
-            lines.push(cur.replace(u8[]));
-            starts.push(cur_start);
-            cur_start = i;
-            cur_w = 0;
-        }
-        cur.append(text[i..(i + n).min(text.len())]);
-        cur_w += cw;
-        i += n;
     }
-    lines.push(cur);
-    starts.push(cur_start);
     return ComposerLayout { lines: lines, starts: starts, cursor_row: crow, cursor_col: ccol };
 }
 
@@ -1392,9 +1488,10 @@ pub fn compute_layout(cols: u16, rows: u16, s: &tui_state::TuiState, m: &Model) 
     composer_y := sub(footer_y, ch);
     status_y := sub(composer_y, 1);
     transcript_h := if status_y >= 2 { status_y - 1 } else { status_y };
+    tw := if m.overflows && (w > 4) { w - 2 } else { w };
     return Layout {
         cols: cols, rows: rows, launch: false, x0: x0.u16(), w: w.u16(),
-        transcript_y: 0, transcript_h: transcript_h.u16(), text_w: w.u16(),
+        transcript_y: 0, transcript_h: transcript_h.u16(), text_w: tw.u16(),
         status_y: status_y.u16(), composer_x: x0.u16(), composer_w: w.u16(), composer_y: composer_y.u16(), composer_h: ch.u16(),
         footer_y: footer_y.u16(), footer_h: footer_h.u16(), hero_y: 0, controls_y: 0
     };
@@ -1457,12 +1554,17 @@ pub fn scroll_for_thumb(sb: &Scrollbar, grab: u16, pointer_y: u16, max_scroll: u
 
 fn draw_transcript(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state::TuiState) {
     // Only reserve scrollbar wrap margin when the transcript actually overflows; cards always fill full `lay.w`.
+    // `m.overflows` is preserved in `compute_layout` so overflowing transcripts never trigger
+    // `lay != m.layout` (and double re-renders + DIRTY_FULL_REDRAW) on every animation frame.
     ensure_rendered(m);
-    overflows := m.rendered.lines.len() > m.layout.transcript_h.u64();
-    want_text_w := if overflows && (m.layout.w > 4) { m.layout.w - 2 } else { m.layout.w };
-    if m.layout.text_w != want_text_w {
-        m.layout.text_w = want_text_w;
-        ensure_rendered(m);
+    over := m.rendered.lines.len() > m.layout.transcript_h.u64();
+    if over != m.overflows {
+        m.overflows = over;
+        want_text_w := if over && (m.layout.w > 4) { m.layout.w - 2 } else { m.layout.w };
+        if m.layout.text_w != want_text_w {
+            m.layout.text_w = want_text_w;
+            ensure_rendered(m);
+        }
     }
     lay := m.layout;
     total := m.rendered.lines.len();
@@ -1755,7 +1857,7 @@ pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInp
         k -= 1;
         if m.items[k].kind == .Goal {
             g := m.items[k].status;
-            if g != tui_render::GOAL_COMPLETE {
+            if (g != tui_render::GOAL_COMPLETE) && (g != tui_render::GOAL_CLEARED) {
                 mut gs := u8[];
                 if g == tui_render::GOAL_ACTIVE {
                     gs.append("▶ active /goal");
@@ -1772,6 +1874,7 @@ pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInp
                     }
                 }
                 i.goal_status = gs;
+                i.goal_objective = m.items[k].text.copy();
             }
             break;
         }
@@ -1891,7 +1994,11 @@ fn draw_tooltip(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::TuiStat
     }
     for p in &m.pills {
         if (p.kind == kind) && (p.tooltip.len() != 0) {
-            tui_chrome::draw_hover_tooltip(grid, p.x, p.y, &p.tooltip, gc, gr);
+            if kind == .Goal {
+                tui_chrome::draw_titled_hover_tooltip(grid, p.x, p.y, " Goal · left toggle · right clear ", &p.tooltip, tui_term::TODO_ORANGE, gc, gr);
+            } else {
+                tui_chrome::draw_hover_tooltip(grid, p.x, p.y, &p.tooltip, gc, gr);
+            }
             return;
         }
     }
@@ -1978,7 +2085,7 @@ fn draw_composer_text(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::T
     }
     sel := &s.composer_sel;
     if sel.has_selection() {
-        tui_select::apply_composer_selection_to_grid(grid, tr.x - PROMPT_COLS, tr.y, &c.text, &shown, PROMPT_COLS.u64(), sel.anchor, sel.focus);
+        tui_select::apply_composer_selection_to_grid(grid, tr.x, tr.y, &c.text, &shown, 0, sel.anchor, sel.focus);
     }
     if cursor_free {
         cy := cl.cursor_row - first;
@@ -2007,7 +2114,8 @@ fn push_composer_hits(m: &Model, s: &mut tui_state::TuiState, modal: bool) {
     if modal {
         return;
     }
-    s.viewport.push_hit(composer_text_rect(m.layout), .Composer);
+    lay := m.layout;
+    s.viewport.push_hit(tui_state::Rect { x: lay.composer_x, y: lay.composer_y, w: lay.composer_w, h: lay.composer_h }, .Composer);
     if m.picker.is_none() {
         match dictation_button(m.layout) {
             Some(r) => { s.viewport.push_hit(r, .Dictation); },

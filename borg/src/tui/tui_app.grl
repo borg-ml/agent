@@ -404,6 +404,43 @@ pub enum BlockEffect: u8 {
     Dictation = 4
 }
 
+// Parses a team/task/peer message notice into (kind, sender, body).
+// Recognizes both explicit `team_message`/`peer_message` notice codes and legacy `user_prompt`
+// blocks whose text starts with `[team message from <sender>]`, `[task from <sender>]` or
+// `[peer message from <sender>]`.
+fn parse_agent_notice(code: &[u8], text: &[u8]) -> (tui_widgets::ItemKind, u8[], u8[])? {
+    mut kind := tui_widgets::ItemKind::AgentMsg;
+    mut prefix := u8[];
+    if text.starts_with("[team message from ") {
+        prefix = "[team message from ".bytes().copy();
+    } else if text.starts_with("[task from ") {
+        prefix = "[task from ".bytes().copy();
+    } else if text.starts_with("[peer message from ") {
+        kind = .PeerMsg;
+        prefix = "[peer message from ".bytes().copy();
+    } else if code == "team_message" {
+        return Some((.AgentMsg, "agent".bytes().copy(), text.copy()));
+    } else if code == "peer_message" {
+        return Some((.PeerMsg, "peer".bytes().copy(), text.copy()));
+    } else {
+        return None;
+    }
+    rest := text[prefix.len()..text.len()];
+    close := rest.find("]") ?? return Some((kind, (if kind == .PeerMsg { "peer" } else { "agent" }).bytes().copy(), text.copy()));
+    sender := rest[0..close].trim().copy();
+    mut after := rest[close + 1..rest.len()];
+    if after.starts_with("\r\n") {
+        after = after[2..after.len()];
+    } else if after.starts_with("\n") {
+        after = after[1..after.len()];
+    }
+    if (code == "peer_message") && (kind == .AgentMsg) {
+        kind = .PeerMsg;
+    }
+    lbl := if sender.len() != 0 { sender } else if kind == .PeerMsg { "peer".bytes().copy() } else { "agent".bytes().copy() };
+    return Some((kind, lbl, after.copy()));
+}
+
 // borgd's goal notice, "Goal <status>: <objective>", as the Goal card.
 fn goal_item(block_id: u64, text: &[u8]) -> tui_widgets::Item {
     mut it := tui_widgets::Item::new(.Goal, block_id);
@@ -411,7 +448,7 @@ fn goal_item(block_id: u64, text: &[u8]) -> tui_widgets::Item {
     if let Some(i) = text.find(": ") {
         head := text[0..i];
         it.text = text[i + 2..text.len()].copy();
-        it.status = if head == "Goal complete" { tui_render::GOAL_COMPLETE } else if head == "Goal paused" { tui_render::GOAL_PAUSED } else if head == "Goal blocked" { tui_render::GOAL_BLOCKED } else { tui_render::GOAL_ACTIVE };
+        it.status = if head == "Goal complete" { tui_render::GOAL_COMPLETE } else if head == "Goal cleared" { tui_render::GOAL_CLEARED } else if head == "Goal paused" { tui_render::GOAL_PAUSED } else if head == "Goal blocked" { tui_render::GOAL_BLOCKED } else { tui_render::GOAL_ACTIVE };
     }
     return it;
 }
@@ -485,8 +522,17 @@ pub fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms:
     } else if w == borg_proto::RENDER_BLOCK_WHICH_SYSTEM_NOTICE {
         n := rb.system_notice();
         level := n.level().u16();
-        if n.code_bytes() == "user_prompt" {
-            it = tui_widgets::Item::message(.User, block_id, n.text_bytes());
+        if (n.code_bytes() == "team_message") || (n.code_bytes() == "peer_message") || (n.code_bytes() == "user_prompt") {
+            match parse_agent_notice(n.code_bytes(), n.text_bytes()) {
+                Some(parsed) => {
+                    (ak, sender, body) := parsed;
+                    it = tui_widgets::Item::message(ak, block_id, &body);
+                    it.label = sender;
+                },
+                None => {
+                    it = tui_widgets::Item::message(.User, block_id, n.text_bytes());
+                }
+            }
         } else if n.code_bytes() == "goal" {
             it = goal_item(block_id, n.text_bytes());
         } else {
@@ -1104,10 +1150,7 @@ pub fn frontier_models() -> u8[][] {
         "claude-haiku-5-5",
         "gpt-6.2-sol",
         "gpt-6.2-astra",
-        "gpt-6.1-sol",
         "gpt-6.1-terra",
-        "gpt-6-astra",
-        "gpt-6-sol",
         "gpt-6-luna",
         "muse-wonder-1.0",
         "muse-wonder-full-1.0",
@@ -1548,6 +1591,8 @@ pub struct AppController {
     pub browser: bool,
     // When the running sign-in is polled next (0: no poll due).
     pub login_poll_ms: u64,
+    // Next animation frame (spinner, running sweeps, ultrathink shimmer) at the refresh rate.
+    pub anim_next_ms: u64,
     // What the open model picker chooses (PICK_*).
     pub picker_for: u8,
     // Avoid spamming `models.refresh` before a reply returns.
@@ -1584,7 +1629,15 @@ pub struct AppController {
     // Non-blocking background git actions (commit & push, push, pull).
     pub git_jobs: GitJob[],
     // True once Kitty graphics have been emitted to the terminal (cleared on redraw/scroll/overlay).
-    pub kitty_drawn: bool
+    pub kitty_drawn: bool,
+    // Hash of last emitted Kitty image placement so streaming frames do not flash unchanged images.
+    pub last_kitty_key: u64,
+    // Preserves a draft cleared by the first Ctrl+C if a second Ctrl+C exits immediately.
+    pub ctrl_c_cleared_draft: u8[],
+    // True once persisted prompt history has been loaded from `draft_dir`.
+    pub history_loaded: bool,
+    // True when `goal.get` was triggered explicitly by `/goal` so its reply opens the picker.
+    pub goal_picker_requested: bool
 }
 
 impl AppController {
@@ -1630,6 +1683,7 @@ impl AppController {
             first_run: false,
             browser: false,
             login_poll_ms: 0,
+            anim_next_ms: 0,
             picker_for: PICK_SESSION,
             catalog_refresh_sent: false,
             dict_enabled: false,
@@ -1653,7 +1707,11 @@ impl AppController {
             director_epoch: 0,
             saved_threads: SavedThread[],
             git_jobs: GitJob[],
-            kitty_drawn: false
+            kitty_drawn: false,
+            last_kitty_key: 0,
+            ctrl_c_cleared_draft: u8[],
+            history_loaded: false,
+            goal_picker_requested: false
         };
     }
 
@@ -1938,11 +1996,53 @@ impl AppController {
         self.push_cmd(.ProvideSecret, id, r);
     }
 
+    fn reset_composer_for_switch(&mut self) {
+        self.state.composer.clear();
+        self.state.composer.undo = tui_state::ComposerUndo::new();
+        self.state.composer_sel.clear();
+        self.ctrl_c_cleared_draft.clear();
+    }
+
+    fn push_composer_history_unique(&mut self, text: &[u8]) {
+        if text.len() == 0 {
+            return;
+        }
+        n := self.state.composer.history.len();
+        if (n > 0) && (self.state.composer.history[n - 1] == text) {
+            return;
+        }
+        if n >= tui_state::HISTORY_LIMIT {
+            self.state.composer.history.remove(0);
+        }
+        self.state.composer.history.push(text.copy());
+    }
+
+    pub fn seed_composer_history(&mut self) {
+        if !self.history_loaded && (self.draft_dir.len() != 0) {
+            self.history_loaded = true;
+            dir := self.draft_dir.copy();
+            loaded := tui_select::load_prompt_history(&dir);
+            for h in &loaded {
+                self.push_composer_history_unique(h);
+            }
+        }
+        mut msgs := u8[][];
+        for it in &self.model.items {
+            if (it.kind == .User) && (it.text.len() != 0) {
+                msgs.push(it.text.copy());
+            }
+        }
+        for m in &msgs {
+            self.push_composer_history_unique(m);
+        }
+    }
+
     pub fn switch_session(&mut self, session: &[u8]) {
         if session.len() != 16 {
             return;
         }
         self.save_draft_now();
+        self.reset_composer_for_switch();
         self.session_id = session.copy();
         self.root_session_id = session.copy();
         self.director_session_id = session.copy();
@@ -1973,13 +2073,16 @@ impl AppController {
             params := self.session_params();
             self.call_rpc("settings.get", &params);
             self.call_rpc("team.roster", &params);
+            self.call_rpc("goal.get", &params);
         }
+        self.seed_composer_history();
         self.load_draft();
     }
 
     // `/new` or `/dir`: the next prompt creates a session (in `cwd` when given).
     fn new_session(&mut self, cwd: &[u8]) {
         self.save_draft_now();
+        self.reset_composer_for_switch();
         self.session_id.clear();
         self.root_session_id.clear();
         self.director_session_id.clear();
@@ -2003,6 +2106,7 @@ impl AppController {
         }
         self.model.header.title.clear();
         self.reset_view();
+        self.seed_composer_history();
         self.load_draft();
     }
 
@@ -2013,6 +2117,7 @@ impl AppController {
         self.model.run_views.clear();
         self.model.find = None;
         self.model.render_key = 0;
+        self.model.overflows = false;
         self.model.header.context_used = 0;
         self.model.header.context_max = 0;
         self.model.watches_count = 0;
@@ -2141,6 +2246,7 @@ impl AppController {
             return;
         }
         self.save_draft_now();
+        self.reset_composer_for_switch();
         self.save_current_thread();
         self.session_id = target_sid.copy();
         self.subscribe = target_sid.copy();
@@ -2179,7 +2285,9 @@ impl AppController {
             params := self.session_params();
             self.call_rpc("settings.get", &params);
             self.call_rpc("team.roster", &params);
+            self.call_rpc("goal.get", &params);
         }
+        self.seed_composer_history();
         self.load_draft();
     }
 
@@ -2863,9 +2971,54 @@ impl AppController {
     }
 
     // `/goal OBJECTIVE|pause|resume|clear`; bare `/goal` offers the open goal's actions.
+    fn latest_goal_index(&self) -> u64? {
+        mut k := self.model.items.len();
+        while k > 0 {
+            k -= 1;
+            if self.model.items[k].kind == .Goal {
+                return Some(k);
+            }
+        }
+        return None;
+    }
+
+    fn upsert_goal_local(&mut self, status: u16, objective: &[u8], updated_ms: u64) {
+        match self.latest_goal_index() {
+            Some(k) => {
+                same_obj := (objective.len() == 0) || (self.model.items[k].text == objective);
+                if objective.len() != 0 {
+                    self.model.items[k].text = objective.copy();
+                }
+                self.model.items[k].status = status;
+                if !same_obj || (self.model.items[k].at_ms == 0) {
+                    self.model.items[k].at_ms = if updated_ms != 0 { updated_ms } else { self.wall_ms() };
+                }
+                if (status == tui_render::GOAL_COMPLETE) || (status == tui_render::GOAL_CLEARED) {
+                    now := self.wall_ms();
+                    self.model.items[k].elapsed_ms = if now > self.model.items[k].at_ms { now - self.model.items[k].at_ms } else { 1 };
+                } else {
+                    self.model.items[k].elapsed_ms = 0;
+                }
+                self.model.items[k].touch();
+            },
+            None => {
+                if (objective.len() == 0) || (status == tui_render::GOAL_COMPLETE) || (status == tui_render::GOAL_CLEARED) {
+                    return;
+                }
+                mut it := tui_widgets::Item::new(.Goal, 0);
+                it.text = objective.copy();
+                it.status = status;
+                it.at_ms = if updated_ms != 0 { updated_ms } else { self.wall_ms() };
+                self.model.items.push(it);
+            }
+        }
+        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
+    }
+
     fn goal_command(&mut self, arg: &[u8]) {
         if (arg.len() == 0) || (arg == "view") {
             if self.session_id.len() == 16 {
+                self.goal_picker_requested = true;
                 self.rpc("goal.get", json::Member[]);
             } else {
                 self.notice(GOAL_USAGE.bytes(), false);
@@ -2891,21 +3044,42 @@ impl AppController {
         id := new_cmd_id(self.now_ms.max(1));
         r := encode_control_goal(&id, &self.session_id, action, &objective);
         self.push_cmd(.ControlGoal, id, r);
+        // Optimistic pill/card state update so left-toggle and right-clear respond immediately.
+        if action == borg_proto::GOAL_ACTION_PAUSE {
+            self.upsert_goal_local(tui_render::GOAL_PAUSED, "", 0);
+        } else if action == borg_proto::GOAL_ACTION_RESUME {
+            self.upsert_goal_local(tui_render::GOAL_ACTIVE, "", 0);
+        } else if action == borg_proto::GOAL_ACTION_ABANDON {
+            self.upsert_goal_local(tui_render::GOAL_CLEARED, "", 0);
+        } else if action == borg_proto::GOAL_ACTION_COMPLETE {
+            self.upsert_goal_local(tui_render::GOAL_COMPLETE, "", 0);
+        }
     }
 
-    // `goal.get`: the open goal's actions, else how to set one.
+    // `goal.get`: hydrate active goal pill/card; when triggered by `/goal`, open its action picker.
     fn goal_reply(&mut self, r: &json::Value) {
-        (status, objective) := match r.get("goal") {
-            Some(g) => (text_of(g, "status"), text_of(g, "objective")),
-            None => (u8[], u8[])
+        open_picker := self.goal_picker_requested;
+        self.goal_picker_requested = false;
+        (status, objective, updated_ms) := match r.get("goal") {
+            Some(g) => (text_of(g, "status"), text_of(g, "objective"), opt_u64(g, "updated_ms") ?? 0),
+            None => (u8[], u8[], 0)
         };
-        if (status != "active") && (status != "blocked") {
+        is_open := (status == "active") || (status == "paused") || (status == "blocked");
+        if is_open {
+            gst := if status == "paused" { tui_render::GOAL_PAUSED } else if status == "blocked" { tui_render::GOAL_BLOCKED } else { tui_render::GOAL_ACTIVE };
+            self.upsert_goal_local(gst, &objective, updated_ms);
+        }
+        if !open_picker {
+            return;
+        }
+        if !is_open {
             self.notice(GOAL_USAGE.bytes(), false);
             return;
         }
         mut title := "Goal: ".bytes().copy();
         title.append(&objective);
-        self.show_picker(tui_chrome::PickerState::new(.Goal, &title, tui_chrome::goal_options(status == "blocked")));
+        paused := (status == "paused") || (status == "blocked");
+        self.show_picker(tui_chrome::PickerState::new(.Goal, &title, tui_chrome::goal_options(paused)));
     }
 
     // `/plan` shows the session plan; `/plan ITEM` (or `/todo add ITEM`) appends a pending item.
@@ -3422,7 +3596,7 @@ impl AppController {
         };
         kind := self.model.items[i].kind;
         mut opts := tui_chrome::PickerOption[];
-        opts.push(tui_chrome::PickerOption::new("copy", "Copy message", ""));
+        opts.push(tui_chrome::PickerOption::new("copy", if kind == .Goal { "Copy goal" } else { "Copy message" }, ""));
         if (kind == .Tool) || (kind == .Diff) || (kind == .Thinking) || (kind == .Plan) {
             opts.push(tui_chrome::PickerOption::new("toggle", if self.model.items[i].expanded { "Collapse" } else { "Expand" }, ""));
         }
@@ -3687,6 +3861,9 @@ impl AppController {
     }
 
     fn composer_changed(&mut self) {
+        if !self.state.composer.is_empty() {
+            self.ctrl_c_cleared_draft.clear();
+        }
         // The footer's hints follow the draft (idle vs composing).
         self.state.dirty.mark(tui_state::DIRTY_COMPOSER | tui_state::DIRTY_CURSOR | tui_state::DIRTY_STATUS);
         self.refresh_ultrathink();
@@ -3707,7 +3884,13 @@ impl AppController {
             .CollapsedText(lines) => { self.state.composer.paste_chip(data, lines); },
             .ImagePath(path) => {
                 match fs::read(&path) {
-                    bytes: u8[] => { self.state.composer.image_chip(bytes); },
+                    bytes: u8[] => {
+                        if tui_select::is_valid_image(&bytes) {
+                            self.state.composer.image_chip(bytes);
+                        } else {
+                            self.notice("Image file is corrupted or truncated", true);
+                        }
+                    },
                     e: fs::Error => { self.state.composer.insert(&data); }
                 }
             }
@@ -4082,6 +4265,11 @@ impl AppController {
             },
             .Left => {
                 super_key := (k.mods & (tui_term::MOD_SUPER | tui_term::MOD_META)) != 0;
+                if !shift && !ctrl && !alt && !super_key && self.state.composer_sel.has_selection() {
+                    r := self.state.composer_sel.normalized();
+                    self.move_composer_to(r.start.min(self.state.composer.text.len()), false, false);
+                    return;
+                }
                 c := self.state.composer.cursor;
                 to := if super_key {
                     line_start(&self.state.composer.text, c)
@@ -4094,6 +4282,11 @@ impl AppController {
             },
             .Right => {
                 super_key := (k.mods & (tui_term::MOD_SUPER | tui_term::MOD_META)) != 0;
+                if !shift && !ctrl && !alt && !super_key && self.state.composer_sel.has_selection() {
+                    r := self.state.composer_sel.normalized();
+                    self.move_composer_to(r.end.min(self.state.composer.text.len()), false, false);
+                    return;
+                }
                 c := self.state.composer.cursor;
                 to := if super_key {
                     line_end(&self.state.composer.text, c)
@@ -4319,10 +4512,10 @@ impl AppController {
                 self.open_resume_picker();
             } else if c == 111 {
                 self.toggle_focus_entry();
-            } else if (c == 122) || (c == 90) {
-                // Ctrl+Z undoes the composer's last step; Ctrl+Shift+Z redoes it.
+            } else if (c == 122) || (c == 90) || (c == 121) || (c == 89) {
+                // Ctrl+Z undoes the composer's last step; Ctrl+Shift+Z / Ctrl+Y redoes it.
                 now := self.now_ms;
-                redo := (c == 90) || shift;
+                redo := (c == 90) || (c == 121) || (c == 89) || shift;
                 done := if redo { self.state.composer.redo(now) } else { self.state.composer.undo(now) };
                 if done {
                     self.state.composer_sel.clear();
@@ -4332,6 +4525,15 @@ impl AppController {
             return;
         }
         if (mods & (tui_term::MOD_SUPER | tui_term::MOD_META)) != 0 {
+            if (c == 122) || (c == 90) || (c == 121) || (c == 89) {
+                now := self.now_ms;
+                redo := (c == 90) || (c == 121) || (c == 89) || shift;
+                done := if redo { self.state.composer.redo(now) } else { self.state.composer.undo(now) };
+                if done {
+                    self.state.composer_sel.clear();
+                    self.composer_changed();
+                }
+            }
             return;
         }
         if alt {
@@ -4365,11 +4567,11 @@ impl AppController {
                 return;
             }
         }
-        self.delete_composer_selection();
+        replaced := self.delete_composer_selection();
         mut s := u8[];
         tui_term::push_utf8(&mut s, c);
         self.state.type_text(&s);
-        self.edited(tui_state::EditKind::of_char(c));
+        self.edited(if replaced { tui_state::EditKind::Discrete } else { tui_state::EditKind::of_char(c) });
     }
 
     // Ctrl+O: expands or collapses the hovered entry, else the newest expandable one.
@@ -4407,11 +4609,16 @@ impl AppController {
         }
         now := self.now_ms;
         if (self.last_ctrl_c_ms != 0) && (now - self.last_ctrl_c_ms.min(now) <= DOUBLE_CTRL_C_MS) {
+            if self.state.composer.is_empty() && (self.ctrl_c_cleared_draft.len() != 0) {
+                self.state.composer.text = self.ctrl_c_cleared_draft.replace(u8[]);
+                self.state.composer.cursor = self.state.composer.text.len();
+            }
             self.quit = true;
             return;
         }
         self.last_ctrl_c_ms = now.max(1);
         if !self.state.composer.is_empty() {
+            self.ctrl_c_cleared_draft = self.state.composer.text.copy();
             self.state.composer.clear();
             self.edited(.Discrete);
             self.notice("Prompt cleared", false);
@@ -4461,6 +4668,11 @@ impl AppController {
             line := self.state.composer.text.copy();
             self.state.composer.submit();
             self.composer_changed();
+            if self.draft_dir.len() != 0 {
+                tui_select::clear_draft(&self.draft_dir, &self.draft_name());
+                self.draft_due_ms = 0;
+                tui_select::save_prompt_history(&self.draft_dir, &self.state.composer.history);
+            }
             self.run_slash(&line);
             return;
         }
@@ -4477,6 +4689,7 @@ impl AppController {
         if self.draft_dir.len() != 0 {
             tui_select::clear_draft(&self.draft_dir, &self.draft_name());
             self.draft_due_ms = 0;
+            tui_select::save_prompt_history(&self.draft_dir, &self.state.composer.history);
         }
         self.send_prompt_with_images(&text, false, images);
     }
@@ -5518,18 +5731,38 @@ impl AppController {
     }
 
     fn in_transcript(&self, x: u16, y: u16) -> bool {
+        _ := x;
         lay := self.model.layout;
-        return !lay.launch && (y >= lay.transcript_y) && (y < lay.transcript_y + lay.transcript_h) && (x >= lay.x0) && (x < lay.x0 + lay.text_w);
+        return !lay.launch && (y >= lay.transcript_y) && (y < lay.transcript_y + lay.transcript_h);
     }
 
     // The composer byte offset under (x, y) in the composer's text cells.
     fn composer_offset_at(&self, x: u16, y: u16) -> u64 {
-        r := tui_widgets::composer_text_rect(self.model.layout);
         c := &self.state.composer;
+        if c.text.len() == 0 {
+            return 0;
+        }
+        r := tui_widgets::composer_text_rect(self.model.layout);
         cl := tui_widgets::composer_layout(&c.text, c.cursor, r.w.u64());
         row := (self.model.composer_first + sub(y.u64(), r.y.u64()).min(sub(r.h.u64(), 1))).min(sub(cl.lines.len(), 1));
         col := sub(x.u64(), r.x.u64());
-        return cl.starts[row] + byte_at_col(&cl.lines[row], col);
+        return (cl.starts[row] + byte_at_col(&cl.lines[row], col)).min(c.text.len());
+    }
+
+    // Dragging above or below the composer band extends selection to the start/end of the draft.
+    fn composer_drag_offset_at(&self, x: u16, y: u16) -> u64 {
+        c := &self.state.composer;
+        if c.text.len() == 0 {
+            return 0;
+        }
+        lay := self.model.layout;
+        if y < lay.composer_y {
+            return 0;
+        }
+        if y >= lay.composer_y + lay.composer_h.max(1) {
+            return c.text.len();
+        }
+        return self.composer_offset_at(x, y);
     }
 
     pub fn handle_mouse(&mut self, m: tui_term::MouseEvent) {
@@ -5632,6 +5865,11 @@ impl AppController {
         if m.button == .Right {
             match hit {
                 .Entry(e) => { self.open_entry_actions(e); },
+                .StatusItem(k) => {
+                    if tui_widgets::pill_kind(k) == .Goal {
+                        self.goal_command("clear");
+                    }
+                },
                 _ => {}
             }
             return;
@@ -5719,13 +5957,32 @@ impl AppController {
                 }
             },
             .Composer => {
+                if self.state.viewport.selection.is_some() {
+                    self.state.viewport.selection = None;
+                    self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
+                }
                 off := self.composer_offset_at(m.x, m.y);
                 self.state.composer.cursor = off;
-                if self.click_count >= 2 {
+                self.state.composer.preferred_column = None;
+                if self.click_count == 2 {
                     r := tui_select::word_bounds_at(&self.state.composer.text, off);
                     self.state.composer_sel.set_cursor_select(r.start, r.end);
                     self.state.composer.cursor = r.end;
                     self.gesture = .Idle;
+                    if self.state.composer_sel.has_selection() && self.model.settings.values.auto_copy {
+                        text := self.state.composer_sel.selected_slice(&self.state.composer.text);
+                        self.copy_text(&text);
+                    }
+                } else if self.click_count >= 3 {
+                    ls := line_start(&self.state.composer.text, off);
+                    le := line_end(&self.state.composer.text, off);
+                    self.state.composer_sel.set_cursor_select(ls, le);
+                    self.state.composer.cursor = le;
+                    self.gesture = .Idle;
+                    if self.state.composer_sel.has_selection() && self.model.settings.values.auto_copy {
+                        text := self.state.composer_sel.selected_slice(&self.state.composer.text);
+                        self.copy_text(&text);
+                    }
                 } else {
                     self.state.composer_sel.set_cursor_select(off, off);
                     self.state.composer_sel.dragging = true;
@@ -5748,7 +6005,7 @@ impl AppController {
     fn press_transcript(&mut self, x: u16, y: u16) {
         lay := self.model.layout;
         row := self.model.first_visible + (y - lay.transcript_y).u64();
-        col := (x - lay.x0).u64();
+        col := sub(x.u64(), lay.x0.u64());
         if (self.click_count >= 2) && (row < self.model.rendered.lines.len()) {
             line := &self.model.rendered.lines[row];
             range := if self.click_count == 2 { tui_select::word_range_at(line, col) } else { tui_select::line_range_at(line) };
@@ -5797,12 +6054,10 @@ impl AppController {
                 self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
             },
             .ComposerSelecting => {
-                r := tui_widgets::composer_text_rect(self.model.layout);
-                cx := x.max(r.x).min(r.x + r.w.max(1) - 1);
-                cy := y.max(r.y).min(r.y + r.h.max(1) - 1);
-                off := self.composer_offset_at(cx, cy);
+                off := self.composer_drag_offset_at(x, y);
                 self.state.composer_sel.extend_to(off);
                 self.state.composer.cursor = off;
+                self.state.composer.preferred_column = None;
                 self.state.dirty.mark(tui_state::DIRTY_COMPOSER | tui_state::DIRTY_CURSOR);
             },
             .Idle => {}
@@ -5813,13 +6068,36 @@ impl AppController {
         self.autoscroll_ms = 0;
         match self.gesture {
             .Pressed => {
-                self.state.viewport.selection = None;
-                self.click_transcript(x, y);
+                if (x != self.last_click_x) || (y != self.last_click_y) {
+                    p := self.point_at(x, y);
+                    mut kept := false;
+                    match &mut self.state.viewport.selection {
+                        Some(sel) => {
+                            sel.extend_to(p);
+                            kept = sel.finish();
+                        },
+                        None => {}
+                    }
+                    if !kept || (self.selection_text().len() == 0) {
+                        self.state.viewport.selection = None;
+                        self.click_transcript(x, y);
+                    } else if self.model.settings.values.auto_copy {
+                        self.copy_selection();
+                    }
+                    self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
+                } else {
+                    self.state.viewport.selection = None;
+                    self.click_transcript(x, y);
+                }
             },
             .Selecting => {
+                p := self.point_at(x, y);
                 mut kept := false;
                 match &mut self.state.viewport.selection {
-                    Some(sel) => { kept = sel.finish(); },
+                    Some(sel) => {
+                        sel.extend_to(p);
+                        kept = sel.finish();
+                    },
                     None => {}
                 }
                 if !kept || (self.selection_text().len() == 0) {
@@ -5831,10 +6109,18 @@ impl AppController {
                 self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
             },
             .ComposerSelecting => {
+                off := self.composer_drag_offset_at(x, y);
+                self.state.composer_sel.extend_to(off);
+                self.state.composer.cursor = off;
+                self.state.composer.preferred_column = None;
                 self.state.composer_sel.dragging = false;
                 if !self.state.composer_sel.has_selection() {
                     self.state.composer_sel.clear();
+                } else if self.model.settings.values.auto_copy {
+                    text := self.state.composer_sel.selected_slice(&self.state.composer.text);
+                    self.copy_text(&text);
                 }
+                self.state.dirty.mark(tui_state::DIRTY_COMPOSER | tui_state::DIRTY_CURSOR);
             },
             _ => {}
         }
@@ -6018,7 +6304,21 @@ impl AppController {
                 }
             },
             .BackToDirector => { self.focus_director(); },
-            .Goal => { self.goal_command(""); },
+            .Goal => {
+                match self.latest_goal_index() {
+                    Some(k) => {
+                        g := self.model.items[k].status;
+                        if g == tui_render::GOAL_ACTIVE {
+                            self.goal_command("pause");
+                        } else if (g == tui_render::GOAL_PAUSED) || (g == tui_render::GOAL_BLOCKED) {
+                            self.goal_command("resume");
+                        } else {
+                            self.goal_command("");
+                        }
+                    },
+                    None => { self.goal_command(""); }
+                }
+            },
             .Cwd => { self.open_dir_picker(); },
             .Git => { self.open_git_picker(); },
             .GitCommit => { self.start_git_commit_push(); },
@@ -6395,6 +6695,8 @@ impl AppController {
                             break;
                         }
                     }
+                } else if item.kind == .Goal {
+                    match_idx = self.latest_goal_index();
                 }
                 match match_idx {
                     Some(k) => {
@@ -6428,7 +6730,7 @@ impl AppController {
             self.queue_image_blob(&img_blob);
         }
         self.reindex_checkpoints();
-        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
     }
 
     fn reindex_checkpoints(&mut self) {
@@ -6601,6 +6903,10 @@ impl AppController {
                 match self.model.find_block(id) {
                     Some(i) => {
                         if (self.model.items[i].kind == .Thinking) && (self.model.items[i].elapsed_ms == 0) && active {
+                            self.model.items[i].streaming = true;
+                            self.model.items[i].touch();
+                            self.state.set_streaming(true);
+                        } else if (self.model.items[i].kind == .Assistant) && active {
                             self.model.items[i].streaming = true;
                             self.model.items[i].touch();
                             self.state.set_streaming(true);
@@ -6866,6 +7172,7 @@ impl AppController {
             self.apply_cached_block(&bytes, b.block_id);
             n += 1;
         }
+        self.seed_composer_history();
         return n;
     }
 
@@ -6898,11 +7205,21 @@ impl AppController {
             self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
         }
         if self.state.pulse.tick(now_ms) {
-            // The spinner, the status sweep and running headers move together.
             self.state.dirty.mark(tui_state::DIRTY_STATUS);
-            if self.model.settings.values.animations && self.any_running() {
-                self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+        }
+        // The status sweep and running headers repaint at the refresh rate, as OG did; the
+        // spinner glyph itself still steps every 120 ms.
+        if self.animating() {
+            if now_ms >= self.anim_next_ms {
+                iv := self.frame_interval_ms();
+                self.anim_next_ms = (now_ms / iv + 1) * iv;
+                self.state.dirty.mark(tui_state::DIRTY_STATUS);
+                if self.any_running() {
+                    self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+                }
             }
+        } else {
+            self.anim_next_ms = 0;
         }
         // The launch logo: a new glitch pass every 5..20 s, a frame every 110 ms while it runs.
         if self.model.items.len() == 0 {
@@ -6932,12 +7249,22 @@ impl AppController {
             self.img_dirty = false;
             (otag, _) := tui_widgets::top_overlay(&self.state);
             overlay_blocks := (otag != 0) || self.model.team_hover_open || self.model.watch_menu_open || self.model.shell_menu_open || self.model.popup_open();
-            if (self.img_proto == .Kitty) && self.kitty_drawn {
-                out.append("\x1b_Ga=d,d=a,q=2\x1b\\");
-                self.kitty_drawn = false;
+            mut kkey: u64 = if overlay_blocks { 1 } else { 2 };
+            if !overlay_blocks {
+                for sl in &self.model.image_slots {
+                    kkey = (kkey ^ sl.item).wrap_mul(1099511628211);
+                    kkey = (kkey ^ ((sl.x.u64() << 48) | (sl.y.u64() << 32) | (sl.cols.u64() << 16) | sl.rows.u64())).wrap_mul(1099511628211);
+                }
             }
-            if !overlay_blocks && (self.model.image_slots.len() != 0) {
-                self.draw_images(out);
+            if img_redraw || (kkey != self.last_kitty_key) {
+                self.last_kitty_key = kkey;
+                if (self.img_proto == .Kitty) && self.kitty_drawn {
+                    out.append("\x1b_Ga=d,d=a,q=2\x1b\\");
+                    self.kitty_drawn = false;
+                }
+                if !overlay_blocks && (self.model.image_slots.len() != 0) {
+                    self.draw_images(out);
+                }
             }
         }
         if out.len() != start {
@@ -6956,6 +7283,21 @@ impl AppController {
         n := out.len() - start;
         self.bytes_out += n;
         return n;
+    }
+
+    // Sweeps and pulses animate while the stream pulse is active and animations are on.
+    fn animating(&self) -> bool {
+        return self.model.settings.values.animations && self.state.pulse.is_active();
+    }
+
+    // One frame at the refresh rate (the streaming rate while a turn runs).
+    fn frame_interval_ms(&self) -> u64 {
+        v := &self.model.settings.values;
+        mut fps := if self.turn_active() { v.streaming_refresh_fps } else { v.refresh_fps };
+        if fps == 0 {
+            fps = 60;
+        }
+        return (1000 / fps.min(1000)).max(1);
     }
 
     fn any_running(&self) -> bool {
@@ -6991,11 +7333,12 @@ impl AppController {
         if self.login_poll_ms != 0 {
             due = due.min(self.login_poll_ms);
         }
-        if self.composer_shown() {
-            match self.model.shimmer_wake_ms(now_ms) {
-                Some(t) => { due = due.min(t); },
-                None => {}
-            }
+        if self.composer_shown() && self.model.shimmer_wake_ms(now_ms).is_some() {
+            iv := self.frame_interval_ms();
+            due = due.min((now_ms / iv + 1) * iv);
+        }
+        if self.animating() {
+            due = due.min(self.anim_next_ms.max(now_ms));
         }
         if self.autoscroll_ms != 0 {
             due = due.min(self.autoscroll_ms);
@@ -7139,6 +7482,7 @@ pub enum CliCommand: u8 {
 pub struct Cli {
     pub command: CliCommand,
     pub session: u8[],
+    pub resume_latest: bool,
     pub connect: u8[],
     pub ca_file: u8[],
     pub pair_uri: u8[],
@@ -7196,14 +7540,14 @@ pub fn format_uuid(id: &[u8]) -> u8[] {
 }
 
 fn cli_error(msg: &[u8]) -> Cli {
-    mut c := Cli { command: .Error, session: u8[], connect: u8[], ca_file: u8[], pair_uri: u8[], db: u8[], prompt: u8[], decode: u8[], json: false, rest: u8[][], error: msg.copy() };
+    mut c := Cli { command: .Error, session: u8[], resume_latest: false, connect: u8[], ca_file: u8[], pair_uri: u8[], db: u8[], prompt: u8[], decode: u8[], json: false, rest: u8[][], error: msg.copy() };
     c.command = .Error;
     return c;
 }
 
 // Parses `borg` arguments (without argv[0]).
 pub fn parse_cli(args: &u8[][]) -> Cli {
-    mut c := Cli { command: .Tui, session: u8[], connect: u8[], ca_file: u8[], pair_uri: u8[], db: u8[], prompt: u8[], decode: u8[], json: false, rest: u8[][], error: u8[] };
+    mut c := Cli { command: .Tui, session: u8[], resume_latest: false, connect: u8[], ca_file: u8[], pair_uri: u8[], db: u8[], prompt: u8[], decode: u8[], json: false, rest: u8[][], error: u8[] };
     mut words := u8[][];
     mut i: u64 = 0;
     while i < args.len() {
@@ -7215,6 +7559,19 @@ pub fn parse_cli(args: &u8[][]) -> Cli {
                 c.rest.push(args[k].copy());
             }
             return c;
+        }
+        if (words.len() == 0) && (c.command == .Tui) && (a == "resume") && (c.session.len() == 0) && !c.resume_latest {
+            if (i + 1 < args.len()) && !args[i + 1].starts_with("-") {
+                cand := args[i + 1].copy();
+                if parse_uuid(&cand).is_some() {
+                    c.session = cand;
+                    i += 2;
+                    continue;
+                }
+            }
+            c.resume_latest = true;
+            i += 1;
+            continue;
         }
         if (words.len() == 0) && (c.command == .Tui) && ((a == "pair") || (a == "doctor") || (a == "status") || (a == "help") || (a == "version")) {
             c.command = if a == "pair" { .Pair } else if a == "doctor" { .Doctor } else if a == "status" { .Status } else if a == "help" { .Help } else { .Version };
@@ -7244,6 +7601,28 @@ pub fn parse_cli(args: &u8[][]) -> Cli {
             }
             if name == "--json" {
                 c.json = true;
+                i += 1;
+                continue;
+            }
+            if name == "--resume" {
+                match inline {
+                    Some(v) => {
+                        if parse_uuid(&v).is_none() {
+                            mut msg := "--resume needs a UUID, got ".bytes().copy();
+                            msg.append(&v);
+                            return cli_error(&msg);
+                        }
+                        c.session = v;
+                    },
+                    None => {
+                        if (i + 1 < args.len()) && parse_uuid(&args[i + 1]).is_some() {
+                            i += 1;
+                            c.session = args[i].copy();
+                        } else {
+                            c.resume_latest = true;
+                        }
+                    }
+                }
                 i += 1;
                 continue;
             }
@@ -7600,6 +7979,7 @@ pub fn parse_connect_target(raw: &[u8], default_sock: &[u8], host_id_hex: &[u8])
 pub struct RunOptions {
     pub client: u64,
     pub session_id: u8[],
+    pub resume_latest: bool,
     pub target: ConnectTarget,
     pub ca_file: u8[],
     pub prompt: u8[],
@@ -8275,12 +8655,28 @@ pub fn run(opts: RunOptions) -> i32 {
         app.refresh_sessions(opts.client);
         if opts.session_id.len() == 16 {
             app.switch_session(&opts.session_id);
+        } else if opts.resume_latest && (app.model.sessions.len() != 0) {
+            mut best: u64 = 0;
+            mut best_at: u64 = 0;
+            mut found := false;
+            for si, sr in &app.model.sessions {
+                if (sr.session_id.len() == 16) && (!found || (sr.updated_ms >= best_at)) {
+                    best = si;
+                    best_at = sr.updated_ms;
+                    found = true;
+                }
+            }
+            if found {
+                sid := app.model.sessions[best].session_id.copy();
+                app.switch_session(&sid);
+            }
         }
         unsafe {
             ffi_client::borg_client_set_route(opts.client, link.route_id(), 1);
             ffi_client::borg_client_start(opts.client, net_tunnel::wall_ms());
         }
     }
+    app.seed_composer_history();
     if opts.prompt.len() != 0 {
         app.send_prompt(&opts.prompt, false);
     } else {
@@ -8406,6 +8802,11 @@ pub fn run(opts: RunOptions) -> i32 {
     }
     unsafe {
         ffi_sys::borg_tty_leave_raw(handle.val);
+    }
+    resume_sid := if app.root_session_id.len() == 16 { app.root_session_id.copy() } else { app.session_id.copy() };
+    if resume_sid.len() == 16 {
+        sid_s := format_uuid(&resume_sid).to_text_lossy();
+        println(f"\nCopy and paste the line below to resume:\nborg resume {sid_s}");
     }
     return 0;
 }

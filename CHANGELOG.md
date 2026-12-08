@@ -5,6 +5,41 @@ Git comparison.
 
 ## Unreleased (since 0.24.3)
 
+- Fixed 16 KiB Wayland clipboard/subprocess image truncation by capturing child
+  stdout over blocking pipes (`ffi_sys::run_capture`), validating image blobs
+  before storing/projecting them, and retrying without images if historical
+  corrupted images are rejected by a provider instead of bricking the session.
+
+- Printed the `borg resume <session_id>` hint on TUI exit / Ctrl+C and added
+  `borg resume [UUID]` CLI support.
+
+- Eliminated TUI streaming page flicker (layout `text_w` churn, `◌ responding`
+  bounce/blank-line trap, and per-tick Kitty image redraws).
+
+- Restored composer word wrapping, plain-drag text selection + Backspace/Delete,
+  Ctrl+Z/Y undo/redo, Up/Down prompt history recall, durable drafts, agent/peer
+  message sender badges, and the `/goal` command, card, status pill and picker.
+
+- Rendered live Gemini/Antigravity ACP tool-call cards and context usage updates,
+  fixed warm ACP `cwd` preservation across `settings.get`/`settings.set`/session
+  configuration, and flushed turn-start acks before cold/retarget ACP setup.
+
+- Removed the 16-step tool limit: a turn no longer fails with "tool step limit
+  reached" however many tool calls it makes.
+
+- Added the `send_user_message` tool (OG `SendUserMessage`): the model can post a
+  message to the transcript mid-turn and keep working.
+
+- Tool-run accordions that open while running now stay open after their calls
+  finish (until you collapse them); timers keep a one-cell margin from the
+  scrollbar; subagent, watch and peer actions are coloured pink/violet again
+  (with the ◆ delegation marker); running sweeps, pulses and the `ultrathink`
+  shimmer redraw at the configured refresh rate instead of every 120 ms.
+
+- Removed `gpt-6-astra`, `gpt-6-sol` and `gpt-6.1-sol` from the model picker
+  and default model choices; new GPT sessions default to `gpt-6.2-sol`.
+  Existing sessions using those model IDs remain readable.
+
 - **Borg `0.25` on Grail `0.4.0` (`borg/`, `native/`, `proto/`, `packages/borg-client-ts/`, `mobile/`, `python/`)**:
   - Added the 10-library C11 native substrate (`borg_crypto` hybrid PQC 1-RTT & QR `SLH-DSA` pairing, `borg_tls` TLS 1.3 `X25519MLKEM768` + ALPN, `borg_store` SQLite WAL group-commit + CAS FS undo + FTS5, `borg_client` Cap'n Proto v2 client engine + SQLite outbox/cache, `borg_sys`, `borg_media` + `parakeet.cpp` dictation, `borg_push`, `borg_capture_wl`, `borg_cua_helpers`).
   - Added the 49-message Cap'n Proto v2 wire schema (`proto/borg_proto_v2.capnp`) with zero-dependency codecs for C11, Grail `0.4.0`, TypeScript, Swift 6, and Kotlin.

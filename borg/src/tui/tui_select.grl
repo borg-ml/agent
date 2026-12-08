@@ -1,4 +1,5 @@
 module tui_select;
+use ffi_sys;
 use fs;
 use process;
 use strings;
@@ -1453,12 +1454,11 @@ pub fn copy_to_clipboard_with(text: &[u8], tmux: bool, env: process::Environment
 
 fn run_capture(script: &[u8], limit: u64) -> u8[]? {
     argv := shell(script);
-    env := process::environment();
-    out := process::run_with(&argv, &env, limit) ?? return None;
-    if !out.succeeded() || out.is_truncated() || (out.stdout.len() == 0) {
+    out := ffi_sys::run_capture(&argv, None, limit, 65536) ?? return None;
+    if !out.succeeded() || out.truncated || (out.stdout.len() == 0) {
         return None;
     }
-    return Some(out.stdout.copy());
+    return Some(out.stdout);
 }
 
 // The clipboard's text (wl-paste, pbpaste, xclip or xsel), or None when unavailable or empty.
@@ -1466,9 +1466,10 @@ pub fn read_clipboard_text() -> u8[]? {
     return run_capture(PASTE_TEXT_SCRIPT, 16777216);
 }
 
+// True when `data` is a complete PNG (signature, leading IHDR, intact chunks through IEND).
 pub fn is_png(data: &[u8]) -> bool {
     sig: [8]u8 = [137, 80, 78, 71, 13, 10, 26, 10];
-    if data.len() < 8 {
+    if data.len() < 33 {
         return false;
     }
     for i in 8 {
@@ -1476,7 +1477,56 @@ pub fn is_png(data: &[u8]) -> bool {
             return false;
         }
     }
-    return true;
+    mut off: u64 = 8;
+    mut saw_ihdr := false;
+    while off + 12 <= data.len() {
+        clen := (data[off].u64() << 24) | (data[off + 1].u64() << 16) | (data[off + 2].u64() << 8) | data[off + 3].u64();
+        if clen > data.len() - off - 12 {
+            return false;
+        }
+        t0 := data[off + 4];
+        t1 := data[off + 5];
+        t2 := data[off + 6];
+        t3 := data[off + 7];
+        if !saw_ihdr {
+            if (t0 != 73) || (t1 != 72) || (t2 != 68) || (t3 != 82) || (clen != 13) {
+                return false;
+            }
+            saw_ihdr = true;
+        }
+        if (t0 == 73) && (t1 == 69) && (t2 == 78) && (t3 == 68) {
+            return true;
+        }
+        off += 12 + clen;
+    }
+    return false;
+}
+
+// Structural completeness check for PNG, JPEG, GIF and WebP before attaching.
+pub fn is_valid_image(data: &[u8]) -> bool {
+    if is_png(data) {
+        return true;
+    }
+    n := data.len();
+    if (n >= 4) && (data[0] == 255) && (data[1] == 216) && (data[2] == 255) {
+        mut end := n;
+        while (end > 2) && (data[end - 1] == 0) {
+            end -= 1;
+        }
+        return (end >= 4) && (data[end - 2] == 255) && (data[end - 1] == 217);
+    }
+    if (n >= 14) && (data[0] == 71) && (data[1] == 73) && (data[2] == 70) && (data[3] == 56) && ((data[4] == 55) || (data[4] == 57)) && (data[5] == 97) {
+        mut end := n;
+        while (end > 6) && ((data[end - 1] == 0) || (data[end - 1] == 10) || (data[end - 1] == 13) || (data[end - 1] == 32)) {
+            end -= 1;
+        }
+        return (end > 6) && (data[end - 1] == 59);
+    }
+    if (n >= 12) && (data[0] == 82) && (data[1] == 73) && (data[2] == 70) && (data[3] == 70) && (data[8] == 87) && (data[9] == 69) && (data[10] == 66) && (data[11] == 80) {
+        riff := data[4].u64() | (data[5].u64() << 8) | (data[6].u64() << 16) | (data[7].u64() << 24);
+        return (riff >= 4) && (n >= 8 + riff);
+    }
+    return false;
 }
 
 // The clipboard's image as PNG bytes, or None when it holds no image.
@@ -1781,4 +1831,97 @@ pub fn clear_draft(dir: &[u8], key: &[u8]) {
         e: fs::Error => {},
         _ => {}
     }
+}
+
+fn prompt_history_path(dir: &[u8]) -> u8[] {
+    mut p := dir.copy();
+    if (p.len() > 0) && (p[p.len() - 1] != 47) {
+        p.push(47);
+    }
+    p.append("prompt_history.txt");
+    return p;
+}
+
+// Persists recent composer prompts (oldest first, newline-delimited with backslash escapes).
+pub fn save_prompt_history(dir: &[u8], history: &u8[][]) -> bool {
+    if dir.len() == 0 {
+        return false;
+    }
+    match fs::create_dir_all(dir) {
+        e: fs::Error => { return false; },
+        _ => {}
+    }
+    start := if history.len() > 100 { history.len() - 100 } else { 0 };
+    mut buf := u8[];
+    for i in start..history.len() {
+        entry := &history[i];
+        if entry.len() == 0 {
+            continue;
+        }
+        for b in entry {
+            if b == 92 {
+                buf.push(92);
+                buf.push(92);
+            } else if b == 10 {
+                buf.push(92);
+                buf.push(110);
+            } else if b == 13 {
+                buf.push(92);
+                buf.push(114);
+            } else {
+                buf.push(b);
+            }
+        }
+        buf.push(10);
+    }
+    match fs::write_atomic(&prompt_history_path(dir), &buf) {
+        e: fs::Error => { return false; },
+        _ => {}
+    }
+    return true;
+}
+
+pub fn load_prompt_history(dir: &[u8]) -> u8[][] {
+    mut out := u8[][];
+    if dir.len() == 0 {
+        return out;
+    }
+    data := fs::read(&prompt_history_path(dir)) ?? return out;
+    mut cur := u8[];
+    mut i: u64 = 0;
+    while i < data.len() {
+        b := data[i];
+        if b == 10 {
+            if cur.len() != 0 {
+                out.push(cur.replace(u8[]));
+            }
+            i += 1;
+            continue;
+        }
+        if (b == 92) && (i + 1 < data.len()) {
+            n := data[i + 1];
+            if n == 110 {
+                cur.push(10);
+            } else if n == 114 {
+                cur.push(13);
+            } else {
+                cur.push(n);
+            }
+            i += 2;
+            continue;
+        }
+        cur.push(b);
+        i += 1;
+    }
+    if cur.len() != 0 {
+        out.push(cur);
+    }
+    if out.len() > 100 {
+        mut trimmed := u8[][];
+        for k in (out.len() - 100)..out.len() {
+            trimmed.push(out[k].copy());
+        }
+        return trimmed;
+    }
+    return out;
 }

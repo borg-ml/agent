@@ -40,6 +40,7 @@ pub const GOAL_ACTIVE: u16 = 0;
 pub const GOAL_PAUSED: u16 = 1;
 pub const GOAL_BLOCKED: u16 = 2;
 pub const GOAL_COMPLETE: u16 = 3;
+pub const GOAL_CLEARED: u16 = 4;
 
 pub enum RenderEntryKind: u8 {
     User = 0,
@@ -51,7 +52,9 @@ pub enum RenderEntryKind: u8 {
     Subagent = 6,
     Peer = 7,
     Notice = 8,
-    Error = 9
+    Error = 9,
+    AgentMsg = 10,
+    PeerMsg = 11
 }
 
 // One tool call. `lang` names the body view: `diff[:ext]`, `json`, `command`, `text`,
@@ -65,12 +68,19 @@ pub struct ToolCallView {
     pub status: u16,
     pub started_ms: u64,
     pub ended_ms: u64,
-    pub expanded: bool
+    pub expanded: bool,
+    // TOOL_KIND_*: subagent, watch and peer calls carry their identity colour (OG).
+    pub kind: u8
 }
+
+pub const TOOL_KIND_PLAIN: u8 = 0;
+pub const TOOL_KIND_DELEGATION: u8 = 1;
+pub const TOOL_KIND_WATCH: u8 = 2;
+pub const TOOL_KIND_PEER: u8 = 3;
 
 impl ToolCallView {
     pub fn new(name: &[u8], detail: &[u8], lang: &[u8], body: &[u8]) -> ToolCallView {
-        return ToolCallView { name: name.copy(), detail: detail.copy(), lang: lang.copy(), body: body.copy(), output: u8[], status: TOOL_SUCCEEDED, started_ms: 0, ended_ms: 0, expanded: false };
+        return ToolCallView { name: name.copy(), detail: detail.copy(), lang: lang.copy(), body: body.copy(), output: u8[], status: TOOL_SUCCEEDED, started_ms: 0, ended_ms: 0, expanded: false, kind: TOOL_KIND_PLAIN };
     }
 }
 
@@ -377,11 +387,14 @@ fn elapsed_between(started: u64, ended: u64, now: u64) -> u8[] {
 }
 
 // Right-aligns `right` (DarkGray) after the row, clipping the row to leave it at least two cells.
+const TAIL_MARGIN: u64 = 1;
+
 fn add_elapsed_tail(line: &mut tui_markdown::StyledLine, right: &[u8], width: u64, m: &mut LineMeta) {
     if right.len() == 0 {
         return;
     }
-    rw := tui_term::text_width(right);
+    // One blank cell after the timer keeps it off the scrollbar and the screen edge.
+    rw := tui_term::text_width(right) + TAIL_MARGIN;
     avail := width - width.min(rw + 2);
     if line.width() > avail {
         line.spans = clip_spans(&line.spans, avail);
@@ -390,6 +403,7 @@ fn add_elapsed_tail(line: &mut tui_markdown::StyledLine, right: &[u8], width: u6
     m.content_end = lw;
     mut tail := spaces((width - width.min(lw + rw)).max(2));
     tail.append(right);
+    tail.append(&spaces(TAIL_MARGIN));
     line.spans.push(span(&tail, tui_term::fg(tui_term::DARK_GRAY)));
     m.has_elapsed_tail = true;
 }
@@ -746,6 +760,9 @@ fn attachment_rows(o: &mut Out, idx: u64, e: &RenderEntry, w: u64, bg: tui_term:
 fn render_message(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
     w := opts.width;
     user := e.kind == .User;
+    agent := e.kind == .AgentMsg;
+    peer := e.kind == .PeerMsg;
+    human_like := user || agent || peer;
     mut bg := tui_term::MESSAGE_BG;
     if opts.hovered_entry == idx {
         bg = tui_term::MESSAGE_HOVER_BG;
@@ -762,6 +779,18 @@ fn render_message(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) 
         text.fg = tui_term::USER_TEXT;
         if label.len() == 0 {
             label.append("You");
+        }
+    } else if agent {
+        accent = tui_term::SUBAGENT_PURPLE;
+        text.fg = tui_term::USER_TEXT;
+        if label.len() == 0 {
+            label.append("agent");
+        }
+    } else if peer {
+        accent = tui_term::PEER_PURPLE;
+        text.fg = tui_term::USER_TEXT;
+        if label.len() == 0 {
+            label.append("peer");
         }
     } else if label.len() == 0 {
         label.append("borg");
@@ -781,17 +810,17 @@ fn render_message(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) 
     push_painted(o, idx, head, bg);
     body_start := o.lines.len();
     mut info := tui_markdown::LineInfo[];
-    r := tui_markdown::render_markdown_lines(&e.text, (w - w.min(MESSAGE_PAD * 2)).max(1), text, user, &mut info);
+    r := tui_markdown::render_markdown_lines(&e.text, (w - w.min(MESSAGE_PAD * 2)).max(1), text, human_like, &mut info);
     push_markdown(o, idx, &r, &info, &tui_markdown::StyledSpan[span("  ", tui_term::PLAIN)], bg, true, opts.hovered_link);
     if e.attachments.len() != 0 {
         attachment_rows(o, idx, e, w, bg);
     }
-    if e.running && !user {
-        push_painted(o, idx, tui_markdown::StyledSpan[span("    ◌ responding", tui_term::fg(tui_term::CYAN))], bg);
-    }
     while (o.lines.len() > body_start) && (o.lines[o.lines.len() - 1].plain().trim().len() == 0) {
         o.lines.pop();
         o.meta.pop();
+    }
+    if e.running && !human_like {
+        push_painted(o, idx, tui_markdown::StyledSpan[span("    ◌ responding", tui_term::fg(tui_term::CYAN))], bg);
     }
     mut bottom := tui_markdown::StyledLine::empty();
     paint_bg(&mut bottom, bg);
@@ -935,7 +964,24 @@ fn tool_glyph(t: &ToolCallView) -> &'static [u8] {
     if tool_running(t) {
         return "◇";
     }
+    if t.kind == TOOL_KIND_DELEGATION {
+        return "◆";
+    }
     return tool_kind_marker(&t.name);
+}
+
+// The identity colour of a subagent, watch or peer call; None for plain tools.
+fn tool_kind_color(t: &ToolCallView) -> tui_term::Color? {
+    if t.kind == TOOL_KIND_DELEGATION {
+        return Some(tui_term::SUBAGENT_PURPLE);
+    }
+    if t.kind == TOOL_KIND_WATCH {
+        return Some(tui_term::WATCH_PURPLE);
+    }
+    if t.kind == TOOL_KIND_PEER {
+        return Some(tui_term::PEER_PURPLE);
+    }
+    return None;
 }
 
 fn tool_header(idx: u64, t: &ToolCallView, time: &[u8], nested: bool, prefix: &[u8], width: u64, hovered: bool) -> tui_markdown::StyledLine {
@@ -953,6 +999,9 @@ fn tool_header(idx: u64, t: &ToolCallView, time: &[u8], nested: bool, prefix: &[
     } else if t.status == TOOL_BACKGROUND {
         glyph_style = tui_term::fg(tui_term::USER_LABEL_BLUE);
         name_style = sty(tui_term::USER_LABEL_BLUE, tui_term::ATTR_BOLD);
+    } else if let Some(c) = tool_kind_color(t) {
+        glyph_style = tui_term::fg(c);
+        name_style = sty(c, tui_term::ATTR_BOLD);
     }
     mut spans := tui_markdown::StyledSpan[span(prefix, tui_term::fg(gutter_color))];
     if !nested && (time.len() != 0) {
@@ -1524,6 +1573,8 @@ fn render_card(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
             meta.append("▮▮ paused");
         } else if e.status == GOAL_BLOCKED {
             meta.append("▮▮ blocked");
+        } else if e.status == GOAL_CLEARED {
+            meta.append("cleared");
         } else {
             meta.append("complete");
         }
@@ -1536,7 +1587,7 @@ fn render_card(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
         m := text_meta(idx, &l);
         o.push(l, m);
         mut st := tui_term::fg(tui_term::WHITE);
-        if e.status == GOAL_COMPLETE {
+        if (e.status == GOAL_COMPLETE) || (e.status == GOAL_CLEARED) {
             st = sty(tui_term::DARK_GRAY, tui_term::ATTR_STRIKE);
         }
         card_text(o, idx, &e.text, w, st);
@@ -1642,7 +1693,7 @@ pub fn render_transcript(entries: &RenderEntry[], opts: &RenderOptions) -> Rende
             i = j;
             continue;
         }
-        if (e.kind == .User) || (e.kind == .Assistant) {
+        if (e.kind == .User) || (e.kind == .Assistant) || (e.kind == .AgentMsg) || (e.kind == .PeerMsg) {
             render_message(&mut o, i, e, &op);
         } else if e.kind == .Thinking {
             render_thinking(&mut o, i, e, &op);

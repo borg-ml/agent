@@ -297,7 +297,7 @@ fn accordion(st: &mut Stats) {
     check(st, "consecutive tools form one run", (r.runs.len() == 1) && (r.runs[0].start_entry == 1) && (r.runs[0].end_entry == 4));
     run := &r.runs[0];
     hp := r.lines[run.header_row].plain();
-    check(st, "collapsed run header", !run.expanded && (run.viewport_h == 0) && (run.content_end == run.content_start) && has(&hp, "▸ ✓ 3 actions · Read, Edited, Ran") && hp.ends_with("  4s") && r.meta[run.header_row].has_elapsed_tail && (r.lines[run.header_row].width() == 100));
+    check(st, "collapsed run header", !run.expanded && (run.viewport_h == 0) && (run.content_end == run.content_start) && has(&hp, "▸ ✓ 3 actions · Read, Edited, Ran") && hp.ends_with("  4s ") && r.meta[run.header_row].has_elapsed_tail && (r.lines[run.header_row].width() == 100));
 
     entries[1].tool.expanded = true;
     opts.viewport_h = 6;
@@ -356,7 +356,7 @@ fn accordion(st: &mut Stats) {
     lo.pulse_phase_ms = 1000;
     lr := tui_render::render_transcript(&live, &lo);
     lh := lr.lines[lr.runs[0].header_row].plain();
-    check(st, "running run is open with a live timer", lr.runs[0].running && lr.runs[0].expanded && has(&lh, "◇ 2 actions") && lh.ends_with("8s"));
+    check(st, "running run is open with a live timer", lr.runs[0].running && lr.runs[0].expanded && has(&lh, "◇ 2 actions") && lh.ends_with("8s "));
     lo.animate = false;
     still := tui_render::render_transcript(&live, &lo);
     check(st, "pulse restyles text but not the gutter", (lr.lines[0].spans.len() > still.lines[0].spans.len()) && (lr.lines[0].spans[0].text == still.lines[0].spans[0].text) && (lr.lines[0].plain() == still.lines[0].plain()));
@@ -451,7 +451,7 @@ fn cards(st: &mut Stats) {
             think_row = rr.start;
         }
     }
-    check(st, "collapsed thinking summary", r.lines[think_row].plain().starts_with("  ◦ Reasoned   Checking layout") && r.lines[think_row].plain().ends_with("4s") && has_span(&r.lines[think_row], "Reasoned ", tui_term::fg_attrs(tui_term::GRAY, tui_term::ATTR_BOLD | tui_term::ATTR_ITALIC)));
+    check(st, "collapsed thinking summary", r.lines[think_row].plain().starts_with("  ◦ Reasoned   Checking layout") && r.lines[think_row].plain().ends_with("4s ") && has_span(&r.lines[think_row], "Reasoned ", tui_term::fg_attrs(tui_term::GRAY, tui_term::ATTR_BOLD | tui_term::ATTR_ITALIC)));
     entries[2].expanded = true;
     ex := tui_render::render_transcript(&entries, &tui_render::RenderOptions::new(60));
     mut tr := &ex.rows[0];

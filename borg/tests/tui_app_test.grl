@@ -12,6 +12,7 @@ use tui_select;
 use tui_chrome;
 use tui_export;
 use tui_settings;
+use net_http;
 use tui_app;
 use borg_proto;
 use ffi_client;
@@ -323,7 +324,7 @@ fn chat_88x56(st: &mut Stats) {
     check(st, "code block: gutter and highlighting", (code != 0) && (cell_at(&app, col_of(&app, code, "1 │"), code).fg == tui_term::DARK_GRAY) && (cell_at(&app, col_of(&app, code, "fn"), code).fg == tui_term::SYNTAX_KEYWORD));
     check(st, "table box", find_row(&app, "┌───┬───┐").is_some());
     t := find_row(&app, "src/main.rs") ?? 0;
-    check(st, "tool row with its elapsed time right-aligned", row(&app, t).starts_with("  22:15  ≡ Read       src/main.rs") && row(&app, t).ends_with("3s") && (col_of(&app, t, "3s") == 86));
+    check(st, "tool row with its elapsed time right-aligned", row(&app, t).starts_with("  22:15  ≡ Read       src/main.rs") && row(&app, t).ends_with("3s") && (col_of(&app, t, "3s") == 85));
     e := find_row(&app, "Edited") ?? 0;
     row_is(st, &app, e, "  ◈ Edited     x.rs");
     rm := find_row(&app, "let b = 2;") ?? 0;
@@ -848,12 +849,19 @@ fn paste_and_drafts(st: &mut Stats) {
     type_str(&mut app, " ok\r");
     p := borg_proto::SendPrompt::decode(lane_of(app.outbox[0].kind), &app.outbox[0].capnp) ?? panic("decode");
     check(st, "the chip expands on submit", p.text_bytes() == "see a\nb\nc\nd\ne ok");
+    bad_png := f"{dir}/trunc.png";
+    fs::write(bad_png.bytes(), &u8[137, 80, 78, 71, 13, 10, 26, 10, 0, 0]) ?? ();
+    type_str(&mut app, "\x1b[200~");
+    type_str(&mut app, bad_png.bytes());
+    type_str(&mut app, "\x1b[201~");
+    check(st, "a truncated PNG path is rejected instead of attaching corrupt bytes", (app.state.composer.attachments.len() == 0) && (app.model.notice.len() != 0));
     png := f"{dir}/shot.png";
-    fs::write(png.bytes(), &u8[137, 80, 78, 71, 13, 10, 26, 10, 0, 0]) ?? ();
+    valid_png := net_http::base64_decode(b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==") ?? u8[];
+    fs::write(png.bytes(), &valid_png) ?? ();
     type_str(&mut app, "\x1b[200~");
     type_str(&mut app, png.bytes());
     type_str(&mut app, "\x1b[201~");
-    check(st, "a pasted image path attaches an image chip", (app.state.composer.text == "[Image #1]") && (app.state.composer.attachments.len() == 1) && (app.state.composer.attachments[0].data.len() == 10));
+    check(st, "a pasted image path attaches an image chip", (app.state.composer.text == "[Image #1]") && (app.state.composer.attachments.len() == 1) && (app.state.composer.attachments[0].data.len() == valid_png.len()));
     app.state.composer.clear();
 
     // Drafts: saved a second after the last edit, restored per cwd/session, cleared on submit.
@@ -1887,7 +1895,7 @@ fn undo_and_ultrathink(st: &mut Stats) {
     check(st, "idle composer: no wake", u.next_timeout(1000) == -1);
     type_str(&mut u, "please ultrathink now");
     check(st, "ultrathink found in the draft", (u.model.ultrathink.len() == 1) && (u.model.ultrathink[0].start == 7) && (u.model.ultrathink[0].end == 17));
-    check(st, "the shimmer wakes at the next 50 ms frame", u.next_timeout(1000) == 50);
+    check(st, "the shimmer wakes at the next refresh-rate frame (120 fps)", u.next_timeout(1000) == 8);
     frame(&mut u, 1000);
     check(st, "the hint takes the footer's left side", row(&u, 23).starts_with(" Deeper reasoning requested for this turn") && (cell_at(&u, 1, 23).fg == tui_term::GRAY));
     a := frame(&mut u, 1300);
@@ -2429,6 +2437,136 @@ fn dynamic_model_menu_and_vibe(st: &mut Stats) {
     check(st, "/login mistral-vibe opens Mistral Vibe lane", (tag(&app) == 9) && find_row(&app, "Mistral Vibe").is_some());
 }
 
+fn composer_wrap_drag_history_drafts(st: &mut Stats) {
+    // Word wrapping keeps whole words together instead of splitting mid-word.
+    cl := tui_widgets::composer_layout("hello world again", 17, 10);
+    check(st, "composer word wraps cleanly", (cl.lines.len() == 3) && (cl.lines[0] == "hello ") && (cl.lines[1] == "world ") && (cl.lines[2] == "again") && (cl.cursor_row == 2) && (cl.cursor_col == 5));
+    cl_full := tui_widgets::composer_layout("0123456789", 10, 10);
+    check(st, "composer reserves caret row on full final line", (cl_full.lines.len() == 2) && (cl_full.cursor_row == 1) && (cl_full.cursor_col == 0));
+
+    // Plain-drag starting on the top pad row or prompt margin selects text and Backspace deletes it,
+    // even with auto_copy enabled.
+    mut app := tui_app::AppController::new(60, 24);
+    app.model.items.push(tui_widgets::Item::message(.User, 1, "prior prompt"));
+    app.model.settings.values.auto_copy = true;
+    type_str(&mut app, "alpha beta gamma");
+    frame(&mut app, 100);
+    lay := app.model.layout;
+    tr := tui_widgets::composer_text_rect(lay);
+    app.now_ms = 5000;
+    // Start plain drag on top pad row (above text row), drag right across "alpha ", release.
+    app.handle_event(mouse(.Down, .Left, tr.x, lay.composer_y));
+    app.handle_event(mouse(.Drag, .Left, tr.x + 6, tr.y));
+    app.handle_event(mouse(.Up, .Left, tr.x + 6, tr.y));
+    check(st, "plain drag from composer pad row selects and auto-copies", (app.state.composer_sel.selected_slice(&app.state.composer.text) == "alpha ") && (app.clipboard == osc("alpha ")));
+    app.handle_event(key(.Backspace, 0));
+    check(st, "Backspace deletes plain-drag composer selection", (app.state.composer.text == "beta gamma") && !app.state.composer_sel.has_selection());
+
+    // Left/Right collapse an active composer selection to its start/end.
+    app.now_ms = 10000;
+    app.handle_event(mouse(.Down, .Left, tr.x, tr.y));
+    app.handle_event(mouse(.Drag, .Left, tr.x + 4, tr.y));
+    app.handle_event(mouse(.Up, .Left, tr.x + 4, tr.y));
+    app.handle_event(key(.Left, 0));
+    check(st, "Left collapses composer selection to start", (app.state.composer.cursor == 0) && !app.state.composer_sel.has_selection());
+
+    // Ctrl+Z undo and Ctrl+Y redo work.
+    app.now_ms = 15000;
+    type_str(&mut app, "!");
+    app.handle_event(key(.Char(122), tui_term::MOD_CTRL));
+    check(st, "Ctrl+Z undoes typed char", app.state.composer.text == "beta gamma");
+    app.handle_event(key(.Char(121), tui_term::MOD_CTRL));
+    check(st, "Ctrl+Y redoes undone char", app.state.composer.text == "!beta gamma");
+
+    // Double Ctrl+C preserves the cleared draft for exit saving, and session switch isolates drafts.
+    dir := "/tmp/borgfix/composer_test_drafts";
+    match fs::remove_dir_all(dir) { e: fs::Error => {}, _ => {} }
+    app.draft_dir = dir.bytes().copy();
+    app.model.cwd = "/tmp/ws".bytes().copy();
+    mut s1 := u8[0; 16];
+    s1[0] = 1;
+    mut s2 := u8[0; 16];
+    s2[0] = 2;
+    app.session_id = s1.copy();
+    app.now_ms = 20000;
+    type_str(&mut app, "\x1b[99;5u");
+    check(st, "first Ctrl+C clears composer", app.state.composer.is_empty());
+    app.now_ms = 20300;
+    type_str(&mut app, "\x1b[99;5u");
+    check(st, "second Ctrl+C restores cleared draft before quit", app.quit && (app.state.composer.text == "!beta gamma"));
+
+    // Session switch saves s1 draft and starts s2 with an empty composer (no leak).
+    app.quit = false;
+    app.switch_session(&s2);
+    check(st, "switch_session does not leak previous draft", app.state.composer.is_empty());
+    app.switch_session(&s1);
+    check(st, "switch_session restores own saved draft", app.state.composer.text == "!beta gamma");
+
+    // History seeds from .User items (after hydrate/session load) and persists across restarts.
+    app.model.items.push(tui_widgets::Item::message(.User, 1, "prior prompt"));
+    app.seed_composer_history();
+    app.state.composer.clear();
+    app.handle_event(key(.Up, 0));
+    check(st, "Up recalls seeded .User prompt history", app.state.composer.text == "prior prompt");
+    tui_select::save_prompt_history(dir.bytes(), &app.state.composer.history);
+    mut app2 := tui_app::AppController::new(60, 24);
+    app2.draft_dir = dir.bytes().copy();
+    app2.seed_composer_history();
+    app2.handle_event(key(.Up, 0));
+    check(st, "persisted prompt history loads on restart", app2.state.composer.text == "prior prompt");
+    match fs::remove_dir_all(dir) { e: fs::Error => {}, _ => {} }
+}
+
+fn goal_ui_controls(st: &mut Stats) {
+    mut app := connected_app(100, 28);
+    app.session_id = sid();
+    app.model.items.push(tui_widgets::Item::message(.User, 1, "start"));
+    // Silent goal.get hydration populates the pill & card without opening the picker.
+    app.run_slash("/goal");
+    app.goal_picker_requested = false;
+    answer(&mut app, "goal.get", "{\"goal\":{\"objective\":\"ship v2 cleanly\",\"status\":\"active\",\"updated_ms\":1000}}");
+    check(st, "silent goal.get hydrates goal without opening picker", !picker_is(&app, .Goal) && tui_widgets::status_input(&app.model, &app.state).goal_status.starts_with("▶ active /goal") && (tui_widgets::status_input(&app.model, &app.state).goal_objective == "ship v2 cleanly"));
+
+    // Goal card upsert does not spam duplicates when status updates arrive.
+    app.run_slash("/goal");
+    app.goal_picker_requested = false;
+    answer(&mut app, "goal.get", "{\"goal\":{\"objective\":\"ship v2 cleanly\",\"status\":\"paused\",\"updated_ms\":2000}}");
+    mut goal_cards: u64 = 0;
+    for it in &app.model.items {
+        if it.kind == .Goal {
+            goal_cards += 1;
+        }
+    }
+    check(st, "goal updates upsert single Goal card", (goal_cards == 1) && tui_widgets::status_input(&app.model, &app.state).goal_status.starts_with("▮▮ paused /goal"));
+
+    // Left-click on Goal pill immediately toggles paused -> active; second click toggles active -> paused.
+    frame(&mut app, 100);
+    mut gx: u16 = 0;
+    mut gy: u16 = 0;
+    mut found_pill := false;
+    for p in &app.model.pills {
+        if p.kind == .Goal {
+            gx = p.x + 1;
+            gy = p.y;
+            found_pill = true;
+            break;
+        }
+    }
+    check(st, "goal pill rendered in status bar", found_pill);
+    app.handle_event(mouse(.Down, .Left, gx, gy));
+    app.handle_event(mouse(.Up, .Left, gx, gy));
+    check(st, "left-click paused goal pill resumes immediately", (goal_action(&app) == borg_proto::GOAL_ACTION_RESUME) && tui_widgets::status_input(&app.model, &app.state).goal_status.starts_with("▶ active /goal"));
+    app.outbox.clear();
+    app.handle_event(mouse(.Down, .Left, gx, gy));
+    app.handle_event(mouse(.Up, .Left, gx, gy));
+    check(st, "left-click active goal pill pauses immediately", (goal_action(&app) == borg_proto::GOAL_ACTION_PAUSE) && tui_widgets::status_input(&app.model, &app.state).goal_status.starts_with("▮▮ paused /goal"));
+
+    // Right-click on Goal pill immediately clears the goal and hides the pill.
+    app.outbox.clear();
+    app.handle_event(mouse(.Down, .Right, gx, gy));
+    check(st, "right-click goal pill sends ABANDON and clears pill", (goal_action(&app) == borg_proto::GOAL_ACTION_ABANDON) && (tui_widgets::status_input(&app.model, &app.state).goal_status.len() == 0));
+}
+
 fn main() -> u64 {
     mut st := Stats { passed: 0, failed: 0 };
     launch_88x56(&mut st);
@@ -2460,6 +2598,8 @@ fn main() -> u64 {
     og_parity_and_image_upload(&mut st);
     subagent_git_watchers_kitty(&mut st);
     dynamic_model_menu_and_vibe(&mut st);
+    composer_wrap_drag_history_drafts(&mut st);
+    goal_ui_controls(&mut st);
     println(f"tui_app_test: {st.passed} passed, {st.failed} failed");
     if st.failed != 0 {
         return 1;

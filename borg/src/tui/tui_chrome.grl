@@ -1,4 +1,5 @@
 module tui_chrome;
+use ffi_sys;
 use strings;
 use fs;
 use process;
@@ -1323,12 +1324,11 @@ pub fn read_git_status(cwd: &[u8]) -> GitWorktreeStatus? {
     argv.push(bytes_of("status"));
     argv.push(bytes_of("--porcelain=v2"));
     argv.push(bytes_of("--branch"));
-    env := process::environment();
-    out := process::run_with(&argv, &env, 262144) ?? return None;
+    out := ffi_sys::run_capture(&argv, None, 262144, 65536) ?? return None;
     if !out.succeeded() {
         return None;
     }
-    return parse_porcelain_v2(out.out());
+    return parse_porcelain_v2(&out.stdout);
 }
 
 struct GitCacheEntry {
@@ -1924,6 +1924,7 @@ fn draw_panel(grid: &mut tui_term::CellGrid, p: &mut PickerState, anchor_y: u64,
     rows_n := grid.rows().u64();
     w := max_w.min(72);
     rows := p.display_rows();
+    is_goal := p.kind == .Goal;
     h := (rows.len().max(1) + 2).min(max_h);
     x := (cols - w) / 2;
     mut y := (rows_n - h) / 2;
@@ -1932,6 +1933,28 @@ fn draw_panel(grid: &mut tui_term::CellGrid, p: &mut PickerState, anchor_y: u64,
     }
     bg := tui_term::COMMAND_PANEL_BG;
     fill_panel(grid, p, x, y, w, h, bg);
+    if is_goal && (w >= 4) && (h >= 3) {
+        border := st(tui_term::TODO_ORANGE, bg, 0);
+        for dx in w {
+            top := if dx == 0 { "┌" } else if dx == w - 1 { "┐" } else { "─" };
+            bot := if dx == 0 { "└" } else if dx == w - 1 { "┘" } else { "─" };
+            grid.put_text((x + dx).u16(), y.u16(), (x + w).u16(), top.bytes(), border);
+            grid.put_text((x + dx).u16(), (y + h - 1).u16(), (x + w).u16(), bot.bytes(), border);
+        }
+        for dy in 1..h - 1 {
+            grid.put_text(x.u16(), (y + dy).u16(), (x + w).u16(), "│", border);
+            grid.put_text((x + w - 1).u16(), (y + dy).u16(), (x + w).u16(), "│", border);
+        }
+        mut title := " ".bytes().copy();
+        title.append(&fit_width(&p.header(), sub(w, 6)));
+        title.push(32);
+        grid.put_text((x + 2).u16(), y.u16(), (x + w - 1).u16(), &title, st(tui_term::TODO_ORANGE, bg, tui_term::ATTR_BOLD));
+        content_h := sub(h, 2);
+        inner_w := sub(w, 2);
+        lw := label_column(p, inner_w / 2);
+        draw_list(grid, p, &rows, x + 1, y + 1, inner_w, content_h, lw, inner_w, bg);
+        return;
+    }
     grid.put_text((x + 1).u16(), y.u16(), (x + w).u16(), &fit_width(&p.header(), sub(w, 2)), st(tui_term::WHITE, bg, tui_term::ATTR_BOLD));
     content_h := sub(h, 2);
     if content_h == 0 {
@@ -2051,6 +2074,7 @@ pub struct StatusInput {
     pub agents_waiting: u64,
     pub agents_total: u64,
     pub goal_status: u8[],
+    pub goal_objective: u8[],
     pub plan_done: u64,
     pub plan_total: u64,
     pub ctx_used: u64,
@@ -2099,6 +2123,7 @@ impl StatusInput {
             agents_waiting: 0,
             agents_total: 0,
             goal_status: u8[],
+            goal_objective: u8[],
             plan_done: 0,
             plan_total: 0,
             ctx_used: 0,
@@ -2346,7 +2371,15 @@ pub fn pill_tooltip(kind: PillKind, input: &StatusInput) -> u8[] {
             t.append(&dec(input.agents_total));
             t.append(" subagents · click to open the team");
         },
-        .Goal => { t.append("Goal "); t.append(&input.goal_status); t.append(" · click to manage (/goal)"); },
+        .Goal => {
+            if input.goal_objective.len() != 0 {
+                t.append(&input.goal_objective);
+            } else {
+                t.append("Goal ");
+                t.append(&input.goal_status);
+                t.append(" · left toggle · right clear");
+            }
+        },
         .Plan => {
             t.append(&dec(input.plan_done));
             t.append(" of ");
@@ -2948,6 +2981,53 @@ pub struct Rect {
 
 // OG `text_tooltip`: a bordered COMMAND_PANEL_BG box, 24..80 wide, wrapped text, directly above
 // the anchor (below it when there is no room above), clamped inside the screen.
+pub fn draw_titled_hover_tooltip(grid: &mut tui_term::CellGrid, anchor_x: u16, anchor_y: u16, title: &[u8], text: &[u8], accent: tui_term::Color, cols: u16, rows: u16) -> Rect {
+    c := cols.u64().min(grid.cols().u64());
+    r := rows.u64().min(grid.rows().u64());
+    if (c < 6) || (r < 3) {
+        return Rect { x: 0, y: 0, w: 0, h: 0 };
+    }
+    tw := tui_term::text_width(title) + 4;
+    w := (tui_term::text_width(text) + 4).max(tw).max(24).min(c.min(80));
+    lines := wrap_text(text, sub(w, 4).max(1));
+    mut h := (lines.len() + 2).min(r);
+    ay := anchor_y.u64().min(r - 1);
+    mut y: u64 = 0;
+    if ay >= h {
+        y = ay - h;
+    } else if r - (ay + 1) >= h {
+        y = ay + 1;
+    } else if ay >= r - (ay + 1) {
+        h = ay.max(3).min(r);
+        y = ay - h.min(ay);
+    } else {
+        h = (r - (ay + 1)).max(3).min(r);
+        y = (ay + 1).min(r - h);
+    }
+    x := anchor_x.u64().min(c - w);
+    bg := tui_term::COMMAND_PANEL_BG;
+    border := st(accent, bg, 0);
+    grid.fill(x.u16(), y.u16(), w.u16(), h.u16(), st(tui_term::WHITE, bg, 0));
+    for dx in w {
+        top := if dx == 0 { "┌" } else if dx == w - 1 { "┐" } else { "─" };
+        bot := if dx == 0 { "└" } else if dx == w - 1 { "┘" } else { "─" };
+        grid.put_text((x + dx).u16(), y.u16(), (x + w).u16(), top.bytes(), border);
+        grid.put_text((x + dx).u16(), (y + h - 1).u16(), (x + w).u16(), bot.bytes(), border);
+    }
+    if title.len() != 0 && (w > 4) {
+        grid.put_text((x + 2).u16(), y.u16(), (x + w - 2).u16(), &fit_width(title, sub(w, 4)), st(accent, bg, tui_term::ATTR_BOLD));
+    }
+    for dy in 1..h - 1 {
+        grid.put_text(x.u16(), (y + dy).u16(), (x + w).u16(), "│", border);
+        grid.put_text((x + w - 1).u16(), (y + dy).u16(), (x + w).u16(), "│", border);
+        li := dy - 1;
+        if li < lines.len() {
+            grid.put_text((x + 2).u16(), (y + dy).u16(), (x + w - 2).u16(), &lines[li], st(tui_term::WHITE, bg, 0));
+        }
+    }
+    return Rect { x: x.u16(), y: y.u16(), w: w.u16(), h: h.u16() };
+}
+
 pub fn draw_hover_tooltip(grid: &mut tui_term::CellGrid, anchor_x: u16, anchor_y: u16, text: &[u8], cols: u16, rows: u16) -> Rect {
     c := cols.u64().min(grid.cols().u64());
     r := rows.u64().min(grid.rows().u64());

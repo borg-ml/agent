@@ -1025,6 +1025,14 @@ impl TurnStream {
         self.done = true;
     }
 
+    // Holds the first connect back by `delay_ms` (a retried step's backoff).
+    pub fn defer_ms(&mut self, delay_ms: u64) {
+        if delay_ms > 0 {
+            self.retry_at_ms = host::now_ms() + delay_ms;
+            self.phase = .Backoff;
+        }
+    }
+
     pub fn poll_fd(&self) -> i32 {
         if self.conn.open
             && ((self.phase == .ReadHead) || (self.phase == .ReadBody) || (self.phase == .ReadErrorBody)) {
