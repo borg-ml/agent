@@ -1568,6 +1568,8 @@ pub struct AppController {
     pub outbox: Outgoing[],
     // A session to subscribe to through `borg_client_subscribe`.
     pub subscribe: u8[],
+    // True whenever `session_id` or terminal focus changed and should be reported via FocusSession.
+    pub focus_dirty: bool,
     // A prompt waiting for CreateSession's ack (and the CreateSession command id).
     pub pending_prompt: u8[],
     pub pending_create: u8[],
@@ -1668,6 +1670,7 @@ impl AppController {
             turn_state: 0,
             outbox: Outgoing[],
             subscribe: u8[],
+            focus_dirty: true,
             pending_prompt: u8[],
             pending_create: u8[],
             pending_uploads: PendingUploadPrompt[],
@@ -2071,6 +2074,7 @@ impl AppController {
         self.model.watch_menu_open = false;
         self.model.shell_menu_open = false;
         self.subscribe = session.copy();
+        self.focus_dirty = true;
         self.reset_view();
         mut restored_state: u16 = tui_widgets::TURN_IDLE;
         for srow in &self.model.sessions {
@@ -2116,6 +2120,7 @@ impl AppController {
         self.model.watch_menu_open = false;
         self.model.shell_menu_open = false;
         self.subscribe.clear();
+        self.focus_dirty = true;
         if cwd.len() != 0 {
             self.model.cwd = cwd.copy();
             self.model.header.workspace = basename(cwd).copy();
@@ -2267,6 +2272,7 @@ impl AppController {
         self.save_current_thread();
         self.session_id = target_sid.copy();
         self.subscribe = target_sid.copy();
+        self.focus_dirty = true;
         self.model.focused_subagent = subagent;
         self.model.focused_child_id = if subagent { target_sid.copy() } else { u8[] };
         self.model.focused_agent_name = if subagent { name.copy() } else { u8[] };
@@ -3912,7 +3918,11 @@ impl AppController {
                 }
             },
             .Resize(sz) => { self.resize(sz.cols, sz.rows); },
-            .Focus(_) => {},
+            .Focus(gained) => {
+                if gained {
+                    self.focus_dirty = true;
+                }
+            },
             .Unknown(_) => {}
         }
     }
@@ -7189,6 +7199,7 @@ impl AppController {
                 self.director_path = "/root".bytes().copy();
                 self.model.director_session_id = ev.result_id.copy();
                 self.subscribe = ev.result_id.copy();
+                self.focus_dirty = true;
                 text := self.pending_prompt.replace(u8[]);
                 if text.len() != 0 {
                     id := new_cmd_id(self.now_ms.max(1));
@@ -8284,6 +8295,16 @@ impl Link {
             sub := app.subscribe.replace(u8[]);
             unsafe {
                 ffi_client::borg_client_subscribe(c, sub.cptr(), 1, 0, now);
+            }
+        }
+        if app.focus_dirty {
+            app.focus_dirty = false;
+            unsafe {
+                if app.session_id.len() == 16 {
+                    ffi_client::borg_client_focus(c, app.session_id.cptr(), now);
+                } else {
+                    ffi_client::borg_client_focus(c, CPtr::null(), now);
+                }
             }
         }
         flush_outbox(app, c, now);

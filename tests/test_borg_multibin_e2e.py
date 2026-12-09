@@ -1831,6 +1831,174 @@ class BorgCaptureLiveTest(LiveCase):
         self.assertNotEqual(rdict.returncode, 0)
         self.assertIn("not ready", rdict.stderr.lower())
 
+    def test_borg_capture_prefers_focused_tui_and_orders_image_after_prompt(self):
+        import fcntl
+        import pty
+        import select
+        import termios
+        import uuid
+
+        def chunk(tag: bytes, data: bytes) -> bytes:
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+        def drain_pty(fd: int):
+            while select.select([fd], [], [], 0)[0]:
+                try:
+                    if not os.read(fd, 65536):
+                        break
+                except OSError:
+                    break
+
+        raw = b"".join(b"\x00" + b"\x11\xcc\x44" * 4 for _ in range(4))
+        png = (
+            b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw))
+            + chunk(b"IEND", b"")
+        )
+
+        ws = self.root / "abundance"
+        shots = self.root / "shots"
+        ws.mkdir(parents=True, exist_ok=True)
+        shots.mkdir(parents=True, exist_ok=True)
+        src_png = self.root / "focus_src.png"
+        src_png.write_bytes(png)
+
+        mock = self.start_mock()
+        cfg_v2 = self.root / "xdgcfg" / "borg" / "v2"
+        cfg_v2.mkdir(parents=True, exist_ok=True)
+        self.start_borgd(mock, "--config-dir", str(cfg_v2))
+
+        # Create two sessions in the same workspace: an older one (A) and a newer detached one (B).
+        s_a = self.rpc("session.create", {"cwd": str(ws), "title": "Focused TUI"})["result"]["session_id"]
+        time.sleep(0.03)
+        s_b = self.rpc("session.create", {"cwd": str(ws), "title": "Detached Newer"})["result"]["session_id"]
+
+        tui_env = {**self.env, "TERM": "xterm-256color"}
+
+        # Pre-seed a TUI that first visits B (persisting B as subscribed in client.db) and closes.
+        mfd, sfd = pty.openpty()
+        fcntl.ioctl(sfd, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 96, 0, 0))
+        try:
+            p = subprocess.Popen(
+                [str(BIN_DIR / "borg"), "resume", s_b],
+                env=tui_env,
+                stdin=sfd, stdout=sfd, stderr=sfd, cwd=str(ws),
+                close_fds=True, start_new_session=True,
+            )
+            os.close(sfd)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                drain_pty(mfd)
+                row = [x for x in self.rpc("sessions.list", {"live": True})["result"] if x["session_id"] == s_b][0]
+                if row["attached_viewers"] == 1:
+                    break
+                time.sleep(0.04)
+            self.assertEqual(row["attached_viewers"], 1)
+            p.terminate()
+            p.wait(timeout=5)
+        finally:
+            os.close(mfd)
+
+        # Now open a live TUI attached ONLY to A (sharing client.db which still has B subscribed).
+        master_fd, slave_fd = pty.openpty()
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 96, 0, 0))
+        tui = subprocess.Popen(
+            [str(BIN_DIR / "borg"), "resume", s_a],
+            env=tui_env,
+            stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, cwd=str(ws),
+            close_fds=True, start_new_session=True,
+        )
+        os.close(slave_fd)
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                drain_pty(master_fd)
+                rows = {x["session_id"]: x for x in self.rpc("sessions.list", {"live": True})["result"]}
+                if rows[s_a]["attached_viewers"] == 1 and rows[s_b]["attached_viewers"] == 0:
+                    break
+                time.sleep(0.04)
+            rows = {x["session_id"]: x for x in self.rpc("sessions.list", {"live": True})["result"]}
+            self.assertEqual(rows[s_a]["attached_viewers"], 1)
+            self.assertEqual(rows[s_b]["attached_viewers"], 0)
+            self.assertTrue(len(rows[s_a]["last_focus_at"]) > 0)
+            b_focus_before = rows[s_b]["last_focus_at"]
+
+            # Drive new agent activity on detached B so B has strictly newer activity_at than A.
+            time.sleep(0.03)
+            self.rpc("session.prompt", {
+                "session_id": s_b,
+                "message_id": str(uuid.uuid4()),
+                "text": "Background activity on B",
+            })
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if self.status()["turns_completed"] >= 1:
+                    break
+                time.sleep(0.03)
+
+            listed = self.rpc("sessions.list", {"live": True})["result"]
+            by_id = {x["session_id"]: x for x in listed}
+            self.assertEqual(by_id[s_a]["attached_viewers"], 1)
+            self.assertEqual(by_id[s_b]["attached_viewers"], 0)
+            # Agent output on B must NOT advance B's human last_focus_at.
+            self.assertEqual(by_id[s_b]["last_focus_at"], b_focus_before)
+            self.assertGreater(by_id[s_b]["activity_at"], by_id[s_a]["activity_at"])
+            # sessions.list itself ranks focused attached A ahead of newer detached B.
+            self.assertEqual(listed[0]["session_id"], s_a)
+
+            cap_env = dict(
+                self.env,
+                HOME=str(self.root),
+                XDG_RUNTIME_DIR=str(self.root / "unrelated_rt"),
+                BORG_SOCKET=str(self.sock),
+                BORG_CAPTURE_SCREENSHOT_COMMAND=f"cp {src_png} {{output}}",
+                BORG_CAPTURE_SOUNDS="0",
+                BORG_CAPTURE_NOTIFICATIONS="0",
+            )
+            rcap = subprocess.run(
+                [
+                    str(BIN_DIR / "borg-capture"),
+                    "--mode", "still", "--target", "abundance",
+                    "--no-hud", "--no-dictation",
+                    "--dir", str(shots),
+                    "--note", "Send to focused abundance TUI",
+                    "--json",
+                ],
+                env=cap_env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15, check=False,
+            )
+            self.assertEqual(rcap.returncode, 0, rcap.stdout + rcap.stderr)
+            out = json.loads(rcap.stdout)
+            self.assertEqual(out["session_id"], s_a)
+
+            # Verify user_prompt notice precedes ImageRef block in journal.db.
+            con = sqlite3.connect(str(self.root / "data" / "journal.db"))
+            try:
+                ev_rows = con.execute(
+                    "SELECT seq, kind, payload FROM events WHERE session_id = ? ORDER BY seq ASC",
+                    (s_a,),
+                ).fetchall()
+            finally:
+                con.close()
+            prompt_seq = None
+            img_seq = None
+            for seq, kind, payload in ev_rows:
+                raw_p = payload.decode("utf-8", "ignore") if isinstance(payload, bytes) else str(payload)
+                if "Send to focused abundance TUI" in raw_p and prompt_seq is None:
+                    prompt_seq = seq
+                if "image/png" in raw_p and img_seq is None:
+                    img_seq = seq
+            self.assertIsNotNone(prompt_seq, f"missing user_prompt event in {ev_rows}")
+            self.assertIsNotNone(img_seq, f"missing image/png block event in {ev_rows}")
+            self.assertLess(prompt_seq, img_seq, f"expected user_prompt ({prompt_seq}) before image ({img_seq})")
+        finally:
+            tui.terminate()
+            try:
+                tui.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                tui.kill()
+            os.close(master_fd)
+
 class SelfUpdateTest(LiveCase):
     """11: borgd self-updates in place via execv when idle and defers while a turn is running."""
 

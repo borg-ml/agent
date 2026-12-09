@@ -1190,13 +1190,13 @@ static int run_wayland(void) {
     set_input_region(A, A->height);
     wl_surface_commit(A->surf);
 
-    double deadline = now_s() + 0.5;
+    double deadline = now_s() + 2.0;
     while (!A->configured && !A->closed) {
         int left = (int)((deadline - now_s()) * 1000);
         if (left <= 0 || !pump(A, left, false)) break;
     }
     if (!A->configured || A->closed) {
-        emit_unavailable(A->closed ? "layer surface closed by compositor" : "no layer-surface configure within 500 ms");
+        emit_unavailable(A->closed ? "layer surface closed by compositor" : "no layer-surface configure within 2000 ms");
         teardown(A);
         return 0;
     }

@@ -361,6 +361,10 @@ BORG_CLIENT_API int borg_client_subscribe(BorgClient *c, const uint8_t *session_
                                           uint64_t from_seq, uint64_t now_ms);
 /* UnsubscribeSession, -> DETACHED, no longer resumed on reconnect. */
 BORG_CLIENT_API int borg_client_unsubscribe(BorgClient *c, const uint8_t *session_id, uint64_t now_ms);
+/* FocusSession: reports which session this client is actively viewing (NULL clears focus).
+ * Kept in memory for the lifetime of this client and re-sent after every Welcome; never persisted
+ * to the shared SQLite cache. */
+BORG_CLIENT_API int borg_client_focus(BorgClient *c, const uint8_t *session_id, uint64_t now_ms);
 /* SubscribeSession{wantSnapshot = true, fromSeq} on a subscribed session of a ready link
  * -> SNAPSHOT_SYNC. from_seq 0 = full replacement, else the cached last_applied_seq. */
 BORG_CLIENT_API int borg_client_request_snapshot(BorgClient *c, const uint8_t *session_id, uint64_t from_seq,

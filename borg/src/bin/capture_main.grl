@@ -3259,11 +3259,33 @@ impl Dict {
         ()
     }
 
-    fn start(&mut self) -> CapErr!() {
+    fn start(&mut self, rt: &mut Rt) -> CapErr!() {
         if self.via_borgd {
+            self.recording_id = "".to_string();
+            self.error = "".to_string();
             self.stream = borgd_send(borgd_socket_path().bytes(), 3, b"dictation.start", jobj(json::Member[]));
             if self.stream.done {
                 return err(b"borgd refused dictation.start");
+            }
+            deadline := now_ms() + 3000;
+            while (self.recording_id.len() == 0) && (self.error.len() == 0) && (self.stream.fd >= 0) && (now_ms() < deadline) {
+                fds := i64[self.stream.fd, rt.inst.listen_fd, rt.sigfd];
+                poll_readable(&fds, 10);
+                rt.tick(0);
+                self.pump();
+                if rt.cancelled() {
+                    self.stream.close();
+                    return ();
+                }
+            }
+            if self.error.len() > 0 {
+                msg := self.error.bytes().text();
+                self.stream.close();
+                return CapErr { msg: "failed to start recording: " + msg };
+            }
+            if self.recording_id.len() == 0 {
+                self.stream.close();
+                return err(b"borgd did not start dictation recording");
             }
             return ();
         }
@@ -3312,7 +3334,8 @@ impl Dict {
                         self.recording_id = rid;
                     }
                 } else if let Some(e) = v.get(b"error") {
-                    self.error = json::to_text(e);
+                    s := jget_str(&v, b"error");
+                    self.error = if s.len() > 0 { s } else { json::to_text(e) };
                 }
             }
             if eof {
@@ -3875,7 +3898,7 @@ fn record(rt: &mut Rt, dict: &mut Dict, rdir: &[u8], frames: &Frame[], is_multif
     }
     mut items := HudItem[];
     for i, t in targets {
-        items.push(hud_item(t, (i == 0) && (t.last_focus_at.len() > 0)));
+        items.push(hud_item(t, (i == 0) && (t.attached_viewers > 0) && (t.last_focus_at.len() > 0)));
     }
     mut fc: u64 = 1;
     if is_multiframe {
@@ -3898,7 +3921,10 @@ fn record(rt: &mut Rt, dict: &mut Dict, rdir: &[u8], frames: &Frame[], is_multif
         scroll_switch: scroll_on,
         scroll_hint: scroll_hint
     };
-    dict.start()?;
+    dict.start(rt)?;
+    if rt.cancelled() {
+        return "".to_string();
+    }
     if rt.cli.hud {
         rt.start_hud(hud_init_line(&init, &items, 0).bytes());
         while rt.hud_state == HUD_STARTING {
@@ -3946,6 +3972,14 @@ fn record(rt: &mut Rt, dict: &mut Dict, rdir: &[u8], frames: &Frame[], is_multif
         poll_readable(&fds, 16);
         rt.tick(0);
         dict.pump();
+        if dict.error.len() > 0 {
+            msg := dict.error.bytes().text();
+            dict.cancel();
+            if rt.hud_live() {
+                rt.close_hud();
+            }
+            return CapErr { msg: "dictation error: " + msg };
+        }
         if rt.cancelled() {
             break;
         }

@@ -253,6 +253,22 @@ pub fn probe_runtime_configured(model_id: &[u8], accel_id: &[u8]) -> RuntimeProb
     probe_from(rc, rt)
 }
 
+// Ensures the shared parakeet-server is started and healthy for `probe` (no-op if already up).
+pub fn warm_runtime(probe: &RuntimeProbe) -> bool {
+    if !probe.ready() {
+        return false;
+    }
+    mut out := ffi_media::PtrOut { val: 0 };
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_media::borg_dict_server_open(probe.rt, 1, SERVER_STARTUP_MS, &mut out);
+        if (rc == ffi_media::BORG_OK) && (out.val != 0) {
+            ffi_media::borg_dict_server_close(out.val);
+        }
+    }
+    (rc == ffi_media::BORG_OK) && (out.val != 0)
+}
+
 // ---------- PCM ----------
 
 // Level of a block of s16le samples (dBFS floored at -120).
@@ -476,6 +492,18 @@ impl Dictation {
     }
     pub fn captured_bytes(&self) -> u64 {
         self.pcm.len()
+    }
+    // Normalized 0..1 level over the newest 40 ms (640 s16le samples = 1280 bytes),
+    // matching `tui_capture_contract.md` §7.4 (`min(sqrt(rms * 6.5), 1.0)`).
+    pub fn hud_level(&self) -> f64 {
+        if self.pcm.len() < 2 {
+            return 0.0;
+        }
+        start := if self.pcm.len() > 1280 { self.pcm.len() - 1280 } else { 0 };
+        tail := self.pcm[start..].copy();
+        l := level(&tail);
+        v := (l.rms.f64() * 6.5).sqrt();
+        if v > 1.0 { 1.0 } else { v }
     }
     pub fn vad(&self) -> &VadTracker {
         &self.vad

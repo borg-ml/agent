@@ -282,6 +282,8 @@ struct BorgClient {
     /* sync */
     Session *sess;
     size_t nsess, sess_cap;
+    bool has_focus, focus_nonempty;
+    uint8_t focus_id[16];
 
     /* events */
     EvItem *ev;
@@ -752,6 +754,15 @@ static int send_subscribe(BorgClient *c, Session *s, bool want_snapshot, uint64_
     int rc = push_built(c, &b, BORG_KIND_SUBSCRIBE_SESSION);
     if (rc) return rc;
     return sync_set(c, s, want_snapshot ? BORG_SYNC_SNAPSHOT_SYNC : BORG_SYNC_LIVE, 0);
+}
+
+static int send_focus(BorgClient *c) {
+    static const uint8_t zero_id[16] = {0};
+    BorgBuilder b;
+    borg_builder_init(&b, NULL, 0);
+    BorgFocusSessionBuilder r = borg_focus_session_init_root(&b);
+    borg_focus_session_set_session_id(r, c->focus_nonempty ? c->focus_id : zero_id, 16);
+    return push_built(c, &b, BORG_KIND_FOCUS_SESSION);
 }
 
 /* --------------------------------------------------------------- outbox */
@@ -1634,6 +1645,7 @@ static int on_welcome(BorgClient *c, const BorgMsg *m, const uint8_t *capnp, siz
         s->snap_failures = 0;
         if (s->subscribed) rc = send_subscribe(c, s, s->last_seq == 0, s->last_seq);
     }
+    if (!rc && c->has_focus) rc = send_focus(c);
     return rc;
 }
 
@@ -2368,6 +2380,21 @@ int borg_client_unsubscribe(BorgClient *c, const uint8_t *session_id, uint64_t n
     }
     if (s->state != BORG_SYNC_DETACHED) sync_set(c, s, BORG_SYNC_DETACHED, 0);
     return rc;
+}
+
+int borg_client_focus(BorgClient *c, const uint8_t *session_id, uint64_t now_ms) {
+    if (!c) return BORG_CLIENT_ERR_ARG;
+    c->now = now_ms;
+    c->has_focus = true;
+    if (session_id) {
+        c->focus_nonempty = true;
+        memcpy(c->focus_id, session_id, 16);
+    } else {
+        c->focus_nonempty = false;
+        memset(c->focus_id, 0, sizeof(c->focus_id));
+    }
+    if (c->link != BORG_LINK_ONLINE || !c->welcomed) return BORG_CLIENT_OK;
+    return send_focus(c);
 }
 
 int borg_client_request_snapshot(BorgClient *c, const uint8_t *session_id, uint64_t from_seq, uint64_t now_ms) {

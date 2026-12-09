@@ -218,6 +218,8 @@ typedef struct {
     bool last_want;
     uint64_t last_from;
     bool corrupt_next_snapshot;
+    int focus_count;
+    uint8_t last_focus[16];
 } Srv;
 
 static void srv_conn_reset(Srv *s) {
@@ -468,6 +470,14 @@ static void srv_frame(Srv *s, const BorgFrameHeader *h, const uint8_t *p0, size_
         CHECK(lane >= 1 && lane <= 3);
         s->credit[lane] += borg_grant_credit_credit_bytes(r);
         s->grants++;
+        break;
+    }
+    case BORG_KIND_FOCUS_SESSION: {
+        BorgFocusSession r = {root};
+        BorgData sid = borg_focus_session_session_id(r);
+        CHECK(sid.len == 16);
+        memcpy(s->last_focus, sid.ptr, 16);
+        s->focus_count++;
         break;
     }
     case BORG_KIND_SUBSCRIBE_SESSION: {
@@ -2149,6 +2159,62 @@ static void test_disk_full_fallback(const Keys *k) {
     printf("ok  mid-session disk-full/read-only DB seamlessly falls back to :memory: (outbox, summary, ack)\n");
 }
 
+static void test_focus_session(const Keys *k) {
+    char dir[] = "/tmp/borg-client-focus-XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    char db[256];
+    snprintf(db, sizeof db, "%s/client.db", dir);
+    BorgClientConfig cfg = base_cfg(k, db);
+    BorgClient *c = client_new(&cfg);
+    OK(borg_client_set_route(c, BORG_ROUTE_DIRECT_LAN, 1));
+    Srv s;
+    srv_init(&s, k);
+    Pipe p;
+    uint64_t now = 6000;
+    uint8_t sid_a[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    uint8_t sid_b[16] = {16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
+    uint8_t zero[16] = {0};
+
+    /* Focusing before online is queued in memory and sent immediately after Welcome. */
+    OK(borg_client_focus(c, sid_a, now));
+    go_online(c, &s, &p, now + 10, false);
+    CHECK(s.focus_count == 1 && !memcmp(s.last_focus, sid_a, 16));
+
+    /* Live switch sends FocusSession immediately. */
+    OK(borg_client_focus(c, sid_b, now + 20));
+    pump(c, &s, &p, now + 20);
+    CHECK(s.focus_count == 2 && !memcmp(s.last_focus, sid_b, 16));
+
+    /* Reconnect replays the in-memory focus after the new Welcome. */
+    OK(borg_client_stop(c, now + 30));
+    pipe_close(&p);
+    srv_conn_reset(&s);
+    go_online(c, &s, &p, now + 40, false);
+    CHECK(s.focus_count == 3 && !memcmp(s.last_focus, sid_b, 16));
+
+    /* Clearing focus sends the 16-zero sentinel. */
+    OK(borg_client_focus(c, NULL, now + 50));
+    pump(c, &s, &p, now + 50);
+    CHECK(s.focus_count == 4 && !memcmp(s.last_focus, zero, 16));
+
+    /* A fresh client sharing the same client.db does NOT inherit persisted focus. */
+    pipe_close(&p);
+    borg_client_free(c);
+    srv_conn_reset(&s);
+    BorgClient *c2 = client_new(&cfg);
+    OK(borg_client_set_route(c2, BORG_ROUTE_DIRECT_LAN, 1));
+    go_online(c2, &s, &p, now + 60, false);
+    CHECK(s.focus_count == 4);
+
+    pipe_close(&p);
+    borg_client_free(c2);
+    srv_free(&s);
+    char rm_cmd[300];
+    snprintf(rm_cmd, sizeof rm_cmd, "rm -rf '%s'", dir);
+    CHECK(system(rm_cmd) == 0);
+    printf("ok  FocusSession: queued before Welcome, sent live, replayed on reconnect, NULL clears, never persisted\n");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     Keys k;
@@ -2166,6 +2232,7 @@ int main(void) {
     test_first_contact_pairing(&k);
     test_shared_db_concurrency_and_outbox(&k);
     test_disk_full_fallback(&k);
+    test_focus_session(&k);
     for (size_t i = 0; i < EVS_MAX; i++) buf_free(&g_ev.capnp[i]);
     keys_free(&k);
     printf("all borg_client tests passed\n");
