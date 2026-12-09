@@ -109,7 +109,8 @@ class CachedSession(ctypes.Structure):
 
 class CachedBlock(ctypes.Structure):
     _fields_ = [("block", ctypes.c_void_p), ("block_len", ctypes.c_size_t),
-                ("block_id", ctypes.c_uint64), ("seq", ctypes.c_uint64)]
+                ("block_id", ctypes.c_uint64), ("seq", ctypes.c_uint64),
+                ("created_ms", ctypes.c_uint64)]
 
 
 def load_lib():
