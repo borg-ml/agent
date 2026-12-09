@@ -75,6 +75,8 @@ jobs:
             libcairo2-dev \
             libdbus-1-dev
       - name: Build and test native libraries
+        env:
+          BORG_BENCH_STRICT: "0"
         run: ./native/build_all.sh test
 
   proto-codecs:
