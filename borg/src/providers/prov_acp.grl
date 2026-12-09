@@ -291,7 +291,7 @@ pub fn steer_with_canceled_reply(steer: &[u8], canceled: &[u8]) -> string {
         return steer.text();
     }
     excerpt := truncate_utf8(shown, MAX_CANCELED_REPLY_BYTES);
-    mut out := "Before the user's message below interrupted your previous turn, the assistant reply below was already shown to the user:\n<already-shown-assistant-reply>\n".text();
+    mut out := "Before the user's message below interrupted your previous turn, the assistant reply below was already shown to the user (Antigravity omits canceled planner steps from its session history, so it is included here for continuity; do not repeat or re-answer it, and note any unemitted tool calls from that step were canceled):\n<already-shown-assistant-reply>\n".text();
     out.append(excerpt);
     if excerpt.len() < shown.len() {
         out.append("\n[... truncated ...]");
@@ -616,6 +616,8 @@ impl AcpClient {
             };
             stop := prov_types::text_of(r, "stopReason");
             if stop == "end_turn" {
+                // A later turn finished normally: an earlier canceled reply is no longer news.
+                self.canceled_reply = "".text();
                 self.commit_step();
                 self.commit_turn();
                 out.push(.Provider(.TurnDone(.EndTurn)));

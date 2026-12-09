@@ -298,6 +298,10 @@ anything = 1
         r: RouteEntry[] => { check(t, false, "config: self-including chains are rejected"); },
         err: BorgError => { check(t, err.subject == "models.chains.a", "config: self-including chains are rejected"); }
     }
+    scout := BorgConfig::parse("[scout]\nmodel = \" opencode-go/x \"\nfallback = [\"claude/a\", \"\"]")!;
+    check(t, scout.scout.model == "opencode-go/x" && scout.scout.fallback.len() == 1 && scout.scout.fallback[0] == "claude/a", "config: [scout] model and fallback parsed");
+    check(t, d.scout.model.len() == 0 && d.scout.fallback.len() == 0, "config: no scout model by default");
+    check(t, config_error("[scout]\nfallback = [1]") == "scout.fallback", "config: scout fallback is strings");
     unknown := BorgConfig::parse("[models]\nfallback = [\"chain:nope\"]")!;
     match unknown.resolve_fallback() {
         r: RouteEntry[] => { check(t, false, "config: unknown chain"); },

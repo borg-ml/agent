@@ -2343,6 +2343,25 @@ impl AcpProcess {
         self.child.write_line(&line)
     }
 
+    pub fn set_mode_sync(&mut self, mode: &[u8], timeout_ms: u64) -> NetError!() {
+        line := self.client.set_mode(mode);
+        self.child.write_line(&line)?;
+        self.await_setup("session/set_mode", timeout_ms)
+    }
+
+    // Non-blocking halves of `steer_parts` for an event loop: `send_cancel` interrupts the
+    // running prompt; once it has answered (`!client.prompting()`), `send_steer_parts` sends the
+    // steer carrying the CANCELED step's already-shown text.
+    pub fn send_cancel(&mut self) -> NetError!() {
+        line := self.client.cancel();
+        self.child.write_line(&line)
+    }
+
+    pub fn send_steer_parts(&mut self, text: &[u8], images: &prov_types::ContentPart[]) -> NetError!() {
+        line := acp_line(self.client.steer_parts(text, images))?;
+        self.child.write_line(&line)
+    }
+
     // Interrupts the running prompt and sends `text` as the next one. ACP forbids overlapping
     // prompts, so the cancelled prompt's answer is awaited (≤ `drain_ms`) first; the client then
     // carries the CANCELED step's already-shown text with the steer, preserving continuity for

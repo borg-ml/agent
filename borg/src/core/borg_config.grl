@@ -672,6 +672,12 @@ pub struct ModelsConfig {
     pub chains: RouteChain[]
 }
 
+// `[scout]`: the model scout subagents run on (empty: the caller's default) and its fallbacks.
+pub struct ScoutConfig {
+    pub model: string,
+    pub fallback: string[]
+}
+
 pub struct BorgConfig {
     pub capabilities: Capabilities,
     pub prompt_append: string,
@@ -683,6 +689,7 @@ pub struct BorgConfig {
     pub git_identity: string?,
     pub approvals: ApprovalConfig,
     pub models: ModelsConfig,
+    pub scout: ScoutConfig,
     pub prefs: Preferences,
     pub capture: CaptureSettings,
     pub dictation: DictationSettings,
@@ -840,6 +847,7 @@ impl BorgConfig {
             git_identity: None,
             approvals: ApprovalConfig { reviewer_model: None, reviewer_effort: None },
             models: ModelsConfig { fallback: [], chains: [] },
+            scout: ScoutConfig { model: "".to_string(), fallback: string[] },
             prefs: Preferences::defaults(),
             capture: CaptureSettings::defaults(),
             dictation: DictationSettings::defaults(),
@@ -863,7 +871,7 @@ impl BorgConfig {
             .Table(_) => {},
             _ => { return wrong_type("$", "a table"); }
         }
-        for name in ["capabilities", "prompt", "updates", "compaction", "warming", "extensions", "shell", "git", "approvals", "models", "capture", "dictation", "mcp", "lsp", "remote", "custom_providers"] {
+        for name in ["capabilities", "prompt", "updates", "compaction", "warming", "extensions", "shell", "git", "approvals", "models", "scout", "capture", "dictation", "mcp", "lsp", "remote", "custom_providers"] {
             section_check(root, name)?;
         }
         d := BorgConfig::defaults();
@@ -911,6 +919,15 @@ impl BorgConfig {
             None => {}
         }
 
+        mut scout_fallback: string[] = [];
+        for spec in string_list(root, "scout", "fallback")? {
+            s := trimmed(&spec);
+            if s.len() > 0 {
+                scout_fallback.push(s);
+            }
+        }
+        scout_model := text_value(root, "scout", "model")? ?? "".to_string();
+
         return BorgConfig {
             capabilities: capabilities,
             prompt_append: text_value(root, "prompt", "append")? ?? "".to_string(),
@@ -929,6 +946,7 @@ impl BorgConfig {
             git_identity: text_value(root, "git", "identity")?,
             approvals: ApprovalConfig { reviewer_model: text_value(root, "approvals", "reviewer_model")?, reviewer_effort: text_value(root, "approvals", "reviewer_effort")? },
             models: ModelsConfig { fallback: fallback, chains: chains },
+            scout: ScoutConfig { model: trimmed(&scout_model), fallback: scout_fallback },
             prefs: Preferences::from_toml(root)?,
             capture: CaptureSettings::from_toml(root)?,
             dictation: DictationSettings::from_toml(root)?,
