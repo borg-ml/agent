@@ -1261,6 +1261,145 @@ fn test_instant_cancel_effort_and_long_prompt(t: &mut Tally, mock: &str) {
     rm_rf(root.bytes());
 }
 
+fn test_cancel_pending_waiting_and_hires_image(t: &mut Tally, mock: &str) {
+    root := tmp_root("cancel_pending");
+    fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
+    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
+    mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
+    mut rpc := rpc_open(&f"{root}/run/borgd.sock");
+
+    // 1. Cancel with pending queued human messages immediately starts a fresh turn with them
+    // merged and records them durably in canonical model history (never losing user messages).
+    sid := u8[81; 16];
+    si := d.create_session(&sid, f"{root}/ws".bytes(), b"cancel pending", b"claude", b"mock-model")!;
+    d.submit_prompt(si, b"slow initial task", false);
+    d.submit_prompt(si, b"stop the release", false);
+    d.submit_prompt(si, b"subagent count is wrong", false);
+    cancelled := d.cancel_turn(si, b"cancelled by user");
+    check(t, cancelled && d.session_busy(si),
+        "cancel_pending: cancel immediately starts fresh turn for pending human messages");
+    req1 := d.turn_request(si);
+    mut hist_has_both := false;
+    for hm in &req1.messages {
+        if hm.role == .User {
+            for pt in &hm.content {
+                match pt {
+                    .Text(tx) => {
+                        if contains(tx.bytes(), b"stop the release") && contains(tx.bytes(), b"subagent count is wrong") {
+                            hist_has_both = true;
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+    }
+    check(t, hist_has_both, "cancel_pending: both pending user messages recorded in model history");
+    // A second cancel (now with 0 pending messages) stops the turn cleanly while history stays intact.
+    d.cancel_turn(si, b"cancelled by user");
+    check(t, !d.session_busy(si), "cancel_pending: second cancel with no pending messages stops idle");
+    req2 := d.turn_request(si);
+    mut still_in_hist := false;
+    for hm in &req2.messages {
+        if hm.role == .User {
+            for pt in &hm.content {
+                match pt {
+                    .Text(tx) => {
+                        if contains(tx.bytes(), b"stop the release") && contains(tx.bytes(), b"subagent count is wrong") {
+                            still_in_hist = true;
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+    }
+    check(t, still_in_hist, "cancel_pending: history keeps pending messages even after second cancel");
+
+    // 2. Subagent team.roster accurately settles completed subagents to inactive `idle_ready`
+    // (never stuck `running`), and `interrupt_agent` hard-stops a subagent without auto-starting its queue.
+    psid := u8[82; 16];
+    psi := d.create_session(&psid, f"{root}/ws".bytes(), b"team status", b"claude", b"mock-model")!;
+    pkey := tui_app::format_uuid(&psid);
+    (ci, _) := d.spawn_agent(psi, b"worker_done", b"say hi", b"", b"")!;
+    wt0 := now();
+    while (now() < wt0 + 4000) && d.session_busy(ci) {
+        d.step(10);
+    }
+    roster_done := rpc_call(&mut rpc, &mut c, &mut d, 2, "team.roster",
+        prov_types::parse_json(f"{{\"session_id\":\"{pkey.text()}\"}}".bytes()) ?? json::Value::Null);
+    rd_txt := json::to_text(&roster_done);
+    check(t, contains(rd_txt.bytes(), b"\"path\":\"/root/worker_done\"") && contains(rd_txt.bytes(), b"\"active\":false") && contains(rd_txt.bytes(), b"\"phase\":\"idle_ready\""),
+        f"team_status: completed subagent settles to inactive idle_ready ({rd_txt})");
+
+    // `interrupt_agent` hard-stops a running subagent even when it has queued follow-up prompts.
+    d.submit_prompt(ci, b"long child task", false);
+    d.submit_prompt(ci, b"queued child follow-up", false);
+    (iok, iout) := tool(&mut d, psi, "interrupt_agent", "{\"target\":\"worker_done\"}");
+    check(t, iok && contains(iout.bytes(), b"true") && !d.session_busy(ci),
+        f"interrupt_agent: hard-stops subagent without auto-starting queued follow-up ({iout})");
+
+    // 3. `show_image` and `emit_blob_blocks` preserve full 2000x1200 display resolution (not 1568px).
+    isid := u8[83; 16];
+    isi := d.create_session(&isid, f"{root}/ws".bytes(), b"hires img", b"claude", b"mock-model")!;
+    mut big_rgba := u8[90; 2000 * 1200 * 4];
+    mut big_png_buf := ffi_media::BorgBuf { data: CMutPtr::null(), len: 0 };
+    mut brc: i32 = 0;
+    unsafe {
+        big_im := ffi_media::BorgImg { width: 2000, height: 1200, rgba: big_rgba.cptr_mut() };
+        brc = ffi_media::borg_img_encode_png(big_im, &mut big_png_buf);
+    }
+    big_png := if brc == 0 { ffi_media::take_buf(&mut big_png_buf) } else { u8[] };
+    _ := fs::write(f"{root}/ws/hires.png".bytes(), &big_png);
+    (sh_ok, sh_out) := tool(&mut d, isi, "show_image", "{\"paths\":[\"hires.png\"]}");
+    check(t, sh_ok && contains(sh_out.bytes(), b"\"width\":2000") && contains(sh_out.bytes(), b"\"height\":1200"),
+        f"hires image: show_image preserves 2000x1200 without 1568px downscale ({sh_out})");
+
+    // Extract blob_id from show_image output and verify emit_blob_blocks keeps full 2000x1200 too.
+    isid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&isid)! };
+    iblocks := rt_durable::read_blocks(&d.store, &isid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
+    mut hex_blob := "".to_string();
+    for blk in &iblocks {
+        match &blk.block {
+            .ImageRef(im) => {
+                if (im.width == 2000) && (im.height == 1200) {
+                    hex_blob = net_tunnel::hex(&im.blob_id).text();
+                }
+            },
+            _ => {}
+        }
+    }
+    check(t, hex_blob.len() == 64, "hires image: ImageRef block stored 2000x1200 blob");
+    if hex_blob.len() == 64 {
+        isid2 := u8[84; 16];
+        isi2 := d.create_session(&isid2, f"{root}/ws".bytes(), b"hires prompt", b"claude", b"mock-model")!;
+        mut blob_list := string[];
+        blob_list.push(hex_blob);
+        d.submit_prompt_with_blobs(isi2, b"inspect hires", false, &blob_list, true);
+        d.cancel_turn(isi2, b"stop after emit");
+        isid2_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&isid2)! };
+        iblocks2 := rt_durable::read_blocks(&d.store, &isid2_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
+        mut emit_hires_ok := false;
+        for blk in &iblocks2 {
+            match &blk.block {
+                .ImageRef(im) => {
+                    if (im.width == 2000) && (im.height == 1200) {
+                        emit_hires_ok = true;
+                    }
+                },
+                _ => {}
+            }
+        }
+        check(t, emit_hires_ok, "hires image: emit_blob_blocks preserves full 2000x1200 display resolution");
+    }
+
+    unsafe {
+        ffi_sys::borg_fd_close(rpc.fd);
+    }
+    c.free();
+    d.shutdown();
+    rm_rf(root.bytes());
+}
 fn main() -> u64 {
     net_tunnel::ignore_sigpipe();
     mut t := Tally { passed: 0, failed: 0 };
@@ -1275,6 +1414,7 @@ fn main() -> u64 {
     test_team(&mut t, &mock);
     test_team_image_and_disk_full(&mut t, &mock);
     test_instant_cancel_effort_and_long_prompt(&mut t, &mock);
+    test_cancel_pending_waiting_and_hires_image(&mut t, &mock);
     mc.close(2000);
     println(f"daemon_full_capabilities_test: {t.passed} passed, {t.failed} failed");
     if t.failed != 0 {

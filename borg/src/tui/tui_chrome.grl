@@ -2438,10 +2438,31 @@ pub fn pill_tooltip(kind: PillKind, input: &StatusInput) -> u8[] {
         .Fast => { t.append("Speed tier · click to change (/fast)"); },
         .Access => { t.append("Access: "); t.append(&input.access); t.append(" · click to change (/access)"); },
         .Agents => {
-            t.append(&dec(input.agents_running));
-            t.append(" running of ");
-            t.append(&dec(input.agents_total));
-            t.append(" subagents · click to open the team");
+            active_and_waiting := input.agents_running + input.agents_waiting;
+            inactive := sub(input.agents_total, active_and_waiting);
+            if active_and_waiting > 0 {
+                if input.agents_running > 0 {
+                    t.append(&dec(input.agents_running));
+                    t.append(" working");
+                    if input.agents_waiting > 0 {
+                        t.append(", ");
+                        t.append(&dec(input.agents_waiting));
+                        t.append(" waiting");
+                    }
+                } else {
+                    t.append(&dec(input.agents_waiting));
+                    t.append(" waiting");
+                }
+                if inactive > 0 {
+                    t.append(" (");
+                    t.append(&dec(inactive));
+                    t.append(" inactive)");
+                }
+            } else {
+                t.append(&dec(input.agents_total));
+                t.append(" inactive");
+            }
+            t.append(" · click to open the team");
         },
         .Goal => {
             if input.goal_objective.len() != 0 {
@@ -2679,8 +2700,8 @@ fn agents_seg(input: &StatusInput) -> Seg {
     active_and_waiting := input.agents_running + input.agents_waiting;
     mut label := u8[];
     if input.agents_running > 0 {
-        label = dec(input.agents_total);
-        if input.agents_total == 1 {
+        label = dec(active_and_waiting);
+        if active_and_waiting == 1 {
             label.append(" subagent");
         } else {
             label.append(" subagents");

@@ -311,7 +311,7 @@ pub struct TeamRow {
 
 impl TeamRow {
     pub fn basic(id: u8[], name: u8[], model: u8[], state: u16, summary: u8[]) -> TeamRow {
-        waiting := (state == TURN_AWAITING_INPUT) || (state == TURN_AWAITING_APPROVAL) || (summary == "parked_on_watchers") || (summary == "awaiting_approval");
+        waiting := (state == TURN_AWAITING_INPUT) || (state == TURN_AWAITING_APPROVAL) || (summary == "waiting") || (summary == "parked_on_watchers") || (summary == "awaiting_approval");
         return TeamRow {
             id: id,
             parent_id: u8[],
@@ -330,15 +330,15 @@ impl TeamRow {
     }
 
     pub fn is_active(&self) -> bool {
-        return (self.state == TURN_RUNNING) || (self.state == TURN_QUEUED) || (self.state == TURN_AWAITING_APPROVAL) || (self.state == TURN_AWAITING_INPUT) || self.waiting || (self.summary == "starting") || (self.summary == "running");
+        return self.is_waiting() || (self.state == TURN_RUNNING) || (self.state == TURN_QUEUED) || (self.summary == "starting") || (self.summary == "running");
     }
 
     pub fn is_working(&self) -> bool {
-        return (self.state == TURN_RUNNING) || (self.state == TURN_QUEUED) || (self.summary == "starting") || (self.summary == "running");
+        return !self.is_waiting() && ((self.state == TURN_RUNNING) || (self.state == TURN_QUEUED) || (self.summary == "starting") || (self.summary == "running"));
     }
 
     pub fn is_waiting(&self) -> bool {
-        return !self.is_working() && ((self.state == TURN_AWAITING_INPUT) || (self.state == TURN_AWAITING_APPROVAL) || self.waiting || (self.summary == "parked_on_watchers") || (self.summary == "awaiting_approval"));
+        return self.waiting || (self.state == TURN_AWAITING_INPUT) || (self.state == TURN_AWAITING_APPROVAL) || (self.summary == "waiting") || (self.summary == "parked_on_watchers") || (self.summary == "awaiting_approval");
     }
 }
 
@@ -573,6 +573,10 @@ pub struct Model {
     pub first_visible: u64,
     pub composer_first: u64,
     pub image_slots: ImageSlot[],
+    // Actual terminal cell pixel dimensions from TIOCGWINSZ (`10x20` fallback when unknown).
+    pub img_cell_w: u32,
+    pub img_cell_h: u32,
+    pub img_cell_known: bool,
     pub scrollbar: Scrollbar,
     pub scrollbar_hover: bool,
     // The jump-to-bottom button as last drawn (the status row redraws when it toggles).
@@ -681,6 +685,9 @@ impl Model {
             first_visible: 0,
             composer_first: 0,
             image_slots: ImageSlot[],
+            img_cell_w: 10,
+            img_cell_h: 20,
+            img_cell_known: false,
             scrollbar: Scrollbar { x: 0, track_y: 0, track_h: 0, thumb_y: 0, thumb_h: 0, visible: false },
             scrollbar_hover: false,
             drawn_jump: false,
@@ -1172,10 +1179,12 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
 }
 
 // The cells an image item's tile takes at transcript width `width` (unknown sizes draw at 320×200).
-fn image_fit(it: &Item, width: u64) -> CellsFit {
+fn image_fit(it: &Item, width: u64, cell_w: u32, cell_h: u32) -> CellsFit {
     iw := if it.img_w != 0 { it.img_w } else { 320 };
     ih := if it.img_h != 0 { it.img_h } else { 200 };
-    return image_cells(iw, ih, sub(width, 4).max(1).u32(), 24);
+    cw := if cell_w != 0 { cell_w } else { 10 };
+    ch := if cell_h != 0 { cell_h } else { 20 };
+    return image_cells_px(iw, ih, sub(width, 4).max(1).u32(), 24, cw, ch);
 }
 
 // Transcript entries formatted for `/export`.
@@ -1271,7 +1280,7 @@ fn build_entry_for_item(m: &Model, i: u64, last_call: u64, width: u64) -> tui_re
     } else if k == .Image {
         // The daemon's stock alt text is not a caption.
         e = tui_render::RenderEntry::new(.Image, if it.text == "attached image" { "" } else { &it.text });
-        e.status = image_fit(it, width).rows.u16();
+        e.status = image_fit(it, width, m.img_cell_w, m.img_cell_h).rows.u16();
     }
     e.time = time_label(m, it.at_ms);
     return e;
@@ -1513,6 +1522,8 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
                 sk = mix_bytes(sk, &m.settings.values.assistant_label);
             } else if (it.kind == .Tool) || (it.kind == .Diff) {
                 sk = mix(mix(sk, diff_exp), flag(idx == last_call));
+            } else if it.kind == .Image {
+                sk = mix(mix(sk, m.img_cell_w.u64()), m.img_cell_h.u64());
             }
             if it.is_running() {
                 seg_running = true;
@@ -2141,7 +2152,14 @@ fn draw_transcript_band(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tu
             draw_line_clip(grid, lay.x0, y, lay.w, lay.text_w, &m.rendered.lines[row]);
         }
         if (m.hovered_entry != tui_render::NO_INDEX) && (m.rendered.meta[row].entry_idx == m.hovered_entry) {
-            paint_hover_bg(grid, lay.x0, y, lay.w, tui_term::MESSAGE_HOVER_BG);
+            mut is_img_row := false;
+            match m.item_of(m.hovered_entry) {
+                Some(hi) => { is_img_row = m.items[hi].kind == .Image; },
+                None => {}
+            }
+            if !is_img_row {
+                paint_hover_bg(grid, lay.x0, y, lay.w, tui_term::MESSAGE_HOVER_BG);
+            }
         }
     }
     if m.hovered_link != 0 {
@@ -2182,7 +2200,7 @@ fn draw_transcript_band(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tu
             r := &m.rendered.rows[ri.*];
             match m.item_of(r.entry_idx) {
                 Some(i) => {
-                    fit := image_fit(&m.items[i], lay.text_w.u64());
+                    fit := image_fit(&m.items[i], lay.text_w.u64(), m.img_cell_w, m.img_cell_h);
                     img_start := r.start;
                     img_end := img_start + fit.rows.u64();
                     vis_start := img_start.max(first);
@@ -2388,6 +2406,30 @@ fn billing_for_active(m: &Model, model: &[u8]) -> u8[] {
     return u8[];
 }
 
+fn is_blocking_wait_label(label: &[u8]) -> bool {
+    if label.len() == 0 {
+        return false;
+    }
+    mut tail := label;
+    mut k: u64 = 0;
+    while k + 1 < label.len() {
+        if (label[k] == 95) && (label[k + 1] == 95) {
+            tail = label[k + 2..];
+        }
+        k += 1;
+    }
+    return (tail == b"wait_agent") || (tail == b"await_watchers") || (tail == b"schedule") || (label == b"Run schedule") || (label == b"Scheduled");
+}
+
+fn has_running_wait_tool(items: &Item[]) -> bool {
+    for it in items {
+        if (it.kind == .Tool) && it.is_running() && (is_blocking_wait_label(&it.label) || is_blocking_wait_label(&it.text)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInput {
     v := &m.settings.values;
     mut i := tui_chrome::StatusInput::new();
@@ -2395,7 +2437,11 @@ pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInp
     if m.approval.is_some() {
         i.state = .Approval;
     } else if m.turn_active {
-        i.state = .Busy;
+        if (m.status_label == "waiting") || has_running_wait_tool(&m.items) {
+            i.state = .Waiting;
+        } else {
+            i.state = .Busy;
+        }
     } else if (sync == .Offline) || (sync == .Pair) {
         if m.connecting {
             i.state = .Reconnecting;
@@ -3202,17 +3248,17 @@ pub fn short_agent_name(path: &[u8]) -> u8[] {
 }
 
 fn team_state_label(t: &TeamRow) -> &'static str {
+    if (t.state == TURN_AWAITING_APPROVAL) || (t.summary == "awaiting_approval") {
+        return "approval";
+    }
+    if t.is_waiting() {
+        return "waiting";
+    }
     if t.summary == "starting" {
         return "starting";
     }
     if (t.state == TURN_RUNNING) || (t.state == TURN_QUEUED) || (t.summary == "running") {
         return "working";
-    }
-    if (t.state == TURN_AWAITING_APPROVAL) || (t.summary == "awaiting_approval") {
-        return "approval";
-    }
-    if (t.state == TURN_AWAITING_INPUT) || t.waiting || (t.summary == "parked_on_watchers") {
-        return "waiting";
     }
     if t.state == TURN_FAILED {
         return "failed";
@@ -3257,7 +3303,7 @@ pub fn build_visible_team_rows(m: &Model) -> TeamVisibleRow[] {
                 state_label: team_state_label(t).bytes().copy(),
                 usage: t.usage.copy(),
                 is_focused: !m.focused_subagent,
-                is_waiting: false,
+                is_waiting: t.is_waiting(),
                 shortcut_idx: 0
             });
             break;
@@ -3266,7 +3312,8 @@ pub fn build_visible_team_rows(m: &Model) -> TeamVisibleRow[] {
     if !has_root_row {
         v := &m.settings.values;
         rm := if m.header.model.len() != 0 { m.header.model.copy() } else { v.model.copy() };
-        rst := if m.turn_active { "working" } else { "ready" };
+        root_wait := (m.status_label == "waiting") || (m.turn_active && has_running_wait_tool(&m.items)) || (!m.turn_active && ((m.watches_count > 0) || (m.shells_count > 0)));
+        rst := if root_wait { "waiting" } else if m.turn_active { "working" } else { "ready" };
         out.push(TeamVisibleRow {
             target_kind: TEAM_TARGET_DIRECTOR,
             session_id: u8[],
@@ -3277,7 +3324,7 @@ pub fn build_visible_team_rows(m: &Model) -> TeamVisibleRow[] {
             state_label: rst.bytes().copy(),
             usage: u8[],
             is_focused: !m.focused_subagent,
-            is_waiting: false,
+            is_waiting: root_wait,
             shortcut_idx: 0
         });
     }
@@ -4063,17 +4110,21 @@ pub struct CellsFit {
 
 // Cells an image tile takes (§3.11): never upscaled, ≤ `max_rows` rows; 10×20 px cells assumed
 // when the terminal does not report its cell size.
-pub fn image_cells(w: u32, h: u32, max_cols: u32, max_rows: u32) -> CellsFit {
+pub fn image_cells_px(w: u32, h: u32, max_cols: u32, max_rows: u32, cell_w: u32, cell_h: u32) -> CellsFit {
     mut cols := ffi_media::U32Out { val: 0 };
     mut rows := ffi_media::U32Out { val: 0 };
     mut rc: i32 = 0;
     unsafe {
-        rc = ffi_media::borg_img_fit_cells(w.max(1), h.max(1), max_cols.max(1), max_rows.max(1), 10, 20, &mut cols, &mut rows);
+        rc = ffi_media::borg_img_fit_cells(w.max(1), h.max(1), max_cols.max(1), max_rows.max(1), cell_w.max(1), cell_h.max(1), &mut cols, &mut rows);
     }
     if rc != ffi_media::BORG_OK {
         return CellsFit { cols: max_cols.min(1), rows: 1 };
     }
     return CellsFit { cols: cols.val.max(1), rows: rows.val.max(1) };
+}
+
+pub fn image_cells(w: u32, h: u32, max_cols: u32, max_rows: u32) -> CellsFit {
+    return image_cells_px(w, h, max_cols, max_rows, 10, 20);
 }
 
 // The graphics protocol to use: `requested` (kitty|iterm2|sixel|halfblock) or detected from
@@ -4121,18 +4172,22 @@ pub fn protocol_name(p: ffi_media::BorgImgProtocol) -> u8[] {
 
 // The escape bytes that draw an encoded image (PNG/JPEG/WebP/GIF) into `cols`×`rows` cells with
 // `p`; empty when it cannot be decoded (the placeholder tile stays).
-pub fn image_escape(data: &[u8], p: ffi_media::BorgImgProtocol, cols: u32, rows: u32) -> u8[] {
+pub fn image_escape_px(data: &[u8], p: ffi_media::BorgImgProtocol, cols: u32, rows: u32, cell_w: u32, cell_h: u32) -> u8[] {
     mut buf: ffi_media::BorgBuf;
     mut oc := ffi_media::U32Out { val: 0 };
     mut orow := ffi_media::U32Out { val: 0 };
     mut rc: i32 = 0;
     unsafe {
-        rc = ffi_media::borg_img_render(data, p, cols, rows, 10, 20, 1310740, &mut buf, &mut oc, &mut orow);
+        rc = ffi_media::borg_img_render(data, p, cols, rows, cell_w.max(1), cell_h.max(1), 1310740, &mut buf, &mut oc, &mut orow);
     }
     if rc != ffi_media::BORG_OK {
         return u8[];
     }
     return ffi_media::take_buf(&mut buf);
+}
+
+pub fn image_escape(data: &[u8], p: ffi_media::BorgImgProtocol, cols: u32, rows: u32) -> u8[] {
+    return image_escape_px(data, p, cols, rows, 10, 20);
 }
 
 pub struct KittyEncoded {
@@ -4141,9 +4196,9 @@ pub struct KittyEncoded {
     pub px_h: u32
 }
 
-// Decodes and fits `data` once for Kitty transmit-only (`a=t,i=<image_id>`), so subsequent scroll
-// frames only emit tiny ~45-byte `a=p` placement sequences instead of re-decoding/uploading PNGs.
-pub fn kitty_transmit_escape(data: &[u8], cols: u32, rows: u32, image_id: u32) -> KittyEncoded? {
+// Decodes and fits `data` once for Kitty transmit-only (`a=t,i=<image_id>`) using the terminal's
+// actual cell pixel dimensions, so subsequent scroll frames only emit tiny `a=p` placements.
+pub fn kitty_transmit_escape_px(data: &[u8], cols: u32, rows: u32, cell_w: u32, cell_h: u32, image_id: u32) -> KittyEncoded? {
     if (data.len() == 0) || (image_id == 0) {
         return None;
     }
@@ -4158,7 +4213,7 @@ pub fn kitty_transmit_escape(data: &[u8], cols: u32, rows: u32, image_id: u32) -
         if rc != ffi_media::BORG_OK {
             return None;
         }
-        rc = ffi_media::borg_img_fit(src, cols.max(1), rows.max(1), 10, 20, .Lanczos3, &mut fitted, &mut oc, &mut orow);
+        rc = ffi_media::borg_img_fit(src, cols.max(1), rows.max(1), cell_w.max(1), cell_h.max(1), .Lanczos3, &mut fitted, &mut oc, &mut orow);
         ffi_media::borg_img_free(&mut src);
         if rc != ffi_media::BORG_OK {
             return None;
@@ -4179,11 +4234,34 @@ pub fn kitty_transmit_escape(data: &[u8], cols: u32, rows: u32, image_id: u32) -
     }
 }
 
-// Appends cursor positioning + a Kitty `a=p` placement for an already-transmitted `image_id`,
-// cropping the vertical source rectangle cleanly when scrolled past the viewport edge.
-pub fn kitty_place_escape(out: &mut u8[], x: u16, y: u16, image_id: u32, cols: u16, vis_rows: u16, full_rows: u16, skip_rows: u16, px_w: u32, px_h: u32) {
+pub fn kitty_transmit_escape(data: &[u8], cols: u32, rows: u32, image_id: u32) -> KittyEncoded? {
+    return kitty_transmit_escape_px(data, cols, rows, 10, 20, image_id);
+}
+
+// Appends cursor positioning + a Kitty `a=p` placement for an already-transmitted `image_id`.
+// Uses `z=-1073741825` (< INT32_MIN/2) so opaque floating menus (`COMMAND_PANEL_BG`) composite cleanly above images without
+// hiding or flickering them. When real terminal cell pixels are known, omits `c=`/`r=` so the
+// terminal blits exact 1:1 device pixels without fractional resampling blur.
+pub fn kitty_place_escape_px(out: &mut u8[], x: u16, y: u16, image_id: u32, cols: u16, vis_rows: u16, full_rows: u16, skip_rows: u16, px_w: u32, px_h: u32, cell_h: u32, cell_known: bool) {
     if (image_id == 0) || (cols == 0) || (vis_rows == 0) || (full_rows == 0) {
         return;
+    }
+    cropped := (skip_rows != 0) || (vis_rows < full_rows);
+    mut sy: u64 = 0;
+    mut sh: u64 = px_h.u64();
+    if cropped && (px_w != 0) && (px_h != 0) {
+        if cell_known && (cell_h != 0) {
+            sy = skip_rows.u64() * cell_h.u64();
+            if sy >= px_h.u64() {
+                return;
+            }
+            sh = (vis_rows.u64() * cell_h.u64()).min(px_h.u64() - sy).max(1);
+        } else {
+            fr := full_rows.u64();
+            sy = (skip_rows.u64() * px_h.u64()) / fr;
+            ey := ((skip_rows.u64() + vis_rows.u64()).min(fr) * px_h.u64()) / fr;
+            sh = if ey > sy { ey - sy } else { 1 };
+        }
     }
     out.append("\x1b[");
     tui_term::push_dec(out, y.u64() + 1);
@@ -4192,12 +4270,8 @@ pub fn kitty_place_escape(out: &mut u8[], x: u16, y: u16, image_id: u32, cols: u
     out.push(72);
     out.append("\x1b_Ga=p,i=");
     tui_term::push_dec(out, image_id.u64());
-    out.append(",p=1,C=1");
-    if ((skip_rows != 0) || (vis_rows < full_rows)) && (px_w != 0) && (px_h != 0) {
-        fr := full_rows.u64();
-        sy := (skip_rows.u64() * px_h.u64()) / fr;
-        ey := ((skip_rows.u64() + vis_rows.u64()).min(fr) * px_h.u64()) / fr;
-        sh := if ey > sy { ey - sy } else { 1 };
+    out.append(",p=1,C=1,z=-1073741825");
+    if cropped && (px_w != 0) && (px_h != 0) {
         out.append(",x=0,y=");
         tui_term::push_dec(out, sy);
         out.append(",w=");
@@ -4205,9 +4279,15 @@ pub fn kitty_place_escape(out: &mut u8[], x: u16, y: u16, image_id: u32, cols: u
         out.append(",h=");
         tui_term::push_dec(out, sh);
     }
-    out.append(",c=");
-    tui_term::push_dec(out, cols.u64());
-    out.append(",r=");
-    tui_term::push_dec(out, vis_rows.u64());
+    if !cell_known || (px_w == 0) || (px_h == 0) {
+        out.append(",c=");
+        tui_term::push_dec(out, cols.u64());
+        out.append(",r=");
+        tui_term::push_dec(out, vis_rows.u64());
+    }
     out.append(",q=2\x1b\\");
+}
+
+pub fn kitty_place_escape(out: &mut u8[], x: u16, y: u16, image_id: u32, cols: u16, vis_rows: u16, full_rows: u16, skip_rows: u16, px_w: u32, px_h: u32) {
+    kitty_place_escape_px(out, x, y, image_id, cols, vis_rows, full_rows, skip_rows, px_w, px_h, 20, false);
 }

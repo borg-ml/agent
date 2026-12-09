@@ -494,7 +494,32 @@ fn status(st: &mut Stats) {
     mut wide := tui_term::CellGrid::new(170, 4);
     wh := tui_chrome::draw_active_status_bar(&mut wide, 1, &busy);
     wt := row_text(&wide, 1);
-    check(st, "wide status row shows every pill", (wt.find("1m 05s").is_some()) && (wt.find("3 subagents").is_some()) && (wt.find("plan 2/5").is_some()) && (wt.find("25% context left").is_some()) && (wt.find("↓ Jump to bottom").is_some()));
+    check(st, "wide status row shows every pill", (wt.find("1m 05s").is_some()) && (wt.find("2 subagents").is_some()) && (wt.find("3 subagents").is_none()) && (wt.find("plan 2/5").is_some()) && (wt.find("25% context left").is_some()) && (wt.find("↓ Jump to bottom").is_some()));
+    // Subagent pill must exclude inactive agents while still counting waiting alongside running,
+    // and show "N waiting" when only waiting children exist and "N inactive" when all are settled.
+    mut mix_ag := input_full();
+    mix_ag.agents_running = 1;
+    mix_ag.agents_waiting = 1;
+    mix_ag.agents_total = 5;
+    mut mg := tui_term::CellGrid::new(140, 2);
+    mh := tui_chrome::draw_active_status_bar(&mut mg, 0, &mix_ag);
+    mt := row_text(&mg, 0);
+    mai := hit_of(&mh, .Agents) ?? 0;
+    check(st, "agents pill excludes inactive count when running+waiting", mt.find("2 subagents").is_some() && mt.find("5 subagents").is_none() && mh[mai].tooltip.find("1 working, 1 waiting (3 inactive)").is_some());
+    mut wait_ag := input_full();
+    wait_ag.agents_running = 0;
+    wait_ag.agents_waiting = 2;
+    wait_ag.agents_total = 5;
+    mut wg := tui_term::CellGrid::new(140, 2);
+    tui_chrome::draw_active_status_bar(&mut wg, 0, &wait_ag);
+    check(st, "agents pill shows waiting count excluding inactive", row_text(&wg, 0).find("2 waiting").is_some() && row_text(&wg, 0).find("5 waiting").is_none());
+    mut inact_ag := input_full();
+    inact_ag.agents_running = 0;
+    inact_ag.agents_waiting = 0;
+    inact_ag.agents_total = 3;
+    mut ig := tui_term::CellGrid::new(140, 2);
+    tui_chrome::draw_active_status_bar(&mut ig, 0, &inact_ag);
+    check(st, "agents pill shows inactive count when none active or waiting", row_text(&ig, 0).find("3 inactive").is_some());
     check(st, "running status shimmers", wide.get(1, 1).fg.kind == tui_term::COLOR_RGB);
     ci := hit_of(&wh, .Context) ?? 0;
     check(st, "context tooltip has tokens", wh[ci].tooltip.find("150k used of 200k window · 90k cached").is_some());

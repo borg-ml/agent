@@ -1755,6 +1755,8 @@ pub struct ImgRenderEntry {
     pub proto: ffi_media::BorgImgProtocol,
     pub cols: u16,
     pub full_rows: u16,
+    pub cell_w: u32,
+    pub cell_h: u32,
     pub kitty_id: u32,
     pub px_w: u32,
     pub px_h: u32,
@@ -2412,7 +2414,9 @@ impl AppController {
             return;
         }
         self.pending_prompt.clear();
-        self.pending_uploads.clear();
+        if !self.turn_active() {
+            self.pending_uploads.clear();
+        }
         id := new_cmd_id(self.now_ms.max(1));
         t: u64? = if self.turn_id != 0 { Some(self.turn_id) } else { None };
         r := encode_cancel_turn(&id, &self.session_id, t);
@@ -7780,13 +7784,49 @@ impl AppController {
         }
     }
 
-    fn find_img_cache(&self, bid: &[u8], proto: ffi_media::BorgImgProtocol, cols: u16, full_rows: u16) -> u64? {
+    pub fn set_cell_pixels(&mut self, cw: u32, ch: u32, known: bool) {
+        w := if cw != 0 { cw } else { 10 };
+        h := if ch != 0 { ch } else { 20 };
+        if (self.model.img_cell_w == w) && (self.model.img_cell_h == h) && (self.model.img_cell_known == known) {
+            return;
+        }
+        self.model.img_cell_w = w;
+        self.model.img_cell_h = h;
+        self.model.img_cell_known = known;
+        self.img_cache.clear();
+        self.last_kitty_key = 0;
+        self.img_dirty = true;
+        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+    }
+
+    fn find_img_cache(&self, bid: &[u8], proto: ffi_media::BorgImgProtocol, cols: u16, full_rows: u16, cw: u32, ch: u32) -> u64? {
         for i, e in &self.img_cache {
-            if (e.proto == proto) && (e.cols == cols) && (e.full_rows == full_rows) && (e.blob_id == bid) {
+            if (e.proto == proto) && (e.cols == cols) && (e.full_rows == full_rows) && (e.cell_w == cw) && (e.cell_h == ch) && (e.blob_id == bid) {
                 return Some(i);
             }
         }
         return None;
+    }
+
+    fn rects_overlap(ax: u16, ay: u16, aw: u16, ah: u16, b: tui_state::Rect) -> bool {
+        if (aw == 0) || (ah == 0) || (b.w == 0) || (b.h == 0) {
+            return false;
+        }
+        return (ax.u64() < b.x.u64() + b.w.u64()) && (b.x.u64() < ax.u64() + aw.u64())
+            && (ay.u64() < b.y.u64() + b.h.u64()) && (b.y.u64() < ay.u64() + ah.u64());
+    }
+
+    fn slot_overlaps_floating_menu(&self, sl: &tui_widgets::ImageSlot, otag: u8) -> bool {
+        if ((otag == 8) || self.model.team_hover_open) && AppController::rects_overlap(sl.x, sl.y, sl.cols, sl.rows, self.model.team_box) {
+            return true;
+        }
+        if self.model.watch_menu_open && AppController::rects_overlap(sl.x, sl.y, sl.cols, sl.rows, self.model.watch_box) {
+            return true;
+        }
+        if self.model.shell_menu_open && AppController::rects_overlap(sl.x, sl.y, sl.cols, sl.rows, self.model.shell_box) {
+            return true;
+        }
+        return false;
     }
 
     fn draw_images(&mut self, out: &mut u8[], clear_kitty: bool) {
@@ -7796,16 +7836,23 @@ impl AppController {
             any = true;
             self.kitty_drawn = false;
         }
+        (otag, _) := tui_widgets::top_overlay(&self.state);
+        cw := if self.model.img_cell_w != 0 { self.model.img_cell_w } else { 10 };
+        ch := if self.model.img_cell_h != 0 { self.model.img_cell_h } else { 20 };
+        cell_known := self.model.img_cell_known;
         settling := self.wheel.is_active() || ((self.img_settle_ms != 0) && (self.now_ms < self.img_settle_ms));
         for slot in &self.model.image_slots {
             if slot.item >= self.model.items.len() {
+                continue;
+            }
+            if (self.img_proto != .Kitty) && self.slot_overlaps_floating_menu(slot, otag) {
                 continue;
             }
             bid := self.model.items[slot.item].ref_id.copy();
             if bid.len() == 0 {
                 continue;
             }
-            mut idx := self.find_img_cache(&bid, self.img_proto, slot.cols, slot.full_rows);
+            mut idx := self.find_img_cache(&bid, self.img_proto, slot.cols, slot.full_rows, cw, ch);
             mut tx_bytes := u8[];
             mut evict_kitty_id: u32 = 0;
             if idx.is_none() {
@@ -7826,7 +7873,7 @@ impl AppController {
                 if self.img_proto == .Kitty {
                     kid := self.next_kitty_id;
                     self.next_kitty_id += 1;
-                    let Some(enc) = tui_widgets::kitty_transmit_escape(&self.blob_cache[bi].data, slot.cols.u32(), slot.full_rows.u32(), kid) else {
+                    let Some(enc) = tui_widgets::kitty_transmit_escape_px(&self.blob_cache[bi].data, slot.cols.u32(), slot.full_rows.u32(), cw, ch, kid) else {
                         continue;
                     };
                     if self.img_cache.len() >= 16 {
@@ -7839,6 +7886,8 @@ impl AppController {
                         proto: .Kitty,
                         cols: slot.cols,
                         full_rows: slot.full_rows,
+                        cell_w: cw,
+                        cell_h: ch,
                         kitty_id: kid,
                         px_w: enc.px_w,
                         px_h: enc.px_h,
@@ -7846,7 +7895,7 @@ impl AppController {
                     });
                     idx = Some(self.img_cache.len() - 1);
                 } else {
-                    esc := tui_widgets::image_escape(&self.blob_cache[bi].data, self.img_proto, slot.cols.u32(), slot.full_rows.u32());
+                    esc := tui_widgets::image_escape_px(&self.blob_cache[bi].data, self.img_proto, slot.cols.u32(), slot.full_rows.u32(), cw, ch);
                     if esc.len() == 0 {
                         continue;
                     }
@@ -7859,6 +7908,8 @@ impl AppController {
                         proto: self.img_proto,
                         cols: slot.cols,
                         full_rows: slot.full_rows,
+                        cell_w: cw,
+                        cell_h: ch,
                         kitty_id: 0,
                         px_w: 0,
                         px_h: 0,
@@ -7884,7 +7935,7 @@ impl AppController {
                     out.append(&tx_bytes);
                 }
                 ce := &self.img_cache[ci];
-                tui_widgets::kitty_place_escape(out, slot.x, slot.y, ce.kitty_id, slot.cols, slot.rows, slot.full_rows, slot.skip_rows, ce.px_w, ce.px_h);
+                tui_widgets::kitty_place_escape_px(out, slot.x, slot.y, ce.kitty_id, slot.cols, slot.rows, slot.full_rows, slot.skip_rows, ce.px_w, ce.px_h, ch, cell_known);
                 self.kitty_drawn = true;
             } else if self.img_proto == .Halfblock {
                 esc := &self.img_cache[ci].esc;
@@ -8274,7 +8325,7 @@ impl AppController {
         if now_active && !was {
             self.model.turn_started_ms = self.now_ms;
         }
-        self.model.status_label = if state == tui_widgets::TURN_AWAITING_APPROVAL { "approval".bytes().copy() } else if state == tui_widgets::TURN_CANCELLING { "cancelling".bytes().copy() } else if now_active { u8[] } else if (state == tui_widgets::TURN_FAILED) || (state == tui_widgets::TURN_CANCELLED) { tui_widgets::turn_state_name(state).bytes().copy() } else { u8[] };
+        self.model.status_label = if state == tui_widgets::TURN_AWAITING_APPROVAL { "approval".bytes().copy() } else if state == tui_widgets::TURN_AWAITING_INPUT { "waiting".bytes().copy() } else if state == tui_widgets::TURN_CANCELLING { "cancelling".bytes().copy() } else if now_active { u8[] } else if (state == tui_widgets::TURN_FAILED) || (state == tui_widgets::TURN_CANCELLED) { tui_widgets::turn_state_name(state).bytes().copy() } else { u8[] };
         if !now_active {
             for i in self.model.items.len() {
                 if self.model.items[i].streaming {
@@ -8781,9 +8832,12 @@ impl AppController {
         if (out.len() != start) || img_redraw {
             self.img_dirty = false;
             (otag, _) := tui_widgets::top_overlay(&self.state);
-            overlay_blocks := (otag != 0) || self.model.team_hover_open || self.model.watch_menu_open || self.model.shell_menu_open || self.model.popup_open();
+            // Floating menus (`TeamDrawer`, hover menus, popups) paint opaque `COMMAND_PANEL_BG`
+            // above `z=-1073741825` Kitty placements, so only centered/full modals hide images.
+            overlay_blocks := (otag != 0) && (otag != 8);
             mut kkey: u64 = if overlay_blocks { 1 } else { 2 };
             if !overlay_blocks {
+                kkey = (kkey ^ ((self.model.img_cell_w.u64() << 32) | self.model.img_cell_h.u64())).wrap_mul(1099511628211);
                 for sl in &self.model.image_slots {
                     kkey = (kkey ^ sl.item).wrap_mul(1099511628211);
                     kkey = (kkey ^ ((sl.x.u64() << 48) | (sl.y.u64() << 32) | (sl.cols.u64() << 16) | sl.rows.u64())).wrap_mul(1099511628211);
@@ -9601,7 +9655,14 @@ fn write_fd(fd: i64, bytes: &[u8]) -> bool {
     return rc == 0;
 }
 
-fn tty_size() -> tui_term::Size {
+struct TtyMetrics {
+    size: tui_term::Size,
+    cell_w: u32,
+    cell_h: u32,
+    cell_known: bool
+}
+
+fn tty_metrics() -> TtyMetrics {
     mut cols := ffi_sys::U32Out { val: 80 };
     mut rows := ffi_sys::U32Out { val: 24 };
     mut pw := ffi_sys::U32Out { val: 0 };
@@ -9611,9 +9672,19 @@ fn tty_size() -> tui_term::Size {
         rc = ffi_sys::borg_tty_size(1, &mut cols, &mut rows, &mut pw, &mut ph);
     }
     if (rc != 0) || (cols.val == 0) || (rows.val == 0) {
-        return tui_term::Size { cols: 80, rows: 24 };
+        return TtyMetrics { size: tui_term::Size { cols: 80, rows: 24 }, cell_w: 10, cell_h: 20, cell_known: false };
     }
-    return tui_term::Size { cols: cols.val.min(1000).u16(), rows: rows.val.min(1000).u16() };
+    sz := tui_term::Size { cols: cols.val.min(1000).u16(), rows: rows.val.min(1000).u16() };
+    if (pw.val > 0) && (ph.val > 0) {
+        cw := (pw.val / cols.val).max(1);
+        ch := (ph.val / rows.val).max(1);
+        return TtyMetrics { size: sz, cell_w: cw, cell_h: ch, cell_known: true };
+    }
+    return TtyMetrics { size: sz, cell_w: 10, cell_h: 20, cell_known: false };
+}
+
+fn tty_size() -> tui_term::Size {
+    return tty_metrics().size;
 }
 
 fn mono_ms() -> u64 {
@@ -10260,8 +10331,10 @@ pub fn run(opts: RunOptions) -> i32 {
     unsafe {
         ffi_sys::borg_tty_winch_fd(handle.val, &mut winch);
     }
-    size := tty_size();
+    tm := tty_metrics();
+    size := tm.size;
     mut app := AppController::new(size.cols, size.rows);
+    app.set_cell_pixels(tm.cell_w, tm.cell_h, tm.cell_known);
     app.img_proto = detect_image_protocol_with_env(&env_or("BORG_IMAGE_PROTOCOL"), &env_or("TERM"), &env_or("TERM_PROGRAM"), &env_or("GHOSTTY_RESOURCES_DIR"), &env_or("KITTY_WINDOW_ID"), &env_or("WEZTERM_PANE"));
     app.tmux = env_or("TMUX").len() != 0;
     app.model.cwd = opts.cwd.copy();
@@ -10365,13 +10438,15 @@ pub fn run(opts: RunOptions) -> i32 {
             write_fd(1, &out);
             cleanup_armed = false;
             sync_tty_exit_cleanup(&exit_seq, &app, &mut last_resume_sid, &mut cleanup_armed);
-            sz := tty_size();
+            tm2 := tty_metrics();
+            sz := tm2.size;
             app.grid = tui_term::CellGrid::new(sz.cols, sz.rows);
             app.img_cache.clear();
             app.kitty_drawn = false;
             app.last_kitty_key = 0;
             app.img_dirty = true;
             app.cursor_sent = NO_SHAPE;
+            app.set_cell_pixels(tm2.cell_w, tm2.cell_h, tm2.cell_known);
             app.resize(sz.cols, sz.rows);
             app.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
             if ed_err.len() != 0 {
@@ -10456,7 +10531,9 @@ pub fn run(opts: RunOptions) -> i32 {
                 unsafe {
                     c_read(winch.val.wrap_i32(), &mut drain);
                 }
-                sz := tty_size();
+                tm3 := tty_metrics();
+                sz := tm3.size;
+                app.set_cell_pixels(tm3.cell_w, tm3.cell_h, tm3.cell_known);
                 app.resize(sz.cols, sz.rows);
             }
             if (link.poll_fd() >= 0) && (poll_ready_any(&fds, 2) || link.has_pending()) {

@@ -5,6 +5,38 @@ Git comparison.
 
 ## Unreleased (since 0.25.2)
 
+- Fixed cancelling a running turn with pending or queued user messages losing
+  those messages: matching Codex CLI, user cancellation (`Esc` / `CancelTurn`)
+  now interrupts the running turn and immediately submits all pending human
+  messages (merged in order) as a fresh turn, durably recording them in
+  conversation history so user input is never dropped. Also prevented pending
+  human steers from being lost on compaction or turn failure, while keeping
+  `interrupt_agent` hard-stopping subagents without auto-starting their queue.
+
+- Fixed the status bar subagent count including inactive agents: `agents_seg`
+  now displays only active (`running + waiting`) subagents when work is in
+  flight, and `complete_turn` transitions subagent phase before broadcasting
+  `SubagentTreeDelta` so completed subagents settle to inactive immediately.
+
+- Completed `waiting` state parity with the legacy agent across daemon and TUI:
+  sessions and subagents blocked in `wait_agent` / `await_watchers` /
+  `schedule` or parked on live watchers/background jobs now report
+  `TURN_STATE_AWAITING_INPUT` (`waiting`) in the status bar, team drawer, and
+  `Agents` pill rather than `working`/`running`.
+
+- Fixed blurry TUI image previews and images disappearing when hovering the
+  subagent menu:
+  - Read real terminal cell pixel dimensions (`ws_xpixel`/`ws_ypixel` via
+    `TIOCGWINSZ`) at startup and on resize instead of hardcoding `10x20` px,
+    avoided pre-downscaling display blobs to 1568px in `emit_blob_blocks` and
+    `show_image`, preserved exact 1:1 original pixels for screenshots that fit
+    the viewport, and omitted `c=`/`r=` stretching on Kitty `a=p` placements
+    when real cell pixels are known.
+  - Placed Kitty images at deep negative z-index (`z=-1073741825`) and kept
+    them visible while floating menus (`TeamDrawer`, hover subagent menu,
+    Watchers, Shells, slash/`@` popups) are open so opaque menus composite
+    cleanly on top without deleting or flickering images.
+
 - Fixed `borg_tls` custom BIO error handling on OpenSSL 3.5.x (switched from
   `BIO_meth_set_write_ex`/`read_ex` to `BIO_meth_set_write`/`read` returning
   `-1` on hard socket errors so `EPIPE` is always reported as

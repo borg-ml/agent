@@ -4422,7 +4422,7 @@ impl Daemon {
     fn set_state(&mut self, si: u64, state: u16, detail: &[u8]) {
         self.sessions[si].state = state;
         sid := self.sessions[si].sid;
-        phase := if state == borg_proto::TURN_STATE_RUNNING { "running" } else if state == borg_proto::TURN_STATE_AWAITING_APPROVAL { "waiting_approval" } else { "idle" };
+        phase := if state == borg_proto::TURN_STATE_RUNNING { "running" } else if state == borg_proto::TURN_STATE_AWAITING_APPROVAL { "waiting_approval" } else if state == borg_proto::TURN_STATE_AWAITING_INPUT { "waiting" } else { "idle" };
         if !self.sessions[si].archived {
             self.store.set_session_phase(&sid, phase) ?? 0;
         }
@@ -5228,21 +5228,35 @@ impl Daemon {
             mut w: u32 = 0;
             mut h: u32 = 0;
             mut decoded_ok := false;
-            match tool_builtins::inspect_image_bytes(hex_id.bytes().text(), &bytes, 0, 0) {
-                im: tool_builtins::ImageInfo => {
-                    decoded_ok = true;
-                    w = im.out_width.min(4294967295).wrap_u32();
-                    h = im.out_height.min(4294967295).wrap_u32();
-                    if (bytes.len() > 4194304) || ((im.png.len() > 0) && im.resized) {
-                        nh := self.store_put_blob(&im.png, "image/png", Some(si));
-                        if nh.len() > 0 {
-                            store_hex = nh;
-                            mime = "image/png".to_string();
-                            send_bytes = im.png.copy();
-                        }
+            mut decoded: ffi_media::BorgImg;
+            mut drc: i32 = 0;
+            unsafe {
+                drc = ffi_media::borg_img_decode(&bytes, &mut decoded);
+                if drc == 0 {
+                    w = decoded.width;
+                    h = decoded.height;
+                    ffi_media::borg_img_free(&mut decoded);
+                }
+            }
+            if drc == 0 {
+                decoded_ok = true;
+                if bytes.len() > 16777216 {
+                    match tool_builtins::inspect_image_bytes(hex_id.bytes().text(), &bytes, 4096, 16777216) {
+                        im: tool_builtins::ImageInfo => {
+                            w = im.out_width.min(4294967295).wrap_u32();
+                            h = im.out_height.min(4294967295).wrap_u32();
+                            if im.png.len() > 0 {
+                                nh := self.store_put_blob(&im.png, "image/png", Some(si));
+                                if nh.len() > 0 {
+                                    store_hex = nh;
+                                    mime = "image/png".to_string();
+                                    send_bytes = im.png.copy();
+                                }
+                            }
+                        },
+                        _ => {}
                     }
-                },
-                _ => {}
+                }
             }
             if !decoded_ok {
                 self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, b"Skipped corrupted or truncated attached image so the conversation stays usable.", b"invalid_image");
@@ -5673,6 +5687,7 @@ impl Daemon {
         mut total: u64 = 0;
         mut running: u64 = 0;
         mut waiting: u64 = 0;
+        mut approvals: u64 = 0;
         mut completed: u64 = 0;
         mut failed: u64 = 0;
         mut interrupted: u64 = 0;
@@ -5680,9 +5695,15 @@ impl Daemon {
             if (self.sessions[ci].parent.len() > 0) && (self.sessions[ci].parent == raw) {
                 total += 1;
                 if self.sessions[ci].approvals.len() > 0 {
-                    waiting += 1;
+                    approvals += 1;
                 } else if self.sessions[ci].turn.active {
-                    running += 1;
+                    if self.session_is_blocking_wait(ci) {
+                        waiting += 1;
+                    } else {
+                        running += 1;
+                    }
+                } else if (self.watchers.list_watchers(Some(self.sessions[ci].sid)).len() > 0) || self.session_has_running_bg(ci) {
+                    waiting += 1;
                 } else if self.sessions[ci].last_turn_state == borg_proto::TURN_STATE_FAILED {
                     failed += 1;
                 } else if self.sessions[ci].last_turn_state == borg_proto::TURN_STATE_CANCELLED {
@@ -5695,7 +5716,7 @@ impl Daemon {
         if total == 0 {
             return "".to_string();
         }
-        f"Live subagent counts — direct children: total={total}, running={running}, awaiting_approval={waiting}, completed={completed}, failed={failed}, interrupted={interrupted}."
+        f"Live subagent counts — direct children: total={total}, running={running}, waiting={waiting}, awaiting_approval={approvals}, completed={completed}, failed={failed}, interrupted={interrupted}."
     }
 
     fn flat_capabilities(&self, scout: bool) -> rt_context::ToolSchema[] {
@@ -6565,8 +6586,20 @@ impl Daemon {
         self.sessions[si].turn.compact.force_overflow = false;
         _ := err_code;
         if resume_stream {
+            if let Some(steered) = self.drain_pending_human_steers(si) {
+                turn := self.sessions[si].turn.id;
+                mut parts := rt_context::ContextPart[];
+                parts.push(rt_context::ContextPart::Text(steered.text));
+                mut unused_acp := prov_types::ContentPart[];
+                self.collect_blob_parts(si, turn, &steered.blobs, steered.emit_blocks, &mut parts, &mut unused_acp);
+                self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
+                self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
+            }
             self.open_stream_direct(si, 0);
         } else {
+            if let Some(steered) = self.drain_pending_human_steers(si) {
+                self.sessions[si].queue.insert(0, steered);
+            }
             self.sessions[si].turn.active = false;
             self.sessions[si].turn.phase = PH_IDLE;
             self.save_session_prefs(si);
@@ -6924,7 +6957,7 @@ impl Daemon {
             self.sessions[si].turn.results.clear();
             return;
         }
-        deliver_steer := (self.sessions[si].turn.pending_steers.len() > 0) && (!cancelled || self.sessions[si].turn.acp_cancelling);
+        deliver_steer := (self.sessions[si].turn.pending_steers.len() > 0) && (!cancelled || self.sessions[si].turn.acp_cancelling || self.has_pending_human_steers(si));
         if deliver_steer {
             was_acp_cancel := self.sessions[si].turn.acp_cancelling;
             self.sessions[si].turn.acp_cancelling = false;
@@ -7251,6 +7284,9 @@ impl Daemon {
         self.sessions[si].turn.acp_cancelling = false;
         self.sessions[si].turn.acp_cancel_deadline_ms = 0;
         self.finalize_acp_tools(si, true);
+        if let Some(steered) = self.drain_pending_human_steers(si) {
+            self.sessions[si].queue.insert(0, steered);
+        }
         self.close_step(si, false);
         self.retire_stream(si);
         self.notice(si, turn, borg_proto::NOTICE_LEVEL_ERROR, why, b"turn_failed");
@@ -7277,15 +7313,18 @@ impl Daemon {
         self.save_session_prefs(si);
         self.sessions[si].unread += 1;
         self.turns_completed += 1;
-        self.set_state(si, state, detail);
-        kind := if state == borg_proto::TURN_STATE_COMPLETED { ffi_push::BORG_WAKE_TURN_DONE } else { ffi_push::BORG_WAKE_AGENT_BLOCKED };
-        self.wake_offline(si, kind, 0);
+        mut parent_was_waiting := false;
         if self.sessions[si].parent.len() > 0 {
-            parent_was_waiting := match self.find_session(&self.sessions[si].parent) {
+            parent_was_waiting = match self.find_session(&self.sessions[si].parent) {
                 Some(pi) => self.sessions[pi].turn.active && (self.sessions[pi].turn.phase == PH_WAIT_AGENT),
                 None => false
             };
             self.agent_event(si, borg_state_machines::SubagentEvent::TurnDone);
+        }
+        self.set_state(si, state, detail);
+        kind := if state == borg_proto::TURN_STATE_COMPLETED { ffi_push::BORG_WAKE_TURN_DONE } else { ffi_push::BORG_WAKE_AGENT_BLOCKED };
+        self.wake_offline(si, kind, 0);
+        if self.sessions[si].parent.len() > 0 {
             if !parent_was_waiting {
                 self.report_to_parent(si, state, detail);
             } else {
@@ -7337,13 +7376,107 @@ impl Daemon {
         }
     }
 
+    fn has_pending_human_steers(&self, si: u64) -> bool {
+        for q in &self.sessions[si].turn.pending_steers {
+            if !q.is_team {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Drains all human (`!is_team`) entries from `pending_steers`, merging them in order so a
+    // failed/compacted/cancelled turn never drops user messages already echoed to the transcript.
+    fn drain_pending_human_steers(&mut self, si: u64) -> QueuedPrompt? {
+        mut combined := "".to_string();
+        mut blobs := string[];
+        mut emit_any := false;
+        mut any := false;
+        mut i: u64 = 0;
+        while i < self.sessions[si].turn.pending_steers.len() {
+            if !self.sessions[si].turn.pending_steers[i].is_team {
+                qp := self.sessions[si].turn.pending_steers.remove(i);
+                if combined.len() > 0 {
+                    combined.append("\n\n");
+                }
+                combined.append(&qp.text);
+                for b in &qp.blobs { blobs.push(b.bytes().text()); }
+                emit_any = emit_any || qp.emit_blocks;
+                any = true;
+            } else {
+                i += 1;
+            }
+        }
+        if !any {
+            return None;
+        }
+        Some(QueuedPrompt { text: combined, blobs: blobs, emit_blocks: emit_any, is_team: false, team_msg_id: "".to_string() })
+    }
+
+    // Drains all human (`!is_team`) pending messages from `pending_steers` followed by `queue`,
+    // merging them in chronological order (matching Codex CLI's interrupt-and-send-pending flow),
+    // and clears any remaining team/peer entries from both buffers.
+    fn drain_pending_human_all(&mut self, si: u64) -> QueuedPrompt? {
+        mut combined := "".to_string();
+        mut blobs := string[];
+        mut emit_any := false;
+        mut any := false;
+        while self.sessions[si].turn.pending_steers.len() > 0 {
+            qp := self.sessions[si].turn.pending_steers.remove(0);
+            if qp.is_team {
+                continue;
+            }
+            if combined.len() > 0 {
+                combined.append("\n\n");
+            }
+            combined.append(&qp.text);
+            for b in &qp.blobs { blobs.push(b.bytes().text()); }
+            emit_any = emit_any || qp.emit_blocks;
+            any = true;
+        }
+        while self.sessions[si].queue.len() > 0 {
+            qp := self.sessions[si].queue.remove(0);
+            if qp.is_team {
+                continue;
+            }
+            if combined.len() > 0 {
+                combined.append("\n\n");
+            }
+            combined.append(&qp.text);
+            for b in &qp.blobs { blobs.push(b.bytes().text()); }
+            emit_any = emit_any || qp.emit_blocks;
+            any = true;
+        }
+        if !any {
+            return None;
+        }
+        Some(QueuedPrompt { text: combined, blobs: blobs, emit_blocks: emit_any, is_team: false, team_msg_id: "".to_string() })
+    }
+
     pub fn cancel_turn(&mut self, si: u64, why: &[u8]) -> bool {
+        self.cancel_turn_with_opts(si, why, true)
+    }
+
+    fn cancel_turn_with_opts(&mut self, si: u64, why: &[u8], send_pending: bool) -> bool {
+        pending_human := if send_pending {
+            self.drain_pending_human_all(si)
+        } else {
+            self.sessions[si].queue.clear();
+            self.sessions[si].turn.pending_steers.clear();
+            None
+        };
         self.cancel_warm(si);
         self.cancel_mcp_cells_for(si, why);
-        self.sessions[si].queue.clear();
         if !self.sessions[si].turn.active {
+            if let Some(next) = pending_human {
+                self.start_turn_with_blobs(si, next.text.bytes(), &next.blobs, next.emit_blocks);
+                return true;
+            }
             return false;
         }
+        has_pending := pending_human.is_some();
+        notice_why := if has_pending { b"interrupted to send pending message" } else { why };
+        notice_lvl := if has_pending { borg_proto::NOTICE_LEVEL_INFO } else { borg_proto::NOTICE_LEVEL_WARNING };
         if self.sessions[si].turn.phase == PH_COMPACT {
             self.retire_stream(si);
             self.sessions[si].turn.compact.mode = COMPACT_MODE_NONE;
@@ -7351,10 +7484,16 @@ impl Daemon {
             self.sessions[si].turn.compact.server.clear();
             self.sessions[si].turn.active = false;
             self.sessions[si].turn.phase = PH_IDLE;
-            self.set_state(si, borg_proto::TURN_STATE_CANCELLED, why);
+            self.set_state(si, borg_proto::TURN_STATE_CANCELLED, notice_why);
+            if let Some(next) = pending_human {
+                self.start_turn_with_blobs(si, next.text.bytes(), &next.blobs, next.emit_blocks);
+            }
             return true;
         }
         turn := self.sessions[si].turn.id;
+        mut want_warm_acp := false;
+        mut warm_cwd := u8[];
+        mut warm_full := false;
         self.finalize_acp_tools(si, true);
         if self.sessions[si].acp.len() > 0 {
             // Like legacy Borg v1, drop the ACP process immediately on explicit cancel so a hung
@@ -7365,16 +7504,16 @@ impl Daemon {
             self.close_acp_async(&mut proc);
             self.sessions[si].acp_model = "".to_string();
             if self.cfg.warm_acp && self.is_acp(si) {
-                scwd := self.sessions[si].cwd.bytes().copy();
-                sfull := self.sessions[si].access == .FullAccess;
-                self.defer_warm_acp(&scwd, sfull);
+                want_warm_acp = true;
+                warm_cwd = self.sessions[si].cwd.bytes().copy();
+                warm_full = self.sessions[si].access == .FullAccess;
             }
         }
         if (self.sessions[si].turn.phase == PH_WAIT_AGENT) && (self.sessions[si].turn.wait_block_id != 0) {
             wcid := self.sessions[si].turn.wait_call_id.bytes().text();
             wbid := self.sessions[si].turn.wait_block_id;
             wdur := (mono_ms() - self.sessions[si].turn.wait_started_ms).min(4294967295).wrap_u32();
-            done := make_tool_card(wcid.bytes(), b"wait_agent", borg_proto::TOOL_STATUS_CANCELLED, b"waiting for subagents", b"", why, None, Some(wdur));
+            done := make_tool_card(wcid.bytes(), b"wait_agent", borg_proto::TOOL_STATUS_CANCELLED, b"waiting for subagents", b"", notice_why, None, Some(wdur));
             self.block_replace(si, wbid, done);
             self.block_commit(si, wbid);
             self.sessions[si].turn.wait_block_id = 0;
@@ -7412,8 +7551,18 @@ impl Daemon {
         self.sessions[si].turn.pending_steers.clear();
         self.close_step(si, false);
         self.retire_stream(si);
-        self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, why, b"turn_cancelled");
-        self.complete_turn(si, borg_proto::TURN_STATE_CANCELLED, why);
+        self.notice(si, turn, notice_lvl, notice_why, b"turn_cancelled");
+        if has_pending && (self.sessions[si].parent.len() > 0) {
+            // Suppress a spurious "cancelled" report to parent right before starting the redirected turn.
+            self.sessions[si].interrupted_by_parent = true;
+        }
+        self.complete_turn(si, borg_proto::TURN_STATE_CANCELLED, notice_why);
+        if let Some(next) = pending_human {
+            self.start_turn_with_blobs(si, next.text.bytes(), &next.blobs, next.emit_blocks);
+        }
+        if want_warm_acp {
+            self.defer_warm_acp(&warm_cwd, warm_full);
+        }
         true
     }
 
@@ -7567,6 +7716,10 @@ impl Daemon {
             return;
         }
         ph := self.sessions[si].turn.phase;
+        if ph == PH_COMPACT {
+            self.sessions[si].turn.pending_steers.push(QueuedPrompt { text: combined, blobs: all_blobs, emit_blocks: emit_any, is_team: false, team_msg_id: "".to_string() });
+            return;
+        }
         if ph == PH_STREAM {
             self.close_step(si, false);
             self.retire_stream(si);
@@ -7977,6 +8130,9 @@ impl Daemon {
                 note := f"Background shell {sh.id} (`{sh.cmd}`) finished with exit {sh.exit_code}. stdout: {out_tail} stderr: {err_tail}";
                 self.sessions[si].pending_bg_notes.push(note.bytes().text());
                 self.notice(si, sh.turn_id, if ok { borg_proto::NOTICE_LEVEL_INFO } else { borg_proto::NOTICE_LEVEL_WARNING }, f"Background shell {sh.id} exited ({sh.exit_code}): {sh.cmd}".bytes(), b"background_done");
+                if self.sessions[si].parent.len() > 0 {
+                    self.tree_delta(si);
+                }
                 // Drop completed shell from bg_shells so active count decrements cleanly.
             }
         }
@@ -8843,7 +8999,7 @@ impl Daemon {
         turn := self.sessions[si].turn.id;
         mut shown := json::Value[];
         for p in &paths {
-            info := match tool_builtins::inspect_image(&ctx, p.bytes(), 0, 0) {
+            info := match tool_builtins::inspect_image(&ctx, p.bytes(), 4096, 16777216) {
                 im: tool_builtins::ImageInfo => im,
                 e: tool_builtins::ToolError => {
                     return (false, e.show());
@@ -9336,14 +9492,99 @@ impl Daemon {
         self.tree_delta(si);
     }
 
+    fn is_blocking_wait_tool_name(name: &[u8]) -> bool {
+        if name.len() == 0 {
+            return false;
+        }
+        mut tail := name;
+        mut k: u64 = 0;
+        while k + 1 < name.len() {
+            if (name[k] == 95) && (name[k + 1] == 95) {
+                tail = name[k + 2..];
+            }
+            k += 1;
+        }
+        (tail == b"wait_agent") || (tail == b"await_watchers") || (tail == b"schedule") || (name == b"Run schedule") || (name == b"Scheduled")
+    }
+
+    fn session_is_blocking_wait(&self, si: u64) -> bool {
+        s := &self.sessions[si];
+        if !s.turn.active {
+            return false;
+        }
+        if s.turn.phase == PH_WAIT_AGENT {
+            return true;
+        }
+        for at in &s.turn.acp_tools {
+            if !at.terminal && (Daemon::is_blocking_wait_tool_name(at.raw_name.bytes()) || Daemon::is_blocking_wait_tool_name(at.tool_name.bytes()) || Daemon::is_blocking_wait_tool_name(at.title.bytes())) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn session_has_running_bg(&self, si: u64) -> bool {
+        s := &self.sessions[si];
+        for sh in &s.bg_shells {
+            if !sh.done {
+                return true;
+            }
+        }
+        for c in &s.bg_cells {
+            if !c.done {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Single source of truth for a session's live team status `(turn_state, phase_label, working, waiting)`.
+    fn session_team_status(&self, ai: u64, phase: &borg_state_machines::SubagentPhase) -> (u16, string, bool, bool) {
+        s := &self.sessions[ai];
+        if s.approvals.len() > 0 {
+            return (borg_proto::TURN_STATE_AWAITING_APPROVAL, "awaiting_approval".to_string(), false, true);
+        }
+        if s.turn.active {
+            if self.session_is_blocking_wait(ai) {
+                return (borg_proto::TURN_STATE_AWAITING_INPUT, "waiting".to_string(), false, true);
+            }
+            return (borg_proto::TURN_STATE_RUNNING, "running".to_string(), true, false);
+        }
+        if (self.watchers.list_watchers(Some(s.sid)).len() > 0) || self.session_has_running_bg(ai) {
+            return (borg_proto::TURN_STATE_AWAITING_INPUT, "parked_on_watchers".to_string(), false, true);
+        }
+        ph := rt_subagents::phase_name(phase);
+        if ph == "exited" {
+            return (borg_proto::TURN_STATE_CANCELLED, "exited".to_string(), false, false);
+        }
+        if s.last_turn_state == borg_proto::TURN_STATE_FAILED {
+            return (borg_proto::TURN_STATE_FAILED, "failed".to_string(), false, false);
+        }
+        if s.last_turn_state == borg_proto::TURN_STATE_CANCELLED {
+            return (borg_proto::TURN_STATE_CANCELLED, "stopped".to_string(), false, false);
+        }
+        (borg_proto::TURN_STATE_IDLE, "idle_ready".to_string(), false, false)
+    }
+
+    fn sync_wait_state(&mut self, si: u64) {
+        if !self.sessions[si].turn.active || (self.sessions[si].approvals.len() > 0) {
+            return;
+        }
+        waiting := self.session_is_blocking_wait(si);
+        desired := if waiting { borg_proto::TURN_STATE_AWAITING_INPUT } else { borg_proto::TURN_STATE_RUNNING };
+        if self.sessions[si].state != desired {
+            self.set_state(si, desired, if waiting { b"waiting" } else { b"" });
+        }
+    }
+
     fn tree_delta(&mut self, si: u64) {
         sid := self.sessions[si].sid;
         ti := self.team_of(&sid) ?? return;
         path := self.sessions[si].agent.bytes().text();
         phase := self.subs[ti].phase_of(&path) ?? return;
         root := self.subs[ti].session_of("/root") ?? return;
-        st := if self.sessions[si].approvals.len() > 0 { borg_proto::TURN_STATE_AWAITING_APPROVAL } else if self.sessions[si].turn.active { borg_proto::TURN_STATE_RUNNING } else { phase_state(&phase) };
-        payload := enc_tree_delta(root.uuid.as_slice(), &self.sessions[si].raw, &self.sessions[si].parent, path.bytes(), st, rt_subagents::phase_name(&phase).bytes(), self.sessions[si].model.bytes()) ?? return;
+        (st, ph_lbl, _, _) := self.session_team_status(si, &phase);
+        payload := enc_tree_delta(root.uuid.as_slice(), &self.sessions[si].raw, &self.sessions[si].parent, path.bytes(), st, ph_lbl.bytes(), self.sessions[si].model.bytes()) ?? return;
         self.to_all(.SubagentTreeDelta, &payload);
     }
 
@@ -9358,8 +9599,8 @@ impl Daemon {
                 continue;
             }
             if let Some(ai) = self.find_session(a.session.uuid.as_slice()) {
-                st := if self.sessions[ai].approvals.len() > 0 { borg_proto::TURN_STATE_AWAITING_APPROVAL } else if self.sessions[ai].turn.active { borg_proto::TURN_STATE_RUNNING } else { phase_state(&a.phase) };
-                match enc_tree_delta(root.uuid.as_slice(), &self.sessions[ai].raw, &self.sessions[ai].parent, a.path.bytes(), st, rt_subagents::phase_name(&a.phase).bytes(), self.sessions[ai].model.bytes()) {
+                (st, ph_lbl, _, _) := self.session_team_status(ai, &a.phase);
+                match enc_tree_delta(root.uuid.as_slice(), &self.sessions[ai].raw, &self.sessions[ai].parent, a.path.bytes(), st, ph_lbl.bytes(), self.sessions[ai].model.bytes()) {
                     payload: u8[] => { frames.push(payload); },
                     _ => {}
                 }
@@ -9385,9 +9626,10 @@ impl Daemon {
             mut fast := false;
             mut ultrafast := false;
             mut st := phase_state(&a.phase);
+            mut ph := rt_subagents::phase_name(&a.phase).bytes().text();
             mut ctx_used: u64 = 0;
-            mut active := false;
-            mut waiting := false;
+            mut active := (ph == "starting") || (ph == "running");
+            mut waiting := (ph == "parked_on_watchers") || (ph == "awaiting_approval");
             if let Some(ai) = self.find_session(a.session.uuid.as_slice()) {
                 s := &self.sessions[ai];
                 if s.parent.len() > 0 {
@@ -9398,22 +9640,11 @@ impl Daemon {
                 fast = s.fast;
                 ultrafast = s.ultrafast;
                 ctx_used = if s.context_used > 0 { s.context_used } else { s.projector.total_tokens() };
-                if s.approvals.len() > 0 {
-                    st = borg_proto::TURN_STATE_AWAITING_APPROVAL;
-                    waiting = true;
-                } else if s.turn.active {
-                    st = borg_proto::TURN_STATE_RUNNING;
-                    active = true;
-                } else if self.watchers.list_watchers(Some(s.sid)).len() > 0 {
-                    st = borg_proto::TURN_STATE_AWAITING_INPUT;
-                    waiting = true;
-                }
-            }
-            ph := rt_subagents::phase_name(&a.phase);
-            if (ph == "starting") || (ph == "running") {
-                active = true;
-            } else if (ph == "parked_on_watchers") || (ph == "awaiting_approval") {
-                waiting = true;
+                (st2, ph2, act2, wait2) := self.session_team_status(ai, &a.phase);
+                st = st2;
+                ph = ph2;
+                active = act2;
+                waiting = wait2;
             }
             items.push(jobj(json::Member[
                 jm("session_id", jstr(a.session.uuid.format().bytes())),
@@ -9584,6 +9815,7 @@ impl Daemon {
         self.sessions[si].turn.wait_started_ms = started;
         self.sessions[si].turn.wait_deadline_ms = started + timeout_ms;
         self.sessions[si].turn.phase = PH_WAIT_AGENT;
+        self.sync_wait_state(si);
     }
 
     fn finish_wait_agent(&mut self, si: u64, timed_out: bool) {
@@ -9605,6 +9837,7 @@ impl Daemon {
         self.sessions[si].turn.results.push(ToolResult { id: wcid, content: report, is_error: false });
         self.sessions[si].turn.call_index += 1;
         self.sessions[si].turn.phase = PH_TOOLS;
+        self.sync_wait_state(si);
     }
 
     fn report_to_parent(&mut self, si: u64, state: u16, detail: &[u8]) {
@@ -10231,7 +10464,7 @@ impl Daemon {
             }
             self.sessions[ci].queue.clear();
             self.sessions[ci].interrupted_by_parent = true;
-            done := self.cancel_turn(ci, b"interrupted by the parent agent");
+            done := self.cancel_turn_with_opts(ci, b"interrupted by the parent agent", false);
             if !done {
                 self.sessions[ci].interrupted_by_parent = false;
             }
@@ -11592,6 +11825,7 @@ impl Daemon {
             if terminal {
                 self.block_commit(si, bid);
             }
+            self.sync_wait_state(si);
             return;
         }
         tname := if row.kind.len() > 0 { row.kind.bytes().text() } else if row.name.len() > 0 { row.name.bytes().text() } else if row.title.len() > 0 { row.title.bytes().text() } else { "tool".to_string() };
@@ -11632,6 +11866,7 @@ impl Daemon {
         }
         at.block_id = bid;
         self.sessions[si].turn.acp_tools.push(at);
+        self.sync_wait_state(si);
     }
 
     fn finalize_acp_tools(&mut self, si: u64, cancelled: bool) {

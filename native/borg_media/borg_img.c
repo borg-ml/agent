@@ -201,6 +201,18 @@ int borg_img_fit_cells(uint32_t img_w, uint32_t img_h, uint32_t max_cols, uint32
     if (!img_w || !img_h || !max_cols || !max_rows || !out_cols || !out_rows)
         return BORG_E_INVAL;
     double cw = cell_w ? cell_w : 1, ch = cell_h ? cell_h : 1;
+    if ((double)img_w <= (double)max_cols * cw && (double)img_h <= (double)max_rows * ch) {
+        /* Image already fits at native 1:1 pixels: reserve ceil cells so it never downscales. */
+        double rows = ceil((double)img_h / ch);
+        double cols = ceil((double)img_w / cw);
+        if (rows < 1) rows = 1;
+        if (rows > max_rows) rows = max_rows;
+        if (cols < 1) cols = 1;
+        if (cols > max_cols) cols = max_cols;
+        *out_cols = (uint32_t)cols;
+        *out_rows = (uint32_t)rows;
+        return BORG_OK;
+    }
     double scale = fmin((double)max_cols * cw / img_w, 1.0);
     double rows = floor(img_h * scale / ch);
     if (rows < 1)
@@ -564,6 +576,12 @@ int borg_img_resize(const borg_img *src, uint32_t width, uint32_t height, borg_i
     if (rc)
         return rc;
     uint32_t sw = src->width, sh = src->height;
+    if (sw == width && sh == height) {
+        if (img_alloc(out, width, height))
+            return BORG_E_NOMEM;
+        memcpy(out->rgba, src->rgba, (size_t)width * height * 4);
+        return BORG_OK;
+    }
     float *wpool = NULL, *hpool = NULL, *tmp = NULL;
     contrib *cx = make_contribs(sw, width, filter, &wpool);
     contrib *cy = make_contribs(sh, height, filter, &hpool);

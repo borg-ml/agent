@@ -3344,6 +3344,117 @@ fn incremental_render_hover_and_async_git_perf(st: &mut Stats) {
     _ := process::run(&args(&["rm", "-rf", &base]));
 }
 
+fn waiting_state_sharp_images_and_hover_overlay(st: &mut Stats) {
+    // 1. Waiting state: TURN_AWAITING_INPUT and running blocking wait tools (`wait_agent`) show
+    // gray `waiting` (not running) on the status bar, and TeamRow puts waiting ahead of working.
+    mut wapp := tui_app::AppController::new(120, 24);
+    wapp.set_turn(1, tui_widgets::TURN_RUNNING);
+    mut wt := tui_widgets::Item::new(.Tool, 10);
+    wt.label = "wait_agent".bytes().copy();
+    wt.status = tui_widgets::TOOL_RUNNING;
+    wapp.model.items.push(wt);
+    si_wait := tui_widgets::status_input(&wapp.model, &wapp.state);
+    check(st, "running wait_agent tool puts status bar in Waiting state", si_wait.state == .Waiting);
+
+    mut wapp2 := tui_app::AppController::new(120, 24);
+    wapp2.set_turn(2, tui_widgets::TURN_AWAITING_INPUT);
+    si_wait2 := tui_widgets::status_input(&wapp2.model, &wapp2.state);
+    check(st, "TURN_AWAITING_INPUT sets Waiting status label and state", (wapp2.model.status_label == "waiting") && (si_wait2.state == .Waiting));
+
+    mut r_work := tui_widgets::TeamRow::basic(u8[1; 16], "/root/a".bytes().copy(), "sonnet".bytes().copy(), tui_widgets::TURN_RUNNING, "running".bytes().copy());
+    mut r_wait := tui_widgets::TeamRow::basic(u8[2; 16], "/root/b".bytes().copy(), "sonnet".bytes().copy(), tui_widgets::TURN_RUNNING, "running".bytes().copy());
+    r_wait.waiting = true;
+    mut r_done := tui_widgets::TeamRow::basic(u8[3; 16], "/root/c".bytes().copy(), "sonnet".bytes().copy(), tui_widgets::TURN_IDLE, "idle_ready".bytes().copy());
+    wapp2.model.team.push(r_work);
+    wapp2.model.team.push(r_wait);
+    wapp2.model.team.push(r_done);
+    si_team := tui_widgets::status_input(&wapp2.model, &wapp2.state);
+    check(st, "team counts separate working, waiting, and inactive", (si_team.agents_running == 1) && (si_team.agents_waiting == 1) && (si_team.agents_total == 3));
+    vis_team := tui_widgets::build_visible_team_rows(&wapp2.model);
+    mut wait_row_ok := false;
+    for vr in &vis_team {
+        if vr.session_id == u8[2; 16] {
+            wait_row_ok = vr.is_waiting && (vr.state_label == "waiting");
+        }
+    }
+    check(st, "waiting subagent row renders as waiting even if state was running", wait_row_ok);
+
+    // 2. Sharp HiDPI Kitty images: real cell pixels avoid 10x20 downscale blur, emit 1:1 native
+    // placement with z=-1073741825 (no c=/r= stretching), and hovering/opening the subagent menu
+    // never deletes images on screen.
+    mut kapp := tui_app::AppController::new(120, 32);
+    kapp.img_proto = .Kitty;
+    kapp.set_cell_pixels(16, 32, true);
+    // Build a real 400x200 PNG via libborg_media so fit/transmit encodes at exact native pixels.
+    mut rgba := u8[180; 400 * 200 * 4];
+    mut png_buf := ffi_media::BorgBuf { data: CMutPtr::null(), len: 0 };
+    mut enc_rc: i32 = 0;
+    unsafe {
+        src_img := ffi_media::BorgImg { width: 400, height: 200, rgba: rgba.cptr_mut() };
+        enc_rc = ffi_media::borg_img_encode_png(src_img, &mut png_buf);
+    }
+    png_bytes := if enc_rc == 0 { ffi_media::take_buf(&mut png_buf) } else { u8[] };
+    bid := u8[42; 32];
+    kapp.blob_cache.push(tui_app::BlobEntry { blob_id: bid.copy(), data: png_bytes });
+    mut kim := tui_widgets::Item::new(.Image, 77);
+    kim.img_w = 400;
+    kim.img_h = 200;
+    kim.ref_id = bid;
+    kim.text = "hi-res.png".bytes().copy();
+    kapp.model.items.push(kim);
+    // Add a subagent so the Agents pill and team menu exist.
+    kapp.model.team.push(tui_widgets::TeamRow::basic(u8[5; 16], "/root/worker".bytes().copy(), "sonnet".bytes().copy(), tui_widgets::TURN_RUNNING, "running".bytes().copy()));
+    out_img := frame(&mut kapp, 1000);
+    pw := if kapp.img_cache.len() > 0 { kapp.img_cache[0].px_w } else { 0 };
+    ph := if kapp.img_cache.len() > 0 { kapp.img_cache[0].px_h } else { 0 };
+    check(st, &f"HiDPI image transmits exact 1:1 400x200 pixels without 10x20 downscale (got {pw}x{ph})".bytes().copy(), (kapp.img_cache.len() == 1) && (pw == 400) && (ph == 200));
+    check(st, "Kitty placement uses deep negative z=-1073741825 and omits c=/r= stretch", out_img.find(",p=1,C=1,z=-1073741825,q=2").is_some() && out_img.find(",c=").is_none() && kapp.kitty_drawn);
+
+    // Hover the Agents pill -> opens team_hover_open floating menu: images must NOT be deleted!
+    mut agents_x: u16 = 0;
+    mut agents_y: u16 = 0;
+    for ph in &kapp.model.pills {
+        if ph.kind == .Agents {
+            agents_x = ph.x;
+            agents_y = ph.y;
+        }
+    }
+    kapp.handle_event(mouse(.Moved, .None, agents_x, agents_y));
+    out_hover := frame(&mut kapp, 1050);
+    check(st, "hovering Agents pill opens subagent menu without deleting Kitty images", kapp.model.team_hover_open && kapp.kitty_drawn && out_hover.find("a=d,d=a").is_none());
+
+    // Hovering a row inside the subagent menu keeps Kitty images visible too.
+    tb := kapp.model.team_box;
+    if tb.h > 2 {
+        kapp.handle_event(mouse(.Moved, .None, tb.x + 2, tb.y + 2));
+    }
+    out_row := frame(&mut kapp, 1080);
+    check(st, "hovering rows in subagent menu never deletes Kitty images", kapp.kitty_drawn && out_row.find("a=d,d=a").is_none());
+
+    // Pinning TeamDrawer open (click Agents) keeps Kitty images visible too.
+    kapp.handle_event(mouse(.Down, .Left, agents_x, agents_y));
+    out_pin := frame(&mut kapp, 1110);
+    (ptag, _) := tui_widgets::top_overlay(&kapp.state);
+    check(st, "pinned TeamDrawer keeps Kitty images visible", (ptag == 8) && kapp.kitty_drawn && out_pin.find("a=d,d=a").is_none());
+
+    // Closing TeamDrawer and hovering the image row must NOT paint MESSAGE_HOVER_BG over image cells.
+    kapp.handle_event(key(.Esc, 0));
+    frame(&mut kapp, 1140);
+    kapp.handle_event(mouse(.Moved, .None, 4, 2));
+    frame(&mut kapp, 1170);
+    check(st, "hovering image row keeps RESET bg so z=-1073741825 image stays visible", cell_at(&kapp, 4, 2).bg == tui_term::RESET);
+
+    // Opening a full modal (Help) DOES clear Kitty placements, and closing restores them.
+    kapp.state.open_overlay(.PairingQrModal);
+    kapp.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+    out_modal := frame(&mut kapp, 1200);
+    check(st, "full modal clears Kitty placements", !kapp.kitty_drawn && out_modal.find("a=d,d=a").is_some());
+    kapp.state.close_overlay();
+    kapp.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+    out_restore := frame(&mut kapp, 1230);
+    check(st, "closing full modal restores Kitty placements", kapp.kitty_drawn && out_restore.find("a=p,i=").is_some());
+}
+
 fn main() -> u64 {
     mut st := Stats { passed: 0, failed: 0 };
     launch_88x56(&mut st);
@@ -3383,6 +3494,7 @@ fn main() -> u64 {
     interrupts_effort_and_copy_paste_regressions(&mut st);
     hover_subagent_scroll_and_meta_regressions(&mut st);
     incremental_render_hover_and_async_git_perf(&mut st);
+    waiting_state_sharp_images_and_hover_overlay(&mut st);
     println(f"tui_app_test: {st.passed} passed, {st.failed} failed");
     if st.failed != 0 {
         return 1;

@@ -237,6 +237,13 @@ static void test_fit(void)
     CHECK(c == 5 && r == 2);
     CHECK_RC(borg_img_fit_cells(400, 4000, 80, 10, 10, 20, &c, &r), BORG_OK); /* row cap */
     CHECK(r == 10 && c == 2);
+    CHECK_RC(borg_img_fit_cells(400, 200, 100, 24, 16, 32, &c, &r), BORG_OK); /* HiDPI 1:1 fit */
+    CHECK(c == 25 && r == 7);
+    borg_img hi = synth(400, 200), fitted = {0};
+    CHECK_RC(borg_img_fit(&hi, 100, 24, 16, 32, BORG_IMG_FILTER_LANCZOS3, &fitted, &c, &r), BORG_OK);
+    CHECK(fitted.width == 400 && fitted.height == 200 && memcmp(hi.rgba, fitted.rgba, 400u * 200u * 4u) == 0);
+    borg_img_free(&fitted);
+    borg_img_free(&hi);
     CHECK_RC(borg_img_fit_cells(0, 4, 80, 10, 10, 20, &c, &r), BORG_E_INVAL);
 }
 
