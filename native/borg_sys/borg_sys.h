@@ -77,6 +77,12 @@ typedef struct BorgTty BorgTty;
 BORG_API int borg_tty_enter_raw(BorgFd fd, BorgTty **out_handle);
 /* Restore the saved mode, uninstall handlers and free the handle. */
 BORG_API int borg_tty_leave_raw(BorgTty *handle);
+/* Register async-signal-safe cleanup bytes (e.g. terminal exit-mode escapes)
+ * and a notice (e.g. `borg resume <uuid>`) written to the terminal if the
+ * process terminates abnormally while raw mode is still active. Cleared
+ * automatically by borg_tty_leave_raw. */
+BORG_API int borg_tty_set_exit_cleanup(const void *seq, size_t seq_len,
+                                       const void *notice, size_t notice_len);
 /* Any out pointer may be NULL. Pixel sizes are 0 when the terminal doesn't say. */
 BORG_API int borg_tty_size(BorgFd fd, uint32_t *out_cols, uint32_t *out_rows,
                            uint32_t *out_px_w, uint32_t *out_px_h);

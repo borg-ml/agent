@@ -207,7 +207,12 @@ fn launch_88x56(st: &mut Stats) {
     check(st, "buttons rest gray", (cell_at(&app, 2, 1).fg == tui_term::GRAY) && (cell_at(&app, 78, 1).fg == tui_term::GRAY) && (cell_at(&app, 78, 1).bg == tui_term::RESET));
     row_is(st, &app, 21, "                                        B O R G");
     row_is(st, &app, 22, "                                         agent");
-    row_is(st, &app, 23, "                                        β 0.25.0");
+    mut ver_text := "β ".bytes().copy();
+    ver_text.append(tui_widgets::SPLASH_VERSION.bytes());
+    ver_pad := (88 - tui_term::text_width(&ver_text)) / 2;
+    mut ver_row := u8[32; ver_pad];
+    ver_row.append(&ver_text);
+    row_is(st, &app, 23, &ver_row);
     row_is(st, &app, 26, "                                What are we working on?");
     check(st, "logo bold orange, agent white, channel white, version gray", (cell_at(&app, 40, 21).fg == tui_term::BORG_ORANGE) && bold(cell_at(&app, 46, 21)) && (cell_at(&app, 41, 22).fg == tui_term::WHITE) && (cell_at(&app, 40, 23).fg == tui_term::WHITE) && (cell_at(&app, 42, 23).fg == tui_term::DARK_GRAY) && (cell_at(&app, 32, 26).fg == tui_term::GRAY));
     check(st, "launch composer: orange rail, muted marker, transparent", (row(&app, 28).starts_with("              │ ›")) && (cell_at(&app, 14, 28).fg == tui_term::BORG_ORANGE) && (cell_at(&app, 14, 29).fg == tui_term::BORG_ORANGE) && (cell_at(&app, 16, 28).fg == tui_term::DARK_GRAY) && (cell_at(&app, 30, 28).bg == tui_term::RESET));
@@ -343,7 +348,7 @@ fn chat_88x56(st: &mut Stats) {
     mut wide := scenario(130, 48);
     frame(&mut wide, 1000);
     sp := find_row(&wide, "let b = 3;") ?? 0;
-    check(st, "split diff at 130 columns", (sp != 0) && row(&wide, sp).find("let b = 2;").is_some() && (cell_at(&wide, 30, sp).bg == tui_term::DIFF_REMOVED_BG));
+    check(st, "tool diffs stay compact at 130 columns", (sp != 0) && row(&wide, sp).find("let b = 2;").is_none() && (cell_at(&wide, 30, sp).bg == tui_term::DIFF_ADDED_BG));
     check(st, "wide chat keeps the same bottom stack", (wide.model.layout.status_y == 43) && (wide.model.layout.footer_y == 47) && row(&wide, 45).starts_with(" › Message Borg…"));
 
     // The horizontal margin insets the transcript and the composer.
@@ -382,7 +387,7 @@ fn runs_and_cards(st: &mut Stats) {
     app.model.items.push(th);
     frame(&mut app, 1000);
     head := find_row(&app, "2 actions") ?? 0;
-    check(st, "a run of two calls is one collapsed accordion", row(&app, head).starts_with("  ▸ 22:15 · ! 2 actions · Run, Edit") && row(&app, head).ends_with("1m 11s") && find_row(&app, "cargo test").is_none());
+    check(st, "a run of two calls is one collapsed accordion", row(&app, head).starts_with("  ▸ 22:15 · ! 2 actions · Ran, Edited") && row(&app, head).ends_with("1m 11s") && find_row(&app, "cargo test").is_none());
     check(st, "the failed run marks its glyph red", cell_at(&app, col_of(&app, head, "!"), head).fg == tui_term::RED);
     hover(&mut app, 10, head);
     frame(&mut app, 1001);
@@ -1647,9 +1652,6 @@ fn og_commands(st: &mut Stats) {
     mut k := connected_app(100, 40);
     k.run_slash("/connect openrouter");
     check(st, "/connect on a key lane opens its page instead", (tag(&k) == 9) && (count_calls(&k, "login.start") == 0));
-    mut s := connected_app(100, 40);
-    s.run_slash("/status");
-    check(st, "/status is /usage", tag(&s) == 9);
 }
 
 fn has_cmd(app: &tui_app::AppController, kind: borg_proto::Kind) -> bool {
@@ -1925,8 +1927,8 @@ fn pairing(st: &mut Stats) {
     rows := card.split("\n");
     check(st, "the card is the QR code with light modules as blocks", (rows.len() > 10) && rows[1].starts_with("███") && card.ends_with("borg-pair://v2/AAAA"));
     frame(&mut app, 1000);
-    qr := find_row(&app, "Scan with the Borg app") ?? 0;
-    check(st, "the card renders unwrapped", (qr != 0) && (row(&app, qr + 1).trim() == rows[1].trim()) && (cell_at(&app, col_of(&app, qr + 1, "█"), qr + 1).fg == tui_term::GRAY));
+    qr := find_row(&app, "Scan with the Borg app") ?? 999;
+    check(st, "the card renders unwrapped", (qr != 999) && (row(&app, qr + 1).trim() == rows[1].trim()) && (cell_at(&app, col_of(&app, qr + 1, "█"), qr + 1).fg == tui_term::GRAY));
 }
 
 fn images(st: &mut Stats) {
@@ -1941,8 +1943,8 @@ fn images(st: &mut Stats) {
     im.text = "screenshot.png".bytes().copy();
     app.model.items.push(im);
     frame(&mut app, 1000);
-    check(st, "image card: header, tile rows, caption", row(&app, 0).starts_with("▌ IMAGE") && (row(&app, 1).len() == 0) && (row(&app, 9) == "  [image 320×160] screenshot.png") && (cell_at(&app, 0, 0).fg == tui_term::LIGHT_CYAN));
-    check(st, "image slot recorded for protocol emission", (app.model.image_slots.len() == 1) && (app.model.image_slots[0].x == 2) && (app.model.image_slots[0].y == 1) && (app.model.image_slots[0].cols == 32) && (app.model.image_slots[0].rows == 8));
+    check(st, "image: tile rows then caption, no heading", (row(&app, 0).len() == 0) && (row(&app, 7).len() == 0) && (row(&app, 8) == "  screenshot.png") && (cell_at(&app, 2, 8).fg == tui_term::DARK_GRAY));
+    check(st, "image slot recorded for protocol emission", (app.model.image_slots.len() == 1) && (app.model.image_slots[0].x == 2) && (app.model.image_slots[0].y == 0) && (app.model.image_slots[0].cols == 32) && (app.model.image_slots[0].rows == 8));
     check(st, "undecodable bytes emit nothing", tui_widgets::image_escape("not an image", .Kitty, 10, 5).len() == 0);
 }
 
@@ -2716,11 +2718,152 @@ fn turn_state_sync_never_shows_ready_while_streaming(st: &mut Stats) {
     rt.model.items.push(it_edit);
     rt.model.items.push(it_fail);
     rt.model.run_views.push(tui_widgets::RunUi { block_id: 910, expanded: true, scroll: 0, follow: true });
+    rt.model.settings.values.diff_expansion = 0;
     frame(&mut rt, 2000);
     check(st, "read card strips File prefix, keeps line range, shows line count", find_row(&rt, "Read       src/engine_ui_canvas.grl:100-180").is_some() && find_row(&rt, "81 lines").is_some());
     check(st, "search card shows pattern and match count outcome", find_row(&rt, "\"draw_field_hud\" in src/").is_some() && find_row(&rt, "7 matches").is_some());
-    check(st, "edit card shows +3 -1 outcome and inline diff preview", find_row(&rt, "+3 -1").is_some() && find_row(&rt, "− old").is_some() && find_row(&rt, "+ a").is_some());
+    check(st, "edit card shows +3 -1 outcome and inline diff preview", find_row(&rt, "+3 -1").is_some() && find_row(&rt, "1│ old").is_some() && find_row(&rt, "3│ c").is_some());
     check(st, "failed exec card derives exit 1 outcome from exit_code", find_row(&rt, "bun test").is_some() && find_row(&rt, "exit 1").is_some());
+    // Image reads display Viewed with no :1 range and no line count.
+    mut iv := scenario(100, 30);
+    iv.model.items.clear();
+    iv.model.items.push(tui_widgets::Item::tool(920, "read", ".work/taa_harness/zoom.png:1\noutcome: 1 line", tui_widgets::TOOL_SUCCEEDED));
+    frame(&mut iv, 2100);
+    check(st, "image read renders as Viewed without :1 or line count", find_row(&iv, "Viewed").is_some() && find_row(&iv, ".work/taa_harness/zoom.png").is_some() && find_row(&iv, "zoom.png:1").is_none() && find_row(&iv, "1 line").is_none());
+}
+
+fn encode_cached_user_block(text: &[u8]) -> u8[] {
+    mut b := borg_proto::Builder::new();
+    s := b.root(1, 1) ?? panic("rb");
+    r := borg_proto::RenderBlockBuilder { s: s };
+    n := r.init_system_notice(&mut b) ?? panic("sn");
+    n.set_code(&mut b, "user_prompt") ?? panic("code");
+    n.set_text(&mut b, text) ?? panic("text");
+    mut out := b.bytes().copy();
+    words := ((out.len() - 8) / 8).u32();
+    out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0;
+    out[4] = (words & 255).u8();
+    out[5] = ((words >> 8) & 255).u8();
+    out[6] = ((words >> 16) & 255).u8();
+    out[7] = ((words >> 24) & 255).u8();
+    return out;
+}
+
+fn scroll_perf_kitty_cache_and_lazy_resume(st: &mut Stats) {
+    // 1. Hovering an entry must not invalidate render_key (no full transcript rebuild on hover).
+    mut hv := lines_app();
+    frame(&mut hv, 1000);
+    key0 := hv.model.render_key;
+    hv.handle_event(mouse(.Moved, .None, 4, 2));
+    frame(&mut hv, 1016);
+    check(st, "hovering transcript entry keeps render_key intact", (hv.model.hovered_entry != tui_render::NO_INDEX) && (hv.model.render_key == key0));
+
+    // 2. Kitty images transmit once (a=t,i=1) and subsequent scroll frames only emit tiny a=p placements.
+    mut kapp := tui_app::AppController::new(80, 20);
+    kapp.img_proto = .Kitty;
+    png1 := u8[137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,2,0,0,0,144,119,83,222,0,0,0,12,73,68,65,84,120,156,99,248,207,192,0,0,3,1,1,0,201,254,146,239,0,0,0,0,73,69,78,68,174,66,96,130];
+    bid := u8[9; 32];
+    kapp.blob_cache.push(tui_app::BlobEntry { blob_id: bid.copy(), data: png1 });
+    for i in 12 {
+        kapp.model.items.push(tui_widgets::Item::message(.User, i + 1, "padding line"));
+    }
+    mut kim := tui_widgets::Item::new(.Image, 50);
+    kim.img_w = 800;
+    kim.img_h = 800;
+    kim.ref_id = bid;
+    kim.text = "shot.png".bytes().copy();
+    kapp.model.items.push(kim);
+    kapp.model.items.push(tui_widgets::Item::message(.Assistant, 60, "below image"));
+    out1 := frame(&mut kapp, 3000);
+    check(st, "first Kitty image frame transmits once (a=t) and places (a=p)", (kapp.img_cache.len() == 1) && out1.find("\x1b_Ga=t,").is_some() && out1.find("\x1b_Ga=p,i=1,").is_some());
+    kapp.state.scroll_up(2);
+    out2 := frame(&mut kapp, 3016);
+    check(st, "scrolling a cached Kitty image reuses uploaded id via a=p without re-transmitting a=t", out2.find("\x1b_Ga=p,i=1,").is_some() && out2.find("\x1b_Ga=t,").is_none());
+
+    // 3. Lazy loading on resume: hydrating 150 cached blocks loads only the last 60 initially,
+    // seeds composer history from older blocks too, and pages older blocks in when scrolled near top.
+    mut lz := tui_app::AppController::new(90, 24);
+    mut cached := tui_app::CachedBlock[];
+    for i in 150 {
+        mut msg := "prompt ".bytes().copy();
+        tui_term::push_dec(&mut msg, i + 1);
+        cached.push(tui_app::CachedBlock { block_id: i + 1, bytes: encode_cached_user_block(&msg) });
+    }
+    loaded := lz.hydrate_cached_blocks(cached);
+    check(st, "lazy resume hydrates only the initial tail window", (loaded == tui_app::INITIAL_HISTORY_BLOCKS) && (lz.model.items.len() == tui_app::INITIAL_HISTORY_BLOCKS) && (lz.older_blocks.len() == 90));
+    mut has_oldest_hist := false;
+    for h in &lz.state.composer.history {
+        if h == "prompt 1" {
+            has_oldest_hist = true;
+        }
+    }
+    check(st, "lazy resume still seeds composer history from unloaded older blocks", has_oldest_hist);
+    frame(&mut lz, 4000);
+    max1 := lz.state.viewport.max_scroll();
+    lz.state.scroll_up(max1);
+    scroll_before := lz.state.viewport.scroll;
+    frame(&mut lz, 4016);
+    check(st, "scrolling near top pages in older history and preserves distance from bottom", (lz.model.items.len() == tui_app::INITIAL_HISTORY_BLOCKS + tui_app::HISTORY_PAGE_BLOCKS) && (lz.older_blocks.len() == 30) && (lz.state.viewport.scroll == scroll_before));
+    lz.open_find();
+    check(st, "open_find loads all remaining older history", (lz.older_blocks.len() == 0) && (lz.model.items.len() == 150));
+}
+
+const USAGE_FETCH_REPLY: string = "{\"lanes\": [{\"lane\": \"claude\", \"label\": \"Claude\", \"strategy\": \"headroom\", \"accounts\": [{\"kind\": \"subscription\", \"name\": \"default\", \"active\": true}, {\"kind\": \"subscription\", \"name\": \"work\", \"active\": false, \"usage\": {\"windows\": [{\"label\": \"5-hour\", \"used_percent\": 90}]}}]}, {\"lane\": \"google\", \"label\": \"Gemini\", \"accounts\": [], \"usage\": {\"windows\": [{\"label\": \"Gemini · Weekly\", \"used_percent\": 47}]}}, {\"lane\": \"mistral-vibe\", \"label\": \"Mistral Vibe\", \"accounts\": [{\"kind\": \"subscription\", \"name\": \"me\", \"active\": true, \"usage\": {\"plan\": \"pro\", \"detail\": \"Mistral Vibe does not publish quota windows\"}}]}], \"report\": {\"lane\": \"claude\", \"label\": \"Claude\", \"billing\": \"subscription\", \"account\": \"default\", \"plan\": \"max\", \"available\": \"available\", \"windows\": [{\"label\": \"5-hour\", \"used_percent\": 38, \"resets_at_ms\": 0}, {\"label\": \"Weekly · Opus\", \"used_percent\": 5, \"resets_at_ms\": 0}], \"banked\": [{\"id\": \"g1\", \"program\": \"cedar_ember\", \"label\": \"Banked reset\", \"resets_left\": 2, \"expires_at_ms\": 0, \"clears\": [\"5-hour\"], \"usable_now\": true, \"reason\": \"\"}], \"banked_count\": 2, \"usable_count\": 2, \"next_expires_at_ms\": 0, \"extra_usage_available\": true, \"detail\": \"\", \"stale\": false, \"stale_error\": \"\", \"last_known_ms\": 0, \"error\": \"\", \"unsupported\": false, \"session\": {\"calls\": 3, \"uncached_input\": 1234567, \"cached_input\": 10, \"cache_write\": 0, \"output\": 42, \"reasoning\": 0, \"processed\": 1234619}}}";
+const USAGE_REDEEM_REPLY: string = "{\"lanes\": [{\"lane\": \"claude\", \"label\": \"Claude\", \"strategy\": \"headroom\", \"accounts\": [{\"kind\": \"subscription\", \"name\": \"default\", \"active\": true}, {\"kind\": \"subscription\", \"name\": \"work\", \"active\": false, \"usage\": {\"windows\": [{\"label\": \"5-hour\", \"used_percent\": 90}]}}]}, {\"lane\": \"google\", \"label\": \"Gemini\", \"accounts\": [], \"usage\": {\"windows\": [{\"label\": \"Gemini · Weekly\", \"used_percent\": 47}]}}, {\"lane\": \"mistral-vibe\", \"label\": \"Mistral Vibe\", \"accounts\": [{\"kind\": \"subscription\", \"name\": \"me\", \"active\": true, \"usage\": {\"plan\": \"pro\", \"detail\": \"Mistral Vibe does not publish quota windows\"}}]}], \"redeem\": {\"ok\": true, \"outcome\": \"reset\", \"message\": \"Claude reset the 5-hour limit; 1 left.\"}, \"report\": {\"lane\": \"claude\", \"label\": \"Claude\", \"billing\": \"subscription\", \"account\": \"default\", \"plan\": \"max\", \"available\": \"available\", \"windows\": [{\"label\": \"5-hour\", \"used_percent\": 38, \"resets_at_ms\": 0}, {\"label\": \"Weekly · Opus\", \"used_percent\": 5, \"resets_at_ms\": 0}], \"banked\": [{\"id\": \"g1\", \"program\": \"cedar_ember\", \"label\": \"Banked reset\", \"resets_left\": 2, \"expires_at_ms\": 0, \"clears\": [\"5-hour\"], \"usable_now\": true, \"reason\": \"\"}], \"banked_count\": 2, \"usable_count\": 2, \"next_expires_at_ms\": 0, \"extra_usage_available\": true, \"detail\": \"\", \"stale\": false, \"stale_error\": \"\", \"last_known_ms\": 0, \"error\": \"\", \"unsupported\": false, \"session\": {\"calls\": 3, \"uncached_input\": 1234567, \"cached_input\": 10, \"cache_write\": 0, \"output\": 42, \"reasoning\": 0, \"processed\": 1234619}}}";
+
+fn card_text(app: &tui_app::AppController) -> u8[] {
+    if app.model.items.len() == 0 {
+        return u8[];
+    }
+    return app.model.items[app.model.items.len() - 1].text.copy();
+}
+
+// `/usage` and `/status` are a usage card (not the providers screen), and `/usage reset` spends a
+// banked reset only after an explicit confirm.
+fn usage_and_resets(st: &mut Stats) {
+    // 2026-12-09 12:00 UTC, a Wednesday.
+    now: u64 = 1796817600000;
+    check(st, "usage bar shows what is left in 20 cells", tui_settings::usage_bar(38) == "[████████████░░░░░░░░] 62% left");
+    check(st, "reset text: hours and minutes, local clock", tui_settings::reset_text(now + 11520000, now, 3600) == "in 3h 12m (today 16:12)");
+    check(st, "reset text: days, weekday within the week", tui_settings::reset_text(now + 4 * 86400000 + 3 * 3600000, now, 0) == "in 4d 3h (Sun 15:00)");
+    check(st, "reset text: due now", tui_settings::reset_text(now - 60000, now, 0) == "now (today 11:59)");
+    check(st, "local when: yesterday, tomorrow, dates", (tui_settings::local_when(now - 86400000, now, 0) == "yesterday 12:00") && (tui_settings::local_when(now + 86400000, now, 0) == "tomorrow 12:00") && (tui_settings::local_when(now + 20 * 86400000, now, 0) == "29 Dec") && (tui_settings::local_when(now + 364 * 86400000, now, 0) == "8 Dec 2027"));
+    check(st, "counts carry thousands separators", (tui_settings::fmt_count(1234567) == "1,234,567") && (tui_settings::fmt_count(999) == "999"));
+
+    mut app := connected_app(100, 40);
+    app.model.header.provider = "claude".bytes().copy();
+    app.run_slash("/status");
+    check(st, "/status asks for a usage report on the focused provider", (tag(&app) != 9) && (param(&app, "usage.fetch", "provider") == "claude") && (param(&app, "usage.fetch", "report") == "true") && (app.model.notice == "Loading usage…"));
+    app.run_slash("/usage");
+    check(st, "a second /usage waits for the first", (count_calls(&app, "usage.fetch") == 1) && (app.model.notice == "Usage is still loading"));
+    answer(&mut app, "usage.fetch", USAGE_FETCH_REPLY);
+    card := card_text(&app);
+    check(st, "usage card: limits, plan, bars, banked resets",
+        card.starts_with("Usage\nAccount limits · Claude\n  Plan             Max\n  5-hour           [████████████░░░░░░░░] 62% left\n  Weekly · Opus    [███████████████████░] 95% left")
+        && card.find("  Extra usage      Available after plan limits.").is_some()
+        && card.find("  Banked resets    2 available · clears 5-hour\n                   • Banked reset · 2 left\n                   Run /usage reset").is_some());
+    check(st, "usage card: other logins and session counts", card.find("Other logins\n  work             5-hour 10%").is_some() && card.find("  Calls            3\n  Uncached input   1,234,567").is_some() && card.find("  Processed tokens 1,234,619").is_some());
+    gem := &app.model.settings.values.lanes[tui_settings::LANE_GEMINI];
+    check(st, "Gemini quota without logins is a read-only agy row", (gem.accounts.len() == 1) && (gem.accounts[0].name == "agy") && gem.accounts[0].active && (tui_settings::capacity(&gem.accounts[0]) == "Gemini · Weekly 53%"));
+    vibe := &app.model.settings.values.lanes[tui_settings::LANE_MISTRAL_VIBE];
+    check(st, "Mistral Vibe's plan is reported, not \"no quota\"", tui_settings::capacity(&vibe.accounts[0]) == "Pro plan · Mistral Vibe does not publish quota windows");
+
+    app.run_slash("/usage nonsense");
+    check(st, "an unknown provider is named", app.model.notice == "Unknown provider \"nonsense\". Try /usage codex, /usage claude or /usage gemini.");
+    app.run_slash("/usage reset agy");
+    check(st, "Gemini has no banked resets", (count_calls(&app, "usage.fetch") == 1) && app.model.notice.starts_with("Google Gemini / Antigravity does not offer redeemable banked resets"));
+    app.run_slash("/usage reset confirm");
+    check(st, "confirm needs a prepared reset", (count_calls(&app, "usage.redeem_reset") == 0) && (app.model.notice == "Run /usage reset first to inspect available banked resets."));
+    app.run_slash("/usage reset claude work");
+    check(st, "/usage reset LANE ACCOUNT previews that login", (param(&app, "usage.fetch", "lane") == "claude") && (param(&app, "usage.fetch", "account") == "work"));
+    answer(&mut app, "usage.fetch", USAGE_FETCH_REPLY);
+    check(st, "the preview names the reset to spend", card_text(&app).find("  Next to redeem   Banked reset").is_some() && app.reset_pending.is_some() && (app.model.notice == "Run /usage reset confirm to redeem, or /usage reset cancel."));
+    app.run_slash("/usage reset confirm");
+    check(st, "confirm redeems the previewed grant", (param(&app, "usage.redeem_reset", "grant_id") == "g1") && (param(&app, "usage.redeem_reset", "program") == "cedar_ember") && app.reset_pending.is_none());
+    answer(&mut app, "usage.redeem_reset", USAGE_REDEEM_REPLY);
+    check(st, "the redeem result is the provider's", card_text(&app).starts_with("Banked reset\nClaude · default\n  Result           Claude reset the 5-hour limit; 1 left.") && (app.model.notice == "Claude reset the 5-hour limit; 1 left.") && !app.model.notice_warn);
+    app.run_slash("/usage reset cancel");
+    check(st, "cancel with nothing pending says so", app.model.notice == "No banked reset is waiting for confirmation.");
 }
 
 fn main() -> u64 {
@@ -2757,6 +2900,8 @@ fn main() -> u64 {
     composer_wrap_drag_history_drafts(&mut st);
     goal_ui_controls(&mut st);
     turn_state_sync_never_shows_ready_while_streaming(&mut st);
+    scroll_perf_kitty_cache_and_lazy_resume(&mut st);
+    usage_and_resets(&mut st);
     println(f"tui_app_test: {st.passed} passed, {st.failed} failed");
     if st.failed != 0 {
         return 1;

@@ -55,7 +55,9 @@ pub enum RenderEntryKind: u8 {
     Error = 9,
     AgentMsg = 10,
     PeerMsg = 11,
-    UserNotice = 12
+    UserNotice = 12,
+    // Rows a terminal image is drawn over (`status` of them), then its caption (`text`) if any.
+    Image = 13
 }
 
 // One tool call. `lang` names the body view: `diff[:ext]`, `json`, `command`, `text`,
@@ -71,6 +73,8 @@ pub struct ToolCallView {
     pub started_ms: u64,
     pub ended_ms: u64,
     pub expanded: bool,
+    // A collapsed diff still shows its capped inline preview (the `diff_expansion` setting).
+    pub preview: bool,
     // TOOL_KIND_*: subagent, watch and peer calls carry their identity colour (OG).
     pub kind: u8
 }
@@ -82,7 +86,7 @@ pub const TOOL_KIND_PEER: u8 = 3;
 
 impl ToolCallView {
     pub fn new(name: &[u8], detail: &[u8], lang: &[u8], body: &[u8]) -> ToolCallView {
-        return ToolCallView { name: name.copy(), detail: detail.copy(), outcome: u8[], lang: lang.copy(), body: body.copy(), output: u8[], status: TOOL_SUCCEEDED, started_ms: 0, ended_ms: 0, expanded: false, kind: TOOL_KIND_PLAIN };
+        return ToolCallView { name: name.copy(), detail: detail.copy(), outcome: u8[], lang: lang.copy(), body: body.copy(), output: u8[], status: TOOL_SUCCEEDED, started_ms: 0, ended_ms: 0, expanded: false, preview: true, kind: TOOL_KIND_PLAIN };
     }
 }
 
@@ -665,10 +669,10 @@ pub fn tool_lifecycle_label(name: &[u8], complete: bool) -> u8[] {
         "Update" | "Updated" | "Updating" => { run_form = "Updating"; done_form = "Updated"; },
         "View" | "Viewed" | "Viewing" => { run_form = "Viewing"; done_form = "Viewed"; },
         "Find" | "Found" | "Finding" => { run_form = "Finding"; done_form = "Found"; },
-        "Wait" | "Waiting" => { run_form = "Waiting"; done_form = "Finished waiting"; },
+        "Wait" | "Waited" | "Waiting" => { run_form = "Waiting"; done_form = "Waited"; },
         "Send" | "Sent" | "Sending" => { run_form = "Sending"; done_form = "Sent"; },
         "Spawn" | "Spawned" | "Spawning" => { run_form = "Spawning"; done_form = "Spawned"; },
-        "Show" | "Shown" | "Showing" => { run_form = "Showing"; done_form = "Shown"; },
+        "Show" | "Showed" | "Shown" | "Showing" => { run_form = "Showing"; done_form = "Showed"; },
         "Watch" | "Watched" | "Watching" => { run_form = "Watching"; done_form = "Watched"; },
         "Stop" | "Stopped" | "Stopping" => { run_form = "Stopping"; done_form = "Stopped"; },
         "Cancel" | "Cancelled" | "Cancelling" => { run_form = "Cancelling"; done_form = "Cancelled"; },
@@ -689,6 +693,13 @@ pub fn tool_lifecycle_label(name: &[u8], complete: bool) -> u8[] {
         "Get" | "Retrieved" | "Retrieving" => { run_form = "Retrieving"; done_form = "Retrieved"; },
         "Set" | "Setting" => { run_form = "Setting"; done_form = "Set"; },
         "Save" | "Saved" | "Saving" => { run_form = "Saving"; done_form = "Saved"; },
+        "Manage" | "Managed" | "Managing" => { run_form = "Managing"; done_form = "Managed"; },
+        "Define" | "Defined" | "Defining" => { run_form = "Defining"; done_form = "Defined"; },
+        "Ask" | "Asked" | "Asking" => { run_form = "Asking"; done_form = "Asked"; },
+        "Schedule" | "Scheduled" | "Scheduling" => { run_form = "Scheduling"; done_form = "Scheduled"; },
+        "Invoke" | "Invoked" | "Invoking" => { run_form = "Invoking"; done_form = "Invoked"; },
+        "Call" | "Called" | "Calling" => { run_form = "Calling"; done_form = "Called"; },
+        "Use" | "Used" | "Using" => { run_form = "Using"; done_form = "Used"; },
         _ => {}
     }
     if run_form.len() != 0 {
@@ -1178,7 +1189,7 @@ fn view_rows(r: &mut Rows, idx: u64, lang: &[u8], src: &[u8], width: u64) {
     mut lines := tui_markdown::StyledLine[];
     mut infos := tui_markdown::LineInfo[];
     if (kind == "diff") || (kind == "patch") || (kind == "udiff") {
-        tui_markdown::highlight_diff_source_info(src, width, lang, &mut lines, &mut infos);
+        tui_markdown::compact_diff_lines(src, width, lang, &mut lines, &mut infos);
     } else if kind == "json" {
         if let Some(tree) = tui_markdown::json_tree_lines(src, width) {
             lines = tree;
@@ -1201,7 +1212,7 @@ fn view_rows(r: &mut Rows, idx: u64, lang: &[u8], src: &[u8], width: u64) {
 // once the call is expanded, its full view (diff, JSON tree, highlighted file, plain command
 // output, diagnostics) followed by its output.
 fn tool_body(idx: u64, t: &ToolCallView, width: u64, r: &mut Rows) {
-    diff := is_diff_lang(&t.lang);
+    diff := is_diff_lang(&t.lang) && t.preview;
     if !t.expanded && !diff {
         return;
     }
@@ -1255,8 +1266,10 @@ fn render_solo_tool(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions
     }
     o.push(head, hm);
     mut body := Rows { lines: tui_markdown::StyledLine[], meta: LineMeta[] };
-    tool_body(idx, t, (w - w.min(4)).max(1), &mut body);
-    gutter := tui_markdown::StyledSpan[span("  │ ", tui_term::fg(tui_term::DARK_GRAY))];
+    // A diff carries its own compact number gutter, so it skips the containment rail (OG).
+    rail: &[u8] = if is_diff_lang(&t.lang) { "  " } else { "  │ " };
+    tool_body(idx, t, (w - w.min(tui_term::text_width(rail))).max(1), &mut body);
+    gutter := tui_markdown::StyledSpan[span(rail, tui_term::fg(tui_term::DARK_GRAY))];
     for k in body.lines.len() {
         mut m := body.meta[k];
         l := prefix_row(&gutter, &body.lines[k], &mut m);
@@ -1373,15 +1386,19 @@ fn render_solo_message(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOpti
 fn verb_summary(entries: &RenderEntry[], a: u64, b: u64) -> u8[] {
     mut names := u8[][];
     for k in a..b {
-        n := if entries[k].kind == .Thinking {
+        mut n := if entries[k].kind == .Thinking {
             (if entries[k].running { "Reasoning" } else { "Reasoned" }).bytes().copy()
         } else if entries[k].kind == .UserNotice {
             "Noted".bytes().copy()
         } else if is_message_row(&entries[k]) {
             "Messaged".bytes().copy()
         } else {
-            capitalize_first(&entries[k].tool.name)
+            complete := !tool_running(&entries[k].tool) && (entries[k].tool.status != TOOL_BACKGROUND);
+            tool_lifecycle_label(&entries[k].tool.name, complete)
         };
+        if n.ends_with("…") {
+            n = n[0..n.len() - 3].copy();
+        }
         mut seen := false;
         for x in &names {
             if x == n {
@@ -1688,6 +1705,54 @@ fn card_text(o: &mut Out, idx: u64, text: &[u8], width: u64, style: tui_term::St
     }
 }
 
+// A notice or error is an activity row (OG): `  HH:MM  text`, gray, or red for an error, which
+// leads with its code in words (`Turn failed: …`).
+fn notice_rows(o: &mut Out, idx: u64, e: &RenderEntry, width: u64) {
+    mut lead := spaces(2);
+    if e.time.len() != 0 {
+        lead.append(&e.time);
+        lead.append("  ");
+    }
+    mut color := tui_term::GRAY;
+    mut text := u8[];
+    if e.kind == .Error {
+        color = tui_term::LIGHT_RED;
+        if e.label.len() != 0 {
+            for k, b in &e.label {
+                text.push(if b == 95 { 32u8 } else if (k == 0) && (b >= 97) && (b <= 122) { b - 32 } else { b });
+            }
+            text.append(": ");
+        }
+    }
+    text.append(&e.text);
+    first := tui_markdown::StyledSpan[span(&lead, tui_term::fg(tui_term::DARK_GRAY))];
+    cont := tui_markdown::StyledSpan[span(&spaces(tui_term::text_width(&lead)), tui_term::PLAIN)];
+    for k, l in &line_ranges_of(&text) {
+        mut rows := tui_markdown::StyledLine[];
+        tui_markdown::wrap_spans(&tui_markdown::StyledSpan[span(l, tui_term::fg(color))], width, if k == 0 { &first } else { &cont }, &cont, tui_term::RESET, true, &mut rows);
+        for j, r in &rows {
+            mut m := text_meta(idx, r);
+            m.content_start = tui_term::text_width(&lead);
+            m.is_wrapped_cont = j > 0;
+            o.push(tui_markdown::StyledLine { spans: tui_markdown_copy(&r.spans), fill: r.fill }, m);
+        }
+    }
+}
+
+// An image: the rows its tile is drawn over, straight under the previous entry, then its caption.
+fn render_image(o: &mut Out, idx: u64, e: &RenderEntry, width: u64) {
+    start := o.lines.len();
+    for _ in e.status.u64() {
+        l := line_of(tui_markdown::StyledSpan[]);
+        m := text_meta(idx, &l);
+        o.push(l, m);
+    }
+    if e.text.len() != 0 {
+        card_text(o, idx, &e.text, width, tui_term::fg(tui_term::DARK_GRAY));
+    }
+    o.rows.push(RowRange { entry_idx: idx, start: start, end: o.lines.len() });
+}
+
 fn plan_rows(o: &mut Out, idx: u64, e: &RenderEntry, width: u64) {
     n := e.steps.len();
     mut first: u64 = 0;
@@ -1858,20 +1923,7 @@ fn render_card(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
         o.push(l, m);
         card_text(o, idx, &e.text, w, tui_term::fg(accent));
     } else {
-        mut accent := tui_term::LIGHT_CYAN;
-        mut title := e.label.copy();
-        if e.kind == .Error {
-            accent = tui_term::LIGHT_RED;
-            if title.len() == 0 {
-                title.append("ERROR");
-            }
-        } else if title.len() == 0 {
-            title.append("NOTICE");
-        }
-        l := card_header(accent, &title.to_upper(), &meta);
-        m := text_meta(idx, &l);
-        o.push(l, m);
-        card_text(o, idx, &e.text, w, tui_term::fg(tui_term::GRAY));
+        notice_rows(o, idx, e, w);
     }
     if opts.hovered_entry == idx {
         for k in start..o.lines.len() {
@@ -1920,6 +1972,8 @@ pub fn render_transcript(entries: &RenderEntry[], opts: &RenderOptions) -> Rende
         }
         if (e.kind == .User) || (e.kind == .Assistant) {
             render_message(&mut o, i, e, &op);
+        } else if e.kind == .Image {
+            render_image(&mut o, i, e, w);
         } else if e.kind == .Thinking {
             render_thinking(&mut o, i, e, &op);
         } else {

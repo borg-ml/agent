@@ -732,6 +732,26 @@ static void test_tty(void) {
     CHECK(WIFEXITED(ks) && WEXITSTATUS(ks) == 0);
     tcgetattr(slave, &after);
     CHECK(after.c_lflag == before.c_lflag);
+
+    /* SIGABRT while raw restores cooked mode AND writes registered exit cleanup + resume command. */
+    fcntl(master, F_SETFL, O_NONBLOCK);
+    kid = fork();
+    if (kid == 0) {
+        BorgTty *k;
+        if (borg_tty_enter_raw(slave, &k)) _exit(3);
+        const char *seq = "\x1b[?1049l";
+        const char *note = "\nCopy and paste the line below to resume:\nborg resume 01950000-0000-7000-8000-000000000001\n";
+        if (borg_tty_set_exit_cleanup(seq, strlen(seq), note, strlen(note))) _exit(4);
+        abort();
+    }
+    waitpid(kid, &ks, 0);
+    CHECK(WIFSIGNALED(ks) && WTERMSIG(ks) == SIGABRT);
+    tcgetattr(slave, &after);
+    CHECK(after.c_lflag == before.c_lflag);
+    char pty_out[512];
+    drain_until(master, pty_out, sizeof pty_out, "borg resume 01950000-0000-7000-8000-000000000001", 2000);
+    CHECK(strstr(pty_out, "\x1b[?1049l") != NULL);
+    CHECK(strstr(pty_out, "borg resume 01950000-0000-7000-8000-000000000001") != NULL);
     close(slave);
     close(master);
 }

@@ -179,15 +179,56 @@ static const int k_tty_signals[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGTSTP,
 static pthread_mutex_t g_tty_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile sig_atomic_t g_raw_active;
 static int g_raw_fd = -1;
+static int g_cleanup_fd = -1;
 static struct termios g_saved_termios, g_raw_termios;
 static struct sigaction g_tty_old[TTY_NSIG];
 static int g_tty_installed[TTY_NSIG];
 static pthread_once_t g_tty_atexit_once = PTHREAD_ONCE_INIT;
 
+#define TTY_EXIT_SEQ_CAP 256
+#define TTY_EXIT_NOTICE_CAP 512
+static char g_exit_seq[TTY_EXIT_SEQ_CAP];
+static volatile sig_atomic_t g_exit_seq_len;
+static char g_exit_notice[TTY_EXIT_NOTICE_CAP];
+static volatile sig_atomic_t g_exit_notice_len;
+
+/* Async-signal-safe best-effort write loop. */
+static void tty_write_raw_fd(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w > 0) {
+            off += (size_t)w;
+        } else if (w < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+static void tty_restore_termios_only(void) {
+    if (g_raw_active) {
+        g_raw_active = 0;
+        (void)tcsetattr(g_raw_fd, TCSANOW, &g_saved_termios);
+    }
+}
+
 static void tty_restore_now(void) {
     if (g_raw_active) {
         g_raw_active = 0;
         (void)tcsetattr(g_raw_fd, TCSANOW, &g_saved_termios);
+        int out_fd = g_cleanup_fd >= 0 ? g_cleanup_fd : g_raw_fd;
+        sig_atomic_t slen = g_exit_seq_len;
+        sig_atomic_t nlen = g_exit_notice_len;
+        g_exit_seq_len = 0;
+        g_exit_notice_len = 0;
+        if (out_fd >= 0) {
+            if (slen > 0 && slen <= TTY_EXIT_SEQ_CAP)
+                tty_write_raw_fd(out_fd, g_exit_seq, (size_t)slen);
+            if (nlen > 0 && nlen <= TTY_EXIT_NOTICE_CAP)
+                tty_write_raw_fd(out_fd, g_exit_notice, (size_t)nlen);
+        }
     }
 }
 
@@ -214,7 +255,7 @@ static void tty_signal_handler(int sig, siginfo_t *info, void *ctx) {
                                             : (old->sa_handler != SIG_DFL && old->sa_handler != SIG_IGN);
     if (sig == SIGTSTP && !user) {
         int was_raw = g_raw_active;
-        tty_restore_now();
+        tty_restore_termios_only();
         struct sigaction dfl, mine;
         memset(&dfl, 0, sizeof dfl);
         dfl.sa_handler = SIG_DFL;
@@ -302,7 +343,8 @@ int borg_tty_enter_raw(BorgFd fd, BorgTty **out_handle) {
     g_saved_termios = saved;
     g_raw_termios = raw;
     g_raw_fd = f;
-    if ((rc = tty_install_handlers())) { g_raw_fd = -1; goto out; }
+    g_cleanup_fd = (f == STDIN_FILENO && isatty(STDOUT_FILENO)) ? STDOUT_FILENO : f;
+    if ((rc = tty_install_handlers())) { g_raw_fd = -1; g_cleanup_fd = -1; goto out; }
     g_raw_active = 1;
     if (tcsetattr(f, TCSANOW, &raw)) {
         rc = neg_errno();
@@ -330,14 +372,33 @@ int borg_tty_leave_raw(BorgTty *handle) {
         sigfillset(&all);
         pthread_sigmask(SIG_BLOCK, &all, &old);
         g_raw_active = 0;
+        g_exit_seq_len = 0;
+        g_exit_notice_len = 0;
         if (tcsetattr(g_raw_fd, TCSANOW, &g_saved_termios)) rc = neg_errno();
         tty_uninstall_handlers();
         g_raw_fd = -1;
+        g_cleanup_fd = -1;
         pthread_sigmask(SIG_SETMASK, &old, NULL);
     }
     pthread_mutex_unlock(&g_tty_lock);
     if (!rc) free(handle);
     return rc;
+}
+
+int borg_tty_set_exit_cleanup(const void *seq, size_t seq_len,
+                              const void *notice, size_t notice_len) {
+    if ((seq_len > 0 && !seq) || (notice_len > 0 && !notice)) return -EINVAL;
+    if (seq_len > TTY_EXIT_SEQ_CAP) seq_len = TTY_EXIT_SEQ_CAP;
+    if (notice_len > TTY_EXIT_NOTICE_CAP) notice_len = TTY_EXIT_NOTICE_CAP;
+    pthread_mutex_lock(&g_tty_lock);
+    g_exit_seq_len = 0;
+    g_exit_notice_len = 0;
+    if (seq_len > 0) memcpy(g_exit_seq, seq, seq_len);
+    if (notice_len > 0) memcpy(g_exit_notice, notice, notice_len);
+    g_exit_seq_len = (sig_atomic_t)seq_len;
+    g_exit_notice_len = (sig_atomic_t)notice_len;
+    pthread_mutex_unlock(&g_tty_lock);
+    return 0;
 }
 
 int borg_tty_size(BorgFd fd, uint32_t *out_cols, uint32_t *out_rows, uint32_t *out_px_w,

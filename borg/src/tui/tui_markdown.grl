@@ -1484,10 +1484,6 @@ pub fn highlight_diff_source(src: &[u8], width: u64, lang_hint: &[u8], out: &mut
     diff_rows(src, width, lang_hint, out, &mut infos);
 }
 
-pub fn highlight_diff_source_info(src: &[u8], width: u64, lang_hint: &[u8], out: &mut StyledLine[], infos: &mut LineInfo[]) {
-    diff_rows(src, width, lang_hint, out, infos);
-}
-
 // True when `highlight_diff_source` at `width` draws side-by-side panes.
 pub fn diff_is_split(src: &[u8], width: u64) -> bool {
     lines := line_ranges(src);
@@ -1516,24 +1512,24 @@ fn diff_rows(src: &[u8], width: u64, lang_hint: &[u8], out: &mut StyledLine[], i
     }
 }
 
-// A unified diff. `wrap` (the detail view) also shows the file paths that name each file.
-pub fn unified_diff_lines(src: &[u8], width: u64, lang_hint: &[u8], wrap: bool, out: &mut StyledLine[], infos: &mut LineInfo[]) {
-    unified_diff_rows(src, width.max(1), hint_lang(lang_hint), wrap, out, infos);
+// OG's compact tool diff (`tool_detail_lines` without the expanded gutter): one line-number column
+// exactly as wide as the largest number — the destination line, or the source line of a deletion —
+// then `│ `, rows tinted green/red and wraps continuing under `┊ `. Never split into panes.
+pub fn compact_diff_lines(src: &[u8], width: u64, lang_hint: &[u8], out: &mut StyledLine[], infos: &mut LineInfo[]) {
+    unified_diff_rows(src, width.max(1), hint_lang(lang_hint), true, out, infos);
 }
 
-fn path_row(path: &[u8], width: u64, wrap: bool, out: &mut StyledLine[], infos: &mut LineInfo[]) {
-    before := out.len();
-    if wrap {
-        wrap_spans(&StyledSpan[span(path, tui_term::fg(tui_term::WHITE))], width, &StyledSpan[], &StyledSpan[], tui_term::RESET, true, out);
-    } else {
-        out.push(StyledLine { spans: StyledSpan[span(&pad_cells(path, width), tui_term::fg(tui_term::DARK_GRAY))], fill: tui_term::RESET });
-    }
-    mark_rows(infos, before, out.len(), LINE_DIFF_HEADER, 0, 0);
+fn path_row(path: &[u8], width: u64, out: &mut StyledLine[], infos: &mut LineInfo[]) {
+    out.push(StyledLine { spans: StyledSpan[span(&pad_cells(path, width), tui_term::fg(tui_term::DARK_GRAY))], fill: tui_term::RESET });
+    infos.push(LineInfo { kind: LINE_DIFF_HEADER, cont: false, gutter: 0, divider: 0 });
 }
 
-fn unified_diff_rows(src: &[u8], width: u64, lang0: Lang, wrap: bool, out: &mut StyledLine[], infos: &mut LineInfo[]) {
+fn unified_diff_rows(src: &[u8], width: u64, lang0: Lang, compact: bool, out: &mut StyledLine[], infos: &mut LineInfo[]) {
     lines := line_ranges(src);
-    nw := diff_number_width(src, &lines).max(DIFF_NUMBER_WIDTH);
+    mut nw := diff_number_width(src, &lines);
+    if !compact {
+        nw = nw.max(DIFF_NUMBER_WIDTH);
+    }
     mut show_numbers := false;
     for r in &lines {
         if is_hunk(src[r.start..r.end]) {
@@ -1558,7 +1554,7 @@ fn unified_diff_rows(src: &[u8], width: u64, lang0: Lang, wrap: bool, out: &mut 
                 lang = l;
             }
             if out.len() > start {
-                path_row(&path, width, wrap, out, infos);
+                path_row(&path, width, out, infos);
             }
             continue;
         }
@@ -1566,9 +1562,6 @@ fn unified_diff_rows(src: &[u8], width: u64, lang0: Lang, wrap: bool, out: &mut 
             continue;
         }
         if let Some(path) = diff_file_path(raw) {
-            if wrap {
-                path_row(&path, width, true, out, infos);
-            }
             l := extension_lang(&path);
             if l != .Plain {
                 lang = l;
@@ -1588,7 +1581,7 @@ fn unified_diff_rows(src: &[u8], width: u64, lang0: Lang, wrap: bool, out: &mut 
             continue;
         }
         if raw.starts_with("---") || raw.starts_with("+++") {
-            path_row(raw, width, wrap, out, infos);
+            path_row(raw, width, out, infos);
             continue;
         }
         mut on := NO_LINE;
@@ -1630,7 +1623,13 @@ fn unified_diff_rows(src: &[u8], width: u64, lang0: Lang, wrap: bool, out: &mut 
         }
         mut prefix := u8[];
         mut cont := u8[];
-        if show_numbers {
+        if show_numbers && compact {
+            prefix = diff_number(if nn2 != NO_LINE { nn2 } else { on }, nw);
+            prefix.append("│ ");
+            cont = spaces(nw);
+            cont.append("┊ ");
+            marker_color = tui_term::DARK_GRAY;
+        } else if show_numbers {
             prefix = diff_number(on, nw);
             prefix.push(32);
             prefix.append(&diff_number(nn2, nw));
@@ -1640,8 +1639,10 @@ fn unified_diff_rows(src: &[u8], width: u64, lang0: Lang, wrap: bool, out: &mut 
         } else {
             cont.append("┊ ");
         }
-        prefix.append(marker);
-        prefix.push(32);
+        if !(show_numbers && compact) {
+            prefix.append(marker);
+            prefix.push(32);
+        }
         gutter_w := tui_term::text_width(&prefix);
         gutter := StyledSpan[span(&prefix, tui_term::Style { fg: marker_color, bg: bg, attrs: tui_term::ATTR_BOLD })];
         cont_spans := StyledSpan[span(&cont, tui_term::Style { fg: tui_term::DARK_GRAY, bg: bg, attrs: 0 })];

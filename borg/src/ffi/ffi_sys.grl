@@ -89,6 +89,7 @@ pub extern "C" lib "borg_sys" fn borg_csprng(buf: &mut [u8]) -> i32;
 // ---- TTY. `fd` BORG_FD_INVALID means stdin; `handle` 0 is allowed for borg_tty_winch_fd.
 pub extern "C" lib "borg_sys" fn borg_tty_enter_raw(fd: i64, out_handle: &mut PtrOut) -> i32;
 pub extern "C" lib "borg_sys" fn borg_tty_leave_raw(handle: u64) -> i32;
+pub extern "C" lib "borg_sys" fn borg_tty_set_exit_cleanup(seq: &[u8], notice: &[u8]) -> i32;
 pub extern "C" lib "borg_sys" fn borg_tty_size(
     fd: i64,
     out_cols: &mut U32Out,

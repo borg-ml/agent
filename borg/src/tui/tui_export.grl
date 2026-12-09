@@ -1203,6 +1203,18 @@ pub fn format_markdown(entries: &[tui_render::RenderEntry], meta: &ExportSession
                 out.append("> **Error:** ".bytes());
                 out.append(&body);
                 out.push(10);
+            },
+            .Image => {
+                if wrote_any {
+                    out.push(10);
+                }
+                wrote_any = true;
+                out.append("> **Image**".bytes());
+                if e.text.len() != 0 {
+                    out.append(": ".bytes());
+                    out.append(&maybe_sanitize(&e.text, opts.sanitize, home_dir));
+                }
+                out.push(10);
             }
         }
     }
@@ -1236,7 +1248,8 @@ fn kind_name(k: tui_render::RenderEntryKind) -> u8[] {
         .Error => { return "error".bytes().copy(); },
         .AgentMsg => { return "agent_message".bytes().copy(); },
         .PeerMsg => { return "peer_message".bytes().copy(); },
-        .UserNotice => { return "user_notice".bytes().copy(); }
+        .UserNotice => { return "user_notice".bytes().copy(); },
+        .Image => { return "image".bytes().copy(); }
     }
 }
 

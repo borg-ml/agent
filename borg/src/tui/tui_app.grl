@@ -686,8 +686,17 @@ fn object_text(v: &json::Value, key: &[u8]) -> u8[] {
 // unknown.
 fn lane_index(name: &[u8]) -> u64 {
     want := name.trim().to_lower();
-    if want == "codex" {
+    if (want == "codex") || (want == "gpt") || (want == "chatgpt") {
         return tui_settings::LANE_CODEX;
+    }
+    if want == "anthropic" {
+        return tui_settings::LANE_CLAUDE;
+    }
+    if (want == "agy") || (want == "antigravity") {
+        return tui_settings::LANE_GEMINI;
+    }
+    if want == "opencode-go" {
+        return tui_settings::LANE_OPENCODE;
     }
     if (want == "mistral") || (want == "vibe") || (want == "mistral_vibe") {
         return tui_settings::LANE_MISTRAL_VIBE;
@@ -773,7 +782,38 @@ fn account_view(a: &json::Value) -> tui_settings::AccountView {
     if (detail.len() == 0) && (status.len() != 0) && (status != "ready") && (status != "ok") {
         detail = status;
     }
-    usage := opt_bool(a, "usage") ?? (windows.len() != 0);
+    // Usage reported as an object (plan, detail or stale state with no windows) still counts.
+    reported := match a.get("usage") {
+        Some(x) => x.as_object().is_some(),
+        None => false
+    };
+    usage := opt_bool(a, "usage") ?? (reported || (windows.len() != 0));
+    mut plan := text_of(u, "plan");
+    if plan.len() == 0 {
+        plan = text_of(a, "plan");
+    }
+    stale_error := text_of(u, "stale_error");
+    mut usage_detail := text_of(u, "usage_detail");
+    if usage_detail.len() == 0 {
+        usage_detail = text_of(u, "detail");
+    }
+    if (usage_detail.len() == 0) && (windows.len() == 0) && (stale_error.len() != 0) {
+        usage_detail = "refresh failed: ".bytes().copy();
+        usage_detail.append(&stale_error);
+    }
+    if (windows.len() == 0) && (plan.len() != 0) {
+        mut with_plan := tui_settings::title_case(&plan).bytes().copy();
+        with_plan.append(" plan");
+        if usage_detail.len() != 0 {
+            with_plan.append(" · ");
+            with_plan.append(&usage_detail);
+        }
+        usage_detail = with_plan;
+    }
+    if (detail.len() == 0) && (windows.len() != 0) && (stale_error.len() != 0) {
+        detail = "last known · refresh failed: ".bytes().copy();
+        detail.append(&stale_error);
+    }
     banked_count := opt_u64(u, "banked_count") ?? banked.len();
     return tui_settings::AccountView {
         kind: kind,
@@ -781,7 +821,7 @@ fn account_view(a: &json::Value) -> tui_settings::AccountView {
         active: opt_bool(a, "active") ?? false,
         usage: usage,
         windows: windows,
-        usage_detail: text_of(u, "usage_detail"),
+        usage_detail: usage_detail,
         banked_count: banked_count,
         banked: banked,
         detail: detail
@@ -802,6 +842,22 @@ fn lane_view(l: &json::Value) -> tui_settings::LaneView {
             }
         },
         None => {}
+    }
+    // A lane without logins whose quota borgd reads from the vendor CLI (Gemini through `agy`)
+    // shows it as one read-only row.
+    if accounts.len() == 0 {
+        match l.get("usage") {
+            Some(u) => {
+                if u.as_object().is_some() {
+                    mut row := account_view(l);
+                    row.kind = .Subscription;
+                    row.name = "agy".bytes().copy();
+                    row.active = true;
+                    accounts.push(row);
+                }
+            },
+            None => {}
+        }
     }
     return tui_settings::LaneView { strategy: strategy_of(l) ?? tui_settings::STRATEGY_DRAIN, accounts: accounts };
 }
@@ -1107,6 +1163,349 @@ pub fn pairing_card(uri: &[u8]) -> u8[] {
     return out;
 }
 
+// ---- `/usage` cards ----
+
+// One `/usage` card line: `  <label padded to width> <value>`.
+fn usage_line(out: &mut u8[], width: u64, label: &[u8], value: &[u8]) {
+    out.append("\n  ");
+    out.append(label);
+    w := tui_term::text_width(label);
+    for _ in width.max(w) - w {
+        out.push(32);
+    }
+    out.push(32);
+    out.append(value);
+}
+
+fn json_items<a>(v: &a json::Value, key: &[u8]) -> &a json::Value[]? {
+    f := v.get(key) ?? return None;
+    return f.as_array();
+}
+
+// The quota windows of a report, each a bar and when it resets; `width` is the label column.
+fn usage_windows(out: &mut u8[], r: &json::Value, width: u64, now_ms: u64, offset_s: i64) {
+    let Some(items) = json_items(r, "windows") else {
+        return;
+    };
+    for w in items {
+        usage_line(out, width, &text_of(w, "label"), tui_settings::usage_bar(opt_u64(w, "used_percent") ?? 0).bytes());
+        at := opt_u64(w, "resets_at_ms") ?? 0;
+        if at != 0 {
+            mut when := "resets ".bytes().copy();
+            when.append(tui_settings::reset_text(at, now_ms, offset_s).bytes());
+            usage_line(out, width, "", &when);
+        }
+    }
+}
+
+// The label column: 16 characters, wider for a longer window label.
+fn usage_width(r: &json::Value) -> u64 {
+    mut width: u64 = 16;
+    if let Some(items) = json_items(r, "windows") {
+        for w in items {
+            width = width.max(tui_term::text_width(&text_of(w, "label")));
+        }
+    }
+    return width;
+}
+
+fn join_texts(items: &u8[][], sep: &str) -> u8[] {
+    mut out := u8[];
+    for i, t in items {
+        if i != 0 {
+            out.append(sep);
+        }
+        out.append(t);
+    }
+    return out;
+}
+
+// Banked resets: what every reset shares (clears, expiry) in the heading, then one bullet each.
+fn banked_lines(out: &mut u8[], r: &json::Value, hint: bool, now_ms: u64, offset_s: i64) {
+    empty := json::Value[];
+    resets := json_items(r, "banked") ?? &empty;
+    count := opt_u64(r, "banked_count") ?? resets.len().max(0);
+    mut shared_clears := u8[][];
+    mut shared_expiry := u8[];
+    if resets.len() != 0 {
+        shared_clears = opt_texts(&resets[0], "clears") ?? u8[][];
+        first_at := opt_u64(&resets[0], "expires_at_ms") ?? 0;
+        if first_at != 0 {
+            shared_expiry = tui_settings::local_when(first_at, now_ms, offset_s).bytes().copy();
+        }
+        for b in resets {
+            if join_texts(&(opt_texts(b, "clears") ?? u8[][]), "\n") != join_texts(&shared_clears, "\n") {
+                shared_clears = u8[][];
+            }
+            at := opt_u64(b, "expires_at_ms") ?? 0;
+            if (at == 0) || (tui_settings::local_when(at, now_ms, offset_s).bytes() != shared_expiry[..]) {
+                shared_expiry = u8[];
+            }
+        }
+    }
+    mut heading := u8[];
+    tui_term::push_dec(&mut heading, count);
+    heading.append(" available");
+    if shared_clears.len() != 0 {
+        heading.append(" · clears ");
+        heading.append(&join_texts(&shared_clears, " + "));
+    }
+    next := opt_u64(r, "next_expires_at_ms") ?? 0;
+    if shared_expiry.len() != 0 {
+        heading.append(" · expires ");
+        heading.append(&shared_expiry);
+    } else if next != 0 {
+        heading.append(" · next expires ");
+        heading.append(tui_settings::local_when(next, now_ms, offset_s).bytes());
+    }
+    usage_line(out, 16, "Banked resets", &heading);
+    for b in resets {
+        mut parts := u8[][];
+        parts.push(text_of(b, "label"));
+        left := opt_u64(b, "resets_left") ?? 1;
+        if left > 1 {
+            mut t := u8[];
+            tui_term::push_dec(&mut t, left);
+            t.append(" left");
+            parts.push(t);
+        }
+        clears := opt_texts(b, "clears") ?? u8[][];
+        if (shared_clears.len() == 0) && (clears.len() != 0) {
+            mut t := "clears ".bytes().copy();
+            t.append(&join_texts(&clears, " + "));
+            parts.push(t);
+        }
+        at := opt_u64(b, "expires_at_ms") ?? 0;
+        if (shared_expiry.len() == 0) && (at != 0) {
+            mut t := "expires ".bytes().copy();
+            t.append(tui_settings::local_when(at, now_ms, offset_s).bytes());
+            parts.push(t);
+        }
+        reason := text_of(b, "reason");
+        if reason.len() != 0 {
+            parts.push(reason);
+        }
+        mut bullet := "• ".bytes().copy();
+        bullet.append(&join_texts(&parts, " · "));
+        usage_line(out, 16, "", &bullet);
+    }
+    if hint {
+        usage_line(out, 16, "", "Run /usage reset or open Settings › Providers to redeem.");
+    }
+}
+
+// The `/usage` card for a `usage.fetch` report (v1's layout): account limits, other logins on
+// the lane from `view`, and the session's token counts.
+pub fn usage_card(r: &json::Value, view: &tui_settings::LaneView, now_ms: u64, offset_s: i64) -> u8[] {
+    lane := text_of(r, "lane");
+    label := text_of(r, "label");
+    width := usage_width(r);
+    has_windows := (json_items(r, "windows") ?? &json::Value[]).len() != 0;
+    error := text_of(r, "error");
+    stale := opt_bool(r, "stale") ?? false;
+    mut out := "Usage\nAccount limits · ".bytes().copy();
+    out.append(&label);
+    email := text_of(r, "email");
+    if email.len() != 0 {
+        mut e := email.copy();
+        e.append(" (configured)");
+        usage_line(&mut out, 16, "Email", &e);
+    }
+    if opt_bool(r, "unsupported") ?? false {
+        mut t := "Account limits are not exposed by ".bytes().copy();
+        t.append(&label);
+        t.push(46);
+        usage_line(&mut out, 16, "Unavailable", &t);
+    } else {
+        plan := text_of(r, "plan");
+        if plan.len() != 0 {
+            usage_line(&mut out, width, "Plan", tui_settings::title_case(&plan).bytes());
+        }
+        key_billed := (text_of(r, "billing") == "api_key") && ((lane == "claude") || (lane == "openai"));
+        if key_billed {
+            usage_line(&mut out, 16, "Unavailable", "Plan limits do not apply to this account route.");
+        }
+        usage_windows(&mut out, r, width, now_ms, offset_s);
+        if !has_windows && !key_billed && (error.len() == 0) && ((lane == "claude") || (lane == "openai")) {
+            out.append("\n  No active account limit reported.");
+        }
+        if stale {
+            last := opt_u64(r, "last_known_ms") ?? 0;
+            if (lane == "claude") && (last != 0) {
+                mut t := "last known as of ".bytes().copy();
+                t.append(tui_settings::local_when(last, now_ms, offset_s).bytes());
+                t.append(" · Claude could not refresh; retry shortly");
+                usage_line(&mut out, 16, "Stale", &t);
+            } else {
+                mut why := text_of(r, "stale_error");
+                if why.len() == 0 {
+                    why = error.copy();
+                }
+                mut t := "last known · refresh failed: ".bytes().copy();
+                t.append(&why);
+                usage_line(&mut out, 16, "Stale", &t);
+            }
+        }
+        if opt_bool(r, "extra_usage_available") ?? false {
+            usage_line(&mut out, 16, "Extra usage", "Available after plan limits.");
+        }
+        if (opt_u64(r, "banked_count") ?? 0) > 0 {
+            banked_lines(&mut out, r, true, now_ms, offset_s);
+        }
+        detail := text_of(r, "detail");
+        if detail.len() != 0 {
+            usage_line(&mut out, 16, "", &detail);
+        }
+        if (error.len() != 0) && !has_windows && !stale {
+            usage_line(&mut out, 16, "Unavailable", &error);
+            if lane == "openai" {
+                usage_line(&mut out, 16, "Details", "https://chatgpt.com/codex/settings/usage");
+            }
+        }
+    }
+    mut others := 0;
+    for a in &view.accounts {
+        if !a.active {
+            others += 1;
+        }
+    }
+    if others != 0 {
+        out.append("\n\nOther logins");
+        mut w: u64 = 16;
+        for a in &view.accounts {
+            w = w.max(tui_term::text_width(&a.name));
+        }
+        for a in &view.accounts {
+            if !a.active {
+                usage_line(&mut out, w, &a.name, &tui_settings::capacity(a));
+            }
+        }
+    }
+    out.append("\n\nSession");
+    null := json::Value::Null;
+    sess := r.get("session") ?? &null;
+    calls := opt_u64(sess, "calls") ?? 0;
+    processed := opt_u64(sess, "processed") ?? 0;
+    if (calls == 0) && (processed == 0) {
+        out.append("\n  Usage unavailable No provider token usage was reported for this session.");
+        return out;
+    }
+    if calls > 0 {
+        usage_line(&mut out, 16, "Calls", tui_settings::fmt_count(calls).bytes());
+    }
+    usage_line(&mut out, 16, "Uncached input", tui_settings::fmt_count(opt_u64(sess, "uncached_input") ?? 0).bytes());
+    cached_in := opt_u64(sess, "cached_input") ?? 0;
+    hit_pct := opt_u64(sess, "cache_hit_pct") ?? 0;
+    if (cached_in > 0) && (hit_pct > 0) {
+        mut cv := tui_settings::fmt_count(cached_in).bytes().copy();
+        cv.append(" (");
+        tui_term::push_dec(&mut cv, hit_pct);
+        cv.append("% hit)");
+        usage_line(&mut out, 16, "Cached input", &cv);
+    } else {
+        usage_line(&mut out, 16, "Cached input", tui_settings::fmt_count(cached_in).bytes());
+    }
+    usage_line(&mut out, 16, "Cache writes", tui_settings::fmt_count(opt_u64(sess, "cache_write") ?? 0).bytes());
+    warm_n := opt_u64(sess, "cache_warm_refreshes") ?? 0;
+    if warm_n > 0 {
+        usage_line(&mut out, 16, "Cache refreshes", tui_settings::fmt_count(warm_n).bytes());
+    }
+    usage_line(&mut out, 16, "Output tokens", tui_settings::fmt_count(opt_u64(sess, "output") ?? 0).bytes());
+    usage_line(&mut out, 16, "Processed tokens", tui_settings::fmt_count(processed).bytes());
+    if (lane == "claude") || (lane == "openai") || (lane == "google") {
+        out.append("\n  Processed tokens include cache reads and writes; output includes reasoning. Account allowance is reported separately above.");
+    }
+    return out;
+}
+
+// A reset `/usage reset confirm` would spend.
+pub struct PendingReset {
+    pub lane: u8[],
+    pub account: u8[],
+    pub program: u8[],
+    pub id: u8[]
+}
+
+fn report_heading(r: &json::Value) -> u8[] {
+    mut out := text_of(r, "label");
+    out.append(" · ");
+    out.append(&text_of(r, "account"));
+    return out;
+}
+
+// The "Banked resets" card for `/usage reset`, and the reset confirming would spend (None when
+// none can be redeemed now).
+pub fn reset_preview_card(r: &json::Value, now_ms: u64, offset_s: i64) -> (u8[], PendingReset?) {
+    none: PendingReset? = None;
+    empty := json::Value[];
+    resets := json_items(r, "banked") ?? &empty;
+    count := opt_u64(r, "banked_count") ?? resets.len();
+    mut out := "Banked resets\n".bytes().copy();
+    error := text_of(r, "error");
+    if (count == 0) && (error.len() != 0) {
+        out.append("Could not read ");
+        out.append(&text_of(r, "label"));
+        out.append(" banked resets: ");
+        out.append(&error);
+        return (out, none);
+    }
+    out.append(&report_heading(r));
+    if count == 0 {
+        out.append("\n  No banked resets are available on this account.");
+        return (out, none);
+    }
+    banked_lines(&mut out, r, false, now_ms, offset_s);
+    out.append("\n");
+    mut chosen := resets.len();
+    for i, b in resets {
+        if (opt_bool(b, "usable_now") ?? false) && (chosen == resets.len()) {
+            chosen = i;
+        }
+    }
+    if chosen == resets.len() {
+        mut status := u8[];
+        if resets.len() != 0 {
+            status.append("banked reset `");
+            status.append(&text_of(&resets[0], "label"));
+            status.append("` cannot be redeemed right now: ");
+            reason := text_of(&resets[0], "reason");
+            if reason.len() != 0 {
+                status.append(&reason);
+            } else {
+                status.append("not currently eligible");
+            }
+        } else {
+            status.append("No banked reset details were reported.");
+        }
+        usage_line(&mut out, 16, "Status", &status);
+        return (out, none);
+    }
+    b := &resets[chosen];
+    usage_line(&mut out, 16, "Next to redeem", &text_of(b, "label"));
+    usage_line(&mut out, 16, "Confirm", "Run /usage reset confirm to spend one reset (cannot be undone), or /usage reset cancel.");
+    pending := PendingReset { lane: text_of(r, "lane"), account: text_of(r, "account"), program: text_of(b, "program"), id: text_of(b, "id") };
+    return (out, Some(pending));
+}
+
+// The "Banked reset" card after a redeem: the result, then the windows as they are now.
+pub fn redeem_card(r: &json::Value, message: &[u8], now_ms: u64, offset_s: i64) -> u8[] {
+    mut out := "Banked reset\n".bytes().copy();
+    out.append(&report_heading(r));
+    usage_line(&mut out, 16, "Result", message);
+    usage_windows(&mut out, r, usage_width(r), now_ms, offset_s);
+    return out;
+}
+
+// Why a lane has no `/usage reset`.
+fn reset_unsupported(lane: u64) -> u8[] {
+    if lane == tui_settings::LANE_GEMINI {
+        return "Google Gemini / Antigravity does not offer redeemable banked resets; quotas refresh on Google's schedule or through automatic global resets.".bytes().copy();
+    }
+    mut out := tui_settings::lane_label(lane).bytes().copy();
+    out.append(" does not offer redeemable banked resets.");
+    return out;
+}
+
 // Opens `url` in this machine's browser, detached and silent.
 fn open_in_browser(url: &[u8]) {
     argv := ["/bin/sh".bytes().copy(), "-c".bytes().copy(), "exec </dev/null >/dev/null 2>&1; (xdg-open \"$1\" || open \"$1\") &".bytes().copy(), "sh".bytes().copy(), url.copy()];
@@ -1335,12 +1734,36 @@ pub struct BlobEntry {
     pub data: u8[]
 }
 
+pub struct CachedBlock {
+    pub block_id: u64,
+    pub bytes: u8[]
+}
+
+// Cached rendered image tile (or Kitty transmit ID) keyed by (blob_id, proto, cols, full_rows)
+// so scrolling never re-decodes, resizes, or re-uploads PNGs.
+pub struct ImgRenderEntry {
+    pub blob_id: u8[],
+    pub proto: ffi_media::BorgImgProtocol,
+    pub cols: u16,
+    pub full_rows: u16,
+    pub kitty_id: u32,
+    pub px_w: u32,
+    pub px_h: u32,
+    pub esc: u8[]
+}
+
+pub const INITIAL_HISTORY_BLOCKS: u64 = 60;
+pub const HISTORY_PAGE_BLOCKS: u64 = 60;
+pub const IMAGE_SETTLE_MS: u64 = 80;
+
 // Cached transcript/view state for fast switching between host/director and subagent threads.
 pub struct SavedThread {
     pub session_id: u8[],
     pub items: tui_widgets::Item[],
     pub checkpoints: u64[],
     pub run_views: tui_widgets::RunUi[],
+    pub older_blocks: CachedBlock[],
+    pub loaded_history_cap: u64,
     pub turn_id: u64,
     pub turn_state: u16,
     pub turn_active: bool,
@@ -1600,6 +2023,11 @@ pub struct AppController {
     pub browser: bool,
     // When the running sign-in is polled next (0: no poll due).
     pub login_poll_ms: u64,
+    // A `/usage` report is on its way; `reset_preview` when it is for `/usage reset`.
+    pub usage_pending: bool,
+    pub reset_preview: bool,
+    // The banked reset `/usage reset confirm` spends.
+    pub reset_pending: PendingReset?,
     // Next animation frame (spinner, running sweeps, ultrathink shimmer) at the refresh rate.
     pub anim_next_ms: u64,
     // What the open model picker chooses (PICK_*).
@@ -1641,6 +2069,16 @@ pub struct AppController {
     pub kitty_drawn: bool,
     // Hash of last emitted Kitty image placement so streaming frames do not flash unchanged images.
     pub last_kitty_key: u64,
+    // Cached rendered image escapes / Kitty image IDs (bounded to 16 entries).
+    pub img_cache: ImgRenderEntry[],
+    pub next_kitty_id: u32,
+    // Set after wheel events so uncached images wait briefly for scroll motion to settle.
+    pub img_settle_ms: u64,
+    pub img_deferred: bool,
+    // Older unloaded cached blocks on resume (oldest -> newest), paged in on scroll-up.
+    pub older_blocks: CachedBlock[],
+    pub loaded_history_cap: u64,
+    pub batch_hydrating: bool,
     // Preserves a draft cleared by the first Ctrl+C if a second Ctrl+C exits immediately.
     pub ctrl_c_cleared_draft: u8[],
     // True once persisted prompt history has been loaded from `draft_dir`.
@@ -1693,6 +2131,9 @@ impl AppController {
             first_run: false,
             browser: false,
             login_poll_ms: 0,
+            usage_pending: false,
+            reset_preview: false,
+            reset_pending: None,
             anim_next_ms: 0,
             picker_for: PICK_SESSION,
             catalog_refresh_sent: false,
@@ -1719,6 +2160,13 @@ impl AppController {
             git_jobs: GitJob[],
             kitty_drawn: false,
             last_kitty_key: 0,
+            img_cache: ImgRenderEntry[],
+            next_kitty_id: 1,
+            img_settle_ms: 0,
+            img_deferred: false,
+            older_blocks: CachedBlock[],
+            loaded_history_cap: INITIAL_HISTORY_BLOCKS,
+            batch_hydrating: false,
             ctrl_c_cleared_draft: u8[],
             history_loaded: false,
             goal_picker_requested: false
@@ -2137,6 +2585,9 @@ impl AppController {
         self.model.items.clear();
         self.model.checkpoints.clear();
         self.model.run_views.clear();
+        self.older_blocks.clear();
+        self.loaded_history_cap = INITIAL_HISTORY_BLOCKS;
+        self.model.preserve_bottom_scroll = false;
         self.model.find = None;
         self.model.render_key = 0;
         self.model.overflows = false;
@@ -2153,6 +2604,9 @@ impl AppController {
         self.state.viewport.selection = None;
         self.state.viewport.scroll = 0;
         self.state.viewport.follow_tail = true;
+        self.last_kitty_key = 0;
+        self.img_settle_ms = 0;
+        self.img_deferred = false;
         self.img_dirty = true;
         self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
     }
@@ -2179,6 +2633,8 @@ impl AppController {
             items: self.model.items.replace(tui_widgets::Item[]),
             checkpoints: self.model.checkpoints.replace(u64[]),
             run_views: self.model.run_views.replace(tui_widgets::RunUi[]),
+            older_blocks: self.older_blocks.replace(CachedBlock[]),
+            loaded_history_cap: self.loaded_history_cap,
             turn_id: self.turn_id,
             turn_state: self.turn_state,
             turn_active: self.model.turn_active,
@@ -2218,6 +2674,8 @@ impl AppController {
         self.model.items = snap.items;
         self.model.checkpoints = snap.checkpoints;
         self.model.run_views = snap.run_views;
+        self.older_blocks = snap.older_blocks;
+        self.loaded_history_cap = snap.loaded_history_cap;
         self.turn_id = snap.turn_id;
         self.turn_state = snap.turn_state;
         self.model.turn_active = snap.turn_active;
@@ -2971,7 +3429,9 @@ impl AppController {
             self.rpc("pair.create", json::Member[]);
         } else if cmd == "/settings" {
             self.open_settings(false);
-        } else if (cmd == "/login") || (cmd == "/usage") || (cmd == "/status") || (cmd == "/connect") {
+        } else if (cmd == "/usage") || (cmd == "/status") {
+            self.usage_command(&arg);
+        } else if (cmd == "/login") || (cmd == "/connect") {
             self.login_command(&arg, cmd == "/connect");
         } else if cmd == "/mcp" {
             self.rpc("mcp.status", json::Member[]);
@@ -3597,6 +4057,7 @@ impl AppController {
     }
 
     fn open_rewind_picker(&mut self) {
+        self.load_all_older_history();
         if self.model.checkpoints.len() == 0 {
             self.notice("Nothing to undo", false);
             return;
@@ -4463,6 +4924,7 @@ impl AppController {
     // ---- thread find ----
 
     pub fn open_find(&mut self) {
+        self.load_all_older_history();
         if self.model.find.is_none() {
             self.model.find = Some(tui_chrome::ThreadFindState::new());
         }
@@ -5030,8 +5492,10 @@ impl AppController {
             apply_accounts(&mut self.model.settings.values, result);
             if method.starts_with("accounts.custom_provider.") {
                 self.model.settings.provider_saved("");
+            } else if method == "usage.fetch" {
+                self.usage_reply(result);
             } else if method == "usage.redeem_reset" {
-                self.notice("Banked reset redeemed", false);
+                self.redeem_reply(result);
             }
         } else if method.starts_with("login.") {
             self.login_reply(method, result);
@@ -5163,6 +5627,10 @@ impl AppController {
         }
         if method.starts_with("accounts.custom_provider.") {
             self.model.settings.provider_saved(err);
+        }
+        if (method == "usage.fetch") && !self.rpc_pending("usage.fetch") {
+            self.usage_pending = false;
+            self.reset_preview = false;
         }
         // The automatic refresh at connect stays quiet; the settings screen says what failed.
         if method == "settings.get" {
@@ -5465,10 +5933,188 @@ impl AppController {
         self.settings_action(.SetEffort(arg.copy()));
     }
 
+    // ---- usage ----
+
+    // `/usage [PROVIDER]` (alias `/status`): the account limits and session token counts of the
+    // focused session's provider, or PROVIDER's; `/usage reset [LANE] [ACCOUNT…]`, `/usage reset
+    // confirm` and `/usage reset cancel` spend a banked reset.
+    fn usage_command(&mut self, arg: &[u8]) {
+        words := arg.trim();
+        if (words == "reset") || words.starts_with("reset ") {
+            self.usage_reset_command(words["reset".len()..].trim());
+            return;
+        }
+        if self.usage_pending {
+            self.notice("Usage is still loading", false);
+            return;
+        }
+        mut params := json::Member[];
+        if words.len() == 0 {
+            current := if self.model.header.provider.len() != 0 { self.model.header.provider.copy() } else { self.model.settings.values.provider.copy() };
+            if current.len() != 0 {
+                params.push(jm("provider", js(&current)));
+            }
+        } else {
+            lane := lane_index(words);
+            if lane == tui_settings::NONE {
+                mut msg := "Unknown provider \"".bytes().copy();
+                msg.append(words);
+                msg.append("\". Try /usage codex, /usage claude or /usage gemini.");
+                self.notice(&msg, true);
+                return;
+            }
+            params.push(jm("lane", js(tui_settings::lane_id(lane).bytes())));
+        }
+        self.request_usage(params, false);
+    }
+
+    fn request_usage(&mut self, params: json::Member[], preview: bool) {
+        mut p := params;
+        p.push(jm("report", json::Value::Bool(true)));
+        if self.session_id.len() == 16 {
+            p.push(jm("session_id", js(&format_uuid(&self.session_id))));
+        }
+        if self.rpc("usage.fetch", p) {
+            self.usage_pending = true;
+            self.reset_preview = preview;
+            self.notice("Loading usage…", false);
+        }
+    }
+
+    fn usage_reset_command(&mut self, rest: &[u8]) {
+        if rest == "cancel" {
+            if self.reset_pending.is_some() {
+                self.reset_pending = None;
+                self.notice("Cancelled pending banked reset.", false);
+            } else {
+                self.notice("No banked reset is waiting for confirmation.", false);
+            }
+            return;
+        }
+        if rest == "confirm" {
+            let Some(p) = self.reset_pending.take() else {
+                self.notice("Run /usage reset first to inspect available banked resets.", true);
+                return;
+            };
+            mut params := json::Member[jm("lane", js(&p.lane)), jm("account", js(&p.account))];
+            if p.program.len() != 0 {
+                params.push(jm("program", js(&p.program)));
+            }
+            if p.id.len() != 0 {
+                params.push(jm(if lane_index(&p.lane) == tui_settings::LANE_CODEX { "credit_id" } else { "grant_id" }, js(&p.id)));
+            }
+            if self.rpc("usage.redeem_reset", params) {
+                self.notice("Redeeming banked reset…", false);
+            } else {
+                self.reset_pending = Some(p);
+            }
+            return;
+        }
+        if self.usage_pending {
+            self.notice("Usage is still loading", false);
+            return;
+        }
+        // The first word names a lane; otherwise everything is an account name.
+        mut lane := tui_settings::NONE;
+        mut account := rest;
+        if rest.len() != 0 {
+            mut first_end := rest.len();
+            for i, c in rest {
+                if (c == 32) && (first_end == rest.len()) {
+                    first_end = i;
+                }
+            }
+            lane = lane_index(rest[..first_end]);
+            if lane != tui_settings::NONE {
+                account = rest[first_end..].trim();
+            }
+        }
+        if lane == tui_settings::NONE {
+            current := if self.model.header.provider.len() != 0 { self.model.header.provider.copy() } else { self.model.settings.values.provider.copy() };
+            lane = lane_index(&current);
+            if lane == tui_settings::NONE {
+                lane = tui_settings::LANE_CLAUDE;
+            }
+        }
+        if (lane != tui_settings::LANE_CLAUDE) && (lane != tui_settings::LANE_CODEX) {
+            self.notice(&reset_unsupported(lane), false);
+            return;
+        }
+        mut params := json::Member[jm("lane", js(tui_settings::lane_id(lane).bytes()))];
+        if account.len() != 0 {
+            params.push(jm("account", js(account)));
+        }
+        self.request_usage(params, true);
+    }
+
+    // A card in the transcript, as `/pair` places its QR code.
+    fn push_card(&mut self, card: &[u8]) {
+        mut it := tui_widgets::Item::message(.Notice, 0, card);
+        it.level = 1;
+        it.at_ms = self.wall_ms();
+        self.model.items.push(it);
+        self.state.viewport.follow_tail = true;
+        self.state.viewport.scroll = 0;
+        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+    }
+
+    fn usage_reply(&mut self, r: &json::Value) {
+        wanted := self.usage_pending;
+        preview := self.reset_preview;
+        if !self.rpc_pending("usage.fetch") || r.get("report").is_some() {
+            self.usage_pending = false;
+            self.reset_preview = false;
+        }
+        let Some(report) = r.get("report") else {
+            return;
+        };
+        if !wanted {
+            return;
+        }
+        now := self.wall_ms();
+        offset := self.model.settings.values.utc_offset_s;
+        if preview {
+            (card, pending) := reset_preview_card(report, now, offset);
+            self.push_card(&card);
+            if pending.is_some() {
+                self.reset_pending = pending;
+                self.notice("Run /usage reset confirm to redeem, or /usage reset cancel.", false);
+            } else {
+                self.reset_pending = None;
+                self.notice("No banked reset can be redeemed now", false);
+            }
+            return;
+        }
+        lane := lane_index(&text_of(report, "lane"));
+        empty := tui_settings::LaneView { strategy: tui_settings::STRATEGY_DRAIN, accounts: tui_settings::AccountView[] };
+        view := if lane < self.model.settings.values.lanes.len() { &self.model.settings.values.lanes[lane] } else { &empty };
+        card := usage_card(report, view, now, offset);
+        self.push_card(&card);
+        self.notice("Usage loaded", false);
+    }
+
+    fn redeem_reply(&mut self, r: &json::Value) {
+        self.reset_pending = None;
+        let Some(redeem) = r.get("redeem") else {
+            self.notice("Banked reset redeemed", false);
+            return;
+        };
+        ok := opt_bool(redeem, "ok") ?? false;
+        mut message := text_of(redeem, "message");
+        if message.len() == 0 {
+            message = if ok { "Banked reset redeemed".bytes().copy() } else { "The banked reset was not redeemed".bytes().copy() };
+        }
+        if let Some(report) = r.get("report") {
+            card := redeem_card(report, &message, self.wall_ms(), self.model.settings.values.utc_offset_s);
+            self.push_card(&card);
+        }
+        self.notice(&message, !ok);
+    }
+
     // ---- sign-in ----
 
-    // `/login`, `/usage`, `/status` and `/connect` open Settings on the providers (on PROVIDER's
-    // page when named); `/connect PROVIDER` also starts its browser sign-in.
+    // `/login` and `/connect` open Settings on the providers (on PROVIDER's page when named);
+    // `/connect PROVIDER` also starts its browser sign-in.
     fn login_command(&mut self, arg: &[u8], connect: bool) {
         if arg == "cancel" {
             self.rpc("login.cancel", json::Member[]);
@@ -5755,9 +6401,17 @@ impl AppController {
 
     fn apply_scroll(&mut self, lines: i64) {
         if lines > 0 {
+            before := self.state.viewport.scroll;
             self.state.scroll_up(lines.u64());
+            if self.state.viewport.scroll == before {
+                self.wheel.cancel();
+            }
         } else if lines < 0 {
+            before := self.state.viewport.scroll;
             self.state.scroll_down((0 - lines).u64());
+            if self.state.viewport.scroll == before {
+                self.wheel.cancel();
+            }
         }
     }
 
@@ -5919,6 +6573,7 @@ impl AppController {
                     self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
                 } else if !self.scroll_run_at(m.x, m.y, up) {
                     self.wheel.queue(up, 1, self.model.layout.transcript_h.u64());
+                    self.img_settle_ms = self.now_ms + IMAGE_SETTLE_MS;
                 }
             },
             .Down => { self.mouse_down(&m, tag); },
@@ -6524,6 +7179,7 @@ impl AppController {
             self.notice(&parsed.error, true);
             return;
         }
+        self.load_all_older_history();
         self.model.export_modal.options = parsed.options.dup();
         if parsed.mode == .OpenModal {
             meta := self.export_meta();
@@ -6717,59 +7373,148 @@ impl AppController {
         }
     }
 
-    fn draw_images(&mut self, out: &mut u8[]) {
+    fn find_img_cache(&self, bid: &[u8], proto: ffi_media::BorgImgProtocol, cols: u16, full_rows: u16) -> u64? {
+        for i, e in &self.img_cache {
+            if (e.proto == proto) && (e.cols == cols) && (e.full_rows == full_rows) && (e.blob_id == bid) {
+                return Some(i);
+            }
+        }
+        return None;
+    }
+
+    fn draw_images(&mut self, out: &mut u8[], clear_kitty: bool) {
         mut any := false;
+        if clear_kitty {
+            out.append("\x1b[?2026h\x1b7\x1b_Ga=d,d=a,q=2\x1b\\");
+            any = true;
+            self.kitty_drawn = false;
+        }
+        settling := self.wheel.is_active() || ((self.img_settle_ms != 0) && (self.now_ms < self.img_settle_ms));
         for slot in &self.model.image_slots {
             if slot.item >= self.model.items.len() {
                 continue;
             }
-            bid := &self.model.items[slot.item].ref_id;
-            mut esc := u8[];
-            for e in &self.blob_cache {
-                if e.blob_id == bid[..] {
-                    esc = tui_widgets::image_escape(&e.data, self.img_proto, slot.cols.u32(), slot.rows.u32());
-                    break;
-                }
-            }
-            if esc.len() == 0 {
+            bid := self.model.items[slot.item].ref_id.copy();
+            if bid.len() == 0 {
                 continue;
             }
+            mut idx := self.find_img_cache(&bid, self.img_proto, slot.cols, slot.full_rows);
+            mut tx_bytes := u8[];
+            mut evict_kitty_id: u32 = 0;
+            if idx.is_none() {
+                if settling {
+                    self.img_deferred = true;
+                    continue;
+                }
+                mut raw_idx: u64? = None;
+                for bi, e in &self.blob_cache {
+                    if e.blob_id == bid[..] {
+                        raw_idx = Some(bi);
+                        break;
+                    }
+                }
+                let Some(bi) = raw_idx else {
+                    continue;
+                };
+                if self.img_proto == .Kitty {
+                    kid := self.next_kitty_id;
+                    self.next_kitty_id += 1;
+                    let Some(enc) = tui_widgets::kitty_transmit_escape(&self.blob_cache[bi].data, slot.cols.u32(), slot.full_rows.u32(), kid) else {
+                        continue;
+                    };
+                    if self.img_cache.len() >= 16 {
+                        old := self.img_cache.remove(0);
+                        evict_kitty_id = old.kitty_id;
+                    }
+                    tx_bytes = enc.tx;
+                    self.img_cache.push(ImgRenderEntry {
+                        blob_id: bid,
+                        proto: .Kitty,
+                        cols: slot.cols,
+                        full_rows: slot.full_rows,
+                        kitty_id: kid,
+                        px_w: enc.px_w,
+                        px_h: enc.px_h,
+                        esc: u8[]
+                    });
+                    idx = Some(self.img_cache.len() - 1);
+                } else {
+                    esc := tui_widgets::image_escape(&self.blob_cache[bi].data, self.img_proto, slot.cols.u32(), slot.full_rows.u32());
+                    if esc.len() == 0 {
+                        continue;
+                    }
+                    if self.img_cache.len() >= 16 {
+                        old := self.img_cache.remove(0);
+                        evict_kitty_id = old.kitty_id;
+                    }
+                    self.img_cache.push(ImgRenderEntry {
+                        blob_id: bid,
+                        proto: self.img_proto,
+                        cols: slot.cols,
+                        full_rows: slot.full_rows,
+                        kitty_id: 0,
+                        px_w: 0,
+                        px_h: 0,
+                        esc: esc
+                    });
+                    idx = Some(self.img_cache.len() - 1);
+                }
+            }
+            let Some(ci) = idx else {
+                continue;
+            };
             if !any {
                 out.append("\x1b[?2026h\x1b7");
                 any = true;
             }
-            if self.img_proto == .Halfblock {
-                mut row: u64 = 0;
+            if evict_kitty_id != 0 {
+                out.append("\x1b_Ga=d,d=I,i=");
+                tui_term::push_dec(out, evict_kitty_id.u64());
+                out.append(",q=2\x1b\\");
+            }
+            if self.img_proto == .Kitty {
+                if tx_bytes.len() != 0 {
+                    out.append(&tx_bytes);
+                }
+                ce := &self.img_cache[ci];
+                tui_widgets::kitty_place_escape(out, slot.x, slot.y, ce.kitty_id, slot.cols, slot.rows, slot.full_rows, slot.skip_rows, ce.px_w, ce.px_h);
+                self.kitty_drawn = true;
+            } else if self.img_proto == .Halfblock {
+                esc := &self.img_cache[ci].esc;
+                mut src_row: u64 = 0;
+                mut drawn: u64 = 0;
                 mut pos: u64 = 0;
-                while (pos < esc.len()) && (row < slot.rows.u64()) {
+                skip := slot.skip_rows.u64();
+                need := slot.rows.u64();
+                while (pos < esc.len()) && (drawn < need) {
                     mut end := pos;
                     while (end < esc.len()) && (esc[end] != 10) {
                         end += 1;
                     }
-                    if end > pos {
-                        out.append("\x1b[");
-                        tui_term::push_dec(out, slot.y.u64() + row + 1);
-                        out.push(59);
-                        tui_term::push_dec(out, slot.x.u64() + 1);
-                        out.push(72);
-                        out.append(&esc[pos..end]);
+                    if src_row >= skip {
+                        if end > pos {
+                            out.append("\x1b[");
+                            tui_term::push_dec(out, slot.y.u64() + drawn + 1);
+                            out.push(59);
+                            tui_term::push_dec(out, slot.x.u64() + 1);
+                            out.push(72);
+                            out.append(&esc[pos..end]);
+                        }
+                        drawn += 1;
                     }
                     pos = if end < esc.len() { end + 1 } else { end };
-                    row += 1;
+                    src_row += 1;
                 }
-            } else {
+            } else if (slot.skip_rows == 0) && (slot.rows == slot.full_rows) {
                 out.append("\x1b[");
                 tui_term::push_dec(out, slot.y.u64() + 1);
                 out.push(59);
                 tui_term::push_dec(out, slot.x.u64() + 1);
                 out.push(72);
-                out.append(&esc);
+                out.append(&self.img_cache[ci].esc);
             }
         }
         if any {
-            if self.img_proto == .Kitty {
-                self.kitty_drawn = true;
-            }
             out.append("\x1b8\x1b[?2026l");
         }
     }
@@ -6838,8 +7583,10 @@ impl AppController {
             self.queue_image_blob(&img_blob);
             self.img_dirty = true;
         }
-        self.reindex_checkpoints();
-        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
+        if !self.batch_hydrating {
+            self.reindex_checkpoints();
+            self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
+        }
     }
 
     fn reindex_checkpoints(&mut self) {
@@ -7289,7 +8036,10 @@ impl AppController {
         self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
     }
 
-    // Loads the focused session's cached render blocks (cold start, snapshot applied).
+    // Loads the focused session's cached render blocks lazily: only the recent tail window is
+    // decoded immediately, while older blocks stay parked in `older_blocks` and page in on
+    // demand when the user scrolls near the top. Composer prompt recall still seeds from all
+    // cached user prompts so Up-arrow history stays intact across resumes.
     pub fn hydrate(&mut self, c: u64) -> u64 {
         if self.session_id.len() != 16 {
             return 0;
@@ -7305,17 +8055,146 @@ impl AppController {
             }
             blocks = ptr.to_vec<ffi_client::BorgCachedBlock>(count.val);
         }
-        mut n: u64 = 0;
+        mut all := CachedBlock[];
         for b in &blocks {
             mut bytes := u8[];
             unsafe {
                 bytes = b.block.to_vec<u8>(b.block_len);
             }
-            self.apply_cached_block(&bytes, b.block_id);
+            all.push(CachedBlock { block_id: b.block_id, bytes: bytes });
+        }
+        return self.hydrate_cached_blocks(all);
+    }
+
+    fn cached_block_prompt(bytes: &[u8]) -> u8[]? {
+        m := borg_proto::Message::parse(bytes) ?? return None;
+        m.validate(borg_proto::DESC_RENDER_BLOCK) ?? return None;
+        rb := borg_proto::RenderBlock { s: m.root() };
+        if rb.which() == borg_proto::RENDER_BLOCK_WHICH_SYSTEM_NOTICE {
+            n := rb.system_notice();
+            if n.code_bytes() == "user_prompt" {
+                t := n.text_bytes();
+                if t.len() != 0 {
+                    return Some(t.copy());
+                }
+            }
+        }
+        return None;
+    }
+
+    fn decode_cached_item(bytes: &[u8], block_id: u64, wnow: u64) -> tui_widgets::Item? {
+        m := borg_proto::Message::parse(bytes) ?? return None;
+        m.validate(borg_proto::DESC_RENDER_BLOCK) ?? return None;
+        rb := borg_proto::RenderBlock { s: m.root() };
+        return item_from_block(&rb, block_id, wnow);
+    }
+
+    pub fn hydrate_cached_blocks(&mut self, blocks: CachedBlock[]) -> u64 {
+        total := blocks.len();
+        if total == 0 {
+            return 0;
+        }
+        keep := self.loaded_history_cap.max(INITIAL_HISTORY_BLOCKS);
+        split := if total > keep { total - keep } else { 0 };
+        self.older_blocks.clear();
+        mut older_prompts := u8[][];
+        for i in split {
+            b := &blocks[i];
+            if let Some(p) = AppController::cached_block_prompt(&b.bytes) {
+                older_prompts.push(p);
+            }
+            self.older_blocks.push(CachedBlock { block_id: b.block_id, bytes: b.bytes.copy() });
+        }
+        self.batch_hydrating = true;
+        mut n: u64 = 0;
+        for i in split..total {
+            self.apply_cached_block(&blocks[i].bytes, blocks[i].block_id);
             n += 1;
+        }
+        self.batch_hydrating = false;
+        self.reindex_checkpoints();
+        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
+        for p in &older_prompts {
+            self.push_composer_history_unique(p);
         }
         self.seed_composer_history();
         return n;
+    }
+
+    // Matches OG `should_load_history_page`: page older blocks when scrolled within two viewports
+    // of the top of the currently loaded window.
+    pub fn should_load_older_history(&self) -> bool {
+        if (self.older_blocks.len() == 0) || self.state.viewport.follow_tail {
+            return false;
+        }
+        vh := self.model.layout.transcript_h.u64().max(12);
+        max_s := self.state.viewport.max_scroll();
+        from_top := max_s - self.state.viewport.scroll.min(max_s);
+        return from_top <= vh * 2;
+    }
+
+    pub fn load_older_history_page(&mut self, max_blocks: u64) -> u64 {
+        avail := self.older_blocks.len();
+        if (avail == 0) || (max_blocks == 0) {
+            return 0;
+        }
+        take := avail.min(max_blocks);
+        start := avail - take;
+        mut slice := CachedBlock[];
+        for i in start..avail {
+            slice.push(CachedBlock { block_id: self.older_blocks[i].block_id, bytes: self.older_blocks[i].bytes.copy() });
+        }
+        while self.older_blocks.len() > start {
+            self.older_blocks.pop();
+        }
+        mut prepended := tui_widgets::Item[];
+        mut img_blobs := u8[][];
+        v_tools := self.model.settings.values.auto_expand_tools;
+        v_think := self.model.settings.values.auto_expand_thinking;
+        wnow := self.wall_ms();
+        for cb in &slice {
+            if self.model.find_block(cb.block_id).is_some() {
+                continue;
+            }
+            match AppController::decode_cached_item(&cb.bytes, cb.block_id, wnow) {
+                Some(it0) => {
+                    mut it := it0;
+                    if (it.kind == .Tool) || (it.kind == .Diff) {
+                        it.expanded = v_tools;
+                    } else if it.kind == .Thinking {
+                        it.expanded = v_think;
+                    }
+                    if (it.kind == .Image) && (it.ref_id.len() == 32) {
+                        img_blobs.push(it.ref_id.copy());
+                    }
+                    prepended.push(it);
+                },
+                None => {}
+            }
+        }
+        self.loaded_history_cap += take;
+        if prepended.len() == 0 {
+            return take;
+        }
+        old_items := self.model.items.replace(prepended);
+        for it in old_items {
+            self.model.items.push(it);
+        }
+        for b in &img_blobs {
+            self.queue_image_blob(b);
+            self.img_dirty = true;
+        }
+        self.reindex_checkpoints();
+        self.model.preserve_bottom_scroll = true;
+        self.model.render_key = 0;
+        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
+        return take;
+    }
+
+    pub fn load_all_older_history(&mut self) {
+        if self.older_blocks.len() != 0 {
+            self.load_older_history_page(self.older_blocks.len());
+        }
     }
 
     // One canonical single-segment RenderBlock message from the cache.
@@ -7348,9 +8227,21 @@ impl AppController {
         self.model.wall_ms = self.wall_ms();
         self.step_git_jobs(now_ms);
         if self.wheel.is_active() {
-            n := self.wheel.step();
-            self.apply_scroll(n);
+            n := self.wheel.step_at(now_ms);
+            if n != 0 {
+                self.apply_scroll(n);
+            }
         }
+        if self.should_load_older_history() {
+            self.load_older_history_page(HISTORY_PAGE_BLOCKS);
+        }
+        if self.img_deferred && !self.wheel.is_active() && ((self.img_settle_ms == 0) || (now_ms >= self.img_settle_ms)) {
+            self.img_deferred = false;
+            self.img_settle_ms = 0;
+            self.img_dirty = true;
+        }
+        thumb_dragging := match self.gesture { .ThumbDrag(_) => true, _ => false };
+        self.model.freeze_timers = self.wheel.is_active() || thumb_dragging;
         if (self.notice_until_ms != 0) && (now_ms >= self.notice_until_ms) {
             self.notice_until_ms = 0;
             self.model.notice.clear();
@@ -7407,16 +8298,17 @@ impl AppController {
                 for sl in &self.model.image_slots {
                     kkey = (kkey ^ sl.item).wrap_mul(1099511628211);
                     kkey = (kkey ^ ((sl.x.u64() << 48) | (sl.y.u64() << 32) | (sl.cols.u64() << 16) | sl.rows.u64())).wrap_mul(1099511628211);
+                    kkey = (kkey ^ ((sl.full_rows.u64() << 16) | sl.skip_rows.u64())).wrap_mul(1099511628211);
                 }
             }
             if img_redraw || (kkey != self.last_kitty_key) || (self.img_proto != .Kitty) {
                 self.last_kitty_key = kkey;
-                if (self.img_proto == .Kitty) && self.kitty_drawn {
+                clear_kitty := (self.img_proto == .Kitty) && self.kitty_drawn;
+                if !overlay_blocks && (self.model.image_slots.len() != 0) {
+                    self.draw_images(out, clear_kitty);
+                } else if clear_kitty {
                     out.append("\x1b_Ga=d,d=a,q=2\x1b\\");
                     self.kitty_drawn = false;
-                }
-                if !overlay_blocks && (self.model.image_slots.len() != 0) {
-                    self.draw_images(out);
                 }
             }
         }
@@ -7475,7 +8367,10 @@ impl AppController {
         never: u64 = 18446744073709551615;
         mut due := self.state.pulse.next_wake_ms(now_ms) ?? never;
         if self.wheel.is_active() {
-            due = due.min(now_ms + tui_widgets::SCROLL_FRAME_MS);
+            due = due.min(self.wheel.next_due_ms(now_ms));
+        }
+        if self.img_deferred && (self.img_settle_ms != 0) {
+            due = due.min(self.img_settle_ms.max(now_ms));
         }
         if self.parser.has_pending() {
             due = due.min(now_ms + ESC_FLUSH_MS);
@@ -8760,6 +9655,24 @@ fn launch_editor(path: &[u8]) -> u8[] {
     }
 }
 
+fn sync_tty_exit_cleanup(exit_seq: &[u8], app: &AppController, last_sid: &mut u8[], armed: &mut bool) {
+    cur := if app.root_session_id.len() == 16 { app.root_session_id.copy() } else { app.session_id.copy() };
+    if armed.* && (cur[..] == last_sid[..]) {
+        return;
+    }
+    armed.* = true;
+    last_sid.clear();
+    last_sid.append(&cur);
+    mut note := u8[];
+    if cur.len() == 16 {
+        sid_s := format_uuid(&cur).to_text_lossy();
+        note = f"\nCopy and paste the line below to resume:\nborg resume {sid_s}\n".bytes().copy();
+    }
+    unsafe {
+        ffi_sys::borg_tty_set_exit_cleanup(exit_seq, &note);
+    }
+}
+
 fn min_timeout(a: i32, b: i32) -> i32 {
     if a < 0 {
         return b;
@@ -8849,9 +9762,14 @@ pub fn run(opts: RunOptions) -> i32 {
     if opts.slash.len() != 0 {
         app.run_slash(&opts.slash);
     }
+    mut exit_seq := u8[];
+    tui_term::exit_modes(&mut exit_seq, opts.alt_screen);
+    mut last_resume_sid := u8[];
+    mut cleanup_armed := false;
     mut out := u8[];
     tui_term::enter_modes(&mut out, opts.alt_screen);
     write_fd(1, &out);
+    sync_tty_exit_cleanup(&exit_seq, &app, &mut last_resume_sid, &mut cleanup_armed);
     mut input := u8[0; 65536];
     while !app.quit {
         if app.pending_editor.len() != 0 {
@@ -8883,8 +9801,14 @@ pub fn run(opts: RunOptions) -> i32 {
             out.clear();
             tui_term::enter_modes(&mut out, opts.alt_screen);
             write_fd(1, &out);
+            cleanup_armed = false;
+            sync_tty_exit_cleanup(&exit_seq, &app, &mut last_resume_sid, &mut cleanup_armed);
             sz := tty_size();
             app.grid = tui_term::CellGrid::new(sz.cols, sz.rows);
+            app.img_cache.clear();
+            app.kitty_drawn = false;
+            app.last_kitty_key = 0;
+            app.img_dirty = true;
             app.cursor_sent = NO_SHAPE;
             app.resize(sz.cols, sz.rows);
             app.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
@@ -8896,6 +9820,7 @@ pub fn run(opts: RunOptions) -> i32 {
         wnow := net_tunnel::wall_ms();
         app.tick(now);
         link.pump(&mut app, wnow);
+        sync_tty_exit_cleanup(&exit_seq, &app, &mut last_resume_sid, &mut cleanup_armed);
         out.clear();
         app.frame(now, &mut out);
         if out.len() != 0 && !write_fd(1, &out) {

@@ -226,6 +226,12 @@ int borg_tty_leave_raw(BorgTty *handle) {
     return rc;
 }
 
+int borg_tty_set_exit_cleanup(const void *seq, size_t seq_len,
+                              const void *notice, size_t notice_len) {
+    (void)seq; (void)seq_len; (void)notice; (void)notice_len;
+    return 0;
+}
+
 static HANDLE console_out(HANDLE h, int *owned) {
     CONSOLE_SCREEN_BUFFER_INFO ci;
     *owned = 0;

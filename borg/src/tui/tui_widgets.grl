@@ -444,7 +444,10 @@ pub struct ImageSlot {
     pub x: u16,
     pub y: u16,
     pub cols: u16,
-    pub rows: u16
+    pub rows: u16,
+    // Full unclipped tile rows (`rows` <= `full_rows`) and top rows clipped above the viewport.
+    pub full_rows: u16,
+    pub skip_rows: u16
 }
 
 // The frame's geometry. `x0`/`w` are the content column inside the horizontal margin; on the
@@ -602,7 +605,12 @@ pub struct Model {
     pub git_committing: bool,
     pub git_pushing: bool,
     pub git_pulling: bool,
-    pub overflows: bool
+    pub overflows: bool,
+    // Pauses 1 s running-timer transcript rebuilds while active wheel/thumb scrolling is in flight.
+    pub freeze_timers: bool,
+    pub frozen_timer_sec: u64,
+    // Set when prepending older lazy-loaded history so `draw_transcript` preserves bottom distance.
+    pub preserve_bottom_scroll: bool
 }
 
 impl Model {
@@ -685,7 +693,10 @@ impl Model {
             git_committing: false,
             git_pushing: false,
             git_pulling: false,
-            overflows: false
+            overflows: false,
+            freeze_timers: false,
+            frozen_timer_sec: 0,
+            preserve_bottom_scroll: false
         };
     }
 
@@ -826,10 +837,28 @@ fn json_str_field(src: &[u8], key: &[u8]) -> u8[] {
     return out;
 }
 
+fn is_image_path_bytes(path: &[u8]) -> bool {
+    low := path.trim().to_lower();
+    return low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".webp")
+        || low.ends_with(".gif") || low.ends_with(".bmp") || low.ends_with(".tga") || low.ends_with(".exr")
+        || low.ends_with(".hdr") || low.ends_with(".ico") || low.ends_with(".svg") || low.ends_with(".avif")
+        || low.ends_with(".tif") || low.ends_with(".tiff");
+}
+
+fn strip_borg_mcp_prefix(raw: &[u8]) -> u8[] {
+    low := raw.to_lower();
+    if low.starts_with("mcp__borg_agent__") && (raw.len() > 17) {
+        return raw[17..raw.len()].copy();
+    }
+    return raw.copy();
+}
+
 fn human_tool_name(raw: &[u8]) -> u8[] {
-    lower := raw.to_lower();
+    norm := strip_borg_mcp_prefix(raw);
+    lower := norm.to_lower();
     match &lower[..] {
         "read_file" | "read" | "view_file" => { return "Read".bytes().copy(); },
+        "view" | "view_image" => { return "View".bytes().copy(); },
         "write_file" | "write" | "write_to_file" => { return "Write".bytes().copy(); },
         "edit_file" | "edit" | "apply_patch" | "replace_file_content" | "multi_replace_file_content" => { return "Edit".bytes().copy(); },
         "delete_file" | "delete" | "remove" => { return "Delete".bytes().copy(); },
@@ -844,7 +873,7 @@ fn human_tool_name(raw: &[u8]) -> u8[] {
         "python" | "runtime_exec" => { return "Run Python".bytes().copy(); },
         "web_search" | "search_web" => { return "Search web".bytes().copy(); },
         "show_image" => { return "Show image".bytes().copy(); },
-        "spawn_agent" => { return "Spawn".bytes().copy(); },
+        "spawn_agent" | "invoke_subagent" => { return "Spawn".bytes().copy(); },
         "list_agents" => { return "List agents".bytes().copy(); },
         "interrupt_agent" => { return "Stop agent".bytes().copy(); },
         "send_message" => { return "Send message".bytes().copy(); },
@@ -873,7 +902,12 @@ fn human_tool_name(raw: &[u8]) -> u8[] {
         "get_plan" => { return "Read plan".bytes().copy(); },
         "update_plan" => { return "Update plan".bytes().copy(); },
         "list_extensions" | "reload_extensions" => { return "Manage extensions".bytes().copy(); },
-        "other" | "tool" => { return "Action".bytes().copy(); },
+        "manage_subagents" => { return "Manage agents".bytes().copy(); },
+        "define_subagent" => { return "Define agent".bytes().copy(); },
+        "update_steps" => { return "Update steps".bytes().copy(); },
+        "ask_question" => { return "Ask".bytes().copy(); },
+        "schedule" => { return "Schedule".bytes().copy(); },
+        "other" | "tool" => { return "Call tool".bytes().copy(); },
         _ => {
             mut src := raw;
             if lower.starts_with("mcp__") && (raw.len() > 5) {
@@ -975,8 +1009,9 @@ fn human_tool_detail(raw_name: &[u8], human_name: &[u8], text: &[u8]) -> u8[] {
 
 // OG OperationKind: subagent-management calls are delegations (pink), watches pink, peers violet.
 fn tool_kind(raw: &[u8]) -> u8 {
-    match raw {
-        "spawn_agent" | "scout" | "list_agents" | "interrupt_agent" | "send_message" | "followup_task" | "wait_agent" | "broadcast_team" | "list_unread_team_messages" | "acknowledge_team_message" => { return tui_render::TOOL_KIND_DELEGATION; },
+    norm := strip_borg_mcp_prefix(raw).to_lower();
+    match &norm[..] {
+        "spawn_agent" | "invoke_subagent" | "scout" | "list_agents" | "interrupt_agent" | "send_message" | "followup_task" | "wait_agent" | "broadcast_team" | "list_unread_team_messages" | "acknowledge_team_message" => { return tui_render::TOOL_KIND_DELEGATION; },
         "watch" | "list_watchers" | "stop_watcher" | "await_watchers" => { return tui_render::TOOL_KIND_WATCH; },
         "list_instances" | "get_message_status" => { return tui_render::TOOL_KIND_PEER; },
         _ => { return tui_render::TOOL_KIND_PLAIN; }
@@ -1077,6 +1112,14 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
             outcome.append(&dec(it.exit_code.u64()));
         }
     }
+    if (name == "Read") && is_image_path_bytes(path_without_range(&detail)) {
+        name = "View".bytes().copy();
+        cleaned := path_without_range(&detail).copy();
+        detail = cleaned;
+        if (outcome == "1 line") || outcome.ends_with(" lines") || (outcome == "binary") {
+            outcome.clear();
+        }
+    }
     mut v := tui_render::ToolCallView::new(&name, &detail, &lang, &body);
     v.outcome = outcome;
     v.kind = tool_kind(&it.label);
@@ -1095,21 +1138,11 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
     return v;
 }
 
-// An image entry: blank rows the terminal image is drawn over, then its caption.
-fn image_text(it: &Item, width: u64) -> u8[] {
-    fit := image_cells(it.img_w, it.img_h, sub(width, 4).max(1).u32(), 24);
-    mut out := u8[10; fit.rows.u64()];
-    out.append("[image ");
-    out.append(&dec(it.img_w.u64()));
-    out.append("×");
-    out.append(&dec(it.img_h.u64()));
-    out.push(93);
-    caption := if it.text.len() != 0 { it.text.copy() } else { it.label.copy() };
-    if caption.len() != 0 {
-        out.push(32);
-        out.append(&caption);
-    }
-    return out;
+// The cells an image item's tile takes at transcript width `width` (unknown sizes draw at 320×200).
+fn image_fit(it: &Item, width: u64) -> CellsFit {
+    iw := if it.img_w != 0 { it.img_w } else { 320 };
+    ih := if it.img_h != 0 { it.img_h } else { 200 };
+    return image_cells(iw, ih, sub(width, 4).max(1).u32(), 24);
 }
 
 // Transcript entries formatted for `/export`.
@@ -1118,13 +1151,25 @@ pub fn export_entries(m: &Model, width: u64) -> tui_render::RenderEntry[] {
     return build_entries(m, width.max(20), &mut items);
 }
 
+// `send_user_message` calls are drawn as their note, not as a call.
+fn is_user_message_call(it: &Item) -> bool {
+    return (it.label == "send_user_message") || (it.label == "mcp__borg_agent__send_user_message");
+}
+
 // The render entries of the transcript (checkpoints are not drawn), with the item behind each.
 fn build_entries(m: &Model, width: u64, items: &mut u64[]) -> tui_render::RenderEntry[] {
     v := &m.settings.values;
     mut out := tui_render::RenderEntry[];
+    // `diff_expansion` "Until next action" keeps only the newest call's diff preview open.
+    mut last_call := m.items.len();
+    for i, it in &m.items {
+        if ((it.kind == .Tool) || (it.kind == .Diff)) && !is_user_message_call(it) {
+            last_call = i;
+        }
+    }
     for i, it in &m.items {
         k := it.kind;
-        if (k == .Checkpoint) || ((k == .Tool) && (it.label == "send_user_message")) {
+        if (k == .Checkpoint) || ((k == .Tool) && is_user_message_call(it)) {
             continue;
         }
         mut e := tui_render::RenderEntry::new(.Notice, &it.text);
@@ -1161,6 +1206,7 @@ fn build_entries(m: &Model, width: u64, items: &mut u64[]) -> tui_render::Render
             }
         } else if (k == .Tool) || (k == .Diff) {
             e = tui_render::RenderEntry::tool(tool_view(it));
+            e.tool.preview = (v.diff_expansion == 0) || ((v.diff_expansion == 2) && (i == last_call));
         } else if k == .Plan {
             e = tui_render::RenderEntry::new(.Plan, "");
             e.expanded = it.expanded;
@@ -1178,8 +1224,9 @@ fn build_entries(m: &Model, width: u64, items: &mut u64[]) -> tui_render::Render
             e = tui_render::RenderEntry::new(.Error, &it.text);
             e.label = it.label.copy();
         } else if k == .Image {
-            e = tui_render::RenderEntry::new(.Notice, &image_text(it, width));
-            e.label = "image".bytes().copy();
+            // The daemon's stock alt text is not a caption.
+            e = tui_render::RenderEntry::new(.Image, if it.text == "attached image" { "" } else { &it.text });
+            e.status = image_fit(it, width).rows.u16();
         }
         e.time = time_label(m, it.at_ms);
         out.push(e);
@@ -1303,15 +1350,19 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
         h = mix(mix(h, it.block_id), it.rev);
         running = running || it.is_running();
     }
-    h = mix(mix(mix(h, m.hovered_entry), m.hovered_link.u64()), run_viewport_h(m));
+    h = mix(h, run_viewport_h(m));
     for r in &m.run_views {
         h = mix(mix(mix(mix(h, r.block_id), r.scroll), flag(r.expanded)), flag(r.follow));
     }
     v := &m.settings.values;
     h = mix_bytes(mix_bytes(h, &v.user_label), &v.assistant_label);
-    h = mix(mix(h, v.utc_offset_s.wrap_u64()), flag(v.auto_expand_tools));
+    h = mix(mix(mix(h, v.utc_offset_s.wrap_u64()), flag(v.auto_expand_tools)), v.diff_expansion);
     if running {
-        h = mix(h, m.wall_ms / 1000);
+        sec := if m.freeze_timers && (m.frozen_timer_sec != 0) { m.frozen_timer_sec } else { m.wall_ms / 1000 };
+        if !m.freeze_timers {
+            m.frozen_timer_sec = sec;
+        }
+        h = mix(h, sec);
     }
     h = h.max(1);
     if h == m.render_key {
@@ -1321,8 +1372,10 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
     entries := build_entries(m, width, &mut items);
     mut opts := tui_render::RenderOptions::new(width);
     opts.now_ms = m.wall_ms;
-    opts.hovered_entry = m.hovered_entry;
-    opts.hovered_link = m.hovered_link;
+    // Hover styling is applied directly onto visible viewport rows in `draw_transcript`, so moving
+    // the pointer or scrolling never triggers a full transcript re-render.
+    opts.hovered_entry = tui_render::NO_INDEX;
+    opts.hovered_link = 0;
     opts.animate = false;
     opts.viewport_h = run_viewport_h(m);
     mut pins := u64[];
@@ -1409,6 +1462,18 @@ fn paint_row_bg(grid: &mut tui_term::CellGrid, x: u16, y: u16, w: u16, bg: tui_t
     for cx in x.u64()..end {
         mut c := grid.get(cx.u16(), y);
         if c.bg == tui_term::RESET {
+            c.bg = bg;
+            grid.set(cx.u16(), y, c);
+        }
+    }
+}
+
+// Lifts an entry's background (terminal default or MESSAGE_BG) to MESSAGE_HOVER_BG on visible rows.
+fn paint_hover_bg(grid: &mut tui_term::CellGrid, x: u16, y: u16, w: u16, bg: tui_term::Color) {
+    end := (x.u64() + w.u64()).min(grid.cols().u64());
+    for cx in x.u64()..end {
+        mut c := grid.get(cx.u16(), y);
+        if (c.bg == tui_term::RESET) || (c.bg == tui_term::MESSAGE_BG) {
             c.bg = bg;
             grid.set(cx.u16(), y, c);
         }
@@ -1705,7 +1770,12 @@ fn draw_transcript(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_sta
     lay := m.layout;
     total := m.rendered.lines.len();
     s.viewport.rows = lay.transcript_h;
-    s.viewport.set_content_lines(total);
+    if m.preserve_bottom_scroll {
+        s.viewport.set_content_lines_prepend(total);
+        m.preserve_bottom_scroll = false;
+    } else {
+        s.viewport.set_content_lines(total);
+    }
     first := s.viewport.first_visible_line();
     m.first_visible = first;
     m.image_slots.clear();
@@ -1727,6 +1797,24 @@ fn draw_transcript(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_sta
         } else {
             draw_line_clip(grid, lay.x0, y, lay.w, lay.text_w, &m.rendered.lines[row]);
         }
+        if (m.hovered_entry != tui_render::NO_INDEX) && (m.rendered.meta[row].entry_idx == m.hovered_entry) {
+            paint_hover_bg(grid, lay.x0, y, lay.w, tui_term::MESSAGE_HOVER_BG);
+        }
+    }
+    if m.hovered_link != 0 {
+        for l in &m.rendered.links {
+            if (l.id == m.hovered_link) && (l.row >= first) && (l.row < first + h) && (l.start < lay.text_w.u64()) {
+                y := lay.transcript_y + (l.row - first).u16();
+                end_col := l.end.min(lay.text_w.u64());
+                for cx in l.start..end_col {
+                    x := lay.x0 + cx.u16();
+                    mut c := grid.get(x, y);
+                    c.fg = tui_term::LIGHT_CYAN;
+                    c.attrs = c.attrs | tui_term::ATTR_UNDERLINE;
+                    grid.set(x, y, c);
+                }
+            }
+        }
     }
     // A hovered run header lifts like OG's.
     for run in &m.rendered.runs {
@@ -1734,20 +1822,28 @@ fn draw_transcript(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_sta
             paint_row_bg(grid, lay.x0, lay.transcript_y + (run.header_row - first).u16(), lay.w, tui_term::MESSAGE_HOVER_BG);
         }
     }
-    // Image tiles are drawn over the blank rows under their card's header, strictly clamped
-    // inside the transcript viewport so an image never overlaps the status bar or composer.
+    // Image tiles keep their full laid-out cell size (matching `image_fit`) while clamping the
+    // visible vertical slice into the transcript viewport, so scrolling clips smoothly without
+    // resizing or re-encoding the image on every row.
     for r in &m.rendered.rows {
         match m.item_of(r.entry_idx) {
             Some(i) => {
-                if (m.items[i].kind == .Image) && (r.start + 1 >= first) && (r.start + 1 < first + h) {
-                    iw := if m.items[i].img_w != 0 { m.items[i].img_w } else { 320 };
-                    ih := if m.items[i].img_h != 0 { m.items[i].img_h } else { 200 };
-                    avail_rows := sub(first + h, r.start + 1);
-                    if avail_rows >= 1 {
-                        fit := image_cells(iw, ih, sub(lay.text_w.u64(), 4).max(1).u32(), avail_rows.min(24).u32());
-                        if fit.rows <= avail_rows.u32() {
-                            m.image_slots.push(ImageSlot { item: i, x: lay.x0 + 2, y: lay.transcript_y + (r.start + 1 - first).u16(), cols: fit.cols.u16(), rows: fit.rows.u16() });
-                        }
+                if m.items[i].kind == .Image {
+                    fit := image_fit(&m.items[i], lay.text_w.u64());
+                    img_start := r.start;
+                    img_end := img_start + fit.rows.u64();
+                    vis_start := img_start.max(first);
+                    vis_end := img_end.min(first + h);
+                    if vis_start < vis_end {
+                        m.image_slots.push(ImageSlot {
+                            item: i,
+                            x: lay.x0 + 2,
+                            y: lay.transcript_y + (vis_start - first).u16(),
+                            cols: fit.cols.u16(),
+                            rows: (vis_end - vis_start).u16(),
+                            full_rows: fit.rows.u16(),
+                            skip_rows: (vis_start - img_start).u16()
+                        });
                     }
                 }
             },
@@ -3328,26 +3424,33 @@ pub const WHEEL_MAX_PENDING: i64 = 160;
 pub const SCROLL_FRAME_MS: u64 = 16;
 
 // Queued wheel scroll, eased over 16 ms frames: ceil(remaining / 8) lines a frame, 1..8.
-// Positive is up.
+// Positive is up. `step_at` advances by elapsed 16 ms frames so high-Hz wakeups never over-step
+// and slow frames catch up cleanly instead of leaving a scroll backlog.
 pub struct WheelEasing {
-    pub remaining: i64
+    pub remaining: i64,
+    pub last_ms: u64
 }
 
 impl WheelEasing {
     pub fn new() -> WheelEasing {
-        return WheelEasing { remaining: 0 };
+        return WheelEasing { remaining: 0, last_ms: 0 };
     }
     pub fn queue(&mut self, up: bool, repetitions: u64, viewport_h: u64) {
         n := (wheel_step_lines(viewport_h) * repetitions.max(1)).i64();
         mut r := self.remaining;
+        if r == 0 {
+            self.last_ms = 0;
+        }
         if up {
             if r < 0 {
                 r = 0;
+                self.last_ms = 0;
             }
             r += n;
         } else {
             if r > 0 {
                 r = 0;
+                self.last_ms = 0;
             }
             r -= n;
         }
@@ -3358,8 +3461,9 @@ impl WheelEasing {
     }
     pub fn cancel(&mut self) {
         self.remaining = 0;
+        self.last_ms = 0;
     }
-    // Lines to scroll this frame (positive up).
+    // Lines to scroll for one nominal 16 ms frame (positive up).
     pub fn step(&mut self) -> i64 {
         r := self.remaining;
         if r == 0 {
@@ -3373,6 +3477,46 @@ impl WheelEasing {
         }
         self.remaining = r - n;
         return n;
+    }
+    // Time-paced advance: steps once on the first frame, waits until 16 ms has elapsed between
+    // steps, and catches up missed frames (up to 16) if a draw ran late.
+    pub fn step_at(&mut self, now_ms: u64) -> i64 {
+        if self.remaining == 0 {
+            self.last_ms = 0;
+            return 0;
+        }
+        if self.last_ms == 0 {
+            self.last_ms = now_ms.max(1);
+            n := self.step();
+            if self.remaining == 0 {
+                self.last_ms = 0;
+            }
+            return n;
+        }
+        if now_ms < self.last_ms + SCROLL_FRAME_MS {
+            return 0;
+        }
+        frames := ((now_ms - self.last_ms) / SCROLL_FRAME_MS).max(1).min(16);
+        mut total: i64 = 0;
+        for _ in frames {
+            if self.remaining == 0 {
+                break;
+            }
+            total += self.step();
+        }
+        if self.remaining == 0 {
+            self.last_ms = 0;
+        } else {
+            next := self.last_ms + frames * SCROLL_FRAME_MS;
+            self.last_ms = if next + SCROLL_FRAME_MS < now_ms { now_ms } else { next };
+        }
+        return total;
+    }
+    pub fn next_due_ms(&self, now_ms: u64) -> u64 {
+        if self.last_ms == 0 {
+            return now_ms + SCROLL_FRAME_MS;
+        }
+        return (self.last_ms + SCROLL_FRAME_MS).max(now_ms);
     }
 }
 
@@ -3455,4 +3599,81 @@ pub fn image_escape(data: &[u8], p: ffi_media::BorgImgProtocol, cols: u32, rows:
         return u8[];
     }
     return ffi_media::take_buf(&mut buf);
+}
+
+pub struct KittyEncoded {
+    pub tx: u8[],
+    pub px_w: u32,
+    pub px_h: u32
+}
+
+// Decodes and fits `data` once for Kitty transmit-only (`a=t,i=<image_id>`), so subsequent scroll
+// frames only emit tiny ~45-byte `a=p` placement sequences instead of re-decoding/uploading PNGs.
+pub fn kitty_transmit_escape(data: &[u8], cols: u32, rows: u32, image_id: u32) -> KittyEncoded? {
+    if (data.len() == 0) || (image_id == 0) {
+        return None;
+    }
+    mut src := ffi_media::BorgImg { width: 0, height: 0, rgba: CMutPtr::null() };
+    mut fitted := ffi_media::BorgImg { width: 0, height: 0, rgba: CMutPtr::null() };
+    mut oc := ffi_media::U32Out { val: 0 };
+    mut orow := ffi_media::U32Out { val: 0 };
+    mut buf := ffi_media::BorgBuf { data: CMutPtr::null(), len: 0 };
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_media::borg_img_decode(data, &mut src);
+        if rc != ffi_media::BORG_OK {
+            return None;
+        }
+        rc = ffi_media::borg_img_fit(src, cols.max(1), rows.max(1), 10, 20, .Lanczos3, &mut fitted, &mut oc, &mut orow);
+        ffi_media::borg_img_free(&mut src);
+        if rc != ffi_media::BORG_OK {
+            return None;
+        }
+        rc = ffi_media::borg_img_encode_kitty(fitted, 0, 0, image_id, 1, &mut buf);
+        pw := fitted.width;
+        ph := fitted.height;
+        ffi_media::borg_img_free(&mut fitted);
+        if rc != ffi_media::BORG_OK {
+            return None;
+        }
+        mut tx := ffi_media::take_buf(&mut buf);
+        // `borg_img_encode_kitty` starts with `\x1b_Ga=T,...`; switch `a=T` -> `a=t` (transmit only).
+        if (tx.len() > 6) && (tx[0] == 27) && (tx[1] == 95) && (tx[2] == 71) && (tx[3] == 97) && (tx[4] == 61) && (tx[5] == 84) {
+            tx[5] = 116;
+        }
+        return Some(KittyEncoded { tx: tx, px_w: pw, px_h: ph });
+    }
+}
+
+// Appends cursor positioning + a Kitty `a=p` placement for an already-transmitted `image_id`,
+// cropping the vertical source rectangle cleanly when scrolled past the viewport edge.
+pub fn kitty_place_escape(out: &mut u8[], x: u16, y: u16, image_id: u32, cols: u16, vis_rows: u16, full_rows: u16, skip_rows: u16, px_w: u32, px_h: u32) {
+    if (image_id == 0) || (cols == 0) || (vis_rows == 0) || (full_rows == 0) {
+        return;
+    }
+    out.append("\x1b[");
+    tui_term::push_dec(out, y.u64() + 1);
+    out.push(59);
+    tui_term::push_dec(out, x.u64() + 1);
+    out.push(72);
+    out.append("\x1b_Ga=p,i=");
+    tui_term::push_dec(out, image_id.u64());
+    out.append(",p=1,C=1");
+    if ((skip_rows != 0) || (vis_rows < full_rows)) && (px_w != 0) && (px_h != 0) {
+        fr := full_rows.u64();
+        sy := (skip_rows.u64() * px_h.u64()) / fr;
+        ey := ((skip_rows.u64() + vis_rows.u64()).min(fr) * px_h.u64()) / fr;
+        sh := if ey > sy { ey - sy } else { 1 };
+        out.append(",x=0,y=");
+        tui_term::push_dec(out, sy);
+        out.append(",w=");
+        tui_term::push_dec(out, px_w.u64());
+        out.append(",h=");
+        tui_term::push_dec(out, sh);
+    }
+    out.append(",c=");
+    tui_term::push_dec(out, cols.u64());
+    out.append(",r=");
+    tui_term::push_dec(out, vis_rows.u64());
+    out.append(",q=2\x1b\\");
 }

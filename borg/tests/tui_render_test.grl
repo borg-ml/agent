@@ -1,6 +1,7 @@
 module tui_render_test;
 use tui_markdown;
 use tui_render;
+use tui_select;
 use tui_term;
 
 // Contracts of the OG transcript renderer: width-aware diffs, code gutters that rejoin, JSON trees,
@@ -108,9 +109,16 @@ fn diffs(st: &mut Stats) {
     check(st, "split syntax over both backgrounds", has_span(&wide[1], "let", tui_term::Style { fg: tui_term::SYNTAX_KEYWORD, bg: tui_term::DIFF_REMOVED_BG, attrs: 0 }) && has_span(&wide[1], "let", tui_term::Style { fg: tui_term::SYNTAX_KEYWORD, bg: tui_term::DIFF_ADDED_BG, attrs: 0 }));
     check(st, "split divider is neutral", has_span(&wide[1], " │ ", tui_term::fg(tui_term::DARK_GRAY)));
     mut infos := tui_markdown::LineInfo[];
-    mut lines := tui_markdown::StyledLine[];
-    tui_markdown::highlight_diff_source_info(d, 130, "rs", &mut lines, &mut infos);
-    check(st, "split rows report their divider column", (infos.len() == 2) && (infos[1].kind == tui_markdown::LINE_SPLIT_DIFF) && (cells(&lines[1].plain(), infos[1].divider, infos[1].divider + 3) == " │ "));
+    fence := tui_markdown::render_markdown_lines("```diff:rs\n@@ -1,2 +1,2 @@\n fn keep() {}\n-let a = 1;\n+let b = 2;\n```", 130, tui_term::PLAIN, false, &mut infos);
+    sr := fence.lines.len() - 1;
+    check(st, "split rows report their divider column", (infos.len() == fence.lines.len()) && (infos[sr].kind == tui_markdown::LINE_SPLIT_DIFF) && (cells(&fence.lines[sr].plain(), infos[sr].divider, infos[sr].divider + 3) == " │ "));
+
+    // Tool diffs use OG's compact gutter at any width: one number column (the destination line, or
+    // the source line of a deletion), `│ `, no `+`/`−` marker, no split panes; wraps under `┊ `.
+    mut compact := tui_markdown::StyledLine[];
+    mut cinfo := tui_markdown::LineInfo[];
+    tui_markdown::compact_diff_lines("@@ -9,2 +9,3 @@\n keep\n-old\n+new\n+const value = original_value + another_value + a_final_value;", 40, "rs", &mut compact, &mut cinfo);
+    check(st, "compact diff gutter", (compact.len() == 5) && (compact[0].plain().starts_with(" 9│ keep")) && compact[1].plain().starts_with("10│ old") && compact[2].plain().starts_with("10│ new") && (compact[1].fill == tui_term::DIFF_REMOVED_BG) && (compact[2].spans[0].style.fg == tui_term::DARK_GRAY) && compact[4].plain().starts_with("  ┊ ") && cinfo[4].cont && (cinfo[2].gutter == 4));
 
     unbalanced := diff_of("@@ -1 +1,3 @@\n-old\n+new one\n+new two\n+new three", 120, "");
     check(st, "missing split pane is neutral", (count(&unbalanced[1].plain(), "│") == 3) && (unbalanced[1].spans[0].style.bg == tui_term::RESET));
@@ -345,7 +353,7 @@ fn accordion(st: &mut Stats) {
     r_exec := ar.lines[ar.runs[0].content_start].plain();
     r_read := ar.lines[ar.runs[0].content_start + 1].plain();
     r_bg := ar.lines[ar.runs[0].content_start + 2].plain();
-    check(st, "lowercase tool names capitalize in run header and rows", has(&ah, "Execute, Read") && has(&r_exec, "› Executed") && has(&r_read, "≡ Read") && has(&r_bg, "↗ Executing…"));
+    check(st, "lowercase tool names capitalize in run header and rows", has(&ah, "Executed, Read, Executing") && has(&r_exec, "› Executed") && has(&r_read, "≡ Read") && has(&r_bg, "↗ Executing…"));
     check(st, "all action rows cut off consistently before the timestamp column", (ar.meta[ar.runs[0].content_start].content_end == 88) && (ar.meta[ar.runs[0].content_start + 1].content_end == 88) && (ar.meta[ar.runs[0].content_start + 2].content_end == 88) && has(&r_bg, " · Running in background") && r_read.ends_with("        22s "));
 
     // An inline diff preview is capped; expanding the call shows all of it.
@@ -363,6 +371,11 @@ fn accordion(st: &mut Stats) {
     solo[0].tool.status = tui_render::TOOL_SUCCEEDED;
     s1 := tui_render::render_transcript(&solo, &tui_render::RenderOptions::new(90));
     check(st, "inline diff preview is capped at 18 rows", (s1.lines.len() == 1 + 18 + 1) && has(&s1.lines[19].plain(), "… 42 more lines") && (s1.meta[1].diff_kind == 1));
+    sel := tui_select::selection_line_ranges(&s1.lines[1]);
+    check(st, "tool diff uses the compact gutter and copies without it", s1.lines[1].plain().starts_with("   1│ old 0") && (sel.len() == 1) && (sel[0].start == 6));
+    solo[0].tool.preview = false;
+    check(st, "collapsed diff preview shows only its call row", tui_render::render_transcript(&solo, &tui_render::RenderOptions::new(90)).lines.len() == 1);
+    solo[0].tool.preview = true;
     solo[0].tool.expanded = true;
     s2 := tui_render::render_transcript(&solo, &tui_render::RenderOptions::new(90));
     check(st, "expanded call shows the whole diff", s2.lines.len() == 61);
@@ -500,6 +513,22 @@ fn cards(st: &mut Stats) {
     check(st, "subagent card", sub_head == "▌ w_tui_render  ◌ waiting");
 }
 
+// Images, notices and errors carry no `▌ IMAGE` / `▌ NOTICE` / `▌ TURN_FAILED` heading rows.
+fn plain_rows(st: &mut Stats) {
+    mut img := tui_render::RenderEntry::new(.Image, "");
+    img.status = 3;
+    mut cap := tui_render::RenderEntry::new(.Image, "chart.png");
+    cap.status = 2;
+    mut note := tui_render::RenderEntry::new(.Notice, "Compacted 4 earlier messages.");
+    note.time = "12:01".bytes().copy();
+    mut err := tui_render::RenderEntry::new(.Error, "provider unavailable");
+    err.label = "turn_failed".bytes().copy();
+    err.time = "12:02".bytes().copy();
+    r := tui_render::render_transcript(&tui_render::RenderEntry[img, cap, note, err], &tui_render::RenderOptions::new(80));
+    check(st, "image rows start at the entry and add only a real caption", (r.rows[0].start == 0) && (r.rows[0].end == 3) && (r.rows[1].end - r.rows[1].start == 3) && (r.lines[r.rows[1].start + 2].plain() == "  chart.png"));
+    check(st, "notice and error are single activity rows", (r.lines[r.rows[2].start].plain() == "  12:01  Compacted 4 earlier messages.") && (r.rows[2].end - r.rows[2].start == 1) && (r.lines[r.rows[3].start].plain() == "  12:02  Turn failed: provider unavailable") && (r.lines[r.rows[3].start].spans[1].style.fg == tui_term::LIGHT_RED));
+}
+
 fn rich_tool_outcomes(st: &mut Stats) {
     mut read_v := tui_render::ToolCallView::new("Read", "src/engine_ui_canvas.grl:100-180", "rs", "");
     read_v.outcome = "81 lines".bytes().copy();
@@ -557,6 +586,7 @@ fn rich_tool_outcomes(st: &mut Stats) {
 fn main() -> u64 {
     mut st := Stats { passed: 0, failed: 0 };
     diffs(&mut st);
+    plain_rows(&mut st);
     code(&mut st);
     json(&mut st);
     reasoning(&mut st);

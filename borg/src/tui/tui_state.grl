@@ -1153,6 +1153,17 @@ impl ViewportState {
         return true;
     }
 
+    // New content height after prepending older history at the top: keeps `scroll` (distance from
+    // the bottom) unchanged so the user's current visible lines stay anchored without jumping.
+    pub fn set_content_lines_prepend(&mut self, lines: u64) -> bool {
+        if lines == self.content_lines {
+            return false;
+        }
+        self.content_lines = lines;
+        self.scroll = self.scroll.min(self.max_scroll());
+        return true;
+    }
+
     pub fn scroll_up(&mut self, lines: u64) -> bool {
         to := (self.scroll + lines).min(self.max_scroll());
         if to == self.scroll {
