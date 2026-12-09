@@ -289,9 +289,59 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/.." && pwd)"
 cd "$repo_root"
 
-for command in cargo just git awk python3; do
+for command in cargo just git awk python3 tar; do
   command -v "$command" >/dev/null 2>&1 || die "required command '$command' was not found"
 done
+
+if [[ "$mode" == "release" ]]; then
+  command -v gh >/dev/null 2>&1 || die "required command 'gh' was not found"
+  gh auth status >/dev/null 2>&1 || die "'gh' is not authenticated; run 'gh auth login' before releasing"
+fi
+
+host_target_triple() {
+  local os arch
+  os="$(uname -s)"
+  arch="$(uname -m)"
+  case "$os:$arch" in
+    Linux:x86_64) echo "x86_64-unknown-linux-gnu" ;;
+    Linux:aarch64|Linux:arm64) echo "aarch64-unknown-linux-gnu" ;;
+    Darwin:arm64|Darwin:aarch64) echo "aarch64-apple-darwin" ;;
+    Darwin:x86_64) echo "x86_64-apple-darwin" ;;
+    *) die "unsupported release host platform: $os/$arch" ;;
+  esac
+}
+
+publish_github_release() {
+  local version="$1"
+  local tag="$2"
+  local triple work stage tarball notes prev_tag
+  triple="$(host_target_triple)"
+  work="$(mktemp -d "${TMPDIR:-/tmp}/borg-gh-release.XXXXXX")"
+  stage="$work/stage"
+  mkdir -p -- "$stage"
+  run_build cargo build --release -p borg-display --locked
+  ./borg/tools/build.sh install --release "$stage"
+  tarball="borg-${triple}.tar.gz"
+  tar -C "$stage" -czf "$work/$tarball" bin lib share
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$work" && sha256sum "$tarball" > "${tarball}.sha256")
+  else
+    (cd "$work" && shasum -a 256 "$tarball" > "${tarball}.sha256")
+  fi
+  notes="$work/release-notes.md"
+  python3 "$script_dir/release-notes.py" extract "$version" CHANGELOG.md > "$notes"
+  if prev_tag="$(git describe --tags --abbrev=0 --match 'v*' "${tag}^" 2>/dev/null)"; then
+    printf '\n[Full changelog](%s/compare/%s...%s)\n' "$REPOSITORY_URL" "$prev_tag" "$tag" >> "$notes"
+  fi
+  echo "Publishing GitHub Release $tag with $tarball..."
+  if gh release view "$tag" >/dev/null 2>&1; then
+    gh release upload "$tag" "$work/$tarball" "$work/${tarball}.sha256" --clobber
+    gh release edit "$tag" --title "Borg Agent $version" --notes-file "$notes" --latest
+  else
+    gh release create "$tag" "$work/$tarball" "$work/${tarball}.sha256"       --title "Borg Agent $version"       --notes-file "$notes"       --latest
+  fi
+  rm -rf -- "$work"
+}
 
 raw_version="$(workspace_version)" ||
   die "could not read [workspace.package].version from Cargo.toml"
@@ -412,6 +462,7 @@ if [[ "$recovered" -eq 1 ]]; then
   fi
   echo "Pushing $tag atomically to $remote to publish $tag..."
   git push --atomic "$remote" "HEAD:refs/heads/$branch" "refs/tags/$tag"
+  publish_github_release "$target_version" "$tag"
   echo "Published $tag ($REPOSITORY_URL/releases/tag/$tag)."
   exit 0
 fi
@@ -462,5 +513,6 @@ git tag -a "$tag" -m "Borg Agent $target_version"
 
 echo "Pushing $tag atomically to $remote to publish $tag..."
 git push --atomic "$remote" "HEAD:refs/heads/$branch" "refs/tags/$tag"
+publish_github_release "$target_version" "$tag"
 
 echo "Published $tag ($REPOSITORY_URL/releases/tag/$tag)."
