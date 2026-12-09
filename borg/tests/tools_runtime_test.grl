@@ -13,6 +13,7 @@ use ffi_media;
 use tool_registry;
 use tool_builtins;
 use tool_codemode;
+use rt_context;
 
 struct Tally {
     pass: u64,
@@ -598,6 +599,96 @@ fn codemode_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext, ws: &string) 
     );
 }
 
+fn schema_tool(name: &str, desc: &str, schema: &str) -> rt_context::ToolSchema {
+    rt_context::ToolSchema { name: name.to_string(), description: desc.to_string(), input_schema_json: schema.to_string() }
+}
+
+// The model-facing runtime_exec surface: schema, argument policy, capability catalog served to
+// `borg.tools(...)`, and JavaScript/TypeScript cells on the Bun worker sharing the host bridge.
+fn runtime_exec_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext, ws: &string) {
+    tool := tool_codemode::runtime_exec_tool(true);
+    schema := json::parse(tool.input_schema_json.bytes()) ?? json::Value::Null;
+    props := schema.get(b"properties") ?? &json::Value::Null;
+    check(
+        t,
+        (tool.name == "runtime_exec") && props.get(b"code").is_some() && props.get(b"action").is_some()
+            && props.get(b"blocking").is_some() && props.get(b"async").is_some()
+            && props.get(b"say").is_some() && props.get(b"runtime").is_some(),
+        f"runtime_exec schema carries code/runtime/action/blocking/async/say: {tool.input_schema_json}"
+    );
+    check(
+        t,
+        !contains(tool_codemode::runtime_exec_tool(false).input_schema_json.bytes(), b"\"say\""),
+        "say is only added on request"
+    );
+    a1 := tool_codemode::parse_runtime_exec(&(json::parse(b"{\"code\":\"1\",\"blocking\":true,\"async\":true}") ?? json::Value::Null));
+    a2 := tool_codemode::parse_runtime_exec(&(json::parse(b"{\"code\":\"1\",\"runtime\":\"ruby\"}") ?? json::Value::Null));
+    a3 := tool_codemode::parse_runtime_exec(&(json::parse(b"{\"code\":\"1\",\"runtime\":\"typescript\",\"timeout_ms\":5000}") ?? json::Value::Null));
+    check(
+        t,
+        (a1.error.len() > 0) && (a2.error.len() > 0) && (a3.error.len() == 0) && (a3.timeout_ms == 5000)
+            && (tool_codemode::worker_family(a3.runtime.bytes()) == "javascript"),
+        "runtime_exec argument policy (blocking+async, runtime enum, timeout)"
+    );
+
+    tools := rt_context::ToolSchema[
+        schema_tool("send_message", "Send a message to another agent. Long detail.", "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"wake\":{\"type\":\"boolean\"}},\"required\":[\"target\",\"message\"]}"),
+        schema_tool("get_goal", "Read the goal.", "{\"type\":\"object\",\"properties\":{}}"),
+        schema_tool("update_goal", "Mark the goal.", "{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\",\"enum\":[\"active\",\"complete\"]}},\"required\":[\"status\"]}")
+    ];
+    listing := tool_codemode::prompt_listing(&tools, 12000);
+    check(
+        t,
+        contains(listing.bytes(), b"All 3 Borg capabilities")
+            && contains(listing.bytes(), b"send_message(target: str, message: str, wake?: bool)")
+            && contains(listing.bytes(), b"update_goal(status: \"active\"|\"complete\")"),
+        f"prompt listing renders brief signatures: {listing}"
+    );
+    check(
+        t,
+        contains(tool_codemode::prompt_listing(&tools, 20).bytes(), b"1 of 3 Borg capabilities"),
+        "prompt listing respects its budget"
+    );
+
+    here := fs::current_dir()!.show();
+    py := f"{here}/python/borg_worker.py";
+    mut w := tool_codemode::CodeWorker::new(tool_codemode::config_for_runtime(b"python", py.bytes(), ws.bytes()));
+    w.set_catalog(&tools);
+    c1 := w.eval(ctx, b"[t['name'] for t in borg.tools('goal')]", 20000);
+    check(t, c1.ok && (value_text(&c1) == "[\"get_goal\",\"update_goal\"]"), f"borg.tools(query) searches the catalog: {value_text(&c1)} {c1.error}");
+    c2 := w.begin_eval_as(b"javascript", b"1", 20000);
+    mut none := |op: &[u8], args: &json::Value| -> tool_codemode::HostReply { tool_codemode::HostReply::Unhandled };
+    mut c2run := c2;
+    while !w.poll_eval(&mut c2run, ctx, &mut none) {
+        tool_builtins::wait_fds(&[], 1, 5);
+    }
+    check(t, !c2run.outcome.ok && (c2run.outcome.error_type == "RuntimeMismatch"), "the Python worker refuses JavaScript cells");
+    w.shutdown(5000);
+
+    mut j := tool_codemode::CodeWorker::new(tool_codemode::config_for_runtime(b"typescript", py.bytes(), ws.bytes()));
+    match j.start() {
+        e: tool_builtins::ToolError => {
+            println("tools_runtime_test: no bun; skipping JavaScript/TypeScript checks ({})", e.show());
+            return;
+        },
+        _ => {}
+    }
+    j1 := j.eval(ctx, b"var n = 41\nawait borg.write('js/a.txt', 'from js', {create_parent_dirs: true})\nn + 1", 20000);
+    j2 := j.eval(ctx, b"[n, (await borg.read('js/a.txt')).text]", 20000);
+    mut jt := j.begin_eval_as(b"typescript", b"const k: number = n * 2\nk", 20000);
+    while !j.poll_eval(&mut jt, ctx, &mut none) {
+        tool_builtins::wait_fds(&[], 1, 5);
+    }
+    check(t, j1.ok && (value_text(&j1) == "42"), f"a JavaScript cell runs with host calls: {j1.error}");
+    check(t, j2.ok && (value_text(&j2) == "[41,\"from js\"]"), f"the Bun namespace persists across cells: {value_text(&j2)} {j2.error}");
+    check(t, jt.outcome.ok && (value_text(&jt.outcome) == "82"), f"TypeScript cells transpile on the same worker: {jt.outcome.error}");
+    j3 := j.eval(ctx, b"await new Promise(r => setTimeout(r, 30000))", 400);
+    j4 := j.eval(ctx, b"n", 20000);
+    check(t, j3.timed_out && !j3.worker_killed && (value_text(&j4) == "41"), "a timed-out async JavaScript cell is cancelled softly");
+    report := j.shutdown(5000);
+    check(t, report.clean, "the Bun worker shuts down cleanly");
+}
+
 fn main() {
     mut t := Tally { pass: 0, fail: 0 };
     dir := scratch();
@@ -611,6 +702,7 @@ fn main() {
     exec_tests(&mut t, &ctx);
     image_tests(&mut t, &ctx, &ws);
     codemode_tests(&mut t, &ctx, &ws);
+    runtime_exec_tests(&mut t, &ctx, &ws);
     fs::remove_dir_all(dir.bytes()) ?? ();
     println("tools_runtime_test: {} passed, {} failed", t.pass, t.fail);
     if t.fail != 0 {

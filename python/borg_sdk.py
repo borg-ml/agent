@@ -113,13 +113,13 @@ class _Calls:
     def edit(self, path, old_text, new_text, **kwargs):
         return self.call("edit_file", {"path": path, "old_text": old_text, "new_text": new_text, **kwargs})
 
-    def image(self, *paths):
+    def image(self, *paths, **kwargs):
         """Inspect PNG/JPEG pixels yourself (not shown to the human)."""
-        return self.call("inspect_image", {"paths": _flat_paths(paths)})
+        return self.call("inspect_image", {**kwargs, "paths": _flat_paths(paths + tuple(kwargs.pop("paths", ())))})
 
-    def show_image(self, *paths, caption=None):
-        """Show images in the human's transcript."""
-        arguments = {"paths": _flat_paths(paths)}
+    def show_image(self, *paths, caption=None, **kwargs):
+        """Show images in the human's transcript: show_image('a.png') or show_image(paths=[...])."""
+        arguments = {**kwargs, "paths": _flat_paths(paths + tuple(kwargs.pop("paths", ())))}
         if caption is not None:
             arguments["caption"] = caption
         return self.tool("show_image", arguments)

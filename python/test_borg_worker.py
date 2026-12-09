@@ -184,6 +184,9 @@ class WorkerTest(unittest.TestCase):
             "window_id": "w1", "element_id": "e7", "observation_id": "obs3", "confirmed": True, "op": "click"}})
         w.value("borg.show_image('a.png', caption='c')")
         self.assertEqual(w.host_calls[-1]["arguments"]["name"], "show_image")
+        # The Code Mode prompt documents the keyword form.
+        w.value("borg.show_image(paths=['b.png'])")
+        self.assertEqual(w.host_calls[-1]["arguments"]["arguments"], {"paths": ["b.png"]})
 
     def test_batch_dispatches_concurrently_and_propagates_errors(self):
         w = self.worker

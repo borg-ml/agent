@@ -379,6 +379,11 @@ def cmd_eval(message):
     started = time.monotonic()
     EXECUTION_COUNT += 1
     response = {"ok": True, "value": None}
+    runtime = message.get("runtime") or "python"
+    if runtime != "python":
+        sys.stdout, sys.stderr = previous
+        return {"ok": False, "error_type": "RuntimeMismatch", "stdout": "", "stderr": "", "duration_ms": 0,
+                "error": f"runtime {runtime!r} needs the Bun worker; this is the Python worker"}
     try:
         try:
             CANCEL.in_user = True

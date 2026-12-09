@@ -1,4 +1,5 @@
-// Persistent Python Code Mode worker supervisor: runs `python3 -B python/borg_worker.py` with its
+// Persistent Code Mode worker supervisor behind the `runtime_exec` tool: runs
+// `python3 -B python/borg_worker.py` (or `bun python/borg_worker_bun.js` for JavaScript/TypeScript) with its
 // stdin/stdout as the control pair (python/protocol.py frames: 4-byte big-endian length + UTF-8
 // JSON object, 16 MiB cap), keeps the namespace alive across `eval` calls, serves the worker's
 // `host_call`s (builtin tools through tool_builtins, checkpoints here, anything else through a
@@ -7,16 +8,29 @@
 module tool_codemode;
 use ffi_sys;
 use tool_builtins;
+use rt_context;
 use json;
 use strings;
 
 pub const MAX_FRAME: u64 = 16 * 1024 * 1024;
 pub const STDERR_LOG_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_EVAL_TIMEOUT_MS: u64 = 120000;
+pub const RUNTIME_EXEC_TOOL: string = "runtime_exec";
+// A `runtime_exec` call that is neither `blocking` nor `async` moves to the background after this.
+pub const AUTO_BACKGROUND_MS: u64 = 10000;
+// `timeout_ms` default and ceiling for `runtime_exec` (v1 parity: 30 minutes).
+pub const RUNTIME_EXEC_TIMEOUT_MS: u64 = 1800000;
+pub const MAX_CODE_BYTES: u64 = 524288;
+// System-prompt budget for the compact capability listing.
+pub const CAPABILITY_LISTING_BUDGET_CHARS: u64 = 12000;
 
 pub struct WorkerConfig {
     pub python: string,
-    // Path of python/borg_worker.py.
+    // Bun executable used when `runtime` is "javascript".
+    pub bun: string,
+    // Worker family: "python" (borg_worker.py) or "javascript" (borg_worker_bun.js, also runs TypeScript).
+    pub runtime: string,
+    // Path of python/borg_worker.py, or of python/borg_worker_bun.js for the Bun worker.
     pub script: string,
     // Working directory of the worker (the workspace root).
     pub cwd: string,
@@ -28,11 +42,43 @@ pub struct WorkerConfig {
 pub fn default_config(script: &[u8], cwd: &[u8]) -> WorkerConfig {
     WorkerConfig {
         python: "python3".to_string(),
+        bun: "bun".to_string(),
+        runtime: "python".to_string(),
         script: script.text(),
         cwd: cwd.text(),
         hello_timeout_ms: 15000,
         cancel_grace_ms: 1000,
     }
+}
+
+// "javascript" for the JavaScript/TypeScript runtimes (one Bun worker serves both), else "python".
+pub fn worker_family(runtime: &[u8]) -> &'static str {
+    if (runtime == b"javascript") || (runtime == b"typescript") {
+        return "javascript";
+    }
+    "python"
+}
+
+// borg_worker_bun.js next to the given borg_worker.py.
+pub fn bun_script_for(python_script: &[u8]) -> string {
+    mut cut: u64 = 0;
+    for i in python_script.len() {
+        if python_script[i] == 47 {
+            cut = i + 1;
+        }
+    }
+    f"{python_script[0..cut].text()}borg_worker_bun.js"
+}
+
+// The worker config serving `runtime` ("python", "javascript" or "typescript"); `python_script` is
+// the path of borg_worker.py and the Bun worker is taken from the same directory.
+pub fn config_for_runtime(runtime: &[u8], python_script: &[u8], cwd: &[u8]) -> WorkerConfig {
+    mut c := default_config(python_script, cwd);
+    if worker_family(runtime) == "javascript" {
+        c.runtime = "javascript".to_string();
+        c.script = bun_script_for(python_script);
+    }
+    c
 }
 
 // The caller's answer to a host operation the supervisor does not serve itself.
@@ -98,6 +144,8 @@ pub struct CodeWorker {
     pub pid: u64,
     pub python_version: string,
     pub checkpoints: json::Member[],
+    // Capabilities `borg.tools(query)` searches; empty leaves `capabilities` to the caller's handler.
+    pub catalog: rt_context::ToolSchema[],
     pub stderr_log: u8[],
     stderr_dropped: u64
 }
@@ -186,9 +234,15 @@ impl CodeWorker {
             pid: 0,
             python_version: "".to_string(),
             checkpoints: json::Member[],
+            catalog: rt_context::ToolSchema[],
             stderr_log: u8[],
             stderr_dropped: 0,
         }
+    }
+
+    // Sets the capabilities `borg.tools(query)` searches (the model-facing catalog).
+    pub fn set_catalog(&mut self, tools: &rt_context::ToolSchema[]) {
+        self.catalog = copy_tools(tools);
     }
 
     pub fn is_running(&self) -> bool {
@@ -200,7 +254,10 @@ impl CodeWorker {
         if self.running {
             return ();
         }
-        argv := string[self.config.python.text(), "-B", self.config.script.text()];
+        mut argv := string[self.config.python.text(), "-B", self.config.script.text()];
+        if self.config.runtime == "javascript" {
+            argv = string[self.config.bun.text(), self.config.script.text()];
+        }
         p := tool_builtins::spawn(&argv, self.config.cwd.bytes(), true)?;
         self.pid = p.id.pid.u64();
         self.proc = p;
@@ -371,6 +428,12 @@ impl CodeWorker {
 
     // Starts a cell evaluation without blocking; drive it with `poll_eval`.
     pub fn begin_eval(&mut self, code: &[u8], timeout_ms: u64) -> EvalRun {
+        rt := self.config.runtime.text();
+        self.begin_eval_as(rt.bytes(), code, timeout_ms)
+    }
+
+    // `begin_eval` for an explicit `runtime_exec` runtime ("python", "javascript", "typescript").
+    pub fn begin_eval_as(&mut self, runtime: &[u8], code: &[u8], timeout_ms: u64) -> EvalRun {
         mut out := blank_outcome();
         started := tool_builtins::now_ms();
         mut limit := timeout_ms;
@@ -392,7 +455,8 @@ impl CodeWorker {
             json::Member[
                 member("type", json::Value::Str("eval".to_string())),
                 member("id", json::Value::Str(id.text())),
-                member("code", json::Value::Str(code.to_text_lossy()))
+                member("code", json::Value::Str(code.to_text_lossy())),
+                member("runtime", json::Value::Str(runtime.text()))
             ]
         );
         if !self.send(&frame) {
@@ -533,7 +597,8 @@ impl CodeWorker {
             json::Member[
                 member("type", json::Value::Str("eval".to_string())),
                 member("id", json::Value::Str(id.text())),
-                member("code", json::Value::Str(code.to_text_lossy()))
+                member("code", json::Value::Str(code.to_text_lossy())),
+                member("runtime", json::Value::Str(self.config.runtime.text()))
             ]
         );
         if !self.send(&frame) {
@@ -649,6 +714,13 @@ impl CodeWorker {
             }
         } else if tool_builtins::is_builtin(op.bytes()) {
             reply = builtin_reply(ctx, op.bytes(), args, out);
+        } else if (op == "capabilities") && (self.catalog.len() > 0) {
+            query := field_str(args, b"query");
+            mut limit := field_u64(args, b"limit");
+            if (query.len() == 0) || (limit == 0) {
+                limit = if query.len() == 0 { self.catalog.len() } else { 10 };
+            }
+            reply = HostReply::Ok(capability_search(&self.catalog, query.bytes(), limit));
         } else if op == "runtime_checkpoint" {
             reply = self.save_checkpoint(args);
         } else if op == "runtime_restore" {
@@ -819,6 +891,540 @@ impl CodeWorker {
         report.clean = answered && exited && !report.killed && (report.exit_code == 0);
         report
     }
+}
+
+// ---- runtime_exec: the model-facing Code Mode tool ----------------------------------------------
+
+pub const RUNTIME_EXEC_DESCRIPTION: string = "Execute Python (default) or Bun JavaScript/TypeScript in the session's persistent runtime. All workspace, shell, search, edit, LSP, agent, watcher, goal, plan, history, desktop, and MCP tools live on the preloaded `borg` object (`borg` is already in scope; do not `import borg`). Batch related reads, searches, multi-file edits, writes, and shell verification into a single call with normal code, loops, `borg.batch([...])`, or `borg.aio` (`await asyncio.gather(...)`) instead of one round-trip per action. Variables, imports, and helpers persist across calls; while an earlier call still runs in the background, a new call runs in a fresh temporary worker (its result says so) instead of waiting. A call that times out or is cancelled stops the worker: the next result has `namespace_reset: true`. A nested `wait_agent` is capped to the call's remaining timeout minus 5 s (`timeout_capped_ms`); a nested `await_watchers` blocks until a named watcher exits or reports, input arrives, or that same cap, and returns `status` plus the watchers. Core SDK: `borg.read('relative/file')['text']` (workspace-relative), `borg.edit(path, old_text, new_text, replace_all=False)`, `borg.write(path, content, overwrite=True)`, `borg.search(pattern, path=..., literal=False)`, `borg.list(path='.')`/`borg.ls(...)`, `borg.exec('git status --short', max_output_tokens=2000, blocking=True)` (returns `stdout`, `stderr`, `exit_code` when finished; check `running`/`watch_id` for a background result; `chars` sends stdin), `borg.image(*paths)` (inspect PNG/JPEG yourself), `borg.tools('exec')` (discover schemas before guessing arguments), `borg.batch([('read', {'path': p}) for p in paths], return_exceptions=True)` (keep each result when another fails), `borg.mcp(name, args)`/`borg.mcp_tools()`, `borg.checkpoint(key, state)`/`borg.restore(key)`, `borg.rlm`, `borg.harness`, `cua.*`, plus every host capability as `borg.<name>(**kwargs)`. Trusted user-authority execution, not a sandbox. Calls auto-background after 10s unless `blocking: true` (code blocked in a nested `wait_agent`, `await_watchers` or `blocking=True` call stays foreground automatically, and `await_watchers` on a finished call waits for the background jobs it left running); `async: true` detaches immediately (`async_=True` on a Python SDK tool call).";
+const ACTION_FIELD: string = "One- or two-word summary for the live UI. Emit this as the first argument field. Presentation metadata only; it does not affect tool execution.";
+const BLOCKING_FIELD: string = "Wait until completion instead of auto-backgrounding after ten seconds. Cannot be combined with async: true. The user can still manually background the action.";
+const ASYNC_FIELD: string = "Optional execution policy: true detaches immediately; otherwise actions start synchronously and background after ten seconds without cancelling execution (unless blocking: true). Retrieve background results with list_watchers; do not repeat the action.";
+const SAY_FIELD: string = "Text for the user, shown verbatim before this call runs. Text written outside tool calls before a call is not shown, so put progress updates, answers, options and values here. Supports markdown.";
+
+// The `runtime_exec` tool. `say` adds the verbatim pre-call user text field (Claude: text written
+// before a tool call is not shown to the user).
+pub fn runtime_exec_tool(say: bool) -> rt_context::ToolSchema {
+    mut schema := "{\"type\": \"object\", \"properties\": {\"action\": {\"type\": \"string\", \"minLength\": 1, \"maxLength\": 64, \"description\": \"One- or two-word summary for the live UI. Emit this as the first argument field. Presentation metadata only; it does not affect tool execution.\"}, \"blocking\": {\"type\": \"boolean\", \"description\": \"Wait until completion instead of auto-backgrounding after ten seconds. Cannot be combined with async: true. The user can still manually background the action.\"}, \"async\": {\"type\": \"boolean\", \"description\": \"Optional execution policy: true detaches immediately; otherwise actions start synchronously and background after ten seconds without cancelling execution (unless blocking: true). Retrieve background results with list_watchers; do not repeat the action.\"}, \"runtime\": {\"type\": \"string\", \"enum\": [\"python\", \"javascript\", \"typescript\"], \"default\": \"python\"}, \"code\": {\"type\": \"string\", \"minLength\": 1, \"maxLength\": 524288}, \"timeout_ms\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 1800000}}, \"required\": [\"code\"], \"additionalProperties\": false}".to_string();
+    if say {
+        schema = with_say_field(schema.bytes());
+    }
+    rt_context::ToolSchema {
+        name: RUNTIME_EXEC_TOOL.to_string(),
+        description: RUNTIME_EXEC_DESCRIPTION.to_string(),
+        input_schema_json: schema
+    }
+}
+
+fn with_say_field(schema_json: &[u8]) -> string {
+    mut root := parse_schema(schema_json);
+    if let Some(props) = root.get(b"properties") {
+        mut ms := json::Member[];
+        if let Some(existing) = props.as_object() {
+            for m in existing {
+                if m.key != "say" {
+                    ms.push(json::Member { key: m.key.text(), value: clone_value(&m.value) });
+                }
+            }
+        }
+        ms.push(member("say", json::Value::Object(json::Member[
+            member("type", json::Value::Str("string".to_string())),
+            member("description", json::Value::Str(SAY_FIELD.to_string()))
+        ])));
+        root = replace_member(&root, b"properties", json::Value::Object(ms));
+    }
+    json::to_text(&root)
+}
+
+// v1 `add_action_metadata`: puts `action`, `blocking` and `async` first in a tool's input schema
+// and drops `action` from `required`. Use it on any other model-facing tool (e.g. `await_watchers`).
+pub fn add_action_metadata(schema_json: &[u8]) -> string {
+    root := parse_schema(schema_json);
+    mut ms := json::Member[
+        member("action", json::Value::Object(json::Member[
+            member("type", json::Value::Str("string".to_string())),
+            member("minLength", tool_builtins::jint(1)),
+            member("maxLength", tool_builtins::jint(64)),
+            member("description", json::Value::Str(ACTION_FIELD.to_string()))
+        ])),
+        member("blocking", json::Value::Object(json::Member[
+            member("type", json::Value::Str("boolean".to_string())),
+            member("description", json::Value::Str(BLOCKING_FIELD.to_string()))
+        ])),
+        member("async", json::Value::Object(json::Member[
+            member("type", json::Value::Str("boolean".to_string())),
+            member("description", json::Value::Str(ASYNC_FIELD.to_string()))
+        ]))
+    ];
+    if let Some(props) = root.get(b"properties") {
+        if let Some(existing) = props.as_object() {
+            for m in existing {
+                if (m.key != "action") && (m.key != "blocking") && (m.key != "async") {
+                    ms.push(json::Member { key: m.key.text(), value: clone_value(&m.value) });
+                }
+            }
+        }
+    }
+    mut out := replace_member(&root, b"properties", json::Value::Object(ms));
+    if let Some(req) = root.get(b"required") {
+        mut kept := json::Value[];
+        if let Some(items) = req.as_array() {
+            for r in items {
+                if (r.as_str() ?? &"".to_string()) != "action" {
+                    kept.push(clone_value(r));
+                }
+            }
+        }
+        out = replace_member(&out, b"required", json::Value::Array(kept));
+    }
+    json::to_text(&out)
+}
+
+fn parse_schema(text: &[u8]) -> json::Value {
+    match json::parse(text) {
+        v: json::Value => {
+            if v.as_object().is_some() {
+                return v;
+            }
+        },
+        e: json::Error => {}
+    }
+    json::Value::Object(json::Member[member("type", json::Value::Str("object".to_string()))])
+}
+
+// `v` with `key` set to `value` (appended when absent).
+fn replace_member(v: &json::Value, key: &[u8], value: json::Value) -> json::Value {
+    mut ms := json::Member[];
+    mut placed := false;
+    mut pending := json::Value[value];
+    if let Some(existing) = v.as_object() {
+        for m in existing {
+            if m.key.bytes() == key {
+                if !placed {
+                    ms.push(json::Member { key: m.key.text(), value: pending.remove(0) });
+                    placed = true;
+                }
+            } else {
+                ms.push(json::Member { key: m.key.text(), value: clone_value(&m.value) });
+            }
+        }
+    }
+    if !placed {
+        ms.push(json::Member { key: key.text(), value: pending.remove(0) });
+    }
+    json::Value::Object(ms)
+}
+
+// A tool as an MCP `tools/list` entry ({name, description, inputSchema}), for `agent_mcp.tools`.
+pub fn mcp_tool_json(t: &rt_context::ToolSchema) -> json::Value {
+    json::Value::Object(json::Member[
+        member("name", json::Value::Str(t.name.text())),
+        member("description", json::Value::Str(t.description.text())),
+        member("inputSchema", parse_schema(t.input_schema_json.bytes()))
+    ])
+}
+
+pub fn copy_tools(tools: &rt_context::ToolSchema[]) -> rt_context::ToolSchema[] {
+    mut out := rt_context::ToolSchema[];
+    for t in tools {
+        out.push(rt_context::ToolSchema { name: t.name.text(), description: t.description.text(), input_schema_json: t.input_schema_json.text() });
+    }
+    out
+}
+
+// The arguments of one `runtime_exec` call; `error` is non-empty when the call is malformed.
+pub struct RuntimeExecArgs {
+    // "python", "javascript" or "typescript".
+    pub runtime: string,
+    pub code: string,
+    pub timeout_ms: u64,
+    pub action: string,
+    pub say: string,
+    // Never auto-background.
+    pub blocking: bool,
+    // `async: true`: background immediately.
+    pub detach: bool,
+    pub error: string
+}
+
+pub fn parse_runtime_exec(args: &json::Value) -> RuntimeExecArgs {
+    mut a := RuntimeExecArgs {
+        runtime: field_str(args, b"runtime"),
+        code: field_str(args, b"code"),
+        timeout_ms: field_u64(args, b"timeout_ms"),
+        action: field_str(args, b"action"),
+        say: field_str(args, b"say"),
+        blocking: field_bool(args, b"blocking"),
+        detach: field_bool(args, b"async"),
+        error: "".to_string()
+    };
+    if a.runtime.len() == 0 {
+        a.runtime = "python".to_string();
+    }
+    if (a.runtime != "python") && (a.runtime != "javascript") && (a.runtime != "typescript") {
+        a.error = f"runtime must be \"python\", \"javascript\" or \"typescript\", not \"{a.runtime}\"";
+    } else if a.code.bytes().trim().len() == 0 {
+        a.error = "runtime code is empty".to_string();
+    } else if a.code.len() > MAX_CODE_BYTES {
+        a.error = f"runtime code exceeds {MAX_CODE_BYTES} bytes";
+    } else if a.blocking && a.detach {
+        a.error = "`blocking: true` cannot be combined with `async: true`".to_string();
+    }
+    if (a.timeout_ms == 0) || (a.timeout_ms > RUNTIME_EXEC_TIMEOUT_MS) {
+        a.timeout_ms = RUNTIME_EXEC_TIMEOUT_MS;
+    }
+    a
+}
+
+// True once a foreground `runtime_exec` cell should move to the background: it is still running
+// after AUTO_BACKGROUND_MS and the call asked for neither `blocking` nor `async`.
+pub fn auto_background_due(run: &EvalRun, a: &RuntimeExecArgs, now_ms: u64) -> bool {
+    !run.done && !a.blocking && !a.detach && (now_ms >= run.started_ms + AUTO_BACKGROUND_MS)
+}
+
+// The tool result of a finished `runtime_exec` cell (a superset of the old `python` result).
+pub fn outcome_json(out: &EvalOutcome, runtime: &[u8], note: &[u8]) -> json::Value {
+    mut ms := json::Member[
+        member("ok", json::Value::Bool(out.ok)),
+        member("runtime", json::Value::Str(runtime.text())),
+        member("value", clone_value(&out.value)),
+        member("stdout", json::Value::Str(out.stdout.text())),
+        member("stderr", json::Value::Str(out.stderr.text())),
+        member("error", json::Value::Str(out.error.text()))
+    ];
+    if out.error_type.len() > 0 {
+        ms.push(member("error_type", json::Value::Str(out.error_type.text())));
+    }
+    if out.cancelled {
+        ms.push(member("cancelled", json::Value::Bool(true)));
+    }
+    if out.timed_out {
+        ms.push(member("timed_out", json::Value::Bool(true)));
+    }
+    ms.push(member("namespace_reset", json::Value::Bool(out.namespace_reset)));
+    ms.push(member("execution_count", tool_builtins::jint(out.execution_count)));
+    ms.push(member("duration_ms", tool_builtins::jint(out.duration_ms)));
+    if note.len() > 0 {
+        ms.push(member("note", json::Value::Str(note.text())));
+    }
+    json::Value::Object(ms)
+}
+
+// The tool result returned when a cell moves to the background; `watch_id` names it for
+// `await_watchers`, `list_watchers` and `stop_watcher`.
+pub fn background_json(watch_id: &[u8], runtime: &[u8], run: &EvalRun, reason: &[u8]) -> json::Value {
+    json::Value::Object(json::Member[
+        member("status", json::Value::Str("running_in_background".to_string())),
+        member("running", json::Value::Bool(true)),
+        member("watch_id", json::Value::Str(watch_id.text())),
+        member("runtime", json::Value::Str(runtime.text())),
+        member("elapsed_ms", tool_builtins::jint(tool_builtins::now_ms() - run.started_ms)),
+        member("note", json::Value::Str(f"{reason.text()} It keeps running; its result arrives as a background notice. Wait with await_watchers (watch_ids: [\"{watch_id.text()}\"]), check list_watchers, or stop it with stop_watcher. Do not repeat the call."))
+    ])
+}
+
+// The note on a result that ran in a fresh temporary worker because `busy_id` holds the namespace.
+pub fn temporary_worker_note(runtime: &[u8], busy_id: &[u8]) -> string {
+    f"The persistent {worker_family(runtime)} namespace is busy with background job {busy_id.text()}, so this call ran in a fresh temporary worker: variables, imports and helpers from earlier calls are not defined here, and nothing defined here persists. Stop that job with stop_watcher (watch_id {busy_id.text()}) or wait for it with await_watchers to use the shared namespace again."
+}
+
+// ---- Code Mode system prompt and capability catalog ---------------------------------------------
+
+// The Code Mode block of the system prompt; `say` adds the verbatim-`say` paragraph (Claude).
+pub fn code_mode_prompt(say: bool) -> string {
+    mut s := "All tools on this harness run in code mode through `runtime_exec` (a persistent Python runtime by default, or Bun JavaScript/TypeScript via `runtime`). Include a short `action` summary first in every `runtime_exec` call so the live UI can display it while the code streams. The `borg` object is already preloaded in scope (do not `import borg`, and failures raise `borg.BorgError`). Variables, imports, and helper functions survive across calls. Batch related work into one terse Python `runtime_exec` call instead of spending a round-trip per action: read/search multiple files, run multi-file `borg.edit`/`borg.write` refactors, and verify with `borg.exec` or `borg.lsp_diagnostics` in a single turn using normal Python loops, `borg.batch([...])`, or `borg.aio` (`await asyncio.gather(...)`). Core SDK: `borg.read(path, ...)`, `borg.edit(path, old_text, new_text, replace_all=False)`, `borg.write(path, content, overwrite=True)`, `borg.search(pattern, path=..., literal=False)`, `borg.list(path='.')`/`borg.ls(...)`, `borg.exec(cmd, ...)`/`borg.sh(cmd, ...)`, `borg.image(*paths)` (inspect PNG/JPEG pixels yourself without printing base64), `borg.tools(query=None)` (discover full signatures), `borg.mcp(name, args)`/`borg.mcp_tools()`, `borg.checkpoint(key, state)`/`borg.restore(key)`, `borg.rlm`, `borg.harness`, and `cua.*` for desktop automation. Every capability named in the instructions or catalog below is called as `borg.<name>(**kwargs)` (for example `borg.get_goal()`, `borg.update_plan(...)`, `borg.spawn_agent(...)`, `borg.wait_agent()`, `borg.show_image(paths=[...])`, `borg.lsp_diagnostics(path=...)`). This is trusted user-authority execution, not a sandbox. Inside shell commands, `$BORG_AGENT_CLI` is the exact Borg executable when `borg` is not on PATH. Keep intermediate data in variables or files and print/return only concise results. Images from `borg.image(...)` or tool results are visible only to you, not the human; call `borg.show_image(paths=[...])` to show an image in the human's transcript.".to_string();
+    if say {
+        s.append("\n\n");
+        s.append("Text you write before a tool call is not shown to the user. Put everything the user should read before a tool runs (progress updates, answers to their questions, options, values, snippets) in that call's `say` field, which they see verbatim. A final answer with no tool call after it is shown in full.");
+    }
+    s
+}
+
+// Everything the system prompt needs for Code Mode: the block above, then the compact listing of
+// `capabilities` (the session's full flat tool catalog that `borg.<name>(**kwargs)` reaches).
+pub fn code_mode_instructions(capabilities: &rt_context::ToolSchema[], say: bool) -> string {
+    mut s := code_mode_prompt(say);
+    s.append("\n\n");
+    s.append(&prompt_listing(capabilities, CAPABILITY_LISTING_BUDGET_CHARS));
+    s
+}
+
+const BRIEF_OPTIONAL_FIELDS: u64 = 4;
+const BRIEF_ENUM_VALUES: u64 = 4;
+// A name-segment match scores this much; weaker matches come from the description or fields.
+const NAME_MATCH: u64 = 8;
+
+// `name(field: type, optional?: type) — first sentence of the description`.
+pub fn signature(t: &rt_context::ToolSchema) -> string {
+    render_signature(t, false)
+}
+
+// The prompt's form: at most four optional fields, long enums as `str`, no description.
+pub fn brief_signature(t: &rt_context::ToolSchema) -> string {
+    render_signature(t, true)
+}
+
+fn render_signature(t: &rt_context::ToolSchema, brief: bool) -> string {
+    schema := parse_schema(t.input_schema_json.bytes());
+    mut required := string[];
+    if let Some(req) = schema.get(b"required") {
+        if let Some(items) = req.as_array() {
+            for r in items {
+                if let Some(s) = r.as_str() {
+                    required.push(s.text());
+                }
+            }
+        }
+    }
+    empty := json::Member[];
+    mut props := &empty;
+    if let Some(p) = schema.get(b"properties") {
+        if let Some(ms) = p.as_object() {
+            props = ms;
+        }
+    }
+    // Required fields first, in the order the schema requires them.
+    mut order := string[];
+    for r in &required {
+        for m in props {
+            if m.key.bytes() == r.bytes() {
+                order.push(r.text());
+            }
+        }
+    }
+    for m in props {
+        if (m.key != "action") && !required.contains(&m.key) {
+            order.push(m.key.text());
+        }
+    }
+    mut rendered := string[];
+    mut optional_shown: u64 = 0;
+    for field in &order {
+        optional := !required.contains(field);
+        if brief && optional {
+            if optional_shown == BRIEF_OPTIONAL_FIELDS {
+                rendered.push("…".to_string());
+                break;
+            }
+            optional_shown += 1;
+        }
+        mut kind := "any".to_string();
+        for m in props {
+            if m.key.bytes() == field.bytes() {
+                mut long_enum := false;
+                if let Some(e) = m.value.get(b"enum") {
+                    long_enum = e.len() > BRIEF_ENUM_VALUES;
+                }
+                kind = if brief && long_enum { "str".to_string() } else { type_name(&m.value) };
+            }
+        }
+        mark := if optional { "?" } else { "" };
+        rendered.push(f"{field}{mark}: {kind}");
+    }
+    fields := rendered.join(b", ").text();
+    summary := first_sentence(t.description.bytes());
+    if brief || (summary.len() == 0) {
+        return f"{t.name}({fields})";
+    }
+    f"{t.name}({fields}) — {summary}"
+}
+
+fn type_name(p: &json::Value) -> string {
+    if let Some(e) = p.get(b"enum") {
+        if let Some(values) = e.as_array() {
+            mut parts := string[];
+            for v in values {
+                parts.push(json::to_text(v));
+            }
+            return parts.join(b"|").text();
+        }
+    }
+    if let Some(t) = p.get(b"type") {
+        if let Some(kind) = t.as_str() {
+            if kind.bytes() == b"array" {
+                if let Some(items) = p.get(b"items") {
+                    return f"{type_name(items)}[]";
+                }
+                return "any[]".to_string();
+            }
+            if kind.bytes() == b"integer" {
+                return "int".to_string();
+            }
+            if kind.bytes() == b"boolean" {
+                return "bool".to_string();
+            }
+            if kind.bytes() == b"string" {
+                return "str".to_string();
+            }
+            return kind.text();
+        }
+        if let Some(kinds) = t.as_array() {
+            mut parts := string[];
+            for k in kinds {
+                if let Some(s) = k.as_str() {
+                    if s.bytes() != b"null" {
+                        parts.push(s.text());
+                    }
+                }
+            }
+            return parts.join(b"|").text();
+        }
+    }
+    "any".to_string()
+}
+
+fn first_sentence(text: &[u8]) -> string {
+    t := text.trim();
+    mut end := t.len();
+    for i in t.len() {
+        if (t[i] == 46) && (i + 1 < t.len()) && ((t[i + 1] == 32) || (t[i + 1] == 10)) {
+            end = i + 1;
+            break;
+        }
+    }
+    if end > 200 {
+        end = 200;
+        while (end > 0) && !t.is_char_boundary(end) {
+            end -= 1;
+        }
+    }
+    t[0..end].text()
+}
+
+fn lower(b: &[u8]) -> u8[] {
+    mut out := u8[];
+    for c in b {
+        out.push(if (c >= 65) && (c <= 90) { c + 32 } else { c });
+    }
+    out
+}
+
+fn has(hay: &[u8], needle: &[u8]) -> bool {
+    hay.find(needle).is_some()
+}
+
+fn term_matches(text: &[u8], term: &[u8]) -> bool {
+    if has(text, term) {
+        return true;
+    }
+    n := term.len();
+    (n > 3) && (term[n - 1] == 115) && has(text, &term[0..n - 1])
+}
+
+fn score(t: &rt_context::ToolSchema, term: &[u8]) -> u64 {
+    name := lower(t.name.bytes());
+    mut s: u64 = 0;
+    mut segment := false;
+    for seg in name.split(b"_") {
+        if seg == term {
+            segment = true;
+        }
+    }
+    if (name == term) || segment {
+        s += 20;
+    } else if term_matches(&name, term) {
+        s += NAME_MATCH;
+    }
+    if term_matches(&lower(t.description.bytes()), term) {
+        s += 4;
+    }
+    schema := parse_schema(t.input_schema_json.bytes());
+    mut fields := u8[];
+    if let Some(p) = schema.get(b"properties") {
+        if let Some(ms) = p.as_object() {
+            for m in ms {
+                for c in m.key.bytes() {
+                    fields.push(c);
+                }
+                fields.push(32);
+            }
+        }
+    }
+    if term_matches(&lower(&fields), term) {
+        s += 2;
+    }
+    s
+}
+
+struct Ranked {
+    score: u64,
+    name: string,
+    index: u64
+}
+
+fn ranked(tools: &rt_context::ToolSchema[], query: &[u8]) -> Ranked[] {
+    mut terms := u8[][];
+    mut cur := u8[];
+    for c in lower(query) {
+        alnum := ((c >= 97) && (c <= 122)) || ((c >= 48) && (c <= 57)) || (c >= 128);
+        if alnum {
+            cur.push(c);
+        } else if cur.len() > 0 {
+            terms.push(cur);
+            cur = u8[];
+        }
+    }
+    if cur.len() > 0 {
+        terms.push(cur);
+    }
+    mut out := Ranked[];
+    for i in tools.len() {
+        mut s: u64 = 0;
+        for term in &terms {
+            s += score(&tools[i], term);
+        }
+        if (terms.len() == 0) || (s > 0) {
+            out.push(Ranked { score: s, name: tools[i].name.text(), index: i });
+        }
+    }
+    out.sort_by(|a, b| (a.score > b.score) || ((a.score == b.score) && (a.name < b.name)));
+    out
+}
+
+// Capabilities ranked for `query` (name matches first, then description and field names), as
+// [{name, signature, description, input_schema}]; an empty query lists everything by name.
+pub fn capability_search(tools: &rt_context::ToolSchema[], query: &[u8], limit: u64) -> json::Value {
+    mut items := json::Value[];
+    for r in &ranked(tools, query) {
+        if items.len() >= limit {
+            break;
+        }
+        t := &tools[r.index];
+        items.push(json::Value::Object(json::Member[
+            member("name", json::Value::Str(t.name.text())),
+            member("signature", json::Value::Str(signature(t))),
+            member("description", json::Value::Str(t.description.text())),
+            member("input_schema", parse_schema(t.input_schema_json.bytes()))
+        ]));
+    }
+    json::Value::Array(items)
+}
+
+// Brief signatures for the system prompt, as many as fit `budget` characters (shortest first, so
+// a few huge capabilities cost a search instead of crowding out many small ones), then sorted by
+// name under a line saying whether that is every capability or how to find the rest.
+pub fn prompt_listing(tools: &rt_context::ToolSchema[], budget: u64) -> string {
+    mut sigs := string[];
+    for t in tools {
+        sigs.push(brief_signature(t));
+    }
+    sigs.sort_by(|a, b| (a.len() < b.len()) || ((a.len() == b.len()) && (a.bytes() < b.bytes())));
+    mut listed := string[];
+    mut used: u64 = 0;
+    for s in &sigs {
+        if used + s.len() > budget {
+            break;
+        }
+        used += s.len() + 1;
+        listed.push(s.text());
+    }
+    listed.sort_by(|a, b| a.bytes() < b.bytes());
+    total := sigs.len();
+    mut head := f"{listed.len()} of {total} Borg capabilities (call as `borg.<name>(**kwargs)`; find the rest via `borg.tools(\"query\")`)";
+    if listed.len() == total {
+        head = f"All {total} Borg capabilities (call as `borg.<name>(**kwargs)`; full descriptions/fields via `borg.tools(\"query\")`)";
+    }
+    body := listed.join(b"\n").text();
+    f"{head}:\n{body}"
 }
 
 // Deep copy of a JSON value.
