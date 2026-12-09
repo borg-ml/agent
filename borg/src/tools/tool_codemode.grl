@@ -593,6 +593,9 @@ impl CodeWorker {
                 ms.push(
                     member("error", json::Value::Str(f"host operation `{op.text()}` is not available"))
                 );
+            },
+            .Defer => {
+                return;
             }
         }
         self.send(&json::Value::Object(ms));
@@ -920,6 +923,21 @@ impl CodeWorker {
         if is_exec && (run.pending_exec.len() == 0) {
             run.outcome.host_calls += 1;
             call_id := field_str(m, b"id");
+            match fallback(op.bytes(), args) {
+                .Defer => {
+                    self.deferred.push(DeferredCall { id: call_id, name: "exec".to_string(), args: clone_value(exec_args), token: 0 });
+                    return;
+                },
+                .Unhandled => {},
+                .Ok(v) => {
+                    self.send_reply(call_id, b"Borg capability `exec`", HostReply::Ok(v));
+                    return;
+                },
+                .Err(e) => {
+                    self.send_reply(call_id, b"Borg capability `exec`", HostReply::Err(e));
+                    return;
+                }
+            }
             cmd := field_str(exec_args, b"cmd");
             if cmd.len() == 0 {
                 self.send_host_reply(call_id, HostReply::Err("`cmd` (string) is required".to_string()), b"exec");

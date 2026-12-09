@@ -1105,14 +1105,34 @@ impl McpServer {
 
     // The reply to a `tools/call` once the host answered with `text` (a JSON document).
     pub fn tool_result(&self, call: &HostCall, text: &[u8], is_error: bool) -> string {
+        empty := json::Value[];
+        self.tool_result_with_images(call, text, &empty, is_error)
+    }
+
+    pub fn tool_result_with_images(&self, call: &HostCall, text: &[u8], images: &json::Value[], is_error: bool) -> string {
         if is_error && self.legacy {
             return error_line(&call.request_id, TOOL_FAILED, text);
         }
         mut content := prov_types::JsonObject::new();
         content.str("type", "text");
         content.str("text", text);
+        mut items := json::Value[content.value()];
+        for im in images {
+            data := prov_types::text_of(im, "data");
+            if data.len() > 0 {
+                mut mime := prov_types::text_of(im, "media_type");
+                if mime.len() == 0 {
+                    mime = "image/png".to_string();
+                }
+                mut ib := prov_types::JsonObject::new();
+                ib.str("type", "image");
+                ib.str("data", &data);
+                ib.str("mimeType", &mime);
+                items.push(ib.value());
+            }
+        }
         mut o := prov_types::JsonObject::new();
-        o.set("content", .Array(json::Value[content.value()]));
+        o.set("content", .Array(items));
         o.set("isError", .Bool(is_error));
         if let Some(doc) = prov_types::parse_json(text) {
             if prov_types::is_object(&doc) {

@@ -386,11 +386,19 @@ fn agent_mcp() -> u64 {
                     ]);
                     mut out_text := "".to_string();
                     mut is_err := true;
+                    mut out_images := json::Value[];
                     match local_rpc_at(&sock, "agent_mcp.call", params, 120000) {
                         Some(reply) => {
                             if let Some(res) = reply.get("result") {
                                 out_text = prov_types::text_of(res, "content");
                                 is_err = field_bool(res, "is_error");
+                                if let Some(arr_v) = res.get("images") {
+                                    if let Some(arr) = arr_v.as_array() {
+                                        for im in arr {
+                                            out_images.push(prov_types::json_clone(im));
+                                        }
+                                    }
+                                }
                             } else if let Some(err) = reply.get("error") {
                                 out_text = match err.as_str() {
                                     Some(s) => s.bytes().text(),
@@ -404,7 +412,7 @@ fn agent_mcp() -> u64 {
                             out_text = "borgd did not answer agent_mcp.call".to_string();
                         }
                     }
-                    reply_line := srv.tool_result(&call, out_text.bytes(), is_err);
+                    reply_line := srv.tool_result_with_images(&call, out_text.bytes(), &out_images, is_err);
                     if !write_stdout_line(reply_line.bytes()) {
                         return 0;
                     }

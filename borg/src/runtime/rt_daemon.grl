@@ -8222,6 +8222,14 @@ impl Daemon {
                 busy_id = c.id.bytes().text();
             }
         }
+        if busy_id.len() == 0 {
+            for mc in &self.mcp_cells {
+                if !mc.temporary && (mc.session_raw == self.sessions[si].raw) && (mc.family.bytes() == fam.bytes()) {
+                    busy_id = "mcp".to_string();
+                    break;
+                }
+            }
+        }
         if busy_id.len() > 0 {
             wc := self.make_worker_config(si, runtime);
             mut w := tool_codemode::CodeWorker::new(wc);
@@ -8369,6 +8377,9 @@ impl Daemon {
             if op == b"mcp_tools" {
                 listed := me.mcp.tools_list_json(mono_ms());
                 return tool_codemode::HostReply::Ok(prov_types::parse_json(listed.bytes()) ?? json::Value::Array(json::Value[]));
+            }
+            if op == b"exec" {
+                return tool_codemode::HostReply::Defer;
             }
             if (op != b"borg_tool") && (op != b"mcp_call") {
                 return tool_codemode::HostReply::Unhandled;
@@ -8747,7 +8758,7 @@ impl Daemon {
             }
             return Some(jobj(ms));
         }
-        finished := Daemon::poll_shell(&mut self.sessions[si].cell_waits[wi].shell[0]);
+        finished := Daemon::poll_shell(&mut self.sessions[si].cell_waits[wi].shell[0], &mut self.reaping);
         if !finished && (now < self.sessions[si].cell_waits[wi].deadline_ms) {
             return None;
         }
@@ -12683,7 +12694,7 @@ impl Daemon {
         mut w := w0;
         match w.start() {
             e: tool_builtins::ToolError => {
-                self.return_code_worker(fam.bytes(), temp, w);
+                self.return_code_worker(si, fam.bytes(), temp, w);
                 msg := f"code mode worker: {e.show()}";
                 res := jobj(json::Member[jm("content", jstr(msg.bytes())), jm("is_error", jbool(true))]);
                 mut reply := json::to_text(&jobj(json::Member[jm("id", req_id), jm("result", res)]));
@@ -12719,20 +12730,12 @@ impl Daemon {
                 return true;
             }
         };
-        me := self;
-        mut bridge := |op: &[u8], hargs: &json::Value| -> tool_codemode::HostReply {
-            if op == b"mcp_tools" {
-                listed := me.mcp.tools_list_json(mono_ms());
-                return tool_codemode::HostReply::Ok(prov_types::parse_json(listed.bytes()) ?? json::Value::Array(json::Value[]));
-            }
-            if (op != b"borg_tool") && (op != b"mcp_call") {
-                return tool_codemode::HostReply::Unhandled;
-            }
-            empty := jobj(json::Member[]);
-            inner := hargs.get(b"arguments") ?? &empty;
-            me.code_tool(si, jget_str(hargs, b"name").bytes(), inner)
-        };
-        mc.worker.poll_eval(&mut mc.run, &ctx, &mut bridge)
+        self.serve_cell_waits(si, &mut mc.worker, mc.run.deadline_ms);
+        if self.poll_worker(si, &mut mc.worker, &mut mc.run, &ctx) {
+            return true;
+        }
+        self.serve_cell_waits(si, &mut mc.worker, mc.run.deadline_ms);
+        false
     }
 
     fn step_mcp_cells(&mut self) {
@@ -12741,6 +12744,9 @@ impl Daemon {
             pid := self.mcp_cells[k].peer_id;
             if !self.peer_alive(pid) {
                 mut mc := self.mcp_cells.remove(k);
+                if let Some(si_dead) = self.find_session(&mc.session_raw) {
+                    self.drop_cell_waits(si_dead, &mut mc.worker);
+                }
                 if let Some(ep) = mc.run.detach_pending_exec() {
                     self.reap_proc_async(ep, 200);
                 }
@@ -12766,14 +12772,23 @@ impl Daemon {
                 k += 1;
                 continue;
             }
-            self.return_code_worker(mc.family.bytes(), mc.temporary, mc.worker);
+            self.drop_cell_waits(si, &mut mc.worker);
+            self.return_code_worker(si, mc.family.bytes(), mc.temporary, mc.worker);
             self.record_captures(si, &mc.run.outcome.captures);
             doc := tool_codemode::outcome_json(&mc.run.outcome, mc.runtime.bytes(), mc.temp_note.bytes());
             content := json::to_text(&doc);
-            res := jobj(json::Member[
+            mut rmem := json::Member[
                 jm("content", jstr(content.bytes())),
                 jm("is_error", jbool(!mc.run.outcome.ok))
-            ]);
+            ];
+            if mc.run.outcome.images.len() > 0 {
+                mut imgs := json::Value[];
+                for im in &mc.run.outcome.images {
+                    imgs.push(tool_codemode::clone_value(im));
+                }
+                rmem.push(jm("images", json::Value::Array(imgs)));
+            }
+            res := jobj(rmem);
             reply := json::to_text(&jobj(json::Member[jm("id", mc.req_id), jm("result", res)]));
             self.send_json_line_to_peer(mc.peer_id, reply.bytes());
         }
