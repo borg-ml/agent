@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.25.1)
+## Unreleased (since 0.25.2)
+
+## 0.25.2 (2026-12-09)
 
 - Major TUI responsiveness upgrade matching high-refresh-rate displays across
   scrolling, typing, streaming, hover, and animations:
