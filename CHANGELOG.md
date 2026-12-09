@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.25.0)
+## Unreleased (since 0.25.1)
+
+## 0.25.1 (2026-12-09)
 
 - Eliminated TUI scroll lag and restored legacy image and resume behavior:
   - Cached rendered terminal images (16 entries) and switched Kitty rendering to

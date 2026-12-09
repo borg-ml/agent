@@ -23,7 +23,7 @@ extern "C" lib "c" as "read" fn c_read(fd: i32, buf: &mut [u8]) -> i64;
 // `borg`: the Borg terminal client. The TUI talks to borgd over the local socket through
 // borg_client; the subcommands are thin diagnostics and dispatchers to sibling binaries.
 
-const VERSION: string = "0.26.0-dev";
+const VERSION: string = "0.25.1";
 
 fn help() {
     println(f"borg {VERSION} - Borg terminal client
