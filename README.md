@@ -15,7 +15,7 @@ Borg Agent is a local-first coding agent built in **Grail `0.4.0`** with a nativ
 | `mobile/` | Expo / React Native mobile app and C++17 JSI TurboModule bindings |
 | `crates/borg-display/` | Linux headless Wayland compositor sidecar (`borg-display`) for `computer_use` private displays |
 | `python/` | Persistent Python Code Mode runtime worker |
-| `tools/` | Migration (`migrate_v1_to_v2.py`) and companion utilities |
+| `tools/` | Cap'n Proto codegen (`gen_capnp.py`), mock providers, and companion utilities |
 | `tests/` | Multi-binary E2E, bad-network chaos, and migration test suites |
 | `configs/` | Example configuration files (`agent.example.toml`, `editor.example.toml`, `ghostty-borg.conf`) |
 | `docs/` | Architecture, engineering specs, and operational docs |

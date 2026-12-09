@@ -17,6 +17,7 @@ use ffi_push;
 use net_tunnel;
 use prov_acp;
 use prov_types;
+use rt_migrate;
 
 extern "C" lib "c" as "read" fn c_read(fd: i32, buf: &mut [u8]) -> i64;
 
@@ -903,33 +904,7 @@ fn status() -> u64 {
 // ---- borg migrate ----
 
 fn migrate(rest: &u8[][]) -> u64 {
-    exe_dir := dir_of(&process::executable());
-    mut candidates := u8[][];
-    mut s := exe_dir.copy();
-    s.append("/../share/borg/tools/migrate_v1_to_v2.py");
-    candidates.push(s);
-    mut a := exe_dir.copy();
-    a.append("/../../tools/migrate_v1_to_v2.py");
-    candidates.push(a);
-    mut b := exe_dir.copy();
-    b.append("/../tools/migrate_v1_to_v2.py");
-    candidates.push(b);
-    for c in &candidates {
-        if fs::exists(c) {
-            mut argv := ["/usr/bin/env".bytes().copy(), "python3".bytes().copy(), c.copy()];
-            for r in rest {
-                argv.push(r.copy());
-            }
-            let Some(p) = spawn(&argv, false) else {
-                println("borg migrate: could not start python3");
-                return 126;
-            };
-            return wait(&p);
-        }
-    }
-    first := text(&candidates[0]);
-    println(f"borg migrate: tools/migrate_v1_to_v2.py not found (looked in {first})");
-    return 1;
+    return rt_migrate::run_cli(rest);
 }
 
 // ---- TUI ----

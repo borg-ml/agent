@@ -39,7 +39,6 @@ All `.grl` modules MUST strictly conform to `/home/shulgin/grail/docs/design/gra
 ├── tools/
 │   ├── gen_capnp.py             # Zero-dep multi-target Cap'n Proto codegen + libcapnp oracle verifier
 │   ├── mock_providers/          # Zero-dep deterministic mock Anthropic/OpenAI/Codex/Gemini-ACP/Search/Push harness
-│   └── migrate_v1_to_v2.py      # Idempotent Borg v1 -> Borg 0.25 SQLite WAL + FTS5 migrator
 ├── python/                      # Persistent Python code-mode worker + SDK + tests
 ├── packages/borg-client-ts/     # Shared zero-dep TS client runtime (Cap'n Proto v2, 4-lane QoS, outbox, view-store) for web & mobile
 ├── mobile/                      # Expo / React Native (New Arch + C++ JSI over libborg_client) iOS + Android app
@@ -193,7 +192,7 @@ Grail's work-stealing scheduler (`lib/sched.grl`) hands its worker queue to a sp
 - **Wave 1 (Completed & Verified Pre-Grail-0.4.0 Foundations):**
   - All 10 native C11 libraries (`native/`), unified `libborg_client` over Cap'n Proto v2 (`native/borg_client/`), and 1-RTT QR first-contact pairing (`BORG_HS_FLAG_PAIRING`, `borg_client_new_pairing`, `borg_client_pair_relay_ticket`)
   - Official Cap'n Proto v2 schema + 5 zero-dep codecs (`proto/`), live-verified against `libcapnp` and Grail `0.4.0` `stage2`
-  - Shared `@borg/client` (`packages/borg-client-ts/` with `NativeBorgClient` + live `libborg_client.so` FFI bridge), C++17 JSI TurboModule + iOS/Android bindings (`mobile/modules/borg-native-client/`), Expo Router New Arch mobile app (`mobile/`), persistent Python code-mode worker (`python/`), deterministic mock provider harness (`tools/mock_providers/`), and Borg v1→v2 migrator (`tools/migrate_v1_to_v2.py`)
+  - Shared `@borg/client` (`packages/borg-client-ts/` with `NativeBorgClient` + live `libborg_client.so` FFI bridge), C++17 JSI TurboModule + iOS/Android bindings (`mobile/modules/borg-native-client/`), Expo Router New Arch mobile app (`mobile/`), persistent Python code-mode worker (`python/`), deterministic mock provider harness (`tools/mock_providers/`) (Borg v1→v2 migration runs natively via `borg migrate` / `rt_migrate.grl`)
 - **Wave 5 (TUI & CLI):**
   - `w5_tui`: `borg/src/tui/{state,term,markdown,widgets,app}.grl` + `borg/src/bin/borg_main.grl`
 - **Wave 6 (End-to-End Integration, Stress/Chaos Verification & Main Cutover):**

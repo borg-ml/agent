@@ -1,10 +1,11 @@
-"""End-to-end check of tools/migrate_v1_to_v2.py against the real Borg v0.25 C store.
+"""End-to-end check of `borg migrate` (borg/src/runtime/rt_migrate.grl) against the real Borg C store.
 
 Failure modes guarded: a v1 journal that does not survive migration (lost or duplicated
 sessions/events on re-run, mutated source), and a v2 store the C engine cannot read
 (schema drift from borg_store.c, broken blobs, an FTS index the tailer disagrees with).
 """
 
+import ctypes
 import hashlib
 import json
 import os
@@ -19,9 +20,195 @@ import uuid
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-TOOL = REPO / "tools" / "migrate_v1_to_v2.py"
-sys.path.insert(0, str(TOOL.parent))
-import migrate_v1_to_v2 as mig
+RT_MIGRATE = REPO / "borg" / "src" / "runtime" / "rt_migrate.grl"
+EV_TEXT_MAX = 15
+EV_V1_EVENT = 100
+
+
+def find_borg_bin():
+    env = os.environ.get("BORG_BIN")
+    if env and Path(env).is_file():
+        return Path(env)
+    cand = REPO / "borg" / "build" / "borg"
+    if cand.is_file():
+        return cand
+    subprocess.run(
+        [str(REPO / "borg" / "tools" / "build.sh"), "build", "-o", str(cand), str(REPO / "borg" / "src" / "bin" / "borg_main.grl")],
+        check=True,
+    )
+    return cand
+
+
+def find_store_library():
+    for candidate in (
+        os.environ.get("BORG_STORE_LIB"),
+        REPO / "native" / "dist" / "lib" / "libborg_store.so",
+        REPO / "native" / "borg_store" / "build" / "libborg_store.so",
+    ):
+        if candidate and Path(candidate).is_file():
+            return Path(candidate)
+    return None
+
+
+class Records:
+    def __init__(self, buf, n):
+        self.b, self.p, self.end = buf, 0, n
+
+    def __iter__(self):
+        while self.p < self.end:
+            size = self.u(4)
+            start = self.p
+            yield self
+            self.p = start + size
+
+    def u(self, n, signed=False):
+        v = int.from_bytes(self.b[self.p : self.p + n], "little", signed=signed)
+        self.p += n
+        return v
+
+    def bytes(self):
+        n = self.u(4)
+        if n == 0xFFFFFFFF:
+            return None
+        v = bytes(self.b[self.p : self.p + n])
+        self.p += n
+        return v
+
+    def str(self):
+        v = self.bytes()
+        return None if v is None else v.decode()
+
+
+class Store:
+    OK, OK_MORE, TOO_SMALL = 0, 1, -8
+
+    def __init__(self, lib_path, v2_dir):
+        lib = self.lib = ctypes.CDLL(str(lib_path))
+        lib.borg_store_strerror.restype = ctypes.c_char_p
+        lib.borg_store_close.restype = None
+        self.st = ctypes.c_void_p()
+        d = Path(v2_dir)
+        self.call(
+            "open",
+            str(d / "journal.db").encode(),
+            str(d / "search.db").encode(),
+            str(d / "blobs").encode(),
+            2,
+            ctypes.byref(self.st),
+        )
+
+    def call(self, name, *args, ok=(0,)):
+        rc = getattr(self.lib, f"borg_store_{name}")(*args)
+        if rc not in ok:
+            raise RuntimeError(
+                f"borg_store_{name}: {self.lib.borg_store_strerror(rc).decode()} ({rc})"
+            )
+        return rc
+
+    def paged(self, name, *args):
+        cap = 1 << 16
+        while True:
+            buf, n, count = (
+                (ctypes.c_uint8 * cap)(),
+                ctypes.c_size_t(),
+                ctypes.c_uint32(),
+            )
+            rc = self.call(
+                name,
+                self.st,
+                *args,
+                buf,
+                ctypes.c_size_t(cap),
+                ctypes.byref(n),
+                ctypes.byref(count),
+                ok=(self.OK, self.OK_MORE, self.TOO_SMALL),
+            )
+            if rc != self.TOO_SMALL:
+                return rc, Records(bytes(buf), n.value)
+            cap = max(cap * 2, n.value)
+
+    def sessions(self):
+        out, after = [], 0
+        while True:
+            rc, recs = self.paged(
+                "list_sessions", ctypes.c_uint64(after), ctypes.c_uint32(1000)
+            )
+            for r in recs:
+                s = {
+                    "session_id": r.str(),
+                    "parent": r.str(),
+                    "team_path": r.str(),
+                    "cwd": r.str(),
+                    "provider": r.str(),
+                    "model": r.str(),
+                    "phase": r.str(),
+                    "head_seq": r.u(8),
+                    "catalog_seq": r.u(8),
+                    "snapshot_seq": r.u(8),
+                    "title": r.str(),
+                }
+                out.append(s)
+                after = s["catalog_seq"]
+            if rc != self.OK_MORE:
+                return out
+
+    def events(self, sid):
+        out, after = [], 0
+        while True:
+            rc, recs = self.paged(
+                "read_events",
+                sid.encode(),
+                ctypes.c_uint64(after),
+                ctypes.c_uint32(1000),
+                ctypes.c_uint32(0),
+            )
+            for r in recs:
+                e = {
+                    "seq": r.u(8),
+                    "kind": r.u(4),
+                    "created_ms": r.u(8, True),
+                    "turn_id": r.str(),
+                    "payload": r.bytes(),
+                }
+                out.append(e)
+                after = e["seq"]
+            if rc != self.OK_MORE:
+                return out
+
+    def search(self, query, limit=50):
+        _, recs = self.paged("search", query.encode(), None, ctypes.c_uint32(limit))
+        return [{"session_id": r.str(), "seq": r.u(8), "kind": r.u(4)} for r in recs]
+
+    def blob(self, sha):
+        n = ctypes.c_size_t()
+        rc = self.call(
+            "get_blob",
+            self.st,
+            sha.encode(),
+            None,
+            ctypes.c_size_t(0),
+            ctypes.byref(n),
+            ok=(self.OK, self.TOO_SMALL),
+        )
+        buf = (ctypes.c_uint8 * max(n.value, 1))()
+        if rc == self.TOO_SMALL:
+            self.call(
+                "get_blob",
+                self.st,
+                sha.encode(),
+                buf,
+                ctypes.c_size_t(n.value),
+                ctypes.byref(n),
+            )
+        return bytes(buf)[: n.value]
+
+    def fts_rows_indexed(self):
+        stats = (ctypes.c_uint64 * 9)()
+        self.call("stats", self.st, ctypes.byref(stats))
+        return stats[6]
+
+    def close(self):
+        self.lib.borg_store_close(self.st)
 
 # The retired v1 SQLite session schema (crates/borg-agent-runtime/src/session_store.rs
 # before 02d4bc32), reduced to the tables the migration reads.
@@ -328,7 +515,7 @@ def write_v1_jsonl(directory):
 
 
 def build_library(tmp):
-    lib = mig.find_store_library()
+    lib = find_store_library()
     if lib:
         return lib
     if not shutil.which("gcc"):
@@ -367,9 +554,8 @@ class MigrateV1ToV2(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp(prefix="borg-migrate-test-")
+        cls.borg_bin = find_borg_bin()
         cls.lib = build_library(cls.tmp)
-        if cls.lib:
-            os.environ["BORG_STORE_LIB"] = str(cls.lib)
 
     @classmethod
     def tearDownClass(cls):
@@ -380,11 +566,10 @@ class MigrateV1ToV2(unittest.TestCase):
 
     def run_tool(self, *args, expect=0):
         proc = subprocess.run(
-            [sys.executable, str(TOOL), *args],
+            [str(self.borg_bin), "migrate", *args],
             capture_output=True,
             text=True,
             check=False,
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
         )
         self.assertEqual(proc.returncode, expect, proc.stdout + proc.stderr)
         return json.loads(proc.stdout)
@@ -397,9 +582,14 @@ class MigrateV1ToV2(unittest.TestCase):
             con.close()
 
     def test_schema_matches_c_engine(self):
-        source = (REPO / "native" / "borg_store" / "borg_store.c").read_text()
-        self.assertEqual(mig.JOURNAL_SCHEMA, c_string_literal(source, "JOURNAL_SCHEMA"))
-        self.assertEqual(mig.SEARCH_SCHEMA, c_string_literal(source, "SEARCH_SCHEMA"))
+        c_src = (REPO / "native" / "borg_store" / "borg_store.c").read_text()
+        grl_src = RT_MIGRATE.read_text()
+        def grl_const(name):
+            m = re.search(rf"pub const {name}: string = (\"(?:[^\"\\]|\\.)*\");", grl_src)
+            self.assertIsNotNone(m, f"missing {name} in {RT_MIGRATE}")
+            return json.loads(m.group(1))
+        self.assertEqual(grl_const("JOURNAL_SCHEMA"), c_string_literal(c_src, "JOURNAL_SCHEMA"))
+        self.assertEqual(grl_const("SEARCH_SCHEMA"), c_string_literal(c_src, "SEARCH_SCHEMA"))
 
     def test_sqlite_source_migrates_idempotently_and_reads_back_through_engine(self):
         v1, v2 = self.dir / "sessions.sqlite3", self.dir / "v2"
@@ -503,7 +693,7 @@ class MigrateV1ToV2(unittest.TestCase):
         if not self.lib:
             self.skipTest("libborg_store.so unavailable and gcc missing")
         self.assertEqual(third["verify"]["engine"]["events"], 20)
-        store = mig.Store(self.lib, v2)
+        store = Store(self.lib, v2)
         try:
             listed = {s["session_id"]: s for s in store.sessions()}
             self.assertEqual(set(listed), {PARENT, CHILD, ARCHIVED})
@@ -511,7 +701,7 @@ class MigrateV1ToV2(unittest.TestCase):
             texts = [
                 (e["kind"], e["payload"].decode())
                 for e in events
-                if e["kind"] <= mig.EV_TEXT_MAX
+                if e["kind"] <= EV_TEXT_MAX
             ]
             self.assertEqual(
                 texts,
@@ -528,11 +718,11 @@ class MigrateV1ToV2(unittest.TestCase):
             provider = next(
                 json.loads(e["payload"])
                 for e in events
-                if e["kind"] == mig.EV_V1_EVENT
+                if e["kind"] == EV_V1_EVENT
                 and json.loads(e["payload"])["v1"]["kind"]["type"] == "provider_event"
             )
             self.assertEqual(store.blob(provider["blobs"][PROVIDER_REF]), PROVIDER_BLOB)
-            store.call("search_wait", store.st, mig.ctypes.c_uint32(10000))
+            store.call("search_wait", store.st, ctypes.c_uint32(10000))
             self.assertEqual(
                 store.fts_rows_indexed(),
                 0,
