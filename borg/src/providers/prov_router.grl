@@ -22,6 +22,7 @@ use time;
 use ffi_sys;
 use ffi_tls;
 use net_http;
+use net_tunnel;
 use prov_types;
 use prov_anthropic;
 use prov_openai;
@@ -522,7 +523,7 @@ impl Connection {
         "".text()
     }
 
-    fn handshake(&mut self, host: &[u8], timeout_ms: u64, pooled_ctx: u64) -> NetError!() {
+    fn begin_tls(&mut self, host: &[u8], pooled_ctx: u64) -> NetError!() {
         sni := cstring(host);
         unsafe {
             _ := ffi_sys::borg_ipc_set_nonblocking(self.fd.i64(), 1);
@@ -541,22 +542,75 @@ impl Connection {
             if self.tls == 0 {
                 return tls_failure(0, "TLS connect");
             }
-            loop {
-                rc := ffi_tls::borg_tls_handshake(self.tls);
-                if rc == ffi_tls::BORG_TLS_OK {
-                    return ();
-                }
-                mut ready := false;
-                if rc == ffi_tls::BORG_TLS_WANT_READ {
-                    ready = wait_fd(self.fd, POLLIN, timeout_ms);
-                } else if rc == ffi_tls::BORG_TLS_WANT_WRITE {
-                    ready = wait_fd(self.fd, POLLOUT, timeout_ms);
-                } else {
-                    return tls_failure(self.tls, "TLS handshake");
-                }
-                if !ready {
-                    return net_error("timeout", "TLS handshake timed out");
-                }
+        }
+        ()
+    }
+
+    // One non-blocking TLS handshake step: 0 = established, 1 = want read, 2 = want write.
+    fn step_handshake(&mut self) -> NetError!u8 {
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_tls::borg_tls_handshake(self.tls);
+        }
+        if rc == ffi_tls::BORG_TLS_OK {
+            return 0;
+        }
+        if rc == ffi_tls::BORG_TLS_WANT_READ {
+            return 1;
+        }
+        if rc == ffi_tls::BORG_TLS_WANT_WRITE {
+            return 2;
+        }
+        tls_failure(self.tls, "TLS handshake")
+    }
+
+    // One non-blocking write step: (bytes written, want_dir: 0 = progress, 1 = read, 2 = write).
+    fn write_some_nowait(&mut self, data: &[u8]) -> NetError!(u64, u8) {
+        if self.tls == 0 {
+            s := net_tunnel::TcpStream { fd: self.fd.wrap_i32() };
+            r := s.write(data);
+            if r.st == .Ok {
+                return (r.n, 0);
+            }
+            if r.st == .WantWrite {
+                return (0, 2);
+            }
+            if r.st == .WantRead {
+                return (0, 1);
+            }
+            return net_error("io", "connection closed while sending the request");
+        }
+        mut n := ffi_tls::SizeOut { val: 0 };
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_tls::borg_tls_write(self.tls, data, &mut n);
+        }
+        if rc == ffi_tls::BORG_TLS_OK {
+            return (n.val, 0);
+        }
+        if rc == ffi_tls::BORG_TLS_WANT_WRITE {
+            return (0, 2);
+        }
+        if rc == ffi_tls::BORG_TLS_WANT_READ {
+            return (0, 1);
+        }
+        tls_failure(self.tls, "TLS write")
+    }
+
+    fn handshake(&mut self, host: &[u8], timeout_ms: u64, pooled_ctx: u64) -> NetError!() {
+        self.begin_tls(host, pooled_ctx)?;
+        loop {
+            st := self.step_handshake()?;
+            if st == 0 {
+                return ();
+            }
+            ready := if st == 1 {
+                wait_fd(self.fd, POLLIN, timeout_ms)
+            } else {
+                wait_fd(self.fd, POLLOUT, timeout_ms)
+            };
+            if !ready {
+                return net_error("timeout", "TLS handshake timed out");
             }
         }
     }
@@ -953,7 +1007,10 @@ enum StreamPhase: u8 {
     ReadBody = 2,
     ReadErrorBody = 3,
     Backoff = 4,
-    Done = 5
+    Done = 5,
+    Connecting = 6,
+    TlsHandshake = 7,
+    WriteReq = 8
 }
 
 // One streaming turn: connects (with retries) and yields normalized events as they arrive.
@@ -970,6 +1027,10 @@ pub struct TurnStream {
     reused: bool,
     retry_at_ms: u64,
     last_io_ms: u64,
+    connect_deadline_ms: u64,
+    want_write: bool,
+    req_bytes: u8[],
+    req_off: u64,
     url_tls: bool,
     url_host: string,
     url_port: u64,
@@ -1001,6 +1062,10 @@ pub fn start_turn(
         reused: false,
         retry_at_ms: 0,
         last_io_ms: 0,
+        connect_deadline_ms: 0,
+        want_write: false,
+        req_bytes: u8[],
+        req_off: 0,
         url_tls: false,
         url_host: "".text(),
         url_port: 0,
@@ -1021,6 +1086,8 @@ impl TurnStream {
 
     pub fn close(&mut self) {
         self.conn.close();
+        self.req_bytes.clear();
+        self.req_off = 0;
         self.phase = .Done;
         self.done = true;
     }
@@ -1035,10 +1102,17 @@ impl TurnStream {
 
     pub fn poll_fd(&self) -> i32 {
         if self.conn.open
-            && ((self.phase == .ReadHead) || (self.phase == .ReadBody) || (self.phase == .ReadErrorBody)) {
+            && ((self.phase == .Connecting) || (self.phase == .TlsHandshake) || (self.phase == .WriteReq) || (self.phase == .ReadHead) || (self.phase == .ReadBody) || (self.phase == .ReadErrorBody)) {
             return self.conn.fd.wrap_i32();
         }
         -1
+    }
+
+    pub fn poll_events(&self) -> u64 {
+        if (self.phase == .Connecting) || (((self.phase == .TlsHandshake) || (self.phase == .WriteReq)) && self.want_write) {
+            return POLLOUT;
+        }
+        POLLIN
     }
 
     pub fn has_pending(&self) -> bool {
@@ -1050,6 +1124,9 @@ impl TurnStream {
         }
         if self.phase == .Backoff {
             return host::now_ms() >= self.retry_at_ms;
+        }
+        if (self.phase == .Connecting) || (self.phase == .TlsHandshake) || (self.phase == .WriteReq) {
+            return false;
         }
         self.conn.has_pending()
     }
@@ -1064,6 +1141,12 @@ impl TurnStream {
         if self.phase == .Backoff {
             if self.retry_at_ms > now_ms {
                 return self.retry_at_ms - now_ms;
+            }
+            return 0;
+        }
+        if (self.phase == .Connecting) || (self.phase == .TlsHandshake) || (self.phase == .WriteReq) {
+            if self.connect_deadline_ms > now_ms {
+                return (self.connect_deadline_ms - now_ms).min(1000);
             }
             return 0;
         }
@@ -1213,12 +1296,16 @@ impl TurnStream {
         self.done = true;
     }
 
-    fn connect_pooled(&mut self, pool: &mut HttpPool, allow_reuse: bool) -> NetError!() {
+    // Starts a non-blocking TCP/TLS connection or reuses a pooled keep-alive socket.
+    fn begin_connect_pooled(&mut self, pool: &mut HttpPool, allow_reuse: bool) -> NetError!() {
         url := parse_url(&self.request.url)?;
         bytes := encode_request_mode(&self.request, &url, true)?;
         self.url_tls = url.tls;
         self.url_host = url.host.text();
         self.url_port = url.port;
+        now := host::now_ms();
+        self.req_bytes = bytes;
+        self.req_off = 0;
         if allow_reuse {
             if let Some(pair) = pool.take_idle(url.tls, &url.host, url.port) {
                 mut conn := Connection::closed();
@@ -1232,33 +1319,50 @@ impl TurnStream {
                 conn.parser.max_head = self.limits.max_head;
                 conn.parser.max_headers = self.limits.max_headers;
                 conn.parser.max_body = self.limits.max_body;
-                match conn.write_all(&bytes) {
-                    e: NetError => {
-                        _ := e;
-                        conn.close();
-                    },
-                    _ => {
-                        self.conn = conn;
-                        self.reused = true;
-                        self.last_io_ms = host::now_ms();
-                        self.phase = .ReadHead;
-                        return ();
-                    }
-                }
+                self.conn = conn;
+                self.reused = true;
+                self.connect_deadline_ms = now + self.limits.read_timeout_ms;
+                self.want_write = true;
+                self.phase = .WriteReq;
+                return ();
             }
         }
-        mut conn := open_connection_fresh(&url, &self.limits, Some(pool), true)?;
-        errdefer conn.close();
-        conn.write_all(&bytes)?;
+        addr := pool.resolve(&url.host)?;
+        if url.tls {
+            _ := pool.warm_tls();
+        }
+        ip_str := addr.format();
+        host_port := if addr.family() == 6 {
+            f"[{ip_str}]:{url.port}"
+        } else {
+            f"{ip_str}:{url.port}"
+        };
+        tcp := match net_tunnel::TcpStream::open(host_port.bytes()) {
+            s: net_tunnel::TcpStream => s,
+            e: net_tunnel::NetError => {
+                _ := e;
+                return net_error("connect", &f"cannot connect to {url.host}:{url.port}");
+            }
+        };
+        mut conn := Connection::closed();
+        conn.fd = tcp.fd.u64();
+        conn.open = true;
+        conn.keep_alive = true;
+        conn.read_timeout_ms = self.limits.read_timeout_ms;
+        conn.parser.max_head = self.limits.max_head;
+        conn.parser.max_headers = self.limits.max_headers;
+        conn.parser.max_body = self.limits.max_body;
         self.conn = conn;
         self.reused = false;
-        self.last_io_ms = host::now_ms();
-        self.phase = .ReadHead;
+        self.connect_deadline_ms = now + self.limits.connect_timeout_ms;
+        self.want_write = true;
+        self.phase = .Connecting;
         ()
     }
 
     // Event-driven non-blocking step for daemon poll loops: opens/reuses a keep-alive connection,
-    // reads headers & body chunks without blocking, and returns any parsed events immediately.
+    // drives TCP connect, TLS handshake, request write, and response head/body without blocking,
+    // and returns any parsed events immediately.
     pub fn poll_step(&mut self, pool: &mut HttpPool) -> prov_types::ProviderEvent[] {
         mut out := prov_types::ProviderEvent[];
         loop {
@@ -1274,7 +1378,7 @@ impl TurnStream {
             }
             if self.phase == .Connect {
                 self.attempts += 1;
-                match self.connect_pooled(pool, true) {
+                match self.begin_connect_pooled(pool, true) {
                     e: NetError => {
                         self.schedule_retry_or_fail(0, 0, prov_types::connection_lost(&f"{e.code}: {e.message}"), &mut out);
                         return out;
@@ -1282,8 +1386,133 @@ impl TurnStream {
                     _ => {}
                 }
             }
+            if self.phase == .Connecting {
+                s := net_tunnel::TcpStream { fd: self.conn.fd.wrap_i32() };
+                match s.finish_connect() {
+                    ready: bool => {
+                        if !ready {
+                            if host::now_ms() >= self.connect_deadline_ms {
+                                self.conn.close();
+                                self.schedule_retry_or_fail(0, 0, prov_types::connection_lost("connect: TCP connect timed out"), &mut out);
+                            }
+                            return out;
+                        }
+                        if self.url_tls {
+                            pooled_ctx := pool.warm_tls();
+                            host_b := self.url_host.copy();
+                            match self.conn.begin_tls(&host_b, pooled_ctx) {
+                                e: NetError => {
+                                    self.conn.close();
+                                    self.schedule_retry_or_fail(0, 0, prov_types::connection_lost(&f"{e.code}: {e.message}"), &mut out);
+                                    return out;
+                                },
+                                _ => {
+                                    self.want_write = true;
+                                    self.phase = .TlsHandshake;
+                                }
+                            }
+                        } else {
+                            self.connect_deadline_ms = host::now_ms() + self.limits.read_timeout_ms;
+                            self.want_write = true;
+                            self.phase = .WriteReq;
+                        }
+                    },
+                    e: net_tunnel::NetError => {
+                        _ := e;
+                        self.conn.close();
+                        msg := f"connect: cannot connect to {self.url_host}:{self.url_port}";
+                        self.schedule_retry_or_fail(0, 0, prov_types::connection_lost(&msg), &mut out);
+                        return out;
+                    }
+                }
+            }
+            if self.phase == .TlsHandshake {
+                mut hs_blocked := false;
+                loop {
+                    match self.conn.step_handshake() {
+                        st: u8 => {
+                            if st == 0 {
+                                self.connect_deadline_ms = host::now_ms() + self.limits.read_timeout_ms;
+                                self.want_write = true;
+                                self.phase = .WriteReq;
+                                break;
+                            }
+                            self.want_write = st == 2;
+                            if host::now_ms() >= self.connect_deadline_ms {
+                                self.conn.close();
+                                self.schedule_retry_or_fail(0, 0, prov_types::connection_lost("timeout: TLS handshake timed out"), &mut out);
+                                return out;
+                            }
+                            hs_blocked = true;
+                            break;
+                        },
+                        e: NetError => {
+                            self.conn.close();
+                            self.schedule_retry_or_fail(0, 0, prov_types::connection_lost(&f"{e.code}: {e.message}"), &mut out);
+                            return out;
+                        }
+                    }
+                }
+                if hs_blocked {
+                    return out;
+                }
+            }
+            if self.phase == .WriteReq {
+                mut wr_blocked := false;
+                while self.req_off < self.req_bytes.len() {
+                    match self.conn.write_some_nowait(&self.req_bytes[self.req_off..]) {
+                        res: (u64, u8) => {
+                            (n, want) := res;
+                            if n > 0 {
+                                self.req_off += n;
+                                self.connect_deadline_ms = host::now_ms() + self.limits.read_timeout_ms;
+                            } else {
+                                self.want_write = want == 2;
+                                if host::now_ms() >= self.connect_deadline_ms {
+                                    self.conn.close();
+                                    self.schedule_retry_or_fail(0, 0, prov_types::connection_lost("timeout: request write timed out"), &mut out);
+                                    return out;
+                                }
+                                wr_blocked = true;
+                                break;
+                            }
+                        },
+                        e: NetError => {
+                            stale := self.reused;
+                            self.conn.close();
+                            if stale {
+                                self.reused = false;
+                                match self.begin_connect_pooled(pool, false) {
+                                    e2: NetError => {
+                                        self.schedule_retry_or_fail(0, 0, prov_types::connection_lost(&f"{e2.code}: {e2.message}"), &mut out);
+                                        return out;
+                                    },
+                                    _ => {
+                                        wr_blocked = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            self.schedule_retry_or_fail(0, 0, prov_types::connection_lost(&f"{e.code}: {e.message}"), &mut out);
+                            return out;
+                        }
+                    }
+                }
+                if wr_blocked {
+                    return out;
+                }
+                if self.phase != .WriteReq {
+                    continue;
+                }
+                self.req_bytes.clear();
+                self.req_off = 0;
+                self.want_write = false;
+                self.last_io_ms = host::now_ms();
+                self.phase = .ReadHead;
+            }
             if self.phase == .ReadHead {
                 mut head_blocked := false;
+                mut retry_fresh := false;
                 while !self.conn.parser.head_complete() {
                     match self.conn.read_raw_nowait() {
                         r: RawRead => {
@@ -1306,13 +1535,14 @@ impl TurnStream {
                                     if stale {
                                         // Idle keep-alive peer closed cleanly before answering: retry fresh immediately.
                                         self.reused = false;
-                                        match self.connect_pooled(pool, false) {
+                                        match self.begin_connect_pooled(pool, false) {
                                             e: NetError => {
                                                 self.schedule_retry_or_fail(0, 0, prov_types::connection_lost(&f"{e.code}: {e.message}"), &mut out);
                                                 return out;
                                             },
                                             _ => {
-                                                continue;
+                                                retry_fresh = true;
+                                                break;
                                             }
                                         }
                                     }
@@ -1335,13 +1565,14 @@ impl TurnStream {
                             self.conn.close();
                             if stale {
                                 self.reused = false;
-                                match self.connect_pooled(pool, false) {
+                                match self.begin_connect_pooled(pool, false) {
                                     e2: NetError => {
                                         self.schedule_retry_or_fail(0, 0, prov_types::connection_lost(&f"{e2.code}: {e2.message}"), &mut out);
                                         return out;
                                     },
                                     _ => {
-                                        continue;
+                                        retry_fresh = true;
+                                        break;
                                     }
                                 }
                             }
@@ -1349,6 +1580,9 @@ impl TurnStream {
                             return out;
                         }
                     }
+                }
+                if retry_fresh {
+                    continue;
                 }
                 if head_blocked {
                     return out;
@@ -2128,6 +2362,36 @@ impl Child {
         first
     }
 
+    // Immediately closes stdio fds and detaches the child process for non-blocking background reaping.
+    pub fn detach_for_reap(&mut self) -> ffi_sys::BorgProc? {
+        if !self.open {
+            return None;
+        }
+        self.open = false;
+        unsafe {
+            ffi_sys::borg_fd_close(self.proc.stdin_fd);
+            ffi_sys::borg_fd_close(self.proc.stdout_fd);
+            if self.proc.stderr_fd >= 0 {
+                ffi_sys::borg_fd_close(self.proc.stderr_fd);
+            }
+        }
+        p := ffi_sys::BorgProc {
+            id: ffi_sys::BorgProcId {
+                pid: self.proc.id.pid,
+                start_ticks: self.proc.id.start_ticks,
+                boot_hash: self.proc.id.boot_hash
+            },
+            pgid: self.proc.pgid,
+            stdin_fd: -1,
+            stdout_fd: -1,
+            stderr_fd: -1
+        };
+        self.proc.stdin_fd = -1;
+        self.proc.stdout_fd = -1;
+        self.proc.stderr_fd = -1;
+        Some(p)
+    }
+
     // Closes stdin, waits up to `grace_ms` for exit, then kills the group. The exit code, or -1.
     pub fn close(&mut self, grace_ms: u64) -> i32 {
         if !self.open {
@@ -2436,6 +2700,10 @@ impl AcpProcess {
             mut ignored := prov_acp::AcpEvent[];
             self.client.handle(&line, &mut ignored);
         }
+    }
+
+    pub fn detach_for_reap(&mut self) -> ffi_sys::BorgProc? {
+        self.child.detach_for_reap()
     }
 
     pub fn close(&mut self) -> i32 {

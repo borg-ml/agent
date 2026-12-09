@@ -1086,12 +1086,74 @@ pub fn simple_options(values: &u8[][], current: &[u8]) -> PickerOption[] {
     return out;
 }
 
-pub fn effort_options(current: &[u8]) -> PickerOption[] {
+fn effort_rank(effort: &[u8]) -> u64? {
+    if effort == "none" { return Some(0); }
+    if effort == "minimal" { return Some(1); }
+    if effort == "low" { return Some(2); }
+    if effort == "medium" { return Some(3); }
+    if effort == "high" { return Some(4); }
+    if effort == "xhigh" { return Some(5); }
+    if effort == "max" { return Some(6); }
+    if effort == "ultra" { return Some(7); }
+    return None;
+}
+
+pub fn default_efforts_for(model: &[u8]) -> u8[][] {
     mut v := u8[][];
+    m := model.trim().to_lower();
+    if m.starts_with("gemini") {
+        for e in ["low", "medium", "high", "xhigh"] {
+            v.push(bytes_of(e));
+        }
+        return v;
+    }
     for e in ["low", "medium", "high", "xhigh", "max"] {
         v.push(bytes_of(e));
     }
+    return v;
+}
+
+pub fn clamp_effort_to(efforts: &u8[][], current: &[u8], optional: bool) -> u8[] {
+    if efforts.len() == 0 {
+        return current.copy();
+    }
+    req := current.trim().to_lower();
+    if (req == "none") && optional {
+        return bytes_of("none");
+    }
+    if req.len() == 0 {
+        return current.copy();
+    }
+    for e in efforts {
+        if e[..] == req[..] {
+            return e.copy();
+        }
+    }
+    let Some(want) = effort_rank(&req) else {
+        return current.copy();
+    };
+    mut best := efforts[0].copy();
+    mut best_gap: u64 = 8;
+    mut best_rank: u64 = 0;
+    for e in efforts {
+        rank := effort_rank(e) ?? 0;
+        gap := if rank > want { rank - want } else { want - rank };
+        if (gap < best_gap) || ((gap == best_gap) && (rank > best_rank)) {
+            best = e.copy();
+            best_gap = gap;
+            best_rank = rank;
+        }
+    }
+    return best;
+}
+
+pub fn effort_options_for(model: &[u8], current: &[u8]) -> PickerOption[] {
+    v := default_efforts_for(model);
     return simple_options(&v, current);
+}
+
+pub fn effort_options(current: &[u8]) -> PickerOption[] {
+    return effort_options_for("", current);
 }
 
 pub fn access_options(current: &[u8]) -> PickerOption[] {

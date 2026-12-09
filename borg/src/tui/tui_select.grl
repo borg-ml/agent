@@ -23,8 +23,6 @@ pub const OSC52_MAX_RAW_BYTES: u64 = 100000;
 pub const PASTE_COLLAPSE_CHARS: u64 = 1000;
 pub const PASTE_COLLAPSE_LINES: u64 = 4;
 const MAX_CLIPBOARD_IMAGE_BYTES: u64 = 52428800;
-// An environment string longer than this cannot reach the clipboard command (Linux MAX_ARG_STRLEN).
-const MAX_SYSTEM_COPY_BYTES: u64 = 131000;
 
 // ---- types ----
 
@@ -1103,25 +1101,34 @@ pub fn selection_point_for_row(ranges: &SelectionRowRange[], lines: &tui_markdow
     for i in ranges.len() {
         r := ranges[i];
         if r.start > row {
-            return SelectionPoint { entry: r.entry, offset: 0, body_row: r.body_start, column: column, uses_logical_offsets: false };
+            return SelectionPoint { entry: r.entry, offset: 0, body_row: r.body_start, column: 0, uses_logical_offsets: r.uses_logical_offsets };
         }
     }
     if ranges.len() > 0 {
         r := ranges[ranges.len() - 1];
-        span := (r.end - r.end.min(1)) - (r.end - r.end.min(1)).min(r.start);
-        return SelectionPoint { entry: r.entry, offset: 0, body_row: r.body_start + span, column: column, uses_logical_offsets: false };
+        last_row := (r.end - r.end.min(1)).max(r.start);
+        span := last_row - last_row.min(r.start);
+        mut p := SelectionPoint { entry: r.entry, offset: 0, body_row: r.body_start + span, column: MAX_COLUMN, uses_logical_offsets: false };
+        if r.uses_logical_offsets {
+            p.offset = logical_offset_for(lines, r, last_row, MAX_COLUMN);
+            p.uses_logical_offsets = true;
+        }
+        return p;
     }
     return SelectionPoint { entry: 0, offset: 0, body_row: row, column: column, uses_logical_offsets: false };
 }
 
 // The endpoint under a pointer at terminal cell (`pointer_x`, `pointer_y`), clamped into the
-// viewport, whose top row shows transcript row `first_visible`.
+// viewport, whose top row shows transcript row `first_visible`. Dragging below the viewport extends
+// to the full end of the bottom visible row rather than slicing it at `pointer_x`.
 pub fn selection_point_from_viewport(ranges: &SelectionRowRange[], lines: &tui_markdown::StyledLine[], viewport_x: u16, viewport_y: u16, viewport_w: u16, viewport_h: u16, first_visible: u64, pointer_x: u16, pointer_y: u16) -> SelectionPoint {
     right := (viewport_x.u64() + viewport_w.u64()).max(viewport_x.u64() + 1) - 1;
     bottom := (viewport_y.u64() + viewport_h.u64()).max(viewport_y.u64() + 1) - 1;
+    below := pointer_y.u64() > bottom;
     px := pointer_x.u64().max(viewport_x.u64()).min(right);
     py := pointer_y.u64().max(viewport_y.u64()).min(bottom);
-    return selection_point_for_row(ranges, lines, first_visible + (py - viewport_y.u64()), px - viewport_x.u64());
+    col := if below { MAX_COLUMN } else { px - viewport_x.u64() };
+    return selection_point_for_row(ranges, lines, first_visible + (py - viewport_y.u64()), col);
 }
 
 // Drag autoscroll: -1 (toward older rows) when the pointer is on or above the viewport's top row,
@@ -1425,7 +1432,7 @@ fn shell(script: &[u8]) -> u8[][] {
     return ["/bin/sh".bytes().copy(), "-c".bytes().copy(), script.copy(), "sh".bytes().copy()];
 }
 
-const COPY_SCRIPT: string = "exec </dev/null >/dev/null 2>&1; t=\"$BORG_CLIPBOARD_TEXT\"; unset BORG_CLIPBOARD_TEXT; if [ -n \"$WAYLAND_DISPLAY\" ] && command -v wl-copy; then printf '%s' \"$t\" | wl-copy; elif command -v pbcopy; then printf '%s' \"$t\" | pbcopy; elif [ -n \"$DISPLAY\" ] && command -v xclip; then printf '%s' \"$t\" | xclip -selection clipboard; elif [ -n \"$DISPLAY\" ] && command -v xsel; then printf '%s' \"$t\" | xsel --clipboard --input; else exit 127; fi";
+const COPY_SCRIPT: string = "exec >/dev/null 2>&1; if [ -n \"$WAYLAND_DISPLAY\" ] && command -v wl-copy >/dev/null; then exec wl-copy; elif command -v pbcopy >/dev/null; then exec pbcopy; elif [ -n \"$DISPLAY\" ] && command -v xclip >/dev/null; then exec xclip -selection clipboard; elif [ -n \"$DISPLAY\" ] && command -v xsel >/dev/null; then exec xsel --clipboard --input; else exit 127; fi";
 
 const PASTE_TEXT_SCRIPT: string = "exec </dev/null 2>/dev/null; if [ -n \"$WAYLAND_DISPLAY\" ] && command -v wl-paste >/dev/null; then exec wl-paste --no-newline; elif command -v pbpaste >/dev/null; then exec pbpaste; elif [ -n \"$DISPLAY\" ] && command -v xclip >/dev/null; then exec xclip -selection clipboard -o; elif [ -n \"$DISPLAY\" ] && command -v xsel >/dev/null; then exec xsel --clipboard --output; else exit 127; fi";
 
@@ -1439,25 +1446,15 @@ pub fn copy_to_clipboard(text: &[u8], tmux: bool) -> (bool, u8[]) {
     return copy_to_clipboard_with(text, tmux, process::environment());
 }
 
-// The same, run in `env` (the system command sees only this environment).
+// The same, run in `env` (the system command sees only this environment). Pipes `text` directly
+// to stdin so large copies never hit Linux's `MAX_ARG_STRLEN` environment cap.
 pub fn copy_to_clipboard_with(text: &[u8], tmux: bool, env: process::Environment) -> (bool, u8[]) {
     osc := osc52_sequence(text, tmux) ?? u8[];
-    if is_remote_terminal(&env) || (text.len() == 0) || (text.len() > MAX_SYSTEM_COPY_BYTES) || has(text, "\x00") {
+    if is_remote_terminal(&env) || (text.len() == 0) {
         return (false, osc);
     }
-    mut child_env := env;
-    child_env.set("BORG_CLIPBOARD_TEXT", text);
     argv := shell(COPY_SCRIPT);
-    mut ok := false;
-    match process::spawn_with(&argv, &child_env) {
-        c: process::Child => {
-            match c.wait() {
-                s: process::Status => { ok = s.is_success(); },
-                e: process::Error => {}
-            }
-        },
-        e: process::Error => {}
-    }
+    ok := ffi_sys::run_feed_stdin(&argv, Some(&env.entries), text);
     return (ok, osc);
 }
 

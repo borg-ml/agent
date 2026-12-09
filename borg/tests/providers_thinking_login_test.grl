@@ -403,6 +403,12 @@ fn chat_suite(t: &mut Suite) {
     );
     again := acp.set_model_effort("gemini-4-neon-high", "high") ?? "".text();
     t.check(again.contains("\"modelId\":\"gemini-4-neon-high\""), "acp: suffix not doubled");
+    acp.models.push("gemini-4-neon-xhigh".text());
+    clamped := acp.set_model_effort("gemini-4-neon", "max") ?? "".text();
+    t.check(
+        clamped.contains("\"modelId\":\"gemini-4-neon-xhigh\""),
+        "acp: unsupported max effort snaps to highest available xhigh variant"
+    );
 }
 
 // ---- Lanes and named keys ---------------------------------------------------------------------

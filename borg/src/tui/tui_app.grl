@@ -1713,6 +1713,7 @@ pub struct PendingUploadPrompt {
     pub session_id: u8[],
     pub text: u8[],
     pub queue: bool,
+    pub steer: bool,
     pub blob_ids: u8[][],
     pub finish_cmds: u8[][],
     pub waiting_session: bool
@@ -2090,7 +2091,9 @@ pub struct AppController {
     // True once persisted prompt history has been loaded from `draft_dir`.
     pub history_loaded: bool,
     // True when `goal.get` was triggered explicitly by `/goal` so its reply opens the picker.
-    pub goal_picker_requested: bool
+    pub goal_picker_requested: bool,
+    // Deadline (`now_ms` clock) to flush a pending lone legacy ESC even during streaming.
+    pub esc_due_ms: u64
 }
 
 impl AppController {
@@ -2175,7 +2178,8 @@ impl AppController {
             batch_hydrating: false,
             ctrl_c_cleared_draft: u8[],
             history_loaded: false,
-            goal_picker_requested: false
+            goal_picker_requested: false,
+            esc_due_ms: 0
         };
     }
 
@@ -2238,8 +2242,26 @@ impl AppController {
             self.pending_create = id.copy();
             cwd := self.model.cwd.copy();
             r := encode_create_session(&id, &cwd, "", "");
-            self.push_cmd(.CreateSession, id, r);
+            if self.push_cmd(.CreateSession, id, r) && !self.turn_active() {
+                self.set_turn(0, tui_widgets::TURN_QUEUED);
+            }
             return;
+        }
+        if (text.len() > 60000) && (self.client != 0) {
+            mid := new_cmd_id(self.now_ms.max(1));
+            delivery := if self.turn_active() && !queue { "steer" } else { "queue" };
+            params := json::to_text(&json::Value::Object(json::Member[
+                jm("session_id", js(&format_uuid(&self.session_id))),
+                jm("message_id", js(&format_uuid(&mid))),
+                jm("text", js(text)),
+                jm("delivery", js(delivery.bytes()))
+            ]));
+            if self.call_rpc("session.prompt", params.bytes()).len() != 0 {
+                if !self.turn_active() {
+                    self.set_turn(0, tui_widgets::TURN_QUEUED);
+                }
+                return;
+            }
         }
         id := new_cmd_id(self.now_ms.max(1));
         if self.turn_active() && !queue {
@@ -2247,7 +2269,9 @@ impl AppController {
             self.push_cmd(.SteerTurn, id, r);
         } else {
             r := encode_send_prompt(&id, &self.session_id, text);
-            self.push_cmd(.SendPrompt, id, r);
+            if self.push_cmd(.SendPrompt, id, r) && !self.turn_active() {
+                self.set_turn(0, tui_widgets::TURN_QUEUED);
+            }
         }
     }
 
@@ -2319,14 +2343,19 @@ impl AppController {
                 self.push_cmd(.CreateSession, id, r);
             }
         }
+        steer_now := self.turn_active() && !queue;
         self.pending_uploads.push(PendingUploadPrompt {
             session_id: self.session_id.copy(),
             text: body,
             queue: queue,
+            steer: steer_now,
             blob_ids: blobs,
             finish_cmds: finishes,
             waiting_session: waiting_session
         });
+        if !self.turn_active() {
+            self.set_turn(0, tui_widgets::TURN_QUEUED);
+        }
     }
 
     fn flush_pending_uploads(&mut self) {
@@ -2337,7 +2366,7 @@ impl AppController {
                 p := self.pending_uploads.remove(i);
                 target_sid := if p.session_id.len() == 16 { p.session_id } else { self.session_id.copy() };
                 mut dispatched := false;
-                if self.turn_active() && !p.queue && (target_sid == self.session_id) {
+                if p.steer && self.turn_active() && (target_sid == self.session_id) {
                     mut hex_blobs := json::Value[];
                     for bid in &p.blob_ids {
                         hex_blobs.push(js(&net_tunnel::hex(bid)));
@@ -2366,13 +2395,24 @@ impl AppController {
     }
 
     pub fn cancel_turn(&mut self) {
+        if (self.session_id.len() != 16) && ((self.pending_prompt.len() != 0) || (self.pending_uploads.len() != 0)) {
+            self.pending_prompt.clear();
+            self.pending_uploads.clear();
+            self.set_turn(0, tui_widgets::TURN_CANCELLED);
+            self.notice("cancelled", false);
+            return;
+        }
         if !self.require_session() {
             return;
         }
+        self.pending_prompt.clear();
+        self.pending_uploads.clear();
         id := new_cmd_id(self.now_ms.max(1));
         t: u64? = if self.turn_id != 0 { Some(self.turn_id) } else { None };
         r := encode_cancel_turn(&id, &self.session_id, t);
-        self.push_cmd(.CancelTurn, id, r);
+        if self.push_cmd(.CancelTurn, id, r) {
+            self.set_turn(self.turn_id, tui_widgets::TURN_CANCELLING);
+        }
         self.notice("interrupting…", false);
     }
 
@@ -2449,8 +2489,22 @@ impl AppController {
         if self.push_cmd(.ConfigureSession, id, r) {
             if provider.len() != 0 {
                 self.model.header.provider = provider.copy();
+                self.model.settings.values.provider = provider.copy();
             }
-            self.model.header.model = model;
+            self.model.header.model = model.copy();
+            self.model.settings.values.model = model.copy();
+            self.model.settings.values.efforts = tui_chrome::default_efforts_for(&model);
+            if effort.len() != 0 {
+                clamped := tui_chrome::clamp_effort_to(&self.model.settings.values.efforts, &effort, self.model.settings.values.effort_optional);
+                self.model.settings.values.effort = clamped;
+            } else if self.model.settings.values.effort.len() != 0 {
+                clamped := tui_chrome::clamp_effort_to(&self.model.settings.values.efforts, &self.model.settings.values.effort, self.model.settings.values.effort_optional);
+                self.model.settings.values.effort = clamped;
+            }
+            if self.client != 0 {
+                params := self.session_params();
+                self.call_rpc("settings.get", &params);
+            }
             self.state.dirty.mark(tui_state::DIRTY_STATUS);
             self.refresh_ultrathink();
         }
@@ -3990,7 +4044,8 @@ impl AppController {
 
     fn open_effort_picker(&mut self) {
         v := &self.model.settings.values;
-        opts := if v.efforts.len() != 0 { tui_chrome::simple_options(&v.efforts, &v.effort) } else { tui_chrome::effort_options(&v.effort) };
+        cur_model := if self.model.header.model.len() != 0 { self.model.header.model.copy() } else { v.model.copy() };
+        opts := if v.efforts.len() != 0 { tui_chrome::simple_options(&v.efforts, &v.effort) } else { tui_chrome::effort_options_for(&cur_model, &v.effort) };
         self.show_picker(tui_chrome::PickerState::new(.Effort, "Reasoning effort", opts));
     }
 
@@ -4366,10 +4421,18 @@ impl AppController {
         for ev in evs {
             self.handle_event(ev);
         }
+        if self.parser.has_pending() {
+            if self.esc_due_ms == 0 {
+                self.esc_due_ms = self.now_ms.max(1) + ESC_FLUSH_MS;
+            }
+        } else {
+            self.esc_due_ms = 0;
+        }
     }
 
     // The tty went quiet with bytes pending (a lone legacy ESC).
     pub fn flush_input(&mut self) {
+        self.esc_due_ms = 0;
         mut evs := tui_term::TermEvent[];
         self.parser.flush(&mut evs);
         for ev in evs {
@@ -4428,10 +4491,25 @@ impl AppController {
     // replaces the composer selection.
     pub fn paste(&mut self, data: u8[]) {
         self.delete_composer_selection();
-        kind := tui_select::classify_paste(&data);
+        mut norm := u8[];
+        mut pi: u64 = 0;
+        while pi < data.len() {
+            if data[pi] == 13 {
+                norm.push(10);
+                if (pi + 1 < data.len()) && (data[pi + 1] == 10) {
+                    pi += 2;
+                } else {
+                    pi += 1;
+                }
+            } else {
+                norm.push(data[pi]);
+                pi += 1;
+            }
+        }
+        kind := tui_select::classify_paste(&norm);
         match kind {
-            .Inline => { self.state.composer.insert(&data); },
-            .CollapsedText(lines) => { self.state.composer.paste_chip(data, lines); },
+            .Inline => { self.state.composer.insert(&norm); },
+            .CollapsedText(lines) => { self.state.composer.paste_chip(norm, lines); },
             .ImagePath(path) => {
                 match fs::read(&path) {
                     bytes: u8[] => {
@@ -4441,7 +4519,7 @@ impl AppController {
                             self.notice("Image file is corrupted or truncated", true);
                         }
                     },
-                    e: fs::Error => { self.state.composer.insert(&data); }
+                    e: fs::Error => { self.state.composer.insert(&norm); }
                 }
             }
         }
@@ -4776,7 +4854,7 @@ impl AppController {
                 } else if self.state.viewport.selection.is_some() {
                     self.state.viewport.selection = None;
                     self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
-                } else if self.turn_active() {
+                } else if self.turn_active() || (self.pending_prompt.len() != 0) || (self.pending_uploads.len() != 0) {
                     self.cancel_turn();
                 }
             },
@@ -5173,7 +5251,7 @@ impl AppController {
             self.state.composer.clear();
             self.edited(.Discrete);
             self.notice("Prompt cleared", false);
-        } else if self.turn_active() {
+        } else if self.turn_active() || (self.pending_prompt.len() != 0) || (self.pending_uploads.len() != 0) {
             self.cancel_turn();
         } else {
             self.notice("Press Ctrl-C again to exit", false);
@@ -5672,6 +5750,10 @@ impl AppController {
         if model.len() != 0 {
             self.model.header.model = model;
         }
+        if (self.model.settings.values.efforts.len() != 0) && (self.model.settings.values.effort.len() != 0) {
+            clamped := tui_chrome::clamp_effort_to(&self.model.settings.values.efforts, &self.model.settings.values.effort, self.model.settings.values.effort_optional);
+            self.model.settings.values.effort = clamped;
+        }
         match opt_u64(v, "context_used") {
             Some(u) => { self.model.header.context_used = u; },
             None => {}
@@ -5871,6 +5953,11 @@ impl AppController {
             self.set_config("effort", &effort);
         }
         self.model.settings.values.model = model.copy();
+        self.model.settings.values.efforts = tui_chrome::default_efforts_for(&model);
+        if self.model.settings.values.effort.len() != 0 {
+            clamped := tui_chrome::clamp_effort_to(&self.model.settings.values.efforts, &self.model.settings.values.effort, self.model.settings.values.effort_optional);
+            self.model.settings.values.effort = clamped;
+        }
         self.model.header.model = model;
         self.refresh_ultrathink();
         self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_OVERLAY);
@@ -5929,6 +6016,10 @@ impl AppController {
         mut efforts := u8[][];
         for e in &self.model.settings.values.efforts {
             efforts.push(e.copy());
+        }
+        if efforts.len() == 0 {
+            cur_model := if self.model.header.model.len() != 0 { self.model.header.model.copy() } else { self.model.settings.values.model.copy() };
+            efforts = tui_chrome::default_efforts_for(&cur_model);
         }
         if arg.len() == 0 {
             self.open_effort_picker();
@@ -6302,6 +6393,13 @@ impl AppController {
     // Timers that send something: the running sign-in's poll. Idle, nothing is due.
     pub fn tick(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
+        if self.parser.has_pending() {
+            if (self.esc_due_ms != 0) && (now_ms >= self.esc_due_ms) {
+                self.flush_input();
+            }
+        } else {
+            self.esc_due_ms = 0;
+        }
         if (self.draft_due_ms != 0) && (now_ms >= self.draft_due_ms) {
             self.save_draft_now();
         }
@@ -6415,18 +6513,32 @@ impl AppController {
     // ---- mouse (§4) ----
 
     fn apply_scroll(&mut self, lines: i64) {
+        mut changed := false;
         if lines > 0 {
             before := self.state.viewport.scroll;
             self.state.scroll_up(lines.u64());
             if self.state.viewport.scroll == before {
                 self.wheel.cancel();
+            } else {
+                changed = true;
             }
         } else if lines < 0 {
             before := self.state.viewport.scroll;
             self.state.scroll_down((0 - lines).u64());
             if self.state.viewport.scroll == before {
                 self.wheel.cancel();
+            } else {
+                changed = true;
             }
+        }
+        if changed && (self.gesture == Gesture::Selecting) {
+            self.model.first_visible = self.state.viewport.first_visible_line();
+            p := self.point_at(self.pointer_x, self.pointer_y);
+            match &mut self.state.viewport.selection {
+                Some(sel) => { sel.extend_to(p); },
+                None => {}
+            }
+            self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
         }
     }
 
@@ -7145,8 +7257,9 @@ impl AppController {
         }
     }
 
-    // Copies to the system clipboard (when this is a real terminal) and through OSC 52, which
-    // goes out after the next frame; the footer says what was copied.
+    // Copies to the system clipboard when available locally; falls back to OSC 52 only when the
+    // system clipboard command is unavailable or skipped (e.g. SSH / headless), avoiding terminal
+    // OSC 52 buffer limits overwriting or truncating a successful native copy.
     pub fn copy_text(&mut self, text: &[u8]) {
         if text.len() == 0 {
             return;
@@ -7154,8 +7267,9 @@ impl AppController {
         mut osc := u8[];
         if self.system_clipboard {
             (ok, seq) := tui_select::copy_to_clipboard(text, self.tmux);
-            _ := ok;
-            osc = seq;
+            if !ok {
+                osc = seq;
+            }
         } else {
             osc = tui_select::osc52_sequence(text, self.tmux) ?? u8[];
         }
@@ -7559,7 +7673,8 @@ impl AppController {
                     mut k := self.model.items.len();
                     while k > 0 {
                         k -= 1;
-                        if (self.model.items[k].kind == .User) && (self.model.items[k].block_id == 0) && (self.model.items[k].text == item.text) {
+                        same := (self.model.items[k].text == item.text) || ((item.text.len() >= 58000) && (self.model.items[k].text.len() >= item.text.len()) && (self.model.items[k].text[0..item.text.len()] == item.text[..]));
+                        if (self.model.items[k].kind == .User) && (self.model.items[k].block_id == 0) && same {
                             match_idx = Some(k);
                             break;
                         }
@@ -7878,7 +7993,7 @@ impl AppController {
         if now_active && !was {
             self.model.turn_started_ms = self.now_ms;
         }
-        self.model.status_label = if state == tui_widgets::TURN_AWAITING_APPROVAL { "approval".bytes().copy() } else if now_active { u8[] } else if (state == tui_widgets::TURN_FAILED) || (state == tui_widgets::TURN_CANCELLED) { tui_widgets::turn_state_name(state).bytes().copy() } else { u8[] };
+        self.model.status_label = if state == tui_widgets::TURN_AWAITING_APPROVAL { "approval".bytes().copy() } else if state == tui_widgets::TURN_CANCELLING { "cancelling".bytes().copy() } else if now_active { u8[] } else if (state == tui_widgets::TURN_FAILED) || (state == tui_widgets::TURN_CANCELLED) { tui_widgets::turn_state_name(state).bytes().copy() } else { u8[] };
         if !now_active {
             for i in self.model.items.len() {
                 if self.model.items[i].streaming {
@@ -7966,9 +8081,22 @@ impl AppController {
                 self.focus_dirty = true;
                 text := self.pending_prompt.replace(u8[]);
                 if text.len() != 0 {
-                    id := new_cmd_id(self.now_ms.max(1));
-                    r := encode_send_prompt(&id, &self.session_id, &text);
-                    self.push_cmd(.SendPrompt, id, r);
+                    mut sent_rpc := false;
+                    if (text.len() > 60000) && (self.client != 0) {
+                        mid := new_cmd_id(self.now_ms.max(1));
+                        params := json::to_text(&json::Value::Object(json::Member[
+                            jm("session_id", js(&format_uuid(&self.session_id))),
+                            jm("message_id", js(&format_uuid(&mid))),
+                            jm("text", js(&text)),
+                            jm("delivery", js("queue".bytes()))
+                        ]));
+                        sent_rpc = self.call_rpc("session.prompt", params.bytes()).len() != 0;
+                    }
+                    if !sent_rpc {
+                        id := new_cmd_id(self.now_ms.max(1));
+                        r := encode_send_prompt(&id, &self.session_id, &text);
+                        self.push_cmd(.SendPrompt, id, r);
+                    }
                 }
                 for u in self.pending_uploads.len() {
                     if self.pending_uploads[u].waiting_session {
@@ -8192,9 +8320,17 @@ impl AppController {
         if prepended.len() == 0 {
             return take;
         }
+        shift := prepended.len();
         old_items := self.model.items.replace(prepended);
         for it in old_items {
             self.model.items.push(it);
+        }
+        match &mut self.state.viewport.selection {
+            Some(sel) => {
+                sel.anchor.entry += shift;
+                sel.focus.entry += shift;
+            },
+            None => {}
         }
         for b in &img_blobs {
             self.queue_image_blob(b);
@@ -8393,7 +8529,8 @@ impl AppController {
             due = due.min(self.img_settle_ms.max(now_ms));
         }
         if self.parser.has_pending() {
-            due = due.min(now_ms + ESC_FLUSH_MS);
+            esc_at := if self.esc_due_ms != 0 { self.esc_due_ms } else { now_ms + ESC_FLUSH_MS };
+            due = due.min(esc_at);
         }
         if self.notice_until_ms != 0 {
             due = due.min(self.notice_until_ms);
@@ -9706,6 +9843,7 @@ fn min_timeout(a: i32, b: i32) -> i32 {
 // Runs the TUI on the controlling tty until /quit, Ctrl+D or a double Ctrl+C. Returns the exit
 // code. While idle the loop blocks in poll(2) with no timeout and draws nothing.
 pub fn run(opts: RunOptions) -> i32 {
+    net_tunnel::ignore_sigpipe();
     mut handle := ffi_sys::PtrOut { val: 0 };
     mut rc: i32 = 0;
     unsafe {
@@ -9888,9 +10026,10 @@ pub fn run(opts: RunOptions) -> i32 {
             if link.has_pending() {
                 link.recv(wnow2);
             }
-            if app.parser.has_pending() {
-                app.flush_input();
-            }
+        }
+        if app.parser.has_pending() && ((ready == 0) || ((app.esc_due_ms != 0) && (now2 >= app.esc_due_ms))) {
+            app.now_ms = now2;
+            app.flush_input();
         }
         if link.client != 0 && (link.deadline_in(wnow2) == 0) {
             unsafe {

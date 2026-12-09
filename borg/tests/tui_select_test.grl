@@ -1,4 +1,5 @@
 module tui_select_test;
+use ffi_sys;
 use fs;
 use process;
 use tui_markdown;
@@ -275,6 +276,31 @@ fn logical(st: &mut Stats) {
     check(st, "vanished entry snaps to next entry", tui_select::resolve_selection_point(gone, &nested, &narrow) == Some(pt(10, 0)));
     vp := tui_select::selection_point_from_viewport(&nested, &narrow, 2, 1, 50, 4, 10, 200, 0);
     check(st, "viewport pointer clamps into viewport", (vp.entry == 2) && (vp.body_row == 5) && (vp.column == 49));
+    // Dragging below the viewport or past the last entry must select to the full end of the last line.
+    mut tail_lines := tui_markdown::StyledLine[];
+    tail_lines.push(plain("  alpha beta gamma"));
+    tail_lines.push(plain("  delta epsilon zeta TAIL"));
+    mut tail_ranges := tui_select::SelectionRowRange[];
+    tail_ranges.push(tui_select::SelectionRowRange::transcript_entry(0, 0, 2));
+    a_start := tui_select::selection_point_from_viewport(&tail_ranges, &tail_lines, 0, 1, 40, 2, 0, 2, 1);
+    b_below := tui_select::selection_point_from_viewport(&tail_ranges, &tail_lines, 0, 1, 40, 2, 0, 5, 9);
+    mut sel_below := tui_select::TextSelection::begin(a_start, 1);
+    sel_below.extend_to(b_below);
+    res_below := sel_below.resolve(&tail_ranges, &tail_lines);
+    got_below := match res_below {
+        Some(r) => tui_select::selected_transcript_text(&tail_lines, r.start, r.end) ?? u8[],
+        None => u8[]
+    };
+    check(st, "drag below viewport keeps full end of last line", got_below.ends_with("zeta TAIL"));
+    b_past := tui_select::selection_point_for_row(&tail_ranges, &tail_lines, 5, 4);
+    mut sel_past := tui_select::TextSelection::begin(a_start, 1);
+    sel_past.extend_to(b_past);
+    res_past := sel_past.resolve(&tail_ranges, &tail_lines);
+    got_past := match res_past {
+        Some(r) => tui_select::selected_transcript_text(&tail_lines, r.start, r.end) ?? u8[],
+        None => u8[]
+    };
+    check(st, "drag past last entry keeps full end of last line", got_past.ends_with("zeta TAIL"));
 }
 
 fn clicks(st: &mut Stats) {
@@ -466,6 +492,22 @@ fn clipboard(st: &mut Stats) {
     check(st, "copy notice chars", tui_select::format_copy_notice("héllo") == "Copied 5 chars");
     check(st, "copy notice lines", tui_select::format_copy_notice("a\nb\nc\n") == "Copied 3 lines");
     check(st, "copy notice one char", tui_select::format_copy_notice("x") == "Copied 1 char");
+    // Stdin-piped clipboard copy handles payloads well beyond Linux's 131 KB MAX_ARG_STRLEN cap.
+    mut big_dir := scratch();
+    big_dir.append("/clip_big");
+    fs::create_dir_all(&big_dir) ?? ();
+    mut out_file := big_dir.copy();
+    out_file.append("/copied.txt");
+    mut script := "cat > \"".bytes().copy();
+    script.append(&out_file);
+    script.append("\"");
+    argv := ["/bin/sh".bytes().copy(), "-c".bytes().copy(), script, "sh".bytes().copy()];
+    mut big := u8[65; 200000];
+    big.append("TAIL_200K");
+    fed := ffi_sys::run_feed_stdin(&argv, None, &big);
+    got_big := fs::read(&out_file) ?? u8[];
+    check(st, "run_feed_stdin pipes 200 KB without env truncation", fed && (got_big.len() == big.len()) && got_big.ends_with("TAIL_200K"));
+    fs::remove_dir_all(&big_dir) ?? ();
 }
 
 fn main() -> u64 {

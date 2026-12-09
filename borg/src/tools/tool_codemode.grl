@@ -81,6 +81,28 @@ pub fn config_for_runtime(runtime: &[u8], python_script: &[u8], cwd: &[u8]) -> W
     c
 }
 
+// An in-flight non-blocking `borg.exec` child process invoked by a Code Mode cell.
+pub struct PendingHostExec {
+    pub call_id: string,
+    pub proc: ffi_sys::BorgProc,
+    pub started_ms: u64,
+    pub deadline_ms: u64,
+    pub cap: u64,
+    pub stdout: u8[],
+    pub stderr: u8[],
+    pub stdout_dropped: u64,
+    pub stderr_dropped: u64,
+    pub out_open: bool,
+    pub err_open: bool,
+    pub exited: bool,
+    pub exited_at: u64,
+    pub exit_code: i64,
+    pub signal: i64,
+    pub timed_out: bool,
+    pub killing: bool,
+    pub kill_at_ms: u64
+}
+
 // The caller's answer to a host operation the supervisor does not serve itself.
 pub struct EvalRun {
     pub id: string,
@@ -89,7 +111,36 @@ pub struct EvalRun {
     pub deadline_ms: u64,
     pub cancel_sent: bool,
     pub done: bool,
-    pub outcome: EvalOutcome
+    pub outcome: EvalOutcome,
+    pub pending_exec: PendingHostExec[]
+}
+
+impl EvalRun {
+    // Pollable stdout/stderr fds of any in-flight `borg.exec` child (-1 when none/closed).
+    pub fn exec_poll_fds(&self) -> (i32, i32) {
+        if self.pending_exec.len() == 0 {
+            return (-1, -1);
+        }
+        pe := &self.pending_exec[0];
+        ofd := if pe.out_open && (pe.proc.stdout_fd >= 0) { pe.proc.stdout_fd.wrap_i32() } else { -1 };
+        efd := if pe.err_open && (pe.proc.stderr_fd >= 0) { pe.proc.stderr_fd.wrap_i32() } else { -1 };
+        (ofd, efd)
+    }
+
+    // Immediately closes pipes and detaches any in-flight `borg.exec` child for async reaping.
+    pub fn detach_pending_exec(&mut self) -> ffi_sys::BorgProc? {
+        if self.pending_exec.len() == 0 {
+            return None;
+        }
+        pe := self.pending_exec.remove(0);
+        if pe.out_open {
+            tool_builtins::close_fd(pe.proc.stdout_fd);
+        }
+        if pe.err_open {
+            tool_builtins::close_fd(pe.proc.stderr_fd);
+        }
+        Some(pe.proc)
+    }
 }
 
 pub enum HostReply {
@@ -391,6 +442,26 @@ impl CodeWorker {
         }
     }
 
+    // Immediately closes control pipes and detaches the worker process for non-blocking reaping.
+    pub fn detach_for_reap(&mut self) -> ffi_sys::BorgProc? {
+        if !self.running {
+            return None;
+        }
+        p := ffi_sys::BorgProc {
+            id: ffi_sys::BorgProcId {
+                pid: self.proc.id.pid,
+                start_ticks: self.proc.id.start_ticks,
+                boot_hash: self.proc.id.boot_hash
+            },
+            pgid: self.proc.pgid,
+            stdin_fd: -1,
+            stdout_fd: -1,
+            stderr_fd: -1
+        };
+        self.close_pipes();
+        Some(p)
+    }
+
     // Kills the worker's process group, reaps it and closes the pipes. The next call respawns it
     // with a fresh namespace.
     pub fn kill(&mut self) {
@@ -444,7 +515,7 @@ impl CodeWorker {
             e: tool_builtins::ToolError => {
                 out.error = e.show();
                 out.error_type = "WorkerStartError".to_string();
-                return EvalRun { id: "".to_string(), started_ms: started, limit_ms: limit, deadline_ms: started, cancel_sent: false, done: true, outcome: out };
+                return EvalRun { id: "".to_string(), started_ms: started, limit_ms: limit, deadline_ms: started, cancel_sent: false, done: true, outcome: out, pending_exec: PendingHostExec[] };
             },
             _ => {}
         }
@@ -466,9 +537,97 @@ impl CodeWorker {
             out.error_type = "WorkerCrashed".to_string();
             out.worker_killed = true;
             out.namespace_reset = true;
-            return EvalRun { id: id, started_ms: started, limit_ms: limit, deadline_ms: started, cancel_sent: false, done: true, outcome: out };
+            return EvalRun { id: id, started_ms: started, limit_ms: limit, deadline_ms: started, cancel_sent: false, done: true, outcome: out, pending_exec: PendingHostExec[] };
         }
-        EvalRun { id: id, started_ms: started, limit_ms: limit, deadline_ms: started + limit, cancel_sent: false, done: false, outcome: out }
+        EvalRun { id: id, started_ms: started, limit_ms: limit, deadline_ms: started + limit, cancel_sent: false, done: false, outcome: out, pending_exec: PendingHostExec[] }
+    }
+
+    fn send_host_reply(&mut self, call_id: string, reply: HostReply, op: &[u8]) {
+        mut ms := json::Member[
+            member("type", json::Value::Str("host_result".to_string())),
+            member("id", json::Value::Str(call_id))
+        ];
+        match reply {
+            .Ok(v) => {
+                ms.push(member("ok", json::Value::Bool(true)));
+                ms.push(member("result", v));
+            },
+            .Err(e) => {
+                ms.push(member("ok", json::Value::Bool(false)));
+                ms.push(member("error", json::Value::Str(e)));
+            },
+            .Unhandled => {
+                ms.push(member("ok", json::Value::Bool(false)));
+                ms.push(
+                    member("error", json::Value::Str(f"host operation `{op.text()}` is not available"))
+                );
+            }
+        }
+        self.send(&json::Value::Object(ms));
+    }
+
+    fn step_pending_exec(&mut self, run: &mut EvalRun) {
+        if run.pending_exec.len() == 0 {
+            return;
+        }
+        mut pe := run.pending_exec.remove(0);
+        if pe.out_open {
+            pe.out_open = tool_builtins::drain_fd(pe.proc.stdout_fd, &mut pe.stdout, pe.cap, &mut pe.stdout_dropped);
+        }
+        if pe.err_open {
+            pe.err_open = tool_builtins::drain_fd(pe.proc.stderr_fd, &mut pe.stderr, pe.cap, &mut pe.stderr_dropped);
+        }
+        now := tool_builtins::now_ms();
+        if !pe.exited {
+            (done, code, sig) := tool_builtins::try_wait(&pe.proc);
+            if done {
+                pe.exited = true;
+                pe.exited_at = now;
+                pe.exit_code = code;
+                pe.signal = sig;
+            }
+        }
+        mut finished := (pe.exited && !pe.out_open && !pe.err_open) || (pe.exited && (now >= pe.exited_at + 250));
+        if !pe.exited && (now >= pe.deadline_ms) {
+            pe.timed_out = true;
+            if !pe.killing {
+                tool_builtins::signal_group(&pe.proc, 15);
+                pe.killing = true;
+                pe.kill_at_ms = now + 200;
+            } else if now >= pe.kill_at_ms {
+                tool_builtins::signal_group(&pe.proc, 9);
+                pe.kill_at_ms = now + 50;
+                if now >= pe.deadline_ms + 3000 {
+                    finished = true;
+                }
+            }
+        }
+        if !finished {
+            run.pending_exec.push(pe);
+            return;
+        }
+        if tool_builtins::group_alive(pe.proc.pgid) {
+            tool_builtins::signal_group(&pe.proc, 9);
+        }
+        if pe.out_open {
+            tool_builtins::close_fd(pe.proc.stdout_fd);
+        }
+        if pe.err_open {
+            tool_builtins::close_fd(pe.proc.stderr_fd);
+        }
+        po := tool_builtins::ProcOutput {
+            exit_code: pe.exit_code,
+            signal: pe.signal,
+            timed_out: pe.timed_out,
+            stdout: pe.stdout,
+            stderr: pe.stderr,
+            stdout_dropped: pe.stdout_dropped,
+            stderr_dropped: pe.stderr_dropped,
+            duration_ms: now - pe.started_ms,
+            pid: pe.proc.id.pid.u64(),
+            pgid: pe.proc.pgid,
+        };
+        self.send_host_reply(pe.call_id, HostReply::Ok(tool_builtins::exec_json(&po)), b"exec");
     }
 
     // Non-blocking poll of an active `EvalRun`. Returns true once `run.done` is reached.
@@ -484,6 +643,9 @@ impl CodeWorker {
         if run.done {
             return true;
         }
+        if run.pending_exec.len() > 0 {
+            self.step_pending_exec(run);
+        }
         mut steps: u64 = 0;
         while steps < 32 {
             steps += 1;
@@ -491,7 +653,7 @@ impl CodeWorker {
                 .Frame(m) => {
                     kind := field_str(&m, b"type");
                     if kind == "host_call" {
-                        self.serve_host_call(ctx, &m, &mut run.outcome, fallback);
+                        self.serve_host_call_async(ctx, &m, run, fallback);
                     } else if (kind == "result") && (field_str(&m, b"id") == run.id) {
                         run.outcome.ok = field_bool(&m, b"ok");
                         if let Some(v) = m.get(b"value") {
@@ -514,6 +676,10 @@ impl CodeWorker {
                         if !run.cancel_sent {
                             run.cancel_sent = true;
                             run.outcome.timed_out = true;
+                            if run.pending_exec.len() > 0 {
+                                run.pending_exec[0].deadline_ms = now;
+                                self.step_pending_exec(run);
+                            }
                             cancel := json::Value::Object(
                                 json::Member[
                                     member("type", json::Value::Str("cancel".to_string())),
@@ -524,6 +690,9 @@ impl CodeWorker {
                                 run.deadline_ms = now + self.config.cancel_grace_ms;
                                 break;
                             }
+                        }
+                        if let Some(ep) = run.detach_pending_exec() {
+                            tool_builtins::signal_group(&ep, 9);
                         }
                         self.kill();
                         self.reset_pending = true;
@@ -537,11 +706,17 @@ impl CodeWorker {
                     break;
                 },
                 .Eof => {
+                    if let Some(ep) = run.detach_pending_exec() {
+                        tool_builtins::signal_group(&ep, 9);
+                    }
                     self.crashed(&mut run.outcome, "the Code Mode worker exited");
                     run.done = true;
                     break;
                 },
                 .Bad(e) => {
+                    if let Some(ep) = run.detach_pending_exec() {
+                        tool_builtins::signal_group(&ep, 9);
+                    }
                     self.crashed(&mut run.outcome, f"Code Mode protocol error: {e}".bytes());
                     run.done = true;
                     break;
@@ -686,6 +861,79 @@ impl CodeWorker {
         out.namespace_reset = true;
         out.error_type = "WorkerCrashed".to_string();
         out.error = f"{why.text()}: {self.stderr_log.to_text_lossy()}";
+    }
+
+    fn serve_host_call_async < F: FnMut(
+        &[u8],
+        &json::Value
+    ) -> HostReply > (
+        &mut self,
+        ctx: &tool_builtins::ToolContext,
+        m: &json::Value,
+        run: &mut EvalRun,
+        fallback: &mut F
+    ) {
+        op := field_str(m, b"operation");
+        empty := json::Value::Object(json::Member[]);
+        args := m.get(b"arguments") ?? &empty;
+        mut is_exec := op == "exec";
+        mut exec_args := args;
+        if op == "borg_tool" {
+            name := field_str(args, b"name");
+            if name == "exec" {
+                is_exec = true;
+                exec_args = args.get(b"arguments") ?? &empty;
+            }
+        }
+        if is_exec && (run.pending_exec.len() == 0) {
+            run.outcome.host_calls += 1;
+            call_id := field_str(m, b"id");
+            cmd := field_str(exec_args, b"cmd");
+            if cmd.len() == 0 {
+                self.send_host_reply(call_id, HostReply::Err("`cmd` (string) is required".to_string()), b"exec");
+                return;
+            }
+            mut cwd := field_str(exec_args, b"cwd");
+            if cwd.len() == 0 {
+                cwd = field_str(exec_args, b"workdir");
+            }
+            req := tool_builtins::ExecRequest {
+                cmd: cmd,
+                cwd: cwd,
+                timeout_ms: field_u64(exec_args, b"timeout_ms"),
+                max_output_bytes: field_u64(exec_args, b"max_output_bytes"),
+            };
+            match tool_builtins::spawn_exec(ctx, &req) {
+                spawned: (ffi_sys::BorgProc, u64, u64) => {
+                    started := tool_builtins::now_ms();
+                    run.pending_exec.push(PendingHostExec {
+                        call_id: call_id,
+                        proc: spawned.0,
+                        started_ms: started,
+                        deadline_ms: started + spawned.1,
+                        cap: spawned.2,
+                        stdout: u8[],
+                        stderr: u8[],
+                        stdout_dropped: 0,
+                        stderr_dropped: 0,
+                        out_open: true,
+                        err_open: true,
+                        exited: false,
+                        exited_at: 0,
+                        exit_code: -1,
+                        signal: 0,
+                        timed_out: false,
+                        killing: false,
+                        kill_at_ms: 0,
+                    });
+                },
+                e: tool_builtins::ToolError => {
+                    self.send_host_reply(call_id, HostReply::Err(e.show()), b"exec");
+                }
+            }
+            return;
+        }
+        self.serve_host_call(ctx, m, &mut run.outcome, fallback);
     }
 
     fn serve_host_call < F: FnMut(

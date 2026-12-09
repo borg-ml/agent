@@ -1157,10 +1157,10 @@ object Desc {
             FieldDesc(3, 0, 11, 0, 0, 0, 0, 0, 0, D_SystemNotice),
         )
         D_Markdown.fields = arrayOf(
-            FieldDesc(1, 0, 65535, 0, 0, 32768, 0, 0, 0, null),
+            FieldDesc(1, 0, 65535, 0, 0, 60000, 0, 0, 0, null),
         )
         D_Thinking.fields = arrayOf(
-            FieldDesc(1, 0, 65535, 0, 0, 32768, 0, 0, 0, null),
+            FieldDesc(1, 0, 65535, 0, 0, 60000, 0, 0, 0, null),
         )
         D_ToolCallCard.fields = arrayOf(
             FieldDesc(1, 0, 65535, 0, 0, 128, 0, 0, 0, null),
@@ -1212,7 +1212,7 @@ object Desc {
             FieldDesc(2, 0, 65535, 3, 0, 16384, 0, 0, 0, null),
         )
         D_SystemNotice.fields = arrayOf(
-            FieldDesc(1, 0, 65535, 0, 0, 4096, 0, 0, 0, null),
+            FieldDesc(1, 0, 65535, 0, 0, 60000, 0, 0, 0, null),
             FieldDesc(1, 1, 65535, 1, 0, 64, 0, 0, 0, null),
         )
         D_PlanItem.fields = arrayOf(
@@ -1244,7 +1244,7 @@ object Desc {
         D_SteerTurn.fields = arrayOf(
             FieldDesc(2, 2, 65535, 0, 0, 0, 16, 0, 0, null),
             FieldDesc(2, 0, 65535, 1, 0, 0, 16, 0, 0, null),
-            FieldDesc(1, 0, 65535, 2, 0, 16384, 0, 0, 0, null),
+            FieldDesc(1, 0, 65535, 2, 0, 60000, 0, 0, 0, null),
         )
         D_CancelTurn.fields = arrayOf(
             FieldDesc(2, 2, 65535, 0, 0, 0, 16, 0, 0, null),

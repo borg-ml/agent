@@ -711,11 +711,11 @@ impl Block {
         match self {
             .Markdown(text) => {
                 m := at.init_markdown(b)?;
-                m.set_text(b, text.bytes())?;
+                m.set_text(b, trunc_utf8(text.bytes(), 60000))?;
             },
             .Thinking(t) => {
                 w := at.init_thinking(b)?;
-                w.set_text(b, t.text.bytes())?;
+                w.set_text(b, trunc_utf8(t.text.bytes(), 60000))?;
                 w.set_collapsed(b, t.collapsed)?;
                 match &t.duration_ms {
                     Some(ms) => {
@@ -774,8 +774,8 @@ impl Block {
             .Notice(n) => {
                 w := at.init_system_notice(b)?;
                 w.set_level(b, n.level)?;
-                w.set_text(b, n.text.bytes())?;
-                w.set_code(b, n.code.bytes())?;
+                w.set_text(b, trunc_utf8(n.text.bytes(), 60000))?;
+                w.set_code(b, trunc_utf8(n.code.bytes(), 64))?;
             },
             .Opaque(_) => {
                 return borg_proto::Status::ERR_KIND;

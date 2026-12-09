@@ -1132,6 +1132,97 @@ fn test_team_image_and_disk_full(t: &mut Tally, mock: &str) {
     rm_rf(df_root.bytes());
 }
 
+fn test_instant_cancel_effort_and_long_prompt(t: &mut Tally, mock: &str) {
+    root := tmp_root("instant_effort_prompt");
+    fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
+    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
+    mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
+    c.start();
+    check(t, spin_until_ready(&mut c, &mut d, 10000), "instant_effort_prompt: client connected");
+
+    // 1. gemini-4-neon clamps unsupported effort ("max") to "xhigh" and omits "max" from offers.
+    gsid := u8[77; 16];
+    gsi := d.create_session(&gsid, f"{root}/ws".bytes(), b"gemini effort", b"gemini", b"gemini-4-neon")!;
+    mut rpc := rpc_open(&f"{root}/run/borgd.sock");
+    gkey := tui_app::format_uuid(&gsid);
+    set_p := prov_types::parse_json(f"{{\"session_id\":\"{gkey.text()}\",\"key\":\"effort\",\"value\":\"max\"}}".bytes()) ?? json::Value::Null;
+    sres := rpc_call(&mut rpc, &mut c, &mut d, 1, "settings.set", set_p);
+    stxt := json::to_text(&sres);
+    check(t, contains(stxt.bytes(), b"\"effort\":\"xhigh\"") && !contains(stxt.bytes(), b"\"max\""),
+        f"effort: gemini-4-neon clamps max to xhigh and omits max ({stxt})");
+
+    // 2. Pasting a > 4000-byte prompt preserves the full message (no 4000-byte notice truncation).
+    lsid := u8[78; 16];
+    lsi := d.create_session(&lsid, f"{root}/ws".bytes(), b"long prompt", b"claude", b"mock-model")!;
+    mut long_prompt := u8[];
+    for _ in 1200 {
+        long_prompt.append(b"0123456789");
+    }
+    long_prompt.append(b"END_OF_12KB_PROMPT_TAIL");
+    d.submit_prompt(lsi, &long_prompt, false);
+    d.cancel_turn(lsi, b"stop after commit");
+    sid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&lsid)! };
+    blocks := rt_durable::read_blocks(&d.store, &sid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
+    mut found_tail := false;
+    for blk in &blocks {
+        match &blk.block {
+            .Notice(n) => {
+                if (n.code == "user_prompt") && contains(n.text.bytes(), b"END_OF_12KB_PROMPT_TAIL") && (n.text.len() == long_prompt.len()) {
+                    found_tail = true;
+                }
+            },
+            _ => {}
+        }
+    }
+    check(t, found_tail, "long prompt: 12 KB user_prompt stored without 4000-byte truncation");
+
+    // 3. Non-blocking agent_mcp.call runtime_exec does not freeze borgd and cancels instantly.
+    mut rpc_mcp := rpc_open(&f"{root}/run/borgd.sock");
+    sleep_req := f"{{\"id\":99,\"method\":\"agent_mcp.call\",\"params\":{{\"session_id\":\"{gkey.text()}\",\"name\":\"runtime_exec\",\"arguments\":{{\"code\":\"import time; time.sleep(5)\",\"timeout_ms\":15000}}}}}}\n";
+    unsafe {
+        ffi_sys::borg_tty_write_all(rpc_mcp.fd, sleep_req.bytes());
+    }
+    t0 := now();
+    while now() < t0 + 80 {
+        d.step(10);
+    }
+    // While the MCP cell is sleeping 5s, daemon.status on another connection must answer immediately.
+    st0 := now();
+    status_res := rpc_call(&mut rpc, &mut c, &mut d, 2, "daemon.status", prov_types::parse_json(b"{}") ?? json::Value::Null);
+    status_ms := now() - st0;
+    check(t, contains(json::to_text(&status_res).bytes(), b"\"ok\":true") && (status_ms < 1000),
+        f"instant cancel: daemon.status answers in {status_ms} ms while agent_mcp.call runtime_exec sleeps");
+    // Cancelling the session immediately tears down the async MCP cell with 0 ms synchronous wait.
+    ct0 := now();
+    d.cancel_turn(gsi, b"cancelled by user");
+    cancel_ms := now() - ct0;
+    check(t, cancel_ms < 250, f"instant cancel: cancel_turn finishes in {cancel_ms} ms (< 250 ms)");
+    // Drain the cancelled reply from rpc_mcp promptly (without waiting for the 5s sleep).
+    mut mcp_reply := u8[];
+    mut chunk := u8[0; 8192];
+    dr0 := now();
+    while now() < dr0 + 1000 {
+        d.step(10);
+        s := net_tunnel::TcpStream { fd: rpc_mcp.fd.wrap_i32() };
+        rd := s.read(&mut chunk);
+        if rd.st == .Ok {
+            mcp_reply.append(&chunk[..rd.n]);
+            if contains(&mcp_reply, b"\n") {
+                break;
+            }
+        }
+    }
+    check(t, contains(&mcp_reply, b"cancelled by user"), f"instant cancel: async MCP cell replied cancelled ({mcp_reply.text()})");
+
+    unsafe {
+        ffi_sys::borg_fd_close(rpc.fd);
+        ffi_sys::borg_fd_close(rpc_mcp.fd);
+    }
+    c.free();
+    d.shutdown();
+    rm_rf(root.bytes());
+}
+
 fn main() -> u64 {
     net_tunnel::ignore_sigpipe();
     mut t := Tally { passed: 0, failed: 0 };
@@ -1145,6 +1236,7 @@ fn main() -> u64 {
     test_codemode(&mut t, &mock);
     test_team(&mut t, &mock);
     test_team_image_and_disk_full(&mut t, &mock);
+    test_instant_cancel_effort_and_long_prompt(&mut t, &mock);
     mc.close(2000);
     println(f"daemon_full_capabilities_test: {t.passed} passed, {t.failed} failed");
     if t.failed != 0 {

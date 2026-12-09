@@ -411,14 +411,25 @@ impl AcpClient {
         }
         prefix := f"{model.text()}-";
         mut fallback := "".text();
+        mut avail_efforts := string[];
         for m in &self.models {
             if m == want {
                 fallback = m.text();
                 break;
             }
+            if m.bytes().starts_with(prefix.bytes()) {
+                suffix := m.bytes()[prefix.len()..];
+                if prov_types::effort_rank(suffix).is_some() {
+                    avail_efforts.push(suffix.text());
+                }
+            }
             if (fallback.len() == 0) && ((m == model) || ((effort.len() == 0) && m.bytes().starts_with(prefix.bytes()))) {
                 fallback = m.text();
             }
+        }
+        if (fallback.len() == 0) && (effort.len() > 0) && (avail_efforts.len() > 0) {
+            snapped := prov_types::snap_effort(effort, &avail_efforts, avail_efforts[0].bytes());
+            fallback = f"{model.text()}-{snapped}";
         }
         if fallback.len() == 0 {
             return self.set_model(&want);

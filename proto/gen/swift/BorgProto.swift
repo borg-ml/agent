@@ -1040,10 +1040,10 @@ public enum Desc {
         FieldDesc(kind: 3, flags: 0, disc: 11, slot: 0, minLen: 0, maxLen: 0, fixedLen: 0, maxCount: 0, enumCount: 0, sub: Desc.systemNotice),
     ])
     public static let markdown = StructDesc(name: "Markdown", dataWords: 0, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [
-        FieldDesc(kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 32768, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
+        FieldDesc(kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 60000, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
     ])
     public static let thinking = StructDesc(name: "Thinking", dataWords: 1, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [
-        FieldDesc(kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 32768, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
+        FieldDesc(kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 60000, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
     ])
     public static let toolCallCard = StructDesc(name: "ToolCallCard", dataWords: 2, ptrCount: 5, hasUnion: false, discOffset: 0, fields: [
         FieldDesc(kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 128, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
@@ -1095,7 +1095,7 @@ public enum Desc {
         FieldDesc(kind: 2, flags: 0, disc: 65535, slot: 3, minLen: 0, maxLen: 16384, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
     ])
     public static let systemNotice = StructDesc(name: "SystemNotice", dataWords: 1, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [
-        FieldDesc(kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 4096, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
+        FieldDesc(kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 60000, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
         FieldDesc(kind: 1, flags: 1, disc: 65535, slot: 1, minLen: 0, maxLen: 64, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
     ])
     public static let planItem = StructDesc(name: "PlanItem", dataWords: 1, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [
@@ -1127,7 +1127,7 @@ public enum Desc {
     public static let steerTurn = StructDesc(name: "SteerTurn", dataWords: 1, ptrCount: 3, hasUnion: false, discOffset: 0, fields: [
         FieldDesc(kind: 2, flags: 2, disc: 65535, slot: 0, minLen: 0, maxLen: 0, fixedLen: 16, maxCount: 0, enumCount: 0, sub: nil),
         FieldDesc(kind: 2, flags: 0, disc: 65535, slot: 1, minLen: 0, maxLen: 0, fixedLen: 16, maxCount: 0, enumCount: 0, sub: nil),
-        FieldDesc(kind: 1, flags: 0, disc: 65535, slot: 2, minLen: 0, maxLen: 16384, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
+        FieldDesc(kind: 1, flags: 0, disc: 65535, slot: 2, minLen: 0, maxLen: 60000, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
     ])
     public static let cancelTurn = StructDesc(name: "CancelTurn", dataWords: 2, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [
         FieldDesc(kind: 2, flags: 2, disc: 65535, slot: 0, minLen: 0, maxLen: 0, fixedLen: 16, maxCount: 0, enumCount: 0, sub: nil),

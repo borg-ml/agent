@@ -364,7 +364,7 @@
       "kind": "text"
      },
      "annotations": {
-      "maxLen": 32768
+      "maxLen": 60000
      }
     }
    ]
@@ -383,7 +383,7 @@
       "kind": "text"
      },
      "annotations": {
-      "maxLen": 32768
+      "maxLen": 60000
      }
     },
     {
@@ -1070,7 +1070,7 @@
       "kind": "text"
      },
      "annotations": {
-      "maxLen": 4096
+      "maxLen": 60000
      }
     },
     {
@@ -1469,7 +1469,7 @@
       "kind": "text"
      },
      "annotations": {
-      "maxLen": 16384
+      "maxLen": 60000
      }
     }
    ]

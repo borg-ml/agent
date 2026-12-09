@@ -1109,10 +1109,10 @@ D_RenderBlock.fields = [
   { kind: 3, flags: 0, disc: 11, slot: 0, minLen: 0, maxLen: 0, fixedLen: 0, maxCount: 0, enumCount: 0, sub: D_SystemNotice },
 ];
 D_Markdown.fields = [
-  { kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 32768, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
+  { kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 60000, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
 ];
 D_Thinking.fields = [
-  { kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 32768, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
+  { kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 60000, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
 ];
 D_ToolCallCard.fields = [
   { kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 128, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
@@ -1164,7 +1164,7 @@ D_ExtensionWidget.fields = [
   { kind: 2, flags: 0, disc: 65535, slot: 3, minLen: 0, maxLen: 16384, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
 ];
 D_SystemNotice.fields = [
-  { kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 4096, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
+  { kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 60000, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
   { kind: 1, flags: 1, disc: 65535, slot: 1, minLen: 0, maxLen: 64, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
 ];
 D_PlanItem.fields = [
@@ -1196,7 +1196,7 @@ D_SendPrompt.fields = [
 D_SteerTurn.fields = [
   { kind: 2, flags: 2, disc: 65535, slot: 0, minLen: 0, maxLen: 0, fixedLen: 16, maxCount: 0, enumCount: 0, sub: null },
   { kind: 2, flags: 0, disc: 65535, slot: 1, minLen: 0, maxLen: 0, fixedLen: 16, maxCount: 0, enumCount: 0, sub: null },
-  { kind: 1, flags: 0, disc: 65535, slot: 2, minLen: 0, maxLen: 16384, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
+  { kind: 1, flags: 0, disc: 65535, slot: 2, minLen: 0, maxLen: 60000, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
 ];
 D_CancelTurn.fields = [
   { kind: 2, flags: 2, disc: 65535, slot: 0, minLen: 0, maxLen: 0, fixedLen: 16, maxCount: 0, enumCount: 0, sub: null },

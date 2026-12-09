@@ -219,11 +219,11 @@ struct RenderBlock {
 }
 
 struct Markdown {
-  text @0 :Text $maxLen(32768);
+  text @0 :Text $maxLen(60000);
 }
 
 struct Thinking {
-  text @0 :Text $maxLen(32768);
+  text @0 :Text $maxLen(60000);
   collapsed @1 :Bool;
   hasDurationMs @2 :Bool;
   durationMs @3 :UInt32;
@@ -317,7 +317,7 @@ struct ExtensionWidget {
 
 struct SystemNotice {
   level @0 :NoticeLevel;
-  text @1 :Text $maxLen(4096);
+  text @1 :Text $maxLen(60000);
   code @2 :Text $optional $maxLen(64);
 }
 
@@ -371,7 +371,7 @@ struct SteerTurn $kind(5) $lane(l0Control) $direction(clientToDaemon) $mutating 
   clientCmdId @0 :Data $fixedLen(16) $uuidV7;
   sessionId @1 :Data $fixedLen(16);
   turnId @2 :UInt64;
-  text @3 :Text $maxLen(16384);
+  text @3 :Text $maxLen(60000);
 }
 
 struct CancelTurn $kind(6) $lane(l0Control) $direction(clientToDaemon) $mutating {
