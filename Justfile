@@ -48,6 +48,18 @@ display-verify:
 verify: display-verify proto-test client-test bins test test-release e2e
     git diff --check
 
+# Validate a release without changing the repository.
+release-check version="":
+    ./scripts/release.sh --check {{ quote(version) }}
+
+# Bump, verify, commit, tag, and publish the release. Defaults to the next patch.
+release version="":
+    ./scripts/release.sh {{ quote(version) }}
+
+# Bump the minor component, reset the patch component, and publish the release.
+release-minor version="":
+    ./scripts/release.sh --minor {{ quote(version) }}
+
 # Build and install Borg release binaries + borg-display into ~/.local.
 install:
     cargo build --release -p borg-display --locked
