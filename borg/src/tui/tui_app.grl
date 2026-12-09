@@ -543,7 +543,9 @@ pub fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms:
                 }
             }
         } else if n.code_bytes() == "user_notice" {
-            it = tui_widgets::Item::message(.UserNotice, block_id, n.text_bytes());
+            // Builds 0.25.0 committed `say` and `send_user_message` text as this notice; saved
+            // sessions still hold them. They read as assistant messages.
+            it = tui_widgets::Item::message(.Assistant, block_id, n.text_bytes());
         } else if n.code_bytes() == "goal" {
             it = goal_item(block_id, n.text_bytes());
         } else {

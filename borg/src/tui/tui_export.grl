@@ -1188,16 +1188,6 @@ pub fn format_markdown(entries: &[tui_render::RenderEntry], meta: &ExportSession
                 out.append(&body);
                 out.push(10);
             },
-            .UserNotice => {
-                if wrote_any {
-                    out.push(10);
-                }
-                wrote_any = true;
-                body := maybe_sanitize(&e.text, opts.sanitize, home_dir);
-                out.append("_@ you:_\n".bytes());
-                push_blockquote(&mut out, &body);
-                out.push(10);
-            },
             .Error => {
                 if wrote_any {
                     out.push(10);
@@ -1252,7 +1242,6 @@ fn kind_name(k: tui_render::RenderEntryKind) -> u8[] {
         .Error => { return "error".bytes().copy(); },
         .AgentMsg => { return "agent_message".bytes().copy(); },
         .PeerMsg => { return "peer_message".bytes().copy(); },
-        .UserNotice => { return "user_notice".bytes().copy(); },
         .Image => { return "image".bytes().copy(); }
     }
 }

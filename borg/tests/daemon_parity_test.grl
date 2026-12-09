@@ -1049,6 +1049,18 @@ fn test_agent_mcp_bridge(t: &mut Tally, mock: &str) {
     check(t, found_claude, &f"spawn_agent from gemini parent infers provider=claude for claude-opus-5-5 (child={child1_id}, list={json::to_text(&sl)})");
     check(t, found_openai, &f"spawn_agent with explicit provider=openai selects openai default model (child={child2_id}, list={json::to_text(&sl)})");
 
+    // 5. A short family name is refused at spawn time with the valid IDs, not accepted and then
+    // rejected by the provider after the child has started. Full IDs still spawn.
+    sp3 := sub(&rpc(&mut r, &mut d, 6, "agent_mcp.call", &f"{{\"session_id\":\"{parent_key}\",\"name\":\"spawn_agent\",\"arguments\":{{\"task_name\":\"short1\",\"message\":\"audit\",\"provider\":\"claude\",\"model\":\"opus\"}}}}"), b"result");
+    sp3_txt := text_at(&sp3, b"content");
+    check(t, rt_daemon::jget_bool(&sp3, b"is_error") && contains(sp3_txt.bytes(), b"claude-opus-5-5") && contains(sp3_txt.bytes(), b"claude-sonnet-5-5"), &f"spawn_agent provider=claude model=opus is refused with the valid model IDs ({json::to_text(&sp3)})");
+    sp4 := sub(&rpc(&mut r, &mut d, 7, "agent_mcp.call", &f"{{\"session_id\":\"{parent_key}\",\"name\":\"spawn_agent\",\"arguments\":{{\"task_name\":\"short2\",\"message\":\"audit\",\"provider\":\"claude\",\"model\":\"sonnet\"}}}}"), b"result");
+    check(t, rt_daemon::jget_bool(&sp4, b"is_error"), &f"spawn_agent provider=claude model=sonnet is refused ({json::to_text(&sp4)})");
+    sp5 := sub(&rpc(&mut r, &mut d, 8, "agent_mcp.call", &f"{{\"session_id\":\"{parent_key}\",\"name\":\"spawn_agent\",\"arguments\":{{\"task_name\":\"short3\",\"message\":\"audit\",\"provider\":\"openai\",\"model\":\"sol\"}}}}"), b"result");
+    check(t, rt_daemon::jget_bool(&sp5, b"is_error") && contains(text_at(&sp5, b"content").bytes(), b"gpt-6.2-sol"), &f"spawn_agent provider=openai model=sol is refused with the valid model IDs ({json::to_text(&sp5)})");
+    sp6 := sub(&rpc(&mut r, &mut d, 9, "agent_mcp.call", &f"{{\"session_id\":\"{parent_key}\",\"name\":\"spawn_agent\",\"arguments\":{{\"task_name\":\"full1\",\"message\":\"audit\",\"provider\":\"claude\",\"model\":\"claude-sonnet-5-5\"}}}}"), b"result");
+    check(t, !rt_daemon::jget_bool(&sp6, b"is_error"), &f"spawn_agent provider=claude with a full model ID still spawns ({json::to_text(&sp6)})");
+
     rpc_close(&r);
     d.shutdown();
     rm_rf(root.bytes());

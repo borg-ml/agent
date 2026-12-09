@@ -7887,8 +7887,8 @@ impl Daemon {
             return ToolResult { id: c.id.bytes().text(), content: "send_user_message needs a non-empty string `message`.".to_string(), is_error: true };
         }
         turn := self.sessions[si].turn.id;
-        // A `user_notice` notice, not reply Markdown: clients show it among the turn's actions.
-        self.commit_new(si, turn, Block::Notice(borg_types::NoticeBlock { level: borg_proto::NoticeLevel(borg_proto::NOTICE_LEVEL_INFO), text: msg.bytes().text(), code: "user_notice".to_string() }));
+        meta := self.assistant_meta(si);
+        self.commit_new(si, turn, Block::Markdown(borg_types::MarkdownBlock { text: msg.bytes().text(), meta: meta }));
         return ToolResult { id: c.id.bytes().text(), content: "Message delivered to user.".to_string(), is_error: false };
     }
 
@@ -8216,7 +8216,8 @@ impl Daemon {
             return;
         }
         if ra.say.bytes().trim().len() > 0 {
-            self.commit_new(si, turn, Block::Notice(borg_types::NoticeBlock { level: borg_proto::NoticeLevel(borg_proto::NOTICE_LEVEL_INFO), text: ra.say.bytes().text(), code: "user_notice".to_string() }));
+            meta := self.assistant_meta(si);
+            self.commit_new(si, turn, Block::Markdown(borg_types::MarkdownBlock { text: ra.say.bytes().text(), meta: meta }));
         }
         started := mono_ms();
         cwd_bytes := self.sessions[si].cwd.bytes().copy();
@@ -8723,7 +8724,8 @@ impl Daemon {
         }
         if ra.say.bytes().trim().len() > 0 {
             turn := self.sessions[si].turn.id;
-            self.commit_new(si, turn, Block::Notice(borg_types::NoticeBlock { level: borg_proto::NoticeLevel(borg_proto::NOTICE_LEVEL_INFO), text: ra.say.bytes().text(), code: "user_notice".to_string() }));
+            meta := self.assistant_meta(si);
+            self.commit_new(si, turn, Block::Markdown(borg_types::MarkdownBlock { text: ra.say.bytes().text(), meta: meta }));
         }
         ctx := match self.tool_context(si) {
             c: tool_builtins::ToolContext => c,
@@ -10010,6 +10012,18 @@ impl Daemon {
         out
     }
 
+    // The Claude and OpenAI lanes take full model IDs. A short name such as `opus` infers no
+    // provider, so it would spawn the child and fail only when the provider rejects it; name the
+    // valid IDs instead. "" when `model` is fine for `provider`.
+    fn full_model_id_error(&self, provider: &[u8], model: &[u8]) -> string {
+        p := provider.trim().to_lower();
+        ids := builtin_model_ids(&p);
+        if (ids.len() == 0) || (self.infer_provider_for_model(model).len() > 0) {
+            return "".to_string();
+        }
+        f"unsupported {p.text()} model {model.text()}; use a full model ID, one of: {ids}"
+    }
+
     fn validate_subagent_model(&self, provider: &[u8], model: &[u8]) -> DaemonError!() {
         p := provider.trim().to_lower();
         m := model.trim();
@@ -10170,6 +10184,13 @@ impl Daemon {
         };
         if norm_mdl.len() > 0 {
             mdl = norm_mdl;
+        }
+        // The parent's own route is known to work; a model the caller names must be a full ID.
+        if (model.trim().len() > 0) && !((prov == self.sessions[si].provider.bytes()) && (mdl == self.sessions[si].model.bytes())) {
+            why := self.full_model_id_error(&prov, &mdl);
+            if why.len() > 0 {
+                return derr(why.bytes());
+            }
         }
         self.validate_subagent_model(&prov, &mdl)?;
         if self.team_of(&sid) == None {
@@ -17411,6 +17432,15 @@ fn provider_default_model(provider: &[u8]) -> string {
         "openai" | "codex" => "gpt-6.2-sol".to_string(),
         "gemini" => "gemini-4-neon".to_string(),
         "claude" | "anthropic" => "claude-opus-5-5".to_string(),
+        _ => "".to_string()
+    }
+}
+
+// The full model IDs to offer on a built-in lane, "" for a provider without a fixed list.
+fn builtin_model_ids(provider: &[u8]) -> string {
+    match provider {
+        "openai" | "codex" => "gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, gpt-6-luna".to_string(),
+        "claude" | "anthropic" => "claude-opus-5-5, claude-fable-5-2, claude-sonnet-5-5, claude-haiku-5-5".to_string(),
         _ => "".to_string()
     }
 }

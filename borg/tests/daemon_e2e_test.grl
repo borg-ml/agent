@@ -473,6 +473,24 @@ fn count_image_refs(c: &Client) -> u64 {
     n
 }
 
+// Whether the commit is a Markdown block (the assistant-message block kind) containing `needle`.
+fn is_markdown_with(capnp: &[u8], needle: &[u8]) -> bool {
+    m := borg_proto::RenderBlockCommit::decode(1, capnp) ?? return false;
+    match borg_types::Block::read(&m.block()) {
+        .Markdown(m) => contains(m.text.bytes(), needle),
+        _ => false
+    }
+}
+
+fn has_markdown_commit(c: &Client, needle: &[u8]) -> bool {
+    for e in &c.events {
+        if (e.type == ffi_client::BorgEventType::RenderBlockCommit.u32()) && (e.capnp.len() > 0) && is_markdown_with(&e.capnp, needle) {
+            return true;
+        }
+    }
+    false
+}
+
 fn commit_texts(c: &Client) -> u8[] {
     mut out := u8[];
     for e in &c.events {
@@ -732,6 +750,14 @@ fn test_tools(t: &mut Tally) {
     check(t, ok && contains(out.bytes(), b"cell says 42") && contains(out.bytes(), b"42"), f"codemode: cell stdout and value ({out})");
     (ok2, out2) := d.dispatch_tool(si, b"python", b"{\"code\":\"x + 1\"}");
     check(t, ok2 && contains(out2.bytes(), b"43"), "codemode: persistent namespace across cells");
+    // Text written to the human (`say` on a runtime_exec call, `send_user_message`) is a plain
+    // assistant message in the transcript, not a notice clients fold into the actions.
+    (sok, _) := d.dispatch_tool(si, b"runtime_exec", b"{\"say\":\"say-note-7\",\"code\":\"1\"}");
+    (uok, _) := d.dispatch_tool(si, b"send_user_message", b"{\"message\":\"mid-turn-note-8\"}");
+    spin(&mut c, &mut d, 300);
+    check(t, sok && uok, "user text: runtime_exec with say and send_user_message succeeded");
+    check(t, has_markdown_commit(&c, b"say-note-7"), "user text: `say` is committed as an assistant Markdown message");
+    check(t, has_markdown_commit(&c, b"mid-turn-note-8"), "user text: send_user_message is committed as an assistant Markdown message");
     pgid := d.worker_pgid();
     check(t, pgid > 0, "codemode: worker running in its own process group");
     c.free();

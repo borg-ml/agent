@@ -55,7 +55,6 @@ pub enum RenderEntryKind: u8 {
     Error = 9,
     AgentMsg = 10,
     PeerMsg = 11,
-    UserNotice = 12,
     // Rows a terminal image is drawn over (`status` of them), then its caption (`text`) if any.
     Image = 13
 }
@@ -1287,27 +1286,23 @@ fn run_state(opts: &RenderOptions, start: u64) -> RunView? {
     return None;
 }
 
-// What forms an actions run: calls and reasoning, and the messages exchanged mid-turn (notes to
-// the user and agent/peer messages), which are rows of the run rather than cards between runs.
+// What forms an actions run: calls and reasoning, and the agent/peer messages exchanged mid-turn,
+// which are rows of the run rather than cards between runs.
 pub fn is_operation_entry(e: &RenderEntry) -> bool {
     return (e.kind == .Tool) || (e.kind == .Thinking) || is_message_row(e);
 }
 
 fn is_message_row(e: &RenderEntry) -> bool {
-    return (e.kind == .UserNotice) || (e.kind == .AgentMsg) || (e.kind == .PeerMsg);
+    return (e.kind == .AgentMsg) || (e.kind == .PeerMsg);
 }
 
-// A message row: `@ you` for a note to the user, `← <sender>` for an agent or peer message, then
-// its text. A note is shown whole; an agent message shows its first line until expanded.
+// A message row: `← <sender>` for an agent or peer message, then its text, first line only
+// until expanded.
 fn message_rows(idx: u64, e: &RenderEntry, prefix: &[u8], width: u64, hovered: bool, out: &mut Rows) {
-    mut glyph: &[u8] = "← ";
+    glyph: &[u8] = "← ";
     mut label := e.label.copy();
     mut color := tui_term::SUBAGENT_PURPLE;
-    if e.kind == .UserNotice {
-        glyph = "@ ";
-        label = "You".bytes().copy();
-        color = tui_term::BORG_ORANGE;
-    } else if e.kind == .PeerMsg {
+    if e.kind == .PeerMsg {
         color = tui_term::PEER_PURPLE;
         if label.len() == 0 {
             label = "Peer".bytes().copy();
@@ -1338,7 +1333,7 @@ fn message_rows(idx: u64, e: &RenderEntry, prefix: &[u8], width: u64, hovered: b
             rows.push(k);
         }
     }
-    whole := (e.kind == .UserNotice) || e.expanded;
+    whole := e.expanded;
     mut shown := rows.len();
     if !whole {
         shown = shown.min(1);
@@ -1388,8 +1383,6 @@ fn verb_summary(entries: &RenderEntry[], a: u64, b: u64) -> u8[] {
     for k in a..b {
         mut n := if entries[k].kind == .Thinking {
             (if entries[k].running { "Reasoning" } else { "Reasoned" }).bytes().copy()
-        } else if entries[k].kind == .UserNotice {
-            "Noted".bytes().copy()
         } else if is_message_row(&entries[k]) {
             "Messaged".bytes().copy()
         } else {
@@ -1595,25 +1588,6 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
     o.push(head, hm);
     // The viewport, inside the containment gutter.
     gutter := tui_markdown::StyledSpan[span("  │ ", tui_term::fg(tui_term::DARK_GRAY))];
-    // Collapsed, the run still shows its newest note to the user.
-    if !expanded {
-        mut k := b;
-        while k > a {
-            k -= 1;
-            if entries[k].kind == .UserNotice {
-                ps := o.lines.len();
-                mut rows := Rows { lines: tui_markdown::StyledLine[], meta: LineMeta[] };
-                message_rows(k, &entries[k], "", cw, opts.hovered_entry == k, &mut rows);
-                for r in rows.lines.len() {
-                    mut m := rows.meta[r];
-                    l := prefix_row(&gutter, &rows.lines[r], &mut m);
-                    o.push(l, m);
-                }
-                o.rows.push(RowRange { entry_idx: k, start: ps, end: o.lines.len() });
-                break;
-            }
-        }
-    }
     content_start := o.lines.len();
     mut sticky := NO_INDEX;
     for tr in &tool_rows {

@@ -165,9 +165,7 @@ pub enum ItemKind: u8 {
     // Team/subagent message (`label` is sender path, rendered in SUBAGENT_PURPLE).
     AgentMsg = 11,
     // Cross-host peer message (`label` is sender, rendered in PEER_PURPLE).
-    PeerMsg = 12,
-    // A mid-turn note from the agent to the user (`send_user_message`), shown among the actions.
-    UserNotice = 13
+    PeerMsg = 12
 }
 
 // Plan item status, the `PlanItemStatus` values of borg_proto.
@@ -1193,14 +1191,14 @@ pub fn export_entries(m: &Model, width: u64) -> tui_render::RenderEntry[] {
     return build_entries(m, width.max(20), &mut items);
 }
 
-// `send_user_message` calls are drawn as their note, not as a call.
+// `send_user_message` calls are drawn as their message, not as a call.
 fn is_user_message_call(it: &Item) -> bool {
     return (it.label == "send_user_message") || (it.label == "mcp__borg_agent__send_user_message");
 }
 
 fn is_operation_item(it: &Item) -> bool {
     return (it.kind == .Tool) || (it.kind == .Diff) || (it.kind == .Thinking)
-        || (it.kind == .UserNotice) || (it.kind == .AgentMsg) || (it.kind == .PeerMsg);
+        || (it.kind == .AgentMsg) || (it.kind == .PeerMsg);
 }
 
 fn item_kind_tag(k: ItemKind) -> u64 {
@@ -1216,7 +1214,6 @@ fn item_kind_tag(k: ItemKind) -> u64 {
         .Notice => { return 9; },
         .Image => { return 10; },
         .Checkpoint => { return 11; },
-        .UserNotice => { return 12; },
         .AgentMsg => { return 13; },
         .PeerMsg => { return 14; }
     }
@@ -1241,8 +1238,6 @@ fn build_entry_for_item(m: &Model, i: u64, last_call: u64, width: u64) -> tui_re
         e = tui_render::RenderEntry::new(.PeerMsg, &it.text);
         e.label = it.label.copy();
         e.expanded = it.expanded;
-    } else if k == .UserNotice {
-        e = tui_render::RenderEntry::new(.UserNotice, &it.text);
     } else if k == .Assistant {
         e = tui_render::RenderEntry::new(.Assistant, &it.text);
         e.label = v.assistant_label.copy();
