@@ -1271,6 +1271,8 @@ struct Turn {
     signature: string,
     calls: prov_types::ToolCall[],
     results: ToolResult[],
+    // Image blocks that go with this step's tool results (pixels a cell inspected with borg.image).
+    result_images: rt_context::ContextPart[],
     call_index: u64,
     tool_use: bool,
     saw_done: bool,
@@ -1334,6 +1336,7 @@ fn idle_turn() -> Turn {
         signature: "".to_string(),
         calls: prov_types::ToolCall[],
         results: ToolResult[],
+        result_images: rt_context::ContextPart[],
         call_index: 0,
         tool_use: false,
         saw_done: false,
@@ -6986,6 +6989,7 @@ impl Daemon {
             self.sessions[si].turn.phase = PH_TOOLS;
             self.sessions[si].turn.call_index = 0;
             self.sessions[si].turn.results.clear();
+            self.sessions[si].turn.result_images.clear();
             return;
         }
         deliver_steer := (self.sessions[si].turn.pending_steers.len() > 0) && (!cancelled || self.sessions[si].turn.acp_cancelling || self.has_pending_human_steers(si));
@@ -7842,6 +7846,9 @@ impl Daemon {
             cids.push(r.id.bytes().text());
             parts.push(rt_context::ContextPart::ToolOutput(rt_context::ToolOutputPart { call_id: r.id.bytes().text(), content: r.content.bytes().text(), is_error: r.is_error, truncated: false }));
         }
+        while self.sessions[si].turn.result_images.len() > 0 {
+            parts.push(self.sessions[si].turn.result_images.remove(0));
+        }
         for cid in cids {
             self.sessions[si].turn.compact.active_calls.push(cid);
         }
@@ -8394,6 +8401,14 @@ impl Daemon {
             return;
         }
         self.record_captures(si, &cell.run.outcome.captures);
+        for im in &cell.run.outcome.images {
+            png := net_http::base64_decode(jget_str(im, b"data").bytes()) ?? u8[];
+            if png.len() > 0 {
+                mime := jget_str(im, b"media_type");
+                sha := self.store_put_blob(&png, &mime, Some(si));
+                self.sessions[si].turn.result_images.push(rt_context::ContextPart::ImageRef(rt_context::ImageRefPart { blob_sha256: sha, media_type: mime }));
+            }
+        }
         out := &cell.run.outcome;
         doc := tool_codemode::outcome_json(out, cell.runtime.bytes(), cell.temp_note.bytes());
         ok := out.ok;
@@ -8463,7 +8478,11 @@ impl Daemon {
                 ]));
                 out_tail := trunc_text(cell.run.outcome.stdout.bytes(), 1000).text();
                 err_tail := trunc_text(cell.run.outcome.error.bytes(), 500).text();
-                self.sessions[si].pending_bg_notes.push(f"Background {cell.runtime} cell {cell.id} finished (ok={ok}). stdout: {out_tail} error: {err_tail}");
+                mut bg_note := f"Background {cell.runtime} cell {cell.id} finished (ok={ok}). stdout: {out_tail} error: {err_tail}";
+                if cell.run.outcome.images.len() > 0 {
+                    bg_note.append(&f" Its {cell.run.outcome.images.len()} borg.image image(s) were not attached because it finished in the background; inspect them again in a foreground call.");
+                }
+                self.sessions[si].pending_bg_notes.push(bg_note);
                 self.notice(si, cell.turn_id, if ok { borg_proto::NOTICE_LEVEL_INFO } else { borg_proto::NOTICE_LEVEL_WARNING }, f"Background {cell.runtime} cell {cell.id} finished".bytes(), b"background_done");
                 fam := cell.family.bytes().copy();
                 self.return_code_worker(si, &fam, cell.temporary, cell.worker);
@@ -9200,7 +9219,14 @@ impl Daemon {
         self.poll_run_sync(si, &mut w, &mut run, &ctx);
         self.return_code_worker(si, fam.bytes(), temp, w);
         self.record_captures(si, &run.outcome.captures);
-        doc := tool_codemode::outcome_json(&run.outcome, ra.runtime.bytes(), tnote.bytes());
+        mut note := tnote.bytes().text();
+        if run.outcome.images.len() > 0 {
+            if note.len() > 0 {
+                note.append(" ");
+            }
+            note.append(&f"This call ran outside a provider turn, so its {run.outcome.images.len()} borg.image image(s) could not be attached as image blocks.");
+        }
+        doc := tool_codemode::outcome_json(&run.outcome, ra.runtime.bytes(), note.bytes());
         (run.outcome.ok, json::to_text(&doc))
     }
 

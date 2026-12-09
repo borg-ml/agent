@@ -21,6 +21,8 @@ pub const AUTO_BACKGROUND_MS: u64 = 10000;
 // `timeout_ms` default and ceiling for `runtime_exec` (v1 parity: 30 minutes).
 pub const RUNTIME_EXEC_TIMEOUT_MS: u64 = 1800000;
 pub const MAX_CODE_BYTES: u64 = 524288;
+// Images one cell can hand to the model through `borg.image`.
+pub const MAX_CELL_IMAGES: u64 = 8;
 // System-prompt budget for the compact capability listing.
 pub const CAPABILITY_LISTING_BUDGET_CHARS: u64 = 12000;
 
@@ -190,7 +192,10 @@ pub struct EvalOutcome {
     pub rss_bytes: u64,
     pub host_calls: u64,
     // Pre-edit captures of files the cell wrote or edited through the host.
-    pub captures: tool_builtins::PreEditCapture[]
+    pub captures: tool_builtins::PreEditCapture[],
+    // Pixels the cell inspected with `borg.image` ({media_type, data: base64}), for the caller to
+    // attach to the result as image blocks.
+    pub images: json::Value[]
 }
 
 pub struct ShutdownReport {
@@ -243,6 +248,7 @@ fn blank_outcome() -> EvalOutcome {
         rss_bytes: 0,
         host_calls: 0,
         captures: tool_builtins::PreEditCapture[],
+        images: json::Value[],
     }
 }
 
@@ -1794,7 +1800,44 @@ fn builtin_reply(
         out.captures.push(c);
     }
     if r.ok {
+        if op == b"inspect_image" {
+            return HostReply::Ok(take_pixels(&r.result, out));
+        }
         return HostReply::Ok(r.result);
     }
     HostReply::Err(r.error)
+}
+
+// An `inspect_image` result without its base64: the pixels move to `out.images` so they reach the
+// model as image blocks of the cell's result instead of text in the cell.
+fn take_pixels(result: &json::Value, out: &mut EvalOutcome) -> json::Value {
+    mut items := json::Value[];
+    if let Some(list) = result.get(b"images") {
+        if let Some(arr) = list.as_array() {
+            for im in arr {
+                data := field_str(im, b"png_base64");
+                attached := (data.len() > 0) && (out.images.len() < MAX_CELL_IMAGES);
+                if attached {
+                    out.images.push(json::Value::Object(json::Member[
+                        member("media_type", json::Value::Str(field_str(im, b"media_type"))),
+                        member("data", json::Value::Str(data))
+                    ]));
+                }
+                mut ms := json::Member[];
+                if let Some(fields) = im.as_object() {
+                    for m in fields {
+                        if m.key != "png_base64" {
+                            ms.push(json::Member { key: m.key.text(), value: clone_value(&m.value) });
+                        }
+                    }
+                }
+                ms.push(member("attached", json::Value::Bool(attached)));
+                items.push(json::Value::Object(ms));
+            }
+        }
+    }
+    json::Value::Object(json::Member[
+        member("images", json::Value::Array(items)),
+        member("note", json::Value::Str(f"Images marked attached reach you as image blocks with this runtime_exec result (at most {MAX_CELL_IMAGES} per call); their pixels are not returned to the cell.".to_string()))
+    ])
 }
