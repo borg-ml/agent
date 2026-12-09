@@ -197,20 +197,45 @@ fn input_items(messages: &prov_types::Message[]) -> json::Value[] {
                     o.str("output", &result.content);
                     items.push(o.value());
                 },
-                Thinking(t) => {
-                    // Reasoning replay needs the item's encrypted content (carried as signature).
-                    if t.signature.len() > 0 {
-                        mut s := prov_types::JsonObject::new();
-                        s.str("type", "summary_text");
-                        s.str("text", &t.text);
+                Thinking(_) | RedactedThinking(_) => {},
+                EncryptedReasoning(r) => {
+                    if r.encrypted_content.len() > 0 {
+                        mut summary := json::Value[];
+                        if r.summary.len() > 0 {
+                            mut s := prov_types::JsonObject::new();
+                            s.str("type", "summary_text");
+                            s.str("text", &r.summary);
+                            summary.push(s.value());
+                        }
                         mut o := prov_types::JsonObject::new();
                         o.str("type", "reasoning");
-                        o.set("summary", .Array(json::Value[s.value()]));
-                        o.str("encrypted_content", &t.signature);
+                        o.set("summary", .Array(summary));
+                        o.str("encrypted_content", &r.encrypted_content);
                         items.push(o.value());
                     }
                 },
-                RedactedThinking(_) => {}
+                Compaction(c) => {
+                    if (c.provider == "openai_responses") && (c.encrypted_content.len() > 0) {
+                        mut o := prov_types::JsonObject::new();
+                        o.str("type", "compaction");
+                        o.str("encrypted_content", &c.encrypted_content);
+                        items.push(o.value());
+                    } else if c.content.len() > 0 {
+                        mut txt := prov_types::JsonObject::new();
+                        txt.str("type", "input_text");
+                        txt.str("text", &f"<conversation-summary>\n{c.content}\n</conversation-summary>");
+                        pending.push(txt.value());
+                    }
+                },
+                CompactionTrigger => {
+                    if pending.len() > 0 {
+                        items.push(user_item(pending));
+                        pending = json::Value[];
+                    }
+                    mut o := prov_types::JsonObject::new();
+                    o.str("type", "compaction_trigger");
+                    items.push(o.value());
+                }
             }
         }
         if pending.len() > 0 {
@@ -264,6 +289,9 @@ pub fn build_responses_body(req: &prov_types::TurnRequest, route: &ResponsesRout
         body.set("reasoning", r.value());
         body.set("include", .Array(json::Value[prov_types::jstr("reasoning.encrypted_content")]));
     }
+    if req.max_tokens > 0 {
+        body.set("max_output_tokens", prov_types::jint(req.max_tokens));
+    }
     if route.service_tier.len() > 0 {
         body.str("service_tier", &route.service_tier);
     }
@@ -271,6 +299,60 @@ pub fn build_responses_body(req: &prov_types::TurnRequest, route: &ResponsesRout
         body.str("prompt_cache_key", &req.prompt_cache_key);
     }
     body.value()
+}
+
+// OpenAI API-key standalone compaction request (`POST /v1/responses/compact`).
+pub fn build_responses_compact_request(
+    req: &prov_types::TurnRequest,
+    route: &ResponsesRoute
+) -> prov_types::HttpRequest {
+    mut headers := prov_types::Header[];
+    push_header(&mut headers, "Authorization", &f"Bearer {route.bearer}");
+    push_header(&mut headers, "originator", "borg");
+    push_header(&mut headers, "Content-Type", "application/json");
+    push_header(&mut headers, "Accept", "application/json");
+    if req.request_id.len() > 0 {
+        push_header(&mut headers, "X-Client-Request-Id", &req.request_id);
+    }
+    mut body := prov_types::JsonObject::new();
+    body.str("model", &req.model);
+    if req.system.len() > 0 {
+        body.str("instructions", &req.system);
+    }
+    body.set("input", .Array(input_items(&req.messages)));
+    prov_types::HttpRequest {
+        method: "POST".text(),
+        url: "https://api.openai.com/v1/responses/compact".text(),
+        headers: headers,
+        body: json::to_text(&body.value()),
+    }
+}
+
+// Parses a non-streaming `/v1/responses/compact` JSON response into its `CompactionPart` if present.
+pub fn parse_responses_compact_response(body: &[u8]) -> prov_types::CompactionPart? {
+    let Some(doc) = prov_types::parse_json(body) else {
+        return None;
+    };
+    if let Some(output) = doc.get("output") {
+        for i in output.len() {
+            if let Some(item) = output.at(i) {
+                if prov_types::text_of(item, "type") == "compaction" {
+                    enc := prov_types::text_of(item, "encrypted_content");
+                    if enc.len() > 0 {
+                        return Some(
+                            prov_types::CompactionPart {
+                                provider: "openai_responses".text(),
+                                id: prov_types::text_of(item, "id"),
+                                content: "".text(),
+                                encrypted_content: enc,
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 // ---- Errors --------------------------------------------------------------------------------
@@ -329,7 +411,9 @@ struct FunctionCall {
 pub struct ResponsesStream {
     sse: prov_types::SseFeed,
     terminal: bool,
-    calls: FunctionCall[]
+    calls: FunctionCall[],
+    emitted_reasoning: u64,
+    emitted_compaction: bool
 }
 
 fn responses_usage(u: &json::Value) -> prov_types::UsageStats {
@@ -347,7 +431,13 @@ fn responses_usage(u: &json::Value) -> prov_types::UsageStats {
 
 impl ResponsesStream {
     pub fn new() -> ResponsesStream {
-        ResponsesStream { sse: prov_types::SseFeed::new(), terminal: false, calls: FunctionCall[] }
+        ResponsesStream {
+            sse: prov_types::SseFeed::new(),
+            terminal: false,
+            calls: FunctionCall[],
+            emitted_reasoning: 0,
+            emitted_compaction: false,
+        }
     }
 
     pub fn push(&mut self, chunk: &[u8], out: &mut prov_types::ProviderEvent[]) {
@@ -538,9 +628,57 @@ impl ResponsesStream {
         t := prov_types::text_of(item, "type");
         if t == "reasoning" {
             encrypted := prov_types::text_of(item, "encrypted_content");
-            if encrypted.len() > 0 {
-                out.push(.ThinkingSignature(encrypted));
+            id := prov_types::text_of(item, "id");
+            mut summary := "".text();
+            if let Some(parts) = item.get("summary") {
+                for j in parts.len() {
+                    if let Some(p) = parts.at(j) {
+                        st := prov_types::text_of(p, "text");
+                        if st.len() > 0 {
+                            if summary.len() > 0 {
+                                summary.append("\n\n");
+                            }
+                            summary.append(&st);
+                        }
+                    }
+                }
             }
+            if encrypted.len() > 0 {
+                self.emitted_reasoning += 1;
+                out.push(.ThinkingSignature(encrypted.text()));
+                out.push(
+                    .ThinkingBlockDone(
+                        prov_types::ThinkingBlock {
+                            id: id,
+                            text: summary,
+                            signature: "".text(),
+                            encrypted_content: encrypted,
+                        }
+                    )
+                );
+            }
+            return;
+        }
+        if t == "compaction" {
+            encrypted := prov_types::text_of(item, "encrypted_content");
+            if encrypted.len() == 0 {
+                self.end(
+                    out,
+                    prov_types::protocol_error("compaction item without encrypted_content")
+                );
+                return;
+            }
+            self.emitted_compaction = true;
+            out.push(
+                .CompactionBlock(
+                    prov_types::CompactionPart {
+                        provider: "openai_responses".text(),
+                        id: prov_types::text_of(item, "id"),
+                        content: "".text(),
+                        encrypted_content: encrypted,
+                    }
+                )
+            );
             return;
         }
         if t != "function_call" {
@@ -621,13 +759,15 @@ impl ResponsesStream {
                         if !seen {
                             self.item_done(item, i, out);
                         }
-                    } else if (t == "compaction")
-                        && (prov_types::text_of(item, "encrypted_content").len() == 0) {
-                        self.end(
-                            out,
-                            prov_types::protocol_error("compaction item without encrypted_content")
-                        );
-                    } else if (t != "message") && (t != "reasoning") && (t != "compaction") {
+                    } else if t == "compaction" {
+                        if !self.emitted_compaction {
+                            self.item_done(item, i, out);
+                        }
+                    } else if t == "reasoning" {
+                        if self.emitted_reasoning == 0 {
+                            self.item_done(item, i, out);
+                        }
+                    } else if t != "message" {
                         self.end(
                             out,
                             prov_types::protocol_error(&f"unsupported Responses output item {t}")
@@ -839,16 +979,57 @@ fn role_message(role: &[u8], content: json::Value) -> prov_types::JsonObject {
     o
 }
 
-fn chat_messages(req: &prov_types::TurnRequest) -> json::Value[] {
+fn chat_ephemeral() -> json::Value {
+    mut cc := prov_types::JsonObject::new();
+    cc.str("type", "ephemeral");
+    cc.value()
+}
+
+fn openrouter_explicit_cache(route: &ChatRoute, model: &[u8]) -> bool {
+    if route.lane.u8() != ChatLane::OpenRouter.u8() {
+        return false;
+    }
+    m := model.to_lower();
+    m.starts_with("anthropic/") || m.starts_with("google/gemini") || m.contains("claude")
+}
+
+fn chat_messages(req: &prov_types::TurnRequest, route: &ChatRoute, explicit_cache: bool) -> json::Value[] {
     answered := answered_ids(&req.messages);
+    mistral := route.lane.u8() == ChatLane::Mistral.u8();
+    // DeepSeek/Qwen/Kimi thinking-with-tools: replay `reasoning_content` on assistant tool-call
+    // turns that belong to the active user turn (after the latest real user prompt).
+    mut last_user_idx: u64 = 0;
+    for idx, m in &req.messages {
+        if m.role.u8() == prov_types::Role::User.u8() {
+            mut is_real_user := false;
+            for p in &m.content {
+                match p {
+                    Text(_) | Image(_) => { is_real_user = true; },
+                    _ => {}
+                }
+            }
+            if is_real_user {
+                last_user_idx = idx;
+            }
+        }
+    }
     mut out := json::Value[];
     if req.system.len() > 0 {
-        out.push(role_message("system", prov_types::jstr(&req.system)).value());
+        if explicit_cache {
+            mut blk := prov_types::JsonObject::new();
+            blk.str("type", "text");
+            blk.str("text", &req.system);
+            blk.set("cache_control", chat_ephemeral());
+            out.push(role_message("system", .Array(json::Value[blk.value()])).value());
+        } else {
+            out.push(role_message("system", prov_types::jstr(&req.system)).value());
+        }
     }
-    for m in &req.messages {
+    for idx, m in &req.messages {
         user := m.role.u8() == prov_types::Role::User.u8();
         mut parts := json::Value[];
         mut text := "".text();
+        mut reasoning := "".text();
         mut has_image := false;
         mut calls := json::Value[];
         for part in &m.content {
@@ -886,17 +1067,47 @@ fn chat_messages(req: &prov_types::TurnRequest) -> json::Value[] {
                     o.str("tool_call_id", &result.tool_use_id);
                     out.push(o.value());
                 },
-                Thinking(_) | RedactedThinking(_) => {}
+                Thinking(t) => {
+                    if !mistral && (t.text.len() > 0) {
+                        if reasoning.len() > 0 {
+                            reasoning.append("\n\n");
+                        }
+                        reasoning.append(&t.text);
+                    }
+                },
+                Compaction(c) => {
+                    if c.content.len() > 0 {
+                        summary := f"<conversation-summary>\n{c.content}\n</conversation-summary>";
+                        text.append(&summary);
+                        mut p := prov_types::JsonObject::new();
+                        p.str("type", "text");
+                        p.str("text", &summary);
+                        parts.push(p.value());
+                    }
+                },
+                RedactedThinking(_) | EncryptedReasoning(_) | CompactionTrigger => {}
             }
         }
+        is_last := (idx + 1) == req.messages.len();
         if user {
             if has_image {
                 out.push(role_message("user", .Array(parts)).value());
             } else if text.len() > 0 {
-                out.push(role_message("user", prov_types::jstr(&text)).value());
+                if explicit_cache && is_last {
+                    mut blk := prov_types::JsonObject::new();
+                    blk.str("type", "text");
+                    blk.str("text", &text);
+                    blk.set("cache_control", chat_ephemeral());
+                    out.push(role_message("user", .Array(json::Value[blk.value()])).value());
+                } else {
+                    out.push(role_message("user", prov_types::jstr(&text)).value());
+                }
             }
         } else if (text.len() > 0) || (calls.len() > 0) {
             mut o := role_message("assistant", prov_types::jstr(&text));
+            if !mistral && (idx > last_user_idx) && (calls.len() > 0) && (reasoning.len() > 0) {
+                o.str("reasoning_content", &reasoning);
+            }
             if calls.len() > 0 {
                 o.set("tool_calls", .Array(calls));
             }
@@ -961,18 +1172,25 @@ pub fn build_chat_body(req: &prov_types::TurnRequest, route: &ChatRoute) -> json
     } else if mistral && model.starts_with("mistral/") {
         model = model["mistral/".len()..].text();
     }
+    explicit_cache := (req.cache.u8() == prov_types::CacheControl::Ephemeral.u8()) && openrouter_explicit_cache(route, &model);
     mut body := prov_types::JsonObject::new();
     body.str("model", &model);
-    body.set("messages", .Array(chat_messages(req)));
+    body.set("messages", .Array(chat_messages(req, route, explicit_cache)));
     body.set("stream", .Bool(true));
     if !mistral {
         mut so := prov_types::JsonObject::new();
         so.set("include_usage", .Bool(true));
         body.set("stream_options", so.value());
+        if req.prompt_cache_key.len() > 0 {
+            body.str("prompt_cache_key", &req.prompt_cache_key);
+        }
+    }
+    if req.max_tokens > 0 {
+        body.set("max_tokens", prov_types::jint(req.max_tokens));
     }
     if req.tools.len() > 0 {
         mut tools := json::Value[];
-        for tool in &req.tools {
+        for ti, tool in &req.tools {
             mut f := prov_types::JsonObject::new();
             f.str("name", &tool.name);
             f.str("description", &tool.description);
@@ -980,6 +1198,9 @@ pub fn build_chat_body(req: &prov_types::TurnRequest, route: &ChatRoute) -> json
             mut t := prov_types::JsonObject::new();
             t.str("type", "function");
             t.set("function", f.value());
+            if explicit_cache && ((ti + 1) == req.tools.len()) {
+                t.set("cache_control", chat_ephemeral());
+            }
             tools.push(t.value());
         }
         body.set("tools", .Array(tools));

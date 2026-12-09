@@ -983,6 +983,214 @@ fn test_self_update_and_provider_infer(t: &mut Tally, mock: &str) {
     rm_rf(root.bytes());
 }
 
+fn test_agent_mcp_bridge(t: &mut Tally, mock: &str) {
+    root := tmp_root("agent-mcp");
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.provider = "gemini".to_string();
+    cfg.model = "gemini-4-neon".to_string();
+    mut d := match rt_daemon::Daemon::start(cfg) {
+        x: rt_daemon::Daemon => x,
+        e: rt_daemon::DaemonError => {
+            check(t, false, &f"agent-mcp daemon start failed: {e.message}");
+            rm_rf(root.bytes());
+            return;
+        }
+    };
+    parent_raw := rt_daemon::new_uuid();
+    parent_key := rt_daemon::uuid_text(&parent_raw);
+    match d.create_session(&parent_raw, f"{root}/ws".bytes(), b"gemini-parent", b"gemini", b"gemini-4-neon") {
+        si: u64 => { _ := si; },
+        e: rt_daemon::DaemonError => {
+            check(t, false, &f"agent-mcp parent session created: {e.message}");
+            d.shutdown();
+            rm_rf(root.bytes());
+            return;
+        }
+    }
+    mut r := rpc_open(&f"{root}/run/borgd.sock");
+
+    // 1. agent_mcp.tools exposes compact Code Mode surface (`runtime_exec` + `send_user_message`).
+    tr := sub(&rpc(&mut r, &mut d, 1, "agent_mcp.tools", &f"{{\"session_id\":\"{parent_key}\"}}"), b"result");
+    tr_txt := json::to_text(&tr);
+    check(t, contains(tr_txt.bytes(), b"\"runtime_exec\"") && contains(tr_txt.bytes(), b"\"send_user_message\""), "agent_mcp.tools exposes runtime_exec and send_user_message");
+    check(t, !contains(tr_txt.bytes(), b"\"read_file\"") && !contains(tr_txt.bytes(), b"\"exec\"") && !contains(tr_txt.bytes(), b"\"spawn_agent\""), "agent_mcp.tools omits flat tools to stay within ACP budget");
+
+    // 2. agent_mcp.call executes send_user_message cleanly.
+    um := sub(&rpc(&mut r, &mut d, 2, "agent_mcp.call", &f"{{\"session_id\":\"{parent_key}\",\"name\":\"send_user_message\",\"arguments\":{{\"message\":\"halfway done\"}}}}"), b"result");
+    check(t, !rt_daemon::jget_bool(&um, b"is_error") && contains(text_at(&um, b"content").bytes(), b"delivered"), &f"agent_mcp.call send_user_message succeeds ({json::to_text(&um)})");
+
+    // 3. spawn_agent with model=claude-opus-5-5 from a gemini parent infers provider=claude.
+    sp1 := sub(&rpc(&mut r, &mut d, 3, "agent_mcp.call", &f"{{\"session_id\":\"{parent_key}\",\"name\":\"spawn_agent\",\"arguments\":{{\"task_name\":\"hud\",\"message\":\"audit hud\",\"model\":\"claude-opus-5-5\"}}}}"), b"result");
+    check(t, !rt_daemon::jget_bool(&sp1, b"is_error"), &f"agent_mcp.call spawn_agent succeeds ({json::to_text(&sp1)})");
+    sp1_body := prov_types::parse_json(text_at(&sp1, b"content").bytes()) ?? json::Value::Null;
+    child1_id := text_at(&sp1_body, b"session_id");
+
+    // 4. spawn_agent with explicit provider=openai and no model uses OpenAI's default model.
+    sp2 := sub(&rpc(&mut r, &mut d, 4, "agent_mcp.call", &f"{{\"session_id\":\"{parent_key}\",\"name\":\"spawn_agent\",\"arguments\":{{\"task_name\":\"review\",\"message\":\"check\",\"provider\":\"openai\"}}}}"), b"result");
+    sp2_body := prov_types::parse_json(text_at(&sp2, b"content").bytes()) ?? json::Value::Null;
+    child2_id := text_at(&sp2_body, b"session_id");
+
+    sl := sub(&rpc(&mut r, &mut d, 5, "sessions.list", "{}"), b"result");
+    mut found_claude := false;
+    mut found_openai := false;
+    if let Some(arr) = sl.as_array() {
+        for item in arr {
+            sid := text_at(item, b"session_id");
+            prov := text_at(item, b"provider");
+            mod := text_at(item, b"model");
+            if sid == child1_id {
+                found_claude = (prov == "claude") && (mod == "claude-opus-5-5");
+            }
+            if sid == child2_id {
+                found_openai = (prov == "openai") && (mod != "gemini-4-neon") && (mod.len() > 0);
+            }
+        }
+    }
+    check(t, found_claude, &f"spawn_agent from gemini parent infers provider=claude for claude-opus-5-5 (child={child1_id}, list={json::to_text(&sl)})");
+    check(t, found_openai, &f"spawn_agent with explicit provider=openai selects openai default model (child={child2_id}, list={json::to_text(&sl)})");
+
+    rpc_close(&r);
+    d.shutdown();
+    rm_rf(root.bytes());
+}
+
+fn test_sota_compaction_reasoning_diff_and_warming(t: &mut Tally, mock: &str) {
+    // 1. Minimal LCS unified diff contract (prevents +2222 -2132 full-file diff explosions).
+    mut before_s := "".to_string();
+    mut after_s := "".to_string();
+    for i in 120 {
+        before_s.append(&f"line {i}\n");
+        if i == 60 {
+            after_s.append("line 60 EDITED\n");
+        } else {
+            after_s.append(&f"line {i}\n");
+        }
+    }
+    (diff, adds, dels) := rt_daemon::synthesize_unified_diff(b"sample.py", before_s.bytes(), after_s.bytes(), false);
+    check(t, (adds == 1) && (dels == 1) && diff.contains("line 60 EDITED"), "diff: LCS unified diff emits minimal +1 -1 hunk on 120-line file");
+
+    // 2. Live daemon: redacted+signed reasoning replay, frozen prefix stability, cache-warm in-place compaction & background warming.
+    root := tmp_root("sota");
+    write_claude_login(&root, prov_auth::now_ms() + 3600000);
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.env.push(hdr("BORG_CACHE_WARM_DELAY_MS", "250"));
+    mut d := rt_daemon::Daemon::start(cfg)!;
+    raw := u8[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160];
+    si := d.create_session(&raw, f"{root}/ws".bytes(), b"sota", b"claude", b"claude-opus-5-5")!;
+
+    // Turn 1
+    before1 := seen(mock).len();
+    d.submit_prompt(si, b"first question", false);
+    check(t, spin_idle(&mut d, si, 15000), "sota: turn 1 completes");
+    // Turn 2: verifies signed thinking + redacted_thinking replay AND byte-identical system/tools prefix
+    before2 := seen(mock).len();
+    d.submit_prompt(si, b"second question", false);
+    check(t, spin_idle(&mut d, si, 15000), "sota: turn 2 completes");
+    reqs := seen(mock);
+    mut req1_body := "".to_string();
+    mut req2_body := "".to_string();
+    for k in before1..before2 {
+        if text_at(&reqs[k], b"path").starts_with("/v1/messages") {
+            req1_body = text_at(&reqs[k], b"body");
+        }
+    }
+    for k in before2..reqs.len() {
+        if text_at(&reqs[k], b"path").starts_with("/v1/messages") {
+            req2_body = text_at(&reqs[k], b"body");
+        }
+    }
+    check(t, req2_body.contains("sig-parity") && req2_body.contains("red-parity"), "sota: turn 2 replays both signed thinking and redacted_thinking verbatim");
+    d1 := prov_types::parse_json(req1_body.bytes()) ?? json::Value::Null;
+    d2 := prov_types::parse_json(req2_body.bytes()) ?? json::Value::Null;
+    mut sys1 := "".to_string();
+    if let Some(s) = d1.get("system") {
+        if let Some(last_b) = s.at(s.len() - 1) { sys1 = json::to_text(last_b); }
+    }
+    mut sys2 := "".to_string();
+    if let Some(s) = d2.get("system") {
+        if let Some(last_b) = s.at(s.len() - 1) { sys2 = json::to_text(last_b); }
+    }
+    mut tools1 := "".to_string();
+    if let Some(tl) = d1.get("tools") { tools1 = json::to_text(tl); }
+    mut tools2 := "".to_string();
+    if let Some(tl) = d2.get("tools") { tools2 = json::to_text(tl); }
+    check(t, (sys1.len() > 0) && (tools1.len() > 0) && (tools1 == tools2), "sota: tools prefix is byte-identical across turns");
+    // For API-key mock route, system is identical byte-for-byte across turns
+    check(t, sys1 == sys2, "sota: system prefix is byte-identical across turns");
+
+    // 3. Manual /compact runs non-blocking in-place cache-warm LLM compaction!
+    mut r := rpc_open(&f"{root}/run/borgd.sock");
+    sid_str := rt_daemon::uuid_text(&raw);
+    before_cmp := seen(mock).len();
+    cm_resp := rpc(&mut r, &mut d, 1, "session.compact", &f"{{\"session_id\":\"{sid_str}\"}}");
+    cm := sub(&cm_resp, b"result");
+    check(t, rt_daemon::jget_bool(&cm, b"compacted"), "sota: session.compact starts async compaction");
+    check(t, spin_idle(&mut d, si, 15000), "sota: async in-place compaction finishes");
+    reqs_cmp := seen(mock);
+    mut saw_inplace_prompt := false;
+    mut inplace_same_sys := false;
+    for k in before_cmp..reqs_cmp.len() {
+        if text_at(&reqs_cmp[k], b"path").starts_with("/v1/messages") {
+            cb := text_at(&reqs_cmp[k], b"body");
+            if cb.contains("Borg context compaction request") {
+                saw_inplace_prompt = true;
+                cd := prov_types::parse_json(cb.bytes()) ?? json::Value::Null;
+                mut csys := "".to_string();
+                if let Some(s) = cd.get("system") {
+                    if let Some(last_b) = s.at(s.len() - 1) { csys = json::to_text(last_b); }
+                }
+                inplace_same_sys = csys == sys1;
+            }
+        }
+    }
+    check(t, saw_inplace_prompt && inplace_same_sys, "sota: in-place compaction shares exact cached system prefix");
+
+    // 4. Turn 3 after compaction sees the LLM-generated checkpoint in its prompt!
+    before3 := seen(mock).len();
+    d.submit_prompt(si, b"continue after compact", false);
+    check(t, spin_idle(&mut d, si, 15000), "sota: turn after compaction completes");
+    reqs3 := seen(mock);
+    mut saw_checkpoint := false;
+    for k in before3..reqs3.len() {
+        if text_at(&reqs3[k], b"path").starts_with("/v1/messages") {
+            if text_at(&reqs3[k], b"body").contains("Shipped SOTA compaction checkpoint") {
+                saw_checkpoint = true;
+            }
+        }
+    }
+    check(t, saw_checkpoint, "sota: post-compaction turn replays model-generated checkpoint");
+
+    // 5. Proactive background cache warming (`BORG_CACHE_WARM_DELAY_MS=250`): fires max_tokens=1 refresh while idle and updates usage telemetry!
+    before_warm := seen(mock).len();
+    wdeadline := now() + 5000;
+    while (seen(mock).len() <= before_warm) && (now() < wdeadline) {
+        d.step(10);
+    }
+    wfin := now() + 800;
+    while now() < wfin {
+        d.step(10);
+    }
+    reqs_w := seen(mock);
+    mut saw_warm_1tok := false;
+    for k in before_warm..reqs_w.len() {
+        if text_at(&reqs_w[k], b"path").starts_with("/v1/messages") {
+            wb := text_at(&reqs_w[k], b"body");
+            if wb.contains("\"max_tokens\":1") {
+                saw_warm_1tok = true;
+            }
+        }
+    }
+    check(t, saw_warm_1tok, "sota: idle cache warming fires 1-token refresh on exact prefix");
+    ug_resp := rpc(&mut r, &mut d, 2, "usage.fetch", &f"{{\"provider\":\"claude\",\"report\":true,\"session_id\":\"{sid_str}\"}}");
+    sess_u := sub(&sub(&sub(&ug_resp, b"result"), b"report"), b"session");
+    check(t, rt_daemon::jget_u64(&sess_u, b"cache_hit_pct", 0) >= 95, "sota: session usage reports >=95% cache hit rate");
+    check(t, rt_daemon::jget_u64(&sess_u, b"cache_warm_refreshes", 0) >= 1, "sota: session usage tracks cache_warm_refreshes");
+
+    rpc_close(&r);
+    d.shutdown();
+    rm_rf(root.bytes());
+}
+
 fn main() -> u64 {
     net_tunnel::ignore_sigpipe();
     mut t := Tally { passed: 0, failed: 0 };
@@ -999,6 +1207,8 @@ fn main() -> u64 {
     test_mcp_lsp(&mut t, &mock);
     test_peers(&mut t, &mock);
     test_self_update_and_provider_infer(&mut t, &mock);
+    test_agent_mcp_bridge(&mut t, &mock);
+    test_sota_compaction_reasoning_diff_and_warming(&mut t, &mock);
     mc.close(2000);
     rm_rf(scratch.bytes());
     println(f"daemon_parity_test: {t.passed} passed, {t.failed} failed");
@@ -1047,15 +1257,22 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(400, {'error': 'unexpected reset payload'})
         if self.path.startswith('/v1/messages'):
             body = json.loads(raw)
-            ev = [('message_start', {'type': 'message_start', 'message': {'id': 'msg_p', 'type': 'message', 'role': 'assistant', 'model': body.get('model'), 'content': [], 'stop_reason': None, 'stop_sequence': None, 'usage': {'input_tokens': 1, 'output_tokens': 1}}}),
+            reply_text = 'Thought it through.'
+            if 'Borg context compaction request' in raw:
+                reply_text = '## Goal\\n- Shipped SOTA compaction checkpoint.'
+            elif body.get('max_tokens') == 1:
+                reply_text = '.'
+            ev = [('message_start', {'type': 'message_start', 'message': {'id': 'msg_p', 'type': 'message', 'role': 'assistant', 'model': body.get('model'), 'content': [], 'stop_reason': None, 'stop_sequence': None, 'usage': {'input_tokens': 200, 'cache_read_input_tokens': 9800, 'output_tokens': 1}}}),
                   ('content_block_start', {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'thinking', 'thinking': '', 'signature': ''}}),
                   ('content_block_delta', {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'thinking_delta', 'thinking': 'Weighing the options. '}}),
                   ('content_block_delta', {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'thinking_delta', 'thinking': 'Settled.'}}),
                   ('content_block_delta', {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'signature_delta', 'signature': 'sig-parity'}}),
                   ('content_block_stop', {'type': 'content_block_stop', 'index': 0}),
-                  ('content_block_start', {'type': 'content_block_start', 'index': 1, 'content_block': {'type': 'text', 'text': ''}}),
-                  ('content_block_delta', {'type': 'content_block_delta', 'index': 1, 'delta': {'type': 'text_delta', 'text': 'Thought it through.'}}),
+                  ('content_block_start', {'type': 'content_block_start', 'index': 1, 'content_block': {'type': 'redacted_thinking', 'data': 'red-parity'}}),
                   ('content_block_stop', {'type': 'content_block_stop', 'index': 1}),
+                  ('content_block_start', {'type': 'content_block_start', 'index': 2, 'content_block': {'type': 'text', 'text': ''}}),
+                  ('content_block_delta', {'type': 'content_block_delta', 'index': 2, 'delta': {'type': 'text_delta', 'text': reply_text}}),
+                  ('content_block_stop', {'type': 'content_block_stop', 'index': 2}),
                   ('message_delta', {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn', 'stop_sequence': None}, 'usage': {'output_tokens': 5}}),
                   ('message_stop', {'type': 'message_stop'})]
             return self.send_body(200, 'text/event-stream', sse(ev))

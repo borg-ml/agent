@@ -223,7 +223,7 @@ fn config_checks(t: &mut Tally) {
     check(t, c.auto_resume_usage_limits && c.watcher_yield && !c.resume_paused_goal_on_message && !c.claude_refusal_fallback, "config: default capability flags");
     check(t, d.prompt_append == "" && d.updates.auto_install && d.updates.check_interval_hours == 24, "config: prompt and updates defaults");
     check(t, !d.compaction.after_answer && d.compaction.idle_before_cache_expiry && d.compaction.idle_min_context_tokens == 200000, "config: compaction defaults");
-    check(t, d.warming == .Streaming && !d.allow_project_mcp, "config: warming and extension defaults");
+    check(t, d.warming == .Idle && !d.allow_project_mcp, "config: warming and extension defaults");
     check(t, !is_set(&d.shell_command) && !is_set(&d.git_identity), "config: no shell or git identity override");
     check(t, d.models.fallback.len() == 0 && d.models.chains.len() == 0, "config: no fallback chain");
 

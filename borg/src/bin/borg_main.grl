@@ -15,6 +15,10 @@ use ffi_sys;
 use ffi_media;
 use ffi_push;
 use net_tunnel;
+use prov_acp;
+use prov_types;
+
+extern "C" lib "c" as "read" fn c_read(fd: i32, buf: &mut [u8]) -> i64;
 
 // `borg`: the Borg terminal client. The TUI talks to borgd over the local socket through
 // borg_client; the subcommands are thin diagnostics and dispatchers to sibling binaries.
@@ -229,9 +233,9 @@ fn field_bool(v: &json::Value, key: &[u8]) -> bool {
 }
 
 // One request to the local borgd; its reply object (`result` or `error`), None when borgd does
-// not answer within 30 s.
-fn local_rpc(method: &[u8], params: json::Value) -> json::Value? {
-    sock := tui_app::cstring(&tui_app::borgd_socket());
+// not answer within `timeout_ms`.
+fn local_rpc_at(sock_path: &[u8], method: &[u8], params: json::Value, timeout_ms: u64) -> json::Value? {
+    sock := tui_app::cstring(sock_path);
     mut fd := ffi_sys::FdOut { val: -1 };
     mut rc: i32 = 0;
     unsafe {
@@ -258,7 +262,7 @@ fn local_rpc(method: &[u8], params: json::Value) -> json::Value? {
     unsafe {
         now = ffi_sys::borg_mono_ms();
     }
-    deadline := now + 30000;
+    deadline := now + timeout_ms;
     loop {
         unsafe {
             now = ffi_sys::borg_mono_ms();
@@ -287,6 +291,130 @@ fn local_rpc(method: &[u8], params: json::Value) -> json::Value? {
     }
     s.close();
     return None;
+}
+
+fn local_rpc(method: &[u8], params: json::Value) -> json::Value? {
+    return local_rpc_at(&tui_app::borgd_socket(), method, params, 30000);
+}
+
+// ---- `borg __agent-mcp` (MCP stdio bridge to borgd for ACP providers) ----
+
+fn write_stdout_line(s: &[u8]) -> bool {
+    mut buf := s.copy();
+    if (buf.len() == 0) || (buf[buf.len() - 1] != 10) {
+        buf.push(10);
+    }
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_sys::borg_tty_write_all(1, &buf);
+    }
+    return rc == 0;
+}
+
+fn fetch_mcp_tools(sock: &[u8], session_id: &[u8]) -> prov_acp::McpTool[] {
+    mut out := prov_acp::McpTool[];
+    params := json::Value::Object(json::Member[jm("session_id", js(session_id))]);
+    let Some(reply) = local_rpc_at(sock, "agent_mcp.tools", params, 10000) else {
+        return out;
+    };
+    let Some(res) = reply.get("result") else {
+        return out;
+    };
+    let Some(arr_v) = res.get("tools") else {
+        return out;
+    };
+    let Some(arr) = arr_v.as_array() else {
+        return out;
+    };
+    for item in arr {
+        nm := prov_types::text_of(item, "name");
+        if nm.len() == 0 {
+            continue;
+        }
+        desc := prov_types::text_of(item, "description");
+        schema := match item.get("inputSchema") {
+            Some(sc) => prov_types::json_clone(sc),
+            None => json::Value::Object(json::Member[])
+        };
+        out.push(prov_acp::McpTool { name: nm, description: desc, input_schema: schema });
+    }
+    return out;
+}
+
+fn agent_mcp() -> u64 {
+    sock := match process::var("BORG_AGENT_MCP_SOCKET") {
+        Some(v) => if v.len() > 0 { v } else { tui_app::borgd_socket() },
+        None => tui_app::borgd_socket()
+    };
+    sid := process::var("BORG_AGENT_MCP_SESSION") ?? u8[];
+    tools := fetch_mcp_tools(&sock, &sid);
+    mut srv := prov_acp::McpServer::new("borg_agent", VERSION.bytes(), tools);
+    mut buf := u8[];
+    mut chunk := u8[0; 16384];
+    loop {
+        mut n: i64 = 0;
+        unsafe {
+            n = c_read(0, &mut chunk);
+        }
+        if n <= 0 {
+            break;
+        }
+        buf.append(&chunk[0..n.u64()]);
+        loop {
+            let Some(nl) = buf.find("\n") else {
+                break;
+            };
+            mut line := buf[0..nl].copy();
+            if (line.len() > 0) && (line[line.len() - 1] == 13) {
+                line.pop();
+            }
+            buf = buf[nl + 1..buf.len()].copy();
+            if line.trim().len() == 0 {
+                continue;
+            }
+            match srv.handle(&line) {
+                .Reply(r) => {
+                    if !write_stdout_line(r.bytes()) {
+                        return 0;
+                    }
+                },
+                .Call(call) => {
+                    params := json::Value::Object(json::Member[
+                        jm("session_id", js(&sid)),
+                        jm("name", js(call.name.bytes())),
+                        jm("arguments", prov_types::json_clone(&call.arguments))
+                    ]);
+                    mut out_text := "".to_string();
+                    mut is_err := true;
+                    match local_rpc_at(&sock, "agent_mcp.call", params, 120000) {
+                        Some(reply) => {
+                            if let Some(res) = reply.get("result") {
+                                out_text = prov_types::text_of(res, "content");
+                                is_err = field_bool(res, "is_error");
+                            } else if let Some(err) = reply.get("error") {
+                                out_text = match err.as_str() {
+                                    Some(s) => s.bytes().text(),
+                                    None => json::to_text(err)
+                                };
+                            } else {
+                                out_text = "borgd returned an empty reply".to_string();
+                            }
+                        },
+                        None => {
+                            out_text = "borgd did not answer agent_mcp.call".to_string();
+                        }
+                    }
+                    reply_line := srv.tool_result(&call, out_text.bytes(), is_err);
+                    if !write_stdout_line(reply_line.bytes()) {
+                        return 0;
+                    }
+                },
+                .Cancel(_) => {},
+                .Ignore => {}
+            }
+        }
+    }
+    return 0;
 }
 
 // A borgd call for a subcommand: the reply when it carries a `result`, or None after saying why.
@@ -1162,6 +1290,9 @@ fn main() -> u64 {
         if i != 0 {
             args.push(a.bytes().copy());
         }
+    }
+    if (args.len() > 0) && (args[0] == "__agent-mcp") {
+        return agent_mcp();
     }
     cli := tui_app::parse_cli(&args);
     match cli.command {

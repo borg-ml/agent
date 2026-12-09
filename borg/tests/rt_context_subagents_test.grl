@@ -337,7 +337,7 @@ fn compaction(t: &mut Tally, dir: &str) {
     pend := rt_context::plan_compaction_split(&pending, 1)!;
     check(t, pend.index == 1, "split: uncompleted turn keeps its pending tool call");
 
-    cfg := borg_config::CompactionConfig { after_answer: false, idle_before_cache_expiry: false, idle_min_context_tokens: 100 };
+    cfg := borg_config::CompactionConfig { after_answer: false, idle_before_cache_expiry: false, idle_min_context_tokens: 100, budgets: borg_config::CompactionBudgetOverride[] };
     budget := rt_context::TokenBudget::new(&cfg, 3000, 1000);
     check(t, budget.usable() == 2000 && budget.soft_limit() == 1600 && budget.hard_limit() == 1900, "budget: limits");
     check(t, budget.pressure(50) == .Nominal && budget.pressure(1700) == .Soft && budget.pressure(1950) == .Hard, "budget: pressure");
@@ -624,6 +624,88 @@ fn team_bus(t: &mut Tally, dir: &str) {
     close_store(st2);
 }
 
+fn sota_compaction_persistence(t: &mut Tally, dir: &str) {
+    st := open_store(dir);
+    session := new_session();
+    sid := session.uuid.format();
+    check(t, upsert(st, &session, "/root"), "sota: session");
+    mut p := rt_context::PromptProjector::new(make_prefix(1), 65536);
+
+    // Record RedactedThinking + oversized old tool outputs + recent tool outputs.
+    p.record(st, &sid, user("investigate"))!;
+    mut asst := rt_context::ContextMessage {
+        role: .Assistant,
+        parts: [
+            rt_context::ContextPart::Thinking(rt_context::ThinkingPart { text: "plan".to_string(), signature: "sig-1".to_string(), encrypted_content: "".to_string() }),
+            rt_context::ContextPart::RedactedThinking("redacted-xyz".to_string()),
+            rt_context::ContextPart::ToolUse(rt_context::ToolUsePart { call_id: "old1".to_string(), tool_name: "read".to_string(), args_json: "{}".to_string() })
+        ],
+        seq: 0
+    };
+    p.record(st, &sid, asst)!;
+    mut big := "".to_string();
+    for _ in 4000 {
+        big.append("abcdefghij");
+    }
+    p.record(st, &sid, tool_out("old1", &big))!;
+    p.record(st, &sid, tool_use("new1", false))!;
+    p.record(st, &sid, tool_out("new1", "small recent"))!;
+    p.record(st, &sid, user("next"))!;
+
+    // Micro-compaction declines when min_saved_tokens is not met (leaves cache prefix untouched).
+    none_mc := p.microcompact(st, &sid, 1, 999999, &string[])!;
+    check(t, none_mc.is_none(), "microcompact: declines below savings threshold without busting cache");
+
+    // Micro-compaction clears old oversized output while keeping recent output intact.
+    mc_opt := p.microcompact(st, &sid, 1, 1000, &string[])!;
+    mc := mc_opt!;
+    check(t, (mc.cleared == 1) && (mc.saved_tokens >= 9000), "microcompact: clears old oversized tool output");
+
+    // Commit a server-side encrypted compaction item replacing [0..5] and verify restore.
+    srv := rt_context::ServerCompactionPart {
+        provider: "openai_responses".to_string(),
+        id: "cmp-9".to_string(),
+        content: "".to_string(),
+        encrypted_content: "gAAAA_server_blob".to_string()
+    };
+    seq4 := p.history[4].seq;
+    committed := p.commit_server_compaction(st, &sid, srv, 5, seq4)!;
+    check(t, committed.dropped_count == 5, "server compaction: commits encrypted item");
+    expected := p.projection();
+    close_store(st);
+
+    st2 := open_store(dir);
+    restored := rt_context::PromptProjector::restore(st2, &sid, make_prefix(1), 65536)!;
+    check(t, restored.projection() == expected, "server compaction: snapshot & journal restore byte-identical");
+    mut restored_enc := "".to_string();
+    for part in &restored.history[0].parts {
+        match part {
+            .ServerCompaction(c) => { restored_enc = c.encrypted_content.to_string(); },
+            _ => {}
+        }
+    }
+    check(t, restored_enc == "gAAAA_server_blob", "server compaction: encrypted_content preserved across restart");
+    close_store(st2);
+
+    // Per-model budget override (`[compaction.budgets."provider/model"]`) + 1M window scaling.
+    ov := borg_config::CompactionBudgetOverride {
+        key: "claude/claude-haiku-5-5".to_string(),
+        reserve_tokens: 0,
+        keep_recent_tokens: 0,
+        context_window_tokens: 100000
+    };
+    cfg := borg_config::CompactionConfig {
+        after_answer: false,
+        idle_before_cache_expiry: true,
+        idle_min_context_tokens: 200000,
+        budgets: [ov]
+    };
+    (b_haiku, k_haiku) := rt_context::TokenBudget::for_model_window(&cfg, "claude", "claude-haiku-5-5", 1000000);
+    check(t, (b_haiku.context_window == 100000) && (b_haiku.reserve_output == 15000) && (k_haiku == 10000), "budget: honors provider/model context_window cap");
+    (b_opus, k_opus) := rt_context::TokenBudget::for_model_window(&cfg, "claude", "claude-opus-5-5", 1000000);
+    check(t, (b_opus.context_window == 1000000) && (b_opus.reserve_output == 120000) && (k_opus == 64000), "budget: scales 1M window reserve & tail sensibly");
+}
+
 fn main() -> u64 {
     mut t := Tally { passed: 0, failed: 0 };
     mut me: ffi_sys::BorgProcId;
@@ -635,6 +717,7 @@ fn main() -> u64 {
     dir := f"/tmp/borg-rt-ctx-sub-{me.pid}-{stamp}";
     prefix_cache(&mut t);
     compaction(&mut t, &f"{dir}/ctx");
+    sota_compaction_persistence(&mut t, &f"{dir}/sota");
     supervisor(&mut t, &f"{dir}/sup");
     goals_plans(&mut t, &f"{dir}/goal");
     team_bus(&mut t, &f"{dir}/bus");

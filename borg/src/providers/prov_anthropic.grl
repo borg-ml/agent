@@ -494,6 +494,21 @@ pub fn effective_betas(req: &prov_types::TurnRequest, route: &Route) -> string[]
 }
 
 pub fn build_request(req: &prov_types::TurnRequest, route: &Route) -> prov_types::HttpRequest {
+    build_request_with_compaction(req, route, 0, "")
+}
+
+// Like `build_request`, optionally enabling Anthropic server-side compaction (`compact_20260112`)
+// when `compact_trigger_tokens > 0`.
+pub fn build_request_with_compaction(
+    req: &prov_types::TurnRequest,
+    route: &Route,
+    compact_trigger_tokens: u64,
+    compact_instructions: &[u8]
+) -> prov_types::HttpRequest {
+    mut extra_betas := effective_betas(req, route);
+    if compact_trigger_tokens > 0 {
+        push_unique(&mut extra_betas, "compact-2026-01-12");
+    }
     mut headers := prov_types::Header[];
     mut url := "".text();
     match &route.auth {
@@ -518,7 +533,7 @@ pub fn build_request(req: &prov_types::TurnRequest, route: &Route) -> prov_types
             push_header(
                 &mut headers,
                 "anthropic-beta",
-                &beta_header(oauth_betas(), &effective_betas(req, route))
+                &beta_header(oauth_betas(), &extra_betas)
             );
         },
         ApiKey(key) => {
@@ -533,13 +548,12 @@ pub fn build_request(req: &prov_types::TurnRequest, route: &Route) -> prov_types
             push_header(&mut headers, "x-api-key", key);
             push_header(&mut headers, "anthropic-version", api_version());
             push_header(&mut headers, "content-type", "application/json");
-            betas := effective_betas(req, route);
-            if betas.len() > 0 {
-                push_header(&mut headers, "anthropic-beta", &beta_header("", &betas));
+            if extra_betas.len() > 0 {
+                push_header(&mut headers, "anthropic-beta", &beta_header("", &extra_betas));
             }
         }
     }
-    body := build_body(req, route);
+    mut body := build_body_inner(req, route, compact_trigger_tokens, compact_instructions);
     mut raw := json::to_text(&body).bytes().copy();
     if has_attribution(route) {
         stamp_cch(&mut raw);
@@ -562,12 +576,12 @@ fn ephemeral(hour: bool) -> json::Value {
     o.value()
 }
 
-// One wire message under construction; `tail_cacheable` says whether its last block may carry
-// the conversation-tail cache marker (text and tool_result only).
+// One wire message under construction; `cacheable` parallels `blocks` and marks which blocks
+// may carry an Anthropic `cache_control` breakpoint.
 struct WireMessage {
     role: prov_types::Role,
     blocks: prov_types::JsonObject[],
-    tail_cacheable: bool
+    cacheable: bool[]
 }
 
 // Ids of tool calls that have a result somewhere in the conversation.
@@ -629,27 +643,61 @@ fn wire_block(part: &prov_types::ContentPart, answered: &string[]) -> prov_types
             }
         },
         Thinking(t) => {
+            // Anthropic requires a non-empty signature on every replayed thinking block;
+            // unsigned plaintext reasoning from other providers must be skipped.
+            if t.signature.len() == 0 {
+                return None;
+            }
             o.str("type", "thinking");
             o.str("thinking", &t.text);
             o.str("signature", &t.signature);
         },
         RedactedThinking(data) => {
+            if data.len() == 0 {
+                return None;
+            }
             o.str("type", "redacted_thinking");
             o.str("data", data);
+        },
+        EncryptedReasoning(_) | CompactionTrigger => {
+            return None;
+        },
+        Compaction(c) => {
+            if (c.provider == "anthropic") && (c.content.len() > 0) {
+                o.str("type", "compaction");
+                o.str("content", &c.content);
+            } else if c.content.len() > 0 {
+                o.str("type", "text");
+                o.str("text", &f"<conversation-summary>\n{c.content}\n</conversation-summary>");
+            } else {
+                return None;
+            }
         }
     }
     Some(o)
 }
 
-fn tail_cacheable(part: &prov_types::ContentPart) -> bool {
+fn block_cacheable(part: &prov_types::ContentPart) -> bool {
     match part {
-        Text(_) | ToolResult(_) => {
+        Text(_) | ToolResult(_) | Image(_) | ToolUse(_) | Compaction(_) => {
             return true;
         },
         _ => {
             return false;
         }
     }
+}
+
+fn mark_last_cacheable(msg: &mut WireMessage, hour: bool) -> bool {
+    mut i := msg.blocks.len();
+    while i > 0 {
+        i -= 1;
+        if msg.cacheable[i] {
+            msg.blocks[i].set("cache_control", ephemeral(hour));
+            return true;
+        }
+    }
+    false
 }
 
 // Messages with tool-result turns as `user`, unanswered tool_use dropped and consecutive
@@ -666,13 +714,13 @@ fn wire_messages(messages: &prov_types::Message[]) -> WireMessage[] {
                         WireMessage {
                             role: m.role,
                             blocks: prov_types::JsonObject[],
-                            tail_cacheable: false,
+                            cacheable: bool[],
                         }
                     );
                 }
                 last := out.len() - 1;
                 out[last].blocks.push(block);
-                out[last].tail_cacheable = tail_cacheable(part);
+                out[last].cacheable.push(block_cacheable(part));
             }
         }
     }
@@ -685,6 +733,15 @@ fn wire_messages(messages: &prov_types::Message[]) -> WireMessage[] {
 // `{"type":"disabled"}`, `Adaptive` and `Budget` send summarized thinking plus
 // `output_config.effort` when the model has an effort control, `Off` sends no thinking field.
 pub fn build_body(req: &prov_types::TurnRequest, route: &Route) -> json::Value {
+    build_body_inner(req, route, 0, "")
+}
+
+fn build_body_inner(
+    req: &prov_types::TurnRequest,
+    route: &Route,
+    compact_trigger_tokens: u64,
+    compact_instructions: &[u8]
+) -> json::Value {
     cache := req.cache.u8() == prov_types::CacheControl::Ephemeral.u8();
     hour := subscription(route);
     caps := prov_types::claude_caps(&req.model);
@@ -777,18 +834,45 @@ pub fn build_body(req: &prov_types::TurnRequest, route: &Route) -> json::Value {
         body.str("speed", "fast");
     }
     mut wire := wire_messages(&req.messages);
-    if cache {
-        if let Some(popped) = wire.pop() {
-            mut last := popped;
-            if last.tail_cacheable {
-                if let Some(tail) = last.blocks.pop() {
-                    mut block := tail;
-                    block.set("cache_control", ephemeral(hour));
-                    last.blocks.push(block);
+    if cache && (wire.len() > 0) {
+        // Place up to 2 sliding conversation breakpoints (4 total with system + last tool):
+        // one on the tail message and, for multi-turn histories (>= 5 alternating turns),
+        // one on the preceding user turn so large tool bursts or retries still hit cache.
+        mut tail_idx := wire.len();
+        mut marked_tail := false;
+        while tail_idx > 0 {
+            tail_idx -= 1;
+            if mark_last_cacheable(&mut wire[tail_idx], hour) {
+                marked_tail = true;
+                break;
+            }
+        }
+        if marked_tail && (wire.len() >= 5) && (tail_idx >= 2) {
+            mut prev_idx := tail_idx - 1;
+            while prev_idx > 0 {
+                prev_idx -= 1;
+                if wire[prev_idx].role.u8() == prov_types::Role::User.u8() {
+                    if mark_last_cacheable(&mut wire[prev_idx], hour) {
+                        break;
+                    }
                 }
             }
-            wire.push(last);
         }
+    }
+    if compact_trigger_tokens > 0 {
+        mut trig := prov_types::JsonObject::new();
+        trig.str("type", "input_tokens");
+        trig.set("value", prov_types::jint(compact_trigger_tokens));
+        mut edit := prov_types::JsonObject::new();
+        edit.str("type", "compact_20260112");
+        edit.set("trigger", trig.value());
+        edit.set("pause_after_compaction", .Bool(true));
+        if compact_instructions.len() > 0 {
+            edit.str("instructions", compact_instructions);
+        }
+        mut cm := prov_types::JsonObject::new();
+        cm.set("edits", .Array(json::Value[edit.value()]));
+        body.set("context_management", cm.value());
     }
     mut messages := json::Value[];
     for w in wire {
@@ -895,7 +979,8 @@ enum BlockKind: u8 {
     Thinking = 1,
     Redacted = 2,
     ToolUse = 3,
-    Other = 4
+    Other = 4,
+    Compaction = 5
 }
 
 struct Block {
@@ -905,7 +990,10 @@ struct Block {
     name: string,
     // `content_block_start.input` (compact JSON), used when no input_json_delta arrives.
     input: string,
-    partial_json: u8[]
+    partial_json: u8[],
+    thinking_text: u8[],
+    thinking_sig: u8[],
+    compaction_text: u8[]
 }
 
 pub struct Stream {
@@ -1091,6 +1179,9 @@ impl Stream {
                             name: "".text(),
                             input: "".text(),
                             partial_json: u8[],
+                            thinking_text: u8[],
+                            thinking_sig: u8[],
+                            compaction_text: u8[],
                         }
                     );
             }
@@ -1113,6 +1204,9 @@ impl Stream {
         };
         t := prov_types::text_of(block, "type");
         mut kind: BlockKind = .Other;
+        mut thinking_text := u8[];
+        mut thinking_sig := u8[];
+        mut compaction_text := u8[];
         if t == "text" {
             kind = .Text;
             text := prov_types::text_of(block, "text");
@@ -1123,15 +1217,23 @@ impl Stream {
             kind = .Thinking;
             text := prov_types::text_of(block, "thinking");
             if text.len() > 0 {
+                thinking_text.append(&text);
                 out.push(.ThinkingDelta(text));
             }
             signature := prov_types::text_of(block, "signature");
             if signature.len() > 0 {
+                thinking_sig.append(&signature);
                 out.push(.ThinkingSignature(signature));
             }
         } else if t == "redacted_thinking" {
             kind = .Redacted;
             out.push(.RedactedThinking(prov_types::text_of(block, "data")));
+        } else if t == "compaction" {
+            kind = .Compaction;
+            content := prov_types::text_of(block, "content");
+            if content.len() > 0 {
+                compaction_text.append(&content);
+            }
         } else if t == "tool_use" {
             kind = .ToolUse;
         }
@@ -1158,6 +1260,9 @@ impl Stream {
                     name: name,
                     input: input,
                     partial_json: u8[],
+                    thinking_text: thinking_text,
+                    thinking_sig: thinking_sig,
+                    compaction_text: compaction_text,
                 }
             );
     }
@@ -1191,11 +1296,20 @@ impl Stream {
             "thinking_delta" => {
                 text := prov_types::text_of(delta, "thinking");
                 if text.len() > 0 {
+                    self.blocks[index].thinking_text.append(&text);
                     out.push(.ThinkingDelta(text));
                 }
             },
             "signature_delta" => {
-                out.push(.ThinkingSignature(prov_types::text_of(delta, "signature")));
+                sig := prov_types::text_of(delta, "signature");
+                self.blocks[index].thinking_sig.append(&sig);
+                out.push(.ThinkingSignature(sig));
+            },
+            "compaction_delta" => {
+                content := prov_types::text_of(delta, "content");
+                if content.len() > 0 {
+                    self.blocks[index].compaction_text.append(&content);
+                }
             },
             "input_json_delta" => {
                 if self.blocks[index].kind.u8() != BlockKind::ToolUse.u8() {
@@ -1223,7 +1337,38 @@ impl Stream {
             return;
         };
         self.blocks[index].open = false;
-        if self.blocks[index].kind.u8() != BlockKind::ToolUse.u8() {
+        bk := self.blocks[index].kind.u8();
+        if bk == BlockKind::Thinking.u8() {
+            if (self.blocks[index].thinking_text.len() > 0) || (self.blocks[index].thinking_sig.len() > 0) {
+                out.push(
+                    .ThinkingBlockDone(
+                        prov_types::ThinkingBlock {
+                            id: "".text(),
+                            text: self.blocks[index].thinking_text.text(),
+                            signature: self.blocks[index].thinking_sig.text(),
+                            encrypted_content: "".text(),
+                        }
+                    )
+                );
+            }
+            return;
+        }
+        if bk == BlockKind::Compaction.u8() {
+            if self.blocks[index].compaction_text.len() > 0 {
+                out.push(
+                    .CompactionBlock(
+                        prov_types::CompactionPart {
+                            provider: "anthropic".text(),
+                            id: "".text(),
+                            content: self.blocks[index].compaction_text.text(),
+                            encrypted_content: "".text(),
+                        }
+                    )
+                );
+            }
+            return;
+        }
+        if bk != BlockKind::ToolUse.u8() {
             return;
         }
         mut text := self.blocks[index].input.text();

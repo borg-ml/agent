@@ -1775,15 +1775,24 @@ class BorgCaptureLiveTest(LiveCase):
             ):
                 self.assertIn(k, item)
 
+        term_log = self.root / "term_args.txt"
+        fake_term = self.root / "fake_term.sh"
+        fake_term.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {term_log}\n", encoding="utf-8")
+        fake_term.chmod(0o755)
+
         cap_env = dict(
             self.env,
             HOME=str(self.root),
             XDG_RUNTIME_DIR=str(self.root / "unrelated_rt"),
             BORG_SOCKET=str(self.sock),
             BORG_CAPTURE_SCREENSHOT_COMMAND=f"cp {src_png} {{output}}",
+            BORG_CAPTURE_TERMINAL=str(fake_term),
             BORG_CAPTURE_SOUNDS="0",
             BORG_CAPTURE_NOTIFICATIONS="0",
         )
+        cap_env.pop("NIRI_SOCKET", None)
+        cap_env.pop("WAYLAND_DISPLAY", None)
+        cap_env.pop("DISPLAY", None)
         t0 = time.perf_counter()
         rcap = subprocess.run(
             [
@@ -1798,7 +1807,18 @@ class BorgCaptureLiveTest(LiveCase):
         )
         self.assertEqual(rcap.returncode, 0, rcap.stdout + rcap.stderr)
         out = json.loads(rcap.stdout)
-        self.assertEqual(out["session_id"], s_alpha)
+        # No matching session is attached, so borg-capture defaults to creating a new `alpha`
+        # session and opens a terminal window attached to it.
+        delivered_sid = out["session_id"]
+        self.assertNotEqual(delivered_sid, s_alpha)
+        self.assertTrue(out.get("window_opened"), f"expected window_opened=true, got {out}")
+        deadline_term = time.monotonic() + 3.0
+        while time.monotonic() < deadline_term and not term_log.exists():
+            time.sleep(0.02)
+        self.assertTrue(term_log.exists(), "expected fake terminal to be launched for unattached delivery")
+        term_args = term_log.read_text(encoding="utf-8")
+        self.assertIn("--session", term_args)
+        self.assertIn(delivered_sid, term_args)
         metric("borg-capture live delivery (ms)", round((time.perf_counter() - t0) * 1000, 1))
 
         deadline = time.monotonic() + 5.0
@@ -1815,7 +1835,8 @@ class BorgCaptureLiveTest(LiveCase):
             con.close()
         self.assertTrue(any(b[2] == "image/png" for b in blobs), f"missing image/png blob: {blobs}")
 
-        after = [x for x in self.rpc("sessions.list", {"live": True})["result"] if x["session_id"] == s_alpha][0]
+        after = [x for x in self.rpc("sessions.list", {"live": True})["result"] if x["session_id"] == delivered_sid][0]
+        self.assertEqual(after["cwd"], str(alpha))
         self.assertIn("Inspect live capture", after["latest_prompt"])
         self.assertIn("image 4x4", after["latest_prompt"])
         self.assertIn("Hello from the Borg mock provider", after["latest_response"])
@@ -1970,6 +1991,7 @@ class BorgCaptureLiveTest(LiveCase):
             self.assertEqual(rcap.returncode, 0, rcap.stdout + rcap.stderr)
             out = json.loads(rcap.stdout)
             self.assertEqual(out["session_id"], s_a)
+            self.assertFalse(out.get("window_opened"), f"attached target should not open a duplicate window: {out}")
 
             # Verify user_prompt notice precedes ImageRef block in journal.db.
             con = sqlite3.connect(str(self.root / "data" / "journal.db"))
@@ -1998,6 +2020,81 @@ class BorgCaptureLiveTest(LiveCase):
             except subprocess.TimeoutExpired:
                 tui.kill()
             os.close(master_fd)
+
+    def test_borg_agent_mcp_stdio_bridge(self):
+        ws = self.root / "ws"
+        ws.mkdir(parents=True, exist_ok=True)
+        mock = self.start_mock()
+        self.start_borgd(mock)
+        parent_id = self.rpc(
+            "session.create",
+            {"cwd": str(ws), "title": "Gemini Parent", "provider": "gemini", "model": "gemini-4-neon"},
+        )["result"]["session_id"]
+
+        env = dict(
+            self.env,
+            BORG_AGENT_MCP_SOCKET=str(self.sock),
+            BORG_AGENT_MCP_SESSION=parent_id,
+        )
+        proc = subprocess.Popen(
+            [str(BIN_DIR / "borg"), "__agent-mcp"],
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            def call_mcp(obj):
+                proc.stdin.write(json.dumps(obj) + "\n")
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                if not line:
+                    self.fail(f"MCP bridge exited early; stderr={proc.stderr.read()}")
+                return json.loads(line)
+
+            init_r = call_mcp({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            self.assertEqual(init_r["result"]["serverInfo"]["name"], "borg_agent")
+
+            tools_r = call_mcp({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+            names = {t["name"] for t in tools_r["result"]["tools"]}
+            self.assertIn("runtime_exec", names)
+            self.assertIn("send_user_message", names)
+            self.assertNotIn("read_file", names)
+            self.assertNotIn("exec", names)
+
+            note_r = call_mcp({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "send_user_message", "arguments": {"message": "bridge ping"}},
+            })
+            self.assertFalse(note_r["result"].get("isError", False), note_r)
+
+            spawn_r = call_mcp({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "runtime_exec",
+                    "arguments": {
+                        "action": "spawn subagent",
+                        "code": "borg.spawn_agent(task_name='hud', message='audit hud', model='claude-opus-5-5')",
+                    },
+                },
+            })
+            self.assertFalse(spawn_r["result"].get("isError", False), spawn_r)
+            outer = json.loads(spawn_r["result"]["content"][0]["text"])
+            payload = outer.get("value") if isinstance(outer, dict) and isinstance(outer.get("value"), dict) else outer
+            child_id = payload["session_id"]
+            listed = {x["session_id"]: x for x in self.rpc("sessions.list", {"live": True})["result"]}
+            self.assertEqual(listed[child_id]["provider"], "claude")
+            self.assertEqual(listed[child_id]["model"], "claude-opus-5-5")
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=5)
+            proc.stdout.close()
+            proc.stderr.close()
 
 class SelfUpdateTest(LiveCase):
     """11: borgd self-updates in place via execv when idle and defers while a turn is running."""

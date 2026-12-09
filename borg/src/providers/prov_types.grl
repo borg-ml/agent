@@ -36,10 +36,35 @@ pub struct ToolResultPart {
     pub is_error: bool
 }
 
-// A replayed reasoning block; `signature` is the provider's opaque verification token.
+// A replayed reasoning block; `signature` is Anthropic's opaque verification token
+// (empty for plaintext Chat Completions `reasoning_content`).
 pub struct ThinkingPart {
     pub text: string,
     pub signature: string
+}
+
+// An opaque encrypted reasoning item (OpenAI/Codex Responses `type: "reasoning"`).
+pub struct EncryptedReasoningPart {
+    pub id: string,
+    pub summary: string,
+    pub encrypted_content: string
+}
+
+// A server-side compaction continuation item (OpenAI Responses `type: "compaction"` with
+// `encrypted_content`, or Anthropic Messages `type: "compaction"` with `content`).
+pub struct CompactionPart {
+    pub provider: string,
+    pub id: string,
+    pub content: string,
+    pub encrypted_content: string
+}
+
+// A complete reasoning block emitted when a thinking/reasoning item finishes streaming.
+pub struct ThinkingBlock {
+    pub id: string,
+    pub text: string,
+    pub signature: string,
+    pub encrypted_content: string
 }
 
 pub enum ContentPart {
@@ -48,7 +73,10 @@ pub enum ContentPart {
     ToolUse(ToolUsePart),
     ToolResult(ToolResultPart),
     Thinking(ThinkingPart),
-    RedactedThinking(string)
+    RedactedThinking(string),
+    EncryptedReasoning(EncryptedReasoningPart),
+    Compaction(CompactionPart),
+    CompactionTrigger
 }
 
 pub struct Message {
@@ -618,6 +646,8 @@ pub enum ProviderEvent {
     ThinkingDelta(string),
     ThinkingSignature(string),
     RedactedThinking(string),
+    ThinkingBlockDone(ThinkingBlock),
+    CompactionBlock(CompactionPart),
     ToolCallStart(ToolStart),
     ToolCallArgsDelta(ToolArgs),
     ToolCallDone(ToolCall),

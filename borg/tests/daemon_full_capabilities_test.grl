@@ -989,26 +989,25 @@ fn test_team_image_and_disk_full(t: &mut Tally, mock: &str) {
     check(t, subscribe(&mut c, &mut d, &sid), "parity2: subscribed");
     pi := d.session_index(&sid) ?? 0;
 
-    // 1. Tool schemas expose show_image + full cross-agent/cross-instance suite.
+    // 1. Code Mode default surface exposes runtime_exec + send_user_message and catalogs
+    //    show_image + the full cross-agent/cross-instance capability suite in the system prompt.
     req := d.turn_request(pi);
-    mut has_show := false;
-    mut has_li := false;
-    mut has_gms := false;
-    mut has_ft := false;
-    mut has_bt := false;
-    mut has_ack := false;
-    mut has_scout := false;
+    mut has_re := false;
+    mut has_sum := false;
     for ts in &req.tools {
-        if ts.name == "show_image" { has_show = true; }
-        if ts.name == "list_instances" { has_li = true; }
-        if ts.name == "get_message_status" { has_gms = true; }
-        if ts.name == "followup_task" { has_ft = true; }
-        if ts.name == "broadcast_team" { has_bt = true; }
-        if ts.name == "acknowledge_team_message" { has_ack = true; }
-        if ts.name == "scout" { has_scout = true; }
+        if ts.name == "runtime_exec" { has_re = true; }
+        if ts.name == "send_user_message" { has_sum = true; }
     }
-    check(t, has_show && has_li && has_gms && has_ft && has_bt && has_ack && has_scout,
-        "parity2: builtin tool schemas include show_image + cross-agent/cross-instance tools");
+    sys_b := req.system.bytes();
+    has_caps := contains(sys_b, b"show_image")
+        && contains(sys_b, b"list_instances")
+        && contains(sys_b, b"get_message_status")
+        && contains(sys_b, b"followup_task")
+        && contains(sys_b, b"broadcast_team")
+        && contains(sys_b, b"acknowledge_team_message")
+        && contains(sys_b, b"scout");
+    check(t, has_re && has_sum && has_caps,
+        "parity2: Code Mode tool surface exposes runtime_exec + show_image + cross-agent/cross-instance capabilities");
     mut dup_tool := "".to_string();
     for a in req.tools.len() {
         for b in (a + 1)..req.tools.len() {

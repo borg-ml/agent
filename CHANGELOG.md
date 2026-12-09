@@ -5,6 +5,95 @@ Git comparison.
 
 ## Unreleased (since 0.25.0)
 
+- Eliminated TUI scroll lag and restored legacy image and resume behavior:
+  - Cached rendered terminal images (16 entries) and switched Kitty rendering to
+    transmit-once (`a=t`) with lightweight cropped `a=p` placements, fixed
+    full-height image slots with vertical clipping, synchronized clear+place
+    updates, and an 80 ms scroll-settle defer for uncached decodes.
+  - Decoupled transcript row and link hover highlighting from full transcript
+    rebuilds, upgraded wheel easing to wall-clock time steps, and paused
+    per-second running-timer rebuilds while actively scrolling.
+  - Added lazy transcript loading on resume (loading the newest 60 blocks first,
+    seeding composer history from unloaded older blocks, paging older blocks in
+    on scroll near the top without jumping, and loading all blocks before
+    `/find`, `/rewind`, and `/export`).
+
+- Wired Borg's native `borg_agent` MCP bridge (`borg __agent-mcp`) into
+  Gemini/Antigravity ACP sessions so Gemini sessions can invoke Borg's native
+  tools (`spawn_agent`, `send_user_message`, `show_image`, goals, plans,
+  watchers, etc.) directly, fixed `spawn_agent` to infer provider from `model`
+  (and pick the target provider's default model when switching providers), and
+  updated the system prompt to encourage brief periodic progress updates on
+  longer tasks.
+
+- Updated `borg-capture` (`borg capture`) to default to creating a new session
+  for `target_workspace` when no matching session is attached (instead of
+  targeting a detached session first), and to automatically open a terminal
+  window attached to the session whenever delivering to an unattached target;
+  also improved focus tracking, live dictation metering, and HUD reliability.
+
+- Made action labels and verb tenses consistent across tool-run headers and
+  rows (e.g. `Reasoned, Ran, Edited, Viewed, Waited, Showed`), and displayed
+  image file reads as `Viewed` (`Viewing…` while running) without `:1` line
+  ranges or `1 line` outcomes.
+
+- Halved the expanded actions viewport, aligned action text cutoffs and
+  capitalization, improved background action controls, synchronized active turn
+  state and queued/steered image previews on subscribe, and hardened shared
+  `client.db` SQLite locking and outbox ownership.
+
+- Fixed Gemini/Antigravity ACP reliability, diffs, and MCP framing:
+  - Fixed `ACP prompt: ACP forbids overlapping prompts` after user cancel or
+    steer by draining/resetting cancelled ACP prompts cleanly, handling
+    non-blocking steer and cancel, replaying canonical session history on
+    recovery, and applying default agent mode.
+  - Replaced full-file diffs on ACP edits with minimal LCS unified diffs, and
+    fixed duplicate blank-line framing in `borg __agent-mcp` stdio replies.
+
+- Made Code Mode (`runtime_exec` with persistent Python and Bun JS/TS workers
+  plus `send_user_message`) the default tool surface across native turns and
+  Gemini ACP.
+
+- Upgraded context compaction, reasoning continuity, and prompt caching:
+  - Preserved full and encrypted reasoning across turns and compaction
+    (Anthropic multi-block `thinking`+`signature` and `redacted_thinking`,
+    OpenAI/Codex `reasoning.encrypted_content`, active-turn Chat Completions
+    `reasoning_content`) with strict cross-provider isolation.
+  - Added server-side compaction (Codex subscription `compaction_trigger`,
+    OpenAI `/v1/responses/compact`, Anthropic `compact_20260112`) and a 4-tier
+    local waterfall (durable micro-compaction, server-side compaction,
+    cache-warm in-place LLM checkpointing, and rich offline fallback) honoring
+    per-model `[compaction.budgets]` and real context windows.
+  - Improved prompt cache hit rates with frozen per-session prefixes, stable
+    `prompt_cache_key` reuse, `x-codex-turn-state` echo across steps,
+    append-only durable volatile notes, 4-breakpoint Anthropic sliding caching,
+    and non-blocking proactive cache warming with live cache hit % telemetry.
+
+- Restored full `/usage` and `/status` parity with legacy Borg across Claude,
+  Codex (including banked reset credits), Gemini/Antigravity, OpenCode Go,
+  Mistral Vibe, GLM, Kimi, and Qwen, including `/usage reset` confirmation,
+  stale-fallback notices, and session token/cache totals.
+
+- Fixed subagent parity and interrupt handling:
+  - Added `[scout]` routing and read-only enforcement, synchronous catalog model
+    validation, `wait_agent` and `inspect_agent` support, `steer=true` parent
+    delivery, rich `list_agents` snapshots, and child identity/live-count
+    prompts.
+  - Eliminated duplicate `Subagent ... was interrupted` rows when a parent stops
+    a child via `interrupt_agent`.
+
+- Polished TUI rendering and crash recovery:
+  - Fixed a slice-bounds panic in `tui_select` when selecting whitespace-only
+    lines and added async-signal-safe TTY cleanup with `borg resume <session>`
+    output even on abnormal exits (`SIGABRT`).
+  - Switched tool diffs to the compact single-number gutter, wired the File
+    edits (`diff_expansion`) setting, removed noisy `IMAGE` headings so images
+    render directly, and rendered notices/errors as plain activity rows.
+
+- Restored `just release`, `just release-minor`, and `just release-check`
+  (`scripts/release.sh`) for Borg v2 version bumps, changelog stamping, full
+  verification, and atomic tag pushes.
+
 ## 0.25.0 (2026-12-08)
 
 - Showed mid-turn notes to the user (`send_user_message`) and agent/peer

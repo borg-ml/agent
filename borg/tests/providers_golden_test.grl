@@ -110,6 +110,12 @@ fn render(e: &prov_types::ProviderEvent) -> string {
         RedactedThinking(t) => {
             return f"redacted {t}";
         },
+        ThinkingBlockDone(b) => {
+            return f"thinking_done {b.id} {b.text} {b.signature} {b.encrypted_content}";
+        },
+        CompactionBlock(c) => {
+            return f"compaction {c.provider} {c.id} {c.content} {c.encrypted_content}";
+        },
         ToolCallStart(s) => {
             return f"tool_start {s.index} {s.id} {s.name}";
         },
@@ -176,6 +182,8 @@ fn fold(events: &prov_types::ProviderEvent[]) -> Outcome {
             RedactedThinking(_) => {
                 o.redacted += 1;
             },
+            ThinkingBlockDone(_) => {},
+            CompactionBlock(_) => {},
             ToolCallStart(_) => {
                 o.starts += 1;
             },
@@ -1180,12 +1188,191 @@ fn mcp_suite(t: &mut Suite) {
     }
 }
 
+fn reasoning_compaction_cache_suite(t: &mut Suite) {
+    // 1. Anthropic multi-block thinking + redacted_thinking + compaction_delta SSE
+    mut as := prov_anthropic::Stream::new();
+    mut ev := prov_types::ProviderEvent[];
+    as.push(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-5\",\"content\":[],\"usage\":{\"input_tokens\":10}}}\n\n"
+            + "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n"
+            + "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"first\"}}\n\n"
+            + "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig1\"}}\n\n"
+            + "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+            + "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"red-blob\"}}\n\n"
+            + "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n"
+            + "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"compaction\",\"content\":\"\"}}\n\n"
+            + "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"compaction_delta\",\"content\":\"chk\"}}\n\n"
+            + "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n"
+            + "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n"
+            + "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        &mut ev
+    );
+    mut tb_ok := false;
+    mut red_ok := false;
+    mut comp_ok := false;
+    for e in &ev {
+        match e {
+            ThinkingBlockDone(b) => { tb_ok = (b.text == "first") && (b.signature == "sig1"); },
+            RedactedThinking(d) => { red_ok = d == "red-blob"; },
+            CompactionBlock(c) => { comp_ok = (c.provider == "anthropic") && (c.content == "chk"); },
+            _ => {}
+        }
+    }
+    t.check(tb_ok && red_ok && comp_ok, "anthropic: parses ThinkingBlockDone, RedactedThinking, CompactionBlock");
+
+    // 2. Anthropic replay isolates foreign encrypted reasoning & unsigned thinking, sets 2 sliding msg breakpoints on >=5 turns, and builds compact_20260112
+    mut areq := base_request("claude-opus-5-5");
+    areq.cache = .Ephemeral;
+    areq.messages = prov_types::Message[
+        prov_types::Message { role: .User, content: prov_types::ContentPart[.Text("u1".text())] },
+        prov_types::Message {
+            role: .Assistant,
+            content: prov_types::ContentPart[
+                .Thinking(prov_types::ThinkingPart { text: "unsigned".text(), signature: "".text() }),
+                .EncryptedReasoning(prov_types::EncryptedReasoningPart { id: "rs_1".text(), summary: "oai".text(), encrypted_content: "enc-oai".text() }),
+                .Thinking(prov_types::ThinkingPart { text: "signed".text(), signature: "sig-a".text() }),
+                .RedactedThinking("red-1".text()),
+                .Compaction(prov_types::CompactionPart { provider: "anthropic".text(), id: "".text(), content: "sum".text(), encrypted_content: "".text() }),
+                .Text("a1".text())
+            ]
+        },
+        prov_types::Message { role: .User, content: prov_types::ContentPart[.Text("u2".text())] },
+        prov_types::Message { role: .Assistant, content: prov_types::ContentPart[.Text("a2".text())] },
+        prov_types::Message { role: .User, content: prov_types::ContentPart[.Text("u3".text())] }
+    ];
+    aroute := prov_anthropic::Route {
+        auth: .ApiKey("k".text()),
+        base_url: "".text(),
+        betas: string[],
+        parent_agent_id: "".text(),
+        fast: false,
+        device_id: "".text(),
+        account_uuid: "".text()
+    };
+    built_a := prov_anthropic::build_request_with_compaction(&areq, &aroute, 80000, "keep state");
+    t.check(
+        (built_a.header("anthropic-beta") ?? "").contains("compact-2026-01-12")
+            && built_a.body.contains("compact_20260112")
+            && built_a.body.contains("\"pause_after_compaction\":true")
+            && built_a.body.contains("red-1")
+            && built_a.body.contains("sig-a")
+            && !built_a.body.contains("enc-oai")
+            && !built_a.body.contains("unsigned"),
+        "anthropic: cross-provider isolation + compact_20260112 wire"
+    );
+    // Count cache_control markers: system + u2 (preceding user) + u3 (tail) = 3 (no tools in base_request)
+    mut cc_count: u64 = 0;
+    mut pos: u64 = 0;
+    raw_a := built_a.body.bytes();
+    while pos < raw_a.len() {
+        let Some(at) = raw_a[pos..].find(b"\"cache_control\"") else {
+            break;
+        };
+        cc_count += 1;
+        pos += at + 15;
+    }
+    t.check(cc_count == 3, "anthropic: places sliding second message breakpoint on multi-turn history");
+
+    // 3. OpenAI Responses: EncryptedReasoning + Compaction + CompactionTrigger + max_output_tokens + /responses/compact parser + isolation
+    mut oreq := base_request("gpt-6.1");
+    oreq.max_tokens = 16;
+    oreq.messages = prov_types::Message[
+        prov_types::Message { role: .User, content: prov_types::ContentPart[.Text("u1".text())] },
+        prov_types::Message {
+            role: .Assistant,
+            content: prov_types::ContentPart[
+                .Thinking(prov_types::ThinkingPart { text: "claude".text(), signature: "sig-claude".text() }),
+                .RedactedThinking("red-claude".text()),
+                .EncryptedReasoning(prov_types::EncryptedReasoningPart { id: "rs_1".text(), summary: "plan".text(), encrypted_content: "gAAAA_enc".text() }),
+                .Compaction(prov_types::CompactionPart { provider: "openai_responses".text(), id: "cmp_1".text(), content: "".text(), encrypted_content: "gAAAA_cmp".text() })
+            ]
+        },
+        prov_types::Message { role: .User, content: prov_types::ContentPart[.CompactionTrigger] }
+    ];
+    oroute := prov_openai::ResponsesRoute {
+        bearer: "tok".text(),
+        account_id: "acct".text(),
+        turn_state: "ts-123".text(),
+        service_tier: "".text(),
+        baseline_effort: "".text()
+    };
+    built_o := prov_openai::build_responses_request(&oreq, &oroute);
+    t.check(
+        (built_o.header("x-codex-turn-state") ?? "") == "ts-123"
+            && built_o.body.contains("gAAAA_enc")
+            && built_o.body.contains("gAAAA_cmp")
+            && built_o.body.contains("compaction_trigger")
+            && built_o.body.contains("\"max_output_tokens\":16")
+            && !built_o.body.contains("sig-claude")
+            && !built_o.body.contains("red-claude"),
+        "responses: encrypted reasoning, compaction replay/trigger, turn_state, and cross-provider isolation"
+    );
+    parsed_cmp := prov_openai::parse_responses_compact_response("{\"output\":[{\"type\":\"compaction\",\"id\":\"c1\",\"encrypted_content\":\"gAAAA_api\"}]}");
+    t.check(
+        match parsed_cmp { Some(c) => (c.encrypted_content == "gAAAA_api") && (c.provider == "openai_responses"), None => false },
+        "responses: parses /v1/responses/compact payload"
+    );
+    mut rs := prov_openai::ResponsesStream::new();
+    mut rev := prov_types::ProviderEvent[];
+    rs.push(
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6.1\"}}\n\n"
+            + "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"compaction\",\"id\":\"c2\",\"encrypted_content\":\"gAAAA_sse\"}}\n\n"
+            + "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"compaction\",\"id\":\"c2\",\"encrypted_content\":\"gAAAA_sse\"}]}}\n\n",
+        &mut rev
+    );
+    mut sse_cmp_ok := false;
+    for e in &rev {
+        match e {
+            CompactionBlock(c) => { sse_cmp_ok = (c.encrypted_content == "gAAAA_sse") && (c.provider == "openai_responses"); },
+            _ => {}
+        }
+    }
+    t.check(sse_cmp_ok, "responses: SSE emits CompactionBlock for compaction output item");
+
+    // 4. Chat Completions: active-turn reasoning_content + prompt_cache_key + OpenRouter cache_control
+    mut creq := base_request("anthropic/claude-sonnet-5");
+    creq.cache = .Ephemeral;
+    creq.prompt_cache_key = "borg-sess-1".text();
+    creq.max_tokens = 1;
+    creq.messages = prov_types::Message[
+        prov_types::Message { role: .User, content: prov_types::ContentPart[.Text("old".text())] },
+        prov_types::Message {
+            role: .Assistant,
+            content: prov_types::ContentPart[
+                .Thinking(prov_types::ThinkingPart { text: "old-thought".text(), signature: "".text() }),
+                .ToolUse(prov_types::ToolUsePart { id: "c0".text(), name: "read".text(), input: schema("{}") })
+            ]
+        },
+        prov_types::Message { role: .User, content: prov_types::ContentPart[.ToolResult(prov_types::ToolResultPart { tool_use_id: "c0".text(), content: "r0".text(), is_error: false })] },
+        prov_types::Message { role: .User, content: prov_types::ContentPart[.Text("now".text())] },
+        prov_types::Message {
+            role: .Assistant,
+            content: prov_types::ContentPart[
+                .Thinking(prov_types::ThinkingPart { text: "active-thought".text(), signature: "".text() }),
+                .ToolUse(prov_types::ToolUsePart { id: "c1".text(), name: "read".text(), input: schema("{}") })
+            ]
+        },
+        prov_types::Message { role: .User, content: prov_types::ContentPart[.ToolResult(prov_types::ToolResultPart { tool_use_id: "c1".text(), content: "r1".text(), is_error: false })] }
+    ];
+    croute := prov_openai::chat_route(.OpenRouter, "https://openrouter.ai/api/v1", "k", string[]);
+    built_c := prov_openai::build_chat_request(&creq, &croute);
+    t.check(
+        built_c.body.contains("\"reasoning_content\":\"active-thought\"")
+            && !built_c.body.contains("old-thought")
+            && built_c.body.contains("\"prompt_cache_key\":\"borg-sess-1\"")
+            && built_c.body.contains("\"cache_control\":{\"type\":\"ephemeral\"}")
+            && built_c.body.contains("\"max_tokens\":1"),
+        "chat: replays active-turn reasoning_content, sends prompt_cache_key + OpenRouter cache_control"
+    );
+}
+
 fn main() -> u64 {
     mut t := Suite { root: fixture_root(), passed: 0, failed: 0 };
     anthropic_suite(&mut t);
     openai_suite(&mut t);
     acp_suite(&mut t);
     mcp_suite(&mut t);
+    reasoning_compaction_cache_suite(&mut t);
     println(f"providers_golden_test: {t.passed} passed, {t.failed} failed");
     if t.failed > 0 {
         return 1;

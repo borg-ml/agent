@@ -645,10 +645,47 @@ pub struct UpdateConfig {
     pub check_interval_hours: u64
 }
 
+// Per-`provider/model` compaction budget override (`[compaction.budgets."provider/model"]`).
+pub struct CompactionBudgetOverride {
+    pub key: string,
+    pub reserve_tokens: u64,
+    pub keep_recent_tokens: u64,
+    pub context_window_tokens: u64
+}
+
 pub struct CompactionConfig {
     pub after_answer: bool,
     pub idle_before_cache_expiry: bool,
-    pub idle_min_context_tokens: u64
+    pub idle_min_context_tokens: u64,
+    pub budgets: CompactionBudgetOverride[]
+}
+
+fn compaction_budgets_from_toml(root: &Toml) -> borg_types::BorgError!CompactionBudgetOverride[] {
+    mut out := CompactionBudgetOverride[];
+    match lookup(root, "compaction", "budgets") {
+        Some(node) => {
+            match node {
+                .Table(entries) => {
+                    for e in entries {
+                        match &e.value {
+                            .Table(_) => {
+                                out.push(CompactionBudgetOverride {
+                                    key: e.key.bytes().text(),
+                                    reserve_tokens: count(&e.value, "", "reserve_tokens", 0)?,
+                                    keep_recent_tokens: count(&e.value, "", "keep_recent_tokens", 0)?,
+                                    context_window_tokens: count(&e.value, "", "context_window_tokens", 0)?
+                                });
+                            },
+                            _ => { return wrong_type(&f"compaction.budgets.{e.key}", "a table"); }
+                        }
+                    }
+                },
+                _ => { return wrong_type("compaction.budgets", "a table"); }
+            }
+        },
+        None => {}
+    }
+    out
 }
 
 pub struct ApprovalConfig {
@@ -840,8 +877,8 @@ impl BorgConfig {
             capabilities: Capabilities::defaults(),
             prompt_append: "".to_string(),
             updates: UpdateConfig { auto_install: true, check_interval_hours: 24 },
-            compaction: CompactionConfig { after_answer: false, idle_before_cache_expiry: true, idle_min_context_tokens: 200000 },
-            warming: .Streaming,
+            compaction: CompactionConfig { after_answer: false, idle_before_cache_expiry: true, idle_min_context_tokens: 200000, budgets: CompactionBudgetOverride[] },
+            warming: .Idle,
             allow_project_mcp: false,
             shell_command: None,
             git_identity: None,
@@ -938,7 +975,8 @@ impl BorgConfig {
             compaction: CompactionConfig {
                 after_answer: flag(root, "compaction", "after_answer", d.compaction.after_answer)?,
                 idle_before_cache_expiry: flag(root, "compaction", "idle_before_cache_expiry", d.compaction.idle_before_cache_expiry)?,
-                idle_min_context_tokens: count(root, "compaction", "idle_min_context_tokens", d.compaction.idle_min_context_tokens)?
+                idle_min_context_tokens: count(root, "compaction", "idle_min_context_tokens", d.compaction.idle_min_context_tokens)?,
+                budgets: compaction_budgets_from_toml(root)?
             },
             warming: warming_mode,
             allow_project_mcp: flag(root, "extensions", "allow_project_mcp", d.allow_project_mcp)?,

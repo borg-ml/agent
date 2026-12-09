@@ -197,7 +197,7 @@ case "$cmd" in
     install_atomic "$REPO_ROOT/target/release/borg-display" "borg-display"
     pydir="$prefix/share/borg/python"
     mkdir -p "$pydir"
-    for py in borg_worker.py borg_sdk.py protocol.py; do
+    for py in borg_worker.py borg_sdk.py protocol.py borg_worker_bun.js; do
       if [ -f "$REPO_ROOT/python/$py" ]; then
         install -m 0644 "$REPO_ROOT/python/$py" "$pydir/$py.new"
         mv -f "$pydir/$py.new" "$pydir/$py"
