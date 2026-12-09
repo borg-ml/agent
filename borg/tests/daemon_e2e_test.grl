@@ -812,6 +812,7 @@ fn test_acp(t: &mut Tally, mock: &str) {
     root := tmp_root("acp");
     rr := absolute(repo_root().bytes());
     mut cfg := daemon_cfg(&root, mock);
+    cfg.permission = .Auto;
     cfg.acp_cmd = f"python3 {rr}/tools/mock_providers/mock_acp.py acp --scenario cancel-omit-history";
     mut d := rt_daemon::Daemon::start(cfg)!;
     mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
@@ -1521,7 +1522,9 @@ fn last_snapshot_blocks(c: &Client) -> u64 {
 
 fn test_recovery(t: &mut Tally, mock: &str) {
     root := tmp_root("recovery");
-    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
+    mut cfg1 := daemon_cfg(&root, mock);
+    cfg1.permission = .Auto;
+    mut d := rt_daemon::Daemon::start(cfg1)!;
     mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
     c.start();
     spin_until_ready(&mut c, &mut d, 10000);
@@ -1539,8 +1542,10 @@ fn test_recovery(t: &mut Tally, mock: &str) {
     c.free();
     d.shutdown();
 
-    // Restart on the same directories: reconcile classifies and settles/flags the effects.
-    mut d2 := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
+    // Restart on the same directories under Auto mode: reconcile classifies and flags the human-gated effect.
+    mut cfg2 := daemon_cfg(&root, mock);
+    cfg2.permission = .Auto;
+    mut d2 := rt_daemon::Daemon::start(cfg2)!;
     si2 := d2.session_index(&sid) ?? 0;
     mut human := false;
     mut retried := false;

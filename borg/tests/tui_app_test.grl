@@ -267,7 +267,7 @@ fn launch_88x56(st: &mut Stats) {
 }
 
 fn srow(id: u8, title: &[u8], cwd: &[u8], updated_ms: u64) -> tui_widgets::SessionRow {
-    return tui_widgets::SessionRow { session_id: u8[id; 16], title: title.copy(), state: 0, unread: 0, pending: 0, cwd: cwd.copy(), model: u8[], updated_ms: updated_ms, prompt: u8[], response: u8[] };
+    return tui_widgets::SessionRow { session_id: u8[id; 16], parent_session_id: u8[], title: title.copy(), state: 0, unread: 0, pending: 0, cwd: cwd.copy(), model: u8[], updated_ms: updated_ms, prompt: u8[], response: u8[] };
 }
 
 // The launch column on a wide terminal caps at 84; Resume covers nearly the whole terminal with
@@ -388,7 +388,7 @@ fn runs_and_cards(st: &mut Stats) {
     app.model.settings.values.tool_click_inline = true;
     frame(&mut app, 1000);
     head := find_row(&app, "2 actions") ?? 0;
-    check(st, "a run of two calls is one collapsed accordion", row(&app, head).starts_with("  ▸ 22:15 · ! 2 actions · Ran, Edited") && row(&app, head).ends_with("1m 11s") && find_row(&app, "cargo test").is_none());
+    check(st, "a run of two calls is one collapsed accordion", row(&app, head).starts_with("  ▸ 22:15 · ! 2 actions") && !row(&app, head).find("Ran, Edited").is_some() && row(&app, head).ends_with("1m 11s") && find_row(&app, "cargo test").is_none());
     check(st, "the failed run marks its glyph red", cell_at(&app, col_of(&app, head, "!"), head).fg == tui_term::RED);
     hover(&mut app, 10, head);
     frame(&mut app, 1001);
@@ -2724,6 +2724,7 @@ fn turn_state_sync_never_shows_ready_while_streaming(st: &mut Stats) {
     sid2 := u8[9; 16];
     sw.model.sessions.push(tui_widgets::SessionRow {
         session_id: sid2.copy(),
+        parent_session_id: u8[],
         title: "Running task".bytes().copy(),
         state: tui_widgets::TURN_RUNNING,
         unread: 0,
@@ -3767,6 +3768,91 @@ fn pending_strip_bg_fold_responding_and_kitty_regressions(st: &mut Stats) {
     check(st, "kitty_place_escape_px_id emits distinct p= IDs", k1.find(",p=1,").is_some() && k2.find(",p=2,").is_some());
 }
 
+fn goal_plan_resume_and_run_header_regressions(st: &mut Stats) {
+    // 1. Live `plan` notice block populates rich Plan card, `N to-dos` pill, orange Plan popover,
+    //    and click-to-expand toggle + removed count on subsequent plan updates.
+    mut app := tui_app::AppController::new(110, 34);
+    app.session_id = sid();
+    mut pb1 := borg_proto::Builder::new();
+    pr1 := borg_proto::RenderBlockCommitBuilder::init_root(&mut pb1) ?? panic("init");
+    pr1.set_session_id(&mut pb1, &sid()) ?? panic("sid");
+    pr1.set_block_id(&mut pb1, 101) ?? panic("bid");
+    pr1.set_seq(&mut pb1, 1) ?? panic("seq");
+    pr1.set_turn_id(&mut pb1, 1) ?? panic("turn");
+    pblk1 := pr1.init_block(&mut pb1) ?? panic("block");
+    pn1 := pblk1.init_system_notice(&mut pb1) ?? panic("notice");
+    pn1.set_level(&mut pb1, borg_proto::NoticeLevel(borg_proto::NOTICE_LEVEL_INFO)) ?? panic("level");
+    pn1.set_code(&mut pb1, "plan") ?? panic("code");
+    pn1.set_text(&mut pb1, "{\"revision\":1,\"items\":[{\"id\":\"1\",\"content\":\"Step A\",\"status\":\"completed\"},{\"id\":\"2\",\"content\":\"Step B\",\"status\":\"in_progress\"},{\"id\":\"3\",\"content\":\"Step C\",\"status\":\"blocked\"},{\"id\":\"4\",\"content\":\"Step D\",\"status\":\"awaiting_review\"},{\"id\":\"5\",\"content\":\"Step E\",\"status\":\"pending\"},{\"id\":\"6\",\"content\":\"Step F\",\"status\":\"pending\"},{\"id\":\"7\",\"content\":\"Step G\",\"status\":\"pending\"},{\"id\":\"8\",\"content\":\"Removed step\",\"status\":\"pending\"}]}") ?? panic("text");
+    pb1.finish(borg_proto::Kind::RenderBlockCommit.u8().u64()) ?? panic("finish");
+    mut pev1 := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockCommit.u32());
+    pev1.session_id = sid();
+    pev1.block_id = 101;
+    pev1.capnp = pb1.bytes().copy();
+    app.ingest(&pev1);
+    frame(&mut app, 1000);
+    check(st, "live plan notice renders rich Plan card and N to-dos pill", (app.model.items.len() == 1) && (app.model.items[0].kind == .Plan) && find_row(&app, "7 to-dos").is_some() && find_row(&app, "⊘ blocked ·").is_some() && find_row(&app, "◇ awaiting review ·").is_some());
+    // Hover `7 to-dos` pill -> shows titled `" Plan "` multi-row popover with `+ 2 more · click to expand`.
+    todo_y := find_row(&app, "7 to-dos") ?? 0;
+    todo_x := col_of(&app, todo_y, "7 to-dos").u16();
+    hover(&mut app, todo_x + 1, todo_y);
+    frame(&mut app, 1010);
+    check(st, "hovering N to-dos pill shows rich Plan popover", find_row(&app, " Plan ").is_some() && find_row(&app, "+ 2 more · click to expand").is_some());
+    click(&mut app, todo_x + 1, todo_y);
+    frame(&mut app, 1020);
+    check(st, "clicking N to-dos pill expands all items in Plan popover", app.model.todo_status_expanded && find_row(&app, "− click to collapse").is_some() && find_row(&app, "Step G").is_some());
+
+    // Subsequent plan update tracks removed items (`· 1 removed`).
+    mut pb2 := borg_proto::Builder::new();
+    pr2 := borg_proto::RenderBlockCommitBuilder::init_root(&mut pb2) ?? panic("init");
+    pr2.set_session_id(&mut pb2, &sid()) ?? panic("sid");
+    pr2.set_block_id(&mut pb2, 102) ?? panic("bid");
+    pr2.set_seq(&mut pb2, 2) ?? panic("seq");
+    pr2.set_turn_id(&mut pb2, 1) ?? panic("turn");
+    pblk2 := pr2.init_block(&mut pb2) ?? panic("block");
+    pn2 := pblk2.init_system_notice(&mut pb2) ?? panic("notice");
+    pn2.set_level(&mut pb2, borg_proto::NoticeLevel(borg_proto::NOTICE_LEVEL_INFO)) ?? panic("level");
+    pn2.set_code(&mut pb2, "plan") ?? panic("code");
+    pn2.set_text(&mut pb2, "{\"revision\":2,\"items\":[{\"id\":\"1\",\"content\":\"Step A\",\"status\":\"completed\"},{\"id\":\"2\",\"content\":\"Step B\",\"status\":\"completed\"}]}") ?? panic("text");
+    pb2.finish(borg_proto::Kind::RenderBlockCommit.u8().u64()) ?? panic("finish");
+    mut pev2 := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockCommit.u32());
+    pev2.session_id = sid();
+    pev2.block_id = 102;
+    pev2.capnp = pb2.bytes().copy();
+    app.ingest(&pev2);
+    hover(&mut app, 0, 0);
+    frame(&mut app, 1030);
+    check(st, "updated Plan card displays removed item count", find_row(&app, "2/2 completed · 6 removed").is_some());
+
+    // 2. `/resume` filters out subagent sessions (both by parent_session_id and team membership).
+    mut res := tui_app::AppController::new(120, 40);
+    res.model.cwd = "/home/u/agent".bytes().copy();
+    res.model.sessions.push(srow(11, "Root session", "/home/u/agent", 5000));
+    mut sub_sr := srow(12, "Child worker", "/home/u/agent", 6000);
+    sub_sr.parent_session_id = "0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b".bytes().copy();
+    res.model.sessions.push(sub_sr);
+    res.model.sessions.push(srow(13, "Team child without list yet", "/home/u/agent", 7000));
+    res.model.team.push(tui_widgets::TeamRow::basic(u8[13; 16], "/root/worker".bytes().copy(), "claude-opus-5-5".bytes().copy(), tui_widgets::TURN_IDLE, "idle".bytes().copy()));
+    type_str(&mut res, "/resume\r");
+    frame(&mut res, 2000);
+    check(st, "/resume hides subagents and shows root sessions", find_row(&res, "Root session").is_some() && find_row(&res, "Child worker").is_none() && find_row(&res, "Team child without list yet").is_none());
+
+    // 3. Paused goal freezes elapsed timer; launch screen `/goal <objective>` creates session.
+    mut ga := tui_app::AppController::new(100, 30);
+    ga.model.wall_ms = 1000000;
+    type_str(&mut ga, "/goal ship release\r");
+    check(st, "/goal on launch screen queues pending_goal and creates session", (ga.pending_goal == "ship release") && (ga.pending_create.len() != 0));
+    ga.session_id = sid();
+    gp := json::parse("{\"goal\":{\"goal_id\":\"01960000-0000-7000-8000-000000000001\",\"objective\":\"ship release\",\"status\":\"paused\",\"created_ms\":1000000,\"updated_ms\":1120000,\"active_ms\":120000}}") ?? panic("json");
+    ga.on_rpc_reply("goal.get", true, &gp);
+    frame(&mut ga, 1120000);
+    check(st, "paused goal pill displays frozen 2m elapsed", find_row(&ga, "▮▮ paused /goal 2m").is_some());
+    ga.model.wall_ms = 5000000;
+    ga.state.dirty.mark(tui_state::DIRTY_STATUS);
+    frame(&mut ga, 5000000);
+    check(st, "paused goal timer stays frozen at 2m as wall clock advances", find_row(&ga, "▮▮ paused /goal 2m").is_some());
+}
+
 fn main() -> u64 {
     mut st := Stats { passed: 0, failed: 0 };
     launch_88x56(&mut st);
@@ -3810,6 +3896,7 @@ fn main() -> u64 {
     ready_desync_action_labels_and_click_copy_regressions(&mut st);
     hydrate_goal_draft_inspector_and_color_regressions(&mut st);
     pending_strip_bg_fold_responding_and_kitty_regressions(&mut st);
+    goal_plan_resume_and_run_header_regressions(&mut st);
     println(f"tui_app_test: {st.passed} passed, {st.failed} failed");
     if st.failed != 0 {
         return 1;

@@ -109,6 +109,7 @@ pub struct RenderEntry {
     pub attachments: u8[][],
     pub tool: ToolCallView,
     pub steps: PlanStepView[],
+    pub plan_removed: u64,
     pub expanded: bool,
     // Message still streaming, thinking still running, or agent/goal status.
     pub running: bool,
@@ -119,7 +120,7 @@ pub struct RenderEntry {
 
 impl RenderEntry {
     pub fn new(kind: RenderEntryKind, text: &[u8]) -> RenderEntry {
-        return RenderEntry { kind: kind, label: u8[], text: text.copy(), time: u8[], meta: u8[], attachments: u8[][], tool: ToolCallView::new("", "", "", ""), steps: PlanStepView[], expanded: false, running: false, status: 0, started_ms: 0, ended_ms: 0 };
+        return RenderEntry { kind: kind, label: u8[], text: text.copy(), time: u8[], meta: u8[], attachments: u8[][], tool: ToolCallView::new("", "", "", ""), steps: PlanStepView[], plan_removed: 0, expanded: false, running: false, status: 0, started_ms: 0, ended_ms: 0 };
     }
 
     pub fn tool(view: ToolCallView) -> RenderEntry {
@@ -1755,11 +1756,6 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
         count.append(" actions");
     }
     mut summary := u8[];
-    vs := verb_summary(entries, a, b);
-    if vs.len() != 0 {
-        summary.append(" · ");
-        summary.append(&vs);
-    }
     if expanded && (offset > 0) {
         summary.append(" · ↑ scroll");
     }
@@ -1953,11 +1949,11 @@ fn plan_rows(o: &mut Out, idx: u64, e: &RenderEntry, width: u64) {
             marker = sty(tui_term::TODO_ORANGE, tui_term::ATTR_BOLD);
             text = marker;
         } else if s.status == PLAN_BLOCKED {
-            glyph = "!";
-            marker = sty(tui_term::YELLOW, tui_term::ATTR_BOLD);
+            glyph = "⊘ blocked ·";
+            marker = tui_term::fg(tui_term::YELLOW);
             text = tui_term::fg(tui_term::GRAY);
         } else if s.status == PLAN_AWAITING_REVIEW {
-            glyph = "◇";
+            glyph = "◇ awaiting review ·";
             marker = tui_term::fg(tui_term::SUBAGENT_PURPLE);
             text = tui_term::fg(tui_term::GRAY);
         }
@@ -2010,6 +2006,11 @@ fn render_card(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
         meta.push(47);
         tui_term::push_dec(&mut meta, e.steps.len());
         meta.append(" completed");
+        if e.plan_removed > 0 {
+            meta.append(" · ");
+            tui_term::push_dec(&mut meta, e.plan_removed);
+            meta.append(" removed");
+        }
         mut title := e.label.copy();
         if title.len() == 0 {
             title.append("Plan");

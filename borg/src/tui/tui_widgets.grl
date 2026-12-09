@@ -208,6 +208,7 @@ pub struct Item {
     pub img_w: u32,
     pub img_h: u32,
     pub plan: PlanEntry[],
+    pub prev_plan_removed: u64,
     pub attachments: u8[][],
     // Checkpoint id (16 bytes) for undo/redo.
     pub ref_id: u8[],
@@ -234,6 +235,7 @@ impl Item {
             img_w: 0,
             img_h: 0,
             plan: PlanEntry[],
+            prev_plan_removed: 0,
             attachments: u8[][],
             ref_id: u8[],
             level: 0,
@@ -375,6 +377,7 @@ pub struct ShellRow {
 
 pub struct SessionRow {
     pub session_id: u8[],
+    pub parent_session_id: u8[],
     pub title: u8[],
     pub state: u16,
     pub unread: u32,
@@ -651,7 +654,8 @@ pub struct Model {
     pub composer_cache_valid: bool,
     pub composer_cache: ComposerLayout,
     pub pending_prompts: PendingPromptRow[],
-    pub pending_expanded: bool
+    pub pending_expanded: bool,
+    pub todo_status_expanded: bool
 }
 
 impl Model {
@@ -755,7 +759,8 @@ impl Model {
             composer_cache_valid: false,
             composer_cache: ComposerLayout { lines: u8[][], starts: u64[], cursor_row: 0, cursor_col: 0 },
             pending_prompts: PendingPromptRow[],
-            pending_expanded: true
+            pending_expanded: true,
+            todo_status_expanded: false
         };
     }
 
@@ -1502,17 +1507,18 @@ fn build_entry_for_item(m: &Model, i: u64, last_call: u64, width: u64) -> tui_re
     } else if k == .Plan {
         e = tui_render::RenderEntry::new(.Plan, "");
         e.expanded = it.expanded;
+        e.plan_removed = it.prev_plan_removed;
         for p in &it.plan {
             e.steps.push(tui_render::PlanStepView { content: p.text.copy(), status: p.status });
         }
     } else if k == .Goal {
         e = tui_render::RenderEntry::new(.Goal, &it.text);
         e.status = it.status;
-        terminal_goal := (it.status == tui_render::GOAL_COMPLETE) || (it.status == tui_render::GOAL_CLEARED);
-        if !terminal_goal || (it.elapsed_ms != 0) {
+        active_goal := it.status == tui_render::GOAL_ACTIVE;
+        if active_goal || (it.elapsed_ms != 0) {
             e.started_ms = it.at_ms;
         }
-        if it.elapsed_ms != 0 {
+        if !active_goal && (it.elapsed_ms != 0) {
             e.ended_ms = it.at_ms + it.elapsed_ms;
         }
     } else if k == .Error {
@@ -1837,7 +1843,7 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
             if it.is_running() {
                 seg_running = true;
                 sk = mix(sk, sec);
-            } else if (it.kind == .Goal) && (it.at_ms != 0) && (it.elapsed_ms == 0) && (it.status != tui_render::GOAL_COMPLETE) && (it.status != tui_render::GOAL_CLEARED) {
+            } else if (it.kind == .Goal) && (it.at_ms != 0) && (it.status == tui_render::GOAL_ACTIVE) {
                 sk = mix(sk, m.wall_ms / 1000);
             }
         }
@@ -2892,8 +2898,13 @@ pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInp
                 } else {
                     gs.append("▮▮ blocked /goal");
                 }
-                if (m.items[k].at_ms != 0) && (m.wall_ms > m.items[k].at_ms) {
-                    el := tui_chrome::fmt_goal_elapsed(m.wall_ms - m.items[k].at_ms);
+                goal_ms: u64 = if g == tui_render::GOAL_ACTIVE {
+                    if (m.items[k].at_ms != 0) && (m.wall_ms > m.items[k].at_ms) { m.wall_ms - m.items[k].at_ms } else { m.items[k].elapsed_ms }
+                } else {
+                    m.items[k].elapsed_ms
+                };
+                if goal_ms != 0 {
+                    el := tui_chrome::fmt_goal_elapsed(goal_ms);
                     if el.len() != 0 {
                         gs.push(32);
                         gs.append(&el);
@@ -3076,6 +3087,86 @@ fn state_rect(r: tui_chrome::Rect) -> tui_state::Rect {
     return tui_state::Rect { x: r.x, y: r.y, w: r.w, h: r.h };
 }
 
+fn plan_tooltip_row_for(step: &PlanEntry) -> tui_chrome::StyledTooltipRow {
+    mut line := u8[];
+    mut fg := tui_term::WHITE;
+    mut attrs: u16 = tui_term::ATTR_BOLD;
+    if step.status == PLAN_COMPLETED {
+        line.append("✓  ");
+        fg = tui_term::DARK_GRAY;
+        attrs = tui_term::ATTR_STRIKE;
+    } else if step.status == PLAN_IN_PROGRESS {
+        line.append("●  ");
+        fg = tui_term::TODO_ORANGE;
+        attrs = tui_term::ATTR_BOLD;
+    } else if step.status == PLAN_BLOCKED {
+        line.append("⊘ blocked ·  ");
+        fg = tui_term::YELLOW;
+        attrs = 0;
+    } else if step.status == PLAN_AWAITING_REVIEW {
+        line.append("◇ awaiting review ·  ");
+        fg = tui_term::SUBAGENT_PURPLE;
+        attrs = 0;
+    } else {
+        line.append("○  ");
+        fg = tui_term::WHITE;
+        attrs = tui_term::ATTR_BOLD;
+    }
+    line.append(&step.text);
+    return tui_chrome::StyledTooltipRow { text: line, fg: fg, attrs: attrs };
+}
+
+fn plan_tooltip_rows(m: &Model) -> tui_chrome::StyledTooltipRow[] {
+    mut out := tui_chrome::StyledTooltipRow[];
+    mut pidx: u64? = None;
+    mut k := m.items.len();
+    while k > 0 {
+        k -= 1;
+        if m.items[k].kind == .Plan {
+            pidx = Some(k);
+            break;
+        }
+    }
+    let Some(pi) = pidx else {
+        return out;
+    };
+    steps := &m.items[pi].plan;
+    if steps.len() == 0 {
+        return out;
+    }
+    mut ordered := u64[];
+    if !m.todo_status_expanded {
+        for i in steps.len() {
+            if steps[i].status != PLAN_COMPLETED {
+                ordered.push(i);
+            }
+        }
+        for i in steps.len() {
+            if steps[i].status == PLAN_COMPLETED {
+                ordered.push(i);
+            }
+        }
+    } else {
+        for i in steps.len() {
+            ordered.push(i);
+        }
+    }
+    clipped := !m.todo_status_expanded && (ordered.len() > 6);
+    vis := if clipped { 6 } else { ordered.len() };
+    for i in vis {
+        out.push(plan_tooltip_row_for(&steps[ordered[i]]));
+    }
+    if clipped {
+        mut more := "    + ".bytes().copy();
+        tui_term::push_dec(&mut more, ordered.len() - 6);
+        more.append(" more · click to expand");
+        out.push(tui_chrome::StyledTooltipRow { text: more, fg: tui_term::DARK_GRAY, attrs: 0 });
+    } else if m.todo_status_expanded && (ordered.len() > 6) {
+        out.push(tui_chrome::StyledTooltipRow { text: "    − click to collapse".bytes().copy(), fg: tui_term::DARK_GRAY, attrs: 0 });
+    }
+    return out;
+}
+
 // The hovered pill's tooltip (the launch buttons have none), or a hovered link's URL.
 // Returns the screen rectangle covered by the tooltip (h == 0 when none was drawn).
 fn draw_tooltip(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::TuiState) -> tui_state::Rect {
@@ -3121,6 +3212,12 @@ fn draw_tooltip(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::TuiStat
         if (p.kind == kind) && (p.tooltip.len() != 0) {
             if kind == .Goal {
                 return state_rect(tui_chrome::draw_titled_hover_tooltip(grid, p.x, p.y, " Goal · left toggle · right clear ", &p.tooltip, tui_term::TODO_ORANGE, gc, gr));
+            }
+            if kind == .Plan {
+                prows := plan_tooltip_rows(m);
+                if prows.len() != 0 {
+                    return state_rect(tui_chrome::draw_styled_titled_tooltip(grid, p.x, p.y, " Plan ", &prows, tui_term::TODO_ORANGE, gc, gr));
+                }
             }
             return state_rect(tui_chrome::draw_hover_tooltip(grid, p.x, p.y, &p.tooltip, gc, gr));
         }

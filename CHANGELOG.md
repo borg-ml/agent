@@ -38,6 +38,40 @@ Git comparison.
 - Updated collapsed/streaming reasoning headlines (`thought_headline`) to track
   the latest bold title or latest paragraph/sentence (with 6-word live stability
   guard) instead of freezing on the first line.
+- Fixed `Shift` and `Caps Lock` input in the TUI composer by enabling Kitty
+  keyboard flag 16 (`\x1b[>31u`, `REPORT_ASSOCIATED_TEXT`) and honoring
+  associated text with Shift/CapsLock XOR fallback while preserving control
+  shortcuts.
+- Restored the `legacy-agent` Pending Input strip above the status bar (for
+  both native queued prompts and Gemini ACP steers), backed by deferred
+  transcript admission, `pending.list` / `pending.recall` RPCs (`↑` recall),
+  clickable collapse/expand header, and immediate Gemini ACP steer delivery
+  (cancelling passive waits/schedules and injecting pending steers + images
+  into MCP tool results without duplicate image blocks).
+- Fixed duplicate Kitty image placements clobbering earlier slots (`p=1` ->
+  unique per-slot `p=` IDs), dropped redundant standalone `background_done`
+  notices (folding historical ones into actions), cleared stuck `◌ responding`
+  indicators during waiting/tool states, improved bare `Ran Python` fallback
+  summaries (`summarize_codemode_code`), removed noisy tool-name lists from
+  both collapsed and expanded actions group headers, darkened user & Borg chat
+  message boxes (`MESSAGE_BG` / `MESSAGE_HOVER_BG`), and added periodic
+  `progress_update_due` nudges so Gemini keeps users updated more reliably.
+- Fixed `FullAccess` sessions being hit with approval prompts after a reboot or
+  on ACP permission requests: crash recovery now settles orphaned inflight
+  effects cleanly under `FullAccess`, and ACP `.Permission` auto-approves in
+  `FullAccess`.
+- Restored subagent status (`completed`/`failed`/`interrupted`) across daemon
+  restarts/reboots (with journal fallback for pre-existing sessions),
+  automatically resumed mid-turn subagents and active `/goal` sessions
+  interrupted by a reboot, and fixed `borg.wait_agent(timeout_ms=...)` inside
+  Code Mode to block non-blockingly via `CellWait` instead of returning at once.
+- Restored `/goal` automatic continuation loop (with `<!-- GOAL_COMPLETE -->` /
+  `<!-- GOAL_CANCELLED -->` handling, 3-idle-turn auto-block, token budget
+  checks, pause-aware frozen elapsed timers, and launch-screen `/goal`), live
+  structured Plan cards (`update_plan` / `plan.add` / `ControlPlan`, removed
+  step counts, `⊘ blocked ·` / `◇ awaiting review ·` glyphs), the rich
+  orange-bordered `" Plan "` hover popover with click-to-expand on the
+  `N to-dos` pill, and `/resume` filtering out subagent sessions.
 
 ## 0.25.3 (2026-12-09)
 

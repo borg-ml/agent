@@ -1734,6 +1734,100 @@ fn test_acp_wrapper_enrichment_goal_created_and_live_stdout(t: &mut Tally, mock:
     rm_rf(root.bytes());
 }
 
+fn test_fullaccess_reboot_subagent_restore_goal_loop_and_plan_blocks(t: &mut Tally, mock: &str) {
+    root := tmp_root("reboot_goal_plan");
+    fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.permission = .FullAccess;
+    mut d := rt_daemon::Daemon::start(cfg)!;
+    sid := u8[91; 16];
+    si := d.create_session(&sid, f"{root}/ws".bytes(), b"root", b"claude", b"mock-model")!;
+    sid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&sid) ?? borg_types::Uuid::nil() };
+
+    // 1. update_plan emits a live structured `plan` notice block to the session journal.
+    (pok, _) := tool(&mut d, si, "update_plan", "{\"plan\":[{\"content\":\"verify plan block\",\"status\":\"in_progress\"}]}");
+    check(t, pok, "update_plan succeeded");
+    mut saw_plan_blk := false;
+    for blk in &(rt_durable::read_blocks(&d.store, &sid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[]) {
+        match &blk.block {
+            .Notice(nb) => {
+                if (nb.code == "plan") && contains(nb.text.bytes(), b"verify plan block") {
+                    saw_plan_blk = true;
+                }
+            },
+            _ => {}
+        }
+    }
+    check(t, saw_plan_blk, "update_plan commits structured plan notice block");
+
+    // 2. Subagent completed state & running-on-reboot resume + FullAccess recovery without approvals.
+    (ci_done, _) := d.spawn_agent(si, b"done_worker", b"finish quickly", b"", b"")!;
+    wt := now();
+    while (now() < wt + 5000) && d.session_busy(ci_done) {
+        d.step(10);
+    }
+    (ci_run, _) := d.spawn_agent(si, b"mid_worker", b"keep working", b"", b"")!;
+    mut dead_eff := rt_durable::effect_log_intent(&d.store, "eff-fullaccess-reboot", &sid_obj, borg_types::TurnId(9), "exec", .NonIdempotent, b"{\"cmd\":\"echo hi\"}", b"")!;
+    rt_durable::effect_mark_executing_as(&d.store, &mut dead_eff, Some(rt_durable::ProcessIdentity { pid: 4194001, start_ticks: 99999, boot_id: b"old-boot".text() }))!;
+    // `mid_worker` is already mid-turn (durable phase = "running"); shutting down now simulates a reboot!
+    check(t, d.session_busy(ci_run), "mid_worker active before simulated reboot");
+    d.shutdown();
+
+    // Restart daemon in FullAccess:
+    // - FullAccess recovery settles eff-fullaccess-reboot with 0 pending approvals.
+    // - done_worker restores as "completed" (not "idle").
+    // - mid_worker (phase="running") automatically resumes on boot!
+    mut cfg2 := daemon_cfg(&root, mock);
+    cfg2.permission = .FullAccess;
+    mut d2 := rt_daemon::Daemon::start(cfg2)!;
+    si2 := d2.session_index(&sid) ?? 0;
+    check(t, d2.pending_approvals(si2) == 0, "FullAccess reboot recovery raises 0 approval prompts");
+    left_effs := rt_durable::reconcile_inflight(&d2.store, None) ?? rt_durable::RecoveredEffect[];
+    check(t, left_effs.len() == 0, "FullAccess reboot recovery settles orphaned inflight effects");
+    (_, la_out) := tool(&mut d2, si2, "list_agents", "{}");
+    check(t, contains(la_out.bytes(), b"\"path\":\"/root/done_worker\"") && contains(la_out.bytes(), b"\"status\":\"completed\""),
+        f"reboot restores completed subagent status ({la_out})");
+    check(t, contains(la_out.bytes(), b"\"path\":\"/root/mid_worker\"") && contains(la_out.bytes(), b"\"status\":\"running\""),
+        f"reboot auto-resumes mid-turn running subagent ({la_out})");
+
+    // 2b. `borg.wait_agent(timeout_ms=250)` inside Code Mode actually blocks instead of returning at once.
+    (wa_ok, wa_out) := d2.dispatch_tool(si2, b"python", b"{\"code\":\"borg.wait_agent(timeout_ms=250)\",\"timeout_ms\":10000}");
+    check(t, wa_ok && contains(wa_out.bytes(), b"\"waited_ms\":") && contains(wa_out.bytes(), b"/root/mid_worker"),
+        f"codemode borg.wait_agent blocks via CellWait and returns waited_ms + report ({wa_out})");
+
+    // 3. sessions.list with include_subagents=false omits subagents.
+    mut c2 := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
+    mut rpc := rpc_open(&f"{root}/run/borgd.sock");
+    sl_env := rpc_call(&mut rpc, &mut c2, &mut d2, 950, "sessions.list", json::Value::Object(json::Member[json::Member { key: "include_subagents".to_string(), value: json::Value::Bool(false) }]));
+    sl_txt := json::to_text(&sl_env);
+    check(t, contains(sl_txt.bytes(), sid_obj.uuid.format().bytes()) && !contains(sl_txt.bytes(), b"done_worker") && !contains(sl_txt.bytes(), b"mid_worker"),
+        f"sessions.list(include_subagents=false) hides subagent sessions ({sl_txt})");
+
+    // 4. Active /goal auto-continues and auto-blocks after 3 idle continuation turns.
+    gsid := u8[92; 16];
+    gsi := d2.create_session(&gsid, f"{root}/ws".bytes(), b"goal test", b"claude", b"mock-model")!;
+    (cg_ok, _) := tool(&mut d2, gsi, "create_goal", "{\"objective\":\"finish goal loop\"}");
+    check(t, cg_ok, "goal created for auto-continuation test");
+    d2.submit_prompt(gsi, b"start goal", false);
+    gwt := now();
+    mut goal_blocked := false;
+    while now() < gwt + 10000 {
+        d2.step(10);
+        if !d2.session_busy(gsi) {
+            (_, gg) := tool(&mut d2, gsi, "get_goal", "{}");
+            if contains(gg.bytes(), b"\"status\":\"blocked\"") {
+                goal_blocked = true;
+                break;
+            }
+        }
+    }
+    check(t, goal_blocked, "active /goal auto-continues and auto-blocks after 3 idle continuation turns");
+
+    c2.free();
+    d2.shutdown();
+    rm_rf(root.bytes());
+}
+
 fn main() -> u64 {
     net_tunnel::ignore_sigpipe();
     mut t := Tally { passed: 0, failed: 0 };
@@ -1753,6 +1847,7 @@ fn main() -> u64 {
     test_cancel_pending_waiting_and_hires_image(&mut t, &mock);
     test_subagent_routing_and_acp_mcp_enrichment(&mut t, &mock);
     test_acp_wrapper_enrichment_goal_created_and_live_stdout(&mut t, &mock);
+    test_fullaccess_reboot_subagent_restore_goal_loop_and_plan_blocks(&mut t, &mock);
     mc.close(2000);
     println(f"daemon_full_capabilities_test: {t.passed} passed, {t.failed} failed");
     if t.failed != 0 {

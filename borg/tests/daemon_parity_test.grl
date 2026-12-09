@@ -658,7 +658,8 @@ fn test_control(t: &mut Tally, mock: &str) {
     }
     spin_idle(&mut d, si, 20000);
     gg := control_ok(&mut ctl, &mut d, t, "goal.get", "", &raw);
-    check(t, (text_at(&sub(&gg, b"goal"), b"status") == "active") && (text_at(&sub(&gg, b"goal"), b"objective") == "ship it twice"), "goal: a new /goal replaces the open one");
+    gst := text_at(&sub(&gg, b"goal"), b"status");
+    check(t, ((gst == "active") || (gst == "blocked")) && (text_at(&sub(&gg, b"goal"), b"objective") == "ship it twice"), f"goal: a new /goal replaces the open one (status={gst})");
     pa := control_ok(&mut ctl, &mut d, t, "plan.add", "{\"content\":\"write tests\"}", &raw);
     check(t, (sub(&pa, b"items").len() == 1) && (rt_daemon::jget_u64(&pa, b"revision", 0) == 1), "plan.add: a pending item");
     pg := control_ok(&mut ctl, &mut d, t, "plan.get", "", &raw);
