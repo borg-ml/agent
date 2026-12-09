@@ -3318,7 +3318,7 @@
   {
    "name": "RenderBlockCommit",
    "id": "0xc31c55da3438c171",
-   "dataWords": 3,
+   "dataWords": 4,
    "pointers": 2,
    "annotations": {
     "kind": 67,
@@ -3368,6 +3368,14 @@
      "type": {
       "kind": "struct",
       "name": "RenderBlock"
+     }
+    },
+    {
+     "name": "createdAtMs",
+     "ordinal": 5,
+     "offset": 3,
+     "type": {
+      "kind": "uint64"
      }
     }
    ]
@@ -3423,7 +3431,7 @@
   {
    "name": "SnapshotChunk",
    "id": "0x8508126173b52e54",
-   "dataWords": 3,
+   "dataWords": 4,
    "pointers": 2,
    "annotations": {
     "kind": 69,
@@ -3481,6 +3489,14 @@
      "type": {
       "kind": "struct",
       "name": "RenderBlock"
+     }
+    },
+    {
+     "name": "createdAtMs",
+     "ordinal": 6,
+     "offset": 3,
+     "type": {
+      "kind": "uint64"
      }
     }
    ]

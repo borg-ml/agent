@@ -510,6 +510,9 @@ pub fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms:
         it = tui_widgets::Item::new(.Checkpoint, block_id);
         it.text = c.label_bytes().copy();
         it.ref_id = c.checkpoint_id().copy();
+        if c.created_at_ms() != 0 {
+            it.at_ms = c.created_at_ms();
+        }
     } else if w == borg_proto::RENDER_BLOCK_WHICH_EXTENSION_WIDGET {
         e := rb.extension_widget();
         if e.widget_type_bytes() == "plan" {
@@ -553,7 +556,9 @@ pub fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms:
         // subagentTree, dictationStatus, connectionHealth update chrome, not the transcript.
         return None;
     }
-    it.at_ms = at_ms;
+    if it.at_ms == 0 {
+        it.at_ms = at_ms;
+    }
     it.touch();
     return Some(it);
 }
@@ -1736,7 +1741,8 @@ pub struct BlobEntry {
 
 pub struct CachedBlock {
     pub block_id: u64,
-    pub bytes: u8[]
+    pub bytes: u8[],
+    pub created_ms: u64
 }
 
 // Cached rendered image tile (or Kitty transmit ID) keyed by (blob_id, proto, cols, full_rows)
@@ -3474,8 +3480,10 @@ impl AppController {
                     self.model.items[k].text = objective.copy();
                 }
                 self.model.items[k].status = status;
-                if !same_obj || (self.model.items[k].at_ms == 0) {
-                    self.model.items[k].at_ms = if updated_ms != 0 { updated_ms } else { self.wall_ms() };
+                if updated_ms != 0 {
+                    self.model.items[k].at_ms = updated_ms;
+                } else if !same_obj || (self.model.items[k].at_ms == 0) {
+                    self.model.items[k].at_ms = self.wall_ms();
                 }
                 if (status == tui_render::GOAL_COMPLETE) || (status == tui_render::GOAL_CLEARED) {
                     now := self.wall_ms();
@@ -4064,12 +4072,19 @@ impl AppController {
         }
         mut opts := tui_chrome::PickerOption[];
         mut k := self.model.checkpoints.len();
+        off := self.model.settings.values.utc_offset_s;
         while k > 0 {
             k -= 1;
             idx := self.model.checkpoints[k];
             it := &self.model.items[idx];
             label := if it.text.len() != 0 { it.text.copy() } else { "checkpoint".bytes().copy() };
-            opts.push(tui_chrome::PickerOption::new(&tui_widgets::hex(&it.ref_id), &label, &tui_widgets::fmt_hhmm(it.at_ms)));
+            ts := if it.at_ms == 0 {
+                u8[]
+            } else {
+                t := if off >= 0 { it.at_ms + off.u64() * 1000 } else { sub(it.at_ms, (0 - off).u64() * 1000) };
+                tui_widgets::fmt_hhmm(t)
+            };
+            opts.push(tui_chrome::PickerOption::new(&tui_widgets::hex(&it.ref_id), &label, &ts));
         }
         self.show_picker(tui_chrome::PickerState::new(.Rewind, "Rewind to", opts));
     }
@@ -7526,10 +7541,11 @@ impl AppController {
         }
         match self.model.find_block(item.block_id) {
             Some(i) => {
-                // Keep the user's expansion choices and original timestamp across commits.
+                // Keep the user's expansion choices; adopt authoritative non-zero timestamps
+                // from commits/snapshots while preserving any existing timestamp when absent.
                 mut it := item;
                 it.expanded = self.model.items[i].expanded;
-                if self.model.items[i].at_ms != 0 {
+                if (it.at_ms == 0) && (self.model.items[i].at_ms != 0) {
                     it.at_ms = self.model.items[i].at_ms;
                 }
                 it.rev = self.model.items[i].rev + 1;
@@ -7554,7 +7570,7 @@ impl AppController {
                 match match_idx {
                     Some(k) => {
                         mut it := item;
-                        if self.model.items[k].at_ms != 0 {
+                        if (it.at_ms == 0) && (self.model.items[k].at_ms != 0) {
                             it.at_ms = self.model.items[k].at_ms;
                         }
                         if (it.attachments.len() == 0) && (self.model.items[k].attachments.len() != 0) {
@@ -7598,7 +7614,7 @@ impl AppController {
         }
     }
 
-    fn apply_block<a>(&mut self, rb: &borg_proto::RenderBlock<a>, block_id: u64) {
+    fn apply_block<a>(&mut self, rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms: u64) {
         w := rb.which();
         if w == borg_proto::RENDER_BLOCK_WHICH_SUBAGENT_TREE {
             nodes := rb.subagent_tree().nodes();
@@ -7620,7 +7636,7 @@ impl AppController {
         if w == borg_proto::RENDER_BLOCK_WHICH_DICTATION_STATUS {
             return;
         }
-        match item_from_block(rb, block_id, self.wall_ms()) {
+        match item_from_block(rb, block_id, at_ms) {
             Some(it) => { self.upsert_item(it); },
             None => {}
         }
@@ -7687,7 +7703,8 @@ impl AppController {
         m := decode_message(.RenderBlockCommit, capnp) ?? return;
         c := borg_proto::RenderBlockCommit::root(&m);
         if c.has_block() {
-            self.apply_block(&c.block(), c.block_id());
+            at := if c.created_at_ms() != 0 { c.created_at_ms() } else { self.wall_ms() };
+            self.apply_block(&c.block(), c.block_id(), at);
         }
         if !self.turn_active() && !self.any_running() {
             self.state.set_streaming(false);
@@ -7769,7 +7786,7 @@ impl AppController {
             if d.has_block() {
                 rb := d.block();
                 live_thinking := (rb.which() == borg_proto::RENDER_BLOCK_WHICH_THINKING) && !rb.thinking().collapsed() && !rb.thinking().has_duration_ms();
-                self.apply_block(&rb, id);
+                self.apply_block(&rb, id, self.wall_ms());
                 active := self.turn_active() || (self.turn_state == tui_widgets::TURN_IDLE);
                 match self.model.find_block(id) {
                     Some(i) => {
@@ -8061,7 +8078,7 @@ impl AppController {
             unsafe {
                 bytes = b.block.to_vec<u8>(b.block_len);
             }
-            all.push(CachedBlock { block_id: b.block_id, bytes: bytes });
+            all.push(CachedBlock { block_id: b.block_id, bytes: bytes, created_ms: b.created_ms });
         }
         return self.hydrate_cached_blocks(all);
     }
@@ -8103,12 +8120,12 @@ impl AppController {
             if let Some(p) = AppController::cached_block_prompt(&b.bytes) {
                 older_prompts.push(p);
             }
-            self.older_blocks.push(CachedBlock { block_id: b.block_id, bytes: b.bytes.copy() });
+            self.older_blocks.push(CachedBlock { block_id: b.block_id, bytes: b.bytes.copy(), created_ms: b.created_ms });
         }
         self.batch_hydrating = true;
         mut n: u64 = 0;
         for i in split..total {
-            self.apply_cached_block(&blocks[i].bytes, blocks[i].block_id);
+            self.apply_cached_block_at(&blocks[i].bytes, blocks[i].block_id, blocks[i].created_ms);
             n += 1;
         }
         self.batch_hydrating = false;
@@ -8142,7 +8159,7 @@ impl AppController {
         start := avail - take;
         mut slice := CachedBlock[];
         for i in start..avail {
-            slice.push(CachedBlock { block_id: self.older_blocks[i].block_id, bytes: self.older_blocks[i].bytes.copy() });
+            slice.push(CachedBlock { block_id: self.older_blocks[i].block_id, bytes: self.older_blocks[i].bytes.copy(), created_ms: self.older_blocks[i].created_ms });
         }
         while self.older_blocks.len() > start {
             self.older_blocks.pop();
@@ -8151,12 +8168,11 @@ impl AppController {
         mut img_blobs := u8[][];
         v_tools := self.model.settings.values.auto_expand_tools;
         v_think := self.model.settings.values.auto_expand_thinking;
-        wnow := self.wall_ms();
         for cb in &slice {
             if self.model.find_block(cb.block_id).is_some() {
                 continue;
             }
-            match AppController::decode_cached_item(&cb.bytes, cb.block_id, wnow) {
+            match AppController::decode_cached_item(&cb.bytes, cb.block_id, cb.created_ms) {
                 Some(it0) => {
                     mut it := it0;
                     if (it.kind == .Tool) || (it.kind == .Diff) {
@@ -8199,11 +8215,15 @@ impl AppController {
 
     // One canonical single-segment RenderBlock message from the cache.
     pub fn apply_cached_block(&mut self, bytes: &[u8], block_id: u64) -> bool {
+        return self.apply_cached_block_at(bytes, block_id, 0);
+    }
+
+    pub fn apply_cached_block_at(&mut self, bytes: &[u8], block_id: u64, created_ms: u64) -> bool {
         m := borg_proto::Message::parse(bytes) ?? return false;
         m.validate(borg_proto::DESC_RENDER_BLOCK) ?? return false;
         rb := borg_proto::RenderBlock { s: m.root() };
         live_thinking := (rb.which() == borg_proto::RENDER_BLOCK_WHICH_THINKING) && !rb.thinking().collapsed() && !rb.thinking().has_duration_ms();
-        self.apply_block(&rb, block_id);
+        self.apply_block(&rb, block_id, created_ms);
         if live_thinking && self.turn_active() {
             match self.model.find_block(block_id) {
                 Some(i) => {

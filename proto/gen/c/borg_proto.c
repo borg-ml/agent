@@ -954,7 +954,7 @@ static const BorgFieldDesc borg_render_block_commit_fields[] = {
     {2, 0, 65535, 0, 0, 0, 16, 0, 0, NULL}, /* sessionId */
     {3, 0, 65535, 1, 0, 0, 0, 0, 0, &borg_render_block_desc}, /* block */
 };
-const BorgStructDesc borg_render_block_commit_desc = {"RenderBlockCommit", 3, 2, 0, 0, 2, borg_render_block_commit_fields};
+const BorgStructDesc borg_render_block_commit_desc = {"RenderBlockCommit", 4, 2, 0, 0, 2, borg_render_block_commit_fields};
 static const BorgFieldDesc borg_snapshot_begin_fields[] = {
     {2, 0, 65535, 0, 0, 0, 16, 0, 0, NULL}, /* sessionId */
 };
@@ -963,7 +963,7 @@ static const BorgFieldDesc borg_snapshot_chunk_fields[] = {
     {2, 0, 65535, 0, 0, 0, 16, 0, 0, NULL}, /* sessionId */
     {3, 0, 65535, 1, 0, 0, 0, 0, 0, &borg_render_block_desc}, /* block */
 };
-const BorgStructDesc borg_snapshot_chunk_desc = {"SnapshotChunk", 3, 2, 0, 0, 2, borg_snapshot_chunk_fields};
+const BorgStructDesc borg_snapshot_chunk_desc = {"SnapshotChunk", 4, 2, 0, 0, 2, borg_snapshot_chunk_fields};
 static const BorgFieldDesc borg_snapshot_end_fields[] = {
     {2, 0, 65535, 0, 0, 0, 16, 0, 0, NULL}, /* sessionId */
 };

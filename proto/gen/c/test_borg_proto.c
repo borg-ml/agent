@@ -876,6 +876,8 @@ static void dump_render_block_commit(Out *o, BorgRenderBlockCommit r) {
     put_u64(o, borg_render_block_commit_turn_id(r));
     put(o, ",\"block\":");
     if (borg_render_block_commit_has_block(r)) dump_render_block(o, borg_render_block_commit_block(r)); else put(o, "null");
+    put(o, ",\"createdAtMs\":");
+    put_u64(o, borg_render_block_commit_created_at_ms(r));
     put(o, "}");
 }
 static void dump_snapshot_begin(Out *o, BorgSnapshotBegin r) {
@@ -904,6 +906,8 @@ static void dump_snapshot_chunk(Out *o, BorgSnapshotChunk r) {
     put_u64(o, borg_snapshot_chunk_seq(r));
     put(o, ",\"block\":");
     if (borg_snapshot_chunk_has_block(r)) dump_render_block(o, borg_snapshot_chunk_block(r)); else put(o, "null");
+    put(o, ",\"createdAtMs\":");
+    put_u64(o, borg_snapshot_chunk_created_at_ms(r));
     put(o, "}");
 }
 static void dump_snapshot_end(Out *o, BorgSnapshotEnd r) {
@@ -1418,6 +1422,7 @@ static void build_34(BorgBuilder *b) { /* RenderBlockCommit */
             borg_thinking_set_duration_ms(s2, 2504437774u);
         }
     }
+    borg_render_block_commit_set_created_at_ms(r, UINT64_C(17293822570103071209));
 }
 static void build_35(BorgBuilder *b) { /* SnapshotBegin */
     BorgSnapshotBeginBuilder r = borg_snapshot_begin_init_root(b);
@@ -1446,6 +1451,7 @@ static void build_36(BorgBuilder *b) { /* SnapshotChunk */
             borg_diff_hunk_set_language(s2, "language \303\274\342\234\223\360\237\232\200 #708\012\"q\"\\", 28);
         }
     }
+    borg_snapshot_chunk_set_created_at_ms(r, UINT64_C(17293822572937891762));
 }
 static void build_37(BorgBuilder *b) { /* SnapshotEnd */
     BorgSnapshotEndBuilder r = borg_snapshot_end_init_root(b);
@@ -1595,6 +1601,7 @@ static void build_49(BorgBuilder *b) { /* RenderBlockCommit.markdown */
             borg_markdown_set_text(s2, "text \303\274\342\234\223\360\237\232\200 #349\012\"q\"\\", 24);
         }
     }
+    borg_render_block_commit_set_created_at_ms(r, UINT64_C(17293822570177263409));
 }
 static void build_50(BorgBuilder *b) { /* RenderBlockCommit.thinking */
     BorgRenderBlockCommitBuilder r = borg_render_block_commit_init_root(b);
@@ -1612,6 +1619,7 @@ static void build_50(BorgBuilder *b) { /* RenderBlockCommit.thinking */
             borg_thinking_set_duration_ms(s2, 3250721236u);
         }
     }
+    borg_render_block_commit_set_created_at_ms(r, UINT64_C(17293822573109730440));
 }
 static void build_51(BorgBuilder *b) { /* RenderBlockCommit.toolCallCard */
     BorgRenderBlockCommitBuilder r = borg_render_block_commit_init_root(b);
@@ -1634,6 +1642,7 @@ static void build_51(BorgBuilder *b) { /* RenderBlockCommit.toolCallCard */
             borg_tool_call_card_set_duration_ms(s2, 3462057998u);
         }
     }
+    borg_render_block_commit_set_created_at_ms(r, UINT64_C(17293822573252341633));
 }
 static void build_52(BorgBuilder *b) { /* RenderBlockCommit.diffHunk */
     BorgRenderBlockCommitBuilder r = borg_render_block_commit_init_root(b);
@@ -1654,6 +1663,7 @@ static void build_52(BorgBuilder *b) { /* RenderBlockCommit.diffHunk */
             borg_diff_hunk_set_language(s2, "language \303\274\342\234\223\360\237\232\200 #633\012\"q\"\\", 28);
         }
     }
+    borg_render_block_commit_set_created_at_ms(r, UINT64_C(17293822570078838586));
 }
 static void build_53(BorgBuilder *b) { /* RenderBlockCommit.imageRef */
     BorgRenderBlockCommitBuilder r = borg_render_block_commit_init_root(b);
@@ -1673,6 +1683,7 @@ static void build_53(BorgBuilder *b) { /* RenderBlockCommit.imageRef */
             borg_image_ref_set_alt(s2, "alt \303\274\342\234\223\360\237\232\200 #772\012\"q\"\\", 23);
         }
     }
+    borg_render_block_commit_set_created_at_ms(r, UINT64_C(17293822569287734354));
 }
 static void build_54(BorgBuilder *b) { /* RenderBlockCommit.approvalCard */
     BorgRenderBlockCommitBuilder r = borg_render_block_commit_init_root(b);
@@ -1695,6 +1706,7 @@ static void build_54(BorgBuilder *b) { /* RenderBlockCommit.approvalCard */
             borg_approval_card_set_expires_at_ms(s2, UINT64_C(17293822571288322465));
         }
     }
+    borg_render_block_commit_set_created_at_ms(r, UINT64_C(17293822569187002123));
 }
 static void build_55(BorgBuilder *b) { /* RenderBlockCommit.subagentTree */
     BorgRenderBlockCommitBuilder r = borg_render_block_commit_init_root(b);
@@ -1733,6 +1745,7 @@ static void build_55(BorgBuilder *b) { /* RenderBlockCommit.subagentTree */
             }
         }
     }
+    borg_render_block_commit_set_created_at_ms(r, UINT64_C(17293822571280875158));
 }
 static void build_56(BorgBuilder *b) { /* RenderBlockCommit.undoCheckpoint */
     BorgRenderBlockCommitBuilder r = borg_render_block_commit_init_root(b);
@@ -1751,6 +1764,7 @@ static void build_56(BorgBuilder *b) { /* RenderBlockCommit.undoCheckpoint */
             borg_undo_checkpoint_set_can_redo(s2, true);
         }
     }
+    borg_render_block_commit_set_created_at_ms(r, UINT64_C(17293822571595282506));
 }
 static void build_57(BorgBuilder *b) { /* RenderBlockCommit.dictationStatus */
     BorgRenderBlockCommitBuilder r = borg_render_block_commit_init_root(b);
@@ -1767,6 +1781,7 @@ static void build_57(BorgBuilder *b) { /* RenderBlockCommit.dictationStatus */
             borg_dictation_status_set_partial_text(s2, "partialText \303\274\342\234\223\360\237\232\200 #139\012\"q\"\\", 31);
         }
     }
+    borg_render_block_commit_set_created_at_ms(r, UINT64_C(17293822572350080368));
 }
 static void build_58(BorgBuilder *b) { /* RenderBlockCommit.connectionHealth */
     BorgRenderBlockCommitBuilder r = borg_render_block_commit_init_root(b);
@@ -1784,6 +1799,7 @@ static void build_58(BorgBuilder *b) { /* RenderBlockCommit.connectionHealth */
             borg_connection_health_set_detail(s2, "detail \303\274\342\234\223\360\237\232\200 #841\012\"q\"\\", 26);
         }
     }
+    borg_render_block_commit_set_created_at_ms(r, UINT64_C(17293822570907859089));
 }
 static void build_59(BorgBuilder *b) { /* RenderBlockCommit.extensionWidget */
     BorgRenderBlockCommitBuilder r = borg_render_block_commit_init_root(b);
@@ -1802,6 +1818,7 @@ static void build_59(BorgBuilder *b) { /* RenderBlockCommit.extensionWidget */
             borg_extension_widget_set_payload(s2, (const uint8_t *)"\232\277\344\011.Sx\235\302\347", 10);
         }
     }
+    borg_render_block_commit_set_created_at_ms(r, UINT64_C(17293822571396480052));
 }
 static void build_60(BorgBuilder *b) { /* RenderBlockCommit.systemNotice */
     BorgRenderBlockCommitBuilder r = borg_render_block_commit_init_root(b);
@@ -1818,6 +1835,7 @@ static void build_60(BorgBuilder *b) { /* RenderBlockCommit.systemNotice */
             borg_system_notice_set_code(s2, "code \303\274\342\234\223\360\237\232\200 #462\012\"q\"\\", 24);
         }
     }
+    borg_render_block_commit_set_created_at_ms(r, UINT64_C(17293822572183811899));
 }
 
 typedef struct Vector { const char *name; uint8_t kind; void (*build)(BorgBuilder *); const char *json; } Vector;
@@ -1891,11 +1909,11 @@ static const Vector VECTORS[] = {
     {"RenderBlockDelta", 66, build_33,
      "{\"sessionId\":\"f0153a5f84a9cef3183d6287acd1f61b\",\"blockId\":17293822572874351650,\"seq\":17293822572096888785,\"op\":3,\"text\":null,\"block\":{\"which\":10,\"extensionWidget\":{\"extensionId\":\"extensionId \303\274\342\234\223\360\237\232\200 #950\\n\\\"q\\\"\\\\\",\"widgetType\":\"widgetType \303\274\342\234\223\360\237\232\200 #351\\n\\\"q\\\"\\\\\",\"version\":4269881126,\"contentType\":\"contentType \303\274\342\234\223\360\237\232\200 #192\\n\\\"q\\\"\\\\\",\"payload\":\"3f6489aed3f81d42678cb1\"}},\"hasToolStatus\":true,\"toolStatus\":1}"},
     {"RenderBlockCommit", 67, build_34,
-     "{\"sessionId\":\"e2072c51769bc0e50a2f54799ec3e80d\",\"blockId\":17293822569603471405,\"seq\":17293822572581402324,\"turnId\":17293822569476937841,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \303\274\342\234\223\360\237\232\200 #655\\n\\\"q\\\"\\\\\",\"collapsed\":true,\"hasDurationMs\":true,\"durationMs\":2504437774}}}"},
+     "{\"sessionId\":\"e2072c51769bc0e50a2f54799ec3e80d\",\"blockId\":17293822569603471405,\"seq\":17293822572581402324,\"turnId\":17293822569476937841,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \303\274\342\234\223\360\237\232\200 #655\\n\\\"q\\\"\\\\\",\"collapsed\":true,\"hasDurationMs\":true,\"durationMs\":2504437774}},\"createdAtMs\":17293822570103071209}"},
     {"SnapshotBegin", 68, build_35,
      "{\"sessionId\":\"01264b7095badf04294e7398bde2072c\",\"snapshotId\":3557402233,\"blockCount\":2515437111,\"baseSeq\":17293822570712884333}"},
     {"SnapshotChunk", 69, build_36,
-     "{\"sessionId\":\"4f7499bee3082d52779cc1e60b30557a\",\"snapshotId\":3909307619,\"index\":2993008389,\"blockId\":17293822573368618198,\"seq\":17293822572602592770,\"block\":{\"which\":3,\"diffHunk\":{\"path\":\"path \303\274\342\234\223\360\237\232\200 #62\\n\\\"q\\\"\\\\\",\"oldStart\":4081481143,\"oldLines\":3376227605,\"newStart\":3187079286,\"newLines\":3712390290,\"unified\":\"unified \303\274\342\234\223\360\237\232\200 #737\\n\\\"q\\\"\\\\\",\"language\":\"language \303\274\342\234\223\360\237\232\200 #708\\n\\\"q\\\"\\\\\"}}}"},
+     "{\"sessionId\":\"4f7499bee3082d52779cc1e60b30557a\",\"snapshotId\":3909307619,\"index\":2993008389,\"blockId\":17293822573368618198,\"seq\":17293822572602592770,\"block\":{\"which\":3,\"diffHunk\":{\"path\":\"path \303\274\342\234\223\360\237\232\200 #62\\n\\\"q\\\"\\\\\",\"oldStart\":4081481143,\"oldLines\":3376227605,\"newStart\":3187079286,\"newLines\":3712390290,\"unified\":\"unified \303\274\342\234\223\360\237\232\200 #737\\n\\\"q\\\"\\\\\",\"language\":\"language \303\274\342\234\223\360\237\232\200 #708\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822572937891762}"},
     {"SnapshotEnd", 70, build_37,
      "{\"sessionId\":\"799ec3e80d32577ca1c6eb10355a7fa4\",\"snapshotId\":3747639382,\"lastSeq\":17293822570902304682}"},
     {"ResyncRequired", 71, build_38,
@@ -1921,29 +1939,29 @@ static const Vector VECTORS[] = {
     {"SearchResults", 81, build_48,
      "{\"requestId\":\"e90e33587da2c7ec11365b80a5caef14\",\"hits\":[{\"sessionId\":\"abd0f51a3f6489aed3f81d42678cb1d6\",\"title\":\"title \303\274\342\234\223\360\237\232\200 #894\\n\\\"q\\\"\\\\\",\"snippet\":\"snippet \303\274\342\234\223\360\237\232\200 #897\\n\\\"q\\\"\\\\\",\"updatedAtMs\":17293822570739086960,\"score\":3024116104},{\"sessionId\":\"769bc0e50a2f54799ec3e80d32577ca1\",\"title\":\"title \303\274\342\234\223\360\237\232\200 #116\\n\\\"q\\\"\\\\\",\"snippet\":\"snippet \303\274\342\234\223\360\237\232\200 #465\\n\\\"q\\\"\\\\\",\"updatedAtMs\":17293822570786531618,\"score\":2942969328}],\"total\":2538441313}"},
     {"RenderBlockCommit.markdown", 67, build_49,
-     "{\"sessionId\":\"567ba0c5ea0f34597ea3c8ed12375c81\",\"blockId\":17293822571673325914,\"seq\":17293822569530740704,\"turnId\":17293822571156146660,\"block\":{\"which\":0,\"markdown\":{\"text\":\"text \303\274\342\234\223\360\237\232\200 #349\\n\\\"q\\\"\\\\\"}}}"},
+     "{\"sessionId\":\"567ba0c5ea0f34597ea3c8ed12375c81\",\"blockId\":17293822571673325914,\"seq\":17293822569530740704,\"turnId\":17293822571156146660,\"block\":{\"which\":0,\"markdown\":{\"text\":\"text \303\274\342\234\223\360\237\232\200 #349\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822570177263409}"},
     {"RenderBlockCommit.thinking", 67, build_50,
-     "{\"sessionId\":\"0c31567ba0c5ea0f34597ea3c8ed1237\",\"blockId\":17293822570495377960,\"seq\":17293822571005270123,\"turnId\":17293822570503146361,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \303\274\342\234\223\360\237\232\200 #542\\n\\\"q\\\"\\\\\",\"collapsed\":false,\"hasDurationMs\":true,\"durationMs\":3250721236}}}"},
+     "{\"sessionId\":\"0c31567ba0c5ea0f34597ea3c8ed1237\",\"blockId\":17293822570495377960,\"seq\":17293822571005270123,\"turnId\":17293822570503146361,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \303\274\342\234\223\360\237\232\200 #542\\n\\\"q\\\"\\\\\",\"collapsed\":false,\"hasDurationMs\":true,\"durationMs\":3250721236}},\"createdAtMs\":17293822573109730440}"},
     {"RenderBlockCommit.toolCallCard", 67, build_51,
-     "{\"sessionId\":\"3d6287acd1f61b40658aafd4f91e4368\",\"blockId\":17293822572284862015,\"seq\":17293822571558648107,\"turnId\":17293822570024328310,\"block\":{\"which\":2,\"toolCallCard\":{\"callId\":\"callId \303\274\342\234\223\360\237\232\200 #413\\n\\\"q\\\"\\\\\",\"toolName\":\"toolName \303\274\342\234\223\360\237\232\200 #686\\n\\\"q\\\"\\\\\",\"status\":4,\"summary\":\"summary \303\274\342\234\223\360\237\232\200 #497\\n\\\"q\\\"\\\\\",\"inputPreview\":null,\"outputPreview\":\"outputPreview \303\274\342\234\223\360\237\232\200 #134\\n\\\"q\\\"\\\\\",\"hasExitCode\":true,\"exitCode\":-840222307,\"hasDurationMs\":true,\"durationMs\":3462057998}}}"},
+     "{\"sessionId\":\"3d6287acd1f61b40658aafd4f91e4368\",\"blockId\":17293822572284862015,\"seq\":17293822571558648107,\"turnId\":17293822570024328310,\"block\":{\"which\":2,\"toolCallCard\":{\"callId\":\"callId \303\274\342\234\223\360\237\232\200 #413\\n\\\"q\\\"\\\\\",\"toolName\":\"toolName \303\274\342\234\223\360\237\232\200 #686\\n\\\"q\\\"\\\\\",\"status\":4,\"summary\":\"summary \303\274\342\234\223\360\237\232\200 #497\\n\\\"q\\\"\\\\\",\"inputPreview\":null,\"outputPreview\":\"outputPreview \303\274\342\234\223\360\237\232\200 #134\\n\\\"q\\\"\\\\\",\"hasExitCode\":true,\"exitCode\":-840222307,\"hasDurationMs\":true,\"durationMs\":3462057998}},\"createdAtMs\":17293822573252341633}"},
     {"RenderBlockCommit.diffHunk", 67, build_52,
-     "{\"sessionId\":\"54799ec3e80d32577ca1c6eb10355a7f\",\"blockId\":17293822570743096300,\"seq\":17293822572350381808,\"turnId\":17293822570988289664,\"block\":{\"which\":3,\"diffHunk\":{\"path\":\"path \303\274\342\234\223\360\237\232\200 #984\\n\\\"q\\\"\\\\\",\"oldStart\":2938650963,\"oldLines\":4143566365,\"newStart\":4060318765,\"newLines\":2588150762,\"unified\":\"unified \303\274\342\234\223\360\237\232\200 #211\\n\\\"q\\\"\\\\\",\"language\":\"language \303\274\342\234\223\360\237\232\200 #633\\n\\\"q\\\"\\\\\"}}}"},
+     "{\"sessionId\":\"54799ec3e80d32577ca1c6eb10355a7f\",\"blockId\":17293822570743096300,\"seq\":17293822572350381808,\"turnId\":17293822570988289664,\"block\":{\"which\":3,\"diffHunk\":{\"path\":\"path \303\274\342\234\223\360\237\232\200 #984\\n\\\"q\\\"\\\\\",\"oldStart\":2938650963,\"oldLines\":4143566365,\"newStart\":4060318765,\"newLines\":2588150762,\"unified\":\"unified \303\274\342\234\223\360\237\232\200 #211\\n\\\"q\\\"\\\\\",\"language\":\"language \303\274\342\234\223\360\237\232\200 #633\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822570078838586}"},
     {"RenderBlockCommit.imageRef", 67, build_53,
-     "{\"sessionId\":\"1f44698eb3d8fd22476c91b6db00254a\",\"blockId\":17293822573162697301,\"seq\":17293822569687786638,\"turnId\":17293822569669034842,\"block\":{\"which\":4,\"imageRef\":{\"blobId\":\"c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44\",\"mime\":\"mime \303\274\342\234\223\360\237\232\200 #483\\n\\\"q\\\"\\\\\",\"width\":2575948963,\"height\":2868259999,\"byteLen\":17293822572421665629,\"alt\":\"alt \303\274\342\234\223\360\237\232\200 #772\\n\\\"q\\\"\\\\\"}}}"},
+     "{\"sessionId\":\"1f44698eb3d8fd22476c91b6db00254a\",\"blockId\":17293822573162697301,\"seq\":17293822569687786638,\"turnId\":17293822569669034842,\"block\":{\"which\":4,\"imageRef\":{\"blobId\":\"c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44\",\"mime\":\"mime \303\274\342\234\223\360\237\232\200 #483\\n\\\"q\\\"\\\\\",\"width\":2575948963,\"height\":2868259999,\"byteLen\":17293822572421665629,\"alt\":\"alt \303\274\342\234\223\360\237\232\200 #772\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822569287734354}"},
     {"RenderBlockCommit.approvalCard", 67, build_54,
-     "{\"sessionId\":\"7ca1c6eb10355a7fa4c9ee13385d82a7\",\"blockId\":17293822571791683426,\"seq\":17293822572903685427,\"turnId\":17293822570393911925,\"block\":{\"which\":5,\"approvalCard\":{\"approvalId\":\"1d42678cb1d6fb20456a8fb4d9fe2348\",\"title\":\"title \303\274\342\234\223\360\237\232\200 #760\\n\\\"q\\\"\\\\\",\"detail\":\"detail \303\274\342\234\223\360\237\232\200 #246\\n\\\"q\\\"\\\\\",\"risk\":3,\"toolName\":\"toolName \303\274\342\234\223\360\237\232\200 #754\\n\\\"q\\\"\\\\\",\"hasDecision\":true,\"decision\":3,\"hasExpiresAtMs\":true,\"expiresAtMs\":17293822571288322465}}}"},
+     "{\"sessionId\":\"7ca1c6eb10355a7fa4c9ee13385d82a7\",\"blockId\":17293822571791683426,\"seq\":17293822572903685427,\"turnId\":17293822570393911925,\"block\":{\"which\":5,\"approvalCard\":{\"approvalId\":\"1d42678cb1d6fb20456a8fb4d9fe2348\",\"title\":\"title \303\274\342\234\223\360\237\232\200 #760\\n\\\"q\\\"\\\\\",\"detail\":\"detail \303\274\342\234\223\360\237\232\200 #246\\n\\\"q\\\"\\\\\",\"risk\":3,\"toolName\":\"toolName \303\274\342\234\223\360\237\232\200 #754\\n\\\"q\\\"\\\\\",\"hasDecision\":true,\"decision\":3,\"hasExpiresAtMs\":true,\"expiresAtMs\":17293822571288322465}},\"createdAtMs\":17293822569187002123}"},
     {"RenderBlockCommit.subagentTree", 67, build_55,
-     "{\"sessionId\":\"0f34597ea3c8ed12375c81a6cbf0153a\",\"blockId\":17293822569381132954,\"seq\":17293822570489872873,\"turnId\":17293822571224096104,\"block\":{\"which\":6,\"subagentTree\":{\"nodes\":[{\"agentId\":\"1f44698eb3d8fd22476c91b6db00254a\",\"parentId\":null,\"name\":\"name \303\274\342\234\223\360\237\232\200 #307\\n\\\"q\\\"\\\\\",\"state\":2,\"summary\":\"summary \303\274\342\234\223\360\237\232\200 #304\\n\\\"q\\\"\\\\\",\"model\":\"model \303\274\342\234\223\360\237\232\200 #852\\n\\\"q\\\"\\\\\"},{\"agentId\":\"d4f91e43688db2d7fc21466b90b5daff\",\"parentId\":null,\"name\":\"name \303\274\342\234\223\360\237\232\200 #676\\n\\\"q\\\"\\\\\",\"state\":1,\"summary\":null,\"model\":null},{\"agentId\":\"52779cc1e60b30557a9fc4e90e33587d\",\"parentId\":\"88add2f71c41668bb0d5fa1f44698eb3\",\"name\":\"name \303\274\342\234\223\360\237\232\200 #774\\n\\\"q\\\"\\\\\",\"state\":8,\"summary\":null,\"model\":\"model \303\274\342\234\223\360\237\232\200 #467\\n\\\"q\\\"\\\\\"}]}}}"},
+     "{\"sessionId\":\"0f34597ea3c8ed12375c81a6cbf0153a\",\"blockId\":17293822569381132954,\"seq\":17293822570489872873,\"turnId\":17293822571224096104,\"block\":{\"which\":6,\"subagentTree\":{\"nodes\":[{\"agentId\":\"1f44698eb3d8fd22476c91b6db00254a\",\"parentId\":null,\"name\":\"name \303\274\342\234\223\360\237\232\200 #307\\n\\\"q\\\"\\\\\",\"state\":2,\"summary\":\"summary \303\274\342\234\223\360\237\232\200 #304\\n\\\"q\\\"\\\\\",\"model\":\"model \303\274\342\234\223\360\237\232\200 #852\\n\\\"q\\\"\\\\\"},{\"agentId\":\"d4f91e43688db2d7fc21466b90b5daff\",\"parentId\":null,\"name\":\"name \303\274\342\234\223\360\237\232\200 #676\\n\\\"q\\\"\\\\\",\"state\":1,\"summary\":null,\"model\":null},{\"agentId\":\"52779cc1e60b30557a9fc4e90e33587d\",\"parentId\":\"88add2f71c41668bb0d5fa1f44698eb3\",\"name\":\"name \303\274\342\234\223\360\237\232\200 #774\\n\\\"q\\\"\\\\\",\"state\":8,\"summary\":null,\"model\":\"model \303\274\342\234\223\360\237\232\200 #467\\n\\\"q\\\"\\\\\"}]}},\"createdAtMs\":17293822571280875158}"},
     {"RenderBlockCommit.undoCheckpoint", 67, build_56,
-     "{\"sessionId\":\"24496e93b8dd02274c7196bbe0052a4f\",\"blockId\":17293822572262760995,\"seq\":17293822570914287939,\"turnId\":17293822572032137575,\"block\":{\"which\":7,\"undoCheckpoint\":{\"checkpointId\":\"42678cb1d6fb20456a8fb4d9fe23486d\",\"label\":\"label \303\274\342\234\223\360\237\232\200 #275\\n\\\"q\\\"\\\\\",\"createdAtMs\":17293822571779058253,\"filesChanged\":3280606590,\"canRedo\":true}}}"},
+     "{\"sessionId\":\"24496e93b8dd02274c7196bbe0052a4f\",\"blockId\":17293822572262760995,\"seq\":17293822570914287939,\"turnId\":17293822572032137575,\"block\":{\"which\":7,\"undoCheckpoint\":{\"checkpointId\":\"42678cb1d6fb20456a8fb4d9fe23486d\",\"label\":\"label \303\274\342\234\223\360\237\232\200 #275\\n\\\"q\\\"\\\\\",\"createdAtMs\":17293822571779058253,\"filesChanged\":3280606590,\"canRedo\":true}},\"createdAtMs\":17293822571595282506}"},
     {"RenderBlockCommit.dictationStatus", 67, build_57,
-     "{\"sessionId\":\"d1f61b40658aafd4f91e43688db2d7fc\",\"blockId\":17293822571799563619,\"seq\":17293822573299896595,\"turnId\":17293822571473066248,\"block\":{\"which\":8,\"dictationStatus\":{\"state\":3,\"elapsedMs\":4117730641,\"partialText\":\"partialText \303\274\342\234\223\360\237\232\200 #139\\n\\\"q\\\"\\\\\"}}}"},
+     "{\"sessionId\":\"d1f61b40658aafd4f91e43688db2d7fc\",\"blockId\":17293822571799563619,\"seq\":17293822573299896595,\"turnId\":17293822571473066248,\"block\":{\"which\":8,\"dictationStatus\":{\"state\":3,\"elapsedMs\":4117730641,\"partialText\":\"partialText \303\274\342\234\223\360\237\232\200 #139\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822572350080368}"},
     {"RenderBlockCommit.connectionHealth", 67, build_58,
-     "{\"sessionId\":\"8cb1d6fb20456a8fb4d9fe23486d92b7\",\"blockId\":17293822571155626919,\"seq\":17293822572135671000,\"turnId\":17293822569515775621,\"block\":{\"which\":9,\"connectionHealth\":{\"state\":2,\"rttMs\":2424068932,\"viaRelay\":true,\"detail\":\"detail \303\274\342\234\223\360\237\232\200 #841\\n\\\"q\\\"\\\\\"}}}"},
+     "{\"sessionId\":\"8cb1d6fb20456a8fb4d9fe23486d92b7\",\"blockId\":17293822571155626919,\"seq\":17293822572135671000,\"turnId\":17293822569515775621,\"block\":{\"which\":9,\"connectionHealth\":{\"state\":2,\"rttMs\":2424068932,\"viaRelay\":true,\"detail\":\"detail \303\274\342\234\223\360\237\232\200 #841\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822570907859089}"},
     {"RenderBlockCommit.extensionWidget", 67, build_59,
-     "{\"sessionId\":\"13385d82a7ccf1163b6085aacff4193e\",\"blockId\":17293822572890791918,\"seq\":17293822570508831937,\"turnId\":17293822571370039529,\"block\":{\"which\":10,\"extensionWidget\":{\"extensionId\":\"extensionId \303\274\342\234\223\360\237\232\200 #715\\n\\\"q\\\"\\\\\",\"widgetType\":\"widgetType \303\274\342\234\223\360\237\232\200 #645\\n\\\"q\\\"\\\\\",\"version\":3659609361,\"contentType\":\"contentType \303\274\342\234\223\360\237\232\200 #48\\n\\\"q\\\"\\\\\",\"payload\":\"9abfe4092e53789dc2e7\"}}}"},
+     "{\"sessionId\":\"13385d82a7ccf1163b6085aacff4193e\",\"blockId\":17293822572890791918,\"seq\":17293822570508831937,\"turnId\":17293822571370039529,\"block\":{\"which\":10,\"extensionWidget\":{\"extensionId\":\"extensionId \303\274\342\234\223\360\237\232\200 #715\\n\\\"q\\\"\\\\\",\"widgetType\":\"widgetType \303\274\342\234\223\360\237\232\200 #645\\n\\\"q\\\"\\\\\",\"version\":3659609361,\"contentType\":\"contentType \303\274\342\234\223\360\237\232\200 #48\\n\\\"q\\\"\\\\\",\"payload\":\"9abfe4092e53789dc2e7\"}},\"createdAtMs\":17293822571396480052}"},
     {"RenderBlockCommit.systemNotice", 67, build_60,
-     "{\"sessionId\":\"072c51769bc0e50a2f54799ec3e80d32\",\"blockId\":17293822573112537936,\"seq\":17293822570035187278,\"turnId\":17293822571169239854,\"block\":{\"which\":11,\"systemNotice\":{\"level\":2,\"text\":\"text \303\274\342\234\223\360\237\232\200 #164\\n\\\"q\\\"\\\\\",\"code\":\"code \303\274\342\234\223\360\237\232\200 #462\\n\\\"q\\\"\\\\\"}}}"},
+     "{\"sessionId\":\"072c51769bc0e50a2f54799ec3e80d32\",\"blockId\":17293822573112537936,\"seq\":17293822570035187278,\"turnId\":17293822571169239854,\"block\":{\"which\":11,\"systemNotice\":{\"level\":2,\"text\":\"text \303\274\342\234\223\360\237\232\200 #164\\n\\\"q\\\"\\\\\",\"code\":\"code \303\274\342\234\223\360\237\232\200 #462\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822572183811899}"},
 };
 #define NVEC (sizeof VECTORS / sizeof VECTORS[0])
 

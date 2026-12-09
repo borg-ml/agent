@@ -934,7 +934,33 @@ fn test_team(t: &mut Tally, mock: &str) {
     check(t, sok && contains(sout.bytes(), b"message_id") && d.session_busy(ci), "team: send_message with wake started the child's turn");
     (iok, iout) := tool(&mut d, pi, "interrupt_agent", "{\"target\":\"/root/worker1\"}");
     check(t, iok && contains(iout.bytes(), b"\"interrupted\":true") && !d.session_busy(ci), f"team: interrupt_agent cancelled the child's turn ({iout})");
-    spin_until(&mut c, &mut d, before + 2, 20000);
+    check(t, spin_until(&mut c, &mut d, before + 1, 5000) && !d.session_busy(pi), "team: interrupt_agent cancelled child without waking parent");
+
+    // Acknowledging unread team messages via list_unread_team_messages(ack:true) prunes pending
+    // queued wakes so they never fire stale turns after the current turn completes.
+    t_ack := d.turns_completed;
+    d.submit_prompt(pi, b"parent busy 1", false);
+    check(t, d.session_busy(pi), "team: parent turn active for ack-prune check");
+    (_, _) := tool(&mut d, ci, "send_message", "{\"target\":\"/root\",\"message\":\"stale notice A\",\"wake\":true,\"delivery\":\"queue\"}");
+    (_, _) := tool(&mut d, ci, "send_message", "{\"target\":\"/root\",\"message\":\"stale notice B\",\"wake\":true,\"delivery\":\"queue\"}");
+    (la_ok, la_out) := tool(&mut d, pi, "list_unread_team_messages", "{\"ack\":true}");
+    check(t, la_ok && contains(la_out.bytes(), b"stale notice A") && contains(la_out.bytes(), b"stale notice B"), f"team: list_unread_team_messages acked both ({la_out})");
+    check(t, spin_until(&mut c, &mut d, t_ack + 1, 10000), "team: parent active turn finishes");
+    // Give the event loop a brief spin to confirm no stale queued turns launch.
+    spin_until(&mut c, &mut d, t_ack + 2, 250);
+    check(t, (d.turns_completed == t_ack + 1) && !d.session_busy(pi), f"team: acked team messages do not trigger follow-up turns (turns={d.turns_completed - t_ack})");
+
+    // Multiple unacked queued team wake messages coalesce into a single follow-up turn.
+    t_coal := d.turns_completed;
+    d.submit_prompt(pi, b"parent busy 2", false);
+    check(t, d.session_busy(pi), "team: parent turn active for coalesce check");
+    (_, _) := tool(&mut d, ci, "send_message", "{\"target\":\"/root\",\"message\":\"batch item 1\",\"wake\":true,\"delivery\":\"queue\"}");
+    (_, _) := tool(&mut d, ci, "send_message", "{\"target\":\"/root\",\"message\":\"batch item 2\",\"wake\":true,\"delivery\":\"queue\"}");
+    (_, _) := tool(&mut d, ci, "send_message", "{\"target\":\"/root\",\"message\":\"batch item 3\",\"wake\":true,\"delivery\":\"queue\"}");
+    check(t, spin_until(&mut c, &mut d, t_coal + 2, 15000), "team: busy turn plus coalesced team turn completed");
+    spin_until(&mut c, &mut d, t_coal + 3, 250);
+    check(t, (d.turns_completed == t_coal + 2) && !d.session_busy(pi), f"team: 3 queued team wakes coalesce into 1 turn, not 3 (turns={d.turns_completed - t_coal})");
+    (_, _) := tool(&mut d, pi, "acknowledge_team_message", "{\"all\":true}");
 
     want := d.turns_completed + 2;
     cmd := new_cmd();

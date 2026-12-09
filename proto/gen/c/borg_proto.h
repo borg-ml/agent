@@ -1540,10 +1540,10 @@ static inline uint16_t borg_render_block_delta_tool_status(BorgRenderBlockDelta 
 static inline void borg_render_block_delta_set_tool_status(BorgRenderBlockDeltaBuilder b, uint16_t v) { borg_wr_u16(b.s, 20u, (uint16_t)((uint16_t)v)); }
 
 /* ---- RenderBlockCommit (kind 67, l1Focused) */
-#define BORG_RENDER_BLOCK_COMMIT_DATA_WORDS 3u
+#define BORG_RENDER_BLOCK_COMMIT_DATA_WORDS 4u
 #define BORG_RENDER_BLOCK_COMMIT_POINTERS 2u
 static inline BorgRenderBlockCommit borg_render_block_commit_root(const BorgMsg *m) { BorgRenderBlockCommit r = {borg_msg_root(m)}; return r; }
-static inline BorgRenderBlockCommitBuilder borg_render_block_commit_init_root(BorgBuilder *b) { BorgRenderBlockCommitBuilder r = {borg_builder_root(b, 3, 2)}; return r; }
+static inline BorgRenderBlockCommitBuilder borg_render_block_commit_init_root(BorgBuilder *b) { BorgRenderBlockCommitBuilder r = {borg_builder_root(b, 4, 2)}; return r; }
 static inline BorgData borg_render_block_commit_session_id(BorgRenderBlockCommit r) { return borg_rd_data(r.s, 0u); }
 static inline void borg_render_block_commit_set_session_id(BorgRenderBlockCommitBuilder b, const uint8_t *p, size_t n) { borg_wr_data(b.s, 0u, p, n); }
 static inline bool borg_render_block_commit_has_session_id(BorgRenderBlockCommit r) { return borg_rd_has(r.s, 0u); }
@@ -1556,6 +1556,8 @@ static inline void borg_render_block_commit_set_turn_id(BorgRenderBlockCommitBui
 static inline BorgRenderBlock borg_render_block_commit_block(BorgRenderBlockCommit r) { BorgRenderBlock x = {borg_rd_struct(r.s, 1u)}; return x; }
 static inline BorgRenderBlockBuilder borg_render_block_commit_init_block(BorgRenderBlockCommitBuilder b) { BorgRenderBlockBuilder x = {borg_wr_struct(b.s, 1u, 1, 1)}; return x; }
 static inline bool borg_render_block_commit_has_block(BorgRenderBlockCommit r) { return borg_rd_has(r.s, 1u); }
+static inline uint64_t borg_render_block_commit_created_at_ms(BorgRenderBlockCommit r) { return (uint64_t)(borg_rd_u64(r.s, 24u)); }
+static inline void borg_render_block_commit_set_created_at_ms(BorgRenderBlockCommitBuilder b, uint64_t v) { borg_wr_u64(b.s, 24u, (uint64_t)((uint64_t)v)); }
 
 /* ---- SnapshotBegin (kind 68, l1Focused) */
 #define BORG_SNAPSHOT_BEGIN_DATA_WORDS 2u
@@ -1573,10 +1575,10 @@ static inline uint64_t borg_snapshot_begin_base_seq(BorgSnapshotBegin r) { retur
 static inline void borg_snapshot_begin_set_base_seq(BorgSnapshotBeginBuilder b, uint64_t v) { borg_wr_u64(b.s, 8u, (uint64_t)((uint64_t)v)); }
 
 /* ---- SnapshotChunk (kind 69, l1Focused) */
-#define BORG_SNAPSHOT_CHUNK_DATA_WORDS 3u
+#define BORG_SNAPSHOT_CHUNK_DATA_WORDS 4u
 #define BORG_SNAPSHOT_CHUNK_POINTERS 2u
 static inline BorgSnapshotChunk borg_snapshot_chunk_root(const BorgMsg *m) { BorgSnapshotChunk r = {borg_msg_root(m)}; return r; }
-static inline BorgSnapshotChunkBuilder borg_snapshot_chunk_init_root(BorgBuilder *b) { BorgSnapshotChunkBuilder r = {borg_builder_root(b, 3, 2)}; return r; }
+static inline BorgSnapshotChunkBuilder borg_snapshot_chunk_init_root(BorgBuilder *b) { BorgSnapshotChunkBuilder r = {borg_builder_root(b, 4, 2)}; return r; }
 static inline BorgData borg_snapshot_chunk_session_id(BorgSnapshotChunk r) { return borg_rd_data(r.s, 0u); }
 static inline void borg_snapshot_chunk_set_session_id(BorgSnapshotChunkBuilder b, const uint8_t *p, size_t n) { borg_wr_data(b.s, 0u, p, n); }
 static inline bool borg_snapshot_chunk_has_session_id(BorgSnapshotChunk r) { return borg_rd_has(r.s, 0u); }
@@ -1591,6 +1593,8 @@ static inline void borg_snapshot_chunk_set_seq(BorgSnapshotChunkBuilder b, uint6
 static inline BorgRenderBlock borg_snapshot_chunk_block(BorgSnapshotChunk r) { BorgRenderBlock x = {borg_rd_struct(r.s, 1u)}; return x; }
 static inline BorgRenderBlockBuilder borg_snapshot_chunk_init_block(BorgSnapshotChunkBuilder b) { BorgRenderBlockBuilder x = {borg_wr_struct(b.s, 1u, 1, 1)}; return x; }
 static inline bool borg_snapshot_chunk_has_block(BorgSnapshotChunk r) { return borg_rd_has(r.s, 1u); }
+static inline uint64_t borg_snapshot_chunk_created_at_ms(BorgSnapshotChunk r) { return (uint64_t)(borg_rd_u64(r.s, 24u)); }
+static inline void borg_snapshot_chunk_set_created_at_ms(BorgSnapshotChunkBuilder b, uint64_t v) { borg_wr_u64(b.s, 24u, (uint64_t)((uint64_t)v)); }
 
 /* ---- SnapshotEnd (kind 70, l1Focused) */
 #define BORG_SNAPSHOT_END_DATA_WORDS 2u

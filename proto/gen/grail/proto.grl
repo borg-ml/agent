@@ -1594,13 +1594,13 @@ fn struct_desc(d: u64) -> StructDesc {
         return sd(3, 3, false, 0, 3);
     }
     if d == 50 {
-        return sd(3, 2, false, 0, 2);
+        return sd(4, 2, false, 0, 2);
     }
     if d == 51 {
         return sd(2, 1, false, 0, 1);
     }
     if d == 52 {
-        return sd(3, 2, false, 0, 2);
+        return sd(4, 2, false, 0, 2);
     }
     if d == 53 {
         return sd(2, 1, false, 0, 1);
@@ -5949,6 +5949,9 @@ impl<a> RenderBlockCommit<a> {
     pub fn block(&self) -> RenderBlock<a> {
         return RenderBlock { s: self.s.read_struct(1) };
     }
+    pub fn created_at_ms(&self) -> u64 {
+        return self.s.read_u64(24);
+    }
 }
 
 pub struct RenderBlockCommitBuilder {
@@ -5957,7 +5960,7 @@ pub struct RenderBlockCommitBuilder {
 
 impl RenderBlockCommitBuilder {
     pub fn init_root(b: &mut Builder) -> Status!RenderBlockCommitBuilder {
-        r := b.root(3, 2)?;
+        r := b.root(4, 2)?;
         return RenderBlockCommitBuilder { s: r };
     }
     pub fn set_session_id(&self, b: &mut Builder, v: &[u8]) -> Status!() {
@@ -5975,6 +5978,9 @@ impl RenderBlockCommitBuilder {
     pub fn init_block(&self, b: &mut Builder) -> Status!RenderBlockBuilder {
         c := self.s.init_struct(b, 1, 1, 1)?;
         return RenderBlockBuilder { s: c };
+    }
+    pub fn set_created_at_ms(&self, b: &mut Builder, v: u64) -> Status!() {
+        return self.s.set_u64(b, 24, v);
     }
 }
 
@@ -6068,6 +6074,9 @@ impl<a> SnapshotChunk<a> {
     pub fn block(&self) -> RenderBlock<a> {
         return RenderBlock { s: self.s.read_struct(1) };
     }
+    pub fn created_at_ms(&self) -> u64 {
+        return self.s.read_u64(24);
+    }
 }
 
 pub struct SnapshotChunkBuilder {
@@ -6076,7 +6085,7 @@ pub struct SnapshotChunkBuilder {
 
 impl SnapshotChunkBuilder {
     pub fn init_root(b: &mut Builder) -> Status!SnapshotChunkBuilder {
-        r := b.root(3, 2)?;
+        r := b.root(4, 2)?;
         return SnapshotChunkBuilder { s: r };
     }
     pub fn set_session_id(&self, b: &mut Builder, v: &[u8]) -> Status!() {
@@ -6097,6 +6106,9 @@ impl SnapshotChunkBuilder {
     pub fn init_block(&self, b: &mut Builder) -> Status!RenderBlockBuilder {
         c := self.s.init_struct(b, 1, 1, 1)?;
         return RenderBlockBuilder { s: c };
+    }
+    pub fn set_created_at_ms(&self, b: &mut Builder, v: u64) -> Status!() {
+        return self.s.set_u64(b, 24, v);
     }
 }
 

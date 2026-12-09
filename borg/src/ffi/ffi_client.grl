@@ -193,7 +193,8 @@ pub @c struct BorgCachedBlock {
     pub block: CPtr,
     pub block_len: u64,
     pub block_id: u64,
-    pub seq: u64
+    pub seq: u64,
+    pub created_ms: u64
 }
 
 // Out-parameter slots: `BorgClient **`, `size_t *` / `uint64_t *`, `uint32_t *`.

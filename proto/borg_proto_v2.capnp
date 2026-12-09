@@ -606,6 +606,7 @@ struct RenderBlockCommit $kind(67) $lane(l1Focused) $direction(daemonToClient) {
   seq @2 :UInt64;
   turnId @3 :UInt64;
   block @4 :RenderBlock;
+  createdAtMs @5 :UInt64;
 }
 
 struct SnapshotBegin $kind(68) $lane(l1Focused) $direction(daemonToClient) {
@@ -622,6 +623,7 @@ struct SnapshotChunk $kind(69) $lane(l1Focused) $direction(daemonToClient) {
   blockId @3 :UInt64;
   seq @4 :UInt64;
   block @5 :RenderBlock;
+  createdAtMs @6 :UInt64;
 }
 
 struct SnapshotEnd $kind(70) $lane(l1Focused) $direction(daemonToClient) {

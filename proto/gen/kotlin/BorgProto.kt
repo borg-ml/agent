@@ -1125,9 +1125,9 @@ object Desc {
     val D_Welcome: StructDesc = StructDesc("Welcome", 3, 3, false, 0)
     val D_SessionSummary: StructDesc = StructDesc("SessionSummary", 3, 5, false, 0)
     val D_RenderBlockDelta: StructDesc = StructDesc("RenderBlockDelta", 3, 3, false, 0)
-    val D_RenderBlockCommit: StructDesc = StructDesc("RenderBlockCommit", 3, 2, false, 0)
+    val D_RenderBlockCommit: StructDesc = StructDesc("RenderBlockCommit", 4, 2, false, 0)
     val D_SnapshotBegin: StructDesc = StructDesc("SnapshotBegin", 2, 1, false, 0)
-    val D_SnapshotChunk: StructDesc = StructDesc("SnapshotChunk", 3, 2, false, 0)
+    val D_SnapshotChunk: StructDesc = StructDesc("SnapshotChunk", 4, 2, false, 0)
     val D_SnapshotEnd: StructDesc = StructDesc("SnapshotEnd", 2, 1, false, 0)
     val D_ResyncRequired: StructDesc = StructDesc("ResyncRequired", 2, 1, false, 0)
     val D_ApprovalRequested: StructDesc = StructDesc("ApprovalRequested", 3, 6, false, 0)
@@ -4338,11 +4338,12 @@ class RenderBlockCommit(val _s: StructReader) {
     val turnId: Long get() = _s.u64(16)
     val hasBlock: Boolean get() = _s.has(1)
     val block: RenderBlock get() = RenderBlock(_s.struct(1))
+    val createdAtMs: Long get() = _s.u64(24)
 }
 
 class RenderBlockCommitBuilder(val _s: StructBuilder) {
     companion object {
-        fun initRoot(b: Builder): RenderBlockCommitBuilder = RenderBlockCommitBuilder(b.root(3, 2))
+        fun initRoot(b: Builder): RenderBlockCommitBuilder = RenderBlockCommitBuilder(b.root(4, 2))
     }
 
     fun finish(): ByteBuffer = _s.b.finish(67)
@@ -4369,6 +4370,10 @@ class RenderBlockCommitBuilder(val _s: StructBuilder) {
     }
     fun initBlock(): RenderBlockBuilder {
         return RenderBlockBuilder(_s.initStruct(1, 1, 1))
+    }
+    fun setCreatedAtMs(v: Long): RenderBlockCommitBuilder {
+        _s.setU64(24, v)
+        return this
     }
 }
 
@@ -4434,11 +4439,12 @@ class SnapshotChunk(val _s: StructReader) {
     val seq: Long get() = _s.u64(16)
     val hasBlock: Boolean get() = _s.has(1)
     val block: RenderBlock get() = RenderBlock(_s.struct(1))
+    val createdAtMs: Long get() = _s.u64(24)
 }
 
 class SnapshotChunkBuilder(val _s: StructBuilder) {
     companion object {
-        fun initRoot(b: Builder): SnapshotChunkBuilder = SnapshotChunkBuilder(b.root(3, 2))
+        fun initRoot(b: Builder): SnapshotChunkBuilder = SnapshotChunkBuilder(b.root(4, 2))
     }
 
     fun finish(): ByteBuffer = _s.b.finish(69)
@@ -4469,6 +4475,10 @@ class SnapshotChunkBuilder(val _s: StructBuilder) {
     }
     fun initBlock(): RenderBlockBuilder {
         return RenderBlockBuilder(_s.initStruct(1, 1, 1))
+    }
+    fun setCreatedAtMs(v: Long): SnapshotChunkBuilder {
+        _s.setU64(24, v)
+        return this
     }
 }
 

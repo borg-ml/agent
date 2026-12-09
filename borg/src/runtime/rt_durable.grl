@@ -1899,7 +1899,8 @@ pub struct JournalBlock {
     pub seq: Seq,
     pub turn: TurnId,
     pub block_id: BlockId,
-    pub block: Block
+    pub block: Block,
+    pub created_ms: u64
 }
 
 fn encode_frame(
@@ -1907,9 +1908,10 @@ fn encode_frame(
     block_id: BlockId,
     seq: Seq,
     turn: TurnId,
-    block: &Block
+    block: &Block,
+    created_ms: u64
 ) -> BorgError!u8[] {
-    match borg_types::encode_commit(session, block_id, seq, turn, block) {
+    match borg_types::encode_commit_at(session, block_id, seq, turn, block, created_ms) {
         frame: u8[] => {
             return frame;
         },
@@ -1927,6 +1929,7 @@ fn decode_frame<a>(frame: &a [u8]) -> BorgError!JournalBlock {
                 turn: TurnId(c.turn_id()),
                 block_id: BlockId(c.block_id()),
                 block: Block::read(&c.block()),
+                created_ms: c.created_at_ms(),
             };
         },
         borg_proto::Status => {
@@ -1943,12 +1946,24 @@ pub fn commit_block(
     block_id: BlockId,
     block: &Block
 ) -> BorgError!Seq {
+    commit_block_at(store, session, turn, block_id, block, 0)
+}
+
+// Commits a canonical block carrying its original wall-clock `created_ms`.
+pub fn commit_block_at(
+    store: &DurableStore,
+    session: &SessionId,
+    turn: TurnId,
+    block_id: BlockId,
+    block: &Block,
+    created_ms: u64
+) -> BorgError!Seq {
     head := store.get_session(session)?.head_seq;
-    frame := encode_frame(session, block_id, head.next(), turn, block)?;
+    frame := encode_frame(session, block_id, head.next(), turn, block, created_ms)?;
     store.append_event(session, EV_RENDER_BLOCK_COMMIT, Some(turn), &frame, false)
 }
 
-// Journal blocks with seq > `after`, each carrying its committed seq.
+// Journal blocks with seq > `after`, each carrying its committed seq and creation timestamp.
 pub fn read_blocks(
     store: &DurableStore,
     session: &SessionId,
@@ -1962,6 +1977,9 @@ pub fn read_blocks(
             if ev.kind == EV_RENDER_BLOCK_COMMIT {
                 mut b := decode_frame(&ev.payload)?;
                 b.seq = ev.seq;
+                if (b.created_ms == 0) && (ev.created_ms > 0) {
+                    b.created_ms = ev.created_ms.u64();
+                }
                 out.push(b);
             }
         }
@@ -1978,7 +1996,7 @@ pub fn encode_snapshot(session: &SessionId, blocks: &JournalBlock[]) -> BorgErro
     put_u32(&mut out, SNAPSHOT_MAGIC.u64());
     put_u32(&mut out, blocks.len());
     for b in blocks {
-        frame := encode_frame(session, b.block_id, b.seq, b.turn, &b.block)?;
+        frame := encode_frame(session, b.block_id, b.seq, b.turn, &b.block, b.created_ms)?;
         put_bytes(&mut out, &frame);
     }
     out

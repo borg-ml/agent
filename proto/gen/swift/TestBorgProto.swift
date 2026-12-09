@@ -525,6 +525,7 @@ func dumpRenderBlockCommit(_ r: RenderBlockCommit) -> String {
     out.append("\"seq\":" + String(r.seq))
     out.append("\"turnId\":" + String(r.turnId))
     out.append("\"block\":" + (r.hasBlock ? dumpRenderBlock(r.block) : "null"))
+    out.append("\"createdAtMs\":" + String(r.createdAtMs))
     return "{" + out.joined(separator: ",") + "}"
 }
 func dumpSnapshotBegin(_ r: SnapshotBegin) -> String {
@@ -543,6 +544,7 @@ func dumpSnapshotChunk(_ r: SnapshotChunk) -> String {
     out.append("\"blockId\":" + String(r.blockId))
     out.append("\"seq\":" + String(r.seq))
     out.append("\"block\":" + (r.hasBlock ? dumpRenderBlock(r.block) : "null"))
+    out.append("\"createdAtMs\":" + String(r.createdAtMs))
     return "{" + out.joined(separator: ",") + "}"
 }
 func dumpSnapshotEnd(_ r: SnapshotEnd) -> String {
@@ -1061,7 +1063,8 @@ let VECTORS: [Vector] = [
                 try s2.setDurationMs(2504437774)
             }
         }
-    }, json: "{\"sessionId\":\"e2072c51769bc0e50a2f54799ec3e80d\",\"blockId\":17293822569603471405,\"seq\":17293822572581402324,\"turnId\":17293822569476937841,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \u{fc}\u{2713}\u{1f680} #655\\n\\\"q\\\"\\\\\",\"collapsed\":true,\"hasDurationMs\":true,\"durationMs\":2504437774}}}"),
+        try r.setCreatedAtMs(17293822570103071209)
+    }, json: "{\"sessionId\":\"e2072c51769bc0e50a2f54799ec3e80d\",\"blockId\":17293822569603471405,\"seq\":17293822572581402324,\"turnId\":17293822569476937841,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \u{fc}\u{2713}\u{1f680} #655\\n\\\"q\\\"\\\\\",\"collapsed\":true,\"hasDurationMs\":true,\"durationMs\":2504437774}},\"createdAtMs\":17293822570103071209}"),
     Vector(name: "SnapshotBegin", kind: 68, build: { b in
         let r = try SnapshotBeginBuilder.initRoot(b)
         try r.setSessionId(hex("01264b7095badf04294e7398bde2072c"))
@@ -1089,7 +1092,8 @@ let VECTORS: [Vector] = [
                 try s2.setLanguage("language \u{fc}\u{2713}\u{1f680} #708\u{a}\"q\"\\")
             }
         }
-    }, json: "{\"sessionId\":\"4f7499bee3082d52779cc1e60b30557a\",\"snapshotId\":3909307619,\"index\":2993008389,\"blockId\":17293822573368618198,\"seq\":17293822572602592770,\"block\":{\"which\":3,\"diffHunk\":{\"path\":\"path \u{fc}\u{2713}\u{1f680} #62\\n\\\"q\\\"\\\\\",\"oldStart\":4081481143,\"oldLines\":3376227605,\"newStart\":3187079286,\"newLines\":3712390290,\"unified\":\"unified \u{fc}\u{2713}\u{1f680} #737\\n\\\"q\\\"\\\\\",\"language\":\"language \u{fc}\u{2713}\u{1f680} #708\\n\\\"q\\\"\\\\\"}}}"),
+        try r.setCreatedAtMs(17293822572937891762)
+    }, json: "{\"sessionId\":\"4f7499bee3082d52779cc1e60b30557a\",\"snapshotId\":3909307619,\"index\":2993008389,\"blockId\":17293822573368618198,\"seq\":17293822572602592770,\"block\":{\"which\":3,\"diffHunk\":{\"path\":\"path \u{fc}\u{2713}\u{1f680} #62\\n\\\"q\\\"\\\\\",\"oldStart\":4081481143,\"oldLines\":3376227605,\"newStart\":3187079286,\"newLines\":3712390290,\"unified\":\"unified \u{fc}\u{2713}\u{1f680} #737\\n\\\"q\\\"\\\\\",\"language\":\"language \u{fc}\u{2713}\u{1f680} #708\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822572937891762}"),
     Vector(name: "SnapshotEnd", kind: 70, build: { b in
         let r = try SnapshotEndBuilder.initRoot(b)
         try r.setSessionId(hex("799ec3e80d32577ca1c6eb10355a7fa4"))
@@ -1238,7 +1242,8 @@ let VECTORS: [Vector] = [
                 try s2.setText("text \u{fc}\u{2713}\u{1f680} #349\u{a}\"q\"\\")
             }
         }
-    }, json: "{\"sessionId\":\"567ba0c5ea0f34597ea3c8ed12375c81\",\"blockId\":17293822571673325914,\"seq\":17293822569530740704,\"turnId\":17293822571156146660,\"block\":{\"which\":0,\"markdown\":{\"text\":\"text \u{fc}\u{2713}\u{1f680} #349\\n\\\"q\\\"\\\\\"}}}"),
+        try r.setCreatedAtMs(17293822570177263409)
+    }, json: "{\"sessionId\":\"567ba0c5ea0f34597ea3c8ed12375c81\",\"blockId\":17293822571673325914,\"seq\":17293822569530740704,\"turnId\":17293822571156146660,\"block\":{\"which\":0,\"markdown\":{\"text\":\"text \u{fc}\u{2713}\u{1f680} #349\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822570177263409}"),
     Vector(name: "RenderBlockCommit.thinking", kind: 67, build: { b in
         let r = try RenderBlockCommitBuilder.initRoot(b)
         try r.setSessionId(hex("0c31567ba0c5ea0f34597ea3c8ed1237"))
@@ -1255,7 +1260,8 @@ let VECTORS: [Vector] = [
                 try s2.setDurationMs(3250721236)
             }
         }
-    }, json: "{\"sessionId\":\"0c31567ba0c5ea0f34597ea3c8ed1237\",\"blockId\":17293822570495377960,\"seq\":17293822571005270123,\"turnId\":17293822570503146361,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \u{fc}\u{2713}\u{1f680} #542\\n\\\"q\\\"\\\\\",\"collapsed\":false,\"hasDurationMs\":true,\"durationMs\":3250721236}}}"),
+        try r.setCreatedAtMs(17293822573109730440)
+    }, json: "{\"sessionId\":\"0c31567ba0c5ea0f34597ea3c8ed1237\",\"blockId\":17293822570495377960,\"seq\":17293822571005270123,\"turnId\":17293822570503146361,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \u{fc}\u{2713}\u{1f680} #542\\n\\\"q\\\"\\\\\",\"collapsed\":false,\"hasDurationMs\":true,\"durationMs\":3250721236}},\"createdAtMs\":17293822573109730440}"),
     Vector(name: "RenderBlockCommit.toolCallCard", kind: 67, build: { b in
         let r = try RenderBlockCommitBuilder.initRoot(b)
         try r.setSessionId(hex("3d6287acd1f61b40658aafd4f91e4368"))
@@ -1277,7 +1283,8 @@ let VECTORS: [Vector] = [
                 try s2.setDurationMs(3462057998)
             }
         }
-    }, json: "{\"sessionId\":\"3d6287acd1f61b40658aafd4f91e4368\",\"blockId\":17293822572284862015,\"seq\":17293822571558648107,\"turnId\":17293822570024328310,\"block\":{\"which\":2,\"toolCallCard\":{\"callId\":\"callId \u{fc}\u{2713}\u{1f680} #413\\n\\\"q\\\"\\\\\",\"toolName\":\"toolName \u{fc}\u{2713}\u{1f680} #686\\n\\\"q\\\"\\\\\",\"status\":4,\"summary\":\"summary \u{fc}\u{2713}\u{1f680} #497\\n\\\"q\\\"\\\\\",\"inputPreview\":null,\"outputPreview\":\"outputPreview \u{fc}\u{2713}\u{1f680} #134\\n\\\"q\\\"\\\\\",\"hasExitCode\":true,\"exitCode\":-840222307,\"hasDurationMs\":true,\"durationMs\":3462057998}}}"),
+        try r.setCreatedAtMs(17293822573252341633)
+    }, json: "{\"sessionId\":\"3d6287acd1f61b40658aafd4f91e4368\",\"blockId\":17293822572284862015,\"seq\":17293822571558648107,\"turnId\":17293822570024328310,\"block\":{\"which\":2,\"toolCallCard\":{\"callId\":\"callId \u{fc}\u{2713}\u{1f680} #413\\n\\\"q\\\"\\\\\",\"toolName\":\"toolName \u{fc}\u{2713}\u{1f680} #686\\n\\\"q\\\"\\\\\",\"status\":4,\"summary\":\"summary \u{fc}\u{2713}\u{1f680} #497\\n\\\"q\\\"\\\\\",\"inputPreview\":null,\"outputPreview\":\"outputPreview \u{fc}\u{2713}\u{1f680} #134\\n\\\"q\\\"\\\\\",\"hasExitCode\":true,\"exitCode\":-840222307,\"hasDurationMs\":true,\"durationMs\":3462057998}},\"createdAtMs\":17293822573252341633}"),
     Vector(name: "RenderBlockCommit.diffHunk", kind: 67, build: { b in
         let r = try RenderBlockCommitBuilder.initRoot(b)
         try r.setSessionId(hex("54799ec3e80d32577ca1c6eb10355a7f"))
@@ -1297,7 +1304,8 @@ let VECTORS: [Vector] = [
                 try s2.setLanguage("language \u{fc}\u{2713}\u{1f680} #633\u{a}\"q\"\\")
             }
         }
-    }, json: "{\"sessionId\":\"54799ec3e80d32577ca1c6eb10355a7f\",\"blockId\":17293822570743096300,\"seq\":17293822572350381808,\"turnId\":17293822570988289664,\"block\":{\"which\":3,\"diffHunk\":{\"path\":\"path \u{fc}\u{2713}\u{1f680} #984\\n\\\"q\\\"\\\\\",\"oldStart\":2938650963,\"oldLines\":4143566365,\"newStart\":4060318765,\"newLines\":2588150762,\"unified\":\"unified \u{fc}\u{2713}\u{1f680} #211\\n\\\"q\\\"\\\\\",\"language\":\"language \u{fc}\u{2713}\u{1f680} #633\\n\\\"q\\\"\\\\\"}}}"),
+        try r.setCreatedAtMs(17293822570078838586)
+    }, json: "{\"sessionId\":\"54799ec3e80d32577ca1c6eb10355a7f\",\"blockId\":17293822570743096300,\"seq\":17293822572350381808,\"turnId\":17293822570988289664,\"block\":{\"which\":3,\"diffHunk\":{\"path\":\"path \u{fc}\u{2713}\u{1f680} #984\\n\\\"q\\\"\\\\\",\"oldStart\":2938650963,\"oldLines\":4143566365,\"newStart\":4060318765,\"newLines\":2588150762,\"unified\":\"unified \u{fc}\u{2713}\u{1f680} #211\\n\\\"q\\\"\\\\\",\"language\":\"language \u{fc}\u{2713}\u{1f680} #633\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822570078838586}"),
     Vector(name: "RenderBlockCommit.imageRef", kind: 67, build: { b in
         let r = try RenderBlockCommitBuilder.initRoot(b)
         try r.setSessionId(hex("1f44698eb3d8fd22476c91b6db00254a"))
@@ -1316,7 +1324,8 @@ let VECTORS: [Vector] = [
                 try s2.setAlt("alt \u{fc}\u{2713}\u{1f680} #772\u{a}\"q\"\\")
             }
         }
-    }, json: "{\"sessionId\":\"1f44698eb3d8fd22476c91b6db00254a\",\"blockId\":17293822573162697301,\"seq\":17293822569687786638,\"turnId\":17293822569669034842,\"block\":{\"which\":4,\"imageRef\":{\"blobId\":\"c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44\",\"mime\":\"mime \u{fc}\u{2713}\u{1f680} #483\\n\\\"q\\\"\\\\\",\"width\":2575948963,\"height\":2868259999,\"byteLen\":17293822572421665629,\"alt\":\"alt \u{fc}\u{2713}\u{1f680} #772\\n\\\"q\\\"\\\\\"}}}"),
+        try r.setCreatedAtMs(17293822569287734354)
+    }, json: "{\"sessionId\":\"1f44698eb3d8fd22476c91b6db00254a\",\"blockId\":17293822573162697301,\"seq\":17293822569687786638,\"turnId\":17293822569669034842,\"block\":{\"which\":4,\"imageRef\":{\"blobId\":\"c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44\",\"mime\":\"mime \u{fc}\u{2713}\u{1f680} #483\\n\\\"q\\\"\\\\\",\"width\":2575948963,\"height\":2868259999,\"byteLen\":17293822572421665629,\"alt\":\"alt \u{fc}\u{2713}\u{1f680} #772\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822569287734354}"),
     Vector(name: "RenderBlockCommit.approvalCard", kind: 67, build: { b in
         let r = try RenderBlockCommitBuilder.initRoot(b)
         try r.setSessionId(hex("7ca1c6eb10355a7fa4c9ee13385d82a7"))
@@ -1338,7 +1347,8 @@ let VECTORS: [Vector] = [
                 try s2.setExpiresAtMs(17293822571288322465)
             }
         }
-    }, json: "{\"sessionId\":\"7ca1c6eb10355a7fa4c9ee13385d82a7\",\"blockId\":17293822571791683426,\"seq\":17293822572903685427,\"turnId\":17293822570393911925,\"block\":{\"which\":5,\"approvalCard\":{\"approvalId\":\"1d42678cb1d6fb20456a8fb4d9fe2348\",\"title\":\"title \u{fc}\u{2713}\u{1f680} #760\\n\\\"q\\\"\\\\\",\"detail\":\"detail \u{fc}\u{2713}\u{1f680} #246\\n\\\"q\\\"\\\\\",\"risk\":3,\"toolName\":\"toolName \u{fc}\u{2713}\u{1f680} #754\\n\\\"q\\\"\\\\\",\"hasDecision\":true,\"decision\":3,\"hasExpiresAtMs\":true,\"expiresAtMs\":17293822571288322465}}}"),
+        try r.setCreatedAtMs(17293822569187002123)
+    }, json: "{\"sessionId\":\"7ca1c6eb10355a7fa4c9ee13385d82a7\",\"blockId\":17293822571791683426,\"seq\":17293822572903685427,\"turnId\":17293822570393911925,\"block\":{\"which\":5,\"approvalCard\":{\"approvalId\":\"1d42678cb1d6fb20456a8fb4d9fe2348\",\"title\":\"title \u{fc}\u{2713}\u{1f680} #760\\n\\\"q\\\"\\\\\",\"detail\":\"detail \u{fc}\u{2713}\u{1f680} #246\\n\\\"q\\\"\\\\\",\"risk\":3,\"toolName\":\"toolName \u{fc}\u{2713}\u{1f680} #754\\n\\\"q\\\"\\\\\",\"hasDecision\":true,\"decision\":3,\"hasExpiresAtMs\":true,\"expiresAtMs\":17293822571288322465}},\"createdAtMs\":17293822569187002123}"),
     Vector(name: "RenderBlockCommit.subagentTree", kind: 67, build: { b in
         let r = try RenderBlockCommitBuilder.initRoot(b)
         try r.setSessionId(hex("0f34597ea3c8ed12375c81a6cbf0153a"))
@@ -1376,7 +1386,8 @@ let VECTORS: [Vector] = [
                 }
             }
         }
-    }, json: "{\"sessionId\":\"0f34597ea3c8ed12375c81a6cbf0153a\",\"blockId\":17293822569381132954,\"seq\":17293822570489872873,\"turnId\":17293822571224096104,\"block\":{\"which\":6,\"subagentTree\":{\"nodes\":[{\"agentId\":\"1f44698eb3d8fd22476c91b6db00254a\",\"parentId\":null,\"name\":\"name \u{fc}\u{2713}\u{1f680} #307\\n\\\"q\\\"\\\\\",\"state\":2,\"summary\":\"summary \u{fc}\u{2713}\u{1f680} #304\\n\\\"q\\\"\\\\\",\"model\":\"model \u{fc}\u{2713}\u{1f680} #852\\n\\\"q\\\"\\\\\"},{\"agentId\":\"d4f91e43688db2d7fc21466b90b5daff\",\"parentId\":null,\"name\":\"name \u{fc}\u{2713}\u{1f680} #676\\n\\\"q\\\"\\\\\",\"state\":1,\"summary\":null,\"model\":null},{\"agentId\":\"52779cc1e60b30557a9fc4e90e33587d\",\"parentId\":\"88add2f71c41668bb0d5fa1f44698eb3\",\"name\":\"name \u{fc}\u{2713}\u{1f680} #774\\n\\\"q\\\"\\\\\",\"state\":8,\"summary\":null,\"model\":\"model \u{fc}\u{2713}\u{1f680} #467\\n\\\"q\\\"\\\\\"}]}}}"),
+        try r.setCreatedAtMs(17293822571280875158)
+    }, json: "{\"sessionId\":\"0f34597ea3c8ed12375c81a6cbf0153a\",\"blockId\":17293822569381132954,\"seq\":17293822570489872873,\"turnId\":17293822571224096104,\"block\":{\"which\":6,\"subagentTree\":{\"nodes\":[{\"agentId\":\"1f44698eb3d8fd22476c91b6db00254a\",\"parentId\":null,\"name\":\"name \u{fc}\u{2713}\u{1f680} #307\\n\\\"q\\\"\\\\\",\"state\":2,\"summary\":\"summary \u{fc}\u{2713}\u{1f680} #304\\n\\\"q\\\"\\\\\",\"model\":\"model \u{fc}\u{2713}\u{1f680} #852\\n\\\"q\\\"\\\\\"},{\"agentId\":\"d4f91e43688db2d7fc21466b90b5daff\",\"parentId\":null,\"name\":\"name \u{fc}\u{2713}\u{1f680} #676\\n\\\"q\\\"\\\\\",\"state\":1,\"summary\":null,\"model\":null},{\"agentId\":\"52779cc1e60b30557a9fc4e90e33587d\",\"parentId\":\"88add2f71c41668bb0d5fa1f44698eb3\",\"name\":\"name \u{fc}\u{2713}\u{1f680} #774\\n\\\"q\\\"\\\\\",\"state\":8,\"summary\":null,\"model\":\"model \u{fc}\u{2713}\u{1f680} #467\\n\\\"q\\\"\\\\\"}]}},\"createdAtMs\":17293822571280875158}"),
     Vector(name: "RenderBlockCommit.undoCheckpoint", kind: 67, build: { b in
         let r = try RenderBlockCommitBuilder.initRoot(b)
         try r.setSessionId(hex("24496e93b8dd02274c7196bbe0052a4f"))
@@ -1394,7 +1405,8 @@ let VECTORS: [Vector] = [
                 try s2.setCanRedo(true)
             }
         }
-    }, json: "{\"sessionId\":\"24496e93b8dd02274c7196bbe0052a4f\",\"blockId\":17293822572262760995,\"seq\":17293822570914287939,\"turnId\":17293822572032137575,\"block\":{\"which\":7,\"undoCheckpoint\":{\"checkpointId\":\"42678cb1d6fb20456a8fb4d9fe23486d\",\"label\":\"label \u{fc}\u{2713}\u{1f680} #275\\n\\\"q\\\"\\\\\",\"createdAtMs\":17293822571779058253,\"filesChanged\":3280606590,\"canRedo\":true}}}"),
+        try r.setCreatedAtMs(17293822571595282506)
+    }, json: "{\"sessionId\":\"24496e93b8dd02274c7196bbe0052a4f\",\"blockId\":17293822572262760995,\"seq\":17293822570914287939,\"turnId\":17293822572032137575,\"block\":{\"which\":7,\"undoCheckpoint\":{\"checkpointId\":\"42678cb1d6fb20456a8fb4d9fe23486d\",\"label\":\"label \u{fc}\u{2713}\u{1f680} #275\\n\\\"q\\\"\\\\\",\"createdAtMs\":17293822571779058253,\"filesChanged\":3280606590,\"canRedo\":true}},\"createdAtMs\":17293822571595282506}"),
     Vector(name: "RenderBlockCommit.dictationStatus", kind: 67, build: { b in
         let r = try RenderBlockCommitBuilder.initRoot(b)
         try r.setSessionId(hex("d1f61b40658aafd4f91e43688db2d7fc"))
@@ -1410,7 +1422,8 @@ let VECTORS: [Vector] = [
                 try s2.setPartialText("partialText \u{fc}\u{2713}\u{1f680} #139\u{a}\"q\"\\")
             }
         }
-    }, json: "{\"sessionId\":\"d1f61b40658aafd4f91e43688db2d7fc\",\"blockId\":17293822571799563619,\"seq\":17293822573299896595,\"turnId\":17293822571473066248,\"block\":{\"which\":8,\"dictationStatus\":{\"state\":3,\"elapsedMs\":4117730641,\"partialText\":\"partialText \u{fc}\u{2713}\u{1f680} #139\\n\\\"q\\\"\\\\\"}}}"),
+        try r.setCreatedAtMs(17293822572350080368)
+    }, json: "{\"sessionId\":\"d1f61b40658aafd4f91e43688db2d7fc\",\"blockId\":17293822571799563619,\"seq\":17293822573299896595,\"turnId\":17293822571473066248,\"block\":{\"which\":8,\"dictationStatus\":{\"state\":3,\"elapsedMs\":4117730641,\"partialText\":\"partialText \u{fc}\u{2713}\u{1f680} #139\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822572350080368}"),
     Vector(name: "RenderBlockCommit.connectionHealth", kind: 67, build: { b in
         let r = try RenderBlockCommitBuilder.initRoot(b)
         try r.setSessionId(hex("8cb1d6fb20456a8fb4d9fe23486d92b7"))
@@ -1427,7 +1440,8 @@ let VECTORS: [Vector] = [
                 try s2.setDetail("detail \u{fc}\u{2713}\u{1f680} #841\u{a}\"q\"\\")
             }
         }
-    }, json: "{\"sessionId\":\"8cb1d6fb20456a8fb4d9fe23486d92b7\",\"blockId\":17293822571155626919,\"seq\":17293822572135671000,\"turnId\":17293822569515775621,\"block\":{\"which\":9,\"connectionHealth\":{\"state\":2,\"rttMs\":2424068932,\"viaRelay\":true,\"detail\":\"detail \u{fc}\u{2713}\u{1f680} #841\\n\\\"q\\\"\\\\\"}}}"),
+        try r.setCreatedAtMs(17293822570907859089)
+    }, json: "{\"sessionId\":\"8cb1d6fb20456a8fb4d9fe23486d92b7\",\"blockId\":17293822571155626919,\"seq\":17293822572135671000,\"turnId\":17293822569515775621,\"block\":{\"which\":9,\"connectionHealth\":{\"state\":2,\"rttMs\":2424068932,\"viaRelay\":true,\"detail\":\"detail \u{fc}\u{2713}\u{1f680} #841\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822570907859089}"),
     Vector(name: "RenderBlockCommit.extensionWidget", kind: 67, build: { b in
         let r = try RenderBlockCommitBuilder.initRoot(b)
         try r.setSessionId(hex("13385d82a7ccf1163b6085aacff4193e"))
@@ -1445,7 +1459,8 @@ let VECTORS: [Vector] = [
                 try s2.setPayload(hex("9abfe4092e53789dc2e7"))
             }
         }
-    }, json: "{\"sessionId\":\"13385d82a7ccf1163b6085aacff4193e\",\"blockId\":17293822572890791918,\"seq\":17293822570508831937,\"turnId\":17293822571370039529,\"block\":{\"which\":10,\"extensionWidget\":{\"extensionId\":\"extensionId \u{fc}\u{2713}\u{1f680} #715\\n\\\"q\\\"\\\\\",\"widgetType\":\"widgetType \u{fc}\u{2713}\u{1f680} #645\\n\\\"q\\\"\\\\\",\"version\":3659609361,\"contentType\":\"contentType \u{fc}\u{2713}\u{1f680} #48\\n\\\"q\\\"\\\\\",\"payload\":\"9abfe4092e53789dc2e7\"}}}"),
+        try r.setCreatedAtMs(17293822571396480052)
+    }, json: "{\"sessionId\":\"13385d82a7ccf1163b6085aacff4193e\",\"blockId\":17293822572890791918,\"seq\":17293822570508831937,\"turnId\":17293822571370039529,\"block\":{\"which\":10,\"extensionWidget\":{\"extensionId\":\"extensionId \u{fc}\u{2713}\u{1f680} #715\\n\\\"q\\\"\\\\\",\"widgetType\":\"widgetType \u{fc}\u{2713}\u{1f680} #645\\n\\\"q\\\"\\\\\",\"version\":3659609361,\"contentType\":\"contentType \u{fc}\u{2713}\u{1f680} #48\\n\\\"q\\\"\\\\\",\"payload\":\"9abfe4092e53789dc2e7\"}},\"createdAtMs\":17293822571396480052}"),
     Vector(name: "RenderBlockCommit.systemNotice", kind: 67, build: { b in
         let r = try RenderBlockCommitBuilder.initRoot(b)
         try r.setSessionId(hex("072c51769bc0e50a2f54799ec3e80d32"))
@@ -1461,7 +1476,8 @@ let VECTORS: [Vector] = [
                 try s2.setCode("code \u{fc}\u{2713}\u{1f680} #462\u{a}\"q\"\\")
             }
         }
-    }, json: "{\"sessionId\":\"072c51769bc0e50a2f54799ec3e80d32\",\"blockId\":17293822573112537936,\"seq\":17293822570035187278,\"turnId\":17293822571169239854,\"block\":{\"which\":11,\"systemNotice\":{\"level\":2,\"text\":\"text \u{fc}\u{2713}\u{1f680} #164\\n\\\"q\\\"\\\\\",\"code\":\"code \u{fc}\u{2713}\u{1f680} #462\\n\\\"q\\\"\\\\\"}}}"),
+        try r.setCreatedAtMs(17293822572183811899)
+    }, json: "{\"sessionId\":\"072c51769bc0e50a2f54799ec3e80d32\",\"blockId\":17293822573112537936,\"seq\":17293822570035187278,\"turnId\":17293822571169239854,\"block\":{\"which\":11,\"systemNotice\":{\"level\":2,\"text\":\"text \u{fc}\u{2713}\u{1f680} #164\\n\\\"q\\\"\\\\\",\"code\":\"code \u{fc}\u{2713}\u{1f680} #462\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822572183811899}"),
 ]
 
 func selfTest() -> Int32 {

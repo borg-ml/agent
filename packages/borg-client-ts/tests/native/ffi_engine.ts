@@ -440,9 +440,9 @@ export class FfiBridge implements BorgNativeBridge {
     const n = deref(count);
     const blocks: BorgNativeCachedBlock[] = [];
     if (n) {
-      const dv = new DataView(copy(deref(arr), n * 32));
+      const dv = new DataView(copy(deref(arr), n * 40));
       for (let i = 0; i < n; i++) {
-        const o = i * 32;
+        const o = i * 40;
         blocks.push({
           blockCapnp: copy(Number(dv.getBigUint64(o, true)), Number(dv.getBigUint64(o + 8, true))),
           blockId: dv.getBigUint64(o + 16, true).toString(),

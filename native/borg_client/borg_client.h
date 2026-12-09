@@ -396,6 +396,7 @@ typedef struct BorgCachedBlock {
     size_t block_len;
     uint64_t block_id;
     uint64_t seq;
+    uint64_t created_ms;
 } BorgCachedBlock;
 
 /* The session's cached RenderBlocks in block_id order (same ownership rule, until the next

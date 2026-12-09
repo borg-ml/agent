@@ -2787,10 +2787,11 @@ fn scroll_perf_kitty_cache_and_lazy_resume(st: &mut Stats) {
     for i in 150 {
         mut msg := "prompt ".bytes().copy();
         tui_term::push_dec(&mut msg, i + 1);
-        cached.push(tui_app::CachedBlock { block_id: i + 1, bytes: encode_cached_user_block(&msg) });
+        cached.push(tui_app::CachedBlock { block_id: i + 1, bytes: encode_cached_user_block(&msg), created_ms: 1700000000000 + (i + 1) * 60000 });
     }
     loaded := lz.hydrate_cached_blocks(cached);
     check(st, "lazy resume hydrates only the initial tail window", (loaded == tui_app::INITIAL_HISTORY_BLOCKS) && (lz.model.items.len() == tui_app::INITIAL_HISTORY_BLOCKS) && (lz.older_blocks.len() == 90));
+    check(st, "resumed tail blocks preserve historical created_ms instead of wall_ms", (lz.model.items[0].at_ms == 1700000000000 + 91 * 60000) && (lz.model.items[lz.model.items.len() - 1].at_ms == 1700000000000 + 150 * 60000));
     mut has_oldest_hist := false;
     for h in &lz.state.composer.history {
         if h == "prompt 1" {
@@ -2806,6 +2807,17 @@ fn scroll_perf_kitty_cache_and_lazy_resume(st: &mut Stats) {
     check(st, "scrolling near top pages in older history and preserves distance from bottom", (lz.model.items.len() == tui_app::INITIAL_HISTORY_BLOCKS + tui_app::HISTORY_PAGE_BLOCKS) && (lz.older_blocks.len() == 30) && (lz.state.viewport.scroll == scroll_before));
     lz.open_find();
     check(st, "open_find loads all remaining older history", (lz.older_blocks.len() == 0) && (lz.model.items.len() == 150));
+    check(st, "older paged-in blocks preserve historical created_ms", lz.model.items[0].at_ms == 1700000000000 + 1 * 60000);
+    // goal.get's authoritative updated_ms overrides a hydrated goal's stale timestamp.
+    mut ga := connected_app(100, 40);
+    mut g_it := tui_widgets::Item::new(.Goal, 77);
+    g_it.text = "ship fixes".bytes().copy();
+    g_it.status = tui_render::GOAL_ACTIVE;
+    g_it.at_ms = 1796828000000;
+    ga.model.items.push(g_it);
+    ga.call_rpc("goal.get", "{}");
+    answer(&mut ga, "goal.get", "{\"goal\":{\"goal_id\":\"01a2592c-8e6f-745f-94f6-cbe70672bd50\",\"objective\":\"ship fixes\",\"status\":\"active\",\"updated_ms\":1796792422000}}");
+    check(st, "goal.get updated_ms replaces stale hydrated goal timestamp", ga.model.items[0].at_ms == 1796792422000);
 }
 
 const USAGE_FETCH_REPLY: string = "{\"lanes\": [{\"lane\": \"claude\", \"label\": \"Claude\", \"strategy\": \"headroom\", \"accounts\": [{\"kind\": \"subscription\", \"name\": \"default\", \"active\": true}, {\"kind\": \"subscription\", \"name\": \"work\", \"active\": false, \"usage\": {\"windows\": [{\"label\": \"5-hour\", \"used_percent\": 90}]}}]}, {\"lane\": \"google\", \"label\": \"Gemini\", \"accounts\": [], \"usage\": {\"windows\": [{\"label\": \"Gemini · Weekly\", \"used_percent\": 47}]}}, {\"lane\": \"mistral-vibe\", \"label\": \"Mistral Vibe\", \"accounts\": [{\"kind\": \"subscription\", \"name\": \"me\", \"active\": true, \"usage\": {\"plan\": \"pro\", \"detail\": \"Mistral Vibe does not publish quota windows\"}}]}], \"report\": {\"lane\": \"claude\", \"label\": \"Claude\", \"billing\": \"subscription\", \"account\": \"default\", \"plan\": \"max\", \"available\": \"available\", \"windows\": [{\"label\": \"5-hour\", \"used_percent\": 38, \"resets_at_ms\": 0}, {\"label\": \"Weekly · Opus\", \"used_percent\": 5, \"resets_at_ms\": 0}], \"banked\": [{\"id\": \"g1\", \"program\": \"cedar_ember\", \"label\": \"Banked reset\", \"resets_left\": 2, \"expires_at_ms\": 0, \"clears\": [\"5-hour\"], \"usable_now\": true, \"reason\": \"\"}], \"banked_count\": 2, \"usable_count\": 2, \"next_expires_at_ms\": 0, \"extra_usage_available\": true, \"detail\": \"\", \"stale\": false, \"stale_error\": \"\", \"last_known_ms\": 0, \"error\": \"\", \"unsupported\": false, \"session\": {\"calls\": 3, \"uncached_input\": 1234567, \"cached_input\": 10, \"cache_write\": 0, \"output\": 42, \"reasoning\": 0, \"processed\": 1234619}}}";

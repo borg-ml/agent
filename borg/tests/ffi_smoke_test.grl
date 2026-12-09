@@ -175,7 +175,7 @@ fn layouts(t: &mut Tally) {
         offset_of<ffi_client::BorgCachedSession>(session_id) == 56,
         "BorgCachedSession.session_id"
     );
-    check(t, size_of<ffi_client::BorgCachedBlock>() == 32, "BorgCachedBlock size");
+    check(t, size_of<ffi_client::BorgCachedBlock>() == 40, "BorgCachedBlock size");
 
     check(t, size_of<ffi_media::BorgBuf>() == 16, "BorgBuf size");
     check(t, size_of<ffi_media::BorgImg>() == 16, "BorgImg size");

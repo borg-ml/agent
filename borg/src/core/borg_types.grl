@@ -787,12 +787,18 @@ impl Block {
 
 // Encodes a finished `RenderBlockCommit` frame payload for `block`.
 pub fn encode_commit(session: &SessionId, block_id: BlockId, seq: Seq, turn: TurnId, block: &Block) -> borg_proto::Status!u8[] {
+    return encode_commit_at(session, block_id, seq, turn, block, 0);
+}
+
+// Encodes a finished `RenderBlockCommit` frame payload carrying its wall-clock `created_at_ms`.
+pub fn encode_commit_at(session: &SessionId, block_id: BlockId, seq: Seq, turn: TurnId, block: &Block, created_at_ms: u64) -> borg_proto::Status!u8[] {
     mut b := borg_proto::Builder::new();
     root := borg_proto::RenderBlockCommitBuilder::init_root(&mut b)?;
     root.set_session_id(&mut b, session.uuid.as_slice())?;
     root.set_block_id(&mut b, block_id.u64())?;
     root.set_seq(&mut b, seq.u64())?;
     root.set_turn_id(&mut b, turn.u64())?;
+    root.set_created_at_ms(&mut b, created_at_ms)?;
     slot := root.init_block(&mut b)?;
     block.write(&mut b, &slot)?;
     b.finish(borg_proto::Kind::RenderBlockCommit.u8().u64())?;

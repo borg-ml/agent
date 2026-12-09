@@ -1282,14 +1282,14 @@ public enum Desc {
         FieldDesc(kind: 1, flags: 1, disc: 65535, slot: 1, minLen: 0, maxLen: 8192, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
         FieldDesc(kind: 3, flags: 1, disc: 65535, slot: 2, minLen: 0, maxLen: 0, fixedLen: 0, maxCount: 0, enumCount: 0, sub: Desc.renderBlock),
     ])
-    public static let renderBlockCommit = StructDesc(name: "RenderBlockCommit", dataWords: 3, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [
+    public static let renderBlockCommit = StructDesc(name: "RenderBlockCommit", dataWords: 4, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [
         FieldDesc(kind: 2, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 0, fixedLen: 16, maxCount: 0, enumCount: 0, sub: nil),
         FieldDesc(kind: 3, flags: 0, disc: 65535, slot: 1, minLen: 0, maxLen: 0, fixedLen: 0, maxCount: 0, enumCount: 0, sub: Desc.renderBlock),
     ])
     public static let snapshotBegin = StructDesc(name: "SnapshotBegin", dataWords: 2, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [
         FieldDesc(kind: 2, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 0, fixedLen: 16, maxCount: 0, enumCount: 0, sub: nil),
     ])
-    public static let snapshotChunk = StructDesc(name: "SnapshotChunk", dataWords: 3, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [
+    public static let snapshotChunk = StructDesc(name: "SnapshotChunk", dataWords: 4, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [
         FieldDesc(kind: 2, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 0, fixedLen: 16, maxCount: 0, enumCount: 0, sub: nil),
         FieldDesc(kind: 3, flags: 0, disc: 65535, slot: 1, minLen: 0, maxLen: 0, fixedLen: 0, maxCount: 0, enumCount: 0, sub: Desc.renderBlock),
     ])
@@ -3969,13 +3969,14 @@ public struct RenderBlockCommit: ProtoStruct {
     public var turnId: UInt64 { _s.u64(16) }
     public var hasBlock: Bool { _s.has(1) }
     public var block: RenderBlock { RenderBlock(_s.child(1)) }
+    public var createdAtMs: UInt64 { _s.u64(24) }
 }
 
 public struct RenderBlockCommitBuilder: ProtoStructBuilder {
     public let _s: StructBuilder
     public init(_ s: StructBuilder) { _s = s }
     public static func initRoot(_ b: MessageBuilder) throws -> RenderBlockCommitBuilder {
-        RenderBlockCommitBuilder(try b.root(dataWords: 3, ptrCount: 2))
+        RenderBlockCommitBuilder(try b.root(dataWords: 4, ptrCount: 2))
     }
     @discardableResult public func setSessionId(_ v: Data) throws -> RenderBlockCommitBuilder {
         try _s.setBlob(0, v)
@@ -3995,6 +3996,10 @@ public struct RenderBlockCommitBuilder: ProtoStructBuilder {
     }
     public func initBlock() throws -> RenderBlockBuilder {
         return RenderBlockBuilder(try _s.initStruct(1, 1, 1))
+    }
+    @discardableResult public func setCreatedAtMs(_ v: UInt64) throws -> RenderBlockCommitBuilder {
+        try _s.setU64(24, v)
+        return self
     }
 }
 
@@ -4055,13 +4060,14 @@ public struct SnapshotChunk: ProtoStruct {
     public var seq: UInt64 { _s.u64(16) }
     public var hasBlock: Bool { _s.has(1) }
     public var block: RenderBlock { RenderBlock(_s.child(1)) }
+    public var createdAtMs: UInt64 { _s.u64(24) }
 }
 
 public struct SnapshotChunkBuilder: ProtoStructBuilder {
     public let _s: StructBuilder
     public init(_ s: StructBuilder) { _s = s }
     public static func initRoot(_ b: MessageBuilder) throws -> SnapshotChunkBuilder {
-        SnapshotChunkBuilder(try b.root(dataWords: 3, ptrCount: 2))
+        SnapshotChunkBuilder(try b.root(dataWords: 4, ptrCount: 2))
     }
     @discardableResult public func setSessionId(_ v: Data) throws -> SnapshotChunkBuilder {
         try _s.setBlob(0, v)
@@ -4085,6 +4091,10 @@ public struct SnapshotChunkBuilder: ProtoStructBuilder {
     }
     public func initBlock() throws -> RenderBlockBuilder {
         return RenderBlockBuilder(try _s.initStruct(1, 1, 1))
+    }
+    @discardableResult public func setCreatedAtMs(_ v: UInt64) throws -> SnapshotChunkBuilder {
+        try _s.setU64(24, v)
+        return self
     }
 }
 

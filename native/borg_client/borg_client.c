@@ -138,7 +138,7 @@ typedef struct {
 } Lane;
 
 typedef struct {
-    uint64_t block_id, seq;
+    uint64_t block_id, seq, created_ms;
     uint8_t *data;
     size_t len;
 } SnapBlock;
@@ -181,11 +181,12 @@ static const char *const SQL[S_COUNT] = {
                       "WHERE excluded.updated_at_ms>=sessions.updated_at_ms",
     [S_SESS_LIST] = "SELECT session_id,last_applied_seq,updated_at_ms,subscribed,state,unread,pending_approvals,"
                     "archived,summary FROM sessions ORDER BY updated_at_ms DESC, session_id",
-    [S_BLOCK_PUT] = "INSERT INTO blocks(session_id,block_id,seq,block) VALUES(?1,?2,?3,?4) "
-                    "ON CONFLICT(session_id,block_id) DO UPDATE SET seq=excluded.seq,block=excluded.block",
+    [S_BLOCK_PUT] = "INSERT INTO blocks(session_id,block_id,seq,block,created_ms) VALUES(?1,?2,?3,?4,?5) "
+                    "ON CONFLICT(session_id,block_id) DO UPDATE SET seq=excluded.seq,block=excluded.block,"
+                    "created_ms=CASE WHEN excluded.created_ms>0 THEN excluded.created_ms ELSE blocks.created_ms END",
     [S_BLOCK_GET] = "SELECT block FROM blocks WHERE session_id=?1 AND block_id=?2",
     [S_BLOCK_DEL_ALL] = "DELETE FROM blocks WHERE session_id=?1",
-    [S_BLOCK_LIST] = "SELECT block_id,seq,block FROM blocks WHERE session_id=?1 ORDER BY block_id",
+    [S_BLOCK_LIST] = "SELECT block_id,seq,block,created_ms FROM blocks WHERE session_id=?1 ORDER BY block_id",
     [S_OB_PUT] = "INSERT OR IGNORE INTO outbox(cmd_id,kind,payload,created_ms,sent_gen) VALUES(?1,?2,?3,?4,?5)",
     [S_OB_NEXT] = "SELECT seq,kind,payload,sent_gen FROM outbox WHERE seq>?1 ORDER BY seq LIMIT 1",
     [S_OB_CLAIM] = "UPDATE outbox SET sent_gen=?2 WHERE seq=?1 AND sent_gen=?3",
@@ -196,7 +197,7 @@ static const char *const SQL[S_COUNT] = {
     [S_META_PUT] = "INSERT OR REPLACE INTO meta(k,v) VALUES(?1,?2)",
 };
 
-#define SCHEMA_VERSION 2
+#define SCHEMA_VERSION 3
 static const char SCHEMA[] =
     "CREATE TABLE IF NOT EXISTS sessions("
     " session_id BLOB PRIMARY KEY NOT NULL,"
@@ -215,6 +216,7 @@ static const char SCHEMA[] =
     " block_id INTEGER NOT NULL,"
     " seq INTEGER NOT NULL,"
     " block BLOB NOT NULL,"
+    " created_ms INTEGER NOT NULL DEFAULT 0,"
     " PRIMARY KEY(session_id, block_id)) WITHOUT ROWID;"
     "CREATE TABLE IF NOT EXISTS outbox("
     " seq INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -224,7 +226,7 @@ static const char SCHEMA[] =
     " created_ms INTEGER NOT NULL,"
     " sent_gen INTEGER NOT NULL DEFAULT 0);"
     "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY NOT NULL, v BLOB) WITHOUT ROWID;"
-    "PRAGMA user_version=2;";
+    "PRAGMA user_version=3;";
 
 struct BorgClient {
     /* configuration */
@@ -420,7 +422,8 @@ static int db_switch_to_memory(BorgClient *c) {
         }
         sqlite3_finalize(q);
     }
-    if (sqlite3_prepare_v2(c->db, "SELECT session_id,block_id,seq,block FROM blocks", -1, &q, NULL) == SQLITE_OK) {
+    if (sqlite3_prepare_v2(c->db, "SELECT session_id,block_id,seq,block,created_ms FROM blocks", -1, &q, NULL) ==
+        SQLITE_OK) {
         while (sqlite3_step(q) == SQLITE_ROW) {
             sqlite3_stmt *ins = nst[S_BLOCK_PUT];
             sqlite3_reset(ins);
@@ -430,6 +433,7 @@ static int db_switch_to_memory(BorgClient *c) {
             sqlite3_bind_int64(ins, 3, sqlite3_column_int64(q, 2));
             const void *bb = sqlite3_column_blob(q, 3);
             sqlite3_bind_blob(ins, 4, bb ? bb : "", sqlite3_column_bytes(q, 3), SQLITE_TRANSIENT);
+            sqlite3_bind_int64(ins, 5, sqlite3_column_int64(q, 4));
             sqlite3_step(ins);
             sqlite3_reset(ins);
         }
@@ -507,12 +511,14 @@ static int mut_end(BorgClient *c, int rc) {
 
 static void bind_id(sqlite3_stmt *s, int idx, const uint8_t *id) { sqlite3_bind_blob(s, idx, id, 16, SQLITE_TRANSIENT); }
 
-static int block_put(BorgClient *c, const uint8_t *sid, uint64_t block_id, uint64_t seq, const uint8_t *b, size_t n) {
+static int block_put(BorgClient *c, const uint8_t *sid, uint64_t block_id, uint64_t seq, const uint8_t *b, size_t n,
+                     uint64_t created_ms) {
     sqlite3_stmt *s = stmt(c, S_BLOCK_PUT);
     bind_id(s, 1, sid);
     sqlite3_bind_int64(s, 2, (sqlite3_int64)block_id);
     sqlite3_bind_int64(s, 3, (sqlite3_int64)seq);
     sqlite3_bind_blob(s, 4, b, (int)n, SQLITE_STATIC);
+    sqlite3_bind_int64(s, 5, (sqlite3_int64)created_ms);
     return step_done(s);
 }
 
@@ -1378,6 +1384,7 @@ static int on_snapshot_chunk(BorgClient *c, const BorgMsg *m) {
     s->snap_next++;
     b->block_id = borg_snapshot_chunk_block_id(r);
     b->seq = borg_snapshot_chunk_seq(r);
+    b->created_ms = borg_snapshot_chunk_created_at_ms(r);
     s->snap_bytes += b->len;
     if (s->snap_bytes > c->snap_max) return snapshot_failed(c, s);
     return BORG_CLIENT_OK;
@@ -1400,7 +1407,8 @@ static int on_snapshot_end(BorgClient *c, const BorgMsg *m) {
             rc = step_done(st);
         }
         for (uint32_t i = 0; !rc && i < s->snap_count; i++)
-            rc = block_put(c, s->id, s->snap[i].block_id, s->snap[i].seq, s->snap[i].data, s->snap[i].len);
+            rc = block_put(c, s->id, s->snap[i].block_id, s->snap[i].seq, s->snap[i].data, s->snap[i].len,
+                           s->snap[i].created_ms);
         if (!rc) rc = seq_write(c, s->id, last);
         rc = mut_end(c, rc);
         if (!rc) break;
@@ -1505,10 +1513,11 @@ static int on_live(BorgClient *c, uint8_t kind, const BorgMsg *m, const uint8_t 
     else
         rc = delta_block(c, s->id, d, &blk, &blen);
     if (rc == BORG_CLIENT_ERR_NOMEM) return rc;
+    uint64_t created_ms = commit ? borg_render_block_commit_created_at_ms(cm) : 0;
     if (!rc) {
         for (int attempt = 0; attempt < 2; attempt++) {
             rc = mut_begin(c);
-            if (!rc && blk) rc = block_put(c, s->id, block_id, seq, blk, blen);
+            if (!rc && blk) rc = block_put(c, s->id, block_id, seq, blk, blen, created_ms);
             if (!rc) rc = seq_write(c, s->id, seq);
             rc = mut_end(c, rc);
             if (!rc || attempt != 0 || db_switch_to_memory(c) != BORG_CLIENT_OK) break;
@@ -2517,6 +2526,7 @@ int borg_client_cached_blocks(BorgClient *c, const uint8_t *session_id, const Bo
         e->block_id = (uint64_t)sqlite3_column_int64(s, 0);
         e->seq = (uint64_t)sqlite3_column_int64(s, 1);
         e->block_len = (size_t)sqlite3_column_bytes(s, 2);
+        e->created_ms = (uint64_t)sqlite3_column_int64(s, 3);
         size_t off = blob_add(&data, &dlen, &dcap, sqlite3_column_blob(s, 2), e->block_len);
         if (off == SIZE_MAX) break;
         e->block = (const uint8_t *)(uintptr_t)off;
@@ -2621,6 +2631,12 @@ static int db_open(BorgClient *c, const char *path) {
     if (version != SCHEMA_VERSION) {
         if (db_exec(c, "BEGIN IMMEDIATE")) return BORG_CLIENT_ERR_DB;
         int vrc = db_read_user_version(c->db, &version);
+        if (!vrc && version == 2) {
+            vrc = db_exec(c, "ALTER TABLE blocks ADD COLUMN created_ms INTEGER NOT NULL DEFAULT 0;"
+                             "UPDATE sessions SET last_applied_seq=0;"
+                             "PRAGMA user_version=3;");
+            if (!vrc) version = SCHEMA_VERSION;
+        }
         /* A cache from another wire format is disposable: start clean. */
         if (!vrc && version != 0 && version != SCHEMA_VERSION)
             vrc = db_exec(c, "DROP TABLE IF EXISTS sessions; DROP TABLE IF EXISTS blocks; DROP TABLE IF EXISTS outbox;"

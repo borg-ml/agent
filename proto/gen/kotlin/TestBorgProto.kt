@@ -480,6 +480,7 @@ fun dumpRenderBlockCommit(r: RenderBlockCommit): String {
     out.add("\"seq\":" + java.lang.Long.toUnsignedString(r.seq))
     out.add("\"turnId\":" + java.lang.Long.toUnsignedString(r.turnId))
     out.add("\"block\":" + (if (r.hasBlock) dumpRenderBlock(r.block) else "null"))
+    out.add("\"createdAtMs\":" + java.lang.Long.toUnsignedString(r.createdAtMs))
     return "{" + out.joinToString(",") + "}"
 }
 fun dumpSnapshotBegin(r: SnapshotBegin): String {
@@ -498,6 +499,7 @@ fun dumpSnapshotChunk(r: SnapshotChunk): String {
     out.add("\"blockId\":" + java.lang.Long.toUnsignedString(r.blockId))
     out.add("\"seq\":" + java.lang.Long.toUnsignedString(r.seq))
     out.add("\"block\":" + (if (r.hasBlock) dumpRenderBlock(r.block) else "null"))
+    out.add("\"createdAtMs\":" + java.lang.Long.toUnsignedString(r.createdAtMs))
     return "{" + out.joinToString(",") + "}"
 }
 fun dumpSnapshotEnd(r: SnapshotEnd): String {
@@ -955,6 +957,7 @@ fun build34(b: Builder) {
             s2.setDurationMs(2504437774L)
         }
     }
+    r.setCreatedAtMs((-1152921503606480407L))
 }
 fun build35(b: Builder) {
     val r = SnapshotBeginBuilder.initRoot(b)
@@ -983,6 +986,7 @@ fun build36(b: Builder) {
             s2.setLanguage("language \u00fc\u2713\ud83d\ude80 #708\n\"q\"\\")
         }
     }
+    r.setCreatedAtMs((-1152921500771659854L))
 }
 fun build37(b: Builder) {
     val r = SnapshotEndBuilder.initRoot(b)
@@ -1132,6 +1136,7 @@ fun build49(b: Builder) {
             s2.setText("text \u00fc\u2713\ud83d\ude80 #349\n\"q\"\\")
         }
     }
+    r.setCreatedAtMs((-1152921503532288207L))
 }
 fun build50(b: Builder) {
     val r = RenderBlockCommitBuilder.initRoot(b)
@@ -1149,6 +1154,7 @@ fun build50(b: Builder) {
             s2.setDurationMs(3250721236L)
         }
     }
+    r.setCreatedAtMs((-1152921500599821176L))
 }
 fun build51(b: Builder) {
     val r = RenderBlockCommitBuilder.initRoot(b)
@@ -1171,6 +1177,7 @@ fun build51(b: Builder) {
             s2.setDurationMs(3462057998L)
         }
     }
+    r.setCreatedAtMs((-1152921500457209983L))
 }
 fun build52(b: Builder) {
     val r = RenderBlockCommitBuilder.initRoot(b)
@@ -1191,6 +1198,7 @@ fun build52(b: Builder) {
             s2.setLanguage("language \u00fc\u2713\ud83d\ude80 #633\n\"q\"\\")
         }
     }
+    r.setCreatedAtMs((-1152921503630713030L))
 }
 fun build53(b: Builder) {
     val r = RenderBlockCommitBuilder.initRoot(b)
@@ -1210,6 +1218,7 @@ fun build53(b: Builder) {
             s2.setAlt("alt \u00fc\u2713\ud83d\ude80 #772\n\"q\"\\")
         }
     }
+    r.setCreatedAtMs((-1152921504421817262L))
 }
 fun build54(b: Builder) {
     val r = RenderBlockCommitBuilder.initRoot(b)
@@ -1232,6 +1241,7 @@ fun build54(b: Builder) {
             s2.setExpiresAtMs((-1152921502421229151L))
         }
     }
+    r.setCreatedAtMs((-1152921504522549493L))
 }
 fun build55(b: Builder) {
     val r = RenderBlockCommitBuilder.initRoot(b)
@@ -1270,6 +1280,7 @@ fun build55(b: Builder) {
             }
         }
     }
+    r.setCreatedAtMs((-1152921502428676458L))
 }
 fun build56(b: Builder) {
     val r = RenderBlockCommitBuilder.initRoot(b)
@@ -1288,6 +1299,7 @@ fun build56(b: Builder) {
             s2.setCanRedo(true)
         }
     }
+    r.setCreatedAtMs((-1152921502114269110L))
 }
 fun build57(b: Builder) {
     val r = RenderBlockCommitBuilder.initRoot(b)
@@ -1304,6 +1316,7 @@ fun build57(b: Builder) {
             s2.setPartialText("partialText \u00fc\u2713\ud83d\ude80 #139\n\"q\"\\")
         }
     }
+    r.setCreatedAtMs((-1152921501359471248L))
 }
 fun build58(b: Builder) {
     val r = RenderBlockCommitBuilder.initRoot(b)
@@ -1321,6 +1334,7 @@ fun build58(b: Builder) {
             s2.setDetail("detail \u00fc\u2713\ud83d\ude80 #841\n\"q\"\\")
         }
     }
+    r.setCreatedAtMs((-1152921502801692527L))
 }
 fun build59(b: Builder) {
     val r = RenderBlockCommitBuilder.initRoot(b)
@@ -1339,6 +1353,7 @@ fun build59(b: Builder) {
             s2.setPayload(hex("9abfe4092e53789dc2e7"))
         }
     }
+    r.setCreatedAtMs((-1152921502313071564L))
 }
 fun build60(b: Builder) {
     val r = RenderBlockCommitBuilder.initRoot(b)
@@ -1355,6 +1370,7 @@ fun build60(b: Builder) {
             s2.setCode("code \u00fc\u2713\ud83d\ude80 #462\n\"q\"\\")
         }
     }
+    r.setCreatedAtMs((-1152921501525739717L))
 }
 val VECTORS: List<Vec> = listOf(
     Vec("Hello", 1, ::build0, "{\"protoMin\":2,\"protoMax\":2,\"platform\":4,\"clientVersion\":\"clientVersion \u00fc\u2713\ud83d\ude80 #435\\n\\\"q\\\"\\\\\",\"renderCaps\":3973482257,\"deviceName\":\"deviceName \u00fc\u2713\ud83d\ude80 #366\\n\\\"q\\\"\\\\\",\"resumeToken\":\"e0052a4f7499bee3082d52779cc1e60b30557a\",\"hasLastEventSeq\":true,\"lastEventSeq\":17293822570244988367}"),
@@ -1391,9 +1407,9 @@ val VECTORS: List<Vec> = listOf(
     Vec("Welcome", 64, ::build31, "{\"protoVersion\":47544,\"serverVersion\":\"serverVersion \u00fc\u2713\ud83d\ude80 #314\\n\\\"q\\\"\\\\\",\"hostId\":\"44698eb3d8fd22476c91b6db00254a6f\",\"daemonEpoch\":17293822572452974125,\"heartbeatMs\":15000,\"initialCreditBytes\":2381676251,\"renderCaps\":3887434109,\"resumeToken\":\"30557a9fc4e90e33587d\"}"),
     Vec("SessionSummary", 65, ::build32, "{\"sessionId\":\"c5ea0f34597ea3c8ed12375c81a6cbf0\",\"title\":\"title \u00fc\u2713\ud83d\ude80 #503\\n\\\"q\\\"\\\\\",\"state\":8,\"updatedAtMs\":17293822571873379055,\"unread\":3054686339,\"pendingApprovals\":63528,\"archived\":true,\"preview\":null,\"cwd\":\"cwd \u00fc\u2713\ud83d\ude80 #398\\n\\\"q\\\"\\\\\",\"model\":null}"),
     Vec("RenderBlockDelta", 66, ::build33, "{\"sessionId\":\"f0153a5f84a9cef3183d6287acd1f61b\",\"blockId\":17293822572874351650,\"seq\":17293822572096888785,\"op\":3,\"text\":null,\"block\":{\"which\":10,\"extensionWidget\":{\"extensionId\":\"extensionId \u00fc\u2713\ud83d\ude80 #950\\n\\\"q\\\"\\\\\",\"widgetType\":\"widgetType \u00fc\u2713\ud83d\ude80 #351\\n\\\"q\\\"\\\\\",\"version\":4269881126,\"contentType\":\"contentType \u00fc\u2713\ud83d\ude80 #192\\n\\\"q\\\"\\\\\",\"payload\":\"3f6489aed3f81d42678cb1\"}},\"hasToolStatus\":true,\"toolStatus\":1}"),
-    Vec("RenderBlockCommit", 67, ::build34, "{\"sessionId\":\"e2072c51769bc0e50a2f54799ec3e80d\",\"blockId\":17293822569603471405,\"seq\":17293822572581402324,\"turnId\":17293822569476937841,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \u00fc\u2713\ud83d\ude80 #655\\n\\\"q\\\"\\\\\",\"collapsed\":true,\"hasDurationMs\":true,\"durationMs\":2504437774}}}"),
+    Vec("RenderBlockCommit", 67, ::build34, "{\"sessionId\":\"e2072c51769bc0e50a2f54799ec3e80d\",\"blockId\":17293822569603471405,\"seq\":17293822572581402324,\"turnId\":17293822569476937841,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \u00fc\u2713\ud83d\ude80 #655\\n\\\"q\\\"\\\\\",\"collapsed\":true,\"hasDurationMs\":true,\"durationMs\":2504437774}},\"createdAtMs\":17293822570103071209}"),
     Vec("SnapshotBegin", 68, ::build35, "{\"sessionId\":\"01264b7095badf04294e7398bde2072c\",\"snapshotId\":3557402233,\"blockCount\":2515437111,\"baseSeq\":17293822570712884333}"),
-    Vec("SnapshotChunk", 69, ::build36, "{\"sessionId\":\"4f7499bee3082d52779cc1e60b30557a\",\"snapshotId\":3909307619,\"index\":2993008389,\"blockId\":17293822573368618198,\"seq\":17293822572602592770,\"block\":{\"which\":3,\"diffHunk\":{\"path\":\"path \u00fc\u2713\ud83d\ude80 #62\\n\\\"q\\\"\\\\\",\"oldStart\":4081481143,\"oldLines\":3376227605,\"newStart\":3187079286,\"newLines\":3712390290,\"unified\":\"unified \u00fc\u2713\ud83d\ude80 #737\\n\\\"q\\\"\\\\\",\"language\":\"language \u00fc\u2713\ud83d\ude80 #708\\n\\\"q\\\"\\\\\"}}}"),
+    Vec("SnapshotChunk", 69, ::build36, "{\"sessionId\":\"4f7499bee3082d52779cc1e60b30557a\",\"snapshotId\":3909307619,\"index\":2993008389,\"blockId\":17293822573368618198,\"seq\":17293822572602592770,\"block\":{\"which\":3,\"diffHunk\":{\"path\":\"path \u00fc\u2713\ud83d\ude80 #62\\n\\\"q\\\"\\\\\",\"oldStart\":4081481143,\"oldLines\":3376227605,\"newStart\":3187079286,\"newLines\":3712390290,\"unified\":\"unified \u00fc\u2713\ud83d\ude80 #737\\n\\\"q\\\"\\\\\",\"language\":\"language \u00fc\u2713\ud83d\ude80 #708\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822572937891762}"),
     Vec("SnapshotEnd", 70, ::build37, "{\"sessionId\":\"799ec3e80d32577ca1c6eb10355a7fa4\",\"snapshotId\":3747639382,\"lastSeq\":17293822570902304682}"),
     Vec("ResyncRequired", 71, ::build38, "{\"reason\":1,\"lastGoodSeq\":17293822573158656298,\"sessionId\":\"d3f81d42678cb1d6fb20456a8fb4d9fe\"}"),
     Vec("ApprovalRequested", 72, ::build39, "{\"sessionId\":\"365b80a5caef14395e83a8cdf2173c61\",\"approvalId\":\"bee3082d52779cc1e60b30557a9fc4e9\",\"turnId\":17293822570223922209,\"title\":\"title \u00fc\u2713\ud83d\ude80 #673\\n\\\"q\\\"\\\\\",\"detail\":\"detail \u00fc\u2713\ud83d\ude80 #580\\n\\\"q\\\"\\\\\",\"risk\":3,\"confirmationToken\":\"456a8fb4d9fe23486d92b7dc01264b7095badf04294e73\",\"expiresAtMs\":17293822572936350984,\"toolName\":null}"),
@@ -1406,18 +1422,18 @@ val VECTORS: List<Vec> = listOf(
     Vec("Pong", 79, ::build46, "{\"nonce\":17293822569987347580,\"echoSentAtMs\":17293822571320035863,\"serverTimeMs\":17293822569818894588}"),
     Vec("ProtocolError", 80, ::build47, "{\"code\":4,\"fatal\":true,\"message\":\"message \u00fc\u2713\ud83d\ude80 #313\\n\\\"q\\\"\\\\\",\"hasOffendingKind\":true,\"offendingKind\":221,\"clientCmdId\":null}"),
     Vec("SearchResults", 81, ::build48, "{\"requestId\":\"e90e33587da2c7ec11365b80a5caef14\",\"hits\":[{\"sessionId\":\"abd0f51a3f6489aed3f81d42678cb1d6\",\"title\":\"title \u00fc\u2713\ud83d\ude80 #894\\n\\\"q\\\"\\\\\",\"snippet\":\"snippet \u00fc\u2713\ud83d\ude80 #897\\n\\\"q\\\"\\\\\",\"updatedAtMs\":17293822570739086960,\"score\":3024116104},{\"sessionId\":\"769bc0e50a2f54799ec3e80d32577ca1\",\"title\":\"title \u00fc\u2713\ud83d\ude80 #116\\n\\\"q\\\"\\\\\",\"snippet\":\"snippet \u00fc\u2713\ud83d\ude80 #465\\n\\\"q\\\"\\\\\",\"updatedAtMs\":17293822570786531618,\"score\":2942969328}],\"total\":2538441313}"),
-    Vec("RenderBlockCommit.markdown", 67, ::build49, "{\"sessionId\":\"567ba0c5ea0f34597ea3c8ed12375c81\",\"blockId\":17293822571673325914,\"seq\":17293822569530740704,\"turnId\":17293822571156146660,\"block\":{\"which\":0,\"markdown\":{\"text\":\"text \u00fc\u2713\ud83d\ude80 #349\\n\\\"q\\\"\\\\\"}}}"),
-    Vec("RenderBlockCommit.thinking", 67, ::build50, "{\"sessionId\":\"0c31567ba0c5ea0f34597ea3c8ed1237\",\"blockId\":17293822570495377960,\"seq\":17293822571005270123,\"turnId\":17293822570503146361,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \u00fc\u2713\ud83d\ude80 #542\\n\\\"q\\\"\\\\\",\"collapsed\":false,\"hasDurationMs\":true,\"durationMs\":3250721236}}}"),
-    Vec("RenderBlockCommit.toolCallCard", 67, ::build51, "{\"sessionId\":\"3d6287acd1f61b40658aafd4f91e4368\",\"blockId\":17293822572284862015,\"seq\":17293822571558648107,\"turnId\":17293822570024328310,\"block\":{\"which\":2,\"toolCallCard\":{\"callId\":\"callId \u00fc\u2713\ud83d\ude80 #413\\n\\\"q\\\"\\\\\",\"toolName\":\"toolName \u00fc\u2713\ud83d\ude80 #686\\n\\\"q\\\"\\\\\",\"status\":4,\"summary\":\"summary \u00fc\u2713\ud83d\ude80 #497\\n\\\"q\\\"\\\\\",\"inputPreview\":null,\"outputPreview\":\"outputPreview \u00fc\u2713\ud83d\ude80 #134\\n\\\"q\\\"\\\\\",\"hasExitCode\":true,\"exitCode\":-840222307,\"hasDurationMs\":true,\"durationMs\":3462057998}}}"),
-    Vec("RenderBlockCommit.diffHunk", 67, ::build52, "{\"sessionId\":\"54799ec3e80d32577ca1c6eb10355a7f\",\"blockId\":17293822570743096300,\"seq\":17293822572350381808,\"turnId\":17293822570988289664,\"block\":{\"which\":3,\"diffHunk\":{\"path\":\"path \u00fc\u2713\ud83d\ude80 #984\\n\\\"q\\\"\\\\\",\"oldStart\":2938650963,\"oldLines\":4143566365,\"newStart\":4060318765,\"newLines\":2588150762,\"unified\":\"unified \u00fc\u2713\ud83d\ude80 #211\\n\\\"q\\\"\\\\\",\"language\":\"language \u00fc\u2713\ud83d\ude80 #633\\n\\\"q\\\"\\\\\"}}}"),
-    Vec("RenderBlockCommit.imageRef", 67, ::build53, "{\"sessionId\":\"1f44698eb3d8fd22476c91b6db00254a\",\"blockId\":17293822573162697301,\"seq\":17293822569687786638,\"turnId\":17293822569669034842,\"block\":{\"which\":4,\"imageRef\":{\"blobId\":\"c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44\",\"mime\":\"mime \u00fc\u2713\ud83d\ude80 #483\\n\\\"q\\\"\\\\\",\"width\":2575948963,\"height\":2868259999,\"byteLen\":17293822572421665629,\"alt\":\"alt \u00fc\u2713\ud83d\ude80 #772\\n\\\"q\\\"\\\\\"}}}"),
-    Vec("RenderBlockCommit.approvalCard", 67, ::build54, "{\"sessionId\":\"7ca1c6eb10355a7fa4c9ee13385d82a7\",\"blockId\":17293822571791683426,\"seq\":17293822572903685427,\"turnId\":17293822570393911925,\"block\":{\"which\":5,\"approvalCard\":{\"approvalId\":\"1d42678cb1d6fb20456a8fb4d9fe2348\",\"title\":\"title \u00fc\u2713\ud83d\ude80 #760\\n\\\"q\\\"\\\\\",\"detail\":\"detail \u00fc\u2713\ud83d\ude80 #246\\n\\\"q\\\"\\\\\",\"risk\":3,\"toolName\":\"toolName \u00fc\u2713\ud83d\ude80 #754\\n\\\"q\\\"\\\\\",\"hasDecision\":true,\"decision\":3,\"hasExpiresAtMs\":true,\"expiresAtMs\":17293822571288322465}}}"),
-    Vec("RenderBlockCommit.subagentTree", 67, ::build55, "{\"sessionId\":\"0f34597ea3c8ed12375c81a6cbf0153a\",\"blockId\":17293822569381132954,\"seq\":17293822570489872873,\"turnId\":17293822571224096104,\"block\":{\"which\":6,\"subagentTree\":{\"nodes\":[{\"agentId\":\"1f44698eb3d8fd22476c91b6db00254a\",\"parentId\":null,\"name\":\"name \u00fc\u2713\ud83d\ude80 #307\\n\\\"q\\\"\\\\\",\"state\":2,\"summary\":\"summary \u00fc\u2713\ud83d\ude80 #304\\n\\\"q\\\"\\\\\",\"model\":\"model \u00fc\u2713\ud83d\ude80 #852\\n\\\"q\\\"\\\\\"},{\"agentId\":\"d4f91e43688db2d7fc21466b90b5daff\",\"parentId\":null,\"name\":\"name \u00fc\u2713\ud83d\ude80 #676\\n\\\"q\\\"\\\\\",\"state\":1,\"summary\":null,\"model\":null},{\"agentId\":\"52779cc1e60b30557a9fc4e90e33587d\",\"parentId\":\"88add2f71c41668bb0d5fa1f44698eb3\",\"name\":\"name \u00fc\u2713\ud83d\ude80 #774\\n\\\"q\\\"\\\\\",\"state\":8,\"summary\":null,\"model\":\"model \u00fc\u2713\ud83d\ude80 #467\\n\\\"q\\\"\\\\\"}]}}}"),
-    Vec("RenderBlockCommit.undoCheckpoint", 67, ::build56, "{\"sessionId\":\"24496e93b8dd02274c7196bbe0052a4f\",\"blockId\":17293822572262760995,\"seq\":17293822570914287939,\"turnId\":17293822572032137575,\"block\":{\"which\":7,\"undoCheckpoint\":{\"checkpointId\":\"42678cb1d6fb20456a8fb4d9fe23486d\",\"label\":\"label \u00fc\u2713\ud83d\ude80 #275\\n\\\"q\\\"\\\\\",\"createdAtMs\":17293822571779058253,\"filesChanged\":3280606590,\"canRedo\":true}}}"),
-    Vec("RenderBlockCommit.dictationStatus", 67, ::build57, "{\"sessionId\":\"d1f61b40658aafd4f91e43688db2d7fc\",\"blockId\":17293822571799563619,\"seq\":17293822573299896595,\"turnId\":17293822571473066248,\"block\":{\"which\":8,\"dictationStatus\":{\"state\":3,\"elapsedMs\":4117730641,\"partialText\":\"partialText \u00fc\u2713\ud83d\ude80 #139\\n\\\"q\\\"\\\\\"}}}"),
-    Vec("RenderBlockCommit.connectionHealth", 67, ::build58, "{\"sessionId\":\"8cb1d6fb20456a8fb4d9fe23486d92b7\",\"blockId\":17293822571155626919,\"seq\":17293822572135671000,\"turnId\":17293822569515775621,\"block\":{\"which\":9,\"connectionHealth\":{\"state\":2,\"rttMs\":2424068932,\"viaRelay\":true,\"detail\":\"detail \u00fc\u2713\ud83d\ude80 #841\\n\\\"q\\\"\\\\\"}}}"),
-    Vec("RenderBlockCommit.extensionWidget", 67, ::build59, "{\"sessionId\":\"13385d82a7ccf1163b6085aacff4193e\",\"blockId\":17293822572890791918,\"seq\":17293822570508831937,\"turnId\":17293822571370039529,\"block\":{\"which\":10,\"extensionWidget\":{\"extensionId\":\"extensionId \u00fc\u2713\ud83d\ude80 #715\\n\\\"q\\\"\\\\\",\"widgetType\":\"widgetType \u00fc\u2713\ud83d\ude80 #645\\n\\\"q\\\"\\\\\",\"version\":3659609361,\"contentType\":\"contentType \u00fc\u2713\ud83d\ude80 #48\\n\\\"q\\\"\\\\\",\"payload\":\"9abfe4092e53789dc2e7\"}}}"),
-    Vec("RenderBlockCommit.systemNotice", 67, ::build60, "{\"sessionId\":\"072c51769bc0e50a2f54799ec3e80d32\",\"blockId\":17293822573112537936,\"seq\":17293822570035187278,\"turnId\":17293822571169239854,\"block\":{\"which\":11,\"systemNotice\":{\"level\":2,\"text\":\"text \u00fc\u2713\ud83d\ude80 #164\\n\\\"q\\\"\\\\\",\"code\":\"code \u00fc\u2713\ud83d\ude80 #462\\n\\\"q\\\"\\\\\"}}}"),
+    Vec("RenderBlockCommit.markdown", 67, ::build49, "{\"sessionId\":\"567ba0c5ea0f34597ea3c8ed12375c81\",\"blockId\":17293822571673325914,\"seq\":17293822569530740704,\"turnId\":17293822571156146660,\"block\":{\"which\":0,\"markdown\":{\"text\":\"text \u00fc\u2713\ud83d\ude80 #349\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822570177263409}"),
+    Vec("RenderBlockCommit.thinking", 67, ::build50, "{\"sessionId\":\"0c31567ba0c5ea0f34597ea3c8ed1237\",\"blockId\":17293822570495377960,\"seq\":17293822571005270123,\"turnId\":17293822570503146361,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \u00fc\u2713\ud83d\ude80 #542\\n\\\"q\\\"\\\\\",\"collapsed\":false,\"hasDurationMs\":true,\"durationMs\":3250721236}},\"createdAtMs\":17293822573109730440}"),
+    Vec("RenderBlockCommit.toolCallCard", 67, ::build51, "{\"sessionId\":\"3d6287acd1f61b40658aafd4f91e4368\",\"blockId\":17293822572284862015,\"seq\":17293822571558648107,\"turnId\":17293822570024328310,\"block\":{\"which\":2,\"toolCallCard\":{\"callId\":\"callId \u00fc\u2713\ud83d\ude80 #413\\n\\\"q\\\"\\\\\",\"toolName\":\"toolName \u00fc\u2713\ud83d\ude80 #686\\n\\\"q\\\"\\\\\",\"status\":4,\"summary\":\"summary \u00fc\u2713\ud83d\ude80 #497\\n\\\"q\\\"\\\\\",\"inputPreview\":null,\"outputPreview\":\"outputPreview \u00fc\u2713\ud83d\ude80 #134\\n\\\"q\\\"\\\\\",\"hasExitCode\":true,\"exitCode\":-840222307,\"hasDurationMs\":true,\"durationMs\":3462057998}},\"createdAtMs\":17293822573252341633}"),
+    Vec("RenderBlockCommit.diffHunk", 67, ::build52, "{\"sessionId\":\"54799ec3e80d32577ca1c6eb10355a7f\",\"blockId\":17293822570743096300,\"seq\":17293822572350381808,\"turnId\":17293822570988289664,\"block\":{\"which\":3,\"diffHunk\":{\"path\":\"path \u00fc\u2713\ud83d\ude80 #984\\n\\\"q\\\"\\\\\",\"oldStart\":2938650963,\"oldLines\":4143566365,\"newStart\":4060318765,\"newLines\":2588150762,\"unified\":\"unified \u00fc\u2713\ud83d\ude80 #211\\n\\\"q\\\"\\\\\",\"language\":\"language \u00fc\u2713\ud83d\ude80 #633\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822570078838586}"),
+    Vec("RenderBlockCommit.imageRef", 67, ::build53, "{\"sessionId\":\"1f44698eb3d8fd22476c91b6db00254a\",\"blockId\":17293822573162697301,\"seq\":17293822569687786638,\"turnId\":17293822569669034842,\"block\":{\"which\":4,\"imageRef\":{\"blobId\":\"c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44\",\"mime\":\"mime \u00fc\u2713\ud83d\ude80 #483\\n\\\"q\\\"\\\\\",\"width\":2575948963,\"height\":2868259999,\"byteLen\":17293822572421665629,\"alt\":\"alt \u00fc\u2713\ud83d\ude80 #772\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822569287734354}"),
+    Vec("RenderBlockCommit.approvalCard", 67, ::build54, "{\"sessionId\":\"7ca1c6eb10355a7fa4c9ee13385d82a7\",\"blockId\":17293822571791683426,\"seq\":17293822572903685427,\"turnId\":17293822570393911925,\"block\":{\"which\":5,\"approvalCard\":{\"approvalId\":\"1d42678cb1d6fb20456a8fb4d9fe2348\",\"title\":\"title \u00fc\u2713\ud83d\ude80 #760\\n\\\"q\\\"\\\\\",\"detail\":\"detail \u00fc\u2713\ud83d\ude80 #246\\n\\\"q\\\"\\\\\",\"risk\":3,\"toolName\":\"toolName \u00fc\u2713\ud83d\ude80 #754\\n\\\"q\\\"\\\\\",\"hasDecision\":true,\"decision\":3,\"hasExpiresAtMs\":true,\"expiresAtMs\":17293822571288322465}},\"createdAtMs\":17293822569187002123}"),
+    Vec("RenderBlockCommit.subagentTree", 67, ::build55, "{\"sessionId\":\"0f34597ea3c8ed12375c81a6cbf0153a\",\"blockId\":17293822569381132954,\"seq\":17293822570489872873,\"turnId\":17293822571224096104,\"block\":{\"which\":6,\"subagentTree\":{\"nodes\":[{\"agentId\":\"1f44698eb3d8fd22476c91b6db00254a\",\"parentId\":null,\"name\":\"name \u00fc\u2713\ud83d\ude80 #307\\n\\\"q\\\"\\\\\",\"state\":2,\"summary\":\"summary \u00fc\u2713\ud83d\ude80 #304\\n\\\"q\\\"\\\\\",\"model\":\"model \u00fc\u2713\ud83d\ude80 #852\\n\\\"q\\\"\\\\\"},{\"agentId\":\"d4f91e43688db2d7fc21466b90b5daff\",\"parentId\":null,\"name\":\"name \u00fc\u2713\ud83d\ude80 #676\\n\\\"q\\\"\\\\\",\"state\":1,\"summary\":null,\"model\":null},{\"agentId\":\"52779cc1e60b30557a9fc4e90e33587d\",\"parentId\":\"88add2f71c41668bb0d5fa1f44698eb3\",\"name\":\"name \u00fc\u2713\ud83d\ude80 #774\\n\\\"q\\\"\\\\\",\"state\":8,\"summary\":null,\"model\":\"model \u00fc\u2713\ud83d\ude80 #467\\n\\\"q\\\"\\\\\"}]}},\"createdAtMs\":17293822571280875158}"),
+    Vec("RenderBlockCommit.undoCheckpoint", 67, ::build56, "{\"sessionId\":\"24496e93b8dd02274c7196bbe0052a4f\",\"blockId\":17293822572262760995,\"seq\":17293822570914287939,\"turnId\":17293822572032137575,\"block\":{\"which\":7,\"undoCheckpoint\":{\"checkpointId\":\"42678cb1d6fb20456a8fb4d9fe23486d\",\"label\":\"label \u00fc\u2713\ud83d\ude80 #275\\n\\\"q\\\"\\\\\",\"createdAtMs\":17293822571779058253,\"filesChanged\":3280606590,\"canRedo\":true}},\"createdAtMs\":17293822571595282506}"),
+    Vec("RenderBlockCommit.dictationStatus", 67, ::build57, "{\"sessionId\":\"d1f61b40658aafd4f91e43688db2d7fc\",\"blockId\":17293822571799563619,\"seq\":17293822573299896595,\"turnId\":17293822571473066248,\"block\":{\"which\":8,\"dictationStatus\":{\"state\":3,\"elapsedMs\":4117730641,\"partialText\":\"partialText \u00fc\u2713\ud83d\ude80 #139\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822572350080368}"),
+    Vec("RenderBlockCommit.connectionHealth", 67, ::build58, "{\"sessionId\":\"8cb1d6fb20456a8fb4d9fe23486d92b7\",\"blockId\":17293822571155626919,\"seq\":17293822572135671000,\"turnId\":17293822569515775621,\"block\":{\"which\":9,\"connectionHealth\":{\"state\":2,\"rttMs\":2424068932,\"viaRelay\":true,\"detail\":\"detail \u00fc\u2713\ud83d\ude80 #841\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822570907859089}"),
+    Vec("RenderBlockCommit.extensionWidget", 67, ::build59, "{\"sessionId\":\"13385d82a7ccf1163b6085aacff4193e\",\"blockId\":17293822572890791918,\"seq\":17293822570508831937,\"turnId\":17293822571370039529,\"block\":{\"which\":10,\"extensionWidget\":{\"extensionId\":\"extensionId \u00fc\u2713\ud83d\ude80 #715\\n\\\"q\\\"\\\\\",\"widgetType\":\"widgetType \u00fc\u2713\ud83d\ude80 #645\\n\\\"q\\\"\\\\\",\"version\":3659609361,\"contentType\":\"contentType \u00fc\u2713\ud83d\ude80 #48\\n\\\"q\\\"\\\\\",\"payload\":\"9abfe4092e53789dc2e7\"}},\"createdAtMs\":17293822571396480052}"),
+    Vec("RenderBlockCommit.systemNotice", 67, ::build60, "{\"sessionId\":\"072c51769bc0e50a2f54799ec3e80d32\",\"blockId\":17293822573112537936,\"seq\":17293822570035187278,\"turnId\":17293822571169239854,\"block\":{\"which\":11,\"systemNotice\":{\"level\":2,\"text\":\"text \u00fc\u2713\ud83d\ude80 #164\\n\\\"q\\\"\\\\\",\"code\":\"code \u00fc\u2713\ud83d\ude80 #462\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822572183811899}"),
 )
 
 fun selfTest(): Int {

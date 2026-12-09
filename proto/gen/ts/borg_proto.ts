@@ -1079,9 +1079,9 @@ const D_TokenRefresh: StructDesc = { name: "TokenRefresh", dataWords: 0, ptrCoun
 const D_Welcome: StructDesc = { name: "Welcome", dataWords: 3, ptrCount: 3, hasUnion: false, discOffset: 0, fields: [] };
 const D_SessionSummary: StructDesc = { name: "SessionSummary", dataWords: 3, ptrCount: 5, hasUnion: false, discOffset: 0, fields: [] };
 const D_RenderBlockDelta: StructDesc = { name: "RenderBlockDelta", dataWords: 3, ptrCount: 3, hasUnion: false, discOffset: 0, fields: [] };
-const D_RenderBlockCommit: StructDesc = { name: "RenderBlockCommit", dataWords: 3, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [] };
+const D_RenderBlockCommit: StructDesc = { name: "RenderBlockCommit", dataWords: 4, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [] };
 const D_SnapshotBegin: StructDesc = { name: "SnapshotBegin", dataWords: 2, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [] };
-const D_SnapshotChunk: StructDesc = { name: "SnapshotChunk", dataWords: 3, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [] };
+const D_SnapshotChunk: StructDesc = { name: "SnapshotChunk", dataWords: 4, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [] };
 const D_SnapshotEnd: StructDesc = { name: "SnapshotEnd", dataWords: 2, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [] };
 const D_ResyncRequired: StructDesc = { name: "ResyncRequired", dataWords: 2, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [] };
 const D_ApprovalRequested: StructDesc = { name: "ApprovalRequested", dataWords: 3, ptrCount: 6, hasUnion: false, discOffset: 0, fields: [] };
@@ -4948,6 +4948,9 @@ export class RenderBlockCommit {
   get block(): RenderBlock {
     return new RenderBlock(this._s.struct(1));
   }
+  get createdAtMs(): bigint {
+    return this._s.u64(24);
+  }
 }
 
 export class RenderBlockCommitBuilder {
@@ -4956,7 +4959,7 @@ export class RenderBlockCommitBuilder {
     this._s = s;
   }
   static initRoot(b: Builder): RenderBlockCommitBuilder {
-    return new RenderBlockCommitBuilder(b.root(3, 2));
+    return new RenderBlockCommitBuilder(b.root(4, 2));
   }
   setSessionId(v: Uint8Array): this {
     this._s.setData(0, v);
@@ -4976,6 +4979,10 @@ export class RenderBlockCommitBuilder {
   }
   initBlock(): RenderBlockBuilder {
     return new RenderBlockBuilder(this._s.initStruct(1, 1, 1));
+  }
+  setCreatedAtMs(v: bigint): this {
+    this._s.setU64(24, v);
+    return this;
   }
 }
 
@@ -5070,6 +5077,9 @@ export class SnapshotChunk {
   get block(): RenderBlock {
     return new RenderBlock(this._s.struct(1));
   }
+  get createdAtMs(): bigint {
+    return this._s.u64(24);
+  }
 }
 
 export class SnapshotChunkBuilder {
@@ -5078,7 +5088,7 @@ export class SnapshotChunkBuilder {
     this._s = s;
   }
   static initRoot(b: Builder): SnapshotChunkBuilder {
-    return new SnapshotChunkBuilder(b.root(3, 2));
+    return new SnapshotChunkBuilder(b.root(4, 2));
   }
   setSessionId(v: Uint8Array): this {
     this._s.setData(0, v);
@@ -5102,6 +5112,10 @@ export class SnapshotChunkBuilder {
   }
   initBlock(): RenderBlockBuilder {
     return new RenderBlockBuilder(this._s.initStruct(1, 1, 1));
+  }
+  setCreatedAtMs(v: bigint): this {
+    this._s.setU64(24, v);
+    return this;
   }
 }
 
