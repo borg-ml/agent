@@ -1828,6 +1828,85 @@ fn test_fullaccess_reboot_subagent_restore_goal_loop_and_plan_blocks(t: &mut Tal
     rm_rf(root.bytes());
 }
 
+// Subagent model/effort/speed and goal controls: configurable by director/peers via tools,
+// by user via session_only settings.set / session.configure / goal.control, without clobbering
+// global or root session defaults, and subagent goals auto-continue cleanly.
+fn test_subagent_config_and_goal_controls(t: &mut Tally, mock: &str) {
+    root := f"/tmp/borg-subcfg-{now()}";
+    rm_rf(root.bytes());
+    fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.provider = "claude".to_string();
+    cfg.model = "claude-opus-5-5".to_string();
+    mut d := rt_daemon::Daemon::start(cfg)!;
+    sid := u8[95; 16];
+    si := d.create_session(&sid, f"{root}/ws".bytes(), b"director", b"claude", b"claude-opus-5-5")!;
+    // Spawn subagent `worker` with initial goal & fast tier.
+    (sp_ok, sp_out) := tool(&mut d, si, "spawn_agent", "{\"task_name\":\"worker\",\"message\":\"say hi\",\"effort\":\"low\",\"speed\":\"fast\",\"goal\":\"initial worker goal\"}");
+    check(t, sp_ok && contains(sp_out.bytes(), b"\"effort\":\"low\"") && contains(sp_out.bytes(), b"\"speed\":\"fast\"") && contains(sp_out.bytes(), b"initial worker goal"),
+        f"spawn_agent sets effort, speed, and initial durable goal ({sp_out})");
+
+    // Director reconfigures subagent model, effort (clamped), and speed via configure_agent.
+    (cf_ok, cf_out) := tool(&mut d, si, "configure_agent", "{\"target\":\"worker\",\"model\":\"gemini-4-neon\",\"effort\":\"max\",\"speed\":\"standard\"}");
+    check(t, cf_ok && contains(cf_out.bytes(), b"\"model\":\"gemini-4-neon\"") && contains(cf_out.bytes(), b"\"effort\":\"xhigh\"") && contains(cf_out.bytes(), b"\"speed\":\"standard\""),
+        f"configure_agent changes subagent model/effort(clamped)/speed ({cf_out})");
+
+    // Root session & global settings remain untouched.
+    root_s := json::to_text(&d.settings_json(Some(si)));
+    check(t, contains(root_s.bytes(), b"\"model\":\"claude-opus-5-5\""),
+        f"configure_agent on subagent leaves root model unchanged ({root_s})");
+
+    // Director reads & updates subagent's goal via target parameter (without affecting root's goal).
+    (gg_ok, gg_out) := tool(&mut d, si, "get_goal", "{\"target\":\"worker\"}");
+    check(t, gg_ok && contains(gg_out.bytes(), b"initial worker goal"), f"get_goal(target=worker) reads subagent goal ({gg_out})");
+    (rg_ok, rg_out) := tool(&mut d, si, "get_goal", "{}");
+    check(t, rg_ok && contains(rg_out.bytes(), b"\"goal\":null"), f"subagent goal does not leak onto root session ({rg_out})");
+    (ug_ok, ug_out) := tool(&mut d, si, "update_goal", "{\"target\":\"worker\",\"status\":\"paused\",\"objective\":\"refined worker goal\"}");
+    check(t, ug_ok && contains(ug_out.bytes(), b"\"status\":\"paused\"") && contains(ug_out.bytes(), b"refined worker goal"),
+        f"update_goal(target=worker) updates subagent goal status and objective ({ug_out})");
+
+    // inspect_agent exposes speed & goal on subagent.
+    (ia_ok, ia_out) := tool(&mut d, si, "inspect_agent", "{\"target\":\"worker\"}");
+    check(t, ia_ok && contains(ia_out.bytes(), b"\"model\":\"gemini-4-neon\"") && contains(ia_out.bytes(), b"\"effort\":\"xhigh\"") && contains(ia_out.bytes(), b"refined worker goal"),
+        f"inspect_agent reports updated subagent model/effort/speed/goal ({ia_out})");
+
+    // User session_only settings.set on subagent does not mutate root/global defaults.
+    mut wsid := "".to_string();
+    match json::parse(sp_out.bytes()) {
+        sp_j: json::Value => {
+            if let Some(sv) = sp_j.get(b"session_id") {
+                if let Some(ss) = sv.as_str() {
+                    wsid = ss.to_string();
+                }
+            }
+        },
+        json::Error => {}
+    }
+    check(t, wsid.len() > 0, f"spawn_agent returned worker session_id ({sp_out})");
+    mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
+    mut rpc := rpc_open(&f"{root}/run/borgd.sock");
+    so_params := json::Value::Object(json::Member[
+        json::Member { key: "session_id".to_string(), value: json::Value::Str(wsid) },
+        json::Member { key: "key".to_string(), value: json::Value::Str("effort".to_string()) },
+        json::Member { key: "value".to_string(), value: json::Value::Str("low".to_string()) },
+        json::Member { key: "session_only".to_string(), value: json::Value::Bool(true) }
+    ]);
+    so_rep := json::to_text(&rpc_call(&mut rpc, &mut c, &mut d, 955, "settings.set", so_params));
+    check(t, contains(so_rep.bytes(), b"\"effort\":\"low\""), f"session_only settings.set updates subagent effort ({so_rep})");
+    root_eff := match d.settings_json(Some(si)).get(b"effort") { Some(v) => v.as_str() ?? "", None => "" };
+    glob_eff := match d.settings_json(None).get(b"effort") { Some(v) => v.as_str() ?? "", None => "" };
+    check(t, (root_eff != "low") && (glob_eff != "low"), f"session_only settings.set leaves root ({root_eff}) and global ({glob_eff}) default effort unchanged");
+
+    // followup_task with effort override reconfigures subagent before waking.
+    (ft_ok, _) := tool(&mut d, si, "followup_task", "{\"target\":\"worker\",\"message\":\"continue\",\"effort\":\"medium\"}");
+    (_, ia2) := tool(&mut d, si, "inspect_agent", "{\"target\":\"worker\"}");
+    check(t, ft_ok && contains(ia2.bytes(), b"\"effort\":\"medium\""), f"followup_task reconfigures subagent effort ({ia2})");
+
+    c.free();
+    d.shutdown();
+    rm_rf(root.bytes());
+}
+
 fn main() -> u64 {
     net_tunnel::ignore_sigpipe();
     mut t := Tally { passed: 0, failed: 0 };
@@ -1848,6 +1927,7 @@ fn main() -> u64 {
     test_subagent_routing_and_acp_mcp_enrichment(&mut t, &mock);
     test_acp_wrapper_enrichment_goal_created_and_live_stdout(&mut t, &mock);
     test_fullaccess_reboot_subagent_restore_goal_loop_and_plan_blocks(&mut t, &mock);
+    test_subagent_config_and_goal_controls(&mut t, &mock);
     mc.close(2000);
     println(f"daemon_full_capabilities_test: {t.passed} passed, {t.failed} failed");
     if t.failed != 0 {

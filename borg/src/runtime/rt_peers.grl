@@ -231,8 +231,8 @@ pub fn tool_schemas() -> rt_context::ToolSchema[] {
         },
         rt_context::ToolSchema {
             name: "followup_task".to_string(),
-            description: "Send a message that starts or steers the target's turn (send_message with wake=true). The target is an agent path, a session id or participant:<id> from list_instances; peer hosts receive it through the durable peer outbox.".to_string(),
-            input_schema_json: "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"target\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"steer\",\"queue\"]},\"reply_to_message_id\":{\"type\":\"string\"}},\"required\":[\"target\",\"message\"]}".to_string()
+            description: "Send a message that starts or steers the target's turn (send_message with wake=true); optionally reconfigure a local target agent's provider, model, effort, or speed first. The target is an agent path, a session id or participant:<id> from list_instances; peer hosts receive it through the durable peer outbox.".to_string(),
+            input_schema_json: "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"target\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"steer\",\"queue\"]},\"reply_to_message_id\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"speed\":{\"type\":\"string\",\"enum\":[\"standard\",\"fast\",\"ultrafast\"]}},\"required\":[\"target\",\"message\"]}".to_string()
         },
         rt_context::ToolSchema {
             name: "get_message_status".to_string(),

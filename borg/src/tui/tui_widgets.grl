@@ -938,6 +938,7 @@ fn human_tool_name(raw: &[u8]) -> u8[] {
         "web_search" | "search_web" => { return "Search web".bytes().copy(); },
         "show_image" => { return "Show image".bytes().copy(); },
         "spawn_agent" | "invoke_subagent" => { return "Spawn".bytes().copy(); },
+        "configure_agent" => { return "Configure agent".bytes().copy(); },
         "list_agents" => { return "List agents".bytes().copy(); },
         "interrupt_agent" => { return "Stop agent".bytes().copy(); },
         "send_message" => { return "Send message".bytes().copy(); },
@@ -1079,7 +1080,7 @@ fn human_tool_detail(raw_name: &[u8], human_name: &[u8], text: &[u8]) -> u8[] {
 fn tool_kind(raw: &[u8]) -> u8 {
     norm := strip_borg_mcp_prefix(raw).to_lower();
     match &norm[..] {
-        "spawn_agent" | "invoke_subagent" | "scout" | "list_agents" | "interrupt_agent" | "send_message" | "followup_task" | "wait_agent" | "broadcast_team" | "list_unread_team_messages" | "acknowledge_team_message" => { return tui_render::TOOL_KIND_DELEGATION; },
+        "spawn_agent" | "invoke_subagent" | "scout" | "configure_agent" | "list_agents" | "interrupt_agent" | "send_message" | "followup_task" | "wait_agent" | "broadcast_team" | "list_unread_team_messages" | "acknowledge_team_message" => { return tui_render::TOOL_KIND_DELEGATION; },
         "watch" | "background" | "list_watchers" | "stop_watcher" | "await_watchers" => { return tui_render::TOOL_KIND_WATCH; },
         "list_instances" | "get_message_status" => { return tui_render::TOOL_KIND_PEER; },
         _ => { return tui_render::TOOL_KIND_PLAIN; }

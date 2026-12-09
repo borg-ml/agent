@@ -3853,6 +3853,57 @@ fn goal_plan_resume_and_run_header_regressions(st: &mut Stats) {
     check(st, "paused goal timer stays frozen at 2m as wall clock advances", find_row(&ga, "▮▮ paused /goal 2m").is_some());
 }
 
+fn subagent_controls_and_targeting_regressions(st: &mut Stats) {
+    mut a := tui_app::AppController::new(120, 32);
+    root_sid := u8[1; 16];
+    child_sid := u8[2; 16];
+    a.session_id = root_sid.copy();
+    a.root_session_id = root_sid.copy();
+    a.model.header.model = "claude-opus-5-5".bytes().copy();
+    a.model.settings.values.model = "claude-opus-5-5".bytes().copy();
+    a.model.settings.values.effort = "high".bytes().copy();
+    a.model.settings.values.fast = false;
+    a.model.team.push(tui_widgets::TeamRow {
+        id: root_sid.copy(), parent_id: u8[], name: "/root".bytes().copy(),
+        model: "claude-opus-5-5".bytes().copy(), effort: "high".bytes().copy(),
+        fast: false, ultrafast: false, state: tui_widgets::TURN_IDLE, summary: "idle".bytes().copy(),
+        usage: u8[], is_root: true, is_director: true, waiting: false
+    });
+    a.model.team.push(tui_widgets::TeamRow {
+        id: child_sid.copy(), parent_id: root_sid.copy(), name: "/root/worker".bytes().copy(),
+        model: "gemini-4-neon".bytes().copy(), effort: "medium".bytes().copy(),
+        fast: true, ultrafast: false, state: tui_widgets::TURN_IDLE, summary: "idle".bytes().copy(),
+        usage: u8[], is_root: false, is_director: false, waiting: false
+    });
+    a.model.team_rows = tui_widgets::build_visible_team_rows(&a.model);
+
+    // 1. Focusing subagent hydrates its model/effort/fast from team row without leaking root's.
+    a.focus_subagent(&child_sid);
+    check(st, "focus_subagent hydrates subagent model", a.model.header.model == "gemini-4-neon");
+    check(st, "focus_subagent hydrates subagent effort", a.model.settings.values.effort == "medium");
+    check(st, "focus_subagent hydrates subagent fast tier", a.model.settings.values.fast);
+
+    // 2. Stale settings.get reply for root session is ignored while focused on subagent.
+    stale_s := json::parse("{\"session_id\":\"01010101-0101-0101-0101-010101010101\",\"model\":\"claude-opus-5-5\",\"effort\":\"max\",\"fast\":false}") ?? panic("json");
+    a.on_rpc_reply("settings.get", true, &stale_s);
+    check(st, "stale settings.get for another session does not clobber focused subagent", (a.model.header.model == "gemini-4-neon") && (a.model.settings.values.effort == "medium") && a.model.settings.values.fast);
+
+    // 3. Changing effort & fast while focused on subagent updates local team row and survives thread switch.
+    type_str(&mut a, "/effort xhigh\r");
+    check(st, "/effort in subagent view updates subagent effort", a.model.settings.values.effort == "xhigh");
+    check(st, "/effort in subagent view updates subagent team row", a.model.team[1].effort == "xhigh");
+    a.focus_host();
+    check(st, "switching back to root restores root effort from SavedThread", (a.model.settings.values.effort == "high") && !a.model.settings.values.fast);
+    a.focus_subagent(&child_sid);
+    check(st, "switching back to subagent restores subagent effort from SavedThread", (a.model.settings.values.effort == "xhigh") && a.model.settings.values.fast);
+
+    // 4. `/goal` in subagent view queues ControlGoal targeting the subagent session.
+    a.outbox.clear();
+    type_str(&mut a, "/goal finish subagent task\r");
+    check(st, "/goal in subagent view creates local goal card on subagent", (a.model.items.len() > 0) && (a.model.items[a.model.items.len() - 1].kind == .Goal) && (a.model.items[a.model.items.len() - 1].text == "finish subagent task"));
+    check(st, "/goal in subagent view enqueues ControlGoal command", (a.outbox.len() > 0) && (a.outbox[a.outbox.len() - 1].kind == borg_proto::Kind::ControlGoal.u32()));
+}
+
 fn main() -> u64 {
     mut st := Stats { passed: 0, failed: 0 };
     launch_88x56(&mut st);
@@ -3897,6 +3948,7 @@ fn main() -> u64 {
     hydrate_goal_draft_inspector_and_color_regressions(&mut st);
     pending_strip_bg_fold_responding_and_kitty_regressions(&mut st);
     goal_plan_resume_and_run_header_regressions(&mut st);
+    subagent_controls_and_targeting_regressions(&mut st);
     println(f"tui_app_test: {st.passed} passed, {st.failed} failed");
     if st.failed != 0 {
         return 1;

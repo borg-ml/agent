@@ -1837,6 +1837,14 @@ pub const HISTORY_PAGE_BLOCKS: u64 = 60;
 pub const IMAGE_SETTLE_MS: u64 = 80;
 
 // Cached transcript/view state for fast switching between host/director and subagent threads.
+fn copy_byte_vecs(src: &u8[][]) -> u8[][] {
+    mut out := u8[][];
+    for item in src {
+        out.push(item.copy());
+    }
+    out
+}
+
 pub struct SavedThread {
     pub session_id: u8[],
     pub items: tui_widgets::Item[],
@@ -1858,6 +1866,14 @@ pub struct SavedThread {
     pub watches_count: u64,
     pub shells_count: u64,
     pub title: u8[],
+    pub effort: u8[],
+    pub efforts: u8[][],
+    pub effort_optional: bool,
+    pub fast: bool,
+    pub ultrafast: bool,
+    pub fast_offered: bool,
+    pub ultrafast_offered: bool,
+    pub access: u64,
     pub pending_prompts: tui_widgets::PendingPromptRow[],
     pub pending_expanded: bool
 }
@@ -2606,6 +2622,52 @@ impl AppController {
         }
     }
 
+    fn sync_local_team_config(&mut self) {
+        if self.session_id.len() != 16 {
+            return;
+        }
+        mut changed := false;
+        for j in self.model.team.len() {
+            if self.model.team[j].id == self.session_id {
+                if self.model.header.model.len() != 0 {
+                    self.model.team[j].model = self.model.header.model.copy();
+                }
+                self.model.team[j].effort = self.model.settings.values.effort.copy();
+                self.model.team[j].fast = self.model.settings.values.fast;
+                self.model.team[j].ultrafast = self.model.settings.values.ultrafast;
+                changed = true;
+                break;
+            }
+        }
+        if changed {
+            self.model.team_rows = tui_widgets::build_visible_team_rows(&self.model);
+        }
+    }
+
+    // Splits `@<agent> <rest>` only when `<agent>` resolves to a live team member.
+    fn split_agent_target(&self, arg: &[u8]) -> (u8[], u8[]) {
+        trimmed := arg.trim();
+        if (trimmed.len() < 2) || (trimmed[0] != 64) {
+            return (u8[], trimmed.copy());
+        }
+        mut sp := trimmed.len();
+        for k in 1..trimmed.len() {
+            if (trimmed[k] == 32) || (trimmed[k] == 9) {
+                sp = k;
+                break;
+            }
+        }
+        tok := trimmed[1..sp];
+        if tok.len() == 0 {
+            return (u8[], trimmed.copy());
+        }
+        if (tok == "root") || (tok == "director") || self.resolve_team_target(tok).is_some() {
+            rest := if sp < trimmed.len() { trimmed[sp..trimmed.len()].trim().copy() } else { u8[] };
+            return (tok.copy(), rest);
+        }
+        (u8[], trimmed.copy())
+    }
+
     pub fn switch_model(&mut self, spec: &[u8]) {
         self.switch_model_for(&u8[], spec);
     }
@@ -2639,6 +2701,7 @@ impl AppController {
                 clamped := tui_chrome::clamp_effort_to(&self.model.settings.values.efforts, &self.model.settings.values.effort, self.model.settings.values.effort_optional);
                 self.model.settings.values.effort = clamped;
             }
+            self.sync_local_team_config();
             if self.client != 0 {
                 params := self.session_params();
                 self.call_rpc("settings.get", &params);
@@ -2856,6 +2919,14 @@ impl AppController {
             watches_count: self.model.watches_count,
             shells_count: self.model.shells_count,
             title: self.model.header.title.copy(),
+            effort: self.model.settings.values.effort.copy(),
+            efforts: copy_byte_vecs(&self.model.settings.values.efforts),
+            effort_optional: self.model.settings.values.effort_optional,
+            fast: self.model.settings.values.fast,
+            ultrafast: self.model.settings.values.ultrafast,
+            fast_offered: self.model.settings.values.fast_offered,
+            ultrafast_offered: self.model.settings.values.ultrafast_offered,
+            access: self.model.settings.values.access,
             pending_prompts: self.model.pending_prompts.replace(tui_widgets::PendingPromptRow[]),
             pending_expanded: self.model.pending_expanded
         };
@@ -2907,6 +2978,14 @@ impl AppController {
         self.model.watches_count = snap.watches_count;
         self.model.shells_count = snap.shells_count;
         self.model.header.title = snap.title;
+        self.model.settings.values.effort = snap.effort;
+        self.model.settings.values.efforts = snap.efforts;
+        self.model.settings.values.effort_optional = snap.effort_optional;
+        self.model.settings.values.fast = snap.fast;
+        self.model.settings.values.ultrafast = snap.ultrafast;
+        self.model.settings.values.fast_offered = snap.fast_offered;
+        self.model.settings.values.ultrafast_offered = snap.ultrafast_offered;
+        self.model.settings.values.access = snap.access;
         self.model.pending_prompts = snap.pending_prompts;
         self.model.pending_expanded = snap.pending_expanded;
         self.model.render_key = 0;
@@ -2968,17 +3047,24 @@ impl AppController {
                 break;
             }
         }
-        if subagent {
-            for t in &self.model.team {
-                if t.id == target_sid {
-                    if !restored && (t.model.len() != 0) {
+        for t in &self.model.team {
+            if t.id == target_sid {
+                if !restored {
+                    if t.model.len() != 0 {
                         self.model.header.model = t.model.copy();
+                        self.model.settings.values.model = t.model.copy();
+                        self.model.settings.values.efforts = tui_chrome::default_efforts_for(&t.model);
                     }
-                    if live_state.is_none() || is_active_turn_state(t.state) {
-                        live_state = Some(t.state);
+                    if t.effort.len() != 0 {
+                        self.model.settings.values.effort = t.effort.copy();
                     }
-                    break;
+                    self.model.settings.values.fast = t.fast;
+                    self.model.settings.values.ultrafast = t.ultrafast;
                 }
+                if subagent && (live_state.is_none() || is_active_turn_state(t.state)) {
+                    live_state = Some(t.state);
+                }
+                break;
             }
         }
         match live_state {
@@ -3254,6 +3340,23 @@ impl AppController {
             },
             None => {}
         }
+        if self.session_id.len() == 16 {
+            for t in &self.model.team {
+                if t.id == self.session_id {
+                    if (t.model.len() != 0) && (t.model != self.model.header.model) {
+                        self.model.header.model = t.model.copy();
+                        self.model.settings.values.model = t.model.copy();
+                        self.model.settings.values.efforts = tui_chrome::default_efforts_for(&t.model);
+                    }
+                    if t.effort.len() != 0 {
+                        self.model.settings.values.effort = t.effort.copy();
+                    }
+                    self.model.settings.values.fast = t.fast;
+                    self.model.settings.values.ultrafast = t.ultrafast;
+                    break;
+                }
+            }
+        }
         self.model.team_rows = tui_widgets::build_visible_team_rows(&self.model);
         (ttag, _) := tui_widgets::top_overlay(&self.state);
         if (ttag == 8) || self.model.team_hover_open {
@@ -3352,7 +3455,7 @@ impl AppController {
             return false;
         }
         lbl := &it.label;
-        is_agent_tool := (lbl == "spawn_agent") || (lbl == "scout") || (lbl == "send_message") || (lbl == "followup_task") || (lbl == "Subagent");
+        is_agent_tool := (lbl == "spawn_agent") || (lbl == "scout") || (lbl == "configure_agent") || (lbl == "send_message") || (lbl == "followup_task") || (lbl == "Subagent");
         if !is_agent_tool {
             return false;
         }
@@ -3709,7 +3812,12 @@ impl AppController {
                 self.model.catalog_fetched_ms = 0;
                 self.open_model_picker(PICK_SESSION);
             } else if arg.len() != 0 {
-                self.switch_model(&arg);
+                (tgt, rest) := self.split_agent_target(&arg);
+                if (tgt.len() != 0) && (rest.len() != 0) {
+                    self.rpc("session.configure", json::Member[jm("target", js(&tgt)), jm("model", js(&rest))]);
+                } else {
+                    self.switch_model(&arg);
+                }
             } else {
                 self.open_model_picker(PICK_SESSION);
             }
@@ -3718,7 +3826,7 @@ impl AppController {
         } else if cmd == "/access" {
             self.open_access_picker();
         } else if cmd == "/fast" {
-            self.toggle_fast();
+            self.fast_command(&arg);
         } else if cmd == "/ultrafast" {
             self.ultrafast_command(&arg);
         } else if (cmd == "/resume") || (cmd == "/sessions") {
@@ -3888,6 +3996,35 @@ impl AppController {
     }
 
     fn goal_command(&mut self, arg: &[u8]) {
+        (tgt, rest) := self.split_agent_target(arg);
+        if tgt.len() != 0 {
+            if !self.require_session() {
+                return;
+            }
+            if (rest.len() == 0) || (rest == "view") {
+                self.rpc("goal.get", json::Member[jm("target", js(&tgt))]);
+                return;
+            }
+            mut act := "set";
+            mut obj := u8[];
+            if rest == "pause" {
+                act = "pause";
+            } else if rest == "resume" {
+                act = "resume";
+            } else if (rest == "clear") || (rest == "stop") {
+                act = "clear";
+            } else if (rest == "done") || (rest == "complete") {
+                act = "complete";
+            } else {
+                obj = if rest.starts_with("set ") { rest[4..rest.len()].trim().copy() } else { rest.copy() };
+            }
+            mut params := json::Member[jm("target", js(&tgt)), jm("action", js(act.bytes()))];
+            if obj.len() != 0 {
+                params.push(jm("objective", js(&obj)));
+            }
+            self.rpc("goal.control", params);
+            return;
+        }
         if (arg.len() == 0) || (arg == "view") {
             if self.session_id.len() == 16 {
                 self.goal_picker_requested = true;
@@ -3951,6 +4088,36 @@ impl AppController {
     fn goal_reply(&mut self, r: &json::Value) {
         open_picker := self.goal_picker_requested;
         self.goal_picker_requested = false;
+        rep_sid := text_of(r, "session_id");
+        if (rep_sid.len() != 0) && (self.session_id.len() == 16) && (rep_sid != format_uuid(&self.session_id)) {
+            path := text_of(r, "path");
+            match r.get("goal") {
+                Some(g) => {
+                    st := text_of(g, "status");
+                    obj := text_of(g, "objective");
+                    if obj.len() != 0 {
+                        mut msg := if path.len() != 0 { path } else { rep_sid };
+                        msg.append(" goal (");
+                        msg.append(&st);
+                        msg.append("): ");
+                        msg.append(&obj);
+                        self.notice(&msg, false);
+                    } else if path.len() != 0 {
+                        mut msg := path;
+                        msg.append(": no goal");
+                        self.notice(&msg, false);
+                    }
+                },
+                None => {
+                    if path.len() != 0 {
+                        mut msg := path;
+                        msg.append(": no goal");
+                        self.notice(&msg, false);
+                    }
+                }
+            }
+            return;
+        }
         (status, objective, created_ms, updated_ms, active_ms) := match r.get("goal") {
             Some(g) => (text_of(g, "status"), text_of(g, "objective"), opt_u64(g, "created_ms") ?? 0, opt_u64(g, "updated_ms") ?? 0, opt_u64(g, "active_ms") ?? 0),
             None => (u8[], u8[], 0, 0, 0)
@@ -4069,8 +4236,17 @@ impl AppController {
         }
     }
 
-    // `/ultrafast [on|off]`; bare toggles.
+    // `/ultrafast [@agent] [on|off]`; bare toggles.
     fn ultrafast_command(&mut self, arg: &[u8]) {
+        (tgt, rest) := self.split_agent_target(arg);
+        if tgt.len() != 0 {
+            spd := if (rest.len() == 0) || (rest == "on") { "ultrafast" } else if rest == "off" { "standard" } else {
+                self.notice("Usage: /ultrafast [@agent] [on|off]", true);
+                return;
+            };
+            self.rpc("session.configure", json::Member[jm("target", js(&tgt)), jm("speed", js(spd.bytes()))]);
+            return;
+        }
         current := self.model.settings.values.ultrafast;
         on := if arg == "on" { true } else if arg == "off" { false } else if arg.len() == 0 { !current } else {
             self.notice("Usage: /ultrafast [on|off]", true);
@@ -4081,6 +4257,7 @@ impl AppController {
             return;
         }
         self.model.settings.values.ultrafast = on;
+        self.sync_local_team_config();
         fast := self.model.settings.values.fast;
         self.settings_action(.SetSpeed(if on { tui_settings::Speed::Ultrafast } else if fast { tui_settings::Speed::Fast } else { tui_settings::Speed::Standard }));
         self.state.dirty.mark(tui_state::DIRTY_STATUS);
@@ -4692,6 +4869,7 @@ impl AppController {
             }
         } else if kind == .Effort {
             self.model.settings.values.effort = id.copy();
+            self.sync_local_team_config();
             self.settings_action(.SetEffort(id));
         } else if kind == .Access {
             access := if id == "full access" { tui_settings::Access::FullAccess } else if id == "auto approvals" { tui_settings::Access::Auto } else { tui_settings::Access::Manual };
@@ -4811,9 +4989,41 @@ impl AppController {
         self.edited(.Discrete);
     }
 
+    fn fast_command(&mut self, arg: &[u8]) {
+        (tgt, rest) := self.split_agent_target(arg);
+        if tgt.len() != 0 {
+            spd := if (rest.len() == 0) || (rest == "on") { "fast" } else if rest == "off" { "standard" } else {
+                self.notice("Usage: /fast [@agent] [on|off]", true);
+                return;
+            };
+            self.rpc("session.configure", json::Member[jm("target", js(&tgt)), jm("speed", js(spd.bytes()))]);
+            return;
+        }
+        if rest == "on" {
+            self.model.settings.values.fast = true;
+            self.sync_local_team_config();
+            self.set_config("fast", "true");
+            self.state.dirty.mark(tui_state::DIRTY_STATUS);
+            return;
+        }
+        if rest == "off" {
+            self.model.settings.values.fast = false;
+            self.model.settings.values.ultrafast = false;
+            self.sync_local_team_config();
+            self.set_config("fast", "false");
+            self.state.dirty.mark(tui_state::DIRTY_STATUS);
+            return;
+        }
+        self.toggle_fast();
+    }
+
     fn toggle_fast(&mut self) {
         on := !self.model.settings.values.fast;
         self.model.settings.values.fast = on;
+        if !on {
+            self.model.settings.values.ultrafast = false;
+        }
+        self.sync_local_team_config();
         self.set_config("fast", if on { "true" } else { "false" });
         self.state.dirty.mark(tui_state::DIRTY_STATUS);
     }
@@ -6062,6 +6272,44 @@ impl AppController {
             self.apply_session_list(result);
         } else if method == "goal.get" {
             self.goal_reply(result);
+        } else if method == "goal.control" {
+            path := text_of(result, "path");
+            if let Some(g) = result.get("goal") {
+                st := text_of(g, "status");
+                mut msg := if path.len() != 0 { path } else { "goal".bytes().copy() };
+                msg.append(" goal: ");
+                msg.append(&st);
+                self.notice(&msg, false);
+            }
+            if self.client != 0 {
+                params := self.session_params();
+                self.call_rpc("team.roster", &params);
+            }
+        } else if method == "session.configure" {
+            path := text_of(result, "path");
+            mdl := text_of(result, "model");
+            eff := text_of(result, "effort");
+            spd := text_of(result, "speed");
+            mut msg := if path.len() != 0 { path } else { "agent".bytes().copy() };
+            msg.append(": ");
+            msg.append(&mdl);
+            if eff.len() != 0 {
+                msg.push(32);
+                msg.append(&eff);
+            }
+            if (spd.len() != 0) && (spd != "standard") {
+                msg.push(32);
+                msg.append(&spd);
+            }
+            self.notice(&msg, false);
+            if self.client != 0 {
+                params := self.session_params();
+                self.call_rpc("team.roster", &params);
+                rep_sid := text_of(result, "session_id");
+                if (self.session_id.len() == 16) && (rep_sid == format_uuid(&self.session_id)) {
+                    self.call_rpc("settings.get", &params);
+                }
+            }
         } else if method.starts_with("plan.") {
             self.plan_reply(result);
         } else if method == "session.compact" {
@@ -6302,6 +6550,10 @@ impl AppController {
 
     // What `settings.get` (and every `settings.set*`) reports in force.
     fn apply_settings(&mut self, v: &json::Value) {
+        rep_sid := text_of(v, "session_id");
+        if (rep_sid.len() != 0) && (self.session_id.len() == 16) && (rep_sid != format_uuid(&self.session_id)) {
+            return;
+        }
         apply_settings_values(&mut self.model.settings.values, v);
         match v.get("dictation") {
             Some(d) => { self.apply_dictation(d); },
@@ -6491,10 +6743,15 @@ impl AppController {
     }
 
     // A preference write; the live session follows a provider, model or effort change at once.
+    // While viewing a subagent, session-scoped keys update only that subagent without mutating global defaults.
     fn set_config(&mut self, key: &[u8], value: &[u8]) {
+        session_scoped := (key == "provider") || (key == "model") || (key == "effort") || (key == "fast") || (key == "ultrafast") || (key == "speed") || (key == "access");
         mut params := json::Member[jm("key", js(key)), jm("value", js(value))];
         if self.session_id.len() == 16 {
             params.push(jm("session_id", js(&format_uuid(&self.session_id))));
+            if self.model.focused_subagent && session_scoped {
+                params.push(jm("session_only", json::Value::Bool(true)));
+            }
         }
         if !self.rpc("settings.set", params) {
             return;
@@ -6599,6 +6856,15 @@ impl AppController {
     }
 
     fn effort_command(&mut self, arg: &[u8]) {
+        (tgt, rest) := self.split_agent_target(arg);
+        if tgt.len() != 0 {
+            if rest.len() == 0 {
+                self.notice("Usage: /effort @agent <level>", true);
+                return;
+            }
+            self.rpc("session.configure", json::Member[jm("target", js(&tgt)), jm("effort", js(&rest))]);
+            return;
+        }
         mut efforts := u8[][];
         for e in &self.model.settings.values.efforts {
             efforts.push(e.copy());
@@ -6622,6 +6888,7 @@ impl AppController {
             return;
         }
         self.model.settings.values.effort = arg.copy();
+        self.sync_local_team_config();
         self.settings_action(.SetEffort(arg.copy()));
     }
 
@@ -8771,6 +9038,7 @@ impl AppController {
 
     fn apply_summary(&mut self, capnp: &[u8]) {
         mut adopt_state: u16 = tui_widgets::TURN_IDLE;
+        mut refresh_settings := false;
         {
             m := decode_message(.SessionSummary, capnp) ?? return;
             {
@@ -8781,7 +9049,14 @@ impl AppController {
                 if id == self.session_id {
                     self.model.header.title = s.title_bytes().copy();
                     if s.has_model() {
-                        self.model.header.model = s.model_bytes().copy();
+                        nm := s.model_bytes();
+                        if nm != self.model.header.model {
+                            self.model.header.model = nm.copy();
+                            self.model.settings.values.model = nm.copy();
+                            self.model.settings.values.efforts = tui_chrome::default_efforts_for(nm);
+                            refresh_settings = true;
+                            self.state.dirty.mark(tui_state::DIRTY_STATUS);
+                        }
                     }
                     if s.has_cwd() && (self.model.header.workspace.len() == 0) {
                         cwd := s.cwd_bytes();
@@ -8800,6 +9075,10 @@ impl AppController {
         }
         if is_active_turn_state(adopt_state) {
             self.set_turn(self.turn_id, adopt_state);
+        }
+        if refresh_settings && (self.client != 0) && !self.rpc_pending("settings.get") {
+            params := self.session_params();
+            self.call_rpc("settings.get", &params);
         }
     }
 
@@ -9092,6 +9371,13 @@ impl AppController {
                 }
                 self.model.team_rows = tui_widgets::build_visible_team_rows(&self.model);
                 self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_OVERLAY);
+            }
+        }
+        if (self.client != 0) && !self.rpc_pending("team.roster") {
+            params := self.session_params();
+            self.call_rpc("team.roster", &params);
+            if self.model.focused_subagent && !self.rpc_pending("settings.get") {
+                self.call_rpc("settings.get", &params);
             }
         }
     }

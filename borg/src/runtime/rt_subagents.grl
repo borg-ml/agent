@@ -644,14 +644,20 @@ impl GoalPlanManager {
         none
     }
 
-    // Creates the session's goal; refused while an Active or Blocked goal exists.
+    // Creates the session's goal; refused while an open goal exists unless `replace` is true.
     pub fn create_goal(&mut self, session: &borg_types::SessionId, objective: &str, token_budget: u64?) -> borg_types::BorgError!Goal {
+        self.create_goal_opts(session, objective, token_budget, false)
+    }
+
+    pub fn create_goal_opts(&mut self, session: &borg_types::SessionId, objective: &str, token_budget: u64?, replace: bool) -> borg_types::BorgError!Goal {
         if objective.len() == 0 {
             return err(.Invalid, "goal", "objective is empty");
         }
-        if let Some(existing) = self.get_goal(session)? {
-            if (existing.status != .Complete) && (existing.status != .Cleared) {
-                return err(.Conflict, "goal", "session already has an open goal");
+        if !replace {
+            if let Some(existing) = self.get_goal(session)? {
+                if (existing.status != .Complete) && (existing.status != .Cleared) {
+                    return err(.Conflict, "goal", "session already has an open goal");
+                }
             }
         }
         self.save_goal(Goal { goal_id: new_uuid(), session_id: session.*, objective: objective.to_string(), status: .Active, token_budget: token_budget, updated_ms: now_ms() })
@@ -659,11 +665,44 @@ impl GoalPlanManager {
 
     // A Blocked (or Complete) goal returns to Active only with `authorize_resume`.
     pub fn update_goal(&mut self, session: &borg_types::SessionId, status: GoalStatus, authorize_resume: bool) -> borg_types::BorgError!Goal {
+        self.modify_goal(session, Some(status), None, None, false, authorize_resume)
+    }
+
+    pub fn modify_goal(
+        &mut self,
+        session: &borg_types::SessionId,
+        status: GoalStatus?,
+        objective: &str?,
+        token_budget: u64?,
+        clear_budget: bool,
+        authorize_resume: bool
+    ) -> borg_types::BorgError!Goal {
         current := self.get_goal(session)? ?? return err(.NotFound, "goal", "session has no goal");
-        if status == .Active && current.status != .Active && !authorize_resume {
+        next_status := status ?? current.status;
+        if (next_status == .Active) && (current.status != .Active) && !authorize_resume {
             return err(.Conflict, "goal", "resuming a blocked goal needs authorize_resume");
         }
-        self.save_goal(Goal { goal_id: current.goal_id, session_id: current.session_id, objective: current.objective, status: status, token_budget: current.token_budget, updated_ms: now_ms() })
+        mut next_obj := current.objective;
+        if let Some(obj) = objective {
+            if obj.len() == 0 {
+                return err(.Invalid, "goal", "objective is empty");
+            }
+            next_obj = obj.to_string();
+        }
+        mut next_budget := current.token_budget;
+        if clear_budget {
+            next_budget = None;
+        } else if let Some(b) = token_budget {
+            next_budget = Some(b);
+        }
+        self.save_goal(Goal {
+            goal_id: current.goal_id,
+            session_id: current.session_id,
+            objective: next_obj,
+            status: next_status,
+            token_budget: next_budget,
+            updated_ms: now_ms()
+        })
     }
 
     fn plan_index(&self, session: &borg_types::SessionId) -> u64? {
