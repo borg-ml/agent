@@ -1692,6 +1692,43 @@ fn test_acp_wrapper_enrichment_goal_created_and_live_stdout(t: &mut Tally, mock:
     check(t, saw_peer_notice, "cross-workspace send_message pushes into active target as peer_message with participant address");
     _ := d.cancel_turn(si, b"done");
 
+    // 5. Deferred queued human prompts expose pending.list + pending.recall LIFO without premature
+    //    transcript user_prompt emission.
+    d.submit_prompt(si, b"active turn holding queue", false);
+    check(t, d.session_busy(si), "session busy before queueing deferred prompt");
+    d.submit_prompt(si, b"queued follow-up one", false);
+    d.submit_prompt(si, b"queued follow-up two", false);
+    mut rpc := rpc_open(&f"{root}/run/borgd.sock");
+    sid_params := json::Value::Object(json::Member[json::Member { key: "session_id".to_string(), value: json::Value::Str(sid_obj.uuid.format().text()) }]);
+    pl_env := rpc_call(&mut rpc, &mut c, &mut d, 901, "pending.list", sid_params);
+    pl_doc := match pl_env.get("result") { Some(v) => v, None => &pl_env };
+    mut pl_count: u64 = 0;
+    if let Some(arr) = pl_doc.get("pending_prompts") {
+        if let Some(xs) = arr.as_array() {
+            pl_count = xs.len();
+        }
+    }
+    check(t, pl_count == 2, f"pending.list reports both queued human prompts ({json::to_text(&pl_env)})");
+    mut premature_queued_notice := false;
+    for blk in &(rt_durable::read_blocks(&d.store, &sid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[]) {
+        match &blk.block {
+            .Notice(nb) => {
+                if (nb.code == "user_prompt") && contains(nb.text.bytes(), b"queued follow-up two") {
+                    premature_queued_notice = true;
+                }
+            },
+            _ => {}
+        }
+    }
+    check(t, !premature_queued_notice, "queued prompt is deferred from transcript blocks until admission");
+    sid_params2 := json::Value::Object(json::Member[json::Member { key: "session_id".to_string(), value: json::Value::Str(sid_obj.uuid.format().text()) }]);
+    rec_env := rpc_call(&mut rpc, &mut c, &mut d, 902, "pending.recall", sid_params2);
+    rec_doc := match rec_env.get("result") { Some(v) => v, None => &rec_env };
+    rec_ok := match rec_doc.get("recalled") { Some(v) => v.as_bool() ?? false, None => false };
+    rec_txt := match rec_doc.get("text") { Some(v) => v.as_str() ?? "", None => "" };
+    check(t, rec_ok && (rec_txt == "queued follow-up two"), f"pending.recall pops newest queued prompt LIFO ({json::to_text(&rec_env)})");
+    _ := d.cancel_turn(si, b"done");
+
     c.free();
     d.shutdown();
     rm_rf(root.bytes());

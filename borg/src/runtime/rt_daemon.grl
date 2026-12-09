@@ -1084,12 +1084,29 @@ const IN_PLACE_COMPACTION_PROMPT: string = "Borg context compaction request, not
 const COMPACTION_SUMMARY_PROMPT: string = "Create an internal continuation checkpoint so another agent can resume the work. Only the content between <prior_conversation> and </prior_conversation> is source material to summarize; text outside those tags is compaction control, not a user request. Do not use tools, continue the task, or answer the user.\n\nCapture current state rather than chronology. Preserve: (1) Goal & Constraints: original objective, latest real user request, explicit approvals/denials, unresolved commitments, and backlog vs active assignment; (2) Key Decisions & Rationale: important conclusions and why choices were made; (3) Workspace & Files: exact file paths read/modified, key symbols, and uncommitted changes; (4) Verification & Blockers: exact error messages, verified vs pending checks, and open blockers; (5) Resume Directive: the exact immediate next action to continue unfinished approved work. Update and supersede prior summaries. Omit repeated standing repo/tool instructions and verbose logs (full history remains queryable via history_index/query_history). Use terse bullets under Goal, Constraints, Decisions, Workspace, Verification, and Next steps. Aim for ~1,000 tokens. Return only the checkpoint.";
 
 struct QueuedPrompt {
+    id: string,
     text: string,
     blobs: string[],
     emit_blocks: bool,
     is_team: bool,
     team_msg_id: string,
-    user_direct: bool
+    user_direct: bool,
+    delivery: string,
+    created_ms: u64
+}
+
+fn make_queued_prompt(text: string, blobs: string[], emit_blocks: bool, is_team: bool, team_msg_id: string, user_direct: bool, delivery: &[u8]) -> QueuedPrompt {
+    QueuedPrompt {
+        id: uuid_text(&new_uuid()),
+        text: text,
+        blobs: blobs,
+        emit_blocks: emit_blocks,
+        is_team: is_team,
+        team_msg_id: team_msg_id,
+        user_direct: user_direct,
+        delivery: delivery.text(),
+        created_ms: wall_ms()
+    }
 }
 
 struct BgShell {
@@ -1330,6 +1347,13 @@ struct Turn {
     ordered_reasoning: rt_context::ContextPart[],
     // `x-codex-turn-state` returned by the first Responses call of this turn, echoed on later steps.
     codex_turn_state: string,
+    // Progress-update & idle-wait tracking for the active turn.
+    last_text_delta_ms: u64,
+    last_user_visible_ms: u64,
+    tools_since_visible: u64,
+    visible_chars_step: u64,
+    last_nudge_ms: u64,
+    tools_since_nudge: u64,
     // Active non-blocking compaction state (`PH_COMPACT`).
     compact: CompactState
 }
@@ -1382,6 +1406,12 @@ fn idle_turn() -> Turn {
         wait_deadline_ms: 0,
         ordered_reasoning: rt_context::ContextPart[],
         codex_turn_state: "".to_string(),
+        last_text_delta_ms: 0,
+        last_user_visible_ms: 0,
+        tools_since_visible: 0,
+        visible_chars_step: 0,
+        last_nudge_ms: 0,
+        tools_since_nudge: 0,
         compact: CompactState {
             mode: COMPACT_MODE_NONE,
             split_index: 0,
@@ -5224,28 +5254,220 @@ impl Daemon {
             }
         }
         turn := if self.sessions[si].turn.active { self.sessions[si].turn.id } else { self.sessions[si].next_turn };
-        self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, if shown.len() > 0 { shown } else { text }, code);
-        mut ready_blobs := copy_strings(blobs);
-        mut pass_emit := emit_blocks;
-        if emit_blocks && (blobs.len() > 0) {
-            ready_blobs = self.emit_blob_blocks(si, turn, blobs);
-            pass_emit = false;
-        }
         is_team := (team_msg_id.len() > 0) || (code == b"peer_message") || (code == b"team_message");
         is_user_direct := (code == b"user_prompt") && !is_team;
+        // Defer transcript emission for human messages that cannot be admitted to the provider yet
+        // (queued behind an active turn, or steering ACP / compaction) so they live cleanly in
+        // Pending Input until admitted, can be recalled with Up, and never duplicate images.
+        defer_human := is_user_direct && self.sessions[si].turn.active && (!steer || !preempt || self.is_acp(si) || (self.sessions[si].turn.phase == PH_COMPACT));
+        mut ready_blobs := copy_strings(blobs);
+        mut pass_emit := emit_blocks;
+        if !defer_human {
+            self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, if shown.len() > 0 { shown } else { text }, code);
+            if emit_blocks && (blobs.len() > 0) {
+                ready_blobs = self.emit_blob_blocks(si, turn, blobs);
+                pass_emit = false;
+            }
+        } else {
+            pass_emit = true;
+        }
         if self.sessions[si].turn.active {
             if steer {
                 if preempt {
                     self.steer_turn_with_blobs(si, text, &ready_blobs, pass_emit);
                 } else {
-                    self.sessions[si].turn.pending_steers.push(QueuedPrompt { text: text.text(), blobs: ready_blobs, emit_blocks: pass_emit, is_team: is_team, team_msg_id: team_msg_id.text(), user_direct: is_user_direct });
+                    self.sessions[si].turn.pending_steers.push(make_queued_prompt(text.text(), ready_blobs, pass_emit, is_team, team_msg_id.text(), is_user_direct, b"steer"));
+                    if !is_team {
+                        self.broadcast_pending_update(si);
+                    }
                 }
             } else {
-                self.sessions[si].queue.push(QueuedPrompt { text: text.text(), blobs: ready_blobs, emit_blocks: pass_emit, is_team: is_team, team_msg_id: team_msg_id.text(), user_direct: is_user_direct });
+                self.sessions[si].queue.push(make_queued_prompt(text.text(), ready_blobs, pass_emit, is_team, team_msg_id.text(), is_user_direct, b"queue"));
+                if !is_team {
+                    self.broadcast_pending_update(si);
+                }
             }
             return;
         }
         self.start_turn_with_blobs_direct(si, text, &ready_blobs, pass_emit, is_user_direct);
+    }
+
+    // Commits a deferred human prompt's `user_prompt` notice and `ImageRef` render blocks ONCE
+    // at provider admission time, returning normalized blob ids.
+    fn commit_human_prompt_blocks(&mut self, si: u64, turn: u64, text: &[u8], blobs: &string[]) -> string[] {
+        self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, text, b"user_prompt");
+        if blobs.len() > 0 {
+            return self.emit_blob_blocks(si, turn, blobs);
+        }
+        string[]
+    }
+
+    fn pending_prompts_json(&self, si: u64) -> json::Value {
+        mut items := json::Value[];
+        for q in &self.sessions[si].turn.pending_steers {
+            if q.is_team {
+                continue;
+            }
+            items.push(jobj(json::Member[
+                jm("id", jstr(q.id.bytes())),
+                jm("text", jstr(q.text.bytes())),
+                jm("delivery", jstr(if q.delivery.len() > 0 { q.delivery.bytes() } else { b"steer" })),
+                jm("image_count", jint(q.blobs.len())),
+                jm("blobs", strings_json(&q.blobs)),
+                jm("created_ms", jint(q.created_ms))
+            ]));
+        }
+        for q in &self.sessions[si].queue {
+            if q.is_team {
+                continue;
+            }
+            items.push(jobj(json::Member[
+                jm("id", jstr(q.id.bytes())),
+                jm("text", jstr(q.text.bytes())),
+                jm("delivery", jstr(if q.delivery.len() > 0 { q.delivery.bytes() } else { b"queue" })),
+                jm("image_count", jint(q.blobs.len())),
+                jm("blobs", strings_json(&q.blobs)),
+                jm("created_ms", jint(q.created_ms))
+            ]));
+        }
+        json::Value::Array(items)
+    }
+
+    fn broadcast_pending_update(&mut self, si: u64) {
+        raw := self.sessions[si].raw.copy();
+        payload := enc_turn_state(&raw, self.sessions[si].turn.id, self.sessions[si].state, b"pending_updated") ?? u8[];
+        if payload.len() > 0 {
+            self.to_all(.TurnStateChanged, &payload);
+        }
+    }
+
+    // Pops the most recently queued/steered human prompt (LIFO) back into the composer.
+    fn recall_pending_prompt(&mut self, si: u64) -> json::Value {
+        mut popped: QueuedPrompt? = None;
+        mut qi := self.sessions[si].queue.len();
+        while qi > 0 {
+            qi -= 1;
+            if !self.sessions[si].queue[qi].is_team {
+                popped = Some(self.sessions[si].queue.remove(qi));
+                break;
+            }
+        }
+        if popped.is_none() {
+            mut pi := self.sessions[si].turn.pending_steers.len();
+            while pi > 0 {
+                pi -= 1;
+                if !self.sessions[si].turn.pending_steers[pi].is_team {
+                    popped = Some(self.sessions[si].turn.pending_steers.remove(pi));
+                    break;
+                }
+            }
+            if !self.has_pending_human_steers(si) {
+                self.sessions[si].turn.acp_steer_after_tool = false;
+            }
+        }
+        if let Some(qp) = popped {
+            self.broadcast_pending_update(si);
+            return jobj(json::Member[
+                jm("recalled", jbool(true)),
+                jm("id", jstr(qp.id.bytes())),
+                jm("text", jstr(qp.text.bytes())),
+                jm("delivery", jstr(qp.delivery.bytes())),
+                jm("blobs", strings_json(&qp.blobs)),
+                jm("pending_prompts", self.pending_prompts_json(si))
+            ]);
+        }
+        jobj(json::Member[
+            jm("recalled", jbool(false)),
+            jm("pending_prompts", self.pending_prompts_json(si))
+        ])
+    }
+
+    // Admits a batch of queued/steered prompts into durable context & provider parts, emitting
+    // deferred human `user_prompt` + `ImageRef` blocks exactly once per item.
+    fn admit_queued_list(&mut self, si: u64, turn: u64, items: &mut QueuedPrompt[], ctx_parts: &mut rt_context::ContextPart[], acp_parts: &mut prov_types::ContentPart[]) -> (string, bool) {
+        mut combined := "".to_string();
+        mut had_human := false;
+        mut all_blobs := string[];
+        for k in items.len() {
+            if !items[k].is_team {
+                had_human = true;
+                if items[k].emit_blocks {
+                    txt := items[k].text.bytes().copy();
+                    bs := copy_strings(&items[k].blobs);
+                    ready := self.commit_human_prompt_blocks(si, turn, &txt, &bs);
+                    items[k].blobs = ready;
+                    items[k].emit_blocks = false;
+                }
+            } else if items[k].emit_blocks && (items[k].blobs.len() > 0) {
+                bs := copy_strings(&items[k].blobs);
+                ready := self.emit_blob_blocks(si, turn, &bs);
+                items[k].blobs = ready;
+                items[k].emit_blocks = false;
+            }
+            if combined.len() > 0 {
+                combined.append("\n\n");
+            }
+            combined.append(&items[k].text);
+            for b in &items[k].blobs {
+                all_blobs.push(b.bytes().text());
+            }
+        }
+        if combined.len() > 0 {
+            ctx_parts.push(rt_context::ContextPart::Text(combined.bytes().text()));
+        }
+        if all_blobs.len() > 0 {
+            self.collect_blob_parts(si, turn, &all_blobs, false, ctx_parts, acp_parts);
+        }
+        if had_human {
+            self.reset_visible_update_clock(si);
+            self.broadcast_pending_update(si);
+        }
+        (combined, had_human)
+    }
+
+    fn reset_visible_update_clock(&mut self, si: u64) {
+        self.sessions[si].turn.last_user_visible_ms = mono_ms();
+        self.sessions[si].turn.tools_since_visible = 0;
+        self.sessions[si].turn.visible_chars_step = 0;
+        self.sessions[si].turn.last_nudge_ms = 0;
+        self.sessions[si].turn.tools_since_nudge = 0;
+    }
+
+    fn note_tool_and_maybe_nudge(&mut self, si: u64) -> string {
+        if !self.sessions[si].turn.active || (self.sessions[si].parent.len() > 0) {
+            return "".to_string();
+        }
+        self.sessions[si].turn.visible_chars_step = 0;
+        self.sessions[si].turn.tools_since_visible += 1;
+        self.sessions[si].turn.tools_since_nudge += 1;
+        now := mono_ms();
+        if self.sessions[si].turn.last_user_visible_ms == 0 {
+            self.sessions[si].turn.last_user_visible_ms = now;
+        }
+        silent_ms := if now >= self.sessions[si].turn.last_user_visible_ms {
+            now - self.sessions[si].turn.last_user_visible_ms
+        } else {
+            0
+        };
+        is_acp := self.is_acp(si);
+        first_tools: u64 = if is_acp { 4 } else { 5 };
+        first_ms: u64 = if is_acp { 45000 } else { 60000 };
+        repeat_tools: u64 = if is_acp { 3 } else { 4 };
+        repeat_ms: u64 = if is_acp { 35000 } else { 45000 };
+        due := if self.sessions[si].turn.last_nudge_ms == 0 {
+            (self.sessions[si].turn.tools_since_visible >= first_tools) || (silent_ms >= first_ms)
+        } else {
+            since_nudge := if now >= self.sessions[si].turn.last_nudge_ms { now - self.sessions[si].turn.last_nudge_ms } else { 0 };
+            (self.sessions[si].turn.tools_since_nudge >= repeat_tools) || (since_nudge >= repeat_ms)
+        };
+        if !due {
+            return "".to_string();
+        }
+        self.sessions[si].turn.last_nudge_ms = now;
+        self.sessions[si].turn.tools_since_nudge = 0;
+        secs := silent_ms / 1000;
+        tc := self.sessions[si].turn.tools_since_visible;
+        f"Progress update due ({tc} tool calls, {secs}s since your last visible update): before calling another tool, send the user a brief 1-2 sentence visible update (plain text or send_user_message) summarizing what you found or did and what comes next."
     }
 
     // Removes already-acknowledged team/peer messages from both the pending steer buffer and the
@@ -5507,6 +5729,7 @@ impl Daemon {
         self.sessions[si].turn.active = true;
         self.sessions[si].turn.id = id;
         self.sessions[si].turn.user_direct = user_direct;
+        self.sessions[si].turn.last_user_visible_ms = mono_ms();
         self.sessions[si].interrupted_by_parent = false;
         self.sessions[si].last_text = "".to_string();
         self.sessions[si].undo.begin_turn_capture();
@@ -5532,7 +5755,12 @@ impl Daemon {
             parts.push(rt_context::ContextPart::Text(f"<system-reminder>{ultrathink::ULTRATHINK_REMINDER}</system-reminder>"));
         }
         mut acp_images := prov_types::ContentPart[];
-        self.collect_blob_parts(si, id, blobs, emit_blocks, &mut parts, &mut acp_images);
+        if emit_blocks && user_direct {
+            ready := self.commit_human_prompt_blocks(si, id, text, blobs);
+            self.collect_blob_parts(si, id, &ready, false, &mut parts, &mut acp_images);
+        } else {
+            self.collect_blob_parts(si, id, blobs, emit_blocks, &mut parts, &mut acp_images);
+        }
         self.append_volatile_if_changed(si, &mut parts);
         self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
         self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"");
@@ -6682,19 +6910,21 @@ impl Daemon {
         self.sessions[si].turn.compact.force_overflow = false;
         _ := err_code;
         if resume_stream {
-            if let Some(steered) = self.drain_pending_human_steers(si) {
+            mut steered := self.drain_pending_human_steers_list(si);
+            if steered.len() > 0 {
                 turn := self.sessions[si].turn.id;
                 mut parts := rt_context::ContextPart[];
-                parts.push(rt_context::ContextPart::Text(steered.text));
                 mut unused_acp := prov_types::ContentPart[];
-                self.collect_blob_parts(si, turn, &steered.blobs, steered.emit_blocks, &mut parts, &mut unused_acp);
+                _ := self.admit_queued_list(si, turn, &mut steered, &mut parts, &mut unused_acp);
                 self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
                 self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
             }
             self.open_stream_direct(si, 0);
         } else {
-            if let Some(steered) = self.drain_pending_human_steers(si) {
-                self.sessions[si].queue.insert(0, steered);
+            mut steered := self.drain_pending_human_steers_list(si);
+            while steered.len() > 0 {
+                qp := steered.remove(steered.len() - 1);
+                self.sessions[si].queue.insert(0, qp);
             }
             self.sessions[si].turn.active = false;
             self.sessions[si].turn.phase = PH_IDLE;
@@ -6702,6 +6932,9 @@ impl Daemon {
             self.set_state(si, borg_proto::TURN_STATE_IDLE, b"");
             if let Some(next) = self.pop_next_queued_turn(si) {
                 self.start_turn_with_blobs_direct(si, next.text.bytes(), &next.blobs, next.emit_blocks, next.user_direct);
+                if !next.is_team {
+                    self.broadcast_pending_update(si);
+                }
             }
         }
     }
@@ -6856,6 +7089,21 @@ impl Daemon {
                 self.close_thinking(si);
                 turn := self.sessions[si].turn.id;
                 self.sessions[si].turn.text.append(&t);
+                now_td := mono_ms();
+                self.sessions[si].turn.last_text_delta_ms = now_td;
+                mut non_ws: u64 = 0;
+                for b in t.bytes() {
+                    if (b > 32) {
+                        non_ws += 1;
+                    }
+                }
+                self.sessions[si].turn.visible_chars_step += non_ws;
+                if self.sessions[si].turn.visible_chars_step >= 16 {
+                    self.sessions[si].turn.last_user_visible_ms = now_td;
+                    self.sessions[si].turn.tools_since_visible = 0;
+                    self.sessions[si].turn.last_nudge_ms = 0;
+                    self.sessions[si].turn.tools_since_nudge = 0;
+                }
                 if self.sessions[si].turn.text_block == 0 {
                     meta := self.assistant_meta(si);
                     id := self.block_open(si, turn, Block::Markdown(borg_types::MarkdownBlock { text: t.bytes().text(), meta: meta }));
@@ -7060,23 +7308,14 @@ impl Daemon {
             self.sessions[si].turn.acp_cancelling = false;
             self.sessions[si].turn.acp_cancel_deadline_ms = 0;
             self.sessions[si].turn.acp_steer_after_tool = false;
-            mut combined := "".to_string();
-            mut blobs := string[];
-            mut emit_any := false;
+            mut drained := QueuedPrompt[];
             while self.sessions[si].turn.pending_steers.len() > 0 {
-                qp := self.sessions[si].turn.pending_steers.remove(0);
-                if combined.len() > 0 {
-                    combined.append("\n\n");
-                }
-                combined.append(&qp.text);
-                for b in &qp.blobs { blobs.push(b.bytes().text()); }
-                emit_any = emit_any || qp.emit_blocks;
+                drained.push(self.sessions[si].turn.pending_steers.remove(0));
             }
             turn := self.sessions[si].turn.id;
             mut parts := rt_context::ContextPart[];
-            parts.push(rt_context::ContextPart::Text(combined.bytes().text()));
             mut acp_images := prov_types::ContentPart[];
-            self.collect_blob_parts(si, turn, &blobs, emit_any, &mut parts, &mut acp_images);
+            (combined, _) := self.admit_queued_list(si, turn, &mut drained, &mut parts, &mut acp_images);
             self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
             self.sessions[si].turn.saw_done = false;
             self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
@@ -7381,8 +7620,10 @@ impl Daemon {
         self.sessions[si].turn.acp_cancelling = false;
         self.sessions[si].turn.acp_cancel_deadline_ms = 0;
         self.finalize_acp_tools(si, true);
-        if let Some(steered) = self.drain_pending_human_steers(si) {
-            self.sessions[si].queue.insert(0, steered);
+        mut steered := self.drain_pending_human_steers_list(si);
+        while steered.len() > 0 {
+            qp := steered.remove(steered.len() - 1);
+            self.sessions[si].queue.insert(0, qp);
         }
         self.close_step(si, false);
         self.retire_stream(si);
@@ -7432,6 +7673,9 @@ impl Daemon {
         if state != borg_proto::TURN_STATE_CANCELLED {
             if let Some(next) = self.pop_next_queued_turn(si) {
                 self.start_turn_with_blobs_direct(si, next.text.bytes(), &next.blobs, next.emit_blocks, next.user_direct);
+                if !next.is_team {
+                    self.broadcast_pending_update(si);
+                }
             } else if (state == borg_proto::TURN_STATE_COMPLETED) && self.settings.compaction.after_answer && !self.is_acp(si) {
                 self.maybe_start_compaction(si, false, false, false);
             }
@@ -7482,72 +7726,74 @@ impl Daemon {
         false
     }
 
-    // Drains all human (`!is_team`) entries from `pending_steers`, merging them in order so a
-    // failed/compacted/cancelled turn never drops user messages already echoed to the transcript.
-    fn drain_pending_human_steers(&mut self, si: u64) -> QueuedPrompt? {
-        mut combined := "".to_string();
-        mut blobs := string[];
-        mut emit_any := false;
-        mut any := false;
+    // Drains all human (`!is_team`) entries from `pending_steers` in chronological order,
+    // preserving each item's own blobs and `emit_blocks` state so images are never duplicated.
+    fn drain_pending_human_steers_list(&mut self, si: u64) -> QueuedPrompt[] {
+        mut out := QueuedPrompt[];
         mut i: u64 = 0;
         while i < self.sessions[si].turn.pending_steers.len() {
             if !self.sessions[si].turn.pending_steers[i].is_team {
-                qp := self.sessions[si].turn.pending_steers.remove(i);
-                if combined.len() > 0 {
-                    combined.append("\n\n");
-                }
-                combined.append(&qp.text);
-                for b in &qp.blobs { blobs.push(b.bytes().text()); }
-                emit_any = emit_any || qp.emit_blocks;
-                any = true;
+                out.push(self.sessions[si].turn.pending_steers.remove(i));
             } else {
                 i += 1;
             }
         }
-        if !any {
-            return None;
-        }
-        Some(QueuedPrompt { text: combined, blobs: blobs, emit_blocks: emit_any, is_team: false, team_msg_id: "".to_string(), user_direct: true })
+        out
     }
 
-    // Drains all human (`!is_team`) pending messages from `pending_steers` followed by `queue`,
-    // merging them in chronological order (matching Codex CLI's interrupt-and-send-pending flow),
-    // and clears any remaining team/peer entries from both buffers.
-    fn drain_pending_human_all(&mut self, si: u64) -> QueuedPrompt? {
-        mut combined := "".to_string();
-        mut blobs := string[];
-        mut emit_any := false;
-        mut any := false;
+    // Drains all human (`!is_team`) pending messages from `pending_steers` followed by `queue`
+    // in chronological order (matching Codex CLI's interrupt-and-send-pending flow) and clears
+    // any remaining team/peer entries from both buffers.
+    fn drain_pending_human_all_list(&mut self, si: u64) -> QueuedPrompt[] {
+        mut out := QueuedPrompt[];
         while self.sessions[si].turn.pending_steers.len() > 0 {
             qp := self.sessions[si].turn.pending_steers.remove(0);
-            if qp.is_team {
-                continue;
+            if !qp.is_team {
+                out.push(qp);
             }
-            if combined.len() > 0 {
-                combined.append("\n\n");
-            }
-            combined.append(&qp.text);
-            for b in &qp.blobs { blobs.push(b.bytes().text()); }
-            emit_any = emit_any || qp.emit_blocks;
-            any = true;
         }
         while self.sessions[si].queue.len() > 0 {
             qp := self.sessions[si].queue.remove(0);
-            if qp.is_team {
-                continue;
+            if !qp.is_team {
+                out.push(qp);
+            }
+        }
+        out
+    }
+
+    // Starts one fresh human turn from a list of drained pending prompts, emitting each item's
+    // deferred `user_prompt` notice and `ImageRef` blocks individually in order without duplicating blobs.
+    fn start_turn_from_pending(&mut self, si: u64, items: &mut QueuedPrompt[]) {
+        if items.len() == 0 {
+            return;
+        }
+        if items.len() == 1 {
+            only := items.remove(0);
+            self.start_turn_with_blobs_direct(si, only.text.bytes(), &only.blobs, only.emit_blocks, true);
+            self.broadcast_pending_update(si);
+            return;
+        }
+        next_turn_id := self.sessions[si].next_turn;
+        mut combined := "".to_string();
+        mut all_blobs := string[];
+        for k in items.len() {
+            if items[k].emit_blocks {
+                txt := items[k].text.bytes().copy();
+                bs := copy_strings(&items[k].blobs);
+                ready := self.commit_human_prompt_blocks(si, next_turn_id, &txt, &bs);
+                items[k].blobs = ready;
+                items[k].emit_blocks = false;
             }
             if combined.len() > 0 {
                 combined.append("\n\n");
             }
-            combined.append(&qp.text);
-            for b in &qp.blobs { blobs.push(b.bytes().text()); }
-            emit_any = emit_any || qp.emit_blocks;
-            any = true;
+            combined.append(&items[k].text);
+            for b in &items[k].blobs {
+                all_blobs.push(b.bytes().text());
+            }
         }
-        if !any {
-            return None;
-        }
-        Some(QueuedPrompt { text: combined, blobs: blobs, emit_blocks: emit_any, is_team: false, team_msg_id: "".to_string(), user_direct: true })
+        self.start_turn_with_blobs_direct(si, combined.bytes(), &all_blobs, false, true);
+        self.broadcast_pending_update(si);
     }
 
     pub fn cancel_turn(&mut self, si: u64, why: &[u8]) -> bool {
@@ -7555,23 +7801,27 @@ impl Daemon {
     }
 
     fn cancel_turn_with_opts(&mut self, si: u64, why: &[u8], send_pending: bool) -> bool {
-        pending_human := if send_pending {
-            self.drain_pending_human_all(si)
+        mut pending_human := if send_pending {
+            self.drain_pending_human_all_list(si)
         } else {
+            had := self.has_pending_human_steers(si) || (self.sessions[si].queue.len() > 0);
             self.sessions[si].queue.clear();
             self.sessions[si].turn.pending_steers.clear();
-            None
+            if had {
+                self.broadcast_pending_update(si);
+            }
+            QueuedPrompt[]
         };
         self.cancel_warm(si);
         self.cancel_mcp_cells_for(si, why);
         if !self.sessions[si].turn.active {
-            if let Some(next) = pending_human {
-                self.start_turn_with_blobs_direct(si, next.text.bytes(), &next.blobs, next.emit_blocks, next.user_direct);
+            if pending_human.len() > 0 {
+                self.start_turn_from_pending(si, &mut pending_human);
                 return true;
             }
             return false;
         }
-        has_pending := pending_human.is_some();
+        has_pending := pending_human.len() > 0;
         notice_why := if has_pending { b"interrupted to send pending message" } else { why };
         notice_lvl := if has_pending { borg_proto::NOTICE_LEVEL_INFO } else { borg_proto::NOTICE_LEVEL_WARNING };
         if self.sessions[si].turn.phase == PH_COMPACT {
@@ -7582,8 +7832,8 @@ impl Daemon {
             self.sessions[si].turn.active = false;
             self.sessions[si].turn.phase = PH_IDLE;
             self.set_state(si, borg_proto::TURN_STATE_CANCELLED, notice_why);
-            if let Some(next) = pending_human {
-                self.start_turn_with_blobs_direct(si, next.text.bytes(), &next.blobs, next.emit_blocks, next.user_direct);
+            if pending_human.len() > 0 {
+                self.start_turn_from_pending(si, &mut pending_human);
             }
             return true;
         }
@@ -7658,8 +7908,8 @@ impl Daemon {
             self.sessions[si].interrupted_by_parent = true;
         }
         self.complete_turn(si, borg_proto::TURN_STATE_CANCELLED, notice_why);
-        if let Some(next) = pending_human {
-            self.start_turn_with_blobs_direct(si, next.text.bytes(), &next.blobs, next.emit_blocks, next.user_direct);
+        if pending_human.len() > 0 {
+            self.start_turn_from_pending(si, &mut pending_human);
         }
         if want_warm_acp {
             self.defer_warm_acp(&warm_cwd, warm_full);
@@ -7674,6 +7924,26 @@ impl Daemon {
             }
         }
         false
+    }
+
+    // True when an open ACP tool is doing active work (not just a passive wait/schedule timer).
+    fn has_non_wait_acp_tool(&self, si: u64) -> bool {
+        for at in &self.sessions[si].turn.acp_tools {
+            if !at.terminal && !(Daemon::is_blocking_wait_tool_name(at.raw_name.bytes()) || Daemon::is_blocking_wait_tool_name(at.tool_name.bytes()) || Daemon::is_blocking_wait_tool_name(at.title.bytes())) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn trigger_acp_cancel_for_steer(&mut self, si: u64) {
+        if !self.sessions[si].turn.acp_cancelling && (self.sessions[si].acp.len() > 0) {
+            mut proc := self.sessions[si].acp.remove(0);
+            proc.send_cancel() ?? ();
+            self.sessions[si].acp.push(proc);
+            self.sessions[si].turn.acp_cancelling = true;
+            self.sessions[si].turn.acp_cancel_deadline_ms = mono_ms() + prov_router::STEER_DRAIN_MS;
+        }
     }
 
     fn step_wait_agent(&mut self, si: u64) {
@@ -7785,48 +8055,32 @@ impl Daemon {
     }
 
     fn steer_turn_with_blobs(&mut self, si: u64, text: &[u8], blobs: &string[], emit_blocks: bool) {
-        mut combined := "".to_string();
-        mut all_blobs := string[];
-        mut emit_any := emit_blocks;
-        while self.sessions[si].turn.pending_steers.len() > 0 {
-            qp := self.sessions[si].turn.pending_steers.remove(0);
-            if combined.len() > 0 {
-                combined.append("\n\n");
-            }
-            combined.append(&qp.text);
-            for b in &qp.blobs { all_blobs.push(b.bytes().text()); }
-            emit_any = emit_any || qp.emit_blocks;
-        }
-        if combined.len() > 0 {
-            combined.append("\n\n");
-        }
-        combined.append(&text.text());
-        for b in blobs { all_blobs.push(b.bytes().text()); }
         turn := self.sessions[si].turn.id;
         if (self.sessions[si].turn.phase == PH_ACP) || (self.is_acp(si) && (self.sessions[si].turn.phase == PH_APPROVAL)) {
-            self.sessions[si].turn.pending_steers.push(QueuedPrompt { text: combined, blobs: all_blobs, emit_blocks: emit_any, is_team: false, team_msg_id: "".to_string(), user_direct: true });
-            if (self.sessions[si].acp.len() == 0) || (self.sessions[si].turn.phase == PH_APPROVAL) || (self.sessions[si].turn.acp_stage != ACP_STAGE_PROMPTED) || self.has_running_acp_tool(si) {
-                // Never cancel an actively executing or pending ACP action on steer; deliver once
-                // the tool/turn finishes cleanly (explicit Esc/cancel_turn drops the ACP process).
+            self.sessions[si].turn.pending_steers.push(make_queued_prompt(text.text(), copy_strings(blobs), emit_blocks, false, "".to_string(), true, b"steer"));
+            self.broadcast_pending_update(si);
+            if (self.sessions[si].acp.len() == 0) || (self.sessions[si].turn.phase == PH_APPROVAL) || (self.sessions[si].turn.acp_stage != ACP_STAGE_PROMPTED) || self.has_non_wait_acp_tool(si) {
+                // Never cancel an actively executing non-wait ACP tool or pending approval on steer;
+                // MCP tool returns inject pending steers immediately and finish_step delivers any remainder.
                 self.sessions[si].turn.acp_steer_after_tool = true;
                 return;
             }
-            // Streaming prose with no open tool: send non-blocking `session/cancel` so borgd's
-            // event loop stays responsive while the old prompt stops.
-            if !self.sessions[si].turn.acp_cancelling {
-                mut proc := self.sessions[si].acp.remove(0);
-                proc.send_cancel() ?? ();
-                self.sessions[si].acp.push(proc);
-                self.sessions[si].turn.acp_cancelling = true;
-                self.sessions[si].turn.acp_cancel_deadline_ms = mono_ms() + prov_router::STEER_DRAIN_MS;
-            }
+            // Streaming prose or passive wait/schedule timer only: send non-blocking `session/cancel`
+            // so Gemini wakes immediately and receives the steer.
+            self.trigger_acp_cancel_for_steer(si);
             return;
         }
         ph := self.sessions[si].turn.phase;
         if ph == PH_COMPACT {
-            self.sessions[si].turn.pending_steers.push(QueuedPrompt { text: combined, blobs: all_blobs, emit_blocks: emit_any, is_team: false, team_msg_id: "".to_string(), user_direct: true });
+            self.sessions[si].turn.pending_steers.push(make_queued_prompt(text.text(), copy_strings(blobs), emit_blocks, false, "".to_string(), true, b"steer"));
+            self.broadcast_pending_update(si);
             return;
         }
+        mut batch := QueuedPrompt[];
+        while self.sessions[si].turn.pending_steers.len() > 0 {
+            batch.push(self.sessions[si].turn.pending_steers.remove(0));
+        }
+        batch.push(make_queued_prompt(text.text(), copy_strings(blobs), emit_blocks, false, "".to_string(), true, b"steer"));
         if ph == PH_STREAM {
             self.close_step(si, false);
             self.retire_stream(si);
@@ -7899,9 +8153,8 @@ impl Daemon {
         if bg_notes.len() > 0 {
             parts.push(rt_context::ContextPart::Text(f"<background-updates>\n{bg_notes}\n</background-updates>"));
         }
-        parts.push(rt_context::ContextPart::Text(combined.bytes().text()));
         mut unused_acp := prov_types::ContentPart[];
-        self.collect_blob_parts(si, turn, &all_blobs, emit_any, &mut parts, &mut unused_acp);
+        _ := self.admit_queued_list(si, turn, &mut batch, &mut parts, &mut unused_acp);
         self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
         self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
         self.open_stream(si);
@@ -7934,26 +8187,34 @@ impl Daemon {
     fn run_next_tool(&mut self, si: u64) {
         idx := self.sessions[si].turn.call_index;
         if idx >= self.sessions[si].turn.calls.len() {
+            if self.sessions[si].turn.results.len() > 0 {
+                mut had_non_msg := false;
+                for c in &self.sessions[si].turn.calls {
+                    if c.name != SEND_USER_MESSAGE_TOOL {
+                        had_non_msg = true;
+                        break;
+                    }
+                }
+                if had_non_msg {
+                    nudge := self.note_tool_and_maybe_nudge(si);
+                    if nudge.len() > 0 {
+                        last_i := self.sessions[si].turn.results.len() - 1;
+                        cur := self.sessions[si].turn.results[last_i].content.bytes().text();
+                        self.sessions[si].turn.results[last_i].content = attach_progress_nudge(cur, nudge);
+                    }
+                }
+            }
             self.record_results(si);
             turn := self.sessions[si].turn.id;
             mut steered := false;
             if self.sessions[si].turn.pending_steers.len() > 0 {
-                mut combined := "".to_string();
-                mut all_blobs := string[];
-                mut emit_any := false;
+                mut drained := QueuedPrompt[];
                 while self.sessions[si].turn.pending_steers.len() > 0 {
-                    qp := self.sessions[si].turn.pending_steers.remove(0);
-                    if combined.len() > 0 {
-                        combined.append("\n\n");
-                    }
-                    combined.append(&qp.text);
-                    for b in &qp.blobs { all_blobs.push(b.bytes().text()); }
-                    emit_any = emit_any || qp.emit_blocks;
+                    drained.push(self.sessions[si].turn.pending_steers.remove(0));
                 }
                 mut parts := rt_context::ContextPart[];
-                parts.push(rt_context::ContextPart::Text(combined));
                 mut unused_acp := prov_types::ContentPart[];
-                self.collect_blob_parts(si, turn, &all_blobs, emit_any, &mut parts, &mut unused_acp);
+                _ := self.admit_queued_list(si, turn, &mut drained, &mut parts, &mut unused_acp);
                 self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
                 steered = true;
             }
@@ -7999,6 +8260,7 @@ impl Daemon {
         turn := self.sessions[si].turn.id;
         meta := self.assistant_meta(si);
         self.commit_new(si, turn, Block::Markdown(borg_types::MarkdownBlock { text: msg.bytes().text(), meta: meta }));
+        self.reset_visible_update_clock(si);
         return ToolResult { id: c.id.bytes().text(), content: "Message delivered to user.".to_string(), is_error: false };
     }
 
@@ -8249,7 +8511,6 @@ impl Daemon {
                 err_tail := trunc_text(&sh.stderr, 500).text();
                 note := f"Background shell {sh.id} (`{sh.cmd}`) finished with exit {sh.exit_code}. stdout: {out_tail} stderr: {err_tail}";
                 self.sessions[si].pending_bg_notes.push(note.bytes().text());
-                self.notice(si, sh.turn_id, if ok { borg_proto::NOTICE_LEVEL_INFO } else { borg_proto::NOTICE_LEVEL_WARNING }, f"Background shell {sh.id} exited ({sh.exit_code}): {sh.cmd}".bytes(), b"background_done");
                 if self.sessions[si].parent.len() > 0 {
                     self.tree_delta(si);
                 }
@@ -8567,7 +8828,6 @@ impl Daemon {
                     bg_note.append(&f" Its {cell.run.outcome.images.len()} borg.image image(s) were not attached because it finished in the background; inspect them again in a foreground call.");
                 }
                 self.sessions[si].pending_bg_notes.push(bg_note);
-                self.notice(si, cell.turn_id, if ok { borg_proto::NOTICE_LEVEL_INFO } else { borg_proto::NOTICE_LEVEL_WARNING }, f"Background {cell.runtime} cell {cell.id} finished".bytes(), b"background_done");
                 fam := cell.family.bytes().copy();
                 self.return_code_worker(si, &fam, cell.temporary, cell.worker);
                 // Drop completed cell from bg_cells so active count decrements cleanly.
@@ -10128,6 +10388,14 @@ impl Daemon {
             return;
         }
         waiting := self.session_is_blocking_wait(si);
+        if waiting {
+            self.close_thinking(si);
+            tid := self.sessions[si].turn.text_block;
+            if tid != 0 {
+                self.block_commit(si, tid);
+                self.sessions[si].turn.text_block = 0;
+            }
+        }
         desired := if waiting { borg_proto::TURN_STATE_AWAITING_INPUT } else { borg_proto::TURN_STATE_RUNNING };
         if self.sessions[si].state != desired {
             self.set_state(si, desired, if waiting { b"waiting" } else { b"" });
@@ -10928,6 +11196,12 @@ impl Daemon {
         if method == b"shells.background" {
             bid := jget_u64(params, b"block_id", 0);
             return self.background_foreground_action(si, bid, jget_str(params, b"source").bytes());
+        }
+        if method == b"pending.list" {
+            return jobj(json::Member[jm("pending_prompts", self.pending_prompts_json(si))]);
+        }
+        if method == b"pending.recall" {
+            return self.recall_pending_prompt(si);
         }
         return derr(b"unknown method");
     }
@@ -11815,7 +12089,7 @@ impl Daemon {
         }
         flat := self.flat_capabilities(scout);
         cm := tool_codemode::code_mode_instructions(&flat, false);
-        f"{prefix.system_prompt}\n\n{cm}\n\nUse Borg's `runtime_exec` MCP tool (Python/Bun code mode on `borg_agent`, where every Borg capability lives on `borg`) for workspace reads, edits, commands, goals, plans, watchers, subagents, images, and external MCP tools. ALWAYS use Borg's `borg.spawn_agent`, `borg.scout`, `borg.wait_agent`, `borg.inspect_agent`, `borg.list_agents`, `borg.interrupt_agent`, and `borg.send_message` — NOT Antigravity's built-in `invoke_subagent` or `/swarm`. Do not use Antigravity's own mutation tools in place of Borg approvals."
+        f"{prefix.system_prompt}\n\n{cm}\n\nUse Borg's `runtime_exec` MCP tool (Python/Bun code mode on `borg_agent`, where every Borg capability lives on `borg`) for workspace reads, edits, commands, goals, plans, watchers, subagents, images, and external MCP tools. ALWAYS use Borg's `borg.spawn_agent`, `borg.scout`, `borg.wait_agent`, `borg.inspect_agent`, `borg.list_agents`, `borg.interrupt_agent`, and `borg.send_message` — NOT Antigravity's built-in `invoke_subagent` or `/swarm`. Do not use Antigravity's own mutation tools in place of Borg approvals. Keep the user informed throughout multi-step work: emit a brief 1-2 sentence visible update (plain text or borg_agent's `send_user_message`) before your first tool call and whenever ~4 tool calls or ~45 seconds pass without one, and always respond directly when `<incoming-messages>` or `incoming_messages` delivers a new user message."
     }
 
     fn acp_prompt(&mut self, si: u64, text: &[u8]) -> DaemonError!() {
@@ -12114,21 +12388,51 @@ impl Daemon {
         ()
     }
 
-    // Drains non-preemptive incoming team/peer messages pushed during an active ACP turn so
-    // they reach the model immediately on its next MCP tool result without cancelling the tool.
-    fn drain_acp_pending_team_steers(&mut self, si: u64) -> string {
-        if !self.sessions[si].turn.active || !self.is_acp(si) {
-            return "".to_string();
+    // Drains ALL queued pending steers (both human and team/peer) for an active ACP session so
+    // they are delivered immediately on the next MCP tool result (`runtime_exec` / `agent_mcp.call`)
+    // with zero `session/cancel` disruption — committing deferred human transcript blocks + images
+    // once and returning native MCP image payloads alongside the text.
+    fn drain_acp_pending_steers_for_mcp(&mut self, si: u64) -> (string, json::Value[]) {
+        if !self.sessions[si].turn.active || !self.is_acp(si) || (self.sessions[si].turn.pending_steers.len() == 0) {
+            return ("".to_string(), json::Value[]);
         }
+        turn := self.sessions[si].turn.id;
         mut combined := "".to_string();
-        mut i: u64 = 0;
-        while i < self.sessions[si].turn.pending_steers.len() {
-            if self.sessions[si].turn.pending_steers[i].is_team {
-                qp := self.sessions[si].turn.pending_steers.remove(i);
+        mut ctx_text := "".to_string();
+        mut all_blobs := string[];
+        mut had_human := false;
+        while self.sessions[si].turn.pending_steers.len() > 0 {
+            mut qp := self.sessions[si].turn.pending_steers.remove(0);
+            if !qp.is_team {
+                had_human = true;
+                if qp.emit_blocks {
+                    txt := qp.text.bytes().copy();
+                    bs := copy_strings(&qp.blobs);
+                    ready := self.commit_human_prompt_blocks(si, turn, &txt, &bs);
+                    qp.blobs = ready;
+                    qp.emit_blocks = false;
+                }
+                if combined.len() > 0 {
+                    combined.append("\n\n");
+                }
+                combined.append("[NEW MESSAGE FROM USER — reply directly to the user in your next message before continuing]:\n");
+                combined.append(&qp.text);
+                if ctx_text.len() > 0 {
+                    ctx_text.append("\n\n");
+                }
+                ctx_text.append(&qp.text);
+                for b in &qp.blobs {
+                    all_blobs.push(b.bytes().text());
+                }
+            } else {
                 if combined.len() > 0 {
                     combined.append("\n\n");
                 }
                 combined.append(&qp.text);
+                if ctx_text.len() > 0 {
+                    ctx_text.append("\n\n");
+                }
+                ctx_text.append(&qp.text);
                 if qp.team_msg_id.len() > 0 {
                     match Uuid::parse(&qp.team_msg_id) {
                         uid: Uuid => {
@@ -12138,14 +12442,37 @@ impl Daemon {
                         _ => {}
                     }
                 }
-            } else {
-                i += 1;
             }
         }
-        if combined.len() > 0 {
-            self.record(si, rt_context::ContextMessage::text(.User, &combined));
+        self.sessions[si].turn.acp_steer_after_tool = false;
+        mut ctx_parts := rt_context::ContextPart[];
+        mut acp_parts := prov_types::ContentPart[];
+        if ctx_text.len() > 0 {
+            ctx_parts.push(rt_context::ContextPart::Text(ctx_text));
         }
-        combined
+        if all_blobs.len() > 0 {
+            self.collect_blob_parts(si, turn, &all_blobs, false, &mut ctx_parts, &mut acp_parts);
+        }
+        if ctx_parts.len() > 0 {
+            self.record(si, rt_context::ContextMessage { role: .User, parts: ctx_parts, seq: 0 });
+        }
+        mut mcp_images := json::Value[];
+        for part in &acp_parts {
+            match part {
+                .Image(ip) => {
+                    mcp_images.push(jobj(json::Member[
+                        jm("media_type", jstr(ip.media_type.bytes())),
+                        jm("data", jstr(ip.data.bytes()))
+                    ]));
+                },
+                _ => {}
+            }
+        }
+        if had_human {
+            self.reset_visible_update_clock(si);
+            self.broadcast_pending_update(si);
+        }
+        (combined, mcp_images)
     }
 
     // Embeds pushed peer/team messages as a JSON field when the tool result is a JSON object
@@ -12348,10 +12675,15 @@ impl Daemon {
                         return;
                     }
                 }
+                if self.sessions[si].turn.active && (self.sessions[si].turn.phase == PH_ACP) && (self.sessions[si].turn.text_block != 0) && self.session_is_blocking_wait(si) && (mono_ms() >= self.sessions[si].turn.last_text_delta_ms + 1500) {
+                    tid := self.sessions[si].turn.text_block;
+                    self.block_commit(si, tid);
+                    self.sessions[si].turn.text_block = 0;
+                }
                 if self.sessions[si].turn.active && (self.sessions[si].turn.phase == PH_ACP) && self.sessions[si].turn.acp_cancelling && (self.sessions[si].turn.acp_cancel_deadline_ms > 0) && (mono_ms() >= self.sessions[si].turn.acp_cancel_deadline_ms) {
                     // The ACP agent did not answer `session/cancel` in time (e.g. hung child tool):
                     // reap the wedged process, settle partial output, and deliver the queued steer
-                    // on a fresh ACP session with canonical history replay.
+                    // on a fresh ACP session without blocking borgd.
                     if self.sessions[si].acp.len() > 0 {
                         mut wedged := self.sessions[si].acp.remove(0);
                         self.close_acp_async(&mut wedged);
@@ -12362,22 +12694,15 @@ impl Daemon {
                     self.sessions[si].turn.acp_cancelling = false;
                     self.sessions[si].turn.acp_cancel_deadline_ms = 0;
                     self.sessions[si].turn.acp_steer_after_tool = false;
-                    mut combined := "".to_string();
-                    mut blobs := string[];
-                    mut emit_any := false;
+                    mut drained := QueuedPrompt[];
                     while self.sessions[si].turn.pending_steers.len() > 0 {
-                        qp := self.sessions[si].turn.pending_steers.remove(0);
-                        if combined.len() > 0 { combined.append("\n\n"); }
-                        combined.append(&qp.text);
-                        for b in &qp.blobs { blobs.push(b.bytes().text()); }
-                        emit_any = emit_any || qp.emit_blocks;
+                        drained.push(self.sessions[si].turn.pending_steers.remove(0));
                     }
-                    if combined.len() > 0 {
+                    if drained.len() > 0 {
                         turn := self.sessions[si].turn.id;
                         mut parts := rt_context::ContextPart[];
-                        parts.push(rt_context::ContextPart::Text(combined.bytes().text()));
                         mut acp_images := prov_types::ContentPart[];
-                        self.collect_blob_parts(si, turn, &blobs, emit_any, &mut parts, &mut acp_images);
+                        (combined, _) := self.admit_queued_list(si, turn, &mut drained, &mut parts, &mut acp_images);
                         self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
                         self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
                         match self.acp_prompt_with_images(si, combined.bytes(), &acp_images) {
@@ -12562,6 +12887,13 @@ impl Daemon {
                 self.block_commit(si, bid);
             }
             self.sync_wait_state(si);
+            if terminal && (low_nm != b"runtime_exec") && (low_nm != b"python") && !Daemon::is_blocking_wait_tool_name(&low_nm) {
+                self.sessions[si].turn.tools_since_visible += 1;
+                self.sessions[si].turn.tools_since_nudge += 1;
+            }
+            if self.has_pending_human_steers(si) && (self.sessions[si].turn.phase == PH_ACP) && (self.sessions[si].turn.acp_stage == ACP_STAGE_PROMPTED) && self.session_is_blocking_wait(si) && !self.has_non_wait_acp_tool(si) {
+                self.trigger_acp_cancel_for_steer(si);
+            }
             return;
         }
         tname := if row.kind.len() > 0 { row.kind.bytes().text() } else if row.name.len() > 0 { row.name.bytes().text() } else if row.title.len() > 0 { row.title.bytes().text() } else { "tool".to_string() };
@@ -12616,6 +12948,9 @@ impl Daemon {
         at.block_id = bid;
         self.sessions[si].turn.acp_tools.push(at);
         self.sync_wait_state(si);
+        if self.has_pending_human_steers(si) && (self.sessions[si].turn.phase == PH_ACP) && (self.sessions[si].turn.acp_stage == ACP_STAGE_PROMPTED) && self.session_is_blocking_wait(si) && !self.has_non_wait_acp_tool(si) {
+            self.trigger_acp_cancel_for_steer(si);
+        }
     }
 
     fn finalize_acp_tools(&mut self, si: u64, cancelled: bool) {
@@ -13013,16 +13348,23 @@ impl Daemon {
             self.return_code_worker(si, mc.family.bytes(), mc.temporary, mc.worker);
             self.record_captures(si, &mc.run.outcome.captures);
             doc := tool_codemode::outcome_json(&mc.run.outcome, mc.runtime.bytes(), mc.temp_note.bytes());
-            incoming := self.drain_acp_pending_team_steers(si);
-            content := attach_incoming_messages(json::to_text(&doc), incoming);
+            (incoming, incoming_imgs) := self.drain_acp_pending_steers_for_mcp(si);
+            mut content := attach_incoming_messages(json::to_text(&doc), incoming);
+            nudge := self.note_tool_and_maybe_nudge(si);
+            if nudge.len() > 0 {
+                content = attach_progress_nudge(content, nudge);
+            }
             mut rmem := json::Member[
                 jm("content", jstr(content.bytes())),
                 jm("is_error", jbool(!mc.run.outcome.ok))
             ];
-            if mc.run.outcome.images.len() > 0 {
+            if (mc.run.outcome.images.len() > 0) || (incoming_imgs.len() > 0) {
                 mut imgs := json::Value[];
                 for im in &mc.run.outcome.images {
                     imgs.push(tool_codemode::clone_value(im));
+                }
+                for im in incoming_imgs {
+                    imgs.push(im);
                 }
                 rmem.push(jm("images", json::Value::Array(imgs)));
             }
@@ -13191,7 +13533,7 @@ impl Daemon {
                 }
                 self.submit_prompt_with_blobs(si, &prompt_buf, steer, &all_blobs, all_blobs.len() > 0);
             }
-            return jobj(json::Member[jm("ok", jbool(true)), jm("duplicate", jbool(r.duplicate)), jm("seq", jint(r.seq.u64())), jm("session_id", jstr(self.sessions[si].key.bytes())), jm("attached_viewers", jint(self.attached_viewers(&self.sessions[si].raw)))]);
+            return jobj(json::Member[jm("ok", jbool(true)), jm("duplicate", jbool(r.duplicate)), jm("seq", jint(r.seq.u64())), jm("session_id", jstr(self.sessions[si].key.bytes())), jm("attached_viewers", jint(self.attached_viewers(&self.sessions[si].raw))), jm("pending_prompts", self.pending_prompts_json(si))]);
         }
         if method == b"sessions.list" {
             mut order := u64[];
@@ -13321,16 +13663,28 @@ impl Daemon {
             call := prov_types::ToolCall { index: 0, id: f"mcp-{mono_ms()}", name: name.bytes().text(), arguments: args_text };
             res := self.execute_mcp_bridge_tool(si, &call, &args_v);
             mut out_content := res.content;
+            mut out_imgs := json::Value[];
             if (name != b"list_unread_team_messages") && (name != b"acknowledge_team_message") {
-                incoming := self.drain_acp_pending_team_steers(si);
+                (incoming, incoming_imgs) := self.drain_acp_pending_steers_for_mcp(si);
                 out_content = attach_incoming_messages(out_content, incoming);
+                out_imgs = incoming_imgs;
             }
-            return jobj(json::Member[
+            if (name != SEND_USER_MESSAGE_TOOL) && (name != b"list_unread_team_messages") && (name != b"acknowledge_team_message") {
+                nudge := self.note_tool_and_maybe_nudge(si);
+                if nudge.len() > 0 {
+                    out_content = attach_progress_nudge(out_content, nudge);
+                }
+            }
+            mut rmem := json::Member[
                 jm("content", jstr(out_content.bytes())),
                 jm("is_error", jbool(res.is_error))
-            ]);
+            ];
+            if out_imgs.len() > 0 {
+                rmem.push(jm("images", json::Value::Array(out_imgs)));
+            }
+            return jobj(rmem);
         }
-        if (method == b"session.compact") || method.starts_with(b"goal.") || method.starts_with(b"plan.") || method.starts_with(b"team.") || method.starts_with(b"watchers.") || method.starts_with(b"shells.") {
+        if (method == b"session.compact") || method.starts_with(b"goal.") || method.starts_with(b"plan.") || method.starts_with(b"team.") || method.starts_with(b"watchers.") || method.starts_with(b"shells.") || method.starts_with(b"pending.") {
             si := self.param_session(params) ?? return derr(b"unknown session");
             return self.session_rpc(si, method, params);
         }
@@ -14594,7 +14948,8 @@ impl Daemon {
             jm("turn_state", jint(turn_state.u64())),
             jm("turn_id", jint(turn_id)),
             jm("billing_label", jstr(billing_label.bytes())),
-            jm("team", if has_si { self.team_roster_json(si_idx) } else { json::Value::Null })
+            jm("team", if has_si { self.team_roster_json(si_idx) } else { json::Value::Null }),
+            jm("pending_prompts", if has_si { self.pending_prompts_json(si_idx) } else { json::Value::Array(json::Value[]) })
         ])
     }
 
@@ -17871,6 +18226,23 @@ fn attach_incoming_messages(content: string, incoming: string) -> string {
         }
     }
     f"{content}\n\n<incoming-messages>\n{incoming}\n</incoming-messages>"
+}
+
+fn attach_progress_nudge(content: string, nudge: string) -> string {
+    if nudge.len() == 0 {
+        return content;
+    }
+    if let Some(v) = prov_types::parse_json(content.bytes()) {
+        if let Some(obj) = v.as_object() {
+            mut ms := json::Member[];
+            for m in obj {
+                ms.push(json::Member { key: m.key.bytes().text(), value: prov_types::json_clone(&m.value) });
+            }
+            ms.push(jm("progress_update_due", jstr(nudge.bytes())));
+            return json::to_text(&jobj(ms));
+        }
+    }
+    f"{content}\n\n<system-reminder>{nudge}</system-reminder>"
 }
 
 fn acp_is_generic_wrapper_name(low: &[u8]) -> bool {

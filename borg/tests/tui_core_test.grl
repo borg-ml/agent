@@ -87,7 +87,7 @@ fn grid(st: &mut Stats) {
 fn modes(st: &mut Stats) {
     mut enter := u8[];
     tui_term::enter_modes(&mut enter, true);
-    check(st, "enter sequence", enter == "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[4 q\x1b[>15u");
+    check(st, "enter sequence", enter == "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[4 q\x1b[>31u");
     mut exit := u8[];
     tui_term::exit_modes(&mut exit, true);
     check(st, "exit sequence", exit == "\x1b[<u\x1b[0 q\x1b[?1004l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l");
@@ -175,6 +175,16 @@ fn input(st: &mut Stats) {
     check(st, "kitty release event", one_key(&parse_all("\x1b[97;1:3u"), .Char(97), 0, .Release));
     check(st, "kitty repeat event", one_key(&parse_all("\x1b[97;1:2u"), .Char(97), 0, .Repeat));
     check(st, "kitty shifted alternate key", one_key(&parse_all("\x1b[97:65;2u"), .Char(65), tui_term::MOD_SHIFT, .Press));
+    check(st, "kitty plain key with associated text (>31u)", one_key(&parse_all("\x1b[97;;97u"), .Char(97), 0, .Press));
+    check(st, "kitty Shift+a with associated text (>31u)", one_key(&parse_all("\x1b[97:65;2;65u"), .Char(65), tui_term::MOD_SHIFT, .Press));
+    check(st, "kitty Shift+a fallback without alternate", one_key(&parse_all("\x1b[97;2u"), .Char(65), tui_term::MOD_SHIFT, .Press));
+    check(st, "kitty CapsLock+a with associated text (>31u)", one_key(&parse_all("\x1b[97;65;65u"), .Char(65), tui_term::MOD_CAPS_LOCK, .Press));
+    check(st, "kitty CapsLock+a fallback without text", one_key(&parse_all("\x1b[97;65u"), .Char(65), tui_term::MOD_CAPS_LOCK, .Press));
+    check(st, "kitty CapsLock+Shift+a associated text is lowercase", one_key(&parse_all("\x1b[97;66;97u"), .Char(97), tui_term::MOD_SHIFT | tui_term::MOD_CAPS_LOCK, .Press));
+    check(st, "kitty CapsLock+Shift+a fallback XOR is lowercase", one_key(&parse_all("\x1b[97:65;66u"), .Char(97), tui_term::MOD_SHIFT | tui_term::MOD_CAPS_LOCK, .Press));
+    check(st, "kitty CapsLock+1 stays digit", one_key(&parse_all("\x1b[49;65;49u"), .Char(49), tui_term::MOD_CAPS_LOCK, .Press));
+    check(st, "kitty CapsLock+Shift+1 gives !", one_key(&parse_all("\x1b[49:33;66;33u"), .Char(33), tui_term::MOD_SHIFT | tui_term::MOD_CAPS_LOCK, .Press));
+    check(st, "kitty Ctrl+c with CapsLock stays lowercase c", one_key(&parse_all("\x1b[99;69u"), .Char(99), tui_term::MOD_CTRL | tui_term::MOD_CAPS_LOCK, .Press));
     check(st, "kitty Esc arrives undelayed", one_key(&parse_all("\x1b[27u"), .Esc, 0, .Press));
     check(st, "kitty bare modifier key", one_key(&parse_all("\x1b[57442;5u"), .Modifier(57442), tui_term::MOD_CTRL, .Press));
     check(st, "kitty Shift+Tab is BackTab", one_key(&parse_all("\x1b[9;2u"), .BackTab, tui_term::MOD_SHIFT, .Press));
@@ -471,9 +481,9 @@ fn palette(st: &mut Stats) {
     user := tui_term::message_badge_colors(tui_term::USER_LABEL_BLUE);
     borg := tui_term::message_badge_colors(tui_term::BORG_ORANGE);
     director := tui_term::message_badge_colors(tui_term::SUBAGENT_PURPLE);
-    check(st, "user badge", (user.bg == tui_term::Color::rgb(39, 47, 65)) && (user.text == tui_term::Color::rgb(186, 220, 255)));
-    check(st, "borg badge", (borg.bg == tui_term::Color::rgb(68, 43, 30)) && (borg.text == tui_term::Color::rgb(255, 212, 171)));
-    check(st, "director badge", (director.bg == tui_term::Color::rgb(54, 43, 64)) && (director.text == tui_term::Color::rgb(221, 210, 253)));
+    check(st, "user badge", (user.bg == tui_term::Color::rgb(30, 40, 56)) && (user.text == tui_term::Color::rgb(186, 220, 255)));
+    check(st, "borg badge", (borg.bg == tui_term::Color::rgb(59, 37, 21)) && (borg.text == tui_term::Color::rgb(255, 212, 171)));
+    check(st, "director badge", (director.bg == tui_term::Color::rgb(45, 36, 55)) && (director.text == tui_term::Color::rgb(221, 210, 253)));
     check(st, "hex color", tui_term::parse_hex_color("#ff8e24") == Some(tui_term::BORG_ORANGE));
     check(st, "bad hex color", tui_term::parse_hex_color("#ff8e2").is_none() && tui_term::parse_hex_color("#gg8e24").is_none());
 }

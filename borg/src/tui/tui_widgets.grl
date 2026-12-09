@@ -448,6 +448,15 @@ pub struct ImageSlot {
     pub skip_rows: u16
 }
 
+// A human prompt queued or waiting to steer the active turn (shown in the Pending Input strip).
+pub struct PendingPromptRow {
+    pub id: u8[],
+    pub text: u8[],
+    pub delivery: u8[],
+    pub image_count: u64,
+    pub blobs: u8[][]
+}
+
 // The frame's geometry. `x0`/`w` are the content column inside the horizontal margin; on the
 // launch screen `composer_*` is the centered composer and the transcript is empty.
 pub struct Layout {
@@ -460,6 +469,9 @@ pub struct Layout {
     pub transcript_h: u16,
     // Transcript text columns (the 2-col scrollbar gutter is to their right).
     pub text_w: u16,
+    // Pending Input strip positioned between the transcript and the status bar.
+    pub pending_y: u16,
+    pub pending_h: u16,
     pub status_y: u16,
     pub composer_x: u16,
     pub composer_w: u16,
@@ -637,7 +649,9 @@ pub struct Model {
     pub composer_cache_cursor: u64,
     pub composer_cache_w: u64,
     pub composer_cache_valid: bool,
-    pub composer_cache: ComposerLayout
+    pub composer_cache: ComposerLayout,
+    pub pending_prompts: PendingPromptRow[],
+    pub pending_expanded: bool
 }
 
 impl Model {
@@ -673,7 +687,7 @@ impl Model {
             home: u8[],
             now_ms: 0,
             wall_ms: 0,
-            layout: Layout { cols: 0, rows: 0, launch: false, x0: 0, w: 0, transcript_y: 0, transcript_h: 0, text_w: 0, status_y: 0, composer_x: 0, composer_w: 0, composer_y: 0, composer_h: 0, footer_y: 0, footer_h: 0, hero_y: 0, controls_y: 0 },
+            layout: Layout { cols: 0, rows: 0, launch: false, x0: 0, w: 0, transcript_y: 0, transcript_h: 0, text_w: 0, pending_y: 0, pending_h: 0, status_y: 0, composer_x: 0, composer_w: 0, composer_y: 0, composer_h: 0, footer_y: 0, footer_h: 0, hero_y: 0, controls_y: 0 },
             rendered: tui_render::RenderedTranscript { lines: tui_markdown::StyledLine[], meta: tui_render::LineMeta[], links: tui_render::LinkSpan[], rows: tui_render::RowRange[], runs: tui_render::ToolRunRange[] },
             render_key: 0,
             entry_items: u64[],
@@ -739,7 +753,9 @@ impl Model {
             composer_cache_cursor: 0,
             composer_cache_w: 0,
             composer_cache_valid: false,
-            composer_cache: ComposerLayout { lines: u8[][], starts: u64[], cursor_row: 0, cursor_col: 0 }
+            composer_cache: ComposerLayout { lines: u8[][], starts: u64[], cursor_row: 0, cursor_col: 0 },
+            pending_prompts: PendingPromptRow[],
+            pending_expanded: true
         };
     }
 
@@ -1006,6 +1022,10 @@ fn strip_redundant_detail_prefix<a>(human_name: &[u8], text: &a [u8]) -> &a [u8]
         if t.starts_with("File ") || t.starts_with("file ") || t.starts_with("Read ") || t.starts_with("read ") {
             t = t[5..t.len()].trim();
         }
+    } else if human_name == "Background" {
+        if t.starts_with("Background ") || t.starts_with("background ") {
+            t = t[11..t.len()].trim();
+        }
     } else if (human_name == "Run") || (human_name == "Execute") {
         if t.starts_with("Run `") && t.ends_with("`") && (t.len() > 6) {
             t = t[5..t.len() - 1].trim();
@@ -1055,7 +1075,7 @@ fn tool_kind(raw: &[u8]) -> u8 {
     norm := strip_borg_mcp_prefix(raw).to_lower();
     match &norm[..] {
         "spawn_agent" | "invoke_subagent" | "scout" | "list_agents" | "interrupt_agent" | "send_message" | "followup_task" | "wait_agent" | "broadcast_team" | "list_unread_team_messages" | "acknowledge_team_message" => { return tui_render::TOOL_KIND_DELEGATION; },
-        "watch" | "list_watchers" | "stop_watcher" | "await_watchers" => { return tui_render::TOOL_KIND_WATCH; },
+        "watch" | "background" | "list_watchers" | "stop_watcher" | "await_watchers" => { return tui_render::TOOL_KIND_WATCH; },
         "list_instances" | "get_message_status" => { return tui_render::TOOL_KIND_PEER; },
         _ => { return tui_render::TOOL_KIND_PLAIN; }
     }
@@ -1069,12 +1089,123 @@ fn looks_like_code_snippet(s: &[u8]) -> bool {
     if t.starts_with("import ") || t.starts_with("from ") || t.starts_with("def ") || t.starts_with("class ") || t.starts_with("for ") || t.starts_with("while ") || t.starts_with("if ") || t.starts_with("with ") || t.starts_with("try:") || t.starts_with("const ") || t.starts_with("let ") || t.starts_with("print(") || t.starts_with("borg.") || t.starts_with("#") || t.starts_with("//") || t.starts_with("{") || t.starts_with("[") {
         return true;
     }
+    if t.find(":=").is_some() || t.find("==").is_some() || t.find(" = ").is_some() {
+        return true;
+    }
     for b in t {
-        if (b == 61) || (b == 59) || (b == 10) || (b == 13) {
+        if (b == 59) || (b == 10) || (b == 13) {
             return true;
         }
     }
     return false;
+}
+
+fn extract_call_first_str(code: &[u8], needle: &[u8]) -> u8[] {
+    let Some(pos) = code.find(needle) else {
+        return u8[];
+    };
+    start := pos + needle.len();
+    if start >= code.len() {
+        return u8[];
+    }
+    mut rest := code[start..code.len()].trim();
+    // Skip optional keyword arg like `path=` or `pattern=` or `query=`
+    if (rest.len() > 0) && (rest[0] != 34) && (rest[0] != 39) {
+        if let Some(eq) = rest.find("=") {
+            if eq < 20 {
+                rest = rest[eq + 1..rest.len()].trim();
+            }
+        }
+    }
+    if rest.len() < 2 {
+        return u8[];
+    }
+    q := rest[0];
+    if (q != 34) && (q != 39) {
+        return u8[];
+    }
+    mut out := u8[];
+    mut k: u64 = 1;
+    while (k < rest.len()) && (out.len() < 80) {
+        b := rest[k];
+        if (b == 92) && (k + 1 < rest.len()) {
+            k += 2;
+            continue;
+        }
+        if b == q {
+            return out.trim().copy();
+        }
+        if (b == 10) || (b == 13) {
+            break;
+        }
+        out.push(b);
+        k += 1;
+    }
+    return u8[];
+}
+
+fn summarize_codemode_code(code: &[u8]) -> (u8[], u8[]) {
+    t := code.trim();
+    if t.len() == 0 {
+        return (u8[], u8[]);
+    }
+    if t.find("borg.read(").is_some() {
+        arg := extract_call_first_str(t, "borg.read(".bytes());
+        return ("Read".bytes().copy(), arg);
+    }
+    if t.find("borg.edit(").is_some() {
+        arg := extract_call_first_str(t, "borg.edit(".bytes());
+        return ("Edit".bytes().copy(), arg);
+    }
+    if t.find("borg.write(").is_some() {
+        arg := extract_call_first_str(t, "borg.write(".bytes());
+        return ("Write".bytes().copy(), arg);
+    }
+    if t.find("borg.search(").is_some() {
+        arg := extract_call_first_str(t, "borg.search(".bytes());
+        return ("Search".bytes().copy(), arg);
+    }
+    if t.find("borg.image(").is_some() {
+        arg := extract_call_first_str(t, "borg.image(".bytes());
+        return ("Inspect image".bytes().copy(), arg);
+    }
+    if t.find("borg.spawn_agent(").is_some() {
+        arg := extract_call_first_str(t, "borg.spawn_agent(".bytes());
+        return ("Spawn subagent".bytes().copy(), arg);
+    }
+    if t.find("borg.wait_agent(").is_some() {
+        return ("Wait for subagents".bytes().copy(), u8[]);
+    }
+    if t.find("borg.await_watchers(").is_some() {
+        return ("Await watchers".bytes().copy(), u8[]);
+    }
+    if t.find("borg.list_watchers(").is_some() {
+        return ("List watchers".bytes().copy(), u8[]);
+    }
+    if t.find("borg.send_message(").is_some() {
+        return ("Send message".bytes().copy(), u8[]);
+    }
+    if t.find("borg.update_plan(").is_some() {
+        return ("Update plan".bytes().copy(), u8[]);
+    }
+    if t.find("borg.lsp_diagnostics(").is_some() || t.find("borg.lsp_workspace_diagnostics(").is_some() {
+        arg := extract_call_first_str(t, "borg.lsp_diagnostics(".bytes());
+        return ("Check diagnostics".bytes().copy(), arg);
+    }
+    // Fall back to the first meaningful non-import, non-comment code line as detail.
+    mut pos: u64 = 0;
+    while pos < t.len() {
+        mut end := pos;
+        while (end < t.len()) && (t[end] != 10) && (t[end] != 13) {
+            end += 1;
+        }
+        ln := t[pos..end].trim();
+        if (ln.len() != 0) && !ln.starts_with("#") && !ln.starts_with("//") && !ln.starts_with("import ") && !ln.starts_with("from ") {
+            return ("Run Python".bytes().copy(), fit_width(ln, 60));
+        }
+        pos = end + 1;
+    }
+    return (u8[], u8[]);
 }
 
 fn extract_borg_exec_cmd(code: &[u8]) -> u8[] {
@@ -1192,17 +1323,21 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
         if (dl == "python") || (dl == "javascript") || (dl == "typescript") || (dl == "mcp tool runtime_exec") || (dl == "mcp tool python") {
             detail = u8[];
         }
-        if detail.len() != 0 {
-            if !looks_like_code_snippet(&detail) {
-                name = detail.copy();
-                detail = u8[];
-            }
+        if (detail.len() != 0) && !looks_like_code_snippet(&detail) {
+            name = detail.copy();
+            detail = u8[];
         } else {
             cmd := extract_borg_exec_cmd(&it.input);
             if cmd.len() != 0 {
                 name = "Run".bytes().copy();
                 detail = cmd;
                 lang = "command".bytes().copy();
+            } else if detail.len() == 0 {
+                (sn, sd) := summarize_codemode_code(&it.input);
+                if sn.len() != 0 {
+                    name = sn;
+                    detail = sd;
+                }
             }
         }
     } else if (lower == "execute") && detail.to_lower().starts_with("mcp tool ") {
@@ -1215,8 +1350,14 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
                 detail = cmd;
                 lang = "command".bytes().copy();
             } else {
-                name = "Run Python".bytes().copy();
-                detail = u8[];
+                (sn, sd) := summarize_codemode_code(&it.input);
+                if sn.len() != 0 {
+                    name = sn;
+                    detail = sd;
+                } else {
+                    name = "Run Python".bytes().copy();
+                    detail = u8[];
+                }
                 lang = "python".bytes().copy();
             }
         } else if stripped.len() != 0 {
@@ -1294,6 +1435,10 @@ fn is_user_message_call(it: &Item) -> bool {
     return (it.label == "send_user_message") || (it.label == "mcp__borg_agent__send_user_message");
 }
 
+fn can_show_responding(m: &Model) -> bool {
+    return m.turn_active && (m.status_label != "waiting") && (m.status_label != "approval");
+}
+
 fn is_operation_item(it: &Item) -> bool {
     return (it.kind == .Tool) || (it.kind == .Diff) || (it.kind == .Thinking)
         || (it.kind == .AgentMsg) || (it.kind == .PeerMsg);
@@ -1340,7 +1485,7 @@ fn build_entry_for_item(m: &Model, i: u64, last_call: u64, width: u64) -> tui_re
         e = tui_render::RenderEntry::new(.Assistant, &it.text);
         e.label = v.assistant_label.copy();
         e.meta = it.label.copy();
-        e.running = it.streaming;
+        e.running = it.streaming && can_show_responding(m);
     } else if k == .Thinking {
         e = tui_render::RenderEntry::new(.Thinking, &it.text);
         e.expanded = it.expanded;
@@ -1613,9 +1758,11 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
     for r in &m.run_views {
         h = mix(mix(mix(mix(h, r.block_id), r.scroll), flag(r.expanded)), flag(r.follow));
     }
+    can_resp := can_show_responding(m);
     v := &m.settings.values;
     h = mix_bytes(mix_bytes(h, &v.user_label), &v.assistant_label);
     h = mix(mix(mix(h, v.utc_offset_s.wrap_u64()), flag(v.auto_expand_tools)), v.diff_expansion);
+    h = mix(h, flag(can_resp));
     mut sec: u64 = 0;
     if running {
         sec = if m.freeze_timers && (m.frozen_timer_sec != 0) { m.frozen_timer_sec } else { m.wall_ms / 1000 };
@@ -1681,7 +1828,7 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
             if it.kind == .User {
                 sk = mix_bytes(sk, &m.settings.values.user_label);
             } else if it.kind == .Assistant {
-                sk = mix_bytes(sk, &m.settings.values.assistant_label);
+                sk = mix(mix_bytes(sk, &m.settings.values.assistant_label), flag(can_resp));
             } else if (it.kind == .Tool) || (it.kind == .Diff) {
                 sk = mix(mix(sk, diff_exp), flag(idx == last_call));
             } else if it.kind == .Image {
@@ -2098,6 +2245,66 @@ fn composer_content_lines_cached(m: &mut Model, text: &[u8], cursor: u64, w: u64
     return m.composer_cache.lines.len().max(m.composer_cache.cursor_row + 1).max(1).min(max_lines);
 }
 
+fn pending_row_display(p: &PendingPromptRow) -> u8[] {
+    mut out := p.text.trim().copy();
+    if (p.image_count > 0) && out.find("[Image").is_none() {
+        if out.len() != 0 {
+            out.push(32);
+        }
+        out.push(91);
+        tui_term::push_dec(&mut out, p.image_count);
+        out.append(if p.image_count == 1 { " image]" } else { " images]" });
+    }
+    return out;
+}
+
+pub fn pending_input_height(prompts: &PendingPromptRow[], panel_w: u64, expanded: bool) -> u64 {
+    if prompts.len() == 0 {
+        return 0;
+    }
+    if !expanded {
+        return 1;
+    }
+    qw := sub(panel_w, 11).max(1);
+    vis := prompts.len().min(6);
+    mut lines: u64 = 0;
+    for k in vis {
+        disp := pending_row_display(&prompts[k]);
+        lines += tui_chrome::wrap_text(&disp, qw).len().max(1);
+    }
+    if prompts.len() > vis {
+        lines += 1;
+    }
+    // 1 title row + wrapped rows + 1 blank separator row above the status bar.
+    return lines + 2;
+}
+
+fn pending_input_title(count: u64, expanded: bool, panel_w: u64) -> u8[] {
+    arrow := if expanded { "▾" } else { "▸" };
+    mut full := " ".bytes().copy();
+    full.append(arrow);
+    full.append(" Pending Input · ");
+    tui_term::push_dec(&mut full, count);
+    full.append(" · esc send · ↑ recall ");
+    if tui_term::text_width(&full) < panel_w {
+        return full;
+    }
+    mut mid := " ".bytes().copy();
+    mid.append(arrow);
+    mid.append(" Pending Input · ");
+    tui_term::push_dec(&mut mid, count);
+    mid.push(32);
+    if tui_term::text_width(&mid) < panel_w {
+        return mid;
+    }
+    mut short := " ".bytes().copy();
+    short.append(arrow);
+    short.push(32);
+    tui_term::push_dec(&mut short, count);
+    short.push(32);
+    return short;
+}
+
 fn compute_layout_cached(cols: u16, rows: u16, s: &tui_state::TuiState, m: &mut Model) -> Layout {
     c := cols.u64();
     r := rows.u64();
@@ -2106,7 +2313,7 @@ fn compute_layout_cached(cols: u16, rows: u16, s: &tui_state::TuiState, m: &mut 
     x0 := (c - w.min(c)) / 2;
     max_lines := m.settings.values.composer_max_height.max(1);
     footer_h: u64 = if m.settings.values.show_footer && (r > 4) { 1 } else { 0 };
-    launch := (m.items.len() == 0) && !m.focused_subagent;
+    launch := (m.items.len() == 0) && !m.focused_subagent && (m.pending_prompts.len() == 0);
     if launch {
         lw := tui_chrome::responsive_launch_width(w.u16()).u64().min(w);
         content := composer_content_lines_cached(m, &s.composer.text, s.composer.cursor, launch_text_w(lw), max_lines);
@@ -2119,6 +2326,7 @@ fn compute_layout_cached(cols: u16, rows: u16, s: &tui_state::TuiState, m: &mut 
         return Layout {
             cols: cols, rows: rows, launch: true, x0: x0.u16(), w: w.u16(),
             transcript_y: 0, transcript_h: 0, text_w: w.u16(),
+            pending_y: area_h.u16(), pending_h: 0,
             status_y: area_h.u16(), composer_x: lx.u16(), composer_w: lw.u16(), composer_y: (ly + 7).u16(), composer_h: ch.u16(),
             footer_y: sub(r, footer_h).u16(), footer_h: footer_h.u16(), hero_y: ly.u16(), controls_y: (ly + 7 + ch + 1).u16()
         };
@@ -2128,11 +2336,17 @@ fn compute_layout_cached(cols: u16, rows: u16, s: &tui_state::TuiState, m: &mut 
     footer_y := sub(r, footer_h);
     composer_y := sub(footer_y, ch);
     status_y := sub(composer_y, 1);
-    transcript_h := if status_y >= 2 { status_y - 1 } else { status_y };
+    find_h: u64 = if m.find.is_some() { 1 } else { 0 };
+    avail_above := sub(status_y, find_h);
+    raw_ph := pending_input_height(&m.pending_prompts, w, m.pending_expanded);
+    ph := if (raw_ph > 0) && (avail_above > 1) { raw_ph.min(sub(avail_above, 1)) } else { 0 };
+    pending_y := sub(avail_above, ph);
+    transcript_h := if ph > 0 { pending_y } else if status_y >= 2 { status_y - 1 } else { status_y };
     tw := if m.overflows && (w > 4) { w - 2 } else { w };
     return Layout {
         cols: cols, rows: rows, launch: false, x0: x0.u16(), w: w.u16(),
         transcript_y: 0, transcript_h: transcript_h.u16(), text_w: tw.u16(),
+        pending_y: pending_y.u16(), pending_h: ph.u16(),
         status_y: status_y.u16(), composer_x: x0.u16(), composer_w: w.u16(), composer_y: composer_y.u16(), composer_h: ch.u16(),
         footer_y: footer_y.u16(), footer_h: footer_h.u16(), hero_y: 0, controls_y: 0
     };
@@ -2147,7 +2361,7 @@ pub fn compute_layout(cols: u16, rows: u16, s: &tui_state::TuiState, m: &Model) 
     x0 := (c - w.min(c)) / 2;
     max_lines := v.composer_max_height.max(1);
     footer_h: u64 = if v.show_footer && (r > 4) { 1 } else { 0 };
-    launch := (m.items.len() == 0) && !m.focused_subagent;
+    launch := (m.items.len() == 0) && !m.focused_subagent && (m.pending_prompts.len() == 0);
     if launch {
         lw := tui_chrome::responsive_launch_width(w.u16()).u64().min(w);
         content: u64 = if s.composer.text.len() == 0 {
@@ -2165,6 +2379,7 @@ pub fn compute_layout(cols: u16, rows: u16, s: &tui_state::TuiState, m: &Model) 
         return Layout {
             cols: cols, rows: rows, launch: true, x0: x0.u16(), w: w.u16(),
             transcript_y: 0, transcript_h: 0, text_w: w.u16(),
+            pending_y: area_h.u16(), pending_h: 0,
             status_y: area_h.u16(), composer_x: lx.u16(), composer_w: lw.u16(), composer_y: (ly + 7).u16(), composer_h: ch.u16(),
             footer_y: sub(r, footer_h).u16(), footer_h: footer_h.u16(), hero_y: ly.u16(), controls_y: (ly + 7 + ch + 1).u16()
         };
@@ -2180,11 +2395,17 @@ pub fn compute_layout(cols: u16, rows: u16, s: &tui_state::TuiState, m: &Model) 
     footer_y := sub(r, footer_h);
     composer_y := sub(footer_y, ch);
     status_y := sub(composer_y, 1);
-    transcript_h := if status_y >= 2 { status_y - 1 } else { status_y };
+    find_h: u64 = if m.find.is_some() { 1 } else { 0 };
+    avail_above := sub(status_y, find_h);
+    raw_ph := pending_input_height(&m.pending_prompts, w, m.pending_expanded);
+    ph := if (raw_ph > 0) && (avail_above > 1) { raw_ph.min(sub(avail_above, 1)) } else { 0 };
+    pending_y := sub(avail_above, ph);
+    transcript_h := if ph > 0 { pending_y } else if status_y >= 2 { status_y - 1 } else { status_y };
     tw := if m.overflows && (w > 4) { w - 2 } else { w };
     return Layout {
         cols: cols, rows: rows, launch: false, x0: x0.u16(), w: w.u16(),
         transcript_y: 0, transcript_h: transcript_h.u16(), text_w: tw.u16(),
+        pending_y: pending_y.u16(), pending_h: ph.u16(),
         status_y: status_y.u16(), composer_x: x0.u16(), composer_w: w.u16(), composer_y: composer_y.u16(), composer_h: ch.u16(),
         footer_y: footer_y.u16(), footer_h: footer_h.u16(), hero_y: 0, controls_y: 0
     };
@@ -2731,6 +2952,76 @@ fn push_pill_hits(m: &Model, s: &mut tui_state::TuiState) {
     for p in &m.pills {
         s.viewport.push_hit(tui_state::Rect { x: p.x, y: p.y, w: p.w, h: p.h }, .StatusItem(p.kind.u8()));
     }
+    if !m.layout.launch && (m.layout.pending_h > 0) {
+        s.viewport.push_hit(tui_state::Rect { x: m.layout.x0, y: m.layout.pending_y, w: m.layout.w, h: 1 }, .PendingHeader);
+    }
+}
+
+fn draw_pending_input(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::TuiState) {
+    lay := m.layout;
+    if lay.launch || (lay.pending_h == 0) || (m.pending_prompts.len() == 0) {
+        return;
+    }
+    grid.fill(0, lay.pending_y, lay.cols, lay.pending_h, tui_term::PLAIN);
+    hov := s.hover == .PendingHeader;
+    if hov {
+        grid.fill(lay.x0, lay.pending_y, lay.w, 1, tui_term::Style { fg: tui_term::GRAY, bg: tui_term::MESSAGE_HOVER_BG, attrs: 0 });
+    }
+    title := pending_input_title(m.pending_prompts.len(), m.pending_expanded, lay.w.u64());
+    tstyle := if hov {
+        st(tui_term::GRAY, tui_term::MESSAGE_HOVER_BG, 0)
+    } else {
+        tui_term::fg(tui_term::DARK_GRAY)
+    };
+    put(grid, lay.x0, lay.pending_y, lay.x0 + lay.w, &title, tstyle);
+    if !m.pending_expanded || (lay.pending_h <= 1) {
+        return;
+    }
+    max_y := lay.pending_y + lay.pending_h;
+    mut y := lay.pending_y + 1;
+    // Keep the last row blank above the status bar when room permits.
+    body_limit := if lay.pending_h >= 3 { max_y - 1 } else { max_y };
+    qw := sub(lay.w.u64(), 11).max(1);
+    vis := m.pending_prompts.len().min(6);
+    for k in vis {
+        if y >= body_limit {
+            break;
+        }
+        p := &m.pending_prompts[k];
+        lbl_fg := if m.focused_subagent {
+            tui_term::SUBAGENT_PURPLE
+        } else if p.delivery == "queue" {
+            tui_term::GRAY
+        } else {
+            tui_term::BORG_ORANGE
+        };
+        disp := pending_row_display(p);
+        wlines := tui_chrome::wrap_text(&disp, qw);
+        nlines := wlines.len().max(1);
+        for li in nlines {
+            if y >= body_limit {
+                break;
+            }
+            mut cx := lay.x0;
+            lim := lay.x0 + lay.w;
+            if li == 0 {
+                cx = put(grid, cx, y, lim, " ↳ ".bytes(), tui_term::fg(tui_term::DARK_GRAY));
+                cx = put(grid, cx, y, lim, "Next  ".bytes(), tui_term::Style { fg: lbl_fg, bg: tui_term::RESET, attrs: tui_term::ATTR_BOLD });
+            } else {
+                cx = (lay.x0.u64() + 9).min(lim.u64()).u16();
+            }
+            if li < wlines.len() {
+                put(grid, cx, y, lim, &wlines[li], tui_term::fg(tui_term::GRAY));
+            }
+            y += 1;
+        }
+    }
+    if (m.pending_prompts.len() > vis) && (y < body_limit) {
+        mut more := "   +".bytes().copy();
+        tui_term::push_dec(&mut more, m.pending_prompts.len() - vis);
+        more.append(" more pending");
+        put(grid, lay.x0, y, lay.x0 + lay.w, &more, tui_term::fg(tui_term::DARK_GRAY));
+    }
 }
 
 fn draw_status_row(grid: &mut tui_term::CellGrid, m: &mut Model, input: &tui_chrome::StatusInput) {
@@ -2741,7 +3032,11 @@ fn draw_status_row(grid: &mut tui_term::CellGrid, m: &mut Model, input: &tui_chr
         y := lay.status_y - 1;
         match &m.find {
             Some(f) => { f.draw_find_bar(grid, y, lay.cols); },
-            None => { grid.fill(0, y, lay.cols, 1, tui_term::PLAIN); }
+            None => {
+                if lay.pending_h == 0 {
+                    grid.fill(0, y, lay.cols, 1, tui_term::PLAIN);
+                }
+            }
         }
     }
 }
@@ -4032,7 +4327,7 @@ fn tooltip_clear_regions(r: tui_state::Rect, lay: Layout) -> u8 {
     if (r_y0 < tr_y1) && (r_y1 > tr_y0) {
         bits = bits | tui_state::DIRTY_TRANSCRIPT;
     }
-    st_y0 := sub(lay.status_y.u64(), 1);
+    st_y0 := if lay.pending_h > 0 { lay.pending_y.u64() } else { sub(lay.status_y.u64(), 1) };
     st_y1 := lay.status_y.u64() + 1;
     if (r_y0 < st_y1) && (r_y1 > st_y0) {
         bits = bits | tui_state::DIRTY_STATUS;
@@ -4108,6 +4403,7 @@ pub fn draw(grid: &mut tui_term::CellGrid, s: &mut tui_state::TuiState, m: &mut 
         if d.has(tui_state::DIRTY_STATUS) || (jump != m.drawn_jump) {
             m.drawn_jump = jump;
             input := status_input(m, s);
+            draw_pending_input(grid, m, s);
             draw_status_row(grid, m, &input);
             draw_footer_row(grid, m, &input);
         }
@@ -4409,7 +4705,7 @@ pub fn kitty_transmit_escape(data: &[u8], cols: u32, rows: u32, image_id: u32) -
 // Uses `z=-1073741825` (< INT32_MIN/2) so opaque floating menus (`COMMAND_PANEL_BG`) composite cleanly above images without
 // hiding or flickering them. When real terminal cell pixels are known, omits `c=`/`r=` so the
 // terminal blits exact 1:1 device pixels without fractional resampling blur.
-pub fn kitty_place_escape_px(out: &mut u8[], x: u16, y: u16, image_id: u32, cols: u16, vis_rows: u16, full_rows: u16, skip_rows: u16, px_w: u32, px_h: u32, cell_h: u32, cell_known: bool) {
+pub fn kitty_place_escape_px_id(out: &mut u8[], x: u16, y: u16, image_id: u32, place_id: u32, cols: u16, vis_rows: u16, full_rows: u16, skip_rows: u16, px_w: u32, px_h: u32, cell_h: u32, cell_known: bool) {
     if (image_id == 0) || (cols == 0) || (vis_rows == 0) || (full_rows == 0) {
         return;
     }
@@ -4437,7 +4733,9 @@ pub fn kitty_place_escape_px(out: &mut u8[], x: u16, y: u16, image_id: u32, cols
     out.push(72);
     out.append("\x1b_Ga=p,i=");
     tui_term::push_dec(out, image_id.u64());
-    out.append(",p=1,C=1,z=-1073741825");
+    out.append(",p=");
+    tui_term::push_dec(out, place_id.max(1).u64());
+    out.append(",C=1,z=-1073741825");
     if cropped && (px_w != 0) && (px_h != 0) {
         out.append(",x=0,y=");
         tui_term::push_dec(out, sy);
@@ -4455,6 +4753,10 @@ pub fn kitty_place_escape_px(out: &mut u8[], x: u16, y: u16, image_id: u32, cols
     out.append(",q=2\x1b\\");
 }
 
+pub fn kitty_place_escape_px(out: &mut u8[], x: u16, y: u16, image_id: u32, cols: u16, vis_rows: u16, full_rows: u16, skip_rows: u16, px_w: u32, px_h: u32, cell_h: u32, cell_known: bool) {
+    kitty_place_escape_px_id(out, x, y, image_id, 1, cols, vis_rows, full_rows, skip_rows, px_w, px_h, cell_h, cell_known);
+}
+
 pub fn kitty_place_escape(out: &mut u8[], x: u16, y: u16, image_id: u32, cols: u16, vis_rows: u16, full_rows: u16, skip_rows: u16, px_w: u32, px_h: u32) {
-    kitty_place_escape_px(out, x, y, image_id, cols, vis_rows, full_rows, skip_rows, px_w, px_h, 20, false);
+    kitty_place_escape_px_id(out, x, y, image_id, 1, cols, vis_rows, full_rows, skip_rows, px_w, px_h, 20, false);
 }

@@ -916,7 +916,9 @@ pub enum HoverTarget {
     // Approval modal action button (0 approve once, 1 approve session, 2 deny).
     ApprovalBtn(u8),
     // Dictation setup modal option row.
-    DictationRow(u32)
+    DictationRow(u32),
+    // Pending Input collapsible header row above the status bar.
+    PendingHeader
 }
 
 // The microphone button's state: Off is not yet set up here (a click starts the enable flow).
@@ -1287,7 +1289,7 @@ impl StreamPulse {
 fn hover_regions(t: HoverTarget) -> u8 {
     match t {
         .None | .Composer | .MenuBox => { return 0; },
-        .StatusItem(_) | .Hint(_) => { return DIRTY_STATUS; },
+        .StatusItem(_) | .Hint(_) | .PendingHeader => { return DIRTY_STATUS; },
         .Link(_) => { return DIRTY_TRANSCRIPT; },
         .Dictation => { return DIRTY_COMPOSER; },
         .Settings(_) | .TeamRow(_) | .WatchRow(_) | .ShellRow(_) | .ApprovalBtn(_) | .DictationRow(_) => { return DIRTY_OVERLAY; },

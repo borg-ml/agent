@@ -1836,7 +1836,8 @@ fn test_images_and_background_steer(t: &mut Tally) {
     check(t, ack_status(spin_until_ack(&mut c, &mut d, &qcmd, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "img_bg: queued SendPrompt with 2nd image accepted while busy");
     spin(&mut c, &mut d, 150);
     img_mid := count_image_refs(&c);
-    check(t, d.session_busy(si) && (img_mid == img_before + 1), "img_bg: 2nd image ImageRef preview committed immediately while first turn is still running");
+    sj_pend := json::to_text(&d.settings_json(Some(si)));
+    check(t, d.session_busy(si) && (img_mid == img_before) && contains(sj_pend.bytes(), b"queued image while busy") && contains(sj_pend.bytes(), b"\"image_count\":1"), "img_bg: queued 2nd image stays in pending_prompts until admitted instead of committing prematurely");
     bg_res := d.background_foreground_action(si, 0, b"action_menu");
     bg_ok := match bg_res {
         v: json::Value => contains(json::to_text(&v).bytes(), b"\"backgrounded\":true"),
@@ -1846,7 +1847,8 @@ fn test_images_and_background_steer(t: &mut Tally) {
     check(t, contains(json::to_text(&d.settings_json(Some(si))).bytes(), b"\"shells_count\":1"), "img_bg: shells_count is 1 after explicit background");
     check(t, spin_until_idle(&mut c, &mut d, si, 10000), "img_bg: turn and queued 2nd image turn complete after explicit background");
     img_after := count_image_refs(&c);
-    check(t, img_after == img_mid, "img_bg: queued 2nd image turn did not emit a duplicate ImageRef");
+    sj_done := json::to_text(&d.settings_json(Some(si)));
+    check(t, (img_after == img_before + 1) && contains(sj_done.bytes(), b"\"pending_prompts\":[]"), "img_bg: queued 2nd image committed exactly once upon admission with no duplicate ImageRef");
     req_log3 := fs::read(f"{root}/requests.jsonl".bytes()) ?? u8[];
     check(t, contains(&req_log3, b"Command moved to background by Send to background in the TUI's right-click action menu") && !contains(&req_log3, b"by the user"), "img_bg: the background note names the client action that moved it");
     check(t, contains(json::to_text(&d.settings_json(Some(si))).bytes(), b"\"turn_active\":false"), "img_bg: settings_json reports turn_active=false once turn finishes");

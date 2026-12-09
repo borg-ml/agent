@@ -60,8 +60,8 @@ pub const TODO_ORANGE: Color = Color { kind: 2, r: 255, g: 177, b: 76 };
 pub const USER_LABEL_BLUE: Color = Color { kind: 2, r: 74, g: 163, b: 255 };
 pub const USER_TEXT: Color = Color { kind: 2, r: 198, g: 228, b: 255 };
 pub const BACKGROUND_RUNNING_TEXT: Color = Color { kind: 2, r: 142, g: 199, b: 255 };
-pub const MESSAGE_BG: Color = Color { kind: 2, r: 33, g: 25, b: 29 };
-pub const MESSAGE_HOVER_BG: Color = Color { kind: 2, r: 48, g: 36, b: 41 };
+pub const MESSAGE_BG: Color = Color { kind: 2, r: 22, g: 17, b: 19 };
+pub const MESSAGE_HOVER_BG: Color = Color { kind: 2, r: 40, g: 30, b: 35 };
 pub const COMMAND_PANEL_BG: Color = Color { kind: 2, r: 31, g: 24, b: 27 };
 pub const COMPOSER_BG: Color = Color { kind: 2, r: 35, g: 27, b: 31 };
 pub const COMPOSER_INPUT_BG: Color = Color { kind: 2, r: 20, g: 20, b: 22 };
@@ -155,7 +155,7 @@ pub fn hover_lift(c: Color) -> Color {
 }
 
 // Message badge colors (§1.1): bg = 84% MESSAGE_BG + 16% accent, text = 38% accent + 62% white,
-// truncated per channel (user → bg 39,47,65 / text 186,220,255).
+// truncated per channel (user → bg 30,40,56 / text 186,220,255).
 pub struct Badge {
     pub bg: Color,
     pub text: Color
@@ -426,7 +426,7 @@ pub enum Mode: u8 {
     FocusChange = 7,
     CursorShape = 8,
     // DISAMBIGUATE_ESCAPE_CODES | REPORT_EVENT_TYPES | REPORT_ALTERNATE_KEYS |
-    // REPORT_ALL_KEYS_AS_ESCAPE_CODES = 15, pushed on Kitty's flag stack and popped on exit.
+    // REPORT_ALL_KEYS_AS_ESCAPE_CODES | REPORT_ASSOCIATED_TEXT = 31, pushed on Kitty's flag stack and popped on exit.
     KittyKeyboard = 9
 }
 
@@ -454,7 +454,7 @@ pub fn push_mode(out: &mut u8[], m: Mode, enable: bool) {
         },
         .KittyKeyboard => {
             if enable {
-                out.append("\x1b[>15u");
+                out.append("\x1b[>31u");
             } else {
                 out.append("\x1b[<u");
             }
@@ -1357,11 +1357,26 @@ fn kitty_key(ps: &Param[]) -> KeyEvent {
         k.text = ps[2].v[0];
     }
     k.code = kitty_code(code);
-    if code == 9 && ((k.mods & MOD_SHIFT) != 0) {
+    shift := (k.mods & MOD_SHIFT) != 0;
+    caps := (k.mods & MOD_CAPS_LOCK) != 0;
+    non_text_mod := (k.mods & (MOD_CTRL | MOD_ALT | MOD_SUPER | MOD_HYPER | MOD_META)) != 0;
+    if code == 9 && shift {
         k.code = .BackTab;
     }
-    if (shifted != 0) && ((k.mods & MOD_SHIFT) != 0) && (k.code == KeyCode::Char(code)) {
-        k.code = .Char(shifted);
+    if k.code == KeyCode::Char(code) {
+        if !non_text_mod && (k.text >= 32) && (k.text != 127) && !((k.text >= 57344) && (k.text <= 63743)) {
+            k.code = .Char(k.text);
+        } else if !non_text_mod {
+            if (code >= 97) && (code <= 122) {
+                if shift != caps {
+                    k.code = .Char(if (shifted != 0) && shift { shifted } else { code - 32 });
+                }
+            } else if (shifted != 0) && shift {
+                k.code = .Char(shifted);
+            }
+        } else if (shifted != 0) && shift {
+            k.code = .Char(shifted);
+        }
     }
     return k;
 }

@@ -367,6 +367,11 @@ pub fn encode_provide_secret(cmd_id: &[u8], session: &[u8], request_id: &[u8], s
 }
 
 // Parses and fully validates a framed message of `kind` (lane taken from the schema).
+fn is_pending_updated_turn_state(capnp: &[u8]) -> bool {
+    m := decode_message(.TurnStateChanged, capnp) ?? return false;
+    return borg_proto::TurnStateChanged::root(&m).detail_bytes() == "pending_updated";
+}
+
 pub fn decode_message<a>(kind: borg_proto::Kind, bytes: &a [u8]) -> borg_proto::Status!borg_proto::Message<a> {
     info := borg_proto::message_info(kind_u64(kind)) ?? return borg_proto::Status::ERR_KIND;
     return borg_proto::decode_frame(kind_u64(kind), info.lane.u8().u64(), bytes);
@@ -546,6 +551,13 @@ pub fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms:
             // Builds 0.25.0 committed `say` and `send_user_message` text as this notice; saved
             // sessions still hold them. They read as assistant messages.
             it = tui_widgets::Item::message(.Assistant, block_id, n.text_bytes());
+        } else if n.code_bytes() == "background_done" {
+            // Historical sessions emitted standalone background_done notices; fold them into
+            // the surrounding actions run as completed background rows.
+            it = tui_widgets::Item::new(.Tool, block_id);
+            it.label = "background".bytes().copy();
+            it.text = n.text_bytes().copy();
+            it.status = if level == 2 { tui_widgets::TOOL_FAILED } else { tui_widgets::TOOL_SUCCEEDED };
         } else if n.code_bytes() == "goal" {
             it = goal_item(block_id, n.text_bytes());
         } else {
@@ -1790,7 +1802,9 @@ pub struct SavedThread {
     pub context_max: u64,
     pub watches_count: u64,
     pub shells_count: u64,
-    pub title: u8[]
+    pub title: u8[],
+    pub pending_prompts: tui_widgets::PendingPromptRow[],
+    pub pending_expanded: bool
 }
 
 pub const GIT_JOB_COMMIT: u8 = 1;
@@ -2245,16 +2259,39 @@ impl AppController {
     }
 
     // Sends `text`; during a turn it steers that turn, or waits for it to finish when `queue`.
+    fn is_acp_lane(&self) -> bool {
+        p := self.model.header.provider.to_lower();
+        m := self.model.header.model.to_lower();
+        return (p == "acp") || (p == "google") || (p == "gemini") || (p == "antigravity") || m.starts_with("gemini-");
+    }
+
+    fn will_defer_prompt(&self, queue: bool) -> bool {
+        return self.turn_active() && (queue || self.is_acp_lane());
+    }
+
     pub fn send_prompt(&mut self, text: &[u8], queue: bool) {
         if text.trim().len() == 0 {
             return;
         }
-        mut user := tui_widgets::Item::message(.User, 0, text);
-        user.at_ms = self.wall_ms();
-        self.model.items.push(user);
-        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
-        self.state.viewport.follow_tail = true;
-        self.state.viewport.scroll = 0;
+        defer_pending := self.will_defer_prompt(queue);
+        if defer_pending {
+            deliv := (if queue { "queue" } else { "steer" }).bytes().copy();
+            self.model.pending_prompts.push(tui_widgets::PendingPromptRow {
+                id: u8[],
+                text: text.copy(),
+                delivery: deliv,
+                image_count: 0,
+                blobs: u8[][]
+            });
+            self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_TRANSCRIPT);
+        } else {
+            mut user := tui_widgets::Item::message(.User, 0, text);
+            user.at_ms = self.wall_ms();
+            self.model.items.push(user);
+            self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+            self.state.viewport.follow_tail = true;
+            self.state.viewport.scroll = 0;
+        }
         self.redo_stack.clear();
         if self.session_id.len() != 16 {
             // First prompt of a new session: create it, send the prompt on its ack.
@@ -2345,13 +2382,30 @@ impl AppController {
             self.send_prompt(&body, queue);
             return;
         }
-        mut user := tui_widgets::Item::message(.User, 0, &body);
-        user.at_ms = self.wall_ms();
-        user.attachments = labels;
-        self.model.items.push(user);
-        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
-        self.state.viewport.follow_tail = true;
-        self.state.viewport.scroll = 0;
+        defer_pending := self.will_defer_prompt(queue);
+        if defer_pending {
+            mut hex_blobs := u8[][];
+            for bid in &blobs {
+                hex_blobs.push(net_tunnel::hex(bid));
+            }
+            deliv := (if queue { "queue" } else { "steer" }).bytes().copy();
+            self.model.pending_prompts.push(tui_widgets::PendingPromptRow {
+                id: u8[],
+                text: body.copy(),
+                delivery: deliv,
+                image_count: blobs.len(),
+                blobs: hex_blobs
+            });
+            self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_TRANSCRIPT);
+        } else {
+            mut user := tui_widgets::Item::message(.User, 0, &body);
+            user.at_ms = self.wall_ms();
+            user.attachments = labels;
+            self.model.items.push(user);
+            self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+            self.state.viewport.follow_tail = true;
+            self.state.viewport.scroll = 0;
+        }
         self.redo_stack.clear();
         mut waiting_session := false;
         if self.session_id.len() != 16 {
@@ -2682,6 +2736,8 @@ impl AppController {
         self.model.shells_count = 0;
         self.model.watch_rows.clear();
         self.model.shell_rows.clear();
+        self.model.pending_prompts.clear();
+        self.model.pending_expanded = true;
         self.turn_id = 0;
         self.turn_state = 0;
         self.ended_turn_id = 0;
@@ -2736,7 +2792,9 @@ impl AppController {
             context_max: self.model.header.context_max,
             watches_count: self.model.watches_count,
             shells_count: self.model.shells_count,
-            title: self.model.header.title.copy()
+            title: self.model.header.title.copy(),
+            pending_prompts: self.model.pending_prompts.replace(tui_widgets::PendingPromptRow[]),
+            pending_expanded: self.model.pending_expanded
         };
         mut k: u64 = 0;
         while k < self.saved_threads.len() {
@@ -2786,6 +2844,8 @@ impl AppController {
         self.model.watches_count = snap.watches_count;
         self.model.shells_count = snap.shells_count;
         self.model.header.title = snap.title;
+        self.model.pending_prompts = snap.pending_prompts;
+        self.model.pending_expanded = snap.pending_expanded;
         self.model.render_key = 0;
         self.img_dirty = true;
         self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
@@ -2935,7 +2995,7 @@ impl AppController {
         }
         prev := self.state.hover;
         is_bg := match prev {
-            .Entry(_) | .Link(_) | .RunHeader(_) | .Scrollbar | .StatusItem(_) | .Hint(_) | .Dictation => true,
+            .Entry(_) | .Link(_) | .RunHeader(_) | .Scrollbar | .StatusItem(_) | .Hint(_) | .Dictation | .PendingHeader => true,
             _ => false
         };
         if is_bg {
@@ -5174,12 +5234,16 @@ impl AppController {
                         None => {}
                     }
                 } else if self.state.composer.history_index.is_none() {
-                    match self.composer_vertical_target(true) {
-                        Some(to) => { self.move_composer_to(to, false, true); },
-                        None => {
-                            if self.state.composer.history_prev() {
-                                self.clear_composer_selection();
-                                self.edited(.Discrete);
+                    if (self.model.pending_prompts.len() != 0) && (self.state.composer.text.trim().len() == 0) {
+                        self.recall_pending_prompt();
+                    } else {
+                        match self.composer_vertical_target(true) {
+                            Some(to) => { self.move_composer_to(to, false, true); },
+                            None => {
+                                if self.state.composer.history_prev() {
+                                    self.clear_composer_selection();
+                                    self.edited(.Discrete);
+                                }
                             }
                         }
                     }
@@ -5894,7 +5958,115 @@ impl AppController {
                 None => {}
             }
             self.notice("Moved action to background", false);
+        } else if method == "pending.list" {
+            match result.get("pending_prompts") {
+                Some(pp) => { self.apply_pending_prompts(pp); },
+                None => {}
+            }
+        } else if method == "pending.recall" {
+            match result.get("pending_prompts") {
+                Some(pp) => { self.apply_pending_prompts(pp); },
+                None => {}
+            }
+            if opt_bool(result, "recalled") ?? false {
+                txt := text_of(result, "text");
+                blobs := opt_texts(result, "blobs") ?? u8[][];
+                self.apply_recalled_prompt(&txt, &blobs);
+            }
         }
+    }
+
+    fn apply_pending_prompts(&mut self, v: &json::Value) {
+        let Some(arr) = v.as_array() else {
+            return;
+        };
+        mut next := tui_widgets::PendingPromptRow[];
+        for x in arr {
+            txt := text_of(x, "text");
+            deliv := text_of(x, "delivery");
+            id := text_of(x, "id");
+            blobs := opt_texts(x, "blobs") ?? u8[][];
+            ic := opt_u64(x, "image_count") ?? blobs.len();
+            next.push(tui_widgets::PendingPromptRow {
+                id: id,
+                text: txt,
+                delivery: if deliv.len() != 0 { deliv } else { "steer".bytes().copy() },
+                image_count: ic,
+                blobs: blobs
+            });
+        }
+        mut changed := next.len() != self.model.pending_prompts.len();
+        if !changed {
+            for k in next.len() {
+                a := &next[k];
+                b := &self.model.pending_prompts[k];
+                if (a.id != b.id) || (a.text != b.text) || (a.delivery != b.delivery) || (a.image_count != b.image_count) {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+        was_empty := self.model.pending_prompts.len() == 0;
+        now_empty := next.len() == 0;
+        self.model.pending_prompts = next;
+        if was_empty != now_empty {
+            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+        } else {
+            self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_TRANSCRIPT);
+        }
+    }
+
+    fn apply_recalled_prompt(&mut self, text: &[u8], blobs: &u8[][]) {
+        if self.state.composer.text.trim().len() == 0 {
+            self.state.composer.clear();
+        } else if !self.state.composer.text.ends_with("\n") {
+            self.state.composer.cursor = self.state.composer.text.len();
+            self.state.composer.insert("\n");
+        } else {
+            self.state.composer.cursor = self.state.composer.text.len();
+        }
+        mut attach_datas := u8[][];
+        for hex_id in blobs {
+            if let Some(raw_id) = net_tunnel::unhex(hex_id) {
+                for bi in self.blob_cache.len() {
+                    if self.blob_cache[bi].blob_id == raw_id[..] {
+                        attach_datas.push(self.blob_cache[bi].data.copy());
+                        break;
+                    }
+                }
+            }
+        }
+        if text.len() != 0 {
+            self.state.composer.insert(text);
+        }
+        for data in attach_datas {
+            if (self.state.composer.text.len() != 0) && !self.state.composer.text.ends_with(" ") && !self.state.composer.text.ends_with("\n") {
+                self.state.composer.insert(" ");
+            }
+            self.state.composer.image_chip(data);
+        }
+        self.clear_composer_selection();
+        self.edited(.Discrete);
+    }
+
+    pub fn recall_pending_prompt(&mut self) -> bool {
+        if self.model.pending_prompts.len() == 0 {
+            return false;
+        }
+        if (self.client != 0) && (self.session_id.len() == 16) {
+            params := self.session_params();
+            self.call_rpc("pending.recall", &params);
+            return true;
+        }
+        let Some(p) = self.model.pending_prompts.pop() else {
+            return false;
+        };
+        self.apply_recalled_prompt(&p.text, &p.blobs);
+        self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+        return true;
     }
 
     // `/extensions`: each Blu extension with its state and tool count, and the skill count.
@@ -6046,6 +6218,10 @@ impl AppController {
         }
         match v.get("team") {
             Some(tm) => { self.apply_team_json(tm); },
+            None => {}
+        }
+        match v.get("pending_prompts") {
+            Some(pp) => { self.apply_pending_prompts(pp); },
             None => {}
         }
         match opt_texts(v, "models") {
@@ -7207,6 +7383,10 @@ impl AppController {
                 }
             },
             .Dictation => { self.toggle_dictation(); },
+            .PendingHeader => {
+                self.model.pending_expanded = !self.model.pending_expanded;
+                self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+            },
             .StatusItem(k) => { self.pill_click(tui_widgets::pill_kind(k)); },
             .Hint(n) => {
                 if n == 0 {
@@ -8034,6 +8214,7 @@ impl AppController {
         ch := if self.model.img_cell_h != 0 { self.model.img_cell_h } else { 20 };
         cell_known := self.model.img_cell_known;
         settling := self.wheel.is_active() || ((self.img_settle_ms != 0) && (self.now_ms < self.img_settle_ms));
+        mut place_id: u32 = 1;
         for slot in &self.model.image_slots {
             if slot.item >= self.model.items.len() {
                 continue;
@@ -8128,7 +8309,8 @@ impl AppController {
                     out.append(&tx_bytes);
                 }
                 ce := &self.img_cache[ci];
-                tui_widgets::kitty_place_escape_px(out, slot.x, slot.y, ce.kitty_id, slot.cols, slot.rows, slot.full_rows, slot.skip_rows, ce.px_w, ce.px_h, ch, cell_known);
+                tui_widgets::kitty_place_escape_px_id(out, slot.x, slot.y, ce.kitty_id, place_id, slot.cols, slot.rows, slot.full_rows, slot.skip_rows, ce.px_w, ce.px_h, ch, cell_known);
+                place_id += 1;
                 self.kitty_drawn = true;
             } else if self.img_proto == .Halfblock {
                 esc := &self.img_cache[ci].esc;
@@ -8259,7 +8441,18 @@ impl AppController {
                         } else if it.kind == .Thinking {
                             it.expanded = v.auto_expand_thinking;
                         }
+                        is_non_asst := it.kind != .Assistant;
                         self.model.items.push(it);
+                        if is_non_asst && (self.model.items.len() >= 2) {
+                            mut prev_k: u64 = 0;
+                            while prev_k + 1 < self.model.items.len() {
+                                if (self.model.items[prev_k].kind == .Assistant) && self.model.items[prev_k].streaming {
+                                    self.model.items[prev_k].streaming = false;
+                                    self.model.items[prev_k].touch();
+                                }
+                                prev_k += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -8356,7 +8549,14 @@ impl AppController {
             if ev.session_id != self.session_id {
                 return;
             }
-            self.set_turn(ev.turn_id, st);
+            pending_updated := (ev.capnp.len() != 0) && is_pending_updated_turn_state(&ev.capnp);
+            if !pending_updated || (st != self.turn_state) || ((ev.turn_id != 0) && (ev.turn_id != self.turn_id)) {
+                self.set_turn(ev.turn_id, st);
+            }
+            if (pending_updated || (self.model.pending_prompts.len() != 0)) && (self.client != 0) && (self.session_id.len() == 16) {
+                params := self.session_params();
+                self.call_rpc("pending.list", &params);
+            }
         } else if t == ffi_client::BorgEventType::SubagentTreeDelta.u32() {
             self.apply_tree_delta(&ev.capnp);
         } else if t == ffi_client::BorgEventType::BlobChunk.u32() {
@@ -8667,15 +8867,15 @@ impl AppController {
             self.model.turn_started_ms = self.now_ms;
         }
         self.model.status_label = if state == tui_widgets::TURN_AWAITING_APPROVAL { "approval".bytes().copy() } else if state == tui_widgets::TURN_AWAITING_INPUT { "waiting".bytes().copy() } else if state == tui_widgets::TURN_CANCELLING { "cancelling".bytes().copy() } else if now_active { u8[] } else if (state == tui_widgets::TURN_FAILED) || (state == tui_widgets::TURN_CANCELLED) { tui_widgets::turn_state_name(state).bytes().copy() } else { u8[] };
-        if !now_active {
+        if !now_active || (state == tui_widgets::TURN_AWAITING_INPUT) || (state == tui_widgets::TURN_AWAITING_APPROVAL) {
             for i in self.model.items.len() {
-                if self.model.items[i].streaming {
+                if self.model.items[i].streaming && (!now_active || (self.model.items[i].kind == .Assistant)) {
                     self.model.items[i].streaming = false;
                     self.model.items[i].touch();
                     self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
                 }
             }
-            if was && (self.client != 0) && (self.session_id.len() == 16) {
+            if !now_active && was && (self.client != 0) && (self.session_id.len() == 16) {
                 params := self.session_params();
                 self.call_rpc("settings.get", &params);
             }

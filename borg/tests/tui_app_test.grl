@@ -3693,6 +3693,80 @@ fn hydrate_goal_draft_inspector_and_color_regressions(st: &mut Stats) {
     check(st, "SUBAGENT_PURPLE matches PEER_PURPLE violet", tui_term::SUBAGENT_PURPLE == tui_term::PEER_PURPLE);
 }
 
+fn pending_strip_bg_fold_responding_and_kitty_regressions(st: &mut Stats) {
+    // 1. Gemini ACP active turn defers user prompt into Pending Input (no duplicate transcript
+    //    User card), renders the strip, toggles collapse on PendingHeader click, and recalls via Up.
+    mut app := tui_app::AppController::new(100, 30);
+    app.session_id = u8[77; 16];
+    app.model.header.provider = "acp".bytes().copy();
+    app.model.header.model = "gemini-4-neon".bytes().copy();
+    app.model.items.push(tui_widgets::Item::message(.User, 1, "initial task"));
+    app.set_turn(1, tui_widgets::TURN_RUNNING);
+    app.send_prompt("follow up while gemini runs", false);
+    check(st, "ACP active steer defers to pending_prompts instead of items", (app.model.items.len() == 1) && (app.model.pending_prompts.len() == 1) && (app.model.pending_prompts[0].text == "follow up while gemini runs"));
+    frame(&mut app, 1000);
+    check(st, "Pending Input strip renders above status bar", (app.model.layout.pending_h >= 3) && find_row(&app, "Pending Input").is_some() && find_row(&app, "follow up while gemini runs").is_some());
+    hdr_y := app.model.layout.pending_y;
+    hdr_x := app.model.layout.x0 + 2;
+    click(&mut app, hdr_x, hdr_y.u64());
+    frame(&mut app, 1016);
+    check(st, "clicking PendingHeader collapses Pending Input to 1 row", !app.model.pending_expanded && (app.model.layout.pending_h == 1) && find_row(&app, "▸ Pending Input · 1").is_some());
+    app.handle_event(key(.Up, 0));
+    check(st, "Up on empty composer recalls pending prompt", (app.model.pending_prompts.len() == 0) && (app.state.composer.text == "follow up while gemini runs"));
+
+    // 2. Historical background_done SystemNotice folds into a completed background Tool item.
+    mut fold_app := tui_app::AppController::new(100, 30);
+    fold_app.session_id = sid();
+    mut bgb := borg_proto::Builder::new();
+    bgr := borg_proto::RenderBlockCommitBuilder::init_root(&mut bgb) ?? panic("init");
+    bgr.set_session_id(&mut bgb, &sid()) ?? panic("sid");
+    bgr.set_block_id(&mut bgb, 50) ?? panic("bid");
+    bgr.set_seq(&mut bgb, 1) ?? panic("seq");
+    bgr.set_turn_id(&mut bgb, 1) ?? panic("turn");
+    bgblk := bgr.init_block(&mut bgb) ?? panic("block");
+    bgn := bgblk.init_system_notice(&mut bgb) ?? panic("notice");
+    bgn.set_level(&mut bgb, borg_proto::NoticeLevel(borg_proto::NOTICE_LEVEL_INFO)) ?? panic("level");
+    bgn.set_code(&mut bgb, "background_done") ?? panic("code");
+    bgn.set_text(&mut bgb, "Background python cell py-38 finished (exit 0)") ?? panic("text");
+    bgb.finish(borg_proto::Kind::RenderBlockCommit.u8().u64()) ?? panic("finish");
+    mut bgev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockCommit.u32());
+    bgev.session_id = sid();
+    bgev.block_id = 50;
+    bgev.capnp = bgb.bytes().copy();
+    fold_app.ingest(&bgev);
+    check(st, "legacy background_done notice folds into completed background Tool", (fold_app.model.items.len() == 1) && (fold_app.model.items[0].kind == .Tool) && (fold_app.model.items[0].label == "background") && (fold_app.model.items[0].status == tui_widgets::TOOL_SUCCEEDED));
+
+    // 3. Stuck `◌ responding` clears when entering TURN_AWAITING_INPUT or when a later tool commits.
+    mut resp := tui_app::AppController::new(100, 30);
+    resp.set_turn(2, tui_widgets::TURN_RUNNING);
+    mut asst := tui_widgets::Item::message(.Assistant, 10, "Working on it");
+    asst.streaming = true;
+    resp.model.items.push(asst);
+    frame(&mut resp, 1000);
+    check(st, "streaming assistant shows responding while running", find_row(&resp, "◌ responding").is_some());
+    resp.set_turn(2, tui_widgets::TURN_AWAITING_INPUT);
+    frame(&mut resp, 1016);
+    check(st, "entering TURN_AWAITING_INPUT clears stuck responding indicator", !resp.model.items[0].streaming && find_row(&resp, "◌ responding").is_none());
+
+    // 4. runtime_exec without action summarizes borg.read(...) instead of bare Ran Python.
+    mut cm := tui_app::AppController::new(100, 30);
+    mut titem := tui_widgets::Item::new(.Tool, 60);
+    titem.label = "runtime_exec".bytes().copy();
+    titem.text = "python".bytes().copy();
+    titem.input = "borg.read(\"src/main.grl\")".bytes().copy();
+    titem.status = tui_widgets::TOOL_SUCCEEDED;
+    cm.model.items.push(titem);
+    frame(&mut cm, 1000);
+    check(st, "runtime_exec without action summarizes borg.read call", find_row(&cm, "Read").is_some() && find_row(&cm, "src/main.grl").is_some());
+
+    // 5. Unique Kitty placement IDs prevent same-image duplicates from clobbering each other.
+    mut k1 := u8[];
+    mut k2 := u8[];
+    tui_widgets::kitty_place_escape_px_id(&mut k1, 2, 4, 9, 1, 20, 8, 8, 0, 200, 160, 20, true);
+    tui_widgets::kitty_place_escape_px_id(&mut k2, 2, 14, 9, 2, 20, 8, 8, 0, 200, 160, 20, true);
+    check(st, "kitty_place_escape_px_id emits distinct p= IDs", k1.find(",p=1,").is_some() && k2.find(",p=2,").is_some());
+}
+
 fn main() -> u64 {
     mut st := Stats { passed: 0, failed: 0 };
     launch_88x56(&mut st);
@@ -3735,6 +3809,7 @@ fn main() -> u64 {
     waiting_state_sharp_images_and_hover_overlay(&mut st);
     ready_desync_action_labels_and_click_copy_regressions(&mut st);
     hydrate_goal_draft_inspector_and_color_regressions(&mut st);
+    pending_strip_bg_fold_responding_and_kitty_regressions(&mut st);
     println(f"tui_app_test: {st.passed} passed, {st.failed} failed");
     if st.failed != 0 {
         return 1;
