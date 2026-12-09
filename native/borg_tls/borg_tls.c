@@ -27,7 +27,6 @@
 #define SOCK_ERRNO() WSAGetLastError()
 #define SOCK_WOULD_BLOCK(e) ((e) == WSAEWOULDBLOCK)
 #define SOCK_INTR(e) ((e) == WSAEINTR)
-#define SOCK_IO_MAX ((size_t)INT_MAX)
 #define BORG_THREAD_LOCAL __declspec(thread)
 #else
 #include <sys/socket.h>
@@ -35,7 +34,6 @@
 #define SOCK_ERRNO() errno
 #define SOCK_WOULD_BLOCK(e) ((e) == EAGAIN || (e) == EWOULDBLOCK)
 #define SOCK_INTR(e) ((e) == EINTR)
-#define SOCK_IO_MAX ((size_t)SSIZE_MAX)
 #define BORG_THREAD_LOCAL _Thread_local
 #endif
 
@@ -149,25 +147,23 @@ int borg_tls_last_error(const BorgTlsConn *conn, char *buf, size_t cap)
 
 /* ---- socket BIO (send/recv with MSG_NOSIGNAL; never closes the fd) ------- */
 
-static int sock_write(BIO *b, const char *data, size_t len, size_t *written)
+/* Use classic BIO_meth_set_write/read returning -1 on errors (matching OpenSSL's
+ * bss_sock.c): on OpenSSL 3.5.x, a bwrite_ex callback returning 0 on a hard error
+ * like EPIPE can make SSL_write_ex report success instead of SSL_ERROR_SYSCALL. */
+static int sock_write(BIO *b, const char *data, int len)
 {
     Sock *s = BIO_get_data(b);
     BIO_clear_retry_flags(b);
-    *written = 0;
-    if (len == 0)
-        return 1;
-    if (len > SOCK_IO_MAX)
-        len = SOCK_IO_MAX;
+    if (!data || len <= 0)
+        return 0;
     for (;;) {
 #if defined(_WIN32)
-        int n = send((SOCKET)s->fd, data, (int)len, 0);
+        int n = send((SOCKET)s->fd, data, len, 0);
 #else
-        ssize_t n = send(s->fd, data, len, MSG_NOSIGNAL);
+        ssize_t n = send(s->fd, data, (size_t)len, MSG_NOSIGNAL);
 #endif
-        if (n >= 0) {
-            *written = (size_t)n;
-            return 1;
-        }
+        if (n >= 0)
+            return (int)n;
         int e = SOCK_ERRNO();
         if (SOCK_INTR(e))
             continue;
@@ -175,29 +171,24 @@ static int sock_write(BIO *b, const char *data, size_t len, size_t *written)
             BIO_set_retry_write(b);
         else
             s->err = e;
-        return 0;
+        return -1;
     }
 }
 
-static int sock_read(BIO *b, char *data, size_t len, size_t *readbytes)
+static int sock_read(BIO *b, char *data, int len)
 {
     Sock *s = BIO_get_data(b);
     BIO_clear_retry_flags(b);
-    *readbytes = 0;
-    if (len == 0)
-        return 1;
-    if (len > SOCK_IO_MAX)
-        len = SOCK_IO_MAX;
+    if (!data || len <= 0)
+        return 0;
     for (;;) {
 #if defined(_WIN32)
-        int n = recv((SOCKET)s->fd, data, (int)len, 0);
+        int n = recv((SOCKET)s->fd, data, len, 0);
 #else
-        ssize_t n = recv(s->fd, data, len, 0);
+        ssize_t n = recv(s->fd, data, (size_t)len, 0);
 #endif
-        if (n > 0) {
-            *readbytes = (size_t)n;
-            return 1;
-        }
+        if (n > 0)
+            return (int)n;
         if (n == 0) {
             s->eof = 1;
             return 0;
@@ -209,7 +200,7 @@ static int sock_read(BIO *b, char *data, size_t len, size_t *readbytes)
             BIO_set_retry_read(b);
         else
             s->err = e;
-        return 0;
+        return -1;
     }
 }
 
@@ -296,8 +287,8 @@ static int ctx_init(Ctx *c, const SSL_METHOD *method, int min_version, const uns
     SSL_CTX_clear_mode(c->ssl_ctx, SSL_MODE_AUTO_RETRY);
 
     c->bio_method = BIO_meth_new(BIO_TYPE_SOURCE_SINK | BIO_TYPE_DESCRIPTOR, "borg_tls_socket");
-    if (!c->bio_method || !BIO_meth_set_write_ex(c->bio_method, sock_write) ||
-        !BIO_meth_set_read_ex(c->bio_method, sock_read) ||
+    if (!c->bio_method || !BIO_meth_set_write(c->bio_method, sock_write) ||
+        !BIO_meth_set_read(c->bio_method, sock_read) ||
         !BIO_meth_set_ctrl(c->bio_method, sock_ctrl)) {
         fail_thread("cannot create socket BIO method");
         return 0;
