@@ -836,6 +836,109 @@ fn when(unix_ms: u64, offset_s: i64, clock: bool) -> u8[] {
     return out;
 }
 
+// ---- usage formatting (`/usage` cards and the providers page) ----
+
+fn weekday(day: i64) -> &'static str {
+    w := (day + 4) % 7;
+    if w == 0 { return "Sun"; }
+    if w == 1 { return "Mon"; }
+    if w == 2 { return "Tue"; }
+    if w == 3 { return "Wed"; }
+    if w == 4 { return "Thu"; }
+    if w == 5 { return "Fri"; }
+    return "Sat";
+}
+
+fn local_day(secs: i64) -> i64 {
+    return if secs >= 0 { secs / 86400 } else { (secs - 86399) / 86400 };
+}
+
+// `[████████████░░░░░░░░] 62% left`: 20 cells of what is left.
+pub fn usage_bar(used_percent: u64) -> string {
+    left := 100 - used_percent.min(100);
+    filled := left * 20 / 100;
+    mut out := txt("[");
+    for _ in filled {
+        out.append("█");
+    }
+    for _ in 20 - filled {
+        out.append("░");
+    }
+    out.append("] ");
+    out.append(&dec(left));
+    out.append("% left");
+    return out.text();
+}
+
+// When `at_ms` falls in local time: `yesterday|today|tomorrow HH:MM`, a weekday within the
+// coming week, else `8 Dec` (or `8 Dec 2027` in another year).
+pub fn local_when(at_ms: u64, now_ms: u64, offset_s: i64) -> string {
+    at := (at_ms / 1000).i64() + offset_s;
+    now := (now_ms / 1000).i64() + offset_s;
+    d := time::date_time_at(at, 0);
+    days := local_day(at) - local_day(now);
+    clock := cat(&[&two(d.hour), ":".bytes(), &two(d.minute)]);
+    mut out := u8[];
+    if days == -1 {
+        out = cat(&["yesterday ".bytes(), &clock]);
+    } else if days == 0 {
+        out = cat(&["today ".bytes(), &clock]);
+    } else if days == 1 {
+        out = cat(&["tomorrow ".bytes(), &clock]);
+    } else if (days >= 2) && (days <= 6) {
+        out = cat(&[weekday(local_day(at)).bytes(), " ".bytes(), &clock]);
+    } else {
+        out = cat(&[&dec(d.day), " ".bytes(), month(d.month).bytes()]);
+        if d.year != time::date_time_at(now, 0).year {
+            out.push(32);
+            out.append(&dec(d.year.max(0).u64()));
+        }
+    }
+    return out.text();
+}
+
+// How long until a limit resets, then when: `in 6d 3h (Sun 15:00)`, or `now (today 14:59)`.
+pub fn reset_text(at_ms: u64, now_ms: u64, offset_s: i64) -> string {
+    when_text := local_when(at_ms, now_ms, offset_s);
+    if at_ms <= now_ms + 59999 {
+        return f"now ({when_text})";
+    }
+    minutes := (at_ms - now_ms) / 60000;
+    mut until := u8[];
+    if minutes < 60 {
+        until = cat(&[&dec(minutes), "m".bytes()]);
+    } else if minutes < 1440 {
+        until = cat(&[&dec(minutes / 60), "h ".bytes(), &dec(minutes % 60), "m".bytes()]);
+    } else if minutes % 1440 < 60 {
+        until = cat(&[&dec(minutes / 1440), "d".bytes()]);
+    } else {
+        until = cat(&[&dec(minutes / 1440), "d ".bytes(), &dec(minutes % 1440 / 60), "h".bytes()]);
+    }
+    return f"in {until.text()} ({when_text})";
+}
+
+// `1,234,567`.
+pub fn fmt_count(n: u64) -> string {
+    raw := dec(n);
+    mut out := u8[];
+    for i, c in &raw {
+        if (i > 0) && ((raw.len() - i) % 3 == 0) {
+            out.push(44);
+        }
+        out.push(c);
+    }
+    return out.text();
+}
+
+// The first letter upper-cased: `max` -> `Max`.
+pub fn title_case(s: &[u8]) -> string {
+    mut out := s.copy();
+    if (out.len() != 0) && (out[0] >= 97) && (out[0] <= 122) {
+        out[0] = out[0] - 32;
+    }
+    return out.text();
+}
+
 // A login name the credential store and `~/.borg/accounts/<provider>/<name>` can carry: 1–40
 // printable ASCII characters starting with a letter or digit, none of `/\:*?"<>|`, no trailing
 // space or `.`, and no double space.

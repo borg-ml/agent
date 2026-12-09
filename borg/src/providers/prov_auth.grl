@@ -1360,10 +1360,10 @@ pub fn parse_lane(text: &[u8]) -> Lane? {
         "claude" | "anthropic" => {
             return Some(.Claude);
         },
-        "codex" | "openai" | "chatgpt" => {
+        "codex" | "openai" | "chatgpt" | "gpt" => {
             return Some(.Codex);
         },
-        "gemini" | "google" => {
+        "gemini" | "google" | "antigravity" | "agy" => {
             return Some(.Gemini);
         },
         "opencode" | "opencode-go" | "go" => {

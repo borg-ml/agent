@@ -54,6 +54,12 @@ fn codex_device_redirect() -> &'static str {
 fn codex_usage_url() -> &'static str {
     "https://chatgpt.com/backend-api/wham/usage"
 }
+fn codex_reset_credits_url() -> &'static str {
+    "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
+}
+fn opencode_go_usage_url() -> &'static str {
+    "https://opencode.ai/zen/go/v1/usage"
+}
 fn mistral_vibe_sign_in_url() -> &'static str {
     "https://console.mistral.ai/api/vibe/sign-in"
 }
@@ -851,6 +857,18 @@ pub fn redeem_claude_reset(
     grant_id: &[u8],
     base: &[u8]
 ) -> prov_auth::AuthError!json::Value {
+    redeem_claude_reset_with_request(access_token, org_uuid, program, grant_id, "", base)
+}
+
+// `redeem_claude_reset` with an idempotency `request_id` (sent when non-empty).
+pub fn redeem_claude_reset_with_request(
+    access_token: &[u8],
+    org_uuid: &[u8],
+    program: &[u8],
+    grant_id: &[u8],
+    request_id: &[u8],
+    base: &[u8]
+) -> prov_auth::AuthError!json::Value {
     mut valid := org_uuid.len() > 0;
     for b in org_uuid {
         valid = valid && (
@@ -868,6 +886,9 @@ pub fn redeem_claude_reset(
     body.str("program", program);
     if grant_id.len() > 0 {
         body.str("grant_id", grant_id);
+    }
+    if request_id.len() > 0 {
+        body.str("request_id", request_id);
     }
     url := prov_router::rebase_url(
         &f"https://api.anthropic.com/api/organizations/{org_uuid.text()}/reset_rate_limits",
@@ -891,12 +912,118 @@ pub fn fetch_codex_usage(
     account_id: &[u8],
     base: &[u8]
 ) -> prov_auth::AuthError!json::Value {
+    url := prov_router::rebase_url(codex_usage_url().bytes(), base);
+    json_answer(fetch("GET", &url, codex_headers(access_token, account_id), "", "ChatGPT usage")?, "ChatGPT usage")
+}
+
+fn codex_headers(access_token: &[u8], account_id: &[u8]) -> prov_types::Header[] {
     mut h := prov_types::Header[];
     h.push(header("Authorization", &f"Bearer {access_token.text()}"));
     h.push(header("ChatGPT-Account-Id", account_id));
     h.push(header("originator", "borg"));
-    url := prov_router::rebase_url(codex_usage_url().bytes(), base);
-    json_answer(fetch("GET", &url, h, "", "ChatGPT usage")?, "ChatGPT usage")
+    h
+}
+
+// The ChatGPT subscription's banked rate-limit reset credits for `account_id`.
+pub fn fetch_codex_reset_credits(
+    access_token: &[u8],
+    account_id: &[u8],
+    base: &[u8]
+) -> prov_auth::AuthError!json::Value {
+    url := prov_router::rebase_url(codex_reset_credits_url().bytes(), base);
+    json_answer(
+        fetch("GET", &url, codex_headers(access_token, account_id), "", "ChatGPT reset credits")?,
+        "ChatGPT reset credits"
+    )
+}
+
+// Spends one banked ChatGPT reset credit (`credit_id`, or the provider's choice when empty).
+pub fn consume_codex_reset_credit(
+    access_token: &[u8],
+    account_id: &[u8],
+    credit_id: &[u8],
+    request_id: &[u8],
+    base: &[u8]
+) -> prov_auth::AuthError!json::Value {
+    mut body := prov_types::JsonObject::new();
+    body.str("redeem_request_id", request_id);
+    if credit_id.len() > 0 {
+        body.str("credit_id", credit_id);
+    }
+    mut h := codex_headers(access_token, account_id);
+    h.push(header("Content-Type", "application/json"));
+    url := prov_router::rebase_url(&f"{codex_reset_credits_url()}/consume", base);
+    json_answer(
+        fetch("POST", &url, h, &json::to_text(&body.value()), "ChatGPT reset")?,
+        "ChatGPT reset"
+    )
+}
+
+// The OpenCode Go subscription's rolling, weekly and monthly usage for `api_key`.
+pub fn fetch_opencode_go_usage(api_key: &[u8], base: &[u8]) -> prov_auth::AuthError!json::Value {
+    mut h := prov_types::Header[];
+    h.push(header("Authorization", &f"Bearer {api_key.text()}"));
+    h.push(header("Accept", "application/json"));
+    url := prov_router::rebase_url(opencode_go_usage_url().bytes(), base);
+    json_answer(fetch("GET", &url, h, "", "OpenCode Go usage")?, "OpenCode Go usage")
+}
+
+// Gemini quota from the official Antigravity CLI (`agy usage --json`), read within 10 s with
+// API keys removed so the subscription login answers.
+pub fn fetch_antigravity_usage() -> prov_auth::AuthError!json::Value {
+    unavailable := "Antigravity usage is unavailable; run agy acp --login on this host";
+    mut argv := string[];
+    argv.push("agy".text());
+    argv.push("usage".text());
+    argv.push("--json".text());
+    mut keys := string[];
+    keys.push("GEMINI_API_KEY".text());
+    keys.push("GOOGLE_API_KEY".text());
+    mut vals := string[];
+    vals.push("".text());
+    vals.push("".text());
+    mut child := match prov_router::spawn_child_env(&argv, "", &keys, &vals) {
+        c: prov_router::Child => c,
+        e: prov_router::NetError => {
+            return prov_auth::AuthError::Io("start agy; install the official Antigravity CLI".text());
+        }
+    };
+    deadline := host::now_ms() + 10000;
+    mut doc: json::Value? = None;
+    while doc.is_none() {
+        now := host::now_ms();
+        if now >= deadline {
+            break;
+        }
+        match child.read_line(deadline - now) {
+            line: string => {
+                if let Some(v) = prov_types::parse_json(line.bytes().trim()) {
+                    if prov_types::is_object(&v) {
+                        doc = Some(v);
+                    }
+                }
+            },
+            e: prov_router::NetError => {
+                break;
+            }
+        }
+    }
+    code := child.close(2000);
+    let Some(v) = doc else {
+        return prov_auth::AuthError::Io(unavailable.text());
+    };
+    if (code != 0) && (code != -1) {
+        return prov_auth::AuthError::Io(unavailable.text());
+    }
+    mut name := "".text();
+    if let Some(cmd) = v.get("command") {
+        name = prov_types::text_of(cmd, "name");
+    }
+    if (prov_types::text_of(&v, "status").bytes() != "SUCCESS".bytes())
+        || (name.bytes() != "usage".bytes()) {
+        return prov_auth::AuthError::Io(unavailable.text());
+    }
+    v
 }
 
 // ---- Vendor CLI sign-in ----------------------------------------------------------------------
