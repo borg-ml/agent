@@ -5,6 +5,18 @@ Git comparison.
 
 ## Unreleased (since 0.25.2)
 
+- Fixed `borg_tls` custom BIO error handling on OpenSSL 3.5.x (switched from
+  `BIO_meth_set_write_ex`/`read_ex` to `BIO_meth_set_write`/`read` returning
+  `-1` on hard socket errors so `EPIPE` is always reported as
+  `BORG_TLS_ERR_SYSCALL` instead of silently succeeding).
+
+- Fixed a null-pointer `qsort(NULL, 0)` undefined behavior crash in
+  `borg-cua-linux` (`cua_private_capabilities`) on headless hosts where
+  `/dev/dri` exists with no `renderD*` nodes.
+
+- Fixed the `native C11 substrate` GitHub Actions CI job to build and test all
+  native libraries via `./native/build_all.sh test`.
+
 ## 0.25.2 (2026-12-09)
 
 - Major TUI responsiveness upgrade matching high-refresh-rate displays across
