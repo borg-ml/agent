@@ -3904,6 +3904,88 @@ fn subagent_controls_and_targeting_regressions(st: &mut Stats) {
     check(st, "/goal in subagent view enqueues ControlGoal command", (a.outbox.len() > 0) && (a.outbox[a.outbox.len() - 1].kind == borg_proto::Kind::ControlGoal.u32()));
 }
 
+fn compaction_start_end_and_resume_regressions(st: &mut Stats) {
+    mut app := tui_app::AppController::new(110, 34);
+    app.session_id = sid();
+    app.now_ms = 10_000;
+
+    // 1. TurnStateChanged(RUNNING, "compacting") sets status_label to "compacting".
+    mut tsb := borg_proto::Builder::new();
+    tsr := borg_proto::TurnStateChangedBuilder::init_root(&mut tsb) ?? panic("ts init");
+    tsr.set_session_id(&mut tsb, &sid()) ?? panic("ts sid");
+    tsr.set_turn_id(&mut tsb, 7) ?? panic("ts tid");
+    tsr.set_state(&mut tsb, borg_proto::TurnState(borg_proto::TURN_STATE_RUNNING)) ?? panic("ts st");
+    tsr.set_detail(&mut tsb, "compacting") ?? panic("ts det");
+    tsb.finish(borg_proto::Kind::TurnStateChanged.u8().u64()) ?? panic("ts fin");
+    mut tsev := tui_app::ClientEvent::new(ffi_client::BorgEventType::TurnStateChanged.u32());
+    tsev.session_id = sid();
+    tsev.turn_id = 7;
+    tsev.state = borg_proto::TURN_STATE_RUNNING.u32();
+    tsev.capnp = tsb.bytes().copy();
+    app.ingest(&tsev);
+    check(st, "TurnStateChanged compacting sets compacting status label", app.model.status_label == "compacting");
+
+    // 2. compaction_started renders pulsing Compacting card with live indicator.
+    mut sb := borg_proto::Builder::new();
+    sr := borg_proto::RenderBlockCommitBuilder::init_root(&mut sb) ?? panic("init");
+    sr.set_session_id(&mut sb, &sid()) ?? panic("sid");
+    sr.set_block_id(&mut sb, 201) ?? panic("bid");
+    sr.set_seq(&mut sb, 1) ?? panic("seq");
+    sr.set_turn_id(&mut sb, 7) ?? panic("turn");
+    sr.set_created_at_ms(&mut sb, 1_700_000_000_000) ?? panic("ts");
+    sblk := sr.init_block(&mut sb) ?? panic("blk");
+    sn := sblk.init_system_notice(&mut sb) ?? panic("n");
+    sn.set_level(&mut sb, borg_proto::NoticeLevel(borg_proto::NOTICE_LEVEL_INFO)) ?? panic("lvl");
+    sn.set_code(&mut sb, "compaction_started") ?? panic("code");
+    sn.set_text(&mut sb, "Compacting context (500000 tokens)...") ?? panic("txt");
+    sb.finish(borg_proto::Kind::RenderBlockCommit.u8().u64()) ?? panic("fin");
+    mut sev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockCommit.u32());
+    sev.session_id = sid();
+    sev.block_id = 201;
+    sev.capnp = sb.bytes().copy();
+    app.ingest(&sev);
+    frame(&mut app, 10_000);
+    check(st, "compaction_started renders live Compacting card", (app.model.items.len() == 1) && (app.model.items[0].kind == .Compaction) && app.model.items[0].streaming && find_row(&app, "Compacting").is_some() && find_row(&app, "● compacting").is_some());
+
+    // 3. compaction_summary settles the start card (with frozen duration) and renders Compacted context card.
+    mut eb := borg_proto::Builder::new();
+    er := borg_proto::RenderBlockCommitBuilder::init_root(&mut eb) ?? panic("init");
+    er.set_session_id(&mut eb, &sid()) ?? panic("sid");
+    er.set_block_id(&mut eb, 202) ?? panic("bid");
+    er.set_seq(&mut eb, 2) ?? panic("seq");
+    er.set_turn_id(&mut eb, 7) ?? panic("turn");
+    er.set_created_at_ms(&mut eb, 1_700_000_006_000) ?? panic("ts");
+    eblk := er.init_block(&mut eb) ?? panic("blk");
+    en := eblk.init_system_notice(&mut eb) ?? panic("n");
+    en.set_level(&mut eb, borg_proto::NoticeLevel(borg_proto::NOTICE_LEVEL_INFO)) ?? panic("lvl");
+    en.set_code(&mut eb, "compaction_summary") ?? panic("code");
+    en.set_text(&mut eb, "Compacted context (500000 -> 42000 tokens, 6s).") ?? panic("txt");
+    eb.finish(borg_proto::Kind::RenderBlockCommit.u8().u64()) ?? panic("fin");
+    mut eev := tui_app::ClientEvent::new(ffi_client::BorgEventType::RenderBlockCommit.u32());
+    eev.session_id = sid();
+    eev.block_id = 202;
+    eev.capnp = eb.bytes().copy();
+    app.ingest(&eev);
+    frame(&mut app, 16_000);
+    check(st, "compaction_summary settles start card and shows Compacted context", (app.model.items.len() == 2) && !app.model.items[0].streaming && (app.model.items[0].elapsed_ms == 6000) && find_row(&app, "Compaction started").is_some() && find_row(&app, "Compacted context").is_some() && find_row(&app, "500000 -> 42000").is_some());
+
+    // 4. TurnStateChanged(RUNNING, "") clears compacting label.
+    mut tsb2 := borg_proto::Builder::new();
+    tsr2 := borg_proto::TurnStateChangedBuilder::init_root(&mut tsb2) ?? panic("ts2 init");
+    tsr2.set_session_id(&mut tsb2, &sid()) ?? panic("ts2 sid");
+    tsr2.set_turn_id(&mut tsb2, 7) ?? panic("ts2 tid");
+    tsr2.set_state(&mut tsb2, borg_proto::TurnState(borg_proto::TURN_STATE_RUNNING)) ?? panic("ts2 st");
+    tsr2.set_detail(&mut tsb2, "") ?? panic("ts2 det");
+    tsb2.finish(borg_proto::Kind::TurnStateChanged.u8().u64()) ?? panic("ts2 fin");
+    mut tsev2 := tui_app::ClientEvent::new(ffi_client::BorgEventType::TurnStateChanged.u32());
+    tsev2.session_id = sid();
+    tsev2.turn_id = 7;
+    tsev2.state = borg_proto::TURN_STATE_RUNNING.u32();
+    tsev2.capnp = tsb2.bytes().copy();
+    app.ingest(&tsev2);
+    check(st, "TurnStateChanged empty detail clears compacting status label", app.model.status_label.len() == 0);
+}
+
 fn main() -> u64 {
     mut st := Stats { passed: 0, failed: 0 };
     launch_88x56(&mut st);
@@ -3949,6 +4031,7 @@ fn main() -> u64 {
     pending_strip_bg_fold_responding_and_kitty_regressions(&mut st);
     goal_plan_resume_and_run_header_regressions(&mut st);
     subagent_controls_and_targeting_regressions(&mut st);
+    compaction_start_end_and_resume_regressions(&mut st);
     println(f"tui_app_test: {st.passed} passed, {st.failed} failed");
     if st.failed != 0 {
         return 1;

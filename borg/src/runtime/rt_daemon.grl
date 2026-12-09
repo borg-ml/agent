@@ -1074,6 +1074,7 @@ const COMPACT_MODE_CODEX_SERVER: u8 = 1;
 const COMPACT_MODE_IN_PLACE: u8 = 2;
 const COMPACT_MODE_TEXT_FOLD: u8 = 3;
 const COMPACT_MODE_ANTHROPIC_SERVER: u8 = 4;
+const COMPACT_MODE_ACP_NATIVE: u8 = 5;
 
 const BILLING_UNKNOWN: u8 = 0;
 const BILLING_SUBSCRIPTION: u8 = 1;
@@ -1205,9 +1206,14 @@ struct CompactState {
     through_seq: u64,
     resume_stream: bool,
     force_overflow: bool,
+    start_emitted: bool,
+    before_tokens: u64,
+    started_ms: u64,
     text: string,
     server: rt_context::ServerCompactionPart[],
-    active_calls: string[]
+    active_calls: string[],
+    acp_resume_text: string,
+    acp_resume_images: prov_types::ContentPart[]
 }
 
 struct CacheState {
@@ -1423,9 +1429,14 @@ fn idle_turn() -> Turn {
             through_seq: 0,
             resume_stream: false,
             force_overflow: false,
+            start_emitted: false,
+            before_tokens: 0,
+            started_ms: 0,
             text: "".to_string(),
             server: rt_context::ServerCompactionPart[],
-            active_calls: string[]
+            active_calls: string[],
+            acp_resume_text: "".to_string(),
+            acp_resume_images: prov_types::ContentPart[]
         }
     }
 }
@@ -1479,6 +1490,8 @@ struct Session {
     acp_full: bool,
     // Last reported input/cached token count from provider usage updates.
     context_used: u64,
+    // Peak context tokens reported on the current live ACP session (detects upstream compaction).
+    acp_peak_context: u64,
     // Commands and Python cells moved to the background when the user sent a message mid-run.
     bg_shells: BgShell[],
     bg_cells: BgCell[],
@@ -2936,6 +2949,7 @@ impl Daemon {
             acp_model: "".to_string(),
             acp_full: false,
             context_used: 0,
+            acp_peak_context: 0,
             bg_shells: BgShell[],
             bg_cells: BgCell[],
             worker: tool_codemode::CodeWorker[],
@@ -3559,7 +3573,7 @@ impl Daemon {
 
     fn busy(&self) -> bool {
         for s in &self.sessions {
-            if s.turn.active && ((s.turn.phase == PH_STREAM) || (s.turn.phase == PH_TOOLS) || (s.turn.phase == PH_ACP) || (s.turn.phase == PH_EXEC) || (s.turn.phase == PH_PYTHON)) {
+            if s.turn.active && ((s.turn.phase == PH_STREAM) || (s.turn.phase == PH_TOOLS) || (s.turn.phase == PH_ACP) || (s.turn.phase == PH_EXEC) || (s.turn.phase == PH_PYTHON) || (s.turn.phase == PH_COMPACT)) {
                 return true;
             }
         }
@@ -3635,7 +3649,7 @@ impl Daemon {
             }
         }
         for s in &self.sessions {
-            if s.turn.active && (s.turn.phase == PH_ACP) && (s.acp.len() > 0) {
+            if s.turn.active && ((s.turn.phase == PH_ACP) || ((s.turn.phase == PH_COMPACT) && (s.turn.compact.mode == COMPACT_MODE_ACP_NATIVE))) && (s.acp.len() > 0) {
                 afd := s.acp[0].stdout_fd();
                 if afd >= 0 {
                     fds.push(afd);
@@ -3782,6 +3796,10 @@ impl Daemon {
                         }
                     } else if s.turn.phase == PH_WAIT_AGENT {
                         if (s.turn.wait_deadline_ms > 0) && (mono_ms() >= s.turn.wait_deadline_ms) {
+                            non_io = true;
+                        }
+                    } else if (s.turn.phase == PH_COMPACT) && (s.turn.compact.mode == COMPACT_MODE_ACP_NATIVE) {
+                        if (s.acp.len() == 0) || s.acp[0].has_queued() {
                             non_io = true;
                         }
                     } else if (s.turn.phase == PH_STREAM) || (s.turn.phase == PH_COMPACT) {
@@ -5995,6 +6013,18 @@ impl Daemon {
         self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
         self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"");
         if self.is_acp(si) {
+            if self.acp_can_native_compact(si) && (self.effective_context_tokens(si) >= self.acp_compaction_soft_limit(si)) {
+                self.sessions[si].turn.compact.acp_resume_text = text.text();
+                self.sessions[si].turn.compact.acp_resume_images = acp_images;
+                if self.maybe_start_compaction(si, false, true, false) && (self.sessions[si].turn.phase == PH_COMPACT) {
+                    return;
+                }
+                acp_images = prov_types::ContentPart[];
+                while self.sessions[si].turn.compact.acp_resume_images.len() > 0 {
+                    acp_images.push(self.sessions[si].turn.compact.acp_resume_images.remove(0));
+                }
+                self.sessions[si].turn.compact.acp_resume_text = "".to_string();
+            }
             for ci in self.conns.len() {
                 self.flush_peer(ci);
             }
@@ -6602,9 +6632,14 @@ impl Daemon {
         prov := self.provider_id(si);
         model := self.sessions[si].model.bytes();
         mut win: u64 = 0;
-        if let Some(ce) = self.find_catalog_entry(prov.bytes(), model) {
-            if ce.context_window > 0 {
-                win = ce.context_window;
+        if (self.sessions[si].acp.len() > 0) && (self.sessions[si].acp[0].client.context_size > 0) {
+            win = self.sessions[si].acp[0].client.context_size;
+        }
+        if (win == 0) {
+            if let Some(ce) = self.find_catalog_entry(prov.bytes(), model) {
+                if ce.context_window > 0 {
+                    win = ce.context_window;
+                }
             }
         }
         if win == 0 {
@@ -6617,9 +6652,14 @@ impl Daemon {
     fn sync_compaction_budget(&mut self, si: u64) -> (rt_context::TokenBudget, u64) {
         prov := self.provider_id(si);
         mut raw_win: u64 = 0;
-        if let Some(ce) = self.find_catalog_entry(prov.bytes(), self.sessions[si].model.bytes()) {
-            if ce.context_window > 0 {
-                raw_win = ce.context_window;
+        if (self.sessions[si].acp.len() > 0) && (self.sessions[si].acp[0].client.context_size > 0) {
+            raw_win = self.sessions[si].acp[0].client.context_size;
+        }
+        if raw_win == 0 {
+            if let Some(ce) = self.find_catalog_entry(prov.bytes(), self.sessions[si].model.bytes()) {
+                if ce.context_window > 0 {
+                    raw_win = ce.context_window;
+                }
             }
         }
         if raw_win == 0 {
@@ -6631,6 +6671,50 @@ impl Daemon {
             self.sessions[si].compaction[0].keep_recent_tokens = keep;
         }
         (budget, keep)
+    }
+
+    fn acp_can_native_compact(&self, si: u64) -> bool {
+        (self.sessions[si].acp.len() > 0)
+            && self.sessions[si].acp[0].client.supports_compact
+            && (self.sessions[si].acp[0].client.session_id.len() > 0)
+            && !self.sessions[si].acp[0].client.prompting()
+    }
+
+    // Antigravity (`agy acp`) triggers its own silent internal CHECKPOINT compaction at ~50% of
+    // its advertised window (~512k on 1M) without emitting a compaction-start notification.
+    // Proactively compacting at 45% (unless overridden in `[compaction.budgets]`) lets Borg drive
+    // `/compact` cleanly with visible start and end events.
+    fn acp_compaction_soft_limit(&mut self, si: u64) -> u64 {
+        (budget, _) := self.sync_compaction_budget(si);
+        prov := self.provider_id(si);
+        key := f"{prov}/{self.sessions[si].model}";
+        for b in &self.settings.compaction.budgets {
+            if b.key == key {
+                return budget.soft_limit();
+            }
+        }
+        proactive := budget.context_window * 45 / 100;
+        soft := budget.soft_limit();
+        if (proactive > 0) && (proactive < soft) { proactive } else { soft }
+    }
+
+    fn emit_compaction_started(&mut self, si: u64, before_tokens: u64) {
+        if !self.sessions[si].turn.compact.start_emitted {
+            self.sessions[si].turn.compact.start_emitted = true;
+            self.sessions[si].turn.compact.before_tokens = before_tokens;
+            self.sessions[si].turn.compact.started_ms = mono_ms();
+            turn := self.sessions[si].turn.id;
+            msg := if before_tokens > 0 {
+                f"Compacting context ({before_tokens} tokens)..."
+            } else {
+                "Compacting context...".to_string()
+            };
+            self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, msg.bytes(), b"compaction_started");
+        }
+        self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"compacting");
+        for ci in self.conns.len() {
+            self.flush_peer(ci);
+        }
     }
 
     fn effective_context_tokens(&self, si: u64) -> u64 {
@@ -7000,11 +7084,13 @@ impl Daemon {
         }
         (budget, keep_recent) := self.sync_compaction_budget(si);
         used := self.effective_context_tokens(si);
-        if !manual && !force_overflow && (used < budget.soft_limit()) {
+        is_acp := self.is_acp(si);
+        soft_limit := if is_acp { self.acp_compaction_soft_limit(si) } else { budget.soft_limit() };
+        if !manual && !force_overflow && (used < soft_limit) {
             return false;
         }
         // Tier 1: Cheapest reduction first (durable micro-compaction of old tool outputs).
-        if !manual && !force_overflow {
+        if !manual && !force_overflow && !is_acp {
             key := self.sessions[si].key.bytes().text();
             st := self.ctx_store;
             mut protected := string[];
@@ -7020,7 +7106,7 @@ impl Daemon {
                         self.sessions[si].context_used = after;
                         turn := self.sessions[si].turn.id;
                         self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, f"Micro-compacted {trim.cleared} older tool output(s), freeing ~{trim.saved_tokens} tokens (full transcript kept in journal).".bytes(), b"context_microcompaction");
-                        if after < budget.soft_limit() {
+                        if after < soft_limit {
                             return false;
                         }
                     }
@@ -7032,6 +7118,89 @@ impl Daemon {
         if planned.is_none() && (manual || force_overflow) {
             planned = rt_context::plan_compaction_split(&self.sessions[si].projector.history, 1);
         }
+        if is_acp {
+            mut split_idx: u64 = 0;
+            mut through: u64 = 0;
+            if let Some(split) = planned {
+                split_idx = split.index;
+                for k, m in &self.sessions[si].projector.history {
+                    if (k < split.index) && (m.seq > through) {
+                        through = m.seq;
+                    }
+                }
+            }
+            if self.acp_can_native_compact(si) && ((used > 0) || (self.sessions[si].projector.history.len() > 0)) {
+                was_active := self.sessions[si].turn.active;
+                if !was_active {
+                    id := self.sessions[si].next_turn;
+                    self.sessions[si].next_turn += 1;
+                    self.sessions[si].turn.active = true;
+                    self.sessions[si].turn.id = id;
+                }
+                self.cancel_warm(si);
+                self.sessions[si].turn.compact.split_index = split_idx;
+                self.sessions[si].turn.compact.through_seq = through;
+                self.sessions[si].turn.compact.resume_stream = resume_stream;
+                self.sessions[si].turn.compact.force_overflow = force_overflow;
+                self.sessions[si].turn.compact.start_emitted = false;
+                self.emit_compaction_started(si, used);
+                mut proc := self.sessions[si].acp.remove(0);
+                sent := proc.prompt(b"/compact");
+                match sent {
+                    e: prov_router::NetError => {
+                        _ := e;
+                        self.close_acp_async(&mut proc);
+                        self.sessions[si].acp_model = "".to_string();
+                        self.sessions[si].acp_peak_context = 0;
+                        if !was_active {
+                            self.sessions[si].turn.active = false;
+                            self.sessions[si].turn.phase = PH_IDLE;
+                        }
+                        self.sessions[si].turn.compact.start_emitted = false;
+                        if split_idx > 0 {
+                            summary := self.rich_offline_summary(si, split_idx);
+                            ok := self.commit_text_compaction(si, split_idx, through, &summary, b"Compacted");
+                            if !was_active {
+                                self.set_state(si, borg_proto::TURN_STATE_IDLE, b"");
+                            }
+                            return ok;
+                        }
+                        turn := self.sessions[si].turn.id;
+                        self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, b"Context compaction failed (ACP session unavailable).", b"compaction_failed");
+                        if !was_active {
+                            self.set_state(si, borg_proto::TURN_STATE_IDLE, b"");
+                        }
+                        return false;
+                    },
+                    _ => {
+                        self.sessions[si].acp.push(proc);
+                        self.sessions[si].turn.compact.mode = COMPACT_MODE_ACP_NATIVE;
+                        self.sessions[si].turn.phase = PH_COMPACT;
+                        self.sessions[si].turn.saw_done = false;
+                        return true;
+                    }
+                }
+            }
+            if split_idx == 0 {
+                return false;
+            }
+            self.sessions[si].turn.compact.start_emitted = false;
+            self.emit_compaction_started(si, used);
+            if self.sessions[si].acp.len() > 0 {
+                mut stale := self.sessions[si].acp.remove(0);
+                self.close_acp_async(&mut stale);
+                self.sessions[si].acp_model = "".to_string();
+                self.sessions[si].acp_peak_context = 0;
+            }
+            summary := self.rich_offline_summary(si, split_idx);
+            ok := self.commit_text_compaction(si, split_idx, through, &summary, b"Compacted");
+            self.sessions[si].turn.compact.start_emitted = false;
+            if !self.sessions[si].turn.active {
+                self.set_state(si, borg_proto::TURN_STATE_IDLE, b"");
+            }
+            return ok;
+        }
+
         let Some(split) = planned else {
             return false;
         };
@@ -7045,11 +7214,7 @@ impl Daemon {
         self.sessions[si].turn.compact.through_seq = through;
         self.sessions[si].turn.compact.resume_stream = resume_stream;
         self.sessions[si].turn.compact.force_overflow = force_overflow;
-
-        if self.is_acp(si) {
-            summary := self.rich_offline_summary(si, split.index);
-            return self.commit_text_compaction(si, split.index, through, &summary, b"Compacted");
-        }
+        self.sessions[si].turn.compact.start_emitted = false;
 
         was_active := self.sessions[si].turn.active;
         if !was_active {
@@ -7066,11 +7231,17 @@ impl Daemon {
             // Try OpenAI API-key `/v1/responses/compact` when on API billing; subscription uses
             // streaming `compaction_trigger` below.
             if let Some(api_item) = self.try_openai_api_server_compact(si, split.index) {
+                self.emit_compaction_started(si, used);
                 if !was_active {
                     self.sessions[si].turn.active = false;
                     self.sessions[si].turn.phase = PH_IDLE;
                 }
-                return self.commit_server_compaction_item(si, split.index, through, api_item);
+                ok := self.commit_server_compaction_item(si, split.index, through, api_item);
+                self.sessions[si].turn.compact.start_emitted = false;
+                if !was_active {
+                    self.set_state(si, borg_proto::TURN_STATE_IDLE, b"");
+                }
+                return ok;
             }
             launched = self.launch_compaction_stream(si, COMPACT_MODE_CODEX_SERVER);
         }
@@ -7087,15 +7258,21 @@ impl Daemon {
             launched = self.launch_compaction_stream(si, COMPACT_MODE_TEXT_FOLD);
         }
         if launched {
-            self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"compacting");
+            self.emit_compaction_started(si, used);
             return true;
         }
+        self.emit_compaction_started(si, used);
         if !was_active {
             self.sessions[si].turn.active = false;
             self.sessions[si].turn.phase = PH_IDLE;
         }
         summary := self.rich_offline_summary(si, split.index);
-        self.commit_text_compaction(si, split.index, through, &summary, b"Compacted")
+        ok := self.commit_text_compaction(si, split.index, through, &summary, b"Compacted");
+        self.sessions[si].turn.compact.start_emitted = false;
+        if !was_active {
+            self.set_state(si, borg_proto::TURN_STATE_IDLE, b"");
+        }
+        ok
     }
 
     fn finish_compaction_phase(&mut self, si: u64, ok: bool, err_code: &[u8], err_msg: &[u8]) {
@@ -7104,42 +7281,100 @@ impl Daemon {
         through := self.sessions[si].turn.compact.through_seq;
         resume_stream := self.sessions[si].turn.compact.resume_stream;
         force_overflow := self.sessions[si].turn.compact.force_overflow;
+        before_tok := self.sessions[si].turn.compact.before_tokens;
+        started_ms := self.sessions[si].turn.compact.started_ms;
         self.retire_stream(si);
         mut committed := false;
-        if ok {
-            if ((mode == COMPACT_MODE_CODEX_SERVER) || (mode == COMPACT_MODE_ANTHROPIC_SERVER)) && (self.sessions[si].turn.compact.server.len() > 0) {
-                item := self.sessions[si].turn.compact.server.remove(0);
-                committed = self.commit_server_compaction_item(si, split_idx, through, item);
-            } else if mode != COMPACT_MODE_ANTHROPIC_SERVER {
-                txt := self.sessions[si].turn.compact.text.bytes().trim().text();
-                if txt.len() > 0 {
-                    committed = self.commit_text_compaction(si, split_idx, through, &txt, b"Compacted");
+        if mode == COMPACT_MODE_ACP_NATIVE {
+            turn := self.sessions[si].turn.id;
+            if ok {
+                if split_idx > 0 {
+                    summary := self.rich_offline_summary(si, split_idx);
+                    key := self.sessions[si].key.bytes().text();
+                    st := self.ctx_store;
+                    _ := self.sessions[si].projector.commit_compaction(st, &key, &summary, split_idx, through);
+                }
+                after_tok := self.sessions[si].context_used;
+                self.sessions[si].acp_peak_context = after_tok;
+                self.sessions[si].cache.last_volatile_note = "".to_string();
+                now := mono_ms();
+                elapsed_s := if (started_ms > 0) && (now >= started_ms) { (now - started_ms) / 1000 } else { 0 };
+                msg := if (before_tok > 0) && (after_tok > 0) {
+                    if elapsed_s > 0 {
+                        f"Compacted context ({before_tok} -> {after_tok} tokens, {elapsed_s}s)."
+                    } else {
+                        f"Compacted context ({before_tok} -> {after_tok} tokens)."
+                    }
+                } else if elapsed_s > 0 {
+                    f"Compacted context ({elapsed_s}s)."
+                } else {
+                    "Compacted context.".to_string()
+                };
+                self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, msg.bytes(), rt_context::COMPACTION_NOTICE_CODE.bytes());
+                committed = true;
+            } else {
+                why := if err_msg.len() > 0 { err_msg } else { b"ACP compaction failed; full history preserved" };
+                self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, f"Context compaction failed ({why.text()}).".bytes(), b"compaction_failed");
+            }
+        } else {
+            if ok {
+                if ((mode == COMPACT_MODE_CODEX_SERVER) || (mode == COMPACT_MODE_ANTHROPIC_SERVER)) && (self.sessions[si].turn.compact.server.len() > 0) {
+                    item := self.sessions[si].turn.compact.server.remove(0);
+                    committed = self.commit_server_compaction_item(si, split_idx, through, item);
+                } else if mode != COMPACT_MODE_ANTHROPIC_SERVER {
+                    txt := self.sessions[si].turn.compact.text.bytes().trim().text();
+                    if txt.len() > 0 {
+                        committed = self.commit_text_compaction(si, split_idx, through, &txt, b"Compacted");
+                    }
+                }
+            }
+            if !committed {
+                if ((mode == COMPACT_MODE_CODEX_SERVER) || (mode == COMPACT_MODE_ANTHROPIC_SERVER)) && self.launch_compaction_stream(si, COMPACT_MODE_IN_PLACE) {
+                    return;
+                }
+                if ((mode == COMPACT_MODE_CODEX_SERVER) || (mode == COMPACT_MODE_ANTHROPIC_SERVER) || (mode == COMPACT_MODE_IN_PLACE)) && self.launch_compaction_stream(si, COMPACT_MODE_TEXT_FOLD) {
+                    return;
+                }
+                if force_overflow {
+                    summary := self.rich_offline_summary(si, split_idx);
+                    committed = self.commit_text_compaction(si, split_idx, through, &summary, b"Compacted");
+                } else {
+                    turn := self.sessions[si].turn.id;
+                    why := if err_msg.len() > 0 { err_msg } else { b"provider compaction returned no checkpoint; full history preserved" };
+                    self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, f"Context compaction skipped ({why.text()}); full history preserved.".bytes(), b"compaction_failed");
                 }
             }
         }
-        if !committed {
-            if ((mode == COMPACT_MODE_CODEX_SERVER) || (mode == COMPACT_MODE_ANTHROPIC_SERVER)) && self.launch_compaction_stream(si, COMPACT_MODE_IN_PLACE) {
-                return;
-            }
-            if ((mode == COMPACT_MODE_CODEX_SERVER) || (mode == COMPACT_MODE_ANTHROPIC_SERVER) || (mode == COMPACT_MODE_IN_PLACE)) && self.launch_compaction_stream(si, COMPACT_MODE_TEXT_FOLD) {
-                return;
-            }
-            if force_overflow {
-                summary := self.rich_offline_summary(si, split_idx);
-                committed = self.commit_text_compaction(si, split_idx, through, &summary, b"Compacted");
-            } else {
-                turn := self.sessions[si].turn.id;
-                why := if err_msg.len() > 0 { err_msg } else { b"provider compaction returned no checkpoint; full history preserved" };
-                self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, f"Context compaction skipped ({why.text()}); full history preserved.".bytes(), b"compaction_failed");
-            }
+        resume_acp_text := self.sessions[si].turn.compact.acp_resume_text.bytes().text();
+        self.sessions[si].turn.compact.acp_resume_text = "".to_string();
+        mut resume_acp_images := prov_types::ContentPart[];
+        while self.sessions[si].turn.compact.acp_resume_images.len() > 0 {
+            resume_acp_images.push(self.sessions[si].turn.compact.acp_resume_images.remove(0));
         }
         self.sessions[si].turn.compact.mode = COMPACT_MODE_NONE;
         self.sessions[si].turn.compact.text = "".to_string();
         self.sessions[si].turn.compact.server.clear();
         self.sessions[si].turn.compact.resume_stream = false;
         self.sessions[si].turn.compact.force_overflow = false;
+        self.sessions[si].turn.compact.start_emitted = false;
+        self.sessions[si].turn.compact.before_tokens = 0;
+        self.sessions[si].turn.compact.started_ms = 0;
         _ := err_code;
         if resume_stream {
+            if mode == COMPACT_MODE_ACP_NATIVE {
+                self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"");
+                for ci in self.conns.len() {
+                    self.flush_peer(ci);
+                }
+                self.sessions[si].turn.phase = PH_ACP;
+                match self.acp_prompt_with_images(si, resume_acp_text.bytes(), &resume_acp_images) {
+                    e: DaemonError => {
+                        self.recover_turn(si, b"", e.message.bytes(), false, 0);
+                    },
+                    _ => {}
+                }
+                return;
+            }
             mut steered := self.drain_pending_human_steers_list(si);
             if steered.len() > 0 {
                 turn := self.sessions[si].turn.id;
@@ -7148,6 +7383,8 @@ impl Daemon {
                 _ := self.admit_queued_list(si, turn, &mut steered, &mut parts, &mut unused_acp);
                 self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
                 self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
+            } else {
+                self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"");
             }
             self.open_stream_direct(si, 0);
         } else {
@@ -7170,6 +7407,58 @@ impl Daemon {
     }
 
     fn step_compacting(&mut self, si: u64) {
+        if self.sessions[si].turn.compact.mode == COMPACT_MODE_ACP_NATIVE {
+            if self.sessions[si].acp.len() == 0 {
+                self.finish_compaction_phase(si, false, b"acp_missing", b"ACP agent closed during compaction");
+                return;
+            }
+            mut proc := self.sessions[si].acp.remove(0);
+            pumped := proc.pump_nowait();
+            self.sessions[si].acp.push(proc);
+            match pumped {
+                events: prov_acp::AcpEvent[] => {
+                    for ev in events {
+                        if !self.sessions[si].turn.active || (self.sessions[si].turn.phase != PH_COMPACT) {
+                            return;
+                        }
+                        match ev {
+                            .Provider(p) => {
+                                match p {
+                                    .UsageUpdate(u) => {
+                                        self.absorb_step_usage(si, u);
+                                    },
+                                    .TurnDone(_) => {
+                                        self.sessions[si].turn.saw_done = true;
+                                        self.finish_compaction_phase(si, true, b"", b"");
+                                        return;
+                                    },
+                                    .ProviderError(f) => {
+                                        self.finish_compaction_phase(si, false, f.code.bytes(), f.message.bytes());
+                                        return;
+                                    },
+                                    .RateLimited(r) => {
+                                        self.finish_compaction_phase(si, false, r.code.bytes(), r.message.bytes());
+                                        return;
+                                    },
+                                    _ => {}
+                                }
+                            },
+                            _ => {}
+                        }
+                    }
+                },
+                e: prov_router::NetError => {
+                    if self.sessions[si].acp.len() > 0 {
+                        mut dead := self.sessions[si].acp.remove(0);
+                        self.close_acp_async(&mut dead);
+                        self.sessions[si].acp_model = "".to_string();
+                        self.sessions[si].acp_peak_context = 0;
+                    }
+                    self.finish_compaction_phase(si, false, b"acp_error", e.message.bytes());
+                }
+            }
+            return;
+        }
         if self.sessions[si].turn.stream.len() == 0 {
             self.finish_compaction_phase(si, false, b"stream_missing", b"compaction stream closed");
             return;
@@ -7437,8 +7726,19 @@ impl Daemon {
             0
         };
         used := uncached + u.cache_read_tokens + u.cache_write_tokens;
-        if (used > 0) && (self.sessions[si].turn.phase != PH_COMPACT) {
+        is_acp_compact := (self.sessions[si].turn.phase == PH_COMPACT) && (self.sessions[si].turn.compact.mode == COMPACT_MODE_ACP_NATIVE);
+        if (used > 0) && ((self.sessions[si].turn.phase != PH_COMPACT) || is_acp_compact) {
             self.sessions[si].context_used = used;
+            if self.is_acp(si) && (self.sessions[si].turn.phase == PH_ACP) {
+                prev := self.sessions[si].acp_peak_context;
+                if (prev >= 80000) && (used * 2 <= prev) && (prev - used >= 40000) {
+                    turn := self.sessions[si].turn.id;
+                    self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, f"Compacted context ({prev} -> {used} tokens).".bytes(), rt_context::COMPACTION_NOTICE_CODE.bytes());
+                    self.sessions[si].acp_peak_context = used;
+                } else if used > prev {
+                    self.sessions[si].acp_peak_context = used;
+                }
+            }
         }
         if !self.is_acp(si) {
             p_in := self.sessions[si].turn.step_usage.input_tokens;
@@ -8119,10 +8419,28 @@ impl Daemon {
         notice_why := if has_pending { b"interrupted to send pending message" } else { why };
         notice_lvl := if has_pending { borg_proto::NOTICE_LEVEL_INFO } else { borg_proto::NOTICE_LEVEL_WARNING };
         if self.sessions[si].turn.phase == PH_COMPACT {
+            was_acp_compact := self.sessions[si].turn.compact.mode == COMPACT_MODE_ACP_NATIVE;
+            had_start := self.sessions[si].turn.compact.start_emitted;
+            turn := self.sessions[si].turn.id;
             self.retire_stream(si);
+            if was_acp_compact && (self.sessions[si].acp.len() > 0) {
+                mut proc := self.sessions[si].acp.remove(0);
+                proc.send_cancel() ?? ();
+                self.close_acp_async(&mut proc);
+                self.sessions[si].acp_model = "".to_string();
+                self.sessions[si].acp_peak_context = 0;
+            }
             self.sessions[si].turn.compact.mode = COMPACT_MODE_NONE;
             self.sessions[si].turn.compact.text = "".to_string();
             self.sessions[si].turn.compact.server.clear();
+            self.sessions[si].turn.compact.start_emitted = false;
+            self.sessions[si].turn.compact.before_tokens = 0;
+            self.sessions[si].turn.compact.started_ms = 0;
+            self.sessions[si].turn.compact.acp_resume_text = "".to_string();
+            self.sessions[si].turn.compact.acp_resume_images.clear();
+            if had_start {
+                self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, b"Context compaction cancelled.", b"compaction_failed");
+            }
             self.sessions[si].turn.active = false;
             self.sessions[si].turn.phase = PH_IDLE;
             self.set_state(si, borg_proto::TURN_STATE_CANCELLED, notice_why);
@@ -13228,6 +13546,9 @@ impl Daemon {
             self.sessions[si].acp_model = "".to_string();
         }
         fresh_acp := self.sessions[si].acp.len() == 0;
+        if fresh_acp {
+            self.sessions[si].acp_peak_context = 0;
+        }
         self.sessions[si].turn.acp_pending_text = text.text();
         self.sessions[si].turn.acp_pending_images.clear();
         for im in images {

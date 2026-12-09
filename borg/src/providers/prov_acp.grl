@@ -239,6 +239,8 @@ pub struct AcpClient {
     pub session_id: string,
     pub image_support: bool,
     pub append_support: bool,
+    pub supports_compact: bool,
+    pub context_size: u64,
     pub current_mode: string,
     pub models: string[],
     // System prompt for agents without append support: prepended to the first prompt.
@@ -310,6 +312,8 @@ impl AcpClient {
             session_id: "".text(),
             image_support: false,
             append_support: false,
+            supports_compact: false,
+            context_size: 0,
             current_mode: "".text(),
             models: string[],
             system_prefix: "".text(),
@@ -871,10 +875,25 @@ impl AcpClient {
                 }
                 out.push(.Plan(entries));
             },
+            "available_commands_update" => {
+                if let Some(list) = update.get("availableCommands") {
+                    for i in list.len() {
+                        if let Some(cmd) = list.at(i) {
+                            if prov_types::text_of(cmd, "name") == "compact" {
+                                self.supports_compact = true;
+                            }
+                        }
+                    }
+                }
+            },
             "current_mode_update" => {
                 self.current_mode = prov_types::text_of(update, "currentModeId");
             },
             "usage_update" => {
+                size := prov_types::uint_of(update, "size") ?? 0;
+                if size > 0 {
+                    self.context_size = size;
+                }
                 used := prov_types::uint_of(update, "used") ?? 0;
                 if used > 0 {
                     out.push(

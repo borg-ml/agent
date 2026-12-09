@@ -1907,6 +1907,92 @@ fn test_subagent_config_and_goal_controls(t: &mut Tally, mock: &str) {
     rm_rf(root.bytes());
 }
 
+fn test_gemini_acp_compaction_start_and_end(t: &mut Tally, mock: &str) {
+    root := tmp_root("gemini_acp_compact");
+    fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
+    // Minimal ACP mock advertising `compact`, reporting 500k context after turn 1,
+    // dropping to 42k on `/compact`, and reporting a sharp mid-turn drop on turn 3.
+    mock_py := f"{root}/mock_acp_compact.py";
+    script := "import sys, json\nsid = 'acp-sess-1'\ncount = 0\nfor raw in sys.stdin:\n    raw = raw.strip()\n    if not raw: continue\n    m = json.loads(raw)\n    mid = m.get('id')\n    meth = m.get('method', '')\n    def send(o):\n        sys.stdout.write(json.dumps(o) + '\\n')\n        sys.stdout.flush()\n    if meth == 'initialize':\n        send({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'agentCapabilities':{'promptCapabilities':{'image':True},'_meta':{'antigravity':{'systemPrompt':{'append':True}}}}}})\n    elif meth == 'session/new':\n        send({'jsonrpc':'2.0','id':mid,'result':{'sessionId':sid,'models':{'availableModels':[{'modelId':'gemini-4-neon-xhigh','name':'Gemini 4 Neon (XHigh)'}]}}})\n        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'available_commands_update','availableCommands':[{'name':'compact','description':'Compact now'}]}}})\n        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'usage_update','used':0,'size':1048576}}})\n    elif meth in ('session/set_mode', 'session/set_model'):\n        send({'jsonrpc':'2.0','id':mid,'result':{}})\n    elif meth == 'session/prompt':\n        parts = m.get('params', {}).get('prompt', [])\n        txt = ' '.join(p.get('text', '') for p in parts if isinstance(p, dict))\n        if txt.strip() == '/compact':\n            send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'usage_update','used':42000,'size':1048576}}})\n            send({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}})\n        elif 'midturn-drop' in txt:\n            send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'usage_update','used':515000,'size':1048576}}})\n            send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'usage_update','used':47000,'size':1048576}}})\n            send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'dropped'}}}})\n            send({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}})\n        else:\n            count += 1\n            used = 500000 if count <= 2 else 120000\n            send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':f'reply-{count}'}}}})\n            send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'usage_update','used':used,'size':1048576}}})\n            send({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}})\n";
+    fs::write(mock_py.bytes(), script.bytes()) ?? panic("write mock_acp_compact.py");
+
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.acp_cmd = f"python3 {mock_py}";
+    mut d := rt_daemon::Daemon::start(cfg)!;
+    mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
+    sid := u8[93; 16];
+    si := d.create_session(&sid, f"{root}/ws".bytes(), b"gemini compact", b"gemini", b"gemini-4-neon")!;
+    spin(&mut c, &mut d, 100);
+    sid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&sid) ?? borg_types::Uuid::nil() };
+
+    // Turn 1: establishes live ACP session supporting `compact` with 500k used / 1M window.
+    d.submit_prompt(si, b"hello gemini", false);
+    spin_until_idle(&mut c, &mut d, si, 5000);
+
+    // 1. Manual `/compact` runs non-blocking ACP `/compact` and emits BOTH compaction_started & compaction_summary.
+    mut r := rpc_open(&f"{root}/run/borgd.sock");
+    res1 := rpc_call(&mut r, &mut c, &mut d, 1, "session.compact", rt_daemon::jobj(json::Member[rt_daemon::jm("session_id", rt_daemon::jstr(sid_obj.uuid.format().bytes()))]));
+    body1 := result_text(&res1);
+    check(t, contains(body1.bytes(), b"\"compacted\":true"), f"manual Gemini /compact accepted ({body1})");
+    spin_until_idle(&mut c, &mut d, si, 5000);
+    mut starts: u64 = 0;
+    mut ends: u64 = 0;
+    mut saw_delta := false;
+    for blk in &(rt_durable::read_blocks(&d.store, &sid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[]) {
+        match &blk.block {
+            .Notice(nb) => {
+                if nb.code == "compaction_started" {
+                    starts += 1;
+                } else if nb.code == "compaction_summary" {
+                    ends += 1;
+                    if contains(nb.text.bytes(), b"500000 -> 42000") {
+                        saw_delta = true;
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    check(t, (starts == 1) && (ends == 1) && saw_delta, f"manual Gemini /compact emitted start ({starts}) and end ({ends}) with 500000 -> 42000");
+
+    // 2. Turn 2 brings context back to 500k (>= 45% proactive ACP soft limit); Turn 3 triggers
+    //    proactive pre-turn compaction (start + end) before dispatching the user prompt, AND the
+    //    mid-turn usage drop (515k -> 47k) emits a compaction_summary notice as well.
+    d.submit_prompt(si, b"fill context again", false);
+    spin_until_idle(&mut c, &mut d, si, 5000);
+    d.submit_prompt(si, b"midturn-drop check", false);
+    spin_until_idle(&mut c, &mut d, si, 5000);
+    mut starts2: u64 = 0;
+    mut ends2: u64 = 0;
+    mut saw_midturn := false;
+    mut saw_reply := false;
+    for blk in &(rt_durable::read_blocks(&d.store, &sid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[]) {
+        match &blk.block {
+            .Notice(nb) => {
+                if nb.code == "compaction_started" {
+                    starts2 += 1;
+                } else if nb.code == "compaction_summary" {
+                    ends2 += 1;
+                    if contains(nb.text.bytes(), b"515000 -> 47000") {
+                        saw_midturn = true;
+                    }
+                }
+            },
+            .Markdown(md) => {
+                if contains(md.text.bytes(), b"dropped") {
+                    saw_reply = true;
+                }
+            },
+            _ => {}
+        }
+    }
+    check(t, (starts2 == 2) && (ends2 == 3) && saw_midturn && saw_reply, f"proactive pre-turn ACP compaction + mid-turn drop detection both worked (starts={starts2} ends={ends2} midturn={saw_midturn} reply={saw_reply})");
+
+    c.free();
+    d.shutdown();
+    rm_rf(root.bytes());
+}
+
 fn main() -> u64 {
     net_tunnel::ignore_sigpipe();
     mut t := Tally { passed: 0, failed: 0 };
@@ -1928,6 +2014,7 @@ fn main() -> u64 {
     test_acp_wrapper_enrichment_goal_created_and_live_stdout(&mut t, &mock);
     test_fullaccess_reboot_subagent_restore_goal_loop_and_plan_blocks(&mut t, &mock);
     test_subagent_config_and_goal_controls(&mut t, &mock);
+    test_gemini_acp_compaction_start_and_end(&mut t, &mock);
     mc.close(2000);
     println(f"daemon_full_capabilities_test: {t.passed} passed, {t.failed} failed");
     if t.failed != 0 {

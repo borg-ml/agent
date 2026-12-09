@@ -42,6 +42,11 @@ pub const GOAL_BLOCKED: u16 = 2;
 pub const GOAL_COMPLETE: u16 = 3;
 pub const GOAL_CLEARED: u16 = 4;
 
+// Compaction card status.
+pub const COMPACT_RUNNING: u16 = 0;
+pub const COMPACT_DONE: u16 = 1;
+pub const COMPACT_FAILED: u16 = 2;
+
 pub enum RenderEntryKind: u8 {
     User = 0,
     Assistant = 1,
@@ -55,6 +60,7 @@ pub enum RenderEntryKind: u8 {
     Error = 9,
     AgentMsg = 10,
     PeerMsg = 11,
+    Compaction = 12,
     // Rows a terminal image is drawn over (`status` of them), then its caption (`text`) if any.
     Image = 13
 }
@@ -2048,6 +2054,55 @@ fn render_card(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
             st = sty(tui_term::DARK_GRAY, tui_term::ATTR_STRIKE);
         }
         card_text(o, idx, &e.text, w, st);
+    } else if e.kind == .Compaction {
+        mut title := u8[];
+        mut badge := u8[];
+        if e.status == COMPACT_RUNNING {
+            if e.running {
+                title.append("Compacting");
+                badge.append("● compacting");
+            } else {
+                title.append("Compaction started");
+            }
+        } else if e.status == COMPACT_FAILED {
+            title.append("Compaction");
+            badge.append("! failed");
+        } else {
+            if e.label.len() != 0 {
+                title.append(&e.label);
+            } else {
+                title.append("Compacted context");
+            }
+            badge.append("✓ done");
+        }
+        if badge.len() != 0 {
+            meta.append("  ");
+            meta.append(&badge);
+        }
+        el := elapsed_between(e.started_ms, e.ended_ms, opts.now_ms);
+        if (el.len() != 0) && (e.status == COMPACT_RUNNING) {
+            if badge.len() != 0 {
+                meta.append(" · ");
+            } else {
+                meta.append("  ");
+            }
+            meta.append(&el);
+        }
+        mut l := card_header(tui_term::TODO_ORANGE, &title, &meta);
+        if e.status == COMPACT_FAILED {
+            l.spans[1].style.fg = tui_term::RED;
+        }
+        mut m := text_meta(idx, &l);
+        if (e.status == COMPACT_RUNNING) && e.running && opts.animate {
+            l.spans.insert(0, span("", tui_term::PLAIN));
+            apply_running_pulse(&mut l, opts.pulse_phase_ms);
+        }
+        m.content_end = l.width();
+        o.push(l, m);
+        if e.text.len() != 0 {
+            body_st := if e.status == COMPACT_FAILED { tui_term::fg(tui_term::LIGHT_RED) } else { tui_term::fg(tui_term::GRAY) };
+            card_text(o, idx, &e.text, w, body_st);
+        }
     } else if (e.kind == .Subagent) || (e.kind == .Peer) {
         mut accent := tui_term::SUBAGENT_PURPLE;
         if e.kind == .Peer {

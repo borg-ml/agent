@@ -367,9 +367,16 @@ pub fn encode_provide_secret(cmd_id: &[u8], session: &[u8], request_id: &[u8], s
 }
 
 // Parses and fully validates a framed message of `kind` (lane taken from the schema).
+fn turn_state_detail(capnp: &[u8]) -> u8[] {
+    if capnp.len() == 0 {
+        return u8[];
+    }
+    m := decode_message(.TurnStateChanged, capnp) ?? return u8[];
+    return borg_proto::TurnStateChanged::root(&m).detail_bytes().copy();
+}
+
 fn is_pending_updated_turn_state(capnp: &[u8]) -> bool {
-    m := decode_message(.TurnStateChanged, capnp) ?? return false;
-    return borg_proto::TurnStateChanged::root(&m).detail_bytes() == "pending_updated";
+    return turn_state_detail(capnp) == "pending_updated";
 }
 
 pub fn decode_message<a>(kind: borg_proto::Kind, bytes: &a [u8]) -> borg_proto::Status!borg_proto::Message<a> {
@@ -615,6 +622,24 @@ pub fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms:
             it = plan_item_from_bytes(block_id, n.text_bytes());
         } else if n.code_bytes() == "goal" {
             it = goal_item(block_id, n.text_bytes());
+        } else if (n.code_bytes() == "compaction_started") || (n.code_bytes() == "compaction_summary") || (n.code_bytes() == "context_microcompaction") || (n.code_bytes() == "compaction_failed") {
+            it = tui_widgets::Item::new(.Compaction, block_id);
+            it.text = n.text_bytes().copy();
+            it.level = level;
+            if n.code_bytes() == "compaction_started" {
+                it.status = tui_render::COMPACT_RUNNING;
+                it.streaming = true;
+                it.label = "Compacting".bytes().copy();
+            } else if n.code_bytes() == "compaction_failed" {
+                it.status = tui_render::COMPACT_FAILED;
+                it.label = "Compaction".bytes().copy();
+            } else if n.code_bytes() == "context_microcompaction" {
+                it.status = tui_render::COMPACT_DONE;
+                it.label = "Micro-compacted".bytes().copy();
+            } else {
+                it.status = tui_render::COMPACT_DONE;
+                it.label = "Compacted context".bytes().copy();
+            }
         } else {
             if level == 2 {
                 it = tui_widgets::Item::new(.Error, block_id);
@@ -8873,7 +8898,16 @@ impl AppController {
                             self.state.dirty.mark(tui_state::DIRTY_STATUS);
                         }
                         is_non_asst := it.kind != .Assistant;
+                        settle_compact := (it.kind == .Compaction) && (it.status != tui_render::COMPACT_RUNNING);
+                        settle_ms := if it.at_ms != 0 { it.at_ms } else { self.wall_ms() };
+                        if settle_compact {
+                            self.settle_running_compactions(settle_ms);
+                        }
+                        is_compact_running := (it.kind == .Compaction) && (it.status == tui_render::COMPACT_RUNNING) && it.streaming;
                         self.model.items.push(it);
+                        if is_compact_running && !self.batch_hydrating {
+                            self.state.set_streaming(true);
+                        }
                         if is_non_asst && (self.model.items.len() >= 2) {
                             mut prev_k: u64 = 0;
                             while prev_k + 1 < self.model.items.len() {
@@ -8980,9 +9014,19 @@ impl AppController {
             if ev.session_id != self.session_id {
                 return;
             }
-            pending_updated := (ev.capnp.len() != 0) && is_pending_updated_turn_state(&ev.capnp);
+            detail := turn_state_detail(&ev.capnp);
+            pending_updated := detail == "pending_updated";
             if !pending_updated || (st != self.turn_state) || ((ev.turn_id != 0) && (ev.turn_id != self.turn_id)) {
                 self.set_turn(ev.turn_id, st);
+            }
+            if st == tui_widgets::TURN_RUNNING {
+                if detail == "compacting" {
+                    self.model.status_label = "compacting".bytes().copy();
+                    self.state.dirty.mark(tui_state::DIRTY_STATUS);
+                } else if !pending_updated && (self.model.status_label == "compacting") {
+                    self.model.status_label = u8[];
+                    self.state.dirty.mark(tui_state::DIRTY_STATUS);
+                }
             }
             if (pending_updated || (self.model.pending_prompts.len() != 0)) && (self.client != 0) && (self.session_id.len() == 16) {
                 params := self.session_params();
@@ -9280,6 +9324,53 @@ impl AppController {
         }
     }
 
+    fn settle_running_compactions(&mut self, ended_ms: u64) {
+        for i in self.model.items.len() {
+            if (self.model.items[i].kind == .Compaction) && (self.model.items[i].status == tui_render::COMPACT_RUNNING) && self.model.items[i].streaming {
+                self.model.items[i].streaming = false;
+                if (ended_ms != 0) && (self.model.items[i].at_ms != 0) && (ended_ms > self.model.items[i].at_ms) {
+                    self.model.items[i].elapsed_ms = ended_ms - self.model.items[i].at_ms;
+                }
+                self.model.items[i].touch();
+                self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+            }
+        }
+    }
+
+    fn reconcile_hydrated_compactions(&mut self) {
+        mut has_running := false;
+        mut running_idx: u64 = 0;
+        for i in self.model.items.len() {
+            if self.model.items[i].kind != .Compaction {
+                continue;
+            }
+            if self.model.items[i].status == tui_render::COMPACT_RUNNING {
+                if has_running {
+                    self.model.items[running_idx].streaming = false;
+                    self.model.items[running_idx].touch();
+                }
+                has_running = true;
+                running_idx = i;
+            } else if has_running {
+                self.model.items[running_idx].streaming = false;
+                end_ms := self.model.items[i].at_ms;
+                start_ms := self.model.items[running_idx].at_ms;
+                if (end_ms != 0) && (start_ms != 0) && (end_ms > start_ms) {
+                    self.model.items[running_idx].elapsed_ms = end_ms - start_ms;
+                }
+                self.model.items[running_idx].touch();
+                has_running = false;
+            }
+        }
+        if has_running {
+            still_compacting := self.turn_active() && (self.model.status_label == "compacting");
+            if !still_compacting {
+                self.model.items[running_idx].streaming = false;
+                self.model.items[running_idx].touch();
+            }
+        }
+    }
+
     pub fn set_turn(&mut self, turn_id: u64, state: u16) {
         now_active := is_active_turn_state(state);
         if !now_active && (turn_id != 0) && (self.turn_id != 0) && (turn_id < self.turn_id) {
@@ -9310,6 +9401,9 @@ impl AppController {
             self.model.turn_started_ms = self.now_ms;
         }
         self.model.status_label = if state == tui_widgets::TURN_AWAITING_APPROVAL { "approval".bytes().copy() } else if state == tui_widgets::TURN_AWAITING_INPUT { "waiting".bytes().copy() } else if state == tui_widgets::TURN_CANCELLING { "cancelling".bytes().copy() } else if now_active { u8[] } else if (state == tui_widgets::TURN_FAILED) || (state == tui_widgets::TURN_CANCELLED) { tui_widgets::turn_state_name(state).bytes().copy() } else { u8[] };
+        if !now_active {
+            self.settle_running_compactions(self.wall_ms());
+        }
         if !now_active || (state == tui_widgets::TURN_AWAITING_INPUT) || (state == tui_widgets::TURN_AWAITING_APPROVAL) {
             for i in self.model.items.len() {
                 if self.model.items[i].streaming && (!now_active || (self.model.items[i].kind == .Assistant)) {
@@ -9637,6 +9731,7 @@ impl AppController {
             }
         }
         self.batch_hydrating = false;
+        self.reconcile_hydrated_compactions();
         self.model.render_key = 0;
         self.reindex_checkpoints();
         self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
