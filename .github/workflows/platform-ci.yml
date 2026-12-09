@@ -56,15 +56,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install CMake and build libraries
+      - name: Install native build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build clang pkg-config libssl-dev libsqlite3-dev
-      - name: Configure, build, and test native libraries
-        run: |
-          cmake -S native -B native/build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build native/build
-          ctest --test-dir native/build --output-on-failure
+          sudo apt-get install -y \
+            pkg-config \
+            libssl-dev \
+            libsqlite3-dev \
+            libzstd-dev \
+            libpng-dev \
+            libjpeg-dev \
+            libwebp-dev \
+            libgif-dev \
+            libwayland-dev \
+            libwayland-bin \
+            wayland-protocols \
+            libpango1.0-dev \
+            libcairo2-dev \
+            libdbus-1-dev
+      - name: Build and test native libraries
+        run: ./native/build_all.sh test
 
   proto-codecs:
     name: Cap'n Proto v2 codecs
