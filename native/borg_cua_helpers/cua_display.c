@@ -1324,7 +1324,7 @@ jv *cua_private_capabilities(cua_helper *h, cua_error *e) {
                 free(p);
             }
         closedir(dri);
-        qsort(found.items, found.n, sizeof *found.items, cmp_str);
+        if (found.n > 1) qsort(found.items, found.n, sizeof *found.items, cmp_str);
         for (size_t i = 0; i < found.n; i++) jv_push(nodes, jv_str(found.items[i]));
         cua_strv_free(&found);
     }
