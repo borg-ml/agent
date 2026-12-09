@@ -114,7 +114,8 @@ pub struct EvalRun {
     pub cancel_sent: bool,
     pub done: bool,
     pub outcome: EvalOutcome,
-    pub pending_exec: PendingHostExec[]
+    pub pending_exec: PendingHostExec[],
+    pub live_output: u8[]
 }
 
 impl EvalRun {
@@ -142,6 +143,25 @@ impl EvalRun {
             tool_builtins::close_fd(pe.proc.stderr_fd);
         }
         Some(pe.proc)
+    }
+
+    pub fn push_live_output(&mut self, chunk: &[u8]) {
+        if chunk.len() == 0 {
+            return;
+        }
+        max_pending: u64 = 65536;
+        if self.live_output.len() >= max_pending {
+            return;
+        }
+        take := chunk.len().min(max_pending - self.live_output.len());
+        self.live_output.append(chunk[0..take]);
+    }
+
+    pub fn take_live_output(&mut self) -> u8[] {
+        if self.live_output.len() == 0 {
+            return u8[];
+        }
+        self.live_output.replace(u8[])
     }
 }
 
@@ -547,7 +567,7 @@ impl CodeWorker {
             e: tool_builtins::ToolError => {
                 out.error = e.show();
                 out.error_type = "WorkerStartError".to_string();
-                return EvalRun { id: "".to_string(), started_ms: started, limit_ms: limit, deadline_ms: started, cancel_sent: false, done: true, outcome: out, pending_exec: PendingHostExec[] };
+                return EvalRun { id: "".to_string(), started_ms: started, limit_ms: limit, deadline_ms: started, cancel_sent: false, done: true, outcome: out, pending_exec: PendingHostExec[], live_output: u8[] };
             },
             _ => {}
         }
@@ -569,9 +589,9 @@ impl CodeWorker {
             out.error_type = "WorkerCrashed".to_string();
             out.worker_killed = true;
             out.namespace_reset = true;
-            return EvalRun { id: id, started_ms: started, limit_ms: limit, deadline_ms: started, cancel_sent: false, done: true, outcome: out, pending_exec: PendingHostExec[] };
+            return EvalRun { id: id, started_ms: started, limit_ms: limit, deadline_ms: started, cancel_sent: false, done: true, outcome: out, pending_exec: PendingHostExec[], live_output: u8[] };
         }
-        EvalRun { id: id, started_ms: started, limit_ms: limit, deadline_ms: started + limit, cancel_sent: false, done: false, outcome: out, pending_exec: PendingHostExec[] }
+        EvalRun { id: id, started_ms: started, limit_ms: limit, deadline_ms: started + limit, cancel_sent: false, done: false, outcome: out, pending_exec: PendingHostExec[], live_output: u8[] }
     }
 
     fn send_host_reply(&mut self, call_id: string, reply: HostReply, op: &[u8]) {
@@ -606,11 +626,19 @@ impl CodeWorker {
             return;
         }
         mut pe := run.pending_exec.remove(0);
+        prev_out := pe.stdout.len();
         if pe.out_open {
             pe.out_open = tool_builtins::drain_fd(pe.proc.stdout_fd, &mut pe.stdout, pe.cap, &mut pe.stdout_dropped);
+            if pe.stdout.len() > prev_out {
+                run.push_live_output(&pe.stdout[prev_out..pe.stdout.len()]);
+            }
         }
+        prev_err := pe.stderr.len();
         if pe.err_open {
             pe.err_open = tool_builtins::drain_fd(pe.proc.stderr_fd, &mut pe.stderr, pe.cap, &mut pe.stderr_dropped);
+            if pe.stderr.len() > prev_err {
+                run.push_live_output(&pe.stderr[prev_err..pe.stderr.len()]);
+            }
         }
         now := tool_builtins::now_ms();
         if !pe.exited {
@@ -689,6 +717,11 @@ impl CodeWorker {
                     kind := field_str(&m, b"type");
                     if kind == "host_call" {
                         self.serve_host_call_async(ctx, &m, run, fallback);
+                    } else if (kind == "output") && (field_str(&m, b"id") == run.id) {
+                        txt := field_str(&m, b"text");
+                        if txt.len() > 0 {
+                            run.push_live_output(txt.bytes());
+                        }
                     } else if (kind == "result") && (field_str(&m, b"id") == run.id) {
                         run.outcome.ok = field_bool(&m, b"ok");
                         if let Some(v) = m.get(b"value") {

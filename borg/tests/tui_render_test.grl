@@ -583,6 +583,43 @@ fn rich_tool_outcomes(st: &mut Stats) {
     check(st, "failed exit outcome renders in light red", has_span(&r.lines[fail_idx], "exit 101", tui_term::fg(tui_term::LIGHT_RED)));
 }
 
+fn live_reasoning_and_fullscreen_codemode(st: &mut Stats) {
+    // Plain streaming reasoning updates to the latest sentence/paragraph (not stuck on line 1),
+    // and holds back short unfinished (<6 word) fragments until they settle.
+    check(st, "reasoning headline updates to latest paragraph",
+        tui_render::thought_headline("First paragraph explaining setup.\n\nSecond paragraph checking the journal order.".bytes()) == "Second paragraph checking the journal order.");
+    check(st, "reasoning headline updates to latest complete sentence",
+        tui_render::thought_headline("Checked the old blocks. Now inspecting the hydration window for orphan user items.".bytes()) == "Now inspecting the hydration window for orphan user items.");
+    check(st, "reasoning headline avoids flickering on short unfinished tail",
+        tui_render::thought_headline("Checked the old blocks. Now".bytes()) == "Checked the old blocks.");
+    check(st, "reasoning headline switches once unfinished tail reaches 6 words",
+        tui_render::thought_headline("Checked the old blocks. Now checking the hydration window logic".bytes()) == "Now checking the hydration window logic");
+    check(st, "reasoning headline picks latest bold section title",
+        tui_render::thought_headline("**Step 1**\nOld details\n\n**Step 2**\nNew details".bytes()) == "Step 2");
+
+    // Fullscreen Code Mode tool renders Output above Source so a long script cannot push live stdout off-screen.
+    mut tv := tui_render::ToolCallView::new("Inspect state", "", "python", "print('hello')\nx = 1");
+    tv.output = "live stdout line 1\nlive stdout line 2".bytes().copy();
+    tv.expanded = true;
+    tv.focused = true;
+    tv.output_first = true;
+    tv.status = tui_render::TOOL_RUNNING;
+    entries := tui_render::RenderEntry[tui_render::RenderEntry::tool(tv)];
+    r := tui_render::render_transcript(&entries, &tui_render::RenderOptions::new(72));
+    mut out_row: u64 = 9999;
+    mut src_row: u64 = 9999;
+    for i, l in &r.lines {
+        p := l.plain();
+        if has(&p, "live stdout line 1") && (out_row == 9999) {
+            out_row = i;
+        }
+        if has(&p, "print('hello')") && (src_row == 9999) {
+            src_row = i;
+        }
+    }
+    check(st, "fullscreen Code Mode renders Output before Source", (out_row < 9999) && (src_row < 9999) && (out_row < src_row));
+}
+
 fn main() -> u64 {
     mut st := Stats { passed: 0, failed: 0 };
     diffs(&mut st);
@@ -593,6 +630,7 @@ fn main() -> u64 {
     accordion(&mut st);
     cards(&mut st);
     rich_tool_outcomes(&mut st);
+    live_reasoning_and_fullscreen_codemode(&mut st);
     println(f"tui_render_test: {st.passed} passed, {st.failed} failed");
     if st.failed != 0 {
         return 1;

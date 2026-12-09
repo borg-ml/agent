@@ -2169,6 +2169,7 @@ pub struct StatusInput {
     pub jump_to_bottom: bool,
     // Label of the director thread to return to; empty when this is the director.
     pub back_to_director: u8[],
+    pub focused_tool: bool,
     // Focused subagent thread view metadata (OG purple status + `to <name>` + `director <path>`).
     pub focused_subagent: bool,
     pub focused_agent_name: u8[],
@@ -2217,6 +2218,7 @@ impl StatusInput {
             hint_context: .Idle,
             jump_to_bottom: false,
             back_to_director: u8[],
+            focused_tool: false,
             focused_subagent: false,
             focused_agent_name: u8[],
             director_status: u8[],
@@ -2553,7 +2555,7 @@ pub fn pill_tooltip(kind: PillKind, input: &StatusInput) -> u8[] {
         },
         .Settings => { t.append("Settings (/settings)"); },
         .Resume => { t.append("Resume a saved session (Ctrl+R)"); },
-        .BackToDirector => { t.append("Return to the director thread (/main)"); },
+        .BackToDirector => { if input.focused_tool { t.append("Return to the thread (Esc)"); } else { t.append("Return to the director thread (/main)"); } },
         .JumpToBottom => { t.append("Jump to the latest message"); },
         .KeyHints => { t.append("Keybindings and commands (Tab or ?)"); }
     }

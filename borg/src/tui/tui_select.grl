@@ -1832,6 +1832,168 @@ pub fn load_draft(dir: &[u8], key: &[u8]) -> u8[]? {
     return Some(data);
 }
 
+pub const DRAFT_ATT_IMAGE: u8 = 0;
+pub const DRAFT_ATT_PASTED_TEXT: u8 = 1;
+const DRAFT_BUNDLE_MAGIC: [12]u8 = [0, 66, 79, 82, 71, 95, 68, 82, 65, 70, 84, 1]; // "\0BORG_DRAFT\1"
+const MAX_DRAFT_ATTACHMENTS: u64 = 64;
+
+pub struct DraftAttachment {
+    pub kind: u8,
+    pub number: u32,
+    pub data: u8[]
+}
+
+pub struct DraftMarker {
+    pub start: u64,
+    pub end: u64,
+    pub attachment: u64
+}
+
+pub struct DraftBundle {
+    pub text: u8[],
+    pub attachments: DraftAttachment[],
+    pub markers: DraftMarker[],
+    pub next_image: u32,
+    pub next_paste: u32
+}
+
+fn push_u32_le(out: &mut u8[], v: u32) {
+    out.push((v & 255).wrap_u8());
+    out.push(((v >> 8) & 255).wrap_u8());
+    out.push(((v >> 16) & 255).wrap_u8());
+    out.push(((v >> 24) & 255).wrap_u8());
+}
+
+fn read_u32_le(data: &[u8], at: &mut u64) -> u32? {
+    i := at.*;
+    if i + 4 > data.len() {
+        return None;
+    }
+    at.* = i + 4;
+    v: u32 = data[i].u32() | (data[i + 1].u32() << 8) | (data[i + 2].u32() << 16) | (data[i + 3].u32() << 24);
+    return Some(v);
+}
+
+// Atomically persists a composer draft together with any image/paste attachments and markers.
+// Plain-text drafts with no attachments are written as plain UTF-8 for backward compatibility.
+pub fn save_draft_bundle(dir: &[u8], key: &[u8], b: &DraftBundle) -> bool {
+    if (b.text.len() == 0) && (b.attachments.len() == 0) {
+        clear_draft(dir, key);
+        return true;
+    }
+    if (b.attachments.len() == 0) && (b.markers.len() == 0) {
+        return save_draft(dir, key, &b.text);
+    }
+    mut buf := u8[];
+    for ch in DRAFT_BUNDLE_MAGIC {
+        buf.push(ch);
+    }
+    push_u32_le(&mut buf, b.next_image);
+    push_u32_le(&mut buf, b.next_paste);
+    push_u32_le(&mut buf, b.text.len().wrap_u32());
+    buf.append(&b.text);
+    att_n := b.attachments.len().min(MAX_DRAFT_ATTACHMENTS);
+    push_u32_le(&mut buf, att_n.wrap_u32());
+    for i in att_n {
+        a := &b.attachments[i];
+        buf.push(a.kind);
+        push_u32_le(&mut buf, a.number);
+        push_u32_le(&mut buf, a.data.len().wrap_u32());
+        buf.append(&a.data);
+    }
+    mk_n := b.markers.len().min(MAX_DRAFT_ATTACHMENTS);
+    push_u32_le(&mut buf, mk_n.wrap_u32());
+    for i in mk_n {
+        m := &b.markers[i];
+        push_u32_le(&mut buf, m.start.wrap_u32());
+        push_u32_le(&mut buf, m.end.wrap_u32());
+        push_u32_le(&mut buf, m.attachment.wrap_u32());
+    }
+    match fs::create_dir_all(dir) {
+        e: fs::Error => { return false; },
+        _ => {}
+    }
+    match fs::write_atomic(&draft_path(dir, key), &buf) {
+        e: fs::Error => { return false; },
+        _ => {}
+    }
+    return true;
+}
+
+// Loads a persisted draft bundle (or a legacy plain-text `.draft` file).
+pub fn load_draft_bundle(dir: &[u8], key: &[u8]) -> DraftBundle? {
+    data := fs::read(&draft_path(dir, key)) ?? return None;
+    if data.len() == 0 {
+        return None;
+    }
+    mut is_bundle := data.len() >= 12;
+    if is_bundle {
+        for i in 12 {
+            if data[i] != DRAFT_BUNDLE_MAGIC[i] {
+                is_bundle = false;
+                break;
+            }
+        }
+    }
+    if !is_bundle {
+        return Some(DraftBundle {
+            text: data,
+            attachments: DraftAttachment[],
+            markers: DraftMarker[],
+            next_image: 1,
+            next_paste: 1
+        });
+    }
+    mut at: u64 = 12;
+    next_image := read_u32_le(&data, &mut at) ?? return None;
+    next_paste := read_u32_le(&data, &mut at) ?? return None;
+    text_len := (read_u32_le(&data, &mut at) ?? return None).u64();
+    if at + text_len > data.len() {
+        return None;
+    }
+    text := data[at..at + text_len].copy();
+    at += text_len;
+    att_n := (read_u32_le(&data, &mut at) ?? return None).u64();
+    if att_n > MAX_DRAFT_ATTACHMENTS {
+        return None;
+    }
+    mut attachments := DraftAttachment[];
+    for _ in att_n {
+        if at >= data.len() {
+            return None;
+        }
+        kind := data[at];
+        at += 1;
+        number := read_u32_le(&data, &mut at) ?? return None;
+        dlen := (read_u32_le(&data, &mut at) ?? return None).u64();
+        if at + dlen > data.len() {
+            return None;
+        }
+        attachments.push(DraftAttachment { kind: kind, number: number, data: data[at..at + dlen].copy() });
+        at += dlen;
+    }
+    mk_n := (read_u32_le(&data, &mut at) ?? return None).u64();
+    if mk_n > MAX_DRAFT_ATTACHMENTS {
+        return None;
+    }
+    mut markers := DraftMarker[];
+    for _ in mk_n {
+        start := (read_u32_le(&data, &mut at) ?? return None).u64();
+        end := (read_u32_le(&data, &mut at) ?? return None).u64();
+        att_idx := (read_u32_le(&data, &mut at) ?? return None).u64();
+        if (start <= end) && (end <= text.len()) && (att_idx < attachments.len()) {
+            markers.push(DraftMarker { start: start, end: end, attachment: att_idx });
+        }
+    }
+    return Some(DraftBundle {
+        text: text,
+        attachments: attachments,
+        markers: markers,
+        next_image: next_image.max(1),
+        next_paste: next_paste.max(1)
+    });
+}
+
 pub fn clear_draft(dir: &[u8], key: &[u8]) {
     match fs::remove_file(&draft_path(dir, key)) {
         e: fs::Error => {},

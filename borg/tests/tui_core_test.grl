@@ -473,7 +473,7 @@ fn palette(st: &mut Stats) {
     director := tui_term::message_badge_colors(tui_term::SUBAGENT_PURPLE);
     check(st, "user badge", (user.bg == tui_term::Color::rgb(39, 47, 65)) && (user.text == tui_term::Color::rgb(186, 220, 255)));
     check(st, "borg badge", (borg.bg == tui_term::Color::rgb(68, 43, 30)) && (borg.text == tui_term::Color::rgb(255, 212, 171)));
-    check(st, "director badge", (director.bg == tui_term::Color::rgb(61, 41, 52)) && (director.text == tui_term::Color::rgb(239, 205, 225)));
+    check(st, "director badge", (director.bg == tui_term::Color::rgb(54, 43, 64)) && (director.text == tui_term::Color::rgb(221, 210, 253)));
     check(st, "hex color", tui_term::parse_hex_color("#ff8e24") == Some(tui_term::BORG_ORANGE));
     check(st, "bad hex color", tui_term::parse_hex_color("#ff8e2").is_none() && tui_term::parse_hex_color("#gg8e24").is_none());
 }

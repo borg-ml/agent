@@ -5,6 +5,40 @@ Git comparison.
 
 ## Unreleased (since 0.25.3)
 
+- Fixed phantom old user messages jumping to the bottom of the transcript on
+  daemon reconnect/snapshot hydration: `upsert_item` now matches truncated
+  prompts (>= 1,000 B) FIFO, and `hydrate_cached_blocks` checks both visible
+  items and `older_blocks` with an in-flight/temporal guard so stale optimistic
+  items are never appended below newer messages.
+- Fixed completed/cleared Goal elapsed timestamps: `goal_json` now exposes
+  `created_ms` decoded from the UUIDv7 `goal_id`, `upsert_item` and `goal.get`
+  preserve the original start time and compute the frozen completion runtime,
+  and completed goals no longer live-tick after completion.
+- Persisted composer image and collapsed-paste attachments (PNG bytes, markers,
+  and counters) atomically in per-session drafts (`save_draft_bundle` /
+  `load_draft_bundle`), flushing immediately when an image or paste is attached
+  so drafts survive GPU resets, crashes, restarts, session/subagent switches,
+  double-`Ctrl+C`, and `Up`/`Down` prompt history navigation.
+- Fixed Antigravity ACP `call_mcp_tool` / `MCP Tool runtime_exec` enrichment so
+  generic wrapper names and `{}` stub inputs no longer block or clobber action
+  summaries and code previews.
+- Aligned all subagent UI accents (`SUBAGENT_PURPLE`, `Sent message`, subagents
+  pill & menu, director badge, and focused subagent composer) to the `Listed
+  peers` violet (`RGB(167, 139, 250)`).
+- Restored `legacy-agent` push delivery for `send_message`: defaults to `steer`
+  delivery, pushes into active turns on both native providers and Antigravity
+  ACP (via JSON-safe `incoming_messages` on MCP tool results and post-prompt
+  follow-ups without cancelling running tools), and labels cross-workspace
+  senders with their `participant:<uuid>` address.
+- Restored the default full-screen action inspector on click (`tool_click_inline
+  = false`) with `Output` above `Source` for Code Mode (`runtime_exec`/Python),
+  `← Back to thread` / `Esc` return preserving scroll position, and live stdout
+  streaming from Python/Bun Code Mode workers (`"output"` frames + nested
+  `borg.exec` chunks).
+- Updated collapsed/streaming reasoning headlines (`thought_headline`) to track
+  the latest bold title or latest paragraph/sentence (with 6-word live stability
+  guard) instead of freezing on the first line.
+
 ## 0.25.3 (2026-12-09)
 
 - Fixed Code Mode image inspection (`borg.image`), worker isolation, and

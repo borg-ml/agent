@@ -1041,16 +1041,16 @@ fn test_team(t: &mut Tally, mock: &str) {
     spin_until(&mut c, &mut d, t_ack + 2, 250);
     check(t, (d.turns_completed == t_ack + 1) && !d.session_busy(pi), f"team: acked team messages do not trigger follow-up turns (turns={d.turns_completed - t_ack})");
 
-    // Multiple unacked queued team wake messages coalesce into a single follow-up turn.
+    // Multiple unacked waking team messages sent while busy push & coalesce inside the active turn (never firing 3 separate turns).
     t_coal := d.turns_completed;
     d.submit_prompt(pi, b"parent busy 2", false);
     check(t, d.session_busy(pi), "team: parent turn active for coalesce check");
     (_, _) := tool(&mut d, ci, "send_message", "{\"target\":\"/root\",\"message\":\"batch item 1\",\"wake\":true,\"delivery\":\"queue\"}");
     (_, _) := tool(&mut d, ci, "send_message", "{\"target\":\"/root\",\"message\":\"batch item 2\",\"wake\":true,\"delivery\":\"queue\"}");
     (_, _) := tool(&mut d, ci, "send_message", "{\"target\":\"/root\",\"message\":\"batch item 3\",\"wake\":true,\"delivery\":\"queue\"}");
-    check(t, spin_until(&mut c, &mut d, t_coal + 2, 15000), "team: busy turn plus coalesced team turn completed");
-    spin_until(&mut c, &mut d, t_coal + 3, 250);
-    check(t, (d.turns_completed == t_coal + 2) && !d.session_busy(pi), f"team: 3 queued team wakes coalesce into 1 turn, not 3 (turns={d.turns_completed - t_coal})");
+    check(t, spin_until(&mut c, &mut d, t_coal + 1, 15000), "team: busy turn with pushed coalesced team wakes completed");
+    spin_until(&mut c, &mut d, t_coal + 2, 250);
+    check(t, (d.turns_completed == t_coal + 1) && !d.session_busy(pi), f"team: 3 waking team messages push & coalesce into active turn, not 3 turns (turns={d.turns_completed - t_coal})");
     (_, _) := tool(&mut d, pi, "acknowledge_team_message", "{\"all\":true}");
 
     want := d.turns_completed + 2;
@@ -1576,6 +1576,127 @@ fn test_subagent_routing_and_acp_mcp_enrichment(t: &mut Tally, mock: &str) {
     d.shutdown();
     rm_rf(root.bytes());
 }
+fn test_acp_wrapper_enrichment_goal_created_and_live_stdout(t: &mut Tally, mock: &str) {
+    root := tmp_root("acp_enrich_live");
+    fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
+    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
+    mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
+    sid := u8[88; 16];
+    si := d.create_session(&sid, f"{root}/ws".bytes(), b"acp enrich", b"claude", b"mock-model")!;
+    spin(&mut c, &mut d, 100);
+    sid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&sid) ?? borg_types::Uuid::nil() };
+
+    // 1. Real Antigravity ACP sends name="call_mcp_tool", title="MCP Tool runtime_exec", raw_input="{}"
+    // on both start and completion; enrichment must match and not be clobbered on completion.
+    d.submit_prompt(si, b"antigravity wrapper check", false);
+    d.on_acp_tool_row(si, prov_acp::ToolRow {
+        id: "call_ag_1".to_string(),
+        kind: "execute".to_string(),
+        name: "call_mcp_tool".to_string(),
+        title: "MCP Tool runtime_exec".to_string(),
+        status: "in_progress".to_string(),
+        raw_input: "{}".to_string(),
+        raw_output: "".to_string(),
+        content_text: "".to_string(),
+        diff_path: "".to_string(),
+        diff_old: "".to_string(),
+        diff_new: "".to_string(),
+        locations: prov_acp::ToolLocation[]
+    });
+    bid := d.enrich_acp_mcp_tool(si, b"runtime_exec", b"{\"action\":\"inspect gpu reset\",\"code\":\"print('hello')\"}");
+    check(t, bid != 0, "enrich_acp_mcp_tool matches Antigravity call_mcp_tool with {} rawInput");
+    d.on_acp_tool_row(si, prov_acp::ToolRow {
+        id: "call_ag_1".to_string(),
+        kind: "execute".to_string(),
+        name: "call_mcp_tool".to_string(),
+        title: "MCP Tool runtime_exec".to_string(),
+        status: "completed".to_string(),
+        raw_input: "{}".to_string(),
+        raw_output: "hello".to_string(),
+        content_text: "hello".to_string(),
+        diff_path: "".to_string(),
+        diff_old: "".to_string(),
+        diff_new: "".to_string(),
+        locations: prov_acp::ToolLocation[]
+    });
+    _ := d.cancel_turn(si, b"done");
+    mut ag_ok := false;
+    for blk in &(rt_durable::read_blocks(&d.store, &sid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[]) {
+        match &blk.block {
+            .ToolCall(tc) => {
+                if (tc.call_id == "call_ag_1") && (tc.tool_name == "runtime_exec") && (tc.summary == "inspect gpu reset") && (tc.input_preview == "print('hello')") {
+                    ag_ok = true;
+                }
+            },
+            _ => {}
+        }
+    }
+    check(t, ag_ok, "Antigravity call_mcp_tool completion with {} rawInput preserves enriched runtime_exec action");
+
+    // 2. goal.get exposes created_ms from UUIDv7 goal_id alongside updated_ms.
+    (gok, _) := tool(&mut d, si, "create_goal", "{\"objective\":\"track runtime\"}");
+    check(t, gok, "goal created for created_ms check");
+    (ggok, ggout) := tool(&mut d, si, "get_goal", "{}");
+    check(t, ggok && contains(ggout.bytes(), b"\"created_ms\"") && contains(ggout.bytes(), b"\"updated_ms\""), f"goal_json exposes created_ms alongside updated_ms ({ggout})");
+
+    // 3. Code Mode worker emits live output frames captured by EvalRun before completion.
+    rr := fs::current_dir()!.show();
+    cfg := tool_codemode::default_config(f"{rr}/python/borg_worker.py".bytes(), f"{root}/ws".bytes());
+    mut w := tool_codemode::CodeWorker::new(cfg);
+    match w.start() {
+        e: tool_builtins::ToolError => { check(t, false, f"worker start failed: {e.show()}"); },
+        _ => {
+            mut run := w.begin_eval_as(b"python", b"import time\nprint('live_chunk_1', flush=True)\ntime.sleep(0.15)\nprint('live_chunk_2', flush=True)", 10000);
+            ctx := tool_builtins::new_context(f"{root}/ws".bytes(), .FullAccess)!;
+            mut saw_live_before_done := false;
+            mut live_buf := u8[];
+            mut deadline := now() + 5000;
+            mut nop := |_: &[u8], _: &json::Value| -> tool_codemode::HostReply { tool_codemode::HostReply::Unhandled };
+            while !run.done && (now() < deadline) {
+                _ := w.poll_eval(&mut run, &ctx, &mut nop);
+                ch := run.take_live_output();
+                if ch.len() > 0 {
+                    live_buf.append(&ch);
+                    if !run.done && contains(&live_buf, b"live_chunk_1") {
+                        saw_live_before_done = true;
+                    }
+                }
+                if !run.done {
+                    time::sleep_ms(10);
+                }
+            }
+            check(t, run.done && run.outcome.ok && saw_live_before_done && contains(&live_buf, b"live_chunk_2"), "Code Mode EvalRun streams live stdout chunks before cell completes");
+            w.kill();
+        }
+    }
+
+    // 4. Cross-workspace send_message defaults to steer and pushes directly into an active target session.
+    peer_raw := u8[89; 16];
+    pi2 := d.create_session(&peer_raw, f"{root}/ws".bytes(), b"other workspace", b"claude", b"mock-model")!;
+    d.submit_prompt(si, b"busy target turn", false);
+    check(t, d.session_busy(si), "target session active before peer push");
+    target_addr := f"participant:{sid_obj.uuid.format()}";
+    (pok, _) := tool(&mut d, pi2, "send_message", &f"{{\"target\":\"{target_addr}\",\"message\":\"gpu reset evidence\",\"wake\":false}}");
+    check(t, pok, "cross-workspace send_message succeeded");
+    mut saw_peer_notice := false;
+    for blk in &(rt_durable::read_blocks(&d.store, &sid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[]) {
+        match &blk.block {
+            .Notice(nb) => {
+                if (nb.code == "peer_message") && contains(nb.text.bytes(), b"gpu reset evidence") && contains(nb.text.bytes(), b"participant:") {
+                    saw_peer_notice = true;
+                }
+            },
+            _ => {}
+        }
+    }
+    check(t, saw_peer_notice, "cross-workspace send_message pushes into active target as peer_message with participant address");
+    _ := d.cancel_turn(si, b"done");
+
+    c.free();
+    d.shutdown();
+    rm_rf(root.bytes());
+}
+
 fn main() -> u64 {
     net_tunnel::ignore_sigpipe();
     mut t := Tally { passed: 0, failed: 0 };
@@ -1594,6 +1715,7 @@ fn main() -> u64 {
     test_instant_cancel_effort_and_long_prompt(&mut t, &mock);
     test_cancel_pending_waiting_and_hires_image(&mut t, &mock);
     test_subagent_routing_and_acp_mcp_enrichment(&mut t, &mock);
+    test_acp_wrapper_enrichment_goal_created_and_live_stdout(&mut t, &mock);
     mc.close(2000);
     println(f"daemon_full_capabilities_test: {t.passed} passed, {t.failed} failed");
     if t.failed != 0 {

@@ -1256,6 +1256,7 @@ struct PendingMcpCell {
     family: string,
     temporary: bool,
     temp_note: string,
+    acp_block_id: u64,
     worker: tool_codemode::CodeWorker,
     run: tool_codemode::EvalRun
 }
@@ -1838,8 +1839,21 @@ fn goal_text(g: &rt_subagents::Goal) -> u8[] {
     return f"Goal {goal_status_name(g.status)}: {g.objective}".bytes().copy();
 }
 
+fn uuid_v7_ms(u: &borg_types::Uuid) -> u64 {
+    if (u.bytes[6] >> 4) != 7 {
+        return 0;
+    }
+    mut ms: u64 = 0;
+    for i in 6 {
+        ms = (ms << 8) | u.bytes[i].u64();
+    }
+    ms
+}
+
 fn goal_json(g: &rt_subagents::Goal) -> json::Value {
-    mut ms := json::Member[jm("goal_id", jstr(g.goal_id.format().bytes())), jm("objective", jstr(g.objective.bytes())), jm("status", jstr(goal_status_name(g.status).bytes())), jm("updated_ms", jint(g.updated_ms.wrap_u64()))];
+    created_v7 := uuid_v7_ms(&g.goal_id);
+    created_ms := if created_v7 != 0 { created_v7 } else { g.updated_ms.wrap_u64() };
+    mut ms := json::Member[jm("goal_id", jstr(g.goal_id.format().bytes())), jm("objective", jstr(g.objective.bytes())), jm("status", jstr(goal_status_name(g.status).bytes())), jm("created_ms", jint(created_ms)), jm("updated_ms", jint(g.updated_ms.wrap_u64()))];
     match &g.token_budget {
         Some(b) => {
             ms.push(jm("token_budget", jint(b)));
@@ -2142,7 +2156,7 @@ fn builtin_tool_schemas() -> rt_context::ToolSchema[] {
     t.push(rt_context::ToolSchema { name: "inspect_agent".to_string(), description: "Inspect a subagent's provider, model, status, detail, and recent transcript messages.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"include_tools\":{\"type\":\"boolean\"}},\"required\":[\"target\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "list_agents".to_string(), description: "List this team's agents with their paths, provider, model, status, phase, detail, and latest output.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"path_prefix\":{\"type\":\"string\"}}}".to_string() });
     t.push(rt_context::ToolSchema { name: "interrupt_agent".to_string(), description: "Cancel a subagent's running turn.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"}},\"required\":[\"target\"]}".to_string() });
-    t.push(rt_context::ToolSchema { name: "send_message".to_string(), description: "Send a team or cross-instance message to an agent path, session id, or participant:<id>; wake starts or steers its turn.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"wake\":{\"type\":\"boolean\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"queue\",\"steer\"]},\"reply_to_message_id\":{\"type\":\"string\"}},\"required\":[\"target\",\"message\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "send_message".to_string(), description: "Send a team or cross-instance message to an agent path, session id, or participant:<id>; pushes into an active turn by default (delivery=steer), wake starts an idle agent.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"wake\":{\"type\":\"boolean\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"steer\",\"queue\"]},\"reply_to_message_id\":{\"type\":\"string\"}},\"required\":[\"target\",\"message\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "broadcast_team".to_string(), description: "Send a message to every other member of this team; steer delivery wakes recipients.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"queue\",\"steer\"]}},\"required\":[\"message\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "list_unread_team_messages".to_string(), description: "Read (and optionally acknowledge) this session's unread team messages.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"ack\":{\"type\":\"boolean\"}}}".to_string() });
     t.push(rt_context::ToolSchema { name: "acknowledge_team_message".to_string(), description: "Acknowledge one unread team message by message_id or all unread messages with all=true.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"message_id\":{\"type\":\"string\"},\"all\":{\"type\":\"boolean\"}}}".to_string() });
@@ -4305,6 +4319,36 @@ impl Daemon {
             self.sessions[si].blocks[bi].block = Block::Thinking(borg_types::ThinkingBlock { text: next, collapsed: false, duration_ms: None });
         } else {
             self.sessions[si].blocks[bi].block = Block::Markdown(borg_types::MarkdownBlock { text: next, meta: meta });
+        }
+        seq := self.next_seq(si);
+        self.sessions[si].blocks[bi].last_seq = seq;
+        raw := self.sessions[si].raw.copy();
+        payload := enc_delta(&raw, block_id, seq, false, text, &Block::Opaque(0)) ?? u8[];
+        self.to_subscribers(&raw, .RenderBlockDelta, &payload);
+    }
+
+    // Streams live stdout/stderr chunks onto an open ToolCallCard block (Code Mode & shells).
+    fn block_append_tool_output(&mut self, si: u64, block_id: u64, text: &[u8]) {
+        if (block_id == 0) || (text.len() == 0) {
+            return;
+        }
+        bi := self.live_index(si, block_id) ?? return;
+        match &mut self.sessions[si].blocks[bi].block {
+            .ToolCall(tc) => {
+                mut next := tc.output_preview.bytes().copy();
+                next.append(text);
+                max_live: u64 = 24000;
+                if next.len() > max_live {
+                    mut start := next.len() - max_live;
+                    while (start < next.len()) && ((next[start] & 192) == 128) {
+                        start += 1;
+                    }
+                    tc.output_preview = next[start..next.len()].to_text_lossy();
+                } else {
+                    tc.output_preview = next.to_text_lossy();
+                }
+            },
+            _ => { return; }
         }
         seq := self.next_seq(si);
         self.sessions[si].blocks[bi].last_seq = seq;
@@ -8379,7 +8423,12 @@ impl Daemon {
                 return true;
             }
         };
-        if self.poll_worker(si, &mut cell.worker, &mut cell.run, &ctx) {
+        done := self.poll_worker(si, &mut cell.worker, &mut cell.run, &ctx);
+        live := cell.run.take_live_output();
+        if (live.len() > 0) && (cell.block_id != 0) {
+            self.block_append_tool_output(si, cell.block_id, &live);
+        }
+        if done {
             self.drop_cell_waits(si, &mut cell.worker);
             cell.done = true;
             return true;
@@ -10396,13 +10445,27 @@ impl Daemon {
         wakes := self.watchers.on_team_message(to_sid, id, wake);
         self.handle_wakeups(&wakes);
         id_str := id.format();
-        if wake {
-            mut who := self.sessions[from].agent.bytes().text();
-            if who.len() == 0 {
-                who = self.sessions[from].key.bytes().text();
+        target_active := self.sessions[to].turn.active;
+        should_push := wake || (target_active && (steer || was_waiting));
+        if should_push {
+            from_team := self.team_of(&from_sid);
+            to_team := self.team_of(&to_sid);
+            same_team := from_team.is_some() && to_team.is_some() && ((from_team ?? 0) == (to_team ?? 0));
+            mut code: &[u8] = b"team_message";
+            mut text := "".to_string();
+            if same_team {
+                mut who := self.sessions[from].agent.bytes().text();
+                if who.len() == 0 {
+                    who = self.sessions[from].key.bytes().text();
+                }
+                text = f"[team message from {who}]\n{body.text()}";
+            } else {
+                code = b"peer_message";
+                text = f"[peer message from participant:{self.sessions[from].key}]\n{body.text()}";
             }
-            text := f"[team message from {who}]\n{body.text()}";
-            self.submit_message_with_blobs(to, text.bytes(), steer || was_waiting, false, &string[], true, b"team_message", b"", id_str.bytes());
+            // Active recipients receive waking/steering messages at the next step boundary (legacy-agent push semantics).
+            push_steer := steer || was_waiting || (target_active && wake);
+            self.submit_message_with_blobs(to, text.bytes(), push_steer, false, &string[], true, code, b"", id_str.bytes());
         }
         id_str
     }
@@ -11005,10 +11068,13 @@ impl Daemon {
         if (name == b"send_message") || (name == b"followup_task") {
             target := jget_str(args, b"target");
             wake := (name == b"followup_task") || jget_bool(args, b"wake");
+            deliv_s := jget_str(args, b"delivery");
+            // Match legacy-agent: default delivery is `steer` unless `queue` is explicitly requested.
+            steer := if deliv_s.len() > 0 { deliv_s == "steer" } else { true };
             match self.resolve_target(si, target.bytes()) {
                 Some(ti_) => {
                     body := jget_str(args, b"message");
-                    id := self.team_send(si, ti_, body.bytes(), wake, jget_str(args, b"delivery") == "steer")?;
+                    id := self.team_send(si, ti_, body.bytes(), wake, steer)?;
                     return jobj(json::Member[jm("message_id", jstr(id.bytes()))]);
                 },
                 None => {
@@ -12048,6 +12114,57 @@ impl Daemon {
         ()
     }
 
+    // Drains non-preemptive incoming team/peer messages pushed during an active ACP turn so
+    // they reach the model immediately on its next MCP tool result without cancelling the tool.
+    fn drain_acp_pending_team_steers(&mut self, si: u64) -> string {
+        if !self.sessions[si].turn.active || !self.is_acp(si) {
+            return "".to_string();
+        }
+        mut combined := "".to_string();
+        mut i: u64 = 0;
+        while i < self.sessions[si].turn.pending_steers.len() {
+            if self.sessions[si].turn.pending_steers[i].is_team {
+                qp := self.sessions[si].turn.pending_steers.remove(i);
+                if combined.len() > 0 {
+                    combined.append("\n\n");
+                }
+                combined.append(&qp.text);
+                if qp.team_msg_id.len() > 0 {
+                    match Uuid::parse(&qp.team_msg_id) {
+                        uid: Uuid => {
+                            sid := self.sessions[si].sid;
+                            self.bus.ack_message(&sid, &uid) ?? ();
+                        },
+                        _ => {}
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if combined.len() > 0 {
+            self.record(si, rt_context::ContextMessage::text(.User, &combined));
+        }
+        combined
+    }
+
+    // Embeds pushed peer/team messages as a JSON field when the tool result is a JSON object
+    // (preserving valid JSON for callers), or appends an `<incoming-messages>` block for plain text.
+    fn open_acp_runtime_exec_block(&self, si: u64) -> u64 {
+        if !self.sessions[si].turn.active {
+            return 0;
+        }
+        mut k := self.sessions[si].turn.acp_tools.len();
+        while k > 0 {
+            k -= 1;
+            at := &self.sessions[si].turn.acp_tools[k];
+            if !at.terminal && acp_tool_matches_mcp_name(at, b"runtime_exec") {
+                return at.block_id;
+            }
+        }
+        0
+    }
+
     fn acp_prompt_with_images(&mut self, si: u64, text: &[u8], images: &prov_types::ContentPart[]) -> DaemonError!() {
         // Without `--acp-cmd` the agent is Antigravity's `agy`, whose permission flag is fixed at
         // spawn: an access change restarts it.
@@ -12284,9 +12401,9 @@ impl Daemon {
 
     // Attaches exact tool name + JSON arguments from `agent_mcp.call` onto the matching open
     // ACP tool card (Antigravity ACP emits `MCP Tool runtime_exec` with empty `rawInput`).
-    pub fn enrich_acp_mcp_tool(&mut self, si: u64, name: &[u8], raw_args: &[u8]) {
+    pub fn enrich_acp_mcp_tool(&mut self, si: u64, name: &[u8], raw_args: &[u8]) -> u64 {
         if !self.sessions[si].turn.active {
-            return;
+            return 0;
         }
         low_target := name.to_lower();
         cwd_bytes := self.sessions[si].cwd.bytes().copy();
@@ -12295,7 +12412,7 @@ impl Daemon {
         while k > 0 {
             k -= 1;
             at := &self.sessions[si].turn.acp_tools[k];
-            if at.terminal || (at.raw_input.len() > 0) {
+            if at.terminal || !acp_is_empty_input(at.raw_input.bytes()) {
                 continue;
             }
             if acp_tool_matches_mcp_name(at, &low_target) {
@@ -12314,12 +12431,13 @@ impl Daemon {
             self.sessions[si].turn.acp_tools[i].output_preview = outp.bytes().text();
             card := make_tool_card(cid.bytes(), eff_name.bytes(), borg_proto::TOOL_STATUS_RUNNING, summ.bytes(), inp.bytes(), outp.bytes(), ec, None);
             self.block_replace(si, bid, card);
-            return;
+            return bid;
         }
         if self.sessions[si].turn.pending_mcp_inputs.len() >= 16 {
             self.sessions[si].turn.pending_mcp_inputs.remove(0);
         }
         self.sessions[si].turn.pending_mcp_inputs.push(PendingMcpInput { name: name.text(), raw_input: raw_args.text() });
+        0
     }
 
     pub fn on_acp_tool_row(&mut self, si: u64, row: prov_acp::ToolRow) {
@@ -12374,13 +12492,29 @@ impl Daemon {
                 self.sessions[si].turn.acp_tools[idx].tool_name = row.kind.bytes().text();
             }
             if row.name.len() > 0 {
-                self.sessions[si].turn.acp_tools[idx].raw_name = row.name.bytes().text();
+                rnm := strip_mcp_tool_prefix(row.name.bytes());
+                if (self.sessions[si].turn.acp_tools[idx].raw_name.len() == 0) || !acp_is_generic_wrapper_name(&rnm) {
+                    self.sessions[si].turn.acp_tools[idx].raw_name = row.name.bytes().text();
+                }
             }
             if row.title.len() > 0 {
                 self.sessions[si].turn.acp_tools[idx].title = row.title.bytes().text();
             }
-            if row.raw_input.len() > 0 {
+            if !acp_is_empty_input(row.raw_input.bytes()) || (acp_is_empty_input(self.sessions[si].turn.acp_tools[idx].raw_input.bytes()) && (row.raw_input.len() > 0)) {
                 self.sessions[si].turn.acp_tools[idx].raw_input = row.raw_input.bytes().text();
+            }
+            if acp_is_empty_input(self.sessions[si].turn.acp_tools[idx].raw_input.bytes()) {
+                mut pi: u64 = 0;
+                while pi < self.sessions[si].turn.pending_mcp_inputs.len() {
+                    cand := self.sessions[si].turn.pending_mcp_inputs[pi].name.bytes().to_lower();
+                    if acp_tool_matches_mcp_name(&self.sessions[si].turn.acp_tools[idx], &cand) {
+                        pm := self.sessions[si].turn.pending_mcp_inputs.remove(pi);
+                        self.sessions[si].turn.acp_tools[idx].raw_name = pm.name;
+                        self.sessions[si].turn.acp_tools[idx].raw_input = pm.raw_input;
+                        break;
+                    }
+                    pi += 1;
+                }
             }
             if row.raw_output.len() > 0 {
                 self.sessions[si].turn.acp_tools[idx].raw_output = row.raw_output.bytes().text();
@@ -12404,7 +12538,20 @@ impl Daemon {
             }
             self.sessions[si].turn.acp_tools[idx].terminal = terminal;
             bid := self.sessions[si].turn.acp_tools[idx].block_id;
-            (eff_name, summ, inp, outp, ec) := format_acp_tool_block(&cwd_bytes, &self.sessions[si].turn.acp_tools[idx], status);
+            (eff_name, summ, inp, outp0, ec) := format_acp_tool_block(&cwd_bytes, &self.sessions[si].turn.acp_tools[idx], status);
+            mut outp := outp0;
+            if !terminal && (outp.len() == 0) {
+                if let Some(bi) = self.live_index(si, bid) {
+                    match &self.sessions[si].blocks[bi].block {
+                        .ToolCall(tc) => {
+                            if tc.output_preview.len() > 0 {
+                                outp = tc.output_preview.bytes().text();
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+            }
             self.sessions[si].turn.acp_tools[idx].summary = summ.bytes().text();
             self.sessions[si].turn.acp_tools[idx].input_preview = inp.bytes().text();
             self.sessions[si].turn.acp_tools[idx].output_preview = outp.bytes().text();
@@ -12442,7 +12589,7 @@ impl Daemon {
             output_preview: "".to_string(),
             terminal: terminal
         };
-        if at.raw_input.len() == 0 {
+        if acp_is_empty_input(at.raw_input.bytes()) {
             mut pi: u64 = 0;
             while pi < self.sessions[si].turn.pending_mcp_inputs.len() {
                 cand := self.sessions[si].turn.pending_mcp_inputs[pi].name.bytes().to_lower();
@@ -12763,7 +12910,7 @@ impl Daemon {
         }
         mcp_name := jget_str(params, b"name");
         raw_args_json := json::to_text(&args_v);
-        self.enrich_acp_mcp_tool(si, if mcp_name.len() > 0 { mcp_name.bytes() } else { b"runtime_exec" }, raw_args_json.bytes());
+        acp_bid := self.enrich_acp_mcp_tool(si, if mcp_name.len() > 0 { mcp_name.bytes() } else { b"runtime_exec" }, raw_args_json.bytes());
         if ra.say.bytes().trim().len() > 0 {
             turn := self.sessions[si].turn.id;
             meta := self.assistant_meta(si);
@@ -12793,6 +12940,7 @@ impl Daemon {
             family: fam,
             temporary: temp,
             temp_note: tnote,
+            acp_block_id: acp_bid,
             worker: w,
             run: run
         });
@@ -12847,6 +12995,15 @@ impl Daemon {
             };
             mut mc := self.mcp_cells.remove(k);
             finished := self.poll_mcp_cell(si, &mut mc);
+            live := mc.run.take_live_output();
+            if live.len() > 0 {
+                if mc.acp_block_id == 0 {
+                    mc.acp_block_id = self.open_acp_runtime_exec_block(si);
+                }
+                if mc.acp_block_id != 0 {
+                    self.block_append_tool_output(si, mc.acp_block_id, &live);
+                }
+            }
             if !finished {
                 self.mcp_cells.insert(k, mc);
                 k += 1;
@@ -12856,7 +13013,8 @@ impl Daemon {
             self.return_code_worker(si, mc.family.bytes(), mc.temporary, mc.worker);
             self.record_captures(si, &mc.run.outcome.captures);
             doc := tool_codemode::outcome_json(&mc.run.outcome, mc.runtime.bytes(), mc.temp_note.bytes());
-            content := json::to_text(&doc);
+            incoming := self.drain_acp_pending_team_steers(si);
+            content := attach_incoming_messages(json::to_text(&doc), incoming);
             mut rmem := json::Member[
                 jm("content", jstr(content.bytes())),
                 jm("is_error", jbool(!mc.run.outcome.ok))
@@ -13158,12 +13316,17 @@ impl Daemon {
             };
             args_text := json::to_text(&args_v);
             if name != SEND_USER_MESSAGE_TOOL {
-                self.enrich_acp_mcp_tool(si, name.bytes(), args_text.bytes());
+                _ := self.enrich_acp_mcp_tool(si, name.bytes(), args_text.bytes());
             }
             call := prov_types::ToolCall { index: 0, id: f"mcp-{mono_ms()}", name: name.bytes().text(), arguments: args_text };
             res := self.execute_mcp_bridge_tool(si, &call, &args_v);
+            mut out_content := res.content;
+            if (name != b"list_unread_team_messages") && (name != b"acknowledge_team_message") {
+                incoming := self.drain_acp_pending_team_steers(si);
+                out_content = attach_incoming_messages(out_content, incoming);
+            }
             return jobj(json::Member[
-                jm("content", jstr(res.content.bytes())),
+                jm("content", jstr(out_content.bytes())),
                 jm("is_error", jbool(res.is_error))
             ]);
         }
@@ -13373,9 +13536,11 @@ impl Daemon {
             },
             e: BorgError => {}
         }
-        if m.wake {
+        target_active := self.sessions[si].turn.active;
+        if m.wake || (target_active && (steer || was_waiting)) {
             text := f"[peer message from participant:{m.from_participant} on host {m.peer_host_hex}]\n{m.text}";
-            self.submit_message_with_blobs(si, text.bytes(), steer || was_waiting, false, &string[], true, b"peer_message", b"", bus_id.bytes());
+            push_steer := steer || was_waiting || (target_active && m.wake);
+            self.submit_message_with_blobs(si, text.bytes(), push_steer, false, &string[], true, b"peer_message", b"", bus_id.bytes());
         }
     }
 
@@ -13386,7 +13551,7 @@ impl Daemon {
         }
         mut delivery := jget_str(args, b"delivery");
         if delivery.len() == 0 {
-            delivery = "queue".to_string();
+            delivery = "steer".to_string();
         }
         from := f"participant:{self.sessions[si].key}";
         target := jget_str(args, b"target");
@@ -17691,23 +17856,65 @@ fn strip_mcp_tool_prefix(s: &[u8]) -> u8[] {
     low
 }
 
+fn attach_incoming_messages(content: string, incoming: string) -> string {
+    if incoming.len() == 0 {
+        return content;
+    }
+    if let Some(v) = prov_types::parse_json(content.bytes()) {
+        if let Some(obj) = v.as_object() {
+            mut ms := json::Member[];
+            for m in obj {
+                ms.push(json::Member { key: m.key.bytes().text(), value: prov_types::json_clone(&m.value) });
+            }
+            ms.push(jm("incoming_messages", jstr(incoming.bytes())));
+            return json::to_text(&jobj(ms));
+        }
+    }
+    f"{content}\n\n<incoming-messages>\n{incoming}\n</incoming-messages>"
+}
+
+fn acp_is_generic_wrapper_name(low: &[u8]) -> bool {
+    (low == b"call_mcp_tool") || (low == b"mcp_tool") || (low == b"mcp") || (low == b"execute") || (low == b"tool") || (low == b"other")
+}
+
+fn acp_is_empty_input(raw: &[u8]) -> bool {
+    t := raw.trim();
+    (t.len() == 0) || (t == b"{}") || (t == b"null") || (t == b"[]")
+}
+
 fn acp_effective_mcp_name(name: &[u8], title: &[u8], raw_input: &[u8]) -> u8[] {
-    if name.trim().len() > 0 {
-        return strip_mcp_tool_prefix(name);
-    }
-    tlow := title.trim().to_lower();
-    if tlow.starts_with(b"mcp tool ") && (tlow.len() > 9) {
-        return strip_mcp_tool_prefix(&tlow[9..tlow.len()]);
-    }
-    if raw_input.len() > 0 {
+    if !acp_is_empty_input(raw_input) {
         if let Some(v) = prov_types::parse_json(raw_input) {
-            tn := first_json_str(&v, &["ToolName", "tool_name", "name"]);
+            tn := first_json_str(&v, &["ToolName", "tool_name"]);
             if tn.len() > 0 {
-                return strip_mcp_tool_prefix(tn.bytes());
+                sn := strip_mcp_tool_prefix(tn.bytes());
+                if (sn.len() > 0) && !acp_is_generic_wrapper_name(&sn) {
+                    return sn;
+                }
             }
         }
     }
-    u8[]
+    mut sn := u8[];
+    if name.trim().len() > 0 {
+        sn = strip_mcp_tool_prefix(name);
+        if (sn.len() > 0) && !acp_is_generic_wrapper_name(&sn) {
+            return sn;
+        }
+    }
+    tlow := title.trim().to_lower();
+    if tlow.starts_with(b"mcp tool ") && (tlow.len() > 9) {
+        ts := strip_mcp_tool_prefix(&tlow[9..tlow.len()]);
+        if ts.len() > 0 {
+            return ts;
+        }
+    }
+    if tlow.starts_with(b"mcp: ") && (tlow.len() > 5) {
+        ts := strip_mcp_tool_prefix(&tlow[5..tlow.len()]);
+        if ts.len() > 0 {
+            return ts;
+        }
+    }
+    sn
 }
 
 fn acp_tool_matches_mcp_name(at: &AcpToolBlock, target_low: &[u8]) -> bool {

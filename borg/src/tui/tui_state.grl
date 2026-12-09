@@ -76,6 +76,8 @@ pub struct ComposerState {
     // Index into `history` while recalling, with the unsent draft stashed.
     pub history_index: u64?,
     pub draft: u8[],
+    pub draft_markers: PasteMarker[],
+    pub draft_attachments: Attachment[],
     // In text order.
     pub markers: PasteMarker[],
     pub attachments: Attachment[],
@@ -124,6 +126,8 @@ impl ComposerState {
             history: u8[][],
             history_index: None,
             draft: u8[],
+            draft_markers: PasteMarker[],
+            draft_attachments: Attachment[],
             markers: PasteMarker[],
             attachments: Attachment[],
             next_image: 1,
@@ -536,6 +540,9 @@ impl ComposerState {
         }
         self.cursor = 0;
         self.markers.clear();
+        self.draft.clear();
+        self.draft_markers.clear();
+        self.draft_attachments.clear();
         self.history_index = None;
         // Undoing past a submission would resurrect a prompt already in the transcript.
         self.undo = ComposerUndo::new();
@@ -551,10 +558,14 @@ impl ComposerState {
         self.cursor = 0;
         self.markers.clear();
         self.attachments.clear();
+        self.draft.clear();
+        self.draft_markers.clear();
+        self.draft_attachments.clear();
         self.history_index = None;
     }
 
-    // Up through history: the draft is stashed on the first step.
+    // Up through history: the draft (including image and collapsed-paste attachments) is stashed on
+    // the first step so recalling history neither drops nor leaks stashed attachments.
     pub fn history_prev(&mut self) -> bool {
         n := self.history.len();
         if n == 0 {
@@ -563,7 +574,11 @@ impl ComposerState {
         mut idx := n;
         match &self.history_index {
             Some(i) => { idx = i; },
-            None => { self.draft = self.text.copy(); }
+            None => {
+                self.draft = self.text.copy();
+                self.draft_markers = self.markers.replace(PasteMarker[]);
+                self.draft_attachments = self.attachments.replace(Attachment[]);
+            }
         }
         if idx == 0 {
             return false;
@@ -582,6 +597,8 @@ impl ComposerState {
             self.set_recalled(i + 1);
         } else {
             self.text = self.draft.replace(u8[]);
+            self.markers = self.draft_markers.replace(PasteMarker[]);
+            self.attachments = self.draft_attachments.replace(Attachment[]);
             self.cursor = self.text.len();
             self.history_index = None;
         }
@@ -592,6 +609,7 @@ impl ComposerState {
         self.text = self.history[idx].copy();
         self.cursor = self.text.len();
         self.markers.clear();
+        self.attachments.clear();
         self.history_index = Some(idx);
     }
 

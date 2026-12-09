@@ -75,7 +75,10 @@ pub struct ToolCallView {
     // A collapsed diff still shows its capped inline preview (the `diff_expansion` setting).
     pub preview: bool,
     // TOOL_KIND_*: subagent, watch and peer calls carry their identity colour (OG).
-    pub kind: u8
+    pub kind: u8,
+    // Fullscreen action inspector state (OG `focused_tool`): `output_first` places live stdout above source.
+    pub focused: bool,
+    pub output_first: bool
 }
 
 pub const TOOL_KIND_PLAIN: u8 = 0;
@@ -85,7 +88,7 @@ pub const TOOL_KIND_PEER: u8 = 3;
 
 impl ToolCallView {
     pub fn new(name: &[u8], detail: &[u8], lang: &[u8], body: &[u8]) -> ToolCallView {
-        return ToolCallView { name: name.copy(), detail: detail.copy(), outcome: u8[], lang: lang.copy(), body: body.copy(), output: u8[], status: TOOL_SUCCEEDED, started_ms: 0, ended_ms: 0, expanded: false, preview: true, kind: TOOL_KIND_PLAIN };
+        return ToolCallView { name: name.copy(), detail: detail.copy(), outcome: u8[], lang: lang.copy(), body: body.copy(), output: u8[], status: TOOL_SUCCEEDED, started_ms: 0, ended_ms: 0, expanded: false, preview: true, kind: TOOL_KIND_PLAIN, focused: false, output_first: false };
     }
 }
 
@@ -947,15 +950,61 @@ fn render_message(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) 
 // ---- thinking ----
 
 // The headline of a reasoning block: its latest `**thought**`, else its first line.
+fn truncate_utf8_chars(src: &[u8], max_chars: u64) -> u8[] {
+    mut out := u8[];
+    mut pos: u64 = 0;
+    mut count: u64 = 0;
+    while (pos < src.len()) && (count < max_chars) {
+        d := tui_term::decode_utf8(src, pos);
+        step := if d.len > 0 { d.len } else { 1 };
+        end := (pos + step).min(src.len());
+        out.append(src[pos..end]);
+        pos = end;
+        count += 1;
+    }
+    return out;
+}
+
+fn tail_utf8_chars(src: &[u8], max_chars: u64) -> u8[] {
+    mut starts := u64[];
+    mut pos: u64 = 0;
+    while pos < src.len() {
+        starts.push(pos);
+        d := tui_term::decode_utf8(src, pos);
+        pos += if d.len > 0 { d.len } else { 1 };
+    }
+    if starts.len() <= max_chars {
+        return src.copy();
+    }
+    from := starts[starts.len() - max_chars];
+    return src[from..src.len()].copy();
+}
+
+// Live reasoning headline matching OG `reasoning_preview`: latest bold title in the trailing
+// 2 KB window, else the latest sentence of the latest paragraph (requiring >= 6 words before an
+// unfinished fragment replaces the sentence before it).
 pub fn thought_headline(text: &[u8]) -> u8[] {
-    mut last := u8[];
+    max_chars: u64 = 160;
+    window_bytes: u64 = 2000;
+    min_live_words: u64 = 6;
+    if text.len() == 0 {
+        return u8[];
+    }
+    mut win_start: u64 = if text.len() > window_bytes { text.len() - window_bytes } else { 0 };
+    while (win_start < text.len()) && ((text[win_start] & 192) == 128) {
+        win_start += 1;
+    }
+    window := text[win_start..text.len()];
+
+    // Prefer the latest bold title (`**Title**`) in the window.
+    mut last_bold := u8[];
     mut i: u64 = 0;
-    while i + 1 < text.len() {
-        if (text[i] == 42) && (text[i + 1] == 42) {
+    while i + 1 < window.len() {
+        if (window[i] == 42) && (window[i + 1] == 42) {
             mut j := i + 2;
             mut found := false;
-            while j + 1 < text.len() {
-                if (text[j] == 42) && (text[j + 1] == 42) {
+            while j + 1 < window.len() {
+                if (window[j] == 42) && (window[j + 1] == 42) {
                     found = true;
                     break;
                 }
@@ -964,31 +1013,117 @@ pub fn thought_headline(text: &[u8]) -> u8[] {
             if !found {
                 break;
             }
-            t := text[i + 2..j].trim();
+            t := window[i + 2..j].trim();
             if (t.len() != 0) && t.find("\n").is_none() {
-                last = t.copy();
+                last_bold = t.copy();
             }
             i = j + 2;
             continue;
         }
         i += 1;
     }
-    if last.len() != 0 {
-        return last;
+    if last_bold.len() != 0 {
+        return truncate_utf8_chars(&last_bold, max_chars);
     }
-    for l in &line_ranges_of(text) {
-        t := l.trim();
-        if t.len() != 0 {
-            mut out := u8[];
-            for b in t {
-                if b != 42 {
-                    out.push(b);
-                }
+
+    // Trim trailing whitespace from window, then isolate the latest paragraph (after last `\n\n`).
+    mut wend := window.len();
+    while (wend > 0) && ((window[wend - 1] == 32) || (window[wend - 1] == 9) || (window[wend - 1] == 10) || (window[wend - 1] == 13)) {
+        wend -= 1;
+    }
+    if wend == 0 {
+        return u8[];
+    }
+    mut pstart: u64 = 0;
+    mut k := wend;
+    while k >= 2 {
+        k -= 1;
+        if (window[k] == 10) && (window[k - 1] == 10) {
+            cand := window[k + 1..wend].trim();
+            if cand.len() != 0 {
+                pstart = k + 1;
+                break;
             }
-            return out;
+            wend = k - 1;
+            while (wend > 0) && ((window[wend - 1] == 32) || (window[wend - 1] == 9) || (window[wend - 1] == 10) || (window[wend - 1] == 13)) {
+                wend -= 1;
+            }
+            k = wend;
         }
     }
-    return u8[];
+    para := window[pstart..wend].trim();
+    if para.len() == 0 {
+        return u8[];
+    }
+
+    // Collapse internal whitespace runs into single spaces and strip stray `*` markers.
+    mut collapsed := u8[];
+    mut in_ws := false;
+    for b in para {
+        if b == 42 {
+            continue;
+        }
+        if (b == 32) || (b == 9) || (b == 10) || (b == 13) {
+            if !in_ws && (collapsed.len() != 0) {
+                collapsed.push(32);
+                in_ws = true;
+            }
+        } else {
+            collapsed.push(b);
+            in_ws = false;
+        }
+    }
+    while (collapsed.len() > 0) && (collapsed[collapsed.len() - 1] == 32) {
+        collapsed.pop();
+    }
+    if collapsed.len() == 0 {
+        return u8[];
+    }
+
+    // Split into sentences at `. `, `? `, `! `.
+    mut s_starts := u64[];
+    mut s_ends := u64[];
+    mut st: u64 = 0;
+    mut pos: u64 = 0;
+    while pos < collapsed.len() {
+        b := collapsed[pos];
+        if ((b == 46) || (b == 63) || (b == 33)) && (pos + 1 < collapsed.len()) && (collapsed[pos + 1] == 32) {
+            s_starts.push(st);
+            s_ends.push(pos + 1);
+            st = pos + 2;
+            pos += 2;
+            continue;
+        }
+        pos += 1;
+    }
+    if st < collapsed.len() {
+        s_starts.push(st);
+        s_ends.push(collapsed.len());
+    }
+    // Drop a leading sentence clipped mid-sentence by the 2 KB window.
+    clipped := (win_start > 0) && (para.len() == window.trim().len());
+    mut first_sent: u64 = 0;
+    if clipped && (s_starts.len() > 0) {
+        first_sent = 1;
+    }
+    if first_sent >= s_starts.len() {
+        mut tail := "…".bytes().copy();
+        tail.append(&tail_utf8_chars(&collapsed, max_chars - 2));
+        return tail;
+    }
+    last_idx := s_starts.len() - 1;
+    last_slice := collapsed[s_starts[last_idx]..s_ends[last_idx]];
+    last_b := last_slice[last_slice.len() - 1];
+    terminated := (last_b == 46) || (last_b == 63) || (last_b == 33);
+    mut words: u64 = 1;
+    for ch in last_slice {
+        if ch == 32 {
+            words += 1;
+        }
+    }
+    chosen_idx := if !terminated && (words < min_live_words) && (last_idx > first_sent) { last_idx - 1 } else { last_idx };
+    chosen := collapsed[s_starts[chosen_idx]..s_ends[chosen_idx]];
+    return truncate_utf8_chars(&chosen, max_chars);
 }
 
 // OG `OperationKind::Reasoning` header: `  {HH:MM}  ◇ Reasoning  {preview}          {elapsed}`
@@ -1237,9 +1372,44 @@ fn view_rows(r: &mut Rows, idx: u64, lang: &[u8], src: &[u8], width: u64) {
 // A call's body under its header: an inline diff preview capped at INLINE_DIFF_PREVIEW_ROWS, or,
 // once the call is expanded, its full view (diff, JSON tree, highlighted file, plain command
 // output, diagnostics) followed by its output.
+fn push_section_label(idx: u64, label: &[u8], r: &mut Rows) {
+    l := line_of(tui_markdown::StyledSpan[span(label, tui_term::fg(tui_term::DARK_GRAY))]);
+    m := text_meta(idx, &l);
+    r.lines.push(l);
+    r.meta.push(m);
+}
+
+fn tool_output_lang(t: &ToolCallView, width: u64) -> u8[] {
+    lk := lang_kind(&t.lang);
+    if tui_markdown::json_tree_lines(&t.output, width).is_some() {
+        return "json".bytes().copy();
+    }
+    if (lk == "diagnostic") || (lk == "diagnostics") || (lk == "lsp") {
+        return "diagnostic".bytes().copy();
+    }
+    if (t.body.len() == 0) && (lk.len() != 0) && (lk != "command") && (lk != "text") && (lk != "output") && (lk != "json") && (lk != "reasoning") && !is_diff_lang(&t.lang) {
+        return t.lang.copy();
+    }
+    return "text".bytes().copy();
+}
+
 fn tool_body(idx: u64, t: &ToolCallView, width: u64, r: &mut Rows) {
     diff := is_diff_lang(&t.lang) && t.preview;
     if !t.expanded && !diff {
+        return;
+    }
+    // Fullscreen Code Mode inspector: live stdout renders above source so a long script never pushes
+    // live output below the viewport (matching OG `transcript.rs:400`).
+    if t.expanded && t.output_first {
+        if t.output.len() != 0 {
+            push_section_label(idx, "  Output", r);
+            olang := tool_output_lang(t, width);
+            view_rows(r, idx, &olang, &t.output, width);
+        }
+        if t.body.len() != 0 {
+            push_section_label(idx, "  Source", r);
+            view_rows(r, idx, &t.lang, &t.body, width);
+        }
         return;
     }
     if t.body.len() != 0 {
@@ -1266,15 +1436,7 @@ fn tool_body(idx: u64, t: &ToolCallView, width: u64, r: &mut Rows) {
         }
     }
     if t.expanded && (t.output.len() != 0) {
-        lk := lang_kind(&t.lang);
-        mut olang := "text".bytes().copy();
-        if tui_markdown::json_tree_lines(&t.output, width).is_some() {
-            olang = "json".bytes().copy();
-        } else if (lk == "diagnostic") || (lk == "diagnostics") || (lk == "lsp") {
-            olang = "diagnostic".bytes().copy();
-        } else if (t.body.len() == 0) && (lk.len() != 0) && (lk != "command") && (lk != "text") && (lk != "output") && (lk != "json") && (lk != "reasoning") && !is_diff_lang(&t.lang) {
-            olang = t.lang.copy();
-        }
+        olang := tool_output_lang(t, width);
         view_rows(r, idx, &olang, &t.output, width);
     }
 }

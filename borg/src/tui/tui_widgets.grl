@@ -589,6 +589,9 @@ pub struct Model {
     pub splash_ms: u64,
     pub splash_seed: u64,
     pub splash_frame: u64,
+    // Fullscreen action inspector (`focused_tool` in OG): isolates one action at full viewport size.
+    pub focused_tool_idx: u64?,
+    pub focused_tool_bid: u64,
     // Focused subagent thread view + OG Team / Watchers / Shells popups + git progress.
     pub focused_subagent: bool,
     pub focused_child_id: u8[],
@@ -696,6 +699,8 @@ impl Model {
             splash_ms: 0,
             splash_seed: 0,
             splash_frame: SPLASH_FRAMES,
+            focused_tool_idx: None,
+            focused_tool_bid: 0,
             focused_subagent: false,
             focused_child_id: u8[],
             focused_agent_name: u8[],
@@ -1358,7 +1363,10 @@ fn build_entry_for_item(m: &Model, i: u64, last_call: u64, width: u64) -> tui_re
     } else if k == .Goal {
         e = tui_render::RenderEntry::new(.Goal, &it.text);
         e.status = it.status;
-        e.started_ms = it.at_ms;
+        terminal_goal := (it.status == tui_render::GOAL_COMPLETE) || (it.status == tui_render::GOAL_CLEARED);
+        if !terminal_goal || (it.elapsed_ms != 0) {
+            e.started_ms = it.at_ms;
+        }
         if it.elapsed_ms != 0 {
             e.ended_ms = it.at_ms + it.elapsed_ms;
         }
@@ -1524,9 +1532,75 @@ fn rebuild_transcript_indices(m: &mut Model) {
 // Renders the transcript at the layout's width unless nothing it depends on changed (items,
 // width, runs, labels; the clock only while a timer runs). Reuses unchanged segments in place
 // on streaming/tail updates and splices cached segments on middle edits or history prepends.
+fn is_codemode_label(raw: &[u8]) -> bool {
+    norm := strip_borg_mcp_prefix(raw).to_lower();
+    return (norm == "runtime_exec") || (norm == "python");
+}
+
+pub fn resolve_focused_tool(m: &Model) -> u64? {
+    if m.focused_tool_bid != 0 {
+        for i, it in &m.items {
+            if it.block_id == m.focused_tool_bid {
+                return Some(i);
+            }
+        }
+    }
+    match &m.focused_tool_idx {
+        Some(idx) => {
+            if idx < m.items.len() {
+                return Some(idx);
+            }
+        },
+        None => {}
+    }
+    return None;
+}
+
 pub fn ensure_rendered(m: &mut Model) -> bool {
     width := m.layout.text_w.u64().max(1);
     rvh := run_viewport_h(m);
+    if let Some(fi) = resolve_focused_tool(m) {
+        running := m.items[fi].is_running();
+        bid := m.items[fi].block_id;
+        rev := m.items[fi].rev;
+        olen := m.items[fi].output.len();
+        is_diff := m.items[fi].kind == .Diff;
+        is_cm := is_codemode_label(&m.items[fi].label);
+        utc_off := m.settings.values.utc_offset_s.wrap_u64();
+        mut h: u64 = 14695981039346656037;
+        h = mix(h, 918273645);
+        h = mix(mix(mix(h, width), fi), bid);
+        h = mix(mix(h, rev), olen);
+        h = mix(h, utc_off);
+        mut sec: u64 = 0;
+        if running {
+            sec = if m.freeze_timers && (m.frozen_timer_sec != 0) { m.frozen_timer_sec } else { m.wall_ms / 1000 };
+            if !m.freeze_timers {
+                m.frozen_timer_sec = sec;
+            }
+            h = mix(h, sec);
+        }
+        h = h.max(1);
+        if h == m.render_key {
+            return false;
+        }
+        mut e := build_entry_for_item(m, fi, fi, width);
+        e.expanded = true;
+        if (e.kind == .Tool) || is_diff {
+            e.tool.expanded = true;
+            e.tool.focused = true;
+            e.tool.output_first = is_cm;
+        }
+        mut opts := tui_render::RenderOptions::new(width);
+        opts.now_ms = m.wall_ms;
+        m.render_segs.clear();
+        m.rendered = tui_render::render_transcript(&[e], &opts);
+        m.entry_items = u64[fi];
+        m.entry_running = bool[running];
+        rebuild_transcript_indices(m);
+        m.render_key = h;
+        return true;
+    }
     mut running := false;
     mut h: u64 = 14695981039346656037;
     h = mix(h, width);
@@ -1616,7 +1690,7 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
             if it.is_running() {
                 seg_running = true;
                 sk = mix(sk, sec);
-            } else if (it.kind == .Goal) && (it.at_ms != 0) && (it.elapsed_ms == 0) {
+            } else if (it.kind == .Goal) && (it.at_ms != 0) && (it.elapsed_ms == 0) && (it.status != tui_render::GOAL_COMPLETE) && (it.status != tui_render::GOAL_CLEARED) {
                 sk = mix(sk, m.wall_ms / 1000);
             }
         }
@@ -2638,7 +2712,12 @@ pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInp
     i.animations = v.animations;
     i.hint_context = if m.picker.is_some() { tui_chrome::HintContext::Picker } else if m.find.is_some() { tui_chrome::HintContext::Find } else if s.viewport.selection.is_some() { tui_chrome::HintContext::Selecting } else if m.turn_active { tui_chrome::HintContext::Busy } else if !s.composer.is_empty() { tui_chrome::HintContext::Composing } else { tui_chrome::HintContext::Idle };
     i.jump_to_bottom = jump_visible(s);
-    i.back_to_director = m.back_to_director.copy();
+    if resolve_focused_tool(m).is_some() {
+        i.focused_tool = true;
+        i.back_to_director = "Back to thread".bytes().copy();
+    } else {
+        i.back_to_director = m.back_to_director.copy();
+    }
     i.focused_subagent = m.focused_subagent;
     i.focused_agent_name = m.focused_agent_name.copy();
     i.director_status = m.director_status.copy();

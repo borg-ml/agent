@@ -2097,8 +2097,8 @@ pub struct AppController {
     pub older_blocks: CachedBlock[],
     pub loaded_history_cap: u64,
     pub batch_hydrating: bool,
-    // Preserves a draft cleared by the first Ctrl+C if a second Ctrl+C exits immediately.
-    pub ctrl_c_cleared_draft: u8[],
+    // Preserves a draft (including image/paste attachments) cleared by the first Ctrl+C if a second Ctrl+C exits immediately.
+    pub ctrl_c_cleared_draft: tui_select::DraftBundle?,
     // True once persisted prompt history has been loaded from `draft_dir`.
     pub history_loaded: bool,
     // True when `goal.get` was triggered explicitly by `/goal` so its reply opens the picker.
@@ -2106,7 +2106,10 @@ pub struct AppController {
     // Deadline (`now_ms` clock) to flush a pending lone legacy ESC even during streaming.
     pub esc_due_ms: u64,
     // Tracks idle<->composing transitions so typing does not redraw the status/footer every key.
-    pub composer_was_empty: bool
+    pub composer_was_empty: bool,
+    // Saved transcript scroll state while the fullscreen action inspector is open.
+    pub tool_return_scroll: u64,
+    pub tool_return_follow_tail: bool
 }
 
 impl AppController {
@@ -2191,11 +2194,13 @@ impl AppController {
             older_blocks: CachedBlock[],
             loaded_history_cap: INITIAL_HISTORY_BLOCKS,
             batch_hydrating: false,
-            ctrl_c_cleared_draft: u8[],
+            ctrl_c_cleared_draft: None,
             history_loaded: false,
             goal_picker_requested: false,
             esc_due_ms: 0,
-            composer_was_empty: true
+            composer_was_empty: true,
+            tool_return_scroll: 0,
+            tool_return_follow_tail: true
         };
     }
 
@@ -2541,7 +2546,7 @@ impl AppController {
         self.state.composer.clear();
         self.state.composer.undo = tui_state::ComposerUndo::new();
         self.state.composer_sel.clear();
-        self.ctrl_c_cleared_draft.clear();
+        self.ctrl_c_cleared_draft = None;
     }
 
     fn push_composer_history_unique(&mut self, text: &[u8]) {
@@ -2663,6 +2668,8 @@ impl AppController {
         self.model.items.clear();
         self.model.checkpoints.clear();
         self.model.run_views.clear();
+        self.model.focused_tool_idx = None;
+        self.model.focused_tool_bid = 0;
         self.older_blocks.clear();
         self.loaded_history_cap = INITIAL_HISTORY_BLOCKS;
         self.model.preserve_bottom_scroll = false;
@@ -3474,24 +3481,68 @@ impl AppController {
         return tui_select::draft_key(&self.model.cwd, &session);
     }
 
+    fn snapshot_composer_draft(&self) -> tui_select::DraftBundle {
+        mut atts := tui_select::DraftAttachment[];
+        for a in &self.state.composer.attachments {
+            k := if a.kind == .PastedText { tui_select::DRAFT_ATT_PASTED_TEXT } else { tui_select::DRAFT_ATT_IMAGE };
+            atts.push(tui_select::DraftAttachment { kind: k, number: a.number, data: a.data.copy() });
+        }
+        mut markers := tui_select::DraftMarker[];
+        for m in &self.state.composer.markers {
+            markers.push(tui_select::DraftMarker { start: m.start, end: m.end, attachment: m.attachment });
+        }
+        return tui_select::DraftBundle {
+            text: self.state.composer.text.copy(),
+            attachments: atts,
+            markers: markers,
+            next_image: self.state.composer.next_image,
+            next_paste: self.state.composer.next_paste
+        };
+    }
+
+    fn restore_composer_draft(&mut self, b: tui_select::DraftBundle) {
+        self.state.composer.text = b.text;
+        self.state.composer.cursor = self.state.composer.text.len();
+        self.state.composer.attachments.clear();
+        for a in b.attachments {
+            k := if a.kind == tui_select::DRAFT_ATT_PASTED_TEXT { tui_state::AttachmentKind::PastedText } else { tui_state::AttachmentKind::Image };
+            self.state.composer.attachments.push(tui_state::Attachment { kind: k, number: a.number, data: a.data });
+        }
+        self.state.composer.markers.clear();
+        for m in b.markers {
+            if (m.start <= m.end) && (m.end <= self.state.composer.text.len()) && (m.attachment < self.state.composer.attachments.len()) {
+                self.state.composer.markers.push(tui_state::PasteMarker { start: m.start, end: m.end, attachment: m.attachment });
+            }
+        }
+        if b.next_image > self.state.composer.next_image {
+            self.state.composer.next_image = b.next_image;
+        }
+        if b.next_paste > self.state.composer.next_paste {
+            self.state.composer.next_paste = b.next_paste;
+        }
+        self.state.composer.history_index = None;
+        self.state.composer.preferred_column = None;
+        self.state.composer.checkpoint_discrete(self.now_ms);
+        self.composer_changed();
+    }
+
     fn save_draft_now(&mut self) {
         self.draft_due_ms = 0;
         if self.draft_dir.len() == 0 {
             return;
         }
-        tui_select::save_draft(&self.draft_dir, &self.draft_name(), &self.state.composer.text);
+        bundle := self.snapshot_composer_draft();
+        tui_select::save_draft_bundle(&self.draft_dir, &self.draft_name(), &bundle);
     }
 
-    // Restores the draft of the focused cwd/session into an empty composer.
+    // Restores the draft (including image/paste attachments and markers) of the focused cwd/session into an empty composer.
     pub fn load_draft(&mut self) {
         if (self.draft_dir.len() == 0) || !self.state.composer.is_empty() {
             return;
         }
         name := self.draft_name();
-        text := tui_select::load_draft(&self.draft_dir, &name) ?? return;
-        self.state.composer.insert(&text);
-        self.state.composer.checkpoint_discrete(self.now_ms);
-        self.composer_changed();
+        bundle := tui_select::load_draft_bundle(&self.draft_dir, &name) ?? return;
+        self.restore_composer_draft(bundle);
     }
 
     pub fn turn_active(&self) -> bool {
@@ -3662,7 +3713,7 @@ impl AppController {
         return None;
     }
 
-    fn upsert_goal_local(&mut self, status: u16, objective: &[u8], updated_ms: u64) {
+    fn upsert_goal_local(&mut self, status: u16, objective: &[u8], started_ms: u64, ended_ms: u64) {
         match self.latest_goal_index() {
             Some(k) => {
                 same_obj := (objective.len() == 0) || (self.model.items[k].text == objective);
@@ -3670,14 +3721,14 @@ impl AppController {
                     self.model.items[k].text = objective.copy();
                 }
                 self.model.items[k].status = status;
-                if updated_ms != 0 {
-                    self.model.items[k].at_ms = updated_ms;
+                if started_ms != 0 {
+                    self.model.items[k].at_ms = started_ms;
                 } else if !same_obj || (self.model.items[k].at_ms == 0) {
                     self.model.items[k].at_ms = self.wall_ms();
                 }
                 if (status == tui_render::GOAL_COMPLETE) || (status == tui_render::GOAL_CLEARED) {
-                    now := self.wall_ms();
-                    self.model.items[k].elapsed_ms = if now > self.model.items[k].at_ms { now - self.model.items[k].at_ms } else { 1 };
+                    end_t := if ended_ms != 0 { ended_ms } else { self.wall_ms() };
+                    self.model.items[k].elapsed_ms = if (self.model.items[k].at_ms != 0) && (end_t > self.model.items[k].at_ms) { end_t - self.model.items[k].at_ms } else { 1 };
                 } else {
                     self.model.items[k].elapsed_ms = 0;
                 }
@@ -3690,7 +3741,7 @@ impl AppController {
                 mut it := tui_widgets::Item::new(.Goal, 0);
                 it.text = objective.copy();
                 it.status = status;
-                it.at_ms = if updated_ms != 0 { updated_ms } else { self.wall_ms() };
+                it.at_ms = if started_ms != 0 { started_ms } else { self.wall_ms() };
                 self.model.items.push(it);
             }
         }
@@ -3728,28 +3779,33 @@ impl AppController {
         self.push_cmd(.ControlGoal, id, r);
         // Optimistic pill/card state update so left-toggle and right-clear respond immediately.
         if action == borg_proto::GOAL_ACTION_PAUSE {
-            self.upsert_goal_local(tui_render::GOAL_PAUSED, "", 0);
+            self.upsert_goal_local(tui_render::GOAL_PAUSED, "", 0, 0);
         } else if action == borg_proto::GOAL_ACTION_RESUME {
-            self.upsert_goal_local(tui_render::GOAL_ACTIVE, "", 0);
+            self.upsert_goal_local(tui_render::GOAL_ACTIVE, "", 0, 0);
         } else if action == borg_proto::GOAL_ACTION_ABANDON {
-            self.upsert_goal_local(tui_render::GOAL_CLEARED, "", 0);
+            self.upsert_goal_local(tui_render::GOAL_CLEARED, "", 0, 0);
         } else if action == borg_proto::GOAL_ACTION_COMPLETE {
-            self.upsert_goal_local(tui_render::GOAL_COMPLETE, "", 0);
+            self.upsert_goal_local(tui_render::GOAL_COMPLETE, "", 0, 0);
         }
     }
 
-    // `goal.get`: hydrate active goal pill/card; when triggered by `/goal`, open its action picker.
+    // `goal.get`: hydrate goal pill/card (including start & elapsed runtime of completed goals);
+    // when triggered by `/goal`, open its action picker.
     fn goal_reply(&mut self, r: &json::Value) {
         open_picker := self.goal_picker_requested;
         self.goal_picker_requested = false;
-        (status, objective, updated_ms) := match r.get("goal") {
-            Some(g) => (text_of(g, "status"), text_of(g, "objective"), opt_u64(g, "updated_ms") ?? 0),
-            None => (u8[], u8[], 0)
+        (status, objective, created_ms, updated_ms) := match r.get("goal") {
+            Some(g) => (text_of(g, "status"), text_of(g, "objective"), opt_u64(g, "created_ms") ?? 0, opt_u64(g, "updated_ms") ?? 0),
+            None => (u8[], u8[], 0, 0)
         };
+        started_ms := if created_ms != 0 { created_ms } else { updated_ms };
         is_open := (status == "active") || (status == "paused") || (status == "blocked");
         if is_open {
             gst := if status == "paused" { tui_render::GOAL_PAUSED } else if status == "blocked" { tui_render::GOAL_BLOCKED } else { tui_render::GOAL_ACTIVE };
-            self.upsert_goal_local(gst, &objective, updated_ms);
+            self.upsert_goal_local(gst, &objective, started_ms, 0);
+        } else if ((status == "complete") || (status == "cleared")) && self.latest_goal_index().is_some() {
+            gst := if status == "cleared" { tui_render::GOAL_CLEARED } else { tui_render::GOAL_COMPLETE };
+            self.upsert_goal_local(gst, &objective, started_ms, updated_ms);
         }
         if !open_picker {
             return;
@@ -4616,7 +4672,7 @@ impl AppController {
     fn composer_changed(&mut self) {
         now_empty := self.state.composer.is_empty();
         if !now_empty {
-            self.ctrl_c_cleared_draft.clear();
+            self.ctrl_c_cleared_draft = None;
         }
         // The footer's hints only change when the draft flips between idle and composing.
         mut flags: u8 = tui_state::DIRTY_COMPOSER | tui_state::DIRTY_CURSOR;
@@ -4653,14 +4709,19 @@ impl AppController {
             }
         }
         kind := tui_select::classify_paste(&norm);
+        mut attached := false;
         match kind {
             .Inline => { self.state.composer.insert(&norm); },
-            .CollapsedText(lines) => { self.state.composer.paste_chip(norm, lines); },
+            .CollapsedText(lines) => {
+                self.state.composer.paste_chip(norm, lines);
+                attached = true;
+            },
             .ImagePath(path) => {
                 match fs::read(&path) {
                     bytes: u8[] => {
                         if tui_select::is_valid_image(&bytes) {
                             self.state.composer.image_chip(bytes);
+                            attached = true;
                         } else {
                             self.notice("Image file is corrupted or truncated", true);
                         }
@@ -4670,6 +4731,9 @@ impl AppController {
             }
         }
         self.edited(.Discrete);
+        if attached {
+            self.save_draft_now();
+        }
     }
 
     // Ctrl+V / Alt+V: an image on the clipboard attaches as a chip, else its text pastes.
@@ -4679,6 +4743,7 @@ impl AppController {
                 self.delete_composer_selection();
                 self.state.composer.image_chip(png);
                 self.edited(.Discrete);
+                self.save_draft_now();
                 return;
             },
             None => {}
@@ -5013,6 +5078,8 @@ impl AppController {
             .Esc => {
                 if tag == 8 {
                     self.state.close_overlay();
+                } else if tui_widgets::resolve_focused_tool(&self.model).is_some() {
+                    self.close_tool_inspector();
                 } else if self.state.composer_sel.has_selection() {
                     self.clear_composer_selection();
                 } else if self.state.viewport.selection.is_some() {
@@ -5408,17 +5475,19 @@ impl AppController {
         }
         now := self.now_ms;
         if (self.last_ctrl_c_ms != 0) && (now - self.last_ctrl_c_ms.min(now) <= DOUBLE_CTRL_C_MS) {
-            if self.state.composer.is_empty() && (self.ctrl_c_cleared_draft.len() != 0) {
-                self.state.composer.text = self.ctrl_c_cleared_draft.replace(u8[]);
-                self.state.composer.cursor = self.state.composer.text.len();
+            if self.state.composer.is_empty() {
+                if let Some(saved) = self.ctrl_c_cleared_draft.take() {
+                    self.restore_composer_draft(saved);
+                }
             }
             self.quit = true;
             return;
         }
         self.last_ctrl_c_ms = now.max(1);
         if !self.state.composer.is_empty() {
-            self.ctrl_c_cleared_draft = self.state.composer.text.copy();
+            saved := self.snapshot_composer_draft();
             self.state.composer.clear();
+            self.ctrl_c_cleared_draft = Some(saved);
             self.edited(.Discrete);
             self.notice("Prompt cleared", false);
         } else if self.turn_active() || (self.pending_prompt.len() != 0) || (self.pending_uploads.len() != 0) {
@@ -7369,7 +7438,13 @@ impl AppController {
                         }
                         kind := self.model.items[i].kind;
                         if (kind == .Tool) || (kind == .Diff) || (kind == .Thinking) || (kind == .Plan) || (kind == .AgentMsg) || (kind == .PeerMsg) {
-                            self.toggle_item(i);
+                            if !self.model.settings.values.tool_click_inline {
+                                if self.item_is_inspectable(i) {
+                                    self.open_tool_inspector(i);
+                                }
+                            } else {
+                                self.toggle_item(i);
+                            }
                         } else if (kind == .User) || (kind == .Assistant) || (kind == .Error) || (kind == .Notice) {
                             self.copy_item(i);
                         }
@@ -7379,6 +7454,67 @@ impl AppController {
             },
             _ => {}
         }
+    }
+
+    fn item_is_inspectable(&self, i: u64) -> bool {
+        if i >= self.model.items.len() {
+            return false;
+        }
+        it := &self.model.items[i];
+        if it.is_running() {
+            return true;
+        }
+        if (it.kind == .Tool) || (it.kind == .Diff) {
+            return (it.input.len() != 0) || (it.output.len() != 0) || it.text.find("\n").is_some();
+        }
+        if (it.kind == .Thinking) || (it.kind == .AgentMsg) || (it.kind == .PeerMsg) {
+            return it.text.trim().len() != 0;
+        }
+        if it.kind == .Plan {
+            return it.plan.len() != 0;
+        }
+        return false;
+    }
+
+    pub fn open_tool_inspector(&mut self, i: u64) {
+        if i >= self.model.items.len() {
+            return;
+        }
+        if tui_widgets::resolve_focused_tool(&self.model) == Some(i) {
+            return;
+        }
+        if self.model.focused_tool_idx.is_none() {
+            self.tool_return_scroll = self.state.viewport.scroll;
+            self.tool_return_follow_tail = self.state.viewport.follow_tail;
+        }
+        self.model.focused_tool_idx = Some(i);
+        self.model.focused_tool_bid = self.model.items[i].block_id;
+        running := self.model.items[i].is_running();
+        if running {
+            self.state.viewport.follow_tail = true;
+            self.state.viewport.scroll = 0;
+        } else {
+            self.state.viewport.follow_tail = false;
+            self.state.viewport.scroll = 1000000000;
+        }
+        self.wheel = tui_widgets::WheelEasing::new();
+        self.state.viewport.selection = None;
+        self.model.render_key = 0;
+        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
+    }
+
+    pub fn close_tool_inspector(&mut self) {
+        if self.model.focused_tool_idx.is_none() && (self.model.focused_tool_bid == 0) {
+            return;
+        }
+        self.model.focused_tool_idx = None;
+        self.model.focused_tool_bid = 0;
+        self.state.viewport.scroll = self.tool_return_scroll;
+        self.state.viewport.follow_tail = self.tool_return_follow_tail;
+        self.wheel = tui_widgets::WheelEasing::new();
+        self.state.viewport.selection = None;
+        self.model.render_key = 0;
+        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
     }
 
     fn toggle_item(&mut self, i: u64) {
@@ -7497,7 +7633,13 @@ impl AppController {
                     self.open_team_drawer(false);
                 }
             },
-            .BackToDirector => { self.focus_director(); },
+            .BackToDirector => {
+                if tui_widgets::resolve_focused_tool(&self.model).is_some() {
+                    self.close_tool_inspector();
+                } else {
+                    self.focus_director();
+                }
+            },
             .Goal => {
                 match self.latest_goal_index() {
                     Some(k) => {
@@ -8028,6 +8170,26 @@ impl AppController {
         }
     }
 
+    fn optimistic_user_matches(opt_text: &[u8], committed_text: &[u8]) -> bool {
+        if opt_text == committed_text {
+            return true;
+        }
+        // Match prompts truncated by either current (59 KB) or older (4 KB) daemons.
+        return (committed_text.len() >= 1000) && (opt_text.len() > committed_text.len()) && (opt_text[0..committed_text.len()] == committed_text[..]);
+    }
+
+    fn has_inflight_user_prompt(&self) -> bool {
+        if (self.pending_prompt.len() != 0) || (self.pending_uploads.len() != 0) || self.has_pending_turn_cmd() {
+            return true;
+        }
+        for r in &self.rpcs {
+            if r.method == "session.prompt" {
+                return true;
+            }
+        }
+        return false;
+    }
+
     fn upsert_item(&mut self, item: tui_widgets::Item) {
         mut img_blob := u8[];
         if (item.kind == .Image) && (item.ref_id.len() == 32) {
@@ -8053,11 +8215,8 @@ impl AppController {
                 // pushed by `send_prompt` (block_id == 0) so the prompt is never shown twice.
                 mut match_idx: u64? = None;
                 if (item.kind == .User) && (item.block_id != 0) {
-                    mut k := self.model.items.len();
-                    while k > 0 {
-                        k -= 1;
-                        same := (self.model.items[k].text == item.text) || ((item.text.len() >= 58000) && (self.model.items[k].text.len() >= item.text.len()) && (self.model.items[k].text[0..item.text.len()] == item.text[..]));
-                        if (self.model.items[k].kind == .User) && (self.model.items[k].block_id == 0) && same {
+                    for k in self.model.items.len() {
+                        if (self.model.items[k].kind == .User) && (self.model.items[k].block_id == 0) && AppController::optimistic_user_matches(&self.model.items[k].text, &item.text) {
                             match_idx = Some(k);
                             break;
                         }
@@ -8068,7 +8227,19 @@ impl AppController {
                 match match_idx {
                     Some(k) => {
                         mut it := item;
-                        if (it.at_ms == 0) && (self.model.items[k].at_ms != 0) {
+                        if it.kind == .Goal {
+                            prev_start := self.model.items[k].at_ms;
+                            same_obj := (it.text.len() == 0) || (self.model.items[k].text == it.text);
+                            is_term := (it.status == tui_render::GOAL_COMPLETE) || (it.status == tui_render::GOAL_CLEARED);
+                            if same_obj && (prev_start != 0) {
+                                if is_term && (it.at_ms > prev_start) {
+                                    it.elapsed_ms = it.at_ms - prev_start;
+                                    it.at_ms = prev_start;
+                                } else if !is_term && ((it.at_ms == 0) || (prev_start < it.at_ms)) {
+                                    it.at_ms = prev_start;
+                                }
+                            }
+                        } else if (it.at_ms == 0) && (self.model.items[k].at_ms != 0) {
                             it.at_ms = self.model.items[k].at_ms;
                         }
                         if (it.attachments.len() == 0) && (self.model.items[k].attachments.len() != 0) {
@@ -8777,17 +8948,34 @@ impl AppController {
                 }
             }
         }
-        // Keep any unmatched optimistic (block_id == 0) user prompt that has not been committed yet.
+        // Keep any genuinely in-flight optimistic (block_id == 0) user prompt that has not been
+        // committed yet. Check both visible items AND older paged-out prompts (including truncated
+        // commits), and never resurrect a stale orphan below newer committed messages on reconnect.
+        mut latest_committed_ms: u64 = 0;
+        for b in &blocks {
+            if b.created_ms > latest_committed_ms {
+                latest_committed_ms = b.created_ms;
+            }
+        }
+        inflight := self.has_inflight_user_prompt();
         for old in prior {
             if (old.block_id == 0) && (old.kind == .User) {
                 mut matched := false;
                 for cur in &self.model.items {
-                    if (cur.kind == .User) && (cur.text == old.text) {
+                    if (cur.kind == .User) && AppController::optimistic_user_matches(&old.text, &cur.text) {
                         matched = true;
                         break;
                     }
                 }
                 if !matched {
+                    for op in &older_prompts {
+                        if AppController::optimistic_user_matches(&old.text, op) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if !matched && (inflight || (latest_committed_ms == 0) || (old.at_ms >= latest_committed_ms)) {
                     self.model.items.push(old);
                 }
             }
@@ -8806,7 +8994,7 @@ impl AppController {
     // Matches OG `should_load_history_page`: page older blocks when scrolled within two viewports
     // of the top of the currently loaded window.
     pub fn should_load_older_history(&self) -> bool {
-        if (self.older_blocks.len() == 0) || self.state.viewport.follow_tail {
+        if (self.older_blocks.len() == 0) || self.state.viewport.follow_tail || tui_widgets::resolve_focused_tool(&self.model).is_some() {
             return false;
         }
         vh := self.model.layout.transcript_h.u64().max(12);

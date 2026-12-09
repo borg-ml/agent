@@ -385,6 +385,7 @@ fn runs_and_cards(st: &mut Stats) {
     mut th := tui_widgets::Item::new(.Thinking, 14);
     th.text = "**Pondering**\nthe options".bytes().copy();
     app.model.items.push(th);
+    app.model.settings.values.tool_click_inline = true;
     frame(&mut app, 1000);
     head := find_row(&app, "2 actions") ?? 0;
     check(st, "a run of two calls is one collapsed accordion", row(&app, head).starts_with("  ▸ 22:15 · ! 2 actions · Ran, Edited") && row(&app, head).ends_with("1m 11s") && find_row(&app, "cargo test").is_none());
@@ -2991,6 +2992,23 @@ fn interrupts_effort_and_copy_paste_regressions(st: &mut Stats) {
     check(st, "load_older_history_page shifts selection entry indices", shifted);
 }
 
+fn encode_cached_goal_block(text: &[u8]) -> u8[] {
+    mut b := borg_proto::Builder::new();
+    s := b.root(1, 1) ?? panic("rb");
+    r := borg_proto::RenderBlockBuilder { s: s };
+    n := r.init_system_notice(&mut b) ?? panic("sn");
+    n.set_code(&mut b, "goal") ?? panic("code");
+    n.set_text(&mut b, text) ?? panic("text");
+    mut out := b.bytes().copy();
+    words := ((out.len() - 8) / 8).u32();
+    out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0;
+    out[4] = (words & 255).u8();
+    out[5] = ((words >> 8) & 255).u8();
+    out[6] = ((words >> 16) & 255).u8();
+    out[7] = ((words >> 24) & 255).u8();
+    return out;
+}
+
 fn encode_cached_markdown_block(text: &[u8], meta: &[u8]) -> u8[] {
     mut b := borg_proto::Builder::new();
     s := b.root(1, 1) ?? panic("rb");
@@ -3546,6 +3564,135 @@ fn ready_desync_action_labels_and_click_copy_regressions(st: &mut Stats) {
     check(st, "single click on assistant message copies raw markdown", (cp.clipboard == osc("Exact **markdown** body")) && cp.model.notice_copy);
 }
 
+fn hydrate_goal_draft_inspector_and_color_regressions(st: &mut Stats) {
+    // 1. Phantom old user message must NEVER jump to the bottom of the transcript on reconnect/hydrate,
+    // even if an older daemon truncated the committed prompt at 4,000 bytes and it paged into older_blocks.
+    mut hy := tui_app::AppController::new(100, 24);
+    mut long_prompt := u8[];
+    for _ in 500 {
+        long_prompt.append("handoff line 18:45\n");
+    }
+    mut opt := tui_widgets::Item::message(.User, 0, &long_prompt);
+    opt.at_ms = 1796841918400; // 18:45
+    hy.model.items.push(opt);
+    mut stale_orphan := tui_widgets::Item::message(.User, 0, "never matched stale prompt");
+    stale_orphan.at_ms = 1796841920000; // 18:45
+    hy.model.items.push(stale_orphan);
+    mut snap := tui_app::CachedBlock[];
+    // Old 4000-byte truncated commit at block 10 (will land in older_blocks behind >60 newer blocks).
+    snap.push(tui_app::CachedBlock { block_id: 10, bytes: encode_cached_user_block(&long_prompt[0..4000]), created_ms: 1796841918400 });
+    for i in 70 {
+        snap.push(tui_app::CachedBlock { block_id: 20 + i, bytes: encode_cached_markdown_block("later reply", "gemini-4-neon xhigh"), created_ms: 1796843585000 + i * 100 });
+    }
+    _ := hy.hydrate_cached_blocks(snap);
+    last_item := &hy.model.items[hy.model.items.len() - 1];
+    check(st, "reconnect hydrate never teleports truncated 18:45 prompt or stale orphan below 19:13 reply",
+        (last_item.kind == .Assistant) && (last_item.block_id == 89));
+
+    // A genuinely in-flight prompt (pending_prompt / outbox) IS still preserved across hydrate.
+    hy.session_id = u8[7; 16];
+    hy.send_prompt("brand new inflight prompt", false);
+    mut snap2 := tui_app::CachedBlock[];
+    snap2.push(tui_app::CachedBlock { block_id: 1, bytes: encode_cached_markdown_block("earlier", "gemini-4-neon xhigh"), created_ms: 1796843585000 });
+    _ := hy.hydrate_cached_blocks(snap2);
+    check(st, "genuinely in-flight optimistic prompt survives snapshot hydration",
+        (hy.model.items.len() == 2) && (hy.model.items[1].kind == .User) && (hy.model.items[1].text == "brand new inflight prompt"));
+
+    // 2. Completed Goal freezes its elapsed runtime from created_ms..updated_ms instead of live-ticking.
+    mut ga := connected_app(100, 24);
+    mut gb := tui_app::CachedBlock[];
+    gb.push(tui_app::CachedBlock { block_id: 1, bytes: encode_cached_goal_block("Goal complete: ship 0.25.4"), created_ms: 1796843579000 });
+    _ := ga.hydrate_cached_blocks(gb);
+    ga.model.wall_ms = 1796843596000; // 17s after completion
+    frame(&mut ga, 1000);
+    goal_r0 := find_row(&ga, "Goal") ?? 0;
+    check(st, "completed goal without elapsed_ms does not live-tick 17s after completion",
+        row(&ga, goal_r0).find("17s").is_none());
+    ga.session_id = sid();
+    ga.call_rpc("goal.get", "{}");
+    answer(&mut ga, "goal.get", "{\"goal\":{\"goal_id\":\"01a25bf3-74d1-7f38-bace-538b72fbb9aa\",\"objective\":\"ship 0.25.4\",\"status\":\"complete\",\"created_ms\":1796839011000,\"updated_ms\":1796843579000}}");
+    frame(&mut ga, 2000);
+    check(st, "goal.get restores created_ms and frozen runtime on completed goal",
+        (ga.model.items[0].at_ms == 1796839011000) && (ga.model.items[0].elapsed_ms == 4568000) && (find_row(&ga, "1h 16m").is_some()));
+
+    // 3. Draft image/paste persistence across GPU reset / restart, double-Ctrl+C, and Up/Down prompt history.
+    dir := f"/tmp/borg-tui-draft-att-{net_tunnel::wall_ms()}";
+    mut d1 := tui_app::AppController::new(100, 24);
+    d1.draft_dir = dir.bytes().copy();
+    d1.model.cwd = "/tmp/ws".bytes().copy();
+    d1.session_id = u8[9; 16];
+    png_bytes := u8[137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 201, 254, 146, 239, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
+    // Write valid PNG to temp file and paste its path so AppController::paste attaches it and flushes draft immediately!
+    png_path := f"{dir}/shot.png";
+    _ := fs::create_dir_all(dir.bytes());
+    _ := fs::write(png_path.bytes(), &png_bytes);
+    d1.paste(png_path.bytes().copy());
+    d1.paste(" look at nearby grass".bytes().copy());
+    d1.tick(d1.draft_due_ms + 10);
+    // Simulate GPU reset / process death and reopen in a fresh AppController.
+    mut d2 := tui_app::AppController::new(100, 24);
+    d2.draft_dir = dir.bytes().copy();
+    d2.model.cwd = "/tmp/ws".bytes().copy();
+    d2.session_id = u8[9; 16];
+    d2.load_draft();
+    check(st, "image attachment and marker persist across restart / GPU reset draft load",
+        (d2.state.composer.attachments.len() == 1) && (d2.state.composer.attachments[0].kind == .Image) &&
+        (d2.state.composer.attachments[0].data == png_bytes) && (d2.state.composer.markers.len() == 1) &&
+        (d2.state.composer.next_image >= 2));
+
+    // Prompt history Up/Down stashes & restores image attachments without leaking them onto recalled items.
+    d2.state.composer.history.push("old prompt".bytes().copy());
+    check(st, "history_prev clears active attachments while recalling old prompt",
+        d2.state.composer.history_prev() && (d2.state.composer.text == "old prompt") && (d2.state.composer.attachments.len() == 0));
+    check(st, "history_next restores draft image attachment and marker",
+        d2.state.composer.history_next() && (d2.state.composer.attachments.len() == 1) && (d2.state.composer.attachments[0].data == png_bytes) && (d2.state.composer.markers.len() == 1));
+
+    // Double Ctrl+C exit preserves image attachment in composer before exit save.
+    d2.now_ms = 5000;
+    d2.feed_input(u8[3]);
+    check(st, "first Ctrl+C clears composer and stashes draft bundle", d2.state.composer.is_empty() && d2.ctrl_c_cleared_draft.is_some());
+    d2.now_ms = 5100;
+    d2.feed_input(u8[3]);
+    check(st, "second Ctrl+C restores image attachment before quit",
+        d2.quit && (d2.state.composer.attachments.len() == 1) && (d2.state.composer.attachments[0].data == png_bytes));
+    _ := fs::remove_dir_all(dir.bytes());
+
+    // 4. Default Fullscreen action inspector on click + live Code Mode stdout + Back to thread + Esc.
+    mut ins := tui_app::AppController::new(100, 24);
+    ins.model.items.push(tui_widgets::Item::message(.User, 1, "run build"));
+    mut cm := tui_widgets::Item::tool(2, "runtime_exec", "run tests", tui_widgets::TOOL_RUNNING);
+    cm.input = "print('starting')\nborg.exec('just test')".bytes().copy();
+    cm.output = "stdout line 1\n".bytes().copy();
+    ins.model.items.push(cm);
+    ins.set_turn(1, tui_widgets::TURN_RUNNING);
+    frame(&mut ins, 1000);
+    cm_row := find_row(&ins, "Running tests") ?? (find_row(&ins, "Run tests") ?? 0);
+    click(&mut ins, 10, cm_row);
+    frame(&mut ins, 1016);
+    check(st, "clicking running Code Mode action opens fullscreen inspector by default",
+        (tui_widgets::resolve_focused_tool(&ins.model) == Some(1)) &&
+        find_row(&ins, "stdout line 1").is_some() &&
+        find_row(&ins, "Back to thread").is_some() &&
+        !ins.model.items[1].expanded);
+    // Live stdout delta updates the open inspector immediately and appears before Source.
+    ins.model.items[1].output.append("live stdout line 2\n");
+    ins.model.items[1].touch();
+    ins.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+    frame(&mut ins, 1032);
+    out_r := find_row(&ins, "live stdout line 2") ?? 9999;
+    src_r := find_row(&ins, "borg.exec('just test')") ?? 9999;
+    check(st, "live Code Mode stdout streams into fullscreen inspector above Source",
+        (out_r < 9999) && (src_r < 9999) && (out_r < src_r));
+    // Esc closes the inspector WITHOUT cancelling the running turn.
+    ins.handle_event(key(.Esc, 0));
+    frame(&mut ins, 1048);
+    check(st, "Esc closes fullscreen inspector without cancelling active turn",
+        tui_widgets::resolve_focused_tool(&ins.model).is_none() && ins.turn_active() && find_row(&ins, "run build").is_some());
+
+    // 5. Subagent colour matches Listed peers violet.
+    check(st, "SUBAGENT_PURPLE matches PEER_PURPLE violet", tui_term::SUBAGENT_PURPLE == tui_term::PEER_PURPLE);
+}
+
 fn main() -> u64 {
     mut st := Stats { passed: 0, failed: 0 };
     launch_88x56(&mut st);
@@ -3587,6 +3734,7 @@ fn main() -> u64 {
     incremental_render_hover_and_async_git_perf(&mut st);
     waiting_state_sharp_images_and_hover_overlay(&mut st);
     ready_desync_action_labels_and_click_copy_regressions(&mut st);
+    hydrate_goal_draft_inspector_and_color_regressions(&mut st);
     println(f"tui_app_test: {st.passed} passed, {st.failed} failed");
     if st.failed != 0 {
         return 1;
