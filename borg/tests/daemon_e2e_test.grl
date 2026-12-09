@@ -758,7 +758,7 @@ fn test_tools(t: &mut Tally) {
     check(t, sok && uok, "user text: runtime_exec with say and send_user_message succeeded");
     check(t, has_markdown_commit(&c, b"say-note-7"), "user text: `say` is committed as an assistant Markdown message");
     check(t, has_markdown_commit(&c, b"mid-turn-note-8"), "user text: send_user_message is committed as an assistant Markdown message");
-    pgid := d.worker_pgid();
+    pgid := d.worker_pgid(si);
     check(t, pgid > 0, "codemode: worker running in its own process group");
     c.free();
     d.shutdown();

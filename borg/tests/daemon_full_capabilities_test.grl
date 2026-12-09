@@ -878,6 +878,13 @@ fn test_codemode(t: &mut Tally, mock: &str) {
     check(t, u1 && ((fs::read(notes.bytes()) ?? u8[]) == b"original\n") && !fs::exists(made.bytes()), f"codemode: CAS undo restored the edit and removed the created file ({w1.text()})");
     (r1, w2) := d.undo_redo(si, true);
     check(t, r1 && ((fs::read(notes.bytes()) ?? u8[]) == b"changed\n") && ((fs::read(made.bytes()) ?? u8[]) == b"from code mode\n"), f"codemode: redo reapplied both files ({w2.text()})");
+    // Each session owns its namespace: another session (e.g. a subagent) neither sees nor takes it.
+    si2 := d.create_session(&new_cmd(), f"{root}/ws".bytes(), b"code2", b"", b"")!;
+    (a1, _a1) := d.dispatch_tool(si, b"python", b"{\"code\":\"only_in_a = 1\"}");
+    (b1, b1out) := d.dispatch_tool(si2, b"python", b"{\"code\":\"'only_in_a' in globals()\"}");
+    check(t, a1 && b1 && contains(b1out.bytes(), b"\"value\":false"), f"codemode: a session does not see another session's globals ({b1out})");
+    (a2, a2out) := d.dispatch_tool(si, b"python", b"{\"code\":\"only_in_a\"}");
+    check(t, a2 && contains(a2out.bytes(), b"\"namespace_reset\":false"), f"codemode: a session keeps its namespace after another session ran ({a2out})");
     d.shutdown();
     rm_rf(root.bytes());
 }

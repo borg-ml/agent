@@ -1410,6 +1410,9 @@ struct Session {
     // Commands and Python cells moved to the background when the user sent a message mid-run.
     bg_shells: BgShell[],
     bg_cells: BgCell[],
+    // This session's persistent Code Mode workers (Python, Bun) while no cell holds them.
+    worker: tool_codemode::CodeWorker[],
+    bun_worker: tool_codemode::CodeWorker[],
     next_shell_id: u64,
     pending_bg_notes: string[],
     // Read-only bounded exploration subagent (`scout`).
@@ -1900,8 +1903,6 @@ pub struct Daemon {
     verifier: tool_registry::ConfirmationVerifier,
     goals: rt_subagents::GoalPlanManager,
     prefix_tools: rt_context::ToolSchema[],
-    worker: tool_codemode::CodeWorker[],
-    bun_worker: tool_codemode::CodeWorker[],
     dict: tool_dictation::Dictation[],
     dict_peer: u64,
     dict_rec: string,
@@ -2322,8 +2323,6 @@ impl Daemon {
             verifier: verifier,
             goals: rt_subagents::GoalPlanManager::new(ctx_store),
             prefix_tools: builtin_tool_schemas(),
-            worker: tool_codemode::CodeWorker[],
-            bun_worker: tool_codemode::CodeWorker[],
             dict: tool_dictation::Dictation[],
             dict_peer: 0,
             dict_rec: "".to_string(),
@@ -2780,6 +2779,8 @@ impl Daemon {
             context_used: 0,
             bg_shells: BgShell[],
             bg_cells: BgCell[],
+            worker: tool_codemode::CodeWorker[],
+            bun_worker: tool_codemode::CodeWorker[],
             next_shell_id: 1,
             pending_bg_notes: string[],
             is_scout: false,
@@ -7543,6 +7544,9 @@ impl Daemon {
             done := make_tool_card(cell.call_id.bytes(), b"python", borg_proto::TOOL_STATUS_CANCELLED, py_lbl, cell.code.bytes(), b"", None, Some((mono_ms() - cell.started_ms).min(4294967295).wrap_u32()));
             self.block_replace(si, cell.block_id, done);
             self.block_commit(si, cell.block_id);
+            // Keep the killed worker so the session's next call reports `namespace_reset`.
+            fam := cell.family.bytes().copy();
+            self.return_code_worker(si, &fam, cell.temporary, cell.worker);
         }
         self.clear_acp_turn_state(si);
         self.sessions[si].turn.acp_steer_after_tool = false;
@@ -8159,6 +8163,11 @@ impl Daemon {
                 break;
             }
         }
+        for c in &self.sessions[si].turn.running_cell {
+            if !c.temporary && (c.family.bytes() == fam.bytes()) {
+                busy_id = c.id.bytes().text();
+            }
+        }
         if busy_id.len() > 0 {
             wc := self.make_worker_config(si, runtime);
             mut w := tool_codemode::CodeWorker::new(wc);
@@ -8167,39 +8176,39 @@ impl Daemon {
             return (w, true, note);
         }
         if fam == "javascript" {
-            if self.bun_worker.len() == 0 {
+            if self.sessions[si].bun_worker.len() == 0 {
                 wc := self.make_worker_config(si, runtime);
-                self.bun_worker.push(tool_codemode::CodeWorker::new(wc));
+                self.sessions[si].bun_worker.push(tool_codemode::CodeWorker::new(wc));
             }
-            mut w := self.bun_worker.remove(0);
+            mut w := self.sessions[si].bun_worker.remove(0);
             w.set_catalog(&flat);
             return (w, false, "".to_string());
         }
-        if self.worker.len() == 0 {
+        if self.sessions[si].worker.len() == 0 {
             wc := self.make_worker_config(si, runtime);
-            self.worker.push(tool_codemode::CodeWorker::new(wc));
+            self.sessions[si].worker.push(tool_codemode::CodeWorker::new(wc));
         }
-        mut w := self.worker.remove(0);
+        mut w := self.sessions[si].worker.remove(0);
         w.set_catalog(&flat);
         (w, false, "".to_string())
     }
 
-    fn return_code_worker(&mut self, family: &[u8], temporary: bool, w: tool_codemode::CodeWorker) {
+    fn return_code_worker(&mut self, si: u64, family: &[u8], temporary: bool, w: tool_codemode::CodeWorker) {
         mut ww := w;
         if temporary {
             ww.shutdown(1000);
             return;
         }
         if family == b"javascript" {
-            if self.bun_worker.len() == 0 {
-                self.bun_worker.push(ww);
+            if self.sessions[si].bun_worker.len() == 0 {
+                self.sessions[si].bun_worker.push(ww);
             } else {
                 ww.shutdown(1000);
             }
             return;
         }
-        if self.worker.len() == 0 {
-            self.worker.push(ww);
+        if self.sessions[si].worker.len() == 0 {
+            self.sessions[si].worker.push(ww);
         } else {
             ww.shutdown(1000);
         }
@@ -8347,7 +8356,7 @@ impl Daemon {
         self.block_replace(si, cell.block_id, done);
         self.block_commit(si, cell.block_id);
         fam := cell.family.bytes().copy();
-        self.return_code_worker(&fam, cell.temporary, cell.worker);
+        self.return_code_worker(si, &fam, cell.temporary, cell.worker);
         self.sessions[si].turn.results.push(ToolResult { id: cell.call_id, content: rt_context::truncate_tool_output(&content, 65536).content, is_error: !ok });
         self.sessions[si].turn.call_index += 1;
         self.sessions[si].turn.phase = PH_TOOLS;
@@ -8390,7 +8399,7 @@ impl Daemon {
                 self.sessions[si].pending_bg_notes.push(f"Background {cell.runtime} cell {cell.id} finished (ok={ok}). stdout: {out_tail} error: {err_tail}");
                 self.notice(si, cell.turn_id, if ok { borg_proto::NOTICE_LEVEL_INFO } else { borg_proto::NOTICE_LEVEL_WARNING }, f"Background {cell.runtime} cell {cell.id} finished".bytes(), b"background_done");
                 fam := cell.family.bytes().copy();
-                self.return_code_worker(&fam, cell.temporary, cell.worker);
+                self.return_code_worker(si, &fam, cell.temporary, cell.worker);
                 // Drop completed cell from bg_cells so active count decrements cleanly.
             }
         }
@@ -8738,14 +8747,14 @@ impl Daemon {
         mut w := w0;
         match w.start() {
             e: tool_builtins::ToolError => {
-                self.return_code_worker(fam.bytes(), temp, w);
+                self.return_code_worker(si, fam.bytes(), temp, w);
                 return (false, f"code mode worker: {e.show()}");
             },
             _ => {}
         }
         mut run := w.begin_eval_as(ra.runtime.bytes(), ra.code.bytes(), ra.timeout_ms);
         self.poll_run_sync(si, &mut w, &mut run, &ctx);
-        self.return_code_worker(fam.bytes(), temp, w);
+        self.return_code_worker(si, fam.bytes(), temp, w);
         self.record_captures(si, &run.outcome.captures);
         doc := tool_codemode::outcome_json(&run.outcome, ra.runtime.bytes(), tnote.bytes());
         (run.outcome.ok, json::to_text(&doc))
@@ -8770,12 +8779,12 @@ impl Daemon {
         }
     }
 
-    // The worker's process group (-1 when it never started); for supervision and tests.
-    pub fn worker_pgid(&self) -> i64 {
-        if self.worker.len() == 0 {
+    // Session `si`'s worker process group (-1 when it never started); for supervision and tests.
+    pub fn worker_pgid(&self, si: u64) -> i64 {
+        if self.sessions[si].worker.len() == 0 {
             return -1;
         }
-        self.worker[0].pgid()
+        self.sessions[si].worker[0].pgid()
     }
 
     // Executes one tool call outside a provider turn (CLI / tests) without the permission gate;
@@ -15112,6 +15121,14 @@ impl Daemon {
                     cell.worker.shutdown(1000);
                 }
             }
+            while self.sessions[si].worker.len() > 0 {
+                mut w := self.sessions[si].worker.remove(0);
+                w.shutdown(2000);
+            }
+            while self.sessions[si].bun_worker.len() > 0 {
+                mut bw := self.sessions[si].bun_worker.remove(0);
+                bw.shutdown(2000);
+            }
             while self.sessions[si].turn.stream.len() > 0 {
                 mut s := self.sessions[si].turn.stream.remove(0);
                 s.close();
@@ -15146,14 +15163,6 @@ impl Daemon {
             s.stop();
         }
         wipe(&mut self.confirm_secret);
-        while self.worker.len() > 0 {
-            mut w := self.worker.remove(0);
-            w.shutdown(2000);
-        }
-        while self.bun_worker.len() > 0 {
-            mut bw := self.bun_worker.remove(0);
-            bw.shutdown(2000);
-        }
         self.dict_cancel();
         self.login.cancel();
         self.mcp.shutdown();
