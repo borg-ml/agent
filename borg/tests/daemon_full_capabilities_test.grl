@@ -878,6 +878,14 @@ fn test_codemode(t: &mut Tally, mock: &str) {
     check(t, u1 && ((fs::read(notes.bytes()) ?? u8[]) == b"original\n") && !fs::exists(made.bytes()), f"codemode: CAS undo restored the edit and removed the created file ({w1.text()})");
     (r1, w2) := d.undo_redo(si, true);
     check(t, r1 && ((fs::read(notes.bytes()) ?? u8[]) == b"changed\n") && ((fs::read(made.bytes()) ?? u8[]) == b"from code mode\n"), f"codemode: redo reapplied both files ({w2.text()})");
+    // A nested exec never blocks the daemon or dies silently: past its wait limit (here the cell's
+    // timeout minus 5 s) it moves to the background, and list/await/stop_watcher manage it by id.
+    (e1, e1out) := d.dispatch_tool(si, b"python", b"{\"code\":\"borg.exec('sleep 6; echo slow-finished', blocking=True)\",\"timeout_ms\":8000}");
+    check(t, e1 && contains(e1out.bytes(), b"\"running\":true") && contains(e1out.bytes(), b"\"watch_id\":\"sh-") && contains(e1out.bytes(), b"moved to the background"), f"codemode: a nested exec at its wait limit moves to the background instead of being killed ({e1out})");
+    (e2, e2out) := d.dispatch_tool(si, b"python", b"{\"code\":\"ids = [w['watch_id'] for w in borg.list_watchers()['watchers'] if w.get('running')]\\n[ids, borg.await_watchers(watch_ids=ids, timeout_ms=20000)]\"}");
+    check(t, e2 && contains(e2out.bytes(), b"sh-") && contains(e2out.bytes(), b"\"status\":\"finished\"") && contains(e2out.bytes(), b"slow-finished") && contains(e2out.bytes(), b"\"exit_code\":0"), f"codemode: list_watchers names the command and await_watchers returns its exit and output ({e2out})");
+    (e3, e3out) := d.dispatch_tool(si, b"python", b"{\"code\":\"r = borg.exec('sleep 30', async_=True)\\n[r['running'], borg.stop_watcher(watch_id=r['watch_id'])['stopped'], [w['watch_id'] for w in borg.list_watchers()['watchers'] if w.get('running')], borg.exec('echo quick')['stdout']]\"}");
+    check(t, e3 && contains(e3out.bytes(), b"[true,true,[],\"quick\\n\"]"), f"codemode: async exec backgrounds at once, stop_watcher kills it, a quick exec still returns its output ({e3out})");
     // Each session owns its namespace: another session (e.g. a subagent) neither sees nor takes it.
     si2 := d.create_session(&new_cmd(), f"{root}/ws".bytes(), b"code2", b"", b"")!;
     (a1, _a1) := d.dispatch_tool(si, b"python", b"{\"code\":\"only_in_a = 1\"}");
@@ -886,6 +894,47 @@ fn test_codemode(t: &mut Tally, mock: &str) {
     (a2, a2out) := d.dispatch_tool(si, b"python", b"{\"code\":\"only_in_a\"}");
     check(t, a2 && contains(a2out.bytes(), b"\"namespace_reset\":false"), f"codemode: a session keeps its namespace after another session ran ({a2out})");
     d.shutdown();
+    rm_rf(root.bytes());
+}
+
+// A provider that answers with one tool call per step (argv[1], JSON) and logs each tool result's
+// text as one line of argv[2].
+fn steps_provider_script() -> &'static str {
+    "import json, sys, threading, http.server\nSTEPS, LOG = json.loads(sys.argv[1]), sys.argv[2]\nclass H(http.server.BaseHTTPRequestHandler):\n    protocol_version = \"HTTP/1.1\"\n    def log_message(self, *a):\n        pass\n    def do_POST(self):\n        n = int(self.headers.get(\"content-length\") or 0)\n        body = json.loads(self.rfile.read(n) or b\"{}\")\n        results = [b for m in body.get(\"messages\") or [] if isinstance(m.get(\"content\"), list) for b in m[\"content\"] if isinstance(b, dict) and b.get(\"type\") == \"tool_result\"]\n        if results:\n            c = results[-1].get(\"content\")\n            text = c if isinstance(c, str) else \"\".join(x.get(\"text\", \"\") for x in c or [] if isinstance(x, dict))\n            with open(LOG, \"a\") as f:\n                f.write(text.replace(\"\\n\", \" \") + \"\\n\")\n        if len(results) < len(STEPS):\n            content = [{\"type\": \"tool_use\", \"id\": \"toolu_step%d\" % len(results), \"name\": STEPS[len(results)][\"name\"], \"input\": STEPS[len(results)][\"input\"]}]\n            stop = \"tool_use\"\n        else:\n            content = [{\"type\": \"text\", \"text\": \"steps done\"}]\n            stop = \"end_turn\"\n        out = []\n        def ev(name, data):\n            out.append(\"event: %s\\ndata: %s\\n\\n\" % (name, json.dumps(data)))\n        ev(\"message_start\", {\"type\": \"message_start\", \"message\": {\"id\": \"msg_s\", \"type\": \"message\", \"role\": \"assistant\", \"model\": body.get(\"model\"), \"content\": [], \"stop_reason\": None, \"stop_sequence\": None, \"usage\": {\"input_tokens\": 1, \"output_tokens\": 1}}})\n        for i, b in enumerate(content):\n            if b[\"type\"] == \"text\":\n                ev(\"content_block_start\", {\"type\": \"content_block_start\", \"index\": i, \"content_block\": {\"type\": \"text\", \"text\": \"\"}})\n                ev(\"content_block_delta\", {\"type\": \"content_block_delta\", \"index\": i, \"delta\": {\"type\": \"text_delta\", \"text\": b[\"text\"]}})\n            else:\n                ev(\"content_block_start\", {\"type\": \"content_block_start\", \"index\": i, \"content_block\": {\"type\": \"tool_use\", \"id\": b[\"id\"], \"name\": b[\"name\"], \"input\": {}}})\n                ev(\"content_block_delta\", {\"type\": \"content_block_delta\", \"index\": i, \"delta\": {\"type\": \"input_json_delta\", \"partial_json\": json.dumps(b[\"input\"])}})\n            ev(\"content_block_stop\", {\"type\": \"content_block_stop\", \"index\": i})\n        ev(\"message_delta\", {\"type\": \"message_delta\", \"delta\": {\"stop_reason\": stop, \"stop_sequence\": None}, \"usage\": {\"output_tokens\": 5}})\n        ev(\"message_stop\", {\"type\": \"message_stop\"})\n        data = \"\".join(out).encode()\n        self.send_response(200)\n        self.send_header(\"content-type\", \"text/event-stream\")\n        self.send_header(\"content-length\", str(len(data)))\n        self.send_header(\"connection\", \"close\")\n        self.end_headers()\n        self.wfile.write(data)\nsrv = http.server.ThreadingHTTPServer((\"127.0.0.1\", 0), H)\nprint(json.dumps({\"url\": \"http://127.0.0.1:%d\" % srv.server_address[1]}), flush=True)\nthreading.Thread(target=srv.serve_forever, daemon=True).start()\nsys.stdin.read()\n"
+}
+
+// The model waits for its own background cell from the temporary worker the harness gives it: the
+// await blocks (in the foreground past the 10 s auto-background) until the cell finishes.
+fn test_background_waits(t: &mut Tally) {
+    root := tmp_root("bgwait");
+    script := f"{root}/steps_provider.py";
+    log := f"{root}/results.log";
+    write_text(&script, steps_provider_script());
+    mut args := string[];
+    args.push("[{\"name\": \"runtime_exec\", \"input\": {\"code\": \"import time\\ntime.sleep(12)\\n'slow-done'\", \"async\": true}}, {\"name\": \"runtime_exec\", \"input\": {\"code\": \"borg.await_watchers(watch_ids=['py-1'], timeout_ms=60000)\"}}]".to_string());
+    args.push(log.bytes().text());
+    (child, hello) := start_script(&script, &args);
+    mut prov := child;
+    mut cfg := daemon_cfg(&root, &prov_types::text_of(&hello, b"url"));
+    cfg.permission = .FullAccess;
+    mut d := rt_daemon::Daemon::start(cfg)!;
+    si := d.create_session(&new_cmd(), f"{root}/ws".bytes(), b"bgwait", b"claude", b"mock-model")!;
+    d.submit_prompt(si, b"start the slow cell, then wait for it", false);
+    deadline := now() + 60000;
+    while d.session_busy(si) && (now() < deadline) {
+        d.step(5);
+    }
+    results := fs::read(log.bytes()) ?? u8[];
+    mut lines := u8[][];
+    for l in results.split(b"\n") {
+        lines.push(l.copy());
+    }
+    check(t, (lines.len() >= 2) && contains(&lines[0], b"running_in_background") && contains(&lines[0], b"py-1"), f"bgwait: the async cell runs in the background as py-1 ({results.text()})");
+    second := if lines.len() >= 2 { lines[1].copy() } else { u8[] };
+    check(t, contains(&second, b"temporary worker") && contains(&second, b"\"status\":\"finished\"") && contains(&second, b"slow-done"), f"bgwait: await_watchers from the temporary worker waited for py-1 and returned its result ({second.text()})");
+    check(t, !contains(&second, b"running_in_background") && !contains(&second, b"not available"), "bgwait: the waiting cell stayed in the foreground past the auto-background delay");
+    d.shutdown();
+    prov.close(2000);
     rm_rf(root.bytes());
 }
 
@@ -1418,6 +1467,7 @@ fn main() -> u64 {
     test_cua(&mut t);
     test_extensions(&mut t, &mock);
     test_codemode(&mut t, &mock);
+    test_background_waits(&mut t);
     test_team(&mut t, &mock);
     test_team_image_and_disk_full(&mut t, &mock);
     test_instant_cancel_effort_and_long_prompt(&mut t, &mock);

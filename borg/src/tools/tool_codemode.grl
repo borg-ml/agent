@@ -146,7 +146,30 @@ impl EvalRun {
 pub enum HostReply {
     Unhandled,
     Ok(json::Value),
-    Err(string)
+    Err(string),
+    // The caller answers later with `CodeWorker::answer` (the call is parked in `deferred`).
+    Defer
+}
+
+// A host call the caller deferred: the cell stays blocked in it until `answer`.
+pub struct DeferredCall {
+    pub id: string,
+    // The Borg tool name (`borg_tool` calls) or the host operation.
+    pub name: string,
+    pub args: json::Value,
+    // The caller's handle for its own state; 0 until the caller picks the call up.
+    pub token: u64
+}
+
+fn is_unhandled(r: &HostReply) -> bool {
+    match r {
+        .Unhandled => {
+            return true;
+        },
+        _ => {
+            return false;
+        }
+    }
 }
 
 pub struct EvalOutcome {
@@ -198,7 +221,9 @@ pub struct CodeWorker {
     // Capabilities `borg.tools(query)` searches; empty leaves `capabilities` to the caller's handler.
     pub catalog: rt_context::ToolSchema[],
     pub stderr_log: u8[],
-    stderr_dropped: u64
+    stderr_dropped: u64,
+    // Host calls the caller deferred and has not answered yet.
+    pub deferred: DeferredCall[]
 }
 
 fn blank_outcome() -> EvalOutcome {
@@ -288,6 +313,7 @@ impl CodeWorker {
             catalog: rt_context::ToolSchema[],
             stderr_log: u8[],
             stderr_dropped: 0,
+            deferred: DeferredCall[],
         }
     }
 
@@ -952,13 +978,19 @@ impl CodeWorker {
         empty := json::Value::Object(json::Member[]);
         args := m.get(b"arguments") ?? &empty;
         mut reply := HostReply::Unhandled;
+        mut called := op.text();
         if op == "borg_tool" {
             name := field_str(args, b"name");
             inner := args.get(b"arguments") ?? &empty;
-            if tool_builtins::is_builtin(name.bytes()) {
+            called = name.text();
+            // `exec` goes to the caller first: a host with an event loop runs it without blocking.
+            if tool_builtins::is_builtin(name.bytes()) && (name != "exec") {
                 reply = builtin_reply(ctx, name.bytes(), inner, out);
             } else {
                 reply = fallback(op.bytes(), args);
+                if is_unhandled(&reply) && tool_builtins::is_builtin(name.bytes()) {
+                    reply = builtin_reply(ctx, name.bytes(), inner, out);
+                }
             }
         } else if tool_builtins::is_builtin(op.bytes()) {
             reply = builtin_reply(ctx, op.bytes(), args, out);
@@ -986,6 +1018,32 @@ impl CodeWorker {
         } else {
             reply = fallback(op.bytes(), args);
         }
+        match &reply {
+            .Defer => {
+                inner := if op == "borg_tool" { args.get(b"arguments") ?? &empty } else { args };
+                self.deferred.push(DeferredCall { id: call_id, name: called, args: clone_value(inner), token: 0 });
+                return;
+            },
+            _ => {}
+        }
+        what := if op == "borg_tool" { f"Borg capability `{called}`" } else { f"host operation `{op}`" };
+        self.send_reply(call_id, what.bytes(), reply);
+    }
+
+    // Answers the deferred host call `id`; false when no such call is parked.
+    pub fn answer(&mut self, id: &[u8], reply: HostReply) -> bool {
+        for k in self.deferred.len() {
+            if self.deferred[k].id.bytes() == id {
+                d := self.deferred.remove(k);
+                what := f"Borg capability `{d.name}`";
+                self.send_reply(d.id, what.bytes(), reply);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn send_reply(&mut self, call_id: string, what: &[u8], reply: HostReply) {
         mut ms := json::Member[
             member("type", json::Value::Str("host_result".to_string())),
             member("id", json::Value::Str(call_id))
@@ -1002,11 +1060,17 @@ impl CodeWorker {
             .Unhandled => {
                 ms.push(member("ok", json::Value::Bool(false)));
                 ms.push(
-                    member("error", json::Value::Str(f"host operation `{op}` is not available"))
+                    member("error", json::Value::Str(f"{what.text()} is not available"))
                 );
+            },
+            .Defer => {
+                ms.push(member("ok", json::Value::Bool(false)));
+                ms.push(member("error", json::Value::Str("a deferred host call cannot be deferred again".to_string())));
             }
         }
-        self.send(&json::Value::Object(ms));
+        if self.running {
+            self.send(&json::Value::Object(ms));
+        }
     }
 
     fn save_checkpoint(&mut self, args: &json::Value) -> HostReply {

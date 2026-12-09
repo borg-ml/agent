@@ -1134,8 +1134,29 @@ struct BgCell {
     run: tool_codemode::EvalRun,
     started_ms: u64,
     backgrounded: bool,
+    // Last time the cell was blocked in a nested wait; auto-backgrounding counts from here.
+    last_wait_ms: u64,
     handle: rt_durable::EffectHandle[],
     done: bool
+}
+
+// A nested `borg.exec` / `borg.await_watchers` a Code Mode cell is blocked in. The event loop serves
+// it (the daemon keeps running) and answers the cell's deferred host call once it settles.
+struct CellWait {
+    token: u64,
+    // "exec" or "await_watchers".
+    kind: string,
+    // Keeps a non-`blocking` cell in the foreground while it waits.
+    foreground: bool,
+    started_ms: u64,
+    // exec: when the command moves to the background; await_watchers: when it returns "timeout".
+    deadline_ms: u64,
+    // Why the wait ends at `deadline_ms` (for the answer's note).
+    limit_note: string,
+    // exec: the command (killed by its own deadline when `timeout_ms` was explicit).
+    shell: BgShell[],
+    // await_watchers: the job / watcher ids.
+    watch_ids: string[]
 }
 
 struct AcpToolBlock {
@@ -1413,6 +1434,10 @@ struct Session {
     // This session's persistent Code Mode workers (Python, Bun) while no cell holds them.
     worker: tool_codemode::CodeWorker[],
     bun_worker: tool_codemode::CodeWorker[],
+    // Nested waits of this session's cells, and the results of recently finished background jobs
+    // (id -> summary) for `await_watchers`.
+    cell_waits: CellWait[],
+    bg_finished: json::Member[],
     next_shell_id: u64,
     pending_bg_notes: string[],
     // Read-only bounded exploration subagent (`scout`).
@@ -1913,6 +1938,7 @@ pub struct Daemon {
     uploads: Upload[],
     next_peer: u64,
     next_snap: u64,
+    next_wait: u64,
     pub stopping: bool,
     pub sigfd: i64,
     pub turns_completed: u64,
@@ -2110,8 +2136,9 @@ fn builtin_tool_schemas() -> rt_context::ToolSchema[] {
     t.push(rt_context::ToolSchema { name: "update_goal".to_string(), description: "Mark the goal active, complete or blocked. Resuming a blocked goal needs the human.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\",\"enum\":[\"active\",\"complete\",\"blocked\"]}},\"required\":[\"status\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "get_plan".to_string(), description: "Read this session's ordered plan.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
     t.push(rt_context::ToolSchema { name: "update_plan".to_string(), description: "Replace the ordered plan; reuse item ids to keep items.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"plan\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"blocked\",\"awaiting_review\",\"completed\"]}},\"required\":[\"content\",\"status\"]}},\"expected_revision\":{\"type\":\"integer\"}},\"required\":[\"plan\"]}".to_string() });
-    t.push(rt_context::ToolSchema { name: "list_watchers".to_string(), description: "List this session's watchers.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
-    t.push(rt_context::ToolSchema { name: "stop_watcher".to_string(), description: "Stop one watcher.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"watch_id\":{\"type\":\"string\"}},\"required\":[\"watch_id\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "list_watchers".to_string(), description: "List this session's watchers and running background jobs (py-N/js-N cells, sh-N commands).".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
+    t.push(rt_context::ToolSchema { name: "stop_watcher".to_string(), description: "Stop one watcher, or kill a background job by its watch_id (py-N, js-N, sh-N).".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"watch_id\":{\"type\":\"string\"}},\"required\":[\"watch_id\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "await_watchers".to_string(), description: "Inside runtime_exec, block until one of the named background jobs (py-N, js-N, sh-N) or watchers finishes, or timeout_ms passes (capped to the cell's remaining timeout minus 5 s); all running jobs when watch_ids is omitted. Returns status (finished or timeout) and each watcher's state and result.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"watch_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"timeout_ms\":{\"type\":\"integer\"}}}".to_string() });
     t.push(rt_context::ToolSchema { name: "list_extensions".to_string(), description: "List extension packages, their tools and the skill catalog.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
     t.push(rt_context::ToolSchema { name: "reload_extensions".to_string(), description: "Rescan project and user extensions and skills.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{}}".to_string() });
     t
@@ -2333,6 +2360,7 @@ impl Daemon {
             uploads: Upload[],
             next_peer: 1,
             next_snap: 1,
+            next_wait: 0,
             stopping: false,
             sigfd: -1,
             turns_completed: 0,
@@ -2781,6 +2809,8 @@ impl Daemon {
             bg_cells: BgCell[],
             worker: tool_codemode::CodeWorker[],
             bun_worker: tool_codemode::CodeWorker[],
+            cell_waits: CellWait[],
+            bg_finished: json::Member[],
             next_shell_id: 1,
             pending_bg_notes: string[],
             is_scout: false,
@@ -7533,6 +7563,7 @@ impl Daemon {
         }
         while self.sessions[si].turn.running_cell.len() > 0 {
             mut cell := self.sessions[si].turn.running_cell.remove(0);
+            self.drop_cell_waits(si, &mut cell.worker);
             if let Some(ep) = cell.run.detach_pending_exec() {
                 self.reap_proc_async(ep, 200);
             }
@@ -8129,6 +8160,16 @@ impl Daemon {
                 done := make_tool_card(sh.call_id.bytes(), b"exec", status, done_sum.bytes(), sh.cmd.bytes(), out_prev.bytes(), opt_i32(&ec), Some(dur.wrap_u32()));
                 self.block_replace(si, sh.block_id, done);
                 self.block_commit(si, sh.block_id);
+                self.record_bg_finished(si, sh.id.bytes(), jobj(json::Member[
+                    jm("watch_id", jstr(sh.id.bytes())),
+                    jm("kind", jstr(b"shell")),
+                    jm("running", jbool(false)),
+                    jm("ok", jbool(ok)),
+                    jm("exit_code", json::Value::Int(sh.exit_code)),
+                    jm("timed_out", jbool(sh.timed_out)),
+                    jm("stdout", jstr(&trunc_text(&sh.stdout, 4000))),
+                    jm("stderr", jstr(&trunc_text(&sh.stderr, 2000)))
+                ]));
                 out_tail := trunc_text(&sh.stdout, 1000).text();
                 err_tail := trunc_text(&sh.stderr, 500).text();
                 note := f"Background shell {sh.id} (`{sh.cmd}`) finished with exit {sh.exit_code}. stdout: {out_tail} stderr: {err_tail}";
@@ -8272,6 +8313,7 @@ impl Daemon {
             run: run,
             started_ms: started,
             backgrounded: false,
+            last_wait_ms: 0,
             handle: handle,
             done: false
         };
@@ -8298,6 +8340,17 @@ impl Daemon {
                 return true;
             }
         };
+        if self.poll_worker(si, &mut cell.worker, &mut cell.run, &ctx) {
+            self.drop_cell_waits(si, &mut cell.worker);
+            cell.done = true;
+            return true;
+        }
+        self.serve_cell_waits(si, &mut cell.worker, cell.run.deadline_ms);
+        false
+    }
+
+    // One non-blocking poll of a cell, serving its host calls through the model's tools.
+    fn poll_worker(&mut self, si: u64, w: &mut tool_codemode::CodeWorker, run: &mut tool_codemode::EvalRun, ctx: &tool_builtins::ToolContext) -> bool {
         me := self;
         mut bridge := |op: &[u8], hargs: &json::Value| -> tool_codemode::HostReply {
             if op == b"mcp_tools" {
@@ -8307,15 +8360,16 @@ impl Daemon {
             if (op != b"borg_tool") && (op != b"mcp_call") {
                 return tool_codemode::HostReply::Unhandled;
             }
+            // Served from the event loop by serve_cell_waits while the cell stays blocked.
+            nested := jget_str(hargs, b"name");
+            if (op == b"borg_tool") && ((nested == "exec") || (nested == "await_watchers")) {
+                return tool_codemode::HostReply::Defer;
+            }
             empty := jobj(json::Member[]);
             inner := hargs.get(b"arguments") ?? &empty;
             me.code_tool(si, jget_str(hargs, b"name").bytes(), inner)
         };
-        if cell.worker.poll_eval(&mut cell.run, &ctx, &mut bridge) {
-            cell.done = true;
-            return true;
-        }
-        false
+        w.poll_eval(run, ctx, &mut bridge)
     }
 
     fn step_running_python(&mut self, si: u64) {
@@ -8326,7 +8380,11 @@ impl Daemon {
         mut cell := self.sessions[si].turn.running_cell.remove(0);
         finished := self.poll_cell_step(si, &mut cell);
         if !finished {
-            auto_bg := tool_codemode::auto_background_due(&cell.run, &cell.args, tool_builtins::now_ms());
+            now := tool_builtins::now_ms();
+            if self.cell_blocked_in_wait(si, &cell.worker) {
+                cell.last_wait_ms = now;
+            }
+            auto_bg := tool_codemode::auto_background_due(&cell.run, &cell.args, now) && (now >= cell.last_wait_ms + tool_codemode::AUTO_BACKGROUND_MS);
             self.sessions[si].turn.running_cell.push(cell);
             if auto_bg {
                 self.background_running_cell(si, b"Auto-backgrounded after 10s; the cell keeps running.");
@@ -8394,6 +8452,15 @@ impl Daemon {
                 done := make_tool_card(cell.call_id.bytes(), cell.tool_name.bytes(), status, py_sum.bytes(), cell.code.bytes(), py_out.bytes(), None, Some(dur));
                 self.block_replace(si, cell.block_id, done);
                 self.block_commit(si, cell.block_id);
+                self.record_bg_finished(si, cell.id.bytes(), jobj(json::Member[
+                    jm("watch_id", jstr(cell.id.bytes())),
+                    jm("kind", jstr(cell.family.bytes())),
+                    jm("running", jbool(false)),
+                    jm("ok", jbool(ok)),
+                    jm("value", jstr(&trunc_text(json::to_text(&cell.run.outcome.value).bytes(), 2000))),
+                    jm("stdout", jstr(&trunc_text(cell.run.outcome.stdout.bytes(), 4000))),
+                    jm("error", jstr(&trunc_text(cell.run.outcome.error.bytes(), 2000)))
+                ]));
                 out_tail := trunc_text(cell.run.outcome.stdout.bytes(), 1000).text();
                 err_tail := trunc_text(cell.run.outcome.error.bytes(), 500).text();
                 self.sessions[si].pending_bg_notes.push(f"Background {cell.runtime} cell {cell.id} finished (ok={ok}). stdout: {out_tail} error: {err_tail}");
@@ -8403,6 +8470,383 @@ impl Daemon {
                 // Drop completed cell from bg_cells so active count decrements cleanly.
             }
         }
+    }
+
+    // ---- nested waits of Code Mode cells ------------------------------------------------------------
+
+    // Remembers a finished background job's summary for `await_watchers` (the newest 32).
+    fn record_bg_finished(&mut self, si: u64, id: &[u8], doc: json::Value) {
+        if self.sessions[si].bg_finished.len() >= 32 {
+            self.sessions[si].bg_finished.remove(0);
+        }
+        self.sessions[si].bg_finished.push(json::Member { key: id.text(), value: doc });
+    }
+
+    fn running_job_ids(&self, si: u64) -> string[] {
+        mut out := string[];
+        for c in &self.sessions[si].bg_cells {
+            if !c.done {
+                out.push(c.id.bytes().text());
+            }
+        }
+        for sh in &self.sessions[si].bg_shells {
+            if !sh.done {
+                out.push(sh.id.bytes().text());
+            }
+        }
+        out
+    }
+
+    // Each id's state (a running or finished background job, or a watcher) and whether any of
+    // them is no longer running.
+    fn watch_status(&self, si: u64, ids: &string[]) -> (bool, json::Value[]) {
+        now := mono_ms();
+        mut any_done := false;
+        mut items := json::Value[];
+        live := self.watchers.list_watchers(Some(self.sessions[si].sid));
+        for id in ids {
+            mut found := false;
+            for c in &self.sessions[si].bg_cells {
+                if !found && !c.done && (c.id.bytes() == id.bytes()) {
+                    found = true;
+                    lbl := if c.summary.len() > 0 { c.summary.bytes() } else { c.runtime.bytes() };
+                    items.push(jobj(json::Member[jm("watch_id", jstr(id.bytes())), jm("kind", jstr(c.family.bytes())), jm("label", jstr(lbl)), jm("running", jbool(true)), jm("elapsed_ms", jint(now - c.started_ms))]));
+                }
+            }
+            for sh in &self.sessions[si].bg_shells {
+                if !found && !sh.done && (sh.id.bytes() == id.bytes()) {
+                    found = true;
+                    items.push(jobj(json::Member[jm("watch_id", jstr(id.bytes())), jm("kind", jstr(b"shell")), jm("label", jstr(sh.cmd.bytes())), jm("running", jbool(true)), jm("elapsed_ms", jint(now - sh.started_ms))]));
+                }
+            }
+            for f in &self.sessions[si].bg_finished {
+                if !found && (f.key.bytes() == id.bytes()) {
+                    found = true;
+                    any_done = true;
+                    items.push(tool_codemode::clone_value(&f.value));
+                }
+            }
+            for w in &live {
+                if !found && (w.watch_id.uuid.format().bytes() == id.bytes()) {
+                    found = true;
+                    items.push(jobj(json::Member[jm("watch_id", jstr(id.bytes())), jm("kind", jstr(b"watcher")), jm("label", jstr(w.label.bytes())), jm("running", jbool(true)), jm("pending", jint(w.pending))]));
+                }
+            }
+            if !found {
+                // A settled watcher has left the hub; anything else was never issued.
+                any_done = true;
+                settled := id.len() == 36;
+                mut ms := json::Member[jm("watch_id", jstr(id.bytes())), jm("running", jbool(false))];
+                if !settled {
+                    ms.push(jm("error", jstr(b"unknown watch_id")));
+                }
+                items.push(jobj(ms));
+            }
+        }
+        (any_done, items)
+    }
+
+    // Picks up the host calls `w`'s cell deferred (`exec`, `await_watchers`) and answers those that
+    // settled. Every wait ends at the latest 5 s before `cell_deadline_ms`, so the cell always gets
+    // its answer before its own timeout.
+    fn serve_cell_waits(&mut self, si: u64, w: &mut tool_codemode::CodeWorker, cell_deadline_ms: u64) {
+        mut k: u64 = 0;
+        while k < w.deferred.len() {
+            if w.deferred[k].token != 0 {
+                k += 1;
+                continue;
+            }
+            self.next_wait += 1;
+            token := self.next_wait;
+            w.deferred[k].token = token;
+            id := w.deferred[k].id.bytes().text();
+            name := w.deferred[k].name.bytes().text();
+            args := tool_codemode::clone_value(&w.deferred[k].args);
+            err := self.start_cell_wait(si, token, name.bytes(), &args, cell_deadline_ms);
+            if err.len() > 0 {
+                w.answer(id.bytes(), tool_codemode::HostReply::Err(err));
+                continue;
+            }
+            k += 1;
+        }
+        k = 0;
+        while k < w.deferred.len() {
+            id := w.deferred[k].id.bytes().text();
+            token := w.deferred[k].token;
+            reply := self.step_cell_wait(si, token);
+            match reply {
+                Some(v) => {
+                    w.answer(id.bytes(), tool_codemode::HostReply::Ok(v));
+                },
+                None => {
+                    k += 1;
+                }
+            }
+        }
+    }
+
+    // Starts one nested wait; a non-empty result refuses the call with that message.
+    fn start_cell_wait(&mut self, si: u64, token: u64, name: &[u8], args: &json::Value, cell_deadline_ms: u64) -> string {
+        now := mono_ms();
+        room := if cell_deadline_ms > now + 5000 { cell_deadline_ms - now - 5000 } else { 0 };
+        mut wait := CellWait { token: token, kind: name.text(), foreground: false, started_ms: now, deadline_ms: now, limit_note: "".to_string(), shell: BgShell[], watch_ids: string[] };
+        if name == b"await_watchers" {
+            wait.watch_ids = jget_strs(args, b"watch_ids");
+            if wait.watch_ids.len() == 0 {
+                wait.watch_ids = self.running_job_ids(si);
+                if wait.watch_ids.len() == 0 {
+                    return "await_watchers: nothing runs in the background; pass watch_ids".to_string();
+                }
+            }
+            (_, known) := self.watch_status(si, &wait.watch_ids);
+            for it in &known {
+                if it.get(b"error").is_some() {
+                    return f"await_watchers: unknown watch_id `{jget_str(it, b"watch_id")}` (see list_watchers)";
+                }
+            }
+            mut limit := jget_u64(args, b"timeout_ms", 0);
+            if limit == 0 {
+                limit = tool_builtins::MAX_EXEC_TIMEOUT_MS;
+            }
+            wait.foreground = true;
+            wait.limit_note = f"timeout_ms {limit}";
+            if limit > room {
+                limit = room;
+                wait.limit_note = f"the cell's remaining timeout minus 5 s, {room} ms";
+            }
+            wait.deadline_ms = now + limit;
+            self.sessions[si].cell_waits.push(wait);
+            return "".to_string();
+        }
+        if name != b"exec" {
+            return f"`{name.text()}` cannot be waited for inside a cell";
+        }
+        ctx := match self.tool_context(si) {
+            c: tool_builtins::ToolContext => c,
+            e: tool_builtins::ToolError => {
+                return e.show();
+            }
+        };
+        cmd := jget_str(args, b"cmd");
+        mut cwd_rel := jget_str(args, b"workdir");
+        if cwd_rel.len() == 0 {
+            cwd_rel = jget_str(args, b"cwd");
+        }
+        explicit := jget_u64(args, b"timeout_ms", 0);
+        blocking := jget_bool(args, b"blocking");
+        detach := jget_bool(args, b"async");
+        req := tool_builtins::ExecRequest { cmd: cmd.bytes().text(), cwd: cwd_rel, timeout_ms: explicit, max_output_bytes: jget_u64(args, b"max_output_bytes", 0) };
+        spawned := match tool_builtins::spawn_exec(&ctx, &req) {
+            x: (ffi_sys::BorgProc, u64, u64) => x,
+            e: tool_builtins::ToolError => {
+                return e.show();
+            }
+        };
+        // An explicit timeout_ms kills the command at that deadline, like the top-level exec.
+        // Otherwise running long never kills it: at its wait limit it moves to the background.
+        kill_ms := if explicit > 0 { spawned.1 } else { tool_builtins::MAX_EXEC_TIMEOUT_MS };
+        mut limit := tool_builtins::DEFAULT_EXEC_TIMEOUT_MS;
+        wait.limit_note = f"the default {tool_builtins::DEFAULT_EXEC_TIMEOUT_MS} ms wait of a nested exec; pass blocking=True or timeout_ms to wait longer";
+        if detach {
+            limit = 0;
+            wait.limit_note = "async: true".to_string();
+        } else if explicit > 0 {
+            limit = spawned.1;
+            wait.limit_note = f"timeout_ms {spawned.1}";
+        } else if blocking {
+            limit = tool_builtins::MAX_EXEC_TIMEOUT_MS;
+            wait.limit_note = f"the {tool_builtins::MAX_EXEC_TIMEOUT_MS} ms exec limit";
+        }
+        if limit > room {
+            limit = room;
+            wait.limit_note = f"the cell's remaining timeout minus 5 s, {room} ms; give runtime_exec a larger timeout_ms to wait longer";
+        }
+        wait.foreground = blocking;
+        wait.deadline_ms = now + limit;
+        wait.shell.push(BgShell {
+            id: "".to_string(),
+            turn_id: self.sessions[si].turn.id,
+            call_id: "".to_string(),
+            block_id: 0,
+            cmd: cmd,
+            proc: spawned.0,
+            started_ms: now,
+            deadline_ms: now + kill_ms,
+            cap: spawned.2,
+            stdout: u8[],
+            stderr: u8[],
+            stdout_dropped: 0,
+            stderr_dropped: 0,
+            out_open: true,
+            err_open: true,
+            exited: false,
+            exited_at: 0,
+            exit_code: -1,
+            signal: 0,
+            timed_out: false,
+            backgrounded: false,
+            handle: rt_durable::EffectHandle[],
+            done: false
+        });
+        self.sessions[si].cell_waits.push(wait);
+        "".to_string()
+    }
+
+    // Advances wait `token`; its answer once it settled (the wait is then gone).
+    fn step_cell_wait(&mut self, si: u64, token: u64) -> json::Value? {
+        mut wi: u64 = 0;
+        mut found := false;
+        for k in self.sessions[si].cell_waits.len() {
+            if self.sessions[si].cell_waits[k].token == token {
+                wi = k;
+                found = true;
+            }
+        }
+        if !found {
+            return Some(jobj(json::Member[jm("error", jstr(b"the daemon lost this wait"))]));
+        }
+        now := mono_ms();
+        if self.sessions[si].cell_waits[wi].kind == "await_watchers" {
+            (any_done, items) := self.watch_status(si, &self.sessions[si].cell_waits[wi].watch_ids);
+            if !any_done && (now < self.sessions[si].cell_waits[wi].deadline_ms) {
+                return None;
+            }
+            wt := self.sessions[si].cell_waits.remove(wi);
+            mut ms := json::Member[
+                jm("status", jstr(if any_done { b"finished" } else { b"timeout" })),
+                jm("watchers", json::Value::Array(items)),
+                jm("waited_ms", jint(now - wt.started_ms))
+            ];
+            if !any_done {
+                ms.push(jm("note", jstr(f"Nothing finished within {wt.limit_note}; the jobs keep running.".bytes())));
+            }
+            return Some(jobj(ms));
+        }
+        finished := Daemon::poll_shell(&mut self.sessions[si].cell_waits[wi].shell[0]);
+        if !finished && (now < self.sessions[si].cell_waits[wi].deadline_ms) {
+            return None;
+        }
+        mut wt := self.sessions[si].cell_waits.remove(wi);
+        mut sh := wt.shell.remove(0);
+        if finished {
+            doc := tool_builtins::exec_json(&tool_builtins::ProcOutput {
+                exit_code: sh.exit_code,
+                signal: sh.signal,
+                timed_out: sh.timed_out,
+                stdout: sh.stdout.copy(),
+                stderr: sh.stderr.copy(),
+                stdout_dropped: sh.stdout_dropped,
+                stderr_dropped: sh.stderr_dropped,
+                duration_ms: now - sh.started_ms,
+                pid: sh.proc.id.pid.u64(),
+                pgid: sh.proc.pgid
+            });
+            if !sh.timed_out {
+                return Some(doc);
+            }
+            mut ms := json::Member[];
+            if let Some(existing) = doc.as_object() {
+                for m in existing {
+                    ms.push(json::Member { key: m.key.text(), value: tool_codemode::clone_value(&m.value) });
+                }
+            }
+            ms.push(jm("note", jstr(f"Killed after {wt.limit_note} (signal {sh.signal}).".bytes())));
+            return Some(jobj(ms));
+        }
+        // Still running at its wait limit: hand it to the background instead of killing it.
+        id := f"sh-{self.sessions[si].next_shell_id}";
+        self.sessions[si].next_shell_id += 1;
+        sh.id = id.bytes().text();
+        sh.backgrounded = true;
+        sh.turn_id = self.sessions[si].turn.id;
+        elapsed := now - sh.started_ms;
+        doc := jobj(json::Member[
+            jm("running", jbool(true)),
+            jm("watch_id", jstr(id.bytes())),
+            jm("exit_code", json::Value::Null),
+            jm("stdout", jstr(&sh.stdout)),
+            jm("stderr", jstr(&sh.stderr)),
+            jm("duration_ms", jint(elapsed)),
+            jm("note", jstr(f"Still running after {elapsed} ms ({wt.limit_note}), so it moved to the background as {id} and keeps running. Wait for it with borg.await_watchers(watch_ids=['{id}']), check borg.list_watchers(), or stop it with borg.stop_watcher(watch_id='{id}'); its exit is also reported as a background notice.".bytes()))
+        ]);
+        self.sessions[si].bg_shells.push(sh);
+        Some(doc)
+    }
+
+    // Ends the waits of a cell that finished or was stopped; a command it still waited for dies with it.
+    fn drop_cell_waits(&mut self, si: u64, w: &mut tool_codemode::CodeWorker) {
+        while w.deferred.len() > 0 {
+            d := w.deferred.remove(0);
+            mut k: u64 = 0;
+            while k < self.sessions[si].cell_waits.len() {
+                if self.sessions[si].cell_waits[k].token != d.token {
+                    k += 1;
+                    continue;
+                }
+                mut wt := self.sessions[si].cell_waits.remove(k);
+                while wt.shell.len() > 0 {
+                    sh := wt.shell.remove(0);
+                    if !sh.done {
+                        tool_builtins::terminate(&sh.proc, 200);
+                        tool_builtins::close_fd(sh.proc.stdout_fd);
+                        tool_builtins::close_fd(sh.proc.stderr_fd);
+                    }
+                }
+            }
+        }
+    }
+
+    // The cell is parked in `await_watchers` or a `blocking=True` exec, so it stays in the foreground.
+    fn cell_blocked_in_wait(&self, si: u64, w: &tool_codemode::CodeWorker) -> bool {
+        for d in &w.deferred {
+            for wt in &self.sessions[si].cell_waits {
+                if (wt.token == d.token) && wt.foreground {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    // Stops the background job `id` (py-N, js-N or sh-N) of session `si`; false when none runs.
+    fn stop_bg_job(&mut self, si: u64, id: &[u8]) -> bool {
+        for k in self.sessions[si].bg_cells.len() {
+            if self.sessions[si].bg_cells[k].done || (self.sessions[si].bg_cells[k].id.bytes() != id) {
+                continue;
+            }
+            mut cell := self.sessions[si].bg_cells.remove(k);
+            self.drop_cell_waits(si, &mut cell.worker);
+            cell.worker.kill();
+            if cell.handle.len() > 0 {
+                rt_durable::effect_settle(&self.store, &mut cell.handle[0], false, b"cancelled", b"{\"ok\":false}") ?? ();
+            }
+            lbl := if cell.summary.len() > 0 { cell.summary.bytes().text() } else { cell.runtime.bytes().text() };
+            done := make_tool_card(cell.call_id.bytes(), cell.tool_name.bytes(), borg_proto::TOOL_STATUS_CANCELLED, lbl.bytes(), cell.code.bytes(), b"stopped with stop_watcher", None, Some((mono_ms() - cell.started_ms).min(4294967295).wrap_u32()));
+            self.block_replace(si, cell.block_id, done);
+            self.block_commit(si, cell.block_id);
+            self.record_bg_finished(si, id, jobj(json::Member[jm("watch_id", jstr(id)), jm("kind", jstr(cell.family.bytes())), jm("running", jbool(false)), jm("ok", jbool(false)), jm("stopped", jbool(true))]));
+            fam := cell.family.bytes().copy();
+            self.return_code_worker(si, &fam, cell.temporary, cell.worker);
+            return true;
+        }
+        for k in self.sessions[si].bg_shells.len() {
+            if self.sessions[si].bg_shells[k].done || (self.sessions[si].bg_shells[k].id.bytes() != id) {
+                continue;
+            }
+            mut sh := self.sessions[si].bg_shells.remove(k);
+            tool_builtins::terminate(&sh.proc, tool_builtins::TERM_GRACE_MS);
+            tool_builtins::close_fd(sh.proc.stdout_fd);
+            tool_builtins::close_fd(sh.proc.stderr_fd);
+            if sh.handle.len() > 0 {
+                rt_durable::effect_settle(&self.store, &mut sh.handle[0], false, b"cancelled", b"{\"ok\":false}") ?? ();
+            }
+            done := make_tool_card(sh.call_id.bytes(), b"exec", borg_proto::TOOL_STATUS_CANCELLED, unwrap_shell_cmd(sh.cmd.bytes()).bytes(), sh.cmd.bytes(), format_shell_output_preview(&sh.stdout, &sh.stderr, None, false).bytes(), None, Some((mono_ms() - sh.started_ms).min(4294967295).wrap_u32()));
+            self.block_replace(si, sh.block_id, done);
+            self.block_commit(si, sh.block_id);
+            self.record_bg_finished(si, id, jobj(json::Member[jm("watch_id", jstr(id)), jm("kind", jstr(b"shell")), jm("running", jbool(false)), jm("ok", jbool(false)), jm("stopped", jbool(true)), jm("stdout", jstr(&trunc_text(&sh.stdout, 4000))), jm("stderr", jstr(&trunc_text(&sh.stderr, 2000)))]));
+            return true;
+        }
+        false
     }
 
     // The permission gate for one call. computer_use is classified by tool_cua::effective_gate
@@ -8761,22 +9205,14 @@ impl Daemon {
     }
 
     fn poll_run_sync(&mut self, si: u64, w: &mut tool_codemode::CodeWorker, run: &mut tool_codemode::EvalRun, ctx: &tool_builtins::ToolContext) {
-        me := self;
-        mut bridge := |op: &[u8], hargs: &json::Value| -> tool_codemode::HostReply {
-            if op == b"mcp_tools" {
-                listed := me.mcp.tools_list_json(mono_ms());
-                return tool_codemode::HostReply::Ok(prov_types::parse_json(listed.bytes()) ?? json::Value::Array(json::Value[]));
+        while !self.poll_worker(si, w, run, ctx) {
+            self.serve_cell_waits(si, w, run.deadline_ms);
+            if self.sessions[si].cell_waits.len() > 0 {
+                self.step_bg_shells();
             }
-            if (op != b"borg_tool") && (op != b"mcp_call") {
-                return tool_codemode::HostReply::Unhandled;
-            }
-            empty := jobj(json::Member[]);
-            inner := hargs.get(b"arguments") ?? &empty;
-            me.code_tool(si, jget_str(hargs, b"name").bytes(), inner)
-        };
-        while !w.poll_eval(run, ctx, &mut bridge) {
             host::sleep_ms(2);
         }
+        self.drop_cell_waits(si, w);
     }
 
     // Session `si`'s worker process group (-1 when it never started); for supervision and tests.
@@ -10715,11 +11151,28 @@ impl Daemon {
             for w in self.watchers.list_watchers(Some(sid)) {
                 items.push(jobj(json::Member[jm("watch_id", jstr(w.watch_id.uuid.format().bytes())), jm("label", jstr(w.label.bytes())), jm("pending", jint(w.pending))]));
             }
+            (_, jobs) := self.watch_status(si, &self.running_job_ids(si));
+            for j in jobs {
+                items.push(j);
+            }
             return jobj(json::Member[jm("watchers", json::Value::Array(items))]);
         }
         if name == b"stop_watcher" {
-            u := Uuid::parse(&jget_str(args, b"watch_id")) ?? return derr(b"watch_id must be a UUID");
+            wid := jget_str(args, b"watch_id");
+            if self.stop_bg_job(si, wid.bytes()) {
+                return jobj(json::Member[jm("stopped", jbool(true)), jm("watch_id", jstr(wid.bytes()))]);
+            }
+            u := Uuid::parse(&wid) ?? return derr(f"no running background job or watcher `{wid}` (see list_watchers)".bytes());
             return jobj(json::Member[jm("stopped", jbool(self.watchers.stop_watcher(&borg_types::WatchId { uuid: u })))]);
+        }
+        if name == b"await_watchers" {
+            // Outside a cell nothing can block here: report the current state.
+            mut ids := jget_strs(args, b"watch_ids");
+            if ids.len() == 0 {
+                ids = self.running_job_ids(si);
+            }
+            (any_done, items) := self.watch_status(si, &ids);
+            return jobj(json::Member[jm("status", jstr(if any_done { b"finished" } else { b"running" })), jm("watchers", json::Value::Array(items)), jm("note", jstr(b"await_watchers only blocks inside a runtime_exec cell; this is the current state."))]);
         }
         derr(f"unknown team tool {name.text()}".bytes())
     }
@@ -15121,6 +15574,17 @@ impl Daemon {
                     cell.worker.shutdown(1000);
                 }
             }
+            while self.sessions[si].cell_waits.len() > 0 {
+                mut wt := self.sessions[si].cell_waits.remove(0);
+                while wt.shell.len() > 0 {
+                    sh := wt.shell.remove(0);
+                    if !sh.done {
+                        tool_builtins::terminate(&sh.proc, 200);
+                        tool_builtins::close_fd(sh.proc.stdout_fd);
+                        tool_builtins::close_fd(sh.proc.stderr_fd);
+                    }
+                }
+            }
             while self.sessions[si].worker.len() > 0 {
                 mut w := self.sessions[si].worker.remove(0);
                 w.shutdown(2000);
@@ -17330,7 +17794,7 @@ fn empty_call() -> prov_types::ToolCall {
 
 fn is_coordination_tool(name: &[u8]) -> bool {
     match name {
-        "spawn_agent" | "scout" | "wait_agent" | "inspect_agent" | "list_agents" | "interrupt_agent" | "send_message" | "broadcast_team" | "list_unread_team_messages" | "acknowledge_team_message" | "get_goal" | "create_goal" | "update_goal" | "get_plan" | "update_plan" | "list_watchers" | "stop_watcher" | "followup_task" | "list_instances" | "get_message_status" => {
+        "spawn_agent" | "scout" | "wait_agent" | "inspect_agent" | "list_agents" | "interrupt_agent" | "send_message" | "broadcast_team" | "list_unread_team_messages" | "acknowledge_team_message" | "get_goal" | "create_goal" | "update_goal" | "get_plan" | "update_plan" | "list_watchers" | "stop_watcher" | "await_watchers" | "followup_task" | "list_instances" | "get_message_status" => {
             return true;
         },
         _ => {
@@ -17352,7 +17816,7 @@ fn tool_effect(name: &[u8]) -> tool_registry::ToolEffectClass {
     if (name == b"read_file") || (name == b"list_files") || (name == b"search_files") {
         return .ReadOnly;
     }
-    if (name == b"web_search") || (name == b"show_image") || (name == b"send_user_message") || (name == b"wait_agent") || (name == b"inspect_agent") || (name == b"list_agents") || (name == b"list_unread_team_messages") || (name == b"get_goal") || (name == b"get_plan") || (name == b"list_watchers") || (name == b"list_extensions") || (name == b"list_instances") || (name == b"get_message_status") {
+    if (name == b"web_search") || (name == b"show_image") || (name == b"send_user_message") || (name == b"wait_agent") || (name == b"inspect_agent") || (name == b"list_agents") || (name == b"list_unread_team_messages") || (name == b"get_goal") || (name == b"get_plan") || (name == b"list_watchers") || (name == b"await_watchers") || (name == b"list_extensions") || (name == b"list_instances") || (name == b"get_message_status") {
         return .ReadOnly;
     }
     if tool_lsp::is_lsp_tool(name) || tool_mcp::is_mcp_exempt(name) {
