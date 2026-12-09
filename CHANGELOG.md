@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.25.3)
+## Unreleased (since 0.25.4)
+
+## 0.25.4 (2026-12-09)
 
 - Fixed phantom old user messages jumping to the bottom of the transcript on
   daemon reconnect/snapshot hydration: `upsert_item` now matches truncated
