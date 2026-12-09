@@ -1056,6 +1056,64 @@ fn tool_kind(raw: &[u8]) -> u8 {
     }
 }
 
+fn looks_like_code_snippet(s: &[u8]) -> bool {
+    t := s.trim();
+    if (t.len() == 0) || (t.len() > 80) {
+        return true;
+    }
+    if t.starts_with("import ") || t.starts_with("from ") || t.starts_with("def ") || t.starts_with("class ") || t.starts_with("for ") || t.starts_with("while ") || t.starts_with("if ") || t.starts_with("with ") || t.starts_with("try:") || t.starts_with("const ") || t.starts_with("let ") || t.starts_with("print(") || t.starts_with("borg.") || t.starts_with("#") || t.starts_with("//") || t.starts_with("{") || t.starts_with("[") {
+        return true;
+    }
+    for b in t {
+        if (b == 61) || (b == 59) || (b == 10) || (b == 13) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn extract_borg_exec_cmd(code: &[u8]) -> u8[] {
+    t := code.trim();
+    mut idx: u64? = t.find("borg.exec(");
+    mut off: u64 = 10;
+    if idx.is_none() {
+        idx = t.find("borg.sh(");
+        off = 8;
+    }
+    let Some(pos) = idx else {
+        return u8[];
+    };
+    if pos + off >= t.len() {
+        return u8[];
+    }
+    rest := t[pos + off..t.len()].trim();
+    if rest.len() < 2 {
+        return u8[];
+    }
+    q := rest[0];
+    if (q != 34) && (q != 39) {
+        return u8[];
+    }
+    mut out := u8[];
+    mut k: u64 = 1;
+    while (k < rest.len()) && (out.len() < 120) {
+        b := rest[k];
+        if (b == 92) && (k + 1 < rest.len()) {
+            k += 2;
+            continue;
+        }
+        if b == q {
+            return out.trim().copy();
+        }
+        if (b == 10) || (b == 13) {
+            break;
+        }
+        out.push(b);
+        k += 1;
+    }
+    return u8[];
+}
+
 fn tool_view(it: &Item) -> tui_render::ToolCallView {
     mut name := human_tool_name(&it.label);
     mut first_line := it.text.copy();
@@ -1125,6 +1183,41 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
         }
     } else if (lower == "python") || (lower == "runtime_exec") {
         lang = "python".bytes().copy();
+        dl := detail.to_lower();
+        if (dl == "python") || (dl == "javascript") || (dl == "typescript") || (dl == "mcp tool runtime_exec") || (dl == "mcp tool python") {
+            detail = u8[];
+        }
+        if detail.len() != 0 {
+            if !looks_like_code_snippet(&detail) {
+                name = detail.copy();
+                detail = u8[];
+            }
+        } else {
+            cmd := extract_borg_exec_cmd(&it.input);
+            if cmd.len() != 0 {
+                name = "Run".bytes().copy();
+                detail = cmd;
+                lang = "command".bytes().copy();
+            }
+        }
+    } else if (lower == "execute") && detail.to_lower().starts_with("mcp tool ") {
+        stripped := detail[9..detail.len()].trim().copy();
+        sl := stripped.to_lower();
+        if (sl == "runtime_exec") || (sl == "python") {
+            cmd := extract_borg_exec_cmd(&it.input);
+            if cmd.len() != 0 {
+                name = "Run".bytes().copy();
+                detail = cmd;
+                lang = "command".bytes().copy();
+            } else {
+                name = "Run Python".bytes().copy();
+                detail = u8[];
+                lang = "python".bytes().copy();
+            }
+        } else if stripped.len() != 0 {
+            name = human_tool_name(&stripped);
+            detail = u8[];
+        }
     } else if lower.starts_with("lsp_diagnostic") || (lower == "lsp_workspace_diagnostics") {
         lang = "diagnostic".bytes().copy();
     } else if (lower == "read") || (lower == "read_file") || (lower == "view_file") {

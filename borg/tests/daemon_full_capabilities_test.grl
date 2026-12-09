@@ -1491,6 +1491,91 @@ fn test_cancel_pending_waiting_and_hires_image(t: &mut Tally, mock: &str) {
     d.shutdown();
     rm_rf(root.bytes());
 }
+fn test_subagent_routing_and_acp_mcp_enrichment(t: &mut Tally, mock: &str) {
+    root := tmp_root("sub_acp_mcp");
+    fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
+    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
+    mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
+    sid := u8[87; 16];
+    si := d.create_session(&sid, f"{root}/ws".bytes(), b"subagent routing", b"claude", b"mock-model")!;
+    spin(&mut c, &mut d, 150);
+
+    // 1. Subagent user-cancel and direct human turn must NOT wake/spam parent main thread.
+    sid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&sid)! };
+    (ci, _) := d.spawn_agent(si, b"worker-quiet", b"do background work", b"", b"")!;
+    spin(&mut c, &mut d, 1200);
+    parent_blocks_before := (rt_durable::read_blocks(&d.store, &sid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[]).len();
+    // Direct human turn on subagent (`submit_prompt` -> `user_prompt` -> `user_direct = true`).
+    d.submit_prompt(ci, b"write handoff and stop", false);
+    spin(&mut c, &mut d, 1200);
+    pb1 := (rt_durable::read_blocks(&d.store, &sid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[]).len();
+    check(t, !d.session_busy(si) && (pb1 == parent_blocks_before), "subagent direct human turn does not inject message into parent main thread");
+    // User cancelling a running subagent while parent is idle/not waiting.
+    _ := d.team_send(si, ci, b"long task", true, false) ?? "".to_string();
+    _ := d.cancel_turn(ci, b"cancelled by user");
+    spin(&mut c, &mut d, 300);
+    pb2 := (rt_durable::read_blocks(&d.store, &sid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[]).len();
+    check(t, !d.session_busy(si) && (pb2 == parent_blocks_before), "user cancelling subagent does not wake or inject into parent main thread");
+
+    // 2. ACP `MCP Tool runtime_exec` with empty rawInput gets enriched from agent_mcp.call.
+    d.submit_prompt(si, b"acp enrichment check", false);
+    d.on_acp_tool_row(si, prov_acp::ToolRow {
+        id: "call_acp_1".to_string(),
+        kind: "execute".to_string(),
+        name: "".to_string(),
+        title: "MCP Tool runtime_exec".to_string(),
+        status: "in_progress".to_string(),
+        raw_input: "".to_string(),
+        raw_output: "".to_string(),
+        content_text: "".to_string(),
+        diff_path: "".to_string(),
+        diff_old: "".to_string(),
+        diff_new: "".to_string(),
+        locations: prov_acp::ToolLocation[]
+    });
+    d.enrich_acp_mcp_tool(si, b"runtime_exec", b"{\"action\":\"check agent state\",\"code\":\"print(1)\"}");
+    d.on_acp_tool_row(si, prov_acp::ToolRow {
+        id: "call_acp_1".to_string(),
+        kind: "execute".to_string(),
+        name: "".to_string(),
+        title: "MCP Tool runtime_exec".to_string(),
+        status: "completed".to_string(),
+        raw_input: "".to_string(),
+        raw_output: "1".to_string(),
+        content_text: "1".to_string(),
+        diff_path: "".to_string(),
+        diff_old: "".to_string(),
+        diff_new: "".to_string(),
+        locations: prov_acp::ToolLocation[]
+    });
+    _ := d.cancel_turn(si, b"done");
+    mut acp_enriched := false;
+    for blk in &(rt_durable::read_blocks(&d.store, &sid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[]) {
+        match &blk.block {
+            .ToolCall(tc) => {
+                if (tc.call_id == "call_acp_1") && (tc.summary == "check agent state") && (tc.input_preview == "print(1)") && (tc.tool_name == "runtime_exec") {
+                    acp_enriched = true;
+                }
+            },
+            _ => {}
+        }
+    }
+    check(t, acp_enriched, "ACP MCP Tool runtime_exec card enriched with action and code");
+
+    // 3. prov_acp McpServer::tool_result_with_images emits native MCP image content blocks.
+    srv := prov_acp::McpServer::new("borg_agent", b"0.25.3", prov_acp::McpTool[]);
+    hc := prov_acp::HostCall { request_id: json::Value::Str("1".to_string()), name: "runtime_exec".to_string(), arguments: json::Value::Object(json::Member[]) };
+    img_arr := json::Value[json::Value::Object(json::Member[
+        json::Member { key: "media_type".to_string(), value: json::Value::Str("image/png".to_string()) },
+        json::Member { key: "data".to_string(), value: json::Value::Str("iVBORw0KGgo=".to_string()) }
+    ])];
+    mcp_line := srv.tool_result_with_images(&hc, b"{\"ok\":true}", &img_arr, false);
+    check(t, contains(mcp_line.bytes(), b"\"type\":\"image\"") && contains(mcp_line.bytes(), b"\"mimeType\":\"image/png\"") && contains(mcp_line.bytes(), b"iVBORw0KGgo="), "McpServer::tool_result_with_images emits MCP image block for ACP");
+
+    c.free();
+    d.shutdown();
+    rm_rf(root.bytes());
+}
 fn main() -> u64 {
     net_tunnel::ignore_sigpipe();
     mut t := Tally { passed: 0, failed: 0 };
@@ -1508,6 +1593,7 @@ fn main() -> u64 {
     test_team_image_and_disk_full(&mut t, &mock);
     test_instant_cancel_effort_and_long_prompt(&mut t, &mock);
     test_cancel_pending_waiting_and_hires_image(&mut t, &mock);
+    test_subagent_routing_and_acp_mcp_enrichment(&mut t, &mock);
     mc.close(2000);
     println(f"daemon_full_capabilities_test: {t.passed} passed, {t.failed} failed");
     if t.failed != 0 {

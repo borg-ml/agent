@@ -5,6 +5,48 @@ Git comparison.
 
 ## Unreleased (since 0.25.2)
 
+- Fixed Code Mode image inspection (`borg.image`), worker isolation, and
+  background execution:
+  - `borg.image` now keeps inspected PNG bytes on the host and attaches them as
+    real model image blocks (across native Anthropic/OpenAI providers AND via
+    native MCP `image` content blocks on Gemini/Antigravity ACP) instead of
+    dumping raw base64 text into tool output.
+  - Each session now owns its own persistent Python and Bun Code Mode workers so
+    concurrent sessions and subagents cannot share or overwrite each other's
+    globals or imported modules.
+  - Nested `borg.exec` and `await_watchers` now run non-blockingly on the daemon
+    event loop: long commands move to the background (`sh-N`) instead of being
+    silently killed at 120s, `await_watchers` / `list_watchers` / `stop_watcher`
+    track running jobs, and backgrounded-cell notes name the triggering UI action.
+
+- Fixed `say` and `send_user_message` mid-turn text rendering as orange `@ You`
+  rows folded into the actions box: they now commit and replay as normal
+  assistant Markdown messages (including model/effort/tier header metadata).
+
+- Fixed subagent messages leaking into or waking the main thread: cancelling a
+  subagent directly from the UI (`TURN_STATE_CANCELLED` when the parent is not
+  waiting in `wait_agent`) or finishing a direct human conversation inside a
+  subagent thread (`turn.user_direct`) no longer wakes the parent or injects
+  `team_message` blocks into the main thread; also refuse invalid short model
+  aliases (e.g., `opus`/`sonnet`) on `spawn_agent` with the valid full model IDs.
+
+- Fixed TUI showing `○ ready` while turns were actively running: reconciled
+  `TurnStateChanged` for unfocused sessions into `saved_threads` / `sessions` /
+  `team`, reconciled state on thread focus switches, and promoted out of
+  terminal states (`TURN_COMPLETED`/`TURN_FAILED`/`TURN_CANCELLED`) on
+  authoritative `SessionSummary`, `settings.get`, and newer-turn commits.
+
+- Fixed action rows and collapsed run headers showing `Ran Python` or
+  `Ran  MCP Tool runtime_exec` instead of what is actually being done: ACP
+  `MCP Tool runtime_exec` cards are now enriched directly with `action` and
+  `code` from `agent_mcp.call`, descriptive `runtime_exec` action summaries are
+  conjugated and shown directly as the operation label and run summary, and
+  `borg.exec(...)` wrappers surface the shell command.
+
+- Restored single-click-to-copy raw markdown on User/Assistant/Error/Notice
+  messages (while keeping drag-select, double-click word copy, and triple-click
+  row copy intact).
+
 - Fixed cancelling a running turn with pending or queued user messages losing
   those messages: matching Codex CLI, user cancellation (`Esc` / `CancelTurn`)
   now interrupts the running turn and immediately submits all pending human

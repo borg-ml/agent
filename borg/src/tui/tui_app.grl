@@ -1780,6 +1780,8 @@ pub struct SavedThread {
     pub turn_id: u64,
     pub turn_state: u16,
     pub turn_active: bool,
+    pub ended_turn_id: u64,
+    pub ended_block_id: u64,
     pub scroll: u64,
     pub follow_tail: bool,
     pub model: u8[],
@@ -2001,6 +2003,8 @@ pub struct AppController {
     pub session_id: u8[],
     pub turn_id: u64,
     pub turn_state: u16,
+    pub ended_turn_id: u64,
+    pub ended_block_id: u64,
     // Commands for `borg_client_enqueue_command`, oldest first.
     pub outbox: Outgoing[],
     // A session to subscribe to through `borg_client_subscribe`.
@@ -2124,6 +2128,8 @@ impl AppController {
             session_id: u8[],
             turn_id: 0,
             turn_state: 0,
+            ended_turn_id: 0,
+            ended_block_id: 0,
             outbox: Outgoing[],
             subscribe: u8[],
             focus_dirty: true,
@@ -2671,6 +2677,8 @@ impl AppController {
         self.model.shell_rows.clear();
         self.turn_id = 0;
         self.turn_state = 0;
+        self.ended_turn_id = 0;
+        self.ended_block_id = 0;
         self.model.turn_active = false;
         self.state.set_streaming(false);
         self.state.viewport.selection = None;
@@ -2711,6 +2719,8 @@ impl AppController {
             turn_id: self.turn_id,
             turn_state: self.turn_state,
             turn_active: self.model.turn_active,
+            ended_turn_id: self.ended_turn_id,
+            ended_block_id: self.ended_block_id,
             scroll: self.state.viewport.scroll,
             follow_tail: self.state.viewport.follow_tail,
             model: self.model.header.model.copy(),
@@ -2751,6 +2761,8 @@ impl AppController {
         self.loaded_history_cap = snap.loaded_history_cap;
         self.turn_id = snap.turn_id;
         self.turn_state = snap.turn_state;
+        self.ended_turn_id = snap.ended_turn_id;
+        self.ended_block_id = snap.ended_block_id;
         self.model.turn_active = snap.turn_active;
         self.state.set_streaming(snap.turn_active);
         self.state.viewport.scroll = snap.scroll;
@@ -2819,18 +2831,33 @@ impl AppController {
         };
         self.reset_thread_view();
         restored := self.restore_saved_thread(target_sid);
-        if !restored && subagent {
+        mut live_state: u16? = None;
+        for srow in &self.model.sessions {
+            if srow.session_id == target_sid {
+                live_state = Some(srow.state);
+                break;
+            }
+        }
+        if subagent {
             for t in &self.model.team {
                 if t.id == target_sid {
-                    if t.model.len() != 0 {
+                    if !restored && (t.model.len() != 0) {
                         self.model.header.model = t.model.copy();
                     }
-                    self.model.turn_active = t.is_working();
-                    self.turn_state = t.state;
-                    self.state.set_streaming(t.is_working());
+                    if live_state.is_none() || is_active_turn_state(t.state) {
+                        live_state = Some(t.state);
+                    }
                     break;
                 }
             }
+        }
+        match live_state {
+            Some(st) => {
+                if !restored || (is_active_turn_state(st) != self.turn_active()) || (st != self.turn_state) {
+                    self.set_turn(self.turn_id, st);
+                }
+            },
+            None => {}
         }
         // Always hydrate from client.db so blocks received while another thread was focused
         // (including initial snapshots that finished after switching away) are never lost.
@@ -5918,14 +5945,31 @@ impl AppController {
             Some(sc) => { self.model.shells_count = sc; },
             None => {}
         }
-        if opt_bool(v, "turn_active") ?? false {
-            tst := (opt_u64(v, "turn_state") ?? tui_widgets::TURN_RUNNING.u64()).wrap_u16();
-            tid := opt_u64(v, "turn_id") ?? 0;
-            if self.turn_state == tui_widgets::TURN_IDLE {
-                self.set_turn(tid, if is_active_turn_state(tst) { tst } else { tui_widgets::TURN_RUNNING });
-            } else if self.turn_active() && (self.turn_id == 0) && (tid != 0) {
-                self.turn_id = tid;
-            }
+        match opt_bool(v, "turn_active") {
+            Some(ta) => {
+                if ta {
+                    tst := (opt_u64(v, "turn_state") ?? tui_widgets::TURN_RUNNING.u64()).wrap_u16();
+                    tid := opt_u64(v, "turn_id") ?? 0;
+                    eff := if is_active_turn_state(tst) { tst } else { tui_widgets::TURN_RUNNING };
+                    if !self.turn_active() {
+                        if !((self.ended_turn_id != 0) && (tid != 0) && (tid <= self.ended_turn_id)) {
+                            self.set_turn(tid, eff);
+                        }
+                    } else if self.turn_state != tui_widgets::TURN_CANCELLING {
+                        if (tid != 0) && (self.turn_id == 0) {
+                            self.turn_id = tid;
+                        }
+                        if eff != self.turn_state {
+                            self.set_turn(if tid != 0 { tid } else { self.turn_id }, eff);
+                        }
+                    }
+                } else if self.turn_active() && (self.pending_prompt.len() == 0) && (self.pending_uploads.len() == 0) && !self.has_pending_turn_cmd() {
+                    tst := (opt_u64(v, "turn_state") ?? tui_widgets::TURN_IDLE.u64()).wrap_u16();
+                    tid := opt_u64(v, "turn_id") ?? self.turn_id;
+                    self.set_turn(tid, if is_active_turn_state(tst) { tui_widgets::TURN_IDLE } else { tst });
+                }
+            },
+            None => {}
         }
         match opt_text(v, "billing_label") {
             Some(bl) => { self.model.billing_label = bl; },
@@ -7326,6 +7370,8 @@ impl AppController {
                         kind := self.model.items[i].kind;
                         if (kind == .Tool) || (kind == .Diff) || (kind == .Thinking) || (kind == .Plan) || (kind == .AgentMsg) || (kind == .PeerMsg) {
                             self.toggle_item(i);
+                        } else if (kind == .User) || (kind == .Assistant) || (kind == .Error) || (kind == .Notice) {
+                            self.copy_item(i);
                         }
                     },
                     None => {}
@@ -7558,7 +7604,9 @@ impl AppController {
         } else {
             osc = tui_select::osc52_sequence(text, self.tmux) ?? u8[];
         }
-        self.clipboard.append(&osc);
+        if osc.len() != 0 {
+            self.clipboard = osc;
+        }
         self.copy_notice(text);
     }
 
@@ -8132,10 +8180,12 @@ impl AppController {
         } else if t == ffi_client::BorgEventType::ApprovalRequested.u32() {
             self.apply_approval(ev);
         } else if t == ffi_client::BorgEventType::TurnStateChanged.u32() {
+            st := ev.state.wrap_u16();
+            self.record_session_turn_state(&ev.session_id, ev.turn_id, st);
             if ev.session_id != self.session_id {
                 return;
             }
-            self.set_turn(ev.turn_id, ev.state.wrap_u16());
+            self.set_turn(ev.turn_id, st);
         } else if t == ffi_client::BorgEventType::SubagentTreeDelta.u32() {
             self.apply_tree_delta(&ev.capnp);
         } else if t == ffi_client::BorgEventType::BlobChunk.u32() {
@@ -8152,9 +8202,26 @@ impl AppController {
     fn apply_commit(&mut self, capnp: &[u8]) {
         m := decode_message(.RenderBlockCommit, capnp) ?? return;
         c := borg_proto::RenderBlockCommit::root(&m);
+        mut adopt_running := false;
+        ctid := c.turn_id();
+        cbid := c.block_id();
         if c.has_block() {
+            rb := c.block();
             at := if c.created_at_ms() != 0 { c.created_at_ms() } else { self.wall_ms() };
-            self.apply_block(&c.block(), c.block_id(), at);
+            is_term_notice := (rb.which() == borg_proto::RENDER_BLOCK_WHICH_SYSTEM_NOTICE) && ((rb.system_notice().code_bytes() == "turn_cancelled") || (rb.system_notice().code_bytes() == "turn_failed"));
+            self.apply_block(&rb, cbid, at);
+            if !is_term_notice && !self.turn_active() && (self.turn_state != tui_widgets::TURN_CANCELLING) {
+                if (ctid != 0) && (self.turn_id != 0) && (ctid > self.turn_id) && (rb.which() != borg_proto::RENDER_BLOCK_WHICH_MARKDOWN) {
+                    adopt_running = true;
+                } else if let Some(idx) = self.model.find_block(cbid) {
+                    if AppController::is_foreground_running_tool(&self.model.items[idx]) {
+                        adopt_running = true;
+                    }
+                }
+            }
+        }
+        if adopt_running {
+            self.set_turn(if ctid != 0 { ctid } else { self.turn_id }, tui_widgets::TURN_RUNNING);
         }
         if !self.turn_active() && !self.any_running() {
             self.state.set_streaming(false);
@@ -8186,9 +8253,11 @@ impl AppController {
                         self.model.header.workspace = basename(cwd).copy();
                     }
                     st := s.state().u16();
-                    if (self.turn_state == tui_widgets::TURN_IDLE) && is_active_turn_state(st) {
+                    if !self.turn_active() && is_active_turn_state(st) {
                         adopt_state = st;
                     }
+                } else {
+                    self.record_saved_thread_state(&id, s.state().u16());
                     self.state.dirty.mark(tui_state::DIRTY_STATUS);
                 }
                 self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
@@ -8199,13 +8268,93 @@ impl AppController {
         }
     }
 
+    fn can_adopt_live_activity(&self, block_id: u64) -> bool {
+        _ := block_id;
+        self.turn_active() || (self.turn_state == tui_widgets::TURN_IDLE)
+    }
+
+    fn highest_block_id(&self) -> u64 {
+        mut hi: u64 = 0;
+        for it in &self.model.items {
+            if it.block_id > hi {
+                hi = it.block_id;
+            }
+        }
+        hi
+    }
+
+    fn has_pending_turn_cmd(&self) -> bool {
+        for o in &self.outbox {
+            if (o.kind == borg_proto::Kind::SendPrompt.u32()) || (o.kind == borg_proto::Kind::SteerTurn.u32()) || (o.kind == borg_proto::Kind::CreateSession.u32()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn record_saved_thread_state(&mut self, sid: &[u8], st: u16) {
+        active := is_active_turn_state(st);
+        for k in self.saved_threads.len() {
+            if self.saved_threads[k].session_id == sid {
+                self.saved_threads[k].turn_state = st;
+                self.saved_threads[k].turn_active = active;
+                if active {
+                    self.saved_threads[k].ended_turn_id = 0;
+                }
+                break;
+            }
+        }
+    }
+
+    fn record_session_turn_state(&mut self, sid: &[u8], turn_id: u64, st: u16) {
+        active := is_active_turn_state(st);
+        for k in self.model.sessions.len() {
+            if self.model.sessions[k].session_id == sid {
+                self.model.sessions[k].state = st;
+                break;
+            }
+        }
+        for k in self.model.team.len() {
+            if self.model.team[k].id == sid {
+                self.model.team[k].state = st;
+                self.state.dirty.mark(tui_state::DIRTY_STATUS);
+                break;
+            }
+        }
+        for k in self.saved_threads.len() {
+            if self.saved_threads[k].session_id == sid {
+                if !active && (turn_id != 0) && (self.saved_threads[k].turn_id != 0) && (turn_id < self.saved_threads[k].turn_id) {
+                    break;
+                }
+                if turn_id != 0 {
+                    self.saved_threads[k].turn_id = turn_id;
+                }
+                self.saved_threads[k].turn_state = st;
+                self.saved_threads[k].turn_active = active;
+                if active {
+                    self.saved_threads[k].ended_turn_id = 0;
+                } else {
+                    self.saved_threads[k].ended_turn_id = self.saved_threads[k].turn_id;
+                    mut hi: u64 = self.saved_threads[k].ended_block_id;
+                    for it in &self.saved_threads[k].items {
+                        if it.block_id > hi {
+                            hi = it.block_id;
+                        }
+                    }
+                    self.saved_threads[k].ended_block_id = hi;
+                }
+                break;
+            }
+        }
+    }
+
     fn apply_delta<a>(&mut self, d: &borg_proto::RenderBlockDelta<a>) {
         op := d.op().u16();
         id := d.block_id();
         if op == borg_proto::DELTA_OP_APPEND_TEXT {
-            // L0 TurnStateChanged(Completed/Failed/Cancelled) can arrive before trailing L1 deltas;
-            // never re-arm the spinner once the turn has already terminated.
-            active := self.turn_active() || (self.turn_state == tui_widgets::TURN_IDLE);
+            // L0 TurnStateChanged(Completed/Failed/Cancelled) can arrive before trailing L1 deltas
+            // for the same turn; ignore trailing deltas on ended blocks, but always re-arm on new blocks.
+            active := self.can_adopt_live_activity(id);
             mut bg_tool := false;
             match self.model.find_block(id) {
                 Some(i) => {
@@ -8225,7 +8374,7 @@ impl AppController {
                     self.model.items.push(it);
                 }
             }
-            if active && !bg_tool && (self.turn_state == tui_widgets::TURN_IDLE) {
+            if active && !bg_tool && !self.turn_active() {
                 self.set_turn(self.turn_id, tui_widgets::TURN_RUNNING);
             }
             if active {
@@ -8237,26 +8386,26 @@ impl AppController {
                 rb := d.block();
                 live_thinking := (rb.which() == borg_proto::RENDER_BLOCK_WHICH_THINKING) && !rb.thinking().collapsed() && !rb.thinking().has_duration_ms();
                 self.apply_block(&rb, id, self.wall_ms());
-                active := self.turn_active() || (self.turn_state == tui_widgets::TURN_IDLE);
+                active := self.can_adopt_live_activity(id);
                 match self.model.find_block(id) {
                     Some(i) => {
                         if live_thinking && active {
                             self.model.items[i].streaming = true;
                             self.model.items[i].touch();
-                            if self.turn_state == tui_widgets::TURN_IDLE {
+                            if !self.turn_active() {
                                 self.set_turn(self.turn_id, tui_widgets::TURN_RUNNING);
                             }
                             self.state.set_streaming(true);
                         } else if (self.model.items[i].kind == .Assistant) && active {
                             self.model.items[i].streaming = true;
                             self.model.items[i].touch();
-                            if self.turn_state == tui_widgets::TURN_IDLE {
+                            if !self.turn_active() {
                                 self.set_turn(self.turn_id, tui_widgets::TURN_RUNNING);
                             }
                             self.state.set_streaming(true);
                         } else if self.model.items[i].is_running() {
                             fg_running := AppController::is_foreground_running_tool(&self.model.items[i]);
-                            if fg_running && (self.turn_state == tui_widgets::TURN_IDLE) {
+                            if fg_running && !self.turn_active() {
                                 self.set_turn(self.turn_id, tui_widgets::TURN_RUNNING);
                             }
                             self.state.set_streaming(true);
@@ -8271,7 +8420,7 @@ impl AppController {
                     self.model.items[i].status = d.tool_status().u16();
                     self.model.items[i].touch();
                     fg_running := AppController::is_foreground_running_tool(&self.model.items[i]);
-                    if fg_running && (self.turn_state == tui_widgets::TURN_IDLE) {
+                    if fg_running && !self.turn_active() && self.can_adopt_live_activity(id) {
                         self.set_turn(self.turn_id, tui_widgets::TURN_RUNNING);
                     }
                     self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
@@ -8318,12 +8467,30 @@ impl AppController {
     }
 
     pub fn set_turn(&mut self, turn_id: u64, state: u16) {
+        now_active := is_active_turn_state(state);
+        if !now_active && (turn_id != 0) && (self.turn_id != 0) && (turn_id < self.turn_id) {
+            return;
+        }
         was := self.turn_active();
         if turn_id != 0 {
             self.turn_id = turn_id;
         }
         self.turn_state = state;
-        now_active := self.turn_active();
+        if now_active {
+            self.ended_turn_id = 0;
+        } else {
+            self.ended_turn_id = self.turn_id;
+            hi := self.highest_block_id();
+            if hi > self.ended_block_id {
+                self.ended_block_id = hi;
+            }
+        }
+        for k in self.model.sessions.len() {
+            if self.model.sessions[k].session_id == self.session_id {
+                self.model.sessions[k].state = state;
+                break;
+            }
+        }
         self.model.turn_active = now_active;
         if now_active && !was {
             self.model.turn_started_ms = self.now_ms;

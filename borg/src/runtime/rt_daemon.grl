@@ -1088,7 +1088,8 @@ struct QueuedPrompt {
     blobs: string[],
     emit_blocks: bool,
     is_team: bool,
-    team_msg_id: string
+    team_msg_id: string,
+    user_direct: bool
 }
 
 struct BgShell {
@@ -1259,10 +1260,17 @@ struct PendingMcpCell {
     run: tool_codemode::EvalRun
 }
 
+struct PendingMcpInput {
+    name: string,
+    raw_input: string
+}
+
 struct Turn {
     active: bool,
     id: u64,
     phase: u8,
+    // True when this turn was initiated directly by a human prompt (not spawn_agent / team_message).
+    user_direct: bool,
     stream: prov_router::TurnStream[],
     family: prov_router::Family,
     text_block: u64,
@@ -1294,6 +1302,8 @@ struct Turn {
     running_cell: BgCell[],
     // Live tool-call cards emitted by an ACP agent during this turn.
     acp_tools: AcpToolBlock[],
+    // Recent `agent_mcp.call` inputs buffered if MCP call arrives just before ACP's `tool_call` frame.
+    pending_mcp_inputs: PendingMcpInput[],
     // A preemptive ACP steer deferred until the currently executing ACP tool finishes.
     acp_steer_after_tool: bool,
     // Non-blocking ACP startup state machine (`ACP_STAGE_*`) and pending prompt payload.
@@ -1328,6 +1338,7 @@ fn idle_turn() -> Turn {
         active: false,
         id: 0,
         phase: PH_IDLE,
+        user_direct: false,
         stream: prov_router::TurnStream[],
         family: .Anthropic,
         text_block: 0,
@@ -1351,6 +1362,7 @@ fn idle_turn() -> Turn {
         running_shell: BgShell[],
         running_cell: BgCell[],
         acp_tools: AcpToolBlock[],
+        pending_mcp_inputs: PendingMcpInput[],
         acp_steer_after_tool: false,
         acp_stage: ACP_STAGE_NONE,
         acp_stage_deadline_ms: 0,
@@ -5175,20 +5187,21 @@ impl Daemon {
             ready_blobs = self.emit_blob_blocks(si, turn, blobs);
             pass_emit = false;
         }
-        is_team := (team_msg_id.len() > 0) || (code == b"peer_message");
+        is_team := (team_msg_id.len() > 0) || (code == b"peer_message") || (code == b"team_message");
+        is_user_direct := (code == b"user_prompt") && !is_team;
         if self.sessions[si].turn.active {
             if steer {
                 if preempt {
                     self.steer_turn_with_blobs(si, text, &ready_blobs, pass_emit);
                 } else {
-                    self.sessions[si].turn.pending_steers.push(QueuedPrompt { text: text.text(), blobs: ready_blobs, emit_blocks: pass_emit, is_team: is_team, team_msg_id: team_msg_id.text() });
+                    self.sessions[si].turn.pending_steers.push(QueuedPrompt { text: text.text(), blobs: ready_blobs, emit_blocks: pass_emit, is_team: is_team, team_msg_id: team_msg_id.text(), user_direct: is_user_direct });
                 }
             } else {
-                self.sessions[si].queue.push(QueuedPrompt { text: text.text(), blobs: ready_blobs, emit_blocks: pass_emit, is_team: is_team, team_msg_id: team_msg_id.text() });
+                self.sessions[si].queue.push(QueuedPrompt { text: text.text(), blobs: ready_blobs, emit_blocks: pass_emit, is_team: is_team, team_msg_id: team_msg_id.text(), user_direct: is_user_direct });
             }
             return;
         }
-        self.start_turn_with_blobs(si, text, &ready_blobs, pass_emit);
+        self.start_turn_with_blobs_direct(si, text, &ready_blobs, pass_emit, is_user_direct);
     }
 
     // Removes already-acknowledged team/peer messages from both the pending steer buffer and the
@@ -5437,6 +5450,10 @@ impl Daemon {
     }
 
     fn start_turn_with_blobs(&mut self, si: u64, text: &[u8], blobs: &string[], emit_blocks: bool) {
+        self.start_turn_with_blobs_direct(si, text, blobs, emit_blocks, false);
+    }
+
+    fn start_turn_with_blobs_direct(&mut self, si: u64, text: &[u8], blobs: &string[], emit_blocks: bool, user_direct: bool) {
         self.cancel_warm(si);
         self.sessions[si].cache.last_user_activity_ms = mono_ms();
         self.sessions[si].cache.warm_inhibited = false;
@@ -5445,6 +5462,7 @@ impl Daemon {
         self.sessions[si].turn = idle_turn();
         self.sessions[si].turn.active = true;
         self.sessions[si].turn.id = id;
+        self.sessions[si].turn.user_direct = user_direct;
         self.sessions[si].interrupted_by_parent = false;
         self.sessions[si].last_text = "".to_string();
         self.sessions[si].undo.begin_turn_capture();
@@ -6639,7 +6657,7 @@ impl Daemon {
             self.save_session_prefs(si);
             self.set_state(si, borg_proto::TURN_STATE_IDLE, b"");
             if let Some(next) = self.pop_next_queued_turn(si) {
-                self.start_turn_with_blobs(si, next.text.bytes(), &next.blobs, next.emit_blocks);
+                self.start_turn_with_blobs_direct(si, next.text.bytes(), &next.blobs, next.emit_blocks, next.user_direct);
             }
         }
     }
@@ -7369,7 +7387,7 @@ impl Daemon {
         self.sessions[si].cache.last_user_activity_ms = mono_ms();
         if state != borg_proto::TURN_STATE_CANCELLED {
             if let Some(next) = self.pop_next_queued_turn(si) {
-                self.start_turn_with_blobs(si, next.text.bytes(), &next.blobs, next.emit_blocks);
+                self.start_turn_with_blobs_direct(si, next.text.bytes(), &next.blobs, next.emit_blocks, next.user_direct);
             } else if (state == borg_proto::TURN_STATE_COMPLETED) && self.settings.compaction.after_answer && !self.is_acp(si) {
                 self.maybe_start_compaction(si, false, false, false);
             }
@@ -7445,7 +7463,7 @@ impl Daemon {
         if !any {
             return None;
         }
-        Some(QueuedPrompt { text: combined, blobs: blobs, emit_blocks: emit_any, is_team: false, team_msg_id: "".to_string() })
+        Some(QueuedPrompt { text: combined, blobs: blobs, emit_blocks: emit_any, is_team: false, team_msg_id: "".to_string(), user_direct: true })
     }
 
     // Drains all human (`!is_team`) pending messages from `pending_steers` followed by `queue`,
@@ -7485,7 +7503,7 @@ impl Daemon {
         if !any {
             return None;
         }
-        Some(QueuedPrompt { text: combined, blobs: blobs, emit_blocks: emit_any, is_team: false, team_msg_id: "".to_string() })
+        Some(QueuedPrompt { text: combined, blobs: blobs, emit_blocks: emit_any, is_team: false, team_msg_id: "".to_string(), user_direct: true })
     }
 
     pub fn cancel_turn(&mut self, si: u64, why: &[u8]) -> bool {
@@ -7504,7 +7522,7 @@ impl Daemon {
         self.cancel_mcp_cells_for(si, why);
         if !self.sessions[si].turn.active {
             if let Some(next) = pending_human {
-                self.start_turn_with_blobs(si, next.text.bytes(), &next.blobs, next.emit_blocks);
+                self.start_turn_with_blobs_direct(si, next.text.bytes(), &next.blobs, next.emit_blocks, next.user_direct);
                 return true;
             }
             return false;
@@ -7521,7 +7539,7 @@ impl Daemon {
             self.sessions[si].turn.phase = PH_IDLE;
             self.set_state(si, borg_proto::TURN_STATE_CANCELLED, notice_why);
             if let Some(next) = pending_human {
-                self.start_turn_with_blobs(si, next.text.bytes(), &next.blobs, next.emit_blocks);
+                self.start_turn_with_blobs_direct(si, next.text.bytes(), &next.blobs, next.emit_blocks, next.user_direct);
             }
             return true;
         }
@@ -7597,7 +7615,7 @@ impl Daemon {
         }
         self.complete_turn(si, borg_proto::TURN_STATE_CANCELLED, notice_why);
         if let Some(next) = pending_human {
-            self.start_turn_with_blobs(si, next.text.bytes(), &next.blobs, next.emit_blocks);
+            self.start_turn_with_blobs_direct(si, next.text.bytes(), &next.blobs, next.emit_blocks, next.user_direct);
         }
         if want_warm_acp {
             self.defer_warm_acp(&warm_cwd, warm_full);
@@ -7742,7 +7760,7 @@ impl Daemon {
         for b in blobs { all_blobs.push(b.bytes().text()); }
         turn := self.sessions[si].turn.id;
         if (self.sessions[si].turn.phase == PH_ACP) || (self.is_acp(si) && (self.sessions[si].turn.phase == PH_APPROVAL)) {
-            self.sessions[si].turn.pending_steers.push(QueuedPrompt { text: combined, blobs: all_blobs, emit_blocks: emit_any, is_team: false, team_msg_id: "".to_string() });
+            self.sessions[si].turn.pending_steers.push(QueuedPrompt { text: combined, blobs: all_blobs, emit_blocks: emit_any, is_team: false, team_msg_id: "".to_string(), user_direct: true });
             if (self.sessions[si].acp.len() == 0) || (self.sessions[si].turn.phase == PH_APPROVAL) || (self.sessions[si].turn.acp_stage != ACP_STAGE_PROMPTED) || self.has_running_acp_tool(si) {
                 // Never cancel an actively executing or pending ACP action on steer; deliver once
                 // the tool/turn finishes cleanly (explicit Esc/cancel_turn drops the ACP process).
@@ -7762,7 +7780,7 @@ impl Daemon {
         }
         ph := self.sessions[si].turn.phase;
         if ph == PH_COMPACT {
-            self.sessions[si].turn.pending_steers.push(QueuedPrompt { text: combined, blobs: all_blobs, emit_blocks: emit_any, is_team: false, team_msg_id: "".to_string() });
+            self.sessions[si].turn.pending_steers.push(QueuedPrompt { text: combined, blobs: all_blobs, emit_blocks: emit_any, is_team: false, team_msg_id: "".to_string(), user_direct: true });
             return;
         }
         if ph == PH_STREAM {
@@ -10335,6 +10353,11 @@ impl Daemon {
             self.sessions[si].interrupted_by_parent = false;
             return;
         }
+        // Never wake or inject a team message into the parent thread when the user directly
+        // cancelled this subagent (parent isn't waiting in wait_agent) or chatted with it directly.
+        if (state == borg_proto::TURN_STATE_CANCELLED) || self.sessions[si].turn.user_direct {
+            return;
+        }
         parent := self.sessions[si].parent.copy();
         pi := self.find_session(&parent) ?? return;
         path := self.sessions[si].agent.bytes().text();
@@ -12259,8 +12282,48 @@ impl Daemon {
         }
     }
 
-    fn on_acp_tool_row(&mut self, si: u64, row: prov_acp::ToolRow) {
-        low_nm := row.name.bytes().to_lower();
+    // Attaches exact tool name + JSON arguments from `agent_mcp.call` onto the matching open
+    // ACP tool card (Antigravity ACP emits `MCP Tool runtime_exec` with empty `rawInput`).
+    pub fn enrich_acp_mcp_tool(&mut self, si: u64, name: &[u8], raw_args: &[u8]) {
+        if !self.sessions[si].turn.active {
+            return;
+        }
+        low_target := name.to_lower();
+        cwd_bytes := self.sessions[si].cwd.bytes().copy();
+        mut idx: u64? = None;
+        mut k := self.sessions[si].turn.acp_tools.len();
+        while k > 0 {
+            k -= 1;
+            at := &self.sessions[si].turn.acp_tools[k];
+            if at.terminal || (at.raw_input.len() > 0) {
+                continue;
+            }
+            if acp_tool_matches_mcp_name(at, &low_target) {
+                idx = Some(k);
+                break;
+            }
+        }
+        if let Some(i) = idx {
+            self.sessions[si].turn.acp_tools[i].raw_name = name.text();
+            self.sessions[si].turn.acp_tools[i].raw_input = raw_args.text();
+            bid := self.sessions[si].turn.acp_tools[i].block_id;
+            cid := self.sessions[si].turn.acp_tools[i].call_id.bytes().text();
+            (eff_name, summ, inp, outp, ec) := format_acp_tool_block(&cwd_bytes, &self.sessions[si].turn.acp_tools[i], borg_proto::TOOL_STATUS_RUNNING);
+            self.sessions[si].turn.acp_tools[i].summary = summ.bytes().text();
+            self.sessions[si].turn.acp_tools[i].input_preview = inp.bytes().text();
+            self.sessions[si].turn.acp_tools[i].output_preview = outp.bytes().text();
+            card := make_tool_card(cid.bytes(), eff_name.bytes(), borg_proto::TOOL_STATUS_RUNNING, summ.bytes(), inp.bytes(), outp.bytes(), ec, None);
+            self.block_replace(si, bid, card);
+            return;
+        }
+        if self.sessions[si].turn.pending_mcp_inputs.len() >= 16 {
+            self.sessions[si].turn.pending_mcp_inputs.remove(0);
+        }
+        self.sessions[si].turn.pending_mcp_inputs.push(PendingMcpInput { name: name.text(), raw_input: raw_args.text() });
+    }
+
+    pub fn on_acp_tool_row(&mut self, si: u64, row: prov_acp::ToolRow) {
+        low_nm := acp_effective_mcp_name(row.name.bytes(), row.title.bytes(), row.raw_input.bytes());
         if (low_nm == b"send_user_message") || low_nm.ends_with(b"__send_user_message") {
             return;
         }
@@ -12379,6 +12442,19 @@ impl Daemon {
             output_preview: "".to_string(),
             terminal: terminal
         };
+        if at.raw_input.len() == 0 {
+            mut pi: u64 = 0;
+            while pi < self.sessions[si].turn.pending_mcp_inputs.len() {
+                cand := self.sessions[si].turn.pending_mcp_inputs[pi].name.bytes().to_lower();
+                if acp_tool_matches_mcp_name(&at, &cand) {
+                    pm := self.sessions[si].turn.pending_mcp_inputs.remove(pi);
+                    at.raw_name = pm.name;
+                    at.raw_input = pm.raw_input;
+                    break;
+                }
+                pi += 1;
+            }
+        }
         (eff_name, summ, inp, outp, ec) := format_acp_tool_block(&cwd_bytes, &at, status);
         at.summary = summ.bytes().text();
         at.input_preview = inp.bytes().text();
@@ -12685,9 +12761,13 @@ impl Daemon {
             self.conns[i].conn.send(reply.bytes());
             return;
         }
+        mcp_name := jget_str(params, b"name");
+        raw_args_json := json::to_text(&args_v);
+        self.enrich_acp_mcp_tool(si, if mcp_name.len() > 0 { mcp_name.bytes() } else { b"runtime_exec" }, raw_args_json.bytes());
         if ra.say.bytes().trim().len() > 0 {
             turn := self.sessions[si].turn.id;
-            self.commit_new(si, turn, Block::Notice(borg_types::NoticeBlock { level: borg_proto::NoticeLevel(borg_proto::NOTICE_LEVEL_INFO), text: ra.say.bytes().text(), code: "user_notice".to_string() }));
+            meta := self.assistant_meta(si);
+            self.commit_new(si, turn, Block::Markdown(borg_types::MarkdownBlock { text: ra.say.bytes().text(), meta: meta }));
         }
         fam := tool_codemode::worker_family(ra.runtime.bytes()).to_string();
         (w0, temp, tnote) := self.take_code_worker(si, ra.runtime.bytes());
@@ -13077,6 +13157,9 @@ impl Daemon {
                 None => jobj(json::Member[])
             };
             args_text := json::to_text(&args_v);
+            if name != SEND_USER_MESSAGE_TOOL {
+                self.enrich_acp_mcp_tool(si, name.bytes(), args_text.bytes());
+            }
             call := prov_types::ToolCall { index: 0, id: f"mcp-{mono_ms()}", name: name.bytes().text(), arguments: args_text };
             res := self.execute_mcp_bridge_tool(si, &call, &args_v);
             return jobj(json::Member[
@@ -17589,14 +17672,70 @@ fn is_image_path(path: &[u8]) -> bool {
         || low.ends_with(b".tif") || low.ends_with(b".tiff")
 }
 
+fn strip_mcp_tool_prefix(s: &[u8]) -> u8[] {
+    mut low := s.trim().to_lower();
+    if low.starts_with(b"mcp tool ") && (low.len() > 9) {
+        t := low[9..low.len()].trim().copy();
+        low = t;
+    }
+    if low.starts_with(b"mcp__borg_agent__") && (low.len() > 17) {
+        t := low[17..low.len()].copy();
+        low = t;
+    } else if low.starts_with(b"borg_agent__") && (low.len() > 12) {
+        t := low[12..low.len()].copy();
+        low = t;
+    } else if low.starts_with(b"borg_agent.") && (low.len() > 11) {
+        t := low[11..low.len()].copy();
+        low = t;
+    }
+    low
+}
+
+fn acp_effective_mcp_name(name: &[u8], title: &[u8], raw_input: &[u8]) -> u8[] {
+    if name.trim().len() > 0 {
+        return strip_mcp_tool_prefix(name);
+    }
+    tlow := title.trim().to_lower();
+    if tlow.starts_with(b"mcp tool ") && (tlow.len() > 9) {
+        return strip_mcp_tool_prefix(&tlow[9..tlow.len()]);
+    }
+    if raw_input.len() > 0 {
+        if let Some(v) = prov_types::parse_json(raw_input) {
+            tn := first_json_str(&v, &["ToolName", "tool_name", "name"]);
+            if tn.len() > 0 {
+                return strip_mcp_tool_prefix(tn.bytes());
+            }
+        }
+    }
+    u8[]
+}
+
+fn acp_tool_matches_mcp_name(at: &AcpToolBlock, target_low: &[u8]) -> bool {
+    eff := acp_effective_mcp_name(at.raw_name.bytes(), at.title.bytes(), at.raw_input.bytes());
+    if eff.len() == 0 {
+        return false;
+    }
+    if eff == target_low {
+        return true;
+    }
+    if ((eff == b"runtime_exec") || (eff == b"python")) && ((target_low == b"runtime_exec") || (target_low == b"python")) {
+        return true;
+    }
+    false
+}
+
 fn format_acp_tool_block(cwd: &[u8], at: &AcpToolBlock, status: u16) -> (string, string, string, string, i32?) {
     terminal := status != borg_proto::TOOL_STATUS_RUNNING;
     raw_kind := at.tool_name.bytes().to_lower();
-    mut raw_nm := at.raw_name.bytes().to_lower();
-    if raw_nm.starts_with(b"mcp__borg_agent__") && (raw_nm.len() > 17) {
-        raw_nm = raw_nm[17..raw_nm.len()].copy();
-    }
-    args := if at.raw_input.len() > 0 { prov_types::parse_json(at.raw_input.bytes()) ?? jobj(json::Member[]) } else { jobj(json::Member[]) };
+    mut raw_nm := acp_effective_mcp_name(at.raw_name.bytes(), at.title.bytes(), at.raw_input.bytes());
+    raw_parsed := if at.raw_input.len() > 0 { prov_types::parse_json(at.raw_input.bytes()) ?? jobj(json::Member[]) } else { jobj(json::Member[]) };
+    args := match raw_parsed.get(b"Arguments") {
+        Some(inner) => prov_types::json_clone(inner),
+        None => match raw_parsed.get(b"arguments") {
+            Some(inner) => if raw_parsed.get(b"ToolName").is_some() || raw_parsed.get(b"ServerName").is_some() { prov_types::json_clone(inner) } else { prov_types::json_clone(&raw_parsed) },
+            None => prov_types::json_clone(&raw_parsed)
+        }
+    };
     out_text := if at.content_text.len() > 0 { at.content_text.bytes().text() } else { at.raw_output.bytes().text() };
     is_read := (raw_kind == b"read") || (raw_nm == b"read_file") || (raw_nm == b"view_file") || (raw_nm == b"read");
     is_search := (raw_kind == b"search") || (raw_nm == b"search_files") || (raw_nm == b"grep") || (raw_nm == b"grep_search") || (raw_nm == b"find_by_name") || (raw_nm == b"glob");
@@ -17614,6 +17753,8 @@ fn format_acp_tool_block(cwd: &[u8], at: &AcpToolBlock, status: u16) -> (string,
         (start_detail, start_inp) := tool_start_view(cwd, &raw_nm, &args, at.raw_input.bytes());
         if start_detail.len() > 0 {
             detail = start_detail;
+        } else if detail.bytes().to_lower().starts_with(b"mcp tool ") {
+            detail = "".to_string();
         }
         inp = start_inp;
     } else if is_read {

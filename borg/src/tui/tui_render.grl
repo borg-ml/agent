@@ -659,6 +659,33 @@ pub fn tool_lifecycle_label(name: &[u8], complete: bool) -> u8[] {
         "Check" | "Checked" | "Checking" => { run_form = "Checking"; done_form = "Checked"; },
         "Build" | "Built" | "Building" => { run_form = "Building"; done_form = "Built"; },
         "Test" | "Tested" | "Testing" => { run_form = "Testing"; done_form = "Tested"; },
+        "Audit" | "Audited" | "Auditing" => { run_form = "Auditing"; done_form = "Audited"; },
+        "Verify" | "Verified" | "Verifying" => { run_form = "Verifying"; done_form = "Verified"; },
+        "Patch" | "Patched" | "Patching" => { run_form = "Patching"; done_form = "Patched"; },
+        "Fix" | "Fixed" | "Fixing" => { run_form = "Fixing"; done_form = "Fixed"; },
+        "Wire" | "Wired" | "Wiring" => { run_form = "Wiring"; done_form = "Wired"; },
+        "Resolve" | "Resolved" | "Resolving" => { run_form = "Resolving"; done_form = "Resolved"; },
+        "Merge" | "Merged" | "Merging" => { run_form = "Merging"; done_form = "Merged"; },
+        "Locate" | "Located" | "Locating" => { run_form = "Locating"; done_form = "Located"; },
+        "Summarize" | "Summarized" | "Summarizing" => { run_form = "Summarizing"; done_form = "Summarized"; },
+        "Trace" | "Traced" | "Tracing" => { run_form = "Tracing"; done_form = "Traced"; },
+        "Compare" | "Compared" | "Comparing" => { run_form = "Comparing"; done_form = "Compared"; },
+        "Queue" | "Queued" | "Queuing" => { run_form = "Queuing"; done_form = "Queued"; },
+        "Abort" | "Aborted" | "Aborting" => { run_form = "Aborting"; done_form = "Aborted"; },
+        "Kill" | "Killed" | "Killing" => { run_form = "Killing"; done_form = "Killed"; },
+        "Trim" | "Trimmed" | "Trimming" => { run_form = "Trimming"; done_form = "Trimmed"; },
+        "Correct" | "Corrected" | "Correcting" => { run_form = "Correcting"; done_form = "Corrected"; },
+        "Launch" | "Launched" | "Launching" => { run_form = "Launching"; done_form = "Launched"; },
+        "Copy" | "Copied" | "Copying" => { run_form = "Copying"; done_form = "Copied"; },
+        "Print" | "Printed" | "Printing" => { run_form = "Printing"; done_form = "Printed"; },
+        "Add" | "Added" | "Adding" => { run_form = "Adding"; done_form = "Added"; },
+        "Restore" | "Restored" | "Restoring" => { run_form = "Restoring"; done_form = "Restored"; },
+        "Analyze" | "Analyzed" | "Analyzing" => { run_form = "Analyzing"; done_form = "Analyzed"; },
+        "Query" | "Queried" | "Querying" => { run_form = "Querying"; done_form = "Queried"; },
+        "Dump" | "Dumped" | "Dumping" => { run_form = "Dumping"; done_form = "Dumped"; },
+        "Extract" | "Extracted" | "Extracting" => { run_form = "Extracting"; done_form = "Extracted"; },
+        "Sync" | "Synced" | "Syncing" => { run_form = "Syncing"; done_form = "Synced"; },
+        "Start" | "Started" | "Starting" => { run_form = "Starting"; done_form = "Started"; },
         "Create" | "Created" | "Creating" => { run_form = "Creating"; done_form = "Created"; },
         "Delete" | "Deleted" | "Deleting" => { run_form = "Deleting"; done_form = "Deleted"; },
         "Remove" | "Removed" | "Removing" => { run_form = "Removing"; done_form = "Removed"; },
@@ -1390,7 +1417,12 @@ fn verb_summary(entries: &RenderEntry[], a: u64, b: u64) -> u8[] {
             tool_lifecycle_label(&entries[k].tool.name, complete)
         };
         if n.ends_with("…") {
-            n = n[0..n.len() - 3].copy();
+            t := n[0..n.len() - 3].copy();
+            n = t;
+        }
+        if tui_term::text_width(&n) > 32 {
+            t := truncate_cells(&n, 32);
+            n = t;
         }
         mut seen := false;
         for x in &names {

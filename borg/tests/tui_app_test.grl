@@ -3486,6 +3486,66 @@ fn waiting_state_sharp_images_and_hover_overlay(st: &mut Stats) {
     check(st, "closing full modal restores Kitty placements", kapp.kitty_drawn && out_restore.find("a=p,i=").is_some());
 }
 
+fn ready_desync_action_labels_and_click_copy_regressions(st: &mut Stats) {
+    // 1. After TURN_CANCELLED, switching to a subagent and back while /root gets
+    //    TurnStateChanged(RUNNING) unfocused MUST show `running` (never stuck on `ready`),
+    //    and SessionSummary / settings.get must also promote out of TURN_CANCELLED.
+    mut app := scenario(100, 30);
+    root_sid := u8[1; 16];
+    sub_sid := u8[2; 16];
+    app.session_id = root_sid.copy();
+    app.root_session_id = root_sid.copy();
+    app.model.header.sync = .Live;
+    app.model.team.push(tui_widgets::TeamRow::basic(sub_sid.copy(), "/root/leaf-look".bytes().copy(), "claude-fable-5-2".bytes().copy(), tui_widgets::TURN_RUNNING, "running".bytes().copy()));
+    frame(&mut app, 1000);
+    app.ingest(&turn_event(&root_sid, tui_widgets::TURN_CANCELLED));
+    frame(&mut app, 1100);
+    check(st, "cancelled turn settles to inactive", !app.turn_active() && (app.turn_state == tui_widgets::TURN_CANCELLED));
+    // Focus subagent, then /root transitions to RUNNING while unfocused.
+    app.focus_subagent(&sub_sid);
+    app.ingest(&turn_event(&root_sid, tui_widgets::TURN_RUNNING));
+    app.focus_host();
+    frame(&mut app, 1200);
+    sy := app.model.layout.status_y.u64();
+    check(st, "switching back after unfocused TurnStateChanged(RUNNING) restores running (not ready)", app.turn_active() && (row(&app, sy).find("running").is_some()) && (row(&app, sy).find("ready").is_none()));
+    // Also verify SessionSummary(RUNNING) and settings.get(turn_active: true) promote out of TURN_CANCELLED.
+    app.ingest(&turn_event(&root_sid, tui_widgets::TURN_CANCELLED));
+    app.ingest(&summary_event(&root_sid, "root", tui_widgets::TURN_RUNNING));
+    check(st, "SessionSummary(RUNNING) promotes out of TURN_CANCELLED", app.turn_active() && (app.turn_state == tui_widgets::TURN_RUNNING));
+    app.ingest(&turn_event(&root_sid, tui_widgets::TURN_CANCELLED));
+    app.call_rpc("settings.get", "{}");
+    answer(&mut app, "settings.get", "{\"model\":\"claude-fable-5-2\",\"turn_active\":true,\"turn_state\":2,\"turn_id\":999}");
+    check(st, "settings.get(turn_active:true) promotes out of TURN_CANCELLED", app.turn_active() && (app.turn_state == tui_widgets::TURN_RUNNING));
+
+    // 2. runtime_exec with `action` renders what is actually being done (not `Ran Python`),
+    //    and historical `execute` + `MCP Tool runtime_exec` unwraps cleanly (not `MCP Tool runtime_exec`).
+    mut lbl := scenario(100, 28);
+    lbl.session_id = root_sid.copy();
+    lbl.model.header.sync = .Live;
+    mut t1 := tui_widgets::Item::tool(901, "runtime_exec", "stop orphaned engine", tui_render::TOOL_SUCCEEDED);
+    t1.input = "print('stopping')".bytes().copy();
+    mut t2 := tui_widgets::Item::tool(902, "execute", "MCP Tool runtime_exec", tui_render::TOOL_SUCCEEDED);
+    t2.input = "borg.exec(\"git status --short\")".bytes().copy();
+    lbl.model.items.push(t1);
+    lbl.model.items.push(t2);
+    lbl.model.run_views.push(tui_widgets::RunUi { block_id: 901, expanded: true, scroll: 0, follow: true });
+    frame(&mut lbl, 2000);
+    check(st, "runtime_exec action renders actual action verb instead of Ran Python", find_row(&lbl, "Stopped orphaned engine").is_some() && find_row(&lbl, "Ran Python").is_none());
+    check(st, "legacy execute MCP Tool runtime_exec unwraps borg.exec command", find_row(&lbl, "git status --short").is_some() && find_row(&lbl, "MCP Tool runtime_exec").is_none());
+
+    // 3. Single-clicking a message copies its raw markdown text to clipboard.
+    mut cp := scenario(90, 24);
+    cp.session_id = root_sid.copy();
+    cp.model.header.sync = .Live;
+    cp.model.items.push(tui_widgets::Item::message(.Assistant, 910, "Exact **markdown** body"));
+    frame(&mut cp, 3000);
+    cp.clipboard.clear();
+    cp.now_ms = 3100;
+    my := find_row(&cp, "Exact markdown body") ?? 0;
+    click(&mut cp, 6, my);
+    check(st, "single click on assistant message copies raw markdown", (cp.clipboard == osc("Exact **markdown** body")) && cp.model.notice_copy);
+}
+
 fn main() -> u64 {
     mut st := Stats { passed: 0, failed: 0 };
     launch_88x56(&mut st);
@@ -3526,6 +3586,7 @@ fn main() -> u64 {
     hover_subagent_scroll_and_meta_regressions(&mut st);
     incremental_render_hover_and_async_git_perf(&mut st);
     waiting_state_sharp_images_and_hover_overlay(&mut st);
+    ready_desync_action_labels_and_click_copy_regressions(&mut st);
     println(f"tui_app_test: {st.passed} passed, {st.failed} failed");
     if st.failed != 0 {
         return 1;
