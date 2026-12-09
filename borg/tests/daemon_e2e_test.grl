@@ -1837,7 +1837,7 @@ fn test_images_and_background_steer(t: &mut Tally) {
     spin(&mut c, &mut d, 150);
     img_mid := count_image_refs(&c);
     check(t, d.session_busy(si) && (img_mid == img_before + 1), "img_bg: 2nd image ImageRef preview committed immediately while first turn is still running");
-    bg_res := d.background_foreground_action(si, 0);
+    bg_res := d.background_foreground_action(si, 0, b"action_menu");
     bg_ok := match bg_res {
         v: json::Value => contains(json::to_text(&v).bytes(), b"\"backgrounded\":true"),
         e: rt_daemon::DaemonError => false
@@ -1847,6 +1847,8 @@ fn test_images_and_background_steer(t: &mut Tally) {
     check(t, spin_until_idle(&mut c, &mut d, si, 10000), "img_bg: turn and queued 2nd image turn complete after explicit background");
     img_after := count_image_refs(&c);
     check(t, img_after == img_mid, "img_bg: queued 2nd image turn did not emit a duplicate ImageRef");
+    req_log3 := fs::read(f"{root}/requests.jsonl".bytes()) ?? u8[];
+    check(t, contains(&req_log3, b"Command moved to background by Send to background in the TUI's right-click action menu") && !contains(&req_log3, b"by the user"), "img_bg: the background note names the client action that moved it");
     check(t, contains(json::to_text(&d.settings_json(Some(si))).bytes(), b"\"turn_active\":false"), "img_bg: settings_json reports turn_active=false once turn finishes");
     deadline = now() + 5000;
     while (!fs::exists(marker_file.bytes()) || contains(json::to_text(&d.settings_json(Some(si))).bytes(), b"\"shells_count\":1")) && (now() < deadline) {

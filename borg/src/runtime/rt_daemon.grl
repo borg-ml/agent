@@ -7671,7 +7671,13 @@ impl Daemon {
 
     // Moves the session's active foreground shell or Python cell to the background without
     // killing it, returning a `running_in_background` result to the agent so the turn keeps going.
-    pub fn background_foreground_action(&mut self, si: u64, block_id: u64) -> DaemonError!json::Value {
+    // `source` names the client action that asked ("slash_command", "action_menu") for the note.
+    pub fn background_foreground_action(&mut self, si: u64, block_id: u64, source: &[u8]) -> DaemonError!json::Value {
+        who := match source {
+            "slash_command" => "the /background command in the TUI",
+            "action_menu" => "Send to background in the TUI's right-click action menu (preselected there: Enter or 1 accepts it)",
+            _ => "a client's shells.background request (the TUI's /background command or its right-click action menu)"
+        };
         if !self.sessions[si].turn.active {
             return derr(b"no running foreground action to background");
         }
@@ -7680,7 +7686,7 @@ impl Daemon {
             if (block_id != 0) && (self.sessions[si].turn.running_shell[0].block_id != block_id) {
                 return derr(b"that action is not the active foreground command");
             }
-            (_, bid, sh_id) := self.background_running_shell(si, b"Command moved to background by the user while it keeps running.");
+            (_, bid, sh_id) := self.background_running_shell(si, f"Command moved to background by {who} while it keeps running.".bytes());
             self.sessions[si].turn.call_index += 1;
             self.sessions[si].turn.phase = PH_TOOLS;
             return jobj(json::Member[
@@ -7694,7 +7700,7 @@ impl Daemon {
             if (block_id != 0) && (self.sessions[si].turn.running_cell[0].block_id != block_id) {
                 return derr(b"that action is not the active foreground Python cell");
             }
-            (_, bid, cell_id) := self.background_running_cell(si, b"Python cell moved to background by the user while it keeps running.");
+            (_, bid, cell_id) := self.background_running_cell(si, f"Python cell moved to background by {who} while it keeps running.".bytes());
             self.sessions[si].turn.call_index += 1;
             self.sessions[si].turn.phase = PH_TOOLS;
             return jobj(json::Member[
@@ -10824,7 +10830,7 @@ impl Daemon {
         }
         if method == b"shells.background" {
             bid := jget_u64(params, b"block_id", 0);
-            return self.background_foreground_action(si, bid);
+            return self.background_foreground_action(si, bid, jget_str(params, b"source").bytes());
         }
         return derr(b"unknown method");
     }

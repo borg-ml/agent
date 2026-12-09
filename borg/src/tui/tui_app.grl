@@ -3570,7 +3570,7 @@ impl AppController {
         } else if (cmd == "/team") || (cmd == "/broadcast") {
             self.team_command(&arg);
         } else if (cmd == "/background") || (cmd == "/bg") {
-            self.background_action(0);
+            self.background_action(0, "slash_command");
         } else if (cmd == "/interrupt") || (cmd == "/stop") {
             if self.turn_active() {
                 self.cancel_turn();
@@ -4266,11 +4266,12 @@ impl AppController {
         return !it.text.starts_with("[background]") && it.text.find("Running in background").is_none();
     }
 
-    pub fn background_action(&mut self, block_id: u64) {
+    // `source` tells borgd which action asked, for the note the agent gets.
+    pub fn background_action(&mut self, block_id: u64, source: &str) {
         if !self.require_session() {
             return;
         }
-        mut params := json::Member[];
+        mut params := json::Member[jm("source", js(source.bytes()))];
         if block_id != 0 {
             params.push(jm("block_id", jn(block_id)));
         }
@@ -4439,7 +4440,7 @@ impl AppController {
             };
             if id == "background" {
                 bid := self.model.items[i].block_id;
-                self.background_action(bid);
+                self.background_action(bid, "action_menu");
             } else if id == "copy" {
                 self.copy_item(i);
             } else if id == "toggle" {

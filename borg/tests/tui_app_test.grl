@@ -2246,11 +2246,11 @@ fn og_parity_and_image_upload(st: &mut Stats) {
     fg_app.handle_event(mouse(.Down, .Right, 8, r_fg.u16()));
     check(st, "right-clicking a running tool offers Send to background first", picker_is(&fg_app, .EntryActions) && match &fg_app.model.picker { Some(p) => p.selected_id() == "background", None => false });
     type_str(&mut fg_app, "\r");
-    check(st, "accepting Send to background calls shells.background for that block", (count_calls(&fg_app, "shells.background") == 1) && (param(&fg_app, "shells.background", "block_id") == "77"));
+    check(st, "accepting Send to background calls shells.background for that block", (count_calls(&fg_app, "shells.background") == 1) && (param(&fg_app, "shells.background", "block_id") == "77") && (param(&fg_app, "shells.background", "source") == "action_menu"));
     answer(&mut fg_app, "shells.background", "{\"backgrounded\":true,\"id\":\"sh-1\",\"block_id\":77,\"shells\":{\"shells\":[{\"id\":\"sh-1\",\"label\":\"sleep 30\",\"block_id\":77,\"started_ms\":1000,\"running\":true}]}}");
     check(st, "shells.background reply updates shells_count and notices user", (fg_app.model.shells_count == 1) && (fg_app.model.notice == "Moved action to background"));
     fg_app.run_slash("/background");
-    check(st, "/background calls shells.background", count_calls(&fg_app, "shells.background") == 2);
+    check(st, "/background calls shells.background", (count_calls(&fg_app, "shells.background") == 2) && (param(&fg_app, "shells.background", "source") == "slash_command"));
 
     // Right-clicking a run header whose run contains a running foreground tool also offers Send to background.
     mut run_app := connected_app(100, 48);
