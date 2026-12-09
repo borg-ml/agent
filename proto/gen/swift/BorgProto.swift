@@ -1039,8 +1039,9 @@ public enum Desc {
         FieldDesc(kind: 3, flags: 0, disc: 10, slot: 0, minLen: 0, maxLen: 0, fixedLen: 0, maxCount: 0, enumCount: 0, sub: Desc.extensionWidget),
         FieldDesc(kind: 3, flags: 0, disc: 11, slot: 0, minLen: 0, maxLen: 0, fixedLen: 0, maxCount: 0, enumCount: 0, sub: Desc.systemNotice),
     ])
-    public static let markdown = StructDesc(name: "Markdown", dataWords: 0, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [
+    public static let markdown = StructDesc(name: "Markdown", dataWords: 0, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [
         FieldDesc(kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 60000, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
+        FieldDesc(kind: 1, flags: 1, disc: 65535, slot: 1, minLen: 0, maxLen: 128, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
     ])
     public static let thinking = StructDesc(name: "Thinking", dataWords: 1, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [
         FieldDesc(kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 60000, fixedLen: 0, maxCount: 0, enumCount: 0, sub: nil),
@@ -1463,7 +1464,7 @@ public struct RenderBlockBuilder: ProtoStructBuilder {
     public init(_ s: StructBuilder) { _s = s }
     public func initMarkdown() throws -> MarkdownBuilder {
         try _s.setU16(0, 0)
-        return MarkdownBuilder(try _s.initStruct(0, 0, 1))
+        return MarkdownBuilder(try _s.initStruct(0, 0, 2))
     }
     public func initThinking() throws -> ThinkingBuilder {
         try _s.setU16(0, 1)
@@ -1518,6 +1519,9 @@ public struct Markdown: ProtoStruct {
     public var hasText: Bool { _s.has(0) }
     public var text: String { _s.text(0) }
     public var textBytes: Data { _s.textBytes(0) }
+    public var hasMeta: Bool { _s.has(1) }
+    public var meta: String { _s.text(1) }
+    public var metaBytes: Data { _s.textBytes(1) }
 }
 
 public struct MarkdownBuilder: ProtoStructBuilder {
@@ -1529,6 +1533,14 @@ public struct MarkdownBuilder: ProtoStructBuilder {
     }
     @discardableResult public func setText(_ v: Data) throws -> MarkdownBuilder {
         try _s.setText(0, bytes: v)
+        return self
+    }
+    @discardableResult public func setMeta(_ v: String) throws -> MarkdownBuilder {
+        try _s.setText(1, v)
+        return self
+    }
+    @discardableResult public func setMeta(_ v: Data) throws -> MarkdownBuilder {
+        try _s.setText(1, bytes: v)
         return self
     }
 }

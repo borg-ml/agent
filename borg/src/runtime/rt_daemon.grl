@@ -4241,10 +4241,12 @@ impl Daemon {
     fn block_append(&mut self, si: u64, block_id: u64, text: &[u8]) {
         bi := self.live_index(si, block_id) ?? return;
         mut next := "".to_string();
+        mut meta := "".to_string();
         mut thinking := false;
         match &self.sessions[si].blocks[bi].block {
-            .Markdown(t) => {
-                next = t.bytes().text();
+            .Markdown(m) => {
+                next = m.text.bytes().text();
+                meta = m.meta.bytes().text();
             },
             .Thinking(t) => {
                 next = t.text.bytes().text();
@@ -4256,7 +4258,7 @@ impl Daemon {
         if thinking {
             self.sessions[si].blocks[bi].block = Block::Thinking(borg_types::ThinkingBlock { text: next, collapsed: false, duration_ms: None });
         } else {
-            self.sessions[si].blocks[bi].block = Block::Markdown(next);
+            self.sessions[si].blocks[bi].block = Block::Markdown(borg_types::MarkdownBlock { text: next, meta: meta });
         }
         seq := self.next_seq(si);
         self.sessions[si].blocks[bi].last_seq = seq;
@@ -5764,6 +5766,35 @@ impl Daemon {
         self.sessions[si].effort.bytes().text()
     }
 
+    // Display metadata stamped onto assistant messages: model, effort, and non-standard priority tier.
+    fn assistant_meta(&self, si: u64) -> string {
+        s := &self.sessions[si];
+        mut out := s.model.bytes().trim().text();
+        eff := self.turn_effort(si);
+        eff_t := eff.bytes().trim();
+        if eff_t.len() > 0 {
+            if out.len() > 0 {
+                out.append(" ");
+            }
+            out.append(&eff_t.text());
+        }
+        (_, _, offers_fast, offers_ultrafast) := model_offers(s.provider.bytes(), s.model.bytes());
+        tier := if s.ultrafast && offers_ultrafast {
+            "ultrafast"
+        } else if (s.fast || s.ultrafast) && offers_fast {
+            "fast"
+        } else {
+            ""
+        };
+        if tier.len() > 0 {
+            if out.len() > 0 {
+                out.append(" ");
+            }
+            out.append(tier);
+        }
+        out
+    }
+
     // The HTTP request of the session's next step. Subscription credentials are refreshed first
     // when they are within their refresh skew; nothing falls back to an API key or another lane.
     fn claude_device_id_cached(&mut self, auth: &prov_auth::AuthManager) -> string {
@@ -6697,7 +6728,8 @@ impl Daemon {
                 turn := self.sessions[si].turn.id;
                 self.sessions[si].turn.text.append(&t);
                 if self.sessions[si].turn.text_block == 0 {
-                    id := self.block_open(si, turn, Block::Markdown(t.bytes().text()));
+                    meta := self.assistant_meta(si);
+                    id := self.block_open(si, turn, Block::Markdown(borg_types::MarkdownBlock { text: t.bytes().text(), meta: meta }));
                     self.sessions[si].turn.text_block = id;
                 } else {
                     id := self.sessions[si].turn.text_block;
@@ -16955,7 +16987,7 @@ fn format_acp_tool_block(cwd: &[u8], at: &AcpToolBlock, status: u16) -> (string,
 
 fn clone_block(b: &Block) -> Block {
     match b {
-        .Markdown(t) => Block::Markdown(t.bytes().text()),
+        .Markdown(m) => Block::Markdown(borg_types::MarkdownBlock { text: m.text.bytes().text(), meta: m.meta.bytes().text() }),
         .Thinking(t) => Block::Thinking(borg_types::ThinkingBlock { text: t.text.bytes().text(), collapsed: t.collapsed, duration_ms: opt_u32(&t.duration_ms) }),
         .ToolCall(c) => Block::ToolCall(borg_types::ToolCallBlock { call_id: c.call_id.bytes().text(), tool_name: c.tool_name.bytes().text(), status: c.status, summary: c.summary.bytes().text(), input_preview: c.input_preview.bytes().text(), output_preview: c.output_preview.bytes().text(), exit_code: opt_i32(&c.exit_code), duration_ms: opt_u32(&c.duration_ms) }),
         .ImageRef(im) => Block::ImageRef(borg_types::ImageRefBlock { blob_id: own(&im.blob_id), mime: im.mime.bytes().text(), width: im.width, height: im.height, byte_len: im.byte_len, alt: im.alt.bytes().text() }),

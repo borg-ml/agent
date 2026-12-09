@@ -461,7 +461,9 @@ pub fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms:
     w := rb.which();
     mut it := tui_widgets::Item::new(.Notice, block_id);
     if w == borg_proto::RENDER_BLOCK_WHICH_MARKDOWN {
-        it = tui_widgets::Item::message(.Assistant, block_id, rb.markdown().text_bytes());
+        md := rb.markdown();
+        it = tui_widgets::Item::message(.Assistant, block_id, md.text_bytes());
+        it.label = md.meta_bytes().copy();
     } else if w == borg_proto::RENDER_BLOCK_WHICH_THINKING {
         t := rb.thinking();
         it = tui_widgets::Item::new(.Thinking, block_id);
@@ -2579,8 +2581,8 @@ impl AppController {
         self.model.director_status.clear();
         self.model.director_session_id = session.copy();
         self.close_team_menu();
-        self.model.watch_menu_open = false;
-        self.model.shell_menu_open = false;
+        self.close_watch_menu();
+        self.close_shell_menu();
         self.subscribe = session.copy();
         self.focus_dirty = true;
         self.reset_view();
@@ -2625,8 +2627,8 @@ impl AppController {
         self.model.director_status.clear();
         self.model.director_session_id.clear();
         self.close_team_menu();
-        self.model.watch_menu_open = false;
-        self.model.shell_menu_open = false;
+        self.close_watch_menu();
+        self.close_shell_menu();
         self.subscribe.clear();
         self.focus_dirty = true;
         if cwd.len() != 0 {
@@ -2662,6 +2664,7 @@ impl AppController {
         self.model.turn_active = false;
         self.state.set_streaming(false);
         self.state.viewport.selection = None;
+        self.state.viewport.content_lines = 0;
         self.state.viewport.scroll = 0;
         self.state.viewport.follow_tail = true;
         self.last_kitty_key = 0;
@@ -2677,7 +2680,7 @@ impl AppController {
         self.model.team_rows.clear();
         self.model.team_inactive_expanded = false;
         self.model.team_scroll = 0;
-        self.model.team_selected = 0;
+        self.model.team_selected = tui_render::NO_INDEX;
         self.reset_thread_view();
     }
 
@@ -2742,6 +2745,7 @@ impl AppController {
         self.state.set_streaming(snap.turn_active);
         self.state.viewport.scroll = snap.scroll;
         self.state.viewport.follow_tail = snap.follow_tail;
+        self.model.preserve_bottom_scroll = true;
         if snap.model.len() != 0 {
             self.model.header.model = snap.model;
         }
@@ -2767,8 +2771,8 @@ impl AppController {
             self.root_session_id = self.session_id.copy();
         }
         self.close_team_menu();
-        self.model.watch_menu_open = false;
-        self.model.shell_menu_open = false;
+        self.close_watch_menu();
+        self.close_shell_menu();
         if self.session_id == target_sid {
             self.model.focused_subagent = subagent;
             self.model.focused_child_id = if subagent { target_sid.copy() } else { u8[] };
@@ -2804,23 +2808,24 @@ impl AppController {
             u8[]
         };
         self.reset_thread_view();
-        if !self.restore_saved_thread(target_sid) {
-            if subagent {
-                for t in &self.model.team {
-                    if t.id == target_sid {
-                        if t.model.len() != 0 {
-                            self.model.header.model = t.model.copy();
-                        }
-                        self.model.turn_active = t.is_working();
-                        self.turn_state = t.state;
-                        self.state.set_streaming(t.is_working());
-                        break;
+        restored := self.restore_saved_thread(target_sid);
+        if !restored && subagent {
+            for t in &self.model.team {
+                if t.id == target_sid {
+                    if t.model.len() != 0 {
+                        self.model.header.model = t.model.copy();
                     }
+                    self.model.turn_active = t.is_working();
+                    self.turn_state = t.state;
+                    self.state.set_streaming(t.is_working());
+                    break;
                 }
             }
-            if self.client != 0 {
-                self.hydrate(self.client);
-            }
+        }
+        // Always hydrate from client.db so blocks received while another thread was focused
+        // (including initial snapshots that finished after switching away) are never lost.
+        if self.client != 0 {
+            self.hydrate(self.client);
         }
         if self.client != 0 {
             params := self.session_params();
@@ -2876,22 +2881,85 @@ impl AppController {
         self.focus_host();
     }
 
+    fn clear_background_hover(&mut self) {
+        if (self.model.hovered_entry != tui_render::NO_INDEX) || (self.model.hovered_link != 0) || (self.model.hovered_run != tui_render::NO_INDEX) || self.model.scrollbar_hover {
+            self.model.hovered_entry = tui_render::NO_INDEX;
+            self.model.hovered_link = 0;
+            self.model.hovered_run = tui_render::NO_INDEX;
+            self.model.scrollbar_hover = false;
+            self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+        }
+        prev := self.state.hover;
+        is_bg := match prev {
+            .Entry(_) | .Link(_) | .RunHeader(_) | .Scrollbar | .StatusItem(_) | .Hint(_) | .Dictation => true,
+            _ => false
+        };
+        if is_bg {
+            self.state.hover = .None;
+            is_tip := match prev {
+                .StatusItem(_) | .Hint(_) | .Link(_) => true,
+                _ => false
+            };
+            self.state.dirty.mark(if is_tip { tui_state::DIRTY_FULL_REDRAW } else { tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_COMPOSER });
+        }
+    }
+
+    pub fn close_watch_menu(&mut self) {
+        mut changed := false;
+        if self.model.watch_menu_open {
+            self.model.watch_menu_open = false;
+            changed = true;
+        }
+        if self.model.watch_hover_row != tui_render::NO_INDEX {
+            self.model.watch_hover_row = tui_render::NO_INDEX;
+            changed = true;
+        }
+        self.model.watch_box = tui_state::Rect { x: 0, y: 0, w: 0, h: 0 };
+        if changed {
+            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+        }
+    }
+
+    pub fn close_shell_menu(&mut self) {
+        mut changed := false;
+        if self.model.shell_menu_open {
+            self.model.shell_menu_open = false;
+            changed = true;
+        }
+        if self.model.shell_hover_row != tui_render::NO_INDEX {
+            self.model.shell_hover_row = tui_render::NO_INDEX;
+            changed = true;
+        }
+        self.model.shell_box = tui_state::Rect { x: 0, y: 0, w: 0, h: 0 };
+        if changed {
+            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+        }
+    }
+
     pub fn open_team_drawer(&mut self, hover_only: bool) {
-        self.model.watch_menu_open = false;
-        self.model.shell_menu_open = false;
+        self.close_watch_menu();
+        self.close_shell_menu();
         self.model.team_rows = tui_widgets::build_visible_team_rows(&self.model);
-        if self.model.team_selected >= self.model.team_rows.len() {
-            self.model.team_selected = 0;
+        self.model.team_hover_row = tui_render::NO_INDEX;
+        self.model.team_selected = tui_render::NO_INDEX;
+        if (self.model.hovered_entry != tui_render::NO_INDEX) || (self.model.hovered_link != 0) || (self.model.hovered_run != tui_render::NO_INDEX) || self.model.scrollbar_hover {
+            self.model.hovered_entry = tui_render::NO_INDEX;
+            self.model.hovered_link = 0;
+            self.model.hovered_run = tui_render::NO_INDEX;
+            self.model.scrollbar_hover = false;
+            self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
         }
         if hover_only {
             self.model.team_hover_open = true;
             self.state.dirty.mark(tui_state::DIRTY_OVERLAY | tui_state::DIRTY_STATUS);
         } else {
+            self.clear_background_hover();
             self.model.team_hover_open = false;
             (tag, _) := tui_widgets::top_overlay(&self.state);
             if tag != 8 {
                 self.state.open_overlay(.TeamDrawer);
             }
+            self.state.dirty.mark(tui_state::DIRTY_OVERLAY | tui_state::DIRTY_STATUS);
         }
         if (self.client != 0) && (self.session_id.len() == 16) && !self.rpc_pending("team.roster") {
             params := self.session_params();
@@ -2909,6 +2977,8 @@ impl AppController {
             self.model.team_hover_row = tui_render::NO_INDEX;
             changed = true;
         }
+        self.model.team_selected = tui_render::NO_INDEX;
+        self.model.team_box = tui_state::Rect { x: 0, y: 0, w: 0, h: 0 };
         (tag, _) := tui_widgets::top_overlay(&self.state);
         if tag == 8 {
             self.state.close_overlay();
@@ -3017,7 +3087,12 @@ impl AppController {
             None => {}
         }
         self.model.team_rows = tui_widgets::build_visible_team_rows(&self.model);
-        self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_OVERLAY);
+        (ttag, _) := tui_widgets::top_overlay(&self.state);
+        if (ttag == 8) || self.model.team_hover_open {
+            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+        } else {
+            self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_OVERLAY);
+        }
     }
 
     fn apply_watchers_json(&mut self, v: &json::Value) {
@@ -3041,7 +3116,11 @@ impl AppController {
             None => {}
         }
         self.model.watches_count = self.model.watch_rows.len();
-        self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_OVERLAY);
+        if self.model.watch_menu_open {
+            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+        } else {
+            self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_OVERLAY);
+        }
     }
 
     fn apply_shells_json(&mut self, v: &json::Value) {
@@ -3066,7 +3145,11 @@ impl AppController {
             None => {}
         }
         self.model.shells_count = self.model.shell_rows.len();
-        self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_OVERLAY);
+        if self.model.shell_menu_open {
+            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+        } else {
+            self.state.dirty.mark(tui_state::DIRTY_STATUS | tui_state::DIRTY_OVERLAY);
+        }
     }
 
     fn resolve_team_target(&self, query: &[u8]) -> u8[]? {
@@ -3705,6 +3788,9 @@ impl AppController {
     // every other picker is a modal overlay.
     fn show_picker(&mut self, p: tui_chrome::PickerState) {
         popup := (p.kind == .SlashComplete) || (p.kind == .FileMention);
+        if !popup {
+            self.clear_background_hover();
+        }
         self.model.picker = Some(p);
         (tag, _) := tui_widgets::top_overlay(&self.state);
         if !popup && (tag != 4) {
@@ -4676,6 +4762,7 @@ impl AppController {
         // Settings, the sign-in view and the dictation setup take every key first (`q` included:
         // it types into their fields).
         if tag == 9 {
+            self.state.hover = .None;
             actions := self.model.settings.handle_key(&k, self.now_ms);
             self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
             self.settings_actions(actions);
@@ -4729,10 +4816,11 @@ impl AppController {
                 },
                 .Up => {
                     if self.model.team_rows.len() > 0 {
-                        if self.model.team_selected > 0 {
-                            self.model.team_selected -= 1;
-                        } else {
+                        self.model.team_hover_row = tui_render::NO_INDEX;
+                        if (self.model.team_selected == tui_render::NO_INDEX) || (self.model.team_selected == 0) || (self.model.team_selected >= self.model.team_rows.len()) {
                             self.model.team_selected = self.model.team_rows.len() - 1;
+                        } else {
+                            self.model.team_selected -= 1;
                         }
                         self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
                     }
@@ -4740,13 +4828,24 @@ impl AppController {
                 },
                 .Down => {
                     if self.model.team_rows.len() > 0 {
-                        self.model.team_selected = (self.model.team_selected + 1) % self.model.team_rows.len();
+                        self.model.team_hover_row = tui_render::NO_INDEX;
+                        if (self.model.team_selected == tui_render::NO_INDEX) || (self.model.team_selected >= self.model.team_rows.len()) {
+                            self.model.team_selected = 0;
+                        } else {
+                            self.model.team_selected = (self.model.team_selected + 1) % self.model.team_rows.len();
+                        }
                         self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
                     }
                     return;
                 },
                 .Enter => {
-                    sel := self.model.team_selected;
+                    sel := if self.model.team_hover_row != tui_render::NO_INDEX {
+                        self.model.team_hover_row
+                    } else if self.model.team_selected != tui_render::NO_INDEX {
+                        self.model.team_selected
+                    } else {
+                        0
+                    };
                     self.activate_team_row(sel);
                     return;
                 },
@@ -4770,9 +4869,8 @@ impl AppController {
             }
         }
         if (self.model.watch_menu_open || self.model.shell_menu_open) && (k.code == tui_term::KeyCode::Esc) {
-            self.model.watch_menu_open = false;
-            self.model.shell_menu_open = false;
-            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+            self.close_watch_menu();
+            self.close_shell_menu();
             return;
         }
         if (tag != 0) && (tag != 8) {
@@ -4983,7 +5081,13 @@ impl AppController {
                     }
                 }
             },
-            .PageUp => { self.state.scroll_up(SCROLL_KEY_LINES); },
+            .PageUp => {
+                if (self.older_blocks.len() != 0) && (self.state.viewport.scroll + SCROLL_KEY_LINES >= self.state.viewport.max_scroll()) {
+                    self.load_older_history_page(HISTORY_PAGE_BLOCKS);
+                    self.state.viewport.follow_tail = false;
+                }
+                self.state.scroll_up(SCROLL_KEY_LINES);
+            },
             .PageDown => { self.state.scroll_down(SCROLL_KEY_LINES); },
             .F(n) => {
                 if n == 3 {
@@ -5374,8 +5478,7 @@ impl AppController {
         self.state.open_overlay(.DictationSetup);
     }
 
-    fn dictation_setup_key(&mut self, k: &tui_term::KeyEvent) {
-        r := self.model.dictation_setup.handle_key(k);
+    fn apply_dictation_setup_result(&mut self, r: tui_state::DictationSetupResult) {
         self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
         match r {
             .Pending => {},
@@ -5394,6 +5497,12 @@ impl AppController {
                 }
             }
         }
+    }
+
+    fn dictation_setup_key(&mut self, k: &tui_term::KeyEvent) {
+        self.state.hover = .None;
+        r := self.model.dictation_setup.handle_key(k);
+        self.apply_dictation_setup_result(r);
     }
 
     fn apply_dictation(&mut self, d: &json::Value) {
@@ -6518,7 +6627,13 @@ impl AppController {
             before := self.state.viewport.scroll;
             self.state.scroll_up(lines.u64());
             if self.state.viewport.scroll == before {
-                self.wheel.cancel();
+                if self.older_blocks.len() != 0 {
+                    self.load_older_history_page(HISTORY_PAGE_BLOCKS);
+                    self.state.viewport.follow_tail = false;
+                    changed = true;
+                } else {
+                    self.wheel.cancel();
+                }
             } else {
                 changed = true;
             }
@@ -6531,14 +6646,28 @@ impl AppController {
                 changed = true;
             }
         }
-        if changed && (self.gesture == Gesture::Selecting) {
-            self.model.first_visible = self.state.viewport.first_visible_line();
-            p := self.point_at(self.pointer_x, self.pointer_y);
-            match &mut self.state.viewport.selection {
-                Some(sel) => { sel.extend_to(p); },
-                None => {}
+        if changed {
+            if self.gesture == Gesture::Selecting {
+                self.model.first_visible = self.state.viewport.first_visible_line();
+                p := self.point_at(self.pointer_x, self.pointer_y);
+                match &mut self.state.viewport.selection {
+                    Some(sel) => { sel.extend_to(p); },
+                    None => {}
+                }
+                self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
+            } else if (self.model.hovered_entry != tui_render::NO_INDEX) || (self.model.hovered_link != 0) || (self.model.hovered_run != tui_render::NO_INDEX) {
+                was_link := self.model.hovered_link != 0;
+                self.model.hovered_entry = tui_render::NO_INDEX;
+                self.model.hovered_link = 0;
+                self.model.hovered_run = tui_render::NO_INDEX;
+                match self.state.hover {
+                    .Entry(_) | .Link(_) | .RunHeader(_) => { self.state.hover = .None; },
+                    _ => {}
+                }
+                if was_link {
+                    self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+                }
             }
-            self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
         }
     }
 
@@ -6552,6 +6681,7 @@ impl AppController {
         mut watch_row := tui_render::NO_INDEX;
         mut shell_row := tui_render::NO_INDEX;
         mut over_agents_pill := false;
+        mut over_other_pill := false;
         match self.state.hover {
             .Entry(e) => { entry = e; },
             .Link(id) => { link = id; },
@@ -6562,6 +6692,8 @@ impl AppController {
             .StatusItem(k) => {
                 if tui_widgets::pill_kind(k) == .Agents {
                     over_agents_pill = true;
+                } else {
+                    over_other_pill = true;
                 }
             },
             _ => {}
@@ -6575,7 +6707,8 @@ impl AppController {
         if (team_row != self.model.team_hover_row) || (watch_row != self.model.watch_hover_row) || (shell_row != self.model.shell_hover_row) {
             self.model.team_hover_row = team_row;
             if team_row != tui_render::NO_INDEX {
-                self.model.team_selected = team_row;
+                // Mouse hover takes visual focus cleanly without leaving keyboard selection stuck.
+                self.model.team_selected = tui_render::NO_INDEX;
             }
             self.model.watch_hover_row = watch_row;
             self.model.shell_hover_row = shell_row;
@@ -6585,11 +6718,16 @@ impl AppController {
         if (tag == 0) && (self.model.team.len() != 0) && over_agents_pill && !self.model.team_hover_open {
             self.open_team_drawer(true);
         } else if self.model.team_hover_open && (tag != 8) {
-            in_box := rect_contains(self.model.team_box, self.pointer_x, self.pointer_y);
-            if !over_agents_pill && !in_box && (team_row == tui_render::NO_INDEX) {
-                self.model.team_hover_open = false;
-                self.model.team_hover_row = tui_render::NO_INDEX;
-                self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+            tb := self.model.team_box;
+            if tb.w != 0 {
+                in_box := rect_contains(tb, self.pointer_x, self.pointer_y);
+                in_bridge := !over_other_pill && (self.pointer_y == self.model.layout.status_y) && (self.pointer_x >= tb.x) && (self.pointer_x < tb.x + tb.w);
+                if !over_agents_pill && !in_box && !in_bridge && (team_row == tui_render::NO_INDEX) {
+                    self.model.team_hover_open = false;
+                    self.model.team_hover_row = tui_render::NO_INDEX;
+                    self.model.team_box = tui_state::Rect { x: 0, y: 0, w: 0, h: 0 };
+                    self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+                }
             }
         }
     }
@@ -6643,7 +6781,7 @@ impl AppController {
             // The settings screen: hover, wheel and clicks on its own hit regions.
             match m.kind {
                 .Moved => { self.state.pointer_at(m.x, m.y); },
-                .Down | .ScrollUp | .ScrollDown => {
+                .Down => {
                     hit: u32? = match self.state.viewport.hit_test(m.x, m.y) {
                         .Settings(i) => Some(i),
                         _ => None
@@ -6652,11 +6790,35 @@ impl AppController {
                     self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
                     self.settings_actions(actions);
                 },
+                .ScrollUp | .ScrollDown => {
+                    self.state.hover = .None;
+                    actions := self.model.settings.handle_mouse(&m, None, self.now_ms);
+                    self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+                    self.settings_actions(actions);
+                },
                 _ => {}
             }
             return;
         }
-        if (tag == 10) || (tag == 11) {
+        if tag == 10 {
+            return;
+        }
+        if tag == 11 {
+            match m.kind {
+                .Moved => { self.state.pointer_at(m.x, m.y); },
+                .Down => {
+                    if m.button == .Left {
+                        match self.state.viewport.hit_test(m.x, m.y) {
+                            .DictationRow(i) => {
+                                r := self.model.dictation_setup.choose(i.u64());
+                                self.apply_dictation_setup_result(r);
+                            },
+                            _ => {}
+                        }
+                    }
+                },
+                _ => {}
+            }
             return;
         }
         if tag == 12 {
@@ -6670,20 +6832,62 @@ impl AppController {
             self.picker_mouse(&m, true);
             return;
         }
-        if (tag == 1) || (tag == 7) {
+        if tag == 1 {
+            match m.kind {
+                .Moved => { self.state.pointer_at(m.x, m.y); },
+                .Down => {
+                    if m.button == .Left {
+                        match self.state.viewport.hit_test(m.x, m.y) {
+                            .ApprovalBtn(b) => {
+                                if b == 0 {
+                                    self.decide(borg_proto::APPROVAL_DECISION_APPROVE_ONCE);
+                                } else if b == 1 {
+                                    self.decide(borg_proto::APPROVAL_DECISION_APPROVE_SESSION);
+                                } else if b == 2 {
+                                    self.decide(borg_proto::APPROVAL_DECISION_DENY);
+                                }
+                            },
+                            _ => {}
+                        }
+                    }
+                },
+                _ => {}
+            }
             return;
         }
-        // The slash and `@` popups take the pointer over their rows.
-        if self.model.popup_open() && self.over_picker(m.x, m.y) {
-            self.picker_mouse(&m, false);
+        if tag == 7 {
             return;
+        }
+        // The slash and `@` popups own the pointer over their whole panel; moving off clears hover.
+        if self.model.popup_open() {
+            if self.over_picker(m.x, m.y) {
+                self.clear_background_hover();
+                self.picker_mouse(&m, false);
+                return;
+            }
+            if m.kind == .Moved {
+                mut cleared_popup_hover := false;
+                match &mut self.model.picker {
+                    Some(p) => {
+                        if p.hovered.is_some() {
+                            p.hovered = None;
+                            cleared_popup_hover = true;
+                        }
+                    },
+                    None => {}
+                }
+                if cleared_popup_hover {
+                    self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+                }
+            }
         }
         match m.kind {
             .Moved => {
                 self.state.pointer_at(m.x, m.y);
                 self.sync_hover();
                 sb := self.model.scrollbar;
-                over := sb.visible && (m.x >= sb.x) && (m.y >= sb.thumb_y) && (m.y < sb.thumb_y + sb.thumb_h);
+                menu_open := (tag == 8) || self.model.team_hover_open || self.model.watch_menu_open || self.model.shell_menu_open || self.model.popup_open();
+                over := !menu_open && sb.visible && (m.x >= sb.x) && (m.y >= sb.thumb_y) && (m.y < sb.thumb_y + sb.thumb_h);
                 if over != self.model.scrollbar_hover {
                     self.model.scrollbar_hover = over;
                     self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
@@ -6692,12 +6896,23 @@ impl AppController {
             .ScrollUp | .ScrollDown => {
                 up := m.kind == .ScrollUp;
                 if ((tag == 8) || self.model.team_hover_open) && rect_contains(self.model.team_box, m.x, m.y) {
+                    cap := sub(self.model.team_box.h.u64(), 3).max(1);
+                    max_sc := sub(self.model.team_rows.len(), cap);
                     if up {
                         self.model.team_scroll = sub(self.model.team_scroll, 1);
-                    } else if self.model.team_scroll + 1 < self.model.team_rows.len() {
+                    } else if self.model.team_scroll < max_sc {
                         self.model.team_scroll += 1;
                     }
+                    tb := self.model.team_box;
+                    if (m.y >= tb.y + 2) && (m.y + 1 < tb.y + tb.h) && (m.x > tb.x) && (m.x + 1 < tb.x + tb.w) {
+                        new_idx := self.model.team_scroll + (m.y - (tb.y + 2)).u64();
+                        self.model.team_hover_row = if new_idx < self.model.team_rows.len() { new_idx } else { tui_render::NO_INDEX };
+                    } else {
+                        self.model.team_hover_row = tui_render::NO_INDEX;
+                    }
                     self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
+                } else if (self.model.watch_menu_open && rect_contains(self.model.watch_box, m.x, m.y)) || (self.model.shell_menu_open && rect_contains(self.model.shell_box, m.x, m.y)) {
+                    // Consume wheel inside Watchers/Shells popups so background transcript stays put.
                 } else if !self.scroll_run_at(m.x, m.y, up) {
                     self.wheel.queue(up, 1, self.model.layout.transcript_h.u64());
                     self.img_settle_ms = self.now_ms + IMAGE_SETTLE_MS;
@@ -6712,7 +6927,7 @@ impl AppController {
 
     fn over_picker(&self, x: u16, y: u16) -> bool {
         match &self.model.picker {
-            Some(p) => { return p.hit_test(x, y).is_some(); },
+            Some(p) => { return p.inside(x, y); },
             None => { return false; }
         }
     }
@@ -6759,12 +6974,10 @@ impl AppController {
             self.close_team_menu();
         }
         if self.model.watch_menu_open && !is_watch_hit && !(hit == tui_state::HoverTarget::StatusItem(tui_chrome::PillKind::Watches.u8())) && !rect_contains(self.model.watch_box, m.x, m.y) {
-            self.model.watch_menu_open = false;
-            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+            self.close_watch_menu();
         }
         if self.model.shell_menu_open && !is_shell_hit && !(hit == tui_state::HoverTarget::StatusItem(tui_chrome::PillKind::Shells.u8())) && !rect_contains(self.model.shell_box, m.x, m.y) {
-            self.model.shell_menu_open = false;
-            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+            self.close_shell_menu();
         }
         // Multi-click: within 400 ms on the same cell.
         now := self.now_ms;
@@ -6785,13 +6998,13 @@ impl AppController {
                 self.wheel.cancel();
                 self.gesture = .ThumbDrag(grab);
             },
+            .MenuBox => {},
             .TeamRow(r) => { self.activate_team_row(r.u64()); },
             .WatchRow(r) => {
                 idx := r.u64();
                 if idx < self.model.watch_rows.len() {
                     wid := self.model.watch_rows[idx].watch_id.copy();
-                    self.model.watch_menu_open = false;
-                    self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+                    self.close_watch_menu();
                     if self.require_session() {
                         self.rpc("watchers.stop", json::Member[jm("watch_id", js(&wid))]);
                     }
@@ -6802,7 +7015,7 @@ impl AppController {
                 if idx < self.model.shell_rows.len() {
                     bid := self.model.shell_rows[idx].block_id;
                     lbl := self.model.shell_rows[idx].label.copy();
-                    self.model.shell_menu_open = false;
+                    self.close_shell_menu();
                     mut opened := false;
                     for k in self.model.items.len() {
                         if (bid != 0) && (self.model.items[k].block_id == bid) {
@@ -7200,23 +7413,35 @@ impl AppController {
             .GitPush => { self.start_git_push(); },
             .GitPull => { self.start_git_pull(); },
             .Watches => {
-                self.model.shell_menu_open = false;
+                self.close_shell_menu();
                 self.close_team_menu();
-                self.model.watch_menu_open = !self.model.watch_menu_open;
-                self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
-                if self.model.watch_menu_open && (self.client != 0) && (self.session_id.len() == 16) {
-                    params := self.session_params();
-                    self.call_rpc("watchers.list", &params);
+                if self.model.watch_menu_open {
+                    self.close_watch_menu();
+                } else {
+                    self.clear_background_hover();
+                    self.model.watch_hover_row = tui_render::NO_INDEX;
+                    self.model.watch_menu_open = true;
+                    self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+                    if (self.client != 0) && (self.session_id.len() == 16) {
+                        params := self.session_params();
+                        self.call_rpc("watchers.list", &params);
+                    }
                 }
             },
             .Shells => {
-                self.model.watch_menu_open = false;
+                self.close_watch_menu();
                 self.close_team_menu();
-                self.model.shell_menu_open = !self.model.shell_menu_open;
-                self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
-                if self.model.shell_menu_open && (self.client != 0) && (self.session_id.len() == 16) {
-                    params := self.session_params();
-                    self.call_rpc("shells.list", &params);
+                if self.model.shell_menu_open {
+                    self.close_shell_menu();
+                } else {
+                    self.clear_background_hover();
+                    self.model.shell_hover_row = tui_render::NO_INDEX;
+                    self.model.shell_menu_open = true;
+                    self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+                    if (self.client != 0) && (self.session_id.len() == 16) {
+                        params := self.session_params();
+                        self.call_rpc("shells.list", &params);
+                    }
                 }
             },
             .Settings => { self.open_settings(false); },
@@ -7661,6 +7886,9 @@ impl AppController {
                 it.expanded = self.model.items[i].expanded;
                 if (it.at_ms == 0) && (self.model.items[i].at_ms != 0) {
                     it.at_ms = self.model.items[i].at_ms;
+                }
+                if (it.kind == .Assistant) && (it.label.len() == 0) && (self.model.items[i].label.len() != 0) {
+                    it.label = self.model.items[i].label.copy();
                 }
                 it.rev = self.model.items[i].rev + 1;
                 self.model.items[i] = it;
@@ -8250,13 +8478,48 @@ impl AppController {
             }
             self.older_blocks.push(CachedBlock { block_id: b.block_id, bytes: b.bytes.copy(), created_ms: b.created_ms });
         }
+        // Snapshot prior items so re-hydrating preserves user expand states, fallback timestamps,
+        // and any local optimistic items while rebuilding `items` strictly in `block_id` order.
+        prior := self.model.items.replace(tui_widgets::Item[]);
         self.batch_hydrating = true;
         mut n: u64 = 0;
         for i in split..total {
             self.apply_cached_block_at(&blocks[i].bytes, blocks[i].block_id, blocks[i].created_ms);
             n += 1;
         }
+        for old in &prior {
+            if old.block_id != 0 {
+                match self.model.find_block(old.block_id) {
+                    Some(j) => {
+                        self.model.items[j].expanded = old.expanded;
+                        if (self.model.items[j].at_ms == 0) && (old.at_ms != 0) {
+                            self.model.items[j].at_ms = old.at_ms;
+                        }
+                        if (self.model.items[j].kind == .Assistant) && (self.model.items[j].label.len() == 0) && (old.label.len() != 0) {
+                            self.model.items[j].label = old.label.copy();
+                        }
+                    },
+                    None => {}
+                }
+            }
+        }
+        // Keep any unmatched optimistic (block_id == 0) user prompt that has not been committed yet.
+        for old in prior {
+            if (old.block_id == 0) && (old.kind == .User) {
+                mut matched := false;
+                for cur in &self.model.items {
+                    if (cur.kind == .User) && (cur.text == old.text) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    self.model.items.push(old);
+                }
+            }
+        }
         self.batch_hydrating = false;
+        self.model.render_key = 0;
         self.reindex_checkpoints();
         self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
         for p in &older_prompts {
@@ -8444,6 +8707,23 @@ impl AppController {
         }
         start := out.len();
         tui_widgets::draw(&mut self.grid, &mut self.state, &mut self.model);
+        // After draw computes real rendered line count, keep paging older history if the tail
+        // collapsed shorter than one viewport (common on subagents with collapsed tool runs) or
+        // if a scrolled-up page didn't add enough rows to move away from the top edge.
+        (post_otag, _) := tui_widgets::top_overlay(&self.state);
+        mut extra_pages: u64 = 0;
+        while (post_otag != 9) && (post_otag != 10) && (self.older_blocks.len() != 0) && (extra_pages < 16) {
+            vh := self.model.layout.transcript_h.u64().max(12);
+            too_short := self.state.viewport.content_lines <= vh;
+            if !too_short && !self.should_load_older_history() {
+                break;
+            }
+            if self.load_older_history_page(HISTORY_PAGE_BLOCKS) == 0 {
+                break;
+            }
+            tui_widgets::draw(&mut self.grid, &mut self.state, &mut self.model);
+            extra_pages += 1;
+        }
         self.grid.render(out);
         if (out.len() != start) || img_redraw {
             self.img_dirty = false;

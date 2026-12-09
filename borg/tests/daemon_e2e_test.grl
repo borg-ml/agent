@@ -425,8 +425,8 @@ fn block_text(capnp: &[u8]) -> u8[] {
     m := borg_proto::RenderBlockCommit::decode(1, capnp) ?? return u8[];
     b := borg_types::Block::read(&m.block());
     match b {
-        .Markdown(t) => {
-            return t.bytes().copy();
+        .Markdown(m) => {
+            return m.text.bytes().copy();
         },
         .Notice(n) => {
             return n.text.bytes().copy();
@@ -758,8 +758,8 @@ fn delta_text(capnp: &[u8]) -> u8[] {
     }
     b := borg_types::Block::read(&m.block());
     match b {
-        .Markdown(t) => {
-            return t.bytes().copy();
+        .Markdown(m) => {
+            return m.text.bytes().copy();
         },
         _ => {
             return u8[];

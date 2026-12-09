@@ -122,8 +122,10 @@ function subagentView(n: P.SubagentNode): SubagentNodeView {
 export function renderBlockView(r: P.RenderBlock): RenderBlockView {
   const W = P.RenderBlockWhich;
   switch (r.which) {
-    case W.markdown:
-      return { kind: "markdown", text: r.markdown.text };
+    case W.markdown: {
+      const m = r.markdown;
+      return clean({ kind: "markdown", text: m.text, meta: optText(m.hasMeta, m.meta) }) as RenderBlockView;
+    }
     case W.thinking: {
       const t = r.thinking;
       return clean({ kind: "thinking", text: t.text, collapsed: t.collapsed, durationMs: t.hasDurationMs ? t.durationMs : undefined }) as RenderBlockView;

@@ -1023,9 +1023,9 @@ fn block_checks(t: &mut Tally) {
             None => { check(t, w == 12, "block kind: unknown variant is a placeholder"); }
         }
     }
-    md := commit_round_trip(t, &Block::Markdown("**hi**".to_string()), "block: markdown frame");
+    md := commit_round_trip(t, &Block::Markdown(borg_types::MarkdownBlock { text: "**hi**".to_string(), meta: "gpt-6.2-sol high ultrafast".to_string() }), "block: markdown frame");
     match md {
-        .Markdown(text) => { check(t, text == "**hi**", "block: markdown text"); },
+        .Markdown(mb) => { check(t, (mb.text == "**hi**") && (mb.meta == "gpt-6.2-sol high ultrafast"), "block: markdown text & meta"); },
         _ => { check(t, false, "block: markdown variant"); }
     }
     card := Block::ToolCall(ToolCallBlock {

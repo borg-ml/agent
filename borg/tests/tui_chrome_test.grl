@@ -166,8 +166,11 @@ fn palette(st: &mut Stats) {
         .Accept(i) => { check(st, "click accepts the row", i == target); },
         _ => { check(st, "click accepts the row", false); }
     }
+    p.handle_key(&key(.Down));
+    check(st, "keyboard navigation clears stale picker hover", p.hovered.is_none());
+    p.handle_mouse(&mouse(.Moved, hits[3].x + 5, hits[3].y));
     p.handle_mouse(&mouse(.ScrollDown, hits[0].x, hits[0].y));
-    check(st, "wheel scrolls the palette", p.scroll == 3);
+    check(st, "wheel scrolls the palette and clears stale hover", (p.scroll == 3) && p.hovered.is_none());
     p.set_filter("find");
     mut bg := tui_term::CellGrid::new(100, 30);
     tui_chrome::draw_picker(&mut bg, &mut p, 27, 100, 26, false);

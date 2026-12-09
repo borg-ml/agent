@@ -1447,7 +1447,7 @@ fn struct_desc(d: u64) -> StructDesc {
         return sd(1, 1, true, 0, 12);
     }
     if d == 1 {
-        return sd(0, 1, false, 0, 1);
+        return sd(0, 2, false, 0, 2);
     }
     if d == 2 {
         return sd(1, 1, false, 0, 1);
@@ -1683,6 +1683,9 @@ fn field_desc(d: u64, k: u64) -> FieldDesc {
     if d == 1 {
         if k == 0 {
             return fd(1, 0, 65535, 0, 0, 60000, 0, 0, 0, 0);
+        }
+        if k == 1 {
+            return fd(1, 1, 65535, 1, 0, 128, 0, 0, 0, 0);
         }
     }
     if d == 2 {
@@ -2721,7 +2724,7 @@ pub struct RenderBlockBuilder {
 impl RenderBlockBuilder {
     pub fn init_markdown(&self, b: &mut Builder) -> Status!MarkdownBuilder {
         self.s.set_u16(b, 0, 0)?;
-        c := self.s.init_struct(b, 0, 0, 1)?;
+        c := self.s.init_struct(b, 0, 0, 2)?;
         return MarkdownBuilder { s: c };
     }
     pub fn init_thinking(&self, b: &mut Builder) -> Status!ThinkingBuilder {
@@ -2796,6 +2799,15 @@ impl<a> Markdown<a> {
     pub fn text_bytes(&self) -> &a [u8] {
         return self.s.text_bytes(0);
     }
+    pub fn has_meta(&self) -> bool {
+        return self.s.has(1);
+    }
+    pub fn meta(&self) -> &a str {
+        return self.s.text(1);
+    }
+    pub fn meta_bytes(&self) -> &a [u8] {
+        return self.s.text_bytes(1);
+    }
 }
 
 pub struct MarkdownBuilder {
@@ -2805,6 +2817,9 @@ pub struct MarkdownBuilder {
 impl MarkdownBuilder {
     pub fn set_text(&self, b: &mut Builder, v: &[u8]) -> Status!() {
         return self.s.set_text(b, 0, v);
+    }
+    pub fn set_meta(&self, b: &mut Builder, v: &[u8]) -> Status!() {
+        return self.s.set_text(b, 1, v);
     }
 }
 

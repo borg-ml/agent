@@ -242,6 +242,26 @@ fn test_modal_and_file_write(st: &mut Stats) {
     modal.open_for(&meta, 7);
     check(st, "remembers format + sanitize", (modal.options.format == .Json) && modal.options.sanitize && (modal.filename == "session-fix-gemini-acp-steer.json"));
 
+    // Hovering a format pill highlights only that segment, and keyboard navigation clears hover.
+    tui_export::draw_export_modal(&mut g, &mut modal);
+    mut md_hit: tui_chrome::Rect? = None;
+    for h in &modal.hits {
+        if h.kind == .FormatMd {
+            md_hit = Some(h.rect);
+            break;
+        }
+    }
+    match md_hit {
+        Some(mr) => {
+            ev_hov := tui_term::MouseEvent { kind: .Moved, button: .None, x: mr.x + 1, y: mr.y, mods: 0 };
+            _ := tui_export::handle_mouse(&mut modal, &ev_hov);
+            check(st, "hovering Markdown format segment sets hovered_format", modal.hovered_format == 0);
+            _ := tui_export::handle_key(&mut modal, &tui_term::key(.Down, 0));
+            check(st, "keyboard nav clears stale export hover", (modal.hovered_focus == tui_export::NO_HIT) && (modal.hovered_action == tui_export::NO_HIT) && (modal.hovered_format == tui_export::NO_HIT));
+        },
+        None => { check(st, "FormatMd hit region exists", false); }
+    }
+
     // Click outside modal -> Cancel.
     tui_export::draw_export_modal(&mut g, &mut modal);
     ev_out := tui_term::MouseEvent { kind: .Down, button: .Left, x: 0, y: 0, mods: 0 };

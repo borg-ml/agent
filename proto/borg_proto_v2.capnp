@@ -220,6 +220,7 @@ struct RenderBlock {
 
 struct Markdown {
   text @0 :Text $maxLen(60000);
+  meta @1 :Text $optional $maxLen(128);
 }
 
 struct Thinking {

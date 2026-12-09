@@ -72,6 +72,7 @@ function dumpRenderBlock(r: P.RenderBlock): string {
 function dumpMarkdown(r: P.Markdown): string {
   const out: string[] = [];
   out.push(`"text":` + (r.hasText ? JSON.stringify(r.text) : "null"));
+  out.push(`"meta":` + (r.hasMeta ? JSON.stringify(r.meta) : "null"));
   return "{" + out.join(",") + "}";
 }
 function dumpThinking(r: P.Thinking): string {
@@ -1469,7 +1470,7 @@ const VECTORS: Vector[] = [
       }
       r.setCreatedAtMs(17293822570177263409n);
     },
-    json: "{\"sessionId\":\"567ba0c5ea0f34597ea3c8ed12375c81\",\"blockId\":17293822571673325914,\"seq\":17293822569530740704,\"turnId\":17293822571156146660,\"block\":{\"which\":0,\"markdown\":{\"text\":\"text ü✓🚀 #349\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822570177263409}",
+    json: "{\"sessionId\":\"567ba0c5ea0f34597ea3c8ed12375c81\",\"blockId\":17293822571673325914,\"seq\":17293822569530740704,\"turnId\":17293822571156146660,\"block\":{\"which\":0,\"markdown\":{\"text\":\"text ü✓🚀 #349\\n\\\"q\\\"\\\\\",\"meta\":null}},\"createdAtMs\":17293822570177263409}",
   },
   {
     name: "RenderBlockCommit.thinking",

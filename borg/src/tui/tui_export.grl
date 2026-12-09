@@ -149,6 +149,7 @@ pub struct ExportModalState {
     pub action_idx: u64,
     pub hovered_focus: u64,
     pub hovered_action: u64,
+    pub hovered_format: u64,
     pub panel_rect: tui_chrome::Rect,
     pub hits: ExportModalHit[],
     pub entry_count: u64,
@@ -167,6 +168,7 @@ impl ExportModalState {
             action_idx: ACTION_EXPORT,
             hovered_focus: NO_HIT,
             hovered_action: NO_HIT,
+            hovered_format: NO_HIT,
             panel_rect: tui_chrome::Rect { x: 0, y: 0, w: 0, h: 0 },
             hits: ExportModalHit[],
             entry_count: 0,
@@ -184,6 +186,7 @@ impl ExportModalState {
         self.action_idx = ACTION_EXPORT;
         self.hovered_focus = NO_HIT;
         self.hovered_action = NO_HIT;
+        self.hovered_format = NO_HIT;
         self.entry_count = entry_count;
         self.error = u8[];
     }
@@ -192,6 +195,7 @@ impl ExportModalState {
         self.open = false;
         self.hovered_focus = NO_HIT;
         self.hovered_action = NO_HIT;
+        self.hovered_format = NO_HIT;
         self.hits = ExportModalHit[];
         self.error = u8[];
     }
@@ -1499,6 +1503,9 @@ pub fn handle_key(st: &mut ExportModalState, ev: &tui_term::KeyEvent) -> ExportM
     match ev.code {
         .Esc => { return .Cancel; },
         .Up => {
+            st.hovered_focus = NO_HIT;
+            st.hovered_action = NO_HIT;
+            st.hovered_format = NO_HIT;
             if st.focus == 0 {
                 st.focus = FOCUS_COUNT - 1;
             } else {
@@ -1507,14 +1514,23 @@ pub fn handle_key(st: &mut ExportModalState, ev: &tui_term::KeyEvent) -> ExportM
             return .Redraw;
         },
         .Down => {
+            st.hovered_focus = NO_HIT;
+            st.hovered_action = NO_HIT;
+            st.hovered_format = NO_HIT;
             st.focus = (st.focus + 1) % FOCUS_COUNT;
             return .Redraw;
         },
         .Tab => {
+            st.hovered_focus = NO_HIT;
+            st.hovered_action = NO_HIT;
+            st.hovered_format = NO_HIT;
             st.focus = (st.focus + 1) % FOCUS_COUNT;
             return .Redraw;
         },
         .BackTab => {
+            st.hovered_focus = NO_HIT;
+            st.hovered_action = NO_HIT;
+            st.hovered_format = NO_HIT;
             if st.focus == 0 {
                 st.focus = FOCUS_COUNT - 1;
             } else {
@@ -1523,6 +1539,9 @@ pub fn handle_key(st: &mut ExportModalState, ev: &tui_term::KeyEvent) -> ExportM
             return .Redraw;
         },
         .Left => {
+            st.hovered_focus = NO_HIT;
+            st.hovered_action = NO_HIT;
+            st.hovered_format = NO_HIT;
             if st.focus == FOCUS_FILENAME {
                 nc := prev_utf8_boundary(&st.filename, st.filename_cursor); st.filename_cursor = nc;
                 return .Redraw;
@@ -1543,6 +1562,9 @@ pub fn handle_key(st: &mut ExportModalState, ev: &tui_term::KeyEvent) -> ExportM
             return .Redraw;
         },
         .Right => {
+            st.hovered_focus = NO_HIT;
+            st.hovered_action = NO_HIT;
+            st.hovered_format = NO_HIT;
             if st.focus == FOCUS_FILENAME {
                 nc := next_utf8_boundary(&st.filename, st.filename_cursor); st.filename_cursor = nc;
                 return .Redraw;
@@ -1642,10 +1664,16 @@ pub fn handle_key(st: &mut ExportModalState, ev: &tui_term::KeyEvent) -> ExportM
                 return .Cancel;
             }
             if (cp == 106) || (cp == 74) {
+                st.hovered_focus = NO_HIT;
+                st.hovered_action = NO_HIT;
+                st.hovered_format = NO_HIT;
                 st.focus = (st.focus + 1) % FOCUS_COUNT;
                 return .Redraw;
             }
             if (cp == 107) || (cp == 75) {
+                st.hovered_focus = NO_HIT;
+                st.hovered_action = NO_HIT;
+                st.hovered_format = NO_HIT;
                 if st.focus == 0 {
                     st.focus = FOCUS_COUNT - 1;
                 } else {
@@ -1667,21 +1695,23 @@ pub fn handle_mouse(st: &mut ExportModalState, ev: &tui_term::MouseEvent) -> Exp
         .Moved => {
             mut hf := NO_HIT;
             mut ha := NO_HIT;
+            mut hfmt := NO_HIT;
             for i in st.hits.len() {
                 h := &st.hits[i];
                 if rect_contains(h.rect, ev.x, ev.y) {
                     match h.kind {
                         .Row => { hf = h.index; },
-                        .FormatMd => { hf = FOCUS_FORMAT; },
-                        .FormatJson => { hf = FOCUS_FORMAT; },
+                        .FormatMd => { hf = FOCUS_FORMAT; hfmt = 0; },
+                        .FormatJson => { hf = FOCUS_FORMAT; hfmt = 1; },
                         .Action => { ha = h.index; }
                     }
                     break;
                 }
             }
-            if (hf != st.hovered_focus) || (ha != st.hovered_action) {
+            if (hf != st.hovered_focus) || (ha != st.hovered_action) || (hfmt != st.hovered_format) {
                 st.hovered_focus = hf;
                 st.hovered_action = ha;
+                st.hovered_format = hfmt;
                 return .Redraw;
             }
             return .Idle;
@@ -1908,8 +1938,14 @@ pub fn draw_export_modal(grid: &mut tui_term::CellGrid, st_modal: &mut ExportMod
         mut js_st := st(tui_term::GRAY, tui_term::SETTINGS_SEGMENT, 0);
         if is_md {
             md_st = st(tui_term::BLACK, tui_term::BORG_ORANGE, tui_term::ATTR_BOLD);
+            if st_modal.hovered_format == 1 {
+                js_st = st(tui_term::WHITE, tui_term::SETTINGS_SEGMENT_HOVER, 0);
+            }
         } else {
             js_st = st(tui_term::BLACK, tui_term::BORG_ORANGE, tui_term::ATTR_BOLD);
+            if st_modal.hovered_format == 0 {
+                md_st = st(tui_term::WHITE, tui_term::SETTINGS_SEGMENT_HOVER, 0);
+            }
         }
         md_x := cx;
         cx = grid.put_text(md_x.u16(), ry.u16(), max_x, md_lbl, md_st).u64();

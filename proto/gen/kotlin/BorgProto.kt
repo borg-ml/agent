@@ -1076,7 +1076,7 @@ class StructListBuilder<T>(val list: ListBuilder, private val wrap: (StructBuild
 
 object Desc {
     val D_RenderBlock: StructDesc = StructDesc("RenderBlock", 1, 1, true, 0)
-    val D_Markdown: StructDesc = StructDesc("Markdown", 0, 1, false, 0)
+    val D_Markdown: StructDesc = StructDesc("Markdown", 0, 2, false, 0)
     val D_Thinking: StructDesc = StructDesc("Thinking", 1, 1, false, 0)
     val D_ToolCallCard: StructDesc = StructDesc("ToolCallCard", 2, 5, false, 0)
     val D_DiffHunk: StructDesc = StructDesc("DiffHunk", 2, 3, false, 0)
@@ -1158,6 +1158,7 @@ object Desc {
         )
         D_Markdown.fields = arrayOf(
             FieldDesc(1, 0, 65535, 0, 0, 60000, 0, 0, 0, null),
+            FieldDesc(1, 1, 65535, 1, 0, 128, 0, 0, 0, null),
         )
         D_Thinking.fields = arrayOf(
             FieldDesc(1, 0, 65535, 0, 0, 60000, 0, 0, 0, null),
@@ -1562,7 +1563,7 @@ class RenderBlock(val _s: StructReader) {
 class RenderBlockBuilder(val _s: StructBuilder) {
     fun initMarkdown(): MarkdownBuilder {
         _s.setU16(0, 0)
-        return MarkdownBuilder(_s.initStruct(0, 0, 1))
+        return MarkdownBuilder(_s.initStruct(0, 0, 2))
     }
     fun initThinking(): ThinkingBuilder {
         _s.setU16(0, 1)
@@ -1615,6 +1616,9 @@ class Markdown(val _s: StructReader) {
     val hasText: Boolean get() = _s.has(0)
     val text: String get() = _s.text(0)
     val textBytes: ByteBuffer get() = _s.textBytes(0)
+    val hasMeta: Boolean get() = _s.has(1)
+    val meta: String get() = _s.text(1)
+    val metaBytes: ByteBuffer get() = _s.textBytes(1)
 }
 
 class MarkdownBuilder(val _s: StructBuilder) {
@@ -1624,6 +1628,14 @@ class MarkdownBuilder(val _s: StructBuilder) {
     }
     fun setText(v: ByteArray): MarkdownBuilder {
         _s.setText(0, v)
+        return this
+    }
+    fun setMeta(v: String): MarkdownBuilder {
+        _s.setText(1, v)
+        return this
+    }
+    fun setMeta(v: ByteArray): MarkdownBuilder {
+        _s.setText(1, v)
         return this
     }
 }

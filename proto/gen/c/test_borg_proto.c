@@ -210,6 +210,8 @@ static void dump_markdown(Out *o, BorgMarkdown r) {
     put(o, "{");
     put(o, "\"text\":");
     if (borg_markdown_has_text(r)) put_text(o, borg_markdown_text(r)); else put(o, "null");
+    put(o, ",\"meta\":");
+    if (borg_markdown_has_meta(r)) put_text(o, borg_markdown_meta(r)); else put(o, "null");
     put(o, "}");
 }
 static void dump_thinking(Out *o, BorgThinking r) {
@@ -1939,7 +1941,7 @@ static const Vector VECTORS[] = {
     {"SearchResults", 81, build_48,
      "{\"requestId\":\"e90e33587da2c7ec11365b80a5caef14\",\"hits\":[{\"sessionId\":\"abd0f51a3f6489aed3f81d42678cb1d6\",\"title\":\"title \303\274\342\234\223\360\237\232\200 #894\\n\\\"q\\\"\\\\\",\"snippet\":\"snippet \303\274\342\234\223\360\237\232\200 #897\\n\\\"q\\\"\\\\\",\"updatedAtMs\":17293822570739086960,\"score\":3024116104},{\"sessionId\":\"769bc0e50a2f54799ec3e80d32577ca1\",\"title\":\"title \303\274\342\234\223\360\237\232\200 #116\\n\\\"q\\\"\\\\\",\"snippet\":\"snippet \303\274\342\234\223\360\237\232\200 #465\\n\\\"q\\\"\\\\\",\"updatedAtMs\":17293822570786531618,\"score\":2942969328}],\"total\":2538441313}"},
     {"RenderBlockCommit.markdown", 67, build_49,
-     "{\"sessionId\":\"567ba0c5ea0f34597ea3c8ed12375c81\",\"blockId\":17293822571673325914,\"seq\":17293822569530740704,\"turnId\":17293822571156146660,\"block\":{\"which\":0,\"markdown\":{\"text\":\"text \303\274\342\234\223\360\237\232\200 #349\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822570177263409}"},
+     "{\"sessionId\":\"567ba0c5ea0f34597ea3c8ed12375c81\",\"blockId\":17293822571673325914,\"seq\":17293822569530740704,\"turnId\":17293822571156146660,\"block\":{\"which\":0,\"markdown\":{\"text\":\"text \303\274\342\234\223\360\237\232\200 #349\\n\\\"q\\\"\\\\\",\"meta\":null}},\"createdAtMs\":17293822570177263409}"},
     {"RenderBlockCommit.thinking", 67, build_50,
      "{\"sessionId\":\"0c31567ba0c5ea0f34597ea3c8ed1237\",\"blockId\":17293822570495377960,\"seq\":17293822571005270123,\"turnId\":17293822570503146361,\"block\":{\"which\":1,\"thinking\":{\"text\":\"text \303\274\342\234\223\360\237\232\200 #542\\n\\\"q\\\"\\\\\",\"collapsed\":false,\"hasDurationMs\":true,\"durationMs\":3250721236}},\"createdAtMs\":17293822573109730440}"},
     {"RenderBlockCommit.toolCallCard", 67, build_51,

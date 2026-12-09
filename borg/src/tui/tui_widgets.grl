@@ -2125,6 +2125,16 @@ pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInp
     }
     i.is_launch = m.layout.launch;
     i.hovered_pill = hovered_pill(s);
+    if i.hovered_pill.is_none() {
+        (otag, _) := top_overlay(s);
+        if (otag == 8) || m.team_hover_open {
+            i.hovered_pill = Some(.Agents);
+        } else if m.watch_menu_open {
+            i.hovered_pill = Some(.Watches);
+        } else if m.shell_menu_open {
+            i.hovered_pill = Some(.Shells);
+        }
+    }
     i.phase_ms = m.now_ms;
     i.animations = v.animations;
     i.hint_context = if m.picker.is_some() { tui_chrome::HintContext::Picker } else if m.find.is_some() { tui_chrome::HintContext::Find } else if s.viewport.selection.is_some() { tui_chrome::HintContext::Selecting } else if m.turn_active { tui_chrome::HintContext::Busy } else if !s.composer.is_empty() { tui_chrome::HintContext::Composing } else { tui_chrome::HintContext::Idle };
@@ -2193,6 +2203,10 @@ fn draw_footer_row(grid: &mut tui_term::CellGrid, m: &mut Model, s: &tui_state::
 
 // The hovered pill's tooltip (the launch buttons have none), or a hovered link's URL.
 fn draw_tooltip(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::TuiState) {
+    (otag_tip, _) := top_overlay(s);
+    if (otag_tip != 0) || m.team_hover_open || m.watch_menu_open || m.shell_menu_open || m.popup_open() {
+        return;
+    }
     gc := grid.cols();
     gr := grid.rows();
     match s.hover {
@@ -2662,7 +2676,7 @@ fn panel_text(grid: &mut tui_term::CellGrid, r: tui_state::Rect, row: u16, text:
     return grid.put_text(r.x + 2, r.y + 1 + row, r.x + r.w - 2, text, s);
 }
 
-fn draw_approval(grid: &mut tui_term::CellGrid, m: &Model) {
+fn draw_approval(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::TuiState) {
     let Some(a) = &m.approval else {
         return;
     };
@@ -2701,14 +2715,42 @@ fn draw_approval(grid: &mut tui_term::CellGrid, m: &Model) {
     hint_row := h - 3;
     key := st(tui_term::WHITE, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD);
     word := st(tui_term::GRAY, tui_term::COMMAND_PANEL_BG, 0);
+    hov_st := st(tui_term::BLACK, tui_term::BORG_ORANGE, tui_term::ATTR_BOLD);
+    max_x := r.x + r.w - 2;
     mut hx := r.x + 2;
     y := r.y + 1 + hint_row;
-    hx = grid.put_text(hx, y, r.x + r.w - 2, "y", key);
-    hx = grid.put_text(hx, y, r.x + r.w - 2, " approve · ", word);
-    hx = grid.put_text(hx, y, r.x + r.w - 2, "a", key);
-    hx = grid.put_text(hx, y, r.x + r.w - 2, " this session · ", word);
-    hx = grid.put_text(hx, y, r.x + r.w - 2, "n", key);
-    grid.put_text(hx, y, r.x + r.w - 2, " deny", word);
+    b0_x := hx;
+    if s.hover == .ApprovalBtn(0) {
+        hx = grid.put_text(hx, y, max_x, "y approve", hov_st);
+    } else {
+        hx = grid.put_text(hx, y, max_x, "y", key);
+        hx = grid.put_text(hx, y, max_x, " approve", word);
+    }
+    if hx > b0_x {
+        s.viewport.push_hit(tui_state::Rect { x: b0_x, y: y, w: hx - b0_x, h: 1 }, .ApprovalBtn(0));
+    }
+    hx = grid.put_text(hx, y, max_x, " · ", word);
+    b1_x := hx;
+    if s.hover == .ApprovalBtn(1) {
+        hx = grid.put_text(hx, y, max_x, "a this session", hov_st);
+    } else {
+        hx = grid.put_text(hx, y, max_x, "a", key);
+        hx = grid.put_text(hx, y, max_x, " this session", word);
+    }
+    if hx > b1_x {
+        s.viewport.push_hit(tui_state::Rect { x: b1_x, y: y, w: hx - b1_x, h: 1 }, .ApprovalBtn(1));
+    }
+    hx = grid.put_text(hx, y, max_x, " · ", word);
+    b2_x := hx;
+    if s.hover == .ApprovalBtn(2) {
+        hx = grid.put_text(hx, y, max_x, "n deny", hov_st);
+    } else {
+        hx = grid.put_text(hx, y, max_x, "n", key);
+        hx = grid.put_text(hx, y, max_x, " deny", word);
+    }
+    if hx > b2_x {
+        s.viewport.push_hit(tui_state::Rect { x: b2_x, y: y, w: hx - b2_x, h: 1 }, .ApprovalBtn(2));
+    }
 }
 
 fn draw_list_panel(grid: &mut tui_term::CellGrid, title: &[u8], rows: &u8[][], selected: u64) {
@@ -3096,10 +3138,16 @@ fn draw_team(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state::Tu
     m.team_box = box;
     m.team_rows = visible;
     draw_box(grid, box, &title, st(tui_term::SUBAGENT_PURPLE, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD));
+    s.viewport.push_hit(box, .MenuBox);
     hdr := format_roster_row("  ".bytes(), "AGENT".bytes(), "MODEL".bytes(), "EFFORT".bytes(), "MODE".bytes(), "STATE".bytes(), "COST".bytes(), nw, mw, ew, mdw, sw, uw);
     grid.fill(box.x + 1, box.y + 1, sub(box.w.u64(), 2).u16(), 1, st(tui_term::DARK_GRAY, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD));
     put(grid, box.x + 1, box.y + 1, box.x + box.w - 1, &hdr, st(tui_term::DARK_GRAY, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD));
-    active_hl := if m.team_hover_row != tui_render::NO_INDEX { m.team_hover_row } else { m.team_selected };
+    (otag, _) := top_overlay(s);
+    active_hl := if otag == 8 {
+        if m.team_hover_row != tui_render::NO_INDEX { m.team_hover_row } else { m.team_selected }
+    } else {
+        m.team_hover_row
+    };
     for k in cap {
         idx := m.team_scroll + k;
         if idx >= m.team_rows.len() {
@@ -3160,6 +3208,7 @@ fn draw_watch_menu(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_sta
     box := tui_state::Rect { x: bx, y: by, w: w.u16(), h: h.u16() };
     m.watch_box = box;
     draw_box(grid, box, &title, st(tui_term::WATCH_PURPLE, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD));
+    s.viewport.push_hit(box, .MenuBox);
     mut hdr := "  ".bytes().copy();
     hdr.append(&pad_to("WATCHER", lw));
     hdr.append("  ");
@@ -3204,6 +3253,7 @@ fn draw_shell_menu(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_sta
     box := tui_state::Rect { x: bx, y: by, w: w.u16(), h: h.u16() };
     m.shell_box = box;
     draw_box(grid, box, " Shells · click to inspect ".bytes(), st(tui_term::USER_LABEL_BLUE, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD));
+    s.viewport.push_hit(box, .MenuBox);
     if m.shell_rows.len() == 0 {
         put(grid, box.x + 1, box.y + 1, box.x + box.w - 1, "  No background shells".bytes(), st(tui_term::GRAY, tui_term::COMMAND_PANEL_BG, 0));
         return;
@@ -3275,7 +3325,7 @@ fn draw_picker_view(grid: &mut tui_term::CellGrid, m: &mut Model) {
 fn draw_overlay(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state::TuiState) {
     (tag, _) := top_overlay(s);
     if tag == 1 {
-        draw_approval(grid, m);
+        draw_approval(grid, m, s);
     } else if tag == 4 {
         draw_picker_view(grid, m);
     } else if tag == 7 {
@@ -3287,7 +3337,7 @@ fn draw_overlay(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state:
     } else if tag == 10 {
         draw_signin_modal(grid, m);
     } else if tag == 11 {
-        draw_dictation_setup_modal(grid, m);
+        draw_dictation_setup_modal(grid, m, s);
     } else if tag == 12 {
         tui_export::draw_export_modal(grid, &mut m.export_modal);
     }
@@ -3317,9 +3367,10 @@ pub fn draw_signin_modal(grid: &mut tui_term::CellGrid, m: &mut Model) {
 
 // The enable-dictation steps as a list panel, with the step's explanation wrapped under the
 // options.
-pub fn draw_dictation_setup_modal(grid: &mut tui_term::CellGrid, m: &Model) {
+pub fn draw_dictation_setup_modal(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::TuiState) {
     d := &m.dictation_setup;
     mut rows := d.options();
+    opt_count := rows.len();
     rows.push(u8[]);
     inner := (grid.cols().u64().min(96).max(10) - 6).max(1);
     mut hint := tui_markdown::StyledLine[];
@@ -3330,7 +3381,38 @@ pub fn draw_dictation_setup_modal(grid: &mut tui_term::CellGrid, m: &Model) {
     mut title := " ".bytes().copy();
     title.append(d.title());
     title.push(32);
-    draw_list_panel(grid, &title, &rows, d.selected);
+    hov := match s.hover {
+        .DictationRow(i) => i.u64(),
+        _ => tui_render::NO_INDEX
+    };
+    cols := grid.cols();
+    trows := grid.rows();
+    mut w: u64 = 30;
+    for row in &rows {
+        w = w.max(tui_term::text_width(row) + 6);
+    }
+    w = w.min(cols.u64()).min(96);
+    h := (rows.len().min(16) + 2).max(3).u16().min(trows);
+    r := centered(cols, trows, w.u16(), h);
+    draw_box(grid, r, &title, st(tui_term::BORG_ORANGE, tui_term::COMMAND_PANEL_BG, tui_term::ATTR_BOLD));
+    visible := (h - 2).u64();
+    first := if (d.selected < rows.len()) && (d.selected >= visible) { d.selected + 1 - visible } else { 0 };
+    for k in visible {
+        idx := first + k;
+        if idx >= rows.len() {
+            break;
+        }
+        y := r.y + 1 + k.u16();
+        sel := idx == d.selected;
+        is_hov := (idx < opt_count) && (idx == hov);
+        bg := if sel || is_hov { tui_term::MESSAGE_HOVER_BG } else { tui_term::COMMAND_PANEL_BG };
+        grid.fill(r.x + 1, y, r.w - 2, 1, st(tui_term::RESET, bg, 0));
+        x := grid.put_text(r.x + 1, y, r.x + r.w - 1, if sel { " › " } else { "   " }, st(tui_term::BORG_ORANGE, bg, 0));
+        grid.put_text(x, y, r.x + r.w - 1, &rows[idx], st(if sel || is_hov { tui_term::WHITE } else { tui_term::GRAY }, bg, 0));
+        if idx < opt_count {
+            s.viewport.push_hit(tui_state::Rect { x: r.x + 1, y: y, w: r.w - 2, h: 1 }, .DictationRow(idx.u32()));
+        }
+    }
 }
 
 // Whether the top overlay covers the whole screen, so nothing under it can be hit.

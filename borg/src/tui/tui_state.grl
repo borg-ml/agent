@@ -892,7 +892,13 @@ pub enum HoverTarget {
     // An index into the Team switcher / Watchers / Shells popup rows as last drawn.
     TeamRow(u32),
     WatchRow(u32),
-    ShellRow(u32)
+    ShellRow(u32),
+    // Floating menu frame (borders, header, empty body): blocks background hover/clicks.
+    MenuBox,
+    // Approval modal action button (0 approve once, 1 approve session, 2 deny).
+    ApprovalBtn(u8),
+    // Dictation setup modal option row.
+    DictationRow(u32)
 }
 
 // The microphone button's state: Off is not yet set up here (a click starts the enable flow).
@@ -1260,9 +1266,10 @@ impl StreamPulse {
 // run headers and the scrollbar live in the transcript, the microphone in the composer.
 fn hover_regions(t: HoverTarget) -> u8 {
     match t {
-        .None | .Composer => { return 0; },
+        .None | .Composer | .MenuBox => { return 0; },
         .StatusItem(_) | .Hint(_) | .Link(_) | .Settings(_) => { return DIRTY_FULL_REDRAW; },
         .Dictation => { return DIRTY_COMPOSER; },
+        .TeamRow(_) | .WatchRow(_) | .ShellRow(_) | .ApprovalBtn(_) | .DictationRow(_) => { return DIRTY_OVERLAY; },
         _ => { return DIRTY_TRANSCRIPT; }
     }
 }
@@ -1324,20 +1331,49 @@ impl TuiState {
         }
     }
 
-    // Pointer moved: redraws only when the hovered target changed. Under an overlay only the
-    // settings screen's own controls hover; the mic button lives in the composer region.
+    // Pointer moved: redraws only when the hovered target changed. Under an overlay only that
+    // overlay's own interactive hit regions hover; background hover is suppressed.
     pub fn pointer_at(&mut self, x: u16, y: u16) {
         mut target := self.viewport.hit_test(x, y);
         if self.overlays.is_open() {
-            match target {
-                .Settings(_) => {},
+            top := &self.overlays.items[self.overlays.items.len() - 1];
+            match top {
+                .Settings => {
+                    match target {
+                        .Settings(_) => {},
+                        _ => { target = .None; }
+                    }
+                },
+                .TeamDrawer => {
+                    match target {
+                        .TeamRow(_) | .MenuBox => {},
+                        _ => { target = .None; }
+                    }
+                },
+                .ApprovalModal(_) => {
+                    match target {
+                        .ApprovalBtn(_) => {},
+                        _ => { target = .None; }
+                    }
+                },
+                .DictationSetup => {
+                    match target {
+                        .DictationRow(_) => {},
+                        _ => { target = .None; }
+                    }
+                },
                 _ => { target = .None; }
             }
         }
         if target == self.hover {
             return;
         }
-        regions := if self.overlays.is_open() { DIRTY_OVERLAY } else { hover_regions(self.hover) | hover_regions(target) };
+        mut regions := hover_regions(self.hover) | hover_regions(target);
+        if self.overlays.is_open() {
+            prev_inert := (self.hover == .None) || (self.hover == .MenuBox);
+            next_inert := (target == .None) || (target == .MenuBox);
+            regions = if prev_inert && next_inert { 0 } else { DIRTY_OVERLAY };
+        }
         self.hover = target;
         self.dirty.mark(regions);
     }

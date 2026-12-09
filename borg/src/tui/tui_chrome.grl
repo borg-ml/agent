@@ -584,6 +584,7 @@ impl PickerState {
     pub fn set_filter(&mut self, filter: &[u8]) {
         self.filter = filter.copy();
         self.scroll = 0;
+        self.hovered = None;
         self.refilter();
     }
 
@@ -603,6 +604,7 @@ impl PickerState {
 
     // Moves the selection; `wrap` cycles past either end (arrow keys), else it clamps (pages).
     pub fn move_by(&mut self, delta: i64, wrap: bool) {
+        self.hovered = None;
         n := self.filtered.len();
         if n == 0 {
             return;
@@ -649,8 +651,13 @@ impl PickerState {
             .BackTab => { self.move_by(-1, true); return .Redraw; },
             .PageUp => { self.move_by(-page, false); return .Redraw; },
             .PageDown => { self.move_by(page, false); return .Redraw; },
-            .Home => { self.selected = 0; return .Redraw; },
+            .Home => {
+                self.hovered = None;
+                self.selected = 0;
+                return .Redraw;
+            },
             .End => {
+                self.hovered = None;
                 self.selected = sub(self.filtered.len(), 1);
                 return .Redraw;
             },
@@ -781,6 +788,7 @@ impl PickerState {
                 if self.scroll == 0 {
                     return .Idle;
                 }
+                self.hovered = None;
                 self.scroll = sub(self.scroll, 3);
                 self.clamp_selection_to_view();
                 return .Redraw;
@@ -791,6 +799,7 @@ impl PickerState {
                 if self.scroll >= max_scroll {
                     return .Idle;
                 }
+                self.hovered = None;
                 self.scroll = (self.scroll + 3).min(max_scroll);
                 self.clamp_selection_to_view();
                 return .Redraw;

@@ -2944,6 +2944,221 @@ fn interrupts_effort_and_copy_paste_regressions(st: &mut Stats) {
     check(st, "load_older_history_page shifts selection entry indices", shifted);
 }
 
+fn encode_cached_markdown_block(text: &[u8], meta: &[u8]) -> u8[] {
+    mut b := borg_proto::Builder::new();
+    s := b.root(1, 1) ?? panic("rb");
+    rb := borg_proto::RenderBlockBuilder { s: s };
+    md := rb.init_markdown(&mut b) ?? panic("md");
+    md.set_text(&mut b, text) ?? panic("text");
+    if meta.len() != 0 {
+        md.set_meta(&mut b, meta) ?? panic("meta");
+    }
+    mut out := b.bytes().copy();
+    words := ((out.len() - 8) / 8).u32();
+    out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0;
+    out[4] = (words & 255).u8();
+    out[5] = ((words >> 8) & 255).u8();
+    out[6] = ((words >> 16) & 255).u8();
+    out[7] = ((words >> 24) & 255).u8();
+    return out;
+}
+
+fn encode_cached_tool_block(call_id: &[u8], name: &[u8], summary: &[u8]) -> u8[] {
+    mut b := borg_proto::Builder::new();
+    s := b.root(1, 1) ?? panic("rb");
+    rb := borg_proto::RenderBlockBuilder { s: s };
+    tc := rb.init_tool_call_card(&mut b) ?? panic("tc");
+    tc.set_call_id(&mut b, call_id) ?? panic("cid");
+    tc.set_tool_name(&mut b, name) ?? panic("name");
+    tc.set_status(&mut b, borg_proto::ToolStatus(borg_proto::TOOL_STATUS_SUCCEEDED)) ?? panic("st");
+    tc.set_summary(&mut b, summary) ?? panic("sum");
+    mut out := b.bytes().copy();
+    words := ((out.len() - 8) / 8).u32();
+    out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0;
+    out[4] = (words & 255).u8();
+    out[5] = ((words >> 8) & 255).u8();
+    out[6] = ((words >> 16) & 255).u8();
+    out[7] = ((words >> 24) & 255).u8();
+    return out;
+}
+
+fn hover_subagent_scroll_and_meta_regressions(st: &mut Stats) {
+    // 1. Subagent menu hover (hover-open AND pinned TeamDrawer tag 8) + MenuBox hit-blocking.
+    mut app := connected_app(110, 32);
+    root_id := tui_app::parse_uuid("00000000-0000-0000-0000-000000000011") ?? u8[11; 16];
+    app.switch_session(&root_id);
+    for i in 12 {
+        app.model.items.push(tui_widgets::Item::message(.User, i + 1, "background transcript message"));
+    }
+    roster_json := "{\"root_session_id\":\"00000000-0000-0000-0000-000000000011\",\"director_session_id\":\"00000000-0000-0000-0000-000000000011\",\"director_path\":\"/root\",\"director_epoch\":0,\"agents\":[{\"session_id\":\"00000000-0000-0000-0000-000000000011\",\"parent_id\":\"\",\"path\":\"/root\",\"model\":\"gemini-4-neon\",\"effort\":\"high\",\"fast\":false,\"ultrafast\":false,\"state\":0,\"phase\":\"idle\",\"active\":false,\"waiting\":false,\"is_root\":true,\"is_director\":true,\"context_used\":1000},{\"session_id\":\"00000000-0000-0000-0000-000000000012\",\"parent_id\":\"00000000-0000-0000-0000-000000000011\",\"path\":\"/root/worker1\",\"model\":\"claude-opus-5-5\",\"effort\":\"high\",\"fast\":true,\"ultrafast\":false,\"state\":2,\"phase\":\"running\",\"active\":true,\"waiting\":false,\"is_root\":false,\"is_director\":false,\"context_used\":4500}]}";
+    roster_val := json::parse(roster_json.bytes()) ?? json::Value::Null;
+    app.on_rpc_reply("team.roster", true, &roster_val);
+    frame(&mut app, 1000);
+    sy := app.model.layout.status_y.u64();
+    ag := pill(&app, .Agents) ?? panic("agents pill missing");
+
+    // Hovering Agents opens team_hover_open without falsely highlighting row 0.
+    hover(&mut app, ag.x + 1, sy);
+    frame(&mut app, 1010);
+    tb := app.model.team_box;
+    check(st, "hover-open subagent menu does not falsely highlight row 0",
+        app.model.team_hover_open && (app.model.team_hover_row == tui_render::NO_INDEX) &&
+        (cell_at(&app, tb.x + 2, (tb.y + 2).u64()).bg != tui_term::SUBAGENT_PURPLE));
+
+    // Moving onto bottom border of team_box keeps menu open and blocks background transcript hover.
+    hover(&mut app, tb.x + 2, (tb.y + tb.h - 1).u64());
+    frame(&mut app, 1020);
+    check(st, "moving over subagent menu border keeps menu open and blocks background hover",
+        app.model.team_hover_open && (app.state.hover == .MenuBox) && (app.model.hovered_entry == tui_render::NO_INDEX));
+
+    // Moving onto row 1 (worker1) highlights ONLY row 1; moving to header clears row highlight.
+    hover(&mut app, tb.x + 2, (tb.y + 3).u64());
+    frame(&mut app, 1030);
+    check(st, "hovering row 1 in hover-open subagent menu highlights row 1",
+        (app.model.team_hover_row == 1) && (cell_at(&app, tb.x + 2, (tb.y + 3).u64()).bg == tui_term::SUBAGENT_PURPLE));
+    hover(&mut app, tb.x + 2, (tb.y + 1).u64());
+    frame(&mut app, 1040);
+    check(st, "moving to subagent menu header clears row highlight instead of sticking",
+        app.model.team_hover_open && (app.model.team_hover_row == tui_render::NO_INDEX) &&
+        (cell_at(&app, tb.x + 2, (tb.y + 3).u64()).bg != tui_term::SUBAGENT_PURPLE));
+
+    // Clicking Agents pins TeamDrawer (tag 8): mouse hover MUST work on rows and clear on leave.
+    click(&mut app, ag.x + 1, sy);
+    frame(&mut app, 1050);
+    tb2 := app.model.team_box;
+    hover(&mut app, tb2.x + 2, (tb2.y + 3).u64());
+    frame(&mut app, 1060);
+    check(st, "pinned TeamDrawer supports mouse hover on rows",
+        (app.model.team_hover_row == 1) && (cell_at(&app, tb2.x + 2, (tb2.y + 3).u64()).bg == tui_term::SUBAGENT_PURPLE));
+    // Keyboard Down clears team_hover_row so keyboard navigation isn't blocked by stationary pointer.
+    app.handle_event(key(.Down, 0));
+    frame(&mut app, 1070);
+    check(st, "TeamDrawer keyboard Down clears mouse hover and highlights keyboard row",
+        (app.model.team_hover_row == tui_render::NO_INDEX) && (app.model.team_selected == 0) &&
+        (cell_at(&app, tb2.x + 2, (tb2.y + 2).u64()).bg == tui_term::SUBAGENT_PURPLE));
+    // Moving mouse outside pinned TeamDrawer never hovers background transcript.
+    hover(&mut app, 4, 2);
+    frame(&mut app, 1080);
+    check(st, "pinned TeamDrawer suppresses background transcript hover",
+        (app.state.hover == .None) && (app.model.hovered_entry == tui_render::NO_INDEX));
+    app.close_team_menu();
+    frame(&mut app, 1090);
+
+    // 2. Watchers popup border blocks background hover and closing clears watch_hover_row.
+    wval := json::parse("{\"watchers\":[{\"watch_id\":\"w1\",\"label\":\"cargo test\",\"pending\":1,\"running\":true}]}".bytes()) ?? json::Value::Null;
+    app.on_rpc_reply("watchers.list", true, &wval);
+    frame(&mut app, 1100);
+    fy := app.model.layout.footer_y.u64();
+    wp := pill(&app, .Watches) ?? panic("watches pill");
+    click(&mut app, wp.x + 1, fy);
+    frame(&mut app, 1110);
+    wb := app.model.watch_box;
+    hover(&mut app, wb.x + 2, (wb.y + 2).u64());
+    frame(&mut app, 1120);
+    check(st, "hovering Watchers row sets watch_hover_row", app.model.watch_hover_row == 0);
+    hover(&mut app, wb.x + 2, (wb.y + 1).u64());
+    frame(&mut app, 1130);
+    check(st, "hovering Watchers header hits MenuBox and blocks background hover",
+        (app.state.hover == .MenuBox) && (app.model.watch_hover_row == tui_render::NO_INDEX) && (app.model.hovered_entry == tui_render::NO_INDEX));
+    hover(&mut app, wb.x + 2, (wb.y + 2).u64());
+    app.handle_event(key(.Esc, 0));
+    check(st, "Esc closes Watchers popup and resets watch_hover_row",
+        !app.model.watch_menu_open && (app.model.watch_hover_row == tui_render::NO_INDEX));
+
+    // 3. Slash popup clears stale hover when pointer moves outside popup frame.
+    app.handle_event(key(.Char(47), 0));
+    frame(&mut app, 1140);
+    mut phit: tui_chrome::PickerHit? = None;
+    match &app.model.picker {
+        Some(p) => {
+            if p.hits.len() > 0 {
+                phit = Some(tui_chrome::PickerHit { x: p.hits[0].x, y: p.hits[0].y, w: p.hits[0].w, h: p.hits[0].h, option_idx: p.hits[0].option_idx });
+            }
+        },
+        None => {}
+    }
+    match phit {
+        Some(h) => {
+            hover(&mut app, h.x + 2, h.y.u64());
+            frame(&mut app, 1150);
+            hov_in := match &app.model.picker { Some(p) => p.hovered.is_some(), None => false };
+            hover(&mut app, 2, 1);
+            frame(&mut app, 1160);
+            hov_out := match &app.model.picker { Some(p) => p.hovered.is_some(), None => false };
+            check(st, "slash popup sets hover inside and clears stale hover when moving outside", hov_in && !hov_out);
+        },
+        None => { check(st, "slash popup produced hit regions", false); }
+    }
+    app.handle_event(key(.Esc, 0));
+    app.state.composer.clear();
+    frame(&mut app, 1170);
+
+    // 4. Approval modal supports hover highlight and click-to-decide.
+    mut ap := connected_app(90, 26);
+    ap.model.approval = Some(tui_widgets::ApprovalPrompt { session_id: u8[1; 16], approval_id: u8[5; 16], turn_id: 1, title: "Run command".bytes().copy(), detail: "echo hi".bytes().copy(), tool_name: "exec".bytes().copy(), risk: 1, token: u8[7; 16], expires_at_ms: 0 });
+    ap.state.open_overlay(.ApprovalModal(1));
+    frame(&mut ap, 1200);
+    mut apr_y := find_row(&ap, "y approve") ?? 0;
+    apr_row := row(&ap, apr_y);
+    apr_x := (apr_row.find("y approve") ?? 2).u16();
+    hover(&mut ap, apr_x + 1, apr_y);
+    frame(&mut ap, 1210);
+    check(st, "hovering approval button sets ApprovalBtn(0) and highlights it",
+        (ap.state.hover == .ApprovalBtn(0)) && (cell_at(&ap, apr_x + 1, apr_y).bg == tui_term::BORG_ORANGE));
+    click(&mut ap, apr_x + 1, apr_y);
+    check(st, "clicking approval button resolves and closes approval modal", ap.model.approval.is_none());
+
+    // 5. Subagent with collapsed tail (< 1 viewport) auto-pages older_blocks so full transcript is scrollable,
+    // and re-hydrating preserves strict block_id chronological ordering.
+    mut sub := tui_app::AppController::new(90, 28);
+    sub.model.focused_subagent = true;
+    mut sub_blocks := tui_app::CachedBlock[];
+    for i in 10 {
+        mut msg := "earlier subagent message ".bytes().copy();
+        tui_term::push_dec(&mut msg, i + 1);
+        sub_blocks.push(tui_app::CachedBlock { block_id: i + 1, bytes: encode_cached_user_block(&msg), created_ms: 1700000000000 + i * 1000 });
+    }
+    for i in 80 {
+        mut cid := "c".bytes().copy();
+        tui_term::push_dec(&mut cid, i + 1);
+        sub_blocks.push(tui_app::CachedBlock { block_id: 11 + i, bytes: encode_cached_tool_block(&cid, "read_file", "src/main.rs"), created_ms: 1700000020000 + i * 1000 });
+    }
+    sub_blocks.push(tui_app::CachedBlock { block_id: 91, bytes: encode_cached_markdown_block("Done inspecting.", "claude-opus-5-5 high fast"), created_ms: 1700000120000 });
+    _ := sub.hydrate_cached_blocks(sub_blocks);
+    frame(&mut sub, 2000);
+    check(st, "subagent with collapsed tail auto-pages older history instead of deadlocking scroll",
+        (sub.older_blocks.len() == 0) && (sub.model.items.len() == 91) && (sub.state.viewport.max_scroll() > 0));
+    sub_max := sub.state.viewport.max_scroll();
+    sub.state.scroll_up(sub_max);
+    frame(&mut sub, 2016);
+    check(st, "scrolling up on subagent reaches the very first message", find_row(&sub, "earlier subagent message 1").is_some());
+
+    // Re-hydrating when items only holds a newer subset must keep block_id order (never append older blocks at bottom).
+    mut re := tui_app::AppController::new(90, 24);
+    re.model.items.push(tui_widgets::Item::message(.User, 50, "mid prompt"));
+    mut re_blocks := tui_app::CachedBlock[];
+    re_blocks.push(tui_app::CachedBlock { block_id: 10, bytes: encode_cached_user_block("first prompt"), created_ms: 1000 });
+    re_blocks.push(tui_app::CachedBlock { block_id: 50, bytes: encode_cached_user_block("mid prompt"), created_ms: 2000 });
+    re_blocks.push(tui_app::CachedBlock { block_id: 90, bytes: encode_cached_markdown_block("final answer", "gemini-4-neon xhigh"), created_ms: 3000 });
+    _ := re.hydrate_cached_blocks(re_blocks);
+    check(st, "re-hydration preserves strict chronological block_id order",
+        (re.model.items.len() == 3) && (re.model.items[0].block_id == 10) && (re.model.items[1].block_id == 50) && (re.model.items[2].block_id == 90));
+
+    // 6. Borg assistant message header renders model, effort, and non-standard priority tier alongside timestamp.
+    mut ma := tui_app::AppController::new(100, 24);
+    mut mb := tui_app::CachedBlock[];
+    mb.push(tui_app::CachedBlock { block_id: 1, bytes: encode_cached_markdown_block("fast reply", "claude-opus-5-5 high fast"), created_ms: 1700000000000 });
+    mb.push(tui_app::CachedBlock { block_id: 2, bytes: encode_cached_markdown_block("std reply", "gemini-4-neon xhigh"), created_ms: 1700000060000 });
+    _ := ma.hydrate_cached_blocks(mb);
+    frame(&mut ma, 3000);
+    r_fast := find_row(&ma, "claude-opus-5-5 high fast");
+    r_std := find_row(&ma, "gemini-4-neon xhigh");
+    check(st, "Borg message header shows model, effort, and non-standard tier",
+        r_fast.is_some() && r_std.is_some() &&
+        row(&ma, r_fast ?? 0).find("borg").is_some() &&
+        row(&ma, r_std ?? 0).find("fast").is_none());
+}
+
 fn main() -> u64 {
     mut st := Stats { passed: 0, failed: 0 };
     launch_88x56(&mut st);
@@ -2981,6 +3196,7 @@ fn main() -> u64 {
     scroll_perf_kitty_cache_and_lazy_resume(&mut st);
     usage_and_resets(&mut st);
     interrupts_effort_and_copy_paste_regressions(&mut st);
+    hover_subagent_scroll_and_meta_regressions(&mut st);
     println(f"tui_app_test: {st.passed} passed, {st.failed} failed");
     if st.failed != 0 {
         return 1;

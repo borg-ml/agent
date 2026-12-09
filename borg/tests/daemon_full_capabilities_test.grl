@@ -413,8 +413,8 @@ fn block_text(capnp: &[u8]) -> u8[] {
     m := borg_proto::RenderBlockCommit::decode(1, capnp) ?? return u8[];
     b := borg_types::Block::read(&m.block());
     match b {
-        .Markdown(t) => {
-            return t.bytes().copy();
+        .Markdown(m) => {
+            return m.text.bytes().copy();
         },
         .Notice(n) => {
             return n.text.bytes().copy();
@@ -1213,6 +1213,44 @@ fn test_instant_cancel_effort_and_long_prompt(t: &mut Tally, mock: &str) {
         }
     }
     check(t, contains(&mcp_reply, b"cancelled by user"), f"instant cancel: async MCP cell replied cancelled ({mcp_reply.text()})");
+
+    // 4. Assistant Markdown blocks stamp model, effort, and non-standard priority tier (omitting standard tier).
+    msid := u8[79; 16];
+    msi := d.create_session(&msid, f"{root}/ws".bytes(), b"meta fast", b"claude", b"claude-opus-5-5")!;
+    mkey := tui_app::format_uuid(&msid);
+    _ := rpc_call(&mut rpc, &mut c, &mut d, 10, "settings.set",
+        prov_types::parse_json(f"{{\"session_id\":\"{mkey.text()}\",\"key\":\"effort\",\"value\":\"high\"}}".bytes()) ?? json::Value::Null);
+    _ := rpc_call(&mut rpc, &mut c, &mut d, 11, "settings.set",
+        prov_types::parse_json(f"{{\"session_id\":\"{mkey.text()}\",\"key\":\"fast\",\"value\":\"true\"}}".bytes()) ?? json::Value::Null);
+    d.submit_prompt(msi, b"say hi", false);
+    _ := spin_until_idle(&mut c, &mut d, msi, 5000);
+    msid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&msid)! };
+    mblocks := rt_durable::read_blocks(&d.store, &msid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
+    mut fast_meta := "".to_string();
+    for blk in &mblocks {
+        match &blk.block {
+            .Markdown(md) => { fast_meta = md.meta.bytes().text(); },
+            _ => {}
+        }
+    }
+    check(t, fast_meta == "claude-opus-5-5 high fast", f"assistant meta includes model, effort, and fast tier ({fast_meta})");
+
+    // Standard tier omits tier suffix.
+    _ := rpc_call(&mut rpc, &mut c, &mut d, 12, "settings.set",
+        prov_types::parse_json(f"{{\"session_id\":\"{mkey.text()}\",\"key\":\"fast\",\"value\":\"false\"}}".bytes()) ?? json::Value::Null);
+    _ := rpc_call(&mut rpc, &mut c, &mut d, 13, "settings.set",
+        prov_types::parse_json(f"{{\"session_id\":\"{mkey.text()}\",\"key\":\"effort\",\"value\":\"medium\"}}".bytes()) ?? json::Value::Null);
+    d.submit_prompt(msi, b"say hi again", false);
+    _ := spin_until_idle(&mut c, &mut d, msi, 5000);
+    mblocks2 := rt_durable::read_blocks(&d.store, &msid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
+    mut std_meta := "".to_string();
+    for blk in &mblocks2 {
+        match &blk.block {
+            .Markdown(md) => { std_meta = md.meta.bytes().text(); },
+            _ => {}
+        }
+    }
+    check(t, std_meta == "claude-opus-5-5 medium", f"assistant meta omits standard tier ({std_meta})");
 
     unsafe {
         ffi_sys::borg_fd_close(rpc.fd);

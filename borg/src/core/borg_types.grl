@@ -614,10 +614,15 @@ pub struct UndoCheckpointBlock {
     pub can_redo: bool
 }
 
+pub struct MarkdownBlock {
+    pub text: string,
+    pub meta: string
+}
+
 // The owned subset of RenderBlocks the core produces. Every other variant (built by its owning
 // module, or unknown to this build) is carried as `Opaque(which)`.
 pub enum Block {
-    Markdown(string),
+    Markdown(MarkdownBlock),
     Thinking(ThinkingBlock),
     ToolCall(ToolCallBlock),
     ImageRef(ImageRefBlock),
@@ -642,7 +647,8 @@ impl Block {
     pub fn read<a>(block: &borg_proto::RenderBlock<a>) -> Block {
         which := block.which();
         if which == BlockKind::Markdown.u16() {
-            return Block::Markdown(block.markdown().text().to_string());
+            md := block.markdown();
+            return Block::Markdown(MarkdownBlock { text: md.text().to_string(), meta: md.meta().to_string() });
         }
         if which == BlockKind::Thinking.u16() {
             t := block.thinking();
@@ -709,9 +715,12 @@ impl Block {
     // modules and cannot be written from here (`ERR_KIND`).
     pub fn write(&self, b: &mut borg_proto::Builder, at: &borg_proto::RenderBlockBuilder) -> borg_proto::Status!() {
         match self {
-            .Markdown(text) => {
+            .Markdown(md) => {
                 m := at.init_markdown(b)?;
-                m.set_text(b, trunc_utf8(text.bytes(), 60000))?;
+                m.set_text(b, trunc_utf8(md.text.bytes(), 60000))?;
+                if md.meta.len() != 0 {
+                    m.set_meta(b, trunc_utf8(md.meta.bytes(), 128))?;
+                }
             },
             .Thinking(t) => {
                 w := at.init_thinking(b)?;

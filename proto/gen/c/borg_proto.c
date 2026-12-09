@@ -661,8 +661,9 @@ static const BorgFieldDesc borg_render_block_fields[] = {
 const BorgStructDesc borg_render_block_desc = {"RenderBlock", 1, 1, 1, 0, 12, borg_render_block_fields};
 static const BorgFieldDesc borg_markdown_fields[] = {
     {1, 0, 65535, 0, 0, 60000, 0, 0, 0, NULL}, /* text */
+    {1, 1, 65535, 1, 0, 128, 0, 0, 0, NULL}, /* meta */
 };
-const BorgStructDesc borg_markdown_desc = {"Markdown", 0, 1, 0, 0, 1, borg_markdown_fields};
+const BorgStructDesc borg_markdown_desc = {"Markdown", 0, 2, 0, 0, 2, borg_markdown_fields};
 static const BorgFieldDesc borg_thinking_fields[] = {
     {1, 0, 65535, 0, 0, 60000, 0, 0, 0, NULL}, /* text */
 };

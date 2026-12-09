@@ -1805,6 +1805,7 @@ pub enum Target {
     Previous(u64),
     Next(u64),
     Value(u64),
+    ListFrame,
     ListOption(u64)
 }
 
@@ -3202,6 +3203,9 @@ impl SettingsScreen {
         match t {
             .Close => { self.close(false, out); },
             .Section(section) => { self.set_section(section); },
+            .ListFrame => {
+                self.list = list_open;
+            },
             .ListOption(option) => {
                 if list_open {
                     for r in rows {
@@ -3613,6 +3617,7 @@ impl SettingsScreen {
         }
         top := if below >= height { y + 1 } else { y - height };
         grid.fill(x, top, w, height, st(tui_term::RESET, tui_term::SETTINGS_LIST_PANEL, 0));
+        self.hits.push(Hit { rect: tui_state::Rect { x: x, y: top, w: w, h: height }, target: .ListFrame });
         capacity := (height - 2).u64();
         first := self.list_at.max(capacity - 1) - (capacity - 1);
         mut slot: u64 = 0;

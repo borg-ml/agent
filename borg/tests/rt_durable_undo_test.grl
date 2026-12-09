@@ -403,7 +403,7 @@ fn blocks(t: &mut Tally, st: &DurableStore) -> BorgError!() {
         &s,
         TurnId(1),
         BlockId(1),
-        &Block::Markdown("hello **world**".to_string())
+        &Block::Markdown(borg_types::MarkdownBlock { text: "hello **world**".to_string(), meta: "claude-opus-5-5 high fast".to_string() })
     )?;
     thinking := Block::Thinking(
         ThinkingBlock { text: "pondering".to_string(), collapsed: true, duration_ms: Some(1200) }
@@ -423,7 +423,7 @@ fn blocks(t: &mut Tally, st: &DurableStore) -> BorgError!() {
         &s,
         TurnId(2),
         BlockId(3),
-        &Block::Markdown("after snapshot".to_string())
+        &Block::Markdown(borg_types::MarkdownBlock { text: "after snapshot".to_string(), meta: "".to_string() })
     )?;
     restored := rt_durable::restore_blocks(st, &s)?;
     check(t, restored.len() == 3, "restore_blocks = snapshot + tail");
@@ -436,8 +436,8 @@ fn blocks(t: &mut Tally, st: &DurableStore) -> BorgError!() {
             == s3.u64();
         ok = ok && restored[2].turn.u64() == 2 && restored[2].block_id.u64() == 3;
         match &restored[0].block {
-            .Markdown(text) => {
-                ok = ok && text == "hello **world**";
+            .Markdown(md) => {
+                ok = ok && (md.text == "hello **world**") && (md.meta == "claude-opus-5-5 high fast");
             },
             _ => {
                 ok = false;
@@ -460,8 +460,8 @@ fn blocks(t: &mut Tally, st: &DurableStore) -> BorgError!() {
             }
         }
         match &restored[2].block {
-            .Markdown(text) => {
-                ok = ok && text == "after snapshot";
+            .Markdown(md) => {
+                ok = ok && (md.text == "after snapshot") && (md.meta == "");
             },
             _ => {
                 ok = false;

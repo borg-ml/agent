@@ -632,7 +632,7 @@ static inline BorgSubagentNodeBuilder borg_subagent_node_list_builder_get(BorgSu
 enum { BORG_RENDER_BLOCK_MARKDOWN = 0, BORG_RENDER_BLOCK_THINKING = 1, BORG_RENDER_BLOCK_TOOL_CALL_CARD = 2, BORG_RENDER_BLOCK_DIFF_HUNK = 3, BORG_RENDER_BLOCK_IMAGE_REF = 4, BORG_RENDER_BLOCK_APPROVAL_CARD = 5, BORG_RENDER_BLOCK_SUBAGENT_TREE = 6, BORG_RENDER_BLOCK_UNDO_CHECKPOINT = 7, BORG_RENDER_BLOCK_DICTATION_STATUS = 8, BORG_RENDER_BLOCK_CONNECTION_HEALTH = 9, BORG_RENDER_BLOCK_EXTENSION_WIDGET = 10, BORG_RENDER_BLOCK_SYSTEM_NOTICE = 11 };
 static inline uint16_t borg_render_block_which(BorgRenderBlock r) { return borg_rd_u16(r.s, 0u); }
 static inline BorgMarkdown borg_render_block_markdown(BorgRenderBlock r) { BorgMarkdown x = {borg_rd_struct(r.s, 0u)}; if (!(borg_render_block_which(r) == 0)) x.s.data_words = x.s.ptr_count = 0; return x; }
-static inline BorgMarkdownBuilder borg_render_block_init_markdown(BorgRenderBlockBuilder b) { borg_wr_u16(b.s, 0u, 0u); BorgMarkdownBuilder x = {borg_wr_struct(b.s, 0u, 0, 1)}; return x; }
+static inline BorgMarkdownBuilder borg_render_block_init_markdown(BorgRenderBlockBuilder b) { borg_wr_u16(b.s, 0u, 0u); BorgMarkdownBuilder x = {borg_wr_struct(b.s, 0u, 0, 2)}; return x; }
 static inline bool borg_render_block_has_markdown(BorgRenderBlock r) { return borg_render_block_which(r) == 0 && borg_rd_has(r.s, 0u); }
 static inline BorgThinking borg_render_block_thinking(BorgRenderBlock r) { BorgThinking x = {borg_rd_struct(r.s, 0u)}; if (!(borg_render_block_which(r) == 1)) x.s.data_words = x.s.ptr_count = 0; return x; }
 static inline BorgThinkingBuilder borg_render_block_init_thinking(BorgRenderBlockBuilder b) { borg_wr_u16(b.s, 0u, 1u); BorgThinkingBuilder x = {borg_wr_struct(b.s, 0u, 1, 1)}; return x; }
@@ -670,10 +670,13 @@ static inline bool borg_render_block_has_system_notice(BorgRenderBlock r) { retu
 
 /* ---- Markdown */
 #define BORG_MARKDOWN_DATA_WORDS 0u
-#define BORG_MARKDOWN_POINTERS 1u
+#define BORG_MARKDOWN_POINTERS 2u
 static inline BorgText borg_markdown_text(BorgMarkdown r) { return borg_rd_text(r.s, 0u); }
 static inline void borg_markdown_set_text(BorgMarkdownBuilder b, const char *p, size_t n) { borg_wr_text(b.s, 0u, p, n); }
 static inline bool borg_markdown_has_text(BorgMarkdown r) { return borg_rd_has(r.s, 0u); }
+static inline BorgText borg_markdown_meta(BorgMarkdown r) { return borg_rd_text(r.s, 1u); }
+static inline void borg_markdown_set_meta(BorgMarkdownBuilder b, const char *p, size_t n) { borg_wr_text(b.s, 1u, p, n); }
+static inline bool borg_markdown_has_meta(BorgMarkdown r) { return borg_rd_has(r.s, 1u); }
 
 /* ---- Thinking */
 #define BORG_THINKING_DATA_WORDS 1u

@@ -94,6 +94,7 @@ func dumpRenderBlock(_ r: RenderBlock) -> String {
 func dumpMarkdown(_ r: Markdown) -> String {
     var out: [String] = []
     out.append("\"text\":" + (r.hasText ? js(r.text) : "null"))
+    out.append("\"meta\":" + (r.hasMeta ? js(r.meta) : "null"))
     return "{" + out.joined(separator: ",") + "}"
 }
 func dumpThinking(_ r: Thinking) -> String {
@@ -1243,7 +1244,7 @@ let VECTORS: [Vector] = [
             }
         }
         try r.setCreatedAtMs(17293822570177263409)
-    }, json: "{\"sessionId\":\"567ba0c5ea0f34597ea3c8ed12375c81\",\"blockId\":17293822571673325914,\"seq\":17293822569530740704,\"turnId\":17293822571156146660,\"block\":{\"which\":0,\"markdown\":{\"text\":\"text \u{fc}\u{2713}\u{1f680} #349\\n\\\"q\\\"\\\\\"}},\"createdAtMs\":17293822570177263409}"),
+    }, json: "{\"sessionId\":\"567ba0c5ea0f34597ea3c8ed12375c81\",\"blockId\":17293822571673325914,\"seq\":17293822569530740704,\"turnId\":17293822571156146660,\"block\":{\"which\":0,\"markdown\":{\"text\":\"text \u{fc}\u{2713}\u{1f680} #349\\n\\\"q\\\"\\\\\",\"meta\":null}},\"createdAtMs\":17293822570177263409}"),
     Vector(name: "RenderBlockCommit.thinking", kind: 67, build: { b in
         let r = try RenderBlockCommitBuilder.initRoot(b)
         try r.setSessionId(hex("0c31567ba0c5ea0f34597ea3c8ed1237"))

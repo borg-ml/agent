@@ -354,7 +354,7 @@
    "name": "Markdown",
    "id": "0x95bf38c3a9f53548",
    "dataWords": 0,
-   "pointers": 1,
+   "pointers": 2,
    "fields": [
     {
      "name": "text",
@@ -365,6 +365,18 @@
      },
      "annotations": {
       "maxLen": 60000
+     }
+    },
+    {
+     "name": "meta",
+     "ordinal": 1,
+     "offset": 1,
+     "type": {
+      "kind": "text"
+     },
+     "annotations": {
+      "optional": true,
+      "maxLen": 128
      }
     }
    ]

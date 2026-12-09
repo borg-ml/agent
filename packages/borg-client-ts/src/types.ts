@@ -48,7 +48,7 @@ export interface SubagentNodeView {
 }
 
 export type RenderBlockView =
-  | { readonly kind: "markdown"; readonly text: string }
+  | { readonly kind: "markdown"; readonly text: string; readonly meta?: string }
   | { readonly kind: "thinking"; readonly text: string; readonly collapsed: boolean; readonly durationMs?: number }
   | {
       readonly kind: "toolCallCard";

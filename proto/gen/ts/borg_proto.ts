@@ -1030,7 +1030,7 @@ export class StructListBuilder<T> {
 // ---- Schema descriptors -------------------------------------------------------------------
 
 const D_RenderBlock: StructDesc = { name: "RenderBlock", dataWords: 1, ptrCount: 1, hasUnion: true, discOffset: 0, fields: [] };
-const D_Markdown: StructDesc = { name: "Markdown", dataWords: 0, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [] };
+const D_Markdown: StructDesc = { name: "Markdown", dataWords: 0, ptrCount: 2, hasUnion: false, discOffset: 0, fields: [] };
 const D_Thinking: StructDesc = { name: "Thinking", dataWords: 1, ptrCount: 1, hasUnion: false, discOffset: 0, fields: [] };
 const D_ToolCallCard: StructDesc = { name: "ToolCallCard", dataWords: 2, ptrCount: 5, hasUnion: false, discOffset: 0, fields: [] };
 const D_DiffHunk: StructDesc = { name: "DiffHunk", dataWords: 2, ptrCount: 3, hasUnion: false, discOffset: 0, fields: [] };
@@ -1110,6 +1110,7 @@ D_RenderBlock.fields = [
 ];
 D_Markdown.fields = [
   { kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 60000, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
+  { kind: 1, flags: 1, disc: 65535, slot: 1, minLen: 0, maxLen: 128, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
 ];
 D_Thinking.fields = [
   { kind: 1, flags: 0, disc: 65535, slot: 0, minLen: 0, maxLen: 60000, fixedLen: 0, maxCount: 0, enumCount: 0, sub: null },
@@ -1577,7 +1578,7 @@ export class RenderBlockBuilder {
   }
   initMarkdown(): MarkdownBuilder {
     this._s.setU16(0, 0);
-    return new MarkdownBuilder(this._s.initStruct(0, 0, 1));
+    return new MarkdownBuilder(this._s.initStruct(0, 0, 2));
   }
   initThinking(): ThinkingBuilder {
     this._s.setU16(0, 1);
@@ -1640,6 +1641,15 @@ export class Markdown {
   get textBytes(): Uint8Array {
     return this._s.textBytes(0);
   }
+  get hasMeta(): boolean {
+    return this._s.has(1);
+  }
+  get meta(): string {
+    return this._s.text(1);
+  }
+  get metaBytes(): Uint8Array {
+    return this._s.textBytes(1);
+  }
 }
 
 export class MarkdownBuilder {
@@ -1649,6 +1659,10 @@ export class MarkdownBuilder {
   }
   setText(v: string | Uint8Array): this {
     this._s.setText(0, v);
+    return this;
+  }
+  setMeta(v: string | Uint8Array): this {
+    this._s.setText(1, v);
     return this;
   }
 }
