@@ -3071,6 +3071,8 @@ pub fn sessions_list_params(cli: &Cli) -> json::Value {
 }
 
 // Resolves the target list from a sessions.list reply, honouring --session / --target.
+// When --target names a workspace directory and no matching session has an attached viewer,
+// puts a new session for that workspace first (default) ahead of any detached sessions.
 pub fn targets_from_reply(cli: &Cli, reply: &BorgdReply) -> CapErr!Target[] {
     if !reply.ok {
         if reply.answered {
@@ -3092,14 +3094,21 @@ pub fn targets_from_reply(cli: &Cli, reply: &BorgdReply) -> CapErr!Target[] {
         return only;
     }
     ranked := rank_targets(&all, cli.target.bytes());
-    if ranked.len() == 0 {
-        if cli.target.len() > 0 {
-            dir := workspace_dir(cli.target.bytes(), home_dir().bytes());
-            if dir.len() > 0 {
-                return Target[new_session_target(dir.bytes())];
+    has_attached := (ranked.len() > 0) && (ranked[0].attached_viewers > 0);
+    if !has_attached && (cli.target.len() > 0) {
+        dir := workspace_dir(cli.target.bytes(), home_dir().bytes());
+        if dir.len() > 0 {
+            mut out := Target[new_session_target(dir.bytes())];
+            for t in &ranked {
+                out.push(t.clone_target());
             }
+            return out;
+        }
+        if ranked.len() == 0 {
             return CapErr { msg: "no Borg session or workspace directory matched `" + cli.target + "` — set capture.target_workspace to a directory or check `borg-capture doctor`" };
         }
+    }
+    if ranked.len() == 0 {
         return err(b"no live Borg sessions found");
     }
     ranked
@@ -3127,14 +3136,15 @@ fn create_session(rt: &mut Rt, cwd: &[u8]) -> CapErr!string {
 }
 
 // session.prompt with a stable message_id: a timeout keeps the id and retries, borgd dedups.
-fn deliver(rt: &mut Rt, req: &PromptRequest) -> CapErr!() {
+// Returns the live attached_viewers reported by borgd, or -1 if omitted.
+fn deliver(rt: &mut Rt, req: &PromptRequest) -> CapErr!i64 {
     mut last := "borgd unreachable".to_string();
     for attempt in DELIVERY_ATTEMPTS {
         mut p := borgd_send(borgd_socket_path().bytes(), 10 + attempt, b"session.prompt", session_prompt_params(req));
         reply := wait_pending(rt, &mut p, DELIVERY_TIMEOUT_MS, false);
         p.close();
         if reply.ok {
-            return ();
+            return jget_i64(&reply.result, b"attached_viewers", -1);
         }
         if reply.answered {
             return CapErr { msg: "borgd rejected the prompt: " + reply.error };
@@ -3143,6 +3153,108 @@ fn deliver(rt: &mut Rt, req: &PromptRequest) -> CapErr!() {
         time::sleep_ms(200);
     }
     CapErr { msg: last }
+}
+
+// Terminal argv that launches `borg --session <id>` in `cwd`.
+pub fn terminal_exec_argv(term: &[u8], borg_bin: &[u8], session_id: &[u8], cwd: &[u8]) -> string[] {
+    base := basename(term).to_lower();
+    mut argv := string[term.text()];
+    if base == "wezterm" {
+        argv.push("start".to_string());
+        if cwd.len() > 0 {
+            argv.push("--cwd".to_string());
+            argv.push(cwd.text());
+        }
+        argv.push("--".to_string());
+    } else if base == "kitty" {
+        if cwd.len() > 0 {
+            argv.push("--directory".to_string());
+            argv.push(cwd.text());
+        }
+        argv.push("--".to_string());
+    } else if base == "ghostty" {
+        if cwd.len() > 0 {
+            argv.push("--working-directory=" + cwd.text());
+        }
+        argv.push("-e".to_string());
+    } else if (base == "foot") || (base == "alacritty") {
+        if cwd.len() > 0 {
+            argv.push("--working-directory".to_string());
+            argv.push(cwd.text());
+        }
+        argv.push("-e".to_string());
+    } else {
+        argv.push("-e".to_string());
+    }
+    argv.push(borg_bin.text());
+    argv.push("--session".to_string());
+    argv.push(session_id.text());
+    argv
+}
+
+fn resolve_terminal(explicit: &mut bool) -> string {
+    explicit.* = false;
+    if let Some(v) = env::var(b"BORG_CAPTURE_TERMINAL") {
+        t := v.bytes().trim();
+        if (t == b"0") || (t == b"none") || (t == b"off") || (t == b"false") {
+            return "".to_string();
+        }
+        if t.len() > 0 {
+            explicit.* = true;
+            p := command_path(t);
+            if p.len() > 0 {
+                return p;
+            }
+            return t.text();
+        }
+    }
+    has_display := ((env::var(b"WAYLAND_DISPLAY") ?? "".to_string()).len() > 0) || ((env::var(b"DISPLAY") ?? "".to_string()).len() > 0);
+    if !has_display {
+        return "".to_string();
+    }
+    if let Some(t) = env::var(b"TERMINAL") {
+        p := command_path(t.bytes().trim());
+        if p.len() > 0 {
+            return p;
+        }
+    }
+    for name in string["ghostty".to_string(), "kitty".to_string(), "foot".to_string(), "alacritty".to_string(), "wezterm".to_string(), "x-terminal-emulator".to_string()] {
+        p := command_path(name.bytes());
+        if p.len() > 0 {
+            return p;
+        }
+    }
+    "".to_string()
+}
+
+// Opens a detached terminal window attached to `session_id` (via niri when running under it, else
+// a direct setsid spawn). Returns true when the launch succeeded.
+fn open_session_window(rt: &mut Rt, session_id: &[u8], cwd: &[u8]) -> bool {
+    if !is_uuid(session_id) {
+        return false;
+    }
+    mut explicit := false;
+    term := resolve_terminal(&mut explicit);
+    if term.len() == 0 {
+        return false;
+    }
+    borg_bin := helper_path(b"borg", b"BORG_CAPTURE_BORG_BIN");
+    if borg_bin.len() == 0 {
+        return false;
+    }
+    argv := terminal_exec_argv(term.bytes(), borg_bin.bytes(), session_id, cwd);
+    none := string[];
+    if !explicit && ((env::var(b"NIRI_SOCKET") ?? "".to_string()).len() > 0) && command_exists(b"niri") {
+        mut nargv := string["niri".to_string(), "msg".to_string(), "action".to_string(), "spawn".to_string(), "--".to_string()];
+        for a in &argv {
+            nargv.push(a.bytes().text());
+        }
+        res := run_tool(rt, &nargv, &none, 1500, false, 1024);
+        if res.code == 0 {
+            return true;
+        }
+    }
+    spawn_flags(&argv, &none, ffi_sys::BORG_SPAWN_NEW_SESSION, false, false, false).running
 }
 
 // ---------------------------------------------------------------- dictation
@@ -3818,12 +3930,18 @@ fn capture_flow(rt: &mut Rt, rdir: &[u8]) -> CapErr!() {
         copy_to_clipboard(transcript.bytes());
         return CapErr { msg: "no live target Borg session resolved (saved capture in " + frames[0].path + ")" };
     }
+    mut delivered_viewers: i64 = -1;
     match deliver(rt, &req) {
         e: CapErr => {
             copy_to_clipboard(transcript.bytes());
             return CapErr { msg: "failed delivering capture to " + target_label(&target) + ": " + e.msg + " (saved at " + req.attachments[0] + ")" };
         },
-        _ => {}
+        v: i64 => { delivered_viewers = v; }
+    }
+    viewers := if delivered_viewers >= 0 { delivered_viewers } else { target.attached_viewers };
+    mut window_opened := false;
+    if viewers <= 0 {
+        window_opened = open_session_window(rt, target.session_id.bytes(), target.cwd.bytes());
     }
     play_cue(rt.cli.sounds, Cue::Delivered);
     if rt.cli.json {
@@ -3834,6 +3952,7 @@ fn capture_flow(rt: &mut Rt, rdir: &[u8]) -> CapErr!() {
             jm("workspace", jstr(target_label(&target).bytes())),
             jm("title", jstr(target_title(&target).bytes())),
             jm("mode", jstr(mode_label.bytes())),
+            jm("window_opened", json::Value::Bool(window_opened)),
             jm("attachments", jstrs(&req.attachments)),
             jm("transcript", jstr(transcript.bytes()))
         ]));

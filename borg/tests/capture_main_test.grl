@@ -620,6 +620,30 @@ fn target_tests(t: &mut Tally) {
             check(t, list.len() == 1 && list[0].session_id == "" && capture_main::target_label(&list[0]) == "abundance" && capture_main::hud_status(&list[0]) == "new", "unmatched target_workspace yields a new-session target");
         }
     }
+    // Detached-only matching session: default to a new session for target_workspace, keeping detached sessions selectable below it.
+    detached_reply := capture_main::parse_borgd_reply((
+        "{\"id\":1,\"result\":[{\"session_id\":\"eeee0000-0000-7000-8000-000000000006\",\"workspace_label\":\"abundance\",\"cwd\":\""
+        + home + "/abundance\",\"title\":\"Old\",\"status\":\"idle\",\"attached_viewers\":0}]}"
+    ).bytes());
+    match capture_main::targets_from_reply(&cli, &detached_reply) {
+        e: capture_main::CapErr => { check(t, false, "detached-only target_workspace defaults to new session"); },
+        list: capture_main::Target[] => {
+            check(t, list.len() == 2 && list[0].session_id == "" && capture_main::hud_status(&list[0]) == "new" && list[1].session_id == "eeee0000-0000-7000-8000-000000000006", "detached-only target_workspace defaults to new session ahead of detached");
+        }
+    }
+    // Attached matching session: send to the attached session by default.
+    attached_reply := capture_main::parse_borgd_reply((
+        "{\"id\":1,\"result\":[{\"session_id\":\"eeee0000-0000-7000-8000-000000000007\",\"workspace_label\":\"abundance\",\"cwd\":\""
+        + home + "/abundance\",\"title\":\"Live\",\"status\":\"idle\",\"attached_viewers\":1}]}"
+    ).bytes());
+    match capture_main::targets_from_reply(&cli, &attached_reply) {
+        e: capture_main::CapErr => { check(t, false, "attached target_workspace stays default"); },
+        list: capture_main::Target[] => {
+            check(t, list.len() == 1 && list[0].session_id == "eeee0000-0000-7000-8000-000000000007", "attached target_workspace stays default");
+        }
+    }
+    g_argv := capture_main::terminal_exec_argv(b"/usr/bin/ghostty", b"/usr/local/bin/borg", b"0190f0e0-1234-7abc-8def-0123456789ad", b"/work/abundance");
+    check(t, g_argv.len() == 6 && g_argv[1] == "--working-directory=/work/abundance" && g_argv[2] == "-e" && g_argv[4] == "--session" && g_argv[5] == "0190f0e0-1234-7abc-8def-0123456789ad", "ghostty terminal exec argv");
     fs::remove_dir_all(home.bytes()) ?? ();
     return;
 }
@@ -1020,15 +1044,23 @@ fn e2e_tests(t: &mut Tally) {
     // Without Wayland the real HUD reports unavailable and the capture degrades to notifications.
     mut a2 := args_of(&["--mode", "still", "--json", "--delivery", "queue", "--dir"]);
     a2.push(shots.bytes().text());
+    term_log := root + "/term.log";
+    term_bin := root + "/fake-term.sh";
+    fs::write(term_bin.bytes(), ("#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + term_log + "\n").bytes()) ?? ();
+    match process::run(&u8[][b"chmod".copy(), b"+x".copy(), term_bin.bytes().copy()]) {
+        e: process::Error => { check(t, false, "chmod fake term"); },
+        _ => {}
+    }
     t1 := now_ms();
-    mut cap2 := spawn_role("capture", root.bytes(), &a2, &string[]);
+    mut cap2 := spawn_role("capture", root.bytes(), &a2, &string["BORG_CAPTURE_TERMINAL=" + term_bin, "BORG_CAPTURE_BORG_BIN=/bin/true"]);
     check(t, wait_phase(capture_dir.bytes(), "recording", 5000), "e2e: second run reaches recording");
     check(t, now_ms() - t1 < 2000, "e2e: unavailable HUD degrades without waiting out the timeout");
     toggled := capture_main::send_control(capture_dir.bytes(), b"toggle");
     check(t, reply_is(toggled, "recording", "stopping_dictation"), "e2e: toggle -> stopping_dictation");
     check(t, wait_exit(&mut cap2, 8000) && cap2.exit_code == 0, "e2e: delivered capture exits cleanly");
     out := cap2.out.to_text_lossy();
-    check(t, out.contains("\"status\": \"delivered\"") && out.contains("the shadow flickers"), "e2e: delivery reported as JSON");
+    check(t, out.contains("\"status\": \"delivered\"") && out.contains("\"window_opened\": false") && out.contains("the shadow flickers"), "e2e: delivery to attached session reports JSON without opening terminal");
+    check(t, !fs::exists(term_log.bytes()), "e2e: attached session does not open a terminal window");
     log2 := (fs::read_text((root + "/borgd.log").bytes()) ?? "".to_string());
     mut ids := string[];
     for line in log2.bytes().lines() {
@@ -1059,12 +1091,19 @@ fn e2e_tests(t: &mut Tally) {
     }
     mut a3 := args_of(&["--mode", "still", "--json", "--note", "look here", "--dir"]);
     a3.push(shots.bytes().text());
-    mut cap3 := spawn_role("capture", root.bytes(), &a3, &string["BORG_CAPTURE_BORGD_BIN=" + starter]);
+    mut cap3 := spawn_role("capture", root.bytes(), &a3, &string["BORG_CAPTURE_BORGD_BIN=" + starter, "BORG_CAPTURE_TERMINAL=" + term_bin, "BORG_CAPTURE_BORG_BIN=/bin/true"]);
     check(t, wait_exit(&mut cap3, 15000) && cap3.exit_code == 0, "e2e: capture without borgd or a session exits cleanly");
     out3 := cap3.out.to_text_lossy();
-    check(t, out3.contains("\"session_id\": \"0190f0e0-1234-7abc-8def-0123456789ad\"") && out3.contains("\"workspace\": \"abundance\""), "e2e: delivered to the session created for target_workspace");
+    check(t, out3.contains("\"session_id\": \"0190f0e0-1234-7abc-8def-0123456789ad\"") && out3.contains("\"workspace\": \"abundance\"") && out3.contains("\"window_opened\": true"), "e2e: delivered to the session created for target_workspace and opened window");
     log3 := (fs::read_text((root + "/borgd.log").bytes()) ?? "".to_string());
     check(t, log3.contains("session.create " + ws + " ") && log3.contains("look here"), "e2e: borgd auto-started and session.create got the workspace cwd");
+    mut waited_term: u64 = 0;
+    while !fs::exists(term_log.bytes()) && (waited_term < 2000) {
+        time::sleep_ms(10);
+        waited_term += 10;
+    }
+    tlog := (fs::read_text(term_log.bytes()) ?? "".to_string());
+    check(t, tlog.contains("-e /bin/true --session 0190f0e0-1234-7abc-8def-0123456789ad"), "e2e: unattached delivery opened terminal attached to the new session");
     fs::write((root + "/borg/borgd.sock.stop").bytes(), b"") ?? ();
     time::sleep_ms(100);
     fs::remove_dir_all(root.bytes()) ?? ();

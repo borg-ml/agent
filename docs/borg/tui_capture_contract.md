@@ -511,7 +511,7 @@ RECORD (if dictation & no --note): decode thumbnail + start recorder + start HUD
        then cue RecordStart & arm Recording phase; wait stop(toggle/second click) | cancel(right-click/✕/Ctrl-C);
        wheel cycles targets (global evdev unless pointer over HUD; hud_only ⇒ HUD wheel only; off ⇒ click only); cue ScrollTick
 TRANSCRIBE: cue RecordStop; HUD Transcribing; "empty" ⇒ ""; error ⇒ HUD Error 1600 ms, fail
-DELIVER: HUD Sending; build prompt; session.prompt; cue Delivered; HUD Sent 1350 ms (or notify-send "Sent to Borg")
+DELIVER: HUD Sending; build prompt; session.prompt; if target has 0 attached viewers open terminal attached to `borg --session <id>`; cue Delivered; HUD Sent 1350 ms (or notify-send "Sent to Borg")
 failure anywhere: cue Error + critical notification; transcript copied to clipboard (wl-copy) and screenshot path reported
 ```
 Prompt text (exact): transcript, or "Captured screenshot for review." / "Captured a N-frame sequence (S.SSs) for review.";
