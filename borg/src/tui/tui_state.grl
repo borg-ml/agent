@@ -1262,14 +1262,17 @@ impl StreamPulse {
     }
 }
 
-// What a hover target repaints: pills, hints and links show a tooltip over any region; entries,
-// run headers and the scrollbar live in the transcript, the microphone in the composer.
+// What a hover target repaints: pills and hints repaint the status/footer row (tooltip clear
+// scopes to the tooltip's previous rect in `tui_widgets::draw`); links, entries, run headers and
+// the scrollbar repaint the transcript; the microphone repaints the composer; overlay targets
+// repaint the overlay.
 fn hover_regions(t: HoverTarget) -> u8 {
     match t {
         .None | .Composer | .MenuBox => { return 0; },
-        .StatusItem(_) | .Hint(_) | .Link(_) | .Settings(_) => { return DIRTY_FULL_REDRAW; },
+        .StatusItem(_) | .Hint(_) => { return DIRTY_STATUS; },
+        .Link(_) => { return DIRTY_TRANSCRIPT; },
         .Dictation => { return DIRTY_COMPOSER; },
-        .TeamRow(_) | .WatchRow(_) | .ShellRow(_) | .ApprovalBtn(_) | .DictationRow(_) => { return DIRTY_OVERLAY; },
+        .Settings(_) | .TeamRow(_) | .WatchRow(_) | .ShellRow(_) | .ApprovalBtn(_) | .DictationRow(_) => { return DIRTY_OVERLAY; },
         _ => { return DIRTY_TRANSCRIPT; }
     }
 }

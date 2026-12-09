@@ -698,16 +698,94 @@ pub fn diff_render(prev: &Frame, next: &Frame, out: &mut u8[]) -> u64 {
     return written;
 }
 
+// Like `diff_render`, but scans only rows marked dirty in `dirty_rows`, so typing, hover, and
+// status-bar animation frames skip untouched rows completely.
+fn diff_render_rows(prev: &Frame, next: &Frame, dirty_rows: &[bool], out: &mut u8[]) -> u64 {
+    cols := next.cols.u64();
+    rows := next.rows.u64();
+    total := next.cells.len();
+    same_size := (prev.cols == next.cols) && (prev.rows == next.rows) && (prev.cells.len() == total) && (dirty_rows.len() == rows);
+    if !same_size {
+        return diff_render(prev, next, out);
+    }
+    start := out.len();
+    out.append("\x1b[?2026h");
+    body := out.len();
+    mut written: u64 = 0;
+    mut at: u64 = total;
+    mut style: Style? = None;
+    for ry in rows {
+        if !dirty_rows[ry] {
+            continue;
+        }
+        row_start := ry * cols;
+        row_end := row_start + cols;
+        mut i := row_start;
+        while i < row_end {
+            c := next.cells[i];
+            if (c.width == 0) || (prev.cells[i] == c) {
+                i += 1;
+                continue;
+            }
+            x := i - row_start;
+            if at != i {
+                push_cup(out, x, ry);
+            }
+            push_sgr_delta(out, style, c.style());
+            style = Some(c.style());
+            push_utf8(out, c.codepoint);
+            written += 1;
+            step := (c.width.u64()).max(1);
+            if x + step >= cols {
+                at = total;
+            } else {
+                at = i + step;
+            }
+            i += step;
+        }
+    }
+    cursor_moved := prev.cursor != next.cursor;
+    if (written == 0) && !cursor_moved {
+        out.truncate(start);
+        return 0;
+    }
+    if written > 0 {
+        out.append("\x1b[0m");
+    }
+    if next.cursor.visible && ((written > 0) || cursor_moved) {
+        push_cup(out, next.cursor.x.u64(), next.cursor.y.u64());
+    }
+    if prev.cursor.visible != next.cursor.visible {
+        if next.cursor.visible {
+            out.append("\x1b[?25h");
+        } else {
+            out.append("\x1b[?25l");
+        }
+    }
+    if out.len() == body {
+        out.truncate(start);
+        return 0;
+    }
+    out.append("\x1b[?2026l");
+    return written;
+}
+
 // `prev` is what the terminal shows, `next` what the app draws into. `render` emits the diff and
-// then makes `prev` equal to `next` without reallocating.
+// then makes `prev` equal to `next` without reallocating, touching only rows modified since the
+// last render.
 pub struct CellGrid {
     pub prev: Frame,
-    pub next: Frame
+    pub next: Frame,
+    dirty_rows: bool[]
 }
 
 impl CellGrid {
     pub fn new(cols: u16, rows: u16) -> CellGrid {
-        return CellGrid { prev: Frame::new(cols, rows, STALE), next: Frame::new(cols, rows, BLANK) };
+        return CellGrid {
+            prev: Frame::new(cols, rows, STALE),
+            next: Frame::new(cols, rows, BLANK),
+            dirty_rows: bool[true; rows.u64()]
+        };
     }
     pub fn cols(&self) -> u16 {
         return self.next.cols;
@@ -723,29 +801,61 @@ impl CellGrid {
         }
         self.prev = Frame::new(cols, rows, STALE);
         self.next = Frame::new(cols, rows, BLANK);
+        self.dirty_rows = bool[true; rows.u64()];
         return true;
     }
     pub fn render(&mut self, out: &mut u8[]) -> u64 {
-        written := diff_render(&self.prev, &self.next, out);
-        for i in self.next.cells.len() {
-            self.prev.cells[i] = self.next.cells[i];
+        cols := self.next.cols.u64();
+        rows := self.next.rows.u64();
+        same_size := (self.prev.cols == self.next.cols) && (self.prev.rows == self.next.rows)
+            && (self.prev.cells.len() == self.next.cells.len()) && (self.dirty_rows.len() == rows);
+        written := diff_render_rows(&self.prev, &self.next, &self.dirty_rows, out);
+        if same_size {
+            for ry in rows {
+                if !self.dirty_rows[ry] {
+                    continue;
+                }
+                row_start := ry * cols;
+                row_end := row_start + cols;
+                for i in row_start..row_end {
+                    self.prev.cells[i] = self.next.cells[i];
+                }
+                self.dirty_rows[ry] = false;
+            }
+        } else {
+            self.prev.cols = self.next.cols;
+            self.prev.rows = self.next.rows;
+            self.prev.cells = self.next.cells.copy();
+            self.dirty_rows = bool[false; rows];
         }
         self.prev.cursor = self.next.cursor;
         return written;
     }
     pub fn set(&mut self, x: u16, y: u16, cell: Cell) {
         if (x < self.next.cols) && (y < self.next.rows) {
-            self.next.cells[y.u64() * self.next.cols.u64() + x.u64()] = cell;
+            ry := y.u64();
+            self.next.cells[ry * self.next.cols.u64() + x.u64()] = cell;
+            self.dirty_rows[ry] = true;
         }
     }
     pub fn get(&self, x: u16, y: u16) -> Cell {
         return self.next.cells[y.u64() * self.next.cols.u64() + x.u64()];
     }
     pub fn fill(&mut self, x: u16, y: u16, w: u16, h: u16, style: Style) {
-        cell := Cell { codepoint: 32, fg: style.fg, bg: style.bg, attrs: style.attrs, width: 1 };
-        for dy in h.u64() {
-            for dx in w.u64() {
-                self.set((x.u64() + dx).u16(), (y.u64() + dy).u16(), cell);
+        cols := self.next.cols.u64();
+        rows := self.next.rows.u64();
+        x0 := x.u64().min(cols);
+        x1 := (x.u64() + w.u64()).min(cols);
+        y0 := y.u64().min(rows);
+        y1 := (y.u64() + h.u64()).min(rows);
+        if (x0 >= x1) || (y0 >= y1) {
+            return;
+        }
+        for ry in y0..y1 {
+            self.dirty_rows[ry] = true;
+            base := ry * cols;
+            for cx in x0..x1 {
+                self.next.cells[base + cx] = Cell { codepoint: 32, fg: style.fg, bg: style.bg, attrs: style.attrs, width: 1 };
             }
         }
     }
@@ -753,10 +863,25 @@ impl CellGrid {
     // A wide character that would straddle the clip edge is replaced by a space; zero-width code
     // points are not drawn (a cell holds one code point).
     pub fn put_text(&mut self, x: u16, y: u16, max_x: u16, text: &[u8], style: Style) -> u16 {
-        limit := max_x.u64().min(self.next.cols.u64());
+        cols := self.next.cols.u64();
+        limit := max_x.u64().min(cols);
         mut cx := x.u64();
+        if (y >= self.next.rows) || (cx >= limit) || (text.len() == 0) {
+            return cx.u16();
+        }
+        ry := y.u64();
+        row_base := ry * cols;
+        self.dirty_rows[ry] = true;
         mut i: u64 = 0;
-        while (i < text.len()) && (cx < limit) {
+        n := text.len();
+        while (i < n) && (cx < limit) {
+            b := text[i];
+            if (b >= 32) && (b < 127) {
+                self.next.cells[row_base + cx] = Cell { codepoint: b.u32(), fg: style.fg, bg: style.bg, attrs: style.attrs, width: 1 };
+                cx += 1;
+                i += 1;
+                continue;
+            }
             d := decode_utf8(text, i);
             if d.len == 0 {
                 break;
@@ -767,13 +892,13 @@ impl CellGrid {
                 continue;
             }
             if cx + w > limit {
-                self.set(cx.u16(), y, Cell { codepoint: 32, fg: style.fg, bg: style.bg, attrs: style.attrs, width: 1 });
+                self.next.cells[row_base + cx] = Cell { codepoint: 32, fg: style.fg, bg: style.bg, attrs: style.attrs, width: 1 };
                 cx += 1;
                 break;
             }
-            self.set(cx.u16(), y, Cell { codepoint: d.cp, fg: style.fg, bg: style.bg, attrs: style.attrs, width: w.u8() });
+            self.next.cells[row_base + cx] = Cell { codepoint: d.cp, fg: style.fg, bg: style.bg, attrs: style.attrs, width: w.u8() };
             if w == 2 {
-                self.set((cx + 1).u16(), y, Cell { codepoint: 0, fg: style.fg, bg: style.bg, attrs: style.attrs, width: 0 });
+                self.next.cells[row_base + cx + 1] = Cell { codepoint: 0, fg: style.fg, bg: style.bg, attrs: style.attrs, width: 0 };
             }
             cx += w;
         }

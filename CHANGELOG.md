@@ -5,6 +5,40 @@ Git comparison.
 
 ## Unreleased (since 0.25.1)
 
+- Major TUI responsiveness upgrade matching high-refresh-rate displays across
+  scrolling, typing, streaming, hover, and animations:
+  - Added incremental per-segment transcript rendering (in-place O(1) prefix
+    reuse during streaming token deltas and cached segment splicing on middle
+    edits and lazy history prepends), plus pre-indexed running-header and image
+    row lookups.
+  - Added per-row dirty tracking, an ASCII fast path in `CellGrid::put_text`,
+    and single-write transcript lines, cutting typing and active-animation frame
+    times to single-digit microseconds.
+  - Matched `WheelEasing` pacing to the configured `refresh_rate_fps` (e.g.
+    120/144/165/240 Hz instead of hardcoded 60 Hz), added a phase-locked
+    frame-paced TTY loop with coalesced stdin/socket draining, scoped hover and
+    tooltip invalidation to covered rows, cached composer layout, shared
+    `status_input` across status and footer rows, and moved periodic
+    `git status` refreshes to a non-blocking background job.
+
+- Fixed mouse hover across the subagent menu and all TUI overlays/menus,
+  improved subagent transcript scrolling (auto-paging collapsed tails, top-edge
+  paging, ordered `client.db` re-hydration), and added model, effort, and
+  non-standard priority tier (`fast` / `ultrafast`) metadata to Borg assistant
+  message headers.
+
+- Made turn interrupts instant across daemon, providers, ACP, shells, Code Mode,
+  and TUI (non-blocking child reaping, non-blocking connect/TLS/ACP/MCP loops,
+  immediate `CancelTurn` flush, and lone-ESC streaming fix), enforced
+  model-specific effort ceilings (`gemini-4-neon` capped at `xhigh`), and fixed
+  smart copy selection and large paste truncation.
+
+- Fixed stale queued subagent turns (pruning acknowledged messages from both
+  queues and pending steers and coalescing queued team wakes), preserved
+  historical `journal.db` block and `/goal` timestamps across `/resume`
+  (`client.db` v3 migration), and ported the proactive progress-update and
+  mid-turn user-steer reply contract into the system prompt.
+
 ## 0.25.1 (2026-12-09)
 
 - Eliminated TUI scroll lag and restored legacy image and resume behavior:

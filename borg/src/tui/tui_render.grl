@@ -1935,6 +1935,238 @@ fn render_card(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
 
 // ---- transcript ----
 
+// Ranges within a `RenderedTranscript` produced by one top-level segment (either one standalone
+// entry or a run of consecutive operation entries). Used for O(1) incremental streaming updates
+// and cached segment splicing without re-parsing unchanged markdown/diffs.
+pub struct SegmentSpan {
+    pub seg_line_start: u64,
+    pub content_line_start: u64,
+    pub line_end: u64,
+    pub link_start: u64,
+    pub link_end: u64,
+    pub row_start: u64,
+    pub row_end: u64,
+    pub run_start: u64,
+    pub run_end: u64,
+    pub entry_start: u64,
+    pub entry_end: u64,
+    pub link_base: u32,
+    pub link_count: u32
+}
+
+fn render_segment_into(o: &mut Out, entries: &RenderEntry[], i: u64, j: u64, op: &RenderOptions) {
+    e := &entries[i];
+    if o.lines.len() != 0 {
+        o.blank();
+    }
+    if is_operation_entry(e) {
+        if j - i == 1 {
+            if e.kind == .Thinking {
+                render_thinking(o, i, e, op);
+            } else if is_message_row(e) {
+                render_solo_message(o, i, e, op);
+            } else {
+                render_solo_tool(o, i, e, op);
+            }
+        } else {
+            render_run(o, entries, i, j, op);
+        }
+        return;
+    }
+    if (e.kind == .User) || (e.kind == .Assistant) {
+        render_message(o, i, e, op);
+    } else if e.kind == .Image {
+        render_image(o, i, e, op.width);
+    } else if e.kind == .Thinking {
+        render_thinking(o, i, e, op);
+    } else {
+        render_card(o, i, e, op);
+    }
+}
+
+// Renders one top-level segment (`entries[0..entries.len()]`) directly onto the end of `t`,
+// numbering entries from `entry_base` and link ids from `*next_link`.
+pub fn append_segment(t: &mut RenderedTranscript, next_link: &mut u32, entries: &RenderEntry[], entry_base: u64, opts: &RenderOptions) -> SegmentSpan {
+    seg_line_start := t.lines.len();
+    link0 := t.links.len();
+    row0 := t.rows.len();
+    run0 := t.runs.len();
+    link_base := next_link.*;
+    if entries.len() == 0 {
+        return SegmentSpan {
+            seg_line_start: seg_line_start, content_line_start: seg_line_start, line_end: seg_line_start,
+            link_start: link0, link_end: link0, row_start: row0, row_end: row0, run_start: run0, run_end: run0,
+            entry_start: entry_base, entry_end: entry_base, link_base: link_base, link_count: 0
+        };
+    }
+    content_line_start := if seg_line_start != 0 { seg_line_start + 1 } else { seg_line_start };
+    w := opts.width.max(8);
+    mut op := RenderOptions { width: w, now_ms: opts.now_ms, hovered_entry: opts.hovered_entry, hovered_link: opts.hovered_link, pulse_phase_ms: opts.pulse_phase_ms, animate: opts.animate, viewport_h: opts.viewport_h, runs: RunView[] };
+    for r in &opts.runs {
+        op.runs.push(RunView { start: r.start, expanded: r.expanded, scroll: r.scroll, follow: r.follow });
+    }
+    mut o := Out {
+        lines: t.lines.replace(tui_markdown::StyledLine[]),
+        meta: t.meta.replace(LineMeta[]),
+        links: t.links.replace(LinkSpan[]),
+        rows: t.rows.replace(RowRange[]),
+        runs: t.runs.replace(ToolRunRange[]),
+        next_link: link_base
+    };
+    render_segment_into(&mut o, entries, 0, entries.len(), &op);
+    if entry_base != 0 {
+        for k in seg_line_start..o.meta.len() {
+            if o.meta[k].entry_idx != NO_INDEX {
+                o.meta[k].entry_idx += entry_base;
+            }
+        }
+        for k in link0..o.links.len() {
+            if o.links[k].entry_idx != NO_INDEX {
+                o.links[k].entry_idx += entry_base;
+            }
+        }
+        for k in row0..o.rows.len() {
+            if o.rows[k].entry_idx != NO_INDEX {
+                o.rows[k].entry_idx += entry_base;
+            }
+        }
+        for k in run0..o.runs.len() {
+            o.runs[k].start_entry += entry_base;
+            o.runs[k].end_entry += entry_base;
+            for ti in o.runs[k].tools.len() {
+                if o.runs[k].tools[ti].entry_idx != NO_INDEX {
+                    o.runs[k].tools[ti].entry_idx += entry_base;
+                }
+            }
+        }
+    }
+    line_end := o.lines.len();
+    link_end := o.links.len();
+    row_end := o.rows.len();
+    run_end := o.runs.len();
+    link_count := o.next_link - link_base;
+    next_link.* = o.next_link;
+    t.lines = o.lines;
+    t.meta = o.meta;
+    t.links = o.links;
+    t.rows = o.rows;
+    t.runs = o.runs;
+    return SegmentSpan {
+        seg_line_start: seg_line_start,
+        content_line_start: content_line_start.min(line_end),
+        line_end: line_end,
+        link_start: link0,
+        link_end: link_end,
+        row_start: row0,
+        row_end: row_end,
+        run_start: run0,
+        run_end: run_end,
+        entry_start: entry_base,
+        entry_end: entry_base + entries.len(),
+        link_base: link_base,
+        link_count: link_count
+    };
+}
+
+// Copies an already-rendered segment from `src` onto `dst`, rebasing rows, link ids and entry
+// indices without re-parsing markdown or re-highlighting code/diffs.
+pub fn splice_segment(dst: &mut RenderedTranscript, next_link: &mut u32, src: &RenderedTranscript, sp: &SegmentSpan, new_entry_base: u64) -> SegmentSpan {
+    seg_line_start := dst.lines.len();
+    link0 := dst.links.len();
+    row0 := dst.rows.len();
+    run0 := dst.runs.len();
+    link_base := next_link.*;
+    if sp.line_end <= sp.content_line_start {
+        return SegmentSpan {
+            seg_line_start: seg_line_start, content_line_start: seg_line_start, line_end: seg_line_start,
+            link_start: link0, link_end: link0, row_start: row0, row_end: row0, run_start: run0, run_end: run0,
+            entry_start: new_entry_base, entry_end: new_entry_base + (sp.entry_end - sp.entry_start),
+            link_base: link_base, link_count: 0
+        };
+    }
+    if seg_line_start != 0 {
+        dst.lines.push(tui_markdown::StyledLine::empty());
+        dst.meta.push(LineMeta { entry_idx: NO_INDEX, is_code_gutter: false, is_wrapped_cont: false, diff_kind: 0, split_divider_col: 0, content_start: 0, content_end: 0, has_elapsed_tail: false });
+    }
+    content_line_start := dst.lines.len();
+    for k in sp.content_line_start..sp.line_end {
+        sl := &src.lines[k];
+        mut spans := tui_markdown::StyledSpan[];
+        for s in &sl.spans {
+            mut c := copy_span(s);
+            if c.link != 0 {
+                c.link = (c.link - sp.link_base) + link_base;
+            }
+            spans.push(c);
+        }
+        dst.lines.push(tui_markdown::StyledLine { spans: spans, fill: sl.fill });
+        mut m := src.meta[k];
+        if m.entry_idx != NO_INDEX {
+            m.entry_idx = (m.entry_idx - sp.entry_start) + new_entry_base;
+        }
+        dst.meta.push(m);
+    }
+    for k in sp.link_start..sp.link_end {
+        l := &src.links[k];
+        dst.links.push(LinkSpan {
+            row: (l.row - sp.content_line_start) + content_line_start,
+            start: l.start,
+            end: l.end,
+            id: (l.id - sp.link_base) + link_base,
+            entry_idx: if l.entry_idx == NO_INDEX { NO_INDEX } else { (l.entry_idx - sp.entry_start) + new_entry_base },
+            url: l.url.copy()
+        });
+    }
+    for k in sp.row_start..sp.row_end {
+        r := &src.rows[k];
+        dst.rows.push(RowRange {
+            entry_idx: if r.entry_idx == NO_INDEX { NO_INDEX } else { (r.entry_idx - sp.entry_start) + new_entry_base },
+            start: (r.start - sp.content_line_start) + content_line_start,
+            end: (r.end - sp.content_line_start) + content_line_start
+        });
+    }
+    for k in sp.run_start..sp.run_end {
+        r := &src.runs[k];
+        mut tools := RowRange[];
+        for tr in &r.tools {
+            tools.push(RowRange {
+                entry_idx: if tr.entry_idx == NO_INDEX { NO_INDEX } else { (tr.entry_idx - sp.entry_start) + new_entry_base },
+                start: (tr.start - sp.content_line_start) + content_line_start,
+                end: (tr.end - sp.content_line_start) + content_line_start
+            });
+        }
+        dst.runs.push(ToolRunRange {
+            start_entry: (r.start_entry - sp.entry_start) + new_entry_base,
+            end_entry: (r.end_entry - sp.entry_start) + new_entry_base,
+            header_row: (r.header_row - sp.content_line_start) + content_line_start,
+            content_start: (r.content_start - sp.content_line_start) + content_line_start,
+            content_end: (r.content_end - sp.content_line_start) + content_line_start,
+            total_rows: r.total_rows,
+            offset: r.offset,
+            viewport_h: r.viewport_h,
+            expanded: r.expanded,
+            running: r.running,
+            tools: tools
+        });
+    }
+    next_link.* = link_base + sp.link_count;
+    return SegmentSpan {
+        seg_line_start: seg_line_start,
+        content_line_start: content_line_start,
+        line_end: dst.lines.len(),
+        link_start: link0,
+        link_end: dst.links.len(),
+        row_start: row0,
+        row_end: dst.rows.len(),
+        run_start: run0,
+        run_end: dst.runs.len(),
+        entry_start: new_entry_base,
+        entry_end: new_entry_base + (sp.entry_end - sp.entry_start),
+        link_base: link_base,
+        link_count: sp.link_count
+    };
+}
+
 // Renders the whole transcript at `opts.width`. Consecutive tool entries form one run: a lone call
 // is a plain row, two or more an accordion. One blank row separates top-level entries.
 pub fn render_transcript(entries: &RenderEntry[], opts: &RenderOptions) -> RenderedTranscript {
@@ -1948,38 +2180,14 @@ pub fn render_transcript(entries: &RenderEntry[], opts: &RenderOptions) -> Rende
     n := entries.len();
     while i < n {
         e := &entries[i];
-        if o.lines.len() != 0 {
-            o.blank();
-        }
+        mut j := i + 1;
         if is_operation_entry(e) {
-            mut j := i + 1;
             while (j < n) && is_operation_entry(&entries[j]) {
                 j += 1;
             }
-            if j - i == 1 {
-                if e.kind == .Thinking {
-                    render_thinking(&mut o, i, e, &op);
-                } else if is_message_row(e) {
-                    render_solo_message(&mut o, i, e, &op);
-                } else {
-                    render_solo_tool(&mut o, i, e, &op);
-                }
-            } else {
-                render_run(&mut o, entries, i, j, &op);
-            }
-            i = j;
-            continue;
         }
-        if (e.kind == .User) || (e.kind == .Assistant) {
-            render_message(&mut o, i, e, &op);
-        } else if e.kind == .Image {
-            render_image(&mut o, i, e, w);
-        } else if e.kind == .Thinking {
-            render_thinking(&mut o, i, e, &op);
-        } else {
-            render_card(&mut o, i, e, &op);
-        }
-        i += 1;
+        render_segment_into(&mut o, entries, i, j, &op);
+        i = j;
     }
     return RenderedTranscript { lines: o.lines, meta: o.meta, links: o.links, rows: o.rows, runs: o.runs };
 }

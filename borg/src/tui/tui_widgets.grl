@@ -503,6 +503,13 @@ pub struct RunUi {
     pub follow: bool
 }
 
+// Per-segment metadata for incremental transcript rendering.
+pub struct RenderSegCache {
+    pub first_block_id: u64,
+    pub key: u64,
+    pub span: tui_render::SegmentSpan
+}
+
 // One dynamic catalog model reported by borgd (OpenRouter, Vercel AI Gateway, OpenCode Go,
 // OpenCode, Mistral Vibe).
 pub struct CatalogModel {
@@ -610,7 +617,22 @@ pub struct Model {
     pub freeze_timers: bool,
     pub frozen_timer_sec: u64,
     // Set when prepending older lazy-loaded history so `draw_transcript` preserves bottom distance.
-    pub preserve_bottom_scroll: bool
+    pub preserve_bottom_scroll: bool,
+    // Incremental render segment spans and monotonic link counter matching `rendered`.
+    pub render_segs: RenderSegCache[],
+    pub render_next_link: u32,
+    // Pre-indexed running header rows and image row indices rebuilt by `ensure_rendered`.
+    pub running_rows: u64[],
+    pub image_rows: u64[],
+    // Last drawn tooltip rect and hover target, so clearing/moving tooltips repaints only covered regions.
+    pub last_tooltip_rect: tui_state::Rect,
+    pub last_tooltip_hover: tui_state::HoverTarget,
+    // Cached composer line wrap reused between `compute_layout` and `draw_composer_text`.
+    pub composer_cache_text: u8[],
+    pub composer_cache_cursor: u64,
+    pub composer_cache_w: u64,
+    pub composer_cache_valid: bool,
+    pub composer_cache: ComposerLayout
 }
 
 impl Model {
@@ -696,7 +718,18 @@ impl Model {
             overflows: false,
             freeze_timers: false,
             frozen_timer_sec: 0,
-            preserve_bottom_scroll: false
+            preserve_bottom_scroll: false,
+            render_segs: RenderSegCache[],
+            render_next_link: 0,
+            running_rows: u64[],
+            image_rows: u64[],
+            last_tooltip_rect: tui_state::Rect { x: 0, y: 0, w: 0, h: 0 },
+            last_tooltip_hover: .None,
+            composer_cache_text: u8[],
+            composer_cache_cursor: 0,
+            composer_cache_w: 0,
+            composer_cache_valid: false,
+            composer_cache: ComposerLayout { lines: u8[][], starts: u64[], cursor_row: 0, cursor_col: 0 }
         };
     }
 
@@ -1156,9 +1189,96 @@ fn is_user_message_call(it: &Item) -> bool {
     return (it.label == "send_user_message") || (it.label == "mcp__borg_agent__send_user_message");
 }
 
+fn is_operation_item(it: &Item) -> bool {
+    return (it.kind == .Tool) || (it.kind == .Diff) || (it.kind == .Thinking)
+        || (it.kind == .UserNotice) || (it.kind == .AgentMsg) || (it.kind == .PeerMsg);
+}
+
+fn item_kind_tag(k: ItemKind) -> u64 {
+    match k {
+        .User => { return 1; },
+        .Assistant => { return 2; },
+        .Thinking => { return 3; },
+        .Tool => { return 4; },
+        .Diff => { return 5; },
+        .Plan => { return 6; },
+        .Goal => { return 7; },
+        .Error => { return 8; },
+        .Notice => { return 9; },
+        .Image => { return 10; },
+        .Checkpoint => { return 11; },
+        .UserNotice => { return 12; },
+        .AgentMsg => { return 13; },
+        .PeerMsg => { return 14; }
+    }
+}
+
+fn build_entry_for_item(m: &Model, i: u64, last_call: u64, width: u64) -> tui_render::RenderEntry {
+    v := &m.settings.values;
+    it := &m.items[i];
+    k := it.kind;
+    mut e := tui_render::RenderEntry::new(.Notice, &it.text);
+    if k == .User {
+        e = tui_render::RenderEntry::new(.User, &it.text);
+        e.label = v.user_label.copy();
+        for a in &it.attachments {
+            e.attachments.push(a.copy());
+        }
+    } else if k == .AgentMsg {
+        e = tui_render::RenderEntry::new(.AgentMsg, &it.text);
+        e.label = it.label.copy();
+        e.expanded = it.expanded;
+    } else if k == .PeerMsg {
+        e = tui_render::RenderEntry::new(.PeerMsg, &it.text);
+        e.label = it.label.copy();
+        e.expanded = it.expanded;
+    } else if k == .UserNotice {
+        e = tui_render::RenderEntry::new(.UserNotice, &it.text);
+    } else if k == .Assistant {
+        e = tui_render::RenderEntry::new(.Assistant, &it.text);
+        e.label = v.assistant_label.copy();
+        e.meta = it.label.copy();
+        e.running = it.streaming;
+    } else if k == .Thinking {
+        e = tui_render::RenderEntry::new(.Thinking, &it.text);
+        e.expanded = it.expanded;
+        e.running = it.streaming;
+        if it.streaming || (it.elapsed_ms != 0) {
+            e.started_ms = it.at_ms;
+        }
+        if !it.streaming && (it.elapsed_ms != 0) {
+            e.ended_ms = it.at_ms + it.elapsed_ms;
+        }
+    } else if (k == .Tool) || (k == .Diff) {
+        e = tui_render::RenderEntry::tool(tool_view(it));
+        e.tool.preview = (v.diff_expansion == 0) || ((v.diff_expansion == 2) && (i == last_call));
+    } else if k == .Plan {
+        e = tui_render::RenderEntry::new(.Plan, "");
+        e.expanded = it.expanded;
+        for p in &it.plan {
+            e.steps.push(tui_render::PlanStepView { content: p.text.copy(), status: p.status });
+        }
+    } else if k == .Goal {
+        e = tui_render::RenderEntry::new(.Goal, &it.text);
+        e.status = it.status;
+        e.started_ms = it.at_ms;
+        if it.elapsed_ms != 0 {
+            e.ended_ms = it.at_ms + it.elapsed_ms;
+        }
+    } else if k == .Error {
+        e = tui_render::RenderEntry::new(.Error, &it.text);
+        e.label = it.label.copy();
+    } else if k == .Image {
+        // The daemon's stock alt text is not a caption.
+        e = tui_render::RenderEntry::new(.Image, if it.text == "attached image" { "" } else { &it.text });
+        e.status = image_fit(it, width).rows.u16();
+    }
+    e.time = time_label(m, it.at_ms);
+    return e;
+}
+
 // The render entries of the transcript (checkpoints are not drawn), with the item behind each.
 fn build_entries(m: &Model, width: u64, items: &mut u64[]) -> tui_render::RenderEntry[] {
-    v := &m.settings.values;
     mut out := tui_render::RenderEntry[];
     // `diff_expansion` "Until next action" keeps only the newest call's diff preview open.
     mut last_call := m.items.len();
@@ -1172,109 +1292,8 @@ fn build_entries(m: &Model, width: u64, items: &mut u64[]) -> tui_render::Render
         if (k == .Checkpoint) || ((k == .Tool) && is_user_message_call(it)) {
             continue;
         }
-        mut e := tui_render::RenderEntry::new(.Notice, &it.text);
-        if k == .User {
-            e = tui_render::RenderEntry::new(.User, &it.text);
-            e.label = v.user_label.copy();
-            for a in &it.attachments {
-                e.attachments.push(a.copy());
-            }
-        } else if k == .AgentMsg {
-            e = tui_render::RenderEntry::new(.AgentMsg, &it.text);
-            e.label = it.label.copy();
-            e.expanded = it.expanded;
-        } else if k == .PeerMsg {
-            e = tui_render::RenderEntry::new(.PeerMsg, &it.text);
-            e.label = it.label.copy();
-            e.expanded = it.expanded;
-        } else if k == .UserNotice {
-            e = tui_render::RenderEntry::new(.UserNotice, &it.text);
-        } else if k == .Assistant {
-            e = tui_render::RenderEntry::new(.Assistant, &it.text);
-            e.label = v.assistant_label.copy();
-            e.meta = it.label.copy();
-            e.running = it.streaming;
-        } else if k == .Thinking {
-            e = tui_render::RenderEntry::new(.Thinking, &it.text);
-            e.expanded = it.expanded;
-            e.running = it.streaming;
-            if it.streaming || (it.elapsed_ms != 0) {
-                e.started_ms = it.at_ms;
-            }
-            if !it.streaming && (it.elapsed_ms != 0) {
-                e.ended_ms = it.at_ms + it.elapsed_ms;
-            }
-        } else if (k == .Tool) || (k == .Diff) {
-            e = tui_render::RenderEntry::tool(tool_view(it));
-            e.tool.preview = (v.diff_expansion == 0) || ((v.diff_expansion == 2) && (i == last_call));
-        } else if k == .Plan {
-            e = tui_render::RenderEntry::new(.Plan, "");
-            e.expanded = it.expanded;
-            for p in &it.plan {
-                e.steps.push(tui_render::PlanStepView { content: p.text.copy(), status: p.status });
-            }
-        } else if k == .Goal {
-            e = tui_render::RenderEntry::new(.Goal, &it.text);
-            e.status = it.status;
-            e.started_ms = it.at_ms;
-            if it.elapsed_ms != 0 {
-                e.ended_ms = it.at_ms + it.elapsed_ms;
-            }
-        } else if k == .Error {
-            e = tui_render::RenderEntry::new(.Error, &it.text);
-            e.label = it.label.copy();
-        } else if k == .Image {
-            // The daemon's stock alt text is not a caption.
-            e = tui_render::RenderEntry::new(.Image, if it.text == "attached image" { "" } else { &it.text });
-            e.status = image_fit(it, width).rows.u16();
-        }
-        e.time = time_label(m, it.at_ms);
-        out.push(e);
+        out.push(build_entry_for_item(m, i, last_call, width));
         items.push(i);
-    }
-    return out;
-}
-
-// Accordion states for the runs of two or more consecutive calls: the user's choice, else open
-// when tools auto-expand or while the run is running. A run that opens because it is running
-// lands in `pins` so it stays open after its calls finish (until the user collapses it).
-fn run_views(m: &Model, entries: &tui_render::RenderEntry[], items: &u64[], pins: &mut u64[]) -> tui_render::RunView[] {
-    mut out := tui_render::RunView[];
-    auto := m.settings.values.auto_expand_tools;
-    mut i: u64 = 0;
-    n := entries.len();
-    while i < n {
-        if !tui_render::is_operation_entry(&entries[i]) {
-            i += 1;
-            continue;
-        }
-        mut j := i + 1;
-        while (j < n) && tui_render::is_operation_entry(&entries[j]) {
-            j += 1;
-        }
-        if j - i >= 2 {
-            bid := m.items[items[i]].block_id;
-            mut found := false;
-            for r in &m.run_views {
-                if r.block_id == bid {
-                    out.push(tui_render::RunView { start: i, expanded: r.expanded, scroll: r.scroll, follow: r.follow });
-                    found = true;
-                }
-            }
-            if !found {
-                mut running := false;
-                for k in i..j {
-                    running = running || m.items[items[k]].is_running();
-                }
-                if running {
-                    pins.push(bid);
-                }
-                if auto || running {
-                    out.push(tui_render::RunView { start: i, expanded: true, scroll: 0, follow: true });
-                }
-            }
-        }
-        i = j;
     }
     return out;
 }
@@ -1285,20 +1304,25 @@ const RUN_HEADER_BODY: u64 = 1099511627776;
 
 // Selection rows, in row order: top-level entries by logical offset, run headers and the calls
 // inside an expanded run by row (a call by its row within the run's content, stable while the
-// run's viewport scrolls).
+// run's viewport scrolls). Linear in `rows.len() + runs.len()`.
 fn selection_ranges(t: &tui_render::RenderedTranscript) -> tui_select::SelectionRowRange[] {
     mut out := tui_select::SelectionRowRange[];
     mut next_run: u64 = 0;
+    mut active_run: u64 = 0;
     for r in &t.rows {
         while (next_run < t.runs.len()) && (t.runs[next_run].header_row < r.start) {
             h := &t.runs[next_run];
             out.push(tui_select::SelectionRowRange::nested_entry(h.start_entry, h.header_row, h.header_row + 1, RUN_HEADER_BODY));
             next_run += 1;
         }
+        while (active_run < t.runs.len()) && ((t.runs[active_run].content_end <= t.runs[active_run].content_start) || (t.runs[active_run].content_end <= r.start)) {
+            active_run += 1;
+        }
         mut nested := false;
         mut body_start: u64 = 0;
-        for run in &t.runs {
-            if (run.content_end > run.content_start) && (r.start >= run.content_start) && (r.end <= run.content_end) {
+        if active_run < t.runs.len() {
+            run := &t.runs[active_run];
+            if (r.start >= run.content_start) && (r.end <= run.content_end) {
                 nested = true;
                 body_start = run.offset + (r.start - run.content_start);
             }
@@ -1338,10 +1362,74 @@ pub fn run_viewport_h(m: &Model) -> u64 {
     return (m.layout.transcript_h.u64() / 4).max(tui_render::RUN_VIEWPORT_MIN).min(tui_render::RUN_VIEWPORT_MAX);
 }
 
+struct SegPlan {
+    seg_start: u64,
+    seg_end: u64,
+    first_block_id: u64,
+    key: u64,
+    has_run_view: bool,
+    run_expanded: bool,
+    run_scroll: u64,
+    run_follow: bool
+}
+
+fn find_old_segment(old_segs: &RenderSegCache[], first_block_id: u64, key: u64, hint: u64) -> u64? {
+    if (hint < old_segs.len()) && (old_segs[hint].first_block_id == first_block_id) && (old_segs[hint].key == key) {
+        return Some(hint);
+    }
+    for k in old_segs.len() {
+        if (old_segs[k].first_block_id == first_block_id) && (old_segs[k].key == key) {
+            return Some(k);
+        }
+    }
+    return None;
+}
+
+fn render_plan_segment(m: &Model, dst: &mut tui_render::RenderedTranscript, next_link: &mut u32, p: &SegPlan, items: &u64[], last_call: u64, width: u64, rvh: u64) -> tui_render::SegmentSpan {
+    mut seg_entries := tui_render::RenderEntry[];
+    for k in p.seg_start..p.seg_end {
+        seg_entries.push(build_entry_for_item(m, items[k], last_call, width));
+    }
+    mut opts := tui_render::RenderOptions::new(width);
+    opts.now_ms = m.wall_ms;
+    opts.hovered_entry = tui_render::NO_INDEX;
+    opts.hovered_link = 0;
+    opts.animate = false;
+    opts.viewport_h = rvh;
+    if p.has_run_view {
+        opts.runs.push(tui_render::RunView { start: 0, expanded: p.run_expanded, scroll: p.run_scroll, follow: p.run_follow });
+    }
+    return tui_render::append_segment(dst, next_link, &seg_entries, p.seg_start, &opts);
+}
+
+fn rebuild_transcript_indices(m: &mut Model) {
+    m.sel_ranges = selection_ranges(&m.rendered);
+    m.running_rows.clear();
+    for r in &m.rendered.runs {
+        if r.running {
+            m.running_rows.push(r.header_row);
+        }
+    }
+    m.image_rows.clear();
+    for ri, r in &m.rendered.rows {
+        if (r.entry_idx < m.entry_running.len()) && m.entry_running[r.entry_idx] {
+            m.running_rows.push(r.start);
+        }
+        if r.entry_idx < m.entry_items.len() {
+            item_i := m.entry_items[r.entry_idx];
+            if (item_i < m.items.len()) && (m.items[item_i].kind == .Image) {
+                m.image_rows.push(ri);
+            }
+        }
+    }
+}
+
 // Renders the transcript at the layout's width unless nothing it depends on changed (items,
-// width, hover, runs, labels; the clock only while a timer runs). True when it re-rendered.
+// width, runs, labels; the clock only while a timer runs). Reuses unchanged segments in place
+// on streaming/tail updates and splices cached segments on middle edits or history prepends.
 pub fn ensure_rendered(m: &mut Model) -> bool {
     width := m.layout.text_w.u64().max(1);
+    rvh := run_viewport_h(m);
     mut running := false;
     mut h: u64 = 14695981039346656037;
     h = mix(h, width);
@@ -1350,15 +1438,16 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
         h = mix(mix(h, it.block_id), it.rev);
         running = running || it.is_running();
     }
-    h = mix(h, run_viewport_h(m));
+    h = mix(h, rvh);
     for r in &m.run_views {
         h = mix(mix(mix(mix(h, r.block_id), r.scroll), flag(r.expanded)), flag(r.follow));
     }
     v := &m.settings.values;
     h = mix_bytes(mix_bytes(h, &v.user_label), &v.assistant_label);
     h = mix(mix(mix(h, v.utc_offset_s.wrap_u64()), flag(v.auto_expand_tools)), v.diff_expansion);
+    mut sec: u64 = 0;
     if running {
-        sec := if m.freeze_timers && (m.frozen_timer_sec != 0) { m.frozen_timer_sec } else { m.wall_ms / 1000 };
+        sec = if m.freeze_timers && (m.frozen_timer_sec != 0) { m.frozen_timer_sec } else { m.wall_ms / 1000 };
         if !m.freeze_timers {
             m.frozen_timer_sec = sec;
         }
@@ -1368,42 +1457,201 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
     if h == m.render_key {
         return false;
     }
+    if m.render_key == 0 {
+        m.render_segs.clear();
+        m.rendered.lines.clear();
+        m.rendered.meta.clear();
+        m.rendered.links.clear();
+        m.rendered.rows.clear();
+        m.rendered.runs.clear();
+        m.render_next_link = 0;
+    }
+    mut last_call := m.items.len();
     mut items := u64[];
-    entries := build_entries(m, width, &mut items);
-    mut opts := tui_render::RenderOptions::new(width);
-    opts.now_ms = m.wall_ms;
-    // Hover styling is applied directly onto visible viewport rows in `draw_transcript`, so moving
-    // the pointer or scrolling never triggers a full transcript re-render.
-    opts.hovered_entry = tui_render::NO_INDEX;
-    opts.hovered_link = 0;
-    opts.animate = false;
-    opts.viewport_h = run_viewport_h(m);
+    mut flags := bool[];
+    for i, it in &m.items {
+        k := it.kind;
+        if ((k == .Tool) || (k == .Diff)) && !is_user_message_call(it) {
+            last_call = i;
+        }
+        if (k == .Checkpoint) || ((k == .Tool) && is_user_message_call(it)) {
+            continue;
+        }
+        items.push(i);
+        flags.push(it.is_running());
+    }
+    auto := m.settings.values.auto_expand_tools;
+    diff_exp := m.settings.values.diff_expansion;
+    utc_off := m.settings.values.utc_offset_s.wrap_u64();
+    mut plans := SegPlan[];
     mut pins := u64[];
-    opts.runs = run_views(m, &entries, &items, &mut pins);
+    mut ei: u64 = 0;
+    en := items.len();
+    while ei < en {
+        mut ej := ei + 1;
+        if is_operation_item(&m.items[items[ei]]) {
+            while (ej < en) && is_operation_item(&m.items[items[ej]]) {
+                ej += 1;
+            }
+        }
+        first_bid := m.items[items[ei]].block_id;
+        mut sk: u64 = 14695981039346656037;
+        sk = mix(sk, width);
+        sk = mix(sk, utc_off);
+        sk = mix(sk, ej - ei);
+        mut seg_running := false;
+        for k in ei..ej {
+            idx := items[k];
+            it := &m.items[idx];
+            sk = mix(mix(mix(sk, it.block_id), it.rev), item_kind_tag(it.kind));
+            sk = mix(mix(sk, it.text.len()), it.status.u64());
+            sk = mix(mix(sk, flag(it.expanded)), flag(it.streaming));
+            sk = mix(mix(sk, it.at_ms), it.elapsed_ms);
+            if it.kind == .User {
+                sk = mix_bytes(sk, &m.settings.values.user_label);
+            } else if it.kind == .Assistant {
+                sk = mix_bytes(sk, &m.settings.values.assistant_label);
+            } else if (it.kind == .Tool) || (it.kind == .Diff) {
+                sk = mix(mix(sk, diff_exp), flag(idx == last_call));
+            }
+            if it.is_running() {
+                seg_running = true;
+                sk = mix(sk, sec);
+            } else if (it.kind == .Goal) && (it.at_ms != 0) && (it.elapsed_ms == 0) {
+                sk = mix(sk, m.wall_ms / 1000);
+            }
+        }
+        mut has_rv := false;
+        mut rv_exp := false;
+        mut rv_scroll: u64 = 0;
+        mut rv_follow := false;
+        if ej - ei >= 2 {
+            mut found := false;
+            for r in &m.run_views {
+                if r.block_id == first_bid {
+                    has_rv = true;
+                    rv_exp = r.expanded;
+                    rv_scroll = r.scroll;
+                    rv_follow = r.follow;
+                    found = true;
+                }
+            }
+            if !found {
+                if seg_running {
+                    pins.push(first_bid);
+                }
+                if auto || seg_running {
+                    has_rv = true;
+                    rv_exp = true;
+                    rv_scroll = 0;
+                    rv_follow = true;
+                }
+            }
+            sk = mix(mix(sk, rvh), flag(auto));
+            sk = mix(mix(mix(mix(sk, flag(has_rv)), flag(rv_exp)), rv_scroll), flag(rv_follow));
+        }
+        plans.push(SegPlan {
+            seg_start: ei,
+            seg_end: ej,
+            first_block_id: first_bid,
+            key: sk.max(1),
+            has_run_view: has_rv,
+            run_expanded: rv_exp,
+            run_scroll: rv_scroll,
+            run_follow: rv_follow
+        });
+        ei = ej;
+    }
     for bid in &pins {
         m.run_views.push(RunUi { block_id: bid.*, expanded: true, scroll: 0, follow: true });
     }
-    m.rendered = tui_render::render_transcript(&entries, &opts);
-    m.sel_ranges = selection_ranges(&m.rendered);
-    mut flags := bool[];
-    for k in items.len() {
-        flags.push(m.items[items[k]].is_running());
+    mut prefix: u64 = 0;
+    limit := plans.len().min(m.render_segs.len());
+    while (prefix < limit) && (m.render_segs[prefix].first_block_id == plans[prefix].first_block_id) && (m.render_segs[prefix].key == plans[prefix].key) && (m.render_segs[prefix].span.entry_start == plans[prefix].seg_start) {
+        prefix += 1;
+    }
+    // Check whether any segment past the unchanged prefix can be spliced from the previous render
+    // (middle accordion toggle, active goal timer tick, or prepended older history).
+    mut has_suffix_reuse := false;
+    if (prefix < m.render_segs.len()) && (prefix < plans.len()) {
+        for p in prefix..plans.len() {
+            if find_old_segment(&m.render_segs, plans[p].first_block_id, plans[p].key, p).is_some() {
+                has_suffix_reuse = true;
+                break;
+            }
+        }
+    }
+    if !has_suffix_reuse {
+        // Fast path A (streaming token deltas, new messages, tail tool timers): keep prefix in
+        // place with zero copies, truncate at the first changed segment, and render only the tail.
+        if prefix < m.render_segs.len() {
+            cut := m.render_segs[prefix].span;
+            m.rendered.lines.truncate(cut.seg_line_start);
+            m.rendered.meta.truncate(cut.seg_line_start);
+            m.rendered.links.truncate(cut.link_start);
+            m.rendered.rows.truncate(cut.row_start);
+            m.rendered.runs.truncate(cut.run_start);
+            m.render_next_link = cut.link_base;
+            m.render_segs.truncate(prefix);
+        }
+        mut dst := tui_render::RenderedTranscript {
+            lines: m.rendered.lines.replace(tui_markdown::StyledLine[]),
+            meta: m.rendered.meta.replace(tui_render::LineMeta[]),
+            links: m.rendered.links.replace(tui_render::LinkSpan[]),
+            rows: m.rendered.rows.replace(tui_render::RowRange[]),
+            runs: m.rendered.runs.replace(tui_render::ToolRunRange[])
+        };
+        mut next_link := m.render_next_link;
+        mut new_segs := m.render_segs.replace(RenderSegCache[]);
+        for p in prefix..plans.len() {
+            sp := render_plan_segment(m, &mut dst, &mut next_link, &plans[p], &items, last_call, width, rvh);
+            new_segs.push(RenderSegCache { first_block_id: plans[p].first_block_id, key: plans[p].key, span: sp });
+        }
+        m.rendered = dst;
+        m.render_next_link = next_link;
+        m.render_segs = new_segs;
+    } else {
+        // Fast path B (middle edit / history prepend): splice every unchanged segment without
+        // re-parsing markdown or re-highlighting code/diffs.
+        old := tui_render::RenderedTranscript {
+            lines: m.rendered.lines.replace(tui_markdown::StyledLine[]),
+            meta: m.rendered.meta.replace(tui_render::LineMeta[]),
+            links: m.rendered.links.replace(tui_render::LinkSpan[]),
+            rows: m.rendered.rows.replace(tui_render::RowRange[]),
+            runs: m.rendered.runs.replace(tui_render::ToolRunRange[])
+        };
+        old_segs := m.render_segs.replace(RenderSegCache[]);
+        mut dst := tui_render::RenderedTranscript {
+            lines: tui_markdown::StyledLine[],
+            meta: tui_render::LineMeta[],
+            links: tui_render::LinkSpan[],
+            rows: tui_render::RowRange[],
+            runs: tui_render::ToolRunRange[]
+        };
+        mut next_link: u32 = 0;
+        mut new_segs := RenderSegCache[];
+        for p in plans.len() {
+            sp := match find_old_segment(&old_segs, plans[p].first_block_id, plans[p].key, p) {
+                Some(oi) => tui_render::splice_segment(&mut dst, &mut next_link, &old, &old_segs[oi].span, plans[p].seg_start),
+                None => render_plan_segment(m, &mut dst, &mut next_link, &plans[p], &items, last_call, width, rvh)
+            };
+            new_segs.push(RenderSegCache { first_block_id: plans[p].first_block_id, key: plans[p].key, span: sp });
+        }
+        m.rendered = dst;
+        m.render_next_link = next_link;
+        m.render_segs = new_segs;
     }
     m.entry_items = items;
     m.entry_running = flags;
+    rebuild_transcript_indices(m);
     m.render_key = h;
     return true;
 }
 
 // Whether transcript row `row` is the header of something running (it pulses).
 fn running_header(m: &Model, row: u64) -> bool {
-    for r in &m.rendered.runs {
-        if r.running && (r.header_row == row) {
-            return true;
-        }
-    }
-    for r in &m.rendered.rows {
-        if (r.start == row) && (r.entry_idx < m.entry_running.len()) && m.entry_running[r.entry_idx] {
+    for rr in &m.running_rows {
+        if rr.* == row {
             return true;
         }
     }
@@ -1420,18 +1668,21 @@ pub fn draw_line(grid: &mut tui_term::CellGrid, x: u16, y: u16, w: u16, line: &t
 
 fn draw_line_clip(grid: &mut tui_term::CellGrid, x: u16, y: u16, fill_w: u16, clip_w: u16, line: &tui_markdown::StyledLine) {
     fill := line.fill;
-    grid.fill(x, y, fill_w, 1, st(tui_term::RESET, fill, 0));
     max_x := (x.u64() + clip_w.u64()).min(grid.cols().u64()).u16();
+    fill_end := (x.u64() + fill_w.u64()).min(grid.cols().u64()).u16();
     mut cx := x;
     for s in &line.spans {
+        if cx >= max_x {
+            break;
+        }
         mut style := s.style;
         if style.bg == tui_term::RESET {
             style.bg = fill;
         }
-        if cx >= max_x {
-            break;
-        }
         cx = grid.put_text(cx, y, max_x, &s.text, style);
+    }
+    if cx < fill_end {
+        grid.fill(cx, y, fill_end - cx, 1, st(tui_term::RESET, fill, 0));
     }
 }
 
@@ -1654,20 +1905,38 @@ fn launch_text_w(w: u64) -> u64 {
 // row, centered in `responsive_launch_width` columns above a one-line status. Chat: the
 // transcript from the top, a blank row, the status row, the composer band (its lines plus a pad
 // row above and below) and the footer.
-pub fn compute_layout(cols: u16, rows: u16, s: &tui_state::TuiState, m: &Model) -> Layout {
-    v := &m.settings.values;
+fn ensure_composer_layout(m: &mut Model, text: &[u8], cursor: u64, w: u64) {
+    width := w.max(1);
+    if m.composer_cache_valid && (m.composer_cache_w == width) && (m.composer_cache_cursor == cursor) && (m.composer_cache_text == text) {
+        return;
+    }
+    m.composer_cache = composer_layout(text, cursor, width);
+    m.composer_cache_text = text.copy();
+    m.composer_cache_cursor = cursor;
+    m.composer_cache_w = width;
+    m.composer_cache_valid = true;
+}
+
+fn composer_content_lines_cached(m: &mut Model, text: &[u8], cursor: u64, w: u64, max_lines: u64) -> u64 {
+    if text.len() == 0 {
+        return 1;
+    }
+    ensure_composer_layout(m, text, cursor, w);
+    return m.composer_cache.lines.len().max(m.composer_cache.cursor_row + 1).max(1).min(max_lines);
+}
+
+fn compute_layout_cached(cols: u16, rows: u16, s: &tui_state::TuiState, m: &mut Model) -> Layout {
     c := cols.u64();
     r := rows.u64();
-    margin := v.horizontal_margin.min(c / 8);
+    margin := m.settings.values.horizontal_margin.min(c / 8);
     w := sub(c, margin * 2).max(1);
     x0 := (c - w.min(c)) / 2;
-    max_lines := v.composer_max_height.max(1);
-    footer_h: u64 = if v.show_footer && (r > 4) { 1 } else { 0 };
+    max_lines := m.settings.values.composer_max_height.max(1);
+    footer_h: u64 = if m.settings.values.show_footer && (r > 4) { 1 } else { 0 };
     launch := (m.items.len() == 0) && !m.focused_subagent;
     if launch {
         lw := tui_chrome::responsive_launch_width(w.u16()).u64().min(w);
-        cl := composer_layout(&s.composer.text, s.composer.cursor, launch_text_w(lw));
-        content := cl.lines.len().max(cl.cursor_row + 1).max(1).min(max_lines);
+        content := composer_content_lines_cached(m, &s.composer.text, s.composer.cursor, launch_text_w(lw), max_lines);
         controls_h: u64 = 1;
         ch := (content + 1).min(sub(r, 7 + controls_h).max(1));
         area_h := sub(r, footer_h);
@@ -1681,8 +1950,58 @@ pub fn compute_layout(cols: u16, rows: u16, s: &tui_state::TuiState, m: &Model) 
             footer_y: sub(r, footer_h).u16(), footer_h: footer_h.u16(), hero_y: ly.u16(), controls_y: (ly + 7 + ch + 1).u16()
         };
     }
-    cl := composer_layout(&s.composer.text, s.composer.cursor, composer_text_w(w));
-    content := cl.lines.len().max(cl.cursor_row + 1).max(1).min(max_lines);
+    content := composer_content_lines_cached(m, &s.composer.text, s.composer.cursor, composer_text_w(w), max_lines);
+    ch := (content + 2).min(sub(r, footer_h + 3).max(1));
+    footer_y := sub(r, footer_h);
+    composer_y := sub(footer_y, ch);
+    status_y := sub(composer_y, 1);
+    transcript_h := if status_y >= 2 { status_y - 1 } else { status_y };
+    tw := if m.overflows && (w > 4) { w - 2 } else { w };
+    return Layout {
+        cols: cols, rows: rows, launch: false, x0: x0.u16(), w: w.u16(),
+        transcript_y: 0, transcript_h: transcript_h.u16(), text_w: tw.u16(),
+        status_y: status_y.u16(), composer_x: x0.u16(), composer_w: w.u16(), composer_y: composer_y.u16(), composer_h: ch.u16(),
+        footer_y: footer_y.u16(), footer_h: footer_h.u16(), hero_y: 0, controls_y: 0
+    };
+}
+
+pub fn compute_layout(cols: u16, rows: u16, s: &tui_state::TuiState, m: &Model) -> Layout {
+    v := &m.settings.values;
+    c := cols.u64();
+    r := rows.u64();
+    margin := v.horizontal_margin.min(c / 8);
+    w := sub(c, margin * 2).max(1);
+    x0 := (c - w.min(c)) / 2;
+    max_lines := v.composer_max_height.max(1);
+    footer_h: u64 = if v.show_footer && (r > 4) { 1 } else { 0 };
+    launch := (m.items.len() == 0) && !m.focused_subagent;
+    if launch {
+        lw := tui_chrome::responsive_launch_width(w.u16()).u64().min(w);
+        content: u64 = if s.composer.text.len() == 0 {
+            1
+        } else {
+            cl := composer_layout(&s.composer.text, s.composer.cursor, launch_text_w(lw));
+            cl.lines.len().max(cl.cursor_row + 1).max(1).min(max_lines)
+        };
+        controls_h: u64 = 1;
+        ch := (content + 1).min(sub(r, 7 + controls_h).max(1));
+        area_h := sub(r, footer_h);
+        launch_h := (ch + 9 + controls_h).min(area_h);
+        ly := sub(area_h, launch_h) / 2;
+        lx := x0 + sub(w, lw) / 2;
+        return Layout {
+            cols: cols, rows: rows, launch: true, x0: x0.u16(), w: w.u16(),
+            transcript_y: 0, transcript_h: 0, text_w: w.u16(),
+            status_y: area_h.u16(), composer_x: lx.u16(), composer_w: lw.u16(), composer_y: (ly + 7).u16(), composer_h: ch.u16(),
+            footer_y: sub(r, footer_h).u16(), footer_h: footer_h.u16(), hero_y: ly.u16(), controls_y: (ly + 7 + ch + 1).u16()
+        };
+    }
+    content: u64 = if s.composer.text.len() == 0 {
+        1
+    } else {
+        cl := composer_layout(&s.composer.text, s.composer.cursor, composer_text_w(w));
+        cl.lines.len().max(cl.cursor_row + 1).max(1).min(max_lines)
+    };
     // Status row, blank row and at least one transcript row stay above the composer.
     ch := (content + 2).min(sub(r, footer_h + 3).max(1));
     footer_y := sub(r, footer_h);
@@ -1754,40 +2073,64 @@ pub fn scroll_for_thumb(sb: &Scrollbar, grab: u16, pointer_y: u16, max_scroll: u
 }
 
 fn draw_transcript(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state::TuiState) {
+    th := m.layout.transcript_h.u64();
+    draw_transcript_band(grid, m, s, 0, th, true);
+}
+
+fn draw_transcript_band(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state::TuiState, band_start: u64, band_end: u64, full: bool) {
     // Only reserve scrollbar wrap margin when the transcript actually overflows; cards always fill full `lay.w`.
     // `m.overflows` is preserved in `compute_layout` so overflowing transcripts never trigger
     // `lay != m.layout` (and double re-renders + DIRTY_FULL_REDRAW) on every animation frame.
-    ensure_rendered(m);
-    over := m.rendered.lines.len() > m.layout.transcript_h.u64();
-    if over != m.overflows {
-        m.overflows = over;
-        want_text_w := if over && (m.layout.w > 4) { m.layout.w - 2 } else { m.layout.w };
-        if m.layout.text_w != want_text_w {
-            m.layout.text_w = want_text_w;
-            ensure_rendered(m);
+    if full {
+        ensure_rendered(m);
+        over := m.rendered.lines.len() > m.layout.transcript_h.u64();
+        if over != m.overflows {
+            m.overflows = over;
+            want_text_w := if over && (m.layout.w > 4) { m.layout.w - 2 } else { m.layout.w };
+            if m.layout.text_w != want_text_w {
+                m.layout.text_w = want_text_w;
+                ensure_rendered(m);
+            }
         }
     }
     lay := m.layout;
     total := m.rendered.lines.len();
-    s.viewport.rows = lay.transcript_h;
-    if m.preserve_bottom_scroll {
-        s.viewport.set_content_lines_prepend(total);
-        m.preserve_bottom_scroll = false;
-    } else {
-        s.viewport.set_content_lines(total);
-    }
-    first := s.viewport.first_visible_line();
-    m.first_visible = first;
-    m.image_slots.clear();
-    grid.fill(0, lay.transcript_y, lay.cols, lay.transcript_h, tui_term::PLAIN);
     h := lay.transcript_h.u64();
+    if full {
+        s.viewport.rows = lay.transcript_h;
+        if m.preserve_bottom_scroll {
+            s.viewport.set_content_lines_prepend(total);
+            m.preserve_bottom_scroll = false;
+        } else {
+            s.viewport.set_content_lines(total);
+        }
+        m.first_visible = s.viewport.first_visible_line();
+        m.image_slots.clear();
+    }
+    first := m.first_visible;
+    r0 := band_start.min(h);
+    r1 := band_end.min(h);
+    if r0 >= r1 {
+        return;
+    }
+    // Only clear margins and empty rows past `total`; `draw_line_clip` writes every column in `lay.x0..lay.x0+lay.w`.
+    if lay.x0 > 0 {
+        grid.fill(0, lay.transcript_y + r0.u16(), lay.x0, (r1 - r0).u16(), tui_term::PLAIN);
+    }
+    right_x := lay.x0 + lay.w;
+    if right_x < lay.cols {
+        grid.fill(right_x, lay.transcript_y + r0.u16(), lay.cols - right_x, (r1 - r0).u16(), tui_term::PLAIN);
+    }
+    avail := sub(total, first);
+    content_end := r1.min(avail);
+    if content_end < r1 {
+        blank_r0 := r0.max(content_end);
+        grid.fill(lay.x0, lay.transcript_y + blank_r0.u16(), lay.w, (r1 - blank_r0).u16(), tui_term::PLAIN);
+    }
     pulse := m.settings.values.animations;
     spin := tui_chrome::spinner_frame_glyph(s.pulse.frame).bytes();
-    for r in h {
+    for r in r0..content_end {
         row := first + r;
-        if row >= total {
-            break;
-        }
         y := lay.transcript_y + r.u16();
         if pulse && running_header(m, row) {
             mut l := copy_line(&m.rendered.lines[row]);
@@ -1803,7 +2146,10 @@ fn draw_transcript(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_sta
     }
     if m.hovered_link != 0 {
         for l in &m.rendered.links {
-            if (l.id == m.hovered_link) && (l.row >= first) && (l.row < first + h) && (l.start < lay.text_w.u64()) {
+            if l.row >= first + h {
+                break;
+            }
+            if (l.id == m.hovered_link) && (l.row >= first) && (l.start < lay.text_w.u64()) {
                 y := lay.transcript_y + (l.row - first).u16();
                 end_col := l.end.min(lay.text_w.u64());
                 for cx in l.start..end_col {
@@ -1817,18 +2163,25 @@ fn draw_transcript(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_sta
         }
     }
     // A hovered run header lifts like OG's.
-    for run in &m.rendered.runs {
-        if (run.start_entry == m.hovered_run) && (run.header_row >= first) && (run.header_row < first + h) {
-            paint_row_bg(grid, lay.x0, lay.transcript_y + (run.header_row - first).u16(), lay.w, tui_term::MESSAGE_HOVER_BG);
+    if m.hovered_run != tui_render::NO_INDEX {
+        for run in &m.rendered.runs {
+            if run.header_row >= first + h {
+                break;
+            }
+            if (run.start_entry == m.hovered_run) && (run.header_row >= first) {
+                paint_row_bg(grid, lay.x0, lay.transcript_y + (run.header_row - first).u16(), lay.w, tui_term::MESSAGE_HOVER_BG);
+            }
         }
     }
     // Image tiles keep their full laid-out cell size (matching `image_fit`) while clamping the
     // visible vertical slice into the transcript viewport, so scrolling clips smoothly without
     // resizing or re-encoding the image on every row.
-    for r in &m.rendered.rows {
-        match m.item_of(r.entry_idx) {
-            Some(i) => {
-                if m.items[i].kind == .Image {
+    if full {
+    for ri in &m.image_rows {
+        if ri.* < m.rendered.rows.len() {
+            r := &m.rendered.rows[ri.*];
+            match m.item_of(r.entry_idx) {
+                Some(i) => {
                     fit := image_fit(&m.items[i], lay.text_w.u64());
                     img_start := r.start;
                     img_end := img_start + fit.rows.u64();
@@ -1845,10 +2198,11 @@ fn draw_transcript(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_sta
                             skip_rows: (vis_start - img_start).u16()
                         });
                     }
-                }
-            },
-            None => {}
+                },
+                None => {}
+            }
         }
+    }
     }
     match &m.find {
         Some(f) => { tui_chrome::highlight_find_matches(grid, f, first, lay.transcript_y, lay.transcript_h, lay.x0); },
@@ -1869,8 +2223,13 @@ fn draw_transcript(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_sta
     if sb.visible {
         color := if m.scrollbar_hover { tui_term::SCROLLBAR_THUMB_HOVER } else { tui_term::SCROLLBAR_THUMB };
         col := lay.x0 + lay.w - 1;
+        by0 := lay.transcript_y + r0.u16();
+        by1 := lay.transcript_y + r1.u16();
         for dy in sb.thumb_h.u64() {
             ry := sb.thumb_y + dy.u16();
+            if !full && ((ry < by0) || (ry >= by1)) {
+                continue;
+            }
             existing := grid.get(col, ry);
             grid.put_text(col, ry, col + 1, "▐", st(color, existing.bg, 0));
         }
@@ -1896,12 +2255,18 @@ fn push_transcript_hits(m: &Model, s: &mut tui_state::TuiState) {
         }
     }
     for run in &m.rendered.runs {
-        if (run.header_row >= first) && (run.header_row < first + h) {
+        if run.header_row >= first + h {
+            break;
+        }
+        if run.header_row >= first {
             s.viewport.push_hit(tui_state::Rect { x: lay.x0, y: lay.transcript_y + (run.header_row - first).u16(), w: lay.text_w, h: 1 }, .RunHeader(run.start_entry));
         }
     }
     for l in &m.rendered.links {
-        if (l.row >= first) && (l.row < first + h) && (l.start < lay.text_w.u64()) {
+        if l.row >= first + h {
+            break;
+        }
+        if (l.row >= first) && (l.start < lay.text_w.u64()) {
             w := (l.end.min(lay.text_w.u64()) - l.start).max(1);
             s.viewport.push_hit(tui_state::Rect { x: lay.x0 + l.start.u16(), y: lay.transcript_y + (l.row - first).u16(), w: w.u16(), h: 1 }, .Link(l.id));
         }
@@ -2155,9 +2520,8 @@ fn push_pill_hits(m: &Model, s: &mut tui_state::TuiState) {
     }
 }
 
-fn draw_status_row(grid: &mut tui_term::CellGrid, m: &mut Model, s: &tui_state::TuiState) {
-    input := status_input(m, s);
-    m.pills = tui_chrome::draw_active_status_bar(grid, m.layout.status_y, &input);
+fn draw_status_row(grid: &mut tui_term::CellGrid, m: &mut Model, input: &tui_chrome::StatusInput) {
+    m.pills = tui_chrome::draw_active_status_bar(grid, m.layout.status_y, input);
     // Thread find sits on the blank row between the transcript and the status line.
     lay := m.layout;
     if lay.status_y > lay.transcript_y + lay.transcript_h {
@@ -2170,14 +2534,13 @@ fn draw_status_row(grid: &mut tui_term::CellGrid, m: &mut Model, s: &tui_state::
 }
 
 // The footer: tui_chrome's hints and metadata; a notice (or the ultrathink hint) takes the left.
-fn draw_footer_row(grid: &mut tui_term::CellGrid, m: &mut Model, s: &tui_state::TuiState) {
+fn draw_footer_row(grid: &mut tui_term::CellGrid, m: &mut Model, input: &tui_chrome::StatusInput) {
     lay := m.layout;
     if lay.footer_h == 0 {
         return;
     }
     y := lay.footer_y;
-    input := status_input(m, s);
-    hits := tui_chrome::draw_active_footer(grid, y, &input);
+    hits := tui_chrome::draw_active_footer(grid, y, input);
     mut right := lay.cols.u64();
     for h in &hits {
         if h.kind != .KeyHints {
@@ -2201,11 +2564,17 @@ fn draw_footer_row(grid: &mut tui_term::CellGrid, m: &mut Model, s: &tui_state::
     }
 }
 
+fn state_rect(r: tui_chrome::Rect) -> tui_state::Rect {
+    return tui_state::Rect { x: r.x, y: r.y, w: r.w, h: r.h };
+}
+
 // The hovered pill's tooltip (the launch buttons have none), or a hovered link's URL.
-fn draw_tooltip(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::TuiState) {
+// Returns the screen rectangle covered by the tooltip (h == 0 when none was drawn).
+fn draw_tooltip(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::TuiState) -> tui_state::Rect {
+    empty := tui_state::Rect { x: 0, y: 0, w: 0, h: 0 };
     (otag_tip, _) := top_overlay(s);
     if (otag_tip != 0) || m.team_hover_open || m.watch_menu_open || m.shell_menu_open || m.popup_open() {
-        return;
+        return empty;
     }
     gc := grid.cols();
     gr := grid.rows();
@@ -2213,41 +2582,42 @@ fn draw_tooltip(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::TuiStat
         .Link(id) => {
             lay := m.layout;
             for l in &m.rendered.links {
-                if (l.id == id) && (l.row >= m.first_visible) && (l.row < m.first_visible + lay.transcript_h.u64()) && (l.url.len() != 0) {
-                    tui_chrome::draw_hover_tooltip(grid, lay.x0 + l.start.u16(), lay.transcript_y + (l.row - m.first_visible).u16(), &l.url, gc, gr);
-                    return;
+                if l.row >= m.first_visible + lay.transcript_h.u64() {
+                    break;
+                }
+                if (l.id == id) && (l.row >= m.first_visible) && (l.url.len() != 0) {
+                    return state_rect(tui_chrome::draw_hover_tooltip(grid, lay.x0 + l.start.u16(), lay.transcript_y + (l.row - m.first_visible).u16(), &l.url, gc, gr));
                 }
             }
-            return;
+            return empty;
         },
         _ => {}
     }
     let Some(kind) = hovered_pill(s) else {
-        return;
+        return empty;
     };
     if m.layout.launch && ((kind == .Resume) || (kind == .Settings)) {
-        return;
+        return empty;
     }
     (otag, _) := top_overlay(s);
     if (kind == .Agents) && ((otag == 8) || m.team_hover_open) {
-        return;
+        return empty;
     }
     if (kind == .Watches) && m.watch_menu_open {
-        return;
+        return empty;
     }
     if (kind == .Shells) && m.shell_menu_open {
-        return;
+        return empty;
     }
     for p in &m.pills {
         if (p.kind == kind) && (p.tooltip.len() != 0) {
             if kind == .Goal {
-                tui_chrome::draw_titled_hover_tooltip(grid, p.x, p.y, " Goal · left toggle · right clear ", &p.tooltip, tui_term::TODO_ORANGE, gc, gr);
-            } else {
-                tui_chrome::draw_hover_tooltip(grid, p.x, p.y, &p.tooltip, gc, gr);
+                return state_rect(tui_chrome::draw_titled_hover_tooltip(grid, p.x, p.y, " Goal · left toggle · right clear ", &p.tooltip, tui_term::TODO_ORANGE, gc, gr));
             }
-            return;
+            return state_rect(tui_chrome::draw_hover_tooltip(grid, p.x, p.y, &p.tooltip, gc, gr));
         }
     }
+    return empty;
 }
 
 // ---- composer ----
@@ -2255,7 +2625,7 @@ fn draw_tooltip(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::TuiStat
 // The composer's text rows from `tr` with the prompt marker at `marker_x`: placeholder, paste and
 // image tokens, the `ultrathink` rainbow and the composer selection. Returns the first visual
 // line shown (the well scrolls to keep the cursor in view).
-fn draw_composer_text(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::TuiState, marker_x: u16, tr: tui_state::Rect, bg: tui_term::Color, launch: bool, cursor_free: bool) -> u64 {
+fn draw_composer_text(grid: &mut tui_term::CellGrid, m: &mut Model, s: &tui_state::TuiState, marker_x: u16, tr: tui_state::Rect, bg: tui_term::Color, launch: bool, cursor_free: bool) -> u64 {
     attention := m.approval.is_some();
     marker := if attention { " ! " } else { " › " };
     max_x := (tr.x.u64() + tr.w.u64()).min(grid.cols().u64()).u16();
@@ -2291,7 +2661,8 @@ fn draw_composer_text(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::T
         }
         return 0;
     }
-    cl := composer_layout(&c.text, c.cursor, tr.w.u64());
+    ensure_composer_layout(m, &c.text, c.cursor, tr.w.u64());
+    cl := &m.composer_cache;
     first := if cl.cursor_row >= rows { cl.cursor_row + 1 - rows } else { 0 };
     if first == 0 {
         put(grid, marker_x, tr.y, tr.x, marker.bytes(), st(if attention { tui_term::YELLOW } else { tui_term::WHITE }, bg, if attention { tui_term::ATTR_BOLD } else { 0 }));
@@ -2327,7 +2698,9 @@ fn draw_composer_text(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::T
             x = put(grid, x, y, max_x, line[off..seg_end], if in_token { token } else { plain });
             off = seg_end;
         }
-        paint_ultrathink(grid, m, &c.text, start, line, tr.x, y, max_x);
+        if m.ultrathink.len() != 0 {
+            paint_ultrathink(grid, m.settings.values.animations, m.now_ms, &m.ultrathink, &c.text, start, line, tr.x, y, max_x);
+        }
     }
     sel := &s.composer_sel;
     if sel.has_selection() {
@@ -2430,11 +2803,10 @@ pub fn ultrathink_color(letter: u64, letters: u64, phase: u64?) -> tui_term::Col
 
 // Recolours the `ultrathink` letters on one visual composer line (`line` starts at byte `start`
 // of `text` and is drawn from column `x0`).
-fn paint_ultrathink(grid: &mut tui_term::CellGrid, m: &Model, text: &[u8], start: u64, line: &[u8], x0: u16, y: u16, max_x: u16) {
-    animate := m.settings.values.animations;
-    phase := m.now_ms % SHIMMER_INTERVAL_MS;
+fn paint_ultrathink(grid: &mut tui_term::CellGrid, animate: bool, now_ms: u64, ranges: &ByteRange[], text: &[u8], start: u64, line: &[u8], x0: u16, y: u16, max_x: u16) {
+    phase := now_ms % SHIMMER_INTERVAL_MS;
     end := start + line.len();
-    for r in &m.ultrathink {
+    for r in ranges {
         lo := r.start.max(start);
         hi := r.end.min(end).min(text.len());
         if lo >= hi {
@@ -3431,8 +3803,39 @@ fn overlay_is_modal(s: &tui_state::TuiState) -> bool {
 // Draws the dirty regions of `s` into `grid.next` and returns the region bits drawn (0 when the
 // state is clean: nothing is touched and the next diff writes zero bytes). The launch screen is
 // small and redraws whole; a chat redraws transcript, status/footer and composer separately.
+fn tooltip_clear_regions(r: tui_state::Rect, lay: Layout) -> u8 {
+    if (r.w == 0) || (r.h == 0) {
+        return 0;
+    }
+    if lay.launch {
+        return tui_state::DIRTY_FULL_REDRAW;
+    }
+    r_y0 := r.y.u64();
+    r_y1 := r_y0 + r.h.u64();
+    mut bits: u8 = 0;
+    tr_y0 := lay.transcript_y.u64();
+    tr_y1 := tr_y0 + lay.transcript_h.u64();
+    if (r_y0 < tr_y1) && (r_y1 > tr_y0) {
+        bits = bits | tui_state::DIRTY_TRANSCRIPT;
+    }
+    st_y0 := sub(lay.status_y.u64(), 1);
+    st_y1 := lay.status_y.u64() + 1;
+    if (r_y0 < st_y1) && (r_y1 > st_y0) {
+        bits = bits | tui_state::DIRTY_STATUS;
+    }
+    cp_y0 := lay.composer_y.u64();
+    cp_y1 := cp_y0 + lay.composer_h.u64();
+    if (r_y0 < cp_y1) && (r_y1 > cp_y0) {
+        bits = bits | tui_state::DIRTY_COMPOSER;
+    }
+    if (lay.footer_h > 0) && (r_y0 <= lay.footer_y.u64()) && (r_y1 > lay.footer_y.u64()) {
+        bits = bits | tui_state::DIRTY_STATUS;
+    }
+    return bits;
+}
+
 pub fn draw(grid: &mut tui_term::CellGrid, s: &mut tui_state::TuiState, m: &mut Model) -> u8 {
-    lay := compute_layout(grid.cols(), grid.rows(), s, m);
+    lay := compute_layout_cached(grid.cols(), grid.rows(), s, m);
     if lay != m.layout {
         m.layout = lay;
         s.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
@@ -3440,30 +3843,59 @@ pub fn draw(grid: &mut tui_term::CellGrid, s: &mut tui_state::TuiState, m: &mut 
     if s.dirty.is_clean() {
         return 0;
     }
-    d := s.dirty.take();
-    if d.has(tui_state::DIRTY_FULL_REDRAW) {
-        grid.fill(0, 0, grid.cols(), grid.rows(), tui_term::PLAIN);
-    }
-    s.viewport.begin_hits();
+    mut d := s.dirty.take();
     if overlay_is_full_screen(s) {
+        m.last_tooltip_rect = tui_state::Rect { x: 0, y: 0, w: 0, h: 0 };
+        m.last_tooltip_hover = .None;
+        if d.has(tui_state::DIRTY_FULL_REDRAW) {
+            grid.fill(0, 0, grid.cols(), grid.rows(), tui_term::PLAIN);
+        }
+        s.viewport.begin_hits();
         // Settings and sign-in cover everything: they redraw whole and own every hit.
         grid.next.cursor.visible = false;
         draw_overlay(grid, m, s);
         return d.bits;
     }
     modal := overlay_is_modal(s);
+    mut tip_band_clear := false;
+    mut tip_r0: u64 = 0;
+    mut tip_r1: u64 = 0;
+    if (m.last_tooltip_rect.h > 0) && ((s.hover != m.last_tooltip_hover) || modal || m.popup_open() || m.team_hover_open || m.watch_menu_open || m.shell_menu_open || d.has(tui_state::DIRTY_STATUS) || d.has(tui_state::DIRTY_FULL_REDRAW)) {
+        tip_bits := tooltip_clear_regions(m.last_tooltip_rect, lay);
+        if !lay.launch && !d.has(tui_state::DIRTY_TRANSCRIPT) && !d.has(tui_state::DIRTY_FULL_REDRAW) && ((tip_bits & tui_state::DIRTY_TRANSCRIPT) != 0) && (m.image_slots.len() == 0) && m.find.is_none() && s.viewport.selection.is_none() {
+            tr_y0 := lay.transcript_y.u64();
+            tr_y1 := tr_y0 + lay.transcript_h.u64();
+            y0 := m.last_tooltip_rect.y.u64().max(tr_y0);
+            y1 := (m.last_tooltip_rect.y.u64() + m.last_tooltip_rect.h.u64()).min(tr_y1);
+            if y0 < y1 {
+                tip_band_clear = true;
+                tip_r0 = y0 - tr_y0;
+                tip_r1 = y1 - tr_y0;
+            }
+            d.bits = d.bits | (tip_bits & (255 ^ tui_state::DIRTY_TRANSCRIPT));
+        } else {
+            d.bits = d.bits | tip_bits;
+        }
+    }
+    if d.has(tui_state::DIRTY_FULL_REDRAW) {
+        grid.fill(0, 0, grid.cols(), grid.rows(), tui_term::PLAIN);
+    }
+    s.viewport.begin_hits();
     if lay.launch {
         draw_launch(grid, m, s, modal);
     } else {
         if d.has(tui_state::DIRTY_TRANSCRIPT) {
             draw_transcript(grid, m, s);
+        } else if tip_band_clear {
+            draw_transcript_band(grid, m, s, tip_r0, tip_r1, false);
         }
         push_transcript_hits(m, s);
         jump := jump_visible(s);
         if d.has(tui_state::DIRTY_STATUS) || (jump != m.drawn_jump) {
             m.drawn_jump = jump;
-            draw_status_row(grid, m, s);
-            draw_footer_row(grid, m, s);
+            input := status_input(m, s);
+            draw_status_row(grid, m, &input);
+            draw_footer_row(grid, m, &input);
         }
         push_pill_hits(m, s);
         if d.has(tui_state::DIRTY_COMPOSER) || d.has(tui_state::DIRTY_CURSOR) {
@@ -3475,8 +3907,12 @@ pub fn draw(grid: &mut tui_term::CellGrid, s: &mut tui_state::TuiState, m: &mut 
         if m.popup_open() {
             draw_picker_view(grid, m);
         }
-        draw_tooltip(grid, m, s);
+        tip_rect := draw_tooltip(grid, m, s);
+        m.last_tooltip_rect = tip_rect;
+        m.last_tooltip_hover = if tip_rect.h > 0 { s.hover } else { .None };
     } else {
+        m.last_tooltip_rect = tui_state::Rect { x: 0, y: 0, w: 0, h: 0 };
+        m.last_tooltip_hover = .None;
         grid.next.cursor.visible = false;
     }
     (otag, _) := top_overlay(s);
@@ -3545,14 +3981,18 @@ impl WheelEasing {
         self.remaining = 0;
         self.last_ms = 0;
     }
-    // Lines to scroll for one nominal 16 ms frame (positive up).
-    pub fn step(&mut self) -> i64 {
+    // Lines to scroll for one frame of length `interval_ms` (positive up), preserving the same
+    // lines/sec easing curve at high refresh rates (e.g. 120/165/240 Hz) as at 60 Hz.
+    pub fn step_interval(&mut self, interval_ms: u64) -> i64 {
         r := self.remaining;
         if r == 0 {
             return 0;
         }
+        iv := interval_ms.max(1).min(SCROLL_FRAME_MS);
         mag := if r < 0 { 0 - r } else { r };
-        n := ((mag + 7) / 8).max(1).min(8).min(mag);
+        div := ((8 * SCROLL_FRAME_MS + iv / 2) / iv).max(8).i64();
+        cap := ((8 * iv + SCROLL_FRAME_MS / 2) / SCROLL_FRAME_MS).max(1).min(8).i64();
+        n := ((mag + div - 1) / div).max(1).min(cap).min(mag);
         if r < 0 {
             self.remaining = r + n;
             return 0 - n;
@@ -3560,45 +4000,57 @@ impl WheelEasing {
         self.remaining = r - n;
         return n;
     }
-    // Time-paced advance: steps once on the first frame, waits until 16 ms has elapsed between
-    // steps, and catches up missed frames (up to 16) if a draw ran late.
-    pub fn step_at(&mut self, now_ms: u64) -> i64 {
+    // Lines to scroll for one nominal 16 ms frame (positive up).
+    pub fn step(&mut self) -> i64 {
+        return self.step_interval(SCROLL_FRAME_MS);
+    }
+    // Time-paced advance at display interval `interval_ms`: steps once on the first frame, waits
+    // until `interval_ms` has elapsed between steps, and catches up missed frames if a draw ran late.
+    pub fn step_at_interval(&mut self, now_ms: u64, interval_ms: u64) -> i64 {
         if self.remaining == 0 {
             self.last_ms = 0;
             return 0;
         }
+        iv := interval_ms.max(1).min(SCROLL_FRAME_MS);
         if self.last_ms == 0 {
             self.last_ms = now_ms.max(1);
-            n := self.step();
+            n := self.step_interval(iv);
             if self.remaining == 0 {
                 self.last_ms = 0;
             }
             return n;
         }
-        if now_ms < self.last_ms + SCROLL_FRAME_MS {
+        if now_ms < self.last_ms + iv {
             return 0;
         }
-        frames := ((now_ms - self.last_ms) / SCROLL_FRAME_MS).max(1).min(16);
+        frames := ((now_ms - self.last_ms) / iv).max(1).min(32);
         mut total: i64 = 0;
         for _ in frames {
             if self.remaining == 0 {
                 break;
             }
-            total += self.step();
+            total += self.step_interval(iv);
         }
         if self.remaining == 0 {
             self.last_ms = 0;
         } else {
-            next := self.last_ms + frames * SCROLL_FRAME_MS;
-            self.last_ms = if next + SCROLL_FRAME_MS < now_ms { now_ms } else { next };
+            next := self.last_ms + frames * iv;
+            self.last_ms = if next + iv < now_ms { now_ms } else { next };
         }
         return total;
     }
-    pub fn next_due_ms(&self, now_ms: u64) -> u64 {
+    pub fn step_at(&mut self, now_ms: u64) -> i64 {
+        return self.step_at_interval(now_ms, SCROLL_FRAME_MS);
+    }
+    pub fn next_due_ms_interval(&self, now_ms: u64, interval_ms: u64) -> u64 {
+        iv := interval_ms.max(1).min(SCROLL_FRAME_MS);
         if self.last_ms == 0 {
-            return now_ms + SCROLL_FRAME_MS;
+            return now_ms + iv;
         }
-        return (self.last_ms + SCROLL_FRAME_MS).max(now_ms);
+        return (self.last_ms + iv).max(now_ms);
+    }
+    pub fn next_due_ms(&self, now_ms: u64) -> u64 {
+        return self.next_due_ms_interval(now_ms, SCROLL_FRAME_MS);
     }
 }
 

@@ -1790,6 +1790,7 @@ pub struct SavedThread {
 pub const GIT_JOB_COMMIT: u8 = 1;
 pub const GIT_JOB_PUSH: u8 = 2;
 pub const GIT_JOB_PULL: u8 = 3;
+pub const GIT_JOB_STATUS: u8 = 4;
 
 // A non-blocking background git command (push, pull, or staged commit & push).
 pub struct GitJob {
@@ -2095,7 +2096,9 @@ pub struct AppController {
     // True when `goal.get` was triggered explicitly by `/goal` so its reply opens the picker.
     pub goal_picker_requested: bool,
     // Deadline (`now_ms` clock) to flush a pending lone legacy ESC even during streaming.
-    pub esc_due_ms: u64
+    pub esc_due_ms: u64,
+    // Tracks idle<->composing transitions so typing does not redraw the status/footer every key.
+    pub composer_was_empty: bool
 }
 
 impl AppController {
@@ -2181,7 +2184,8 @@ impl AppController {
             ctrl_c_cleared_draft: u8[],
             history_loaded: false,
             goal_picker_requested: false,
-            esc_due_ms: 0
+            esc_due_ms: 0,
+            composer_was_empty: true
         };
     }
 
@@ -3313,6 +3317,21 @@ impl AppController {
             close_proc_pipes(&mut self.git_jobs[i].proc);
             ok := (rc == 0) && (st.state == ffi_sys::BORG_PROC_EXITED) && (st.code == 0);
             job := self.git_jobs.remove(i);
+            if job.kind == GIT_JOB_STATUS {
+                next := if ok { tui_chrome::parse_porcelain_v2(&job.out) } else { None };
+                self.git.refreshes += 1;
+                self.git.insert(&job.cwd, next, now_ms);
+                if job.cwd == self.model.cwd {
+                    before := match &self.model.git { Some(g) => g.tooltip(), None => u8[] };
+                    peeked := self.git.peek(&job.cwd);
+                    after := match &peeked { Some(g) => g.tooltip(), None => u8[] };
+                    self.model.git = peeked;
+                    if before != after {
+                        self.state.dirty.mark(tui_state::DIRTY_STATUS);
+                    }
+                }
+                continue;
+            }
             if job.kind == GIT_JOB_COMMIT {
                 if !ok {
                     err := last_nonempty_line(&job.err);
@@ -3320,7 +3339,7 @@ impl AppController {
                     if err.len() != 0 { msg.append(&err); } else { msg.append("git error"); }
                     self.git.invalidate(&job.cwd);
                     self.sync_git_flags();
-                    self.refresh_git(now_ms);
+                    self.refresh_git_async(now_ms);
                     self.notice(&msg, true);
                     continue;
                 }
@@ -3343,7 +3362,7 @@ impl AppController {
                     if subj.len() == 0 {
                         self.git.invalidate(&job.cwd);
                         self.sync_git_flags();
-                        self.refresh_git(now_ms);
+                        self.refresh_git_async(now_ms);
                         self.notice("Nothing to commit", false);
                         continue;
                     }
@@ -3368,7 +3387,7 @@ impl AppController {
                         None => {
                             self.git.invalidate(&job.cwd);
                             self.sync_git_flags();
-                            self.refresh_git(now_ms);
+                            self.refresh_git_async(now_ms);
                             self.notice("Committed, but could not spawn git push", true);
                         }
                     }
@@ -3382,14 +3401,14 @@ impl AppController {
                 if summary.len() != 0 { msg.append(&summary); } else { msg.append("Pushed"); }
                 self.git.invalidate(&job.cwd);
                 self.sync_git_flags();
-                self.refresh_git(now_ms);
+                self.refresh_git_async(now_ms);
                 self.notice(&msg, false);
                 continue;
             }
             if job.kind == GIT_JOB_PUSH {
                 self.git.invalidate(&job.cwd);
                 self.sync_git_flags();
-                self.refresh_git(now_ms);
+                self.refresh_git_async(now_ms);
                 if ok {
                     summary := last_nonempty_line(&job.err);
                     if summary.len() != 0 { self.notice(&summary, false); } else { self.notice("Pushed", false); }
@@ -3402,7 +3421,7 @@ impl AppController {
             if job.kind == GIT_JOB_PULL {
                 self.git.invalidate(&job.cwd);
                 self.sync_git_flags();
-                self.refresh_git(now_ms);
+                self.refresh_git_async(now_ms);
                 if ok {
                     summary := last_nonempty_line(&job.out);
                     if summary.len() != 0 { self.notice(&summary, false); } else { self.notice("Pulled", false); }
@@ -3466,6 +3485,7 @@ impl AppController {
             self.open_palette();
         } else if cmd == "/clear" {
             self.model.items.clear();
+            self.model.render_key = 0;
             self.model.checkpoints.clear();
             self.model.run_views.clear();
             self.model.find = None;
@@ -4560,11 +4580,17 @@ impl AppController {
     }
 
     fn composer_changed(&mut self) {
-        if !self.state.composer.is_empty() {
+        now_empty := self.state.composer.is_empty();
+        if !now_empty {
             self.ctrl_c_cleared_draft.clear();
         }
-        // The footer's hints follow the draft (idle vs composing).
-        self.state.dirty.mark(tui_state::DIRTY_COMPOSER | tui_state::DIRTY_CURSOR | tui_state::DIRTY_STATUS);
+        // The footer's hints only change when the draft flips between idle and composing.
+        mut flags: u8 = tui_state::DIRTY_COMPOSER | tui_state::DIRTY_CURSOR;
+        if now_empty != self.composer_was_empty {
+            self.composer_was_empty = now_empty;
+            flags = flags | tui_state::DIRTY_STATUS;
+        }
+        self.state.dirty.mark(flags);
         self.refresh_ultrathink();
         self.refresh_popup();
         if self.draft_dir.len() != 0 {
@@ -4746,8 +4772,14 @@ impl AppController {
             }
         }
         if !same {
+            was_empty := self.model.ultrathink.len() == 0;
+            now_empty := ranges.len() == 0;
             self.model.ultrathink = ranges;
-            self.state.dirty.mark(tui_state::DIRTY_COMPOSER);
+            mut flags: u8 = tui_state::DIRTY_COMPOSER;
+            if was_empty != now_empty {
+                flags = flags | tui_state::DIRTY_STATUS;
+            }
+            self.state.dirty.mark(flags);
         }
     }
 
@@ -6513,7 +6545,7 @@ impl AppController {
             self.save_draft_now();
         }
         self.step_git_jobs(now_ms);
-        self.refresh_git(now_ms);
+        self.refresh_git_async(now_ms);
         self.autoscroll_step(now_ms);
         if (self.login_poll_ms == 0) || (now_ms < self.login_poll_ms) {
             return;
@@ -6527,8 +6559,31 @@ impl AppController {
         }
     }
 
-    // The footer's git status: re-read on activity once the cached one is older than its TTL
-    // (an idle TUI never runs git).
+    // Non-blocking footer git status refresh: spawns `git status` in the background so slow
+    // worktrees never stall scrolling, typing, hover, or animations on the UI thread.
+    pub fn refresh_git_async(&mut self, now_ms: u64) {
+        if !self.git_enabled || (self.model.cwd.len() == 0) || self.git.is_fresh(&self.model.cwd, now_ms) || self.has_git_job(GIT_JOB_STATUS) {
+            return;
+        }
+        cwd := self.model.cwd.copy();
+        argv := u8[][
+            "git".bytes().copy(),
+            "-C".bytes().copy(),
+            cwd.copy(),
+            "--no-optional-locks".bytes().copy(),
+            "status".bytes().copy(),
+            "--porcelain=v2".bytes().copy(),
+            "--branch".bytes().copy()
+        ];
+        match spawn_bg_cmd(&argv, &cwd) {
+            Some(proc) => {
+                self.git_jobs.push(GitJob { kind: GIT_JOB_STATUS, cwd: cwd.copy(), proc: proc, out: u8[], err: u8[], started_ms: now_ms, stage: 0, subject: u8[] });
+            },
+            None => {}
+        }
+    }
+
+    // Synchronous footer git status refresh (used by tests and callers needing immediate state).
     pub fn refresh_git(&mut self, now_ms: u64) {
         if !self.git_enabled || (self.model.cwd.len() == 0) || self.git.is_fresh(&self.model.cwd, now_ms) {
             return;
@@ -6664,9 +6719,7 @@ impl AppController {
                     .Entry(_) | .Link(_) | .RunHeader(_) => { self.state.hover = .None; },
                     _ => {}
                 }
-                if was_link {
-                    self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
-                }
+                _ := was_link;
             }
         }
     }
@@ -8601,7 +8654,6 @@ impl AppController {
         }
         self.reindex_checkpoints();
         self.model.preserve_bottom_scroll = true;
-        self.model.render_key = 0;
         self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
         return take;
     }
@@ -8646,7 +8698,8 @@ impl AppController {
         self.model.wall_ms = self.wall_ms();
         self.step_git_jobs(now_ms);
         if self.wheel.is_active() {
-            n := self.wheel.step_at(now_ms);
+            scroll_iv := self.scroll_interval_ms();
+            n := self.wheel.step_at_interval(now_ms, scroll_iv);
             if n != 0 {
                 self.apply_scroll(n);
             }
@@ -8665,7 +8718,7 @@ impl AppController {
             self.notice_until_ms = 0;
             self.model.notice.clear();
             self.model.notice_copy = false;
-            self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
+            self.state.dirty.mark(if self.model.layout.launch { tui_state::DIRTY_FULL_REDRAW } else { tui_state::DIRTY_STATUS });
         }
         if self.state.pulse.tick(now_ms) {
             self.state.dirty.mark(tui_state::DIRTY_STATUS);
@@ -8771,14 +8824,48 @@ impl AppController {
         return self.model.settings.values.animations && self.state.pulse.is_active();
     }
 
-    // One frame at the refresh rate (the streaming rate while a turn runs).
-    fn frame_interval_ms(&self) -> u64 {
+    fn active_refresh_fps(&self) -> u64 {
         v := &self.model.settings.values;
         mut fps := if self.turn_active() { v.streaming_refresh_fps } else { v.refresh_fps };
         if fps == 0 {
             fps = 60;
         }
-        return (1000 / fps.min(1000)).max(1);
+        return fps.min(1000);
+    }
+
+    // One frame at the refresh rate (the streaming rate while a turn runs).
+    pub fn frame_interval_ms(&self) -> u64 {
+        return (1000 / self.active_refresh_fps()).max(1);
+    }
+
+    // Sub-millisecond display frame interval in nanoseconds for phase-locked tty pacing.
+    pub fn frame_interval_ns(&self) -> u64 {
+        return (1000000000 / self.active_refresh_fps()).max(1000000);
+    }
+
+    // Wheel easing frame interval: matches the user's configured refresh rate up to 16 ms.
+    pub fn scroll_interval_ms(&self) -> u64 {
+        return self.frame_interval_ms().min(tui_widgets::SCROLL_FRAME_MS);
+    }
+
+    // Whether the controller has visual work ready to paint on the next display frame.
+    pub fn has_pending_draw(&self, now_ms: u64) -> bool {
+        if !self.state.dirty.is_clean() || self.img_dirty || (self.clipboard.len() != 0) {
+            return true;
+        }
+        if self.wheel.is_active() && (now_ms >= self.wheel.next_due_ms_interval(now_ms, self.scroll_interval_ms())) {
+            return true;
+        }
+        if self.animating() && (now_ms >= self.anim_next_ms) {
+            return true;
+        }
+        if (self.notice_until_ms != 0) && (now_ms >= self.notice_until_ms) {
+            return true;
+        }
+        if self.img_deferred && !self.wheel.is_active() && ((self.img_settle_ms == 0) || (now_ms >= self.img_settle_ms)) {
+            return true;
+        }
+        return false;
     }
 
     fn any_running(&self) -> bool {
@@ -8803,7 +8890,7 @@ impl AppController {
         never: u64 = 18446744073709551615;
         mut due := self.state.pulse.next_wake_ms(now_ms) ?? never;
         if self.wheel.is_active() {
-            due = due.min(self.wheel.next_due_ms(now_ms));
+            due = due.min(self.wheel.next_due_ms_interval(now_ms, self.scroll_interval_ms()));
         }
         if self.img_deferred && (self.img_settle_ms != 0) {
             due = due.min(self.img_settle_ms.max(now_ms));
@@ -9537,6 +9624,27 @@ fn mono_ms() -> u64 {
     return t;
 }
 
+fn mono_ns() -> u64 {
+    mut t: u64 = 0;
+    unsafe {
+        t = ffi_sys::borg_mono_ns();
+    }
+    return t;
+}
+
+fn fd_readable(fd: i64) -> bool {
+    if fd < 0 {
+        return false;
+    }
+    mut pfd := u8[];
+    poll_add(&mut pfd, fd);
+    mut ready: i32 = 0;
+    unsafe {
+        ready = c_poll(pfd.cptr_mut(), 1, 0);
+    }
+    return (ready > 0) && poll_ready(&pfd, 0);
+}
+
 fn dummy_conn() -> net_tunnel::Conn {
     mut c := net_tunnel::Conn::new(net_tunnel::TlsStream::plain(net_tunnel::TcpStream { fd: -1 }));
     c.failed = true;
@@ -9907,16 +10015,31 @@ impl Link {
     fn recv(&mut self, now: u64) {
         if self.target.kind == .Local {
             mut buf := u8[0; 65536];
-            mut n: i64 = 0;
-            unsafe {
-                n = c_read(self.fd.wrap_i32(), &mut buf);
+            mut rx := u8[];
+            mut eof := false;
+            mut reads: u64 = 0;
+            while reads < 8 {
+                if (reads > 0) && ((rx.len() >= 262144) || !fd_readable(self.fd)) {
+                    break;
+                }
+                mut n: i64 = 0;
+                unsafe {
+                    n = c_read(self.fd.wrap_i32(), &mut buf);
+                }
+                if n <= 0 {
+                    eof = true;
+                    break;
+                }
+                rx.append(buf[0..n.u64()]);
+                reads += 1;
             }
-            if n <= 0 {
+            if rx.len() > 0 {
+                unsafe {
+                    ffi_client::borg_client_transport_recv(self.client, self.gen, &rx, now);
+                }
+            }
+            if eof {
                 self.fail(now);
-                return;
-            }
-            unsafe {
-                ffi_client::borg_client_transport_recv(self.client, self.gen, buf[0..n.u64()], now);
             }
             return;
         }
@@ -10196,7 +10319,7 @@ pub fn run(opts: RunOptions) -> i32 {
     } else {
         app.load_draft();
     }
-    app.refresh_git(app.now_ms);
+    app.refresh_git_async(app.now_ms);
     if opts.slash.len() != 0 {
         app.run_slash(&opts.slash);
     }
@@ -10209,6 +10332,7 @@ pub fn run(opts: RunOptions) -> i32 {
     write_fd(1, &out);
     sync_tty_exit_cleanup(&exit_seq, &app, &mut last_resume_sid, &mut cleanup_armed);
     mut input := u8[0; 65536];
+    mut last_draw_ns: u64 = 0;
     while !app.quit {
         if app.pending_editor.len() != 0 {
             ed_path := app.pending_editor.copy();
@@ -10254,22 +10378,46 @@ pub fn run(opts: RunOptions) -> i32 {
                 app.notice(&ed_err, true);
             }
         }
-        now := mono_ms();
+        now_ns := mono_ns();
+        now := now_ns / 1000000;
         wnow := net_tunnel::wall_ms();
         app.tick(now);
         link.pump(&mut app, wnow);
         sync_tty_exit_cleanup(&exit_seq, &app, &mut last_resume_sid, &mut cleanup_armed);
-        out.clear();
-        app.frame(now, &mut out);
-        if out.len() != 0 && !write_fd(1, &out) {
-            break;
+        iv_ns := app.frame_interval_ns();
+        can_draw := (last_draw_ns == 0) || (now_ns >= last_draw_ns + iv_ns) || app.quit;
+        mut defer_ms: i32 = -1;
+        if can_draw {
+            out.clear();
+            wrote := app.frame(now, &mut out);
+            if wrote != 0 {
+                if !write_fd(1, &out) {
+                    break;
+                }
+                next_phase := last_draw_ns + iv_ns;
+                last_draw_ns = if (last_draw_ns != 0) && (next_phase + iv_ns > now_ns) { next_phase } else { now_ns };
+            }
+        } else if app.has_pending_draw(now) {
+            wait_ns := (last_draw_ns + iv_ns) - now_ns;
+            defer_ms = ((wait_ns + 999999) / 1000000).max(1).min(1000).i32();
         }
-        // Poll set: stdin, SIGWINCH, the borgd link.
+        // Poll set: stdin, SIGWINCH, the borgd link. Sample clocks after draw + write so
+        // render/tty latency never drifts animation or scroll pacing below refresh_fps.
         mut fds := u8[];
         poll_add(&mut fds, 0);
         poll_add(&mut fds, winch.val);
         poll_add_events(&mut fds, link.poll_fd(), link.poll_events());
-        mut timeout := min_timeout(app.next_timeout(now), link.deadline_in(wnow));
+        now_after := mono_ms();
+        wnow_after := net_tunnel::wall_ms();
+        link_dl := link.deadline_in(wnow_after);
+        mut timeout := min_timeout(app.next_timeout(now_after), link_dl);
+        if !can_draw && (defer_ms > 0) {
+            if (timeout == 0) && (link_dl != 0) {
+                timeout = defer_ms;
+            } else {
+                timeout = min_timeout(timeout, defer_ms);
+            }
+        }
         if link.has_pending() {
             timeout = 0;
         }
@@ -10281,15 +10429,27 @@ pub fn run(opts: RunOptions) -> i32 {
         wnow2 := net_tunnel::wall_ms();
         if ready > 0 {
             if poll_ready(&fds, 0) {
-                mut n: i64 = 0;
-                unsafe {
-                    n = c_read(0, &mut input);
+                mut eof_in := false;
+                mut in_reads: u64 = 0;
+                app.now_ms = now2;
+                while in_reads < 8 {
+                    if (in_reads > 0) && !fd_readable(0) {
+                        break;
+                    }
+                    mut n: i64 = 0;
+                    unsafe {
+                        n = c_read(0, &mut input);
+                    }
+                    if n <= 0 {
+                        eof_in = true;
+                        break;
+                    }
+                    app.feed_input(input[0..n.u64()]);
+                    in_reads += 1;
                 }
-                if n <= 0 {
+                if eof_in {
                     break;
                 }
-                app.now_ms = now2;
-                app.feed_input(input[0..n.u64()]);
             }
             if poll_ready(&fds, 1) {
                 mut drain := u8[0; 64];

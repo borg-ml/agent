@@ -611,21 +611,37 @@ fn mouse_tests(st: &mut Stats) {
         _ := k;
         app.handle_event(mouse(.ScrollUp, .None, 10, 10));
     }
-    // 18-row viewport: ceil(18/8) = 3 lines per event.
+    // 18-row viewport: ceil(18/8) = 3 lines per event. Default refresh_fps is 120 Hz (8 ms).
     check(st, "wheel burst queued as one scroll", app.wheel.remaining == 96);
-    check(st, "easing wakes at 16 ms", app.next_timeout(1000) == 16);
+    check(st, "easing wakes at refresh interval (8 ms at 120 Hz)", app.next_timeout(1000) == 8);
     mut frames: u64 = 0;
     mut first_step: u64 = 0;
     while app.wheel.is_active() && (frames < 200) {
         before := app.state.viewport.scroll;
-        frame(&mut app, 1016 + 16 * frames);
+        frame(&mut app, 1008 + 8 * frames);
         if frames == 0 {
             first_step = app.state.viewport.scroll - before;
         }
         frames += 1;
     }
-    check(st, "eased over several frames, ≤ 8 lines each", (frames > 10) && (first_step == 8));
+    check(st, "120 Hz easing steps smoothly (≤ 4 lines/frame)", (frames > 20) && (first_step == 4));
     check(st, "burst scrolled the whole queue", app.state.viewport.scroll == 96);
+    // 165 Hz (6 ms) and 60 Hz (16 ms) match configured refresh_fps cleanly.
+    app.model.settings.values.refresh_fps = 165;
+    app.handle_event(mouse(.ScrollDown, .None, 10, 10));
+    check(st, "165 Hz wheel wakes at 6 ms", app.next_timeout(5000) == 6);
+    app.wheel.cancel();
+    app.model.settings.values.refresh_fps = 60;
+    for k in 10 {
+        _ := k;
+        app.handle_event(mouse(.ScrollDown, .None, 10, 10));
+    }
+    check(st, "60 Hz wheel wakes at 16 ms", app.next_timeout(5000) == 16);
+    b60 := app.state.viewport.scroll;
+    frame(&mut app, 5016);
+    check(st, "60 Hz wheel steps at nominal 16 ms rate", b60 - app.state.viewport.scroll == 4);
+    app.wheel.cancel();
+    app.model.settings.values.refresh_fps = 120;
     for k in 100 {
         _ := k;
         app.handle_event(mouse(.ScrollUp, .None, 10, 10));
@@ -3159,6 +3175,175 @@ fn hover_subagent_scroll_and_meta_regressions(st: &mut Stats) {
         row(&ma, r_std ?? 0).find("fast").is_none());
 }
 
+fn rendered_matches(a: &tui_render::RenderedTranscript, b: &tui_render::RenderedTranscript) -> bool {
+    if (a.lines.len() != b.lines.len()) || (a.meta.len() != b.meta.len()) || (a.links.len() != b.links.len()) || (a.rows.len() != b.rows.len()) || (a.runs.len() != b.runs.len()) {
+        return false;
+    }
+    for i in a.lines.len() {
+        if (a.lines[i].fill != b.lines[i].fill) || (a.lines[i].spans.len() != b.lines[i].spans.len()) {
+            return false;
+        }
+        for s in a.lines[i].spans.len() {
+            sa := &a.lines[i].spans[s];
+            sb := &b.lines[i].spans[s];
+            if (sa.text != sb.text) || (sa.style != sb.style) || (sa.link != sb.link) {
+                return false;
+            }
+        }
+        ma := &a.meta[i];
+        mb := &b.meta[i];
+        if (ma.entry_idx != mb.entry_idx) || (ma.content_start != mb.content_start) || (ma.content_end != mb.content_end) || (ma.diff_kind != mb.diff_kind) {
+            return false;
+        }
+    }
+    for i in a.links.len() {
+        la := &a.links[i];
+        lb := &b.links[i];
+        if (la.row != lb.row) || (la.start != lb.start) || (la.end != lb.end) || (la.id != lb.id) || (la.entry_idx != lb.entry_idx) || (la.url != lb.url) {
+            return false;
+        }
+    }
+    for i in a.rows.len() {
+        if (a.rows[i].entry_idx != b.rows[i].entry_idx) || (a.rows[i].start != b.rows[i].start) || (a.rows[i].end != b.rows[i].end) {
+            return false;
+        }
+    }
+    for i in a.runs.len() {
+        ra := &a.runs[i];
+        rb := &b.runs[i];
+        if (ra.start_entry != rb.start_entry) || (ra.end_entry != rb.end_entry) || (ra.header_row != rb.header_row) || (ra.content_start != rb.content_start) || (ra.content_end != rb.content_end) || (ra.expanded != rb.expanded) || (ra.tools.len() != rb.tools.len()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn incremental_render_hover_and_async_git_perf(st: &mut Stats) {
+    // 1. Incremental segment rendering (tail streaming + middle accordion toggle + history prepend)
+    //    must stay bit-for-bit identical to a full rebuild (`render_key = 0`).
+    mut app := tui_app::AppController::new(100, 32);
+    app.git_enabled = false;
+    app.model.header.model = "claude-opus-5-5".bytes().copy();
+    app.model.items.push(tui_widgets::Item::message(.User, 10, "Check [link-a](https://example.com/a)"));
+    mut t1 := tui_widgets::Item::tool(11, "read_file", "a.grl", tui_widgets::TOOL_SUCCEEDED);
+    t1.output = "line 1\nline 2\n".bytes().copy();
+    t1.elapsed_ms = 20;
+    app.model.items.push(t1);
+    mut t2 := tui_widgets::Item::tool(12, "read_file", "b.grl", tui_widgets::TOOL_SUCCEEDED);
+    t2.output = "line 3\nline 4\n".bytes().copy();
+    t2.elapsed_ms = 30;
+    app.model.items.push(t2);
+    mut live := tui_widgets::Item::message(.Assistant, 13, "See [link-b](https://example.com/b) ");
+    live.streaming = true;
+    app.model.items.push(live);
+    frame(&mut app, 1000);
+
+    // Fast Path A: streaming token delta on last item
+    app.model.items[3].append_text("and [link-c](https://example.com/c)!");
+    app.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+    frame(&mut app, 1010);
+    inc_a := app.model.rendered.lines.len();
+    mut full_a := tui_app::AppController::new(100, 32);
+    full_a.git_enabled = false;
+    for it in &app.model.items {
+        mut c := tui_widgets::Item::new(it.kind, it.block_id);
+        c.label = it.label.copy();
+        c.text = it.text.copy();
+        c.output = it.output.copy();
+        c.status = it.status;
+        c.elapsed_ms = it.elapsed_ms;
+        c.streaming = it.streaming;
+        c.rev = it.rev;
+        full_a.model.items.push(c);
+    }
+    frame(&mut full_a, 1010);
+    check(st, "incremental streaming tail render matches full rebuild", (inc_a > 0) && rendered_matches(&app.model.rendered, &full_a.model.rendered));
+
+    // Fast Path B: middle accordion toggle (reuses suffix segment with rebased rows/links)
+    app.model.run_views.push(tui_widgets::RunUi { block_id: 11, expanded: true, scroll: 0, follow: true });
+    app.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+    frame(&mut app, 1020);
+    full_a.model.run_views.push(tui_widgets::RunUi { block_id: 11, expanded: true, scroll: 0, follow: true });
+    full_a.model.render_key = 0;
+    full_a.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+    frame(&mut full_a, 1020);
+    check(st, "incremental middle accordion splice matches full rebuild", rendered_matches(&app.model.rendered, &full_a.model.rendered));
+
+    // Fast Path B: prepending older history (rebases entry_idx, rows, and links)
+    mut older := tui_app::CachedBlock[];
+    older.push(tui_app::CachedBlock { block_id: 1, bytes: encode_cached_markdown_block("older [pre](https://example.com/pre)", ""), created_ms: 1700000000000 });
+    app.older_blocks = older;
+    _ := app.load_older_history_page(10);
+    frame(&mut app, 1030);
+    mut ref_b := tui_widgets::Model::new();
+    ref_b.layout = app.model.layout;
+    for it in &app.model.items {
+        mut c := tui_widgets::Item::new(it.kind, it.block_id);
+        c.label = it.label.copy();
+        c.text = it.text.copy();
+        c.output = it.output.copy();
+        c.status = it.status;
+        c.at_ms = it.at_ms;
+        c.elapsed_ms = it.elapsed_ms;
+        c.streaming = it.streaming;
+        c.rev = it.rev;
+        ref_b.items.push(c);
+    }
+    for rv in &app.model.run_views {
+        ref_b.run_views.push(tui_widgets::RunUi { block_id: rv.block_id, expanded: rv.expanded, scroll: rv.scroll, follow: rv.follow });
+    }
+    ref_b.wall_ms = app.model.wall_ms;
+    _ := tui_widgets::ensure_rendered(&mut ref_b);
+    check(st, "incremental history prepend splice matches full rebuild", rendered_matches(&app.model.rendered, &ref_b.rendered));
+
+    // 2. Scoped tooltip cleanup restores transcript cleanly, and typing past char 1 skips DIRTY_STATUS.
+    app.handle_event(tui_term::TermEvent::Key(tui_term::key(.Char(97), 0)));
+    frame(&mut app, 1040);
+    app.handle_event(tui_term::TermEvent::Key(tui_term::key(.Char(98), 0)));
+    check(st, "typing subsequent chars does not dirty status row", !app.state.dirty.has(tui_state::DIRTY_STATUS));
+    frame(&mut app, 1050);
+
+    sy := app.model.layout.status_y.u64();
+    mp := pill(&app, .Model) ?? panic("model pill");
+    hover(&mut app, mp.x + 1, sy);
+    frame(&mut app, 1060);
+    check(st, "hovering status pill records tooltip rect", app.model.last_tooltip_rect.h > 0);
+    tip_y := app.model.last_tooltip_rect.y.u64();
+    tip_h := app.model.last_tooltip_rect.h.u64();
+    hover(&mut app, 99, sy);
+    frame(&mut app, 1070);
+    mut stray_box := false;
+    for ry in tip_y..tip_y + tip_h {
+        if row(&app, ry).find("┌").is_some() || row(&app, ry).find("└").is_some() {
+            stray_box = true;
+        }
+    }
+    check(st, "leaving status pill clears tooltip border from transcript cleanly", (app.model.last_tooltip_rect.h == 0) && !stray_box);
+
+    // 3. Non-blocking async git status refresh spawns background job and populates model.git.
+    base := "/tmp/borg-tui-async-git-test".to_string();
+    _ := process::run(&args(&["rm", "-rf", &base]));
+    _ := process::run(&args(&["mkdir", "-p", &base]));
+    _ := process::run(&args(&["git", "-C", &base, "init"]));
+    _ := fs::write(f"{base}/dirty.txt".bytes(), b"hi\n");
+    app.model.cwd = base.bytes().copy();
+    app.git_enabled = true;
+    app.git.invalidate(base.bytes());
+    app.model.git = None;
+    app.refresh_git_async(2000);
+    check(st, "refresh_git_async queues background GIT_JOB_STATUS without blocking", app.git_jobs.len() > 0);
+    mut tries: u64 = 0;
+    while (app.git_jobs.len() != 0) && (tries < 200) {
+        app.step_git_jobs(2010 + tries * 10);
+        if app.git_jobs.len() != 0 {
+            _ := process::run(&args(&["sleep", "0.01"]));
+        }
+        tries += 1;
+    }
+    check(st, "async git status populates model.git once background process finishes", app.git_jobs.len() == 0 && app.model.git.is_some());
+    _ := process::run(&args(&["rm", "-rf", &base]));
+}
+
 fn main() -> u64 {
     mut st := Stats { passed: 0, failed: 0 };
     launch_88x56(&mut st);
@@ -3197,6 +3382,7 @@ fn main() -> u64 {
     usage_and_resets(&mut st);
     interrupts_effort_and_copy_paste_regressions(&mut st);
     hover_subagent_scroll_and_meta_regressions(&mut st);
+    incremental_render_hover_and_async_git_perf(&mut st);
     println(f"tui_app_test: {st.passed} passed, {st.failed} failed");
     if st.failed != 0 {
         return 1;
