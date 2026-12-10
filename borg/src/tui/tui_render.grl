@@ -2194,19 +2194,21 @@ fn render_card(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
                 done += 1;
             }
         }
-        meta.append("  ");
-        tui_term::push_dec(&mut meta, done);
-        meta.push(47);
-        tui_term::push_dec(&mut meta, e.steps.len());
-        meta.append(" completed");
+        if e.steps.len() != 0 {
+            meta.append("  ");
+            tui_term::push_dec(&mut meta, done);
+            meta.push(47);
+            tui_term::push_dec(&mut meta, e.steps.len());
+            meta.append(" completed");
+        }
         if e.plan_removed > 0 {
-            meta.append(" · ");
+            meta.append(if (e.steps.len() == 0) && (meta.len() == 0) { "  " } else { " · " });
             tui_term::push_dec(&mut meta, e.plan_removed);
             meta.append(" removed");
         }
         mut title := e.label.copy();
         if title.len() == 0 {
-            title.append("Plan");
+            title.append(if e.steps.len() == 0 { "Plan cleared" } else { "Plan" });
         }
         l := card_header(tui_term::TODO_ORANGE, &title, &meta);
         m := text_meta(idx, &l);

@@ -453,37 +453,26 @@ fn parse_agent_notice(code: &[u8], text: &[u8]) -> (tui_widgets::ItemKind, u8[],
     return Some((kind, lbl, after.copy()));
 }
 
-// borgd's goal notice, "Goal <status>: <objective>", as the Goal card.
-fn parse_plan_items_json(r: &json::Value, out: &mut tui_widgets::PlanEntry[]) {
-    match r.get("items") {
-        Some(list) => {
-            match list.as_array() {
-                Some(items) => {
-                    for p in items {
-                        s := text_of(p, "status");
-                        status := if s == "completed" { tui_widgets::PLAN_COMPLETED } else if s == "in_progress" { tui_widgets::PLAN_IN_PROGRESS } else if s == "blocked" { tui_widgets::PLAN_BLOCKED } else if s == "awaiting_review" { tui_widgets::PLAN_AWAITING_REVIEW } else { tui_widgets::PLAN_PENDING };
-                        out.push(tui_widgets::PlanEntry { text: text_of(p, "content"), status: status });
-                    }
-                },
-                None => {}
-            }
-        },
-        None => {}
+fn parse_plan_items_json(r: &json::Value, out: &mut tui_widgets::PlanEntry[]) -> bool {
+    let Some(list) = r.get("items") else { return false; };
+    let Some(items) = list.as_array() else { return false; };
+    for p in items {
+        s := text_of(p, "status");
+        status := if s == "completed" { tui_widgets::PLAN_COMPLETED } else if s == "in_progress" { tui_widgets::PLAN_IN_PROGRESS } else if s == "blocked" { tui_widgets::PLAN_BLOCKED } else if s == "awaiting_review" { tui_widgets::PLAN_AWAITING_REVIEW } else { tui_widgets::PLAN_PENDING };
+        out.push(tui_widgets::PlanEntry { text: text_of(p, "content"), status: status });
     }
+    return true;
 }
 
 fn plan_item_from_bytes(block_id: u64, text: &[u8]) -> tui_widgets::Item {
     mut it := tui_widgets::Item::new(.Plan, block_id);
-    if text.trim().starts_with("{") {
-        match json::parse(text) {
-            v: json::Value => {
-                parse_plan_items_json(&v, &mut it.plan);
-                if it.plan.len() != 0 {
-                    return it;
-                }
-            },
-            e: json::Error => { _ := e; }
-        }
+    match json::parse(text) {
+        v: json::Value => {
+            if parse_plan_items_json(&v, &mut it.plan) {
+                return it;
+            }
+        },
+        e: json::Error => { _ := e; }
     }
     mut fallback := tui_widgets::Item::new(.Notice, block_id);
     fallback.text = text.copy();
@@ -542,6 +531,19 @@ pub fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms:
         it = tui_widgets::Item::tool(block_id, t.tool_name_bytes(), t.summary_bytes(), t.status().u16());
         it.input = t.input_preview_bytes().copy();
         it.output = t.output_preview_bytes().copy();
+        if (it.status == tui_widgets::TOOL_SUCCEEDED) && ((it.label == "update_plan") || (it.label == "mcp__borg_agent__update_plan")) {
+            // The plan notice already renders the snapshot. Keep failures and any extra output.
+            match json::parse(t.output_preview_bytes()) {
+                v: json::Value => {
+                    if let Some(fields) = v.as_object() {
+                        if (fields.len() == 2) && (v.get("revision") ?? &json::Value::Null).as_i64().is_some() && (v.get("items") ?? &json::Value::Null).as_array().is_some() {
+                            it.output.clear();
+                        }
+                    }
+                },
+                e: json::Error => { _ := e; }
+            }
+        }
         if t.has_exit_code() {
             it.has_exit = true;
             it.exit_code = t.exit_code();
@@ -4227,7 +4229,7 @@ impl AppController {
         self.plan_cmd_requested = false;
         mut it := tui_widgets::Item::new(.Plan, 0);
         it.at_ms = self.wall_ms();
-        parse_plan_items_json(r, &mut it.plan);
+        _ := parse_plan_items_json(r, &mut it.plan);
         if it.plan.len() == 0 {
             if requested {
                 self.notice("No plan yet · /plan <item> adds one", false);
