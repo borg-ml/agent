@@ -23,16 +23,16 @@
   and fields nothing reads, and machinery that only served a removed route.
   Remove them together with their tests and docs in the same change rather
   than leaving them for a later cleanup.
-- Do not add tests reflexively because a line changed or a bug was mentioned.
-  Add one only when it is useful and warranted by a concrete failure mode.
-- A warranted test protects a meaningful product contract, public interface,
-  durable invariant, security boundary, persistence/replay rule,
-  cross-process contract, or high-value user workflow. Before adding one,
-  state the failure mode it prevents and why a compiler check, existing test,
-  integration smoke test, or simpler code is not the better guard.
-- When a test is justified, make it small and high-signal. Test externally
-  meaningful behavior rather than incidental strings, private helper shape,
-  fixture ordering, or one-off implementation details.
+- Default to no new checked-in test. Add one only if it protects a critical
+  user workflow, security boundary, data integrity, or a stable public or
+  cross-process contract against a concrete, consequential regression.
+- Before adding a test, state what could break, who would notice, and why an
+  existing test, compiler check, or temporary reproduction is not enough.
+  A bug being reproducible is not by itself a reason to keep its reproducer.
+- Keep justified tests small and assert outcomes, not implementation details.
+  Do not add tests solely for wording, cosmetic layout or animation timing,
+  private helpers, or fixture ordering. Prefer strengthening an existing test
+  over adding another fixture or suite.
 
 ## Long-running work and version control
 
