@@ -1,0 +1,479 @@
+module client_capnp;
+
+use borg_proto;
+
+pub const BORG_CLIENT_OK: i32 = 0;
+pub const BORG_CLIENT_ERR_BUFFER: i32 = -4;
+pub const BORG_CLIENT_ERR_PROTOCOL: i32 = -8;
+pub const BORG_CLIENT_ERR_LIMIT: i32 = -11;
+
+const ARENA_MAX_WORDS: u64 = (borg_proto::MAX_FRAME_PAYLOAD - 8) / 8;
+const COPY_DEPTH_MAX: u64 = 64;
+
+pub fn proto_rc(st: borg_proto::Status) -> i32 {
+    if st == borg_proto::Status::OK {
+        return BORG_CLIENT_OK;
+    }
+    if st == borg_proto::Status::ERR_LIMIT {
+        return BORG_CLIENT_ERR_LIMIT;
+    }
+    return BORG_CLIENT_ERR_PROTOCOL;
+}
+
+fn rd32(buf: &[u8], off: u64) -> u64 {
+    return buf[off].u64()
+        | (buf[off + 1].u64() << 8)
+        | (buf[off + 2].u64() << 16)
+        | (buf[off + 3].u64() << 24);
+}
+
+fn rd64(buf: &[u8], off: u64) -> u64 {
+    return rd32(buf, off) | (rd32(buf, off + 4) << 32);
+}
+
+fn put16(buf: &mut u8[], off: u64, v: u64) {
+    buf[off] = (v & 255).wrap_u8();
+    buf[off + 1] = ((v >> 8) & 255).wrap_u8();
+}
+
+fn put32(buf: &mut u8[], off: u64, v: u64) {
+    buf[off] = (v & 255).wrap_u8();
+    buf[off + 1] = ((v >> 8) & 255).wrap_u8();
+    buf[off + 2] = ((v >> 16) & 255).wrap_u8();
+    buf[off + 3] = ((v >> 24) & 255).wrap_u8();
+}
+
+fn put64(buf: &mut u8[], off: u64, v: u64) {
+    put32(buf, off, v & 0xffffffff);
+    put32(buf, off + 4, v >> 32);
+}
+
+// Segment table helpers over a validated Cap'n Proto message buffer.
+struct MsgView {
+    seg_bases: u64[],
+    seg_words: u64[]
+}
+
+fn parse_view(buf: &[u8]) -> MsgView? {
+    if buf.len() < 8 {
+        return None;
+    }
+    count := rd32(buf, 0) + 1;
+    header := (4 * (count + 1) + 7) / 8 * 8;
+    if buf.len() < header {
+        return None;
+    }
+    mut bases := u64[];
+    mut words := u64[];
+    mut cur := header;
+    for i in count {
+        w := rd32(buf, 4 + 4 * i);
+        if cur + w * 8 > buf.len() {
+            return None;
+        }
+        bases.push(cur);
+        words.push(w);
+        cur += w * 8;
+    }
+    if cur != buf.len() {
+        return None;
+    }
+    return Some(MsgView { seg_bases: bases, seg_words: words });
+}
+
+fn src_word(buf: &[u8], v: &MsgView, seg: u64, idx: u64) -> u64 {
+    return rd64(buf, v.seg_bases[seg] + idx * 8);
+}
+
+fn src_in(v: &MsgView, seg: u64, at: i64, words: u64) -> bool {
+    if (at < 0) || (seg >= v.seg_words.len()) {
+        return false;
+    }
+    au := at.u64();
+    sw := v.seg_words[seg];
+    return (au <= sw) && (words <= sw - au);
+}
+
+// Signed 30-bit offset from the low 32 bits of a Cap'n Proto pointer word: (int32_t)(uint32_t)p >> 2.
+fn ptr_signed_off(p: u64) -> i64 {
+    lo := p & 0xffffffff;
+    if (lo & 0x80000000) != 0 {
+        return (lo >> 2).i64() - 0x40000000;
+    }
+    return (lo >> 2).i64();
+}
+
+struct Resolved {
+    ok: bool,
+    err: borg_proto::Status,
+    seg: u64,
+    ptr: u64,
+    at: i64
+}
+
+fn src_resolve(buf: &[u8], v: &MsgView, seg_in: u64, idx: u64) -> Resolved {
+    p := src_word(buf, v, seg_in, idx);
+    if (p & 3) != 2 {
+        return Resolved {
+            ok: true,
+            err: borg_proto::Status::OK,
+            seg: seg_in,
+            ptr: p,
+            at: idx.i64() + 1 + ptr_signed_off(p)
+        };
+    }
+    sid := p >> 32;
+    pad := (p & 0xffffffff) >> 3;
+    need: u64 = if (p & 4) != 0 { 2 } else { 1 };
+    if (sid >= v.seg_words.len()) || !src_in(v, sid, pad.i64(), need) {
+        return Resolved { ok: false, err: borg_proto::Status::ERR_BOUNDS, seg: 0, ptr: 0, at: 0 };
+    }
+    q := src_word(buf, v, sid, pad);
+    if (p & 4) == 0 {
+        if (q & 3) == 2 {
+            return Resolved { ok: false, err: borg_proto::Status::ERR_FORMAT, seg: 0, ptr: 0, at: 0 };
+        }
+        return Resolved {
+            ok: true,
+            err: borg_proto::Status::OK,
+            seg: sid,
+            ptr: q,
+            at: pad.i64() + 1 + ptr_signed_off(q)
+        };
+    }
+    tag := src_word(buf, v, sid, pad + 1);
+    qseg := q >> 32;
+    if ((q & 7) != 2) || ((tag & 3) == 2) || (qseg >= v.seg_words.len()) {
+        return Resolved { ok: false, err: borg_proto::Status::ERR_FORMAT, seg: 0, ptr: 0, at: 0 };
+    }
+    return Resolved {
+        ok: true,
+        err: borg_proto::Status::OK,
+        seg: qseg,
+        ptr: tag,
+        at: ((q & 0xffffffff) >> 3).i64()
+    };
+}
+
+struct Arena {
+    buf: u8[],
+    used: u64,
+    err: borg_proto::Status
+}
+
+fn arena_new() -> Arena {
+    mut b := u8[];
+    for _ in 8 {
+        b.push(0);
+    }
+    return Arena { buf: b, used: 0, err: borg_proto::Status::OK };
+}
+
+fn ar_alloc(a: &mut Arena, words: u64) -> u64 {
+    if a.err != borg_proto::Status::OK {
+        return 0xffffffff;
+    }
+    if words > ARENA_MAX_WORDS - a.used {
+        a.err = borg_proto::Status::ERR_LIMIT;
+        return 0xffffffff;
+    }
+    at := a.used;
+    a.used += words;
+    need := 8 + a.used * 8;
+    while a.buf.len() < need {
+        a.buf.push(0);
+    }
+    return at;
+}
+
+fn wr_ptr(a: &mut Arena, slot: u64, at: u64, ptype: u64, hi: u64) {
+    off := at.i64() - slot.i64() - 1;
+    lo := ((off.wrap_u32().u64() << 2) & 0xffffffff) | (ptype & 3);
+    put64(&mut a.buf, 8 + slot * 8, (hi << 32) | lo);
+}
+
+fn copy_bytes_into(dst: &mut u8[], dst_off: u64, src: &[u8], src_off: u64, n: u64) {
+    for i in n {
+        dst[dst_off + i] = src[src_off + i];
+    }
+}
+
+fn copy_struct(
+    a: &mut Arena,
+    buf: &[u8],
+    v: &MsgView,
+    seg: u64,
+    data: u64,
+    dw: u64,
+    pc: u64,
+    slot: u64,
+    depth: u64
+) -> borg_proto::Status {
+    at := ar_alloc(a, dw + pc);
+    if a.err != borg_proto::Status::OK {
+        return a.err;
+    }
+    if dw != 0 {
+        copy_bytes_into(&mut a.buf, 8 + at * 8, buf, v.seg_bases[seg] + data * 8, dw * 8);
+    }
+    // Zero-sized structs point at their own pointer word (offset -1), as libcapnp does.
+    target := if (dw + pc) != 0 { at } else { slot };
+    wr_ptr(a, slot, target, 0, (pc << 16) | dw);
+    for i in pc {
+        rc := copy_ptr(a, buf, v, seg, data + dw + i, at + dw + i, depth + 1);
+        if rc != borg_proto::Status::OK {
+            return rc;
+        }
+    }
+    return borg_proto::Status::OK;
+}
+
+fn elem_bits(es: u64) -> u64 {
+    if es == 0 { return 0; }
+    if es == 1 { return 1; }
+    if es == 2 { return 8; }
+    if es == 3 { return 16; }
+    if es == 4 { return 32; }
+    return 64;
+}
+
+fn copy_ptr(
+    a: &mut Arena,
+    buf: &[u8],
+    v: &MsgView,
+    seg_in: u64,
+    idx: u64,
+    slot: u64,
+    depth: u64
+) -> borg_proto::Status {
+    if depth > COPY_DEPTH_MAX {
+        return borg_proto::Status::ERR_NESTING;
+    }
+    if src_word(buf, v, seg_in, idx) == 0 {
+        return borg_proto::Status::OK;
+    }
+    res := src_resolve(buf, v, seg_in, idx);
+    if !res.ok {
+        return res.err;
+    }
+    seg := res.seg;
+    p := res.ptr;
+    at := res.at;
+    if (p & 3) == 0 {
+        dw := (p >> 32) & 0xffff;
+        pc := (p >> 48) & 0xffff;
+        if !src_in(v, seg, at, dw + pc) {
+            return borg_proto::Status::ERR_BOUNDS;
+        }
+        return copy_struct(a, buf, v, seg, at.u64(), dw, pc, slot, depth);
+    }
+    if (p & 3) != 1 {
+        return borg_proto::Status::ERR_FORMAT;
+    }
+    es := (p >> 32) & 7;
+    count := p >> 35;
+    if es == 7 {
+        if !src_in(v, seg, at, count + 1) {
+            return borg_proto::Status::ERR_BOUNDS;
+        }
+        tag := src_word(buf, v, seg, at.u64());
+        n := (tag & 0xffffffff) >> 2;
+        dw := (tag >> 32) & 0xffff;
+        pc := (tag >> 48) & 0xffff;
+        per := dw + pc;
+        words := n * per;
+        if ((tag & 3) != 0) || (words > count) {
+            return borg_proto::Status::ERR_BOUNDS;
+        }
+        to := ar_alloc(a, words + 1);
+        if a.err != borg_proto::Status::OK {
+            return a.err;
+        }
+        put64(&mut a.buf, 8 + to * 8, tag);
+        wr_ptr(a, slot, to, 1, ((words << 3) & 0xffffffff) | 7);
+        for i in n {
+            src := at.u64() + 1 + i * per;
+            dst := to + 1 + i * per;
+            if dw != 0 {
+                copy_bytes_into(&mut a.buf, 8 + dst * 8, buf, v.seg_bases[seg] + src * 8, dw * 8);
+            }
+            for k in pc {
+                rc := copy_ptr(a, buf, v, seg, src + dw + k, dst + dw + k, depth + 1);
+                if rc != borg_proto::Status::OK {
+                    return rc;
+                }
+            }
+        }
+        return borg_proto::Status::OK;
+    }
+    if es == 6 {
+        if !src_in(v, seg, at, count) {
+            return borg_proto::Status::ERR_BOUNDS;
+        }
+        to := ar_alloc(a, count);
+        if a.err != borg_proto::Status::OK {
+            return a.err;
+        }
+        wr_ptr(a, slot, to, 1, ((count << 3) & 0xffffffff) | 6);
+        for i in count {
+            rc := copy_ptr(a, buf, v, seg, at.u64() + i, to + i, depth + 1);
+            if rc != borg_proto::Status::OK {
+                return rc;
+            }
+        }
+        return borg_proto::Status::OK;
+    }
+    words := (count * elem_bits(es) + 63) / 64;
+    if !src_in(v, seg, at, words) {
+        return borg_proto::Status::ERR_BOUNDS;
+    }
+    to := ar_alloc(a, words);
+    if a.err != borg_proto::Status::OK {
+        return a.err;
+    }
+    if words != 0 {
+        copy_bytes_into(&mut a.buf, 8 + to * 8, buf, v.seg_bases[seg] + at.u64() * 8, words * 8);
+    }
+    wr_ptr(a, slot, to, 1, ((count << 3) & 0xffffffff) | es);
+    return borg_proto::Status::OK;
+}
+
+pub struct BlockOut {
+    pub rc: i32,
+    pub bytes: u8[]
+}
+
+fn validate_rb(buf: &[u8]) -> borg_proto::Status!() {
+    m := borg_proto::Message::parse(buf)?;
+    m.validate(borg_proto::DESC_RENDER_BLOCK)?;
+    return ();
+}
+
+fn read_variant_ptrs(buf: &[u8]) -> u64? {
+    m := borg_proto::Message::parse(buf) ?? return None;
+    return Some(m.root().read_struct(0).ptrs);
+}
+
+fn read_variant_data(buf: &[u8]) -> (u64, u64)? {
+    m := borg_proto::Message::parse(buf) ?? return None;
+    cv := m.root().read_struct(0);
+    return Some((cv.data, cv.data_words));
+}
+
+fn arena_finish(a_in: Arena, rc_in: borg_proto::Status) -> BlockOut {
+    mut a := a_in;
+    mut rc := rc_in;
+    if rc == borg_proto::Status::OK {
+        rc = a.err;
+    }
+    if rc == borg_proto::Status::OK {
+        put32(&mut a.buf, 0, 0);
+        put32(&mut a.buf, 4, a.used);
+        match validate_rb(a.buf[..]) {
+            e: borg_proto::Status => { rc = e; },
+            _ => {}
+        }
+    }
+    if rc != borg_proto::Status::OK {
+        return BlockOut { rc: proto_rc(rc), bytes: u8[] };
+    }
+    return BlockOut { rc: BORG_CLIENT_OK, bytes: a.buf };
+}
+
+pub fn block_copy<a>(msg_buf: &a [u8], s: borg_proto::Struct<a>) -> BlockOut {
+    view := parse_view(msg_buf) ?? return BlockOut { rc: BORG_CLIENT_ERR_PROTOCOL, bytes: u8[] };
+    mut a := arena_new();
+    root := ar_alloc(&mut a, 1);
+    rc := if a.err != borg_proto::Status::OK {
+        a.err
+    } else {
+        copy_struct(&mut a, msg_buf, &view, s.seg, s.data, s.data_words, s.ptr_count, root, 0)
+    };
+    return arena_finish(a, rc);
+}
+
+pub fn block_append_text(blk: &[u8], add: &[u8]) -> BlockOut {
+    m := borg_proto::Message::parse(blk) ?? return BlockOut { rc: BORG_CLIENT_ERR_PROTOCOL, bytes: u8[] };
+    rb := borg_proto::RenderBlock { s: m.root() };
+    which := rb.which();
+    if (which != borg_proto::RENDER_BLOCK_WHICH_MARKDOWN)
+        && (which != borg_proto::RENDER_BLOCK_WHICH_THINKING)
+        && (which != borg_proto::RENDER_BLOCK_WHICH_TOOL_CALL_CARD)
+    {
+        return BlockOut { rc: BORG_CLIENT_ERR_PROTOCOL, bytes: u8[] };
+    }
+    slot: u64 = if which == borg_proto::RENDER_BLOCK_WHICH_TOOL_CALL_CARD { 4 } else { 0 };
+    v := rb.s.read_struct(0);
+    if slot >= v.ptr_count {
+        return BlockOut { rc: BORG_CLIENT_ERR_PROTOCOL, bytes: u8[] };
+    }
+    old := v.text_bytes(slot);
+    view := parse_view(blk) ?? return BlockOut { rc: BORG_CLIENT_ERR_PROTOCOL, bytes: u8[] };
+    mut a := arena_new();
+    root := ar_alloc(&mut a, 1);
+    rc := if a.err != borg_proto::Status::OK {
+        a.err
+    } else {
+        copy_struct(&mut a, blk, &view, rb.s.seg, rb.s.data, rb.s.data_words, rb.s.ptr_count, root, 0)
+    };
+    if rc == borg_proto::Status::OK {
+        put32(&mut a.buf, 0, 0);
+        put32(&mut a.buf, 4, a.used);
+        mut slot_word: u64 = 0;
+        mut got_slot := false;
+        match read_variant_ptrs(a.buf[..]) {
+            Some(ptrs) => {
+                slot_word = ptrs + slot;
+                got_slot = true;
+            },
+            None => {}
+        }
+        if got_slot {
+            total_len := old.len() + add.len() + 1;
+            at := ar_alloc(&mut a, (total_len + 7) / 8);
+            if a.err == borg_proto::Status::OK {
+                copy_bytes_into(&mut a.buf, 8 + at * 8, old, 0, old.len());
+                copy_bytes_into(&mut a.buf, 8 + at * 8 + old.len(), add, 0, add.len());
+                wr_ptr(&mut a, slot_word, at, 1, ((total_len << 3) & 0xffffffff) | 2);
+            }
+        } else {
+            a.err = borg_proto::Status::ERR_FORMAT;
+        }
+    }
+    return arena_finish(a, rc);
+}
+
+pub fn block_set_tool_status(blk: &[u8], status: u16) -> BlockOut {
+    m := borg_proto::Message::parse(blk) ?? return BlockOut { rc: BORG_CLIENT_ERR_PROTOCOL, bytes: u8[] };
+    rb := borg_proto::RenderBlock { s: m.root() };
+    if rb.which() != borg_proto::RENDER_BLOCK_WHICH_TOOL_CALL_CARD {
+        return BlockOut { rc: BORG_CLIENT_ERR_PROTOCOL, bytes: u8[] };
+    }
+    view := parse_view(blk) ?? return BlockOut { rc: BORG_CLIENT_ERR_PROTOCOL, bytes: u8[] };
+    mut a := arena_new();
+    root := ar_alloc(&mut a, 1);
+    mut rc := if a.err != borg_proto::Status::OK {
+        a.err
+    } else {
+        copy_struct(&mut a, blk, &view, rb.s.seg, rb.s.data, rb.s.data_words, rb.s.ptr_count, root, 0)
+    };
+    if rc == borg_proto::Status::OK {
+        put32(&mut a.buf, 0, 0);
+        put32(&mut a.buf, 4, a.used);
+        mut v_data: u64 = 0;
+        mut v_dw: u64 = 0;
+        match read_variant_data(a.buf[..]) {
+            Some(pair) => {
+                v_data = pair.0;
+                v_dw = pair.1;
+            },
+            None => {}
+        }
+        if v_dw < 1 {
+            rc = borg_proto::Status::ERR_VALUE;
+        } else {
+            put16(&mut a.buf, 8 + v_data * 8, status.u64());
+        }
+    }
+    return arena_finish(a, rc);
+}

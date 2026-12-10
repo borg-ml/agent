@@ -5,6 +5,11 @@ Git comparison.
 
 ## Unreleased (since 0.25.4)
 
+- Ported the shared `libborg_client` protocol v2 client engine (`native/borg_client/borg_client.c`) to native Grail (`borg/src/client/{borg_client,client_capnp,client_sqlite}.grl`) compiled via Grail's `--staticlib --release` C-ABI library export, preserving exact `borg_client.h` ABI across C11, C++17 JSI, TypeScript FFI, Python ctypes, and Grail TUI consumers.
+- Ported the v1-to-v2 session migration tool (`tools/migrate_v1_to_v2.py`) to native Grail (`borg migrate` / `borg/src/runtime/rt_migrate.grl`).
+- Made subagent goals, models, effort levels, and speed/priority tiers changeable from the subagent view composer/pills/pickers, slash commands (including `@<agent>` targeting), director agent, and peer agents without overwriting global defaults.
+- Surfaced Gemini/ACP and provider context compaction start and end clearly with a pulsing live compaction card, `"compacting"` status bar indicator, proactive ACP `/compact` trigger, and mid-turn upstream usage-drop detection.
+
 ## 0.25.4 (2026-12-09)
 
 - Fixed phantom old user messages jumping to the bottom of the transcript on

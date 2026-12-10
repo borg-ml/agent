@@ -1,0 +1,4083 @@
+module main;
+
+use borg_proto;
+use borg_state_machines;
+use ffi_crypto;
+use client_capnp;
+use client_sqlite;
+use sha256;
+
+// ---- C library imports -----------------------------------------------------
+
+extern "C" lib "c" fn getpid() -> i32;
+extern "C" lib "c" fn kill(pid: i32, sig: i32) -> i32;
+extern "C" lib "c" fn __errno_location() -> u64;
+extern "C" lib "c" fn strlen(s: u64) -> u64;
+extern "C" lib "c" as "memcpy" fn memcpy_to_c(dst: u64, src: CPtr, n: u64) -> u64;
+extern "C" lib "c" as "memcpy" fn memcpy_from_c(dst: CMutPtr, src: u64, n: u64) -> u64;
+extern "C" lib "c" as "memmove" fn ptr_of_cptr(dst: CPtr, src: CPtr, n: u64) -> u64;
+
+const ESRCH: i32 = 3;
+
+// ---- Status and constants (borg_client.h) ----------------------------------
+
+const BORG_CLIENT_OK: i32 = 0;
+const BORG_CLIENT_IDLE: i32 = 1;
+const BORG_CLIENT_ERR_ARG: i32 = -1;
+const BORG_CLIENT_ERR_STATE: i32 = -2;
+const BORG_CLIENT_ERR_STALE_GEN: i32 = -3;
+const BORG_CLIENT_ERR_BUFFER: i32 = -4;
+const BORG_CLIENT_ERR_NOMEM: i32 = -5;
+const BORG_CLIENT_ERR_BUSY: i32 = -6;
+const BORG_CLIENT_ERR_AUTH: i32 = -7;
+const BORG_CLIENT_ERR_PROTOCOL: i32 = -8;
+const BORG_CLIENT_ERR_CRYPTO: i32 = -9;
+const BORG_CLIENT_ERR_DB: i32 = -10;
+const BORG_CLIENT_ERR_LIMIT: i32 = -11;
+const BORG_CLIENT_ERR_NOT_FOUND: i32 = -12;
+
+const BORG_LINK_DISCONNECTED: u32 = 0;
+const BORG_LINK_DIALING: u32 = 1;
+const BORG_LINK_HANDSHAKING: u32 = 2;
+const BORG_LINK_ONLINE: u32 = 3;
+const BORG_LINK_BACKOFF: u32 = 4;
+const BORG_LINK_AUTH_BLOCKED: u32 = 5;
+
+const BORG_ROUTE_LOCAL_IPC: u32 = 0;
+const BORG_ROUTE_DIRECT_LAN: u32 = 1;
+const BORG_ROUTE_TAILSCALE: u32 = 2;
+const BORG_ROUTE_SSH_TUNNEL: u32 = 3;
+const BORG_ROUTE_THIN_RELAY: u32 = 4;
+const BORG_ROUTE_COUNT: u32 = 5;
+const BORG_ROUTE_NONE: u32 = 255;
+
+const BORG_SYNC_DETACHED: u32 = 0;
+const BORG_SYNC_SNAPSHOT_SYNC: u32 = 1;
+const BORG_SYNC_LIVE: u32 = 2;
+const BORG_SYNC_NEEDS_RESYNC: u32 = 3;
+
+const BORG_TRANSPORT_IO: u32 = 0;
+const BORG_TRANSPORT_TIMEOUT: u32 = 1;
+const BORG_TRANSPORT_AUTH: u32 = 2;
+
+const BORG_EV_LINK_STATE: u32 = 1;
+const BORG_EV_DIAL: u32 = 2;
+const BORG_EV_CLOSE_TRANSPORT: u32 = 3;
+const BORG_EV_SYNC_STATE: u32 = 4;
+const BORG_EV_WELCOME: u32 = 5;
+const BORG_EV_SESSION_SUMMARY: u32 = 6;
+const BORG_EV_RENDER_BLOCK_DELTA: u32 = 7;
+const BORG_EV_RENDER_BLOCK_COMMIT: u32 = 8;
+const BORG_EV_SNAPSHOT_APPLIED: u32 = 9;
+const BORG_EV_DELTA_REJECTED: u32 = 10;
+const BORG_EV_RESYNC_REQUIRED: u32 = 11;
+const BORG_EV_COMMAND_ACK: u32 = 12;
+const BORG_EV_APPROVAL_REQUESTED: u32 = 13;
+const BORG_EV_TURN_STATE_CHANGED: u32 = 14;
+const BORG_EV_SUBAGENT_TREE_DELTA: u32 = 15;
+const BORG_EV_BLOB_CHUNK: u32 = 16;
+const BORG_EV_TRANSCRIPT_RESULT: u32 = 17;
+const BORG_EV_PUSH_WAKE: u32 = 18;
+const BORG_EV_PROTOCOL_ERROR: u32 = 19;
+const BORG_EV_SEARCH_RESULTS: u32 = 20;
+
+const BORG_CLIENT_MAX_UNIT: u64 = 65567;
+const RX_CAP: u64 = BORG_CLIENT_MAX_UNIT + 2;
+const EVENTS_MAX: u64 = 65536;
+const DB_BUSY_TIMEOUT_MS: i32 = 5000;
+const PING_IDLE_MS: u32 = 5000;
+const HEARTBEAT_MIN_MS: u32 = 1000;
+const LIVENESS_MIN_MS: u64 = 12000;
+const PROBE_MS: u64 = 2500;
+const DPOP_REFRESH_EARLY_MS: u64 = 60000;
+const ZSTD_MIN_LEN: u64 = 512;
+const CREDIT_WINDOW_MAX: u32 = 67108864;
+const SNAP_MAX_FAILURES: u32 = 3;
+const SNAP_MAX_BLOCKS: u32 = 1048576;
+const TOKEN_REFRESH_MAX: u64 = ffi_crypto::BORG_DPOP_MAX_TOKEN_LEN;
+
+const U64_MAX: u64 = 0xffffffffffffffff;
+const I64_MAX: i64 = 9223372036854775807;
+
+// Exact C11 struct sizes from borg_client.h (verified against cc sizeof)
+const SIZEOF_CONFIG: u64 = 184;
+const SIZEOF_EVENT: u64 = 184;
+const SIZEOF_STATS: u64 = 200;
+const SIZEOF_CACHED_SESSION: u64 = 72;
+const SIZEOF_CACHED_BLOCK: u64 = 40;
+
+// ---- C11 ABI structs (exact layout match with borg_client.h) ---------------
+
+@c struct BorgClientConfig {
+    db_path: u64,
+    identity_private: u64,
+    identity_private_len: u64,
+    server_identity_public: u64,
+    server_identity_public_len: u64,
+    root_public: u64,
+    root_public_len: u64,
+    server_cert_sig: u64,
+    server_cert_sig_len: u64,
+    psk: u64,
+    relay_host_id: u64,
+    client_version: u64,
+    device_name: u64,
+    jitter_seed: u64,
+    rekey_max_frames: u64,
+    rekey_max_bytes: u64,
+    rekey_interval_ms: u32,
+    backoff_base_ms: u32,
+    backoff_max_ms: u32,
+    connect_timeout_ms: u32,
+    dpop_ttl_ms: u32,
+    initial_credit: u32,
+    lane_queue_cap: [4]u32,
+    max_snapshot_bytes: u32,
+    render_caps: u32,
+    platform: u16,
+    suite: u16
+}
+
+@c struct BorgClientEvent {
+    link_gen: u64,
+    seq: u64,
+    block_id: u64,
+    turn_id: u64,
+    expires_at_ms: u64,
+    daemon_epoch: u64,
+    capnp: u64,
+    capnp_len: u64,
+    type: u32,
+    state: u32,
+    prev_state: u32,
+    route: u32,
+    status: i32,
+    kind: u32,
+    lane: u32,
+    risk: u32,
+    ack_status: u32,
+    has_error_code: u32,
+    error_code: u32,
+    heartbeat_ms: u32,
+    initial_credit: u32,
+    reserved: u32,
+    session_id: [16]u8,
+    cmd_id: [16]u8,
+    approval_id: [16]u8,
+    result_id: [16]u8
+}
+
+@c struct BorgClientStats {
+    frames_tx: [4]u64,
+    frames_rx: [4]u64,
+    bytes_queued: [4]u64,
+    rx_credit: [4]u64,
+    deltas_applied: u64,
+    deltas_stale: u64,
+    deltas_rejected: u64,
+    snapshots_applied: u64,
+    snapshots_rejected: u64,
+    resyncs: u64,
+    stale_callbacks: u64,
+    events_dropped: u64,
+    srtt_ms: u64
+}
+
+@c struct BorgCachedSession {
+    summary: u64,
+    summary_len: u64,
+    updated_at_ms: u64,
+    last_applied_seq: u64,
+    sync_state: u32,
+    subscribed: u32,
+    turn_state: u32,
+    unread: u32,
+    pending_approvals: u32,
+    archived: u32,
+    session_id: [16]u8
+}
+
+@c struct BorgCachedBlock {
+    block: u64,
+    block_len: u64,
+    block_id: u64,
+    seq: u64,
+    created_ms: u64
+}
+
+// ---- Internal structs ------------------------------------------------------
+
+struct Msg {
+    kind: u8,
+    flags: u8,
+    data: u8[]
+}
+
+struct Lane {
+    items: Msg[],
+    head: u64,
+    bytes: u64,
+    more: bool
+}
+
+struct SnapBlock {
+    block_id: u64,
+    seq: u64,
+    created_ms: u64,
+    data: u8[]
+}
+
+struct Session {
+    id: [16]u8,
+    last_seq: u64,
+    state: u32,
+    snap_failures: u32,
+    subscribed: bool,
+    snap_active: bool,
+    snap_id: u32,
+    snap_count: u32,
+    snap_next: u32,
+    snap_base: u64,
+    snap: SnapBlock[],
+    snap_bytes: u64
+}
+
+struct EvItem {
+    e: BorgClientEvent,
+    buf: u8[],
+    gen: u64,
+    credit: u32,
+    lane: u8
+}
+
+struct Client {
+    // configuration
+    self_id: u64,
+    server_id: u64,
+    psk: u8[],
+    relay_host: u8[],
+    has_relay_host: bool,
+    has_expected_pair: bool,
+    expected_host_id: u8[],
+    expected_root_sha256: u8[],
+    suite: u16,
+    platform: u16,
+    render_caps: u32,
+    client_version: u8[],
+    device_name: u8[],
+    rekey_frames: u64,
+    rekey_bytes: u64,
+    rekey_interval: u32,
+    backoff_base: u32,
+    backoff_max: u32,
+    connect_timeout: u32,
+    dpop_ttl: u32,
+    initial_credit: u32,
+    lane_cap: [4]u32,
+    snap_max: u32,
+
+    // database
+    db: u64,
+    st: [17]u64,
+    in_batch: bool,
+    memory_only: bool,
+    owner_id: i64,
+    ob_cursor: [4]i64,
+    ob_has_owned: bool,
+
+    // link supervisor
+    link: u32,
+    route: u32,
+    attempt: u32,
+    routes: u8,
+    tried: u8,
+    gen_live: bool,
+    gen: u64,
+    now: u64,
+    rng: u64,
+    deadline: u64,
+    retry_at: u64,
+    last_rx: u64,
+    ping_sent: u64,
+    ping_nonce: u64,
+    probe_deadline: u64,
+    srtt: u64,
+    epoch_started: u64,
+    hs: u64,
+    ch: u64,
+    pending: u8[],
+    rx: u8[],
+    pt: u8[],
+    scratch: u8[],
+    token: u8[],
+    token_exp: u64,
+
+    // application session
+    welcomed: bool,
+    peer_fatal: bool,
+    heartbeat: u32,
+    window: u32,
+    daemon_epoch: u64,
+    resume_token: u8[],
+
+    // QoS
+    lanes: Lane[],
+    rx_credit: [4]u64,
+    rx_consumed: [4]u64,
+    rx_frames: [4]u64,
+    frame_credit: u32,
+    frame_lane: u8,
+
+    // sync
+    sess: Session[],
+    has_focus: bool,
+    focus_nonempty: bool,
+    focus_id: [16]u8,
+
+    // events
+    ev: EvItem[],
+    ev_head: u64,
+    ev_cur: u8[],
+
+    // cache views (owned byte buffers for C pointers returned by cached_sessions/cached_blocks)
+    view_sess_raw: u8[],
+    view_sess_data: u8[],
+    view_blocks_raw: u8[],
+    view_blocks_data: u8[],
+
+    stats: BorgClientStats
+}
+
+// ---- Low-level helpers -----------------------------------------------------
+
+fn client_mut<a>(_anchor: &a u64, addr: u64) -> &a mut Client {
+    unsafe { return addr.mut_ptr<Client>().as_mut(); }
+}
+
+fn client_ref<a>(_anchor: &a u64, addr: u64) -> &a Client {
+    unsafe { return addr.ptr<Client>().as_ref(); }
+}
+
+fn vec_addr(v: &[u8]) -> u64 {
+    if v.len() == 0 {
+        return 0;
+    }
+    return unsafe { ptr_of_cptr(v.cptr(), v.cptr(), 0) };
+}
+
+fn c_read_bytes(addr: u64, len: u64) -> u8[] {
+    if (addr == 0) || (len == 0) {
+        return u8[];
+    }
+    return unsafe { addr.ptr<u8>().to_vec(len) };
+}
+
+fn c_read_cstr_bytes(addr: u64) -> u8[] {
+    if addr == 0 {
+        return u8[];
+    }
+    n := unsafe { strlen(addr) };
+    if n == 0 {
+        return u8[];
+    }
+    return unsafe { addr.ptr<u8>().to_vec(n) };
+}
+
+fn c_write_bytes(dst: u64, src: &[u8]) {
+    if (dst == 0) || (src.len() == 0) {
+        return;
+    }
+    unsafe { _ := memcpy_to_c(dst, src.cptr(), src.len()); }
+}
+
+fn c_write_u64(dst: u64, v: u64) {
+    if dst != 0 {
+        unsafe { dst.mut_ptr<u64>().write(v); }
+    }
+}
+
+fn c_write_u32(dst: u64, v: u32) {
+    if dst != 0 {
+        unsafe { dst.mut_ptr<u32>().write(v); }
+    }
+}
+
+fn get_le16(b: &[u8], off: u64) -> u64 {
+    return b[off].u64() | (b[off + 1].u64() << 8);
+}
+
+fn wipe_vec(v: &mut u8[]) {
+    for i in v.len() {
+        v[i] = 0;
+    }
+}
+
+fn splitmix64(s: &mut u64) -> u64 {
+    s.* = s.*.wrap_add(0x9e3779b97f4a7c15);
+    mut z := s.*;
+    z = (z ^ (z >> 30)).wrap_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrap_mul(0x94d049bb133111eb);
+    return z ^ (z >> 31);
+}
+
+fn min_u64(a: u64, b: u64) -> u64 {
+    return if a < b { a } else { b };
+}
+
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn id16_eq(a: &[16]u8, b: &[u8]) -> bool {
+    if b.len() != 16 {
+        return false;
+    }
+    for i in 16 {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn id16_from_slice(b: &[u8]) -> [16]u8 {
+    mut out: [16]u8 = [0; 16];
+    n := if b.len() < 16 { b.len() } else { 16 };
+    for i in n {
+        out[i] = b[i];
+    }
+    return out;
+}
+
+fn id16_to_vec(a: &[16]u8) -> u8[] {
+    mut v := u8[];
+    for i in 16 {
+        v.push(a[i]);
+    }
+    return v;
+}
+
+fn zero_event() -> BorgClientEvent {
+    return BorgClientEvent {
+        link_gen: 0, seq: 0, block_id: 0, turn_id: 0, expires_at_ms: 0, daemon_epoch: 0,
+        capnp: 0, capnp_len: 0, type: 0, state: 0, prev_state: 0, route: 0, status: 0,
+        kind: 0, lane: 0, risk: 0, ack_status: 0, has_error_code: 0, error_code: 0,
+        heartbeat_ms: 0, initial_credit: 0, reserved: 0,
+        session_id: [0; 16], cmd_id: [0; 16], approval_id: [0; 16], result_id: [0; 16]
+    };
+}
+
+fn zero_stats() -> BorgClientStats {
+    return BorgClientStats {
+        frames_tx: [0; 4], frames_rx: [0; 4], bytes_queued: [0; 4], rx_credit: [0; 4],
+        deltas_applied: 0, deltas_stale: 0, deltas_rejected: 0, snapshots_applied: 0,
+        snapshots_rejected: 0, resyncs: 0, stale_callbacks: 0, events_dropped: 0, srtt_ms: 0
+    };
+}
+
+
+fn copy_event(e: &BorgClientEvent) -> BorgClientEvent {
+    mut out := zero_event();
+    unsafe { _ := memcpy_from_c(out.cptr_mut(), ptr_of_cptr(e.cptr(), e.cptr(), 0), SIZEOF_EVENT); }
+    return out;
+}
+
+fn copy_stats(s: &BorgClientStats) -> BorgClientStats {
+    mut out := zero_stats();
+    unsafe { _ := memcpy_from_c(out.cptr_mut(), ptr_of_cptr(s.cptr(), s.cptr(), 0), SIZEOF_STATS); }
+    return out;
+}
+
+fn zero_config() -> BorgClientConfig {
+    return BorgClientConfig {
+        db_path: 0, identity_private: 0, identity_private_len: 0,
+        server_identity_public: 0, server_identity_public_len: 0,
+        root_public: 0, root_public_len: 0, server_cert_sig: 0, server_cert_sig_len: 0,
+        psk: 0, relay_host_id: 0, client_version: 0, device_name: 0,
+        jitter_seed: 0, rekey_max_frames: 0, rekey_max_bytes: 0,
+        rekey_interval_ms: 0, backoff_base_ms: 0, backoff_max_ms: 0,
+        connect_timeout_ms: 0, dpop_ttl_ms: 0, initial_credit: 0,
+        lane_queue_cap: [0; 4], max_snapshot_bytes: 0, render_caps: 0,
+        platform: 0, suite: 0
+    };
+}
+
+fn def_u32(v: u32, d: u32) -> u32 {
+    return if v != 0 { v } else { d };
+}
+
+fn get_errno() -> i32 {
+    unsafe {
+        p := __errno_location();
+        if p == 0 {
+            return 0;
+        }
+        return p.ptr<i32>().read();
+    }
+}
+
+// ---- DB helpers ------------------------------------------------------------
+
+fn stmt_reset(c: &Client, id: u64) -> u64 {
+    s := c.st[id];
+    unsafe {
+        _ := client_sqlite::sqlite3_reset(s);
+        _ := client_sqlite::sqlite3_clear_bindings(s);
+    }
+    return s;
+}
+
+fn step_done(s: u64) -> i32 {
+    rc := unsafe { client_sqlite::sqlite3_step(s) };
+    unsafe { _ := client_sqlite::sqlite3_reset(s); }
+    return if rc == client_sqlite::SQLITE_DONE { BORG_CLIENT_OK } else { BORG_CLIENT_ERR_DB };
+}
+
+fn db_exec(c: &Client, sql: CStr) -> i32 {
+    rc := unsafe { client_sqlite::sqlite3_exec(c.db, sql, 0, 0, 0) };
+    return if rc == client_sqlite::SQLITE_OK { BORG_CLIENT_OK } else { BORG_CLIENT_ERR_DB };
+}
+
+fn bind_blob_slice(s: u64, idx: i32, b: &[u8], dtor: u64) {
+    if b.len() == 0 {
+        empty := [0u8; 1];
+        unsafe { _ := client_sqlite::sqlite3_bind_blob_cptr(s, idx, empty.cptr(), 0, client_sqlite::SQLITE_TRANSIENT); }
+    } else {
+        unsafe { _ := client_sqlite::sqlite3_bind_blob_cptr(s, idx, b.cptr(), b.len().i32(), dtor); }
+    }
+}
+
+fn bind_text_slice(s: u64, idx: i32, b: &[u8], dtor: u64) {
+    if b.len() == 0 {
+        empty := [0u8; 1];
+        unsafe { _ := client_sqlite::sqlite3_bind_text_cptr(s, idx, empty.cptr(), 0, client_sqlite::SQLITE_TRANSIENT); }
+    } else {
+        unsafe { _ := client_sqlite::sqlite3_bind_text_cptr(s, idx, b.cptr(), b.len().i32(), dtor); }
+    }
+}
+
+fn bind_id16(s: u64, idx: i32, id: &[16]u8) {
+    v := id16_to_vec(id);
+    bind_blob_slice(s, idx, v[..], client_sqlite::SQLITE_TRANSIENT);
+}
+
+fn db_err_is_disk_full(c: &Client) -> bool {
+    if c.db == 0 {
+        return false;
+    }
+    base := unsafe { client_sqlite::sqlite3_errcode(c.db) } & 0xff;
+    return (base == client_sqlite::SQLITE_FULL)
+        || (base == client_sqlite::SQLITE_IOERR)
+        || (base == client_sqlite::SQLITE_READONLY)
+        || (base == client_sqlite::SQLITE_CANTOPEN)
+        || (base == client_sqlite::SQLITE_NOLFS);
+}
+
+// 2: owned by c, 1: unowned/legacy or owned by a dead process (claimable), 0: owned by another live client.
+fn outbox_owner_state(c: &Client, row_owner: i64) -> i32 {
+    if row_owner == c.owner_id {
+        return 2;
+    }
+    if (row_owner <= 0) || ((row_owner.u64() >> 32) == 0) {
+        return 1;
+    }
+    pid := (row_owner.u64() >> 32).wrap_u32();
+    my_pid := unsafe { getpid() }.wrap_u32();
+    if pid != my_pid {
+        krc := unsafe { kill(pid.i32(), 0) };
+        if (krc == -1) && (get_errno() == ESRCH) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+fn db_switch_to_memory(c: &mut Client) -> i32 {
+    if c.memory_only || !db_err_is_disk_full(c) {
+        return BORG_CLIENT_ERR_DB;
+    }
+    if c.in_batch {
+        _ := db_exec(c, unsafe { "ROLLBACK\0".cstr() });
+        c.in_batch = false;
+    }
+    mut mem_out := client_sqlite::PtrOut { val: 0 };
+    open_flags := client_sqlite::SQLITE_OPEN_READWRITE | client_sqlite::SQLITE_OPEN_CREATE | client_sqlite::SQLITE_OPEN_NOMUTEX;
+    if unsafe { client_sqlite::sqlite3_open_v2_cstr(":memory:\0".cstr(), &mut mem_out, open_flags, 0) } != client_sqlite::SQLITE_OK {
+        if mem_out.val != 0 {
+            unsafe { _ := client_sqlite::sqlite3_close(mem_out.val); }
+        }
+        return BORG_CLIENT_ERR_DB;
+    }
+    mem := mem_out.val;
+    if (unsafe { client_sqlite::sqlite3_exec(mem, "PRAGMA temp_store=MEMORY;\0".cstr(), 0, 0, 0) } != client_sqlite::SQLITE_OK)
+        || (unsafe { client_sqlite::sqlite3_exec(mem, client_sqlite::schema_sql(), 0, 0, 0) } != client_sqlite::SQLITE_OK)
+    {
+        unsafe { _ := client_sqlite::sqlite3_close(mem); }
+        return BORG_CLIENT_ERR_DB;
+    }
+    mut nst: [17]u64 = [0; 17];
+    for i in client_sqlite::S_COUNT {
+        mut sout := client_sqlite::PtrOut { val: 0 };
+        if unsafe { client_sqlite::sqlite3_prepare_v3(mem, client_sqlite::sql_text(i), -1, client_sqlite::SQLITE_PREPARE_PERSISTENT, &mut sout, 0) } != client_sqlite::SQLITE_OK {
+            for j in i {
+                unsafe { _ := client_sqlite::sqlite3_finalize(nst[j]); }
+            }
+            unsafe { _ := client_sqlite::sqlite3_close(mem); }
+            return BORG_CLIENT_ERR_DB;
+        }
+        nst[i] = sout.val;
+    }
+    // Best-effort copy of readable meta, sessions, blocks, and outbox rows into memory.
+    mut q_out := client_sqlite::PtrOut { val: 0 };
+    if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT k,v FROM meta\0".cstr(), -1, &mut q_out, 0) } == client_sqlite::SQLITE_OK {
+        q := q_out.val;
+        while unsafe { client_sqlite::sqlite3_step(q) } == client_sqlite::SQLITE_ROW {
+            ins := nst[client_sqlite::S_META_PUT];
+            unsafe {
+                _ := client_sqlite::sqlite3_reset(ins);
+                _ := client_sqlite::sqlite3_clear_bindings(ins);
+                kt := client_sqlite::sqlite3_column_text(q, 0);
+                kn := client_sqlite::sqlite3_column_bytes(q, 0);
+                _ := client_sqlite::sqlite3_bind_text(ins, 1, kt, kn, client_sqlite::SQLITE_TRANSIENT);
+                vb := client_sqlite::sqlite3_column_blob(q, 1);
+                vn := client_sqlite::sqlite3_column_bytes(q, 1);
+                if vb != 0 {
+                    _ := client_sqlite::sqlite3_bind_blob(ins, 2, vb, vn, client_sqlite::SQLITE_TRANSIENT);
+                } else {
+                    empty := [0u8; 1];
+                    _ := client_sqlite::sqlite3_bind_blob_cptr(ins, 2, empty.cptr(), 0, client_sqlite::SQLITE_TRANSIENT);
+                }
+                _ := client_sqlite::sqlite3_step(ins);
+                _ := client_sqlite::sqlite3_reset(ins);
+            }
+        }
+        unsafe { _ := client_sqlite::sqlite3_finalize(q); }
+    }
+    if c.resume_token.len() > 0 {
+        ins := nst[client_sqlite::S_META_PUT];
+        unsafe {
+            _ := client_sqlite::sqlite3_reset(ins);
+            _ := client_sqlite::sqlite3_clear_bindings(ins);
+            _ := client_sqlite::sqlite3_bind_text_cstr(ins, 1, "resume_token\0".cstr(), -1, client_sqlite::SQLITE_STATIC);
+        }
+        bind_blob_slice(ins, 2, c.resume_token[..], client_sqlite::SQLITE_TRANSIENT);
+        unsafe {
+            _ := client_sqlite::sqlite3_step(ins);
+            _ := client_sqlite::sqlite3_reset(ins);
+        }
+    }
+    q_out.val = 0;
+    if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT session_id,subscribed,last_applied_seq,updated_at_ms,state,unread,pending_approvals,archived,title,summary FROM sessions\0".cstr(), -1, &mut q_out, 0) } == client_sqlite::SQLITE_OK {
+        q := q_out.val;
+        mut ins_out := client_sqlite::PtrOut { val: 0 };
+        if unsafe { client_sqlite::sqlite3_prepare_v2(mem, "INSERT OR REPLACE INTO sessions(session_id,subscribed,last_applied_seq,updated_at_ms,state,unread,pending_approvals,archived,title,summary) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)\0".cstr(), -1, &mut ins_out, 0) } == client_sqlite::SQLITE_OK {
+            ins := ins_out.val;
+            while unsafe { client_sqlite::sqlite3_step(q) } == client_sqlite::SQLITE_ROW {
+                unsafe {
+                    _ := client_sqlite::sqlite3_reset(ins);
+                    _ := client_sqlite::sqlite3_clear_bindings(ins);
+                    _ := client_sqlite::sqlite3_bind_blob(ins, 1, client_sqlite::sqlite3_column_blob(q, 0), client_sqlite::sqlite3_column_bytes(q, 0), client_sqlite::SQLITE_TRANSIENT);
+                    _ := client_sqlite::sqlite3_bind_int64(ins, 2, client_sqlite::sqlite3_column_int64(q, 1));
+                    _ := client_sqlite::sqlite3_bind_int64(ins, 3, client_sqlite::sqlite3_column_int64(q, 2));
+                    _ := client_sqlite::sqlite3_bind_int64(ins, 4, client_sqlite::sqlite3_column_int64(q, 3));
+                    _ := client_sqlite::sqlite3_bind_int64(ins, 5, client_sqlite::sqlite3_column_int64(q, 4));
+                    _ := client_sqlite::sqlite3_bind_int64(ins, 6, client_sqlite::sqlite3_column_int64(q, 5));
+                    _ := client_sqlite::sqlite3_bind_int64(ins, 7, client_sqlite::sqlite3_column_int64(q, 6));
+                    _ := client_sqlite::sqlite3_bind_int64(ins, 8, client_sqlite::sqlite3_column_int64(q, 7));
+                    tt := client_sqlite::sqlite3_column_text(q, 8);
+                    if tt != 0 {
+                        _ := client_sqlite::sqlite3_bind_text(ins, 9, tt, client_sqlite::sqlite3_column_bytes(q, 8), client_sqlite::SQLITE_TRANSIENT);
+                    } else {
+                        _ := client_sqlite::sqlite3_bind_null(ins, 9);
+                    }
+                    sb := client_sqlite::sqlite3_column_blob(q, 9);
+                    if sb != 0 {
+                        _ := client_sqlite::sqlite3_bind_blob(ins, 10, sb, client_sqlite::sqlite3_column_bytes(q, 9), client_sqlite::SQLITE_TRANSIENT);
+                    } else {
+                        _ := client_sqlite::sqlite3_bind_null(ins, 10);
+                    }
+                    _ := client_sqlite::sqlite3_step(ins);
+                }
+            }
+            unsafe { _ := client_sqlite::sqlite3_finalize(ins); }
+        }
+        unsafe { _ := client_sqlite::sqlite3_finalize(q); }
+    }
+    q_out.val = 0;
+    if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT session_id,block_id,seq,block,created_ms FROM blocks\0".cstr(), -1, &mut q_out, 0) } == client_sqlite::SQLITE_OK {
+        q := q_out.val;
+        while unsafe { client_sqlite::sqlite3_step(q) } == client_sqlite::SQLITE_ROW {
+            ins := nst[client_sqlite::S_BLOCK_PUT];
+            unsafe {
+                _ := client_sqlite::sqlite3_reset(ins);
+                _ := client_sqlite::sqlite3_clear_bindings(ins);
+                _ := client_sqlite::sqlite3_bind_blob(ins, 1, client_sqlite::sqlite3_column_blob(q, 0), client_sqlite::sqlite3_column_bytes(q, 0), client_sqlite::SQLITE_TRANSIENT);
+                _ := client_sqlite::sqlite3_bind_int64(ins, 2, client_sqlite::sqlite3_column_int64(q, 1));
+                _ := client_sqlite::sqlite3_bind_int64(ins, 3, client_sqlite::sqlite3_column_int64(q, 2));
+                bb := client_sqlite::sqlite3_column_blob(q, 3);
+                bn := client_sqlite::sqlite3_column_bytes(q, 3);
+                if bb != 0 {
+                    _ := client_sqlite::sqlite3_bind_blob(ins, 4, bb, bn, client_sqlite::SQLITE_TRANSIENT);
+                } else {
+                    empty := [0u8; 1];
+                    _ := client_sqlite::sqlite3_bind_blob_cptr(ins, 4, empty.cptr(), 0, client_sqlite::SQLITE_TRANSIENT);
+                }
+                _ := client_sqlite::sqlite3_bind_int64(ins, 5, client_sqlite::sqlite3_column_int64(q, 4));
+                _ := client_sqlite::sqlite3_step(ins);
+                _ := client_sqlite::sqlite3_reset(ins);
+            }
+        }
+        unsafe { _ := client_sqlite::sqlite3_finalize(q); }
+    }
+    q_out.val = 0;
+    if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT seq,cmd_id,kind,payload,created_ms,sent_gen FROM outbox ORDER BY seq\0".cstr(), -1, &mut q_out, 0) } == client_sqlite::SQLITE_OK {
+        q := q_out.val;
+        mut ins_out := client_sqlite::PtrOut { val: 0 };
+        if unsafe { client_sqlite::sqlite3_prepare_v2(mem, "INSERT OR IGNORE INTO outbox(seq,cmd_id,kind,payload,created_ms,sent_gen) VALUES(?1,?2,?3,?4,?5,?6)\0".cstr(), -1, &mut ins_out, 0) } == client_sqlite::SQLITE_OK {
+            ins := ins_out.val;
+            while unsafe { client_sqlite::sqlite3_step(q) } == client_sqlite::SQLITE_ROW {
+                ro := unsafe { client_sqlite::sqlite3_column_int64(q, 5) };
+                if outbox_owner_state(c, ro) == 0 {
+                    continue;
+                }
+                unsafe {
+                    _ := client_sqlite::sqlite3_reset(ins);
+                    _ := client_sqlite::sqlite3_clear_bindings(ins);
+                    _ := client_sqlite::sqlite3_bind_int64(ins, 1, client_sqlite::sqlite3_column_int64(q, 0));
+                    _ := client_sqlite::sqlite3_bind_blob(ins, 2, client_sqlite::sqlite3_column_blob(q, 1), client_sqlite::sqlite3_column_bytes(q, 1), client_sqlite::SQLITE_TRANSIENT);
+                    _ := client_sqlite::sqlite3_bind_int(ins, 3, client_sqlite::sqlite3_column_int(q, 2));
+                    pb := client_sqlite::sqlite3_column_blob(q, 3);
+                    pn := client_sqlite::sqlite3_column_bytes(q, 3);
+                    if pb != 0 {
+                        _ := client_sqlite::sqlite3_bind_blob(ins, 4, pb, pn, client_sqlite::SQLITE_TRANSIENT);
+                    } else {
+                        empty := [0u8; 1];
+                        _ := client_sqlite::sqlite3_bind_blob_cptr(ins, 4, empty.cptr(), 0, client_sqlite::SQLITE_TRANSIENT);
+                    }
+                    _ := client_sqlite::sqlite3_bind_int64(ins, 5, client_sqlite::sqlite3_column_int64(q, 4));
+                    _ := client_sqlite::sqlite3_bind_int64(ins, 6, c.owner_id);
+                    _ := client_sqlite::sqlite3_step(ins);
+                }
+            }
+            unsafe { _ := client_sqlite::sqlite3_finalize(ins); }
+        }
+        unsafe { _ := client_sqlite::sqlite3_finalize(q); }
+    }
+    for i in c.sess.len() {
+        sid_v := id16_to_vec(&c.sess[i].id);
+        e1 := nst[client_sqlite::S_SESS_ENSURE];
+        unsafe { _ := client_sqlite::sqlite3_reset(e1); }
+        bind_blob_slice(e1, 1, sid_v[..], client_sqlite::SQLITE_TRANSIENT);
+        unsafe { _ := client_sqlite::sqlite3_step(e1); _ := client_sqlite::sqlite3_reset(e1); }
+        e2 := nst[client_sqlite::S_SESS_SEQ];
+        unsafe { _ := client_sqlite::sqlite3_reset(e2); }
+        bind_blob_slice(e2, 1, sid_v[..], client_sqlite::SQLITE_TRANSIENT);
+        unsafe {
+            _ := client_sqlite::sqlite3_bind_int64(e2, 2, c.sess[i].last_seq.i64());
+            _ := client_sqlite::sqlite3_step(e2);
+            _ := client_sqlite::sqlite3_reset(e2);
+        }
+        e3 := nst[client_sqlite::S_SESS_SUB];
+        unsafe { _ := client_sqlite::sqlite3_reset(e3); }
+        bind_blob_slice(e3, 1, sid_v[..], client_sqlite::SQLITE_TRANSIENT);
+        unsafe {
+            _ := client_sqlite::sqlite3_bind_int(e3, 2, if c.sess[i].subscribed { 1 } else { 0 });
+            _ := client_sqlite::sqlite3_step(e3);
+            _ := client_sqlite::sqlite3_reset(e3);
+        }
+    }
+    for i in client_sqlite::S_COUNT {
+        unsafe { _ := client_sqlite::sqlite3_finalize(c.st[i]); }
+        c.st[i] = nst[i];
+    }
+    unsafe { _ := client_sqlite::sqlite3_close(c.db); }
+    c.db = mem;
+    c.memory_only = true;
+    return BORG_CLIENT_OK;
+}
+
+fn mut_begin(c: &mut Client) -> i32 {
+    if !c.in_batch {
+        if db_exec(c, unsafe { "BEGIN IMMEDIATE\0".cstr() }) != BORG_CLIENT_OK {
+            return BORG_CLIENT_ERR_DB;
+        }
+        c.in_batch = true;
+    }
+    return db_exec(c, unsafe { "SAVEPOINT m\0".cstr() });
+}
+
+fn mut_end(c: &Client, rc: i32) -> i32 {
+    if (rc == BORG_CLIENT_OK) && (db_exec(c, unsafe { "RELEASE m\0".cstr() }) == BORG_CLIENT_OK) {
+        return BORG_CLIENT_OK;
+    }
+    _ := db_exec(c, unsafe { "ROLLBACK TO m\0".cstr() });
+    _ := db_exec(c, unsafe { "RELEASE m\0".cstr() });
+    return if rc != 0 { rc } else { BORG_CLIENT_ERR_DB };
+}
+
+fn block_put(c: &Client, sid: &[16]u8, block_id: u64, seq: u64, b: &[u8], created_ms: u64) -> i32 {
+    s := stmt_reset(c, client_sqlite::S_BLOCK_PUT);
+    bind_id16(s, 1, sid);
+    unsafe {
+        _ := client_sqlite::sqlite3_bind_int64(s, 2, block_id.i64());
+        _ := client_sqlite::sqlite3_bind_int64(s, 3, seq.i64());
+    }
+    bind_blob_slice(s, 4, b, client_sqlite::SQLITE_STATIC);
+    unsafe { _ := client_sqlite::sqlite3_bind_int64(s, 5, created_ms.i64()); }
+    return step_done(s);
+}
+
+fn seq_write(c: &Client, sid: &[16]u8, seq: u64) -> i32 {
+    s := stmt_reset(c, client_sqlite::S_SESS_SEQ);
+    bind_id16(s, 1, sid);
+    unsafe { _ := client_sqlite::sqlite3_bind_int64(s, 2, seq.i64()); }
+    return step_done(s);
+}
+
+// ---- Credit & events -------------------------------------------------------
+
+fn return_credit(c: &mut Client, gen: u64, lane: u8, n: u32) {
+    if (n == 0) || (lane == 0) || (lane > 3) || (gen != c.gen) || !c.welcomed {
+        return;
+    }
+    li := lane.u64();
+    c.rx_consumed[li] += n.u64();
+    c.rx_frames[li] += 1;
+    if c.rx_consumed[li] < (c.window.u64() / 2) {
+        return;
+    }
+    mut b := borg_proto::Builder::new();
+    match borg_proto::GrantCreditBuilder::init_root(&mut b) {
+        g: borg_proto::GrantCreditBuilder => {
+            _ := g.set_lane(&mut b, lane.u16());
+            _ := g.set_credit_bytes(&mut b, c.rx_consumed[li].wrap_u32());
+            _ := g.set_credit_frames(&mut b, c.rx_frames[li].wrap_u32());
+            if push_built(c, &mut b, borg_proto::Kind::GrantCredit.u8()) == BORG_CLIENT_OK {
+                c.rx_credit[li] += c.rx_consumed[li];
+                c.rx_consumed[li] = 0;
+                c.rx_frames[li] = 0;
+            }
+        },
+        borg_proto::Status => {}
+    }
+}
+
+fn ev_new(c: &Client, etype: u32) -> BorgClientEvent {
+    mut e := zero_event();
+    e.type = etype;
+    e.link_gen = c.gen;
+    e.route = c.route;
+    return e;
+}
+
+fn ev_push(c: &mut Client, e_in: BorgClientEvent, capnp: &[u8]) {
+    mut e := e_in;
+    gen := c.gen;
+    mut credit: u32 = 0;
+    mut lane: u8 = 0;
+    if c.frame_credit != 0 {
+        credit = c.frame_credit;
+        lane = c.frame_lane;
+        c.frame_credit = 0;
+    }
+    live := c.ev.len() - c.ev_head;
+    if live >= EVENTS_MAX {
+        c.stats.events_dropped += 1;
+        return_credit(c, gen, lane, credit);
+        return;
+    }
+    e.capnp_len = capnp.len();
+    mut buf := u8[];
+    if capnp.len() > 0 {
+        buf.append(capnp);
+    }
+    c.ev.push(EvItem { e: e, buf: buf, gen: gen, credit: credit, lane: lane });
+}
+
+fn ev_compact_if_needed(c: &mut Client) {
+    if (c.ev_head == 0) {
+        return;
+    }
+    if c.ev_head == c.ev.len() {
+        c.ev = EvItem[];
+        c.ev_head = 0;
+        return;
+    }
+    if c.ev_head >= 1024 && (c.ev_head * 2 >= c.ev.len()) {
+        mut nv := EvItem[];
+        mut i := c.ev_head;
+        while i < c.ev.len() {
+            nv.push(EvItem {
+                e: copy_event(&c.ev[i].e),
+                buf: c.ev[i].buf.copy(),
+                gen: c.ev[i].gen,
+                credit: c.ev[i].credit,
+                lane: c.ev[i].lane
+            });
+            i += 1;
+        }
+        c.ev = nv;
+        c.ev_head = 0;
+    }
+}
+
+// ---- Sessions --------------------------------------------------------------
+
+fn sess_find_idx(c: &Client, id: &[u8]) -> u64? {
+    for i in c.sess.len() {
+        if id16_eq(&c.sess[i].id, id) {
+            return Some(i);
+        }
+    }
+    return None;
+}
+
+fn sess_add_idx(c: &mut Client, id: &[u8]) -> u64 {
+    match sess_find_idx(c, id) {
+        Some(idx) => { return idx; },
+        None => {}
+    }
+    idx := c.sess.len();
+    c.sess.push(Session {
+        id: id16_from_slice(id),
+        last_seq: 0,
+        state: BORG_SYNC_DETACHED,
+        snap_failures: 0,
+        subscribed: false,
+        snap_active: false,
+        snap_id: 0,
+        snap_count: 0,
+        snap_next: 0,
+        snap_base: 0,
+        snap: SnapBlock[],
+        snap_bytes: 0
+    });
+    return idx;
+}
+
+fn snap_reset(s: &mut Session) {
+    s.snap = SnapBlock[];
+    s.snap_active = false;
+    s.snap_next = 0;
+    s.snap_count = 0;
+    s.snap_bytes = 0;
+}
+
+fn sync_set(c: &mut Client, sidx: u64, to: u32, status: i32) -> i32 {
+    snap_reset(&mut c.sess[sidx]);
+    cur := c.sess[sidx].state;
+    if cur == to {
+        return BORG_CLIENT_OK;
+    }
+    if !borg_state_machines::sync_transition_allowed(cur, to) {
+        return BORG_CLIENT_ERR_STATE;
+    }
+    mut e := ev_new(c, BORG_EV_SYNC_STATE);
+    e.prev_state = cur;
+    e.state = to;
+    e.status = status;
+    e.seq = c.sess[sidx].last_seq;
+    e.session_id = c.sess[sidx].id;
+    c.sess[sidx].state = to;
+    ev_push(c, e, "".bytes());
+    return BORG_CLIENT_OK;
+}
+
+// ---- Lanes & framing -------------------------------------------------------
+
+fn lane_clear(l: &mut Lane) {
+    l.items = Msg[];
+    l.head = 0;
+    l.bytes = 0;
+    l.more = false;
+}
+
+fn lane_empty(l: &Lane) -> bool {
+    return l.head >= l.items.len();
+}
+
+fn lane_push(c: &mut Client, kind: u8, p: &[u8], bypass_cap: bool) -> i32 {
+    info := borg_proto::message_info(kind.u64()) ?? return BORG_CLIENT_ERR_ARG;
+    if info.direction.u16() != borg_proto::DIRECTION_CLIENT_TO_DAEMON {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    lane_u64 := info.lane.u8().u64();
+    match borg_proto::decode_frame(kind.u64(), lane_u64, p) {
+        st: borg_proto::Status => { return client_capnp::proto_rc(st); },
+        _ => {}
+    }
+    if !bypass_cap && (c.lanes[lane_u64].bytes + p.len() > c.lane_cap[lane_u64].u64()) {
+        return BORG_CLIENT_ERR_BUSY;
+    }
+    mut flags: u8 = 0;
+    mut stored := u8[];
+    if (lane_u64 != 3) && (p.len() > ZSTD_MIN_LEN) {
+        mut clen := ffi_crypto::SizeOut { val: 0 };
+        zrc := unsafe { ffi_crypto::borg_zstd_compress(p, 3, &mut c.scratch[..], &mut clen) };
+        if (zrc == ffi_crypto::BORG_CRYPTO_OK) && (clen.val < p.len()) {
+            flags = ffi_crypto::BORG_FRAME_FLAG_ZSTD;
+            stored.append(c.scratch[0..clen.val]);
+        }
+    }
+    if flags == 0 {
+        stored.append(p);
+    }
+    slen := stored.len();
+    c.lanes[lane_u64].items.push(Msg { kind: kind, flags: flags, data: stored });
+    c.lanes[lane_u64].bytes += slen;
+    return BORG_CLIENT_OK;
+}
+
+fn push_built(c: &mut Client, b: &mut borg_proto::Builder, kind: u8) -> i32 {
+    match b.finish(kind.u64()) {
+        st: borg_proto::Status => { return client_capnp::proto_rc(st); },
+        _ => {}
+    }
+    return lane_push(c, kind, b.bytes(), true);
+}
+
+fn queue_ping(c: &mut Client) {
+    c.ping_nonce += 1;
+    mut b := borg_proto::Builder::new();
+    match borg_proto::PingBuilder::init_root(&mut b) {
+        p: borg_proto::PingBuilder => {
+            _ := p.set_nonce(&mut b, c.ping_nonce);
+            _ := p.set_sent_at_ms(&mut b, c.now);
+            if push_built(c, &mut b, borg_proto::Kind::Ping.u8()) == BORG_CLIENT_OK {
+                c.ping_sent = c.now;
+            }
+        },
+        borg_proto::Status => {}
+    }
+}
+
+fn queue_hello(c: &mut Client) -> i32 {
+    mut b := borg_proto::Builder::new();
+    h := match borg_proto::HelloBuilder::init_root(&mut b) {
+        v: borg_proto::HelloBuilder => v,
+        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+    };
+    _ := h.set_proto_min(&mut b, borg_proto::PROTO_VERSION.wrap_u16());
+    _ := h.set_proto_max(&mut b, borg_proto::PROTO_VERSION.wrap_u16());
+    _ := h.set_platform(&mut b, borg_proto::Platform(c.platform));
+    _ := h.set_client_version(&mut b, c.client_version[..]);
+    _ := h.set_render_caps(&mut b, c.render_caps);
+    if c.device_name.len() > 0 {
+        _ := h.set_device_name(&mut b, c.device_name[..]);
+    }
+    if c.resume_token.len() > 0 {
+        mut last: u64 = 0;
+        for i in c.sess.len() {
+            if c.sess[i].last_seq > last {
+                last = c.sess[i].last_seq;
+            }
+        }
+        _ := h.set_resume_token(&mut b, c.resume_token[..]);
+        _ := h.set_has_last_event_seq(&mut b, true);
+        _ := h.set_last_event_seq(&mut b, last);
+    }
+    return push_built(c, &mut b, borg_proto::Kind::Hello.u8());
+}
+
+fn send_subscribe(c: &mut Client, sidx: u64, want_snapshot: bool, from_seq: u64) -> i32 {
+    sid := id16_to_vec(&c.sess[sidx].id);
+    mut b := borg_proto::Builder::new();
+    r := match borg_proto::SubscribeSessionBuilder::init_root(&mut b) {
+        v: borg_proto::SubscribeSessionBuilder => v,
+        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+    };
+    _ := r.set_session_id(&mut b, sid[..]);
+    _ := r.set_want_snapshot(&mut b, want_snapshot);
+    _ := r.set_has_from_seq(&mut b, !want_snapshot || (from_seq != 0));
+    _ := r.set_from_seq(&mut b, from_seq);
+    rc := push_built(c, &mut b, borg_proto::Kind::SubscribeSession.u8());
+    if rc != BORG_CLIENT_OK {
+        return rc;
+    }
+    target := if want_snapshot { BORG_SYNC_SNAPSHOT_SYNC } else { BORG_SYNC_LIVE };
+    return sync_set(c, sidx, target, 0);
+}
+
+fn send_focus(c: &mut Client) -> i32 {
+    mut z := u8[];
+    for _ in 16 { z.push(0); }
+    sid := if c.focus_nonempty { id16_to_vec(&c.focus_id) } else { z };
+    mut b := borg_proto::Builder::new();
+    r := match borg_proto::FocusSessionBuilder::init_root(&mut b) {
+        v: borg_proto::FocusSessionBuilder => v,
+        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+    };
+    _ := r.set_session_id(&mut b, sid[..]);
+    return push_built(c, &mut b, borg_proto::Kind::FocusSession.u8());
+}
+
+// ---- Outbox refill ---------------------------------------------------------
+
+fn ob_advance_ready(c: &mut Client, seq: i64) {
+    for i in 4 {
+        if !c.lanes[i].more && (c.ob_cursor[i] < seq) {
+            c.ob_cursor[i] = seq;
+        }
+    }
+}
+
+fn outbox_refill(c: &mut Client) -> i32 {
+    if (c.link != BORG_LINK_ONLINE) || !c.welcomed {
+        return BORG_CLIENT_OK;
+    }
+    for i in 4 {
+        if c.lanes[i].more && lane_empty(&c.lanes[i]) {
+            c.lanes[i].more = false;
+        }
+    }
+    mut cursor: i64 = I64_MAX;
+    for i in 4 {
+        if !c.lanes[i].more && (c.ob_cursor[i] < cursor) {
+            cursor = c.ob_cursor[i];
+        }
+    }
+    if cursor == I64_MAX {
+        return BORG_CLIENT_OK;
+    }
+    while true {
+        s := stmt_reset(c, client_sqlite::S_OB_NEXT);
+        unsafe { _ := client_sqlite::sqlite3_bind_int64(s, 1, cursor); }
+        rc := unsafe { client_sqlite::sqlite3_step(s) };
+        if rc == client_sqlite::SQLITE_DONE {
+            unsafe { _ := client_sqlite::sqlite3_reset(s); }
+            break;
+        }
+        if rc != client_sqlite::SQLITE_ROW {
+            unsafe { _ := client_sqlite::sqlite3_reset(s); }
+            return BORG_CLIENT_ERR_DB;
+        }
+        seq := unsafe { client_sqlite::sqlite3_column_int64(s, 0) };
+        kind := unsafe { client_sqlite::sqlite3_column_int(s, 1) };
+        p_addr := unsafe { client_sqlite::sqlite3_column_blob(s, 2) };
+        n := unsafe { client_sqlite::sqlite3_column_bytes(s, 2) }.u64();
+        row_owner := unsafe { client_sqlite::sqlite3_column_int64(s, 3) };
+        cursor = seq;
+
+        own := outbox_owner_state(c, row_owner);
+        if own == 0 {
+            unsafe { _ := client_sqlite::sqlite3_reset(s); }
+            ob_advance_ready(c, seq);
+            continue;
+        }
+        mut has_info := false;
+        mut info_lane: u64 = 0;
+        mut info_mutating := false;
+        if (kind > 0) && (kind < 256) {
+            match borg_proto::message_info(kind.u64()) {
+                Some(inf) => {
+                    has_info = true;
+                    info_lane = inf.lane.u8().u64();
+                    info_mutating = inf.mutating;
+                },
+                None => {}
+            }
+        }
+        if has_info && (c.lanes[info_lane].more || (seq <= c.ob_cursor[info_lane])) {
+            unsafe { _ := client_sqlite::sqlite3_reset(s); }
+            ob_advance_ready(c, seq);
+            continue;
+        }
+        if has_info && !lane_empty(&c.lanes[info_lane]) && (c.lanes[info_lane].bytes + n > c.lane_cap[info_lane].u64()) {
+            unsafe { _ := client_sqlite::sqlite3_reset(s); }
+            c.lanes[info_lane].more = true;
+            ob_advance_ready(c, seq);
+            continue;
+        }
+        payload := c_read_bytes(p_addr, n);
+        unsafe { _ := client_sqlite::sqlite3_reset(s); }
+        mut prc: i32 = BORG_CLIENT_ERR_PROTOCOL;
+        if own == 1 {
+            mut claimed: i32 = 0;
+            mut attempt: u64 = 0;
+            while attempt < 2 {
+                cs := stmt_reset(c, client_sqlite::S_OB_CLAIM);
+                unsafe {
+                    _ := client_sqlite::sqlite3_bind_int64(cs, 1, seq);
+                    _ := client_sqlite::sqlite3_bind_int64(cs, 2, c.owner_id);
+                    _ := client_sqlite::sqlite3_bind_int64(cs, 3, row_owner);
+                }
+                crc := step_done(cs);
+                if crc == BORG_CLIENT_OK {
+                    claimed = unsafe { client_sqlite::sqlite3_changes(c.db) };
+                    break;
+                }
+                if (attempt != 0) || (db_switch_to_memory(c) != BORG_CLIENT_OK) {
+                    return BORG_CLIENT_ERR_DB;
+                }
+                attempt += 1;
+            }
+            if claimed == 0 {
+                ob_advance_ready(c, seq);
+                continue;
+            }
+            c.ob_has_owned = true;
+        }
+        if has_info && info_mutating {
+            prc = lane_push(c, kind.wrap_u8(), payload[..], true);
+        }
+        if prc == BORG_CLIENT_ERR_NOMEM {
+            return prc;
+        }
+        if prc != BORG_CLIENT_OK {
+            mut attempt: u64 = 0;
+            while attempt < 2 {
+                ds := stmt_reset(c, client_sqlite::S_OB_DROP);
+                unsafe { _ := client_sqlite::sqlite3_bind_int64(ds, 1, seq); }
+                if step_done(ds) == BORG_CLIENT_OK {
+                    break;
+                }
+                if (attempt != 0) || (db_switch_to_memory(c) != BORG_CLIENT_OK) {
+                    return BORG_CLIENT_ERR_DB;
+                }
+                attempt += 1;
+            }
+        }
+        ob_advance_ready(c, seq);
+    }
+    return BORG_CLIENT_OK;
+}
+
+// ---- Link supervisor -------------------------------------------------------
+
+fn link_set(c: &mut Client, to: u32, cause: i32) -> i32 {
+    if !borg_state_machines::link_transition_allowed(c.link, to) {
+        return BORG_CLIENT_ERR_STATE;
+    }
+    mut e := ev_new(c, BORG_EV_LINK_STATE);
+    e.prev_state = c.link;
+    e.state = to;
+    e.status = cause;
+    c.link = to;
+    ev_push(c, e, "".bytes());
+    return BORG_CLIENT_OK;
+}
+
+fn teardown(c: &mut Client) {
+    if (c.link == BORG_LINK_DIALING) || (c.link == BORG_LINK_HANDSHAKING) || (c.link == BORG_LINK_ONLINE) {
+        e := ev_new(c, BORG_EV_CLOSE_TRANSPORT);
+        ev_push(c, e, "".bytes());
+    }
+    c.gen_live = false;
+    c.welcomed = false;
+    c.peer_fatal = false;
+    if c.hs != 0 {
+        unsafe { ffi_crypto::borg_handshake_free(c.hs); }
+        c.hs = 0;
+    }
+    if c.ch != 0 {
+        unsafe { ffi_crypto::borg_aead_free(c.ch); }
+        c.ch = 0;
+    }
+    c.pending = u8[];
+    c.rx = u8[];
+    c.probe_deadline = 0;
+    c.ping_sent = 0;
+    c.frame_credit = 0;
+    for i in 4 {
+        lane_clear(&mut c.lanes[i]);
+        c.ob_cursor[i] = 0;
+        c.rx_credit[i] = 0;
+        c.rx_consumed[i] = 0;
+        c.rx_frames[i] = 0;
+    }
+    for i in c.sess.len() {
+        if c.sess[i].state != BORG_SYNC_DETACHED {
+            _ := sync_set(c, i, BORG_SYNC_DETACHED, 0);
+        }
+    }
+    wipe_vec(&mut c.token);
+    c.token = u8[];
+}
+
+fn backoff_delay(c: &mut Client) -> u64 {
+    mut d: u64 = c.backoff_base.u64();
+    mut i: u32 = 0;
+    while (i < c.attempt) && (d < c.backoff_max.u64()) {
+        d = d << 1;
+        i += 1;
+    }
+    if d > c.backoff_max.u64() {
+        d = c.backoff_max.u64();
+    }
+    r := splitmix64(&mut c.rng);
+    return (d / 2) + (r % (d / 2 + 1));
+}
+
+fn enter_backoff(c: &mut Client, cause: i32) -> i32 {
+    teardown(c);
+    c.retry_at = c.now + backoff_delay(c);
+    if c.attempt < 64 {
+        c.attempt += 1;
+    }
+    c.tried = 0;
+    if c.link == BORG_LINK_BACKOFF {
+        return BORG_CLIENT_OK;
+    }
+    return link_set(c, BORG_LINK_BACKOFF, cause);
+}
+
+fn mint_token(c: &mut Client) -> i32 {
+    exp := c.now + c.dpop_ttl.u64();
+    mut buf := u8[];
+    for _ in ffi_crypto::BORG_DPOP_MAX_TOKEN_LEN + 1 {
+        buf.push(0);
+    }
+    mut n_out := ffi_crypto::SizeOut { val: 0 };
+    rc := unsafe {
+        ffi_crypto::borg_dpop_sign(
+            c.self_id,
+            c.relay_host.cptr(),
+            c.now,
+            exp,
+            CMutPtr::null(),
+            &mut buf[..],
+            &mut n_out
+        )
+    };
+    if rc != ffi_crypto::BORG_CRYPTO_OK {
+        wipe_vec(&mut buf);
+        return BORG_CLIENT_ERR_CRYPTO;
+    }
+    wipe_vec(&mut c.token);
+    c.token = u8[];
+    c.token.append(buf[0..n_out.val]);
+    wipe_vec(&mut buf);
+    c.token_exp = exp;
+    return BORG_CLIENT_OK;
+}
+
+fn dial(c: &mut Client, cause: i32) -> i32 {
+    mut r: u32 = 0;
+    while r < BORG_ROUTE_COUNT {
+        bit: u8 = (1 << r.u64()).wrap_u8();
+        if ((c.routes & bit) != 0) && ((c.tried & bit) == 0) {
+            break;
+        }
+        r += 1;
+    }
+    if r == BORG_ROUTE_COUNT {
+        return enter_backoff(c, cause);
+    }
+    teardown(c);
+    c.tried = c.tried | (1 << r.u64()).wrap_u8();
+    c.gen += 1;
+    c.gen_live = true;
+    c.route = r;
+    c.deadline = c.now + c.connect_timeout.u64();
+    c.retry_at = 0;
+    if (r == BORG_ROUTE_THIN_RELAY) && (mint_token(c) != BORG_CLIENT_OK) {
+        c.route = BORG_ROUTE_NONE;
+        c.gen_live = false;
+        return link_set(c, BORG_LINK_AUTH_BLOCKED, BORG_CLIENT_ERR_CRYPTO);
+    }
+    rc := link_set(c, BORG_LINK_DIALING, cause);
+    if rc != BORG_CLIENT_OK {
+        return rc;
+    }
+    e := ev_new(c, BORG_EV_DIAL);
+    ev_push(c, e, "".bytes());
+    return BORG_CLIENT_OK;
+}
+
+fn auth_block(c: &mut Client, cause: i32) -> i32 {
+    teardown(c);
+    return link_set(c, BORG_LINK_AUTH_BLOCKED, cause);
+}
+
+fn link_fail(c: &mut Client, cause: i32) -> i32 {
+    if c.link == BORG_LINK_ONLINE {
+        c.attempt = 0;
+        return enter_backoff(c, cause);
+    }
+    return dial(c, cause);
+}
+
+fn on_online(c: &mut Client) -> i32 {
+    c.attempt = 0;
+    c.tried = 0;
+    c.last_rx = c.now;
+    c.epoch_started = c.now;
+    c.srtt = 0;
+    c.heartbeat = PING_IDLE_MS;
+    c.window = c.initial_credit;
+    if unsafe { ffi_crypto::borg_aead_set_rekey_limits(c.ch, c.rekey_frames, c.rekey_bytes) } != ffi_crypto::BORG_CRYPTO_OK {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    rc := link_set(c, BORG_LINK_ONLINE, 0);
+    if rc != BORG_CLIENT_OK {
+        return rc;
+    }
+    return queue_hello(c);
+}
+
+fn check_gen(c: &mut Client, gen: u64) -> i32 {
+    if (gen == c.gen) && c.gen_live {
+        return BORG_CLIENT_OK;
+    }
+    c.stats.stale_callbacks += 1;
+    return BORG_CLIENT_ERR_STALE_GEN;
+}
+
+// ---- Sync engine -----------------------------------------------------------
+
+fn resync(c: &mut Client, sidx: u64, reason: i32, capnp: &[u8]) -> i32 {
+    if c.sess[sidx].state != BORG_SYNC_NEEDS_RESYNC {
+        rc := sync_set(c, sidx, BORG_SYNC_NEEDS_RESYNC, reason);
+        if rc != BORG_CLIENT_OK {
+            return rc;
+        }
+    }
+    c.stats.resyncs += 1;
+    mut e := ev_new(c, BORG_EV_RESYNC_REQUIRED);
+    e.session_id = c.sess[sidx].id;
+    e.seq = c.sess[sidx].last_seq;
+    e.status = reason;
+    e.kind = if capnp.len() != 0 { borg_proto::Kind::ResyncRequired.u8().u32() } else { 0 };
+    e.state = c.sess[sidx].state;
+    ev_push(c, e, capnp);
+    if (c.sess[sidx].snap_failures >= SNAP_MAX_FAILURES) || !c.welcomed {
+        return BORG_CLIENT_OK;
+    }
+    lseq := c.sess[sidx].last_seq;
+    return send_subscribe(c, sidx, true, lseq);
+}
+
+fn snapshot_failed(c: &mut Client, sidx: u64) -> i32 {
+    c.stats.snapshots_rejected += 1;
+    c.sess[sidx].snap_failures += 1;
+    return resync(c, sidx, borg_proto::RESYNC_REASON_UNSPECIFIED.i32(), "".bytes());
+}
+
+fn snap_stray(c: &mut Client) -> i32 {
+    c.stats.snapshots_rejected += 1;
+    return BORG_CLIENT_OK;
+}
+
+fn snap_target_idx(c: &mut Client, sid: &[u8]) -> u64? {
+    match sess_find_idx(c, sid) {
+        Some(idx) => {
+            if c.sess[idx].state == BORG_SYNC_SNAPSHOT_SYNC {
+                return Some(idx);
+            }
+        },
+        None => {}
+    }
+    c.stats.snapshots_rejected += 1;
+    return None;
+}
+
+fn on_snapshot_begin<a>(c: &mut Client, m: &borg_proto::Message<a>) -> i32 {
+    r := borg_proto::SnapshotBegin::root(m);
+    sidx := snap_target_idx(c, r.session_id()) ?? return BORG_CLIENT_OK;
+    snap_reset(&mut c.sess[sidx]);
+    count := r.block_count();
+    if count > SNAP_MAX_BLOCKS {
+        return snapshot_failed(c, sidx);
+    }
+    c.sess[sidx].snap_active = true;
+    c.sess[sidx].snap_id = r.snapshot_id();
+    c.sess[sidx].snap_count = count;
+    c.sess[sidx].snap_base = r.base_seq();
+    return BORG_CLIENT_OK;
+}
+
+fn on_snapshot_chunk<a>(c: &mut Client, m: &borg_proto::Message<a>) -> i32 {
+    r := borg_proto::SnapshotChunk::root(m);
+    sidx := snap_target_idx(c, r.session_id()) ?? return BORG_CLIENT_OK;
+    if !c.sess[sidx].snap_active || (r.snapshot_id() != c.sess[sidx].snap_id) {
+        return snap_stray(c);
+    }
+    if (r.index() != c.sess[sidx].snap_next) || (c.sess[sidx].snap_next >= c.sess[sidx].snap_count) || !r.has_block() {
+        return snapshot_failed(c, sidx);
+    }
+    copied := client_capnp::block_copy(m.buf, r.block().s);
+    if copied.rc != BORG_CLIENT_OK {
+        return snapshot_failed(c, sidx);
+    }
+    blen := copied.bytes.len();
+    c.sess[sidx].snap.push(SnapBlock {
+        block_id: r.block_id(),
+        seq: r.seq(),
+        created_ms: r.created_at_ms(),
+        data: copied.bytes
+    });
+    c.sess[sidx].snap_next += 1;
+    c.sess[sidx].snap_bytes += blen;
+    if c.sess[sidx].snap_bytes > c.snap_max.u64() {
+        return snapshot_failed(c, sidx);
+    }
+    return BORG_CLIENT_OK;
+}
+
+fn on_snapshot_end<a>(c: &mut Client, m: &borg_proto::Message<a>) -> i32 {
+    r := borg_proto::SnapshotEnd::root(m);
+    sidx := snap_target_idx(c, r.session_id()) ?? return BORG_CLIENT_OK;
+    last := r.last_seq();
+    if !c.sess[sidx].snap_active || (r.snapshot_id() != c.sess[sidx].snap_id) {
+        return snap_stray(c);
+    }
+    if (c.sess[sidx].snap_next != c.sess[sidx].snap_count)
+        || (last < c.sess[sidx].snap_base)
+        || ((c.sess[sidx].snap_base != 0) && (c.sess[sidx].snap_base != c.sess[sidx].last_seq))
+    {
+        return snapshot_failed(c, sidx);
+    }
+    sid := c.sess[sidx].id;
+    sbase := c.sess[sidx].snap_base;
+    count := c.sess[sidx].snap_count;
+    mut attempt: u64 = 0;
+    while attempt < 2 {
+        mut rc := mut_begin(c);
+        if (rc == BORG_CLIENT_OK) && (sbase == 0) {
+            st := stmt_reset(c, client_sqlite::S_BLOCK_DEL_ALL);
+            bind_id16(st, 1, &sid);
+            rc = step_done(st);
+        }
+        mut i: u64 = 0;
+        while (rc == BORG_CLIENT_OK) && (i < count.u64()) {
+            bid := c.sess[sidx].snap[i].block_id;
+            bseq := c.sess[sidx].snap[i].seq;
+            bcms := c.sess[sidx].snap[i].created_ms;
+            bdata := c.sess[sidx].snap[i].data.copy();
+            rc = block_put(c, &sid, bid, bseq, bdata[..], bcms);
+            i += 1;
+        }
+        if rc == BORG_CLIENT_OK {
+            rc = seq_write(c, &sid, last);
+        }
+        rc = mut_end(c, rc);
+        if rc == BORG_CLIENT_OK {
+            break;
+        }
+        if (attempt == 0) && (db_switch_to_memory(c) == BORG_CLIENT_OK) {
+            attempt += 1;
+            continue;
+        }
+        return snapshot_failed(c, sidx);
+    }
+    c.sess[sidx].last_seq = last;
+    c.sess[sidx].snap_failures = 0;
+    c.stats.snapshots_applied += 1;
+    _ := sync_set(c, sidx, BORG_SYNC_LIVE, 0);
+    mut e := ev_new(c, BORG_EV_SNAPSHOT_APPLIED);
+    e.session_id = sid;
+    e.seq = last;
+    e.block_id = count.u64();
+    ev_push(c, e, "".bytes());
+    return BORG_CLIENT_OK;
+}
+
+struct CachedBlockRes {
+    rc: i32,
+    bytes: u8[]
+}
+
+fn cached_block(c: &Client, sid: &[16]u8, block_id: u64) -> CachedBlockRes {
+    s := stmt_reset(c, client_sqlite::S_BLOCK_GET);
+    bind_id16(s, 1, sid);
+    unsafe { _ := client_sqlite::sqlite3_bind_int64(s, 2, block_id.i64()); }
+    rc := unsafe { client_sqlite::sqlite3_step(s) };
+    if rc == client_sqlite::SQLITE_ROW {
+        n := unsafe { client_sqlite::sqlite3_column_bytes(s, 0) }.u64();
+        p := unsafe { client_sqlite::sqlite3_column_blob(s, 0) };
+        out := c_read_bytes(p, n);
+        unsafe { _ := client_sqlite::sqlite3_reset(s); }
+        return CachedBlockRes { rc: BORG_CLIENT_OK, bytes: out };
+    }
+    unsafe { _ := client_sqlite::sqlite3_reset(s); }
+    err := if rc == client_sqlite::SQLITE_DONE { BORG_CLIENT_ERR_NOT_FOUND } else { BORG_CLIENT_ERR_DB };
+    return CachedBlockRes { rc: err, bytes: u8[] };
+}
+
+struct DeltaBlockRes {
+    rc: i32,
+    has_blk: bool,
+    bytes: u8[]
+}
+
+fn delta_block<a>(c: &Client, sid: &[16]u8, m: &borg_proto::Message<a>, r: &borg_proto::RenderBlockDelta<a>) -> DeltaBlockRes {
+    mut has_base := false;
+    mut base := u8[];
+    if r.has_block() {
+        copied := client_capnp::block_copy(m.buf, r.block().s);
+        if copied.rc != BORG_CLIENT_OK {
+            return DeltaBlockRes { rc: copied.rc, has_blk: false, bytes: u8[] };
+        }
+        has_base = true;
+        base = copied.bytes;
+    }
+    op := r.op().u16();
+    if op == borg_proto::DELTA_OP_REPLACE {
+        if !has_base {
+            return DeltaBlockRes { rc: BORG_CLIENT_ERR_PROTOCOL, has_blk: false, bytes: u8[] };
+        }
+        return DeltaBlockRes { rc: BORG_CLIENT_OK, has_blk: true, bytes: base };
+    }
+    if (op != borg_proto::DELTA_OP_APPEND_TEXT) && (op != borg_proto::DELTA_OP_SET_TOOL_STATUS) {
+        return DeltaBlockRes { rc: BORG_CLIENT_OK, has_blk: has_base, bytes: base };
+    }
+    if !has_base {
+        cb := cached_block(c, sid, r.block_id());
+        if cb.rc != BORG_CLIENT_OK {
+            return DeltaBlockRes { rc: cb.rc, has_blk: false, bytes: u8[] };
+        }
+        base = cb.bytes;
+    }
+    if op == borg_proto::DELTA_OP_APPEND_TEXT {
+        if !r.has_text() {
+            return DeltaBlockRes { rc: BORG_CLIENT_ERR_PROTOCOL, has_blk: false, bytes: u8[] };
+        }
+        out := client_capnp::block_append_text(base[..], r.text_bytes());
+        return DeltaBlockRes { rc: out.rc, has_blk: out.rc == BORG_CLIENT_OK, bytes: out.bytes };
+    }
+    if !r.has_tool_status() {
+        return DeltaBlockRes { rc: BORG_CLIENT_ERR_PROTOCOL, has_blk: false, bytes: u8[] };
+    }
+    out := client_capnp::block_set_tool_status(base[..], r.tool_status().u16());
+    return DeltaBlockRes { rc: out.rc, has_blk: out.rc == BORG_CLIENT_OK, bytes: out.bytes };
+}
+
+fn on_live<a>(c: &mut Client, kind: u8, m: &borg_proto::Message<a>, capnp: &[u8]) -> i32 {
+    commit := kind == borg_proto::Kind::RenderBlockCommit.u8();
+    d := borg_proto::RenderBlockDelta::root(m);
+    cm := borg_proto::RenderBlockCommit::root(m);
+    sid_slice := if commit { cm.session_id() } else { d.session_id() };
+    seq := if commit { cm.seq() } else { d.seq() };
+    block_id := if commit { cm.block_id() } else { d.block_id() };
+    mut sidx: u64 = 0;
+    mut found := false;
+    match sess_find_idx(c, sid_slice) {
+        Some(idx) => {
+            sidx = idx;
+            found = true;
+        },
+        None => {}
+    }
+    if !found || (c.sess[sidx].state != BORG_SYNC_LIVE) {
+        c.stats.deltas_rejected += 1;
+        mut e := ev_new(c, BORG_EV_DELTA_REJECTED);
+        e.session_id = id16_from_slice(sid_slice);
+        e.seq = seq;
+        e.block_id = block_id;
+        e.kind = kind.u32();
+        e.state = if found { c.sess[sidx].state } else { BORG_SYNC_DETACHED };
+        ev_push(c, e, "".bytes());
+        return BORG_CLIENT_OK;
+    }
+    if seq <= c.sess[sidx].last_seq {
+        c.stats.deltas_stale += 1;
+        return BORG_CLIENT_OK;
+    }
+    if seq != c.sess[sidx].last_seq + 1 {
+        return resync(c, sidx, borg_proto::RESYNC_REASON_SEQ_GAP.i32(), "".bytes());
+    }
+    sid := c.sess[sidx].id;
+    mut rc: i32 = BORG_CLIENT_OK;
+    mut has_blk := false;
+    mut blk := u8[];
+    if commit {
+        if cm.has_block() {
+            copied := client_capnp::block_copy(m.buf, cm.block().s);
+            rc = copied.rc;
+            if rc == BORG_CLIENT_OK {
+                has_blk = true;
+                blk = copied.bytes;
+            }
+        } else {
+            rc = BORG_CLIENT_ERR_PROTOCOL;
+        }
+    } else {
+        dr := delta_block(c, &sid, m, &d);
+        rc = dr.rc;
+        has_blk = dr.has_blk;
+        blk = dr.bytes;
+    }
+    if rc == BORG_CLIENT_ERR_NOMEM {
+        return rc;
+    }
+    created_ms := if commit { cm.created_at_ms() } else { 0 };
+    if rc == BORG_CLIENT_OK {
+        mut attempt: u64 = 0;
+        while attempt < 2 {
+            rc = mut_begin(c);
+            if (rc == BORG_CLIENT_OK) && has_blk {
+                rc = block_put(c, &sid, block_id, seq, blk[..], created_ms);
+            }
+            if rc == BORG_CLIENT_OK {
+                rc = seq_write(c, &sid, seq);
+            }
+            rc = mut_end(c, rc);
+            if (rc == BORG_CLIENT_OK) || (attempt != 0) || (db_switch_to_memory(c) != BORG_CLIENT_OK) {
+                break;
+            }
+            attempt += 1;
+        }
+    }
+    if rc != BORG_CLIENT_OK {
+        return resync(c, sidx, borg_proto::RESYNC_REASON_UNSPECIFIED.i32(), "".bytes());
+    }
+    c.sess[sidx].last_seq = seq;
+    c.stats.deltas_applied += 1;
+    mut e := ev_new(c, if commit { BORG_EV_RENDER_BLOCK_COMMIT } else { BORG_EV_RENDER_BLOCK_DELTA });
+    e.session_id = sid;
+    e.block_id = block_id;
+    e.seq = seq;
+    e.kind = kind.u32();
+    if commit {
+        e.turn_id = cm.turn_id();
+    }
+    ev_push(c, e, capnp);
+    return BORG_CLIENT_OK;
+}
+
+fn on_resync_required<a>(c: &mut Client, m: &borg_proto::Message<a>, capnp: &[u8]) -> i32 {
+    r := borg_proto::ResyncRequired::root(m);
+    reason := r.reason().u16().i32();
+    one := r.has_session_id();
+    sid := r.session_id();
+    for i in c.sess.len() {
+        if (one && !id16_eq(&c.sess[i].id, sid)) || !c.sess[i].subscribed || (c.sess[i].state == BORG_SYNC_DETACHED) {
+            continue;
+        }
+        c.sess[i].snap_failures = 0;
+        rc := resync(c, i, reason, capnp);
+        if rc != BORG_CLIENT_OK {
+            return rc;
+        }
+    }
+    return BORG_CLIENT_OK;
+}
+
+fn on_summary<a>(c: &mut Client, m: &borg_proto::Message<a>, capnp: &[u8]) -> i32 {
+    r := borg_proto::SessionSummary::root(m);
+    sid_slice := r.session_id();
+    _ := sess_add_idx(c, sid_slice);
+    sid := id16_from_slice(sid_slice);
+    title := r.title_bytes();
+    mut rc: i32 = BORG_CLIENT_OK;
+    mut attempt: u64 = 0;
+    while attempt < 2 {
+        rc = mut_begin(c);
+        if rc == BORG_CLIENT_OK {
+            s := stmt_reset(c, client_sqlite::S_SUMMARY_PUT);
+            bind_id16(s, 1, &sid);
+            unsafe {
+                _ := client_sqlite::sqlite3_bind_int64(s, 2, r.updated_at_ms().i64());
+                _ := client_sqlite::sqlite3_bind_int(s, 3, r.state().u16().i32());
+                _ := client_sqlite::sqlite3_bind_int64(s, 4, r.unread().i64());
+                _ := client_sqlite::sqlite3_bind_int(s, 5, r.pending_approvals().i32());
+                _ := client_sqlite::sqlite3_bind_int(s, 6, if r.archived() { 1 } else { 0 });
+            }
+            bind_text_slice(s, 7, title, client_sqlite::SQLITE_STATIC);
+            bind_blob_slice(s, 8, capnp, client_sqlite::SQLITE_STATIC);
+            rc = step_done(s);
+        }
+        rc = mut_end(c, rc);
+        if (rc == BORG_CLIENT_OK) || (attempt != 0) || (db_switch_to_memory(c) != BORG_CLIENT_OK) {
+            break;
+        }
+        attempt += 1;
+    }
+    if rc != BORG_CLIENT_OK {
+        return rc;
+    }
+    mut e := ev_new(c, BORG_EV_SESSION_SUMMARY);
+    e.session_id = sid;
+    e.state = r.state().u16().u32();
+    e.kind = borg_proto::Kind::SessionSummary.u8().u32();
+    ev_push(c, e, capnp);
+    return BORG_CLIENT_OK;
+}
+
+fn on_ack<a>(c: &mut Client, m: &borg_proto::Message<a>, capnp: &[u8]) -> i32 {
+    r := borg_proto::CommandAck::root(m);
+    id_slice := r.client_cmd_id();
+    id16 := id16_from_slice(id_slice);
+    status := r.status().u16();
+    if status <= borg_proto::ACK_STATUS_REJECTED {
+        mut rc: i32 = BORG_CLIENT_OK;
+        mut attempt: u64 = 0;
+        while attempt < 2 {
+            rc = mut_begin(c);
+            if rc == BORG_CLIENT_OK {
+                s := stmt_reset(c, client_sqlite::S_OB_DEL);
+                bind_id16(s, 1, &id16);
+                rc = step_done(s);
+            }
+            rc = mut_end(c, rc);
+            if (rc == BORG_CLIENT_OK) || (attempt != 0) || (db_switch_to_memory(c) != BORG_CLIENT_OK) {
+                break;
+            }
+            attempt += 1;
+        }
+        if rc != BORG_CLIENT_OK {
+            return rc;
+        }
+    }
+    mut e := ev_new(c, BORG_EV_COMMAND_ACK);
+    e.cmd_id = id16;
+    e.ack_status = status.u32();
+    e.seq = r.applied_seq();
+    if r.has_result_id() {
+        e.result_id = id16_from_slice(r.result_id());
+    }
+    e.has_error_code = if r.has_error_code() { 1 } else { 0 };
+    e.error_code = r.error_code().u32();
+    e.kind = borg_proto::Kind::CommandAck.u8().u32();
+    ev_push(c, e, capnp);
+    return BORG_CLIENT_OK;
+}
+
+fn on_welcome<a>(c: &mut Client, m: &borg_proto::Message<a>, capnp: &[u8]) -> i32 {
+    w := borg_proto::Welcome::root(m);
+    if c.welcomed || (w.proto_version().u64() != borg_proto::PROTO_VERSION) {
+        return BORG_CLIENT_ERR_PROTOCOL;
+    }
+    hb := w.heartbeat_ms();
+    win := w.initial_credit_bytes();
+    if win > CREDIT_WINDOW_MAX {
+        return BORG_CLIENT_ERR_PROTOCOL;
+    }
+    c.heartbeat = if hb < HEARTBEAT_MIN_MS { HEARTBEAT_MIN_MS } else { hb };
+    c.window = if win != 0 { win } else { c.initial_credit };
+    for i in 3 {
+        c.rx_credit[i + 1] = c.window.u64();
+    }
+    c.daemon_epoch = w.daemon_epoch();
+    tok := w.resume_token();
+    if w.has_resume_token() && (tok.len() <= 64) {
+        mut rc: i32 = BORG_CLIENT_OK;
+        mut attempt: u64 = 0;
+        while attempt < 2 {
+            rc = mut_begin(c);
+            if rc == BORG_CLIENT_OK {
+                s := stmt_reset(c, client_sqlite::S_META_PUT);
+                unsafe { _ := client_sqlite::sqlite3_bind_text_cstr(s, 1, "resume_token\0".cstr(), -1, client_sqlite::SQLITE_STATIC); }
+                bind_blob_slice(s, 2, tok, client_sqlite::SQLITE_STATIC);
+                rc = step_done(s);
+            }
+            rc = mut_end(c, rc);
+            if (rc == BORG_CLIENT_OK) || (attempt != 0) || (db_switch_to_memory(c) != BORG_CLIENT_OK) {
+                break;
+            }
+            attempt += 1;
+        }
+        if rc != BORG_CLIENT_OK {
+            return rc;
+        }
+        c.resume_token = u8[];
+        c.resume_token.append(tok);
+    }
+    c.welcomed = true;
+    mut e := ev_new(c, BORG_EV_WELCOME);
+    e.heartbeat_ms = c.heartbeat;
+    e.initial_credit = c.window;
+    e.daemon_epoch = c.daemon_epoch;
+    e.kind = borg_proto::Kind::Welcome.u8().u32();
+    ev_push(c, e, capnp);
+    mut rc := outbox_refill(c);
+    mut i: u64 = 0;
+    while (rc == BORG_CLIENT_OK) && (i < c.sess.len()) {
+        c.sess[i].snap_failures = 0;
+        if c.sess[i].subscribed {
+            lseq := c.sess[i].last_seq;
+            rc = send_subscribe(c, i, lseq == 0, lseq);
+        }
+        i += 1;
+    }
+    if (rc == BORG_CLIENT_OK) && c.has_focus {
+        rc = send_focus(c);
+    }
+    return rc;
+}
+
+fn event_type_for_kind(kind: u8) -> u32 {
+    if kind == borg_proto::Kind::ApprovalRequested.u8() { return BORG_EV_APPROVAL_REQUESTED; }
+    if kind == borg_proto::Kind::TurnStateChanged.u8() { return BORG_EV_TURN_STATE_CHANGED; }
+    if kind == borg_proto::Kind::SubagentTreeDelta.u8() { return BORG_EV_SUBAGENT_TREE_DELTA; }
+    if kind == borg_proto::Kind::BlobChunkEvt.u8() { return BORG_EV_BLOB_CHUNK; }
+    if kind == borg_proto::Kind::TranscriptResult.u8() { return BORG_EV_TRANSCRIPT_RESULT; }
+    if kind == borg_proto::Kind::PushWakeEvent.u8() { return BORG_EV_PUSH_WAKE; }
+    if kind == borg_proto::Kind::ProtocolError.u8() { return BORG_EV_PROTOCOL_ERROR; }
+    if kind == borg_proto::Kind::SearchResults.u8() { return BORG_EV_SEARCH_RESULTS; }
+    return 0;
+}
+
+fn on_event<a>(c: &mut Client, kind: u8, m: &borg_proto::Message<a>, capnp: &[u8]) -> i32 {
+    mut e := ev_new(c, event_type_for_kind(kind));
+    e.kind = kind.u32();
+    if kind == borg_proto::Kind::ApprovalRequested.u8() {
+        r := borg_proto::ApprovalRequested::root(m);
+        e.session_id = id16_from_slice(r.session_id());
+        e.approval_id = id16_from_slice(r.approval_id());
+        e.turn_id = r.turn_id();
+        e.risk = r.risk().u16().u32();
+        e.expires_at_ms = r.expires_at_ms();
+    } else if kind == borg_proto::Kind::TurnStateChanged.u8() {
+        r := borg_proto::TurnStateChanged::root(m);
+        e.session_id = id16_from_slice(r.session_id());
+        e.turn_id = r.turn_id();
+        e.state = r.state().u16().u32();
+    } else if kind == borg_proto::Kind::SubagentTreeDelta.u8() {
+        r := borg_proto::SubagentTreeDelta::root(m);
+        e.session_id = id16_from_slice(r.session_id());
+    } else if kind == borg_proto::Kind::TranscriptResult.u8() {
+        r := borg_proto::TranscriptResult::root(m);
+        e.cmd_id = id16_from_slice(r.client_cmd_id());
+    } else if kind == borg_proto::Kind::PushWakeEvent.u8() {
+        r := borg_proto::PushWakeEvent::root(m);
+        if r.has_session_id() {
+            e.session_id = id16_from_slice(r.session_id());
+        }
+    } else if kind == borg_proto::Kind::ProtocolError.u8() {
+        r := borg_proto::ProtocolError::root(m);
+        e.has_error_code = 1;
+        e.error_code = r.code().u16().u32();
+        e.status = if r.fatal() { 1 } else { 0 };
+        if r.has_client_cmd_id() {
+            e.cmd_id = id16_from_slice(r.client_cmd_id());
+        }
+        if r.fatal() {
+            c.peer_fatal = true;
+        }
+    }
+    ev_push(c, e, capnp);
+    return if c.peer_fatal { BORG_CLIENT_ERR_PROTOCOL } else { BORG_CLIENT_OK };
+}
+
+fn on_pong<a>(c: &mut Client, m: &borg_proto::Message<a>) -> i32 {
+    r := borg_proto::Pong::root(m);
+    t := r.echo_sent_at_ms();
+    if (r.nonce() == c.ping_nonce) && (t <= c.now) {
+        rtt := c.now - t;
+        c.srtt = if c.srtt != 0 { (7 * c.srtt + rtt) / 8 } else { rtt };
+    }
+    return BORG_CLIENT_OK;
+}
+
+fn local_violation(c: &mut Client, rc: i32, kind: u8, lane: u8) {
+    mut e := ev_new(c, BORG_EV_PROTOCOL_ERROR);
+    e.status = rc;
+    e.kind = kind.u32();
+    e.lane = lane.u32();
+    ev_push(c, e, "".bytes());
+}
+
+fn dispatch_frame(c: &mut Client, li: u64, kind: u8, body: &[u8]) -> i32 {
+    m := borg_proto::decode_frame(kind.u64(), li, body) ?? return BORG_CLIENT_ERR_PROTOCOL;
+    if kind == borg_proto::Kind::Welcome.u8() {
+        return on_welcome(c, &m, body);
+    }
+    if kind == borg_proto::Kind::Pong.u8() {
+        return on_pong(c, &m);
+    }
+    if kind == borg_proto::Kind::SessionSummary.u8() {
+        return on_summary(c, &m, body);
+    }
+    if (kind == borg_proto::Kind::RenderBlockDelta.u8()) || (kind == borg_proto::Kind::RenderBlockCommit.u8()) {
+        return on_live(c, kind, &m, body);
+    }
+    if kind == borg_proto::Kind::SnapshotBegin.u8() {
+        return on_snapshot_begin(c, &m);
+    }
+    if kind == borg_proto::Kind::SnapshotChunk.u8() {
+        return on_snapshot_chunk(c, &m);
+    }
+    if kind == borg_proto::Kind::SnapshotEnd.u8() {
+        return on_snapshot_end(c, &m);
+    }
+    if kind == borg_proto::Kind::ResyncRequired.u8() {
+        return on_resync_required(c, &m, body);
+    }
+    if kind == borg_proto::Kind::CommandAck.u8() {
+        return on_ack(c, &m, body);
+    }
+    return on_event(c, kind, &m, body);
+}
+
+fn handle_frame(c: &mut Client, lane: u8, kind: u8, flags: u8, payload: &[u8]) -> i32 {
+    info := borg_proto::message_info(kind.u64()) ?? return BORG_CLIENT_ERR_PROTOCOL;
+    if (lane > 3) || (info.direction.u16() != borg_proto::DIRECTION_DAEMON_TO_CLIENT) || (lane != info.lane.u8()) {
+        return BORG_CLIENT_ERR_PROTOCOL;
+    }
+    li := lane.u64();
+    c.stats.frames_rx[li] += 1;
+    if !c.welcomed && (kind != borg_proto::Kind::Welcome.u8()) && (kind != borg_proto::Kind::ProtocolError.u8()) {
+        return BORG_CLIENT_ERR_PROTOCOL;
+    }
+    plen := payload.len();
+    if lane != 0 {
+        if plen > c.rx_credit[li] {
+            return BORG_CLIENT_ERR_PROTOCOL;
+        }
+        c.rx_credit[li] -= plen;
+        c.frame_credit = plen.wrap_u32();
+        c.frame_lane = lane;
+    }
+    mut decomp := u8[];
+    mut use_decomp := false;
+    if (flags & ffi_crypto::BORG_FRAME_FLAG_ZSTD) != 0 {
+        if lane == 3 {
+            return BORG_CLIENT_ERR_PROTOCOL;
+        }
+        mut out_len := ffi_crypto::SizeOut { val: 0 };
+        zrc := unsafe { ffi_crypto::borg_zstd_decompress(payload, &mut c.scratch[0..borg_proto::MAX_FRAME_PAYLOAD], &mut out_len) };
+        if zrc != ffi_crypto::BORG_CRYPTO_OK {
+            return BORG_CLIENT_ERR_PROTOCOL;
+        }
+        decomp.append(c.scratch[0..out_len.val]);
+        use_decomp = true;
+    }
+    rc := if use_decomp {
+        dispatch_frame(c, li, kind, decomp[..])
+    } else {
+        dispatch_frame(c, li, kind, payload)
+    };
+    if c.frame_credit != 0 {
+        credit := c.frame_credit;
+        c.frame_credit = 0;
+        gen := c.gen;
+        return_credit(c, gen, lane, credit);
+    }
+    return rc;
+}
+
+// ---- Receive & pairing -----------------------------------------------------
+
+fn auth_failure(crc: i32, server_hello: &[u8]) -> bool {
+    if crc == ffi_crypto::BORG_CRYPTO_ERR_AUTH {
+        return true;
+    }
+    if (crc != ffi_crypto::BORG_CRYPTO_ERR_SUITE) || (server_hello.len() < 2) {
+        return false;
+    }
+    s := get_le16(server_hello, 0).wrap_u16();
+    return (s == 0) || (unsafe { ffi_crypto::borg_suite_is_supported(s) } != 0);
+}
+
+fn meta_put_blob(c: &Client, k: CStr, v: &[u8]) -> i32 {
+    s := stmt_reset(c, client_sqlite::S_META_PUT);
+    unsafe { _ := client_sqlite::sqlite3_bind_text_cstr(s, 1, k, -1, client_sqlite::SQLITE_STATIC); }
+    bind_blob_slice(s, 2, v, client_sqlite::SQLITE_STATIC);
+    return step_done(s);
+}
+
+fn adopt_pairing(c: &mut Client) -> i32 {
+    mut root := u8[];
+    for _ in ffi_crypto::BORG_ROOT_PUBLIC_KEY_LEN { root.push(0); }
+    mut id := u8[];
+    for _ in ffi_crypto::BORG_IDENTITY_PUBLIC_MAX_LEN { id.push(0); }
+    mut sig := u8[];
+    for _ in ffi_crypto::BORG_ROOT_CERT_SIG_LEN { sig.push(0); }
+    mut rl := ffi_crypto::SizeOut { val: 0 };
+    mut il := ffi_crypto::SizeOut { val: 0 };
+    mut sl := ffi_crypto::SizeOut { val: 0 };
+    erc := unsafe {
+        ffi_crypto::borg_handshake_export_paired_server(
+            c.hs, &mut root[..], &mut rl, &mut id[..], &mut il, &mut sig[..], &mut sl
+        )
+    };
+    if erc != ffi_crypto::BORG_CRYPTO_OK {
+        return BORG_CLIENT_ERR_CRYPTO;
+    }
+    mut srv_out := ffi_crypto::PtrOut { val: 0 };
+    drc := unsafe { ffi_crypto::borg_identity_deserialize_public(id[0..il.val], &mut srv_out) };
+    if drc != ffi_crypto::BORG_CRYPTO_OK {
+        return BORG_CLIENT_ERR_CRYPTO;
+    }
+    c.server_id = srv_out.val;
+    mut rc := db_exec(c, unsafe { "BEGIN IMMEDIATE\0".cstr() });
+    if rc == BORG_CLIENT_OK {
+        s := stmt_reset(c, client_sqlite::S_META_PUT);
+        unsafe {
+            _ := client_sqlite::sqlite3_bind_text_cstr(s, 1, "paired_suite\0".cstr(), -1, client_sqlite::SQLITE_STATIC);
+            _ := client_sqlite::sqlite3_bind_int(s, 2, c.suite.i32());
+        }
+        rc = step_done(s);
+        eh := c.expected_host_id.copy();
+        es := c.expected_root_sha256.copy();
+        if rc == BORG_CLIENT_OK { rc = meta_put_blob(c, unsafe { "paired_host_id\0".cstr() }, eh[..]); }
+        if rc == BORG_CLIENT_OK { rc = meta_put_blob(c, unsafe { "paired_root_sha256\0".cstr() }, es[..]); }
+        if rc == BORG_CLIENT_OK { rc = meta_put_blob(c, unsafe { "paired_root_pub\0".cstr() }, root[0..rl.val]); }
+        if rc == BORG_CLIENT_OK { rc = meta_put_blob(c, unsafe { "paired_server_id_pub\0".cstr() }, id[0..il.val]); }
+        if rc == BORG_CLIENT_OK { rc = meta_put_blob(c, unsafe { "paired_server_cert_sig\0".cstr() }, sig[0..sl.val]); }
+        if rc == BORG_CLIENT_OK { rc = db_exec(c, unsafe { "COMMIT\0".cstr() }); }
+        if rc != BORG_CLIENT_OK { _ := db_exec(c, unsafe { "ROLLBACK\0".cstr() }); }
+    }
+    if rc != BORG_CLIENT_OK {
+        unsafe { ffi_crypto::borg_identity_free(c.server_id); }
+        c.server_id = 0;
+    }
+    return rc;
+}
+
+fn on_server_hello(c: &mut Client, msg: &[u8]) -> i32 {
+    mut out_buf := u8[];
+    for _ in ffi_crypto::BORG_HANDSHAKE_MAX_MSG_LEN { out_buf.push(0); }
+    mut n_out := ffi_crypto::SizeOut { val: 0 };
+    mut ch_out := ffi_crypto::PtrOut { val: 0 };
+    crc := unsafe { ffi_crypto::borg_handshake_client_finish(c.hs, msg, &mut out_buf[..], &mut n_out, &mut ch_out) };
+    c.ch = ch_out.val;
+    mut rc: i32 = BORG_CLIENT_OK;
+    if (crc == ffi_crypto::BORG_CRYPTO_OK) && (c.server_id == 0) {
+        rc = adopt_pairing(c);
+    }
+    unsafe { ffi_crypto::borg_handshake_free(c.hs); }
+    c.hs = 0;
+    if crc != ffi_crypto::BORG_CRYPTO_OK {
+        if auth_failure(crc, msg) {
+            _ := auth_block(c, BORG_CLIENT_ERR_AUTH);
+            return BORG_CLIENT_ERR_AUTH;
+        }
+        _ := link_fail(c, BORG_CLIENT_ERR_PROTOCOL);
+        return BORG_CLIENT_ERR_PROTOCOL;
+    }
+    if rc != BORG_CLIENT_OK {
+        _ := link_fail(c, rc);
+        return rc;
+    }
+    c.pending = u8[];
+    c.pending.push((n_out.val & 255).wrap_u8());
+    c.pending.push(((n_out.val >> 8) & 255).wrap_u8());
+    c.pending.append(out_buf[0..n_out.val]);
+    rc = on_online(c);
+    if rc != BORG_CLIENT_OK {
+        _ := link_fail(c, rc);
+    }
+    return rc;
+}
+
+fn rx_process(c: &mut Client) -> i32 {
+    mut off: u64 = 0;
+    mut rc: i32 = BORG_CLIENT_OK;
+    gen := c.gen;
+    while (rc == BORG_CLIENT_OK) && (gen == c.gen) {
+        avail := c.rx.len() - off;
+        if c.link == BORG_LINK_HANDSHAKING {
+            if avail < 2 {
+                break;
+            }
+            mlen := get_le16(c.rx[..], off);
+            max_len := if c.server_id != 0 {
+                ffi_crypto::BORG_HANDSHAKE_MAX_MSG_LEN
+            } else {
+                ffi_crypto::BORG_HANDSHAKE_MAX_PAIRING_MSG_LEN
+            };
+            if (mlen == 0) || (mlen > max_len) {
+                _ := link_fail(c, BORG_CLIENT_ERR_PROTOCOL);
+                return BORG_CLIENT_ERR_PROTOCOL;
+            }
+            if avail < 2 + mlen {
+                break;
+            }
+            mut msg := u8[];
+            msg.append(c.rx[off + 2..off + 2 + mlen]);
+            off += 2 + mlen;
+            rc = on_server_hello(c, msg[..]);
+        } else if c.link == BORG_LINK_ONLINE {
+            if avail < ffi_crypto::BORG_FRAME_HEADER_LEN {
+                break;
+            }
+            flen := get_le16(c.rx[..], off + 4) + ffi_crypto::BORG_FRAME_OVERHEAD;
+            if avail < flen {
+                break;
+            }
+            mut wire := u8[];
+            wire.append(c.rx[off..off + flen]);
+            off += flen;
+            mut hdr := ffi_crypto::BorgFrameHeader {
+                seq: 0, payload_len: 0, version: 0, lane: 0, kind: 0, flags: 0, stream_id: 0
+            };
+            mut plen := ffi_crypto::SizeOut { val: 0 };
+            crc := unsafe { ffi_crypto::borg_aead_open(c.ch, wire[..], &mut hdr, &mut c.pt[0..ffi_crypto::BORG_FRAME_MAX_PAYLOAD], &mut plen) };
+            if crc != ffi_crypto::BORG_CRYPTO_OK {
+                rc = if crc == ffi_crypto::BORG_CRYPTO_ERR_AUTH {
+                    BORG_CLIENT_ERR_AUTH
+                } else if (crc == ffi_crypto::BORG_CRYPTO_ERR_FORMAT)
+                    || (crc == ffi_crypto::BORG_CRYPTO_ERR_REPLAY)
+                    || (crc == ffi_crypto::BORG_CRYPTO_ERR_SEQ_GAP)
+                {
+                    BORG_CLIENT_ERR_PROTOCOL
+                } else {
+                    BORG_CLIENT_ERR_CRYPTO
+                };
+                _ := link_fail(c, rc);
+                return rc;
+            }
+            c.last_rx = c.now;
+            c.probe_deadline = 0;
+            mut body := u8[];
+            body.append(c.pt[0..plen.val]);
+            rc = handle_frame(c, hdr.lane, hdr.kind, hdr.flags, body[..]);
+            if rc != BORG_CLIENT_OK {
+                if (rc == BORG_CLIENT_ERR_PROTOCOL) && !c.peer_fatal {
+                    local_violation(c, rc, hdr.kind, hdr.lane);
+                }
+                _ := link_fail(c, rc);
+                return rc;
+            }
+        } else {
+            break;
+        }
+    }
+    if (gen != c.gen) || (c.link < BORG_LINK_HANDSHAKING) || (c.link > BORG_LINK_ONLINE) {
+        return rc;
+    }
+    if off > 0 {
+        mut rem := u8[];
+        if off < c.rx.len() {
+            rem.append(c.rx[off..c.rx.len()]);
+        }
+        c.rx = rem;
+    }
+    return rc;
+}
+
+fn batch_commit(c: &mut Client) -> i32 {
+    if !c.in_batch {
+        return BORG_CLIENT_OK;
+    }
+    c.in_batch = false;
+    if db_exec(c, unsafe { "COMMIT\0".cstr() }) == BORG_CLIENT_OK {
+        return BORG_CLIENT_OK;
+    }
+    if db_switch_to_memory(c) == BORG_CLIENT_OK {
+        return BORG_CLIENT_OK;
+    }
+    _ := db_exec(c, unsafe { "ROLLBACK\0".cstr() });
+    for i in c.sess.len() {
+        mut st_out := client_sqlite::PtrOut { val: 0 };
+        if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT last_applied_seq FROM sessions WHERE session_id=?1\0".cstr(), -1, &mut st_out, 0) } == client_sqlite::SQLITE_OK {
+            st := st_out.val;
+            bind_id16(st, 1, &c.sess[i].id);
+            if unsafe { client_sqlite::sqlite3_step(st) } == client_sqlite::SQLITE_ROW {
+                c.sess[i].last_seq = unsafe { client_sqlite::sqlite3_column_int64(st, 0) }.u64();
+            }
+            unsafe { _ := client_sqlite::sqlite3_finalize(st); }
+        }
+        if c.sess[i].state == BORG_SYNC_LIVE {
+            _ := resync(c, i, borg_proto::RESYNC_REASON_UNSPECIFIED.i32(), "".bytes());
+        }
+    }
+    return BORG_CLIENT_ERR_DB;
+}
+
+// ---- Timers & transmit helpers ---------------------------------------------
+
+fn rekey_due(c: &Client) -> bool {
+    if c.ch == 0 {
+        return false;
+    }
+    if unsafe { ffi_crypto::borg_aead_needs_rekey(c.ch) } != 0 {
+        return true;
+    }
+    return c.now.wrap_sub(c.epoch_started) >= c.rekey_interval.u64();
+}
+
+fn liveness_ms(c: &Client) -> u64 {
+    mut t := 8 * c.srtt;
+    if t < 2 * c.heartbeat.u64() {
+        t = 2 * c.heartbeat.u64();
+    }
+    return if t > LIVENESS_MIN_MS { t } else { LIVENESS_MIN_MS };
+}
+
+fn queue_token_refresh(c: &mut Client) -> i32 {
+    if c.token.len() > TOKEN_REFRESH_MAX {
+        return BORG_CLIENT_ERR_LIMIT;
+    }
+    mut b := borg_proto::Builder::new();
+    r := match borg_proto::TokenRefreshBuilder::init_root(&mut b) {
+        v: borg_proto::TokenRefreshBuilder => v,
+        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+    };
+    _ := r.set_dpop_token(&mut b, c.token[..]);
+    return push_built(c, &mut b, borg_proto::Kind::TokenRefresh.u8());
+}
+
+// ---- Outbox & command helpers ----------------------------------------------
+
+fn generate_uuidv7_vec(now_ms: u64) -> u8[]? {
+    mut id := u8[];
+    for _ in 16 { id.push(0); }
+    if unsafe { ffi_crypto::borg_random_bytes(&mut id[..]) } != ffi_crypto::BORG_CRYPTO_OK {
+        return None;
+    }
+    for i in 6 {
+        shift := 40 - 8 * i;
+        id[i] = ((now_ms >> shift) & 255).wrap_u8();
+    }
+    id[6] = (0x70 | (id[6].u64() & 0x0f)).wrap_u8();
+    id[8] = (0x80 | (id[8].u64() & 0x3f)).wrap_u8();
+    return Some(id);
+}
+
+fn decode_frame_cmd_id(kind: u64, lane: u64, capnp: &[u8], read_id: bool) -> borg_proto::Status!u8[] {
+    m := borg_proto::decode_frame(kind, lane, capnp)?;
+    if !read_id {
+        return u8[];
+    }
+    return m.root().data_bytes(0).copy();
+}
+
+fn enqueue_command_inner(c: &mut Client, kind_u32: u32, cmd_id: &[u8], has_cmd_id: bool, capnp: &[u8], now_ms: u64) -> i32 {
+    if kind_u32 > 255 {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    info := borg_proto::message_info(kind_u32.u64()) ?? return BORG_CLIENT_ERR_ARG;
+    if info.direction.u16() != borg_proto::DIRECTION_CLIENT_TO_DAEMON {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    k := kind_u32.wrap_u8();
+    if (k == borg_proto::Kind::Hello.u8())
+        || (k == borg_proto::Kind::SubscribeSession.u8())
+        || (k == borg_proto::Kind::UnsubscribeSession.u8())
+        || (k == borg_proto::Kind::GrantCredit.u8())
+        || (k == borg_proto::Kind::Ping.u8())
+        || (k == borg_proto::Kind::TokenRefresh.u8())
+    {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    lane_u64 := info.lane.u8().u64();
+    mut msg_id := u8[];
+    match decode_frame_cmd_id(kind_u32.u64(), lane_u64, capnp, info.mutating) {
+        st: borg_proto::Status => { return client_capnp::proto_rc(st); },
+        id_bytes: u8[] => { msg_id = id_bytes; }
+    }
+    c.now = now_ms;
+    if !info.mutating {
+        if (c.link != BORG_LINK_ONLINE) || !c.welcomed {
+            return BORG_CLIENT_ERR_STATE;
+        }
+        return lane_push(c, k, capnp, false);
+    }
+    if !has_cmd_id || (msg_id.len() != 16) || !bytes_eq(msg_id[..], cmd_id) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    mut inserted: i32 = 0;
+    mut sync_full := !c.memory_only && (lane_u64 != 3);
+    mut rc: i32 = BORG_CLIENT_OK;
+    mut attempt: u64 = 0;
+    while attempt < 2 {
+        rc = if sync_full { db_exec(c, unsafe { "PRAGMA synchronous=FULL\0".cstr() }) } else { BORG_CLIENT_OK };
+        if rc == BORG_CLIENT_OK {
+            s := stmt_reset(c, client_sqlite::S_OB_PUT);
+            bind_blob_slice(s, 1, cmd_id, client_sqlite::SQLITE_STATIC);
+            unsafe { _ := client_sqlite::sqlite3_bind_int(s, 2, kind_u32.i32()); }
+            bind_blob_slice(s, 3, capnp, client_sqlite::SQLITE_STATIC);
+            unsafe {
+                _ := client_sqlite::sqlite3_bind_int64(s, 4, now_ms.i64());
+                _ := client_sqlite::sqlite3_bind_int64(s, 5, c.owner_id);
+            }
+            rc = step_done(s);
+            if rc == BORG_CLIENT_OK {
+                inserted = unsafe { client_sqlite::sqlite3_changes(c.db) };
+            }
+        }
+        if rc == BORG_CLIENT_OK {
+            if sync_full && !c.memory_only {
+                _ := db_exec(c, unsafe { "PRAGMA synchronous=NORMAL\0".cstr() });
+            }
+            break;
+        }
+        switched := if attempt == 0 { db_switch_to_memory(c) } else { BORG_CLIENT_ERR_DB };
+        if switched != BORG_CLIENT_OK {
+            if sync_full && !c.memory_only {
+                _ := db_exec(c, unsafe { "PRAGMA synchronous=NORMAL\0".cstr() });
+            }
+            return rc;
+        }
+        sync_full = false;
+        attempt += 1;
+    }
+    if inserted == 0 {
+        return BORG_CLIENT_OK;
+    }
+    c.ob_has_owned = true;
+    return outbox_refill(c);
+}
+
+fn submit_builder(c: &mut Client, b: &mut borg_proto::Builder, kind: u8, cmd_id: &[u8], has_cmd_id: bool, now_ms: u64, cmd_id_out: u64) -> i32 {
+    match b.finish(kind.u64()) {
+        st: borg_proto::Status => { return client_capnp::proto_rc(st); },
+        _ => {}
+    }
+    rc := enqueue_command_inner(c, kind.u32(), cmd_id, has_cmd_id, b.bytes(), now_ms);
+    if (rc == BORG_CLIENT_OK) && (cmd_id_out != 0) && has_cmd_id {
+        c_write_bytes(cmd_id_out, cmd_id);
+    }
+    return rc;
+}
+
+fn set_subscribed(c: &mut Client, sid: &[16]u8, on: bool) -> i32 {
+    mut attempt: u64 = 0;
+    while attempt < 2 {
+        st1 := stmt_reset(c, client_sqlite::S_SESS_ENSURE);
+        bind_id16(st1, 1, sid);
+        mut rc := step_done(st1);
+        if rc == BORG_CLIENT_OK {
+            st2 := stmt_reset(c, client_sqlite::S_SESS_SUB);
+            bind_id16(st2, 1, sid);
+            unsafe { _ := client_sqlite::sqlite3_bind_int(st2, 2, if on { 1 } else { 0 }); }
+            rc = step_done(st2);
+        }
+        if rc == BORG_CLIENT_OK {
+            return BORG_CLIENT_OK;
+        }
+        if (attempt != 0) || (db_switch_to_memory(c) != BORG_CLIENT_OK) {
+            return BORG_CLIENT_ERR_DB;
+        }
+        attempt += 1;
+    }
+    return BORG_CLIENT_ERR_DB;
+}
+
+// ---- Lifecycle (db_open, load_paired, client_open, client_destroy) ---------
+
+struct VerOut {
+    rc: i32,
+    ver: i32
+}
+
+fn db_read_user_version(db: u64) -> VerOut {
+    mut s_out := client_sqlite::PtrOut { val: 0 };
+    if unsafe { client_sqlite::sqlite3_prepare_v2(db, "PRAGMA user_version\0".cstr(), -1, &mut s_out, 0) } != client_sqlite::SQLITE_OK {
+        return VerOut { rc: BORG_CLIENT_ERR_DB, ver: 0 };
+    }
+    s := s_out.val;
+    ver := if unsafe { client_sqlite::sqlite3_step(s) } == client_sqlite::SQLITE_ROW {
+        unsafe { client_sqlite::sqlite3_column_int(s, 0) }
+    } else {
+        -1
+    };
+    unsafe { _ := client_sqlite::sqlite3_finalize(s); }
+    if ver < 0 {
+        return VerOut { rc: BORG_CLIENT_ERR_DB, ver: 0 };
+    }
+    return VerOut { rc: BORG_CLIENT_OK, ver: ver };
+}
+
+fn db_open(c: &mut Client, path_addr: u64) -> i32 {
+    path_bytes := c_read_cstr_bytes(path_addr);
+    c.memory_only = bytes_eq(path_bytes[..], ":memory:".bytes());
+    mut db_out := client_sqlite::PtrOut { val: 0 };
+    open_flags := client_sqlite::SQLITE_OPEN_READWRITE | client_sqlite::SQLITE_OPEN_CREATE | client_sqlite::SQLITE_OPEN_NOMUTEX;
+    orc := unsafe { client_sqlite::sqlite3_open_v2(path_addr, &mut db_out, open_flags, 0) };
+    c.db = db_out.val;
+    if orc != client_sqlite::SQLITE_OK {
+        return BORG_CLIENT_ERR_DB;
+    }
+    unsafe { _ := client_sqlite::sqlite3_busy_timeout(c.db, DB_BUSY_TIMEOUT_MS); }
+    if db_exec(c, unsafe { "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY;\0".cstr() }) != BORG_CLIENT_OK {
+        return BORG_CLIENT_ERR_DB;
+    }
+    v0 := db_read_user_version(c.db);
+    if v0.rc != BORG_CLIENT_OK {
+        return BORG_CLIENT_ERR_DB;
+    }
+    mut version := v0.ver;
+    if version != client_sqlite::SCHEMA_VERSION {
+        if db_exec(c, unsafe { "BEGIN IMMEDIATE\0".cstr() }) != BORG_CLIENT_OK {
+            return BORG_CLIENT_ERR_DB;
+        }
+        v1 := db_read_user_version(c.db);
+        mut vrc := v1.rc;
+        version = v1.ver;
+        if (vrc == BORG_CLIENT_OK) && (version == 2) {
+            vrc = db_exec(c, unsafe { "ALTER TABLE blocks ADD COLUMN created_ms INTEGER NOT NULL DEFAULT 0;UPDATE sessions SET last_applied_seq=0;PRAGMA user_version=3;\0".cstr() });
+            if vrc == BORG_CLIENT_OK {
+                version = client_sqlite::SCHEMA_VERSION;
+            }
+        }
+        if (vrc == BORG_CLIENT_OK) && (version != 0) && (version != client_sqlite::SCHEMA_VERSION) {
+            vrc = db_exec(c, unsafe { "DROP TABLE IF EXISTS sessions; DROP TABLE IF EXISTS blocks; DROP TABLE IF EXISTS outbox;DROP TABLE IF EXISTS meta;\0".cstr() });
+        }
+        if (vrc == BORG_CLIENT_OK) && (version != client_sqlite::SCHEMA_VERSION) {
+            vrc = db_exec(c, client_sqlite::schema_sql());
+        }
+        if vrc == BORG_CLIENT_OK {
+            vrc = db_exec(c, unsafe { "COMMIT\0".cstr() });
+        }
+        if vrc != BORG_CLIENT_OK {
+            _ := db_exec(c, unsafe { "ROLLBACK\0".cstr() });
+            return BORG_CLIENT_ERR_DB;
+        }
+    }
+    for i in client_sqlite::S_COUNT {
+        mut sout := client_sqlite::PtrOut { val: 0 };
+        if unsafe { client_sqlite::sqlite3_prepare_v3(c.db, client_sqlite::sql_text(i), -1, client_sqlite::SQLITE_PREPARE_PERSISTENT, &mut sout, 0) } != client_sqlite::SQLITE_OK {
+            return BORG_CLIENT_ERR_DB;
+        }
+        c.st[i] = sout.val;
+    }
+    mut s_out := client_sqlite::PtrOut { val: 0 };
+    if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT v FROM meta WHERE k='resume_token'\0".cstr(), -1, &mut s_out, 0) } != client_sqlite::SQLITE_OK {
+        return BORG_CLIENT_ERR_DB;
+    }
+    sr := s_out.val;
+    if unsafe { client_sqlite::sqlite3_step(sr) } == client_sqlite::SQLITE_ROW {
+        n := unsafe { client_sqlite::sqlite3_column_bytes(sr, 0) }.u64();
+        if n <= 64 {
+            p := unsafe { client_sqlite::sqlite3_column_blob(sr, 0) };
+            c.resume_token = c_read_bytes(p, n);
+        }
+    }
+    unsafe { _ := client_sqlite::sqlite3_finalize(sr); }
+    s_out.val = 0;
+    if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT session_id,last_applied_seq,subscribed FROM sessions\0".cstr(), -1, &mut s_out, 0) } != client_sqlite::SQLITE_OK {
+        return BORG_CLIENT_ERR_DB;
+    }
+    ss := s_out.val;
+    mut rc: i32 = client_sqlite::SQLITE_OK;
+    while true {
+        rc = unsafe { client_sqlite::sqlite3_step(ss) };
+        if rc != client_sqlite::SQLITE_ROW {
+            break;
+        }
+        if unsafe { client_sqlite::sqlite3_column_bytes(ss, 0) } != 16 {
+            continue;
+        }
+        sid := c_read_bytes(unsafe { client_sqlite::sqlite3_column_blob(ss, 0) }, 16);
+        idx := sess_add_idx(c, sid[..]);
+        c.sess[idx].last_seq = unsafe { client_sqlite::sqlite3_column_int64(ss, 1) }.u64();
+        c.sess[idx].subscribed = unsafe { client_sqlite::sqlite3_column_int(ss, 2) } != 0;
+    }
+    unsafe { _ := client_sqlite::sqlite3_finalize(ss); }
+    return if rc == client_sqlite::SQLITE_DONE { BORG_CLIENT_OK } else { BORG_CLIENT_ERR_DB };
+}
+
+fn load_paired(c: &mut Client) -> i32 {
+    mut s_out := client_sqlite::PtrOut { val: 0 };
+    if unsafe { client_sqlite::sqlite3_prepare_v2(c.db, "SELECT k,v FROM meta WHERE k GLOB 'paired_*'\0".cstr(), -1, &mut s_out, 0) } != client_sqlite::SQLITE_OK {
+        return BORG_CLIENT_ERR_DB;
+    }
+    s := s_out.val;
+    mut host := u8[];
+    mut sha := u8[];
+    mut root := u8[];
+    mut id := u8[];
+    mut sig := u8[];
+    mut suite: i32 = 0;
+    mut rc: i32 = client_sqlite::SQLITE_OK;
+    while true {
+        rc = unsafe { client_sqlite::sqlite3_step(s) };
+        if rc != client_sqlite::SQLITE_ROW {
+            break;
+        }
+        k_addr := unsafe { client_sqlite::sqlite3_column_text(s, 0) };
+        k_len := unsafe { client_sqlite::sqlite3_column_bytes(s, 0) }.u64();
+        k := c_read_bytes(k_addr, k_len);
+        if bytes_eq(k[..], "paired_suite".bytes()) {
+            suite = unsafe { client_sqlite::sqlite3_column_int(s, 1) };
+        } else {
+            vn := unsafe { client_sqlite::sqlite3_column_bytes(s, 1) }.u64();
+            vp := unsafe { client_sqlite::sqlite3_column_blob(s, 1) };
+            if bytes_eq(k[..], "paired_host_id".bytes()) && (vn <= 16) {
+                host = c_read_bytes(vp, vn);
+            } else if bytes_eq(k[..], "paired_root_sha256".bytes()) && (vn <= 32) {
+                sha = c_read_bytes(vp, vn);
+            } else if bytes_eq(k[..], "paired_root_pub".bytes()) && (vn <= ffi_crypto::BORG_ROOT_PUBLIC_KEY_LEN) {
+                root = c_read_bytes(vp, vn);
+            } else if bytes_eq(k[..], "paired_server_id_pub".bytes()) && (vn <= ffi_crypto::BORG_IDENTITY_PUBLIC_MAX_LEN) {
+                id = c_read_bytes(vp, vn);
+            } else if bytes_eq(k[..], "paired_server_cert_sig".bytes()) && (vn <= ffi_crypto::BORG_ROOT_CERT_SIG_LEN) {
+                sig = c_read_bytes(vp, vn);
+            }
+        }
+    }
+    unsafe { _ := client_sqlite::sqlite3_finalize(s); }
+    if rc != client_sqlite::SQLITE_DONE {
+        return BORG_CLIENT_ERR_DB;
+    }
+    if (suite != c.suite.i32())
+        || (host.len() != 16)
+        || (sha.len() != 32)
+        || (root.len() != ffi_crypto::BORG_ROOT_PUBLIC_KEY_LEN)
+        || (id.len() == 0)
+        || (sig.len() != ffi_crypto::BORG_ROOT_CERT_SIG_LEN)
+        || !bytes_eq(host[..], c.expected_host_id[..])
+        || !bytes_eq(sha[..], c.expected_root_sha256[..])
+    {
+        return BORG_CLIENT_OK;
+    }
+    digest := sha256::digest(root[..]);
+    if !bytes_eq(digest[..], c.expected_root_sha256[..]) {
+        return BORG_CLIENT_OK;
+    }
+    if unsafe { ffi_crypto::borg_root_verify_cert(root[..], id[..], sig[..]) } != ffi_crypto::BORG_CRYPTO_OK {
+        return BORG_CLIENT_OK;
+    }
+    mut srv_out := ffi_crypto::PtrOut { val: 0 };
+    if unsafe { ffi_crypto::borg_identity_deserialize_public(id[..], &mut srv_out) } != ffi_crypto::BORG_CRYPTO_OK {
+        return BORG_CLIENT_OK;
+    }
+    c.server_id = srv_out.val;
+    mut dev := u8[];
+    for _ in 16 { dev.push(0); }
+    _ := unsafe { ffi_crypto::borg_identity_device_id(c.server_id, dev.cptr_mut()) };
+    if (unsafe { ffi_crypto::borg_identity_suite(c.server_id) } != c.suite) || !bytes_eq(dev[..], c.expected_host_id[..]) {
+        unsafe { ffi_crypto::borg_identity_free(c.server_id); }
+        c.server_id = 0;
+    }
+    return BORG_CLIENT_OK;
+}
+
+fn client_destroy(c: &mut Client) {
+    if c.hs != 0 {
+        unsafe { ffi_crypto::borg_handshake_free(c.hs); }
+        c.hs = 0;
+    }
+    if c.ch != 0 {
+        unsafe { ffi_crypto::borg_aead_free(c.ch); }
+        c.ch = 0;
+    }
+    if c.self_id != 0 {
+        unsafe { ffi_crypto::borg_identity_free(c.self_id); }
+        c.self_id = 0;
+    }
+    if c.server_id != 0 {
+        unsafe { ffi_crypto::borg_identity_free(c.server_id); }
+        c.server_id = 0;
+    }
+    if (c.db != 0) && !c.memory_only && c.ob_has_owned && (c.st[client_sqlite::S_OB_RELEASE] != 0) {
+        if c.in_batch {
+            _ := db_exec(c, unsafe { "ROLLBACK\0".cstr() });
+            c.in_batch = false;
+        }
+        s := stmt_reset(c, client_sqlite::S_OB_RELEASE);
+        unsafe { _ := client_sqlite::sqlite3_bind_int64(s, 1, c.owner_id); }
+        _ := step_done(s);
+    }
+    for i in client_sqlite::S_COUNT {
+        if c.st[i] != 0 {
+            unsafe { _ := client_sqlite::sqlite3_finalize(c.st[i]); }
+            c.st[i] = 0;
+        }
+    }
+    if c.db != 0 {
+        unsafe { _ := client_sqlite::sqlite3_close(c.db); }
+        c.db = 0;
+    }
+    wipe_vec(&mut c.psk);
+    wipe_vec(&mut c.token);
+    wipe_vec(&mut c.pt);
+    wipe_vec(&mut c.resume_token);
+}
+
+fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, out_addr: u64) -> i32 {
+    version := if cfg.client_version != 0 {
+        c_read_cstr_bytes(cfg.client_version)
+    } else {
+        "borg_client/2".bytes().copy()
+    };
+    dev_name := if cfg.device_name != 0 {
+        c_read_cstr_bytes(cfg.device_name)
+    } else {
+        u8[]
+    };
+    suite := if cfg.suite != 0 { cfg.suite } else { ffi_crypto::BORG_SUITE_STANDARD };
+    if (unsafe { ffi_crypto::borg_suite_is_supported(suite) } == 0)
+        || (cfg.dpop_ttl_ms.u64() > ffi_crypto::BORG_DPOP_MAX_LIFETIME_MS)
+        || ((cfg.dpop_ttl_ms != 0) && (cfg.dpop_ttl_ms.u64() < 2 * DPOP_REFRESH_EARLY_MS))
+        || (cfg.rekey_max_frames > ffi_crypto::BORG_REKEY_MAX_FRAMES)
+        || (cfg.rekey_max_bytes > ffi_crypto::BORG_REKEY_MAX_BYTES)
+        || (cfg.initial_credit > CREDIT_WINDOW_MAX)
+        || (version.len() > 64)
+        || (dev_name.len() > 128)
+    {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    c_write_u64(out_addr, 0);
+
+    mut self_out := ffi_crypto::PtrOut { val: 0 };
+    id_priv := c_read_bytes(cfg.identity_private, cfg.identity_private_len);
+    if unsafe { ffi_crypto::borg_identity_deserialize_private(id_priv[..], &mut self_out) } != ffi_crypto::BORG_CRYPTO_OK {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    mut srv_out := ffi_crypto::PtrOut { val: 0 };
+    if host_id_addr == 0 {
+        srv_pub := c_read_bytes(cfg.server_identity_public, cfg.server_identity_public_len);
+        if unsafe { ffi_crypto::borg_identity_deserialize_public(srv_pub[..], &mut srv_out) } != ffi_crypto::BORG_CRYPTO_OK {
+            unsafe { ffi_crypto::borg_identity_free(self_out.val); }
+            return BORG_CLIENT_ERR_ARG;
+        }
+    }
+    if (unsafe { ffi_crypto::borg_identity_suite(self_out.val) } != suite)
+        || ((srv_out.val != 0) && (unsafe { ffi_crypto::borg_identity_suite(srv_out.val) } != suite))
+    {
+        unsafe {
+            ffi_crypto::borg_identity_free(self_out.val);
+            ffi_crypto::borg_identity_free(srv_out.val);
+        }
+        return BORG_CLIENT_ERR_ARG;
+    }
+    if (host_id_addr == 0) && (cfg.root_public != 0) {
+        rpub := c_read_bytes(cfg.root_public, cfg.root_public_len);
+        spub := c_read_bytes(cfg.server_identity_public, cfg.server_identity_public_len);
+        ssig := c_read_bytes(cfg.server_cert_sig, cfg.server_cert_sig_len);
+        if unsafe { ffi_crypto::borg_root_verify_cert(rpub[..], spub[..], ssig[..]) } != ffi_crypto::BORG_CRYPTO_OK {
+            unsafe {
+                ffi_crypto::borg_identity_free(self_out.val);
+                ffi_crypto::borg_identity_free(srv_out.val);
+            }
+            return BORG_CLIENT_ERR_AUTH;
+        }
+    }
+
+    psk := c_read_bytes(cfg.psk, ffi_crypto::BORG_PSK_LEN);
+    mut has_pair := false;
+    mut exp_host := u8[];
+    mut exp_sha := u8[];
+    if host_id_addr != 0 {
+        has_pair = true;
+        exp_host = c_read_bytes(host_id_addr, 16);
+        exp_sha = c_read_bytes(root_sha_addr, 32);
+    }
+    mut has_relay := false;
+    mut relay_host := u8[];
+    if (cfg.relay_host_id != 0) || (host_id_addr != 0) {
+        has_relay = true;
+        src_r := if cfg.relay_host_id != 0 { cfg.relay_host_id } else { host_id_addr };
+        relay_host = c_read_bytes(src_r, 16);
+    }
+
+    mut rng := cfg.jitter_seed;
+    if rng == 0 {
+        mut rb := u8[];
+        for _ in 8 { rb.push(0); }
+        if unsafe { ffi_crypto::borg_random_bytes(&mut rb[..]) } != ffi_crypto::BORG_CRYPTO_OK {
+            unsafe {
+                ffi_crypto::borg_identity_free(self_out.val);
+                ffi_crypto::borg_identity_free(srv_out.val);
+            }
+            return BORG_CLIENT_ERR_CRYPTO;
+        }
+        rng = rb[0].u64() | (rb[1].u64() << 8) | (rb[2].u64() << 16) | (rb[3].u64() << 24)
+            | (rb[4].u64() << 32) | (rb[5].u64() << 40) | (rb[6].u64() << 48) | (rb[7].u64() << 56);
+    }
+    mut nb := u8[];
+    for _ in 4 { nb.push(0); }
+    if unsafe { ffi_crypto::borg_random_bytes(&mut nb[..]) } != ffi_crypto::BORG_CRYPTO_OK {
+        unsafe {
+            ffi_crypto::borg_identity_free(self_out.val);
+            ffi_crypto::borg_identity_free(srv_out.val);
+        }
+        return BORG_CLIENT_ERR_CRYPTO;
+    }
+    owner_nonce := (nb[0].u64() | (nb[1].u64() << 8) | (nb[2].u64() << 16) | (nb[3].u64() << 24)) | 1;
+    mut pid: u64 = (unsafe { getpid() }.wrap_u32().u64()) & 0x7fffffff;
+    if pid == 0 {
+        pid = 1;
+    }
+    owner_id: i64 = ((pid << 32) | owner_nonce).i64();
+
+    mut pt := u8[];
+    for _ in ffi_crypto::BORG_FRAME_MAX_PAYLOAD + 1 { pt.push(0); }
+    sbound := unsafe { ffi_crypto::borg_zstd_compress_bound(ffi_crypto::BORG_FRAME_MAX_PAYLOAD) };
+    scratch_len := if sbound + 1 > borg_proto::MAX_FRAME_PAYLOAD + 1 { sbound + 1 } else { borg_proto::MAX_FRAME_PAYLOAD + 1 };
+    mut scratch := u8[];
+    for _ in scratch_len { scratch.push(0); }
+
+    mut lanes := Lane[];
+    for _ in 4 {
+        lanes.push(Lane { items: Msg[], head: 0, bytes: 0, more: false });
+    }
+    mut lane_cap: [4]u32 = [
+        def_u32(cfg.lane_queue_cap[0], 65536),
+        def_u32(cfg.lane_queue_cap[1], 1048576),
+        def_u32(cfg.lane_queue_cap[2], 1048576),
+        def_u32(cfg.lane_queue_cap[3], 16777216)
+    ];
+
+    mut client := Client {
+        self_id: self_out.val,
+        server_id: srv_out.val,
+        psk: psk,
+        relay_host: relay_host,
+        has_relay_host: has_relay,
+        has_expected_pair: has_pair,
+        expected_host_id: exp_host,
+        expected_root_sha256: exp_sha,
+        suite: suite,
+        platform: cfg.platform,
+        render_caps: cfg.render_caps,
+        client_version: version,
+        device_name: dev_name,
+        rekey_frames: cfg.rekey_max_frames,
+        rekey_bytes: cfg.rekey_max_bytes,
+        rekey_interval: def_u32(cfg.rekey_interval_ms, 3600000),
+        backoff_base: def_u32(cfg.backoff_base_ms, 500),
+        backoff_max: def_u32(cfg.backoff_max_ms, 30000),
+        connect_timeout: def_u32(cfg.connect_timeout_ms, 10000),
+        dpop_ttl: def_u32(cfg.dpop_ttl_ms, 600000),
+        initial_credit: def_u32(cfg.initial_credit, 262144),
+        lane_cap: lane_cap,
+        snap_max: def_u32(cfg.max_snapshot_bytes, 67108864),
+        db: 0,
+        st: [0; 17],
+        in_batch: false,
+        memory_only: false,
+        owner_id: owner_id,
+        ob_cursor: [0; 4],
+        ob_has_owned: false,
+        link: BORG_LINK_DISCONNECTED,
+        route: BORG_ROUTE_NONE,
+        attempt: 0,
+        routes: 0,
+        tried: 0,
+        gen_live: false,
+        gen: 0,
+        now: 0,
+        rng: rng,
+        deadline: 0,
+        retry_at: 0,
+        last_rx: 0,
+        ping_sent: 0,
+        ping_nonce: 0,
+        probe_deadline: 0,
+        srtt: 0,
+        epoch_started: 0,
+        hs: 0,
+        ch: 0,
+        pending: u8[],
+        rx: u8[],
+        pt: pt,
+        scratch: scratch,
+        token: u8[],
+        token_exp: 0,
+        welcomed: false,
+        peer_fatal: false,
+        heartbeat: PING_IDLE_MS,
+        window: 0,
+        daemon_epoch: 0,
+        resume_token: u8[],
+        lanes: lanes,
+        rx_credit: [0; 4],
+        rx_consumed: [0; 4],
+        rx_frames: [0; 4],
+        frame_credit: 0,
+        frame_lane: 0,
+        sess: Session[],
+        has_focus: false,
+        focus_nonempty: false,
+        focus_id: [0; 16],
+        ev: EvItem[],
+        ev_head: 0,
+        ev_cur: u8[],
+        view_sess_raw: u8[],
+        view_sess_data: u8[],
+        view_blocks_raw: u8[],
+        view_blocks_data: u8[],
+        stats: zero_stats()
+    };
+
+    mut rc := db_open(&mut client, cfg.db_path);
+    if (rc == BORG_CLIENT_OK) && (host_id_addr != 0) {
+        rc = load_paired(&mut client);
+    }
+    if rc != BORG_CLIENT_OK {
+        client_destroy(&mut client);
+        return rc;
+    }
+    cell := unsafe { alloc(u64, 1) };
+    addr := unsafe { cell.addr() };
+    unsafe { addr.mut_ptr<Client>().write(client); }
+    c_write_u64(out_addr, addr);
+    return BORG_CLIENT_OK;
+}
+
+// ============================================================================
+// C11 ABI Exports (all 48 BORG_CLIENT_API symbols from borg_client.h)
+// ============================================================================
+
+pub extern "C" fn borg_client_strerror(code: i32) -> CStr {
+    if code == BORG_CLIENT_OK { return unsafe { "ok\0".cstr() }; }
+    if code == BORG_CLIENT_IDLE { return unsafe { "idle\0".cstr() }; }
+    if code == BORG_CLIENT_ERR_ARG { return unsafe { "invalid argument\0".cstr() }; }
+    if code == BORG_CLIENT_ERR_STATE { return unsafe { "illegal state transition\0".cstr() }; }
+    if code == BORG_CLIENT_ERR_STALE_GEN { return unsafe { "stale link generation\0".cstr() }; }
+    if code == BORG_CLIENT_ERR_BUFFER { return unsafe { "output buffer too small\0".cstr() }; }
+    if code == BORG_CLIENT_ERR_NOMEM { return unsafe { "out of memory\0".cstr() }; }
+    if code == BORG_CLIENT_ERR_BUSY { return unsafe { "lane queue full\0".cstr() }; }
+    if code == BORG_CLIENT_ERR_AUTH { return unsafe { "authentication failed\0".cstr() }; }
+    if code == BORG_CLIENT_ERR_PROTOCOL { return unsafe { "protocol violation\0".cstr() }; }
+    if code == BORG_CLIENT_ERR_CRYPTO { return unsafe { "crypto failure\0".cstr() }; }
+    if code == BORG_CLIENT_ERR_DB { return unsafe { "cache database failure\0".cstr() }; }
+    if code == BORG_CLIENT_ERR_LIMIT { return unsafe { "limit exceeded\0".cstr() }; }
+    if code == BORG_CLIENT_ERR_NOT_FOUND { return unsafe { "not found\0".cstr() }; }
+    return unsafe { "unknown error\0".cstr() };
+}
+
+pub extern "C" fn borg_link_transition_allowed(from: u32, to: u32) -> i32 {
+    return if borg_state_machines::link_transition_allowed(from, to) { 1 } else { 0 };
+}
+
+pub extern "C" fn borg_sync_transition_allowed(from: u32, to: u32) -> i32 {
+    return if borg_state_machines::sync_transition_allowed(from, to) { 1 } else { 0 };
+}
+
+pub extern "C" fn borg_client_new(cfg_addr: u64, out_addr: u64) -> i32 {
+    if (cfg_addr == 0) || (out_addr == 0) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    mut cfg := zero_config();
+    unsafe { _ := memcpy_from_c(cfg.cptr_mut(), cfg_addr, SIZEOF_CONFIG); }
+    if (cfg.db_path == 0) || (cfg.identity_private == 0) || (cfg.server_identity_public == 0) || (cfg.psk == 0) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    return client_open(&cfg, 0, 0, out_addr);
+}
+
+pub extern "C" fn borg_client_new_pairing(cfg_addr: u64, expected_host_id: u64, expected_root_sha256: u64, out_addr: u64) -> i32 {
+    if (cfg_addr == 0) || (out_addr == 0) || (expected_host_id == 0) || (expected_root_sha256 == 0) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    mut cfg := zero_config();
+    unsafe { _ := memcpy_from_c(cfg.cptr_mut(), cfg_addr, SIZEOF_CONFIG); }
+    if (cfg.db_path == 0) || (cfg.identity_private == 0) || (cfg.server_identity_public != 0) || (cfg.psk == 0) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    return client_open(&cfg, expected_host_id, expected_root_sha256, out_addr);
+}
+
+pub extern "C" fn borg_client_is_paired(c_addr: u64) -> i32 {
+    if c_addr == 0 {
+        return 0;
+    }
+    anchor: u64 = 0;
+    c := client_ref(&anchor, c_addr);
+    return if c.server_id != 0 { 1 } else { 0 };
+}
+
+pub extern "C" fn borg_client_pair_relay_ticket(c_addr: u64, out_addr: u64, cap: u64, out_len_addr: u64) -> i32 {
+    if (c_addr == 0) || (out_len_addr == 0) || ((out_addr == 0) && (cap != 0)) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    c := client_ref(&anchor, c_addr);
+    if (c.server_id != 0) || !c.has_expected_pair {
+        return BORG_CLIENT_ERR_NOT_FOUND;
+    }
+    tlen := (ffi_crypto::BORG_PAIR_RELAY_TICKET_LEN * 4 + 2) / 3;
+    c_write_u64(out_len_addr, tlen);
+    if cap <= tlen {
+        return BORG_CLIENT_ERR_BUFFER;
+    }
+    mut raw := u8[];
+    for _ in ffi_crypto::BORG_PAIR_RELAY_TICKET_LEN + 1 { raw.push(0); }
+    if unsafe { ffi_crypto::borg_pair_relay_ticket(c.expected_host_id.cptr(), c.psk.cptr(), raw.cptr_mut()) } != ffi_crypto::BORG_CRYPTO_OK {
+        wipe_vec(&mut raw);
+        return BORG_CLIENT_ERR_CRYPTO;
+    }
+    b64 := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".bytes();
+    mut enc := u8[];
+    mut i: u64 = 0;
+    while i < ffi_crypto::BORG_PAIR_RELAY_TICKET_LEN {
+        v := (raw[i].u64() << 16) | (raw[i + 1].u64() << 8) | raw[i + 2].u64();
+        mut sh: i64 = 18;
+        while (sh >= 0) && (enc.len() < tlen) {
+            enc.push(b64[(v >> sh.u64()) & 63]);
+            sh -= 6;
+        }
+        i += 3;
+    }
+    enc.push(0);
+    c_write_bytes(out_addr, enc[..]);
+    wipe_vec(&mut raw);
+    return BORG_CLIENT_OK;
+}
+
+pub extern "C" fn borg_client_free(c_addr: u64) {
+    if c_addr == 0 {
+        return;
+    }
+    mut client := unsafe { c_addr.mut_ptr<Client>().read() };
+    unsafe { c_addr.mut_ptr<u64>().free(); }
+    client_destroy(&mut client);
+}
+
+pub extern "C" fn borg_client_set_route(c_addr: u64, route: u32, enabled: i32) -> i32 {
+    if (c_addr == 0) || (route >= BORG_ROUTE_COUNT) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    if (route == BORG_ROUTE_THIN_RELAY) && (enabled != 0) && !c.has_relay_host {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    bit: u8 = (1 << route.u64()).wrap_u8();
+    if enabled != 0 {
+        c.routes = c.routes | bit;
+    } else {
+        c.routes = c.routes & (255 ^ bit);
+    }
+    return BORG_CLIENT_OK;
+}
+
+pub extern "C" fn borg_client_start(c_addr: u64, now_ms: u64) -> i32 {
+    if c_addr == 0 {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    if c.link != BORG_LINK_DISCONNECTED {
+        return BORG_CLIENT_ERR_STATE;
+    }
+    if c.routes == 0 {
+        return BORG_CLIENT_ERR_NOT_FOUND;
+    }
+    c.now = now_ms;
+    c.attempt = 0;
+    c.tried = 0;
+    return dial(c, 0);
+}
+
+pub extern "C" fn borg_client_stop(c_addr: u64, now_ms: u64) -> i32 {
+    if c_addr == 0 {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    c.now = now_ms;
+    if c.link == BORG_LINK_DISCONNECTED {
+        return BORG_CLIENT_OK;
+    }
+    teardown(c);
+    c.retry_at = 0;
+    return link_set(c, BORG_LINK_DISCONNECTED, 0);
+}
+
+pub extern "C" fn borg_client_notify_network_change(c_addr: u64, now_ms: u64) -> i32 {
+    if c_addr == 0 {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    c.now = now_ms;
+    if (c.link == BORG_LINK_BACKOFF) || (c.link == BORG_LINK_DIALING) || (c.link == BORG_LINK_HANDSHAKING) {
+        c.attempt = 0;
+        c.tried = 0;
+        return dial(c, 0);
+    }
+    if c.link == BORG_LINK_ONLINE {
+        queue_ping(c);
+        c.probe_deadline = now_ms + PROBE_MS;
+    }
+    return BORG_CLIENT_OK;
+}
+
+pub extern "C" fn borg_client_transport_connected(c_addr: u64, link_gen: u64, now_ms: u64) -> i32 {
+    if c_addr == 0 {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    rc := check_gen(c, link_gen);
+    if rc != BORG_CLIENT_OK {
+        return rc;
+    }
+    if c.link != BORG_LINK_DIALING {
+        return BORG_CLIENT_ERR_STATE;
+    }
+    c.now = now_ms;
+    mut hs_out := ffi_crypto::PtrOut { val: 0 };
+    hrc := if c.server_id != 0 {
+        unsafe { ffi_crypto::borg_handshake_new_client(c.suite, c.self_id, c.server_id, c.psk.cptr(), &mut hs_out) }
+    } else {
+        unsafe {
+            ffi_crypto::borg_handshake_new_client_pairing(
+                c.suite, c.self_id, c.expected_host_id.cptr(), c.expected_root_sha256.cptr(), c.psk.cptr(), &mut hs_out
+            )
+        }
+    };
+    c.hs = hs_out.val;
+    mut hello_buf := u8[];
+    for _ in ffi_crypto::BORG_HANDSHAKE_MAX_MSG_LEN { hello_buf.push(0); }
+    mut n_out := ffi_crypto::SizeOut { val: 0 };
+    if (hrc != ffi_crypto::BORG_CRYPTO_OK) || (unsafe { ffi_crypto::borg_handshake_client_init(c.hs, &mut hello_buf[..], &mut n_out) } != ffi_crypto::BORG_CRYPTO_OK) {
+        _ := link_fail(c, BORG_CLIENT_ERR_CRYPTO);
+        return BORG_CLIENT_ERR_CRYPTO;
+    }
+    c.pending = u8[];
+    c.pending.push((n_out.val & 255).wrap_u8());
+    c.pending.push(((n_out.val >> 8) & 255).wrap_u8());
+    c.pending.append(hello_buf[0..n_out.val]);
+    return link_set(c, BORG_LINK_HANDSHAKING, 0);
+}
+
+pub extern "C" fn borg_client_transport_recv(c_addr: u64, link_gen: u64, data_addr: u64, len_in: u64, now_ms: u64) -> i32 {
+    if (c_addr == 0) || ((data_addr == 0) && (len_in != 0)) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    mut rc := check_gen(c, link_gen);
+    if rc != BORG_CLIENT_OK {
+        return rc;
+    }
+    if (c.link != BORG_LINK_HANDSHAKING) && (c.link != BORG_LINK_ONLINE) {
+        return BORG_CLIENT_ERR_STATE;
+    }
+    c.now = now_ms;
+    mut off: u64 = 0;
+    mut rem := len_in;
+    while (rem != 0) && (rc == BORG_CLIENT_OK) && (link_gen == c.gen) && ((c.link == BORG_LINK_HANDSHAKING) || (c.link == BORG_LINK_ONLINE)) {
+        space := RX_CAP - c.rx.len();
+        n := if space < rem { space } else { rem };
+        chunk := c_read_bytes(data_addr + off, n);
+        c.rx.append(chunk[..]);
+        off += n;
+        rem -= n;
+        rc = rx_process(c);
+    }
+    crc := batch_commit(c);
+    return if rc != BORG_CLIENT_OK { rc } else { crc };
+}
+
+pub extern "C" fn borg_client_transport_failed(c_addr: u64, link_gen: u64, error: u32, now_ms: u64) -> i32 {
+    if (c_addr == 0) || (error > BORG_TRANSPORT_AUTH) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    rc := check_gen(c, link_gen);
+    if rc != BORG_CLIENT_OK {
+        return rc;
+    }
+    if (c.link != BORG_LINK_DIALING) && (c.link != BORG_LINK_HANDSHAKING) && (c.link != BORG_LINK_ONLINE) {
+        return BORG_CLIENT_ERR_STATE;
+    }
+    c.now = now_ms;
+    if error == BORG_TRANSPORT_AUTH {
+        return auth_block(c, BORG_CLIENT_ERR_AUTH);
+    }
+    cause := if error == BORG_TRANSPORT_TIMEOUT { BORG_CLIENT_ERR_LIMIT } else { BORG_CLIENT_ERR_PROTOCOL };
+    return link_fail(c, cause);
+}
+
+pub extern "C" fn borg_client_poll_transmit(c_addr: u64, now_ms: u64, out_addr: u64, out_cap: u64, out_len_addr: u64) -> i32 {
+    if (c_addr == 0) || (out_len_addr == 0) || ((out_addr == 0) && (out_cap != 0)) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    c.now = now_ms;
+    if c.pending.len() != 0 {
+        plen := c.pending.len();
+        c_write_u64(out_len_addr, plen);
+        if out_cap < plen {
+            return BORG_CLIENT_ERR_BUFFER;
+        }
+        c_write_bytes(out_addr, c.pending[..]);
+        c.pending = u8[];
+        return BORG_CLIENT_OK;
+    }
+    if c.link != BORG_LINK_ONLINE {
+        return BORG_CLIENT_IDLE;
+    }
+    for lane in 4 {
+        if lane_empty(&c.lanes[lane]) {
+            continue;
+        }
+        idx := c.lanes[lane].head;
+        mlen := c.lanes[lane].items[idx].data.len();
+        need := mlen + ffi_crypto::BORG_FRAME_OVERHEAD;
+        c_write_u64(out_len_addr, need);
+        if out_cap < need {
+            return BORG_CLIENT_ERR_BUFFER;
+        }
+        mkind := c.lanes[lane].items[idx].kind;
+        mflags := c.lanes[lane].items[idx].flags;
+        match borg_proto::frame_check(mkind.u64(), lane, mlen) {
+            borg_proto::Status => { return BORG_CLIENT_ERR_PROTOCOL; },
+            _ => {}
+        }
+        if rekey_due(c) {
+            if unsafe { ffi_crypto::borg_aead_rekey(c.ch) } != ffi_crypto::BORG_CRYPTO_OK {
+                _ := link_fail(c, BORG_CLIENT_ERR_CRYPTO);
+                return BORG_CLIENT_ERR_CRYPTO;
+            }
+            c.epoch_started = c.now;
+        }
+        mut sealed := u8[];
+        for _ in need { sealed.push(0); }
+        mut n_out := ffi_crypto::SizeOut { val: 0 };
+        src_rc := unsafe {
+            ffi_crypto::borg_aead_seal(
+                c.ch, lane.wrap_u8(), mkind, 0, mflags, c.lanes[lane].items[idx].data[..], &mut sealed[..], &mut n_out
+            )
+        };
+        if src_rc != ffi_crypto::BORG_CRYPTO_OK {
+            _ := link_fail(c, BORG_CLIENT_ERR_CRYPTO);
+            return BORG_CLIENT_ERR_CRYPTO;
+        }
+        c_write_bytes(out_addr, sealed[0..n_out.val]);
+        c_write_u64(out_len_addr, n_out.val);
+        c.stats.frames_tx[lane] += 1;
+        c.lanes[lane].bytes -= mlen;
+        c.lanes[lane].items[idx].data = u8[];
+        c.lanes[lane].head += 1;
+        if lane_empty(&c.lanes[lane]) {
+            c.lanes[lane].items = Msg[];
+            c.lanes[lane].head = 0;
+        } else if (c.lanes[lane].head >= 256) && (c.lanes[lane].head * 2 >= c.lanes[lane].items.len()) {
+            mut nitems := Msg[];
+            mut j := c.lanes[lane].head;
+            while j < c.lanes[lane].items.len() {
+                nitems.push(Msg {
+                    kind: c.lanes[lane].items[j].kind,
+                    flags: c.lanes[lane].items[j].flags,
+                    data: c.lanes[lane].items[j].data.copy()
+                });
+                j += 1;
+            }
+            c.lanes[lane].items = nitems;
+            c.lanes[lane].head = 0;
+        }
+        if c.lanes[lane].more && (c.lanes[lane].bytes <= c.lane_cap[lane].u64() / 2) {
+            c.lanes[lane].more = false;
+            _ := outbox_refill(c);
+        }
+        return BORG_CLIENT_OK;
+    }
+    return BORG_CLIENT_IDLE;
+}
+
+pub extern "C" fn borg_client_tick(c_addr: u64, now_ms: u64) -> i32 {
+    if c_addr == 0 {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    c.now = now_ms;
+    if c.link == BORG_LINK_BACKOFF {
+        if now_ms >= c.retry_at {
+            return dial(c, 0);
+        }
+        return BORG_CLIENT_OK;
+    }
+    if (c.link == BORG_LINK_DIALING) || (c.link == BORG_LINK_HANDSHAKING) {
+        if now_ms >= c.deadline {
+            return link_fail(c, BORG_CLIENT_ERR_LIMIT);
+        }
+        return BORG_CLIENT_OK;
+    }
+    if c.link == BORG_LINK_ONLINE {
+        if (now_ms.wrap_sub(c.last_rx) >= liveness_ms(c)) || ((c.probe_deadline != 0) && (now_ms >= c.probe_deadline)) {
+            return link_fail(c, BORG_CLIENT_ERR_LIMIT);
+        }
+        if (now_ms.wrap_sub(c.last_rx) >= c.heartbeat.u64()) && (now_ms.wrap_sub(c.ping_sent) >= c.heartbeat.u64()) {
+            queue_ping(c);
+        }
+        if now_ms.wrap_sub(c.epoch_started) >= c.rekey_interval.u64() {
+            if unsafe { ffi_crypto::borg_aead_rekey(c.ch) } != ffi_crypto::BORG_CRYPTO_OK {
+                return link_fail(c, BORG_CLIENT_ERR_CRYPTO);
+            }
+            c.epoch_started = now_ms;
+        }
+        if (c.route == BORG_ROUTE_THIN_RELAY) && (now_ms.wrap_add(DPOP_REFRESH_EARLY_MS) >= c.token_exp) {
+            if mint_token(c) != BORG_CLIENT_OK {
+                return auth_block(c, BORG_CLIENT_ERR_CRYPTO);
+            }
+            return queue_token_refresh(c);
+        }
+    }
+    return BORG_CLIENT_OK;
+}
+
+pub extern "C" fn borg_client_next_deadline_ms(c_addr: u64) -> u64 {
+    if c_addr == 0 {
+        return U64_MAX;
+    }
+    anchor: u64 = 0;
+    c := client_ref(&anchor, c_addr);
+    if c.link == BORG_LINK_BACKOFF {
+        return c.retry_at;
+    }
+    if (c.link == BORG_LINK_DIALING) || (c.link == BORG_LINK_HANDSHAKING) {
+        return c.deadline;
+    }
+    if c.link == BORG_LINK_ONLINE {
+        mut t := c.last_rx.wrap_add(liveness_ms(c));
+        mut idle := c.last_rx.wrap_add(c.heartbeat.u64());
+        pnext := c.ping_sent.wrap_add(c.heartbeat.u64());
+        if pnext > idle {
+            idle = pnext;
+        }
+        t = min_u64(t, idle);
+        if c.probe_deadline != 0 {
+            t = min_u64(t, c.probe_deadline);
+        }
+        t = min_u64(t, c.epoch_started.wrap_add(c.rekey_interval.u64()));
+        if c.route == BORG_ROUTE_THIN_RELAY {
+            t = min_u64(t, c.token_exp.wrap_sub(DPOP_REFRESH_EARLY_MS));
+        }
+        return t;
+    }
+    return U64_MAX;
+}
+
+pub extern "C" fn borg_client_poll_event(c_addr: u64, ev_addr: u64) -> i32 {
+    if (c_addr == 0) || (ev_addr == 0) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    c.ev_cur = u8[];
+    if c.ev_head >= c.ev.len() {
+        return BORG_CLIENT_IDLE;
+    }
+    idx := c.ev_head;
+    c.ev_head += 1;
+    mut e := copy_event(&c.ev[idx].e);
+    gen := c.ev[idx].gen;
+    credit := c.ev[idx].credit;
+    lane := c.ev[idx].lane;
+    c.ev_cur = c.ev[idx].buf.copy();
+    c.ev[idx].buf = u8[];
+    ev_compact_if_needed(c);
+    e.capnp = vec_addr(c.ev_cur[..]);
+    unsafe { _ := memcpy_to_c(ev_addr, e.cptr(), SIZEOF_EVENT); }
+    return_credit(c, gen, lane, credit);
+    return BORG_CLIENT_OK;
+}
+
+pub extern "C" fn borg_client_link_state(c_addr: u64) -> u32 {
+    if c_addr == 0 { return BORG_LINK_DISCONNECTED; }
+    anchor: u64 = 0;
+    return client_ref(&anchor, c_addr).link;
+}
+
+pub extern "C" fn borg_client_link_gen(c_addr: u64) -> u64 {
+    if c_addr == 0 { return 0; }
+    anchor: u64 = 0;
+    return client_ref(&anchor, c_addr).gen;
+}
+
+pub extern "C" fn borg_client_route(c_addr: u64) -> u32 {
+    if c_addr == 0 { return BORG_ROUTE_NONE; }
+    anchor: u64 = 0;
+    return client_ref(&anchor, c_addr).route;
+}
+
+pub extern "C" fn borg_client_ready(c_addr: u64) -> i32 {
+    if c_addr == 0 { return 0; }
+    anchor: u64 = 0;
+    c := client_ref(&anchor, c_addr);
+    return if (c.link == BORG_LINK_ONLINE) && c.welcomed { 1 } else { 0 };
+}
+
+pub extern "C" fn borg_client_retry_at_ms(c_addr: u64) -> u64 {
+    if c_addr == 0 { return 0; }
+    anchor: u64 = 0;
+    c := client_ref(&anchor, c_addr);
+    return if c.link == BORG_LINK_BACKOFF { c.retry_at } else { 0 };
+}
+
+pub extern "C" fn borg_client_epochs(c_addr: u64, tx_addr: u64, rx_addr: u64) -> i32 {
+    if c_addr == 0 { return BORG_CLIENT_ERR_ARG; }
+    anchor: u64 = 0;
+    c := client_ref(&anchor, c_addr);
+    if c.ch == 0 { return BORG_CLIENT_ERR_STATE; }
+    mut tx := ffi_crypto::U32Out { val: 0 };
+    mut rx := ffi_crypto::U32Out { val: 0 };
+    if unsafe { ffi_crypto::borg_aead_epochs(c.ch, &mut tx, &mut rx) } != ffi_crypto::BORG_CRYPTO_OK {
+        return BORG_CLIENT_ERR_CRYPTO;
+    }
+    c_write_u32(tx_addr, tx.val);
+    c_write_u32(rx_addr, rx.val);
+    return BORG_CLIENT_OK;
+}
+
+pub extern "C" fn borg_client_relay_token(c_addr: u64, out_addr: u64, cap: u64, out_len_addr: u64) -> i32 {
+    if (c_addr == 0) || (out_len_addr == 0) || ((out_addr == 0) && (cap != 0)) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    c := client_ref(&anchor, c_addr);
+    if c.token.len() == 0 {
+        return BORG_CLIENT_ERR_NOT_FOUND;
+    }
+    tlen := c.token.len();
+    c_write_u64(out_len_addr, tlen);
+    if cap <= tlen {
+        return BORG_CLIENT_ERR_BUFFER;
+    }
+    mut tmp := c.token.copy();
+    tmp.push(0);
+    c_write_bytes(out_addr, tmp[..]);
+    return BORG_CLIENT_OK;
+}
+
+pub extern "C" fn borg_client_stats(c_addr: u64, out_addr: u64) -> i32 {
+    if (c_addr == 0) || (out_addr == 0) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    c := client_ref(&anchor, c_addr);
+    mut st := copy_stats(&c.stats);
+    for i in 4 {
+        st.bytes_queued[i] = c.lanes[i].bytes;
+        st.rx_credit[i] = if i != 0 { c.rx_credit[i] } else { U64_MAX };
+    }
+    st.srtt_ms = c.srtt;
+    unsafe { _ := memcpy_to_c(out_addr, st.cptr(), SIZEOF_STATS); }
+    return BORG_CLIENT_OK;
+}
+
+pub extern "C" fn borg_client_generate_uuidv7(out_id: u64, now_ms: u64) -> i32 {
+    if out_id == 0 {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    id := generate_uuidv7_vec(now_ms) ?? return BORG_CLIENT_ERR_CRYPTO;
+    c_write_bytes(out_id, id[..]);
+    return BORG_CLIENT_OK;
+}
+
+pub extern "C" fn borg_client_enqueue_command(c_addr: u64, kind: u32, client_cmd_id: u64, capnp_addr: u64, capnp_len: u64, now_ms: u64) -> i32 {
+    if (c_addr == 0) || (capnp_addr == 0) || (kind > 255) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    capnp := c_read_bytes(capnp_addr, capnp_len);
+    mut cid := u8[];
+    mut has_cid := false;
+    if client_cmd_id != 0 {
+        cid = c_read_bytes(client_cmd_id, 16);
+        has_cid = true;
+    }
+    return enqueue_command_inner(c, kind, cid[..], has_cid, capnp[..], now_ms);
+}
+
+pub extern "C" fn borg_client_outbox_count(c_addr: u64, count_addr: u64) -> i32 {
+    if (c_addr == 0) || (count_addr == 0) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    c := client_ref(&anchor, c_addr);
+    s := stmt_reset(c, client_sqlite::S_OB_COUNT);
+    mut n: u32 = 0;
+    mut rc: i32 = client_sqlite::SQLITE_OK;
+    while true {
+        rc = unsafe { client_sqlite::sqlite3_step(s) };
+        if rc != client_sqlite::SQLITE_ROW {
+            break;
+        }
+        ro := unsafe { client_sqlite::sqlite3_column_int64(s, 0) };
+        if outbox_owner_state(c, ro) != 0 {
+            n += 1;
+        }
+    }
+    unsafe { _ := client_sqlite::sqlite3_reset(s); }
+    if rc != client_sqlite::SQLITE_DONE {
+        return BORG_CLIENT_ERR_DB;
+    }
+    c_write_u32(count_addr, n);
+    return BORG_CLIENT_OK;
+}
+
+// ---- Typed command builders ------------------------------------------------
+
+pub extern "C" fn borg_client_send_prompt(
+    c_addr: u64,
+    session_id: u64,
+    text_addr: u64,
+    attachment_ids: u64,
+    attachment_count: u64,
+    now_ms: u64,
+    cmd_id_out: u64
+) -> i32 {
+    if (c_addr == 0) || (session_id == 0) || (text_addr == 0) || ((attachment_count != 0) && (attachment_ids == 0)) || (attachment_count > 16) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    id := generate_uuidv7_vec(now_ms) ?? return BORG_CLIENT_ERR_CRYPTO;
+    sid := c_read_bytes(session_id, 16);
+    text := c_read_cstr_bytes(text_addr);
+    mut b := borg_proto::Builder::new();
+    r := match borg_proto::SendPromptBuilder::init_root(&mut b) {
+        v: borg_proto::SendPromptBuilder => v,
+        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+    };
+    _ := r.set_client_cmd_id(&mut b, id[..]);
+    _ := r.set_session_id(&mut b, sid[..]);
+    _ := r.set_text(&mut b, text[..]);
+    if attachment_count != 0 {
+        list := match r.init_attachments(&mut b, attachment_count) {
+            v: borg_proto::ListBuilder => v,
+            st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+        };
+        for i in attachment_count {
+            aid := c_read_bytes(attachment_ids + 32 * i, 32);
+            _ := list.set_data(&mut b, i, aid[..]);
+        }
+    }
+    return submit_builder(c, &mut b, borg_proto::Kind::SendPrompt.u8(), id[..], true, now_ms, cmd_id_out);
+}
+
+pub extern "C" fn borg_client_steer_turn(
+    c_addr: u64,
+    session_id: u64,
+    turn_id: u64,
+    text_addr: u64,
+    now_ms: u64,
+    cmd_id_out: u64
+) -> i32 {
+    if (c_addr == 0) || (session_id == 0) || (text_addr == 0) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    id := generate_uuidv7_vec(now_ms) ?? return BORG_CLIENT_ERR_CRYPTO;
+    sid := c_read_bytes(session_id, 16);
+    text := c_read_cstr_bytes(text_addr);
+    mut b := borg_proto::Builder::new();
+    r := match borg_proto::SteerTurnBuilder::init_root(&mut b) {
+        v: borg_proto::SteerTurnBuilder => v,
+        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+    };
+    _ := r.set_client_cmd_id(&mut b, id[..]);
+    _ := r.set_session_id(&mut b, sid[..]);
+    _ := r.set_turn_id(&mut b, turn_id);
+    _ := r.set_text(&mut b, text[..]);
+    return submit_builder(c, &mut b, borg_proto::Kind::SteerTurn.u8(), id[..], true, now_ms, cmd_id_out);
+}
+
+pub extern "C" fn borg_client_cancel_turn(
+    c_addr: u64,
+    session_id: u64,
+    has_turn_id: i32,
+    turn_id: u64,
+    now_ms: u64,
+    cmd_id_out: u64
+) -> i32 {
+    if (c_addr == 0) || (session_id == 0) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    id := generate_uuidv7_vec(now_ms) ?? return BORG_CLIENT_ERR_CRYPTO;
+    sid := c_read_bytes(session_id, 16);
+    mut b := borg_proto::Builder::new();
+    r := match borg_proto::CancelTurnBuilder::init_root(&mut b) {
+        v: borg_proto::CancelTurnBuilder => v,
+        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+    };
+    _ := r.set_client_cmd_id(&mut b, id[..]);
+    _ := r.set_session_id(&mut b, sid[..]);
+    _ := r.set_has_turn_id(&mut b, has_turn_id != 0);
+    _ := r.set_turn_id(&mut b, turn_id);
+    return submit_builder(c, &mut b, borg_proto::Kind::CancelTurn.u8(), id[..], true, now_ms, cmd_id_out);
+}
+
+pub extern "C" fn borg_client_approve_action(
+    c_addr: u64,
+    session_id: u64,
+    approval_id: u64,
+    decision: u32,
+    confirmation_token: u64,
+    token_len: u64,
+    note_addr: u64,
+    now_ms: u64,
+    cmd_id_out: u64
+) -> i32 {
+    if (c_addr == 0) || (session_id == 0) || (approval_id == 0) || (confirmation_token == 0) || (decision > 65535) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    id := generate_uuidv7_vec(now_ms) ?? return BORG_CLIENT_ERR_CRYPTO;
+    sid := c_read_bytes(session_id, 16);
+    aid := c_read_bytes(approval_id, 16);
+    tok := c_read_bytes(confirmation_token, token_len);
+    mut b := borg_proto::Builder::new();
+    r := match borg_proto::ApproveActionBuilder::init_root(&mut b) {
+        v: borg_proto::ApproveActionBuilder => v,
+        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+    };
+    _ := r.set_client_cmd_id(&mut b, id[..]);
+    _ := r.set_session_id(&mut b, sid[..]);
+    _ := r.set_approval_id(&mut b, aid[..]);
+    _ := r.set_decision(&mut b, borg_proto::ApprovalDecision(decision.wrap_u16()));
+    _ := r.set_confirmation_token(&mut b, tok[..]);
+    if note_addr != 0 {
+        note := c_read_cstr_bytes(note_addr);
+        _ := r.set_note(&mut b, note[..]);
+    }
+    return submit_builder(c, &mut b, borg_proto::Kind::ApproveAction.u8(), id[..], true, now_ms, cmd_id_out);
+}
+
+fn undo_redo(c: &mut Client, kind: u8, session_id: u64, checkpoint_id: u64, now_ms: u64, cmd_id_out: u64) -> i32 {
+    if (session_id == 0) || (checkpoint_id == 0) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    id := generate_uuidv7_vec(now_ms) ?? return BORG_CLIENT_ERR_CRYPTO;
+    sid := c_read_bytes(session_id, 16);
+    cid := c_read_bytes(checkpoint_id, 16);
+    mut b := borg_proto::Builder::new();
+    r := match borg_proto::UndoToBuilder::init_root(&mut b) {
+        v: borg_proto::UndoToBuilder => v,
+        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+    };
+    _ := r.set_client_cmd_id(&mut b, id[..]);
+    _ := r.set_session_id(&mut b, sid[..]);
+    _ := r.set_checkpoint_id(&mut b, cid[..]);
+    return submit_builder(c, &mut b, kind, id[..], true, now_ms, cmd_id_out);
+}
+
+pub extern "C" fn borg_client_undo_turn(c_addr: u64, session_id: u64, checkpoint_id: u64, now_ms: u64, cmd_id_out: u64) -> i32 {
+    if c_addr == 0 { return BORG_CLIENT_ERR_ARG; }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    return undo_redo(c, borg_proto::Kind::UndoTo.u8(), session_id, checkpoint_id, now_ms, cmd_id_out);
+}
+
+pub extern "C" fn borg_client_redo_turn(c_addr: u64, session_id: u64, checkpoint_id: u64, now_ms: u64, cmd_id_out: u64) -> i32 {
+    if c_addr == 0 { return BORG_CLIENT_ERR_ARG; }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    return undo_redo(c, borg_proto::Kind::RedoTo.u8(), session_id, checkpoint_id, now_ms, cmd_id_out);
+}
+
+pub extern "C" fn borg_client_create_session(
+    c_addr: u64,
+    cwd_addr: u64,
+    title_addr: u64,
+    provider_addr: u64,
+    model_addr: u64,
+    effort_addr: u64,
+    now_ms: u64,
+    cmd_id_out: u64
+) -> i32 {
+    if (c_addr == 0) || (cwd_addr == 0) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    id := generate_uuidv7_vec(now_ms) ?? return BORG_CLIENT_ERR_CRYPTO;
+    cwd := c_read_cstr_bytes(cwd_addr);
+    mut b := borg_proto::Builder::new();
+    r := match borg_proto::CreateSessionBuilder::init_root(&mut b) {
+        v: borg_proto::CreateSessionBuilder => v,
+        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+    };
+    _ := r.set_client_cmd_id(&mut b, id[..]);
+    _ := r.set_cwd(&mut b, cwd[..]);
+    if title_addr != 0 { _ := r.set_title(&mut b, c_read_cstr_bytes(title_addr)[..]); }
+    if provider_addr != 0 { _ := r.set_provider(&mut b, c_read_cstr_bytes(provider_addr)[..]); }
+    if model_addr != 0 { _ := r.set_model(&mut b, c_read_cstr_bytes(model_addr)[..]); }
+    if effort_addr != 0 { _ := r.set_effort(&mut b, c_read_cstr_bytes(effort_addr)[..]); }
+    return submit_builder(c, &mut b, borg_proto::Kind::CreateSession.u8(), id[..], true, now_ms, cmd_id_out);
+}
+
+pub extern "C" fn borg_client_configure_session(
+    c_addr: u64,
+    session_id: u64,
+    provider_addr: u64,
+    model_addr: u64,
+    effort_addr: u64,
+    title_addr: u64,
+    archived: i32,
+    now_ms: u64,
+    cmd_id_out: u64
+) -> i32 {
+    if (c_addr == 0) || (session_id == 0) || (archived < -1) || (archived > 1) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    id := generate_uuidv7_vec(now_ms) ?? return BORG_CLIENT_ERR_CRYPTO;
+    sid := c_read_bytes(session_id, 16);
+    mut b := borg_proto::Builder::new();
+    r := match borg_proto::ConfigureSessionBuilder::init_root(&mut b) {
+        v: borg_proto::ConfigureSessionBuilder => v,
+        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+    };
+    _ := r.set_client_cmd_id(&mut b, id[..]);
+    _ := r.set_session_id(&mut b, sid[..]);
+    if provider_addr != 0 { _ := r.set_provider(&mut b, c_read_cstr_bytes(provider_addr)[..]); }
+    if model_addr != 0 { _ := r.set_model(&mut b, c_read_cstr_bytes(model_addr)[..]); }
+    if effort_addr != 0 { _ := r.set_effort(&mut b, c_read_cstr_bytes(effort_addr)[..]); }
+    if title_addr != 0 { _ := r.set_title(&mut b, c_read_cstr_bytes(title_addr)[..]); }
+    _ := r.set_has_archived(&mut b, archived >= 0);
+    _ := r.set_archived(&mut b, archived == 1);
+    return submit_builder(c, &mut b, borg_proto::Kind::ConfigureSession.u8(), id[..], true, now_ms, cmd_id_out);
+}
+
+pub extern "C" fn borg_client_register_push_token(
+    c_addr: u64,
+    provider: u32,
+    token_addr: u64,
+    token_len: u64,
+    app_id_addr: u64,
+    sandbox: i32,
+    now_ms: u64,
+    cmd_id_out: u64
+) -> i32 {
+    if (c_addr == 0) || (token_addr == 0) || (app_id_addr == 0) || (provider > 65535) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    id := generate_uuidv7_vec(now_ms) ?? return BORG_CLIENT_ERR_CRYPTO;
+    tok := c_read_bytes(token_addr, token_len);
+    app_id := c_read_cstr_bytes(app_id_addr);
+    mut b := borg_proto::Builder::new();
+    r := match borg_proto::RegisterPushTokenBuilder::init_root(&mut b) {
+        v: borg_proto::RegisterPushTokenBuilder => v,
+        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+    };
+    _ := r.set_client_cmd_id(&mut b, id[..]);
+    _ := r.set_provider(&mut b, borg_proto::PushProvider(provider.wrap_u16()));
+    _ := r.set_token(&mut b, tok[..]);
+    _ := r.set_app_id(&mut b, app_id[..]);
+    _ := r.set_sandbox(&mut b, sandbox != 0);
+    return submit_builder(c, &mut b, borg_proto::Kind::RegisterPushToken.u8(), id[..], true, now_ms, cmd_id_out);
+}
+
+pub extern "C" fn borg_client_list_sessions(
+    c_addr: u64,
+    limit: u32,
+    cursor: u64,
+    include_archived: i32,
+    query_addr: u64,
+    now_ms: u64
+) -> i32 {
+    if c_addr == 0 {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    mut b := borg_proto::Builder::new();
+    r := match borg_proto::ListSessionsBuilder::init_root(&mut b) {
+        v: borg_proto::ListSessionsBuilder => v,
+        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+    };
+    _ := r.set_limit(&mut b, if limit != 0 { limit } else { 50 });
+    _ := r.set_cursor(&mut b, cursor);
+    _ := r.set_include_archived(&mut b, include_archived != 0);
+    if query_addr != 0 {
+        _ := r.set_query(&mut b, c_read_cstr_bytes(query_addr)[..]);
+    }
+    return submit_builder(c, &mut b, borg_proto::Kind::ListSessions.u8(), "".bytes(), false, now_ms, 0);
+}
+
+pub extern "C" fn borg_client_search_sessions(
+    c_addr: u64,
+    request_id: u64,
+    query_addr: u64,
+    limit: u32,
+    now_ms: u64
+) -> i32 {
+    if (c_addr == 0) || (request_id == 0) || (query_addr == 0) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    rid := c_read_bytes(request_id, 16);
+    query := c_read_cstr_bytes(query_addr);
+    mut b := borg_proto::Builder::new();
+    r := match borg_proto::SearchSessionsBuilder::init_root(&mut b) {
+        v: borg_proto::SearchSessionsBuilder => v,
+        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+    };
+    _ := r.set_request_id(&mut b, rid[..]);
+    _ := r.set_query(&mut b, query[..]);
+    _ := r.set_limit(&mut b, if limit != 0 { limit } else { 20 });
+    return submit_builder(c, &mut b, borg_proto::Kind::SearchSessions.u8(), "".bytes(), false, now_ms, 0);
+}
+
+// ---- Session sync API ------------------------------------------------------
+
+pub extern "C" fn borg_client_subscribe(c_addr: u64, session_id: u64, want_snapshot: i32, from_seq: u64, now_ms: u64) -> i32 {
+    if (c_addr == 0) || (session_id == 0) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    sid_v := c_read_bytes(session_id, 16);
+    sidx := sess_add_idx(c, sid_v[..]);
+    if c.sess[sidx].state != BORG_SYNC_DETACHED {
+        return BORG_CLIENT_ERR_STATE;
+    }
+    if (from_seq != 0) && (from_seq != c.sess[sidx].last_seq) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    c.now = now_ms;
+    sid := c.sess[sidx].id;
+    if !c.sess[sidx].subscribed {
+        if set_subscribed(c, &sid, true) != BORG_CLIENT_OK {
+            return BORG_CLIENT_ERR_DB;
+        }
+        c.sess[sidx].subscribed = true;
+    }
+    if (c.link != BORG_LINK_ONLINE) || !c.welcomed {
+        return BORG_CLIENT_OK;
+    }
+    c.sess[sidx].snap_failures = 0;
+    resume := (want_snapshot == 0) && (from_seq == c.sess[sidx].last_seq);
+    return send_subscribe(c, sidx, !resume, from_seq);
+}
+
+pub extern "C" fn borg_client_unsubscribe(c_addr: u64, session_id: u64, now_ms: u64) -> i32 {
+    if (c_addr == 0) || (session_id == 0) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    sid_v := c_read_bytes(session_id, 16);
+    sidx := sess_find_idx(c, sid_v[..]) ?? return BORG_CLIENT_ERR_NOT_FOUND;
+    if !c.sess[sidx].subscribed {
+        return BORG_CLIENT_ERR_NOT_FOUND;
+    }
+    c.now = now_ms;
+    sid := c.sess[sidx].id;
+    if set_subscribed(c, &sid, false) != BORG_CLIENT_OK {
+        return BORG_CLIENT_ERR_DB;
+    }
+    c.sess[sidx].subscribed = false;
+    mut rc: i32 = BORG_CLIENT_OK;
+    if (c.link == BORG_LINK_ONLINE) && c.welcomed {
+        mut b := borg_proto::Builder::new();
+        r := match borg_proto::UnsubscribeSessionBuilder::init_root(&mut b) {
+        v: borg_proto::UnsubscribeSessionBuilder => v,
+        st: borg_proto::Status => { return client_capnp::proto_rc(st); }
+    };
+        _ := r.set_session_id(&mut b, sid_v[..]);
+        rc = push_built(c, &mut b, borg_proto::Kind::UnsubscribeSession.u8());
+    }
+    if c.sess[sidx].state != BORG_SYNC_DETACHED {
+        _ := sync_set(c, sidx, BORG_SYNC_DETACHED, 0);
+    }
+    return rc;
+}
+
+pub extern "C" fn borg_client_focus(c_addr: u64, session_id: u64, now_ms: u64) -> i32 {
+    if c_addr == 0 {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    c.now = now_ms;
+    c.has_focus = true;
+    if session_id != 0 {
+        c.focus_nonempty = true;
+        c.focus_id = id16_from_slice(c_read_bytes(session_id, 16)[..]);
+    } else {
+        c.focus_nonempty = false;
+        c.focus_id = [0; 16];
+    }
+    if (c.link != BORG_LINK_ONLINE) || !c.welcomed {
+        return BORG_CLIENT_OK;
+    }
+    return send_focus(c);
+}
+
+pub extern "C" fn borg_client_request_snapshot(c_addr: u64, session_id: u64, from_seq: u64, now_ms: u64) -> i32 {
+    if (c_addr == 0) || (session_id == 0) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    sid_v := c_read_bytes(session_id, 16);
+    sidx := sess_find_idx(c, sid_v[..]) ?? return BORG_CLIENT_ERR_NOT_FOUND;
+    if !c.sess[sidx].subscribed {
+        return BORG_CLIENT_ERR_NOT_FOUND;
+    }
+    if (from_seq != 0) && (from_seq != c.sess[sidx].last_seq) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    if (c.link != BORG_LINK_ONLINE) || !c.welcomed {
+        return BORG_CLIENT_ERR_STATE;
+    }
+    c.now = now_ms;
+    c.sess[sidx].snap_failures = 0;
+    return send_subscribe(c, sidx, true, from_seq);
+}
+
+pub extern "C" fn borg_client_sync_state(c_addr: u64, session_id: u64, state_addr: u64, last_seq_addr: u64) -> i32 {
+    if (c_addr == 0) || (session_id == 0) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    c := client_ref(&anchor, c_addr);
+    sid_v := c_read_bytes(session_id, 16);
+    sidx := sess_find_idx(c, sid_v[..]) ?? return BORG_CLIENT_ERR_NOT_FOUND;
+    c_write_u32(state_addr, c.sess[sidx].state);
+    c_write_u64(last_seq_addr, c.sess[sidx].last_seq);
+    return BORG_CLIENT_OK;
+}
+
+// ---- Cold-start cache reads ------------------------------------------------
+
+pub extern "C" fn borg_client_cached_sessions(c_addr: u64, out_addr: u64, count_addr: u64) -> i32 {
+    if (c_addr == 0) || (out_addr == 0) || (count_addr == 0) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    c.view_sess_raw = u8[];
+    c.view_sess_data = u8[];
+    c_write_u64(out_addr, 0);
+    c_write_u64(count_addr, 0);
+
+    mut rows := BorgCachedSession[];
+    mut data := u8[];
+    s := stmt_reset(c, client_sqlite::S_SESS_LIST);
+    mut rc: i32 = client_sqlite::SQLITE_OK;
+    while true {
+        rc = unsafe { client_sqlite::sqlite3_step(s) };
+        if rc != client_sqlite::SQLITE_ROW {
+            break;
+        }
+        if unsafe { client_sqlite::sqlite3_column_bytes(s, 0) } != 16 {
+            continue;
+        }
+        sid_v := c_read_bytes(unsafe { client_sqlite::sqlite3_column_blob(s, 0) }, 16);
+        sync_st := match sess_find_idx(c, sid_v[..]) {
+            Some(idx) => c.sess[idx].state,
+            None => BORG_SYNC_DETACHED
+        };
+        slen := unsafe { client_sqlite::sqlite3_column_bytes(s, 8) }.u64();
+        off := data.len();
+        if slen > 0 {
+            sb := c_read_bytes(unsafe { client_sqlite::sqlite3_column_blob(s, 8) }, slen);
+            data.append(sb[..]);
+        }
+        rows.push(BorgCachedSession {
+            summary: off,
+            summary_len: slen,
+            updated_at_ms: unsafe { client_sqlite::sqlite3_column_int64(s, 2) }.u64(),
+            last_applied_seq: unsafe { client_sqlite::sqlite3_column_int64(s, 1) }.u64(),
+            sync_state: sync_st,
+            subscribed: unsafe { client_sqlite::sqlite3_column_int(s, 3) }.wrap_u32(),
+            turn_state: unsafe { client_sqlite::sqlite3_column_int(s, 4) }.wrap_u32(),
+            unread: unsafe { client_sqlite::sqlite3_column_int64(s, 5) }.wrap_u32(),
+            pending_approvals: unsafe { client_sqlite::sqlite3_column_int(s, 6) }.wrap_u32(),
+            archived: unsafe { client_sqlite::sqlite3_column_int(s, 7) }.wrap_u32(),
+            session_id: id16_from_slice(sid_v[..])
+        });
+    }
+    unsafe { _ := client_sqlite::sqlite3_reset(s); }
+    if rc != client_sqlite::SQLITE_DONE {
+        return BORG_CLIENT_ERR_DB;
+    }
+    n := rows.len();
+    if n == 0 {
+        return BORG_CLIENT_OK;
+    }
+    c.view_sess_data = data;
+    data_base := vec_addr(c.view_sess_data[..]);
+    mut raw := u8[];
+    for _ in n * SIZEOF_CACHED_SESSION { raw.push(0); }
+    raw_base := vec_addr(raw[..]);
+    for i in n {
+        r := &rows[i];
+        mut e := BorgCachedSession {
+            summary: if r.summary_len != 0 { data_base + r.summary } else { 0 },
+            summary_len: r.summary_len,
+            updated_at_ms: r.updated_at_ms,
+            last_applied_seq: r.last_applied_seq,
+            sync_state: r.sync_state,
+            subscribed: r.subscribed,
+            turn_state: r.turn_state,
+            unread: r.unread,
+            pending_approvals: r.pending_approvals,
+            archived: r.archived,
+            session_id: r.session_id
+        };
+        unsafe { _ := memcpy_to_c(raw_base + i * SIZEOF_CACHED_SESSION, e.cptr(), SIZEOF_CACHED_SESSION); }
+    }
+    c.view_sess_raw = raw;
+    c_write_u64(out_addr, vec_addr(c.view_sess_raw[..]));
+    c_write_u64(count_addr, n);
+    return BORG_CLIENT_OK;
+}
+
+pub extern "C" fn borg_client_cached_blocks(c_addr: u64, session_id: u64, out_addr: u64, count_addr: u64, last_seq_addr: u64) -> i32 {
+    if (c_addr == 0) || (session_id == 0) || (out_addr == 0) || (count_addr == 0) {
+        return BORG_CLIENT_ERR_ARG;
+    }
+    anchor: u64 = 0;
+    mut c := client_mut(&anchor, c_addr);
+    c.view_blocks_raw = u8[];
+    c.view_blocks_data = u8[];
+    c_write_u64(out_addr, 0);
+    c_write_u64(count_addr, 0);
+
+    sid_v := c_read_bytes(session_id, 16);
+    sid := id16_from_slice(sid_v[..]);
+    mut rows := BorgCachedBlock[];
+    mut data := u8[];
+    s := stmt_reset(c, client_sqlite::S_BLOCK_LIST);
+    bind_id16(s, 1, &sid);
+    mut rc: i32 = client_sqlite::SQLITE_OK;
+    while true {
+        rc = unsafe { client_sqlite::sqlite3_step(s) };
+        if rc != client_sqlite::SQLITE_ROW {
+            break;
+        }
+        blen := unsafe { client_sqlite::sqlite3_column_bytes(s, 2) }.u64();
+        off := data.len();
+        if blen > 0 {
+            bb := c_read_bytes(unsafe { client_sqlite::sqlite3_column_blob(s, 2) }, blen);
+            data.append(bb[..]);
+        }
+        rows.push(BorgCachedBlock {
+            block: off,
+            block_len: blen,
+            block_id: unsafe { client_sqlite::sqlite3_column_int64(s, 0) }.u64(),
+            seq: unsafe { client_sqlite::sqlite3_column_int64(s, 1) }.u64(),
+            created_ms: unsafe { client_sqlite::sqlite3_column_int64(s, 3) }.u64()
+        });
+    }
+    unsafe { _ := client_sqlite::sqlite3_reset(s); }
+    if rc != client_sqlite::SQLITE_DONE {
+        return BORG_CLIENT_ERR_DB;
+    }
+    n := rows.len();
+    if n > 0 {
+        c.view_blocks_data = data;
+        data_base := vec_addr(c.view_blocks_data[..]);
+        mut raw := u8[];
+        for _ in n * SIZEOF_CACHED_BLOCK { raw.push(0); }
+        raw_base := vec_addr(raw[..]);
+        for i in n {
+            r := &rows[i];
+            mut e := BorgCachedBlock {
+                block: data_base + r.block,
+                block_len: r.block_len,
+                block_id: r.block_id,
+                seq: r.seq,
+                created_ms: r.created_ms
+            };
+            unsafe { _ := memcpy_to_c(raw_base + i * SIZEOF_CACHED_BLOCK, e.cptr(), SIZEOF_CACHED_BLOCK); }
+        }
+        c.view_blocks_raw = raw;
+        c_write_u64(out_addr, vec_addr(c.view_blocks_raw[..]));
+        c_write_u64(count_addr, n);
+    }
+    if last_seq_addr != 0 {
+        lseq := match sess_find_idx(c, sid_v[..]) {
+            Some(idx) => c.sess[idx].last_seq,
+            None => 0
+        };
+        c_write_u64(last_seq_addr, lseq);
+    }
+    return BORG_CLIENT_OK;
+}

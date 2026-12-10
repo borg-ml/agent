@@ -154,6 +154,9 @@ case "$cmd" in
       out="$BORG_OUT_DIR/$bin_name"
       echo "=== BUILD $bin_name (${rel_flags[*]:-dev}) ==="
       "$GRAIL_COMPILER" build --cache "${rel_flags[@]}" "${MODULE_ROOTS[@]}" -o "$out" "$src"
+      if [ "${#rel_flags[@]}" -gt 0 ] && command -v strip >/dev/null 2>&1; then
+        strip --strip-debug "$out"
+      fi
       built=$((built + 1))
     done
     echo "Built $built binaries into $BORG_OUT_DIR"

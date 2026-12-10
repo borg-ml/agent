@@ -1188,7 +1188,7 @@ pub fn next_lane(queued: [4]bool) -> Lane? {
     return None;
 }
 
-// ---- 10. Remote route & sync (parity with native/borg_client/borg_client.c) -------------------
+// ---- 10. Remote route & sync (parity with borg/src/client/borg_client.grl) -------------------
 
 pub enum Route: u8 {
     LocalIpc = 0,
@@ -1291,7 +1291,7 @@ impl SyncState {
 }
 
 // Per-session apply cursor. A live delta must be exactly `last_seq + 1`; anything else (gap or
-// replay) moves the session to `NeedsResync` without advancing, as `borg_client.c` does.
+// replay) moves the session to `NeedsResync` without advancing, as `borg_client.grl` does.
 pub struct SyncCursor {
     pub state: SyncState,
     pub last_seq: borg_types::Seq

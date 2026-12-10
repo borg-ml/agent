@@ -759,7 +759,7 @@ fn lane_invariants(t: &mut Tally) {
 
 // ---- 10. Route & sync -------------------------------------------------------------------------
 
-// Literal transcription of LINK_NEXT / SYNC_NEXT in native/borg_client/borg_client.c.
+// Literal transcription of LINK_NEXT / SYNC_NEXT in borg/src/client/borg_client.grl.
 fn c_link_allowed(from: u32, to: u32) -> bool {
     match from {
         0 => { return to == 1; },

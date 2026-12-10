@@ -23,7 +23,6 @@ set(BORG_ANDROID_DEPS "" CACHE PATH "Directory holding <ABI>/include and <ABI>/l
 set(DEPS "${BORG_ANDROID_DEPS}/${ANDROID_ABI}")
 
 add_library(borg_native STATIC
-    ${NATIVE}/borg_client/borg_client.c
     ${NATIVE}/borg_crypto/borg_crypto.c
     ${NATIVE}/borg_tls/borg_tls.c
     ${NATIVE}/borg_push/borg_push.c
@@ -32,7 +31,7 @@ target_include_directories(borg_native PUBLIC
     ${NATIVE}/borg_client ${NATIVE}/borg_crypto ${NATIVE}/borg_tls ${NATIVE}/borg_push ${PROTO} ${DEPS}/include)
 target_compile_options(borg_native PRIVATE -O2 -fvisibility=hidden -Wall)
 target_link_libraries(borg_native PUBLIC
-    ${DEPS}/lib/libssl.a ${DEPS}/lib/libcrypto.a ${DEPS}/lib/libsqlite3.a ${DEPS}/lib/libzstd.a)
+    ${DEPS}/lib/libborg_client.a ${DEPS}/lib/libssl.a ${DEPS}/lib/libcrypto.a ${DEPS}/lib/libsqlite3.a ${DEPS}/lib/libzstd.a)
 
 add_library(borgnativeclient SHARED
     ${MODULE_DIR}/cpp/borg_jsi_host.cpp

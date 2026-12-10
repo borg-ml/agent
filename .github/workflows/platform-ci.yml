@@ -56,10 +56,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2
       - name: Install native build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            clang \
+            lld \
+            llvm \
             pkg-config \
             libssl-dev \
             libsqlite3-dev \
@@ -74,6 +78,18 @@ jobs:
             libpango1.0-dev \
             libcairo2-dev \
             libdbus-1-dev
+      - name: Checkout Grail compiler
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: graillang/grail
+          ref: 8d0fb85b38a0bae53fc8c0778d4f2c9af389bb0b
+          path: .grail
+      - name: Build Grail compiler
+        run: |
+          GRAIL_HOME="$PWD/.grail"
+          GRAIL_BIN="$(cd "$GRAIL_HOME" && bun tools/native.mjs build | tail -n 1)"
+          echo "GRAIL_HOME=$GRAIL_HOME" >> "$GITHUB_ENV"
+          echo "GRAIL_BIN=$GRAIL_BIN" >> "$GITHUB_ENV"
       - name: Build and test native libraries
         env:
           BORG_BENCH_STRICT: "0"

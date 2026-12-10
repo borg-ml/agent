@@ -13,7 +13,7 @@ export const LINK_STATES: readonly LinkState[] = ["disconnected", "dialing", "ha
 export const ROUTE_KINDS: readonly RouteKind[] = ["local_ipc", "direct_lan", "tailscale", "ssh_tunnel", "thin_relay"];
 export const SYNC_STATES: readonly SyncState[] = ["detached", "snapshot_sync", "live", "needs_resync"];
 
-// Mirrors LINK_NEXT / SYNC_NEXT in native/borg_client/borg_client.c.
+// Mirrors LINK_NEXT / SYNC_NEXT in borg/src/client/borg_client.grl.
 const LINK_NEXT: Readonly<Record<LinkState, readonly LinkState[]>> = {
   disconnected: ["dialing"],
   dialing: ["dialing", "handshaking", "backoff", "auth_blocked", "disconnected"],

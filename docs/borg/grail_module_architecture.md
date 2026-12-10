@@ -190,7 +190,7 @@ Grail's work-stealing scheduler (`lib/sched.grl`) hands its worker queue to a sp
   - `w4_cua_dictation`: `borg/src/tools/{cua,dictation}.grl`
   - `w4_extensions_capture`: `borg/src/tools/extensions.grl` + `borg/src/bin/capture_main.grl`
 - **Wave 1 (Completed & Verified Pre-Grail-0.4.0 Foundations):**
-  - All 10 native C11 libraries (`native/`), unified `libborg_client` over Cap'n Proto v2 (`native/borg_client/`), and 1-RTT QR first-contact pairing (`BORG_HS_FLAG_PAIRING`, `borg_client_new_pairing`, `borg_client_pair_relay_ticket`)
+  - Thin native C11 OS/library wrappers (`native/`), unified `libborg_client` ported to native Grail (`borg/src/client/`, C-ABI exported via `grail build --staticlib --release`), and 1-RTT QR first-contact pairing (`BORG_HS_FLAG_PAIRING`, `borg_client_new_pairing`, `borg_client_pair_relay_ticket`)
   - Official Cap'n Proto v2 schema + 5 zero-dep codecs (`proto/`), live-verified against `libcapnp` and Grail `0.4.0` `stage2`
   - Shared `@borg/client` (`packages/borg-client-ts/` with `NativeBorgClient` + live `libborg_client.so` FFI bridge), C++17 JSI TurboModule + iOS/Android bindings (`mobile/modules/borg-native-client/`), Expo Router New Arch mobile app (`mobile/`), persistent Python code-mode worker (`python/`), deterministic mock provider harness (`tools/mock_providers/`) (Borg v1→v2 migration runs natively via `borg migrate` / `rt_migrate.grl`)
 - **Wave 5 (TUI & CLI):**

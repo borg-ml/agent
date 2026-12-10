@@ -1,0 +1,128 @@
+module client_sqlite;
+
+extern "C" lib "sqlite3";
+
+pub const SQLITE_OK: i32 = 0;
+pub const SQLITE_READONLY: i32 = 8;
+pub const SQLITE_IOERR: i32 = 10;
+pub const SQLITE_FULL: i32 = 13;
+pub const SQLITE_CANTOPEN: i32 = 14;
+pub const SQLITE_NOLFS: i32 = 22;
+pub const SQLITE_ROW: i32 = 100;
+pub const SQLITE_DONE: i32 = 101;
+
+pub const SQLITE_OPEN_READWRITE: i32 = 2;
+pub const SQLITE_OPEN_CREATE: i32 = 4;
+pub const SQLITE_OPEN_NOMUTEX: i32 = 0x8000;
+pub const SQLITE_PREPARE_PERSISTENT: u32 = 1;
+
+pub const SQLITE_STATIC: u64 = 0;
+pub const SQLITE_TRANSIENT: u64 = 0xffffffffffffffff;
+
+pub const S_SESS_ENSURE: u64 = 0;
+pub const S_SESS_SEQ: u64 = 1;
+pub const S_SESS_SUB: u64 = 2;
+pub const S_SUMMARY_PUT: u64 = 3;
+pub const S_SESS_LIST: u64 = 4;
+pub const S_BLOCK_PUT: u64 = 5;
+pub const S_BLOCK_GET: u64 = 6;
+pub const S_BLOCK_DEL_ALL: u64 = 7;
+pub const S_BLOCK_LIST: u64 = 8;
+pub const S_OB_PUT: u64 = 9;
+pub const S_OB_NEXT: u64 = 10;
+pub const S_OB_CLAIM: u64 = 11;
+pub const S_OB_RELEASE: u64 = 12;
+pub const S_OB_DEL: u64 = 13;
+pub const S_OB_DROP: u64 = 14;
+pub const S_OB_COUNT: u64 = 15;
+pub const S_META_PUT: u64 = 16;
+pub const S_COUNT: u64 = 17;
+
+pub const SCHEMA_VERSION: i32 = 3;
+
+pub @c struct PtrOut {
+    pub val: u64
+}
+
+pub extern "C" lib "sqlite3" fn sqlite3_open_v2(filename: u64, pp_db: &mut PtrOut, flags: i32, z_vfs: u64) -> i32;
+pub extern "C" lib "sqlite3" as "sqlite3_open_v2" fn sqlite3_open_v2_cstr(filename: CStr, pp_db: &mut PtrOut, flags: i32, z_vfs: u64) -> i32;
+pub extern "C" lib "sqlite3" fn sqlite3_close(db: u64) -> i32;
+pub extern "C" lib "sqlite3" fn sqlite3_busy_timeout(db: u64, ms: i32) -> i32;
+pub extern "C" lib "sqlite3" fn sqlite3_exec(db: u64, sql: CStr, cb: u64, arg: u64, errmsg: u64) -> i32;
+pub extern "C" lib "sqlite3" fn sqlite3_errcode(db: u64) -> i32;
+pub extern "C" lib "sqlite3" fn sqlite3_changes(db: u64) -> i32;
+pub extern "C" lib "sqlite3" fn sqlite3_prepare_v2(db: u64, z_sql: CStr, n_byte: i32, pp_stmt: &mut PtrOut, pz_tail: u64) -> i32;
+pub extern "C" lib "sqlite3" fn sqlite3_prepare_v3(db: u64, z_sql: CStr, n_byte: i32, prep_flags: u32, pp_stmt: &mut PtrOut, pz_tail: u64) -> i32;
+pub extern "C" lib "sqlite3" fn sqlite3_finalize(stmt: u64) -> i32;
+pub extern "C" lib "sqlite3" fn sqlite3_reset(stmt: u64) -> i32;
+pub extern "C" lib "sqlite3" fn sqlite3_clear_bindings(stmt: u64) -> i32;
+pub extern "C" lib "sqlite3" fn sqlite3_step(stmt: u64) -> i32;
+pub extern "C" lib "sqlite3" fn sqlite3_bind_blob(stmt: u64, idx: i32, data: u64, n: i32, dtor: u64) -> i32;
+pub extern "C" lib "sqlite3" as "sqlite3_bind_blob" fn sqlite3_bind_blob_cptr(stmt: u64, idx: i32, data: CPtr, n: i32, dtor: u64) -> i32;
+pub extern "C" lib "sqlite3" fn sqlite3_bind_text(stmt: u64, idx: i32, data: u64, n: i32, dtor: u64) -> i32;
+pub extern "C" lib "sqlite3" as "sqlite3_bind_text" fn sqlite3_bind_text_cptr(stmt: u64, idx: i32, data: CPtr, n: i32, dtor: u64) -> i32;
+pub extern "C" lib "sqlite3" as "sqlite3_bind_text" fn sqlite3_bind_text_cstr(stmt: u64, idx: i32, data: CStr, n: i32, dtor: u64) -> i32;
+pub extern "C" lib "sqlite3" fn sqlite3_bind_int(stmt: u64, idx: i32, v: i32) -> i32;
+pub extern "C" lib "sqlite3" fn sqlite3_bind_int64(stmt: u64, idx: i32, v: i64) -> i32;
+pub extern "C" lib "sqlite3" fn sqlite3_bind_null(stmt: u64, idx: i32) -> i32;
+pub extern "C" lib "sqlite3" fn sqlite3_column_blob(stmt: u64, col: i32) -> u64;
+pub extern "C" lib "sqlite3" fn sqlite3_column_text(stmt: u64, col: i32) -> u64;
+pub extern "C" lib "sqlite3" fn sqlite3_column_bytes(stmt: u64, col: i32) -> i32;
+pub extern "C" lib "sqlite3" fn sqlite3_column_int(stmt: u64, col: i32) -> i32;
+pub extern "C" lib "sqlite3" fn sqlite3_column_int64(stmt: u64, col: i32) -> i64;
+
+pub fn sql_text(id: u64) -> CStr {
+    if id == S_SESS_ENSURE {
+        return unsafe { "INSERT OR IGNORE INTO sessions(session_id) VALUES(?1)\0".cstr() };
+    }
+    if id == S_SESS_SEQ {
+        return unsafe { "UPDATE sessions SET last_applied_seq=?2 WHERE session_id=?1\0".cstr() };
+    }
+    if id == S_SESS_SUB {
+        return unsafe { "UPDATE sessions SET subscribed=?2 WHERE session_id=?1\0".cstr() };
+    }
+    if id == S_SUMMARY_PUT {
+        return unsafe { "INSERT INTO sessions(session_id,updated_at_ms,state,unread,pending_approvals,archived,title,summary) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(session_id) DO UPDATE SET updated_at_ms=excluded.updated_at_ms,state=excluded.state,unread=excluded.unread,pending_approvals=excluded.pending_approvals,archived=excluded.archived,title=excluded.title,summary=excluded.summary WHERE excluded.updated_at_ms>=sessions.updated_at_ms\0".cstr() };
+    }
+    if id == S_SESS_LIST {
+        return unsafe { "SELECT session_id,last_applied_seq,updated_at_ms,subscribed,state,unread,pending_approvals,archived,summary FROM sessions ORDER BY updated_at_ms DESC, session_id\0".cstr() };
+    }
+    if id == S_BLOCK_PUT {
+        return unsafe { "INSERT INTO blocks(session_id,block_id,seq,block,created_ms) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_id,block_id) DO UPDATE SET seq=excluded.seq,block=excluded.block,created_ms=CASE WHEN excluded.created_ms>0 THEN excluded.created_ms ELSE blocks.created_ms END\0".cstr() };
+    }
+    if id == S_BLOCK_GET {
+        return unsafe { "SELECT block FROM blocks WHERE session_id=?1 AND block_id=?2\0".cstr() };
+    }
+    if id == S_BLOCK_DEL_ALL {
+        return unsafe { "DELETE FROM blocks WHERE session_id=?1\0".cstr() };
+    }
+    if id == S_BLOCK_LIST {
+        return unsafe { "SELECT block_id,seq,block,created_ms FROM blocks WHERE session_id=?1 ORDER BY block_id\0".cstr() };
+    }
+    if id == S_OB_PUT {
+        return unsafe { "INSERT OR IGNORE INTO outbox(cmd_id,kind,payload,created_ms,sent_gen) VALUES(?1,?2,?3,?4,?5)\0".cstr() };
+    }
+    if id == S_OB_NEXT {
+        return unsafe { "SELECT seq,kind,payload,sent_gen FROM outbox WHERE seq>?1 ORDER BY seq LIMIT 1\0".cstr() };
+    }
+    if id == S_OB_CLAIM {
+        return unsafe { "UPDATE outbox SET sent_gen=?2 WHERE seq=?1 AND sent_gen=?3\0".cstr() };
+    }
+    if id == S_OB_RELEASE {
+        return unsafe { "UPDATE outbox SET sent_gen=0 WHERE sent_gen=?1\0".cstr() };
+    }
+    if id == S_OB_DEL {
+        return unsafe { "DELETE FROM outbox WHERE cmd_id=?1\0".cstr() };
+    }
+    if id == S_OB_DROP {
+        return unsafe { "DELETE FROM outbox WHERE seq=?1\0".cstr() };
+    }
+    if id == S_OB_COUNT {
+        return unsafe { "SELECT sent_gen FROM outbox\0".cstr() };
+    }
+    return unsafe { "INSERT OR REPLACE INTO meta(k,v) VALUES(?1,?2)\0".cstr() };
+}
+
+pub fn schema_sql() -> CStr {
+    return unsafe { "CREATE TABLE IF NOT EXISTS sessions( session_id BLOB PRIMARY KEY NOT NULL, subscribed INTEGER NOT NULL DEFAULT 0, last_applied_seq INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL DEFAULT 0, state INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, pending_approvals INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, title TEXT, summary BLOB) WITHOUT ROWID;CREATE INDEX IF NOT EXISTS sessions_recent ON sessions(updated_at_ms DESC);CREATE TABLE IF NOT EXISTS blocks( session_id BLOB NOT NULL, block_id INTEGER NOT NULL, seq INTEGER NOT NULL, block BLOB NOT NULL, created_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(session_id, block_id)) WITHOUT ROWID;CREATE TABLE IF NOT EXISTS outbox( seq INTEGER PRIMARY KEY AUTOINCREMENT, cmd_id BLOB NOT NULL UNIQUE, kind INTEGER NOT NULL, payload BLOB NOT NULL, created_ms INTEGER NOT NULL, sent_gen INTEGER NOT NULL DEFAULT 0);CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY NOT NULL, v BLOB) WITHOUT ROWID;PRAGMA user_version=3;\0".cstr() };
+}
