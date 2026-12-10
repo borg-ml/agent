@@ -154,7 +154,6 @@ pub struct AgentInfo {
 
 pub struct SubagentSupervisor {
     store: u64,
-    pub max_active: u64,
     pub cwd: string,
     pub provider: string,
     pub model: string,
@@ -179,8 +178,8 @@ fn depth_of(path: &[u8]) -> u64 {
 
 impl SubagentSupervisor {
     // Registers (and persists) the `/root` session.
-    pub fn new(store: u64, root: borg_types::SessionId, cwd: &str, provider: &str, model: &str, max_active: u64) -> borg_types::BorgError!SubagentSupervisor {
-        mut sup := SubagentSupervisor { store: store, max_active: max_active, cwd: cwd.to_string(), provider: provider.to_string(), model: model.to_string(), director: root, director_epoch: 0, nodes: AgentNode[] };
+    pub fn new(store: u64, root: borg_types::SessionId, cwd: &str, provider: &str, model: &str) -> borg_types::BorgError!SubagentSupervisor {
+        mut sup := SubagentSupervisor { store: store, cwd: cwd.to_string(), provider: provider.to_string(), model: model.to_string(), director: root, director_epoch: 0, nodes: AgentNode[] };
         sup.persist_session(&root, None, ROOT_PATH.bytes())?;
         sup.nodes.push(AgentNode { session: root, parent: None, path: ROOT_PATH.to_string(), phase: .IdleReady });
         sup.persist_phase(0)?;
@@ -188,8 +187,8 @@ impl SubagentSupervisor {
     }
 
     // Restores a persisted `/root` node into memory without rewriting SQLite.
-    pub fn restore_root(store: u64, root: borg_types::SessionId, cwd: &str, provider: &str, model: &str, max_active: u64, phase: borg_state_machines::SubagentPhase) -> SubagentSupervisor {
-        mut sup := SubagentSupervisor { store: store, max_active: max_active, cwd: cwd.to_string(), provider: provider.to_string(), model: model.to_string(), director: root, director_epoch: 0, nodes: AgentNode[] };
+    pub fn restore_root(store: u64, root: borg_types::SessionId, cwd: &str, provider: &str, model: &str, phase: borg_state_machines::SubagentPhase) -> SubagentSupervisor {
+        mut sup := SubagentSupervisor { store: store, cwd: cwd.to_string(), provider: provider.to_string(), model: model.to_string(), director: root, director_epoch: 0, nodes: AgentNode[] };
         sup.nodes.push(AgentNode { session: root, parent: None, path: ROOT_PATH.to_string(), phase: phase });
         sup
     }
@@ -293,21 +292,6 @@ impl SubagentSupervisor {
         clone_phase(&self.nodes[i].phase)
     }
 
-    // Live subagents (every non-root node that has not exited).
-    pub fn active_count(&self) -> u64 {
-        mut n: u64 = 0;
-        for i, node in &self.nodes {
-            if i == 0 {
-                continue;
-            }
-            match &node.phase {
-                .Exited(_) => {},
-                _ => { n += 1; }
-            }
-        }
-        n
-    }
-
     // Whether any node in this team is starting, running, parked on watchers, awaiting approval
     // or stopping (i.e. anything other than IdleReady or Exited).
     pub fn has_running_work(&self) -> bool {
@@ -340,9 +324,6 @@ impl SubagentSupervisor {
         // A session already in the tree would alias two nodes (or close a cycle).
         if self.index_of_session(&session) != None {
             return err(.Conflict, &path, "session is already part of the tree");
-        }
-        if self.active_count() >= self.max_active {
-            return err(.Conflict, &path, "max active subagents reached");
         }
         parent := self.nodes[parent_index].session;
         self.persist_session(&session, Some(parent), path.bytes())?;

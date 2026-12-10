@@ -770,8 +770,8 @@ impl PromptProjector {
         e.buf
     }
 
-    // Rebuilds a projector from `encode_snapshot` bytes; the prefix must be the one it was taken
-    // under (a different prefix would silently invalidate every cached turn).
+    // Rebuilds history from the snapshot under the current prefix. A changed prefix can miss
+    // the provider cache, but must not discard the conversation.
     pub fn decode_snapshot(prefix: StaticPrefix, max_tool_output_bytes: u64, data: &[u8]) -> borg_types::BorgError!PromptProjector {
         mut d := Dec::new(data);
         magic := d.u32() ?? return corrupt("context snapshot");
@@ -779,10 +779,8 @@ impl PromptProjector {
         if magic != SNAPSHOT_MAGIC || version != SNAPSHOT_VERSION {
             return corrupt("context snapshot");
         }
-        fp := d.text() ?? return corrupt("context snapshot");
-        if fp != prefix.fingerprint() {
-            return borg_types::BorgError::about(.Conflict, "context snapshot", "static prefix fingerprint changed");
-        }
+        // Read the stored fingerprint for snapshot format compatibility.
+        _ := d.text() ?? return corrupt("context snapshot");
         compacted := d.u64() ?? return corrupt("context snapshot");
         last := d.u64() ?? return corrupt("context snapshot");
         n := d.u32() ?? return corrupt("context snapshot");

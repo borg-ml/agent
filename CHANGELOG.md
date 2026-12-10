@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.25.5)
 
+- Removed the fixed 16-subagent limit per team.
+- Preserved saved model history when the static prompt prefix changes across a restart.
+
 - Restored `borg update`, `borg update --check`, and `borg update --force` for verified GitHub release installs and local daemon handoff.
 
 - Fixed image attachments appearing blank in Ghostty and other Kitty-graphics terminals: the message background no longer covers the image.

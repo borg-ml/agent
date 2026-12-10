@@ -1816,7 +1816,6 @@ fn load_file_config(cfg: &DaemonConfig) -> DaemonError!FileConfig {
 
 // ---- extensions --------------------------------------------------------------------------------
 
-const MAX_SUBAGENTS: u64 = 16;
 
 struct ExtPackage {
     id: string,
@@ -3052,7 +3051,6 @@ impl Daemon {
                 &self.sessions[idx].cwd,
                 &self.sessions[idx].provider,
                 &self.sessions[idx].model,
-                MAX_SUBAGENTS,
                 phase
             );
             self.subs.push(sup);
@@ -11731,7 +11729,7 @@ impl Daemon {
         }
         self.validate_subagent_model(&prov, &mdl)?;
         if self.team_of(&sid) == None {
-            sup := match rt_subagents::SubagentSupervisor::new(self.ctx_store, sid, &cwd, &self.sessions[si].provider, &self.sessions[si].model, MAX_SUBAGENTS) {
+            sup := match rt_subagents::SubagentSupervisor::new(self.ctx_store, sid, &cwd, &self.sessions[si].provider, &self.sessions[si].model) {
                 s: rt_subagents::SubagentSupervisor => s,
                 e: BorgError => {
                     return berr("team", &e);
@@ -11746,9 +11744,6 @@ impl Daemon {
         path := f"{parent_path}/{name.text()}";
         if self.subs[ti].session_of(&path) != None {
             return derr(f"{path} already exists".bytes());
-        }
-        if self.subs[ti].active_count() >= self.subs[ti].max_active {
-            return derr(b"max active subagents reached");
         }
         raw := new_uuid();
         ci := self.create_session(&raw, cwd.bytes(), name, &prov, &mdl)?;

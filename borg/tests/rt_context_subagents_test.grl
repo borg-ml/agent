@@ -368,10 +368,8 @@ fn compaction(t: &mut Tally, dir: &str) {
     check(t, back.compacted_through_seq == 9 && back.last_seq == commit.event_seq + 1, "restore: compaction boundary and head");
     check(t, back.history[0].role == .CompactionSummary, "restore: summary entry first");
     other := rt_context::StaticPrefix::new("A different system prompt", "", rt_context::ToolSchema[]);
-    match rt_context::PromptProjector::restore(st2, &sid, other, 4096) {
-        _p: rt_context::PromptProjector => { check(t, false, "restore: prefix mismatch refused"); },
-        e: borg_types::BorgError => { check(t, e.kind == .Conflict, "restore: prefix mismatch refused"); }
-    }
+    changed := rt_context::PromptProjector::restore(st2, &sid, other, 4096)!;
+    check(t, (changed.prefix.bytes() != back.prefix.bytes()) && (changed.history_bytes() == back.history_bytes()) && (changed.last_seq == back.last_seq), "restore: a changed static prefix preserves saved history and replay");
     close_store(st2);
 
     frame := rt_context::encode_compaction_block(&session, 7, commit.event_seq, 3, "Summary: listed files, answered two questions.")!;
@@ -395,7 +393,7 @@ fn find_reason(ns: &rt_subagents::WakeupNotification[], reason: rt_subagents::Wa
 fn supervisor(t: &mut Tally, dir: &str) {
     st := open_store(dir);
     root := new_session();
-    mut sup := rt_subagents::SubagentSupervisor::new(st, root, "/tmp", "claude", "opus", 3)!;
+    mut sup := rt_subagents::SubagentSupervisor::new(st, root, "/tmp", "claude", "opus")!;
     sa := new_session();
     ssub := new_session();
     sb := new_session();
@@ -407,10 +405,6 @@ fn supervisor(t: &mut Tally, dir: &str) {
     check(t, failed(sup.spawn("/root/zz", "x", new_session())), "tree: unknown parent refused");
     check(t, failed(sup.spawn("/root/b", "again", sa)), "tree: session reuse (cycle) refused");
     check(t, failed(sup.spawn("root/b", "x", new_session())), "tree: malformed path refused");
-    match sup.spawn("/root", "c", new_session()) {
-        _p: string => { check(t, false, "tree: concurrency cap"); },
-        e: borg_types::BorgError => { check(t, e.kind == .Conflict && sup.active_count() == 3, "tree: concurrency cap"); }
-    }
     stored := stored_session(st, &ssub)!;
     check(t, stored.team_path == "/root/a/sub" && stored.parent == sa.uuid.format() && stored.phase == "idle", "store: nested session persisted");
     check(t, sup.list_agents(None).len() == 4 && sup.list_agents(Some("/root/a".to_string())).len() == 2, "list_agents: prefix filter");
@@ -461,10 +455,9 @@ fn supervisor(t: &mut Tally, dir: &str) {
     }
     check(t, exits.len() == 1 && exits[0].reason == .ChildExited && has_session(&exits[0].subject, ssub), "wait_agent: wakes on child Exited");
     check(t, sup.phase_of("/root/a/sub")!.tag() == 6 && stored_session(st, &sa)!.phase == "closed", "kill: exited and persisted closed");
-    check(t, sup.active_count() == 1, "kill: frees concurrency slots");
     check(t, failed(sup.spawn("/root/a", "late", new_session())), "kill: exited parent takes no children");
     sc := new_session();
-    check(t, sup.spawn("/root", "c", sc)! == "/root/c", "tree: spawn after cap freed");
+    check(t, sup.spawn("/root", "c", sc)! == "/root/c", "tree: spawn another child after subtree exits");
 
     // wait_agent wakes on a wake=true team message, not wake=false.
     mut bus := rt_subagents::TeamBus::new(st);

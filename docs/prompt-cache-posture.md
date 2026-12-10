@@ -51,7 +51,7 @@ subscription allowance.
 
 ## Invariants
 
-- **Append-only conversation.** Runtime context that varies between turns
+- **Append-only during ordinary continuation.** Runtime context that varies between turns
   (skills and MCP availability, harness state, provider usage status) trails the
   prompt as `native_prompt_context`. It is durable conversation content, replayed
   where it was sent, so turn N+1's request extends turn N's byte for byte. Each
@@ -76,11 +76,13 @@ subscription allowance.
   between hoisted system parts and between instruction blocks). No timestamp,
   counter or randomness reaches the prompt. Tool definitions are sorted before
   the request.
-- **Cheapest reduction first.** Micro-compaction clears old tool results in the
-  replayed view before any summary rewrites history. Cleared tool IDs are durable
-  and fork-inheritable, so a new turn or process reconstructs the same view while
-  the original transcript remains available. Manual and between-turn compaction
-  likewise recover the previous system/tools/cache key from `native_request_prefix`.
+- **Micro-compaction trades cache reuse for space.** It replaces old tool
+  outputs in the model-visible history before resorting to a summary. The
+  unchanged prefix can still hit, but a provider cannot reuse cached tokens
+  from the first changed output onward on the first replay of the shorter
+  request. A stable cache key does not prevent this. Cleared call IDs are
+  journaled and the original transcript remains available. Restoring a snapshot
+  under a different system/tool prefix still preserves its message history.
 
 ## Usage and verification
 
