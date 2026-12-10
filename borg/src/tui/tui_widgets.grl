@@ -522,6 +522,12 @@ pub struct RunUi {
     pub follow: bool
 }
 
+// An inner same-type action group's explicit expansion override, keyed by its first block id.
+pub struct ActionGroupUi {
+    pub block_id: u64,
+    pub expanded: bool
+}
+
 // Per-segment metadata for incremental transcript rendering.
 pub struct RenderSegCache {
     pub first_block_id: u64,
@@ -584,10 +590,12 @@ pub struct Model {
     pub entry_running: bool[],
     pub sel_ranges: tui_select::SelectionRowRange[],
     pub run_views: RunUi[],
-    // Hovered transcript entry / link id / run (first entry), NO_INDEX or 0 for none.
+    pub action_group_views: ActionGroupUi[],
+    // Hovered transcript entry / link id / run / inner action group, NO_INDEX or 0 for none.
     pub hovered_entry: u64,
     pub hovered_link: u32,
     pub hovered_run: u64,
+    pub hovered_action_group: u64,
     // First transcript row and first composer line on screen, as last drawn.
     pub first_visible: u64,
     pub composer_first: u64,
@@ -704,9 +712,11 @@ impl Model {
             entry_running: bool[],
             sel_ranges: tui_select::SelectionRowRange[],
             run_views: RunUi[],
+            action_group_views: ActionGroupUi[],
             hovered_entry: tui_render::NO_INDEX,
             hovered_link: 0,
             hovered_run: tui_render::NO_INDEX,
+            hovered_action_group: tui_render::NO_INDEX,
             first_visible: 0,
             composer_first: 0,
             image_slots: ImageSlot[],
@@ -1410,6 +1420,7 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
         }
     }
     mut v := tui_render::ToolCallView::new(&name, &detail, &lang, &body);
+    v.source = if it.kind == .Diff { "diff".bytes().copy() } else { strip_borg_mcp_prefix(&it.label).to_lower() };
     v.outcome = outcome;
     v.kind = tool_kind(&it.label);
     v.output = output;
@@ -1651,7 +1662,8 @@ struct SegPlan {
     has_run_view: bool,
     run_expanded: bool,
     run_scroll: u64,
-    run_follow: bool
+    run_follow: bool,
+    action_groups: tui_render::ActionGroupView[]
 }
 
 fn find_old_segment(old_segs: &RenderSegCache[], first_block_id: u64, key: u64, hint: u64) -> u64? {
@@ -1680,6 +1692,9 @@ fn render_plan_segment(m: &Model, dst: &mut tui_render::RenderedTranscript, next
     if p.has_run_view {
         opts.runs.push(tui_render::RunView { start: 0, expanded: p.run_expanded, scroll: p.run_scroll, follow: p.run_follow });
     }
+    for ag in &p.action_groups {
+        opts.action_groups.push(tui_render::ActionGroupView { start: ag.start, expanded: ag.expanded });
+    }
     return tui_render::append_segment(dst, next_link, &seg_entries, p.seg_start, &opts);
 }
 
@@ -1689,6 +1704,11 @@ fn rebuild_transcript_indices(m: &mut Model) {
     for r in &m.rendered.runs {
         if r.running {
             m.running_rows.push(r.header_row);
+        }
+        for g in &r.groups {
+            if g.running {
+                m.running_rows.push(g.header_row);
+            }
         }
     }
     m.image_rows.clear();
@@ -1789,6 +1809,9 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
     for r in &m.run_views {
         h = mix(mix(mix(mix(h, r.block_id), r.scroll), flag(r.expanded)), flag(r.follow));
     }
+    for ag in &m.action_group_views {
+        h = mix(mix(h, ag.block_id), flag(ag.expanded));
+    }
     can_resp := can_show_responding(m);
     v := &m.settings.values;
     h = mix_bytes(mix_bytes(h, &v.user_label), &v.assistant_label);
@@ -1882,6 +1905,7 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
         mut rv_exp := false;
         mut rv_scroll: u64 = 0;
         mut rv_follow := false;
+        mut seg_ags := tui_render::ActionGroupView[];
         if operation && (ej - ei >= 2) {
             mut found := false;
             for r in &m.run_views {
@@ -1904,6 +1928,17 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
                     rv_follow = true;
                 }
             }
+            if m.action_group_views.len() != 0 {
+                for k in ei..ej {
+                    bid := m.items[items[k]].block_id;
+                    for ag in &m.action_group_views {
+                        if ag.block_id == bid {
+                            seg_ags.push(tui_render::ActionGroupView { start: k - ei, expanded: ag.expanded });
+                            sk = mix(mix(sk, k - ei), flag(ag.expanded));
+                        }
+                    }
+                }
+            }
             sk = mix(mix(sk, rvh), flag(auto));
             sk = mix(mix(mix(mix(sk, flag(has_rv)), flag(rv_exp)), rv_scroll), flag(rv_follow));
         }
@@ -1915,7 +1950,8 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
             has_run_view: has_rv,
             run_expanded: rv_exp,
             run_scroll: rv_scroll,
-            run_follow: rv_follow
+            run_follow: rv_follow,
+            action_groups: seg_ags
         });
         ei = ej;
     }
@@ -2600,7 +2636,7 @@ fn draw_transcript_band(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tu
             }
         }
     }
-    // A hovered run header lifts like OG's.
+    // A hovered run header or inner action-group header lifts like OG's.
     if m.hovered_run != tui_render::NO_INDEX {
         for run in &m.rendered.runs {
             if run.header_row >= first + h {
@@ -2608,6 +2644,18 @@ fn draw_transcript_band(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tu
             }
             if (run.start_entry == m.hovered_run) && (run.header_row >= first) {
                 paint_row_bg(grid, lay.x0, lay.transcript_y + (run.header_row - first).u16(), lay.w, tui_term::MESSAGE_HOVER_BG);
+            }
+        }
+    }
+    if m.hovered_action_group != tui_render::NO_INDEX {
+        for run in &m.rendered.runs {
+            if run.content_start >= first + h {
+                break;
+            }
+            for g in &run.groups {
+                if (g.start_entry == m.hovered_action_group) && (g.header_row >= first) && (g.header_row < first + h) {
+                    paint_row_bg(grid, lay.x0, lay.transcript_y + (g.header_row - first).u16(), lay.w, tui_term::MESSAGE_HOVER_BG);
+                }
             }
         }
     }
@@ -2699,6 +2747,11 @@ fn push_transcript_hits(m: &Model, s: &mut tui_state::TuiState) {
         }
         if run.header_row >= first {
             s.viewport.push_hit(tui_state::Rect { x: lay.x0, y: lay.transcript_y + (run.header_row - first).u16(), w: lay.text_w, h: 1 }, .RunHeader(run.start_entry));
+        }
+        for g in &run.groups {
+            if (g.header_row >= first) && (g.header_row < first + h) {
+                s.viewport.push_hit(tui_state::Rect { x: lay.x0, y: lay.transcript_y + (g.header_row - first).u16(), w: lay.text_w, h: 1 }, .ActionGroupHeader(g.start_entry));
+            }
         }
     }
     for l in &m.rendered.links {

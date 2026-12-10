@@ -394,6 +394,56 @@ fn accordion(st: &mut Stats) {
     lo.animate = false;
     still := tui_render::render_transcript(&live, &lo);
     check(st, "pulse restyles text but not the gutter", (lr.lines[0].spans.len() > still.lines[0].spans.len()) && (lr.lines[0].spans[0].text == still.lines[0].spans[0].text) && (lr.lines[0].plain() == still.lines[0].plain()));
+
+    // Legacy inner action grouping: consecutive same-type actions fold at 5+ (even while live)
+    // or once a different action follows (unless live); <5 at the end stays open; explicit toggle overrides.
+    mut grouped := tui_render::RenderEntry[];
+    for k in 5 {
+        mut th := tui_render::RenderEntry::new(.Thinking, "thought");
+        th.started_ms = 1000 + k * 1000;
+        th.ended_ms = 2000 + k * 1000;
+        grouped.push(th);
+    }
+    grouped.push(tool("Run", "cmd1", "command", "", 6000, 7000));
+    grouped.push(tool("Run", "cmd2", "command", "", 7000, 9000));
+    grouped.push(tool("Read", "a.rs", "rs", "", 9000, 10000));
+    grouped.push(tool("Read", "b.rs", "rs", "", 10000, 11000));
+    mut go := tui_render::RenderOptions::new(90);
+    go.viewport_h = 15;
+    go.animate = false;
+    go.runs.push(tui_render::RunView { start: 0, expanded: true, scroll: 0, follow: true });
+    gr := tui_render::render_transcript(&grouped, &go);
+    grun := &gr.runs[0];
+    check(st, "inner action groups fold 5+ and preceded runs while keeping trailing <5 open",
+        (grun.groups.len() == 3) &&
+        !grun.groups[0].expanded && (grun.groups[0].start_entry == 0) && (grun.groups[0].end_entry == 5) &&
+        !grun.groups[1].expanded && (grun.groups[1].start_entry == 5) && (grun.groups[1].end_entry == 7) &&
+        grun.groups[2].expanded && (grun.groups[2].start_entry == 7) && (grun.groups[2].end_entry == 9) &&
+        has(&gr.lines[grun.groups[0].header_row].plain(), "│ ▸ Reasoned (5)") &&
+        gr.lines[grun.groups[0].header_row].plain().ends_with("5s ") &&
+        has(&gr.lines[grun.groups[1].header_row].plain(), "│ ▸ Ran (2)") &&
+        gr.lines[grun.groups[1].header_row].plain().ends_with("3s ") &&
+        has(&gr.lines[grun.groups[2].header_row].plain(), "│ ▾ Read (2)") &&
+        has(&gr.lines[grun.groups[2].header_row + 1].plain(), "│   ≡ Read       a.rs"));
+
+    // A 5+ group stays collapsed by default even when a live call joins it.
+    grouped[4].running = true;
+    grouped[4].ended_ms = 0;
+    go.now_ms = 12000;
+    gr_live5 := tui_render::render_transcript(&grouped, &go);
+    check(st, "5+ inner group stays folded when live and uses progressive label",
+        !gr_live5.runs[0].groups[0].expanded && gr_live5.runs[0].groups[0].running &&
+        has(&gr_live5.lines[gr_live5.runs[0].groups[0].header_row].plain(), "│ ▸ Reasoning (5)"));
+
+    // Explicit ActionGroupView overrides default folding.
+    go.action_groups.push(tui_render::ActionGroupView { start: 5, expanded: true });
+    go.action_groups.push(tui_render::ActionGroupView { start: 7, expanded: false });
+    gr_ov := tui_render::render_transcript(&grouped, &go);
+    check(st, "explicit ActionGroupView toggles inner groups independently",
+        gr_ov.runs[0].groups[1].expanded && !gr_ov.runs[0].groups[2].expanded &&
+        has(&gr_ov.lines[gr_ov.runs[0].groups[1].header_row].plain(), "│ ▾ Ran (2)") &&
+        has(&gr_ov.lines[gr_ov.runs[0].groups[1].header_row + 1].plain(), "│   › Ran        cmd1") &&
+        has(&gr_ov.lines[gr_ov.runs[0].groups[2].header_row].plain(), "│ ▸ Read (2)"));
 }
 
 fn cards(st: &mut Stats) {

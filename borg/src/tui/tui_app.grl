@@ -1875,6 +1875,7 @@ pub struct SavedThread {
     pub items: tui_widgets::Item[],
     pub checkpoints: u64[],
     pub run_views: tui_widgets::RunUi[],
+    pub action_group_views: tui_widgets::ActionGroupUi[],
     pub older_blocks: CachedBlock[],
     pub loaded_history_cap: u64,
     pub turn_id: u64,
@@ -2872,6 +2873,7 @@ impl AppController {
         self.model.items.clear();
         self.model.checkpoints.clear();
         self.model.run_views.clear();
+        self.model.action_group_views.clear();
         self.model.focused_tool_idx = None;
         self.model.focused_tool_bid = 0;
         self.older_blocks.clear();
@@ -2928,6 +2930,7 @@ impl AppController {
             items: self.model.items.replace(tui_widgets::Item[]),
             checkpoints: self.model.checkpoints.replace(u64[]),
             run_views: self.model.run_views.replace(tui_widgets::RunUi[]),
+            action_group_views: self.model.action_group_views.replace(tui_widgets::ActionGroupUi[]),
             older_blocks: self.older_blocks.replace(CachedBlock[]),
             loaded_history_cap: self.loaded_history_cap,
             turn_id: self.turn_id,
@@ -2981,6 +2984,7 @@ impl AppController {
         self.model.items = snap.items;
         self.model.checkpoints = snap.checkpoints;
         self.model.run_views = snap.run_views;
+        self.model.action_group_views = snap.action_group_views;
         self.older_blocks = snap.older_blocks;
         self.loaded_history_cap = snap.loaded_history_cap;
         self.turn_id = snap.turn_id;
@@ -3161,16 +3165,17 @@ impl AppController {
     }
 
     fn clear_background_hover(&mut self) {
-        if (self.model.hovered_entry != tui_render::NO_INDEX) || (self.model.hovered_link != 0) || (self.model.hovered_run != tui_render::NO_INDEX) || self.model.scrollbar_hover {
+        if (self.model.hovered_entry != tui_render::NO_INDEX) || (self.model.hovered_link != 0) || (self.model.hovered_run != tui_render::NO_INDEX) || (self.model.hovered_action_group != tui_render::NO_INDEX) || self.model.scrollbar_hover {
             self.model.hovered_entry = tui_render::NO_INDEX;
             self.model.hovered_link = 0;
             self.model.hovered_run = tui_render::NO_INDEX;
+            self.model.hovered_action_group = tui_render::NO_INDEX;
             self.model.scrollbar_hover = false;
             self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
         }
         prev := self.state.hover;
         is_bg := match prev {
-            .Entry(_) | .Link(_) | .RunHeader(_) | .Scrollbar | .StatusItem(_) | .Hint(_) | .Dictation | .PendingHeader => true,
+            .Entry(_) | .Link(_) | .RunHeader(_) | .ActionGroupHeader(_) | .Scrollbar | .StatusItem(_) | .Hint(_) | .Dictation | .PendingHeader => true,
             _ => false
         };
         if is_bg {
@@ -3221,10 +3226,11 @@ impl AppController {
         self.model.team_rows = tui_widgets::build_visible_team_rows(&self.model);
         self.model.team_hover_row = tui_render::NO_INDEX;
         self.model.team_selected = tui_render::NO_INDEX;
-        if (self.model.hovered_entry != tui_render::NO_INDEX) || (self.model.hovered_link != 0) || (self.model.hovered_run != tui_render::NO_INDEX) || self.model.scrollbar_hover {
+        if (self.model.hovered_entry != tui_render::NO_INDEX) || (self.model.hovered_link != 0) || (self.model.hovered_run != tui_render::NO_INDEX) || (self.model.hovered_action_group != tui_render::NO_INDEX) || self.model.scrollbar_hover {
             self.model.hovered_entry = tui_render::NO_INDEX;
             self.model.hovered_link = 0;
             self.model.hovered_run = tui_render::NO_INDEX;
+            self.model.hovered_action_group = tui_render::NO_INDEX;
             self.model.scrollbar_hover = false;
             self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
         }
@@ -3824,6 +3830,7 @@ impl AppController {
             self.model.render_key = 0;
             self.model.checkpoints.clear();
             self.model.run_views.clear();
+            self.model.action_group_views.clear();
             self.model.find = None;
             self.state.viewport.selection = None;
             self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
@@ -5888,8 +5895,12 @@ impl AppController {
         self.edited(if replaced { tui_state::EditKind::Discrete } else { tui_state::EditKind::of_char(c) });
     }
 
-    // Ctrl+O: expands or collapses the hovered entry, else the newest expandable one.
+    // Ctrl+O: expands or collapses the hovered group or entry, else the newest expandable one.
     fn toggle_focus_entry(&mut self) {
+        if self.model.hovered_action_group != tui_render::NO_INDEX {
+            self.toggle_action_group(self.model.hovered_action_group);
+            return;
+        }
         match self.model.item_of(self.model.hovered_entry) {
             Some(i) => {
                 self.toggle_item(i);
@@ -7447,13 +7458,14 @@ impl AppController {
                     None => {}
                 }
                 self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
-            } else if (self.model.hovered_entry != tui_render::NO_INDEX) || (self.model.hovered_link != 0) || (self.model.hovered_run != tui_render::NO_INDEX) {
+            } else if (self.model.hovered_entry != tui_render::NO_INDEX) || (self.model.hovered_link != 0) || (self.model.hovered_run != tui_render::NO_INDEX) || (self.model.hovered_action_group != tui_render::NO_INDEX) {
                 was_link := self.model.hovered_link != 0;
                 self.model.hovered_entry = tui_render::NO_INDEX;
                 self.model.hovered_link = 0;
                 self.model.hovered_run = tui_render::NO_INDEX;
+                self.model.hovered_action_group = tui_render::NO_INDEX;
                 match self.state.hover {
-                    .Entry(_) | .Link(_) | .RunHeader(_) => { self.state.hover = .None; },
+                    .Entry(_) | .Link(_) | .RunHeader(_) | .ActionGroupHeader(_) => { self.state.hover = .None; },
                     _ => {}
                 }
                 _ := was_link;
@@ -7467,6 +7479,7 @@ impl AppController {
         mut entry := tui_render::NO_INDEX;
         mut link: u32 = 0;
         mut run := tui_render::NO_INDEX;
+        mut action_group := tui_render::NO_INDEX;
         mut team_row := tui_render::NO_INDEX;
         mut watch_row := tui_render::NO_INDEX;
         mut shell_row := tui_render::NO_INDEX;
@@ -7476,6 +7489,7 @@ impl AppController {
             .Entry(e) => { entry = e; },
             .Link(id) => { link = id; },
             .RunHeader(a) => { run = a; },
+            .ActionGroupHeader(a) => { action_group = a; },
             .TeamRow(r) => { team_row = r.u64(); },
             .WatchRow(r) => { watch_row = r.u64(); },
             .ShellRow(r) => { shell_row = r.u64(); },
@@ -7488,10 +7502,11 @@ impl AppController {
             },
             _ => {}
         }
-        if (entry != self.model.hovered_entry) || (link != self.model.hovered_link) || (run != self.model.hovered_run) {
+        if (entry != self.model.hovered_entry) || (link != self.model.hovered_link) || (run != self.model.hovered_run) || (action_group != self.model.hovered_action_group) {
             self.model.hovered_entry = entry;
             self.model.hovered_link = link;
             self.model.hovered_run = run;
+            self.model.hovered_action_group = action_group;
             self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
         }
         if (team_row != self.model.team_hover_row) || (watch_row != self.model.watch_hover_row) || (shell_row != self.model.shell_hover_row) {
@@ -7745,6 +7760,7 @@ impl AppController {
                     target := self.foreground_tool_in_run(a) ?? a;
                     self.open_entry_actions(target);
                 },
+                .ActionGroupHeader(a) => { self.open_entry_actions(a); },
                 .StatusItem(k) => {
                     if tui_widgets::pill_kind(k) == .Goal {
                         self.goal_command("clear");
@@ -8051,6 +8067,7 @@ impl AppController {
         match self.state.viewport.hit_test(x, y) {
             .Link(id) => { self.open_link(id); },
             .RunHeader(a) => { self.toggle_run(a); },
+            .ActionGroupHeader(a) => { self.toggle_action_group(a); },
             .Entry(e) => {
                 match self.model.item_of(e) {
                     Some(i) => {
@@ -8169,6 +8186,33 @@ impl AppController {
         }
         if !found {
             self.model.run_views.push(tui_widgets::RunUi { block_id: bid, expanded: !open, scroll: 0, follow: true });
+        }
+        self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+    }
+
+    // Opens or closes the inner same-type action group starting at entry `start`.
+    fn toggle_action_group(&mut self, start: u64) {
+        let Some(i) = self.model.item_of(start) else {
+            return;
+        };
+        bid := self.model.items[i].block_id;
+        mut open := false;
+        for r in &self.model.rendered.runs {
+            for g in &r.groups {
+                if g.start_entry == start {
+                    open = g.expanded;
+                }
+            }
+        }
+        mut found := false;
+        for k in self.model.action_group_views.len() {
+            if self.model.action_group_views[k].block_id == bid {
+                self.model.action_group_views[k].expanded = !open;
+                found = true;
+            }
+        }
+        if !found {
+            self.model.action_group_views.push(tui_widgets::ActionGroupUi { block_id: bid, expanded: !open });
         }
         self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
     }

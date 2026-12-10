@@ -899,6 +899,8 @@ pub enum HoverTarget {
     Entry(u64),
     // A tool-run accordion header (the run's first entry).
     RunHeader(u64),
+    // An inner same-type action group header (the group's first entry).
+    ActionGroupHeader(u64),
     Scrollbar,
     // The composer's text area and its microphone button.
     Composer,

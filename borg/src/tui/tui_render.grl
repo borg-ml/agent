@@ -69,6 +69,7 @@ pub enum RenderEntryKind: u8 {
 // `diagnostic`, `reasoning`, or a source language / file extension for a file read.
 pub struct ToolCallView {
     pub name: u8[],
+    pub source: u8[],
     pub detail: u8[],
     pub outcome: u8[],
     pub lang: u8[],
@@ -94,7 +95,7 @@ pub const TOOL_KIND_PEER: u8 = 3;
 
 impl ToolCallView {
     pub fn new(name: &[u8], detail: &[u8], lang: &[u8], body: &[u8]) -> ToolCallView {
-        return ToolCallView { name: name.copy(), detail: detail.copy(), outcome: u8[], lang: lang.copy(), body: body.copy(), output: u8[], status: TOOL_SUCCEEDED, started_ms: 0, ended_ms: 0, expanded: false, preview: true, kind: TOOL_KIND_PLAIN, focused: false, output_first: false };
+        return ToolCallView { name: name.copy(), source: u8[], detail: detail.copy(), outcome: u8[], lang: lang.copy(), body: body.copy(), output: u8[], status: TOOL_SUCCEEDED, started_ms: 0, ended_ms: 0, expanded: false, preview: true, kind: TOOL_KIND_PLAIN, focused: false, output_first: false };
     }
 }
 
@@ -146,6 +147,12 @@ pub struct RunView {
     pub follow: bool
 }
 
+// Explicit expansion override for an inner same-type action group, keyed by its first entry index.
+pub struct ActionGroupView {
+    pub start: u64,
+    pub expanded: bool
+}
+
 pub struct RenderOptions {
     pub width: u64,
     pub now_ms: u64,
@@ -156,12 +163,13 @@ pub struct RenderOptions {
     pub animate: bool,
     // Height of an expanded run's nested viewport, clamped to 3..15.
     pub viewport_h: u64,
-    pub runs: RunView[]
+    pub runs: RunView[],
+    pub action_groups: ActionGroupView[]
 }
 
 impl RenderOptions {
     pub fn new(width: u64) -> RenderOptions {
-        return RenderOptions { width: width, now_ms: 0, hovered_entry: NO_INDEX, hovered_link: 0, pulse_phase_ms: 0, animate: true, viewport_h: 6, runs: RunView[] };
+        return RenderOptions { width: width, now_ms: 0, hovered_entry: NO_INDEX, hovered_link: 0, pulse_phase_ms: 0, animate: true, viewport_h: 6, runs: RunView[], action_groups: ActionGroupView[] };
     }
 }
 
@@ -181,7 +189,17 @@ pub struct RowRange {
     pub end: u64
 }
 
-// A tool run in output rows. `tools` are the visible per-tool header rows (click to expand).
+// One visible inner same-type action group header inside an expanded tool run.
+pub struct ActionGroupRange {
+    pub start_entry: u64,
+    pub end_entry: u64,
+    pub header_row: u64,
+    pub expanded: bool,
+    pub running: bool
+}
+
+// A tool run in output rows. `tools` are the visible per-tool header rows (click to expand),
+// and `groups` are the visible inner same-type action group header rows.
 pub struct ToolRunRange {
     pub start_entry: u64,
     pub end_entry: u64,
@@ -193,7 +211,8 @@ pub struct ToolRunRange {
     pub viewport_h: u64,
     pub expanded: bool,
     pub running: bool,
-    pub tools: RowRange[]
+    pub tools: RowRange[],
+    pub groups: ActionGroupRange[]
 }
 
 // What one output row is. `diff_kind` 0 none, 1 unified, 2 split; `content_start..content_end`
@@ -1502,14 +1521,9 @@ fn is_message_row(e: &RenderEntry) -> bool {
     return (e.kind == .AgentMsg) || (e.kind == .PeerMsg);
 }
 
-// A message row: `← <sender>` for an agent or peer message, then its text, first line only
-// until expanded.
-fn message_rows(idx: u64, e: &RenderEntry, prefix: &[u8], width: u64, hovered: bool, out: &mut Rows) {
-    glyph: &[u8] = "← ";
+fn message_sender_name(e: &RenderEntry) -> u8[] {
     mut label := e.label.copy();
-    mut color := tui_term::SUBAGENT_PURPLE;
     if e.kind == .PeerMsg {
-        color = tui_term::PEER_PURPLE;
         if label.len() == 0 {
             label = "Peer".bytes().copy();
         }
@@ -1524,6 +1538,18 @@ fn message_rows(idx: u64, e: &RenderEntry, prefix: &[u8], width: u64, hovered: b
     if (cut > 0) && (cut < label.len()) {
         label = label[cut..label.len()].copy();
     }
+    return label;
+}
+
+// A message row: `← <sender>` for an agent or peer message, then its text, first line only
+// until expanded.
+fn message_rows(idx: u64, e: &RenderEntry, prefix: &[u8], width: u64, hovered: bool, out: &mut Rows) {
+    glyph: &[u8] = "← ";
+    mut color := tui_term::SUBAGENT_PURPLE;
+    if e.kind == .PeerMsg {
+        color = tui_term::PEER_PURPLE;
+    }
+    label := message_sender_name(e);
     mut name := pad_op_name(&label);
     name.append("  ");
     lead := tui_term::text_width(prefix) + tui_term::text_width(glyph) + tui_term::text_width(&name);
@@ -1584,48 +1610,143 @@ fn render_solo_message(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOpti
     o.rows.push(RowRange { entry_idx: idx, start: start, end: o.lines.len() });
 }
 
-fn verb_summary(entries: &RenderEntry[], a: u64, b: u64) -> u8[] {
-    mut names := u8[][];
-    for k in a..b {
-        mut n := if entries[k].kind == .Thinking {
-            (if entries[k].running { "Reasoning" } else { "Reasoned" }).bytes().copy()
-        } else if is_message_row(&entries[k]) {
-            "Messaged".bytes().copy()
-        } else {
-            complete := !tool_running(&entries[k].tool) && (entries[k].tool.status != TOOL_BACKGROUND);
-            tool_lifecycle_label(&entries[k].tool.name, complete)
-        };
-        if n.ends_with("…") {
-            t := n[0..n.len() - 3].copy();
-            n = t;
+// Whether two operation entries are the same kind of work so a consecutive run of them
+// folds into one counted inner action group (OG `borg_view::grouping::same_action_type`).
+pub fn same_action_type(left: &RenderEntry, right: &RenderEntry) -> bool {
+    if left.kind != right.kind {
+        return false;
+    }
+    if left.kind == .Thinking {
+        return true;
+    }
+    if is_message_row(left) {
+        return message_sender_name(left) == message_sender_name(right);
+    }
+    if left.kind == .Tool {
+        return (left.tool.kind == right.tool.kind)
+            && (left.tool.source == right.tool.source)
+            && (tool_lifecycle_label(&left.tool.name, true) == tool_lifecycle_label(&right.tool.name, true));
+    }
+    return false;
+}
+
+fn entry_is_live(e: &RenderEntry) -> bool {
+    if e.kind == .Thinking {
+        return e.running;
+    }
+    if e.kind == .Tool {
+        return tool_running(&e.tool) || (e.tool.status == TOOL_BACKGROUND);
+    }
+    return false;
+}
+
+fn action_group_state(opts: &RenderOptions, start: u64) -> bool? {
+    for g in &opts.action_groups {
+        if g.start == start {
+            return Some(g.expanded);
         }
-        if tui_term::text_width(&n) > 32 {
-            t := truncate_cells(&n, 32);
-            n = t;
+    }
+    return None;
+}
+
+// OG `action_label_style`: group headers match the emphasis and identity colour of solo actions.
+fn action_group_label_style(e: &RenderEntry) -> tui_term::Style {
+    if e.kind == .Thinking {
+        return sty(tui_term::GRAY, tui_term::ATTR_BOLD | tui_term::ATTR_ITALIC);
+    }
+    if e.kind == .AgentMsg {
+        return sty(tui_term::SUBAGENT_PURPLE, tui_term::ATTR_BOLD);
+    }
+    if e.kind == .PeerMsg {
+        return sty(tui_term::PEER_PURPLE, tui_term::ATTR_BOLD);
+    }
+    t := &e.tool;
+    if (t.status == TOOL_FAILED) || (t.status == TOOL_CANCELLED) {
+        return sty(tui_term::LIGHT_RED, tui_term::ATTR_BOLD);
+    }
+    if t.status == TOOL_BACKGROUND {
+        return sty(tui_term::USER_LABEL_BLUE, tui_term::ATTR_BOLD);
+    }
+    if let Some(c) = tool_kind_color(t) {
+        return sty(c, tui_term::ATTR_BOLD);
+    }
+    return sty(tui_term::WHITE, tui_term::ATTR_BOLD);
+}
+
+fn action_group_label_text(e: &RenderEntry) -> u8[] {
+    if e.kind == .Thinking {
+        return (if e.running { "Reasoning" } else { "Reasoned" }).bytes().copy();
+    }
+    if is_message_row(e) {
+        return message_sender_name(e);
+    }
+    complete := !entry_is_live(e);
+    return tool_lifecycle_label(&e.tool.name, complete);
+}
+
+fn render_run_entry(c: &mut Rows, k: u64, ek: &RenderEntry, prefix: &[u8], cw: u64, opts: &RenderOptions) {
+    pw := tui_term::text_width(prefix);
+    if is_message_row(ek) {
+        message_rows(k, ek, prefix, cw, opts.hovered_entry == k, c);
+    } else if ek.kind == .Thinking {
+        mut head := thinking_header(ek, prefix, true, cw, opts.hovered_entry == k);
+        mut hm := text_meta(k, &head);
+        hm.content_start = pw;
+        add_elapsed_tail(&mut head, &elapsed_between(ek.started_ms, ek.ended_ms, opts.now_ms), cw, &mut hm);
+        if ek.running && opts.animate {
+            if pw == 0 {
+                head.spans.insert(0, span("", tui_term::PLAIN));
+            }
+            apply_running_pulse(&mut head, opts.pulse_phase_ms);
         }
-        mut seen := false;
-        for x in &names {
-            if x == n {
-                seen = true;
+        c.lines.push(head);
+        c.meta.push(hm);
+        if ek.expanded {
+            mut rail := prefix.copy();
+            rail.append("  │ ");
+            indent := tui_markdown::StyledSpan[span(&rail, tui_term::fg(tui_term::DARK_GRAY))];
+            bw := (cw - cw.min(pw + 4)).max(1);
+            for rl in &tui_markdown::reasoning_lines(&ek.text, bw) {
+                mut m := text_meta(k, rl);
+                l := prefix_row(&indent, rl, &mut m);
+                c.lines.push(l);
+                c.meta.push(m);
             }
         }
-        if !seen && (n.len() != 0) {
-            names.push(n);
+    } else {
+        t := &ek.tool;
+        mut head := tool_header(k, t, &ek.time, true, prefix, cw, opts.hovered_entry == k);
+        mut hm := text_meta(k, &head);
+        hm.content_start = pw;
+        add_tool_tail(&mut head, &t.outcome, &elapsed_between(t.started_ms, t.ended_ms, opts.now_ms), cw, &mut hm);
+        if (tool_running(t) || (t.status == TOOL_BACKGROUND)) && opts.animate {
+            if pw == 0 {
+                head.spans.insert(0, span("", tui_term::PLAIN));
+            }
+            apply_running_pulse(&mut head, opts.pulse_phase_ms);
+        }
+        c.lines.push(head);
+        c.meta.push(hm);
+        mut body := Rows { lines: tui_markdown::StyledLine[], meta: LineMeta[] };
+        tool_body(k, t, (cw - cw.min(pw + 2)).max(1), &mut body);
+        mut bi := prefix.copy();
+        bi.append("  ");
+        indent := tui_markdown::StyledSpan[span(&bi, tui_term::PLAIN)];
+        for j in body.lines.len() {
+            mut m := body.meta[j];
+            l := prefix_row(&indent, &body.lines[j], &mut m);
+            c.lines.push(l);
+            c.meta.push(m);
         }
     }
-    mut out := u8[];
-    for k, n in &names {
-        if k == 3 {
-            out.append(" +");
-            tui_term::push_dec(&mut out, names.len() - 3);
-            break;
-        }
-        if k > 0 {
-            out.append(", ");
-        }
-        out.append(n);
-    }
-    return out;
+}
+
+struct InnerGroupRow {
+    start_entry: u64,
+    end_entry: u64,
+    row_in_c: u64,
+    expanded: bool,
+    running: bool
 }
 
 fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &RenderOptions) {
@@ -1684,57 +1805,99 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
         follow = s.follow;
         scroll = s.scroll;
     }
-    // Contents, before the viewport cuts them.
+    // Contents, before the viewport cuts them. Consecutive same-type operations (>= 2) fold into
+    // collapsible inner action groups (OG `action_run_windows`).
     mut c := Rows { lines: tui_markdown::StyledLine[], meta: LineMeta[] };
     mut tool_rows := RowRange[];
+    mut group_rows := InnerGroupRow[];
     cw := (w - w.min(4)).max(1);
-    for k in a..b {
-        ek := &entries[k];
-        s := c.lines.len();
-        if is_message_row(ek) {
-            message_rows(k, ek, "", cw, opts.hovered_entry == k, &mut c);
-        } else if ek.kind == .Thinking {
-            mut head := thinking_header(ek, "", true, cw, opts.hovered_entry == k);
-            mut hm := text_meta(k, &head);
-            add_elapsed_tail(&mut head, &elapsed_between(ek.started_ms, ek.ended_ms, opts.now_ms), cw, &mut hm);
-            if ek.running && opts.animate {
-                head.spans.insert(0, span("", tui_term::PLAIN));
-                apply_running_pulse(&mut head, opts.pulse_phase_ms);
-            }
-            c.lines.push(head);
-            c.meta.push(hm);
-            if ek.expanded {
-                indent := tui_markdown::StyledSpan[span("  │ ", tui_term::fg(tui_term::DARK_GRAY))];
-                bw := (cw - cw.min(4)).max(1);
-                for rl in &tui_markdown::reasoning_lines(&ek.text, bw) {
-                    mut m := text_meta(k, rl);
-                    l := prefix_row(&indent, rl, &mut m);
-                    c.lines.push(l);
-                    c.meta.push(m);
+    mut k := a;
+    while k < b {
+        mut g_end := k + 1;
+        while (g_end < b) && same_action_type(&entries[k], &entries[g_end]) {
+            g_end += 1;
+        }
+        if g_end - k >= 2 {
+            mut g_live := false;
+            mut g_started: u64 = 0;
+            mut g_ended: u64 = 0;
+            mut summary_idx := k;
+            mut found_live := false;
+            mut found_failed := false;
+            for m in k..g_end {
+                em := &entries[m];
+                if entry_is_live(em) {
+                    g_live = true;
+                    if !found_live {
+                        summary_idx = m;
+                        found_live = true;
+                    }
+                } else if !found_live && !found_failed && (em.kind == .Tool) && ((em.tool.status == TOOL_FAILED) || (em.tool.status == TOOL_CANCELLED)) {
+                    summary_idx = m;
+                    found_failed = true;
+                }
+                if em.kind == .Thinking {
+                    if (em.started_ms != 0) && ((g_started == 0) || (em.started_ms < g_started)) {
+                        g_started = em.started_ms;
+                    }
+                    mut end := em.ended_ms;
+                    if end == 0 {
+                        end = opts.now_ms;
+                    }
+                    g_ended = g_ended.max(end);
+                } else if em.kind == .Tool {
+                    t := &em.tool;
+                    if (t.started_ms != 0) && ((g_started == 0) || (t.started_ms < g_started)) {
+                        g_started = t.started_ms;
+                    }
+                    mut end := t.ended_ms;
+                    if end == 0 {
+                        end = opts.now_ms;
+                    }
+                    g_ended = g_ended.max(end);
                 }
             }
+            if g_live {
+                g_ended = 0;
+            }
+            // OG `action_run_open_by_default`: fold at 5+ actions (even if live), or once a
+            // different action follows unless one of this group's actions is still live.
+            default_open := (g_end - k < 5) && (g_live || (g_end == b));
+            g_expanded := action_group_state(opts, k) ?? default_open;
+            gh_row := c.lines.len();
+            gtri: &[u8] = if g_expanded { "▾ " } else { "▸ " };
+            se := &entries[summary_idx];
+            glabel := action_group_label_text(se);
+            mut gcount := " (".bytes().copy();
+            tui_term::push_dec(&mut gcount, g_end - k);
+            gcount.push(41);
+            mut ghead := line_of(tui_markdown::StyledSpan[
+                span(gtri, tui_term::fg(tui_term::DARK_GRAY)),
+                span(&glabel, action_group_label_style(se)),
+                span(&gcount, tui_term::fg(tui_term::DARK_GRAY))
+            ]);
+            mut ghm := text_meta(NO_INDEX, &ghead);
+            add_elapsed_tail(&mut ghead, &elapsed_between(g_started, g_ended, opts.now_ms), cw, &mut ghm);
+            if g_live && opts.animate {
+                apply_running_pulse(&mut ghead, opts.pulse_phase_ms);
+            }
+            c.lines.push(ghead);
+            c.meta.push(ghm);
+            group_rows.push(InnerGroupRow { start_entry: k, end_entry: g_end, row_in_c: gh_row, expanded: g_expanded, running: g_live });
+            if g_expanded {
+                for m in k..g_end {
+                    s := c.lines.len();
+                    render_run_entry(&mut c, m, &entries[m], "  ", cw, opts);
+                    tool_rows.push(RowRange { entry_idx: m, start: s, end: c.lines.len() });
+                }
+            }
+            k = g_end;
         } else {
-            t := &ek.tool;
-            mut head := tool_header(k, t, &ek.time, true, "", cw, opts.hovered_entry == k);
-            mut hm := text_meta(k, &head);
-            add_tool_tail(&mut head, &t.outcome, &elapsed_between(t.started_ms, t.ended_ms, opts.now_ms), cw, &mut hm);
-            if (tool_running(t) || (t.status == TOOL_BACKGROUND)) && opts.animate {
-                head.spans.insert(0, span("", tui_term::PLAIN));
-                apply_running_pulse(&mut head, opts.pulse_phase_ms);
-            }
-            c.lines.push(head);
-            c.meta.push(hm);
-            mut body := Rows { lines: tui_markdown::StyledLine[], meta: LineMeta[] };
-            tool_body(k, t, (cw - cw.min(2)).max(1), &mut body);
-            indent := tui_markdown::StyledSpan[span("  ", tui_term::PLAIN)];
-            for j in body.lines.len() {
-                mut m := body.meta[j];
-                l := prefix_row(&indent, &body.lines[j], &mut m);
-                c.lines.push(l);
-                c.meta.push(m);
-            }
+            s := c.lines.len();
+            render_run_entry(&mut c, k, &entries[k], "", cw, opts);
+            tool_rows.push(RowRange { entry_idx: k, start: s, end: c.lines.len() });
+            k += 1;
         }
-        tool_rows.push(RowRange { entry_idx: k, start: s, end: c.lines.len() });
     }
     total := c.lines.len();
     vh := opts.viewport_h.max(RUN_VIEWPORT_MIN).min(RUN_VIEWPORT_MAX);
@@ -1801,9 +1964,9 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
             sticky = tr.start;
         }
     }
-    for k in offset..offset + viewport {
-        mut src_row := k;
-        if (k == offset) && (sticky != NO_INDEX) {
+    for r in offset..offset + viewport {
+        mut src_row := r;
+        if (r == offset) && (sticky != NO_INDEX) {
             src_row = sticky;
         }
         mut m := c.meta[src_row];
@@ -1825,7 +1988,21 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
             o.rows.push(RowRange { entry_idx: tr.entry_idx, start: content_start + vs2 - offset, end: content_start + ve - offset });
         }
     }
-    o.runs.push(ToolRunRange { start_entry: a, end_entry: b, header_row: header_row, content_start: content_start, content_end: content_end, total_rows: total, offset: offset, viewport_h: viewport, expanded: expanded, running: running, tools: visible_tools });
+    mut visible_groups := ActionGroupRange[];
+    if expanded {
+        for ig in &group_rows {
+            if (ig.row_in_c >= offset) && (ig.row_in_c < offset + viewport) && !((sticky != NO_INDEX) && (ig.row_in_c == offset)) {
+                visible_groups.push(ActionGroupRange {
+                    start_entry: ig.start_entry,
+                    end_entry: ig.end_entry,
+                    header_row: content_start + ig.row_in_c - offset,
+                    expanded: ig.expanded,
+                    running: ig.running
+                });
+            }
+        }
+    }
+    o.runs.push(ToolRunRange { start_entry: a, end_entry: b, header_row: header_row, content_start: content_start, content_end: content_end, total_rows: total, offset: offset, viewport_h: viewport, expanded: expanded, running: running, tools: visible_tools, groups: visible_groups });
 }
 
 // ---- cards ----
@@ -2235,9 +2412,12 @@ pub fn append_segment(t: &mut RenderedTranscript, next_link: &mut u32, entries: 
     }
     content_line_start := if seg_line_start != 0 { seg_line_start + 1 } else { seg_line_start };
     w := opts.width.max(8);
-    mut op := RenderOptions { width: w, now_ms: opts.now_ms, hovered_entry: opts.hovered_entry, hovered_link: opts.hovered_link, pulse_phase_ms: opts.pulse_phase_ms, animate: opts.animate, viewport_h: opts.viewport_h, runs: RunView[] };
+    mut op := RenderOptions { width: w, now_ms: opts.now_ms, hovered_entry: opts.hovered_entry, hovered_link: opts.hovered_link, pulse_phase_ms: opts.pulse_phase_ms, animate: opts.animate, viewport_h: opts.viewport_h, runs: RunView[], action_groups: ActionGroupView[] };
     for r in &opts.runs {
         op.runs.push(RunView { start: r.start, expanded: r.expanded, scroll: r.scroll, follow: r.follow });
+    }
+    for g in &opts.action_groups {
+        op.action_groups.push(ActionGroupView { start: g.start, expanded: g.expanded });
     }
     mut o := Out {
         lines: t.lines.replace(tui_markdown::StyledLine[]),
@@ -2271,6 +2451,10 @@ pub fn append_segment(t: &mut RenderedTranscript, next_link: &mut u32, entries: 
                 if o.runs[k].tools[ti].entry_idx != NO_INDEX {
                     o.runs[k].tools[ti].entry_idx += entry_base;
                 }
+            }
+            for gi in o.runs[k].groups.len() {
+                o.runs[k].groups[gi].start_entry += entry_base;
+                o.runs[k].groups[gi].end_entry += entry_base;
             }
         }
     }
@@ -2369,6 +2553,16 @@ pub fn splice_segment(dst: &mut RenderedTranscript, next_link: &mut u32, src: &R
                 end: (tr.end - sp.content_line_start) + content_line_start
             });
         }
+        mut groups := ActionGroupRange[];
+        for g in &r.groups {
+            groups.push(ActionGroupRange {
+                start_entry: (g.start_entry - sp.entry_start) + new_entry_base,
+                end_entry: (g.end_entry - sp.entry_start) + new_entry_base,
+                header_row: (g.header_row - sp.content_line_start) + content_line_start,
+                expanded: g.expanded,
+                running: g.running
+            });
+        }
         dst.runs.push(ToolRunRange {
             start_entry: (r.start_entry - sp.entry_start) + new_entry_base,
             end_entry: (r.end_entry - sp.entry_start) + new_entry_base,
@@ -2380,7 +2574,8 @@ pub fn splice_segment(dst: &mut RenderedTranscript, next_link: &mut u32, src: &R
             viewport_h: r.viewport_h,
             expanded: r.expanded,
             running: r.running,
-            tools: tools
+            tools: tools,
+            groups: groups
         });
     }
     next_link.* = link_base + sp.link_count;
@@ -2406,9 +2601,12 @@ pub fn splice_segment(dst: &mut RenderedTranscript, next_link: &mut u32, src: &R
 pub fn render_transcript(entries: &RenderEntry[], opts: &RenderOptions) -> RenderedTranscript {
     mut o := Out { lines: tui_markdown::StyledLine[], meta: LineMeta[], links: LinkSpan[], rows: RowRange[], runs: ToolRunRange[], next_link: 0 };
     w := opts.width.max(8);
-    mut op := RenderOptions { width: w, now_ms: opts.now_ms, hovered_entry: opts.hovered_entry, hovered_link: opts.hovered_link, pulse_phase_ms: opts.pulse_phase_ms, animate: opts.animate, viewport_h: opts.viewport_h, runs: RunView[] };
+    mut op := RenderOptions { width: w, now_ms: opts.now_ms, hovered_entry: opts.hovered_entry, hovered_link: opts.hovered_link, pulse_phase_ms: opts.pulse_phase_ms, animate: opts.animate, viewport_h: opts.viewport_h, runs: RunView[], action_groups: ActionGroupView[] };
     for r in &opts.runs {
         op.runs.push(RunView { start: r.start, expanded: r.expanded, scroll: r.scroll, follow: r.follow });
+    }
+    for g in &opts.action_groups {
+        op.action_groups.push(ActionGroupView { start: g.start, expanded: g.expanded });
     }
     mut i: u64 = 0;
     n := entries.len();

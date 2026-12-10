@@ -441,16 +441,23 @@ fn runs_and_cards(st: &mut Stats) {
     lh := find_row(&long, "14 actions") ?? 0;
     click(&mut long, 10, lh);
     frame(&mut long, 1001);
-    check(st, "the open run shows a bounded viewport at its tail", long.model.rendered.runs[0].expanded && (long.model.rendered.runs[0].offset > 0) && find_row(&long, "file13.rs").is_some() && find_row(&long, "file0.rs").is_none() && find_row(&long, "↑ scroll").is_some());
+    gh := find_row(&long, "▸ Read (14)") ?? 0;
+    check(st, "14 repeated reads fold into one collapsed inner action group", long.model.rendered.runs[0].expanded && (gh != 0) && find_row(&long, "file13.rs").is_none());
+    hover(&mut long, 10, gh);
+    frame(&mut long, 1002);
+    check(st, "hovering the inner action group header lifts it", (long.model.hovered_action_group == 0) && (cell_at(&long, 40, gh).bg == tui_term::MESSAGE_HOVER_BG));
+    click(&mut long, 10, gh);
+    frame(&mut long, 1003);
+    check(st, "expanding the inner group shows a bounded viewport at its tail", long.model.rendered.runs[0].expanded && (long.model.rendered.runs[0].offset > 0) && find_row(&long, "file13.rs").is_some() && find_row(&long, "file0.rs").is_none() && find_row(&long, "↑ scroll").is_some());
     inner := find_row(&long, "file13.rs") ?? 0;
     long.handle_event(mouse(.ScrollUp, .None, 10, inner.u16()));
-    frame(&mut long, 1002);
+    frame(&mut long, 1004);
     check(st, "the wheel scrolls the run, leaving its tail", (long.model.run_views.len() == 1) && !long.model.run_views[0].follow && (long.model.run_views[0].scroll == long.model.rendered.runs[0].offset) && !long.wheel.is_active());
     for k in 10 {
         long.handle_event(mouse(.ScrollUp, .None, 10, inner.u16()));
-        frame(&mut long, 1003 + k);
+        frame(&mut long, 1005 + k);
     }
-    check(st, "the run scrolls to its top", find_row(&long, "file0.rs").is_some() && (long.model.rendered.runs[0].offset == 0));
+    check(st, "the run scrolls to its top", find_row(&long, "▾ Read (14)").is_some() && find_row(&long, "file0.rs").is_some() && (long.model.rendered.runs[0].offset == 0));
     long.wheel.cancel();
     for k in 10 {
         r0 := long.model.rendered.runs[0].content_start;
@@ -3284,8 +3291,15 @@ fn rendered_matches(a: &tui_render::RenderedTranscript, b: &tui_render::Rendered
     for i in a.runs.len() {
         ra := &a.runs[i];
         rb := &b.runs[i];
-        if (ra.start_entry != rb.start_entry) || (ra.end_entry != rb.end_entry) || (ra.header_row != rb.header_row) || (ra.content_start != rb.content_start) || (ra.content_end != rb.content_end) || (ra.expanded != rb.expanded) || (ra.tools.len() != rb.tools.len()) {
+        if (ra.start_entry != rb.start_entry) || (ra.end_entry != rb.end_entry) || (ra.header_row != rb.header_row) || (ra.content_start != rb.content_start) || (ra.content_end != rb.content_end) || (ra.expanded != rb.expanded) || (ra.tools.len() != rb.tools.len()) || (ra.groups.len() != rb.groups.len()) {
             return false;
+        }
+        for gi in ra.groups.len() {
+            ga := &ra.groups[gi];
+            gb := &rb.groups[gi];
+            if (ga.start_entry != gb.start_entry) || (ga.end_entry != gb.end_entry) || (ga.header_row != gb.header_row) || (ga.expanded != gb.expanded) || (ga.running != gb.running) {
+                return false;
+            }
         }
     }
     return true;
