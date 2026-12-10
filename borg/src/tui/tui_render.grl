@@ -642,6 +642,9 @@ fn capitalize_first(s: &[u8]) -> u8[] {
 // OG `tool_lifecycle_label`: progressive gerund + `…` while running, past tense when finished.
 pub fn tool_lifecycle_label(name: &[u8], complete: bool) -> u8[] {
     norm := capitalize_first(name);
+    if (norm == "Stop watch") || (norm == "Stopped watch") || (norm == "Stopping watch") {
+        return (if complete { "Stopped watcher" } else { "Stopping watcher…" }).bytes().copy();
+    }
     if (norm == "Reasoning") || (norm == "Reasoned") || (norm == "Thinking") || (norm == "Think") {
         return (if complete { "Reasoned" } else { "Reasoning" }).bytes().copy();
     }
