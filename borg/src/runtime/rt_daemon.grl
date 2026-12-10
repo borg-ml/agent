@@ -1275,7 +1275,9 @@ struct PendingMcpCell {
     peer_id: u64,
     req_id: json::Value,
     session_raw: u8[],
-    runtime: string,
+    turn_id: u64,
+    tool_name: string,
+    args: tool_codemode::RuntimeExecArgs,
     family: string,
     temporary: bool,
     temp_note: string,
@@ -8408,6 +8410,17 @@ impl Daemon {
             }
             QueuedPrompt[]
         };
+        ph := self.sessions[si].turn.phase;
+        if (pending_human.len() > 0) && self.sessions[si].turn.active && ((ph == PH_EXEC) || (ph == PH_PYTHON) || ((ph == PH_ACP) && self.foreground_mcp_cell(si, 0).is_some())) {
+            // Esc sends Pending Input; it need not kill Borg-owned work to admit the message.
+            while pending_human.len() > 0 {
+                mut qp := pending_human.remove(0);
+                qp.delivery = "steer".to_string();
+                self.sessions[si].turn.pending_steers.push(qp);
+            }
+            self.apply_pending_steers(si);
+            return true;
+        }
         self.cancel_warm(si);
         self.cancel_mcp_cells_for(si, why);
         if !self.sessions[si].turn.active {
@@ -8602,6 +8615,7 @@ impl Daemon {
         }
         mut cell := self.sessions[si].turn.running_cell.remove(0);
         cell.backgrounded = true;
+        self.background_cell_waits(si, &cell.worker);
         label := if cell.summary.len() > 0 { cell.summary.bytes().text() } else { cell.runtime.bytes().text() };
         bg_summary := f"[background] {label}";
         card := make_tool_card(cell.call_id.bytes(), cell.tool_name.bytes(), borg_proto::TOOL_STATUS_RUNNING, bg_summary.bytes(), cell.code.bytes(), b"", None, None);
@@ -8656,8 +8670,19 @@ impl Daemon {
                 jm("shells", self.shells_json(si))
             ]);
         }
-        if (ph == PH_ACP) && self.has_running_acp_tool(si) {
-            return derr(b"ACP-managed actions cannot be backgrounded independently");
+        if ph == PH_ACP {
+            if let Some(k) = self.foreground_mcp_cell(si, block_id) {
+                (bid, id) := self.background_mcp_cell(si, k, f"Code Mode cell moved to background by {who}.".bytes());
+                return jobj(json::Member[
+                    jm("backgrounded", jbool(true)),
+                    jm("id", jstr(id.bytes())),
+                    jm("block_id", jint(bid)),
+                    jm("shells", self.shells_json(si))
+                ]);
+            }
+            if self.has_running_acp_tool(si) {
+                return derr(b"Provider-owned actions cannot be backgrounded independently");
+            }
         }
         derr(b"no running foreground action to background")
     }
@@ -8669,9 +8694,24 @@ impl Daemon {
     }
 
     fn steer_turn_with_blobs(&mut self, si: u64, text: &[u8], blobs: &string[], emit_blocks: bool) {
+        self.sessions[si].turn.pending_steers.push(make_queued_prompt(text.text(), copy_strings(blobs), emit_blocks, false, "".to_string(), true, b"steer"));
+        self.apply_pending_steers(si);
+    }
+
+    fn apply_pending_steers(&mut self, si: u64) {
         turn := self.sessions[si].turn.id;
-        if (self.sessions[si].turn.phase == PH_ACP) || (self.is_acp(si) && (self.sessions[si].turn.phase == PH_APPROVAL)) {
-            self.sessions[si].turn.pending_steers.push(make_queued_prompt(text.text(), copy_strings(blobs), emit_blocks, false, "".to_string(), true, b"steer"));
+        ph := self.sessions[si].turn.phase;
+        if (ph == PH_ACP) || (self.is_acp(si) && (ph == PH_APPROVAL)) {
+            if ph == PH_ACP {
+                mut detached := false;
+                while let Some(k) = self.foreground_mcp_cell(si, 0) {
+                    self.background_mcp_cell(si, k, b"Moved to background so you can answer the user's new message.");
+                    detached = true;
+                }
+                if detached {
+                    return;
+                }
+            }
             self.broadcast_pending_update(si);
             if (self.sessions[si].acp.len() == 0) || (self.sessions[si].turn.phase == PH_APPROVAL) || (self.sessions[si].turn.acp_stage != ACP_STAGE_PROMPTED) || self.has_non_wait_acp_tool(si) {
                 // Never cancel an actively executing non-wait ACP tool or pending approval on steer;
@@ -8684,9 +8724,7 @@ impl Daemon {
             self.trigger_acp_cancel_for_steer(si);
             return;
         }
-        ph := self.sessions[si].turn.phase;
         if ph == PH_COMPACT {
-            self.sessions[si].turn.pending_steers.push(make_queued_prompt(text.text(), copy_strings(blobs), emit_blocks, false, "".to_string(), true, b"steer"));
             self.broadcast_pending_update(si);
             return;
         }
@@ -8694,7 +8732,6 @@ impl Daemon {
         while self.sessions[si].turn.pending_steers.len() > 0 {
             batch.push(self.sessions[si].turn.pending_steers.remove(0));
         }
-        batch.push(make_queued_prompt(text.text(), copy_strings(blobs), emit_blocks, false, "".to_string(), true, b"steer"));
         if ph == PH_STREAM {
             self.close_step(si, false);
             self.retire_stream(si);
@@ -8771,6 +8808,7 @@ impl Daemon {
         _ := self.admit_queued_list(si, turn, &mut batch, &mut parts, &mut unused_acp);
         self.record(si, rt_context::ContextMessage { role: .User, parts: parts, seq: 0 });
         self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
+        self.broadcast_pending_update(si);
         self.open_stream(si);
     }
 
@@ -9311,7 +9349,7 @@ impl Daemon {
             cell.done = true;
             return true;
         }
-        self.serve_cell_waits(si, &mut cell.worker, cell.run.deadline_ms);
+        self.serve_cell_waits(si, &mut cell.worker, cell.run.deadline_ms, cell.backgrounded);
         false
     }
 
@@ -9529,7 +9567,7 @@ impl Daemon {
     // Picks up the host calls `w`'s cell deferred (`exec`, `await_watchers`) and answers those that
     // settled. Every wait ends at the latest 5 s before `cell_deadline_ms`, so the cell always gets
     // its answer before its own timeout.
-    fn serve_cell_waits(&mut self, si: u64, w: &mut tool_codemode::CodeWorker, cell_deadline_ms: u64) {
+    fn serve_cell_waits(&mut self, si: u64, w: &mut tool_codemode::CodeWorker, cell_deadline_ms: u64, backgrounded: bool) {
         mut k: u64 = 0;
         while k < w.deferred.len() {
             if w.deferred[k].token != 0 {
@@ -9542,7 +9580,7 @@ impl Daemon {
             id := w.deferred[k].id.bytes().text();
             name := w.deferred[k].name.bytes().text();
             args := tool_codemode::clone_value(&w.deferred[k].args);
-            err := self.start_cell_wait(si, token, name.bytes(), &args, cell_deadline_ms);
+            err := self.start_cell_wait(si, token, name.bytes(), &args, cell_deadline_ms, backgrounded);
             if err.len() > 0 {
                 w.answer(id.bytes(), tool_codemode::HostReply::Err(err));
                 continue;
@@ -9566,7 +9604,7 @@ impl Daemon {
     }
 
     // Starts one nested wait; a non-empty result refuses the call with that message.
-    fn start_cell_wait(&mut self, si: u64, token: u64, name: &[u8], args: &json::Value, cell_deadline_ms: u64) -> string {
+    fn start_cell_wait(&mut self, si: u64, token: u64, name: &[u8], args: &json::Value, cell_deadline_ms: u64, backgrounded: bool) -> string {
         now := mono_ms();
         room := if cell_deadline_ms > now + 5000 { cell_deadline_ms - now - 5000 } else { 0 };
         mut wait := CellWait { token: token, kind: name.text(), foreground: false, started_ms: now, deadline_ms: now, limit_note: "".to_string(), shell: BgShell[], watch_ids: string[] };
@@ -9588,7 +9626,7 @@ impl Daemon {
             if limit == 0 {
                 limit = tool_builtins::MAX_EXEC_TIMEOUT_MS;
             }
-            wait.foreground = true;
+            wait.foreground = !backgrounded;
             wait.limit_note = f"timeout_ms {limit}";
             if limit > room {
                 limit = room;
@@ -9620,7 +9658,7 @@ impl Daemon {
             if limit > 1800000 {
                 limit = 1800000;
             }
-            wait.foreground = true;
+            wait.foreground = !backgrounded;
             wait.watch_ids = active_keys;
             wait.limit_note = f"timeout_ms {limit}";
             if limit > room {
@@ -9679,7 +9717,7 @@ impl Daemon {
             limit = room;
             wait.limit_note = f"the cell's remaining timeout minus 5 s, {room} ms; give runtime_exec a larger timeout_ms to wait longer";
         }
-        wait.foreground = blocking;
+        wait.foreground = blocking && !backgrounded;
         wait.deadline_ms = now + limit;
         wait.shell.push(BgShell {
             id: "".to_string(),
@@ -9755,7 +9793,7 @@ impl Daemon {
                     }
                 }
             }
-            if self.sessions[si].turn.pending_steers.len() > 0 {
+            if self.sessions[si].cell_waits[wi].foreground && (self.sessions[si].turn.pending_steers.len() > 0) {
                 settled = true;
             }
             timed_out := !settled && any_active && (now >= self.sessions[si].cell_waits[wi].deadline_ms);
@@ -9848,6 +9886,17 @@ impl Daemon {
                 }
             }
         }
+    }
+
+    fn background_cell_waits(&mut self, si: u64, worker: &tool_codemode::CodeWorker) {
+        for q in &worker.deferred {
+            for i in self.sessions[si].cell_waits.len() {
+                if self.sessions[si].cell_waits[i].token == q.token {
+                    self.sessions[si].cell_waits[i].foreground = false;
+                }
+            }
+        }
+        self.sync_wait_state(si);
     }
 
     // The cell is parked in `await_watchers` or a `blocking=True` exec, so it stays in the foreground.
@@ -10267,7 +10316,7 @@ impl Daemon {
 
     fn poll_run_sync(&mut self, si: u64, w: &mut tool_codemode::CodeWorker, run: &mut tool_codemode::EvalRun, ctx: &tool_builtins::ToolContext) {
         while !self.poll_worker(si, w, run, ctx) {
-            self.serve_cell_waits(si, w, run.deadline_ms);
+            self.serve_cell_waits(si, w, run.deadline_ms, false);
             if self.sessions[si].cell_waits.len() > 0 {
                 self.step_bg_shells();
             }
@@ -11024,7 +11073,7 @@ impl Daemon {
             return true;
         }
         for cw in &s.cell_waits {
-            if (cw.kind == "wait_agent") || (cw.kind == "await_watchers") {
+            if cw.foreground && ((cw.kind == "wait_agent") || (cw.kind == "await_watchers")) {
                 return true;
             }
         }
@@ -13510,8 +13559,6 @@ impl Daemon {
         (combined, mcp_images)
     }
 
-    // Embeds pushed peer/team messages as a JSON field when the tool result is a JSON object
-    // (preserving valid JSON for callers), or appends an `<incoming-messages>` block for plain text.
     fn open_acp_runtime_exec_block(&self, si: u64) -> u64 {
         if !self.sessions[si].turn.active {
             return 0;
@@ -13521,7 +13568,16 @@ impl Daemon {
             k -= 1;
             at := &self.sessions[si].turn.acp_tools[k];
             if !at.terminal && acp_tool_matches_mcp_name(at, b"runtime_exec") {
-                return at.block_id;
+                mut claimed := false;
+                for mc in &self.mcp_cells {
+                    if mc.acp_block_id == at.block_id {
+                        claimed = true;
+                        break;
+                    }
+                }
+                if !claimed {
+                    return at.block_id;
+                }
             }
         }
         0
@@ -13854,6 +13910,10 @@ impl Daemon {
         }
         cwd_bytes := self.sessions[si].cwd.bytes().copy();
         if let Some(idx) = found {
+            // A detached cell, not the ACP response, owns the render block now.
+            if self.sessions[si].turn.acp_tools[idx].block_id == 0 {
+                return;
+            }
             if row.kind.len() > 0 {
                 self.sessions[si].turn.acp_tools[idx].tool_name = row.kind.bytes().text();
             }
@@ -14320,7 +14380,9 @@ impl Daemon {
             peer_id: self.conns[i].id,
             req_id: req_id,
             session_raw: self.sessions[si].raw.copy(),
-            runtime: ra.runtime,
+            turn_id: self.sessions[si].turn.id,
+            tool_name: mcp_name,
+            args: ra,
             family: fam,
             temporary: temp,
             temp_note: tnote,
@@ -14328,6 +14390,61 @@ impl Daemon {
             worker: w,
             run: run
         });
+    }
+
+    fn foreground_mcp_cell(&self, si: u64, block_id: u64) -> u64? {
+        for k, mc in &self.mcp_cells {
+            if !mc.run.done && (mc.session_raw == self.sessions[si].raw) && (mc.turn_id == self.sessions[si].turn.id) && ((block_id == 0) || (mc.acp_block_id == block_id)) {
+                return Some(k);
+            }
+        }
+        None
+    }
+
+    // Release the provider's MCP call without releasing its worker or nested shell.
+    fn background_mcp_cell(&mut self, si: u64, k: u64, note: &[u8]) -> (u64, string) {
+        mc := self.mcp_cells.remove(k);
+        num := self.sessions[si].next_shell_id;
+        self.sessions[si].next_shell_id += 1;
+        prefix := if mc.family == "javascript" { "js" } else { "py" };
+        id := f"{prefix}-{num}";
+        mut bid := mc.acp_block_id;
+        mut cid := id.bytes().text();
+        mut out := "".to_string();
+        if let Some(bi) = self.live_index(si, bid) {
+            match &self.sessions[si].blocks[bi].block {
+                .ToolCall(tc) => { out = tc.output_preview.bytes().text(); },
+                _ => {}
+            }
+        }
+        for i in self.sessions[si].turn.acp_tools.len() {
+            if (bid != 0) && (self.sessions[si].turn.acp_tools[i].block_id == bid) {
+                cid = self.sessions[si].turn.acp_tools[i].call_id.bytes().text();
+                self.sessions[si].turn.acp_tools[i].terminal = true;
+                self.sessions[si].turn.acp_tools[i].block_id = 0;
+                break;
+            }
+        }
+        summary := if mc.args.action.len() > 0 { mc.args.action.bytes().text() } else { mc.args.runtime.bytes().text() };
+        label := f"[background] {summary}";
+        card := make_tool_card(cid.bytes(), mc.tool_name.bytes(), borg_proto::TOOL_STATUS_RUNNING, label.bytes(), mc.args.code.bytes(), out.bytes(), None, None);
+        if bid == 0 {
+            bid = self.block_open(si, mc.turn_id, card);
+        } else {
+            self.block_replace(si, bid, card);
+        }
+        self.background_cell_waits(si, &mc.worker);
+        doc := tool_codemode::background_json(id.bytes(), mc.args.runtime.bytes(), &mc.run, note);
+        started := mc.run.started_ms;
+        self.sessions[si].bg_cells.push(BgCell {
+            id: id.bytes().text(), turn_id: mc.turn_id, call_id: cid, tool_name: mc.tool_name,
+            block_id: bid, summary: summary, code: mc.args.code.bytes().text(), runtime: mc.args.runtime.bytes().text(),
+            family: mc.family, temporary: mc.temporary, temp_note: mc.temp_note, args: mc.args,
+            worker: mc.worker, run: mc.run, started_ms: started, backgrounded: true,
+            last_wait_ms: 0, handle: rt_durable::EffectHandle[], done: false
+        });
+        self.reply_mcp_cell(si, mc.peer_id, mc.req_id, &doc, true, &json::Value[]);
+        (bid, id)
     }
 
     fn poll_mcp_cell(&mut self, si: u64, mc: &mut PendingMcpCell) -> bool {
@@ -14342,11 +14459,11 @@ impl Daemon {
                 return true;
             }
         };
-        self.serve_cell_waits(si, &mut mc.worker, mc.run.deadline_ms);
+        self.serve_cell_waits(si, &mut mc.worker, mc.run.deadline_ms, false);
         if self.poll_worker(si, &mut mc.worker, &mut mc.run, &ctx) {
             return true;
         }
-        self.serve_cell_waits(si, &mut mc.worker, mc.run.deadline_ms);
+        self.serve_cell_waits(si, &mut mc.worker, mc.run.deadline_ms, false);
         false
     }
 
@@ -14377,17 +14494,24 @@ impl Daemon {
                     continue;
                 }
             };
+            if self.sessions[si].turn.active && (self.sessions[si].turn.phase == PH_ACP) && (self.mcp_cells[k].turn_id == self.sessions[si].turn.id) && !self.mcp_cells[k].run.done {
+                if self.mcp_cells[k].acp_block_id == 0 {
+                    bid := self.open_acp_runtime_exec_block(si);
+                    self.mcp_cells[k].acp_block_id = bid;
+                }
+                if self.has_pending_human_steers(si) && !self.sessions[si].turn.acp_cancelling {
+                    self.background_mcp_cell(si, k, b"Moved to background so you can answer the user's new message.");
+                    continue;
+                }
+                if self.mcp_cells[k].args.detach {
+                    self.background_mcp_cell(si, k, b"Detached immediately (async: true).");
+                    continue;
+                }
+            }
             mut mc := self.mcp_cells.remove(k);
             finished := self.poll_mcp_cell(si, &mut mc);
             live := mc.run.take_live_output();
-            if live.len() > 0 {
-                if mc.acp_block_id == 0 {
-                    mc.acp_block_id = self.open_acp_runtime_exec_block(si);
-                }
-                if mc.acp_block_id != 0 {
-                    self.block_append_tool_output(si, mc.acp_block_id, &live);
-                }
-            }
+            self.block_append_tool_output(si, mc.acp_block_id, &live);
             if !finished {
                 self.mcp_cells.insert(k, mc);
                 k += 1;
@@ -14396,31 +14520,34 @@ impl Daemon {
             self.drop_cell_waits(si, &mut mc.worker);
             self.return_code_worker(si, mc.family.bytes(), mc.temporary, mc.worker);
             self.record_captures(si, &mc.run.outcome.captures);
-            doc := tool_codemode::outcome_json(&mc.run.outcome, mc.runtime.bytes(), mc.temp_note.bytes());
-            (incoming, incoming_imgs) := self.drain_acp_pending_steers_for_mcp(si);
-            mut content := attach_incoming_messages(json::to_text(&doc), incoming);
-            nudge := self.note_tool_and_maybe_nudge(si);
-            if nudge.len() > 0 {
-                content = attach_progress_nudge(content, nudge);
-            }
-            mut rmem := json::Member[
-                jm("content", jstr(content.bytes())),
-                jm("is_error", jbool(!mc.run.outcome.ok))
-            ];
-            if (mc.run.outcome.images.len() > 0) || (incoming_imgs.len() > 0) {
-                mut imgs := json::Value[];
-                for im in &mc.run.outcome.images {
-                    imgs.push(tool_codemode::clone_value(im));
-                }
-                for im in incoming_imgs {
-                    imgs.push(im);
-                }
-                rmem.push(jm("images", json::Value::Array(imgs)));
-            }
-            res := jobj(rmem);
-            reply := json::to_text(&jobj(json::Member[jm("id", mc.req_id), jm("result", res)]));
-            self.send_json_line_to_peer(mc.peer_id, reply.bytes());
+            doc := tool_codemode::outcome_json(&mc.run.outcome, mc.args.runtime.bytes(), mc.temp_note.bytes());
+            self.reply_mcp_cell(si, mc.peer_id, mc.req_id, &doc, mc.run.outcome.ok, &mc.run.outcome.images);
         }
+    }
+
+    fn reply_mcp_cell(&mut self, si: u64, peer_id: u64, req_id: json::Value, doc: &json::Value, ok: bool, images: &json::Value[]) {
+        (incoming, incoming_imgs) := self.drain_acp_pending_steers_for_mcp(si);
+        mut content := attach_incoming_messages(json::to_text(doc), incoming);
+        nudge := self.note_tool_and_maybe_nudge(si);
+        if nudge.len() > 0 {
+            content = attach_progress_nudge(content, nudge);
+        }
+        mut rmem := json::Member[
+            jm("content", jstr(content.bytes())),
+            jm("is_error", jbool(!ok))
+        ];
+        if (images.len() > 0) || (incoming_imgs.len() > 0) {
+            mut imgs := json::Value[];
+            for im in images {
+                imgs.push(tool_codemode::clone_value(im));
+            }
+            for im in incoming_imgs {
+                imgs.push(im);
+            }
+            rmem.push(jm("images", json::Value::Array(imgs)));
+        }
+        reply := json::to_text(&jobj(json::Member[jm("id", req_id), jm("result", jobj(rmem))]));
+        self.send_json_line_to_peer(peer_id, reply.bytes());
     }
 
     fn json_lines(&mut self, i: u64) {
@@ -19347,6 +19474,7 @@ fn strip_mcp_tool_prefix(s: &[u8]) -> u8[] {
     low
 }
 
+// Embed incoming messages as a JSON field when possible, otherwise append a text block.
 fn attach_incoming_messages(content: string, incoming: string) -> string {
     if incoming.len() == 0 {
         return content;

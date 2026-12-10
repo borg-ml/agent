@@ -921,6 +921,59 @@ fn test_acp(t: &mut Tally, mock: &str) {
         }
     }
     check(t, cancels_after2 == cancels_after, f"acp: zero session/cancel sent for human steer while tool active ({cancels_after} -> {cancels_after2})");
+
+    // Hold an ACP prompt open while the daemon runs its nested shell. The MCP socket stands in
+    // for the provider bridge: it must get the redirect before the shell can finish.
+    bsid := create_session(&mut c, &mut d, &f"{root}/ws", "gemini", "");
+    bsi := d.session_index(&bsid) ?? panic("background session");
+    subscribe(&mut c, &mut d, &bsid);
+    c.events.clear();
+    send_prompt(&mut c, &bsid, b"check the workspace");
+    check(t, spin_until_text(&mut c, &mut d, b"three files", 15000), "acp: background test prompt held open");
+    for queued in 2 {
+        prefix := f"acp-shell-{queued}";
+        mut mcp := rpc_open(&f"{root}/run/borgd.sock");
+        key := tui_app::format_uuid(&bsid);
+        params := rt_daemon::jobj(json::Member[
+            rt_daemon::jm("session_id", rt_daemon::jstr(&key)),
+            rt_daemon::jm("name", rt_daemon::jstr(b"runtime_exec")),
+            rt_daemon::jm("arguments", rt_daemon::jobj(json::Member[
+                rt_daemon::jm("action", rt_daemon::jstr(b"Run background test shell")),
+                rt_daemon::jm("code", rt_daemon::jstr(f"borg.exec(cmd='touch {prefix}-started; while [ ! -f {prefix}-release ]; do sleep 0.05; done; echo survived > {prefix}-finished', blocking=True)".bytes()))
+            ]))
+        ]);
+        rpc_send(&mcp, 99, "agent_mcp.call", params);
+        started := f"{root}/ws/{prefix}-started";
+        finished := f"{root}/ws/{prefix}-finished";
+        deadline := now() + 5000;
+        while !fs::exists(started.bytes()) && (now() < deadline) {
+            c.pump();
+            d.step(5);
+        }
+        check(t, fs::exists(started.bytes()), "acp: nested shell started");
+        redirect := b"answer while the shell keeps running";
+        steer_cmd := new_cmd();
+        if queued == 1 {
+            queued_cmd := send_prompt(&mut c, &bsid, redirect);
+            check(t, ack_status(spin_until_ack(&mut c, &mut d, &queued_cmd, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "acp: follow-up queued before Esc");
+            buf := tui_app::encode_cancel_turn(&steer_cmd, &bsid, None)!;
+            enqueue_raw(&mut c, .CancelTurn, &steer_cmd, &buf);
+        } else {
+            buf := tui_app::encode_steer_turn(&steer_cmd, &bsid, 0, redirect)!;
+            enqueue_raw(&mut c, .SteerTurn, &steer_cmd, &buf);
+        }
+        reply := json::to_text(&rpc_read(&mut mcp, &mut c, &mut d, 99));
+        check(t, contains(reply.bytes(), b"running_in_background") && contains(reply.bytes(), b"answer while the shell keeps running") && !fs::exists(finished.bytes()), "acp: MCP result delivers the redirect before the shell finishes");
+        unsafe { ffi_sys::borg_fd_close(mcp.fd); }
+        fs::write(f"{root}/ws/{prefix}-release".bytes(), b"") ?? panic("release test shell");
+        done_by := now() + 5000;
+        while !fs::exists(finished.bytes()) && (now() < done_by) {
+            c.pump();
+            d.step(5);
+        }
+        check(t, (fs::read(finished.bytes()) ?? u8[]) == b"survived\n", "acp: redirected shell survives the MCP response and exits normally");
+    }
+    d.cancel_turn(bsi, b"test complete");
     c.free();
     d.shutdown();
     rm_rf(root.bytes());
@@ -944,11 +997,19 @@ fn rpc_open(sock: &str) -> Rpc {
 }
 
 fn rpc_call(r: &mut Rpc, c: &mut Client, d: &mut rt_daemon::Daemon, id: u64, method: &str, params: json::Value) -> json::Value {
+    rpc_send(r, id, method, params);
+    rpc_read(r, c, d, id)
+}
+
+fn rpc_send(r: &Rpc, id: u64, method: &str, params: json::Value) {
     mut line := json::to_text(&rt_daemon::jobj(json::Member[rt_daemon::jm("id", rt_daemon::jint(id)), rt_daemon::jm("method", rt_daemon::jstr(method.bytes())), rt_daemon::jm("params", params)]));
     line.append("\n");
     unsafe {
         ffi_sys::borg_tty_write_all(r.fd, line.bytes());
     }
+}
+
+fn rpc_read(r: &mut Rpc, c: &mut Client, d: &mut rt_daemon::Daemon, id: u64) -> json::Value {
     deadline := now() + 5000;
     mut chunk := u8[0; 65536];
     while now() < deadline {
