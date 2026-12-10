@@ -52,6 +52,9 @@ verify: display-verify proto-test client-test bins test test-release e2e
 release-check version="":
     ./scripts/release.sh --check {{ quote(version) }}
 
+# Deploy a verified GitHub release.
+alias deploy := release
+
 # Bump, verify, commit, tag, and publish the release. Defaults to the next patch.
 release version="":
     ./scripts/release.sh {{ quote(version) }}

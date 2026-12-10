@@ -5514,8 +5514,9 @@ impl Daemon {
             self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, if shown.len() > 0 { shown } else { text }, code);
             if emit_blocks && (blobs.len() > 0) {
                 ready_blobs = self.emit_blob_blocks(si, turn, blobs);
-                pass_emit = false;
             }
+            // Admission must not re-emit a prompt already committed here, even without blobs.
+            pass_emit = false;
         } else {
             pass_emit = true;
         }

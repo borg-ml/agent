@@ -337,7 +337,7 @@ fn chat_88x56(st: &mut Stats) {
     p := find_row(&app, "Plan") ?? 0;
     check(st, "plan card", row(&app, p).starts_with("▌ Plan  1/3 completed") && (cell_at(&app, 0, p).fg == tui_term::TODO_ORANGE) && (cell_at(&app, col_of(&app, p + 2, "●"), p + 2).fg == tui_term::TODO_ORANGE));
     check(st, "a blank row above the status line", row(&app, 50).len() == 0);
-    check(st, "status row", row(&app, 51).starts_with(" ○ ready · plan 1/3 · opus · ") && (cell_at(&app, 1, 51).fg == tui_term::GRAY));
+    check(st, "status row", row(&app, 51).starts_with(" ○ ready · opus · ") && (cell_at(&app, 1, 51).fg == tui_term::GRAY));
     row_is(st, &app, 53, " › Message Borg…                                                                    🎤");
     check(st, "composer band on COMPOSER_INPUT_BG, no box", (cell_at(&app, 30, 52).bg == tui_term::COMPOSER_INPUT_BG) && (cell_at(&app, 30, 53).bg == tui_term::COMPOSER_INPUT_BG) && (cell_at(&app, 30, 54).bg == tui_term::COMPOSER_INPUT_BG) && (cell_at(&app, 0, 52).codepoint == 32) && (cell_at(&app, 30, 51).bg == tui_term::RESET) && (cell_at(&app, 30, 55).bg == tui_term::RESET));
     check(st, "placeholder dark gray, mic on the text row", (cell_at(&app, 3, 53).fg == tui_term::DARK_GRAY) && (cell_at(&app, 84, 53).codepoint == 127908) && (cell_at(&app, 82, 53).bg == tui_term::COMPOSER_INPUT_BG));
@@ -1963,6 +1963,29 @@ fn images(st: &mut Stats) {
     check(st, "image: tile rows then caption, no heading", (row(&app, 0).len() == 0) && (row(&app, 7).len() == 0) && (row(&app, 8) == "  screenshot.png") && (cell_at(&app, 2, 8).fg == tui_term::DARK_GRAY));
     check(st, "image slot recorded for protocol emission", (app.model.image_slots.len() == 1) && (app.model.image_slots[0].x == 2) && (app.model.image_slots[0].y == 0) && (app.model.image_slots[0].cols == 32) && (app.model.image_slots[0].rows == 8));
     check(st, "undecodable bytes emit nothing", tui_widgets::image_escape("not an image", .Kitty, 10, 5).len() == 0);
+
+    mut chat := tui_app::AppController::new(80, 40);
+    chat.model.items.push(tui_widgets::Item::message(.User, 1, "Look at this"));
+    frame(&mut chat, 1000);
+    mut attached := tui_widgets::Item::new(.Image, 2);
+    attached.img_w = 320;
+    attached.img_h = 160;
+    attached.text = "attached image".bytes().copy();
+    chat.model.items.push(attached);
+    mut standalone := tui_widgets::Item::new(.Image, 3);
+    standalone.img_w = 320;
+    standalone.img_h = 160;
+    standalone.text = "tool output.png".bytes().copy();
+    chat.model.items.push(standalone);
+    chat.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+    frame(&mut chat, 1010);
+    text_y := find_row(&chat, "Look at this") ?? 0;
+    slots := &chat.model.image_slots;
+    check(st, "late image commit shares the sender's card, while tool output stays separate",
+        (slots.len() == 2) && (slots[0].y.u64() == text_y + 1) &&
+        (cell_at(&chat, 0, slots[0].y.u64() + slots[0].rows.u64()).bg == tui_term::MESSAGE_BG) &&
+        (cell_at(&chat, 79, slots[0].y.u64()).bg == tui_term::MESSAGE_BG) &&
+        (cell_at(&chat, 79, slots[1].y.u64()).bg == tui_term::RESET));
 }
 
 fn args(list: &[&str]) -> u8[][] {

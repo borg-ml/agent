@@ -2757,13 +2757,6 @@ fn core_segs(input: &StatusInput, launch: bool) -> Seg[] {
         }
         segs.push(value_seg(input, .Goal, &g, tui_term::TODO_ORANGE, 300));
     }
-    if !launch && (input.plan_total > 0) {
-        mut p := bytes_of("plan ");
-        p.append(&dec(input.plan_done));
-        p.push(47);
-        p.append(&dec(input.plan_total));
-        segs.push(value_seg(input, .Plan, &p, tui_term::TODO_ORANGE, 250));
-    }
     if input.model.len() > 0 {
         segs.push(value_seg(input, .Model, &input.model, tui_term::GRAY, 900));
     }

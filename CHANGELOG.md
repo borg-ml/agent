@@ -5,6 +5,10 @@ Git comparison.
 
 ## Unreleased (since 0.25.4)
 
+- Removed the duplicate Plan progress badge above the TUI composer. The Plan card and footer to-dos shortcut are unchanged.
+- Fixed duplicate transcript messages when sending or steering with a text-only prompt, and restored attached image previews inside the sender's message card.
+- Standardized TUI labels on “Watchers.”
+
 - Ported the shared `libborg_client` protocol v2 client engine (`native/borg_client/borg_client.c`) to native Grail (`borg/src/client/{borg_client,client_capnp,client_sqlite}.grl`) compiled via Grail's `--staticlib --release` C-ABI library export, preserving exact `borg_client.h` ABI across C11, C++17 JSI, TypeScript FFI, Python ctypes, and Grail TUI consumers.
 - Ported the v1-to-v2 session migration tool (`tools/migrate_v1_to_v2.py`) to native Grail (`borg migrate` / `borg/src/runtime/rt_migrate.grl`).
 - Made subagent goals, models, effort levels, and speed/priority tiers changeable from the subagent view composer/pills/pickers, slash commands (including `@<agent>` targeting), director agent, and peer agents without overwriting global defaults.

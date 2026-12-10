@@ -956,9 +956,9 @@ fn human_tool_name(raw: &[u8]) -> u8[] {
         "list_instances" => { return "List peers".bytes().copy(); },
         "get_message_status" => { return "Check message".bytes().copy(); },
         "watch" => { return "Watch".bytes().copy(); },
-        "list_watchers" => { return "List watches".bytes().copy(); },
-        "stop_watcher" => { return "Stop watch".bytes().copy(); },
-        "await_watchers" => { return "Wait for watch".bytes().copy(); },
+        "list_watchers" => { return "List watchers".bytes().copy(); },
+        "stop_watcher" => { return "Stop watcher".bytes().copy(); },
+        "await_watchers" => { return "Await watchers".bytes().copy(); },
         "computer_use" => { return "Inspect desktop".bytes().copy(); },
         "lsp_diagnostics" | "lsp_workspace_diagnostics" => { return "Check diagnostics".bytes().copy(); },
         "lsp_definition" => { return "Find definition".bytes().copy(); },
@@ -1474,6 +1474,11 @@ fn item_kind_tag(k: ItemKind) -> u64 {
     }
 }
 
+// Prompt uploads are committed as adjacent ImageRefs with the daemon's stock alt text.
+fn is_message_attachment(it: &Item) -> bool {
+    return (it.kind == .Image) && (it.text == "attached image");
+}
+
 fn build_entry_for_item(m: &Model, i: u64, last_call: u64, width: u64) -> tui_render::RenderEntry {
     v := &m.settings.values;
     it := &m.items[i];
@@ -1543,8 +1548,9 @@ fn build_entry_for_item(m: &Model, i: u64, last_call: u64, width: u64) -> tui_re
         e = tui_render::RenderEntry::new(.Error, &it.text);
         e.label = it.label.copy();
     } else if k == .Image {
-        // The daemon's stock alt text is not a caption.
-        e = tui_render::RenderEntry::new(.Image, if it.text == "attached image" { "" } else { &it.text });
+        attached := is_message_attachment(it);
+        e = tui_render::RenderEntry::new(.Image, if attached { "" } else { &it.text });
+        e.message_attachment = attached;
         e.status = image_fit(it, width, m.img_cell_w, m.img_cell_h).rows.u16();
     }
     e.time = time_label(m, it.at_ms);
@@ -1772,7 +1778,7 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
     }
     mut running := false;
     mut h: u64 = 14695981039346656037;
-    h = mix(h, width);
+    h = mix(mix(mix(h, width), m.img_cell_w.u64()), m.img_cell_h.u64());
     h = mix(h, m.items.len());
     for it in &m.items {
         h = mix(mix(h, it.block_id), it.rev);
@@ -1831,8 +1837,14 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
     en := items.len();
     while ei < en {
         mut ej := ei + 1;
-        if is_operation_item(&m.items[items[ei]]) {
+        first := &m.items[items[ei]];
+        operation := is_operation_item(first);
+        if operation {
             while (ej < en) && is_operation_item(&m.items[items[ej]]) {
+                ej += 1;
+            }
+        } else if (first.kind == .User) || (first.kind == .Assistant) {
+            while (ej < en) && is_message_attachment(&m.items[items[ej]]) {
                 ej += 1;
             }
         }
@@ -1869,7 +1881,7 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
         mut rv_exp := false;
         mut rv_scroll: u64 = 0;
         mut rv_follow := false;
-        if ej - ei >= 2 {
+        if operation && (ej - ei >= 2) {
             mut found := false;
             for r in &m.run_views {
                 if r.block_id == first_bid {

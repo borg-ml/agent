@@ -1250,22 +1250,24 @@ fn test_instant_cancel_effort_and_long_prompt(t: &mut Tally, mock: &str) {
         long_prompt.append(b"0123456789");
     }
     long_prompt.append(b"END_OF_12KB_PROMPT_TAIL");
-    d.submit_prompt(lsi, &long_prompt, false);
-    d.cancel_turn(lsi, b"stop after commit");
+    for _ in 2 {
+        d.submit_prompt(lsi, &long_prompt, false);
+        d.cancel_turn(lsi, b"stop after commit");
+    }
     sid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&lsid)! };
     blocks := rt_durable::read_blocks(&d.store, &sid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
-    mut found_tail := false;
+    mut prompt_count: u64 = 0;
     for blk in &blocks {
         match &blk.block {
             .Notice(n) => {
                 if (n.code == "user_prompt") && contains(n.text.bytes(), b"END_OF_12KB_PROMPT_TAIL") && (n.text.len() == long_prompt.len()) {
-                    found_tail = true;
+                    prompt_count += 1;
                 }
             },
             _ => {}
         }
     }
-    check(t, found_tail, "long prompt: 12 KB user_prompt stored without 4000-byte truncation");
+    check(t, prompt_count == 2, f"long prompt: two identical 12 KB sends each commit exactly once without truncation (got {prompt_count})");
 
     // 3. Non-blocking agent_mcp.call runtime_exec does not freeze borgd and cancels instantly.
     mut rpc_mcp := rpc_open(&f"{root}/run/borgd.sock");

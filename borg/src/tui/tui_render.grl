@@ -113,6 +113,7 @@ pub struct RenderEntry {
     // Model and effort of an assistant reply.
     pub meta: u8[],
     pub attachments: u8[][],
+    pub message_attachment: bool,
     pub tool: ToolCallView,
     pub steps: PlanStepView[],
     pub plan_removed: u64,
@@ -126,7 +127,7 @@ pub struct RenderEntry {
 
 impl RenderEntry {
     pub fn new(kind: RenderEntryKind, text: &[u8]) -> RenderEntry {
-        return RenderEntry { kind: kind, label: u8[], text: text.copy(), time: u8[], meta: u8[], attachments: u8[][], tool: ToolCallView::new("", "", "", ""), steps: PlanStepView[], plan_removed: 0, expanded: false, running: false, status: 0, started_ms: 0, ended_ms: 0 };
+        return RenderEntry { kind: kind, label: u8[], text: text.copy(), time: u8[], meta: u8[], attachments: u8[][], message_attachment: false, tool: ToolCallView::new("", "", "", ""), steps: PlanStepView[], plan_removed: 0, expanded: false, running: false, status: 0, started_ms: 0, ended_ms: 0 };
     }
 
     pub fn tool(view: ToolCallView) -> RenderEntry {
@@ -897,7 +898,8 @@ fn attachment_rows(o: &mut Out, idx: u64, e: &RenderEntry, w: u64, bg: tui_term:
 // A user or assistant message (OG transcript.rs `is_chat_message`): a full-width MESSAGE_BG card
 // (MESSAGE_HOVER_BG under the pointer) of a blank row, the badge header, the body indented two
 // cells, and a closing blank row.
-fn render_message(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
+fn render_message(o: &mut Out, idx: u64, entries: &RenderEntry[], end: u64, opts: &RenderOptions) {
+    e := &entries[idx];
     w := opts.width;
     user := e.kind == .User;
     human_like := user;
@@ -948,10 +950,15 @@ fn render_message(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) 
     if e.running && !human_like {
         push_painted(o, idx, tui_markdown::StyledSpan[span("    ◌ responding", tui_term::fg(tui_term::CYAN))], bg);
     }
+    o.rows.push(RowRange { entry_idx: idx, start: start, end: o.lines.len() });
+    for k in idx + 1..end {
+        render_image(o, k, idx, &entries[k], w, bg);
+    }
     mut bottom := tui_markdown::StyledLine::empty();
     paint_bg(&mut bottom, bg);
     o.push(bottom, pad_meta(idx));
-    o.rows.push(RowRange { entry_idx: idx, start: start, end: o.lines.len() });
+    last_row := o.rows.len() - 1;
+    o.rows[last_row].end = o.lines.len();
 }
 
 // ---- thinking ----
@@ -1910,12 +1917,12 @@ fn notice_rows(o: &mut Out, idx: u64, e: &RenderEntry, width: u64) {
 }
 
 // An image: the rows its tile is drawn over, straight under the previous entry, then its caption.
-fn render_image(o: &mut Out, idx: u64, e: &RenderEntry, width: u64) {
+fn render_image(o: &mut Out, idx: u64, owner: u64, e: &RenderEntry, width: u64, bg: tui_term::Color) {
     start := o.lines.len();
     for _ in e.status.u64() {
-        l := line_of(tui_markdown::StyledSpan[]);
-        m := text_meta(idx, &l);
-        o.push(l, m);
+        mut l := line_of(tui_markdown::StyledSpan[]);
+        paint_bg(&mut l, bg);
+        o.push(l, pad_meta(owner));
     }
     if e.text.len() != 0 {
         card_text(o, idx, &e.text, width, tui_term::fg(tui_term::DARK_GRAY));
@@ -2198,9 +2205,9 @@ fn render_segment_into(o: &mut Out, entries: &RenderEntry[], i: u64, j: u64, op:
         return;
     }
     if (e.kind == .User) || (e.kind == .Assistant) {
-        render_message(o, i, e, op);
+        render_message(o, i, entries, j, op);
     } else if e.kind == .Image {
-        render_image(o, i, e, op.width);
+        render_image(o, i, i, e, op.width, tui_term::RESET);
     } else if e.kind == .Thinking {
         render_thinking(o, i, e, op);
     } else {
@@ -2407,6 +2414,10 @@ pub fn render_transcript(entries: &RenderEntry[], opts: &RenderOptions) -> Rende
         mut j := i + 1;
         if is_operation_entry(e) {
             while (j < n) && is_operation_entry(&entries[j]) {
+                j += 1;
+            }
+        } else if (e.kind == .User) || (e.kind == .Assistant) {
+            while (j < n) && entries[j].message_attachment {
                 j += 1;
             }
         }
