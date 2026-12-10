@@ -1261,22 +1261,28 @@ impl StreamPulse {
     pub fn glyph(&self) -> u32 {
         return SPINNER[self.frame.u64()];
     }
-    // Advances to the wall-clock frame; true when the glyph changed. Idle never changes.
-    pub fn tick(&mut self, unix_ms: u64) -> bool {
-        if !self.is_active() {
+    fn phase(unix_ms: u64) -> u8 {
+        return ((unix_ms / SPINNER_FRAME_MS) % 8).u8();
+    }
+    // Advances the glyph for the focused session or a working background child.
+    pub fn tick(&mut self, unix_ms: u64, child_working: bool) -> bool {
+        if !self.is_active() && !child_working {
             return false;
         }
-        phase := ((unix_ms / SPINNER_FRAME_MS) % 8).u8();
+        phase := StreamPulse::phase(unix_ms);
         if phase == self.frame {
             return false;
         }
         self.frame = phase;
         return true;
     }
-    // When to wake for the next frame; None while idle, so an idle TUI runs no timer at all.
-    pub fn next_wake_ms(&self, unix_ms: u64) -> u64? {
-        if !self.is_active() {
+    // A missed frame is due now; None while neither the session nor its children are working.
+    pub fn next_wake_ms(&self, unix_ms: u64, child_working: bool) -> u64? {
+        if !self.is_active() && !child_working {
             return None;
+        }
+        if self.frame != StreamPulse::phase(unix_ms) {
+            return Some(unix_ms);
         }
         return Some((unix_ms / SPINNER_FRAME_MS + 1) * SPINNER_FRAME_MS);
     }
@@ -1430,8 +1436,8 @@ impl TuiState {
         }
     }
 
-    pub fn tick(&mut self, unix_ms: u64) {
-        if self.pulse.tick(unix_ms) {
+    pub fn tick(&mut self, unix_ms: u64, child_working: bool) {
+        if self.pulse.tick(unix_ms, child_working) {
             self.dirty.mark(DIRTY_STATUS);
         }
     }

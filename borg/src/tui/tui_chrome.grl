@@ -308,10 +308,6 @@ pub fn status_glyph(busy: bool, spinner_frame: u8, offline: bool) -> &'static st
     return "○";
 }
 
-pub fn spinner_frame_at(unix_ms: u64) -> u8 {
-    return ((unix_ms / 120) % 8).u8();
-}
-
 // The launch composer width: the OG 3/5 of the terminal, lifted by 8 columns so a vertical
 // half-screen (80-100 cols) gets a balanced 56-68, never wider than the terminal and capped at 84.
 pub fn responsive_launch_width(cols: u16) -> u16 {

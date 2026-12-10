@@ -564,7 +564,7 @@ fn idle_and_redraw(st: &mut Stats) {
     }
     check(st, "10 s idle: zero redraws", quiet && (app.redraws == 1));
     check(st, "idle poll blocks forever (-1)", app.next_timeout(20000) == -1);
-    check(st, "idle pulse has no wake", app.state.pulse.next_wake_ms(20000).is_none());
+    check(st, "idle pulse has no wake", app.state.pulse.next_wake_ms(20000, false).is_none());
     type_str(&mut app, "x");
     frame(&mut app, 20001);
     type_str(&mut app, "y");

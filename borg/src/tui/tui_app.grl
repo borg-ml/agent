@@ -9880,9 +9880,8 @@ impl AppController {
             self.model.notice_copy = false;
             self.state.dirty.mark(if self.model.layout.launch { tui_state::DIRTY_FULL_REDRAW } else { tui_state::DIRTY_STATUS });
         }
-        if self.state.pulse.tick(now_ms) {
-            self.state.dirty.mark(tui_state::DIRTY_STATUS);
-        }
+        child_working := self.animate_child_spinner();
+        self.state.tick(now_ms, child_working);
         // The status sweep and running headers repaint at the refresh rate, as OG did; the
         // spinner glyph itself still steps every 120 ms.
         if self.animating() {
@@ -9982,6 +9981,17 @@ impl AppController {
         return n;
     }
 
+    fn animate_child_spinner(&self) -> bool {
+        if self.model.settings.values.animations {
+            for t in &self.model.team {
+                if !t.is_root && t.is_working() {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     // Sweeps and pulses animate while the stream pulse is active and animations are on.
     fn animating(&self) -> bool {
         return self.model.settings.values.animations && self.state.pulse.is_active();
@@ -10022,6 +10032,9 @@ impl AppController {
         if self.animating() && (now_ms >= self.anim_next_ms) {
             return true;
         }
+        if self.state.pulse.next_wake_ms(now_ms, self.animate_child_spinner()) == Some(now_ms) {
+            return true;
+        }
         if (self.notice_until_ms != 0) && (now_ms >= self.notice_until_ms) {
             return true;
         }
@@ -10051,7 +10064,7 @@ impl AppController {
     // never wakes.
     pub fn next_timeout(&self, now_ms: u64) -> i32 {
         never: u64 = 18446744073709551615;
-        mut due := self.state.pulse.next_wake_ms(now_ms) ?? never;
+        mut due := self.state.pulse.next_wake_ms(now_ms, self.animate_child_spinner()) ?? never;
         if self.wheel.is_active() {
             due = due.min(self.wheel.next_due_ms_interval(now_ms, self.scroll_interval_ms()));
         }

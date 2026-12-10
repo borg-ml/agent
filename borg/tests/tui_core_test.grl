@@ -431,24 +431,24 @@ fn state(st: &mut Stats) {
     // Idle: no tick changes anything and no wake is requested.
     mut idle_ticks: u64 = 0;
     for t in 100 {
-        s.tick(t * 37);
+        s.tick(t * 37, false);
         if !s.dirty.is_clean() {
             idle_ticks += 1;
         }
     }
-    check(st, "idle pulse never redraws", (idle_ticks == 0) && s.pulse.next_wake_ms(5000).is_none());
+    check(st, "idle pulse never redraws", (idle_ticks == 0) && s.pulse.next_wake_ms(5000, false).is_none());
     s.set_streaming(true);
     s.dirty.take();
-    check(st, "streaming pulse wakes on the next 120 ms frame", s.pulse.next_wake_ms(1000) == Some(1080));
-    s.tick(1080);
+    check(st, "streaming pulse wakes on the next 120 ms frame", s.pulse.next_wake_ms(1000, false) == Some(1080));
+    s.tick(1080, false);
     d3 := s.dirty.take();
     check(st, "spinner frame dirties only the status row", (d3.bits == tui_state::DIRTY_STATUS) && (s.pulse.glyph() == tui_state::SPINNER[1]));
-    s.tick(1100);
+    s.tick(1100, false);
     check(st, "same spinner phase redraws nothing", s.dirty.is_clean());
     s.set_streaming(false);
     s.dirty.take();
-    s.tick(5000);
-    check(st, "stopped pulse is idle again", s.dirty.is_clean() && s.pulse.next_wake_ms(5000).is_none());
+    s.tick(5000, false);
+    check(st, "stopped pulse is idle again", s.dirty.is_clean() && s.pulse.next_wake_ms(5000, false).is_none());
 }
 
 fn composer(st: &mut Stats) {
