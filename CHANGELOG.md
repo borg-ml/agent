@@ -5,6 +5,10 @@ Git comparison.
 
 ## Unreleased (since 0.25.6)
 
+- Kept the TUI status bar on Running when the focused agent is working, even if an old wait card remains in its transcript.
+- Backgrounded Borg-managed shell and Code Mode work when a user redirects the agent, so the work can finish without holding up the new message.
+- Rendered empty plan updates as “Plan cleared” instead of raw JSON.
+
 ## 0.25.6 (2026-12-10)
 
 - Limited the status bar to Starting, Ready, Running, Waiting, and Stopping; restart interruptions are noted in the transcript.

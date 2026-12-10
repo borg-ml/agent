@@ -3432,16 +3432,15 @@ fn incremental_render_hover_and_async_git_perf(st: &mut Stats) {
 }
 
 fn waiting_state_sharp_images_and_hover_overlay(st: &mut Stats) {
-    // 1. Waiting state: TURN_AWAITING_INPUT and running blocking wait tools (`wait_agent`) show
-    // gray `waiting` (not running) on the status bar, and TeamRow puts waiting ahead of working.
+    // 1. Waiting follows the focused turn state, not an old wait tool in the transcript.
     mut wapp := tui_app::AppController::new(120, 24);
     wapp.set_turn(1, tui_widgets::TURN_RUNNING);
     mut wt := tui_widgets::Item::new(.Tool, 10);
     wt.label = "wait_agent".bytes().copy();
     wt.status = tui_widgets::TOOL_RUNNING;
     wapp.model.items.push(wt);
-    si_wait := tui_widgets::status_input(&wapp.model, &wapp.state);
-    check(st, "running wait_agent tool puts status bar in Waiting state", si_wait.state == .Waiting);
+    si_run := tui_widgets::status_input(&wapp.model, &wapp.state);
+    check(st, "a stale wait_agent tool does not mask a running turn", si_run.state == .Busy);
 
     mut wapp2 := tui_app::AppController::new(120, 24);
     wapp2.set_turn(2, tui_widgets::TURN_AWAITING_INPUT);

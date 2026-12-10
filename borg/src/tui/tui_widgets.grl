@@ -2880,30 +2880,6 @@ fn billing_for_active(m: &Model, model: &[u8]) -> u8[] {
     return u8[];
 }
 
-fn is_blocking_wait_label(label: &[u8]) -> bool {
-    if label.len() == 0 {
-        return false;
-    }
-    mut tail := label;
-    mut k: u64 = 0;
-    while k + 1 < label.len() {
-        if (label[k] == 95) && (label[k + 1] == 95) {
-            tail = label[k + 2..];
-        }
-        k += 1;
-    }
-    return (tail == b"wait_agent") || (tail == b"await_watchers") || (tail == b"schedule") || (label == b"Run schedule") || (label == b"Scheduled");
-}
-
-fn has_running_wait_tool(items: &Item[]) -> bool {
-    for it in items {
-        if (it.kind == .Tool) && it.is_running() && (is_blocking_wait_label(&it.label) || is_blocking_wait_label(&it.text)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInput {
     v := &m.settings.values;
     mut i := tui_chrome::StatusInput::new();
@@ -2914,7 +2890,7 @@ pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInp
         i.state = .Waiting;
         i.approval = true;
     } else if m.turn_active {
-        if (m.status_label == "waiting") || has_running_wait_tool(&m.items) {
+        if m.status_label == "waiting" {
             i.state = .Waiting;
         } else if m.status_label == "starting" {
             i.state = .Starting;
@@ -3949,7 +3925,7 @@ pub fn build_visible_team_rows(m: &Model) -> TeamVisibleRow[] {
     if !has_root_row {
         v := &m.settings.values;
         rm := if m.header.model.len() != 0 { m.header.model.copy() } else { v.model.copy() };
-        root_wait := (m.status_label == "waiting") || (m.turn_active && has_running_wait_tool(&m.items)) || (!m.turn_active && ((m.watches_count > 0) || (m.shells_count > 0)));
+        root_wait := (m.status_label == "waiting") || (!m.turn_active && ((m.watches_count > 0) || (m.shells_count > 0)));
         rst := if root_wait { "waiting" } else if m.turn_active { "working" } else { "ready" };
         out.push(TeamVisibleRow {
             target_kind: TEAM_TARGET_DIRECTOR,

@@ -507,6 +507,10 @@ fn goal_item(block_id: u64, text: &[u8]) -> tui_widgets::Item {
     return it;
 }
 
+fn turn_status_label(state: u16) -> u8[] {
+    return if state == tui_widgets::TURN_AWAITING_APPROVAL { "approval".bytes().copy() } else if state == tui_widgets::TURN_AWAITING_INPUT { "waiting".bytes().copy() } else if state == tui_widgets::TURN_CANCELLING { "cancelling".bytes().copy() } else if state == tui_widgets::TURN_QUEUED { "starting".bytes().copy() } else { u8[] };
+}
+
 fn is_active_turn_state(s: u16) -> bool {
     return (s == tui_widgets::TURN_QUEUED) || (s == tui_widgets::TURN_RUNNING) || (s == tui_widgets::TURN_AWAITING_APPROVAL) || (s == tui_widgets::TURN_AWAITING_INPUT) || (s == tui_widgets::TURN_CANCELLING);
 }
@@ -2898,6 +2902,7 @@ impl AppController {
         self.ended_turn_id = 0;
         self.ended_block_id = 0;
         self.model.turn_active = false;
+        self.model.status_label.clear();
         self.state.set_streaming(false);
         self.state.viewport.selection = None;
         self.state.viewport.content_lines = 0;
@@ -2994,6 +2999,7 @@ impl AppController {
         self.ended_turn_id = snap.ended_turn_id;
         self.ended_block_id = snap.ended_block_id;
         self.model.turn_active = snap.turn_active;
+        self.model.status_label = turn_status_label(snap.turn_state);
         self.state.set_streaming(snap.turn_active);
         self.state.viewport.scroll = snap.scroll;
         self.state.viewport.follow_tail = snap.follow_tail;
@@ -9457,7 +9463,7 @@ impl AppController {
         if now_active && !was {
             self.model.turn_started_ms = self.now_ms;
         }
-        self.model.status_label = if state == tui_widgets::TURN_AWAITING_APPROVAL { "approval".bytes().copy() } else if state == tui_widgets::TURN_AWAITING_INPUT { "waiting".bytes().copy() } else if state == tui_widgets::TURN_CANCELLING { "cancelling".bytes().copy() } else if state == tui_widgets::TURN_QUEUED { "starting".bytes().copy() } else { u8[] };
+        self.model.status_label = turn_status_label(state);
         if !now_active {
             self.settle_running_compactions(self.wall_ms());
         }
