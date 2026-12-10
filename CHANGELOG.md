@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.25.5)
+## Unreleased (since 0.25.6)
+
+## 0.25.6 (2026-12-10)
 
 - Limited the status bar to Starting, Ready, Running, Waiting, and Stopping; restart interruptions are noted in the transcript.
 
