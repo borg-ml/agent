@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.25.6)
+## Unreleased (since 0.25.7)
+
+## 0.25.7 (2026-12-10)
 
 - Kept the TUI status bar on Running when the focused agent is working, even if an old wait card remains in its transcript.
 - Backgrounded Borg-managed shell and Code Mode work when a user redirects the agent, so the work can finish without holding up the new message.

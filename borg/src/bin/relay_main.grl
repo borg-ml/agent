@@ -18,7 +18,7 @@ use net_http;
 use net_tunnel;
 use net_push;
 
-pub const VERSION: string = "borg-relay 0.25.6";
+pub const VERSION: string = "borg-relay 0.25.7";
 pub const MAX_PEER_BACKLOG: u64 = 8388608;
 pub const HTTP_IDLE_MS: u64 = 30000;
 pub const MAX_HOSTS: u64 = 4096;
