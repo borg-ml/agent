@@ -1,0 +1,163 @@
+module borg_update;
+use process;
+use json;
+
+const INSTALL: string = "set -eu
+umask 022
+prefix=$1 tag=$2 asset=$3
+shift 3
+base=\"https://github.com/borg-ml/agent/releases/download/$tag\"
+lock=\"$prefix/bin/.borg-update-lock\"
+mkdir \"$lock\" || { echo \"cannot lock installation at $prefix (another update or insufficient permissions)\" >&2; exit 1; }
+trap 'rm -rf \"$lock\"' EXIT
+trap 'exit 1' HUP INT TERM
+stage=$(mktemp -d \"$prefix/.borg-update.XXXXXX\")
+trap 'rm -rf \"$stage\" \"$lock\"' EXIT
+cd \"$stage\"
+get() { curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 180 --max-filesize \"$1\" -o \"$2\" \"$base/$2\"; }
+get 4096 \"$asset.sha256\"
+get 268435456 \"$asset\"
+# Validate the published checksum against the fixed, locally chosen file name.
+awk -v asset=\"$asset\" 'NR==1 && NF==2 && length($1)==64 && $1 !~ /[^0-9a-fA-F]/ && ($2==asset || $2==\"*\" asset) { print tolower($1) \"  \" asset; good=1 } END { if (!good || NR!=1) exit 1 }' \"$asset.sha256\" > checksum
+if command -v sha256sum >/dev/null 2>&1; then sha256sum -c checksum; else shasum -a 256 -c checksum; fi
+for file do
+    mkdir -p \"stage/${file%/*}\"
+    tar -xOzf \"$asset\" \"$file\" > \"stage/$file\"
+    test -s \"stage/$file\"
+    case \"$file\" in bin/*|lib/*) chmod 755 \"stage/$file\" ;; *) chmod 644 \"stage/$file\" ;; esac
+done
+case \"$(stage/bin/borg --version)\" in \"borg ${tag#v}\"|\"borg ${tag#v} \"*) ;; *) echo 'downloaded borg has the wrong version' >&2; exit 1 ;; esac
+case \"$(stage/bin/borgd --version)\" in \"borgd ${tag#v}\"|\"borgd ${tag#v} \"*) ;; *) echo 'downloaded borgd has the wrong version' >&2; exit 1 ;; esac
+# Check every destination before changing any file. Swap the daemon and CLI last.
+for file do
+    dest=\"$prefix/$file\"
+    mkdir -p \"${dest%/*}\"
+    test -w \"${dest%/*}\"
+    if [ -e \"$dest\" ] && [ ! -f \"$dest\" ]; then echo \"not a file: $dest\" >&2; exit 1; fi
+done
+for file do mv -f \"stage/$file\" \"$prefix/$file\"; done
+";
+
+fn command(args: &u8[][]) -> u8[]? {
+    match process::run(args) {
+        r: process::Output => {
+            if r.succeeded() && !r.truncated { return Some(r.stdout); }
+            detail := r.stderr.trim().to_text_lossy();
+            status := r.show_status();
+            println(f"borg update: {status} {detail}");
+        },
+        _ => {
+            name := args[0].to_text_lossy();
+            println(f"borg update: could not run {name}");
+        }
+    }
+    return None;
+}
+
+// Release tags are stable three-component versions. Reject anything that could enter a URL as path syntax.
+fn triplet(v: &[u8]) -> u64[]? {
+    mut fields := u64[];
+    mut n: u64 = 0;
+    mut digits: u64 = 0;
+    for c in v {
+        if c == 46 {
+            if digits == 0 { return None; }
+            fields.push(n);
+            digits = 0;
+            n = 0;
+        } else {
+            if (c < 48) || (c > 57) || (digits >= 9) || ((digits > 0) && (n == 0)) { return None; }
+            n = (n * 10) + (c - 48).u64();
+            digits += 1;
+        }
+    }
+    if (fields.len() != 2) || (digits == 0) { return None; }
+    fields.push(n);
+    return Some(fields);
+}
+
+fn platform() -> u8[]? {
+    raw := command(&u8[][b"uname".copy(), b"-sm".copy()]) ?? return None;
+    match raw.trim() {
+        b"Linux x86_64" => { return Some(b"x86_64-unknown-linux-gnu".copy()); },
+        b"Linux aarch64" => { return Some(b"aarch64-unknown-linux-gnu".copy()); },
+        b"Linux arm64" => { return Some(b"aarch64-unknown-linux-gnu".copy()); },
+        b"Darwin arm64" => { return Some(b"aarch64-apple-darwin".copy()); },
+        b"Darwin x86_64" => { return Some(b"x86_64-apple-darwin".copy()); },
+        _ => { return None; }
+    }
+}
+
+fn has_asset(release: &json::Value, name: &[u8]) -> bool {
+    assets := release.get(b"assets") ?? return false;
+    for i in assets.len() {
+        node := assets.at(i) ?? continue;
+        value := node.get(b"name") ?? continue;
+        s := value.as_str() ?? continue;
+        if s.bytes() == name { return true; }
+    }
+    return false;
+}
+
+fn release_tag(release: &json::Value) -> u8[] {
+    v := release.get(b"tag_name") ?? return u8[];
+    s := v.as_str() ?? return u8[];
+    return s.bytes().copy();
+}
+
+// Returns the requested release version if the installation is current or was successfully updated.
+// A check prints the available version but does not stage anything.
+pub fn run(current: &[u8], check: bool) -> u8[]? {
+    raw := command(&u8[][b"curl".copy(), b"--disable".copy(), b"--fail".copy(), b"--silent".copy(), b"--show-error".copy(), b"--location".copy(), b"--proto".copy(), b"=https".copy(), b"--proto-redir".copy(), b"=https".copy(), b"--connect-timeout".copy(), b"10".copy(), b"--max-time".copy(), b"30".copy(), b"--max-filesize".copy(), b"1048576".copy(), b"https://api.github.com/repos/borg-ml/agent/releases/latest".copy()]) ?? return None;
+    release := match json::parse(&raw) {
+        r: json::Value => r,
+        _ => { println("borg update: invalid GitHub release metadata"); return None; }
+    };
+    tag := release_tag(&release);
+    if !tag.starts_with(b"v") { println("borg update: invalid release tag"); return None; }
+    next := triplet(&tag[1..]) ?? return None;
+    have := triplet(current) ?? return None;
+    mut newer := false;
+    for i in 3 {
+        if next[i] != have[i] { newer = next[i] > have[i]; break; }
+    }
+    version := tag[1..].to_text_lossy();
+    if !newer {
+        v := current.to_text_lossy();
+        println(f"Borg {v} is up to date.");
+        return Some(current.copy());
+    }
+    let Some(triple) = platform() else {
+        println("borg update: unsupported platform");
+        return None;
+    };
+    target := triple.to_text_lossy();
+    asset := f"borg-{target}.tar.gz";
+    sum := f"{asset}.sha256";
+    if !has_asset(&release, asset.bytes()) || !has_asset(&release, sum.bytes()) {
+        println(f"borg update: {version} has no verified package for {target}");
+        return None;
+    }
+    if !check {
+        exe := process::executable();
+        if !exe.ends_with(b"/bin/borg") {
+            println("borg update: install Borg under <prefix>/bin/borg before self-updating");
+            return None;
+        }
+        prefix := exe[..exe.len() - 9].copy();
+        if prefix.len() == 0 {
+            println("borg update: refusing to update /bin directly");
+            return None;
+        }
+        println(f"Downloading Borg {version} for {target}...");
+        args := u8[][b"sh".copy(), b"-c".copy(), INSTALL.bytes().copy(), b"borg-update".copy(), prefix, tag.copy(), asset.bytes().copy(),
+            b"lib/libborg_client.so".copy(), b"share/borg/python/borg_worker.py".copy(), b"share/borg/python/borg_sdk.py".copy(),
+            b"share/borg/python/protocol.py".copy(), b"share/borg/python/borg_worker_bun.js".copy(), b"bin/borg-relay".copy(), b"bin/borg-capture".copy(),
+            b"bin/borg-capture-hud".copy(), b"bin/borg-evdev".copy(), b"bin/borg-cua-linux".copy(), b"bin/borg-display".copy(), b"bin/borgd".copy(), b"bin/borg".copy()];
+        _ := command(&args) ?? return None;
+        println(f"Updated Borg to {version}. New clients will use it; the local daemon upgrades when idle.");
+    } else {
+        println(f"Borg {version} is available. Run `borg update` to install it.");
+    }
+    return Some(tag[1..].copy());
+}

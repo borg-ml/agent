@@ -10239,7 +10239,8 @@ pub enum CliCommand: u8 {
     Help = 7,
     Error = 8,
     Remote = 9,
-    Login = 10
+    Login = 10,
+    Update = 11
 }
 
 pub struct Cli {
@@ -10316,8 +10317,8 @@ pub fn parse_cli(args: &u8[][]) -> Cli {
     while i < args.len() {
         a := args[i].copy();
         // Subcommands that pass everything after them through.
-        if (words.len() == 0) && (c.command == .Tui) && ((a == "capture") || (a == "migrate") || (a == "remote") || (a == "login")) {
-            c.command = if a == "capture" { .Capture } else if a == "migrate" { .Migrate } else if a == "remote" { .Remote } else { .Login };
+        if (words.len() == 0) && (c.command == .Tui) && ((a == "capture") || (a == "migrate") || (a == "remote") || (a == "login") || (a == "update")) {
+            c.command = if a == "capture" { .Capture } else if a == "migrate" { .Migrate } else if a == "remote" { .Remote } else if a == "update" { .Update } else { .Login };
             for k in (i + 1)..args.len() {
                 c.rest.push(args[k].copy());
             }

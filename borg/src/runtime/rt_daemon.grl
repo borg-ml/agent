@@ -14534,6 +14534,19 @@ impl Daemon {
         if method == b"daemon.status" {
             return self.status_json();
         }
+        if method == b"daemon.update.force" {
+            if self.conns[i].wire != WIRE_LOCAL { return derr(b"local socket required"); }
+            if self.update_exe.len() == 0 { return derr(b"daemon self-update is disabled"); }
+            path := self.update_exe.bytes().copy();
+            if stat_executable(&path).is_none() { return derr(b"replacement daemon is not executable"); }
+            hash := read_executable_hash(&path) ?? return derr(b"cannot read replacement daemon");
+            if hash == self.update_base_hash {
+                return jobj(json::Member[jm("status", jstr(b"current"))]);
+            }
+            self.update_ready = true;
+            self.stopping = true;
+            return jobj(json::Member[jm("status", jstr(b"restarting"))]);
+        }
         if method == b"session.prompt" {
             raw := parse_uuid_text(jget_str(params, b"session_id").bytes()) ?? return derr(b"session_id must be a UUID");
             si := self.find_session(&raw) ?? return derr(b"unknown session");

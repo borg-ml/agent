@@ -20,6 +20,16 @@ Borg Agent is a local-first coding agent built in **Grail `0.4.0`** with a nativ
 | `configs/` | Example configuration files (`agent.example.toml`, `editor.example.toml`, `ghostty-borg.conf`) |
 | `docs/` | Architecture, engineering specs, and operational docs |
 
+## Updating a release installation
+
+Run `borg update` to download and verify the latest GitHub release for your
+platform and update the installation containing the running `borg` command.
+The local daemon adopts the replacement when idle. `borg update --check` only
+reports availability; `borg update --force` asks the local daemon to hand off a
+pending update immediately and may interrupt active work. It does not reinstall
+the current release. An older daemon without forced handoff support still
+upgrades normally when idle.
+
 ## Building and testing
 
 ```bash

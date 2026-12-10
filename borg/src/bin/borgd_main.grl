@@ -277,7 +277,7 @@ fn start(given: Cli, raw_argv: &string[]) -> u64 {
     if d.update_ready {
         exe := d.cfg.self_update_path.bytes().copy();
         exe_text := exe.text();
-        println(f"borgd: binary updated on disk while idle; restarting {exe_text}");
+        println(f"borgd: binary updated on disk; restarting {exe_text}");
         unmask_signals();
         reexec(&exe, raw_argv);
         println(f"borgd: self-update execv failed for {exe_text}");

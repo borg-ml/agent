@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.25.5)
 
+- Restored `borg update`, `borg update --check`, and `borg update --force` for verified GitHub release installs and local daemon handoff.
+
 - Fixed image attachments appearing blank in Ghostty and other Kitty-graphics terminals: the message background no longer covers the image.
 - Kept the spinner moving while a subagent works even if the parent session is idle.
 

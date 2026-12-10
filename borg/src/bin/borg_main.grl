@@ -18,6 +18,7 @@ use net_tunnel;
 use prov_acp;
 use prov_types;
 use rt_migrate;
+use borg_update;
 
 extern "C" lib "c" as "read" fn c_read(fd: i32, buf: &mut [u8]) -> i64;
 
@@ -43,6 +44,7 @@ Usage:
   borg remote <command> [--json]  remote access: status, enroll, sync, pair, peers, unpair
   borg doctor [--json]            check libraries, terminal and borgd
   borg status                     is the local borgd running?
+  borg update [--check|--force]   install the latest release; --force interrupts busy local work
   borg capture [ARGS...]          run borg-capture
   borg migrate [ARGS...]          migrate Borg 1 data to v2
   borg --version | --help
@@ -901,6 +903,42 @@ fn status() -> u64 {
     return 1;
 }
 
+fn update(rest: &u8[][]) -> u64 {
+    mut force := false;
+    mut check := false;
+    for arg in rest {
+        if arg == "--force" { force = true; }
+        else if arg == "--check" { check = true; }
+        else if (arg == "--help") || (arg == "-h") { println("Usage: borg update [--check|--force]"); return 0; }
+        else { println("Usage: borg update [--check|--force]"); return 2; }
+    }
+    if force && check { println("borg update: --check and --force cannot be combined"); return 2; }
+    target := borg_update::run(VERSION.bytes(), check) ?? return 1;
+    if !force { return 0; }
+    sock := tui_app::borgd_socket();
+    if !tui_app::socket_alive(&sock) { return 0; }
+    params := json::Value::Object(json::Member[]);
+    let Some(reply) = local_rpc_at(&sock, b"daemon.update.force", params, 5000) else {
+        println("borg update: local daemon did not confirm the forced handoff");
+        return 1;
+    };
+    if let Some(result) = reply.get(b"result") {
+        state := field_text(result, b"status");
+        if state == b"restarting" { println("Restarting the local daemon; busy work may be interrupted."); }
+        else { println("The local daemon has no pending binary update."); }
+        return 0;
+    }
+    // An older daemon may not support the force RPC yet. A completed idle upgrade is success.
+    if let Some(status_reply) = local_rpc_at(&sock, b"daemon.status", json::Value::Object(json::Member[]), 5000) {
+        if let Some(status) = status_reply.get(b"result") {
+            if field_text(status, b"version") == target { return 0; }
+        }
+    }
+    reason := field_text(&reply, b"error").to_text_lossy();
+    println(f"borg update: forced handoff unavailable ({reason}); the local daemon can still upgrade when idle");
+    return 1;
+}
+
 // ---- borg migrate ----
 
 fn migrate(rest: &u8[][]) -> u64 {
@@ -1292,6 +1330,7 @@ fn main() -> u64 {
         .Capture => { return run_sibling("borg-capture", &cli.rest); },
         .Migrate => { return migrate(&cli.rest); },
         .Remote => { return remote(&cli.rest); },
+        .Update => { return update(&cli.rest); },
         .Login => { return login(&cli); },
         .Tui => { return tui(&cli, ""); }
     }
