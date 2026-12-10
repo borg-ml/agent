@@ -392,11 +392,12 @@ fn exec_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext) {
             took := tool_builtins::now_ms() - started;
             check(t, out.timed_out, "exec timeout reported");
             check(t, took < 3000, f"exec timeout is prompt ({took} ms)");
-            check(
-                t,
-                !tool_builtins::group_alive(out.pgid),
-                "exec timeout kills the whole process group"
-            );
+            // A killed child can still be visible until the kernel and its reaper finish.
+            deadline := tool_builtins::now_ms() + 500;
+            while tool_builtins::group_alive(out.pgid) && (tool_builtins::now_ms() < deadline) {
+                tool_builtins::wait_fds(&[], 1, 5);
+            }
+            check(t, !tool_builtins::group_alive(out.pgid), "exec timeout kills the whole process group");
         },
         e: tool_builtins::ToolError => {
             check(t, false, f"exec timeout run: {e.show()}");
