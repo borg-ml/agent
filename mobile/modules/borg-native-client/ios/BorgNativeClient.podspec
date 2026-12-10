@@ -10,7 +10,7 @@
 # extension: E2E wake decryption without React Native).
 Pod::Spec.new do |s|
   s.name         = "BorgNativeClient"
-  s.version      = "0.25.4"
+  s.version      = "0.25.5"
   s.summary      = "Borg Protocol v2 native client (borg_client + borg_tls + borg_push) for React Native"
   s.homepage     = "https://github.com/borg-ml/agent"
   s.license      = { :type => "Apache-2.0" }

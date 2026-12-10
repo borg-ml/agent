@@ -1,6 +1,6 @@
 {
   "name": "@borg/client",
-  "version": "0.25.4",
+  "version": "0.25.5",
   "private": true,
   "type": "module",
   "description": "Shared Borg Remote v2 client runtime (pure-TS hybrid PQC tunnel) for web and React Native.",

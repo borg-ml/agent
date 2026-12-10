@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.25.4)
+## Unreleased (since 0.25.5)
+
+## 0.25.5 (2026-12-10)
 
 - Removed the duplicate Plan progress badge above the TUI composer. The Plan card and footer to-dos shortcut are unchanged.
 - Fixed duplicate transcript messages when sending or steering with a text-only prompt, and restored attached image previews inside the sender's message card.
