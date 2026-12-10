@@ -3786,8 +3786,8 @@ fn pending_strip_bg_fold_responding_and_kitty_regressions(st: &mut Stats) {
     // 5. Unique Kitty placement IDs prevent same-image duplicates from clobbering each other.
     mut k1 := u8[];
     mut k2 := u8[];
-    tui_widgets::kitty_place_escape_px_id(&mut k1, 2, 4, 9, 1, 20, 8, 8, 0, 200, 160, 20, true);
-    tui_widgets::kitty_place_escape_px_id(&mut k2, 2, 14, 9, 2, 20, 8, 8, 0, 200, 160, 20, true);
+    tui_widgets::kitty_place_escape_px_id(&mut k1, 2, 4, 9, 1, 20, 8, 8, 0, 200, 160, 20, true, false);
+    tui_widgets::kitty_place_escape_px_id(&mut k2, 2, 14, 9, 2, 20, 8, 8, 0, 200, 160, 20, true, false);
     check(st, "kitty_place_escape_px_id emits distinct p= IDs", k1.find(",p=1,").is_some() && k2.find(",p=2,").is_some());
 }
 

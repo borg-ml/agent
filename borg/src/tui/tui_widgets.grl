@@ -447,6 +447,7 @@ pub fn turn_state_name(s: u16) -> &'static str {
 // Where an image tile was laid out this frame, for the app to place with a graphics protocol.
 pub struct ImageSlot {
     pub item: u64,
+    pub on_card: bool,
     pub x: u16,
     pub y: u16,
     pub cols: u16,
@@ -2627,6 +2628,7 @@ fn draw_transcript_band(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tu
                     if vis_start < vis_end {
                         m.image_slots.push(ImageSlot {
                             item: i,
+                            on_card: m.rendered.meta[img_start].entry_idx != r.entry_idx,
                             x: lay.x0 + 2,
                             y: lay.transcript_y + (vis_start - first).u16(),
                             cols: fit.cols.u16(),
@@ -4829,10 +4831,9 @@ pub fn kitty_transmit_escape(data: &[u8], cols: u32, rows: u32, image_id: u32) -
 }
 
 // Appends cursor positioning + a Kitty `a=p` placement for an already-transmitted `image_id`.
-// Uses `z=-1073741825` (< INT32_MIN/2) so opaque floating menus (`COMMAND_PANEL_BG`) composite cleanly above images without
-// hiding or flickering them. When real terminal cell pixels are known, omits `c=`/`r=` so the
-// terminal blits exact 1:1 device pixels without fractional resampling blur.
-pub fn kitty_place_escape_px_id(out: &mut u8[], x: u16, y: u16, image_id: u32, place_id: u32, cols: u16, vis_rows: u16, full_rows: u16, skip_rows: u16, px_w: u32, px_h: u32, cell_h: u32, cell_known: bool) {
+// Standalone tiles stay below cell backgrounds so opaque overlays mask them. Card attachments
+// sit above the card background but below text. Known cell sizes avoid terminal resampling.
+pub fn kitty_place_escape_px_id(out: &mut u8[], x: u16, y: u16, image_id: u32, place_id: u32, cols: u16, vis_rows: u16, full_rows: u16, skip_rows: u16, px_w: u32, px_h: u32, cell_h: u32, cell_known: bool, on_card: bool) {
     if (image_id == 0) || (cols == 0) || (vis_rows == 0) || (full_rows == 0) {
         return;
     }
@@ -4862,7 +4863,7 @@ pub fn kitty_place_escape_px_id(out: &mut u8[], x: u16, y: u16, image_id: u32, p
     tui_term::push_dec(out, image_id.u64());
     out.append(",p=");
     tui_term::push_dec(out, place_id.max(1).u64());
-    out.append(",C=1,z=-1073741825");
+    out.append(if on_card { ",C=1,z=-1" } else { ",C=1,z=-1073741825" });
     if cropped && (px_w != 0) && (px_h != 0) {
         out.append(",x=0,y=");
         tui_term::push_dec(out, sy);
@@ -4878,12 +4879,4 @@ pub fn kitty_place_escape_px_id(out: &mut u8[], x: u16, y: u16, image_id: u32, p
         tui_term::push_dec(out, vis_rows.u64());
     }
     out.append(",q=2\x1b\\");
-}
-
-pub fn kitty_place_escape_px(out: &mut u8[], x: u16, y: u16, image_id: u32, cols: u16, vis_rows: u16, full_rows: u16, skip_rows: u16, px_w: u32, px_h: u32, cell_h: u32, cell_known: bool) {
-    kitty_place_escape_px_id(out, x, y, image_id, 1, cols, vis_rows, full_rows, skip_rows, px_w, px_h, cell_h, cell_known);
-}
-
-pub fn kitty_place_escape(out: &mut u8[], x: u16, y: u16, image_id: u32, cols: u16, vis_rows: u16, full_rows: u16, skip_rows: u16, px_w: u32, px_h: u32) {
-    kitty_place_escape_px_id(out, x, y, image_id, 1, cols, vis_rows, full_rows, skip_rows, px_w, px_h, 20, false);
 }

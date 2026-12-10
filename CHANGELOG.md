@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.25.5)
 
+- Fixed image attachments appearing blank in Ghostty and other Kitty-graphics terminals: the message background no longer covers the image.
+- Kept the spinner moving while a subagent works even if the parent session is idle.
+
 ## 0.25.5 (2026-12-10)
 
 - Removed the duplicate Plan progress badge above the TUI composer. The Plan card and footer to-dos shortcut are unchanged.

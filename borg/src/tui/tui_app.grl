@@ -8644,7 +8644,18 @@ impl AppController {
         if self.model.shell_menu_open && AppController::rects_overlap(sl.x, sl.y, sl.cols, sl.rows, self.model.shell_box) {
             return true;
         }
-        return false;
+        if self.model.popup_open() {
+            match &self.model.picker {
+                Some(p) => {
+                    r := tui_state::Rect { x: p.frame.x, y: p.frame.y, w: p.frame.w, h: p.frame.h };
+                    if AppController::rects_overlap(sl.x, sl.y, sl.cols, sl.rows, r) {
+                        return true;
+                    }
+                },
+                None => {}
+            }
+        }
+        return AppController::rects_overlap(sl.x, sl.y, sl.cols, sl.rows, self.model.last_tooltip_rect);
     }
 
     fn draw_images(&mut self, out: &mut u8[], clear_kitty: bool) {
@@ -8664,7 +8675,7 @@ impl AppController {
             if slot.item >= self.model.items.len() {
                 continue;
             }
-            if (self.img_proto != .Kitty) && self.slot_overlaps_floating_menu(slot, otag) {
+            if ((self.img_proto != .Kitty) || slot.on_card) && self.slot_overlaps_floating_menu(slot, otag) {
                 continue;
             }
             bid := self.model.items[slot.item].ref_id.copy();
@@ -8754,7 +8765,7 @@ impl AppController {
                     out.append(&tx_bytes);
                 }
                 ce := &self.img_cache[ci];
-                tui_widgets::kitty_place_escape_px_id(out, slot.x, slot.y, ce.kitty_id, place_id, slot.cols, slot.rows, slot.full_rows, slot.skip_rows, ce.px_w, ce.px_h, ch, cell_known);
+                tui_widgets::kitty_place_escape_px_id(out, slot.x, slot.y, ce.kitty_id, place_id, slot.cols, slot.rows, slot.full_rows, slot.skip_rows, ce.px_w, ce.px_h, ch, cell_known, slot.on_card);
                 place_id += 1;
                 self.kitty_drawn = true;
             } else if self.img_proto == .Halfblock {
@@ -9940,14 +9951,18 @@ impl AppController {
         if (out.len() != start) || img_redraw {
             self.img_dirty = false;
             (otag, _) := tui_widgets::top_overlay(&self.state);
-            // Floating menus (`TeamDrawer`, hover menus, popups) paint opaque `COMMAND_PANEL_BG`
-            // above `z=-1073741825` Kitty placements, so only centered/full modals hide images.
+            // Modal overlays hide every placement. Floating panels mask standalone Kitty tiles
+            // themselves, but overlapping card attachments must be removed and restored.
             overlay_blocks := (otag != 0) && (otag != 8);
             mut kkey: u64 = if overlay_blocks { 1 } else { 2 };
             if !overlay_blocks {
                 kkey = (kkey ^ ((self.model.img_cell_w.u64() << 32) | self.model.img_cell_h.u64())).wrap_mul(1099511628211);
                 for sl in &self.model.image_slots {
-                    kkey = (kkey ^ sl.item).wrap_mul(1099511628211);
+                    if sl.on_card && self.slot_overlaps_floating_menu(sl, otag) {
+                        continue;
+                    }
+                    layer: u64 = if sl.on_card { 1 } else { 0 };
+                    kkey = (kkey ^ (sl.item * 2 + layer)).wrap_mul(1099511628211);
                     kkey = (kkey ^ ((sl.x.u64() << 48) | (sl.y.u64() << 32) | (sl.cols.u64() << 16) | sl.rows.u64())).wrap_mul(1099511628211);
                     kkey = (kkey ^ ((sl.full_rows.u64() << 16) | sl.skip_rows.u64())).wrap_mul(1099511628211);
                 }
