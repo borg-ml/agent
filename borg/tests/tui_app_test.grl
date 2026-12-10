@@ -220,7 +220,7 @@ fn launch_88x56(st: &mut Stats) {
     check(st, "cursor after the marker", app.grid.next.cursor.visible && (app.grid.next.cursor.x == 18) && (app.grid.next.cursor.y == 28));
     row_is(st, &app, 31, "                           commands / · palette menu tab or ?");
     check(st, "hint keys gray, words dark gray", (cell_at(&app, 36, 31).fg == tui_term::GRAY) && (cell_at(&app, 27, 31).fg == tui_term::DARK_GRAY));
-    status := "● offline · claude-opus-5-5 · high · auto approvals · ~/agent";
+    status := "● waiting · claude-opus-5-5 · high · auto approvals · ~/agent";
     check(st, "centered launch status line", (row(&app, 55).trim() == status) && (col_of(&app, 55, "●") == ((88 - tui_term::text_width(status)) / 2 + 1).u16()) && (cell_at(&app, col_of(&app, 55, "auto"), 55).fg == tui_term::YELLOW));
     // Hover lifts a button to black on orange; clicks open what they name.
     hover(&mut app, 3, 1);
@@ -3968,7 +3968,7 @@ fn compaction_start_end_and_resume_regressions(st: &mut Stats) {
     sev.capnp = sb.bytes().copy();
     app.ingest(&sev);
     frame(&mut app, 10_000);
-    check(st, "compaction_started renders live Compacting card", (app.model.items.len() == 1) && (app.model.items[0].kind == .Compaction) && app.model.items[0].streaming && find_row(&app, "Compacting").is_some() && find_row(&app, "● compacting").is_some());
+    check(st, "compaction_started renders live Compacting card", (app.model.items.len() == 1) && (app.model.items[0].kind == .Compaction) && app.model.items[0].streaming && find_row(&app, "Compacting").is_some() && tui_widgets::status_input(&app.model, &app.state).state == .Busy);
 
     // 3. compaction_summary settles the start card (with frozen duration) and renders Compacted context card.
     mut eb := borg_proto::Builder::new();

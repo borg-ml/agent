@@ -9411,7 +9411,7 @@ impl AppController {
         if now_active && !was {
             self.model.turn_started_ms = self.now_ms;
         }
-        self.model.status_label = if state == tui_widgets::TURN_AWAITING_APPROVAL { "approval".bytes().copy() } else if state == tui_widgets::TURN_AWAITING_INPUT { "waiting".bytes().copy() } else if state == tui_widgets::TURN_CANCELLING { "cancelling".bytes().copy() } else if now_active { u8[] } else if (state == tui_widgets::TURN_FAILED) || (state == tui_widgets::TURN_CANCELLED) { tui_widgets::turn_state_name(state).bytes().copy() } else { u8[] };
+        self.model.status_label = if state == tui_widgets::TURN_AWAITING_APPROVAL { "approval".bytes().copy() } else if state == tui_widgets::TURN_AWAITING_INPUT { "waiting".bytes().copy() } else if state == tui_widgets::TURN_CANCELLING { "cancelling".bytes().copy() } else if state == tui_widgets::TURN_QUEUED { "starting".bytes().copy() } else { u8[] };
         if !now_active {
             self.settle_running_compactions(self.wall_ms());
         }

@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.25.5)
 
+- Limited the status bar to Starting, Ready, Running, Waiting, and Stopping; restart interruptions are noted in the transcript.
+
 - Removed the fixed 16-subagent limit per team.
 - Preserved saved model history when the static prompt prefix changes across a restart.
 

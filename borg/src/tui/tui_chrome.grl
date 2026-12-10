@@ -2111,10 +2111,8 @@ pub enum RunState: u8 {
     Ready = 0,
     Busy = 1,
     Stopping = 2,
-    Reconnecting = 3,
-    Offline = 4,
-    Waiting = 5,
-    Approval = 6
+    Starting = 3,
+    Waiting = 4
 }
 
 // What the footer's left side explains: the context-sensitive key hints.
@@ -2129,8 +2127,9 @@ pub enum HintContext: u8 {
 
 pub struct StatusInput {
     pub state: RunState,
-    // Overrides the state word (e.g. `thinking`, `running bash`).
-    pub turn_label: u8[],
+    pub offline: bool,
+    pub pairing_required: bool,
+    pub approval: bool,
     pub elapsed_ms: u64,
     pub spinner_frame: u8,
     pub model: u8[],
@@ -2180,7 +2179,9 @@ impl StatusInput {
     pub fn new() -> StatusInput {
         return StatusInput {
             state: .Ready,
-            turn_label: u8[],
+            offline: false,
+            pairing_required: false,
+            approval: false,
             elapsed_ms: 0,
             spinner_frame: 0,
             model: u8[],
@@ -2278,17 +2279,11 @@ fn state_word(s: RunState) -> &'static str {
     if s == .Waiting {
         return "waiting";
     }
-    if s == .Approval {
-        return "approval";
-    }
     if s == .Stopping {
         return "stopping";
     }
-    if s == .Reconnecting {
-        return "reconnecting";
-    }
-    if s == .Offline {
-        return "offline";
+    if s == .Starting {
+        return "starting";
     }
     return "ready";
 }
@@ -2298,11 +2293,8 @@ fn state_color(s: RunState) -> tui_term::Color {
     if s == .Busy {
         return tui_term::RUNNING_STATUS_PEACH;
     }
-    if (s == .Approval) || (s == .Stopping) || (s == .Reconnecting) {
+    if (s == .Stopping) || (s == .Starting) {
         return tui_term::YELLOW;
-    }
-    if s == .Offline {
-        return tui_term::LIGHT_RED;
     }
     return tui_term::GRAY;
 }
@@ -2421,10 +2413,14 @@ pub fn pill_tooltip(kind: PillKind, input: &StatusInput) -> u8[] {
                 t.append("Working · ");
                 t.append(&fmt_elapsed(input.elapsed_ms));
                 t.append(" · click or Esc to interrupt");
-            } else if input.state == .Offline {
+            } else if input.pairing_required {
+                t.append("Pairing required to connect to this daemon");
+            } else if input.offline {
                 t.append("The daemon is offline · /doctor to diagnose");
-            } else if input.state == .Reconnecting {
-                t.append("Reconnecting to the daemon…");
+            } else if input.approval {
+                t.append("Waiting for your approval");
+            } else if input.state == .Starting {
+                t.append("Getting ready…");
             } else if input.state == .Stopping {
                 t.append("Stopping the current turn…");
             } else {
@@ -2616,27 +2612,24 @@ fn draw_segs(grid: &mut tui_term::CellGrid, segs: &Seg[], x0: u64, y: u64, max_x
 // OG `status_control_spans`: ` {glyph} {label}` plus ` {elapsed}` while working.
 fn status_seg(input: &StatusInput) -> Seg {
     hovered := input.is_hovered(.Status);
-    waiting := (input.state == .Waiting) || (input.turn_label == "waiting");
-    color := if waiting { tui_term::GRAY } else if input.focused_subagent && ((input.state == .Ready) || (input.state == .Busy)) { tui_term::SUBAGENT_PURPLE } else { state_color(input.state) };
-    actionable := (input.state == .Busy) || (input.state == .Approval) || (input.state == .Offline);
+    waiting := input.state == .Waiting;
+    color := if input.offline { tui_term::LIGHT_RED } else if input.approval { tui_term::YELLOW } else if input.focused_subagent && ((input.state == .Ready) || (input.state == .Busy)) { tui_term::SUBAGENT_PURPLE } else { state_color(input.state) };
+    actionable := (input.state == .Busy) || input.approval || input.offline;
     highlight := hovered && actionable;
     mut fgc := color;
     if highlight {
         fgc = tui_term::WHITE;
     }
     mut glyph := bytes_of(" ");
-    if waiting {
-        glyph.append("◔");
-    } else if input.state == .Approval {
+    if input.approval {
         glyph.append("●");
+    } else if waiting && !input.offline {
+        glyph.append("◔");
     } else {
-        glyph.append(status_glyph(input.state == .Busy, input.spinner_frame, input.state == .Offline).bytes());
+        glyph.append(status_glyph(input.state == .Busy, input.spinner_frame, input.offline).bytes());
     }
     glyph.push(32);
-    mut label := input.turn_label.copy();
-    if label.len() == 0 {
-        label = bytes_of(state_word(input.state).bytes());
-    }
+    label := state_word(input.state);
     mut attrs: u16 = 0;
     if highlight {
         attrs = tui_term::ATTR_BOLD;
@@ -2647,7 +2640,7 @@ fn status_seg(input: &StatusInput) -> Seg {
     if highlight {
         lattrs = tui_term::ATTR_BOLD | tui_term::ATTR_UNDERLINE;
     }
-    spans.push(sp(&label, st(fgc, tui_term::RESET, lattrs)));
+    spans.push(sp(label.bytes(), st(fgc, tui_term::RESET, lattrs)));
     if (input.state == .Busy) && !waiting && (input.elapsed_ms >= 1000) {
         mut e := bytes_of(" ");
         e.append(&fmt_elapsed(input.elapsed_ms));

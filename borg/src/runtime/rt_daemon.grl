@@ -3247,10 +3247,7 @@ impl Daemon {
             }
             self.sessions[si].was_running_on_boot = false;
             if (self.sessions[si].approvals.len() > 0) || self.sessions[si].interrupted_by_parent {
-                self.sessions[si].last_turn_state = borg_proto::TURN_STATE_CANCELLED;
-                self.sessions[si].last_turn_detail = "interrupted by restart".to_string();
-                self.save_session_prefs(si);
-                self.set_state(si, borg_proto::TURN_STATE_CANCELLED, b"interrupted by restart");
+                self.mark_interrupted_by_restart(si);
                 continue;
             }
             sid := self.sessions[si].sid;
@@ -3272,11 +3269,17 @@ impl Daemon {
                 self.start_turn_with_blobs_direct(si, resume_prompt, &string[], false, false);
                 continue;
             }
-            self.sessions[si].last_turn_state = borg_proto::TURN_STATE_CANCELLED;
-            self.sessions[si].last_turn_detail = "interrupted by restart".to_string();
-            self.save_session_prefs(si);
-            self.set_state(si, borg_proto::TURN_STATE_CANCELLED, b"interrupted by restart");
+            self.mark_interrupted_by_restart(si);
         }
+    }
+
+    fn mark_interrupted_by_restart(&mut self, si: u64) {
+        self.sessions[si].last_turn_state = borg_proto::TURN_STATE_CANCELLED;
+        self.sessions[si].last_turn_detail = "interrupted by restart".to_string();
+        self.save_session_prefs(si);
+        turn := self.sessions[si].turn.id;
+        self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, b"Turn interrupted by daemon restart.", b"turn_cancelled");
+        self.set_state(si, borg_proto::TURN_STATE_CANCELLED, b"interrupted by restart");
     }
 
     fn store_reconcile(&self) -> rt_durable::RecoveredEffect[] {

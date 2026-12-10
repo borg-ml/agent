@@ -2855,32 +2855,25 @@ pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInp
     v := &m.settings.values;
     mut i := tui_chrome::StatusInput::new();
     sync := m.header.sync;
-    if m.approval.is_some() {
-        i.state = .Approval;
+    if m.turn_active && (m.status_label == "cancelling") {
+        i.state = .Stopping;
+    } else if m.approval.is_some() || (m.turn_active && (m.status_label == "approval")) {
+        i.state = .Waiting;
+        i.approval = true;
     } else if m.turn_active {
         if (m.status_label == "waiting") || has_running_wait_tool(&m.items) {
             i.state = .Waiting;
+        } else if m.status_label == "starting" {
+            i.state = .Starting;
         } else {
             i.state = .Busy;
         }
     } else if (sync == .Offline) || (sync == .Pair) {
-        if m.connecting {
-            i.state = .Reconnecting;
-            i.turn_label = "connecting".bytes().copy();
-        } else {
-            i.state = .Offline;
-        }
-        if sync == .Pair {
-            i.turn_label = "pairing required".bytes().copy();
-        }
+        i.state = if m.connecting { .Starting } else { .Waiting };
+        i.offline = !m.connecting;
+        i.pairing_required = sync == .Pair;
     } else if (m.watches_count > 0) || (m.shells_count > 0) {
         i.state = .Waiting;
-    }
-    if m.status_label.len() != 0 {
-        i.turn_label = m.status_label.copy();
-        if m.status_label == "waiting" {
-            i.state = .Waiting;
-        }
     }
     if (i.state == .Busy) && (m.turn_started_ms != 0) && (m.now_ms > m.turn_started_ms) {
         i.elapsed_ms = m.now_ms - m.turn_started_ms;
