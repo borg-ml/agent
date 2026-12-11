@@ -187,6 +187,20 @@ class WorkerTest(unittest.TestCase):
         # The Code Mode prompt documents the keyword form.
         w.value("borg.show_image(paths=['b.png'])")
         self.assertEqual(w.host_calls[-1]["arguments"]["arguments"], {"paths": ["b.png"]})
+        w.value("borg.show_image(paths='single.png')")
+        self.assertEqual(w.host_calls[-1]["arguments"]["arguments"], {"paths": ["single.png"]})
+        # borg.image omits `show` when unspecified so daemon applies depth-based default.
+        w.value("borg.image('a.png')")
+        self.assertEqual(w.host_calls[-1]["operation"], "inspect_image")
+        self.assertEqual(w.host_calls[-1]["arguments"], {"paths": ["a.png"]})
+        w.value("borg.image('a.png', show=None)")
+        self.assertEqual(w.host_calls[-1]["arguments"], {"paths": ["a.png"]})
+        w.value("borg.image('a.png', show=False)")
+        self.assertEqual(w.host_calls[-1]["arguments"], {"paths": ["a.png"], "show": False})
+        w.value("borg.image('a.png', show=True, caption='cap')")
+        self.assertEqual(w.host_calls[-1]["arguments"], {"paths": ["a.png"], "show": True, "caption": "cap"})
+        w.value("borg.image(paths='single.png', show=False)")
+        self.assertEqual(w.host_calls[-1]["arguments"], {"paths": ["single.png"], "show": False})
 
     def test_batch_dispatches_concurrently_and_propagates_errors(self):
         w = self.worker

@@ -2169,6 +2169,15 @@ fn test_acp_image_steer_and_local_images(t: &mut Tally, mock: &str) {
     large_path := f"{root}/ws/large.png";
     fs::write(large_path.bytes(), &big_png) ?? panic("write large.png");
 
+    acp_sid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&sid)! };
+    before_part_b_blocks := rt_durable::read_blocks(&d.store, &acp_sid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
+    mut before_part_b_imgs: u64 = 0;
+    for blk in &before_part_b_blocks {
+        match &blk.block {
+            .ImageRef(_) => { before_part_b_imgs += 1; },
+            _ => {}
+        }
+    }
     mut img_rpc := rpc_open(&f"{root}/run/borgd.sock");
     large_rep := rpc_call(
         &mut img_rpc,
@@ -2206,12 +2215,94 @@ fn test_acp_image_steer_and_local_images(t: &mut Tally, mock: &str) {
             ]))
         ])
     );
-    unsafe { ffi_sys::borg_fd_close(img_rpc.fd); }
     small_res := match small_rep.get(b"result") { Some(v) => v, None => &small_rep };
     small_content := rt_daemon::jget_str(small_res, b"content");
-    check(t, contains(small_content.bytes(), b"\"abs_path\"") && contains(small_content.bytes(), small_path.bytes()), "acp_img: small borg.image returns abs_path");
+    check(t, contains(small_content.bytes(), b"\"abs_path\"") && contains(small_content.bytes(), small_path.bytes()) && contains(small_content.bytes(), b"\"shown\":true"), "acp_img: small borg.image returns abs_path and auto-shows on top-level ACP");
     check(t, small_res.get(b"images").is_some(), "acp_img: <=7500B ACP MCP image still attached");
     check(t, !contains(small_content.bytes(), b"acp_image_note"), "acp_img: <=7500B ACP MCP image has no omission note");
+
+    // Explicit show=False suppresses transcript ImageRef emission on top-level ACP.
+    priv_rep := rpc_call(
+        &mut img_rpc,
+        &mut c,
+        &mut d,
+        804,
+        "agent_mcp.call",
+        rt_daemon::jobj(json::Member[
+            rt_daemon::jm("session_id", rt_daemon::jstr(&key)),
+            rt_daemon::jm("name", rt_daemon::jstr(b"runtime_exec")),
+            rt_daemon::jm("arguments", rt_daemon::jobj(json::Member[
+                rt_daemon::jm("action", rt_daemon::jstr(b"inspect private image")),
+                rt_daemon::jm("code", rt_daemon::jstr(b"borg.image('small.png', show=False)"))
+            ]))
+        ])
+    );
+    priv_res := match priv_rep.get(b"result") { Some(v) => v, None => &priv_rep };
+    priv_content := rt_daemon::jget_str(priv_res, b"content");
+    check(t, contains(priv_content.bytes(), b"\"shown\":false") && priv_res.get(b"images").is_some(), "acp_img: borg.image(show=False) marks shown=false and still attaches <=7500B image");
+
+    // borg.show_image on ACP both emits transcript ImageRef AND returns ACP-safe image attachment:
+    // <=7500B attaches inline, >7500B omits with acp_image_note + abs_path.
+    show_small_rep := rpc_call(
+        &mut img_rpc,
+        &mut c,
+        &mut d,
+        805,
+        "agent_mcp.call",
+        rt_daemon::jobj(json::Member[
+            rt_daemon::jm("session_id", rt_daemon::jstr(&key)),
+            rt_daemon::jm("name", rt_daemon::jstr(b"runtime_exec")),
+            rt_daemon::jm("arguments", rt_daemon::jobj(json::Member[
+                rt_daemon::jm("action", rt_daemon::jstr(b"show small image")),
+                rt_daemon::jm("code", rt_daemon::jstr(b"borg.show_image('small.png', caption='acp-small')"))
+            ]))
+        ])
+    );
+    show_small_res := match show_small_rep.get(b"result") { Some(v) => v, None => &show_small_rep };
+    show_small_content := rt_daemon::jget_str(show_small_res, b"content");
+    check(t, contains(show_small_content.bytes(), b"\"abs_path\"") && contains(show_small_content.bytes(), small_path.bytes()) && show_small_res.get(b"images").is_some() && !contains(show_small_content.bytes(), b"acp_image_note"),
+        f"acp_img: borg.show_image <=7500B attaches inline image and abs_path ({show_small_content})");
+
+    show_large_rep := rpc_call(
+        &mut img_rpc,
+        &mut c,
+        &mut d,
+        806,
+        "agent_mcp.call",
+        rt_daemon::jobj(json::Member[
+            rt_daemon::jm("session_id", rt_daemon::jstr(&key)),
+            rt_daemon::jm("name", rt_daemon::jstr(b"runtime_exec")),
+            rt_daemon::jm("arguments", rt_daemon::jobj(json::Member[
+                rt_daemon::jm("action", rt_daemon::jstr(b"show large image")),
+                rt_daemon::jm("code", rt_daemon::jstr(b"borg.show_image('large.png', caption='acp-large')"))
+            ]))
+        ])
+    );
+    unsafe { ffi_sys::borg_fd_close(img_rpc.fd); }
+    show_large_res := match show_large_rep.get(b"result") { Some(v) => v, None => &show_large_rep };
+    show_large_content := rt_daemon::jget_str(show_large_res, b"content");
+    check(t, contains(show_large_content.bytes(), b"\"abs_path\"") && contains(show_large_content.bytes(), large_path.bytes()) && show_large_res.get(b"images").is_none() && contains(show_large_content.bytes(), b"acp_image_note") && contains(show_large_content.bytes(), b"read_file"),
+        f"acp_img: borg.show_image >7500B omits oversized MCP block and guides read_file on abs_path ({show_large_content})");
+
+    // Verify transcript ImageRef delta across Part B on top-level ACP session:
+    // large borg.image (1) + small borg.image (1) + show=False (0) + show_image small (1) + show_image large (1) = +4.
+    acp_blocks := rt_durable::read_blocks(&d.store, &acp_sid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
+    mut acp_im_cnt: u64 = 0;
+    mut saw_acp_small := false;
+    mut saw_acp_large := false;
+    for blk in &acp_blocks {
+        match &blk.block {
+            .ImageRef(im) => {
+                acp_im_cnt += 1;
+                if im.alt == "acp-small" { saw_acp_small = true; }
+                if im.alt == "acp-large" { saw_acp_large = true; }
+            },
+            _ => {}
+        }
+    }
+    delta_imgs := acp_im_cnt - before_part_b_imgs;
+    check(t, (delta_imgs == 4) && saw_acp_small && saw_acp_large,
+        f"acp_img: Part B emitted 4 ImageRef blocks (0 for show=False; delta={delta_imgs}, total={acp_im_cnt}, before={before_part_b_imgs}, small={saw_acp_small}, large={saw_acp_large})");
 
     c.free();
     d.shutdown();

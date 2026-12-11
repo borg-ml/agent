@@ -938,22 +938,29 @@ fn test_background_waits(t: &mut Tally) {
     rm_rf(root.bytes());
 }
 
-// `borg.image` hands the model pixels: the image goes with the cell's result as an image block, never
-// as base64 text, whether the call is the cell's value or only assigned to a variable.
+// `borg.image` hands the model pixels (never as base64 text) and auto-shows to the human on
+// top-level sessions (depth 0) while defaulting to private (`show=False`) in subagents (depth > 0).
+// `show_image` (both via Code Mode and direct tool call) displays to the human AND attaches pixels.
 fn test_cell_images(t: &mut Tally) {
     root := tmp_root("cellimg");
     script := f"{root}/steps_provider.py";
     log := f"{root}/results.log";
     write_text(&script, steps_provider_script());
     mut args := string[];
-    args.push("[{\"name\": \"runtime_exec\", \"input\": {\"code\": \"import base64\\nopen('dot.png', 'wb').write(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='))\\nr = borg.image('dot.png')\"}}, {\"name\": \"runtime_exec\", \"input\": {\"code\": \"borg.image('dot.png')\"}}]".to_string());
+    mut steps := "[{\"name\": \"runtime_exec\", \"input\": {\"code\": \"import base64\\nopen('dot.png', 'wb').write(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='))\\nr = borg.image('dot.png')\\nr\"}}, ".to_string();
+    steps.append("{\"name\": \"runtime_exec\", \"input\": {\"code\": \"borg.image('dot.png', show=False)\"}}, ");
+    steps.append("{\"name\": \"runtime_exec\", \"input\": {\"code\": \"borg.show_image('dot.png', caption='via-codemode')\"}}, ");
+    steps.append("{\"name\": \"show_image\", \"input\": {\"paths\": [\"dot.png\"], \"caption\": \"via-direct\"}}, ");
+    steps.append("{\"name\": \"runtime_exec\", \"input\": {\"code\": \"borg.image('dot.png', show=True, caption='explicit-show')\"}}]");
+    args.push(steps);
     args.push(log.bytes().text());
     (child, hello) := start_script(&script, &args);
     mut prov := child;
     mut cfg := daemon_cfg(&root, &prov_types::text_of(&hello, b"url"));
     cfg.permission = .FullAccess;
     mut d := rt_daemon::Daemon::start(cfg)!;
-    si := d.create_session(&new_cmd(), f"{root}/ws".bytes(), b"cellimg", b"claude", b"mock-model")!;
+    root_raw := new_cmd();
+    si := d.create_session(&root_raw, f"{root}/ws".bytes(), b"cellimg", b"claude", b"mock-model")!;
     d.submit_prompt(si, b"look at dot.png", false);
     deadline := now() + 30000;
     while d.session_busy(si) && (now() < deadline) {
@@ -962,12 +969,90 @@ fn test_cell_images(t: &mut Tally) {
     results := fs::read(log.bytes()) ?? u8[];
     mut lines := u8[][];
     for l in results.split(b"\n") {
-        lines.push(l.copy());
+        if l.len() > 0 {
+            lines.push(l.copy());
+        }
     }
-    first := if lines.len() >= 1 { lines[0].copy() } else { u8[] };
-    second := if lines.len() >= 2 { lines[1].copy() } else { u8[] };
-    check(t, contains(&first, b"[images:1]") && !contains(&first, b"png_base64"), f"cellimg: an image kept in a variable still reaches the model as an image block ({first.text()})");
-    check(t, contains(&second, b"[images:1]") && contains(&second, b"\"out_width\":1") && !contains(&second, b"png_base64"), f"cellimg: borg.image as the cell value returns metadata and sends the pixels as an image block ({second.text()})");
+    s0 := if lines.len() >= 1 { lines[0].copy() } else { u8[] };
+    s1 := if lines.len() >= 2 { lines[1].copy() } else { u8[] };
+    s2 := if lines.len() >= 3 { lines[2].copy() } else { u8[] };
+    s3 := if lines.len() >= 4 { lines[3].copy() } else { u8[] };
+    s4 := if lines.len() >= 5 { lines[4].copy() } else { u8[] };
+    check(t, contains(&s0, b"[images:1]") && contains(&s0, b"\"shown\":true") && !contains(&s0, b"png_base64"),
+        f"cellimg: top-level borg.image defaults to show=True and attaches pixels ({s0.text()})");
+    check(t, contains(&s1, b"[images:1]") && contains(&s1, b"\"out_width\":1") && contains(&s1, b"\"shown\":false") && !contains(&s1, b"png_base64"),
+        f"cellimg: top-level borg.image(show=False) opts out of transcript display while attaching pixels ({s1.text()})");
+    check(t, contains(&s2, b"[images:1]") && contains(&s2, b"\"abs_path\"") && contains(&s2, b"\"attached\":true") && !contains(&s2, b"png_base64"),
+        f"cellimg: Code Mode borg.show_image attaches exactly one image block without base64 text ({s2.text()})");
+    check(t, contains(&s3, b"[images:1]") && contains(&s3, b"\"abs_path\"") && contains(&s3, b"\"attached\":true") && !contains(&s3, b"png_base64"),
+        f"cellimg: direct show_image attaches exactly one image block to the model ({s3.text()})");
+    check(t, contains(&s4, b"[images:1]") && contains(&s4, b"\"shown\":true") && !contains(&s4, b"png_base64"),
+        f"cellimg: top-level borg.image(show=True) displays and attaches pixels ({s4.text()})");
+
+    // Verify top-level session committed 4 ImageRef blocks (step 0 auto-show, step 2 borg.show_image,
+    // step 3 direct show_image, step 4 explicit show=True) and 0 for step 1 show=False.
+    root_sid := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&root_raw)! };
+    root_blocks := rt_durable::read_blocks(&d.store, &root_sid, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
+    mut root_imgs: u64 = 0;
+    mut saw_cm_alt := false;
+    mut saw_direct_alt := false;
+    mut saw_explicit_alt := false;
+    for blk in &root_blocks {
+        match &blk.block {
+            .ImageRef(im) => {
+                root_imgs += 1;
+                if im.alt == "via-codemode" { saw_cm_alt = true; }
+                if im.alt == "via-direct" { saw_direct_alt = true; }
+                if im.alt == "explicit-show" { saw_explicit_alt = true; }
+            },
+            _ => {}
+        }
+    }
+    check(t, (root_imgs == 4) && saw_cm_alt && saw_direct_alt && saw_explicit_alt,
+        f"cellimg: top-level session committed 4 ImageRef blocks (got {root_imgs}, cm={saw_cm_alt}, direct={saw_direct_alt}, explicit={saw_explicit_alt})");
+
+    // Now spawn a subagent (depth > 0) and run the exact same 5 steps: step 0 borg.image('dot.png')
+    // must default to show=False (3 ImageRef blocks total instead of 4).
+    _ := fs::write(log.bytes(), b"");
+    (sp_ok, sp_out) := tool(&mut d, si, "spawn_agent", "{\"task_name\":\"imgsub\",\"message\":\"inspect dot.png\"}");
+    check(t, sp_ok && contains(sp_out.bytes(), b"/root/imgsub"), f"cellimg: spawned subagent ({sp_out})");
+    sp_doc := prov_types::parse_json(sp_out.bytes()) ?? json::Value::Null;
+    sub_raw := rt_daemon::parse_uuid_text(rt_daemon::jget_str(&sp_doc, b"session_id").bytes()) ?? u8[];
+    sub_i := d.session_index(&sub_raw) ?? 0;
+    sub_dl := now() + 30000;
+    while (d.session_busy(sub_i) || d.session_busy(si)) && (now() < sub_dl) {
+        d.step(5);
+    }
+    sub_results := fs::read(log.bytes()) ?? u8[];
+    mut sub_lines := u8[][];
+    for l in sub_results.split(b"\n") {
+        if l.len() > 0 {
+            sub_lines.push(l.copy());
+        }
+    }
+    sub0 := if sub_lines.len() >= 1 { sub_lines[0].copy() } else { u8[] };
+    sub4 := if sub_lines.len() >= 5 { sub_lines[4].copy() } else { u8[] };
+    check(t, contains(&sub0, b"[images:1]") && contains(&sub0, b"\"shown\":false") && !contains(&sub0, b"png_base64"),
+        f"cellimg: subagent borg.image defaults to show=False while still attaching pixels ({sub0.text()})");
+    check(t, contains(&sub4, b"[images:1]") && contains(&sub4, b"\"shown\":true"),
+        f"cellimg: subagent explicit borg.image(show=True) displays and attaches pixels ({sub4.text()})");
+
+    sub_sid := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&sub_raw)! };
+    sub_blocks := rt_durable::read_blocks(&d.store, &sub_sid, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
+    mut sub_imgs: u64 = 0;
+    mut sub_explicit_alt := false;
+    for blk in &sub_blocks {
+        match &blk.block {
+            .ImageRef(im) => {
+                sub_imgs += 1;
+                if im.alt == "explicit-show" { sub_explicit_alt = true; }
+            },
+            _ => {}
+        }
+    }
+    check(t, (sub_imgs == 3) && sub_explicit_alt,
+        f"cellimg: subagent committed 3 ImageRef blocks (0 for default borg.image, 0 for show=False, 3 for show_image/show=True; got {sub_imgs})");
+
     d.shutdown();
     prov.close(2000);
     rm_rf(root.bytes());

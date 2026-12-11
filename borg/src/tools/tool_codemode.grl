@@ -21,7 +21,7 @@ pub const AUTO_BACKGROUND_MS: u64 = 10000;
 // `timeout_ms` default and ceiling for `runtime_exec` (v1 parity: 30 minutes).
 pub const RUNTIME_EXEC_TIMEOUT_MS: u64 = 1800000;
 pub const MAX_CODE_BYTES: u64 = 524288;
-// Images one cell can hand to the model through `borg.image`.
+// Images one cell can hand to the model through `borg.image` or `borg.show_image`.
 pub const MAX_CELL_IMAGES: u64 = 8;
 // System-prompt budget for the compact capability listing.
 pub const CAPABILITY_LISTING_BUDGET_CHARS: u64 = 12000;
@@ -165,9 +165,17 @@ impl EvalRun {
     }
 }
 
+pub struct ImageHostResult {
+    pub value: json::Value,
+    pub images: json::Value[]
+}
+
 pub enum HostReply {
     Unhandled,
     Ok(json::Value),
+    // Like `Ok`, plus model-visible image attachments ({media_type, data: base64}) that move into
+    // `EvalOutcome.images` (up to `MAX_CELL_IMAGES`) without returning base64 text to the cell.
+    OkImages(ImageHostResult),
     Err(string),
     // The caller answers later with `CodeWorker::answer` (the call is parked in `deferred`).
     Defer
@@ -213,8 +221,8 @@ pub struct EvalOutcome {
     pub host_calls: u64,
     // Pre-edit captures of files the cell wrote or edited through the host.
     pub captures: tool_builtins::PreEditCapture[],
-    // Pixels the cell inspected with `borg.image` ({media_type, data: base64}), for the caller to
-    // attach to the result as image blocks.
+    // Pixels the cell inspected with `borg.image` or `borg.show_image` ({media_type, data: base64}),
+    // for the caller to attach to the result as image blocks.
     pub images: json::Value[]
 }
 
@@ -604,6 +612,10 @@ impl CodeWorker {
                 ms.push(member("ok", json::Value::Bool(true)));
                 ms.push(member("result", v));
             },
+            .OkImages(r) => {
+                ms.push(member("ok", json::Value::Bool(true)));
+                ms.push(member("result", r.value));
+            },
             .Err(e) => {
                 ms.push(member("ok", json::Value::Bool(false)));
                 ms.push(member("error", json::Value::Str(e)));
@@ -966,6 +978,11 @@ impl CodeWorker {
                     self.send_reply(call_id, b"Borg capability `exec`", HostReply::Ok(v));
                     return;
                 },
+                .OkImages(r) => {
+                    val := attach_cell_images(r.value, r.images, &mut run.outcome);
+                    self.send_reply(call_id, b"Borg capability `exec`", HostReply::Ok(val));
+                    return;
+                },
                 .Err(e) => {
                     self.send_reply(call_id, b"Borg capability `exec`", HostReply::Err(e));
                     return;
@@ -1040,14 +1057,20 @@ impl CodeWorker {
             name := field_str(args, b"name");
             inner := args.get(b"arguments") ?? &empty;
             called = name.text();
-            // `exec` goes to the caller first: a host with an event loop runs it without blocking.
-            if tool_builtins::is_builtin(name.bytes()) && (name != "exec") {
+            // `exec` and `inspect_image` go to the caller first: a host with an event loop runs
+            // `exec` without blocking, and the daemon handles `inspect_image` auto-show policy.
+            if tool_builtins::is_builtin(name.bytes()) && (name != "exec") && (name != "inspect_image") {
                 reply = builtin_reply(ctx, name.bytes(), inner, out);
             } else {
                 reply = fallback(op.bytes(), args);
                 if is_unhandled(&reply) && tool_builtins::is_builtin(name.bytes()) {
                     reply = builtin_reply(ctx, name.bytes(), inner, out);
                 }
+            }
+        } else if op == "inspect_image" {
+            reply = fallback(op.bytes(), args);
+            if is_unhandled(&reply) {
+                reply = builtin_reply(ctx, op.bytes(), args, out);
             }
         } else if tool_builtins::is_builtin(op.bytes()) {
             reply = builtin_reply(ctx, op.bytes(), args, out);
@@ -1075,16 +1098,31 @@ impl CodeWorker {
         } else {
             reply = fallback(op.bytes(), args);
         }
-        match &reply {
+        what := if op == "borg_tool" { f"Borg capability `{called}`" } else { f"host operation `{op}`" };
+        match reply {
             .Defer => {
                 inner := if op == "borg_tool" { args.get(b"arguments") ?? &empty } else { args };
                 self.deferred.push(DeferredCall { id: call_id, name: called, args: clone_value(inner), token: 0 });
                 return;
             },
-            _ => {}
+            .OkImages(r) => {
+                val := attach_cell_images(r.value, r.images, out);
+                self.send_reply(call_id, what.bytes(), HostReply::Ok(val));
+                return;
+            },
+            .Ok(v) => {
+                self.send_reply(call_id, what.bytes(), HostReply::Ok(v));
+                return;
+            },
+            .Err(e) => {
+                self.send_reply(call_id, what.bytes(), HostReply::Err(e));
+                return;
+            },
+            .Unhandled => {
+                self.send_reply(call_id, what.bytes(), HostReply::Unhandled);
+                return;
+            }
         }
-        what := if op == "borg_tool" { f"Borg capability `{called}`" } else { f"host operation `{op}`" };
-        self.send_reply(call_id, what.bytes(), reply);
     }
 
     // Answers the deferred host call `id`; false when no such call is parked.
@@ -1109,6 +1147,10 @@ impl CodeWorker {
             .Ok(v) => {
                 ms.push(member("ok", json::Value::Bool(true)));
                 ms.push(member("result", v));
+            },
+            .OkImages(r) => {
+                ms.push(member("ok", json::Value::Bool(true)));
+                ms.push(member("result", r.value));
             },
             .Err(e) => {
                 ms.push(member("ok", json::Value::Bool(false)));
@@ -1264,7 +1306,7 @@ impl CodeWorker {
 
 // ---- runtime_exec: the model-facing Code Mode tool ----------------------------------------------
 
-pub const RUNTIME_EXEC_DESCRIPTION: string = "Execute Python (default) or Bun JavaScript/TypeScript in the session's persistent runtime. All workspace, shell, search, edit, LSP, agent, watcher, goal, plan, history, desktop, and MCP tools live on the preloaded `borg` object (`borg` is already in scope; do not `import borg`). Batch related reads, searches, multi-file edits, writes, and shell verification into a single call with normal code, loops, `borg.batch([...])`, or `borg.aio` (`await asyncio.gather(...)`) instead of one round-trip per action. Variables, imports, and helpers persist across calls; while an earlier call still runs in the background, a new call runs in a fresh temporary worker (its result says so) instead of waiting. A call that times out or is cancelled stops the worker: the next result has `namespace_reset: true`. A nested `wait_agent` is capped to the call's remaining timeout minus 5 s (`timeout_capped_ms`); a nested `await_watchers` blocks until a named watcher exits or reports, input arrives, or that same cap, and returns `status` plus the watchers. Core SDK: `borg.read('relative/file')['text']` (workspace-relative), `borg.edit(path, old_text, new_text, replace_all=False)`, `borg.write(path, content, overwrite=True)`, `borg.search(pattern, path=..., literal=False)`, `borg.list(path='.')`/`borg.ls(...)`, `borg.exec('git status --short', max_output_tokens=2000, blocking=True)` (returns `stdout`, `stderr`, `exit_code` when finished; check `running`/`watch_id` for a background result; `chars` sends stdin), `borg.image(*paths)` (inspect PNG/JPEG yourself), `borg.tools('exec')` (discover schemas before guessing arguments), `borg.batch([('read', {'path': p}) for p in paths], return_exceptions=True)` (keep each result when another fails), `borg.mcp(name, args)`/`borg.mcp_tools()`, `borg.checkpoint(key, state)`/`borg.restore(key)`, `borg.rlm`, `borg.harness`, `cua.*`, plus every host capability as `borg.<name>(**kwargs)`. Trusted user-authority execution, not a sandbox. Calls auto-background after 10s unless `blocking: true` (code blocked in a nested `wait_agent`, `await_watchers` or `blocking=True` call stays foreground automatically, and `await_watchers` on a finished call waits for the background jobs it left running); `async: true` detaches immediately (`async_=True` on a Python SDK tool call).";
+pub const RUNTIME_EXEC_DESCRIPTION: string = "Execute Python (default) or Bun JavaScript/TypeScript in the session's persistent runtime. All workspace, shell, search, edit, LSP, agent, watcher, goal, plan, history, desktop, and MCP tools live on the preloaded `borg` object (`borg` is already in scope; do not `import borg`). Batch related reads, searches, multi-file edits, writes, and shell verification into a single call with normal code, loops, `borg.batch([...])`, or `borg.aio` (`await asyncio.gather(...)`) instead of one round-trip per action. Variables, imports, and helpers persist across calls; while an earlier call still runs in the background, a new call runs in a fresh temporary worker (its result says so) instead of waiting. A call that times out or is cancelled stops the worker: the next result has `namespace_reset: true`. A nested `wait_agent` is capped to the call's remaining timeout minus 5 s (`timeout_capped_ms`); a nested `await_watchers` blocks until a named watcher exits or reports, input arrives, or that same cap, and returns `status` plus the watchers. Core SDK: `borg.read('relative/file')['text']` (workspace-relative), `borg.edit(path, old_text, new_text, replace_all=False)`, `borg.write(path, content, overwrite=True)`, `borg.search(pattern, path=..., literal=False)`, `borg.list(path='.')`/`borg.ls(...)`, `borg.exec('git status --short', max_output_tokens=2000, blocking=True)` (returns `stdout`, `stderr`, `exit_code` when finished; check `running`/`watch_id` for a background result; `chars` sends stdin), `borg.image(*paths, show=None, caption=None)` (inspect PNG/JPEG/WebP/GIF pixels; auto-shows to the human on top-level sessions, pass `show=False` to inspect privately; subagents default to `show=False`), `borg.show_image(*paths, caption=None)` (show in transcript and inspect pixels), `borg.tools('exec')` (discover schemas before guessing arguments), `borg.batch([('read', {'path': p}) for p in paths], return_exceptions=True)` (keep each result when another fails), `borg.mcp(name, args)`/`borg.mcp_tools()`, `borg.checkpoint(key, state)`/`borg.restore(key)`, `borg.rlm`, `borg.harness`, `cua.*`, plus every host capability as `borg.<name>(**kwargs)`. Trusted user-authority execution, not a sandbox. Calls auto-background after 10s unless `blocking: true` (code blocked in a nested `wait_agent`, `await_watchers` or `blocking=True` call stays foreground automatically, and `await_watchers` on a finished call waits for the background jobs it left running); `async: true` detaches immediately (`async_=True` on a Python SDK tool call).";
 const ACTION_FIELD: string = "One- or two-word summary for the live UI. Emit this as the first argument field. Presentation metadata only; it does not affect tool execution.";
 const BLOCKING_FIELD: string = "Wait until completion instead of auto-backgrounding after ten seconds. Cannot be combined with async: true. The user can still manually background the action.";
 const ASYNC_FIELD: string = "Optional execution policy: true detaches immediately; otherwise actions start synchronously and background after ten seconds without cancelling execution (unless blocking: true). Retrieve background results with list_watchers; do not repeat the action.";
@@ -1499,7 +1541,7 @@ pub fn temporary_worker_note(runtime: &[u8], busy_id: &[u8]) -> string {
 
 // The Code Mode block of the system prompt; `say` adds the verbatim-`say` paragraph (Claude).
 pub fn code_mode_prompt(say: bool) -> string {
-    mut s := "All tools on this harness run in code mode through `runtime_exec` (a persistent Python runtime by default, or Bun JavaScript/TypeScript via `runtime`). Include a short `action` summary first in every `runtime_exec` call so the live UI can display it while the code streams. The `borg` object is already preloaded in scope (do not `import borg`, and failures raise `borg.BorgError`). Variables, imports, and helper functions survive across calls. Batch related work into one terse Python `runtime_exec` call instead of spending a round-trip per action: read/search multiple files, run multi-file `borg.edit`/`borg.write` refactors, and verify with `borg.exec` or `borg.lsp_diagnostics` in a single turn using normal Python loops, `borg.batch([...])`, or `borg.aio` (`await asyncio.gather(...)`). Core SDK: `borg.read(path, ...)`, `borg.edit(path, old_text, new_text, replace_all=False)`, `borg.write(path, content, overwrite=True)`, `borg.search(pattern, path=..., literal=False)`, `borg.list(path='.')`/`borg.ls(...)`, `borg.exec(cmd, ...)`/`borg.sh(cmd, ...)`, `borg.image(*paths)` (inspect PNG/JPEG pixels yourself without printing base64), `borg.tools(query=None)` (discover full signatures), `borg.mcp(name, args)`/`borg.mcp_tools()`, `borg.checkpoint(key, state)`/`borg.restore(key)`, `borg.rlm`, `borg.harness`, and `cua.*` for desktop automation. Every capability named in the instructions or catalog below is called as `borg.<name>(**kwargs)` (for example `borg.get_goal()`, `borg.update_plan(...)`, `borg.spawn_agent(...)`, `borg.wait_agent()`, `borg.show_image(paths=[...])`, `borg.lsp_diagnostics(path=...)`). This is trusted user-authority execution, not a sandbox. Inside shell commands, `$BORG_AGENT_CLI` is the exact Borg executable when `borg` is not on PATH. Keep intermediate data in variables or files and print/return only concise results. Images from `borg.image(...)` or tool results are visible only to you, not the human; call `borg.show_image(paths=[...])` to show an image in the human's transcript.".to_string();
+    mut s := "All tools on this harness run in code mode through `runtime_exec` (a persistent Python runtime by default, or Bun JavaScript/TypeScript via `runtime`). Include a short `action` summary first in every `runtime_exec` call so the live UI can display it while the code streams. The `borg` object is already preloaded in scope (do not `import borg`, and failures raise `borg.BorgError`). Variables, imports, and helper functions survive across calls. Batch related work into one terse Python `runtime_exec` call instead of spending a round-trip per action: read/search multiple files, run multi-file `borg.edit`/`borg.write` refactors, and verify with `borg.exec` or `borg.lsp_diagnostics` in a single turn using normal Python loops, `borg.batch([...])`, or `borg.aio` (`await asyncio.gather(...)`). Core SDK: `borg.read(path, ...)`, `borg.edit(path, old_text, new_text, replace_all=False)`, `borg.write(path, content, overwrite=True)`, `borg.search(pattern, path=..., literal=False)`, `borg.list(path='.')`/`borg.ls(...)`, `borg.exec(cmd, ...)`/`borg.sh(cmd, ...)`, `borg.image(*paths, show=None, caption=None)` (inspect PNG/JPEG/WebP/GIF pixels without printing base64; automatically shows in the human's transcript on top-level sessions, pass `show=False` to inspect privately; subagents default to `show=False`), `borg.tools(query=None)` (discover full signatures), `borg.mcp(name, args)`/`borg.mcp_tools()`, `borg.checkpoint(key, state)`/`borg.restore(key)`, `borg.rlm`, `borg.harness`, and `cua.*` for desktop automation. Every capability named in the instructions or catalog below is called as `borg.<name>(**kwargs)` (for example `borg.get_goal()`, `borg.update_plan(...)`, `borg.spawn_agent(...)`, `borg.wait_agent()`, `borg.show_image(paths=[...])`, `borg.lsp_diagnostics(path=...)`). This is trusted user-authority execution, not a sandbox. Inside shell commands, `$BORG_AGENT_CLI` is the exact Borg executable when `borg` is not on PATH. Keep intermediate data in variables or files and print/return only concise results. `borg.show_image(paths=[...], caption=...)` both displays images in the human's transcript and attaches their pixels for you to inspect. Tool screenshots (`computer_use`) remain visible only to you unless shown with `borg.show_image` or `borg.image(..., show=True)`.".to_string();
     if say {
         s.append("\n\n");
         s.append("Text you write before a tool call is shown to the user as a message, and so is that call's `say` field: give each progress update, reply, option or value once, as text or in `say`, never both. `send_user_message` also reaches them verbatim. A final answer with no tool call after it is shown in full.");
@@ -1890,4 +1932,53 @@ fn take_pixels(result: &json::Value, out: &mut EvalOutcome) -> json::Value {
         member("images", json::Value::Array(items)),
         member("note", json::Value::Str(f"Images marked attached reach you as image blocks with this runtime_exec result (at most {MAX_CELL_IMAGES} per call); their pixels are not returned to the cell.".to_string()))
     ])
+}
+
+// Moves model-visible images from a host reply into `out.images` (up to `MAX_CELL_IMAGES`) and
+// updates each corresponding `val.images[i].attached` flag accurately.
+fn attach_cell_images(val: json::Value, imgs: json::Value[], out: &mut EvalOutcome) -> json::Value {
+    mut flags := bool[];
+    for im in imgs {
+        has_data := field_str(&im, b"data").len() > 0;
+        ok := has_data && (out.images.len() < MAX_CELL_IMAGES);
+        if ok {
+            out.images.push(im);
+        }
+        flags.push(ok);
+    }
+    match &val {
+        .Object(members) => {
+            mut out_ms := json::Member[];
+            for m in members {
+                if m.key == "images" {
+                    if let Some(arr) = m.value.as_array() {
+                        if arr.len() == flags.len() {
+                            mut items := json::Value[];
+                            for i in arr.len() {
+                                if let Some(fields) = arr[i].as_object() {
+                                    mut ims := json::Member[];
+                                    for f in fields {
+                                        if f.key != "attached" {
+                                            ims.push(json::Member { key: f.key.text(), value: clone_value(&f.value) });
+                                        }
+                                    }
+                                    ims.push(member("attached", json::Value::Bool(flags[i])));
+                                    items.push(json::Value::Object(ims));
+                                } else {
+                                    items.push(clone_value(&arr[i]));
+                                }
+                            }
+                            out_ms.push(member("images", json::Value::Array(items)));
+                            continue;
+                        }
+                    }
+                }
+                out_ms.push(json::Member { key: m.key.text(), value: clone_value(&m.value) });
+            }
+            return json::Value::Object(out_ms);
+        },
+        _ => {
+            return clone_value(&val);
+        }
+    }
 }

@@ -113,13 +113,22 @@ class _Calls:
     def edit(self, path, old_text, new_text, **kwargs):
         return self.call("edit_file", {"path": path, "old_text": old_text, "new_text": new_text, **kwargs})
 
-    def image(self, *paths, **kwargs):
-        """Inspect PNG/JPEG pixels yourself (not shown to the human)."""
-        return self.call("inspect_image", {**kwargs, "paths": _flat_paths(paths + tuple(kwargs.pop("paths", ())))})
+    def image(self, *paths, show=None, caption=None, **kwargs):
+        """Inspect PNG/JPEG/WebP/GIF pixels. Defaults to show=True on top-level sessions (also displays in the human's transcript) and show=False in subagents; pass show=False to inspect privately."""
+        extra = kwargs.pop("paths", ())
+        extra_paths = (extra,) if isinstance(extra, str) else tuple(extra)
+        arguments = {**kwargs, "paths": _flat_paths(paths + extra_paths)}
+        if show is not None:
+            arguments["show"] = bool(show)
+        if caption is not None:
+            arguments["caption"] = caption
+        return self.call("inspect_image", arguments)
 
     def show_image(self, *paths, caption=None, **kwargs):
-        """Show images in the human's transcript: show_image('a.png') or show_image(paths=[...])."""
-        arguments = {**kwargs, "paths": _flat_paths(paths + tuple(kwargs.pop("paths", ())))}
+        """Show images in the human's transcript and attach their pixels for you to inspect: show_image('a.png') or show_image(paths=[...])."""
+        extra = kwargs.pop("paths", ())
+        extra_paths = (extra,) if isinstance(extra, str) else tuple(extra)
+        arguments = {**kwargs, "paths": _flat_paths(paths + extra_paths)}
         if caption is not None:
             arguments["caption"] = caption
         return self.tool("show_image", arguments)

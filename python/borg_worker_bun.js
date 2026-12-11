@@ -159,7 +159,17 @@ const borg = {
   write: (path, content, options = {}) => hostCall("write_file", {overwrite: true, ...options, path, content}),
   edit: (path, oldText, newText, options = {}) =>
     hostCall("edit_file", {path, old_text: oldText, new_text: newText, ...options}),
-  image: (...paths) => hostCall("inspect_image", {paths: flatPaths(paths)}),
+  image: (...args) => {
+    if (args.length === 1 && args[0] && typeof args[0] === "object" && !Array.isArray(args[0])) {
+      const {paths, ...rest} = args[0];
+      return hostCall("inspect_image", {...rest, ...(paths !== undefined ? {paths: flatPaths([paths])} : {})});
+    }
+    let options = {};
+    if (args.length > 1 && args[args.length - 1] && typeof args[args.length - 1] === "object" && !Array.isArray(args[args.length - 1])) {
+      options = args.pop();
+    }
+    return hostCall("inspect_image", {...options, paths: flatPaths(args)});
+  },
   show_image: (paths, options = {}) => {
     if (paths && typeof paths === "object" && !Array.isArray(paths)) return borg.tool("show_image", paths);
     return borg.tool("show_image", {...options, paths: flatPaths([paths])});
