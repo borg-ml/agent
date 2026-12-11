@@ -2057,12 +2057,6 @@ fn running_header(m: &Model, row: u64) -> bool {
 
 // ---- drawing primitives ----
 
-// Draws a styled line at row `y` from column `x`, `w` cells wide: spans whose background is the
-// terminal default take the line's fill, and the rest of the row is painted with the fill.
-pub fn draw_line(grid: &mut tui_term::CellGrid, x: u16, y: u16, w: u16, line: &tui_markdown::StyledLine) {
-    draw_line_clip(grid, x, y, w, w, line);
-}
-
 fn draw_line_clip(grid: &mut tui_term::CellGrid, x: u16, y: u16, fill_w: u16, clip_w: u16, line: &tui_markdown::StyledLine) {
     fill := line.fill;
     max_x := (x.u64() + clip_w.u64()).min(grid.cols().u64()).u16();
@@ -4869,10 +4863,6 @@ pub fn kitty_transmit_escape_px(data: &[u8], cols: u32, rows: u32, cell_w: u32, 
         }
         return Some(KittyEncoded { tx: tx, px_w: pw, px_h: ph });
     }
-}
-
-pub fn kitty_transmit_escape(data: &[u8], cols: u32, rows: u32, image_id: u32) -> KittyEncoded? {
-    return kitty_transmit_escape_px(data, cols, rows, 10, 20, image_id);
 }
 
 // Appends cursor positioning + a Kitty `a=p` placement for an already-transmitted `image_id`.

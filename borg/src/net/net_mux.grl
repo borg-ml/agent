@@ -21,8 +21,6 @@ pub const FLAG_KEY_UPDATE: u64 = 4;
 
 // L1 frames served in a row before one waiting L2 frame gets a turn.
 pub const L1_BURST: u64 = 8;
-pub const DEFAULT_WINDOW: u64 = 262144;
-pub const DEFAULT_LANE_CAP: u64 = 1048576;
 // Control is never coalesced or credit-limited, so its queue gets a fixed frame budget.
 pub const MAX_CONTROL_FRAMES: u64 = 1024;
 

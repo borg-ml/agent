@@ -63,7 +63,6 @@ pub const POLLHUP: u64 = 16;
 pub const DEFAULT_TX_BACKLOG: u64 = 16384;
 // Bytes read ahead of the consumer before a connection stops reading (backpressure).
 pub const MAX_RX_BUFFER: u64 = 4194304;
-pub const HANDSHAKE_PREFIX: u64 = 2;
 
 pub enum NetError: u8 {
     Resolve = 1,
@@ -1329,10 +1328,6 @@ impl Tunnel {
         return t;
     }
 
-    pub fn is_server(&self) -> bool {
-        return self.server;
-    }
-
     pub fn established(&self) -> bool {
         return self.state == .Established;
     }
@@ -1679,10 +1674,6 @@ impl Tunnel {
         return Some(wire);
     }
 
-    pub fn has_pending_tx(&self) -> bool {
-        return (self.out.len() > 0) || ((self.state == .Established) && !self.sched.is_empty());
-    }
-
     // Releases the handshake and channel state; further feeds are ignored.
     pub fn free(&mut self) {
         unsafe {
@@ -1823,13 +1814,6 @@ impl TunnelLink {
     // Raw TLS/TCP stream framing (direct LAN / Tailscale).
     pub fn stream(conn: Conn, tunnel: Tunnel) -> TunnelLink {
         return TunnelLink::make(conn, tunnel, .Stream);
-    }
-
-    // Server side of an accepted WebSocket; `leftover` is what followed the upgrade request.
-    pub fn ws_server(conn: Conn, tunnel: Tunnel, leftover: &[u8]) -> TunnelLink {
-        mut l := TunnelLink::make(conn, tunnel, .WsServer);
-        l.on_ws_bytes(leftover);
-        return l;
     }
 
     // Client side: queues the upgrade; the tunnel starts once the 101 arrives.
@@ -2148,17 +2132,6 @@ impl RelayHost {
         self.conn.send(ws_message(true, .Text, text)[..]);
     }
 
-    // Registers (or with an empty ticket clears) the relay pairing ticket.
-    pub fn set_ticket(&mut self, ticket_b64: &[u8]) {
-        mut msg := own(b"ticket ");
-        if ticket_b64.len() == 0 {
-            msg.push(45);
-        } else {
-            msg.append(ticket_b64);
-        }
-        self.control(msg[..]);
-    }
-
     // Lets the relay verify this paired client's DPoP tokens.
     pub fn allow(&mut self, public: &[u8]) {
         mut msg := own(b"allow ");
@@ -2173,21 +2146,6 @@ impl RelayHost {
             }
         }
         return None;
-    }
-
-    pub fn close_chan(&mut self, chan: u64) {
-        mut i: u64 = 0;
-        while i < self.chans.len() {
-            if self.chans[i].chan == chan {
-                mut c := self.chans.remove(i);
-                c.tunnel.free();
-            } else {
-                i += 1;
-            }
-        }
-        mut msg := own(b"close ");
-        push_dec(&mut msg, chan);
-        self.control(msg[..]);
     }
 
     fn on_control(&mut self, text: &[u8]) {

@@ -375,10 +375,6 @@ fn turn_state_detail(capnp: &[u8]) -> u8[] {
     return borg_proto::TurnStateChanged::root(&m).detail_bytes().copy();
 }
 
-fn is_pending_updated_turn_state(capnp: &[u8]) -> bool {
-    return turn_state_detail(capnp) == "pending_updated";
-}
-
 pub fn decode_message<a>(kind: borg_proto::Kind, bytes: &a [u8]) -> borg_proto::Status!borg_proto::Message<a> {
     info := borg_proto::message_info(kind_u64(kind)) ?? return borg_proto::Status::ERR_KIND;
     return borg_proto::decode_frame(kind_u64(kind), info.lane.u8().u64(), bytes);
@@ -408,13 +404,7 @@ pub fn parse_plan(payload: &[u8]) -> tui_widgets::PlanEntry[] {
     return out;
 }
 
-pub enum BlockEffect: u8 {
-    None = 0,
-    Item = 1,
-    Team = 2,
-    Health = 3,
-    Dictation = 4
-}
+
 
 // Parses a team/task/peer message notice into (kind, sender, body).
 // Recognizes `team_message`/`peer_message` notices and prompts whose text starts with
@@ -2746,15 +2736,6 @@ impl AppController {
             self.state.dirty.mark(tui_state::DIRTY_STATUS);
             self.refresh_ultrathink();
         }
-    }
-
-    pub fn provide_secret(&mut self, request_id: &[u8], secret: &[u8], remember: bool) {
-        if !self.require_session() {
-            return;
-        }
-        id := new_cmd_id(self.now_ms.max(1));
-        r := encode_provide_secret(&id, &self.session_id, request_id, secret, remember);
-        self.push_cmd(.ProvideSecret, id, r);
     }
 
     fn reset_composer_for_switch(&mut self) {
@@ -6818,11 +6799,6 @@ impl AppController {
         self.push_cmd(.ConfigureSession, id, r);
     }
 
-    // The default model chosen in Settings (`MODEL@EFFORT` sets both).
-    fn set_default_model(&mut self, spec: &[u8]) {
-        self.set_default_model_for(&u8[], spec);
-    }
-
     fn set_default_model_for(&mut self, provider: &[u8], spec: &[u8]) {
         (model, effort) := match spec.find("@") {
             Some(at) => (spec[0..at].copy(), spec[at + 1..spec.len()].copy()),
@@ -9923,11 +9899,6 @@ impl AppController {
         }
     }
 
-    // One canonical single-segment RenderBlock message from the cache.
-    pub fn apply_cached_block(&mut self, bytes: &[u8], block_id: u64) -> bool {
-        return self.apply_cached_block_at(bytes, block_id, 0);
-    }
-
     pub fn apply_cached_block_at(&mut self, bytes: &[u8], block_id: u64, created_ms: u64) -> bool {
         m := borg_proto::Message::parse(bytes) ?? return false;
         m.validate(borg_proto::DESC_RENDER_BLOCK) ?? return false;
@@ -10906,10 +10877,6 @@ fn tty_metrics() -> TtyMetrics {
         return TtyMetrics { size: sz, cell_w: cw, cell_h: ch, cell_known: true };
     }
     return TtyMetrics { size: sz, cell_w: 10, cell_h: 20, cell_known: false };
-}
-
-fn tty_size() -> tui_term::Size {
-    return tty_metrics().size;
 }
 
 fn mono_ms() -> u64 {

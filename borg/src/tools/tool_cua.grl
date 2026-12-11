@@ -50,7 +50,6 @@ pub const MAX_SCROLL_PX: i64 = 10000;
 pub const SCROLL_NOTCH_PX: i64 = 120;
 pub const MAX_LAUNCH_ARGV: u64 = 256;
 pub const MAX_LAUNCH_WAIT_MS: u64 = 10000;
-pub const CONFIRM_TTL_MS: i64 = 120000;
 
 const POLLIN: u64 = 1;
 const POLLOUT: u64 = 4;
@@ -1126,10 +1125,6 @@ fn operations() -> json::Value {
 }
 
 impl CuaClient {
-    pub fn set_timeout_ms(&mut self, ms: u64) {
-        self.conn.timeout_ms = ms;
-    }
-
     // The hash a human approves for `op` with `args` under `call_id` (tool_registry::action_hash).
     pub fn action_hash(&self, call_id: &[u8], op: &[u8], args: &json::Value) -> CuaError![32]u8 {
         canon := canonical_args(args)?;

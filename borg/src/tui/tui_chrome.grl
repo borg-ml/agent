@@ -2249,15 +2249,6 @@ pub struct PillHit {
     pub tooltip: u8[]
 }
 
-pub fn pill_at(hits: &PillHit[], x: u16, y: u16) -> PillKind? {
-    for h in hits {
-        if (x >= h.x) && (x.u64() < h.x.u64() + h.w.u64()) && (y >= h.y) && (y.u64() < h.y.u64() + h.h.u64()) {
-            return Some(h.kind);
-        }
-    }
-    return None;
-}
-
 // One status-line segment. `prio` orders what a narrow terminal drops first (lowest first).
 struct Seg {
     spans: tui_markdown::StyledSpan[],
@@ -3339,33 +3330,6 @@ pub fn rainbow_color(pos: u64, len: u64, phase_ms: u64) -> tui_term::Color {
     center := (phase_ms % RAINBOW_INTERVAL_MS) * (len + 6) / RAINBOW_PASS_MS;
     k := crest_rainbow(dist(pos + 3, center)) * 8 / 10;
     return tui_term::Color::rgb(lift(base.r, k), lift(base.g, k), lift(base.b, k));
-}
-
-// Recolors `w` cells at (x, y) with the tool-row sweep (the first cell, the glyph, is skipped as
-// in OG) or, with `status`, the status sunburst.
-pub fn apply_running_shimmer(grid: &mut tui_term::CellGrid, x: u16, y: u16, w: u16, phase_ms: u64, status: bool) {
-    if (y >= grid.rows()) || (w == 0) {
-        return;
-    }
-    end := (x.u64() + w.u64()).min(grid.cols().u64());
-    mut first := x.u64();
-    if !status {
-        first += 1;
-    }
-    len := sub(end, first);
-    for cx in first..end {
-        mut cell := grid.get(cx.u16(), y);
-        if cell.width == 0 {
-            continue;
-        }
-        if status {
-            cell.fg = status_shimmer_color(cx - first, len, phase_ms);
-            cell.attrs = cell.attrs | tui_term::ATTR_BOLD;
-        } else {
-            cell.fg = shimmer_color(cell.fg, cx - first, len, phase_ms);
-        }
-        grid.set(cx.u16(), y, cell);
-    }
 }
 
 // Recolors the `len` cells of an `ultrathink` keyword at (x, y) as the rainbow, bold.

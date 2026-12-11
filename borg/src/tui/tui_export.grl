@@ -27,7 +27,6 @@ pub const FOCUS_COUNT: u64 = 8;
 pub const ACTION_EXPORT: u64 = 0;
 pub const ACTION_COPY: u64 = 1;
 pub const ACTION_EDITOR: u64 = 2;
-pub const ACTION_CANCEL: u64 = 3;
 pub const ACTION_COUNT: u64 = 4;
 
 pub enum ExportFormat: u8 {

@@ -239,7 +239,6 @@ pub const H2_RST_STREAM: u8 = 3;
 pub const H2_SETTINGS: u8 = 4;
 pub const H2_PING: u8 = 6;
 pub const H2_GOAWAY: u8 = 7;
-pub const H2_WINDOW_UPDATE: u8 = 8;
 pub const H2_CONTINUATION: u8 = 9;
 pub const H2_END_STREAM: u8 = 1;
 pub const H2_ACK: u8 = 1;

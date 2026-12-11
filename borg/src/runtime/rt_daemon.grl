@@ -4739,12 +4739,6 @@ impl Daemon {
         false
     }
 
-    fn check_store_degraded(&mut self, si: u64?) {
-        if self.is_disk_full() {
-            self.mark_disk_full(si);
-        }
-    }
-
     fn mark_disk_full(&mut self, si: u64?) {
         self.disk_full = true;
         let Some(idx) = si else {
@@ -9034,12 +9028,6 @@ impl Daemon {
             }
         }
         derr(b"no running foreground action to background")
-    }
-
-    // SteerTurn (L0): any running command or Python cell is moved to the background so it keeps
-    // running while the agent immediately responds to the user's new message.
-    fn steer_turn(&mut self, si: u64, text: &[u8]) {
-        self.steer_turn_with_blobs(si, text, &string[], true);
     }
 
     fn steer_turn_with_blobs(&mut self, si: u64, text: &[u8], blobs: &string[], emit_blocks: bool) {
@@ -13766,10 +13754,6 @@ impl Daemon {
         flat := self.flat_capabilities(scout);
         cm := tool_codemode::code_mode_instructions(&flat, false);
         f"{prefix.system_prompt}\n\n{cm}\n\nUse Borg's `runtime_exec` MCP tool (Python/Bun code mode on `borg_agent`, where every Borg capability lives on `borg`) for workspace reads, edits, commands, goals, plans, watchers, subagents, and external MCP tools. To inspect local image files (PNG/JPEG/WebP/GIF) yourself, use Antigravity's native `read_file` tool with the file's absolute path (do NOT use `borg.image`, because Antigravity offloads MCP image results over ~8 KB to disk and drops their pixels). Use `borg.show_image(...)` to display images to the human in the transcript (it also returns `abs_path` and attaches images <= 7.5 KB inline; for larger images inspect `abs_path` with `read_file`). ALWAYS use Borg's `borg.spawn_agent`, `borg.scout`, `borg.wait_agent`, `borg.inspect_agent`, `borg.list_agents`, `borg.interrupt_agent`, and `borg.send_message` — NOT Antigravity's built-in `invoke_subagent` or `/swarm`. Do not use Antigravity's own mutation tools in place of Borg approvals. Keep the user informed throughout multi-step work: emit a brief 1-2 sentence visible update (plain text or borg_agent's `send_user_message`) before your first tool call and whenever ~4 tool calls or ~45 seconds pass without one, and always respond directly when `<incoming-messages>` or `incoming_messages` delivers a new user message."
-    }
-
-    fn acp_prompt(&mut self, si: u64, text: &[u8]) -> DaemonError!() {
-        self.acp_prompt_with_images(si, text, &prov_types::ContentPart[])
     }
 
     // Builds a bounded canonical conversation replay for a fresh ACP session (matching legacy v1's
@@ -20530,24 +20514,6 @@ fn opt_i32(o: &(i32?)) -> i32? {
         },
         None => {
             return None;
-        }
-    }
-}
-
-fn is_turn_done(ev: &prov_acp::AcpEvent) -> bool {
-    match ev {
-        .Provider(p) => {
-            match p {
-                .TurnDone(_) => {
-                    return true;
-                },
-                _ => {
-                    return false;
-                }
-            }
-        },
-        _ => {
-            return false;
         }
     }
 }

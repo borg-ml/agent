@@ -864,14 +864,6 @@ fn route_entries(node: &Toml, path: &str) -> borg_types::BorgError!RouteEntry[] 
     return out;
 }
 
-fn copy_routes(routes: &RouteEntry[]) -> RouteEntry[] {
-    mut out: RouteEntry[] = [];
-    for r in routes {
-        out.push(RouteEntry { spec: r.spec.bytes().text(), allow_api_billing: r.allow_api_billing });
-    }
-    return out;
-}
-
 impl BorgConfig {
     pub fn defaults() -> BorgConfig {
         return BorgConfig {

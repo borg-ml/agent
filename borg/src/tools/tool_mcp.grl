@@ -637,10 +637,6 @@ impl McpProtocol {
         self.request("tools/list", jobj(params))
     }
 
-    pub fn tools_call(&mut self, wire_name: &[u8], arguments: json::Value) -> (u64, u8[]) {
-        self.request("tools/call", jobj(json::Member[jm("name", jstr(wire_name)), jm("arguments", arguments)]))
-    }
-
     pub fn cancelled(&self, id: u64) -> u8[] {
         self.notify("notifications/cancelled", jobj(json::Member[jm("requestId", json::Value::Int(id.i64())), jm("reason", jstr(b"cancelled by Borg"))]))
     }
@@ -1265,19 +1261,6 @@ pub struct McpRuntime {
     slots: McpSlot[],
     tools: McpTool[],
     failures: StartupFailure[]
-}
-
-fn copy_spec(s: &McpServerSpec) -> McpServerSpec {
-    McpServerSpec {
-        name: s.name.text(),
-        enabled: s.enabled,
-        command: s.command.text(),
-        args: s.args.iter().map(|a| a.text()).collect(),
-        env_keys: s.env_keys.iter().map(|a| a.text()).collect(),
-        env_vals: s.env_vals.iter().map(|a| a.text()).collect(),
-        allowed_tools: s.allowed_tools.iter().map(|a| a.text()).collect(),
-        config_error: s.config_error.text(),
-    }
 }
 
 // The text blocks of an `isError: true` result, joined by newlines.

@@ -204,14 +204,6 @@ impl ComposerState {
         return changed;
     }
 
-    pub fn move_right(&mut self) -> bool {
-        to := self.next_step(self.cursor);
-        changed := to != self.cursor;
-        self.cursor = to;
-        self.preferred_column = None;
-        return changed;
-    }
-
     // Start of the word before `at`, mirroring legacy `move_word_left`: skips non-word
     // characters (whitespace, newlines, punctuation) backward, then skips word characters to the
     // word's start; inline paste/image tokens step atomically.

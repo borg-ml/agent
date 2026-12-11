@@ -1,6 +1,5 @@
 // Unified tool registry, permission policy, consequential-action classifier and the unforgeable,
-// single-use HumanConfirmationToken (docs/borg/providers_tools_contract.md §6.5,
-// docs/borg/grail_module_architecture.md §3 #3).
+// single-use HumanConfirmationToken (docs/borg/providers_tools_contract.md §6.5).
 //
 // Confirmation binding matches native/borg_media `borg_cua_confirm_verify` byte for byte:
 //   action_hash = SHA-256(u64be-length-prefixed "borg.cua.confirm.v1" || session_id || call_id || op
@@ -662,8 +661,5 @@ impl ToolRegistry {
     }
     pub fn len(&self) -> u64 {
         self.tools.len()
-    }
-    pub fn defs(&self) -> &ToolDef[] {
-        &self.tools
     }
 }

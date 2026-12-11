@@ -87,10 +87,6 @@ fn cs(text: &[u8]) -> u8[] {
     ffi_store::cstring(text)
 }
 
-pub fn session_key(session: &SessionId) -> string {
-    session.uuid.format()
-}
-
 fn session_cs(session: &SessionId) -> u8[] {
     cs(session.uuid.format().bytes())
 }

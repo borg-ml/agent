@@ -33,10 +33,8 @@ impl Color {
 pub const RESET: Color = Color { kind: 0, r: 0, g: 0, b: 0 };
 pub const BLACK: Color = Color { kind: 1, r: 0, g: 0, b: 0 };
 pub const RED: Color = Color { kind: 1, r: 1, g: 0, b: 0 };
-pub const GREEN: Color = Color { kind: 1, r: 2, g: 0, b: 0 };
 pub const YELLOW: Color = Color { kind: 1, r: 3, g: 0, b: 0 };
 pub const BLUE: Color = Color { kind: 1, r: 4, g: 0, b: 0 };
-pub const MAGENTA: Color = Color { kind: 1, r: 5, g: 0, b: 0 };
 pub const CYAN: Color = Color { kind: 1, r: 6, g: 0, b: 0 };
 pub const GRAY: Color = Color { kind: 1, r: 7, g: 0, b: 0 };
 pub const DARK_GRAY: Color = Color { kind: 1, r: 8, g: 0, b: 0 };
@@ -63,7 +61,6 @@ pub const BACKGROUND_RUNNING_TEXT: Color = Color { kind: 2, r: 142, g: 199, b: 2
 pub const MESSAGE_BG: Color = Color { kind: 2, r: 22, g: 17, b: 19 };
 pub const MESSAGE_HOVER_BG: Color = Color { kind: 2, r: 40, g: 30, b: 35 };
 pub const COMMAND_PANEL_BG: Color = Color { kind: 2, r: 31, g: 24, b: 27 };
-pub const COMPOSER_BG: Color = Color { kind: 2, r: 35, g: 27, b: 31 };
 pub const COMPOSER_INPUT_BG: Color = Color { kind: 2, r: 20, g: 20, b: 22 };
 pub const SUBAGENT_COMPOSER_BG: Color = Color { kind: 2, r: 36, g: 30, b: 56 };
 pub const DIFF_ADDED_BG: Color = Color { kind: 2, r: 25, g: 57, b: 39 };
@@ -90,31 +87,10 @@ pub const SYNTAX_STRING: Color = Color { kind: 2, r: 163, g: 190, b: 140 };
 pub const SYNTAX_COMMENT: Color = Color { kind: 2, r: 101, g: 115, b: 126 };
 pub const SYNTAX_NUMBER: Color = Color { kind: 2, r: 208, g: 135, b: 112 };
 
-// GUI/HUD-neutral palette (borg-ui `palette`, §1.3), for the capture HUD port.
-pub const HUD_CANVAS: Color = Color { kind: 2, r: 18, g: 15, b: 16 };
-pub const HUD_SURFACE: Color = Color { kind: 2, r: 24, g: 19, b: 21 };
-pub const HUD_SURFACE_RAISED: Color = Color { kind: 2, r: 33, g: 25, b: 29 };
-pub const HUD_BORDER: Color = Color { kind: 2, r: 73, g: 54, b: 61 };
-pub const HUD_TEXT: Color = Color { kind: 2, r: 232, g: 224, b: 223 };
-pub const HUD_TEXT_MUTED: Color = Color { kind: 2, r: 149, g: 135, b: 139 };
-pub const HUD_PINK: Color = Color { kind: 2, r: 255, g: 105, b: 180 };
-pub const HUD_GREEN: Color = Color { kind: 2, r: 159, g: 203, b: 103 };
-pub const HUD_RED: Color = Color { kind: 2, r: 236, g: 106, b: 118 };
 
 // ANSI role tokens (§1.2).
-pub const ROLE_MUTED: Color = DARK_GRAY;
-pub const ROLE_SECONDARY: Color = GRAY;
-pub const ROLE_PRIMARY: Color = WHITE;
 pub const ROLE_DIFF_ADDED: Color = LIGHT_GREEN;
 pub const ROLE_DIFF_REMOVED: Color = LIGHT_RED;
-pub const ROLE_FAILED: Color = RED;
-pub const ROLE_ATTENTION: Color = YELLOW;
-pub const ROLE_TIER: Color = LIGHT_YELLOW;
-pub const ROLE_EFFORT: Color = LIGHT_MAGENTA;
-pub const ROLE_CODE: Color = LIGHT_CYAN;
-pub const ROLE_LINK: Color = LIGHT_BLUE;
-pub const ROLE_RESPONDING: Color = CYAN;
-pub const ROLE_TOOL_ACTOR: Color = BLUE;
 
 // Reference RGB for ANSI roles (§1.2), for code that must compute with them.
 pub fn reference_rgb(c: Color) -> Color {
@@ -218,12 +194,8 @@ fn hex_digit(c: u8) -> u8? {
 // ---- styles and cells ----
 
 pub const ATTR_BOLD: u16 = 1;
-pub const ATTR_DIM: u16 = 2;
 pub const ATTR_ITALIC: u16 = 4;
 pub const ATTR_UNDERLINE: u16 = 8;
-pub const ATTR_BLINK: u16 = 16;
-pub const ATTR_REVERSE: u16 = 32;
-pub const ATTR_HIDDEN: u16 = 64;
 pub const ATTR_STRIKE: u16 = 128;
 
 pub struct Style {
@@ -915,7 +887,6 @@ pub const MOD_SUPER: u8 = 8;
 pub const MOD_HYPER: u8 = 16;
 pub const MOD_META: u8 = 32;
 pub const MOD_CAPS_LOCK: u8 = 64;
-pub const MOD_NUM_LOCK: u8 = 128;
 
 pub enum KeyKind: u8 {
     Press = 1,

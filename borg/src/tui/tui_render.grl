@@ -2635,14 +2635,6 @@ pub fn render_transcript(entries: &RenderEntry[], opts: &RenderOptions) -> Rende
     return RenderedTranscript { lines: o.lines, meta: o.meta, links: o.links, rows: o.rows, runs: o.runs };
 }
 
-// The entry drawn on output row `row`, if any.
-pub fn entry_at_row(t: &RenderedTranscript, row: u64) -> u64 {
-    if row < t.meta.len() {
-        return t.meta[row].entry_idx;
-    }
-    return NO_INDEX;
-}
-
 // The link under cell (`row`, `col`), 0 for none.
 pub fn link_at(t: &RenderedTranscript, row: u64, col: u64) -> u32 {
     for l in &t.links {
@@ -2653,12 +2645,3 @@ pub fn link_at(t: &RenderedTranscript, row: u64, col: u64) -> u32 {
     return 0;
 }
 
-// The run whose header is on `row`, if any (index into `runs`).
-pub fn run_at_header(t: &RenderedTranscript, row: u64) -> u64 {
-    for k, r in &t.runs {
-        if r.header_row == row {
-            return k;
-        }
-    }
-    return NO_INDEX;
-}

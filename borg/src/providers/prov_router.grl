@@ -849,11 +849,6 @@ fn connect_tcp_addr(addr: &ip::Ip, url: &Url, timeout_ms: u64) -> NetError!socke
     }
 }
 
-fn connect_tcp(url: &Url, timeout_ms: u64) -> NetError!socket::Stream {
-    addr := resolve_host(&url.host)?;
-    connect_tcp_addr(&addr, url, timeout_ms)
-}
-
 fn encode_request_mode(req: &prov_types::HttpRequest, url: &Url, keep_alive: bool) -> NetError!u8[] {
     mut host_header := url.host.text();
     if (url.tls && (url.port != 443)) || (!url.tls && (url.port != 80)) {
@@ -1780,15 +1775,6 @@ pub fn responses_route(
     }
 }
 
-pub fn opencode_go_route(
-    cred: &prov_auth::Credential
-) -> prov_auth::AuthError!prov_openai::ChatRoute {
-    if cred.provider != .OpenCodeGo {
-        return route_error("not an OpenCode Go credential");
-    }
-    prov_openai::chat_route(.OpenCodeGo, "", &cred.expose_secret(), string[])
-}
-
 // ---- Thinking per provider -----------------------------------------------------------------
 
 fn thinking(
@@ -2549,21 +2535,6 @@ impl AcpProcess {
         self.child.write_line(&session)
     }
 
-    pub fn await_ready(&mut self, method: &[u8], timeout_ms: u64) -> NetError!() {
-        self.await_setup(method, timeout_ms)
-    }
-
-    pub fn new_session_sync(
-        &mut self,
-        cwd: &[u8],
-        servers: &prov_acp::McpServerSpec[],
-        system: &[u8],
-        timeout_ms: u64
-    ) -> NetError!() {
-        self.start_new_session(cwd, servers, system)?;
-        self.await_setup("session/new", timeout_ms)
-    }
-
     fn await_setup(&mut self, method: &[u8], timeout_ms: u64) -> NetError!() {
         deadline := host::now_ms() + timeout_ms;
         loop {
@@ -2634,12 +2605,6 @@ impl AcpProcess {
     ) -> NetError!() {
         line := self.client.answer_permission(request, approved);
         self.child.write_line(&line)
-    }
-
-    pub fn set_mode_sync(&mut self, mode: &[u8], timeout_ms: u64) -> NetError!() {
-        line := self.client.set_mode(mode);
-        self.child.write_line(&line)?;
-        self.await_setup("session/set_mode", timeout_ms)
     }
 
     // Non-blocking halves of `steer_parts` for an event loop: `send_cancel` interrupts the
