@@ -1170,6 +1170,7 @@ pub fn exec_cmd(ctx: &ToolContext, req: &ExecRequest) -> ToolError!ProcOutput {
 
 pub struct ImageInfo {
     pub path: string,
+    pub abs_path: string,
     // "png" or "jpeg".
     pub format: string,
     pub width: u64,
@@ -1211,7 +1212,9 @@ pub fn inspect_image(
     if !found {
         return ToolError::NotFound(shown);
     }
-    inspect_image_bytes(shown, &data, max_dim, max_bytes)
+    mut info := inspect_image_bytes(shown, &data, max_dim, max_bytes)?;
+    info.abs_path = abs;
+    info
 }
 
 pub fn inspect_image_bytes(
@@ -1245,6 +1248,7 @@ pub fn inspect_image_bytes(
     h := src.height.u64();
     mut info := ImageInfo {
         path: shown,
+        abs_path: "".to_string(),
         format: format,
         width: w,
         height: h,
@@ -1703,6 +1707,9 @@ fn do_image(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
             info: ImageInfo => {
                 mut ms := json::Member[];
                 put(&mut ms, "path", jstr(info.path.bytes()));
+                if info.abs_path.len() > 0 {
+                    put(&mut ms, "abs_path", jstr(info.abs_path.bytes()));
+                }
                 put(&mut ms, "format", jstr(info.format.bytes()));
                 put(&mut ms, "width", jint(info.width));
                 put(&mut ms, "height", jint(info.height));

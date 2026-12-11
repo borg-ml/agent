@@ -616,6 +616,8 @@ fn main() -> u64 {
     test_recovery(&mut t, &mock);
     test_images_and_background_steer(&mut t);
     test_warm_acp_and_provider_config(&mut t, &mock);
+    test_acp_image_steer_and_local_images(&mut t, &mock);
+    test_subagent_uncapped_returns_and_acp_step_separation(&mut t, &mock);
     mc.close(2000);
     check(&mut t, open_fds() == fds_before, f"no leaked descriptors ({open_fds()} vs {fds_before})");
     println(f"daemon_e2e_test: {t.passed} passed, {t.failed} failed");
@@ -1991,6 +1993,397 @@ fn test_warm_acp_and_provider_config(t: &mut Tally, mock: &str) {
     check(t, !d.warm_acp_ready(), "warm_acp: warm standby was claimed by the session");
     texts := commit_texts(&c);
     check(t, contains(&texts, b"Mock Antigravity reply to: hello warm gemini"), "warm_acp: reply received from claimed warm process");
+    c.free();
+    d.shutdown();
+    rm_rf(root.bytes());
+}
+
+
+fn mock_acp_image_steer_script() -> &'static str {
+    "import argparse, json, os, socket, sys, threading\nap = argparse.ArgumentParser()\nap.add_argument('cmd', nargs='*')\nap.add_argument('--sock', required=True)\nap.add_argument('--sid-file', required=True)\nap.add_argument('--log', required=True)\nap.add_argument('--dangerously-skip-permissions', action='store_true')\nargs = ap.parse_args()\nwlock = threading.Lock()\nstate = {'system_prompt': '', 'prompts': [], 'cancels': 0, 'mcp_reply': None, 'cancel_before_tool_done': False}\ncancel_ev = threading.Event()\ntool_done = threading.Event()\nsid = 'mock-img-acp-1'\nmcp_sock = args.sock\nmcp_sess = ''\ndef flush_log():\n    with open(args.log, 'w', encoding='utf-8') as f:\n        json.dump(state, f)\ndef send(obj):\n    with wlock:\n        sys.stdout.write(json.dumps(obj) + '\\n')\n        sys.stdout.flush()\ndef notify(u):\n    send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': u}})\ndef call_daemon_mcp(sock_path, sess_key, code):\n    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n    s.connect(sock_path)\n    req = {'id': 701, 'method': 'agent_mcp.call', 'params': {'session_id': sess_key, 'name': 'runtime_exec', 'arguments': {'action': 'slow bg shell', 'code': code}}}\n    s.sendall((json.dumps(req) + '\\n').encode())\n    buf = b''\n    while b'\\n' not in buf:\n        chunk = s.recv(65536)\n        if not chunk:\n            break\n        buf += chunk\n    s.close()\n    line = buf.split(b'\\n', 1)[0].decode('utf-8', 'replace')\n    return json.loads(line) if line else {}\ndef handle_prompt(mid, params):\n    global mcp_sess\n    blocks = params.get('prompt') or []\n    state['prompts'].append(blocks)\n    flush_log()\n    idx = len(state['prompts'])\n    cancel_ev.clear()\n    if idx == 1:\n        if not mcp_sess and os.path.exists(args.sid_file):\n            mcp_sess = open(args.sid_file, 'r', encoding='utf-8').read().strip()\n        tool_done.clear()\n        notify({'sessionUpdate': 'tool_call', 'toolCallId': 'call-rt-1', 'title': 'MCP Tool runtime_exec', 'kind': 'other', 'status': 'pending', 'rawInput': {}, 'locations': []})\n        code = \"borg.exec(cmd='touch img-steer-started; while [ ! -f img-steer-release ]; do sleep 0.05; done; echo alive > img-steer-finished', blocking=True)\"\n        reply = call_daemon_mcp(mcp_sock, mcp_sess, code)\n        state['mcp_reply'] = reply\n        flush_log()\n        notify({'sessionUpdate': 'tool_call_update', 'toolCallId': 'call-rt-1', 'status': 'completed', 'content': [{'type': 'content', 'content': {'type': 'text', 'text': 'backgrounded'}}]})\n        tool_done.set()\n        cancelled = cancel_ev.wait(8.0)\n        flush_log()\n        send({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'cancelled' if cancelled else 'end_turn'}})\n    else:\n        has_img = any(isinstance(b, dict) and b.get('type') == 'image' and bool(b.get('data')) for b in blocks)\n        msg = 'Saw inline image on steer!' if has_img else 'Missing image on steer!'\n        notify({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': msg}})\n        flush_log()\n        send({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'end_turn'}})\nfor raw in sys.stdin:\n    raw = raw.strip()\n    if not raw:\n        continue\n    m = json.loads(raw)\n    meth = m.get('method', '')\n    mid = m.get('id')\n    params = m.get('params') or {}\n    if meth == 'initialize':\n        send({'jsonrpc': '2.0', 'id': mid, 'result': {'protocolVersion': 1, 'agentCapabilities': {'promptCapabilities': {'image': True, 'embeddedContext': True}, '_meta': {'antigravity': {'systemPrompt': {'append': True}}}}}})\n    elif meth == 'session/new':\n        meta = params.get('_meta') or {}\n        sp = ((meta.get('antigravity') or {}).get('systemPrompt') or {}).get('append') or ''\n        state['system_prompt'] = sp\n        for srv in (params.get('mcpServers') or []):\n            if srv.get('name') == 'borg_agent':\n                for e in (srv.get('env') or []):\n                    if e.get('name') == 'BORG_AGENT_MCP_SOCKET' and e.get('value'):\n                        mcp_sock = e['value']\n                    elif e.get('name') == 'BORG_AGENT_MCP_SESSION' and e.get('value'):\n                        mcp_sess = e['value']\n        flush_log()\n        send({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': sid, 'modes': {'currentModeId': 'yolo', 'availableModes': [{'id': 'yolo', 'name': 'Full access'}]}, 'models': {'currentModelId': 'gemini-4-neon', 'availableModels': [{'modelId': 'gemini-4-neon', 'name': 'Gemini 4 Neon'}]}}})\n    elif meth in ('session/set_mode', 'session/set_model'):\n        send({'jsonrpc': '2.0', 'id': mid, 'result': {}})\n    elif meth == 'session/cancel':\n        state['cancels'] += 1\n        if not tool_done.is_set():\n            state['cancel_before_tool_done'] = True\n        cancel_ev.set()\n        flush_log()\n    elif meth == 'session/prompt':\n        threading.Thread(target=handle_prompt, args=(mid, params), daemon=True).start()\n"
+}
+
+fn mock_acp_subagent_steps_script() -> &'static str {
+    "import argparse, json, sys, threading\nap = argparse.ArgumentParser()\nap.add_argument('cmd', nargs='*')\nap.add_argument('--dangerously-skip-permissions', action='store_true')\nargs = ap.parse_args()\nwlock = threading.Lock()\nsid = 'mock-sub-acp-1'\ndef send(obj):\n    with wlock:\n        sys.stdout.write(json.dumps(obj) + '\\n')\n        sys.stdout.flush()\ndef notify(u):\n    send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': u}})\ndef chunk(txt):\n    notify({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': txt}})\ndef handle_prompt(mid, params):\n    blocks = params.get('prompt') or []\n    ptxt = '\\n'.join(b.get('text', '') for b in blocks if isinstance(b, dict) and b.get('type') == 'text')\n    if 'GOAL_MARKER_TEST' in ptxt:\n        chunk('Completed all work <!-- GOAL_COMPLETE -->')\n        notify({'sessionUpdate': 'tool_call', 'toolCallId': 'g1', 'title': 'Read notes', 'kind': 'read', 'status': 'pending', 'rawInput': {}, 'locations': []})\n        notify({'sessionUpdate': 'tool_call_update', 'toolCallId': 'g1', 'status': 'completed', 'content': [{'type': 'content', 'content': {'type': 'text', 'text': 'ok'}}]})\n        chunk('All wrapped up.')\n    elif 'OVER_64K_TEST' in ptxt:\n        chunk('PRE_64K_PROGRESS')\n        notify({'sessionUpdate': 'tool_call', 'toolCallId': 'k1', 'title': 'Scan repo', 'kind': 'read', 'status': 'pending', 'rawInput': {}, 'locations': []})\n        notify({'sessionUpdate': 'tool_call_update', 'toolCallId': 'k1', 'status': 'completed', 'content': [{'type': 'content', 'content': {'type': 'text', 'text': 'ok'}}]})\n        body = 'BIG64K_HEAD:' + ('0123456789abcdef' * 4500) + ':OVER_64K_TAIL_SENTINEL'\n        chunk(body)\n    else:\n        chunk('INTERIM_PROGRESS_ALPHA: starting scan.')\n        notify({'sessionUpdate': 'tool_call', 'toolCallId': 't1', 'title': 'Read file', 'kind': 'read', 'status': 'pending', 'rawInput': {}, 'locations': []})\n        notify({'sessionUpdate': 'tool_call_update', 'toolCallId': 't1', 'status': 'completed', 'content': [{'type': 'content', 'content': {'type': 'text', 'text': 'ok'}}]})\n        chunk('INTERIM_PROGRESS_BETA: checking second module.')\n        notify({'sessionUpdate': 'tool_call', 'toolCallId': 't2', 'title': 'Run check', 'kind': 'execute', 'status': 'pending', 'rawInput': {}, 'locations': []})\n        notify({'sessionUpdate': 'tool_call_update', 'toolCallId': 't2', 'status': 'completed', 'content': [{'type': 'content', 'content': {'type': 'text', 'text': 'ok'}}]})\n        body = 'FINAL_REPORT_HEAD:' + ('detail-line-0123456789\\n' * 650) + ':FINAL_TAIL_SENTINEL_9999'\n        chunk(body)\n    send({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'end_turn'}})\nfor raw in sys.stdin:\n    raw = raw.strip()\n    if not raw:\n        continue\n    m = json.loads(raw)\n    meth = m.get('method', '')\n    mid = m.get('id')\n    params = m.get('params') or {}\n    if meth == 'initialize':\n        send({'jsonrpc': '2.0', 'id': mid, 'result': {'protocolVersion': 1, 'agentCapabilities': {'promptCapabilities': {'image': True, 'embeddedContext': True}, '_meta': {'antigravity': {'systemPrompt': {'append': True}}}}}})\n    elif meth == 'session/new':\n        send({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': sid, 'modes': {'currentModeId': 'yolo', 'availableModes': [{'id': 'yolo', 'name': 'Full access'}]}, 'models': {'currentModelId': 'gemini-4-neon', 'availableModels': [{'modelId': 'gemini-4-neon', 'name': 'Gemini 4 Neon'}]}}})\n    elif meth in ('session/set_mode', 'session/set_model'):\n        send({'jsonrpc': '2.0', 'id': mid, 'result': {}})\n    elif meth == 'session/prompt':\n        threading.Thread(target=handle_prompt, args=(mid, params), daemon=True).start()\n"
+}
+
+// ---- 8: ACP mid-turn image steer via session/prompt + ACP local image inspection --------------
+
+fn test_acp_image_steer_and_local_images(t: &mut Tally, mock: &str) {
+    root := tmp_root("acp_img_steer");
+    script_path := f"{root}/mock_acp_img.py";
+    log_path := f"{root}/acp_log.json";
+    sid_file := f"{root}/sid.txt";
+    fs::write(script_path.bytes(), mock_acp_image_steer_script().bytes()) ?? panic("write mock_acp_img.py");
+
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.permission = .FullAccess;
+    cfg.acp_cmd = f"python3 {script_path} acp --sock {root}/run/borgd.sock --sid-file {sid_file} --log {log_path}";
+    mut d := rt_daemon::Daemon::start(cfg)!;
+    mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
+    c.start();
+    check(t, spin_until_ready(&mut c, &mut d, 10000), "acp_img: client online");
+
+    sid := create_session(&mut c, &mut d, &f"{root}/ws", "gemini", "gemini-4-neon");
+    si := d.session_index(&sid) ?? panic("acp_img session");
+    key := tui_app::format_uuid(&sid);
+    fs::write(sid_file.bytes(), &key) ?? panic("write sid.txt");
+    subscribe(&mut c, &mut d, &sid);
+
+    // Upload a valid 1x1 PNG blob so the mid-turn steer carries a real image attachment.
+    png := net_http::base64_decode(b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==") ?? u8[];
+    mut sha := u8[0; 32];
+    unsafe {
+        ffi_media::borg_sha256(&png, sha.cptr_mut());
+    }
+    hex_sha := net_tunnel::hex(&sha);
+    tid := new_cmd();
+    scmd := new_cmd();
+    sbuf := tui_app::encode_start_blob_upload(&scmd, &tid, png.len(), &sha, b"image/png", b"[Image #1]")!;
+    enqueue_raw(&mut c, .StartBlobUpload, &scmd, &sbuf);
+    ccmd := new_cmd();
+    cbuf := tui_app::encode_blob_chunk_cmd(&ccmd, &tid, 0, &png)!;
+    enqueue_raw(&mut c, .BlobChunkCmd, &ccmd, &cbuf);
+    fcmd := new_cmd();
+    fbuf := tui_app::encode_finish_blob_upload(&fcmd, &tid)!;
+    enqueue_raw(&mut c, .FinishBlobUpload, &fcmd, &fbuf);
+    check(t, ack_status(spin_until_ack(&mut c, &mut d, &fcmd, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32(), "acp_img: blob upload accepted");
+
+    // Start ACP turn; mock_acp_img.py emits tool_call and runs slow runtime_exec via agent_mcp.call.
+    send_prompt(&mut c, &sid, b"run long tool");
+    started_flag := f"{root}/ws/img-steer-started";
+    finished_flag := f"{root}/ws/img-steer-finished";
+    mut dl := now() + 10000;
+    while !fs::exists(started_flag.bytes()) && (now() < dl) {
+        c.pump();
+        d.step(5);
+    }
+    check(t, fs::exists(started_flag.bytes()), "acp_img: nested runtime_exec shell started");
+
+    // Send a mid-turn image-bearing steer over session.prompt RPC (same path as TUI).
+    mut steer_rpc := rpc_open(&f"{root}/run/borgd.sock");
+    mid_u := tui_app::format_uuid(&new_cmd());
+    steer_res := rpc_call(
+        &mut steer_rpc,
+        &mut c,
+        &mut d,
+        801,
+        "session.prompt",
+        rt_daemon::jobj(json::Member[
+            rt_daemon::jm("session_id", rt_daemon::jstr(&key)),
+            rt_daemon::jm("message_id", rt_daemon::jstr(&mid_u)),
+            rt_daemon::jm("text", rt_daemon::jstr(b"[Image #1] look at this screenshot")),
+            rt_daemon::jm("delivery", rt_daemon::jstr(b"steer")),
+            rt_daemon::jm("blob_ids", json::Value::Array(json::Value[rt_daemon::jstr(&hex_sha)]))
+        ])
+    );
+    unsafe { ffi_sys::borg_fd_close(steer_rpc.fd); }
+    check(t, steer_res.get(b"error").is_none(), f"acp_img: image steer RPC accepted ({json::to_text(&steer_res)})");
+
+    // Turn must complete promptly via session/cancel -> session/prompt while the shell keeps running.
+    check(t, spin_until_idle(&mut c, &mut d, si, 15000), "acp_img: image-steered ACP turn completed");
+    check(t, !fs::exists(finished_flag.bytes()), "acp_img: turn completed before backgrounded shell finished");
+
+    texts := commit_texts(&c);
+    check(t, contains(&texts, b"Saw inline image on steer!"), "acp_img: agent received inline image on session/prompt steer");
+
+    log_raw := fs::read(log_path.bytes()) ?? u8[];
+    log_v := prov_types::parse_json(&log_raw) ?? json::Value::Null;
+    // Check MCP reply did NOT swallow the image steer and DID background the cell cleanly.
+    mcp_rep_txt := match log_v.get(b"mcp_reply") {
+        Some(v) => json::to_text(v),
+        None => "".to_string()
+    };
+    check(t, contains(mcp_rep_txt.bytes(), b"running_in_background"), "acp_img: MCP reply backgrounded runtime_exec");
+    check(t, !contains(mcp_rep_txt.bytes(), b"incoming_messages") && !contains(mcp_rep_txt.bytes(), b"look at this screenshot"), "acp_img: MCP reply did not swallow image steer text");
+    mcp_has_imgs := match log_v.get(b"mcp_reply") {
+        Some(v) => match v.get(b"result") {
+            Some(r) => r.get(b"images").is_some(),
+            None => false
+        },
+        None => false
+    };
+    check(t, !mcp_has_imgs, "acp_img: MCP reply did not attach user steer image");
+    check(t, rt_daemon::jget_u64(&log_v, b"cancels", 0) >= 1, "acp_img: session/cancel sent after detached tool completed");
+    check(t, !rt_daemon::jget_bool(&log_v, b"cancel_before_tool_done"), "acp_img: session/cancel never fired before tool completed");
+
+    // Verify second ACP session/prompt carried BOTH steer text and inline PNG image block.
+    mut prompt2_has_text := false;
+    mut prompt2_has_img := false;
+    if let Some(prompts) = log_v.get(b"prompts") {
+        if let Some(pa) = prompts.as_array() {
+            if pa.len() >= 2 {
+                if let Some(blocks) = pa[1].as_array() {
+                    for b in blocks {
+                        bt := rt_daemon::jget_str(b, b"type");
+                        if (bt == "text") && contains(rt_daemon::jget_str(b, b"text").bytes(), b"look at this screenshot") {
+                            prompt2_has_text = true;
+                        }
+                        if (bt == "image") && (rt_daemon::jget_str(b, b"mimeType") == "image/png") && contains(rt_daemon::jget_str(b, b"data").bytes(), b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB") {
+                            prompt2_has_img = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    check(t, prompt2_has_text && prompt2_has_img, "acp_img: second session/prompt delivered steer text and inline PNG image");
+
+    // If MCP server was configured, verify acp_system_prompt guides local images to native read_file.
+    sys_prompt := rt_daemon::jget_str(&log_v, b"system_prompt");
+    if sys_prompt.len() > 0 {
+        check(t, contains(sys_prompt.bytes(), b"read_file") && contains(sys_prompt.bytes(), b"do NOT use `borg.image`") && contains(sys_prompt.bytes(), b"borg.show_image"), "acp_img: acp_system_prompt directs local image inspection to native read_file");
+    }
+
+    // Release the backgrounded shell and confirm it stayed alive and completed cleanly.
+    fs::write(f"{root}/ws/img-steer-release".bytes(), b"go") ?? panic("write release flag");
+    dl = now() + 5000;
+    while !fs::exists(finished_flag.bytes()) && (now() < dl) {
+        c.pump();
+        d.step(5);
+    }
+    check(t, (fs::read(finished_flag.bytes()) ?? u8[]) == b"alive\n", "acp_img: backgrounded runtime_exec shell survived steer and finished");
+
+    // Part B: Fix #1B — inspect_image returns abs_path, and ACP reply_mcp_cell omits >7500B images
+    // while passing small <=7500B images through.
+    small_path := f"{root}/ws/small.png";
+    fs::write(small_path.bytes(), &png) ?? panic("write small.png");
+
+    // Generate a deterministic incompressible 200x200 PNG (> 7,500 raw bytes).
+    mut noisy := u8[0; 200 * 200 * 4];
+    mut seed: u64 = 123456789;
+    mut px: u64 = 0;
+    while px < noisy.len() {
+        seed = (seed * 1103515245 + 12345) & 2147483647;
+        noisy[px] = ((seed >> 8) & 255).wrap_u8();
+        px += 1;
+    }
+    mut big_png_buf := ffi_media::BorgBuf { data: CMutPtr::null(), len: 0 };
+    mut brc: i32 = 0;
+    unsafe {
+        im := ffi_media::BorgImg { width: 200, height: 200, rgba: noisy.cptr_mut() };
+        brc = ffi_media::borg_img_encode_png(im, &mut big_png_buf);
+    }
+    big_png := if brc == 0 { ffi_media::take_buf(&mut big_png_buf) } else { u8[] };
+    check(t, big_png.len() > 7500, f"acp_img: generated large PNG > 7500B ({big_png.len()}B)");
+    large_path := f"{root}/ws/large.png";
+    fs::write(large_path.bytes(), &big_png) ?? panic("write large.png");
+
+    mut img_rpc := rpc_open(&f"{root}/run/borgd.sock");
+    large_rep := rpc_call(
+        &mut img_rpc,
+        &mut c,
+        &mut d,
+        802,
+        "agent_mcp.call",
+        rt_daemon::jobj(json::Member[
+            rt_daemon::jm("session_id", rt_daemon::jstr(&key)),
+            rt_daemon::jm("name", rt_daemon::jstr(b"runtime_exec")),
+            rt_daemon::jm("arguments", rt_daemon::jobj(json::Member[
+                rt_daemon::jm("action", rt_daemon::jstr(b"inspect large image")),
+                rt_daemon::jm("code", rt_daemon::jstr(b"borg.image('large.png')"))
+            ]))
+        ])
+    );
+    large_res := match large_rep.get(b"result") { Some(v) => v, None => &large_rep };
+    large_content := rt_daemon::jget_str(large_res, b"content");
+    check(t, contains(large_content.bytes(), b"\"abs_path\"") && contains(large_content.bytes(), large_path.bytes()), f"acp_img: large borg.image returns abs_path ({large_content})");
+    check(t, large_res.get(b"images").is_none(), "acp_img: >7500B ACP MCP image block omitted");
+    check(t, contains(large_content.bytes(), b"acp_image_note") && contains(large_content.bytes(), b"read_file") && contains(large_content.bytes(), b"abs_path"), "acp_img: oversized ACP image reply directs model to read_file on abs_path");
+
+    small_rep := rpc_call(
+        &mut img_rpc,
+        &mut c,
+        &mut d,
+        803,
+        "agent_mcp.call",
+        rt_daemon::jobj(json::Member[
+            rt_daemon::jm("session_id", rt_daemon::jstr(&key)),
+            rt_daemon::jm("name", rt_daemon::jstr(b"runtime_exec")),
+            rt_daemon::jm("arguments", rt_daemon::jobj(json::Member[
+                rt_daemon::jm("action", rt_daemon::jstr(b"inspect small image")),
+                rt_daemon::jm("code", rt_daemon::jstr(b"borg.image('small.png')"))
+            ]))
+        ])
+    );
+    unsafe { ffi_sys::borg_fd_close(img_rpc.fd); }
+    small_res := match small_rep.get(b"result") { Some(v) => v, None => &small_rep };
+    small_content := rt_daemon::jget_str(small_res, b"content");
+    check(t, contains(small_content.bytes(), b"\"abs_path\"") && contains(small_content.bytes(), small_path.bytes()), "acp_img: small borg.image returns abs_path");
+    check(t, small_res.get(b"images").is_some(), "acp_img: <=7500B ACP MCP image still attached");
+    check(t, !contains(small_content.bytes(), b"acp_image_note"), "acp_img: <=7500B ACP MCP image has no omission note");
+
+    c.free();
+    d.shutdown();
+    rm_rf(root.bytes());
+}
+
+// ---- 9: uncapped subagent return text & ACP progress-update step separation -------------------
+
+fn test_subagent_uncapped_returns_and_acp_step_separation(t: &mut Tally, mock: &str) {
+    root := tmp_root("subagent_uncapped");
+    script_path := f"{root}/mock_acp_sub.py";
+    fs::write(script_path.bytes(), mock_acp_subagent_steps_script().bytes()) ?? panic("write mock_acp_sub.py");
+
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.permission = .FullAccess;
+    cfg.acp_cmd = f"python3 {script_path} acp";
+    mut d := rt_daemon::Daemon::start(cfg)!;
+    mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
+    c.start();
+    check(t, spin_until_ready(&mut c, &mut d, 10000), "sub_uncap: client online");
+
+    // Parent on native provider; spawn ACP subagent returning >14 KB after two interim progress updates.
+    parent_sid := create_session(&mut c, &mut d, &f"{root}/ws", "claude", "claude-opus-5-5");
+    pi := d.session_index(&parent_sid) ?? panic("sub_uncap parent");
+
+    (sp_ok, sp_out) := d.dispatch_tool(
+        pi,
+        b"spawn_agent",
+        b"{\"task_name\":\"worker-long\",\"message\":\"produce long report\",\"provider\":\"gemini\",\"model\":\"gemini-4-neon\"}"
+    );
+    check(t, sp_ok, f"sub_uncap: spawn_agent succeeded ({sp_out})");
+    sp_v := prov_types::parse_json(sp_out.bytes()) ?? json::Value::Null;
+    child_path := rt_daemon::jget_str(&sp_v, b"path");
+    check(t, child_path == "/root/worker-long", f"sub_uncap: child path ({child_path})");
+
+    mut child_idx: u64 = 0;
+    mut found_child := false;
+    for k in d.session_count() {
+        if d.session_agent_path(k) == "/root/worker-long" {
+            child_idx = k;
+            found_child = true;
+            break;
+        }
+    }
+    check(t, found_child, "sub_uncap: located child session");
+    check(t, spin_until_idle(&mut c, &mut d, child_idx, 15000), "sub_uncap: ACP subagent turn completed");
+    check(t, spin_until_idle(&mut c, &mut d, pi, 15000), "sub_uncap: parent settled after child report");
+
+    // 1. wait_agent returns full >14 KB final reply without 4,000 B cap or interim progress glue.
+    (wa_ok, wa_out) := d.dispatch_tool(pi, b"wait_agent", b"{}");
+    check(t, wa_ok, "sub_uncap: wait_agent succeeded");
+    check(t, wa_out.len() > 14000, f"sub_uncap: wait_agent uncapped length ({wa_out.len()} B)");
+    check(t, contains(wa_out.bytes(), b"FINAL_REPORT_HEAD:") && contains(wa_out.bytes(), b":FINAL_TAIL_SENTINEL_9999"), "sub_uncap: wait_agent contains head and tail sentinel");
+    check(t, !contains(wa_out.bytes(), b"INTERIM_PROGRESS_ALPHA") && !contains(wa_out.bytes(), b"INTERIM_PROGRESS_BETA"), "sub_uncap: wait_agent last_text excludes interim ACP progress updates");
+
+    // 2. inspect_agent returns full final_text (no 4,000 B cap) and full messages[i].text (no 2,000 B cap)
+    //    with \n\n paragraph separation across ACP tool boundaries.
+    (ia_ok, ia_out) := d.dispatch_tool(pi, b"inspect_agent", b"{\"target\":\"/root/worker-long\",\"limit\":20}");
+    check(t, ia_ok, "sub_uncap: inspect_agent succeeded");
+    ia_v := prov_types::parse_json(ia_out.bytes()) ?? json::Value::Null;
+    ia_final := rt_daemon::jget_str(&ia_v, b"final_text");
+    check(t, ia_final.len() > 14000 && contains(ia_final.bytes(), b"FINAL_REPORT_HEAD:") && contains(ia_final.bytes(), b":FINAL_TAIL_SENTINEL_9999"), f"sub_uncap: inspect_agent final_text uncapped ({ia_final.len()} B)");
+    check(t, !contains(ia_final.bytes(), b"INTERIM_PROGRESS_ALPHA"), "sub_uncap: inspect_agent final_text excludes interim progress");
+    mut msg_has_sep := false;
+    mut msg_has_tail := false;
+    if let Some(msgs) = ia_v.get(b"messages") {
+        if let Some(arr) = msgs.as_array() {
+            for m in arr {
+                if rt_daemon::jget_str(m, b"role") == "assistant" {
+                    mt := rt_daemon::jget_str(m, b"text");
+                    if contains(mt.bytes(), b"INTERIM_PROGRESS_ALPHA: starting scan.\n\nINTERIM_PROGRESS_BETA: checking second module.\n\nFINAL_REPORT_HEAD:") {
+                        msg_has_sep = true;
+                    }
+                    if (mt.len() > 14000) && contains(mt.bytes(), b":FINAL_TAIL_SENTINEL_9999") {
+                        msg_has_tail = true;
+                    }
+                }
+            }
+        }
+    }
+    check(t, msg_has_sep, "sub_uncap: inspect_agent messages have \\n\\n paragraph separation across ACP tools");
+    check(t, msg_has_tail, "sub_uncap: inspect_agent messages[i].text uncapped past 2,000 B");
+
+    // 3. list_agents returns full final_text (no 1,200 B cap).
+    (la_ok, la_out) := d.dispatch_tool(pi, b"list_agents", b"{}");
+    check(t, la_ok, "sub_uncap: list_agents succeeded");
+    la_v := prov_types::parse_json(la_out.bytes()) ?? json::Value::Null;
+    mut la_has_tail := false;
+    if let Some(agents) = la_v.get(b"agents") {
+        if let Some(arr) = agents.as_array() {
+            for a in arr {
+                if rt_daemon::jget_str(a, b"path") == "/root/worker-long" {
+                    ft := rt_daemon::jget_str(a, b"final_text");
+                    if (ft.len() > 14000) && contains(ft.bytes(), b":FINAL_TAIL_SENTINEL_9999") && !contains(ft.bytes(), b"INTERIM_PROGRESS_ALPHA") {
+                        la_has_tail = true;
+                    }
+                }
+            }
+        }
+    }
+    check(t, la_has_tail, "sub_uncap: list_agents final_text uncapped past 1,200 B");
+
+    // 4. report_to_parent delivered uncapped >14 KB body (no 8,000 B cap) and get_message_status
+    //    returns full body by default + UTF-8 char-boundary slicing when offset/limit are passed.
+    (lu_ok, lu_out) := d.dispatch_tool(pi, b"list_unread_team_messages", b"{\"ack\":false}");
+    check(t, lu_ok, "sub_uncap: list_unread_team_messages succeeded");
+    lu_v := prov_types::parse_json(lu_out.bytes()) ?? json::Value::Null;
+    mut rtp_msg_id := "".to_string();
+    mut rtp_has_tail := false;
+    if let Some(msgs) = lu_v.get(b"messages") {
+        if let Some(arr) = msgs.as_array() {
+            for m in arr {
+                body := rt_daemon::jget_str(m, b"body");
+                if contains(body.bytes(), b"FINAL_REPORT_HEAD:") {
+                    rtp_msg_id = rt_daemon::jget_str(m, b"message_id");
+                    if (body.len() > 14000) && contains(body.bytes(), b":FINAL_TAIL_SENTINEL_9999") && !contains(body.bytes(), b"INTERIM_PROGRESS_ALPHA") {
+                        rtp_has_tail = true;
+                    }
+                }
+            }
+        }
+    }
+    check(t, rtp_has_tail, "sub_uncap: report_to_parent team message uncapped past 8,000 B");
+
+    if rtp_msg_id.len() > 0 {
+        (gms_ok, gms_out) := d.dispatch_tool(pi, b"get_message_status", f"{{\"message_id\":\"{rtp_msg_id}\",\"include_message\":true}}".bytes());
+        check(t, gms_ok, "sub_uncap: get_message_status default succeeded");
+        gms_v := prov_types::parse_json(gms_out.bytes()) ?? json::Value::Null;
+        gms_msg := rt_daemon::jget_str(&gms_v, b"message");
+        check(t, (gms_msg.len() > 14000) && contains(gms_msg.bytes(), b":FINAL_TAIL_SENTINEL_9999"), f"sub_uncap: get_message_status returns full body when text_limit_chars omitted ({gms_msg.len()} B)");
+    }
+
+    // UTF-8 char-boundary slicing on local team message.
+    (sm_ok, sm_out) := d.dispatch_tool(child_idx, b"send_message", "{\"target\":\"/root\",\"message\":\"\u{3b1}\u{3b2}\u{3b3}\u{3b4}\u{3b5}\u{3b6}\u{3b7}\u{3b8}\",\"wake\":false}".bytes());
+    check(t, sm_ok, "sub_uncap: sent UTF-8 team message");
+    sm_v := prov_types::parse_json(sm_out.bytes()) ?? json::Value::Null;
+    utf8_mid := rt_daemon::jget_str(&sm_v, b"message_id");
+    (us_ok, us_out) := d.dispatch_tool(pi, b"get_message_status", f"{{\"message_id\":\"{utf8_mid}\",\"include_message\":true,\"text_offset_chars\":2,\"text_limit_chars\":3}}".bytes());
+    us_v := prov_types::parse_json(us_out.bytes()) ?? json::Value::Null;
+    check(t, us_ok && (rt_daemon::jget_str(&us_v, b"message") == "\u{3b3}\u{3b4}\u{3b5}"), f"sub_uncap: get_message_status slices UTF-8 chars cleanly ({us_out})");
+
+    // 5. Native-provider >65,536 B subagent report must NOT be clipped by truncate_tool_output.
+    (sp64_ok, _) := d.dispatch_tool(
+        pi,
+        b"spawn_agent",
+        b"{\"task_name\":\"worker-64k\",\"message\":\"OVER_64K_TEST\",\"provider\":\"gemini\",\"model\":\"gemini-4-neon\"}"
+    );
+    check(t, sp64_ok, "sub_uncap: spawned >64K subagent");
+    mut c64_idx: u64 = 0;
+    for k in d.session_count() {
+        if d.session_agent_path(k) == "/root/worker-64k" {
+            c64_idx = k;
+            break;
+        }
+    }
+    check(t, spin_until_idle(&mut c, &mut d, c64_idx, 15000), "sub_uncap: >64K subagent completed");
+    check(t, spin_until_idle(&mut c, &mut d, pi, 15000), "sub_uncap: parent settled after >64K subagent");
+    (wa64_ok, wa64_out) := d.dispatch_tool(pi, b"wait_agent", b"{}");
+    check(t, wa64_ok && (wa64_out.len() > 70000) && contains(wa64_out.bytes(), b":OVER_64K_TAIL_SENTINEL"), f"sub_uncap: wait_agent not clipped at 65,536 B ({wa64_out.len()} B)");
+    (ia64_ok, ia64_out) := d.dispatch_tool(pi, b"inspect_agent", b"{\"target\":\"/root/worker-64k\",\"limit\":10}");
+    check(t, ia64_ok && (ia64_out.len() > 70000) && contains(ia64_out.bytes(), b":OVER_64K_TAIL_SENTINEL"), f"sub_uncap: inspect_agent not clipped at 65,536 B ({ia64_out.len()} B)");
+
+    // 6. GOAL_COMPLETE emitted before a trailing ACP tool call still completes the active goal.
+    goal_sid := create_session(&mut c, &mut d, &f"{root}/ws", "gemini", "gemini-4-neon");
+    gi := d.session_index(&goal_sid) ?? panic("sub_uncap goal session");
+    (cg_ok, _) := d.dispatch_tool(gi, b"create_goal", b"{\"objective\":\"finish goal across ACP tool\"}");
+    check(t, cg_ok, "sub_uncap: created active goal");
+    d.submit_prompt(gi, b"GOAL_MARKER_TEST", false);
+    check(t, spin_until_idle(&mut c, &mut d, gi, 15000), "sub_uncap: goal ACP turn completed");
+    (gg_ok, gg_out) := d.dispatch_tool(gi, b"get_goal", b"{}");
+    check(t, gg_ok && contains(gg_out.bytes(), b"\"complete\""), f"sub_uncap: GOAL_COMPLETE before trailing ACP tool still completed goal ({gg_out})");
+
     c.free();
     d.shutdown();
     rm_rf(root.bytes());

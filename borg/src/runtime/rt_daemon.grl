@@ -229,6 +229,37 @@ fn trunc_text(s: &[u8], max: u64) -> u8[] {
     own(s[..end])
 }
 
+fn char_slice(text: &str, offset: u64, has_limit: bool, limit: u64) -> string {
+    mut out := u8[];
+    mut i: u64 = 0;
+    for ch in text.chars() {
+        if has_limit && (i >= offset) && ((i - offset) >= limit) {
+            break;
+        }
+        if i >= offset {
+            out.push_char(ch);
+        }
+        i += 1;
+    }
+    out.text()
+}
+
+fn base64_decoded_len(b64: &[u8]) -> u64 {
+    n := b64.len();
+    if n == 0 {
+        return 0;
+    }
+    mut pad: u64 = 0;
+    if (n >= 1) && (b64[n - 1] == 61) {
+        pad += 1;
+    }
+    if (n >= 2) && (b64[n - 2] == 61) {
+        pad += 1;
+    }
+    raw := (n / 4) * 3;
+    if raw > pad { raw - pad } else { 0 }
+}
+
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     if needle.len() == 0 {
         return true;
@@ -1301,6 +1332,10 @@ struct Turn {
     family: prov_router::Family,
     text_block: u64,
     text: string,
+    step_text: string,
+    last_step_text: string,
+    saw_goal_complete: bool,
+    saw_goal_cancelled: bool,
     thinking: string,
     signature: string,
     calls: prov_types::ToolCall[],
@@ -1379,6 +1414,10 @@ fn idle_turn() -> Turn {
         family: .Anthropic,
         text_block: 0,
         text: "".to_string(),
+        step_text: "".to_string(),
+        last_step_text: "".to_string(),
+        saw_goal_complete: false,
+        saw_goal_cancelled: false,
         thinking: "".to_string(),
         signature: "".to_string(),
         calls: prov_types::ToolCall[],
@@ -2856,9 +2895,9 @@ impl Daemon {
         sid := info.session;
         ctx_upsert(self.ctx_store, &sid, info.cwd.bytes(), info.provider.bytes(), info.model.bytes());
         skey := sid.uuid.format();
-        projector := match rt_context::PromptProjector::restore(self.ctx_store, &skey, static_prefix(&self.prefix_tools, &self.prefix_notes), 65536) {
+        projector := match rt_context::PromptProjector::restore(self.ctx_store, &skey, static_prefix(&self.prefix_tools, &self.prefix_notes), 1048576) {
             p: rt_context::PromptProjector => p,
-            e: BorgError => rt_context::PromptProjector::new(static_prefix(&self.prefix_tools, &self.prefix_notes), 65536)
+            e: BorgError => rt_context::PromptProjector::new(static_prefix(&self.prefix_tools, &self.prefix_notes), 1048576)
         };
         mut title := info.title.bytes().text();
         if title.len() == 0 {
@@ -7611,7 +7650,15 @@ impl Daemon {
                 }
                 self.close_thinking(si);
                 turn := self.sessions[si].turn.id;
+                if (self.sessions[si].turn.text_block == 0) && (self.sessions[si].turn.text.len() > 0) && !self.sessions[si].turn.text.ends_with("\n\n") {
+                    if self.sessions[si].turn.text.ends_with("\n") {
+                        self.sessions[si].turn.text.append("\n");
+                    } else {
+                        self.sessions[si].turn.text.append("\n\n");
+                    }
+                }
                 self.sessions[si].turn.text.append(&t);
+                self.sessions[si].turn.step_text.append(&t);
                 now_td := mono_ms();
                 self.sessions[si].turn.last_text_delta_ms = now_td;
                 mut non_ws: u64 = 0;
@@ -7635,6 +7682,7 @@ impl Daemon {
                     id := self.sessions[si].turn.text_block;
                     self.block_append(si, id, t.bytes());
                 }
+                self.maybe_trigger_acp_steer_after_tool(si);
             },
             .ThinkingDelta(t) => {
                 if t.len() == 0 {
@@ -7650,6 +7698,7 @@ impl Daemon {
                     id := self.sessions[si].turn.thinking_block;
                     self.block_append(si, id, t.bytes());
                 }
+                self.maybe_trigger_acp_steer_after_tool(si);
             },
             .ThinkingSignature(s) => {
                 self.sessions[si].turn.signature.append(&s);
@@ -7806,8 +7855,21 @@ impl Daemon {
             }));
         }
         if self.sessions[si].turn.text.len() > 0 {
+            if self.sessions[si].turn.text.bytes().find("<!-- GOAL_COMPLETE -->").is_some() {
+                self.sessions[si].turn.saw_goal_complete = true;
+            }
+            if self.sessions[si].turn.text.bytes().find("<!-- GOAL_CANCELLED -->").is_some() {
+                self.sessions[si].turn.saw_goal_cancelled = true;
+            }
             parts.push(rt_context::ContextPart::Text(self.sessions[si].turn.text.bytes().text()));
-            self.sessions[si].last_text = self.sessions[si].turn.text.bytes().text();
+            final_reply := if self.sessions[si].turn.step_text.bytes().trim().len() > 0 {
+                self.sessions[si].turn.step_text.bytes().text()
+            } else if self.sessions[si].turn.last_step_text.bytes().trim().len() > 0 {
+                self.sessions[si].turn.last_step_text.bytes().text()
+            } else {
+                self.sessions[si].turn.text.bytes().text()
+            };
+            self.sessions[si].last_text = final_reply;
         }
         if with_calls {
             for c in &self.sessions[si].turn.calls {
@@ -7818,6 +7880,8 @@ impl Daemon {
             self.record(si, rt_context::ContextMessage { role: .Assistant, parts: parts, seq: 0 });
         }
         self.sessions[si].turn.text = "".to_string();
+        self.sessions[si].turn.step_text = "".to_string();
+        self.sessions[si].turn.last_step_text = "".to_string();
         self.sessions[si].turn.thinking = "".to_string();
         self.sessions[si].turn.signature = "".to_string();
         self.sessions[si].turn.ordered_reasoning.clear();
@@ -7950,6 +8014,8 @@ impl Daemon {
             self.sessions[si].turn.text_block = 0;
         }
         self.sessions[si].turn.text = "".to_string();
+        self.sessions[si].turn.step_text = "".to_string();
+        self.sessions[si].turn.last_step_text = "".to_string();
         self.sessions[si].turn.thinking = "".to_string();
         self.sessions[si].turn.signature = "".to_string();
         self.sessions[si].turn.ordered_reasoning.clear();
@@ -8203,8 +8269,8 @@ impl Daemon {
             sid_g := self.sessions[si].sid;
             if let Some(ag) = self.goals.get_goal(&sid_g) ?? None {
                 if ag.status == .Active {
-                    has_done := self.sessions[si].last_text.bytes().find("<!-- GOAL_COMPLETE -->").is_some();
-                    has_cancel := self.sessions[si].last_text.bytes().find("<!-- GOAL_CANCELLED -->").is_some();
+                    has_done := self.sessions[si].turn.saw_goal_complete || self.sessions[si].last_text.bytes().find("<!-- GOAL_COMPLETE -->").is_some();
+                    has_cancel := self.sessions[si].turn.saw_goal_cancelled || self.sessions[si].last_text.bytes().find("<!-- GOAL_CANCELLED -->").is_some();
                     if has_done {
                         match self.goals.update_goal(&sid_g, .Complete, false) {
                             done_g: rt_subagents::Goal => {
@@ -8318,6 +8384,15 @@ impl Daemon {
     fn has_pending_human_steers(&self, si: u64) -> bool {
         for q in &self.sessions[si].turn.pending_steers {
             if !q.is_team {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has_pending_image_steers(&self, si: u64) -> bool {
+        for q in &self.sessions[si].turn.pending_steers {
+            if q.blobs.len() > 0 {
                 return true;
             }
         }
@@ -8573,6 +8648,14 @@ impl Daemon {
         }
     }
 
+    fn maybe_trigger_acp_steer_after_tool(&mut self, si: u64) -> bool {
+        if self.sessions[si].turn.active && self.sessions[si].turn.acp_steer_after_tool && self.has_pending_image_steers(si) && (self.sessions[si].turn.phase == PH_ACP) && (self.sessions[si].turn.acp_stage == ACP_STAGE_PROMPTED) && !self.sessions[si].turn.acp_cancelling && (self.sessions[si].approvals.len() == 0) && !self.has_non_wait_acp_tool(si) && self.foreground_mcp_cell(si, 0).is_none() {
+            self.trigger_acp_cancel_for_steer(si);
+            return true;
+        }
+        false
+    }
+
     fn step_wait_agent(&mut self, si: u64) {
         if !self.sessions[si].turn.active || (self.sessions[si].turn.phase != PH_WAIT_AGENT) {
             return;
@@ -8709,6 +8792,10 @@ impl Daemon {
                     detached = true;
                 }
                 if detached {
+                    if self.has_pending_image_steers(si) {
+                        self.broadcast_pending_update(si);
+                        self.sessions[si].turn.acp_steer_after_tool = true;
+                    }
                     return;
                 }
             }
@@ -9430,7 +9517,7 @@ impl Daemon {
         self.block_commit(si, cell.block_id);
         fam := cell.family.bytes().copy();
         self.return_code_worker(si, &fam, cell.temporary, cell.worker);
-        self.sessions[si].turn.results.push(ToolResult { id: cell.call_id, content: rt_context::truncate_tool_output(&content, 65536).content, is_error: !ok });
+        self.sessions[si].turn.results.push(ToolResult { id: cell.call_id, content: rt_context::truncate_tool_output(&content, 1048576).content, is_error: !ok });
         self.sessions[si].turn.call_index += 1;
         self.sessions[si].turn.phase = PH_TOOLS;
     }
@@ -10269,7 +10356,14 @@ impl Daemon {
         done := make_tool_card(c.id.bytes(), name.bytes(), status, done_summary.bytes(), done_input.bytes(), done_output.bytes(), opt_i32(&exit), Some(dur));
         self.block_replace(si, block, done);
         self.block_commit(si, block);
-        ToolResult { id: c.id.bytes().text(), content: rt_context::truncate_tool_output(&content, 65536).content, is_error: !ok }
+        out_content := if (name == "wait_agent") || (name == "inspect_agent") || (name == "list_agents") || (name == "get_message_status") || (name == "list_unread_team_messages") {
+            content
+        } else if (name == "python") || (name == tool_codemode::RUNTIME_EXEC_TOOL) {
+            rt_context::truncate_tool_output(&content, 1048576).content
+        } else {
+            rt_context::truncate_tool_output(&content, 65536).content
+        };
+        ToolResult { id: c.id.bytes().text(), content: out_content, is_error: !ok }
     }
 
     // Code Mode: one synchronous cell (used by `dispatch_tool` and Gemini ACP `borg_agent` MCP).
@@ -11341,7 +11435,7 @@ impl Daemon {
             }
             out.append("\n");
             if (self.sessions[ci].last_text.len() > 0) && ((st == "completed") || (st == "failed")) {
-                out.append(&trunc_text(self.sessions[ci].last_text.bytes(), 4000).text());
+                out.append(&self.sessions[ci].last_text);
                 out.append("\n");
             }
         }
@@ -11432,7 +11526,7 @@ impl Daemon {
         };
         if self.sessions[si].last_text.len() > 0 {
             body.append("\n");
-            body.append(&trunc_text(self.sessions[si].last_text.bytes(), 8000).text());
+            body.append(&self.sessions[si].last_text);
         } else if (state != borg_proto::TURN_STATE_CANCELLED) && (detail.len() > 0) {
             body.append(f"\n{detail.text()}");
         }
@@ -12259,7 +12353,7 @@ impl Daemon {
                     }
                 }
                 if txt.len() > 0 {
-                    msgs.push(jobj(json::Member[jm("role", jstr(role.bytes())), jm("text", jstr(trunc_text(txt.bytes(), 2000)))]));
+                    msgs.push(jobj(json::Member[jm("role", jstr(role.bytes())), jm("text", jstr(txt.bytes()))]));
                 }
             }
             st := self.agent_status_name(ci);
@@ -12284,7 +12378,7 @@ impl Daemon {
                 jm("is_scout", jbool(self.sessions[ci].is_scout)),
                 jm("status", jstr(st.bytes())),
                 jm("detail", jstr(self.sessions[ci].last_turn_detail.bytes())),
-                jm("final_text", jstr(trunc_text(self.sessions[ci].last_text.bytes(), 4000))),
+                jm("final_text", jstr(self.sessions[ci].last_text.bytes())),
                 jm("messages", json::Value::Array(msgs))
             ]);
         }
@@ -12310,7 +12404,7 @@ impl Daemon {
                         spd = self.session_speed_name(ai);
                         st = self.agent_status_name(ai);
                         detail = self.sessions[ai].last_turn_detail.bytes().text();
-                        ftext = trunc_text(self.sessions[ai].last_text.bytes(), 1200).text();
+                        ftext = self.sessions[ai].last_text.bytes().text();
                         scout = self.sessions[ai].is_scout;
                         asid := self.sessions[ai].sid;
                         if let Some(ag) = self.goals.get_goal(&asid) ?? None {
@@ -12458,11 +12552,22 @@ impl Daemon {
                     }
                     if jget_bool(args, b"include_message") {
                         off := jget_u64(args, b"text_offset_chars", 0);
-                        lim := jget_u64(args, b"text_limit_chars", rt_peers::MAX_STATUS_TEXT_CHARS).min(rt_peers::MAX_STATUS_TEXT_CHARS);
-                        raw_body := m.body.bytes();
-                        start := off.min(raw_body.len());
-                        end := (start + lim).min(raw_body.len());
-                        members.push(jm("message", jstr(raw_body[start..end])));
+                        has_lim := match args.get(b"text_limit_chars") {
+                            Some(v) => match v {
+                                .Null => false,
+                                _ => true
+                            },
+                            None => false
+                        };
+                        msg_slice := if !has_lim && (off == 0) {
+                            m.body.bytes().text()
+                        } else if has_lim {
+                            lim := jget_u64(args, b"text_limit_chars", 0);
+                            char_slice(&m.body, off, true, lim)
+                        } else {
+                            char_slice(&m.body, off, false, 0)
+                        };
+                        members.push(jm("message", jstr(msg_slice.bytes())));
                     }
                     return jobj(members);
                 }
@@ -13173,7 +13278,7 @@ impl Daemon {
         }
         flat := self.flat_capabilities(scout);
         cm := tool_codemode::code_mode_instructions(&flat, false);
-        f"{prefix.system_prompt}\n\n{cm}\n\nUse Borg's `runtime_exec` MCP tool (Python/Bun code mode on `borg_agent`, where every Borg capability lives on `borg`) for workspace reads, edits, commands, goals, plans, watchers, subagents, images, and external MCP tools. ALWAYS use Borg's `borg.spawn_agent`, `borg.scout`, `borg.wait_agent`, `borg.inspect_agent`, `borg.list_agents`, `borg.interrupt_agent`, and `borg.send_message` — NOT Antigravity's built-in `invoke_subagent` or `/swarm`. Do not use Antigravity's own mutation tools in place of Borg approvals. Keep the user informed throughout multi-step work: emit a brief 1-2 sentence visible update (plain text or borg_agent's `send_user_message`) before your first tool call and whenever ~4 tool calls or ~45 seconds pass without one, and always respond directly when `<incoming-messages>` or `incoming_messages` delivers a new user message."
+        f"{prefix.system_prompt}\n\n{cm}\n\nUse Borg's `runtime_exec` MCP tool (Python/Bun code mode on `borg_agent`, where every Borg capability lives on `borg`) for workspace reads, edits, commands, goals, plans, watchers, subagents, and external MCP tools. To inspect local image files (PNG/JPEG/WebP/GIF) yourself, use Antigravity's native `read_file` tool with the file's absolute path (do NOT use `borg.image`, because Antigravity offloads MCP image results over ~8 KB to disk and drops their pixels). Still use `borg.show_image(...)` to display images to the human in the transcript. ALWAYS use Borg's `borg.spawn_agent`, `borg.scout`, `borg.wait_agent`, `borg.inspect_agent`, `borg.list_agents`, `borg.interrupt_agent`, and `borg.send_message` — NOT Antigravity's built-in `invoke_subagent` or `/swarm`. Do not use Antigravity's own mutation tools in place of Borg approvals. Keep the user informed throughout multi-step work: emit a brief 1-2 sentence visible update (plain text or borg_agent's `send_user_message`) before your first tool call and whenever ~4 tool calls or ~45 seconds pass without one, and always respond directly when `<incoming-messages>` or `incoming_messages` delivers a new user message."
     }
 
     fn acp_prompt(&mut self, si: u64, text: &[u8]) -> DaemonError!() {
@@ -13477,7 +13582,7 @@ impl Daemon {
     // with zero `session/cancel` disruption — committing deferred human transcript blocks + images
     // once and returning native MCP image payloads alongside the text.
     fn drain_acp_pending_steers_for_mcp(&mut self, si: u64) -> (string, json::Value[]) {
-        if !self.sessions[si].turn.active || !self.is_acp(si) || (self.sessions[si].turn.pending_steers.len() == 0) {
+        if !self.sessions[si].turn.active || !self.is_acp(si) || (self.sessions[si].turn.pending_steers.len() == 0) || self.has_pending_image_steers(si) || self.sessions[si].turn.acp_cancelling {
             return ("".to_string(), json::Value[]);
         }
         turn := self.sessions[si].turn.id;
@@ -13873,6 +13978,10 @@ impl Daemon {
             self.block_commit(si, tid);
             self.sessions[si].turn.text_block = 0;
         }
+        if self.sessions[si].turn.step_text.bytes().trim().len() > 0 {
+            self.sessions[si].turn.last_step_text = self.sessions[si].turn.step_text.bytes().text();
+        }
+        self.sessions[si].turn.step_text = "".to_string();
         st := row.status.bytes();
         status: u16 = if (st == b"completed") || (st == b"succeeded") || (st == b"done") {
             borg_proto::TOOL_STATUS_SUCCEEDED
@@ -13912,6 +14021,10 @@ impl Daemon {
         if let Some(idx) = found {
             // A detached cell, not the ACP response, owns the render block now.
             if self.sessions[si].turn.acp_tools[idx].block_id == 0 {
+                if terminal {
+                    self.sessions[si].turn.acp_tools[idx].terminal = true;
+                    self.maybe_trigger_acp_steer_after_tool(si);
+                }
                 return;
             }
             if row.kind.len() > 0 {
@@ -13992,6 +14105,9 @@ impl Daemon {
                 self.sessions[si].turn.tools_since_visible += 1;
                 self.sessions[si].turn.tools_since_nudge += 1;
             }
+            if terminal {
+                self.maybe_trigger_acp_steer_after_tool(si);
+            }
             if self.has_pending_human_steers(si) && (self.sessions[si].turn.phase == PH_ACP) && (self.sessions[si].turn.acp_stage == ACP_STAGE_PROMPTED) && self.session_is_blocking_wait(si) && !self.has_non_wait_acp_tool(si) {
                 self.trigger_acp_cancel_for_steer(si);
             }
@@ -14049,6 +14165,9 @@ impl Daemon {
         at.block_id = bid;
         self.sessions[si].turn.acp_tools.push(at);
         self.sync_wait_state(si);
+        if terminal {
+            self.maybe_trigger_acp_steer_after_tool(si);
+        }
         if self.has_pending_human_steers(si) && (self.sessions[si].turn.phase == PH_ACP) && (self.sessions[si].turn.acp_stage == ACP_STAGE_PROMPTED) && self.session_is_blocking_wait(si) && !self.has_non_wait_acp_tool(si) {
             self.trigger_acp_cancel_for_steer(si);
         }
@@ -14364,6 +14483,19 @@ impl Daemon {
             self.conns[i].conn.send(reply.bytes());
             return;
         }
+        if self.sessions[si].turn.active && (self.sessions[si].turn.phase == PH_ACP) && (self.sessions[si].turn.acp_cancelling || (self.sessions[si].turn.acp_steer_after_tool && self.has_pending_image_steers(si))) {
+            self.maybe_trigger_acp_steer_after_tool(si);
+            def_doc := jobj(json::Member[
+                jm("ok", jbool(false)),
+                jm("deferred", jbool(true)),
+                jm("note", jstr(b"Deferred: the user sent a new message with image attachments; finishing current step to deliver it."))
+            ]);
+            res := jobj(json::Member[jm("content", jstr(json::to_text(&def_doc).bytes())), jm("is_error", jbool(false))]);
+            mut reply := json::to_text(&jobj(json::Member[jm("id", req_id), jm("result", res)]));
+            reply.append("\n");
+            self.conns[i].conn.send(reply.bytes());
+            return;
+        }
         mcp_name := jget_str(params, b"name");
         raw_args_json := json::to_text(&args_v);
         acp_bid := self.enrich_acp_mcp_tool(si, if mcp_name.len() > 0 { mcp_name.bytes() } else { b"runtime_exec" }, raw_args_json.bytes());
@@ -14513,6 +14645,10 @@ impl Daemon {
                 }
                 if self.has_pending_human_steers(si) && !self.sessions[si].turn.acp_cancelling {
                     self.background_mcp_cell(si, k, b"Moved to background so you can answer the user's new message.");
+                    if self.has_pending_image_steers(si) {
+                        self.broadcast_pending_update(si);
+                        self.sessions[si].turn.acp_steer_after_tool = true;
+                    }
                     continue;
                 }
                 if self.mcp_cells[k].args.detach {
@@ -14544,18 +14680,30 @@ impl Daemon {
         if nudge.len() > 0 {
             content = attach_progress_nudge(content, nudge);
         }
+        mut imgs := json::Value[];
+        mut omitted_acp_images: u64 = 0;
+        is_acp_sess := self.is_acp(si);
+        for im in images {
+            if is_acp_sess && (base64_decoded_len(jget_str(im, b"data").bytes()) > 7500) {
+                omitted_acp_images += 1;
+            } else {
+                imgs.push(tool_codemode::clone_value(im));
+            }
+        }
+        for im in incoming_imgs {
+            imgs.push(im);
+        }
+        if omitted_acp_images > 0 {
+            content = attach_acp_image_note(
+                content,
+                "Omitted MCP tool-result image(s) larger than 7,500 bytes because Antigravity drops oversized MCP image blocks; call Antigravity's native read_file tool on abs_path directly to inspect the pixels inline.".to_string()
+            );
+        }
         mut rmem := json::Member[
             jm("content", jstr(content.bytes())),
             jm("is_error", jbool(!ok))
         ];
-        if (images.len() > 0) || (incoming_imgs.len() > 0) {
-            mut imgs := json::Value[];
-            for im in images {
-                imgs.push(tool_codemode::clone_value(im));
-            }
-            for im in incoming_imgs {
-                imgs.push(im);
-            }
+        if imgs.len() > 0 {
             rmem.push(jm("images", json::Value::Array(imgs)));
         }
         reply := json::to_text(&jobj(json::Member[jm("id", req_id), jm("result", jobj(rmem))]));
@@ -14865,6 +15013,18 @@ impl Daemon {
                 None => jobj(json::Member[])
             };
             args_text := json::to_text(&args_v);
+            if (name != SEND_USER_MESSAGE_TOOL) && self.sessions[si].turn.active && (self.sessions[si].turn.phase == PH_ACP) && (self.sessions[si].turn.acp_cancelling || (self.sessions[si].turn.acp_steer_after_tool && self.has_pending_image_steers(si))) {
+                self.maybe_trigger_acp_steer_after_tool(si);
+                def_doc := jobj(json::Member[
+                    jm("ok", jbool(false)),
+                    jm("deferred", jbool(true)),
+                    jm("note", jstr(b"Deferred: the user sent a new message with image attachments; finishing current step to deliver it."))
+                ]);
+                return jobj(json::Member[
+                    jm("content", jstr(json::to_text(&def_doc).bytes())),
+                    jm("is_error", jbool(false))
+                ]);
+            }
             if name != SEND_USER_MESSAGE_TOOL {
                 _ := self.enrich_acp_mcp_tool(si, name.bytes(), args_text.bytes());
             }
@@ -19530,6 +19690,23 @@ fn attach_progress_nudge(content: string, nudge: string) -> string {
         }
     }
     f"{content}\n\n<system-reminder>{nudge}</system-reminder>"
+}
+
+fn attach_acp_image_note(content: string, note: string) -> string {
+    if note.len() == 0 {
+        return content;
+    }
+    if let Some(v) = prov_types::parse_json(content.bytes()) {
+        if let Some(obj) = v.as_object() {
+            mut ms := json::Member[];
+            for m in obj {
+                ms.push(json::Member { key: m.key.bytes().text(), value: prov_types::json_clone(&m.value) });
+            }
+            ms.push(jm("acp_image_note", jstr(note.bytes())));
+            return json::to_text(&jobj(ms));
+        }
+    }
+    f"{content}\n\n{note}"
 }
 
 fn acp_is_generic_wrapper_name(low: &[u8]) -> bool {
