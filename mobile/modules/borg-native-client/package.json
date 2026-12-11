@@ -1,6 +1,6 @@
 {
   "name": "@borg/native-client",
-  "version": "0.25.9",
+  "version": "0.25.10",
   "private": true,
   "description": "Borg Protocol v2 native client (C++17 JSI host over native/borg_client) for React Native / Expo",
   "main": "src/index.ts",

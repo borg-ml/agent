@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.25.9)
+## Unreleased (since 0.25.10)
+
+## 0.25.10 (2026-12-11)
 
 - A goal card moves to the end of the transcript when its status or objective
   changes, so a completed goal shows crossed out where it finished.
