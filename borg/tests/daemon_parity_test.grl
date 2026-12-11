@@ -900,6 +900,25 @@ fn chmod_exec(path: &str) {
     }
 }
 
+fn login(name: &str, active: bool, headroom: i64, expires_ms: u64, used_s: u64) -> rt_daemon::LoginView {
+    rt_daemon::LoginView { name: name.to_string(), active: active, headroom: headroom, expires_ms: expires_ms, used_s: used_s }
+}
+
+// Automatic switching between subscription logins picks the login whose quota it should spend.
+fn test_login_choice(t: &mut Tally) {
+    close := [login("a", true, 40, 0, 0), login("b", false, 50, 0, 0)];
+    check(t, rt_daemon::choose_login(&close, .Manual, true).is_none(), "logins: manual never switches");
+    check(t, rt_daemon::choose_login(&close, .MostHeadroom, true).is_none(), "logins: the selected login keeps a 15-point margin");
+    far := [login("a", true, 40, 0, 0), login("b", false, 60, 0, 0)];
+    check(t, (rt_daemon::choose_login(&far, .MostHeadroom, true) ?? "".to_string()) == "b", "logins: most headroom moves past the margin");
+    drain := [login("a", true, 80, 2000, 0), login("b", false, 30, 1000, 0)];
+    check(t, (rt_daemon::choose_login(&drain, .SoonestReset, true) ?? "".to_string()) == "b", "logins: soonest reset spends the expiring allowance first");
+    guess := [login("a", true, 0, 0, 0), login("b", false, -1, 0, 0)];
+    check(t, rt_daemon::choose_login(&guess, .SoonestReset, true).is_none(), "logins: a login with no usage never wins on a guess");
+    rot := [login("a", true, -1, 0, 50), login("b", false, -1, 0, 10)];
+    check(t, (rt_daemon::choose_login(&rot, .SoonestReset, false) ?? "".to_string()) == "b", "logins: plans without quota rotate to the longest-waiting login");
+}
+
 fn test_self_update_and_provider_infer(t: &mut Tally, mock: &str) {
     // 1. Model-only session creation and settings updates infer the matching provider.
     root := tmp_root("self-update");
@@ -1220,6 +1239,7 @@ fn main() -> u64 {
     test_mcp_lsp(&mut t, &mock);
     test_peers(&mut t, &mock);
     test_self_update_and_provider_infer(&mut t, &mock);
+    test_login_choice(&mut t);
     test_agent_mcp_bridge(&mut t, &mock);
     test_sota_compaction_reasoning_diff_and_warming(&mut t, &mock);
     mc.close(2000);

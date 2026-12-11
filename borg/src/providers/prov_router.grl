@@ -1747,6 +1747,7 @@ pub fn anthropic_route(cred: &prov_auth::Credential) -> prov_auth::AuthError!pro
         auth = prov_anthropic::Auth::OAuth(cred.expose_secret());
     }
     prov_anthropic::Route {
+        refusal_fallback: false,
         auth: auth,
         base_url: "".text(),
         betas: string[],

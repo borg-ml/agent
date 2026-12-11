@@ -193,7 +193,14 @@ pub struct ServerCompactionPart {
     pub encrypted_content: string
 }
 
+// A Claude refusal answered by its server-side fallback model (`from` -> `to`).
+pub struct FallbackPart {
+    pub from: string,
+    pub to: string
+}
+
 pub enum ContextPart {
+    Fallback(FallbackPart),
     Text(string),
     Thinking(ThinkingPart),
     ToolUse(ToolUsePart),
@@ -221,6 +228,9 @@ impl ContextPart {
             },
             .RedactedThinking(d) => {
                 return ContextPart::RedactedThinking(d.to_string());
+            },
+            .Fallback(f) => {
+                return ContextPart::Fallback(FallbackPart { from: f.from.to_string(), to: f.to.to_string() });
             },
             .ServerCompaction(c) => {
                 return ContextPart::ServerCompaction(ServerCompactionPart {
@@ -290,6 +300,11 @@ impl ContextMessage {
                     e.u8(5);
                     e.bytes(d.bytes());
                 },
+                .Fallback(f) => {
+                    e.u8(7);
+                    e.bytes(f.from.bytes());
+                    e.bytes(f.to.bytes());
+                },
                 .ServerCompaction(c) => {
                     e.u8(6);
                     e.bytes(c.provider.bytes());
@@ -331,6 +346,10 @@ impl ContextMessage {
                 parts.push(ContextPart::ImageRef(ImageRefPart { blob_sha256: sha, media_type: media }));
             } else if tag == 5 {
                 parts.push(ContextPart::RedactedThinking(d.text()?));
+            } else if tag == 7 {
+                from := d.text()?;
+                to := d.text()?;
+                parts.push(ContextPart::Fallback(FallbackPart { from: from, to: to }));
             } else if tag == 6 {
                 prov := d.text()?;
                 id := d.text()?;
@@ -485,6 +504,7 @@ pub fn message_tokens(m: &ContextMessage) -> u64 {
             .ToolOutput(o) => { n += 4 + estimate_tokens(o.content.bytes()); },
             .ImageRef(_) => { n += IMAGE_TOKENS; },
             .RedactedThinking(d) => { n += estimate_tokens(d.bytes()); },
+            .Fallback(_) => {},
             .ServerCompaction(c) => { n += estimate_tokens(c.content.bytes()) + estimate_tokens(c.encrypted_content.bytes()); }
         }
     }

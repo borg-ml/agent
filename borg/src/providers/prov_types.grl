@@ -67,7 +67,14 @@ pub struct ThinkingBlock {
     pub encrypted_content: string
 }
 
+// A Claude refusal answered by its server-side fallback model; replayed so later requests keep it.
+pub struct FallbackPart {
+    pub from: string,
+    pub to: string
+}
+
 pub enum ContentPart {
+    Fallback(FallbackPart),
     Text(string),
     Image(ImagePart),
     ToolUse(ToolUsePart),
@@ -654,7 +661,8 @@ pub enum ProviderEvent {
     UsageUpdate(UsageStats),
     TurnDone(StopReason),
     ProviderError(ProviderFailure),
-    RateLimited(RateLimit)
+    RateLimited(RateLimit),
+    Fallback(FallbackPart)
 }
 
 pub fn failure(class: HttpErrorClass, code: &[u8], message: &[u8]) -> ProviderEvent {

@@ -284,6 +284,7 @@ fn transport_suite(t: &mut Suite) {
 
 fn anthropic_request(url: &[u8], name: &[u8]) -> prov_types::HttpRequest {
     route := prov_anthropic::Route {
+        refusal_fallback: false,
         auth: prov_anthropic::Auth::ApiKey("sk-ant-api-test".text()),
         base_url: url.text(),
         betas: string[],

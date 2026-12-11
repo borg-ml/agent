@@ -100,10 +100,13 @@ first time another one is named.
 
 ### Automatic switching
 
-`crates/borg-agent-runtime/src/subscription_balance.rs` decides which login a
-turn spends. It runs once, at the start of a turn, before the turn resolves its
-credential, so a running turn keeps the login it began with. The policy is per
-provider (`borg accounts strategy <provider> auto|manual`):
+borgd decides which login a turn spends (`balance_login` / `choose_login` in
+`borg/src/runtime/rt_daemon.grl`). It runs once, before a turn's first request,
+and selects the login for the provider, so other sessions' later requests spend
+it too. A spent limit mid-turn (`usage_limit_reached`) moves the turn to another
+login of the same provider before the `[models] fallback` chain, and the spent
+login sits out until its reset. The policy is per provider (Settings ->
+Providers, or `accounts.strategy`):
 
 - **Soonest reset** (the default) spends the login whose remaining allowance
   expires first, so quota that would be lost at a reset is used before quota
@@ -120,7 +123,7 @@ quota reads that already happened are used: a turn must not wait on a usage
 probe to start. A provider that reports no reset times falls back to the
 headroom order.
 
-A lane that reports no quota (OpenCode Go, GLM, Kimi, Qwen) instead rotates to
+A lane that reports no quota (GLM, Kimi, Qwen) instead rotates to
 the login that waited longest, so turns spread over the connected
 subscriptions. The choice is always another login of the same provider; it
 never moves to API-key billing, and no adapter keeps account state.

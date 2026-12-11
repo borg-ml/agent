@@ -2095,6 +2095,8 @@ pub struct Daemon {
     login_account: string,
     // Live quota usage fetched per lane login (`usage.fetch`), merged into `accounts.list`.
     usage: UsageEntry[],
+    // Subscription logins a spent limit took out of rotation, until their reset (wall ms).
+    login_spent: LoginSpent[],
     // Cached dynamic model catalogs (OpenRouter, Vercel AI Gateway, OpenCode Go, OpenCode Zen,
     // Mistral Vibe), persisted in `<data_dir>/model_catalog_cache.json`.
     model_catalog: prov_catalog::ModelEntry[],
@@ -2166,6 +2168,114 @@ struct WarmAcp {
     acp_cmd: string,
     acp_model: string,
     started_ms: u64
+}
+
+struct LoginSpent {
+    lane: string,
+    account: string,
+    until_ms: u64
+}
+
+// One subscription login as automatic switching sees it (legacy subscription_balance.rs).
+pub struct LoginView {
+    pub name: string,
+    pub active: bool,
+    // Percent left in its tightest account-wide window: -1 unknown, 0 spent.
+    pub headroom: i64,
+    // When its longest-lived remaining allowance resets (wall ms, 0 when none is reported).
+    pub expires_ms: u64,
+    // When a turn last switched to it (unix seconds), for plans that report no quota.
+    pub used_s: u64
+}
+
+// Headroom, in percentage points, the selected login keeps over a better one before a turn
+// moves, so two similar logins do not trade places every turn.
+const LOGIN_KEEP_MARGIN: i64 = 15;
+const NO_LOGIN: u64 = 18446744073709551615;
+
+fn better_headroom(a: &LoginView, b: &LoginView) -> bool {
+    if a.headroom != b.headroom {
+        return a.headroom > b.headroom;
+    }
+    a.name < b.name
+}
+
+fn most_headroom(views: &LoginView[]) -> u64? {
+    mut best := NO_LOGIN;
+    mut cur := NO_LOGIN;
+    for i, v in views {
+        if v.active {
+            cur = i;
+        }
+        if (v.headroom > 0) && ((best == NO_LOGIN) || better_headroom(v, &views[best])) {
+            best = i;
+        }
+    }
+    if best == NO_LOGIN {
+        return None;
+    }
+    if (cur != NO_LOGIN) && (views[cur].headroom > 0) && (views[cur].headroom + LOGIN_KEEP_MARGIN >= views[best].headroom) {
+        return Some(cur);
+    }
+    Some(best)
+}
+
+// The allowance that expires first is spent first; logins that expire together drain the one
+// with less left. None when no usable login reports a reset.
+fn expires_first(views: &LoginView[]) -> u64? {
+    mut best := NO_LOGIN;
+    for i, v in views {
+        if (v.headroom <= 0) || (v.expires_ms == 0) {
+            continue;
+        }
+        if best == NO_LOGIN {
+            best = i;
+            continue;
+        }
+        w := &views[best];
+        if (v.expires_ms < w.expires_ms) || ((v.expires_ms == w.expires_ms) && ((v.headroom < w.headroom) || ((v.headroom == w.headroom) && (v.name < w.name)))) {
+            best = i;
+        }
+    }
+    if best == NO_LOGIN {
+        return None;
+    }
+    for i, v in views {
+        if v.active && (v.expires_ms == views[best].expires_ms) && (v.headroom == views[best].headroom) {
+            return Some(i);
+        }
+    }
+    Some(best)
+}
+
+// The login a turn should move to, or None to keep the selection. Quota plans rank by
+// `strategy` and a login that reports nothing never wins on a guess; plans that report no quota
+// rotate to the login that waited longest.
+pub fn choose_login(views: &LoginView[], strategy: prov_auth::Strategy, reports_quota: bool) -> string? {
+    if (strategy == .Manual) || (views.len() < 2) {
+        return None;
+    }
+    mut i := NO_LOGIN;
+    if !reports_quota {
+        for k, v in views {
+            if i == NO_LOGIN {
+                i = k;
+                continue;
+            }
+            w := &views[i];
+            if (v.used_s < w.used_s) || ((v.used_s == w.used_s) && (!v.active && w.active)) || ((v.used_s == w.used_s) && (v.active == w.active) && (v.name < w.name)) {
+                i = k;
+            }
+        }
+    } else if strategy == .MostHeadroom {
+        i = most_headroom(views) ?? NO_LOGIN;
+    } else {
+        i = expires_first(views) ?? (most_headroom(views) ?? NO_LOGIN);
+    }
+    if (i == NO_LOGIN) || views[i].active {
+        return None;
+    }
+    Some(views[i].name.bytes().text())
 }
 
 struct UsageEntry {
@@ -2515,6 +2625,7 @@ impl Daemon {
             login_lane: "".to_string(),
             login_account: "".to_string(),
             usage: UsageEntry[],
+            login_spent: LoginSpent[],
             model_catalog: prov_catalog::ModelEntry[],
             catalog_fetched_ms: 0,
             mcp: tool_mcp::McpRuntime::new(tool_mcp::McpServerSpec[]),
@@ -6108,6 +6219,7 @@ impl Daemon {
             }
             return;
         }
+        self.balance_login(si);
         self.open_stream(si);
     }
 
@@ -6185,6 +6297,9 @@ impl Daemon {
                         if d.len() > 0 {
                             parts.push(prov_types::ContentPart::RedactedThinking(d.bytes().text()));
                         }
+                    },
+                    .Fallback(f) => {
+                        parts.push(prov_types::ContentPart::Fallback(prov_types::FallbackPart { from: f.from.bytes().text(), to: f.to.bytes().text() }));
                     },
                     .ServerCompaction(c) => {
                         parts.push(prov_types::ContentPart::Compaction(prov_types::CompactionPart {
@@ -6599,7 +6714,8 @@ impl Daemon {
                     parent_agent_id: "".to_string(),
                     fast: false,
                     device_id: "".to_string(),
-                    account_uuid: "".to_string()
+                    account_uuid: "".to_string(),
+                    refusal_fallback: false
                 };
                 is_budget := wire_req.thinking.mode.u8() == prov_types::ThinkingMode::Budget.u8();
                 mut http := prov_anthropic::build_request(&wire_req, &aroute);
@@ -6648,7 +6764,7 @@ impl Daemon {
             }
             key := auth.store_value(custom_key_slot(cp.id.bytes(), cp.active_key.bytes()).bytes());
             if cp.api_format == "anthropic" {
-                route := prov_anthropic::Route { auth: prov_anthropic::Auth::ApiKey(key), base_url: cp.base_url.bytes().text(), betas: string[], parent_agent_id: "".to_string(), fast: false, device_id: "".to_string(), account_uuid: "".to_string() };
+                route := prov_anthropic::Route { auth: prov_anthropic::Auth::ApiKey(key), base_url: cp.base_url.bytes().text(), betas: string[], parent_agent_id: "".to_string(), fast: false, device_id: "".to_string(), account_uuid: "".to_string(), refusal_fallback: false };
                 is_budget := req.thinking.mode.u8() == prov_types::ThinkingMode::Budget.u8();
                 mut http := prov_anthropic::build_request(&req, &route);
                 if base.len() > 0 {
@@ -6666,6 +6782,7 @@ impl Daemon {
             cred := fresh_credential(&auth, .Claude, &base, now, "Claude")?;
             mut route := prov_router::anthropic_route(&cred) ?? return derr(b"Claude route");
             route.fast = fast || ultrafast;
+            route.refusal_fallback = self.settings.capabilities.effective().claude_refusal_fallback;
             billing := if cred.billing == .Subscription { BILLING_SUBSCRIPTION } else { BILLING_API_KEY };
             if cred.billing == .Subscription {
                 route.device_id = self.claude_device_id_cached(&auth);
@@ -6824,7 +6941,7 @@ impl Daemon {
                     .ImageRef(im) => {
                         line.append(&f"[image {im.media_type}]\n");
                     },
-                    .RedactedThinking(_) => {}
+                    .RedactedThinking(_) | .Fallback(_) => {}
                 }
             }
             if line.len() > role.len() + 3 {
@@ -7035,6 +7152,7 @@ impl Daemon {
             cred := fresh_credential(&auth, .Claude, &base, prov_auth::now_ms(), "Claude") ?? return false;
             mut route := prov_router::anthropic_route(&cred) ?? return false;
             route.fast = self.sessions[si].fast || self.sessions[si].ultrafast;
+            route.refusal_fallback = self.settings.capabilities.effective().claude_refusal_fallback;
             if cred.billing == .Subscription {
                 route.device_id = self.claude_device_id_cached(&auth);
                 route.account_uuid = self.claude_account_uuid_cached(&auth, &cred, &base);
@@ -7693,6 +7811,11 @@ impl Daemon {
                     self.sessions[si].turn.ordered_reasoning.push(rt_context::ContextPart::RedactedThinking(d));
                 }
             },
+            .Fallback(f) => {
+                turn := self.sessions[si].turn.id;
+                self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, f"Claude declined this request on {f.from}; {f.to} answered it instead.".bytes(), b"refusal_fallback");
+                self.sessions[si].turn.ordered_reasoning.push(rt_context::ContextPart::Fallback(rt_context::FallbackPart { from: f.from, to: f.to }));
+            },
             .CompactionBlock(cb) => {
                 self.sessions[si].turn.ordered_reasoning.push(rt_context::ContextPart::ServerCompaction(rt_context::ServerCompactionPart {
                     provider: cb.provider,
@@ -7961,11 +8084,31 @@ impl Daemon {
                 return;
             }
         }
+        if !acp && prov_router::quota_exhausted(code) && self.switch_spent_login(si, why, retry_after_secs) {
+            return;
+        }
         // A content refusal is the answer, not a fault of the model to route around.
         if !code.ends_with(b"content_filter") && self.fallback_route(si, why) {
             return;
         }
+        if code.ends_with(b"content_filter") {
+            hint := self.refusal_fallback_hint(si);
+            if hint.len() > 0 {
+                self.fail_turn(si, f"{why.text()}{hint}".bytes());
+                return;
+            }
+        }
         self.fail_turn(si, why);
+    }
+
+    // Points a Claude refusal at the opt-in fallback model that could have answered it.
+    fn refusal_fallback_hint(&self, si: u64) -> string {
+        p := self.provider_id(si);
+        fallback := prov_anthropic::refusal_fallback_model(self.sessions[si].model.bytes());
+        if ((p != "claude") && (p != "anthropic")) || (fallback.len() == 0) || self.settings.capabilities.effective().claude_refusal_fallback {
+            return "".to_string();
+        }
+        f" Claude can answer refused requests with {fallback} instead: set `claude_refusal_fallback = true` under `[capabilities]` in agent.toml. Fallback replies are labelled."
     }
 
     // Abandons a failed step's partial output before it is re-run: what streamed stays on screen
@@ -7994,6 +8137,173 @@ impl Daemon {
     // Moves the session to the next `[models] fallback` route this turn has not run on and
     // continues the turn there; false when no route is left. ACP routes are skipped (their agent
     // does not carry Borg's history) as is API billing a route does not opt into.
+    // The login lane a session's turns spend, when its provider keeps switchable logins.
+    fn login_lane(&self, si: u64) -> prov_auth::Lane? {
+        if self.is_acp(si) {
+            return None;
+        }
+        lane := prov_auth::parse_lane(self.provider_id(si).bytes())?;
+        match lane {
+            .Claude | .Codex | .OpenCode | .Glm | .Kimi | .Qwen | .MistralVibe => { return Some(lane); },
+            _ => { return None; }
+        }
+    }
+
+    // The lane's subscription logins with the usage last read for each (never a fresh probe).
+    fn login_views(&self, auth: &prov_auth::AuthManager, lane: prov_auth::Lane, now: u64) -> LoginView[] {
+        id := prov_auth::lane_id(lane).to_string();
+        mut names := string[];
+        mut actives := bool[];
+        if let Some(provider) = prov_auth::oauth_provider(lane) {
+            for a in &auth.accounts(provider, now) {
+                names.push(a.name.bytes().text());
+                actives.push(a.active);
+            }
+        } else {
+            for a in &auth.key_accounts(lane, .Subscription) {
+                names.push(a.name.bytes().text());
+                actives.push(a.active);
+            }
+        }
+        registry := prov_auth::key_registry(lane, .Subscription);
+        mut out := LoginView[];
+        for i, n in &names {
+            mut headroom: i64 = -1;
+            mut expires: u64 = 0;
+            if let Some(ui) = self.find_usage_idx(id.bytes(), n.bytes()) {
+                d := &self.usage[ui].data;
+                mut worst: i64 = -1;
+                if let Some(ws) = d.get(b"windows") {
+                    if let Some(arr) = ws.as_array() {
+                        for w in arr {
+                            used := jget_u64(w, b"used_percent", 0).i64();
+                            // Model-scoped windows ("Weekly · Opus") stay advisory: another model
+                            // may still have room, so they do not rank logins.
+                            if !jget_str(w, b"label").bytes().contains(b" · ") && (used > worst) {
+                                worst = used;
+                            }
+                            reset := jget_u64(w, b"resets_at_ms", 0);
+                            if (used < 100) && (reset > expires) {
+                                expires = reset;
+                            }
+                        }
+                    }
+                }
+                if worst >= 0 {
+                    headroom = (100 - worst).max(0);
+                }
+                if jget_str(d, b"available") == "exhausted" {
+                    headroom = 0;
+                }
+            }
+            for s in &self.login_spent {
+                if (s.lane == id) && (s.account.bytes() == n.bytes()) && (s.until_ms > now) {
+                    headroom = 0;
+                }
+            }
+            mut used_s: u64 = 0;
+            if registry.len() > 0 {
+                used_s = auth.store_value(f"{registry}_account_used_{n}".bytes()).bytes().trim().parse_u64() ?? 0;
+            }
+            out.push(LoginView { name: n.bytes().text(), active: actives[i], headroom: headroom, expires_ms: expires, used_s: used_s });
+        }
+        out
+    }
+
+    // Selects `name` for the lane's next requests without changing how the lane bills.
+    fn activate_login(&self, auth: &mut prov_auth::AuthManager, lane: prov_auth::Lane, name: &[u8], now: u64) -> bool {
+        mut ok := true;
+        if let Some(provider) = prov_auth::oauth_provider(lane) {
+            match auth.select_account(provider, name) {
+                e: prov_auth::AuthError => { ok = false; },
+                _ => {}
+            }
+        } else {
+            match auth.switch_account(lane, .Subscription, name, now) {
+                e: prov_auth::AuthError => { ok = false; },
+                _ => {}
+            }
+        }
+        ok
+    }
+
+    // Before a turn's first request, moves its provider to another subscription login when the
+    // lane's switching strategy says so (legacy `subscription_balance::before_turn`).
+    fn balance_login(&mut self, si: u64) {
+        lane := self.login_lane(si) ?? return;
+        mut auth := self.auth() ?? return;
+        now := prov_auth::now_ms();
+        if auth.billing_of(lane, now) != "subscription" {
+            return;
+        }
+        strategy := auth.account_strategy(lane);
+        quota := (lane != .Glm) && (lane != .Kimi) && (lane != .Qwen);
+        views := self.login_views(&auth, lane, now);
+        target := choose_login(&views, strategy, quota) ?? return;
+        if !self.activate_login(&mut auth, lane, target.bytes(), now) {
+            return;
+        }
+        if quota {
+            turn := self.sessions[si].turn.id;
+            why := if strategy == .MostHeadroom { "most headroom" } else { "its allowance resets first" };
+            self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, f"Using {prov_auth::lane_label(lane)} login {target} ({why})".bytes(), b"login_switch");
+        }
+    }
+
+    // A spent subscription limit moves the turn to another login of the same provider before the
+    // fallback chain; the spent login sits out until its reset.
+    fn switch_spent_login(&mut self, si: u64, why: &[u8], retry_after_secs: u64) -> bool {
+        lane := self.login_lane(si) ?? return false;
+        mut auth := self.auth() ?? return false;
+        now := prov_auth::now_ms();
+        if (auth.billing_of(lane, now) != "subscription") || (auth.account_strategy(lane) == .Manual) {
+            return false;
+        }
+        id := prov_auth::lane_id(lane).to_string();
+        views := self.login_views(&auth, lane, now);
+        mut cur := "".to_string();
+        for v in &views {
+            if v.active {
+                cur = v.name.bytes().text();
+            }
+        }
+        if cur.len() == 0 {
+            return false;
+        }
+        mut k: u64 = 0;
+        while k < self.login_spent.len() {
+            if (self.login_spent[k].until_ms <= now) || ((self.login_spent[k].lane == id) && (self.login_spent[k].account == cur)) {
+                self.login_spent.remove(k);
+                continue;
+            }
+            k += 1;
+        }
+        self.login_spent.push(LoginSpent { lane: id.bytes().text(), account: cur.bytes().text(), until_ms: now + (retry_after_secs.max(3600) * 1000) });
+        mut i := NO_LOGIN;
+        for k, v in &views {
+            tried := f"login:{id}:{v.name}";
+            if v.active || (v.headroom == 0) || self.sessions[si].turn.tried_routes.contains(&tried) {
+                continue;
+            }
+            if (i == NO_LOGIN) || better_headroom(v, &views[i]) {
+                i = k;
+            }
+        }
+        if i == NO_LOGIN {
+            return false;
+        }
+        next := views[i].name.bytes().text();
+        if !self.activate_login(&mut auth, lane, next.bytes(), now) {
+            return false;
+        }
+        self.sessions[si].turn.tried_routes.push(f"login:{id}:{next}");
+        turn := self.sessions[si].turn.id;
+        self.drop_step(si);
+        self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, f"{prov_auth::lane_label(lane)} login {cur} is out of quota ({why.text()}); continuing this turn on {next}".bytes(), b"login_switch");
+        self.open_stream(si);
+        true
+    }
+
     fn fallback_route(&mut self, si: u64, why: &[u8]) -> bool {
         routes := self.settings.resolve_fallback() ?? return false;
         cur := f"{self.provider_id(si)}|{self.sessions[si].model}";

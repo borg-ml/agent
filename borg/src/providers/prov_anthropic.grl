@@ -43,7 +43,38 @@ pub struct Route {
     // Subscription attribution identity (`device_id` + `account_uuid`); when both are set on an
     // OAuth route, prepends `x-anthropic-billing-header`, sets `metadata.user_id`, and stamps `cch`.
     pub device_id: string,
-    pub account_uuid: string
+    pub account_uuid: string,
+    // `[capabilities] claude_refusal_fallback`: let Claude answer a refused request with its
+    // server-side fallback model.
+    pub refusal_fallback: bool
+}
+
+const SERVER_SIDE_FALLBACK_BETA: string = "server-side-fallback-2026-06-01";
+
+// The model Claude answers a refused request with, for the models that offer a server-side
+// refusal fallback ("" for the rest).
+pub fn refusal_fallback_model(model: &[u8]) -> &'static str {
+    match model.trim().to_lower().text().bytes() {
+        "claude-sonnet-5-5" | "claude-opus-5" | "claude-opus-5-5" | "claude-fable-5" | "claude-fable-5-1" | "claude-fable-5-2" => { return "claude-opus-4-8"; },
+        _ => { return ""; }
+    }
+}
+
+// A replayed fallback block needs the beta whether or not the option is still on.
+fn replays_fallback(req: &prov_types::TurnRequest) -> bool {
+    for m in &req.messages {
+        for part in &m.content {
+            match part {
+                Fallback(_) => { return true; },
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn asks_fallback(req: &prov_types::TurnRequest, route: &Route) -> bool {
+    route.refusal_fallback && (refusal_fallback_model(&req.model).len() > 0)
 }
 
 fn push_header(headers: &mut prov_types::Header[], name: &str, value: &str) {
@@ -490,6 +521,9 @@ pub fn effective_betas(req: &prov_types::TurnRequest, route: &Route) -> string[]
     if subscription(route) {
         push_unique(&mut out, "extended-cache-ttl-2025-04-11");
     }
+    if asks_fallback(req, route) || replays_fallback(req) {
+        push_unique(&mut out, SERVER_SIDE_FALLBACK_BETA);
+    }
     out
 }
 
@@ -659,6 +693,16 @@ fn wire_block(part: &prov_types::ContentPart, answered: &string[]) -> prov_types
             o.str("type", "redacted_thinking");
             o.str("data", data);
         },
+        Fallback(f) => {
+            // Replay carries the switch, not the server's trigger detail.
+            mut from := prov_types::JsonObject::new();
+            from.str("model", &f.from);
+            mut to := prov_types::JsonObject::new();
+            to.str("model", &f.to);
+            o.str("type", "fallback");
+            o.set("from", from.value());
+            o.set("to", to.value());
+        },
         EncryptedReasoning(_) | CompactionTrigger => {
             return None;
         },
@@ -769,6 +813,11 @@ fn build_body_inner(
     }
     mut body := prov_types::JsonObject::new();
     body.str("model", &model);
+    if asks_fallback(req, route) {
+        mut target := prov_types::JsonObject::new();
+        target.str("model", refusal_fallback_model(&req.model).bytes());
+        body.set("fallbacks", .Array(json::Value[target.value()]));
+    }
     body.set("max_tokens", prov_types::jint(max_tokens));
     body.set("stream", .Bool(true));
     attr := has_attribution(route);
@@ -1228,6 +1277,16 @@ impl Stream {
         } else if t == "redacted_thinking" {
             kind = .Redacted;
             out.push(.RedactedThinking(prov_types::text_of(block, "data")));
+        } else if t == "fallback" {
+            mut from := "".to_string();
+            mut to := "".to_string();
+            if let Some(f) = block.get("from") {
+                from = prov_types::text_of(f, "model");
+            }
+            if let Some(v) = block.get("to") {
+                to = prov_types::text_of(v, "model");
+            }
+            out.push(.Fallback(prov_types::FallbackPart { from: from, to: to }));
         } else if t == "compaction" {
             kind = .Compaction;
             content := prov_types::text_of(block, "content");
@@ -1421,6 +1480,10 @@ impl Stream {
             self.fail(out, prov_types::protocol_error("message_stop without stop_reason"));
             return;
         };
+        if reason == "refusal" {
+            self.fail(out, prov_types::failure(.Fatal, "content_filter", "Claude declined to respond to this request."));
+            return;
+        }
         out.push(.TurnDone(stop_of(&reason)));
     }
 }

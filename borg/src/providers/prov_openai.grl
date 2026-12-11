@@ -197,7 +197,7 @@ fn input_items(messages: &prov_types::Message[]) -> json::Value[] {
                     o.str("output", &result.content);
                     items.push(o.value());
                 },
-                Thinking(_) | RedactedThinking(_) => {},
+                Thinking(_) | RedactedThinking(_) | Fallback(_) => {},
                 EncryptedReasoning(r) => {
                     if r.encrypted_content.len() > 0 {
                         mut summary := json::Value[];
@@ -1085,7 +1085,7 @@ fn chat_messages(req: &prov_types::TurnRequest, route: &ChatRoute, explicit_cach
                         parts.push(p.value());
                     }
                 },
-                RedactedThinking(_) | EncryptedReasoning(_) | CompactionTrigger => {}
+                RedactedThinking(_) | EncryptedReasoning(_) | CompactionTrigger | Fallback(_) => {}
             }
         }
         is_last := (idx + 1) == req.messages.len();

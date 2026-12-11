@@ -5,6 +5,15 @@ Git comparison.
 
 ## Unreleased (since 0.25.10)
 
+- Borg switches between your subscription logins of one provider again, as
+  the Settings strategy says: before each turn by soonest reset or most
+  headroom, and mid-turn when a login's limit is spent (before the
+  `[models] fallback` chain). The spent login sits out until its reset.
+- `[capabilities] claude_refusal_fallback = true` works again: a Claude model
+  that refuses a request answers it with claude-opus-4-8, labelled in the
+  transcript. With it off, a refusal now says Claude declined (and how to turn
+  the fallback on) instead of ending the turn silently.
+
 - Plans from Codex models show their item text again: `update_plan` accepts
   the item text as `step` (the Codex convention) as well as `content`, and
   rejects items with no text instead of drawing empty rows.

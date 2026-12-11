@@ -2509,7 +2509,7 @@ impl AuthManager {
 
     // How the lane's next turn bills: "subscription", "api_key", or "none" for a coding plan that
     // is not the active one.
-    fn billing_of(&self, lane: Lane, now: u64) -> &'static str {
+    pub fn billing_of(&self, lane: Lane, now: u64) -> &'static str {
         if plan_lane(lane) {
             plan := or_default(
                 self.env.get("BORG_SUBSCRIPTION"),

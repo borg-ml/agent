@@ -136,6 +136,9 @@ fn render(e: &prov_types::ProviderEvent) -> string {
         },
         RateLimited(r) => {
             return f"rate_limited {r.retry_after_secs} {r.code} {r.message}";
+        },
+        Fallback(f) => {
+            return f"fallback {f.from} {f.to}";
         }
     }
 }
@@ -217,7 +220,8 @@ fn fold(events: &prov_types::ProviderEvent[]) -> Outcome {
                 o.retry_after = r.retry_after_secs;
                 o.stop = "rate_limited".text();
                 o.terminals += 1;
-            }
+            },
+            Fallback(_) => {}
         }
     }
     o
@@ -485,6 +489,7 @@ fn anthropic_suite(t: &mut Suite) {
     req.max_tokens = 16384;
     req.cache = .Ephemeral;
     route := prov_anthropic::Route {
+        refusal_fallback: false,
         auth: .OAuth("mock-oauth-token".text()),
         base_url: "".text(),
         betas: string[],
@@ -496,6 +501,7 @@ fn anthropic_suite(t: &mut Suite) {
     built := prov_anthropic::build_request(&req, &route);
     t.eq(&built.url, "https://api.anthropic.com/v1/messages?beta=true", "anthropic oauth url");
     key_route := prov_anthropic::Route {
+        refusal_fallback: false,
         auth: .ApiKey("sk-mock".text()),
         base_url: "".text(),
         betas: string[],
@@ -1191,6 +1197,66 @@ fn mcp_suite(t: &mut Suite) {
     }
 }
 
+fn beta_of(h: &prov_types::HttpRequest) -> string {
+    match h.header(b"anthropic-beta") {
+        Some(v) => { return v.bytes().text(); },
+        None => { return "".to_string(); }
+    }
+}
+
+// `[capabilities] claude_refusal_fallback`: off sends nothing, on asks for the fallback model, and
+// a replayed fallback block keeps its beta, or turning the option off would break every later
+// request in the session.
+fn refusal_fallback_suite(t: &mut Suite) {
+    mut req := base_request(b"claude-opus-5-5");
+    mut route := prov_anthropic::Route {
+        refusal_fallback: false,
+        auth: .ApiKey("k".text()),
+        base_url: "".text(),
+        betas: string[],
+        parent_agent_id: "".text(),
+        fast: false,
+        device_id: "".text(),
+        account_uuid: "".text(),
+    };
+    off := prov_anthropic::build_request(&req, &route);
+    t.check(!off.body.contains("fallback") && !beta_of(&off).contains("server-side-fallback"), "refusal fallback: off sends nothing");
+    route.refusal_fallback = true;
+    on := prov_anthropic::build_request(&req, &route);
+    t.check(on.body.contains("\"fallbacks\":[{\"model\":\"claude-opus-4-8\"}]") && beta_of(&on).contains("server-side-fallback-2026-06-01"), "refusal fallback: on asks for claude-opus-4-8 with its beta");
+    route.refusal_fallback = false;
+    req.messages.push(prov_types::Message { role: .Assistant, content: prov_types::ContentPart[.Fallback(prov_types::FallbackPart { from: "claude-opus-5-5".to_string(), to: "claude-opus-4-8".to_string() }), .Text("ok".to_string())] });
+    req.messages.push(user_text(b"next"));
+    replay := prov_anthropic::build_request(&req, &route);
+    t.check(replay.body.contains("{\"type\":\"fallback\",\"from\":{\"model\":\"claude-opus-5-5\"},\"to\":{\"model\":\"claude-opus-4-8\"}}") && !replay.body.contains("fallbacks") && beta_of(&replay).contains("server-side-fallback-2026-06-01"), "refusal fallback: a replayed block keeps its beta");
+    start := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-5\",\"content\":[],\"usage\":{\"input_tokens\":3}}}\n\n";
+    stop := "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    answered := run_anthropic((start.text()
+        + "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"fallback\",\"from\":{\"model\":\"claude-opus-5-5\"},\"to\":{\"model\":\"claude-opus-4-8\"},\"trigger\":{\"category\":\"x\"}}}\n\n"
+        + "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+        + "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n"
+        + stop).bytes(), 7);
+    mut saw := false;
+    for e in &answered {
+        match e {
+            .Fallback(f) => { saw = (f.from == "claude-opus-5-5") && (f.to == "claude-opus-4-8"); },
+            _ => {}
+        }
+    }
+    t.check(saw, "refusal fallback: the stream reports the switch");
+    refused := run_anthropic((start.text()
+        + "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":1}}\n\n"
+        + stop).bytes(), 7);
+    mut declined := false;
+    for e in &refused {
+        match e {
+            .ProviderError(f) => { declined = f.code == "content_filter"; },
+            _ => {}
+        }
+    }
+    t.check(declined, "refusal: a refused request is an explicit failure");
+}
+
 fn reasoning_compaction_cache_suite(t: &mut Suite) {
     // 1. Anthropic multi-block thinking + redacted_thinking + compaction_delta SSE
     mut as := prov_anthropic::Stream::new();
@@ -1244,6 +1310,7 @@ fn reasoning_compaction_cache_suite(t: &mut Suite) {
         prov_types::Message { role: .User, content: prov_types::ContentPart[.Text("u3".text())] }
     ];
     aroute := prov_anthropic::Route {
+        refusal_fallback: false,
         auth: .ApiKey("k".text()),
         base_url: "".text(),
         betas: string[],
@@ -1376,6 +1443,7 @@ fn main() -> u64 {
     acp_suite(&mut t);
     mcp_suite(&mut t);
     reasoning_compaction_cache_suite(&mut t);
+    refusal_fallback_suite(&mut t);
     println(f"providers_golden_test: {t.passed} passed, {t.failed} failed");
     if t.failed > 0 {
         return 1;

@@ -118,6 +118,7 @@ fn request(model: &[u8], thinking: prov_types::ThinkingConfig) -> prov_types::Tu
 
 fn claude_route(fast: bool) -> prov_anthropic::Route {
     prov_anthropic::Route {
+        refusal_fallback: false,
         auth: .OAuth("tok".text()),
         base_url: "".text(),
         betas: string[],
