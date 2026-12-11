@@ -35,7 +35,6 @@ client-test:
 e2e:
     python3 tests/test_borg_multibin_e2e.py
     python3 tests/test_borg_bad_net_chaos.py
-    python3 tests/test_migrate_v1_to_v2.py
 
 # Verify the headless Wayland compositor sidecar (`crates/borg-display`).
 display-verify:

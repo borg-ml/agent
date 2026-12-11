@@ -274,7 +274,7 @@ fn sections(st: &mut Stats) {
         "Interface language|Cursor|Icons|Animations|Refresh rate|Streaming refresh rate|Horizontal margin|Message box height|Status footer|Recent directories|Shortcut numbers",
         "Desktop notification|Sound",
         "Target workspace|Capture mode|Hold button|Region confirm|Multi-frame surface|Multi-frame FPS|Max attached frames|Voice dictation|Capture sounds|Recording HUD|Scroll session switch|Capture notifications|Screenshot directory|Context state file|Context hook command",
-        "Dictation|Keep computer awake|Copy on select|Language servers|MCP servers|Remote & pairing|Import"
+        "Dictation|Keep computer awake|Copy on select|Language servers|MCP servers|Remote & pairing"
     ];
     for i in tui_settings::SECTIONS {
         goto(&mut s, i);

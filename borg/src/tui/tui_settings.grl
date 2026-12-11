@@ -556,7 +556,6 @@ pub enum SettingId {
     LanguageServers,
     McpServers,
     Remote,
-    Import,
     CaptureTargetWorkspace,
     CaptureScreenshotDir,
     CaptureMode,
@@ -1417,7 +1416,6 @@ fn setting_rows(v: &SettingsValues) -> SettingRow[] {
         action(&pick(v.mcp_summary.len() != 0, &v.mcp_summary, "Show servers"))));
     rows.push(row(.Remote, SECTION_SYSTEM, "Remote & pairing", "Pair a phone or another computer with this machine over borg-pair://v2, and see how it is reachable.",
         action(&pick(v.remote_summary.len() != 0, &v.remote_summary, "Pair a device"))));
-    rows.push(row(.Import, SECTION_SYSTEM, "Import", "Bring threads and memory over from Codex, Claude Code, Claude Desktop or other apps. Originals stay untouched.", action("Choose a source")));
     c := &v.capture;
     rows.push(row(.CaptureTargetWorkspace, SECTION_CAPTURE, "Target workspace", "Live Borg workspace name or path for `borg capture` (blank = most recently active session).", .Text(c.target_workspace.copy())));
     rows.push(row(.CaptureMode, SECTION_CAPTURE, "Capture mode", "Auto uses tap for still screenshot and hold for multi-frame burst; or lock to one mode.", choice(&["Auto (tap / hold)", "Still only", "Multi-frame"], c.mode)));
@@ -2735,7 +2733,6 @@ impl SettingsScreen {
                     .LanguageServers => { out.push(.RunCommand(txt("/lsp"))); },
                     .McpServers => { out.push(.RunCommand(txt("/mcp"))); },
                     .Remote => { out.push(.RunCommand(txt("/pair"))); },
-                    .Import => { out.push(.RunCommand(txt("/import"))); },
                     _ => {}
                 }
             }

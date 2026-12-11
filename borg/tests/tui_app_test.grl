@@ -2215,8 +2215,6 @@ fn cli(st: &mut Stats) {
     check(st, "status", tui_app::parse_cli(&args(&["status"])).command == .Status);
     c6 := tui_app::parse_cli(&args(&["capture", "--mode", "still", "--json"]));
     check(st, "capture passes its args through", (c6.command == .Capture) && (c6.rest.len() == 3) && (c6.rest[0] == "--mode") && !c6.json);
-    c7 := tui_app::parse_cli(&args(&["migrate", "--v2-dir", "/tmp/v2"]));
-    check(st, "migrate passes its args through", (c7.command == .Migrate) && (c7.rest.len() == 2));
     check(st, "--version", tui_app::parse_cli(&args(&["--version"])).command == .Version);
     check(st, "-h", tui_app::parse_cli(&args(&["-h"])).command == .Help);
     check(st, "unknown flag", tui_app::parse_cli(&args(&["--frobnicate"])).command == .Error);

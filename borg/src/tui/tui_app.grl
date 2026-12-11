@@ -417,9 +417,8 @@ pub enum BlockEffect: u8 {
 }
 
 // Parses a team/task/peer message notice into (kind, sender, body).
-// Recognizes both explicit `team_message`/`peer_message` notice codes and legacy `user_prompt`
-// blocks whose text starts with `[team message from <sender>]`, `[task from <sender>]` or
-// `[peer message from <sender>]`.
+// Recognizes `team_message`/`peer_message` notices and prompts whose text starts with
+// `[team message from <sender>]`, `[task from <sender>]` or `[peer message from <sender>]`.
 fn parse_agent_notice(code: &[u8], text: &[u8]) -> (tui_widgets::ItemKind, u8[], u8[])? {
     mut kind := tui_widgets::ItemKind::AgentMsg;
     mut prefix := u8[];
@@ -3968,8 +3967,6 @@ impl AppController {
             self.rpc("remote.status", json::Member[]);
         } else if cmd == "/doctor" {
             self.notice("Run `borg doctor` in a shell to diagnose providers, borgd and the terminal", false);
-        } else if cmd == "/import" {
-            self.notice("Import legacy v0.24 sessions with `borg migrate`", false);
         } else if (cmd == "/quit") || (cmd == "/exit") {
             self.quit = true;
         } else {
@@ -8885,7 +8882,7 @@ impl AppController {
         if opt_text == committed_text {
             return true;
         }
-        // Match prompts truncated by either current (59 KB) or older (4 KB) daemons.
+        // Match a prompt borgd truncated to its 59 KB notice cap.
         return (committed_text.len() >= 1000) && (opt_text.len() > committed_text.len()) && (opt_text[0..committed_text.len()] == committed_text[..]);
     }
 
@@ -10325,7 +10322,6 @@ pub enum CliCommand: u8 {
     Doctor = 2,
     Status = 3,
     Capture = 4,
-    Migrate = 5,
     Version = 6,
     Help = 7,
     Error = 8,
@@ -10408,8 +10404,8 @@ pub fn parse_cli(args: &u8[][]) -> Cli {
     while i < args.len() {
         a := args[i].copy();
         // Subcommands that pass everything after them through.
-        if (words.len() == 0) && (c.command == .Tui) && ((a == "capture") || (a == "migrate") || (a == "remote") || (a == "login") || (a == "update")) {
-            c.command = if a == "capture" { .Capture } else if a == "migrate" { .Migrate } else if a == "remote" { .Remote } else if a == "update" { .Update } else { .Login };
+        if (words.len() == 0) && (c.command == .Tui) && ((a == "capture") || (a == "remote") || (a == "login") || (a == "update")) {
+            c.command = if a == "capture" { .Capture } else if a == "remote" { .Remote } else if a == "update" { .Update } else { .Login };
             for k in (i + 1)..args.len() {
                 c.rest.push(args[k].copy());
             }

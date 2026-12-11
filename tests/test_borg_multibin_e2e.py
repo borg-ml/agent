@@ -1444,16 +1444,15 @@ class BorgTuiPtyTest(LiveCase):
         self.assertEqual(json.loads(st.stdout)["turns_completed"], 1)
 
 
-class CodeModeImageUndoMigrateAcpTest(LiveCase):
+class CodeModeImageUndoAcpTest(LiveCase):
     """End-to-end live binary verification of:
     1) fs::current_dir() cwd propagation (with PWD unset), write_file + Python Code Mode
        borg.show_image() -> ImageRef -> RequestBlob/BlobChunkEvt -> half-block PTY render,
        UndoCheckpoint -> live PTY /undo and /redo CAS restoration, and 0-byte idle quiescence.
-    2) borg migrate --v1-jsonl ... --verify -> live borgd reload.
-    3) Live borgd --provider gemini --acp-cmd -> borg PTY streaming.
+    2) Live borgd --provider gemini --acp-cmd -> borg PTY streaming.
     """
 
-    def test_codemode_show_image_undo_redo_and_migrate_and_acp(self):
+    def test_codemode_show_image_undo_redo_and_acp(self):
         import threading, zlib
         from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -1630,39 +1629,7 @@ class CodeModeImageUndoMigrateAcpTest(LiveCase):
             srv.shutdown()
             srv.server_close()
 
-        # --- 2) borg migrate --v1-jsonl ... --verify -> live borgd reload ---
-        mig_dir = self.root / "migrate"
-        mig_dir.mkdir()
-        v1_jsonl = mig_dir / "11111111-2222-7333-8444-555555555555.jsonl"
-        v1_jsonl.write_text("\n".join(json.dumps(ev) for ev in [
-            {"seq": 1, "ts_ms": 1730000000001, "type": "session_started",
-             "session_id": "11111111-2222-7333-8444-555555555555",
-             "cwd": str(mig_dir), "provider": "claude", "model": "claude-opus-5-5", "title": "Migrated v1"},
-            {"seq": 2, "ts_ms": 1730000000002, "type": "user_prompt", "turn": 1, "text": "hello v1"},
-            {"seq": 3, "ts_ms": 1730000000003, "type": "assistant_message", "turn": 1, "text": "migrated reply"},
-        ]) + "\n")
-        v2_data = mig_dir / "v2_data"
-        rmig = subprocess.run(
-            [str(BIN_DIR / "borg"), "migrate", "--v1-jsonl", str(v1_jsonl), "--v2-dir", str(v2_data), "--verify"],
-            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15, check=False,
-        )
-        self.assertEqual(rmig.returncode, 0, rmig.stdout + rmig.stderr)
-        self.assertEqual(json.loads(rmig.stdout)["sessions_migrated"], 1)
-        mig_sock = str(mig_dir / "borgd.sock")
-        mig_env = dict(self.env, XDG_CONFIG_HOME=str(mig_dir / "cfg"), XDG_DATA_HOME=str(mig_dir))
-        self.spawn("borgd_migrated", [
-            str(BIN_DIR / "borgd"), "--config-dir", str(mig_dir / "cfg"),
-            "--data-dir", str(v2_data), "--socket", mig_sock,
-        ], env=mig_env)
-        self.wait_log("borgd_migrated", "listening on")
-        rst = subprocess.run(
-            [str(BIN_DIR / "borgd"), "status", "--socket", mig_sock, "--json"],
-            env=mig_env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10, check=False,
-        )
-        self.assertEqual(rst.returncode, 0, rst.stdout + rst.stderr)
-        self.assertGreaterEqual(json.loads(rst.stdout)["sessions"], 1)
-
-        # --- 3) Live borgd --provider gemini --acp-cmd -> live borg PTY ---
+        # --- 2) Live borgd --provider gemini --acp-cmd -> live borg PTY ---
         acp_dir = self.root / "acp"
         for sub in ("ws", "rt", "cfg", "data"):
             (acp_dir / sub).mkdir(parents=True, exist_ok=True)

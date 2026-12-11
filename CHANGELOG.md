@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.25.10)
 
+- `borg migrate` and the Settings "Import" entry are gone: Borg no longer
+  imports Borg v1 sessions.
+
 - Borg switches between your subscription logins of one provider again, as
   the Settings strategy says: before each turn by soonest reset or most
   headroom, and mid-turn when a login's limit is spent (before the

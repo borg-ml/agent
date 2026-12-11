@@ -2496,12 +2496,6 @@ fn db_open(c: &mut Client, path_addr: u64) -> i32 {
         v1 := db_read_user_version(c.db);
         mut vrc := v1.rc;
         version = v1.ver;
-        if (vrc == BORG_CLIENT_OK) && (version == 2) {
-            vrc = db_exec(c, unsafe { "ALTER TABLE blocks ADD COLUMN created_ms INTEGER NOT NULL DEFAULT 0;UPDATE sessions SET last_applied_seq=0;PRAGMA user_version=3;\0".cstr() });
-            if vrc == BORG_CLIENT_OK {
-                version = client_sqlite::SCHEMA_VERSION;
-            }
-        }
         if (vrc == BORG_CLIENT_OK) && (version != 0) && (version != client_sqlite::SCHEMA_VERSION) {
             vrc = db_exec(c, unsafe { "DROP TABLE IF EXISTS sessions; DROP TABLE IF EXISTS blocks; DROP TABLE IF EXISTS outbox;DROP TABLE IF EXISTS meta;\0".cstr() });
         }
