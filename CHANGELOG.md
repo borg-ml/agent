@@ -5,6 +5,12 @@ Git comparison.
 
 ## Unreleased (since 0.25.7)
 
+- Dictation now recovers from GPU resets and unresponsive Parakeet servers by
+  restarting the server and retrying the same recording. If GPU transcription
+  still fails, Borg falls back to CPU transcription.
+- Failed recordings no longer block new ones, and transcription errors now
+  show the server’s error message when available.
+
 ## 0.25.7 (2026-12-10)
 
 - Kept the TUI status bar on Running when the focused agent is working, even if an old wait card remains in its transcript.
