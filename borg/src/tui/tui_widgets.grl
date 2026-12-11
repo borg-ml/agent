@@ -495,7 +495,7 @@ pub struct Layout {
 
 pub const DICTATION_COLS: u16 = 6;
 pub const PROMPT_COLS: u16 = 3;
-pub const SPLASH_VERSION: string = "0.25.8";
+pub const SPLASH_VERSION: string = "0.25.9";
 pub const RELEASE_CHANNEL: string = "β";
 // The launch logo glitches for 12 frames of 110 ms, then rests 5..20 s.
 pub const SPLASH_FRAME_MS: u64 = 110;

@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.25.8)
+## Unreleased (since 0.25.9)
+
+## 0.25.9 (2026-12-11)
 
 - Gemini/ACP agents own their context: Borg no longer sends `/compact` at 45% of
   the window or infers compactions from usage drops. It advertises ACP's
