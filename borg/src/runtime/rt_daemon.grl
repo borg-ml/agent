@@ -5038,6 +5038,8 @@ impl Daemon {
             l := m.lane().u64();
             if (l >= 1) && (l <= 3) {
                 self.conns[i].credit[l] = (self.conns[i].credit[l] + m.credit_bytes().u64()).min(64 << 20);
+                // The tunnel scheduler meters the same lane; without this its window drains for good.
+                self.conns[i].tunnel.sched.grant_tx(l, m.credit_bytes().u64());
             }
         } else if k == kind_u(.SubscribeSession) {
             m := borg_proto::SubscribeSession::decode(lane, p) ?? return;

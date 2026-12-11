@@ -10,6 +10,9 @@ Git comparison.
 - The `borg capture` session menu always ends with "New session" in the
   default session's workspace; scroll up once from the default to send the
   capture to a fresh session, which opens in a terminal.
+- Images no longer stop loading in a long-open Borg window: borgd now refills
+  each connection's send window as the client consumes data, instead of
+  stalling a lane for good after 1 GiB.
 - Borg updates itself: the local daemon checks for a newer release a minute
   after it starts and every 6 hours, installs it like `borg update`, and
   restarts on it when idle. Turn it off with `borgd --no-auto-update` or
