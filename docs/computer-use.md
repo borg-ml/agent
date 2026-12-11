@@ -6,14 +6,14 @@ No external provider agent runtime owns desktop control.
 
 ## Available
 
-Discover `computer_use` with `borg tools`, then query `{"op":"capabilities"}`.
+Discover `computer_use` with `borg.tools("computer_use")` in code mode, then query `{"op":"capabilities"}`.
 Every operation, including observing private screen contents, requires Full
 Access or approval. Normal confirmation rules still apply to consequential
 application actions; approval to run code is not blanket permission to purchase,
 send, delete, or change security settings.
 
-Linux requires the desktop session bus and AT-SPI2; the worker is Borg itself
-(`borg __computer-use-helper`). Input injection additionally requires a writable `/dev/uinput`
+Linux requires the desktop session bus and AT-SPI2; the worker is the
+`borg-cua-linux` helper (`BORG_CUA_BIN` overrides it). Input injection additionally requires a writable `/dev/uinput`
 (the `input` group or a udev rule) and `wtype` on Wayland or `xdotool` on X11.
 
 - `list_windows`: window IDs are scoped to the helper lifetime. On Linux the
@@ -162,7 +162,7 @@ and the human's focused window, pointer and input devices unchanged.
 
 ### Linux input backend
 
-`computer_use/linux/input.rs` injects through a Borg-owned evdev uinput device
+`native/borg_cua_helpers/cua_desktop.c` injects through a Borg-owned evdev uinput device
 ("Borg virtual input": keys, mouse buttons, wheel and an absolute pointer axis)
 created lazily on the first injection and owned by the helper process; Unicode
 `type_text` goes through `wtype` on Wayland or `xdotool type` on X11 (no

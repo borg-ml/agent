@@ -65,21 +65,6 @@ description = "Review the current change"
 [api]
 version = 1
 
-# Active packages can override any validated agent UI preference, keybinding,
-# and slash alias. Later packages in dependency-first load order win.
-[api.editor.transcript]
-assistant_label = "borg"
-assistant_label_color = "#ff8e24"
-
-[api.editor.presentation]
-auto_expand_tools = false
-auto_expand_thinking = false
-
-[api.editor.layout]
-horizontal_margin = 2
-composer_max_height = 8
-show_footer = true
-
 [api.keybindings]
 # send = ["ctrl+enter"]
 

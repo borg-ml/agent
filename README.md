@@ -16,7 +16,7 @@ Borg Agent is a local-first coding agent built in **Grail `0.4.0`** with a nativ
 | `crates/borg-display/` | Linux headless Wayland compositor sidecar (`borg-display`) for `computer_use` private displays |
 | `python/` | Persistent Python Code Mode runtime worker |
 | `tools/` | Cap'n Proto codegen (`gen_capnp.py`), mock providers, and companion utilities |
-| `tests/` | Multi-binary E2E, bad-network chaos, and migration test suites |
+| `tests/` | Multi-binary E2E and bad-network chaos test suites |
 | `configs/` | Example configuration files (`agent.example.toml`, `ghostty-borg.conf`) |
 | `docs/` | Architecture, engineering specs, and operational docs |
 
@@ -31,8 +31,8 @@ false` turns that off. The local daemon adopts the
 replacement when idle. `borg update --check` only
 reports availability; `borg update --force` asks the local daemon to hand off a
 pending update immediately and may interrupt active work. It does not reinstall
-the current release. An older daemon without forced handoff support still
-upgrades normally when idle.
+the current release. If the forced handoff fails, the local daemon still
+upgrades when idle.
 
 ## Building and testing
 

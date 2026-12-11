@@ -1,7 +1,7 @@
 # Guía de Borg Agent en español
 
-Borg Agent es un entorno de ejecución y orquestador de agentes escrito en Rust.
-Incluye una interfaz de terminal, una GUI nativa, sesiones persistentes,
+Borg Agent es un agente de programación local escrito en Grail sobre una base
+nativa en C11. Incluye una interfaz de terminal, sesiones persistentes,
 herramientas, varios proveedores de modelos y colaboración con subagentes.
 
 ## Instalación e inicio
@@ -25,33 +25,31 @@ demás ocurre dentro de la sesión: `/help` muestra los controles, **Ajustes ›
 Proveedores** (o `/login`) conecta proveedores, `/model` cambia de modelo y
 `/resume` retoma una sesión anterior. El acceso de Claude es propio de Borg,
 separado del de Claude Code. La lista completa de proveedores está en el
-[README en inglés](../../README.md#providers).
+[README en inglés](../../README.md#key-capabilities).
 
 ## Idioma de la interfaz
 
-Abre el selector con `/ui-language` o elige español directamente:
+Elige español en **Ajustes › Apariencia › Idioma de la interfaz**, o escribe en
+`agent.toml`:
 
-```text
-/ui-language es
+```toml
+ui_language = "es"
 ```
 
-La preferencia se guarda en `editor.toml`. El idioma de la interfaz es
-independiente del idioma de respuesta: `/ui-language` traduce los elementos de
-Borg, mientras que `/language` controla el idioma de las respuestas y
-borradores del modelo. Los nombres de comandos, identificadores de modelos,
+La preferencia se guarda en `~/.config/borg/v2/agent.toml`. El idioma de la
+interfaz es independiente del idioma de respuesta: `ui_language` traduce los
+elementos de Borg, mientras que **Ajustes › Agente › Idioma de respuesta**
+(`response_language`) controla el idioma de las respuestas y borradores del
+modelo. Los nombres de comandos, identificadores de modelos,
 rutas, salidas originales de herramientas y contenido del usuario no se
 traducen.
 
 ## Ciclo de vida de las sesiones
 
-Cada sesión interactiva pertenece a un proceso anfitrión independiente. Cerrar
-una TUI o GUI solo desconecta esa vista; no detiene una solicitud activa ni los
-subagentes. Otra interfaz puede conectarse a la
-misma sesión persistente.
-
-Un anfitrión preparado, sin mensajes pendientes ni interfaces conectadas, se
-cierra después de cinco minutos de inactividad. Al reanudar la sesión, Borg
-vuelve a iniciarlo desde el diario persistente.
+Todas las sesiones locales pertenecen al demonio `borgd`. Cerrar una terminal
+solo desconecta esa vista; no detiene una solicitud activa ni los subagentes.
+Otra interfaz puede conectarse a la misma sesión persistente. `borgd` no se
+cierra cuando sus sesiones quedan inactivas.
 
 La documentación normativa completa está disponible en inglés:
 

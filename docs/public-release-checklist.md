@@ -5,11 +5,9 @@ focused on release boundaries rather than broad refactors.
 
 ## Local verification
 
-- Point `BORG_TEST_SESSIONS_URL` and `BORG_SESSIONS_URL` at the same disposable
-  PostgreSQL test server, then run `just verify`. The platform CI provisions
-  that server automatically and runs the same gate on `main`.
-- Run `just release-test`, then `just release-check` from a clean checkout.
-- Confirm the six native platform jobs and workspace quality job pass for the
+- Run `just verify`.
+- Run `just release-check` from a clean checkout.
+- Confirm the platform CI jobs pass for the
   exact commit to be tagged. Re-run a failed job and investigate any repeated
   failure before publishing.
 
@@ -28,19 +26,13 @@ with default parallelism to catch races hidden by the serial workspace gate.
 ## Recovery and boundaries
 
 - Start a fresh install and resume a session after a forced process kill.
-- Verify supported PostgreSQL schema upgrades and rejection of future schema
+- Verify supported SQLite store schema upgrades and rejection of future schema
   versions without losing durable session history.
-- Exercise Remote reconnect, duplicate delivery, late delivery, and expired
-  host-token behavior.
-- Verify non-loopback Remote endpoints use HTTPS and that host config files do
-  not expose bearer tokens through permissions or logs.
+- Exercise Remote reconnect, duplicate delivery, late delivery, and revoked
+  device behavior.
+- Verify non-loopback Remote endpoints use TLS and that host key files are not
+  exposed through permissions or logs.
 - Run permission-mode, project-MCP trust, path-boundary, and symlink tests.
-- For hosted-isolation deployments, install the Linux host through `borg
-  remote install`, set `BORG_HOST_ALLOWED_NETWORKS` to reviewed Borg/provider/
-  DNS addresses or CIDRs, and verify the generated unit retains
-  `IPAddressDeny=any`, the expected `IPAddressAllow=` entries, and the
-  `ReadWritePaths=` scope. Do not treat a manually exported
-  `BORG_HOST_EXECUTION_PROFILE=isolated_hosted` as isolation.
 
 ## Package and update verification
 

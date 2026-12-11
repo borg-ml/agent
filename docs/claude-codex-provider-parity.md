@@ -40,6 +40,5 @@ two-turn tool continuation and restart. Cache hits in a bounded probe do not
 establish long-context parity or subscription-allowance savings.
 
 See [Provider ownership](provider-ownership.md),
-[Provider parity contract](provider-parity.md),
-[Model context](model-context.md) and
+[Provider parity contract](provider-parity.md) and
 [Prompt cache posture](prompt-cache-posture.md) for the shared living contracts.

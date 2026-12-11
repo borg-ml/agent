@@ -18,11 +18,10 @@ OpenCode Go models use the native route; other OpenCode routes, Grok Build and
 Muse Code retain separate compatibility transports. Do not treat every OpenCode
 credential as a Go subscription, or infer feature parity from catalog presence.
 
-The runtime resolves the actual session route in
-`crates/borg-agent-runtime/src/agent.rs`; provider defaults alone are not a
-complete route inventory. Claude's subscription transport is in
-`crates/borg-provider/src/provider/claude_native_client.rs` and Codex's in
-`crates/borg-provider/src/provider/codex_model.rs`.
+borgd resolves the actual session route in `borg/src/runtime/rt_daemon.grl`;
+provider defaults alone are not a complete route inventory. Claude's
+subscription transport is in `borg/src/providers/prov_anthropic.grl` and
+Codex's in `borg/src/providers/prov_openai.grl`.
 
 ## Claude login
 
@@ -50,8 +49,8 @@ or authentication must surface explicitly, never silently switch billing.
 
 Install the official [Antigravity CLI](https://antigravity.google/docs/cli/), put
 `agy` on the executing host's `PATH`, then run `borg login gemini`. This invokes
-`agy acp --login`; sign-in and token handling stay in Google's CLI. Start with
-`borg --provider gemini` (or `--provider antigravity`). Borg does not import its
+`agy acp --login`; sign-in and token handling stay in Google's CLI. Choose a
+Gemini model in `/model`, or start borgd with `--provider gemini`. Borg does not import its
 old Google OAuth files, switch named Google logins, or fall back to API keys.
 If retiring an old Borg OAuth grant, revoke it in your Google account; Borg
 leaves existing credential files untouched.
@@ -78,25 +77,21 @@ configured Gemini API endpoint and credential for direct model access.
 
 ## Several subscription accounts
 
-Claude and ChatGPT keep more than one login at a time. `borg login claude
---account work` (or `borg login codex --account work`) signs in to a new
-persistent authority under `~/.borg/accounts/`, and the credential store maps
-the name to that path in
-`crates/borg-provider/src/subscription_accounts.rs`. Rotating tokens are never
-copied: each login refreshes only its own authority.
+Claude and ChatGPT keep more than one login at a time. **Add subscription** on
+the provider's page in Settings › Providers, with a login name, signs in to a
+new persistent authority under `~/.borg/accounts/`, and the credential store
+maps the name to that path (`borg/src/providers/prov_auth.grl`). Rotating
+tokens are never copied: each login refreshes only its own authority.
 
 Selecting an account writes the same key the adapter already reads
 (`claude_subscription_config_dir` / `openai_subscription_auth_file`), so no
 adapter keeps account state and no turn can silently change account while it
-runs. A login connected before named accounts is adopted as `default` the first
-time another login is named, so it stays visible and switchable.
+runs.
 
 Key-billed plans (OpenCode Go, the GLM and Qwen coding plans, Kimi Code) keep
-their logins in the same store as a name -> key map
-(`crates/borg-provider/src/key_accounts.rs`), with one selected name per lane,
-and `api_key` resolves environment, then the selected login, then the single
-legacy key. A login connected before named accounts is adopted as `default` the
-first time another one is named.
+their logins in the same store as a name -> key map, with one selected name per
+lane (`default` when none is selected); a turn's key resolves from the
+environment, then the selected login.
 
 ### Automatic switching
 
@@ -128,11 +123,9 @@ the login that waited longest, so turns spread over the connected
 subscriptions. The choice is always another login of the same provider; it
 never moves to API-key billing, and no adapter keeps account state.
 
-Usage is read per account and published with the provider capability snapshot:
-`get_provider_capabilities`, the volatile provider appendix and `borg accounts`
-all report each login's remaining windows and reset times. The provider's page in
-Settings › Providers (humans), `select_provider_account` (agents) and
-`borg accounts use` (scripts) change which login the next turn bills. Switching only chooses another login of the same provider; it never
+Usage is read per account; the provider's page in Settings › Providers and
+`/usage` report each login's remaining windows and reset times. The provider's
+page in Settings › Providers changes which login the next turn bills. Switching only chooses another login of the same provider; it never
 moves a turn to API-key billing.
 
 ## Model and replay contract
@@ -150,7 +143,7 @@ authoritative where available. Catalog default, usable and maximum windows are
 distinct: advertised maxima do not silently enlarge the selected window.
 
 Compaction changes the model-facing projection, not the canonical journal.
-See [Model context](model-context.md), [Provider parity](provider-parity.md), and
+See [Provider parity](provider-parity.md) and
 [Prompt cache posture](prompt-cache-posture.md). Subscription support must retain
 login/recovery, model capabilities, streaming, cache behavior and usage visibility
 without API-key substitution or an upstream agent loop.

@@ -1,7 +1,7 @@
 # Borg Agent 简体中文指南
 
-Borg Agent 是一个用 Rust 编写的智能代理运行环境和编排器，提供终端界面、
-原生 GUI、持久会话、工具、多个模型提供商以及子代理协作。
+Borg Agent 是一个用 Grail 编写、以原生 C11 为底层的本地优先编码代理，提供
+终端界面、持久会话、工具、多个模型提供商以及子代理协作。
 
 ## 安装与启动
 
@@ -22,37 +22,30 @@ irm https://borg.ml/install.ps1 | iex
 在项目目录中运行 `borg` 并输入请求，其余操作都在会话内完成：`/help` 列出
 所有控制项，**设置 › 提供商**（或 `/login`）连接提供商，`/model` 切换模型，
 `/resume` 恢复之前的会话。Borg 的 Claude 登录独立于 Claude Code。完整的提供商
-列表见[英文 README](../../README.md#providers)。
+列表见[英文 README](../../README.md#key-capabilities)。
 
 ## 语言设置
 
-运行 `/ui-language` 选择界面语言，或直接输入 `/ui-language zh-Hans`。
-设置会保存到 `~/.config/borg/editor.toml`（设置了 `XDG_CONFIG_HOME` 时位于
-该目录下）。`/ui-language` 只改变 Borg 的界面标签；`/language` 独立控制模型
-回复和起草所用的语言。命令名、模型 ID、路径、工具原始输出和用户内容不会被
+在 **设置 › 外观 › 界面语言** 中选择界面语言（`ui_language = "zh-Hans"`）。
+设置会保存到 `~/.config/borg/v2/agent.toml`（设置了 `XDG_CONFIG_HOME` 时位于
+`$XDG_CONFIG_HOME/borg/v2`）。界面语言只改变 Borg 的界面标签；
+**设置 › 代理 › 回复语言**（`response_language`）独立控制模型回复和起草所用的语言。命令名、模型 ID、路径、工具原始输出和用户内容不会被
 翻译。
 
-终端输入按字素簇处理中文、组合字符和 emoji；原生 GUI 支持 CJK 输入法的
-UTF-16 组合文本范围。
+终端输入按字素簇处理中文、组合字符和 emoji。
 
 ## 会话不会随窗口退出
 
-每个本地交互会话由一个独立的后台宿主进程拥有。关闭某个 TUI 或 GUI 只会
-断开该界面，不会终止正在运行的模型调用或子代理。另一个界面
-可以继续连接同一持久会话。
-
-当会话处于就绪状态、没有待处理提示且没有任何界面连接时，宿主等待五分钟
-后退出；之后恢复会话会从日志重新启动宿主。详见
-[会话生命周期](session-lifecycle.md)。
+所有本地会话都由后台守护进程 `borgd` 拥有。关闭某个终端只会断开该界面，
+不会终止正在运行的模型调用或子代理。另一个界面可以继续连接同一持久会话。
+`borgd` 在会话空闲时不会退出。详见[会话生命周期](session-lifecycle.md)。
 
 ## 配置
 
-在会话中打开 **设置** 或 `/customize` 修改配置。配置文件是
-`~/.config/borg/` 下的 TOML，带注释的示例位于仓库的
+在会话中打开 **设置**（`/settings` 或 Ctrl+,）修改配置。配置文件是
+`~/.config/borg/v2/agent.toml`（工作区的 `.borg/agent.toml` 会覆盖其中的值），
+包含提供商、能力、MCP、界面语言、终端显示和交互偏好。带注释的示例位于仓库的
 [`configs/`](../../configs/) 目录。
-
-- `agent.toml`：提供商、能力、MCP、别名、按键和团队设置。
-- `editor.toml`：界面语言、终端显示和交互偏好。
 
 ## 隐私
 

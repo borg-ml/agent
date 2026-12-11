@@ -25,11 +25,8 @@ Each kind of fact has exactly one durable authority:
 | Ephemeral online state | renewable presence lease |
 | Local process control | attached execution host |
 
-The product backend extends its existing `workspaces` and `chat_messages`
-tables. It must not create a second cloud chat log. The local runtime keeps a
-local projection of the same contracts. `SessionEvent` remains the complete
-execution transcript; workspace events reference session IDs and sequences
-instead of copying tool deltas.
+The session journal remains the complete execution transcript; workspace
+events reference session IDs and sequences instead of copying tool deltas.
 
 ## Stable identities
 
@@ -95,50 +92,35 @@ Agent collaboration tools are address adapters over this same machinery:
 
 - `/root/...` addresses a member of the current in-memory team and preserves
   the immediate wake/steer fast path;
-- `session:<UUID>` addresses any session in the same durable local session
-  store, including another root process or project workspace;
-- `list_instances` discovers agents across local projects and the authenticated
-  remote instance directory, with host and workspace IDs where available;
-- `participant:<UUID>` addresses an instance returned by `list_instances` or
-  a member returned by `list_workspace_participants`;
-- `broadcast_team` uses the current workspace audience rather than the
-  caller's in-memory child list.
+- `session:<UUID>` addresses any session owned by the local borgd, including
+  another team or project workspace;
+- `list_instances` discovers agents on this host and on paired peer hosts,
+  with their host IDs and working directories;
+- `participant:<UUID>` addresses an instance returned by `list_instances`;
+- `broadcast_team` sends to every other member of the caller's team rather
+  than only its children.
 
-Cross-workspace direct messages materialize one stable private peer workspace
-for the two participants. Local agents in the same OS user's store can message
-one another without joining each other's projects. Across machines, enrolled
-instances belonging to the same authenticated account can discover and message
-one another without sharing a project workspace. A direct message grants no
-access to either project's history or files. Existing shared-workspace messaging
-retains its membership checks, and broadcasts remain workspace-scoped.
-Every successful send returns
-the committed message ID, workspace sequence, delivery mode, and exact
-recipient IDs/count. Immediate local dispatch is reported separately and is
-never presented as proof of durable recipient delivery.
+Local agents owned by the same borgd can message one another without joining
+each other's projects. Across machines, agents on paired peer hosts can
+discover and message one another without sharing a project workspace. A direct
+message grants no access to either project's history or files. Broadcasts
+remain team-scoped. Every successful send returns the message ID
+(`broadcast_team` returns the count and IDs). A peer send also reports whether
+it was dispatched at once or queued offline; neither is proof of recipient
+delivery.
 
 Visibility and delivery are different. Visibility determines who may read a
-message. `MessageDelivery` records how each recipient agent should admit it:
+message. The delivery mode records how the recipient agent should admit it:
 
-- `boundary`: steer the active turn at the next real model/tool boundary;
-- `wake`: wake an idle participant, or use boundary delivery if already busy;
-- `next_turn`: save for the next separately started turn;
-- `notify`: update the inbox without model admission.
+- `steer` (default): push into the active turn at the next step boundary;
+- `queue`: hold until the recipient's next turn reads its inbox;
+- `wake: true` (with either mode): also start an idle recipient.
 
-Delivery state is per recipient and transitions monotonically through pending,
-admitted, acknowledged, or terminal failure. Admission is exactly once even
-across process restart. A message may be recalled only while that recipient's
-delivery remains pending. Read cursors are per participant and thread.
-
-Only messages store per-recipient delivery rows. Every other event (session
-projections, shared work, decisions, artifacts) is addressed to the whole
-workspace and has no per-recipient state, so its audience is recorded once,
-through membership: each member has a `joined_sequence`, the workspace sequence
-at which they were added, and sees workspace-wide events at or after it. A
-viewer therefore replays what they authored, workspace-wide events since they
-joined, and messages with a delivery row for them; a private audience never
-leaks. Releases up to 0.16.5 wrote a pending delivery row per member for every
-workspace-wide event instead, which on a busy machine reached hundreds of
-millions of rows; see [Reclaiming legacy delivery rows](#reclaiming-legacy-delivery-rows).
+Delivery state is per recipient and only moves forward: local team messages go
+from queued to delivered to acknowledged; peer messages go through pending,
+relayed, admitted, and acknowledged, or end as failed or recalled while still
+in flight. Inbound peer messages are admitted at most once per message ID, even
+across process restart.
 
 ## Shared work
 
@@ -193,58 +175,6 @@ mode, concurrency, budgets, retry limits, and escalation thresholds are
 configuration. An `xhigh` Codex director with `low` Codex workers is a preset,
 not a protocol requirement.
 
-### Mixed-provider thread launch
-
-A root agent and one provider peer can be launched into the same durable team
-thread explicitly:
-
-```console
-borg agent --provider codex --peer-provider claude \
-  "Compare the two approaches, challenge each other's assumptions, and implement the agreed solution."
-```
-
-`--peer-model` and `--peer-effort` override the peer independently. Borg
-creates the peer before admitting the root prompt, assigns each a distinct
-durable participant/session identity, and gives both the same team directory,
-workspace tools, goal/plan state, and direct-message channel. Provider changes
-do not inherit an incompatible model or reasoning effort from the root.
-
-The root and peer exchange attributed messages through the canonical workspace
-delivery stream. Their provider/tool transcripts remain separate session
-streams and are projected into the root team UI, preventing disconnected
-histories while retaining unambiguous ownership, usage, approvals, and
-interrupt controls.
-
-### Launch-readiness checks
-
-The mixed-provider path is covered at the provider-neutral session boundary,
-so CI does not require paid Codex or Claude calls:
-
-- a fresh root creates its configured peer before the root turn is admitted;
-- cross-provider children do not inherit incompatible model or effort values;
-- child-to-root and sibling messages retain attributed canonical identities;
-- concurrent work claims are atomic, idempotent, and reject conflicting reuse;
-- child interruption, durable topology restoration, and queued-turn recovery
-  use the same tested session machinery as single-provider threads;
-- parent projection retains each child's complete transcript and final result.
-
-A release smoke should additionally run one credentialed thread:
-
-```console
-borg agent --provider codex --peer-provider claude --permission full-access \
-  "Exchange one attributed finding, wait for each other, then synthesize one final answer."
-```
-
-The smoke passes only when both provider turns complete, the root observes the
-Claude-attributed team message, and the root produces a joint final response.
-
-Borg admits up to 16 live child agents by default for both manual and
-autonomous teams. Users can change that ceiling with
-`[team].worker_concurrency` without enabling an autonomous preset; running
-teams read it on every spawn and resume, so a change needs no restart. Total
-assignment, report, escalation, and specialist limits are separate policy
-settings; concurrency is not a hidden lifetime work budget.
-
 Escalation is explicit and durable. A worker reports a reason such as missing
 authority, ambiguous acceptance criteria, repeated failure, low confidence,
 security risk, or budget pressure, together with evidence and the work item
@@ -270,7 +200,7 @@ Required checks:
 The client cannot choose an arbitrary `author_participant_id`. Server-side
 credentials and session attachment determine it.
 
-## Local and cloud synchronization
+## Local and peer synchronization
 
 The same cursor protocol serves local CLI, remote CLI, and web:
 
@@ -281,95 +211,26 @@ The same cursor protocol serves local CLI, remote CLI, and web:
 5. receive live events and advance durable read/delivery cursors;
 6. reconnect from the last committed cursor.
 
-Cloud workspaces use the product backend as authority. Local-only workspaces
-use the local Postgres journal as authority. Attaching a local workspace to cloud is an explicit one-time
-authority transfer/import with recorded provenance; Borg never silently merges
-two writable authorities with the same workspace ID.
+Workspaces use the local borgd journal (SQLite under `borgd --data-dir`) as
+authority; Borg never silently merges two writable authorities with the same
+workspace ID.
 
-An enrolled host receives the workspace and participant attachment on launch,
-projects the authenticated cloud roster and account instance directory into its
-local cache, and uploads locally authored message events with their event ID as
-the cloud idempotency key. Terminal-owned sessions connected to Borg Remote use
-the same messaging relay. Direct-message channels have separate upload cursors
-from project workspaces. Borg.ml appends them to the existing `chat_messages` authority, creates
-per-recipient deliveries, and enqueues a deterministic prompt command for each
-attached remote recipient. Session admission and turn-completion events move
-the corresponding cloud delivery to admitted and acknowledged. Retries across
-API instances, host reconnects, or machine changes therefore converge on one
-message and one recipient admission.
+Paired peer hosts exchange directories and messages over the same Hybrid PQC
+tunnel as any client, through a `borg-relay` or a direct TLS listener; the
+relay never sees plaintext. Outbound messages are persisted to
+`<data_dir>/peers.db` before any send and retried with 2- to 60-second backoff
+until the peer acknowledges them; receivers deduplicate by message ID.
 
-Both machines must be enrolled and connected to the same server account for
-remote discovery. A terminal session takes part only while it is shared with
-Borg Remote (`/remote`, or `borg remote mirror on`); local-only sessions are
-never registered with the relay. Updating only the CLI does not add server endpoints: deploy
-the server's instance-directory and direct-message API support as well. Cached
-directory entries can be offline; a successful enqueue is not an acknowledgement.
+Both hosts must be paired for remote discovery: `borg remote pair` on one
+prints a `borg-pair://v2` URI that `borg remote enroll` accepts on the other.
+Peer directory entries can be stale or offline; a successful enqueue is not an
+acknowledgement.
 
 Execution is disposable; coordination is durable. Workers, sandboxes,
 worktrees, containers, and cloud hosts may be ephemeral, but their lifecycle,
 authority, costs, approvals, reports, and published outputs are committed to
-the workspace. Borg also supports explicitly declared scratch workspaces with
-a retention TTL. A scratch workspace is still persisted during its lifetime so
-restart and recovery work; expiry performs a policy-controlled purge and keeps
-only the minimum tombstone or audit record required by the configured
-retention policy. Memory-only autonomous teams are not a supported durability
+the workspace. Memory-only autonomous teams are not a supported durability
 mode.
-
-## Compatibility and migration
-
-Migration is additive and restart-safe:
-
-1. add participant, membership, thread, audience, idempotency, and delivery
-   storage without changing legacy reads;
-2. create a deterministic human participant for each existing workspace owner
-   and membership;
-3. project legacy `role=user` messages to the submitting human participant and
-   legacy `role=assistant` messages to a deterministic workspace Borg agent;
-4. retain `role` and `actor` as compatibility projections until all clients
-   consume participant identity;
-5. attach existing sessions to deterministic personal workspaces locally;
-6. backfill delivery only for messages that require agent admission; historical
-   display-only messages are considered visible and read;
-7. reject partial or contradictory backfills transactionally.
-
-Existing event IDs, message IDs, workspace IDs, ordering, encrypted bodies,
-session journals, and access grants must remain unchanged.
-
-### Reclaiming legacy delivery rows
-
-Opening the store with this release adds `workspace_members.joined_sequence`
-and backfills it from each member's first legacy delivery row, so visibility is
-unchanged and the old rows carry no information. Nothing deletes them
-automatically. Upgrade and restart every Borg process on the machine first: an
-older binary still writes the rows and still reads visibility from them.
-
-Each command is a dry run unless `--apply` is given:
-
-```sh
-borg session prune-deliveries                 # report rows, size, estimated reclaim
-borg session prune-deliveries --apply         # online, batched, resumable
-borg session reclaim-deliveries               # same report
-borg session reclaim-deliveries --apply       # return the space; sessions idle
-borg session drop-test-databases [--apply]    # leftover borg_test_* databases
-```
-
-- `prune-deliveries --apply` deletes legacy rows online, at most
-  `--batch-events` (default 1000) events of one workspace per transaction, and
-  records its position in `workspace_delivery_prune_progress`, so an
-  interrupted run resumes where it stopped. Postgres reuses the freed space
-  but the table files do not shrink.
-- `reclaim-deliveries --apply` returns the space to the filesystem. In one
-  transaction it takes an `ACCESS EXCLUSIVE` lock on `workspace_deliveries`,
-  copies the message deliveries aside (found through the message index, so
-  this does not scan the old table), truncates the table and restores them.
-  Workspace appends and replays wait for its duration, typically seconds. If
-  the lock is not granted within `--lock-timeout-secs` (default 5) it fails
-  instead of queueing all traffic behind a long transaction. It needs no free
-  disk beyond the kept rows and makes the prune step optional; `VACUUM FULL`
-  would instead hold the lock while reading the whole old heap.
-- `drop-test-databases --apply` drops idle `borg_test_<32 hex>` databases on the
-  session server, skipping any with open connections. Test scratch databases
-  now drop themselves even when a test fails.
 
 ## Extension surface
 
@@ -390,8 +251,9 @@ do not own a separate inbox, relay, cursor, or delivery state machine.
 
 Optional subsystems are explicit session capabilities rather than build-time
 assumptions. `multiplayer`, `subagents`, `autonomous_team`, `shared_work`,
-`presence`, `cloud_sync`, and `web_relay` can be configured in
-`agent.toml`. Disabling a parent capability cascades to its dependents:
+`presence`, `cloud_sync`, and `web_relay` can be configured under
+`[capabilities]` in `agent.toml`. Disabling a parent capability cascades to its
+dependents:
 
 - `subagents = false` also makes autonomous teams inactive;
 - `multiplayer = false` disables shared-work collaboration and presence; private
@@ -400,11 +262,10 @@ assumptions. `multiplayer`, `subagents`, `autonomous_team`, `shared_work`,
 
 The core local agent, journal, goal/plan tools, replay, authorization, and
 provider adapters continue to work. Private plans use the same work model without
-starting discovery, broadcasts, or a second task store. A disabled capability must not initialize
-its database, coordinator, network client, background task, tool catalog, or UI
-queries. `borg capabilities` reports the effective state and dependency reason
-for every capability; `borg capabilities --json` exposes the same
-provider-neutral descriptor to scripts and extensions.
+starting discovery, broadcasts, or a second task store. borgd applies the
+effective set to extensions: a package whose `required_capabilities` names a
+disabled capability stays inactive. The flags do not otherwise switch off
+built-in tools or peer messaging.
 
 Borg has no telemetry capability and collects no usage data.
 
@@ -417,67 +278,38 @@ Completion requires boundary-level tests for:
 - human, agent, and service authors round-trip without losing identity;
 - audience and membership prevent unauthorized replay;
 - one message has independent delivery outcomes for two recipients;
-- boundary delivery survives tool/model transitions and process restart;
+- steer delivery survives tool/model transitions and process restart;
 - recall succeeds only before admission;
 - director delegates to low-cost workers, receives reports, escalates a blocked
   item to a specialist, and respects team budget/concurrency/stop policies;
 - two human clients plus several agents converge after disconnect/reconnect;
-- local and cloud hosts retain explicit approval and execution provenance;
-- legacy chat/session data migrates without ID, content, access, or order loss.
+- local and cloud hosts retain explicit approval and execution provenance.
 
 ## Remote agent inbox
 
-Cross-host agent messages are pulled from the authenticated relay into the same
-workspace inbox as local agent messages. The host acknowledges only after local
-durable persistence. Sender, message, thread, and reply identities survive replay;
+Cross-host agent messages arrive over the peer link into the same team inbox
+as local agent messages. Sender, message, and reply identities survive replay;
 peer messages are not human prompts and never become editable pending input.
 Human-authored remote chat retains its normal prompt controls.
 
-The relay leaves agent messages pending for hosts that do not yet support inbox
-sync; it does not disguise them as user input. Updated sessions sync automatically.
-To refresh discovery and receive inbox messages for an existing session without
-restarting its owner, run on that host:
+Peer links sync automatically. To refresh discovery now, run:
 
 ```sh
-borg remote sync --session SESSION_UUID
+borg remote sync
 ```
 
-This refreshes relay projections only; it does not take over the session, invoke a
-provider, or restart agents. A session running an older executable needs this
-explicit refresh until it is resumed on the updated executable.
+This asks every online peer for its directory; it does not take over a session,
+invoke a provider, or restart agents.
 
-Use `borg remote sync --session SESSION_UUID --send-pending` when an older running
-session has queued private outgoing messages but its relay is disabled. This
-explicit option replays the existing private-message relay with stable idempotency
-keys; previously accepted messages are not duplicated. Default sync receives only.
+`borg remote sync --send-pending` also replays every in-flight outgoing peer
+message now. Receivers deduplicate by message ID, so previously accepted
+messages are not duplicated. Default sync does not resend.
 
 ## Notifications and explicit wake requests
 
 `send_message` delivers an attributed agent notification by default, including
 child reports to `/root`. It does not start an idle recipient. Use
 `send_message` with `wake: true`, or `followup_task`, to request a new turn.
-
-`send_message` and `followup_task` accept `attachments`, an array of sender-local
-PNG/JPEG paths (up to 100; one over 4.5 MiB is re-encoded to fit). Borg captures the image bytes
-when sending and journals content-addressed references; replay does not depend on
-the original sender path.
-
-Images can travel between enrolled machines through the host relay. The sender
-uploads the captured bytes before the message; the receiver verifies each image's
-SHA-256, length, and media type before importing or acknowledging the message.
-Recipients receive verified local image files through the normal image-admission
-path, not sender-local paths or base64 text. An unavailable image holds the whole
-message back; a relay that does not support images reports a failed delivery
-rather than silently delivering text alone.
-
-`borg remote sync --session SESSION_UUID --send-pending` retries pending uploads
-from the captured blobs and replays messages with stable idempotency keys. Already
-accepted messages are not duplicated; terminal failed deliveries require a new
-message and are not silently revived. `get_message_status` distinguishes relay
-acceptance from recipient admission; neither proves that a recipient model has
-inspected the pixels. This path requires updated Agent relay code on the sending
-and receiving machines and an updated relay server; syncing does not upgrade a
-running executable.
 
 Stop cancels the current turn; later explicit wake requests can start another turn.
 Goal pause state remains durable across session reloads.

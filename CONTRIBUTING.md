@@ -25,10 +25,10 @@ licence is incompatible with the repository.
 ## Development
 
 ```sh
-cargo fmt --all -- --check
-cargo check --workspace
-cargo test --workspace
+just bins
+just test
+just verify
 ```
 
-Keep protocol and provider contracts in their owning crate, and keep changes
+Keep protocol and provider contracts in their owning module, and keep changes
 small enough to review and validate independently.
