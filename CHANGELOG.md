@@ -10,7 +10,6 @@ Git comparison.
   context passes 45% of the window (start and end cards, then the prompt), and
   shows a sharp drop in its reported context as a compaction. ACP agents that
   report their own compactions still own them.
-
 - `keep_awake` works: while a turn runs, borgd holds a sleep inhibitor
   (`systemd-inhibit`, or `caffeinate` on macOS); `lid` also blocks lid-close
   suspend.
@@ -23,31 +22,24 @@ Git comparison.
   the `auto_resume_usage_limits` and `resume_paused_goal_on_message`
   capabilities, and extension `[api]` keybindings, aliases, transforms, hooks
   and commands.
-
 - borgd puts project guidance in the system prompt again: `AGENTS.md` and
   `CLAUDE.md` from `~/.borg` and from the git root down to the session's
   directory (a `CLAUDE.md` that repeats its `AGENTS.md` is skipped), the skill
   catalog, and `[prompt] append`. None of these reached the model before.
-
 - Code Mode no longer offers `borg.harness`, which had no tool behind it.
-
 - API keys live only as named logins: the single pre-login key slots
   (`anthropic_api_key`, `opencode_go_api_key`, ...) are no longer read; a lane
   with no selected login spends its `default` key.
-
 - Background updates follow `[updates]` in agent.toml: every
   `check_interval_hours` (24 by default), off with `auto_install = false`.
   `borgd --no-auto-update` and `BORG_NO_AUTO_UPDATE` are gone.
-
 - One config file: borgd and `borg capture` read only
   `~/.config/borg/v2/agent.toml`. borgd no longer layers the Borg v1
   `editor.toml` underneath it or accepts `config.toml`, and capture reads its
   `[capture]` table there, so the Settings capture options now take effect and
   show their saved values. Extension manifests lose `[api.editor]`.
-
 - `borg migrate` and the Settings "Import" entry are gone: Borg no longer
   imports Borg v1 sessions.
-
 - Borg switches between your subscription logins of one provider again, as
   the Settings strategy says: before each turn by soonest reset or most
   headroom, and mid-turn when a login's limit is spent (before the
@@ -56,7 +48,6 @@ Git comparison.
   that refuses a request answers it with claude-opus-4-8, labelled in the
   transcript. With it off, a refusal now says Claude declined (and how to turn
   the fallback on) instead of ending the turn silently.
-
 - Plans from Codex models show their item text again: `update_plan` accepts
   the item text as `step` (the Codex convention) as well as `content`, and
   rejects items with no text instead of drawing empty rows.
