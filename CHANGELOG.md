@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.25.10)
+## Unreleased (since 0.25.11)
+
+## 0.25.11 (2026-12-11)
 
 - Gemini (Antigravity) compaction shows again. Antigravity compacts without
   any ACP notification, so borgd sends it `/compact` before a prompt once the
