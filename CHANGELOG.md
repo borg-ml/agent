@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.25.10)
 
+- Code Mode no longer offers `borg.harness`, which had no tool behind it.
+
 - API keys live only as named logins: the single pre-login key slots
   (`anthropic_api_key`, `opencode_go_api_key`, ...) are no longer read; a lane
   with no selected login spends its `default` key.

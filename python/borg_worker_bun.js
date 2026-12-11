@@ -203,12 +203,6 @@ const borg = {
 };
 borg.aio = borg;  // every call is already a promise; kept for parity with Python.
 
-borg.harness = Object.assign((args = {}) => borg.tool("harness", args), {
-  list: async (kind, scope, limit = 128) => (await borg.tool("harness", {op: "list", limit,
-    ...(kind === undefined ? {} : {kind}), ...(scope === undefined ? {} : {scope})})).entries || [],
-  overview: (limit = 8) => borg.tool("harness", {op: "overview", limit}),
-  get: async (kind, id, scope = "local") => (await borg.tool("harness", {op: "get", kind, id, scope})).entry ?? null,
-});
 
 const rlm = async (message, options = {}) => {
   const snapshot = await borg.tool("spawn_agent", {

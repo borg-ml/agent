@@ -187,7 +187,6 @@ class BorgSDK(_Calls):
         self._bridge = bridge
         self.aio = AsyncBorg(bridge)
         self.rlm = Rlm(self)
-        self.harness = Harness(self)
 
     def call(self, operation, arguments=None, /, **fields):
         return self._bridge.call(operation, _tool_arguments(arguments, fields))
@@ -280,60 +279,6 @@ class BorgSDK(_Calls):
 
     def storage(self, extension_id):
         return PluginStorage(self, extension_id)
-
-
-class Harness:
-    def __init__(self, borg):
-        self.borg = borg
-
-    def __call__(self, arguments=None, /, **fields):
-        return self.borg.tool("harness", _tool_arguments(arguments, fields))
-
-    def _op(self, op, **arguments):
-        return self({"op": op, **arguments})
-
-    def list(self, kind=None, scope=None, limit=128):
-        arguments = {"limit": limit}
-        if kind is not None:
-            arguments["kind"] = kind
-        if scope is not None:
-            arguments["scope"] = scope
-        return self._op("list", **arguments).get("entries", [])
-
-    def overview(self, limit=8):
-        return self._op("overview", limit=limit)
-
-    def get(self, kind, entry_id, scope="local"):
-        return self._op("get", kind=kind, id=entry_id, scope=scope).get("entry")
-
-    def create(self, kind, title, content, scope="local", **options):
-        return self._op("create", kind=kind, title=title, content=content, scope=scope, **options)["entry"]
-
-    def update(self, kind, entry_id, title=None, content=None, scope="local", **options):
-        arguments = {"kind": kind, "id": entry_id, "scope": scope, **options}
-        if title is not None:
-            arguments["title"] = title
-        if content is not None:
-            arguments["content"] = content
-        return self._op("update", **arguments)["entry"]
-
-    def delete(self, entry_id, kind=None, scope="local"):
-        arguments = {"id": entry_id, "scope": scope}
-        if kind is not None:
-            arguments["kind"] = kind
-        return self._op("delete", **arguments)
-
-    def refine(self, trigger, changes=None, evidence="", outcome="", scope="local"):
-        if isinstance(changes, str):
-            changes = [changes]
-        return self._op("refine", trigger=trigger, changes=[] if changes is None else list(changes),
-                        evidence=evidence, outcome=outcome, scope=scope)["refinement"]
-
-    def plan_refinement(self, observation):
-        return self._op("plan_refinement", content=observation).get("steps", [])
-
-    def rollback(self, steps=1):
-        return self._op("rollback", steps=steps)["state"]
 
 
 def _identifier(value):
