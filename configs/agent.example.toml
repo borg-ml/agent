@@ -22,13 +22,6 @@ shared_work = true
 presence = true
 cloud_sync = true
 web_relay = true
-# Keep in-progress Claude, Codex, and OpenCode work queued when a subscription
-# limit is reached, then retry periodically until the limit clears.
-auto_resume_usage_limits = true
-# Resume a goal that a stop or a block left parked when the human sends another
-# message. Off by default: the message is answered, but the goal waits for an
-# explicit `/goal resume`.
-resume_paused_goal_on_message = false
 # When a Claude model with a refusal fallback (Opus 5/5.5, Sonnet 5.5, Fable)
 # declines a request, for example on a cybersecurity flag, let Claude answer it
 # with claude-opus-4-8 instead of stopping. The reply is labeled as a refusal
@@ -136,12 +129,6 @@ redo = ["ctrl+y", "ctrl+shift+z"]
 # [mcp.servers.experimental]
 # enabled = false
 # command = "./target/debug/my-borg-tools"
-
-# Auto approval uses the active model by default. Set a dedicated reviewer to
-# trade model quality, latency, and cost independently from the acting agent.
-[approvals]
-# reviewer_model = "openai/gpt-5-mini"
-# reviewer_effort = "low"
 
 # An installed borgd (`<prefix>/bin/borgd` beside `<prefix>/bin/borg`) runs
 # `borg update` a minute after it starts and then every check_interval_hours,

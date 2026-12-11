@@ -599,8 +599,6 @@ pub struct Capabilities {
     pub presence: bool,
     pub cloud_sync: bool,
     pub web_relay: bool,
-    pub auto_resume_usage_limits: bool,
-    pub resume_paused_goal_on_message: bool,
     pub claude_refusal_fallback: bool
 }
 
@@ -614,8 +612,6 @@ impl Capabilities {
             presence: true,
             cloud_sync: true,
             web_relay: true,
-            auto_resume_usage_limits: true,
-            resume_paused_goal_on_message: false,
             claude_refusal_fallback: false
         };
     }
@@ -630,8 +626,6 @@ impl Capabilities {
             presence: self.presence && self.multiplayer,
             cloud_sync: self.cloud_sync,
             web_relay: self.web_relay && self.cloud_sync,
-            auto_resume_usage_limits: self.auto_resume_usage_limits,
-            resume_paused_goal_on_message: self.resume_paused_goal_on_message,
             claude_refusal_fallback: self.claude_refusal_fallback
         };
     }
@@ -685,11 +679,6 @@ fn compaction_budgets_from_toml(root: &Toml) -> borg_types::BorgError!Compaction
     out
 }
 
-pub struct ApprovalConfig {
-    pub reviewer_model: string?,
-    pub reviewer_effort: string?
-}
-
 // A model route. `allow_api_billing` is the only way a fallback chain may enter API billing.
 pub struct RouteEntry {
     pub spec: string,
@@ -719,7 +708,6 @@ pub struct BorgConfig {
     pub compaction: CompactionConfig,
     pub warming: WarmingMode,
     pub allow_project_mcp: bool,
-    pub approvals: ApprovalConfig,
     pub models: ModelsConfig,
     pub scout: ScoutConfig,
     pub prefs: Preferences,
@@ -868,7 +856,6 @@ impl BorgConfig {
             compaction: CompactionConfig { after_answer: false, idle_before_cache_expiry: true, idle_min_context_tokens: 200000, budgets: CompactionBudgetOverride[] },
             warming: .Idle,
             allow_project_mcp: false,
-            approvals: ApprovalConfig { reviewer_model: None, reviewer_effort: None },
             models: ModelsConfig { fallback: [], chains: [] },
             scout: ScoutConfig { model: "".to_string(), fallback: string[] },
             prefs: Preferences::defaults(),
@@ -894,7 +881,7 @@ impl BorgConfig {
             .Table(_) => {},
             _ => { return wrong_type("$", "a table"); }
         }
-        for name in ["capabilities", "prompt", "updates", "compaction", "warming", "extensions", "approvals", "models", "scout", "capture", "dictation", "mcp", "lsp", "remote", "custom_providers"] {
+        for name in ["capabilities", "prompt", "updates", "compaction", "warming", "extensions", "models", "scout", "capture", "dictation", "mcp", "lsp", "remote", "custom_providers"] {
             section_check(root, name)?;
         }
         d := BorgConfig::defaults();
@@ -907,8 +894,6 @@ impl BorgConfig {
             presence: flag(root, "capabilities", "presence", dc.presence)?,
             cloud_sync: flag(root, "capabilities", "cloud_sync", dc.cloud_sync)?,
             web_relay: flag(root, "capabilities", "web_relay", dc.web_relay)?,
-            auto_resume_usage_limits: flag(root, "capabilities", "auto_resume_usage_limits", dc.auto_resume_usage_limits)?,
-            resume_paused_goal_on_message: flag(root, "capabilities", "resume_paused_goal_on_message", dc.resume_paused_goal_on_message)?,
             claude_refusal_fallback: flag(root, "capabilities", "claude_refusal_fallback", dc.claude_refusal_fallback)?
         };
 
@@ -965,7 +950,6 @@ impl BorgConfig {
             },
             warming: warming_mode,
             allow_project_mcp: flag(root, "extensions", "allow_project_mcp", d.allow_project_mcp)?,
-            approvals: ApprovalConfig { reviewer_model: text_value(root, "approvals", "reviewer_model")?, reviewer_effort: text_value(root, "approvals", "reviewer_effort")? },
             models: ModelsConfig { fallback: fallback, chains: chains },
             scout: ScoutConfig { model: trimmed(&scout_model), fallback: scout_fallback },
             prefs: Preferences::from_toml(root)?,
@@ -1398,13 +1382,12 @@ pub struct DictationSettings {
     pub enabled: bool,
     pub backend: string,
     pub model: string,
-    pub hotkey: string,
-    pub language: string
+    pub hotkey: string
 }
 
 impl DictationSettings {
     pub fn defaults() -> DictationSettings {
-        return DictationSettings { enabled: false, backend: "".to_string(), model: "".to_string(), hotkey: "".to_string(), language: "".to_string() };
+        return DictationSettings { enabled: false, backend: "".to_string(), model: "".to_string(), hotkey: "".to_string() };
     }
 
     pub fn from_toml(root: &Toml) -> borg_types::BorgError!DictationSettings {
@@ -1412,8 +1395,7 @@ impl DictationSettings {
             enabled: flag(root, "dictation", "enabled", false)?,
             backend: text_or(root, "dictation", "backend", "")?,
             model: text_or(root, "dictation", "model", "")?,
-            hotkey: text_or(root, "dictation", "hotkey", "")?,
-            language: text_or(root, "dictation", "language", "")?
+            hotkey: text_or(root, "dictation", "hotkey", "")?
         };
     }
 }
@@ -2212,7 +2194,7 @@ pub fn setting_writes(key: &str, value: &str) -> borg_types::BorgError!SettingWr
         "capture.hud" | "dictation.enabled" | "lsp.enabled" => {
             put(&mut out, &k, Toml::Bool(switch_of(&k, &v)?));
         },
-        "dictation.backend" | "dictation.model" | "dictation.hotkey" | "dictation.language" => {
+        "dictation.backend" | "dictation.model" | "dictation.hotkey" => {
             if v.len() == 0 {
                 drop_key(&mut out, &k);
             } else {

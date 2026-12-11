@@ -13,8 +13,10 @@ Git comparison.
 - Settings that never did anything are gone: the Helper models section
   (`commit_model`, `title_model`, `thread_titles`), colour overrides,
   `wrap_action_rows`, `[shell]`, `[git]`, `watcher_yield`, the `[remote]` and
-  capture hotkey writes, and extension `[api]` keybindings, aliases,
-  transforms, hooks and commands.
+  capture hotkey writes, `[approvals]` reviewer model, `dictation.language`,
+  the `auto_resume_usage_limits` and `resume_paused_goal_on_message`
+  capabilities, and extension `[api]` keybindings, aliases, transforms, hooks
+  and commands.
 
 - borgd puts project guidance in the system prompt again: `AGENTS.md` and
   `CLAUDE.md` from `~/.borg` and from the git root down to the session's
