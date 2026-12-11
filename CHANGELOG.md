@@ -7,6 +7,9 @@ Git comparison.
 
 - A goal card moves to the end of the transcript when its status or objective
   changes, so a completed goal shows crossed out where it finished.
+- The `borg capture` session menu always ends with "New session" in the
+  default session's workspace; scroll up once from the default to send the
+  capture to a fresh session, which opens in a terminal.
 
 ## 0.25.9 (2026-12-11)
 

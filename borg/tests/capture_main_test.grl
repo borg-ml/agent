@@ -631,7 +631,7 @@ fn target_tests(t: &mut Tally) {
             check(t, list.len() == 2 && list[0].session_id == "" && capture_main::hud_status(&list[0]) == "new" && list[1].session_id == "eeee0000-0000-7000-8000-000000000006", "detached-only target_workspace defaults to new session ahead of detached");
         }
     }
-    // Attached matching session: send to the attached session by default.
+    // Attached matching session: send to the attached session by default, with a new session as the last row.
     attached_reply := capture_main::parse_borgd_reply((
         "{\"id\":1,\"result\":[{\"session_id\":\"eeee0000-0000-7000-8000-000000000007\",\"workspace_label\":\"abundance\",\"cwd\":\""
         + home + "/abundance\",\"title\":\"Live\",\"status\":\"idle\",\"attached_viewers\":1}]}"
@@ -639,7 +639,8 @@ fn target_tests(t: &mut Tally) {
     match capture_main::targets_from_reply(&cli, &attached_reply) {
         e: capture_main::CapErr => { check(t, false, "attached target_workspace stays default"); },
         list: capture_main::Target[] => {
-            check(t, list.len() == 1 && list[0].session_id == "eeee0000-0000-7000-8000-000000000007", "attached target_workspace stays default");
+            check(t, list.len() == 2 && list[0].session_id == "eeee0000-0000-7000-8000-000000000007", "attached target_workspace stays default");
+            check(t, list[1].session_id == "" && list[1].cwd == home + "/abundance" && capture_main::hud_status(&list[1]) == "new", "new session is always the last row");
         }
     }
     g_argv := capture_main::terminal_exec_argv(b"/usr/bin/ghostty", b"/usr/local/bin/borg", b"0190f0e0-1234-7abc-8def-0123456789ad", b"/work/abundance");

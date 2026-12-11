@@ -3072,6 +3072,7 @@ pub fn sessions_list_params(cli: &Cli) -> json::Value {
 // Resolves the target list from a sessions.list reply, honouring --session / --target.
 // When --target names a workspace directory and no matching session has an attached viewer,
 // puts a new session for that workspace first (default) ahead of any detached sessions.
+// Otherwise the last row is always a new session in the default target's workspace.
 pub fn targets_from_reply(cli: &Cli, reply: &BorgdReply) -> CapErr!Target[] {
     if !reply.ok {
         if reply.answered {
@@ -3092,7 +3093,7 @@ pub fn targets_from_reply(cli: &Cli, reply: &BorgdReply) -> CapErr!Target[] {
         }
         return only;
     }
-    ranked := rank_targets(&all, cli.target.bytes());
+    mut ranked := rank_targets(&all, cli.target.bytes());
     has_attached := (ranked.len() > 0) && (ranked[0].attached_viewers > 0);
     if !has_attached && (cli.target.len() > 0) {
         dir := workspace_dir(cli.target.bytes(), home_dir().bytes());
@@ -3109,6 +3110,10 @@ pub fn targets_from_reply(cli: &Cli, reply: &BorgdReply) -> CapErr!Target[] {
     }
     if ranked.len() == 0 {
         return err(b"no live Borg sessions found");
+    }
+    if ranked[0].cwd.len() > 0 {
+        fresh := new_session_target(ranked[0].cwd.bytes());
+        ranked.push(fresh);
     }
     ranked
 }

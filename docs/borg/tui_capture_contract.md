@@ -509,7 +509,8 @@ MULTIFRAME: frame every max(1000/fps, 80) ms → burst-YYYYmmdd-HHMMSS/frame-NNN
        subsample to max_frames evenly, keeping first and last
 RECORD (if dictation & no --note): decode thumbnail + start recorder + start HUD first; drain stale stop_dictation;
        then cue RecordStart & arm Recording phase; wait stop(toggle/second click) | cancel(right-click/✕/Ctrl-C);
-       wheel cycles targets (global evdev unless pointer over HUD; hud_only ⇒ HUD wheel only; off ⇒ click only); cue ScrollTick
+       wheel cycles targets (global evdev unless pointer over HUD; hud_only ⇒ HUD wheel only; off ⇒ click only); cue ScrollTick;
+       the last target is always "New session" in the default target's workspace (unless one already leads the list or --session pins one)
 TRANSCRIBE: cue RecordStop; HUD Transcribing; "empty" ⇒ ""; error ⇒ HUD Error 1600 ms, fail
 DELIVER: HUD Sending; build prompt; session.prompt; if target has 0 attached viewers open terminal attached to `borg --session <id>`; cue Delivered; HUD Sent 1350 ms (or notify-send "Sent to Borg")
 failure anywhere: cue Error + critical notification; transcript copied to clipboard (wl-copy) and screenshot path reported
