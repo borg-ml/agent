@@ -893,11 +893,11 @@ class CaptureDeliveryTest(LiveCase):
         sid = c.create_session(str(self.root / "ws"), "claude", "mock-model")
         self.assertTrue(c.subscribe(sid))
         shots = self.root / "shots"
-        cfg = self.root / "xdgcfg" / "borg"
+        cfg = self.root / "xdgcfg" / "borg" / "v2"
         cfg.mkdir(parents=True)
-        # editor.toml [capture] supplies the tool, directory and quiet UI; the environment and flags
+        # agent.toml [capture] supplies the tool, directory and quiet UI; the environment and flags
         # layer over it.
-        (cfg / "editor.toml").write_text(
+        (cfg / "agent.toml").write_text(
             "[capture]\n"
             "screenshot_command = \"printf 'PNGDATA' > {output}\"\n"
             f"screenshot_dir = \"{shots}\"\n"
