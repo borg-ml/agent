@@ -7,9 +7,16 @@ Git comparison.
 
 - A goal card moves to the end of the transcript when its status or objective
   changes, so a completed goal shows crossed out where it finished.
+- `show_image` also gives the model a downscaled copy of each image it shows
+  you, and `borg.image()` in Code Mode shows the image to you by default in a
+  top-level session (pass `show=False` to keep it private; subagents keep it
+  private unless asked).
 - The `borg capture` session menu always ends with "New session" in the
   default session's workspace; scroll up once from the default to send the
   capture to a fresh session, which opens in a terminal.
+- A spent Claude subscription limit (for example the weekly Fable allowance)
+  now fails the turn at once, or moves to a `[models] fallback` route, with
+  when the limit resets. Borg used to retry it six times a minute apart.
 - `just install` / `just cli` restart a running borgd on the binary they just
   installed instead of waiting until it is idle; `borgd handoff` does the same
   by hand. Running turns are interrupted.

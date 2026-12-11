@@ -946,6 +946,34 @@ pub fn quota_exhausted(code: &[u8]) -> bool {
     (code == "usage_limit_reached") || (code == "insufficient_quota")
 }
 
+// A 429 no retry can outlast: Anthropic's unified rate-limit headers report the subscription
+// window `rejected` until a reset more than ten minutes away, or Retry-After is that long. It becomes `usage_limit_reached`, so the turn falls back or fails at once with
+// when the limit resets instead of retrying for minutes.
+pub fn usage_limit(ev: prov_types::ProviderEvent, status: u64, unified_status: &[u8], unified_reset: &[u8], retry_after_secs: u64, now_secs: u64) -> prov_types::ProviderEvent {
+    if status != 429 {
+        return ev;
+    }
+    rejected := unified_status.trim() == b"rejected";
+    reset := unified_reset.trim().parse_u64() ?? 0;
+    mut wait := retry_after_secs;
+    if rejected && (reset > now_secs) {
+        wait = reset - now_secs;
+    }
+    if wait < 600 {
+        return ev;
+    }
+    mut msg := "This account's usage limit is reached".to_string();
+    if wait > 0 {
+        d := wait / 86400;
+        h := (wait % 86400) / 3600;
+        m := ((wait % 3600) / 60).max(1);
+        span := if d > 0 { f"{d}d {h}h" } else if h > 0 { f"{h}h {m}m" } else { f"{m}m" };
+        msg = msg + "; it resets in " + span;
+    }
+    msg = msg + ". Switch account or model, or wait for the reset.";
+    prov_types::ProviderEvent::RateLimited(prov_types::RateLimit { retry_after_secs: wait, code: "usage_limit_reached".to_string(), message: msg })
+}
+
 impl RetryPolicy {
     // Delay before attempt `attempts + 1`, or None to stop. `status` 0 is a connection failure
     // before any response; 408/429/5xx (incl. 529) retry, every other status is terminal.
@@ -1216,8 +1244,8 @@ impl TurnStream {
                     body := conn.read_body() ?? u8[];
                     conn.close();
                     retry_after := conn.header("retry-after");
-                    ev := self.error_event(status, &retry_after, &body);
                     secs := retry_after.trim().parse_u64() ?? 0;
+                    ev := usage_limit(self.error_event(status, &retry_after, &body), status, conn.header("anthropic-ratelimit-unified-status").bytes(), conn.header("anthropic-ratelimit-unified-reset").bytes(), secs, prov_auth::now_ms() / 1000);
                     if let Some(d) = self
                         .policy
                         .delay_ms(self.attempts, status, secs, &event_code(&ev)) {
@@ -1619,8 +1647,8 @@ impl TurnStream {
                                     status := self.status;
                                     body := self.err_body.replace(u8[]);
                                     self.conn.close();
-                                    ev := self.error_event(status, &retry_after, &body);
                                     secs := retry_after.trim().parse_u64() ?? 0;
+                                    ev := usage_limit(self.error_event(status, &retry_after, &body), status, self.conn.header("anthropic-ratelimit-unified-status").bytes(), self.conn.header("anthropic-ratelimit-unified-reset").bytes(), secs, prov_auth::now_ms() / 1000);
                                     self.schedule_retry_or_fail(status, secs, ev, &mut out);
                                     return out;
                                 }

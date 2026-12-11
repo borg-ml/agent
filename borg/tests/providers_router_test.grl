@@ -267,6 +267,16 @@ fn transport_suite(t: &mut Suite) {
         p.delay_ms(1, 429, 7, "usage_limit_reached") == None,
         "retry: quota exhaustion is final"
     );
+    lim := prov_router::usage_limit(prov_types::http_error_event(429, b"60", b"rate_limit_error", b"x"), 429, b"rejected", b"1000172800", 60, 1000000000);
+    match lim {
+        .RateLimited(r) => { t.check((r.code == "usage_limit_reached") && r.message.contains("resets in 2d 0h"), "429: a rejected subscription window is a spent quota"); },
+        _ => { t.check(false, "429: a rejected subscription window is a spent quota"); }
+    }
+    short := prov_router::usage_limit(prov_types::http_error_event(429, b"7", b"rate_limit_error", b"x"), 429, b"", b"", 7, 1000000000);
+    match short {
+        .RateLimited(r) => { t.check(r.code == "rate_limit_error", "429: a short Retry-After stays transient"); },
+        _ => { t.check(false, "429: a short Retry-After stays transient"); }
+    }
     t.eq(&prov_router::rfc3339(1767225600000), "2026-01-01T00:00:00Z", "rfc3339");
 }
 
