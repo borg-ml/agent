@@ -5,6 +5,10 @@ Git comparison.
 
 ## Unreleased (since 0.25.10)
 
+- Plans from Codex models show their item text again: `update_plan` accepts
+  the item text as `step` (the Codex convention) as well as `content`, and
+  rejects items with no text instead of drawing empty rows.
+
 ## 0.25.10 (2026-12-11)
 
 - A goal card moves to the end of the transcript when its status or objective

@@ -12903,7 +12903,15 @@ impl Daemon {
                             id = Some(Uuid::parse(&idt) ?? return derr(f"bad plan item id {idt}".bytes()));
                         }
                         status := rt_subagents::PlanStatus::parse(jget_str(it, b"status").bytes()) ?? return derr(b"bad plan item status");
-                        items.push(rt_subagents::PlanItemInput { id: id, content: jget_str(it, b"content"), status: status });
+                        mut content := jget_str(it, b"content");
+                        if content.bytes().trim().len() == 0 {
+                            // Codex models name the item text `step`, as their own update_plan does.
+                            content = jget_str(it, b"step");
+                        }
+                        if content.bytes().trim().len() == 0 {
+                            return derr(b"each plan item needs its text in `content`");
+                        }
+                        items.push(rt_subagents::PlanItemInput { id: id, content: content, status: status });
                     }
                 }
             }
