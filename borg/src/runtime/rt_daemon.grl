@@ -426,6 +426,8 @@ pub struct DaemonConfig {
     // set `self_update_no_debounce = true` in tests for immediate handoff).
     pub self_update_debounce_ms: u64,
     pub self_update_no_debounce: bool,
+    // Installed `<prefix>/bin/borg` run as `borg update` in the background ("" = no auto-update).
+    pub auto_update_borg: string,
     // Pre-warm an idle `agy acp` process asynchronously on startup/connect for minimal Gemini TTFT.
     pub warm_acp: bool,
     // Credential discovery variables (HOME, *_API_KEY ...) layered over the process environment.
@@ -529,6 +531,7 @@ pub fn default_config() -> DaemonConfig {
         self_update_check_ms: 2000,
         self_update_debounce_ms: 1000,
         self_update_no_debounce: false,
+        auto_update_borg: "".to_string(),
         warm_acp: false,
         env: prov_types::Header[]
     }
@@ -1291,6 +1294,9 @@ const ACP_STAGE_SESSION: u8 = 4;
 const ACP_STAGE_MODE: u8 = 5;
 const ACP_STAGE_MODEL: u8 = 6;
 const ACP_STAGE_PROMPTED: u8 = 7;
+
+const AUTO_UPDATE_FIRST_MS: u64 = 60000;
+const AUTO_UPDATE_INTERVAL_MS: u64 = 21600000;
 
 // Child process undergoing non-blocking SIGTERM -> SIGKILL reaping on the event loop.
 struct ReapingProc {
@@ -2120,6 +2126,9 @@ pub struct Daemon {
     update_candidate_ready: bool,
     update_next_check_ms: u64,
     pub update_ready: bool,
+    // The running background `borg update` (at most one) and when the next one starts.
+    auto_update: ffi_sys::BorgProc[],
+    auto_update_next_ms: u64,
     // Disk-full resilience: memory-only fallback when journal/blob disk writes fail (ENOSPC/SQLITE_FULL).
     pub disk_full: bool,
     pub startup_memory_only: bool,
@@ -2529,6 +2538,8 @@ impl Daemon {
             update_candidate_ready: false,
             update_next_check_ms: 0,
             update_ready: false,
+            auto_update: ffi_sys::BorgProc[],
+            auto_update_next_ms: mono_ms() + AUTO_UPDATE_FIRST_MS,
             disk_full: disk_full,
             startup_memory_only: disk_full,
             disk_full_notified: u8[][],
@@ -3942,6 +3953,7 @@ impl Daemon {
             self.ensure_warm_acp(&wcwd, wfull);
         }
         self.reap_peers();
+        self.step_auto_update();
         self.step_self_update(accepted_new);
         !self.stopping
     }
@@ -4005,7 +4017,7 @@ impl Daemon {
         if (self.dict.len() > 0) || (self.login.active_lane().len() > 0) || (self.login_events.len() > 0) {
             return false;
         }
-        if (self.pairings.len() > 0) || (self.tool_results.len() > 0) || (self.mcp_cells.len() > 0) || (self.reaping.len() > 0) {
+        if (self.pairings.len() > 0) || (self.tool_results.len() > 0) || (self.mcp_cells.len() > 0) || (self.reaping.len() > 0) || (self.auto_update.len() > 0) {
             return false;
         }
         for sub in &self.subs {
@@ -4022,6 +4034,34 @@ impl Daemon {
             }
         }
         true
+    }
+
+    // Runs `borg update` a minute after start and then every 6 hours. It installs a newer verified
+    // release beside this binary, which the idle self-update below then adopts.
+    fn step_auto_update(&mut self) {
+        if self.auto_update.len() > 0 {
+            (done, _, _) := tool_builtins::try_wait(&self.auto_update[0]);
+            if done {
+                self.auto_update.remove(0);
+            }
+            return;
+        }
+        if (self.cfg.auto_update_borg.len() == 0) || self.stopping || (mono_ms() < self.auto_update_next_ms) {
+            return;
+        }
+        self.auto_update_next_ms = mono_ms() + AUTO_UPDATE_INTERVAL_MS;
+        spec := tool_cua::SpawnSpec {
+            argv: string[self.cfg.auto_update_borg.bytes().text(), "update".to_string()],
+            env: string[],
+            cwd: "".to_string(),
+            stdin_pipe: false,
+            stdout_pipe: false,
+            die_with_parent: false
+        };
+        match tool_cua::spawn_process(&spec) {
+            e: tool_cua::CuaError => {},
+            proc: ffi_sys::BorgProc => { self.auto_update.push(proc); }
+        }
     }
 
     fn step_self_update(&mut self, accepted_new: bool) {

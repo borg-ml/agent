@@ -10,6 +10,10 @@ Git comparison.
 - The `borg capture` session menu always ends with "New session" in the
   default session's workspace; scroll up once from the default to send the
   capture to a fresh session, which opens in a terminal.
+- Borg updates itself: the local daemon checks for a newer release a minute
+  after it starts and every 6 hours, installs it like `borg update`, and
+  restarts on it when idle. Turn it off with `borgd --no-auto-update` or
+  `BORG_NO_AUTO_UPDATE=1`.
 
 ## 0.25.9 (2026-12-11)
 
