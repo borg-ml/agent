@@ -32,7 +32,7 @@ const MAX_REMEMBERED_FAILURES: u64 = 64;
 const STDERR_LINE_BYTES: u64 = 4096;
 const EXIT_DIAGNOSTIC_MS: u64 = 500;
 const CLIENT_NAME: string = "borg-native-harness";
-const CLIENT_VERSION: string = "0.25.7";
+const CLIENT_VERSION: string = "0.25.8";
 
 pub enum McpFault: u8 {
     Failed = 0,

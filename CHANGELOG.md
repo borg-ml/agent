@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.25.7)
+## Unreleased (since 0.25.8)
+
+## 0.25.8 (2026-12-11)
 
 - Dictation now recovers from GPU resets and unresponsive Parakeet servers by
   restarting the server and retrying the same recording. If GPU transcription
