@@ -214,7 +214,7 @@ fn launch_88x56(st: &mut Stats) {
     ver_row.append(&ver_text);
     row_is(st, &app, 23, &ver_row);
     row_is(st, &app, 26, "                                What are we working on?");
-    check(st, "logo bold orange, agent white, channel white, version gray", (cell_at(&app, 40, 21).fg == tui_term::BORG_ORANGE) && bold(cell_at(&app, 46, 21)) && (cell_at(&app, 41, 22).fg == tui_term::WHITE) && (cell_at(&app, 40, 23).fg == tui_term::WHITE) && (cell_at(&app, 42, 23).fg == tui_term::DARK_GRAY) && (cell_at(&app, 32, 26).fg == tui_term::GRAY));
+    check(st, "logo bold orange, agent white, channel white, version gray", (cell_at(&app, 40, 21).fg == tui_term::BORG_ORANGE) && bold(cell_at(&app, 46, 21)) && (cell_at(&app, 41, 22).fg == tui_term::WHITE) && (cell_at(&app, ver_pad.wrap_u16(), 23).fg == tui_term::WHITE) && (cell_at(&app, ver_pad.wrap_u16() + 2, 23).fg == tui_term::DARK_GRAY) && (cell_at(&app, 32, 26).fg == tui_term::GRAY));
     check(st, "launch composer: orange rail, muted marker, transparent", (row(&app, 28).starts_with("              │ ›")) && (cell_at(&app, 14, 28).fg == tui_term::BORG_ORANGE) && (cell_at(&app, 14, 29).fg == tui_term::BORG_ORANGE) && (cell_at(&app, 16, 28).fg == tui_term::DARK_GRAY) && (cell_at(&app, 30, 28).bg == tui_term::RESET));
     check(st, "launch mic at the composer's right end", (cell_at(&app, 70, 28).codepoint == 127908) && (cell_at(&app, 70, 28).fg == tui_term::BORG_ORANGE) && bold(cell_at(&app, 70, 28)));
     check(st, "cursor after the marker", app.grid.next.cursor.visible && (app.grid.next.cursor.x == 18) && (app.grid.next.cursor.y == 28));
