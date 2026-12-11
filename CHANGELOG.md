@@ -10,6 +10,9 @@ Git comparison.
 - The `borg capture` session menu always ends with "New session" in the
   default session's workspace; scroll up once from the default to send the
   capture to a fresh session, which opens in a terminal.
+- Images interrupted by a reconnect are requested again instead of staying
+  blank, and Kitty-protocol terminals get raw pixels instead of a re-encoded
+  PNG, which drew each large screenshot about 180 ms slower.
 - Images no longer stop loading in a long-open Borg window: borgd now refills
   each connection's send window as the client consumes data, instead of
   stalling a lane for good after 1 GiB.

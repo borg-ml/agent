@@ -4854,7 +4854,8 @@ pub fn kitty_transmit_escape_px(data: &[u8], cols: u32, rows: u32, cell_w: u32, 
         if rc != ffi_media::BORG_OK {
             return None;
         }
-        rc = ffi_media::borg_img_encode_kitty(fitted, 0, 0, image_id, 1, &mut buf);
+        // Raw RGBA, as the legacy TUI sent: PNG-encoding a fitted screenshot costs ~180 ms.
+        rc = ffi_media::borg_img_encode_kitty(fitted, 0, 0, image_id, 0, &mut buf);
         pw := fitted.width;
         ph := fitted.height;
         ffi_media::borg_img_free(&mut fitted);

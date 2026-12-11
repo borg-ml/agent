@@ -1591,6 +1591,8 @@ impl Tunnel {
             _ => {}
         }
         self.sched.on_consumed(lane, n.val);
+        // Peers do not meter their sends with GrantCredit, so reopen the receive window locally.
+        _ := self.sched.take_grant(lane);
         self.frames_rx += 1;
         self.inbox.push(Inbound { lane: hdr.lane, kind: hdr.kind, stream_id: hdr.stream_id, flags: hdr.flags | key_update, seq: hdr.seq, payload: payload });
     }
