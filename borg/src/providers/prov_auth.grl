@@ -4,8 +4,8 @@
 // serialized OAuth rotation and login storage under v1's lock names, and a secret-free readiness
 // snapshot.
 //
-// Billing invariant: a configured subscription route never falls back to an API key. An expired,
-// exhausted or refresh-pending subscription is an explicit `AuthError`; API-key billing is used
+// Billing invariant: a configured subscription route never falls back to an API key. An expired
+// or refresh-pending subscription is an explicit `AuthError`; API-key billing is used
 // only when it is selected (`*_auth_mode = api-key`) or no subscription login exists at all.
 module prov_auth;
 use json;
@@ -62,7 +62,6 @@ pub fn billing_name(b: Billing) -> &'static str {
 pub enum AuthError {
     NotConfigured(string),
     SubscriptionExpired(string),
-    SubscriptionExhausted(string),
     RefreshRequired(string),
     Invalid(string),
     Io(string),
@@ -79,9 +78,6 @@ impl AuthError {
             },
             SubscriptionExpired(m) => {
                 return "subscription_expired";
-            },
-            SubscriptionExhausted(m) => {
-                return "subscription_exhausted";
             },
             RefreshRequired(m) => {
                 return "refresh_required";
@@ -109,9 +105,6 @@ impl AuthError {
                 return m.text();
             },
             SubscriptionExpired(m) => {
-                return m.text();
-            },
-            SubscriptionExhausted(m) => {
                 return m.text();
             },
             RefreshRequired(m) => {
@@ -1187,12 +1180,6 @@ pub struct ProviderReadiness {
     pub expires_at_ms: u64
 }
 
-struct Exhausted {
-    provider: Provider,
-    authority: string,
-    until_ms: u64
-}
-
 // Valid account name: 1-40 printable ASCII, starts alphanumeric, none of `/\:*?"<>|`, no trailing
 // space or `.`, no double space (contract §0.2).
 pub fn valid_account_name(name: &[u8]) -> bool {
@@ -1520,39 +1507,6 @@ fn key_env(registry: &[u8]) -> &'static str {
     }
 }
 
-// The single key a registry kept before named keys existed, reported as the `default` login.
-fn key_legacy(registry: &[u8]) -> &'static str {
-    match registry {
-        "opencode" => {
-            return "opencode_go_api_key";
-        },
-        "glm" => {
-            return "zai_api_key";
-        },
-        "kimi" => {
-            return "kimi_api_key";
-        },
-        "qwen" => {
-            return "qwen_api_key";
-        },
-        "anthropic_key" => {
-            return "anthropic_api_key";
-        },
-        "openai_key" => {
-            return "openai_api_key";
-        },
-        "mistral_vibe" => {
-            return "mistral_vibe_api_key";
-        },
-        "openrouter" => {
-            return "openrouter_api_key";
-        },
-        _ => {
-            return "vercel_ai_gateway_api_key";
-        }
-    }
-}
-
 fn plan_lane(lane: Lane) -> bool {
     (lane == .Glm) || (lane == .Kimi) || (lane == .Qwen)
 }
@@ -1627,8 +1581,7 @@ pub struct AuthManager {
     pub borg_home: string,
     pub codex_home: string,
     pub data_home: string,
-    store: Store,
-    exhausted: Exhausted[]
+    store: Store
 }
 
 fn is_hex_id(s: &[u8]) -> bool {
@@ -1665,7 +1618,6 @@ impl AuthManager {
             codex_home: codex_home,
             data_home: data_home,
             store: store,
-            exhausted: Exhausted[],
         }
     }
 
@@ -1804,13 +1756,6 @@ impl AuthManager {
         or_default(explicit, self.default_openai_file())
     }
 
-    pub fn note_exhausted(&mut self, provider: Provider, until_ms: u64) {
-        authority := self.authority(provider);
-        self
-            .exhausted
-            .push(Exhausted { provider: provider, authority: authority, until_ms: until_ms });
-    }
-
     fn authority(&self, provider: Provider) -> string {
         match provider {
             .Claude => {
@@ -1823,18 +1768,6 @@ impl AuthManager {
                 return f"{self.data_home}/opencode/auth.json";
             }
         }
-    }
-
-    fn exhausted_until(&self, provider: Provider, authority: &[u8], now: u64) -> u64 {
-        mut until: u64 = 0;
-        for e in &self.exhausted {
-            if (e.provider == provider) && (e.authority == authority) && (e.until_ms > now) {
-                if e.until_ms > until {
-                    until = e.until_ms;
-                }
-            }
-        }
-        until
     }
 
     fn account_name(&self, provider: Provider, authority: &[u8]) -> string {
@@ -1855,7 +1788,7 @@ impl AuthManager {
     }
 
     // The key a registry's turns spend and where it came from: the environment wins, then the
-    // selected named key, then the single legacy key ("" when none).
+    // selected named key (`default` when none is selected); ("", "") when there is none.
     pub fn lane_key(&self, registry: &[u8]) -> (string, string) {
         env_name := key_env(registry);
         from_env := self.env.get(env_name.bytes());
@@ -1863,17 +1796,13 @@ impl AuthManager {
             return (from_env, env_name.text());
         }
         id := registry.text();
-        selected := self.store.get(&f"{id}_account");
-        if selected.len() > 0 {
-            named := self.store.get(&f"{id}_account_{selected}");
-            if named.len() > 0 {
-                return (named, f"credentials.json:{id}_account_{selected}");
-            }
+        mut selected := self.store.get(&f"{id}_account");
+        if selected.len() == 0 {
+            selected = "default".text();
         }
-        legacy := key_legacy(registry);
-        stored := self.store.get(legacy.bytes());
-        if stored.len() > 0 {
-            return (stored, f"credentials.json:{legacy}");
+        named := self.store.get(&f"{id}_account_{selected}");
+        if named.len() > 0 {
+            return (named, f"credentials.json:{id}_account_{selected}");
         }
         ("".text(), "".text())
     }
@@ -1894,16 +1823,6 @@ impl AuthManager {
             expires_at_ms: 0,
             secret: key,
         }
-    }
-
-    fn exhausted_error(&self, provider: Provider, authority: &[u8], now: u64) -> AuthError!() {
-        until := self.exhausted_until(provider, authority, now);
-        if until > 0 {
-            return AuthError::SubscriptionExhausted(
-                f"{provider_name(provider)} subscription quota is exhausted until {until} ms; not falling back to an API key"
-            );
-        }
-        ()
     }
 
     // The credential the next turn bills to. Subscription routes fail explicitly when unusable.
@@ -1929,7 +1848,6 @@ impl AuthManager {
         dir := self.claude_dir();
         match load_claude(&dir) {
             c: ClaudeOAuth => {
-                self.exhausted_error(.Claude, &dir, now)?;
                 c.check(now)?;
                 return Credential {
                     provider: .Claude,
@@ -1971,7 +1889,6 @@ impl AuthManager {
             match load_codex(&file) {
                 auth: CodexAuth => {
                     if auth.has_tokens {
-                        self.exhausted_error(.OpenAI, &file, now)?;
                         auth.check(now)?;
                         return Credential {
                             provider: .OpenAI,
@@ -2129,9 +2046,6 @@ impl AuthManager {
     }
 
     fn account_status(&self, provider: Provider, authority: &[u8], now: u64) -> (string, string) {
-        if self.exhausted_until(provider, authority, now) > 0 {
-            return ("exhausted".text(), "".text());
-        }
         if provider == .Claude {
             match load_claude(authority) {
                 c: ClaudeOAuth => {
@@ -2232,10 +2146,7 @@ impl AuthManager {
     }
 
     fn registry_accounts(&self, registry: &[u8]) -> KeyAccount[] {
-        mut names := self.named_keys(registry);
-        if (names.len() == 0) && (self.store.get(key_legacy(registry).bytes()).len() > 0) {
-            names.push("default".text());
-        }
+        names := self.named_keys(registry);
         mut selected := self.store.get(&f"{registry.text()}_account");
         if selected.len() == 0 {
             selected = "default".text();
@@ -2255,8 +2166,7 @@ impl AuthManager {
         out
     }
 
-    // The named keys of a lane's `kind` logins, sorted, the one turns spend marked active. A
-    // registry that only has its legacy single key reports it as `default`.
+    // The named keys of a lane's `kind` logins, sorted, the one turns spend marked active.
     pub fn key_accounts(&self, lane: Lane, kind: AccountKind) -> KeyAccount[] {
         registry := key_registry(lane, kind);
         if registry.len() == 0 {
@@ -2276,7 +2186,7 @@ impl AuthManager {
     }
 
     // Connects `key` under `name` and selects it, in one locked write. A registry that still has
-    // its legacy single key keeps it as `default`. A subscription key also routes its coding plan.
+    // A subscription key also routes its coding plan.
     pub fn add_key_account(
         &mut self,
         lane: Lane,
@@ -2293,10 +2203,6 @@ impl AuthManager {
             return AuthError::Invalid("the key cannot be empty".text());
         }
         mut sets := prov_types::Header[];
-        legacy := self.store.get(key_legacy(&registry).bytes());
-        if (self.named_keys(&registry).len() == 0) && (legacy.len() > 0) {
-            sets.push(kv(&f"{registry}_account_default", &legacy));
-        }
         sets.push(kv(&f"{registry}_account_{name.text()}", secret));
         sets.push(kv(&f"{registry}_account", name));
         if (kind == .Subscription) && plan_lane(lane) {
@@ -2327,15 +2233,11 @@ impl AuthManager {
                 f"no connected {lane_label(lane)} key named {name.text()}"
             );
         }
-        mut slot := f"{registry}_account_{name.text()}";
-        if self.store.get(&slot).len() == 0 {
-            slot = key_legacy(&registry).text();
-        }
-        self.write_store(&prov_types::Header[kv(&slot, secret)], &string[])
+        self.write_store(&prov_types::Header[kv(&f"{registry}_account_{name.text()}", secret)], &string[])
     }
 
     // Disconnects a login. A removed key that was selected hands the selection to another key (or
-    // clears it); removing the last key also forgets the legacy one. An OAuth login is forgotten
+    // clears it). An OAuth login is forgotten
     // with the directory Borg created for it; the last one is a sign-out the provider's own
     // client does.
     pub fn remove_account(
@@ -2362,9 +2264,6 @@ impl AuthManager {
             mut removes := string[];
             removes.push(f"{registry}_account_{name.text()}");
             removes.push(f"{registry}_account_used_{name.text()}");
-            if (name == "default") || (accounts.len() == 1) {
-                removes.push(key_legacy(registry.bytes()).text());
-            }
             mut sets := prov_types::Header[];
             if accounts[removed].active {
                 if accounts.len() == 1 {
@@ -2681,7 +2580,6 @@ impl AuthManager {
                     mut billing := "none".text();
                     code := e.code();
                     if (code == "subscription_expired")
-                        || (code == "subscription_exhausted")
                         || (code == "refresh_required") {
                         billing = "subscription".text();
                     }
@@ -2730,9 +2628,6 @@ fn status_code(e: &AuthError) -> string {
     match e.code() {
         "subscription_expired" => {
             return "expired".text();
-        },
-        "subscription_exhausted" => {
-            return "exhausted".text();
         },
         "refresh_required" => {
             return "refresh-required".text();

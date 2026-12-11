@@ -1875,7 +1875,7 @@ fn read_u32_le(data: &[u8], at: &mut u64) -> u32? {
 }
 
 // Atomically persists a composer draft together with any image/paste attachments and markers.
-// Plain-text drafts with no attachments are written as plain UTF-8 for backward compatibility.
+// A draft without attachments or markers is plain UTF-8; anything else is a bundle.
 pub fn save_draft_bundle(dir: &[u8], key: &[u8], b: &DraftBundle) -> bool {
     if (b.text.len() == 0) && (b.attachments.len() == 0) {
         clear_draft(dir, key);
@@ -1920,7 +1920,7 @@ pub fn save_draft_bundle(dir: &[u8], key: &[u8], b: &DraftBundle) -> bool {
     return true;
 }
 
-// Loads a persisted draft bundle (or a legacy plain-text `.draft` file).
+// Loads a persisted draft: a bundle, or plain UTF-8 text.
 pub fn load_draft_bundle(dir: &[u8], key: &[u8]) -> DraftBundle? {
     data := fs::read(&draft_path(dir, key)) ?? return None;
     if data.len() == 0 {

@@ -51,7 +51,6 @@ Usage:
       --workspace DIR            default session working directory
       --no-local-provision       do not create the local device credentials
       --no-self-update           do not re-exec when the borgd binary is replaced while idle
-      --no-auto-update           do not run `borg update` in the background every 6 hours
       --no-warm-acp              do not pre-warm agy acp in the background on startup
   borgd pair [--socket PATH] [--relay URL] [--ttl-secs N] [--json]
                                  a single-use pairing URI and its QR code
@@ -71,7 +70,6 @@ struct Cli {
     cfg: rt_daemon::DaemonConfig,
     json: bool,
     no_self_update: bool,
-    no_auto_update: bool,
     no_warm_acp: bool,
     relay: string,
     ttl: u64,
@@ -79,7 +77,7 @@ struct Cli {
 }
 
 fn parse(args: &string[]) -> Cli {
-    mut cli := Cli { command: "start".to_string(), cfg: rt_daemon::default_config(), json: false, no_self_update: false, no_auto_update: false, no_warm_acp: false, relay: "".to_string(), ttl: 0, error: "".to_string() };
+    mut cli := Cli { command: "start".to_string(), cfg: rt_daemon::default_config(), json: false, no_self_update: false, no_warm_acp: false, relay: "".to_string(), ttl: 0, error: "".to_string() };
     mut i: u64 = 0;
     if (args.len() > 0) && !args[0].starts_with("-") {
         cli.command = args[0].bytes().text();
@@ -141,8 +139,6 @@ fn parse(args: &string[]) -> Cli {
             cli.cfg.no_local_provision = true;
         } else if a == "--no-self-update" {
             cli.no_self_update = true;
-        } else if a == "--no-auto-update" {
-            cli.no_auto_update = true;
         } else if a == "--no-warm-acp" {
             cli.no_warm_acp = true;
         } else if (a == "--help") || (a == "-h") {
@@ -269,9 +265,7 @@ fn start(given: Cli, raw_argv: &string[]) -> u64 {
                 cli.cfg.self_update_no_debounce = true;
             }
         }
-        if !cli.no_auto_update && !env_disabled(b"BORG_NO_AUTO_UPDATE") {
-            cli.cfg.auto_update_borg = installed_borg_beside(cli.cfg.self_update_path.bytes());
-        }
+        cli.cfg.auto_update_borg = installed_borg_beside(cli.cfg.self_update_path.bytes());
     }
     sigfd := install_signals();
     mut d := match rt_daemon::Daemon::start(cli.cfg) {

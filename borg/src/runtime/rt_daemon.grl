@@ -426,7 +426,7 @@ pub struct DaemonConfig {
     // set `self_update_no_debounce = true` in tests for immediate handoff).
     pub self_update_debounce_ms: u64,
     pub self_update_no_debounce: bool,
-    // Installed `<prefix>/bin/borg` run as `borg update` in the background ("" = no auto-update).
+    // Installed `<prefix>/bin/borg` run as `borg update` per `[updates]` ("" = not installed).
     pub auto_update_borg: string,
     // Pre-warm an idle `agy acp` process asynchronously on startup/connect for minimal Gemini TTFT.
     pub warm_acp: bool,
@@ -1296,7 +1296,6 @@ const ACP_STAGE_MODEL: u8 = 6;
 const ACP_STAGE_PROMPTED: u8 = 7;
 
 const AUTO_UPDATE_FIRST_MS: u64 = 60000;
-const AUTO_UPDATE_INTERVAL_MS: u64 = 21600000;
 
 // Child process undergoing non-blocking SIGTERM -> SIGKILL reaping on the event loop.
 struct ReapingProc {
@@ -4138,8 +4137,9 @@ impl Daemon {
         true
     }
 
-    // Runs `borg update` a minute after start and then every 6 hours. It installs a newer verified
-    // release beside this binary, which the idle self-update below then adopts.
+    // Runs `borg update` a minute after start and then every `[updates] check_interval_hours`
+    // (`auto_install = false` turns it off). It installs a newer verified release beside this
+    // binary, which the idle self-update below then adopts.
     fn step_auto_update(&mut self) {
         if self.auto_update.len() > 0 {
             (done, _, _) := tool_builtins::try_wait(&self.auto_update[0]);
@@ -4148,10 +4148,10 @@ impl Daemon {
             }
             return;
         }
-        if (self.cfg.auto_update_borg.len() == 0) || self.stopping || (mono_ms() < self.auto_update_next_ms) {
+        if (self.cfg.auto_update_borg.len() == 0) || !self.settings.updates.auto_install || self.stopping || (mono_ms() < self.auto_update_next_ms) {
             return;
         }
-        self.auto_update_next_ms = mono_ms() + AUTO_UPDATE_INTERVAL_MS;
+        self.auto_update_next_ms = mono_ms() + (self.settings.updates.check_interval_hours.max(1) * 3600000);
         spec := tool_cua::SpawnSpec {
             argv: string[self.cfg.auto_update_borg.bytes().text(), "update".to_string()],
             env: string[],

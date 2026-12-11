@@ -795,18 +795,6 @@ fn auth_suite(t: &mut Suite, url: &[u8]) {
         "billing: expired ChatGPT needs refresh"
     );
     put_file(&codex_file, &codex_doc(now / 1000 + 3600, "acct-1"));
-    m.note_exhausted(.OpenAI, now + 60000);
-    t.eq(
-        &code_of(m.resolve(.OpenAI, now)),
-        "subscription_exhausted",
-        "billing: no OpenAI API-key fallback"
-    );
-    exhausted := prov_auth::render_status(&m.readiness(now));
-    t.check(
-        exhausted.contains("openai: exhausted via subscription"),
-        "billing: readiness shows exhaustion"
-    );
-
     // A rejected refresh (mock /token answers 400) is explicit and leaves the login untouched.
     put_file(&claude_file, &claude_doc("sk-ant-oat-SECRET", "rt-claude-SECRET", now - 1000));
     before := read(&claude_file);

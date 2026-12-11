@@ -5,6 +5,14 @@ Git comparison.
 
 ## Unreleased (since 0.25.10)
 
+- API keys live only as named logins: the single pre-login key slots
+  (`anthropic_api_key`, `opencode_go_api_key`, ...) are no longer read; a lane
+  with no selected login spends its `default` key.
+
+- Background updates follow `[updates]` in agent.toml: every
+  `check_interval_hours` (24 by default), off with `auto_install = false`.
+  `borgd --no-auto-update` and `BORG_NO_AUTO_UPDATE` are gone.
+
 - One config file: borgd and `borg capture` read only
   `~/.config/borg/v2/agent.toml`. borgd no longer layers the Borg v1
   `editor.toml` underneath it or accepts `config.toml`, and capture reads its

@@ -486,19 +486,19 @@ fn lanes_suite(t: &mut Suite) {
     home := scratch_home("lanes");
     prov_auth::write_secret_file(
         &f"{home}/.borg/credentials.json",
-        "{\"opencode_go_api_key\":\"sk-legacy\"}"
+        "{\"opencode_account_default\":\"sk-first\"}"
     )!;
     mut m := prov_auth::AuthManager::load(env_for(&home))!;
     t.eq(
         &names(&m.key_accounts(.OpenCode, .Subscription)),
         "default*",
-        "keys: legacy key is the default login"
+        "keys: an unselected default key is the active login"
     );
     m.add_key_account(.OpenCode, .Subscription, "work", "sk-work")!;
     t.eq(
         &names(&m.key_accounts(.OpenCode, .Subscription)),
         "default,work*",
-        "keys: adding adopts the legacy key"
+        "keys: adding selects the new key"
     );
     t.eq(
         &m.resolve(.OpenCodeGo, prov_auth::now_ms())!.expose_secret(),
@@ -506,9 +506,9 @@ fn lanes_suite(t: &mut Suite) {
         "keys: turns spend the selected key"
     );
     m.switch_account(.OpenCode, .Subscription, "default", prov_auth::now_ms())!;
-    t.eq(&m.lane_key("opencode").0, "sk-legacy", "keys: switching selects another key");
-    m.replace_key_account(.OpenCode, .Subscription, "default", "sk-legacy-2")!;
-    t.eq(&m.lane_key("opencode").0, "sk-legacy-2", "keys: replace keeps the selection");
+    t.eq(&m.lane_key("opencode").0, "sk-first", "keys: switching selects another key");
+    m.replace_key_account(.OpenCode, .Subscription, "default", "sk-first-2")!;
+    t.eq(&m.lane_key("opencode").0, "sk-first-2", "keys: replace keeps the selection");
     m.remove_account(.OpenCode, .Subscription, "default", 0)!;
     t.eq(
         &names(&m.key_accounts(.OpenCode, .Subscription)),

@@ -25,9 +25,9 @@ Borg Agent is a local-first coding agent built in **Grail `0.4.0`** with a nativ
 Run `borg update` to download and verify the latest GitHub release for your
 platform and update the installation containing the running `borg` command.
 The local daemon also runs it in the background a minute after it starts and
-every 6 hours when it is installed as `<prefix>/bin/borgd` beside
-`<prefix>/bin/borg`; pass `borgd --no-auto-update` or set
-`BORG_NO_AUTO_UPDATE=1` to turn that off. The local daemon adopts the
+then every `[updates] check_interval_hours` (24 by default) when it is installed
+as `<prefix>/bin/borgd` beside `<prefix>/bin/borg`; `[updates] auto_install =
+false` turns that off. The local daemon adopts the
 replacement when idle. `borg update --check` only
 reports availability; `borg update --force` asks the local daemon to hand off a
 pending update immediately and may interrupt active work. It does not reinstall
