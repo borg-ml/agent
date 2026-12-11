@@ -26,29 +26,26 @@ pub const PENDING_TTL_MS: u64 = 3000;
 // No option selected, no lane page open.
 pub const NONE: u64 = 18446744073709551615;
 const WELCOME_SIGN_IN: string = "Welcome to Borg. Sign in to any provider to start.";
-const DEFAULT_HELPER_MODEL: string = "gpt-6-luna@low";
 
 // ---- sections ----
 
-pub const SECTIONS: u64 = 10;
+pub const SECTIONS: u64 = 9;
 pub const SECTION_AGENT: u64 = 0;
-pub const SECTION_HELPERS: u64 = 1;
-pub const SECTION_PROVIDERS: u64 = 2;
-pub const SECTION_MODELS: u64 = 3;
-pub const SECTION_TRANSCRIPT: u64 = 4;
-pub const SECTION_NAMES: u64 = 5;
-pub const SECTION_APPEARANCE: u64 = 6;
-pub const SECTION_NOTIFICATIONS: u64 = 7;
-pub const SECTION_CAPTURE: u64 = 8;
-pub const SECTION_SYSTEM: u64 = 9;
+pub const SECTION_PROVIDERS: u64 = 1;
+pub const SECTION_MODELS: u64 = 2;
+pub const SECTION_TRANSCRIPT: u64 = 3;
+pub const SECTION_NAMES: u64 = 4;
+pub const SECTION_APPEARANCE: u64 = 5;
+pub const SECTION_NOTIFICATIONS: u64 = 6;
+pub const SECTION_CAPTURE: u64 = 7;
+pub const SECTION_SYSTEM: u64 = 8;
 
 pub fn section_label(section: u64) -> &'static str {
     if section == SECTION_AGENT { return "Agent"; }
-    if section == SECTION_HELPERS { return "Helper models"; }
     if section == SECTION_PROVIDERS { return "Providers"; }
     if section == SECTION_MODELS { return "Models"; }
     if section == SECTION_TRANSCRIPT { return "Transcript"; }
-    if section == SECTION_NAMES { return "Names & colours"; }
+    if section == SECTION_NAMES { return "Names"; }
     if section == SECTION_APPEARANCE { return "Appearance"; }
     if section == SECTION_NOTIFICATIONS { return "Notifications"; }
     if section == SECTION_CAPTURE { return "Capture"; }
@@ -57,7 +54,6 @@ pub fn section_label(section: u64) -> &'static str {
 
 fn section_summary(section: u64) -> &'static str {
     if section == SECTION_AGENT { return "Model, reasoning and how Borg works"; }
-    if section == SECTION_HELPERS { return "Models that write commit messages and thread titles"; }
     if section == SECTION_PROVIDERS { return "Logins, API keys, quota and custom endpoints"; }
     if section == SECTION_MODELS { return "Pinned models and the fallback chain"; }
     if section == SECTION_TRANSCRIPT { return "What the conversation shows"; }
@@ -65,7 +61,7 @@ fn section_summary(section: u64) -> &'static str {
     if section == SECTION_APPEARANCE { return "Language, cursor, icons and motion"; }
     if section == SECTION_NOTIFICATIONS { return "How Borg tells you it is done"; }
     if section == SECTION_CAPTURE { return "Screenshot, multi-frame burst, voice note and context hooks"; }
-    return "Your machine, clipboard, servers, pairing and imports";
+    return "Your machine, clipboard, servers and pairing";
 }
 
 // ---- providers with logins ("lanes") ----
@@ -268,14 +264,6 @@ fn empty_model() -> CustomModel {
     return CustomModel { id: u8[], name: u8[], context_window: 0, max_output: 0, cache_ttl: 0, body: u8[], variants: u8[] };
 }
 
-// A background helper's route (`MODEL@EFFORT` or `PROVIDER::MODEL@EFFORT`) and the reasoning
-// levels its model offers.
-pub struct HelperModelView {
-    pub spec: u8[],
-    pub efforts: u8[][],
-    pub effort_optional: bool
-}
-
 pub struct CaptureValues {
     pub target_workspace: u8[],
     // 0 auto, 1 still, 2 multi-frame.
@@ -316,10 +304,6 @@ pub struct SettingsValues {
     // Index into the reply languages.
     pub response_language: u64,
     pub steer_active: bool,
-    pub commit: HelperModelView,
-    pub title: HelperModelView,
-    // 0 off, 1 same provider, 2 all providers.
-    pub thread_titles: u64,
     // Indexed by lane (`LANE_*`).
     pub lanes: LaneView[],
     // The one sign-in that may run.
@@ -336,12 +320,9 @@ pub struct SettingsValues {
     pub auto_expand_thinking: bool,
     pub tool_click_inline: bool,
     pub action_descriptors: bool,
-    pub wrap_action_rows: bool,
     pub show_done_at: bool,
     pub user_label: u8[],
     pub assistant_label: u8[],
-    // `#rrggbb`: user label, user message, assistant label, assistant message.
-    pub colours: u8[][],
     pub ui_language: u64,
     // 0 underline, 1 bar, 2 block.
     pub cursor: u64,
@@ -394,9 +375,6 @@ impl SettingsValues {
             access: 0,
             response_language: 0,
             steer_active: true,
-            commit: HelperModelView { spec: u8[], efforts: u8[][], effort_optional: false },
-            title: HelperModelView { spec: u8[], efforts: u8[][], effort_optional: false },
-            thread_titles: 1,
             lanes: empty_lanes(),
             sign_in: tui_signin::SignIn::idle(),
             custom_providers: CustomProvider[],
@@ -409,11 +387,9 @@ impl SettingsValues {
             auto_expand_thinking: false,
             tool_click_inline: false,
             action_descriptors: true,
-            wrap_action_rows: false,
             show_done_at: false,
             user_label: "user".bytes().copy(),
             assistant_label: "borg".bytes().copy(),
-            colours: ["#4aa3ff".bytes().copy(), "#c6e4ff".bytes().copy(), "#ff8e24".bytes().copy(), "#ffffff".bytes().copy()],
             ui_language: 0,
             cursor: 0,
             icons: .Unicode,
@@ -511,13 +487,6 @@ pub enum SettingId {
     FallbackNew,
     FallbackAdd,
     Model,
-    CommitModel,
-    CustomCommitModel,
-    CommitEffort,
-    ThreadTitles,
-    TitleModel,
-    CustomTitleModel,
-    TitleEffort,
     StreamingRefreshRate,
     HorizontalMargin,
     ComposerHeight,
@@ -535,15 +504,10 @@ pub enum SettingId {
     Thinking,
     ToolClick,
     ActionDescriptors,
-    WrapActionRows,
     CompletionTimes,
     UiLanguage,
     UserLabel,
     AssistantLabel,
-    UserLabelColour,
-    UserMessageColour,
-    AssistantLabelColour,
-    AssistantMessageColour,
     Cursor,
     Icons,
     Animations,
@@ -584,8 +548,6 @@ pub enum Control {
     Choice(Choice),
     Text(u8[]),
     Secret(u8[]),
-    // A `#rrggbb` value, drawn with a live swatch.
-    Colour(u8[]),
     Action(u8[])
 }
 
@@ -600,11 +562,6 @@ pub struct SettingRow {
 
 // ---- what the host must do ----
 
-pub enum HelperKind: u8 {
-    Commit = 0,
-    Title = 1
-}
-
 pub enum Speed: u8 {
     Standard = 0,
     Fast = 1,
@@ -615,11 +572,6 @@ pub enum Access: u8 {
     FullAccess = 0,
     Auto = 1,
     Manual = 2
-}
-
-pub struct HelperChange {
-    pub kind: HelperKind,
-    pub value: u8[]
 }
 
 // A login on a lane (`lane_id(lane)` is its credential-store id).
@@ -675,7 +627,6 @@ pub enum SettingsAction {
     // Show a confirmation or error in the notice bar.
     Notice(u8[]),
     OpenModelPicker,
-    OpenHelperModelPicker(HelperKind),
     OpenDictation,
     // Bring the running sign-in's view back.
     OpenSignIn,
@@ -684,8 +635,6 @@ pub enum SettingsAction {
     SetEffort(u8[]),
     SetSpeed(Speed),
     SetAccess(Access),
-    SetHelperModel(HelperChange),
-    SetHelperEffort(HelperChange),
     ConnectAccount(Connect),
     SwitchAccount(LoginRef),
     AddKeyAccount(KeyLogin),
@@ -1221,71 +1170,6 @@ fn alert_value(index: u64) -> &'static str {
     return if index == 0 { "off" } else if index == 2 { "always" } else { "unfocused" };
 }
 
-// A helper route split into model and effort; a blank effort takes `low` when offered, else the
-// first level other than `none`.
-struct HelperRoute {
-    model: u8[],
-    effort: u8[]
-}
-
-fn helper_route(spec: &[u8], efforts: &u8[][]) -> HelperRoute {
-    mut s := spec.trim().copy();
-    if s.len() == 0 {
-        s = txt(DEFAULT_HELPER_MODEL);
-    }
-    mut model := s.copy();
-    mut effort := u8[];
-    mut at := s.len();
-    while at > 0 {
-        at -= 1;
-        if s[at] == 64 {
-            model = s[0..at].trim().copy();
-            effort = s[at + 1..s.len()].trim().copy();
-            break;
-        }
-    }
-    if effort.len() == 0 {
-        if position(efforts, "low") != NONE {
-            effort = txt("low");
-        } else {
-            for e in efforts {
-                if e != "none" {
-                    effort = e.copy();
-                    break;
-                }
-            }
-        }
-    }
-    return HelperRoute { model: model, effort: effort };
-}
-
-fn route_label(r: &HelperRoute) -> u8[] {
-    if r.effort.len() == 0 {
-        return r.model.copy();
-    }
-    return cat(&[&r.model, "@".bytes(), &r.effort]);
-}
-
-// Helper routes must be model-only: no external agent loop (Grok, Muse, OpenCode's own CLI).
-fn model_only(model: &[u8]) -> bool {
-    mut provider := u8[];
-    mut id := model.copy();
-    match model.find("::") {
-        Some(at) => {
-            provider = model[0..at].copy();
-            id = model[at + 2..model.len()].copy();
-        },
-        None => {}
-    }
-    if (id.len() == 0) || (provider == "grok") || (provider == "muse") {
-        return false;
-    }
-    if id.starts_with("grok") || id.starts_with("muse") {
-        return false;
-    }
-    return !id.starts_with("opencode/");
-}
-
 fn efforts_choice(efforts: &u8[][], current: &[u8], optional: bool) -> Control {
     mut disabled := bool[];
     for e in efforts {
@@ -1300,39 +1184,6 @@ fn either(cond: bool, a: &'static str, b: &'static str) -> &'static str {
 
 fn pick(cond: bool, a: &[u8], b: &[u8]) -> u8[] {
     return if cond { a.copy() } else { b.copy() };
-}
-
-fn colour_id(k: u64) -> SettingId {
-    if k == 0 { return .UserLabelColour; }
-    if k == 1 { return .UserMessageColour; }
-    if k == 2 { return .AssistantLabelColour; }
-    return .AssistantMessageColour;
-}
-
-fn colour_key(id: SettingId) -> &'static str {
-    match id {
-        .UserLabelColour => { return "user_label_color"; },
-        .UserMessageColour => { return "user_message_color"; },
-        .AssistantLabelColour => { return "assistant_label_color"; },
-        _ => { return "assistant_message_color"; }
-    }
-}
-
-fn helper_rows(kind: HelperKind, view: &HelperModelView, out: &mut SettingRow[]) {
-    commit := kind == .Commit;
-    purpose := if commit { "click-to-commit messages" } else { "thread titles" };
-    r := helper_route(&view.spec, &view.efforts);
-    out.push(row(if commit { SettingId::CommitModel } else { SettingId::TitleModel }, SECTION_HELPERS, if commit { "Commit model" } else { "Title model" },
-        &cat(&["The model that writes ".bytes(), purpose.bytes(), ", independent of chat. Search every supported model and configured provider.".bytes()]),
-        action(&r.model)));
-    out.push(row(if commit { SettingId::CustomCommitModel } else { SettingId::CustomTitleModel }, SECTION_HELPERS, if commit { "Commit model route" } else { "Title model route" },
-        &cat(&["Type any model-only route for ".bytes(), purpose.bytes(), ": MODEL@EFFORT or PROVIDER::MODEL@EFFORT (for example open_router::vendor/model). External agent-loop routes cannot run in the background.".bytes()]),
-        .Text(route_label(&r))));
-    mut effort := row(if commit { SettingId::CommitEffort } else { SettingId::TitleEffort }, SECTION_HELPERS, if commit { "Commit reasoning" } else { "Title reasoning" },
-        &cat(&["How much the model reasons for ".bytes(), purpose.bytes(), ". Does not change chat reasoning.".bytes()]),
-        efforts_choice(&view.efforts, &r.effort, view.effort_optional));
-    effort.enabled = view.efforts.len() != 0;
-    out.push(effort);
 }
 
 // Every row outside the Providers pages, in display order (search results keep this order).
@@ -1378,22 +1229,10 @@ fn setting_rows(v: &SettingsValues) -> SettingRow[] {
     rows.push(row(.Thinking, SECTION_TRANSCRIPT, "Show thinking", "Keep the model's reasoning expanded while it streams.", toggle(v.auto_expand_thinking)));
     rows.push(row(.ToolClick, SECTION_TRANSCRIPT, "Clicking a tool", "Open a tool's details fullscreen, or expand them where they are.", choice(&["Fullscreen", "In place"], if v.tool_click_inline { 1 } else { 0 })));
     rows.push(row(.ActionDescriptors, SECTION_TRANSCRIPT, "Action summaries", "Show the short line Borg writes before each tool call.", toggle(v.action_descriptors)));
-    rows.push(row(.WrapActionRows, SECTION_TRANSCRIPT, "Wrap long actions", "Let long action rows wrap onto more lines instead of being cut off.", toggle(v.wrap_action_rows)));
     rows.push(row(.CompletionTimes, SECTION_TRANSCRIPT, "Completion times", "Show when each group of actions finished.", toggle(v.show_done_at)));
     rows.push(row(.UiLanguage, SECTION_APPEARANCE, "Interface language", "The language of menus, hints and labels.", choice_of(ui_languages(), v.ui_language)));
     rows.push(row(.UserLabel, SECTION_NAMES, "Your name", "The name shown above your messages.", .Text(v.user_label.copy())));
     rows.push(row(.AssistantLabel, SECTION_NAMES, "Borg's name", "The name shown above Borg's replies.", .Text(v.assistant_label.copy())));
-    colour_labels := ["Your name colour", "Your message colour", "Borg's name colour", "Borg's message colour"];
-    colour_hints := [
-        "Colour of your name. Type a hex colour such as #4aa3ff.",
-        "Colour of your message text. Type a hex colour such as #ffffff.",
-        "Colour of Borg's name. Type a hex colour such as #ff8e24.",
-        "Colour of Borg's reply text. Type a hex colour such as #ffffff."
-    ];
-    for k in 4 {
-        hex := if k < v.colours.len() { v.colours[k].copy() } else { u8[] };
-        rows.push(row(colour_id(k), SECTION_NAMES, colour_labels[k].bytes(), colour_hints[k].bytes(), .Colour(hex)));
-    }
     rows.push(row(.Cursor, SECTION_APPEARANCE, "Cursor", "The shape of the text cursor in the message box.", choice(&["Underline", "Bar", "Block"], v.cursor)));
     rows.push(row(.Icons, SECTION_APPEARANCE, "Icons", "Pick the set that draws correctly in your terminal font. Used for the microphone, settings and search icons.",
         choice_of([tui_state::IconStyle::NerdFont.preview(), tui_state::IconStyle::Unicode.preview()], if v.icons == .Unicode { 1 } else { 0 })));
@@ -1432,9 +1271,6 @@ fn setting_rows(v: &SettingsValues) -> SettingRow[] {
     rows.push(row(.CaptureScreenshotDir, SECTION_CAPTURE, "Screenshot directory", "Where `borg capture` saves screenshots and multi-frame bursts (blank = default Screenshots dir).", .Text(c.screenshot_dir.copy())));
     rows.push(row(.CaptureContextFile, SECTION_CAPTURE, "Context state file", "Optional live JSON/text file (e.g. game camera/coords/FPS) attached to captures; blank also checks <workspace>/.borg/capture-context.json.", .Text(c.context_file.copy())));
     rows.push(row(.CaptureContextCommand, SECTION_CAPTURE, "Context hook command", "Optional shell command whose stdout is attached as structured capture context.", .Text(c.context_command.copy())));
-    helper_rows(.Commit, &v.commit, &mut rows);
-    rows.push(row(.ThreadTitles, SECTION_HELPERS, "Thread titles", "Which new threads send their first message to the title model. \"Same provider\" only titles threads already running on that model's provider.", choice(&["Off", "Same provider", "All providers"], v.thread_titles)));
-    helper_rows(.Title, &v.title, &mut rows);
     return rows;
 }
 
@@ -2311,9 +2147,6 @@ impl SettingsScreen {
             .Access => { return Some(.SetAccess(if index == 0 { Access::FullAccess } else if index == 1 { Access::Auto } else { Access::Manual })); },
             .ResponseLanguage => { return Some(config("response_language", response_language_code(index).bytes())); },
             .ActiveMessages => { return Some(config_bool("steer_active", index == 0)); },
-            .CommitEffort => { return Some(.SetHelperEffort(HelperChange { kind: .Commit, value: option })); },
-            .TitleEffort => { return Some(.SetHelperEffort(HelperChange { kind: .Title, value: option })); },
-            .ThreadTitles => { return Some(config("thread_titles", if index == 0 { "off" } else if index == 2 { "all_providers" } else { "same_provider" })); },
             .LaneStrategy(lane) => { return Some(.SetAccountStrategy(StrategyChange { lane: lane, strategy: index })); },
             .Streaming => { return Some(config("response_streaming", if on { "token" } else { "paragraph" })); },
             .EditDiffs => { return Some(config("diff_expansion", if index == 0 { "expanded" } else if index == 1 { "collapsed" } else { "until_next_action" })); },
@@ -2321,7 +2154,6 @@ impl SettingsScreen {
             .Thinking => { return Some(config_bool("auto_expand_thinking", on)); },
             .ToolClick => { return Some(config("tool_click", if on { "inline" } else { "fullscreen" })); },
             .ActionDescriptors => { return Some(config_bool("action_descriptors", on)); },
-            .WrapActionRows => { return Some(config_bool("wrap_action_rows", on)); },
             .CompletionTimes => { return Some(config_bool("show_action_done_at", on)); },
             .UiLanguage => { return Some(config("ui_language", ui_language_code(index).bytes())); },
             .Cursor => { return Some(config("composer_cursor", if index == 0 { "underline" } else if index == 1 { "bar" } else { "block" })); },
@@ -2723,11 +2555,8 @@ impl SettingsScreen {
                 }
             },
             .Text(value) => { self.start_edit(r.id, value); },
-            .Colour(value) => { self.start_edit(r.id, value); },
             .Action(_) => {
                 match r.id {
-                    .CommitModel => { out.push(.OpenHelperModelPicker(.Commit)); },
-                    .TitleModel => { out.push(.OpenHelperModelPicker(.Title)); },
                     .Dictation => { out.push(.OpenDictation); },
                     .Model => { out.push(.OpenModelPicker); },
                     .LanguageServers => { out.push(.RunCommand(txt("/lsp"))); },
@@ -2921,16 +2750,6 @@ impl SettingsScreen {
                 self.lane_names[lane] = value;
                 self.error.clear();
             },
-            .CustomCommitModel | .CustomTitleModel => {
-                r := helper_route(&value, &u8[][]);
-                if (value.len() == 0) || !model_only(&r.model) {
-                    self.fail_edit(id, "Use a model-only route, not an external agent loop.", &value);
-                    return;
-                }
-                self.error.clear();
-                kind := if id == SettingId::CustomCommitModel { HelperKind::Commit } else { HelperKind::Title };
-                out.push(.SetHelperModel(HelperChange { kind: kind, value: route_label(&r) }));
-            },
             .HorizontalMargin => { self.number_edit(id, &value, 0, 40, "horizontal_margin", out); },
             .ComposerHeight => { self.number_edit(id, &value, 3, 30, "composer_max_height", out); },
             .RecentDirectories => { self.number_edit(id, &value, 0, 20, "recent_directory_limit", out); },
@@ -2946,16 +2765,8 @@ impl SettingsScreen {
                     return;
                 }
                 self.error.clear();
-                out.push(config(if id == SettingId::UserLabel { "user_label" } else { "assistant_label" }, &value));
-            },
-            .UserLabelColour | .UserMessageColour | .AssistantLabelColour | .AssistantMessageColour => {
-                hex := if value.starts_with("#") { value.copy() } else { cat(&["#".bytes(), &value]) };
-                if tui_term::parse_hex_color(&hex).is_none() {
-                    self.fail_edit(id, "Use a hex colour such as #4aa3ff.", &value);
-                    return;
-                }
-                self.error.clear();
-                out.push(config(colour_key(id), &lower(&hex)));
+                key := if id == SettingId::UserLabel { "user_label" } else { "assistant_label" };
+                out.push(config(key, &value));
             },
             _ => {}
         }
@@ -3544,16 +3355,11 @@ impl SettingsScreen {
             },
             _ => {}
         }
-        // Text, Colour and Secret fields.
+        // Text and Secret fields.
         mut value := u8[];
         mut secret := false;
-        mut swatch := false;
         match &r.control {
             .Text(v) => { value = v.copy(); },
-            .Colour(v) => {
-                value = v.copy();
-                swatch = true;
-            },
             .Secret(v) => {
                 value = v.copy();
                 secret = true;
@@ -3568,24 +3374,13 @@ impl SettingsScreen {
             value.copy()
         };
         typed := if secret { masked(self.edit.char_count()) } else { self.edit.copy() };
-        // While a colour is typed, the swatch previews it once it parses.
-        mut colour := tui_term::parse_hex_color(&value) ?? tui_term::WHITE;
-        if swatch && editing {
-            hex := if self.edit.starts_with("#") { self.edit.copy() } else { cat(&["#".bytes(), &self.edit]) };
-            colour = tui_term::parse_hex_color(&hex) ?? colour;
-        }
         (text, style) := if editing {
             (cat(&[" ".bytes(), &typed, " ".bytes()]), st(tui_term::WHITE, tui_term::SETTINGS_SEGMENT_HOVER, 0))
         } else {
             (cat(&[" ".bytes(), &shown, " ✎ ".bytes()]), segment_style(enabled, false, hov(hovered, Target::Value(index))))
         };
         field_w := tui_term::text_width(&text).max(16).u16();
-        swatch_w: u16 = if swatch { 3 } else { 0 };
-        start := (right.max(field_w + swatch_w) - (field_w + swatch_w)).max(left);
-        if swatch {
-            put(grid, start, y, right, "██ ", tui_term::fg(colour));
-        }
-        field_x := start + swatch_w;
+        field_x := (right.max(field_w) - field_w).max(left);
         field_w2 := right.max(field_x) - field_x;
         grid.fill(field_x, y, field_w2, 1, style);
         put(grid, field_x, y, right, &text, style);

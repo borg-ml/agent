@@ -2047,6 +2047,16 @@ pub fn refresh_openai(
 }
 
 // Refresh calls are bounded well inside Claude Code's 60 s stale-lock window.
+// Refreshes a subscription token now, whatever its expiry: the provider rejected one that should
+// still be valid (revoked or rotated). Same locking and sibling adoption as the expiry refresh.
+pub fn force_refresh(auth: &prov_auth::AuthManager, provider: prov_auth::Provider, token_base: &[u8], now: u64) -> prov_auth::AuthError!() {
+    limits := refresh_limits();
+    if provider == .Claude {
+        return refresh_claude(auth, &rebase_url(claude_token_url().bytes(), token_base), &limits, now);
+    }
+    refresh_openai(auth, &rebase_url(openai_token_url().bytes(), token_base), &limits, now)
+}
+
 fn refresh_limits() -> Limits {
     mut l := default_limits();
     l.connect_timeout_ms = 10000;
@@ -2091,7 +2101,7 @@ fn put_word(out: &mut u8[], v: u64) {
     }
 }
 
-fn find_program(name: &[u8]) -> string {
+pub fn find_program(name: &[u8]) -> string {
     if name.contains("/") {
         return name.text();
     }

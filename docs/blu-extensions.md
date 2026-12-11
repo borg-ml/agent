@@ -81,26 +81,11 @@ replaces an earlier one.
 
 ## Extension API v1
 
-An extension can expose declarative registrations alongside its workflows:
+An extension can expose tools backed by its workflows:
 
 ```toml
 [api]
 version = 1
-
-[api.keybindings]
-send = ["ctrl+enter"]
-
-[api.aliases]
-ship = "/fast on"
-
-[api.transforms.concise]
-append_system_prompt = "Prefer concise release notes."
-append_context = "Keep the release checklist in view."
-
-[api.hooks.after_turn]
-event = "turn_completed"
-workflow = "review"
-effect = "idempotent"
 
 [api.tools.review]
 workflow = "review"
@@ -108,9 +93,6 @@ description = "Run the durable review workflow"
 input_schema = { type = "object" }
 effect = "at_most_once"
 
-[api.commands.review]
-workflow = "review"
-description = "Run the durable review command"
 ```
 
 Each `[api.tools.<name>]` entry of an active package is registered as
@@ -118,12 +100,6 @@ Each `[api.tools.<name>]` entry of an active package is registered as
 `{ type = "object" }`). Its `effect` selects the approval class: `pure` is
 gated like a read-only tool, `idempotent` (the default) like a workspace write,
 and `at_most_once` like process execution.
-
-borgd validates keybindings, aliases (which must target slash commands),
-transforms, hooks, and commands, but nothing applies them: they do not change
-the TUI, the prompt, or the slash commands. The accepted hook events are
-`turn_started`, `turn_completed`, `tool_execute_before`, `tool_execute_after`,
-`command_execute_before`, `command_execute_after`, and `before_compaction`.
 
 ## Inspecting extensions
 

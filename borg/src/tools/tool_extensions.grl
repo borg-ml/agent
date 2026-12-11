@@ -736,7 +736,6 @@ pub const MANIFEST_VERSION: i64 = 1;
 pub const MAX_REGISTRATIONS: u64 = 256;
 pub const MAX_NAME_BYTES: u64 = 128;
 pub const MAX_DESCRIPTION_BYTES: u64 = 4096;
-pub const MAX_TRANSFORM_BYTES: u64 = 16384;
 pub const MAX_WORKFLOW_BYTES: u64 = 262144;
 
 // Ordered: a package may not request more access than policy allows.
@@ -804,26 +803,6 @@ pub struct NativeLibrary {
     pub abi_version: i64
 }
 
-pub struct Keybinding {
-    pub action: string,
-    pub chords: string[]
-}
-
-pub struct Transform {
-    pub name: string,
-    pub append_system_prompt: string,
-    pub append_context: string,
-    pub scope: ApiScope
-}
-
-pub struct Hook {
-    pub name: string,
-    pub event: string,
-    pub workflow: string,
-    pub effect: EffectClass,
-    pub scope: ApiScope
-}
-
 pub struct ApiTool {
     pub name: string,
     pub workflow: string,
@@ -834,22 +813,9 @@ pub struct ApiTool {
     pub scope: ApiScope
 }
 
-pub struct ApiCommand {
-    pub name: string,
-    pub workflow: string,
-    pub description: string,
-    pub effect: EffectClass,
-    pub scope: ApiScope
-}
-
 pub struct Api {
     pub version: i64,
-    pub keybindings: Keybinding[],
-    pub aliases: KeyValue[],
-    pub transforms: Transform[],
-    pub hooks: Hook[],
-    pub tools: ApiTool[],
-    pub commands: ApiCommand[]
+    pub tools: ApiTool[]
 }
 
 pub struct Manifest {
@@ -910,24 +876,11 @@ fn schema_patterns() -> string[] {
         "native.sha256",
         "native.abi_version",
         "api.version",
-        "api.keybindings.*",
-        "api.aliases.*",
-        "api.transforms.*.append_system_prompt",
-        "api.transforms.*.append_context",
-        "api.transforms.*.scope",
-        "api.hooks.*.event",
-        "api.hooks.*.workflow",
-        "api.hooks.*.effect",
-        "api.hooks.*.scope",
         "api.tools.*.workflow",
         "api.tools.*.description",
         "api.tools.*.input_schema.**",
         "api.tools.*.effect",
-        "api.tools.*.scope",
-        "api.commands.*.workflow",
-        "api.commands.*.description",
-        "api.commands.*.effect",
-        "api.commands.*.scope"
+        "api.tools.*.scope"
     ]
 }
 
@@ -1413,23 +1366,6 @@ fn runtime_accepts(rt: WorkflowRuntime, entrypoint: &[u8]) -> bool {
     }
 }
 
-fn hook_event_known(e: &[u8]) -> bool {
-    match e {
-        "turn_started"
-            | "turn_completed"
-            | "tool_execute_before"
-            | "tool_execute_after"
-            | "command_execute_before"
-            | "command_execute_after"
-            | "before_compaction" => {
-            return true;
-        },
-        _ => {
-            return false;
-        }
-    }
-}
-
 fn capability_known(c: &[u8]) -> bool {
     match c {
         "multiplayer"
@@ -1662,49 +1598,6 @@ fn parse_api(doc: &TomlDoc, workflows: &Workflow[]) -> ManifestError!Api {
     if (version != 0) && (version != 1) {
         return merr("api.version must be 0 or 1".to_string());
     }
-    mut keybindings := Keybinding[];
-    for action in names(doc, b"api.keybindings") {
-        chords := str_list(doc, f"api.keybindings.{action}".bytes())?;
-        keybindings.push(Keybinding { action: action, chords: chords });
-    }
-    aliases := string_map(doc, b"api.aliases")?;
-    for a in &aliases {
-        if !valid_id(&a.key) || !a.value.starts_with("/") {
-            return merr(f"alias `{a.key}` must be a valid name targeting a slash command");
-        }
-    }
-    mut transforms := Transform[];
-    for name in names(doc, b"api.transforms") {
-        check_api_name("transform", &name)?;
-        base := f"api.transforms.{name}";
-        sys := str_or(doc, f"{base}.append_system_prompt".bytes(), "")?;
-        ctx := str_or(doc, f"{base}.append_context".bytes(), "")?;
-        if (sys.len() > MAX_TRANSFORM_BYTES) || (ctx.len() > MAX_TRANSFORM_BYTES) {
-            return merr(f"transform `{name}` exceeds 16384 bytes");
-        }
-        scope := parse_scope(str_or(doc, f"{base}.scope".bytes(), "project")?.bytes())?;
-        transforms.push(
-            Transform { name: name, append_system_prompt: sys, append_context: ctx, scope: scope }
-        );
-    }
-    mut hooks := Hook[];
-    for name in names(doc, b"api.hooks") {
-        check_api_name("hook", &name)?;
-        base := f"api.hooks.{name}";
-        event := req_str(doc, f"{base}.event".bytes())?;
-        if !hook_event_known(&event) {
-            return merr(f"hook `{name}` has unknown event `{event}`");
-        }
-        workflow := req_str(doc, f"{base}.workflow".bytes())?;
-        if !workflow_declared(workflows, &workflow) {
-            return merr(f"hook `{name}` references unknown workflow `{workflow}`");
-        }
-        effect := parse_effect(str_or(doc, f"{base}.effect".bytes(), "idempotent")?.bytes())?;
-        scope := parse_scope(str_or(doc, f"{base}.scope".bytes(), "project")?.bytes())?;
-        hooks.push(
-            Hook { name: name, event: event, workflow: workflow, effect: effect, scope: scope }
-        );
-    }
     mut tools := ApiTool[];
     for name in names(doc, b"api.tools") {
         check_api_name("tool", &name)?;
@@ -1732,39 +1625,10 @@ fn parse_api(doc: &TomlDoc, workflows: &Workflow[]) -> ManifestError!Api {
             }
         );
     }
-    mut commands := ApiCommand[];
-    for name in names(doc, b"api.commands") {
-        check_api_name("command", &name)?;
-        base := f"api.commands.{name}";
-        workflow := req_str(doc, f"{base}.workflow".bytes())?;
-        if !workflow_declared(workflows, &workflow) {
-            return merr(f"command `{name}` references unknown workflow `{workflow}`");
-        }
-        description := api_description(doc, f"{base}.description".bytes())?;
-        effect := parse_effect(str_or(doc, f"{base}.effect".bytes(), "idempotent")?.bytes())?;
-        scope := parse_scope(str_or(doc, f"{base}.scope".bytes(), "project")?.bytes())?;
-        commands.push(
-            ApiCommand {
-                name: name,
-                workflow: workflow,
-                description: description,
-                effect: effect,
-                scope: scope,
-            }
-        );
-    }
-    if transforms.len() + hooks.len() + tools.len() + commands.len() > MAX_REGISTRATIONS {
+    if tools.len() > MAX_REGISTRATIONS {
         return merr("extension API exceeds 256 registrations".to_string());
     }
-    Api {
-        version: version,
-        keybindings: keybindings,
-        aliases: aliases,
-        transforms: transforms,
-        hooks: hooks,
-        tools: tools,
-        commands: commands,
-    }
+    Api { version: version, tools: tools }
 }
 
 fn toml_doc(text: &[u8]) -> ManifestError!TomlDoc {
@@ -1989,10 +1853,6 @@ pub fn tool_wire_name(id: &[u8], tool: &[u8]) -> string {
     f"ext__{id.text()}__{tool.text()}"
 }
 
-pub fn command_wire_name(id: &[u8], command: &[u8]) -> string {
-    f"extcmd__{id.text()}__{command.text()}"
-}
-
 pub fn command_user_name(id: &[u8], command: &[u8]) -> string {
     f"/ext:{id.text()}:{command.text()}"
 }
@@ -2033,14 +1893,11 @@ pub fn parse_wire_name(wire: &[u8]) -> WireName? {
     WireName { kind: kind, extension: id.text(), name: name.text() }
 }
 
-// Tool then command wire names a package registers; duplicates are an error.
+// The tool wire names a package registers; duplicates are an error.
 pub fn wire_names(m: &Manifest) -> ManifestError!string[] {
     mut out := string[];
     for t in &m.api.tools {
         out.push(tool_wire_name(&m.id, &t.name));
-    }
-    for c in &m.api.commands {
-        out.push(command_wire_name(&m.id, &c.name));
     }
     for i, a in &out {
         for j in i {

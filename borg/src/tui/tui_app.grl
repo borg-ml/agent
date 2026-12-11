@@ -670,13 +670,11 @@ pub const CONTROL_EXTENSION: string = "borg.control";
 // How often a running sign-in is polled; nothing polls otherwise.
 pub const LOGIN_POLL_MS: u64 = 400;
 
-// What the model picker chooses: the session's model, the default model, or a helper's.
+// What the model picker chooses: the session's model or the default model.
 const GOAL_USAGE: string = "Usage: /goal <objective> · /goal pause · /goal resume · /goal clear";
 
 const PICK_SESSION: u8 = 0;
 const PICK_DEFAULT: u8 = 1;
-const PICK_COMMIT: u8 = 2;
-const PICK_TITLE: u8 = 3;
 
 // A `borg.control` call awaiting its reply: `total` bytes arrive into `buf`.
 pub struct PendingRpc {
@@ -813,10 +811,6 @@ fn lane_index(name: &[u8]) -> u64 {
 
 fn kind_id(kind: tui_settings::AccountKind) -> &'static str {
     return if kind == .ApiKey { "api_key" } else { "subscription" };
-}
-
-fn helper_kind(kind: tui_settings::HelperKind) -> &'static str {
-    return if kind == .Commit { "commit" } else { "title" };
 }
 
 fn strategy_of(v: &json::Value) -> u64? {
@@ -1055,23 +1049,6 @@ fn apply_accounts(values: &mut tui_settings::SettingsValues, v: &json::Value) {
     }
 }
 
-fn helper_view(h: &mut tui_settings::HelperModelView, v: &json::Value) {
-    match opt_text(v, "spec") {
-        Some(spec) => { h.spec = spec; },
-        None => {
-            mut spec := text_of(v, "model");
-            effort := text_of(v, "effort");
-            if (spec.len() != 0) && (effort.len() != 0) {
-                spec.push(64);
-                spec.append(&effort);
-            }
-            h.spec = spec;
-        }
-    }
-    set_texts(&mut h.efforts, v, "efforts");
-    set_bool(&mut h.effort_optional, v, "effort_optional");
-}
-
 fn apply_capture(c: &mut tui_settings::CaptureValues, v: &json::Value) {
     match opt_text(v, "mode") {
         Some(m) => { c.mode = if m == "still" { 1 } else if (m == "multiframe") || (m == "multi-frame") { 2 } else { 0 }; },
@@ -1116,15 +1093,6 @@ fn apply_settings_values(s: &mut tui_settings::SettingsValues, v: &json::Value) 
     set_u64(&mut s.access, v, "access");
     set_u64(&mut s.response_language, v, "response_language");
     set_bool(&mut s.steer_active, v, "steer_active");
-    match v.get("commit") {
-        Some(h) => { helper_view(&mut s.commit, h); },
-        None => {}
-    }
-    match v.get("title") {
-        Some(h) => { helper_view(&mut s.title, h); },
-        None => {}
-    }
-    set_u64(&mut s.thread_titles, v, "thread_titles");
     apply_accounts(s, v);
     set_texts(&mut s.pinned_models, v, "pinned_models");
     set_texts(&mut s.fallback_chain, v, "fallback_chain");
@@ -1135,18 +1103,9 @@ fn apply_settings_values(s: &mut tui_settings::SettingsValues, v: &json::Value) 
     set_bool(&mut s.auto_expand_thinking, v, "auto_expand_thinking");
     set_bool(&mut s.tool_click_inline, v, "tool_click_inline");
     set_bool(&mut s.action_descriptors, v, "action_descriptors");
-    set_bool(&mut s.wrap_action_rows, v, "wrap_action_rows");
     set_bool(&mut s.show_done_at, v, "show_done_at");
     set_text(&mut s.user_label, v, "user_label");
     set_text(&mut s.assistant_label, v, "assistant_label");
-    match opt_texts(v, "colours") {
-        Some(c) => {
-            if c.len() == 4 {
-                s.colours = c;
-            }
-        },
-        None => {}
-    }
     set_u64(&mut s.ui_language, v, "ui_language");
     set_u64(&mut s.cursor, v, "cursor");
     match opt_text(v, "icons") {
@@ -4635,7 +4594,7 @@ impl AppController {
         return opts;
     }
 
-    // The model menu for the session (or the default / a helper model, `target`): pinned models
+    // The model menu for the session (or the default model, `target`): pinned models
     // first, then one section per provider, custom providers' models under their names.
     fn open_model_picker(&mut self, target: u8) {
         self.picker_for = target;
@@ -4881,10 +4840,7 @@ impl AppController {
         } else if kind == .Model {
             target := self.picker_for;
             self.picker_for = PICK_SESSION;
-            if (target == PICK_COMMIT) || (target == PICK_TITLE) {
-                k := if target == PICK_COMMIT { "commit" } else { "title" };
-                self.rpc("settings.set_helper", json::Member[jm("kind", js(k)), jm("model", js(&id))]);
-            } else if target == PICK_DEFAULT {
+            if target == PICK_DEFAULT {
                 self.set_default_model_for(&opt_provider, &id);
             } else if self.session_id.len() == 16 {
                 self.switch_model_for(&opt_provider, &id);
@@ -6842,7 +6798,6 @@ impl AppController {
             .Quit => { self.quit = true; },
             .Notice(text) => { self.notice(&text, false); },
             .OpenModelPicker => { self.open_model_picker(PICK_DEFAULT); },
-            .OpenHelperModelPicker(kind) => { self.open_model_picker(if kind == .Commit { PICK_COMMIT } else { PICK_TITLE }); },
             .OpenDictation => { self.open_dictation_setup(false); },
             .OpenSignIn => { self.show_sign_in(); },
             .RunCommand(cmd) => {
@@ -6859,8 +6814,6 @@ impl AppController {
                 }
             },
             .SetAccess(access) => { self.set_config("access", if access == .FullAccess { "0" } else if access == .Auto { "1" } else { "2" }); },
-            .SetHelperModel(h) => { self.rpc("settings.set_helper", json::Member[jm("kind", js(helper_kind(h.kind).bytes())), jm("model", js(&h.value))]); },
-            .SetHelperEffort(h) => { self.rpc("settings.set_helper", json::Member[jm("kind", js(helper_kind(h.kind).bytes())), jm("effort", js(&h.value))]); },
             .ConnectAccount(c) => { self.start_login(c.lane, &c.account); },
             .SwitchAccount(l) => { self.rpc("accounts.switch", login_params(&l)); },
             .AddKeyAccount(k) => { self.rpc("accounts.add_key", json::Member[jm("lane", js(tui_settings::lane_id(k.lane).bytes())), jm("kind", js(kind_id(k.kind).bytes())), jm("account", js(&k.account)), jm("api_key", js(&k.key))]); },

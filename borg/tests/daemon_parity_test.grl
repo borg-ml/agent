@@ -578,7 +578,7 @@ fn test_control(t: &mut Tally, mock: &str) {
     check(t, (text_at(&s, b"provider") == "claude") && (text_at(&s, b"model") == "claude-opus-5-5") && (sub(&s, b"efforts").len() == 5), "settings.get: the envelope's session names provider, model and efforts");
     check(t, (rt_daemon::jget_bool(&s, b"fast_offered")) && !rt_daemon::jget_bool(&s, b"effort_optional") && (rt_daemon::jget_u64(&s, b"access", 9) == 0), "settings.get: speed, mandatory thinking and access");
     check(t, (sub(&s, b"lanes").len() == 12) && rt_daemon::jget_bool(&s, b"has_any_credentials"), "settings.get: twelve lanes and the Claude login");
-    check(t, (sub(&s, b"colours").len() == 4) && (rt_daemon::jget_u64(&s, b"refresh_fps", 0) == 120) && s.get(b"capture").is_some() && s.get(b"utc_offset_s").is_some() && sub(&s, b"dictation").get(b"missing").is_some(), "settings.get: appearance, capture, dictation and clock");
+    check(t, (rt_daemon::jget_u64(&s, b"refresh_fps", 0) == 120) && s.get(b"capture").is_some() && s.get(b"utc_offset_s").is_some() && sub(&s, b"dictation").get(b"missing").is_some(), "settings.get: appearance, capture, dictation and clock");
     check(t, (text_at(&s, b"mcp_summary") == "No MCP servers configured") && (text_at(&s, b"lsp_summary").len() > 0) && contains(text_at(&s, b"remote_summary").bytes(), b"paired device"), "settings.get: service summaries");
 
     e := control_ok(&mut ctl, &mut d, t, "settings.set", "{\"key\":\"effort\",\"value\":\"max\"}", &raw);
@@ -593,8 +593,6 @@ fn test_control(t: &mut Tally, mock: &str) {
     check(t, sub(&p, b"pinned_models").len() == 2, "settings: pinned models persisted");
     fb := control_ok(&mut ctl, &mut d, t, "settings.set_fallback_chain", "{\"models\":[\"claude-opus-5-5@max\",\"gpt-6-sol@xhigh\"]}", &none);
     check(t, (sub(&fb, b"fallback_chain").len() == 2) && rt_daemon::jget_bool(&fb, b"fallback_editable"), "settings: fallback chain persisted");
-    hp := control_ok(&mut ctl, &mut d, t, "settings.set_helper", "{\"kind\":\"commit\",\"model\":\"claude-haiku-5-5\",\"effort\":\"low\"}", &none);
-    check(t, (text_at(&sub(&hp, b"commit"), b"model") == "claude-haiku-5-5") && (text_at(&sub(&hp, b"commit"), b"effort") == "low"), "settings: the commit helper route");
 
     k := control_ok(&mut ctl, &mut d, t, "accounts.add_key", "{\"lane\":\"openrouter\",\"account\":\"work\",\"api_key\":\"sk-or-test-1234567890\"}", &none);
     orl := lane_of(&sub(&k, b"lanes"), b"openrouter");

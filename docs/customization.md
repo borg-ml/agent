@@ -21,17 +21,17 @@ prompt without replacing its core instructions:
 append = "If a Borg harness issue arises during a task, inspect ~/agent and fix it."
 ```
 
-The instruction applies to local turns, including turns started by an enrolled
-host on this machine, after the session/host executor is restarted with the new
-settings. It is limited to 16 KiB. Changing this setting does not rewrite the
-prompt of a running session.
+It is added to each session's system prompt when the session first sends a
+request, so a change applies to sessions started (or resumed by a restarted
+borgd) afterwards.
 
 ## Project guidance and compaction
 
-Borg loads applicable ancestor `AGENTS.md` and `CLAUDE.md` files. Identical
-contents in both files in one directory are included once. Nested guidance
-reached during tool work is re-read and restated on each request, bounded to
-256 KiB with an omission notice; it is not just a one-time tool-result hint.
+Borg adds `AGENTS.md` and `CLAUDE.md` from `~/.borg` and from every directory
+between the git root and the session's directory, outermost first, to the
+session's system prompt (at most 512 KiB). A `CLAUDE.md` that repeats the
+`AGENTS.md` beside it is included once. They are read when the session first
+sends a request.
 After mid-turn compaction Borg restates instruction slots and the current plan.
 An unfinished session goal is included on every turn, including ordinary user
 turns, and survives compaction through the harness context slot.
@@ -45,59 +45,24 @@ Borg starts the server lazily when a shell file is used with its LSP tools;
 no agent configuration or restart is needed. ShellCheck supplies shell diagnostics
 through `lsp_diagnostics` and `lsp_workspace_diagnostics`.
 
-## Agent shell
+## Agent shell and commit identity
 
-Agent shell commands run under one interpreter, resolved once when a session
-starts: `shell.command` in `agent.toml`, else bash when it is installed, else
-`/bin/sh` (PowerShell, then `ComSpec`, on Windows). Borg
-does not consult `SHELL`: that variable describes how you talk to your terminal,
-and on a fish host it made every agent command a fish command, where
-`VAR=value`, heredocs, `$( )` in command position, and `<`/`>` are a different
-language the model never chose. Set `shell.command` (`command = "fish"`) to pin a
-specific interpreter; an explicit choice is honored, and a configured shell that
-is not installed is refused when the configuration loads instead of being
-quietly replaced. Each shell family is invoked in its own form (`-c` for the
-`sh` family, `-NoProfile -Command` for PowerShell, `/D /S /C` for `cmd`).
-
-A running session keeps the shell it started with; a change applies to the next
-session. Only the environment carries over to the agent's shell: functions and
-aliases you define interactively in your own shell do not exist there, which is
-why they are interactive conveniences rather than configuration. Select that
-shell explicitly if you want them.
-
-## Commits and agent identity
-
-By default Borg overrides nothing. The commands a session runs inherit Borg's
-environment, so `git commit` resolves the identity from your own git
-configuration, exactly as it does in an ordinary shell. When no identity can be
-resolved, git fails with its own message: Borg does not invent one, because a
-commit attributed to a name nobody chose is worse than a commit that fails.
-
-`git.identity` is the one opt-in for marking automation on purpose:
-
-```toml
-[git]
-identity = "Borg Agent <agent@borg.local>"
-```
-
-It is applied to the commands a session spawns, as both author and committer.
-Nothing else changes: Borg writes no git configuration file, and an unset
-setting is the same as never having configured one.
+Agent shell commands run under `/bin/sh -c`. Borg sets no git identity: the
+commands a session runs inherit Borg's environment, so `git commit` resolves the
+identity from your own git configuration, and fails with git's own message when
+none is set.
 
 ## Interactive agent settings
 
 Click **Settings** in the top-right corner of the start screen, or run
 `/settings` (or Ctrl+,), to open the settings screen. It groups every setting
-below into Agent, Helper models, Providers, Models, Transcript, Names & colours,
-Appearance, Notifications, Capture and System. Click an option or use
+below into Agent, Providers, Models, Transcript, Names, Appearance,
+Notifications, Capture and System. Click an option or use
 ←/→ to change it, Tab to move between sections, and type to search; Esc closes
 it. Changes apply at once and are persisted to `agent.toml`.
 
 | Setting | Command | Configuration |
 | --- | --- | --- |
-| Commit message model | Settings → Helper models | `commit_model = "gpt-6-luna"`, `commit_effort = "low"` |
-| Thread title model | Settings → Helper models | `title_model = "gpt-6-luna"`, `title_effort = "low"` |
-| Thread titles | Settings → Helper models | `thread_titles = "off"`, `"same_provider"` (default), or `"all_providers"` |
 | Shortcut numbers | Settings → Appearance | `key_hints = true` or `false` |
 | Horizontal margin | Settings → Appearance | `horizontal_margin = 0..40` |
 | Composer maximum height | Settings → Appearance | `composer_max_height = 3..30` |
@@ -119,8 +84,7 @@ it. Changes apply at once and are persisted to `agent.toml`.
 | Action descriptors | Settings → Transcript | `action_descriptors = true` or `false` |
 | Running animations | Settings → Appearance | `animations = true` or `false` |
 | Icons | `/icons` | `icons = "unicode"` (default), `"ascii"`, or `"nerd"` |
-| Transcript labels | Settings → Names & colours | `user_label`, `assistant_label` |
-| Transcript colors | Settings → Names & colours | `colours = ["#rrggbb", ...]`: user label, user message, assistant label, assistant message |
+| Transcript labels | Settings → Names | `user_label`, `assistant_label` |
 
 See [Private input and provider keys](sensitive-input.md) before entering credentials.
 
@@ -168,19 +132,6 @@ Custom connections speak OpenAI-compatible Chat Completions
 (`api_format = "openai"`, the default) or Anthropic Messages
 (`api_format = "anthropic"`); arbitrary URLs do not imply support for another
 wire protocol such as Responses.
-
-**Settings → Helper models** holds the two background helpers, commit messages
-and thread titles. Each has the same three rows: a model, a typed route and its
-reasoning effort, all independent of chat and using that model's existing
-connection and billing route. The searchable picker includes native subscription
-models, OpenCode Go, API catalogs and configured endpoints; the route row also
-accepts `PROVIDER::MODEL@EFFORT`, with provider names such as `anthropic`,
-`open_router`, `vercel`, `kimi`, `glm` and `qwen`. Both default to
-`gpt-6-luna@low`. Grok, Muse and non-Go
-OpenCode require external agent loops and are not used for background helpers.
-No different model or billing route is substituted on failure: a commit uses a
-file summary and reports that fallback, and a thread keeps the title taken from
-its first message.
 
 **Thread titles** chooses which new threads send up to 2,000 characters of their
 first message to the title model: **Off**, **Same provider** (the default: only

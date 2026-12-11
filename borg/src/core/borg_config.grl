@@ -600,7 +600,6 @@ pub struct Capabilities {
     pub cloud_sync: bool,
     pub web_relay: bool,
     pub auto_resume_usage_limits: bool,
-    pub watcher_yield: bool,
     pub resume_paused_goal_on_message: bool,
     pub claude_refusal_fallback: bool
 }
@@ -616,7 +615,6 @@ impl Capabilities {
             cloud_sync: true,
             web_relay: true,
             auto_resume_usage_limits: true,
-            watcher_yield: true,
             resume_paused_goal_on_message: false,
             claude_refusal_fallback: false
         };
@@ -633,7 +631,6 @@ impl Capabilities {
             cloud_sync: self.cloud_sync,
             web_relay: self.web_relay && self.cloud_sync,
             auto_resume_usage_limits: self.auto_resume_usage_limits,
-            watcher_yield: self.watcher_yield,
             resume_paused_goal_on_message: self.resume_paused_goal_on_message,
             claude_refusal_fallback: self.claude_refusal_fallback
         };
@@ -722,8 +719,6 @@ pub struct BorgConfig {
     pub compaction: CompactionConfig,
     pub warming: WarmingMode,
     pub allow_project_mcp: bool,
-    pub shell_command: string?,
-    pub git_identity: string?,
     pub approvals: ApprovalConfig,
     pub models: ModelsConfig,
     pub scout: ScoutConfig,
@@ -873,8 +868,6 @@ impl BorgConfig {
             compaction: CompactionConfig { after_answer: false, idle_before_cache_expiry: true, idle_min_context_tokens: 200000, budgets: CompactionBudgetOverride[] },
             warming: .Idle,
             allow_project_mcp: false,
-            shell_command: None,
-            git_identity: None,
             approvals: ApprovalConfig { reviewer_model: None, reviewer_effort: None },
             models: ModelsConfig { fallback: [], chains: [] },
             scout: ScoutConfig { model: "".to_string(), fallback: string[] },
@@ -901,7 +894,7 @@ impl BorgConfig {
             .Table(_) => {},
             _ => { return wrong_type("$", "a table"); }
         }
-        for name in ["capabilities", "prompt", "updates", "compaction", "warming", "extensions", "shell", "git", "approvals", "models", "scout", "capture", "dictation", "mcp", "lsp", "remote", "custom_providers"] {
+        for name in ["capabilities", "prompt", "updates", "compaction", "warming", "extensions", "approvals", "models", "scout", "capture", "dictation", "mcp", "lsp", "remote", "custom_providers"] {
             section_check(root, name)?;
         }
         d := BorgConfig::defaults();
@@ -915,7 +908,6 @@ impl BorgConfig {
             cloud_sync: flag(root, "capabilities", "cloud_sync", dc.cloud_sync)?,
             web_relay: flag(root, "capabilities", "web_relay", dc.web_relay)?,
             auto_resume_usage_limits: flag(root, "capabilities", "auto_resume_usage_limits", dc.auto_resume_usage_limits)?,
-            watcher_yield: flag(root, "capabilities", "watcher_yield", dc.watcher_yield)?,
             resume_paused_goal_on_message: flag(root, "capabilities", "resume_paused_goal_on_message", dc.resume_paused_goal_on_message)?,
             claude_refusal_fallback: flag(root, "capabilities", "claude_refusal_fallback", dc.claude_refusal_fallback)?
         };
@@ -973,8 +965,6 @@ impl BorgConfig {
             },
             warming: warming_mode,
             allow_project_mcp: flag(root, "extensions", "allow_project_mcp", d.allow_project_mcp)?,
-            shell_command: text_value(root, "shell", "command")?,
-            git_identity: text_value(root, "git", "identity")?,
             approvals: ApprovalConfig { reviewer_model: text_value(root, "approvals", "reviewer_model")?, reviewer_effort: text_value(root, "approvals", "reviewer_effort")? },
             models: ModelsConfig { fallback: fallback, chains: chains },
             scout: ScoutConfig { model: trimmed(&scout_model), fallback: scout_fallback },
@@ -1151,18 +1141,6 @@ fn parse_switch(text: &str) -> bool? {
     }
 }
 
-fn hex_colour(text: &str) -> string? {
-    t := lowered(text);
-    raw := t.bytes();
-    if raw.len() != 7 || raw[0] != 35 {
-        return None;
-    }
-    for i in 6 {
-        hex_digit(raw[i + 1]) ?? return None;
-    }
-    return Some(t);
-}
-
 fn choice(root: &Toml, section: &str, key: &str, words: &[&str], fallback: u64) -> borg_types::BorgError!u64 {
     match lookup(root, section, key) {
         Some(node) => {
@@ -1267,10 +1245,6 @@ fn bounded(root: &Toml, key: &str, fallback: u64, low: u64, high: u64) -> borg_t
     return n;
 }
 
-fn default_colours() -> string[] {
-    return ["#4aa3ff".to_string(), "#c6e4ff".to_string(), "#ff8e24".to_string(), "#ffffff".to_string()];
-}
-
 // The settings screen's preferences (top-level agent.toml keys).
 pub struct Preferences {
     pub effort: string,
@@ -1280,12 +1254,6 @@ pub struct Preferences {
     pub permission_mode: string,
     pub response_language: string,
     pub steer_active: bool,
-    pub commit_model: string,
-    pub commit_effort: string,
-    pub title_model: string,
-    pub title_effort: string,
-    // 0 off, 1 same provider, 2 all providers.
-    pub thread_titles: u64,
     pub pinned_models: string[],
     pub streaming_word: bool,
     // 0 expanded, 1 collapsed, 2 until the next action.
@@ -1294,12 +1262,9 @@ pub struct Preferences {
     pub auto_expand_thinking: bool,
     pub tool_click_inline: bool,
     pub action_descriptors: bool,
-    pub wrap_action_rows: bool,
     pub show_done_at: bool,
     pub user_label: string,
     pub assistant_label: string,
-    // `#rrggbb`: user label, user message, assistant label, assistant message.
-    pub colours: string[],
     pub ui_language: string,
     // 0 underline, 1 bar, 2 block.
     pub cursor: u64,
@@ -1330,11 +1295,6 @@ impl Preferences {
             permission_mode: "".to_string(),
             response_language: "auto".to_string(),
             steer_active: true,
-            commit_model: "".to_string(),
-            commit_effort: "".to_string(),
-            title_model: "".to_string(),
-            title_effort: "".to_string(),
-            thread_titles: 1,
             pinned_models: [],
             streaming_word: false,
             diff_expansion: 2,
@@ -1342,11 +1302,9 @@ impl Preferences {
             auto_expand_thinking: false,
             tool_click_inline: false,
             action_descriptors: true,
-            wrap_action_rows: false,
             show_done_at: false,
             user_label: "user".to_string(),
             assistant_label: "borg".to_string(),
-            colours: default_colours(),
             ui_language: "auto".to_string(),
             cursor: 0,
             icons: "unicode".to_string(),
@@ -1372,21 +1330,6 @@ impl Preferences {
             i := word_index(&["full_access", "auto", "manual"], &access) ?? return wrong_type("permission_mode", "full_access, auto or manual");
             access = access_word(i).to_string();
         }
-        mut colours := default_colours();
-        match lookup(root, "", "colours") {
-            Some(node) => {
-                mut given: string[] = [];
-                if !strings_of(node, &mut given) || given.len() != 4 {
-                    return wrong_type("colours", "four #rrggbb colours");
-                }
-                mut checked: string[] = [];
-                for c in &given {
-                    checked.push(hex_colour(c) ?? return wrong_type("colours", "four #rrggbb colours"));
-                }
-                colours = checked;
-            },
-            None => {}
-        }
         mut icons := lowered(&text_or(root, "", "icons", "unicode")?);
         if icons == "nerd_font" {
             icons = "nerd".to_string();
@@ -1400,11 +1343,6 @@ impl Preferences {
             permission_mode: access,
             response_language: language(root, "response_language", false)?,
             steer_active: flag(root, "", "steer_active", d.steer_active)?,
-            commit_model: text_or(root, "", "commit_model", "")?,
-            commit_effort: text_or(root, "", "commit_effort", "")?,
-            title_model: text_or(root, "", "title_model", "")?,
-            title_effort: text_or(root, "", "title_effort", "")?,
-            thread_titles: choice(root, "", "thread_titles", &["off", "same_provider", "all_providers"], d.thread_titles)?,
             pinned_models: string_list(root, "", "pinned_models")?,
             streaming_word: flag(root, "", "streaming_word", d.streaming_word)?,
             diff_expansion: choice(root, "", "diff_expansion", &["expanded", "collapsed", "until_next_action"], d.diff_expansion)?,
@@ -1412,11 +1350,9 @@ impl Preferences {
             auto_expand_thinking: flag(root, "", "auto_expand_thinking", d.auto_expand_thinking)?,
             tool_click_inline: flag(root, "", "tool_click_inline", d.tool_click_inline)?,
             action_descriptors: flag(root, "", "action_descriptors", d.action_descriptors)?,
-            wrap_action_rows: flag(root, "", "wrap_action_rows", d.wrap_action_rows)?,
             show_done_at: flag(root, "", "show_done_at", d.show_done_at)?,
             user_label: text_or(root, "", "user_label", "user")?,
             assistant_label: text_or(root, "", "assistant_label", "borg")?,
-            colours: colours,
             ui_language: language(root, "ui_language", true)?,
             cursor: choice(root, "", "cursor", &["underline", "bar", "block"], d.cursor)?,
             icons: icons,
@@ -2185,27 +2121,17 @@ fn list_of(value: &str) -> string[] {
     return out;
 }
 
-fn colour_slot(key: &str) -> u64? {
-    match key {
-        "user_label_color" | "user_label_colour" => { return Some(0); },
-        "user_message_color" | "user_message_colour" => { return Some(1); },
-        "assistant_label_color" | "assistant_label_colour" => { return Some(2); },
-        "assistant_message_color" | "assistant_message_colour" => { return Some(3); },
-        _ => { return None; }
-    }
-}
-
 // The document changes one settings write makes: `key` as `settings.set` (or the settings screen)
 // names it, `value` its text form. Aliases the screen sends (`response_streaming`,
 // `composer_cursor`, `prevent_sleep`, ...) land on their agent.toml keys; an empty text clears a
-// text setting. `doc` supplies the colours a single-colour write keeps.
-pub fn setting_writes(doc: &Toml, key: &str, value: &str) -> borg_types::BorgError!SettingWrite[] {
+// text setting.
+pub fn setting_writes(key: &str, value: &str) -> borg_types::BorgError!SettingWrite[] {
     k := lowered(key);
     view: &str = value.trim();
     v := owned(view.bytes());
     mut out: SettingWrite[] = [];
     match k {
-        "provider" | "model" | "commit_model" | "commit_effort" | "title_model" | "title_effort" | "user_label" | "assistant_label" => {
+        "provider" | "model" | "user_label" | "assistant_label" => {
             if v.len() == 0 {
                 drop_key(&mut out, &k);
             } else {
@@ -2235,7 +2161,7 @@ pub fn setting_writes(doc: &Toml, key: &str, value: &str) -> borg_types::BorgErr
             put(&mut out, "fast", Toml::Bool(i == 1));
             put(&mut out, "ultrafast", Toml::Bool(i == 2));
         },
-        "steer_active" | "streaming_word" | "auto_expand_tools" | "auto_expand_thinking" | "tool_click_inline" | "action_descriptors" | "wrap_action_rows" | "show_done_at" | "animations" | "show_footer" | "key_hints" | "auto_copy" => {
+        "steer_active" | "streaming_word" | "auto_expand_tools" | "auto_expand_thinking" | "tool_click_inline" | "action_descriptors" | "show_done_at" | "animations" | "show_footer" | "key_hints" | "auto_copy" => {
             put(&mut out, &k, Toml::Bool(switch_of(&k, &v)?));
         },
         "auto_copy_selection" => { put(&mut out, "auto_copy", Toml::Bool(switch_of(&k, &v)?)); },
@@ -2265,7 +2191,6 @@ pub fn setting_writes(doc: &Toml, key: &str, value: &str) -> borg_types::BorgErr
             i := language_index(&v, true) ?? return bad_value(&k, "a known language code");
             put(&mut out, "ui_language", Toml::Str(ui_language_code(i).to_string()));
         },
-        "thread_titles" => { put(&mut out, "thread_titles", choice_word(&k, &v, &["off", "same_provider", "all_providers"])?); },
         "diff_expansion" => { put(&mut out, "diff_expansion", choice_word(&k, &v, &["expanded", "collapsed", "until_next_action"])?); },
         "cursor" | "composer_cursor" => { put(&mut out, "cursor", choice_word(&k, &v, &["underline", "bar", "block"])?); },
         "notifications" | "completion_notifications" => { put(&mut out, "notifications", choice_word(&k, &v, &["off", "unfocused", "always"])?); },
@@ -2282,23 +2207,12 @@ pub fn setting_writes(doc: &Toml, key: &str, value: &str) -> borg_types::BorgErr
         "horizontal_margin" => { put(&mut out, &k, number_in(&k, &v, 0, 40)?); },
         "composer_max_height" => { put(&mut out, &k, number_in(&k, &v, 3, 30)?); },
         "recent_directory_limit" => { put(&mut out, &k, number_in(&k, &v, 0, 20)?); },
-        "colours" | "colors" => {
-            items := list_of(&v);
-            if items.len() != 4 {
-                return bad_value(&k, "four #rrggbb colours");
-            }
-            mut checked: string[] = [];
-            for c in &items {
-                checked.push(hex_colour(c) ?? return bad_value(&k, "four #rrggbb colours"));
-            }
-            put(&mut out, "colours", strings_toml(&checked));
-        },
         "pinned_models" => { put(&mut out, "pinned_models", strings_toml(&list_of(&v))); },
         "capture.mode" => { put(&mut out, &k, choice_word(&k, &v, &["auto", "still", "multiframe"])?); },
-        "capture.hud" | "capture.include_cursor" | "dictation.enabled" | "lsp.enabled" => {
+        "capture.hud" | "dictation.enabled" | "lsp.enabled" => {
             put(&mut out, &k, Toml::Bool(switch_of(&k, &v)?));
         },
-        "capture.hotkey" | "dictation.backend" | "dictation.model" | "dictation.hotkey" | "dictation.language" | "remote.relay_url" | "remote.relay_ca" | "remote.listen" | "remote.push_url" => {
+        "dictation.backend" | "dictation.model" | "dictation.hotkey" | "dictation.language" => {
             if v.len() == 0 {
                 drop_key(&mut out, &k);
             } else {
@@ -2307,20 +2221,6 @@ pub fn setting_writes(doc: &Toml, key: &str, value: &str) -> borg_types::BorgErr
         },
         "lsp.idle_timeout_secs" => { put(&mut out, &k, number_in(&k, &v, 0, 86400)?); },
         _ => {
-            match colour_slot(&k) {
-                Some(slot) => {
-                    c := hex_colour(&v) ?? return bad_value(&k, "a #rrggbb colour");
-                    mut colours := default_colours();
-                    match Preferences::from_toml(doc) {
-                        p: Preferences => { colours = p.colours; },
-                        e: borg_types::BorgError => {}
-                    }
-                    colours[slot] = c;
-                    put(&mut out, "colours", strings_toml(&colours));
-                    return out;
-                },
-                None => {}
-            }
             kv: &str = &k;
             if !kv.starts_with("capture.") || k.len() <= 8 {
                 return borg_types::BorgError::about(.Invalid, &k, "unknown setting");
@@ -2363,7 +2263,7 @@ fn apply_writes(doc: &Toml, writes: &SettingWrite[]) -> Toml {
 // still load as a config. Answers the new document.
 pub fn set_config_key(path: &str, key: &str, value: &str) -> borg_types::BorgError!Toml {
     doc := load_toml_file(path)?;
-    writes := setting_writes(&doc, key, value)?;
+    writes := setting_writes(key, value)?;
     next := apply_writes(&doc, &writes);
     save_config(path, &next)?;
     return next;

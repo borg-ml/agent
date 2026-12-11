@@ -589,12 +589,7 @@ skill_roots = ["skills"]             # relative, no `..`, must exist, must stay 
                                      # command (override; defaults python3 / ipython / bun), args[]
 [native]                             # only with runtime_access="native": library (relative), sha256 (64 hex), abi_version 1|2
 [api]                                # version = 0 | 1
-[api.keybindings]                    # action = ["chord", …]
-[api.aliases]                        # alias = "/slash-command"
-[api.transforms.<name>]              # append_system_prompt (≤16 KiB), append_context (≤16 KiB), scope
-[api.hooks.<name>]                   # event, workflow, effect (default "idempotent"), scope (default "project")
 [api.tools.<name>]                   # workflow, description (1..4 KiB), input_schema (TOML table; default {type="object"}), effect, scope
-[api.commands.<name>]                # workflow, description (1..4 KiB), effect, scope
 ```
 
 borgd acts on `enabled`, `borg_version`, `required_capabilities`, `runtime_access`, `skill_roots` and `[api.tools]` with
@@ -625,9 +620,6 @@ Tool run: `timeout 600 sh -c 'cd "$BORG_WORKDIR" && exec "$@"' borg-extension <c
 (`command` defaults: `python3` / `ipython` / `bun`; a `blu` workflow without `command` is refused). Env:
 `BORG_TOOL_NAME`, `BORG_TOOL_ARGS` (JSON), `BORG_EXTENSION_ID`, `BORG_EXTENSION_DIR`, `BORG_SESSION_ID`, `BORG_WORKDIR`.
 Stdout (≤ 4 MiB) is the result (JSON when it parses); a non-zero exit is a failure.
-
-Hook events accepted by `[api.hooks]`: `turn_started`, `turn_completed`, `tool_execute_before`, `tool_execute_after`,
-`command_execute_before`, `command_execute_after`, `before_compaction` (never dispatched).
 
 Extension processes: only per-call workflow runs.
 

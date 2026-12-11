@@ -1421,6 +1421,8 @@ struct Turn {
     compacted: bool,
     omit_images: bool,
     tried_routes: string[],
+    // A 401 already refreshed the login once this turn.
+    auth_refreshed: bool,
     // The effort this turn runs at (the session's, raised by `ultrathink`).
     effort: string,
     // The live Thinking block of the step (0 = none) and when it opened.
@@ -1500,6 +1502,7 @@ fn idle_turn() -> Turn {
         compacted: false,
         omit_images: false,
         tried_routes: string[],
+        auth_refreshed: false,
         effort: "".to_string(),
         thinking_block: 0,
         thinking_ms: 0,
@@ -2188,6 +2191,10 @@ pub struct Daemon {
     // The running background `borg update` (at most one) and when the next one starts.
     auto_update: ffi_sys::BorgProc[],
     auto_update_next_ms: u64,
+    // The sleep inhibitor held while a turn runs (`keep_awake`), its mode and the next retry.
+    awake: ffi_sys::BorgProc[],
+    awake_mode: u64,
+    awake_retry_ms: u64,
     // Disk-full resilience: memory-only fallback when journal/blob disk writes fail (ENOSPC/SQLITE_FULL).
     pub disk_full: bool,
     pub startup_memory_only: bool,
@@ -2708,6 +2715,9 @@ impl Daemon {
             update_ready: false,
             auto_update: ffi_sys::BorgProc[],
             auto_update_next_ms: mono_ms() + AUTO_UPDATE_FIRST_MS,
+            awake: ffi_sys::BorgProc[],
+            awake_mode: 0,
+            awake_retry_ms: 0,
             disk_full: disk_full,
             startup_memory_only: disk_full,
             disk_full_notified: u8[][],
@@ -4122,6 +4132,7 @@ impl Daemon {
         }
         self.reap_peers();
         self.step_auto_update();
+        self.step_keep_awake();
         self.step_self_update(accepted_new);
         !self.stopping
     }
@@ -4230,6 +4241,54 @@ impl Daemon {
         match tool_cua::spawn_process(&spec) {
             e: tool_cua::CuaError => {},
             proc: ffi_sys::BorgProc => { self.auto_update.push(proc); }
+        }
+    }
+
+    // Holds a sleep inhibitor while any turn runs: `keep_awake` on blocks idle sleep, lid also
+    // blocks the lid switch (systemd-inhibit; caffeinate on macOS).
+    fn step_keep_awake(&mut self) {
+        mode := self.settings.prefs.keep_awake;
+        mut busy := false;
+        for s in &self.sessions {
+            busy = busy || s.turn.active;
+        }
+        want := busy && (mode != 0) && !self.stopping;
+        if self.awake.len() > 0 {
+            (done, _, _) := tool_builtins::try_wait(&self.awake[0]);
+            if done {
+                self.awake.remove(0);
+                self.awake_retry_ms = mono_ms() + 60000;
+            } else if !want || (self.awake_mode != mode) {
+                proc := self.awake.remove(0);
+                self.reap_proc_async(proc, 200);
+            }
+            return;
+        }
+        if !want || (mono_ms() < self.awake_retry_ms) {
+            return;
+        }
+        mut argv := string[];
+        inhibit := prov_router::find_program(b"systemd-inhibit");
+        if fs::exists(inhibit.bytes()) {
+            what := if mode == 2 { "--what=idle:sleep:handle-lid-switch" } else { "--what=idle:sleep" };
+            argv = string[inhibit, what.to_string(), "--who=Borg".to_string(), "--why=A Borg turn is running".to_string(), "--mode=block".to_string(), "sleep".to_string(), "infinity".to_string()];
+        } else {
+            caf := prov_router::find_program(b"caffeinate");
+            if fs::exists(caf.bytes()) {
+                argv = string[caf, (if mode == 2 { "-is" } else { "-i" }).to_string()];
+            }
+        }
+        if argv.len() == 0 {
+            self.awake_retry_ms = mono_ms() + 600000;
+            return;
+        }
+        spec := tool_cua::SpawnSpec { argv: argv, env: string[], cwd: "".to_string(), stdin_pipe: false, stdout_pipe: false, die_with_parent: true };
+        match tool_cua::spawn_process(&spec) {
+            e: tool_cua::CuaError => { self.awake_retry_ms = mono_ms() + 60000; },
+            proc: ffi_sys::BorgProc => {
+                self.awake.push(proc);
+                self.awake_mode = mode;
+            }
         }
     }
 
@@ -7906,8 +7965,10 @@ impl Daemon {
                 self.finish_step(si, use_tools, stop == .Cancelled);
             },
             .ProviderError(f) => {
-                transient := (f.class == .RetryAfter) || (f.code == "protocol_error");
-                self.recover_turn(si, f.code.bytes(), f"{f.code}: {f.message}".bytes(), transient, 0);
+                if !((f.class == .RefreshOnce) && self.refresh_login_once(si)) {
+                    transient := (f.class == .RetryAfter) || (f.code == "protocol_error");
+                    self.recover_turn(si, f.code.bytes(), f"{f.code}: {f.message}".bytes(), transient, 0);
+                }
             },
             .UsageUpdate(u) => {
                 self.absorb_step_usage(si, u);
@@ -8369,6 +8430,38 @@ impl Daemon {
         turn := self.sessions[si].turn.id;
         self.drop_step(si);
         self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, f"{prov_auth::lane_label(lane)} login {cur} is out of quota ({why.text()}); continuing this turn on {next}".bytes(), b"login_switch");
+        self.open_stream(si);
+        true
+    }
+
+    // A 401 on a subscription login refreshes its token once and re-runs the step: the token can be
+    // revoked or rotated before its expiry.
+    fn refresh_login_once(&mut self, si: u64) -> bool {
+        if self.sessions[si].turn.auth_refreshed {
+            return false;
+        }
+        p := self.provider_id(si);
+        mut which := prov_auth::Provider::Claude;
+        if (p == "openai") || (p == "codex") {
+            which = .OpenAI;
+        } else if (p != "claude") && (p != "anthropic") {
+            return false;
+        }
+        auth := self.auth() ?? return false;
+        base := self.cfg.provider_base.bytes().copy();
+        now := prov_auth::now_ms();
+        cred := fresh_credential(&auth, which, &base, now, "route") ?? return false;
+        if cred.billing != .Subscription {
+            return false;
+        }
+        self.sessions[si].turn.auth_refreshed = true;
+        match prov_router::force_refresh(&auth, which, &base, now) {
+            e: prov_auth::AuthError => { return false; },
+            _ => {}
+        }
+        turn := self.sessions[si].turn.id;
+        self.drop_step(si);
+        self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, b"The provider rejected the login's token; refreshed it and retrying", b"turn_retry");
         self.open_stream(si);
         true
     }
@@ -16885,9 +16978,6 @@ impl Daemon {
             jm("access", jint(access)),
             jm("response_language", jint(borg_config::language_index(&prefs.response_language, false) ?? 0)),
             jm("steer_active", jbool(prefs.steer_active)),
-            jm("commit", jobj(json::Member[jm("model", jstr(prefs.commit_model.bytes())), jm("effort", jstr(prefs.commit_effort.bytes()))])),
-            jm("title", jobj(json::Member[jm("model", jstr(prefs.title_model.bytes())), jm("effort", jstr(prefs.title_effort.bytes()))])),
-            jm("thread_titles", jint(prefs.thread_titles)),
             jm("lanes", lanes),
             jm("custom_providers", customs),
             jm("pinned_models", strings_json(&prefs.pinned_models)),
@@ -16899,11 +16989,9 @@ impl Daemon {
             jm("auto_expand_thinking", jbool(prefs.auto_expand_thinking)),
             jm("tool_click_inline", jbool(prefs.tool_click_inline)),
             jm("action_descriptors", jbool(prefs.action_descriptors)),
-            jm("wrap_action_rows", jbool(prefs.wrap_action_rows)),
             jm("show_done_at", jbool(prefs.show_done_at)),
             jm("user_label", jstr(prefs.user_label.bytes())),
             jm("assistant_label", jstr(prefs.assistant_label.bytes())),
-            jm("colours", strings_json(&prefs.colours)),
             jm("ui_language", jint(borg_config::language_index(&prefs.ui_language, true) ?? 0)),
             jm("cursor", jint(prefs.cursor)),
             jm("icons", jstr(prefs.icons.bytes())),
@@ -17973,19 +18061,6 @@ impl Daemon {
             }
             return self.settings_json(si);
         }
-        if method == b"settings.set_helper" {
-            kind := jget_str(params, b"kind");
-            if (kind != "commit") && (kind != "title") {
-                return derr(b"kind must be commit or title");
-            }
-            if params.get(b"model").is_some() {
-                self.write_setting(f"{kind}_model".bytes(), param_text(params, b"model").bytes())?;
-            }
-            if params.get(b"effort").is_some() {
-                self.write_setting(f"{kind}_effort".bytes(), param_text(params, b"effort").bytes())?;
-            }
-            return self.settings_json(si);
-        }
         if method == b"settings.set_pinned_models" {
             models := jget_strs(params, b"models");
             self.edit_user_config(&string["pinned_models".to_string()], Some(borg_config::strings_toml(&models)))?;
@@ -18299,6 +18374,10 @@ impl Daemon {
         while self.warm_acp.len() > 0 {
             mut w := self.warm_acp.remove(0);
             w.proc.close();
+        }
+        while self.awake.len() > 0 {
+            a := self.awake.remove(0);
+            tool_builtins::terminate(&a, 200);
         }
         while self.reaping.len() > 0 {
             rp := self.reaping.remove(0);

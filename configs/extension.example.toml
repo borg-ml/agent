@@ -58,37 +58,16 @@ allowed_tools = ["search", "read"]
 entrypoint = "workflows/review.blu"
 description = "Review the current change"
 
-# Versioned declarative registrations resolve only to the workflow snapshot.
-# Tools, commands, and lifecycle hooks can read their bounded JSON object with
-# borg_workflow_arguments(call_id). Supported hook events include turn start/
-# completion, tool/command before and after execution, and before_compaction.
+# Tools resolve to the workflow snapshot and read their bounded JSON object with
+# borg_workflow_arguments(call_id).
 [api]
 version = 1
-
-[api.keybindings]
-# send = ["ctrl+enter"]
-
-[api.aliases]
-# ship = "/fast on"
-
-[api.transforms.concise]
-append_system_prompt = "Prefer concise release notes."
-append_context = "Keep the release checklist in view."
-
-[api.hooks.after_turn]
-event = "turn_completed"
-workflow = "review"
-effect = "idempotent"
 
 [api.tools.review]
 workflow = "review"
 description = "Run the durable review workflow"
 input_schema = { type = "object" }
 effect = "at_most_once"
-
-[api.commands.review]
-workflow = "review"
-description = "Run the durable review command"
 
 # Blu also accepts .lua and .luau entrypoints; .luau selects Luau semantics
 # inside the embedded Blu engine.

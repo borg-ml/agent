@@ -260,17 +260,16 @@ fn sections(st: &mut Stats) {
     for i in tui_settings::SECTIONS {
         sidebar = sidebar && shows(&g, tui_settings::section_label(i).bytes());
     }
-    check(st, "sidebar lists the ten sections", sidebar);
+    check(st, "sidebar lists every section", sidebar);
     check(st, "title, search and close", shows(&g, "⚙ Settings") && shows(&g, "⌕ Type to search") && shows(&g, "✕ Close"));
     head := find(&g, "Agent  Model, reasoning and how Borg works") ?? 0;
     check(st, "current section marked orange on ROW_SELECTED", (head != 0) && (g.get(col_of(&g, head, "▌ Agent"), head.u16()).fg == tui_term::BORG_ORANGE) && (g.get(col_of(&g, head, "▌ Agent"), head.u16()).bg == tui_term::SETTINGS_ROW_SELECTED));
     expect := [
         "Model|Reasoning effort|Speed|Access|Reply language|Messages while working",
-        "Commit model|Commit model route|Commit reasoning|Thread titles|Title model|Title model route|Title reasoning",
         "Claude|ChatGPT|Gemini|OpenCode Go|GLM Coding Plan|Kimi Code|Qwen Coding Plan|OpenRouter|Vercel AI Gateway|Grok Build|Muse Code|Add custom provider",
         "Pinned models|Fallback chain|New fallback|Add fallback",
-        "Replies appear|File edits|Open tool details|Show thinking|Clicking a tool|Action summaries|Wrap long actions|Completion times",
-        "Your name|Borg's name|Your name colour|Your message colour|Borg's name colour|Borg's message colour",
+        "Replies appear|File edits|Open tool details|Show thinking|Clicking a tool|Action summaries|Completion times",
+        "Your name|Borg's name",
         "Interface language|Cursor|Icons|Animations|Refresh rate|Streaming refresh rate|Horizontal margin|Message box height|Status footer|Recent directories|Shortcut numbers",
         "Desktop notification|Sound",
         "Target workspace|Capture mode|Hold button|Region confirm|Multi-frame surface|Multi-frame FPS|Max attached frames|Voice dictation|Capture sounds|Recording HUD|Scroll session switch|Capture notifications|Screenshot directory|Context state file|Context hook command",
@@ -288,14 +287,8 @@ fn sections(st: &mut Stats) {
     press(&mut s, .Tab);
     check(st, "Tab wraps to the first section", s.section() == 0);
     press(&mut s, .BackTab);
-    check(st, "BackTab goes to the previous section", s.section() == 9);
-    names := screen_with(tui_settings::SettingsValues::defaults());
-    mut n := names;
-    goto(&mut n, tui_settings::SECTION_NAMES);
-    ng := draw(&mut n, 120, 40, None, 1000);
-    y := find(&ng, "Your name colour") ?? 0;
-    sw := col_of(&ng, y, "██");
-    check(st, "colour rows draw a swatch in their colour", (y != 0) && (ng.get(sw, y.u16()).fg == tui_term::Color::rgb(74, 163, 255)));
+    check(st, "BackTab goes to the previous section", s.section() == tui_settings::SECTIONS - 1);
+    mut n := screen_with(tui_settings::SettingsValues::defaults());
     small := draw(&mut n, 30, 9, None, 1000);
     check(st, "tiny window asks for more room", shows(&small, "Settings need a larger"));
 }
@@ -336,8 +329,8 @@ fn mouse(st: &mut Stats) {
     cx := col_of(&hovered, y, "✕");
     check(st, "hovered close is black on white", (hovered.get(cx, y.u16()).fg == tui_term::BLACK) && (hovered.get(cx, y.u16()).bg == tui_term::WHITE));
     check(st, "close button closes", has_close(&click(&mut s, hit(&s, .Close), 1000)));
-    click(&mut s, hit(&s, .Section(4)), 1000);
-    check(st, "a section click opens it", s.section() == 4);
+    click(&mut s, hit(&s, .Section(tui_settings::SECTION_TRANSCRIPT)), 1000);
+    check(st, "a section click opens it", s.section() == tui_settings::SECTION_TRANSCRIPT);
     draw(&mut s, 120, 40, None, 1000);
     word := hit(&s, .Option(tui_settings::OptionAt { row: 0, option: 1 }));
     acts := click(&mut s, word, 1000);
@@ -369,21 +362,6 @@ fn mouse(st: &mut Stats) {
     check(st, "Enter edits a text row", s.is_editing());
     blur := s.handle_mouse(&tui_term::MouseEvent { kind: .Down, button: .Left, x: 0, y: 0, mods: 0 }, None, 1000);
     check(st, "clicking elsewhere saves the field", has_config(&blur, "user_label", "Ada") && !s.is_editing());
-    s.select(.AssistantLabelColour, 1000);
-    press(&mut s, .Enter);
-    for _ in 7 {
-        press(&mut s, .Backspace);
-    }
-    type_in(&mut s, "00FF00");
-    live := draw(&mut s, 120, 40, None, 1000);
-    ly := find(&live, "Borg's name colour") ?? 0;
-    check(st, "the swatch previews a typed colour", live.get(col_of(&live, ly, "██"), ly.u16()).fg == tui_term::Color::rgb(0, 255, 0));
-    check(st, "colours are saved lower-case with #", has_config(&press(&mut s, .Enter), "assistant_label_color", "#00ff00"));
-    s.select(.UserLabelColour, 1000);
-    press(&mut s, .Enter);
-    type_in(&mut s, "zz");
-    press(&mut s, .Enter);
-    check(st, "a bad colour keeps the field open with the rule", s.is_editing() && (s.error() == "Use a hex colour such as #4aa3ff."));
 }
 
 fn lanes(st: &mut Stats) {
@@ -681,9 +659,6 @@ fn numbers_and_models(st: &mut Stats) {
         }
     }
     check(st, "Language servers runs /lsp", lsp);
-    goto(&mut m, tui_settings::SECTION_HELPERS);
-    edit_field(&mut m, .CustomCommitModel, "grok::grok-code");
-    check(st, "helper routes must be model-only", m.error() == "Use a model-only route, not an external agent loop.");
 }
 
 // ---- sign-in view ----

@@ -52,13 +52,6 @@ fn has_node(node: (&Toml)?) -> bool {
     }
 }
 
-fn is_set(v: &(string?)) -> bool {
-    match v {
-        Some(s) => { return true; },
-        None => { return false; }
-    }
-}
-
 fn toml_fault(text: &str) -> u8 {
     match parse_toml(text) {
         doc: Toml => { return 255; },
@@ -182,11 +175,10 @@ fn config_checks(t: &mut Tally) {
     d := BorgConfig::parse("")!;
     c := d.capabilities;
     check(t, c.multiplayer && c.subagents && c.autonomous_team && c.shared_work && c.presence && c.cloud_sync && c.web_relay, "config: default-on capabilities");
-    check(t, c.auto_resume_usage_limits && c.watcher_yield && !c.resume_paused_goal_on_message && !c.claude_refusal_fallback, "config: default capability flags");
+    check(t, c.auto_resume_usage_limits && !c.resume_paused_goal_on_message && !c.claude_refusal_fallback, "config: default capability flags");
     check(t, d.prompt_append == "" && d.updates.auto_install && d.updates.check_interval_hours == 24, "config: prompt and updates defaults");
     check(t, !d.compaction.after_answer && d.compaction.idle_before_cache_expiry && d.compaction.idle_min_context_tokens == 200000, "config: compaction defaults");
     check(t, d.warming == .Idle && !d.allow_project_mcp, "config: warming and extension defaults");
-    check(t, !is_set(&d.shell_command) && !is_set(&d.git_identity), "config: no shell or git identity override");
     check(t, d.models.fallback.len() == 0 && d.models.chains.len() == 0, "config: no fallback chain");
 
     text := "
@@ -207,10 +199,6 @@ idle_min_context_tokens = 50_000
 mode = \" OFF \"
 [extensions]
 allow_project_mcp = true
-[shell]
-command = \"fish\"
-[git]
-identity = \"Bot <bot@example.com>\"
 [approvals]
 reviewer_model = \"claude-haiku-5-5\"
 reviewer_effort = \"low\"
@@ -227,11 +215,10 @@ anything = 1
     check(t, !o.capabilities.multiplayer && !o.capabilities.subagents && !o.capabilities.cloud_sync, "config: capability overrides");
     check(t, o.capabilities.shared_work && o.capabilities.autonomous_team && o.capabilities.web_relay, "config: raw values are kept");
     e := o.capabilities.effective();
-    check(t, !e.shared_work && !e.presence && !e.autonomous_team && !e.web_relay && e.watcher_yield, "config: dependent features follow their parents");
+    check(t, !e.shared_work && !e.presence && !e.autonomous_team && !e.web_relay, "config: dependent features follow their parents");
     check(t, o.prompt_append == "Be terse." && !o.updates.auto_install && o.updates.check_interval_hours == 6, "config: prompt and updates overrides");
     check(t, o.compaction.after_answer && o.compaction.idle_before_cache_expiry && o.compaction.idle_min_context_tokens == 50000, "config: compaction overrides");
     check(t, o.warming == .Off && o.allow_project_mcp, "config: warming spellings and extensions");
-    check(t, text_of(&o.shell_command) == "fish" && text_of(&o.git_identity) == "Bot <bot@example.com>", "config: shell and git");
     check(t, text_of(&o.approvals.reviewer_model) == "claude-haiku-5-5" && text_of(&o.approvals.reviewer_effort) == "low", "config: approvals");
     check(t, o.models.fallback.len() == 4 && o.models.chains.len() == 3, "config: models parsed");
     routes := o.resolve_fallback()!;
@@ -280,16 +267,14 @@ fn write_fails(path: &str, key: &str, value: &str) -> bool {
 
 fn settings_checks(t: &mut Tally) {
     d := BorgConfig::defaults();
-    check(t, d.prefs.steer_active && d.prefs.thread_titles == 1 && d.prefs.colours.len() == 4 && d.prefs.icons == "unicode" && d.prefs.refresh_fps == 120 && !d.dictation.enabled && d.lsp.enabled && d.lsp.idle_timeout_secs == 600 && d.mcp_servers.len() == 0, "settings: defaults match the settings screen's");
+    check(t, d.prefs.steer_active && d.prefs.icons == "unicode" && d.prefs.refresh_fps == 120 && !d.dictation.enabled && d.lsp.enabled && d.lsp.idle_timeout_secs == 600 && d.mcp_servers.len() == 0, "settings: defaults match the settings screen's");
 
     text := "effort = \"high\"
 fast = true
 permission_mode = \"manual\"
 response_language = \"de\"
-thread_titles = 2
 pinned_models = [\"claude-opus-5-5\", \"gpt-6-sol\"]
 diff_expansion = \"collapsed\"
-colours = [\"#000000\", \"#111111\", \"#222222\", \"#333333\"]
 ui_language = \"es\"
 cursor = \"block\"
 icons = \"nerd\"
@@ -301,8 +286,7 @@ user_label = \"me \\\"quoted\\\"\"
 
 [capture]
 mode = \"still\"
-hotkey = \"Super+Shift+S\"
-include_cursor = true
+target_workspace = \"agent\"
 region_confirm = false
 
 [dictation]
@@ -338,15 +322,15 @@ models = [{ id = \"m1\", name = \"Model One\", context_window = 128000, max_outp
 ";
     c := BorgConfig::parse(text)!;
     p := &c.prefs;
-    check(t, p.effort == "high" && p.fast && p.permission_mode == "manual" && p.access_index(1) == 2 && p.response_language == "de" && p.thread_titles == 2, "settings: agent and model preferences");
-    check(t, p.pinned_models.len() == 2 && p.pinned_models[1] == "gpt-6-sol" && p.diff_expansion == 1 && p.colours[3] == "#333333" && p.ui_language == "es" && p.cursor == 2 && p.icons == "nerd", "settings: transcript and appearance preferences");
+    check(t, p.effort == "high" && p.fast && p.permission_mode == "manual" && p.access_index(1) == 2 && p.response_language == "de", "settings: agent and model preferences");
+    check(t, p.pinned_models.len() == 2 && p.pinned_models[1] == "gpt-6-sol" && p.diff_expansion == 1 && p.ui_language == "es" && p.cursor == 2 && p.icons == "nerd", "settings: transcript and appearance preferences");
     check(t, p.refresh_fps == 60 && p.notifications == 2 && p.keep_awake == 2 && p.auto_copy && p.user_label == "me \"quoted\"" && p.assistant_label == "borg", "settings: numbers, alerts and labels");
     mut cap_mode := false;
     match c.capture.get("mode") {
         Some(v) => { match v { .Str(s) => { cap_mode = s == "still"; }, _ => {} } },
         None => {}
     }
-    check(t, cap_mode && c.capture.get("hotkey").is_some(), "settings: [capture] is kept as written");
+    check(t, cap_mode && c.capture.get("target_workspace").is_some(), "settings: [capture] is kept as written");
     check(t, c.dictation.enabled && c.dictation.backend == "parakeet" && c.dictation.model == "parakeet-tdt", "settings: [dictation]");
     check(t, c.lsp.enabled && c.lsp.idle_timeout_secs == 120, "settings: [lsp]");
     m := &c.mcp_servers;
@@ -356,10 +340,9 @@ models = [{ id = \"m1\", name = \"Model One\", context_window = 128000, max_outp
     cp := &c.custom_providers;
     check(t, cp.len() == 1 && cp[0].id == "myco" && cp[0].api_format == "openai" && cp[0].active_key == "work" && cp[0].models.len() == 1 && cp[0].models[0].context_window == 128000 && cp[0].models[0].thinking, "settings: [custom_providers.<id>]");
 
-    check(t, BorgConfig::parse("icons = \"nerd_font\"\nthread_titles = \"same_provider\"\n")!.prefs.icons == "nerd", "settings: the settings screen's own spellings load");
+    check(t, BorgConfig::parse("icons = \"nerd_font\"\n")!.prefs.icons == "nerd", "settings: the settings screen's own spellings load");
     check(t, config_error("refresh_fps = 0\n") == "refresh_fps", "settings: out-of-range number refused");
     check(t, config_error("cursor = \"wide\"\n") == "cursor", "settings: unknown choice refused");
-    check(t, config_error("colours = [\"#fff\"]\n") == "colours", "settings: colours need four #rrggbb");
     check(t, config_error("[custom_providers.x]\napi_format = \"soap\"\n") == "custom_providers.x.api_format", "settings: unknown api_format refused");
 
     // Serialization: the written text loads back to the same settings and is stable.
@@ -368,7 +351,7 @@ models = [{ id = \"m1\", name = \"Model One\", context_window = 128000, max_outp
     again := parse_toml(&out)!;
     check(t, borg_config::toml_to_text(&again) == out, "settings: serialization is stable");
     c2 := BorgConfig::from_toml(&again)!;
-    check(t, c2.prefs.user_label == "me \"quoted\"" && c2.prefs.pinned_models.len() == 2 && c2.mcp_servers.len() == 4 && c2.mcp_servers[1].headers.len() == 1 && c2.custom_providers[0].models[0].max_output == 8192 && c2.capture.get("include_cursor").is_some(), "settings: the serialized document loads the same settings");
+    check(t, c2.prefs.user_label == "me \"quoted\"" && c2.prefs.pinned_models.len() == 2 && c2.mcp_servers.len() == 4 && c2.mcp_servers[1].headers.len() == 1 && c2.custom_providers[0].models[0].max_output == 8192 && c2.capture.get("target_workspace").is_some(), "settings: the serialized document loads the same settings");
     check(t, str_at(&again, "capture", "region_confirm") == "<not a string>", "settings: unknown capture keys survive a rewrite");
 
     added := borg_config::toml_set(&doc, &borg_config::dotted("mcp.added"), &borg_config::mcp_server_toml(&c.mcp_servers[1]));
@@ -385,15 +368,13 @@ models = [{ id = \"m1\", name = \"Model One\", context_window = 128000, max_outp
     borg_config::set_config_key(&path, "response_streaming", "token")!;
     borg_config::set_config_key(&path, "prevent_sleep", "lid")!;
     borg_config::set_config_key(&path, "speed", "ultrafast")!;
-    borg_config::set_config_key(&path, "assistant_label_color", "#ABCDEF")!;
     borg_config::set_config_key(&path, "capture.region_confirm", "false")!;
     borg_config::set_config_key(&path, "dictation.enabled", "on")!;
     borg_config::set_config_key(&path, "access", "0")!;
-    borg_config::set_config_key(&path, "thread_titles", "off")!;
     written := fs::read_text(path.bytes()) ?? "".to_string();
     w := BorgConfig::parse(&written)!;
-    check(t, w.prefs.effort == "xhigh" && w.prefs.streaming_word && w.prefs.keep_awake == 2 && w.prefs.ultrafast && !w.prefs.fast && w.prefs.colours[2] == "#abcdef" && w.prefs.colours[0] == "#4aa3ff", "settings: set_config_key writes typed values under their agent.toml keys");
-    check(t, w.dictation.enabled && w.prefs.permission_mode == "full_access" && w.prefs.thread_titles == 0, "settings: tables and choices are written");
+    check(t, w.prefs.effort == "xhigh" && w.prefs.streaming_word && w.prefs.keep_awake == 2 && w.prefs.ultrafast && !w.prefs.fast, "settings: set_config_key writes typed values under their agent.toml keys");
+    check(t, w.dictation.enabled && w.prefs.permission_mode == "full_access", "settings: tables and choices are written");
     wdoc := parse_toml(&written)!;
     check(t, str_at(&wdoc, "search", "backend") == "exa" && str_at(&wdoc, "capture", "region_confirm") == "<not a string>", "settings: unrelated sections are preserved");
     check(t, write_fails(&path, "refresh_fps", "0") && write_fails(&path, "no_such_setting", "1") && write_fails(&path, "cursor", "wide"), "settings: invalid writes are refused");

@@ -111,11 +111,8 @@ user → bg (30,40,56) text (186,220,255); borg → bg (59,37,21) text (255,212,
 | Blue (4) | — | diagnostics `●` (other severities) |
 
 ### 1.3 Themes
-There is exactly **one** built-in theme (`Theme::builtin`). User-overridable tokens (`agent.toml`, Settings → "Names & colours",
-`#RRGGBB` validated, live swatch preview): `user_label` "user", `assistant_label` "borg", and `colours` =
-[user label #4aa3ff, user message #c6e4ff, assistant label #ff8e24, assistant message #ffffff] (also settable as
-`user_label_color`, `user_message_color`, `assistant_label_color`, `assistant_message_color`). The labels are applied;
-the colours are stored and previewed in Settings, but the transcript renders with the built-in accents.
+There is exactly **one** built-in theme (`Theme::builtin`). The transcript labels are configurable (`agent.toml`, Settings →
+"Names"): `user_label` "user", `assistant_label` "borg"; their colours are the built-in accents.
 
 ### 1.4 Animated colors
 * **Sunburst shimmer** (`sunburst_color`): 3-stop gradient (255,132,112) → (255,168,64) → (255,222,120); intensity =
@@ -171,7 +168,7 @@ the `keys ?` pill opens the command palette. `key_hints=false` hides them. The l
 Right-aligned metadata: `billing · N shells · N watchers · N to-dos · cwd · branch · ↑N · ↓N · ⚙`.
 billing LightMagenta (click → provider settings), shells USER_LABEL_BLUE (click → shell menu), watchers WATCH_PURPLE (click → watcher table
 WATCHER STATE EVENTS; click a running row stops it), to-dos TODO_ORANGE (click → plan tooltip), cwd Gray (click → directory picker, `/dir`),
-branch (dirty: click = commit+push with helper model; clean: git picker), `↑N` click = push, `↓N` click = pull, `⚙` DarkGray (click = settings);
+branch (dirty: click = commit+push; clean: git picker), `↑N` click = push, `↓N` click = pull, `⚙` DarkGray (click = settings);
 all hover-underline. The path is never ellipsized; settings, watchers, billing, then git drop first.
 
 ### 2.3 Copy/notice line
@@ -203,7 +200,7 @@ One row: `"  " + "HH:MM  " + glyph + " " + name(padded to 9) + "  " + detail + [
   backgrounded USER_LABEL_BLUE bold with suffix ` · Running in background` in BACKGROUND_RUNNING_TEXT; Delegation SUBAGENT_PURPLE bold;
   Reasoning Gray bold italic. Lifecycle rows (non-call): Agent SUBAGENT_PURPLE (Peer PEER_PURPLE), Watch WATCH_PURPLE, Error LightRed.
 * Gutter/glyph DarkGray; Gray when hovered. Hover tints the summary rows with MESSAGE_HOVER_BG.
-* Elapsed: whole seconds only, hidden < 1 s (`3s`, `1m 05s`, `2h 07m`). Rows always clip to one row (`wrap_action_rows` is stored but not applied).
+* Elapsed: whole seconds only, hidden < 1 s (`3s`, `1m 05s`, `2h 07m`). Rows always clip to one row.
 * Right-click opens the action menu (§4).
 
 ### 3.3 Tool rows — expanded
@@ -306,7 +303,7 @@ proportional to scroll/scroll_max. Hidden when content fits.
 Not implemented: there are no keyboard click-target badges. `key_hints` (default true, Settings → "Shortcut numbers") only shows or hides the footer key hints (§2.2).
 
 ### 3.17 Settings / sign-in
-Sections: Agent, Helper models, Providers, Models, Transcript, Names & colours, Appearance, Notifications, Capture, System.
+Sections: Agent, Providers, Models, Transcript, Names, Appearance, Notifications, Capture, System.
 Selected nav BORG_ORANGE bold on ROW_SELECTED with a `▌ ` marker, segments SEGMENT/SEGMENT_HOVER, pending edits expire 3 s. Sign-in: QR
 (half-block Dense1x2, 1-module quiet zone), link chunks, device code, paste field on FIELD bg; max width 100.
 

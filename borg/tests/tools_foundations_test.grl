@@ -1062,7 +1062,7 @@ manifest_version = 1
 id = \"capture\"
 version = \"0.1.0\"
 name = \"Borg capture\"
-description = \"Screen, voice and selection capture delivered to a session as host Prompt commands.\"
+description = \"Screen, voice and selection capture delivered to a session.\"
 runtime_access = \"trusted\"
 borg_version = \">=2.0.0\"
 
@@ -1079,35 +1079,6 @@ args = [
 [api]
 version = 1
 
-[api.commands.capture]
-workflow = \"capture\"
-description = \"Start capturing; frames and transcripts arrive as attachments of a host Prompt.\"
-effect = \"at_most_once\"
-scope = \"session\"
-
-[api.commands.stop]
-workflow = \"capture\"
-description = \"Stop capturing and deliver what was captured.\"
-effect = \"at_most_once\"
-
-[api.commands.cancel]
-workflow = \"capture\"
-description = \"Discard the capture in progress.\"
-
-[api.commands.status]
-workflow = \"capture\"
-description = \"Report whether a capture is running.\"
-effect = \"pure\"
-
-[api.commands.doctor]
-workflow = \"capture\"
-description = \"Diagnose capture prerequisites.\"
-effect = \"pure\"
-
-[api.transforms.capture]
-append_context = '''
-Captured frames and transcripts arrive as attachments of a host Prompt (steer or queue).
-'''
 ".to_string()
 }
 
@@ -1124,9 +1095,8 @@ fn manifest_tests(t: &mut Tally) {
     check(
         t,
         (native.api.tools.len() == 1)
-            && (native.api.tools[0].effect == tool_extensions::EffectClass::AtMostOnce)
-            && (native.api.commands.len() == 1),
-        "native tool and command"
+            && (native.api.tools[0].effect == tool_extensions::EffectClass::AtMostOnce),
+        "native tool"
     );
     schema := json::parse(native.api.tools[0].input_schema.bytes())!;
     check(
@@ -1139,9 +1109,7 @@ fn manifest_tests(t: &mut Tally) {
     names := tool_extensions::wire_names(&native)!;
     check(
         t,
-        (names.len() == 2) && (names[0] == "ext__native__run") && (
-            names[1] == "extcmd__native__run"
-        ),
+        (names.len() == 1) && (names[0] == "ext__native__run"),
         "native wire names"
     );
     match tool_extensions::check_package_files(&native, b".borg/extensions/native") {
@@ -1174,30 +1142,9 @@ fn manifest_tests(t: &mut Tally) {
     capture := manifest_ok(capture_manifest().bytes())!;
     check(
         t,
-        (capture.api.commands.len() == 5)
-            && (capture.workflows[0].runtime == tool_extensions::WorkflowRuntime::Python)
+        (capture.workflows[0].runtime == tool_extensions::WorkflowRuntime::Python)
             && (capture.workflows[0].args.len() == 3),
         "capture manifest"
-    );
-    check(
-        t,
-        (capture.api.commands[0].scope == tool_extensions::ApiScope::Session) && (
-            capture.api.commands[2].effect == tool_extensions::EffectClass::Idempotent
-        ),
-        "capture command defaults"
-    );
-    check(
-        t,
-        capture.api.transforms[0].append_context.starts_with("Captured frames"),
-        "capture transform literal string"
-    );
-    capture_names := tool_extensions::wire_names(&capture)!;
-    check(
-        t,
-        (capture_names[1] == "extcmd__capture__stop") && (
-            tool_extensions::command_user_name(b"capture", b"doctor") == "/ext:capture:doctor"
-        ),
-        "capture wire names"
     );
     check(
         t,
@@ -1315,18 +1262,6 @@ fn manifest_tests(t: &mut Tally) {
         f"{MINIMAL}runtime_access = \"native\"\n",
         "[native]",
         "native access needs [native]"
-    );
-    rejects(
-        t,
-        f"{MINIMAL}[workflows.w]\nentrypoint = \"w.blu\"\n[api.hooks.h]\nevent = \"turn_started\"\nworkflow = \"nope\"\n",
-        "unknown workflow",
-        "hook workflow must exist"
-    );
-    rejects(
-        t,
-        f"{MINIMAL}[workflows.w]\nentrypoint = \"w.blu\"\n[api.hooks.h]\nevent = \"on_boot\"\nworkflow = \"w\"\n",
-        "unknown event",
-        "hook events"
     );
     rejects(
         t,

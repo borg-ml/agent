@@ -5,6 +5,17 @@ Git comparison.
 
 ## Unreleased (since 0.25.10)
 
+- `keep_awake` works: while a turn runs, borgd holds a sleep inhibitor
+  (`systemd-inhibit`, or `caffeinate` on macOS); `lid` also blocks lid-close
+  suspend.
+- A 401 on a Claude or ChatGPT subscription refreshes the login once and
+  retries the step instead of failing the turn.
+- Settings that never did anything are gone: the Helper models section
+  (`commit_model`, `title_model`, `thread_titles`), colour overrides,
+  `wrap_action_rows`, `[shell]`, `[git]`, `watcher_yield`, the `[remote]` and
+  capture hotkey writes, and extension `[api]` keybindings, aliases,
+  transforms, hooks and commands.
+
 - borgd puts project guidance in the system prompt again: `AGENTS.md` and
   `CLAUDE.md` from `~/.borg` and from the git root down to the session's
   directory (a `CLAUDE.md` that repeats its `AGENTS.md` is skipped), the skill
