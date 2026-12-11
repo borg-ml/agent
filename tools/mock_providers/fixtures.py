@@ -161,7 +161,7 @@ def acp_transcript(scenario, script):
 
 
 def acp_setup(client, append=True):
-    client.call("initialize", {"protocolVersion": 1, "clientCapabilities": {},
+    client.call("initialize", {"protocolVersion": 1, "clientCapabilities": {"session": {"compaction": {}}},
                                "clientInfo": {"name": "borg", "version": "2.0.0"}})
     params = {"cwd": "/workspace", "mcpServers": [{"name": "borg_agent", "command": "/usr/bin/borg",
                                                      "args": ["__agent-mcp"],

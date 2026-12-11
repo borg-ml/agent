@@ -5,6 +5,14 @@ Git comparison.
 
 ## Unreleased (since 0.25.8)
 
+- Gemini/ACP agents own their context: Borg no longer sends `/compact` at 45% of
+  the window or infers compactions from usage drops. It advertises ACP's
+  `session.compaction` capability and shows the agent's own compaction events;
+  `/compact` runs only when you ask and the agent offers it.
+- The context meter for ACP agents uses the window size the agent reports.
+- The system prompt no longer tells Claude that text before a tool call is
+  hidden, which made it repeat each progress update.
+
 ## 0.25.8 (2026-12-11)
 
 - Dictation now recovers from GPU resets and unresponsive Parakeet servers by

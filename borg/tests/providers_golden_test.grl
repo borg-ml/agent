@@ -967,6 +967,9 @@ fn acp_summary(events: &prov_acp::AcpEvent[]) -> string {
             },
             SetupDone(m) => {
                 out.append(&f"{m};");
+            },
+            Compaction(c) => {
+                out.append(&f"compaction {c.id} {c.status};");
             }
         }
     }

@@ -224,7 +224,16 @@ pub enum AcpEvent {
     // A line the transport must write back to the agent now.
     Reply(string),
     // A setup request (initialize, session/new, set_model, set_mode) completed.
-    SetupDone(string)
+    SetupDone(string),
+    // The agent's own context compaction (`compaction_update` / `compaction_summary_chunk`).
+    Compaction(CompactionUpdate)
+}
+
+// `status` is `running`, `completed` or `failed`; `error` is set only for a failure.
+pub struct CompactionUpdate {
+    pub id: string,
+    pub status: string,
+    pub error: string
 }
 
 struct Pending {
@@ -345,7 +354,12 @@ impl AcpClient {
         info.str("version", client_version);
         mut p := prov_types::JsonObject::new();
         p.set("protocolVersion", prov_types::jint(PROTOCOL_VERSION));
-        p.set("clientCapabilities", prov_types::JsonObject::new().value());
+        // ACP v1 agents report their own compactions only to clients that advertise it.
+        mut session := prov_types::JsonObject::new();
+        session.set("compaction", prov_types::JsonObject::new().value());
+        mut caps := prov_types::JsonObject::new();
+        caps.set("session", session.value());
+        p.set("clientCapabilities", caps.value());
         p.set("clientInfo", info.value());
         self.request("initialize", p.value())
     }
@@ -910,6 +924,14 @@ impl AcpClient {
                         )
                     );
                 }
+            },
+            "compaction_update" => {
+                st := prov_types::text_of(update, "status");
+                status := if st == "completed" { "completed" } else if (st == "failed") || (st == "cancelled") { "failed" } else { "running" };
+                out.push(.Compaction(CompactionUpdate { id: prov_types::text_of(update, "compactionId"), status: status.text(), error: prov_types::text_of(update, "error") }));
+            },
+            "compaction_summary_chunk" => {
+                out.push(.Compaction(CompactionUpdate { id: prov_types::text_of(update, "compactionId"), status: "running".text(), error: "".text() }));
             },
             _ => {}
         }
