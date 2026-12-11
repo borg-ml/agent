@@ -7337,7 +7337,12 @@ impl Daemon {
                     st := self.ctx_store;
                     _ := self.sessions[si].projector.commit_compaction(st, &key, &summary, split_idx, through);
                 }
-                after_tok := self.sessions[si].context_used;
+                // Agents like Antigravity report the `/compact` request's own usage (the full
+                // history plus the summary), not the compacted size. Trust only a real drop; the
+                // next prompt's usage report then sets the size without a second notice.
+                reported := self.sessions[si].context_used;
+                after_tok := if (reported > 0) && (reported < before_tok) { reported } else { 0 };
+                self.sessions[si].context_used = after_tok;
                 self.sessions[si].acp_peak_context = after_tok;
                 self.sessions[si].cache.last_volatile_note = "".to_string();
                 now := mono_ms();
@@ -7347,6 +7352,12 @@ impl Daemon {
                         f"Compacted context ({before_tok} -> {after_tok} tokens, {elapsed_s}s)."
                     } else {
                         f"Compacted context ({before_tok} -> {after_tok} tokens)."
+                    }
+                } else if before_tok > 0 {
+                    if elapsed_s > 0 {
+                        f"Compacted context (was {before_tok} tokens, {elapsed_s}s)."
+                    } else {
+                        f"Compacted context (was {before_tok} tokens)."
                     }
                 } else if elapsed_s > 0 {
                     f"Compacted context ({elapsed_s}s)."
@@ -16246,8 +16257,6 @@ impl Daemon {
             for c in &s.bg_cells {
                 if !c.done { shells_count += 1; }
             }
-        } else {
-            watches_count = self.watchers.list_watchers(None).len();
         }
         mut context_max := model_context_window(model.bytes(), &self.settings.custom_providers);
         if let Some(ce) = self.find_catalog_entry(provider.bytes(), model.bytes()) {

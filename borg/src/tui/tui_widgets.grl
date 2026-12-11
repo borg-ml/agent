@@ -849,7 +849,7 @@ pub fn hovered_pill(s: &tui_state::TuiState) -> tui_chrome::PillKind? {
 // ---- transcript entries (Model.items -> tui_render) ----
 
 fn looks_like_diff(s: &[u8]) -> bool {
-    return s.starts_with("diff ") || s.starts_with("@@") || s.starts_with("--- ") || s.starts_with("*** Begin Patch");
+    return s.starts_with("diff ") || s.starts_with("@@") || (s.starts_with("--- ") && s.find("\n+++ ").is_some()) || s.starts_with("*** Begin Patch");
 }
 
 fn ext_of(path: &[u8]) -> u8[] {
@@ -1311,6 +1311,9 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
         }
     }
     lower := it.label.to_lower();
+    mcp_tool := detail.to_lower();
+    // A code cell's output is whatever the script printed, never an edit to preview inline.
+    code_cell := (lower == "python") || (lower == "runtime_exec") || ((lower == "execute") && (mcp_tool.starts_with("mcp tool runtime_exec") || mcp_tool.starts_with("mcp tool python")));
     if it.kind == .Diff {
         name = "Edited".bytes().copy();
         detail = it.label.copy();
@@ -1323,7 +1326,7 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
             lang.push(58);
             lang.append(&e);
         }
-    } else if looks_like_diff(&it.output) {
+    } else if !code_cell && looks_like_diff(&it.output) {
         body = it.output.copy();
         output = u8[];
         lang = "diff".bytes().copy();
@@ -1332,7 +1335,7 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
             lang.push(58);
             lang.append(&e);
         }
-    } else if looks_like_diff(&it.input) {
+    } else if !code_cell && looks_like_diff(&it.input) {
         lang = "diff".bytes().copy();
         e := ext_of(path_without_range(&detail));
         if e.len() != 0 {
@@ -1498,7 +1501,8 @@ fn build_entry_for_item(m: &Model, i: u64, last_call: u64, width: u64) -> tui_re
     mut e := tui_render::RenderEntry::new(.Notice, &it.text);
     if k == .User {
         e = tui_render::RenderEntry::new(.User, &it.text);
-        e.label = v.user_label.copy();
+        e.from_agent = it.label.len() != 0;
+        e.label = if e.from_agent { it.label.copy() } else { v.user_label.copy() };
         for a in &it.attachments {
             e.attachments.push(a.copy());
         }
@@ -2787,11 +2791,8 @@ pub fn jump_visible(s: &tui_state::TuiState) -> bool {
     return !s.viewport.follow_tail && (s.viewport.scroll > 0);
 }
 
-// What the status line, the footer and the launch bar show.
-fn billing_for_active(m: &Model, model: &[u8]) -> u8[] {
-    if m.billing_label.len() != 0 {
-        return m.billing_label.copy();
-    }
+// The provider serving the active model, inferred from the model name when none is reported.
+fn active_provider(m: &Model, model: &[u8]) -> u8[] {
     v := &m.settings.values;
     mut prov := m.header.provider.to_lower();
     if prov.len() == 0 {
@@ -2825,38 +2826,59 @@ fn billing_for_active(m: &Model, model: &[u8]) -> u8[] {
             prov = "mistral-vibe".bytes().copy();
         }
     }
+    return prov;
+}
+
+fn provider_lane(prov: &[u8]) -> u64 {
+    if (prov == "claude") || (prov == "anthropic") {
+        return tui_settings::LANE_CLAUDE;
+    } else if (prov == "openai") || (prov == "codex") {
+        return tui_settings::LANE_CODEX;
+    } else if (prov == "gemini") || (prov == "google") || (prov == "antigravity") || (prov == "acp") {
+        return tui_settings::LANE_GEMINI;
+    } else if (prov == "opencode") || (prov == "opencode-go") {
+        return tui_settings::LANE_OPENCODE;
+    } else if prov == "glm" {
+        return tui_settings::LANE_GLM;
+    } else if prov == "kimi" {
+        return tui_settings::LANE_KIMI;
+    } else if prov == "qwen" {
+        return tui_settings::LANE_QWEN;
+    } else if prov == "openrouter" {
+        return tui_settings::LANE_OPENROUTER;
+    } else if prov == "vercel" {
+        return tui_settings::LANE_VERCEL;
+    } else if prov == "grok" {
+        return tui_settings::LANE_GROK;
+    } else if prov == "muse" {
+        return tui_settings::LANE_MUSE;
+    } else if (prov == "mistral-vibe") || (prov == "mistral") {
+        return tui_settings::LANE_MISTRAL_VIBE;
+    }
+    return tui_settings::NONE;
+}
+
+// The settings lane of the active model; `tui_settings::NONE` for custom providers.
+pub fn active_lane(m: &Model) -> u64 {
+    model := if m.header.model.len() != 0 { m.header.model.copy() } else { m.settings.values.model.copy() };
+    return provider_lane(&active_provider(m, &model));
+}
+
+// What the status line, the footer and the launch bar show.
+fn billing_for_active(m: &Model, model: &[u8]) -> u8[] {
+    if m.billing_label.len() != 0 {
+        return m.billing_label.copy();
+    }
+    v := &m.settings.values;
+    prov := active_provider(m, model);
+    ml := model.to_lower();
     if ml.starts_with("opencode-go/") {
         return "Go sub".bytes().copy();
     }
-    if (prov == "opencode") && !ml.starts_with("opencode-go/") {
+    if prov == "opencode" {
         return "OpenCode".bytes().copy();
     }
-    mut lane: u64 = 99;
-    if (prov == "claude") || (prov == "anthropic") {
-        lane = tui_settings::LANE_CLAUDE;
-    } else if (prov == "openai") || (prov == "codex") {
-        lane = tui_settings::LANE_CODEX;
-    } else if (prov == "gemini") || (prov == "google") || (prov == "antigravity") || (prov == "acp") {
-        lane = tui_settings::LANE_GEMINI;
-    } else if (prov == "opencode") || (prov == "opencode-go") {
-        lane = tui_settings::LANE_OPENCODE;
-    } else if prov == "glm" {
-        lane = tui_settings::LANE_GLM;
-    } else if prov == "kimi" {
-        lane = tui_settings::LANE_KIMI;
-    } else if prov == "qwen" {
-        lane = tui_settings::LANE_QWEN;
-    } else if prov == "openrouter" {
-        lane = tui_settings::LANE_OPENROUTER;
-    } else if prov == "vercel" {
-        lane = tui_settings::LANE_VERCEL;
-    } else if prov == "grok" {
-        lane = tui_settings::LANE_GROK;
-    } else if prov == "muse" {
-        lane = tui_settings::LANE_MUSE;
-    } else if (prov == "mistral-vibe") || (prov == "mistral") {
-        lane = tui_settings::LANE_MISTRAL_VIBE;
-    }
+    lane := provider_lane(&prov);
     if lane < v.lanes.len() {
         for a in &v.lanes[lane].accounts {
             if a.active {

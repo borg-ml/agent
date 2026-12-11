@@ -606,8 +606,14 @@ pub fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms:
             match parse_agent_notice(n.code_bytes(), n.text_bytes()) {
                 Some(parsed) => {
                     (ak, sender, body) := parsed;
-                    it = tui_widgets::Item::message(ak, block_id, &body);
-                    it.label = sender;
+                    if n.text_bytes().starts_with("[task from ") {
+                        // A subagent's assignment reads as a message from the agent that spawned it.
+                        it = tui_widgets::Item::message(.User, block_id, &body);
+                        it.label = tui_widgets::short_agent_name(&sender);
+                    } else {
+                        it = tui_widgets::Item::message(ak, block_id, &body);
+                        it.label = sender;
+                    }
                 },
                 None => {
                     it = tui_widgets::Item::message(.User, block_id, n.text_bytes());
@@ -2784,7 +2790,7 @@ impl AppController {
         }
         mut msgs := u8[][];
         for it in &self.model.items {
-            if (it.kind == .User) && (it.text.len() != 0) {
+            if (it.kind == .User) && (it.label.len() == 0) && (it.text.len() != 0) {
                 msgs.push(it.text.copy());
             }
         }
@@ -8370,7 +8376,13 @@ impl AppController {
                 }
             },
             .Settings => { self.open_settings(false); },
-            .Billing => { self.open_settings(true); },
+            .Billing => {
+                lane := tui_widgets::active_lane(&self.model);
+                self.open_settings(true);
+                if lane != tui_settings::NONE {
+                    self.model.settings.show_lane(lane);
+                }
+            },
             .Resume => { self.open_resume_picker(); },
             .KeyHints => { self.open_palette(); },
             .JumpToBottom => {

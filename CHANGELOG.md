@@ -10,6 +10,17 @@ Git comparison.
   still fails, Borg falls back to CPU transcription.
 - Failed recordings no longer block new ones, and transcription errors now
   show the server’s error message when available.
+- The welcome screen status reads Ready instead of Waiting when other sessions
+  have active watchers.
+- Gemini/ACP compaction no longer reports the compaction request's size as the
+  compacted size, or a second “Compacted context” card once the agent resumes.
+- Clicking the billing badge (for example “Claude sub”) opens that provider's
+  settings page.
+- “Ran Python” actions stay collapsed when their output happens to start with
+  `--- `; only real diffs preview inline.
+- A subagent's view opens with its assignment as a message card labelled with
+  the agent that spawned it (director or parent agent), instead of hiding it
+  in the first actions group.
 
 ## 0.25.7 (2026-12-10)
 
