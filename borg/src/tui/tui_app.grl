@@ -8931,9 +8931,13 @@ impl AppController {
                 match match_idx {
                     Some(k) => {
                         mut it := item;
+                        mut to_tail := false;
                         if it.kind == .Goal {
                             prev_start := self.model.items[k].at_ms;
                             same_obj := (it.text.len() == 0) || (self.model.items[k].text == it.text);
+                            // OG `upsert_goal`: a new status or objective moves the card to the end of
+                            // the transcript, so a completed goal shows crossed out where it finished.
+                            to_tail = !same_obj || (it.status != self.model.items[k].status);
                             is_term := (it.status == tui_render::GOAL_COMPLETE) || (it.status == tui_render::GOAL_CLEARED);
                             if same_obj && (prev_start != 0) {
                                 if is_term && (it.at_ms > prev_start) {
@@ -8956,7 +8960,20 @@ impl AppController {
                             }
                         }
                         it.rev = self.model.items[k].rev + 1;
-                        self.model.items[k] = it;
+                        if to_tail && (k + 1 < self.model.items.len()) {
+                            _ := self.model.items.remove(k);
+                            mut f: u64 = 0;
+                            match &self.model.focused_tool_idx {
+                                Some(x) => { f = x; },
+                                None => {}
+                            }
+                            if f > k {
+                                self.model.focused_tool_idx = Some(f - 1);
+                            }
+                            self.model.items.push(it);
+                        } else {
+                            self.model.items[k] = it;
+                        }
                     },
                     None => {
                         // New calls and reasoning open as the settings say.

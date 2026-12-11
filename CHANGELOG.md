@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.25.9)
 
+- A goal card moves to the end of the transcript when its status or objective
+  changes, so a completed goal shows crossed out where it finished.
+
 ## 0.25.9 (2026-12-11)
 
 - Gemini/ACP agents own their context: Borg no longer sends `/compact` at 45% of
