@@ -132,6 +132,10 @@ case "$cmd" in
     [ "$failed" -eq 0 ]
     ;;
   bins)
+    # Grail's unit cache does not key whether a module is the program entry, so a `*_main`
+    # module a test imports would be reused as a binary's entry (or vice versa) and fail to link.
+    export GRAIL_CACHE_DIR="$GRAIL_CACHE_DIR/bins"
+    mkdir -p "$GRAIL_CACHE_DIR"
     rel_flags=()
     for arg in "$@"; do
       if [ "$arg" = "--release" ]; then
