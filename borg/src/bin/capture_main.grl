@@ -63,7 +63,6 @@ extern "C" lib "c" as "sigaddset" fn c_sigaddset(set: CMutPtr, sig: i32) -> i32;
 extern "C" lib "c" as "pthread_sigmask" fn c_pthread_sigmask(how: i32, set: CPtr, old: CMutPtr) -> i32;
 extern "C" lib "c" as "signalfd" fn c_signalfd(fd: i32, set: CPtr, flags: i32) -> i32;
 extern "C" lib "c" as "localtime_r" fn c_localtime_r(t: CPtr, out: CMutPtr) -> CMutPtr;
-extern "C" lib "c" as "strlen" fn c_strlen(p: CMutPtr) -> u64;
 extern "C" lib "c" as "__errno_location" fn c_errno_location() -> CPtr;
 
 // ---------------------------------------------------------------- errors
@@ -3265,9 +3264,7 @@ fn open_session_window(rt: &mut Rt, session_id: &[u8], cwd: &[u8]) -> bool {
     ensure: Pending,
     stream: Pending,
     recording_id: string,
-    server: u64,
-    base_url: string,
-    model: string,
+    drt: ffi_media::BorgDictRuntime[],
     cap: u64,
     samples: u8[],
     level: f64,
@@ -3280,9 +3277,7 @@ fn new_dict(via_borgd: bool) -> Dict {
         ensure: Pending { fd: -1, buf: u8[], line: "".to_string(), done: true },
         stream: Pending { fd: -1, buf: u8[], line: "".to_string(), done: true },
         recording_id: "".to_string(),
-        server: 0,
-        base_url: "".to_string(),
-        model: "".to_string(),
+        drt: ffi_media::BorgDictRuntime[],
         cap: 0,
         samples: u8[],
         level: 0.0,
@@ -3352,22 +3347,31 @@ impl Dict {
         mut rc: i32 = 0;
         unsafe {
             rc = ffi_media::borg_dict_discover_env(&mut drt);
+            if (rc == 0) && (drt.accel.i32() == ffi_media::BorgDictAccel::Auto.i32()) {
+                best := ffi_media::borg_dict_pick_accel(drt.model);
+                if best.i32() != drt.accel.i32() {
+                    mut gpu_rt: ffi_media::BorgDictRuntime;
+                    grc := ffi_media::borg_dict_discover(drt.model, best, CPtr::null(), &mut gpu_rt);
+                    if (grc == 0) && (gpu_rt.runtime_installed != 0) && (gpu_rt.model_installed != 0) {
+                        drt = gpu_rt;
+                    }
+                }
+            }
         }
         if rc != 0 || drt.model_installed == 0 || drt.runtime_installed == 0 {
-            return err(b"local GPU dictation is not installed (run `borg dictation install`), or pass --note / --no-dictation");
+            return err(b"local dictation is not installed (run `borg dictation install`), or pass --note / --no-dictation");
         }
+        // Best-effort warm-up: if the GPU server cannot start right now, managed transcription
+        // will still recover or fall back to CPU when recording stops.
         mut out := ffi_media::PtrOut { val: 0 };
         unsafe {
-            rc = ffi_media::borg_dict_server_open(drt, 1, 60000, &mut out);
+            wrc := ffi_media::borg_dict_server_open(drt, 1, 30000, &mut out);
+            if (wrc == 0) && (out.val != 0) {
+                ffi_media::borg_dict_server_close(out.val);
+            }
         }
-        if rc != 0 || out.val == 0 {
-            return CapErr { msg: "failed to start the dictation server: " + ffi_media::strerror(rc).text() };
-        }
-        self.server = out.val;
-        unsafe {
-            self.base_url = ffi_media::borg_dict_server_base_url(out.val).to_bytes().text();
-            self.model = ffi_media::borg_dict_model_id(drt.model).to_bytes().text();
-        }
+        self.drt.clear();
+        self.drt.push(drt);
         ()
     }
 
@@ -3509,24 +3513,30 @@ impl Dict {
         if rc != 0 {
             return CapErr { msg: "failed to encode audio: " + ffi_media::strerror(rc).text() };
         }
+        if self.drt.len() == 0 {
+            return err(b"transcription failed: dictation runtime not prepared");
+        }
+        drt := self.drt.remove(0);
         data := ffi_media::take_buf(&mut wav);
-        url := cstr_of(self.base_url.bytes());
-        model := cstr_of(self.model.bytes());
         mut res: ffi_media::BorgDictResult;
         unsafe {
-            rc = ffi_media::borg_dict_transcribe_wav(url.cstr(), model.cstr(), CPtr::null(), &data, 120000, &mut res);
+            rc = ffi_media::borg_dict_transcribe_managed(drt, &data, 30000, 120000, &mut res);
         }
+        status := res.http_status;
+        body := ffi_media::take_dict_text(&mut res).trim().to_text_lossy();
         if rc != 0 {
+            if body.len() > 0 {
+                if status != 0 {
+                    return CapErr { msg: f"transcription failed (HTTP {status}): {body}" };
+                }
+                return CapErr { msg: "transcription failed: " + body };
+            }
+            if status != 0 {
+                return CapErr { msg: f"transcription failed (HTTP {status}): {ffi_media::strerror(rc).text()}" };
+            }
             return CapErr { msg: "transcription failed: " + ffi_media::strerror(rc).text() };
         }
-        mut text := "".to_string();
-        unsafe {
-            n := c_strlen(res.text);
-            raw := res.text.to_vec<u8>(n);
-            text = raw.trim().to_text_lossy();
-            ffi_media::borg_dict_result_free(&mut res);
-        }
-        text
+        body
     }
 
     fn cancel(&mut self) {

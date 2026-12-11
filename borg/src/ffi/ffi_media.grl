@@ -340,6 +340,7 @@ pub extern "C" lib "borg_media" fn borg_dict_server_base_url(server: u64) -> CSt
 pub extern "C" lib "borg_media" fn borg_dict_server_reused(server: u64) -> i32;
 pub extern "C" lib "borg_media" fn borg_dict_server_close(server: u64);
 pub extern "C" lib "borg_media" fn borg_dict_health(base_url: CStr, timeout_ms: i32) -> i32;
+pub extern "C" lib "borg_media" fn borg_dict_result_text(result: &mut BorgDictResult) -> CStr;
 pub extern "C" lib "borg_media" fn borg_dict_result_free(result: &mut BorgDictResult);
 pub extern "C" lib "borg_media" fn borg_dict_transcribe_wav(
     base_url: CStr,
@@ -352,6 +353,13 @@ pub extern "C" lib "borg_media" fn borg_dict_transcribe_wav(
 pub extern "C" lib "borg_media" fn borg_dict_transcribe_cli(
     rt: BorgDictRuntime,
     wav_path: CStr,
+    timeout_ms: i32,
+    out: &mut BorgDictResult
+) -> i32;
+pub extern "C" lib "borg_media" fn borg_dict_transcribe_managed(
+    rt: BorgDictRuntime,
+    wav: &[u8],
+    startup_timeout_ms: i32,
     timeout_ms: i32,
     out: &mut BorgDictResult
 ) -> i32;
@@ -411,6 +419,16 @@ pub fn take_buf(buf: &mut BorgBuf) -> u8[] {
             out = buf.data.to_vec<u8>(buf.len);
         }
         borg_buf_free(buf);
+    }
+    out
+}
+
+// Copies a dictation result's UTF-8 text (or error detail) and releases the result.
+pub fn take_dict_text(result: &mut BorgDictResult) -> u8[] {
+    mut out := u8[];
+    unsafe {
+        out = borg_dict_result_text(result).to_bytes();
+        borg_dict_result_free(result);
     }
     out
 }

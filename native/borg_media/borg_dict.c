@@ -1491,18 +1491,30 @@ static int http_request(const char *base_url, const char *method, const char *pa
     long clen = -1;
     for (char *line = strstr(buf, "\r\n"); line && *line; line = strstr(line + 2, "\r\n")) {
         char *h = line + 2;
-        if (!strncasecmp(h, "transfer-encoding:", 18) && strstr(h, "chunked"))
-            chunked = 1;
-        else if (!strncasecmp(h, "content-length:", 15))
+        char *eol = strstr(h, "\r\n");
+        size_t hlen = eol ? (size_t)(eol - h) : strlen(h);
+        if (hlen >= 18 && !strncasecmp(h, "transfer-encoding:", 18)) {
+            char saved = h[hlen];
+            h[hlen] = 0;
+            if (strstr(h, "chunked") || strstr(h, "CHUNKED"))
+                chunked = 1;
+            h[hlen] = saved;
+        } else if (hlen >= 15 && !strncasecmp(h, "content-length:", 15)) {
             clen = strtol(h + 15, NULL, 10);
+        }
     }
     char *body = hdr_end + 4;
     size_t blen = len - (size_t)(body - buf);
     if (chunked) {
         if ((rc = dechunk(body, blen, &blen)))
             goto out;
-    } else if (clen >= 0 && (size_t)clen < blen) {
-        blen = (size_t)clen;
+    } else if (clen >= 0) {
+        if (blen < (size_t)clen) {
+            rc = BORG_E_IO;
+            goto out;
+        }
+        if ((size_t)clen < blen)
+            blen = (size_t)clen;
     }
     if (blen > MAX_RESPONSE_BYTES) {
         rc = BORG_E_TOOLARGE;
@@ -1539,6 +1551,11 @@ int borg_dict_health(const char *base_url, int timeout_ms)
     return r.status >= 200 && r.status < 300 ? BORG_OK : BORG_E_PROTOCOL;
 }
 
+const char *borg_dict_result_text(const borg_dict_result *r)
+{
+    return (r && r->text) ? r->text : "";
+}
+
 void borg_dict_result_free(borg_dict_result *r)
 {
     if (!r)
@@ -1569,6 +1586,39 @@ static char *transcript_text(const char *body)
     }
     if (!text)
         return NULL;
+    char *t = trim(text);
+    memmove(text, t, strlen(t) + 1);
+    return text;
+}
+
+/* Extract a concise diagnostic from a non-2xx HTTP response body. */
+static char *error_text(const char *body)
+{
+    while (isspace((unsigned char)*body))
+        body++;
+    char *text = NULL;
+    if (*body == '{') {
+        text = json_string(body, "message");
+        if (!text || !*trim(text)) {
+            free(text);
+            text = json_string(body, "error");
+        }
+        if (!text || !*trim(text)) {
+            free(text);
+            text = json_string(body, "detail");
+        }
+    }
+    if (!text || !*trim(text)) {
+        free(text);
+        size_t len = strlen(body);
+        if (len > 512)
+            len = 512;
+        text = malloc(len + 1);
+        if (!text)
+            return NULL;
+        memcpy(text, body, len);
+        text[len] = 0;
+    }
     char *t = trim(text);
     memmove(text, t, strlen(t) + 1);
     return text;
@@ -1626,7 +1676,7 @@ int borg_dict_transcribe_wav(const char *base_url, const char *model_name, const
         return rc;
     out->http_status = resp.status;
     if (resp.status < 200 || resp.status >= 300) {
-        out->text = transcript_text(resp.body); /* server diagnostic */
+        out->text = error_text(resp.body); /* server diagnostic */
         free(resp.body);
         return BORG_E_PROTOCOL;
     }
@@ -1814,16 +1864,44 @@ static int record_write(const char *runtime_dir, unsigned long pid, unsigned por
 #endif
 }
 
-/* Release VRAM held by a previous managed server (Linux: only when its
- * cmdline names parakeet-server, like terminate_managed_parakeet_pid). */
-static void terminate_managed(unsigned long pid)
+static const char *path_basename(const char *path)
 {
+    if (!path || !*path)
+        return "parakeet-server";
+    const char *s1 = strrchr(path, '/');
+    const char *s2 = strrchr(path, '\\');
+    const char *sep = s1 > s2 ? s1 : s2;
+    return (sep && sep[1]) ? sep + 1 : path;
+}
+
+static void record_unlink(const char *runtime_dir)
+{
+    if (!runtime_dir || !*runtime_dir)
+        return;
+    char path[BORG_MEDIA_PATH_MAX];
+    if (path_join(path, sizeof path, runtime_dir, "server.json"))
+        remove(path);
+}
+
+static int managed_pid_alive(unsigned long pid, const char *expected_bin)
+{
+    if (!pid)
+        return 0;
 #ifdef __linux__
     char path[64];
+    snprintf(path, sizeof path, "/proc/%lu/stat", pid);
+    char *stat_txt = read_text(path, 512);
+    if (!stat_txt)
+        return 0;
+    const char *rp = strrchr(stat_txt, ')');
+    int zombie = rp && rp[1] == ' ' && (rp[2] == 'Z' || rp[2] == 'X');
+    free(stat_txt);
+    if (zombie)
+        return 0;
     snprintf(path, sizeof path, "/proc/%lu/cmdline", pid);
     FILE *f = fopen(path, "rb");
     if (!f)
-        return;
+        return 0;
     char cmd[4096];
     size_t n = fread(cmd, 1, sizeof cmd - 1, f);
     fclose(f);
@@ -1831,11 +1909,102 @@ static void terminate_managed(unsigned long pid)
         if (!cmd[i])
             cmd[i] = ' ';
     cmd[n] = 0;
-    if (strstr(cmd, "parakeet-server"))
-        kill((pid_t)pid, SIGTERM);
+    const char *name = path_basename(expected_bin);
+    return strstr(cmd, name) != NULL ||
+           (expected_bin && *expected_bin && strstr(cmd, expected_bin) != NULL);
+#elif defined(_WIN32)
+    (void)expected_bin;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!h)
+        return 0;
+    DWORD code = 0;
+    int alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    CloseHandle(h);
+    return alive;
 #else
-    (void)pid;
+    (void)expected_bin;
+    return kill((pid_t)pid, 0) == 0;
 #endif
+}
+
+/* Release VRAM held by a previous managed server. On Linux, signals only when
+ * /proc/<pid>/cmdline still names the server binary so a recycled PID is never
+ * touched; escalates SIGTERM -> SIGKILL if a wedged GPU driver stalls exit. */
+static void terminate_managed(unsigned long pid, const char *expected_bin)
+{
+    if (!pid)
+        return;
+#ifdef __linux__
+    if (!managed_pid_alive(pid, expected_bin))
+        return;
+    kill((pid_t)pid, SIGTERM);
+    double deadline = now_ms() + 1500.0;
+    while (now_ms() < deadline) {
+        if (!managed_pid_alive(pid, expected_bin))
+            return;
+        sleep_ms(20);
+    }
+    if (managed_pid_alive(pid, expected_bin)) {
+        kill((pid_t)pid, SIGKILL);
+        double kill_deadline = now_ms() + 500.0;
+        while (now_ms() < kill_deadline && managed_pid_alive(pid, expected_bin))
+            sleep_ms(20);
+    }
+#elif defined(_WIN32)
+    (void)expected_bin;
+    HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, (DWORD)pid);
+    if (h) {
+        TerminateProcess(h, 1);
+        WaitForSingleObject(h, 2000);
+        CloseHandle(h);
+    }
+#else
+    (void)expected_bin;
+#endif
+}
+
+static int log_has_fatal_device_loss(const char *s)
+{
+    return strstr(s, "ErrorDeviceLost") != NULL || strstr(s, "VK_ERROR_DEVICE_LOST") != NULL ||
+           strstr(s, "context is lost") != NULL || strstr(s, "cudaError") != NULL;
+}
+
+/* Detects a running shared parakeet-server whose GPU device context has already
+ * been lost (e.g. after an AMDGPU reset), even though /health still returns 200. */
+static int server_log_poisoned(const char *runtime_dir, const char *base_url)
+{
+    if (!runtime_dir || !*runtime_dir || !base_url || !*base_url)
+        return 0;
+    char path[BORG_MEDIA_PATH_MAX];
+    if (!path_join(path, sizeof path, runtime_dir, "parakeet-server.log"))
+        return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    char head[4097];
+    size_t hn = fread(head, 1, sizeof head - 1, f);
+    head[hn] = 0;
+    int matches_url = strstr(head, base_url) != NULL;
+    int poisoned = matches_url && log_has_fatal_device_loss(head);
+    if (matches_url && !poisoned) {
+        if (fseek(f, 0, SEEK_END) == 0) {
+            long sz = ftell(f);
+            if (sz > (long)(sizeof head - 1)) {
+                long tail_len = sz > 16384 ? 16384 : sz;
+                if (fseek(f, sz - tail_len, SEEK_SET) == 0) {
+                    char *tail = malloc((size_t)tail_len + 1);
+                    if (tail) {
+                        size_t tn = fread(tail, 1, (size_t)tail_len, f);
+                        tail[tn] = 0;
+                        poisoned = log_has_fatal_device_loss(tail);
+                        free(tail);
+                    }
+                }
+            }
+        }
+    }
+    fclose(f);
+    return poisoned;
 }
 
 static unsigned free_port(void)
@@ -1912,24 +2081,108 @@ static void lock_release(file_lock *l)
 #endif
 }
 
-static int try_reuse(const char *runtime_dir, const borg_dict_runtime *rt, borg_dict_server *srv,
-                     unsigned long *stale_pid)
+static int record_is_usable(const char *runtime_dir, const server_record *r,
+                            const borg_dict_runtime *rt, const char *avoid_url,
+                            size_t url_cap)
+{
+    if (!record_matches(r, rt) || strlen(r->base_url) >= url_cap)
+        return 0;
+    if (avoid_url && !strcmp(r->base_url, avoid_url))
+        return 0;
+    if (r->pid && !managed_pid_alive(r->pid, r->server_bin))
+        return 0;
+    if (server_log_poisoned(runtime_dir, r->base_url))
+        return 0;
+    return borg_dict_health(r->base_url, 250) == BORG_OK;
+}
+
+static int try_reuse(const char *runtime_dir, const borg_dict_runtime *rt, const char *avoid_url,
+                     borg_dict_server *srv, unsigned long *stale_pid, char *stale_bin,
+                     size_t stale_bin_cap)
 {
     server_record r;
     if (!record_read(runtime_dir, &r))
         return 0;
-    int ok = record_matches(&r, rt) && strlen(r.base_url) < sizeof srv->base_url &&
-             borg_dict_health(r.base_url, 250) == BORG_OK;
-    if (ok)
+    int ok = record_is_usable(runtime_dir, &r, rt, avoid_url, sizeof srv->base_url);
+    if (ok) {
         snprintf(srv->base_url, sizeof srv->base_url, "%s", r.base_url);
-    else if (stale_pid)
-        *stale_pid = r.pid;
+    } else {
+        if (stale_pid)
+            *stale_pid = r.pid;
+        if (stale_bin && stale_bin_cap)
+            snprintf(stale_bin, stale_bin_cap, "%s", r.server_bin ? r.server_bin : "");
+    }
     record_free(&r);
     return ok;
 }
 
-int borg_dict_server_open(const borg_dict_runtime *rt, int shared, int startup_timeout_ms,
-                          borg_dict_server **out)
+static int log_has_bind_error(const char *log_path)
+{
+    if (!log_path)
+        return 0;
+    char *txt = read_text(log_path, 8192);
+    if (!txt)
+        return 0;
+    int hit = strstr(txt, "Address already in use") != NULL ||
+              strstr(txt, "address already in use") != NULL ||
+              strstr(txt, "failed to bind") != NULL || strstr(txt, "bind failed") != NULL;
+    free(txt);
+    return hit;
+}
+
+static int server_spawn_wait(const borg_dict_runtime *rt, int shared, int startup_timeout_ms,
+                             borg_dict_server *srv, unsigned *out_port)
+{
+    char log_path[BORG_MEDIA_PATH_MAX];
+    const char *lp = NULL;
+    if (shared) {
+        if (!path_join(log_path, sizeof log_path, rt->runtime_dir, "parakeet-server.log"))
+            return BORG_E_INVAL;
+        lp = log_path;
+    }
+    for (int attempt = 0; attempt < 2; attempt++) {
+        unsigned port = free_port();
+        if (!port)
+            return BORG_E_IO;
+        char port_s[8];
+        snprintf(port_s, sizeof port_s, "%u", port);
+        snprintf(srv->base_url, sizeof srv->base_url, "http://127.0.0.1:%u", port);
+        const char *argv[] = {rt->server_bin, "--model", rt->model_path, "--host", "127.0.0.1",
+                              "--port", port_s, NULL};
+        int rc = child_spawn(argv, 0, lp, 1, &srv->child);
+        if (rc)
+            return rc;
+        double start = now_ms();
+        double deadline = start + (startup_timeout_ms > 0 ? startup_timeout_ms : 120000);
+        rc = BORG_E_TIMEOUT;
+        while (now_ms() < deadline) {
+            if (borg_dict_health(srv->base_url, 250) == BORG_OK) {
+                rc = BORG_OK;
+                break;
+            }
+            if (!child_alive(&srv->child)) {
+                rc = BORG_E_UNAVAILABLE; /* see parakeet-server.log */
+                break;
+            }
+            sleep_ms(25);
+        }
+        if (rc == BORG_OK) {
+            *out_port = port;
+            return BORG_OK;
+        }
+        double elapsed = now_ms() - start;
+        child_kill(&srv->child, 1000);
+        /* Retry once with a new port on an ephemeral port-bind collision. */
+        if (attempt == 0 && rc == BORG_E_UNAVAILABLE && elapsed < 1000.0 &&
+            (!lp || log_has_bind_error(lp)))
+            continue;
+        return rc;
+    }
+    return BORG_E_UNAVAILABLE;
+}
+
+static int server_open_impl(const borg_dict_runtime *rt, int shared, const char *avoid_url,
+                            int startup_timeout_ms, borg_dict_server **out)
 {
     if (!rt || !out)
         return BORG_E_INVAL;
@@ -1939,12 +2192,13 @@ int borg_dict_server_open(const borg_dict_runtime *rt, int shared, int startup_t
     borg_dict_server *srv = calloc(1, sizeof *srv);
     if (!srv)
         return BORG_E_NOMEM;
-    if (shared && rt->runtime_dir[0] && try_reuse(rt->runtime_dir, rt, srv, NULL)) {
+    if (shared && !avoid_url && rt->runtime_dir[0] &&
+        try_reuse(rt->runtime_dir, rt, NULL, srv, NULL, NULL, 0)) {
         srv->reused = 1;
         *out = srv;
         return BORG_OK;
     }
-    if (!rt->runtime_dir[0] || mkdir_p(rt->runtime_dir)) {
+    if (shared && (!rt->runtime_dir[0] || mkdir_p(rt->runtime_dir))) {
         free(srv);
         return BORG_E_IO;
     }
@@ -1957,49 +2211,22 @@ int borg_dict_server_open(const borg_dict_runtime *rt, int shared, int startup_t
         }
         locked = 1;
         unsigned long stale = 0;
-        /* Re-check under the lock so concurrent Borg processes share one server. */
-        if (try_reuse(rt->runtime_dir, rt, srv, &stale)) {
+        char stale_bin[BORG_MEDIA_PATH_MAX] = {0};
+        /* Re-check under the lock so concurrent Borg processes share one server
+         * (and concurrent restarts after a failure do not kill a peer's fresh server). */
+        if (try_reuse(rt->runtime_dir, rt, avoid_url, srv, &stale, stale_bin, sizeof stale_bin)) {
             lock_release(&lock);
             srv->reused = 1;
             *out = srv;
             return BORG_OK;
         }
         if (stale)
-            terminate_managed(stale);
+            terminate_managed(stale, stale_bin);
+        record_unlink(rt->runtime_dir);
     }
-    unsigned port = free_port();
-    if (!port) {
-        rc = BORG_E_IO;
+    unsigned port = 0;
+    if ((rc = server_spawn_wait(rt, shared, startup_timeout_ms, srv, &port)))
         goto fail;
-    }
-    char port_s[8], log_path[BORG_MEDIA_PATH_MAX];
-    snprintf(port_s, sizeof port_s, "%u", port);
-    snprintf(srv->base_url, sizeof srv->base_url, "http://127.0.0.1:%u", port);
-    if (!path_join(log_path, sizeof log_path, rt->runtime_dir, "parakeet-server.log")) {
-        rc = BORG_E_INVAL;
-        goto fail;
-    }
-    const char *argv[] = {rt->server_bin, "--model", rt->model_path, "--host", "127.0.0.1",
-                          "--port", port_s, NULL};
-    if ((rc = child_spawn(argv, 0, log_path, 1, &srv->child)))
-        goto fail;
-    double deadline = now_ms() + (startup_timeout_ms > 0 ? startup_timeout_ms : 120000);
-    rc = BORG_E_TIMEOUT;
-    while (now_ms() < deadline) {
-        if (borg_dict_health(srv->base_url, 250) == BORG_OK) {
-            rc = BORG_OK;
-            break;
-        }
-        if (!child_alive(&srv->child)) {
-            rc = BORG_E_UNAVAILABLE; /* see parakeet-server.log */
-            break;
-        }
-        sleep_ms(25);
-    }
-    if (rc) {
-        child_kill(&srv->child, 1000);
-        goto fail;
-    }
     if (shared) {
 #ifdef _WIN32
         unsigned long pid = srv->child.pid;
@@ -2022,6 +2249,34 @@ fail:
     return rc;
 }
 
+static void server_invalidate(const char *runtime_dir, const char *bad_base_url)
+{
+    if (!runtime_dir || !*runtime_dir)
+        return;
+    file_lock lock = {0};
+    if (lock_acquire(runtime_dir, &lock) != BORG_OK)
+        return;
+    server_record r;
+    if (record_read(runtime_dir, &r)) {
+        int match = !bad_base_url || !strcmp(r.base_url, bad_base_url) ||
+                    !managed_pid_alive(r.pid, r.server_bin) ||
+                    server_log_poisoned(runtime_dir, r.base_url) ||
+                    borg_dict_health(r.base_url, 250) != BORG_OK;
+        if (match) {
+            terminate_managed(r.pid, r.server_bin);
+            record_unlink(runtime_dir);
+        }
+        record_free(&r);
+    }
+    lock_release(&lock);
+}
+
+int borg_dict_server_open(const borg_dict_runtime *rt, int shared, int startup_timeout_ms,
+                          borg_dict_server **out)
+{
+    return server_open_impl(rt, shared, NULL, startup_timeout_ms, out);
+}
+
 const char *borg_dict_server_base_url(const borg_dict_server *s) { return s ? s->base_url : NULL; }
 
 int borg_dict_server_reused(const borg_dict_server *s) { return s ? s->reused : 0; }
@@ -2033,4 +2288,211 @@ void borg_dict_server_close(borg_dict_server *s)
     if (s->owned)
         child_kill(&s->child, 2000);
     free(s);
+}
+
+static int is_recoverable_error(int rc, int http_status, int was_reused)
+{
+    switch (rc) {
+    case BORG_E_UNAVAILABLE:
+    case BORG_E_IO:
+    case BORG_E_TIMEOUT:
+        return 1;
+    case BORG_E_PROTOCOL:
+        if (was_reused)
+            return 1;
+        return http_status == 0 || http_status >= 500 || http_status == 408 || http_status == 429;
+    default:
+        return 0;
+    }
+}
+
+static void keep_error_result(int *last_rc, borg_dict_result *last, int rc, borg_dict_result *cur)
+{
+    int cur_has_detail = cur->http_status != 0 || (cur->text && cur->text[0]);
+    int last_has_detail = last->http_status != 0 || (last->text && last->text[0]);
+    if (*last_rc == BORG_OK || cur_has_detail || !last_has_detail) {
+        borg_dict_result_free(last);
+        *last = *cur;
+        memset(cur, 0, sizeof *cur);
+        *last_rc = rc;
+    } else {
+        borg_dict_result_free(cur);
+    }
+}
+
+static int transcribe_via_cli_fallback(const borg_dict_runtime *rt, const uint8_t *wav,
+                                       size_t wav_len, int timeout_ms, borg_dict_result *out)
+{
+    if (!rt || !rt->cli_bin[0] || !rt->model_installed)
+        return BORG_E_UNAVAILABLE;
+    char dir[BORG_MEDIA_PATH_MAX];
+    if (rt->runtime_dir[0] && mkdir_p(rt->runtime_dir) == BORG_OK) {
+        snprintf(dir, sizeof dir, "%s", rt->runtime_dir);
+    } else {
+#ifdef _WIN32
+        const char *tmp = getenv("TEMP");
+        snprintf(dir, sizeof dir, "%s", tmp && *tmp ? tmp : ".");
+#else
+        snprintf(dir, sizeof dir, "/tmp");
+#endif
+    }
+    char path[BORG_MEDIA_PATH_MAX];
+#ifdef _WIN32
+    snprintf(path, sizeof path, "%s\\borg-dict-cli-%lu-%lu.wav", dir,
+             (unsigned long)GetCurrentProcessId(), (unsigned long)GetTickCount());
+    FILE *f = fopen(path, "wb");
+    if (!f)
+        return BORG_E_IO;
+#else
+    int n = snprintf(path, sizeof path, "%s/borg-dict-cli-XXXXXX", dir);
+    if (n <= 0 || (size_t)n >= sizeof path)
+        return BORG_E_INVAL;
+    int fd = mkstemp(path);
+    if (fd < 0)
+        return BORG_E_IO;
+    FILE *f = fdopen(fd, "wb");
+    if (!f) {
+        close(fd);
+        remove(path);
+        return BORG_E_IO;
+    }
+#endif
+    size_t written = fwrite(wav, 1, wav_len, f);
+    int closed = fclose(f);
+    if (written != wav_len || closed != 0) {
+        remove(path);
+        return BORG_E_IO;
+    }
+    int rc = borg_dict_transcribe_cli(rt, path, timeout_ms, out);
+    remove(path);
+    return rc;
+}
+
+int borg_dict_transcribe_managed(const borg_dict_runtime *rt, const uint8_t *wav, size_t wav_len,
+                                 int startup_timeout_ms, int timeout_ms, borg_dict_result *out)
+{
+    if (!rt || !wav || !out)
+        return BORG_E_INVAL;
+    memset(out, 0, sizeof *out);
+    if (wav_len <= 44)
+        return BORG_E_FORMAT;
+    if (wav_len > MAX_AUDIO_BYTES)
+        return BORG_E_TOOLARGE;
+    if (!rt->model_installed)
+        return BORG_E_UNAVAILABLE;
+    const char *model_name = borg_dict_model_name(rt->model);
+    if (!model_name)
+        return BORG_E_INVAL;
+
+    int last_rc = BORG_E_UNAVAILABLE;
+    borg_dict_result last = {0};
+
+    /* Tier 1 + Tier 2: preferred runtime's shared server, restarting once if a
+     * previously running server failed (e.g. Vulkan ErrorDeviceLost after a GPU
+     * reset, crash, or hang). */
+    if (rt->runtime_installed) {
+        borg_dict_server *srv = NULL;
+        int open_rc = server_open_impl(rt, 1, NULL, startup_timeout_ms, &srv);
+        if (open_rc == BORG_OK && srv) {
+            int reused = srv->reused;
+            char bad_url[64];
+            snprintf(bad_url, sizeof bad_url, "%s", srv->base_url);
+            borg_dict_result attempt = {0};
+            int rc = borg_dict_transcribe_wav(bad_url, model_name, NULL, wav, wav_len, timeout_ms,
+                                              &attempt);
+            borg_dict_server_close(srv);
+            if (rc == BORG_OK) {
+                *out = attempt;
+                return BORG_OK;
+            }
+            if (!is_recoverable_error(rc, attempt.http_status, reused)) {
+                *out = attempt;
+                return rc;
+            }
+            keep_error_result(&last_rc, &last, rc, &attempt);
+
+            if (reused) {
+                borg_dict_server *fresh = NULL;
+                int restart_rc = server_open_impl(rt, 1, bad_url, startup_timeout_ms, &fresh);
+                if (restart_rc == BORG_OK && fresh) {
+                    char fresh_url[64];
+                    snprintf(fresh_url, sizeof fresh_url, "%s", fresh->base_url);
+                    borg_dict_result attempt2 = {0};
+                    int rc2 = borg_dict_transcribe_wav(fresh_url, model_name, NULL, wav, wav_len,
+                                                       timeout_ms, &attempt2);
+                    borg_dict_server_close(fresh);
+                    if (rc2 == BORG_OK) {
+                        borg_dict_result_free(&last);
+                        *out = attempt2;
+                        return BORG_OK;
+                    }
+                    if (!is_recoverable_error(rc2, attempt2.http_status, 0)) {
+                        borg_dict_result_free(&last);
+                        *out = attempt2;
+                        return rc2;
+                    }
+                    keep_error_result(&last_rc, &last, rc2, &attempt2);
+                    server_invalidate(rt->runtime_dir, fresh_url);
+                } else {
+                    if (last_rc == BORG_OK)
+                        last_rc = restart_rc;
+                }
+            } else {
+                /* A freshly started preferred server failed inference: drop it so
+                 * server.json does not stay pinned to a broken instance. */
+                server_invalidate(rt->runtime_dir, bad_url);
+            }
+        } else {
+            last_rc = open_rc;
+            server_invalidate(rt->runtime_dir, NULL);
+        }
+    }
+
+    /* Tier 3: automatic CPU fallback (ephemeral server) when a GPU accelerator
+     * could not start or stayed broken even after a fresh restart. */
+    borg_dict_runtime cpu_rt;
+    int have_cpu = 0;
+    if (rt->accel != BORG_DICT_ACCEL_AUTO) {
+        const char *override = rt->model_path[0] ? rt->model_path : NULL;
+        if (borg_dict_discover(rt->model, BORG_DICT_ACCEL_AUTO, override, &cpu_rt) == BORG_OK) {
+            if (rt->runtime_dir[0])
+                snprintf(cpu_rt.runtime_dir, sizeof cpu_rt.runtime_dir, "%s", rt->runtime_dir);
+            have_cpu = 1;
+            if (cpu_rt.runtime_installed && cpu_rt.model_installed) {
+                borg_dict_server *cpu_srv = NULL;
+                int open_rc = server_open_impl(&cpu_rt, 0, NULL, startup_timeout_ms, &cpu_srv);
+                if (open_rc == BORG_OK && cpu_srv) {
+                    borg_dict_result attempt3 = {0};
+                    int rc3 = borg_dict_transcribe_wav(cpu_srv->base_url, model_name, NULL, wav,
+                                                       wav_len, timeout_ms, &attempt3);
+                    borg_dict_server_close(cpu_srv);
+                    if (rc3 == BORG_OK) {
+                        borg_dict_result_free(&last);
+                        *out = attempt3;
+                        return BORG_OK;
+                    }
+                    keep_error_result(&last_rc, &last, rc3, &attempt3);
+                } else if (last_rc == BORG_E_UNAVAILABLE) {
+                    last_rc = open_rc;
+                }
+            }
+        }
+    }
+
+    /* Tier 4: last-resort one-shot parakeet-cli fallback (CPU first, else rt). */
+    const borg_dict_runtime *cli_rt =
+        (have_cpu && cpu_rt.cli_bin[0]) ? &cpu_rt : (rt->cli_bin[0] ? rt : NULL);
+    if (cli_rt) {
+        borg_dict_result attempt4 = {0};
+        int rc4 = transcribe_via_cli_fallback(cli_rt, wav, wav_len, timeout_ms, &attempt4);
+        if (rc4 == BORG_OK) {
+            borg_dict_result_free(&last);
+            *out = attempt4;
+            return BORG_OK;
+        }
+        borg_dict_result_free(&attempt4);
+    }
+
+    *out = last;
+    return last_rc;
 }

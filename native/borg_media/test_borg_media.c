@@ -3,10 +3,14 @@
 
 #include <math.h>
 #include <pthread.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <jpeglib.h>
@@ -635,6 +639,138 @@ static void test_capture(void)
 
 /* ---------- dictation tests ---------- */
 
+/* Tiny loopback stub server: 200 OK on /health, 500 internal error on
+ * /v1/audio/transcriptions (reproduces a GPU-lost parakeet-server). */
+typedef struct {
+    int lfd;
+    unsigned port;
+    volatile int stop;
+    int health_hits;
+    int infer_hits;
+} wedged_stub;
+
+static void *wedged_stub_thread(void *arg)
+{
+    wedged_stub *st = arg;
+    while (!st->stop) {
+        struct pollfd p = {st->lfd, POLLIN, 0};
+        if (poll(&p, 1, 50) <= 0)
+            continue;
+        int c = accept(st->lfd, NULL, NULL);
+        if (c < 0)
+            continue;
+        char buf[4096];
+        size_t got = 0;
+        long clen = 0;
+        char *hdr_end = NULL;
+        struct pollfd cp = {c, POLLIN, 0};
+        while (poll(&cp, 1, 500) > 0) {
+            ssize_t n = recv(c, buf + got, sizeof buf - 1 - got, 0);
+            if (n <= 0)
+                break;
+            got += (size_t)n;
+            buf[got] = 0;
+            if (!hdr_end) {
+                hdr_end = strstr(buf, "\r\n\r\n");
+                if (hdr_end) {
+                    const char *cl = strstr(buf, "Content-Length:");
+                    if (cl && cl < hdr_end)
+                        clen = strtol(cl + 15, NULL, 10);
+                }
+            }
+            if (hdr_end) {
+                size_t body_got = got - (size_t)((hdr_end + 4) - buf);
+                if ((long)body_got >= clen || got >= sizeof buf - 1)
+                    break;
+            }
+        }
+        /* Drain any remaining upload bytes so the client doesn't see EPIPE before reading 500. */
+        if (hdr_end && clen > 0) {
+            long rem = clen - (long)(got - (size_t)((hdr_end + 4) - buf));
+            char sink[4096];
+            while (rem > 0 && poll(&cp, 1, 500) > 0) {
+                ssize_t n = recv(c, sink, sizeof sink, 0);
+                if (n <= 0)
+                    break;
+                rem -= (long)n;
+            }
+        }
+        const char *resp;
+        if (!strncmp(buf, "GET /health", 11)) {
+            st->health_hits++;
+            resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n"
+                   "Content-Length: 15\r\n\r\n{\"status\":\"ok\"}";
+        } else {
+            st->infer_hits++;
+            resp = "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n"
+                   "Content-Type: application/json\r\nContent-Length: 74\r\n\r\n"
+                   "{\"error\":{\"message\":\"internal transcription error\",\"type\":\"server_error\"}}";
+        }
+        size_t rlen = strlen(resp), off = 0;
+        while (off < rlen) {
+            ssize_t w = send(c, resp + off, rlen - off, 0);
+            if (w <= 0)
+                break;
+            off += (size_t)w;
+        }
+        close(c);
+    }
+    return NULL;
+}
+
+static long read_record_pid(const char *dir, char *url_out, size_t url_cap)
+{
+    char rec[1200];
+    snprintf(rec, sizeof rec, "%s/server.json", dir);
+    FILE *f = fopen(rec, "r");
+    if (!f)
+        return 0;
+    char json[4096] = {0};
+    size_t n = fread(json, 1, sizeof json - 1, f);
+    fclose(f);
+    if (!n)
+        return 0;
+    const char *pp = strstr(json, "\"pid\": ");
+    long pid = pp ? strtol(pp + 7, NULL, 10) : 0;
+    if (url_out && url_cap) {
+        url_out[0] = 0;
+        const char *up = strstr(json, "\"base_url\": \"");
+        if (up) {
+            up += 13;
+            const char *eq = strchr(up, '"');
+            if (eq && (size_t)(eq - up) < url_cap) {
+                memcpy(url_out, up, (size_t)(eq - up));
+                url_out[eq - up] = 0;
+            }
+        }
+    }
+    return pid;
+}
+
+static void write_stub_record(const char *dir, unsigned port, const char *url,
+                              const borg_dict_runtime *rt)
+{
+    char rec[1200];
+    snprintf(rec, sizeof rec, "%s/server.json", dir);
+    FILE *f = fopen(rec, "wb");
+    if (!f)
+        return;
+    fprintf(f,
+            "{\n  \"pid\": 0,\n  \"port\": %u,\n  \"base_url\": \"%s\",\n"
+            "  \"server_bin\": \"%s\",\n  \"model_path\": \"%s\",\n"
+            "  \"accelerator\": \"%s\"\n}",
+            port, url, rt->server_bin, rt->model_path, borg_dict_accel_id(rt->accel));
+    fclose(f);
+}
+
+static void kill_test_pid(long pid, const char *url)
+{
+    if (pid > 0)
+        kill((pid_t)pid, SIGTERM);
+    for (int i = 0; i < 100 && url && url[0] && borg_dict_health(url, 100) == BORG_OK; i++)
+        usleep(20000);
+}
+
 static void test_dictation(void)
 {
     puts("[dict] parakeet.cpp runtime discovery");
@@ -768,6 +904,105 @@ static void test_dictation(void)
                 unlink(path);
             }
         }
+    }
+
+    puts("[dict] wedged HTTP 500 server recovery, poisoned-log detection, and GPU->CPU fallback");
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(lfd >= 0);
+    if (lfd >= 0) {
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof a);
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t alen = sizeof a;
+        CHECK(bind(lfd, (struct sockaddr *)&a, sizeof a) == 0);
+        CHECK(listen(lfd, 16) == 0);
+        CHECK(getsockname(lfd, (struct sockaddr *)&a, &alen) == 0);
+        wedged_stub st = {lfd, ntohs(a.sin_port), 0, 0, 0};
+        pthread_t tid;
+        CHECK(pthread_create(&tid, NULL, wedged_stub_thread, &st) == 0);
+        char stub_url[64];
+        snprintf(stub_url, sizeof stub_url, "http://127.0.0.1:%u", st.port);
+
+        /* Direct call extracts the JSON error message from HTTP 500. */
+        CHECK_RC(borg_dict_health(stub_url, 1000), BORG_OK);
+        CHECK_RC(borg_dict_transcribe_wav(stub_url, "parakeet-tdt-0.6b-v2", NULL, wav.data,
+                                          wav.len, 5000, &res), BORG_E_PROTOCOL);
+        CHECK(res.http_status == 500);
+        CHECK(!strcmp(borg_dict_result_text(&res), "internal transcription error"));
+        borg_dict_result_free(&res);
+
+        if (cpu.runtime_installed && cpu.model_installed && getenv("BORG_MEDIA_TEST_NO_SPAWN") == NULL) {
+            char dir[] = "/tmp/borg_media_rec_XXXXXX";
+            if (mkdtemp(dir)) {
+                borg_dict_runtime rec = cpu;
+                snprintf(rec.runtime_dir, sizeof rec.runtime_dir, "%s", dir);
+                write_stub_record(dir, st.port, stub_url, &rec);
+
+                /* 1) Managed transcription hits wedged 500 stub, restarts a fresh server, and succeeds. */
+                int infer_before = st.infer_hits;
+                CHECK_RC(borg_dict_transcribe_managed(&rec, wav.data, wav.len, 60000, 60000, &res),
+                         BORG_OK);
+                CHECK(st.infer_hits == infer_before + 1);
+                CHECK(res.http_status == 200 && res.text != NULL);
+                borg_dict_result_free(&res);
+                char fresh_url[64] = {0};
+                long fresh_pid = read_record_pid(dir, fresh_url, sizeof fresh_url);
+                CHECK(fresh_pid > 0 && strcmp(fresh_url, stub_url) != 0);
+                CHECK_RC(borg_dict_health(fresh_url, 1000), BORG_OK);
+                printf("    recovered from wedged %s -> fresh pid %ld at %s\n", stub_url,
+                       fresh_pid, fresh_url);
+                kill_test_pid(fresh_pid, fresh_url);
+
+                /* 2) Poisoned parakeet-server.log causes borg_dict_server_open to replace proactively. */
+                write_stub_record(dir, st.port, stub_url, &rec);
+                char logp[1200];
+                snprintf(logp, sizeof logp, "%s/parakeet-server.log", dir);
+                FILE *lf = fopen(logp, "wb");
+                if (lf) {
+                    fprintf(lf,
+                            "parakeet-server: listening on %s (model: %s)\n"
+                            "radv/amdgpu: The CS has been cancelled because the context is lost.\n"
+                            "parakeet-server: inference error: vk::Queue::submit: ErrorDeviceLost\n",
+                            stub_url, rec.model_path);
+                    fclose(lf);
+                }
+                CHECK_RC(borg_dict_server_open(&rec, 1, 60000, &srv), BORG_OK);
+                if (srv) {
+                    CHECK(!borg_dict_server_reused(srv));
+                    CHECK(strcmp(borg_dict_server_base_url(srv), stub_url) != 0);
+                    borg_dict_server_close(srv);
+                }
+                fresh_pid = read_record_pid(dir, fresh_url, sizeof fresh_url);
+                CHECK(fresh_pid > 0 && strcmp(fresh_url, stub_url) != 0);
+                kill_test_pid(fresh_pid, fresh_url);
+
+                /* 3) Broken GPU accelerator automatically falls back to CPU runtime. */
+                borg_dict_runtime broken_gpu = cpu;
+                broken_gpu.accel = BORG_DICT_ACCEL_VULKAN;
+                snprintf(broken_gpu.runtime_dir, sizeof broken_gpu.runtime_dir, "%s", dir);
+                snprintf(broken_gpu.server_bin, sizeof broken_gpu.server_bin,
+                         "/nonexistent/borg-broken-vulkan-server");
+                broken_gpu.cli_bin[0] = 0;
+                CHECK_RC(borg_dict_transcribe_managed(&broken_gpu, wav.data, wav.len, 5000, 60000,
+                                                      &res), BORG_OK);
+                CHECK(res.http_status == 200 && res.text != NULL);
+                printf("    broken GPU fell back to CPU cleanly (%.1f ms)\n", res.total_ms);
+                borg_dict_result_free(&res);
+
+                char p[1200];
+                const char *names[] = {"server.json", "server.lock", "parakeet-server.log"};
+                for (int i = 0; i < 3; i++) {
+                    snprintf(p, sizeof p, "%s/%s", dir, names[i]);
+                    unlink(p);
+                }
+                rmdir(dir);
+            }
+        }
+
+        st.stop = 1;
+        pthread_join(tid, NULL);
+        close(lfd);
     }
     borg_buf_free(&wav);
 }

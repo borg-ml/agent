@@ -16,8 +16,6 @@ module tool_dictation;
 
 use ffi_media;
 
-extern "C" lib "c" as "strlen" fn c_strlen(s: CMutPtr) -> u64;
-
 pub const SAMPLE_RATE: u32 = 16000;
 // One VAD frame: 20 ms.
 pub const FRAME_SAMPLES: u64 = 320;
@@ -441,7 +439,6 @@ pub struct Dictation {
     // Record from the microphone; false when the host feeds PCM itself (`feed`).
     live_capture: bool,
     capture: u64,
-    server: u64,
     pcm: u8[],
     // Bytes not yet a whole VAD frame.
     partial: u8[],
@@ -462,7 +459,6 @@ impl Dictation {
             probe: probe,
             live_capture: live_capture,
             capture: 0,
-            server: 0,
             pcm: u8[],
             partial: u8[],
             vad: VadTracker::new(),
@@ -700,51 +696,36 @@ impl Dictation {
     }
 
     fn transcribe(&mut self) -> DictError!string {
-        if self.server == 0 {
-            mut out := ffi_media::PtrOut { val: 0 };
-            mut rc: i32 = 0;
-            unsafe {
-                rc = ffi_media::borg_dict_server_open(
-                    self.probe.rt,
-                    1,
-                    SERVER_STARTUP_MS,
-                    &mut out
-                );
-            }
-            if (rc != ffi_media::BORG_OK) || (out.val == 0) {
-                return DictError::Media(f"starting parakeet-server: {status_text(rc)}");
-            }
-            self.server = out.val;
-        }
-        mut base := u8[];
-        mut model := u8[];
-        unsafe {
-            base = ffi_media::borg_dict_server_base_url(self.server).to_bytes();
-            model = ffi_media::borg_dict_model_name(self.probe.rt.model).to_bytes();
-        }
-        base_c := cstring(&base);
-        model_c := cstring(&model);
         mut result: ffi_media::BorgDictResult;
         mut rc: i32 = 0;
-        mut text := u8[];
         unsafe {
-            rc = ffi_media::borg_dict_transcribe_wav(
-                base_c.cstr(),
-                model_c.cstr(),
-                CPtr::null(),
+            rc = ffi_media::borg_dict_transcribe_managed(
+                self.probe.rt,
                 &self.last_wav,
+                SERVER_STARTUP_MS,
                 TRANSCRIBE_TIMEOUT_MS,
                 &mut result
             );
-            if rc == ffi_media::BORG_OK {
-                text = result.text.to_vec<u8>(c_strlen(result.text));
-                ffi_media::borg_dict_result_free(&mut result);
-            }
         }
+        status := result.http_status;
+        body := ffi_media::take_dict_text(&mut result);
         if rc != ffi_media::BORG_OK {
+            if body.len() > 0 {
+                if status != 0 {
+                    return DictError::Media(
+                        f"transcription failed (HTTP {status}): {body.text()}"
+                    );
+                }
+                return DictError::Media(f"transcription failed: {body.text()}");
+            }
+            if status != 0 {
+                return DictError::Media(
+                    f"transcription failed (HTTP {status}): {status_text(rc)}"
+                );
+            }
             return DictError::Media(f"transcription failed: {status_text(rc)}");
         }
-        text.text()
+        body.text()
     }
 
     // Leaves Degraded/Error for Idle (the next press retries anyway).
@@ -755,15 +736,9 @@ impl Dictation {
         }
     }
 
-    // Stops the recorder and the dictation server this controller opened.
+    // Stops the recorder.
     pub fn shutdown(&mut self) {
         self.stop_capture();
-        if self.server != 0 {
-            unsafe {
-                ffi_media::borg_dict_server_close(self.server);
-            }
-            self.server = 0;
-        }
         self.state = .Idle;
     }
 }

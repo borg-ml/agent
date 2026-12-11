@@ -14256,6 +14256,7 @@ impl Daemon {
         if self.dict.len() == 0 {
             return;
         }
+        was_listening := self.dict[0].is(.Listening);
         mut reads: u64 = 0;
         while reads < 16 {
             if !self.dict[0].is(.Listening) {
@@ -14265,6 +14266,17 @@ impl Daemon {
                 break;
             }
             reads += 1;
+        }
+        if was_listening && self.dict[0].is(.Error) {
+            why := self.dict[0].reason().bytes().copy();
+            mut err_line := json::to_text(&jobj(json::Member[jm("error", jstr(&why))]));
+            err_line.append("\n");
+            for i in self.conns.len() {
+                if (self.conns[i].id == self.dict_peer) && !self.conns[i].closed && self.conns[i].json {
+                    self.conns[i].conn.send(err_line.bytes());
+                }
+            }
+            return;
         }
         now := mono_ms();
         if now < self.dict_level_ms + 33 {
@@ -14922,7 +14934,18 @@ impl Daemon {
         }
         if method == b"dictation.start" {
             if self.dict.len() > 0 {
-                return derr(b"a recording is already active");
+                mut owner_alive := false;
+                for p in &self.conns {
+                    if (p.id == self.dict_peer) && !p.closed {
+                        owner_alive = true;
+                        break;
+                    }
+                }
+                if self.dict[0].is(.Error) || !owner_alive {
+                    self.dict_cancel();
+                } else {
+                    return derr(b"a recording is already active");
+                }
             }
             probe := self.dictation_probe();
             if !probe.audio_available {
