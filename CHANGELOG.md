@@ -5,6 +5,12 @@ Git comparison.
 
 ## Unreleased (since 0.25.10)
 
+- Gemini (Antigravity) compaction shows again. Antigravity compacts without
+  any ACP notification, so borgd sends it `/compact` before a prompt once the
+  context passes 45% of the window (start and end cards, then the prompt), and
+  shows a sharp drop in its reported context as a compaction. ACP agents that
+  report their own compactions still own them.
+
 - `keep_awake` works: while a turn runs, borgd holds a sleep inhibitor
   (`systemd-inhibit`, or `caffeinate` on macOS); `lid` also blocks lid-close
   suspend.

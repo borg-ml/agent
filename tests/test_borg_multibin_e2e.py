@@ -2064,6 +2064,215 @@ class BorgCaptureLiveTest(LiveCase):
             proc.stdout.close()
             proc.stderr.close()
 
+
+class CompactionCardsTest(LiveCase):
+    """Auto-compaction shows a start and an end card in the live TUI for Claude, OpenAI and Gemini
+    (Antigravity over ACP, which reports no compaction of its own)."""
+
+    BIG = 180000
+    FILLER = " ".join(f"filler{i}" for i in range(5000))
+
+    def _mock_http(self):
+        import http.server
+        import threading
+        sys.path.insert(0, str(MOCK_SERVER.parent))
+        import server as mock_server  # noqa: E402 - the deterministic mock's Responses SSE encoder
+        test = self
+
+        def last_user(body):
+            for m in reversed(body.get("messages") or body.get("input") or []):
+                if isinstance(m, dict) and m.get("role") == "user":
+                    return json.dumps(m.get("content"))
+            return ""
+
+        def tool_result(body):
+            return "tool_result" in last_user(body) or any(
+                isinstance(i, dict) and i.get("type") == "function_call_output" for i in (body.get("input") or [])[-3:])
+
+        def reply(body):
+            t = last_user(body)
+            if tool_result(body):
+                return "SECONDDONE", 2000
+            if "SECOND" in t:
+                names = [x.get("name") for x in body.get("tools") or [] if isinstance(x, dict)]
+                return ("TOOL", names[0] if names else "runtime_exec"), test.BIG
+            if "MID" in t:
+                return test.FILLER + " MIDDONE", 2000
+            return test.FILLER + " FIRSTDONE", 2000
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                out = b'{"data": []}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            def sse(self, name, obj):
+                self.wfile.write(f"event: {name}\ndata: {json.dumps(obj)}\n\n".encode())
+                self.wfile.flush()
+
+            def reply_anthropic(self, body):
+                usage = lambda n: {"input_tokens": n, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+                if "context_management" in body:
+                    n, blocks, stop = test.BIG, [("compaction", "CHECKPOINT")], "compaction"
+                else:
+                    text, n = reply(body)
+                    if isinstance(text, tuple):
+                        blocks, stop = [("text", "Checking."), ("tool_use", text[1])], "tool_use"
+                    else:
+                        blocks, stop = [("text", text)], "end_turn"
+                self.sse("message_start", {"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "mock", "content": [], "stop_reason": None, "usage": dict(usage(n), output_tokens=1)}})
+                for i, (kind, val) in enumerate(blocks):
+                    if kind == "compaction":
+                        self.sse("content_block_start", {"type": "content_block_start", "index": i, "content_block": {"type": "compaction", "content": ""}})
+                        self.sse("content_block_delta", {"type": "content_block_delta", "index": i, "delta": {"type": "compaction_delta", "content": val}})
+                    elif kind == "tool_use":
+                        self.sse("content_block_start", {"type": "content_block_start", "index": i, "content_block": {"type": "tool_use", "id": "toolu_1", "name": val, "input": {}}})
+                        self.sse("content_block_delta", {"type": "content_block_delta", "index": i, "delta": {"type": "input_json_delta", "partial_json": "{}"}})
+                    else:
+                        self.sse("content_block_start", {"type": "content_block_start", "index": i, "content_block": {"type": "text", "text": ""}})
+                        self.sse("content_block_delta", {"type": "content_block_delta", "index": i, "delta": {"type": "text_delta", "text": val}})
+                    self.sse("content_block_stop", {"type": "content_block_stop", "index": i})
+                self.sse("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop}, "usage": dict(usage(n), output_tokens=5)})
+                self.sse("message_stop", {"type": "message_stop"})
+
+            def reply_responses(self, body):
+                text, n = reply(body)
+                if isinstance(text, tuple):
+                    output = [{"id": "fc_1", "type": "function_call", "status": "completed", "arguments": "{}", "call_id": "call_1", "name": text[1]}]
+                else:
+                    output = [{"id": "msg_1", "type": "message", "status": "completed", "role": "assistant", "content": [{"type": "output_text", "annotations": [], "logprobs": [], "text": text}]}]
+                resp = {"id": "resp_1", "object": "response", "created_at": 1, "status": "completed", "model": body.get("model"), "output": output,
+                        "usage": {"input_tokens": n, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": n + 5}}
+                for chunk in mock_server.responses_events(resp):
+                    self.wfile.write(chunk if isinstance(chunk, bytes) else chunk.encode())
+                    self.wfile.flush()
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
+                if self.path.endswith("/v1/responses/compact"):
+                    out = json.dumps({"id": "resp_c", "output": [{"type": "compaction", "id": "cmp_1", "encrypted_content": "gAAAAAmock"}]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if self.path.endswith("/v1/messages"):
+                    self.reply_anthropic(body)
+                else:
+                    self.reply_responses(body)
+                self.close_connection = True
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_address[1]}"
+
+    def _mock_agy(self):
+        # Antigravity's observed ACP behaviour: advertises /compact, reports usage of a 1M window,
+        # and never sends a compaction update, not even for /compact.
+        path = self.root / "mock_agy.py"
+        path.write_text(
+            "import sys, json\n"
+            "state = {'compacted': False}\n"
+            "def send(m):\n    sys.stdout.write(json.dumps(m) + '\\n'); sys.stdout.flush()\n"
+            "def upd(u):\n    send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's1', 'update': u}})\n"
+            "for line in sys.stdin:\n"
+            "    try: m = json.loads(line)\n"
+            "    except ValueError: continue\n"
+            "    mid = m.get('id'); meth = m.get('method'); p = m.get('params') or {}\n"
+            "    if mid is None or meth is None: continue\n"
+            "    if meth == 'initialize':\n"
+            "        send({'jsonrpc': '2.0', 'id': mid, 'result': {'protocolVersion': 1, 'agentInfo': {'name': 'Antigravity ACP Server', 'version': '1.5.29'}, 'agentCapabilities': {'promptCapabilities': {'image': True}}}})\n"
+            "    elif meth == 'session/new':\n"
+            "        send({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': 's1'}})\n"
+            "        upd({'sessionUpdate': 'available_commands_update', 'availableCommands': [{'name': 'compact', 'description': 'Compact'}]})\n"
+            "        upd({'sessionUpdate': 'usage_update', 'used': 0, 'size': 1048576})\n"
+            "    elif meth == 'session/prompt':\n"
+            "        t = ' '.join(b.get('text', '') for b in p.get('prompt', []) if isinstance(b, dict))\n"
+            "        if t.strip() == '/compact':\n"
+            "            state['compacted'] = True; upd({'sessionUpdate': 'usage_update', 'used': 520000, 'size': 1048576})\n"
+            "        else:\n"
+            "            word = 'SECOND' if 'SECOND' in t else 'MID' if 'MID' in t else 'FIRST'\n"
+            "            used = {'FIRST': 200000, 'MID': 500000, 'SECOND': 30000}[word]\n"
+            "            upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': word + 'DONE'}})\n"
+            "            upd({'sessionUpdate': 'usage_update', 'used': used, 'size': 1048576})\n"
+            "        send({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'end_turn'}})\n"
+            "    else:\n"
+            "        send({'jsonrpc': '2.0', 'id': mid, 'result': {}})\n")
+        return path
+
+    def _run(self, provider, model, extra):
+        url = self._mock_http()
+        rt, cfg, data = self.root / f"rt-{provider}", self.root / f"cfg-{provider}", self.root / f"data-{provider}"
+        for d in (rt, cfg, data):
+            d.mkdir()
+        borg_home = self.root / "home" / ".borg"
+        borg_home.mkdir(parents=True, exist_ok=True)
+        (borg_home / "credentials.json").write_text(json.dumps({"anthropic_key_account_default": "sk-ant-api-test", "openai_key_account_default": "sk-openai-test"}))
+        env = dict(self.env, XDG_RUNTIME_DIR=str(rt), XDG_CONFIG_HOME=str(cfg), XDG_DATA_HOME=str(data),
+                   TERM="xterm-kitty", BORG_IMAGE_PROTOCOL="kitty", BORG_NO_SELF_UPDATE="1")
+        name = f"borgd-{provider}"
+        self.spawn(name, [str(BIN_DIR / "borgd"), "--provider", provider, "--model", model, "--provider-base", url,
+                          "--workspace", str(self.root / "ws"), "--no-warm-acp", *extra], env=env)
+        self.wait_log(name, "listening on")
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 140, 0, 0))
+        tui = subprocess.Popen([str(BIN_DIR / "borg"), "FIRST message"], env=env, cwd=str(self.root / "ws"),
+                               stdin=slave, stdout=slave, stderr=slave, close_fds=True, start_new_session=True)
+        os.close(slave)
+        self.procs.append((tui, open(os.devnull, "rb")))
+        out = bytearray()
+
+        def pump(until, secs):
+            start = len(out)
+            deadline = time.monotonic() + secs
+            while time.monotonic() < deadline:
+                if select.select([master], [], [], 0.05)[0]:
+                    try:
+                        chunk = os.read(master, 1 << 20)
+                    except OSError:
+                        return
+                    out.extend(chunk)
+                    if until in out[start:]:
+                        return
+            seen = bytes(out[-3000:]).decode("utf-8", "replace")
+            self.fail(f"{provider}: TUI never showed {until!r}:\n{self.log_text(name)[-1500:]}\n--- TUI tail ---\n{seen}")
+
+        pump(b"FIRSTDONE", 20)
+        for word in (b"MID", b"SECOND"):
+            time.sleep(0.4)
+            os.write(master, word + b" message")
+            time.sleep(0.2)
+            os.write(master, b"\r")
+            pump(word + b"DONE", 30)
+        time.sleep(0.5)
+        text = out.decode("utf-8", "replace")
+        self.assertIn("Compacting context", text, f"{provider}: start card")
+        self.assertIn("Compacted", text.split("Compacting context", 1)[1], f"{provider}: end card after the start card")
+
+    def test_claude_compaction_cards(self):
+        self._run("claude", "claude-mock", [])
+
+    def test_openai_compaction_cards(self):
+        self._run("openai", "gpt-mock", [])
+
+    def test_gemini_antigravity_compaction_cards(self):
+        self._run("gemini", "gemini-mock", ["--acp-cmd", f"python3 {self._mock_agy()}"])
+
 class SelfUpdateTest(LiveCase):
     """11: borgd self-updates in place via execv when idle and defers while a turn is running."""
 

@@ -2080,6 +2080,67 @@ fn test_gemini_acp_compaction_start_and_end(t: &mut Tally, mock: &str) {
     rm_rf(root.bytes());
 }
 
+// Antigravity compacts without any ACP compaction update, even for `/compact`. Borg sends
+// `/compact` before a prompt once the context passes 45% of the window, holding the prompt until
+// it finishes, and a later silent drop in the reported context still shows as a compaction.
+fn test_antigravity_compaction_shown(t: &mut Tally, mock: &str) {
+    root := tmp_root("agy_acp_compact");
+    fs::create_dir_all(f"{root}/ws".bytes()) ?? ();
+    mock_py := f"{root}/mock_agy.py";
+    script := "import sys, json\nsid = 'agy-1'\nstate = {'n': 0, 'compacts': 0}\nfor raw in sys.stdin:\n    raw = raw.strip()\n    if not raw: continue\n    m = json.loads(raw)\n    mid = m.get('id')\n    meth = m.get('method', '')\n    def send(o):\n        sys.stdout.write(json.dumps(o) + '\\n')\n        sys.stdout.flush()\n    def upd(u):\n        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':u}})\n    if meth == 'initialize':\n        send({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1,'agentInfo':{'name':'Antigravity ACP Server','version':'1.5.29'},'agentCapabilities':{'promptCapabilities':{'image':True},'_meta':{'antigravity':{'systemPrompt':{'append':True}}}}}})\n    elif meth == 'session/new':\n        send({'jsonrpc':'2.0','id':mid,'result':{'sessionId':sid}})\n        upd({'sessionUpdate':'available_commands_update','availableCommands':[{'name':'compact','description':'Compact now'}]})\n        upd({'sessionUpdate':'usage_update','used':0,'size':1048576})\n    elif meth in ('session/set_mode', 'session/set_model'):\n        send({'jsonrpc':'2.0','id':mid,'result':{}})\n    elif meth == 'session/prompt':\n        txt = ' '.join(p.get('text', '') for p in m.get('params', {}).get('prompt', []) if isinstance(p, dict))\n        if txt.strip() == '/compact':\n            state['compacts'] += 1\n            upd({'sessionUpdate':'usage_update','used':520000,'size':1048576})\n        else:\n            state['n'] += 1\n            n = state['n']\n            used = {1: 500000, 2: 30000, 3: 300000, 4: 60000}.get(n, 60000)\n            upd({'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':f'reply-{n}-after-{state[\"compacts\"]}'}})\n            upd({'sessionUpdate':'usage_update','used':used,'size':1048576})\n        send({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}})\n";
+    fs::write(mock_py.bytes(), script.bytes()) ?? panic("write mock_agy.py");
+    mut cfg := daemon_cfg(&root, mock);
+    cfg.acp_cmd = f"python3 {mock_py}";
+    mut d := rt_daemon::Daemon::start(cfg)!;
+    mut c := client_local(&f"{root}/cfg", &f"{root}/client.db", &f"{root}/run/borgd.sock");
+    sid := u8[94; 16];
+    si := d.create_session(&sid, f"{root}/ws".bytes(), b"agy compact", b"gemini", b"gemini-4-neon")!;
+    spin(&mut c, &mut d, 100);
+    sid_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&sid) ?? borg_types::Uuid::nil() };
+    // Turn 1 leaves 500k of 1M; turn 2 is held behind Borg's `/compact` and answers afterwards.
+    d.submit_prompt(si, b"first", false);
+    spin_until_idle(&mut c, &mut d, si, 5000);
+    d.submit_prompt(si, b"second", false);
+    spin_until_idle(&mut c, &mut d, si, 5000);
+    // Turn 3 refills to 300k (under 45%); turn 4's report drops to 60k: Antigravity compacted.
+    d.submit_prompt(si, b"third", false);
+    spin_until_idle(&mut c, &mut d, si, 5000);
+    d.submit_prompt(si, b"fourth", false);
+    spin_until_idle(&mut c, &mut d, si, 5000);
+    mut starts: u64 = 0;
+    mut ends: u64 = 0;
+    mut drop_seen := false;
+    mut held_reply := false;
+    mut order_ok := false;
+    mut saw_start := false;
+    for blk in &(rt_durable::read_blocks(&d.store, &sid_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[]) {
+        match &blk.block {
+            .Notice(nb) => {
+                if nb.code == "compaction_started" {
+                    starts += 1;
+                    saw_start = true;
+                } else if nb.code == "compaction_summary" {
+                    ends += 1;
+                    if contains(nb.text.bytes(), b"300000 -> 60000") {
+                        drop_seen = true;
+                    }
+                }
+            },
+            .Markdown(md) => {
+                if contains(md.text.bytes(), b"reply-2-after-1") {
+                    held_reply = true;
+                    order_ok = saw_start && (ends >= 1);
+                }
+            },
+            _ => {}
+        }
+    }
+    check(t, (starts == 1) && (ends == 2) && held_reply && order_ok && drop_seen, f"Antigravity compaction shows a start and end before the held prompt, and a silent drop shows too (starts={starts} ends={ends} held={held_reply} order={order_ok} drop={drop_seen})");
+    c.free();
+    d.shutdown();
+    rm_rf(root.bytes());
+}
+
 fn main() -> u64 {
     net_tunnel::ignore_sigpipe();
     mut t := Tally { passed: 0, failed: 0 };
@@ -2102,6 +2163,7 @@ fn main() -> u64 {
     test_fullaccess_reboot_subagent_restore_goal_loop_and_plan_blocks(&mut t, &mock);
     test_subagent_config_and_goal_controls(&mut t, &mock);
     test_gemini_acp_compaction_start_and_end(&mut t, &mock);
+    test_antigravity_compaction_shown(&mut t, &mock);
     mc.close(2000);
     println(f"daemon_full_capabilities_test: {t.passed} passed, {t.failed} failed");
     if t.failed != 0 {

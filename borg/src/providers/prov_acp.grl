@@ -249,6 +249,8 @@ pub struct AcpClient {
     pub image_support: bool,
     pub append_support: bool,
     pub supports_compact: bool,
+    // `agentInfo.name` from `initialize` ("Antigravity ACP Server" for `agy`).
+    pub agent_name: string,
     pub context_size: u64,
     pub current_mode: string,
     pub models: string[],
@@ -322,6 +324,7 @@ impl AcpClient {
             image_support: false,
             append_support: false,
             supports_compact: false,
+            agent_name: "".text(),
             context_size: 0,
             current_mode: "".text(),
             models: string[],
@@ -691,6 +694,9 @@ impl AcpClient {
                     )
                 );
                 return false;
+            }
+            if let Some(info) = r.get("agentInfo") {
+                self.agent_name = prov_types::text_of(info, "name");
             }
             if let Some(caps) = r.get("agentCapabilities") {
                 if let Some(pc) = caps.get("promptCapabilities") {
