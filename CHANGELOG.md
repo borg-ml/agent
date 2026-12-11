@@ -5,6 +5,12 @@ Git comparison.
 
 ## Unreleased (since 0.25.10)
 
+- One config file: borgd and `borg capture` read only
+  `~/.config/borg/v2/agent.toml`. borgd no longer layers the Borg v1
+  `editor.toml` underneath it or accepts `config.toml`, and capture reads its
+  `[capture]` table there, so the Settings capture options now take effect and
+  show their saved values. Extension manifests lose `[api.editor]`.
+
 - `borg migrate` and the Settings "Import" entry are gone: Borg no longer
   imports Borg v1 sessions.
 

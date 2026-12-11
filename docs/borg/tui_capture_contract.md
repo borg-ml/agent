@@ -124,7 +124,7 @@ Recompute when the user overrides label colors.
 | Blue (4) | — | "Tool" actor label, diagnostics `●` |
 
 ### 1.3 Themes
-There is exactly **one** built-in theme. User-overridable tokens (`editor.toml [transcript]`, Settings → "Names & colours",
+There is exactly **one** built-in theme. User-overridable tokens (`agent.toml`, Settings → "Names & colours",
 `#RRGGBB` validated, live swatch preview): `user_label` "user", `assistant_label` "borg" (≤ 32 chars),
 `user_label_color #4aa3ff`, `user_message_color #c6e4ff`, `assistant_label_color #ff8e24`, `assistant_message_color #ffffff`.
 GUI/HUD-neutral palette (borg-ui `palette`): CANVAS #120f10, SURFACE #181315, SURFACE_RAISED #21191d, BORDER #49363d,
@@ -381,7 +381,7 @@ under them; hover is suppressed under modal overlays (`background_hover_suppress
 
 ## 5. Keyboard & Kitty protocol
 
-Configurable actions (`KeybindingConfig`, `editor.toml [keybindings]`, chords validated, never empty). Defaults:
+Configurable actions (`KeybindingConfig`, `agent.toml [keybindings]`, chords validated, never empty). Defaults:
 
 | Action | Linux/Windows | macOS | Behaviour |
 |---|---|---|---|
@@ -478,7 +478,7 @@ Matching rule unchanged: prefix match on the first token, no whitespace yet; ext
   `--session UUID`, `--hold-button forward|back|none`, `--hold-threshold-ms`, `--region-confirm|--no-region-confirm`,
   `--multiframe-target full|window`, `--fps`, `--max-frames`, `--no-dictation`, `--no-hud`, `--delivery steer|queue`,
   `--context-file`, `--context-command`, `--dir`, `--note TEXT`, `--dry-run`, `--json`.
-* Config `editor.toml [capture]` defaults: mode auto, hold_button forward, hold_threshold_ms **260** (100–2000), region_confirm true,
+* Config `$XDG_CONFIG_HOME/borg/v2/agent.toml [capture]` defaults (delivery default: top-level `steer_active`): mode auto, hold_button forward, hold_threshold_ms **260** (100–2000), region_confirm true,
   multiframe_target full, multiframe_fps **4** (1–10), multiframe_max_frames **8** (2–16), multiframe_max_duration_secs **10** (1–30),
   dictation true, delivery = `interaction.active_messages` (steer), sounds true, notifications true, hud true,
   scroll_switch global|hud_only|off (global), context_max_age_secs 15, screenshot_dir `~/Pictures/Screenshots`.

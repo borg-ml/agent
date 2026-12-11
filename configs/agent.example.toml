@@ -222,3 +222,17 @@ check_interval_hours = 24
 
 [warming]
 mode = "streaming"
+
+# `borg capture` (screenshot + dictation hotkey) reads this table; flags and
+# BORG_CAPTURE_* variables override it. Delivery follows `steer_active` unless
+# `delivery = "steer" | "queue"` is set here.
+[capture]
+mode = "auto"                 # auto | still | multiframe
+hold_button = "forward"       # forward | back | none
+hold_threshold_ms = 260
+screenshot_dir = "~/Pictures/Screenshots"
+# target_workspace = "myproject"
+dictation = true
+hud = true
+sounds = true
+notifications = true

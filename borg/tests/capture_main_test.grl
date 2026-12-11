@@ -146,19 +146,19 @@ fn resolve(args: &[&str], config: &str, envs: &[&str], ok: &mut bool) -> capture
 }
 
 fn config_tests(t: &mut Tally) {
-    full := "[interaction]\nactive_messages = \"queue\"\n\n[capture]\nmode = \"still\"\nhold_button = \"back\"\nhold_threshold_ms = 5000\nregion_confirm = false\nmultiframe_target = \"window\"\nmultiframe_fps = 6\nmultiframe_max_frames = 1\nmultiframe_max_duration_secs = 20\ndictation = false\nsounds = false\nnotifications = false\nhud = false\nscroll_switch = \"hud_only\"\ncontext_max_age_secs = 0\nscreenshot_dir = \"~/caps\"\nscreenshot_command = \"shot {output}\"\ntarget_workspace = \"agent\"\ncontext_command = \"echo ctx\"\n";
+    full := "steer_active = false\n\n[capture]\nmode = \"still\"\nhold_button = \"back\"\nhold_threshold_ms = 5000\nregion_confirm = false\nmultiframe_target = \"window\"\nmultiframe_fps = 6\nmultiframe_max_frames = 1\nmultiframe_max_duration_secs = 20\ndictation = false\nsounds = false\nnotifications = false\nhud = false\nscroll_switch = \"hud_only\"\ncontext_max_age_secs = 0\nscreenshot_dir = \"~/caps\"\nscreenshot_command = \"shot {output}\"\ntarget_workspace = \"agent\"\ncontext_command = \"echo ctx\"\n";
     mut ok := false;
     c := resolve(&[], full, &[], &mut ok);
     home := env::var(b"HOME") ?? "".to_string();
-    check(t, ok, "config: valid editor.toml parses");
+    check(t, ok, "config: valid agent.toml parses");
     check(t, c.mode == capture_main::Mode::Still && c.hold_button == capture_main::HoldButton::Back, "config: mode / hold_button");
     check(t, c.hold_threshold_ms == 2000 && c.max_frames == 2 && c.fps == 6 && c.max_duration_ms == 20000, "config: numbers clamp like their flags");
     check(t, !c.region_confirm && c.multiframe_target == capture_main::MfTarget::Window && !c.dictation, "config: region_confirm / multiframe_target / dictation");
     check(t, !c.sounds && !c.notifications && !c.hud && c.scroll_switch == capture_main::ScrollSwitch::HudOnly, "config: sounds / notifications / hud / scroll_switch");
     check(t, c.context_max_age_secs == 0 && c.dir == home + "/caps" && c.screenshot_command == "shot {output}", "config: context age / screenshot_dir / screenshot_command");
     check(t, c.target == "agent" && c.context_command == "echo ctx", "config: target_workspace / context_command");
-    check(t, c.delivery == capture_main::Delivery::Queue, "config: delivery follows interaction.active_messages");
-    check(t, resolve(&[], "[interaction]\nactive_messages = \"queue\"\n[capture]\ndelivery = \"steer\"\n", &[], &mut ok).delivery == capture_main::Delivery::Steer, "config: capture.delivery overrides interaction");
+    check(t, c.delivery == capture_main::Delivery::Queue, "config: delivery follows steer_active");
+    check(t, resolve(&[], "steer_active = false\n[capture]\ndelivery = \"steer\"\n", &[], &mut ok).delivery == capture_main::Delivery::Steer, "config: capture.delivery overrides steer_active");
 
     // Precedence: CLI > env > TOML > defaults.
     toml := "[capture]\nsounds = false\nnotifications = false\nscreenshot_command = \"from-toml\"\nhold_threshold_ms = 900\nmode = \"still\"\n";
@@ -176,9 +176,8 @@ fn config_tests(t: &mut Tally) {
     typed := resolve(&[], "[capture]\nsounds = \"no\"\nhold_threshold_ms = \"fast\"\nmode = \"video\"\ntarget_session = \"nope\"\n", &[], &mut ok);
     check(t, ok && typed.sounds && typed.hold_threshold_ms == 260 && typed.mode == capture_main::Mode::Auto && typed.session == "", "ill-typed keys keep their defaults");
 
-    paths := capture_main::config_candidates(b"/x/cfg", b"/home/u");
-    check(t, paths.len() == 2 && paths[0] == "/x/cfg/borg/editor.toml" && paths[1] == "/x/cfg/borg/config.toml", "config: XDG_CONFIG_HOME candidates");
-    check(t, capture_main::config_candidates(b"", b"/home/u")[0] == "/home/u/.config/borg/editor.toml", "config: ~/.config fallback");
+    check(t, capture_main::config_file(b"/x/cfg", b"/home/u") == "/x/cfg/borg/v2/agent.toml", "config: borgd's agent.toml under XDG_CONFIG_HOME");
+    check(t, capture_main::config_file(b"", b"/home/u") == "/home/u/.config/borg/v2/agent.toml", "config: ~/.config fallback");
     return;
 }
 
@@ -1076,14 +1075,14 @@ fn e2e_tests(t: &mut Tally) {
     wait_exit(&mut borgd, 3000);
     borgd.kill(100);
 
-    // MouseForward with borgd down and no session for editor.toml's target_workspace: the capture
+    // MouseForward with borgd down and no session for agent.toml's target_workspace: the capture
     // starts borgd, creates a session in that directory and delivers to it.
     fs::remove_file((root + "/borg/borgd.sock.stop").bytes()) ?? ();
     fs::remove_file((root + "/borgd.log").bytes()) ?? ();
     ws := root + "/abundance";
     fs::create_dir_all(ws.bytes()) ?? ();
-    fs::create_dir_all((root + "/config/borg").bytes()) ?? ();
-    fs::write((root + "/config/borg/editor.toml").bytes(), ("[capture]\ntarget_workspace = \"" + ws + "\"\n").bytes()) ?? ();
+    fs::create_dir_all((root + "/config/borg/v2").bytes()) ?? ();
+    fs::write((root + "/config/borg/v2/agent.toml").bytes(), ("[capture]\ntarget_workspace = \"" + ws + "\"\n").bytes()) ?? ();
     starter := root + "/borgd.sh";
     fs::write(starter.bytes(), ("#!/bin/sh\nCAPTURE_TEST_ROLE=borgd exec " + process::executable().to_text_lossy() + "\n").bytes()) ?? ();
     match process::run(&u8[][b"chmod".copy(), b"+x".copy(), starter.bytes().copy()]) {

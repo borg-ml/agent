@@ -17,7 +17,7 @@ Borg Agent is a local-first coding agent built in **Grail `0.4.0`** with a nativ
 | `python/` | Persistent Python Code Mode runtime worker |
 | `tools/` | Cap'n Proto codegen (`gen_capnp.py`), mock providers, and companion utilities |
 | `tests/` | Multi-binary E2E, bad-network chaos, and migration test suites |
-| `configs/` | Example configuration files (`agent.example.toml`, `editor.example.toml`, `ghostty-borg.conf`) |
+| `configs/` | Example configuration files (`agent.example.toml`, `ghostty-borg.conf`) |
 | `docs/` | Architecture, engineering specs, and operational docs |
 
 ## Updating a release installation

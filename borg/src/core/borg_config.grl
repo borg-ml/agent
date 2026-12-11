@@ -728,7 +728,8 @@ pub struct BorgConfig {
     pub models: ModelsConfig,
     pub scout: ScoutConfig,
     pub prefs: Preferences,
-    pub capture: CaptureSettings,
+    // `[capture]` as written; borg-capture reads and validates it.
+    pub capture: Toml,
     pub dictation: DictationSettings,
     pub mcp_servers: McpServerConfig[],
     pub lsp: LspSettings,
@@ -886,7 +887,7 @@ impl BorgConfig {
             models: ModelsConfig { fallback: [], chains: [] },
             scout: ScoutConfig { model: "".to_string(), fallback: string[] },
             prefs: Preferences::defaults(),
-            capture: CaptureSettings::defaults(),
+            capture: Toml::Table(TomlEntry[]),
             dictation: DictationSettings::defaults(),
             mcp_servers: [],
             lsp: LspSettings { enabled: true, idle_timeout_secs: 600 },
@@ -986,7 +987,7 @@ impl BorgConfig {
             models: ModelsConfig { fallback: fallback, chains: chains },
             scout: ScoutConfig { model: trimmed(&scout_model), fallback: scout_fallback },
             prefs: Preferences::from_toml(root)?,
-            capture: CaptureSettings::from_toml(root)?,
+            capture: copy_toml(root.get("capture") ?? &Toml::Table(TomlEntry[])),
             dictation: DictationSettings::from_toml(root)?,
             mcp_servers: mcp_servers_from_toml(root),
             lsp: LspSettings {
@@ -1462,36 +1463,6 @@ fn icon_word(index: u64) -> &'static str {
         0 => { return "unicode"; },
         1 => { return "ascii"; },
         _ => { return "nerd"; }
-    }
-}
-
-pub struct CaptureSettings {
-    // "auto", "still" or "multiframe".
-    pub mode: string,
-    pub hotkey: string,
-    pub hud: bool,
-    pub include_cursor: bool
-}
-
-impl CaptureSettings {
-    pub fn defaults() -> CaptureSettings {
-        return CaptureSettings { mode: "auto".to_string(), hotkey: "".to_string(), hud: true, include_cursor: false };
-    }
-
-    pub fn from_toml(root: &Toml) -> borg_types::BorgError!CaptureSettings {
-        mode := choice(root, "capture", "mode", &["auto", "still", "multiframe"], 0)?;
-        mut word := "auto";
-        if mode == 1 {
-            word = "still";
-        } else if mode == 2 {
-            word = "multiframe";
-        }
-        return CaptureSettings {
-            mode: word.to_string(),
-            hotkey: text_or(root, "capture", "hotkey", "")?,
-            hud: flag(root, "capture", "hud", true)?,
-            include_cursor: flag(root, "capture", "include_cursor", false)?
-        };
     }
 }
 
@@ -3295,224 +3266,3 @@ pub fn parse_opencode_go_key(text: &str) -> borg_types::BorgError!Secret? {
     return out;
 }
 
-fn ed_str(doc: &Toml, s1: &str, s2: &str, key: &str) -> string? {
-    mut cur: &Toml = doc;
-    if s1.len() > 0 {
-        cur = cur.get(s1) ?? return None;
-    }
-    if s2.len() > 0 {
-        cur = cur.get(s2) ?? return None;
-    }
-    node := cur.get(key) ?? return None;
-    match node {
-        .Str(s) => { return Some(owned(s.bytes())); },
-        _ => { return None; }
-    }
-}
-
-fn ed_bool(doc: &Toml, s1: &str, key: &str) -> bool? {
-    cur := doc.get(s1) ?? return None;
-    node := cur.get(key) ?? return None;
-    match node {
-        .Bool(b) => { return Some(b); },
-        _ => { return None; }
-    }
-}
-
-fn ed_int(doc: &Toml, s1: &str, key: &str) -> i64? {
-    cur := doc.get(s1) ?? return None;
-    node := cur.get(key) ?? return None;
-    match node {
-        .Int(n) => { return Some(n); },
-        _ => { return None; }
-    }
-}
-
-fn set_top(out: &mut Toml, key: &str, val: Toml) {
-    out.* = toml_set(out, &[key.to_string()], &val);
-}
-
-fn set_sec(out: &mut Toml, sec: &str, key: &str, val: Toml) {
-    out.* = toml_set(out, &[sec.to_string(), key.to_string()], &val);
-}
-
-// Translates an OG Borg v1 `editor.toml` document into the Borg `agent.toml` schema
-// so existing user UI preferences (icons, cursor, auto-copy, labels, colours, last_model,
-// dictation, capture, layout) carry over cleanly as defaults underneath `agent.toml`.
-pub fn editor_toml_to_agent_overlay(ed: &Toml) -> Toml {
-    mut out := Toml::Table([]);
-    if let Some(p) = ed_str(ed, "interaction", "last_model", "provider") {
-        if p.len() > 0 {
-            set_top(&mut out, "provider", Toml::Str(p));
-        }
-    }
-    if let Some(m) = ed_str(ed, "interaction", "last_model", "model") {
-        if m.len() > 0 {
-            set_top(&mut out, "model", Toml::Str(m));
-        }
-    }
-    if let Some(e) = ed_str(ed, "interaction", "last_model", "effort") {
-        if e.len() > 0 {
-            set_top(&mut out, "effort", Toml::Str(e));
-        }
-    }
-    if let Some(v) = ed_str(ed, "interaction", "", "active_messages") {
-        set_top(&mut out, "steer_active", Toml::Bool(lowered(&v) != "queue"));
-    }
-    if let Some(b) = ed_bool(ed, "interaction", "auto_copy_selection") {
-        set_top(&mut out, "auto_copy", Toml::Bool(b));
-    }
-    if let Some(v) = ed_str(ed, "interaction", "", "commit_message_model") {
-        if v.len() > 0 {
-            match v.bytes().find("@") {
-                Some(at) => {
-                    set_top(&mut out, "commit_model", Toml::Str(owned(v.bytes()[0..at])));
-                    set_top(&mut out, "commit_effort", Toml::Str(owned(v.bytes()[at + 1..v.len()])));
-                },
-                None => {
-                    set_top(&mut out, "commit_model", Toml::Str(owned(v.bytes())));
-                }
-            }
-        }
-    }
-    if let Some(v) = ed_str(ed, "interaction", "", "thread_titles") {
-        set_top(&mut out, "thread_titles", Toml::Str(v));
-    }
-    if let Some(v) = ed_str(ed, "interaction", "", "completion_notifications") {
-        set_top(&mut out, "notifications", Toml::Str(v));
-    }
-    if let Some(v) = ed_str(ed, "interaction", "", "completion_sound") {
-        set_top(&mut out, "sound", Toml::Str(v));
-    }
-    mut keep_sleep := false;
-    mut keep_lid := false;
-    mut have_sleep := false;
-    if let Some(b) = ed_bool(ed, "interaction", "prevent_sleep") {
-        keep_sleep = b;
-        have_sleep = true;
-    }
-    if let Some(b) = ed_bool(ed, "interaction", "prevent_lid_sleep") {
-        keep_lid = b;
-        have_sleep = true;
-    }
-    if have_sleep {
-        word := if keep_lid { "lid" } else if keep_sleep { "on" } else { "off" };
-        set_top(&mut out, "keep_awake", Toml::Str(word.to_string()));
-    }
-    if let Some(b) = ed_bool(ed, "interaction", "dictation_enabled") {
-        set_sec(&mut out, "dictation", "enabled", Toml::Bool(b));
-    }
-    if let Some(n) = ed_int(ed, "layout", "composer_max_height") {
-        if n >= 3 && n <= 30 {
-            set_top(&mut out, "composer_max_height", Toml::Int(n));
-        }
-    }
-    if let Some(n) = ed_int(ed, "layout", "horizontal_margin") {
-        if n >= 0 && n <= 40 {
-            set_top(&mut out, "horizontal_margin", Toml::Int(n));
-        }
-    }
-    if let Some(n) = ed_int(ed, "layout", "recent_directory_limit") {
-        if n >= 0 && n <= 20 {
-            set_top(&mut out, "recent_directory_limit", Toml::Int(n));
-        }
-    }
-    if let Some(b) = ed_bool(ed, "layout", "show_footer") {
-        set_top(&mut out, "show_footer", Toml::Bool(b));
-    }
-    if let Some(v) = ed_str(ed, "presentation", "", "icons") {
-        set_top(&mut out, "icons", Toml::Str(v));
-    }
-    if let Some(v) = ed_str(ed, "presentation", "", "composer_cursor_style") {
-        set_top(&mut out, "cursor", Toml::Str(v));
-    }
-    if let Some(v) = ed_str(ed, "presentation", "", "dictation_model") {
-        set_sec(&mut out, "dictation", "model", Toml::Str(v));
-    }
-    if let Some(v) = ed_str(ed, "presentation", "", "dictation_accelerator") {
-        set_sec(&mut out, "dictation", "backend", Toml::Str(v));
-    }
-    if let Some(b) = ed_bool(ed, "presentation", "action_descriptors") {
-        set_top(&mut out, "action_descriptors", Toml::Bool(b));
-    }
-    if let Some(b) = ed_bool(ed, "presentation", "auto_expand_edits") {
-        set_top(&mut out, "diff_expansion", Toml::Str((if b { "expanded" } else { "collapsed" }).to_string()));
-    }
-    if let Some(b) = ed_bool(ed, "presentation", "auto_expand_tools") {
-        set_top(&mut out, "auto_expand_tools", Toml::Bool(b));
-    }
-    if let Some(b) = ed_bool(ed, "presentation", "auto_expand_thinking") {
-        set_top(&mut out, "auto_expand_thinking", Toml::Bool(b));
-    }
-    if let Some(b) = ed_bool(ed, "presentation", "running_sweeps") {
-        set_top(&mut out, "animations", Toml::Bool(b));
-    }
-    if let Some(b) = ed_bool(ed, "presentation", "show_action_done_at") {
-        set_top(&mut out, "show_done_at", Toml::Bool(b));
-    }
-    if let Some(b) = ed_bool(ed, "presentation", "wrap_action_rows") {
-        set_top(&mut out, "wrap_action_rows", Toml::Bool(b));
-    }
-    if let Some(v) = ed_str(ed, "presentation", "", "tool_click_behavior") {
-        set_top(&mut out, "tool_click_inline", Toml::Bool(lowered(&v) == "inline"));
-    }
-    if let Some(v) = ed_str(ed, "presentation", "", "ui_language") {
-        set_top(&mut out, "ui_language", Toml::Str(v));
-    }
-    if let Some(n) = ed_int(ed, "presentation", "refresh_rate_fps") {
-        if n >= 1 && n <= 1000 {
-            set_top(&mut out, "refresh_fps", Toml::Int(n));
-        }
-    }
-    if let Some(n) = ed_int(ed, "presentation", "streaming_refresh_rate_fps") {
-        if n >= 1 && n <= 1000 {
-            set_top(&mut out, "streaming_refresh_fps", Toml::Int(n));
-        }
-    }
-    if let Some(v) = ed_str(ed, "transcript", "", "user_label") {
-        set_top(&mut out, "user_label", Toml::Str(v));
-    }
-    if let Some(v) = ed_str(ed, "transcript", "", "assistant_label") {
-        set_top(&mut out, "assistant_label", Toml::Str(v));
-    }
-    mut cols := default_colours();
-    mut any_col := false;
-    if let Some(c) = ed_str(ed, "transcript", "", "user_label_color") {
-        if let Some(h) = hex_colour(&c) { cols[0] = h; any_col = true; }
-    }
-    if let Some(c) = ed_str(ed, "transcript", "", "user_message_color") {
-        if let Some(h) = hex_colour(&c) { cols[1] = h; any_col = true; }
-    }
-    if let Some(c) = ed_str(ed, "transcript", "", "assistant_label_color") {
-        if let Some(h) = hex_colour(&c) { cols[2] = h; any_col = true; }
-    }
-    if let Some(c) = ed_str(ed, "transcript", "", "assistant_message_color") {
-        if let Some(h) = hex_colour(&c) { cols[3] = h; any_col = true; }
-    }
-    if any_col {
-        mut arr: Toml[] = [];
-        for c in &cols {
-            arr.push(Toml::Str(owned(c.bytes())));
-        }
-        set_top(&mut out, "colours", Toml::Arr(arr));
-    }
-    if let Some(m_tbl) = ed.get("models") {
-        if let Some(pinned) = m_tbl.get("pinned") {
-            mut items: string[] = [];
-            if strings_of(pinned, &mut items) && items.len() > 0 {
-                mut arr: Toml[] = [];
-                for it in &items {
-                    arr.push(Toml::Str(owned(it.bytes())));
-                }
-                set_top(&mut out, "pinned_models", Toml::Arr(arr));
-            }
-        }
-    }
-    if let Some(v) = ed_str(ed, "capture", "", "mode") {
-        set_sec(&mut out, "capture", "mode", Toml::Str(v));
-    }
-    if let Some(b) = ed_bool(ed, "capture", "hud") {
-        set_sec(&mut out, "capture", "hud", Toml::Bool(b));
-    }
-    return out;
-}

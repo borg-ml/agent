@@ -92,14 +92,6 @@ An extension can expose declarative registrations alongside its workflows:
 [api]
 version = 1
 
-[api.editor.layout]
-horizontal_margin = 4
-composer_max_height = 12
-show_footer = true
-
-[api.editor.transcript]
-assistant_label_color = "#c084fc"
-
 [api.keybindings]
 send = ["ctrl+enter"]
 
@@ -126,11 +118,7 @@ workflow = "review"
 description = "Run the durable review command"
 ```
 
-`api.editor` is the compatibility name for a partial, typed agent UI preference
-tree stored in `editor.toml`. It covers layout,
-rendering/presentation, theme/transcript, interaction, and future public agent UI
-preferences without requiring a manifest-version change. Unknown or invalid
-fields isolate the package. Keybindings replace the named action's chord list;
+Keybindings replace the named action's chord list;
 aliases target slash commands. Active packages merge in dependency-first load
 order, so the later package is the visible override.
 

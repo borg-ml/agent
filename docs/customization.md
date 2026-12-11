@@ -1,17 +1,15 @@
 # Customizing Borg Agent
 
-Borg has three customization layers:
+Borg has two customization layers:
 
-1. The agent interface preference file (`editor.toml`) controls shared language,
-   terminal presentation, and interaction behavior.
-2. `agent.toml` controls capabilities, keybindings, aliases, providers, and extension policy.
-3. Blu packages add skills, commands, tools, hooks, workflows, or native code.
+1. `agent.toml` controls preferences, capabilities, keybindings, aliases,
+   providers, capture and extension policy.
+2. Blu packages add skills, commands, tools, hooks, workflows, or native code.
 
-The default user configuration directory is `$XDG_CONFIG_HOME/borg`, or
-`~/.config/borg` when `XDG_CONFIG_HOME` is unset. Start from
-[`configs/editor.example.toml`](../configs/editor.example.toml) and
-[`configs/agent.example.toml`](../configs/agent.example.toml). An explicit
-`borg agent --config PATH` replaces the default agent configuration path.
+borgd reads `$XDG_CONFIG_HOME/borg/v2/agent.toml` (`~/.config/borg/v2` when
+`XDG_CONFIG_HOME` is unset), overlaid by `<workspace>/.borg/agent.toml`. Start
+from [`configs/agent.example.toml`](../configs/agent.example.toml);
+`borgd --config-dir DIR` changes the directory.
 
 ## Personal agent instructions
 
@@ -93,7 +91,7 @@ Click **Settings** in the top-right corner of the start screen, or run
 Agent, Helper models, Providers, Transcript, Names & colours, Appearance,
 Notifications and System. Click an option or use
 ←/→ to change it, Tab to move between sections, and type to search; Esc closes
-it. Changes apply at once and are persisted to `editor.toml`.
+it. Changes apply at once and are persisted to `agent.toml`.
 
 | Setting | Command | Configuration |
 | --- | --- | --- |
@@ -377,36 +375,18 @@ Use `borg extensions list`, `borg extensions info ID`, `borg extensions doctor`,
 or `/extensions` to see requested access, activation state, and admission
 failures. Valid package changes are picked up at the next turn boundary.
 
-### Agent UI API (`api.editor`)
+### Agent UI API
 
-An active package can contribute a validated partial agent UI preference tree
-(`editor.toml`) plus
-keybindings and command aliases. This covers every public agent UI preference;
-unknown fields and invalid chords isolate the package.
+An active package can contribute keybindings and command aliases; invalid
+chords isolate the package.
 
 ```toml
-[api.editor.transcript]
-assistant_label = "friend"
-assistant_label_color = "#c084fc"
-
-[api.editor.presentation]
-auto_expand_tools = true
-running_sweeps = false
-
-[api.editor.layout]
-horizontal_margin = 4
-composer_max_height = 12
-show_footer = true
-
 [api.keybindings]
 send = ["ctrl+enter"]
 
 [api.aliases]
 ship = "/fast on"
 ```
-
-Declarative commands, tools, prompt/context transforms, and lifecycle hooks use
-the same `[api]` snapshot. See [`blu-extensions.md`](blu-extensions.md).
 
 ## Native extensions
 

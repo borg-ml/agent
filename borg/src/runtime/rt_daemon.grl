@@ -1775,6 +1775,28 @@ fn toml_merge(base: &borg_config::Toml, over: &borg_config::Toml) -> borg_config
     toml_copy(over)
 }
 
+fn toml_json(v: &borg_config::Toml) -> json::Value {
+    match v {
+        .Str(s) => { return jstr(s.bytes()); },
+        .Int(n) => { return json::Value::Int(n); },
+        .Bool(b) => { return jbool(b); },
+        .Arr(items) => {
+            mut out := json::Value[];
+            for it in items {
+                out.push(toml_json(it));
+            }
+            return json::Value::Array(out);
+        },
+        .Table(entries) => {
+            mut out := json::Member[];
+            for e in entries {
+                out.push(jm(&e.key, toml_json(&e.value)));
+            }
+            return jobj(out);
+        }
+    }
+}
+
 fn toml_text(root: &borg_config::Toml, section: &str, key: &str) -> string {
     mut node: (&borg_config::Toml)? = None;
     if section.len() == 0 {
@@ -1795,51 +1817,26 @@ fn toml_text(root: &borg_config::Toml, section: &str, key: &str) -> string {
 
 fn load_file_config(cfg: &DaemonConfig) -> DaemonError!FileConfig {
     mut root := borg_config::Toml::Table(borg_config::TomlEntry[]);
-    // Inherit OG v1 editor.toml UI preferences as defaults underneath agent.toml.
-    mut ed_dirs := u8[][];
-    if cfg.config_dir.bytes().ends_with(b"/v2") && (cfg.config_dir.len() > 3) {
-        ed_dirs.push(own(&cfg.config_dir.bytes()[0..cfg.config_dir.len() - 3]));
-    }
-    ed_dirs.push(cfg.config_dir.bytes().copy());
-    for ed_dir in &ed_dirs {
-        ed_p := path_join(ed_dir, b"editor.toml");
-        if let Some(raw) = read_file(&ed_p) {
-            match borg_config::parse_toml(&raw.to_text_lossy()) {
-                d: borg_config::Toml => {
-                    overlay := borg_config::editor_toml_to_agent_overlay(&d);
-                    root = toml_merge(&root, &overlay);
-                },
-                e: borg_config::TomlError => { _ := e; }
-            }
-        }
-    }
     mut agent_provider := false;
-    mut agent_model := false;
     for dir in [cfg.config_dir.bytes().copy(), path_join(cfg.workspace.bytes(), b".borg")] {
-        for name in [b"agent.toml", b"config.toml"] {
-            p := path_join(&dir, name);
-            raw := read_file(&p) ?? continue;
-            doc := match borg_config::parse_toml(&raw.to_text_lossy()) {
-                d: borg_config::Toml => d,
-                e: borg_config::TomlError => {
-                    return derr(f"{p.text()}: TOML error {e.fault.u8()} at byte {e.offset}".bytes());
-                }
-            };
-            match borg_config::BorgConfig::from_toml(&doc) {
-                e: BorgError => {
-                    return derr(f"{p.text()}: {e.show()}".bytes());
-                },
-                _ => {}
+        p := path_join(&dir, b"agent.toml");
+        raw := read_file(&p) ?? continue;
+        doc := match borg_config::parse_toml(&raw.to_text_lossy()) {
+            d: borg_config::Toml => d,
+            e: borg_config::TomlError => {
+                return derr(f"{p.text()}: TOML error {e.fault.u8()} at byte {e.offset}".bytes());
             }
-            if toml_text(&doc, "", "provider").len() > 0 {
-                agent_provider = true;
-            }
-            if toml_text(&doc, "", "model").len() > 0 {
-                agent_model = true;
-            }
-            root = toml_merge(&root, &doc);
-            break;
+        };
+        match borg_config::BorgConfig::from_toml(&doc) {
+            e: BorgError => {
+                return derr(f"{p.text()}: {e.show()}".bytes());
+            },
+            _ => {}
         }
+        if toml_text(&doc, "", "provider").len() > 0 {
+            agent_provider = true;
+        }
+        root = toml_merge(&root, &doc);
     }
     borg := borg_config::BorgConfig::from_toml(&root) ?? borg_config::BorgConfig::defaults();
     mut keys := prov_types::Header[];
@@ -1849,13 +1846,7 @@ fn load_file_config(cfg: &DaemonConfig) -> DaemonError!FileConfig {
             keys.push(prov_types::Header { name: b.name(), value: v });
         }
     }
-    // Do not carry a stale `provider` from v1 `editor.toml` when `agent.toml` sets `model`
-    // without an explicit `provider`: infer from `agent.toml`'s model instead.
-    mut prov := toml_text(&root, "", "provider");
-    if agent_model && !agent_provider {
-        prov = "".to_string();
-    }
-    FileConfig { borg: borg, provider: prov, provider_explicit: agent_provider, model: toml_text(&root, "", "model"), search_backend: toml_text(&root, "search", "backend"), search_keys: keys }
+    FileConfig { borg: borg, provider: toml_text(&root, "", "provider"), provider_explicit: agent_provider, model: toml_text(&root, "", "model"), search_backend: toml_text(&root, "search", "backend"), search_keys: keys }
 }
 
 // ---- extensions --------------------------------------------------------------------------------
@@ -15925,17 +15916,9 @@ impl Daemon {
 
     // ---- external MCP servers (tool_mcp) ----------------------------------------------------------
 
-    // The user's agent.toml (`config.toml` when only that exists): settings writes go here.
+    // The user's agent.toml: settings writes go here.
     fn user_config_path(&self) -> string {
-        dir := self.cfg.config_dir.bytes();
-        agent := path_join(dir, b"agent.toml");
-        if !fs::exists(&agent) {
-            legacy := path_join(dir, b"config.toml");
-            if fs::exists(&legacy) {
-                return legacy.text();
-            }
-        }
-        agent.text()
+        path_join(self.cfg.config_dir.bytes(), b"agent.toml").text()
     }
 
     // `[mcp.*]` of the user's agent.toml, plus the project overlay's servers and
@@ -16811,7 +16794,6 @@ impl Daemon {
             context_max = self.sessions[si_idx].acp[0].client.context_size;
         }
         billing_label := active_billing_label(provider.bytes(), &lanes);
-        cap := &self.settings.capture;
         eff_cat := self.effective_catalog();
         now_ms := prov_auth::now_ms();
         cat_fresh_ms := if (self.catalog_fetched_ms > 0) && (now_ms >= self.catalog_fetched_ms) && ((now_ms - self.catalog_fetched_ms) < 21600000) {
@@ -16869,7 +16851,7 @@ impl Daemon {
             jm("sound", jint(prefs.sound)),
             jm("keep_awake", jint(prefs.keep_awake)),
             jm("auto_copy", jbool(prefs.auto_copy)),
-            jm("capture", jobj(json::Member[jm("mode", jstr(cap.mode.bytes())), jm("hotkey", jstr(cap.hotkey.bytes())), jm("hud", jbool(cap.hud)), jm("include_cursor", jbool(cap.include_cursor))])),
+            jm("capture", toml_json(&self.settings.capture)),
             jm("dictation", self.dictation_json()),
             jm("lsp_summary", jstr(lsp_summary.bytes())),
             jm("mcp_summary", jstr(mcp_summary.bytes())),

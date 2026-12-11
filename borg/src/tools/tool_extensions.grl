@@ -844,8 +844,6 @@ pub struct ApiCommand {
 
 pub struct Api {
     pub version: i64,
-    // Partial editor.toml tree (paths relative to `api.editor`), validated by the editor owner.
-    pub editor: TomlEntry[],
     pub keybindings: Keybinding[],
     pub aliases: KeyValue[],
     pub transforms: Transform[],
@@ -912,7 +910,6 @@ fn schema_patterns() -> string[] {
         "native.sha256",
         "native.abi_version",
         "api.version",
-        "api.editor.**",
         "api.keybindings.*",
         "api.aliases.*",
         "api.transforms.*.append_system_prompt",
@@ -1761,7 +1758,6 @@ fn parse_api(doc: &TomlDoc, workflows: &Workflow[]) -> ManifestError!Api {
     }
     Api {
         version: version,
-        editor: subtree(doc, b"api.editor"),
         keybindings: keybindings,
         aliases: aliases,
         transforms: transforms,

@@ -629,7 +629,6 @@ skill_roots = ["skills"]             # relative, no `..`, must exist, must stay 
                                      # command (override; defaults python3 / ipython / bun), args[]
 [native]                             # only with runtime_access="native": library (relative), sha256 (64 hex), abi_version 1|2
 [api]                                # version = 0 | 1
-[api.editor]                         # partial editor.toml tree (unknown keys rejected)
 [api.keybindings]                    # action = ["chord", …]
 [api.aliases]                        # alias = "/slash-command"
 [api.transforms.<name>]              # append_system_prompt (≤16 KiB), append_context (≤16 KiB), scope

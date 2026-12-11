@@ -496,7 +496,7 @@ fn write_fails(path: &str, key: &str, value: &str) -> bool {
 
 fn settings_checks(t: &mut Tally) {
     d := BorgConfig::defaults();
-    check(t, d.prefs.steer_active && d.prefs.thread_titles == 1 && d.prefs.colours.len() == 4 && d.prefs.icons == "unicode" && d.prefs.refresh_fps == 120 && d.capture.hud && !d.dictation.enabled && d.lsp.enabled && d.lsp.idle_timeout_secs == 600 && d.mcp_servers.len() == 0, "settings: defaults match the settings screen's");
+    check(t, d.prefs.steer_active && d.prefs.thread_titles == 1 && d.prefs.colours.len() == 4 && d.prefs.icons == "unicode" && d.prefs.refresh_fps == 120 && !d.dictation.enabled && d.lsp.enabled && d.lsp.idle_timeout_secs == 600 && d.mcp_servers.len() == 0, "settings: defaults match the settings screen's");
 
     text := "effort = \"high\"
 fast = true
@@ -557,7 +557,12 @@ models = [{ id = \"m1\", name = \"Model One\", context_window = 128000, max_outp
     check(t, p.effort == "high" && p.fast && p.permission_mode == "manual" && p.access_index(1) == 2 && p.response_language == "de" && p.thread_titles == 2, "settings: agent and model preferences");
     check(t, p.pinned_models.len() == 2 && p.pinned_models[1] == "gpt-6-sol" && p.diff_expansion == 1 && p.colours[3] == "#333333" && p.ui_language == "es" && p.cursor == 2 && p.icons == "nerd", "settings: transcript and appearance preferences");
     check(t, p.refresh_fps == 60 && p.notifications == 2 && p.keep_awake == 2 && p.auto_copy && p.user_label == "me \"quoted\"" && p.assistant_label == "borg", "settings: numbers, alerts and labels");
-    check(t, c.capture.mode == "still" && c.capture.hotkey == "Super+Shift+S" && c.capture.include_cursor && c.capture.hud, "settings: [capture]");
+    mut cap_mode := false;
+    match c.capture.get("mode") {
+        Some(v) => { match v { .Str(s) => { cap_mode = s == "still"; }, _ => {} } },
+        None => {}
+    }
+    check(t, cap_mode && c.capture.get("hotkey").is_some(), "settings: [capture] is kept as written");
     check(t, c.dictation.enabled && c.dictation.backend == "parakeet" && c.dictation.model == "parakeet-tdt", "settings: [dictation]");
     check(t, c.lsp.enabled && c.lsp.idle_timeout_secs == 120, "settings: [lsp]");
     m := &c.mcp_servers;
@@ -579,7 +584,7 @@ models = [{ id = \"m1\", name = \"Model One\", context_window = 128000, max_outp
     again := parse_toml(&out)!;
     check(t, borg_config::toml_to_text(&again) == out, "settings: serialization is stable");
     c2 := BorgConfig::from_toml(&again)!;
-    check(t, c2.prefs.user_label == "me \"quoted\"" && c2.prefs.pinned_models.len() == 2 && c2.mcp_servers.len() == 4 && c2.mcp_servers[1].headers.len() == 1 && c2.custom_providers[0].models[0].max_output == 8192 && c2.capture.include_cursor, "settings: the serialized document loads the same settings");
+    check(t, c2.prefs.user_label == "me \"quoted\"" && c2.prefs.pinned_models.len() == 2 && c2.mcp_servers.len() == 4 && c2.mcp_servers[1].headers.len() == 1 && c2.custom_providers[0].models[0].max_output == 8192 && c2.capture.get("include_cursor").is_some(), "settings: the serialized document loads the same settings");
     check(t, str_at(&again, "capture", "region_confirm") == "<not a string>", "settings: unknown capture keys survive a rewrite");
 
     added := borg_config::toml_set(&doc, &borg_config::dotted("mcp.added"), &borg_config::mcp_server_toml(&c.mcp_servers[1]));
@@ -615,32 +620,9 @@ models = [{ id = \"m1\", name = \"Model One\", context_window = 128000, max_outp
     fs::remove_dir_all(dir.bytes()) ?? ();
 }
 
-fn editor_overlay_checks(t: &mut Tally) {
-    ed_text := "[interaction]\nauto_copy_selection = true\nactive_messages = \"queue\"\ndictation_enabled = true\nprevent_lid_sleep = true\ncommit_message_model = \"claude-haiku-5-5@low\"\n[interaction.last_model]\nprovider = \"gemini\"\nmodel = \"gemini-4-neon\"\neffort = \"high\"\n[presentation]\nicons = \"nerd_font\"\ncomposer_cursor_style = \"underline\"\ndictation_model = \"parakeet-v2\"\ndictation_accelerator = \"vulkan\"\n[transcript]\nuser_label = \"shulgin\"\nuser_label_color = \"#112233\"\n";
-    ed := parse_toml(ed_text)!;
-    ov := borg_config::editor_toml_to_agent_overlay(&ed);
-    cfg := BorgConfig::from_toml(&ov)!;
-    check(t, cfg.prefs.auto_copy && !cfg.prefs.steer_active && cfg.prefs.keep_awake == 2, "editor_overlay: interaction prefs map cleanly");
-    check(t, cfg.prefs.effort == "high" && cfg.prefs.commit_model == "claude-haiku-5-5" && cfg.prefs.commit_effort == "low", "editor_overlay: last_model and commit_message_model map cleanly");
-    check(t, cfg.prefs.icons == "nerd" && cfg.prefs.cursor == 0 && cfg.prefs.user_label == "shulgin" && cfg.prefs.colours[0] == "#112233", "editor_overlay: presentation and transcript prefs map cleanly");
-    check(t, cfg.dictation.enabled && cfg.dictation.model == "parakeet-v2" && cfg.dictation.backend == "vulkan", "editor_overlay: dictation settings map cleanly");
-    mut prov_ok := false;
-    mut model_ok := false;
-    match ov.get("provider") {
-        Some(n) => { match n { .Str(s) => { prov_ok = s == "gemini"; }, _ => {} } },
-        None => {}
-    }
-    match ov.get("model") {
-        Some(n) => { match n { .Str(s) => { model_ok = s == "gemini-4-neon"; }, _ => {} } },
-        None => {}
-    }
-    check(t, prov_ok && model_ok, "editor_overlay: provider/model set at root");
-}
-
 fn main() -> u64 {
     mut t := Tally { pass: 0, fail: 0 };
     toml_checks(&mut t);
-    editor_overlay_checks(&mut t);
     config_checks(&mut t);
     settings_checks(&mut t);
     discovery_checks(&mut t);

@@ -149,7 +149,7 @@ pub enum Parsed {
     Err(string)
 }
 
-// Defaults of editor.toml `[capture]` (§7.1).
+// Defaults of agent.toml `[capture]` (§7.1).
 pub fn default_cli() -> Cli {
     Cli {
         command: Command::Run,
@@ -388,7 +388,7 @@ pub fn usage() -> string {
     s = s + "  --dry-run                         Capture and build the prompt without delivering\n";
     s = s + "  --json                            Machine-readable output\n";
     s = s + "  --version, --help\n\n";
-    s = s + "Config: $XDG_CONFIG_HOME/borg/editor.toml [capture] (else config.toml); flags override\n";
+    s = s + "Config: $XDG_CONFIG_HOME/borg/v2/agent.toml [capture]; flags override\n";
     s = s + "the environment, which overrides the file.\n";
     s = s + "Environment: BORG_CAPTURE_SCREENSHOT_COMMAND (custom tool, {dir}/{output} expanded),\n";
     s = s + "BORG_CAPTURE_SOUNDS=0|1, BORG_CAPTURE_NOTIFICATIONS=0|1, BORG_CAPTURE_HUD_BIN,\n";
@@ -4353,27 +4353,26 @@ fn report_failure(cli: &Cli, msg: &[u8]) {
 
 // ---------------------------------------------------------------- config (§7.1)
 //
-// Precedence: CLI flags > BORG_CAPTURE_* environment > editor.toml `[capture]` > compiled defaults.
+// Precedence: CLI flags > BORG_CAPTURE_* environment > agent.toml `[capture]` > compiled defaults.
 // A missing, unreadable or malformed file leaves the defaults; a key with the wrong type or an
 // unknown value is ignored on its own and numbers clamp like their flags, so config never stops a
 // capture.
 
-// `$XDG_CONFIG_HOME/borg` (else `$HOME/.config/borg`): editor.toml, then config.toml.
-pub fn config_candidates(xdg_config_home: &[u8], home: &[u8]) -> string[] {
+// borgd's user config: `$XDG_CONFIG_HOME/borg/v2/agent.toml` (else under `$HOME/.config`).
+pub fn config_file(xdg_config_home: &[u8], home: &[u8]) -> string {
     mut root := xdg_config_home.text();
     if root.len() == 0 {
         root = home.text() + "/.config";
     }
-    string[root.bytes().text() + "/borg/editor.toml", root.bytes().text() + "/borg/config.toml"]
+    root + "/borg/v2/agent.toml"
 }
 
-// The first existing candidate, or "" when there is none.
+// The config file when it exists, else "".
 pub fn config_path() -> string {
     xdg := env::var(b"XDG_CONFIG_HOME") ?? "".to_string();
-    for p in &config_candidates(xdg.bytes(), home_dir().bytes()) {
-        if fs::exists(p.bytes()) {
-            return p.bytes().text();
-        }
+    p := config_file(xdg.bytes(), home_dir().bytes());
+    if fs::exists(p.bytes()) {
+        return p;
     }
     "".to_string()
 }
@@ -4425,19 +4424,18 @@ fn delivery_of(v: &[u8]) -> Delivery? {
     return None;
 }
 
-// Applies an editor.toml document's `[capture]` table (and `interaction.active_messages`, the
-// delivery default). Returns false, leaving `cli` untouched, when the text is not valid TOML.
+// Applies an agent.toml document's `[capture]` table (and `steer_active`, the delivery default).
+// Returns false, leaving `cli` untouched, when the text is not valid TOML.
 pub fn apply_config(cli: &mut Cli, text: &str) -> bool {
     mut doc := borg_config::Toml::Table([]);
     match borg_config::parse_toml(text) {
         d: borg_config::Toml => { doc = d; },
         e: borg_config::TomlError => { return false; }
     }
-    if let Some(inter) = doc.get("interaction") {
-        if let Some(v) = toml_text(inter, "active_messages") {
-            if let Some(d) = delivery_of(v.bytes()) {
-                cli.delivery = d;
-            }
+    if let Some(v) = doc.get("steer_active") {
+        match v {
+            .Bool(b) => { cli.delivery = if b { Delivery::Steer } else { Delivery::Queue }; },
+            _ => {}
         }
     }
     let Some(sec) = doc.get("capture") else {
@@ -4542,7 +4540,7 @@ pub fn apply_env(cli: &mut Cli, entries: &string[]) {
     }
 }
 
-// Defaults, then `config_text` (editor.toml; "" when absent), then `env_entries`, then `args`.
+// Defaults, then `config_text` (agent.toml; "" when absent), then `env_entries`, then `args`.
 // `config_ok` reports whether the config text parsed.
 pub fn resolve_cli(args: &string[], config_text: &str, env_entries: &string[], config_ok: &mut bool) -> Parsed {
     mut base := default_cli();

@@ -10073,7 +10073,7 @@ impl AppController {
             out.append(&self.clipboard);
             self.clipboard.clear();
         }
-        // The composer cursor shape from `editor.toml` (0 underline, 1 bar, 2 block).
+        // The composer cursor shape from agent.toml `cursor` (0 underline, 1 bar, 2 block).
         shape := self.model.settings.values.cursor.min(2);
         if shape != self.cursor_sent {
             self.cursor_sent = shape;
