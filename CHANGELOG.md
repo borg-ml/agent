@@ -10,6 +10,9 @@ Git comparison.
 - The `borg capture` session menu always ends with "New session" in the
   default session's workspace; scroll up once from the default to send the
   capture to a fresh session, which opens in a terminal.
+- `just install` / `just cli` restart a running borgd on the binary they just
+  installed instead of waiting until it is idle; `borgd handoff` does the same
+  by hand. Running turns are interrupted.
 - Images interrupted by a reconnect are requested again instead of staying
   blank, and Kitty-protocol terminals get raw pixels instead of a re-encoded
   PNG, which drew each large screenshot about 180 ms slower.

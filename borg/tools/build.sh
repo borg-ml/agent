@@ -211,6 +211,10 @@ case "$cmd" in
         echo "Installed $pydir/$py"
       fi
     done
+    # Move a running local daemon onto the borgd just installed (interrupts running turns).
+    if [ -x "$bindir/borgd" ]; then
+      "$bindir/borgd" handoff || true
+    fi
     ;;
   *)
     echo "Usage: $0 {which|check|build|run|test-one FILE|test [FILTER]|bins [--release]|install [--release] [PREFIX]}" >&2

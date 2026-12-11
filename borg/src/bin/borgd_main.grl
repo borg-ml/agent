@@ -56,6 +56,8 @@ Usage:
   borgd pair [--socket PATH] [--relay URL] [--ttl-secs N] [--json]
                                  a single-use pairing URI and its QR code
   borgd status [--socket PATH] [--json]
+  borgd handoff [--socket PATH]  restart a running borgd on its replaced binary now,
+                                 interrupting running turns
   borgd doctor [--data-dir DIR] [--config-dir DIR] [--socket PATH] [--json]
   borgd --version | --help");
 }
@@ -366,6 +368,25 @@ fn print_value(v: &json::Value) {
     println(json::to_text(v));
 }
 
+// Asks the running borgd to exec its replaced binary now instead of waiting until it is idle.
+fn handoff(cli: &Cli) -> u64 {
+    sock := cli.cfg.socket_path.bytes().copy();
+    let Some(v) = rpc(&sock, b"daemon.update.force", rt_daemon::jobj(json::Member[])) else {
+        println("borgd: not running; nothing to hand off");
+        return 0;
+    };
+    let Some(r) = v.get(b"result") else {
+        print_value(&v);
+        return 1;
+    };
+    if rt_daemon::jget_str(r, b"status") == "restarting" {
+        println("borgd: restarting on the new binary; running turns are interrupted");
+    } else {
+        println("borgd: already running this binary");
+    }
+    0
+}
+
 fn status(cli: &Cli) -> u64 {
     sock := cli.cfg.socket_path.bytes().copy();
     let Some(v) = rpc(&sock, b"daemon.status", rt_daemon::jobj(json::Member[])) else {
@@ -594,6 +615,9 @@ fn main() -> u64 {
     }
     if cli.command == "pair" {
         return pair(&cli);
+    }
+    if cli.command == "handoff" {
+        return handoff(&cli);
     }
     if cli.command == "doctor" {
         return doctor(&cli);

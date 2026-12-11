@@ -63,7 +63,8 @@ release version="":
 release-minor version="":
     ./scripts/release.sh --minor {{ quote(version) }}
 
-# Build and install Borg release binaries + borg-display into ~/.local.
+# Build and install Borg release binaries + borg-display into ~/.local, then restart a
+# running borgd on the new binary (interrupts running turns).
 install:
     cargo build --release -p borg-display --locked
     ./borg/tools/build.sh install --release
