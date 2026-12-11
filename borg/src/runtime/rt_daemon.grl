@@ -442,6 +442,73 @@ fn home_dir() -> u8[] {
     h
 }
 
+const MAX_GUIDANCE_BYTES: u64 = 524288;
+
+// `cwd` and its ancestors (at most 32) up to the nearest holding `.git`, outermost first; only
+// `cwd` itself outside a repository.
+fn project_chain(cwd: &[u8]) -> u8[][] {
+    mut up := u8[][];
+    mut d := own(cwd);
+    mut root: u64 = 0;
+    mut found := false;
+    for k in 32 {
+        up.push(d.copy());
+        if fs::exists(&path_join(&d, b".git")) {
+            root = k;
+            found = true;
+            break;
+        }
+        if d == b"/" {
+            break;
+        }
+        parent := dir_of(&d);
+        d = parent;
+    }
+    mut out := u8[][];
+    mut i := if found { root + 1 } else { 1 };
+    while i > 0 {
+        i -= 1;
+        out.push(up[i].copy());
+    }
+    out
+}
+
+// AGENTS.md and CLAUDE.md from `~/.borg` (the user's own) and then the project chain down to
+// `cwd`, each in a `<project_guidance>` block. A CLAUDE.md that repeats its AGENTS.md is skipped.
+fn project_guidance(cwd: &[u8]) -> string {
+    user := path_join(&home_dir(), b".borg");
+    chain := project_chain(cwd);
+    mut dirs := u8[][];
+    mut user_in_chain := false;
+    for c in &chain {
+        user_in_chain = user_in_chain || (c[..] == user[..]);
+    }
+    if !user_in_chain {
+        dirs.push(user.copy());
+    }
+    for c in &chain {
+        dirs.push(c.copy());
+    }
+    mut out := "".to_string();
+    for d in &dirs {
+        mut seen := u8[];
+        for name in [b"AGENTS.md", b"CLAUDE.md"] {
+            p := path_join(d, name);
+            raw := read_file(&p) ?? continue;
+            body := raw.trim();
+            if (body.len() == 0) || (body == seen[..]) {
+                continue;
+            }
+            if out.len() + body.len() > MAX_GUIDANCE_BYTES {
+                return out;
+            }
+            out.append(f"\n\n<project_guidance path=\"{p.text()}\">\n{body.to_text_lossy()}\n</project_guidance>");
+            seen = body.copy();
+        }
+    }
+    out
+}
+
 // `$XDG_CONFIG_HOME/borg/v2` (fallback `~/.config/borg/v2`).
 pub fn default_config_dir() -> string {
     mut base := env_or(b"XDG_CONFIG_HOME");
@@ -6399,7 +6466,24 @@ impl Daemon {
         if ident.len() > 0 {
             sys.append(&ident);
         }
+        sys.append(&self.session_instructions(self.sessions[si].cwd.bytes()));
         (sys, tools)
+    }
+
+    // The per-session tail of the system prompt: the skill catalog, project guidance for `cwd` and
+    // `[prompt] append`.
+    fn session_instructions(&self, cwd: &[u8]) -> string {
+        mut out := "".to_string();
+        if self.prefix_notes.len() > 0 {
+            out.append("\n\n");
+            out.append(&self.prefix_notes);
+        }
+        out.append(&project_guidance(cwd));
+        if self.settings.prompt_append.bytes().trim().len() > 0 {
+            out.append("\n\n");
+            out.append(self.settings.prompt_append.bytes().trim().to_text_lossy().bytes());
+        }
+        out
     }
 
     fn ensure_frozen_prefix(&mut self, si: u64) {
@@ -13523,7 +13607,7 @@ impl Daemon {
                 servers := prov_acp::McpServerSpec[];
                 prefix := static_prefix(&self.prefix_tools, &self.prefix_notes);
                 mut w := self.warm_acp.remove(0);
-                match w.proc.start_new_session(target_cwd.bytes(), &servers, prefix.system_prompt.bytes()) {
+                match w.proc.start_new_session(target_cwd.bytes(), &servers, (prefix.system_prompt.bytes().text() + self.session_instructions(target_cwd.bytes())).bytes()) {
                     e: prov_router::NetError => {
                         _ := e;
                         self.close_acp_async(&mut w.proc);
@@ -13588,7 +13672,7 @@ impl Daemon {
                             if (w.state == WARM_INIT) && (m == "initialize") {
                                 servers := prov_acp::McpServerSpec[];
                                 prefix := static_prefix(&self.prefix_tools, &self.prefix_notes);
-                                match w.proc.start_new_session(w.cwd.bytes(), &servers, prefix.system_prompt.bytes()) {
+                                match w.proc.start_new_session(w.cwd.bytes(), &servers, (prefix.system_prompt.bytes().text() + self.session_instructions(w.cwd.bytes())).bytes()) {
                                     e: prov_router::NetError => {
                                         _ := e;
                                         ok = false;
@@ -13605,7 +13689,7 @@ impl Daemon {
                                     w.pending_cwd = "".to_string();
                                     servers := prov_acp::McpServerSpec[];
                                     prefix := static_prefix(&self.prefix_tools, &self.prefix_notes);
-                                    match w.proc.start_new_session(next_cwd.bytes(), &servers, prefix.system_prompt.bytes()) {
+                                    match w.proc.start_new_session(next_cwd.bytes(), &servers, (prefix.system_prompt.bytes().text() + self.session_instructions(next_cwd.bytes())).bytes()) {
                                         e: prov_router::NetError => {
                                             _ := e;
                                             ok = false;
@@ -13653,7 +13737,7 @@ impl Daemon {
                                     w.acp_model = "".to_string();
                                     servers := prov_acp::McpServerSpec[];
                                     prefix := static_prefix(&self.prefix_tools, &self.prefix_notes);
-                                    match w.proc.start_new_session(next_cwd.bytes(), &servers, prefix.system_prompt.bytes()) {
+                                    match w.proc.start_new_session(next_cwd.bytes(), &servers, (prefix.system_prompt.bytes().text() + self.session_instructions(next_cwd.bytes())).bytes()) {
                                         e: prov_router::NetError => {
                                             _ := e;
                                             ok = false;
@@ -13747,13 +13831,13 @@ impl Daemon {
         out
     }
 
-    fn acp_system_prompt(&self, prefix: &rt_context::StaticPrefix, has_mcp: bool, scout: bool) -> string {
+    fn acp_system_prompt(&self, prefix: &rt_context::StaticPrefix, has_mcp: bool, scout: bool, cwd: &[u8]) -> string {
         if !has_mcp {
-            return prefix.system_prompt.bytes().text();
+            return prefix.system_prompt.bytes().text() + self.session_instructions(cwd);
         }
         flat := self.flat_capabilities(scout);
         cm := tool_codemode::code_mode_instructions(&flat, false);
-        f"{prefix.system_prompt}\n\n{cm}\n\nUse Borg's `runtime_exec` MCP tool (Python/Bun code mode on `borg_agent`, where every Borg capability lives on `borg`) for workspace reads, edits, commands, goals, plans, watchers, subagents, and external MCP tools. To inspect local image files (PNG/JPEG/WebP/GIF) yourself, use Antigravity's native `read_file` tool with the file's absolute path (do NOT use `borg.image`, because Antigravity offloads MCP image results over ~8 KB to disk and drops their pixels). Use `borg.show_image(...)` to display images to the human in the transcript (it also returns `abs_path` and attaches images <= 7.5 KB inline; for larger images inspect `abs_path` with `read_file`). ALWAYS use Borg's `borg.spawn_agent`, `borg.scout`, `borg.wait_agent`, `borg.inspect_agent`, `borg.list_agents`, `borg.interrupt_agent`, and `borg.send_message` — NOT Antigravity's built-in `invoke_subagent` or `/swarm`. Do not use Antigravity's own mutation tools in place of Borg approvals. Keep the user informed throughout multi-step work: emit a brief 1-2 sentence visible update (plain text or borg_agent's `send_user_message`) before your first tool call and whenever ~4 tool calls or ~45 seconds pass without one, and always respond directly when `<incoming-messages>` or `incoming_messages` delivers a new user message."
+        f"{prefix.system_prompt}\n\n{cm}\n\nUse Borg's `runtime_exec` MCP tool (Python/Bun code mode on `borg_agent`, where every Borg capability lives on `borg`) for workspace reads, edits, commands, goals, plans, watchers, subagents, and external MCP tools. To inspect local image files (PNG/JPEG/WebP/GIF) yourself, use Antigravity's native `read_file` tool with the file's absolute path (do NOT use `borg.image`, because Antigravity offloads MCP image results over ~8 KB to disk and drops their pixels). Use `borg.show_image(...)` to display images to the human in the transcript (it also returns `abs_path` and attaches images <= 7.5 KB inline; for larger images inspect `abs_path` with `read_file`). ALWAYS use Borg's `borg.spawn_agent`, `borg.scout`, `borg.wait_agent`, `borg.inspect_agent`, `borg.list_agents`, `borg.interrupt_agent`, and `borg.send_message` — NOT Antigravity's built-in `invoke_subagent` or `/swarm`. Do not use Antigravity's own mutation tools in place of Borg approvals. Keep the user informed throughout multi-step work: emit a brief 1-2 sentence visible update (plain text or borg_agent's `send_user_message`) before your first tool call and whenever ~4 tool calls or ~45 seconds pass without one, and always respond directly when `<incoming-messages>` or `incoming_messages` delivers a new user message." + self.session_instructions(cwd)
     }
 
     // Builds a bounded canonical conversation replay for a fresh ACP session (matching legacy v1's
@@ -14197,7 +14281,7 @@ impl Daemon {
             cwd := self.sessions[si].cwd.bytes().copy();
             prefix := static_prefix(&self.prefix_tools, &self.prefix_notes);
             servers := self.acp_mcp_servers(self.sessions[si].key.bytes());
-            mut sys := self.acp_system_prompt(&prefix, servers.len() > 0, self.sessions[si].is_scout);
+            mut sys := self.acp_system_prompt(&prefix, servers.len() > 0, self.sessions[si].is_scout, &cwd);
             ident := self.subagent_identity_appendix(si);
             if ident.len() > 0 { sys.append(&ident); }
             self.sessions[si].turn.acp_pending_system = sys;

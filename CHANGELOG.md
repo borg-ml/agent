@@ -5,6 +5,11 @@ Git comparison.
 
 ## Unreleased (since 0.25.10)
 
+- borgd puts project guidance in the system prompt again: `AGENTS.md` and
+  `CLAUDE.md` from `~/.borg` and from the git root down to the session's
+  directory (a `CLAUDE.md` that repeats its `AGENTS.md` is skipped), the skill
+  catalog, and `[prompt] append`. None of these reached the model before.
+
 - Code Mode no longer offers `borg.harness`, which had no tool behind it.
 
 - API keys live only as named logins: the single pre-login key slots
