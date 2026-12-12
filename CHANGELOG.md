@@ -7,6 +7,13 @@ Git comparison.
 
 - The model picker and settings offer `gpt-6.3-astra` (Astra 6.3) in place of
   `gpt-6.2-astra`.
+- Sessions with many screenshots respond quickly again. Every model request
+  re-uploads every image in the context, and screenshot PNGs of 2–4 MB each
+  made long sessions upload over 100 MB per step and wait minutes for a first
+  token. Requests now send each image once converted to a JPEG within Claude's
+  1568 px / 1.15 MP input (a PNG for translucent images), typically 5–10×
+  smaller, and send the same bytes every time so the prompt cache still hits.
+  The transcript keeps the full-resolution original.
 - Agents can find the sessions you have open: `list_instances` takes
   `attached: true` to list only sessions open in a window, its `query` also
   matches session titles and working directories, and a conversation that

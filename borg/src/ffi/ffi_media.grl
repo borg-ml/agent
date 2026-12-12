@@ -222,6 +222,7 @@ pub extern "C" lib "borg_media" fn borg_img_fit(
     out_rows: &mut U32Out
 ) -> i32;
 pub extern "C" lib "borg_media" fn borg_img_encode_png(img: BorgImg, out: &mut BorgBuf) -> i32;
+pub extern "C" lib "borg_media" fn borg_img_encode_jpeg(img: BorgImg, quality: i32, out: &mut BorgBuf) -> i32;
 pub extern "C" lib "borg_media" fn borg_img_encode_kitty(
     img: BorgImg,
     cols: u32,

@@ -111,6 +111,8 @@ BORG_MEDIA_API int borg_img_fit(const borg_img *src, uint32_t max_cols, uint32_t
                                 borg_img *out, uint32_t *out_cols, uint32_t *out_rows);
 
 BORG_MEDIA_API int borg_img_encode_png(const borg_img *img, borg_buf *out);
+/* Baseline JPEG at `quality` (1-100); BORG_E_FORMAT when any pixel is translucent. */
+BORG_MEDIA_API int borg_img_encode_jpeg(const borg_img *img, int quality, borg_buf *out);
 
 /* Kitty: a=T, q=2, c/r cell box (0 = let the terminal decide), i=image_id
  * when nonzero, payload base64 in 4096-byte chunks with m=1/m=0.

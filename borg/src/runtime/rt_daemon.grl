@@ -1134,6 +1134,12 @@ struct MemBlob {
     data: u8[]
 }
 
+// The blob a provider request sends in place of context image `src`; empty `sha` sends `src`.
+struct ModelImage {
+    src: string,
+    sha: string
+}
+
 pub struct Approval {
     pub approval_id: u8[],
     pub token: u8[],
@@ -2224,7 +2230,8 @@ pub struct Daemon {
     mcp_cells: PendingMcpCell[],
     mem_cmds: string[],
     mem_blobs: MemBlob[],
-    mem_blobs_bytes: u64
+    mem_blobs_bytes: u64,
+    model_images: ModelImage[]
 }
 
 const WARM_INIT: u8 = 0;
@@ -2743,7 +2750,8 @@ impl Daemon {
             mcp_cells: PendingMcpCell[],
             mem_cmds: string[],
             mem_blobs: MemBlob[],
-            mem_blobs_bytes: 0
+            mem_blobs_bytes: 0,
+            model_images: ModelImage[]
         };
         d.init_self_update();
         match d.boot() {
@@ -6169,6 +6177,100 @@ impl Daemon {
         rc == 0
     }
 
+    // Claude reads at most 1568 px on the long edge and about 1.15 megapixels, and every request
+    // re-uploads every context image, so the model gets a JPEG of that size (a PNG when the
+    // image is translucent) instead of a screenshot PNG several times larger. None keeps the
+    // original: undecodable bytes, or an in-bounds image the JPEG would not shrink.
+    fn model_image(bytes: &[u8]) -> u8[]? {
+        mut src: ffi_media::BorgImg;
+        mut rc: i32 = 0;
+        unsafe {
+            rc = ffi_media::borg_img_decode(bytes, &mut src);
+        }
+        if rc != ffi_media::BORG_OK {
+            return None;
+        }
+        w := src.width.f64();
+        h := src.height.f64();
+        scale := (1568.0 / w.max(h)).min((1150000.0 / (w * h)).sqrt());
+        if scale < 1.0 {
+            mut small: ffi_media::BorgImg;
+            unsafe {
+                rc = ffi_media::borg_img_resize(src, (w * scale).u32().max(1), (h * scale).u32().max(1), .Lanczos3, &mut small);
+                ffi_media::borg_img_free(&mut src);
+            }
+            if rc != ffi_media::BORG_OK {
+                return None;
+            }
+            src = small;
+        }
+        mut buf: ffi_media::BorgBuf;
+        unsafe {
+            rc = ffi_media::borg_img_encode_jpeg(src, 90, &mut buf);
+            if (rc == ffi_media::BORG_E_FORMAT) && (scale < 1.0) {
+                rc = ffi_media::borg_img_encode_png(src, &mut buf);
+            }
+            ffi_media::borg_img_free(&mut src);
+        }
+        if rc != ffi_media::BORG_OK {
+            return None;
+        }
+        out := ffi_media::take_buf(&mut buf);
+        if (scale >= 1.0) && (out.len() >= bytes.len()) {
+            return None;
+        }
+        Some(out)
+    }
+
+    // Encodes each context image of session `si` not yet seen once, so every request sends the
+    // same bytes for it and the provider's prompt cache keeps matching.
+    fn prepare_model_images(&mut self, si: u64) {
+        mut todo := string[];
+        for m in &self.sessions[si].projector.history {
+            for part in &m.parts {
+                match part {
+                    .ImageRef(im) => {
+                        mut seen := false;
+                        for mi in &self.model_images {
+                            if mi.src == im.blob_sha256 {
+                                seen = true;
+                            }
+                        }
+                        for t in &todo {
+                            if t == im.blob_sha256 {
+                                seen = true;
+                            }
+                        }
+                        if !seen {
+                            todo.push(im.blob_sha256.bytes().text());
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+        for src in todo {
+            mut sha := "".to_string();
+            if let Some(bytes) = self.store_get_blob(&src) {
+                if let Some(img) = Daemon::model_image(&bytes) {
+                    sha = self.store_put_blob(&img, &Daemon::detect_mime(&img), Some(si));
+                }
+            }
+            self.model_images.push(ModelImage { src: src, sha: sha });
+        }
+    }
+
+    fn model_image_bytes(&self, src: &str) -> u8[]? {
+        for mi in &self.model_images {
+            if (mi.src == src) && (mi.sha.len() > 0) {
+                if let Some(b) = self.store_get_blob(&mi.sha) {
+                    return Some(b);
+                }
+            }
+        }
+        self.store_get_blob(src)
+    }
+
     fn contains_image_error(why: &[u8]) -> bool {
         lo := why.to_lower();
         lo.find(b"process image").is_some() || lo.find(b"invalid image").is_some() || lo.find(b"corrupt image").is_some() || lo.find(b"could not decode image").is_some()
@@ -6455,11 +6557,10 @@ impl Daemon {
                     .ImageRef(im) => {
                         if self.sessions[si].turn.omit_images {
                             parts.push(prov_types::ContentPart::Text("[omitted image]".to_string()));
-                        } else if let Some(bytes) = self.store_get_blob(&im.blob_sha256) {
+                        } else if let Some(bytes) = self.model_image_bytes(&im.blob_sha256) {
                             if (bytes.len() > 0) && Daemon::valid_image_bytes(&bytes) {
-                                mime := if im.media_type.len() > 0 { im.media_type.bytes().text() } else { Daemon::detect_mime(&bytes) };
                                 parts.push(prov_types::ContentPart::Image(prov_types::ImagePart {
-                                    media_type: mime,
+                                    media_type: Daemon::detect_mime(&bytes),
                                     data: net_http::base64_encode(&bytes).text()
                                 }));
                             } else {
@@ -6766,6 +6867,7 @@ impl Daemon {
 
     fn build_http(&mut self, si: u64) -> DaemonError!(prov_router::Family, prov_types::HttpRequest) {
         self.ensure_frozen_prefix(si);
+        self.prepare_model_images(si);
         req := self.turn_request(si);
         (family, http, billing, is_budget) := self.build_http_for_req(si, req)?;
         self.sessions[si].cache.last_http_req.clear();

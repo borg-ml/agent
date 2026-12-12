@@ -688,6 +688,58 @@ int borg_img_encode_png(const borg_img *img, borg_buf *out)
     return BORG_OK;
 }
 
+int borg_img_encode_jpeg(const borg_img *img, int quality, borg_buf *out)
+{
+    if (!img || !img->rgba || !out || quality < 1 || quality > 100)
+        return BORG_E_INVAL;
+    memset(out, 0, sizeof *out);
+    size_t px = (size_t)img->width * img->height;
+    for (size_t i = 0; i < px; i++)
+        if (img->rgba[i * 4 + 3] != 255)
+            return BORG_E_FORMAT;
+    uint8_t *row = malloc((size_t)img->width * 3);
+    if (!row)
+        return BORG_E_NOMEM;
+    struct jpeg_compress_struct ci;
+    jpeg_err jerr;
+    unsigned char *buf = NULL;
+    unsigned long len = 0;
+    ci.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = jpeg_fail;
+    jerr.pub.emit_message = jpeg_quiet;
+    if (setjmp(jerr.jump)) {
+        jpeg_destroy_compress(&ci);
+        free(row);
+        free(buf);
+        return BORG_E_FORMAT;
+    }
+    jpeg_create_compress(&ci);
+    jpeg_mem_dest(&ci, &buf, &len);
+    ci.image_width = img->width;
+    ci.image_height = img->height;
+    ci.input_components = 3;
+    ci.in_color_space = JCS_RGB;
+    jpeg_set_defaults(&ci);
+    jpeg_set_quality(&ci, quality, TRUE);
+    jpeg_start_compress(&ci, TRUE);
+    while (ci.next_scanline < ci.image_height) {
+        const uint8_t *src = img->rgba + (size_t)ci.next_scanline * img->width * 4;
+        for (uint32_t x = 0; x < img->width; x++) {
+            row[x * 3] = src[x * 4];
+            row[x * 3 + 1] = src[x * 4 + 1];
+            row[x * 3 + 2] = src[x * 4 + 2];
+        }
+        JSAMPROW rp = row;
+        jpeg_write_scanlines(&ci, &rp, 1);
+    }
+    jpeg_finish_compress(&ci);
+    jpeg_destroy_compress(&ci);
+    free(row);
+    out->data = buf;
+    out->len = len;
+    return BORG_OK;
+}
+
 static void emit_chunked_kitty(sbuf *s, const char *b64, size_t n, const char *first_keys)
 {
     size_t off = 0;

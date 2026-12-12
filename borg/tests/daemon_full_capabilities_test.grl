@@ -1521,6 +1521,9 @@ fn test_cancel_pending_waiting_and_hires_image(t: &mut Tally, mock: &str) {
     isid := u8[83; 16];
     isi := d.create_session(&isid, f"{root}/ws".bytes(), b"hires img", b"claude", b"mock-model")!;
     mut big_rgba := u8[90; 2000 * 1200 * 4];
+    for p in 2000 * 1200 {
+        big_rgba[p * 4 + 3] = 255;
+    }
     mut big_png_buf := ffi_media::BorgBuf { data: CMutPtr::null(), len: 0 };
     mut brc: i32 = 0;
     unsafe {
@@ -1554,6 +1557,35 @@ fn test_cancel_pending_waiting_and_hires_image(t: &mut Tally, mock: &str) {
         mut blob_list := string[];
         blob_list.push(hex_blob);
         d.submit_prompt_with_blobs(isi2, b"inspect hires", false, &blob_list, true);
+        hw0 := now();
+        while (now() < hw0 + 4000) && d.session_busy(isi2) {
+            d.step(10);
+        }
+        // Every request re-uploads every context image: the model gets a JPEG within Claude's
+        // 1568 px / 1.15 MP input, not the display PNG.
+        mut sent_w: u32 = 0;
+        mut sent_h: u32 = 0;
+        for m in &d.turn_request(isi2).messages {
+            for part in &m.content {
+                match part {
+                    .Image(ip) => {
+                        if ip.media_type == "image/jpeg" {
+                            jpg := net_http::base64_decode(ip.data.bytes()) ?? u8[];
+                            mut im: ffi_media::BorgImg;
+                            unsafe {
+                                if ffi_media::borg_img_decode(&jpg, &mut im) == 0 {
+                                    sent_w = im.width;
+                                    sent_h = im.height;
+                                    ffi_media::borg_img_free(&mut im);
+                                }
+                            }
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+        check(t, (sent_w > 0) && (sent_w <= 1568) && (sent_w.u64() * sent_h.u64() <= 1150000), f"hires image: request sends a model-sized JPEG ({sent_w}x{sent_h})");
         d.cancel_turn(isi2, b"stop after emit");
         isid2_obj := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&isid2)! };
         iblocks2 := rt_durable::read_blocks(&d.store, &isid2_obj, borg_types::Seq(0)) ?? rt_durable::JournalBlock[];
