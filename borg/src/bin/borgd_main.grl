@@ -6,6 +6,7 @@ module borgd_main;
 
 use env;
 use fs;
+use borg_paths;
 use json;
 use process;
 use time;
@@ -169,6 +170,8 @@ fn install_signals() -> i64 {
 }
 
 fn resolve_self_exe(raw_argv: &string[]) -> string {
+    // argv[0] can be a bare name or omit .exe. Use GetModuleFileNameW on Windows.
+    if borg_paths::windows() { return borg_paths::slash(process::executable()).text(); }
     if (raw_argv.len() > 0) && raw_argv[0].starts_with("/") && fs::exists(raw_argv[0].bytes()) {
         return raw_argv[0].bytes().text();
     }
@@ -182,10 +185,12 @@ fn resolve_self_exe(raw_argv: &string[]) -> string {
 
 // `<prefix>/bin/borg` beside an installed `<prefix>/bin/borgd`, else "" so build trees never update.
 fn installed_borg_beside(borgd: &[u8]) -> string {
-    if !borgd.ends_with(b"/bin/borgd") {
+    if borg_paths::windows() {
+        if !borgd.to_lower().ends_with(b"/bin/borgd.exe") { return "".to_string(); }
+    } else if !borgd.ends_with(b"/bin/borgd") {
         return "".to_string();
     }
-    borg := borgd[0..borgd.len() - 1].text();
+    borg := fs::join(&borg_paths::dir_of(borgd), &borg_paths::exe_name(b"borg")).bytes.text();
     if !fs::exists(borg.bytes()) {
         return "".to_string();
     }
@@ -224,14 +229,13 @@ fn unmask_signals() {
 fn reexec(exe: &[u8], raw_argv: &string[]) {
     path_c := rt_daemon::cz(exe);
     mut strs := u8[][];
-    if raw_argv.len() == 0 {
+    // The UTF-8 execv shim on Windows needs the actual .exe as argv[0].
+    if borg_paths::windows() || (raw_argv.len() == 0) {
         strs.push(path_c.copy());
-    } else {
-        for a in raw_argv {
-            mut s := a.bytes().copy();
-            s.push(0);
-            strs.push(s);
-        }
+    }
+    for i, a in raw_argv {
+        if borg_paths::windows() && (i == 0) { continue; }
+        strs.push(rt_daemon::cz(a.bytes()));
     }
     mut ptrs := u8[];
     unsafe {

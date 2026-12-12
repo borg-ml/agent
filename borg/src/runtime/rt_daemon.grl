@@ -13,6 +13,7 @@ module rt_daemon;
 // (`epoch << 32 | n`); snapshots bridge any gap.
 
 use fs;
+use borg_paths;
 use env;
 use json;
 use process;
@@ -66,7 +67,6 @@ use borg_types::Seq;
 use borg_types::Block;
 use rt_durable::DurableStore;
 
-extern "C" lib "c" as "getuid" fn c_getuid() -> u32;
 extern "C" lib "c" as "gethostname" fn c_gethostname(buf: &mut [u8]) -> i32;
 
 pub const VERSION: string = "0.25.13";
@@ -136,14 +136,6 @@ pub fn wipe(buf: &mut u8[]) {
     for i in buf.len() {
         buf[i] = 0;
     }
-}
-
-pub fn uid() -> u64 {
-    mut u: u32 = 0;
-    unsafe {
-        u = c_getuid();
-    }
-    u.u64()
 }
 
 pub fn self_pid() -> u64 {
@@ -309,17 +301,6 @@ fn mkdir_p(path: &[u8]) -> bool {
     rc == 0
 }
 
-fn dir_of(path: &[u8]) -> u8[] {
-    mut i := path.len();
-    while (i > 0) && (path[i - 1] != 47) {
-        i -= 1;
-    }
-    if i <= 1 {
-        return own(b"/");
-    }
-    own(path[..i - 1])
-}
-
 fn path_join(a: &[u8], b: &[u8]) -> u8[] {
     mut out := own(a);
     if (out.len() > 0) && (out[out.len() - 1] != 47) {
@@ -439,14 +420,6 @@ pub struct DaemonConfig {
     pub env: prov_types::Header[]
 }
 
-fn home_dir() -> u8[] {
-    h := env_or(b"HOME");
-    if h.len() == 0 {
-        return own(b"/tmp");
-    }
-    h
-}
-
 const MAX_GUIDANCE_BYTES: u64 = 524288;
 
 // `cwd` and its ancestors (at most 32) up to the nearest holding `.git`, outermost first; only
@@ -463,10 +436,8 @@ fn project_chain(cwd: &[u8]) -> u8[][] {
             found = true;
             break;
         }
-        if d == b"/" {
-            break;
-        }
-        parent := dir_of(&d);
+        parent := borg_paths::dir_of(&d);
+        if parent == d { break; }
         d = parent;
     }
     mut out := u8[][];
@@ -481,7 +452,7 @@ fn project_chain(cwd: &[u8]) -> u8[][] {
 // AGENTS.md and CLAUDE.md from `~/.borg` (the user's own) and then the project chain down to
 // `cwd`, each in a `<project_guidance>` block. A CLAUDE.md that repeats its AGENTS.md is skipped.
 fn project_guidance(cwd: &[u8]) -> string {
-    user := path_join(&home_dir(), b".borg");
+    user := path_join(&borg_paths::home(), b".borg");
     chain := project_chain(cwd);
     mut dirs := u8[][];
     mut user_in_chain := false;
@@ -514,42 +485,16 @@ fn project_guidance(cwd: &[u8]) -> string {
     out
 }
 
-// `$XDG_CONFIG_HOME/borg/v2` (fallback `~/.config/borg/v2`).
 pub fn default_config_dir() -> string {
-    mut base := env_or(b"XDG_CONFIG_HOME");
-    if base.len() == 0 {
-        base = path_join(&home_dir(), b".config");
-    }
-    path_join(&base, b"borg/v2").text()
+    borg_paths::config_dir().text()
 }
 
-// `$XDG_DATA_HOME/borg/v2/borgd` (fallback `~/.local/share/borg/v2/borgd`).
 pub fn default_data_dir() -> string {
-    mut base := env_or(b"XDG_DATA_HOME");
-    if base.len() == 0 {
-        base = path_join(&home_dir(), b".local/share");
-    }
-    path_join(&base, b"borg/v2/borgd").text()
+    path_join(&borg_paths::data_dir(), b"borgd").text()
 }
 
-// `$XDG_RUNTIME_DIR/borg/borgd.sock`, else `/run/user/<uid>/borg/borgd.sock` when present,
-// else `/tmp/borg-<uid>/borgd.sock`. Matches `tui_app::borgd_socket`.
 pub fn default_socket_path() -> string {
-    xdg := env_or(b"XDG_RUNTIME_DIR");
-    if xdg.len() > 0 {
-        return path_join(&xdg, b"borg/borgd.sock").text();
-    }
-    u := uid();
-    run := f"/run/user/{u}";
-    match fs::metadata(run.bytes()) {
-        m: fs::Metadata => {
-            if m.is_dir() {
-                return f"/run/user/{u}/borg/borgd.sock";
-            }
-        },
-        e: fs::Error => { _ := e; }
-    }
-    f"/tmp/borg-{u}/borgd.sock"
+    borg_paths::socket_path().text()
 }
 
 fn default_worker_script() -> string {
@@ -558,7 +503,7 @@ fn default_worker_script() -> string {
         return over.text();
     }
     exe := process::executable();
-    d := dir_of(&exe);
+    d := borg_paths::dir_of(&exe);
     for rel in [b"../share/borg/python/borg_worker.py", b"../../python/borg_worker.py", b"../python/borg_worker.py", b"python/borg_worker.py"] {
         p := path_join(&d, rel);
         if fs::exists(&p) {
@@ -574,7 +519,7 @@ pub fn default_config() -> DaemonConfig {
         e: fs::Error => env_or(b"PWD")
     };
     if cwd.len() == 0 {
-        cwd = home_dir();
+        cwd = borg_paths::home();
     }
     DaemonConfig {
         data_dir: default_data_dir(),
@@ -593,8 +538,8 @@ pub fn default_config() -> DaemonConfig {
         // "" = agent.toml `provider`/`model`, else provider default (claude-opus-5-5 / gpt-6.2-sol / gemini-4-neon).
         provider: "".to_string(),
         model: "".to_string(),
-        workspace: cwd.text(),
-        python: "python3".to_string(),
+        workspace: borg_paths::slash(cwd).text(),
+        python: (if borg_paths::windows() { "python.exe" } else { "python3" }).to_string(),
         worker_script: default_worker_script(),
         permission: .FullAccess,
         search_base: "".to_string(),
@@ -2397,6 +2342,7 @@ struct UsageEntry {
 // The process environment with the configured credential-discovery variables layered over it.
 fn env_of(cfg: &DaemonConfig) -> prov_auth::EnvVars {
     mut env := prov_auth::EnvVars::from_process();
+    if borg_paths::windows() { env.set(b"HOME", &borg_paths::home()); }
     for h in &cfg.env {
         env.set(h.name.bytes(), h.value.bytes());
     }
@@ -3587,7 +3533,7 @@ impl Daemon {
 
     fn open_local(&mut self) -> DaemonError!() {
         sock := self.cfg.socket_path.bytes().copy();
-        dir := dir_of(&sock);
+        dir := borg_paths::dir_of(&sock);
         mkdir_p(&dir);
         p := cz(&sock);
         mut fd := ffi_sys::FdOut { val: -1 };
@@ -11752,6 +11698,7 @@ impl Daemon {
                 return self.cfg.env[i].value.bytes().copy();
             }
         }
+        if borg_paths::windows() && (name == b"HOME") { return borg_paths::home(); }
         env_or(name)
     }
 
@@ -11841,11 +11788,7 @@ impl Daemon {
                 return path_join(h.value.bytes(), b".config");
             }
         }
-        x := env_or(b"XDG_CONFIG_HOME");
-        if x.len() > 0 {
-            return x;
-        }
-        path_join(&home_dir(), b".config")
+        borg_paths::config_home()
     }
 
     // Project (`<workspace>/.borg/extensions`) then user (`$XDG_CONFIG_HOME/borg/extensions`)
@@ -14336,26 +14279,14 @@ impl Daemon {
                 return v;
             }
         }
-        exe := process::executable();
-        mut dir := exe.copy();
-        while (dir.len() > 0) && (dir[dir.len() - 1] != '/') {
-            dir.pop();
-        }
-        if dir.len() > 0 {
-            cand := dir.text() + "borg";
-            if fs::exists(cand.bytes()) {
-                return cand;
-            }
-        }
+        sibling := borg_paths::sibling(b"borg");
+        if fs::exists(&sibling) { return sibling.text(); }
         if let Some(path) = env::var(b"PATH") {
-            for pdir in path.bytes().split_byte(':') {
-                if pdir.len() == 0 {
-                    continue;
-                }
-                cand := pdir.text() + "/borg";
-                if fs::exists(cand.bytes()) {
-                    return cand;
-                }
+            name := borg_paths::exe_name(b"borg");
+            for pdir in path.bytes().split_byte(if borg_paths::windows() { ';' } else { ':' }) {
+                if pdir.len() == 0 { continue; }
+                cand := fs::join(pdir, &name).bytes;
+                if fs::exists(&cand) { return cand.text(); }
             }
         }
         "".to_string()
@@ -14500,7 +14431,7 @@ impl Daemon {
                     if !proc.client.image_support {
                         if let Some(raw_img) = net_http::base64_decode(ip.data.bytes()) {
                             ext := if ip.media_type == "image/jpeg" { "jpg" } else if ip.media_type == "image/webp" { "webp" } else if ip.media_type == "image/gif" { "gif" } else { "png" };
-                            fpath := f"/tmp/borg-acp-image-{mono_ms()}-{idx}.{ext}";
+                            fpath := path_join(&borg_paths::runtime_dir(), f"borg-acp-image-{mono_ms()}-{idx}.{ext}".bytes()).text();
                             wrote_tmp := match fs::write(fpath.bytes(), &raw_img) {
                                 e: fs::Error => false,
                                 _ => true
@@ -14642,7 +14573,7 @@ impl Daemon {
                     if !proc.client.image_support {
                         if let Some(raw_img) = net_http::base64_decode(ip.data.bytes()) {
                             ext := if ip.media_type == "image/jpeg" { "jpg" } else if ip.media_type == "image/webp" { "webp" } else if ip.media_type == "image/gif" { "gif" } else { "png" };
-                            fpath := f"/tmp/borg-acp-image-{mono_ms()}-{idx}.{ext}";
+                            fpath := path_join(&borg_paths::runtime_dir(), f"borg-acp-image-{mono_ms()}-{idx}.{ext}".bytes()).text();
                             wrote_tmp := match fs::write(fpath.bytes(), &raw_img) {
                                 e: fs::Error => false,
                                 _ => true
@@ -21267,9 +21198,8 @@ fn tool_effect(name: &[u8]) -> tool_registry::ToolEffectClass {
 }
 
 fn resolve_path(cwd: &[u8], path: &[u8]) -> u8[] {
-    if path.starts_with(b"/") {
-        return own(path);
-    }
+    if borg_paths::windows() { return fs::join(cwd, &borg_paths::slash(path.copy())).bytes; }
+    if path.starts_with(b"/") { return own(path); }
     path_join(cwd, path)
 }
 
@@ -21289,13 +21219,19 @@ fn basename(path: &[u8]) -> u8[] {
 
 fn stat_executable(path: &[u8]) -> (u64, i64)? {
     meta := fs::metadata(path) ?? return None;
-    if !meta.is_file() || (meta.size() == 0) || ((meta.permissions() & 73) == 0) {
+    if !meta.is_file() || (meta.size() == 0) || (!borg_paths::windows() && ((meta.permissions() & 73) == 0)) {
         return None;
     }
     Some((meta.size(), meta.modified.unix_millis()))
 }
 
 fn is_valid_executable_header(data: &[u8]) -> bool {
+    if borg_paths::windows() {
+        // Check the PE signature at the offset in the DOS header, not just MZ.
+        if (data.len() < 64) || !data.starts_with(b"MZ") { return false; }
+        pe := data[60].u64() | (data[61].u64() << 8) | (data[62].u64() << 16) | (data[63].u64() << 24);
+        return (pe + 4 <= data.len()) && (data[pe..pe + 4] == b"PE\x00\x00");
+    }
     if data.len() < 4 {
         return false;
     }

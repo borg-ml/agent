@@ -1,0 +1,116 @@
+module borg_paths;
+use fs;
+use host;
+use process;
+
+// Windows paths enter through both Grail and the platform APIs. Keep one spelling
+// for derived paths, especially the path used as a named-pipe key by both ends.
+pub fn windows() -> bool {
+    t := host::target();
+    (t == 3) || (t == 4)
+}
+
+pub fn slash(path: u8[]) -> u8[] {
+    mut out := path;
+    if windows() {
+        for i in out.len() {
+            if out[i] == 92 { out[i] = 47; }
+        }
+    }
+    out
+}
+
+pub fn dir_of(path: &[u8]) -> u8[] {
+    p := slash(path.copy());
+    mut i := p.len();
+    while (i > 0) && (p[i - 1] != 47) { i -= 1; }
+    if i == 0 { return b".".copy(); }
+    if (i == 1) || (windows() && (i == 3) && (p[1] == 58)) {
+        return p[..i].copy();
+    }
+    p[..i - 1].copy()
+}
+
+pub fn exe_name(name: &[u8]) -> u8[] {
+    mut out := name.copy();
+    if windows() { out.append(b".exe"); }
+    out
+}
+
+pub fn sibling(name: &[u8]) -> u8[] {
+    exe := process::executable();
+    if exe.len() == 0 { return u8[]; }
+    fs::join(&dir_of(&exe), &exe_name(name)).bytes
+}
+
+pub fn local_path(path: &[u8]) -> bool {
+    fs::path(path).is_absolute() || path.starts_with(b"./") || (windows() && (path.starts_with(b"\\") || path.starts_with(b".\\")))
+}
+
+fn variable(name: &[u8]) -> u8[] {
+    slash(process::var(name) ?? u8[])
+}
+
+pub fn home() -> u8[] {
+    h := variable(b"HOME");
+    if h.len() > 0 { return h; }
+    @if target.os == .windows {
+        profile := variable(b"USERPROFILE");
+        if profile.len() > 0 { return profile; }
+        mut drive := variable(b"HOMEDRIVE");
+        path := variable(b"HOMEPATH");
+        if (drive.len() > 0) && (path.len() > 0) {
+            drive.append(&path);
+            return drive;
+        }
+        return variable(b"LOCALAPPDATA");
+    } else {
+        return b"/tmp".copy();
+    }
+}
+
+pub fn config_home() -> u8[] {
+    base := variable(b"XDG_CONFIG_HOME");
+    if base.len() > 0 { return base; }
+    fs::join(&home(), b".config").bytes
+}
+
+pub fn config_dir() -> u8[] {
+    fs::join(&config_home(), b"borg/v2").bytes
+}
+
+pub fn data_dir() -> u8[] {
+    mut base := variable(b"XDG_DATA_HOME");
+    if base.len() == 0 { base = fs::join(&home(), b".local/share").bytes; }
+    fs::join(&base, b"borg/v2").bytes
+}
+
+extern "C" lib "c" as "getuid" fn c_getuid() -> u32;
+
+pub fn runtime_dir() -> u8[] {
+    xdg := variable(b"XDG_RUNTIME_DIR");
+    if xdg.len() > 0 { return fs::join(&xdg, b"borg").bytes; }
+    @if target.os == .windows {
+        mut base := variable(b"LOCALAPPDATA");
+        if base.len() == 0 { base = fs::join(&home(), b"AppData/Local").bytes; }
+        return fs::join(&base, b"borg").bytes;
+    } else {
+        mut uid: u32 = 0;
+        unsafe { uid = c_getuid(); }
+        @if target.os == .linux {
+            // A stripped environment should still find the systemd daemon.
+            run := f"/run/user/{uid}";
+            match fs::metadata(run.bytes()) {
+                m: fs::Metadata => {
+                    if m.is_dir() { return f"{run}/borg".bytes().copy(); }
+                },
+                e: fs::Error => {}
+            }
+        }
+        return f"/tmp/borg-{uid}".bytes().copy();
+    }
+}
+
+pub fn socket_path() -> u8[] {
+    fs::join(&runtime_dir(), b"borgd.sock").bytes
+}

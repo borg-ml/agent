@@ -3,6 +3,7 @@ use strings;
 use env;
 use process;
 use fs;
+use borg_paths;
 use time;
 use json;
 use tui_term;
@@ -82,24 +83,6 @@ fn json_str(out: &mut u8[], s: &[u8]) {
     out.push(34);
 }
 
-fn dir_of(path: &[u8]) -> u8[] {
-    mut i := path.len();
-    while (i > 0) && (path[i - 1] != 47) {
-        i -= 1;
-    }
-    if i <= 1 {
-        return if i == 1 { "/".bytes().copy() } else { ".".bytes().copy() };
-    }
-    return path[0..i - 1].copy();
-}
-
-fn sibling(name: &[u8]) -> u8[] {
-    mut p := dir_of(&process::executable());
-    p.push(47);
-    p.append(name);
-    return p;
-}
-
 // ---- process spawning (borg_proc_spawn) ----
 
 fn le64(out: &mut u8[], v: u64) {
@@ -170,7 +153,7 @@ fn wait(proc: &ffi_sys::BorgProc) -> u64 {
 }
 
 fn run_sibling(name: &[u8], rest: &u8[][]) -> u64 {
-    path := sibling(name);
+    path := borg_paths::sibling(name);
     if !fs::exists(&path) {
         n := text(name);
         p := text(&path);
@@ -935,7 +918,7 @@ fn update(rest: &u8[][]) -> u64 {
 // Only first-run provisioning must precede open_client. The TUI can wait for the socket
 // while the user types and picks a model.
 fn start_borgd(cfg: &[u8]) -> bool {
-    path := sibling("borgd");
+    path := borg_paths::sibling("borgd");
     if !fs::exists(&path) {
         return false;
     }
@@ -1061,7 +1044,7 @@ fn open_client(cli: &tui_app::Cli) -> OpenedClient {
         return open_err(why);
     }
     db := if cli.db.len() != 0 { cli.db.copy() } else { tui_app::default_db() };
-    db_dir := tui_app::cstring(&dir_of(&db));
+    db_dir := tui_app::cstring(&borg_paths::dir_of(&db));
     unsafe {
         ffi_sys::borg_fs_mkdir_p(db_dir.cstr(), 448);
     }
@@ -1130,7 +1113,7 @@ fn open_client(cli: &tui_app::Cli) -> OpenedClient {
             mut cfgc := ffi_client::config();
             cfgc.identity_private_len = device.len();
             cfgc.server_identity_public_len = host.len();
-            if (cli.connect.len() == 0) || cli.connect.starts_with("unix:") || cli.connect.starts_with("/") || cli.connect.starts_with("./") {
+            if (cli.connect.len() == 0) || cli.connect.starts_with("unix:") || borg_paths::local_path(&cli.connect) {
                 // Local IPC is cheap: don't leave a recovered daemon idle for 30 s.
                 cfgc.backoff_base_ms = 50;
                 cfgc.backoff_max_ms = 500;
@@ -1257,7 +1240,7 @@ fn tui(cli: &tui_app::Cli, slash: &[u8]) -> u64 {
     pairing.status = if client == 0 { "not paired".bytes().copy() } else if cli.pair_uri.len() != 0 { "pairing".bytes().copy() } else { "paired".bytes().copy() };
     cwd := match fs::current_dir() {
         p: fs::Path => p.bytes,
-        e: fs::Error => process::var("PWD") ?? "/".bytes().copy()
+        e: fs::Error => process::var("PWD") ?? borg_paths::home()
     };
     screen := process::var("BORG_TUI_SCREEN") ?? u8[];
     opts := tui_app::RunOptions {
@@ -1267,7 +1250,7 @@ fn tui(cli: &tui_app::Cli, slash: &[u8]) -> u64 {
         target: target,
         ca_file: ca_file,
         prompt: cli.prompt.copy(),
-        cwd: cwd,
+        cwd: borg_paths::slash(cwd),
         alt_screen: screen != "inline",
         pairing: pairing,
         offline_reason: reason,

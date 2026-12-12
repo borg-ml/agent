@@ -2,6 +2,7 @@ module tui_app;
 use strings;
 use process;
 use fs;
+use borg_paths;
 use json;
 use tui_term;
 use tui_state;
@@ -32,7 +33,6 @@ use net_tunnel;
 
 extern "C" lib "c" as "poll" fn c_poll(fds: CMutPtr, count: u64, timeout: i32) -> i32;
 extern "C" lib "c" as "read" fn c_read(fd: i32, buf: &mut [u8]) -> i64;
-extern "C" lib "c" as "getuid" fn c_getuid() -> u32;
 
 // ---- client events ----
 
@@ -10570,36 +10570,6 @@ fn env_or(name: &[u8]) -> u8[] {
     return process::var(name) ?? u8[];
 }
 
-fn home() -> u8[] {
-    h := env_or("HOME");
-    if h.len() == 0 {
-        return "/tmp".bytes().copy();
-    }
-    return h;
-}
-
-// `$XDG_RUNTIME_DIR/borg`; without it `/run/user/<uid>/borg` when that runtime directory exists
-// (a stripped environment still finds the systemd/host borgd), else `/tmp/borg-<uid>`.
-pub fn runtime_dir() -> u8[] {
-    r := env_or("XDG_RUNTIME_DIR");
-    if r.len() != 0 {
-        mut out := r;
-        out.append("/borg");
-        return out;
-    }
-    mut uid: u32 = 0;
-    unsafe {
-        uid = c_getuid();
-    }
-    run := f"/run/user/{uid}".bytes().copy();
-    if is_dir(&run) {
-        mut out := run;
-        out.append("/borg");
-        return out;
-    }
-    return f"/tmp/borg-{uid}".bytes().copy();
-}
-
 fn is_dir(path: &[u8]) -> bool {
     match fs::metadata(path) {
         m: fs::Metadata => { return m.is_dir(); },
@@ -10608,31 +10578,15 @@ fn is_dir(path: &[u8]) -> bool {
 }
 
 pub fn borgd_socket() -> u8[] {
-    mut p := runtime_dir();
-    p.append("/borgd.sock");
-    return p;
+    borg_paths::socket_path()
 }
 
-// `$XDG_CONFIG_HOME/borg/v2` (fallback `~/.config/borg/v2`): device identity, host identity, PSK.
 pub fn config_dir() -> u8[] {
-    mut base := env_or("XDG_CONFIG_HOME");
-    if base.len() == 0 {
-        base = home();
-        base.append("/.config");
-    }
-    base.append("/borg/v2");
-    return base;
+    borg_paths::config_dir()
 }
 
-// `$XDG_DATA_HOME/borg/v2/client.db` (fallback `~/.local/share/borg/v2/client.db`).
 pub fn default_db() -> u8[] {
-    mut base := env_or("XDG_DATA_HOME");
-    if base.len() == 0 {
-        base = home();
-        base.append("/.local/share");
-    }
-    base.append("/borg/v2/client.db");
-    return base;
+    fs::join(&borg_paths::data_dir(), b"client.db").bytes
 }
 
 pub fn cstring(s: &[u8]) -> u8[] {
@@ -10641,28 +10595,46 @@ pub fn cstring(s: &[u8]) -> u8[] {
     return out;
 }
 
-// As in net_tunnel, use Linux nonblocking stream sockets. borg_ipc_connect sets
-// nonblocking only after connect, which can wait forever on a full backlog.
-extern "C" lib "c" as "socket" fn unix_socket(domain: i32, kind: i32, proto: i32) -> i32;
-extern "C" lib "c" as "connect" fn unix_connect(fd: i32, addr: CPtr, len: u32) -> i32;
-extern "C" lib "c" as "__errno_location" fn unix_errno() -> u64;
+@if target.os == .linux {
+    // As in net_tunnel, use Linux nonblocking stream sockets. borg_ipc_connect sets
+    // nonblocking only after connect, which can wait forever on a full backlog.
+    extern "C" lib "c" as "socket" fn unix_socket(domain: i32, kind: i32, proto: i32) -> i32;
+    extern "C" lib "c" as "connect" fn unix_connect(fd: i32, addr: CPtr, len: u32) -> i32;
+    extern "C" lib "c" as "__errno_location" fn unix_errno() -> u64;
 
-fn dial_local(path: &[u8]) -> (i32, bool) {
-    if (path.len() == 0) || (path.len() >= 108) || path.find(b"\x00").is_some() {
-        return (-1, false);
-    }
-    mut addr := u8[1, 0]; // sockaddr_un.sun_family = AF_UNIX
-    addr.append(path);
-    addr.push(0);
-    unsafe {
-        fd := unix_socket(1, 1 | 2048 | 524288, 0); // STREAM | NONBLOCK | CLOEXEC
-        if fd < 0 { return (-1, false); }
-        if unix_connect(fd, addr.cptr(), addr.len().u32()) == 0 {
-            return (fd, false);
+    fn dial_local(path: &[u8]) -> (i32, bool) {
+        if (path.len() == 0) || (path.len() >= 108) || path.find(b"\x00").is_some() {
+            return (-1, false);
         }
-        busy := unix_errno().ptr<i32>().read() == 11; // EAGAIN: listener exists; retry later
-        ffi_sys::borg_fd_close(fd.i64());
-        return (-1, busy);
+        mut addr := u8[1, 0]; // sockaddr_un.sun_family = AF_UNIX
+        addr.append(path);
+        addr.push(0);
+        unsafe {
+            fd := unix_socket(1, 1 | 2048 | 524288, 0); // STREAM | NONBLOCK | CLOEXEC
+            if fd < 0 { return (-1, false); }
+            if unix_connect(fd, addr.cptr(), addr.len().u32()) == 0 {
+                return (fd, false);
+            }
+            busy := unix_errno().ptr<i32>().read() == 11; // EAGAIN: listener exists; retry later
+            ffi_sys::borg_fd_close(fd.i64());
+            return (-1, busy);
+        }
+    }
+} else {
+    // Let borg_sys own Darwin's sockaddr_un layout and Windows named pipes.
+    fn dial_local(path: &[u8]) -> (i32, bool) {
+        if (path.len() == 0) || path.find(b"\x00").is_some() { return (-1, false); }
+        sock := cstring(path);
+        mut fd := ffi_sys::FdOut { val: -1 };
+        unsafe {
+            rc := ffi_sys::borg_ipc_connect(sock.cstr(), &mut fd);
+            if rc != 0 { return (-1, rc == -11); }
+            if ffi_sys::borg_ipc_set_nonblocking(fd.val, 1) != 0 {
+                ffi_sys::borg_fd_close(fd.val);
+                return (-1, false);
+            }
+        }
+        return (fd.val.wrap_i32(), false);
     }
 }
 
@@ -10779,7 +10751,7 @@ pub fn parse_connect_target(raw: &[u8], default_sock: &[u8], host_id_hex: &[u8])
         }
         return Some(local_target(p));
     }
-    if raw.starts_with(b"/") || raw.starts_with(b"./") {
+    if borg_paths::local_path(raw) {
         return Some(local_target(raw));
     }
     mut kind := TransportKind::Local;
@@ -11085,7 +11057,13 @@ impl Link {
         c := self.client;
         self.flush_pending(app, now);
         // Events.
-        mut ev: ffi_client::BorgClientEvent;
+        mut ev := ffi_client::BorgClientEvent {
+            link_gen: 0, seq: 0, block_id: 0, turn_id: 0, expires_at_ms: 0, daemon_epoch: 0,
+            capnp: CPtr::null(), capnp_len: 0, type: 0, state: 0, prev_state: 0, route: 0,
+            status: 0, kind: 0, lane: 0, risk: 0, ack_status: 0, has_error_code: 0, error_code: 0,
+            heartbeat_ms: 0, initial_credit: 0, reserved: 0,
+            session_id: [0; 16], cmd_id: [0; 16], approval_id: [0; 16], result_id: [0; 16]
+        };
         loop {
             mut rc: i32 = 0;
             unsafe {
@@ -11139,7 +11117,11 @@ impl Link {
                 self.fail(now);
             }
         }
-        mut stats: ffi_client::BorgClientStats;
+        mut stats := ffi_client::BorgClientStats {
+            frames_tx: [0; 4], frames_rx: [0; 4], bytes_queued: [0; 4], rx_credit: [0; 4],
+            deltas_applied: 0, deltas_stale: 0, deltas_rejected: 0, snapshots_applied: 0,
+            snapshots_rejected: 0, resyncs: 0, stale_callbacks: 0, events_dropped: 0, srtt_ms: 0
+        };
         unsafe {
             if ffi_client::borg_client_stats(c, &mut stats) == ffi_client::BORG_CLIENT_OK {
                 if stats.srtt_ms != app.model.header.rtt_ms {
@@ -11461,7 +11443,7 @@ fn split_editor_argv(spec: &[u8], path: &[u8]) -> u8[][] {
         argv.push(cur);
     }
     if argv.len() == 0 {
-        argv.push("vi".bytes().copy());
+        argv.push((if borg_paths::windows() { "notepad.exe" } else { "vi" }).bytes().copy());
     }
     argv.push(path.copy());
     return argv;
@@ -11471,9 +11453,6 @@ fn launch_editor(path: &[u8]) -> u8[] {
     mut spec := env_or("VISUAL");
     if spec.len() == 0 {
         spec = env_or("EDITOR");
-    }
-    if spec.len() == 0 {
-        spec = "vi".bytes().copy();
     }
     argv := split_editor_argv(&spec, path);
     match process::spawn(&argv) {
@@ -11551,7 +11530,7 @@ pub fn run(opts: RunOptions) -> i32 {
     app.img_proto = detect_image_protocol_with_env(&env_or("BORG_IMAGE_PROTOCOL"), &env_or("TERM"), &env_or("TERM_PROGRAM"), &env_or("GHOSTTY_RESOURCES_DIR"), &env_or("KITTY_WINDOW_ID"), &env_or("WEZTERM_PANE"));
     app.tmux = env_or("TMUX").len() != 0;
     app.model.cwd = opts.cwd.copy();
-    app.model.home = home();
+    app.model.home = borg_paths::home();
     app.model.header.workspace = basename(&opts.cwd).copy();
     app.model.pairing = opts.pairing;
     app.model.connecting = opts.client != 0;
