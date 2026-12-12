@@ -1,5 +1,5 @@
-// Dynamic model catalog fetchers, parsers, and disk cache for OpenRouter, Vercel AI Gateway,
-// OpenCode Go, OpenCode (Zen), and Mistral Vibe.
+// Dynamic model catalog fetchers, parsers, and disk cache for the ChatGPT/Codex subscription,
+// OpenRouter, Vercel AI Gateway, OpenCode Go, OpenCode (Zen), and Mistral Vibe.
 module prov_catalog;
 use fs;
 use json;
@@ -13,6 +13,11 @@ pub const VERCEL_DEFAULT_BASE: string = "https://ai-gateway.vercel.sh/v1";
 pub const OPENCODE_GO_CATALOG_URL: string = "https://opencode.ai/zen/go/v1/models";
 pub const OPENCODE_ZEN_CATALOG_URL: string = "https://opencode.ai/zen/v1/models";
 pub const MISTRAL_VIBE_CATALOG_URL: string = "https://api.mistral.ai/v1/model-catalog?surface=vibe-code";
+pub const CODEX_MODELS_URL: string = "https://chatgpt.com/backend-api/codex/models";
+// The backend lists only models whose `minimal_client_version` this reaches (Borg's own version
+// lists none). It names the Codex release whose catalog Borg has been checked against: raise it
+// once Borg handles what a newer model needs.
+pub const CODEX_CATALOG_CLIENT_VERSION: string = "0.177.3";
 
 pub struct ModelEntry {
     pub id: string,
@@ -655,11 +660,18 @@ pub fn save_cache(path: &[u8], fetched_ms: u64, entries: &ModelEntry[]) {
 // ---- Live HTTP fetchers ----------------------------------------------------------------------
 
 fn fetch_get(url: &[u8], api_key: &[u8]) -> u8[]? {
+    fetch_get_with(url, api_key, prov_types::Header[])
+}
+
+fn fetch_get_with(url: &[u8], api_key: &[u8], extra: prov_types::Header[]) -> u8[]? {
     mut headers := prov_types::Header[];
     headers.push(prov_types::Header { name: "Accept".to_string(), value: "application/json".to_string() });
     headers.push(prov_types::Header { name: "User-Agent".to_string(), value: "BorgAgent/0.25".to_string() });
     if api_key.trim().len() > 0 {
         headers.push(prov_types::Header { name: "Authorization".to_string(), value: f"Bearer {api_key.trim().text()}" });
+    }
+    for h in extra {
+        headers.push(h);
     }
     req := prov_types::HttpRequest {
         method: "GET".to_string(),
@@ -706,6 +718,83 @@ pub fn fetch_vercel(api_key: &[u8], base_override: &[u8], test_base: &[u8]) -> M
     url := prov_router::rebase_url(f"{base}/models".bytes(), test_base);
     body := fetch_get(url.bytes(), api_key)?;
     entries := parse_vercel_models(&body);
+    if entries.len() == 0 {
+        return None;
+    }
+    Some(entries)
+}
+
+// The ChatGPT/Codex subscription's models as the backend lists them for the account: listed
+// (not hidden) models with their reasoning levels, context window and image input.
+pub fn parse_codex_models(body: &[u8]) -> ModelEntry[] {
+    mut entries := ModelEntry[];
+    let Some(doc) = prov_types::parse_json(body) else {
+        return entries;
+    };
+    let Some(models) = doc.get("models") else {
+        return entries;
+    };
+    let Some(arr) = models.as_array() else {
+        return entries;
+    };
+    for m in arr {
+        id := prov_types::text_of(m, "slug").bytes().trim().text();
+        if (id.len() == 0) || (prov_types::text_of(m, "visibility") != "list") {
+            continue;
+        }
+        mut efforts := string[];
+        if let Some(levels) = m.get("supported_reasoning_levels") {
+            if let Some(levels) = levels.as_array() {
+                for level in levels {
+                    effort := prov_types::text_of(level, "effort").bytes().trim().text();
+                    if effort.len() > 0 {
+                        efforts.push(effort);
+                    }
+                }
+            }
+        }
+        mut label := prov_types::text_of(m, "display_name").bytes().trim().text();
+        if label.len() == 0 {
+            label = id.bytes().text();
+        }
+        ctx := prov_types::uint_of(m, "context_window") ?? 0;
+        modalities := parse_string_list(m, b"input_modalities");
+        mut img: i8 = -1;
+        if modalities.len() > 0 {
+            img = 0;
+            for x in &modalities {
+                if x == "image" {
+                    img = 1;
+                }
+            }
+        }
+        entries.push(ModelEntry {
+            id: id,
+            provider: "openai".to_string(),
+            label: label,
+            detail: join_detail(ctx, prov_types::text_of(m, "description").bytes()),
+            context_window: ctx,
+            efforts: efforts,
+            reasoning_mandatory: false,
+            supports_images: img,
+            recommended_api: "responses".to_string(),
+            api_base_url: "".to_string(),
+            free: false
+        });
+    }
+    entries
+}
+
+pub fn fetch_codex(bearer: &[u8], account_id: &[u8], test_base: &[u8]) -> ModelEntry[]? {
+    if (bearer.trim().len() == 0) || (account_id.trim().len() == 0) {
+        return None;
+    }
+    url := prov_router::rebase_url(f"{CODEX_MODELS_URL}?client_version={CODEX_CATALOG_CLIENT_VERSION}".bytes(), test_base);
+    mut extra := prov_types::Header[];
+    extra.push(prov_types::Header { name: "ChatGPT-Account-Id".to_string(), value: account_id.trim().text() });
+    extra.push(prov_types::Header { name: "originator".to_string(), value: "borg".to_string() });
+    body := fetch_get_with(url.bytes(), bearer, extra)?;
+    entries := parse_codex_models(&body);
     if entries.len() == 0 {
         return None;
     }

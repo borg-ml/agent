@@ -1212,6 +1212,16 @@ fn catalog_and_vibe_suite(t: &mut Suite) {
     vc_entries := prov_catalog::parse_vercel_models(vc_raw.bytes());
     t.check((vc_entries.len() == 1) && (vc_entries[0].id == "openai/gpt-6-astra") && (vc_entries[0].provider == "vercel"), "catalog: vercel keeps only language models");
 
+    // ChatGPT/Codex catalog: listed models with their reasoning levels; hidden ones are dropped.
+    cx_raw := "{\"models\":[{\"slug\":\"gpt-6.3-astra\",\"display_name\":\"GPT-6.3-Astra\",\"visibility\":\"list\",\"context_window\":272000,\"input_modalities\":[\"text\",\"image\"],\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"persistent\"}]},{\"slug\":\"codex-auto-review\",\"visibility\":\"hide\"}]}";
+    cx_entries := prov_catalog::parse_codex_models(cx_raw.bytes());
+    t.check(
+        (cx_entries.len() == 1) && (cx_entries[0].id == "gpt-6.3-astra") && (cx_entries[0].provider == "openai")
+            && (cx_entries[0].efforts.join(",") == "low,persistent") && (cx_entries[0].context_window == 272000)
+            && (cx_entries[0].supports_images == 1),
+        "catalog: codex lists visible models with their reasoning levels"
+    );
+
     // 3. OpenCode Go & Zen parsers: prefixes opencode-go/ vs opencode/, extracts wire route & free flag, filters non-chat.
     go_raw := "{\"data\":[{\"id\":\"glm-5.3\",\"name\":\"GLM-5.3\",\"type\":\"chat\",\"recommended_api\":\"chat-completions\",\"api\":{\"chat-completions\":{\"base_url\":\"https://opencode.ai/inference/go/openai/v1/\"}},\"modalities\":{\"input\":[\"text\"]}},{\"id\":\"gpt-6-luna\",\"name\":\"GPT-6 Luna\",\"type\":\"chat\",\"recommended_api\":\"responses\",\"api\":{\"responses\":{\"base_url\":\"https://opencode.ai/inference/go/openai/v1\"}}},{\"id\":\"claude-haiku-5-5\",\"name\":\"Claude Haiku 5.5\",\"type\":\"chat\",\"recommended_api\":\"messages\",\"api\":{\"messages\":{\"base_url\":\"https://opencode.ai/inference/go/anthropic/v1\"}}},{\"id\":\"text-embedding-3-small\",\"type\":\"embedding\"}]}";
     go_entries := prov_catalog::parse_opencode_models(go_raw.bytes(), true);

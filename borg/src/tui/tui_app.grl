@@ -1660,6 +1660,7 @@ fn lane_for_section(sec: &[u8]) -> u64? {
 }
 
 fn section_for_provider(prov: &[u8]) -> &'static str {
+    if (prov == "openai") || (prov == "codex") { return "Codex"; }
     if prov == "openrouter" { return "OpenRouter"; }
     if prov == "vercel" { return "Vercel AI Gateway"; }
     if prov == "opencode-go" { return "OpenCode Go"; }

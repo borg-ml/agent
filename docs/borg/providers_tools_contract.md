@@ -245,6 +245,7 @@ Unknown fields preserved.
 | `GET https://chatgpt.com/backend-api/wham/usage` | `{plan_type, rate_limit:{primary_window,secondary_window:{used_percent,limit_window_seconds,reset_at}}, rate_limit_reset_credits:{available_count}}` |
 | `GET https://chatgpt.com/backend-api/wham/rate-limit-reset-credits` | banked credits detail |
 | `POST https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume` | `{"redeem_request_id"(idempotent, one per redeem),"credit_id"?}` |
+| `GET https://chatgpt.com/backend-api/codex/models?client_version=<CODEX_CATALOG_CLIENT_VERSION>` | model catalog `models[].{slug, display_name, description, visibility, context_window, input_modalities, supported_reasoning_levels[].effort}`; only `visibility:"list"` models are offered. `client_version` is required, and models whose `minimal_client_version` exceeds it are omitted. |
 
 ### 2.4 Inference: `POST https://chatgpt.com/backend-api/codex/responses` (API key: `https://api.openai.com/v1/responses`)
 
@@ -274,6 +275,7 @@ Body:
 ```
 * Input items: user `{"role":"user","content":[{"type":"input_text"},{"type":"input_image","image_url":"data:<mt>;base64,…"}]}`; assistant items are rebuilt from the stored message parts (text, encrypted reasoning, compaction, answered `function_call`s only); tool result `function_call_output`.
 * Effort change mid-thread (subscription, session baseline effort ≠ requested effort): `reasoning.effort` stays at the baseline and `{"type":"configuration_update","reasoning":{"effort":…}}` is appended to `input`.
+* Effort names on the wire: `ultra` ⇒ `max`; `persistent` ⇒ `disabled` on the subscription (also in `configuration_update`). With an API key, `persistent` sends no effort: `"reasoning":{"experimental":{"persistent":{"deadline":"24h"}},"summary":"detailed"}` plus the hosted tool `{"type":"clock"}`, and no `configuration_update`.
 * Speed: `fast` ⇒ `service_tier:"priority"`, `ultrafast` ⇒ `"ultrafast"`; a session has one speed.
 
 ### 2.5 Responses SSE — assembly rules (`prov_openai.grl`)

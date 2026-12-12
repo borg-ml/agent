@@ -17078,7 +17078,10 @@ impl Daemon {
     }
 
     fn find_catalog_entry(&self, provider: &[u8], model: &[u8]) -> prov_catalog::ModelEntry? {
-        p := provider.trim().to_lower();
+        mut p := provider.trim().to_lower();
+        if p == b"codex" {
+            p = b"openai".copy();
+        }
         m := model.trim();
         if m.len() == 0 {
             return None;
@@ -17132,6 +17135,17 @@ impl Daemon {
         vc_key := auth.lane_key(b"vercel").0;
         vc_base := auth.env.get(b"BORG_VERCEL_BASE_URL");
         mv_key := auth.lane_key(b"mistral_vibe").0;
+        // The ChatGPT/Codex subscription lists its models for the signed-in account.
+        match prov_router::ensure_fresh_credential(&auth, .OpenAI, &base, prov_auth::now_ms()) {
+            cred: prov_auth::Credential => {
+                if cred.billing == .Subscription {
+                    if let Some(cx_list) = prov_catalog::fetch_codex(cred.expose_secret().bytes(), cred.account_id.bytes(), &base) {
+                        self.replace_catalog_provider(b"openai", cx_list);
+                    }
+                }
+            },
+            e: prov_auth::AuthError => {}
+        }
         if let Some(or_list) = prov_catalog::fetch_openrouter(or_key.bytes(), or_base.bytes(), &base) {
             self.replace_catalog_provider(b"openrouter", or_list);
         }
@@ -17171,7 +17185,11 @@ impl Daemon {
             if let Some(ce) = self.find_catalog_entry(provider, model) {
                 if ce.efforts.len() > 0 {
                     efforts = ce.efforts;
-                    optional = !ce.reasoning_mandatory;
+                    // The Codex catalog does not list `none`; Borg's table knows which models
+                    // may omit reasoning.
+                    if (p != b"openai") && (p != b"codex") {
+                        optional = !ce.reasoning_mandatory;
+                    }
                 }
             }
         }
