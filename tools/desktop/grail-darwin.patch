@@ -44,3 +44,27 @@ diff --git a/compiler/native.grl b/compiler/native.grl
      c.fx_edge_to.push(0);
      mut kind := proved;
      if c.fx_trusted != 0 {
+@@ -44996,15 +45002,20 @@
+     part(&mut c, "runtime");
+     // Every per-module object that coerces a function emits the adapter, so it is a weak definition
+     // like the other shared adapters (zip, result, vtables): the linker keeps one.
++    thunk := sym_name(&c, "grail_fn_thunk");
+     if own_object(&c) {
+-        o(&mut c, ".globl grail_fn_thunk\n");
++        o(&mut c, ".globl ");
++        o(&mut c, thunk);
++        o(&mut c, "\n");
+         weak_def(&mut c);
+-        o(&mut c, "grail_fn_thunk\n");
++        o(&mut c, thunk);
++        o(&mut c, "\n");
+         if (c.pic != 0) && (c.plat == 0) {
+             o(&mut c, ".hidden grail_fn_thunk\n");
+         }
+     }
+-    o(&mut c, "grail_fn_thunk:\npushq %rbp\nmovq %rsp,%rbp\nmovq (%rdi),%rax\nmovq 16(%rax),%rax\n");
++    o(&mut c, thunk);
++    o(&mut c, ":\npushq %rbp\nmovq %rsp,%rbp\nmovq (%rdi),%rax\nmovq 16(%rax),%rax\n");
+     o(&mut c, "movq %rsi,%rdi\nmovq %rdx,%rsi\nmovq %rcx,%rdx\nmovq %r8,%rcx\nmovq %r9,%r8\ncall *%rax\nleave\nret\n");
+     return;
+ }
