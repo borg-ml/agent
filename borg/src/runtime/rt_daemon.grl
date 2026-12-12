@@ -12250,9 +12250,8 @@ impl Daemon {
         }
         mut out := if timed_out { "wait_agent timed out.\n".to_string() } else { "".to_string() };
         for ci in children {
-            if !self.sessions[ci].turn.active || (self.sessions[ci].approvals.len() > 0) {
-                self.sessions[ci].wait_seen_gen = self.sessions[ci].done_gen;
-            }
+            // Seen even if a follow-up has it running again: a stale finish must not settle every later wait.
+            self.sessions[ci].wait_seen_gen = self.sessions[ci].done_gen;
             st := self.agent_status_name(ci);
             path := self.sessions[ci].agent.bytes().text();
             prov := self.sessions[ci].provider.bytes().text();

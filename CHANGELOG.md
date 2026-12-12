@@ -5,6 +5,8 @@ Git comparison.
 
 ## Unreleased (since 0.25.11)
 
+- `wait_agent` blocks again after a finished subagent is given a follow-up task.
+  It used to return at once on every call until that subagent finished again.
 - The model picker and settings offer `gpt-6.3-astra` (Astra 6.3) in place of
   `gpt-6.2-astra`.
 - Sessions with many screenshots respond quickly again. Every model request
