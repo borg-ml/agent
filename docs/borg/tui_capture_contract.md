@@ -365,7 +365,7 @@ Bindings are fixed (`handle_key`/`handle_char` in `tui_app.grl`); there is no ke
 | exit | Ctrl+D | close view; work continues |
 | paste | Ctrl+V, Alt+V | read clipboard (image ⇒ `[Image N]`, text ⇒ insert or `[Pasted Text N]`); bracketed paste also accepted |
 | dictate | Super+V | toggle dictation |
-| copy | Ctrl+Shift+C; `y` with a transcript selection and empty composer | copy selection, else last assistant response |
+| copy | Ctrl+Shift+C | copy selection, else last assistant response |
 | find | Ctrl+F | find-in-thread (Enter next, Shift+Enter previous, Esc close) |
 | settings / resume | Ctrl+, / Ctrl+R | open settings / resume picker |
 | expand | Ctrl+O | expand/collapse the focused entry |

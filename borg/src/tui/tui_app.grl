@@ -5850,16 +5850,9 @@ impl AppController {
                 return;
             }
         }
-        if self.state.composer.is_empty() && !alt {
-            if c == 63 {
-                self.open_palette();
-                return;
-            }
-            // `y` copies a transcript selection (nothing to type over yet).
-            if (c == 121) && self.state.viewport.selection.is_some() {
-                self.copy_selection();
-                return;
-            }
+        if self.state.composer.is_empty() && !alt && (c == 63) {
+            self.open_palette();
+            return;
         }
         replaced := self.delete_composer_selection();
         mut s := u8[];

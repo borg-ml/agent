@@ -726,13 +726,13 @@ fn selection_tests(st: &mut Stats) {
     app.clipboard.clear();
     click(&mut app, 8, y0);
     check(st, "triple click copies the row", app.clipboard == osc("line 30"));
-    // Ctrl+C and `y` copy a selection rather than clearing or quitting.
+    // Ctrl+C copies a selection but plain typing must still start a prompt.
     app.clipboard.clear();
     type_str(&mut app, "\x1b[99;5u");
     check(st, "Ctrl+C copies the selection", (app.clipboard == osc("line 30")) && !app.quit && (app.last_ctrl_c_ms == 0));
     app.clipboard.clear();
     type_str(&mut app, "y");
-    check(st, "y copies it too (composer empty)", (app.clipboard == osc("line 30")) && app.state.composer.is_empty());
+    check(st, "y starts a prompt with transcript text selected", (app.clipboard.len() == 0) && (app.state.composer.text == "y"));
 
     // Autoscroll: a drag resting on the top row scrolls 2 lines every 50 ms and extends.
     mut a := lines_app();

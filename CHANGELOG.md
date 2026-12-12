@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.25.13)
 
+- A leading `y` now types into an empty prompt even with transcript text
+  selected. Use Ctrl+C or Ctrl+Shift+C to copy the selection.
+
 - Workspace diagnostics now stop looking for files when the shared 90-second
   budget expires and report partial results even if no files were scanned.
 
