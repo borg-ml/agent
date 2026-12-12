@@ -2333,8 +2333,10 @@ impl AppController {
         return (p == "acp") || (p == "google") || (p == "gemini") || (p == "antigravity") || m.starts_with("gemini-");
     }
 
+    // A prompt borgd will hold back (queued, ACP, or steering while it compacts) goes to Pending
+    // Input instead of the transcript.
     fn will_defer_prompt(&self, queue: bool) -> bool {
-        return self.turn_active() && (queue || self.is_acp_lane());
+        return self.turn_active() && (queue || self.is_acp_lane() || (self.model.status_label == "compacting"));
     }
 
     pub fn send_prompt(&mut self, text: &[u8], queue: bool) {
@@ -6399,6 +6401,21 @@ impl AppController {
                 image_count: ic,
                 blobs: blobs
             });
+        }
+        // borgd holds a steer back while it compacts or cannot preempt; a prompt it lists here is
+        // not in the transcript yet, so drop `send_prompt`'s optimistic bubble for it (the
+        // committed `user_prompt` block shows it once admitted).
+        for row in &next {
+            mut k: u64 = 0;
+            while k < self.model.items.len() {
+                it := &self.model.items[k];
+                if (it.kind == .User) && (it.block_id == 0) && AppController::optimistic_user_matches(&it.text, &row.text) {
+                    self.model.items.remove(k);
+                    self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+                    break;
+                }
+                k += 1;
+            }
         }
         mut changed := next.len() != self.model.pending_prompts.len();
         if !changed {

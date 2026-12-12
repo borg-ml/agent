@@ -5,6 +5,11 @@ Git comparison.
 
 ## Unreleased (since 0.25.11)
 
+- A message you send while the agent is compacting its context (or that has to
+  wait for the current step) shows once, in Pending Input, instead of also
+  appearing as an already-sent message above it. It moves into the
+  conversation when the agent receives it.
+
 - With a ChatGPT/Codex subscription, the model picker and effort levels come
   from your account's live Codex model list instead of a list built into Borg.
   New OpenAI models and reasoning levels (such as `persistent`) show up without
