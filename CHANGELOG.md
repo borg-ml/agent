@@ -5,6 +5,11 @@ Git comparison.
 
 ## Unreleased (since 0.25.13)
 
+- Releases now require verified native CLI and daemon packages for Intel and
+  Apple silicon Macs and x64 and ARM64 Windows before becoming Latest. The
+  single-file launcher installs the matching runtime on first use, without
+  a container. Restart legacy sessions after upgrading.
+
 - Click a visible image in the terminal transcript to open the original in
   your default viewer. Dragging still selects text.
 

@@ -44,12 +44,17 @@ with default parallelism to catch races hidden by the serial workspace gate.
 
 ## Publication
 
-- Create the version tag only after the release candidate and notes are
-  approved. The tag workflow attaches every platform archive and its checksum
-  to a draft release, then publishes that draft in the same run once the upload
-  completes, so a release never appears without its assets. A workflow run that
-  fails leaves the release a draft; re-run it for the same tag to finish, and
-  the run refuses to touch a release that is already published.
+- Before tagging, use `gh workflow run desktop.yml --ref main` to exercise the
+  native Mac and Windows builds. Manual runs produce test artifacts only.
+- Use `just release` on Linux x86-64. The tag starts `desktop.yml`; the local
+  script builds the Linux archive and waits for the matching tag and commit's
+  four native desktop packages. Each runner verifies the standalone legacy
+  upgrade and the new CLI's local RPC connection to the packaged daemon.
+  All five archives and their checksums must upload before the draft goes public.
+- To retry a transient failure, rerun the failed jobs on the **tag push** run
+  and use `scripts/release.sh --resume-publish vX.Y.Z` from the original clean
+  release commit at the tip of main. Never move a tag or overwrite a public
+  release. If fixes are needed, make a new patch release.
 
 ## Rollback
 

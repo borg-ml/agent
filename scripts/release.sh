@@ -227,6 +227,7 @@ run_build() (
     "$@" &
   fi
   build_pid=$!
+  # shellcheck disable=SC2329 # invoked by the EXIT trap
   stop_build() {
     if kill -TERM -- "-$build_pid" 2>/dev/null; then
       sleep 1
@@ -271,6 +272,10 @@ elif [[ "${1:-}" == "--next-minor" ]]; then
 elif [[ "${1:-}" == "--check" ]]; then
   mode="check"
   shift
+elif [[ "${1:-}" == "--resume-publish" ]]; then
+  [[ $# -eq 2 ]] || die "usage: $0 --resume-publish TAG"
+  release_kind="resume"
+  shift
 elif [[ "${1:-}" == "--minor" ]]; then
   release_kind="minor"
   shift
@@ -294,52 +299,60 @@ for command in cargo just git awk python3 tar; do
 done
 
 if [[ "$mode" == "release" ]]; then
+  [[ $(uname -sm) == 'Linux x86_64' ]] || die "publish from Linux x86-64; CI supplies the desktop packages"
   command -v gh >/dev/null 2>&1 || die "required command 'gh' was not found"
   gh auth status >/dev/null 2>&1 || die "'gh' is not authenticated; run 'gh auth login' before releasing"
 fi
 
-host_target_triple() {
-  local os arch
-  os="$(uname -s)"
-  arch="$(uname -m)"
-  case "$os:$arch" in
-    Linux:x86_64) echo "x86_64-unknown-linux-gnu" ;;
-    Linux:aarch64|Linux:arm64) echo "aarch64-unknown-linux-gnu" ;;
-    Darwin:arm64|Darwin:aarch64) echo "aarch64-apple-darwin" ;;
-    Darwin:x86_64) echo "x86_64-apple-darwin" ;;
-    *) die "unsupported release host platform: $os/$arch" ;;
-  esac
+# Only the tagged push is trusted: a manual test build or another branch
+# must never supply binaries for a public release.
+desktop_packages() {
+  local tag=$1 destination=$2 commit run='' name dir
+  commit=$(git rev-parse "refs/tags/$tag^{commit}")
+  for _ in {1..24}; do
+    run=$(gh run list --workflow desktop.yml --event push --branch "$tag" --commit "$commit" \
+      --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+    [[ -n $run ]] && break
+    sleep 5
+  done
+  [[ $run =~ ^[0-9]+$ ]] || die "no desktop.yml run for $tag at $commit"
+  gh run watch "$run" --exit-status --interval 15 || die "desktop builds failed; inspect gh run view $run"
+  gh run download "$run" --pattern 'borg-*' --dir "$destination"
+  for name in borg-{x86_64,aarch64}-apple-darwin.tar.gz borg-{x86_64,aarch64}-pc-windows-msvc.zip; do
+    dir="$destination/${name%.tar.gz}"
+    dir=${dir%.zip}
+    [[ -s $dir/$name && -s $dir/$name.sha256 ]] || die "missing $name or checksum from run $run"
+    (cd "$dir" && [[ $(sha256sum "$name") == "$(cat "$name.sha256")" ]]) || die "invalid checksum for $name"
+    mv "$dir/$name" "$dir/$name.sha256" "$destination/"
+  done
 }
 
 publish_github_release() {
   local version="$1"
   local tag="$2"
-  local triple work stage tarball notes prev_tag
-  triple="$(host_target_triple)"
+  local work stage tarball notes prev_tag
   work="$(mktemp -d "${TMPDIR:-/tmp}/borg-gh-release.XXXXXX")"
   stage="$work/stage"
   mkdir -p -- "$stage"
   run_build cargo build --release -p borg-display --locked
   ./borg/tools/build.sh install --release "$stage"
-  tarball="borg-${triple}.tar.gz"
+  tarball=borg-x86_64-unknown-linux-gnu.tar.gz
   tar -C "$stage" -czf "$work/$tarball" bin lib share
-  if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$work" && sha256sum "$tarball" > "${tarball}.sha256")
-  else
-    (cd "$work" && shasum -a 256 "$tarball" > "${tarball}.sha256")
-  fi
+  (cd "$work" && sha256sum "$tarball" > "$tarball.sha256")
+  desktop_packages "$tag" "$work"
   notes="$work/release-notes.md"
   python3 "$script_dir/release-notes.py" extract "$version" CHANGELOG.md > "$notes"
   if prev_tag="$(git describe --tags --abbrev=0 --match 'v*' "${tag}^" 2>/dev/null)"; then
     printf '\n[Full changelog](%s/compare/%s...%s)\n' "$REPOSITORY_URL" "$prev_tag" "$tag" >> "$notes"
   fi
-  echo "Publishing GitHub Release $tag with $tarball..."
+  echo "Staging GitHub Release $tag with verified Linux, macOS and Windows packages..."
   if gh release view "$tag" >/dev/null 2>&1; then
-    gh release upload "$tag" "$work/$tarball" "$work/${tarball}.sha256" --clobber
-    gh release edit "$tag" --title "Borg Agent $version" --notes-file "$notes" --latest
+    [[ $(gh release view "$tag" --json isDraft --jq .isDraft) == true ]] || die "$tag is already public"
   else
-    gh release create "$tag" "$work/$tarball" "$work/${tarball}.sha256"       --title "Borg Agent $version"       --notes-file "$notes"       --latest
+    gh release create "$tag" --draft --verify-tag --title "Borg Agent $version" --notes-file "$notes"
   fi
+  gh release upload "$tag" "$work"/borg-*.{tar.gz,zip,sha256} --clobber
+  gh release edit "$tag" --notes-file "$notes" --draft=false --latest
   rm -rf -- "$work"
 }
 
@@ -404,6 +417,16 @@ remote_head="$(git rev-parse "refs/remotes/$remote/$branch")"
 local_head="$(git rev-parse HEAD)"
 [[ "$local_head" == "$remote_head" ]] ||
   die "local $branch must exactly match $remote/$branch before release"
+
+if [[ $release_kind == resume ]]; then
+  tag="v$requested_version"
+  [[ $raw_version == "$requested_version" && $(git rev-parse "refs/tags/$tag^{commit}") == "$local_head" ]] ||
+    die "resume requires the original release commit for $tag at the tip of $branch"
+  git diff --quiet HEAD -- || die "resume requires a clean release checkout"
+  python3 "$script_dir/release-notes.py" verify "$current_version" CHANGELOG.md
+  publish_github_release "$current_version" "$tag"
+  exit 0
+fi
 
 recovered=0
 tag="v$current_version"
