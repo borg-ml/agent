@@ -932,11 +932,9 @@ fn update(rest: &u8[][]) -> u64 {
 
 // ---- TUI ----
 
-// Starts the sibling borgd when the local socket does not answer, then waits up to 3 s for it.
-fn ensure_borgd(sock: &[u8]) -> bool {
-    if tui_app::socket_alive(sock) {
-        return true;
-    }
+// Only first-run provisioning must precede open_client. The TUI can wait for the socket
+// while the user types and picks a model.
+fn start_borgd(cfg: &[u8]) -> bool {
     path := sibling("borgd");
     if !fs::exists(&path) {
         return false;
@@ -945,12 +943,14 @@ fn ensure_borgd(sock: &[u8]) -> bool {
     if spawn(&argv, true).is_none() {
         return false;
     }
-    for k in 30 {
-        _ := k;
-        time::sleep_ms(100);
-        if tui_app::socket_alive(sock) {
+    device := fs::join(cfg, "device.key").to_bytes();
+    host := fs::join(cfg, "host.pub").to_bytes();
+    psk := fs::join(cfg, "psk").to_bytes();
+    for _ in 300 {
+        if fs::exists(&device) && fs::exists(&host) && fs::exists(&psk) {
             return true;
         }
+        time::sleep_ms(10);
     }
     return false;
 }
@@ -1132,7 +1132,8 @@ fn open_client(cli: &tui_app::Cli) -> OpenedClient {
             cfgc.server_identity_public_len = host.len();
             if (cli.connect.len() == 0) || cli.connect.starts_with("unix:") || cli.connect.starts_with("/") || cli.connect.starts_with("./") {
                 // Local IPC is cheap: don't leave a recovered daemon idle for 30 s.
-                cfgc.backoff_max_ms = 3000;
+                cfgc.backoff_base_ms = 50;
+                cfgc.backoff_max_ms = 500;
             }
             cfgc.platform = 5;
             unsafe {
@@ -1227,8 +1228,10 @@ fn tui(cli: &tui_app::Cli, slash: &[u8]) -> u64 {
     default_sock := tui_app::borgd_socket();
     cfg_dir := tui_app::config_dir();
     has_saved_remote := read_file(&cfg_dir, "pair.meta").len() == 48;
-    if (cli.connect.len() == 0) && (cli.pair_uri.len() == 0) && !has_saved_remote {
-        if !ensure_borgd(&default_sock) {
+    mut wait_local := false;
+    if (cli.connect.len() == 0) && (cli.pair_uri.len() == 0) && !has_saved_remote && !tui_app::socket_alive(&default_sock) {
+        wait_local = start_borgd(&cfg_dir);
+        if !wait_local {
             reason = "borgd is not running (offline)".bytes().copy();
         }
     }
@@ -1268,6 +1271,7 @@ fn tui(cli: &tui_app::Cli, slash: &[u8]) -> u64 {
         alt_screen: screen != "inline",
         pairing: pairing,
         offline_reason: reason,
+        wait_local: wait_local,
         slash: slash.copy()
     };
     code := tui_app::run(opts);

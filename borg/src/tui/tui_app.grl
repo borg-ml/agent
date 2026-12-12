@@ -2127,6 +2127,10 @@ pub struct AppController {
     pub picker_for: u8,
     // Avoid spamming `models.refresh` before a reply returns.
     pub catalog_refresh_sent: bool,
+    local_catalog_path: u8[],
+    // A launch-screen choice made before Welcome. Send before settings.get or a CLI prompt.
+    pending_default_model: u8[],
+    pending_default_effort: u8[],
     // Dictation as borgd reports it, and the recording in progress.
     pub dict_enabled: bool,
     pub dict_ready: bool,
@@ -2244,6 +2248,9 @@ impl AppController {
             anim_next_ms: 0,
             picker_for: PICK_SESSION,
             catalog_refresh_sent: false,
+            local_catalog_path: u8[],
+            pending_default_model: u8[],
+            pending_default_effort: u8[],
             dict_enabled: false,
             dict_ready: false,
             dict_gpu: false,
@@ -2666,7 +2673,8 @@ impl AppController {
     }
 
     pub fn switch_model_for(&mut self, provider: &[u8], spec: &[u8]) {
-        if !self.require_session() {
+        if self.session_id.len() != 16 {
+            self.set_default_model_for(provider, spec);
             return;
         }
         (model, effort) := match spec.find("@") {
@@ -4605,12 +4613,22 @@ impl AppController {
     // The model menu for the session (or the default model, `target`): pinned models
     // first, then one section per provider, custom providers' models under their names.
     fn open_model_picker(&mut self, target: u8) {
+        // Use the local daemon's last saved catalog while the live settings are in flight.
+        if (self.local_catalog_path.len() != 0) && (self.model.catalog_models.len() == 0) && (!self.connected() || self.rpc_pending("settings.get")) {
+            path := self.local_catalog_path.replace(u8[]);
+            raw := fs::read(&path) ?? u8[];
+            cached := json::parse(&raw) ?? json::Value::Null;
+            self.apply_catalog_entries(&cached);
+        }
         self.picker_for = target;
         opts := self.build_model_picker_options();
         self.show_picker(tui_chrome::PickerState::new(.Model, "Choose model", opts));
-        if !self.catalog_refresh_sent && (self.model.catalog_fetched_ms == 0) && (self.client != 0) {
-            self.catalog_refresh_sent = true;
-            self.rpc("models.refresh", json::Member[]);
+        self.refresh_picker_catalog();
+    }
+
+    fn refresh_picker_catalog(&mut self) {
+        if !self.catalog_refresh_sent && (self.model.catalog_fetched_ms == 0) && (self.client != 0) && self.connected() && !self.rpc_pending("settings.get") {
+            self.catalog_refresh_sent = self.rpc("models.refresh", json::Member[]);
         }
     }
 
@@ -4850,10 +4868,8 @@ impl AppController {
             self.picker_for = PICK_SESSION;
             if target == PICK_DEFAULT {
                 self.set_default_model_for(&opt_provider, &id);
-            } else if self.session_id.len() == 16 {
-                self.switch_model_for(&opt_provider, &id);
             } else {
-                self.set_default_model_for(&opt_provider, &id);
+                self.switch_model_for(&opt_provider, &id);
             }
         } else if kind == .Effort {
             self.model.settings.values.effort = id.copy();
@@ -6250,6 +6266,9 @@ impl AppController {
         }
         if method.starts_with("settings.") {
             self.apply_settings(result);
+            if (method == "settings.get") && (self.model.picker_kind() == Some(tui_chrome::PickerKind::Model)) {
+                self.refresh_picker_catalog();
+            }
             if (method == "settings.get") && self.first_run {
                 self.first_run = false;
                 (tag, _) := tui_widgets::top_overlay(&self.state);
@@ -6679,7 +6698,8 @@ impl AppController {
                 }
             }
         }
-        match v.get("model_entries") {
+        entries := if v.get("model_entries").is_some() { v.get("model_entries") } else { v.get("entries") };
+        match entries {
             Some(arr_v) => {
                 match arr_v.as_array() {
                     Some(arr) => {
@@ -6702,8 +6722,16 @@ impl AppController {
                         // the user's filter text intact.
                         if (self.model.picker_kind() ?? tui_chrome::PickerKind::CommandPalette) == .Model {
                             mut keep_filter := u8[];
+                            mut selected := u8[];
+                            mut provider := u8[];
                             match &self.model.picker {
-                                Some(p) => { keep_filter = p.filter.copy(); },
+                                Some(p) => {
+                                    keep_filter = p.filter.copy();
+                                    if let Some(i) = p.selected_option() {
+                                        selected = p.options[i].id.copy();
+                                        provider = p.options[i].provider.copy();
+                                    }
+                                },
                                 None => {}
                             }
                             opts := self.build_model_picker_options();
@@ -6711,6 +6739,12 @@ impl AppController {
                             if keep_filter.len() != 0 {
                                 next.filter = keep_filter;
                                 next.refilter();
+                            }
+                            for i in next.options.len() {
+                                if (next.options[i].id == selected) && (next.options[i].provider == provider) {
+                                    next.select_option(i);
+                                    break;
+                                }
                             }
                             self.model.picker = Some(next);
                             self.state.dirty.mark(tui_state::DIRTY_OVERLAY);
@@ -6736,6 +6770,16 @@ impl AppController {
     }
 
     fn on_link_ready(&mut self) {
+        if self.connected() {
+            if self.pending_default_model.len() != 0 {
+                payload := self.pending_default_model.replace(u8[]);
+                self.call_rpc("settings.set", &payload);
+            }
+            if self.pending_default_effort.len() != 0 {
+                payload := self.pending_default_effort.replace(u8[]);
+                self.call_rpc("settings.set", &payload);
+            }
+        }
         params := self.settings_get_params();
         self.call_rpc("settings.get", &params);
         (tag, _) := tui_widgets::top_overlay(&self.state);
@@ -6770,17 +6814,33 @@ impl AppController {
     // A preference write; the live session follows a provider, model or effort change at once.
     // While viewing a subagent, session-scoped keys update only that subagent without mutating global defaults.
     fn set_config(&mut self, key: &[u8], value: &[u8]) {
+        self.set_config_for(key, value, &u8[]);
+    }
+
+    fn set_config_for(&mut self, key: &[u8], value: &[u8], provider: &[u8]) {
         session_scoped := (key == "provider") || (key == "model") || (key == "effort") || (key == "fast") || (key == "ultrafast") || (key == "speed") || (key == "access");
         mut params := json::Member[jm("key", js(key)), jm("value", js(value))];
+        if provider.len() != 0 { params.push(jm("provider", js(provider))); }
         if self.session_id.len() == 16 {
             params.push(jm("session_id", js(&format_uuid(&self.session_id))));
             if self.model.focused_subagent && session_scoped {
                 params.push(jm("session_only", json::Value::Bool(true)));
             }
         }
+        if (self.session_id.len() == 0) && !self.connected() && (self.model.connecting || (self.client != 0)) {
+            if key == "model" {
+                self.pending_default_model = jtext(params);
+                return;
+            }
+            if key == "effort" {
+                self.pending_default_effort = jtext(params);
+                return;
+            }
+        }
         if !self.rpc("settings.set", params) {
             return;
         }
+        if provider.len() != 0 { return; } // settings.set applies the explicit model/provider pair.
         if (key == "provider") || (key == "model") || (key == "effort") {
             empty := u8[];
             self.configure_session(if key == "provider" { value } else { &empty }, if key == "model" { value } else { &empty }, if key == "effort" { value } else { &empty });
@@ -6801,19 +6861,14 @@ impl AppController {
             Some(at) => (spec[0..at].copy(), spec[at + 1..spec.len()].copy()),
             None => (spec.copy(), u8[])
         };
+        self.set_config_for("model", &model, provider);
         if provider.len() != 0 {
-            mut fields := json::Member[jm("key", js("model")), jm("value", js(&model)), jm("provider", js(provider))];
-            if self.session_id.len() == 16 {
-                fields.push(jm("session_id", js(&format_uuid(&self.session_id))));
-            }
-            self.rpc("settings.set", fields);
             self.model.settings.values.provider = provider.copy();
             self.model.header.provider = provider.copy();
-        } else {
-            self.set_config("model", &model);
         }
         if effort.len() != 0 {
             self.set_config("effort", &effort);
+            self.model.settings.values.effort = effort.copy();
         }
         self.model.settings.values.model = model.copy();
         self.model.settings.values.efforts = tui_chrome::default_efforts_for(&model);
@@ -10832,6 +10887,7 @@ pub struct RunOptions {
     pub alt_screen: bool,
     pub pairing: tui_widgets::PairingView,
     pub offline_reason: u8[],
+    pub wait_local: bool,
     // A slash command to run once the TUI is up (`borg login` opens `/login`).
     pub slash: u8[]
 }
@@ -11515,7 +11571,12 @@ pub fn run(opts: RunOptions) -> i32 {
     // Drafts live beside the client cache: `<data dir>/drafts/`.
     db := default_db();
     match fs::path(&db).parent() {
-        Some(p) => { app.draft_dir = fs::join(&p.to_bytes(), "drafts").to_bytes(); },
+        Some(p) => {
+            app.draft_dir = fs::join(&p.to_bytes(), "drafts").to_bytes();
+            if (opts.target.kind == .Local) && (opts.target.socket_path == borgd_socket()) {
+                app.local_catalog_path = fs::join(&p.to_bytes(), "borgd/model_catalog_cache.json").to_bytes();
+            }
+        },
         None => {}
     }
     mut link := Link::new(opts.client, opts.target, &opts.ca_file);
@@ -11547,7 +11608,7 @@ pub fn run(opts: RunOptions) -> i32 {
         }
         unsafe {
             ffi_client::borg_client_set_route(opts.client, link.route_id(), 1);
-            ffi_client::borg_client_start(opts.client, net_tunnel::wall_ms());
+            if !opts.wait_local { ffi_client::borg_client_start(opts.client, net_tunnel::wall_ms()); }
         }
     }
     app.seed_composer_history();
@@ -11575,6 +11636,9 @@ pub fn run(opts: RunOptions) -> i32 {
     sync_tty_exit_cleanup(&exit_seq, &app, &mut last_resume_sid, &mut cleanup_armed);
     mut input := u8[0; 65536];
     mut last_draw_ns: u64 = 0;
+    // Avoid failing the first dial (and losing CLI prompt auto-send) during a cold boot.
+    mut waiting := opts.wait_local && (opts.client != 0);
+    boot_deadline := app.now_ms + 10000;
     while !app.quit {
         if app.pending_editor.len() != 0 {
             ed_path := app.pending_editor.copy();
@@ -11625,6 +11689,10 @@ pub fn run(opts: RunOptions) -> i32 {
         now_ns := mono_ns();
         now := now_ns / 1000000;
         wnow := net_tunnel::wall_ms();
+        if waiting && ((now >= boot_deadline) || socket_alive(&link.target.socket_path)) {
+            waiting = false;
+            unsafe { ffi_client::borg_client_start(opts.client, wnow); }
+        }
         app.tick(now);
         link.pump(&mut app, wnow);
         sync_tty_exit_cleanup(&exit_seq, &app, &mut last_resume_sid, &mut cleanup_armed);
@@ -11662,6 +11730,7 @@ pub fn run(opts: RunOptions) -> i32 {
                 timeout = min_timeout(timeout, defer_ms);
             }
         }
+        if waiting { timeout = min_timeout(timeout, 16); }
         if link.has_pending() {
             timeout = 0;
         }

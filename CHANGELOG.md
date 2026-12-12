@@ -5,6 +5,11 @@ Git comparison.
 
 ## Unreleased (since 0.25.12)
 
+- **Choose model** is clickable on the first terminal frame, even while
+  borgd is starting. Pick from built-ins and the local cached catalog or use
+  `/model NAME`. Borg keeps the selection through connection and applies it
+  before the first prompt. Live model lists no longer reset the highlighted row.
+
 - `just install` now lets borgd switch binaries when idle instead of
   disconnecting clients and interrupting running turns. Use `borgd handoff`
   only if you intend to force a restart.

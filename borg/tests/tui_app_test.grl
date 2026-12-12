@@ -1522,6 +1522,16 @@ fn rpc_client(st: &mut Stats) {
     mut link := tui_app::ClientEvent::new(ffi_client::BorgEventType::LinkState.u32());
     link.state = ffi_client::BorgLinkState::Online.u32();
     off.ingest(&link);
+    mut launch := tui_app::AppController::new(100, 30);
+    launch.ingest(&link);
+    frame(&mut launch, 1000);
+    model := pill(&launch, .Model) ?? panic("missing launch model picker");
+    click(&mut launch, model.x + 1, model.y.u64());
+    type_str(&mut launch, "gpt-6.3-astra\r");
+    check(st, "startup pick works before Welcome", (launch.model.header.model == "gpt-6.3-astra") && (launch.outbox.len() == 0));
+    welcome(&mut launch);
+    cs_launch := calls(&launch);
+    check(st, "the choice reaches borgd before defaults load", (cs_launch.len() == 2) && (cs_launch[0].method == "settings.set") && (param(&launch, "settings.set", "value") == "gpt-6.3-astra") && (cs_launch[1].method == "settings.get"));
     off.state.composer.paste_chip("one\ntwo".bytes().copy(), 2);
     off.state.composer.image_chip(u8[1, 2, 3]);
     draft := off.state.composer.text.copy();

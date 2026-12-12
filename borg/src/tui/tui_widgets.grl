@@ -2925,6 +2925,9 @@ pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInp
     }
     i.spinner_frame = s.pulse.frame;
     i.model = if m.header.model.len() != 0 { m.header.model.copy() } else { v.model.copy() };
+    if i.model.len() == 0 {
+        i.model = "Choose model".bytes().copy();
+    }
     i.effort = v.effort.copy();
     i.fast = v.fast || v.ultrafast;
     i.fast_label = (if v.ultrafast { "ultrafast" } else { "fast" }).bytes().copy();
