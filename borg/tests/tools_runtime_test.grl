@@ -607,7 +607,7 @@ fn schema_tool(name: &str, desc: &str, schema: &str) -> rt_context::ToolSchema {
 // The model-facing runtime_exec surface: schema, argument policy, capability catalog served to
 // `borg.tools(...)`, and JavaScript/TypeScript cells on the Bun worker sharing the host bridge.
 fn runtime_exec_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext, ws: &string) {
-    tool := tool_codemode::runtime_exec_tool(true);
+    tool := tool_codemode::runtime_exec_tool();
     schema := json::parse(tool.input_schema_json.bytes()) ?? json::Value::Null;
     props := schema.get(b"properties") ?? &json::Value::Null;
     check(
@@ -616,11 +616,6 @@ fn runtime_exec_tests(t: &mut Tally, ctx: &tool_builtins::ToolContext, ws: &stri
             && props.get(b"blocking").is_some() && props.get(b"async").is_some()
             && props.get(b"say").is_some() && props.get(b"runtime").is_some(),
         f"runtime_exec schema carries code/runtime/action/blocking/async/say: {tool.input_schema_json}"
-    );
-    check(
-        t,
-        !contains(tool_codemode::runtime_exec_tool(false).input_schema_json.bytes(), b"\"say\""),
-        "say is only added on request"
     );
     a1 := tool_codemode::parse_runtime_exec(&(json::parse(b"{\"code\":\"1\",\"blocking\":true,\"async\":true}") ?? json::Value::Null));
     a2 := tool_codemode::parse_runtime_exec(&(json::parse(b"{\"code\":\"1\",\"runtime\":\"ruby\"}") ?? json::Value::Null));

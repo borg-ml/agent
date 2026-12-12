@@ -187,7 +187,7 @@ Body builder (`prov_anthropic.grl`):
 * Cache markers (cache policy `Ephemeral`; `cache_control:{type:"ephemeral"}`, plus `ttl:"1h"` on the subscription route): the system block, **only the last tool**, the last cacheable block (`text`, `tool_result`, `image`, `tool_use`, `compaction`) of the last message that has one, and with ≥ 5 wire messages the preceding user turn — at most 4 markers.
 * Tool results → `user` turn `{type:"tool_result",tool_use_id,content[,is_error]}`; consecutive same-role turns are merged (API requires alternation).
 * Native assistant replay: signed `thinking`, `redacted_thinking`, `fallback` and `compaction` blocks are replayed; unsigned thinking, empty redacted thinking and `tool_use` blocks whose id has no answered call are dropped.
-* Thinking: mode `Adaptive` ⇒ `thinking:{type:"adaptive",display:"summarized"}`; mode `Budget` (non-adaptive Claude, 4096) ⇒ `thinking:{type:"enabled",budget_tokens,display:"summarized"}`, budget clamped below `max_tokens`; `output_config:{effort}` when the model has an effort ladder; effort `none|off|minimal` ⇒ `thinking:{type:"disabled"}`.
+* Thinking: mode `Adaptive` ⇒ `thinking:{type:"adaptive",display:"summarized"}`; mode `Budget` (non-adaptive Claude, 4096) ⇒ `thinking:{type:"enabled",budget_tokens,display:"summarized"}`, budget clamped below `max_tokens`; `output_config:{effort}` when the model has an effort ladder; effort `none|off|minimal` ⇒ `thinking:{type:"disabled"}`. No `display` value returns the text a model writes before a tool call when the server turns it into a progress-update (`narration`) block: `omitted` leaves it empty, `summarized` and the `updates` beta return a summary; the original exists only in the signature.
 
 ### 1.6 Anthropic Messages SSE — exact assembly rules (`prov_anthropic::Stream`)
 
@@ -198,7 +198,7 @@ Framing (`prov_types::SseFeed`): lines split on `\n` (CR stripped), a blank line
 | `message_start` | exactly once; `message` must be object; one placeholder block per `message.content` element |
 | `content_block_start` | `index` MUST equal current `blocks.len()` (< 16 384); push `content_block`; mark open. `tool_use` ⇒ "tool call started" |
 | `content_block_delta` | only for open index. `text_delta.text`→`text`, `thinking_delta.thinking`→`thinking`, `signature_delta.signature`→`signature` (string append); `input_json_delta.partial_json` appended to a per-index buffer (block must be `tool_use`); `citations_delta` ignored; anything else ⇒ protocol error |
-| `content_block_stop` | close; parse the JSON buffer (empty ⇒ `{}`) ⇒ `input` (parse failure ⇒ error); `tool_use` MUST have `id`,`name`, object `input` ⇒ "tool call done"; `thinking` ⇒ "thinking block done" with its text and signature, flagged `narration` when the signature (base64 protobuf) carries the tag `narration` at field 2.1.8: the server's rewrite of prose written for the user, which borgd shows as an assistant message and replays unchanged |
+| `content_block_stop` | close; parse the JSON buffer (empty ⇒ `{}`) ⇒ `input` (parse failure ⇒ error); `tool_use` MUST have `id`,`name`, object `input` ⇒ "tool call done"; `thinking` ⇒ "thinking block done" with its text and signature, flagged `narration` when the signature (base64 protobuf) carries the tag `narration` at field 2.1.8: the server's rewrite of prose written for the user, which borgd shows as an assistant message, quotes to the model on the step's last tool result (`user_saw_summary`) and replays unchanged |
 | `message_delta` | `delta.stop_reason`; `usage` fields overwrite the running totals |
 | `message_stop` | finished; any later non-`ping` event is an error |
 | `ping` | ignored |
@@ -386,7 +386,7 @@ Turn loop:
 ### 4.3 Borg MCP server exposed to agent CLIs (`borg __agent-mcp`)
 
 * Spawned as MCP server `borg_agent` = `{command: <borg exe>, args:["__agent-mcp"], env}`; the exe is `BORG_AGENT_MCP_BIN`, else `borg` next to borgd, else `borg` on `PATH`. Env: `BORG_AGENT_MCP_SOCKET` (borgd socket), `BORG_AGENT_MCP_SESSION`. Omitted when the socket, session or binary is missing.
-* Tools: borgd's `agent_mcp.tools` — `runtime_exec` plus `send_user_message`; the CLI names them `mcp__borg_agent__<tool>`.
+* Tools: borgd's `agent_mcp.tools` — `runtime_exec` (with `say`, as on every provider) plus `send_user_message`; the CLI names them `mcp__borg_agent__<tool>`.
 * MCP stdio framing: NDJSON JSON-RPC, protocol `2024-11-05` (`initialize` answers it for any requested version). Methods: `initialize, ping, tools/list, tools/call, resources/list (empty), resources/templates/list (empty)`; others (incl. `server/discover`) ⇒ `-32601`; tool failure ⇒ `-32000` after `initialize`, else `isError:true`; `notifications/cancelled` does not abort the in-flight call.
 * `tools/call` result: `{"content":[{"type":"text","text":<JSON>}, …lifted images],"isError":false,"structuredContent":<object only>}`; `action` argument is stripped first.
 * Host bridge: per call one connection to the borgd socket, JSON-RPC `agent_mcp.call` `{session_id,name,arguments}` (120 s), one reply line: `result {content,is_error,images}` or `error` ⇒ failure.

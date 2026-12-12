@@ -5,6 +5,17 @@ Git comparison.
 
 ## Unreleased (since 0.25.11)
 
+- Everything an agent writes for you mid-turn reaches you word for word, on
+  every provider. Claude's API often returns the text a model writes before a
+  tool call only as a short server-written summary, and no request option
+  returns the original. Agents are now told to send replies, answers,
+  progress updates and questions with `send_user_message` or the `say` field of
+  `runtime_exec` (now offered on every provider, not only Claude), keeping
+  plain text for a turn's final message; the "Progress update due" reminder
+  asks for the same. When a summary still stands in for an agent's text, the
+  agent is told what you saw and asked to resend anything you need word for
+  word. A `say` or `send_user_message` that repeats the message right above it
+  shows once, and both now count as progress updates.
 - What Claude writes to you before a tool call always shows as a full message.
   Claude's server returns some of these replies only as a rewritten note inside
   a signed thinking block, and the transcript showed that note as a collapsed,

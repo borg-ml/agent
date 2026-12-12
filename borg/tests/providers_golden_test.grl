@@ -1300,6 +1300,15 @@ fn pre_tool_text_suite(t: &mut Suite) {
             + "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":4}}}\n\n").bytes(), 9);
     t.eq(&pre_tool_order(&responses), "text Checking the workspace.;tool;", "responses: commentary before a function_call is text, ahead of the call");
 
+    t.eq(&pre_tool_order(&run_anthropic(&t.read("anthropic/stream_tools.sse"), 7)), "text I'll ;text inspect ;text both ;text locations.;tool;tool;", "anthropic: a text block before tool_use is text, ahead of the calls");
+
+    chat := run_chat((
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Listing the files.\"},\"finish_reason\":null}]}\n\n".text()
+            + "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}]},\"finish_reason\":null}]}\n\n"
+            + "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            + "data: [DONE]\n\n").bytes(), 9);
+    t.eq(&pre_tool_order(&chat), "text Listing the files.;tool;", "chat: content before tool_calls is text, ahead of the call");
+
     mut acp := prov_acp::AcpClient::new(prov_acp::antigravity());
     acp.session_id = "s1".text();
     mut acp_events := prov_acp::AcpEvent[];

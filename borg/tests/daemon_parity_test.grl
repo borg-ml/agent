@@ -372,8 +372,8 @@ fn test_narration(t: &mut Tally, mock: &str) {
             }
         }
     }
-    want := "thinking[Weighing the plan.\n\n]message[Two options:\n\n1. Read the plan\n2. Report back\n\nReading the plan now.]tool[get_plan]message[The plan is empty, so I am wrapping up.\n\n]message[Done.]";
-    check(t, order == want, f"narration: shown in full as messages in step order, reasoning alone stays Thinking ({order})");
+    want := "thinking[Weighing the plan.\n\n]message[Two options:\n\n1. Read the plan\n2. Report back\n\nReading the plan now.]tool[get_plan]message[The plan is empty; checking the goal.]tool[get_goal]message[The goal is unset, so I am wrapping up.\n\n]message[Done.]";
+    check(t, order == want, f"narration: narration and text before a call are shown in full as messages in step order, once each, reasoning alone stays Thinking ({order})");
     all := seen(mock);
     mut turns := json::Value[];
     for k in all.len() {
@@ -381,8 +381,11 @@ fn test_narration(t: &mut Tally, mock: &str) {
             turns.push(body_of(&all[k]));
         }
     }
-    check(t, turns.len() == 2, f"narration: two Messages requests ({turns.len()})");
-    if turns.len() == 2 {
+    check(t, turns.len() == 3, f"narration: three Messages requests ({turns.len()})");
+    if turns.len() == 3 {
+        sys := json::to_text(&sub(&turns[0], b"system"));
+        tools := json::to_text(&sub(&turns[0], b"tools"));
+        check(t, contains(sys.bytes(), b"with `send_user_message` or a `runtime_exec` call's `say` field") && contains(tools.bytes(), b"\"say\""), "narration: the model is told to send user text with send_user_message or say, and runtime_exec offers say");
         mut replayed := "".to_string();
         msgs_v := sub(&turns[1], b"messages");
         if let Some(msgs) = msgs_v.as_array() {
@@ -393,6 +396,17 @@ fn test_narration(t: &mut Tally, mock: &str) {
             }
         }
         check(t, contains(replayed.bytes(), b"CAQSIQoRCBQYAjgBQgluYXJyYXRpb24SDLUexWYLtKlbA/2Pzg==") && contains(replayed.bytes(), b"Reading the plan now.") && !contains(replayed.bytes(), b"\"type\":\"text\""), f"narration: replayed to Claude as the signed thinking block, with no text copy ({replayed})");
+        mut results := string[];
+        for turn in &turns {
+            msgs := sub(turn, b"messages");
+            if let Some(last) = msgs.at(msgs.len() - 1) {
+                results.push(json::to_text(last));
+            }
+        }
+        after_narration := if results.len() == 3 { results[1].bytes().text() } else { "".to_string() };
+        after_text := if results.len() == 3 { results[2].bytes().text() } else { "".to_string() };
+        check(t, contains(after_narration.bytes(), b"did not reach the user as you wrote it") && contains(after_narration.bytes(), b"Reading the plan now."), f"narration: the call's result tells the model the user saw only the summary, and quotes it ({after_narration})");
+        check(t, !contains(after_text.bytes(), b"did not reach the user"), f"narration: plain text before a call adds no note ({after_text})");
     }
     d.shutdown();
     rm_rf(root.bytes());
@@ -1344,14 +1358,15 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(400, {'error': 'unexpected reset payload'})
         if self.path.startswith('/v1/messages') and 'NARRATION_PROBE' in raw:
             body = json.loads(raw)
-            last = body['messages'][-1].get('content')
-            answered = isinstance(last, list) and any(isinstance(b, dict) and b.get('type') == 'tool_result' for b in last)
+            answered = sum(1 for m in body['messages'] if isinstance(m.get('content'), list) for b in m['content'] if isinstance(b, dict) and b.get('type') == 'tool_result')
             tsig = 'CAQSIAoQCBQYAjgBQgh0aGlua2luZxIMtR7FZgu0qVsD/Y/O'
             nsig = 'CAQSIQoRCBQYAjgBQgluYXJyYXRpb24SDLUexWYLtKlbA/2Pzg=='
-            if answered:
-                blocks, stop = [('thinking', 'The plan is empty, so I am wrapping up.\\n\\n', nsig), ('text', 'Done.')], 'end_turn'
+            if answered == 0:
+                blocks, stop = [('thinking', 'Weighing the plan.\\n\\n', tsig), ('thinking', 'Two options:\\n\\n1. Read the plan\\n2. Report back\\n\\nReading the plan now.', nsig), ('tool_use', 'toolu_np1', 'get_plan', '{}')], 'tool_use'
+            elif answered == 1:
+                blocks, stop = [('text', 'The plan is empty; checking the goal.'), ('tool_use', 'toolu_np2', 'send_user_message', json.dumps({'message': 'The plan is empty; checking the goal.'})), ('tool_use', 'toolu_np3', 'get_goal', '{}')], 'tool_use'
             else:
-                blocks, stop = [('thinking', 'Weighing the plan.\\n\\n', tsig), ('thinking', 'Two options:\\n\\n1. Read the plan\\n2. Report back\\n\\nReading the plan now.', nsig), ('tool_use', 'toolu_np1', 'get_plan')], 'tool_use'
+                blocks, stop = [('thinking', 'The goal is unset, so I am wrapping up.\\n\\n', nsig), ('text', 'Done.')], 'end_turn'
             ev = [('message_start', {'type': 'message_start', 'message': {'id': 'msg_n', 'type': 'message', 'role': 'assistant', 'model': body.get('model'), 'content': [], 'stop_reason': None, 'stop_sequence': None, 'usage': {'input_tokens': 200, 'output_tokens': 1}}})]
             for i, b in enumerate(blocks):
                 if b[0] == 'thinking':
@@ -1363,7 +1378,7 @@ class H(http.server.BaseHTTPRequestHandler):
                            ('content_block_delta', {'type': 'content_block_delta', 'index': i, 'delta': {'type': 'text_delta', 'text': b[1]}})]
                 else:
                     ev += [('content_block_start', {'type': 'content_block_start', 'index': i, 'content_block': {'type': 'tool_use', 'id': b[1], 'name': b[2], 'input': {}}}),
-                           ('content_block_delta', {'type': 'content_block_delta', 'index': i, 'delta': {'type': 'input_json_delta', 'partial_json': '{}'}})]
+                           ('content_block_delta', {'type': 'content_block_delta', 'index': i, 'delta': {'type': 'input_json_delta', 'partial_json': b[3]}})]
                 ev.append(('content_block_stop', {'type': 'content_block_stop', 'index': i}))
             ev += [('message_delta', {'type': 'message_delta', 'delta': {'stop_reason': stop, 'stop_sequence': None}, 'usage': {'output_tokens': 5}}),
                    ('message_stop', {'type': 'message_stop'})]
