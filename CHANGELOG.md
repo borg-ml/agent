@@ -5,6 +5,10 @@ Git comparison.
 
 ## Unreleased (since 0.25.12)
 
+- `just install` now lets borgd switch binaries when idle instead of
+  disconnecting clients and interrupting running turns. Use `borgd handoff`
+  only if you intend to force a restart.
+
 ## 0.25.12 (2026-12-12)
 
 - A message you send while the agent is compacting its context (or that has to

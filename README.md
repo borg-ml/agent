@@ -40,7 +40,7 @@ upgrades when idle.
 # Build all 4 release binaries (`borg`, `borgd`, `borg-relay`, `borg-capture`)
 just bins
 
-# Install Borg + `borg-display` into ~/.local/bin
+# Install Borg + `borg-display` into ~/.local/bin (borgd upgrades when idle)
 just install
 
 # Run Grail test suites (dev and --release)

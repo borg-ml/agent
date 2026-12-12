@@ -211,11 +211,6 @@ case "$cmd" in
         echo "Installed $pydir/$py"
       fi
     done
-    # Move a running local daemon onto the borgd just installed (interrupts running turns). An
-    # explicit prefix (a release staging directory) is not what the local daemon runs.
-    if [ "$prefix" = "$HOME/.local" ] && [ -x "$bindir/borgd" ]; then
-      "$bindir/borgd" handoff || true
-    fi
     ;;
   *)
     echo "Usage: $0 {which|check|build|run|test-one FILE|test [FILTER]|bins [--release]|install [--release] [PREFIX]}" >&2
