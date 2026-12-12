@@ -69,7 +69,7 @@ use rt_durable::DurableStore;
 extern "C" lib "c" as "getuid" fn c_getuid() -> u32;
 extern "C" lib "c" as "gethostname" fn c_gethostname(buf: &mut [u8]) -> i32;
 
-pub const VERSION: string = "0.25.12";
+pub const VERSION: string = "0.25.13";
 pub const HEARTBEAT_MS: u64 = 15000;
 pub const INITIAL_CREDIT: u64 = 4194304;
 pub const APPROVAL_TTL_MS: u64 = 120000;

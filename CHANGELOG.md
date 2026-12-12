@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.25.12)
+## Unreleased (since 0.25.13)
+
+## 0.25.13 (2026-12-12)
 
 - `borgd` starts faster with large session archives by loading conversation
   history when a session needs it, rather than replaying every chat at startup.
