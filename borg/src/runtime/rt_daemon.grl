@@ -16249,6 +16249,9 @@ impl Daemon {
         if self.direct_port() > 0 {
             parts.push(f"direct :{self.direct_port()}");
         }
+        if (self.cfg.relay_url.len() == 0) && (self.direct_port() == 0) {
+            parts.push("off: borgd runs without --relay or --listen, so paired devices cannot connect".to_string());
+        }
         parts.push(f"{self.devices.len()} paired device(s)");
         if total > 0 {
             parts.push(f"{online}/{total} peer host(s) online");

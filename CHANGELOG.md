@@ -16,6 +16,9 @@ Git comparison.
   1568 px / 1.15 MP input (a PNG for translucent images), typically 5–10×
   smaller, and send the same bytes every time so the prompt cache still hits.
   The transcript keeps the full-resolution original.
+- `borg remote status` says remote access is off when borgd runs without
+  `--relay` or `--listen`, instead of listing paired devices that cannot
+  connect.
 - Agents can find the sessions you have open: `list_instances` takes
   `attached: true` to list only sessions open in a window, its `query` also
   matches session titles and working directories, and a conversation that

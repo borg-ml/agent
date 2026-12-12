@@ -28,7 +28,8 @@ other computer. To make another borgd a peer host for cross-host agent
 messaging, run `borg remote enroll <uri> --name "My laptop"` there instead.
 
 `borg remote status` prints the host ID, the relay and whether it is online,
-the direct port, and the number of paired devices and peers.
+the direct port, and the number of paired devices and peers; it says remote
+access is off when borgd has neither a relay nor a listener.
 `borg remote peers` lists the peer hosts and their instances.
 
 ## Paired devices
