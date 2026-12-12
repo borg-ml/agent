@@ -167,10 +167,20 @@ static BOOL CALLBACK tty_register_atexit(PINIT_ONCE o, PVOID p, PVOID *c) {
     return TRUE;
 }
 
+/* Grail passes Unix standard stream numbers as well as native BorgFd handles. */
+static HANDLE tty_handle(BorgFd fd) {
+    switch (fd) {
+    case 0: return GetStdHandle(STD_INPUT_HANDLE);
+    case 1: return GetStdHandle(STD_OUTPUT_HANDLE);
+    case 2: return GetStdHandle(STD_ERROR_HANDLE);
+    default: return H(fd);
+    }
+}
+
 int borg_tty_enter_raw(BorgFd fd, BorgTty **out_handle) {
     if (!out_handle) return -EINVAL;
     *out_handle = NULL;
-    HANDLE in = fd == BORG_FD_INVALID ? GetStdHandle(STD_INPUT_HANDLE) : H(fd);
+    HANDLE in = fd == BORG_FD_INVALID ? GetStdHandle(STD_INPUT_HANDLE) : tty_handle(fd);
     DWORD in_mode, out_mode = 0;
     if (!in || in == INVALID_HANDLE_VALUE || !GetConsoleMode(in, &in_mode)) return -ENOTTY;
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -248,7 +258,7 @@ static HANDLE console_out(HANDLE h, int *owned) {
 int borg_tty_size(BorgFd fd, uint32_t *out_cols, uint32_t *out_rows, uint32_t *out_px_w,
                   uint32_t *out_px_h) {
     int owned;
-    HANDLE h = console_out(H(fd), &owned);
+    HANDLE h = console_out(tty_handle(fd), &owned);
     if (!h) return -ENOTTY;
     CONSOLE_SCREEN_BUFFER_INFO ci;
     int rc = 0;
@@ -353,11 +363,11 @@ static int write_handle_all(HANDLE h, const void *buf, size_t len) {
     return rc;
 }
 
-int borg_tty_write_all(BorgFd fd, const void *buf, size_t len) { return write_handle_all(H(fd), buf, len); }
+int borg_tty_write_all(BorgFd fd, const void *buf, size_t len) { return write_handle_all(tty_handle(fd), buf, len); }
 
 int borg_tty_is_tty(BorgFd fd) {
     DWORD m;
-    return fd != BORG_FD_INVALID && GetConsoleMode(H(fd), &m) ? 1 : 0;
+    return fd != BORG_FD_INVALID && GetConsoleMode(tty_handle(fd), &m) ? 1 : 0;
 }
 
 /* --------------------------------------------------------------- process */
@@ -637,17 +647,19 @@ static volatile LONG g_pipe_counter;
 static int make_pipe(int child_reads, HANDLE *parent, HANDLE *child) {
     wchar_t name[128];
     uint64_t r;
-    borg_csprng(&r, sizeof r);
+    int rc = borg_csprng(&r, sizeof r);
+    if (rc) return rc;
     swprintf(name, 128, L"\\\\.\\pipe\\borg-sys-%lu-%ld-%016llx", GetCurrentProcessId(),
              InterlockedIncrement(&g_pipe_counter), (unsigned long long)r);
-    DWORD dir = child_reads ? PIPE_ACCESS_OUTBOUND : PIPE_ACCESS_INBOUND;
-    HANDLE p = CreateNamedPipeW(name, dir | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+    /* SetNamedPipeHandleState needs FILE_WRITE_ATTRIBUTES, even on stdout
+     * and stderr. Only the parent needs duplex access; keep the inherited
+     * end synchronous and one-way. */
+    HANDLE p = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
                                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1,
                                 65536, 65536, 0, NULL);
     if (p == INVALID_HANDLE_VALUE) return last_err();
     SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
-    HANDLE c = CreateFileW(name, child_reads ? GENERIC_READ : GENERIC_WRITE, 0, &sa, OPEN_EXISTING,
-                           child_reads ? FILE_WRITE_ATTRIBUTES : FILE_READ_ATTRIBUTES, NULL);
+    HANDLE c = CreateFileW(name, child_reads ? GENERIC_READ : GENERIC_WRITE, 0, &sa, OPEN_EXISTING, 0, NULL);
     if (c == INVALID_HANDLE_VALUE) {
         int e = last_err();
         CloseHandle(p);
@@ -803,14 +815,26 @@ out:
 }
 
 /* ------------------------------------------------------------------- ipc */
-typedef struct {
-    HANDLE pipe;
+typedef struct Listener {
+    struct Listener *next;
+    HANDLE pipe, spare;
     HANDLE event;
     OVERLAPPED ov;
     int pending;
     wchar_t *name;
     PSECURITY_DESCRIPTOR sd;
 } Listener;
+
+/* The daemon polls the listener itself as an i32. Return its waitable event
+ * HANDLE, not a pointer to the private OVERLAPPED state. */
+static SRWLOCK listeners_lock = SRWLOCK_INIT;
+static Listener *listeners;
+
+static Listener **listener_slot(BorgFd fd) {
+    Listener **slot = &listeners;
+    while (*slot && (*slot)->event != H(fd)) slot = &(*slot)->next;
+    return slot;
+}
 
 static int user_sid(HANDLE token, TOKEN_USER **out) { /* *out: malloc'd */
     DWORD n = 0;
@@ -859,19 +883,32 @@ static wchar_t *pipe_name(const char *path) {
     if (!strncmp(path, "\\\\.\\pipe\\", 9)) return wide(path);
     wchar_t *w = wide(path);
     if (!w) return NULL;
-    for (wchar_t *p = w; *p; p++)
-        if (*p == L'\\' || *p == L'/' || *p == L':') *p = L'_';
-    wchar_t *n = wcat(L"\\\\.\\pipe\\", w);
+    /* Keep simple pipe names intact. Filesystem paths may exceed the pipe
+     * limit, and replacing separators with '_' aliases distinct endpoints. */
+    wchar_t name[40];
+    const wchar_t *suffix = w;
+    if (wcspbrk(w, L"\\/:") || wcslen(w) > 247) {
+        for (wchar_t *p = w; *p; p++) if (*p == L'/') *p = L'\\';
+        uint64_t h = fnv1a64(w, wcslen(w) * sizeof *w);
+        swprintf(name, 40, L"borg-path-%016llx", (unsigned long long)h);
+        suffix = name;
+    }
+    wchar_t *n = wcat(L"\\\\.\\pipe\\", suffix);
     free(w);
     return n;
 }
 
-static int listener_instance(Listener *l, int first) {
+static HANDLE listener_pipe(Listener *l, int first) {
     SECURITY_ATTRIBUTES sa = {sizeof sa, l->sd, FALSE};
-    l->pipe = CreateNamedPipeW(l->name,
-                               PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
-                               PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                               PIPE_UNLIMITED_INSTANCES, 65536, 65536, 0, &sa);
+    return CreateNamedPipeW(l->name,
+                            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
+                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                            PIPE_UNLIMITED_INSTANCES, 65536, 65536, 0, &sa);
+}
+
+static int listener_instance(Listener *l, int first) {
+    l->pipe = l->spare ? l->spare : listener_pipe(l, first);
+    l->spare = NULL;
     if (l->pipe == INVALID_HANDLE_VALUE) {
         l->pipe = NULL;
         DWORD e = GetLastError();
@@ -880,17 +917,35 @@ static int listener_instance(Listener *l, int first) {
     memset(&l->ov, 0, sizeof l->ov);
     l->ov.hEvent = l->event;
     ResetEvent(l->event);
-    if (ConnectNamedPipe(l->pipe, &l->ov)) { SetEvent(l->event); l->pending = 0; return 0; }
-    DWORD e = GetLastError();
-    if (e == ERROR_IO_PENDING) { l->pending = 1; return 0; }
-    if (e == ERROR_PIPE_CONNECTED) { SetEvent(l->event); l->pending = 0; return 0; }
-    CloseHandle(l->pipe);
-    l->pipe = NULL;
-    return werr(e);
+    DWORD e = ConnectNamedPipe(l->pipe, &l->ov) ? ERROR_PIPE_CONNECTED : GetLastError();
+    l->pending = e == ERROR_IO_PENDING;
+    if (e == ERROR_PIPE_CONNECTED || e == ERROR_NO_DATA) {
+        /* A client may have already closed. Keep the listener ready so
+         * accept can reject the stale peer and advance to the next pipe. */
+        SetEvent(l->event);
+    } else if (!l->pending) {
+        CloseHandle(l->pipe);
+        l->pipe = NULL;
+        return werr(e);
+    }
+    /* A status probe can connect and immediately issue a separate RPC before
+     * the daemon wakes. A second instance can take it without blocking the
+     * client; ConnectNamedPipe reports ERROR_PIPE_CONNECTED on promotion. */
+    l->spare = listener_pipe(l, 0);
+    if (l->spare == INVALID_HANDLE_VALUE) l->spare = NULL;
+    return 0;
 }
 
 static void listener_free(Listener *l) {
-    if (l->pipe) { CancelIoEx(l->pipe, &l->ov); CloseHandle(l->pipe); }
+    if (l->spare) CloseHandle(l->spare);
+    if (l->pipe) {
+        if (l->pending) {
+            DWORD n;
+            CancelIoEx(l->pipe, &l->ov);
+            GetOverlappedResult(l->pipe, &l->ov, &n, TRUE);
+        }
+        CloseHandle(l->pipe);
+    }
     if (l->event) CloseHandle(l->event);
     if (l->sd) LocalFree(l->sd);
     free(l->name);
@@ -921,7 +976,11 @@ int borg_ipc_listen(const char *path, BorgFd *out_fd) {
     if ((rc = listener_instance(l, 1))) goto fail;
     LocalFree(sid);
     free(me);
-    *out_fd = FDH(l);
+    AcquireSRWLockExclusive(&listeners_lock);
+    l->next = listeners;
+    listeners = l;
+    *out_fd = FDH(l->event);
+    ReleaseSRWLockExclusive(&listeners_lock);
     return 0;
 fail:
     if (sid) LocalFree(sid);
@@ -930,10 +989,8 @@ fail:
     return rc;
 }
 
-int borg_ipc_accept(BorgFd listen_fd, BorgFd *out_client_fd, uint32_t *out_peer_uid,
-                    uint32_t *out_peer_pid) {
-    Listener *l = (Listener *)(intptr_t)listen_fd;
-    if (!l || !out_client_fd) return -EINVAL;
+static int listener_accept(Listener *l, BorgFd *out_client_fd, uint32_t *out_peer_uid,
+                           uint32_t *out_peer_pid) {
     if (!l->pipe) {
         int rc = listener_instance(l, 0);
         if (rc) return rc;
@@ -969,16 +1026,33 @@ int borg_ipc_accept(BorgFd listen_fd, BorgFd *out_client_fd, uint32_t *out_peer_
     return 0;
 }
 
+int borg_ipc_accept(BorgFd listen_fd, BorgFd *out_client_fd, uint32_t *out_peer_uid,
+                    uint32_t *out_peer_pid) {
+    if (!out_client_fd) return -EINVAL;
+    AcquireSRWLockExclusive(&listeners_lock);
+    Listener *l = *listener_slot(listen_fd);
+    int rc = l ? listener_accept(l, out_client_fd, out_peer_uid, out_peer_pid) : -EBADF;
+    ReleaseSRWLockExclusive(&listeners_lock);
+    return rc;
+}
+
 int borg_ipc_accept_wait_handle(BorgFd listen_fd, BorgFd *out_handle) {
-    Listener *l = (Listener *)(intptr_t)listen_fd;
-    if (!l || !out_handle) return -EINVAL;
-    *out_handle = FDH(l->event);
+    if (!out_handle) return -EINVAL;
+    AcquireSRWLockShared(&listeners_lock);
+    int valid = *listener_slot(listen_fd) != NULL;
+    ReleaseSRWLockShared(&listeners_lock);
+    if (!valid) return -EBADF;
+    *out_handle = listen_fd;
     return 0;
 }
 
 int borg_ipc_close_listener(BorgFd listen_fd) {
-    Listener *l = (Listener *)(intptr_t)listen_fd;
-    if (!l) return -EINVAL;
+    AcquireSRWLockExclusive(&listeners_lock);
+    Listener **slot = listener_slot(listen_fd);
+    Listener *l = *slot;
+    if (l) *slot = l->next;
+    ReleaseSRWLockExclusive(&listeners_lock);
+    if (!l) return -EBADF;
     listener_free(l);
     return 0;
 }
@@ -987,18 +1061,12 @@ int borg_ipc_connect(const char *path, BorgFd *out_fd) {
     if (!out_fd) return -EINVAL;
     wchar_t *name = pipe_name(path);
     if (!name) return -EINVAL;
-    HANDLE h;
-    int rc = 0;
-    for (int tries = 0;; tries++) {
-        h = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
-                        FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
-        if (h != INVALID_HANDLE_VALUE) break;
-        DWORD e = GetLastError();
-        if (e != ERROR_PIPE_BUSY || tries >= 50) { rc = werr(e); break; }
-        WaitNamedPipeW(name, 100);
-    }
+    /* A busy listener is live. Let the TUI retry on its own deadline. */
+    HANDLE h = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                           FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
+    DWORD e = GetLastError();
     free(name);
-    if (rc) return rc;
+    if (h == INVALID_HANDLE_VALUE) return e == ERROR_PIPE_BUSY ? -EAGAIN : werr(e);
     /* Refuse a server squatting on the name under another account. */
     ULONG spid = 0;
     int same = GetNamedPipeServerProcessId(h, &spid) ? same_user(spid, NULL) : last_err();
