@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+media=$(dirname "$0")/../native/borg_media
+if [ ! -x "$media/build/borg-transcribe" ]; then
+    "$media/build.sh" >&2
+fi
+exec "$media/build/borg-transcribe" "$@"

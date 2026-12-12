@@ -2368,6 +2368,44 @@ static int transcribe_via_cli_fallback(const borg_dict_runtime *rt, const uint8_
     return rc;
 }
 
+static int vulkan_busy(void)
+{
+#ifdef __linux__
+    /* Only delay a hot first reading; a brief spike need not divert dictation. */
+    for (int i = 128; i < 136; i++) {
+        char path[80];
+        snprintf(path, sizeof path, "/sys/class/drm/renderD%d/device/gpu_busy_percent", i);
+        for (int sample = 0; sample < 2; sample++) {
+            FILE *f = fopen(path, "r");
+            if (!f)
+                break;
+            int load;
+            int hot = fscanf(f, "%d", &load) == 1 && load >= 90 && load <= 100;
+            fclose(f);
+            if (!hot)
+                break;
+            if (sample)
+                return 1;
+            sleep_ms(25);
+        }
+    }
+#endif
+    return 0;
+}
+
+static int transcribe_cpu(const borg_dict_runtime *cpu, const uint8_t *wav, size_t wav_len,
+                          int startup_timeout_ms, int timeout_ms, borg_dict_result *out)
+{
+    borg_dict_server *srv = NULL;
+    int rc = server_open_impl(cpu, 0, NULL, startup_timeout_ms, &srv);
+    if (rc != BORG_OK)
+        return rc;
+    rc = borg_dict_transcribe_wav(srv->base_url, borg_dict_model_name(cpu->model), NULL,
+                                  wav, wav_len, timeout_ms, out);
+    borg_dict_server_close(srv);
+    return rc;
+}
+
 int borg_dict_transcribe_managed(const borg_dict_runtime *rt, const uint8_t *wav, size_t wav_len,
                                  int startup_timeout_ms, int timeout_ms, borg_dict_result *out)
 {
@@ -2386,6 +2424,21 @@ int borg_dict_transcribe_managed(const borg_dict_runtime *rt, const uint8_t *wav
 
     int last_rc = BORG_E_UNAVAILABLE;
     borg_dict_result last = {0};
+
+    borg_dict_runtime cpu_rt;
+    int have_cpu = rt->accel != BORG_DICT_ACCEL_AUTO &&
+                   borg_dict_discover(rt->model, BORG_DICT_ACCEL_AUTO, rt->model_path,
+                                      &cpu_rt) == BORG_OK &&
+                   cpu_rt.runtime_installed && cpu_rt.model_installed;
+    if (have_cpu && rt->runtime_dir[0])
+        snprintf(cpu_rt.runtime_dir, sizeof cpu_rt.runtime_dir, "%s", rt->runtime_dir);
+    int cpu_first = have_cpu && rt->accel == BORG_DICT_ACCEL_VULKAN && vulkan_busy();
+    if (cpu_first) {
+        /* Do not evict the shared GPU server for a transient load spike. */
+        if (transcribe_cpu(&cpu_rt, wav, wav_len, startup_timeout_ms, timeout_ms, out) == BORG_OK)
+            return BORG_OK;
+        borg_dict_result_free(out);
+    }
 
     /* Tier 1 + Tier 2: preferred runtime's shared server, restarting once if a
      * previously running server failed (e.g. Vulkan ErrorDeviceLost after a GPU
@@ -2448,35 +2501,16 @@ int borg_dict_transcribe_managed(const borg_dict_runtime *rt, const uint8_t *wav
         }
     }
 
-    /* Tier 3: automatic CPU fallback (ephemeral server) when a GPU accelerator
-     * could not start or stayed broken even after a fresh restart. */
-    borg_dict_runtime cpu_rt;
-    int have_cpu = 0;
-    if (rt->accel != BORG_DICT_ACCEL_AUTO) {
-        const char *override = rt->model_path[0] ? rt->model_path : NULL;
-        if (borg_dict_discover(rt->model, BORG_DICT_ACCEL_AUTO, override, &cpu_rt) == BORG_OK) {
-            if (rt->runtime_dir[0])
-                snprintf(cpu_rt.runtime_dir, sizeof cpu_rt.runtime_dir, "%s", rt->runtime_dir);
-            have_cpu = 1;
-            if (cpu_rt.runtime_installed && cpu_rt.model_installed) {
-                borg_dict_server *cpu_srv = NULL;
-                int open_rc = server_open_impl(&cpu_rt, 0, NULL, startup_timeout_ms, &cpu_srv);
-                if (open_rc == BORG_OK && cpu_srv) {
-                    borg_dict_result attempt3 = {0};
-                    int rc3 = borg_dict_transcribe_wav(cpu_srv->base_url, model_name, NULL, wav,
-                                                       wav_len, timeout_ms, &attempt3);
-                    borg_dict_server_close(cpu_srv);
-                    if (rc3 == BORG_OK) {
-                        borg_dict_result_free(&last);
-                        *out = attempt3;
-                        return BORG_OK;
-                    }
-                    keep_error_result(&last_rc, &last, rc3, &attempt3);
-                } else if (last_rc == BORG_E_UNAVAILABLE) {
-                    last_rc = open_rc;
-                }
-            }
+    /* Tier 3: try the CPU server after a GPU failure unless we already tried it. */
+    if (have_cpu && !cpu_first) {
+        borg_dict_result attempt3 = {0};
+        int rc3 = transcribe_cpu(&cpu_rt, wav, wav_len, startup_timeout_ms, timeout_ms, &attempt3);
+        if (rc3 == BORG_OK) {
+            borg_dict_result_free(&last);
+            *out = attempt3;
+            return BORG_OK;
         }
+        keep_error_result(&last_rc, &last, rc3, &attempt3);
     }
 
     /* Tier 4: last-resort one-shot parakeet-cli fallback (CPU first, else rt). */

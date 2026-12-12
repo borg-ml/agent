@@ -311,9 +311,10 @@ BORG_MEDIA_API int borg_dict_transcribe_wav(const char *base_url, const char *mo
 /* Cold one-shot: parakeet-cli transcribe --model M --input WAV. */
 BORG_MEDIA_API int borg_dict_transcribe_cli(const borg_dict_runtime *rt, const char *wav_path,
                                             int timeout_ms, borg_dict_result *out);
-/* Resilient managed transcription for `rt`: uses the shared warm server,
- * atomically restarts it on server/transport failures (e.g. GPU context loss
- * after a driver reset) and retries the same WAV, then falls back to the CPU
+/* On busy Linux Vulkan devices with GPU load telemetry, try an ephemeral CPU
+ * server first. Otherwise use the shared warm server for `rt`,
+ * atomically restart it on server/transport failures (e.g. GPU context loss
+ * after a driver reset) and retry the same WAV, then fall back to the CPU
  * runtime (ephemeral server, then parakeet-cli) when an accelerator stays
  * unusable. Caller releases `out` with borg_dict_result_free on both success
  * and error (error responses may populate out->http_status and out->text). */

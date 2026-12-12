@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build libborg_media.{so,a} and test_borg_media.
+# Build libborg_media.{so,a}, borg-transcribe and test_borg_media.
 #   ./build.sh          release build (-O2 -Wall -Wextra -Werror) into build/
 #   ./build.sh test     release build + run the suite, then an ASan+UBSan build + run
 #   ./build.sh asan     ASan+UBSan build into build-asan/ and run the suite
@@ -36,11 +36,12 @@ build() { # build <outdir> <extra cflags>
         "$CC" -shared $flags -Wl,-soname,libborg_media.so.1 -Wl,--no-undefined $objs $LIBS \
             -o "$out/libborg_media.so"
     fi
+    "$CC" $WARN $flags borg_transcribe.c "$out/libborg_media.a" $LIBS -o "$out/borg-transcribe"
     "$CC" $WARN $flags -D_DEFAULT_SOURCE $PKG_CFLAGS test_borg_media.c "$out/libborg_media.a" \
         $LIBS -lpthread -o "$out/test_borg_media"
 }
 
-release() { build build "-O2"; echo "built build/libborg_media.{so,a} build/test_borg_media"; }
+release() { build build "-O2"; echo "built build/libborg_media.{so,a} build/borg-transcribe build/test_borg_media"; }
 asan() {
     build build-asan "-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all"
     ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \

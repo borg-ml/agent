@@ -5,6 +5,11 @@ Git comparison.
 
 ## Unreleased (since 0.25.13)
 
+- On Linux, dictation tries the installed CPU runtime first when Vulkan GPU
+  load stays at 90% or higher, without replacing the warm GPU server.
+  `scripts/borg-transcribe FILE.wav` transcribes 16 kHz mono PCM16 audio
+  without opening the microphone.
+
 - The launch screen now shows both menu shortcuts (`tab` and `?`) without
   clipping the hint in terminals as narrow as 32 columns.
 
