@@ -3,8 +3,8 @@
 // JSON-RPC (10 s requests, `$/cancelRequest` on timeout), answering the server's own requests
 // (`workspace/configuration`, `window/workDoneProgress/create`, `client/registerCapability`).
 // `execute_tool` serves the nine `lsp_*` tools; `reap_idle` stops idle servers (10 min, or 60 s
-// when MemAvailable < 8 GiB, or when the root is gone); `shutdown_all` stops everything. All I/O
-// is synchronous inside the daemon, so there is no broker process or socket.
+// when MemAvailable < 8 GiB, or when the root is gone); `shutdown_all` stops everything. Code Mode runs
+// the blocking language-server protocol on a dedicated thread, never the daemon loop.
 module rt_lsp;
 use json;
 use fs;

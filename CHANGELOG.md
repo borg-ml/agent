@@ -5,6 +5,10 @@ Git comparison.
 
 ## Unreleased (since 0.25.11)
 
+- A slow language-server scan in one session no longer leaves every terminal
+  on `starting`. Other sessions can send prompts and load the model picker
+  while diagnostics run.
+
 - Everything an agent writes for you mid-turn reaches you word for word, on
   every provider. Claude's API often returns the text a model writes before a
   tool call only as a short server-written summary, and no request option

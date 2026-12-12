@@ -54,6 +54,7 @@ use tool_extensions;
 use tool_mcp;
 use tool_lsp;
 use rt_lsp;
+use rt_lsp_worker;
 use rt_peers;
 use tz;
 use borg_types::BorgError;
@@ -1285,6 +1286,13 @@ struct CellWait {
     watch_ids: string[]
 }
 
+struct LspWait {
+    job: rt_lsp_worker::Pending,
+    block: u64,
+    started: u64,
+    call_id: string
+}
+
 struct AcpToolBlock {
     call_id: string,
     block_id: u64,
@@ -1633,6 +1641,7 @@ struct Session {
     // Nested waits of this session's cells, and the results of recently finished background jobs
     // (id -> summary) for `await_watchers`.
     cell_waits: CellWait[],
+    lsp_waits: LspWait[],
     bg_finished: json::Member[],
     next_shell_id: u64,
     pending_bg_notes: string[],
@@ -2186,7 +2195,7 @@ pub struct Daemon {
     mcp_servers: borg_config::McpServerConfig[],
     mcp_tools: rt_context::ToolSchema[],
     // The native language-server pool and when idle servers are next released.
-    lsp: rt_lsp::LspPool,
+    lsp: rt_lsp_worker::Worker,
     lsp_reap_ms: u64,
     // Session roots that have leased language servers (LSP status and releases are per root).
     lsp_roots: string[],
@@ -2715,7 +2724,7 @@ impl Daemon {
             mcp: tool_mcp::McpRuntime::new(tool_mcp::McpServerSpec[]),
             mcp_servers: borg_config::McpServerConfig[],
             mcp_tools: rt_context::ToolSchema[],
-            lsp: rt_lsp::LspPool::new(),
+            lsp: rt_lsp_worker::Worker::new(),
             lsp_reap_ms: mono_ms() + 30000,
             lsp_roots: string[],
             peers: rt_peers::PeerManager[],
@@ -3205,6 +3214,7 @@ impl Daemon {
             worker: tool_codemode::CodeWorker[],
             bun_worker: tool_codemode::CodeWorker[],
             cell_waits: CellWait[],
+            lsp_waits: LspWait[],
             bg_finished: json::Member[],
             next_shell_id: 1,
             pending_bg_notes: string[],
@@ -10380,6 +10390,15 @@ impl Daemon {
         while k < w.deferred.len() {
             id := w.deferred[k].id.bytes().text();
             token := w.deferred[k].token;
+            if w.deferred[k].name.starts_with("lsp_") {
+                answer := self.poll_lsp_wait(si, token, w.deferred[k].name.bytes(), &w.deferred[k].args, false);
+                if let Some(reply) = answer {
+                    w.answer(id.bytes(), reply);
+                } else {
+                    k += 1;
+                }
+                continue;
+            }
             reply := self.step_cell_wait(si, token);
             match reply {
                 Some(v) => {
@@ -10397,6 +10416,24 @@ impl Daemon {
         now := mono_ms();
         room := if cell_deadline_ms > now + 5000 { cell_deadline_ms - now - 5000 } else { 0 };
         mut wait := CellWait { token: token, kind: name.text(), foreground: false, started_ms: now, deadline_ms: now, limit_note: "".to_string(), shell: BgShell[], watch_ids: string[] };
+        if name.starts_with(b"lsp_") {
+            if !self.settings.lsp.enabled {
+                return "language servers are turned off ([lsp] enabled = false)".text();
+            }
+            cwd := self.sessions[si].cwd.bytes().copy();
+            trusted := self.sessions[si].access == .FullAccess;
+            input := json::to_text(args);
+            home := self.borg_home().text();
+            job := self.lsp.submit(token, name.text(), input.bytes().text(), cwd.text(), home, trusted) ?? return "language server queue unavailable".text();
+            self.note_lsp_root(&cwd);
+            id := uuid_text(&new_uuid());
+            (summary, view) := tool_start_view(&cwd, name, args, input.bytes());
+            card := make_tool_card(id.bytes(), name, borg_proto::TOOL_STATUS_RUNNING, summary.bytes(), view.bytes(), b"", None, None);
+            turn := self.sessions[si].turn.id;
+            block := self.block_open(si, turn, card);
+            self.sessions[si].lsp_waits.push(LspWait { job: job, block: block, started: now, call_id: id });
+            return "".text();
+        }
         if name == b"await_watchers" {
             wait.watch_ids = jget_strs(args, b"watch_ids");
             if wait.watch_ids.len() == 0 {
@@ -10658,6 +10695,10 @@ impl Daemon {
     fn drop_cell_waits(&mut self, si: u64, w: &mut tool_codemode::CodeWorker) {
         while w.deferred.len() > 0 {
             d := w.deferred.remove(0);
+            if d.name.starts_with("lsp_") {
+                self.poll_lsp_wait(si, d.token, d.name.bytes(), &d.args, true);
+                continue;
+            }
             mut k: u64 = 0;
             while k < self.sessions[si].cell_waits.len() {
                 if self.sessions[si].cell_waits[k].token != d.token {
@@ -11967,6 +12008,9 @@ impl Daemon {
         c := prov_types::ToolCall { index: 0, id: uuid_text(&new_uuid()), name: name.text(), arguments: json::to_text(args) };
         match self.gate_call(si, &c, 3) {
             .Allow => {
+                if name.starts_with(b"lsp_") && tool_lsp::is_lsp_tool(name) {
+                    return tool_codemode::HostReply::Defer;
+                }
                 (r, imgs) := self.execute_tool_with_images(si, &c, None, false);
                 if r.is_error {
                     return tool_codemode::HostReply::Err(r.content);
@@ -16477,12 +16521,40 @@ impl Daemon {
         cwd := self.sessions[si].cwd.bytes().copy();
         home := self.borg_home();
         trusted := self.sessions[si].access == .FullAccess;
+        self.note_lsp_root(&cwd);
+        r := self.lsp.execute_tool(name, args_json, &cwd, &home, trusted, mono_ms());
+        (r.ok, r.content)
+    }
+
+    fn note_lsp_root(&mut self, cwd: &[u8]) {
         root := cwd.text();
         if !self.lsp_roots.contains(&root) {
             self.lsp_roots.push(root);
         }
-        r := self.lsp.execute_tool(name, args_json, &cwd, &home, trusted, mono_ms());
-        (r.ok, r.content)
+    }
+
+    fn poll_lsp_wait(&mut self, si: u64, token: u64, name: &[u8], args: &json::Value, cancel: bool) -> tool_codemode::HostReply? {
+        for i in self.sessions[si].lsp_waits.len() {
+            if self.sessions[si].lsp_waits[i].job.token != token { continue; }
+            r := if cancel {
+                rt_lsp::LspToolResult { ok: false, content: "cancelled".text() }
+            } else {
+                self.sessions[si].lsp_waits[i].job.poll() ?? return None
+            };
+            wait := self.sessions[si].lsp_waits.remove(i);
+            cwd := self.sessions[si].cwd.bytes().copy();
+            (summary, input) := tool_start_view(&cwd, name, args, json::to_text(args).bytes());
+            (title, view, output) := tool_done_view(&cwd, name, args, summary.bytes(), input.bytes(), r.ok, r.content.bytes(), None);
+            status := if cancel { borg_proto::TOOL_STATUS_CANCELLED } else if r.ok { borg_proto::TOOL_STATUS_SUCCEEDED } else { borg_proto::TOOL_STATUS_FAILED };
+            dur := (mono_ms() - wait.started).min(4294967295).wrap_u32();
+            card := make_tool_card(wait.call_id.bytes(), name, status, title.bytes(), view.bytes(), output.bytes(), None, Some(dur));
+            self.block_replace(si, wait.block, card);
+            self.block_commit(si, wait.block);
+            text := rt_context::truncate_tool_output(&r.content, 65536).content;
+            if !r.ok { return Some(tool_codemode::HostReply::Err(text)); }
+            return Some(tool_codemode::HostReply::Ok(prov_types::parse_json(text.bytes()) ?? jstr(text.bytes())));
+        }
+        Some(tool_codemode::HostReply::Err("the daemon lost this LSP wait".text()))
     }
 
     // Servers are leased per session root; these are the roots whose sessions used them.
@@ -16531,8 +16603,10 @@ impl Daemon {
         now := mono_ms();
         mut servers := json::Value[];
         mut seen := string[];
+        mut busy := false;
         for root in self.lsp_roots() {
             r := self.lsp.execute_tool(b"lsp_status", b"{}", root.bytes(), &home, false, now);
+            if !r.ok { busy = true; break; }
             v := prov_types::parse_json(r.content.bytes()) ?? continue;
             if let Some(ws) = v.get(b"active_workspaces") {
                 if let Some(items) = ws.as_array() {
@@ -16549,6 +16623,8 @@ impl Daemon {
         mut summary := "No language servers running".to_string();
         if !self.settings.lsp.enabled {
             summary = "Language servers are off".to_string();
+        } else if busy {
+            summary = "Language server busy".text();
         } else if servers.len() > 0 {
             summary = f"{servers.len()} language server(s) running";
         }

@@ -597,6 +597,10 @@ fn rpc(r: &mut Rpc, d: &mut rt_daemon::Daemon, id: u64, method: &str, params: &s
     unsafe {
         ffi_sys::borg_tty_write_all(r.fd, line.bytes());
     }
+    rpc_read(r, d, id)
+}
+
+fn rpc_read(r: &mut Rpc, d: &mut rt_daemon::Daemon, id: u64) -> json::Value {
     deadline := now() + 10000;
     mut chunk := u8[0; 65536];
     while now() < deadline {
@@ -778,6 +782,7 @@ fn server_row(status: &json::Value, name: &str) -> json::Value {
 
 fn test_mcp_lsp(t: &mut Tally, mock: &str) {
     root := tmp_root("mcp");
+    write_claude_login(&root, prov_auth::now_ms() + 3600000);
     server := f"{root}/fake_mcp.py";
     write_text(&server, FAKE_MCP);
     // The fake language server answers as `gopls`; python3 stays reachable for its shebang.
@@ -816,6 +821,27 @@ fn test_mcp_lsp(t: &mut Tally, mock: &str) {
     check(t, (server_row(&removed, "web").get(b"name").is_none()) && !contains(read_text(&f"{root}/cfg/agent.toml").bytes(), b"[mcp.web]"), "mcp.remove: gone from status and agent.toml");
     reloaded := sub(&rpc(&mut r, &mut d, 4, "mcp.reload", "{}"), b"result");
     check(t, rt_daemon::jget_bool(&server_row(&reloaded, "proj"), b"connected"), "mcp.reload: servers come back");
+
+    // Keep a workspace scan outstanding until a new client has loaded the picker
+    // and another session has received a reply. A synchronous scan misses both.
+    write_text(&f"{root}/ws/go/slow.go", "package slow\n");
+    scan := f"{{\"id\":20,\"method\":\"agent_mcp.call\",\"params\":{{\"session_id\":\"{rt_daemon::uuid_text(&raw)}\",\"name\":\"runtime_exec\",\"arguments\":{{\"code\":\"print(borg.lsp_workspace_diagnostics(path='go/main.go'))\"}}}}}}\n";
+    unsafe { ffi_sys::borg_tty_write_all(r.fd, scan.bytes()); }
+    until := now() + 5000;
+    while !contains(read_text(&f"{root}/lsp.log").bytes(), b"slow.go") && (now() < until) { d.step(5); }
+    check(t, contains(read_text(&f"{root}/lsp.log").bytes(), b"slow.go"), "lsp: the workspace scan reached the slow document");
+    other := rt_daemon::new_uuid();
+    oi := d.create_session(&other, f"{root}/ws".bytes(), b"other", b"claude", b"claude-opus-5-5")!;
+    mut picker := rpc_open(&f"{root}/run/borgd.sock");
+    models := sub(&rpc(&mut picker, &mut d, 1, "models.list", "{}"), b"result");
+    settings := sub(&rpc(&mut picker, &mut d, 2, "settings.get", &f"{{\"session_id\":\"{rt_daemon::uuid_text(&other)}\"}}"), b"result");
+    check(t, (sub(&models, b"model_entries").len() > 0) && (text_at(&settings, b"model") == "claude-opus-5-5"), "lsp: a new client gets models and settings during a scan");
+    rpc_close(&picker);
+    d.submit_prompt(oi, b"hello", false);
+    check(t, spin_idle(&mut d, oi, 5000) && contains(journal(&d, &other).text.bytes(), b"Thought it through."), "lsp: another turn completes during a scan");
+    write_text(&f"{root}/lsp.log.release", "ready");
+    result := rpc_read(&mut r, &mut d, 20);
+    check(t, contains(json::to_text(&result).bytes(), b"package slow"), f"lsp: scan resumed after second client replied ({json::to_text(&result)})");
 
     (dok, dout) := d.dispatch_tool(si, b"lsp_diagnostics", b"{\"path\":\"go/main.go\"}");
     check(t, dok && contains(dout.bytes(), b"package main"), f"lsp: diagnostics from the fake server ({dout})");
@@ -1509,10 +1535,16 @@ while True:
     elif method == 'textDocument/didOpen':
         doc = params['textDocument']
         texts[doc['uri']] = doc['text']
+        if doc['uri'].endswith('/slow.go'):
+            end = time.monotonic() + 5
+            while not os.path.exists(log + '.release') and time.monotonic() < end:
+                time.sleep(0.01)
+            if not os.path.exists(log + '.release'):
+                texts[doc['uri']] = 'daemon blocked'
         if name == 'clangd':
             publish(doc['uri'], doc['version'], 'clangd v%d' % doc['version'])
         elif not pull:
-            publish(doc['uri'], None, 'unversioned v1')
+            publish(doc['uri'], None if doc['version'] == 1 else doc['version'], 'opened')
     elif method == 'textDocument/didChange':
         doc = params['textDocument']
         texts[doc['uri']] = params['contentChanges'][0]['text']

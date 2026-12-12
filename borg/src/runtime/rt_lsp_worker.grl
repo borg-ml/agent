@@ -1,0 +1,96 @@
+// LSP initialization and workspace walks can wait minutes. Keep a single pool and a
+// long-lived spawning thread (on Linux the servers die when their parent thread exits).
+module rt_lsp_worker;
+use rt_lsp;
+use tool_builtins;
+use chan;
+use rc;
+use thread;
+
+type Results = rc::Arc<chan::Channel<rt_lsp::LspToolResult>>;
+
+struct Request {
+    name: string,
+    args: string,
+    root: string,
+    home: string,
+    trusted: bool,
+    reply: Results
+}
+
+pub struct Pending {
+    pub token: u64,
+    reply: Results
+}
+
+impl Pending {
+    pub fn poll(&self) -> rt_lsp::LspToolResult? {
+        self.reply.get().try_recv()
+    }
+}
+
+struct Shared {
+    queue: chan::Channel<Request>,
+    pool: Mutex<rt_lsp::LspPool>
+}
+
+pub struct Worker {
+    shared: rc::Arc<Shared>,
+    started: bool
+}
+
+fn execute(pool: &mut rt_lsp::LspPool, r: &Request) -> rt_lsp::LspToolResult {
+    pool.execute_tool(r.name.bytes(), r.args.bytes(), r.root.bytes(), r.home.bytes(), r.trusted, tool_builtins::now_ms())
+}
+
+fn stop(p: &mut rt_lsp::LspPool, n: u64) -> u64 {
+    p.shutdown_all();
+    n
+}
+
+impl Worker {
+    pub fn new() -> Worker {
+        Worker { shared: rc::arc_new(Shared { queue: chan::bounded<Request>(32), pool: Mutex::new(rt_lsp::LspPool::new()) }), started: false }
+    }
+
+    pub fn submit(&mut self, token: u64, name: string, args: string, root: string, home: string, trusted: bool) -> Pending? {
+        if !self.started {
+            s := self.shared.clone();
+            mut cfg := thread::config();
+            cfg.name = "borg-lsp".text();
+            t := thread::spawn<u64>(cfg, |ctx: &thread::Ctx| -> u64 {
+                shared := s.get();
+                while let Some(r) = shared.queue.recv() {
+                    if shared.queue.is_closed() { break; }
+                    if r.reply.strong_count() == 1 { continue; }
+                    result := shared.pool.lock_with(&r, execute);
+                    r.reply.get().send(result);
+                }
+                shared.pool.lock_with(0, stop);
+                return 0;
+            }) ?? return None;
+            t.detach();
+            self.started = true;
+        }
+        reply := rc::arc_new(chan::bounded<rt_lsp::LspToolResult>(1));
+        r := Request { name: name, args: args, root: root, home: home, trusted: trusted, reply: reply.clone() };
+        self.shared.get().queue.try_send(r) ?? return None;
+        Some(Pending { token: token, reply: reply })
+    }
+
+    // Settings, explicit release and housekeeping must never queue behind a scan.
+    pub fn execute_tool(&self, name: &[u8], args: &[u8], root: &[u8], home: &[u8], trusted: bool, now: u64) -> rt_lsp::LspToolResult {
+        self.shared.get().pool.try_lock_with(0, |p: &mut rt_lsp::LspPool, n: u64| -> rt_lsp::LspToolResult {
+            p.execute_tool(name, args, root, home, trusted, now)
+        }) ?? rt_lsp::LspToolResult { ok: false, content: "Language server busy".text() }
+    }
+
+    pub fn reap_idle(&self, now: u64) {
+        self.shared.get().pool.try_lock_with(now, |p: &mut rt_lsp::LspPool, n: u64| -> u64 { p.reap_idle(n) });
+    }
+
+    pub fn shutdown_all(&self) {
+        self.shared.get().queue.close();
+        self.shared.get().pool.try_lock_with(0, stop);
+    }
+}
