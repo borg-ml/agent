@@ -245,7 +245,7 @@ Unknown fields preserved.
 | `GET https://chatgpt.com/backend-api/wham/usage` | `{plan_type, rate_limit:{primary_window,secondary_window:{used_percent,limit_window_seconds,reset_at}}, rate_limit_reset_credits:{available_count}}` |
 | `GET https://chatgpt.com/backend-api/wham/rate-limit-reset-credits` | banked credits detail |
 | `POST https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume` | `{"redeem_request_id"(idempotent, one per redeem),"credit_id"?}` |
-| `GET https://chatgpt.com/backend-api/codex/models?client_version=<CODEX_CATALOG_CLIENT_VERSION>` | model catalog `models[].{slug, display_name, description, visibility, context_window, input_modalities, supported_reasoning_levels[].effort}`; only `visibility:"list"` models are offered. `client_version` is required, and models whose `minimal_client_version` exceeds it are omitted. |
+| `GET https://chatgpt.com/backend-api/codex/models?client_version=9999.0.0` | model catalog `models[].{slug, display_name, description, visibility, context_window, input_modalities, supported_reasoning_levels[].effort}`; only `visibility:"list"` models are offered. `client_version` is required (`MAJOR.MINOR.PATCH`); the backend omits models whose `minimal_client_version`, a Codex CLI release, exceeds it, so Borg sends a version above every release to get the whole list. |
 
 ### 2.4 Inference: `POST https://chatgpt.com/backend-api/codex/responses` (API key: `https://api.openai.com/v1/responses`)
 

@@ -14,10 +14,10 @@ pub const OPENCODE_GO_CATALOG_URL: string = "https://opencode.ai/zen/go/v1/model
 pub const OPENCODE_ZEN_CATALOG_URL: string = "https://opencode.ai/zen/v1/models";
 pub const MISTRAL_VIBE_CATALOG_URL: string = "https://api.mistral.ai/v1/model-catalog?surface=vibe-code";
 pub const CODEX_MODELS_URL: string = "https://chatgpt.com/backend-api/codex/models";
-// The backend lists only models whose `minimal_client_version` this reaches (Borg's own version
-// lists none). It names the Codex release whose catalog Borg has been checked against: raise it
-// once Borg handles what a newer model needs.
-pub const CODEX_CATALOG_CLIENT_VERSION: string = "0.177.3";
+// `client_version` is required, and the backend drops each model whose `minimal_client_version`
+// (a Codex CLI release) is above it. That gate tracks Codex's client features, not Borg's, so Borg
+// asks for every model and decides from each model's own facts what to offer.
+const CODEX_CATALOG_ALL_MODELS: string = "9999.0.0";
 
 pub struct ModelEntry {
     pub id: string,
@@ -789,7 +789,7 @@ pub fn fetch_codex(bearer: &[u8], account_id: &[u8], test_base: &[u8]) -> ModelE
     if (bearer.trim().len() == 0) || (account_id.trim().len() == 0) {
         return None;
     }
-    url := prov_router::rebase_url(f"{CODEX_MODELS_URL}?client_version={CODEX_CATALOG_CLIENT_VERSION}".bytes(), test_base);
+    url := prov_router::rebase_url(f"{CODEX_MODELS_URL}?client_version={CODEX_CATALOG_ALL_MODELS}".bytes(), test_base);
     mut extra := prov_types::Header[];
     extra.push(prov_types::Header { name: "ChatGPT-Account-Id".to_string(), value: account_id.trim().text() });
     extra.push(prov_types::Header { name: "originator".to_string(), value: "borg".to_string() });
