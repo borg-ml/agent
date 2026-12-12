@@ -15992,7 +15992,7 @@ impl Daemon {
             }
             viewers := self.attached_viewers(&s.raw);
             mut name := s.agent.bytes().text();
-            if name.len() == 0 {
+            if (name.len() == 0) || (name == "/root") {
                 name = s.title.bytes().text();
             }
             out.push(rt_peers::Instance { id: s.key.bytes().text(), display_name: trunc_text(name.bytes(), 250).text(), host_id: host.bytes().text(), cwd: trunc_text(s.cwd.bytes(), 4000).text(), title: trunc_text(s.title.bytes(), 250).text(), live: true, running: s.turn.active, local: true, attached_viewers: viewers, activity_at_ms: s.updated_ms, exited_at_ms: 0 });

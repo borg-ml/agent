@@ -615,6 +615,9 @@ fn test_peers(t: &mut Tally) {
     check(t, order(&listing(&w.a, &al, f"{{\"host_id\":\"{bhex}\"}}".bytes())) == "b3,b1", "peers: host_id filter");
     check(t, order(&listing(&w.a, &al, b"{\"query\":\"ALPHA\"}")) == "b1", "peers: case-insensitive query on display name");
     check(t, order(&listing(&w.a, &al, b"{\"query\":\"0190f000-0000-7000-8000-0000000000a\"}")) == "a1", "peers: query by id prefix");
+    check(t, order(&listing(&w.a, &al, b"{\"query\":\"UI-SESSION TITLE\"}")) == "b3", "peers: query on title");
+    check(t, order(&listing(&w.a, &al, b"{\"query\":\"/WORK\"}")) == "b3,a1,b1", "peers: query on working directory");
+    check(t, order(&listing(&w.a, &al, b"{\"attached\":true}")) == "b3", "peers: attached filter lists only open windows");
     limited := listing(&w.a, &al, b"{\"limit\":1}");
     check(t, (order(&limited) == "b3") && ((limited.get(b"truncated") ?? &json::Value::Null).as_bool() ?? false), "peers: limit truncates after ranking");
     check(t, order(&listing(&w.a, &al, b"{\"live\":true,\"cwd\":\"/work\"}")) == "b3,a1,b1", "peers: live and cwd filters");

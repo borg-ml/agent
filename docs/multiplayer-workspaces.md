@@ -95,7 +95,9 @@ Agent collaboration tools are address adapters over this same machinery:
 - `session:<UUID>` addresses any session owned by the local borgd, including
   another team or project workspace;
 - `list_instances` discovers agents on this host and on paired peer hosts,
-  with their host IDs and working directories;
+  with their host IDs, working directories and open windows (`attached: true`
+  lists only sessions open in a window; `query` also matches titles and
+  working directories);
 - `participant:<UUID>` addresses an instance returned by `list_instances`;
 - `broadcast_team` sends to every other member of the caller's team rather
   than only its children.

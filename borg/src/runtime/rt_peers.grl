@@ -226,8 +226,8 @@ pub fn tool_schemas() -> rt_context::ToolSchema[] {
     return rt_context::ToolSchema[
         rt_context::ToolSchema {
             name: "list_instances".to_string(),
-            description: "Discover Borg agent instances on this host and on paired peer hosts. live: the instance answers right now (a peer row is live only while its host's peer link is up); running: its owner is alive; stale: a peer row the newest directory sync no longer refreshes. Ranked attached UI, live, running, local, newest. Use participant:<id> with send_message or followup_task.".to_string(),
-            input_schema_json: "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Case-insensitive display name substring or id prefix.\"},\"host_id\":{\"type\":\"string\",\"description\":\"Only instances owned by this host (32 hex digits).\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Maximum rows (default 100).\"},\"include_stale\":{\"type\":\"boolean\",\"description\":\"Also list peer rows the directory stopped refreshing.\"},\"live\":{\"type\":\"boolean\",\"description\":\"Only instances reachable right now.\"},\"running\":{\"type\":\"boolean\",\"description\":\"Only instances whose owner is still running.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Only instances in this working directory.\"},\"include_exited\":{\"type\":\"boolean\",\"description\":\"Also list exited instances.\"}}}".to_string()
+            description: "Discover Borg agent instances on this host and on paired peer hosts. live: the instance answers right now (a peer row is live only while its host's peer link is up); running: a turn is in progress; attached_viewers: windows open on it (attachment \"attached\"); stale: a peer row the newest directory sync no longer refreshes. Ranked attached UI, live, running, local, newest. Use participant:<id> with send_message or followup_task.".to_string(),
+            input_schema_json: "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Case-insensitive substring of the display name, title or working directory, or an id prefix.\"},\"host_id\":{\"type\":\"string\",\"description\":\"Only instances owned by this host (32 hex digits).\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Maximum rows (default 100).\"},\"include_stale\":{\"type\":\"boolean\",\"description\":\"Also list peer rows the directory stopped refreshing.\"},\"live\":{\"type\":\"boolean\",\"description\":\"Only instances reachable right now.\"},\"running\":{\"type\":\"boolean\",\"description\":\"Only instances with a turn in progress.\"},\"attached\":{\"type\":\"boolean\",\"description\":\"Only instances open in a window.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Only instances in this working directory.\"},\"include_exited\":{\"type\":\"boolean\",\"description\":\"Also list exited instances.\"}}}".to_string()
         },
         rt_context::ToolSchema {
             name: "followup_task".to_string(),
@@ -1000,13 +1000,14 @@ pub struct InstanceFilter {
     pub include_stale: bool,
     pub live: bool,
     pub running: bool,
+    pub attached: bool,
     pub cwd: string,
     pub include_exited: bool
 }
 
 impl InstanceFilter {
     pub fn parse(args: &json::Value) -> PeerError!InstanceFilter {
-        mut f := InstanceFilter { query: "".to_string(), host_id: "".to_string(), limit: DEFAULT_INSTANCE_LIMIT, include_stale: false, live: false, running: false, cwd: "".to_string(), include_exited: false };
+        mut f := InstanceFilter { query: "".to_string(), host_id: "".to_string(), limit: DEFAULT_INSTANCE_LIMIT, include_stale: false, live: false, running: false, attached: false, cwd: "".to_string(), include_exited: false };
         members := args.as_object() ?? return perr("list_instances arguments must be an object");
         for m in members {
             k := m.key.bytes();
@@ -1031,7 +1032,7 @@ impl InstanceFilter {
                 } else {
                     f.limit = n.u64();
                 }
-            } else if (k == b"include_stale") || (k == b"live") || (k == b"running") || (k == b"include_exited") {
+            } else if (k == b"include_stale") || (k == b"live") || (k == b"running") || (k == b"attached") || (k == b"include_exited") {
                 b := v.as_bool() ?? return perr(f"{m.key} must be a boolean");
                 if k == b"include_stale" {
                     f.include_stale = b;
@@ -1039,6 +1040,8 @@ impl InstanceFilter {
                     f.live = b;
                 } else if k == b"running" {
                     f.running = b;
+                } else if k == b"attached" {
+                    f.attached = b;
                 } else {
                     f.include_exited = b;
                 }
@@ -1051,7 +1054,8 @@ impl InstanceFilter {
 
     fn admits(&self, i: &Instance) -> bool {
         if self.query.len() > 0 {
-            if !i.display_name.to_lower().contains(self.query.bytes()) && !i.id.starts_with(self.query.bytes()) {
+            q := self.query.bytes();
+            if !i.display_name.to_lower().contains(q) && !i.title.to_lower().contains(q) && !i.cwd.to_lower().contains(q) && !i.id.starts_with(q) {
                 return false;
             }
         }
@@ -1068,6 +1072,9 @@ impl InstanceFilter {
             return false;
         }
         if self.running && !i.running {
+            return false;
+        }
+        if self.attached && (i.attached_viewers == 0) {
             return false;
         }
         return true;

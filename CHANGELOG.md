@@ -7,6 +7,10 @@ Git comparison.
 
 - The model picker and settings offer `gpt-6.3-astra` (Astra 6.3) in place of
   `gpt-6.2-astra`.
+- Agents can find the sessions you have open: `list_instances` takes
+  `attached: true` to list only sessions open in a window, its `query` also
+  matches session titles and working directories, and a conversation that
+  spawned subagents is listed under its title instead of `/root`.
 
 ## 0.25.11 (2026-12-11)
 
