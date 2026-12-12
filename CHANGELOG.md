@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.25.13)
 
+- Borg now builds with Grail 0.5.1, including its native macOS linker and
+  desktop file metadata fixes.
+
 - Releases now require verified native CLI and daemon packages for Intel and
   Apple silicon Macs and x64 and ARM64 Windows before becoming Latest. The
   single-file launcher installs the matching runtime on first use, without

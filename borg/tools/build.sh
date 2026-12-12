@@ -27,7 +27,7 @@ find_grail_bin() {
     command -v grail
     return 0
   fi
-  echo "error: could not locate Grail 0.4.0 compiler binary (set GRAIL_BIN or GRAIL_HOME)" >&2
+  echo "error: could not locate Grail 0.5.1 compiler binary (set GRAIL_BIN or GRAIL_HOME)" >&2
   return 1
 }
 

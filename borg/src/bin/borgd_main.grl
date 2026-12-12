@@ -605,7 +605,7 @@ fn main() -> u64 {
         return 0;
     }
     if cli.command == "version" {
-        println(f"borgd {rt_daemon::VERSION} (grail 0.4.0)");
+        println(f"borgd {rt_daemon::VERSION} (grail 0.5.1)");
         return 0;
     }
     if cli.command == "status" {

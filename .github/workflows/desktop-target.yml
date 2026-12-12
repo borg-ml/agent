@@ -17,14 +17,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: graillang/grail
-          ref: 8d0fb85b38a0bae53fc8c0778d4f2c9af389bb0b
+          ref: 20789cb7a2dc692263b77292d9788bf0a9a6ada4 # v0.5.1
           path: .grail
       - name: Build the desktop CLI, daemon and relay
         run: |
           sudo apt-get update
           sudo apt-get install -y clang llvm lld
           export GRAIL_HOME="$PWD/.grail"
-          git -C .grail apply "$PWD"/tools/desktop/grail-*.patch
           GRAIL_BIN=$(cd .grail && bun tools/native.mjs build | tail -n1)
           export GRAIL_BIN
           bash tools/desktop/codegen.sh '${{ inputs.code }}' objects
