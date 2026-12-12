@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.25.13)
+## Unreleased (since 0.25.14)
+
+## 0.25.14 (2026-12-12)
 
 - Borg now builds with Grail 0.5.1, including its native macOS linker and
   desktop file metadata fixes.
