@@ -5,6 +5,10 @@ Git comparison.
 
 ## Unreleased (since 0.25.12)
 
+- Stopping a turn pauses its active `/goal` until you resume it. Esc still
+  sends pending input without pausing the goal. After a restart, Borg keeps
+  stopped goals paused and continues active goals interrupted between turns.
+
 - **Choose model** is clickable on the first terminal frame, even while
   borgd is starting. Pick from built-ins and the local cached catalog or use
   `/model NAME`. Borg keeps the selection through connection and applies it

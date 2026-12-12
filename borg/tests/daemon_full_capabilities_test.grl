@@ -1451,11 +1451,14 @@ fn test_cancel_pending_waiting_and_hires_image(t: &mut Tally, mock: &str) {
     sid := u8[81; 16];
     si := d.create_session(&sid, f"{root}/ws".bytes(), b"cancel pending", b"claude", b"mock-model")!;
     d.submit_prompt(si, b"slow initial task", false);
+    _ := tool(&mut d, si, "create_goal", "{\"objective\":\"finish the pending work\"}");
     d.submit_prompt(si, b"stop the release", false);
     d.submit_prompt(si, b"subagent count is wrong", false);
     cancelled := d.cancel_turn(si, b"cancelled by user");
     check(t, cancelled && d.session_busy(si),
         "cancel_pending: cancel immediately starts fresh turn for pending human messages");
+    (_, redirected) := tool(&mut d, si, "get_goal", "{}");
+    check(t, contains(redirected.bytes(), b"\"status\":\"active\""), "sending pending input keeps the goal active");
     req1 := d.turn_request(si);
     mut hist_has_both := false;
     for hm in &req1.messages {
@@ -1476,6 +1479,8 @@ fn test_cancel_pending_waiting_and_hires_image(t: &mut Tally, mock: &str) {
     // A second cancel (now with 0 pending messages) stops the turn cleanly while history stays intact.
     d.cancel_turn(si, b"cancelled by user");
     check(t, !d.session_busy(si), "cancel_pending: second cancel with no pending messages stops idle");
+    (_, stopped) := tool(&mut d, si, "get_goal", "{}");
+    check(t, contains(stopped.bytes(), b"\"status\":\"paused\""), "a real stop pauses the goal");
     req2 := d.turn_request(si);
     mut still_in_hist := false;
     for hm in &req2.messages {
@@ -1512,10 +1517,13 @@ fn test_cancel_pending_waiting_and_hires_image(t: &mut Tally, mock: &str) {
 
     // `interrupt_agent` hard-stops a running subagent even when it has queued follow-up prompts.
     d.submit_prompt(ci, b"long child task", false);
+    _ := tool(&mut d, ci, "create_goal", "{\"objective\":\"finish the child task\"}");
     d.submit_prompt(ci, b"queued child follow-up", false);
     (iok, iout) := tool(&mut d, psi, "interrupt_agent", "{\"target\":\"worker_done\"}");
     check(t, iok && contains(iout.bytes(), b"true") && !d.session_busy(ci),
         f"interrupt_agent: hard-stops subagent without auto-starting queued follow-up ({iout})");
+    (_, child_goal) := tool(&mut d, ci, "get_goal", "{}");
+    check(t, contains(child_goal.bytes(), b"\"status\":\"paused\""), "interrupt_agent pauses the child's goal");
 
     // 3. `show_image` and `emit_blob_blocks` preserve full 2000x1200 display resolution (not 1568px).
     isid := u8[83; 16];
@@ -1888,6 +1896,19 @@ fn test_fullaccess_reboot_subagent_restore_goal_loop_and_plan_blocks(t: &mut Tal
     (ci_run, _) := d.spawn_agent(si, b"mid_worker", b"keep working", b"", b"")!;
     mut dead_eff := rt_durable::effect_log_intent(&d.store, "eff-fullaccess-reboot", &sid_obj, borg_types::TurnId(9), "exec", .NonIdempotent, b"{\"cmd\":\"echo hi\"}", b"")!;
     rt_durable::effect_mark_executing_as(&d.store, &mut dead_eff, Some(rt_durable::ProcessIdentity { pid: 4194001, start_ticks: 99999, boot_id: b"old-boot".text() }))!;
+    // An active goal between turns is resumable, but an explicit stop must survive restart.
+    _ := tool(&mut d, si, "create_goal", "{\"objective\":\"finish the plan\"}");
+    stop_id := u8[93; 16];
+    stopped := d.create_session(&stop_id, f"{root}/ws".bytes(), b"stop", b"claude", b"mock-model")!;
+    d.submit_prompt(stopped, b"work", false);
+    _ := tool(&mut d, stopped, "create_goal", "{\"objective\":\"stay stopped\"}");
+    d.cancel_turn(stopped, b"cancelled by user");
+    // Recreate an older daemon's saved combination: idle, last turn cancelled, goal active.
+    stale_id := u8[94; 16];
+    stale := d.create_session(&stale_id, f"{root}/ws".bytes(), b"old stop", b"claude", b"mock-model")!;
+    d.submit_prompt(stale, b"work", false);
+    d.cancel_turn(stale, b"cancelled by user");
+    _ := tool(&mut d, stale, "create_goal", "{\"objective\":\"do not restart\"}");
     // `mid_worker` is already mid-turn (durable phase = "running"); shutting down now simulates a reboot!
     check(t, d.session_busy(ci_run), "mid_worker active before simulated reboot");
     d.shutdown();
@@ -1901,6 +1922,13 @@ fn test_fullaccess_reboot_subagent_restore_goal_loop_and_plan_blocks(t: &mut Tal
     mut d2 := rt_daemon::Daemon::start(cfg2)!;
     si2 := d2.session_index(&sid) ?? 0;
     check(t, d2.pending_approvals(si2) == 0, "FullAccess reboot recovery raises 0 approval prompts");
+    check(t, d2.session_busy(si2), "restart continues an idle active goal");
+    d2.cancel_turn(si2, b"cancelled by user");
+    for id in &[stop_id, stale_id] {
+        idx := d2.session_index(id) ?? si2;
+        (_, goal) := tool(&mut d2, idx, "get_goal", "{}");
+        check(t, (idx != si2) && !d2.session_busy(idx) && contains(goal.bytes(), b"\"status\":\"paused\""), "restart keeps stopped goals paused, including older saved stops");
+    }
     left_effs := rt_durable::reconcile_inflight(&d2.store, None) ?? rt_durable::RecoveredEffect[];
     check(t, left_effs.len() == 0, "FullAccess reboot recovery settles orphaned inflight effects");
     (_, la_out) := tool(&mut d2, si2, "list_agents", "{}");

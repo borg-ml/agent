@@ -3515,26 +3515,38 @@ impl Daemon {
     fn resume_interrupted_on_boot(&mut self) {
         n := self.sessions.len();
         for si in n {
-            if !self.sessions[si].was_running_on_boot || self.sessions[si].archived {
+            was_running := self.sessions[si].was_running_on_boot;
+            // A crash between turns can leave an active goal idle. The saved goal clock
+            // avoids replaying the context journal of every idle session without a goal.
+            if self.sessions[si].archived || (!was_running && (self.sessions[si].goal_resumed_ms == 0)) {
                 continue;
             }
             self.sessions[si].was_running_on_boot = false;
             if (self.sessions[si].approvals.len() > 0) || self.sessions[si].interrupted_by_parent {
-                self.mark_interrupted_by_restart(si);
+                self.stop_active_goal(si, .Paused);
+                if was_running {
+                    self.mark_interrupted_by_restart(si);
+                }
                 continue;
             }
-            sid := self.sessions[si].sid;
-            mut resumed_goal := false;
-            if let Some(g) = self.goals.get_goal(&sid) ?? None {
-                if g.status == .Active {
-                    has_w := (self.watchers.list_watchers(Some(sid)).len() > 0) || self.session_has_running_bg(si);
-                    prompt := self.build_goal_continuation_prompt(si, &g, has_w);
-                    self.start_turn_with_blobs_direct(si, prompt.bytes(), &string[], false, false);
-                    self.sessions[si].turn.is_goal_continuation = true;
-                    resumed_goal = true;
-                }
+            // Repair older idle sessions whose stop didn't pause the goal. During a
+            // newer running turn last_turn_state still describes the previous turn.
+            if !was_running && (self.sessions[si].last_turn_state == borg_proto::TURN_STATE_CANCELLED) {
+                self.stop_active_goal(si, .Paused);
+                continue;
             }
-            if resumed_goal {
+            if !was_running && (self.sessions[si].last_turn_state == borg_proto::TURN_STATE_FAILED) {
+                self.stop_active_goal(si, .Blocked);
+                continue;
+            }
+            if let Some(g) = self.active_goal(si) {
+                if !self.continue_goal(si, &g) && was_running {
+                    // A blocked goal must not fall through to the generic child resume.
+                    self.mark_interrupted_by_restart(si);
+                }
+                continue;
+            }
+            if !was_running {
                 continue;
             }
             if self.sessions[si].parent.len() == 16 {
@@ -5102,6 +5114,53 @@ impl Daemon {
     fn goal_notice(&mut self, si: u64, g: &rt_subagents::Goal) {
         turn := self.sessions[si].turn.id;
         self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, &goal_text(g), b"goal");
+    }
+
+    fn active_goal(&mut self, si: u64) -> rt_subagents::Goal? {
+        sid := self.sessions[si].sid;
+        if let Some(g) = self.goals.get_goal(&sid) ?? None {
+            if g.status == .Active {
+                return Some(g);
+            }
+        }
+        None
+    }
+
+    fn stop_active_goal(&mut self, si: u64, status: rt_subagents::GoalStatus) {
+        sid := self.sessions[si].sid;
+        if self.active_goal(si).is_none() {
+            return;
+        }
+        match self.goals.update_goal(&sid, status, false) {
+            updated: rt_subagents::Goal => {
+                self.sync_goal_clock(si, &updated, false);
+                self.goal_notice(si, &updated);
+            },
+            e: BorgError => {
+                turn := self.sessions[si].turn.id;
+                self.notice(si, turn, borg_proto::NOTICE_LEVEL_ERROR, e.show().bytes(), b"goal_error");
+            }
+        }
+    }
+
+    // After queued input, an active goal owns the next turn (including on restore).
+    fn continue_goal(&mut self, si: u64, g: &rt_subagents::Goal) -> bool {
+        if self.sessions[si].approvals.len() > 0 {
+            self.stop_active_goal(si, .Paused);
+            return false;
+        }
+        sid := self.sessions[si].sid;
+        used := self.sessions[si].usage_input + self.sessions[si].usage_output;
+        budget := match &g.token_budget { Some(b) => b, None => 0 };
+        if ((budget > 0) && (used >= budget)) || (self.sessions[si].idle_goal_turns >= 3) {
+            self.stop_active_goal(si, .Blocked);
+            return false;
+        }
+        has_w := (self.watchers.list_watchers(Some(sid)).len() > 0) || self.session_has_running_bg(si);
+        prompt := self.build_goal_continuation_prompt(si, g, has_w);
+        self.start_turn_with_blobs_direct(si, prompt.bytes(), &string[], false, false);
+        self.sessions[si].turn.is_goal_continuation = true;
+        true
     }
 
     fn plan_notice(&mut self, si: u64, snap: &rt_subagents::PlanSnapshot) {
@@ -7900,6 +7959,8 @@ impl Daemon {
                 if !next.is_team {
                     self.broadcast_pending_update(si);
                 }
+            } else if let Some(g) = self.active_goal(si) {
+                self.continue_goal(si, &g);
             }
         }
     }
@@ -8457,6 +8518,7 @@ impl Daemon {
             return;
         }
         if cancelled {
+            self.stop_active_goal(si, .Paused);
             self.complete_turn(si, borg_proto::TURN_STATE_CANCELLED, b"cancelled");
         } else {
             self.complete_turn(si, borg_proto::TURN_STATE_COMPLETED, b"");
@@ -9006,29 +9068,10 @@ impl Daemon {
         was_goal_cont := self.sessions[si].turn.is_goal_continuation;
         advanced_goal := self.sessions[si].turn.ran_non_wait_tool;
         if state == borg_proto::TURN_STATE_COMPLETED {
-            sid_g := self.sessions[si].sid;
-            if let Some(ag) = self.goals.get_goal(&sid_g) ?? None {
-                if ag.status == .Active {
-                    has_done := self.sessions[si].turn.saw_goal_complete || self.sessions[si].last_text.bytes().find("<!-- GOAL_COMPLETE -->").is_some();
-                    has_cancel := self.sessions[si].turn.saw_goal_cancelled || self.sessions[si].last_text.bytes().find("<!-- GOAL_CANCELLED -->").is_some();
-                    if has_done {
-                        match self.goals.update_goal(&sid_g, .Complete, false) {
-                            done_g: rt_subagents::Goal => {
-                                self.sync_goal_clock(si, &done_g, false);
-                                self.goal_notice(si, &done_g);
-                            },
-                            e: BorgError => {}
-                        }
-                    } else if has_cancel {
-                        match self.goals.update_goal(&sid_g, .Cleared, false) {
-                            clr_g: rt_subagents::Goal => {
-                                self.sync_goal_clock(si, &clr_g, false);
-                                self.goal_notice(si, &clr_g);
-                            },
-                            e: BorgError => {}
-                        }
-                    }
-                }
+            if self.sessions[si].turn.saw_goal_complete || self.sessions[si].last_text.bytes().find("<!-- GOAL_COMPLETE -->").is_some() {
+                self.stop_active_goal(si, .Complete);
+            } else if self.sessions[si].turn.saw_goal_cancelled || self.sessions[si].last_text.bytes().find("<!-- GOAL_CANCELLED -->").is_some() {
+                self.stop_active_goal(si, .Cleared);
             }
         }
         mut continued_goal := false;
@@ -9039,42 +9082,20 @@ impl Daemon {
                     self.broadcast_pending_update(si);
                 }
             } else if state == borg_proto::TURN_STATE_COMPLETED {
-                sid_g := self.sessions[si].sid;
-                if self.sessions[si].approvals.len() == 0 {
-                    if let Some(ag) = self.goals.get_goal(&sid_g) ?? None {
-                        if ag.status == .Active {
-                            if !was_goal_cont || advanced_goal {
-                                self.sessions[si].idle_goal_turns = 0;
-                            } else {
-                                self.sessions[si].idle_goal_turns += 1;
-                            }
-                            used_tok := self.sessions[si].usage_input + self.sessions[si].usage_output;
-                            over_budget := match &ag.token_budget {
-                                Some(b) => (b > 0) && (used_tok >= b),
-                                None => false
-                            };
-                            if over_budget || (self.sessions[si].idle_goal_turns >= 3) {
-                                self.sessions[si].idle_goal_turns = 0;
-                                match self.goals.update_goal(&sid_g, .Blocked, false) {
-                                    blk_g: rt_subagents::Goal => {
-                                        self.sync_goal_clock(si, &blk_g, false);
-                                        self.goal_notice(si, &blk_g);
-                                    },
-                                    e: BorgError => {}
-                                }
-                            } else {
-                                has_w := (self.watchers.list_watchers(Some(sid_g)).len() > 0) || self.session_has_running_bg(si);
-                                cont_prompt := self.build_goal_continuation_prompt(si, &ag, has_w);
-                                self.start_turn_with_blobs_direct(si, cont_prompt.bytes(), &string[], false, false);
-                                self.sessions[si].turn.is_goal_continuation = true;
-                                continued_goal = true;
-                            }
-                        }
+                if let Some(g) = self.active_goal(si) {
+                    if !was_goal_cont || advanced_goal {
+                        self.sessions[si].idle_goal_turns = 0;
+                    } else {
+                        self.sessions[si].idle_goal_turns += 1;
                     }
+                    continued_goal = self.continue_goal(si, &g);
                 }
                 if !continued_goal && self.settings.compaction.after_answer && !self.is_acp(si) {
                     self.maybe_start_compaction(si, false, false, false);
                 }
+            } else if state == borg_proto::TURN_STATE_FAILED {
+                // Provider recovery and fallback are exhausted. Do not replay failed work.
+                self.stop_active_goal(si, .Blocked);
             }
         }
         if (self.sessions[si].parent.len() > 0) && !continued_goal {
@@ -9235,6 +9256,11 @@ impl Daemon {
             }
             self.apply_pending_steers(si);
             return true;
+        }
+        // Esc with pending input redirects the turn. Only a real stop pauses the goal,
+        // including during compaction or at an idle turn boundary.
+        if pending_human.len() == 0 {
+            self.stop_active_goal(si, .Paused);
         }
         self.cancel_warm(si);
         self.cancel_mcp_cells_for(si, why);
