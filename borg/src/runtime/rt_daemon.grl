@@ -2480,7 +2480,7 @@ fn builtin_tool_schemas() -> rt_context::ToolSchema[] {
     t.push(rt_context::ToolSchema { name: "computer_use".to_string(), description: "Drive the private borg-display desktop: capabilities, health, list_windows, launch, screenshot, pointer_move, pointer_click, scroll, drag, key, type_text, clipboard_get, clipboard_set, close_window. Consequential actions wait for the human.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"dx\":{\"type\":\"number\"},\"dy\":{\"type\":\"number\"},\"from_x\":{\"type\":\"number\"},\"from_y\":{\"type\":\"number\"},\"to_x\":{\"type\":\"number\"},\"to_y\":{\"type\":\"number\"},\"button\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"keys\":{\"type\":\"string\"},\"hold_ms\":{\"type\":\"integer\"},\"text\":{\"type\":\"string\"},\"window_id\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"op\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "spawn_agent".to_string(), description: "Start a subagent session under this one with its own turn; optionally set provider, model, effort, speed (standard/fast/ultrafast), and an initial durable goal. Use wait_agent to collect results (and results also arrive as team messages).".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"task_name\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"speed\":{\"type\":\"string\",\"enum\":[\"standard\",\"fast\",\"ultrafast\"]},\"goal\":{\"type\":\"string\"},\"token_budget\":{\"type\":\"integer\"}},\"required\":[\"task_name\",\"message\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "configure_agent".to_string(), description: "Change an agent's or subagent's provider, model, reasoning effort, and/or speed tier (standard/fast/ultrafast). Omit target (or pass 'self') for this session, or pass a subagent path, name, session id, 'root', or 'director'.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"speed\":{\"type\":\"string\",\"enum\":[\"standard\",\"fast\",\"ultrafast\"]}}}".to_string() });
-    t.push(rt_context::ToolSchema { name: "scout".to_string(), description: "Start a read-only bounded exploration subagent routed via [scout] config (cannot edit files or delegate further).".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"task_name\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}},\"required\":[\"task_name\",\"message\"]}".to_string() });
+    t.push(rt_context::ToolSchema { name: "scout".to_string(), description: "Start a read-only bounded exploration subagent that cannot edit files or delegate. Inherits parent settings. If [scout] differs, use confirm_route=parent to inherit. Only confirm the exact proposed route with explicit human approval.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"task_name\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"confirm_route\":{\"type\":\"string\"}},\"required\":[\"task_name\",\"message\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "wait_agent".to_string(), description: "Wait for active subagents to finish, fail, request approval, or send a wake message. Returns a status line per direct child plus finished children's output.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"timeout_ms\":{\"type\":\"integer\"}}}".to_string() });
     t.push(rt_context::ToolSchema { name: "inspect_agent".to_string(), description: "Inspect a subagent's provider, model, status, detail, and recent transcript messages.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"include_tools\":{\"type\":\"boolean\"}},\"required\":[\"target\"]}".to_string() });
     t.push(rt_context::ToolSchema { name: "list_agents".to_string(), description: "List this team's agents with their paths, provider, model, status, phase, detail, and latest output.".to_string(), input_schema_json: "{\"type\":\"object\",\"properties\":{\"path_prefix\":{\"type\":\"string\"}}}".to_string() });
@@ -7181,7 +7181,7 @@ impl Daemon {
             cred := fresh_credential(&auth, .Claude, &base, now, "Claude")?;
             mut route := prov_router::anthropic_route(&cred) ?? return derr(b"Claude route");
             route.fast = fast || ultrafast;
-            route.refusal_fallback = self.settings.capabilities.effective().claude_refusal_fallback;
+            route.refusal_fallback = !self.sessions[si].is_scout && self.settings.capabilities.effective().claude_refusal_fallback;
             billing := if cred.billing == .Subscription { BILLING_SUBSCRIPTION } else { BILLING_API_KEY };
             if cred.billing == .Subscription {
                 route.device_id = self.claude_device_id_cached(&auth);
@@ -7579,7 +7579,7 @@ impl Daemon {
             cred := fresh_credential(&auth, .Claude, &base, prov_auth::now_ms(), "Claude") ?? return false;
             mut route := prov_router::anthropic_route(&cred) ?? return false;
             route.fast = self.sessions[si].fast || self.sessions[si].ultrafast;
-            route.refusal_fallback = self.settings.capabilities.effective().claude_refusal_fallback;
+            route.refusal_fallback = !self.sessions[si].is_scout && self.settings.capabilities.effective().claude_refusal_fallback;
             if cred.billing == .Subscription {
                 route.device_id = self.claude_device_id_cached(&auth);
                 route.account_uuid = self.claude_account_uuid_cached(&auth, &cred, &base);
@@ -8619,7 +8619,7 @@ impl Daemon {
         if !code.ends_with(b"content_filter") && self.fallback_route(si, why) {
             return;
         }
-        if code.ends_with(b"content_filter") {
+        if !self.sessions[si].is_scout && code.ends_with(b"content_filter") {
             hint := self.refusal_fallback_hint(si);
             if hint.len() > 0 {
                 self.fail_turn(si, f"{why.text()}{hint}".bytes());
@@ -8865,6 +8865,9 @@ impl Daemon {
     }
 
     fn fallback_route(&mut self, si: u64, why: &[u8]) -> bool {
+        if self.sessions[si].is_scout {
+            return false;
+        }
         routes := self.settings.resolve_fallback() ?? return false;
         cur := f"{self.provider_id(si)}|{self.sessions[si].model}";
         if !self.sessions[si].turn.tried_routes.contains(&cur) {
@@ -12841,7 +12844,7 @@ impl Daemon {
         auth.lane_key(&p).0.len() > 0
     }
 
-    fn resolve_scout_route(&self, si: u64) -> (string, string, string) {
+    fn configured_scout_route(&self) -> (string, string, string)? {
         mut specs := string[];
         if self.settings.scout.model.bytes().trim().len() > 0 {
             specs.push(self.settings.scout.model.bytes().trim().text());
@@ -12851,10 +12854,6 @@ impl Daemon {
                 specs.push(fb.bytes().trim().text());
             }
         }
-        specs.push("claude-haiku-5-5@xhigh".to_string());
-        specs.push("gpt-6-luna@xhigh".to_string());
-        specs.push("claude-haiku-5-5".to_string());
-        specs.push("claude-sonnet-5-5".to_string());
         for spec in &specs {
             if let Some(target) = self.route_target(spec.bytes()) {
                 (prov, mdl, eff) := target;
@@ -12863,11 +12862,38 @@ impl Daemon {
                     _ => true
                 };
                 if valid && self.provider_is_configured(prov.bytes()) {
-                    return (prov, mdl, eff);
+                    model := match self.find_catalog_entry(prov.bytes(), mdl.bytes()) {
+                        Some(ce) => ce.id.bytes().text(),
+                        None => mdl.bytes().trim().text()
+                    };
+                    return Some((prov, model, eff));
                 }
             }
         }
-        (self.sessions[si].provider.bytes().text(), self.sessions[si].model.bytes().text(), "".to_string())
+        None
+    }
+
+    fn resolve_scout_route(&self, si: u64, confirm: &[u8]) -> DaemonError!(string, string, string) {
+        parent := &self.sessions[si];
+        effort := self.turn_effort(si);
+        if confirm == b"parent" {
+            return (parent.provider.bytes().text(), parent.model.bytes().text(), effort);
+        }
+        if let Some(target) = self.configured_scout_route() {
+            (prov, mdl, eff) := target;
+            same := (prov == parent.provider) && (mdl == parent.model);
+            requested := if eff.len() > 0 { eff.bytes() } else { effort.bytes() };
+            actual := if same && (eff.len() == 0) { effort.bytes().text() } else { self.clamp_model_effort(prov.bytes(), mdl.bytes(), requested) };
+            route := f"{prov}/{mdl}@{actual}";
+            if (confirm == route.bytes()) || (same && (actual == effort) && (confirm.len() == 0)) {
+                return (prov, mdl, actual);
+            }
+            return derr(f"Scout not started: parent {parent.provider}/{parent.model}@{effort}; [scout] selected {route}. Retry with confirm_route='parent' to inherit, or confirm_route='{route}' only after the human explicitly approves that exact route.".bytes());
+        }
+        if confirm.len() > 0 {
+            return derr(b"Scout not started: confirmed route no longer selected. Retry without confirm_route to inherit from the parent.");
+        }
+        (parent.provider.bytes().text(), parent.model.bytes().text(), effort)
     }
 
     // Creates the child session, places it at `<caller path>/<name>` (the caller becomes a team
@@ -12893,7 +12919,7 @@ impl Daemon {
         for k, b in &mdl {
             if b == 64 { at_pos = k; }
         }
-        if at_pos < mdl.len() {
+        if !is_scout && (at_pos < mdl.len()) {
             if eff.len() == 0 {
                 eff = own(mdl[(at_pos + 1)..].trim().to_lower());
             }
@@ -12929,7 +12955,7 @@ impl Daemon {
             Some(ce) => ce.id.bytes().copy(),
             None => u8[]
         };
-        if norm_mdl.len() > 0 {
+        if !is_scout && (norm_mdl.len() > 0) {
             mdl = norm_mdl;
         }
         // The parent's own route is known to work; a model the caller names must be a full ID.
@@ -12972,7 +12998,11 @@ impl Daemon {
         self.sessions[ci].agent = path.bytes().text();
         self.sessions[ci].parent = self.sessions[si].raw.copy();
         self.sessions[ci].is_scout = is_scout;
-        if eff.len() > 0 {
+        if is_scout {
+            self.sessions[ci].effort = eff.text();
+            self.sessions[ci].fast = self.sessions[si].fast;
+            self.sessions[ci].ultrafast = self.sessions[si].ultrafast;
+        } else if eff.len() > 0 {
             self.sessions[ci].effort = self.clamp_model_effort(&prov, &mdl, &eff);
         } else {
             self.sessions[ci].effort = self.clamp_model_effort(&prov, &mdl, self.sessions[ci].effort.bytes());
@@ -13325,7 +13355,7 @@ impl Daemon {
     fn team_call(&mut self, si: u64, name: &[u8], args: &json::Value) -> DaemonError!json::Value {
         sid := self.sessions[si].sid;
         if name == b"scout" {
-            (prov, mdl, eff) := self.resolve_scout_route(si);
+            (prov, mdl, eff) := self.resolve_scout_route(si, jget_str(args, b"confirm_route").bytes())?;
             (ci, path) := self.spawn_agent_with_opts(si, jget_str(args, b"task_name").bytes(), jget_str(args, b"message").bytes(), prov.bytes(), mdl.bytes(), eff.bytes(), true)?;
             return jobj(json::Member[
                 jm("ok", jbool(true)),
@@ -13334,6 +13364,7 @@ impl Daemon {
                 jm("provider", jstr(self.sessions[ci].provider.bytes())),
                 jm("model", jstr(self.sessions[ci].model.bytes())),
                 jm("effort", jstr(self.sessions[ci].effort.bytes())),
+                jm("speed", jstr(self.session_speed_name(ci).bytes())),
                 jm("is_scout", jbool(true))
             ]);
         }

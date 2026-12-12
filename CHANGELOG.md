@@ -5,6 +5,10 @@ Git comparison.
 
 ## Unreleased (since 0.25.13)
 
+- Scouts inherit the parent's provider, model, reasoning effort and speed.
+  A different configured route now stops before launch and shows how to
+  [confirm that exact route or keep the parent](docs/scout.md#route-confirmation).
+
 - A leading `y` now types into an empty prompt even with transcript text
   selected. Use Ctrl+C or Ctrl+Shift+C to copy the selection.
 

@@ -1223,8 +1223,20 @@ fn test_team_image_and_disk_full(t: &mut Tally, mock: &str) {
     check(t, dup_tool.len() == 0, f"parity2: turn_request tool names are strictly unique (dup={dup_tool})");
 
     // 2. scout + local get_message_status + acknowledge_team_message + broadcast_team + list_instances + team.roster/promote.
-    (sc_ok, sc_out) := tool(&mut d, pi, "scout", "{\"task_name\":\"scout1\",\"message\":\"inspect store\"}");
-    check(t, sc_ok && contains(sc_out.bytes(), b"/root/scout1"), f"parity2: scout spawned ({sc_out})");
+    (set_ok, _) := tool(&mut d, pi, "configure_agent", "{\"effort\":\"low\",\"speed\":\"fast\"}");
+    args := "{\"task_name\":\"scout1\",\"message\":\"inspect store\"}";
+    d.settings.scout.model = "gpt-6-luna@high".to_string();
+    (switched, why) := tool(&mut d, pi, "scout", args);
+    check(t, !switched && contains(why.bytes(), b"claude/mock-model@low") && contains(why.bytes(), b"openai/gpt-6-luna@high"),
+        f"parity2: scout reports both routes before spawning ({why})");
+    d.settings.scout.model = "gpt-6.2-sol@high".to_string();
+    (stale, _) := tool(&mut d, pi, "scout", "{\"task_name\":\"scout1\",\"message\":\"inspect store\",\"confirm_route\":\"openai/gpt-6-luna@high\"}");
+    check(t, !stale, "parity2: confirmation cannot authorize a different model");
+    d.settings.scout.model = "".to_string();
+    (sc_ok, sc_out) := tool(&mut d, pi, "scout", args);
+    check(t, set_ok && sc_ok && contains(sc_out.bytes(), b"/root/scout1") && contains(sc_out.bytes(), b"\"provider\":\"claude\"")
+        && contains(sc_out.bytes(), b"\"model\":\"mock-model\"") && contains(sc_out.bytes(), b"\"effort\":\"low\"") && contains(sc_out.bytes(), b"\"speed\":\"fast\""),
+        f"parity2: default scout inherits the caller's route, effort and speed ({sc_out})");
     (li_ok, li_out) := tool(&mut d, pi, "list_instances", "{}");
     check(t, li_ok && contains(li_out.bytes(), b"instances"), f"parity2: list_instances works ({li_out})");
     (sm_ok, sm_out) := tool(&mut d, pi, "send_message", "{\"target\":\"scout1\",\"message\":\"hello via short name\",\"wake\":false}");
@@ -1264,6 +1276,11 @@ fn test_team_image_and_disk_full(t: &mut Tally, mock: &str) {
     (gi_ok, gi_out) := tool(&mut d, pi, "show_image", "{\"paths\":[\"dot.gif\"],\"caption\":\"red dot\"}");
     check(t, gi_ok && contains(gi_out.bytes(), b"\"width\":1") && contains(gi_out.bytes(), b"\"blob_id\""),
         f"parity2: show_image decodes GIF and stores blob ({gi_out})");
+
+    d.settings.scout.fallback.push("gpt-6-luna@high".to_string());
+    (confirmed, alt) := tool(&mut d, pi, "scout", "{\"task_name\":\"approved\",\"message\":\"inspect store\",\"confirm_route\":\"openai/gpt-6-luna@high\"}");
+    check(t, confirmed && contains(alt.bytes(), b"\"provider\":\"openai\"") && contains(alt.bytes(), b"\"model\":\"gpt-6-luna\"")
+        && contains(alt.bytes(), b"\"effort\":\"high\""), f"parity2: explicit confirmation admits the exact configured fallback ({alt})");
 
     c.free();
     d.shutdown();

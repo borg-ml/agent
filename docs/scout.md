@@ -8,21 +8,30 @@ are not dumped into the calling model's context. It is instructed to report
 concise findings with paths and evidence, not edit files or delegate further;
 this is a task brief, not a read-only security sandbox.
 
-Configure the next scout call in the user `agent.toml` (also exposed through
-`get_agent_settings` / `update_agent_settings`):
+## Route confirmation
+
+By default a scout uses the parent's provider, model, current reasoning effort
+and speed. There is no built-in list of alternative scout models. To always
+use the parent for one call, pass `confirm_route="parent"`.
+
+An optional `[scout]` section in `agent.toml` proposes a route. For example:
 
 ```toml
 [scout]
 model = "claude-haiku-5-5@xhigh"
 fallback = ["gpt-6-luna@xhigh"]
-allow_api_billing = false
 ```
 
-Model routes use the same `model@effort` or `provider/model@effort` syntax as
-[model fallback](model-fallback.md). Change either effort suffix to change its
-reasoning effort, reorder/replace the fallback list, or set it to `[]` to disable
-fallback. Settings apply on the next call; the main session's configuration is
-unchanged. Defaults are shown above. Scout selects the first admissible route
-and carries the configured chain into the child for usage-limit recovery.
-No route spends API credit unless `allow_api_billing` is explicitly enabled.
-Normal subagent permission, stop, concurrency and admission rules still apply.
+Borg checks `model` and then `fallback` in order. If no route is usable, it
+uses the parent. An omitted effort inherits the parent's effort, adjusted to
+what the selected model supports. If the selected provider, model or effort
+differs, **no child is created**. The error shows both routes and two options:
+
+- Retry with `confirm_route="parent"` to keep the parent's settings.
+- Only after the human approves the exact alternative, retry with the value
+  shown in the error, for example `confirm_route="claude/claude-haiku-5-5@xhigh"`.
+  A different selection on retry requires a new confirmation.
+
+Confirmation applies to one call and never edits settings. The result reports
+provider, model, effort and speed. The fallback list is for selection before
+launch; automatic turn recovery cannot switch a scout to another model.
