@@ -933,6 +933,14 @@ pub fn append_event(store: u64, session_id: &str, kind: u32, payload: &[u8], dur
 
 // Every event of the session with seq > `after_seq`, oldest first.
 pub fn read_events(store: u64, session_id: &str, after_seq: u64) -> borg_types::BorgError!StoredEvent[] {
+    read_event_kinds(store, session_id, after_seq, None)
+}
+
+pub fn read_event_kinds(store: u64, session_id: &str, after_seq: u64, kinds: (u32, u32)?) -> borg_types::BorgError!StoredEvent[] {
+    (filter, a, b) := match kinds {
+        Some(pair) => { (x, y) := pair; (true, x, y) },
+        None => (false, 0.wrap_u32(), 0.wrap_u32())
+    };
     sid := ffi_store::cstring(session_id.bytes());
     mut out := StoredEvent[];
     mut after := after_seq;
@@ -942,7 +950,11 @@ pub fn read_events(store: u64, session_id: &str, after_seq: u64) -> borg_types::
         mut count := ffi_store::U32Out { val: 0 };
         mut rc: i32 = 0;
         unsafe {
-            rc = ffi_store::borg_store_read_events(store, sid.cstr(), after, 1024, 0, &mut buf, &mut len, &mut count);
+            if filter {
+                rc = ffi_store::borg_store_read_event_kinds(store, sid.cstr(), after, a, b, 1024, &mut buf, &mut len, &mut count);
+            } else {
+                rc = ffi_store::borg_store_read_events(store, sid.cstr(), after, 1024, 0, &mut buf, &mut len, &mut count);
+            }
         }
         if rc == ffi_store::BORG_ERR_BUFFER_TOO_SMALL {
             buf = u8[0; len.val + 1024];

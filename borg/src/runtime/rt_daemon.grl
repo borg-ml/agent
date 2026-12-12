@@ -1610,6 +1610,7 @@ struct Session {
     turn: Turn,
     queue: QueuedPrompt[],
     projector: rt_context::PromptProjector,
+    history_loaded: bool,
     compaction: rt_context::CompactionManager[],
     approvals: Approval[],
     undo: rt_undo::UndoEngine,
@@ -2441,6 +2442,17 @@ fn open_ctx_store(dir: &[u8]) -> u64 {
 
 fn ctx_upsert(st: u64, s: &SessionId, cwd: &[u8], provider: &[u8], model: &[u8]) {
     sid := cz(s.uuid.format().bytes());
+    // Existing context rows already satisfy the journal FK. Don't rewrite their
+    // team metadata or advance the catalog on every restart.
+    mut probe := u8[];
+    mut len := ffi_store::SizeOut { val: 0 };
+    mut rc: i32 = 0;
+    unsafe {
+        rc = ffi_store::borg_store_get_session(st, sid.cstr(), &mut probe, &mut len);
+    }
+    if (rc == ffi_store::BORG_ERR_BUFFER_TOO_SMALL) || (rc == ffi_store::BORG_OK) {
+        return;
+    }
     team := cz(b"/root");
     c := cz(cwd);
     p := cz(provider);
@@ -3123,10 +3135,6 @@ impl Daemon {
         sid := info.session;
         ctx_upsert(self.ctx_store, &sid, info.cwd.bytes(), info.provider.bytes(), info.model.bytes());
         skey := sid.uuid.format();
-        projector := match rt_context::PromptProjector::restore(self.ctx_store, &skey, static_prefix(&self.prefix_tools, &self.prefix_notes), 1048576) {
-            p: rt_context::PromptProjector => p,
-            e: BorgError => rt_context::PromptProjector::new(static_prefix(&self.prefix_tools, &self.prefix_notes), 1048576)
-        };
         mut title := info.title.bytes().text();
         if title.len() == 0 {
             title = "New session".to_string();
@@ -3197,7 +3205,8 @@ impl Daemon {
             blocks: LiveBlock[],
             turn: idle_turn(),
             queue: QueuedPrompt[],
-            projector: projector,
+            projector: rt_context::PromptProjector::new(static_prefix(&self.prefix_tools, &self.prefix_notes), 1048576),
+            history_loaded: false,
             compaction: [new_compaction(&self.settings.compaction)],
             approvals: Approval[],
             undo: rt_undo::UndoEngine::new(),
@@ -6316,6 +6325,7 @@ impl Daemon {
     // Encodes each context image of session `si` not yet seen once, so every request sends the
     // same bytes for it and the provider's prompt cache keeps matching.
     fn prepare_model_images(&mut self, si: u64) {
+        self.ensure_history(si);
         mut todo := string[];
         for m in &self.sessions[si].projector.history {
             for part in &m.parts {
@@ -6556,7 +6566,22 @@ impl Daemon {
         self.open_stream(si);
     }
 
+    // Restore once, before even the first append: a later restore must never
+    // replace a live turn or lose an in-memory record after a failed write.
+    fn ensure_history(&mut self, si: u64) {
+        if self.sessions[si].history_loaded {
+            return;
+        }
+        projector := match rt_context::PromptProjector::restore(self.ctx_store, &self.sessions[si].key, static_prefix(&self.prefix_tools, &self.prefix_notes), 1048576) {
+            p: rt_context::PromptProjector => p,
+            e: BorgError => rt_context::PromptProjector::new(static_prefix(&self.prefix_tools, &self.prefix_notes), 1048576)
+        };
+        self.sessions[si].projector = projector;
+        self.sessions[si].history_loaded = true;
+    }
+
     fn record(&mut self, si: u64, msg: rt_context::ContextMessage) {
+        self.ensure_history(si);
         key := self.sessions[si].key.bytes().text();
         st := self.ctx_store;
         recorded := match self.sessions[si].projector.record(st, &key, msg.clone()) {
@@ -6880,7 +6905,8 @@ impl Daemon {
         out
     }
 
-    pub fn turn_request(&self, si: u64) -> prov_types::TurnRequest {
+    pub fn turn_request(&mut self, si: u64) -> prov_types::TurnRequest {
+        self.ensure_history(si);
         self.turn_request_with_messages(si, self.history(si), uuid_text(&new_uuid()))
     }
 
@@ -7285,7 +7311,8 @@ impl Daemon {
         }
     }
 
-    fn effective_context_tokens(&self, si: u64) -> u64 {
+    fn effective_context_tokens(&mut self, si: u64) -> u64 {
+        self.ensure_history(si);
         est := self.sessions[si].projector.total_tokens();
         rep := self.sessions[si].context_used;
         if rep > est { rep } else { est }
@@ -11920,7 +11947,9 @@ impl Daemon {
     fn rebuild_prefix(&mut self) {
         self.prefix_tools = self.tool_schemas();
         for si in self.sessions.len() {
-            self.sessions[si].projector.prefix = static_prefix(&self.prefix_tools, &self.prefix_notes);
+            if self.sessions[si].history_loaded {
+                self.sessions[si].projector.prefix = static_prefix(&self.prefix_tools, &self.prefix_notes);
+            }
         }
     }
 
@@ -12308,13 +12337,14 @@ impl Daemon {
         }
     }
 
-    fn team_roster_json(&self, si: u64) -> json::Value {
+    fn team_roster_json(&mut self, si: u64) -> json::Value {
         sid := self.sessions[si].sid;
         ti := self.team_of(&sid) ?? return json::Value::Null;
         root := self.subs[ti].session_of("/root") ?? return json::Value::Null;
         (dir_sid, dir_path, dir_epoch) := self.subs[ti].director_info();
         mut items := json::Value[];
-        for a in self.subs[ti].list_agents(None) {
+        agents := self.subs[ti].list_agents(None);
+        for a in agents {
             is_root := a.path == rt_subagents::ROOT_PATH;
             is_dir := a.session.eq(&dir_sid);
             mut parent_hex := "".to_string();
@@ -12328,6 +12358,7 @@ impl Daemon {
             mut active := (ph == "starting") || (ph == "running");
             mut waiting := (ph == "parked_on_watchers") || (ph == "awaiting_approval");
             if let Some(ai) = self.find_session(a.session.uuid.as_slice()) {
+                self.ensure_history(ai);
                 s := &self.sessions[ai];
                 if s.parent.len() > 0 {
                     parent_hex = uuid_text(&s.parent);
@@ -13240,12 +13271,13 @@ impl Daemon {
                 e: BorgError => { return berr("team.promote", &e); }
             };
             self.tree_delta(target_idx);
+            roster := self.team_roster_json(si);
             return jobj(json::Member[
                 jm("ok", jbool(true)),
                 jm("director_session_id", jstr(self.sessions[target_idx].key.bytes())),
                 jm("director_path", jstr(path.bytes())),
                 jm("director_epoch", jint(epoch)),
-                jm("team", self.team_roster_json(si))
+                jm("team", roster)
             ]);
         }
         if method == b"team.broadcast" {
@@ -13360,6 +13392,7 @@ impl Daemon {
             lim := jget_u64(args, b"limit", 20).min(100);
             inc_tools := jget_bool(args, b"include_tools");
             mut msgs := json::Value[];
+            self.ensure_history(ci);
             hist := &self.sessions[ci].projector.history;
             start := if hist.len() > lim { hist.len() - lim } else { 0 };
             for k in start..hist.len() {
@@ -14551,6 +14584,7 @@ impl Daemon {
     }
 
     fn acp_dispatch_prompt(&mut self, si: u64) -> DaemonError!() {
+        self.ensure_history(si);
         if self.sessions[si].acp.len() == 0 {
             return derr(b"ACP agent is gone");
         }
@@ -17281,6 +17315,16 @@ impl Daemon {
                 }
             }
         }
+        mut has_si := false;
+        mut si_idx: u64 = 0;
+        if let Some(x) = si {
+            has_si = true;
+            si_idx = x;
+        }
+        team := if has_si {
+            self.ensure_history(si_idx);
+            self.team_roster_json(si_idx)
+        } else { json::Value::Null };
         prefs := &self.settings.prefs;
         mut provider := self.cfg.provider.bytes().text();
         mut model := self.cfg.model.bytes().text();
@@ -17288,12 +17332,6 @@ impl Daemon {
         mut fast := prefs.fast;
         mut ultrafast := prefs.ultrafast;
         mut access := access_of(self.cfg.permission);
-        mut has_si := false;
-        mut si_idx: u64 = 0;
-        if let Some(x) = si {
-            has_si = true;
-            si_idx = x;
-        }
         if has_si {
             s := &self.sessions[si_idx];
             provider = s.provider.bytes().text();
@@ -17469,7 +17507,7 @@ impl Daemon {
             jm("turn_id", jint(turn_id)),
             jm("session_id", if has_si { jstr(self.sessions[si_idx].key.bytes()) } else { jstr(b"") }),
             jm("billing_label", jstr(billing_label.bytes())),
-            jm("team", if has_si { self.team_roster_json(si_idx) } else { json::Value::Null }),
+            jm("team", team),
             jm("pending_prompts", if has_si { self.pending_prompts_json(si_idx) } else { json::Value::Array(json::Value[]) })
         ])
     }

@@ -574,10 +574,8 @@ pub struct GoalPlanManager {
 // The payload of the newest event of `kind` in the session, if any.
 fn latest_payload(store: u64, session: &borg_types::SessionId, kind: u32) -> borg_types::BorgError!(u8[]?) {
     mut found: u8[]? = None;
-    for ev in rt_context::read_events(store, &session.uuid.format(), 0)? {
-        if ev.kind == kind {
-            found = Some(ev.payload);
-        }
+    for ev in rt_context::read_event_kinds(store, &session.uuid.format(), 0, Some((kind, kind)))? {
+        found = Some(ev.payload);
     }
     found
 }
@@ -964,7 +962,7 @@ impl TeamBus {
         mut bus := TeamBus::new(store);
         for m in members {
             bus.join(m.*);
-            for ev in rt_context::read_events(store, &m.uuid.format(), 0)? {
+            for ev in rt_context::read_event_kinds(store, &m.uuid.format(), 0, Some((EV_TEAM_MESSAGE, EV_TEAM_STATE)))? {
                 if ev.kind == EV_TEAM_MESSAGE {
                     msg := TeamMessage::decode(&ev.payload) ?? return err(.Protocol, "team", "corrupt message event");
                     bus.messages.push(msg);

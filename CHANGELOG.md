@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.25.12)
 
+- `borgd` starts faster with large session archives by loading conversation
+  history when a session needs it, rather than replaying every chat at startup.
+
 - An Esc sent for an earlier turn no longer stops the new turn when a
   terminal reconnects.
 

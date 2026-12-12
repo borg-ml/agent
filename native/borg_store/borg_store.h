@@ -195,6 +195,13 @@ BORG_STORE_API int32_t borg_store_read_events(BorgStore *st, const char *session
                                               size_t out_cap, size_t *out_len,
                                               uint32_t *out_count);
 
+/* Same record format and cursor, selecting only events of either kind in sequence order. */
+BORG_STORE_API int32_t borg_store_read_event_kinds(BorgStore *st, const char *session_id,
+                                                   uint64_t after_seq, uint32_t kind_a,
+                                                   uint32_t kind_b, uint32_t max_rows,
+                                                   uint8_t *out_buf, size_t out_cap,
+                                                   size_t *out_len, uint32_t *out_count);
+
 /* ---- Commands (atomic idempotency) -------------------------------------------------- */
 /* Appends the command event and records (idempotency_key -> seq, status, reply) in one
  * durable transaction. A retry with the same key returns duplicate=1 with the original

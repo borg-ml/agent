@@ -293,7 +293,7 @@ static const char *const WRITER_SQL[W_COUNT] = {
 #define DEVICE_FMT "SSiBBBBSSbq"
 
 enum {
-    R_EVENTS, R_SESSION, R_SESSIONS, R_SNAPSHOT, R_INFLIGHT_ALL, R_INFLIGHT_SESSION,
+    R_EVENTS, R_EVENT_KINDS, R_SESSION, R_SESSIONS, R_SNAPSHOT, R_INFLIGHT_ALL, R_INFLIGHT_SESSION,
     R_UNDO_LIST, R_PLAN_LIST, R_DEVICE, R_DEVICES, R_BLOB_INFO, R_MAX_CATALOG,
     R_FTS_CHANGED, R_FTS_EVENTS, R_COUNT
 };
@@ -301,6 +301,8 @@ enum {
 static const char *const READER_SQL[R_COUNT] = {
     [R_EVENTS] = "SELECT seq,kind,created_ms,turn_id,payload FROM events "
                  "WHERE session_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
+    [R_EVENT_KINDS] = "SELECT seq,kind,created_ms,turn_id,payload FROM events "
+                      "WHERE session_id=?1 AND seq>?2 AND kind IN (?3,?4) ORDER BY seq LIMIT ?5",
     [R_SESSION] = "SELECT " SESSION_COLS " FROM sessions WHERE session_id=?1",
     [R_SESSIONS] = "SELECT " SESSION_COLS " FROM sessions WHERE catalog_seq>?1 "
                    "ORDER BY catalog_seq LIMIT ?2",
@@ -2247,6 +2249,19 @@ int32_t borg_store_read_events(BorgStore *st, const char *session_id, uint64_t a
     int64_t limit = max_rows ? (int64_t)max_rows + 1 : -1;
     return pool_query(st, &st->jpool, R_EVENTS, "QIqSB", true, max_rows, max_bytes, out_buf, out_cap,
                       out_len, out_count, "tii", session_id, (int64_t)after_seq, limit);
+}
+
+int32_t borg_store_read_event_kinds(BorgStore *st, const char *session_id, uint64_t after_seq,
+                                    uint32_t kind_a, uint32_t kind_b, uint32_t max_rows,
+                                    uint8_t *out_buf, size_t out_cap, size_t *out_len,
+                                    uint32_t *out_count) {
+    if (!st || !valid_id(session_id) || !out_len || !out_count || (!out_buf && out_cap) ||
+        after_seq > INT64_MAX)
+        return BORG_ERR_INVALID;
+    int64_t limit = max_rows ? (int64_t)max_rows + 1 : -1;
+    return pool_query(st, &st->jpool, R_EVENT_KINDS, "QIqSB", true, max_rows, 0, out_buf, out_cap,
+                      out_len, out_count, "tiiii", session_id, (int64_t)after_seq,
+                      (int64_t)kind_a, (int64_t)kind_b, limit);
 }
 
 int32_t borg_store_commit_command(BorgStore *st, const char *idempotency_key, const char *session_id,
