@@ -49,6 +49,8 @@ jobs:
         if: runner.os == 'macOS'
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
+          # Intel runners ship compatible kegs but no longer get new bottles.
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
         run: |
           brew install openssl@3 sqlite zstd libpng jpeg-turbo webp giflib
           bash native/build-macos.sh
