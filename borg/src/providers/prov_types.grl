@@ -64,7 +64,10 @@ pub struct ThinkingBlock {
     pub id: string,
     pub text: string,
     pub signature: string,
-    pub encrypted_content: string
+    pub encrypted_content: string,
+    // Claude's server rewrite of prose the model wrote for the user before a tool call: shown
+    // as the assistant's message, replayed as the signed thinking block it is.
+    pub narration: bool
 }
 
 // A Claude refusal answered by its server-side fallback model; replayed so later requests keep it.

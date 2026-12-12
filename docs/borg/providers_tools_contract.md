@@ -198,7 +198,7 @@ Framing (`prov_types::SseFeed`): lines split on `\n` (CR stripped), a blank line
 | `message_start` | exactly once; `message` must be object; one placeholder block per `message.content` element |
 | `content_block_start` | `index` MUST equal current `blocks.len()` (< 16 384); push `content_block`; mark open. `tool_use` ⇒ "tool call started" |
 | `content_block_delta` | only for open index. `text_delta.text`→`text`, `thinking_delta.thinking`→`thinking`, `signature_delta.signature`→`signature` (string append); `input_json_delta.partial_json` appended to a per-index buffer (block must be `tool_use`); `citations_delta` ignored; anything else ⇒ protocol error |
-| `content_block_stop` | close; parse the JSON buffer (empty ⇒ `{}`) ⇒ `input` (parse failure ⇒ error); `tool_use` MUST have `id`,`name`, object `input` ⇒ "tool call done" |
+| `content_block_stop` | close; parse the JSON buffer (empty ⇒ `{}`) ⇒ `input` (parse failure ⇒ error); `tool_use` MUST have `id`,`name`, object `input` ⇒ "tool call done"; `thinking` ⇒ "thinking block done" with its text and signature, flagged `narration` when the signature (base64 protobuf) carries the tag `narration` at field 2.1.8: the server's rewrite of prose written for the user, which borgd shows as an assistant message and replays unchanged |
 | `message_delta` | `delta.stop_reason`; `usage` fields overwrite the running totals |
 | `message_stop` | finished; any later non-`ping` event is an error |
 | `ping` | ignored |

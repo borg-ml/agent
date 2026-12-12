@@ -5,6 +5,16 @@ Git comparison.
 
 ## Unreleased (since 0.25.11)
 
+- What Claude writes to you before a tool call always shows as a full message.
+  Claude's server returns some of these replies only as a rewritten note inside
+  a signed thinking block, and the transcript showed that note as a collapsed,
+  dimmed "Reasoned" row inside the actions group (in recent sessions, about one
+  signed block in eight). borgd now recognises these blocks by their signature
+  and shows the note in full as a Borg message, in order between the actions
+  and with any real reasoning kept as its own Reasoned row. It also counts as a
+  progress update. Claude still gets the block back unchanged. The server keeps
+  the original wording only in encrypted form, so these replies read as its
+  rewrite; `say` still delivers text word for word.
 - `wait_agent` blocks again after a finished subagent is given a follow-up task.
   It used to return at once on every call until that subagent finished again.
 - The model picker and settings offer `gpt-6.3-astra` (Astra 6.3) in place of

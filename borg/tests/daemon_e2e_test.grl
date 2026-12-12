@@ -2351,6 +2351,27 @@ fn test_subagent_uncapped_returns_and_acp_step_separation(t: &mut Tally, mock: &
     check(t, spin_until_idle(&mut c, &mut d, child_idx, 15000), "sub_uncap: ACP subagent turn completed");
     check(t, spin_until_idle(&mut c, &mut d, pi, 15000), "sub_uncap: parent settled after child report");
 
+    // 0. Progress text the agent streamed before each call is a message block ahead of that call.
+    mut order := "".to_string();
+    if let Some(child_raw) = rt_daemon::parse_uuid_text(rt_daemon::jget_str(&sp_v, b"session_id").bytes()) {
+        child_sid := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&child_raw)! };
+        for blk in &(rt_durable::read_blocks(&d.store, &child_sid, borg_types::Seq(0)) ?? rt_durable::JournalBlock[]) {
+            match &blk.block {
+                .Markdown(m) => {
+                    order.append(&f"message[{m.text.bytes()[0..m.text.len().min(40)].text()}]");
+                },
+                .Thinking(tb) => {
+                    order.append(&f"thinking[{tb.text}]");
+                },
+                .ToolCall(_) => {
+                    order.append("tool;");
+                },
+                _ => {}
+            }
+        }
+    }
+    check(t, order == "message[INTERIM_PROGRESS_ALPHA: starting scan.]tool;message[INTERIM_PROGRESS_BETA: checking second m]tool;message[FINAL_REPORT_HEAD:detail-line-0123456789]", f"sub_uncap: ACP pre-tool progress is a message block before its call ({order})");
+
     // 1. wait_agent returns full >14 KB final reply without 4,000 B cap or interim progress glue.
     (wa_ok, wa_out) := d.dispatch_tool(pi, b"wait_agent", b"{}");
     check(t, wa_ok, "sub_uncap: wait_agent succeeded");

@@ -8057,21 +8057,8 @@ impl Daemon {
                 }
                 self.sessions[si].turn.text.append(&t);
                 self.sessions[si].turn.step_text.append(&t);
-                now_td := mono_ms();
-                self.sessions[si].turn.last_text_delta_ms = now_td;
-                mut non_ws: u64 = 0;
-                for b in t.bytes() {
-                    if (b > 32) {
-                        non_ws += 1;
-                    }
-                }
-                self.sessions[si].turn.visible_chars_step += non_ws;
-                if self.sessions[si].turn.visible_chars_step >= 16 {
-                    self.sessions[si].turn.last_user_visible_ms = now_td;
-                    self.sessions[si].turn.tools_since_visible = 0;
-                    self.sessions[si].turn.last_nudge_ms = 0;
-                    self.sessions[si].turn.tools_since_nudge = 0;
-                }
+                self.sessions[si].turn.last_text_delta_ms = mono_ms();
+                self.note_visible_text(si, t.bytes());
                 if self.sessions[si].turn.text_block == 0 {
                     meta := self.assistant_meta(si);
                     id := self.block_open(si, turn, Block::Markdown(borg_types::MarkdownBlock { text: t.bytes().text(), meta: meta }));
@@ -8102,6 +8089,9 @@ impl Daemon {
                 self.sessions[si].turn.signature.append(&s);
             },
             .ThinkingBlockDone(tb) => {
+                if tb.narration {
+                    self.show_narration(si, tb.text.bytes());
+                }
                 self.sessions[si].turn.ordered_reasoning.push(rt_context::ContextPart::Thinking(rt_context::ThinkingPart {
                     text: tb.text,
                     signature: tb.signature,
@@ -8152,6 +8142,69 @@ impl Daemon {
             },
             _ => {}
         }
+    }
+
+    // Streamed text the user reads counts as a progress update once it has some substance.
+    fn note_visible_text(&mut self, si: u64, text: &[u8]) {
+        mut non_ws: u64 = 0;
+        for b in text {
+            if b > 32 {
+                non_ws += 1;
+            }
+        }
+        self.sessions[si].turn.visible_chars_step += non_ws;
+        if self.sessions[si].turn.visible_chars_step >= 16 {
+            self.sessions[si].turn.last_user_visible_ms = mono_ms();
+            self.sessions[si].turn.tools_since_visible = 0;
+            self.sessions[si].turn.last_nudge_ms = 0;
+            self.sessions[si].turn.tools_since_nudge = 0;
+        }
+    }
+
+    // A finished narration block streamed as reasoning: its text moves out of the live Thinking
+    // block into an assistant message committed in its place, after any reasoning before it. The
+    // model's context keeps the signed block; nothing is added to the step's text.
+    fn show_narration(&mut self, si: u64, text: &[u8]) {
+        if text.trim().len() == 0 {
+            return;
+        }
+        turn := self.sessions[si].turn.id;
+        tid := self.sessions[si].turn.text_block;
+        if tid != 0 {
+            self.block_commit(si, tid);
+            self.sessions[si].turn.text_block = 0;
+        }
+        message := Block::Markdown(borg_types::MarkdownBlock { text: text.text(), meta: self.assistant_meta(si) });
+        id := self.sessions[si].turn.thinking_block;
+        mut before: u8[]? = None;
+        if let Some(bi) = self.live_index(si, id) {
+            match &self.sessions[si].blocks[bi].block {
+                .Thinking(t) => {
+                    live := t.text.bytes();
+                    if live.ends_with(text) {
+                        before = Some(live[0..live.len() - text.len()].copy());
+                    }
+                },
+                _ => {}
+            }
+        }
+        mut in_place := false;
+        if let Some(reasoning) = before {
+            in_place = reasoning.trim().len() == 0;
+            if !in_place {
+                bi := self.live_index(si, id) ?? return;
+                self.sessions[si].blocks[bi].block = Block::Thinking(borg_types::ThinkingBlock { text: reasoning.text(), collapsed: false, duration_ms: None });
+            }
+        }
+        if in_place {
+            self.sessions[si].turn.thinking_block = 0;
+            self.block_replace(si, id, message);
+            self.block_commit(si, id);
+        } else {
+            self.close_thinking(si);
+            self.commit_new(si, turn, message);
+        }
+        self.note_visible_text(si, text);
     }
 
     // Commits the step's live Thinking block, collapsed, with how long it ran.

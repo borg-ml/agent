@@ -653,6 +653,7 @@ impl ResponsesStream {
                             text: summary,
                             signature: "".text(),
                             encrypted_content: encrypted,
+                            narration: false,
                         }
                     )
                 );

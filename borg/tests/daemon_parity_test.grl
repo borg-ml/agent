@@ -343,6 +343,61 @@ fn test_thinking(t: &mut Tally, mock: &str) {
     rm_rf(root.bytes());
 }
 
+// ---- 1b: Claude's narration (prose rewritten into a signed thinking block) is a message -------
+
+fn test_narration(t: &mut Tally, mock: &str) {
+    root := tmp_root("narration");
+    write_claude_login(&root, prov_auth::now_ms() + 7200000);
+    mut d := rt_daemon::Daemon::start(daemon_cfg(&root, mock))!;
+    raw := rt_daemon::new_uuid();
+    si := d.create_session(&raw, f"{root}/ws".bytes(), b"narration", b"claude", b"claude-opus-5-5")!;
+    base := seen(mock).len();
+    d.submit_prompt(si, b"NARRATION_PROBE: read the plan and report.", false);
+    check(t, spin_idle(&mut d, si, 20000), "narration: turn completed");
+    mut order := "".to_string();
+    if let Some(u) = borg_types::Uuid::from_slice(&raw) {
+        rows := rt_durable::restore_blocks(&d.store, &borg_types::SessionId { uuid: u }) ?? rt_durable::JournalBlock[];
+        for jb in &rows {
+            match &jb.block {
+                .Thinking(tb) => {
+                    order.append(&f"thinking[{tb.text}]");
+                },
+                .Markdown(m) => {
+                    order.append(&f"message[{m.text}]");
+                },
+                .ToolCall(tc) => {
+                    order.append(&f"tool[{tc.tool_name}]");
+                },
+                _ => {}
+            }
+        }
+    }
+    want := "thinking[Weighing the plan.\n\n]message[Two options:\n\n1. Read the plan\n2. Report back\n\nReading the plan now.]tool[get_plan]message[The plan is empty, so I am wrapping up.\n\n]message[Done.]";
+    check(t, order == want, f"narration: shown in full as messages in step order, reasoning alone stays Thinking ({order})");
+    all := seen(mock);
+    mut turns := json::Value[];
+    for k in all.len() {
+        if (k >= base) && text_at(&all[k], b"path").starts_with("/v1/messages") {
+            turns.push(body_of(&all[k]));
+        }
+    }
+    check(t, turns.len() == 2, f"narration: two Messages requests ({turns.len()})");
+    if turns.len() == 2 {
+        mut replayed := "".to_string();
+        msgs_v := sub(&turns[1], b"messages");
+        if let Some(msgs) = msgs_v.as_array() {
+            for m in msgs {
+                if text_at(m, b"role") == "assistant" {
+                    replayed = json::to_text(m);
+                }
+            }
+        }
+        check(t, contains(replayed.bytes(), b"CAQSIQoRCBQYAjgBQgluYXJyYXRpb24SDLUexWYLtKlbA/2Pzg==") && contains(replayed.bytes(), b"Reading the plan now.") && !contains(replayed.bytes(), b"\"type\":\"text\""), f"narration: replayed to Claude as the signed thinking block, with no text copy ({replayed})");
+    }
+    d.shutdown();
+    rm_rf(root.bytes());
+}
+
 // ---- borg.control over the PQC tunnel ------------------------------------------------------------
 
 fn msg_hello() -> u8[] {
@@ -1233,6 +1288,7 @@ fn main() -> u64 {
     mut mc := child;
     check(&mut t, mock.len() > 0, "mock provider started");
     test_thinking(&mut t, &mock);
+    test_narration(&mut t, &mock);
     test_control(&mut t, &mock);
     test_mcp_lsp(&mut t, &mock);
     test_peers(&mut t, &mock);
@@ -1286,6 +1342,32 @@ class H(http.server.BaseHTTPRequestHandler):
             if body.get('program') == 'cedar_ember' and body.get('grant_id') == 'grant-1':
                 return self.reply(200, {'ok': True})
             return self.reply(400, {'error': 'unexpected reset payload'})
+        if self.path.startswith('/v1/messages') and 'NARRATION_PROBE' in raw:
+            body = json.loads(raw)
+            last = body['messages'][-1].get('content')
+            answered = isinstance(last, list) and any(isinstance(b, dict) and b.get('type') == 'tool_result' for b in last)
+            tsig = 'CAQSIAoQCBQYAjgBQgh0aGlua2luZxIMtR7FZgu0qVsD/Y/O'
+            nsig = 'CAQSIQoRCBQYAjgBQgluYXJyYXRpb24SDLUexWYLtKlbA/2Pzg=='
+            if answered:
+                blocks, stop = [('thinking', 'The plan is empty, so I am wrapping up.\\n\\n', nsig), ('text', 'Done.')], 'end_turn'
+            else:
+                blocks, stop = [('thinking', 'Weighing the plan.\\n\\n', tsig), ('thinking', 'Two options:\\n\\n1. Read the plan\\n2. Report back\\n\\nReading the plan now.', nsig), ('tool_use', 'toolu_np1', 'get_plan')], 'tool_use'
+            ev = [('message_start', {'type': 'message_start', 'message': {'id': 'msg_n', 'type': 'message', 'role': 'assistant', 'model': body.get('model'), 'content': [], 'stop_reason': None, 'stop_sequence': None, 'usage': {'input_tokens': 200, 'output_tokens': 1}}})]
+            for i, b in enumerate(blocks):
+                if b[0] == 'thinking':
+                    ev += [('content_block_start', {'type': 'content_block_start', 'index': i, 'content_block': {'type': 'thinking', 'thinking': '', 'signature': ''}}),
+                           ('content_block_delta', {'type': 'content_block_delta', 'index': i, 'delta': {'type': 'thinking_delta', 'thinking': b[1]}}),
+                           ('content_block_delta', {'type': 'content_block_delta', 'index': i, 'delta': {'type': 'signature_delta', 'signature': b[2]}})]
+                elif b[0] == 'text':
+                    ev += [('content_block_start', {'type': 'content_block_start', 'index': i, 'content_block': {'type': 'text', 'text': ''}}),
+                           ('content_block_delta', {'type': 'content_block_delta', 'index': i, 'delta': {'type': 'text_delta', 'text': b[1]}})]
+                else:
+                    ev += [('content_block_start', {'type': 'content_block_start', 'index': i, 'content_block': {'type': 'tool_use', 'id': b[1], 'name': b[2], 'input': {}}}),
+                           ('content_block_delta', {'type': 'content_block_delta', 'index': i, 'delta': {'type': 'input_json_delta', 'partial_json': '{}'}})]
+                ev.append(('content_block_stop', {'type': 'content_block_stop', 'index': i}))
+            ev += [('message_delta', {'type': 'message_delta', 'delta': {'stop_reason': stop, 'stop_sequence': None}, 'usage': {'output_tokens': 5}}),
+                   ('message_stop', {'type': 'message_stop'})]
+            return self.send_body(200, 'text/event-stream', sse(ev))
         if self.path.startswith('/v1/messages'):
             body = json.loads(raw)
             reply_text = 'Thought it through.'

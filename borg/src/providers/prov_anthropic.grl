@@ -4,6 +4,7 @@ module prov_anthropic;
 use json;
 use strings;
 use sha256;
+use net_http;
 use prov_types;
 
 pub fn oauth_url() -> &'static str {
@@ -1070,6 +1071,77 @@ fn merge_usage(usage: &mut prov_types::UsageStats, u: &json::Value) {
     }
 }
 
+// The first length-delimited field `field` of the protobuf message `msg`.
+fn pb_field(msg: &[u8], field: u64) -> u8[]? {
+    mut at: u64 = 0;
+    while at < msg.len() {
+        key := pb_varint(msg, &mut at)?;
+        wire := key & 7;
+        if wire == 0 {
+            pb_varint(msg, &mut at)?;
+        } else if wire == 1 {
+            at += 8;
+        } else if wire == 5 {
+            at += 4;
+        } else if wire == 2 {
+            n := pb_varint(msg, &mut at)?;
+            if n > msg.len() - at.min(msg.len()) {
+                return None;
+            }
+            if (key >> 3) == field {
+                return Some(msg[at..at + n].copy());
+            }
+            at += n;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn pb_varint(msg: &[u8], at: &mut u64) -> u64? {
+    mut v: u64 = 0;
+    mut shift: u64 = 0;
+    while (at.* < msg.len()) && (shift < 64) {
+        b := msg[at.*];
+        at.* += 1;
+        v = v | ((b & 127).u64() << shift);
+        if b < 128 {
+            return Some(v);
+        }
+        shift += 7;
+    }
+    None
+}
+
+// Claude's server returns some prose the model writes for the user before a tool call only as a
+// thinking block holding its rewrite. Such a block's signature (base64 protobuf) carries the tag
+// `narration` at field 2.1.8, where reasoning carries `thinking`.
+pub fn is_narration_signature(signature: &[u8]) -> bool {
+    mut b64 := u8[];
+    for c in signature {
+        if c > 32 {
+            b64.push(c);
+        }
+    }
+    while b64.len() % 4 != 0 {
+        b64.push(61);
+    }
+    let Some(raw) = net_http::base64_decode(&b64) else {
+        return false;
+    };
+    let Some(outer) = pb_field(&raw, 2) else {
+        return false;
+    };
+    let Some(inner) = pb_field(&outer, 1) else {
+        return false;
+    };
+    match pb_field(&inner, 8) {
+        Some(tag) => tag == "narration",
+        None => false
+    }
+}
+
 fn stop_of(reason: &[u8]) -> prov_types::StopReason {
     if reason == "tool_use" {
         return .ToolUse;
@@ -1406,6 +1478,7 @@ impl Stream {
                             text: self.blocks[index].thinking_text.text(),
                             signature: self.blocks[index].thinking_sig.text(),
                             encrypted_content: "".text(),
+                            narration: is_narration_signature(&self.blocks[index].thinking_sig),
                         }
                     )
                 );

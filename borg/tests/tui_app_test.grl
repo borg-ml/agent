@@ -4018,6 +4018,39 @@ fn compaction_start_end_and_resume_regressions(st: &mut Stats) {
     check(st, "TurnStateChanged empty detail clears compacting status label", app.model.status_label.len() == 0);
 }
 
+// What the agent writes before a call is its reply, shown in full between the runs: right after
+// an incoming team message, and when it streamed as reasoning first (Claude's narration, which
+// borgd commits as a message under the same block id).
+fn pre_tool_text_renders_as_a_message(st: &mut Stats) {
+    mut app := tui_app::AppController::new(100, 40);
+    header(&mut app);
+    app.session_id = sid();
+    app.model.header.sync = .Live;
+    app.model.items.push(tui_widgets::Item::tool(950, "exec", "ls", tui_widgets::TOOL_SUCCEEDED));
+    mut msg := tui_widgets::Item::message(.AgentMsg, 951, "Found three failing tests.");
+    msg.label = "/root/scout".bytes().copy();
+    app.model.items.push(msg);
+    reply := "Thanks, scout. Two options:\n\n1. Fix the parser first\n2. Rewrite the lexer\n\nGoing with option 1 now, because it unblocks the rest of the suite and keeps this change small and easy to review.";
+    app.ingest(&thinking_replace_event(&sid(), 952, reply, false, false, 0));
+    frame(&mut app, 1000);
+    check(st, "narration streams as reasoning until borgd commits it", find_row(&app, "Reasoning").is_some());
+    app.ingest(&commit_event(&sid(), 952, reply));
+    app.model.items.push(tui_widgets::Item::tool(953, "exec", "cargo test", tui_widgets::TOOL_SUCCEEDED));
+    frame(&mut app, 1100);
+    team := find_row(&app, "Found three failing tests.") ?? 0;
+    badge := find_row(&app, "▌ borg ▐") ?? 0;
+    first := find_row(&app, "Thanks, scout. Two options:") ?? 0;
+    last := find_row(&app, "easy to review.") ?? 0;
+    call := find_row(&app, "cargo test") ?? 0;
+    check(st, "pre-tool reply is a message block, not a Reasoned row", (first != 0) && find_row(&app, "Reasoned").is_none() && find_row(&app, "Reasoning").is_none() && (badge != 0) && !row(&app, first).starts_with("  │"));
+    mut clipped := false;
+    for y in app.model.layout.status_y.u64() {
+        clipped = clipped || row(&app, y).find("…").is_some();
+    }
+    check(st, "pre-tool reply is shown in full", find_row(&app, "1. Fix the parser first").is_some() && find_row(&app, "2. Rewrite the lexer").is_some() && (last != 0) && !clipped);
+    check(st, "pre-tool reply sits between the team message and the next call", (team != 0) && (team < badge) && (badge < first) && (last < call));
+}
+
 fn main() -> u64 {
     mut st := Stats { passed: 0, failed: 0 };
     launch_88x56(&mut st);
@@ -4064,6 +4097,7 @@ fn main() -> u64 {
     goal_plan_resume_and_run_header_regressions(&mut st);
     subagent_controls_and_targeting_regressions(&mut st);
     compaction_start_end_and_resume_regressions(&mut st);
+    pre_tool_text_renders_as_a_message(&mut st);
     println(f"tui_app_test: {st.passed} passed, {st.failed} failed");
     if st.failed != 0 {
         return 1;

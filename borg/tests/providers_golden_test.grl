@@ -1257,6 +1257,94 @@ fn refusal_fallback_suite(t: &mut Suite) {
     t.check(declined, "refusal: a refused request is an explicit failure");
 }
 
+// Prose a model writes for the user before a tool call reaches borgd as text on every provider
+// path. Claude's server may return it only as a thinking block whose signature is tagged
+// `narration`; that block is flagged so borgd shows it as a message, not as reasoning.
+fn pre_tool_text_suite(t: &mut Suite) {
+    thinking_sig := "CAQSIAoQCBQYAjgBQgh0aGlua2luZxIMtR7FZgu0qVsD/Y/O";
+    narration_sig := "CAQSIQoRCBQYAjgBQgluYXJyYXRpb24SDLUexWYLtKlbA/2Pzg==";
+    claude := run_anthropic((
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-5\",\"content\":[],\"usage\":{\"input_tokens\":10}}}\n\n".text()
+            + "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n"
+            + "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Weighing it.\"}}\n\n"
+            + f"event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"{thinking_sig}\"}}}}\n\n"
+            + "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+            + "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n"
+            + "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"I'll run the tests now.\"}}\n\n"
+            + f"event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"{narration_sig}\"}}}}\n\n"
+            + "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n"
+            + "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"exec\",\"input\":{}}}\n\n"
+            + "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}\n\n"
+            + "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n"
+            + "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n"
+            + "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n").bytes(), 7);
+    mut blocks := "".text();
+    for e in &claude {
+        match e {
+            ThinkingBlockDone(b) => {
+                blocks.append(&f"{b.text}:{b.narration};");
+            },
+            _ => {}
+        }
+    }
+    t.eq(&blocks, "Weighing it.:false;I'll run the tests now.:true;", "anthropic: a narration-signed thinking block is flagged, reasoning is not");
+    t.check(!prov_anthropic::is_narration_signature("sig1") && !prov_anthropic::is_narration_signature(""), "anthropic: an unparseable signature is reasoning");
+
+    responses := run_responses((
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.1\",\"status\":\"in_progress\",\"output\":[]}}\n\n".text()
+            + "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n"
+            + "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"Checking the workspace.\"}\n\n"
+            + "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Checking the workspace.\"}]}}\n\n"
+            + "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"arguments\":\"\",\"call_id\":\"call_1\",\"name\":\"exec\"}}\n\n"
+            + "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\",\"call_id\":\"call_1\",\"name\":\"exec\"}}\n\n"
+            + "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":4}}}\n\n").bytes(), 9);
+    t.eq(&pre_tool_order(&responses), "text Checking the workspace.;tool;", "responses: commentary before a function_call is text, ahead of the call");
+
+    mut acp := prov_acp::AcpClient::new(prov_acp::antigravity());
+    acp.session_id = "s1".text();
+    mut acp_events := prov_acp::AcpEvent[];
+    acp.handle("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Reading the config.\"}}}}", &mut acp_events);
+    acp.handle("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c1\",\"title\":\"Read config\",\"kind\":\"read\",\"status\":\"in_progress\"}}}", &mut acp_events);
+    mut acp_order := "".text();
+    for e in &acp_events {
+        match e {
+            Provider(p) => {
+                acp_order.append(&order_token(p));
+            },
+            ToolRow(_) => {
+                acp_order.append("tool;");
+            },
+            _ => {}
+        }
+    }
+    t.eq(&acp_order, "text Reading the config.;tool;", "acp: a message chunk before a tool call is text, ahead of the call");
+}
+
+// Text, reasoning and calls in stream order; reasoning shows only its kind.
+fn pre_tool_order(events: &prov_types::ProviderEvent[]) -> string {
+    mut out := "".text();
+    for e in events {
+        out.append(&order_token(e));
+    }
+    out
+}
+
+fn order_token(e: &prov_types::ProviderEvent) -> string {
+    match e {
+        TextDelta(s) => {
+            return f"text {s};";
+        },
+        ThinkingDelta(_) => {
+            return "thinking;".text();
+        },
+        ToolCallStart(_) => {
+            return "tool;".text();
+        },
+        _ => {}
+    }
+    "".text()
+}
+
 fn reasoning_compaction_cache_suite(t: &mut Suite) {
     // 1. Anthropic multi-block thinking + redacted_thinking + compaction_delta SSE
     mut as := prov_anthropic::Stream::new();
@@ -1444,6 +1532,7 @@ fn main() -> u64 {
     mcp_suite(&mut t);
     reasoning_compaction_cache_suite(&mut t);
     refusal_fallback_suite(&mut t);
+    pre_tool_text_suite(&mut t);
     println(f"providers_golden_test: {t.passed} passed, {t.failed} failed");
     if t.failed > 0 {
         return 1;
