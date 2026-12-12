@@ -47,8 +47,20 @@ fn data_url(img: &prov_types::ImagePart) -> string {
     f"data:{img.media_type};base64,{img.data}"
 }
 
+// A Borg effort as the Responses API names it: `ultra`, Borg's step above max, is `max`, and
+// `persistent` (a time budget instead of a fixed effort) is `disabled` on the subscription.
+fn wire_level(effort: &[u8]) -> string {
+    if effort == "ultra" {
+        return "max".text();
+    }
+    if effort == "persistent" {
+        return "disabled".text();
+    }
+    effort.text()
+}
+
 // The Responses effort a turn sends, or "" when it sends no reasoning: no thinking mode, no
-// effort, or `none`/`off`. `ultra`, Borg's step above max, is sent as `max`.
+// effort, or `none`/`off`.
 fn wire_effort(req: &prov_types::TurnRequest) -> string {
     mode := req.thinking.mode.u8();
     effort := &req.thinking.effort;
@@ -59,10 +71,7 @@ fn wire_effort(req: &prov_types::TurnRequest) -> string {
         || (effort == "off") {
         return "".text();
     }
-    if effort == "ultra" {
-        return "max".text();
-    }
-    effort.text()
+    wire_level(effort)
 }
 
 // The Responses `service_tier` of a speed: fast runs at priority.
@@ -246,11 +255,17 @@ fn input_items(messages: &prov_types::Message[]) -> json::Value[] {
 }
 
 pub fn build_responses_body(req: &prov_types::TurnRequest, route: &ResponsesRoute) -> json::Value {
-    effort := wire_effort(req);
+    // The API key route runs persistent reasoning as a deadline with the hosted clock tool and no
+    // effort; it cannot move effort mid-conversation, so no baseline applies.
+    api_persistent := (route.account_id.len() == 0) && (wire_effort(req) == "disabled");
+    mut effort := wire_effort(req);
+    if api_persistent {
+        effort = "".text();
+    }
     mut input := input_items(&req.messages);
     mut top := effort.text();
     if effort.len() > 0 {
-        baseline := &route.baseline_effort;
+        baseline := wire_level(&route.baseline_effort);
         if (route.account_id.len() > 0) && (baseline.len() > 0) && (baseline != effort) {
             top = baseline.text();
             mut r := prov_types::JsonObject::new();
@@ -267,24 +282,37 @@ pub fn build_responses_body(req: &prov_types::TurnRequest, route: &ResponsesRout
     body.set("stream", .Bool(true));
     body.set("store", .Bool(false));
     body.set("input", .Array(input));
-    if req.tools.len() > 0 {
-        mut tools := json::Value[];
-        for tool in &req.tools {
-            mut t := prov_types::JsonObject::new();
-            t.str("type", "function");
-            t.str("name", &tool.name);
-            t.str("description", &tool.description);
-            t.set("strict", .Bool(false));
-            t.set("parameters", prov_types::json_clone(&tool.input_schema));
-            tools.push(t.value());
-        }
+    mut tools := json::Value[];
+    for tool in &req.tools {
+        mut t := prov_types::JsonObject::new();
+        t.str("type", "function");
+        t.str("name", &tool.name);
+        t.str("description", &tool.description);
+        t.set("strict", .Bool(false));
+        t.set("parameters", prov_types::json_clone(&tool.input_schema));
+        tools.push(t.value());
+    }
+    if api_persistent {
+        mut clock := prov_types::JsonObject::new();
+        clock.str("type", "clock");
+        tools.push(clock.value());
+    }
+    if tools.len() > 0 {
         body.set("tools", .Array(tools));
     }
     body.str("tool_choice", "auto");
     body.set("parallel_tool_calls", .Bool(true));
-    if top.len() > 0 {
+    if (top.len() > 0) || api_persistent {
         mut r := prov_types::JsonObject::new();
-        r.str("effort", &top);
+        if api_persistent {
+            mut deadline := prov_types::JsonObject::new();
+            deadline.str("deadline", "24h");
+            mut experimental := prov_types::JsonObject::new();
+            experimental.set("persistent", deadline.value());
+            r.set("experimental", experimental.value());
+        } else {
+            r.str("effort", &top);
+        }
         r.str("summary", "detailed");
         body.set("reasoning", r.value());
         body.set("include", .Array(json::Value[prov_types::jstr("reasoning.encrypted_content")]));

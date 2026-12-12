@@ -206,6 +206,16 @@ Explicit effort selections and team worker presets take precedence. The team
 roster shows the recorded effort level, never `default`; older sessions without
 a recorded level show `—` until their configuration is resolved.
 
+GPT-6.3 Astra also offers `persistent`: instead of a fixed effort, the model
+works to a 24-hour deadline that renews every 12 hours while the turn runs, and
+keeps improving and verifying its work until it is done. On the ChatGPT/Codex
+subscription Borg sends it as effort `disabled`, the way Codex does; with an
+OpenAI API key it uses the Responses API's persistent reasoning beta (a `24h`
+deadline with the hosted `clock` tool). Persistent turns can use far more
+tokens and reach usage limits sooner. Pick it like any other level, for example
+`configure_agent(effort="persistent")`. On a model that does not offer it, the
+model's default effort runs instead.
+
 ## Terminal frame rate
 
 The interface redraws on a bounded timer rather than once per streamed token, so

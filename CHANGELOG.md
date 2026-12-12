@@ -5,6 +5,14 @@ Git comparison.
 
 ## Unreleased (since 0.25.11)
 
+- GPT-6.3 Astra's new **persistent** reasoning level is available. Choose
+  `persistent` like any effort: the model works to a 24-hour deadline that
+  renews every 12 hours and keeps improving and verifying its work instead of
+  running at a fixed effort. It works on the ChatGPT/Codex subscription and
+  with an OpenAI API key. Switching effort mid-conversation on the subscription
+  no longer sends a redundant effort update when the earlier turns ran at
+  `ultra`.
+
 - Terminals stay responsive when the local daemon stops answering. They retry
   incomplete connections and keep unsent prompts, pastes and images editable
   until you press Enter after reconnecting.

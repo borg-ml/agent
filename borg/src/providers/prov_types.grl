@@ -500,10 +500,16 @@ pub fn effort_rank(effort: &[u8]) -> u64? {
     }
 }
 
-// The `allowed` level nearest `requested` by rank, an exact tie resolving upward (a caller asking
-// for xhigh where high and max exist meant "at least this much"); `fallback` when `requested` is
-// not a level or nothing is allowed.
+// `requested` when `allowed` lists it (also unranked modes such as `persistent`), else the
+// `allowed` level nearest it by rank, an exact tie resolving upward (a caller asking for xhigh
+// where high and max exist meant "at least this much"); `fallback` when `requested` is not a level
+// or nothing is allowed.
 pub fn snap_effort(requested: &[u8], allowed: &string[], fallback: &[u8]) -> string {
+    for level in allowed {
+        if level == requested {
+            return level.text();
+        }
+    }
     let Some(want) = effort_rank(requested) else {
         return fallback.text();
     };
@@ -511,7 +517,9 @@ pub fn snap_effort(requested: &[u8], allowed: &string[], fallback: &[u8]) -> str
     mut best_gap: u64 = 8;
     mut best_rank: u64 = 0;
     for level in allowed {
-        rank := effort_rank(level) ?? 0;
+        let Some(rank) = effort_rank(level) else {
+            continue;
+        };
         mut gap: u64 = 0;
         if rank > want {
             gap = rank - want;

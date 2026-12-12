@@ -278,12 +278,31 @@ fn responses_suite(t: &mut Suite) {
         ),
         "responses: configuration_update item"
     );
+    persistent := request("gpt-6.3-astra", prov_router::thinking_for("codex", "gpt-6.3-astra", "persistent"));
+    route.baseline_effort = "persistent".text();
+    t.eq(
+        &member(&prov_openai::build_responses_body(&persistent, &route), "reasoning.effort"),
+        "disabled",
+        "responses: persistent is sent as disabled on the subscription"
+    );
     route.account_id = "".text();
     keyed := prov_openai::build_responses_body(&high, &route);
     t.eq(
         &member(&keyed, "reasoning.effort"),
         "low",
         "responses: API key route has no effort updates"
+    );
+    api := prov_openai::build_responses_body(&persistent, &route);
+    t.check(
+        (member(&api, "reasoning.experimental.persistent.deadline") == "24h")
+            && (member(&api, "reasoning.effort") == "<none>")
+            && json::to_text(api.get("tools")!).contains("{\"type\":\"clock\"}"),
+        "responses: API key persistent reasoning is a deadline with the clock tool"
+    );
+    t.eq(
+        &prov_types::snap_effort("none", &string["low".text(), "persistent".text()], "x"),
+        "low",
+        "effort: persistent is not a rung"
     );
 }
 

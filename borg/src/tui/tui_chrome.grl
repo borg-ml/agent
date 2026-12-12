@@ -1141,7 +1141,9 @@ pub fn clamp_effort_to(efforts: &u8[][], current: &[u8], optional: bool) -> u8[]
     mut best_gap: u64 = 8;
     mut best_rank: u64 = 0;
     for e in efforts {
-        rank := effort_rank(e) ?? 0;
+        let Some(rank) = effort_rank(e) else {
+            continue;
+        };
         gap := if rank > want { rank - want } else { want - rank };
         if (gap < best_gap) || ((gap == best_gap) && (rank > best_rank)) {
             best = e.copy();

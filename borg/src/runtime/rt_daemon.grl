@@ -75,6 +75,10 @@ pub const INITIAL_CREDIT: u64 = 4194304;
 pub const APPROVAL_TTL_MS: u64 = 120000;
 // Re-opens of one step after transient provider failures, beyond the stream's own connect retries.
 pub const MAX_STEP_RETRIES: u64 = 6;
+// Persistent reasoning (`persistent` effort): each turn's time budget and how often it renews.
+const PERSISTENT_BUDGET_MS: u64 = 86400000;
+const PERSISTENT_REFRESH_MS: u64 = 43200000;
+const PERSISTENT_INSTRUCTIONS: string = "This turn runs in persistent mode: the user chose a time budget instead of a fixed reasoning effort because they want you to work harder and longer for a thorough, complete result. Use the budget to produce the best result you can, and keep improving and verifying your work before your final answer. Before ending the turn, ask what you would do next if the user simply replied \"keep going\"; if that would meaningfully improve, complete or verify the requested result within scope, do it now and reassess. Respect any time limit the user sets, and do not invent unrelated work or broaden your authority. Share answers and milestones with send_user_message while work continues. The deadline renews every 12 hours while you work, so do not rush or stop early because it approaches; check the time with `date -u` after long stretches.";
 pub const PAIR_TTL_DEFAULT_SECS: u64 = 600;
 pub const PAIR_TTL_MAX_SECS: u64 = 3600;
 pub const RELAY_BACKOFF_MIN_MS: u64 = 500;
@@ -1442,6 +1446,11 @@ struct Turn {
     auth_refreshed: bool,
     // The effort this turn runs at (the session's, raised by `ultrathink`).
     effort: string,
+    // A `persistent` turn's deadline, when it was last renewed, and whether the model has the
+    // persistent-mode instructions in its current context.
+    persistent_deadline_ms: u64,
+    persistent_renewed_ms: u64,
+    persistent_briefed: bool,
     // The live Thinking block of the step (0 = none) and when it opened.
     thinking_block: u64,
     thinking_ms: u64,
@@ -1524,6 +1533,9 @@ fn idle_turn() -> Turn {
         tried_routes: string[],
         auth_refreshed: false,
         effort: "".to_string(),
+        persistent_deadline_ms: 0,
+        persistent_renewed_ms: 0,
+        persistent_briefed: false,
         thinking_block: 0,
         thinking_ms: 0,
         pending_steers: QueuedPrompt[],
@@ -6434,6 +6446,10 @@ impl Daemon {
         if ultra {
             parts.push(rt_context::ContextPart::Text(f"<system-reminder>{ultrathink::ULTRATHINK_REMINDER}</system-reminder>"));
         }
+        persistent := self.persistent_turn_note(si);
+        if persistent.len() > 0 {
+            parts.push(rt_context::ContextPart::Text(persistent));
+        }
         mut acp_images := prov_types::ContentPart[];
         if emit_blocks && user_direct {
             ready := self.commit_human_prompt_blocks(si, id, text, blobs);
@@ -6610,6 +6626,31 @@ impl Daemon {
             volatile_notes.append(&counts_note);
         }
         volatile_notes
+    }
+
+    // A `persistent` turn works to a 24-hour deadline renewed every 12 hours, as Codex runs it.
+    // Returns the instructions with the deadline when the model's context lacks them, the new
+    // deadline when it renews, else "".
+    fn persistent_turn_note(&mut self, si: u64) -> string {
+        if self.sessions[si].turn.effort != "persistent" {
+            return "".to_string();
+        }
+        now := wall_ms();
+        t := &mut self.sessions[si].turn;
+        renew := (t.persistent_deadline_ms == 0) || (now >= t.persistent_renewed_ms + PERSISTENT_REFRESH_MS);
+        if renew {
+            t.persistent_renewed_ms = now;
+            t.persistent_deadline_ms = now + PERSISTENT_BUDGET_MS;
+        }
+        deadline := prov_router::rfc3339(t.persistent_deadline_ms);
+        if !t.persistent_briefed {
+            t.persistent_briefed = true;
+            return f"<system-reminder>{PERSISTENT_INSTRUCTIONS}\n\nThe task deadline is {deadline}.</system-reminder>";
+        }
+        if renew {
+            return f"<system-reminder>The task deadline is {deadline}. This replaces the previous task deadline.</system-reminder>";
+        }
+        "".to_string()
     }
 
     // Append-only durable volatile notes: recorded on the new message ONLY when changed so earlier
@@ -7344,6 +7385,7 @@ impl Daemon {
                 self.cancel_warm(si);
                 self.sessions[si].context_used = done.after_tokens;
                 self.sessions[si].cache.last_volatile_note = "".to_string();
+                self.sessions[si].turn.persistent_briefed = false;
                 turn := self.sessions[si].turn.id;
                 self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, f"{label.text()} {done.dropped_count} earlier messages ({done.before_tokens} -> {done.after_tokens} tokens).".bytes(), rt_context::COMPACTION_NOTICE_CODE.bytes());
                 return true;
@@ -7364,6 +7406,7 @@ impl Daemon {
                 self.cancel_warm(si);
                 self.sessions[si].context_used = done.after_tokens;
                 self.sessions[si].cache.last_volatile_note = "".to_string();
+                self.sessions[si].turn.persistent_briefed = false;
                 turn := self.sessions[si].turn.id;
                 self.notice(si, turn, borg_proto::NOTICE_LEVEL_INFO, f"Server-compacted {done.dropped_count} earlier messages ({done.before_tokens} -> {done.after_tokens} tokens; encrypted reasoning continuity preserved).".bytes(), rt_context::COMPACTION_NOTICE_CODE.bytes());
                 return true;
@@ -7744,6 +7787,7 @@ impl Daemon {
                 self.sessions[si].context_used = after_tok;
                 self.sessions[si].acp_peak_context = after_tok;
                 self.sessions[si].cache.last_volatile_note = "".to_string();
+                self.sessions[si].turn.persistent_briefed = false;
                 now := mono_ms();
                 elapsed_s := if (started_ms > 0) && (now >= started_ms) { (now - started_ms) / 1000 } else { 0 };
                 msg := if (before_tok > 0) && (after_tok > 0) {
@@ -9605,6 +9649,10 @@ impl Daemon {
         self.sessions[si].turn.calls.clear();
         self.sessions[si].turn.call_index = 0;
         if parts.len() > 0 {
+            persistent := self.persistent_turn_note(si);
+            if persistent.len() > 0 {
+                parts.push(rt_context::ContextPart::Text(persistent));
+            }
             self.append_volatile_if_changed(si, &mut parts);
             self.record(si, rt_context::ContextMessage { role: .ToolResult, parts: parts, seq: 0 });
         }
@@ -18971,6 +19019,9 @@ fn model_offers(provider: &[u8], model: &[u8]) -> (string[], bool, bool, bool) {
     if (p == "openai") || (p == "codex") {
         m := model.trim().to_lower();
         opt := (m != b"gpt-6-astra") && (m != b"gpt-6.2-astra") && (m != b"gpt-6.3-astra");
+        if m == b"gpt-6.3-astra" {
+            return (string["low", "medium", "high", "xhigh", "max", "ultra", "persistent"], opt, true, true);
+        }
         return (string["none", "low", "medium", "high", "xhigh", "max", "ultra"], opt, true, true);
     }
     if (p == "gemini") || (p == "antigravity") || (p == "google") || (p == "acp") || model.trim().to_lower().starts_with(b"gemini") {
