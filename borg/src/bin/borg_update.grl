@@ -38,6 +38,33 @@ done
 for file do mv -f \"stage/$file\" \"$prefix/$file\"; done
 ";
 
+fn install_unix(triple: &[u8], tag: &[u8], asset: &[u8]) -> bool {
+    exe := process::executable();
+    if !exe.ends_with(b"/bin/borg") || (exe.len() <= 9) {
+        println("borg update: install Borg under <prefix>/bin/borg before self-updating");
+        return false;
+    }
+    mut args := u8[][b"sh".copy(), b"-c".copy(), INSTALL.bytes().copy(), b"borg-update".copy(), exe[..exe.len() - 9].copy(), tag.copy(), asset.copy()];
+    linux := triple.ends_with(b"-linux-gnu");
+    if linux { args.push(b"lib/libborg_client.so".copy()); }
+    args.push(b"share/borg/python/borg_worker.py".copy());
+    args.push(b"share/borg/python/borg_sdk.py".copy());
+    args.push(b"share/borg/python/protocol.py".copy());
+    args.push(b"share/borg/python/borg_worker_bun.js".copy());
+    args.push(b"bin/borg-relay".copy());
+    if linux {
+        args.push(b"bin/borg-capture".copy());
+        args.push(b"bin/borg-capture-hud".copy());
+        args.push(b"bin/borg-evdev".copy());
+        args.push(b"bin/borg-cua-linux".copy());
+        args.push(b"bin/borg-display".copy());
+    }
+    args.push(b"bin/borgd".copy());
+    args.push(b"bin/borg".copy());
+    _ := command(&args) ?? return false;
+    return true;
+}
+
 fn command(args: &u8[][]) -> u8[]? {
     match process::run(args) {
         r: process::Output => {
@@ -139,22 +166,8 @@ pub fn run(current: &[u8], check: bool) -> u8[]? {
         return None;
     }
     if !check {
-        exe := process::executable();
-        if !exe.ends_with(b"/bin/borg") {
-            println("borg update: install Borg under <prefix>/bin/borg before self-updating");
-            return None;
-        }
-        prefix := exe[..exe.len() - 9].copy();
-        if prefix.len() == 0 {
-            println("borg update: refusing to update /bin directly");
-            return None;
-        }
         println(f"Downloading Borg {version} for {target}...");
-        args := u8[][b"sh".copy(), b"-c".copy(), INSTALL.bytes().copy(), b"borg-update".copy(), prefix, tag.copy(), asset.bytes().copy(),
-            b"lib/libborg_client.so".copy(), b"share/borg/python/borg_worker.py".copy(), b"share/borg/python/borg_sdk.py".copy(),
-            b"share/borg/python/protocol.py".copy(), b"share/borg/python/borg_worker_bun.js".copy(), b"bin/borg-relay".copy(), b"bin/borg-capture".copy(),
-            b"bin/borg-capture-hud".copy(), b"bin/borg-evdev".copy(), b"bin/borg-cua-linux".copy(), b"bin/borg-display".copy(), b"bin/borgd".copy(), b"bin/borg".copy()];
-        _ := command(&args) ?? return None;
+        if !install_unix(&triple, &tag, asset.bytes()) { return None; }
         println(f"Updated Borg to {version}. New clients will use it; the local daemon upgrades when idle.");
     } else {
         println(f"Borg {version} is available. Run `borg update` to install it.");
