@@ -27,14 +27,12 @@
 #define SOCK_ERRNO() WSAGetLastError()
 #define SOCK_WOULD_BLOCK(e) ((e) == WSAEWOULDBLOCK)
 #define SOCK_INTR(e) ((e) == WSAEINTR)
-#define BORG_THREAD_LOCAL __declspec(thread)
 #else
 #include <sys/socket.h>
 #include <sys/types.h>
 #define SOCK_ERRNO() errno
 #define SOCK_WOULD_BLOCK(e) ((e) == EAGAIN || (e) == EWOULDBLOCK)
 #define SOCK_INTR(e) ((e) == EINTR)
-#define BORG_THREAD_LOCAL _Thread_local
 #endif
 
 #ifndef MSG_NOSIGNAL
@@ -76,7 +74,7 @@ struct BorgTlsConn {
 };
 
 /* Per-thread error of the last failed constructor (no connection exists). */
-static BORG_THREAD_LOCAL char thread_err[ERR_CAP];
+static _Thread_local char thread_err[ERR_CAP];
 
 /* ---- errors ------------------------------------------------------------- */
 
@@ -322,7 +320,12 @@ BorgTlsClientCtx *borg_tls_client_ctx_new(const char *ca_file_or_null,
             fail_thread("cannot load CA file '%s'", ca_file_or_null);
             goto fail;
         }
+#if defined(_WIN32)
+    /* A standalone DLL distribution has no MSYS2 CA bundle. */
+    } else if (!SSL_CTX_load_verify_store(c->ssl_ctx, "org.openssl.winstore:")) {
+#else
     } else if (!SSL_CTX_set_default_verify_paths(c->ssl_ctx)) {
+#endif
         fail_thread("cannot load system CA store");
         goto fail;
     }

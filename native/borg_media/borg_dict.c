@@ -37,7 +37,12 @@ typedef SOCKET sock_t;
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#define environ (*_NSGetEnviron())
+#else
 extern char **environ;
+#endif
 typedef int sock_t;
 #define BAD_SOCK (-1)
 #define sock_close close
@@ -1135,8 +1140,7 @@ static void probe_gpu(borg_dict_runtime *rt)
 {
 #if defined(__APPLE__) && defined(__aarch64__)
     rt->gpu_metal = 1;
-#endif
-#if defined(__linux__)
+#elif defined(__linux__)
     rt->gpu_nvidia = is_file("/proc/driver/nvidia/version");
     int render = 0;
     for (int i = 128; i < 136 && !render; i++) {
@@ -1160,6 +1164,8 @@ static void probe_gpu(borg_dict_runtime *rt)
         snprintf(p, sizeof p, "%s\\vulkan-1.dll", sys);
         rt->gpu_vulkan = is_file(p);
     }
+#else
+    (void)rt;
 #endif
 }
 
@@ -1864,6 +1870,7 @@ static int record_write(const char *runtime_dir, unsigned long pid, unsigned por
 #endif
 }
 
+#ifdef __linux__
 static const char *path_basename(const char *path)
 {
     if (!path || !*path)
@@ -1873,6 +1880,7 @@ static const char *path_basename(const char *path)
     const char *sep = s1 > s2 ? s1 : s2;
     return (sep && sep[1]) ? sep + 1 : path;
 }
+#endif
 
 static void record_unlink(const char *runtime_dir)
 {
@@ -2338,8 +2346,10 @@ static int transcribe_via_cli_fallback(const borg_dict_runtime *rt, const uint8_
     }
     char path[BORG_MEDIA_PATH_MAX];
 #ifdef _WIN32
-    snprintf(path, sizeof path, "%s\\borg-dict-cli-%lu-%lu.wav", dir,
-             (unsigned long)GetCurrentProcessId(), (unsigned long)GetTickCount());
+    int n = snprintf(path, sizeof path, "%s\\borg-dict-cli-%lu-%lu.wav", dir,
+                     (unsigned long)GetCurrentProcessId(), (unsigned long)GetTickCount());
+    if (n <= 0 || (size_t)n >= sizeof path)
+        return BORG_E_INVAL;
     FILE *f = fopen(path, "wb");
     if (!f)
         return BORG_E_IO;
