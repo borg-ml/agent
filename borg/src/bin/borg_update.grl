@@ -1,6 +1,155 @@
 module borg_update;
 use process;
 use json;
+use ffi_sys;
+
+@if target.os == .windows {
+// Pass paths as data, never as PowerShell source. Grail process::run cannot
+// spawn children on Windows ARM64; borg_sys uses CreateProcessW on both targets.
+const INSTALL_WINDOWS: string = "$ErrorActionPreference = 'Stop'
+$exe = $env:BORG_UPDATE_EXE.Replace('\\','/')
+if (!$exe.EndsWith('/bin/borg.exe', [StringComparison]::OrdinalIgnoreCase)) { throw 'Install Borg under <prefix>/bin/borg.exe before self-updating' }
+$prefix = [IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($exe))
+if (!$prefix -or $prefix -eq [IO.Path]::GetPathRoot($prefix)) { throw 'Refusing to update a drive root' }
+$tag = $env:BORG_UPDATE_TAG
+$asset = $env:BORG_UPDATE_ASSET
+$base = 'https://github.com/borg-ml/agent/releases/download/' + $tag + '/'
+$id = [guid]::NewGuid().ToString('N')
+$stage = [IO.Path]::Combine($prefix, '.borg-update-' + $id)
+function Download($name, $limit) {
+    $out = [IO.Path]::Combine($stage, $name)
+    & $env:BORG_UPDATE_CURL --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 180 --max-filesize $limit -o $out ($base + $name)
+    if ($LASTEXITCODE -ne 0 -or [IO.FileInfo]::new($out).Length -gt $limit) { throw ('Download failed: ' + $name) }
+    return $out
+}
+function Check-Version($name) {
+    $exe = [IO.Path]::Combine($stage, 'bin', $name + '.exe')
+    $expected = $name + ' ' + $tag.Substring(1)
+    $line = & $exe --version
+    if ($LASTEXITCODE -ne 0 -or $line -isnot [string] -or ($line -cne $expected -and $line -cnotlike ($expected + ' *'))) { throw ('Wrong version: ' + $name) }
+}
+$lockPath = [IO.Path]::Combine($prefix, 'bin', '.borg-update-lock')
+$lock = [IO.FileStream]::new($lockPath, 'CreateNew', 'Write', 'None', 4096, [IO.FileOptions]::DeleteOnClose)
+try {
+    [void][IO.Directory]::CreateDirectory($stage)
+    $sum = Download ($asset + '.sha256') 4096
+    $pattern = '\\A([a-fA-F0-9]{64})[ \\t]+\\*?' + [regex]::Escape($asset) + '\\r?\\n?\\z'
+    if ([IO.File]::ReadAllText($sum) -cnotmatch $pattern) { throw 'Invalid release checksum' }
+    $expected = $Matches[1]
+    $archive = Download $asset 268435456
+    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) { throw 'Release checksum mismatch' }
+
+    # The root borg.exe is a bootstrapper, not the CLI. Never unpack arbitrary paths.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $files = @('share/borg/python/borg_worker.py','share/borg/python/borg_sdk.py','share/borg/python/protocol.py','share/borg/python/borg_worker_bun.js','bin/borg-relay.exe','bin/borgd.exe','bin/borg-cli.exe')
+    $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+    try {
+        $entries = @{}
+        foreach ($entry in $zip.Entries) {
+            $file = $entry.FullName.Replace('\\','/')
+            if ($file -match '\\Abin/[a-z0-9_+-][a-z0-9_.+-]*\\.dll\\z') { $files = @($file) + $files }
+            elseif ($files -notcontains $file) { continue }
+            if ($entries.ContainsKey($file)) { throw ('Duplicate entry: ' + $file) }
+            $entries[$file] = $entry
+        }
+        $total = 0L
+        foreach ($file in $files) {
+            $entry = $entries[$file]
+            if (!$entry -or !$entry.Length) { throw ('Missing or empty: ' + $file) }
+            $total += $entry.Length
+            if ($total -gt 1GB) { throw 'Oversized release' }
+            $path = [IO.Path]::Combine($stage, $file)
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $path)
+        }
+    } finally { $zip.Dispose() }
+    [IO.File]::Move($stage + '/bin/borg-cli.exe', $stage + '/bin/borg.exe')
+    $files[-1] = 'bin/borg.exe'
+    Check-Version 'borg'
+    Check-Version 'borgd'
+
+    # Rename rather than overwrite mapped images. Reap previous backups once no longer in use.
+    foreach ($file in $files) {
+        $dest = [IO.Path]::Combine($prefix, $file)
+        $dir = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
+        if ([IO.Directory]::Exists($dest)) { throw ('Not a file: ' + $dest) }
+        foreach ($old in $dir.GetFiles([IO.Path]::GetFileName($dest) + '.borg-old-*')) {
+            if ($old.Name -match '\\.borg-old-[0-9a-f]{32}\\z') { try { $old.Delete() } catch {} }
+        }
+    }
+    $changed = [Collections.Stack]::new()
+    try {
+        foreach ($file in $files) {
+            $dest = [IO.Path]::Combine($prefix, $file)
+            if ([IO.File]::Exists($dest)) { [IO.File]::Move($dest, $dest + '.borg-old-' + $id) }
+            $changed.Push($dest)
+            [IO.File]::Move([IO.Path]::Combine($stage, $file), $dest)
+        }
+    } catch {
+        foreach ($dest in $changed) {
+            try {
+                $old = $dest + '.borg-old-' + $id
+                [IO.File]::Delete($dest)
+                if ([IO.File]::Exists($old)) { [IO.File]::Move($old, $dest) }
+            } catch { [Console]::Error.WriteLine('Restore manually: ' + $old) }
+        }
+        throw
+    }
+    foreach ($dest in $changed) { try { [IO.File]::Delete($dest + '.borg-old-' + $id) } catch {} }
+} finally {
+    $lock.Dispose()
+    try { [IO.Directory]::Delete($stage, $true) } catch {}
+}
+";
+
+fn win_command(args: &u8[][], env: &process::Environment) -> u8[]? {
+    let Some(r) = ffi_sys::run_capture(args, Some(&env.entries), 1048576, 65536) else {
+        name := args[0].to_text_lossy();
+        println(f"borg update: could not run {name}");
+        return None;
+    };
+    if r.succeeded() && !r.truncated { return Some(r.stdout); }
+    detail := r.stderr.trim().to_text_lossy();
+    println(f"borg update: command failed: {detail}");
+    return None;
+}
+
+fn install_windows(curl: &[u8], tag: &[u8], asset: &[u8]) -> bool {
+    mut env := process::environment();
+    env.set(b"BORG_UPDATE_EXE", &process::executable());
+    env.set(b"BORG_UPDATE_TAG", tag);
+    env.set(b"BORG_UPDATE_ASSET", asset);
+    env.set(b"BORG_UPDATE_CURL", curl);
+    shell := system_tool(b"WindowsPowerShell\\v1.0\\powershell.exe") ?? return false;
+    args := u8[][shell, b"-NoLogo".copy(), b"-NoProfile".copy(), b"-NonInteractive".copy(), b"-Command".copy(), INSTALL_WINDOWS.bytes().copy()];
+    _ := win_command(&args, &env) ?? return false;
+    return true;
+}
+
+const EXT: string = "zip";
+fn curl_path() -> u8[]? { return system_tool(b"curl.exe"); }
+
+fn system_tool(name: &[u8]) -> u8[]? {
+    mut path := process::var(b"SystemRoot") ?? return None;
+    path.append(b"\\System32\\");
+    path.append(name);
+    return Some(path);
+}
+
+fn command(args: &u8[][]) -> u8[]? {
+    return win_command(args, &process::environment());
+}
+
+fn platform() -> u8[]? {
+    @if target.arch == .aarch64 {
+        return Some(b"aarch64-pc-windows-msvc".copy());
+    } else {
+        return Some(b"x86_64-pc-windows-msvc".copy());
+    }
+}
+} else {
+const EXT: string = "tar.gz";
+fn curl_path() -> u8[]? { return Some(b"curl".copy()); }
 
 const INSTALL: string = "set -eu
 umask 022
@@ -81,6 +230,19 @@ fn command(args: &u8[][]) -> u8[]? {
     return None;
 }
 
+fn platform() -> u8[]? {
+    raw := command(&u8[][b"uname".copy(), b"-sm".copy()]) ?? return None;
+    match raw.trim() {
+        b"Linux x86_64" => { return Some(b"x86_64-unknown-linux-gnu".copy()); },
+        b"Linux aarch64" => { return Some(b"aarch64-unknown-linux-gnu".copy()); },
+        b"Linux arm64" => { return Some(b"aarch64-unknown-linux-gnu".copy()); },
+        b"Darwin arm64" => { return Some(b"aarch64-apple-darwin".copy()); },
+        b"Darwin x86_64" => { return Some(b"x86_64-apple-darwin".copy()); },
+        _ => { return None; }
+    }
+}
+}
+
 // Release tags are stable three-component versions. Reject anything that could enter a URL as path syntax.
 fn triplet(v: &[u8]) -> u64[]? {
     mut fields := u64[];
@@ -103,18 +265,6 @@ fn triplet(v: &[u8]) -> u64[]? {
     return Some(fields);
 }
 
-fn platform() -> u8[]? {
-    raw := command(&u8[][b"uname".copy(), b"-sm".copy()]) ?? return None;
-    match raw.trim() {
-        b"Linux x86_64" => { return Some(b"x86_64-unknown-linux-gnu".copy()); },
-        b"Linux aarch64" => { return Some(b"aarch64-unknown-linux-gnu".copy()); },
-        b"Linux arm64" => { return Some(b"aarch64-unknown-linux-gnu".copy()); },
-        b"Darwin arm64" => { return Some(b"aarch64-apple-darwin".copy()); },
-        b"Darwin x86_64" => { return Some(b"x86_64-apple-darwin".copy()); },
-        _ => { return None; }
-    }
-}
-
 fn has_asset(release: &json::Value, name: &[u8]) -> bool {
     assets := release.get(b"assets") ?? return false;
     for i in assets.len() {
@@ -135,7 +285,8 @@ fn release_tag(release: &json::Value) -> u8[] {
 // Returns the requested release version if the installation is current or was successfully updated.
 // A check prints the available version but does not stage anything.
 pub fn run(current: &[u8], check: bool) -> u8[]? {
-    raw := command(&u8[][b"curl".copy(), b"--disable".copy(), b"--fail".copy(), b"--silent".copy(), b"--show-error".copy(), b"--location".copy(), b"--proto".copy(), b"=https".copy(), b"--proto-redir".copy(), b"=https".copy(), b"--connect-timeout".copy(), b"10".copy(), b"--max-time".copy(), b"30".copy(), b"--max-filesize".copy(), b"1048576".copy(), b"https://api.github.com/repos/borg-ml/agent/releases/latest".copy()]) ?? return None;
+    curl := curl_path() ?? return None;
+    raw := command(&u8[][curl.copy(), b"--disable".copy(), b"--fail".copy(), b"--silent".copy(), b"--show-error".copy(), b"--location".copy(), b"--proto".copy(), b"=https".copy(), b"--proto-redir".copy(), b"=https".copy(), b"--connect-timeout".copy(), b"10".copy(), b"--max-time".copy(), b"30".copy(), b"--max-filesize".copy(), b"1048576".copy(), b"https://api.github.com/repos/borg-ml/agent/releases/latest".copy()]) ?? return None;
     release := match json::parse(&raw) {
         r: json::Value => r,
         _ => { println("borg update: invalid GitHub release metadata"); return None; }
@@ -159,7 +310,7 @@ pub fn run(current: &[u8], check: bool) -> u8[]? {
         return None;
     };
     target := triple.to_text_lossy();
-    asset := f"borg-{target}.tar.gz";
+    asset := f"borg-{target}.{EXT}";
     sum := f"{asset}.sha256";
     if !has_asset(&release, asset.bytes()) || !has_asset(&release, sum.bytes()) {
         println(f"borg update: {version} has no verified package for {target}");
@@ -167,7 +318,11 @@ pub fn run(current: &[u8], check: bool) -> u8[]? {
     }
     if !check {
         println(f"Downloading Borg {version} for {target}...");
-        if !install_unix(&triple, &tag, asset.bytes()) { return None; }
+        @if target.os == .windows {
+            if !install_windows(&curl, &tag, asset.bytes()) { return None; }
+        } else {
+            if !install_unix(&triple, &tag, asset.bytes()) { return None; }
+        }
         println(f"Updated Borg to {version}. New clients will use it; the local daemon upgrades when idle.");
     } else {
         println(f"Borg {version} is available. Run `borg update` to install it.");
