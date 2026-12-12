@@ -1567,9 +1567,13 @@ fn reset_unsupported(lane: u64) -> u8[] {
     return out;
 }
 
-// Opens `url` in this machine's browser, detached and silent.
-fn open_in_browser(url: &[u8]) {
-    argv := ["/bin/sh".bytes().copy(), "-c".bytes().copy(), "exec </dev/null >/dev/null 2>&1; (xdg-open \"$1\" || open \"$1\") &".bytes().copy(), "sh".bytes().copy(), url.copy()];
+// Open a URL or an absolute local image path in the desktop's default handler.
+fn open_external(url: &[u8]) {
+    argv := if borg_paths::windows() {
+        ["explorer.exe".bytes().copy(), url.copy()]
+    } else {
+        ["/bin/sh".bytes().copy(), "-c".bytes().copy(), "exec </dev/null >/dev/null 2>&1; (xdg-open \"$1\" || open \"$1\") &".bytes().copy(), "sh".bytes().copy(), url.copy()]
+    };
     match process::spawn(&argv) {
         c: process::Child => {
             match c.wait() {
@@ -1817,7 +1821,13 @@ pub struct ImgRenderEntry {
     pub kitty_id: u32,
     pub px_w: u32,
     pub px_h: u32,
+    pub fit: tui_widgets::CellsFit,
     pub esc: u8[]
+}
+
+struct ImageHit {
+    rect: tui_state::Rect,
+    blob_id: u8[]
 }
 
 pub const INITIAL_HISTORY_BLOCKS: u64 = 60;
@@ -2168,6 +2178,9 @@ pub struct AppController {
     pub last_kitty_key: u64,
     // Cached rendered image escapes / Kitty image IDs (bounded to 16 entries).
     pub img_cache: ImgRenderEntry[],
+    image_hits: ImageHit[],
+    pressed_image: u8[],
+    pub pending_image: u8[],
     pub next_kitty_id: u32,
     // Set after wheel events so uncached images wait briefly for scroll motion to settle.
     pub img_settle_ms: u64,
@@ -2275,6 +2288,9 @@ impl AppController {
             kitty_drawn: false,
             last_kitty_key: 0,
             img_cache: ImgRenderEntry[],
+            image_hits: ImageHit[],
+            pressed_image: u8[],
+            pending_image: u8[],
             next_kitty_id: 1,
             img_settle_ms: 0,
             img_deferred: false,
@@ -2870,6 +2886,8 @@ impl AppController {
         self.state.viewport.scroll = 0;
         self.state.viewport.follow_tail = true;
         self.last_kitty_key = 0;
+        self.image_hits.clear();
+        self.pending_image.clear();
         self.img_settle_ms = 0;
         self.img_deferred = false;
         self.img_dirty = true;
@@ -7193,7 +7211,7 @@ impl AppController {
             .Hide => { self.close_overlay_tag(10); },
             .OpenLink(url) => {
                 if self.browser {
-                    open_in_browser(&url);
+                    open_external(&url);
                     self.notice("Opened the link in your browser", false);
                 } else {
                     self.notice("No browser here: scan the QR code, or Ctrl+Y to copy the link", false);
@@ -7300,7 +7318,7 @@ impl AppController {
             showing = si.is_showing();
         }
         if (link.len() != 0) && self.browser {
-            open_in_browser(&link);
+            open_external(&link);
         }
         if showing {
             self.show_sign_in();
@@ -7754,7 +7772,7 @@ impl AppController {
             },
             .Down => { self.mouse_down(&m, tag); },
             .Drag => { self.mouse_drag(m.x, m.y); },
-            .Up => { self.mouse_up(m.x, m.y); },
+            .Up => { self.mouse_up(m.x, m.y, m.button); },
             _ => {}
         }
     }
@@ -7958,6 +7976,7 @@ impl AppController {
             self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
         }
         self.state.viewport.selection = Some(tui_select::TextSelection::begin(self.point_at(x, y), 1));
+        self.pressed_image = self.image_at(x, y);
         self.gesture = .Pressed;
     }
 
@@ -7991,7 +8010,7 @@ impl AppController {
         }
     }
 
-    fn mouse_up(&mut self, x: u16, y: u16) {
+    fn mouse_up(&mut self, x: u16, y: u16, button: tui_term::MouseButton) {
         self.autoscroll_ms = 0;
         match self.gesture {
             .Pressed => {
@@ -8014,7 +8033,14 @@ impl AppController {
                     self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
                 } else {
                     self.state.viewport.selection = None;
-                    self.click_transcript(x, y);
+                    if (button == .Left) && (self.pressed_image.len() != 0) && (self.image_at(x, y) == self.pressed_image) {
+                        // A cached placement can outlive the original bytes.
+                        bid := self.pressed_image.replace(u8[]);
+                        self.queue_image_blob(&bid);
+                        self.pending_image = bid;
+                    } else {
+                        self.click_transcript(x, y);
+                    }
                 }
             },
             .Selecting => {
@@ -8303,7 +8329,7 @@ impl AppController {
             return;
         }
         if self.browser {
-            open_in_browser(&url);
+            open_external(&url);
             mut msg := "Opened ".bytes().copy();
             msg.append(&url);
             self.notice(&msg, false);
@@ -8722,28 +8748,71 @@ impl AppController {
             && (ay.u64() < b.y.u64() + b.h.u64()) && (b.y.u64() < ay.u64() + ah.u64());
     }
 
-    fn slot_overlaps_floating_menu(&self, sl: &tui_widgets::ImageSlot, otag: u8) -> bool {
-        if ((otag == 8) || self.model.team_hover_open) && AppController::rects_overlap(sl.x, sl.y, sl.cols, sl.rows, self.model.team_box) {
+    // Hand the viewer the original bytes, not the scaled tile or a path from the caption.
+    pub fn open_pending_image(&mut self) {
+        for req in &self.pending_blobs {
+            if req.blob_id == self.pending_image { return; }
+        }
+        for rx in &self.blob_rx {
+            if rx.blob_id == self.pending_image { return; }
+        }
+        bid := self.pending_image.replace(u8[]);
+        mut found := false;
+        for blob in &self.blob_cache {
+            if blob.blob_id != bid { continue; }
+            found = true;
+            dir := fs::join(&borg_paths::runtime_dir(), "images").bytes;
+            mut name := tui_widgets::hex(&bid);
+            mime := detect_image_mime(&blob.data);
+            name.append(if mime == "image/jpeg" { ".jpg" } else if mime == "image/gif" { ".gif" } else if mime == "image/webp" { ".webp" } else { ".png" });
+            path := fs::join(&dir, &name).bytes;
+            d := cstring(&dir);
+            p := cstring(&path);
+            unsafe {
+                if (ffi_sys::borg_fs_mkdir_p(d.cstr(), 448) == 0) && (ffi_sys::borg_fs_write_atomic(p.cstr(), &blob.data, 384) == 0) {
+                    open_external(&path);
+                    return;
+                }
+            }
+            break;
+        }
+        self.notice(if found { "Could not save image for viewer" } else { "Image is no longer cached" }, true);
+    }
+
+    fn image_at(&self, x: u16, y: u16) -> u8[] {
+        for hit in &self.image_hits {
+            if rect_contains(hit.rect, x, y) {
+                (tag, _) := tui_widgets::top_overlay(&self.state);
+                if ((tag == 0) || (tag == 8)) && !self.overlaps_floating_menu(x, y, 1, 1, tag) {
+                    return hit.blob_id.copy();
+                }
+            }
+        }
+        return u8[];
+    }
+
+    fn overlaps_floating_menu(&self, x: u16, y: u16, w: u16, h: u16, otag: u8) -> bool {
+        if ((otag == 8) || self.model.team_hover_open) && AppController::rects_overlap(x, y, w, h, self.model.team_box) {
             return true;
         }
-        if self.model.watch_menu_open && AppController::rects_overlap(sl.x, sl.y, sl.cols, sl.rows, self.model.watch_box) {
+        if self.model.watch_menu_open && AppController::rects_overlap(x, y, w, h, self.model.watch_box) {
             return true;
         }
-        if self.model.shell_menu_open && AppController::rects_overlap(sl.x, sl.y, sl.cols, sl.rows, self.model.shell_box) {
+        if self.model.shell_menu_open && AppController::rects_overlap(x, y, w, h, self.model.shell_box) {
             return true;
         }
         if self.model.popup_open() {
             match &self.model.picker {
                 Some(p) => {
                     r := tui_state::Rect { x: p.frame.x, y: p.frame.y, w: p.frame.w, h: p.frame.h };
-                    if AppController::rects_overlap(sl.x, sl.y, sl.cols, sl.rows, r) {
+                    if AppController::rects_overlap(x, y, w, h, r) {
                         return true;
                     }
                 },
                 None => {}
             }
         }
-        return AppController::rects_overlap(sl.x, sl.y, sl.cols, sl.rows, self.model.last_tooltip_rect);
+        return AppController::rects_overlap(x, y, w, h, self.model.last_tooltip_rect);
     }
 
     fn draw_images(&mut self, out: &mut u8[], clear_kitty: bool) {
@@ -8763,7 +8832,7 @@ impl AppController {
             if slot.item >= self.model.items.len() {
                 continue;
             }
-            if ((self.img_proto != .Kitty) || slot.on_card) && self.slot_overlaps_floating_menu(slot, otag) {
+            if ((self.img_proto != .Kitty) || slot.on_card) && self.overlaps_floating_menu(slot.x, slot.y, slot.cols, slot.rows, otag) {
                 continue;
             }
             bid := self.model.items[slot.item].ref_id.copy();
@@ -8809,11 +8878,12 @@ impl AppController {
                         kitty_id: kid,
                         px_w: enc.px_w,
                         px_h: enc.px_h,
+                        fit: tui_widgets::CellsFit { cols: (enc.px_w + cw - 1) / cw, rows: (enc.px_h + ch - 1) / ch },
                         esc: u8[]
                     });
                     idx = Some(self.img_cache.len() - 1);
                 } else {
-                    esc := tui_widgets::image_escape_px(&self.blob_cache[bi].data, self.img_proto, slot.cols.u32(), slot.full_rows.u32(), cw, ch);
+                    (esc, fit) := tui_widgets::render_image_px(&self.blob_cache[bi].data, self.img_proto, slot.cols.u32(), slot.full_rows.u32(), cw, ch);
                     if esc.len() == 0 {
                         continue;
                     }
@@ -8831,6 +8901,7 @@ impl AppController {
                         kitty_id: 0,
                         px_w: 0,
                         px_h: 0,
+                        fit: fit,
                         esc: esc
                     });
                     idx = Some(self.img_cache.len() - 1);
@@ -8889,6 +8960,20 @@ impl AppController {
                 tui_term::push_dec(out, slot.x.u64() + 1);
                 out.push(72);
                 out.append(&self.img_cache[ci].esc);
+            } else {
+                continue;
+            }
+            // Unknown-size Kitty placements explicitly stretch to c=/r=. Otherwise intersect
+            // the actual fitted extent with the visible slice, excluding blank reserved rows.
+            ce := &self.img_cache[ci];
+            stretch := (self.img_proto == .Kitty) && !cell_known;
+            w := if stretch { slot.cols } else { slot.cols.min(ce.fit.cols.u16()) };
+            h := if stretch { slot.rows } else { slot.rows.min(sub(ce.fit.rows.u64(), slot.skip_rows.u64()).u16()) };
+            if (w != 0) && (h != 0) {
+                self.image_hits.push(ImageHit {
+                    rect: tui_state::Rect { x: slot.x, y: slot.y, w: w, h: h },
+                    blob_id: ce.blob_id.copy()
+                });
             }
         }
         if any {
@@ -10073,7 +10158,7 @@ impl AppController {
             if !overlay_blocks {
                 kkey = (kkey ^ ((self.model.img_cell_w.u64() << 32) | self.model.img_cell_h.u64())).wrap_mul(1099511628211);
                 for sl in &self.model.image_slots {
-                    if sl.on_card && self.slot_overlaps_floating_menu(sl, otag) {
+                    if sl.on_card && self.overlaps_floating_menu(sl.x, sl.y, sl.cols, sl.rows, otag) {
                         continue;
                     }
                     layer: u64 = if sl.on_card { 1 } else { 0 };
@@ -10083,6 +10168,7 @@ impl AppController {
                 }
             }
             if img_redraw || (kkey != self.last_kitty_key) || (self.img_proto != .Kitty) {
+                self.image_hits.clear();
                 self.last_kitty_key = kkey;
                 clear_kitty := (self.img_proto == .Kitty) && self.kitty_drawn;
                 if !overlay_blocks && (self.model.image_slots.len() != 0) {
@@ -11667,6 +11753,9 @@ pub fn run(opts: RunOptions) -> i32 {
         }
         app.tick(now);
         link.pump(&mut app, wnow);
+        if app.pending_image.len() != 0 {
+            app.open_pending_image();
+        }
         sync_tty_exit_cleanup(&exit_seq, &app, &mut last_resume_sid, &mut cleanup_armed);
         iv_ns := app.frame_interval_ns();
         can_draw := (last_draw_ns == 0) || (now_ns >= last_draw_ns + iv_ns) || app.quit;

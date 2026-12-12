@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.25.13)
 
+- Click a visible image in the terminal transcript to open the original in
+  your default viewer. Dragging still selects text.
+
 - Scouts inherit the parent's provider, model, reasoning effort and speed.
   A different configured route now stops before launch and shows how to
   [confirm that exact route or keep the parent](docs/scout.md#route-confirmation).

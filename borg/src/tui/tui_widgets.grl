@@ -4809,7 +4809,8 @@ pub fn protocol_name(p: ffi_media::BorgImgProtocol) -> u8[] {
 
 // The escape bytes that draw an encoded image (PNG/JPEG/WebP/GIF) into `cols`×`rows` cells with
 // `p`; empty when it cannot be decoded (the placeholder tile stays).
-pub fn image_escape_px(data: &[u8], p: ffi_media::BorgImgProtocol, cols: u32, rows: u32, cell_w: u32, cell_h: u32) -> u8[] {
+// The decoded image may occupy fewer cells than the metadata reserved.
+pub fn render_image_px(data: &[u8], p: ffi_media::BorgImgProtocol, cols: u32, rows: u32, cell_w: u32, cell_h: u32) -> (u8[], CellsFit) {
     mut buf: ffi_media::BorgBuf;
     mut oc := ffi_media::U32Out { val: 0 };
     mut orow := ffi_media::U32Out { val: 0 };
@@ -4818,13 +4819,14 @@ pub fn image_escape_px(data: &[u8], p: ffi_media::BorgImgProtocol, cols: u32, ro
         rc = ffi_media::borg_img_render(data, p, cols, rows, cell_w.max(1), cell_h.max(1), 1310740, &mut buf, &mut oc, &mut orow);
     }
     if rc != ffi_media::BORG_OK {
-        return u8[];
+        return (u8[], CellsFit { cols: 0, rows: 0 });
     }
-    return ffi_media::take_buf(&mut buf);
+    return (ffi_media::take_buf(&mut buf), CellsFit { cols: oc.val, rows: orow.val });
 }
 
 pub fn image_escape(data: &[u8], p: ffi_media::BorgImgProtocol, cols: u32, rows: u32) -> u8[] {
-    return image_escape_px(data, p, cols, rows, 10, 20);
+    (esc, _) := render_image_px(data, p, cols, rows, 10, 20);
+    return esc;
 }
 
 pub struct KittyEncoded {
