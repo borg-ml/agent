@@ -1,0 +1,20 @@
+--- a/compiler/darwin.grl
++++ b/compiler/darwin.grl
+@@ -925,6 +925,7 @@
+     rt_push(fields, rt_div(raw_load(buf + 16), 4294967296));
+     rt_push(fields, raw_load(buf + 8));
+     rt_push(fields, word & 4294967295);
++    rt_push(fields, rt_div(word, 281474976710656)); // st_nlink (uint16 at offset 6)
+     rt_free(buf);
+     return 0;
+ }
+--- a/compiler/os-windows.grl
++++ b/compiler/os-windows.grl
+@@ -1494,6 +1494,7 @@
+     rt_push(fields, 0);
+     rt_push(fields, 0);
+     rt_push(fields, 0);
++    rt_push(fields, 0); // nlink unknown: GetFileAttributesExW does not report it
+     rt_free(data);
+     return 0;
+ }
