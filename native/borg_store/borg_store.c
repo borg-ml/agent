@@ -15,12 +15,84 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/resource.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 #include <zstd.h>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <direct.h>
+#include <io.h>
+#include <openssl/rand.h>
+#elif defined(__APPLE__)
+#include <pthread/qos.h>
+#include <sys/sysctl.h>
+#else
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#endif
+
+/* SQLite accepts UTF-8 directly; use wide paths for all other Windows I/O. */
+#ifdef _WIN32
+#define STORE_PATH_MAX 4096
+typedef struct _stat64 FileStat;
+#define file_fstat _fstat64
+
+static int wide_path(const char *path, wchar_t out[STORE_PATH_MAX]) {
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, out, STORE_PATH_MAX)) return 0;
+    errno = GetLastError() == ERROR_INSUFFICIENT_BUFFER ? ENAMETOOLONG : EINVAL;
+    return -1;
+}
+
+static int make_dir(const char *path) {
+    wchar_t w[STORE_PATH_MAX];
+    return wide_path(path, w) ? -1 : _wmkdir(w);
+}
+
+static int file_stat(const char *path, FileStat *sb) {
+    wchar_t w[STORE_PATH_MAX];
+    return wide_path(path, w) ? -1 : _wstat64(w, sb);
+}
+
+static bool file_exists(const char *path) {
+    wchar_t w[STORE_PATH_MAX];
+    return !wide_path(path, w) && _waccess(w, 0) == 0;
+}
+
+static int file_unlink(const char *path) {
+    wchar_t w[STORE_PATH_MAX];
+    return wide_path(path, w) ? -1 : _wunlink(w);
+}
+
+static int open_read(const char *path) {
+    wchar_t w[STORE_PATH_MAX];
+    if (wide_path(path, w)) return -1;
+    /* Readers must not block a concurrent atomic replacement or last-reference deletion. */
+    HANDLE h = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        errno = err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? ENOENT : EIO;
+        return -1;
+    }
+    int fd = _open_osfhandle((intptr_t)h, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+    if (fd < 0) CloseHandle(h);
+    return fd;
+}
+#else
+#define STORE_PATH_MAX PATH_MAX
+typedef struct stat FileStat;
+#define file_fstat fstat
+#define file_stat stat
+#define file_unlink unlink
+static int make_dir(const char *path) { return mkdir(path, 0700); }
+static bool file_exists(const char *path) { return access(path, F_OK) == 0; }
+static int open_read(const char *path) { return open(path, O_RDONLY | O_CLOEXEC); }
+#endif
 
 #define QUEUE_CAP 4096
 #define MAX_BATCH 256
@@ -65,12 +137,34 @@ static void deadline_after(struct timespec *ts, uint64_t ms) {
 }
 
 static int cond_init_mono(pthread_cond_t *cv) {
+#if defined(__APPLE__) || defined(_WIN32)
+    return pthread_cond_init(cv, NULL);
+#else
     pthread_condattr_t a;
     if (pthread_condattr_init(&a) != 0) return -1;
     pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
     int rc = pthread_cond_init(cv, &a);
     pthread_condattr_destroy(&a);
     return rc;
+#endif
+}
+
+static int wait_until(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *deadline) {
+#if defined(__APPLE__) || defined(_WIN32)
+    /* Darwin and winpthreads support relative waits. Keep the same monotonic deadline
+     * across spurious wakeups even if the wall clock changes. */
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    struct timespec left = {deadline->tv_sec - now.tv_sec, deadline->tv_nsec - now.tv_nsec};
+    if (left.tv_nsec < 0) {
+        left.tv_sec--;
+        left.tv_nsec += 1000000000L;
+    }
+    if (left.tv_sec < 0) return ETIMEDOUT;
+    return pthread_cond_timedwait_relative_np(cv, mu, &left);
+#else
+    return pthread_cond_timedwait(cv, mu, deadline);
+#endif
 }
 
 static bool valid_id(const char *s) {
@@ -1416,8 +1510,8 @@ static int32_t op_undo_mark(BorgStore *st, void *arg) {
 
 typedef struct {
     const char *sha, *media;
-    char path[PATH_MAX];
-    char alt_path[PATH_MAX];
+    char path[STORE_PATH_MAX];
+    char alt_path[STORE_PATH_MAX];
     uint64_t raw, stored, refs;
     int codec;
     bool in_mem;
@@ -1426,7 +1520,7 @@ typedef struct {
 static int32_t op_blob_put(BorgStore *st, void *arg) {
     BlobArg *a = arg;
     /* A concurrent unref may have removed the file after the caller's existence check. */
-    if (!atomic_load(&st->memory_only) && !a->in_mem && access(a->path, F_OK) != 0) return BORG_RETRY_INTERNAL;
+    if (!atomic_load(&st->memory_only) && !a->in_mem && !file_exists(a->path)) return BORG_RETRY_INTERNAL;
     sqlite3_stmt *s = ws(st, W_BLOB_PUT);
     bind_text(s, 1, a->sha);
     bind_i64(s, 2, (int64_t)a->raw);
@@ -1485,8 +1579,8 @@ static void post_blob_unref(BorgStore *st, void *arg) {
         pthread_mutex_unlock(&st->mem_blob_mu);
     }
     if (!atomic_load(&st->memory_only)) {
-        unlink(a->path);
-        unlink(a->alt_path);
+        file_unlink(a->path);
+        file_unlink(a->alt_path);
     }
 }
 
@@ -1622,7 +1716,7 @@ static void *ckpt_main(void *arg) {
     while (!atomic_load(&st->bg_stop)) {
         struct timespec dl;
         deadline_after(&dl, 100);
-        pthread_cond_timedwait(&st->ckpt_cv, &st->bg_mu, &dl);
+        wait_until(&st->ckpt_cv, &st->bg_mu, &dl);
         if (atomic_load(&st->bg_stop)) break;
         if (atomic_load(&st->memory_only)) continue;
         uint64_t commits = atomic_load(&st->commits);
@@ -1816,8 +1910,13 @@ static bool fts_pass(BorgStore *st) {
 
 static void *fts_main(void *arg) {
     BorgStore *st = arg;
-    /* Low priority: Linux applies setpriority to the calling thread's tid. */
+#if defined(_WIN32)
+    (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#elif defined(__APPLE__)
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#else
     (void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
+#endif
     pthread_mutex_lock(&st->bg_mu);
     while (!atomic_load(&st->bg_stop)) {
         st->fts_kick = false;
@@ -1828,7 +1927,7 @@ static void *fts_main(void *arg) {
         if (!more && !st->fts_kick && !atomic_load(&st->bg_stop)) {
             struct timespec dl;
             deadline_after(&dl, FTS_IDLE_MS);
-            pthread_cond_timedwait(&st->fts_cv, &st->bg_mu, &dl);
+            wait_until(&st->fts_cv, &st->bg_mu, &dl);
         }
     }
     pthread_cond_broadcast(&st->fts_done_cv);
@@ -1840,15 +1939,27 @@ static void *fts_main(void *arg) {
 /* Lifecycle                                                                            */
 
 static int mkdir_p(const char *path) {
-    char buf[PATH_MAX];
+    char buf[STORE_PATH_MAX];
     if (snprintf(buf, sizeof buf, "%s", path) >= (int)sizeof buf) return -1;
-    for (char *p = buf + 1; *p; p++) {
+    char *start = buf + 1;
+#ifdef _WIN32
+    for (char *p = buf; *p; p++)
+        if (*p == '\\') *p = '/';
+    /* Do not try to create drive letters or UNC server/share roots. */
+    if (buf[1] == ':' && buf[2] == '/') start = buf + 3;
+    else if (buf[0] == '/' && buf[1] == '/') {
+        start = strchr(buf + 2, '/');
+        if (!start || !(start = strchr(start + 1, '/'))) return file_exists(buf) ? 0 : -1;
+        start++;
+    }
+#endif
+    for (char *p = start; *p; p++) {
         if (*p != '/') continue;
         *p = '\0';
-        if (mkdir(buf, 0700) != 0 && errno != EEXIST) return -1;
+        if (make_dir(buf) != 0 && errno != EEXIST) return -1;
         *p = '/';
     }
-    if (mkdir(buf, 0700) != 0 && errno != EEXIST) return -1;
+    if (make_dir(buf) != 0 && errno != EEXIST) return -1;
     return 0;
 }
 
@@ -2343,6 +2454,32 @@ int32_t borg_store_recover_inflight(BorgStore *st, const char *session_id, uint8
                       out_len, out_count, "");
 }
 
+#if defined(_WIN32)
+/* Use the boot session GUID, not wall time minus uptime (which drifts between calls).
+ * Older NT implementations may expose only SystemTimeOfDayInformation's boot FILETIME. */
+static int32_t windows_boot_id(char out[37]) {
+    typedef LONG (NTAPI *QueryInfo)(ULONG, PVOID, ULONG, PULONG);
+    QueryInfo query = (QueryInfo)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
+                                                        "NtQuerySystemInformation");
+    if (!query) return BORG_ERR_IO;
+    struct { GUID id; ULONG firmware; ULONGLONG flags; } boot;
+    ULONG size;
+    if (query(90 /* SystemBootEnvironmentInformation */, &boot, sizeof boot, &size) >= 0 &&
+        size >= sizeof(GUID)) {
+        const BYTE *p = boot.id.Data4;
+        snprintf(out, 37, "%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                 boot.id.Data1, boot.id.Data2, boot.id.Data3,
+                 p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+    } else {
+        ULONGLONG times[6];
+        if (query(3, times, sizeof times, &size) < 0 || size < sizeof times[0] || !times[0])
+            return BORG_ERR_IO;
+        snprintf(out, 37, "00000000-0000-0000-%04x-%012llx", (unsigned)(times[0] >> 48),
+                 times[0] & 0xffffffffffffull);
+    }
+    return BORG_OK;
+}
+#elif !defined(__APPLE__)
 static int read_small_file(const char *path, char *buf, size_t cap) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
@@ -2352,9 +2489,38 @@ static int read_small_file(const char *path, char *buf, size_t cap) {
     buf[n] = '\0';
     return (int)n;
 }
+#endif
 
 int32_t borg_store_process_identity(int32_t pid, uint64_t *out_start_ticks, char out_boot_id[37]) {
     if (pid <= 0 || !out_start_ticks || !out_boot_id) return BORG_ERR_INVALID;
+#if defined(_WIN32)
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, (DWORD)pid);
+    if (!process) return GetLastError() == ERROR_INVALID_PARAMETER ? BORG_ERR_NOT_FOUND : BORG_ERR_IO;
+    FILETIME start, end, kernel, user;
+    BOOL ok = GetProcessTimes(process, &start, &end, &kernel, &user);
+    DWORD state = WaitForSingleObject(process, 0);
+    CloseHandle(process);
+    if (state == WAIT_OBJECT_0) return BORG_ERR_NOT_FOUND;
+    if (!ok || state != WAIT_TIMEOUT) return BORG_ERR_IO;
+    *out_start_ticks = ((uint64_t)start.dwHighDateTime << 32) | start.dwLowDateTime;
+    return windows_boot_id(out_boot_id);
+#elif defined(__APPLE__)
+    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+    struct kinfo_proc proc;
+    size_t len = sizeof proc;
+    if (sysctl(mib, 4, &proc, &len, NULL, 0) != 0)
+        return errno == ESRCH ? BORG_ERR_NOT_FOUND : BORG_ERR_IO;
+    if (!len) return BORG_ERR_NOT_FOUND;
+    if (len != sizeof proc) return BORG_ERR_IO;
+    if (proc.kp_proc.p_stat == SZOMB) return BORG_ERR_NOT_FOUND;
+    struct timeval start = proc.kp_proc.p_starttime;
+    len = 37;
+    if (sysctlbyname("kern.bootsessionuuid", out_boot_id, &len, NULL, 0) != 0 || len < 36)
+        return BORG_ERR_IO;
+    out_boot_id[36] = '\0';
+    *out_start_ticks = (uint64_t)start.tv_sec * 1000000 + start.tv_usec;
+    return BORG_OK;
+#else
     char path[64], buf[1024];
     snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
     if (read_small_file(path, buf, sizeof buf) < 0) return BORG_ERR_NOT_FOUND;
@@ -2381,6 +2547,7 @@ int32_t borg_store_process_identity(int32_t pid, uint64_t *out_start_ticks, char
     out_boot_id[36] = '\0';
     *out_start_ticks = ticks;
     return BORG_OK;
+#endif
 }
 
 /* ------------------------------------------------------------------------------------ */
@@ -2407,10 +2574,10 @@ static int32_t sha256_hex(const void *data, size_t len, char out[65]) {
 static int32_t file_sha256(const char *path, char out[65], bool *exists, mode_t *mode) {
     *exists = false;
     out[0] = '\0';
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open_read(path);
     if (fd < 0) return errno == ENOENT ? BORG_OK : BORG_ERR_IO;
-    struct stat sb;
-    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+    FileStat sb;
+    if (file_fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
         close(fd);
         return BORG_ERR_IO;
     }
@@ -2438,10 +2605,10 @@ static int32_t file_sha256(const char *path, char out[65], bool *exists, mode_t 
 }
 
 static int32_t read_all(const char *path, uint8_t **out, size_t *out_len) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open_read(path);
     if (fd < 0) return errno == ENOENT ? BORG_ERR_NOT_FOUND : BORG_ERR_IO;
-    struct stat sb;
-    if (fstat(fd, &sb) != 0) {
+    FileStat sb;
+    if (file_fstat(fd, &sb) != 0) {
         close(fd);
         return BORG_ERR_IO;
     }
@@ -2452,7 +2619,7 @@ static int32_t read_all(const char *path, uint8_t **out, size_t *out_len) {
         return BORG_ERR_NOMEM;
     }
     while (off < n) {
-        ssize_t r = read(fd, buf + off, n - off);
+        ssize_t r = read(fd, buf + off, n - off > INT_MAX ? INT_MAX : n - off);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
         off += (size_t)r;
@@ -2467,6 +2634,45 @@ static int32_t read_all(const char *path, uint8_t **out, size_t *out_len) {
     return BORG_OK;
 }
 
+#ifdef _WIN32
+/* Write a sibling with exclusive creation. Windows has no directory fsync;
+ * flush file data before a same-volume write-through rename. */
+static int32_t write_atomic(const char *path, const void *data, size_t len, mode_t mode) {
+    wchar_t final[STORE_PATH_MAX], tmp[STORE_PATH_MAX];
+    if (wide_path(path, final)) return BORG_ERR_INVALID;
+    uint64_t nonce;
+    if (RAND_bytes((unsigned char *)&nonce, sizeof nonce) != 1) return BORG_ERR_IO;
+    if (swprintf(tmp, STORE_PATH_MAX, L"%ls.borg-tmp.%016llx", final,
+                 (unsigned long long)nonce) < 0) return BORG_ERR_INVALID;
+    int fd = _wopen(tmp, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY | _O_NOINHERIT,
+                    _S_IREAD | _S_IWRITE);
+    if (fd < 0) return BORG_ERR_IO;
+    const uint8_t *p = data;
+    int err = 0;
+    while (len) {
+        int n = _write(fd, p, len > INT_MAX ? INT_MAX : (unsigned)len);
+        if (n <= 0) {
+            err = n < 0 ? errno : EIO;
+            break;
+        }
+        p += n;
+        len -= n;
+    }
+    if (!err && _commit(fd)) err = errno;
+    if (_close(fd) && !err) err = errno;
+    if (!err && !(mode & 0222) && _wchmod(tmp, _S_IREAD)) err = errno;
+    if (!err && MoveFileExW(tmp, final, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        return BORG_OK;
+    if (!err) {
+        DWORD code = GetLastError();
+        err = code == ERROR_DISK_FULL ? ENOSPC : code == ERROR_ACCESS_DENIED ? EACCES : EIO;
+    }
+    if (!(mode & 0222)) _wchmod(tmp, _S_IREAD | _S_IWRITE);
+    _wunlink(tmp);
+    errno = err;
+    return BORG_ERR_IO;
+}
+#else
 static int fsync_dir(const char *dir) {
     int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return -1;
@@ -2482,9 +2688,17 @@ static void dir_of(const char *path, char *out, size_t cap) {
     else snprintf(out, cap, "%.*s", (int)(slash - path), path);
 }
 
-/* temp -> write -> fchmod -> fdatasync -> rename -> fsync(dir). */
+static int sync_data(int fd) {
+#ifdef __APPLE__
+    if (fcntl(fd, F_FULLFSYNC) == 0) return 0;
+    return fsync(fd);
+#else
+    return fdatasync(fd);
+#endif
+}
+
 static int32_t write_atomic(const char *final_path, const void *data, size_t len, mode_t mode) {
-    char dir[PATH_MAX], tmp[PATH_MAX];
+    char dir[STORE_PATH_MAX], tmp[STORE_PATH_MAX];
     dir_of(final_path, dir, sizeof dir);
     const char *base = strrchr(final_path, '/');
     base = base ? base + 1 : final_path;
@@ -2504,7 +2718,7 @@ static int32_t write_atomic(const char *final_path, const void *data, size_t len
         }
         off += (size_t)w;
     }
-    if (e == BORG_OK && (fchmod(fd, mode) != 0 || fdatasync(fd) != 0)) e = BORG_ERR_IO;
+    if (e == BORG_OK && (fchmod(fd, mode) != 0 || sync_data(fd) != 0)) e = BORG_ERR_IO;
     if (close(fd) != 0 && e == BORG_OK) e = BORG_ERR_IO;
     if (e == BORG_OK && rename(tmp, final_path) != 0) e = BORG_ERR_IO;
     if (e != BORG_OK) {
@@ -2513,6 +2727,7 @@ static int32_t write_atomic(const char *final_path, const void *data, size_t len
     }
     return fsync_dir(dir) == 0 ? BORG_OK : BORG_ERR_IO;
 }
+#endif
 
 /* ------------------------------------------------------------------------------------ */
 /* Content-addressed blobs                                                              */
@@ -2527,18 +2742,27 @@ static bool precompressed_media(const char *m) {
 }
 
 static int32_t blob_paths(BorgStore *st, const char *sha, char *zst, char *raw, bool create_dir) {
-    char sub[PATH_MAX];
+    char sub[STORE_PATH_MAX];
     if (snprintf(sub, sizeof sub, "%s/%.2s", st->blob_dir, sha) >= (int)sizeof sub) return BORG_ERR_INVALID;
-    if (snprintf(zst, PATH_MAX, "%s/%s.zst", sub, sha) >= PATH_MAX) return BORG_ERR_INVALID;
-    if (snprintf(raw, PATH_MAX, "%s/%s.raw", sub, sha) >= PATH_MAX) return BORG_ERR_INVALID;
+    if (snprintf(zst, STORE_PATH_MAX, "%s/%s.zst", sub, sha) >= STORE_PATH_MAX) return BORG_ERR_INVALID;
+    if (snprintf(raw, STORE_PATH_MAX, "%s/%s.raw", sub, sha) >= STORE_PATH_MAX) return BORG_ERR_INVALID;
     if (create_dir) {
-        if (mkdir(sub, 0700) == 0) {
+        if (make_dir(sub) == 0) {
+#ifndef _WIN32
             if (fsync_dir(st->blob_dir) != 0) return BORG_ERR_IO;
+#endif
         } else if (errno != EEXIST) {
             return BORG_ERR_IO;
         }
     }
     return BORG_OK;
+}
+
+static bool disk_unwritable(int err) {
+#ifdef EDQUOT
+    if (err == EDQUOT) return true;
+#endif
+    return err == ENOSPC || err == EROFS || err == EACCES;
 }
 
 int32_t borg_store_put_blob(BorgStore *st, const uint8_t *data, size_t len, const char *media_type,
@@ -2553,17 +2777,17 @@ int32_t borg_store_put_blob(BorgStore *st, const uint8_t *data, size_t len, cons
         for (int attempt = 0; attempt < 4; attempt++) {
             BlobArg a = {.sha = sha, .media = media_type, .raw = len};
             if ((e = blob_paths(st, sha, a.path, a.alt_path, true)) != BORG_OK) {
-                if (e == BORG_ERR_IO && (errno == ENOSPC || errno == EROFS || errno == EDQUOT || errno == EACCES)) {
+                if (e == BORG_ERR_IO && disk_unwritable(errno)) {
                     store_in_mem = true;
                     break;
                 }
                 return e;
             }
-            struct stat sb;
-            if (stat(a.path, &sb) == 0) {
+            FileStat sb;
+            if (file_stat(a.path, &sb) == 0) {
                 a.codec = BORG_CODEC_ZSTD;
                 a.stored = (uint64_t)sb.st_size;
-            } else if (stat(a.alt_path, &sb) == 0) {
+            } else if (file_stat(a.alt_path, &sb) == 0) {
                 a.codec = BORG_CODEC_RAW;
                 a.stored = (uint64_t)sb.st_size;
             } else {
@@ -2586,7 +2810,7 @@ int32_t borg_store_put_blob(BorgStore *st, const uint8_t *data, size_t len, cons
                 int werr = errno;
                 free(z);
                 if (e != BORG_OK) {
-                    if (e == BORG_ERR_IO && (werr == ENOSPC || werr == EROFS || werr == EDQUOT || werr == EACCES || werr == EFBIG)) {
+                    if (e == BORG_ERR_IO && (disk_unwritable(werr) || werr == EFBIG)) {
                         store_in_mem = true;
                         break;
                     }
@@ -2594,10 +2818,10 @@ int32_t borg_store_put_blob(BorgStore *st, const uint8_t *data, size_t len, cons
                 }
             }
             if (a.codec == BORG_CODEC_RAW) { /* op_blob_put checks a.path */
-                char tmp[PATH_MAX];
-                memcpy(tmp, a.path, PATH_MAX);
-                memcpy(a.path, a.alt_path, PATH_MAX);
-                memcpy(a.alt_path, tmp, PATH_MAX);
+                char tmp[STORE_PATH_MAX];
+                memcpy(tmp, a.path, STORE_PATH_MAX);
+                memcpy(a.path, a.alt_path, STORE_PATH_MAX);
+                memcpy(a.alt_path, tmp, STORE_PATH_MAX);
             }
             e = submit(st, op_blob_put, NULL, &a, 0);
             if (e == BORG_RETRY_INTERNAL) continue;
@@ -2668,7 +2892,7 @@ int32_t borg_store_get_blob(BorgStore *st, const char *sha256, uint8_t *out_buf,
         pthread_mutex_unlock(&st->mem_blob_mu);
         if (st->started_memory_only) return BORG_ERR_NOT_FOUND;
     }
-    char zpath[PATH_MAX], rpath[PATH_MAX];
+    char zpath[STORE_PATH_MAX], rpath[STORE_PATH_MAX];
     int32_t e = blob_paths(st, sha256, zpath, rpath, false);
     if (e != BORG_OK) return e;
     uint8_t *file = NULL;
@@ -2811,8 +3035,8 @@ int32_t borg_store_snapshot_file(BorgStore *st, const char *path, char out_sha25
         return BORG_OK;
     }
     if (e != BORG_OK) return e;
-    struct stat sb;
-    if (stat(path, &sb) != 0) {
+    FileStat sb;
+    if (file_stat(path, &sb) != 0) {
         free(data);
         return BORG_ERR_IO;
     }
@@ -2839,12 +3063,16 @@ int32_t borg_store_restore_file_checked(BorgStore *st, const char *path, const c
     bool matches = sha_empty(expected) ? !exists : (exists && strcmp(cur, expected) == 0);
     if (!matches && !force) return BORG_ERR_CONFLICT;
 
-    char dir[PATH_MAX];
-    dir_of(path, dir, sizeof dir);
     if (sha_empty(restore)) {
         if (!exists) return BORG_OK;
-        if (unlink(path) != 0 && errno != ENOENT) return BORG_ERR_IO;
+        if (file_unlink(path) != 0 && errno != ENOENT) return BORG_ERR_IO;
+#ifdef _WIN32
+        return BORG_OK;
+#else
+        char dir[STORE_PATH_MAX];
+        dir_of(path, dir, sizeof dir);
         return fsync_dir(dir) == 0 ? BORG_OK : BORG_ERR_IO;
+#endif
     }
     if (exists && strcmp(cur, restore) == 0 && (mode == 0 || mode == (uint32_t)cur_mode)) return BORG_OK;
     uint8_t *data;
@@ -2984,7 +3212,7 @@ int32_t borg_store_search_wait(BorgStore *st, uint32_t timeout_ms) {
     while (st->fts_cursor < target && !atomic_load(&st->bg_stop)) {
         st->fts_kick = true;
         pthread_cond_signal(&st->fts_cv);
-        if (pthread_cond_timedwait(&st->fts_done_cv, &st->bg_mu, &dl) == ETIMEDOUT) {
+        if (wait_until(&st->fts_done_cv, &st->bg_mu, &dl) == ETIMEDOUT) {
             e = st->fts_cursor < target ? BORG_ERR_TIMEOUT : BORG_OK;
             break;
         }

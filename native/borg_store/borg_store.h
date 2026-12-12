@@ -243,7 +243,8 @@ BORG_STORE_API int32_t borg_store_effect_settle(BorgStore *st, const char *effec
 BORG_STORE_API int32_t borg_store_recover_inflight(BorgStore *st, const char *session_id_or_null,
                                                    uint8_t *out_buf, size_t out_cap,
                                                    size_t *out_len, uint32_t *out_count);
-/* Linux OS identity of a live process: start time in clock ticks since boot and boot id.
+/* Live process identity: compare the boot id and opaque start value together with pid.
+ * Start units: Linux clock ticks since boot, macOS Unix microseconds, Windows FILETIME.
  * BORG_ERR_NOT_FOUND for missing or zombie processes. */
 BORG_STORE_API int32_t borg_store_process_identity(int32_t pid, uint64_t *out_start_ticks,
                                                    char out_boot_id[37]);
@@ -273,9 +274,10 @@ BORG_STORE_API int32_t borg_store_snapshot_file(BorgStore *st, const char *path,
 /* CAS restore. The current on-disk SHA-256 must equal expected_current_sha256 (NULL/""
  * meaning "file must be absent"), else BORG_ERR_CONFLICT with the actual hash in
  * out_current_sha256 ("" if absent) and the file untouched, unless force != 0. Then the
- * file is atomically replaced (temp -> fdatasync -> rename -> dir fsync) with blob
+ * file is atomically replaced (synced temp -> rename, as for blobs below) with blob
  * restore_sha256, or removed when restore_sha256 is NULL/"". mode 0 keeps the current
- * mode (0644 for new files). The check and rename are not atomic against a concurrent
+ * mode (0644 for new files); Windows supports only the read-only bit, and an existing
+ * read-only file blocks replacement. The check and rename are not atomic against a concurrent
  * writer racing within the same instant. */
 BORG_STORE_API int32_t borg_store_restore_file_checked(BorgStore *st, const char *path,
                                                        const char *expected_current_sha256,
@@ -286,8 +288,8 @@ BORG_STORE_API int32_t borg_store_restore_file_checked(BorgStore *st, const char
 /* ---- Content-addressed blob store (blob_dir/aa/<sha256>.zst|.raw) ------------------- */
 /* Stores data under its SHA-256 (lowercase hex). image/png, image/jpeg, image/webp and
  * image/gif (and data zstd cannot shrink) are stored raw. New files are written
- * temp -> fdatasync -> rename -> dir fsync; existing content is deduplicated and its
- * ref_count incremented. */
+ * temp -> data sync -> rename -> dir fsync (Windows: commit -> write-through rename,
+ * no directory fsync); existing content is deduplicated and its ref_count incremented. */
 BORG_STORE_API int32_t borg_store_put_blob(BorgStore *st, const uint8_t *data, size_t len,
                                            const char *media_type, char out_sha256[65]);
 /* Verifies the SHA-256 of the decoded bytes (BORG_ERR_CORRUPT on mismatch). */
