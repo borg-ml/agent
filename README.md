@@ -22,12 +22,20 @@ Borg Agent is a local-first coding agent built in **Grail `0.4.0`** with a nativ
 
 ## Updating a release installation
 
-**macOS and Windows:** The v0.25 CLI and daemon currently ship for Linux
-x86-64 only. If `borg update` reports `release ... has no borg-...`, your
-native installation hasn't been replaced. [v0.24.3](https://github.com/borg-ml/agent/releases/tag/v0.24.3)
-is the last native release for Intel and Apple silicon Macs and x64 and ARM64
-Windows. To keep the native updater on that release for this shell (including
-background checks), use:
+**macOS and Windows:** Choose the `apple-darwin.tar.gz` (Mac) or
+`pc-windows-msvc.zip` (Windows) archive for your processor: `x86_64` for
+Intel/AMD or `aarch64` for Apple silicon and Windows on ARM. Verify the
+matching `.sha256` file, then extract the top-level `borg` or `borg.exe`
+onto your `PATH`. On first launch it installs the CLI, daemon and relay in
+`~/Library/Application Support/Borg/runtime` or `%LOCALAPPDATA%\Borg\runtime`.
+No container or build tools are needed. Finish active Rust sessions before
+upgrading: the new daemon starts on the next launch, without a live handoff.
+
+**If `borg update` reports `release ... has no borg-...`:** The v0.25
+releases through v0.25.13 lack these desktop archives. The failed update
+leaves your installation intact. Until a release includes your archive,
+Rust users can pin the updater (including background checks) to
+[v0.24.3](https://github.com/borg-ml/agent/releases/tag/v0.24.3) for this shell:
 
 ```sh
 # macOS
