@@ -401,12 +401,18 @@ pub fn http_error(status: u64, retry_after: &[u8], body: &[u8]) -> prov_types::P
             message = prov_types::text_of(err, "message");
         }
     }
+    if code == "context_length_exceeded" {
+        return prov_types::failure(.Fatal, "context_length", &message);
+    }
     prov_types::http_error_event(status, retry_after, &code, &message)
 }
 
 // In-stream failure (`response.failed`, `error`): server-side failures and unknown codes retry;
 // quota/rate codes are rate limits; content filtering and quota exhaustion are fatal.
 fn stream_failure(code: &[u8], message: &[u8]) -> prov_types::ProviderEvent {
+    if (code == "context_length_exceeded") || (code == "context_length") {
+        return prov_types::failure(.Fatal, "context_length", message);
+    }
     if (code == "usage_limit_reached") || (code == "rate_limit_exceeded") {
         return .RateLimited(
             prov_types::RateLimit {

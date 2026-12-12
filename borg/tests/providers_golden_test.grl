@@ -711,6 +711,9 @@ fn openai_suite(t: &mut Suite) {
         "responses failed is retryable server_error"
     );
 
+    overflow := fold(&run_responses(b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"context_length_exceeded\"}}}\n\n", 1));
+    t.check(overflow.error_code == "context_length" && overflow.error_class == 2, "responses overflow requests compaction rather than a transient retry");
+
     c401 := http_fixture(t, "openai/codex_error_401.json", true);
     t.check(
         (c401.error_class == 0) && (c401.error_code == "token_expired"),

@@ -1110,21 +1110,36 @@ fn has_output_for(m: &ContextMessage, call_id: &string) -> bool {
     false
 }
 
-// True when no ToolUse in `messages[0..index]` has its ToolOutput at or after `index`, or no
-// output at all (a pending call of an uncompleted turn).
+// Never split a call from its result. An interrupted call with no result anywhere is
+// no longer pending once the assistant has responded to a later prompt in the prefix.
 pub fn split_is_pair_safe(messages: &ContextMessage[], index: u64) -> bool {
     for j, m in messages {
         if j >= index {
             break;
         }
         for id in &tool_use_ids(m) {
-            mut answered := false;
+            mut resolved := false;
+            mut later_prompt := false;
             for k, o in messages {
-                if k > j && k < index && has_output_for(o, id) {
-                    answered = true;
+                if k <= j {
+                    continue;
+                }
+                if has_output_for(o, id) {
+                    if k >= index {
+                        return false;
+                    }
+                    resolved = true;
+                    break;
+                }
+                if k < index {
+                    if o.role == .Assistant && later_prompt {
+                        resolved = true;
+                    } else if is_user_turn(o) {
+                        later_prompt = true;
+                    }
                 }
             }
-            if !answered {
+            if !resolved {
                 return false;
             }
         }
@@ -1145,18 +1160,21 @@ fn is_user_turn(m: &ContextMessage) -> bool {
     true
 }
 
-// Chooses the compaction split: keeps at least `keep_recent_tokens` of recent history and the
-// whole latest user turn, never separates a ToolUse from its ToolOutput, never drops pending tool
-// calls, and never starts the kept part with a tool result. `None` when nothing can be compacted.
+// Keep the recent token tail and pending calls. A long turn can span multiple checkpoints:
+// once a complete tool batch fits in the prefix, its prompt can go into the summary too.
 pub fn plan_compaction_split(messages: &ContextMessage[], keep_recent_tokens: u64) -> CompactionSplit? {
     n := messages.len();
     if n < 2 {
         return None;
     }
     mut last_user: u64 = n;
+    mut first_result: u64 = n;
     for i, m in messages {
-        if is_user_turn(m) {
+        if is_user_turn(m) || m.role == .CompactionSummary {
             last_user = i;
+            first_result = n;
+        } else if m.role == .ToolResult && first_result == n {
+            first_result = i;
         }
     }
     if last_user == n {
@@ -1165,15 +1183,20 @@ pub fn plan_compaction_split(messages: &ContextMessage[], keep_recent_tokens: u6
     // The latest index whose suffix still holds keep_recent_tokens.
     mut limit := n;
     mut acc: u64 = 0;
-    while limit > 0 && acc < keep_recent_tokens {
+    while limit > 0 && acc < keep_recent_tokens.max(1) {
         limit -= 1;
         acc += message_tokens(&messages[limit]);
     }
-    if last_user < limit {
-        limit = last_user;
-    }
     mut i := limit;
     while i > 0 {
+        if i > last_user && i <= first_result {
+            i = last_user;
+            continue;
+        }
+        // Re-summarizing just the previous checkpoint makes no progress.
+        if i == 1 && messages[0].role == .CompactionSummary {
+            return None;
+        }
         if messages[i].role != .ToolResult && split_is_pair_safe(messages, i) {
             mut dropped: u64 = 0;
             mut kept: u64 = 0;

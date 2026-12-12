@@ -337,6 +337,10 @@ fn compaction(t: &mut Tally, dir: &str) {
     pend := rt_context::plan_compaction_split(&pending, 1)!;
     check(t, pend.index == 1, "split: uncompleted turn keeps its pending tool call");
 
+    interrupted := [rt_context::ContextMessage::text(.CompactionSummary, "prior"), tool_use("lost", false), user("resume"), tool_use("done", false), tool_out("done", "ok"), tool_use("live", false)];
+    check(t, rt_context::plan_compaction_split(&interrupted, 1)!.index == 5, "split: an interrupted call cannot pin all future turns to the checkpoint");
+    delayed := [tool_use("slow", false), user("resume"), tool_use("done", false), tool_out("done", "ok"), tool_out("slow", "late")];
+    check(t, !rt_context::split_is_pair_safe(&delayed, 4), "split: a late result still belongs to its original call");
     cfg := borg_config::CompactionConfig { after_answer: false, idle_before_cache_expiry: false, idle_min_context_tokens: 100, budgets: borg_config::CompactionBudgetOverride[] };
     budget := rt_context::TokenBudget::new(&cfg, 3000, 1000);
     check(t, budget.usable() == 2000 && budget.soft_limit() == 1600 && budget.hard_limit() == 1900, "budget: limits");
@@ -363,13 +367,22 @@ fn compaction(t: &mut Tally, dir: &str) {
     close_store(st);
 
     st2 := open_store(dir);
-    back := rt_context::PromptProjector::restore(st2, &sid, make_prefix(1), 4096)!;
+    mut back := rt_context::PromptProjector::restore(st2, &sid, make_prefix(1), 4096)!;
     check(t, back.projection() == expected && back.history.len() == expected_len, "restore: identical context after reopen");
     check(t, back.compacted_through_seq == 9 && back.last_seq == commit.event_seq + 1, "restore: compaction boundary and head");
     check(t, back.history[0].role == .CompactionSummary, "restore: summary entry first");
     other := rt_context::StaticPrefix::new("A different system prompt", "", rt_context::ToolSchema[]);
     changed := rt_context::PromptProjector::restore(st2, &sid, other, 4096)!;
     check(t, (changed.prefix.bytes() != back.prefix.bytes()) && (changed.history_bytes() == back.history_bytes()) && (changed.last_seq == back.last_seq), "restore: a changed static prefix preserves saved history and replay");
+
+    check(t, rt_context::plan_compaction_split(&back.history, 1) == None, "split: never compact the previous checkpoint alone");
+    back.record(st2, &sid, tool_use("c5", false))!;
+    within := rt_context::plan_compaction_split(&back.history, 1)!;
+    check(t, within.index == 4, "split: fold completed work within a long turn but retain the pending call");
+    back.commit_compaction(st2, &sid, "Still working on question three", within.index, back.last_seq - 1)!;
+    back.record(st2, &sid, tool_out("c5", &long))!;
+    back.record(st2, &sid, tool_use("c6", false))!;
+    check(t, rt_context::plan_compaction_split(&back.history, 1)!.index == 3, "split: the same turn can compact again after the user prompt was summarized");
     close_store(st2);
 
     frame := rt_context::encode_compaction_block(&session, 7, commit.event_seq, 3, "Summary: listed files, answered two questions.")!;

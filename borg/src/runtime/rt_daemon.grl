@@ -7804,7 +7804,10 @@ impl Daemon {
 
         prov := self.provider_id(si);
         mut launched := false;
-        if !force_overflow && ((prov == "openai") || (prov == "codex")) {
+        // A restored history can already exceed the model window. Use the bounded
+        // transcript directly instead of sending that prefix to each full-history route.
+        bounded_only := force_overflow || (split.dropped_tokens >= budget.usable());
+        if !bounded_only && ((prov == "openai") || (prov == "codex")) {
             // Try OpenAI API-key `/v1/responses/compact` when on API billing; subscription uses
             // streaming `compaction_trigger` below.
             if let Some(api_item) = self.try_openai_api_server_compact(si, split.index) {
@@ -7822,13 +7825,13 @@ impl Daemon {
             }
             launched = self.launch_compaction_stream(si, COMPACT_MODE_CODEX_SERVER);
         }
-        if !launched && !force_overflow && ((prov == "claude") || (prov == "anthropic")) && (used >= 50000) {
+        if !launched && !bounded_only && ((prov == "claude") || (prov == "anthropic")) && (used >= 50000) {
             anth_srv := env::var("BORG_ANTHROPIC_SERVER_COMPACTION") ?? "".to_string();
             if (anth_srv != "0") && (anth_srv != "false") {
                 launched = self.launch_compaction_stream(si, COMPACT_MODE_ANTHROPIC_SERVER);
             }
         }
-        if !launched && !force_overflow {
+        if !launched && !bounded_only {
             launched = self.launch_compaction_stream(si, COMPACT_MODE_IN_PLACE);
         }
         if !launched {

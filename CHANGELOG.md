@@ -5,6 +5,11 @@ Git comparison.
 
 ## Unreleased (since 0.25.13)
 
+- Long tool runs now compact completed work instead of repeatedly rewriting
+  the previous summary, even after an interrupted tool call. Oversized
+  histories use a bounded summary request, and OpenAI context overflows
+  trigger recovery instead of repeated retries.
+
 ## 0.25.13 (2026-12-12)
 
 - `borgd` starts faster with large session archives by loading conversation
