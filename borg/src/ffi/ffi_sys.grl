@@ -158,6 +158,7 @@ pub extern "C" lib "borg_sys" fn borg_keychain_delete(service: CStr, account: CS
 extern "C" lib "c" as "poll" fn c_sys_poll(fds: CMutPtr, count: u64, timeout: i32) -> i32;
 extern "C" lib "c" as "read" fn c_sys_read(fd: i32, buf: &mut [u8]) -> i64;
 extern "C" lib "c" as "write" fn c_sys_write(fd: i32, buf: &[u8]) -> i64;
+extern "C" lib "c" as "__errno_location" fn c_sys_errno() -> u64;
 extern "C" lib "c" as "signal" fn c_sys_signal(sig: i32, handler: u64) -> u64;
 
 pub struct CaptureOutput {
@@ -404,12 +405,17 @@ pub fn run_feed_stdin(argv: &u8[][], env_entries: &u8[][]?, stdin_data: &[u8]) -
     }
     mut write_ok := true;
     mut off: u64 = 0;
+    mut deadline: u64 = 0;
+    unsafe { deadline = borg_mono_ms() + 5000; }
     while off < stdin_data.len() {
         mut pfd := u8[];
         cap_poll_push_ev(&mut pfd, proc.stdin_fd, 4);
         mut ready: i32 = 0;
         unsafe {
-            ready = c_sys_poll(pfd.cptr_mut(), 1, 5000);
+            now := borg_mono_ms();
+            if now < deadline {
+                ready = c_sys_poll(pfd.cptr_mut(), 1, (deadline - now).i32());
+            }
         }
         if ready <= 0 {
             write_ok = false;
@@ -424,16 +430,25 @@ pub fn run_feed_stdin(argv: &u8[][], env_entries: &u8[][]?, stdin_data: &[u8]) -
             continue;
         }
         end := (off + 65536).min(stdin_data.len());
-        mut n: i64 = 0;
         unsafe {
-            n = c_sys_write(proc.stdin_fd.wrap_i32(), stdin_data[off..end]);
+            n := c_sys_write(proc.stdin_fd.wrap_i32(), stdin_data[off..end]);
+            if n > 0 {
+                off += n.u64();
+                deadline = borg_mono_ms() + 5000;
+                continue;
+            }
+            if n < 0 {
+                // Pipe space can change after POLLOUT. Retry EAGAIN/EINTR
+                // without resetting the timeout or spinning on a full pipe.
+                err := c_sys_errno().ptr<i32>().read();
+                if (err == 11) || (err == 4) {
+                    c_sys_poll(pfd.cptr_mut(), 0, 1);
+                    continue;
+                }
+            }
         }
-        if n > 0 {
-            off += n.u64();
-        } else {
-            write_ok = false;
-            break;
-        }
+        write_ok = false;
+        break;
     }
     unsafe {
         borg_fd_close(proc.stdin_fd);
