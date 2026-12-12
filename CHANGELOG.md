@@ -8,9 +8,11 @@ Git comparison.
 - With a ChatGPT/Codex subscription, the model picker and effort levels come
   from your account's live Codex model list instead of a list built into Borg.
   New OpenAI models and reasoning levels (such as `persistent`) show up without
-  a Borg update, retired ones drop out, and each model offers only the levels
+  a Borg update, older models your account still offers (such as GPT-6.2 Astra
+  and GPT-6.1 Sol) can be picked again, and each model offers only the levels
   it supports (GPT-6 Luna no longer lists `ultra`). The built-in list is still
-  used until the first refresh or when you are signed in with an API key.
+  used until the first refresh, if the list cannot be fetched, and when you
+  are signed in with an API key.
 
 - GPT-6.3 Astra's new **persistent** reasoning level is available. Choose
   `persistent` like any effort: the model works to a 24-hour deadline that
