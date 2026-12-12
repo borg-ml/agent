@@ -36,7 +36,7 @@ export interface BorgContextValue {
   unpair(): Promise<void>;
 }
 
-const CLIENT_VERSION = "borg-mobile/0.25.11";
+const CLIENT_VERSION = "borg-mobile/0.25.12";
 const APP_ID = "dev.borg.mobile";
 const EMPTY = initialSnapshot();
 const EMPTY_SOURCE: ExternalStoreSource<BorgClientSnapshot> = { subscribe: () => () => {}, getSnapshot: () => EMPTY };

@@ -6,7 +6,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   ...config,
   name: "Borg",
   slug: "borg",
-  version: "0.25.11",
+  version: "0.25.12",
   orientation: "default",
   // borg:// app links; borg-pair:// so a QR scanned by the system camera opens pairing.
   scheme: ["borg", "borg-pair"],

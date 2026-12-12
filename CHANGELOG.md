@@ -3,7 +3,9 @@
 User-visible changes. Release pages use these highlights and link to the full
 Git comparison.
 
-## Unreleased (since 0.25.11)
+## Unreleased (since 0.25.12)
+
+## 0.25.12 (2026-12-12)
 
 - A message you send while the agent is compacting its context (or that has to
   wait for the current step) shows once, in Pending Input, instead of also
