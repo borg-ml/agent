@@ -34,12 +34,17 @@ LINK
 esac
 args=()
 for root in "$src"/*/ "$GRAIL_HOME/lib"; do args+=(--module-root "$root"); done
+pids=()
 for pair in borg:borg_main borgd:borgd_main borg-relay:relay_main; do
   name=${pair%:*}
   entry=$src/bin/${pair#*:}.grl
   echo "Building $name for $target"
   case $target in
-    windows-aarch64) bash tools/desktop/windows-arm64.sh "$out/$name.exe" "$entry" "${args[@]}" ;;
+    windows-aarch64)
+      # Clang assembly dominates the ARM64 build. Each invocation owns its intermediates.
+      bash tools/desktop/windows-arm64.sh "$out/$name.exe" "$entry" "${args[@]}" &
+      pids+=("$!")
+      ;;
     windows-x86_64)
       "$GRAIL_BIN" build --target "$target" --no-debug-info "${args[@]}" -o "$tmp/$name.exe" "$entry"
       mv "$tmp/$name.exe" "$out/"
@@ -52,3 +57,4 @@ for pair in borg:borg_main borgd:borgd_main borg-relay:relay_main; do
     *) exit 2 ;;
   esac
 done
+for pid in "${pids[@]}"; do wait "$pid"; done

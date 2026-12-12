@@ -1,0 +1,80 @@
+name: Desktop target
+on:
+  workflow_call:
+    inputs:
+      code: {type: string, required: true}
+      os: {type: string, required: true}
+      target: {type: string, required: true}
+      msystem: {type: string, default: ''}
+permissions:
+  contents: read
+jobs:
+  codegen:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: graillang/grail
+          ref: 8d0fb85b38a0bae53fc8c0778d4f2c9af389bb0b
+          path: .grail
+      - name: Build the desktop CLI, daemon and relay
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm lld
+          export GRAIL_HOME="$PWD/.grail"
+          git -C .grail apply "$PWD"/tools/desktop/grail-*.patch
+          GRAIL_BIN=$(cd .grail && bun tools/native.mjs build | tail -n1)
+          export GRAIL_BIN
+          bash tools/desktop/codegen.sh '${{ inputs.code }}' objects
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: code-${{ inputs.code }}
+          path: objects/
+          if-no-files-found: error
+          retention-days: 2
+
+  native:
+    needs: codegen
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: code-${{ inputs.code }}
+          path: objects
+      - name: Link Mach-O binaries against the macOS SDK
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          brew install openssl@3 sqlite zstd libpng jpeg-turbo webp giflib
+          bash native/build-macos.sh
+          mkdir -p stage/bin
+          for name in borg borgd borg-relay; do
+            bash native/dist/link-macos.sh -o "stage/bin/$name" "objects/$name.o"
+          done
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        if: runner.os == 'Windows'
+        with:
+          msystem: ${{ inputs.msystem }}
+          update: true
+      - name: Build and collect native DLLs
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          set -eu
+          pacman -S --needed --noconfirm "$MINGW_PACKAGE_PREFIX"-{toolchain,openssl,zstd,sqlite,libpng,libjpeg-turbo,libwebp,giflib}
+          mkdir -p stage/bin
+          cp objects/*.exe stage/bin/
+          bash native/build-windows.sh stage/bin
+      - name: Verify and package the installation
+        run: python3 tools/desktop/package.py ${{ inputs.target }}
+        shell: bash
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: borg-${{ inputs.target }}
+          path: packages/borg-${{ inputs.target }}.*
+          if-no-files-found: error
