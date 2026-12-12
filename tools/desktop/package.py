@@ -45,8 +45,11 @@ def verify(cli, daemon, version):
 def main(target):
     windows = sys.platform == 'win32'
     suffix = '.exe' if windows else ''
-    version = re.search(r'^const VERSION: string = "([\d.]+)";',
-                        Path('borg/src/bin/borg_main.grl').read_text(), re.M)[1]
+    match = re.search(r'^const VERSION: string = "([\d.]+)";',
+                      Path('borg/src/bin/borg_main.grl').read_text(encoding='utf-8'), re.M)
+    if not match:
+        raise SystemExit('missing CLI version')
+    version = match[1]
     stage = Path('stage').resolve()
     workers = stage / 'share/borg/python'
     workers.mkdir(parents=True)
