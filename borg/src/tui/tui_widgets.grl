@@ -3692,8 +3692,12 @@ fn draw_launch_controls(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_st
     word_b := if b_hover { hot } else { tui_term::fg(tui_term::DARK_GRAY) };
     key_b := if b_hover { hot } else { tui_term::fg(tui_term::GRAY) };
     a := [sp("commands ", word_a), sp("/", key_a)];
-    b := [sp(" · ", tui_term::fg(tui_term::DARK_GRAY)), sp("palette menu ", word_b), sp("tab", key_b), sp(" or ", word_b), sp("?", key_b)];
-    total := spans_width(&a) + spans_width(&b);
+    mut b := [sp(" · ", tui_term::fg(tui_term::DARK_GRAY)), sp("palette menu ", word_b), sp("tab", key_b), sp(" or ", word_b), sp("?", key_b)];
+    mut total := spans_width(&a) + spans_width(&b);
+    if total > w.u64() {
+        b[1] = sp("menu ", word_b);
+        total = spans_width(&a) + spans_width(&b);
+    }
     ax := (x.u64() + sub(w.u64(), total) / 2).u16();
     max_x := x + w;
     bx := put_spans(grid, ax, y, max_x, &a);

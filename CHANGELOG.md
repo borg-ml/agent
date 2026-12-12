@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.25.13)
 
+- The launch screen now shows both menu shortcuts (`tab` and `?`) without
+  clipping the hint in terminals as narrow as 32 columns.
+
 - Long tool runs now compact completed work instead of repeatedly rewriting
   the previous summary, even after an interrupted tool call. Oversized
   histories use a bounded summary request, and OpenAI context overflows
