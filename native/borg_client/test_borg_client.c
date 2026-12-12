@@ -1744,7 +1744,25 @@ static void test_supervisor(const Keys *k) {
     Pipe p;
     OK(borg_client_set_route(c, BORG_ROUTE_THIN_RELAY, 0));
     OK(borg_client_set_route(c, BORG_ROUTE_TAILSCALE, 0));
+    /* Local socket accepts but never answers the client hello. Retry without a network hint. */
+    now = 60000;
+    OK(borg_client_start(c, now));
+    OK(borg_client_transport_connected(c, borg_client_link_gen(c), now));
+    OK(borg_client_tick(c, now + 10000));
+    CHECK(borg_client_link_state(c) == BORG_LINK_BACKOFF);
+    now = borg_client_retry_at_ms(c);
+    OK(borg_client_tick(c, now));
+    CHECK(borg_client_link_state(c) == BORG_LINK_DIALING);
+    /* Slow crypto succeeds but Welcome never comes: still one connect budget. */
+    s.auto_welcome = false;
+    go_online(c, &s, &p, now + 9000, false);
+    CHECK(!borg_client_ready(c) && borg_client_next_deadline_ms(c) == now + 10000);
+    OK(borg_client_tick(c, now + 10000));
+    CHECK(borg_client_link_state(c) == BORG_LINK_BACKOFF);
+    pipe_close(&p);
+    s.auto_welcome = true;
     now = 100000;
+    OK(borg_client_tick(c, now));
     go_online(c, &s, &p, now, false);
     OK(borg_client_tick(c, now + 5000));
     static uint8_t u[BORG_CLIENT_MAX_UNIT];

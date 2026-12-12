@@ -863,7 +863,7 @@ fn paste_and_drafts(st: &mut Stats) {
     }
     dir := f"/tmp/borg-tui-app-paste-{me.pid}";
     fs::create_dir_all(dir.bytes()) ?? ();
-    mut app := tui_app::AppController::new(80, 24);
+    mut app := connected_app(80, 24);
     app.session_id = sid();
     type_str(&mut app, "see ");
     type_str(&mut app, "\x1b[200~a\nb\nc\nd\ne\x1b[201~");
@@ -915,12 +915,15 @@ fn paste_and_drafts(st: &mut Stats) {
     other.load_draft();
     check(st, "drafts are per cwd", other.state.composer.is_empty());
     type_str(&mut e, "\r");
+    check(st, "offline Enter retains the draft", (e.state.composer.text == "half a thought") && tui_select::load_draft(drafts.bytes(), &key0).is_some() && (e.outbox.len() == 0));
+    e.model.header.sync = .Live;
+    type_str(&mut e, "\r");
     check(st, "submitting clears the draft", tui_select::load_draft(drafts.bytes(), &key0).is_none());
     fs::remove_dir_all(dir.bytes()) ?? ();
 }
 
 fn keys_and_slash(st: &mut Stats) {
-    mut app := tui_app::AppController::new(80, 24);
+    mut app := connected_app(80, 24);
     frame(&mut app, 1000);
     type_str(&mut app, "a");
     type_str(&mut app, "\x1b[13;2u");
@@ -937,6 +940,9 @@ fn keys_and_slash(st: &mut Stats) {
     type_str(&mut app, "\r");
     check(st, "first prompt creates a session", (app.outbox.len() == 1) && (last_cmd(&app) == borg_proto::Kind::CreateSession.u8().u32()));
     check(st, "composer cleared on submit", app.state.composer.is_empty());
+    type_str(&mut app, "second\r");
+    check(st, "a second Enter cannot replace the pending first prompt", (app.state.composer.text == "second") && (app.outbox.len() == 1) && (app.pending_prompt == "a\nb\nc\nd"));
+    app.state.composer.clear();
     frame(&mut app, 1002);
     check(st, "the first prompt leaves the launch screen", !app.model.layout.launch && (app.model.layout.composer_h == 3));
     mut ack := tui_app::ClientEvent::new(ffi_client::BorgEventType::CommandAck.u32());
@@ -1352,7 +1358,12 @@ fn client_smoke(st: &mut Stats) {
         rc = ffi_client::borg_client_poll_event(c, &mut ev);
     }
     check(st, "no events before start", rc == ffi_client::BORG_CLIENT_IDLE);
+    // A stale live header must not override the engine's actual readiness.
+    app.model.header.sync = .Live;
     type_str(&mut app, "persist me\r");
+    check(st, "no send to an unready client", (app.state.composer.text == "persist me") && (app.outbox.len() == 0));
+    // Direct engine users can still queue durable commands offline.
+    app.send_prompt("persist me", false);
     accepted := tui_app::flush_outbox(&mut app, c, 1000);
     mut count := ffi_client::U32Out { val: 0 };
     unsafe {
@@ -1494,9 +1505,7 @@ fn param(app: &tui_app::AppController, method: &[u8], key: &[u8]) -> u8[] {
 
 fn connected_app(cols: u16, rows: u16) -> tui_app::AppController {
     mut app := tui_app::AppController::new(cols, rows);
-    mut link := tui_app::ClientEvent::new(ffi_client::BorgEventType::LinkState.u32());
-    link.state = ffi_client::BorgLinkState::Online.u32();
-    app.ingest(&link);
+    app.model.header.sync = .Sync;
     return app;
 }
 
@@ -1509,6 +1518,20 @@ const SETTINGS_JSON: string = "{\"provider\":\"claude\",\"model\":\"claude-opus-
 fn rpc_client(st: &mut Stats) {
     mut off := tui_app::AppController::new(80, 24);
     check(st, "offline: no call is queued", (off.call_rpc("settings.get", "{}").len() == 0) && (off.outbox.len() == 0) && (off.rpcs.len() == 0));
+
+    mut link := tui_app::ClientEvent::new(ffi_client::BorgEventType::LinkState.u32());
+    link.state = ffi_client::BorgLinkState::Online.u32();
+    off.ingest(&link);
+    off.state.composer.paste_chip("one\ntwo".bytes().copy(), 2);
+    off.state.composer.image_chip(u8[1, 2, 3]);
+    draft := off.state.composer.text.copy();
+    off.submit();
+    check(st, "before Welcome Enter retains draft and attachments", !off.connected() && off.model.connecting && (off.outbox.len() == 0) && (off.state.composer.text == draft) && (off.state.composer.attachments.len() == 2));
+    link.state = ffi_client::BorgLinkState::Backoff.u32();
+    off.ingest(&link);
+    off.submit();
+    welcome(&mut off);
+    check(st, "retry does not auto-submit a retained draft", off.connected() && (off.outbox.len() == 1) && (off.state.composer.text == draft) && (off.state.composer.attachments.len() == 2));
 
     mut app := connected_app(80, 24);
     welcome(&mut app);
@@ -3870,7 +3893,7 @@ fn goal_plan_resume_and_run_header_regressions(st: &mut Stats) {
     check(st, "/resume hides subagents and shows root sessions", find_row(&res, "Root session").is_some() && find_row(&res, "Child worker").is_none() && find_row(&res, "Team child without list yet").is_none());
 
     // 3. Paused goal freezes elapsed timer; launch screen `/goal <objective>` creates session.
-    mut ga := tui_app::AppController::new(100, 30);
+    mut ga := connected_app(100, 30);
     ga.model.wall_ms = 1000000;
     type_str(&mut ga, "/goal ship release\r");
     check(st, "/goal on launch screen queues pending_goal and creates session", (ga.pending_goal == "ship release") && (ga.pending_create.len() != 0));
@@ -3930,6 +3953,7 @@ fn subagent_controls_and_targeting_regressions(st: &mut Stats) {
     check(st, "switching back to subagent restores subagent effort from SavedThread", (a.model.settings.values.effort == "xhigh") && a.model.settings.values.fast);
 
     // 4. `/goal` in subagent view queues ControlGoal targeting the subagent session.
+    a.model.header.sync = .Live;
     a.outbox.clear();
     type_str(&mut a, "/goal finish subagent task\r");
     check(st, "/goal in subagent view creates local goal card on subagent", (a.model.items.len() > 0) && (a.model.items[a.model.items.len() - 1].kind == .Goal) && (a.model.items[a.model.items.len() - 1].text == "finish subagent task"));

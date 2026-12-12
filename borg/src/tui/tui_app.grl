@@ -2085,6 +2085,7 @@ pub struct AppController {
     // True whenever `session_id` or terminal focus changed and should be reported via FocusSession.
     pub focus_dirty: bool,
     // A prompt waiting for CreateSession's ack (and the CreateSession command id).
+    launch_prompt: bool,
     pub pending_prompt: u8[],
     pub pending_create: u8[],
     pub pending_uploads: PendingUploadPrompt[],
@@ -2213,6 +2214,7 @@ impl AppController {
             outbox: Outgoing[],
             subscribe: u8[],
             focus_dirty: true,
+            launch_prompt: false,
             pending_prompt: u8[],
             pending_create: u8[],
             pending_uploads: PendingUploadPrompt[],
@@ -2700,6 +2702,7 @@ impl AppController {
     }
 
     fn reset_composer_for_switch(&mut self) {
+        self.launch_prompt = false;
         self.state.composer.clear();
         self.state.composer.undo = tui_state::ComposerUndo::new();
         self.state.composer_sel.clear();
@@ -5071,6 +5074,7 @@ impl AppController {
     }
 
     fn composer_changed(&mut self) {
+        self.launch_prompt = false;
         now_empty := self.state.composer.is_empty();
         if !now_empty {
             self.ctrl_c_cleared_draft = None;
@@ -5936,6 +5940,20 @@ impl AppController {
         if self.state.composer.is_empty() {
             return;
         }
+        self.launch_prompt = false;
+        // Do not consume the draft, attachments or history on a failed submit.
+        line := self.state.composer.text[..];
+        cmd := line[0..line.find(" ") ?? line.len()];
+        if !line.starts_with("/") || (cmd == "/queue") || (cmd == "/steer") || (cmd == "/director") || (cmd == "/goal") {
+            if !self.connected() {
+                self.notice("Not sent — draft kept. Press Enter once connected.", true);
+                return;
+            }
+            if self.pending_create.len() != 0 {
+                self.notice("Not sent — waiting for the new session. Draft kept.", true);
+                return;
+            }
+        }
         self.state.composer_sel.clear();
         if self.model.popup_open() {
             self.model.picker = None;
@@ -6124,7 +6142,10 @@ impl AppController {
     // a stale `dictation.start` or `login.start` from the durable outbox.
     pub fn connected(&self) -> bool {
         s := self.model.header.sync;
-        return (s == .Live) || (s == .Sync);
+        if (s != .Live) && (s != .Sync) { return false; }
+        // An EOF or timeout may already have retired this generation while its
+        // LinkState event is still waiting to be consumed by the next pump.
+        return (self.client == 0) || unsafe { ffi_client::borg_client_ready(self.client) == 1 };
     }
 
     // Sends `method` with `params_json` to borgd's `borg.control` extension; the reply arrives at
@@ -9003,19 +9024,33 @@ impl AppController {
         t := ev.type;
         if t == ffi_client::BorgEventType::LinkState.u32() {
             s := ev.state;
-            self.model.header.sync = if s == ffi_client::BorgLinkState::Online.u32() { .Sync } else if s == ffi_client::BorgLinkState::AuthBlocked.u32() { .Pair } else { .Offline };
-            if s == ffi_client::BorgLinkState::Online.u32() {
-                self.model.connecting = false;
-            }
+            // Online only means crypto succeeded. The engine cannot send until Welcome.
+            self.model.header.sync = if s == ffi_client::BorgLinkState::AuthBlocked.u32() { .Pair } else { .Offline };
+            self.model.connecting = (s == ffi_client::BorgLinkState::Dialing.u32()) || (s == ffi_client::BorgLinkState::Handshaking.u32()) || (s == ffi_client::BorgLinkState::Online.u32());
             self.state.dirty.mark(tui_state::DIRTY_STATUS);
-            if s != ffi_client::BorgLinkState::Online.u32() {
-                self.fail_rpcs("connection to borgd lost");
+            if !self.model.connecting && self.launch_prompt {
+                self.launch_prompt = false;
+                self.notice("Not sent — draft kept. Press Enter once connected.", true);
             }
+            self.fail_rpcs("connection to borgd lost");
         } else if t == ffi_client::BorgEventType::Welcome.u32() {
+            self.model.connecting = false;
+            self.model.header.sync = .Sync;
+            self.state.dirty.mark(tui_state::DIRTY_STATUS);
             self.retry_blob_transfers();
             self.on_link_ready();
+            if self.launch_prompt && self.connected() {
+                // CLI PROMPT is literal text, never a slash command. Only auto-send
+                // on the first attempt, before any composer edit or session change.
+                text := self.state.composer.submit();
+                self.composer_changed();
+                if self.draft_dir.len() != 0 {
+                    tui_select::clear_draft(&self.draft_dir, &self.draft_name());
+                }
+                self.send_prompt(&text, false);
+            }
         } else if t == ffi_client::BorgEventType::SyncState.u32() {
-            if (ev.session_id == self.session_id) || (self.session_id.len() == 0) {
+            if self.connected() && ((ev.session_id == self.session_id) || (self.session_id.len() == 0)) {
                 s := ev.state;
                 self.model.header.sync = if s == ffi_client::BorgSyncState::Live.u32() { .Live } else if s == ffi_client::BorgSyncState::Detached.u32() { self.model.header.sync } else { .Sync };
                 self.state.dirty.mark(tui_state::DIRTY_STATUS);
@@ -10540,20 +10575,35 @@ pub fn cstring(s: &[u8]) -> u8[] {
     return out;
 }
 
-// Whether a local borgd accepts connections on `path`.
+// As in net_tunnel, use Linux nonblocking stream sockets. borg_ipc_connect sets
+// nonblocking only after connect, which can wait forever on a full backlog.
+extern "C" lib "c" as "socket" fn unix_socket(domain: i32, kind: i32, proto: i32) -> i32;
+extern "C" lib "c" as "connect" fn unix_connect(fd: i32, addr: CPtr, len: u32) -> i32;
+extern "C" lib "c" as "__errno_location" fn unix_errno() -> u64;
+
+fn dial_local(path: &[u8]) -> (i32, bool) {
+    if (path.len() == 0) || (path.len() >= 108) || path.find(b"\x00").is_some() {
+        return (-1, false);
+    }
+    mut addr := u8[1, 0]; // sockaddr_un.sun_family = AF_UNIX
+    addr.append(path);
+    addr.push(0);
+    unsafe {
+        fd := unix_socket(1, 1 | 2048 | 524288, 0); // STREAM | NONBLOCK | CLOEXEC
+        if fd < 0 { return (-1, false); }
+        if unix_connect(fd, addr.cptr(), addr.len().u32()) == 0 {
+            return (fd, false);
+        }
+        busy := unix_errno().ptr<i32>().read() == 11; // EAGAIN: listener exists; retry later
+        ffi_sys::borg_fd_close(fd.i64());
+        return (-1, busy);
+    }
+}
+
 pub fn socket_alive(path: &[u8]) -> bool {
-    p := cstring(path);
-    mut fd := ffi_sys::FdOut { val: -1 };
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_sys::borg_ipc_connect(p.cstr(), &mut fd);
-    }
-    if (rc != 0) || (fd.val < 0) {
-        return false;
-    }
-    unsafe {
-        ffi_sys::borg_fd_close(fd.val);
-    }
+    (fd, busy) := dial_local(path);
+    if fd < 0 { return busy; } // Don't spawn another daemon for a full backlog.
+    unsafe { ffi_sys::borg_fd_close(fd.i64()); }
     return true;
 }
 
@@ -10876,7 +10926,6 @@ struct Link {
     target: ConnectTarget,
     tls_ctx: u64,
     tls_error: u8[],
-    fd: i64,
     has_conn: bool,
     conn: net_tunnel::Conn,
     ws_upgrading: bool,
@@ -10904,7 +10953,6 @@ impl Link {
             target: target,
             tls_ctx: ctx,
             tls_error: tls_err,
-            fd: -1,
             has_conn: false,
             conn: dummy_conn(),
             ws_upgrading: false,
@@ -10924,9 +10972,6 @@ impl Link {
     }
 
     fn poll_fd(&self) -> i64 {
-        if self.target.kind == .Local {
-            return self.fd;
-        }
         if self.has_conn {
             return self.conn.fd().i64();
         }
@@ -10934,9 +10979,6 @@ impl Link {
     }
 
     fn poll_events(&self) -> u64 {
-        if self.target.kind == .Local {
-            return 1;
-        }
         if self.has_conn {
             return self.conn.events();
         }
@@ -11017,12 +11059,7 @@ impl Link {
                 if rc != ffi_client::BORG_CLIENT_OK {
                     break;
                 }
-                if self.target.kind == .Local {
-                    if !write_fd(self.fd, buf[0..n.val]) {
-                        self.fail(now);
-                        break;
-                    }
-                } else if self.target.kind == .Direct {
+                if self.target.kind != .Relay {
                     self.conn.send(buf[0..n.val]);
                 } else {
                     self.conn.send(&net_tunnel::ws_message(true, .Binary, buf[0..n.val]));
@@ -11071,17 +11108,13 @@ impl Link {
             return;
         }
         if self.target.kind == .Local {
-            p := cstring(&self.target.socket_path);
-            mut fd := ffi_sys::FdOut { val: -1 };
-            mut rc: i32 = 0;
-            unsafe {
-                rc = ffi_sys::borg_ipc_connect(p.cstr(), &mut fd);
-            }
-            if (rc != 0) || (fd.val < 0) {
+            (fd, _) := dial_local(&self.target.socket_path);
+            if fd < 0 {
                 self.fail(now);
                 return;
             }
-            self.fd = fd.val;
+            self.conn = net_tunnel::Conn::new(net_tunnel::TlsStream::plain(net_tunnel::TcpStream { fd: fd }));
+            self.has_conn = true;
             self.transport_up = true;
             unsafe {
                 ffi_client::borg_client_transport_connected(self.client, gen, now);
@@ -11168,13 +11201,9 @@ impl Link {
     }
 
     fn close(&mut self) {
-        if self.fd >= 0 {
-            unsafe {
-                ffi_sys::borg_fd_close(self.fd);
-            }
-            self.fd = -1;
-        }
         if self.has_conn {
+            // A retired generation must not flush stale bytes or wait for the peer.
+            self.conn.failed = true;
             self.conn.close();
             self.has_conn = false;
         }
@@ -11231,41 +11260,11 @@ impl Link {
     }
 
     fn recv(&mut self, now: u64) {
-        if self.target.kind == .Local {
-            mut buf := u8[0; 65536];
-            mut rx := u8[];
-            mut eof := false;
-            mut reads: u64 = 0;
-            while reads < 8 {
-                if (reads > 0) && ((rx.len() >= 262144) || !fd_readable(self.fd)) {
-                    break;
-                }
-                mut n: i64 = 0;
-                unsafe {
-                    n = c_read(self.fd.wrap_i32(), &mut buf);
-                }
-                if n <= 0 {
-                    eof = true;
-                    break;
-                }
-                rx.append(buf[0..n.u64()]);
-                reads += 1;
-            }
-            if rx.len() > 0 {
-                unsafe {
-                    ffi_client::borg_client_transport_recv(self.client, self.gen, &rx, now);
-                }
-            }
-            if eof {
-                self.fail(now);
-            }
-            return;
-        }
         if !self.has_conn {
             return;
         }
         self.conn.pump();
-        if self.target.kind == .Direct {
+        if self.target.kind != .Relay {
             if !self.transport_up && self.conn.established() {
                 self.transport_up = true;
                 unsafe {
@@ -11534,10 +11533,15 @@ pub fn run(opts: RunOptions) -> i32 {
         }
     }
     app.seed_composer_history();
+    app.load_draft();
     if opts.prompt.len() != 0 {
-        app.send_prompt(&opts.prompt, false);
-    } else {
-        app.load_draft();
+        if app.state.composer.is_empty() {
+            app.state.composer.insert(&opts.prompt);
+            app.composer_changed();
+            app.launch_prompt = app.model.connecting;
+        } else {
+            app.notice("Launch prompt not sent — existing draft restored", true);
+        }
     }
     app.refresh_git_async(app.now_ms);
     if opts.slash.len() != 0 {
@@ -11649,6 +11653,15 @@ pub fn run(opts: RunOptions) -> i32 {
         }
         now2 := mono_ms();
         wnow2 := net_tunnel::wall_ms();
+        // Notice hangup before accepting Enter from the same poll batch.
+        if ((ready > 0) && poll_ready_any(&fds, 2)) || link.has_pending() {
+            link.recv(wnow2);
+        }
+        if link.client != 0 && (link.deadline_in(wnow2) == 0) {
+            unsafe {
+                ffi_client::borg_client_tick(link.client, wnow2);
+            }
+        }
         if ready > 0 {
             if poll_ready(&fds, 0) {
                 mut eof_in := false;
@@ -11683,22 +11696,10 @@ pub fn run(opts: RunOptions) -> i32 {
                 app.set_cell_pixels(tm3.cell_w, tm3.cell_h, tm3.cell_known);
                 app.resize(sz.cols, sz.rows);
             }
-            if (link.poll_fd() >= 0) && (poll_ready_any(&fds, 2) || link.has_pending()) {
-                link.recv(wnow2);
-            }
-        } else if ready == 0 {
-            if link.has_pending() {
-                link.recv(wnow2);
-            }
         }
         if app.parser.has_pending() && ((ready == 0) || ((app.esc_due_ms != 0) && (now2 >= app.esc_due_ms))) {
             app.now_ms = now2;
             app.flush_input();
-        }
-        if link.client != 0 && (link.deadline_in(wnow2) == 0) {
-            unsafe {
-                ffi_client::borg_client_tick(link.client, wnow2);
-            }
         }
     }
     app.save_draft_now();

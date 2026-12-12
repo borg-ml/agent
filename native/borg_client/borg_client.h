@@ -147,7 +147,7 @@ typedef struct BorgClientConfig {
     uint32_t rekey_interval_ms;             /* 0 = 3600000 */
     uint32_t backoff_base_ms;               /* 0 = 500 */
     uint32_t backoff_max_ms;                /* 0 = 30000 */
-    uint32_t connect_timeout_ms;            /* DIALING + HANDSHAKING budget; 0 = 10000 */
+    uint32_t connect_timeout_ms;            /* dial through Welcome budget; 0 = 10000 */
     uint32_t dpop_ttl_ms;                   /* 0 = 600000 (max 3600000) */
     uint32_t initial_credit;                /* receive window per lane 1..3 when Welcome sets none; 0 = 262144 */
     uint32_t lane_queue_cap[4];             /* queued bytes per lane; 0 = 64K/1M/1M/16M */

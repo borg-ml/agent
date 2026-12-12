@@ -1394,14 +1394,12 @@ fn auth_block(c: &mut Client, cause: i32) -> i32 {
 
 fn link_fail(c: &mut Client, cause: i32) -> i32 {
     if c.link == BORG_LINK_ONLINE {
-        c.attempt = 0;
         return enter_backoff(c, cause);
     }
     return dial(c, cause);
 }
 
 fn on_online(c: &mut Client) -> i32 {
-    c.attempt = 0;
     c.tried = 0;
     c.last_rx = c.now;
     c.epoch_started = c.now;
@@ -1877,6 +1875,7 @@ fn on_welcome<a>(c: &mut Client, m: &borg_proto::Message<a>, capnp: &[u8]) -> i3
         c.resume_token.append(tok);
     }
     c.welcomed = true;
+    c.attempt = 0;
     mut e := ev_new(c, BORG_EV_WELCOME);
     e.heartbeat_ms = c.heartbeat;
     e.initial_credit = c.window;
@@ -3265,7 +3264,9 @@ pub extern "C" fn borg_client_tick(c_addr: u64, now_ms: u64) -> i32 {
         return BORG_CLIENT_OK;
     }
     if c.link == BORG_LINK_ONLINE {
-        if (now_ms.wrap_sub(c.last_rx) >= liveness_ms(c)) || ((c.probe_deadline != 0) && (now_ms >= c.probe_deadline)) {
+        // Crypto completion alone does not open the outbox. Bound the entire startup
+        // through Welcome, even if non-fatal protocol notices keep last_rx fresh.
+        if (!c.welcomed && (now_ms >= c.deadline)) || (now_ms.wrap_sub(c.last_rx) >= liveness_ms(c)) || ((c.probe_deadline != 0) && (now_ms >= c.probe_deadline)) {
             return link_fail(c, BORG_CLIENT_ERR_LIMIT);
         }
         if (now_ms.wrap_sub(c.last_rx) >= c.heartbeat.u64()) && (now_ms.wrap_sub(c.ping_sent) >= c.heartbeat.u64()) {
@@ -3301,6 +3302,9 @@ pub extern "C" fn borg_client_next_deadline_ms(c_addr: u64) -> u64 {
     }
     if c.link == BORG_LINK_ONLINE {
         mut t := c.last_rx.wrap_add(liveness_ms(c));
+        if !c.welcomed {
+            t = min_u64(t, c.deadline);
+        }
         mut idle := c.last_rx.wrap_add(c.heartbeat.u64());
         pnext := c.ping_sent.wrap_add(c.heartbeat.u64());
         if pnext > idle {

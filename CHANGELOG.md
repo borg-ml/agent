@@ -5,6 +5,10 @@ Git comparison.
 
 ## Unreleased (since 0.25.11)
 
+- Terminals stay responsive when the local daemon stops answering. They retry
+  incomplete connections and keep unsent prompts, pastes and images editable
+  until you press Enter after reconnecting.
+
 - A slow language-server scan in one session no longer leaves every terminal
   on `starting`. Other sessions can send prompts and load the model picker
   while diagnostics run.
