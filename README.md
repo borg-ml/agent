@@ -22,7 +22,29 @@ Borg Agent is a local-first coding agent built in **Grail `0.4.0`** with a nativ
 
 ## Updating a release installation
 
-Run `borg update` to download and verify the latest GitHub release for your
+**macOS and Windows:** The v0.25 CLI and daemon currently ship for Linux
+x86-64 only. If `borg update` reports `release ... has no borg-...`, your
+native installation hasn't been replaced. [v0.24.3](https://github.com/borg-ml/agent/releases/tag/v0.24.3)
+is the last native release for Intel and Apple silicon Macs and x64 and ARM64
+Windows. To keep the native updater on that release for this shell (including
+background checks), use:
+
+```sh
+# macOS
+export BORG_UPDATE_API_URL=https://api.github.com/repos/borg-ml/agent/releases/tags/v0.24.3
+borg update
+```
+
+```powershell
+# Windows PowerShell
+$env:BORG_UPDATE_API_URL = 'https://api.github.com/repos/borg-ml/agent/releases/tags/v0.24.3'
+borg update
+```
+
+This updates older Rust installations to v0.24.3 or leaves v0.24.3 in place.
+It does not install v0.25. Remove the override to resume checking GitHub Latest.
+
+**Linux x86-64 (v0.25):** Run `borg update` to download and verify the latest GitHub release for your
 platform and update the installation containing the running `borg` command.
 The local daemon also runs it in the background a minute after it starts and
 then every `[updates] check_interval_hours` (24 by default) when it is installed

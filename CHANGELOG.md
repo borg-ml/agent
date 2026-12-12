@@ -30,6 +30,11 @@ Git comparison.
 
 ## 0.25.13 (2026-12-12)
 
+- **Platform availability:** This release is Linux x86-64 only. Mac and Windows
+  users seeing a missing archive in `borg update` can [target the last native
+  release](https://github.com/borg-ml/agent#updating-a-release-installation)
+  (v0.24.3) without replacing their installation with a Linux binary.
+
 - `borgd` starts faster with large session archives by loading conversation
   history when a session needs it, rather than replaying every chat at startup.
 
