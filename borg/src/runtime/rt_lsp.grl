@@ -8,6 +8,7 @@
 module rt_lsp;
 use json;
 use fs;
+use host;
 use strings;
 use ffi_sys;
 use tool_builtins;
@@ -455,28 +456,36 @@ fn ignored_directory(name: &[u8]) -> bool {
 
 // Source files under `root` with one of `extensions` (hidden files included, generated trees
 // skipped, symlinks not followed), sorted; at most MAX_WORKSPACE_FILES (the flag says truncated).
-fn discover_documents(root: &[u8], extensions: &string[]) -> (string[], bool) {
+fn discover_documents(root: &[u8], extensions: &string[], deadline: u64) -> (string[], bool) {
     mut found := string[];
     mut pending := string[root.text()];
     mut truncated := false;
     while pending.len() > 0 {
+        if tool_builtins::now_ms() >= deadline {
+            return (found, false);
+        }
         dir := pending.pop()!;
-        entries := fs::read_dir(dir.bytes()) ?? continue;
+        md := fs::symlink_metadata(dir.bytes()) ?? continue;
+        if !md.is_dir() {
+            continue;
+        }
+        // fs::read_dir sorts every directory quadratically before we can check the budget.
+        entries := host::list_dir(dir.bytes());
         for e in &entries {
-            path := e.to_path();
-            if e.is_dir() {
-                mut base: u64 = 0;
-                for i, b in &path {
-                    if b == '/' {
-                        base = i + 1;
-                    }
-                }
-                if !ignored_directory(&path[base..]) {
-                    pending.push(path.to_text_lossy());
+            if tool_builtins::now_ms() >= deadline {
+                return (found, false);
+            }
+            end := if e.ends_with(b"/") { e.len() - 1 } else { e.len() };
+            name := &e[0..end];
+            path := tool_lsp::join_path(dir.bytes(), name);
+            entry := fs::symlink_metadata(path.bytes()) ?? continue;
+            if entry.is_dir() {
+                if !ignored_directory(name) {
+                    pending.push(path);
                 }
                 continue;
             }
-            if !e.is_file() || !extensions.contains(&tool_lsp::extension_of(&path)) {
+            if !entry.is_file() || !extensions.contains(&tool_lsp::extension_of(name)) {
                 continue;
             }
             if found.len() == MAX_WORKSPACE_FILES {
@@ -484,7 +493,7 @@ fn discover_documents(root: &[u8], extensions: &string[]) -> (string[], bool) {
                 pending = string[];
                 break;
             }
-            found.push(path.to_text_lossy());
+            found.push(path);
         }
     }
     found.sort();
@@ -896,11 +905,11 @@ impl LspPool {
     // stopping at `deadline` with a partial report.
     fn document_walk(&mut self, i: u64, spec: &tool_lsp::ServerSpec, deadline: u64) -> json::Value {
         root := self.slots[i].root.text();
-        (paths, truncated) := discover_documents(root.bytes(), &spec.extensions);
+        (paths, truncated) := discover_documents(root.bytes(), &spec.extensions, deadline);
         total := paths.len();
         mut items := json::Value[];
         mut failed: u64 = 0;
-        mut exhausted := false;
+        mut exhausted := tool_builtins::now_ms() >= deadline;
         mut interrupted := "".to_string();
         for path in &paths {
             if tool_builtins::now_ms() >= deadline {

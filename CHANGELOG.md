@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.25.13)
 
+- Workspace diagnostics now stop looking for files when the shared 90-second
+  budget expires and report partial results even if no files were scanned.
+
 - On Linux, dictation tries the installed CPU runtime first when Vulkan GPU
   load stays at 90% or higher, without replacing the warm GPU server.
   `scripts/borg-transcribe FILE.wav` transcribes 16 kHz mono PCM16 audio
