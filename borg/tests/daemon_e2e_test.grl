@@ -932,6 +932,10 @@ fn test_acp(t: &mut Tally, mock: &str) {
     c.events.clear();
     send_prompt(&mut c, &bsid, b"check the workspace");
     check(t, spin_until_text(&mut c, &mut d, b"three files", 15000), "acp: background test prompt held open");
+    stale := new_cmd();
+    old_stop := tui_app::encode_cancel_turn(&stale, &bsid, Some(99999))!;
+    enqueue_raw(&mut c, .CancelTurn, &stale, &old_stop);
+    check(t, (ack_status(spin_until_ack(&mut c, &mut d, &stale, 5000)) == borg_proto::ACK_STATUS_ACCEPTED.u32()) && d.session_busy(bsi), "replayed cancellation for a different turn leaves this turn running");
     for queued in 2 {
         prefix := f"acp-shell-{queued}";
         mut mcp := rpc_open(&f"{root}/run/borgd.sock");

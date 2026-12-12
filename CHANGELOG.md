@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.25.12)
 
+- An Esc sent for an earlier turn no longer stops the new turn when a
+  terminal reconnects.
+
 - Stopping a turn pauses its active `/goal` until you resume it. Esc still
   sends pending input without pausing the goal. After a restart, Borg keeps
   stopped goals paused and continues active goals interrupted between turns.

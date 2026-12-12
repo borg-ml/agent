@@ -5416,7 +5416,13 @@ impl Daemon {
                 self.ack(i, &cmd, borg_proto::ACK_STATUS_DUPLICATE, r.seq.u64(), b"", 0, b"");
                 return;
             }
-            self.cancel_turn(si, b"cancelled by user");
+            // A durable Esc can arrive after a restart or a new turn. Retire it without
+            // interrupting the replacement; refresh the sender's optimistic stop state.
+            if m.has_turn_id() && (m.turn_id() != self.sessions[si].turn.id) {
+                self.send_turn_state(i, si);
+            } else {
+                self.cancel_turn(si, b"cancelled by user");
+            }
             self.ack(i, &cmd, borg_proto::ACK_STATUS_ACCEPTED, r.seq.u64(), b"", 0, b"");
             for ci in self.conns.len() {
                 self.flush_peer(ci);
