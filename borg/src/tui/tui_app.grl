@@ -1615,7 +1615,7 @@ pub fn frontier_models() -> u8[][] {
         "claude-sonnet-5-5",
         "claude-haiku-5-5",
         "gpt-6.2-sol",
-        "gpt-6.2-astra",
+        "gpt-6.3-astra",
         "gpt-6.1-terra",
         "gpt-6-luna",
         "muse-wonder-1.0",
@@ -1726,6 +1726,8 @@ fn model_meta(id: &[u8], custom: &tui_settings::CustomProvider[]) -> (u8[], u8[]
         "Haiku 5.5"
     } else if id == "gpt-6.2-sol" {
         "Sol 6.2"
+    } else if id == "gpt-6.3-astra" {
+        "Astra 6.3"
     } else if id == "gpt-6.2-astra" {
         "Astra 6.2"
     } else if id == "gpt-6.1-sol" {

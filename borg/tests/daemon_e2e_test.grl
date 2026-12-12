@@ -1826,7 +1826,7 @@ fn test_images_and_background_steer(t: &mut Tally) {
     sj := d.settings_json(Some(si));
     sj_txt := json::to_text(&sj);
     check(t, contains(sj_txt.bytes(), b"\"context_used\":1200") && contains(sj_txt.bytes(), b"\"context_max\":1000000"), "img_bg: settings_json reports context_used and context_max");
-    check(t, contains(sj_txt.bytes(), b"\"gemini-4-neon\"") && !contains(sj_txt.bytes(), b"\"gemini-3.5-pro\"") && contains(sj_txt.bytes(), b"\"claude-fable-5-2\"") && contains(sj_txt.bytes(), b"\"gpt-6.2-sol\"") && contains(sj_txt.bytes(), b"\"gpt-6.2-astra\""), "img_bg: settings_json offers aligned model catalog");
+    check(t, contains(sj_txt.bytes(), b"\"gemini-4-neon\"") && !contains(sj_txt.bytes(), b"\"gemini-3.5-pro\"") && contains(sj_txt.bytes(), b"\"claude-fable-5-2\"") && contains(sj_txt.bytes(), b"\"gpt-6.2-sol\"") && contains(sj_txt.bytes(), b"\"gpt-6.3-astra\""), "img_bg: settings_json offers aligned model catalog");
 
     // 2. Start a slow `exec` command, wait until it is actively running, then steer with a new message.
     started_file := f"{root}/ws/bg_started.txt";

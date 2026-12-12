@@ -993,7 +993,7 @@ fn keys_and_slash(st: &mut Stats) {
     gem_row := find_row(&app, "GEMINI") ?? 99;
     claude_row := find_row(&app, "CLAUDE") ?? 0;
     codex_row := find_row(&app, "CODEX") ?? 0;
-    check(st, "/model opens the model picker with Gemini 4 Neon on top and OG models", picker_is(&app, .Model) && (gem_row < claude_row) && (claude_row < codex_row) && find_row(&app, "gemini-4-neon").is_some() && find_row(&app, "gemini-3.5-pro").is_none() && find_row(&app, "claude-opus-5-5").is_some() && find_row(&app, "claude-fable-5-2").is_some() && find_row(&app, "gpt-6.2-sol").is_some() && find_row(&app, "gpt-6.2-astra").is_some());
+    check(st, "/model opens the model picker with Gemini 4 Neon on top and OG models", picker_is(&app, .Model) && (gem_row < claude_row) && (claude_row < codex_row) && find_row(&app, "gemini-4-neon").is_some() && find_row(&app, "gemini-3.5-pro").is_none() && find_row(&app, "claude-opus-5-5").is_some() && find_row(&app, "claude-fable-5-2").is_some() && find_row(&app, "gpt-6.2-sol").is_some() && find_row(&app, "gpt-6.3-astra").is_some());
     full := match &app.model.picker { Some(mp) => (mp.frame.x == 2) && (mp.frame.w == 76) && (mp.frame.y == 1) && (mp.frame.h == 22), None => false };
     check(st, "in a chat the model menu covers nearly the screen, sectioned by provider", full && !app.model.layout.launch && find_row(&app, "CLAUDE").is_some() && find_row(&app, "GEMINI").is_some());
     click(&mut app, 10, 1);

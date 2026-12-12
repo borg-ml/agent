@@ -5,6 +5,9 @@ Git comparison.
 
 ## Unreleased (since 0.25.11)
 
+- The model picker and settings offer `gpt-6.3-astra` (Astra 6.3) in place of
+  `gpt-6.2-astra`.
+
 ## 0.25.11 (2026-12-11)
 
 - Gemini (Antigravity) compaction shows again. Antigravity compacts without

@@ -16974,7 +16974,7 @@ impl Daemon {
             "claude-sonnet-5-5".to_string(),
             "claude-haiku-5-5".to_string(),
             "gpt-6.2-sol".to_string(),
-            "gpt-6.2-astra".to_string(),
+            "gpt-6.3-astra".to_string(),
             "gpt-6.1-terra".to_string(),
             "gpt-6-luna".to_string(),
             "muse-wonder-1.0".to_string(),
@@ -18713,7 +18713,7 @@ fn model_offers(provider: &[u8], model: &[u8]) -> (string[], bool, bool, bool) {
     }
     if (p == "openai") || (p == "codex") {
         m := model.trim().to_lower();
-        opt := (m != b"gpt-6-astra") && (m != b"gpt-6.2-astra");
+        opt := (m != b"gpt-6-astra") && (m != b"gpt-6.2-astra") && (m != b"gpt-6.3-astra");
         return (string["none", "low", "medium", "high", "xhigh", "max", "ultra"], opt, true, true);
     }
     if (p == "gemini") || (p == "antigravity") || (p == "google") || (p == "acp") || model.trim().to_lower().starts_with(b"gemini") {
@@ -20900,7 +20900,7 @@ fn provider_default_model(provider: &[u8]) -> string {
 // The full model IDs to offer on a built-in lane, "" for a provider without a fixed list.
 fn builtin_model_ids(provider: &[u8]) -> string {
     match provider {
-        "openai" | "codex" => "gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, gpt-6-luna".to_string(),
+        "openai" | "codex" => "gpt-6.2-sol, gpt-6.3-astra, gpt-6.1-terra, gpt-6-luna".to_string(),
         "claude" | "anthropic" => "claude-opus-5-5, claude-fable-5-2, claude-sonnet-5-5, claude-haiku-5-5".to_string(),
         _ => "".to_string()
     }
