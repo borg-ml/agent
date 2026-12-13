@@ -17,7 +17,7 @@ pub distinct ProcId = u32;
 
 impl Seq {
     pub fn next(self) -> Seq {
-        return Seq(self.u64() + 1);
+        Seq(self.u64() + 1)
     }
 }
 
@@ -37,7 +37,7 @@ pub struct ParseError {
 }
 
 fn fault(f: ParseFault, at: u64) -> ParseError {
-    return ParseError { fault: f, at: at };
+    ParseError { fault: f, at: at }
 }
 
 // ---- Hex --------------------------------------------------------------------------------------
@@ -52,7 +52,7 @@ fn hex_value(c: u8) -> u8? {
     if (c >= 65) && (c <= 70) {
         return Some(c - 55);
     }
-    return None;
+    None
 }
 
 fn push_hex(out: &mut u8[], byte: u8) {
@@ -67,7 +67,7 @@ pub fn hex_encode(bytes: &[u8]) -> string {
     for b in bytes {
         push_hex(&mut out, b);
     }
-    return out.text();
+    out.text()
 }
 
 // Decodes an even-length hex string (either case).
@@ -84,7 +84,7 @@ pub fn hex_decode(text: &str) -> ParseError!u8[] {
         out.push((hi << 4) | lo);
         i += 2;
     }
-    return out;
+    out
 }
 
 // ---- UUID (RFC 9562), with UUIDv7 construction ------------------------------------------------
@@ -95,7 +95,7 @@ pub struct Uuid {
 
 impl Uuid {
     pub fn nil() -> Uuid {
-        return Uuid { bytes: [0; 16] };
+        Uuid { bytes: [0; 16] }
     }
 
     // The 16 wire bytes of a `Data $fixedLen(16)` field.
@@ -107,7 +107,7 @@ impl Uuid {
         for i in 16 {
             bytes[i] = raw[i];
         }
-        return Some(Uuid { bytes: bytes });
+        Some(Uuid { bytes: bytes })
     }
 
     // A UUIDv7 from a Unix-millisecond timestamp and at least 10 caller-supplied random bytes
@@ -127,19 +127,19 @@ impl Uuid {
         for i in 7 {
             bytes[9 + i] = random[3 + i];
         }
-        return Some(Uuid { bytes: bytes });
+        Some(Uuid { bytes: bytes })
     }
 
     pub fn as_slice(&self) -> &[u8] {
-        return self.bytes[0..16];
+        self.bytes[0..16]
     }
 
     pub fn version(&self) -> u8 {
-        return self.bytes[6] >> 4;
+        self.bytes[6] >> 4
     }
 
     pub fn is_v7(&self) -> bool {
-        return self.version() == 7 && (self.bytes[8] & 192) == 128;
+        self.version() == 7 && (self.bytes[8] & 192) == 128
     }
 
     pub fn unix_ms(&self) -> u64 {
@@ -147,7 +147,7 @@ impl Uuid {
         for i in 6 {
             ms = (ms << 8) | self.bytes[i].u64();
         }
-        return ms;
+        ms
     }
 
     pub fn is_nil(&self) -> bool {
@@ -156,7 +156,7 @@ impl Uuid {
                 return false;
             }
         }
-        return true;
+        true
     }
 
     pub fn eq(&self, other: &Uuid) -> bool {
@@ -165,7 +165,7 @@ impl Uuid {
                 return false;
             }
         }
-        return true;
+        true
     }
 
     // Canonical lowercase `8-4-4-4-12` form.
@@ -177,7 +177,7 @@ impl Uuid {
             }
             push_hex(&mut out, self.bytes[i]);
         }
-        return out.text();
+        out.text()
     }
 
     // Accepts the hyphenated 36-character form in either case. Any version parses; callers that
@@ -204,7 +204,7 @@ impl Uuid {
             at += 1;
             i += 2;
         }
-        return Uuid { bytes: bytes };
+        Uuid { bytes: bytes }
     }
 
     pub fn parse_v7(text: &str) -> ParseError!Uuid {
@@ -215,7 +215,7 @@ impl Uuid {
         if (id.bytes[8] & 192) != 128 {
             return fault(.Variant, 19);
         }
-        return id;
+        id
     }
 }
 
@@ -245,37 +245,37 @@ pub struct UndoId {
 
 impl SessionId {
     pub fn eq(&self, other: &SessionId) -> bool {
-        return self.uuid.eq(&other.uuid);
+        self.uuid.eq(&other.uuid)
     }
 }
 
 impl ApprovalId {
     pub fn eq(&self, other: &ApprovalId) -> bool {
-        return self.uuid.eq(&other.uuid);
+        self.uuid.eq(&other.uuid)
     }
 }
 
 impl SubagentId {
     pub fn eq(&self, other: &SubagentId) -> bool {
-        return self.uuid.eq(&other.uuid);
+        self.uuid.eq(&other.uuid)
     }
 }
 
 impl WorkId {
     pub fn eq(&self, other: &WorkId) -> bool {
-        return self.uuid.eq(&other.uuid);
+        self.uuid.eq(&other.uuid)
     }
 }
 
 impl WatchId {
     pub fn eq(&self, other: &WatchId) -> bool {
-        return self.uuid.eq(&other.uuid);
+        self.uuid.eq(&other.uuid)
     }
 }
 
 impl UndoId {
     pub fn eq(&self, other: &UndoId) -> bool {
-        return self.uuid.eq(&other.uuid);
+        self.uuid.eq(&other.uuid)
     }
 }
 
@@ -291,11 +291,11 @@ impl Digest {
                 return false;
             }
         }
-        return true;
+        true
     }
 
     pub fn hex(&self) -> string {
-        return hex_encode(self.bytes[0..32]);
+        hex_encode(self.bytes[0..32])
     }
 
     pub fn from_hex(text: &str) -> ParseError!Digest {
@@ -307,7 +307,7 @@ impl Digest {
         for i in 32 {
             bytes[i] = raw[i];
         }
-        return Digest { bytes: bytes };
+        Digest { bytes: bytes }
     }
 }
 
@@ -384,7 +384,7 @@ pub enum AuthMethod: u8 {
 
 impl AuthMethod {
     pub fn bills_api(self) -> bool {
-        return self == .ApiKey;
+        self == .ApiKey
     }
 }
 
@@ -427,7 +427,7 @@ impl ToolEffectClass {
 
     // Workspace writes are captured by the undo engine.
     pub fn undoable(self) -> bool {
-        return self == .WorkspaceWrite;
+        self == .WorkspaceWrite
     }
 }
 
@@ -489,7 +489,7 @@ pub enum ErrorKind: u8 {
 
 impl ErrorKind {
     pub fn retryable(self) -> bool {
-        return self == .RateLimited || self == .Transient;
+        self == .RateLimited || self == .Transient
     }
 }
 
@@ -503,22 +503,22 @@ pub struct BorgError {
 
 impl BorgError {
     pub fn new(kind: ErrorKind, message: &str) -> BorgError {
-        return BorgError { kind: kind, message: message.to_string(), subject: "".to_string(), provider: None };
+        BorgError { kind: kind, message: message.to_string(), subject: "".to_string(), provider: None }
     }
 
     pub fn about(kind: ErrorKind, subject: &str, message: &str) -> BorgError {
-        return BorgError { kind: kind, message: message.to_string(), subject: subject.to_string(), provider: None };
+        BorgError { kind: kind, message: message.to_string(), subject: subject.to_string(), provider: None }
     }
 
     pub fn retryable(&self) -> bool {
-        return self.kind.retryable();
+        self.kind.retryable()
     }
 
     pub fn show(&self) -> string {
         if self.subject.len() == 0 {
             return self.message.bytes().text();
         }
-        return f"{self.subject}: {self.message}";
+        f"{self.subject}: {self.message}"
     }
 }
 
@@ -575,7 +575,7 @@ fn trunc_utf8(b: &[u8], max_len: u64) -> &[u8] {
     while (n > 0) && ((b[n] & 192) == 128) {
         n -= 1;
     }
-    return b[0..n];
+    b[0..n]
 }
 
 pub struct ToolCallBlock {
@@ -706,7 +706,7 @@ impl Block {
             n := block.system_notice();
             return Block::Notice(NoticeBlock { level: n.level(), text: n.text().to_string(), code: n.code().to_string() });
         }
-        return Block::Opaque(which);
+        Block::Opaque(which)
     }
 
     // Writes this block into an initialised RenderBlock slot. `Opaque` blocks are owned by other
@@ -788,13 +788,13 @@ impl Block {
                 return borg_proto::Status::ERR_KIND;
             }
         }
-        return ();
+        ()
     }
 }
 
 // Encodes a finished `RenderBlockCommit` frame payload for `block`.
 pub fn encode_commit(session: &SessionId, block_id: BlockId, seq: Seq, turn: TurnId, block: &Block) -> borg_proto::Status!u8[] {
-    return encode_commit_at(session, block_id, seq, turn, block, 0);
+    encode_commit_at(session, block_id, seq, turn, block, 0)
 }
 
 // Encodes a finished `RenderBlockCommit` frame payload carrying its wall-clock `created_at_ms`.
@@ -811,5 +811,5 @@ pub fn encode_commit_at(session: &SessionId, block_id: BlockId, seq: Seq, turn: 
     b.finish(borg_proto::Kind::RenderBlockCommit.u8().u64())?;
     mut out: u8[] = [];
     out.append(b.bytes());
-    return out;
+    out
 }

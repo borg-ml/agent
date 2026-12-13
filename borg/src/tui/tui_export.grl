@@ -237,18 +237,18 @@ fn push_u64_pad4(out: &mut u8[], n: u64) {
 }
 
 fn is_ascii_space(b: u8) -> bool {
-    return (b == 32) || (b == 9) || (b == 10) || (b == 13);
+    (b == 32) || (b == 9) || (b == 10) || (b == 13)
 }
 
 fn is_ascii_alnum(b: u8) -> bool {
-    return ((b >= 48) && (b <= 57)) || ((b >= 65) && (b <= 90)) || ((b >= 97) && (b <= 122));
+    ((b >= 48) && (b <= 57)) || ((b >= 65) && (b <= 90)) || ((b >= 97) && (b <= 122))
 }
 
 fn to_lower_ascii(b: u8) -> u8 {
     if (b >= 65) && (b <= 90) {
         return b + 32;
     }
-    return b;
+    b
 }
 
 fn bytes_eq_ci(a: &[u8], b: &[u8]) -> bool {
@@ -260,14 +260,14 @@ fn bytes_eq_ci(a: &[u8], b: &[u8]) -> bool {
             return false;
         }
     }
-    return true;
+    true
 }
 
 fn ends_with_ci(s: &[u8], suffix: &[u8]) -> bool {
     if s.len() < suffix.len() {
         return false;
     }
-    return bytes_eq_ci(&s[s.len() - suffix.len()..], suffix);
+    bytes_eq_ci(&s[s.len() - suffix.len()..], suffix)
 }
 
 fn starts_with_bytes(s: &[u8], prefix: &[u8]) -> bool {
@@ -279,7 +279,7 @@ fn starts_with_bytes(s: &[u8], prefix: &[u8]) -> bool {
             return false;
         }
     }
-    return true;
+    true
 }
 
 fn trim_bytes(s: &[u8]) -> &[u8] {
@@ -291,7 +291,7 @@ fn trim_bytes(s: &[u8]) -> &[u8] {
     while (b > a) && is_ascii_space(s[b - 1]) {
         b -= 1;
     }
-    return &s[a..b];
+    &s[a..b]
 }
 
 fn count_lines(s: &[u8]) -> u64 {
@@ -304,7 +304,7 @@ fn count_lines(s: &[u8]) -> u64 {
             n += 1;
         }
     }
-    return n;
+    n
 }
 
 // Civil calendar conversion from Unix seconds (Howard Hinnant's algorithm) -> `YYYY-MM-DD HH:MM:SS UTC`.
@@ -351,7 +351,7 @@ pub fn format_utc_timestamp(unix_secs: u64) -> u8[] {
     out.push(58);
     push_u64_pad2(&mut out, ss);
     out.append(" UTC".bytes());
-    return out;
+    out
 }
 
 pub fn now_utc_timestamp() -> u8[] {
@@ -359,7 +359,7 @@ pub fn now_utc_timestamp() -> u8[] {
     if secs == 0 {
         return u8[];
     }
-    return format_utc_timestamp(secs);
+    format_utc_timestamp(secs)
 }
 
 // ---- filenames and paths ----
@@ -390,7 +390,7 @@ fn slugify(src: &[u8], max_len: u64) -> u8[] {
     while (out.len() > 0) && (out[out.len() - 1] == 45) {
         out.pop();
     }
-    return out;
+    out
 }
 
 // OpenCode-style filename: `session-<slug>.md` or `session-<slug>.json`.
@@ -412,7 +412,7 @@ pub fn default_filename(meta: &ExportSessionMeta, fmt: ExportFormat) -> u8[] {
     out.append("session-".bytes());
     out.append(&slug);
     out.append(&format_extension(fmt));
-    return out;
+    out
 }
 
 // Swaps a trailing `.md` / `.markdown` / `.json` suffix to match `fmt`.
@@ -429,7 +429,7 @@ pub fn swap_filename_extension(name: &[u8], fmt: ExportFormat) -> u8[] {
     }
     mut out := name[..stem_end].copy();
     out.append(&format_extension(fmt));
-    return out;
+    out
 }
 
 pub fn resolve_export_path(cwd: &[u8], filename: &[u8], open_without_saving: bool, fmt: ExportFormat, home_dir: &[u8]) -> u8[] {
@@ -471,7 +471,7 @@ pub fn resolve_export_path(cwd: &[u8], filename: &[u8], open_without_saving: boo
     if cwd.len() == 0 {
         return target;
     }
-    return fs::join(cwd, &target).to_bytes();
+    fs::join(cwd, &target).to_bytes()
 }
 
 pub fn write_export_file(path: &[u8], content: &[u8]) -> u8[] {
@@ -554,7 +554,7 @@ fn split_shell_tokens(raw: &[u8]) -> u8[][] {
         }
         out.push(tok);
     }
-    return out;
+    out
 }
 
 pub fn parse_export_args(raw_args: &[u8], base_opts: &ExportOptions) -> ParsedExportCmd {
@@ -650,13 +650,13 @@ pub fn parse_export_args(raw_args: &[u8], base_opts: &ExportOptions) -> ParsedEx
         return ParsedExportCmd { mode: .SaveFile, options: opts, path: path, error: u8[] };
     }
     // Flags-only (e.g. `/export --json --sanitize`): open modal pre-populated with those options.
-    return ParsedExportCmd { mode: .OpenModal, options: opts, path: u8[], error: u8[] };
+    ParsedExportCmd { mode: .OpenModal, options: opts, path: u8[], error: u8[] }
 }
 
 // ---- secret & path sanitization ----
 
 fn is_token_char(b: u8) -> bool {
-    return is_ascii_alnum(b) || (b == 95) || (b == 45) || (b == 46) || (b == 47) || (b == 43) || (b == 61);
+    is_ascii_alnum(b) || (b == 95) || (b == 45) || (b == 46) || (b == 47) || (b == 43) || (b == 61)
 }
 
 fn secret_prefix_len(src: &[u8], at: u64) -> u64 {
@@ -673,7 +673,7 @@ fn secret_prefix_len(src: &[u8], at: u64) -> u64 {
     if starts_with_bytes(rest, "xoxp-".bytes()) { return 5; }
     if starts_with_bytes(rest, "AIza".bytes()) { return 4; }
     if starts_with_bytes(rest, "sk-".bytes()) { return 3; }
-    return 0;
+    0
 }
 
 fn sanitize_text(src: &[u8], home_dir: &[u8]) -> u8[] {
@@ -727,14 +727,14 @@ fn sanitize_text(src: &[u8], home_dir: &[u8]) -> u8[] {
         out.push(src[i]);
         i += 1;
     }
-    return out;
+    out
 }
 
 fn maybe_sanitize(src: &[u8], sanitize: bool, home_dir: &[u8]) -> u8[] {
     if !sanitize {
         return src.copy();
     }
-    return sanitize_text(src, home_dir);
+    sanitize_text(src, home_dir)
 }
 
 // ---- Markdown formatting ----
@@ -764,14 +764,14 @@ fn format_duration_ms(ms: u64) -> u8[] {
         push_u64(&mut out, frac);
     }
     out.push(115);
-    return out;
+    out
 }
 
 fn entry_elapsed_ms(started_ms: u64, ended_ms: u64) -> u64 {
     if (started_ms > 0) && (ended_ms > started_ms) {
         return ended_ms - started_ms;
     }
-    return 0;
+    0
 }
 
 fn tool_status_word(status: u16) -> u8[] {
@@ -781,7 +781,7 @@ fn tool_status_word(status: u16) -> u8[] {
     if status == tui_render::TOOL_FAILED { return "error".bytes().copy(); }
     if status == tui_render::TOOL_CANCELLED { return "cancelled".bytes().copy(); }
     if status == tui_render::TOOL_BACKGROUND { return "background".bytes().copy(); }
-    return "unknown".bytes().copy();
+    "unknown".bytes().copy()
 }
 
 fn agent_status_word(status: u16) -> u8[] {
@@ -789,7 +789,7 @@ fn agent_status_word(status: u16) -> u8[] {
     if status == tui_render::AGENT_WAITING { return "waiting".bytes().copy(); }
     if status == tui_render::AGENT_DONE { return "done".bytes().copy(); }
     if status == tui_render::AGENT_FAILED { return "failed".bytes().copy(); }
-    return "idle".bytes().copy();
+    "idle".bytes().copy()
 }
 
 fn goal_status_word(status: u16) -> u8[] {
@@ -798,7 +798,7 @@ fn goal_status_word(status: u16) -> u8[] {
     if status == tui_render::GOAL_BLOCKED { return "blocked".bytes().copy(); }
     if status == tui_render::GOAL_COMPLETE { return "complete".bytes().copy(); }
     if status == tui_render::GOAL_CLEARED { return "cleared".bytes().copy(); }
-    return "active".bytes().copy();
+    "active".bytes().copy()
 }
 
 fn plan_checkbox(status: u8) -> u8[] {
@@ -806,7 +806,7 @@ fn plan_checkbox(status: u8) -> u8[] {
     if status == tui_render::PLAN_IN_PROGRESS { return "- [~] ".bytes().copy(); }
     if status == tui_render::PLAN_BLOCKED { return "- [!] ".bytes().copy(); }
     if status == tui_render::PLAN_AWAITING_REVIEW { return "- [?] ".bytes().copy(); }
-    return "- [ ] ".bytes().copy();
+    "- [ ] ".bytes().copy()
 }
 
 // Picks a backtick fence strictly longer than any consecutive backtick run in `body`.
@@ -882,7 +882,7 @@ fn map_tool_fence_lang(lang: &[u8]) -> u8[] {
     if lang == "command" {
         return "bash".bytes().copy();
     }
-    return u8[];
+    u8[]
 }
 
 pub fn format_markdown(entries: &[tui_render::RenderEntry], meta: &ExportSessionMeta, opts: &ExportOptions, home_dir: &[u8]) -> ExportResult {
@@ -1220,17 +1220,17 @@ pub fn format_markdown(entries: &[tui_render::RenderEntry], meta: &ExportSession
 
     lines := count_lines(&out);
     bytes := out.len();
-    return ExportResult { content: out, lines: lines, bytes: bytes };
+    ExportResult { content: out, lines: lines, bytes: bytes }
 }
 
 // ---- JSON formatting ----
 
 fn jm(key: &str, value: json::Value) -> json::Member {
-    return json::Member { key: key.to_string(), value: value };
+    json::Member { key: key.to_string(), value: value }
 }
 
 fn jstr(s: &[u8]) -> json::Value {
-    return json::Value::Str(s.to_text_lossy());
+    json::Value::Str(s.to_text_lossy())
 }
 
 fn kind_name(k: tui_render::RenderEntryKind) -> u8[] {
@@ -1257,7 +1257,7 @@ fn plan_status_str(status: u8) -> u8[] {
     if status == tui_render::PLAN_IN_PROGRESS { return "in_progress".bytes().copy(); }
     if status == tui_render::PLAN_BLOCKED { return "blocked".bytes().copy(); }
     if status == tui_render::PLAN_AWAITING_REVIEW { return "awaiting_review".bytes().copy(); }
-    return "pending".bytes().copy();
+    "pending".bytes().copy()
 }
 
 pub fn format_json(entries: &[tui_render::RenderEntry], meta: &ExportSessionMeta, opts: &ExportOptions, home_dir: &[u8]) -> ExportResult {
@@ -1377,7 +1377,7 @@ pub fn format_json(entries: &[tui_render::RenderEntry], meta: &ExportSessionMeta
     out.push(10);
     lines := count_lines(&out);
     bytes := out.len();
-    return ExportResult { content: out, lines: lines, bytes: bytes };
+    ExportResult { content: out, lines: lines, bytes: bytes }
 }
 
 pub fn format_transcript(entries: &[tui_render::RenderEntry], meta: &ExportSessionMeta, opts: &ExportOptions, home_dir: &[u8]) -> ExportResult {
@@ -1390,11 +1390,11 @@ pub fn format_transcript(entries: &[tui_render::RenderEntry], meta: &ExportSessi
 // ---- interactive Export Options modal ----
 
 fn st(fg: tui_term::Color, bg: tui_term::Color, attrs: u16) -> tui_term::Style {
-    return tui_term::Style { fg: fg, bg: bg, attrs: attrs };
+    tui_term::Style { fg: fg, bg: bg, attrs: attrs }
 }
 
 fn rect_contains(r: tui_chrome::Rect, x: u16, y: u16) -> bool {
-    return (x >= r.x) && (x < (r.x.u64() + r.w.u64()).u16()) && (y >= r.y) && (y < (r.y.u64() + r.h.u64()).u16());
+    (x >= r.x) && (x < (r.x.u64() + r.w.u64()).u16()) && (y >= r.y) && (y < (r.y.u64() + r.h.u64()).u16())
 }
 
 fn set_format(st: &mut ExportModalState, fmt: ExportFormat) {
@@ -1432,7 +1432,7 @@ fn primary_action(st: &ExportModalState) -> ExportModalAction {
     if st.options.open_without_saving {
         return .OpenEditor;
     }
-    return .SaveFile;
+    .SaveFile
 }
 
 fn trigger_action(st: &ExportModalState, idx: u64) -> ExportModalAction {
@@ -1445,7 +1445,7 @@ fn trigger_action(st: &ExportModalState, idx: u64) -> ExportModalAction {
     if idx == ACTION_EDITOR {
         return .OpenEditor;
     }
-    return .Cancel;
+    .Cancel
 }
 
 fn insert_char(st: &mut ExportModalState, cp: u32) {
@@ -1472,7 +1472,7 @@ fn prev_utf8_boundary(buf: &[u8], pos: u64) -> u64 {
     while (at > 0) && ((buf[at] & 192) == 128) {
         at -= 1;
     }
-    return at;
+    at
 }
 
 fn next_utf8_boundary(buf: &[u8], pos: u64) -> u64 {
@@ -1483,7 +1483,7 @@ fn next_utf8_boundary(buf: &[u8], pos: u64) -> u64 {
     while (at < buf.len()) && ((buf[at] & 192) == 128) {
         at += 1;
     }
-    return at;
+    at
 }
 
 pub fn handle_key(st: &mut ExportModalState, ev: &tui_term::KeyEvent) -> ExportModalAction {

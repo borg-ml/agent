@@ -4384,7 +4384,7 @@ fn toml_text(sec: &borg_config::Toml, key: &str) -> string? {
         .Str(s) => { return Some(s.bytes().trim().text()); },
         _ => {}
     }
-    return None;
+    None
 }
 
 fn toml_flag(sec: &borg_config::Toml, key: &str, fallback: bool) -> bool {
@@ -4395,7 +4395,7 @@ fn toml_flag(sec: &borg_config::Toml, key: &str, fallback: bool) -> bool {
         .Bool(b) => { return b; },
         _ => {}
     }
-    return fallback;
+    fallback
 }
 
 fn toml_number(sec: &borg_config::Toml, key: &str, lo: u64, hi: u64, fallback: u64) -> u64 {
@@ -4411,7 +4411,7 @@ fn toml_number(sec: &borg_config::Toml, key: &str, lo: u64, hi: u64, fallback: u
         },
         _ => {}
     }
-    return fallback;
+    fallback
 }
 
 fn delivery_of(v: &[u8]) -> Delivery? {
@@ -4420,7 +4420,7 @@ fn delivery_of(v: &[u8]) -> Delivery? {
         "queue" => { return Some(Delivery::Queue); },
         _ => {}
     }
-    return None;
+    None
 }
 
 // Applies an agent.toml document's `[capture]` table (and `steer_active`, the delivery default).

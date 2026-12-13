@@ -71,7 +71,7 @@ pub fn default_config() -> RelayConfig {
         client_email: u8[],
         project: u8[],
     };
-    return RelayConfig { listen: net_tunnel::own(b"0.0.0.0:8443"), tls_cert: u8[], tls_key: u8[], ephemeral_tls: false, no_tls: false, max_conns: 1024, apns_enabled: false, apns: apns, fcm_enabled: false, fcm: fcm, push_per_minute: 30, push_timeout_ms: net_push::DEFAULT_TIMEOUT_MS };
+    RelayConfig { listen: net_tunnel::own(b"0.0.0.0:8443"), tls_cert: u8[], tls_key: u8[], ephemeral_tls: false, no_tls: false, max_conns: 1024, apns_enabled: false, apns: apns, fcm_enabled: false, fcm: fcm, push_per_minute: 30, push_timeout_ms: net_push::DEFAULT_TIMEOUT_MS }
 }
 
 enum Cli {
@@ -82,7 +82,7 @@ enum Cli {
 }
 
 fn read_file(path: &[u8]) -> u8[]? {
-    return Some(fs::read(path) ?? return None);
+    Some(fs::read(path) ?? return None)
 }
 
 // Parses the command line (`args[0]` is the program).
@@ -158,7 +158,7 @@ fn parse_args(args: &string[]) -> Cli {
     if (cfg.max_conns == 0) || (cfg.max_conns > 65536) {
         return Cli::Bad("--max-conns must be 1..65536".to_string());
     }
-    return Cli::Run(cfg);
+    Cli::Run(cfg)
 }
 
 // ---- In-memory rendezvous tables ------------------------------------------------------------
@@ -234,22 +234,22 @@ fn json_response(status: u64, reason: &[u8], body: &[u8]) -> u8[] {
         net_http::Header::new(b"Cache-Control", b"no-store"),
         net_http::Header::new(b"Connection", b"close")
     ];
-    return net_http::write_response(status, reason, &hs, body) ?? u8[];
+    net_http::write_response(status, reason, &hs, body) ?? u8[]
 }
 
 fn error_body(status: u64, what: &[u8]) -> u8[] {
     mut b := net_tunnel::own(b"{\"ok\":false,\"error\":\"");
     b.append(what);
     b.append(b"\"}");
-    return json_response(status, what, b[..]);
+    json_response(status, what, b[..])
 }
 
 fn ws_bin(payload: &[u8]) -> u8[] {
-    return net_tunnel::ws_message(false, .Binary, payload);
+    net_tunnel::ws_message(false, .Binary, payload)
 }
 
 fn ws_text(text: &[u8]) -> u8[] {
-    return net_tunnel::ws_message(false, .Text, text);
+    net_tunnel::ws_message(false, .Text, text)
 }
 
 // `DPoP <token>` from Authorization (empty when absent or another scheme).
@@ -258,14 +258,14 @@ fn dpop_token(head: &net_http::Head) -> u8[] {
     if (v.len() > 5) && net_http::eq_ignore_case(v[..5], b"dpop ") && (v.len() - 5 <= ffi_crypto::BORG_DPOP_MAX_TOKEN_LEN) {
         return net_tunnel::own(v[5..]);
     }
-    return u8[];
+    u8[]
 }
 
 fn since(now: u64, then: u64) -> u64 {
     if now > then {
         return now - then;
     }
-    return 0;
+    0
 }
 
 fn trim_ows(s: &[u8]) -> &[u8] {
@@ -277,7 +277,7 @@ fn trim_ows(s: &[u8]) -> &[u8] {
     while (hi > lo) && ((s[hi - 1] == 32) || (s[hi - 1] == 9)) {
         hi -= 1;
     }
-    return s[lo..hi];
+    s[lo..hi]
 }
 
 fn query_param<a>(query: &a [u8], key: &[u8]) -> (&a [u8])? {
@@ -286,7 +286,7 @@ fn query_param<a>(query: &a [u8], key: &[u8]) -> (&a [u8])? {
             return Some(part[key.len() + 1..]);
         }
     }
-    return None;
+    None
 }
 
 // The value of an offered `Sec-WebSocket-Protocol` entry `<prefix><value>`.
@@ -302,7 +302,7 @@ fn subprotocol<a>(head: &a net_http::Head, prefix: &[u8]) -> (&a [u8])? {
             }
         }
     }
-    return None;
+    None
 }
 
 // A client's DPoP token and pairing ticket: headers first, then browser subprotocols, then the
@@ -327,7 +327,7 @@ fn client_credentials(head: &net_http::Head, query: &[u8]) -> (u8[], u8[]) {
     } else if let Some(v) = query_param(query, b"ticket") {
         ticket = net_tunnel::own(v);
     }
-    return (token, ticket);
+    (token, ticket)
 }
 
 // A pairing ticket as 64 hex digits or base64url.
@@ -335,7 +335,7 @@ fn decode_ticket(text: &[u8]) -> u8[]? {
     if text.len() == 64 {
         return net_tunnel::unhex(text);
     }
-    return net_tunnel::unb64url(text);
+    net_tunnel::unb64url(text)
 }
 
 // The 101 for a browser that offered `borg-v2`: it must get back a protocol it offered.
@@ -351,7 +351,7 @@ fn browser_upgrade(head: &net_http::Head) -> u8[] {
     out.append(b"\r\nSec-WebSocket-Protocol: ");
     out.append(BROWSER_PROTOCOL.bytes());
     out.append(b"\r\n\r\n");
-    return out;
+    out
 }
 
 // `/ws?host=<hex>[&...]`.
@@ -363,14 +363,14 @@ fn query_host(path: &[u8], query: &[u8]) -> u8[]? {
     if v.len() != 32 {
         return None;
     }
-    return net_tunnel::unhex(v);
+    net_tunnel::unhex(v)
 }
 
 fn host_from_path(target: &[u8], prefix: &[u8]) -> u8[]? {
     if (target.len() != prefix.len() + 32) || (target[..prefix.len()] != prefix) {
         return None;
     }
-    return net_tunnel::unhex(target[prefix.len()..]);
+    net_tunnel::unhex(target[prefix.len()..])
 }
 
 fn peek_device(token: &[u8]) -> u8[]? {
@@ -382,7 +382,7 @@ fn peek_device(token: &[u8]) -> u8[]? {
     if rc != 0 {
         return None;
     }
-    return Some(dev);
+    Some(dev)
 }
 
 impl RelayServer {
@@ -413,11 +413,11 @@ impl RelayServer {
         }
         apns := net_push::ApnsSigner::new(copy_apns(&cfg.apns));
         fcm := net_push::FcmClient::new(copy_fcm(&cfg.fcm));
-        return RelayServer { listener: listener, tls_ctx: tls_ctx, cert_pem: cert_pem, cfg: cfg, hosts: HostRec[], conns: RConn[], pushes: PushSlot[], jti: jti.val, next_id: 1, next_chan: 1, now: net_tunnel::now_ms(), apns: apns, fcm: fcm, stats: RelayStats { forwarded_frames: 0 } };
+        RelayServer { listener: listener, tls_ctx: tls_ctx, cert_pem: cert_pem, cfg: cfg, hosts: HostRec[], conns: RConn[], pushes: PushSlot[], jti: jti.val, next_id: 1, next_chan: 1, now: net_tunnel::now_ms(), apns: apns, fcm: fcm, stats: RelayStats { forwarded_frames: 0 } }
     }
 
     pub fn port(&self) -> u64 {
-        return self.listener.port;
+        self.listener.port
     }
 
     pub fn hosts_online(&self) -> u64 {
@@ -427,7 +427,7 @@ impl RelayServer {
                 n += 1;
             }
         }
-        return n;
+        n
     }
 
     pub fn clients_attached(&self) -> u64 {
@@ -437,7 +437,7 @@ impl RelayServer {
                 n += 1;
             }
         }
-        return n;
+        n
     }
 
     fn conn_index(&self, id: u64) -> u64? {
@@ -446,7 +446,7 @@ impl RelayServer {
                 return Some(i);
             }
         }
-        return None;
+        None
     }
 
     fn host_index(&self, host_id: &[u8]) -> u64? {
@@ -455,7 +455,7 @@ impl RelayServer {
                 return Some(i);
             }
         }
-        return None;
+        None
     }
 
     fn send_to(&mut self, id: u64, data: &[u8]) {
@@ -623,7 +623,7 @@ impl RelayServer {
         unsafe {
             rc = ffi_crypto::borg_dpop_verify(signer, token, host_id.cptr(), net_tunnel::wall_ms(), 0, self.jti, &mut claims);
         }
-        return (rc == 0) && (claims.device_id[..] == device) && (claims.host_id[..] == host_id);
+        (rc == 0) && (claims.device_id[..] == device) && (claims.host_id[..] == host_id)
     }
 
     fn upgrade(&mut self, i: u64) -> bool {
@@ -641,7 +641,7 @@ impl RelayServer {
         self.conns[i].conn.send(resp[..]);
         self.conns[i].last_rx_ms = self.now;
         self.conns[i].last_ping_ms = self.now;
-        return true;
+        true
     }
 
     fn on_host_upgrade(&mut self, i: u64, host_id: &[u8]) {
@@ -1113,19 +1113,19 @@ impl RelayServer {
 fn json_str(v: &json::Value, key: &[u8]) -> u8[] {
     f := v.get(key) ?? return u8[];
     s := f.as_str() ?? return u8[];
-    return net_tunnel::own(s.bytes());
+    net_tunnel::own(s.bytes())
 }
 
 fn copy_ep(e: &net_push::Endpoint) -> net_push::Endpoint {
-    return net_push::Endpoint { addr: e.addr.copy(), authority: e.authority.copy(), sni: e.sni.copy(), ca_file: e.ca_file.copy() };
+    net_push::Endpoint { addr: e.addr.copy(), authority: e.authority.copy(), sni: e.sni.copy(), ca_file: e.ca_file.copy() }
 }
 
 fn copy_apns(a: &net_push::ApnsConfig) -> net_push::ApnsConfig {
-    return net_push::ApnsConfig { endpoint: copy_ep(&a.endpoint), key_pem: a.key_pem.copy(), key_id: a.key_id.copy(), team_id: a.team_id.copy(), topic: a.topic.copy() };
+    net_push::ApnsConfig { endpoint: copy_ep(&a.endpoint), key_pem: a.key_pem.copy(), key_id: a.key_id.copy(), team_id: a.team_id.copy(), topic: a.topic.copy() }
 }
 
 fn copy_fcm(f: &net_push::FcmConfig) -> net_push::FcmConfig {
-    return net_push::FcmConfig { endpoint: copy_ep(&f.endpoint), token_endpoint: copy_ep(&f.token_endpoint), token_path: f.token_path.copy(), token_uri: f.token_uri.copy(), key_pem: f.key_pem.copy(), client_email: f.client_email.copy(), project: f.project.copy() };
+    net_push::FcmConfig { endpoint: copy_ep(&f.endpoint), token_endpoint: copy_ep(&f.token_endpoint), token_path: f.token_path.copy(), token_uri: f.token_uri.copy(), key_pem: f.key_pem.copy(), client_email: f.client_email.copy(), project: f.project.copy() }
 }
 
 fn main() -> u64 {

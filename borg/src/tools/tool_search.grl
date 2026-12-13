@@ -266,7 +266,7 @@ fn validate_domains(domains: &string[], field: &str) -> SearchError!() {
             return usage_error(f"{field} contains a domain longer than 255 characters");
         }
     }
-    return ();
+    ()
 }
 
 // Validates the §5.1 bounds; the stored query is trimmed. `max_results` 0 means the default (5).

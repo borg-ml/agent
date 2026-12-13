@@ -31,14 +31,14 @@ pub enum HttpError: u8 {
 fn own(s: &[u8]) -> u8[] {
     mut out := u8[];
     out.append(s);
-    return out;
+    out
 }
 
 fn lower(c: u8) -> u8 {
     if (c >= 65) && (c <= 90) {
         return c + 32;
     }
-    return c;
+    c
 }
 
 // ASCII case-insensitive equality (header names, tokens).
@@ -51,11 +51,11 @@ pub fn eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
             return false;
         }
     }
-    return true;
+    true
 }
 
 fn is_ows(c: u8) -> bool {
-    return (c == 32) || (c == 9);
+    (c == 32) || (c == 9)
 }
 
 fn trim_ows<a>(s: &a [u8]) -> &a [u8] {
@@ -67,7 +67,7 @@ fn trim_ows<a>(s: &a [u8]) -> &a [u8] {
     while (hi > lo) && is_ows(s[hi - 1]) {
         hi -= 1;
     }
-    return s[lo..hi];
+    s[lo..hi]
 }
 
 // RFC 9110 tchar.
@@ -80,7 +80,7 @@ fn is_tchar(c: u8) -> bool {
             return true;
         }
     }
-    return false;
+    false
 }
 
 fn is_token(s: &[u8]) -> bool {
@@ -92,7 +92,7 @@ fn is_token(s: &[u8]) -> bool {
             return false;
         }
     }
-    return true;
+    true
 }
 
 // Field values: visible ASCII, SP, HTAB and obs-text; no CR, LF, NUL or other controls.
@@ -102,7 +102,7 @@ fn is_field_value(s: &[u8]) -> bool {
             return false;
         }
     }
-    return true;
+    true
 }
 
 // Request targets: visible, no whitespace or controls.
@@ -115,7 +115,7 @@ fn is_target(s: &[u8]) -> bool {
             return false;
         }
     }
-    return true;
+    true
 }
 
 // Whether a comma-separated header list contains `token` (case-insensitive).
@@ -125,7 +125,7 @@ fn list_has_token(list: &[u8], token: &[u8]) -> bool {
             return true;
         }
     }
-    return false;
+    false
 }
 
 fn parse_dec(s: &[u8]) -> u64? {
@@ -139,7 +139,7 @@ fn parse_dec(s: &[u8]) -> u64? {
         }
         v = v * 10 + (c - 48).u64();
     }
-    return Some(v);
+    Some(v)
 }
 
 fn hex_val(c: u8) -> u64? {
@@ -150,7 +150,7 @@ fn hex_val(c: u8) -> u64? {
     if (l >= 97) && (l <= 102) {
         return Some((l - 87).u64());
     }
-    return None;
+    None
 }
 
 fn push_dec(out: &mut u8[], n: u64) {
@@ -176,7 +176,7 @@ pub struct Header {
 
 impl Header {
     pub fn new(name: &[u8], value: &[u8]) -> Header {
-        return Header { name: own(name), value: own(value) };
+        Header { name: own(name), value: own(value) }
     }
 }
 
@@ -186,7 +186,7 @@ fn find_header<a>(headers: &a Header[], name: &[u8]) -> (&a [u8])? {
             return Some(h.value[..]);
         }
     }
-    return None;
+    None
 }
 
 // Parsed request line or status line plus header fields, in wire order.
@@ -201,11 +201,11 @@ pub struct Head {
 
 impl Head {
     pub fn empty() -> Head {
-        return Head { method: u8[], target: u8[], status: 0, reason: u8[], minor_version: 1, headers: Header[] };
+        Head { method: u8[], target: u8[], status: 0, reason: u8[], minor_version: 1, headers: Header[] }
     }
     // First value of a header, case-insensitive name lookup.
     pub fn header(&self, name: &[u8]) -> (&[u8])? {
-        return find_header(&self.headers, name);
+        find_header(&self.headers, name)
     }
     // Whether any `name` header lists `token` (e.g. `Connection: keep-alive, Upgrade`).
     pub fn has_token(&self, name: &[u8], token: &[u8]) -> bool {
@@ -214,7 +214,7 @@ impl Head {
                 return true;
             }
         }
-        return false;
+        false
     }
 }
 
@@ -282,11 +282,11 @@ impl HttpParser {
         };
     }
     pub fn request() -> HttpParser {
-        return HttpParser::new(true);
+        HttpParser::new(true)
     }
     // Parser for the response to a request; set `head_only` for responses to HEAD.
     pub fn response() -> HttpParser {
-        return HttpParser::new(false);
+        HttpParser::new(false)
     }
 
     pub fn feed(&mut self, data: &[u8]) -> HttpError!() {
@@ -313,7 +313,7 @@ impl HttpParser {
             }
             self.pos = 0;
         }
-        return ();
+        ()
     }
 
     // Signals end of input. Completes read-until-close bodies; anything else unfinished is
@@ -326,31 +326,31 @@ impl HttpParser {
             self.state = .Failed;
             return HttpError::Truncated;
         }
-        return ();
+        ()
     }
 
     pub fn head_complete(&self) -> bool {
-        return (self.state.u8() >= State::Body.u8()) && (self.state != .Failed);
+        (self.state.u8() >= State::Body.u8()) && (self.state != .Failed)
     }
     pub fn is_done(&self) -> bool {
-        return self.state == .Done;
+        self.state == .Done
     }
     pub fn has_body(&self) -> bool {
-        return self.body.len() > 0;
+        self.body.len() > 0
     }
     pub fn head_bytes_len(&self) -> u64 {
-        return self.head_bytes;
+        self.head_bytes
     }
     // Decoded body bytes received since the previous call.
     pub fn take_body(&mut self) -> u8[] {
-        return self.body.replace(u8[]);
+        self.body.replace(u8[])
     }
     // Bytes after the end of the message (pipelined data, or the WebSocket stream after 101).
     pub fn take_remaining(&mut self) -> u8[] {
         if self.state != .Done {
             return u8[];
         }
-        return self.buf.replace(u8[]);
+        self.buf.replace(u8[])
     }
 
     // Moves the next complete line (without CR LF / LF) into `self.line`; false when more input
@@ -381,7 +381,7 @@ impl HttpParser {
         self.line = self.buf[self.pos..end].copy();
         self.pos = i + 1;
         self.scan = self.pos;
-        return true;
+        true
     }
 
     fn head_line(&mut self) -> HttpError!bool {
@@ -390,7 +390,7 @@ impl HttpParser {
             return false;
         }
         self.head_bytes += self.pos - start;
-        return true;
+        true
     }
 
     fn run(&mut self) -> HttpError!() {
@@ -515,7 +515,7 @@ impl HttpParser {
             }
             self.head.reason = own(reason);
         }
-        return ();
+        ()
     }
 
     fn parse_field(&mut self) -> HttpError!Header {
@@ -535,7 +535,7 @@ impl HttpParser {
         if !is_field_value(value) {
             return HttpError::InvalidField;
         }
-        return Header { name: own(line[..colon]), value: own(value) };
+        Header { name: own(line[..colon]), value: own(value) }
     }
 
     fn finish_head(&mut self) -> HttpError!() {
@@ -610,7 +610,7 @@ impl HttpParser {
             self.framing = .UntilClose;
             self.state = .Body;
         }
-        return ();
+        ()
     }
 }
 
@@ -621,7 +621,7 @@ fn http_version(s: &[u8]) -> u64? {
     if s == b"HTTP/1.0" {
         return Some(0);
     }
-    return None;
+    None
 }
 
 // chunk-size [ BWS ";" chunk-ext ] (RFC 9112 7.1).
@@ -648,13 +648,13 @@ fn chunk_size(line: &[u8]) -> u64? {
     if (line[i] != 59) || !is_field_value(line[i..]) {
         return None;
     }
-    return Some(size);
+    Some(size)
 }
 
 // ---- Serialization --------------------------------------------------------------------------
 
 fn is_framing_header(name: &[u8]) -> bool {
-    return eq_ignore_case(name, b"host") || eq_ignore_case(name, b"content-length") || eq_ignore_case(name, b"transfer-encoding");
+    eq_ignore_case(name, b"host") || eq_ignore_case(name, b"content-length") || eq_ignore_case(name, b"transfer-encoding")
 }
 
 fn push_header(out: &mut u8[], name: &[u8], value: &[u8]) -> HttpError!() {
@@ -665,7 +665,7 @@ fn push_header(out: &mut u8[], name: &[u8], value: &[u8]) -> HttpError!() {
     out.append(b": ");
     out.append(value);
     out.append(b"\r\n");
-    return ();
+    ()
 }
 
 fn push_user_headers(out: &mut u8[], headers: &Header[]) -> HttpError!() {
@@ -675,7 +675,7 @@ fn push_user_headers(out: &mut u8[], headers: &Header[]) -> HttpError!() {
         }
         push_header(out, h.name[..], h.value[..])?;
     }
-    return ();
+    ()
 }
 
 fn request_head(method: &[u8], target: &[u8], host: &[u8], headers: &Header[]) -> HttpError!u8[] {
@@ -689,7 +689,7 @@ fn request_head(method: &[u8], target: &[u8], host: &[u8], headers: &Header[]) -
     out.append(b" HTTP/1.1\r\n");
     push_header(&mut out, b"Host", host)?;
     push_user_headers(&mut out, headers)?;
-    return out;
+    out
 }
 
 // Complete request with a Content-Length body. `headers` must not carry Host,
@@ -703,14 +703,14 @@ pub fn write_request(method: &[u8], target: &[u8], host: &[u8], headers: &Header
     }
     out.append(b"\r\n");
     out.append(body);
-    return out;
+    out
 }
 
 // Request head for a streamed body; follow with `write_chunk` pieces and `write_last_chunk`.
 pub fn write_request_chunked(method: &[u8], target: &[u8], host: &[u8], headers: &Header[]) -> HttpError!u8[] {
     mut out := request_head(method, target, host, headers)?;
     out.append(b"Transfer-Encoding: chunked\r\n\r\n");
-    return out;
+    out
 }
 
 // One chunk of a chunked body. Empty input yields no bytes (it would end the body).
@@ -723,11 +723,11 @@ pub fn write_chunk(data: &[u8]) -> u8[] {
     out.append(b"\r\n");
     out.append(data);
     out.append(b"\r\n");
-    return out;
+    out
 }
 
 pub fn write_last_chunk() -> u8[] {
-    return own(b"0\r\n\r\n");
+    own(b"0\r\n\r\n")
 }
 
 pub fn write_response(status: u64, reason: &[u8], headers: &Header[], body: &[u8]) -> HttpError!u8[] {
@@ -749,7 +749,7 @@ pub fn write_response(status: u64, reason: &[u8], headers: &Header[], body: &[u8
     }
     out.append(b"\r\n");
     out.append(body);
-    return out;
+    out
 }
 
 // ---- Server-Sent Events (WHATWG HTML 9.2.6) ------------------------------------------------
@@ -809,7 +809,7 @@ impl SseParser {
             }
             self.byte(c)?;
         }
-        return ();
+        ()
     }
 
     // Next dispatched event, oldest first.
@@ -817,7 +817,7 @@ impl SseParser {
         if self.events.len() == 0 {
             return None;
         }
-        return Some(self.events.remove(0));
+        Some(self.events.remove(0))
     }
 
     fn byte(&mut self, c: u8) -> HttpError!() {
@@ -837,7 +837,7 @@ impl SseParser {
             return HttpError::LineTooLong;
         }
         self.line.push(c);
-        return ();
+        ()
     }
 
     fn end_line(&mut self) -> HttpError!() {
@@ -880,7 +880,7 @@ impl SseParser {
                 self.retry_ms = Some(ms);
             }
         }
-        return ();
+        ()
     }
 
     fn dispatch(&mut self) {
@@ -909,7 +909,7 @@ fn all_digits(s: &[u8]) -> u64? {
         }
         v = v.wrap_mul(10).wrap_add((c - 48).u64());
     }
-    return Some(v);
+    Some(v)
 }
 
 // ---- SHA-1 and Base64 (for the RFC 6455 handshake only) ------------------------------------
@@ -917,7 +917,7 @@ fn all_digits(s: &[u8]) -> u64? {
 const MASK32: u64 = 4294967295;
 
 fn rotl(x: u64, n: u64) -> u64 {
-    return ((x << n) | (x >> (32 - n))) & MASK32;
+    ((x << n) | (x >> (32 - n))) & MASK32
 }
 
 pub fn sha1(data: &[u8]) -> u8[] {
@@ -983,11 +983,11 @@ pub fn sha1(data: &[u8]) -> u8[] {
         out.push((v >> 8).wrap_u8());
         out.push(v.wrap_u8());
     }
-    return out;
+    out
 }
 
 fn b64_alphabet() -> &'static [u8] {
-    return b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 }
 
 pub fn base64_encode(data: &[u8]) -> u8[] {
@@ -1017,7 +1017,7 @@ pub fn base64_encode(data: &[u8]) -> u8[] {
         }
         i += 3;
     }
-    return out;
+    out
 }
 
 fn b64_value(c: u8) -> u64? {
@@ -1026,7 +1026,7 @@ fn b64_value(c: u8) -> u64? {
             return Some(i);
         }
     }
-    return None;
+    None
 }
 
 // Strict padded standard Base64.
@@ -1061,7 +1061,7 @@ pub fn base64_decode(text: &[u8]) -> u8[]? {
         }
         i += 4;
     }
-    return Some(out);
+    Some(out)
 }
 
 // ---- WebSocket handshake (RFC 6455 4) ------------------------------------------------------
@@ -1078,14 +1078,14 @@ pub enum WsError: u8 {
 
 // Sec-WebSocket-Protocol spoken by Borg.
 pub fn ws_protocol() -> &'static [u8] {
-    return b"borg.v2";
+    b"borg.v2"
 }
 
 // Sec-WebSocket-Accept for a Sec-WebSocket-Key.
 pub fn ws_accept(key: &[u8]) -> u8[] {
     mut s := own(key);
     s.append(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-    return base64_encode(sha1(s[..])[..]);
+    base64_encode(sha1(s[..])[..])
 }
 
 // Sec-WebSocket-Key from 16 caller-supplied random bytes.
@@ -1093,7 +1093,7 @@ pub fn ws_key(nonce: &[u8]) -> WsError!u8[] {
     if nonce.len() != 16 {
         return WsError::Handshake;
     }
-    return base64_encode(nonce);
+    base64_encode(nonce)
 }
 
 // Client upgrade request parameters; empty `dpop_*`/`pair_ticket` fields are omitted.
@@ -1125,7 +1125,7 @@ pub fn write_ws_upgrade(u: &WsUpgrade) -> HttpError!u8[] {
     if u.pair_ticket.len() > 0 {
         hs.push(Header::new(b"X-Borg-Pair-Ticket", u.pair_ticket[..]));
     }
-    return write_request(b"GET", u.path[..], u.host[..], &hs, b"");
+    write_request(b"GET", u.path[..], u.host[..], &hs, b"")
 }
 
 // Client side: checks the server's 101 response against the key that was sent.
@@ -1141,7 +1141,7 @@ pub fn verify_ws_upgrade(head: &Head, key: &[u8]) -> WsError!() {
     if proto != ws_protocol() {
         return WsError::Handshake;
     }
-    return ();
+    ()
 }
 
 // Server side: validates a client upgrade request and returns the 101 response bytes.
@@ -1164,7 +1164,7 @@ pub fn accept_ws_upgrade(head: &Head) -> WsError!u8[] {
     out.append(b"\r\nSec-WebSocket-Protocol: ");
     out.append(ws_protocol());
     out.append(b"\r\n\r\n");
-    return out;
+    out
 }
 
 // ---- WebSocket frames (RFC 6455 5) ---------------------------------------------------------
@@ -1197,7 +1197,7 @@ fn opcode_of(v: u64) -> WsOpcode? {
     if v == 10 {
         return Some(WsOpcode::Pong);
     }
-    return None;
+    None
 }
 
 fn encode_frame(fin: bool, op: WsOpcode, payload: &[u8], masked: bool, mask: [4]u8) -> WsError!u8[] {
@@ -1237,17 +1237,17 @@ fn encode_frame(fin: bool, op: WsOpcode, payload: &[u8], masked: bool, mask: [4]
     for i, c in payload {
         out.push(c ^ mask[i % 4]);
     }
-    return out;
+    out
 }
 
 // Server-to-client (unmasked) frame.
 pub fn ws_frame(fin: bool, op: WsOpcode, payload: &[u8]) -> WsError!u8[] {
-    return encode_frame(fin, op, payload, false, [0; 4]);
+    encode_frame(fin, op, payload, false, [0; 4])
 }
 
 // Client-to-server frame masked with a fresh caller-supplied random key.
 pub fn ws_masked_frame(fin: bool, op: WsOpcode, payload: &[u8], mask: [4]u8) -> WsError!u8[] {
-    return encode_frame(fin, op, payload, true, mask);
+    encode_frame(fin, op, payload, true, mask)
 }
 
 // A complete message: a reassembled Text/Binary message or a single control frame.
@@ -1288,11 +1288,11 @@ impl WsDecoder {
     }
     // Decoder for frames sent by clients (must be masked).
     pub fn server() -> WsDecoder {
-        return WsDecoder::new(true);
+        WsDecoder::new(true)
     }
     // Decoder for frames sent by servers (must not be masked).
     pub fn client() -> WsDecoder {
-        return WsDecoder::new(false);
+        WsDecoder::new(false)
     }
 
     pub fn feed(&mut self, data: &[u8]) -> WsError!() {
@@ -1307,19 +1307,19 @@ impl WsDecoder {
             },
             _ => {}
         }
-        return ();
+        ()
     }
 
     pub fn next(&mut self) -> WsMessage? {
         if self.messages.len() == 0 {
             return None;
         }
-        return Some(self.messages.remove(0));
+        Some(self.messages.remove(0))
     }
 
     // True once a Close frame has been received.
     pub fn is_closed(&self) -> bool {
-        return self.closed;
+        self.closed
     }
 
     fn run(&mut self) -> WsError!() {
@@ -1389,7 +1389,7 @@ impl WsDecoder {
         if pos > 0 {
             self.buf = self.buf[pos..].copy();
         }
-        return ();
+        ()
     }
 
     fn on_frame(&mut self, fin: bool, op: WsOpcode, payload: u8[]) -> WsError!() {
@@ -1430,6 +1430,6 @@ impl WsDecoder {
             return WsError::InvalidUtf8;
         }
         self.messages.push(WsMessage { opcode: self.frag_op, data: data });
-        return ();
+        ()
     }
 }

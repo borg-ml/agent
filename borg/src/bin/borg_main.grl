@@ -51,7 +51,7 @@ In the TUI: Ctrl+, or /settings opens Settings, Super+V (or the microphone) dict
 }
 
 fn text(b: &[u8]) -> string {
-    return b.to_text_lossy();
+    b.to_text_lossy()
 }
 
 fn until_nul(b: &[u8]) -> u8[] {
@@ -62,7 +62,7 @@ fn until_nul(b: &[u8]) -> u8[] {
         }
         out.push(c);
     }
-    return out;
+    out
 }
 
 fn json_str(out: &mut u8[], s: &[u8]) {
@@ -127,7 +127,7 @@ fn spawn(argv: &u8[][], detached: bool) -> ffi_sys::BorgProc? {
     if rc != 0 {
         return None;
     }
-    return Some(proc);
+    Some(proc)
 }
 
 // Waits for a spawned child; its exit code (128 + signal when killed).
@@ -168,17 +168,17 @@ fn run_sibling(name: &[u8], rest: &u8[][]) -> u64 {
         println(f"borg: could not start {n}");
         return 126;
     };
-    return wait(&p);
+    wait(&p)
 }
 
 // ---- borgd JSON-RPC (borgd.sock) ----
 
 fn jm(key: &str, value: json::Value) -> json::Member {
-    return json::Member { key: key.to_string(), value: value };
+    json::Member { key: key.to_string(), value: value }
 }
 
 fn js(s: &[u8]) -> json::Value {
-    return json::Value::Str(s.to_text_lossy());
+    json::Value::Str(s.to_text_lossy())
 }
 
 fn field_text(v: &json::Value, key: &[u8]) -> u8[] {
@@ -191,7 +191,7 @@ fn field_text(v: &json::Value, key: &[u8]) -> u8[] {
         },
         None => {}
     }
-    return u8[];
+    u8[]
 }
 
 fn field_u64(v: &json::Value, key: &[u8]) -> u64 {
@@ -204,7 +204,7 @@ fn field_u64(v: &json::Value, key: &[u8]) -> u64 {
         },
         None => {}
     }
-    return 0;
+    0
 }
 
 fn field_bool(v: &json::Value, key: &[u8]) -> bool {
@@ -212,7 +212,7 @@ fn field_bool(v: &json::Value, key: &[u8]) -> bool {
         Some(f) => { return f.as_bool() ?? false; },
         None => {}
     }
-    return false;
+    false
 }
 
 // One request to the local borgd; its reply object (`result` or `error`), None when borgd does
@@ -273,11 +273,11 @@ fn local_rpc_at(sock_path: &[u8], method: &[u8], params: json::Value, timeout_ms
         }
     }
     s.close();
-    return None;
+    None
 }
 
 fn local_rpc(method: &[u8], params: json::Value) -> json::Value? {
-    return local_rpc_at(&tui_app::borgd_socket(), method, params, 30000);
+    local_rpc_at(&tui_app::borgd_socket(), method, params, 30000)
 }
 
 // ---- `borg __agent-mcp` (MCP stdio bridge to borgd for ACP providers) ----
@@ -291,7 +291,7 @@ fn write_stdout_line(s: &[u8]) -> bool {
     unsafe {
         rc = ffi_sys::borg_tty_write_all(1, &buf);
     }
-    return rc == 0;
+    rc == 0
 }
 
 fn fetch_mcp_tools(sock: &[u8], session_id: &[u8]) -> prov_acp::McpTool[] {
@@ -321,7 +321,7 @@ fn fetch_mcp_tools(sock: &[u8], session_id: &[u8]) -> prov_acp::McpTool[] {
         };
         out.push(prov_acp::McpTool { name: nm, description: desc, input_schema: schema });
     }
-    return out;
+    out
 }
 
 fn agent_mcp() -> u64 {
@@ -405,7 +405,7 @@ fn agent_mcp() -> u64 {
             }
         }
     }
-    return 0;
+    0
 }
 
 // A borgd call for a subcommand: the reply when it carries a `result`, or None after saying why.
@@ -424,7 +424,7 @@ fn call_borgd(label: &str, method: &[u8], params: json::Value) -> json::Value? {
     }
     et := text(&e);
     println(f"{label}: {et}");
-    return None;
+    None
 }
 
 // A pairing URI as a scannable QR code above the URI itself.
@@ -611,7 +611,7 @@ fn remote(rest: &u8[][]) -> u64 {
     } else {
         println(json::to_pretty(r));
     }
-    return 0;
+    0
 }
 
 // ---- borg login ----
@@ -736,7 +736,7 @@ fn pair(cli: &tui_app::Cli) -> u64 {
         println(if wiped { "  psk       (secret, wiped)" } else { "  psk       (secret, NOT wiped)" });
         println("Connect with: borg --pair <uri>");
     }
-    return 0;
+    0
 }
 
 // ---- borg doctor ----
@@ -866,7 +866,7 @@ fn doctor(cli: &tui_app::Cli) -> u64 {
             println(f"  {mark} {name} {detail}");
         }
     }
-    return if failed { 1 } else { 0 };
+    if failed { 1 } else { 0 }
 }
 
 // ---- borg status ----
@@ -880,7 +880,7 @@ fn status() -> u64 {
     }
     s := text(&sock);
     println(f"borgd: not running ({s})");
-    return 1;
+    1
 }
 
 fn update(rest: &u8[][]) -> u64 {
@@ -909,7 +909,7 @@ fn update(rest: &u8[][]) -> u64 {
     };
     if field_text(result, b"status") == b"restarting" { println("Restarting the local daemon; busy work may be interrupted."); }
     else { println("The local daemon has no pending binary update."); }
-    return 0;
+    0
 }
 
 // ---- TUI ----
@@ -934,18 +934,18 @@ fn start_borgd(cfg: &[u8]) -> bool {
         }
         time::sleep_ms(10);
     }
-    return false;
+    false
 }
 
 fn vec_of(a: &[u8]) -> u8[] {
-    return a.copy();
+    a.copy()
 }
 
 fn read_file(dir: &[u8], name: &[u8]) -> u8[] {
     mut p := dir.copy();
     p.push(47);
     p.append(name);
-    return fs::read(&p) ?? u8[];
+    fs::read(&p) ?? u8[]
 }
 
 struct OpenedClient {
@@ -981,7 +981,7 @@ fn write_secret(dir: &[u8], name: &[u8], data: &[u8]) -> bool {
     unsafe {
         rc = ffi_sys::borg_fs_write_atomic(pc.cstr(), data, 384);
     }
-    return rc == 0;
+    rc == 0
 }
 
 fn wipe_bytes(buf: &mut u8[]) {
@@ -1027,7 +1027,7 @@ fn ensure_device_key(cfg: &[u8]) -> u8[] {
     }
     // Even if disk is full/read-only (ENOSPC), keep the generated key in memory for this run.
     _ := rc;
-    return raw;
+    raw
 }
 
 // Opens the client cache with this device's identity; client == 0 and a reason when it cannot.
@@ -1278,7 +1278,7 @@ fn tui(cli: &tui_app::Cli, slash: &[u8]) -> u64 {
             ffi_client::borg_client_free(client);
         }
     }
-    return code.wrap_u64() & 255;
+    code.wrap_u64() & 255
 }
 
 fn main() -> u64 {

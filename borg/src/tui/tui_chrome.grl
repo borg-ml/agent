@@ -13,28 +13,28 @@ use tui_markdown;
 // ---- small helpers ----
 
 fn sp(text: &[u8], style: tui_term::Style) -> tui_markdown::StyledSpan {
-    return tui_markdown::StyledSpan { text: text.copy(), style: style, link: 0 };
+    tui_markdown::StyledSpan { text: text.copy(), style: style, link: 0 }
 }
 
 fn st(fg: tui_term::Color, bg: tui_term::Color, attrs: u16) -> tui_term::Style {
-    return tui_term::Style { fg: fg, bg: bg, attrs: attrs };
+    tui_term::Style { fg: fg, bg: bg, attrs: attrs }
 }
 
 fn dec(n: u64) -> u8[] {
     mut out := u8[];
     tui_term::push_dec(&mut out, n);
-    return out;
+    out
 }
 
 fn sub(a: u64, b: u64) -> u64 {
     if a > b {
         return a - b;
     }
-    return 0;
+    0
 }
 
 fn bytes_of(s: &[u8]) -> u8[] {
-    return s.copy();
+    s.copy()
 }
 
 const NO_OPTION: u64 = 18446744073709551615;
@@ -65,14 +65,14 @@ fn fit_width(s: &[u8], w: u64) -> u8[] {
         i += d.len;
     }
     out.append("…");
-    return out;
+    out
 }
 
 fn lower(c: u8) -> u8 {
     if (c >= 65) && (c <= 90) {
         return c + 32;
     }
-    return c;
+    c
 }
 
 fn has_upper(s: &[u8]) -> bool {
@@ -81,7 +81,7 @@ fn has_upper(s: &[u8]) -> bool {
             return true;
         }
     }
-    return false;
+    false
 }
 
 // OG `fuzzy_matches`: every non-space needle character appears in order, case-insensitively.
@@ -105,7 +105,7 @@ fn fuzzy_matches(hay: &[u8], needle: &[u8]) -> bool {
             return false;
         }
     }
-    return true;
+    true
 }
 
 // Byte offset of `needle` in `hay` at or after `from`; case-insensitive unless `exact`.
@@ -135,11 +135,11 @@ fn find_from(hay: &[u8], needle: &[u8], from: u64, exact: bool) -> u64? {
         }
         i += 1;
     }
-    return None;
+    None
 }
 
 fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
-    return find_from(hay, needle, 0, false).is_some();
+    find_from(hay, needle, 0, false).is_some()
 }
 
 fn starts_with_ci(hay: &[u8], prefix: &[u8]) -> bool {
@@ -151,7 +151,7 @@ fn starts_with_ci(hay: &[u8], prefix: &[u8]) -> bool {
             return false;
         }
     }
-    return true;
+    true
 }
 
 fn spans_width(spans: &tui_markdown::StyledSpan[]) -> u64 {
@@ -159,7 +159,7 @@ fn spans_width(spans: &tui_markdown::StyledSpan[]) -> u64 {
     for s in spans {
         w += tui_term::text_width(&s.text);
     }
-    return w;
+    w
 }
 
 // Draws spans from (x, y), clipped at `max_x`; a span on the default background takes `bg`.
@@ -175,7 +175,7 @@ fn draw_spans(grid: &mut tui_term::CellGrid, x: u64, y: u64, max_x: u64, spans: 
         }
         cx = grid.put_text(cx.u16(), y.u16(), max_x.u16(), &s.text, style).u64();
     }
-    return cx;
+    cx
 }
 
 fn fill_row(grid: &mut tui_term::CellGrid, x: u64, y: u64, w: u64, bg: tui_term::Color) {
@@ -225,7 +225,7 @@ pub fn wrap_text(text: &[u8], width: u64) -> u8[][] {
     if out.len() == 0 {
         out.push(u8[]);
     }
-    return out;
+    out
 }
 
 // ---- icon styles and responsive sizing ----
@@ -243,7 +243,7 @@ fn icon_style_name(style: IconStyle) -> &'static str {
     if style == .Unicode {
         return "Unicode";
     }
-    return "ASCII";
+    "ASCII"
 }
 
 pub fn settings_glyph(style: IconStyle) -> &'static str {
@@ -253,7 +253,7 @@ pub fn settings_glyph(style: IconStyle) -> &'static str {
     if style == .Unicode {
         return "⚙";
     }
-    return "*";
+    "*"
 }
 
 pub fn search_glyph(style: IconStyle) -> &'static str {
@@ -263,7 +263,7 @@ pub fn search_glyph(style: IconStyle) -> &'static str {
     if style == .Unicode {
         return "⌕";
     }
-    return "/";
+    "/"
 }
 
 // The dictation microphone: a one-cell glyph in every style, never the double-width emoji.
@@ -280,7 +280,7 @@ pub fn mic_glyph(style: IconStyle, recording: bool) -> &'static str {
     if recording {
         return "rec";
     }
-    return "mic";
+    "mic"
 }
 
 pub fn spinner_frame_glyph(frame: u8) -> &'static str {
@@ -292,7 +292,7 @@ pub fn spinner_frame_glyph(frame: u8) -> &'static str {
     if f == 4 { return "⠼"; }
     if f == 5 { return "⠴"; }
     if f == 6 { return "⠦"; }
-    return "⠧";
+    "⠧"
 }
 
 // OG `activity_glyph`: ready `○`, running one of eight braille frames (120 ms each), otherwise `●`.
@@ -303,7 +303,7 @@ pub fn status_glyph(busy: bool, spinner_frame: u8, offline: bool) -> &'static st
     if busy {
         return spinner_frame_glyph(spinner_frame);
     }
-    return "○";
+    "○"
 }
 
 // The launch composer width: the OG 3/5 of the terminal, lifted by 8 columns so a vertical
@@ -317,12 +317,12 @@ pub fn responsive_launch_width(cols: u16) -> u16 {
     if w > 84 {
         w = 84;
     }
-    return w.max(1).u16();
+    w.max(1).u16()
 }
 
 // OG `resume_left_width`, allowed wider in the near-fullscreen modal so titles stay readable.
 pub fn resume_left_width(width: u64) -> u64 {
-    return (width * 2 / 5).max(28).min(56);
+    (width * 2 / 5).max(28).min(56)
 }
 
 const RESUME_TWO_PANE_MIN_COLS: u16 = 104;
@@ -345,7 +345,7 @@ pub fn time_ago(ms: u64, now_ms: u64) -> u8[] {
         out.append("d");
     }
     out.append(" ago");
-    return out;
+    out
 }
 
 // `/home/u/agent` -> `~/agent`; the home itself is `~`; anything else is unchanged.
@@ -366,7 +366,7 @@ pub fn shorten_home(path: &[u8], home: &[u8]) -> u8[] {
         out.append(path[h..path.len()]);
         return out;
     }
-    return path.copy();
+    path.copy()
 }
 
 // ---- picker engine ----
@@ -465,7 +465,7 @@ pub struct PickerState {
 }
 
 fn kind_filterable(kind: PickerKind) -> bool {
-    return (kind == .CommandPalette) || (kind == .SlashComplete) || (kind == .FileMention) || (kind == .Resume) || (kind == .Model) || (kind == .Directory) || (kind == .Rewind);
+    (kind == .CommandPalette) || (kind == .SlashComplete) || (kind == .FileMention) || (kind == .Resume) || (kind == .Model) || (kind == .Directory) || (kind == .Rewind)
 }
 
 impl PickerState {
@@ -492,7 +492,7 @@ impl PickerState {
                 break;
             }
         }
-        return p;
+        p
     }
 
     fn admits(&self, o: &PickerOption) -> bool {
@@ -536,7 +536,7 @@ impl PickerState {
             }
             return tokens > 1;
         }
-        return fuzzy_matches(&o.detail, q);
+        fuzzy_matches(&o.detail, q)
     }
 
     // Recomputes `filtered`, keeping the selected option when it still matches.
@@ -586,7 +586,7 @@ impl PickerState {
         if self.selected < self.filtered.len() {
             return Some(self.filtered[self.selected]);
         }
-        return None;
+        None
     }
 
     pub fn selected_id(&self) -> u8[] {
@@ -619,7 +619,7 @@ impl PickerState {
                 return true;
             }
         }
-        return false;
+        false
     }
 
     fn accept(&self) -> PickerAction {
@@ -728,7 +728,7 @@ impl PickerState {
 
     pub fn inside(&self, x: u16, y: u16) -> bool {
         f := &self.frame;
-        return (x >= f.x) && (x.u64() < f.x.u64() + f.w.u64()) && (y >= f.y) && (y.u64() < f.y.u64() + f.h.u64());
+        (x >= f.x) && (x.u64() < f.x.u64() + f.w.u64()) && (y >= f.y) && (y.u64() < f.y.u64() + f.h.u64())
     }
 
     pub fn hit_test(&self, x: u16, y: u16) -> u64? {
@@ -737,7 +737,7 @@ impl PickerState {
                 return Some(h.option_idx);
             }
         }
-        return None;
+        None
     }
 
     // Pointer motion hovers (and, as in OG, selects) the row under it; a left click accepts it;
@@ -836,7 +836,7 @@ impl PickerState {
             }
             rows.push(DisplayRow { option: self.filtered[i], heading: u8[] });
         }
-        return rows;
+        rows
     }
 
     fn selected_row(&self, rows: &DisplayRow[]) -> u64 {
@@ -846,7 +846,7 @@ impl PickerState {
                 return r;
             }
         }
-        return 0;
+        0
     }
 
     // Keeps the selected row (and the heading right above it) inside `content_h` rows.
@@ -881,7 +881,7 @@ impl PickerState {
         } else if self.filterable {
             out.append(" · type to filter");
         }
-        return out;
+        out
     }
 }
 
@@ -944,12 +944,12 @@ pub fn slash_commands() -> PickerOption[] {
     cmd(&mut v, "/interrupt", "interrupt the current turn", "");
     cmd(&mut v, "/quit", "close this view; active work continues", "");
     cmd(&mut v, "/exit", "alias for /quit", "");
-    return v;
+    v
 }
 
 // OG `slash_command_needs_argument`: the palette puts these in the composer to finish.
 pub fn slash_command_needs_argument(command: &[u8]) -> bool {
-    return (command == "/queue") || (command == "/steer") || (command == "/ask") || (command == "/team") || (command == "/broadcast") || (command == "/director");
+    (command == "/queue") || (command == "/steer") || (command == "/ask") || (command == "/team") || (command == "/broadcast") || (command == "/director")
 }
 
 // The one list of bindings, shared by the keybindings tooltip and the command palette.
@@ -975,7 +975,7 @@ fn keybinding_reference() -> PickerOption[] {
     keyrow(&mut v, "select transcript entry", "Alt+↑/Alt+↓");
     keyrow(&mut v, "click targets (1–9/0)", "hold Ctrl or F12");
     keyrow(&mut v, "select terminal text", "Shift+drag");
-    return v;
+    v
 }
 
 // Every row of the unified palette: the slash commands, then the keybindings as reference rows.
@@ -987,7 +987,7 @@ pub fn command_palette_options() -> PickerOption[] {
     for o in &keybinding_reference() {
         v.push(PickerOption { id: o.id.copy(), label: o.label.copy(), detail: o.detail.copy(), shortcut: o.shortcut.copy(), category: o.category.copy(), preview: u8[], provider: u8[], current: false, disabled: false });
     }
-    return v;
+    v
 }
 
 // OG `slash_matches`: a `/` prefix without whitespace, matched by command prefix.
@@ -1002,11 +1002,11 @@ pub fn slash_autocomplete_options(prefix: &[u8]) -> PickerOption[] {
             out.push(PickerOption::new(&o.id, &o.label, &o.detail));
         }
     }
-    return out;
+    out
 }
 
 fn skipped_dir(name: &[u8]) -> bool {
-    return (name == ".git") || (name == "target") || (name == "node_modules") || (name == ".cache") || (name == "build") || (name == "dist") || (name == ".work") || (name == ".venv") || (name == "__pycache__");
+    (name == ".git") || (name == "target") || (name == "node_modules") || (name == ".cache") || (name == "build") || (name == "dist") || (name == ".work") || (name == ".venv") || (name == "__pycache__")
 }
 
 fn base_name(path: &[u8]) -> &[u8] {
@@ -1016,7 +1016,7 @@ fn base_name(path: &[u8]) -> &[u8] {
             b = i + 1;
         }
     }
-    return path[b..path.len()];
+    path[b..path.len()]
 }
 
 const MENTION_SCAN_LIMIT: u64 = 20000;
@@ -1075,7 +1075,7 @@ pub fn scan_workspace_files(root: &[u8], query: &[u8], max_results: u64) -> Pick
             out.push(PickerOption::new(rel, &label, ""));
         }
     }
-    return out;
+    out
 }
 
 // Small fixed pickers (`open_*_picker`): one option per value, the current one checkmarked.
@@ -1086,7 +1086,7 @@ pub fn simple_options(values: &u8[][], current: &[u8]) -> PickerOption[] {
         o.current = v == current;
         out.push(o);
     }
-    return out;
+    out
 }
 
 fn effort_rank(effort: &[u8]) -> u64? {
@@ -1098,7 +1098,7 @@ fn effort_rank(effort: &[u8]) -> u64? {
     if effort == "xhigh" { return Some(5); }
     if effort == "max" { return Some(6); }
     if effort == "ultra" { return Some(7); }
-    return None;
+    None
 }
 
 pub fn default_efforts_for(model: &[u8]) -> u8[][] {
@@ -1113,7 +1113,7 @@ pub fn default_efforts_for(model: &[u8]) -> u8[][] {
     for e in ["low", "medium", "high", "xhigh", "max"] {
         v.push(bytes_of(e));
     }
-    return v;
+    v
 }
 
 pub fn clamp_effort_to(efforts: &u8[][], current: &[u8], optional: bool) -> u8[] {
@@ -1149,16 +1149,16 @@ pub fn clamp_effort_to(efforts: &u8[][], current: &[u8], optional: bool) -> u8[]
             best_rank = rank;
         }
     }
-    return best;
+    best
 }
 
 pub fn effort_options_for(model: &[u8], current: &[u8]) -> PickerOption[] {
     v := default_efforts_for(model);
-    return simple_options(&v, current);
+    simple_options(&v, current)
 }
 
 pub fn effort_options(current: &[u8]) -> PickerOption[] {
-    return effort_options_for("", current);
+    effort_options_for("", current)
 }
 
 pub fn access_options(current: &[u8]) -> PickerOption[] {
@@ -1172,7 +1172,7 @@ pub fn access_options(current: &[u8]) -> PickerOption[] {
     mut c := PickerOption::new("full access", "full access", "everything runs without asking");
     c.current = current == "full access";
     out.push(c);
-    return out;
+    out
 }
 
 pub fn icon_style_options(current: IconStyle) -> PickerOption[] {
@@ -1188,7 +1188,7 @@ pub fn icon_style_options(current: IconStyle) -> PickerOption[] {
         o.current = s == current;
         out.push(o);
     }
-    return out;
+    out
 }
 
 pub fn goal_options(paused: bool) -> PickerOption[] {
@@ -1200,7 +1200,7 @@ pub fn goal_options(paused: bool) -> PickerOption[] {
     }
     out.push(PickerOption::new("/goal clear", "Clear goal", ""));
     out.push(PickerOption::new("cancel", "Cancel", ""));
-    return out;
+    out
 }
 
 pub fn git_action_options(g: &GitWorktreeStatus) -> PickerOption[] {
@@ -1218,7 +1218,7 @@ pub fn git_action_options(g: &GitWorktreeStatus) -> PickerOption[] {
     l.detail = dec(g.behind);
     l.detail.append(" behind");
     out.push(l);
-    return out;
+    out
 }
 
 // ---- git worktree status ----
@@ -1238,7 +1238,7 @@ pub struct GitWorktreeStatus {
 
 impl GitWorktreeStatus {
     pub fn empty() -> GitWorktreeStatus {
-        return GitWorktreeStatus { branch: u8[], short_sha: u8[], upstream: u8[], ahead: 0, behind: 0, staged: 0, unstaged: 0, untracked: 0, conflicted: 0, dirty: false };
+        GitWorktreeStatus { branch: u8[], short_sha: u8[], upstream: u8[], ahead: 0, behind: 0, staged: 0, unstaged: 0, untracked: 0, conflicted: 0, dirty: false }
     }
 
     pub fn dup(&self) -> GitWorktreeStatus {
@@ -1262,7 +1262,7 @@ impl GitWorktreeStatus {
         if self.dirty {
             out.push(42);
         }
-        return out;
+        out
     }
 
     // OG `compact_label`: `main*`, then ` · ↑2`, ` · ↓1` when ahead/behind.
@@ -1276,7 +1276,7 @@ impl GitWorktreeStatus {
             out.append(" · ↓");
             out.append(&dec(self.behind));
         }
-        return out;
+        out
     }
 
     pub fn tooltip(&self) -> u8[] {
@@ -1315,7 +1315,7 @@ impl GitWorktreeStatus {
             out.append(" · ↓ pull ");
             out.append(&dec(self.behind));
         }
-        return out;
+        out
     }
 }
 
@@ -1326,7 +1326,7 @@ fn parse_count(s: &[u8]) -> u64 {
             n = n * 10 + (c - 48).u64();
         }
     }
-    return n;
+    n
 }
 
 // Parses `git status --porcelain=v2 --branch`. None without a `# branch.` header.
@@ -1379,7 +1379,7 @@ pub fn parse_porcelain_v2(out: &[u8]) -> GitWorktreeStatus? {
         g.branch = bytes_of("detached");
     }
     g.dirty = (g.staged + g.unstaged + g.untracked + g.conflicted) > 0;
-    return Some(g);
+    Some(g)
 }
 
 // Runs git for `cwd` (no optional locks, output bounded to 256 KiB).
@@ -1396,7 +1396,7 @@ fn read_git_status(cwd: &[u8]) -> GitWorktreeStatus? {
     if !out.succeeded() {
         return None;
     }
-    return parse_porcelain_v2(&out.stdout);
+    parse_porcelain_v2(&out.stdout)
 }
 
 struct GitCacheEntry {
@@ -1418,7 +1418,7 @@ pub const GIT_STATUS_TTL_MS: u64 = 3000;
 
 impl GitStatusCache {
     pub fn new(ttl_ms: u64) -> GitStatusCache {
-        return GitStatusCache { ttl_ms: ttl_ms, refreshes: 0, entries: GitCacheEntry[] };
+        GitStatusCache { ttl_ms: ttl_ms, refreshes: 0, entries: GitCacheEntry[] }
     }
 
     fn index_of(&self, cwd: &[u8]) -> u64? {
@@ -1427,12 +1427,12 @@ impl GitStatusCache {
                 return Some(i);
             }
         }
-        return None;
+        None
     }
 
     pub fn is_fresh(&self, cwd: &[u8], now_ms: u64) -> bool {
         i := self.index_of(cwd) ?? return false;
-        return sub(now_ms, self.entries[i].refreshed_ms) < self.ttl_ms;
+        sub(now_ms, self.entries[i].refreshed_ms) < self.ttl_ms
     }
 
     // The cached value without refreshing.
@@ -1468,7 +1468,7 @@ impl GitStatusCache {
             v := read_git_status(cwd);
             self.insert(cwd, v, now_ms);
         }
-        return self.peek(cwd);
+        self.peek(cwd)
     }
 }
 
@@ -1477,7 +1477,7 @@ fn interactive_style(hovered: bool, resting: tui_term::Color) -> tui_term::Style
     if hovered {
         return st(tui_term::WHITE, tui_term::RESET, tui_term::ATTR_BOLD | tui_term::ATTR_UNDERLINE);
     }
-    return tui_term::fg(resting);
+    tui_term::fg(resting)
 }
 
 // OG `highlight_footer_git`: branch (clickable to commit when dirty), `↑N` (push) and `↓N` (pull)
@@ -1502,7 +1502,7 @@ pub fn git_status_spans(g: &GitWorktreeStatus, hovered: bool) -> tui_markdown::S
         t.append(&dec(g.behind));
         out.push(sp(&t, interactive_style(hovered, tui_term::GRAY)));
     }
-    return out;
+    out
 }
 
 // ---- thread find ----
@@ -1531,7 +1531,7 @@ pub struct ThreadFindState {
 
 impl ThreadFindState {
     pub fn new() -> ThreadFindState {
-        return ThreadFindState { query: u8[], matches: FindMatch[], current_match: 0, active: true };
+        ThreadFindState { query: u8[], matches: FindMatch[], current_match: 0, active: true }
     }
 
     // Re-runs the query, keeping the current match on the first match at or after the row it
@@ -1583,7 +1583,7 @@ impl ThreadFindState {
         if self.current_match < self.matches.len() {
             return Some(self.matches[self.current_match]);
         }
-        return None;
+        None
     }
 
     // Typing edits the query; Enter/↓ next, Shift+Enter/↑ previous, Esc closes.
@@ -1702,7 +1702,7 @@ fn copy_hits(hits: &PickerHit[]) -> PickerHit[] {
     for h in hits {
         out.push(h.*);
     }
-    return out;
+    out
 }
 
 fn draw_heading(grid: &mut tui_term::CellGrid, x: u64, y: u64, w: u64, heading: &[u8], bg: tui_term::Color) {
@@ -1852,7 +1852,7 @@ fn label_column(p: &PickerState, cap: u64) -> u64 {
     for i in p.filtered.len() {
         w = w.max(tui_term::text_width(&p.options[p.filtered[i]].label));
     }
-    return (w + 2).min(cap);
+    (w + 2).min(cap)
 }
 
 // Draws `picker` and returns its row hitboxes (also kept in `picker.hits`). `anchor_y` is the
@@ -1881,7 +1881,7 @@ pub fn draw_picker(grid: &mut tui_term::CellGrid, picker: &mut PickerState, anch
     } else {
         draw_panel(grid, picker, anchor_y.u64(), mw, mh, is_launch);
     }
-    return copy_hits(&picker.hits);
+    copy_hits(&picker.hits)
 }
 
 // Slash / `@` suggestions: borderless rows on the panel background directly above the composer.
@@ -2234,7 +2234,7 @@ impl StatusInput {
         if self.ctx_max == 0 {
             return 100;
         }
-        return sub(self.ctx_max, self.ctx_used.min(self.ctx_max)) * 100 / self.ctx_max;
+        sub(self.ctx_max, self.ctx_used.min(self.ctx_max)) * 100 / self.ctx_max
     }
 }
 
@@ -2258,7 +2258,7 @@ struct Seg {
 fn seg(text: &[u8], style: tui_term::Style, kind: PillKind, prio: u64) -> Seg {
     mut spans := tui_markdown::StyledSpan[];
     spans.push(sp(text, style));
-    return Seg { spans: spans, kind: kind, clickable: true, prio: prio };
+    Seg { spans: spans, kind: kind, clickable: true, prio: prio }
 }
 
 fn state_word(s: RunState) -> &'static str {
@@ -2274,7 +2274,7 @@ fn state_word(s: RunState) -> &'static str {
     if s == .Starting {
         return "starting";
     }
-    return "ready";
+    "ready"
 }
 
 // OG `session_status_color`: running peach, attention yellow, failed/offline light red, waiting/ready gray.
@@ -2285,7 +2285,7 @@ fn state_color(s: RunState) -> tui_term::Color {
     if (s == .Stopping) || (s == .Starting) {
         return tui_term::YELLOW;
     }
-    return tui_term::GRAY;
+    tui_term::GRAY
 }
 
 // OG `permission_status_color`.
@@ -2299,7 +2299,7 @@ fn access_color(access: &[u8]) -> tui_term::Color {
     if access == "full access" {
         return tui_term::LIGHT_RED;
     }
-    return tui_term::GRAY;
+    tui_term::GRAY
 }
 
 // Whole-second elapsed: `12s`, `1m 05s`, `2h 07m`.
@@ -2326,7 +2326,7 @@ fn fmt_elapsed(ms: u64) -> u8[] {
         out.append(&dec((s / 60) % 60));
         out.push(109);
     }
-    return out;
+    out
 }
 
 // OG `format_elapsed_duration` for the goal badge: omitted under 60 s, then `Nm`, `Nh Nm`, `Nd Nh Nm`.
@@ -2353,7 +2353,7 @@ pub fn fmt_goal_elapsed(ms: u64) -> u8[] {
         out.append(&dec(mins));
         out.push(109);
     }
-    return out;
+    out
 }
 
 // `128k`, `1.2M` token counts.
@@ -2372,7 +2372,7 @@ fn fmt_tokens(n: u64) -> u8[] {
     } else {
         out.append(&dec(n));
     }
-    return out;
+    out
 }
 
 // OG `context_status`: `N% context left`, or `compaction imminent (N% left)` at 20% or less.
@@ -2390,7 +2390,7 @@ fn context_label(input: &StatusInput) -> u8[] {
         out.append(&dec(left));
         out.append("% context left");
     }
-    return out;
+    out
 }
 
 // The tooltip shown when hovering a pill.
@@ -2540,7 +2540,7 @@ pub fn pill_tooltip(kind: PillKind, input: &StatusInput) -> u8[] {
         .JumpToBottom => { t.append("Jump to the latest message"); },
         .KeyHints => { t.append("Keybindings and commands (Tab or ?)"); }
     }
-    return t;
+    t
 }
 
 fn segs_width(segs: &Seg[], sep_w: u64) -> u64 {
@@ -2551,7 +2551,7 @@ fn segs_width(segs: &Seg[], sep_w: u64) -> u64 {
         }
         w += spans_width(&segs[i].spans);
     }
-    return w;
+    w
 }
 
 // Drops the lowest-priority segment until the line fits `budget`; returns the fitted width.
@@ -2565,7 +2565,7 @@ fn fit_segs(segs: &mut Seg[], sep_w: u64, budget: u64) -> u64 {
         }
         segs.remove(lo);
     }
-    return segs_width(segs, sep_w);
+    segs_width(segs, sep_w)
 }
 
 // Draws segments from x with the dot separator; records a hit per clickable segment (separator
@@ -2595,7 +2595,7 @@ fn draw_segs(grid: &mut tui_term::CellGrid, segs: &Seg[], x0: u64, y: u64, max_x
             hits.push(PillHit { x: start.u16(), y: y.u16(), w: (x - start).u16(), h: 1, kind: segs[i].kind, tooltip: pill_tooltip(segs[i].kind, input) });
         }
     }
-    return hits;
+    hits
 }
 
 // OG `status_control_spans`: ` {glyph} {label}` plus ` {elapsed}` while working.
@@ -2639,7 +2639,7 @@ fn status_seg(input: &StatusInput) -> Seg {
     if (input.state == .Busy) && !waiting && !input.focused_subagent && input.animations && !highlight {
         spans = shimmer_spans(&spans, input.phase_ms);
     }
-    return Seg { spans: spans, kind: .Status, clickable: actionable, prio: 1000 };
+    Seg { spans: spans, kind: .Status, clickable: actionable, prio: 1000 }
 }
 
 fn shimmer_spans(spans: &tui_markdown::StyledSpan[], phase_ms: u64) -> tui_markdown::StyledSpan[] {
@@ -2659,11 +2659,11 @@ fn shimmer_spans(spans: &tui_markdown::StyledSpan[], phase_ms: u64) -> tui_markd
             i += n;
         }
     }
-    return out;
+    out
 }
 
 fn value_seg(input: &StatusInput, kind: PillKind, text: &[u8], resting: tui_term::Color, prio: u64) -> Seg {
-    return seg(text, interactive_style(input.is_hovered(kind), resting), kind, prio);
+    seg(text, interactive_style(input.is_hovered(kind), resting), kind, prio)
 }
 
 fn agents_seg(input: &StatusInput) -> Seg {
@@ -2700,11 +2700,11 @@ fn agents_seg(input: &StatusInput) -> Seg {
     mut spans := tui_markdown::StyledSpan[];
     spans.push(sp(&glyph, st(gc, tui_term::RESET, tui_term::ATTR_BOLD)));
     spans.push(sp(&label, interactive_style(hovered, tui_term::SUBAGENT_PURPLE)));
-    return Seg { spans: spans, kind: .Agents, clickable: true, prio: 500 };
+    Seg { spans: spans, kind: .Agents, clickable: true, prio: 500 }
 }
 
 fn cwd_display(input: &StatusInput) -> u8[] {
-    return shorten_home(&input.cwd, &input.home);
+    shorten_home(&input.cwd, &input.home)
 }
 
 // The status row's segments shared by the launch bar and the chat status row.
@@ -2780,7 +2780,7 @@ fn core_segs(input: &StatusInput, launch: bool) -> Seg[] {
         fseg.clickable = false;
         segs.push(fseg);
     }
-    return segs;
+    segs
 }
 
 // The launch screen's one centered status line (the splash has no footer, so the path and branch
@@ -2806,7 +2806,7 @@ pub fn draw_launch_status_bar(grid: &mut tui_term::CellGrid, y: u16, input: &Sta
     width := fit_segs(&mut segs, sep_w, budget);
     // The status segment's leading space is padding: center the visible text.
     x0 := sub(cols, width.min(cols)) / 2;
-    return draw_segs(grid, &segs, x0, y.u64(), cols, st(tui_term::DARK_GRAY, tui_term::RESET, 0), input);
+    draw_segs(grid, &segs, x0, y.u64(), cols, st(tui_term::DARK_GRAY, tui_term::RESET, 0), input)
 }
 
 fn button_label(kind: PillKind, input: &StatusInput) -> u8[] {
@@ -2819,7 +2819,7 @@ fn button_label(kind: PillKind, input: &StatusInput) -> u8[] {
     } else {
         out.append("director");
     }
-    return out;
+    out
 }
 
 // The chat status row above the composer: status, agents, goal, plan, model, effort, fast, access
@@ -2862,7 +2862,7 @@ pub fn draw_active_status_bar(grid: &mut tui_term::CellGrid, y: u16, input: &Sta
     for h in &hits {
         line.push(PillHit { x: h.x, y: h.y, w: h.w, h: h.h, kind: h.kind, tooltip: h.tooltip.copy() });
     }
-    return line;
+    line
 }
 
 struct Hint {
@@ -2904,11 +2904,11 @@ fn key_hints(ctx: HintContext) -> Hint[] {
         hint(&mut v, "ctrl+r", "resume");
     }
     v.push(Hint { key: bytes_of("?"), action: bytes_of("keys"), pill: true });
-    return v;
+    v
 }
 
 fn hint_width(h: &Hint) -> u64 {
-    return tui_term::text_width(&h.key) + 1 + tui_term::text_width(&h.action);
+    tui_term::text_width(&h.key) + 1 + tui_term::text_width(&h.action)
 }
 
 // OG `copy_notice_line`: `  notice  ` black on light green, bold. Returns the column after it.
@@ -2917,7 +2917,7 @@ fn draw_copy_notice(grid: &mut tui_term::CellGrid, y: u16, cols: u16, notice: &[
     text.append(notice);
     text.append("  ");
     w := cols.u64().min(grid.cols().u64());
-    return grid.put_text(1, y, w.u16(), &fit_width(&text, sub(w, 1)), st(tui_term::BLACK, tui_term::LIGHT_GREEN, tui_term::ATTR_BOLD));
+    grid.put_text(1, y, w.u16(), &fit_width(&text, sub(w, 1)), st(tui_term::BLACK, tui_term::LIGHT_GREEN, tui_term::ATTR_BOLD))
 }
 
 // The chat footer below the composer. Right: billing · watches · ~/cwd · git · settings, flush
@@ -3035,7 +3035,7 @@ pub fn draw_active_footer(grid: &mut tui_term::CellGrid, y: u16, input: &StatusI
             hits.push(PillHit { x: start.u16(), y: y, w: (x - start).u16(), h: 1, kind: .KeyHints, tooltip: pill_tooltip(.KeyHints, input) });
         }
     }
-    return hits;
+    hits
 }
 
 pub struct Rect {
@@ -3080,7 +3080,7 @@ fn tooltip_frame(grid: &mut tui_term::CellGrid, anchor_x: u16, anchor_y: u16, w:
         grid.put_text(x.u16(), (y + dy).u16(), (x + w).u16(), "│", border);
         grid.put_text((x + w - 1).u16(), (y + dy).u16(), (x + w).u16(), "│", border);
     }
-    return Rect { x: x.u16(), y: y.u16(), w: w.u16(), h: h.u16() };
+    Rect { x: x.u16(), y: y.u16(), w: w.u16(), h: h.u16() }
 }
 
 // Writes `text` with `style` on body row `row` of a tooltip box.
@@ -3103,7 +3103,7 @@ pub fn draw_titled_hover_tooltip(grid: &mut tui_term::CellGrid, anchor_x: u16, a
     for li in lines.len().min(rect.h.u64() - 2) {
         tooltip_line(grid, &rect, li, &lines[li], st(tui_term::WHITE, tui_term::COMMAND_PANEL_BG, 0));
     }
-    return rect;
+    rect
 }
 
 pub struct StyledTooltipRow {
@@ -3142,11 +3142,11 @@ pub fn draw_styled_titled_tooltip(grid: &mut tui_term::CellGrid, anchor_x: u16, 
     for li in wrapped.len().min(rect.h.u64() - 2) {
         tooltip_line(grid, &rect, li, &wrapped[li].text, st(wrapped[li].fg, tui_term::COMMAND_PANEL_BG, wrapped[li].attrs));
     }
-    return rect;
+    rect
 }
 
 pub fn draw_hover_tooltip(grid: &mut tui_term::CellGrid, anchor_x: u16, anchor_y: u16, text: &[u8], cols: u16, rows: u16) -> Rect {
-    return draw_titled_hover_tooltip(grid, anchor_x, anchor_y, b"", text, tui_term::DARK_GRAY, cols, rows);
+    draw_titled_hover_tooltip(grid, anchor_x, anchor_y, b"", text, tui_term::DARK_GRAY, cols, rows)
 }
 
 // ---- running shimmer and ultrathink rainbow ----
@@ -3166,7 +3166,7 @@ fn crest_tool(d: u64) -> u64 {
     if d == 2 { return 655; }
     if d == 3 { return 345; }
     if d == 4 { return 95; }
-    return 0;
+    0
 }
 
 fn crest_status(d: u64) -> u64 {
@@ -3174,25 +3174,25 @@ fn crest_status(d: u64) -> u64 {
     if d == 1 { return 835; }
     if d == 2 { return 448; }
     if d == 3 { return 95; }
-    return 0;
+    0
 }
 
 fn crest_rainbow(d: u64) -> u64 {
     if d == 0 { return 1000; }
     if d == 1 { return 750; }
     if d == 2 { return 250; }
-    return 0;
+    0
 }
 
 fn dist(a: u64, b: u64) -> u64 {
     if a > b {
         return a - b;
     }
-    return b - a;
+    b - a
 }
 
 fn lift(v: u8, k: u64) -> u8 {
-    return (v.u64() + (255 - v.u64()) * k / 1000).min(255).u8();
+    (v.u64() + (255 - v.u64()) * k / 1000).min(255).u8()
 }
 
 // OG `apply_running_activity_pulse` + `shimmer_style`: the tool-row sweep lifts a cell toward
@@ -3216,7 +3216,7 @@ pub fn shimmer_color(base: tui_term::Color, pos: u64, len: u64, phase_ms: u64) -
         return tui_term::hover_lift(base);
     }
     k := intensity * 65 / 100;
-    return tui_term::Color::rgb(lift(b.r, k), lift(b.g, k), lift(b.b, k));
+    tui_term::Color::rgb(lift(b.r, k), lift(b.g, k), lift(b.b, k))
 }
 
 // OG `sunburst_color`: salmon at rest, through orange to gold at the crest (intensity 0..1000).
@@ -3236,14 +3236,14 @@ pub fn sunburst_color(intensity: u64) -> tui_term::Color {
         }
         return (a.u64() - ((a - b).u64() * t + 500) / 1000).u8();
     };
-    return tui_term::Color::rgb(mix(from.r, to.r), mix(from.g, to.g), mix(from.b, to.b));
+    tui_term::Color::rgb(mix(from.r, to.r), mix(from.g, to.g), mix(from.b, to.b))
 }
 
 // OG `apply_running_status_shimmer`: the status label's slower, narrower sunburst sweep.
 pub fn status_shimmer_color(pos: u64, len: u64, phase_ms: u64) -> tui_term::Color {
     period := len + SHIMMER_PADDING * 2;
     center := (phase_ms % STATUS_SHIMMER_INTERVAL_MS) * period / STATUS_SHIMMER_PASS_MS;
-    return sunburst_color(crest_status(dist(pos + SHIMMER_PADDING, center)));
+    sunburst_color(crest_status(dist(pos + SHIMMER_PADDING, center)))
 }
 
 const RAINBOW: [7]tui_term::Color = [
@@ -3262,7 +3262,7 @@ pub fn rainbow_color(pos: u64, len: u64, phase_ms: u64) -> tui_term::Color {
     base := RAINBOW[pos % 7];
     center := (phase_ms % RAINBOW_INTERVAL_MS) * (len + 6) / RAINBOW_PASS_MS;
     k := crest_rainbow(dist(pos + 3, center)) * 8 / 10;
-    return tui_term::Color::rgb(lift(base.r, k), lift(base.g, k), lift(base.b, k));
+    tui_term::Color::rgb(lift(base.r, k), lift(base.g, k), lift(base.b, k))
 }
 
 // Recolors the `len` cells of an `ultrathink` keyword at (x, y) as the rainbow, bold.

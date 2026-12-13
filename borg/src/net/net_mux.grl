@@ -71,7 +71,7 @@ pub fn pack_header(h: &borg_proto::FrameHeader) -> [16]u8 {
     for i in 8 {
         out[8 + i] = (h.seq >> (i * 8)).wrap_u8();
     }
-    return out;
+    out
 }
 
 // Parses and validates a header with the same rules borg_aead_open applies before decrypting.
@@ -118,7 +118,7 @@ fn check_frame(lane: u64, kind: u64, flags: u64, len: u64) -> MuxError!() {
     if (len > borg_proto::MAX_FRAME_PAYLOAD) || ((lane == L3_BULK) && (len > borg_proto::BULK_MAX_PAYLOAD)) {
         return MuxError::TooLarge;
     }
-    return ();
+    ()
 }
 
 // Splits a blob into pieces that, with `overhead` bytes of per-chunk message framing, each fit
@@ -138,12 +138,12 @@ pub fn bulk_chunks<a>(blob: &a [u8], overhead: u64) -> (&a [u8])[] {
         out.push(blob[at..end]);
         at = end;
     }
-    return out;
+    out
 }
 
 // Snapshot kinds whose newest frame fully replaces older queued ones for the same stream.
 fn is_snapshot_kind(kind: u64) -> bool {
-    return kind == borg_proto::Kind::SessionSummary.u8().u64();
+    kind == borg_proto::Kind::SessionSummary.u8().u64()
 }
 
 // ---- Scheduler ------------------------------------------------------------------------------
@@ -156,10 +156,10 @@ struct LaneQueue {
 
 impl LaneQueue {
     fn len(&self) -> u64 {
-        return self.frames.len() - self.head;
+        self.frames.len() - self.head
     }
     fn front_len(&self) -> u64 {
-        return self.frames[self.head].payload.len();
+        self.frames[self.head].payload.len()
     }
     fn pop(&mut self) -> Frame {
         f := self.frames[self.head].replace(Frame { lane: 0, kind: 0, stream_id: 0, flags: 0, payload: u8[] });
@@ -176,7 +176,7 @@ impl LaneQueue {
             self.frames = rest;
             self.head = 0;
         }
-        return f;
+        f
     }
 }
 
@@ -204,17 +204,17 @@ impl Scheduler {
             queues.push(LaneQueue { frames: Frame[], head: 0, bytes: 0 });
             credit.push(LaneCredit { tx_window: window, rx_window: window, consumed: 0 });
         }
-        return Scheduler { queues: queues, credit: credit, l1_streak: 0, window: window, lane_cap: lane_cap };
+        Scheduler { queues: queues, credit: credit, l1_streak: 0, window: window, lane_cap: lane_cap }
     }
 
     pub fn queued_frames(&self, lane: u64) -> u64 {
-        return self.queues[lane].len();
+        self.queues[lane].len()
     }
     pub fn queued_bytes(&self, lane: u64) -> u64 {
-        return self.queues[lane].bytes;
+        self.queues[lane].bytes
     }
     pub fn lane_credit(&self, lane: u64) -> LaneCredit {
-        return self.credit[lane];
+        self.credit[lane]
     }
     pub fn is_empty(&self) -> bool {
         for q in &self.queues {
@@ -222,19 +222,19 @@ impl Scheduler {
                 return false;
             }
         }
-        return true;
+        true
     }
 
     // Queues one frame. SessionSummary frames replace a queued summary of the same stream once
     // the lane is congested (over half its cap).
     pub fn enqueue(&mut self, lane: u64, kind: u64, stream_id: u64, flags: u64, payload: u8[]) -> MuxError!() {
-        return self.admit(lane, kind, stream_id, flags, payload, is_snapshot_kind(kind));
+        self.admit(lane, kind, stream_id, flags, payload, is_snapshot_kind(kind))
     }
 
     // Like `enqueue`, for a frame the caller knows supersedes earlier queued frames of the same
     // kind and stream (e.g. a RenderBlockDelta with DeltaOp REPLACE). L0 is never coalesced.
     pub fn enqueue_superseding(&mut self, lane: u64, kind: u64, stream_id: u64, flags: u64, payload: u8[]) -> MuxError!() {
-        return self.admit(lane, kind, stream_id, flags, payload, lane != L0_CONTROL);
+        self.admit(lane, kind, stream_id, flags, payload, lane != L0_CONTROL)
     }
 
     // Splits `blob` into L3 frames of at most BULK_MAX_PAYLOAD bytes, FIN on the last one.
@@ -252,7 +252,7 @@ impl Scheduler {
             }
             self.admit(L3_BULK, kind, stream_id, flags, piece.copy(), false)?;
         }
-        return pieces.len();
+        pieces.len()
     }
 
     fn admit(&mut self, lane: u64, kind: u64, stream_id: u64, flags: u64, payload: u8[], coalesce: bool) -> MuxError!() {
@@ -292,7 +292,7 @@ impl Scheduler {
         }
         q.bytes += len;
         q.frames.push(frame);
-        return ();
+        ()
     }
 
     // Lanes that can send their head frame now: queued and, except L0, within tx credit.
@@ -301,7 +301,7 @@ impl Scheduler {
         if q.len() == 0 {
             return false;
         }
-        return (lane == L0_CONTROL) || (q.front_len() <= self.credit[lane].tx_window);
+        (lane == L0_CONTROL) || (q.front_len() <= self.credit[lane].tx_window)
     }
 
     // Next frame to put on the wire. L0 always goes first; then L1, except that after L1_BURST
@@ -324,7 +324,7 @@ impl Scheduler {
         if self.ready(L3_BULK) {
             return Some(self.take(L3_BULK));
         }
-        return None;
+        None
     }
 
     fn take(&mut self, lane: u64) -> Frame {
@@ -332,7 +332,7 @@ impl Scheduler {
         if lane != L0_CONTROL {
             self.credit[lane].tx_window -= f.payload.len();
         }
-        return f;
+        f
     }
 
     // Peer GrantCredit for `lane`; the window never grows past `window`.
@@ -358,7 +358,7 @@ impl Scheduler {
             return MuxError::FlowControl;
         }
         c.rx_window -= len;
-        return ();
+        ()
     }
 
     // Records that the application consumed `len` received bytes on `lane`.
@@ -378,6 +378,6 @@ impl Scheduler {
         grant := c.consumed;
         c.consumed = 0;
         c.rx_window += grant;
-        return grant;
+        grant
     }
 }

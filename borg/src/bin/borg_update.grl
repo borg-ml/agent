@@ -111,7 +111,7 @@ fn win_command(args: &u8[][], env: &process::Environment) -> u8[]? {
     if r.succeeded() && !r.truncated { return Some(r.stdout); }
     detail := r.stderr.trim().to_text_lossy();
     println(f"borg update: command failed: {detail}");
-    return None;
+    None
 }
 
 fn install_windows(curl: &[u8], tag: &[u8], asset: &[u8]) -> bool {
@@ -123,7 +123,7 @@ fn install_windows(curl: &[u8], tag: &[u8], asset: &[u8]) -> bool {
     shell := system_tool(b"WindowsPowerShell\\v1.0\\powershell.exe") ?? return false;
     args := u8[][shell, b"-NoLogo".copy(), b"-NoProfile".copy(), b"-NonInteractive".copy(), b"-Command".copy(), INSTALL_WINDOWS.bytes().copy()];
     _ := win_command(&args, &env) ?? return false;
-    return true;
+    true
 }
 
 const EXT: string = "zip";
@@ -133,11 +133,11 @@ fn system_tool(name: &[u8]) -> u8[]? {
     mut path := process::var(b"SystemRoot") ?? return None;
     path.append(b"\\System32\\");
     path.append(name);
-    return Some(path);
+    Some(path)
 }
 
 fn command(args: &u8[][]) -> u8[]? {
-    return win_command(args, &process::environment());
+    win_command(args, &process::environment())
 }
 
 fn platform() -> u8[]? {
@@ -211,7 +211,7 @@ fn install_unix(triple: &[u8], tag: &[u8], asset: &[u8]) -> bool {
     args.push(b"bin/borgd".copy());
     args.push(b"bin/borg".copy());
     _ := command(&args) ?? return false;
-    return true;
+    true
 }
 
 fn command(args: &u8[][]) -> u8[]? {
@@ -227,7 +227,7 @@ fn command(args: &u8[][]) -> u8[]? {
             println(f"borg update: could not run {name}");
         }
     }
-    return None;
+    None
 }
 
 fn platform() -> u8[]? {
@@ -262,7 +262,7 @@ fn triplet(v: &[u8]) -> u64[]? {
     }
     if (fields.len() != 2) || (digits == 0) { return None; }
     fields.push(n);
-    return Some(fields);
+    Some(fields)
 }
 
 fn has_asset(release: &json::Value, name: &[u8]) -> bool {
@@ -273,13 +273,13 @@ fn has_asset(release: &json::Value, name: &[u8]) -> bool {
         s := value.as_str() ?? continue;
         if s.bytes() == name { return true; }
     }
-    return false;
+    false
 }
 
 fn release_tag(release: &json::Value) -> u8[] {
     v := release.get(b"tag_name") ?? return u8[];
     s := v.as_str() ?? return u8[];
-    return s.bytes().copy();
+    s.bytes().copy()
 }
 
 // Returns the requested release version if the installation is current or was successfully updated.
@@ -327,5 +327,5 @@ pub fn run(current: &[u8], check: bool) -> u8[]? {
     } else {
         println(f"Borg {version} is available. Run `borg update` to install it.");
     }
-    return Some(tag[1..].copy());
+    Some(tag[1..].copy())
 }

@@ -52,7 +52,7 @@ pub struct TransitionError {
 }
 
 fn reject(machine: Machine, state: u8, event: u8, violation: Violation) -> TransitionError {
-    return TransitionError { machine: machine, state: state, event: event, violation: violation };
+    TransitionError { machine: machine, state: state, event: event, violation: violation }
 }
 
 // ---- 1. Turn lifecycle ------------------------------------------------------------------------
@@ -151,7 +151,7 @@ impl TurnPhase {
 
     pub fn is_active(&self) -> bool {
         tag := self.tag();
-        return tag >= 1 && tag <= 5;
+        tag >= 1 && tag <= 5
     }
 
     pub fn next(&self, ev: &TurnEvent) -> TransitionError!TurnPhase {
@@ -260,7 +260,7 @@ impl TurnPhase {
                 }
             }
         }
-        return reject(.Turn, state, event, .Illegal);
+        reject(.Turn, state, event, .Illegal)
     }
 }
 
@@ -397,7 +397,7 @@ impl EffectState {
                 }
             }
         }
-        return reject(.Effect, state, event, .Illegal);
+        reject(.Effect, state, event, .Illegal)
     }
 }
 
@@ -452,7 +452,7 @@ fn cas(direction: UndoDirection, check: &CasCheck, applied: UndoPointState) -> U
     if check.expected.eq(&check.actual) {
         return applied;
     }
-    return UndoPointState::Conflicted(ConflictDiff { direction: direction, expected: check.expected, actual: check.actual });
+    UndoPointState::Conflicted(ConflictDiff { direction: direction, expected: check.expected, actual: check.actual })
 }
 
 impl UndoPointState {
@@ -509,7 +509,7 @@ impl UndoPointState {
             },
             .Superseded => {}
         }
-        return reject(.Undo, state, event, .Illegal);
+        reject(.Undo, state, event, .Illegal)
     }
 }
 
@@ -575,12 +575,12 @@ fn back_off(budget: StreamBudget, delay_ms: u64) -> StreamFsm {
     if budget.retries >= MAX_STREAM_RETRIES {
         return StreamFsm::Fatal(.Transient);
     }
-    return StreamFsm::BackingOff(Backoff { budget: StreamBudget { auth_refreshes: budget.auth_refreshes, retries: budget.retries + 1 }, delay_ms: delay_ms });
+    StreamFsm::BackingOff(Backoff { budget: StreamBudget { auth_refreshes: budget.auth_refreshes, retries: budget.retries + 1 }, delay_ms: delay_ms })
 }
 
 impl StreamFsm {
     pub fn start() -> StreamFsm {
-        return StreamFsm::Connecting(StreamBudget { auth_refreshes: 0, retries: 0 });
+        StreamFsm::Connecting(StreamBudget { auth_refreshes: 0, retries: 0 })
     }
 
     pub fn tag(&self) -> u8 {
@@ -647,7 +647,7 @@ impl StreamFsm {
             },
             _ => {}
         }
-        return reject(.Stream, state, event, .Illegal);
+        reject(.Stream, state, event, .Illegal)
     }
 }
 
@@ -730,7 +730,7 @@ impl WorkerEvent {
 }
 
 fn evicted(cause: ExitCause) -> WorkerFsm {
-    return WorkerFsm::Dead(ExitStatus { cause: cause, code: 0 });
+    WorkerFsm::Dead(ExitStatus { cause: cause, code: 0 })
 }
 
 impl WorkerFsm {
@@ -816,7 +816,7 @@ impl WorkerFsm {
                 }
             }
         }
-        return reject(.Worker, state, event, .Illegal);
+        reject(.Worker, state, event, .Illegal)
     }
 }
 
@@ -967,7 +967,7 @@ impl SubagentPhase {
                 }
             }
         }
-        return reject(.Subagent, state, event, .Illegal);
+        reject(.Subagent, state, event, .Illegal)
     }
 }
 
@@ -991,7 +991,7 @@ impl HeldLease {
         if ttl_ms <= 0 {
             return reject(.Lease, 0, 0, .OutOfRange);
         }
-        return HeldLease { key: key.to_string(), token: token, expires_ms: now_ms + ttl_ms };
+        HeldLease { key: key.to_string(), token: token, expires_ms: now_ms + ttl_ms }
     }
 
     pub fn renew(self, token: borg_types::LeaseToken, now_ms: i64, ttl_ms: i64) -> TransitionError!HeldLease {
@@ -1004,7 +1004,7 @@ impl HeldLease {
         if ttl_ms <= 0 {
             return reject(.Lease, 1, 1, .OutOfRange);
         }
-        return HeldLease { key: self.key, token: token, expires_ms: now_ms + ttl_ms };
+        HeldLease { key: self.key, token: token, expires_ms: now_ms + ttl_ms }
     }
 
     // Guards a fenced write: the lease is unexpired and the store still names this token.
@@ -1015,24 +1015,24 @@ impl HeldLease {
         if store_token.u64() != self.token.u64() {
             return reject(.Lease, 1, 2, .StaleToken);
         }
-        return ();
+        ()
     }
 
     pub fn key(&self) -> &str {
-        return &self.key;
+        &self.key
     }
 
     pub fn token(&self) -> borg_types::LeaseToken {
-        return self.token;
+        self.token
     }
 
     pub fn expires_ms(&self) -> i64 {
-        return self.expires_ms;
+        self.expires_ms
     }
 
     // Gives the lease up, returning the token the store release must name.
     pub fn release(self) -> borg_types::LeaseToken {
-        return self.token;
+        self.token
     }
 }
 
@@ -1113,7 +1113,7 @@ impl TunnelState {
             },
             .Closed => {}
         }
-        return reject(.Tunnel, state, event, .Illegal);
+        reject(.Tunnel, state, event, .Illegal)
     }
 }
 
@@ -1169,12 +1169,12 @@ impl Lane {
         if self == .Bulk {
             return QosRule { lane: self, max_frame_bytes: borg_proto::BULK_MAX_PAYLOAD, credit_window: true };
         }
-        return QosRule { lane: self, max_frame_bytes: borg_proto::MAX_FRAME_PAYLOAD, credit_window: self != .Control };
+        QosRule { lane: self, max_frame_bytes: borg_proto::MAX_FRAME_PAYLOAD, credit_window: self != .Control }
     }
 
     // Strict priority: a lower number always goes first.
     pub fn preempts(self, other: Lane) -> bool {
-        return self.u8() < other.u8();
+        self.u8() < other.u8()
     }
 }
 
@@ -1185,7 +1185,7 @@ pub fn next_lane(queued: [4]bool) -> Lane? {
             return Lane::from_wire(i.wrap_u8());
         }
     }
-    return None;
+    None
 }
 
 // ---- 10. Remote route & sync (parity with borg/src/client/borg_client.grl) -------------------
@@ -1242,12 +1242,12 @@ fn sync_next(from: u32) -> u32 {
 
 // `borg_link_transition_allowed`.
 pub fn link_transition_allowed(from: u32, to: u32) -> bool {
-    return from < 6 && to < 6 && ((link_next(from) >> to) & 1) == 1;
+    from < 6 && to < 6 && ((link_next(from) >> to) & 1) == 1
 }
 
 // `borg_sync_transition_allowed`.
 pub fn sync_transition_allowed(from: u32, to: u32) -> bool {
-    return from < 4 && to < 4 && ((sync_next(from) >> to) & 1) == 1;
+    from < 4 && to < 4 && ((sync_next(from) >> to) & 1) == 1
 }
 
 impl RouteState {
@@ -1267,7 +1267,7 @@ impl RouteState {
         if !link_transition_allowed(self.u8().u32(), to.u8().u32()) {
             return reject(.Route, self.u8(), to.u8(), .Illegal);
         }
-        return to;
+        to
     }
 }
 
@@ -1286,7 +1286,7 @@ impl SyncState {
         if !sync_transition_allowed(self.u8().u32(), to.u8().u32()) {
             return reject(.Sync, self.u8(), to.u8(), .Illegal);
         }
-        return to;
+        to
     }
 }
 
@@ -1305,7 +1305,7 @@ impl SyncCursor {
         if seq.u64() != self.last_seq.u64() + 1 {
             return SyncCursor { state: .NeedsResync, last_seq: self.last_seq };
         }
-        return SyncCursor { state: .Live, last_seq: seq };
+        SyncCursor { state: .Live, last_seq: seq }
     }
 }
 
@@ -1395,7 +1395,7 @@ impl DictationState {
                 }
             }
         }
-        return reject(.Dictation, state, event, .Illegal);
+        reject(.Dictation, state, event, .Illegal)
     }
 }
 
@@ -1541,7 +1541,7 @@ impl AuthState {
                 }
             }
         }
-        return reject(.Auth, state, event, .Illegal);
+        reject(.Auth, state, event, .Illegal)
     }
 }
 
@@ -1635,7 +1635,7 @@ impl CompactionState {
                 }
             }
         }
-        return reject(.Compaction, state, event, .Illegal);
+        reject(.Compaction, state, event, .Illegal)
     }
 }
 
@@ -1777,6 +1777,6 @@ impl CaptureState {
             },
             .Dismissed => {}
         }
-        return reject(.Capture, state, event, .Illegal);
+        reject(.Capture, state, event, .Illegal)
     }
 }

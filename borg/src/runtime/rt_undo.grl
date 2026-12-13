@@ -209,7 +209,7 @@ fn release_image(store: &DurableStore, img: &FileImage) -> BorgError!() {
     if img.existed {
         store.blob_unref(&img.sha256)?;
     }
-    return ();
+    ()
 }
 
 impl UndoEngine {
@@ -236,7 +236,7 @@ impl UndoEngine {
         }
         img := store.snapshot_file(path)?;
         self.pending.push(Pending { path: path.to_string(), pre: img, post: None });
-        return ();
+        ()
     }
 
     // Records `path`'s post-edit image; a later capture replaces an earlier one.
@@ -260,7 +260,7 @@ impl UndoEngine {
             None => {}
         }
         self.pending[i].post = Some(img);
-        return ();
+        ()
     }
 
     // Persists the turn's changed files as an active checkpoint (dropping the session's undone

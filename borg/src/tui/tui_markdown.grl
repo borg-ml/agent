@@ -21,14 +21,14 @@ pub struct StyledLine {
 
 impl StyledLine {
     pub fn empty() -> StyledLine {
-        return StyledLine { spans: StyledSpan[], fill: tui_term::RESET };
+        StyledLine { spans: StyledSpan[], fill: tui_term::RESET }
     }
     pub fn width(&self) -> u64 {
         mut w: u64 = 0;
         for s in &self.spans {
             w += tui_term::text_width(&s.text);
         }
-        return w;
+        w
     }
     // The line's text without styles.
     pub fn plain(&self) -> u8[] {
@@ -36,7 +36,7 @@ impl StyledLine {
         for s in &self.spans {
             out.append(&s.text);
         }
-        return out;
+        out
     }
 }
 
@@ -47,16 +47,16 @@ pub struct Rendered {
 
 impl Rendered {
     pub fn new() -> Rendered {
-        return Rendered { lines: StyledLine[], links: u8[][] };
+        Rendered { lines: StyledLine[], links: u8[][] }
     }
 }
 
 fn span(text: &[u8], style: tui_term::Style) -> StyledSpan {
-    return StyledSpan { text: text.copy(), style: style, link: 0 };
+    StyledSpan { text: text.copy(), style: style, link: 0 }
 }
 
 fn spaces(n: u64) -> u8[] {
-    return u8[32; n];
+    u8[32; n]
 }
 
 // Right-aligned decimal in `w` columns.
@@ -65,7 +65,7 @@ fn pad_num(n: u64, w: u64) -> u8[] {
     tui_term::push_dec(&mut digits, n);
     mut out := spaces(w - w.min(digits.len()));
     out.append(&digits);
-    return out;
+    out
 }
 
 fn digits_of(n: u64) -> u64 {
@@ -75,7 +75,7 @@ fn digits_of(n: u64) -> u64 {
         v /= 10;
         d += 1;
     }
-    return d;
+    d
 }
 
 fn spans_width(spans: &StyledSpan[]) -> u64 {
@@ -83,7 +83,7 @@ fn spans_width(spans: &StyledSpan[]) -> u64 {
     for s in spans {
         w += tui_term::text_width(&s.text);
     }
-    return w;
+    w
 }
 
 fn copy_spans(spans: &StyledSpan[]) -> StyledSpan[] {
@@ -91,7 +91,7 @@ fn copy_spans(spans: &StyledSpan[]) -> StyledSpan[] {
     for s in spans {
         out.push(StyledSpan { text: s.text.copy(), style: s.style, link: s.link });
     }
-    return out;
+    out
 }
 
 // ---- wrapping ----
@@ -124,7 +124,7 @@ fn glyphs_of(content: &StyledSpan[]) -> Glyph[] {
             i += n;
         }
     }
-    return out;
+    out
 }
 
 // Wraps `content` into lines at most `width` cells wide. The first line starts with `first`,
@@ -246,11 +246,11 @@ fn emit(content: &StyledSpan[], gs: &Glyph[], a: u64, b0: u64, first: &StyledSpa
 // ---- inline markdown ----
 
 fn is_punct(b: u8) -> bool {
-    return ((b >= 33) && (b <= 47)) || ((b >= 58) && (b <= 64)) || ((b >= 91) && (b <= 96)) || ((b >= 123) && (b <= 126));
+    ((b >= 33) && (b <= 47)) || ((b >= 58) && (b <= 64)) || ((b >= 91) && (b <= 96)) || ((b >= 123) && (b <= 126))
 }
 
 fn is_alnum(b: u8) -> bool {
-    return ((b >= 48) && (b <= 57)) || (((b | 32) >= 97) && ((b | 32) <= 122)) || (b >= 128);
+    ((b >= 48) && (b <= 57)) || (((b | 32) >= 97) && ((b | 32) <= 122)) || (b >= 128)
 }
 
 fn run_len(s: &[u8], at: u64, b: u8) -> u64 {
@@ -258,7 +258,7 @@ fn run_len(s: &[u8], at: u64, b: u8) -> u64 {
     while (j < s.len()) && (s[j] == b) {
         j += 1;
     }
-    return j - at;
+    j - at
 }
 
 // Where `delim` next occurs in `s` after `from`, if anywhere.
@@ -407,7 +407,7 @@ fn parse_inline(s: &[u8], base: tui_term::Style, links: &mut u8[][], link_base: 
         i += 1;
     }
     o.flush();
-    return o.spans;
+    o.spans
 }
 
 fn emphasis(base: tui_term::Style, bold: bool, italic: bool, strike: bool) -> tui_term::Style {
@@ -421,7 +421,7 @@ fn emphasis(base: tui_term::Style, bold: bool, italic: bool, strike: bool) -> tu
     if strike {
         st.attrs = st.attrs | tui_term::ATTR_STRIKE;
     }
-    return st;
+    st
 }
 
 // ---- syntax highlighting ----
@@ -517,26 +517,26 @@ fn word_in(list: &[u8], word: &[u8]) -> bool {
     mut probe := u8[32];
     probe.append(word);
     probe.push(32);
-    return list.find(&probe).is_some();
+    list.find(&probe).is_some()
 }
 
 fn is_keyword(lang: Lang, word: &[u8]) -> bool {
     if lang == .Sql {
         return word_in(keywords(lang), &word.to_lower());
     }
-    return word_in(keywords(lang), word);
+    word_in(keywords(lang), word)
 }
 
 fn is_ident(b: u8) -> bool {
-    return is_alnum(b) || (b == 95);
+    is_alnum(b) || (b == 95)
 }
 
 fn is_punct_char(b: u8) -> bool {
-    return (b == 40) || (b == 41) || (b == 123) || (b == 125) || (b == 91) || (b == 93) || (b == 60) || (b == 62) || (b == 59) || (b == 44) || (b == 46) || (b == 58) || (b == 61) || (b == 43) || (b == 45) || (b == 42) || (b == 47) || (b == 37) || (b == 38) || (b == 124) || (b == 94) || (b == 33) || (b == 63) || (b == 126);
+    (b == 40) || (b == 41) || (b == 123) || (b == 125) || (b == 91) || (b == 93) || (b == 60) || (b == 62) || (b == 59) || (b == 44) || (b == 46) || (b == 58) || (b == 61) || (b == 43) || (b == 45) || (b == 42) || (b == 47) || (b == 37) || (b == 38) || (b == 124) || (b == 94) || (b == 33) || (b == 63) || (b == 126)
 }
 
 fn is_hex(b: u8) -> bool {
-    return ((b >= 48) && (b <= 57)) || (((b | 32) >= 97) && ((b | 32) <= 102));
+    ((b >= 48) && (b <= 57)) || (((b | 32) >= 97) && ((b | 32) <= 102))
 }
 
 // Collects highlighted spans over one background, merging neighbours of the same style.
@@ -568,7 +568,7 @@ fn next_non_space(line: &[u8], from: u64) -> u8 {
     if k < line.len() {
         return line[k];
     }
-    return 0;
+    0
 }
 
 fn only_space_before(line: &[u8], at: u64) -> bool {
@@ -577,7 +577,7 @@ fn only_space_before(line: &[u8], at: u64) -> bool {
             return false;
         }
     }
-    return true;
+    true
 }
 
 // Highlights one code line. `in_block` carries an open block comment (`/* … */`, or `<!-- … -->`
@@ -795,7 +795,7 @@ pub fn highlight_line(line: &[u8], lang: Lang, bg: tui_term::Color, in_block: &m
         }
         i += 1;
     }
-    return h.out;
+    h.out
 }
 
 fn diff_syntax(line: &[u8], h: &mut Hl) {
@@ -887,7 +887,7 @@ fn quote_ok(line: &[u8], at: u64, lang: Lang) -> bool {
             return true;
         }
     }
-    return false;
+    false
 }
 
 // ---- code blocks (§3.7) ----
@@ -940,7 +940,7 @@ fn line_ranges(src: &[u8]) -> Range[] {
         }
         i += 1;
     }
-    return out;
+    out
 }
 
 // A code block: `n │ ` gutter (DarkGray), continuation rows `  ┊ `, wrapped and never clipped;
@@ -1051,7 +1051,7 @@ fn parse_num(s: &[u8], at: &mut u64) -> u64 {
         v = v * 10 + (s[at.*] - 48).u64();
         at.* += 1;
     }
-    return v;
+    v
 }
 
 fn parse_hunk(line: &[u8]) -> Hunk? {
@@ -1075,15 +1075,15 @@ fn parse_hunk(line: &[u8]) -> Hunk? {
         at += 1;
         new_n = parse_num(line, &mut at);
     }
-    return Some(Hunk { old: old, old_n: old_n, new: new, new_n: new_n });
+    Some(Hunk { old: old, old_n: old_n, new: new, new_n: new_n })
 }
 
 fn is_hidden_diff_line(l: &[u8]) -> bool {
-    return l.starts_with("diff --git ") || l.starts_with("index ") || l.starts_with("--- ")
+    l.starts_with("diff --git ") || l.starts_with("index ") || l.starts_with("--- ")
         || l.starts_with("new file mode") || l.starts_with("deleted file mode") || l.starts_with("old mode")
         || l.starts_with("new mode") || l.starts_with("similarity index") || l.starts_with("rename from")
         || l.starts_with("rename to") || l.starts_with("*** Begin Patch") || l.starts_with("*** End Patch")
-        || l.starts_with("*** End of File") || (l == "@@");
+        || l.starts_with("*** End of File") || (l == "@@")
 }
 
 // The path a file header names (`+++ b/path`, `*** Update File: path`), if this is one.
@@ -1100,7 +1100,7 @@ fn file_header(l: &[u8]) -> u8[]? {
             return Some(l[prefix.len()..l.len()].copy());
         }
     }
-    return None;
+    None
 }
 
 fn extension_lang(path: &[u8]) -> Lang {
@@ -1115,7 +1115,7 @@ fn extension_lang(path: &[u8]) -> Lang {
     if dot >= path.len() {
         return .Plain;
     }
-    return lang_of(path[dot + 1..path.len()]);
+    lang_of(path[dot + 1..path.len()])
 }
 
 // A unified diff: file paths (DarkGray), hunk headers (DarkGray), and rows with an
@@ -1240,14 +1240,14 @@ fn truncate_cells(value: &[u8], width: u64) -> u8[] {
         i += k;
     }
     out.append("…");
-    return out;
+    out
 }
 
 fn pad_cells(value: &[u8], width: u64) -> u8[] {
     mut out := truncate_cells(value, width);
     w := tui_term::text_width(&out);
     out.append(&spaces(width - width.min(w)));
-    return out;
+    out
 }
 
 fn all_digits(s: &[u8]) -> bool {
@@ -1259,7 +1259,7 @@ fn all_digits(s: &[u8]) -> bool {
             return false;
         }
     }
-    return true;
+    true
 }
 
 fn field_number(f: &[u8]) -> u64? {
@@ -1271,7 +1271,7 @@ fn field_number(f: &[u8]) -> u64? {
         return None;
     }
     mut at: u64 = 0;
-    return Some(parse_num(f[0..end], &mut at));
+    Some(parse_num(f[0..end], &mut at))
 }
 
 // `@@ -a[,b] +c[,d] @@…`: the old and new start lines.
@@ -1304,13 +1304,13 @@ fn hunk_starts(line: &[u8], old: &mut u64, new: &mut u64) -> bool {
     };
     old.* = o;
     new.* = nn;
-    return true;
+    true
 }
 
 fn is_hunk(line: &[u8]) -> bool {
     mut a: u64 = 0;
     mut b: u64 = 0;
-    return hunk_starts(line, &mut a, &mut b);
+    hunk_starts(line, &mut a, &mut b)
 }
 
 // The new path named by a `diff --git a/X b/Y` file header.
@@ -1330,7 +1330,7 @@ fn git_diff_header_path(line: &[u8]) -> u8[]? {
     if at >= paths.len() {
         return Some(paths.copy());
     }
-    return Some(paths[at..paths.len()].copy());
+    Some(paths[at..paths.len()].copy())
 }
 
 fn is_git_extended_header(line: &[u8]) -> bool {
@@ -1339,13 +1339,13 @@ fn is_git_extended_header(line: &[u8]) -> bool {
             return true;
         }
     }
-    return false;
+    false
 }
 
 fn is_apply_patch_control_line(line: &[u8]) -> bool {
-    return (line == "*** Begin Patch") || (line == "*** End Patch") || (line == "@@") || (line == "*** End of File")
+    (line == "*** Begin Patch") || (line == "*** End Patch") || (line == "@@") || (line == "*** End of File")
         || line.starts_with("*** Update File: ") || line.starts_with("*** Add File: ")
-        || line.starts_with("*** Delete File: ") || line.starts_with("*** Move to: ");
+        || line.starts_with("*** Delete File: ") || line.starts_with("*** Move to: ")
 }
 
 fn diff_file_path(line: &[u8]) -> u8[]? {
@@ -1360,7 +1360,7 @@ fn diff_file_path(line: &[u8]) -> u8[]? {
     if !found || (path == "/dev/null") {
         return None;
     }
-    return Some(path);
+    Some(path)
 }
 
 fn diff_number_width(src: &[u8], lines: &Range[]) -> u64 {
@@ -1388,7 +1388,7 @@ fn diff_number_width(src: &[u8], lines: &Range[]) -> u64 {
             new += 1;
         }
     }
-    return digits_of(largest);
+    digits_of(largest)
 }
 
 fn diff_has_both_changes(src: &[u8], lines: &Range[]) -> bool {
@@ -1405,7 +1405,7 @@ fn diff_has_both_changes(src: &[u8], lines: &Range[]) -> bool {
             dels += 1;
         }
     }
-    return (adds > 0) && (dels > 0);
+    (adds > 0) && (dels > 0)
 }
 
 // Split panes clip, so a row wider than its pane uses the wrapping view.
@@ -1424,14 +1424,14 @@ fn diff_fits_split_panes(src: &[u8], lines: &Range[], width: u64) -> bool {
             }
         }
     }
-    return true;
+    true
 }
 
 fn diff_number(n: u64, w: u64) -> u8[] {
     if n == NO_LINE {
         return spaces(w);
     }
-    return pad_num(n, w);
+    pad_num(n, w)
 }
 
 fn hint_lang(hint: &[u8]) -> Lang {
@@ -1446,7 +1446,7 @@ fn hint_lang(hint: &[u8]) -> Lang {
     if l == .Plain {
         return extension_lang(h);
     }
-    return l;
+    l
 }
 
 // The source text of a diff row in `width` cells, highlighted when the language is known, clipped
@@ -1471,7 +1471,7 @@ fn highlighted_source_spans(text: &[u8], lang: Lang, in_block: &mut bool, bg: tu
     if remaining > 0 {
         out.push(span(&spaces(remaining), tui_term::Style { fg: tui_term::RESET, bg: bg, attrs: 0 }));
     }
-    return out;
+    out
 }
 
 // OG's width-aware diff view: side-by-side panes from `SPLIT_DIFF_MIN_WIDTH` cells when the diff
@@ -1499,7 +1499,7 @@ pub fn diff_is_split(src: &[u8], width: u64) -> bool {
             hunk = true;
         }
     }
-    return hunk && diff_has_both_changes(src, &lines) && diff_fits_split_panes(src, &lines, width);
+    hunk && diff_has_both_changes(src, &lines) && diff_fits_split_panes(src, &lines, width)
 }
 
 fn diff_rows(src: &[u8], width: u64, lang_hint: &[u8], out: &mut StyledLine[], infos: &mut LineInfo[]) {
@@ -1883,7 +1883,7 @@ fn j_hex4(s: &[u8], at: u64) -> u32? {
         }
         v = v * 16 + d;
     }
-    return Some(v);
+    Some(v)
 }
 
 fn j_string(s: &[u8], at: &mut u64) -> u8[]? {
@@ -1941,7 +1941,7 @@ fn j_string(s: &[u8], at: &mut u64) -> u8[]? {
             return None;
         }
     }
-    return None;
+    None
 }
 
 fn j_value(s: &[u8], at: &mut u64, depth: u64) -> JNode? {
@@ -2053,7 +2053,7 @@ fn j_value(s: &[u8], at: &mut u64, depth: u64) -> JNode? {
         }
     }
     at.* = j;
-    return Some(JNode { kind: J_NUM, text: s[a..j].copy(), keys: u8[][], items: JNode[] });
+    Some(JNode { kind: J_NUM, text: s[a..j].copy(), keys: u8[][], items: JNode[] })
 }
 
 fn parse_json(s: &[u8]) -> JNode? {
@@ -2065,7 +2065,7 @@ fn parse_json(s: &[u8]) -> JNode? {
     if at != s.len() {
         return None;
     }
-    return Some(v);
+    Some(v)
 }
 
 fn j_get(node: &JNode, key: &[u8]) -> u64? {
@@ -2077,7 +2077,7 @@ fn j_get(node: &JNode, key: &[u8]) -> u64? {
             return Some(k);
         }
     }
-    return None;
+    None
 }
 
 fn label_spans(spans: &mut StyledSpan[], label: &[u8], colon: &[u8]) {
@@ -2189,7 +2189,7 @@ pub fn json_tree_lines(src: &[u8], width: u64) -> StyledLine[]? {
     }
     mut out := StyledLine[];
     json_entry(false, "", &v, 0, width.max(8), &mut out);
-    return Some(out);
+    Some(out)
 }
 
 // ---- reasoning (OG reasoning_lines) ----
@@ -2226,7 +2226,7 @@ pub fn bold_reasoning_thoughts(src: &[u8]) -> u8[][] {
             break;
         }
     }
-    return out;
+    out
 }
 
 fn strip_bold_markers(s: &[u8]) -> u8[] {
@@ -2240,7 +2240,7 @@ fn strip_bold_markers(s: &[u8]) -> u8[] {
         out.push(s[i]);
         i += 1;
     }
-    return out;
+    out
 }
 
 fn strip_bullet(s: &[u8]) -> &[u8] {
@@ -2249,7 +2249,7 @@ fn strip_bullet(s: &[u8]) -> &[u8] {
             return s[prefix.len()..s.len()].trim();
         }
     }
-    return s.trim();
+    s.trim()
 }
 
 fn reasoning_rows(text: &[u8], style: tui_term::Style, width: u64, out: &mut StyledLine[]) {
@@ -2313,7 +2313,7 @@ pub fn reasoning_lines(src: &[u8], width: u64) -> StyledLine[] {
     if out.len() == 0 {
         out.push(StyledLine::empty());
     }
-    return out;
+    out
 }
 
 fn copy_lines(lines: &StyledLine[]) -> StyledLine[] {
@@ -2321,7 +2321,7 @@ fn copy_lines(lines: &StyledLine[]) -> StyledLine[] {
     for l in lines {
         out.push(StyledLine { spans: copy_spans(&l.spans), fill: l.fill });
     }
-    return out;
+    out
 }
 
 // Incremental `reasoning_lines` for a growing block: lines already terminated by a newline never
@@ -2336,7 +2336,7 @@ pub struct ReasoningCache {
 
 impl ReasoningCache {
     pub fn new() -> ReasoningCache {
-        return ReasoningCache { width: 0, covered: u8[], lines: StyledLine[], pending_blank: false };
+        ReasoningCache { width: 0, covered: u8[], lines: StyledLine[], pending_blank: false }
     }
 
     pub fn lines(&mut self, src: &[u8], width: u64) -> StyledLine[] {
@@ -2374,7 +2374,7 @@ impl ReasoningCache {
         if out.len() == 0 {
             out.push(StyledLine::empty());
         }
-        return out;
+        out
     }
 }
 
@@ -2402,7 +2402,7 @@ fn j_num_at(node: &JNode, a: &[u8], b: &[u8], c: &[u8]) -> u64? {
         return None;
     }
     mut at: u64 = 0;
-    return Some(parse_num(&n1.text, &mut at));
+    Some(parse_num(&n1.text, &mut at))
 }
 
 fn parsed_diagnostics(src: &[u8]) -> u8[][]? {
@@ -2466,7 +2466,7 @@ fn parsed_diagnostics(src: &[u8]) -> u8[][]? {
         }
         out.push(row);
     }
-    return Some(out);
+    Some(out)
 }
 
 // Compiler or language-server diagnostics, one row each: ` × ` error (LightRed), ` ▲ ` warning
@@ -2501,7 +2501,7 @@ pub fn diagnostic_lines(src: &[u8], width: u64) -> StyledLine[] {
         g.push(32);
         out.push(StyledLine { spans: StyledSpan[span(&g, tui_term::fg_attrs(color, tui_term::ATTR_BOLD)), span(&truncate_cells(raw, width - width.min(3)), tui_term::fg(color))], fill: tui_term::RESET });
     }
-    return out;
+    out
 }
 
 // Command output and plain text: White, wrapped, no gutter.
@@ -2546,7 +2546,7 @@ fn table_cells(line: &[u8]) -> u8[][] {
         i += 1;
     }
     out.push(cur.trim().copy());
-    return out;
+    out
 }
 
 fn separator_aligns(line: &[u8]) -> Align[]? {
@@ -2573,7 +2573,7 @@ fn separator_aligns(line: &[u8]) -> Align[]? {
             out.push(.Left);
         }
     }
-    return Some(out);
+    Some(out)
 }
 
 fn rule_line(widths: &u64[], left: &[u8], mid: &[u8], right: &[u8]) -> StyledLine {
@@ -2587,7 +2587,7 @@ fn rule_line(widths: &u64[], left: &[u8], mid: &[u8], right: &[u8]) -> StyledLin
         }
     }
     t.append(right);
-    return StyledLine { spans: StyledSpan[span(&t, tui_term::fg(tui_term::DARK_GRAY))], fill: tui_term::RESET };
+    StyledLine { spans: StyledSpan[span(&t, tui_term::fg(tui_term::DARK_GRAY))], fill: tui_term::RESET }
 }
 
 // Box-drawn table with fitted column widths (cells wrap inside their column); too narrow for
@@ -2747,11 +2747,11 @@ fn indent_of(l: &[u8]) -> u64 {
     while (i < l.len()) && (l[i] == 32) {
         i += 1;
     }
-    return i;
+    i
 }
 
 fn is_blank(l: &[u8]) -> bool {
-    return l.trim().len() == 0;
+    l.trim().len() == 0
 }
 
 // A fence (```` ``` ```` or `~~~`, three or more) and its length.
@@ -2764,7 +2764,7 @@ fn fence_of(l: &[u8]) -> u64 {
     if k < 3 {
         return 0;
     }
-    return k;
+    k
 }
 
 fn is_rule(l: &[u8]) -> bool {
@@ -2784,7 +2784,7 @@ fn is_rule(l: &[u8]) -> bool {
             return false;
         }
     }
-    return count >= 3;
+    count >= 3
 }
 
 fn heading_level(l: &[u8]) -> u64 {
@@ -2792,7 +2792,7 @@ fn heading_level(l: &[u8]) -> u64 {
     if (k >= 1) && (k <= 6) && ((k == l.len()) || (l[k] == 32)) {
         return k;
     }
-    return 0;
+    0
 }
 
 // A list item: (indent, marker width, ordered number or 0 for bullets), marker width 0 if none.
@@ -2821,7 +2821,7 @@ fn list_item(l: &[u8]) -> Item? {
         num := parse_num(l, &mut at);
         return Some(Item { indent: ind, content: j + 2, number: num, ordered: true });
     }
-    return None;
+    None
 }
 
 fn quote_depth(l: &[u8]) -> u64 {
@@ -2834,7 +2834,7 @@ fn quote_depth(l: &[u8]) -> u64 {
             i += 1;
         }
     }
-    return depth;
+    depth
 }
 
 fn strip_quote(l: &[u8]) -> &[u8] {
@@ -2845,11 +2845,11 @@ fn strip_quote(l: &[u8]) -> &[u8] {
             i += 1;
         }
     }
-    return l[i..l.len()];
+    l[i..l.len()]
 }
 
 fn starts_block(l: &[u8]) -> bool {
-    return (fence_of(l) > 0) || (heading_level(l) > 0) || is_rule(l) || (quote_depth(l) > 0) || list_item(l).is_some();
+    (fence_of(l) > 0) || (heading_level(l) > 0) || is_rule(l) || (quote_depth(l) > 0) || list_item(l).is_some()
 }
 
 // Appends `line` to a paragraph being joined: soft breaks are spaces (kept as newlines for user
@@ -3110,7 +3110,7 @@ fn render_blocks(src: &[u8], ctx: &mut Ctx) {
 pub fn render_markdown(src: &[u8], width: u64, base: tui_term::Style, keep_line_breaks: bool) -> Rendered {
     mut ctx := Ctx { out: Rendered::new(), info: LineInfo[], link_base: 0, width: width.max(1), base: base, keep_breaks: keep_line_breaks, gap: false };
     render_blocks(src, &mut ctx);
-    return ctx.out;
+    ctx.out
 }
 
 // `render_markdown` plus each row's `LineInfo` (code gutters, diff layouts, wrapped continuations).
@@ -3119,7 +3119,7 @@ pub fn render_markdown_lines(src: &[u8], width: u64, base: tui_term::Style, keep
     render_blocks(src, &mut ctx);
     ctx.sync();
     info.* = ctx.info.replace(LineInfo[]);
-    return ctx.out;
+    ctx.out
 }
 
 // ---- streaming ----
@@ -3140,7 +3140,7 @@ pub struct MarkdownStream {
 
 impl MarkdownStream {
     pub fn new(width: u64, base: tui_term::Style, keep_line_breaks: bool) -> MarkdownStream {
-        return MarkdownStream { source: u8[], stable: Rendered::new(), tail: Rendered::new(), stable_end: 0, width: width.max(1), base: base, keep_breaks: keep_line_breaks };
+        MarkdownStream { source: u8[], stable: Rendered::new(), tail: Rendered::new(), stable_end: 0, width: width.max(1), base: base, keep_breaks: keep_line_breaks }
     }
 
     pub fn push(&mut self, delta: &[u8]) {
@@ -3156,7 +3156,7 @@ impl MarkdownStream {
     }
 
     pub fn line_count(&self) -> u64 {
-        return self.stable.lines.len() + self.tail.lines.len();
+        self.stable.lines.len() + self.tail.lines.len()
     }
 
     // Offset after the last blank line that is outside a fence, at or after `stable_end`.
@@ -3188,7 +3188,7 @@ impl MarkdownStream {
             }
             at = end + 1;
         }
-        return last;
+        last
     }
 
     pub fn update(&mut self) {

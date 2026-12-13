@@ -57,7 +57,7 @@ fn chunks(text: &[u8], width: u64) -> u8[][] {
     if row.len() != 0 {
         rows.push(row);
     }
-    return rows;
+    rows
 }
 
 // `text` wrapped at spaces into rows of at most `width` characters.
@@ -76,7 +76,7 @@ fn words(text: &[u8], width: u64) -> u8[][] {
     if row.len() != 0 {
         rows.push(row);
     }
-    return rows;
+    rows
 }
 
 // The last `width` characters of `s`, so the end of a long paste stays in view.
@@ -87,7 +87,7 @@ fn tail(s: &[u8], width: u64) -> u8[] {
         i += tui_term::decode_utf8(s, i).len.max(1);
         skip -= 1;
     }
-    return s[i..s.len()].copy();
+    s[i..s.len()].copy()
 }
 
 // A word that ends a sentence (`.`, `,` or `)`) without that punctuation.
@@ -96,7 +96,7 @@ fn without_trailing_punctuation(word: &[u8]) -> u8[] {
     while (end > 0) && ((word[end - 1] == 46) || (word[end - 1] == 44) || (word[end - 1] == 41)) {
         end -= 1;
     }
-    return word[0..end].copy();
+    word[0..end].copy()
 }
 
 // `status` with each occurrence of the link replaced by "the link above".
@@ -115,7 +115,7 @@ fn without_link(status: &[u8], url: &[u8]) -> u8[] {
             i += 1;
         }
     }
-    return out;
+    out
 }
 
 struct Row {
@@ -124,12 +124,12 @@ struct Row {
 }
 
 fn row(text: &[u8], style: tui_term::Style) -> Row {
-    return Row { text: text.copy(), style: style };
+    Row { text: text.copy(), style: style }
 }
 
 impl SignIn {
     pub fn idle() -> SignIn {
-        return SignIn { active: false, lane: 0, provider: u8[], status: u8[], url: u8[], user_code: u8[], accepts_code: false, pasted: u8[], hidden: false, qr_url: u8[], qr: u8[][] };
+        SignIn { active: false, lane: 0, provider: u8[], status: u8[], url: u8[], user_code: u8[], accepts_code: false, pasted: u8[], hidden: false, qr_url: u8[], qr: u8[][] }
     }
 
     // A sign-in started on the host; nothing shows until it prints a link.
@@ -176,7 +176,7 @@ impl SignIn {
         }
         self.url = url.copy();
         self.hidden = false;
-        return url;
+        url
     }
 
     // The sign-in ended (the host reports how in a notice).
@@ -193,7 +193,7 @@ impl SignIn {
 
     // Whether the full-screen view is up: a link exists and it was not put away.
     pub fn is_showing(&self) -> bool {
-        return self.active && (self.url.len() != 0) && !self.hidden;
+        self.active && (self.url.len() != 0) && !self.hidden
     }
 
     pub fn handle_key(&mut self, k: &tui_term::KeyEvent) -> SignInAction {
@@ -237,7 +237,7 @@ impl SignIn {
             },
             _ => {}
         }
-        return .None;
+        .None
     }
 
     pub fn paste(&mut self, text: &[u8]) {

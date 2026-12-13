@@ -48,7 +48,7 @@ pub fn section_label(section: u64) -> &'static str {
     if section == SECTION_APPEARANCE { return "Appearance"; }
     if section == SECTION_NOTIFICATIONS { return "Notifications"; }
     if section == SECTION_CAPTURE { return "Capture"; }
-    return "System";
+    "System"
 }
 
 fn section_summary(section: u64) -> &'static str {
@@ -60,7 +60,7 @@ fn section_summary(section: u64) -> &'static str {
     if section == SECTION_APPEARANCE { return "Language, cursor, icons and motion"; }
     if section == SECTION_NOTIFICATIONS { return "How Borg tells you it is done"; }
     if section == SECTION_CAPTURE { return "Screenshot, multi-frame burst, voice note and context hooks"; }
-    return "Your machine, clipboard, servers and pairing";
+    "Your machine, clipboard, servers and pairing"
 }
 
 // ---- providers with logins ("lanes") ----
@@ -91,7 +91,7 @@ pub fn lane_label(lane: u64) -> &'static str {
     if lane == LANE_VERCEL { return "Vercel AI Gateway"; }
     if lane == LANE_GROK { return "Grok Build"; }
     if lane == LANE_MUSE { return "Muse Code"; }
-    return "Mistral Vibe";
+    "Mistral Vibe"
 }
 
 // The credential-store id, shared with `borg login` and the daemon.
@@ -107,45 +107,45 @@ pub fn lane_id(lane: u64) -> &'static str {
     if lane == LANE_VERCEL { return "vercel"; }
     if lane == LANE_GROK { return "grok"; }
     if lane == LANE_MUSE { return "muse"; }
-    return "mistral-vibe";
+    "mistral-vibe"
 }
 
 // Claude and ChatGPT keep named OAuth logins.
 fn lane_oauth(lane: u64) -> bool {
-    return (lane == LANE_CLAUDE) || (lane == LANE_CODEX);
+    (lane == LANE_CLAUDE) || (lane == LANE_CODEX)
 }
 
 // Subscriptions billed by a key: OpenCode Go, the coding plans, and Mistral Vibe.
 fn lane_subscription_keys(lane: u64) -> bool {
-    return ((lane >= LANE_OPENCODE) && (lane <= LANE_QWEN)) || (lane == LANE_MISTRAL_VIBE);
+    ((lane >= LANE_OPENCODE) && (lane <= LANE_QWEN)) || (lane == LANE_MISTRAL_VIBE)
 }
 
 // Pay-per-use API keys.
 fn lane_api_keys(lane: u64) -> bool {
-    return (lane == LANE_CLAUDE) || (lane == LANE_CODEX) || (lane == LANE_OPENROUTER) || (lane == LANE_VERCEL);
+    (lane == LANE_CLAUDE) || (lane == LANE_CODEX) || (lane == LANE_OPENROUTER) || (lane == LANE_VERCEL)
 }
 
 // Whether logins of `kind` on this lane are keys (rather than OAuth authorities).
 fn lane_keys(lane: u64, kind: AccountKind) -> bool {
-    return if kind == .Subscription { lane_subscription_keys(lane) } else { lane_api_keys(lane) };
+    if kind == .Subscription { lane_subscription_keys(lane) } else { lane_api_keys(lane) }
 }
 
 // Connected by signing in with a browser.
 pub fn lane_signs_in(lane: u64) -> bool {
-    return (lane <= LANE_GEMINI) || (lane == LANE_GROK) || (lane == LANE_MUSE) || (lane == LANE_MISTRAL_VIBE);
+    (lane <= LANE_GEMINI) || (lane == LANE_GROK) || (lane == LANE_MUSE) || (lane == LANE_MISTRAL_VIBE)
 }
 
 fn lane_has_subscriptions(lane: u64) -> bool {
-    return lane_oauth(lane) || lane_subscription_keys(lane) || (lane == LANE_GROK) || (lane == LANE_MUSE);
+    lane_oauth(lane) || lane_subscription_keys(lane) || (lane == LANE_GROK) || (lane == LANE_MUSE)
 }
 
 fn lane_banked_resets(lane: u64) -> bool {
-    return lane_oauth(lane);
+    lane_oauth(lane)
 }
 
 // Claude and Gemini finish a sign-in from a code pasted back into the sign-in view.
 fn lane_accepts_code(lane: u64) -> bool {
-    return (lane == LANE_CLAUDE) || (lane == LANE_GEMINI);
+    (lane == LANE_CLAUDE) || (lane == LANE_GEMINI)
 }
 
 pub const STRATEGY_MANUAL: u64 = 0;
@@ -155,7 +155,7 @@ pub const STRATEGY_DRAIN: u64 = 2;
 pub fn strategy_id(strategy: u64) -> &'static str {
     if strategy == STRATEGY_MANUAL { return "manual"; }
     if strategy == STRATEGY_HEADROOM { return "headroom"; }
-    return "drain";
+    "drain"
 }
 
 // ---- what the host reports ----
@@ -240,7 +240,7 @@ pub struct CustomProvider {
 }
 
 fn copy_model(m: &CustomModel) -> CustomModel {
-    return CustomModel { id: m.id.copy(), name: m.name.copy(), context_window: m.context_window, max_output: m.max_output, cache_ttl: m.cache_ttl, body: m.body.copy(), variants: m.variants.copy() };
+    CustomModel { id: m.id.copy(), name: m.name.copy(), context_window: m.context_window, max_output: m.max_output, cache_ttl: m.cache_ttl, body: m.body.copy(), variants: m.variants.copy() }
 }
 
 fn copy_provider(p: &CustomProvider) -> CustomProvider {
@@ -252,15 +252,15 @@ fn copy_provider(p: &CustomProvider) -> CustomProvider {
     for l in &p.logins {
         logins.push(CustomLogin { name: l.name.copy(), active: l.active });
     }
-    return CustomProvider { id: p.id.copy(), name: p.name.copy(), base_url: p.base_url.copy(), api_key_env: p.api_key_env.copy(), env_set: p.env_set, api_key: p.api_key.copy(), stored_key: p.stored_key, headers: p.headers.copy(), models: models, logins: logins };
+    CustomProvider { id: p.id.copy(), name: p.name.copy(), base_url: p.base_url.copy(), api_key_env: p.api_key_env.copy(), env_set: p.env_set, api_key: p.api_key.copy(), stored_key: p.stored_key, headers: p.headers.copy(), models: models, logins: logins }
 }
 
 fn empty_provider() -> CustomProvider {
-    return CustomProvider { id: u8[], name: u8[], base_url: u8[], api_key_env: u8[], env_set: false, api_key: u8[], stored_key: false, headers: u8[], models: CustomModel[], logins: CustomLogin[] };
+    CustomProvider { id: u8[], name: u8[], base_url: u8[], api_key_env: u8[], env_set: false, api_key: u8[], stored_key: false, headers: u8[], models: CustomModel[], logins: CustomLogin[] }
 }
 
 fn empty_model() -> CustomModel {
-    return CustomModel { id: u8[], name: u8[], context_window: 0, max_output: 0, cache_ttl: 0, body: u8[], variants: u8[] };
+    CustomModel { id: u8[], name: u8[], context_window: 0, max_output: 0, cache_ttl: 0, body: u8[], variants: u8[] }
 }
 
 pub struct CaptureValues {
@@ -354,7 +354,7 @@ fn empty_lanes() -> LaneView[] {
     for _ in LANES {
         out.push(LaneView { strategy: STRATEGY_DRAIN, accounts: AccountView[] });
     }
-    return out;
+    out
 }
 
 impl SettingsValues {
@@ -651,23 +651,23 @@ pub enum SettingsAction {
 }
 
 fn config(key: &str, value: &[u8]) -> SettingsAction {
-    return .SetConfig(ConfigChange { key: key.bytes().copy(), value: value.copy() });
+    .SetConfig(ConfigChange { key: key.bytes().copy(), value: value.copy() })
 }
 
 fn config_bool(key: &str, on: bool) -> SettingsAction {
-    return config(key, if on { "true" } else { "false" });
+    config(key, if on { "true" } else { "false" })
 }
 
 fn config_num(key: &str, n: u64) -> SettingsAction {
     mut v := u8[];
     tui_term::push_dec(&mut v, n);
-    return config(key, &v);
+    config(key, &v)
 }
 
 // ---- text helpers ----
 
 fn txt(s: &str) -> u8[] {
-    return s.bytes().copy();
+    s.bytes().copy()
 }
 
 fn cat(parts: &[&[u8]]) -> u8[] {
@@ -675,13 +675,13 @@ fn cat(parts: &[&[u8]]) -> u8[] {
     for p in parts {
         out.append(p);
     }
-    return out;
+    out
 }
 
 fn dec(n: u64) -> u8[] {
     mut out := u8[];
     tui_term::push_dec(&mut out, n);
-    return out;
+    out
 }
 
 fn has(hay: &[u8], needle: &[u8]) -> bool {
@@ -693,7 +693,7 @@ fn has(hay: &[u8], needle: &[u8]) -> bool {
             return true;
         }
     }
-    return false;
+    false
 }
 
 fn lower(s: &[u8]) -> u8[] {
@@ -703,7 +703,7 @@ fn lower(s: &[u8]) -> u8[] {
             out[i] = out[i] + 32;
         }
     }
-    return out;
+    out
 }
 
 fn dup(items: &u8[][]) -> u8[][] {
@@ -711,7 +711,7 @@ fn dup(items: &u8[][]) -> u8[][] {
     for item in items {
         out.push(item.copy());
     }
-    return out;
+    out
 }
 
 fn join(parts: &u8[][], sep: &str) -> u8[] {
@@ -722,7 +722,7 @@ fn join(parts: &u8[][], sep: &str) -> u8[] {
         }
         out.append(p);
     }
-    return out;
+    out
 }
 
 fn pop_char(s: &mut u8[]) {
@@ -743,7 +743,7 @@ fn plural(count: u64, noun: &str) -> u8[] {
     if count == 1 {
         return cat(&["1 ".bytes(), noun.bytes()]);
     }
-    return cat(&[&dec(count), " ".bytes(), noun.bytes(), "s".bytes()]);
+    cat(&[&dec(count), " ".bytes(), noun.bytes(), "s".bytes()])
 }
 
 fn month(m: u64) -> &'static str {
@@ -758,13 +758,13 @@ fn month(m: u64) -> &'static str {
     if m == 9 { return "Sep"; }
     if m == 10 { return "Oct"; }
     if m == 11 { return "Nov"; }
-    return "Dec";
+    "Dec"
 }
 
 fn two(n: u64) -> u8[] {
     mut out := if n < 10 { txt("0") } else { u8[] };
     out.append(&dec(n));
-    return out;
+    out
 }
 
 // `08 Nov`, or `14:59 on 08 Nov` with the clock, in local time.
@@ -780,7 +780,7 @@ fn when(unix_ms: u64, offset_s: i64, clock: bool) -> u8[] {
     out.append(&two(d.day));
     out.push(32);
     out.append(month(d.month));
-    return out;
+    out
 }
 
 // ---- usage formatting (`/usage` cards and the providers page) ----
@@ -793,11 +793,11 @@ fn weekday(day: i64) -> &'static str {
     if w == 3 { return "Wed"; }
     if w == 4 { return "Thu"; }
     if w == 5 { return "Fri"; }
-    return "Sat";
+    "Sat"
 }
 
 fn local_day(secs: i64) -> i64 {
-    return if secs >= 0 { secs / 86400 } else { (secs - 86399) / 86400 };
+    if secs >= 0 { secs / 86400 } else { (secs - 86399) / 86400 }
 }
 
 // `[████████████░░░░░░░░] 62% left`: 20 cells of what is left.
@@ -814,7 +814,7 @@ pub fn usage_bar(used_percent: u64) -> string {
     out.append("] ");
     out.append(&dec(left));
     out.append("% left");
-    return out.text();
+    out.text()
 }
 
 // When `at_ms` falls in local time: `yesterday|today|tomorrow HH:MM`, a weekday within the
@@ -841,7 +841,7 @@ pub fn local_when(at_ms: u64, now_ms: u64, offset_s: i64) -> string {
             out.append(&dec(d.year.max(0).u64()));
         }
     }
-    return out.text();
+    out.text()
 }
 
 // How long until a limit resets, then when: `in 6d 3h (Sun 15:00)`, or `now (today 14:59)`.
@@ -861,7 +861,7 @@ pub fn reset_text(at_ms: u64, now_ms: u64, offset_s: i64) -> string {
     } else {
         until = cat(&[&dec(minutes / 1440), "d ".bytes(), &dec(minutes % 1440 / 60), "h".bytes()]);
     }
-    return f"in {until.text()} ({when_text})";
+    f"in {until.text()} ({when_text})"
 }
 
 // `1,234,567`.
@@ -874,7 +874,7 @@ pub fn fmt_count(n: u64) -> string {
         }
         out.push(c);
     }
-    return out.text();
+    out.text()
 }
 
 // The first letter upper-cased: `max` -> `Max`.
@@ -883,7 +883,7 @@ pub fn title_case(s: &[u8]) -> string {
     if (out.len() != 0) && (out[0] >= 97) && (out[0] <= 122) {
         out[0] = out[0] - 32;
     }
-    return out.text();
+    out.text()
 }
 
 // A login name the credential store and `~/.borg/accounts/<provider>/<name>` can carry: 1–40
@@ -906,7 +906,7 @@ pub fn valid_login_name(name: &[u8]) -> bool {
         }
     }
     last := name[name.len() - 1];
-    return (last != 32) && (last != 46) && !has(name, "  ");
+    (last != 32) && (last != 46) && !has(name, "  ")
 }
 
 const NAME_RULE: string = "login name must be 1-40 printable ASCII characters starting with a letter or digit; path separators and the reserved \":*?<>|\" set are not allowed";
@@ -935,7 +935,7 @@ fn account_names(view: &LaneView) -> u8[][] {
     for a in &view.accounts {
         out.push(a.name.copy());
     }
-    return out;
+    out
 }
 
 // The name the next login takes: what was typed, or the first free default.
@@ -944,11 +944,11 @@ fn named(view: &LaneView, typed: &[u8]) -> u8[] {
     if t.len() != 0 {
         return t.copy();
     }
-    return default_name(&account_names(view));
+    default_name(&account_names(view))
 }
 
 fn left_percent(w: &UsageWindow) -> u64 {
-    return 100 - w.used_percent.min(100);
+    100 - w.used_percent.min(100)
 }
 
 // One short line per login: what each quota window has left, and banked resets.
@@ -969,7 +969,7 @@ pub fn capacity(a: &AccountView) -> u8[] {
     if a.banked_count > 0 {
         parts.push(plural(a.banked_count, "banked reset"));
     }
-    return join(&parts, " · ");
+    join(&parts, " · ")
 }
 
 // The focused login's full picture, with when each window resets.
@@ -1012,7 +1012,7 @@ fn account_detail(a: &AccountView, offset_s: i64) -> u8[] {
         text.append(" · ");
         text.append(&a.detail);
     }
-    return text;
+    text
 }
 
 fn subscriptions(view: &LaneView) -> u64 {
@@ -1022,7 +1022,7 @@ fn subscriptions(view: &LaneView) -> u64 {
             n += 1;
         }
     }
-    return n;
+    n
 }
 
 // Key-backed logins can always be removed (a dead key must be disconnectable); a browser login
@@ -1038,7 +1038,7 @@ fn removable(view: &LaneView, lane: u64, index: u64) -> bool {
             same += 1;
         }
     }
-    return same > 1;
+    same > 1
 }
 
 fn active_removable(view: &LaneView, lane: u64) -> u64 {
@@ -1050,7 +1050,7 @@ fn active_removable(view: &LaneView, lane: u64) -> u64 {
     if (view.accounts.len() == 1) && removable(view, lane, 0) {
         return 0;
     }
-    return NONE;
+    NONE
 }
 
 fn usable_reset(a: &AccountView) -> bool {
@@ -1065,13 +1065,13 @@ fn usable_reset(a: &AccountView) -> bool {
             return true;
         }
     }
-    return false;
+    false
 }
 
 // ---- row builders ----
 
 fn row(id: SettingId, section: u64, label: &[u8], description: &[u8], control: Control) -> SettingRow {
-    return SettingRow { id: id, section: section, label: label.copy(), description: description.copy(), control: control, enabled: true };
+    SettingRow { id: id, section: section, label: label.copy(), description: description.copy(), control: control, enabled: true }
 }
 
 fn options(items: &[&str]) -> u8[][] {
@@ -1079,24 +1079,24 @@ fn options(items: &[&str]) -> u8[][] {
     for item in items {
         out.push(item.bytes().copy());
     }
-    return out;
+    out
 }
 
 fn choice_of(opts: u8[][], selected: u64) -> Control {
     n := opts.len();
-    return .Choice(Choice { options: opts, selected: selected, disabled: bool[false; n] });
+    .Choice(Choice { options: opts, selected: selected, disabled: bool[false; n] })
 }
 
 fn choice(items: &[&str], selected: u64) -> Control {
-    return choice_of(options(items), selected);
+    choice_of(options(items), selected)
 }
 
 fn toggle(on: bool) -> Control {
-    return choice(&["Off", "On"], if on { 1 } else { 0 });
+    choice(&["Off", "On"], if on { 1 } else { 0 })
 }
 
 fn action(text: &[u8]) -> Control {
-    return .Action(text.copy());
+    .Action(text.copy())
 }
 
 fn position(items: &u8[][], value: &[u8]) -> u64 {
@@ -1105,11 +1105,11 @@ fn position(items: &u8[][], value: &[u8]) -> u64 {
             return i;
         }
     }
-    return NONE;
+    NONE
 }
 
 fn response_languages() -> u8[][] {
-    return options(&["Auto", "English", "Simplified Chinese", "Traditional Chinese", "Spanish", "Portuguese (Brazil)", "French", "German", "Japanese", "Korean", "Russian", "Arabic"]);
+    options(&["Auto", "English", "Simplified Chinese", "Traditional Chinese", "Spanish", "Portuguese (Brazil)", "French", "German", "Japanese", "Korean", "Russian", "Arabic"])
 }
 
 fn response_language_code(index: u64) -> &'static str {
@@ -1130,7 +1130,7 @@ fn response_language_code(index: u64) -> &'static str {
 }
 
 fn ui_languages() -> u8[][] {
-    return options(&["Automatic", "English", "简体中文", "Español", "Русский"]);
+    options(&["Automatic", "English", "简体中文", "Español", "Русский"])
 }
 
 fn ui_language_code(index: u64) -> &'static str {
@@ -1145,7 +1145,7 @@ fn ui_language_code(index: u64) -> &'static str {
 
 fn refresh_rate(index: u64) -> u64 {
     rates := [30, 60, 90, 120, 144, 165, 240];
-    return rates[index.min(rates.len() - 1)];
+    rates[index.min(rates.len() - 1)]
 }
 
 fn refresh_labels() -> u8[][] {
@@ -1153,7 +1153,7 @@ fn refresh_labels() -> u8[][] {
     for i in 7 {
         out.push(cat(&[&dec(refresh_rate(i)), " fps".bytes()]));
     }
-    return out;
+    out
 }
 
 fn refresh_index(fps: u64) -> u64 {
@@ -1162,11 +1162,11 @@ fn refresh_index(fps: u64) -> u64 {
             return i;
         }
     }
-    return NONE;
+    NONE
 }
 
 fn alert_value(index: u64) -> &'static str {
-    return if index == 0 { "off" } else if index == 2 { "always" } else { "unfocused" };
+    if index == 0 { "off" } else if index == 2 { "always" } else { "unfocused" }
 }
 
 fn efforts_choice(efforts: &u8[][], current: &[u8], optional: bool) -> Control {
@@ -1174,15 +1174,15 @@ fn efforts_choice(efforts: &u8[][], current: &[u8], optional: bool) -> Control {
     for e in efforts {
         disabled.push(!optional && (e == "none"));
     }
-    return .Choice(Choice { options: dup(efforts), selected: position(efforts, current), disabled: disabled });
+    .Choice(Choice { options: dup(efforts), selected: position(efforts, current), disabled: disabled })
 }
 
 fn either(cond: bool, a: &'static str, b: &'static str) -> &'static str {
-    return if cond { a } else { b };
+    if cond { a } else { b }
 }
 
 fn pick(cond: bool, a: &[u8], b: &[u8]) -> u8[] {
-    return if cond { a.copy() } else { b.copy() };
+    if cond { a.copy() } else { b.copy() }
 }
 
 // Every row outside the Providers pages, in display order (search results keep this order).
@@ -1270,7 +1270,7 @@ fn setting_rows(v: &SettingsValues) -> SettingRow[] {
     rows.push(row(.CaptureScreenshotDir, SECTION_CAPTURE, "Screenshot directory", "Where `borg capture` saves screenshots and multi-frame bursts (blank = default Screenshots dir).", .Text(c.screenshot_dir.copy())));
     rows.push(row(.CaptureContextFile, SECTION_CAPTURE, "Context state file", "Optional live JSON/text file (e.g. game camera/coords/FPS) attached to captures; blank also checks <workspace>/.borg/capture-context.json.", .Text(c.context_file.copy())));
     rows.push(row(.CaptureContextCommand, SECTION_CAPTURE, "Context hook command", "Optional shell command whose stdout is attached as structured capture context.", .Text(c.context_command.copy())));
-    return rows;
+    rows
 }
 
 // The Providers overview: one row per lane saying which login it spends.
@@ -1312,7 +1312,7 @@ fn strategy_hint(strategy: u64) -> &'static str {
     if strategy == STRATEGY_HEADROOM {
         return "Most headroom spends the subscription with the most quota left, switching only when the selected one runs out or falls well behind.";
     }
-    return "Soonest reset spends the subscription whose remaining allowance expires first, so quota that would be lost at its reset is used before quota that has longer to live. On a plan that reports no quota, turns rotate instead.";
+    "Soonest reset spends the subscription whose remaining allowance expires first, so quota that would be lost at its reset is used before quota that has longer to live. On a plan that reports no quota, turns rotate instead."
 }
 
 // One lane's page; rows for a kind of login the lane does not offer are absent.
@@ -1501,7 +1501,7 @@ fn provider_auth(p: &CustomProvider) -> u8[] {
     if (p.api_key.len() != 0) || p.stored_key || (p.logins.len() != 0) {
         return txt("saved key");
     }
-    return txt("no API key");
+    txt("no API key")
 }
 
 fn provider_list_rows(v: &SettingsValues, out: &mut SettingRow[]) {
@@ -1514,7 +1514,7 @@ fn provider_list_rows(v: &SettingsValues, out: &mut SettingRow[]) {
 }
 
 fn opt_num(n: u64) -> u8[] {
-    return if n == 0 { u8[] } else { dec(n) };
+    if n == 0 { u8[] } else { dec(n) }
 }
 
 fn masked(n: u64) -> u8[] {
@@ -1522,7 +1522,7 @@ fn masked(n: u64) -> u8[] {
     for _ in n {
         out.append("•");
     }
-    return out;
+    out
 }
 
 // The provider form, or the model form inside it.
@@ -1620,7 +1620,7 @@ struct ProviderEditor {
 
 impl ProviderEditor {
     fn closed() -> ProviderEditor {
-        return ProviderEditor { open: false, original: u8[], provider: empty_provider(), model_open: false, model_original: u8[], model: empty_model(), confirm_delete: false, key_changed: false, login_name: u8[], login_key: u8[] };
+        ProviderEditor { open: false, original: u8[], provider: empty_provider(), model_open: false, model_original: u8[], model: empty_model(), confirm_delete: false, key_changed: false, login_name: u8[], login_key: u8[] }
     }
 }
 
@@ -1688,7 +1688,7 @@ pub struct SettingsScreen {
 }
 
 fn plain(k: &tui_term::KeyEvent) -> bool {
-    return (k.mods & (tui_term::MOD_CTRL | tui_term::MOD_ALT | tui_term::MOD_SUPER)) == 0;
+    (k.mods & (tui_term::MOD_CTRL | tui_term::MOD_ALT | tui_term::MOD_SUPER)) == 0
 }
 
 // The removal a Delete (or a Remove row) on `id` asks for, if it is removable.
@@ -1749,7 +1749,7 @@ fn route_error(spec: &[u8]) -> &'static str {
     if (ats > 1) || spec.starts_with("@") || spec.ends_with("@") {
         return "write the effort once, after the model: MODEL@EFFORT";
     }
-    return "";
+    ""
 }
 
 fn parse_num(s: &[u8]) -> u64? {
@@ -1763,7 +1763,7 @@ fn parse_num(s: &[u8]) -> u64? {
         }
         n = n * 10 + (c - 48).u64();
     }
-    return Some(n);
+    Some(n)
 }
 
 // A JSON object as compact text, when `text` is one whose values are all objects (`nested`) or
@@ -1785,7 +1785,7 @@ fn json_object(text: &[u8], nested: bool, strings: bool) -> u8[]? {
     if !ok {
         return None;
     }
-    return Some(json::to_text(&v).bytes().copy());
+    Some(json::to_text(&v).bytes().copy())
 }
 
 impl SettingsScreen {
@@ -1833,11 +1833,11 @@ impl SettingsScreen {
     }
 
     fn armed_remove(&self) -> SettingId? {
-        return if self.remove_armed { Some(self.remove_id) } else { None };
+        if self.remove_armed { Some(self.remove_id) } else { None }
     }
 
     fn armed_redeem(&self) -> SettingId? {
-        return if self.redeem_armed { Some(self.redeem_id) } else { None };
+        if self.redeem_armed { Some(self.redeem_id) } else { None }
     }
 
     fn arm_remove(&mut self, id: SettingId) {
@@ -1851,23 +1851,23 @@ impl SettingsScreen {
     }
 
     pub fn section(&self) -> u64 {
-        return self.section;
+        self.section
     }
 
     pub fn query(&self) -> &[u8] {
-        return &self.query;
+        &self.query
     }
 
     pub fn is_editing(&self) -> bool {
-        return self.editing;
+        self.editing
     }
 
     pub fn open_lane(&self) -> u64 {
-        return self.open_lane;
+        self.open_lane
     }
 
     pub fn error(&self) -> &[u8] {
-        return &self.error;
+        &self.error
     }
 
     // First run: closing would leave a session that cannot answer.
@@ -1884,7 +1884,7 @@ impl SettingsScreen {
                 return false;
             }
         }
-        return true;
+        true
     }
 
     pub fn show_providers(&mut self) {
@@ -1928,7 +1928,7 @@ impl SettingsScreen {
                 return Some(p);
             }
         }
-        return None;
+        None
     }
 
     // The rows to show, with choices the host has not confirmed yet shown as chosen so a click
@@ -1975,7 +1975,7 @@ impl SettingsScreen {
                 self.pending.remove(k);
             }
         }
-        return out;
+        out
     }
 
     // Focuses the visible row `id`; false when it is not on screen.
@@ -1988,7 +1988,7 @@ impl SettingsScreen {
                 return true;
             }
         }
-        return false;
+        false
     }
 
     // Positions of the rows on screen: the current section, or every match of the search.
@@ -2005,12 +2005,12 @@ impl SettingsScreen {
                 out.push(i);
             }
         }
-        return out;
+        out
     }
 
     fn selected_row(&self, rows: &SettingRow[]) -> u64 {
         visible := self.visible(rows);
-        return if self.selected < visible.len() { visible[self.selected] } else { NONE };
+        if self.selected < visible.len() { visible[self.selected] } else { NONE }
     }
 
     fn set_section(&mut self, section: u64) {
@@ -2205,7 +2205,7 @@ impl SettingsScreen {
         typed := &self.lane_names[lane];
         // Renewing, or a first login, needs no name; another one does.
         account := if !add { u8[] } else if subscriptions(view) > 0 { named(view, typed) } else { typed.trim().copy() };
-        return Some(.ConnectAccount(Connect { lane: lane, account: account }));
+        Some(.ConnectAccount(Connect { lane: lane, account: account }))
     }
 
     // The action a lane row performs, if it acts on a login rather than a field.
@@ -2302,7 +2302,7 @@ impl SettingsScreen {
             },
             None => {}
         }
-        return names;
+        names
     }
 
     // The provider form's buttons; true when `id` is one of them.
@@ -2424,7 +2424,7 @@ impl SettingsScreen {
         self.scroll = 0;
         self.error.clear();
         self.editing = false;
-        return true;
+        true
     }
 
     fn drop_draft_model(&mut self) {
@@ -2680,7 +2680,7 @@ impl SettingsScreen {
         } else {
             self.error.clear();
         }
-        return true;
+        true
     }
 
     fn number_edit(&mut self, id: SettingId, value: &[u8], min: u64, max: u64, key: &str, out: &mut SettingsAction[]) {
@@ -2932,7 +2932,7 @@ impl SettingsScreen {
             },
             _ => {}
         }
-        return out;
+        out
     }
 
     // Wheel moves the selection; a left press on `hit` (an index into `hits`) clicks. Hover
@@ -2951,7 +2951,7 @@ impl SettingsScreen {
             },
             _ => {}
         }
-        return out;
+        out
     }
 
     fn target_of(&self, hit: u32?) -> Target? {
@@ -2979,7 +2979,7 @@ impl SettingsScreen {
 
     fn editing_row(&self, rows: &SettingRow[], index: u64) -> bool {
         visible := self.visible(rows);
-        return self.editing && (index < visible.len()) && (rows[visible[index]].id == self.edit_id);
+        self.editing && (index < visible.len()) && (rows[visible[index]].id == self.edit_id)
     }
 
     fn click(&mut self, target: Target?, rows: &SettingRow[], now_ms: u64, out: &mut SettingsAction[]) {
@@ -3070,7 +3070,7 @@ impl SettingsScreen {
                 return Some(i.u32());
             }
         }
-        return None;
+        None
     }
 
     // Draws the whole screen. `hover` indexes the hits of the previous frame (the frame's hover
@@ -3286,7 +3286,7 @@ impl SettingsScreen {
             Some(c) => { grid.next.cursor = c; },
             None => {}
         }
-        return self.hit_of(hovered);
+        self.hit_of(hovered)
     }
 
     fn push_hit(&mut self, x: u16, y: u16, w: u16, target: Target) {
@@ -3387,7 +3387,7 @@ impl SettingsScreen {
         if editing {
             return Some(tui_term::CursorState { x: (field_x + 1 + tui_term::text_width(&typed).u16()).min(right), y: y, visible: true });
         }
-        return None;
+        None
     }
 
     fn render_list(&mut self, grid: &mut tui_term::CellGrid, r: &SettingRow, y: u16, list: tui_state::Rect, bottom: u16, hovered: &(Target?)) {
@@ -3449,11 +3449,11 @@ fn is_remove_active(id: SettingId) -> bool {
 }
 
 fn st(fg: tui_term::Color, bg: tui_term::Color, attrs: u16) -> tui_term::Style {
-    return tui_term::Style { fg: fg, bg: bg, attrs: attrs };
+    tui_term::Style { fg: fg, bg: bg, attrs: attrs }
 }
 
 fn bold(c: tui_term::Color) -> tui_term::Style {
-    return tui_term::fg_attrs(c, tui_term::ATTR_BOLD);
+    tui_term::fg_attrs(c, tui_term::ATTR_BOLD)
 }
 
 fn segment_style(enabled: bool, selected: bool, hovered: bool) -> tui_term::Style {
@@ -3466,14 +3466,14 @@ fn segment_style(enabled: bool, selected: bool, hovered: bool) -> tui_term::Styl
     if hovered {
         return st(tui_term::WHITE, tui_term::SETTINGS_SEGMENT_HOVER, 0);
     }
-    return st(tui_term::GRAY, tui_term::SETTINGS_SEGMENT, 0);
+    st(tui_term::GRAY, tui_term::SETTINGS_SEGMENT, 0)
 }
 
 fn arrow_style(enabled: bool, hovered: bool) -> tui_term::Style {
     if !enabled {
         return tui_term::fg(tui_term::DARK_GRAY);
     }
-    return if hovered { bold(tui_term::WHITE) } else { tui_term::fg(tui_term::SETTINGS_MUTED) };
+    if hovered { bold(tui_term::WHITE) } else { tui_term::fg(tui_term::SETTINGS_MUTED) }
 }
 
 // Text at (x, y) clipped before `right`; a style without a background keeps the one painted
@@ -3486,7 +3486,7 @@ fn put(grid: &mut tui_term::CellGrid, x: u16, y: u16, right: u16, text: &[u8], s
     if s.bg == tui_term::RESET {
         s.bg = grid.get(x, y).bg;
     }
-    return grid.put_text(x, y, right, text, s);
+    grid.put_text(x, y, right, text, s)
 }
 
 fn repeat(piece: &str, n: u64) -> u8[] {
@@ -3494,7 +3494,7 @@ fn repeat(piece: &str, n: u64) -> u8[] {
     for _ in n {
         out.append(piece);
     }
-    return out;
+    out
 }
 
 // The first `n` characters of `s`.
@@ -3505,7 +3505,7 @@ fn first_chars(s: &[u8], n: u64) -> u8[] {
         i += tui_term::decode_utf8(s, i).len.max(1);
         k += 1;
     }
-    return s[0..i.min(s.len())].copy();
+    s[0..i.min(s.len())].copy()
 }
 
 // `s` cut to `w` cells, ending in `…` when cut.
@@ -3528,7 +3528,7 @@ fn fit(s: &[u8], w: u64) -> u8[] {
         i += step;
     }
     out.append("…");
-    return out;
+    out
 }
 
 // Words wrapped to `width` cells; a word longer than a line is split.
@@ -3564,7 +3564,7 @@ fn wrap(text: &[u8], width: u64) -> u8[][] {
     if line.len() != 0 {
         lines.push(line);
     }
-    return lines;
+    lines
 }
 
 fn first_cells(s: &[u8], w: u64) -> u8[] {
@@ -3579,7 +3579,7 @@ fn first_cells(s: &[u8], w: u64) -> u8[] {
         used += cw;
         i += d.len.max(1);
     }
-    return s[0..i.min(s.len())].copy();
+    s[0..i.min(s.len())].copy()
 }
 
 // A notice reads as an error by its first word.
@@ -3590,5 +3590,5 @@ fn notice_is_error(notice: &[u8]) -> bool {
             return true;
         }
     }
-    return false;
+    false
 }

@@ -80,7 +80,7 @@ fn skip_comment(text: &[u8], cur: &mut Cursor) -> TomlError!() {
         }
         cur.pos += 1;
     }
-    return ();
+    ()
 }
 
 // Whitespace, comments and newlines (between statements and inside arrays).
@@ -208,7 +208,7 @@ fn parse_escape(text: &[u8], cur: &mut Cursor, out: &mut u8[]) -> TomlError!() {
             return terr(cur, "invalid escape");
         }
     }
-    return ();
+    ()
 }
 
 fn string_char_ok(c: u8) -> bool {
@@ -1394,7 +1394,7 @@ fn validate_template(input: &[u8], config: &ConfigField[]) -> ManifestError!() {
         }
         pos = start + len + 1;
     }
-    return ();
+    ()
 }
 
 fn workflow_declared(workflows: &Workflow[], name: &[u8]) -> bool {
@@ -1418,7 +1418,7 @@ fn check_api_name(kind: &str, name: &[u8]) -> ManifestError!() {
     if !valid_api_name(name) {
         return merr(f"invalid {kind} name `{name.text()}`");
     }
-    return ();
+    ()
 }
 
 fn config_default_ok(kind: &[u8], v: &TomlValue) -> bool {
@@ -1735,7 +1735,7 @@ pub fn check_package_files(m: &Manifest, package_dir: &[u8]) -> ManifestError!()
             return merr(f"workflow `{w.name}` entrypoint must be text of at most 256 KiB");
         }
     }
-    return ();
+    ()
 }
 
 fn read_file(path: &[u8]) -> u8[]? {

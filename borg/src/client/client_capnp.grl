@@ -17,18 +17,18 @@ pub fn proto_rc(st: borg_proto::Status) -> i32 {
     if st == borg_proto::Status::ERR_LIMIT {
         return BORG_CLIENT_ERR_LIMIT;
     }
-    return BORG_CLIENT_ERR_PROTOCOL;
+    BORG_CLIENT_ERR_PROTOCOL
 }
 
 fn rd32(buf: &[u8], off: u64) -> u64 {
-    return buf[off].u64()
+    buf[off].u64()
         | (buf[off + 1].u64() << 8)
         | (buf[off + 2].u64() << 16)
-        | (buf[off + 3].u64() << 24);
+        | (buf[off + 3].u64() << 24)
 }
 
 fn rd64(buf: &[u8], off: u64) -> u64 {
-    return rd32(buf, off) | (rd32(buf, off + 4) << 32);
+    rd32(buf, off) | (rd32(buf, off + 4) << 32)
 }
 
 fn put16(buf: &mut u8[], off: u64, v: u64) {
@@ -78,11 +78,11 @@ fn parse_view(buf: &[u8]) -> MsgView? {
     if cur != buf.len() {
         return None;
     }
-    return Some(MsgView { seg_bases: bases, seg_words: words });
+    Some(MsgView { seg_bases: bases, seg_words: words })
 }
 
 fn src_word(buf: &[u8], v: &MsgView, seg: u64, idx: u64) -> u64 {
-    return rd64(buf, v.seg_bases[seg] + idx * 8);
+    rd64(buf, v.seg_bases[seg] + idx * 8)
 }
 
 fn src_in(v: &MsgView, seg: u64, at: i64, words: u64) -> bool {
@@ -91,7 +91,7 @@ fn src_in(v: &MsgView, seg: u64, at: i64, words: u64) -> bool {
     }
     au := at.u64();
     sw := v.seg_words[seg];
-    return (au <= sw) && (words <= sw - au);
+    (au <= sw) && (words <= sw - au)
 }
 
 // Signed 30-bit offset from the low 32 bits of a Cap'n Proto pointer word: (int32_t)(uint32_t)p >> 2.
@@ -100,7 +100,7 @@ fn ptr_signed_off(p: u64) -> i64 {
     if (lo & 0x80000000) != 0 {
         return (lo >> 2).i64() - 0x40000000;
     }
-    return (lo >> 2).i64();
+    (lo >> 2).i64()
 }
 
 struct Resolved {
@@ -166,7 +166,7 @@ fn arena_new() -> Arena {
     for _ in 8 {
         b.push(0);
     }
-    return Arena { buf: b, used: 0, err: borg_proto::Status::OK };
+    Arena { buf: b, used: 0, err: borg_proto::Status::OK }
 }
 
 fn ar_alloc(a: &mut Arena, words: u64) -> u64 {
@@ -183,7 +183,7 @@ fn ar_alloc(a: &mut Arena, words: u64) -> u64 {
     while a.buf.len() < need {
         a.buf.push(0);
     }
-    return at;
+    at
 }
 
 fn wr_ptr(a: &mut Arena, slot: u64, at: u64, ptype: u64, hi: u64) {
@@ -234,7 +234,7 @@ fn elem_bits(es: u64) -> u64 {
     if es == 2 { return 8; }
     if es == 3 { return 16; }
     if es == 4 { return 32; }
-    return 64;
+    64
 }
 
 fn copy_ptr(
@@ -346,18 +346,18 @@ pub struct BlockOut {
 fn validate_rb(buf: &[u8]) -> borg_proto::Status!() {
     m := borg_proto::Message::parse(buf)?;
     m.validate(borg_proto::DESC_RENDER_BLOCK)?;
-    return ();
+    ()
 }
 
 fn read_variant_ptrs(buf: &[u8]) -> u64? {
     m := borg_proto::Message::parse(buf) ?? return None;
-    return Some(m.root().read_struct(0).ptrs);
+    Some(m.root().read_struct(0).ptrs)
 }
 
 fn read_variant_data(buf: &[u8]) -> (u64, u64)? {
     m := borg_proto::Message::parse(buf) ?? return None;
     cv := m.root().read_struct(0);
-    return Some((cv.data, cv.data_words));
+    Some((cv.data, cv.data_words))
 }
 
 fn arena_finish(a_in: Arena, rc_in: borg_proto::Status) -> BlockOut {
@@ -377,7 +377,7 @@ fn arena_finish(a_in: Arena, rc_in: borg_proto::Status) -> BlockOut {
     if rc != borg_proto::Status::OK {
         return BlockOut { rc: proto_rc(rc), bytes: u8[] };
     }
-    return BlockOut { rc: BORG_CLIENT_OK, bytes: a.buf };
+    BlockOut { rc: BORG_CLIENT_OK, bytes: a.buf }
 }
 
 pub fn block_copy<a>(msg_buf: &a [u8], s: borg_proto::Struct<a>) -> BlockOut {
@@ -389,7 +389,7 @@ pub fn block_copy<a>(msg_buf: &a [u8], s: borg_proto::Struct<a>) -> BlockOut {
     } else {
         copy_struct(&mut a, msg_buf, &view, s.seg, s.data, s.data_words, s.ptr_count, root, 0)
     };
-    return arena_finish(a, rc);
+    arena_finish(a, rc)
 }
 
 pub fn block_append_text(blk: &[u8], add: &[u8]) -> BlockOut {
@@ -440,7 +440,7 @@ pub fn block_append_text(blk: &[u8], add: &[u8]) -> BlockOut {
             a.err = borg_proto::Status::ERR_FORMAT;
         }
     }
-    return arena_finish(a, rc);
+    arena_finish(a, rc)
 }
 
 pub fn block_set_tool_status(blk: &[u8], status: u16) -> BlockOut {
@@ -475,5 +475,5 @@ pub fn block_set_tool_status(blk: &[u8], status: u16) -> BlockOut {
             put16(&mut a.buf, 8 + v_data * 8, status.u64());
         }
     }
-    return arena_finish(a, rc);
+    arena_finish(a, rc)
 }

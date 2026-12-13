@@ -320,7 +320,7 @@ fn write_atomic(path: &string, data: &[u8], mode: u32) -> ToolError!() {
     if rc != 0 {
         return io_err(f"write {path}".bytes(), rc.i64());
     }
-    return ();
+    ()
 }
 
 // ---------- read_file ----------

@@ -23,23 +23,23 @@ pub struct DirtyRegions {
 
 impl DirtyRegions {
     pub fn clean() -> DirtyRegions {
-        return DirtyRegions { bits: 0 };
+        DirtyRegions { bits: 0 }
     }
     pub fn mark(&mut self, regions: u8) {
         self.bits = self.bits | regions;
     }
     // A full redraw implies every region.
     pub fn has(&self, region: u8) -> bool {
-        return ((self.bits & region) != 0) || ((self.bits & DIRTY_FULL_REDRAW) != 0);
+        ((self.bits & region) != 0) || ((self.bits & DIRTY_FULL_REDRAW) != 0)
     }
     pub fn is_clean(&self) -> bool {
-        return self.bits == 0;
+        self.bits == 0
     }
     // The regions to draw this frame; the set is clean afterwards.
     pub fn take(&mut self) -> DirtyRegions {
         out := DirtyRegions { bits: self.bits };
         self.bits = 0;
-        return out;
+        out
     }
 }
 
@@ -92,7 +92,7 @@ pub struct ComposerState {
 }
 
 fn is_continuation(b: u8) -> bool {
-    return (b & 192) == 128;
+    (b & 192) == 128
 }
 
 fn is_word_cp(cp: u32) -> bool {
@@ -105,7 +105,7 @@ fn is_word_cp(cp: u32) -> bool {
     if (cp == 160) || ((cp >= 8192) && (cp <= 8303)) || (cp == 12288) {
         return false;
     }
-    return true;
+    true
 }
 
 // Whether the code point at `at` attaches to the previous one (combining mark, ZWJ, VS).
@@ -114,7 +114,7 @@ fn attaches(text: &[u8], at: u64) -> bool {
         return false;
     }
     d := tui_term::decode_utf8(text, at);
-    return (d.len != 0) && (d.cp >= 768) && (tui_term::char_width(d.cp) == 0);
+    (d.len != 0) && (d.cp >= 768) && (tui_term::char_width(d.cp) == 0)
 }
 
 impl ComposerState {
@@ -137,7 +137,7 @@ impl ComposerState {
     }
 
     pub fn is_empty(&self) -> bool {
-        return self.text.len() == 0;
+        self.text.len() == 0
     }
 
     // The grapheme boundary after `at`: one code point plus any marks attached to it.
@@ -156,7 +156,7 @@ impl ComposerState {
                 i += 1;
             }
         }
-        return i;
+        i
     }
 
     // The grapheme boundary before `at`.
@@ -182,7 +182,7 @@ impl ComposerState {
                 return m.start;
             }
         }
-        return self.prev_boundary(at);
+        self.prev_boundary(at)
     }
 
     pub fn next_step(&self, at: u64) -> u64 {
@@ -191,7 +191,7 @@ impl ComposerState {
                 return m.end;
             }
         }
-        return self.next_boundary(at);
+        self.next_boundary(at)
     }
 
     pub fn move_left(&mut self) -> bool {
@@ -199,7 +199,7 @@ impl ComposerState {
         changed := to != self.cursor;
         self.cursor = to;
         self.preferred_column = None;
-        return changed;
+        changed
     }
 
     // Start of the word before `at`, mirroring legacy `move_word_left`: skips non-word
@@ -251,7 +251,7 @@ impl ComposerState {
             }
             i = prev;
         }
-        return i;
+        i
     }
 
     // End of the current or next word after `at`, mirroring legacy `move_word_right`.
@@ -300,7 +300,7 @@ impl ComposerState {
             }
             i = self.next_boundary(i);
         }
-        return i;
+        i
     }
 
     // Shifts markers at or after `at` by an insertion of `n` bytes.
@@ -376,7 +376,7 @@ impl ComposerState {
             return false;
         }
         self.remove_range(self.prev_boundary(self.cursor), self.cursor);
-        return true;
+        true
     }
 
     pub fn delete_forward(&mut self) -> bool {
@@ -384,7 +384,7 @@ impl ComposerState {
             return false;
         }
         self.remove_range(self.cursor, self.next_boundary(self.cursor));
-        return true;
+        true
     }
 
     // Ctrl+W / Ctrl+H / Ctrl+Backspace / Alt+Backspace: deletes back to the previous word start.
@@ -395,7 +395,7 @@ impl ComposerState {
         }
         self.remove_range(start, self.cursor);
         self.preferred_column = None;
-        return true;
+        true
     }
 
     // Ctrl+Delete / Alt+Delete / Alt+D: deletes forward to the end of the current or next word.
@@ -406,7 +406,7 @@ impl ComposerState {
         }
         self.remove_range(self.cursor, end);
         self.preferred_column = None;
-        return true;
+        true
     }
 
     // Ctrl+U / Super+Backspace: deletes from the start of the current logical line to the cursor.
@@ -420,7 +420,7 @@ impl ComposerState {
         }
         self.remove_range(start, self.cursor);
         self.preferred_column = None;
-        return true;
+        true
     }
 
     fn next_number(&mut self, kind: AttachmentKind) -> u32 {
@@ -431,7 +431,7 @@ impl ComposerState {
         }
         n := self.next_paste;
         self.next_paste += 1;
-        return n;
+        n
     }
 
     fn insert_token(&mut self, kind: AttachmentKind, data: u8[]) {
@@ -488,7 +488,7 @@ impl ComposerState {
             return false;
         }
         self.remove_range(a, b);
-        return true;
+        true
     }
 
     // The text to send: `[Pasted Text N]` tokens expanded to what was pasted, `[Image N]` tokens
@@ -520,11 +520,11 @@ impl ComposerState {
         self.history_index = None;
         // Undoing past a submission would resurrect a prompt already in the transcript.
         self.undo = ComposerUndo::new();
-        return sent;
+        sent
     }
 
     pub fn take_attachments(&mut self) -> Attachment[] {
-        return self.attachments.replace(Attachment[]);
+        self.attachments.replace(Attachment[])
     }
 
     pub fn clear(&mut self) {
@@ -559,7 +559,7 @@ impl ComposerState {
         }
         idx -= 1;
         self.set_recalled(idx);
-        return true;
+        true
     }
 
     pub fn history_next(&mut self) -> bool {
@@ -576,7 +576,7 @@ impl ComposerState {
             self.cursor = self.text.len();
             self.history_index = None;
         }
-        return true;
+        true
     }
 
     fn set_recalled(&mut self, idx: u64) {
@@ -599,7 +599,7 @@ impl ComposerState {
             markers.push(PasteMarker { start: m.start, end: m.end, attachment: k });
             tokens.push(TokenRef { kind: a.kind, number: a.number });
         }
-        return Snapshot { text: self.text.copy(), cursor: self.cursor, markers: markers, tokens: tokens };
+        Snapshot { text: self.text.copy(), cursor: self.cursor, markers: markers, tokens: tokens }
     }
 
     fn at_baseline(&self) -> bool {
@@ -613,7 +613,7 @@ impl ComposerState {
                 return false;
             }
         }
-        return true;
+        true
     }
 
     // Commits the composer as an undo step when it differs from the last committed state.
@@ -642,7 +642,7 @@ impl ComposerState {
         self.undo.forward.push(current);
         self.undo.coalescing = false;
         self.restore(&previous);
-        return true;
+        true
     }
 
     // Reapplies the latest undone step; an edit since the undo discards the redo branch.
@@ -658,7 +658,7 @@ impl ComposerState {
         self.undo.back.push(current);
         self.undo.coalescing = false;
         self.restore(&next);
-        return true;
+        true
     }
 
     fn restore(&mut self, snap: &Snapshot) {
@@ -693,7 +693,7 @@ impl ComposerState {
 }
 
 fn is_space(b: u8) -> bool {
-    return (b == 32) || (b == 9) || (b == 10) || (b == 13);
+    (b == 32) || (b == 9) || (b == 10) || (b == 13)
 }
 
 // ---- composer undo ----
@@ -716,13 +716,13 @@ impl EditKind {
         if (c < 128) && is_space(c.u8()) {
             return .WordBreak;
         }
-        return .Typing;
+        .Typing
     }
 
     fn continues(self, next: EditKind) -> bool {
-        return ((self == .Typing) && ((next == .Typing) || (next == .WordBreak)))
+        ((self == .Typing) && ((next == .Typing) || (next == .WordBreak)))
             || ((self == .WordBreak) && (next == .WordBreak))
-            || ((self == .Deleting) && (next == .Deleting));
+            || ((self == .Deleting) && (next == .Deleting))
     }
 }
 
@@ -743,7 +743,7 @@ struct Snapshot {
 
 impl Snapshot {
     fn dup(&self) -> Snapshot {
-        return Snapshot { text: self.text.copy(), cursor: self.cursor, markers: self.markers.copy(), tokens: self.tokens.copy() };
+        Snapshot { text: self.text.copy(), cursor: self.cursor, markers: self.markers.copy(), tokens: self.tokens.copy() }
     }
 }
 
@@ -790,7 +790,7 @@ impl ComposerUndo {
                 return Attachment { kind: p.kind, number: p.number, data: p.data.copy() };
             }
         }
-        return Attachment { kind: t.kind, number: t.number, data: u8[] };
+        Attachment { kind: t.kind, number: t.number, data: u8[] }
     }
 
     fn commit(&mut self, snap: Snapshot, kind: EditKind, now_ms: u64) {
@@ -819,7 +819,7 @@ pub struct Picker {
 
 impl Picker {
     pub fn new() -> Picker {
-        return Picker { selected: 0, filter: u8[] };
+        Picker { selected: 0, filter: u8[] }
     }
 }
 
@@ -850,16 +850,16 @@ pub struct OverlayStack {
 
 impl OverlayStack {
     pub fn new() -> OverlayStack {
-        return OverlayStack { items: OverlayModal[] };
+        OverlayStack { items: OverlayModal[] }
     }
     pub fn is_open(&self) -> bool {
-        return self.items.len() != 0;
+        self.items.len() != 0
     }
     pub fn push(&mut self, overlay: OverlayModal) {
         self.items.push(overlay);
     }
     pub fn pop(&mut self) -> OverlayModal {
-        return self.items.pop() ?? OverlayModal::None;
+        self.items.pop() ?? OverlayModal::None
     }
 }
 
@@ -916,13 +916,13 @@ pub enum IconStyle: u8 {
 
 impl IconStyle {
     pub fn dictation(self) -> &'static str {
-        return if self == .NerdFont { "\u{f036c}" } else if self == .Ascii { "mic" } else { "🎤" };
+        if self == .NerdFont { "\u{f036c}" } else if self == .Ascii { "mic" } else { "🎤" }
     }
     pub fn settings(self) -> &'static str {
-        return if self == .NerdFont { "\u{f013}" } else if self == .Ascii { "*" } else { "⚙" };
+        if self == .NerdFont { "\u{f013}" } else if self == .Ascii { "*" } else { "⚙" }
     }
     pub fn search(self) -> &'static str {
-        return if self == .NerdFont { "\u{f002}" } else if self == .Ascii { "/" } else { "⌕" };
+        if self == .NerdFont { "\u{f002}" } else if self == .Ascii { "/" } else { "⌕" }
     }
     // The set's name followed by its microphone, settings and search glyphs, as the icon
     // choices show it.
@@ -933,7 +933,7 @@ impl IconStyle {
         out.append(self.settings());
         out.push(32);
         out.append(self.search());
-        return out;
+        out
     }
 }
 
@@ -971,11 +971,11 @@ pub enum DictationSetupResult {
 }
 
 fn dictation_models() -> u8[][] {
-    return ["parakeet-v2".bytes().copy(), "parakeet-v3".bytes().copy(), "lightweight".bytes().copy()];
+    ["parakeet-v2".bytes().copy(), "parakeet-v3".bytes().copy(), "lightweight".bytes().copy()]
 }
 
 fn dictation_accelerators() -> u8[][] {
-    return ["auto".bytes().copy(), "nvidia".bytes().copy(), "vulkan".bytes().copy()];
+    ["auto".bytes().copy(), "nvidia".bytes().copy(), "vulkan".bytes().copy()]
 }
 
 impl DictationSetup {
@@ -987,7 +987,7 @@ impl DictationSetup {
                 selected = i;
             }
         }
-        return DictationSetup { step: .Model, selected: selected, model: u8[], accelerator: u8[], record: record, gpu: gpu, icons: icons };
+        DictationSetup { step: .Model, selected: selected, model: u8[], accelerator: u8[], record: record, gpu: gpu, icons: icons }
     }
 
     pub fn title(&self) -> &'static str {
@@ -1082,7 +1082,7 @@ impl DictationSetup {
             },
             _ => {}
         }
-        return .Pending;
+        .Pending
     }
 }
 
@@ -1097,7 +1097,7 @@ pub struct Rect {
 
 impl Rect {
     pub fn contains(&self, x: u16, y: u16) -> bool {
-        return (x >= self.x) && (y >= self.y) && (x.u64() < self.x.u64() + self.w.u64()) && (y.u64() < self.y.u64() + self.h.u64());
+        (x >= self.x) && (y >= self.y) && (x.u64() < self.x.u64() + self.w.u64()) && (y.u64() < self.y.u64() + self.h.u64())
     }
 }
 
@@ -1121,14 +1121,14 @@ pub struct ViewportState {
 
 impl ViewportState {
     pub fn new(cols: u16, rows: u16) -> ViewportState {
-        return ViewportState { cols: cols, rows: rows, scroll: 0, follow_tail: true, content_lines: 0, selection: None, hit_map: HitRegion[] };
+        ViewportState { cols: cols, rows: rows, scroll: 0, follow_tail: true, content_lines: 0, selection: None, hit_map: HitRegion[] }
     }
 
     pub fn max_scroll(&self) -> u64 {
         if self.content_lines <= self.rows.u64() {
             return 0;
         }
-        return self.content_lines - self.rows.u64();
+        self.content_lines - self.rows.u64()
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) -> bool {
@@ -1138,7 +1138,7 @@ impl ViewportState {
         self.cols = cols;
         self.rows = rows;
         self.scroll = self.scroll.min(self.max_scroll());
-        return true;
+        true
     }
 
     // New content height. Following the tail keeps the bottom in view; scrolled up keeps the
@@ -1152,7 +1152,7 @@ impl ViewportState {
         }
         self.content_lines = lines;
         self.scroll = self.scroll.min(self.max_scroll());
-        return true;
+        true
     }
 
     // New content height after prepending older history at the top: keeps `scroll` (distance from
@@ -1163,7 +1163,7 @@ impl ViewportState {
         }
         self.content_lines = lines;
         self.scroll = self.scroll.min(self.max_scroll());
-        return true;
+        true
     }
 
     pub fn scroll_up(&mut self, lines: u64) -> bool {
@@ -1173,7 +1173,7 @@ impl ViewportState {
         }
         self.scroll = to;
         self.follow_tail = false;
-        return true;
+        true
     }
 
     // Down to 0 resumes following the tail.
@@ -1187,12 +1187,12 @@ impl ViewportState {
         if self.scroll == 0 {
             self.follow_tail = true;
         }
-        return before != self.scroll;
+        before != self.scroll
     }
 
     // Index of the first content line on screen.
     pub fn first_visible_line(&self) -> u64 {
-        return self.max_scroll() - self.scroll.min(self.max_scroll());
+        self.max_scroll() - self.scroll.min(self.max_scroll())
     }
 
     pub fn begin_hits(&mut self) {
@@ -1211,7 +1211,7 @@ impl ViewportState {
                 return self.hit_map[i].target;
             }
         }
-        return .None;
+        .None
     }
 }
 
@@ -1229,16 +1229,16 @@ pub struct StreamPulse {
 
 impl StreamPulse {
     pub fn idle() -> StreamPulse {
-        return StreamPulse { streaming: false, warming: false, frame: 0 };
+        StreamPulse { streaming: false, warming: false, frame: 0 }
     }
     pub fn is_active(&self) -> bool {
-        return self.streaming || self.warming;
+        self.streaming || self.warming
     }
     pub fn glyph(&self) -> u32 {
-        return SPINNER[self.frame.u64()];
+        SPINNER[self.frame.u64()]
     }
     fn phase(unix_ms: u64) -> u8 {
-        return ((unix_ms / SPINNER_FRAME_MS) % 8).u8();
+        ((unix_ms / SPINNER_FRAME_MS) % 8).u8()
     }
     // Advances the glyph for the focused session or a working background child.
     pub fn tick(&mut self, unix_ms: u64, child_working: bool) -> bool {
@@ -1250,7 +1250,7 @@ impl StreamPulse {
             return false;
         }
         self.frame = phase;
-        return true;
+        true
     }
     // A missed frame is due now; None while neither the session nor its children are working.
     pub fn next_wake_ms(&self, unix_ms: u64, child_working: bool) -> u64? {
@@ -1260,7 +1260,7 @@ impl StreamPulse {
         if self.frame != StreamPulse::phase(unix_ms) {
             return Some(unix_ms);
         }
-        return Some((unix_ms / SPINNER_FRAME_MS + 1) * SPINNER_FRAME_MS);
+        Some((unix_ms / SPINNER_FRAME_MS + 1) * SPINNER_FRAME_MS)
     }
 }
 
@@ -1321,7 +1321,7 @@ impl TuiState {
         self.composer_sel.clear();
         self.composer.insert_dictation(text, now_ms);
         self.dirty.mark(DIRTY_COMPOSER | DIRTY_CURSOR);
-        return "Dictation added to composer";
+        "Dictation added to composer"
     }
 
     pub fn scroll_up(&mut self, lines: u64) {
@@ -1396,7 +1396,7 @@ impl TuiState {
         }
         self.overlays.pop();
         self.dirty.mark(DIRTY_FULL_REDRAW);
-        return true;
+        true
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {

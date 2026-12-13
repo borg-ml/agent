@@ -1020,7 +1020,7 @@ impl DurableStore {
         if rc != ffi_store::BORG_OK {
             return store_error("upsert_device", rc);
         }
-        return ();
+        ()
     }
 
     pub fn get_device(&self, device_id: &str) -> BorgError!Device {
@@ -1094,7 +1094,7 @@ impl DurableStore {
         if rc != ffi_store::BORG_OK {
             return store_error("revoke_device", rc);
         }
-        return ();
+        ()
     }
 
     // ---- Asynchronous FTS5 search
@@ -1108,7 +1108,7 @@ impl DurableStore {
         if rc != ffi_store::BORG_OK {
             return store_error("search_wait", rc);
         }
-        return ();
+        ()
     }
 
     // Up to `limit` hits for an FTS5 MATCH query, best (lowest bm25) first.

@@ -18,7 +18,7 @@ use ffi_media;
 // ---- small text helpers ----
 
 fn sp(text: &[u8], style: tui_term::Style) -> tui_markdown::StyledSpan {
-    return tui_markdown::StyledSpan { text: text.copy(), style: style, link: 0 };
+    tui_markdown::StyledSpan { text: text.copy(), style: style, link: 0 }
 }
 
 fn copy_line(l: &tui_markdown::StyledLine) -> tui_markdown::StyledLine {
@@ -26,17 +26,17 @@ fn copy_line(l: &tui_markdown::StyledLine) -> tui_markdown::StyledLine {
     for s in &l.spans {
         spans.push(tui_markdown::StyledSpan { text: s.text.copy(), style: s.style, link: s.link });
     }
-    return tui_markdown::StyledLine { spans: spans, fill: l.fill };
+    tui_markdown::StyledLine { spans: spans, fill: l.fill }
 }
 
 fn st(fg: tui_term::Color, bg: tui_term::Color, attrs: u16) -> tui_term::Style {
-    return tui_term::Style { fg: fg, bg: bg, attrs: attrs };
+    tui_term::Style { fg: fg, bg: bg, attrs: attrs }
 }
 
 fn dec(n: u64) -> u8[] {
     mut out := u8[];
     tui_term::push_dec(&mut out, n);
-    return out;
+    out
 }
 
 fn dec2(n: u64) -> u8[] {
@@ -45,18 +45,18 @@ fn dec2(n: u64) -> u8[] {
         out.push(48);
     }
     tui_term::push_dec(&mut out, n);
-    return out;
+    out
 }
 
 fn spaces(n: u64) -> u8[] {
-    return u8[32; n];
+    u8[32; n]
 }
 
 fn sub(a: u64, b: u64) -> u64 {
     if a > b {
         return a - b;
     }
-    return 0;
+    0
 }
 
 // `s` cut to at most `w` cells, ending in `…` when it was cut.
@@ -84,7 +84,7 @@ fn fit_width(s: &[u8], w: u64) -> u8[] {
         i += d.len;
     }
     out.append("…");
-    return out;
+    out
 }
 
 // `s` padded with spaces (or cut) to exactly `w` cells.
@@ -94,7 +94,7 @@ pub fn pad_to(s: &[u8], w: u64) -> u8[] {
     if tw < w {
         out.append(&spaces(w - tw));
     }
-    return out;
+    out
 }
 
 fn first_line(s: &[u8]) -> u8[] {
@@ -111,7 +111,7 @@ pub fn hex(bytes: &[u8]) -> u8[] {
         out.push(digits[(b >> 4).u64()]);
         out.push(digits[(b & 15).u64()]);
     }
-    return out;
+    out
 }
 
 // `HH:MM` (UTC) of a unix-ms timestamp.
@@ -120,7 +120,7 @@ pub fn fmt_hhmm(unix_ms: u64) -> u8[] {
     mut out := dec2((secs / 3600) % 24);
     out.push(58);
     out.append(&dec2((secs / 60) % 60));
-    return out;
+    out
 }
 
 // ---- view model ----
@@ -229,7 +229,7 @@ impl Item {
     pub fn message(kind: ItemKind, block_id: u64, text: &[u8]) -> Item {
         mut it := Item::new(kind, block_id);
         it.set_text(text);
-        return it;
+        it
     }
 
     pub fn tool(block_id: u64, name: &[u8], summary: &[u8], status: u16) -> Item {
@@ -237,7 +237,7 @@ impl Item {
         it.label = name.copy();
         it.text = summary.copy();
         it.status = status;
-        return it;
+        it
     }
 
     pub fn touch(&mut self) {
@@ -262,7 +262,7 @@ impl Item {
         if self.kind == .Compaction {
             return (self.status == tui_render::COMPACT_RUNNING) && self.streaming;
         }
-        return (self.kind == .Thinking) && self.streaming;
+        (self.kind == .Thinking) && self.streaming
     }
 }
 
@@ -314,15 +314,15 @@ impl TeamRow {
     }
 
     pub fn is_active(&self) -> bool {
-        return self.is_waiting() || (self.state == TURN_RUNNING) || (self.state == TURN_QUEUED) || (self.summary == "starting") || (self.summary == "running");
+        self.is_waiting() || (self.state == TURN_RUNNING) || (self.state == TURN_QUEUED) || (self.summary == "starting") || (self.summary == "running")
     }
 
     pub fn is_working(&self) -> bool {
-        return !self.is_waiting() && ((self.state == TURN_RUNNING) || (self.state == TURN_QUEUED) || (self.summary == "starting") || (self.summary == "running"));
+        !self.is_waiting() && ((self.state == TURN_RUNNING) || (self.state == TURN_QUEUED) || (self.summary == "starting") || (self.summary == "running"))
     }
 
     pub fn is_waiting(&self) -> bool {
-        return self.waiting || (self.state == TURN_AWAITING_INPUT) || (self.state == TURN_AWAITING_APPROVAL) || (self.summary == "waiting") || (self.summary == "parked_on_watchers") || (self.summary == "awaiting_approval");
+        self.waiting || (self.state == TURN_AWAITING_INPUT) || (self.state == TURN_AWAITING_APPROVAL) || (self.summary == "waiting") || (self.summary == "parked_on_watchers") || (self.summary == "awaiting_approval")
     }
 }
 
@@ -387,7 +387,7 @@ pub struct PairingView {
 
 impl PairingView {
     pub fn empty() -> PairingView {
-        return PairingView { ok: false, host_label: u8[], host_id: u8[], relay_url: u8[], lan_hint: u8[], tailscale_hint: u8[], expires_ms: 0, status: u8[] };
+        PairingView { ok: false, host_label: u8[], host_id: u8[], relay_url: u8[], lan_hint: u8[], tailscale_hint: u8[], expires_ms: 0, status: u8[] }
     }
 }
 
@@ -420,7 +420,7 @@ pub fn turn_state_name(s: u16) -> &'static str {
     } else if s == TURN_CANCELLED {
         return "cancelled";
     }
-    return "idle";
+    "idle"
 }
 
 // Where an image tile was laid out this frame, for the app to place with a graphics protocol.
@@ -762,7 +762,7 @@ impl Model {
         if (self.ultrathink.len() == 0) || !self.settings.values.animations {
             return None;
         }
-        return Some((now_ms / SHIMMER_FRAME_MS + 1) * SHIMMER_FRAME_MS);
+        Some((now_ms / SHIMMER_FRAME_MS + 1) * SHIMMER_FRAME_MS)
     }
 
     pub fn find_block(&self, block_id: u64) -> u64? {
@@ -773,7 +773,7 @@ impl Model {
                 return Some(i);
             }
         }
-        return None;
+        None
     }
 
     // The item behind rendered entry `entry`, if any.
@@ -781,7 +781,7 @@ impl Model {
         if entry < self.entry_items.len() {
             return Some(self.entry_items[entry]);
         }
-        return None;
+        None
     }
 
     pub fn picker_kind(&self) -> tui_chrome::PickerKind? {
@@ -807,13 +807,13 @@ pub fn chrome_icons(icons: tui_state::IconStyle) -> tui_chrome::IconStyle {
     if icons == .Ascii {
         return .Ascii;
     }
-    return .Unicode;
+    .Unicode
 }
 
 // The `tui_chrome::PillKind` behind a `HoverTarget::StatusItem` code.
 pub fn pill_kind(code: u8) -> tui_chrome::PillKind {
     kinds := tui_chrome::PillKind[.Status, .Model, .Effort, .Fast, .Access, .Agents, .Goal, .Plan, .Context, .Billing, .Watches, .Cwd, .Git, .Settings, .Resume, .BackToDirector, .JumpToBottom, .KeyHints, .Shells, .GitCommit, .GitPush, .GitPull];
-    return kinds[code.u64().min(kinds.len() - 1)];
+    kinds[code.u64().min(kinds.len() - 1)]
 }
 
 fn hovered_pill(s: &tui_state::TuiState) -> tui_chrome::PillKind? {
@@ -826,7 +826,7 @@ fn hovered_pill(s: &tui_state::TuiState) -> tui_chrome::PillKind? {
 // ---- transcript entries (Model.items -> tui_render) ----
 
 fn looks_like_diff(s: &[u8]) -> bool {
-    return s.starts_with("diff ") || s.starts_with("@@") || (s.starts_with("--- ") && s.find("\n+++ ").is_some()) || s.starts_with("*** Begin Patch");
+    s.starts_with("diff ") || s.starts_with("@@") || (s.starts_with("--- ") && s.find("\n+++ ").is_some()) || s.starts_with("*** Begin Patch")
 }
 
 fn ext_of(path: &[u8]) -> u8[] {
@@ -841,7 +841,7 @@ fn ext_of(path: &[u8]) -> u8[] {
     if dot + 1 >= path.len() {
         return u8[];
     }
-    return path[dot + 1..path.len()].to_lower();
+    path[dot + 1..path.len()].to_lower()
 }
 
 // `HH:MM` of a unix-ms timestamp in the host's offset; empty for an unknown time.
@@ -851,7 +851,7 @@ fn time_label(m: &Model, at_ms: u64) -> u8[] {
     }
     off := m.settings.values.utc_offset_s;
     t := if off >= 0 { at_ms + off.u64() * 1000 } else { sub(at_ms, (0 - off).u64() * 1000) };
-    return fmt_hhmm(t);
+    fmt_hhmm(t)
 }
 
 // A tool call as OG draws it: diffs (a diff hunk, or a call whose input or output is one), shell
@@ -891,15 +891,15 @@ fn json_str_field(src: &[u8], key: &[u8]) -> u8[] {
         out.push(b);
         i += 1;
     }
-    return out;
+    out
 }
 
 fn is_image_path_bytes(path: &[u8]) -> bool {
     low := path.trim().to_lower();
-    return low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".webp")
+    low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".webp")
         || low.ends_with(".gif") || low.ends_with(".bmp") || low.ends_with(".tga") || low.ends_with(".exr")
         || low.ends_with(".hdr") || low.ends_with(".ico") || low.ends_with(".svg") || low.ends_with(".avif")
-        || low.ends_with(".tif") || low.ends_with(".tiff");
+        || low.ends_with(".tif") || low.ends_with(".tiff")
 }
 
 fn strip_borg_mcp_prefix(raw: &[u8]) -> u8[] {
@@ -907,7 +907,7 @@ fn strip_borg_mcp_prefix(raw: &[u8]) -> u8[] {
     if low.starts_with("mcp__borg_agent__") && (raw.len() > 17) {
         return raw[17..raw.len()].copy();
     }
-    return raw.copy();
+    raw.copy()
 }
 
 fn human_tool_name(raw: &[u8]) -> u8[] {
@@ -1012,7 +1012,7 @@ fn path_without_range(s: &[u8]) -> &[u8] {
             break;
         }
     }
-    return head;
+    head
 }
 
 fn strip_redundant_detail_prefix<a>(human_name: &[u8], text: &a [u8]) -> &a [u8] {
@@ -1032,7 +1032,7 @@ fn strip_redundant_detail_prefix<a>(human_name: &[u8], text: &a [u8]) -> &a [u8]
             t = t[9..t.len() - 1].trim();
         }
     }
-    return t;
+    t
 }
 
 fn human_tool_detail(raw_name: &[u8], human_name: &[u8], text: &[u8]) -> u8[] {
@@ -1066,7 +1066,7 @@ fn human_tool_detail(raw_name: &[u8], human_name: &[u8], text: &[u8]) -> u8[] {
             }
         }
     }
-    return first_line(strip_redundant_detail_prefix(human_name, clean));
+    first_line(strip_redundant_detail_prefix(human_name, clean))
 }
 
 // OG OperationKind: subagent-management calls are delegations (pink), watches pink, peers violet.
@@ -1096,7 +1096,7 @@ fn looks_like_code_snippet(s: &[u8]) -> bool {
             return true;
         }
     }
-    return false;
+    false
 }
 
 fn extract_call_first_str(code: &[u8], needle: &[u8]) -> u8[] {
@@ -1140,7 +1140,7 @@ fn extract_call_first_str(code: &[u8], needle: &[u8]) -> u8[] {
         out.push(b);
         k += 1;
     }
-    return u8[];
+    u8[]
 }
 
 fn summarize_codemode_code(code: &[u8]) -> (u8[], u8[]) {
@@ -1204,7 +1204,7 @@ fn summarize_codemode_code(code: &[u8]) -> (u8[], u8[]) {
         }
         pos = end + 1;
     }
-    return (u8[], u8[]);
+    (u8[], u8[])
 }
 
 fn extract_borg_exec_cmd(code: &[u8]) -> u8[] {
@@ -1246,7 +1246,7 @@ fn extract_borg_exec_cmd(code: &[u8]) -> u8[] {
         out.push(b);
         k += 1;
     }
-    return u8[];
+    u8[]
 }
 
 fn tool_view(it: &Item) -> tui_render::ToolCallView {
@@ -1415,7 +1415,7 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
         v.ended_ms = if it.at_ms != 0 { it.at_ms + it.elapsed_ms } else { 1 };
     }
     v.expanded = it.expanded;
-    return v;
+    v
 }
 
 // The cells an image item's tile takes at transcript width `width` (unknown sizes draw at 320×200).
@@ -1424,27 +1424,27 @@ fn image_fit(it: &Item, width: u64, cell_w: u32, cell_h: u32) -> CellsFit {
     ih := if it.img_h != 0 { it.img_h } else { 200 };
     cw := if cell_w != 0 { cell_w } else { 10 };
     ch := if cell_h != 0 { cell_h } else { 20 };
-    return image_cells_px(iw, ih, sub(width, 4).max(1).u32(), 24, cw, ch);
+    image_cells_px(iw, ih, sub(width, 4).max(1).u32(), 24, cw, ch)
 }
 
 // Transcript entries formatted for `/export`.
 pub fn export_entries(m: &Model, width: u64) -> tui_render::RenderEntry[] {
     mut items := u64[];
-    return build_entries(m, width.max(20), &mut items);
+    build_entries(m, width.max(20), &mut items)
 }
 
 // `send_user_message` calls are drawn as their message, not as a call.
 fn is_user_message_call(it: &Item) -> bool {
-    return (it.label == "send_user_message") || (it.label == "mcp__borg_agent__send_user_message");
+    (it.label == "send_user_message") || (it.label == "mcp__borg_agent__send_user_message")
 }
 
 fn can_show_responding(m: &Model) -> bool {
-    return m.turn_active && (m.status_label != "waiting") && (m.status_label != "approval");
+    m.turn_active && (m.status_label != "waiting") && (m.status_label != "approval")
 }
 
 fn is_operation_item(it: &Item) -> bool {
-    return (it.kind == .Tool) || (it.kind == .Diff) || (it.kind == .Thinking)
-        || (it.kind == .AgentMsg) || (it.kind == .PeerMsg);
+    (it.kind == .Tool) || (it.kind == .Diff) || (it.kind == .Thinking)
+        || (it.kind == .AgentMsg) || (it.kind == .PeerMsg)
 }
 
 fn item_kind_tag(k: ItemKind) -> u64 {
@@ -1468,7 +1468,7 @@ fn item_kind_tag(k: ItemKind) -> u64 {
 
 // Prompt uploads are committed as adjacent ImageRefs with the daemon's stock alt text.
 fn is_message_attachment(it: &Item) -> bool {
-    return (it.kind == .Image) && (it.text == "attached image");
+    (it.kind == .Image) && (it.text == "attached image")
 }
 
 fn build_entry_for_item(m: &Model, i: u64, last_call: u64, width: u64) -> tui_render::RenderEntry {
@@ -1547,7 +1547,7 @@ fn build_entry_for_item(m: &Model, i: u64, last_call: u64, width: u64) -> tui_re
         e.status = image_fit(it, width, m.img_cell_w, m.img_cell_h).rows.u16();
     }
     e.time = time_label(m, it.at_ms);
-    return e;
+    e
 }
 
 // The render entries of the transcript (checkpoints are not drawn), with the item behind each.
@@ -1568,7 +1568,7 @@ fn build_entries(m: &Model, width: u64, items: &mut u64[]) -> tui_render::Render
         out.push(build_entry_for_item(m, i, last_call, width));
         items.push(i);
     }
-    return out;
+    out
 }
 
 // Body rows of a run header in the selection map: far past any call row of the same entry, so a
@@ -1611,11 +1611,11 @@ fn selection_ranges(t: &tui_render::RenderedTranscript) -> tui_select::Selection
         out.push(tui_select::SelectionRowRange::nested_entry(h.start_entry, h.header_row, h.header_row + 1, RUN_HEADER_BODY));
         next_run += 1;
     }
-    return out;
+    out
 }
 
 fn mix(h: u64, v: u64) -> u64 {
-    return (h ^ v).wrap_mul(1099511628211);
+    (h ^ v).wrap_mul(1099511628211)
 }
 
 fn mix_bytes(h0: u64, s: &[u8]) -> u64 {
@@ -1623,16 +1623,16 @@ fn mix_bytes(h0: u64, s: &[u8]) -> u64 {
     for b in s {
         h = mix(h, b.u64());
     }
-    return h;
+    h
 }
 
 fn flag(b: bool) -> u64 {
-    return if b { 1 } else { 2 };
+    if b { 1 } else { 2 }
 }
 
 // Rows of an expanded run's nested viewport: a quarter of the transcript, within 3..15.
 pub fn run_viewport_h(m: &Model) -> u64 {
-    return (m.layout.transcript_h.u64() / 4).max(tui_render::RUN_VIEWPORT_MIN).min(tui_render::RUN_VIEWPORT_MAX);
+    (m.layout.transcript_h.u64() / 4).max(tui_render::RUN_VIEWPORT_MIN).min(tui_render::RUN_VIEWPORT_MAX)
 }
 
 struct SegPlan {
@@ -1656,7 +1656,7 @@ fn find_old_segment(old_segs: &RenderSegCache[], first_block_id: u64, key: u64, 
             return Some(k);
         }
     }
-    return None;
+    None
 }
 
 fn render_plan_segment(m: &Model, dst: &mut tui_render::RenderedTranscript, next_link: &mut u32, p: &SegPlan, items: &u64[], last_call: u64, width: u64, rvh: u64) -> tui_render::SegmentSpan {
@@ -1676,7 +1676,7 @@ fn render_plan_segment(m: &Model, dst: &mut tui_render::RenderedTranscript, next
     for ag in &p.action_groups {
         opts.action_groups.push(tui_render::ActionGroupView { start: ag.start, expanded: ag.expanded });
     }
-    return tui_render::append_segment(dst, next_link, &seg_entries, p.seg_start, &opts);
+    tui_render::append_segment(dst, next_link, &seg_entries, p.seg_start, &opts)
 }
 
 fn rebuild_transcript_indices(m: &mut Model) {
@@ -1711,7 +1711,7 @@ fn rebuild_transcript_indices(m: &mut Model) {
 // on streaming/tail updates and splices cached segments on middle edits or history prepends.
 fn is_codemode_label(raw: &[u8]) -> bool {
     norm := strip_borg_mcp_prefix(raw).to_lower();
-    return (norm == "runtime_exec") || (norm == "python");
+    (norm == "runtime_exec") || (norm == "python")
 }
 
 pub fn resolve_focused_tool(m: &Model) -> u64? {
@@ -1730,7 +1730,7 @@ pub fn resolve_focused_tool(m: &Model) -> u64? {
         },
         None => {}
     }
-    return None;
+    None
 }
 
 pub fn ensure_rendered(m: &mut Model) -> bool {
@@ -2019,7 +2019,7 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
     m.entry_running = flags;
     rebuild_transcript_indices(m);
     m.render_key = h;
-    return true;
+    true
 }
 
 // Whether transcript row `row` is the header of something running (it pulses).
@@ -2029,7 +2029,7 @@ fn running_header(m: &Model, row: u64) -> bool {
             return true;
         }
     }
-    return false;
+    false
 }
 
 // ---- drawing primitives ----
@@ -2055,7 +2055,7 @@ fn draw_line_clip(grid: &mut tui_term::CellGrid, x: u16, y: u16, fill_w: u16, cl
 }
 
 fn put(grid: &mut tui_term::CellGrid, x: u16, y: u16, max_x: u16, text: &[u8], style: tui_term::Style) -> u16 {
-    return grid.put_text(x, y, max_x, text, style);
+    grid.put_text(x, y, max_x, text, style)
 }
 
 // Draws spans from `x`; returns the column after them.
@@ -2064,7 +2064,7 @@ fn put_spans(grid: &mut tui_term::CellGrid, x: u16, y: u16, max_x: u16, spans: &
     for s in spans {
         cx = grid.put_text(cx, y, max_x, &s.text, s.style);
     }
-    return cx;
+    cx
 }
 
 fn spans_width(spans: &tui_markdown::StyledSpan[]) -> u64 {
@@ -2072,7 +2072,7 @@ fn spans_width(spans: &tui_markdown::StyledSpan[]) -> u64 {
     for s in spans {
         w += tui_term::text_width(&s.text);
     }
-    return w;
+    w
 }
 
 // Paints `bg` under the cells of row `y` in `[x, x + w)` that have no background of their own.
@@ -2109,7 +2109,7 @@ pub fn row_text(grid: &tui_term::CellGrid, y: u16) -> u8[] {
         }
         tui_term::push_utf8(&mut out, c.codepoint);
     }
-    return out;
+    out
 }
 
 fn draw_box(grid: &mut tui_term::CellGrid, r: tui_state::Rect, title: &[u8], title_style: tui_term::Style) {
@@ -2142,7 +2142,7 @@ fn draw_box(grid: &mut tui_term::CellGrid, r: tui_state::Rect, title: &[u8], tit
 fn centered(cols: u16, rows: u16, w: u16, h: u16) -> tui_state::Rect {
     ww := w.min(cols);
     hh := h.min(rows);
-    return tui_state::Rect { x: (cols - ww) / 2, y: (rows - hh) / 2, w: ww, h: hh };
+    tui_state::Rect { x: (cols - ww) / 2, y: (rows - hh) / 2, w: ww, h: hh }
 }
 
 // ---- layout ----
@@ -2255,18 +2255,18 @@ pub fn composer_layout(text: &[u8], cursor: u64, w: u64) -> ComposerLayout {
             ccol = tui_term::text_width(text[rs..cur.min(re)]);
         }
     }
-    return ComposerLayout { lines: lines, starts: starts, cursor_row: crow, cursor_col: ccol };
+    ComposerLayout { lines: lines, starts: starts, cursor_row: crow, cursor_col: ccol }
 }
 
 // Text columns of the chat composer: the prompt marker and a column of air on the left, the
 // microphone button on the right (OG `composer_text_width`).
 fn composer_text_w(w: u64) -> u64 {
-    return sub(w, 4 + DICTATION_COLS.u64()).max(1);
+    sub(w, 4 + DICTATION_COLS.u64()).max(1)
 }
 
 // The launch composer also has its accent rail.
 fn launch_text_w(w: u64) -> u64 {
-    return sub(w, 5 + DICTATION_COLS.u64()).max(1);
+    sub(w, 5 + DICTATION_COLS.u64()).max(1)
 }
 
 // OG geometry. Launch (an empty transcript): a 7-row hero, the composer, a blank row and the hint
@@ -2290,7 +2290,7 @@ fn composer_content_lines_cached(m: &mut Model, text: &[u8], cursor: u64, w: u64
         return 1;
     }
     ensure_composer_layout(m, text, cursor, w);
-    return m.composer_cache.lines.len().max(m.composer_cache.cursor_row + 1).max(1).min(max_lines);
+    m.composer_cache.lines.len().max(m.composer_cache.cursor_row + 1).max(1).min(max_lines)
 }
 
 fn pending_row_display(p: &PendingPromptRow) -> u8[] {
@@ -2303,7 +2303,7 @@ fn pending_row_display(p: &PendingPromptRow) -> u8[] {
         tui_term::push_dec(&mut out, p.image_count);
         out.append(if p.image_count == 1 { " image]" } else { " images]" });
     }
-    return out;
+    out
 }
 
 fn pending_input_height(prompts: &PendingPromptRow[], panel_w: u64, expanded: bool) -> u64 {
@@ -2324,7 +2324,7 @@ fn pending_input_height(prompts: &PendingPromptRow[], panel_w: u64, expanded: bo
         lines += 1;
     }
     // 1 title row + wrapped rows + 1 blank separator row above the status bar.
-    return lines + 2;
+    lines + 2
 }
 
 fn pending_input_title(count: u64, expanded: bool, panel_w: u64) -> u8[] {
@@ -2350,7 +2350,7 @@ fn pending_input_title(count: u64, expanded: bool, panel_w: u64) -> u8[] {
     short.push(32);
     tui_term::push_dec(&mut short, count);
     short.push(32);
-    return short;
+    short
 }
 
 fn compute_layout(cols: u16, rows: u16, s: &tui_state::TuiState, m: &mut Model) -> Layout {
@@ -2406,7 +2406,7 @@ pub fn composer_text_rect(lay: Layout) -> tui_state::Rect {
     if lay.launch {
         return tui_state::Rect { x: lay.composer_x + 4, y: lay.composer_y, w: launch_text_w(lay.composer_w.u64()).u16(), h: lay.composer_h.max(2) - 1 };
     }
-    return tui_state::Rect { x: lay.composer_x + PROMPT_COLS, y: lay.composer_y + 1, w: composer_text_w(lay.composer_w.u64()).u16(), h: lay.composer_h.max(3) - 2 };
+    tui_state::Rect { x: lay.composer_x + PROMPT_COLS, y: lay.composer_y + 1, w: composer_text_w(lay.composer_w.u64()).u16(), h: lay.composer_h.max(3) - 2 }
 }
 
 // The microphone button: the right end of the composer's first text row (the launch composer's
@@ -2416,7 +2416,7 @@ pub fn dictation_button(lay: Layout) -> tui_state::Rect? {
         return None;
     }
     y := if lay.launch { lay.composer_y } else { lay.composer_y + 1 };
-    return Some(tui_state::Rect { x: lay.composer_x + lay.composer_w - DICTATION_COLS, y: y, w: DICTATION_COLS, h: 1 });
+    Some(tui_state::Rect { x: lay.composer_x + lay.composer_w - DICTATION_COLS, y: y, w: DICTATION_COLS, h: 1 })
 }
 
 // ---- transcript ----
@@ -2440,7 +2440,7 @@ fn scrollbar_geometry(x: u16, track_y: u16, track_h: u16, content: u64, max_scro
     thumb_h := (t * t / content).max(6).min(t);
     room := t - thumb_h;
     off := if max_scroll == 0 { 0 } else { (first_visible.min(max_scroll) * room + max_scroll / 2) / max_scroll };
-    return Scrollbar { x: x, track_y: track_y, track_h: track_h, thumb_y: track_y + off.u16(), thumb_h: thumb_h.u16(), visible: true };
+    Scrollbar { x: x, track_y: track_y, track_h: track_h, thumb_y: track_y + off.u16(), thumb_h: thumb_h.u16(), visible: true }
 }
 
 // The scroll (lines up from the tail) that puts the thumb's top at `pointer_y - grab`.
@@ -2452,7 +2452,7 @@ pub fn scroll_for_thumb(sb: &Scrollbar, grab: u16, pointer_y: u16, max_scroll: u
     top := pointer_y.u64().max(sb.track_y.u64() + grab.u64()) - grab.u64();
     off := (top - sb.track_y.u64()).min(room);
     first := (off * max_scroll + room / 2) / room;
-    return max_scroll - first.min(max_scroll);
+    max_scroll - first.min(max_scroll)
 }
 
 fn draw_transcript(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state::TuiState) {
@@ -2696,11 +2696,11 @@ pub fn access_label(access: u64) -> &'static str {
     if access == 2 {
         return "manual approvals";
     }
-    return "";
+    ""
 }
 
 fn jump_visible(s: &tui_state::TuiState) -> bool {
-    return !s.viewport.follow_tail && (s.viewport.scroll > 0);
+    !s.viewport.follow_tail && (s.viewport.scroll > 0)
 }
 
 // The provider serving the active model, inferred from the model name when none is reported.
@@ -2738,7 +2738,7 @@ fn active_provider(m: &Model, model: &[u8]) -> u8[] {
             prov = "mistral-vibe".bytes().copy();
         }
     }
-    return prov;
+    prov
 }
 
 fn provider_lane(prov: &[u8]) -> u64 {
@@ -2767,13 +2767,13 @@ fn provider_lane(prov: &[u8]) -> u64 {
     } else if (prov == "mistral-vibe") || (prov == "mistral") {
         return tui_settings::LANE_MISTRAL_VIBE;
     }
-    return tui_settings::NONE;
+    tui_settings::NONE
 }
 
 // The settings lane of the active model; `tui_settings::NONE` for custom providers.
 pub fn active_lane(m: &Model) -> u64 {
     model := if m.header.model.len() != 0 { m.header.model.copy() } else { m.settings.values.model.copy() };
-    return provider_lane(&active_provider(m, &model));
+    provider_lane(&active_provider(m, &model))
 }
 
 // What the status line, the footer and the launch bar show.
@@ -2811,7 +2811,7 @@ fn billing_for_active(m: &Model, model: &[u8]) -> u8[] {
             }
         }
     }
-    return u8[];
+    u8[]
 }
 
 pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInput {
@@ -2946,7 +2946,7 @@ pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInp
     i.git_committing = m.git_committing;
     i.git_pushing = m.git_pushing;
     i.git_pulling = m.git_pulling;
-    return i;
+    i
 }
 
 fn push_pill_hits(m: &Model, s: &mut tui_state::TuiState) {
@@ -3074,7 +3074,7 @@ fn draw_footer_row(grid: &mut tui_term::CellGrid, m: &mut Model, input: &tui_chr
 }
 
 fn state_rect(r: tui_chrome::Rect) -> tui_state::Rect {
-    return tui_state::Rect { x: r.x, y: r.y, w: r.w, h: r.h };
+    tui_state::Rect { x: r.x, y: r.y, w: r.w, h: r.h }
 }
 
 fn plan_tooltip_row_for(step: &PlanEntry) -> tui_chrome::StyledTooltipRow {
@@ -3103,7 +3103,7 @@ fn plan_tooltip_row_for(step: &PlanEntry) -> tui_chrome::StyledTooltipRow {
         attrs = tui_term::ATTR_BOLD;
     }
     line.append(&step.text);
-    return tui_chrome::StyledTooltipRow { text: line, fg: fg, attrs: attrs };
+    tui_chrome::StyledTooltipRow { text: line, fg: fg, attrs: attrs }
 }
 
 fn plan_tooltip_rows(m: &Model) -> tui_chrome::StyledTooltipRow[] {
@@ -3154,7 +3154,7 @@ fn plan_tooltip_rows(m: &Model) -> tui_chrome::StyledTooltipRow[] {
     } else if m.todo_status_expanded && (ordered.len() > 6) {
         out.push(tui_chrome::StyledTooltipRow { text: "    − click to collapse".bytes().copy(), fg: tui_term::DARK_GRAY, attrs: 0 });
     }
-    return out;
+    out
 }
 
 // The hovered pill's tooltip (the launch buttons have none), or a hovered link's URL.
@@ -3212,7 +3212,7 @@ fn draw_tooltip(grid: &mut tui_term::CellGrid, m: &Model, s: &tui_state::TuiStat
             return state_rect(tui_chrome::draw_hover_tooltip(grid, p.x, p.y, &p.tooltip, gc, gr));
         }
     }
-    return empty;
+    empty
 }
 
 // ---- composer ----
@@ -3305,7 +3305,7 @@ fn draw_composer_text(grid: &mut tui_term::CellGrid, m: &mut Model, s: &tui_stat
         cy := cl.cursor_row - first;
         grid.next.cursor = tui_term::CursorState { x: (tr.x.u64() + cl.cursor_col).min(max_x.u64().max(1) - 1).u16(), y: tr.y + cy.min(rows - 1).u16(), visible: true };
     }
-    return first;
+    first
 }
 
 // The chat composer (OG): a COMPOSER_INPUT_BG surface across the content width, text between a
@@ -3393,7 +3393,7 @@ pub fn ultrathink_color(letter: u64, letters: u64, phase: u64?) -> tui_term::Col
         None => {}
     }
     lift := |v: u8| -> u8 { (v.u64() + (255 - v.u64()) * tenths / 10).u8() };
-    return tui_term::Color::rgb(lift(base.r), lift(base.g), lift(base.b));
+    tui_term::Color::rgb(lift(base.r), lift(base.g), lift(base.b))
 }
 
 // Recolours the `ultrathink` letters on one visual composer line (`line` starts at byte `start`
@@ -3433,21 +3433,21 @@ fn splitmix64(v0: u64) -> u64 {
     mut v := v0.wrap_add(11400714819323198485);
     v = (v ^ (v >> 30)).wrap_mul(13787848793156543929);
     v = (v ^ (v >> 27)).wrap_mul(10723151780598845931);
-    return v ^ (v >> 31);
+    v ^ (v >> 31)
 }
 
 // The rest between two logo glitches: 5..20 s.
 pub fn splash_interval_ms(seed: u64) -> u64 {
-    return 5000 + splitmix64(seed) % 15001;
+    5000 + splitmix64(seed) % 15001
 }
 
 pub fn next_splash_seed(seed: u64) -> u64 {
-    return splitmix64(seed);
+    splitmix64(seed)
 }
 
 fn glitch_glyph(i: u64) -> u8[] {
     g := ["界", "Ж", "ש", "ب", "ß", "β", "฿", "Б", "カ", "あ", "ท", "Ø", "Ω", "Ө", "〇", "ओ", "한", "Я", "東", "Я", "₹", "尺", "र", "Ř", "ก", "न", "Ω", "Ğ", "Ԍ", "Ǥ", "Ǧ", "ဂ"];
-    return g[i % 32].bytes().copy();
+    g[i % 32].bytes().copy()
 }
 
 // OG `splash_logo_line`: `B O R G` in bold orange, one glyph per two columns; for the first 12
@@ -3489,7 +3489,7 @@ fn splash_logo(elapsed_ms: u64, seed: u64) -> tui_markdown::StyledSpan[] {
         }
         out.push(sp(&cell, tui_term::fg_attrs(color, tui_term::ATTR_BOLD)));
     }
-    return out;
+    out
 }
 
 // The logo's glitch frame at `now_ms` (SPLASH_FRAMES once it rests).
@@ -3497,13 +3497,13 @@ pub fn splash_frame(m: &Model, now_ms: u64) -> u64 {
     if !m.settings.values.animations {
         return SPLASH_FRAMES;
     }
-    return (sub(now_ms, m.splash_ms) / SPLASH_FRAME_MS).min(SPLASH_FRAMES);
+    (sub(now_ms, m.splash_ms) / SPLASH_FRAME_MS).min(SPLASH_FRAMES)
 }
 
 fn center_spans(grid: &mut tui_term::CellGrid, x: u16, w: u16, y: u16, spans: &tui_markdown::StyledSpan[]) -> u16 {
     sw := spans_width(spans);
     cx := x.u64() + sub(w.u64(), sw) / 2;
-    return put_spans(grid, cx.u16(), y, (x.u64() + w.u64()).u16(), spans);
+    put_spans(grid, cx.u16(), y, (x.u64() + w.u64()).u16(), spans)
 }
 
 fn is_hovered(s: &tui_state::TuiState, kind: tui_chrome::PillKind) -> bool {
@@ -3633,7 +3633,7 @@ fn risk_label(risk: u16) -> (u8[], tui_term::Style) {
     } else if risk == 1 {
         return ("MEDIUM".bytes().copy(), tui_term::fg_attrs(tui_term::YELLOW, tui_term::ATTR_BOLD));
     }
-    return ("LOW".bytes().copy(), tui_term::fg(tui_term::GRAY));
+    ("LOW".bytes().copy(), tui_term::fg(tui_term::GRAY))
 }
 
 fn panel_text(grid: &mut tui_term::CellGrid, r: tui_state::Rect, row: u16, text: &[u8], style: tui_term::Style) -> u16 {
@@ -3644,7 +3644,7 @@ fn panel_text(grid: &mut tui_term::CellGrid, r: tui_state::Rect, row: u16, text:
     if s.bg == tui_term::RESET {
         s.bg = tui_term::COMMAND_PANEL_BG;
     }
-    return grid.put_text(r.x + 2, r.y + 1 + row, r.x + r.w - 2, text, s);
+    grid.put_text(r.x + 2, r.y + 1 + row, r.x + r.w - 2, text, s)
 }
 
 fn draw_approval(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::TuiState) {
@@ -3797,7 +3797,7 @@ pub fn short_agent_name(path: &[u8]) -> u8[] {
     if path == "/root" {
         return "director".bytes().copy();
     }
-    return path.copy();
+    path.copy()
 }
 
 fn team_state_label(t: &TeamRow) -> &'static str {
@@ -3819,7 +3819,7 @@ fn team_state_label(t: &TeamRow) -> &'static str {
     if (t.state == TURN_CANCELLED) || (t.summary == "exited") {
         return "stopped";
     }
-    return "ready";
+    "ready"
 }
 
 fn team_mode_label(fast: bool, ultrafast: bool) -> u8[] {
@@ -3829,7 +3829,7 @@ fn team_mode_label(fast: bool, ultrafast: bool) -> u8[] {
     if fast {
         return "fast".bytes().copy();
     }
-    return u8[];
+    u8[]
 }
 
 // A subagent's row in the team panel.
@@ -3950,7 +3950,7 @@ pub fn build_visible_team_rows(m: &Model) -> TeamVisibleRow[] {
             }
         }
     }
-    return out;
+    out
 }
 
 fn roster_cols_width(nw: u64, mw: u64, ew: u64, mdw: u64, sw: u64, uw: u64) -> u64 {
@@ -3959,7 +3959,7 @@ fn roster_cols_width(nw: u64, mw: u64, ew: u64, mdw: u64, sw: u64, uw: u64) -> u
     if mdw > 0 { vis += 1; }
     if sw > 0 { vis += 1; }
     if uw > 0 { vis += 1; }
-    return 2 + nw + mw + ew + mdw + sw + uw + sub(vis, 1) * 2;
+    2 + nw + mw + ew + mdw + sw + uw + sub(vis, 1) * 2
 }
 
 fn format_roster_row(marker: &[u8], name: &[u8], model: &[u8], effort: &[u8], mode: &[u8], state: &[u8], usage: &[u8], nw: u64, mw: u64, ew: u64, mdw: u64, sw: u64, uw: u64) -> u8[] {
@@ -3983,7 +3983,7 @@ fn format_roster_row(marker: &[u8], name: &[u8], model: &[u8], effort: &[u8], mo
         out.append("  ");
         out.append(&pad_to(usage, uw));
     }
-    return out;
+    out
 }
 
 fn pill_x_for(m: &Model, kind: tui_chrome::PillKind, fallback: u16) -> u16 {
@@ -3992,7 +3992,7 @@ fn pill_x_for(m: &Model, kind: tui_chrome::PillKind, fallback: u16) -> u16 {
             return p.x;
         }
     }
-    return fallback;
+    fallback
 }
 
 fn draw_team(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state::TuiState) {
@@ -4234,7 +4234,7 @@ pub fn top_overlay(s: &tui_state::TuiState) -> (u8, u64) {
 // The row pickers sit above: the launch composer, or a chat's status row (so the status line
 // stays readable under a popup).
 fn picker_anchor(lay: Layout) -> u16 {
-    return if lay.launch { lay.composer_y } else { lay.status_y };
+    if lay.launch { lay.composer_y } else { lay.status_y }
 }
 
 // Where a picker may draw: popups above the composer, the palette and setting pickers over the
@@ -4247,7 +4247,7 @@ fn picker_bounds(lay: Layout, kind: tui_chrome::PickerKind) -> (u16, u16) {
     if (kind == .Resume) || (kind == .Model) {
         return (sub(lay.cols.u64(), 4).max(4).u16(), sub(rows, 2).max(1).u16());
     }
-    return (lay.w, sub(rows, 2).max(1).u16());
+    (lay.w, sub(rows, 2).max(1).u16())
 }
 
 fn draw_picker_view(grid: &mut tui_term::CellGrid, m: &mut Model) {
@@ -4357,12 +4357,12 @@ fn draw_dictation_setup_modal(grid: &mut tui_term::CellGrid, m: &Model, s: &mut 
 // Whether the top overlay covers the whole screen, so nothing under it can be hit.
 fn overlay_is_full_screen(s: &tui_state::TuiState) -> bool {
     (tag, _) := top_overlay(s);
-    return (tag == 9) || (tag == 10);
+    (tag == 9) || (tag == 10)
 }
 
 fn overlay_is_modal(s: &tui_state::TuiState) -> bool {
     (tag, _) := top_overlay(s);
-    return (tag != 0) && (tag != 8);
+    (tag != 0) && (tag != 8)
 }
 
 // ---- the frame ----
@@ -4398,7 +4398,7 @@ fn tooltip_clear_regions(r: tui_state::Rect, lay: Layout) -> u8 {
     if (lay.footer_h > 0) && (r_y0 <= lay.footer_y.u64()) && (r_y1 > lay.footer_y.u64()) {
         bits = bits | tui_state::DIRTY_STATUS;
     }
-    return bits;
+    bits
 }
 
 pub fn draw(grid: &mut tui_term::CellGrid, s: &mut tui_state::TuiState, m: &mut Model) -> u8 {
@@ -4496,14 +4496,14 @@ pub fn draw(grid: &mut tui_term::CellGrid, s: &mut tui_state::TuiState, m: &mut 
     if s.overlays.is_open() {
         draw_overlay(grid, m, s);
     }
-    return d.bits;
+    d.bits
 }
 
 // ---- mouse helpers (§4) ----
 
 // Lines per wheel event: clamp(ceil(viewport_h / 8), 1, 9).
 fn wheel_step_lines(viewport_h: u64) -> u64 {
-    return ((viewport_h + 7) / 8).max(1).min(9);
+    ((viewport_h + 7) / 8).max(1).min(9)
 }
 
 pub const WHEEL_MAX_PENDING: i64 = 160;
@@ -4519,7 +4519,7 @@ pub struct WheelEasing {
 
 impl WheelEasing {
     pub fn new() -> WheelEasing {
-        return WheelEasing { remaining: 0, last_ms: 0 };
+        WheelEasing { remaining: 0, last_ms: 0 }
     }
     pub fn queue(&mut self, up: bool, repetitions: u64, viewport_h: u64) {
         n := (wheel_step_lines(viewport_h) * repetitions.max(1)).i64();
@@ -4543,7 +4543,7 @@ impl WheelEasing {
         self.remaining = r.max(0 - WHEEL_MAX_PENDING).min(WHEEL_MAX_PENDING);
     }
     pub fn is_active(&self) -> bool {
-        return self.remaining != 0;
+        self.remaining != 0
     }
     pub fn cancel(&mut self) {
         self.remaining = 0;
@@ -4566,11 +4566,11 @@ impl WheelEasing {
             return 0 - n;
         }
         self.remaining = r - n;
-        return n;
+        n
     }
     // Lines to scroll for one nominal 16 ms frame (positive up).
     pub fn step(&mut self) -> i64 {
-        return self.step_interval(SCROLL_FRAME_MS);
+        self.step_interval(SCROLL_FRAME_MS)
     }
     // Time-paced advance at display interval `interval_ms`: steps once on the first frame, waits
     // until `interval_ms` has elapsed between steps, and catches up missed frames if a draw ran late.
@@ -4605,20 +4605,20 @@ impl WheelEasing {
             next := self.last_ms + frames * iv;
             self.last_ms = if next + iv < now_ms { now_ms } else { next };
         }
-        return total;
+        total
     }
     pub fn step_at(&mut self, now_ms: u64) -> i64 {
-        return self.step_at_interval(now_ms, SCROLL_FRAME_MS);
+        self.step_at_interval(now_ms, SCROLL_FRAME_MS)
     }
     pub fn next_due_ms_interval(&self, now_ms: u64, interval_ms: u64) -> u64 {
         iv := interval_ms.max(1).min(SCROLL_FRAME_MS);
         if self.last_ms == 0 {
             return now_ms + iv;
         }
-        return (self.last_ms + iv).max(now_ms);
+        (self.last_ms + iv).max(now_ms)
     }
     pub fn next_due_ms(&self, now_ms: u64) -> u64 {
-        return self.next_due_ms_interval(now_ms, SCROLL_FRAME_MS);
+        self.next_due_ms_interval(now_ms, SCROLL_FRAME_MS)
     }
 }
 
@@ -4641,11 +4641,11 @@ fn image_cells_px(w: u32, h: u32, max_cols: u32, max_rows: u32, cell_w: u32, cel
     if rc != ffi_media::BORG_OK {
         return CellsFit { cols: max_cols.min(1), rows: 1 };
     }
-    return CellsFit { cols: cols.val.max(1), rows: rows.val.max(1) };
+    CellsFit { cols: cols.val.max(1), rows: rows.val.max(1) }
 }
 
 pub fn image_cells(w: u32, h: u32, max_cols: u32, max_rows: u32) -> CellsFit {
-    return image_cells_px(w, h, max_cols, max_rows, 10, 20);
+    image_cells_px(w, h, max_cols, max_rows, 10, 20)
 }
 
 // The graphics protocol to use: `requested` (kitty|iterm2|sixel|halfblock) or detected from
@@ -4657,7 +4657,7 @@ pub fn detect_image_protocol(requested: &[u8], term: &[u8], term_program: &[u8])
     t.push(0);
     mut tp := term_program.copy();
     tp.push(0);
-    return protocol_of(detect_raw(&req, &t, &tp));
+    protocol_of(detect_raw(&req, &t, &tp))
 }
 
 // Each argument is NUL-terminated; a lone NUL is absent.
@@ -4669,7 +4669,7 @@ fn detect_raw(req: &[u8], t: &[u8], tp: &[u8]) -> i32 {
         c := if tp.len() > 1 { tp.cptr() } else { CPtr::null() };
         p = ffi_media::borg_img_detect(a, b, c, CPtr::null(), 0).i32();
     }
-    return p;
+    p
 }
 
 fn protocol_of(p: i32) -> ffi_media::BorgImgProtocol {
@@ -4680,7 +4680,7 @@ fn protocol_of(p: i32) -> ffi_media::BorgImgProtocol {
     } else if p == 3 {
         return .Sixel;
     }
-    return .Halfblock;
+    .Halfblock
 }
 
 pub fn protocol_name(p: ffi_media::BorgImgProtocol) -> u8[] {
@@ -4688,7 +4688,7 @@ pub fn protocol_name(p: ffi_media::BorgImgProtocol) -> u8[] {
     unsafe {
         out = ffi_media::borg_img_protocol_name(p).to_bytes();
     }
-    return out;
+    out
 }
 
 // The escape bytes that draw an encoded image (PNG/JPEG/WebP/GIF) into `cols`×`rows` cells with
@@ -4705,12 +4705,12 @@ pub fn render_image_px(data: &[u8], p: ffi_media::BorgImgProtocol, cols: u32, ro
     if rc != ffi_media::BORG_OK {
         return (u8[], CellsFit { cols: 0, rows: 0 });
     }
-    return (ffi_media::take_buf(&mut buf), CellsFit { cols: oc.val, rows: orow.val });
+    (ffi_media::take_buf(&mut buf), CellsFit { cols: oc.val, rows: orow.val })
 }
 
 pub fn image_escape(data: &[u8], p: ffi_media::BorgImgProtocol, cols: u32, rows: u32) -> u8[] {
     (esc, _) := render_image_px(data, p, cols, rows, 10, 20);
-    return esc;
+    esc
 }
 
 pub struct KittyEncoded {

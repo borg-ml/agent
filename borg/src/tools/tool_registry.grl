@@ -651,7 +651,7 @@ impl ToolRegistry {
         }
         self.index.insert(def.name.text(), self.tools.len());
         self.tools.push(def);
-        return ();
+        ()
     }
     pub fn get(&self, name: &[u8]) -> (&ToolDef)? {
         if let Some(i) = self.index.get(&name.text()) {

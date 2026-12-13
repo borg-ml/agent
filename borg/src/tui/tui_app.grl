@@ -57,7 +57,7 @@ pub struct ClientEvent {
 
 impl ClientEvent {
     pub fn new(type: u32) -> ClientEvent {
-        return ClientEvent { type: type, state: 0, prev_state: 0, status: 0, kind: 0, risk: 0, ack_status: 0, route: 0, link_gen: 0, seq: 0, block_id: 0, turn_id: 0, session_id: u8[], approval_id: u8[], cmd_id: u8[], result_id: u8[], capnp: u8[] };
+        ClientEvent { type: type, state: 0, prev_state: 0, status: 0, kind: 0, risk: 0, ack_status: 0, route: 0, link_gen: 0, seq: 0, block_id: 0, turn_id: 0, session_id: u8[], approval_id: u8[], cmd_id: u8[], result_id: u8[], capnp: u8[] }
     }
 }
 
@@ -66,7 +66,7 @@ fn id16(a: [16]u8) -> u8[] {
     for k in 16 {
         out.push(a[k]);
     }
-    return out;
+    out
 }
 
 pub fn event_from_ffi(ev: &ffi_client::BorgClientEvent) -> ClientEvent {
@@ -91,7 +91,7 @@ pub fn event_from_ffi(ev: &ffi_client::BorgClientEvent) -> ClientEvent {
             out.capnp = ev.capnp.to_vec<u8>(ev.capnp_len);
         }
     }
-    return out;
+    out
 }
 
 // ---- command encoding (borg_proto v2) ----
@@ -105,7 +105,7 @@ pub struct Outgoing {
 }
 
 fn kind_u64(k: borg_proto::Kind) -> u64 {
-    return k.u8().u64();
+    k.u8().u64()
 }
 
 // A fresh RFC 9562 UUIDv7 command id.
@@ -114,16 +114,16 @@ pub fn new_cmd_id(now_ms: u64) -> u8[] {
     unsafe {
         ffi_client::borg_client_generate_uuidv7(id.cptr_mut(), now_ms);
     }
-    return id;
+    id
 }
 
 fn finish(b: &mut borg_proto::Builder, kind: borg_proto::Kind) -> borg_proto::Status!u8[] {
     b.finish(kind_u64(kind))?;
-    return b.bytes().copy();
+    b.bytes().copy()
 }
 
 pub fn encode_send_prompt(cmd_id: &[u8], session: &[u8], text: &[u8]) -> borg_proto::Status!u8[] {
-    return encode_send_prompt_attachments(cmd_id, session, text, &u8[][]);
+    encode_send_prompt_attachments(cmd_id, session, text, &u8[][])
 }
 
 pub fn encode_send_prompt_attachments(cmd_id: &[u8], session: &[u8], text: &[u8], attachments: &u8[][]) -> borg_proto::Status!u8[] {
@@ -139,7 +139,7 @@ pub fn encode_send_prompt_attachments(cmd_id: &[u8], session: &[u8], text: &[u8]
             list.set_data(&mut b, i, &attachments[i])?;
         }
     }
-    return finish(&mut b, .SendPrompt);
+    finish(&mut b, .SendPrompt)
 }
 
 pub fn encode_start_blob_upload(cmd_id: &[u8], transfer_id: &[u8], total_len: u64, sha: &[u8], mime: &[u8], name: &[u8]) -> borg_proto::Status!u8[] {
@@ -153,7 +153,7 @@ pub fn encode_start_blob_upload(cmd_id: &[u8], transfer_id: &[u8], total_len: u6
     if name.len() != 0 {
         r.set_name(&mut b, name)?;
     }
-    return finish(&mut b, .StartBlobUpload);
+    finish(&mut b, .StartBlobUpload)
 }
 
 pub fn encode_blob_chunk_cmd(cmd_id: &[u8], transfer_id: &[u8], offset: u64, data: &[u8]) -> borg_proto::Status!u8[] {
@@ -163,7 +163,7 @@ pub fn encode_blob_chunk_cmd(cmd_id: &[u8], transfer_id: &[u8], offset: u64, dat
     r.set_transfer_id(&mut b, transfer_id)?;
     r.set_offset(&mut b, offset)?;
     r.set_data(&mut b, data)?;
-    return finish(&mut b, .BlobChunkCmd);
+    finish(&mut b, .BlobChunkCmd)
 }
 
 pub fn encode_finish_blob_upload(cmd_id: &[u8], transfer_id: &[u8]) -> borg_proto::Status!u8[] {
@@ -171,7 +171,7 @@ pub fn encode_finish_blob_upload(cmd_id: &[u8], transfer_id: &[u8]) -> borg_prot
     r := borg_proto::FinishBlobUploadBuilder::init_root(&mut b)?;
     r.set_client_cmd_id(&mut b, cmd_id)?;
     r.set_transfer_id(&mut b, transfer_id)?;
-    return finish(&mut b, .FinishBlobUpload);
+    finish(&mut b, .FinishBlobUpload)
 }
 
 fn sha256_bytes(data: &[u8]) -> u8[] {
@@ -179,7 +179,7 @@ fn sha256_bytes(data: &[u8]) -> u8[] {
     unsafe {
         ffi_media::borg_sha256(data, out.cptr_mut());
     }
-    return out;
+    out
 }
 
 fn detect_image_mime(data: &[u8]) -> &'static str {
@@ -195,7 +195,7 @@ fn detect_image_mime(data: &[u8]) -> &'static str {
     if (data.len() >= 12) && (data[0] == 82) && (data[1] == 73) && (data[2] == 70) && (data[3] == 70) && (data[8] == 87) && (data[9] == 69) && (data[10] == 66) && (data[11] == 80) {
         return "image/webp";
     }
-    return "image/png";
+    "image/png"
 }
 
 pub fn encode_steer_turn(cmd_id: &[u8], session: &[u8], turn_id: u64, text: &[u8]) -> borg_proto::Status!u8[] {
@@ -205,7 +205,7 @@ pub fn encode_steer_turn(cmd_id: &[u8], session: &[u8], turn_id: u64, text: &[u8
     r.set_session_id(&mut b, session)?;
     r.set_turn_id(&mut b, turn_id)?;
     r.set_text(&mut b, text)?;
-    return finish(&mut b, .SteerTurn);
+    finish(&mut b, .SteerTurn)
 }
 
 fn encode_control_goal(cmd_id: &[u8], session: &[u8], action: u16, objective: &[u8]) -> borg_proto::Status!u8[] {
@@ -217,7 +217,7 @@ fn encode_control_goal(cmd_id: &[u8], session: &[u8], action: u16, objective: &[
     if objective.len() != 0 {
         r.set_objective(&mut b, objective)?;
     }
-    return finish(&mut b, .ControlGoal);
+    finish(&mut b, .ControlGoal)
 }
 
 pub fn encode_cancel_turn(cmd_id: &[u8], session: &[u8], turn_id: u64?) -> borg_proto::Status!u8[] {
@@ -232,7 +232,7 @@ pub fn encode_cancel_turn(cmd_id: &[u8], session: &[u8], turn_id: u64?) -> borg_
         },
         None => {}
     }
-    return finish(&mut b, .CancelTurn);
+    finish(&mut b, .CancelTurn)
 }
 
 // `token` is the exact `ApprovalRequested.confirmationToken`, echoed byte for byte.
@@ -244,7 +244,7 @@ pub fn encode_approve_action(cmd_id: &[u8], session: &[u8], approval_id: &[u8], 
     r.set_approval_id(&mut b, approval_id)?;
     r.set_decision(&mut b, borg_proto::ApprovalDecision(decision))?;
     r.set_confirmation_token(&mut b, token)?;
-    return finish(&mut b, .ApproveAction);
+    finish(&mut b, .ApproveAction)
 }
 
 pub fn encode_create_session(cmd_id: &[u8], cwd: &[u8], title: &[u8], model: &[u8]) -> borg_proto::Status!u8[] {
@@ -258,7 +258,7 @@ pub fn encode_create_session(cmd_id: &[u8], cwd: &[u8], title: &[u8], model: &[u
     if model.len() != 0 {
         r.set_model(&mut b, model)?;
     }
-    return finish(&mut b, .CreateSession);
+    finish(&mut b, .CreateSession)
 }
 
 // SubscribeSession is driven by the client engine (`borg_client_subscribe`); this encoding is
@@ -275,7 +275,7 @@ pub fn encode_subscribe(session: &[u8], from_seq: u64?) -> borg_proto::Status!u8
         },
         None => {}
     }
-    return finish(&mut b, .SubscribeSession);
+    finish(&mut b, .SubscribeSession)
 }
 
 fn encode_undo_to(cmd_id: &[u8], session: &[u8], checkpoint: &[u8]) -> borg_proto::Status!u8[] {
@@ -284,7 +284,7 @@ fn encode_undo_to(cmd_id: &[u8], session: &[u8], checkpoint: &[u8]) -> borg_prot
     r.set_client_cmd_id(&mut b, cmd_id)?;
     r.set_session_id(&mut b, session)?;
     r.set_checkpoint_id(&mut b, checkpoint)?;
-    return finish(&mut b, .UndoTo);
+    finish(&mut b, .UndoTo)
 }
 
 fn encode_redo_to(cmd_id: &[u8], session: &[u8], checkpoint: &[u8]) -> borg_proto::Status!u8[] {
@@ -293,7 +293,7 @@ fn encode_redo_to(cmd_id: &[u8], session: &[u8], checkpoint: &[u8]) -> borg_prot
     r.set_client_cmd_id(&mut b, cmd_id)?;
     r.set_session_id(&mut b, session)?;
     r.set_checkpoint_id(&mut b, checkpoint)?;
-    return finish(&mut b, .RedoTo);
+    finish(&mut b, .RedoTo)
 }
 
 fn encode_request_blob(transfer_id: &[u8], blob_id: &[u8]) -> borg_proto::Status!u8[] {
@@ -303,7 +303,7 @@ fn encode_request_blob(transfer_id: &[u8], blob_id: &[u8]) -> borg_proto::Status
     r.set_blob_id(&mut b, blob_id)?;
     r.set_offset(&mut b, 0)?;
     r.set_has_max_len(&mut b, false)?;
-    return finish(&mut b, .RequestBlob);
+    finish(&mut b, .RequestBlob)
 }
 
 // Model switch: protocol v2 has no SwitchModel message; ConfigureSession carries the model and
@@ -317,7 +317,7 @@ pub fn encode_switch_model(cmd_id: &[u8], session: &[u8], model: &[u8], effort: 
     if effort.len() != 0 {
         r.set_effort(&mut b, effort)?;
     }
-    return finish(&mut b, .ConfigureSession);
+    finish(&mut b, .ConfigureSession)
 }
 
 // ConfigureSession with only the non-empty fields set, so the session keeps the rest.
@@ -335,7 +335,7 @@ fn encode_configure_session(cmd_id: &[u8], session: &[u8], provider: &[u8], mode
     if effort.len() != 0 {
         r.set_effort(&mut b, effort)?;
     }
-    return finish(&mut b, .ConfigureSession);
+    finish(&mut b, .ConfigureSession)
 }
 
 // A call to a borgd extension: `action` with a JSON `payload`, the session when there is one.
@@ -349,7 +349,7 @@ fn encode_invoke_extension(cmd_id: &[u8], session: &[u8], extension: &[u8], acti
     if session.len() == 16 {
         r.set_session_id(&mut b, session)?;
     }
-    return finish(&mut b, .InvokeExtension);
+    finish(&mut b, .InvokeExtension)
 }
 
 pub fn encode_provide_secret(cmd_id: &[u8], session: &[u8], request_id: &[u8], secret: &[u8], remember: bool) -> borg_proto::Status!u8[] {
@@ -360,7 +360,7 @@ pub fn encode_provide_secret(cmd_id: &[u8], session: &[u8], request_id: &[u8], s
     r.set_request_id(&mut b, request_id)?;
     r.set_secret(&mut b, secret)?;
     r.set_remember(&mut b, remember)?;
-    return finish(&mut b, .ProvideSecret);
+    finish(&mut b, .ProvideSecret)
 }
 
 // Parses and fully validates a framed message of `kind` (lane taken from the schema).
@@ -369,12 +369,12 @@ fn turn_state_detail(capnp: &[u8]) -> u8[] {
         return u8[];
     }
     m := decode_message(.TurnStateChanged, capnp) ?? return u8[];
-    return borg_proto::TurnStateChanged::root(&m).detail_bytes().copy();
+    borg_proto::TurnStateChanged::root(&m).detail_bytes().copy()
 }
 
 fn decode_message<a>(kind: borg_proto::Kind, bytes: &a [u8]) -> borg_proto::Status!borg_proto::Message<a> {
     info := borg_proto::message_info(kind_u64(kind)) ?? return borg_proto::Status::ERR_KIND;
-    return borg_proto::decode_frame(kind_u64(kind), info.lane.u8().u64(), bytes);
+    borg_proto::decode_frame(kind_u64(kind), info.lane.u8().u64(), bytes)
 }
 
 // ---- RenderBlock -> transcript item ----
@@ -398,7 +398,7 @@ fn parse_plan(payload: &[u8]) -> tui_widgets::PlanEntry[] {
         status := if (c == 120) || (c == 88) { tui_render::PLAN_COMPLETED } else if c == 126 { tui_render::PLAN_IN_PROGRESS } else if c == 33 { tui_render::PLAN_BLOCKED } else if c == 63 { tui_render::PLAN_AWAITING_REVIEW } else { tui_render::PLAN_PENDING };
         out.push(tui_widgets::PlanEntry { text: l[3..l.len()].trim().copy(), status: status });
     }
-    return out;
+    out
 }
 
 
@@ -436,7 +436,7 @@ fn parse_agent_notice(code: &[u8], text: &[u8]) -> (tui_widgets::ItemKind, u8[],
         kind = .PeerMsg;
     }
     lbl := if sender.len() != 0 { sender } else if kind == .PeerMsg { "Peer".bytes().copy() } else { "Agent".bytes().copy() };
-    return Some((kind, lbl, after.copy()));
+    Some((kind, lbl, after.copy()))
 }
 
 fn parse_plan_items_json(r: &json::Value, out: &mut tui_widgets::PlanEntry[]) -> bool {
@@ -447,7 +447,7 @@ fn parse_plan_items_json(r: &json::Value, out: &mut tui_widgets::PlanEntry[]) ->
         status := if s == "completed" { tui_render::PLAN_COMPLETED } else if s == "in_progress" { tui_render::PLAN_IN_PROGRESS } else if s == "blocked" { tui_render::PLAN_BLOCKED } else if s == "awaiting_review" { tui_render::PLAN_AWAITING_REVIEW } else { tui_render::PLAN_PENDING };
         out.push(tui_widgets::PlanEntry { text: text_of(p, "content"), status: status });
     }
-    return true;
+    true
 }
 
 fn plan_item_from_bytes(block_id: u64, text: &[u8]) -> tui_widgets::Item {
@@ -462,7 +462,7 @@ fn plan_item_from_bytes(block_id: u64, text: &[u8]) -> tui_widgets::Item {
     }
     mut fallback := tui_widgets::Item::new(.Notice, block_id);
     fallback.text = text.copy();
-    return fallback;
+    fallback
 }
 
 fn count_removed_plan_items(prev: &tui_widgets::PlanEntry[], next: &tui_widgets::PlanEntry[]) -> u64 {
@@ -479,7 +479,7 @@ fn count_removed_plan_items(prev: &tui_widgets::PlanEntry[], next: &tui_widgets:
             removed += 1;
         }
     }
-    return removed;
+    removed
 }
 
 fn goal_item(block_id: u64, text: &[u8]) -> tui_widgets::Item {
@@ -490,15 +490,15 @@ fn goal_item(block_id: u64, text: &[u8]) -> tui_widgets::Item {
         it.text = text[i + 2..text.len()].copy();
         it.status = if head == "Goal complete" { tui_render::GOAL_COMPLETE } else if head == "Goal cleared" { tui_render::GOAL_CLEARED } else if head == "Goal paused" { tui_render::GOAL_PAUSED } else if head == "Goal blocked" { tui_render::GOAL_BLOCKED } else { tui_render::GOAL_ACTIVE };
     }
-    return it;
+    it
 }
 
 fn turn_status_label(state: u16) -> u8[] {
-    return if state == tui_widgets::TURN_AWAITING_APPROVAL { "approval".bytes().copy() } else if state == tui_widgets::TURN_AWAITING_INPUT { "waiting".bytes().copy() } else if state == tui_widgets::TURN_CANCELLING { "cancelling".bytes().copy() } else if state == tui_widgets::TURN_QUEUED { "starting".bytes().copy() } else { u8[] };
+    if state == tui_widgets::TURN_AWAITING_APPROVAL { "approval".bytes().copy() } else if state == tui_widgets::TURN_AWAITING_INPUT { "waiting".bytes().copy() } else if state == tui_widgets::TURN_CANCELLING { "cancelling".bytes().copy() } else if state == tui_widgets::TURN_QUEUED { "starting".bytes().copy() } else { u8[] }
 }
 
 fn is_active_turn_state(s: u16) -> bool {
-    return (s == tui_widgets::TURN_QUEUED) || (s == tui_widgets::TURN_RUNNING) || (s == tui_widgets::TURN_AWAITING_APPROVAL) || (s == tui_widgets::TURN_AWAITING_INPUT) || (s == tui_widgets::TURN_CANCELLING);
+    (s == tui_widgets::TURN_QUEUED) || (s == tui_widgets::TURN_RUNNING) || (s == tui_widgets::TURN_AWAITING_APPROVAL) || (s == tui_widgets::TURN_AWAITING_INPUT) || (s == tui_widgets::TURN_CANCELLING)
 }
 
 fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms: u64) -> tui_widgets::Item? {
@@ -654,7 +654,7 @@ fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms: u64
         it.at_ms = at_ms;
     }
     it.touch();
-    return Some(it);
+    Some(it)
 }
 
 // ---- borg.control RPC ----
@@ -682,15 +682,15 @@ pub struct PendingRpc {
 }
 
 fn jm(key: &str, value: json::Value) -> json::Member {
-    return json::Member { key: key.to_string(), value: value };
+    json::Member { key: key.to_string(), value: value }
 }
 
 fn js(s: &[u8]) -> json::Value {
-    return json::Value::Str(s.to_text_lossy());
+    json::Value::Str(s.to_text_lossy())
 }
 
 fn jn(n: u64) -> json::Value {
-    return json::Value::Int(n.i64());
+    json::Value::Int(n.i64())
 }
 
 fn jlist(items: &u8[][]) -> json::Value {
@@ -698,26 +698,26 @@ fn jlist(items: &u8[][]) -> json::Value {
     for s in items {
         out.push(js(s));
     }
-    return json::Value::Array(out);
+    json::Value::Array(out)
 }
 
 fn jtext(members: json::Member[]) -> u8[] {
-    return json::to_text(&json::Value::Object(members)).bytes().copy();
+    json::to_text(&json::Value::Object(members)).bytes().copy()
 }
 
 fn opt_text(v: &json::Value, key: &[u8]) -> u8[]? {
     f := v.get(key) ?? return None;
     s := f.as_str() ?? return None;
-    return Some(s.bytes().copy());
+    Some(s.bytes().copy())
 }
 
 fn text_of(v: &json::Value, key: &[u8]) -> u8[] {
-    return opt_text(v, key) ?? u8[];
+    opt_text(v, key) ?? u8[]
 }
 
 fn opt_bool(v: &json::Value, key: &[u8]) -> bool? {
     f := v.get(key) ?? return None;
-    return f.as_bool();
+    f.as_bool()
 }
 
 fn opt_u64(v: &json::Value, key: &[u8]) -> u64? {
@@ -726,7 +726,7 @@ fn opt_u64(v: &json::Value, key: &[u8]) -> u64? {
     if n < 0 {
         return None;
     }
-    return Some(n.u64());
+    Some(n.u64())
 }
 
 fn opt_texts(v: &json::Value, key: &[u8]) -> u8[][]? {
@@ -739,7 +739,7 @@ fn opt_texts(v: &json::Value, key: &[u8]) -> u8[][]? {
             None => {}
         }
     }
-    return Some(out);
+    Some(out)
 }
 
 fn set_text(dst: &mut u8[], v: &json::Value, key: &[u8]) {
@@ -776,7 +776,7 @@ fn object_text(v: &json::Value, key: &[u8]) -> u8[] {
     if f.as_object().is_none() {
         return u8[];
     }
-    return json::to_text(f).bytes().copy();
+    json::to_text(f).bytes().copy()
 }
 
 // The `tui_settings` lane of a credential-store id (`claude`, `openai`, …) or label; NONE when
@@ -803,11 +803,11 @@ fn lane_index(name: &[u8]) -> u64 {
             return i;
         }
     }
-    return tui_settings::NONE;
+    tui_settings::NONE
 }
 
 fn kind_id(kind: tui_settings::AccountKind) -> &'static str {
-    return if kind == .ApiKey { "api_key" } else { "subscription" };
+    if kind == .ApiKey { "api_key" } else { "subscription" }
 }
 
 fn strategy_of(v: &json::Value) -> u64? {
@@ -835,7 +835,7 @@ fn usage_of<a>(acct: &a json::Value) -> &a json::Value {
         },
         None => {}
     }
-    return acct;
+    acct
 }
 
 fn account_view(a: &json::Value) -> tui_settings::AccountView {
@@ -952,7 +952,7 @@ fn lane_view(l: &json::Value) -> tui_settings::LaneView {
             None => {}
         }
     }
-    return tui_settings::LaneView { strategy: strategy_of(l) ?? tui_settings::STRATEGY_DRAIN, accounts: accounts };
+    tui_settings::LaneView { strategy: strategy_of(l) ?? tui_settings::STRATEGY_DRAIN, accounts: accounts }
 }
 
 fn custom_provider(p: &json::Value) -> tui_settings::CustomProvider {
@@ -1140,7 +1140,7 @@ fn apply_settings_values(s: &mut tui_settings::SettingsValues, v: &json::Value) 
 }
 
 fn login_params(l: &tui_settings::LoginRef) -> json::Member[] {
-    return json::Member[jm("lane", js(tui_settings::lane_id(l.lane).bytes())), jm("kind", js(kind_id(l.kind).bytes())), jm("account", js(&l.account))];
+    json::Member[jm("lane", js(tui_settings::lane_id(l.lane).bytes())), jm("kind", js(kind_id(l.kind).bytes())), jm("account", js(&l.account))]
 }
 
 fn custom_key_params(k: &tui_settings::CustomKey) -> json::Member[] {
@@ -1148,7 +1148,7 @@ fn custom_key_params(k: &tui_settings::CustomKey) -> json::Member[] {
     if k.key.len() != 0 {
         out.push(jm("api_key", js(&k.key)));
     }
-    return out;
+    out
 }
 
 fn json_member(out: &mut json::Member[], key: &str, text: &[u8]) {
@@ -1190,7 +1190,7 @@ fn provider_params(d: &tui_settings::ProviderDraft) -> json::Member[] {
         out.push(jm("api_key_env", js(&p.api_key_env)));
     }
     json_member(&mut out, "headers", &p.headers);
-    return out;
+    out
 }
 
 // A pairing URI for the transcript: its QR code with the light modules drawn as blocks, so in
@@ -1218,7 +1218,7 @@ pub fn pairing_card(uri: &[u8]) -> u8[] {
         out.push(10);
     }
     out.append(uri);
-    return out;
+    out
 }
 
 // ---- `/usage` cards ----
@@ -1237,7 +1237,7 @@ fn usage_line(out: &mut u8[], width: u64, label: &[u8], value: &[u8]) {
 
 fn json_items<a>(v: &a json::Value, key: &[u8]) -> &a json::Value[]? {
     f := v.get(key) ?? return None;
-    return f.as_array();
+    f.as_array()
 }
 
 // The quota windows of a report, each a bar and when it resets; `width` is the label column.
@@ -1264,7 +1264,7 @@ fn usage_width(r: &json::Value) -> u64 {
             width = width.max(tui_term::text_width(&text_of(w, "label")));
         }
     }
-    return width;
+    width
 }
 
 fn join_texts(items: &u8[][], sep: &str) -> u8[] {
@@ -1275,7 +1275,7 @@ fn join_texts(items: &u8[][], sep: &str) -> u8[] {
         }
         out.append(t);
     }
-    return out;
+    out
 }
 
 // Banked resets: what every reset shares (clears, expiry) in the heading, then one bullet each.
@@ -1473,7 +1473,7 @@ fn usage_card(r: &json::Value, view: &tui_settings::LaneView, now_ms: u64, offse
     if (lane == "claude") || (lane == "openai") || (lane == "google") {
         out.append("\n  Processed tokens include cache reads and writes; output includes reasoning. Account allowance is reported separately above.");
     }
-    return out;
+    out
 }
 
 // A reset `/usage reset confirm` would spend.
@@ -1488,7 +1488,7 @@ fn report_heading(r: &json::Value) -> u8[] {
     mut out := text_of(r, "label");
     out.append(" · ");
     out.append(&text_of(r, "account"));
-    return out;
+    out
 }
 
 // The "Banked resets" card for `/usage reset`, and the reset confirming would spend (None when
@@ -1542,7 +1542,7 @@ fn reset_preview_card(r: &json::Value, now_ms: u64, offset_s: i64) -> (u8[], Pen
     usage_line(&mut out, 16, "Next to redeem", &text_of(b, "label"));
     usage_line(&mut out, 16, "Confirm", "Run /usage reset confirm to spend one reset (cannot be undone), or /usage reset cancel.");
     pending := PendingReset { lane: text_of(r, "lane"), account: text_of(r, "account"), program: text_of(b, "program"), id: text_of(b, "id") };
-    return (out, Some(pending));
+    (out, Some(pending))
 }
 
 // The "Banked reset" card after a redeem: the result, then the windows as they are now.
@@ -1551,7 +1551,7 @@ fn redeem_card(r: &json::Value, message: &[u8], now_ms: u64, offset_s: i64) -> u
     out.append(&report_heading(r));
     usage_line(&mut out, 16, "Result", message);
     usage_windows(&mut out, r, usage_width(r), now_ms, offset_s);
-    return out;
+    out
 }
 
 // Why a lane has no `/usage reset`.
@@ -1561,7 +1561,7 @@ fn reset_unsupported(lane: u64) -> u8[] {
     }
     mut out := tui_settings::lane_label(lane).bytes().copy();
     out.append(" does not offer redeemable banked resets.");
-    return out;
+    out
 }
 
 // Open a URL or an absolute local image path in the desktop's default handler.
@@ -1637,11 +1637,11 @@ fn frontier_models() -> u8[][] {
     ] {
         out.push(m.bytes().copy());
     }
-    return out;
+    out
 }
 
 fn provider_name(p: &tui_settings::CustomProvider) -> u8[] {
-    return if p.name.len() != 0 { p.name.copy() } else { p.id.copy() };
+    if p.name.len() != 0 { p.name.copy() } else { p.id.copy() }
 }
 
 fn lane_for_section(sec: &[u8]) -> u64? {
@@ -1657,7 +1657,7 @@ fn lane_for_section(sec: &[u8]) -> u64? {
     if sec == "Grok" { return Some(tui_settings::LANE_GROK); }
     if sec == "Muse Code" { return Some(tui_settings::LANE_MUSE); }
     if sec == "Mistral Vibe" { return Some(tui_settings::LANE_MISTRAL_VIBE); }
-    return None;
+    None
 }
 
 fn section_for_provider(prov: &[u8]) -> &'static str {
@@ -1667,7 +1667,7 @@ fn section_for_provider(prov: &[u8]) -> &'static str {
     if prov == "opencode-go" { return "OpenCode Go"; }
     if prov == "opencode" { return "OpenCode"; }
     if (prov == "mistral-vibe") || (prov == "mistral") { return "Mistral Vibe"; }
-    return "Other";
+    "Other"
 }
 
 // A model's provider (its section in the model menu) and a short OG display name/description.
@@ -1765,7 +1765,7 @@ fn model_meta(id: &[u8], custom: &tui_settings::CustomProvider[]) -> (u8[], u8[]
     } else {
         ""
     };
-    return (provider.bytes().copy(), about.bytes().copy());
+    (provider.bytes().copy(), about.bytes().copy())
 }
 
 // A prompt waiting for its uploaded image blobs (and optional CreateSession) before dispatching.
@@ -1942,7 +1942,7 @@ fn spawn_bg_cmd(argv: &u8[][], cwd: &[u8]) -> ffi_sys::BorgProc? {
             ffi_sys::borg_ipc_set_nonblocking(proc.stderr_fd, 1);
         }
     }
-    return Some(proc);
+    Some(proc)
 }
 
 fn drain_pipe(fd: i64, dst: &mut u8[]) {
@@ -1996,7 +1996,7 @@ fn last_nonempty_line(text: &[u8]) -> u8[] {
             start = i + 1;
         }
     }
-    return last;
+    last
 }
 
 fn fallback_commit_subject(names_out: &[u8]) -> u8[] {
@@ -2028,11 +2028,11 @@ fn fallback_commit_subject(names_out: &[u8]) -> u8[] {
         tui_term::push_dec(&mut out, files.len() - 2);
         out.append(" more)");
     }
-    return out;
+    out
 }
 
 fn rect_contains(r: tui_state::Rect, x: u16, y: u16) -> bool {
-    return (r.w > 0) && (r.h > 0) && (x >= r.x) && (x < r.x + r.w) && (y >= r.y) && (y < r.y + r.h);
+    (r.w > 0) && (r.h > 0) && (x >= r.x) && (x < r.x + r.w) && (y >= r.y) && (y < r.y + r.h)
 }
 
 fn format_tok_compact(n: u64) -> u8[] {
@@ -2051,7 +2051,7 @@ fn format_tok_compact(n: u64) -> u8[] {
     } else {
         tui_term::push_dec(&mut out, n);
     }
-    return out;
+    out
 }
 
 pub fn detect_image_protocol_with_env(requested: &[u8], term: &[u8], term_program: &[u8], ghostty_dir: &[u8], kitty_win: &[u8], wezterm_pane: &[u8]) -> ffi_media::BorgImgProtocol {
@@ -2062,7 +2062,7 @@ pub fn detect_image_protocol_with_env(requested: &[u8], term: &[u8], term_progra
     if (ghostty_dir.len() != 0) || (kitty_win.len() != 0) || (wezterm_pane.len() != 0) {
         return .Kitty;
     }
-    return p;
+    p
 }
 
 pub struct AppController {
@@ -2333,7 +2333,7 @@ impl AppController {
         self.outbox.push(Outgoing { kind: kind_u64(kind).u32(), cmd_id: cmd_id, capnp: bytes });
         self.model.header.outbox = self.outbox.len();
         self.state.dirty.mark(tui_state::DIRTY_STATUS);
-        return true;
+        true
     }
 
     fn require_session(&mut self) -> bool {
@@ -2341,20 +2341,20 @@ impl AppController {
             return true;
         }
         self.notice("no session: /sessions to pick one", true);
-        return false;
+        false
     }
 
     // Sends `text`; during a turn it steers that turn, or waits for it to finish when `queue`.
     fn is_acp_lane(&self) -> bool {
         p := self.model.header.provider.to_lower();
         m := self.model.header.model.to_lower();
-        return (p == "acp") || (p == "google") || (p == "gemini") || (p == "antigravity") || m.starts_with("gemini-");
+        (p == "acp") || (p == "google") || (p == "gemini") || (p == "antigravity") || m.starts_with("gemini-")
     }
 
     // A prompt borgd will hold back (queued, ACP, or steering while it compacts) goes to Pending
     // Input instead of the transcript.
     fn will_defer_prompt(&self, queue: bool) -> bool {
-        return self.turn_active() && (queue || self.is_acp_lane() || (self.model.status_label == "compacting"));
+        self.turn_active() && (queue || self.is_acp_lane() || (self.model.status_label == "compacting"))
     }
 
     pub fn send_prompt(&mut self, text: &[u8], queue: bool) {
@@ -3002,7 +3002,7 @@ impl AppController {
         self.model.render_key = 0;
         self.img_dirty = true;
         self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
-        return true;
+        true
     }
 
     // Marks `target_sid` as the focused subagent (or none) with its way back to the director.
@@ -3445,7 +3445,7 @@ impl AppController {
                 return Some(t.id.copy());
             }
         }
-        return None;
+        None
     }
 
     fn open_subagent_from_item(&mut self, i: u64) -> bool {
@@ -3477,7 +3477,7 @@ impl AppController {
             self.focus_subagent(&found_id);
             return true;
         }
-        return false;
+        false
     }
 
     // ---- non-blocking footer git actions (commit & push, push, pull) ----
@@ -3488,7 +3488,7 @@ impl AppController {
                 return true;
             }
         }
-        return false;
+        false
     }
 
     fn sync_git_flags(&mut self) {
@@ -3707,7 +3707,7 @@ impl AppController {
 
     fn draft_name(&self) -> u8[] {
         session := if self.session_id.len() == 16 { format_uuid(&self.session_id) } else { u8[] };
-        return tui_select::draft_key(&self.model.cwd, &session);
+        tui_select::draft_key(&self.model.cwd, &session)
     }
 
     fn snapshot_composer_draft(&self) -> tui_select::DraftBundle {
@@ -3775,7 +3775,7 @@ impl AppController {
     }
 
     pub fn turn_active(&self) -> bool {
-        return is_active_turn_state(self.turn_state);
+        is_active_turn_state(self.turn_state)
     }
 
     fn wall_ms(&self) -> u64 {
@@ -3783,7 +3783,7 @@ impl AppController {
         unsafe {
             w = ffi_sys::borg_wall_ms();
         }
-        return w.max(0).u64();
+        w.max(0).u64()
     }
 
     // ---- slash commands (§6) ----
@@ -3943,7 +3943,7 @@ impl AppController {
                 return Some(k);
             }
         }
-        return None;
+        None
     }
 
     fn upsert_goal_local(&mut self, status: u16, objective: &[u8], started_ms: u64, ended_ms: u64) {
@@ -4175,7 +4175,7 @@ impl AppController {
                 return Some(k);
             }
         }
-        return None;
+        None
     }
 
     fn plans_equal(a: &tui_widgets::PlanEntry[], b: &tui_widgets::PlanEntry[]) -> bool {
@@ -4187,7 +4187,7 @@ impl AppController {
                 return false;
             }
         }
-        return true;
+        true
     }
 
     // A `plan.get`/`plan.add` reply as a Plan card in the transcript (quiet when hydrating).
@@ -4400,7 +4400,7 @@ impl AppController {
             }
             opts.push(o);
         }
-        return opts;
+        opts
     }
 
     // A newer session list reaches an open Resume picker without losing its filter or selection.
@@ -4424,7 +4424,7 @@ impl AppController {
             }
         }
         self.model.sessions.push(tui_widgets::SessionRow { session_id: id.copy(), parent_session_id: u8[], title: u8[], state: 0, unread: 0, pending: 0, cwd: u8[], model: u8[], updated_ms: 0, prompt: u8[], response: u8[] });
-        return self.model.sessions.len() - 1;
+        self.model.sessions.len() - 1
     }
 
     // borgd's `sessions.list`: the same sessions with their latest responses and parent ids.
@@ -4454,7 +4454,7 @@ impl AppController {
             },
             None => {}
         }
-        return false;
+        false
     }
 
     fn build_model_picker_options(&self) -> tui_chrome::PickerOption[] {
@@ -4609,7 +4609,7 @@ impl AppController {
                 opts.push(o);
             }
         }
-        return opts;
+        opts
     }
 
     // The model menu for the session (or the default model, `target`): pinned models
@@ -4743,7 +4743,7 @@ impl AppController {
         if (it.status != tui_render::TOOL_PENDING) && (it.status != tui_render::TOOL_RUNNING) {
             return false;
         }
-        return !it.text.starts_with("[background]") && it.text.find("Running in background").is_none();
+        !it.text.starts_with("[background]") && it.text.find("Running in background").is_none()
     }
 
     // `source` tells borgd which action asked, for the note the agent gets.
@@ -4773,7 +4773,7 @@ impl AppController {
                 break;
             }
         }
-        return None;
+        None
     }
 
     // Right click on a transcript entry: background a running action, copy it, expand/collapse, rewind.
@@ -4807,7 +4807,7 @@ impl AppController {
                 out = self.model.items[idx].ref_id.copy();
             }
         }
-        return out;
+        out
     }
 
     // Runs the accepted option `option` of the open picker.
@@ -5188,7 +5188,7 @@ impl AppController {
         r := self.state.composer_sel.normalized();
         self.state.composer_sel.clear();
         self.state.composer.cursor = r.start.min(self.state.composer.text.len());
-        return self.state.composer.delete_range(r.start, r.end);
+        self.state.composer.delete_range(r.start, r.end)
     }
 
     // Shift+arrows extend the composer selection from the cursor.
@@ -5211,7 +5211,7 @@ impl AppController {
 
     fn composer_text_width(&self) -> u64 {
         w := tui_widgets::composer_text_rect(self.model.layout).w.u64();
-        return if w > 0 { w } else { 72 };
+        if w > 0 { w } else { 72 }
     }
 
     // Moves the composer cursor by one visual line up or down (respecting wrapping and
@@ -5252,7 +5252,7 @@ impl AppController {
             off += d.len.max(1);
         }
         self.state.composer.preferred_column = Some(desired);
-        return Some((cl.starts[target_row] + off).min(self.state.composer.text.len()));
+        Some((cl.starts[target_row] + off).min(self.state.composer.text.len()))
     }
 
     fn move_composer_to(&mut self, to: u64, selecting: bool, keep_pref_col: bool) {
@@ -6013,7 +6013,7 @@ impl AppController {
     }
 
     fn dictation_rest(&self) -> tui_state::DictState {
-        return if self.dict_enabled && self.dict_ready { tui_state::DictState::Idle } else { tui_state::DictState::Off };
+        if self.dict_enabled && self.dict_ready { tui_state::DictState::Idle } else { tui_state::DictState::Off }
     }
 
     // Super+V, Alt+V or a click on the microphone: stops and transcribes a recording, starts one
@@ -6158,7 +6158,7 @@ impl AppController {
         if (s != .Live) && (s != .Sync) { return false; }
         // An EOF or timeout may already have retired this generation while its
         // LinkState event is still waiting to be consumed by the next pump.
-        return (self.client == 0) || unsafe { ffi_client::borg_client_ready(self.client) == 1 };
+        (self.client == 0) || unsafe { ffi_client::borg_client_ready(self.client) == 1 }
     }
 
     // Sends `method` with `params_json` to borgd's `borg.control` extension; the reply arrives at
@@ -6177,7 +6177,7 @@ impl AppController {
             return u8[];
         }
         self.rpcs.push(PendingRpc { req_id: id.copy(), method: method.copy(), buf: u8[], total: 0 });
-        return id;
+        id
     }
 
     // `call_rpc` that says so when borgd cannot be reached.
@@ -6186,7 +6186,7 @@ impl AppController {
             return true;
         }
         self.notice("borgd is not connected", true);
-        return false;
+        false
     }
 
     fn rpc_pending(&self, method: &[u8]) -> bool {
@@ -6195,14 +6195,14 @@ impl AppController {
                 return true;
             }
         }
-        return false;
+        false
     }
 
     fn session_params(&self) -> u8[] {
         if self.session_id.len() != 16 {
             return "{}".bytes().copy();
         }
-        return jtext(json::Member[jm("session_id", js(&format_uuid(&self.session_id)))]);
+        jtext(json::Member[jm("session_id", js(&format_uuid(&self.session_id)))])
     }
 
     // One piece of a reply, placed at its offset (a repeat is skipped). Once `total` bytes are in
@@ -6501,7 +6501,7 @@ impl AppController {
         };
         self.apply_recalled_prompt(&p.text, &p.blobs);
         self.state.dirty.mark(tui_state::DIRTY_FULL_REDRAW);
-        return true;
+        true
     }
 
     // `/extensions`: each Blu extension with its state and tool count, and the skill count.
@@ -6760,7 +6760,7 @@ impl AppController {
         if self.model.cwd.len() != 0 {
             m.push(jm("cwd", js(&self.model.cwd)));
         }
-        return jtext(m);
+        jtext(m)
     }
 
     fn on_link_ready(&mut self) {
@@ -7570,13 +7570,13 @@ impl AppController {
     // The selection endpoint under terminal cell (x, y), clamped into the transcript viewport.
     fn point_at(&self, x: u16, y: u16) -> tui_select::SelectionPoint {
         lay := self.model.layout;
-        return tui_select::selection_point_from_viewport(&self.model.sel_ranges, &self.model.rendered.lines, lay.x0, lay.transcript_y, lay.text_w, lay.transcript_h.max(1), self.model.first_visible, x, y);
+        tui_select::selection_point_from_viewport(&self.model.sel_ranges, &self.model.rendered.lines, lay.x0, lay.transcript_y, lay.text_w, lay.transcript_h.max(1), self.model.first_visible, x, y)
     }
 
     fn in_transcript(&self, x: u16, y: u16) -> bool {
         _ := x;
         lay := self.model.layout;
-        return !lay.launch && (y >= lay.transcript_y) && (y < lay.transcript_y + lay.transcript_h);
+        !lay.launch && (y >= lay.transcript_y) && (y < lay.transcript_y + lay.transcript_h)
     }
 
     // The composer byte offset under (x, y) in the composer's text cells.
@@ -7589,7 +7589,7 @@ impl AppController {
         cl := tui_widgets::composer_layout(&c.text, c.cursor, r.w.u64());
         row := (self.model.composer_first + sub(y.u64(), r.y.u64()).min(sub(r.h.u64(), 1))).min(sub(cl.lines.len(), 1));
         col := sub(x.u64(), r.x.u64());
-        return (cl.starts[row] + byte_at_col(&cl.lines[row], col)).min(c.text.len());
+        (cl.starts[row] + byte_at_col(&cl.lines[row], col)).min(c.text.len())
     }
 
     // Dragging above or below the composer band extends selection to the start/end of the draft.
@@ -7605,7 +7605,7 @@ impl AppController {
         if y >= lay.composer_y + lay.composer_h.max(1) {
             return c.text.len();
         }
-        return self.composer_offset_at(x, y);
+        self.composer_offset_at(x, y)
     }
 
     pub fn handle_mouse(&mut self, m: tui_term::MouseEvent) {
@@ -8147,7 +8147,7 @@ impl AppController {
         if it.kind == .Plan {
             return it.plan.len() != 0;
         }
-        return false;
+        false
     }
 
     pub fn open_tool_inspector(&mut self, i: u64) {
@@ -8295,7 +8295,7 @@ impl AppController {
             self.model.run_views.push(tui_widgets::RunUi { block_id: bid, expanded: true, scroll: to, follow: follow });
         }
         self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
-        return true;
+        true
     }
 
     // A transcript link opens in this machine's browser when there is one, else it is copied.
@@ -8718,15 +8718,15 @@ impl AppController {
                 return Some(i);
             }
         }
-        return None;
+        None
     }
 
     fn rects_overlap(ax: u16, ay: u16, aw: u16, ah: u16, b: tui_state::Rect) -> bool {
         if (aw == 0) || (ah == 0) || (b.w == 0) || (b.h == 0) {
             return false;
         }
-        return (ax.u64() < b.x.u64() + b.w.u64()) && (b.x.u64() < ax.u64() + aw.u64())
-            && (ay.u64() < b.y.u64() + b.h.u64()) && (b.y.u64() < ay.u64() + ah.u64());
+        (ax.u64() < b.x.u64() + b.w.u64()) && (b.x.u64() < ax.u64() + aw.u64())
+            && (ay.u64() < b.y.u64() + b.h.u64()) && (b.y.u64() < ay.u64() + ah.u64())
     }
 
     // Hand the viewer the original bytes, not the scaled tile or a path from the caption.
@@ -8769,7 +8769,7 @@ impl AppController {
                 }
             }
         }
-        return u8[];
+        u8[]
     }
 
     fn overlaps_floating_menu(&self, x: u16, y: u16, w: u16, h: u16, otag: u8) -> bool {
@@ -8793,7 +8793,7 @@ impl AppController {
                 None => {}
             }
         }
-        return AppController::rects_overlap(x, y, w, h, self.model.last_tooltip_rect);
+        AppController::rects_overlap(x, y, w, h, self.model.last_tooltip_rect)
     }
 
     fn draw_images(&mut self, out: &mut u8[], clear_kitty: bool) {
@@ -8967,7 +8967,7 @@ impl AppController {
             return true;
         }
         // Match a prompt borgd truncated to its 59 KB notice cap.
-        return (committed_text.len() >= 1000) && (opt_text.len() > committed_text.len()) && (opt_text[0..committed_text.len()] == committed_text[..]);
+        (committed_text.len() >= 1000) && (opt_text.len() > committed_text.len()) && (opt_text[0..committed_text.len()] == committed_text[..])
     }
 
     fn has_inflight_user_prompt(&self) -> bool {
@@ -8979,7 +8979,7 @@ impl AppController {
                 return true;
             }
         }
-        return false;
+        false
     }
 
     fn upsert_item(&mut self, item: tui_widgets::Item) {
@@ -9828,7 +9828,7 @@ impl AppController {
             }
             all.push(CachedBlock { block_id: b.block_id, bytes: bytes, created_ms: b.created_ms });
         }
-        return self.hydrate_cached_blocks(all);
+        self.hydrate_cached_blocks(all)
     }
 
     fn cached_block_prompt(bytes: &[u8]) -> u8[]? {
@@ -9844,14 +9844,14 @@ impl AppController {
                 }
             }
         }
-        return None;
+        None
     }
 
     fn decode_cached_item(bytes: &[u8], block_id: u64, wnow: u64) -> tui_widgets::Item? {
         m := borg_proto::Message::parse(bytes) ?? return None;
         m.validate(borg_proto::DESC_RENDER_BLOCK) ?? return None;
         rb := borg_proto::RenderBlock { s: m.root() };
-        return item_from_block(&rb, block_id, wnow);
+        item_from_block(&rb, block_id, wnow)
     }
 
     pub fn hydrate_cached_blocks(&mut self, blocks: CachedBlock[]) -> u64 {
@@ -9936,7 +9936,7 @@ impl AppController {
             self.push_composer_history_unique(p);
         }
         self.seed_composer_history();
-        return n;
+        n
     }
 
     // Matches OG `should_load_history_page`: page older blocks when scrolled within two viewports
@@ -9948,7 +9948,7 @@ impl AppController {
         vh := self.model.layout.transcript_h.u64().max(12);
         max_s := self.state.viewport.max_scroll();
         from_top := max_s - self.state.viewport.scroll.min(max_s);
-        return from_top <= vh * 2;
+        from_top <= vh * 2
     }
 
     pub fn load_older_history_page(&mut self, max_blocks: u64) -> u64 {
@@ -10012,7 +10012,7 @@ impl AppController {
         self.reindex_checkpoints();
         self.model.preserve_bottom_scroll = true;
         self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
-        return take;
+        take
     }
 
     pub fn load_all_older_history(&mut self) {
@@ -10037,7 +10037,7 @@ impl AppController {
                 None => {}
             }
         }
-        return true;
+        true
     }
 
     // ---- frames ----
@@ -10173,7 +10173,7 @@ impl AppController {
             self.cursor_sent = shape;
             tui_term::push_cursor_shape(out, if shape == 1 { tui_term::CursorShape::Bar } else if shape == 2 { tui_term::CursorShape::Block } else { tui_term::CursorShape::Underline });
         }
-        return out.len() - start;
+        out.len() - start
     }
 
     fn animate_child_spinner(&self) -> bool {
@@ -10184,12 +10184,12 @@ impl AppController {
                 }
             }
         }
-        return false;
+        false
     }
 
     // Sweeps and pulses animate while the stream pulse is active and animations are on.
     fn animating(&self) -> bool {
-        return self.model.settings.values.animations && self.state.pulse.is_active();
+        self.model.settings.values.animations && self.state.pulse.is_active()
     }
 
     fn active_refresh_fps(&self) -> u64 {
@@ -10198,22 +10198,22 @@ impl AppController {
         if fps == 0 {
             fps = 60;
         }
-        return fps.min(1000);
+        fps.min(1000)
     }
 
     // One frame at the refresh rate (the streaming rate while a turn runs).
     pub fn frame_interval_ms(&self) -> u64 {
-        return (1000 / self.active_refresh_fps()).max(1);
+        (1000 / self.active_refresh_fps()).max(1)
     }
 
     // Sub-millisecond display frame interval in nanoseconds for phase-locked tty pacing.
     pub fn frame_interval_ns(&self) -> u64 {
-        return (1000000000 / self.active_refresh_fps()).max(1000000);
+        (1000000000 / self.active_refresh_fps()).max(1000000)
     }
 
     // Wheel easing frame interval: matches the user's configured refresh rate up to 16 ms.
     pub fn scroll_interval_ms(&self) -> u64 {
-        return self.frame_interval_ms().min(tui_widgets::SCROLL_FRAME_MS);
+        self.frame_interval_ms().min(tui_widgets::SCROLL_FRAME_MS)
     }
 
     // Whether the controller has visual work ready to paint on the next display frame.
@@ -10236,7 +10236,7 @@ impl AppController {
         if self.img_deferred && !self.wheel.is_active() && ((self.img_settle_ms == 0) || (now_ms >= self.img_settle_ms)) {
             return true;
         }
-        return false;
+        false
     }
 
     fn any_running(&self) -> bool {
@@ -10245,13 +10245,13 @@ impl AppController {
                 return true;
             }
         }
-        return false;
+        false
     }
 
     // Whether the composer is in view: nothing covers it but the team drawer.
     fn composer_shown(&self) -> bool {
         (tag, _) := tui_widgets::top_overlay(&self.state);
-        return (tag == 0) || (tag == 8);
+        (tag == 0) || (tag == 8)
     }
 
     // Milliseconds until the controller needs to run again, or -1 to sleep until input: idle
@@ -10303,7 +10303,7 @@ impl AppController {
         if due == never {
             return -1;
         }
-        return (due - now_ms.min(due)).min(60000).i32();
+        (due - now_ms.min(due)).min(60000).i32()
     }
 }
 
@@ -10312,7 +10312,7 @@ impl ClientEvent {
         if self.kind != 0 {
             return self.kind.u64();
         }
-        return fallback.wrap_u64() & 65535;
+        fallback.wrap_u64() & 65535
     }
 }
 
@@ -10335,11 +10335,11 @@ fn sub(a: u64, b: u64) -> u64 {
     if a > b {
         return a - b;
     }
-    return 0;
+    0
 }
 
 fn is_space(b: u8) -> bool {
-    return (b == 32) || (b == 9) || (b == 10) || (b == 13);
+    (b == 32) || (b == 9) || (b == 10) || (b == 13)
 }
 
 // Display column -> byte offset in a line of text.
@@ -10357,7 +10357,7 @@ fn byte_at_col(s: &[u8], col: u64) -> u64 {
         w += tui_term::char_width(d.cp);
         i += d.len;
     }
-    return s.len();
+    s.len()
 }
 
 // Where the word ending at `cursor` starts.
@@ -10366,7 +10366,7 @@ fn mention_start(text: &[u8], cursor: u64) -> u64 {
     while (i > 0) && !is_space(text[i - 1]) {
         i -= 1;
     }
-    return i;
+    i
 }
 
 // The query of an `@mention` being typed at `cursor`, if the word there is one.
@@ -10375,7 +10375,7 @@ fn mention_query(text: &[u8], cursor: u64) -> u8[]? {
     if (start < cursor) && (text[start] == 64) {
         return Some(text[start + 1..cursor].copy());
     }
-    return None;
+    None
 }
 
 fn line_start(text: &[u8], at: u64) -> u64 {
@@ -10383,7 +10383,7 @@ fn line_start(text: &[u8], at: u64) -> u64 {
     while (i > 0) && (text[i - 1] != 10) {
         i -= 1;
     }
-    return i;
+    i
 }
 
 fn line_end(text: &[u8], at: u64) -> u64 {
@@ -10391,7 +10391,7 @@ fn line_end(text: &[u8], at: u64) -> u64 {
     while (i < text.len()) && (text[i] != 10) {
         i += 1;
     }
-    return i;
+    i
 }
 
 fn basename(path: &[u8]) -> &[u8] {
@@ -10403,7 +10403,7 @@ fn basename(path: &[u8]) -> &[u8] {
     while (i > 0) && (path[i - 1] != 47) {
         i -= 1;
     }
-    return path[i..end];
+    path[i..end]
 }
 
 // ---- CLI ----
@@ -10445,7 +10445,7 @@ fn hex_val(c: u8) -> u8? {
     } else if (c >= 65) && (c <= 70) {
         return Some(c - 55);
     }
-    return None;
+    None
 }
 
 // `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` (or 32 bare hex digits) -> 16 bytes.
@@ -10467,7 +10467,7 @@ pub fn parse_uuid(text: &[u8]) -> u8[]? {
     for k in 16 {
         out.push(digits[2 * k] * 16 + digits[2 * k + 1]);
     }
-    return Some(out);
+    Some(out)
 }
 
 pub fn format_uuid(id: &[u8]) -> u8[] {
@@ -10479,13 +10479,13 @@ pub fn format_uuid(id: &[u8]) -> u8[] {
         }
         out.push(c);
     }
-    return out;
+    out
 }
 
 fn cli_error(msg: &[u8]) -> Cli {
     mut c := Cli { command: .Error, session: u8[], resume_latest: false, connect: u8[], ca_file: u8[], pair_uri: u8[], db: u8[], prompt: u8[], decode: u8[], json: false, rest: u8[][], error: msg.copy() };
     c.command = .Error;
-    return c;
+    c
 }
 
 // Parses `borg` arguments (without argv[0]).
@@ -10626,13 +10626,13 @@ pub fn parse_cli(args: &u8[][]) -> Cli {
         }
         c.prompt = words.join(" ");
     }
-    return c;
+    c
 }
 
 // ---- paths ----
 
 fn env_or(name: &[u8]) -> u8[] {
-    return process::var(name) ?? u8[];
+    process::var(name) ?? u8[]
 }
 
 fn is_dir(path: &[u8]) -> bool {
@@ -10657,7 +10657,7 @@ pub fn default_db() -> u8[] {
 pub fn cstring(s: &[u8]) -> u8[] {
     mut out := s.copy();
     out.push(0);
-    return out;
+    out
 }
 
 @if target.os == .linux {
@@ -10699,7 +10699,7 @@ pub fn cstring(s: &[u8]) -> u8[] {
                 return (-1, false);
             }
         }
-        return (fd.val.wrap_i32(), false);
+        (fd.val.wrap_i32(), false)
     }
 }
 
@@ -10707,7 +10707,7 @@ pub fn socket_alive(path: &[u8]) -> bool {
     (fd, busy) := dial_local(path);
     if fd < 0 { return busy; } // Don't spawn another daemon for a full backlog.
     unsafe { ffi_sys::borg_fd_close(fd.i64()); }
-    return true;
+    true
 }
 
 // ---- transport targets ----
@@ -10941,12 +10941,12 @@ fn poll_add(fds: &mut u8[], fd: i64) {
 
 fn poll_ready(fds: &u8[], k: u64) -> bool {
     // revents: POLLIN | POLLHUP | POLLERR
-    return (fds[8 * k + 6] & 25) != 0;
+    (fds[8 * k + 6] & 25) != 0
 }
 
 fn poll_ready_any(fds: &u8[], k: u64) -> bool {
     // revents: POLLIN | POLLOUT | POLLHUP | POLLERR
-    return (fds[8 * k + 6] & 29) != 0;
+    (fds[8 * k + 6] & 29) != 0
 }
 
 fn write_fd(fd: i64, bytes: &[u8]) -> bool {
@@ -10957,7 +10957,7 @@ fn write_fd(fd: i64, bytes: &[u8]) -> bool {
     unsafe {
         rc = ffi_sys::borg_tty_write_all(fd, bytes);
     }
-    return rc == 0;
+    rc == 0
 }
 
 struct TtyMetrics {
@@ -10985,7 +10985,7 @@ fn tty_metrics() -> TtyMetrics {
         ch := (ph.val / rows.val).max(1);
         return TtyMetrics { size: sz, cell_w: cw, cell_h: ch, cell_known: true };
     }
-    return TtyMetrics { size: sz, cell_w: 10, cell_h: 20, cell_known: false };
+    TtyMetrics { size: sz, cell_w: 10, cell_h: 20, cell_known: false }
 }
 
 fn mono_ms() -> u64 {
@@ -10993,7 +10993,7 @@ fn mono_ms() -> u64 {
     unsafe {
         t = ffi_sys::borg_mono_ms();
     }
-    return t;
+    t
 }
 
 fn mono_ns() -> u64 {
@@ -11001,7 +11001,7 @@ fn mono_ns() -> u64 {
     unsafe {
         t = ffi_sys::borg_mono_ns();
     }
-    return t;
+    t
 }
 
 fn fd_readable(fd: i64) -> bool {
@@ -11014,13 +11014,13 @@ fn fd_readable(fd: i64) -> bool {
     unsafe {
         ready = c_poll(pfd.cptr_mut(), 1, 0);
     }
-    return (ready > 0) && poll_ready(&pfd, 0);
+    (ready > 0) && poll_ready(&pfd, 0)
 }
 
 fn dummy_conn() -> net_tunnel::Conn {
     mut c := net_tunnel::Conn::new(net_tunnel::TlsStream::plain(net_tunnel::TcpStream { fd: -1 }));
     c.failed = true;
-    return c;
+    c
 }
 
 // The client side of the loop: transport and outbox plumbing between `borg_client` and local IPC,
@@ -11079,18 +11079,18 @@ impl Link {
         if self.has_conn {
             return self.conn.fd().i64();
         }
-        return -1;
+        -1
     }
 
     fn poll_events(&self) -> u64 {
         if self.has_conn {
             return self.conn.events();
         }
-        return 0;
+        0
     }
 
     fn has_pending(&self) -> bool {
-        return self.has_conn && self.conn.has_pending();
+        self.has_conn && self.conn.has_pending()
     }
 
     fn flush_pending(&mut self, app: &mut AppController, now: u64) {
@@ -11211,7 +11211,7 @@ impl Link {
                 }
             };
         }
-        return Some(net_tunnel::TlsStream::plain(tcp));
+        Some(net_tunnel::TlsStream::plain(tcp))
     }
 
     fn dial(&mut self, gen: u64, route: u32, now: u64) {
@@ -11434,7 +11434,7 @@ impl Link {
         if at == ffi_client::BORG_CLIENT_NO_DEADLINE {
             return -1;
         }
-        return (at - now.min(at)).min(60000).i32();
+        (at - now.min(at)).min(60000).i32()
     }
 }
 
@@ -11444,7 +11444,7 @@ fn enqueue(c: u64, kind: u32, cmd_id: &[u8], capnp: &[u8], now: u64) -> i32 {
         id := if cmd_id.len() == 16 { cmd_id.cptr() } else { CPtr::null() };
         rc = ffi_client::borg_client_enqueue_command(c, kind, id, capnp, now);
     }
-    return rc;
+    rc
 }
 
 // Hands every queued command to the client engine (mutating kinds land in its durable SQLite
@@ -11462,7 +11462,7 @@ pub fn flush_outbox(app: &mut AppController, c: u64, now: u64) -> u64 {
             app.notice(&msg, true);
         }
     }
-    return accepted;
+    accepted
 }
 
 fn flush_blobs(app: &mut AppController, c: u64, now: u64) -> u64 {
@@ -11485,7 +11485,7 @@ fn flush_blobs(app: &mut AppController, c: u64, now: u64) -> u64 {
             break;
         }
     }
-    return sent;
+    sent
 }
 
 fn split_editor_argv(spec: &[u8], path: &[u8]) -> u8[][] {
@@ -11511,7 +11511,7 @@ fn split_editor_argv(spec: &[u8], path: &[u8]) -> u8[][] {
         argv.push((if borg_paths::windows() { "notepad.exe" } else { "vi" }).bytes().copy());
     }
     argv.push(path.copy());
-    return argv;
+    argv
 }
 
 fn launch_editor(path: &[u8]) -> u8[] {
@@ -11568,7 +11568,7 @@ fn min_timeout(a: i32, b: i32) -> i32 {
     if b < 0 {
         return a;
     }
-    return a.min(b);
+    a.min(b)
 }
 
 // Runs the TUI on the controlling tty until /quit, Ctrl+D or a double Ctrl+C. Returns the exit
@@ -11847,5 +11847,5 @@ pub fn run(opts: RunOptions) -> i32 {
         sid_s := format_uuid(&resume_sid).to_text_lossy();
         println(f"\nCopy and paste the line below to resume:\nborg resume {sid_s}");
     }
-    return 0;
+    0
 }

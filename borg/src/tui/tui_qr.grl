@@ -20,7 +20,7 @@ pub struct QrCode {
 
 impl QrCode {
     pub fn is_dark(&self, x: u64, y: u64) -> bool {
-        return (x < self.size) && (y < self.size) && (self.dark[y * self.size + x] != 0);
+        (x < self.size) && (y < self.size) && (self.dark[y * self.size + x] != 0)
     }
 }
 
@@ -34,17 +34,17 @@ fn raw_data_modules(ver: u64) -> u64 {
             n -= 36;
         }
     }
-    return n;
+    n
 }
 
 fn data_codewords(ver: u64) -> u64 {
-    return raw_data_modules(ver) / 8 - ECC_PER_BLOCK[ver].u64() * BLOCKS[ver].u64();
+    raw_data_modules(ver) / 8 - ECC_PER_BLOCK[ver].u64() * BLOCKS[ver].u64()
 }
 
 // Bytes a version holds: 4 mode bits and an 8-bit (versions 1–9) or 16-bit count come first.
 pub fn byte_capacity(ver: u64) -> u64 {
     count_bits: u64 = if ver <= 9 { 8 } else { 16 };
-    return (data_codewords(ver) * 8 - 4 - count_bits) / 8;
+    (data_codewords(ver) * 8 - 4 - count_bits) / 8
 }
 
 fn gf_mul(x: u64, y: u64) -> u64 {
@@ -55,7 +55,7 @@ fn gf_mul(x: u64, y: u64) -> u64 {
         z = ((z << 1) ^ ((z >> 7) * 285)) & 255;
         z ^= ((y >> i) & 1) * x;
     }
-    return z;
+    z
 }
 
 fn rs_divisor(degree: u64) -> u64[] {
@@ -71,7 +71,7 @@ fn rs_divisor(degree: u64) -> u64[] {
         }
         root = gf_mul(root, 2);
     }
-    return out;
+    out
 }
 
 fn rs_remainder(data: &[u8], divisor: &u64[]) -> u8[] {
@@ -91,7 +91,7 @@ fn rs_remainder(data: &[u8], divisor: &u64[]) -> u8[] {
     for v in &rem {
         out.push(v.u8());
     }
-    return out;
+    out
 }
 
 struct Bits {
@@ -132,7 +132,7 @@ fn codewords(data: &[u8], ver: u64) -> u8[] {
         bits.bytes.push(pad.u8());
         pad = if pad == 236 { 17 } else { 236 };
     }
-    return bits.bytes;
+    bits.bytes
 }
 
 // Splits the codewords into blocks, appends each block's ECC and interleaves them.
@@ -164,7 +164,7 @@ fn interleave(data: &u8[], ver: u64) -> u8[] {
             }
         }
     }
-    return out;
+    out
 }
 
 struct Grid {
@@ -311,11 +311,11 @@ impl Grid {
 }
 
 fn gap(a: u64, b: u64) -> u64 {
-    return if a > b { a - b } else { b - a };
+    if a > b { a - b } else { b - a }
 }
 
 fn bit(v: u64, i: u64) -> bool {
-    return ((v >> i) & 1) != 0;
+    ((v >> i) & 1) != 0
 }
 
 fn masked(mask: u64, x: u64, y: u64) -> bool {
@@ -334,7 +334,7 @@ fn masked(mask: u64, x: u64, y: u64) -> bool {
     } else if mask == 6 {
         return (x * y % 2 + x * y % 3) % 2 == 0;
     }
-    return ((x + y) % 2 + x * y % 3) % 2 == 0;
+    ((x + y) % 2 + x * y % 3) % 2 == 0
 }
 
 fn alignment_positions(ver: u64, size: u64) -> u64[] {
@@ -352,7 +352,7 @@ fn alignment_positions(ver: u64, size: u64) -> u64[] {
         p -= step;
         i -= 1;
     }
-    return out;
+    out
 }
 
 // The module at (x, y) along a row (`by_row`) or a column; outside the symbol is light.
@@ -360,7 +360,7 @@ fn module(dark: &u8[], n: u64, line: u64, i: u64, by_row: bool) -> u8 {
     if i >= n {
         return 0;
     }
-    return if by_row { dark[line * n + i] } else { dark[i * n + line] };
+    if by_row { dark[line * n + i] } else { dark[i * n + line] }
 }
 
 const FINDER_LIKE: [7]u8 = [1, 0, 1, 1, 1, 0, 1];
@@ -382,7 +382,7 @@ fn finder_like(dark: &u8[], n: u64, line: u64, at: u64, by_row: bool) -> bool {
             after = false;
         }
     }
-    return before || after;
+    before || after
 }
 
 // The standard penalty: runs of five or more (N1), 2×2 blocks (N2), finder-like patterns (N3) and
@@ -424,7 +424,7 @@ fn penalty(dark: &u8[], n: u64) -> u64 {
     }
     total := n * n;
     k := (gap(count * 20, total * 10) + total - 1) / total - 1;
-    return score + k * 10;
+    score + k * 10
 }
 
 // `data` as the smallest QR symbol that holds it; None beyond version 40 (2953 bytes).
@@ -454,7 +454,7 @@ pub fn encode(data: &[u8]) -> QrCode? {
     }
     g.apply_mask(best);
     g.format(best);
-    return Some(QrCode { version: ver, size: size, mask: best, dark: g.dark });
+    Some(QrCode { version: ver, size: size, mask: best, dark: g.dark })
 }
 
 // Dense1x2 rows: two modules per cell, dark modules as the glyph, so draw them dark on light.
@@ -477,7 +477,7 @@ pub fn dense_rows(code: &QrCode) -> u8[][] {
         y += 2;
     }
     rows.push(blank);
-    return rows;
+    rows
 }
 
 // `data` as Dense1x2 rows; empty when it does not fit a QR symbol.
@@ -496,5 +496,5 @@ pub fn terminal_text(data: &[u8]) -> u8[] {
         out.append(&row);
         out.append("\x1b[0m\n");
     }
-    return out;
+    out
 }

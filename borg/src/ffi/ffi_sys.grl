@@ -171,14 +171,14 @@ pub struct CaptureOutput {
 
 impl CaptureOutput {
     pub fn succeeded(&self) -> bool {
-        return (self.state == BORG_PROC_EXITED) && (self.code == 0);
+        (self.state == BORG_PROC_EXITED) && (self.code == 0)
     }
 }
 
 fn cap_cstr(s: &[u8]) -> u8[] {
     mut out := s.copy();
     out.push(0);
-    return out;
+    out
 }
 
 fn cap_ptr_table(items: &u8[][]) -> u8[] {
@@ -192,7 +192,7 @@ fn cap_ptr_table(items: &u8[][]) -> u8[] {
     for _ in 8 {
         ptrs.push(0);
     }
-    return ptrs;
+    ptrs
 }
 
 fn cap_poll_push_ev(fds: &mut u8[], fd: i64, ev: u8) {
@@ -465,5 +465,5 @@ pub fn run_feed_stdin(argv: &u8[][], env_entries: &u8[][]?, stdin_data: &[u8]) -
         unsafe { c_sys_poll(dummy.cptr_mut(), 0, 2); }
         spins += 1;
     }
-    return write_ok && (st.state == BORG_PROC_EXITED) && (st.code == 0);
+    write_ok && (st.state == BORG_PROC_EXITED) && (st.code == 0)
 }

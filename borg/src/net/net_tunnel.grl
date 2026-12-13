@@ -84,14 +84,14 @@ pub enum NetError: u8 {
 pub fn own(s: &[u8]) -> u8[] {
     mut out := u8[];
     out.append(s);
-    return out;
+    out
 }
 
 // NUL-terminated copy for `CStr` / `CPtr` arguments.
 pub fn cz(s: &[u8]) -> u8[] {
     mut out := own(s);
     out.push(0);
-    return out;
+    out
 }
 
 pub fn now_ms() -> u64 {
@@ -99,7 +99,7 @@ pub fn now_ms() -> u64 {
     unsafe {
         t = ffi_sys::borg_mono_ms();
     }
-    return t;
+    t
 }
 
 pub fn wall_ms() -> u64 {
@@ -107,7 +107,7 @@ pub fn wall_ms() -> u64 {
     unsafe {
         t = ffi_sys::borg_wall_ms();
     }
-    return t.u64();
+    t.u64()
 }
 
 pub fn random_bytes(n: u64) -> u8[] {
@@ -115,7 +115,7 @@ pub fn random_bytes(n: u64) -> u8[] {
     unsafe {
         ffi_sys::borg_csprng(&mut out);
     }
-    return out;
+    out
 }
 
 // Constant-time equality (tickets, pinned identities).
@@ -127,7 +127,7 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     for i, x in a {
         d = d | (x ^ b[i]);
     }
-    return d == 0;
+    d == 0
 }
 
 pub fn hex(data: &[u8]) -> u8[] {
@@ -137,7 +137,7 @@ pub fn hex(data: &[u8]) -> u8[] {
         out.push(digits[(c >> 4).u64()]);
         out.push(digits[(c & 15).u64()]);
     }
-    return out;
+    out
 }
 
 fn hex_digit(c: u8) -> u64? {
@@ -150,7 +150,7 @@ fn hex_digit(c: u8) -> u64? {
     if (c >= 65) && (c <= 70) {
         return Some((c - 55).u64());
     }
-    return None;
+    None
 }
 
 pub fn unhex(text: &[u8]) -> u8[]? {
@@ -165,11 +165,11 @@ pub fn unhex(text: &[u8]) -> u8[]? {
         out.push(((hi << 4) | lo).wrap_u8());
         i += 2;
     }
-    return Some(out);
+    Some(out)
 }
 
 fn b64url_alphabet() -> &'static [u8] {
-    return b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 }
 
 // RFC 4648 section 5 base64url without padding (relay tickets, DPoP tokens, identities).
@@ -196,7 +196,7 @@ pub fn b64url(data: &[u8]) -> u8[] {
         }
         i += 3;
     }
-    return out;
+    out
 }
 
 fn b64url_value(c: u8) -> u64? {
@@ -215,7 +215,7 @@ fn b64url_value(c: u8) -> u64? {
     if c == 95 {
         return Some(63);
     }
-    return None;
+    None
 }
 
 // Strict unpadded base64url decode (non-canonical trailing bits rejected).
@@ -239,7 +239,7 @@ pub fn unb64url(text: &[u8]) -> u8[]? {
     if acc != 0 {
         return None;
     }
-    return Some(out);
+    Some(out)
 }
 
 fn put_le16(out: &mut u8[], v: u64) {
@@ -255,7 +255,7 @@ pub fn put_be32(out: &mut u8[], v: u64) {
 }
 
 pub fn get_be32(b: &[u8]) -> u64 {
-    return (b[0].u64() << 24) | (b[1].u64() << 16) | (b[2].u64() << 8) | b[3].u64();
+    (b[0].u64() << 24) | (b[1].u64() << 16) | (b[2].u64() << 8) | b[3].u64()
 }
 
 fn errno() -> i32 {
@@ -263,7 +263,7 @@ fn errno() -> i32 {
     unsafe {
         c_memcpy_from(b.cptr_mut(), c_errno_location(), 4);
     }
-    return (b[0].u64() | (b[1].u64() << 8) | (b[2].u64() << 16) | (b[3].u64() << 24)).wrap_i32();
+    (b[0].u64() | (b[1].u64() << 8) | (b[2].u64() << 16) | (b[3].u64() << 24)).wrap_i32()
 }
 
 // A failed write to a closed peer must be an error return, never a process-killing signal.
@@ -302,7 +302,7 @@ pub fn split_host_port(addr: &[u8]) -> (u8[], u8[])? {
             return Some((own(addr[..colon]), own(addr[colon + 1..])));
         }
     }
-    return None;
+    None
 }
 
 // Resolves numeric or DNS `host:port` through getaddrinfo (IPv4 and IPv6). An empty host or `*`
@@ -362,7 +362,7 @@ fn resolve(addr: &[u8], passive: bool) -> NetError!SockAddr[] {
     if out.len() == 0 {
         return NetError::Resolve;
     }
-    return out;
+    out
 }
 
 fn set_nonblocking(fd: i32) -> bool {
@@ -371,7 +371,7 @@ fn set_nonblocking(fd: i32) -> bool {
         flags := c_fcntl(fd, F_GETFL, 0);
         ok = (flags >= 0) && (c_fcntl(fd, F_SETFL, flags.i64() | O_NONBLOCK) == 0);
     }
-    return ok;
+    ok
 }
 
 fn set_int_opt(fd: i32, level: i32, name: i32, v: u64) -> bool {
@@ -381,7 +381,7 @@ fn set_int_opt(fd: i32, level: i32, name: i32, v: u64) -> bool {
     unsafe {
         rc = c_setsockopt(fd, level, name, val.cptr(), 4);
     }
-    return rc == 0;
+    rc == 0
 }
 
 fn socket_error(fd: i32) -> i32 {
@@ -395,7 +395,7 @@ fn socket_error(fd: i32) -> i32 {
     if rc != 0 {
         return -1;
     }
-    return (val[0].u64() | (val[1].u64() << 8)).wrap_i32();
+    (val[0].u64() | (val[1].u64() << 8)).wrap_i32()
 }
 
 fn close_fd(fd: i32) {
@@ -432,7 +432,7 @@ pub fn poll_fds(fds: &[i32], events: &[u64], timeout_ms: u64) -> u64[] {
     for i in n {
         out.push(buf[i * 8 + 6].u64() | (buf[i * 8 + 7].u64() << 8));
     }
-    return out;
+    out
 }
 
 // Waits for one fd; true when any requested event (or an error/hangup) is ready.
@@ -440,7 +440,7 @@ pub fn wait_fd(fd: i32, events: u64, timeout_ms: u64) -> bool {
     fds := i32[fd];
     ev := u64[events];
     r := poll_fds(fds[..], ev[..], timeout_ms);
-    return r[0] != 0;
+    r[0] != 0
 }
 
 // ---- TCP --------------------------------------------------------------------------------------
@@ -459,7 +459,7 @@ pub struct Io {
 }
 
 fn io(st: IoStatus, n: u64) -> Io {
-    return Io { st: st, n: n };
+    Io { st: st, n: n }
 }
 
 pub struct TcpListener {
@@ -496,7 +496,7 @@ impl TcpListener {
             }
             return TcpListener { fd: fd, port: (name[2].u64() << 8) | name[3].u64() };
         }
-        return NetError::Bind;
+        NetError::Bind
     }
 
     // Next pending connection, already non-blocking with TCP_NODELAY; None when none is queued.
@@ -556,7 +556,7 @@ impl TcpStream {
             close_fd(fd);
             return NetError::Connect;
         }
-        return TcpStream { fd: fd };
+        TcpStream { fd: fd }
     }
 
     // Connected (true), still pending (false) or failed.
@@ -567,7 +567,7 @@ impl TcpStream {
         if socket_error(self.fd) != 0 {
             return NetError::Connect;
         }
-        return true;
+        true
     }
 
     // Blocking-with-deadline connect.
@@ -581,7 +581,7 @@ impl TcpStream {
             s.close();
             return NetError::Connect;
         }
-        return s;
+        s
     }
 
     pub fn read(&self, buf: &mut [u8]) -> Io {
@@ -643,7 +643,7 @@ fn tls_error_text(conn: u64) -> u8[] {
     if len > 255 {
         len = 255;
     }
-    return own(buf[..len]);
+    own(buf[..len])
 }
 
 // Client context trusting `ca_file` exclusively (empty: the system store), offering ALPN `alpn`
@@ -669,7 +669,7 @@ pub fn tls_client_ctx(ca_file: &[u8], alpn: &[u8]) -> NetError!u64 {
     if ctx == 0 {
         return NetError::Tls;
     }
-    return ctx;
+    ctx
 }
 
 pub fn tls_server_ctx(cert_path: &[u8], key_path: &[u8], alpn: &[u8]) -> NetError!u64 {
@@ -690,7 +690,7 @@ pub fn tls_server_ctx(cert_path: &[u8], key_path: &[u8], alpn: &[u8]) -> NetErro
     if ctx == 0 {
         return NetError::Tls;
     }
-    return ctx;
+    ctx
 }
 
 pub struct EphemeralTls {
@@ -710,7 +710,7 @@ pub fn tls_ephemeral(cn: &[u8]) -> NetError!EphemeralTls {
     if ctx == 0 {
         return NetError::Tls;
     }
-    return EphemeralTls { ctx: ctx, cert_pem: own(pem[..n.val]) };
+    EphemeralTls { ctx: ctx, cert_pem: own(pem[..n.val]) }
 }
 
 pub fn tls_client_ctx_free(ctx: u64) {
@@ -742,7 +742,7 @@ fn tls_io(rc: i32, n: u64) -> Io {
     if rc == ffi_tls::BORG_TLS_EOF {
         return io(.Eof, 0);
     }
-    return io(.Error, 0);
+    io(.Error, 0)
 }
 
 // A TCP stream with optional TLS (`ssl` 0 = plaintext, e.g. behind a reverse proxy).
@@ -754,7 +754,7 @@ pub struct TlsStream {
 
 impl TlsStream {
     pub fn plain(tcp: TcpStream) -> TlsStream {
-        return TlsStream { tcp: tcp, ssl: 0, ready: true };
+        TlsStream { tcp: tcp, ssl: 0, ready: true }
     }
 
     pub fn client(tcp: TcpStream, ctx: u64, sni: &[u8]) -> NetError!TlsStream {
@@ -768,7 +768,7 @@ impl TlsStream {
             t.close();
             return NetError::Tls;
         }
-        return TlsStream { tcp: tcp, ssl: ssl, ready: false };
+        TlsStream { tcp: tcp, ssl: ssl, ready: false }
     }
 
     pub fn server(tcp: TcpStream, ctx: u64) -> NetError!TlsStream {
@@ -781,7 +781,7 @@ impl TlsStream {
             t.close();
             return NetError::Tls;
         }
-        return TlsStream { tcp: tcp, ssl: ssl, ready: false };
+        TlsStream { tcp: tcp, ssl: ssl, ready: false }
     }
 
     // Ok once the handshake completed.
@@ -797,7 +797,7 @@ impl TlsStream {
         if r.st == .Ok {
             self.ready = true;
         }
-        return r;
+        r
     }
 
     pub fn read(&mut self, buf: &mut [u8]) -> Io {
@@ -809,7 +809,7 @@ impl TlsStream {
         unsafe {
             rc = ffi_tls::borg_tls_read(self.ssl, buf, &mut n);
         }
-        return tls_io(rc, n.val);
+        tls_io(rc, n.val)
     }
 
     pub fn write(&mut self, data: &[u8]) -> Io {
@@ -821,7 +821,7 @@ impl TlsStream {
         unsafe {
             rc = ffi_tls::borg_tls_write(self.ssl, data, &mut n);
         }
-        return tls_io(rc, n.val);
+        tls_io(rc, n.val)
     }
 
     // Decrypted bytes already buffered inside OpenSSL (not visible to poll(2)).
@@ -833,7 +833,7 @@ impl TlsStream {
         unsafe {
             n = ffi_tls::borg_tls_pending(self.ssl);
         }
-        return n;
+        n
     }
 
     // Negotiated ALPN protocol ("" when none).
@@ -849,7 +849,7 @@ impl TlsStream {
         if (n <= 0) || (n > 63) {
             return u8[];
         }
-        return own(buf[..n.u64()]);
+        own(buf[..n.u64()])
     }
 
     // "<version> <cipher> <group>", e.g. "TLSv1.3 TLS_AES_256_GCM_SHA384 X25519MLKEM768".
@@ -865,11 +865,11 @@ impl TlsStream {
         if (n <= 0) || (n > 127) {
             return u8[];
         }
-        return own(buf[..n.u64()]);
+        own(buf[..n.u64()])
     }
 
     pub fn last_error(&self) -> u8[] {
-        return tls_error_text(self.ssl);
+        tls_error_text(self.ssl)
     }
 
     // Best-effort close_notify, then releases the TLS state and the descriptor.
@@ -906,18 +906,18 @@ pub struct Conn {
 
 impl Conn {
     pub fn new(s: TlsStream) -> Conn {
-        return Conn { s: s, rx: u8[], tx: u8[], tx_off: 0, connecting: false, eof: false, failed: false, blocked_on: 0, last_rx_ms: now_ms() };
+        Conn { s: s, rx: u8[], tx: u8[], tx_off: 0, connecting: false, eof: false, failed: false, blocked_on: 0, last_rx_ms: now_ms() }
     }
 
     // A connection whose TCP connect is still in progress (`TcpStream::open`).
     pub fn pending(s: TlsStream) -> Conn {
         mut c := Conn::new(s);
         c.connecting = true;
-        return c;
+        c
     }
 
     pub fn fd(&self) -> i32 {
-        return self.s.tcp.fd;
+        self.s.tcp.fd
     }
 
     pub fn send(&mut self, data: &[u8]) {
@@ -925,25 +925,25 @@ impl Conn {
     }
 
     pub fn backlog(&self) -> u64 {
-        return self.tx.len() - self.tx_off;
+        self.tx.len() - self.tx_off
     }
 
     pub fn is_dead(&self) -> bool {
-        return self.failed || (self.eof && (self.rx.len() == 0));
+        self.failed || (self.eof && (self.rx.len() == 0))
     }
 
     pub fn established(&self) -> bool {
-        return !self.connecting && self.s.ready;
+        !self.connecting && self.s.ready
     }
 
     pub fn take_rx(&mut self) -> u8[] {
-        return self.rx.replace(u8[]);
+        self.rx.replace(u8[])
     }
 
     // True when user-space buffers hold unread bytes (Conn.rx or OpenSSL's record buffer)
     // or the connection is dead and needs immediate teardown, so poll(2) must not sleep.
     pub fn has_pending(&self) -> bool {
-        return (self.rx.len() > 0) || (self.s.pending() > 0) || self.is_dead();
+        (self.rx.len() > 0) || (self.s.pending() > 0) || self.is_dead()
     }
 
     pub fn events(&self) -> u64 {
@@ -963,7 +963,7 @@ impl Conn {
         if self.backlog() > 0 {
             ev = ev | POLLOUT;
         }
-        return ev;
+        ev
     }
 
     // Non-blocking connect/handshake/write flush without reading inbound data into `rx`.
@@ -1035,7 +1035,7 @@ impl Conn {
             self.tx = self.tx[self.tx_off..].copy();
             self.tx_off = 0;
         }
-        return progress;
+        progress
     }
 
     // One non-blocking round; true when anything moved.
@@ -1069,7 +1069,7 @@ impl Conn {
                 return true;
             }
         }
-        return progress;
+        progress
     }
 
     // Flushes what the socket accepts within 200 ms, then closes.
@@ -1145,7 +1145,7 @@ pub fn identity_public(id: u64) -> u8[] {
     unsafe {
         ffi_crypto::borg_identity_serialize_public(id, &mut out, &mut n);
     }
-    return own(out[..n.val]);
+    own(out[..n.val])
 }
 
 pub fn identity_device_id(id: u64) -> u8[] {
@@ -1153,7 +1153,7 @@ pub fn identity_device_id(id: u64) -> u8[] {
     unsafe {
         ffi_crypto::borg_identity_device_id(id, out.cptr_mut());
     }
-    return out;
+    out
 }
 
 // Parses a serialized public identity into a handle (0 on failure); free with borg_identity_free.
@@ -1166,7 +1166,7 @@ pub fn identity_from_public(public: &[u8]) -> u64 {
     if rc != 0 {
         return 0;
     }
-    return h.val;
+    h.val
 }
 
 fn identity_free(h: u64) {
@@ -1214,7 +1214,7 @@ pub fn uuid_v7() -> u8[] {
     }
     id[6] = (id[6] & 15) | 112;
     id[8] = (id[8] & 63) | 128;
-    return id;
+    id
 }
 
 // BlobChunkCmd.data carries at most 4000 bytes; with its framing one chunk stays within the
@@ -1229,18 +1229,18 @@ fn blob_chunk(transfer_id: &[u8], offset: u64, data: &[u8]) -> borg_proto::Statu
     m.set_offset(&mut b, offset)?;
     m.set_data(&mut b, data)?;
     b.finish(borg_proto::Kind::BlobChunkCmd.u8().u64())?;
-    return own(b.bytes());
+    own(b.bytes())
 }
 
 fn empty_host() -> PairedHost {
-    return PairedHost { root_pub: u8[], server_public: u8[], cert_sig: u8[] };
+    PairedHost { root_pub: u8[], server_public: u8[], cert_sig: u8[] }
 }
 
 fn unit(msg: &[u8]) -> u8[] {
     mut out := u8[];
     put_le16(&mut out, msg.len());
     out.append(msg);
-    return out;
+    out
 }
 
 impl Tunnel {
@@ -1312,7 +1312,7 @@ impl Tunnel {
             return NetError::Crypto;
         }
         t.out.push(unit(hello[..n.val]));
-        return t;
+        t
     }
 
     // Server end; waits for a ClientHello (normal or pairing).
@@ -1325,15 +1325,15 @@ impl Tunnel {
         for c in &keys.clients {
             t.keys_clients.push(PeerIdentity { device_id: c.device_id.copy(), public: c.public.copy() });
         }
-        return t;
+        t
     }
 
     pub fn established(&self) -> bool {
-        return self.state == .Established;
+        self.state == .Established
     }
 
     pub fn is_done(&self) -> bool {
-        return (self.state == .Closed) || (self.state == .Failed);
+        (self.state == .Closed) || (self.state == .Failed)
     }
 
     fn fail(&mut self, code: i32) {
@@ -1597,12 +1597,12 @@ impl Tunnel {
         if self.inbox.len() == 0 {
             return None;
         }
-        return Some(self.inbox.remove(0));
+        Some(self.inbox.remove(0))
     }
 
     // Queues one Cap'n Proto v2 message on its lane (checked against the schema's lane rules).
     pub fn send(&mut self, lane: u64, kind: u64, stream_id: u64, payload: u8[]) -> net_mux::MuxError!() {
-        return self.sched.enqueue(lane, kind, stream_id, 0, payload);
+        self.sched.enqueue(lane, kind, stream_id, 0, payload)
     }
 
     // Auto-chunks `blob` into BlobChunkCmd messages that each fit the 4096-byte L3 cap; FIN marks
@@ -1619,7 +1619,7 @@ impl Tunnel {
             }
             self.sched.enqueue(net_mux::L3_BULK, kind, stream_id, flags, payload)?;
         }
-        return pieces.len();
+        pieces.len()
     }
 
     // Starts a new key epoch on the next sealed frame (receivers follow via FLAG_KEY_UPDATE).
@@ -1635,7 +1635,7 @@ impl Tunnel {
                 ffi_crypto::borg_aead_epochs(self.ch, &mut tx, &mut rx);
             }
         }
-        return (tx.val, rx.val);
+        (tx.val, rx.val)
     }
 
     // Next unit to put on the wire: pending handshake messages first, then the scheduler's next
@@ -1671,7 +1671,7 @@ impl Tunnel {
         }
         self.frames_tx += 1;
         wire.truncate(n.val);
-        return Some(wire);
+        Some(wire)
     }
 
     // Releases the handshake and channel state; further feeds are ignored.
@@ -1704,7 +1704,7 @@ enum Framing: u8 {
 
 fn ws_mask() -> [4]u8 {
     r := random_bytes(4);
-    return [r[0], r[1], r[2], r[3]];
+    [r[0], r[1], r[2], r[3]]
 }
 
 // One WebSocket message: masked when we are the client.
@@ -1712,7 +1712,7 @@ pub fn ws_message(client: bool, op: net_http::WsOpcode, payload: &[u8]) -> u8[] 
     if client {
         return net_http::ws_masked_frame(true, op, payload, ws_mask()) ?? u8[];
     }
-    return net_http::ws_frame(true, op, payload) ?? u8[];
+    net_http::ws_frame(true, op, payload) ?? u8[]
 }
 
 // RFC 6455 upgrade request for `Sec-WebSocket-Protocol: borg.v2` plus caller headers
@@ -1728,13 +1728,13 @@ pub fn ws_upgrade_request(host: &[u8], path: &[u8], key: &[u8], extra: &net_http
     for h in extra {
         hs.push(net_http::Header::new(h.name[..], h.value[..]));
     }
-    return net_http::write_request(b"GET", path, host, &hs, b"") ?? return NetError::Http;
+    net_http::write_request(b"GET", path, host, &hs, b"") ?? return NetError::Http
 }
 
 pub fn dpop_header(token: &[u8]) -> net_http::Header {
     mut v := own(b"DPoP ");
     v.append(token);
-    return net_http::Header { name: own(b"Authorization"), value: v };
+    net_http::Header { name: own(b"Authorization"), value: v }
 }
 
 // Client half of an RFC 6455 upgrade in flight: the 101 is parsed as it arrives.
@@ -1748,7 +1748,7 @@ pub struct WsUpgrader {
 
 impl WsUpgrader {
     pub fn new(key: u8[]) -> WsUpgrader {
-        return WsUpgrader { key: key, parser: net_http::HttpParser::response(), status: 0, done: false, ok: false };
+        WsUpgrader { key: key, parser: net_http::HttpParser::response(), status: 0, done: false, ok: false }
     }
 
     // Feeds response bytes; returns the bytes after the response once it is complete.
@@ -1781,12 +1781,12 @@ impl WsUpgrader {
         if self.parser.is_done() {
             self.done = true;
         }
-        return u8[];
+        u8[]
     }
 }
 
 fn new_ws_key() -> u8[] {
-    return net_http::ws_key(random_bytes(16)[..]) ?? u8[];
+    net_http::ws_key(random_bytes(16)[..]) ?? u8[]
 }
 
 // A tunnel bound to one connection and its framing.
@@ -1808,12 +1808,12 @@ impl TunnelLink {
         if framing == .WsClient {
             ws = net_http::WsDecoder::client();
         }
-        return TunnelLink { conn: conn, tunnel: tunnel, framing: framing, ws: ws, upgrade: WsUpgrader::new(u8[]), upgrading: false, http_status: 0, max_backlog: DEFAULT_TX_BACKLOG, closed: false };
+        TunnelLink { conn: conn, tunnel: tunnel, framing: framing, ws: ws, upgrade: WsUpgrader::new(u8[]), upgrading: false, http_status: 0, max_backlog: DEFAULT_TX_BACKLOG, closed: false }
     }
 
     // Raw TLS/TCP stream framing (direct LAN / Tailscale).
     pub fn stream(conn: Conn, tunnel: Tunnel) -> TunnelLink {
-        return TunnelLink::make(conn, tunnel, .Stream);
+        TunnelLink::make(conn, tunnel, .Stream)
     }
 
     // Client side: queues the upgrade; the tunnel starts once the 101 arrives.
@@ -1824,18 +1824,18 @@ impl TunnelLink {
         l.conn.send(req[..]);
         l.upgrade = WsUpgrader::new(key);
         l.upgrading = true;
-        return l;
+        l
     }
 
     pub fn fd(&self) -> i32 {
-        return self.conn.fd();
+        self.conn.fd()
     }
 
     pub fn events(&self) -> u64 {
         if self.closed {
             return 0;
         }
-        return self.conn.events();
+        self.conn.events()
     }
 
     fn on_ws_bytes(&mut self, data: &[u8]) {
@@ -1908,7 +1908,7 @@ impl TunnelLink {
             self.closed = true;
             progress = true;
         }
-        return progress;
+        progress
     }
 
     // Clean shutdown: WebSocket Close / TLS close_notify, then the descriptor and tunnel state.
@@ -1936,17 +1936,17 @@ fn knows_device(keys: &ServerKeys, dev: &[u8]) -> bool {
             return true;
         }
     }
-    return false;
+    false
 }
 
 impl TunnelServer {
     pub fn listen(addr: &[u8], tls_ctx: u64, keys: ServerKeys) -> NetError!TunnelServer {
         l := TcpListener::bind(addr)?;
-        return TunnelServer { listener: l, tls_ctx: tls_ctx, keys: keys, links: TunnelLink[] };
+        TunnelServer { listener: l, tls_ctx: tls_ctx, keys: keys, links: TunnelLink[] }
     }
 
     pub fn port(&self) -> u64 {
-        return self.listener.port;
+        self.listener.port
     }
 
     pub fn step(&mut self) -> bool {
@@ -1968,7 +1968,7 @@ impl TunnelServer {
                 self.keys.clients.push(PeerIdentity { device_id: t.peer_device.copy(), public: t.peer_public.copy() });
             }
         }
-        return progress;
+        progress
     }
 
     // Polls the listener and every live link until something is ready or `timeout_ms` passes.
@@ -2017,7 +2017,7 @@ fn dial(addr: &[u8], tls_ctx: u64, sni: &[u8], timeout_ms: u64) -> NetError!Conn
         return Conn::new(TlsStream::plain(tcp));
     }
     s := TlsStream::client(tcp, tls_ctx, sni)?;
-    return Conn::new(s);
+    Conn::new(s)
 }
 
 fn authority(addr: &[u8], sni: &[u8]) -> u8[] {
@@ -2028,14 +2028,14 @@ fn authority(addr: &[u8], sni: &[u8]) -> u8[] {
     }
     out.push(58);
     out.append(port[..]);
-    return out;
+    out
 }
 
 impl TunnelClient {
     pub fn connect(addr: &[u8], tls_ctx: u64, sni: &[u8], keys: &ClientKeys, timeout_ms: u64) -> NetError!TunnelClient {
         t := Tunnel::client(keys)?;
         conn := dial(addr, tls_ctx, sni, timeout_ms)?;
-        return TunnelClient { link: TunnelLink::stream(conn, t) };
+        TunnelClient { link: TunnelLink::stream(conn, t) }
     }
 
     // WebSocket client at `path` (`/ws/client/<host_hex>` on a relay) with optional relay DPoP
@@ -2051,15 +2051,15 @@ impl TunnelClient {
             extra.push(net_http::Header::new(b"X-Borg-Pair-Ticket", pair_ticket));
         }
         link := TunnelLink::ws_client(conn, t, authority(addr, sni)[..], path, &extra)?;
-        return TunnelClient { link: link };
+        TunnelClient { link: link }
     }
 
     pub fn step(&mut self) -> bool {
-        return self.link.step();
+        self.link.step()
     }
 
     pub fn tunnel(&mut self) -> &mut Tunnel {
-        return &mut self.link.tunnel;
+        &mut self.link.tunnel
     }
 
     pub fn wait(&self, timeout_ms: u64) {
@@ -2110,22 +2110,22 @@ impl RelayHost {
         key := new_ws_key();
         req := ws_upgrade_request(authority(addr, sni)[..], path[..], key[..], &extra)?;
         conn.send(req[..]);
-        return RelayHost { conn: conn, ws: net_http::WsDecoder::client(), upgrade: WsUpgrader::new(key), upgrading: true, http_status: 0, keys: keys, chans: HostChan[], max_backlog: DEFAULT_TX_BACKLOG, closed: false };
+        RelayHost { conn: conn, ws: net_http::WsDecoder::client(), upgrade: WsUpgrader::new(key), upgrading: true, http_status: 0, keys: keys, chans: HostChan[], max_backlog: DEFAULT_TX_BACKLOG, closed: false }
     }
 
     pub fn online(&self) -> bool {
-        return !self.upgrading && !self.closed && (self.http_status == 101);
+        !self.upgrading && !self.closed && (self.http_status == 101)
     }
 
     pub fn fd(&self) -> i32 {
-        return self.conn.fd();
+        self.conn.fd()
     }
 
     pub fn events(&self) -> u64 {
         if self.closed {
             return 0;
         }
-        return self.conn.events();
+        self.conn.events()
     }
 
     fn control(&mut self, text: &[u8]) {
@@ -2145,7 +2145,7 @@ impl RelayHost {
                 return Some(c);
             }
         }
-        return None;
+        None
     }
 
     fn on_control(&mut self, text: &[u8]) {
@@ -2263,7 +2263,7 @@ impl RelayHost {
             self.closed = true;
             progress = true;
         }
-        return progress;
+        progress
     }
 
     pub fn close(&mut self) {
@@ -2297,5 +2297,5 @@ pub fn parse_dec(s: &[u8]) -> u64? {
         }
         v = v * 10 + (c - 48).u64();
     }
-    return Some(v);
+    Some(v)
 }

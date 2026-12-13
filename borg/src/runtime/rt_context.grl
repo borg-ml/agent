@@ -610,7 +610,7 @@ impl PromptProjector {
         if seq > self.last_seq {
             self.last_seq = seq;
         }
-        return ();
+        ()
     }
 
     // Commits a compaction: journals it durably, rewrites the history and saves a snapshot at the
@@ -651,7 +651,7 @@ impl PromptProjector {
         if seq > self.last_seq {
             self.last_seq = seq;
         }
-        return ();
+        ()
     }
 
     pub fn commit_server_compaction(&mut self, store: u64, session_id: &str, part: ServerCompactionPart, dropped_count: u64, compacted_through_seq: u64) -> borg_types::BorgError!CompactionCommit {
@@ -822,7 +822,7 @@ impl PromptProjector {
         if rc != ffi_store::BORG_OK {
             return store_error(rc, "save_snapshot");
         }
-        return ();
+        ()
     }
 
     // Restores a session's context: the latest snapshot, then every context event after it.
@@ -1230,7 +1230,7 @@ impl CompactionManager {
             next: borg_state_machines::CompactionState => { self.state = next; },
             e: borg_state_machines::TransitionError => { return transition(e); }
         }
-        return ();
+        ()
     }
     // Feeds the current context size; moves Nominal/Pending to Pending when over the soft limit.
     pub fn observe(&mut self, total_tokens: u64) -> borg_types::BorgError!Pressure {
@@ -1245,7 +1245,7 @@ impl CompactionManager {
         if self.state.tag() <= 1 {
             self.step(.Threshold(total_tokens))?;
         }
-        return ();
+        ()
     }
     pub fn plan(&self, messages: &ContextMessage[]) -> CompactionSplit? {
         plan_compaction_split(messages, self.keep_recent_tokens)

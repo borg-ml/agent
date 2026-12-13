@@ -240,7 +240,7 @@ impl SubagentSupervisor {
         if rc != ffi_store::BORG_OK {
             return store_err(rc, "upsert_session");
         }
-        return ();
+        ()
     }
 
     fn persist_phase(&self, index: u64) -> borg_types::BorgError!() {
@@ -255,7 +255,7 @@ impl SubagentSupervisor {
         if rc != ffi_store::BORG_OK {
             return store_err(rc, "set_session_phase");
         }
-        return ();
+        ()
     }
 
     fn index_of(&self, path: &[u8]) -> u64? {
@@ -1007,7 +1007,7 @@ impl TeamBus {
         sid := to.uuid.format();
         rt_context::append_event(self.store, &sid, EV_TEAM_STATE, &e.buf, false)?;
         self.messages[i].state = state;
-        return ();
+        ()
     }
 
     // Steer messages are delivered at once (into the running turn); Queue messages wait in the

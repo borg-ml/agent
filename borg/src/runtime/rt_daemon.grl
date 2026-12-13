@@ -2050,7 +2050,7 @@ fn goal_status_name(s: rt_subagents::GoalStatus) -> &'static str {
 
 // The transcript notice (code `goal`) of a goal change; clients read the status word after "Goal ".
 fn goal_text(g: &rt_subagents::Goal) -> u8[] {
-    return f"Goal {goal_status_name(g.status)}: {g.objective}".bytes().copy();
+    f"Goal {goal_status_name(g.status)}: {g.objective}".bytes().copy()
 }
 
 fn uuid_v7_ms(u: &borg_types::Uuid) -> u64 {
@@ -9820,7 +9820,7 @@ impl Daemon {
             return ToolResult { id: c.id.bytes().text(), content: "send_user_message needs a non-empty string `message`.".to_string(), is_error: true };
         }
         self.show_user_text(si, msg.bytes());
-        return ToolResult { id: c.id.bytes().text(), content: "Message delivered to user.".to_string(), is_error: false };
+        ToolResult { id: c.id.bytes().text(), content: "Message delivered to user.".to_string(), is_error: false }
     }
 
     // Commits text the model addressed to the user (`say`, `send_user_message`) as an assistant
@@ -13346,7 +13346,7 @@ impl Daemon {
         if method == b"pending.recall" {
             return self.recall_pending_prompt(si);
         }
-        return derr(b"unknown method");
+        derr(b"unknown method")
     }
 
     fn team_call(&mut self, si: u64, name: &[u8], args: &json::Value) -> DaemonError!json::Value {

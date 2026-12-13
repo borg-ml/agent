@@ -95,7 +95,7 @@ pub const TOOL_KIND_PEER: u8 = 3;
 
 impl ToolCallView {
     pub fn new(name: &[u8], detail: &[u8], lang: &[u8], body: &[u8]) -> ToolCallView {
-        return ToolCallView { name: name.copy(), source: u8[], detail: detail.copy(), outcome: u8[], lang: lang.copy(), body: body.copy(), output: u8[], status: TOOL_SUCCEEDED, started_ms: 0, ended_ms: 0, expanded: false, preview: true, kind: TOOL_KIND_PLAIN, focused: false, output_first: false };
+        ToolCallView { name: name.copy(), source: u8[], detail: detail.copy(), outcome: u8[], lang: lang.copy(), body: body.copy(), output: u8[], status: TOOL_SUCCEEDED, started_ms: 0, ended_ms: 0, expanded: false, preview: true, kind: TOOL_KIND_PLAIN, focused: false, output_first: false }
     }
 }
 
@@ -130,13 +130,13 @@ pub struct RenderEntry {
 
 impl RenderEntry {
     pub fn new(kind: RenderEntryKind, text: &[u8]) -> RenderEntry {
-        return RenderEntry { kind: kind, label: u8[], text: text.copy(), time: u8[], meta: u8[], attachments: u8[][], message_attachment: false, from_agent: false, tool: ToolCallView::new("", "", "", ""), steps: PlanStepView[], plan_removed: 0, expanded: false, running: false, status: 0, started_ms: 0, ended_ms: 0 };
+        RenderEntry { kind: kind, label: u8[], text: text.copy(), time: u8[], meta: u8[], attachments: u8[][], message_attachment: false, from_agent: false, tool: ToolCallView::new("", "", "", ""), steps: PlanStepView[], plan_removed: 0, expanded: false, running: false, status: 0, started_ms: 0, ended_ms: 0 }
     }
 
     pub fn tool(view: ToolCallView) -> RenderEntry {
         mut e := RenderEntry::new(.Tool, "");
         e.tool = view;
-        return e;
+        e
     }
 }
 
@@ -171,7 +171,7 @@ pub struct RenderOptions {
 
 impl RenderOptions {
     pub fn new(width: u64) -> RenderOptions {
-        return RenderOptions { width: width, now_ms: 0, hovered_entry: NO_INDEX, hovered_link: 0, pulse_phase_ms: 0, animate: true, viewport_h: 6, runs: RunView[], action_groups: ActionGroupView[] };
+        RenderOptions { width: width, now_ms: 0, hovered_entry: NO_INDEX, hovered_link: 0, pulse_phase_ms: 0, animate: true, viewport_h: 6, runs: RunView[], action_groups: ActionGroupView[] }
     }
 }
 
@@ -240,27 +240,27 @@ pub struct RenderedTranscript {
 // ---- helpers ----
 
 fn span(text: &[u8], style: tui_term::Style) -> tui_markdown::StyledSpan {
-    return tui_markdown::StyledSpan { text: text.copy(), style: style, link: 0 };
+    tui_markdown::StyledSpan { text: text.copy(), style: style, link: 0 }
 }
 
 fn spaces(n: u64) -> u8[] {
-    return u8[32; n];
+    u8[32; n]
 }
 
 fn sty(fg: tui_term::Color, attrs: u16) -> tui_term::Style {
-    return tui_term::fg_attrs(fg, attrs);
+    tui_term::fg_attrs(fg, attrs)
 }
 
 fn copy_span(s: &tui_markdown::StyledSpan) -> tui_markdown::StyledSpan {
-    return tui_markdown::StyledSpan { text: s.text.copy(), style: s.style, link: s.link };
+    tui_markdown::StyledSpan { text: s.text.copy(), style: s.style, link: s.link }
 }
 
 fn line_of(spans: tui_markdown::StyledSpan[]) -> tui_markdown::StyledLine {
-    return tui_markdown::StyledLine { spans: spans, fill: tui_term::RESET };
+    tui_markdown::StyledLine { spans: spans, fill: tui_term::RESET }
 }
 
 fn text_meta(entry: u64, line: &tui_markdown::StyledLine) -> LineMeta {
-    return LineMeta { entry_idx: entry, is_code_gutter: false, diff_kind: 0, split_divider_col: 0, content_start: 0, content_end: line.width(), has_elapsed_tail: false };
+    LineMeta { entry_idx: entry, is_code_gutter: false, diff_kind: 0, split_divider_col: 0, content_start: 0, content_end: line.width(), has_elapsed_tail: false }
 }
 
 fn info_meta(entry: u64, info: &tui_markdown::LineInfo, line: &tui_markdown::StyledLine) -> LineMeta {
@@ -278,7 +278,7 @@ fn info_meta(entry: u64, info: &tui_markdown::LineInfo, line: &tui_markdown::Sty
     } else if info.kind == tui_markdown::LINE_DIFF_HEADER {
         m.diff_kind = 1;
     }
-    return m;
+    m
 }
 
 // Puts `prefix` in front of a row and shifts its metadata columns.
@@ -297,7 +297,7 @@ fn prefix_row(prefix: &tui_markdown::StyledSpan[], line: &tui_markdown::StyledLi
     if m.split_divider_col > 0 {
         m.split_divider_col += w;
     }
-    return tui_markdown::StyledLine { spans: spans, fill: line.fill };
+    tui_markdown::StyledLine { spans: spans, fill: line.fill }
 }
 
 fn truncate_cells(value: &[u8], width: u64) -> u8[] {
@@ -322,7 +322,7 @@ fn truncate_cells(value: &[u8], width: u64) -> u8[] {
         i += k;
     }
     out.append("…");
-    return out;
+    out
 }
 
 // Clips spans to `width` cells, the last kept piece ending in an ellipsis.
@@ -353,7 +353,7 @@ fn clip_spans(spans: &tui_markdown::StyledSpan[], width: u64) -> tui_markdown::S
             remaining = 0;
         }
     }
-    return out;
+    out
 }
 
 fn line_ranges_of(src: &[u8]) -> u8[][] {
@@ -372,7 +372,7 @@ fn line_ranges_of(src: &[u8]) -> u8[][] {
     if cur.len() != 0 {
         out.push(cur);
     }
-    return out;
+    out
 }
 
 // OG's elapsed readout: whole seconds and nothing under one (`4s`, `2m 05s`, `1h 03m`).
@@ -404,7 +404,7 @@ fn format_elapsed(ms: u64) -> u8[] {
     }
     tui_term::push_dec(&mut out, (secs % 3600) / 60);
     out.push(109);
-    return out;
+    out
 }
 
 fn elapsed_between(started: u64, ended: u64, now: u64) -> u8[] {
@@ -418,7 +418,7 @@ fn elapsed_between(started: u64, ended: u64, now: u64) -> u8[] {
     if end <= started {
         return u8[];
     }
-    return format_elapsed(end - started);
+    format_elapsed(end - started)
 }
 
 // Right-aligns `right` (DarkGray) after the row. Every action row clips its text consistently
@@ -430,7 +430,7 @@ const TAIL_GAP: u64 = 4;
 
 fn action_text_budget(width: u64, right_w: u64) -> u64 {
     rw := right_w.max(TAIL_RESERVE) + TAIL_MARGIN;
-    return width - width.min(rw + TAIL_GAP);
+    width - width.min(rw + TAIL_GAP)
 }
 
 fn add_elapsed_tail(line: &mut tui_markdown::StyledLine, right: &[u8], width: u64, m: &mut LineMeta) {
@@ -544,11 +544,11 @@ fn crest(distance: u64) -> u64 {
     if distance == 4 {
         return 95;
     }
-    return 0;
+    0
 }
 
 fn lift(v: u8, intensity: u64) -> u8 {
-    return (v.u64() + (255 - v.u64()) * intensity * 65 / 100000).min(255).u8();
+    (v.u64() + (255 - v.u64()) * intensity * 65 / 100000).min(255).u8()
 }
 
 fn shimmer_style(style: tui_term::Style, intensity: u64) -> tui_term::Style {
@@ -574,7 +574,7 @@ fn shimmer_style(style: tui_term::Style, intensity: u64) -> tui_term::Style {
     if intensity >= 600 {
         st.attrs = st.attrs | tui_term::ATTR_BOLD;
     }
-    return st;
+    st
 }
 
 // Sweeps a bright crest across a live header's text (every span but the first, the gutter): one
@@ -655,7 +655,7 @@ fn capitalize_first(s: &[u8]) -> u8[] {
         }
         break;
     }
-    return out;
+    out
 }
 
 // OG `tool_lifecycle_label`: progressive gerund + `…` while running, past tense when finished.
@@ -780,7 +780,7 @@ fn tool_lifecycle_label(name: &[u8], complete: bool) -> u8[] {
     if !out.ends_with("…") {
         out.append("…");
     }
-    return out;
+    out
 }
 
 fn pad_op_name(name: &[u8]) -> u8[] {
@@ -789,7 +789,7 @@ fn pad_op_name(name: &[u8]) -> u8[] {
     if w < 9 {
         out.append(&spaces(9 - w));
     }
-    return out;
+    out
 }
 
 // ---- output builder ----
@@ -877,7 +877,7 @@ fn badge_header(label: &[u8], accent: tui_term::Color, bg: tui_term::Color) -> t
 }
 
 fn pad_meta(idx: u64) -> LineMeta {
-    return LineMeta { entry_idx: idx, is_code_gutter: false, diff_kind: 0, split_divider_col: 0, content_start: MESSAGE_PAD, content_end: MESSAGE_PAD, has_elapsed_tail: false };
+    LineMeta { entry_idx: idx, is_code_gutter: false, diff_kind: 0, split_divider_col: 0, content_start: MESSAGE_PAD, content_end: MESSAGE_PAD, has_elapsed_tail: false }
 }
 
 fn push_painted(o: &mut Out, idx: u64, spans: tui_markdown::StyledSpan[], bg: tui_term::Color) {
@@ -1001,7 +1001,7 @@ fn truncate_utf8_chars(src: &[u8], max_chars: u64) -> u8[] {
         pos = end;
         count += 1;
     }
-    return out;
+    out
 }
 
 fn tail_utf8_chars(src: &[u8], max_chars: u64) -> u8[] {
@@ -1016,7 +1016,7 @@ fn tail_utf8_chars(src: &[u8], max_chars: u64) -> u8[] {
         return src.copy();
     }
     from := starts[starts.len() - max_chars];
-    return src[from..src.len()].copy();
+    src[from..src.len()].copy()
 }
 
 // Live reasoning headline matching OG `reasoning_preview`: latest bold title in the trailing
@@ -1162,7 +1162,7 @@ pub fn thought_headline(text: &[u8]) -> u8[] {
     }
     chosen_idx := if !terminated && (words < min_live_words) && (last_idx > first_sent) { last_idx - 1 } else { last_idx };
     chosen := collapsed[s_starts[chosen_idx]..s_ends[chosen_idx]];
-    return truncate_utf8_chars(&chosen, max_chars);
+    truncate_utf8_chars(&chosen, max_chars)
 }
 
 // OG `OperationKind::Reasoning` header: `  {HH:MM}  ◇ Reasoning  {preview}          {elapsed}`
@@ -1194,7 +1194,7 @@ fn thinking_header(e: &RenderEntry, prefix: &[u8], nested: bool, width: u64, hov
     if hovered {
         paint_bg(&mut line, tui_term::MESSAGE_HOVER_BG);
     }
-    return line;
+    line
 }
 
 fn render_thinking(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
@@ -1239,7 +1239,7 @@ fn tool_kind_marker(name: &[u8]) -> &'static [u8] {
 }
 
 fn tool_running(t: &ToolCallView) -> bool {
-    return (t.status == TOOL_PENDING) || (t.status == TOOL_RUNNING);
+    (t.status == TOOL_PENDING) || (t.status == TOOL_RUNNING)
 }
 
 fn tool_glyph(t: &ToolCallView) -> &'static [u8] {
@@ -1258,7 +1258,7 @@ fn tool_glyph(t: &ToolCallView) -> &'static [u8] {
     if t.kind == TOOL_KIND_DELEGATION {
         return "◆";
     }
-    return tool_kind_marker(&t.name);
+    tool_kind_marker(&t.name)
 }
 
 // The identity colour of a subagent, watch or peer call; None for plain tools.
@@ -1272,7 +1272,7 @@ fn tool_kind_color(t: &ToolCallView) -> tui_term::Color? {
     if t.kind == TOOL_KIND_PEER {
         return Some(tui_term::PEER_PURPLE);
     }
-    return None;
+    None
 }
 
 fn tool_header(idx: u64, t: &ToolCallView, time: &[u8], nested: bool, prefix: &[u8], width: u64, hovered: bool) -> tui_markdown::StyledLine {
@@ -1344,7 +1344,7 @@ fn tool_header(idx: u64, t: &ToolCallView, time: &[u8], nested: bool, prefix: &[
     if hovered {
         paint_bg(&mut line, tui_term::MESSAGE_HOVER_BG);
     }
-    return line;
+    line
 }
 
 fn lang_kind(lang: &[u8]) -> u8[] {
@@ -1352,12 +1352,12 @@ fn lang_kind(lang: &[u8]) -> u8[] {
     if let Some(c) = lang.find(":") {
         end = c;
     }
-    return lang[0..end].to_lower();
+    lang[0..end].to_lower()
 }
 
 fn is_diff_lang(lang: &[u8]) -> bool {
     k := lang_kind(lang);
-    return (k == "diff") || (k == "patch") || (k == "udiff");
+    (k == "diff") || (k == "patch") || (k == "udiff")
 }
 
 struct Rows {
@@ -1381,7 +1381,7 @@ fn tui_markdown_copy(spans: &tui_markdown::StyledSpan[]) -> tui_markdown::Styled
     for s in spans {
         out.push(copy_span(s));
     }
-    return out;
+    out
 }
 
 fn view_rows(r: &mut Rows, idx: u64, lang: &[u8], src: &[u8], width: u64) {
@@ -1429,7 +1429,7 @@ fn tool_output_lang(t: &ToolCallView, width: u64) -> u8[] {
     if (t.body.len() == 0) && (lk.len() != 0) && (lk != "command") && (lk != "text") && (lk != "output") && (lk != "json") && (lk != "reasoning") && !is_diff_lang(&t.lang) {
         return t.lang.copy();
     }
-    return "text".bytes().copy();
+    "text".bytes().copy()
 }
 
 fn tool_body(idx: u64, t: &ToolCallView, width: u64, r: &mut Rows) {
@@ -1511,17 +1511,17 @@ fn run_state(opts: &RenderOptions, start: u64) -> RunView? {
             return Some(RunView { start: r.start, expanded: r.expanded, scroll: r.scroll, follow: r.follow });
         }
     }
-    return None;
+    None
 }
 
 // What forms an actions run: calls and reasoning, and the agent/peer messages exchanged mid-turn,
 // which are rows of the run rather than cards between runs.
 fn is_operation_entry(e: &RenderEntry) -> bool {
-    return (e.kind == .Tool) || (e.kind == .Thinking) || is_message_row(e);
+    (e.kind == .Tool) || (e.kind == .Thinking) || is_message_row(e)
 }
 
 fn is_message_row(e: &RenderEntry) -> bool {
-    return (e.kind == .AgentMsg) || (e.kind == .PeerMsg);
+    (e.kind == .AgentMsg) || (e.kind == .PeerMsg)
 }
 
 fn message_sender_name(e: &RenderEntry) -> u8[] {
@@ -1541,7 +1541,7 @@ fn message_sender_name(e: &RenderEntry) -> u8[] {
     if (cut > 0) && (cut < label.len()) {
         label = label[cut..label.len()].copy();
     }
-    return label;
+    label
 }
 
 // A message row: `← <sender>` for an agent or peer message, then its text, first line only
@@ -1629,7 +1629,7 @@ fn same_action_type(left: &RenderEntry, right: &RenderEntry) -> bool {
             && (left.tool.source == right.tool.source)
             && (tool_lifecycle_label(&left.tool.name, true) == tool_lifecycle_label(&right.tool.name, true));
     }
-    return false;
+    false
 }
 
 fn entry_is_live(e: &RenderEntry) -> bool {
@@ -1639,7 +1639,7 @@ fn entry_is_live(e: &RenderEntry) -> bool {
     if e.kind == .Tool {
         return tool_running(&e.tool) || (e.tool.status == TOOL_BACKGROUND);
     }
-    return false;
+    false
 }
 
 fn action_group_state(opts: &RenderOptions, start: u64) -> bool? {
@@ -1648,7 +1648,7 @@ fn action_group_state(opts: &RenderOptions, start: u64) -> bool? {
             return Some(g.expanded);
         }
     }
-    return None;
+    None
 }
 
 // OG `action_label_style`: group headers match the emphasis and identity colour of solo actions.
@@ -1672,7 +1672,7 @@ fn action_group_label_style(e: &RenderEntry) -> tui_term::Style {
     if let Some(c) = tool_kind_color(t) {
         return sty(c, tui_term::ATTR_BOLD);
     }
-    return sty(tui_term::WHITE, tui_term::ATTR_BOLD);
+    sty(tui_term::WHITE, tui_term::ATTR_BOLD)
 }
 
 fn action_group_label_text(e: &RenderEntry) -> u8[] {
@@ -1683,7 +1683,7 @@ fn action_group_label_text(e: &RenderEntry) -> u8[] {
         return message_sender_name(e);
     }
     complete := !entry_is_live(e);
-    return tool_lifecycle_label(&e.tool.name, complete);
+    tool_lifecycle_label(&e.tool.name, complete)
 }
 
 fn render_run_entry(c: &mut Rows, k: u64, ek: &RenderEntry, prefix: &[u8], cw: u64, opts: &RenderOptions) {
@@ -2013,7 +2013,7 @@ fn card_header(accent: tui_term::Color, title: &[u8], meta: &[u8]) -> tui_markdo
     mut t := u8[];
     t.append("▌ ");
     t.append(title);
-    return line_of(tui_markdown::StyledSpan[span(&t, sty(accent, tui_term::ATTR_BOLD)), span(meta, tui_term::fg(tui_term::DARK_GRAY))]);
+    line_of(tui_markdown::StyledSpan[span(&t, sty(accent, tui_term::ATTR_BOLD)), span(meta, tui_term::fg(tui_term::DARK_GRAY))])
 }
 
 // Where an indented card row's wrapped text continues (OG card_hanging_indent): after a `• `
@@ -2037,7 +2037,7 @@ fn card_hang(line: &[u8]) -> u64 {
         }
         return indent + tui_term::text_width(body[0..gap]) + v - gap;
     }
-    return indent;
+    indent
 }
 
 fn card_text(o: &mut Out, idx: u64, text: &[u8], width: u64, style: tui_term::Style) {
@@ -2626,7 +2626,7 @@ pub fn render_transcript(entries: &RenderEntry[], opts: &RenderOptions) -> Rende
         render_segment_into(&mut o, entries, i, j, &op);
         i = j;
     }
-    return RenderedTranscript { lines: o.lines, meta: o.meta, links: o.links, rows: o.rows, runs: o.runs };
+    RenderedTranscript { lines: o.lines, meta: o.meta, links: o.links, rows: o.rows, runs: o.runs }
 }
 
 // The link under cell (`row`, `col`), 0 for none.
@@ -2636,6 +2636,6 @@ pub fn link_at(t: &RenderedTranscript, row: u64, col: u64) -> u32 {
             return l.id;
         }
     }
-    return 0;
+    0
 }
 

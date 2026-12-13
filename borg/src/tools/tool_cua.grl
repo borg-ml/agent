@@ -267,7 +267,7 @@ fn write_all(fd: i64, data: &[u8], deadline: u64, socket: bool) -> CuaError!() {
         }
         off += n.u64();
     }
-    return ();
+    ()
 }
 
 fn cstring(text: &[u8]) -> u8[] {
@@ -1284,7 +1284,7 @@ impl CuaClient {
                 f"point ({x}, {y}) is outside the {self.width}x{self.height} private display"
             );
         }
-        return ();
+        ()
     }
 
     // Runs one computer-use op on the private display. `args` are the tool arguments the human
@@ -1572,7 +1572,7 @@ impl CuaClient {
         req.push(member("x", json::Value::Float(x)));
         req.push(member("y", json::Value::Float(y)));
         self.wire(req)?;
-        return ();
+        ()
     }
 
     fn button(&mut self, code: u64, pressed: bool) -> CuaError!() {
@@ -1580,7 +1580,7 @@ impl CuaClient {
         req.push(member("code", json::Value::Int(code.i64())));
         req.push(member("pressed", json::Value::Bool(pressed)));
         self.wire(req)?;
-        return ();
+        ()
     }
 
     fn key_event(&mut self, code: u64, pressed: bool) -> CuaError!() {
@@ -1588,7 +1588,7 @@ impl CuaClient {
         req.push(member("code", json::Value::Int(code.i64())));
         req.push(member("pressed", json::Value::Bool(pressed)));
         self.wire(req)?;
-        return ();
+        ()
     }
 
     // Presses `codes` in order, holds, and releases in reverse; already-pressed keys are released
@@ -1624,7 +1624,7 @@ impl CuaClient {
         if let Some(e) = failure {
             return e;
         }
-        return ();
+        ()
     }
 
     fn screenshot(&mut self, args: &json::Value) -> CuaError!CuaOutcome {
@@ -1827,7 +1827,7 @@ impl CuaClient {
         if (status.state == ffi_sys::BORG_PROC_EXITED) && (status.code != 0) {
             return CuaError::Io(f"clipboard helper exited with {status.code}");
         }
-        return ();
+        ()
     }
 
     fn client_env(&self) -> string[] {

@@ -56,7 +56,7 @@ impl Toml {
             },
             _ => {}
         }
-        return None;
+        None
     }
 }
 
@@ -90,7 +90,7 @@ struct Flat {
 }
 
 fn is_bare(c: u8) -> bool {
-    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45;
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45
 }
 
 fn hex_digit(c: u8) -> u64? {
@@ -103,7 +103,7 @@ fn hex_digit(c: u8) -> u64? {
     if c >= 65 && c <= 70 {
         return Some((c - 55).u64());
     }
-    return None;
+    None
 }
 
 fn same_path(a: &string[], b: &string[]) -> bool {
@@ -115,7 +115,7 @@ fn same_path(a: &string[], b: &string[]) -> bool {
             return false;
         }
     }
-    return true;
+    true
 }
 
 // Whether `short` is a strict prefix of `long`.
@@ -128,7 +128,7 @@ fn strict_prefix(short: &string[], long: &string[]) -> bool {
             return false;
         }
     }
-    return true;
+    true
 }
 
 struct Reader {
@@ -138,14 +138,14 @@ struct Reader {
 
 impl Reader {
     fn fail(&self, fault: TomlFault) -> TomlError {
-        return TomlError { fault: fault, offset: self.pos };
+        TomlError { fault: fault, offset: self.pos }
     }
 
     fn peek(&self) -> u8? {
         if self.pos < self.text.len() {
             return Some(self.text[self.pos]);
         }
-        return None;
+        None
     }
 
     fn skip_spaces(&mut self) {
@@ -188,7 +188,7 @@ impl Reader {
             self.pos += 2;
             return ();
         }
-        return self.fail(.UnexpectedByte);
+        self.fail(.UnexpectedByte)
     }
 
     fn string(&mut self) -> TomlError!string {
@@ -244,7 +244,7 @@ impl Reader {
         }
         self.pos += digits;
         out.push_char(code.char());
-        return ();
+        ()
     }
 
     fn key_segment(&mut self) -> TomlError!string {
@@ -262,7 +262,7 @@ impl Reader {
         }
         mut out: u8[] = [];
         out.append(self.text[start..self.pos]);
-        return out.text();
+        out.text()
     }
 
     // `a`, `"a b"`, `a.b.c`.
@@ -348,7 +348,7 @@ impl Reader {
         if value == 9223372036854775808 {
             return self.fail(.InvalidNumber);
         }
-        return Toml::Int(value.i64());
+        Toml::Int(value.i64())
     }
 
     fn word(&mut self, w: &str) -> bool {
@@ -366,7 +366,7 @@ impl Reader {
             return false;
         }
         self.pos = end;
-        return true;
+        true
     }
 
     fn value(&mut self) -> TomlError!Toml {
@@ -396,7 +396,7 @@ impl Reader {
         if self.word("inf") || self.word("nan") {
             return self.fail(.Unsupported);
         }
-        return self.fail(.UnexpectedByte);
+        self.fail(.UnexpectedByte)
     }
 
     fn array(&mut self) -> TomlError!Toml {
@@ -468,7 +468,7 @@ fn conflicts(flats: &Flat[], path: &string[], header: bool) -> bool {
             return true;
         }
     }
-    return false;
+    false
 }
 
 // Builds the table at `prefix` from the flat entries, in first-appearance order.
@@ -501,7 +501,7 @@ fn assemble(flats: &Flat[], prefix: &string[]) -> Toml {
             entries.push(TomlEntry { key: seg.bytes().text(), value: assemble(flats, &child) });
         }
     }
-    return Toml::Table(entries);
+    Toml::Table(entries)
 }
 
 pub fn parse_toml(text: &str) -> TomlError!Toml {
@@ -557,7 +557,7 @@ pub fn parse_toml(text: &str) -> TomlError!Toml {
         }
         flats.push(Flat { path: path, value: v, header: false });
     }
-    return assemble(&flats, &[]);
+    assemble(&flats, &[])
 }
 
 // ================================================================================================
@@ -718,7 +718,7 @@ pub struct BorgConfig {
 }
 
 fn wrong_type(path: &str, want: &str) -> borg_types::BorgError {
-    return borg_types::BorgError::about(.Config, path, f"expected {want}");
+    borg_types::BorgError::about(.Config, path, f"expected {want}")
 }
 
 fn section_check(root: &Toml, name: &str) -> borg_types::BorgError!() {
@@ -731,7 +731,7 @@ fn section_check(root: &Toml, name: &str) -> borg_types::BorgError!() {
         },
         None => {}
     }
-    return ();
+    ()
 }
 
 // `section` "" is the document root.
@@ -740,14 +740,14 @@ fn lookup<a>(root: &a Toml, section: &str, key: &str) -> (&a Toml)? {
         return root.get(key);
     }
     table := root.get(section) ?? return None;
-    return table.get(key);
+    table.get(key)
 }
 
 fn path_of(section: &str, key: &str) -> string {
     if section.len() == 0 {
         return key.to_string();
     }
-    return f"{section}.{key}";
+    f"{section}.{key}"
 }
 
 fn flag(root: &Toml, section: &str, key: &str, fallback: bool) -> borg_types::BorgError!bool {
@@ -797,19 +797,19 @@ fn text_value(root: &Toml, section: &str, key: &str) -> borg_types::BorgError!st
         },
         None => {}
     }
-    return out;
+    out
 }
 
 fn owned(bytes: &[u8]) -> string {
     mut out: u8[] = [];
     out.append(bytes);
-    return out.text();
+    out.text()
 }
 
 fn trimmed(text: &string) -> string {
     view: &str = text;
     inner: &str = view.trim();
-    return owned(inner.bytes());
+    owned(inner.bytes())
 }
 
 fn route_entries(node: &Toml, path: &str) -> borg_types::BorgError!RouteEntry[] {
@@ -842,7 +842,7 @@ fn route_entries(node: &Toml, path: &str) -> borg_types::BorgError!RouteEntry[] 
         },
         _ => { return wrong_type(path, "an array of routes"); }
     }
-    return out;
+    out
 }
 
 impl BorgConfig {
@@ -971,7 +971,7 @@ impl BorgConfig {
                 return false;
             }
         }
-        return true;
+        true
     }
 
     // `ModelsConfig::resolve`: expands `chain:<name>` includes depth-first, rejects unknown and
@@ -980,7 +980,7 @@ impl BorgConfig {
         mut out: RouteEntry[] = [];
         mut open: string[] = [];
         self.expand(&self.models.fallback, &mut open, &mut out)?;
-        return out;
+        out
     }
 
     fn expand(&self, entries: &RouteEntry[], open: &mut string[], out: &mut RouteEntry[]) -> borg_types::BorgError!() {
@@ -1017,7 +1017,7 @@ impl BorgConfig {
                 out.push(RouteEntry { spec: e.spec.bytes().text(), allow_api_billing: e.allow_api_billing });
             }
         }
-        return ();
+        ()
     }
 }
 
@@ -1081,12 +1081,12 @@ pub fn language_index(code: &str, ui: bool) -> u64? {
     if n < count {
         return Some(n);
     }
-    return None;
+    None
 }
 
 fn lowered(text: &str) -> string {
     view: &str = text.trim();
-    return view.to_lower();
+    view.to_lower()
 }
 
 fn word_index(words: &[&str], text: &str) -> u64? {
@@ -1100,7 +1100,7 @@ fn word_index(words: &[&str], text: &str) -> u64? {
     if n < words.len() {
         return Some(n);
     }
-    return None;
+    None
 }
 
 fn join_words(words: &[&str]) -> string {
@@ -1111,7 +1111,7 @@ fn join_words(words: &[&str]) -> string {
         }
         out.append(w.bytes());
     }
-    return out.text();
+    out.text()
 }
 
 // `true`/`false` and their switch-like spellings.
@@ -1180,7 +1180,7 @@ fn string_list(root: &Toml, section: &str, key: &str) -> borg_types::BorgError!s
         },
         None => {}
     }
-    return out;
+    out
 }
 
 fn language(root: &Toml, key: &str, ui: bool) -> borg_types::BorgError!string {
@@ -1224,7 +1224,7 @@ fn bounded(root: &Toml, key: &str, fallback: u64, low: u64, high: u64) -> borg_t
     if n < low || n > high {
         return wrong_type(key, &f"an integer in {low}..{high}");
     }
-    return n;
+    n
 }
 
 // The settings screen's preferences (top-level agent.toml keys).
@@ -1356,7 +1356,7 @@ impl Preferences {
     // The permission mode as the settings contract numbers it: 0 full access, 1 auto, 2 manual
     // (`fallback` when the file names none).
     pub fn access_index(&self, fallback: u64) -> u64 {
-        return word_index(&["full_access", "auto", "manual"], &self.permission_mode) ?? fallback;
+        word_index(&["full_access", "auto", "manual"], &self.permission_mode) ?? fallback
     }
 }
 
@@ -1385,7 +1385,7 @@ pub struct DictationSettings {
 
 impl DictationSettings {
     pub fn defaults() -> DictationSettings {
-        return DictationSettings { enabled: false, backend: "".to_string(), model: "".to_string(), hotkey: "".to_string() };
+        DictationSettings { enabled: false, backend: "".to_string(), model: "".to_string(), hotkey: "".to_string() }
     }
 
     pub fn from_toml(root: &Toml) -> borg_types::BorgError!DictationSettings {
@@ -1530,7 +1530,7 @@ fn mcp_server(name: &str, node: &Toml, base: &str) -> McpServerConfig {
     } else {
         s.config_error = f"{base}.transport must be stdio or http";
     }
-    return s;
+    s
 }
 
 // Whether a `[mcp.servers]` table is Borg 1's nest of servers rather than one named `servers`.
@@ -1574,7 +1574,7 @@ pub fn mcp_servers_from_toml(root: &Toml) -> McpServerConfig[] {
         },
         _ => {}
     }
-    return out;
+    out
 }
 
 // The `[mcp.<name>]` table of a server, as `mcp.add` writes it.
@@ -1603,7 +1603,7 @@ pub fn mcp_server_toml(s: &McpServerConfig) -> Toml {
         entries.push(TomlEntry { key: "allowed_tools".to_string(), value: strings_toml(&s.allowed_tools) });
     }
     entries.push(TomlEntry { key: "enabled".to_string(), value: Toml::Bool(s.enabled) });
-    return Toml::Table(entries);
+    Toml::Table(entries)
 }
 
 fn pairs_toml(pairs: &KeyValue[]) -> Toml {
@@ -1611,7 +1611,7 @@ fn pairs_toml(pairs: &KeyValue[]) -> Toml {
     for p in pairs {
         entries.push(TomlEntry { key: owned(p.key.bytes()), value: Toml::Str(owned(p.value.bytes())) });
     }
-    return Toml::Table(entries);
+    Toml::Table(entries)
 }
 
 pub fn strings_toml(items: &string[]) -> Toml {
@@ -1619,7 +1619,7 @@ pub fn strings_toml(items: &string[]) -> Toml {
     for s in items {
         out.push(Toml::Str(owned(s.bytes())));
     }
-    return Toml::Arr(out);
+    Toml::Arr(out)
 }
 
 pub struct CustomModel {
@@ -1654,7 +1654,7 @@ pub fn valid_provider_id(id: &str) -> bool {
             return false;
         }
     }
-    return true;
+    true
 }
 
 fn custom_model(node: &Toml, base: &str) -> borg_types::BorgError!CustomModel {
@@ -1745,7 +1745,7 @@ fn custom_providers_from_toml(root: &Toml) -> borg_types::BorgError!CustomProvid
         },
         _ => {}
     }
-    return out;
+    out
 }
 
 // The `[custom_providers.<id>]` table of a provider.
@@ -1773,7 +1773,7 @@ pub fn custom_provider_toml(p: &CustomProvider) -> Toml {
         models.push(Toml::Table(me));
     }
     entries.push(TomlEntry { key: "models".to_string(), value: Toml::Arr(models) });
-    return Toml::Table(entries);
+    Toml::Table(entries)
 }
 
 // ---- Serialization and persistence ------------------------------------------------------------
@@ -1804,7 +1804,7 @@ fn hex_nibble(n: u64) -> u8 {
     if n < 10 {
         return (48 + n).wrap_u8();
     }
-    return (87 + n).wrap_u8();
+    (87 + n).wrap_u8()
 }
 
 fn push_quoted(out: &mut u8[], text: &str) {
@@ -1926,7 +1926,7 @@ pub fn toml_to_text(doc: &Toml) -> string {
     mut out: u8[] = [];
     root: string[] = [];
     emit_table(&mut out, &root, doc);
-    return out.text();
+    out.text()
 }
 
 // `a.b.c` as its segments.
@@ -1935,7 +1935,7 @@ pub fn dotted(key: &str) -> string[] {
     for part in key.bytes().split(b".") {
         out.push(owned(part.trim()));
     }
-    return out;
+    out
 }
 
 fn set_at(node: &Toml, path: &string[], depth: u64, value: &Toml) -> Toml {
@@ -1961,13 +1961,13 @@ fn set_at(node: &Toml, path: &string[], depth: u64, value: &Toml) -> Toml {
         empty := Toml::Table([]);
         entries.push(TomlEntry { key: owned(path[depth].bytes()), value: set_at(&empty, path, depth + 1, value) });
     }
-    return Toml::Table(entries);
+    Toml::Table(entries)
 }
 
 // A copy of `doc` with `value` at `path`; missing tables on the way are created and a non-table in
 // the way becomes one.
 pub fn toml_set(doc: &Toml, path: &string[], value: &Toml) -> Toml {
-    return set_at(doc, path, 0, value);
+    set_at(doc, path, 0, value)
 }
 
 fn remove_at(node: &Toml, path: &string[], depth: u64) -> Toml {
@@ -1995,7 +1995,7 @@ pub fn toml_remove(doc: &Toml, path: &string[]) -> Toml {
     if path.len() == 0 {
         return copy_toml(doc);
     }
-    return remove_at(doc, path, 0);
+    remove_at(doc, path, 0)
 }
 
 fn parent_dir(path: &str) -> string {
@@ -2006,7 +2006,7 @@ fn parent_dir(path: &str) -> string {
             end = i;
         }
     }
-    return owned(raw[0..end]);
+    owned(raw[0..end])
 }
 
 // The document at `path`; a missing file is an empty document.
@@ -2042,13 +2042,13 @@ fn save_toml(path: &str, doc: &Toml) -> borg_types::BorgError!() {
         e: fs::Error => { return borg_types::BorgError::about(.Io, path, "cannot write"); },
         _ => {}
     }
-    return ();
+    ()
 }
 
 // Persists `doc` only if it is still a loadable agent.toml.
 pub fn save_config(path: &str, doc: &Toml) -> borg_types::BorgError!() {
     BorgConfig::from_toml(doc)?;
-    return save_toml(path, doc);
+    save_toml(path, doc)
 }
 
 // ---- Settings writes --------------------------------------------------------------------------
@@ -2069,17 +2069,17 @@ fn drop_key(out: &mut SettingWrite[], path: &str) {
 }
 
 fn bad_value(key: &str, want: &str) -> borg_types::BorgError {
-    return borg_types::BorgError::about(.Invalid, key, f"expected {want}");
+    borg_types::BorgError::about(.Invalid, key, f"expected {want}")
 }
 
 fn switch_of(key: &str, value: &str) -> borg_types::BorgError!bool {
     b := parse_switch(value) ?? return bad_value(key, "true or false");
-    return b;
+    b
 }
 
 fn choice_word(key: &str, value: &str, words: &[&str]) -> borg_types::BorgError!Toml {
     i := word_index(words, value) ?? return bad_value(key, &f"one of {join_words(words)}");
-    return Toml::Str(owned(words[i].bytes()));
+    Toml::Str(owned(words[i].bytes()))
 }
 
 fn number_in(key: &str, value: &str, low: u64, high: u64) -> borg_types::BorgError!Toml {
@@ -2087,7 +2087,7 @@ fn number_in(key: &str, value: &str, low: u64, high: u64) -> borg_types::BorgErr
     if n < low || n > high {
         return bad_value(key, &f"an integer in {low}..{high}");
     }
-    return Toml::Int(n.i64());
+    Toml::Int(n.i64())
 }
 
 fn list_of(value: &str) -> string[] {
@@ -2098,7 +2098,7 @@ fn list_of(value: &str) -> string[] {
             out.push(owned(t));
         }
     }
-    return out;
+    out
 }
 
 // The document changes one settings write makes: `key` as `settings.set` (or the settings screen)
@@ -2221,7 +2221,7 @@ fn setting_writes(key: &str, value: &str) -> borg_types::BorgError!SettingWrite[
             }
         }
     }
-    return out;
+    out
 }
 
 // Applies the writes to a copy of `doc`.
@@ -2236,7 +2236,7 @@ fn apply_writes(doc: &Toml, writes: &SettingWrite[]) -> Toml {
             next = updated;
         }
     }
-    return next;
+    next
 }
 
 // One settings write to the agent.toml at `path`, persisted atomically; the written document must
@@ -2246,5 +2246,5 @@ pub fn set_config_key(path: &str, key: &str, value: &str) -> borg_types::BorgErr
     writes := setting_writes(key, value)?;
     next := apply_writes(&doc, &writes);
     save_config(path, &next)?;
-    return next;
+    next
 }
