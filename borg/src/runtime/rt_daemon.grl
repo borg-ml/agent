@@ -20711,17 +20711,19 @@ fn attach_note(content: string, key: &str, note: string) -> string {
     if note.len() == 0 {
         return content;
     }
-    if let Some(v) = prov_types::parse_json(content.bytes()) {
-        if let Some(obj) = v.as_object() {
-            mut ms := json::Member[];
-            for m in obj {
-                ms.push(json::Member { key: m.key.bytes().text(), value: prov_types::json_clone(&m.value) });
-            }
-            ms.push(jm(key, jstr(note.bytes())));
-            return json::to_text(&jobj(ms));
-        }
+    with_member(&content, key, &note) ?? f"{content}\n\n<system-reminder>{note}</system-reminder>"
+}
+
+// A JSON object `content` with `key: note` appended; None when `content` is not one.
+fn with_member(content: &string, key: &str, note: &string) -> string? {
+    v := prov_types::parse_json(content.bytes())?;
+    obj := v.as_object()?;
+    mut ms := json::Member[];
+    for m in obj {
+        ms.push(json::Member { key: m.key.bytes().text(), value: prov_types::json_clone(&m.value) });
     }
-    f"{content}\n\n<system-reminder>{note}</system-reminder>"
+    ms.push(jm(key, jstr(note.bytes())));
+    json::to_text(&jobj(ms))
 }
 
 // Tells the model its text before a tool call reached the user only as Claude's summary of it.
@@ -20733,17 +20735,7 @@ fn attach_acp_image_note(content: string, note: string) -> string {
     if note.len() == 0 {
         return content;
     }
-    if let Some(v) = prov_types::parse_json(content.bytes()) {
-        if let Some(obj) = v.as_object() {
-            mut ms := json::Member[];
-            for m in obj {
-                ms.push(json::Member { key: m.key.bytes().text(), value: prov_types::json_clone(&m.value) });
-            }
-            ms.push(jm("acp_image_note", jstr(note.bytes())));
-            return json::to_text(&jobj(ms));
-        }
-    }
-    f"{content}\n\n{note}"
+    with_member(&content, "acp_image_note", &note) ?? f"{content}\n\n{note}"
 }
 
 fn acp_is_generic_wrapper_name(low: &[u8]) -> bool {
