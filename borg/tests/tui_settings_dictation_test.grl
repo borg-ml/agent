@@ -866,13 +866,13 @@ fn undo(st: &mut Stats) {
     mut a := tui_state::ComposerState::new();
     a.insert("see ");
     a.checkpoint_discrete(0);
-    a.attach_image(u8[1, 2, 3]);
+    a.image_chip(u8[1, 2, 3]);
     a.checkpoint_discrete(0);
     a.backspace();
     a.checkpoint(.Deleting, 0);
-    check(st, "undo restores a deleted image with its data", a.undo(0) && (a.text == "see [Image 1]") && (a.attachments.len() == 1) && (a.attachments[0].data == u8[1, 2, 3]) && (a.markers.len() == 1));
+    check(st, "undo restores a deleted image with its data", a.undo(0) && (a.text == "see [Image #1]") && (a.attachments.len() == 1) && (a.attachments[0].data == u8[1, 2, 3]) && (a.markers.len() == 1));
     sent := a.submit();
-    check(st, "the restored token submits", (sent == "see [Image 1]") && !a.undo(0));
+    check(st, "the restored token submits", (sent == "see [Image #1]") && !a.undo(0));
 
     mut many := tui_state::ComposerState::new();
     for i in 205 {
@@ -910,10 +910,10 @@ fn dictation_insert(st: &mut Stats) {
     check(st, "no space after whitespace or at the start", d.text == "ynote x");
     mut e := tui_state::ComposerState::new();
     e.insert("a");
-    e.paste(u8[120; 1500]);
+    e.paste_chip(u8[120; 1500], 1);
     e.cursor = 1;
     e.insert_dictation("hi", 0);
-    check(st, "paste markers shift past the dictation", (e.text == "a hi[Pasted Text 1]") && (e.markers[0].start == 4) && (e.submit().len() == 4 + 1500));
+    check(st, "paste markers shift past the dictation", (e.text == "a hi[Pasted text #1 · 1 line]") && (e.markers[0].start == 4) && (e.submit().len() == 4 + 1500));
 }
 
 fn dictation_setup(st: &mut Stats) {

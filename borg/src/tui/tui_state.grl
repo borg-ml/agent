@@ -65,7 +65,6 @@ pub struct PasteMarker {
 }
 
 // Pasted text longer than this collapses into a `[Pasted Text N]` token (§3.11).
-const PASTE_COLLAPSE_CHARS: u64 = 1000;
 pub const HISTORY_LIMIT: u64 = 200;
 
 pub struct ComposerState {
@@ -434,14 +433,6 @@ impl ComposerState {
         n
     }
 
-    fn insert_token(&mut self, kind: AttachmentKind, data: u8[]) {
-        number := self.next_number(kind);
-        mut label := (if kind == .Image { "[Image " } else { "[Pasted Text " }).bytes().copy();
-        tui_term::push_dec(&mut label, number.u64());
-        label.push(b']');
-        self.push_token(kind, number, &label, data);
-    }
-
     // Inserts `label` at the cursor as one atomic token standing for `data`.
     fn push_token(&mut self, kind: AttachmentKind, number: u32, label: &[u8], data: u8[]) {
         at := self.cursor;
@@ -452,19 +443,6 @@ impl ComposerState {
             k += 1;
         }
         self.markers.insert(k, PasteMarker { start: at, end: at + label.len(), attachment: self.attachments.len() - 1 });
-    }
-
-    // Bracketed or clipboard paste: inline when short, else a `[Pasted Text N]` token.
-    pub fn paste(&mut self, data: u8[]) {
-        if data.char_count() > PASTE_COLLAPSE_CHARS {
-            self.insert_token(.PastedText, data);
-        } else {
-            self.insert(&data);
-        }
-    }
-
-    pub fn attach_image(&mut self, data: u8[]) {
-        self.insert_token(.Image, data);
     }
 
     // OG chips: a collapsed paste as `[Pasted text #N · M lines]`, an image as `[Image #N]`.
