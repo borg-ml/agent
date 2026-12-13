@@ -1,5 +1,4 @@
 module tui_signin;
-use strings;
 use tui_term;
 use tui_qr;
 

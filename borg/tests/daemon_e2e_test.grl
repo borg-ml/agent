@@ -7,10 +7,8 @@ module daemon_e2e_test;
 // to raw JSON-RPC peers on the same socket.
 
 use fs;
-use env;
 use process;
 use json;
-use strings;
 use ffi_sys;
 use ffi_crypto;
 use ffi_client;

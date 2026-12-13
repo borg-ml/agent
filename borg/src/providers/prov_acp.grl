@@ -9,7 +9,6 @@
 // suppressed rather than shown or recorded twice.
 module prov_acp;
 use json;
-use strings;
 use prov_types;
 
 pub const PROTOCOL_VERSION: u64 = 1;

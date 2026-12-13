@@ -9,7 +9,6 @@ module rt_lsp;
 use json;
 use fs;
 use host;
-use strings;
 use ffi_sys;
 use tool_builtins;
 use tool_mcp;

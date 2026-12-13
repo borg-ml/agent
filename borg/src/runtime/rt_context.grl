@@ -1,7 +1,6 @@
 module rt_context;
 use sha256;
 use vecs;
-use strings;
 use ffi_store;
 use borg_types;
 use borg_proto;

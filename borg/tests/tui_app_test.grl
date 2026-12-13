@@ -2,7 +2,6 @@ module tui_app_test;
 use fs;
 use process;
 use time;
-use strings;
 use json;
 use tui_term;
 use tui_state;
@@ -18,7 +17,6 @@ use borg_proto;
 use ffi_client;
 use ffi_crypto;
 use ffi_sys;
-use ffi_push;
 
 // Contracts of the TUI app layer: the OG launch screen and chat layout at vertical half-screen
 // and wide sizes, zero bytes while idle, drag-to-copy that skips chrome, composer selection,

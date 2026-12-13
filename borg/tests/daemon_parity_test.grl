@@ -9,7 +9,6 @@ module daemon_parity_test;
 use fs;
 use json;
 use process;
-use strings;
 use ffi_sys;
 use ffi_crypto;
 use borg_proto;

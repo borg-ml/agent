@@ -4,7 +4,6 @@
 // byte at a time) and yields exactly what a single whole-buffer feed would. Parsers are
 // poisoned by their first error; after that every `feed` fails.
 module net_http;
-use bytes;
 use strings;
 
 pub const DEFAULT_MAX_HEAD: u64 = 65536;

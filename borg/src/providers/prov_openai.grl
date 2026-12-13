@@ -2,7 +2,6 @@
 // contract §2.4-§2.5) and OpenAI-compatible Chat Completions incl. OpenCode Go (contract §3).
 module prov_openai;
 use json;
-use strings;
 use prov_types;
 
 fn codex_url() -> &'static str {

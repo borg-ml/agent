@@ -1,5 +1,4 @@
 module borg_types;
-use strings;
 use borg_proto;
 
 // Borg core domain types: nominal identifiers, typed enums, the rich `BorgError`, and the

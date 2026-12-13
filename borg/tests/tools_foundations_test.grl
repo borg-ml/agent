@@ -6,7 +6,6 @@ use fs;
 use json;
 use process;
 use sha256;
-use strings;
 use tool_registry;
 use tool_search;
 use tool_extensions;

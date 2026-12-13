@@ -1,6 +1,5 @@
 module rt_durable;
 use fs;
-use strings;
 use ffi_store;
 use borg_proto;
 use borg_types;

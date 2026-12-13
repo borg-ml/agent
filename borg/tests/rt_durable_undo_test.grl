@@ -6,7 +6,6 @@ module rt_durable_undo_test;
 
 use fs;
 use time;
-use strings;
 use ffi_store;
 use ffi_sys;
 use borg_types;

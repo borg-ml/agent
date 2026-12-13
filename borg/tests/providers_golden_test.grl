@@ -6,7 +6,6 @@ module providers_golden_test;
 use env;
 use fs;
 use json;
-use strings;
 use prov_types;
 use prov_anthropic;
 use prov_openai;

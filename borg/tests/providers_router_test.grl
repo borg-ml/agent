@@ -3,10 +3,8 @@
 // with `borg_proc_spawn`, every provider family is streamed over real loopback HTTP, and
 // credential discovery runs against temporary HOME directories.
 module providers_router_test;
-use env;
 use fs;
 use json;
-use strings;
 use ffi_sys;
 use net_http;
 use prov_types;

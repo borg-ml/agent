@@ -3,7 +3,6 @@
 module prov_catalog;
 use fs;
 use json;
-use strings;
 use vecs;
 use prov_types;
 use prov_router;

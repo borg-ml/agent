@@ -7,12 +7,9 @@ module daemon_full_capabilities_test;
 // agent.toml loading. Every daemon runs in-process on temp dirs and is driven through its poll loop.
 
 use fs;
-use env;
 use process;
 use json;
-use strings;
 use ffi_sys;
-use ffi_crypto;
 use ffi_client;
 use borg_proto;
 use borg_types;

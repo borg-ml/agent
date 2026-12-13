@@ -1,5 +1,4 @@
 module tui_markdown;
-use strings;
 use tui_term;
 
 // Markdown, code and diff rendering to styled lines (tui_capture_contract.md §3.6, §3.7, §3.9).

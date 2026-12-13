@@ -9,7 +9,6 @@
 // only when it is selected (`*_auth_mode = api-key`) or no subscription login exists at all.
 module prov_auth;
 use json;
-use strings;
 use fs;
 use env;
 use time;

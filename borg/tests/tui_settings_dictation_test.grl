@@ -1,5 +1,4 @@
 module tui_settings_dictation_test;
-use strings;
 use tui_term;
 use tui_state;
 use tui_qr;

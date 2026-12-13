@@ -1,6 +1,4 @@
 module borg_config;
-use json;
-use strings;
 use fs;
 use borg_types;
 

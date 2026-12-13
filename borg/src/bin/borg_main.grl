@@ -1,5 +1,4 @@
 module borg_main;
-use strings;
 use env;
 use process;
 use fs;

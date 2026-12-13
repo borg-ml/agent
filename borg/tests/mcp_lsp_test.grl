@@ -7,7 +7,6 @@ module mcp_lsp_test;
 use fs;
 use json;
 use process;
-use strings;
 use ffi_sys;
 use borg_config;
 use tool_mcp;

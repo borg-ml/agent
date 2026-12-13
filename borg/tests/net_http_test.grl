@@ -1,6 +1,5 @@
 module net_http_test;
 use fs;
-use strings;
 use net_http;
 
 fn own(s: &[u8]) -> u8[] {

@@ -9,7 +9,6 @@
 // it is never chosen implicitly: only an explicit `duckduckgo` choice routes to it.
 module tool_search;
 use env;
-use hashmap;
 use json;
 use strings;
 

@@ -9,8 +9,6 @@
 // (the assemblers' completeness rules) and never replayed underneath the caller.
 module prov_router;
 use json;
-use strings;
-use bytes;
 use env;
 use fs;
 use io;

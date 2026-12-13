@@ -4,7 +4,6 @@
 // documents, registry and selection), plus automatic refresh inside the refresh skew.
 module providers_thinking_login_test;
 use json;
-use strings;
 use fs;
 use ip;
 use socket;

@@ -11,8 +11,6 @@ use tool_registry;
 use json;
 use fs;
 use sha256;
-use strings;
-use bytes;
 
 extern "C" blocking lib "c" as "poll" fn c_poll(fds: CMutPtr, count: u64, timeout: i32) -> i32;
 extern "C" lib "c" as "read" fn c_read(fd: i32, buf: &mut [u8]) -> i64;

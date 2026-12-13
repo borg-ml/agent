@@ -2,7 +2,6 @@
 // SSE assembler of providers_tools_contract.md §1.4-§1.6.
 module prov_anthropic;
 use json;
-use strings;
 use sha256;
 use net_http;
 use prov_types;

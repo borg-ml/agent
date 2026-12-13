@@ -1,8 +1,6 @@
 module tui_chrome;
 use ffi_sys;
-use strings;
 use fs;
-use process;
 use tui_term;
 use tui_markdown;
 

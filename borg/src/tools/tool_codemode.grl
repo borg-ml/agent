@@ -10,7 +10,6 @@ use ffi_sys;
 use tool_builtins;
 use rt_context;
 use json;
-use strings;
 
 pub const MAX_FRAME: u64 = 16 * 1024 * 1024;
 pub const STDERR_LOG_BYTES: u64 = 64 * 1024;

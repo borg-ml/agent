@@ -2,7 +2,6 @@ module tui_select;
 use ffi_sys;
 use fs;
 use process;
-use strings;
 use tui_markdown;
 use tui_term;
 

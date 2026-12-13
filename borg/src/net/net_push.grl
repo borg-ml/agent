@@ -4,7 +4,6 @@
 // borg_tls and both non-blocking so the relay can step them inside its poll loop.
 module net_push;
 use ffi_push;
-use ffi_tls;
 use net_http;
 use net_tunnel;
 use json;
