@@ -3931,6 +3931,31 @@ fn goal_plan_resume_and_run_header_regressions(st: &mut Stats) {
     ga.state.dirty.mark(tui_state::DIRTY_STATUS);
     frame(&mut ga, 5000000);
     check(st, "paused goal timer stays frozen at 2m as wall clock advances", find_row(&ga, "▮▮ paused /goal 2m").is_some());
+
+    // 4. A plan splitting a live turn's actions leaves the new bottom run open even when no frame
+    //    saw its calls running; an explicit collapse still wins.
+    mut sp := tui_app::AppController::new(100, 40);
+    header(&mut sp);
+    sp.set_turn(1, tui_widgets::TURN_RUNNING);
+    sp.model.items.push(tui_widgets::Item::message(.User, 1, "go"));
+    sp.model.items.push(tui_widgets::Item::tool(2, "read_file", "a.rs", tui_render::TOOL_RUNNING));
+    sp.model.items.push(tui_widgets::Item::tool(3, "read_file", "b.rs", tui_render::TOOL_RUNNING));
+    frame(&mut sp, 1000);
+    for k in 1..3 {
+        sp.model.items[k].status = tui_render::TOOL_SUCCEEDED;
+        sp.model.items[k].touch();
+    }
+    mut sp_plan := tui_widgets::Item::new(.Plan, 4);
+    sp_plan.plan.push(tui_widgets::PlanEntry { text: "step".bytes().copy(), status: tui_render::PLAN_IN_PROGRESS });
+    sp.model.items.push(sp_plan);
+    sp.model.items.push(tui_widgets::Item::tool(5, "grep", "TODO", tui_render::TOOL_SUCCEEDED));
+    sp.model.items.push(tui_widgets::Item::tool(6, "grep", "FIXME", tui_render::TOOL_SUCCEEDED));
+    sp.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
+    frame(&mut sp, 1001);
+    check(st, "a plan-split live turn keeps its new bottom run open", (sp.model.rendered.runs.len() == 2) && sp.model.rendered.runs[1].expanded && find_row(&sp, "FIXME").is_some());
+    click(&mut sp, 10, sp.model.layout.transcript_y.u64() + sp.model.rendered.runs[1].header_row - sp.model.first_visible);
+    frame(&mut sp, 1002);
+    check(st, "collapsing the live bottom run sticks", (sp.model.rendered.runs.len() == 2) && !sp.model.rendered.runs[1].expanded && find_row(&sp, "FIXME").is_none());
 }
 
 fn subagent_controls_and_targeting_regressions(st: &mut Stats) {
@@ -3983,6 +4008,14 @@ fn subagent_controls_and_targeting_regressions(st: &mut Stats) {
     type_str(&mut a, "/goal finish subagent task\r");
     check(st, "/goal in subagent view creates local goal card on subagent", (a.model.items.len() > 0) && (a.model.items[a.model.items.len() - 1].kind == .Goal) && (a.model.items[a.model.items.len() - 1].text == "finish subagent task"));
     check(st, "/goal in subagent view enqueues ControlGoal command", (a.outbox.len() > 0) && (a.outbox[a.outbox.len() - 1].kind == borg_proto::Kind::ControlGoal.u32()));
+
+    // 5. A working subagent's status row keeps the agents pill (the team menu) at a half-screen width.
+    a.model.team[1].state = tui_widgets::TURN_RUNNING;
+    a.now_ms = 1000;
+    a.set_turn(a.turn_id, tui_widgets::TURN_RUNNING);
+    a.resize(88, 32);
+    frame(&mut a, 754000);
+    check(st, "the agents pill stays on a subagent's status row at 88 columns", pill(&a, .Agents).is_some());
 }
 
 fn compaction_start_end_and_resume_regressions(st: &mut Stats) {

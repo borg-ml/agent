@@ -2700,7 +2700,9 @@ fn agents_seg(input: &StatusInput) -> Seg {
     mut spans := tui_markdown::StyledSpan[];
     spans.push(sp(&glyph, st(gc, tui_term::RESET, tui_term::ATTR_BOLD)));
     spans.push(sp(&label, interactive_style(hovered, tui_term::SUBAGENT_PURPLE)));
-    Seg { spans, kind: .Agents, clickable: true, prio: 500 }
+    // The team menu's entry outlasts the informational pills, so a narrow row (a subagent's adds
+    // `to <name>` and the back button) never strands the user without team navigation.
+    Seg { spans, kind: .Agents, clickable: true, prio: 920 }
 }
 
 fn cwd_display(input: &StatusInput) -> u8[] {

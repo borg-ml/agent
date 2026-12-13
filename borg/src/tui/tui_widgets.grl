@@ -1797,7 +1797,7 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
     v := &m.settings.values;
     h = mix_bytes(mix_bytes(h, &v.user_label), &v.assistant_label);
     h = mix(mix(mix(h, v.utc_offset_s.wrap_u64()), flag(v.auto_expand_tools)), v.diff_expansion);
-    h = mix(h, flag(can_resp));
+    h = mix(mix(h, flag(can_resp)), flag(m.turn_active));
     mut sec: u64 = 0;
     if running {
         sec = if m.freeze_timers && (m.frozen_timer_sec != 0) { m.frozen_timer_sec } else { m.wall_ms / 1000 };
@@ -1832,6 +1832,23 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
         }
         items.push(i);
         flags.push(it.is_running());
+    }
+    // The live turn's latest run (after its last prompt) opens like a running one even when no
+    // frame saw its calls run, so a plan, goal or message splitting the turn's actions cannot
+    // leave the new bottom run folded.
+    mut live_start := items.len();
+    if m.turn_active {
+        mut end := items.len();
+        while (end > 0) && !is_operation_item(&m.items[items[end - 1]]) && (m.items[items[end - 1]].kind != .User) {
+            end -= 1;
+        }
+        mut start := end;
+        while (start > 0) && is_operation_item(&m.items[items[start - 1]]) {
+            start -= 1;
+        }
+        if end - start >= 2 {
+            live_start = start;
+        }
     }
     auto := m.settings.values.auto_expand_tools;
     diff_exp := m.settings.values.diff_expansion;
@@ -1899,10 +1916,11 @@ pub fn ensure_rendered(m: &mut Model) -> bool {
                 }
             }
             if !found {
-                if seg_running {
+                live := seg_running || (ei == live_start);
+                if live {
                     pins.push(first_bid);
                 }
-                if auto || seg_running {
+                if auto || live {
                     has_rv = true;
                     rv_exp = true;
                     rv_scroll = 0;

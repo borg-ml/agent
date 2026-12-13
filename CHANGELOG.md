@@ -18,6 +18,16 @@ Git comparison.
   subagent's report, a team message or a user message arrives for the
   waiting session. A parent blocked on a background job now hears from a
   finished child at once, instead of when the job ends or times out.
+- TUI: the latest actions run of a live turn stays open after a plan, goal or
+  message splits the turn. Before, the new bottom run opened only if a frame
+  caught one of its calls running, so fast calls, or a burst replayed after
+  switching back from a subagent, left it folded while the older run stayed
+  open. Collapsing it by hand still sticks.
+- TUI: the agents pill (the team menu) no longer drops off the status row
+  while viewing a subagent. A subagent's row also carries `to <name>` and the
+  back button, so on a narrow terminal, or once the status read `running 12m`,
+  the pill was the first thing cut and the team menu was unreachable by mouse.
+  It now outlasts the effort, access and model pills.
 
 ## 0.26.1 (2026-12-13)
 
