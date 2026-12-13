@@ -496,10 +496,7 @@ impl Stmt {
 
     // True while a row is available.
     fn row(&self) -> PeerError!bool {
-        mut rc: i32 = 0;
-        unsafe {
-            rc = sqlite3_step(self.h);
-        }
+        rc := unsafe { sqlite3_step(self.h) };
         if rc == SQLITE_ROW {
             return true;
         }
@@ -522,10 +519,7 @@ impl Stmt {
     }
 
     fn col_u64(&self, col: i32) -> u64 {
-        mut v: i64 = 0;
-        unsafe {
-            v = sqlite3_column_int64(self.h, col);
-        }
+        v := unsafe { sqlite3_column_int64(self.h, col) };
         if v < 0 {
             return 0;
         }
@@ -566,10 +560,7 @@ impl PeerRecord {
 // The peer named by a `borg-pair://v2/` URI (its pairing window must still be open).
 pub fn peer_from_pair_uri(uri: &[u8], now_wall_ms: u64) -> PeerError!PeerRecord {
     mut info: ffi_push::BorgPairInfo;
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_push::borg_pair_decode_uri(uri, &mut info);
-    }
+    rc := unsafe { ffi_push::borg_pair_decode_uri(uri, &mut info) };
     if rc != ffi_push::BORG_PUSH_OK {
         return perr("not a borg-pair://v2/ URI");
     }
@@ -684,10 +675,7 @@ impl PeerStore {
 
     fn exec(&self, sql: &[u8]) -> PeerError!() {
         z := net_tunnel::cz(sql);
-        mut rc: i32 = 0;
-        unsafe {
-            rc = sqlite3_exec(self.db, z.cstr(), CPtr::null(), CPtr::null(), CMutPtr::null());
-        }
+        rc := unsafe { sqlite3_exec(self.db, z.cstr(), CPtr::null(), CPtr::null(), CMutPtr::null()) };
         if rc != 0 {
             return perr("peers.db statement failed");
         }
@@ -697,10 +685,7 @@ impl PeerStore {
     fn prepare(&self, sql: &[u8]) -> PeerError!Stmt {
         z := net_tunnel::cz(sql);
         mut h := Handle { val: 0 };
-        mut rc: i32 = 0;
-        unsafe {
-            rc = sqlite3_prepare_v2(self.db, z.cstr(), -1, &mut h, CMutPtr::null());
-        }
+        rc := unsafe { sqlite3_prepare_v2(self.db, z.cstr(), -1, &mut h, CMutPtr::null()) };
         if rc != 0 {
             return perr("peers.db prepare failed");
         }
@@ -708,10 +693,7 @@ impl PeerStore {
     }
 
     fn changes(&self) -> u64 {
-        mut n: i32 = 0;
-        unsafe {
-            n = sqlite3_changes(self.db);
-        }
+        n := unsafe { sqlite3_changes(self.db) };
         n.u64()
     }
 
@@ -1361,10 +1343,7 @@ impl PeerLink {
     // verifies and the root matches the QR digest.
     fn verified_pairing(&self) -> u8[]? {
         ph := &self.conn[0].tunnel.paired_host;
-        mut verified: i32 = -1;
-        unsafe {
-            verified = ffi_crypto::borg_root_verify_cert(&ph.root_pub, &ph.server_public, &ph.cert_sig);
-        }
+        verified := unsafe { ffi_crypto::borg_root_verify_cert(&ph.root_pub, &ph.server_public, &ph.cert_sig) };
         if (verified != 0) || (net_tunnel::hex(sha256(ph.root_pub[..])[..]).text() != self.peer.root_sha256_hex) {
             return None;
         }

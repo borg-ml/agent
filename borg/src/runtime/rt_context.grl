@@ -815,10 +815,7 @@ impl PromptProjector {
         snap := self.encode_snapshot();
         sid := ffi_store::cstring(session_id.bytes());
         mut cat := ffi_store::SizeOut { val: 0 };
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_store::borg_store_save_snapshot(store, sid.cstr(), self.last_seq, &snap, &mut cat);
-        }
+        rc := unsafe { ffi_store::borg_store_save_snapshot(store, sid.cstr(), self.last_seq, &snap, &mut cat) };
         if rc != ffi_store::BORG_OK {
             return store_error(rc, "save_snapshot");
         }
@@ -831,10 +828,7 @@ impl PromptProjector {
         mut buf := u8[0; 65536];
         mut snap_seq := ffi_store::SizeOut { val: 0 };
         mut len := ffi_store::SizeOut { val: 0 };
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_store::borg_store_get_snapshot(store, sid.cstr(), &mut snap_seq, &mut buf, &mut len);
-        }
+        mut rc := unsafe { ffi_store::borg_store_get_snapshot(store, sid.cstr(), &mut snap_seq, &mut buf, &mut len) };
         if rc == ffi_store::BORG_ERR_BUFFER_TOO_SMALL {
             buf = u8[0; len.val];
             unsafe {

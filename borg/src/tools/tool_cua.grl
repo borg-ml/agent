@@ -131,19 +131,11 @@ fn errno_now() -> u64 {
 }
 
 fn now_ms() -> u64 {
-    mut ms: u64 = 0;
-    unsafe {
-        ms = ffi_sys::borg_mono_ms();
-    }
-    ms
+    unsafe { ffi_sys::borg_mono_ms() }
 }
 
 fn wall_ms() -> i64 {
-    mut ms: i64 = 0;
-    unsafe {
-        ms = ffi_sys::borg_wall_ms();
-    }
-    ms
+    unsafe { ffi_sys::borg_wall_ms() }
 }
 
 // Waits until `fd` is ready for `events` or `deadline` (monotonic ms) passes.
@@ -164,10 +156,7 @@ fn wait_fd(fd: i64, events: u64, deadline: u64) -> bool {
         if slice > 1000 {
             slice = 1000;
         }
-        mut ready: i32 = 0;
-        unsafe {
-            ready = c_poll(pfd.cptr_mut(), 1, slice.i32());
-        }
+        ready := unsafe { c_poll(pfd.cptr_mut(), 1, slice.i32()) };
         if ready > 0 {
             return true;
         }
@@ -297,10 +286,7 @@ struct ControlConn {
 fn connect_control(path: &[u8], timeout_ms: u64) -> CuaError!ControlConn {
     c := cstring(path);
     mut out := ffi_sys::FdOut { val: -1 };
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_sys::borg_ipc_connect(c.cstr(), &mut out);
-    }
+    rc := unsafe { ffi_sys::borg_ipc_connect(c.cstr(), &mut out) };
     if rc < 0 {
         return CuaError::Io(f"connect {path.text()} failed (errno {0 - rc})");
     }
@@ -647,10 +633,7 @@ fn terminate_process(proc: &ffi_sys::BorgProc, grace_ms: u64) {
     }
     deadline := now_ms() + grace_ms;
     loop {
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_sys::borg_proc_try_wait(proc.id, &mut status);
-        }
+        rc := unsafe { ffi_sys::borg_proc_try_wait(proc.id, &mut status) };
         if (rc != 0) || (status.state != ffi_sys::BORG_PROC_RUNNING) {
             break;
         }
@@ -772,10 +755,7 @@ fn discover_display_bin() -> string? {
     }
     dir_c := cstring(&exe_dir);
     mut caps: ffi_media::BorgCuaCaps;
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_media::borg_cua_probe(dir_c.cptr(), &mut caps);
-    }
+    rc := unsafe { ffi_media::borg_cua_probe(dir_c.cptr(), &mut caps) };
     if (rc == ffi_media::BORG_OK) && (caps.borg_display != 0) {
         mut path := u8[];
         for i in 1024 {
@@ -836,10 +816,7 @@ pub fn start_display(opts: &DisplayOptions) -> CuaError!Sidecar {
     id := hex_id();
     dir := f"{runtime}/borg-display-{id}";
     dir_c := cstring(dir.bytes());
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_sys::borg_fs_mkdir_p(dir_c.cstr(), 448);
-    }
+    rc := unsafe { ffi_sys::borg_fs_mkdir_p(dir_c.cstr(), 448) };
     if rc < 0 {
         return CuaError::Spawn(f"creating {dir}: errno {0 - rc}");
     }
@@ -936,10 +913,7 @@ impl Sidecar {
             return false;
         }
         mut status := ffi_sys::BorgExitStatus { state: 0, code: 0 };
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_sys::borg_proc_try_wait(self.proc.id, &mut status);
-        }
+        rc := unsafe { ffi_sys::borg_proc_try_wait(self.proc.id, &mut status) };
         (rc == 0) && (status.state == ffi_sys::BORG_PROC_RUNNING)
     }
     // Terminates the compositor (3 s grace) and removes its private directory.
@@ -1026,10 +1000,7 @@ pub fn effective_gate(t: &tool_registry::CuaTarget) -> tool_registry::CuaGate {
 fn canonical_args(args: &json::Value) -> CuaError!u8[] {
     text := json::to_text(args);
     mut buf: ffi_media::BorgBuf;
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_media::borg_cua_canonical_args(text.bytes(), &mut buf);
-    }
+    rc := unsafe { ffi_media::borg_cua_canonical_args(text.bytes(), &mut buf) };
     if rc != ffi_media::BORG_OK {
         return CuaError::Invalid(
             f"arguments cannot be canonicalized: {ffi_media::strerror(rc).text()}"
@@ -1766,10 +1737,7 @@ impl CuaClient {
                 failure = Some(CuaError::Timeout("reading the clipboard".to_string()));
                 break;
             }
-            mut n: i64 = 0;
-            unsafe {
-                n = c_read(proc.stdout_fd.i32(), &mut chunk);
-            }
+            n := unsafe { c_read(proc.stdout_fd.i32(), &mut chunk) };
             if n == 0 {
                 break;
             }
@@ -1809,10 +1777,7 @@ impl CuaClient {
         // wl-copy forks a server that keeps serving the selection; wait only for the front process.
         mut status := ffi_sys::BorgExitStatus { state: 0, code: 0 };
         loop {
-            mut rc: i32 = 0;
-            unsafe {
-                rc = ffi_sys::borg_proc_try_wait(proc.id, &mut status);
-            }
+            rc := unsafe { ffi_sys::borg_proc_try_wait(proc.id, &mut status) };
             if (rc != 0) || (status.state != ffi_sys::BORG_PROC_RUNNING) || (now_ms() >= deadline) {
                 break;
             }
@@ -2122,10 +2087,7 @@ fn fit_png(data: &[u8], cap: u64) -> CuaError!FittedPng {
         return FittedPng { png: data.copy(), width: w, height: h, downscaled: false };
     }
     mut src: ffi_media::BorgImg;
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_media::borg_img_decode(data, &mut src);
-    }
+    rc := unsafe { ffi_media::borg_img_decode(data, &mut src) };
     if rc != ffi_media::BORG_OK {
         return CuaError::Media(f"decoding the screenshot: {ffi_media::strerror(rc).text()}");
     }
@@ -2144,10 +2106,7 @@ fn fit_png(data: &[u8], cap: u64) -> CuaError!FittedPng {
         }
         mut small: ffi_media::BorgImg;
         mut buf: ffi_media::BorgBuf;
-        mut rc2: i32 = 0;
-        unsafe {
-            rc2 = ffi_media::borg_img_resize(src, w, h, .Lanczos3, &mut small);
-        }
+        mut rc2 := unsafe { ffi_media::borg_img_resize(src, w, h, .Lanczos3, &mut small) };
         if rc2 != ffi_media::BORG_OK {
             result = CuaError::Media(f"resizing the screenshot: {ffi_media::strerror(rc2).text()}");
             break;

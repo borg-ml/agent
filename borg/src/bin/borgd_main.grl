@@ -343,10 +343,7 @@ fn start(given: Cli, raw_argv: &string[]) -> u64 {
 fn rpc(sock: &[u8], method: &[u8], params: json::Value) -> json::Value? {
     p := rt_daemon::cz(sock);
     mut fd := ffi_sys::FdOut { val: -1 };
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_sys::borg_ipc_connect(p.cstr(), &mut fd);
-    }
+    rc := unsafe { ffi_sys::borg_ipc_connect(p.cstr(), &mut fd) };
     if (rc != 0) || (fd.val < 0) {
         return None;
     }

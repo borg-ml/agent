@@ -64,10 +64,7 @@ pub fn wait_fd(fd: u64, events: u64, timeout_ms: u64) -> bool {
     buf[4] = (events & 255).u8();
     buf[5] = ((events >> 8) & 255).u8();
     if timeout_ms == 0 {
-        mut ready: i32 = 0;
-        unsafe {
-            ready = c_poll(buf.cptr_mut(), 1, 0);
-        }
+        ready := unsafe { c_poll(buf.cptr_mut(), 1, 0) };
         return ready > 0;
     }
     deadline := host::now_ms() + timeout_ms;
@@ -82,10 +79,7 @@ pub fn wait_fd(fd: u64, events: u64, timeout_ms: u64) -> bool {
         }
         buf[6] = 0;
         buf[7] = 0;
-        mut ready: i32 = 0;
-        unsafe {
-            ready = c_poll(buf.cptr_mut(), 1, rem.wrap_i32());
-        }
+        ready := unsafe { c_poll(buf.cptr_mut(), 1, rem.wrap_i32()) };
         if ready > 0 {
             return true;
         }
@@ -464,10 +458,7 @@ impl Connection {
             return true;
         }
         if self.tls != 0 {
-            mut pend: u64 = 0;
-            unsafe {
-                pend = ffi_tls::borg_tls_pending(self.tls);
-            }
+            pend := unsafe { ffi_tls::borg_tls_pending(self.tls) };
             if pend > 0 {
                 return true;
             }
@@ -546,10 +537,7 @@ impl Connection {
 
     // One non-blocking TLS handshake step: 0 = established, 1 = want read, 2 = want write.
     fn step_handshake(&mut self) -> NetError!u8 {
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_tls::borg_tls_handshake(self.tls);
-        }
+        rc := unsafe { ffi_tls::borg_tls_handshake(self.tls) };
         if rc == ffi_tls::BORG_TLS_OK {
             return 0;
         }
@@ -579,10 +567,7 @@ impl Connection {
             return net_error("io", "connection closed while sending the request");
         }
         mut n := ffi_tls::SizeOut { val: 0 };
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_tls::borg_tls_write(self.tls, data, &mut n);
-        }
+        rc := unsafe { ffi_tls::borg_tls_write(self.tls, data, &mut n) };
         if rc == ffi_tls::BORG_TLS_OK {
             return (n.val, 0);
         }
@@ -623,10 +608,7 @@ impl Connection {
         mut off: u64 = 0;
         while off < data.len() {
             mut n := ffi_tls::SizeOut { val: 0 };
-            mut rc: i32 = 0;
-            unsafe {
-                rc = ffi_tls::borg_tls_write(self.tls, &data[off..], &mut n);
-            }
+            rc := unsafe { ffi_tls::borg_tls_write(self.tls, &data[off..], &mut n) };
             if rc == ffi_tls::BORG_TLS_OK {
                 off += n.val;
             } else if rc == ffi_tls::BORG_TLS_WANT_WRITE {
@@ -651,10 +633,7 @@ impl Connection {
         mut buf := u8[0; 16384];
         loop {
             mut n := ffi_tls::SizeOut { val: 0 };
-            mut rc: i32 = 0;
-            unsafe {
-                rc = ffi_tls::borg_tls_read(self.tls, &mut buf, &mut n);
-            }
+            rc := unsafe { ffi_tls::borg_tls_read(self.tls, &mut buf, &mut n) };
             if rc == ffi_tls::BORG_TLS_OK {
                 return buf[..n.val].copy();
             }
@@ -691,10 +670,7 @@ impl Connection {
         }
         mut buf := u8[0; 16384];
         mut n := ffi_tls::SizeOut { val: 0 };
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_tls::borg_tls_read(self.tls, &mut buf, &mut n);
-        }
+        rc := unsafe { ffi_tls::borg_tls_read(self.tls, &mut buf, &mut n) };
         if rc == ffi_tls::BORG_TLS_OK {
             return RawRead::Data(buf[..n.val].copy());
         }

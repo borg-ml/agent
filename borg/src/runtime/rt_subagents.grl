@@ -40,11 +40,7 @@ pub fn new_uuid() -> borg_types::Uuid {
 }
 
 fn now_ms() -> i64 {
-    mut ms: i64 = 0;
-    unsafe {
-        ms = ffi_sys::borg_wall_ms();
-    }
-    ms
+    unsafe { ffi_sys::borg_wall_ms() }
 }
 
 fn sid_text(s: &borg_types::SessionId) -> u8[] {
@@ -248,10 +244,7 @@ impl SubagentSupervisor {
         sid := sid_text(&node.session);
         phase := ffi_store::cstring(store_phase(&node.phase).bytes());
         mut cat := ffi_store::SizeOut { val: 0 };
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_store::borg_store_set_session_phase(self.store, sid.cstr(), phase.cstr(), &mut cat);
-        }
+        rc := unsafe { ffi_store::borg_store_set_session_phase(self.store, sid.cstr(), phase.cstr(), &mut cat) };
         if rc != ffi_store::BORG_OK {
             return store_err(rc, "set_session_phase");
         }
@@ -697,10 +690,7 @@ impl GoalPlanManager {
         mut buf := u8[0; 16384];
         mut len := ffi_store::SizeOut { val: 0 };
         mut count := ffi_store::U32Out { val: 0 };
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_store::borg_store_list_plan_items(self.store, sid.cstr(), &mut buf, &mut len, &mut count);
-        }
+        mut rc := unsafe { ffi_store::borg_store_list_plan_items(self.store, sid.cstr(), &mut buf, &mut len, &mut count) };
         if rc == ffi_store::BORG_ERR_BUFFER_TOO_SMALL {
             buf = u8[0; len.val];
             unsafe {
@@ -790,10 +780,7 @@ impl GoalPlanManager {
             }
             if !kept {
                 item := ffi_store::cstring(old.id.format().bytes());
-                mut rc: i32 = 0;
-                unsafe {
-                    rc = ffi_store::borg_store_delete_plan_item(self.store, sid.cstr(), item.cstr());
-                }
+                rc := unsafe { ffi_store::borg_store_delete_plan_item(self.store, sid.cstr(), item.cstr()) };
                 if rc != ffi_store::BORG_OK {
                     return PlanError::Store(store_err(rc, "delete_plan_item"));
                 }
@@ -803,10 +790,7 @@ impl GoalPlanManager {
             item := ffi_store::cstring(it.id.format().bytes());
             content := ffi_store::cstring(it.content.bytes());
             status := ffi_store::cstring(it.status.name().bytes());
-            mut rc: i32 = 0;
-            unsafe {
-                rc = ffi_store::borg_store_upsert_plan_item(self.store, sid.cstr(), item.cstr(), pos.wrap_i64(), content.cstr(), status.cstr());
-            }
+            rc := unsafe { ffi_store::borg_store_upsert_plan_item(self.store, sid.cstr(), item.cstr(), pos.wrap_i64(), content.cstr(), status.cstr()) };
             if rc != ffi_store::BORG_OK {
                 return PlanError::Store(store_err(rc, "upsert_plan_item"));
             }

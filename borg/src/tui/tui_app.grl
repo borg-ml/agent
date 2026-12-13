@@ -1951,10 +1951,7 @@ fn drain_pipe(fd: i64, dst: &mut u8[]) {
     }
     mut buf := u8[0; 4096];
     for _ in 16 {
-        mut n: i64 = 0;
-        unsafe {
-            n = c_read(fd.wrap_i32(), &mut buf);
-        }
+        n := unsafe { c_read(fd.wrap_i32(), &mut buf) };
         if n <= 0 {
             break;
         }
@@ -3572,10 +3569,7 @@ impl AppController {
             drain_pipe(out_fd, &mut self.git_jobs[i].out);
             drain_pipe(err_fd, &mut self.git_jobs[i].err);
             mut st := ffi_sys::BorgExitStatus { state: 0, code: 0 };
-            mut rc: i32 = 0;
-            unsafe {
-                rc = ffi_sys::borg_proc_try_wait(self.git_jobs[i].proc.id, &mut st);
-            }
+            rc := unsafe { ffi_sys::borg_proc_try_wait(self.git_jobs[i].proc.id, &mut st) };
             done := (rc != 0) || (st.state == ffi_sys::BORG_PROC_EXITED) || (st.state == ffi_sys::BORG_PROC_SIGNALED);
             if !done {
                 i += 1;
@@ -3779,10 +3773,7 @@ impl AppController {
     }
 
     fn wall_ms(&self) -> u64 {
-        mut w: i64 = 0;
-        unsafe {
-            w = ffi_sys::borg_wall_ms();
-        }
+        w := unsafe { ffi_sys::borg_wall_ms() };
         w.max(0).u64()
     }
 
@@ -9822,10 +9813,7 @@ impl AppController {
         }
         mut all := CachedBlock[];
         for b in &blocks {
-            mut bytes := u8[];
-            unsafe {
-                bytes = b.block.to_vec<u8>(b.block_len);
-            }
+            bytes := unsafe { b.block.to_vec<u8>(b.block_len) };
             all.push(CachedBlock { block_id: b.block_id, bytes, created_ms: b.created_ms });
         }
         self.hydrate_cached_blocks(all)
@@ -10953,10 +10941,7 @@ fn write_fd(fd: i64, bytes: &[u8]) -> bool {
     if bytes.len() == 0 {
         return true;
     }
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_sys::borg_tty_write_all(fd, bytes);
-    }
+    rc := unsafe { ffi_sys::borg_tty_write_all(fd, bytes) };
     rc == 0
 }
 
@@ -10972,10 +10957,7 @@ fn tty_metrics() -> TtyMetrics {
     mut rows := ffi_sys::U32Out { val: 24 };
     mut pw := ffi_sys::U32Out { val: 0 };
     mut ph := ffi_sys::U32Out { val: 0 };
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_sys::borg_tty_size(1, &mut cols, &mut rows, &mut pw, &mut ph);
-    }
+    rc := unsafe { ffi_sys::borg_tty_size(1, &mut cols, &mut rows, &mut pw, &mut ph) };
     if (rc != 0) || (cols.val == 0) || (rows.val == 0) {
         return TtyMetrics { size: tui_term::Size { cols: 80, rows: 24 }, cell_w: 10, cell_h: 20, cell_known: false };
     }
@@ -10989,19 +10971,11 @@ fn tty_metrics() -> TtyMetrics {
 }
 
 fn mono_ms() -> u64 {
-    mut t: u64 = 0;
-    unsafe {
-        t = ffi_sys::borg_mono_ms();
-    }
-    t
+    unsafe { ffi_sys::borg_mono_ms() }
 }
 
 fn mono_ns() -> u64 {
-    mut t: u64 = 0;
-    unsafe {
-        t = ffi_sys::borg_mono_ns();
-    }
-    t
+    unsafe { ffi_sys::borg_mono_ns() }
 }
 
 fn fd_readable(fd: i64) -> bool {
@@ -11010,10 +10984,7 @@ fn fd_readable(fd: i64) -> bool {
     }
     mut pfd := u8[];
     poll_add(&mut pfd, fd);
-    mut ready: i32 = 0;
-    unsafe {
-        ready = c_poll(pfd.cptr_mut(), 1, 0);
-    }
+    ready := unsafe { c_poll(pfd.cptr_mut(), 1, 0) };
     (ready > 0) && poll_ready(&pfd, 0)
 }
 
@@ -11130,10 +11101,7 @@ impl Link {
             session_id: [0; 16], cmd_id: [0; 16], approval_id: [0; 16], result_id: [0; 16]
         };
         loop {
-            mut rc: i32 = 0;
-            unsafe {
-                rc = ffi_client::borg_client_poll_event(c, &mut ev);
-            }
+            rc := unsafe { ffi_client::borg_client_poll_event(c, &mut ev) };
             if rc != ffi_client::BORG_CLIENT_OK {
                 break;
             }
@@ -11162,10 +11130,7 @@ impl Link {
             mut buf := u8[0; ffi_client::BORG_CLIENT_MAX_UNIT];
             loop {
                 mut n := ffi_client::SizeOut { val: 0 };
-                mut rc: i32 = 0;
-                unsafe {
-                    rc = ffi_client::borg_client_poll_transmit(c, now, &mut buf, &mut n);
-                }
+                rc := unsafe { ffi_client::borg_client_poll_transmit(c, now, &mut buf, &mut n) };
                 if rc != ffi_client::BORG_CLIENT_OK {
                     break;
                 }
@@ -11260,19 +11225,13 @@ impl Link {
         mut extra := net_http::Header[];
         mut tok := u8[0; 8192];
         mut tok_len := ffi_client::SizeOut { val: 0 };
-        mut tok_rc: i32 = 0;
-        unsafe {
-            tok_rc = ffi_client::borg_client_relay_token(self.client, &mut tok, &mut tok_len);
-        }
+        tok_rc := unsafe { ffi_client::borg_client_relay_token(self.client, &mut tok, &mut tok_len) };
         if (tok_rc == ffi_client::BORG_CLIENT_OK) && (tok_len.val > 0) {
             extra.push(net_tunnel::dpop_header(tok[0..tok_len.val]));
         }
         mut ticket := u8[0; 128];
         mut ticket_len := ffi_client::SizeOut { val: 0 };
-        mut ticket_rc: i32 = 0;
-        unsafe {
-            ticket_rc = ffi_client::borg_client_pair_relay_ticket(self.client, &mut ticket, &mut ticket_len);
-        }
+        ticket_rc := unsafe { ffi_client::borg_client_pair_relay_ticket(self.client, &mut ticket, &mut ticket_len) };
         if (ticket_rc == ffi_client::BORG_CLIENT_OK) && (ticket_len.val > 0) {
             extra.push(net_http::Header::new(b"X-Borg-Pair-Ticket", ticket[0..ticket_len.val]));
         }
@@ -11427,10 +11386,7 @@ impl Link {
         if self.client == 0 {
             return -1;
         }
-        mut at: u64 = 0;
-        unsafe {
-            at = ffi_client::borg_client_next_deadline_ms(self.client);
-        }
+        at := unsafe { ffi_client::borg_client_next_deadline_ms(self.client) };
         if at == ffi_client::BORG_CLIENT_NO_DEADLINE {
             return -1;
         }
@@ -11576,10 +11532,7 @@ fn min_timeout(a: i32, b: i32) -> i32 {
 pub fn run(opts: RunOptions) -> i32 {
     net_tunnel::ignore_sigpipe();
     mut handle := ffi_sys::PtrOut { val: 0 };
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_sys::borg_tty_enter_raw(ffi_sys::BORG_FD_INVALID, &mut handle);
-    }
+    rc := unsafe { ffi_sys::borg_tty_enter_raw(ffi_sys::BORG_FD_INVALID, &mut handle) };
     if rc != 0 {
         println("borg: stdin is not a terminal (use `borg doctor`)");
         return 1;
@@ -11774,10 +11727,7 @@ pub fn run(opts: RunOptions) -> i32 {
         if link.has_pending() {
             timeout = 0;
         }
-        mut ready: i32 = 0;
-        unsafe {
-            ready = c_poll(fds.cptr_mut(), 3, timeout);
-        }
+        ready := unsafe { c_poll(fds.cptr_mut(), 3, timeout) };
         now2 := mono_ms();
         wnow2 := net_tunnel::wall_ms();
         // Notice hangup before accepting Enter from the same poll batch.
@@ -11798,10 +11748,7 @@ pub fn run(opts: RunOptions) -> i32 {
                     if (in_reads > 0) && !fd_readable(0) {
                         break;
                     }
-                    mut n: i64 = 0;
-                    unsafe {
-                        n = c_read(0, &mut input);
-                    }
+                    n := unsafe { c_read(0, &mut input) };
                     if n <= 0 {
                         eof_in = true;
                         break;

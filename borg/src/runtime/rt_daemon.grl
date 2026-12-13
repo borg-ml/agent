@@ -283,19 +283,13 @@ fn read_file(path: &[u8]) -> u8[]? {
 
 fn write_mode(path: &[u8], data: &[u8], mode: u32) -> bool {
     p := cz(path);
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_sys::borg_fs_write_atomic(p.cstr(), data, mode);
-    }
+    rc := unsafe { ffi_sys::borg_fs_write_atomic(p.cstr(), data, mode) };
     rc == 0
 }
 
 fn mkdir_p(path: &[u8]) -> bool {
     p := cz(path);
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_sys::borg_fs_mkdir_p(p.cstr(), MODE_DIR);
-    }
+    rc := unsafe { ffi_sys::borg_fs_mkdir_p(p.cstr(), MODE_DIR) };
     rc == 0
 }
 
@@ -654,10 +648,7 @@ fn identity_private(id: u64) -> u8[] {
 
 fn identity_load(raw: &[u8]) -> u64 {
     mut h := ffi_crypto::PtrOut { val: 0 };
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_crypto::borg_identity_deserialize_private(raw, &mut h);
-    }
+    rc := unsafe { ffi_crypto::borg_identity_deserialize_private(raw, &mut h) };
     if rc != 0 {
         return 0;
     }
@@ -2452,10 +2443,7 @@ fn ctx_upsert(st: u64, s: &SessionId, cwd: &[u8], provider: &[u8], model: &[u8])
     // team metadata or advance the catalog on every restart.
     mut probe := u8[];
     mut len := ffi_store::SizeOut { val: 0 };
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_store::borg_store_get_session(st, sid.cstr(), &mut probe, &mut len);
-    }
+    rc := unsafe { ffi_store::borg_store_get_session(st, sid.cstr(), &mut probe, &mut len) };
     if (rc == ffi_store::BORG_ERR_BUFFER_TOO_SMALL) || (rc == ffi_store::BORG_OK) {
         return;
     }
@@ -3577,10 +3565,7 @@ impl Daemon {
         mkdir_p(&dir);
         p := cz(&sock);
         mut fd := ffi_sys::FdOut { val: -1 };
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_sys::borg_ipc_listen(p.cstr(), &mut fd);
-        }
+        rc := unsafe { ffi_sys::borg_ipc_listen(p.cstr(), &mut fd) };
         if (rc != 0) || (fd.val < 0) {
             return derr(f"cannot listen on {self.cfg.socket_path} ({rc})".bytes());
         }
@@ -4439,10 +4424,7 @@ impl Daemon {
             mut fd := ffi_sys::FdOut { val: -1 };
             mut puid := ffi_sys::U32Out { val: 0 };
             mut ppid := ffi_sys::U32Out { val: 0 };
-            mut rc: i32 = 0;
-            unsafe {
-                rc = ffi_sys::borg_ipc_accept(self.listen_fd, &mut fd, &mut puid, &mut ppid);
-            }
+            rc := unsafe { ffi_sys::borg_ipc_accept(self.listen_fd, &mut fd, &mut puid, &mut ppid) };
             if (rc != 0) || (fd.val < 0) {
                 return;
             }
@@ -4533,10 +4515,7 @@ impl Daemon {
         mut suite := ffi_crypto::U16Out { val: 0 };
         mut flags := ffi_crypto::U16Out { val: 0 };
         mut dev := u8[0; 16];
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_crypto::borg_handshake_peek_client_hello_flags(&msg, &mut suite, &mut flags, dev.cptr_mut());
-        }
+        rc := unsafe { ffi_crypto::borg_handshake_peek_client_hello_flags(&msg, &mut suite, &mut flags, dev.cptr_mut()) };
         if rc != 0 {
             self.conns[i].closed = true;
             return;
@@ -4550,10 +4529,7 @@ impl Daemon {
                 }
                 mut none := u8[];
                 mut id_len := ffi_crypto::SizeOut { val: 0 };
-                mut vr: i32 = 0;
-                unsafe {
-                    vr = ffi_crypto::borg_handshake_verify_pairing_hello(&msg, w.psk.cptr(), &mut none, &mut id_len);
-                }
+                vr := unsafe { ffi_crypto::borg_handshake_verify_pairing_hello(&msg, w.psk.cptr(), &mut none, &mut id_len) };
                 if vr == 0 {
                     keys.psk = w.psk.copy();
                     break;
@@ -4906,10 +4882,7 @@ impl Daemon {
             return true;
         }
         if self.ctx_store != 0 {
-            mut d: i32 = 0;
-            unsafe {
-                d = ffi_store::borg_store_is_degraded(self.ctx_store);
-            }
+            d := unsafe { ffi_store::borg_store_is_degraded(self.ctx_store) };
             if d != 0 {
                 return true;
             }
@@ -6262,10 +6235,7 @@ impl Daemon {
     // original: undecodable bytes, or an in-bounds image the JPEG would not shrink.
     fn model_image(bytes: &[u8]) -> u8[]? {
         mut src: ffi_media::BorgImg;
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_media::borg_img_decode(bytes, &mut src);
-        }
+        mut rc := unsafe { ffi_media::borg_img_decode(bytes, &mut src) };
         if rc != ffi_media::BORG_OK {
             return None;
         }

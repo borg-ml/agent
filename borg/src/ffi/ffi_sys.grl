@@ -280,10 +280,7 @@ pub fn run_capture(argv: &u8[][], env_entries: &u8[][]?, max_out: u64, max_err: 
             cap_poll_push(&mut pfds, err_fd);
             nfds += 1;
         }
-        mut ready: i32 = 0;
-        unsafe {
-            ready = c_sys_poll(pfds.cptr_mut(), nfds, 100);
-        }
+        ready := unsafe { c_sys_poll(pfds.cptr_mut(), nfds, 100) };
         if ready <= 0 {
             continue;
         }

@@ -4634,10 +4634,7 @@ pub struct CellsFit {
 fn image_cells_px(w: u32, h: u32, max_cols: u32, max_rows: u32, cell_w: u32, cell_h: u32) -> CellsFit {
     mut cols := ffi_media::U32Out { val: 0 };
     mut rows := ffi_media::U32Out { val: 0 };
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_media::borg_img_fit_cells(w.max(1), h.max(1), max_cols.max(1), max_rows.max(1), cell_w.max(1), cell_h.max(1), &mut cols, &mut rows);
-    }
+    rc := unsafe { ffi_media::borg_img_fit_cells(w.max(1), h.max(1), max_cols.max(1), max_rows.max(1), cell_w.max(1), cell_h.max(1), &mut cols, &mut rows) };
     if rc != ffi_media::BORG_OK {
         return CellsFit { cols: max_cols.min(1), rows: 1 };
     }
@@ -4684,11 +4681,7 @@ fn protocol_of(p: i32) -> ffi_media::BorgImgProtocol {
 }
 
 pub fn protocol_name(p: ffi_media::BorgImgProtocol) -> u8[] {
-    mut out := u8[];
-    unsafe {
-        out = ffi_media::borg_img_protocol_name(p).to_bytes();
-    }
-    out
+    unsafe { ffi_media::borg_img_protocol_name(p).to_bytes() }
 }
 
 // The escape bytes that draw an encoded image (PNG/JPEG/WebP/GIF) into `cols`×`rows` cells with
@@ -4698,10 +4691,7 @@ pub fn render_image_px(data: &[u8], p: ffi_media::BorgImgProtocol, cols: u32, ro
     mut buf: ffi_media::BorgBuf;
     mut oc := ffi_media::U32Out { val: 0 };
     mut orow := ffi_media::U32Out { val: 0 };
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_media::borg_img_render(data, p, cols, rows, cell_w.max(1), cell_h.max(1), 1310740, &mut buf, &mut oc, &mut orow);
-    }
+    rc := unsafe { ffi_media::borg_img_render(data, p, cols, rows, cell_w.max(1), cell_h.max(1), 1310740, &mut buf, &mut oc, &mut orow) };
     if rc != ffi_media::BORG_OK {
         return (u8[], CellsFit { cols: 0, rows: 0 });
     }

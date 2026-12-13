@@ -139,10 +139,7 @@ impl LspClient {
             parent := tool_lsp::join_path(borg_home, b"lsp-preambles");
             dir := tool_lsp::join_path(parent.bytes(), f"{spec.id}-{random_hex()}".bytes());
             dc := cstring(dir.bytes());
-            mut rc: i32 = 0;
-            unsafe {
-                rc = ffi_sys::borg_fs_mkdir_p(dc.cstr(), 448);
-            }
+            rc := unsafe { ffi_sys::borg_fs_mkdir_p(dc.cstr(), 448) };
             if rc != 0 {
                 return err(f"cannot create private {spec.id} preamble storage {dir} (errno {0 - rc})".bytes());
             }
@@ -202,11 +199,7 @@ impl LspClient {
     }
 
     fn rss_bytes(&self) -> i64 {
-        mut n: i64 = 0;
-        unsafe {
-            n = ffi_sys::borg_proc_rss_bytes(self.proc.id);
-        }
-        n
+        unsafe { ffi_sys::borg_proc_rss_bytes(self.proc.id) }
     }
 
     // Kills the process group, closes the pipes and removes private preamble storage.

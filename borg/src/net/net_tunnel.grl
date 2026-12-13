@@ -95,18 +95,11 @@ pub fn cz(s: &[u8]) -> u8[] {
 }
 
 pub fn now_ms() -> u64 {
-    mut t: u64 = 0;
-    unsafe {
-        t = ffi_sys::borg_mono_ms();
-    }
-    t
+    unsafe { ffi_sys::borg_mono_ms() }
 }
 
 pub fn wall_ms() -> u64 {
-    mut t: i64 = 0;
-    unsafe {
-        t = ffi_sys::borg_wall_ms();
-    }
+    t := unsafe { ffi_sys::borg_wall_ms() };
     t.u64()
 }
 
@@ -377,10 +370,7 @@ fn set_nonblocking(fd: i32) -> bool {
 fn set_int_opt(fd: i32, level: i32, name: i32, v: u64) -> bool {
     mut val := u8[0; 4];
     val[0] = v.wrap_u8();
-    mut rc: i32 = 0;
-    unsafe {
-        rc = c_setsockopt(fd, level, name, val.cptr(), 4);
-    }
+    rc := unsafe { c_setsockopt(fd, level, name, val.cptr(), 4) };
     rc == 0
 }
 
@@ -388,10 +378,7 @@ fn socket_error(fd: i32) -> i32 {
     mut val := u8[0; 4];
     mut len := u8[0; 4];
     len[0] = 4;
-    mut rc: i32 = 0;
-    unsafe {
-        rc = c_getsockopt(fd, SOL_SOCKET, SO_ERROR, val.cptr_mut(), len.cptr_mut());
-    }
+    rc := unsafe { c_getsockopt(fd, SOL_SOCKET, SO_ERROR, val.cptr_mut(), len.cptr_mut()) };
     if rc != 0 {
         return -1;
     }
@@ -472,18 +459,12 @@ impl TcpListener {
     pub fn bind(addr: &[u8]) -> NetError!TcpListener {
         addrs := resolve(addr, true)?;
         for sa in &addrs {
-            mut fd: i32 = -1;
-            unsafe {
-                fd = c_socket(sa.family, SOCK_STREAM | SOCK_CLOEXEC, 0);
-            }
+            fd := unsafe { c_socket(sa.family, SOCK_STREAM | SOCK_CLOEXEC, 0) };
             if fd < 0 {
                 continue;
             }
             set_int_opt(fd, SOL_SOCKET, SO_REUSEADDR, 1);
-            mut ok := false;
-            unsafe {
-                ok = (c_bind(fd, sa.bytes.cptr(), sa.bytes.len().wrap_u32()) == 0) && (c_listen(fd, 128) == 0);
-            }
+            ok := unsafe { (c_bind(fd, sa.bytes.cptr(), sa.bytes.len().wrap_u32()) == 0) && (c_listen(fd, 128) == 0) };
             if !ok || !set_nonblocking(fd) {
                 close_fd(fd);
                 continue;
@@ -536,10 +517,7 @@ impl TcpStream {
     pub fn open(addr: &[u8]) -> NetError!TcpStream {
         addrs := resolve(addr, false)?;
         sa := &addrs[0];
-        mut fd: i32 = -1;
-        unsafe {
-            fd = c_socket(sa.family, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        }
+        fd := unsafe { c_socket(sa.family, SOCK_STREAM | SOCK_CLOEXEC, 0) };
         if fd < 0 {
             return NetError::Socket;
         }
@@ -548,10 +526,7 @@ impl TcpStream {
             return NetError::Socket;
         }
         set_int_opt(fd, IPPROTO_TCP, TCP_NODELAY, 1);
-        mut rc: i32 = 0;
-        unsafe {
-            rc = c_connect(fd, sa.bytes.cptr(), sa.bytes.len().wrap_u32());
-        }
+        rc := unsafe { c_connect(fd, sa.bytes.cptr(), sa.bytes.len().wrap_u32()) };
         if (rc != 0) && (errno() != EINPROGRESS) {
             close_fd(fd);
             return NetError::Connect;
@@ -586,10 +561,7 @@ impl TcpStream {
 
     pub fn read(&self, buf: &mut [u8]) -> Io {
         loop {
-            mut n: i64 = 0;
-            unsafe {
-                n = c_read(self.fd, buf);
-            }
+            n := unsafe { c_read(self.fd, buf) };
             if n > 0 {
                 return io(.Ok, n.u64());
             }
@@ -608,10 +580,7 @@ impl TcpStream {
 
     pub fn write(&self, data: &[u8]) -> Io {
         loop {
-            mut n: i64 = 0;
-            unsafe {
-                n = c_write(self.fd, data);
-            }
+            n := unsafe { c_write(self.fd, data) };
             if n >= 0 {
                 return io(.Ok, n.u64());
             }
@@ -635,10 +604,7 @@ impl TcpStream {
 
 fn tls_error_text(conn: u64) -> u8[] {
     mut buf := u8[0; 256];
-    mut n: i32 = 0;
-    unsafe {
-        n = ffi_tls::borg_tls_last_error(conn, &mut buf);
-    }
+    n := unsafe { ffi_tls::borg_tls_last_error(conn, &mut buf) };
     mut len := n.i64().wrap_u64();
     if len > 255 {
         len = 255;
@@ -703,10 +669,7 @@ pub fn tls_ephemeral(cn: &[u8]) -> NetError!EphemeralTls {
     name := cz(cn);
     mut pem := u8[0; 32768];
     mut n := ffi_tls::SizeOut { val: 0 };
-    mut ctx: u64 = 0;
-    unsafe {
-        ctx = ffi_tls::borg_tls_server_ctx_new_ephemeral_selfsigned(name.cstr(), &mut pem, &mut n);
-    }
+    ctx := unsafe { ffi_tls::borg_tls_server_ctx_new_ephemeral_selfsigned(name.cstr(), &mut pem, &mut n) };
     if ctx == 0 {
         return NetError::Tls;
     }
@@ -759,10 +722,7 @@ impl TlsStream {
 
     pub fn client(tcp: TcpStream, ctx: u64, sni: &[u8]) -> NetError!TlsStream {
         name := cz(sni);
-        mut ssl: u64 = 0;
-        unsafe {
-            ssl = ffi_tls::borg_tls_connect_fd(ctx, tcp.fd, name.cstr());
-        }
+        ssl := unsafe { ffi_tls::borg_tls_connect_fd(ctx, tcp.fd, name.cstr()) };
         if ssl == 0 {
             mut t := tcp;
             t.close();
@@ -772,10 +732,7 @@ impl TlsStream {
     }
 
     pub fn server(tcp: TcpStream, ctx: u64) -> NetError!TlsStream {
-        mut ssl: u64 = 0;
-        unsafe {
-            ssl = ffi_tls::borg_tls_accept_fd(ctx, tcp.fd);
-        }
+        ssl := unsafe { ffi_tls::borg_tls_accept_fd(ctx, tcp.fd) };
         if ssl == 0 {
             mut t := tcp;
             t.close();
@@ -789,10 +746,7 @@ impl TlsStream {
         if self.ready {
             return io(.Ok, 0);
         }
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_tls::borg_tls_handshake(self.ssl);
-        }
+        rc := unsafe { ffi_tls::borg_tls_handshake(self.ssl) };
         r := tls_io(rc, 0);
         if r.st == .Ok {
             self.ready = true;
@@ -805,10 +759,7 @@ impl TlsStream {
             return self.tcp.read(buf);
         }
         mut n := ffi_tls::SizeOut { val: 0 };
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_tls::borg_tls_read(self.ssl, buf, &mut n);
-        }
+        rc := unsafe { ffi_tls::borg_tls_read(self.ssl, buf, &mut n) };
         tls_io(rc, n.val)
     }
 
@@ -817,10 +768,7 @@ impl TlsStream {
             return self.tcp.write(data);
         }
         mut n := ffi_tls::SizeOut { val: 0 };
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_tls::borg_tls_write(self.ssl, data, &mut n);
-        }
+        rc := unsafe { ffi_tls::borg_tls_write(self.ssl, data, &mut n) };
         tls_io(rc, n.val)
     }
 
@@ -829,11 +777,7 @@ impl TlsStream {
         if self.ssl == 0 {
             return 0;
         }
-        mut n: u64 = 0;
-        unsafe {
-            n = ffi_tls::borg_tls_pending(self.ssl);
-        }
-        n
+        unsafe { ffi_tls::borg_tls_pending(self.ssl) }
     }
 
     // Negotiated ALPN protocol ("" when none).
@@ -842,10 +786,7 @@ impl TlsStream {
             return u8[];
         }
         mut buf := u8[0; 64];
-        mut n: i32 = 0;
-        unsafe {
-            n = ffi_tls::borg_tls_negotiated_alpn(self.ssl, &mut buf);
-        }
+        n := unsafe { ffi_tls::borg_tls_negotiated_alpn(self.ssl, &mut buf) };
         if (n <= 0) || (n > 63) {
             return u8[];
         }
@@ -858,10 +799,7 @@ impl TlsStream {
             return u8[];
         }
         mut buf := u8[0; 128];
-        mut n: i32 = 0;
-        unsafe {
-            n = ffi_tls::borg_tls_cipher_info(self.ssl, &mut buf);
-        }
+        n := unsafe { ffi_tls::borg_tls_cipher_info(self.ssl, &mut buf) };
         if (n <= 0) || (n > 127) {
             return u8[];
         }
@@ -1159,10 +1097,7 @@ pub fn identity_device_id(id: u64) -> u8[] {
 // Parses a serialized public identity into a handle (0 on failure); free with borg_identity_free.
 pub fn identity_from_public(public: &[u8]) -> u64 {
     mut h := ffi_crypto::PtrOut { val: 0 };
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_crypto::borg_identity_deserialize_public(public, &mut h);
-    }
+    rc := unsafe { ffi_crypto::borg_identity_deserialize_public(public, &mut h) };
     if rc != 0 {
         return 0;
     }
@@ -1397,10 +1332,7 @@ impl Tunnel {
             return;
         }
         mut ch := ffi_crypto::PtrOut { val: 0 };
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_crypto::borg_handshake_server_finish(self.hs, msg, &mut ch);
-        }
+        mut rc := unsafe { ffi_crypto::borg_handshake_server_finish(self.hs, msg, &mut ch) };
         if rc != 0 {
             self.fail(rc);
             return;
@@ -1428,10 +1360,7 @@ impl Tunnel {
         mut suite := ffi_crypto::U16Out { val: 0 };
         mut flags := ffi_crypto::U16Out { val: 0 };
         mut dev := u8[0; 16];
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_crypto::borg_handshake_peek_client_hello_flags(msg, &mut suite, &mut flags, dev.cptr_mut());
-        }
+        mut rc := unsafe { ffi_crypto::borg_handshake_peek_client_hello_flags(msg, &mut suite, &mut flags, dev.cptr_mut()) };
         if rc != 0 {
             self.fail(rc);
             return;
@@ -1499,10 +1428,7 @@ impl Tunnel {
         mut finish := u8[0; ffi_crypto::BORG_HANDSHAKE_MAX_MSG_LEN];
         mut n := ffi_crypto::SizeOut { val: 0 };
         mut ch := ffi_crypto::PtrOut { val: 0 };
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_crypto::borg_handshake_client_finish(self.hs, msg, &mut finish, &mut n, &mut ch);
-        }
+        mut rc := unsafe { ffi_crypto::borg_handshake_client_finish(self.hs, msg, &mut finish, &mut n, &mut ch) };
         if rc != 0 {
             self.fail(rc);
             return;
@@ -1544,10 +1470,7 @@ impl Tunnel {
         mut hdr: ffi_crypto::BorgFrameHeader;
         mut pt := u8[0; ffi_crypto::BORG_FRAME_MAX_PAYLOAD];
         mut n := ffi_crypto::SizeOut { val: 0 };
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_crypto::borg_aead_open(self.ch, wire, &mut hdr, &mut pt, &mut n);
-        }
+        mut rc := unsafe { ffi_crypto::borg_aead_open(self.ch, wire, &mut hdr, &mut pt, &mut n) };
         if rc != 0 {
             // Replay, gap or forgery: stream integrity is gone.
             self.fail(rc);

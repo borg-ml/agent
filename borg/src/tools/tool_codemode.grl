@@ -411,10 +411,7 @@ impl CodeWorker {
         if !self.running {
             return 0;
         }
-        mut n: i64 = 0;
-        unsafe {
-            n = ffi_sys::borg_proc_rss_bytes(self.proc.id);
-        }
+        n := unsafe { ffi_sys::borg_proc_rss_bytes(self.proc.id) };
         if n < 0 {
             return 0;
         }

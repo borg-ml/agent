@@ -405,11 +405,7 @@ pub extern "C" lib "borg_media" fn borg_hmac_sha256(key: &[u8], data: &[u8], out
 
 // The library's message for a status code.
 pub fn strerror(status: i32) -> u8[] {
-    mut text := u8[];
-    unsafe {
-        text = borg_media_strerror(status).to_bytes();
-    }
-    text
+    unsafe { borg_media_strerror(status).to_bytes() }
 }
 
 // Copies a library-owned buffer into Grail bytes and releases it.

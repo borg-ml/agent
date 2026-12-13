@@ -449,9 +449,5 @@ pub fn until_nul(buf: &[u8]) -> u8[] {
 
 // The library's message for a status code.
 pub fn strerror(code: i32) -> u8[] {
-    mut text := u8[];
-    unsafe {
-        text = borg_store_strerror(code).to_bytes();
-    }
-    text
+    unsafe { borg_store_strerror(code).to_bytes() }
 }

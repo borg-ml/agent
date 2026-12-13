@@ -134,10 +134,7 @@ fn spawn(argv: &u8[][], detached: bool) -> ffi_sys::BorgProc? {
 fn wait(proc: &ffi_sys::BorgProc) -> u64 {
     loop {
         mut st: ffi_sys::BorgExitStatus;
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_sys::borg_proc_try_wait(proc.id, &mut st);
-        }
+        rc := unsafe { ffi_sys::borg_proc_try_wait(proc.id, &mut st) };
         if rc != 0 {
             return 1;
         }
@@ -220,10 +217,7 @@ fn field_bool(v: &json::Value, key: &[u8]) -> bool {
 fn local_rpc_at(sock_path: &[u8], method: &[u8], params: json::Value, timeout_ms: u64) -> json::Value? {
     sock := tui_app::cstring(sock_path);
     mut fd := ffi_sys::FdOut { val: -1 };
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_sys::borg_ipc_connect(sock.cstr(), &mut fd);
-    }
+    rc := unsafe { ffi_sys::borg_ipc_connect(sock.cstr(), &mut fd) };
     if (rc != 0) || (fd.val < 0) {
         return None;
     }
@@ -241,10 +235,7 @@ fn local_rpc_at(sock_path: &[u8], method: &[u8], params: json::Value, timeout_ms
     }
     mut buf := u8[];
     mut chunk := u8[0; 65536];
-    mut now: u64 = 0;
-    unsafe {
-        now = ffi_sys::borg_mono_ms();
-    }
+    mut now := unsafe { ffi_sys::borg_mono_ms() };
     deadline := now + timeout_ms;
     loop {
         unsafe {
@@ -287,10 +278,7 @@ fn write_stdout_line(s: &[u8]) -> bool {
     if (buf.len() == 0) || (buf[buf.len() - 1] != b'\n') {
         buf.push(b'\n');
     }
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_sys::borg_tty_write_all(1, &buf);
-    }
+    rc := unsafe { ffi_sys::borg_tty_write_all(1, &buf) };
     rc == 0
 }
 
@@ -335,10 +323,7 @@ fn agent_mcp() -> u64 {
     mut buf := u8[];
     mut chunk := u8[0; 16384];
     loop {
-        mut n: i64 = 0;
-        unsafe {
-            n = c_read(0, &mut chunk);
-        }
+        n := unsafe { c_read(0, &mut chunk) };
         if n <= 0 {
             break;
         }
@@ -663,10 +648,7 @@ fn pair(cli: &tui_app::Cli) -> u64 {
     }
     uri := cli.decode.trim().copy();
     mut info: ffi_push::BorgPairInfo;
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_push::borg_pair_decode_uri(&uri, &mut info);
-    }
+    rc := unsafe { ffi_push::borg_pair_decode_uri(&uri, &mut info) };
     if rc != ffi_push::BORG_PUSH_OK {
         why := text(&ffi_push::strerror(rc));
         println(f"borg pair: invalid pairing URI: {why}");
@@ -770,10 +752,7 @@ fn doctor(cli: &tui_app::Cli) -> u64 {
     id := tui_app::new_cmd_id(1700000000000);
     client_ok := (id.len() == 16) && ((id[6] >> 4) == 7) && (ffi_client::strerror(ffi_client::BORG_CLIENT_ERR_AUTH).len() != 0);
     check(&mut checks, "borg_client", client_ok, true, if client_ok { "linked (uuidv7, strerror)" } else { "probe failed" });
-    mut b64: u64 = 0;
-    unsafe {
-        b64 = ffi_push::borg_b64url_encoded_len(32);
-    }
+    b64 := unsafe { ffi_push::borg_b64url_encoded_len(32) };
     check(&mut checks, "borg_push", b64 == 43, true, if b64 == 43 { "linked (b64url)" } else { "probe failed" });
     mut tty_in: i32 = 0;
     mut tty_out: i32 = 0;
@@ -977,10 +956,7 @@ fn write_secret(dir: &[u8], name: &[u8], data: &[u8]) -> bool {
     p.push(b'/');
     p.append(name);
     pc := tui_app::cstring(&p);
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_sys::borg_fs_write_atomic(pc.cstr(), data, 384);
-    }
+    rc := unsafe { ffi_sys::borg_fs_write_atomic(pc.cstr(), data, 384) };
     rc == 0
 }
 
@@ -1001,10 +977,7 @@ fn ensure_device_key(cfg: &[u8]) -> u8[] {
         ffi_sys::borg_fs_mkdir_p(cfg_c.cstr(), 448);
     }
     mut id := ffi_crypto::PtrOut { val: 0 };
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_crypto::borg_identity_generate(ffi_crypto::BORG_SUITE_STANDARD, CPtr::null(), &mut id);
-    }
+    mut rc := unsafe { ffi_crypto::borg_identity_generate(ffi_crypto::BORG_SUITE_STANDARD, CPtr::null(), &mut id) };
     if (rc != 0) || (id.val == 0) {
         return u8[];
     }
@@ -1160,10 +1133,7 @@ fn open_client(cli: &tui_app::Cli) -> OpenedClient {
             }
             wipe_bytes(&mut psk);
             if rc == ffi_client::BORG_CLIENT_OK {
-                mut paired: i32 = 0;
-                unsafe {
-                    paired = ffi_client::borg_client_is_paired(out.val);
-                }
+                paired := unsafe { ffi_client::borg_client_is_paired(out.val) };
                 if paired != 1 {
                     unsafe {
                         ffi_client::borg_client_free(out.val);
@@ -1198,10 +1168,7 @@ fn tui(cli: &tui_app::Cli, slash: &[u8]) -> u64 {
         println("borg: this terminal cannot run the TUI (TERM is dumb/unknown or BORG_TUI is off)");
         return 2;
     }
-    mut tty: i32 = 0;
-    unsafe {
-        tty = ffi_sys::borg_tty_is_tty(0);
-    }
+    tty := unsafe { ffi_sys::borg_tty_is_tty(0) };
     if tty != 1 {
         println("borg: stdin is not a terminal");
         return 2;
@@ -1258,10 +1225,7 @@ fn tui(cli: &tui_app::Cli, slash: &[u8]) -> u64 {
     };
     code := tui_app::run(opts);
     if opened.from_pair_uri && (client != 0) {
-        mut paired: i32 = 0;
-        unsafe {
-            paired = ffi_client::borg_client_is_paired(client);
-        }
+        paired := unsafe { ffi_client::borg_client_is_paired(client) };
         if (paired == 1) && (opened.pair_host_id.len() == 16) && (opened.pair_root_sha.len() == 32) && (opened.pair_psk.len() == 32) {
             mut meta := opened.pair_host_id.copy();
             meta.append(&opened.pair_root_sha);

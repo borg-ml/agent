@@ -375,10 +375,7 @@ fn host_from_path(target: &[u8], prefix: &[u8]) -> u8[]? {
 
 fn peek_device(token: &[u8]) -> u8[]? {
     mut dev := u8[0; 16];
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_crypto::borg_dpop_peek_device_id(token, dev.cptr_mut());
-    }
+    rc := unsafe { ffi_crypto::borg_dpop_peek_device_id(token, dev.cptr_mut()) };
     if rc != 0 {
         return None;
     }
@@ -619,10 +616,7 @@ impl RelayServer {
 
     fn verify_dpop(&mut self, signer: u64, token: &[u8], host_id: &[u8], device: &[u8]) -> bool {
         mut claims: ffi_crypto::BorgDpopClaims;
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_crypto::borg_dpop_verify(signer, token, host_id.cptr(), net_tunnel::wall_ms(), 0, self.jti, &mut claims);
-        }
+        rc := unsafe { ffi_crypto::borg_dpop_verify(signer, token, host_id.cptr(), net_tunnel::wall_ms(), 0, self.jti, &mut claims) };
         (rc == 0) && (claims.device_id[..] == device) && (claims.host_id[..] == host_id)
     }
 

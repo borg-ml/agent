@@ -92,10 +92,7 @@ fn b64url(data: &[u8]) -> string {
 // 32 random bytes, base64url without padding (PKCE verifier and state).
 fn random_token() -> prov_auth::AuthError!string {
     mut buf := u8[0; 32];
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_sys::borg_csprng(&mut buf);
-    }
+    rc := unsafe { ffi_sys::borg_csprng(&mut buf) };
     if rc != 0 {
         return prov_auth::AuthError::Io("Claude PKCE entropy unavailable".text());
     }

@@ -201,10 +201,7 @@ fn real_prefix(path: &string) -> string? {
 pub fn realpath(path: &[u8]) -> string? {
     c := cstring(path);
     mut out := u8[0; 4097];
-    mut got: u64 = 0;
-    unsafe {
-        got = c_realpath(c.cstr(), out.cptr_mut());
-    }
+    got := unsafe { c_realpath(c.cstr(), out.cptr_mut()) };
     if got == 0 {
         return None;
     }
@@ -299,11 +296,7 @@ fn push_all(out: &mut u8[], data: &[u8]) {
 
 // Monotonic milliseconds.
 pub fn now_ms() -> u64 {
-    mut t: u64 = 0;
-    unsafe {
-        t = ffi_sys::borg_mono_ms();
-    }
-    t
+    unsafe { ffi_sys::borg_mono_ms() }
 }
 
 fn file_mode(path: &string) -> u32 {
@@ -313,10 +306,7 @@ fn file_mode(path: &string) -> u32 {
 
 fn write_atomic(path: &string, data: &[u8], mode: u32) -> ToolError!() {
     c := cstring(path.bytes());
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_sys::borg_fs_write_atomic(c.cstr(), data, mode);
-    }
+    rc := unsafe { ffi_sys::borg_fs_write_atomic(c.cstr(), data, mode) };
     if rc != 0 {
         return io_err(f"write {path}".bytes(), rc.i64());
     }
@@ -457,10 +447,7 @@ fn write_file(ctx: &ToolContext, req: &WriteRequest) -> ToolError!WriteResult {
                 return ToolError::NotFound(f"parent directory of {display_path(ctx, abs.bytes())}");
             }
             pc := cstring(&parent);
-            mut rc: i32 = 0;
-            unsafe {
-                rc = ffi_sys::borg_fs_mkdir_p(pc.cstr(), 493);
-            }
+            rc := unsafe { ffi_sys::borg_fs_mkdir_p(pc.cstr(), 493) };
             if rc != 0 {
                 return io_err(b"mkdir", rc.i64());
             }
@@ -822,10 +809,7 @@ fn errno_now() -> u64 {
 pub fn drain_fd(fd: i64, buf: &mut u8[], cap: u64, dropped: &mut u64) -> bool {
     mut chunk := u8[0; 65536];
     loop {
-        mut n: i64 = 0;
-        unsafe {
-            n = c_read(fd.i32(), &mut chunk);
-        }
+        n := unsafe { c_read(fd.i32(), &mut chunk) };
         if n == 0 {
             return false;
         }
@@ -850,10 +834,7 @@ pub fn drain_fd(fd: i64, buf: &mut u8[], cap: u64, dropped: &mut u64) -> bool {
 pub fn write_all_fd(fd: i64, data: &[u8]) -> bool {
     mut off: u64 = 0;
     while off < data.len() {
-        mut n: i64 = 0;
-        unsafe {
-            n = c_write(fd.i32(), &data[off..data.len()]);
-        }
+        n := unsafe { c_write(fd.i32(), &data[off..data.len()]) };
         if n > 0 {
             off += n.u64();
             continue;
@@ -959,10 +940,7 @@ pub fn spawn(argv: &string[], cwd: &[u8], stdin_pipe: bool) -> ToolError!ffi_sys
 // Non-blocking status: (exited, exit code, signal).
 pub fn try_wait(p: &ffi_sys::BorgProc) -> (bool, i64, i64) {
     mut st := ffi_sys::BorgExitStatus { state: 0, code: 0 };
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_sys::borg_proc_try_wait(p.id, &mut st);
-    }
+    rc := unsafe { ffi_sys::borg_proc_try_wait(p.id, &mut st) };
     if rc != 0 {
         // ECHILD/ESRCH: already reaped or not ours; nothing left to wait for.
         return (true, -1, 0);
@@ -993,10 +971,7 @@ pub fn group_alive(pgid: i64) -> bool {
     if pgid <= 1 {
         return false;
     }
-    mut rc: i32 = 0;
-    unsafe {
-        rc = c_kill((0 - pgid).i32(), 0);
-    }
+    rc := unsafe { c_kill((0 - pgid).i32(), 0) };
     rc == 0
 }
 
@@ -1233,10 +1208,7 @@ pub fn inspect_image_bytes(
         budget = max_bytes;
     }
     mut src: ffi_media::BorgImg;
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_media::borg_img_decode(data, &mut src);
-    }
+    mut rc := unsafe { ffi_media::borg_img_decode(data, &mut src) };
     if rc != 0 {
         return ToolError::Invalid(
             f"{shown}: cannot decode image ({ffi_media::strerror(rc).text()})"

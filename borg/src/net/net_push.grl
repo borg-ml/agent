@@ -41,10 +41,7 @@ pub fn seal_wake(psk: &[u8], device_id: &[u8], payload: ffi_push::BorgPushWakePa
     }
     mut blob := u8[0; ffi_push::BORG_WAKE_BLOB_LEN];
     mut n := ffi_push::SizeOut { val: 0 };
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_push::borg_push_seal_wake(psk.cptr(), device_id.cptr(), payload, &mut blob, &mut n);
-    }
+    mut rc := unsafe { ffi_push::borg_push_seal_wake(psk.cptr(), device_id.cptr(), payload, &mut blob, &mut n) };
     if (rc != 0) || (n.val != ffi_push::BORG_WAKE_BLOB_LEN) {
         return PushError::Seal;
     }
@@ -66,10 +63,7 @@ pub fn open_wake(psk: &[u8], device_id: &[u8], b64: &[u8]) -> PushError!ffi_push
         return PushError::Format;
     }
     mut out: ffi_push::BorgPushWakePayload;
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_push::borg_push_open_wake(psk.cptr(), device_id.cptr(), &blob, &mut out);
-    }
+    rc := unsafe { ffi_push::borg_push_open_wake(psk.cptr(), device_id.cptr(), &blob, &mut out) };
     if rc != 0 {
         return PushError::Seal;
     }
@@ -148,10 +142,7 @@ impl ApnsSigner {
         kid := net_tunnel::cz(self.cfg.key_id[..]);
         mut out := u8[0; ffi_push::BORG_JWT_MAX_LEN];
         mut n := ffi_push::SizeOut { val: 0 };
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_push::borg_jwt_sign_apns_es256(&self.cfg.key_pem, team.cstr(), kid.cstr(), now_sec, &mut out, &mut n);
-        }
+        rc := unsafe { ffi_push::borg_jwt_sign_apns_es256(&self.cfg.key_pem, team.cstr(), kid.cstr(), now_sec, &mut out, &mut n) };
         if rc != 0 {
             return PushError::Sign;
         }
@@ -178,10 +169,7 @@ fn fcm_assertion(cfg: &FcmConfig, now_sec: u64) -> PushError!u8[] {
     scope := net_tunnel::cz(FCM_SCOPE.bytes());
     mut out := u8[0; ffi_push::BORG_JWT_MAX_LEN];
     mut n := ffi_push::SizeOut { val: 0 };
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_push::borg_jwt_sign_fcm_rs256(&cfg.key_pem, email.cstr(), aud.cstr(), scope.cstr(), now_sec, now_sec + 3600, &mut out, &mut n);
-    }
+    rc := unsafe { ffi_push::borg_jwt_sign_fcm_rs256(&cfg.key_pem, email.cstr(), aud.cstr(), scope.cstr(), now_sec, now_sec + 3600, &mut out, &mut n) };
     if rc != 0 {
         return PushError::Sign;
     }

@@ -187,10 +187,7 @@ fn probe_from(rc: i32, rt: ffi_media::BorgDictRuntime) -> RuntimeProbe {
 // _ACCELERATOR / _MODEL_PATH).
 pub fn probe_runtime() -> RuntimeProbe {
     mut rt: ffi_media::BorgDictRuntime;
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_media::borg_dict_discover_env(&mut rt);
-    }
+    rc := unsafe { ffi_media::borg_dict_discover_env(&mut rt) };
     probe_from(rc, rt)
 }
 
@@ -240,10 +237,7 @@ pub fn probe_runtime_configured(model_id: &[u8], accel_id: &[u8]) -> RuntimeProb
         return base;
     }
     mut rt: ffi_media::BorgDictRuntime;
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_media::borg_dict_discover(model, accel, CPtr::null(), &mut rt);
-    }
+    rc := unsafe { ffi_media::borg_dict_discover(model, accel, CPtr::null(), &mut rt) };
     probe_from(rc, rt)
 }
 
@@ -383,10 +377,7 @@ pub fn trim_silence(pcm: &u8[], pad_ms: u64) -> u8[] {
 // 16-bit PCM mono WAV at SAMPLE_RATE.
 pub fn encode_wav(pcm: &u8[]) -> DictError!u8[] {
     mut buf: ffi_media::BorgBuf;
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_media::borg_audio_wav_encode_i16(pcm.cptr(), pcm.len() / 2, SAMPLE_RATE, &mut buf);
-    }
+    rc := unsafe { ffi_media::borg_audio_wav_encode_i16(pcm.cptr(), pcm.len() / 2, SAMPLE_RATE, &mut buf) };
     if rc != ffi_media::BORG_OK {
         return DictError::Media(f"encoding WAV: {status_text(rc)}");
     }
@@ -403,10 +394,7 @@ pub struct WavAudio {
 
 pub fn decode_wav(wav: &[u8]) -> DictError!WavAudio {
     mut info: ffi_media::BorgWavInfo;
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_media::borg_audio_wav_parse(wav, &mut info);
-    }
+    rc := unsafe { ffi_media::borg_audio_wav_parse(wav, &mut info) };
     if rc != ffi_media::BORG_OK {
         return DictError::Format(status_text(rc));
     }
@@ -577,10 +565,7 @@ impl Dictation {
                 return;
             }
             mut out := ffi_media::PtrOut { val: 0 };
-            mut rc: i32 = 0;
-            unsafe {
-                rc = ffi_media::borg_audio_capture_start(.Auto, &mut out);
-            }
+            rc := unsafe { ffi_media::borg_audio_capture_start(.Auto, &mut out) };
             if (rc != ffi_media::BORG_OK) || (out.val == 0) {
                 self.degrade(f"starting {backend} failed: {status_text(rc)}");
                 return;
@@ -635,10 +620,7 @@ impl Dictation {
             return 0;
         }
         mut buf := u8[0; 6400];
-        mut n: i32 = 0;
-        unsafe {
-            n = ffi_media::borg_audio_capture_read(self.capture, buf.cptr_mut(), 3200, timeout_ms);
-        }
+        n := unsafe { ffi_media::borg_audio_capture_read(self.capture, buf.cptr_mut(), 3200, timeout_ms) };
         if n < 0 {
             self.stop_capture();
             self.state = .Error;

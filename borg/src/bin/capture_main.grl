@@ -457,11 +457,7 @@ fn screenshot_dir(cli: &Cli) -> string {
 // ---------------------------------------------------------------- runtime dir & control (§7.2)
 
 fn current_uid() -> u32 {
-    mut u: u32 = 0;
-    unsafe {
-        u = c_getuid();
-    }
-    u
+    unsafe { c_getuid() }
 }
 
 // `$XDG_RUNTIME_DIR/borg/capture`, else `/tmp/borg-capture-<uid>`.
@@ -695,18 +691,11 @@ fn put_u64(v: &mut u8[], x: u64) {
 }
 
 fn now_ms() -> u64 {
-    mut t: u64 = 0;
-    unsafe {
-        t = ffi_sys::borg_mono_ms();
-    }
-    t
+    unsafe { ffi_sys::borg_mono_ms() }
 }
 
 fn wall_ms() -> u64 {
-    mut t: i64 = 0;
-    unsafe {
-        t = ffi_sys::borg_wall_ms();
-    }
+    t := unsafe { ffi_sys::borg_wall_ms() };
     t.u64()
 }
 
@@ -741,10 +730,7 @@ pub fn poll_readable(fds: &i64[], timeout_ms: u64) -> bool[] {
         time::sleep_ms(timeout_ms);
         return out;
     }
-    mut n: i32 = 0;
-    unsafe {
-        n = c_poll(buf.cptr_mut(), fds.len(), timeout_ms.i32());
-    }
+    n := unsafe { c_poll(buf.cptr_mut(), fds.len(), timeout_ms.i32()) };
     for i in fds.len() {
         revents := buf[i * 8 + 6].u64() | (buf[i * 8 + 7].u64() << 8);
         out.push((n > 0) && (revents != 0));
@@ -765,10 +751,7 @@ pub fn drain_fd(fd: i64, out: &mut u8[]) -> bool {
     }
     mut chunk := u8[0; 4096];
     loop {
-        mut n: i64 = 0;
-        unsafe {
-            n = c_read(fd.i32(), &mut chunk);
-        }
+        n := unsafe { c_read(fd.i32(), &mut chunk) };
         if n == 0 {
             return true;
         }
@@ -812,10 +795,7 @@ pub fn write_all(fd: i64, data: &[u8], timeout_ms: u64) -> bool {
     mut off: u64 = 0;
     deadline := now_ms() + timeout_ms;
     while off < data.len() {
-        mut n: i64 = 0;
-        unsafe {
-            n = c_write(fd.i32(), data[off..data.len()]);
-        }
+        n := unsafe { c_write(fd.i32(), data[off..data.len()]) };
         if n > 0 {
             off += n.u64();
         } else {
@@ -932,10 +912,7 @@ impl Child {
         }
         if self.running {
             mut st: ffi_sys::BorgExitStatus;
-            mut rc: i32 = 0;
-            unsafe {
-                rc = ffi_sys::borg_proc_try_wait(self.proc.id, &mut st);
-            }
+            rc := unsafe { ffi_sys::borg_proc_try_wait(self.proc.id, &mut st) };
             if (rc == 0) && (st.state != ffi_sys::BORG_PROC_RUNNING) {
                 self.running = false;
                 if st.state == ffi_sys::BORG_PROC_EXITED {
@@ -1059,10 +1036,7 @@ pub fn try_acquire(dir: &[u8]) -> Acquire {
     if rc != 0 {
         return Acquire::Failed(f"cannot open {lock_path(dir)} (errno {0 - rc})");
     }
-    mut locked: i32 = 0;
-    unsafe {
-        locked = ffi_sys::borg_fs_flock_try(lock.val);
-    }
+    locked := unsafe { ffi_sys::borg_fs_flock_try(lock.val) };
     if locked != 0 {
         close_fd(lock.val);
         return Acquire::Held;
@@ -1111,10 +1085,7 @@ impl Instance {
             mut client := ffi_sys::FdOut { val: -1 };
             mut uid := ffi_sys::U32Out { val: 0 };
             mut pid := ffi_sys::U32Out { val: 0 };
-            mut rc: i32 = 0;
-            unsafe {
-                rc = ffi_sys::borg_ipc_accept(self.listen_fd, &mut client, &mut uid, &mut pid);
-            }
+            rc := unsafe { ffi_sys::borg_ipc_accept(self.listen_fd, &mut client, &mut uid, &mut pid) };
             if rc != 0 {
                 break;
             }
@@ -1195,10 +1166,7 @@ impl Instance {
 pub fn control_connect(dir: &[u8]) -> i64 {
     sp := cstr_of(control_socket(dir).bytes());
     mut out := ffi_sys::FdOut { val: -1 };
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_sys::borg_ipc_connect(sp.cstr(), &mut out);
-    }
+    rc := unsafe { ffi_sys::borg_ipc_connect(sp.cstr(), &mut out) };
     if rc != 0 {
         return rc.i64();
     }
@@ -2465,10 +2433,7 @@ impl Rt {
         self.inst.pump();
         if self.sigfd >= 0 {
             mut info := u8[0; 128];
-            mut n: i64 = 0;
-            unsafe {
-                n = c_read(self.sigfd.i32(), &mut info);
-            }
+            n := unsafe { c_read(self.sigfd.i32(), &mut info) };
             if n > 0 {
                 self.interrupted = true;
             }
@@ -2872,10 +2837,7 @@ fn borgd_send(sock: &[u8], id: u64, method: &[u8], params: json::Value) -> Pendi
     mut p := Pending { fd: -1, buf: u8[], line: "".to_string(), done: true };
     sp := cstr_of(sock);
     mut out := ffi_sys::FdOut { val: -1 };
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_sys::borg_ipc_connect(sp.cstr(), &mut out);
-    }
+    rc := unsafe { ffi_sys::borg_ipc_connect(sp.cstr(), &mut out) };
     if rc != 0 {
         return p;
     }
@@ -2981,10 +2943,7 @@ fn wait_pending(rt: &mut Rt, p: &mut Pending, timeout_ms: u64, cancellable: bool
 fn borgd_alive() -> bool {
     sp := cstr_of(borgd_socket_path().bytes());
     mut out := ffi_sys::FdOut { val: -1 };
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_sys::borg_ipc_connect(sp.cstr(), &mut out);
-    }
+    rc := unsafe { ffi_sys::borg_ipc_connect(sp.cstr(), &mut out) };
     if rc != 0 {
         return false;
     }
@@ -3410,10 +3369,7 @@ impl Dict {
             return ();
         }
         mut out := ffi_media::PtrOut { val: 0 };
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_media::borg_audio_capture_start(ffi_media::BorgAudioBackend::Auto, &mut out);
-        }
+        rc := unsafe { ffi_media::borg_audio_capture_start(ffi_media::BorgAudioBackend::Auto, &mut out) };
         if rc != 0 || out.val == 0 {
             return CapErr { msg: "failed to start the microphone recorder: " + ffi_media::strerror(rc).text() };
         }
@@ -3428,10 +3384,7 @@ impl Dict {
         if self.cap == 0 {
             return -1;
         }
-        mut fd: i32 = -1;
-        unsafe {
-            fd = ffi_media::borg_audio_capture_fd(self.cap);
-        }
+        fd := unsafe { ffi_media::borg_audio_capture_fd(self.cap) };
         fd.i64()
     }
 
@@ -3469,10 +3422,7 @@ impl Dict {
         }
         mut chunk := u8[0; 8192];
         loop {
-            mut n: i32 = 0;
-            unsafe {
-                n = ffi_media::borg_audio_capture_read(self.cap, chunk.cptr_mut(), 4096, 0);
-            }
+            n := unsafe { ffi_media::borg_audio_capture_read(self.cap, chunk.cptr_mut(), 4096, 0) };
             if n <= 0 {
                 break;
             }
@@ -3510,10 +3460,7 @@ impl Dict {
             return "".to_string();
         }
         mut wav: ffi_media::BorgBuf;
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_media::borg_audio_wav_encode_i16(self.samples.cptr(), self.samples.len() / 2, ffi_media::BORG_AUDIO_SAMPLE_RATE, &mut wav);
-        }
+        mut rc := unsafe { ffi_media::borg_audio_wav_encode_i16(self.samples.cptr(), self.samples.len() / 2, ffi_media::BORG_AUDIO_SAMPLE_RATE, &mut wav) };
         if rc != 0 {
             return CapErr { msg: "failed to encode audio: " + ffi_media::strerror(rc).text() };
         }
@@ -3574,10 +3521,7 @@ fn hud_thumbnail(rt_dir: &[u8], frame: &[u8]) -> string {
     }
     path := cstr_of(frame);
     mut img: ffi_media::BorgImg;
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_media::borg_img_decode_file(path.cstr(), &mut img);
-    }
+    mut rc := unsafe { ffi_media::borg_img_decode_file(path.cstr(), &mut img) };
     if rc != 0 {
         return "".to_string();
     }

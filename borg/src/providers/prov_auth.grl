@@ -129,10 +129,7 @@ impl AuthError {
 }
 
 pub fn now_ms() -> u64 {
-    mut ms: i64 = 0;
-    unsafe {
-        ms = ffi_sys::borg_wall_ms();
-    }
+    ms := unsafe { ffi_sys::borg_wall_ms() };
     if ms < 0 {
         return 0;
     }
@@ -140,11 +137,7 @@ pub fn now_ms() -> u64 {
 }
 
 fn mono_ms() -> u64 {
-    mut ms: u64 = 0;
-    unsafe {
-        ms = ffi_sys::borg_mono_ms();
-    }
-    ms
+    unsafe { ffi_sys::borg_mono_ms() }
 }
 
 // ---- Environment snapshot ------------------------------------------------------------------
@@ -393,10 +386,7 @@ impl DirLock {
 
 fn canonical_dir(dir: &[u8]) -> AuthError!string {
     p := cpath(dir);
-    mut rc: i32 = 0;
-    unsafe {
-        rc = ffi_sys::borg_fs_mkdir_p(p.cstr(), DIR_MODE);
-    }
+    rc := unsafe { ffi_sys::borg_fs_mkdir_p(p.cstr(), DIR_MODE) };
     if rc != 0 {
         return AuthError::Io(f"cannot create {dir.text()} (errno {0 - rc})");
     }
@@ -1695,10 +1685,7 @@ impl AuthManager {
             }
         }
         mut buf := u8[0; 32];
-        mut rc: i32 = 0;
-        unsafe {
-            rc = ffi_sys::borg_csprng(&mut buf);
-        }
+        rc := unsafe { ffi_sys::borg_csprng(&mut buf) };
         if rc != 0 {
             return "".text();
         }
