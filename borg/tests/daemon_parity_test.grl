@@ -265,6 +265,7 @@ fn test_thinking(t: &mut Tally, mock: &str) {
     write_text(&f"{root}/cfg/agent.toml", "effort = \"high\"\n");
     mut cfg := daemon_cfg(&root, mock);
     cfg.env.push(hdr("KIMI_API_KEY", "kimi-test-key"));
+    cfg.env.push(hdr("OPENAI_API_KEY", "mock"));
     mut d := rt_daemon::Daemon::start(cfg)!;
     raw := rt_daemon::new_uuid();
     si := d.create_session(&raw, f"{root}/ws".bytes(), b"think", b"claude", b"claude-opus-5-5")!;
@@ -331,6 +332,29 @@ fn test_thinking(t: &mut Tally, mock: &str) {
     chat_body := text_at(&chat, b"body");
     check(t, text_at(&body_of(&chat), b"reasoning_effort") == "high", f"lanes: kimi takes the session effort on its ladder ({chat_body})");
     check(t, contains(journal(&d, &kraw).text.bytes(), b"Chat lane says hi."), "lanes: the chat stream was rendered");
+
+    // A peer can keep the HTTP body alive long after the last model output.
+    d.cfg.provider_idle_timeout_ms = 600;
+    oraw := rt_daemon::new_uuid();
+    oi := d.create_session(&oraw, f"{root}/ws".bytes(), b"stream", b"openai", b"gpt-6.3-astra")!;
+    d.submit_prompt(oi, b"STREAM_IDLE_PROBE", false);
+    check(t, spin_idle(&mut d, oi, 8000), "stream: keepalives cannot wedge the turn");
+    osid := borg_types::SessionId { uuid: borg_types::Uuid::from_slice(&oraw)! };
+    mut waits: u64 = 0;
+    mut retries: u64 = 0;
+    mut calls: u64 = 0;
+    for jb in rt_durable::restore_blocks(&d.store, &osid)! {
+        match &jb.block {
+            .Notice(n) => {
+                if n.code == "provider_wait" { waits += 1; }
+                if n.code == "turn_retry" { retries += 1; }
+            },
+            .ToolCall(_) => { calls += 1; },
+            _ => {}
+        }
+    }
+    check(t, (waits == 1) && (retries == 1) && (calls == 0), "stream: one visible wait and retry, no tool from the unfinished response");
+    check(t, contains(journal(&d, &oraw).text.bytes(), b"recovered"), "stream: a longer reply making progress completes");
 
     // A provider this daemon does not serve fails the turn instead of billing another lane.
     nraw := rt_daemon::new_uuid();
@@ -1345,7 +1369,7 @@ fn main() -> u64 {
     0
 }
 
-const PROVIDER_PY: string = "import json, sys, threading, http.server
+const PROVIDER_PY: string = "import json, sys, threading, time, http.server
 seen = []
 def sse(events):
     return ''.join('event: %s\\ndata: %s\\n\\n' % (n, json.dumps(d)) for n, d in events).encode()
@@ -1382,6 +1406,26 @@ class H(http.server.BaseHTTPRequestHandler):
             if body.get('program') == 'cedar_ember' and body.get('grant_id') == 'grant-1':
                 return self.reply(200, {'ok': True})
             return self.reply(400, {'error': 'unexpected reset payload'})
+        if self.path.endswith('/responses') and 'STREAM_IDLE_PROBE' in raw:
+            self.send_response(200)
+            self.send_header('content-type', 'text/event-stream')
+            self.send_header('connection', 'close')
+            self.end_headers()
+            if not hasattr(self.server, 'stalled'):
+                self.server.stalled = True
+                self.wfile.write(sse([('response.reasoning_summary_text.delta', {'delta': 'start'}),
+                                      ('response.output_item.done', {'item': {'type': 'function_call', 'call_id': 'pending', 'name': 'get_plan', 'arguments': '{}'}})]))
+                try:
+                    for _ in range(100):
+                        time.sleep(.1)
+                        self.wfile.write(b': ping\\n\\n')
+                except OSError:
+                    pass
+                return
+            for ch in 'recovered':
+                self.wfile.write(sse([('response.output_text.delta', {'delta': ch})]))
+                time.sleep(.1)
+            return self.wfile.write(sse([('response.completed', {'response': {}})]))
         if self.path.startswith('/v1/messages') and 'NARRATION_PROBE' in raw:
             body = json.loads(raw)
             answered = sum(1 for m in body['messages'] if isinstance(m.get('content'), list) for b in m['content'] if isinstance(b, dict) and b.get('type') == 'tool_result')

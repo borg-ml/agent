@@ -389,6 +389,8 @@ pub struct DaemonConfig {
     pub relay_ca: string,
     // Base URL override for every HTTP provider (local mocks, gateways).
     pub provider_base: string,
+    // Maximum time without model output on an open HTTP stream (not a turn deadline).
+    pub provider_idle_timeout_ms: u64,
     // ACP agent command line (Gemini / Antigravity), used by sessions whose provider is `gemini`.
     pub acp_cmd: string,
     // `https://relay` whose `/push/wake` dispatches sealed wakes ("" = the relay URL, if any).
@@ -532,6 +534,7 @@ pub fn default_config() -> DaemonConfig {
         relay_url: "".to_string(),
         relay_ca: "".to_string(),
         provider_base: "".to_string(),
+        provider_idle_timeout_ms: 300000,
         acp_cmd: "".to_string(),
         push_url: "".to_string(),
         no_local_provision: false,
@@ -1381,6 +1384,10 @@ struct Turn {
     call_index: u64,
     tool_use: bool,
     saw_done: bool,
+    // HTTP keepalives and usage reports are not model output.
+    last_stream_output_ms: u64,
+    // Zero after the wait notice, until the next visible delta.
+    stream_wait_since_ms: u64,
     // Recovery since the last finished step: provider retries, a forced compaction, and the
     // fallback routes (`provider|model`) this turn already ran on.
     retries: u64,
@@ -1472,6 +1479,8 @@ fn idle_turn() -> Turn {
         call_index: 0,
         tool_use: false,
         saw_done: false,
+        last_stream_output_ms: 0,
+        stream_wait_since_ms: 0,
         retries: 0,
         compacted: false,
         omit_images: false,
@@ -8081,6 +8090,7 @@ impl Daemon {
                 self.sessions[si].turn.stream.clear();
                 mut stream := prov_router::start_turn(family, http, policy, limits);
                 stream.defer_ms(delay_ms);
+                self.sessions[si].turn.last_stream_output_ms = 0;
                 self.sessions[si].turn.stream.push(stream);
                 self.sessions[si].turn.phase = PH_STREAM;
                 self.sessions[si].turn.saw_done = false;
@@ -8088,6 +8098,34 @@ impl Daemon {
             e: DaemonError => {
                 self.recover_turn(si, b"", e.message.bytes(), false, 0);
             }
+        }
+    }
+
+    // Start on a successful response, not during connection setup, backoff or tool execution.
+    fn check_stream_idle(&mut self, si: u64, progress: bool, visible: bool) {
+        limit := self.cfg.provider_idle_timeout_ms;
+        t := &mut self.sessions[si].turn;
+        if (t.stream[0].status < 200) || (t.stream[0].status >= 300) {
+            return;
+        }
+        now := mono_ms();
+        // Tool arguments and encrypted items can advance without a visible delta.
+        if visible || (t.last_stream_output_ms == 0) {
+            t.stream_wait_since_ms = now;
+            t.last_stream_output_ms = now;
+            return;
+        }
+        if progress {
+            t.last_stream_output_ms = now;
+        }
+        idle := now - t.last_stream_output_ms;
+        since := t.stream_wait_since_ms;
+        turn := t.id;
+        if (idle >= limit) && (t.effort != "persistent") {
+            self.recover_turn(si, b"provider_idle", f"No model output for {idle / 1000}s on an open provider stream".bytes(), true, 0);
+        } else if (since != 0) && (now - since >= (limit / 2).min(60000)) {
+            self.sessions[si].turn.stream_wait_since_ms = 0;
+            self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, f"Waiting for the provider. No new text or reasoning summary for {(now - since) / 1000}s.".bytes(), b"provider_wait");
         }
     }
 
@@ -8110,22 +8148,24 @@ impl Daemon {
                 self.sessions[si].turn.codex_turn_state = stream.turn_state.bytes().text();
             }
             self.sessions[si].turn.stream.push(stream);
+            mut progress := false;
+            mut visible := false;
             for ev in events {
-                if !self.sessions[si].turn.active || (self.sessions[si].turn.phase != PH_STREAM) {
-                    break;
-                }
-                failed := match &ev {
-                    .ProviderError(_) => true,
-                    .RateLimited(_) => true,
-                    _ => false
+                terminal := match &ev {
+                    .ProviderError(_) | .RateLimited(_) | .TurnDone(_) => true,
+                    .StreamStart(_) | .UsageUpdate(_) => false,
+                    .TextDelta(_) | .ThinkingDelta(_) => { visible = true; false },
+                    _ => { progress = true; false }
                 };
                 self.on_provider_event(si, ev);
-                if failed {
-                    break;
+                if terminal {
+                    return;
                 }
             }
-            if self.sessions[si].turn.active && (self.sessions[si].turn.phase == PH_STREAM) && (self.sessions[si].turn.stream.len() > 0) && self.sessions[si].turn.stream[0].finished() && !self.sessions[si].turn.saw_done {
+            if self.sessions[si].turn.stream[0].finished() {
                 self.recover_turn(si, b"connection_lost", b"the provider stream ended before the turn completed", true, 0);
+            } else {
+                self.check_stream_idle(si, progress, visible);
             }
         } else if ph == PH_TOOLS {
             self.run_next_tool(si);
@@ -8548,15 +8588,21 @@ impl Daemon {
             }
         }
         if !acp && transient && !prov_router::quota_exhausted(code) {
-            policy := prov_router::RetryPolicy { max_attempts: MAX_STEP_RETRIES, base_delay_ms: 2000, max_delay_ms: 30000, max_retry_after_ms: 60000 };
+            // The provider may be thinking silently. Retry an idle stream only once, on this route.
+            limit := if code == b"provider_idle" { 2 } else { MAX_STEP_RETRIES };
+            policy := prov_router::RetryPolicy { max_attempts: limit, base_delay_ms: 2000, max_delay_ms: 30000, max_retry_after_ms: 60000 };
             attempt := self.sessions[si].turn.retries + 1;
             if let Some(d) = policy.delay_ms(attempt, 0, retry_after_secs, code) {
                 self.sessions[si].turn.retries = attempt;
                 self.drop_step(si);
-                self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, f"{why.text()}; retrying in {(d + 999) / 1000}s (attempt {attempt} of {MAX_STEP_RETRIES})".bytes(), b"turn_retry");
+                self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, f"{why.text()}; retrying in {(d + 999) / 1000}s (attempt {attempt} of {limit})".bytes(), b"turn_retry");
                 self.open_stream_after(si, d);
                 return;
             }
+        }
+        if code == b"provider_idle" {
+            self.fail_turn(si, why);
+            return;
         }
         if !acp && prov_router::quota_exhausted(code) && self.switch_spent_login(si, why, retry_after_secs) {
             return;

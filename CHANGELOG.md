@@ -5,6 +5,11 @@ Git comparison.
 
 ## Unreleased (since 0.25.14)
 
+- Borg shows a wait notice after a minute without visible provider output.
+  After five minutes without model output, Borg retries the unfinished step
+  once on the same route. Tool arguments count as progress; keepalives don't.
+  Explicit `persistent` reasoning gets the notice without the automatic retry.
+
 ## 0.25.14 (2026-12-12)
 
 - Borg now builds with Grail 0.5.1, including its native macOS linker and
