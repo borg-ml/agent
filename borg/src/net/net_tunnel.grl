@@ -32,7 +32,6 @@ extern "C" lib "c" as "close" fn c_close(fd: i32) -> i32;
 extern "C" lib "c" as "signal" fn c_signal(sig: i32, handler: u64) -> u64;
 extern "C" blocking lib "c" as "getaddrinfo" fn c_getaddrinfo(node: CPtr, service: CPtr, hints: CPtr, res: &mut ffi_tls::SizeOut) -> i32;
 extern "C" lib "c" as "freeaddrinfo" fn c_freeaddrinfo(res: u64);
-extern "C" lib "c" as "memcpy" fn c_memcpy_from(dst: CMutPtr, src: u64, n: u64) -> u64;
 
 const AF_INET: i32 = 2;
 const AF_INET6: i32 = 10;
@@ -316,10 +315,7 @@ fn resolve(addr: &[u8], passive: bool) -> NetError!SockAddr[] {
     mut out := SockAddr[];
     mut at := res.val;
     while (at != 0) && (out.len() < 16) {
-        mut ai := u8[0; 48];
-        unsafe {
-            c_memcpy_from(ai.cptr_mut(), at, 48);
-        }
+        ai := unsafe { at.ptr<u8>().to_vec(48) };
         family := (ai[4].u64() | (ai[5].u64() << 8)).wrap_i32();
         alen := ai[16].u64() | (ai[17].u64() << 8);
         mut sa_ptr: u64 = 0;
@@ -329,11 +325,7 @@ fn resolve(addr: &[u8], passive: bool) -> NetError!SockAddr[] {
             next = next | (ai[40 + i].u64() << (i * 8));
         }
         if ((family == AF_INET) || (family == AF_INET6)) && (sa_ptr != 0) && (alen <= 28) {
-            mut sa := u8[0; alen];
-            unsafe {
-                c_memcpy_from(sa.cptr_mut(), sa_ptr, alen);
-            }
-            out.push(SockAddr { family, bytes: sa });
+            out.push(SockAddr { family, bytes: unsafe { sa_ptr.ptr<u8>().to_vec(alen) } });
         }
         at = next;
     }
