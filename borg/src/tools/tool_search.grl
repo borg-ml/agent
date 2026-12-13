@@ -1026,12 +1026,12 @@ fn percent_decode(s: &[u8]) -> u8[] {
     while i < s.len() {
         c := s[i];
         if (c == '%') && (i + 2 < s.len()) {
-            hi := hex_val(s[i + 1]);
-            lo := hex_val(s[i + 2]);
-            if (hi != None) && (lo != None) {
-                out.push((hi! * 16 + lo!).u8());
-                i += 3;
-                continue;
+            if let Some(hi) = hex_val(s[i + 1]) {
+                if let Some(lo) = hex_val(s[i + 2]) {
+                    out.push((hi * 16 + lo).u8());
+                    i += 3;
+                    continue;
+                }
             }
         }
         if c == '+' {
@@ -1130,7 +1130,11 @@ fn parse_duckduckgo(body: &[u8]) -> SearchError!SearchResult[] {
         next_title := body[pos..].find(b"class=\"result__a\"");
         if let Some(sn) = find_element(body, pos, "result__snippet") {
             (_, sinner, send) := sn;
-            if (next_title == None) || (send - pos < next_title!) {
+            before_next_title := match next_title {
+                Some(t) => send - pos < t,
+                None => true,
+            };
+            if before_next_title {
                 snippet = truncate_snippet(html_text(&sinner).bytes());
             }
         }

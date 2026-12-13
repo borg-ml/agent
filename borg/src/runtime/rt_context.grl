@@ -1267,14 +1267,12 @@ impl CompactionManager {
     // Skipped -> Nominal) when no pair-safe split exists.
     pub fn run(&mut self, projector: &mut PromptProjector, store: u64, session_id: &str, summary_text: &str) -> borg_types::BorgError!(CompactionCommit?) {
         self.start()?;
-        planned := self.plan(&projector.history);
-        if planned.is_none() {
+        let Some(split) = self.plan(&projector.history) else {
             self.skip(.NothingToCompact)?;
             self.settle()?;
             nothing: CompactionCommit? = None;
             return nothing;
-        }
-        split := planned!;
+        };
         mut through: u64 = 0;
         for k, m in &projector.history {
             if k < split.index && m.seq > through {

@@ -459,11 +459,10 @@ fn discover_documents(root: &[u8], extensions: &string[], deadline: u64) -> (str
     mut found := string[];
     mut pending := string[root.text()];
     mut truncated := false;
-    while pending.len() > 0 {
+    while let Some(dir) = pending.pop() {
         if tool_builtins::now_ms() >= deadline {
             return (found, false);
         }
-        dir := pending.pop()!;
         md := fs::symlink_metadata(dir.bytes()) ?? continue;
         if !md.is_dir() {
             continue;

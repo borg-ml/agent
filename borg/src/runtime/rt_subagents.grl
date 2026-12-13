@@ -761,8 +761,7 @@ impl GoalPlanManager {
                 return PlanError::ContentTooLong(i);
             }
             mut id := new_uuid();
-            if input.id != None {
-                given := opt_uuid(&input.id)!;
+            if let Some(given) = opt_uuid(&input.id) {
                 mut known := false;
                 for it in &current.items {
                     if it.id.eq(&given) {
@@ -879,9 +878,9 @@ impl TeamMessage {
         e.bytes(self.body.bytes());
         e.u8(bool_u8(self.wake));
         e.u8(self.delivery.u8());
-        if self.reply_to != None {
+        if let Some(reply_to) = opt_uuid(&self.reply_to) {
             e.u8(1);
-            put_uuid(&mut e, &opt_uuid(&self.reply_to)!);
+            put_uuid(&mut e, &reply_to);
         } else {
             e.u8(0);
         }

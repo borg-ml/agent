@@ -196,7 +196,7 @@ fn resolve_host(host: &[u8]) -> NetError!ip::Ip {
         return addr;
     }
     if host == "localhost" {
-        return ip::parse("127.0.0.1")!;
+        return ip::parse("127.0.0.1").expect("127.0.0.1 is an IPv4 address");
     }
     match dns::configured().resolve_all(host) {
         addrs: ip::Ip[] => {
@@ -301,7 +301,7 @@ impl HttpPool {
             return addr;
         }
         if host == "localhost" {
-            return ip::parse("127.0.0.1")!;
+            return ip::parse("127.0.0.1").expect("127.0.0.1 is an IPv4 address");
         }
         now := host::now_ms();
         for e in &self.dns {
