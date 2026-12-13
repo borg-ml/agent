@@ -1,6 +1,6 @@
 # Borg Agent
 
-Borg Agent is a local-first coding agent built in **Grail `0.5.1`** with a native **C11** substrate, durable SQLite WAL event/CAS store, Hybrid PQC Remote v2 transport (`X25519MLKEM768` + `SLH-DSA` QR pairing), full-featured terminal UI, persistent Python Code Mode, MCP/LSP tooling, and shared TypeScript/mobile clients.
+Borg Agent is a local-first coding agent built in **Grail** (the commit pinned in `borg/.grail-toolchain`) with a native **C11** substrate, durable SQLite WAL event/CAS store, Hybrid PQC Remote v2 transport (`X25519MLKEM768` + `SLH-DSA` QR pairing), full-featured terminal UI, persistent Python Code Mode, MCP/LSP tooling, and shared TypeScript/mobile clients.
 
 > **Looking for Borg `v0.24` (Rust)?** The frozen v0.24 Rust codebase (`v0.24.3` + post-release fixes) is archived on the [`legacy-agent`](https://github.com/borg-ml/agent/tree/legacy-agent) branch, tag `legacy-v1`, and [`borg-ml/legacy-agent`](https://github.com/borg-ml/legacy-agent).
 
@@ -8,7 +8,7 @@ Borg Agent is a local-first coding agent built in **Grail `0.5.1`** with a nativ
 
 | Path | Description |
 | --- | --- |
-| `borg/` | Borg `v0.25` Grail `0.5.1` binaries (`borg`, `borgd`, `borg-relay`, `borg-capture`), TUI, daemon runtime, providers, tools, and test suites |
+| `borg/` | Borg `v0.25` Grail binaries (`borg`, `borgd`, `borg-relay`, `borg-capture`), TUI, daemon runtime, providers, tools, and test suites |
 | `native/` | C11 native substrate (`borg_crypto`, `borg_tls`, `borg_store`, `borg_client`, `borg_sys`, `borg_media`, `borg_push`, `borg_capture_wl`, `borg_cua_helpers`) |
 | `proto/` | Cap'n Proto v2 wire schema (`borg_proto_v2.capnp`) and zero-dependency codecs (C11, Grail, TypeScript, Swift 6, Kotlin) |
 | `packages/borg-client-ts/` | Shared `@borg/client` pure-TypeScript Hybrid PQC + IndexedDB client used by web and mobile |
@@ -69,7 +69,8 @@ upgrades when idle.
 The Grail builds use the Grail commit pinned in `borg/.grail-toolchain`. On first use, Grail's
 `tools/toolchain.mjs` (from the `../grail` checkout) checks it out and builds it once under
 `~/.cache/grail/toolchains`. Set `GRAIL_HOME` to build with another Grail checkout instead. When a
-Grail upgrade needs code changes, bump the pin in the same commit (Grail `docs/toolchains.md`).
+Grail upgrade needs code changes, bump the pin in the same commit (Grail `docs/toolchains.md`) after
+`tools/grail-pin-check.sh` passes with the new pin.
 
 ```bash
 # Build all 4 release binaries (`borg`, `borgd`, `borg-relay`, `borg-capture`)

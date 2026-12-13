@@ -2,9 +2,8 @@
 # Linux host: compile Grail natively for a desktop target. macOS SDK linking
 # and Windows DLL builds happen on the corresponding native runners.
 set -euo pipefail
-: "${GRAIL_BIN:?Set GRAIL_BIN to the pinned compiler}"
-: "${GRAIL_HOME:?Set GRAIL_HOME to the compiler checkout}"
 cd "$(dirname "$0")/../.."
+. borg/tools/grail-toolchain.sh
 target=$1
 out=$2
 mkdir -p "$out"

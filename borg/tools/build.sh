@@ -7,35 +7,7 @@ REPO_ROOT="$(cd "$BORG_DIR/.." && pwd)"
 GRAIL_CACHE_DIR="${GRAIL_CACHE_DIR:-$BORG_DIR/.work/cache}"
 BORG_OUT_DIR="${BORG_OUT_DIR:-$BORG_DIR/build}"
 
-# Borg builds with the Grail commit in borg/.grail-toolchain, built once under
-# ~/.cache/grail/toolchains by Grail's tools/toolchain.mjs (Grail docs/toolchains.md).
-# An explicit GRAIL_HOME builds with that checkout instead, unpinned.
-if [ -n "${GRAIL_HOME:-}" ]; then
-  echo "note: GRAIL_HOME=$GRAIL_HOME overrides borg/.grail-toolchain" >&2
-  GRAIL_BIN="${GRAIL_BIN:-$(ls -t "$GRAIL_HOME"/.work/native/*/grail 2>/dev/null | head -n 1 || true)}"
-elif [ -n "${GRAIL_BIN:-}" ]; then
-  echo "error: GRAIL_BIN needs GRAIL_HOME, the Grail checkout it was built from" >&2
-  exit 1
-else
-  pin="$(cat "$BORG_DIR/.grail-toolchain")"
-  toolchain="${GRAIL_TOOLCHAINS:-${XDG_CACHE_HOME:-$HOME/.cache}/grail/toolchains}/$pin.env"
-  if [ -f "$toolchain" ]; then
-    . "$toolchain"
-  fi
-  if [ ! -x "${GRAIL_BIN:-}" ]; then
-    tool="$REPO_ROOT/../grail/tools/toolchain.mjs"
-    if [ ! -f "$tool" ]; then
-      echo "error: Grail $pin is not built and $tool does not exist; run bun <any Grail checkout>/tools/toolchain.mjs $BORG_DIR" >&2
-      exit 1
-    fi
-    resolved="$(bun "$tool" "$BORG_DIR")"
-    eval "$resolved"
-  fi
-fi
-if [ ! -x "${GRAIL_BIN:-}" ]; then
-  echo "error: no Grail compiler in $GRAIL_HOME/.work/native (build it with bun tools/native.mjs build)" >&2
-  exit 1
-fi
+. "$SCRIPT_DIR/grail-toolchain.sh"
 GRAIL_COMPILER="$GRAIL_BIN"
 mkdir -p "$GRAIL_CACHE_DIR" "$BORG_OUT_DIR"
 
@@ -51,7 +23,6 @@ MODULE_ROOTS=(
   --module-root "$GRAIL_HOME/lib"
 )
 
-export GRAIL_HOME GRAIL_BIN
 export GRAIL_CACHE_DIR
 export GRAIL_LINKER="$SCRIPT_DIR/borg-link.sh"
 

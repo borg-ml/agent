@@ -16,49 +16,9 @@ PROTO=../../proto/gen/c
 BORG_SRC=../../borg/src
 mkdir -p "$OUT"
 
-find_grail_bin() {
-    if [[ -n "${GRAIL_BIN:-}" && -x "$GRAIL_BIN" ]]; then
-        echo "$GRAIL_BIN"; return 0
-    fi
-    if [[ -n "${GRAIL_COMPILER:-}" && -x "$GRAIL_COMPILER" ]]; then
-        echo "$GRAIL_COMPILER"; return 0
-    fi
-    local ghome="${GRAIL_HOME:-/home/shulgin/grail}"
-    local newest=""
-    newest="$(ls -t "$ghome"/.work/native/*/grail 2>/dev/null | head -n 1 || true)"
-    if [[ -n "$newest" && -x "$newest" ]]; then
-        echo "$newest"; return 0
-    fi
-    if [[ -x "$ghome/.work/selfhost/stage2" ]]; then
-        echo "$ghome/.work/selfhost/stage2"; return 0
-    fi
-    if command -v grail >/dev/null 2>&1; then
-        command -v grail; return 0
-    fi
-    echo "error: could not locate Grail compiler with --staticlib support (set GRAIL_BIN or GRAIL_HOME)" >&2
-    return 1
-}
-
-find_grail_lib() {
-    local gbin="$1"
-    local ghome="${GRAIL_HOME:-/home/shulgin/grail}"
-    if [[ -d "$ghome/lib" ]]; then
-        echo "$ghome/lib"; return 0
-    fi
-    local dir
-    dir="$(cd "$(dirname "$gbin")" && pwd)"
-    if [[ -d "$dir/lib" ]]; then
-        echo "$dir/lib"; return 0
-    fi
-    if [[ -d "$dir/../lib" ]]; then
-        echo "$(cd "$dir/../lib" && pwd)"; return 0
-    fi
-    echo "error: could not locate Grail stdlib directory (set GRAIL_HOME)" >&2
-    return 1
-}
-
-GRAIL_COMPILER="$(find_grail_bin)"
-GRAIL_STDLIB="$(find_grail_lib "$GRAIL_COMPILER")"
+. "$REPO/borg/tools/grail-toolchain.sh"
+GRAIL_COMPILER="$GRAIL_BIN"
+GRAIL_STDLIB="$GRAIL_HOME/lib"
 export GRAIL_CACHE_DIR="${GRAIL_CACHE_DIR:-$REPO/borg/.work/cache}"
 mkdir -p "$GRAIL_CACHE_DIR"
 
