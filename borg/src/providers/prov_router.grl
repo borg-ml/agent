@@ -855,15 +855,17 @@ fn open_connection_fresh(
     pool: (&mut HttpPool)?,
     keep_alive: bool
 ) -> NetError!Connection {
-    mut addr_res: NetError!ip::Ip = resolve_host(&url.host);
     mut pooled_ctx: u64 = 0;
-    if let Some(p) = pool {
-        addr_res = p.resolve(&url.host);
-        if url.tls {
-            pooled_ctx = p.warm_tls();
-        }
-    }
-    addr := addr_res?;
+    addr := match pool {
+        Some(p) => {
+            addr := p.resolve(&url.host);
+            if url.tls {
+                pooled_ctx = p.warm_tls();
+            }
+            addr?
+        },
+        None => resolve_host(&url.host)?,
+    };
     stream := connect_tcp_addr(&addr, url, limits.connect_timeout_ms)?;
     mut conn := Connection::closed();
     conn.fd = stream.fd;

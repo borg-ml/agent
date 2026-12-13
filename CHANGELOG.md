@@ -5,6 +5,10 @@ Git comparison.
 
 ## Unreleased (since 0.25.14)
 
+- Pooled provider connections no longer make an extra, uncached DNS lookup.
+  Each new connection resolved the host directly and then again through the
+  pool's DNS cache, so the cache saved nothing.
+
 - The bundled `native` and `unreal` extensions load again. Their manifests
   still declared `[api.commands]` entries after Borg stopped accepting them,
   so both packages were rejected. The native lane is the `ext__native__run`
