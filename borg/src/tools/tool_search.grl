@@ -153,7 +153,7 @@ impl Credentials {
         for i in BACKEND_COUNT {
             keys.push("".to_string());
         }
-        Credentials { keys: keys }
+        Credentials { keys }
     }
     pub fn from_env() -> Credentials {
         mut creds := Credentials::none();
@@ -199,11 +199,11 @@ pub struct SearchError {
 }
 
 fn failure(backend: Backend, retryable: bool, message: string) -> SearchError {
-    SearchError { backend: backend.name(), retryable: retryable, message: message }
+    SearchError { backend: backend.name(), retryable, message }
 }
 
 fn usage_error(message: string) -> SearchError {
-    SearchError { backend: "".to_string(), retryable: false, message: message }
+    SearchError { backend: "".to_string(), retryable: false, message }
 }
 
 pub fn parse_choice(spelling: &[u8]) -> SearchError!Choice {
@@ -295,8 +295,8 @@ pub fn new_request(
     SearchRequest {
         query: q.text(),
         max_results: n,
-        include_domains: include_domains,
-        exclude_domains: exclude_domains,
+        include_domains,
+        exclude_domains,
     }
 }
 
@@ -458,7 +458,7 @@ pub fn build_request(
             url := f"https://api.search.brave.com/res/v1/web/search?q={form_encode(q)}&count={req.max_results}&result_filter=web";
             return HttpRequest {
                 method: "GET".to_string(),
-                url: url,
+                url,
                 headers: Header[
                     header("accept", b"application/json"),
                     header("accept-encoding", b"gzip"),
@@ -706,7 +706,7 @@ fn map_results(items: (&json::Value)?, backend: Backend) -> SearchResult[] {
         let Some(u) = url else {
             continue;
         };
-        out.push(SearchResult { title: t, url: u, snippet: snippet, published_at: published });
+        out.push(SearchResult { title: t, url: u, snippet, published_at: published });
     }
     out
 }
@@ -826,10 +826,10 @@ pub fn parse_response(
     SearchResponse {
         backend: backend.name(),
         query: req.query.text(),
-        request_id: request_id,
+        request_id,
         results: normalize_results(req, results),
         backends: string[],
-        warnings: warnings,
+        warnings,
     }
 }
 
@@ -1138,7 +1138,7 @@ fn parse_duckduckgo(body: &[u8]) -> SearchError!SearchResult[] {
             SearchResult {
                 title: html_text(&inner),
                 url: ddg_target(&href),
-                snippet: snippet,
+                snippet,
                 published_at: None,
             }
         );
@@ -1188,7 +1188,7 @@ fn parse_url(raw: &[u8]) -> UrlParts? {
     UrlParts {
         scheme: scheme.text(),
         host: host.text(),
-        port: port,
+        port,
         path: tail[..q].text(),
         query: tail[q..].text(),
     }
@@ -1330,11 +1330,11 @@ impl SearchChain {
                     skipped = f"{preferred.name()}: skipped (credential unavailable)";
                 }
                 return SearchChain {
-                    routes: routes,
+                    routes,
                     federated: false,
                     next: 0,
                     warnings: string[],
-                    skipped: skipped,
+                    skipped,
                 };
             }
         }
@@ -1438,8 +1438,8 @@ pub fn merge(
         backend: "federated".to_string(),
         query: req.query.text(),
         request_id: None,
-        results: results,
-        backends: backends,
-        warnings: warnings,
+        results,
+        backends,
+        warnings,
     }
 }

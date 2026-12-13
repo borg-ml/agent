@@ -1383,15 +1383,15 @@ impl Stream {
             .blocks
             .push(
                 Block {
-                    kind: kind,
+                    kind,
                     open: true,
-                    id: id,
-                    name: name,
-                    input: input,
+                    id,
+                    name,
+                    input,
                     partial_json: u8[],
-                    thinking_text: thinking_text,
-                    thinking_sig: thinking_sig,
-                    compaction_text: compaction_text,
+                    thinking_text,
+                    thinking_sig,
+                    compaction_text,
                 }
             );
     }

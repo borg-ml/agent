@@ -858,7 +858,7 @@ fn action_kind(action: &[u8]) -> u8? {
 }
 
 fn frame(kind: u8, body: json::Value) -> PeerFrame {
-    PeerFrame { kind: kind, payload: json::to_text(&body).bytes().copy() }
+    PeerFrame { kind, payload: json::to_text(&body).bytes().copy() }
 }
 
 // The InvokeExtension envelope a peer frame travels in (lane L1).
@@ -883,7 +883,7 @@ pub fn unwrap_frame(f: &net_tunnel::Inbound) -> PeerFrame? {
         return None;
     }
     kind := action_kind(m.action_bytes()) ?? return None;
-    Some(PeerFrame { kind: kind, payload: net_tunnel::own(m.payload()) })
+    Some(PeerFrame { kind, payload: net_tunnel::own(m.payload()) })
 }
 
 pub fn send_frame(t: &mut net_tunnel::Tunnel, f: &PeerFrame) -> bool {
@@ -977,7 +977,7 @@ impl Instance {
             return None;
         }
         return Some(Instance {
-            id: id,
+            id,
             display_name: field_text(v, b"display_name", 256) ?? return None,
             host_id: host.text(),
             cwd: field_text(v, b"cwd", 4096) ?? return None,
@@ -1131,7 +1131,7 @@ impl PeerDirectory {
             }
             if !found {
                 host := inst.host_id.bytes().text();
-                self.rows.push(DirRow { inst: inst, seen_at_ms: now_ms });
+                self.rows.push(DirRow { inst, seen_at_ms: now_ms });
                 self.trim_host(host.bytes());
             }
         }
@@ -1190,7 +1190,7 @@ impl PeerDirectory {
         for i in local {
             mut inst := i.copy();
             inst.local = true;
-            all.push(Candidate { inst: inst, stale: false });
+            all.push(Candidate { inst, stale: false });
         }
         for r in &self.rows {
             mut inst := r.inst.copy();
@@ -1201,7 +1201,7 @@ impl PeerDirectory {
                 }
             }
             inst.live = inst.live && up;
-            all.push(Candidate { inst: inst, stale: r.seen_at_ms + STALE_INSTANCE_GRACE_MS < newest });
+            all.push(Candidate { inst, stale: r.seen_at_ms + STALE_INSTANCE_GRACE_MS < newest });
         }
         mut picked := Candidate[];
         mut hidden_stale: u64 = 0;
@@ -1373,7 +1373,7 @@ impl PeerLink {
 }
 
 fn new_link(peer: PeerRecord, now_ms: u64) -> PeerLink {
-    PeerLink { peer: peer, conn: net_tunnel::TunnelLink[], online: false, backoff_ms: BACKOFF_MIN_MS, next_attempt_ms: now_ms, last_rx_ms: now_ms, last_ping_ms: now_ms, frames_rx: 0, next_flush_ms: now_ms, wake_hinted: false, last_error: "".to_string() }
+    PeerLink { peer, conn: net_tunnel::TunnelLink[], online: false, backoff_ms: BACKOFF_MIN_MS, next_attempt_ms: now_ms, last_rx_ms: now_ms, last_ping_ms: now_ms, frames_rx: 0, next_flush_ms: now_ms, wake_hinted: false, last_error: "".to_string() }
 }
 
 struct Endpoint {
@@ -1408,7 +1408,7 @@ fn parse_endpoint(url: &[u8]) -> Endpoint? {
         if (host.len() == 0) || (net_tunnel::parse_dec(port[..]) ?? 0) == 0 {
             return None;
         }
-        return Some(Endpoint { tls: tls, addr: net_tunnel::own(hostport), host: host });
+        return Some(Endpoint { tls, addr: net_tunnel::own(hostport), host });
     }
     mut addr := net_tunnel::own(hostport);
     if tls {
@@ -1416,7 +1416,7 @@ fn parse_endpoint(url: &[u8]) -> Endpoint? {
     } else {
         addr.append(b":80");
     }
-    Some(Endpoint { tls: tls, addr: addr, host: net_tunnel::own(hostport) })
+    Some(Endpoint { tls, addr, host: net_tunnel::own(hostport) })
 }
 
 fn sha256(data: &[u8]) -> u8[] {
@@ -1451,7 +1451,7 @@ impl PeerManager {
         for p in store.peers()? {
             links.push(new_link(p, now_ms));
         }
-        PeerManager { store: store, identity: identity, host_hex: net_tunnel::hex(net_tunnel::identity_device_id(identity)[..]).text(), relay_ca: relay_ca.text(), tls_ctx: 0, directory: PeerDirectory::new(), links: links, local: Instance[], events: PeerEvent[] }
+        PeerManager { store, identity, host_hex: net_tunnel::hex(net_tunnel::identity_device_id(identity)[..]).text(), relay_ca: relay_ca.text(), tls_ctx: 0, directory: PeerDirectory::new(), links, local: Instance[], events: PeerEvent[] }
     }
 
     pub fn close(&mut self) {
@@ -1632,17 +1632,17 @@ impl PeerManager {
             return perr("message is too large for a peer frame (16 KiB)");
         }
         wall := net_tunnel::wall_ms();
-        row := OutboxRow { msg_id: msg_id.bytes().text(), from_participant: from, to_participant: to, peer_host_hex: host.bytes().text(), payload_json: payload, delivery: delivery.text(), wake: wake, reply_to: reply, state: DeliveryState::Pending.name().to_string(), attempts: 0, next_retry_ms: 0, created_at_ms: wall, updated_at_ms: wall, last_error: "".to_string() };
+        row := OutboxRow { msg_id: msg_id.bytes().text(), from_participant: from, to_participant: to, peer_host_hex: host.bytes().text(), payload_json: payload, delivery: delivery.text(), wake, reply_to: reply, state: DeliveryState::Pending.name().to_string(), attempts: 0, next_retry_ms: 0, created_at_ms: wall, updated_at_ms: wall, last_error: "".to_string() };
         self.store.insert_outbox(&row)?;
         if self.links[li].online {
             self.flush(li, now_ms)?;
-            return PeerReceipt { msg_id: msg_id, status: "dispatched".to_string() };
+            return PeerReceipt { msg_id, status: "dispatched".to_string() };
         }
         if wake && !self.links[li].wake_hinted {
             self.links[li].wake_hinted = true;
             self.events.push(PeerEvent::OfflineWakeNeeded(host));
         }
-        PeerReceipt { msg_id: msg_id, status: "queued_offline".to_string() }
+        PeerReceipt { msg_id, status: "queued_offline".to_string() }
     }
 
     // Withdraws a message still in flight.
@@ -2093,5 +2093,5 @@ fn parse_message(v: &json::Value, msg_id: &[u8], peer: &[u8]) -> PeerMessage? {
     if (reply.len() > 0) && !is_uuid_text(reply.bytes()) {
         return None;
     }
-    Some(PeerMessage { msg_id: msg_id.text(), peer_host_hex: peer.text(), from_participant: from, to_participant: to, text: text, delivery: delivery, wake: wake, reply_to: reply })
+    Some(PeerMessage { msg_id: msg_id.text(), peer_host_hex: peer.text(), from_participant: from, to_participant: to, text, delivery, wake, reply_to: reply })
 }

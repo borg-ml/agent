@@ -262,7 +262,7 @@ pub struct HttpParser {
 impl HttpParser {
     fn new(request: bool) -> HttpParser {
         return HttpParser {
-            request: request,
+            request,
             state: .StartLine,
             buf: u8[],
             pos: 0,
@@ -894,7 +894,7 @@ impl SseParser {
         if name.len() == 0 {
             name = own(b"message");
         }
-        self.events.push(SseEvent { event: name, data: data, id: self.last_event_id.copy() });
+        self.events.push(SseEvent { event: name, data, id: self.last_event_id.copy() });
     }
 }
 
@@ -1274,7 +1274,7 @@ pub struct WsDecoder {
 impl WsDecoder {
     fn new(expect_masked: bool) -> WsDecoder {
         return WsDecoder {
-            expect_masked: expect_masked,
+            expect_masked,
             buf: u8[],
             fragmenting: false,
             frag_op: .Binary,
@@ -1429,7 +1429,7 @@ impl WsDecoder {
         if (self.frag_op == .Text) && !data.is_utf8() {
             return WsError::InvalidUtf8;
         }
-        self.messages.push(WsMessage { opcode: self.frag_op, data: data });
+        self.messages.push(WsMessage { opcode: self.frag_op, data });
         ()
     }
 }

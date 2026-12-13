@@ -1140,7 +1140,7 @@ fn rclient_open(db: &str, device_priv: &[u8], psk: &[u8], host_id: &[u8], root_s
     }
     mut path := own(b"/ws/client/");
     path.append(&net_tunnel::hex(host_id));
-    RClient { c: out.val, gen: 0, up: false, upgrading: false, conn: net_tunnel::Conn::new(net_tunnel::TlsStream::plain(net_tunnel::TcpStream { fd: -1 })), upg: net_tunnel::WsUpgrader::new(u8[]), ws: net_http::WsDecoder::client(), addr: own(addr), cctx: cctx, path: path, events: tui_app::ClientEvent[] }
+    RClient { c: out.val, gen: 0, up: false, upgrading: false, conn: net_tunnel::Conn::new(net_tunnel::TlsStream::plain(net_tunnel::TcpStream { fd: -1 })), upg: net_tunnel::WsUpgrader::new(u8[]), ws: net_http::WsDecoder::client(), addr: own(addr), cctx, path, events: tui_app::ClientEvent[] }
 }
 
 impl RClient {

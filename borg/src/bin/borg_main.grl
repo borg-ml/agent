@@ -749,7 +749,7 @@ struct Check {
 }
 
 fn check(checks: &mut Check[], name: &[u8], ok: bool, required: bool, detail: &[u8]) {
-    checks.push(Check { name: name.copy(), ok: ok, required: required, detail: detail.copy() });
+    checks.push(Check { name: name.copy(), ok, required, detail: detail.copy() });
 }
 
 fn doctor(cli: &tui_app::Cli) -> u64 {
@@ -1181,12 +1181,12 @@ fn open_client(cli: &tui_app::Cli) -> OpenedClient {
     }
     return OpenedClient {
         client: out.val,
-        host_id_hex: host_id_hex,
-        pair_relay_url: pair_relay_url,
-        pair_host_id: pair_host_id,
-        pair_root_sha: pair_root_sha,
-        pair_psk: pair_psk,
-        from_pair_uri: from_pair_uri,
+        host_id_hex,
+        pair_relay_url,
+        pair_host_id,
+        pair_root_sha,
+        pair_psk,
+        from_pair_uri,
         reason: mem_fallback_reason
     };
 }

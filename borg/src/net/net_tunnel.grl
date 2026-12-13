@@ -352,7 +352,7 @@ fn resolve(addr: &[u8], passive: bool) -> NetError!SockAddr[] {
             unsafe {
                 c_memcpy_from(sa.cptr_mut(), sa_ptr, alen);
             }
-            out.push(SockAddr { family: family, bytes: sa });
+            out.push(SockAddr { family, bytes: sa });
         }
         at = next;
     }
@@ -459,7 +459,7 @@ pub struct Io {
 }
 
 fn io(st: IoStatus, n: u64) -> Io {
-    Io { st: st, n: n }
+    Io { st, n }
 }
 
 pub struct TcpListener {
@@ -494,7 +494,7 @@ impl TcpListener {
             unsafe {
                 c_getsockname(fd, name.cptr_mut(), len.cptr_mut());
             }
-            return TcpListener { fd: fd, port: (name[2].u64() << 8) | name[3].u64() };
+            return TcpListener { fd, port: (name[2].u64() << 8) | name[3].u64() };
         }
         NetError::Bind
     }
@@ -512,7 +512,7 @@ impl TcpListener {
                     return None;
                 }
                 set_int_opt(fd, IPPROTO_TCP, TCP_NODELAY, 1);
-                return Some(TcpStream { fd: fd });
+                return Some(TcpStream { fd });
             }
             if errno() != EINTR {
                 return None;
@@ -556,7 +556,7 @@ impl TcpStream {
             close_fd(fd);
             return NetError::Connect;
         }
-        TcpStream { fd: fd }
+        TcpStream { fd }
     }
 
     // Connected (true), still pending (false) or failed.
@@ -710,7 +710,7 @@ pub fn tls_ephemeral(cn: &[u8]) -> NetError!EphemeralTls {
     if ctx == 0 {
         return NetError::Tls;
     }
-    EphemeralTls { ctx: ctx, cert_pem: own(pem[..n.val]) }
+    EphemeralTls { ctx, cert_pem: own(pem[..n.val]) }
 }
 
 pub fn tls_client_ctx_free(ctx: u64) {
@@ -754,7 +754,7 @@ pub struct TlsStream {
 
 impl TlsStream {
     pub fn plain(tcp: TcpStream) -> TlsStream {
-        TlsStream { tcp: tcp, ssl: 0, ready: true }
+        TlsStream { tcp, ssl: 0, ready: true }
     }
 
     pub fn client(tcp: TcpStream, ctx: u64, sni: &[u8]) -> NetError!TlsStream {
@@ -768,7 +768,7 @@ impl TlsStream {
             t.close();
             return NetError::Tls;
         }
-        TlsStream { tcp: tcp, ssl: ssl, ready: false }
+        TlsStream { tcp, ssl, ready: false }
     }
 
     pub fn server(tcp: TcpStream, ctx: u64) -> NetError!TlsStream {
@@ -781,7 +781,7 @@ impl TlsStream {
             t.close();
             return NetError::Tls;
         }
-        TlsStream { tcp: tcp, ssl: ssl, ready: false }
+        TlsStream { tcp, ssl, ready: false }
     }
 
     // Ok once the handshake completed.
@@ -906,7 +906,7 @@ pub struct Conn {
 
 impl Conn {
     pub fn new(s: TlsStream) -> Conn {
-        Conn { s: s, rx: u8[], tx: u8[], tx_off: 0, connecting: false, eof: false, failed: false, blocked_on: 0, last_rx_ms: now_ms() }
+        Conn { s, rx: u8[], tx: u8[], tx_off: 0, connecting: false, eof: false, failed: false, blocked_on: 0, last_rx_ms: now_ms() }
     }
 
     // A connection whose TCP connect is still in progress (`TcpStream::open`).
@@ -1246,7 +1246,7 @@ fn unit(msg: &[u8]) -> u8[] {
 impl Tunnel {
     fn blank(server: bool) -> Tunnel {
         return Tunnel {
-            server: server,
+            server,
             state: .Handshaking,
             error: 0,
             hs: 0,
@@ -1589,7 +1589,7 @@ impl Tunnel {
         // Peers do not meter their sends with GrantCredit, so reopen the receive window locally.
         _ := self.sched.take_grant(lane);
         self.frames_rx += 1;
-        self.inbox.push(Inbound { lane: hdr.lane, kind: hdr.kind, stream_id: hdr.stream_id, flags: hdr.flags | key_update, seq: hdr.seq, payload: payload });
+        self.inbox.push(Inbound { lane: hdr.lane, kind: hdr.kind, stream_id: hdr.stream_id, flags: hdr.flags | key_update, seq: hdr.seq, payload });
     }
 
     // Next received application frame, oldest first.
@@ -1748,7 +1748,7 @@ pub struct WsUpgrader {
 
 impl WsUpgrader {
     pub fn new(key: u8[]) -> WsUpgrader {
-        WsUpgrader { key: key, parser: net_http::HttpParser::response(), status: 0, done: false, ok: false }
+        WsUpgrader { key, parser: net_http::HttpParser::response(), status: 0, done: false, ok: false }
     }
 
     // Feeds response bytes; returns the bytes after the response once it is complete.
@@ -1808,7 +1808,7 @@ impl TunnelLink {
         if framing == .WsClient {
             ws = net_http::WsDecoder::client();
         }
-        TunnelLink { conn: conn, tunnel: tunnel, framing: framing, ws: ws, upgrade: WsUpgrader::new(u8[]), upgrading: false, http_status: 0, max_backlog: DEFAULT_TX_BACKLOG, closed: false }
+        TunnelLink { conn, tunnel, framing, ws, upgrade: WsUpgrader::new(u8[]), upgrading: false, http_status: 0, max_backlog: DEFAULT_TX_BACKLOG, closed: false }
     }
 
     // Raw TLS/TCP stream framing (direct LAN / Tailscale).
@@ -1942,7 +1942,7 @@ fn knows_device(keys: &ServerKeys, dev: &[u8]) -> bool {
 impl TunnelServer {
     pub fn listen(addr: &[u8], tls_ctx: u64, keys: ServerKeys) -> NetError!TunnelServer {
         l := TcpListener::bind(addr)?;
-        TunnelServer { listener: l, tls_ctx: tls_ctx, keys: keys, links: TunnelLink[] }
+        TunnelServer { listener: l, tls_ctx, keys, links: TunnelLink[] }
     }
 
     pub fn port(&self) -> u64 {
@@ -2051,7 +2051,7 @@ impl TunnelClient {
             extra.push(net_http::Header::new(b"X-Borg-Pair-Ticket", pair_ticket));
         }
         link := TunnelLink::ws_client(conn, t, authority(addr, sni)[..], path, &extra)?;
-        TunnelClient { link: link }
+        TunnelClient { link }
     }
 
     pub fn step(&mut self) -> bool {
@@ -2110,7 +2110,7 @@ impl RelayHost {
         key := new_ws_key();
         req := ws_upgrade_request(authority(addr, sni)[..], path[..], key[..], &extra)?;
         conn.send(req[..]);
-        RelayHost { conn: conn, ws: net_http::WsDecoder::client(), upgrade: WsUpgrader::new(key), upgrading: true, http_status: 0, keys: keys, chans: HostChan[], max_backlog: DEFAULT_TX_BACKLOG, closed: false }
+        RelayHost { conn, ws: net_http::WsDecoder::client(), upgrade: WsUpgrader::new(key), upgrading: true, http_status: 0, keys, chans: HostChan[], max_backlog: DEFAULT_TX_BACKLOG, closed: false }
     }
 
     pub fn online(&self) -> bool {
@@ -2155,7 +2155,7 @@ impl RelayHost {
         }
         chan := parse_dec(parts[1]) ?? return;
         if parts[0] == b"open" {
-            self.chans.push(HostChan { chan: chan, tunnel: Tunnel::server(&self.keys), announced: false });
+            self.chans.push(HostChan { chan, tunnel: Tunnel::server(&self.keys), announced: false });
         } else if parts[0] == b"close" {
             mut i: u64 = 0;
             while i < self.chans.len() {

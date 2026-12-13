@@ -73,9 +73,9 @@ impl Worker {
             self.started = true;
         }
         reply := rc::arc_new(chan::bounded<rt_lsp::LspToolResult>(1));
-        r := Request { name: name, args: args, root: root, home: home, trusted: trusted, reply: reply.clone() };
+        r := Request { name, args, root, home, trusted, reply: reply.clone() };
         self.shared.get().queue.try_send(r) ?? return None;
-        Some(Pending { token: token, reply: reply })
+        Some(Pending { token, reply })
     }
 
     // Settings, explicit release and housekeeping must never queue behind a scan.

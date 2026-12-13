@@ -52,7 +52,7 @@ impl Rendered {
 }
 
 fn span(text: &[u8], style: tui_term::Style) -> StyledSpan {
-    StyledSpan { text: text.copy(), style: style, link: 0 }
+    StyledSpan { text: text.copy(), style, link: 0 }
 }
 
 fn spaces(n: u64) -> u8[] {
@@ -240,7 +240,7 @@ fn emit(content: &StyledSpan[], gs: &Glyph[], a: u64, b0: u64, first: &StyledSpa
             i += 1;
         }
     }
-    out.push(StyledLine { spans: spans, fill: fill });
+    out.push(StyledLine { spans, fill });
 }
 
 // ---- inline markdown ----
@@ -583,7 +583,7 @@ fn only_space_before(line: &[u8], at: u64) -> bool {
 // Highlights one code line. `in_block` carries an open block comment (`/* … */`, or `<!-- … -->`
 // for HTML) across lines.
 pub fn highlight_line(line: &[u8], lang: Lang, bg: tui_term::Color, in_block: &mut bool) -> StyledSpan[] {
-    mut h := Hl { out: StyledSpan[], bg: bg };
+    mut h := Hl { out: StyledSpan[], bg };
     if lang == .Plain {
         h.add(line, tui_term::SYNTAX_PLAIN, 0);
         return h.out;
@@ -913,7 +913,7 @@ const CODE_GUTTER_WIDTH: u64 = 5;
 // Records `kind` for the rows `out` gained since `from`; rows after the first continue it.
 fn mark_rows(infos: &mut LineInfo[], from: u64, to: u64, kind: u8, gutter: u64, divider: u64) {
     for k in from..to {
-        infos.push(LineInfo { kind: kind, cont: k > from, gutter: gutter, divider: divider });
+        infos.push(LineInfo { kind, cont: k > from, gutter, divider });
     }
 }
 
@@ -934,7 +934,7 @@ fn line_ranges(src: &[u8]) -> Range[] {
                 end -= 1;
             }
             if (i < src.len()) || (start < src.len()) {
-                out.push(Range { start: start, end: end });
+                out.push(Range { start, end });
             }
             start = i + 1;
         }
@@ -956,7 +956,7 @@ fn code_rows(src: &[u8], lang: Lang, width: u64, out: &mut StyledLine[], infos: 
     if lines.len() == 0 {
         mut spans := StyledSpan[];
         spans.push(span("  · │ ", muted));
-        out.push(StyledLine { spans: spans, fill: tui_term::RESET });
+        out.push(StyledLine { spans, fill: tui_term::RESET });
         infos.push(LineInfo { kind: LINE_CODE, cont: false, gutter: 6, divider: 0 });
         return;
     }
@@ -1075,7 +1075,7 @@ fn parse_hunk(line: &[u8]) -> Hunk? {
         at += 1;
         new_n = parse_num(line, &mut at);
     }
-    Some(Hunk { old: old, old_n: old_n, new: new, new_n: new_n })
+    Some(Hunk { old, old_n, new, new_n })
 }
 
 fn is_hidden_diff_line(l: &[u8]) -> bool {
@@ -1706,7 +1706,7 @@ fn split_change_row(bn: u64, before: &[u8], an: u64, after: &[u8], c: &mut Split
     split_pane(bn, "−", before, true, c, &mut spans);
     spans.push(span(" │ ", tui_term::fg(tui_term::DARK_GRAY)));
     split_pane(an, "+", after, false, c, &mut spans);
-    out.push(StyledLine { spans: spans, fill: tui_term::RESET });
+    out.push(StyledLine { spans, fill: tui_term::RESET });
     infos.push(LineInfo { kind: LINE_SPLIT_DIFF, cont: false, gutter: c.nw + 5, divider: c.pane });
 }
 
@@ -1735,7 +1735,7 @@ fn flush_pending(src: &[u8], pending: &mut Pending[], c: &mut SplitCtx, out: &mu
 
 fn split_diff_rows(src: &[u8], width: u64, lang: Lang, out: &mut StyledLine[], infos: &mut LineInfo[]) {
     lines := line_ranges(src);
-    mut c := SplitCtx { pane: (width - width.min(3)) / 2, nw: diff_number_width(src, &lines).max(DIFF_NUMBER_WIDTH), lang: lang, before_block: false, after_block: false };
+    mut c := SplitCtx { pane: (width - width.min(3)) / 2, nw: diff_number_width(src, &lines).max(DIFF_NUMBER_WIDTH), lang, before_block: false, after_block: false };
     mut pending := Pending[];
     mut head: u64 = 0;
     mut old := NO_LINE;
@@ -1824,7 +1824,7 @@ fn split_diff_rows(src: &[u8], width: u64, lang: Lang, out: &mut StyledLine[], i
         split_context_pane(old, text, false, &mut c, &mut spans);
         spans.push(span(" │ ", tui_term::fg(tui_term::DARK_GRAY)));
         split_context_pane(new, text, true, &mut c, &mut spans);
-        out.push(StyledLine { spans: spans, fill: tui_term::RESET });
+        out.push(StyledLine { spans, fill: tui_term::RESET });
         infos.push(LineInfo { kind: LINE_SPLIT_DIFF, cont: false, gutter: c.nw + 5, divider: c.pane });
         if old != NO_LINE {
             old += 1;
@@ -2015,7 +2015,7 @@ fn j_value(s: &[u8], at: &mut u64, depth: u64) -> JNode? {
             kind = J_NULL;
         }
         at.* += k;
-        return Some(JNode { kind: kind, text: rest[0..k].copy(), keys: u8[][], items: JNode[] });
+        return Some(JNode { kind, text: rest[0..k].copy(), keys: u8[][], items: JNode[] });
     }
     a := at.*;
     mut j := a;
@@ -2093,7 +2093,7 @@ fn json_entry(has_label: bool, label: &[u8], v: &JNode, indent: u64, width: u64,
         if has_label {
             mut spans := StyledSpan[span(&pad, tui_term::PLAIN)];
             label_spans(&mut spans, label, ":");
-            out.push(StyledLine { spans: spans, fill: tui_term::RESET });
+            out.push(StyledLine { spans, fill: tui_term::RESET });
             child += 2;
         }
         if v.kind == J_OBJ {
@@ -2160,14 +2160,14 @@ fn json_entry(has_label: bool, label: &[u8], v: &JNode, indent: u64, width: u64,
             label_spans(&mut spans, label, ": ");
         }
         spans.push(span(&text, value_style));
-        out.push(StyledLine { spans: spans, fill: tui_term::RESET });
+        out.push(StyledLine { spans, fill: tui_term::RESET });
         return;
     }
     mut text_indent := indent;
     if has_label {
         mut spans := StyledSpan[span(&pad, tui_term::PLAIN)];
         label_spans(&mut spans, label, ":");
-        out.push(StyledLine { spans: spans, fill: tui_term::RESET });
+        out.push(StyledLine { spans, fill: tui_term::RESET });
         text_indent += 2;
     }
     lead := StyledSpan[span(&spaces(text_indent), tui_term::PLAIN)];
@@ -2689,7 +2689,7 @@ fn render_table(rows: &u8[][][], aligns: &Align[], width: u64, base: tui_term::S
                 }
             }
             spans.push(span(" │", rule));
-            ctx.out.lines.push(StyledLine { spans: spans, fill: tui_term::RESET });
+            ctx.out.lines.push(StyledLine { spans, fill: tui_term::RESET });
         }
         if (ri == 0) && (cells.len() > 1) {
             ctx.out.lines.push(rule_line(&widths, "├", "┼", "┤"));
@@ -3108,14 +3108,14 @@ fn render_blocks(src: &[u8], ctx: &mut Ctx) {
 // Renders a whole markdown document at `width` cells. `keep_line_breaks` is for user messages,
 // whose single line breaks are kept.
 pub fn render_markdown(src: &[u8], width: u64, base: tui_term::Style, keep_line_breaks: bool) -> Rendered {
-    mut ctx := Ctx { out: Rendered::new(), info: LineInfo[], link_base: 0, width: width.max(1), base: base, keep_breaks: keep_line_breaks, gap: false };
+    mut ctx := Ctx { out: Rendered::new(), info: LineInfo[], link_base: 0, width: width.max(1), base, keep_breaks: keep_line_breaks, gap: false };
     render_blocks(src, &mut ctx);
     ctx.out
 }
 
 // `render_markdown` plus each row's `LineInfo` (code gutters, diff layouts, wrapped continuations).
 pub fn render_markdown_lines(src: &[u8], width: u64, base: tui_term::Style, keep_line_breaks: bool, info: &mut LineInfo[]) -> Rendered {
-    mut ctx := Ctx { out: Rendered::new(), info: LineInfo[], link_base: 0, width: width.max(1), base: base, keep_breaks: keep_line_breaks, gap: false };
+    mut ctx := Ctx { out: Rendered::new(), info: LineInfo[], link_base: 0, width: width.max(1), base, keep_breaks: keep_line_breaks, gap: false };
     render_blocks(src, &mut ctx);
     ctx.sync();
     info.* = ctx.info.replace(LineInfo[]);
@@ -3140,7 +3140,7 @@ pub struct MarkdownStream {
 
 impl MarkdownStream {
     pub fn new(width: u64, base: tui_term::Style, keep_line_breaks: bool) -> MarkdownStream {
-        MarkdownStream { source: u8[], stable: Rendered::new(), tail: Rendered::new(), stable_end: 0, width: width.max(1), base: base, keep_breaks: keep_line_breaks }
+        MarkdownStream { source: u8[], stable: Rendered::new(), tail: Rendered::new(), stable_end: 0, width: width.max(1), base, keep_breaks: keep_line_breaks }
     }
 
     pub fn push(&mut self, delta: &[u8]) {

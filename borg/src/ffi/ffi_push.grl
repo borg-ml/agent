@@ -93,14 +93,14 @@ pub fn pair_info() -> BorgPairInfo {
 pub fn wake_payload(kind: u8, priority: u8, seq: u64, approval_id: u64, created_ms: u64) -> BorgPushWakePayload {
     BorgPushWakePayload {
         version: BORG_WAKE_VERSION,
-        kind: kind,
-        priority: priority,
+        kind,
+        priority,
         reserved: 0,
         host_id: [0; 16],
         session_id: [0; 16],
-        seq: seq,
-        approval_id: approval_id,
-        created_ms: created_ms
+        seq,
+        approval_id,
+        created_ms
     }
 }
 

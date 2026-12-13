@@ -315,7 +315,7 @@ fn steer_with_canceled_reply(steer: &[u8], canceled: &[u8]) -> string {
 impl AcpClient {
     pub fn new(vendor: Vendor) -> AcpClient {
         AcpClient {
-            vendor: vendor,
+            vendor,
             next_id: 1,
             pending: Pending[],
             session_id: "".text(),
@@ -341,7 +341,7 @@ impl AcpClient {
     fn request(&mut self, method: &[u8], params: json::Value) -> string {
         id := self.next_id;
         self.next_id += 1;
-        self.pending.push(Pending { id: id, method: method.text() });
+        self.pending.push(Pending { id, method: method.text() });
         request_line(id, method, params)
     }
 
@@ -818,7 +818,7 @@ impl AcpClient {
                                 if end_line.is_none() {
                                     end_line = prov_types::uint_of(loc, "end_line");
                                 }
-                                locs.push(ToolLocation { path: p, line: line, end_line: end_line });
+                                locs.push(ToolLocation { path: p, line, end_line });
                             }
                         }
                     }
@@ -864,13 +864,13 @@ impl AcpClient {
                             title: prov_types::text_of(update, "title"),
                             kind: prov_types::text_of(update, "kind"),
                             status: prov_types::text_of(update, "status"),
-                            name: name,
-                            raw_input: raw_input,
-                            raw_output: raw_output,
-                            content_text: content_text,
-                            diff_path: diff_path,
-                            diff_old: diff_old,
-                            diff_new: diff_new,
+                            name,
+                            raw_input,
+                            raw_output,
+                            content_text,
+                            diff_path,
+                            diff_old,
+                            diff_new,
                             locations: locs
                         }
                     )
@@ -969,9 +969,9 @@ impl AcpClient {
             .Permission(
                 PermissionRequest {
                     request_id: prov_types::json_clone(&r.id),
-                    tool_call_id: tool_call_id,
-                    title: title,
-                    raw_input: raw_input,
+                    tool_call_id,
+                    title,
+                    raw_input,
                     allow_option: allow,
                     reject_option: reject,
                 }
@@ -1044,7 +1044,7 @@ pub struct McpServer {
 
 impl McpServer {
     pub fn new(name: &[u8], version: &[u8], tools: McpTool[]) -> McpServer {
-        McpServer { tools: tools, name: name.text(), version: version.text(), legacy: false }
+        McpServer { tools, name: name.text(), version: version.text(), legacy: false }
     }
 
     pub fn handle(&mut self, text: &[u8]) -> McpAction {
@@ -1124,7 +1124,7 @@ impl McpServer {
                 return .Call(
                     HostCall {
                         request_id: prov_types::json_clone(&r.id),
-                        name: name,
+                        name,
                         arguments: args.value(),
                     }
                 );

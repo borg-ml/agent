@@ -179,7 +179,7 @@ fn probe_from(rc: i32, rt: ffi_media::BorgDictRuntime) -> RuntimeProbe {
         audio_backend: backend,
         audio_available: available,
         discovery_error: error,
-        rt: rt,
+        rt,
     }
 }
 
@@ -299,7 +299,7 @@ impl VadTracker {
             ffi_media::borg_vad_init(&mut vad);
         }
         VadTracker {
-            vad: vad,
+            vad,
             frames: 0,
             onset_frame: None,
             release_frame: None,
@@ -446,11 +446,11 @@ pub struct Dictation {
 impl Dictation {
     pub fn new(mode: DictMode, probe: RuntimeProbe, live_capture: bool) -> Dictation {
         Dictation {
-            mode: mode,
+            mode,
             state: .Idle,
             reason: "".to_string(),
-            probe: probe,
-            live_capture: live_capture,
+            probe,
+            live_capture,
             capture: 0,
             pcm: u8[],
             partial: u8[],

@@ -145,7 +145,7 @@ impl<a> Reader<a> {
         existed := self.uint(1) != 0;
         sha := self.str();
         mode := self.uint(4).wrap_u32();
-        FileImage { existed: existed, sha256: sha, mode: mode }
+        FileImage { existed, sha256: sha, mode }
     }
 }
 
@@ -162,7 +162,7 @@ fn decode_manifest(bytes: &[u8]) -> BorgError!(Seq, FileEntry[]) {
         path := r.str();
         pre := r.image();
         post := r.image();
-        files.push(FileEntry { path: path, pre: pre, post: post });
+        files.push(FileEntry { path, pre, post });
     }
     if r.bad || r.pos != bytes.len() {
         return BorgError::about(.Internal, "undo manifest", "truncated or trailing bytes");
@@ -179,10 +179,10 @@ pub fn list_checkpoints(store: &DurableStore, session: &SessionId) -> BorgError!
             Checkpoint {
                 checkpoint_id: rec.checkpoint_id,
                 turn: rec.turn,
-                turn_seq: turn_seq,
+                turn_seq,
                 journal_seq: rec.journal_seq,
                 active: rec.active,
-                files: files,
+                files,
             }
         );
     }
@@ -383,7 +383,7 @@ fn apply(
             probe := store.probe_file(&f.path, &expected)?;
             if !probe.matches {
                 diff := ConflictDiff {
-                    direction: direction,
+                    direction,
                     expected: digest_of(&expected),
                     actual: digest_of(&probe.current_sha256),
                 };
@@ -392,7 +392,7 @@ fn apply(
                         path: f.path.bytes().text(),
                         expected_sha256: expected,
                         actual_sha256: probe.current_sha256,
-                        diff: diff,
+                        diff,
                     }
                 );
             }
@@ -407,7 +407,7 @@ fn apply(
                 )
             )?;
             return UndoOutcome::Conflicted(
-                UndoConflict { checkpoint_id: cp.checkpoint_id, state: state, conflicts: conflicts }
+                UndoConflict { checkpoint_id: cp.checkpoint_id, state, conflicts }
             );
         }
     }
@@ -437,7 +437,7 @@ fn apply(
             checkpoint_id: cp.checkpoint_id,
             turn: cp.turn,
             files: cp.files.len(),
-            state: state,
+            state,
         }
     )
 }

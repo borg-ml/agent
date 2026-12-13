@@ -117,7 +117,7 @@ pub fn endpoint(host: &[u8], port: u64) -> Endpoint {
     mut addr := own(host);
     addr.push(58);
     net_tunnel::push_dec(&mut addr, port);
-    Endpoint { addr: addr, authority: own(host), sni: own(host), ca_file: u8[] }
+    Endpoint { addr, authority: own(host), sni: own(host), ca_file: u8[] }
 }
 
 pub struct ApnsConfig {
@@ -137,7 +137,7 @@ pub struct ApnsSigner {
 
 impl ApnsSigner {
     pub fn new(cfg: ApnsConfig) -> ApnsSigner {
-        ApnsSigner { cfg: cfg, jwt: u8[], iat_sec: 0 }
+        ApnsSigner { cfg, jwt: u8[], iat_sec: 0 }
     }
 
     pub fn bearer(&mut self, now_sec: u64) -> PushError!u8[] {
@@ -197,7 +197,7 @@ pub struct FcmClient {
 
 impl FcmClient {
     pub fn new(cfg: FcmConfig) -> FcmClient {
-        FcmClient { cfg: cfg, access_token: u8[], expires_sec: 0 }
+        FcmClient { cfg, access_token: u8[], expires_sec: 0 }
     }
 
     // Keeps the access token a finished job obtained.
@@ -708,7 +708,7 @@ impl HttpsJob {
                 s = t;
             }
         }
-        HttpsJob { conn: net_tunnel::Conn::pending(s), ctx: ctx, h2: h2, req: request, sent: false, h1: net_http::HttpParser::response(), h2r: H2Reader::new(), deadline: net_tunnel::now_ms() + timeout_ms, status: 0, body: u8[], done: false, ok: false }
+        HttpsJob { conn: net_tunnel::Conn::pending(s), ctx, h2, req: request, sent: false, h1: net_http::HttpParser::response(), h2r: H2Reader::new(), deadline: net_tunnel::now_ms() + timeout_ms, status: 0, body: u8[], done: false, ok: false }
     }
 
     pub fn fd(&self) -> i32 {
@@ -858,7 +858,7 @@ impl PushJob {
         jwt := signer.bearer(now_sec)?;
         req := apns_request(signer.cfg.endpoint.authority[..], device_token, jwt[..], signer.cfg.topic[..], high_priority, wake_b64);
         job := HttpsJob::start(&signer.cfg.endpoint, true, req, timeout_ms)?;
-        PushJob { provider: .Apns, job: job, token_stage: false, send_ep: copy_ep(&signer.cfg.endpoint), send_path: u8[], send_body: u8[], timeout_ms: timeout_ms, done: false, ok: false, status: 0, body: u8[], access_token: u8[], access_expires_sec: 0 }
+        PushJob { provider: .Apns, job, token_stage: false, send_ep: copy_ep(&signer.cfg.endpoint), send_path: u8[], send_body: u8[], timeout_ms, done: false, ok: false, status: 0, body: u8[], access_token: u8[], access_expires_sec: 0 }
     }
 
     pub fn fcm(client: &FcmClient, device_token: &[u8], wake_b64: &[u8], now_sec: u64, timeout_ms: u64) -> PushError!PushJob {
@@ -873,7 +873,7 @@ impl PushJob {
         if (client.access_token.len() > 0) && (now_sec + 60 < client.expires_sec) {
             req := fcm_send_request(&cfg.endpoint, path[..], client.access_token[..], body[..])?;
             job := HttpsJob::start(&cfg.endpoint, false, req, timeout_ms)?;
-            return PushJob { provider: .Fcm, job: job, token_stage: false, send_ep: copy_ep(&cfg.endpoint), send_path: path, send_body: body, timeout_ms: timeout_ms, done: false, ok: false, status: 0, body: u8[], access_token: u8[], access_expires_sec: 0 };
+            return PushJob { provider: .Fcm, job, token_stage: false, send_ep: copy_ep(&cfg.endpoint), send_path: path, send_body: body, timeout_ms, done: false, ok: false, status: 0, body: u8[], access_token: u8[], access_expires_sec: 0 };
         }
         assertion := fcm_assertion(cfg, now_sec)?;
         mut form := own(b"grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=");
@@ -884,7 +884,7 @@ impl PushJob {
         ];
         req := net_http::write_request(b"POST", cfg.token_path[..], cfg.token_endpoint.authority[..], &hs, form[..]) ?? return PushError::Format;
         job := HttpsJob::start(&cfg.token_endpoint, false, req, timeout_ms)?;
-        PushJob { provider: .Fcm, job: job, token_stage: true, send_ep: copy_ep(&cfg.endpoint), send_path: path, send_body: body, timeout_ms: timeout_ms, done: false, ok: false, status: 0, body: u8[], access_token: u8[], access_expires_sec: 0 }
+        PushJob { provider: .Fcm, job, token_stage: true, send_ep: copy_ep(&cfg.endpoint), send_path: path, send_body: body, timeout_ms, done: false, ok: false, status: 0, body: u8[], access_token: u8[], access_expires_sec: 0 }
     }
 
     pub fn fd(&self) -> i32 {

@@ -304,7 +304,7 @@ fn connect_control(path: &[u8], timeout_ms: u64) -> CuaError!ControlConn {
     if rc < 0 {
         return CuaError::Io(f"connect {path.text()} failed (errno {0 - rc})");
     }
-    ControlConn { fd: out.val, pending: u8[], timeout_ms: timeout_ms }
+    ControlConn { fd: out.val, pending: u8[], timeout_ms }
 }
 
 impl ControlConn {
@@ -534,10 +534,10 @@ fn parse_windows(result: &json::Value) -> CuaError!Window[] {
                 title: arg_str(w, "title") ?? "".to_string(),
                 app_id: arg_str(w, "app_id") ?? "".to_string(),
                 pid: (arg_i64(w, "pid") ?? 0).u64(),
-                x: x,
-                y: y,
-                width: width,
-                height: height,
+                x,
+                y,
+                width,
+                height,
                 focused: arg_bool(w, "focused"),
             }
         );
@@ -859,7 +859,7 @@ pub fn start_display(opts: &DisplayOptions) -> CuaError!Sidecar {
         argv.push(opts.render_node.text());
     }
     spec := SpawnSpec {
-        argv: argv,
+        argv,
         env: private_env(b"", &string[f"XDG_RUNTIME_DIR={runtime}"]),
         cwd: "".to_string(),
         stdin_pipe: false,
@@ -904,9 +904,9 @@ pub fn start_display(opts: &DisplayOptions) -> CuaError!Sidecar {
         return CuaError::Protocol("borg-display did not report ready".to_string());
     }
     Sidecar {
-        proc: proc,
+        proc,
         runtime_dir: runtime,
-        dir: dir,
+        dir,
         control: arg_str(&ready, "control") ?? control,
         wayland_display: arg_str(&ready, "wayland_display") ?? socket,
         width: arg_i64(&ready, "width") ?? opts.width.i64(),
@@ -1088,9 +1088,9 @@ pub fn attach(
     }
     conn := connect_control(control, PRIVATE_TIMEOUT_MS)?;
     mut client := CuaClient {
-        conn: conn,
+        conn,
         session_id: session_id.text(),
-        verifier: verifier,
+        verifier,
         wayland_display: wayland_display.text(),
         runtime_dir: runtime_dir.text(),
         shot_dir: shot_dir.text(),
@@ -1715,7 +1715,7 @@ impl CuaClient {
         }
         detached := arg_bool(args, "detached");
         spec := SpawnSpec {
-            argv: argv,
+            argv,
             env: private_env(b"XDG_SESSION_TYPE", &extra),
             cwd: arg_str(args, "cwd") ?? "".to_string(),
             stdin_pipe: false,
@@ -1724,7 +1724,7 @@ impl CuaClient {
         };
         proc := spawn_process(&spec)?;
         pid := proc.id.pid.u64();
-        self.apps.push(LaunchedApp { proc: proc, detached: detached });
+        self.apps.push(LaunchedApp { proc, detached });
         deadline := now_ms() + wait.u64();
         mut found: Window? = None;
         loop {
@@ -1855,7 +1855,7 @@ impl CuaClient {
 }
 
 fn outcome(result: json::Value) -> CuaError!CuaOutcome {
-    CuaOutcome { result: result, png: u8[] }
+    CuaOutcome { result, png: u8[] }
 }
 
 fn copy_strings(v: &string[]) -> string[] {
@@ -2162,7 +2162,7 @@ fn fit_png(data: &[u8], cap: u64) -> CuaError!FittedPng {
         }
         png := ffi_media::take_buf(&mut buf);
         if png.len() <= cap {
-            result = FittedPng { png: png, width: w, height: h, downscaled: true };
+            result = FittedPng { png, width: w, height: h, downscaled: true };
             break;
         }
         scale = scale * 0.75 * (cap.f64() / png.len().f64()).sqrt();

@@ -547,8 +547,8 @@ fn mock_display(args: &string[]) {
         c_write(1, line.bytes());
     }
     mut m := Mock {
-        width: width,
-        height: height,
+        width,
+        height,
         windows: MockWindow[
             MockWindow {
                 id: 1,
@@ -612,7 +612,7 @@ fn mock_display(args: &string[]) {
         if rev[1] != 0 {
             (c, pid) := accept(wayland_fd);
             if c >= 0 {
-                apps.push(AppConn { fd: c, pid: pid, buf: u8[] });
+                apps.push(AppConn { fd: c, pid, buf: u8[] });
             }
         }
         mut base: u64 = 2;

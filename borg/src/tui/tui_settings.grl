@@ -252,7 +252,7 @@ fn copy_provider(p: &CustomProvider) -> CustomProvider {
     for l in &p.logins {
         logins.push(CustomLogin { name: l.name.copy(), active: l.active });
     }
-    CustomProvider { id: p.id.copy(), name: p.name.copy(), base_url: p.base_url.copy(), api_key_env: p.api_key_env.copy(), env_set: p.env_set, api_key: p.api_key.copy(), stored_key: p.stored_key, headers: p.headers.copy(), models: models, logins: logins }
+    CustomProvider { id: p.id.copy(), name: p.name.copy(), base_url: p.base_url.copy(), api_key_env: p.api_key_env.copy(), env_set: p.env_set, api_key: p.api_key.copy(), stored_key: p.stored_key, headers: p.headers.copy(), models, logins }
 }
 
 fn empty_provider() -> CustomProvider {
@@ -1071,7 +1071,7 @@ fn usable_reset(a: &AccountView) -> bool {
 // ---- row builders ----
 
 fn row(id: SettingId, section: u64, label: &[u8], description: &[u8], control: Control) -> SettingRow {
-    SettingRow { id: id, section: section, label: label.copy(), description: description.copy(), control: control, enabled: true }
+    SettingRow { id, section, label: label.copy(), description: description.copy(), control, enabled: true }
 }
 
 fn options(items: &[&str]) -> u8[][] {
@@ -1084,7 +1084,7 @@ fn options(items: &[&str]) -> u8[][] {
 
 fn choice_of(opts: u8[][], selected: u64) -> Control {
     n := opts.len();
-    .Choice(Choice { options: opts, selected: selected, disabled: bool[false; n] })
+    .Choice(Choice { options: opts, selected, disabled: bool[false; n] })
 }
 
 fn choice(items: &[&str], selected: u64) -> Control {
@@ -1174,7 +1174,7 @@ fn efforts_choice(efforts: &u8[][], current: &[u8], optional: bool) -> Control {
     for e in efforts {
         disabled.push(!optional && (e == "none"));
     }
-    .Choice(Choice { options: dup(efforts), selected: position(efforts, current), disabled: disabled })
+    .Choice(Choice { options: dup(efforts), selected: position(efforts, current), disabled })
 }
 
 fn either(cond: bool, a: &'static str, b: &'static str) -> &'static str {
@@ -1327,7 +1327,7 @@ fn detail_rows(v: &SettingsValues, lane: u64, typed_name: &[u8], confirm_remove:
             action(either(v.sign_in.url.len() != 0, "Show sign-in", "Starting…").bytes())));
     }
     for i, a in &view.accounts {
-        id := SettingId::LaneAccount(At { lane: lane, index: i });
+        id := SettingId::LaneAccount(At { lane, index: i });
         key_backed := lane_keys(lane, a.kind);
         state := if a.active && key_backed {
             "Active login. Enter replaces its key."
@@ -1347,7 +1347,7 @@ fn detail_rows(v: &SettingsValues, lane: u64, typed_name: &[u8], confirm_remove:
         control := if confirm_remove == Some(id) { cat(&["Press Delete or Enter to remove ".bytes(), &a.name]) } else { capacity(a) };
         out.push(row(id, SECTION_PROVIDERS, &cat(&[either(a.active, "● ", "○ ").bytes(), &a.name]), &description, .Action(control)));
         if (a.kind == .Subscription) && lane_banked_resets(lane) && a.usage && (a.banked_count > 0) {
-            redeem := SettingId::LaneRedeemReset(At { lane: lane, index: i });
+            redeem := SettingId::LaneRedeemReset(At { lane, index: i });
             usable := usable_reset(a);
             mut next := NONE;
             for k, b in &a.banked {
@@ -1419,7 +1419,7 @@ fn detail_rows(v: &SettingsValues, lane: u64, typed_name: &[u8], confirm_remove:
     }
     hint := if lane == LANE_OPENCODE { "Get it at opencode.ai/auth. " } else { "" };
     if lane_subscription_keys(lane) {
-        out.push(row(.LaneSaveKey(KeyAt { lane: lane, kind: .Subscription }), SECTION_PROVIDERS, "Add subscription key",
+        out.push(row(.LaneSaveKey(KeyAt { lane, kind: .Subscription }), SECTION_PROVIDERS, "Add subscription key",
             &cat(&["Press Enter, paste a ".bytes(), label.bytes(), " subscription key, and press Enter to save it as ".bytes(), &next_name, ". ".bytes(), hint.bytes(), "Stored only in Borg's credential store.".bytes()]),
             .Secret(u8[])));
     }
@@ -1429,7 +1429,7 @@ fn detail_rows(v: &SettingsValues, lane: u64, typed_name: &[u8], confirm_remove:
         } else {
             cat(&["Press Enter, paste a ".bytes(), label.bytes(), " API key, and press Enter to save and select it as ".bytes(), &next_name, ". ".bytes(), hint.bytes(), "Stored only in Borg's credential store.".bytes()])
         };
-        out.push(row(.LaneSaveKey(KeyAt { lane: lane, kind: .ApiKey }), SECTION_PROVIDERS, "Add API key", &description, .Secret(u8[])));
+        out.push(row(.LaneSaveKey(KeyAt { lane, kind: .ApiKey }), SECTION_PROVIDERS, "Add API key", &description, .Secret(u8[])));
     }
     if lane_oauth(lane) || lane_subscription_keys(lane) || lane_api_keys(lane) {
         out.push(row(.LaneName(lane), SECTION_PROVIDERS, "Login name (optional)",
@@ -1480,7 +1480,7 @@ fn pinned_and_fallback_rows(v: &SettingsValues, new_route: &[u8], out: &mut Sett
         }
         mut r := row(.FallbackEntry(i), SECTION_MODELS, "Fallback",
             &cat(&["Step ".bytes(), &dec(i + 1), " of ".bytes(), &dec(chain.len()), ": ".bytes(), spec, ". A turn runs the first route with quota and continues down the chain when a route hits its usage limit. “↑ up” moves it earlier, “↓ down” later, “✕ remove” drops it.".bytes()]),
-            .Choice(Choice { options: opts, selected: 0, disabled: disabled }));
+            .Choice(Choice { options: opts, selected: 0, disabled }));
         r.enabled = v.fallback_editable;
         out.push(r);
     }
@@ -1710,7 +1710,7 @@ fn removal(v: &SettingsValues, id: SettingId) -> SettingsAction? {
                 return None;
             }
             a := &v.lanes[lane].accounts[i];
-            return Some(.RemoveAccount(LoginRef { lane: lane, kind: a.kind, account: a.name.copy() }));
+            return Some(.RemoveAccount(LoginRef { lane, kind: a.kind, account: a.name.copy() }));
         },
         _ => { return None; }
     }
@@ -2125,7 +2125,7 @@ impl SettingsScreen {
                         k += 1;
                     }
                 }
-                self.pending.push(Pending { id: r.id, index: index, at_ms: now_ms });
+                self.pending.push(Pending { id: r.id, index, at_ms: now_ms });
                 out.push(a);
             },
             None => {}
@@ -2146,7 +2146,7 @@ impl SettingsScreen {
             .Access => { return Some(.SetAccess(if index == 0 { Access::FullAccess } else if index == 1 { Access::Auto } else { Access::Manual })); },
             .ResponseLanguage => { return Some(config("response_language", response_language_code(index).bytes())); },
             .ActiveMessages => { return Some(config_bool("steer_active", index == 0)); },
-            .LaneStrategy(lane) => { return Some(.SetAccountStrategy(StrategyChange { lane: lane, strategy: index })); },
+            .LaneStrategy(lane) => { return Some(.SetAccountStrategy(StrategyChange { lane, strategy: index })); },
             .Streaming => { return Some(config("response_streaming", if on { "token" } else { "paragraph" })); },
             .EditDiffs => { return Some(config("diff_expansion", if index == 0 { "expanded" } else if index == 1 { "collapsed" } else { "until_next_action" })); },
             .ToolDetails => { return Some(config_bool("auto_expand_tools", on)); },
@@ -2205,7 +2205,7 @@ impl SettingsScreen {
         typed := &self.lane_names[lane];
         // Renewing, or a first login, needs no name; another one does.
         account := if !add { u8[] } else if subscriptions(view) > 0 { named(view, typed) } else { typed.trim().copy() };
-        Some(.ConnectAccount(Connect { lane: lane, account: account }))
+        Some(.ConnectAccount(Connect { lane, account }))
     }
 
     // The action a lane row performs, if it acts on a login rather than a field.
@@ -2353,7 +2353,7 @@ impl SettingsScreen {
                 key := self.editor.login_key.trim().copy();
                 self.editor.login_name.clear();
                 self.editor.login_key.clear();
-                out.push(.AddCustomKey(CustomKey { provider: self.editor.original.copy(), account: account, key: key }));
+                out.push(.AddCustomKey(CustomKey { provider: self.editor.original.copy(), account, key }));
                 return true;
             },
             .ProviderClearAuth => {
@@ -2722,7 +2722,7 @@ impl SettingsScreen {
                 account := named(&self.values.lanes[k.lane], &self.lane_names[k.lane]);
                 self.lane_names[k.lane].clear();
                 self.error.clear();
-                out.push(.AddKeyAccount(KeyLogin { lane: k.lane, kind: k.kind, account: account, key: value }));
+                out.push(.AddKeyAccount(KeyLogin { lane: k.lane, kind: k.kind, account, key: value }));
             },
             .LaneAccount(at) => {
                 if (at.lane >= self.values.lanes.len()) || (at.index >= self.values.lanes[at.lane].accounts.len()) {
@@ -2739,7 +2739,7 @@ impl SettingsScreen {
                     return;
                 }
                 self.error.clear();
-                out.push(.AddKeyAccount(KeyLogin { lane: at.lane, kind: kind, account: name, key: value }));
+                out.push(.AddKeyAccount(KeyLogin { lane: at.lane, kind, account: name, key: value }));
             },
             .LaneName(lane) => {
                 if (value.len() != 0) && !valid_login_name(&value) {
@@ -3290,7 +3290,7 @@ impl SettingsScreen {
     }
 
     fn push_hit(&mut self, x: u16, y: u16, w: u16, target: Target) {
-        self.hits.push(Hit { rect: tui_state::Rect { x: x, y: y, w: w, h: 1 }, target: target });
+        self.hits.push(Hit { rect: tui_state::Rect { x: x, y: y, w: w, h: 1 }, target });
     }
 
     fn render_control(&mut self, grid: &mut tui_term::CellGrid, r: &SettingRow, index: u64, y: u16, left: u16, right: u16, editing: bool, hovered: &(Target?)) -> tui_term::CursorState? {

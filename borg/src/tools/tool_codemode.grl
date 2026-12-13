@@ -328,7 +328,7 @@ fn encode_frame(v: &json::Value) -> u8[] {
 impl CodeWorker {
     pub fn new(config: WorkerConfig) -> CodeWorker {
         CodeWorker {
-            config: config,
+            config,
             proc: ffi_sys::BorgProc {
                 id: ffi_sys::BorgProcId { pid: 0, start_ticks: 0, boot_hash: 0 },
                 pgid: -1,
@@ -590,9 +590,9 @@ impl CodeWorker {
             out.error_type = "WorkerCrashed".to_string();
             out.worker_killed = true;
             out.namespace_reset = true;
-            return EvalRun { id: id, started_ms: started, limit_ms: limit, deadline_ms: started, cancel_sent: false, done: true, outcome: out, pending_exec: PendingHostExec[], live_output: u8[] };
+            return EvalRun { id, started_ms: started, limit_ms: limit, deadline_ms: started, cancel_sent: false, done: true, outcome: out, pending_exec: PendingHostExec[], live_output: u8[] };
         }
-        EvalRun { id: id, started_ms: started, limit_ms: limit, deadline_ms: started + limit, cancel_sent: false, done: false, outcome: out, pending_exec: PendingHostExec[], live_output: u8[] }
+        EvalRun { id, started_ms: started, limit_ms: limit, deadline_ms: started + limit, cancel_sent: false, done: false, outcome: out, pending_exec: PendingHostExec[], live_output: u8[] }
     }
 
     fn send_host_reply(&mut self, call_id: string, reply: HostReply, op: &[u8]) {
@@ -1000,7 +1000,7 @@ impl CodeWorker {
                 spawned: (ffi_sys::BorgProc, u64, u64) => {
                     started := tool_builtins::now_ms();
                     run.pending_exec.push(PendingHostExec {
-                        call_id: call_id,
+                        call_id,
                         proc: spawned.0,
                         started_ms: started,
                         deadline_ms: started + spawned.1,

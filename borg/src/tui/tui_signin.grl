@@ -124,7 +124,7 @@ struct Row {
 }
 
 fn row(text: &[u8], style: tui_term::Style) -> Row {
-    Row { text: text.copy(), style: style }
+    Row { text: text.copy(), style }
 }
 
 impl SignIn {

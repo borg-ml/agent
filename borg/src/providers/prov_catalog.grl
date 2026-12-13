@@ -242,12 +242,12 @@ pub fn parse_openrouter_models(body: &[u8]) -> ModelEntry[] {
         (efforts, mandatory) := parse_reasoning(model);
         img := parse_image_support(model);
         entries.push(ModelEntry {
-            id: id,
+            id,
             provider: "openrouter".to_string(),
-            label: label,
+            label,
             detail: join_detail(ctx, desc.bytes()),
             context_window: ctx,
-            efforts: efforts,
+            efforts,
             reasoning_mandatory: mandatory,
             supports_images: img,
             recommended_api: "chat-completions".to_string(),
@@ -304,12 +304,12 @@ pub fn parse_vercel_models(body: &[u8]) -> ModelEntry[] {
         desc := prov_types::text_of(model, "description");
         (efforts, mandatory) := parse_reasoning(model);
         entries.push(ModelEntry {
-            id: id,
+            id,
             provider: "vercel".to_string(),
-            label: label,
+            label,
             detail: join_detail(ctx, desc.bytes()),
             context_window: ctx,
-            efforts: efforts,
+            efforts,
             reasoning_mandatory: mandatory,
             supports_images: -1,
             recommended_api: "chat-completions".to_string(),
@@ -429,15 +429,15 @@ pub fn parse_opencode_models(body: &[u8], go: bool) -> ModelEntry[] {
         entries.push(ModelEntry {
             id: f"{prefix}{raw_id}",
             provider: provider.to_string(),
-            label: label,
-            detail: detail,
+            label,
+            detail,
             context_window: ctx,
-            efforts: efforts,
+            efforts,
             reasoning_mandatory: mandatory,
             supports_images: img,
             recommended_api: if rec_api.len() > 0 { rec_api } else { "chat-completions".to_string() },
             api_base_url: base_url,
-            free: free
+            free
         });
     }
     sort_and_dedup(&mut entries);
@@ -539,10 +539,10 @@ pub fn parse_mistral_vibe_catalog(body: &[u8]) -> ModelEntry[] {
             entries.push(ModelEntry {
                 id: full_id,
                 provider: "mistral-vibe".to_string(),
-                label: label,
+                label,
                 detail: join_detail(ctx, desc.bytes()),
                 context_window: ctx,
-                efforts: efforts,
+                efforts,
                 reasoning_mandatory: false,
                 supports_images: img,
                 recommended_api: "chat-completions".to_string(),
@@ -607,9 +607,9 @@ fn entry_from_json(v: &json::Value) -> ModelEntry? {
         }
     }
     Some(ModelEntry {
-        id: id,
-        provider: provider,
-        label: label,
+        id,
+        provider,
+        label,
         detail: prov_types::text_of(v, "detail"),
         context_window: prov_types::uint_of(v, "context_window") ?? 0,
         efforts: parse_string_list(v, b"supported_efforts"),
@@ -768,12 +768,12 @@ pub fn parse_codex_models(body: &[u8]) -> ModelEntry[] {
             }
         }
         entries.push(ModelEntry {
-            id: id,
+            id,
             provider: "openai".to_string(),
-            label: label,
+            label,
             detail: join_detail(ctx, prov_types::text_of(m, "description").bytes()),
             context_window: ctx,
-            efforts: efforts,
+            efforts,
             reasoning_mandatory: false,
             supports_images: img,
             recommended_api: "responses".to_string(),

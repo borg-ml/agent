@@ -49,10 +49,10 @@ pub struct SelectionRowRange {
 
 impl SelectionRowRange {
     pub fn transcript_entry(entry: u64, start: u64, end: u64) -> SelectionRowRange {
-        SelectionRowRange { entry: entry, start: start, end: end, body_start: 0, uses_logical_offsets: true }
+        SelectionRowRange { entry, start, end, body_start: 0, uses_logical_offsets: true }
     }
     pub fn nested_entry(entry: u64, start: u64, end: u64, body_start: u64) -> SelectionRowRange {
-        SelectionRowRange { entry: entry, start: start, end: end, body_start: body_start, uses_logical_offsets: false }
+        SelectionRowRange { entry, start, end, body_start, uses_logical_offsets: false }
     }
     pub fn body_end(&self) -> u64 {
         self.body_start + (self.end - self.end.min(self.start))
@@ -85,7 +85,7 @@ pub struct ResolvedSelection {
 
 impl TextSelection {
     pub fn begin(point: SelectionPoint, click_count: u8) -> TextSelection {
-        TextSelection { anchor: point, focus: point, active_drag: true, click_count: click_count }
+        TextSelection { anchor: point, focus: point, active_drag: true, click_count }
     }
     pub fn is_empty(&self) -> bool {
         self.anchor == self.focus
@@ -325,7 +325,7 @@ fn code_gutter(line: &tui_markdown::StyledLine) -> Gutter? {
         return None;
     }
     w := width(&text);
-    Some(Gutter { margin: margin, text: text, width: w })
+    Some(Gutter { margin, text, width: w })
 }
 
 fn all_spaces(s: &[u8]) -> bool {
@@ -474,7 +474,7 @@ pub fn selection_line_ranges(line: &tui_markdown::StyledLine) -> ColRange[] {
     start := prefix + selection_content_start(suffix);
     end := prefix + selection_content_end(suffix);
     if start < end {
-        out.push(ColRange { start: start, end: end });
+        out.push(ColRange { start, end });
     }
     out
 }
@@ -558,7 +558,7 @@ pub fn diff_selection_ranges(line: &tui_markdown::StyledLine) -> ColRange[]? {
         mut out := ColRange[];
         end := trimmed_cell_end(&rendered, start, line_width);
         if start < end {
-            out.push(ColRange { start: start, end: end });
+            out.push(ColRange { start, end });
         }
         return Some(out);
     }
@@ -606,7 +606,7 @@ pub fn diff_selection_ranges(line: &tui_markdown::StyledLine) -> ColRange[]? {
         }
         end := trimmed_cell_end(&rendered, start, pane_end);
         if start < end {
-            out.push(ColRange { start: start, end: end });
+            out.push(ColRange { start, end });
         }
     }
     Some(out)
@@ -1035,12 +1035,12 @@ fn resolve_logical(point: SelectionPoint, ranges: &SelectionRowRange[], lines: &
     for row in range.start..range.end {
         sep := row_separator(lines, row, range.start);
         if remaining < sep {
-            return Some(TranscriptPoint { row: row, column: selection_column_for_offset(&lines[row], 0) });
+            return Some(TranscriptPoint { row, column: selection_column_for_offset(&lines[row], 0) });
         }
         remaining -= sep;
         w := selection_line_selectable_width(&lines[row]);
         if remaining < w {
-            return Some(TranscriptPoint { row: row, column: selection_column_for_offset(&lines[row], remaining) });
+            return Some(TranscriptPoint { row, column: selection_column_for_offset(&lines[row], remaining) });
         }
         remaining -= w;
     }
@@ -1064,7 +1064,7 @@ pub fn resolve_selection_point(point: SelectionPoint, ranges: &SelectionRowRange
             if point.body_row > range.body_start {
                 row = (range.start + (point.body_row - range.body_start)).min(last);
             }
-            return Some(TranscriptPoint { row: row, column: point.column });
+            return Some(TranscriptPoint { row, column: point.column });
         },
         None => {}
     }
@@ -1089,7 +1089,7 @@ pub fn selection_point_for_row(ranges: &SelectionRowRange[], lines: &tui_markdow
     for i in ranges.len() {
         r := ranges[i];
         if (row >= r.start) && (row < r.end) {
-            mut p := SelectionPoint { entry: r.entry, offset: 0, body_row: r.body_start + (row - r.start), column: column, uses_logical_offsets: false };
+            mut p := SelectionPoint { entry: r.entry, offset: 0, body_row: r.body_start + (row - r.start), column, uses_logical_offsets: false };
             if r.uses_logical_offsets {
                 p.offset = logical_offset_for(lines, r, row, column);
                 p.uses_logical_offsets = true;
@@ -1114,7 +1114,7 @@ pub fn selection_point_for_row(ranges: &SelectionRowRange[], lines: &tui_markdow
         }
         return p;
     }
-    SelectionPoint { entry: 0, offset: 0, body_row: row, column: column, uses_logical_offsets: false }
+    SelectionPoint { entry: 0, offset: 0, body_row: row, column, uses_logical_offsets: false }
 }
 
 // The endpoint under a pointer at terminal cell (`pointer_x`, `pointer_y`), clamped into the
@@ -1716,7 +1716,7 @@ impl PasteChips {
         text := normalize_newlines(raw);
         self.texts += 1;
         label := paste_chip_label(self.texts, count_lines(&text));
-        self.chips.push(PasteChip { label: label.copy(), text: text, image_path: u8[], is_image: false });
+        self.chips.push(PasteChip { label: label.copy(), text, image_path: u8[], is_image: false });
         label
     }
     pub fn add_image(&mut self, path: &[u8]) -> u8[] {
@@ -1966,7 +1966,7 @@ pub fn load_draft_bundle(dir: &[u8], key: &[u8]) -> DraftBundle? {
         if at + dlen > data.len() {
             return None;
         }
-        attachments.push(DraftAttachment { kind: kind, number: number, data: data[at..at + dlen].copy() });
+        attachments.push(DraftAttachment { kind, number, data: data[at..at + dlen].copy() });
         at += dlen;
     }
     mk_n := (read_u32_le(&data, &mut at) ?? return None).u64();
@@ -1979,13 +1979,13 @@ pub fn load_draft_bundle(dir: &[u8], key: &[u8]) -> DraftBundle? {
         end := (read_u32_le(&data, &mut at) ?? return None).u64();
         att_idx := (read_u32_le(&data, &mut at) ?? return None).u64();
         if (start <= end) && (end <= text.len()) && (att_idx < attachments.len()) {
-            markers.push(DraftMarker { start: start, end: end, attachment: att_idx });
+            markers.push(DraftMarker { start, end, attachment: att_idx });
         }
     }
     return Some(DraftBundle {
-        text: text,
-        attachments: attachments,
-        markers: markers,
+        text,
+        attachments,
+        markers,
         next_image: next_image.max(1),
         next_paste: next_paste.max(1)
     });

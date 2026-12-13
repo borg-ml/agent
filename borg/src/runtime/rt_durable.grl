@@ -143,7 +143,7 @@ fn records(buf: &[u8]) -> BorgError!Span[] {
         if end > buf.len() {
             return corrupt("record length");
         }
-        out.push(Span { start: start, end: end });
+        out.push(Span { start, end });
         pos = end;
     }
     out
@@ -157,7 +157,7 @@ struct Cursor<a> {
 
 impl<a> Cursor<a> {
     fn new(buf: &a [u8]) -> Cursor<a> {
-        Cursor { buf: buf, pos: 0, bad: false }
+        Cursor { buf, pos: 0, bad: false }
     }
 
     fn fits(&mut self, n: u64) -> bool {
@@ -353,14 +353,14 @@ fn parse_session_record(rec: &[u8]) -> BorgError!SessionInfo {
     SessionInfo {
         session: parse_session(&sid)?,
         parent: parent_id,
-        team_path: team_path,
-        cwd: cwd,
-        provider: provider,
-        model: model,
-        phase: phase,
+        team_path,
+        cwd,
+        provider,
+        model,
+        phase,
         head_seq: Seq(head),
         catalog_seq: catalog,
-        title: title,
+        title,
         title_frozen: frozen != 0,
         created_ms: created,
         updated_ms: updated,
@@ -380,7 +380,7 @@ fn parse_event(rec: &[u8]) -> BorgError!Event {
     if !c.done() {
         return corrupt("EVENT");
     }
-    Event { seq: Seq(seq), kind: kind, created_ms: created, turn: turn, payload: payload }
+    Event { seq: Seq(seq), kind, created_ms: created, turn, payload }
 }
 
 fn parse_device(rec: &[u8]) -> BorgError!Device {
@@ -417,8 +417,8 @@ fn parse_hit(rec: &[u8]) -> BorgError!SearchHit {
     SearchHit {
         session: parse_session(&sid)?,
         seq: Seq(seq),
-        kind: kind,
-        snippet: snippet,
+        kind,
+        snippet,
     }
 }
 
@@ -437,8 +437,8 @@ fn parse_undo(rec: &[u8]) -> BorgError!UndoRecord {
         checkpoint_id: id,
         turn: t,
         journal_seq: Seq(journal),
-        active: active,
-        manifest: manifest,
+        active,
+        manifest,
     }
 }
 
@@ -762,7 +762,7 @@ impl DurableStore {
             }
             mut bytes := u8[];
             bytes.append(buf[0..len.val]);
-            return Snapshot { seq: Seq(seq.val), bytes: bytes };
+            return Snapshot { seq: Seq(seq.val), bytes };
         }
     }
 
@@ -1415,7 +1415,7 @@ pub fn process_identity(pid: i32) -> ProcessIdentity? {
     }
     Some(
         ProcessIdentity {
-            pid: pid,
+            pid,
             start_ticks: ticks.val,
             boot_id: ffi_store::until_nul(&boot.id).text(),
         }
@@ -1495,7 +1495,7 @@ pub fn effect_log_intent(
     EffectHandle {
         effect_id: effect_id.to_string(),
         session: SessionId { uuid: session.uuid },
-        turn: turn,
+        turn,
         tool_name: tool_name.to_string(),
         state: EffectState::IntentLogged(
             EffectKey { seq: Seq(res.seq), idempotent: replay_class.idempotent() }
@@ -1653,7 +1653,7 @@ fn recover_one(rec: &[u8]) -> BorgError!RecoveredEffect {
         mut proc: ProcId? = None;
         if pid > 0 {
             proc = Some(ProcId(pid.u32()));
-            recorded = Some(ProcessIdentity { pid: pid, start_ticks: ticks, boot_id: boot });
+            recorded = Some(ProcessIdentity { pid, start_ticks: ticks, boot_id: boot });
         }
         fsm = EffectState::Executing(
             borg_state_machines::EffectRun {
@@ -1707,8 +1707,8 @@ fn recover_one(rec: &[u8]) -> BorgError!RecoveredEffect {
             duplicate: false,
             child: recorded,
         },
-        action: action,
-        live: live,
+        action,
+        live,
         store_alive: alive,
         pre_snapshot: pre,
     }
@@ -1797,7 +1797,7 @@ impl DurableLease {
         ttl := ttl_ms.i64();
         match HeldLease::acquire(key, LeaseToken(token.val), fence, expires.val.i64() - ttl, ttl) {
             held: HeldLease => {
-                return DurableLease { owner: owner.to_string(), ttl_ms: ttl_ms, held: held };
+                return DurableLease { owner: owner.to_string(), ttl_ms, held };
             },
             e: TransitionError => {
                 return transition_error(&e);
@@ -1828,7 +1828,7 @@ impl DurableLease {
         ttl := self.ttl_ms.i64();
         match self.held.renew(token, expires.val.i64() - ttl, ttl) {
             held: HeldLease => {
-                return DurableLease { owner: self.owner, ttl_ms: self.ttl_ms, held: held };
+                return DurableLease { owner: self.owner, ttl_ms: self.ttl_ms, held };
             },
             e: TransitionError => {
                 return transition_error(&e);

@@ -437,7 +437,7 @@ pub fn encode(data: &[u8]) -> QrCode? {
         }
     }
     size := ver * 4 + 17;
-    mut g := Grid { size: size, dark: u8[0; size * size], function: u8[0; size * size] };
+    mut g := Grid { size, dark: u8[0; size * size], function: u8[0; size * size] };
     g.function_patterns(ver);
     g.place(&interleave(&codewords(data, ver), ver));
     mut best: u64 = 0;
@@ -454,7 +454,7 @@ pub fn encode(data: &[u8]) -> QrCode? {
     }
     g.apply_mask(best);
     g.format(best);
-    Some(QrCode { version: ver, size: size, mask: best, dark: g.dark })
+    Some(QrCode { version: ver, size, mask: best, dark: g.dark })
 }
 
 // Dense1x2 rows: two modules per cell, dark modules as the glyph, so draw them dark on light.

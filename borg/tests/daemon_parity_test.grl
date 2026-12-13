@@ -495,7 +495,7 @@ fn ctl_open(root: &str, d: &mut rt_daemon::Daemon) -> Ctl {
     }
     keys := net_tunnel::ClientKeys { suite: ffi_crypto::BORG_SUITE_STANDARD, identity: h.val, psk: fs::read(f"{root}/cfg/psk".bytes()) ?? u8[], server_public: fs::read(f"{root}/cfg/host.pub".bytes()) ?? u8[], host_id: u8[], root_sha256: u8[] };
     c := net_tunnel::TunnelClient::connect(f"127.0.0.1:{d.direct_port()}".bytes(), cctx, b"127.0.0.1", &keys, 3000)!;
-    mut ctl := Ctl { c: c, identity: h.val, cctx: cctx, welcomed: false };
+    mut ctl := Ctl { c, identity: h.val, cctx, welcomed: false };
     mut deadline := now() + 10000;
     while !ctl.c.link.tunnel.established() && !ctl.c.link.closed && (now() < deadline) {
         ctl.c.step();

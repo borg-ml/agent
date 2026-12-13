@@ -57,7 +57,7 @@ pub struct ClientEvent {
 
 impl ClientEvent {
     pub fn new(type: u32) -> ClientEvent {
-        ClientEvent { type: type, state: 0, prev_state: 0, status: 0, kind: 0, risk: 0, ack_status: 0, route: 0, link_gen: 0, seq: 0, block_id: 0, turn_id: 0, session_id: u8[], approval_id: u8[], cmd_id: u8[], result_id: u8[], capnp: u8[] }
+        ClientEvent { type, state: 0, prev_state: 0, status: 0, kind: 0, risk: 0, ack_status: 0, route: 0, link_gen: 0, seq: 0, block_id: 0, turn_id: 0, session_id: u8[], approval_id: u8[], cmd_id: u8[], result_id: u8[], capnp: u8[] }
     }
 }
 
@@ -2330,7 +2330,7 @@ impl AppController {
             self.notice("could not encode the command", true);
             return false;
         }
-        self.outbox.push(Outgoing { kind: kind_u64(kind).u32(), cmd_id: cmd_id, capnp: bytes });
+        self.outbox.push(Outgoing { kind: kind_u64(kind).u32(), cmd_id, capnp: bytes });
         self.model.header.outbox = self.outbox.len();
         self.state.dirty.mark(tui_state::DIRTY_STATUS);
         true
@@ -2510,11 +2510,11 @@ impl AppController {
         self.pending_uploads.push(PendingUploadPrompt {
             session_id: self.session_id.copy(),
             text: body,
-            queue: queue,
+            queue,
             steer: steer_now,
             blob_ids: blobs,
             finish_cmds: finishes,
-            waiting_session: waiting_session
+            waiting_session
         });
         if !self.turn_active() {
             self.set_turn(0, tui_widgets::TURN_QUEUED);
@@ -3511,7 +3511,7 @@ impl AppController {
         argv := u8[][ "git".bytes().copy(), "-C".bytes().copy(), cwd.copy(), "push".bytes().copy() ];
         match spawn_bg_cmd(&argv, &cwd) {
             Some(proc) => {
-                self.git_jobs.push(GitJob { kind: GIT_JOB_PUSH, cwd: cwd.copy(), proc: proc, out: u8[], err: u8[], started_ms: self.now_ms, stage: 0, subject: u8[] });
+                self.git_jobs.push(GitJob { kind: GIT_JOB_PUSH, cwd: cwd.copy(), proc, out: u8[], err: u8[], started_ms: self.now_ms, stage: 0, subject: u8[] });
                 self.sync_git_flags();
                 self.notice("Pushing…", false);
             },
@@ -3532,7 +3532,7 @@ impl AppController {
         argv := u8[][ "git".bytes().copy(), "-C".bytes().copy(), cwd.copy(), "pull".bytes().copy() ];
         match spawn_bg_cmd(&argv, &cwd) {
             Some(proc) => {
-                self.git_jobs.push(GitJob { kind: GIT_JOB_PULL, cwd: cwd.copy(), proc: proc, out: u8[], err: u8[], started_ms: self.now_ms, stage: 0, subject: u8[] });
+                self.git_jobs.push(GitJob { kind: GIT_JOB_PULL, cwd: cwd.copy(), proc, out: u8[], err: u8[], started_ms: self.now_ms, stage: 0, subject: u8[] });
                 self.sync_git_flags();
                 self.notice("Pulling…", false);
             },
@@ -3553,7 +3553,7 @@ impl AppController {
         argv := u8[][ "git".bytes().copy(), "-C".bytes().copy(), cwd.copy(), "add".bytes().copy(), "-A".bytes().copy() ];
         match spawn_bg_cmd(&argv, &cwd) {
             Some(proc) => {
-                self.git_jobs.push(GitJob { kind: GIT_JOB_COMMIT, cwd: cwd.copy(), proc: proc, out: u8[], err: u8[], started_ms: self.now_ms, stage: 1, subject: u8[] });
+                self.git_jobs.push(GitJob { kind: GIT_JOB_COMMIT, cwd: cwd.copy(), proc, out: u8[], err: u8[], started_ms: self.now_ms, stage: 1, subject: u8[] });
                 self.sync_git_flags();
                 self.notice("Committing and pushing…", false);
             },
@@ -7355,7 +7355,7 @@ impl AppController {
         ];
         match spawn_bg_cmd(&argv, &cwd) {
             Some(proc) => {
-                self.git_jobs.push(GitJob { kind: GIT_JOB_STATUS, cwd: cwd.copy(), proc: proc, out: u8[], err: u8[], started_ms: now_ms, stage: 0, subject: u8[] });
+                self.git_jobs.push(GitJob { kind: GIT_JOB_STATUS, cwd: cwd.copy(), proc, out: u8[], err: u8[], started_ms: now_ms, stage: 0, subject: u8[] });
             },
             None => {}
         }
@@ -8882,8 +8882,8 @@ impl AppController {
                         kitty_id: 0,
                         px_w: 0,
                         px_h: 0,
-                        fit: fit,
-                        esc: esc
+                        fit,
+                        esc
                     });
                     idx = Some(self.img_cache.len() - 1);
                 }
@@ -9826,7 +9826,7 @@ impl AppController {
             unsafe {
                 bytes = b.block.to_vec<u8>(b.block_len);
             }
-            all.push(CachedBlock { block_id: b.block_id, bytes: bytes, created_ms: b.created_ms });
+            all.push(CachedBlock { block_id: b.block_id, bytes, created_ms: b.created_ms });
         }
         self.hydrate_cached_blocks(all)
     }
@@ -10894,13 +10894,13 @@ pub fn parse_connect_target(raw: &[u8], default_sock: &[u8], host_id_hex: &[u8])
         }
     }
     return Some(ConnectTarget {
-        kind: kind,
-        tls: tls,
+        kind,
+        tls,
         socket_path: u8[],
-        addr: addr,
-        sni: sni,
-        authority: authority,
-        ws_path: ws_path
+        addr,
+        sni,
+        authority,
+        ws_path
     });
 }
 
@@ -11053,8 +11053,8 @@ impl Link {
             }
         }
         return Link {
-            client: client,
-            target: target,
+            client,
+            target,
             tls_ctx: ctx,
             tls_error: tls_err,
             has_conn: false,

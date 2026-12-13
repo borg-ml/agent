@@ -138,7 +138,7 @@ struct Reader {
 
 impl Reader {
     fn fail(&self, fault: TomlFault) -> TomlError {
-        TomlError { fault: fault, offset: self.pos }
+        TomlError { fault, offset: self.pos }
     }
 
     fn peek(&self) -> u8? {
@@ -440,7 +440,7 @@ impl Reader {
             if conflicts(&flats, &path, false) {
                 return TomlError { fault: .DuplicateKey, offset: at };
             }
-            flats.push(Flat { path: path, value: v, header: false });
+            flats.push(Flat { path, value: v, header: false });
             self.skip_spaces();
             c := self.peek() ?? return self.fail(.UnexpectedEnd);
             if c == 125 {
@@ -555,7 +555,7 @@ pub fn parse_toml(text: &str) -> TomlError!Toml {
         if conflicts(&flats, &path, false) {
             return TomlError { fault: .DuplicateKey, offset: at };
         }
-        flats.push(Flat { path: path, value: v, header: false });
+        flats.push(Flat { path, value: v, header: false });
     }
     assemble(&flats, &[])
 }
@@ -934,7 +934,7 @@ impl BorgConfig {
         scout_model := text_value(root, "scout", "model")? ?? "".to_string();
 
         return BorgConfig {
-            capabilities: capabilities,
+            capabilities,
             prompt_append: text_value(root, "prompt", "append")? ?? "".to_string(),
             updates: UpdateConfig {
                 auto_install: flag(root, "updates", "auto_install", d.updates.auto_install)?,
@@ -1337,7 +1337,7 @@ impl Preferences {
             assistant_label: text_or(root, "", "assistant_label", "borg")?,
             ui_language: language(root, "ui_language", true)?,
             cursor: choice(root, "", "cursor", &["underline", "bar", "block"], d.cursor)?,
-            icons: icons,
+            icons,
             animations: flag(root, "", "animations", d.animations)?,
             refresh_fps: bounded(root, "refresh_fps", d.refresh_fps, 1, 1000)?,
             streaming_refresh_fps: bounded(root, "streaming_refresh_fps", d.streaming_refresh_fps, 1, 1000)?,
@@ -1668,8 +1668,8 @@ fn custom_model(node: &Toml, base: &str) -> borg_types::BorgError!CustomModel {
         name = owned(id.bytes());
     }
     return CustomModel {
-        id: id,
-        name: name,
+        id,
+        name,
         context_window: count(node, "", "context_window", 0)?,
         max_output: count(node, "", "max_output", 0)?,
         thinking: flag(node, "", "thinking", false)?
@@ -1725,12 +1725,12 @@ fn custom_provider(id: &str, node: &Toml) -> borg_types::BorgError!CustomProvide
     }
     return CustomProvider {
         id: id.to_string(),
-        name: name,
-        base_url: base_url,
+        name,
+        base_url,
         api_format: format,
-        keys: keys,
+        keys,
         active_key: text_value(node, "", "active_key")? ?? "".to_string(),
-        models: models
+        models
     };
 }
 
@@ -2061,7 +2061,7 @@ struct SettingWrite {
 }
 
 fn put(out: &mut SettingWrite[], path: &str, value: Toml) {
-    out.push(SettingWrite { path: dotted(path), value: value, remove: false });
+    out.push(SettingWrite { path: dotted(path), value, remove: false });
 }
 
 fn drop_key(out: &mut SettingWrite[], path: &str) {

@@ -641,13 +641,13 @@ pub fn parse_export_args(raw_args: &[u8], base_opts: &ExportOptions) -> ParsedEx
         }
     }
     if copy_flag {
-        return ParsedExportCmd { mode: .CopyClipboard, options: opts, path: path, error: u8[] };
+        return ParsedExportCmd { mode: .CopyClipboard, options: opts, path, error: u8[] };
     }
     if editor_flag {
-        return ParsedExportCmd { mode: .OpenEditor, options: opts, path: path, error: u8[] };
+        return ParsedExportCmd { mode: .OpenEditor, options: opts, path, error: u8[] };
     }
     if path.len() > 0 {
-        return ParsedExportCmd { mode: .SaveFile, options: opts, path: path, error: u8[] };
+        return ParsedExportCmd { mode: .SaveFile, options: opts, path, error: u8[] };
     }
     // Flags-only (e.g. `/export --json --sanitize`): open modal pre-populated with those options.
     ParsedExportCmd { mode: .OpenModal, options: opts, path: u8[], error: u8[] }
@@ -1220,7 +1220,7 @@ pub fn format_markdown(entries: &[tui_render::RenderEntry], meta: &ExportSession
 
     lines := count_lines(&out);
     bytes := out.len();
-    ExportResult { content: out, lines: lines, bytes: bytes }
+    ExportResult { content: out, lines, bytes }
 }
 
 // ---- JSON formatting ----
@@ -1377,7 +1377,7 @@ pub fn format_json(entries: &[tui_render::RenderEntry], meta: &ExportSessionMeta
     out.push(10);
     lines := count_lines(&out);
     bytes := out.len();
-    ExportResult { content: out, lines: lines, bytes: bytes }
+    ExportResult { content: out, lines, bytes }
 }
 
 pub fn format_transcript(entries: &[tui_render::RenderEntry], meta: &ExportSessionMeta, opts: &ExportOptions, home_dir: &[u8]) -> ExportResult {

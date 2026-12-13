@@ -894,7 +894,7 @@ fn ev_push(c: &mut Client, e_in: BorgClientEvent, capnp: &[u8]) {
     if capnp.len() > 0 {
         buf.append(capnp);
     }
-    c.ev.push(EvItem { e: e, buf: buf, gen: gen, credit: credit, lane: lane });
+    c.ev.push(EvItem { e, buf, gen, credit, lane });
 }
 
 fn ev_compact_if_needed(c: &mut Client) {
@@ -1026,7 +1026,7 @@ fn lane_push(c: &mut Client, kind: u8, p: &[u8], bypass_cap: bool) -> i32 {
         stored.append(p);
     }
     slen := stored.len();
-    c.lanes[lane_u64].items.push(Msg { kind: kind, flags: flags, data: stored });
+    c.lanes[lane_u64].items.push(Msg { kind, flags, data: stored });
     c.lanes[lane_u64].bytes += slen;
     BORG_CLIENT_OK
 }
@@ -2461,7 +2461,7 @@ fn db_read_user_version(db: u64) -> VerOut {
     if ver < 0 {
         return VerOut { rc: BORG_CLIENT_ERR_DB, ver: 0 };
     }
-    VerOut { rc: BORG_CLIENT_OK, ver: ver }
+    VerOut { rc: BORG_CLIENT_OK, ver }
 }
 
 fn db_open(c: &mut Client, path_addr: u64) -> i32 {
@@ -2793,13 +2793,13 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
     mut client := Client {
         self_id: self_out.val,
         server_id: srv_out.val,
-        psk: psk,
-        relay_host: relay_host,
+        psk,
+        relay_host,
         has_relay_host: has_relay,
         has_expected_pair: has_pair,
         expected_host_id: exp_host,
         expected_root_sha256: exp_sha,
-        suite: suite,
+        suite,
         platform: cfg.platform,
         render_caps: cfg.render_caps,
         client_version: version,
@@ -2812,13 +2812,13 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
         connect_timeout: def_u32(cfg.connect_timeout_ms, 10000),
         dpop_ttl: def_u32(cfg.dpop_ttl_ms, 600000),
         initial_credit: def_u32(cfg.initial_credit, 262144),
-        lane_cap: lane_cap,
+        lane_cap,
         snap_max: def_u32(cfg.max_snapshot_bytes, 67108864),
         db: 0,
         st: [0; 17],
         in_batch: false,
         memory_only: false,
-        owner_id: owner_id,
+        owner_id,
         ob_cursor: [0; 4],
         ob_has_owned: false,
         link: BORG_LINK_DISCONNECTED,
@@ -2829,7 +2829,7 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
         gen_live: false,
         gen: 0,
         now: 0,
-        rng: rng,
+        rng,
         deadline: 0,
         retry_at: 0,
         last_rx: 0,
@@ -2842,8 +2842,8 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
         ch: 0,
         pending: u8[],
         rx: u8[],
-        pt: pt,
-        scratch: scratch,
+        pt,
+        scratch,
         token: u8[],
         token_exp: 0,
         welcomed: false,
@@ -2852,7 +2852,7 @@ fn client_open(cfg: &BorgClientConfig, host_id_addr: u64, root_sha_addr: u64, ou
         window: 0,
         daemon_epoch: 0,
         resume_token: u8[],
-        lanes: lanes,
+        lanes,
         rx_credit: [0; 4],
         rx_consumed: [0; 4],
         rx_frames: [0; 4],

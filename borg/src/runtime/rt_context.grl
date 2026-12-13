@@ -252,14 +252,14 @@ pub struct ContextMessage {
 
 impl ContextMessage {
     pub fn text(role: ContextRole, text: &str) -> ContextMessage {
-        ContextMessage { role: role, parts: [ContextPart::Text(text.to_string())], seq: 0 }
+        ContextMessage { role, parts: [ContextPart::Text(text.to_string())], seq: 0 }
     }
     pub fn clone(&self) -> ContextMessage {
         mut parts := ContextPart[];
         for p in &self.parts {
             parts.push(p.clone());
         }
-        ContextMessage { role: self.role, parts: parts, seq: self.seq }
+        ContextMessage { role: self.role, parts, seq: self.seq }
     }
     pub fn encode(&self, e: &mut Enc) {
         e.u8(self.role.u8());
@@ -327,18 +327,18 @@ impl ContextMessage {
                 text := d.text()?;
                 signature := d.text()?;
                 encrypted := d.text()?;
-                parts.push(ContextPart::Thinking(ThinkingPart { text: text, signature: signature, encrypted_content: encrypted }));
+                parts.push(ContextPart::Thinking(ThinkingPart { text, signature, encrypted_content: encrypted }));
             } else if tag == 2 {
                 call_id := d.text()?;
                 tool_name := d.text()?;
                 args := d.text()?;
-                parts.push(ContextPart::ToolUse(ToolUsePart { call_id: call_id, tool_name: tool_name, args_json: args }));
+                parts.push(ContextPart::ToolUse(ToolUsePart { call_id, tool_name, args_json: args }));
             } else if tag == 3 {
                 call_id := d.text()?;
                 content := d.text()?;
                 is_error := d.u8()? != 0;
                 truncated := d.u8()? != 0;
-                parts.push(ContextPart::ToolOutput(ToolOutputPart { call_id: call_id, content: content, is_error: is_error, truncated: truncated }));
+                parts.push(ContextPart::ToolOutput(ToolOutputPart { call_id, content, is_error, truncated }));
             } else if tag == 4 {
                 sha := d.text()?;
                 media := d.text()?;
@@ -348,18 +348,18 @@ impl ContextMessage {
             } else if tag == 7 {
                 from := d.text()?;
                 to := d.text()?;
-                parts.push(ContextPart::Fallback(FallbackPart { from: from, to: to }));
+                parts.push(ContextPart::Fallback(FallbackPart { from, to }));
             } else if tag == 6 {
                 prov := d.text()?;
                 id := d.text()?;
                 content := d.text()?;
                 enc := d.text()?;
-                parts.push(ContextPart::ServerCompaction(ServerCompactionPart { provider: prov, id: id, content: content, encrypted_content: enc }));
+                parts.push(ContextPart::ServerCompaction(ServerCompactionPart { provider: prov, id, content, encrypted_content: enc }));
             } else {
                 return None;
             }
         }
-        ContextMessage { role: role, parts: parts, seq: seq }
+        ContextMessage { role, parts, seq }
     }
     pub fn to_bytes(&self) -> u8[] {
         mut e := Enc::new();
@@ -421,7 +421,7 @@ impl StaticPrefix {
             system_prompt: system_prompt.to_string(),
             tools: sorted,
             bytes: e.buf,
-            fingerprint: fingerprint
+            fingerprint
         }
     }
     pub fn bytes(&self) -> &[u8] {
@@ -530,7 +530,7 @@ pub struct PromptProjector {
 
 impl PromptProjector {
     pub fn new(prefix: StaticPrefix, max_tool_output_bytes: u64) -> PromptProjector {
-        PromptProjector { prefix: prefix, history: ContextMessage[], compacted_through_seq: 0, last_seq: 0, max_tool_output_bytes: max_tool_output_bytes }
+        PromptProjector { prefix, history: ContextMessage[], compacted_through_seq: 0, last_seq: 0, max_tool_output_bytes }
     }
 
     // Appends in memory, truncating oversized tool outputs first.
@@ -598,7 +598,7 @@ impl PromptProjector {
             return borg_types::BorgError::about(.Invalid, "compaction", "split separates a tool call from its output");
         }
         mut rest := ContextMessage[];
-        rest.push(ContextMessage { role: .CompactionSummary, parts: [ContextPart::Text(summary.to_string())], seq: seq });
+        rest.push(ContextMessage { role: .CompactionSummary, parts: [ContextPart::Text(summary.to_string())], seq });
         old := self.history.replace(ContextMessage[]);
         for i, m in old {
             if i >= dropped_count {
@@ -627,7 +627,7 @@ impl PromptProjector {
         seq := append_event(store, session_id, EV_CONTEXT_COMPACTION, &e.buf, true)?;
         self.apply_compaction(summary_text, dropped_count, compacted_through_seq, seq)?;
         self.save_snapshot(store, session_id)?;
-        CompactionCommit { event_seq: seq, dropped_count: dropped_count, before_tokens: before, after_tokens: self.total_tokens() }
+        CompactionCommit { event_seq: seq, dropped_count, before_tokens: before, after_tokens: self.total_tokens() }
     }
 
     // Applies a server-side compaction continuation item in place of `history[0..dropped_count]`.
@@ -639,7 +639,7 @@ impl PromptProjector {
             return borg_types::BorgError::about(.Invalid, "compaction", "split separates a tool call from its output");
         }
         mut rest := ContextMessage[];
-        rest.push(ContextMessage { role: .CompactionSummary, parts: [ContextPart::ServerCompaction(part)], seq: seq });
+        rest.push(ContextMessage { role: .CompactionSummary, parts: [ContextPart::ServerCompaction(part)], seq });
         old := self.history.replace(ContextMessage[]);
         for i, m in old {
             if i >= dropped_count {
@@ -669,7 +669,7 @@ impl PromptProjector {
         seq := append_event(store, session_id, EV_CONTEXT_SERVER_COMPACTION, &e.buf, true)?;
         self.apply_server_compaction(part, dropped_count, compacted_through_seq, seq)?;
         self.save_snapshot(store, session_id)?;
-        CompactionCommit { event_seq: seq, dropped_count: dropped_count, before_tokens: before, after_tokens: self.total_tokens() }
+        CompactionCommit { event_seq: seq, dropped_count, before_tokens: before, after_tokens: self.total_tokens() }
     }
 
     // Clears the contents of specific tool outputs by call id (durable micro-compaction replay).
@@ -808,7 +808,7 @@ impl PromptProjector {
         if !d.done() {
             return corrupt("context snapshot");
         }
-        PromptProjector { prefix: prefix, history: history, compacted_through_seq: compacted, last_seq: last, max_tool_output_bytes: max_tool_output_bytes }
+        PromptProjector { prefix, history, compacted_through_seq: compacted, last_seq: last, max_tool_output_bytes }
     }
 
     pub fn save_snapshot(&self, store: u64, session_id: &str) -> borg_types::BorgError!() {
@@ -878,7 +878,7 @@ impl PromptProjector {
                 content := d.text() ?? return corrupt("server compaction event");
                 enc := d.text() ?? return corrupt("server compaction event");
                 p.apply_server_compaction(
-                    ServerCompactionPart { provider: prov, id: id, content: content, encrypted_content: enc },
+                    ServerCompactionPart { provider: prov, id, content, encrypted_content: enc },
                     dropped,
                     through,
                     ev.seq
@@ -968,7 +968,7 @@ pub fn read_event_kinds(store: u64, session_id: &str, after_seq: u64, kinds: (u3
             _turn := d.bytes() ?? return corrupt("event record");
             payload := d.bytes() ?? return corrupt("event record");
             after = seq;
-            out.push(StoredEvent { seq: seq, kind: kind, created_ms: created, payload: payload });
+            out.push(StoredEvent { seq, kind, created_ms: created, payload });
         }
         if rc == ffi_store::BORG_OK || count.val == 0 {
             break;
@@ -997,7 +997,7 @@ pub struct TokenBudget {
 
 impl TokenBudget {
     pub fn new(cfg: &borg_config::CompactionConfig, context_window: u64, reserve_output: u64) -> TokenBudget {
-        TokenBudget { context_window: context_window, reserve_output: reserve_output, soft_pct: 80, hard_pct: 95, min_compact_tokens: cfg.idle_min_context_tokens }
+        TokenBudget { context_window, reserve_output, soft_pct: 80, hard_pct: 95, min_compact_tokens: cfg.idle_min_context_tokens }
     }
     // Scales compaction reserve (15%, capped at 120k) and verbatim tail (10%, capped at 64k)
     // to a model's actual context window, honoring any `[compaction.budgets."provider/model"]`
@@ -1223,7 +1223,7 @@ pub struct CompactionManager {
 
 impl CompactionManager {
     pub fn new(budget: TokenBudget, keep_recent_tokens: u64) -> CompactionManager {
-        CompactionManager { budget: budget, keep_recent_tokens: keep_recent_tokens, state: .Nominal }
+        CompactionManager { budget, keep_recent_tokens, state: .Nominal }
     }
     fn step(&mut self, ev: borg_state_machines::CompactionEvent) -> borg_types::BorgError!() {
         match self.state.next(&ev) {

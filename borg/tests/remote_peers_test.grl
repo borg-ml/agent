@@ -103,7 +103,7 @@ fn new_host() -> Host {
         ffi_crypto::borg_root_sign_cert(root.val, &server_pub, &mut cert, &mut cn);
         ffi_crypto::borg_psk_generate(psk.cptr_mut());
     }
-    return Host { identity: identity, root: root.val, root_pub: root_pub, cert: own(cert[..cn.val]), psk: psk, host_id: net_tunnel::identity_device_id(identity) };
+    return Host { identity, root: root.val, root_pub, cert: own(cert[..cn.val]), psk, host_id: net_tunnel::identity_device_id(identity) };
 }
 
 fn free_host(h: &Host) {
@@ -568,7 +568,7 @@ fn test_peers(t: &mut Tally) {
     clock := net_tunnel::now_ms();
     a := rt_peers::PeerManager::open(dir_a[..], ida, b"", clock)!;
     b := rt_peers::PeerManager::open(dir_b[..], hb.identity, b"", clock)!;
-    mut w := World { relay: relay, relay_up: true, port: port, host: hl, a: a, b: b, skew: 0, serving: true, admitted: rt_peers::PeerMessage[] };
+    mut w := World { relay, relay_up: true, port, host: hl, a, b, skew: 0, serving: true, admitted: rt_peers::PeerMessage[] };
     check(t, host_up(&mut w.relay, &mut w.host, w.now()), "peers: host B registered at the relay");
     mut b_local := rt_peers::Instance[inst(IB1, "alpha-worker", true, 0, 100, 0), inst(IB2, "exited-one", false, 0, 900, 50), inst(IB3, "ui-session", true, 1, 10, 0)];
     for i in &mut b_local {

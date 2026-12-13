@@ -120,7 +120,7 @@ pub fn ultrathink_ranges(text: &str) -> TextRange[] {
             if (c != closer(opener)) || ((opener == '\'') && wordlike(at(&chars, index + 1))) {
                 continue;
             }
-            quoted.push(TextRange { start: start, end: index + 1 });
+            quoted.push(TextRange { start, end: index + 1 });
             open = false;
         } else if opens(&chars, index) {
             open = true;

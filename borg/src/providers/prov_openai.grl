@@ -647,10 +647,10 @@ impl ResponsesStream {
             .push(
                 FunctionCall {
                     item_id: prov_types::text_of(item, "id"),
-                    call_id: call_id,
-                    name: name,
+                    call_id,
+                    name,
                     output_index: index,
-                    arguments: arguments,
+                    arguments,
                     done: false,
                 }
             );
@@ -888,9 +888,9 @@ pub fn chat_route(lane: ChatLane, base_url: &[u8], api_key: &[u8], efforts: stri
     mut route := ChatRoute {
         base_url: base_url.text(),
         api_key: api_key.text(),
-        lane: lane,
+        lane,
         reasoning: .None,
-        efforts: efforts,
+        efforts,
         default_effort: "".text(),
         variants: .Null,
     };
@@ -1538,7 +1538,7 @@ impl ChatStream {
                 .calls
                 .push(
                     ChatCall {
-                        index: index,
+                        index,
                         id: "".text(),
                         name: "".text(),
                         arguments: u8[],

@@ -761,7 +761,7 @@ fn load_host_keys(config_dir: &[u8]) -> DaemonError!HostKeys {
     }
     host_id := net_tunnel::identity_device_id(identity);
     write_mode(&path_join(config_dir, b"host_id"), &host_id, MODE_PUBLIC);
-    HostKeys { identity: identity, root: root, public: public, root_pub: root_pub, cert_sig: cert, host_id: host_id }
+    HostKeys { identity, root, public, root_pub, cert_sig: cert, host_id }
 }
 
 // ---- Paired devices ---------------------------------------------------------------------------
@@ -1095,10 +1095,10 @@ fn dummy_conn() -> net_tunnel::Conn {
 
 fn new_peer(id: u64, wire: Wire, conn: net_tunnel::Conn, chan: u64) -> Peer {
     Peer {
-        id: id,
-        wire: wire,
-        conn: conn,
-        chan: chan,
+        id,
+        wire,
+        conn,
+        chan,
         decided: wire != Wire::Local,
         json: false,
         rx: u8[],
@@ -1221,12 +1221,12 @@ struct QueuedPrompt {
 fn make_queued_prompt(text: string, blobs: string[], emit_blocks: bool, is_team: bool, team_msg_id: string, user_direct: bool, delivery: &[u8]) -> QueuedPrompt {
     QueuedPrompt {
         id: uuid_text(&new_uuid()),
-        text: text,
-        blobs: blobs,
-        emit_blocks: emit_blocks,
-        is_team: is_team,
-        team_msg_id: team_msg_id,
-        user_direct: user_direct,
+        text,
+        blobs,
+        emit_blocks,
+        is_team,
+        team_msg_id,
+        user_direct,
         delivery: delivery.text(),
         created_ms: wall_ms()
     }
@@ -1804,7 +1804,7 @@ fn parse_endpoint(url: &[u8]) -> Endpoint? {
     mut addr := host.copy();
     addr.push(58);
     push_dec(&mut addr, port);
-    Some(Endpoint { tls: tls, host: host, port: port, addr: addr })
+    Some(Endpoint { tls, host, port, addr })
 }
 
 fn new_relay_link() -> RelayLink {
@@ -1971,7 +1971,7 @@ fn load_file_config(cfg: &DaemonConfig) -> DaemonError!FileConfig {
             keys.push(prov_types::Header { name: b.name(), value: v });
         }
     }
-    FileConfig { borg: borg, provider: toml_text(&root, "", "provider"), provider_explicit: agent_provider, model: toml_text(&root, "", "model"), search_backend: toml_text(&root, "search", "backend"), search_keys: keys }
+    FileConfig { borg, provider: toml_text(&root, "", "provider"), provider_explicit: agent_provider, model: toml_text(&root, "", "model"), search_backend: toml_text(&root, "search", "backend"), search_keys: keys }
 }
 
 // ---- extensions --------------------------------------------------------------------------------
@@ -2695,11 +2695,11 @@ impl Daemon {
         epoch := read_epoch(&data);
         ctx_store := open_ctx_store(&path_join(&data, b"context"));
         mut d := Daemon {
-            cfg: cfg,
-            store: store,
-            ctx_store: ctx_store,
-            keys: keys,
-            epoch: epoch,
+            cfg,
+            store,
+            ctx_store,
+            keys,
+            epoch,
             lock_fd: lock.val,
             pid_path: u8[],
             listen_fd: -1,
@@ -2711,7 +2711,7 @@ impl Daemon {
             sessions: Session[],
             devices: KnownDevice[],
             pairings: PairWindow[],
-            verifier: verifier,
+            verifier,
             goals: rt_subagents::GoalPlanManager::new(ctx_store),
             prefix_tools: builtin_tool_schemas(),
             dict: tool_dictation::Dictation[],
@@ -2731,7 +2731,7 @@ impl Daemon {
             settings: fc.borg,
             search_backend: fc.search_backend,
             search_keys: fc.search_keys,
-            confirm_secret: confirm_secret,
+            confirm_secret,
             cua: tool_cua::CuaClient[],
             cua_display: tool_cua::Sidecar[],
             exts: ExtPackage[],
@@ -2742,7 +2742,7 @@ impl Daemon {
             bus: rt_subagents::TeamBus::new(ctx_store),
             watchers: rt_subagents::WatcherHub::new(),
             tool_results: DirectResult[],
-            login: login,
+            login,
             login_events: json::Value[],
             login_poll_ms: 0,
             login_lane: "".to_string(),
@@ -2777,7 +2777,7 @@ impl Daemon {
             awake: ffi_sys::BorgProc[],
             awake_mode: 0,
             awake_retry_ms: 0,
-            disk_full: disk_full,
+            disk_full,
             startup_memory_only: disk_full,
             disk_full_notified: u8[][],
             mem_cmd_seq: 0,
@@ -2857,7 +2857,7 @@ impl Daemon {
                 continue;
             }
             public := rebuild_public(&self.keys.public, r.suite_id, &id, &r.ed25519_pub, &r.mldsa_pub);
-            mut d := KnownDevice { device_id: id.copy(), public: public, psk: psk, name: r.name.bytes().text(), role: r.role.bytes().text(), push_provider: 0, push_token: u8[] };
+            mut d := KnownDevice { device_id: id.copy(), public, psk, name: r.name.bytes().text(), role: r.role.bytes().text(), push_provider: 0, push_token: u8[] };
             if let Some(raw) = read_file(&push_path(&cfgdir, &id)) {
                 if let Some(v) = prov_types::parse_json(&raw) {
                     d.push_provider = jget_u64(&v, b"provider", 0);
@@ -3050,7 +3050,7 @@ impl Daemon {
         uri := own(out[..n.val]);
         wipe(&mut out);
         ticket := relay_ticket(&self.keys.host_id, &psk);
-        self.pairings.push(PairWindow { psk: psk, ticket: ticket.copy(), expires_ms: expires });
+        self.pairings.push(PairWindow { psk, ticket: ticket.copy(), expires_ms: expires });
         self.save_pairings();
         self.relay_sync_ticket();
         PairingUri { uri: uri.text(), expires_ms: expires, ticket: ticket.text() }
@@ -3193,13 +3193,13 @@ impl Daemon {
         }
         effort = self.clamp_model_effort(info.provider.bytes(), info.model.bytes(), effort.bytes());
         Session {
-            sid: sid,
+            sid,
             raw: sid.uuid.as_slice().copy(),
             key: sid.uuid.format(),
             cwd: info.cwd.bytes().text(),
             provider: info.provider.bytes().text(),
             model: info.model.bytes().text(),
-            title: title,
+            title,
             archived: info.phase == "closed",
             state: borg_proto::TURN_STATE_IDLE,
             updated_ms: info.updated_ms.wrap_u64(),
@@ -3221,10 +3221,10 @@ impl Daemon {
             agent: if info.parent != None { info.team_path.bytes().text() } else { "".to_string() },
             parent: match &info.parent { Some(p) => p.uuid.as_slice().copy(), None => u8[] },
             last_text: "".to_string(),
-            effort: effort,
-            fast: fast,
-            ultrafast: ultrafast,
-            access: access,
+            effort,
+            fast,
+            ultrafast,
+            access,
             baseline_effort: "".to_string(),
             acp_model: "".to_string(),
             acp_full: false,
@@ -3256,8 +3256,8 @@ impl Daemon {
             usage_reasoning: u_reas,
             was_running_on_boot: was_running,
             idle_goal_turns: 0,
-            goal_active_ms: goal_active_ms,
-            goal_resumed_ms: goal_resumed_ms,
+            goal_active_ms,
+            goal_resumed_ms,
             cache: empty_cache_state()
         }
     }
@@ -4753,13 +4753,13 @@ impl Daemon {
                     _ => true
                 };
                 if !sent {
-                    self.conns[i].outq.push(Out { lane: 0, kind: k, stream: 0, payload: payload });
+                    self.conns[i].outq.push(Out { lane: 0, kind: k, stream: 0, payload });
                 }
             } else {
-                self.conns[i].outq.push(Out { lane: 0, kind: k, stream: 0, payload: payload });
+                self.conns[i].outq.push(Out { lane: 0, kind: k, stream: 0, payload });
             }
         } else {
-            self.conns[i].outq.push(Out { lane: lane, kind: k, stream: 1, payload: payload });
+            self.conns[i].outq.push(Out { lane, kind: k, stream: 1, payload });
         }
     }
 
@@ -4827,7 +4827,7 @@ impl Daemon {
         now := wall_ms();
         raw := self.sessions[si].raw.copy();
         payload := enc_delta(&raw, id, seq, true, b"", &block) ?? u8[];
-        self.sessions[si].blocks.push(LiveBlock { block_id: id, turn: turn, block: block, last_seq: seq, created_ms: now, open: true, mem_only: false });
+        self.sessions[si].blocks.push(LiveBlock { block_id: id, turn, block, last_seq: seq, created_ms: now, open: true, mem_only: false });
         self.to_subscribers(&raw, .RenderBlockDelta, &payload);
         id
     }
@@ -4943,7 +4943,7 @@ impl Daemon {
         now := wall_ms();
         sid := self.sessions[idx].sid;
         payload := borg_types::encode_commit_at(&sid, BlockId(id), Seq(seq), TurnId(turn), &blk, now) ?? u8[];
-        self.sessions[idx].blocks.push(LiveBlock { block_id: id, turn: turn, block: blk, last_seq: seq, created_ms: now, open: false, mem_only: true });
+        self.sessions[idx].blocks.push(LiveBlock { block_id: id, turn, block: blk, last_seq: seq, created_ms: now, open: false, mem_only: true });
         sraw := self.sessions[idx].raw.copy();
         self.to_subscribers(&sraw, .RenderBlockCommit, &payload);
     }
@@ -5023,7 +5023,7 @@ impl Daemon {
 
     fn commit_new(&mut self, si: u64, turn: u64, block: Block) -> u64 {
         id := self.new_block_id();
-        self.sessions[si].blocks.push(LiveBlock { block_id: id, turn: turn, block: block, last_seq: 0, created_ms: wall_ms(), open: true, mem_only: false });
+        self.sessions[si].blocks.push(LiveBlock { block_id: id, turn, block, last_seq: 0, created_ms: wall_ms(), open: true, mem_only: false });
         self.block_commit(si, id)
     }
 
@@ -5469,7 +5469,7 @@ impl Daemon {
                 }
             }
             if !known {
-                self.uploads.push(Upload { transfer: transfer, total: m.total_len(), sha: own(m.sha256()), mime: m.mime_bytes().text(), data: u8[] });
+                self.uploads.push(Upload { transfer, total: m.total_len(), sha: own(m.sha256()), mime: m.mime_bytes().text(), data: u8[] });
             }
             self.ack(i, &cmd, borg_proto::ACK_STATUS_ACCEPTED, 0, b"", 0, b"");
         } else if k == kind_u(.BlobChunkCmd) {
@@ -6336,7 +6336,7 @@ impl Daemon {
                     sha = self.store_put_blob(&img, &Daemon::detect_mime(&img), Some(si));
                 }
             }
-            self.model_images.push(ModelImage { src: src, sha: sha });
+            self.model_images.push(ModelImage { src, sha });
         }
     }
 
@@ -8748,7 +8748,7 @@ impl Daemon {
             if registry.len() > 0 {
                 used_s = auth.store_value(f"{registry}_account_used_{n}".bytes()).bytes().trim().parse_u64() ?? 0;
             }
-            out.push(LoginView { name: n.bytes().text(), active: actives[i], headroom: headroom, expires_ms: expires, used_s: used_s });
+            out.push(LoginView { name: n.bytes().text(), active: actives[i], headroom, expires_ms: expires, used_s });
         }
         out
     }
@@ -9643,7 +9643,7 @@ impl Daemon {
             mut k := self.sessions[si].turn.results.len();
             while k < n {
                 id := self.sessions[si].turn.calls[k].id.bytes().text();
-                self.sessions[si].turn.results.push(ToolResult { id: id, content: "deferred: the user sent a new message".to_string(), is_error: false });
+                self.sessions[si].turn.results.push(ToolResult { id, content: "deferred: the user sent a new message".to_string(), is_error: false });
                 k += 1;
             }
             self.record_results(si);
@@ -9654,7 +9654,7 @@ impl Daemon {
             mut k := self.sessions[si].turn.results.len();
             while k < n {
                 id := self.sessions[si].turn.calls[k].id.bytes().text();
-                self.sessions[si].turn.results.push(ToolResult { id: id, content: "deferred: the user sent a new message".to_string(), is_error: false });
+                self.sessions[si].turn.results.push(ToolResult { id, content: "deferred: the user sent a new message".to_string(), is_error: false });
                 k += 1;
             }
             self.record_results(si);
@@ -9676,7 +9676,7 @@ impl Daemon {
             mut k := self.sessions[si].turn.results.len();
             while k < n {
                 id := self.sessions[si].turn.calls[k].id.bytes().text();
-                self.sessions[si].turn.results.push(ToolResult { id: id, content: "deferred: the user sent a new message".to_string(), is_error: false });
+                self.sessions[si].turn.results.push(ToolResult { id, content: "deferred: the user sent a new message".to_string(), is_error: false });
                 k += 1;
             }
             self.record_results(si);
@@ -9686,7 +9686,7 @@ impl Daemon {
             mut k := self.sessions[si].turn.results.len();
             while k < n {
                 id := self.sessions[si].turn.calls[k].id.bytes().text();
-                self.sessions[si].turn.results.push(ToolResult { id: id, content: "deferred: the user sent a new message".to_string(), is_error: false });
+                self.sessions[si].turn.results.push(ToolResult { id, content: "deferred: the user sent a new message".to_string(), is_error: false });
                 k += 1;
             }
             self.record_results(si);
@@ -9913,7 +9913,7 @@ impl Daemon {
                     turn_id: turn,
                     call_id: c.id.bytes().text(),
                     block_id: block,
-                    cmd: cmd,
+                    cmd,
                     proc: spawned.0,
                     started_ms: started,
                     deadline_ms: started + spawned.1,
@@ -9930,7 +9930,7 @@ impl Daemon {
                     signal: 0,
                     timed_out: false,
                     backgrounded: false,
-                    handle: handle,
+                    handle,
                     done: false
                 };
                 self.sessions[si].turn.running_shell.push(sh);
@@ -10219,7 +10219,7 @@ impl Daemon {
             call_id: c.id.bytes().text(),
             tool_name: tname,
             block_id: block,
-            summary: summary,
+            summary,
             code: code_copy,
             runtime: rt_name,
             family: fam,
@@ -10227,11 +10227,11 @@ impl Daemon {
             temp_note: tnote,
             args: ra,
             worker: w,
-            run: run,
+            run,
             started_ms: started,
             backgrounded: false,
             last_wait_ms: 0,
-            handle: handle,
+            handle,
             done: false
         };
         self.sessions[si].turn.running_cell.push(cell);
@@ -10533,7 +10533,7 @@ impl Daemon {
     fn start_cell_wait(&mut self, si: u64, token: u64, name: &[u8], args: &json::Value, cell_deadline_ms: u64, backgrounded: bool) -> string {
         now := mono_ms();
         room := if cell_deadline_ms > now + 5000 { cell_deadline_ms - now - 5000 } else { 0 };
-        mut wait := CellWait { token: token, kind: name.text(), foreground: false, started_ms: now, deadline_ms: now, limit_note: "".to_string(), shell: BgShell[], watch_ids: string[] };
+        mut wait := CellWait { token, kind: name.text(), foreground: false, started_ms: now, deadline_ms: now, limit_note: "".to_string(), shell: BgShell[], watch_ids: string[] };
         if name.starts_with(b"lsp_") {
             if !self.settings.lsp.enabled {
                 return "language servers are turned off ([lsp] enabled = false)".text();
@@ -10549,7 +10549,7 @@ impl Daemon {
             card := make_tool_card(id.bytes(), name, borg_proto::TOOL_STATUS_RUNNING, summary.bytes(), view.bytes(), b"", None, None);
             turn := self.sessions[si].turn.id;
             block := self.block_open(si, turn, card);
-            self.sessions[si].lsp_waits.push(LspWait { job: job, block: block, started: now, call_id: id });
+            self.sessions[si].lsp_waits.push(LspWait { job, block, started: now, call_id: id });
             return "".text();
         }
         if name == b"await_watchers" {
@@ -10668,7 +10668,7 @@ impl Daemon {
             turn_id: self.sessions[si].turn.id,
             call_id: "".to_string(),
             block_id: 0,
-            cmd: cmd,
+            cmd,
             proc: spawned.0,
             started_ms: now,
             deadline_ms: now + kill_ms,
@@ -11005,7 +11005,7 @@ impl Daemon {
         for b in mac {
             token.push(b);
         }
-        Approval { approval_id: id, token: token, action_hash: hash, turn: turn, title: trunc_text(title, 250).text(), detail: trunc_text(detail, 8000).text(), tool: trunc_text(tool, 120).text(), risk: risk, expires_ms: wall_ms() + APPROVAL_TTL_MS, kind: kind, call: call, acp: prov_acp::PermissionRequest[], effect_id: "".to_string(), cua: false }
+        Approval { approval_id: id, token, action_hash: hash, turn, title: trunc_text(title, 250).text(), detail: trunc_text(detail, 8000).text(), tool: trunc_text(tool, 120).text(), risk, expires_ms: wall_ms() + APPROVAL_TTL_MS, kind, call, acp: prov_acp::PermissionRequest[], effect_id: "".to_string(), cua: false }
     }
 
     fn raise_approval(&mut self, si: u64, a: Approval) {
@@ -11097,7 +11097,7 @@ impl Daemon {
         } else {
             return (ToolResult { id: c.id.bytes().text(), content: f"unsupported bridge tool {name}", is_error: true }, json::Value[]);
         }
-        (ToolResult { id: c.id.bytes().text(), content: content, is_error: !ok }, imgs)
+        (ToolResult { id: c.id.bytes().text(), content, is_error: !ok }, imgs)
     }
 
     // Runs one tool call (after the permission gate) inside the durable effect sandwich, feeding
@@ -11969,7 +11969,7 @@ impl Daemon {
         for n in &names {
             pkg := path_join(dir, n);
             raw := read_package_manifest(&pkg) ?? continue;
-            mut p := ExtPackage { id: n.text(), version: "".to_string(), project: project, dir: pkg.text(), active: false, reason: "".to_string(), tools: string[], skill_roots: string[] };
+            mut p := ExtPackage { id: n.text(), version: "".to_string(), project, dir: pkg.text(), active: false, reason: "".to_string(), tools: string[], skill_roots: string[] };
             match tool_extensions::parse_manifest(&raw) {
                 m: tool_extensions::Manifest => {
                     p.id = m.id.bytes().text();
@@ -12016,7 +12016,7 @@ impl Daemon {
                                     for x in &w.args {
                                         wargs.push(x.bytes().text());
                                     }
-                                    self.ext_tools.push(ExtTool { wire: wire.bytes().text(), ext_id: m.id.bytes().text(), dir: pkg.text(), description: f"{a.description} (durable extension workflow {m.id}:{a.workflow})", schema: a.input_schema.bytes().text(), effect: a.effect, entrypoint: path_join(&pkg, w.entrypoint.bytes()).text(), runtime: w.runtime, command: command, args: wargs });
+                                    self.ext_tools.push(ExtTool { wire: wire.bytes().text(), ext_id: m.id.bytes().text(), dir: pkg.text(), description: f"{a.description} (durable extension workflow {m.id}:{a.workflow})", schema: a.input_schema.bytes().text(), effect: a.effect, entrypoint: path_join(&pkg, w.entrypoint.bytes()).text(), runtime: w.runtime, command, args: wargs });
                                     p.tools.push(wire.bytes().text());
                                 }
                             }
@@ -14190,11 +14190,11 @@ impl Daemon {
             _ => {}
         }
         self.warm_acp.push(WarmAcp {
-            proc: proc,
+            proc,
             state: WarmState::Init,
             cwd: target_cwd,
             pending_cwd: "".to_string(),
-            full: full,
+            full,
             acp_cmd: self.cfg.acp_cmd.bytes().text(),
             acp_model: "".to_string(),
             started_ms: mono_ms(),
@@ -15164,13 +15164,13 @@ impl Daemon {
             diff_path: row.diff_path,
             diff_old: row.diff_old,
             diff_new: row.diff_new,
-            loc_path: loc_path,
-            loc_line: loc_line,
+            loc_path,
+            loc_line,
             loc_end_line: loc_end,
             summary: "".to_string(),
             input_preview: "".to_string(),
             output_preview: "".to_string(),
-            terminal: terminal
+            terminal
         };
         if acp_is_empty_input(at.raw_input.bytes()) {
             mut pi: u64 = 0;
@@ -15367,7 +15367,7 @@ impl Daemon {
                     continue;
                 }
             };
-            self.wakes.push(WakeRecord { device_id: self.devices[k].device_id.copy(), kind: kind, blob: blob.copy(), status: 0, sent: false });
+            self.wakes.push(WakeRecord { device_id: self.devices[k].device_id.copy(), kind, blob: blob.copy(), status: 0, sent: false });
             self.dispatch_wake(k, &blob, self.wakes.len() - 1);
         }
     }
@@ -15395,7 +15395,7 @@ impl Daemon {
         }
         match net_push::HttpsJob::start(&pe, false, req, 10000) {
             j: net_push::HttpsJob => {
-                self.pushes.push(PushTask { job: j, wake: wake });
+                self.pushes.push(PushTask { job: j, wake });
             },
             e: net_push::PushError => {}
         }
@@ -15581,7 +15581,7 @@ impl Daemon {
         run := w.begin_eval_as(ra.runtime.bytes(), ra.code.bytes(), ra.timeout_ms);
         self.mcp_cells.push(PendingMcpCell {
             peer_id: self.conns[i].id,
-            req_id: req_id,
+            req_id,
             session_raw: self.sessions[si].raw.copy(),
             turn_id: self.sessions[si].turn.id,
             tool_name: mcp_name,
@@ -15591,7 +15591,7 @@ impl Daemon {
             temp_note: tnote,
             acp_block_id: acp_bid,
             worker: w,
-            run: run
+            run
         });
     }
 
@@ -15641,7 +15641,7 @@ impl Daemon {
         started := mc.run.started_ms;
         self.sessions[si].bg_cells.push(BgCell {
             id: id.bytes().text(), turn_id: mc.turn_id, call_id: cid, tool_name: mc.tool_name,
-            block_id: bid, summary: summary, code: mc.args.code.bytes().text(), runtime: mc.args.runtime.bytes().text(),
+            block_id: bid, summary, code: mc.args.code.bytes().text(), runtime: mc.args.runtime.bytes().text(),
             family: mc.family, temporary: mc.temporary, temp_note: mc.temp_note, args: mc.args,
             worker: mc.worker, run: mc.run, started_ms: started, backgrounded: true,
             last_wait_ms: 0, handle: rt_durable::EffectHandle[], done: false
@@ -17678,7 +17678,7 @@ impl Daemon {
         self.usage.push(UsageEntry {
             lane: lane_id.text(),
             account: account.text(),
-            data: data,
+            data,
             fetched_ms: now,
             error: "".to_string(),
             attempted_ms: now,

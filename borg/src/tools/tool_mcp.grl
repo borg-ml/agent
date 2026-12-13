@@ -1101,7 +1101,7 @@ fn start_legacy(spec: &McpServerSpec) -> McpError!McpServerConn {
     }
     if problem.len() != 0 {
         conn.close();
-        return McpError { fault: fault, message: f"failed to initialize MCP server `{spec.name}`: {problem}" };
+        return McpError { fault, message: f"failed to initialize MCP server `{spec.name}`: {problem}" };
     }
     note := conn.proto.notify("notifications/initialized", jobj(json::Member[]));
     conn.write_line(&note)?;
@@ -1164,7 +1164,7 @@ fn tools_page(result: &json::Value, tools: &mut ListedTool[]) -> McpError!string
         if let Some(s) = t.get(b"inputSchema") {
             schema = clone_value(s);
         }
-        tools.push(ListedTool { name: name, description: get_str(t, b"description"), input_schema: schema });
+        tools.push(ListedTool { name, description: get_str(t, b"description"), input_schema: schema });
     }
     let Some(next) = result.get(b"nextCursor") else {
         return "".to_string();
@@ -1335,7 +1335,7 @@ impl McpRuntime {
         for s in specs {
             key := spec_key(&s);
             conn := McpServerConn::idle(s.name.bytes());
-            self.slots.push(McpSlot { spec: s, key: key, conn: conn, error: "".to_string() });
+            self.slots.push(McpSlot { spec: s, key, conn, error: "".to_string() });
         }
     }
 
@@ -1398,7 +1398,7 @@ impl McpRuntime {
             }
             self.failures.remove(oldest);
         }
-        self.failures.push(StartupFailure { key: key, server: server.text(), error: error.text(), at_ms: now_ms });
+        self.failures.push(StartupFailure { key, server: server.text(), error: error.text(), at_ms: now_ms });
     }
 
     fn drop_tools(&mut self, server: u64) {
@@ -1551,7 +1551,7 @@ impl McpRuntime {
                 }
                 mut images := McpImage[];
                 lifted := lift_images(&result, &mut images);
-                McpCallResult { ok: true, content: json::to_text(&lifted), images: images }
+                McpCallResult { ok: true, content: json::to_text(&lifted), images }
             },
             e: McpError => {
                 match e.fault {

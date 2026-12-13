@@ -23,7 +23,7 @@ pub const COLOR_RGB: u8 = 2;
 
 impl Color {
     pub fn rgb(r: u8, g: u8, b: u8) -> Color {
-        Color { kind: COLOR_RGB, r: r, g: g, b: b }
+        Color { kind: COLOR_RGB, r, g, b }
     }
     pub fn ansi(index: u8) -> Color {
         Color { kind: COLOR_ANSI, r: index, g: 0, b: 0 }
@@ -144,7 +144,7 @@ fn mix(a: u8, b: u8, pa: u64) -> u8 {
 pub fn message_badge_colors(accent: Color) -> Badge {
     bg := Color::rgb(mix(MESSAGE_BG.r, accent.r, 84), mix(MESSAGE_BG.g, accent.g, 84), mix(MESSAGE_BG.b, accent.b, 84));
     text := Color::rgb(mix(accent.r, 255, 38), mix(accent.g, 255, 38), mix(accent.b, 255, 38));
-    Badge { bg: bg, text: text }
+    Badge { bg, text }
 }
 
 // `#RRGGBB` → color, as the settings validator accepts it.
@@ -192,7 +192,7 @@ pub fn fg(c: Color) -> Style {
 }
 
 pub fn fg_attrs(c: Color, attrs: u16) -> Style {
-    Style { fg: c, bg: RESET, attrs: attrs }
+    Style { fg: c, bg: RESET, attrs }
 }
 
 // One terminal cell. A wide character's lead cell has width 2 and is followed by a continuation
@@ -320,7 +320,7 @@ pub fn decode_utf8(s: &[u8], at: u64) -> Decoded {
     if ((need == 3) && ((cp < 2048) || ((cp >= 55296) && (cp <= 57343)))) || ((need == 4) && ((cp < 65536) || (cp > 1114111))) {
         return Decoded { cp: 65533, len: 1 };
     }
-    Decoded { cp: cp, len: need }
+    Decoded { cp, len: need }
 }
 
 pub fn push_utf8(out: &mut u8[], cp: u32) {
@@ -570,8 +570,8 @@ pub struct Frame {
 impl Frame {
     pub fn new(cols: u16, rows: u16, fill: Cell) -> Frame {
         return Frame {
-            cols: cols,
-            rows: rows,
+            cols,
+            rows,
             cells: Cell[fill; cols.u64() * rows.u64()],
             cursor: CursorState { x: 0, y: 0, visible: false }
         };
@@ -949,7 +949,7 @@ pub enum TermEvent {
 }
 
 pub fn key(code: KeyCode, mods: u8) -> KeyEvent {
-    KeyEvent { code: code, mods: mods, kind: .Press, text: 0 }
+    KeyEvent { code, mods, kind: .Press, text: 0 }
 }
 
 // Whether a key inserts a newline (§5): Enter with Shift or Alt (not Ctrl, any extra protocol
@@ -1381,7 +1381,7 @@ fn sgr_mouse(p: &[u8], press: bool) -> MouseEvent? {
     x := (ps[1].v[0] - 1).min(65535).u16();
     y := (ps[2].v[0] - 1).min(65535).u16();
     low := b & 3;
-    mut ev := MouseEvent { kind: .Down, button: .None, x: x, y: y, mods: mods };
+    mut ev := MouseEvent { kind: .Down, button: .None, x, y, mods };
     if (b & 128) != 0 {
         return None;
     }

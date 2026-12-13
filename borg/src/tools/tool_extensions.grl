@@ -523,7 +523,7 @@ fn add_entry(
                 };
             }
         }
-        entries.push(TomlEntry { path: path, value: value });
+        entries.push(TomlEntry { path, value });
         return ();
     }
     match value {
@@ -820,7 +820,7 @@ pub struct ManifestError {
 }
 
 fn merr(message: string) -> ManifestError {
-    ManifestError { message: message }
+    ManifestError { message }
 }
 
 // `*` matches one segment, `**` any remainder (free-form subtrees such as input_schema).
@@ -1022,7 +1022,7 @@ fn parse_comparator(raw: &[u8]) -> Comparator? {
     while nums.len() < 3 {
         nums.push(0);
     }
-    Comparator { op: op, major: nums[0], minor: nums[1], patch: nums[2], parts: n }
+    Comparator { op, major: nums[0], minor: nums[1], patch: nums[2], parts: n }
 }
 
 fn cmp3(a0: u64, a1: u64, a2: u64, b0: u64, b1: u64, b2: u64) -> i64 {
@@ -1467,7 +1467,7 @@ fn parse_config(doc: &TomlDoc) -> ManifestError!ConfigField[] {
         config.push(
             ConfigField {
                 key: key.text(),
-                kind: kind,
+                kind,
                 description: opt_str(doc, f"{base}.description".bytes())?,
                 required: bool_or(doc, f"{base}.required".bytes(), false)?,
                 secret: bool_or(doc, f"{base}.secret".bytes(), false)?,
@@ -1501,7 +1501,7 @@ fn parse_mcp(doc: &TomlDoc, config: &ConfigField[]) -> ManifestError!McpServer[]
             }
         }
         out.push(
-            McpServer { name: name, command: command, args: args, env: env, allowed_tools: allowed }
+            McpServer { name, command, args, env, allowed_tools: allowed }
         );
     }
     out
@@ -1532,12 +1532,12 @@ fn parse_workflows(doc: &TomlDoc, config: &ConfigField[]) -> ManifestError!Workf
         }
         out.push(
             Workflow {
-                name: name,
-                entrypoint: entrypoint,
+                name,
+                entrypoint,
                 description: opt_str(doc, f"{base}.description".bytes())?,
-                runtime: runtime,
-                command: command,
-                args: args,
+                runtime,
+                command,
+                args,
             }
         );
     }
@@ -1565,7 +1565,7 @@ fn parse_native(doc: &TomlDoc) -> ManifestError!NativeLibrary? {
     if (abi != 1) && (abi != 2) {
         return merr(f"native ABI {abi} is unsupported; Borg supports 1 and 2");
     }
-    found: NativeLibrary? = NativeLibrary { library: library, sha256: sha, abi_version: abi };
+    found: NativeLibrary? = NativeLibrary { library, sha256: sha, abi_version: abi };
     found
 }
 
@@ -1592,19 +1592,19 @@ fn parse_api(doc: &TomlDoc, workflows: &Workflow[]) -> ManifestError!Api {
         scope := parse_scope(str_or(doc, f"{base}.scope".bytes(), "project")?.bytes())?;
         tools.push(
             ApiTool {
-                name: name,
-                workflow: workflow,
-                description: description,
+                name,
+                workflow,
+                description,
                 input_schema: schema,
-                effect: effect,
-                scope: scope,
+                effect,
+                scope,
             }
         );
     }
     if tools.len() > MAX_REGISTRATIONS {
         return merr("extension API exceeds 256 registrations".to_string());
     }
-    Api { version: version, tools: tools }
+    Api { version, tools }
 }
 
 fn toml_doc(text: &[u8]) -> ManifestError!TomlDoc {
@@ -1694,21 +1694,21 @@ pub fn parse_manifest(text: &[u8]) -> ManifestError!Manifest {
     }
     api := parse_api(&doc, &workflows)?;
     Manifest {
-        id: id,
-        version: version,
+        id,
+        version,
         name: opt_str(&doc, b"name")?,
         description: opt_str(&doc, b"description")?,
         enabled: bool_or(&doc, b"enabled", true)?,
         runtime_access: access,
-        borg_version: borg_version,
+        borg_version,
         required_capabilities: caps,
-        skill_roots: skill_roots,
-        dependencies: dependencies,
-        config: config,
-        mcp: mcp,
-        workflows: workflows,
-        native: native,
-        api: api,
+        skill_roots,
+        dependencies,
+        config,
+        mcp,
+        workflows,
+        native,
+        api,
     }
 }
 
@@ -1862,7 +1862,7 @@ pub fn parse_wire_name(wire: &[u8]) -> WireName? {
     if !valid_id(id) || !valid_api_name(name) {
         return None;
     }
-    WireName { kind: kind, extension: id.text(), name: name.text() }
+    WireName { kind, extension: id.text(), name: name.text() }
 }
 
 // The tool wire names a package registers; duplicates are an error.
@@ -1944,7 +1944,7 @@ pub fn parse_skill(text: &[u8], dir_name: &[u8], path: &[u8]) -> ManifestError!S
             body = rest.text();
         }
     }
-    Skill { name: name, description: desc, path: path.text(), body: body }
+    Skill { name, description: desc, path: path.text(), body }
 }
 
 // Roots in precedence order (later overrides earlier by name): user roots, then `.agents/skills`

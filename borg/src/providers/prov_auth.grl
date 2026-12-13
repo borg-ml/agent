@@ -1610,11 +1610,11 @@ impl AuthManager {
         store := load_store(&f"{borg_home}/credentials.json")?;
         AuthManager {
             env: vars,
-            home: home,
-            borg_home: borg_home,
-            codex_home: codex_home,
-            data_home: data_home,
-            store: store,
+            home,
+            borg_home,
+            codex_home,
+            data_home,
+            store,
         }
     }
 
@@ -1812,11 +1812,11 @@ impl AuthManager {
             );
         }
         Credential {
-            provider: provider,
+            provider,
             billing: .ApiKey,
             account: "api-key".text(),
             account_id: "".text(),
-            source: source,
+            source,
             expires_at_ms: 0,
             secret: key,
         }
@@ -1988,7 +1988,7 @@ impl AuthManager {
             billing: .Subscription,
             account: "default".text(),
             account_id: "".text(),
-            source: source,
+            source,
             expires_at_ms: 0,
             secret: key,
         }
@@ -2099,12 +2099,12 @@ impl AuthManager {
             (status, plan) := self.account_status(provider, &active, now);
             out.push(
                 AccountInfo {
-                    provider: provider,
+                    provider,
                     name: "default".text(),
                     authority: active.text(),
                     active: true,
-                    plan: plan,
-                    status: status,
+                    plan,
+                    status,
                 }
             );
             return out;
@@ -2114,12 +2114,12 @@ impl AuthManager {
             (status, plan) := self.account_status(provider, &authority, now);
             out.push(
                 AccountInfo {
-                    provider: provider,
+                    provider,
                     name: n,
                     authority: authority.text(),
                     active: authority == active,
-                    plan: plan,
-                    status: status,
+                    plan,
+                    status,
                 }
             );
         }
@@ -2158,7 +2158,7 @@ impl AuthManager {
                 }
             }
             active := name == selected;
-            out.insert(at, KeyAccount { name: name, active: active });
+            out.insert(at, KeyAccount { name, active });
         }
         out
     }
@@ -2566,7 +2566,7 @@ impl AuthManager {
                             ready: true,
                             billing: billing_name(c.billing).text(),
                             account: c.account.text(),
-                            plan: plan,
+                            plan,
                             status: "ready".text(),
                             detail: c.source.text(),
                             expires_at_ms: c.expires_at_ms,
@@ -2584,7 +2584,7 @@ impl AuthManager {
                         ProviderReadiness {
                             provider: provider_name(p).text(),
                             ready: false,
-                            billing: billing,
+                            billing,
                             account: "".text(),
                             plan: "".text(),
                             status: status_code(&e),

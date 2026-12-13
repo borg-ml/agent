@@ -104,7 +104,7 @@ pub fn new_context(root: &[u8], mode: tool_registry::PermissionMode) -> ToolErro
         policy.add_root(lexical.bytes());
     }
     ToolContext {
-        policy: policy,
+        policy,
         root: croot,
         max_read_bytes: DEFAULT_READ_BYTES,
         exec_output_bytes: DEFAULT_EXEC_OUTPUT_BYTES,
@@ -473,7 +473,7 @@ fn write_file(ctx: &ToolContext, req: &WriteRequest) -> ToolError!WriteResult {
         bytes_written: req.content.len(),
         created: !exists,
         sha256: sha_hex(&req.content),
-        capture: capture,
+        capture,
     }
 }
 
@@ -541,7 +541,7 @@ fn edit_file(ctx: &ToolContext, req: &EditRequest) -> ToolError!EditResult {
     push_all(&mut out, &data[from..data.len()]);
     capture := capture_of(&abs, true, &data);
     write_atomic(&abs, &out, file_mode(&abs))?;
-    EditResult { path: shown, replacements: hits.len(), sha256: sha_hex(&out), capture: capture }
+    EditResult { path: shown, replacements: hits.len(), sha256: sha_hex(&out), capture }
 }
 
 // ---------- list_files ----------
@@ -1247,7 +1247,7 @@ pub fn inspect_image_bytes(
     mut info := ImageInfo {
         path: shown,
         abs_path: "".to_string(),
-        format: format,
+        format,
         width: w,
         height: h,
         out_width: w,
@@ -1501,7 +1501,7 @@ fn need_str(args: &json::Value, key: &[u8]) -> ToolError!string {
 fn do_read(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
     path := need_str(args, b"path") ?? return failed(invalid(b"`path` (string) is required"));
     req := ReadRequest {
-        path: path,
+        path,
         offset_line: arg_u64(args, b"offset_line", 1),
         limit_lines: arg_u64(args, b"limit_lines", 0),
         max_bytes: arg_u64(args, b"max_bytes", 0),
@@ -1533,7 +1533,7 @@ fn do_write(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
         invalid(b"`content` (string) is required")
     );
     req := WriteRequest {
-        path: path,
+        path,
         content: content.bytes().copy(),
         overwrite: arg_bool(args, b"overwrite", true),
         create_parent_dirs: arg_bool(args, b"create_parent_dirs", false),
@@ -1565,7 +1565,7 @@ fn do_edit(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
         invalid(b"`new_text` (string) is required")
     );
     req := EditRequest {
-        path: path,
+        path,
         old_text: old.bytes().copy(),
         new_text: new.bytes().copy(),
         replace_all: arg_bool(args, b"replace_all", false),
@@ -1665,7 +1665,7 @@ pub fn exec_json(r: &ProcOutput) -> json::Value {
 fn do_exec(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
     cmd := need_str(args, b"cmd") ?? return failed(invalid(b"`cmd` (string) is required"));
     req := ExecRequest {
-        cmd: cmd,
+        cmd,
         cwd: arg_str(args, b"cwd") ?? "".to_string(),
         timeout_ms: arg_u64(args, b"timeout_ms", 0),
         max_output_bytes: arg_u64(args, b"max_output_bytes", 0),

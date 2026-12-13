@@ -202,8 +202,8 @@ pub struct Item {
 impl Item {
     pub fn new(kind: ItemKind, block_id: u64) -> Item {
         return Item {
-            kind: kind,
-            block_id: block_id,
+            kind,
+            block_id,
             at_ms: 0,
             label: u8[],
             text: u8[],
@@ -298,18 +298,18 @@ impl TeamRow {
     pub fn basic(id: u8[], name: u8[], model: u8[], state: u16, summary: u8[]) -> TeamRow {
         waiting := (state == TURN_AWAITING_INPUT) || (state == TURN_AWAITING_APPROVAL) || (summary == "waiting") || (summary == "parked_on_watchers") || (summary == "awaiting_approval");
         return TeamRow {
-            id: id,
-            name: name,
-            model: model,
+            id,
+            name,
+            model,
             effort: u8[],
             fast: false,
             ultrafast: false,
-            state: state,
-            summary: summary,
+            state,
+            summary,
             usage: u8[],
             is_root: false,
             is_director: false,
-            waiting: waiting
+            waiting
         };
     }
 
@@ -2178,7 +2178,7 @@ fn push_wrapped_line(text: &[u8], line_start: u64, line_end: u64, width: u64, li
         be := (i + n).min(line_end);
         cw := tui_term::char_width(d.cp);
         ws := (d.cp == 32) || (d.cp == 9);
-        toks.push(WrapTok { bs: i, be: be, w: cw, ws: ws });
+        toks.push(WrapTok { bs: i, be, w: cw, ws });
         i = be;
     }
     mut start: u64 = 0;
@@ -2255,7 +2255,7 @@ pub fn composer_layout(text: &[u8], cursor: u64, w: u64) -> ComposerLayout {
             ccol = tui_term::text_width(text[rs..cur.min(re)]);
         }
     }
-    ComposerLayout { lines: lines, starts: starts, cursor_row: crow, cursor_col: ccol }
+    ComposerLayout { lines, starts, cursor_row: crow, cursor_col: ccol }
 }
 
 // Text columns of the chat composer: the prompt marker and a column of air on the left, the
@@ -2372,7 +2372,7 @@ fn compute_layout(cols: u16, rows: u16, s: &tui_state::TuiState, m: &mut Model) 
         ly := sub(area_h, launch_h) / 2;
         lx := x0 + sub(w, lw) / 2;
         return Layout {
-            cols: cols, rows: rows, launch: true, x0: x0.u16(), w: w.u16(),
+            cols, rows, launch: true, x0: x0.u16(), w: w.u16(),
             transcript_y: 0, transcript_h: 0, text_w: w.u16(),
             pending_y: area_h.u16(), pending_h: 0,
             status_y: area_h.u16(), composer_x: lx.u16(), composer_w: lw.u16(), composer_y: (ly + 7).u16(), composer_h: ch.u16(),
@@ -2392,7 +2392,7 @@ fn compute_layout(cols: u16, rows: u16, s: &tui_state::TuiState, m: &mut Model) 
     transcript_h := if ph > 0 { pending_y } else if status_y >= 2 { status_y - 1 } else { status_y };
     tw := if m.overflows && (w > 4) { w - 2 } else { w };
     return Layout {
-        cols: cols, rows: rows, launch: false, x0: x0.u16(), w: w.u16(),
+        cols, rows, launch: false, x0: x0.u16(), w: w.u16(),
         transcript_y: 0, transcript_h: transcript_h.u16(), text_w: tw.u16(),
         pending_y: pending_y.u16(), pending_h: ph.u16(),
         status_y: status_y.u16(), composer_x: x0.u16(), composer_w: w.u16(), composer_y: composer_y.u16(), composer_h: ch.u16(),
@@ -2435,12 +2435,12 @@ pub struct Scrollbar {
 fn scrollbar_geometry(x: u16, track_y: u16, track_h: u16, content: u64, max_scroll: u64, first_visible: u64) -> Scrollbar {
     t := track_h.u64();
     if (content <= t) || (t == 0) {
-        return Scrollbar { x: x, track_y: track_y, track_h: track_h, thumb_y: track_y, thumb_h: track_h, visible: false };
+        return Scrollbar { x, track_y, track_h, thumb_y: track_y, thumb_h: track_h, visible: false };
     }
     thumb_h := (t * t / content).max(6).min(t);
     room := t - thumb_h;
     off := if max_scroll == 0 { 0 } else { (first_visible.min(max_scroll) * room + max_scroll / 2) / max_scroll };
-    Scrollbar { x: x, track_y: track_y, track_h: track_h, thumb_y: track_y + off.u16(), thumb_h: thumb_h.u16(), visible: true }
+    Scrollbar { x, track_y, track_h, thumb_y: track_y + off.u16(), thumb_h: thumb_h.u16(), visible: true }
 }
 
 // The scroll (lines up from the tail) that puts the thumb's top at `pointer_y - grab`.
@@ -4754,7 +4754,7 @@ pub fn kitty_transmit_escape_px(data: &[u8], cols: u32, rows: u32, cell_w: u32, 
         if (tx.len() > 6) && (tx[0] == 27) && (tx[1] == 95) && (tx[2] == 71) && (tx[3] == 97) && (tx[4] == 61) && (tx[5] == 84) {
             tx[5] = 116;
         }
-        return Some(KittyEncoded { tx: tx, px_w: pw, px_h: ph });
+        return Some(KittyEncoded { tx, px_w: pw, px_h: ph });
     }
 }
 

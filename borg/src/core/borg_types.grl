@@ -37,7 +37,7 @@ pub struct ParseError {
 }
 
 fn fault(f: ParseFault, at: u64) -> ParseError {
-    ParseError { fault: f, at: at }
+    ParseError { fault: f, at }
 }
 
 // ---- Hex --------------------------------------------------------------------------------------
@@ -107,7 +107,7 @@ impl Uuid {
         for i in 16 {
             bytes[i] = raw[i];
         }
-        Some(Uuid { bytes: bytes })
+        Some(Uuid { bytes })
     }
 
     // A UUIDv7 from a Unix-millisecond timestamp and at least 10 caller-supplied random bytes
@@ -127,7 +127,7 @@ impl Uuid {
         for i in 7 {
             bytes[9 + i] = random[3 + i];
         }
-        Some(Uuid { bytes: bytes })
+        Some(Uuid { bytes })
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -204,7 +204,7 @@ impl Uuid {
             at += 1;
             i += 2;
         }
-        Uuid { bytes: bytes }
+        Uuid { bytes }
     }
 
     pub fn parse_v7(text: &str) -> ParseError!Uuid {
@@ -307,7 +307,7 @@ impl Digest {
         for i in 32 {
             bytes[i] = raw[i];
         }
-        Digest { bytes: bytes }
+        Digest { bytes }
     }
 }
 
@@ -503,11 +503,11 @@ pub struct BorgError {
 
 impl BorgError {
     pub fn new(kind: ErrorKind, message: &str) -> BorgError {
-        BorgError { kind: kind, message: message.to_string(), subject: "".to_string(), provider: None }
+        BorgError { kind, message: message.to_string(), subject: "".to_string(), provider: None }
     }
 
     pub fn about(kind: ErrorKind, subject: &str, message: &str) -> BorgError {
-        BorgError { kind: kind, message: message.to_string(), subject: subject.to_string(), provider: None }
+        BorgError { kind, message: message.to_string(), subject: subject.to_string(), provider: None }
     }
 
     pub fn retryable(&self) -> bool {

@@ -471,9 +471,9 @@ fn kind_filterable(kind: PickerKind) -> bool {
 impl PickerState {
     pub fn new(kind: PickerKind, title: &[u8], options: PickerOption[]) -> PickerState {
         mut p := PickerState {
-            kind: kind,
+            kind,
             title: title.copy(),
-            options: options,
+            options,
             filter: u8[],
             filterable: kind_filterable(kind),
             filtered: u64[],
@@ -1418,7 +1418,7 @@ pub const GIT_STATUS_TTL_MS: u64 = 3000;
 
 impl GitStatusCache {
     pub fn new(ttl_ms: u64) -> GitStatusCache {
-        GitStatusCache { ttl_ms: ttl_ms, refreshes: 0, entries: GitCacheEntry[] }
+        GitStatusCache { ttl_ms, refreshes: 0, entries: GitCacheEntry[] }
     }
 
     fn index_of(&self, cwd: &[u8]) -> u64? {
@@ -1450,7 +1450,7 @@ impl GitStatusCache {
                 self.entries[i].value = value;
                 self.entries[i].refreshed_ms = now_ms;
             },
-            None => { self.entries.push(GitCacheEntry { cwd: cwd.copy(), value: value, refreshed_ms: now_ms }); }
+            None => { self.entries.push(GitCacheEntry { cwd: cwd.copy(), value, refreshed_ms: now_ms }); }
         }
     }
 
@@ -2258,7 +2258,7 @@ struct Seg {
 fn seg(text: &[u8], style: tui_term::Style, kind: PillKind, prio: u64) -> Seg {
     mut spans := tui_markdown::StyledSpan[];
     spans.push(sp(text, style));
-    Seg { spans: spans, kind: kind, clickable: true, prio: prio }
+    Seg { spans, kind, clickable: true, prio }
 }
 
 fn state_word(s: RunState) -> &'static str {
@@ -2639,7 +2639,7 @@ fn status_seg(input: &StatusInput) -> Seg {
     if (input.state == .Busy) && !waiting && !input.focused_subagent && input.animations && !highlight {
         spans = shimmer_spans(&spans, input.phase_ms);
     }
-    Seg { spans: spans, kind: .Status, clickable: actionable, prio: 1000 }
+    Seg { spans, kind: .Status, clickable: actionable, prio: 1000 }
 }
 
 fn shimmer_spans(spans: &tui_markdown::StyledSpan[], phase_ms: u64) -> tui_markdown::StyledSpan[] {
@@ -2700,7 +2700,7 @@ fn agents_seg(input: &StatusInput) -> Seg {
     mut spans := tui_markdown::StyledSpan[];
     spans.push(sp(&glyph, st(gc, tui_term::RESET, tui_term::ATTR_BOLD)));
     spans.push(sp(&label, interactive_style(hovered, tui_term::SUBAGENT_PURPLE)));
-    Seg { spans: spans, kind: .Agents, clickable: true, prio: 500 }
+    Seg { spans, kind: .Agents, clickable: true, prio: 500 }
 }
 
 fn cwd_display(input: &StatusInput) -> u8[] {
@@ -2852,7 +2852,7 @@ pub fn draw_active_status_bar(grid: &mut tui_term::CellGrid, y: u16, input: &Sta
             style = st(tui_term::WHITE, tui_term::MESSAGE_HOVER_BG, tui_term::ATTR_BOLD | tui_term::ATTR_UNDERLINE);
         }
         grid.put_text(bx.u16(), y, (bx + w).u16(), &label, style);
-        hits.push(PillHit { x: bx.u16(), y: y, w: w.u16(), h: 1, kind: b, tooltip: pill_tooltip(b, input) });
+        hits.push(PillHit { x: bx.u16(), y, w: w.u16(), h: 1, kind: b, tooltip: pill_tooltip(b, input) });
         right = sub(bx, 1);
     }
     mut segs := core_segs(input, false);
@@ -3032,7 +3032,7 @@ pub fn draw_active_footer(grid: &mut tui_term::CellGrid, y: u16, input: &StatusI
         x = grid.put_text(x.u16(), y, left_max.u16(), " ", act_style).u64();
         x = grid.put_text(x.u16(), y, left_max.u16(), &h.key, key_style).u64();
         if h.pill {
-            hits.push(PillHit { x: start.u16(), y: y, w: (x - start).u16(), h: 1, kind: .KeyHints, tooltip: pill_tooltip(.KeyHints, input) });
+            hits.push(PillHit { x: start.u16(), y, w: (x - start).u16(), h: 1, kind: .KeyHints, tooltip: pill_tooltip(.KeyHints, input) });
         }
     }
     hits

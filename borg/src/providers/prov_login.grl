@@ -231,7 +231,7 @@ pub fn parse_pasted_code(text: &[u8]) -> PastedCode? {
     if (code.len() == 0) || (code.len() > MAX_CODE_BYTES) {
         return None;
     }
-    Some(PastedCode { code: code, state: state })
+    Some(PastedCode { code, state })
 }
 
 // ---- Loopback callback -----------------------------------------------------------------------
@@ -334,7 +334,7 @@ fn parse_callback(head: &[u8], state: &[u8]) -> Callback {
     if code.len() == 0 {
         return .Reject;
     }
-    .Code(PastedCode { code: code, state: returned })
+    .Code(PastedCode { code, state: returned })
 }
 
 impl LoopbackListener {
@@ -342,7 +342,7 @@ impl LoopbackListener {
         match socket::bind(&ip::parse("127.0.0.1")!, 0, false) {
             l: socket::Listener => {
                 port := l.port();
-                return LoopbackListener { listener: l, port: port, pending: PendingCallback[] };
+                return LoopbackListener { listener: l, port, pending: PendingCallback[] };
             },
             e: io::Error => {
                 return prov_auth::AuthError::Io(f"cannot bind the login callback: {e.show()}");
@@ -574,14 +574,14 @@ impl ClaudePkceLogin {
         returned := form_encode(&state);
         url := f"{claude_authorize_url()}?code=true&client_id={client}&response_type=code&redirect_uri={target}&scope={scope}&code_challenge={challenge}&code_challenge_method=S256&state={returned}";
         ClaudePkceLogin {
-            verifier: verifier,
-            state: state,
+            verifier,
+            state,
             redirect_uri: redirect,
             authorize_url: url,
             dir: dir.text(),
             account: account.text(),
             deadline_ms: now_ms + LOGIN_TIMEOUT_MS,
-            loopback: loopback,
+            loopback,
         }
     }
 
@@ -1236,7 +1236,7 @@ fn begin_vendor_login(lane: prov_auth::Lane) -> prov_auth::AuthError!VendorCliLo
     }
     match prov_router::spawn_child_env(&argv, "", &keys, &vals) {
         c: prov_router::Child => {
-            return VendorCliLogin { lane: lane, child: c };
+            return VendorCliLogin { lane, child: c };
         },
         e: prov_router::NetError => {
             return prov_auth::AuthError::Io(f"failed to start {argv[0]} login ({e.message})");
@@ -1330,7 +1330,7 @@ fn status_of_line(line: &[u8], accepts_code: bool) -> LoginStatus {
             code = words[0].text();
         }
     }
-    LoginStatus { line: line.text(), url: url, user_code: code, accepts_code: accepts_code }
+    LoginStatus { line: line.text(), url, user_code: code, accepts_code }
 }
 
 fn status(line: &[u8], url: &[u8], user_code: &[u8], accepts_code: bool) -> LoginEvent {
@@ -1339,7 +1339,7 @@ fn status(line: &[u8], url: &[u8], user_code: &[u8], accepts_code: bool) -> Logi
             line: line.text(),
             url: url.text(),
             user_code: user_code.text(),
-            accepts_code: accepts_code,
+            accepts_code,
         }
     )
 }
@@ -1365,7 +1365,7 @@ pub struct LoginManager {
 impl LoginManager {
     // `base` rebases every endpoint ("" = production).
     pub fn new(env: prov_auth::EnvVars, base: &[u8]) -> LoginManager {
-        LoginManager { env: env, base: base.text(), active: .Idle, lane: .Claude }
+        LoginManager { env, base: base.text(), active: .Idle, lane: .Claude }
     }
 
     fn auth(&self) -> prov_auth::AuthError!prov_auth::AuthManager {

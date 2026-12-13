@@ -446,7 +446,7 @@ impl ComposerState {
     fn push_token(&mut self, kind: AttachmentKind, number: u32, label: &[u8], data: u8[]) {
         at := self.cursor;
         self.insert(label);
-        self.attachments.push(Attachment { kind: kind, number: number, data: data });
+        self.attachments.push(Attachment { kind, number, data });
         mut k: u64 = 0;
         while (k < self.markers.len()) && (self.markers[k].start < at) {
             k += 1;
@@ -599,7 +599,7 @@ impl ComposerState {
             markers.push(PasteMarker { start: m.start, end: m.end, attachment: k });
             tokens.push(TokenRef { kind: a.kind, number: a.number });
         }
-        Snapshot { text: self.text.copy(), cursor: self.cursor, markers: markers, tokens: tokens }
+        Snapshot { text: self.text.copy(), cursor: self.cursor, markers, tokens }
     }
 
     fn at_baseline(&self) -> bool {
@@ -987,7 +987,7 @@ impl DictationSetup {
                 selected = i;
             }
         }
-        DictationSetup { step: .Model, selected: selected, model: u8[], accelerator: u8[], record: record, gpu: gpu, icons: icons }
+        DictationSetup { step: .Model, selected, model: u8[], accelerator: u8[], record, gpu, icons }
     }
 
     pub fn title(&self) -> &'static str {
@@ -1050,7 +1050,7 @@ impl DictationSetup {
             },
             .Icons => {
                 icons := if index == 0 { IconStyle::NerdFont } else { IconStyle::Unicode };
-                return .Enable(DictationChoice { model: self.model.copy(), accelerator: self.accelerator.copy(), icons: icons, record: self.record });
+                return .Enable(DictationChoice { model: self.model.copy(), accelerator: self.accelerator.copy(), icons, record: self.record });
             }
         }
     }
@@ -1121,7 +1121,7 @@ pub struct ViewportState {
 
 impl ViewportState {
     pub fn new(cols: u16, rows: u16) -> ViewportState {
-        ViewportState { cols: cols, rows: rows, scroll: 0, follow_tail: true, content_lines: 0, selection: None, hit_map: HitRegion[] }
+        ViewportState { cols, rows, scroll: 0, follow_tail: true, content_lines: 0, selection: None, hit_map: HitRegion[] }
     }
 
     pub fn max_scroll(&self) -> u64 {
@@ -1200,7 +1200,7 @@ impl ViewportState {
     }
 
     pub fn push_hit(&mut self, rect: Rect, target: HoverTarget) {
-        self.hit_map.push(HitRegion { rect: rect, target: target });
+        self.hit_map.push(HitRegion { rect, target });
     }
 
     pub fn hit_test(&self, x: u16, y: u16) -> HoverTarget {

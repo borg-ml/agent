@@ -71,7 +71,7 @@ pub fn default_config() -> RelayConfig {
         client_email: u8[],
         project: u8[],
     };
-    RelayConfig { listen: net_tunnel::own(b"0.0.0.0:8443"), tls_cert: u8[], tls_key: u8[], ephemeral_tls: false, no_tls: false, max_conns: 1024, apns_enabled: false, apns: apns, fcm_enabled: false, fcm: fcm, push_per_minute: 30, push_timeout_ms: net_push::DEFAULT_TIMEOUT_MS }
+    RelayConfig { listen: net_tunnel::own(b"0.0.0.0:8443"), tls_cert: u8[], tls_key: u8[], ephemeral_tls: false, no_tls: false, max_conns: 1024, apns_enabled: false, apns, fcm_enabled: false, fcm, push_per_minute: 30, push_timeout_ms: net_push::DEFAULT_TIMEOUT_MS }
 }
 
 enum Cli {
@@ -413,7 +413,7 @@ impl RelayServer {
         }
         apns := net_push::ApnsSigner::new(copy_apns(&cfg.apns));
         fcm := net_push::FcmClient::new(copy_fcm(&cfg.fcm));
-        RelayServer { listener: listener, tls_ctx: tls_ctx, cert_pem: cert_pem, cfg: cfg, hosts: HostRec[], conns: RConn[], pushes: PushSlot[], jti: jti.val, next_id: 1, next_chan: 1, now: net_tunnel::now_ms(), apns: apns, fcm: fcm, stats: RelayStats { forwarded_frames: 0 } }
+        RelayServer { listener, tls_ctx, cert_pem, cfg, hosts: HostRec[], conns: RConn[], pushes: PushSlot[], jti: jti.val, next_id: 1, next_chan: 1, now: net_tunnel::now_ms(), apns, fcm, stats: RelayStats { forwarded_frames: 0 } }
     }
 
     pub fn port(&self) -> u64 {
@@ -538,7 +538,7 @@ impl RelayServer {
             }
             id := self.next_id;
             self.next_id += 1;
-            self.conns.push(RConn { id: id, conn: net_tunnel::Conn::new(s), role: .Http, http: net_http::HttpParser::request(), ws: net_http::WsDecoder::server(), host_id: u8[], chan: 0, device_id: u8[], closing: false, waiting_push: false, last_rx_ms: self.now, last_ping_ms: self.now });
+            self.conns.push(RConn { id, conn: net_tunnel::Conn::new(s), role: .Http, http: net_http::HttpParser::request(), ws: net_http::WsDecoder::server(), host_id: u8[], chan: 0, device_id: u8[], closing: false, waiting_push: false, last_rx_ms: self.now, last_ping_ms: self.now });
         }
     }
 
@@ -709,7 +709,7 @@ impl RelayServer {
             return;
         }
         if fresh {
-            self.hosts.push(HostRec { host_id: net_tunnel::own(host_id), identity_pub: presented, ident: ident, ticket: u8[], allowed: Allowed[], conn_id: 0, push_window_ms: 0, push_count: 0 });
+            self.hosts.push(HostRec { host_id: net_tunnel::own(host_id), identity_pub: presented, ident, ticket: u8[], allowed: Allowed[], conn_id: 0, push_window_ms: 0, push_count: 0 });
         }
         h := self.host_index(host_id) ?? return;
         old := self.hosts[h].conn_id;
@@ -898,7 +898,7 @@ impl RelayServer {
                     ffi_crypto::borg_identity_free(old.ident);
                 }
             }
-            self.hosts[h].allowed.push(Allowed { device_id: dev, ident: ident });
+            self.hosts[h].allowed.push(Allowed { device_id: dev, ident });
         } else if cmd == b"revoke" {
             dev := net_tunnel::unhex(arg) ?? return;
             mut k: u64 = 0;
@@ -983,7 +983,7 @@ impl RelayServer {
                     self.reject(i, 400, b"bad push request");
                 },
                 job: net_push::PushJob => {
-                    self.pushes.push(PushSlot { conn_id: self.conns[i].id, job: job });
+                    self.pushes.push(PushSlot { conn_id: self.conns[i].id, job });
                     self.conns[i].waiting_push = true;
                 }
             }
@@ -997,7 +997,7 @@ impl RelayServer {
                     self.reject(i, 400, b"bad push request");
                 },
                 job: net_push::PushJob => {
-                    self.pushes.push(PushSlot { conn_id: self.conns[i].id, job: job });
+                    self.pushes.push(PushSlot { conn_id: self.conns[i].id, job });
                     self.conns[i].waiting_push = true;
                 }
             }

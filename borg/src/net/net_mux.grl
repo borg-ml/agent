@@ -204,7 +204,7 @@ impl Scheduler {
             queues.push(LaneQueue { frames: Frame[], head: 0, bytes: 0 });
             credit.push(LaneCredit { tx_window: window, rx_window: window, consumed: 0 });
         }
-        Scheduler { queues: queues, credit: credit, l1_streak: 0, window: window, lane_cap: lane_cap }
+        Scheduler { queues, credit, l1_streak: 0, window, lane_cap }
     }
 
     pub fn queued_frames(&self, lane: u64) -> u64 {
@@ -264,7 +264,7 @@ impl Scheduler {
             return MuxError::TooLarge;
         }
         len := payload.len();
-        frame := Frame { lane: lane.wrap_u8(), kind: kind.wrap_u8(), stream_id: stream_id.wrap_u16(), flags: flags.wrap_u8(), payload: payload };
+        frame := Frame { lane: lane.wrap_u8(), kind: kind.wrap_u8(), stream_id: stream_id.wrap_u16(), flags: flags.wrap_u8(), payload };
         q := &mut self.queues[lane];
         if lane == L0_CONTROL {
             if q.len() >= MAX_CONTROL_FRAMES {

@@ -130,7 +130,7 @@ pub struct RenderEntry {
 
 impl RenderEntry {
     pub fn new(kind: RenderEntryKind, text: &[u8]) -> RenderEntry {
-        RenderEntry { kind: kind, label: u8[], text: text.copy(), time: u8[], meta: u8[], attachments: u8[][], message_attachment: false, from_agent: false, tool: ToolCallView::new("", "", "", ""), steps: PlanStepView[], plan_removed: 0, expanded: false, running: false, status: 0, started_ms: 0, ended_ms: 0 }
+        RenderEntry { kind, label: u8[], text: text.copy(), time: u8[], meta: u8[], attachments: u8[][], message_attachment: false, from_agent: false, tool: ToolCallView::new("", "", "", ""), steps: PlanStepView[], plan_removed: 0, expanded: false, running: false, status: 0, started_ms: 0, ended_ms: 0 }
     }
 
     pub fn tool(view: ToolCallView) -> RenderEntry {
@@ -171,7 +171,7 @@ pub struct RenderOptions {
 
 impl RenderOptions {
     pub fn new(width: u64) -> RenderOptions {
-        RenderOptions { width: width, now_ms: 0, hovered_entry: NO_INDEX, hovered_link: 0, pulse_phase_ms: 0, animate: true, viewport_h: 6, runs: RunView[], action_groups: ActionGroupView[] }
+        RenderOptions { width, now_ms: 0, hovered_entry: NO_INDEX, hovered_link: 0, pulse_phase_ms: 0, animate: true, viewport_h: 6, runs: RunView[], action_groups: ActionGroupView[] }
     }
 }
 
@@ -849,7 +849,7 @@ fn push_markdown(o: &mut Out, entry: u64, r: &tui_markdown::Rendered, info: &tui
                     if local.u64() <= r.links.len() {
                         url = r.links[local.u64() - 1].copy();
                     }
-                    o.links.push(LinkSpan { row: row, start: col, end: col + w, id: id, entry_idx: entry, url: url });
+                    o.links.push(LinkSpan { row, start: col, end: col + w, id, entry_idx: entry, url });
                 }
             }
             col += w;
@@ -975,7 +975,7 @@ fn render_message(o: &mut Out, idx: u64, entries: &RenderEntry[], end: u64, opts
     if e.running && !human_like {
         push_painted(o, idx, tui_markdown::StyledSpan[span("    ◌ responding", tui_term::fg(tui_term::CYAN))], bg);
     }
-    o.rows.push(RowRange { entry_idx: idx, start: start, end: o.lines.len() });
+    o.rows.push(RowRange { entry_idx: idx, start, end: o.lines.len() });
     for k in idx + 1..end {
         render_image(o, k, idx, &entries[k], w, bg);
     }
@@ -1217,7 +1217,7 @@ fn render_thinking(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions)
             o.push(row, m);
         }
     }
-    o.rows.push(RowRange { entry_idx: idx, start: start, end: o.lines.len() });
+    o.rows.push(RowRange { entry_idx: idx, start, end: o.lines.len() });
 }
 
 // ---- tools ----
@@ -1502,7 +1502,7 @@ fn render_solo_tool(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions
         l := prefix_row(&gutter, &body.lines[k], &mut m);
         o.push(l, m);
     }
-    o.rows.push(RowRange { entry_idx: idx, start: start, end: o.lines.len() });
+    o.rows.push(RowRange { entry_idx: idx, start, end: o.lines.len() });
 }
 
 fn run_state(opts: &RenderOptions, start: u64) -> RunView? {
@@ -1609,7 +1609,7 @@ fn render_solo_message(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOpti
     for k in rows.lines.len() {
         o.push(tui_markdown::StyledLine { spans: tui_markdown_copy(&rows.lines[k].spans), fill: rows.lines[k].fill }, rows.meta[k]);
     }
-    o.rows.push(RowRange { entry_idx: idx, start: start, end: o.lines.len() });
+    o.rows.push(RowRange { entry_idx: idx, start, end: o.lines.len() });
 }
 
 // Whether two operation entries are the same kind of work so a consecutive run of them
@@ -2004,7 +2004,7 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
             }
         }
     }
-    o.runs.push(ToolRunRange { start_entry: a, end_entry: b, header_row: header_row, content_start: content_start, content_end: content_end, total_rows: total, offset: offset, viewport_h: viewport, expanded: expanded, running: running, tools: visible_tools, groups: visible_groups });
+    o.runs.push(ToolRunRange { start_entry: a, end_entry: b, header_row, content_start, content_end, total_rows: total, offset, viewport_h: viewport, expanded, running, tools: visible_tools, groups: visible_groups });
 }
 
 // ---- cards ----
@@ -2107,7 +2107,7 @@ fn render_image(o: &mut Out, idx: u64, owner: u64, e: &RenderEntry, width: u64, 
     if e.text.len() != 0 {
         card_text(o, idx, &e.text, width, tui_term::fg(tui_term::DARK_GRAY));
     }
-    o.rows.push(RowRange { entry_idx: idx, start: start, end: o.lines.len() });
+    o.rows.push(RowRange { entry_idx: idx, start, end: o.lines.len() });
 }
 
 fn plan_rows(o: &mut Out, idx: u64, e: &RenderEntry, width: u64) {
@@ -2342,7 +2342,7 @@ fn render_card(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
             paint_bg(&mut o.lines[k], tui_term::MESSAGE_HOVER_BG);
         }
     }
-    o.rows.push(RowRange { entry_idx: idx, start: start, end: o.lines.len() });
+    o.rows.push(RowRange { entry_idx: idx, start, end: o.lines.len() });
 }
 
 // ---- transcript ----
@@ -2406,9 +2406,9 @@ pub fn append_segment(t: &mut RenderedTranscript, next_link: &mut u32, entries: 
     link_base := next_link.*;
     if entries.len() == 0 {
         return SegmentSpan {
-            seg_line_start: seg_line_start, content_line_start: seg_line_start, line_end: seg_line_start,
+            seg_line_start, content_line_start: seg_line_start, line_end: seg_line_start,
             link_start: link0, link_end: link0, row_start: row0, row_end: row0, run_start: run0, run_end: run0,
-            entry_start: entry_base, entry_end: entry_base, link_base: link_base, link_count: 0
+            entry_start: entry_base, entry_end: entry_base, link_base, link_count: 0
         };
     }
     content_line_start := if seg_line_start != 0 { seg_line_start + 1 } else { seg_line_start };
@@ -2471,19 +2471,19 @@ pub fn append_segment(t: &mut RenderedTranscript, next_link: &mut u32, entries: 
     t.rows = o.rows;
     t.runs = o.runs;
     return SegmentSpan {
-        seg_line_start: seg_line_start,
+        seg_line_start,
         content_line_start: content_line_start.min(line_end),
-        line_end: line_end,
+        line_end,
         link_start: link0,
-        link_end: link_end,
+        link_end,
         row_start: row0,
-        row_end: row_end,
+        row_end,
         run_start: run0,
-        run_end: run_end,
+        run_end,
         entry_start: entry_base,
         entry_end: entry_base + entries.len(),
-        link_base: link_base,
-        link_count: link_count
+        link_base,
+        link_count
     };
 }
 
@@ -2497,10 +2497,10 @@ pub fn splice_segment(dst: &mut RenderedTranscript, next_link: &mut u32, src: &R
     link_base := next_link.*;
     if sp.line_end <= sp.content_line_start {
         return SegmentSpan {
-            seg_line_start: seg_line_start, content_line_start: seg_line_start, line_end: seg_line_start,
+            seg_line_start, content_line_start: seg_line_start, line_end: seg_line_start,
             link_start: link0, link_end: link0, row_start: row0, row_end: row0, run_start: run0, run_end: run0,
             entry_start: new_entry_base, entry_end: new_entry_base + (sp.entry_end - sp.entry_start),
-            link_base: link_base, link_count: 0
+            link_base, link_count: 0
         };
     }
     if seg_line_start != 0 {
@@ -2575,14 +2575,14 @@ pub fn splice_segment(dst: &mut RenderedTranscript, next_link: &mut u32, src: &R
             viewport_h: r.viewport_h,
             expanded: r.expanded,
             running: r.running,
-            tools: tools,
-            groups: groups
+            tools,
+            groups
         });
     }
     next_link.* = link_base + sp.link_count;
     return SegmentSpan {
-        seg_line_start: seg_line_start,
-        content_line_start: content_line_start,
+        seg_line_start,
+        content_line_start,
         line_end: dst.lines.len(),
         link_start: link0,
         link_end: dst.links.len(),
@@ -2592,7 +2592,7 @@ pub fn splice_segment(dst: &mut RenderedTranscript, next_link: &mut u32, src: &R
         run_end: dst.runs.len(),
         entry_start: new_entry_base,
         entry_end: new_entry_base + (sp.entry_end - sp.entry_start),
-        link_base: link_base,
+        link_base,
         link_count: sp.link_count
     };
 }

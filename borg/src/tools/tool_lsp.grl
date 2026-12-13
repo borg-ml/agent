@@ -250,9 +250,9 @@ fn spec(id: &str, command: &str, args: string[], language: &str, extensions: str
     ServerSpec {
         id: id.to_string(),
         command: command.to_string(),
-        args: args,
+        args,
         language_id: language.to_string(),
-        extensions: extensions,
+        extensions,
         initialization_options: None,
         private_preamble: false,
     }
@@ -826,12 +826,12 @@ impl LspDocState {
             version = self.last[i].version + 1;
             self.last[i].version = version;
         } else {
-            self.last.push(DocVersion { path: path.text(), version: version });
+            self.last.push(DocVersion { path: path.text(), version });
         }
         if let Some(i) = find_doc(&self.open, path) {
             self.open.remove(i);
         }
-        self.open.push(DocVersion { path: path.text(), version: version });
+        self.open.push(DocVersion { path: path.text(), version });
         self.drop_published(path);
         if !was_open {
             out.push(
@@ -888,7 +888,7 @@ impl LspDocState {
             items = clone_value(d);
         }
         self.drop_published(path.bytes());
-        self.published.push(Published { path: path, items: items });
+        self.published.push(Published { path, items });
     }
 
     // The captured diagnostics of `path`, consumed.

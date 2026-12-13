@@ -1266,7 +1266,7 @@ pub fn parse_evdev_line(line: &[u8]) -> EvdevEvent {
     };
     btn := jget_str(&v, b"btn");
     if btn.len() > 0 {
-        return EvdevEvent::Button(ButtonEvent { btn: btn, down: jget_bool(&v, b"down") });
+        return EvdevEvent::Button(ButtonEvent { btn, down: jget_bool(&v, b"down") });
     }
     w := jget_i64(&v, b"wheel", 0);
     if w != 0 {
@@ -1292,7 +1292,7 @@ pub struct HoldClassifier {
 // Button not down at start -> Still; otherwise pending until released (Still) or held for the
 // threshold (Multiframe). Callers sample every CLASSIFY_TICK_MS.
 pub fn hold_classifier(threshold_ms: u64, now: u64, down_at_start: bool) -> HoldClassifier {
-    mut c := HoldClassifier { threshold_ms: threshold_ms, started_ms: now, result: Classify::Pending };
+    mut c := HoldClassifier { threshold_ms, started_ms: now, result: Classify::Pending };
     if !down_at_start {
         c.result = Classify::Still;
     }
@@ -1349,9 +1349,9 @@ pub fn frame_interval_ms(fps: u64) -> u64 {
 // and the BurstStart cue waits for frame 2 so a borderline slow tap never announces a burst.
 pub fn new_burst(use_release: bool, fps: u64, max_duration_ms: u64, now: u64) -> Burst {
     Burst {
-        use_release: use_release,
+        use_release,
         interval_ms: frame_interval_ms(fps),
-        max_duration_ms: max_duration_ms,
+        max_duration_ms,
         started_ms: now,
         next_due_ms: now,
         frames: 0,
@@ -1955,7 +1955,7 @@ pub fn hud_item(t: &Target, focused: bool) -> HudItem {
         status: s,
         prompt: t.latest_prompt.bytes().text(),
         response: t.latest_response.bytes().text(),
-        focused: focused
+        focused
     }
 }
 
@@ -2437,8 +2437,8 @@ fn install_signals() -> i64 {
 
 fn new_rt(cli: Cli, inst: Instance) -> Rt {
     Rt {
-        cli: cli,
-        inst: inst,
+        cli,
+        inst,
         sigfd: -1,
         interrupted: false,
         evdev: no_child(),
@@ -2843,7 +2843,7 @@ fn capture_multiframe(rt: &mut Rt, dir: &[u8], use_release: bool, context_file: 
         elapsed := now - burst.started_ms;
         path := capture_burst_frame(rt, burst_dir.bytes(), name.bytes())?;
         snapshot := read_context_file(context_file, rt.cli.context_max_age_secs, wall_ms());
-        frames.push(Frame { path: path, elapsed_ms: elapsed, snapshot: snapshot });
+        frames.push(Frame { path, elapsed_ms: elapsed, snapshot });
         burst.frame_done();
     }
     span_out.* = now_ms() - burst.started_ms;
@@ -3277,7 +3277,7 @@ fn open_session_window(rt: &mut Rt, session_id: &[u8], cwd: &[u8]) -> bool {
 
 fn new_dict(via_borgd: bool) -> Dict {
     Dict {
-        via_borgd: via_borgd,
+        via_borgd,
         ensure: Pending { fd: -1, buf: u8[], line: "".to_string(), done: true },
         stream: Pending { fd: -1, buf: u8[], line: "".to_string(), done: true },
         recording_id: "".to_string(),
@@ -3810,7 +3810,7 @@ fn capture_flow(rt: &mut Rt, rdir: &[u8]) -> CapErr!() {
         }
         context_path = resolve_context_file(rt.cli.context_file.bytes(), cwd.bytes());
         snapshot := read_context_file(context_path.bytes(), rt.cli.context_max_age_secs, wall_ms());
-        frames.push(Frame { path: path, elapsed_ms: 0, snapshot: snapshot });
+        frames.push(Frame { path, elapsed_ms: 0, snapshot });
         total = 1;
     }
     if !targets_done {
@@ -3897,7 +3897,7 @@ fn capture_flow(rt: &mut Rt, rdir: &[u8]) -> CapErr!() {
         session_id: target.session_id.bytes().text(),
         message_id: new_message_id(),
         text: prompt.bytes().text(),
-        attachments: attachments,
+        attachments,
         delivery: rt.cli.delivery
     };
     mut mode_label := "still".to_string();
@@ -4045,14 +4045,14 @@ fn record(rt: &mut Rt, dict: &mut Dict, rdir: &[u8], frames: &Frame[], is_multif
         scroll_hint = "Click to switch".to_string();
     }
     init := HudInit {
-        summary: summary,
+        summary,
         context: ctx,
         message: hint + " · Right-click to cancel",
         frame_count: fc,
         duration_ms: span,
         thumbnail: thumb,
         scroll_switch: scroll_on,
-        scroll_hint: scroll_hint
+        scroll_hint
     };
     dict.start(rt)?;
     if rt.cancelled() {

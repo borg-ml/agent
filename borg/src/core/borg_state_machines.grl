@@ -52,7 +52,7 @@ pub struct TransitionError {
 }
 
 fn reject(machine: Machine, state: u8, event: u8, violation: Violation) -> TransitionError {
-    TransitionError { machine: machine, state: state, event: event, violation: violation }
+    TransitionError { machine, state, event, violation }
 }
 
 // ---- 1. Turn lifecycle ------------------------------------------------------------------------
@@ -195,7 +195,7 @@ impl TurnPhase {
             .Fail(kind) => {
                 if self.is_active() {
                     turn := self.turn() ?? return reject(.Turn, state, event, .Illegal);
-                    return TurnPhase::Failed(TurnFailure { turn: turn, kind: kind });
+                    return TurnPhase::Failed(TurnFailure { turn, kind });
                 }
             },
             .RequestSent => {
@@ -358,20 +358,20 @@ impl EffectState {
         match self {
             .IntentLogged(_) => {
                 match ev {
-                    .Begin(proc) => { return EffectState::Executing(EffectRun { key: key, proc: copy_proc(proc) }); },
-                    .Crash => { return EffectState::Interrupted(Interruption { key: key, hint: .NeverStarted }); },
+                    .Begin(proc) => { return EffectState::Executing(EffectRun { key, proc: copy_proc(proc) }); },
+                    .Crash => { return EffectState::Interrupted(Interruption { key, hint: .NeverStarted }); },
                     _ => {}
                 }
             },
             .Executing(_) => {
                 match ev {
-                    .Settle(ok) => { return EffectState::Settled(Settlement { key: key, ok: ok }); },
+                    .Settle(ok) => { return EffectState::Settled(Settlement { key, ok }); },
                     .Crash => {
                         mut hint := RecoveryHint::Ambiguous;
                         if key.idempotent {
                             hint = .RetryIdempotent;
                         }
-                        return EffectState::Interrupted(Interruption { key: key, hint: hint });
+                        return EffectState::Interrupted(Interruption { key, hint });
                     },
                     _ => {}
                 }
@@ -379,7 +379,7 @@ impl EffectState {
             .Settled(s) => {
                 match ev {
                     // A settlement is durable; recovery leaves it alone.
-                    .Crash => { return EffectState::Settled(Settlement { key: key, ok: s.ok }); },
+                    .Crash => { return EffectState::Settled(Settlement { key, ok: s.ok }); },
                     _ => {}
                 }
             },
@@ -391,8 +391,8 @@ impl EffectState {
                         }
                         return EffectState::IntentLogged(key);
                     },
-                    .Reconcile(ok) => { return EffectState::Settled(Settlement { key: key, ok: ok }); },
-                    .Crash => { return EffectState::Interrupted(Interruption { key: key, hint: i.hint }); },
+                    .Reconcile(ok) => { return EffectState::Settled(Settlement { key, ok }); },
+                    .Crash => { return EffectState::Interrupted(Interruption { key, hint: i.hint }); },
                     _ => {}
                 }
             }
@@ -452,7 +452,7 @@ fn cas(direction: UndoDirection, check: &CasCheck, applied: UndoPointState) -> U
     if check.expected.eq(&check.actual) {
         return applied;
     }
-    UndoPointState::Conflicted(ConflictDiff { direction: direction, expected: check.expected, actual: check.actual })
+    UndoPointState::Conflicted(ConflictDiff { direction, expected: check.expected, actual: check.actual })
 }
 
 impl UndoPointState {
@@ -575,7 +575,7 @@ fn back_off(budget: StreamBudget, delay_ms: u64) -> StreamFsm {
     if budget.retries >= MAX_STREAM_RETRIES {
         return StreamFsm::Fatal(.Transient);
     }
-    StreamFsm::BackingOff(Backoff { budget: StreamBudget { auth_refreshes: budget.auth_refreshes, retries: budget.retries + 1 }, delay_ms: delay_ms })
+    StreamFsm::BackingOff(Backoff { budget: StreamBudget { auth_refreshes: budget.auth_refreshes, retries: budget.retries + 1 }, delay_ms })
 }
 
 impl StreamFsm {
@@ -730,7 +730,7 @@ impl WorkerEvent {
 }
 
 fn evicted(cause: ExitCause) -> WorkerFsm {
-    WorkerFsm::Dead(ExitStatus { cause: cause, code: 0 })
+    WorkerFsm::Dead(ExitStatus { cause, code: 0 })
 }
 
 impl WorkerFsm {
@@ -761,7 +761,7 @@ impl WorkerFsm {
             },
             .Ready(now) => {
                 match self {
-                    .Starting(pid) => { return WorkerFsm::Idle(IdleWorker { pid: pid, since_ms: now }); },
+                    .Starting(pid) => { return WorkerFsm::Idle(IdleWorker { pid, since_ms: now }); },
                     _ => {}
                 }
             },
@@ -951,7 +951,7 @@ impl SubagentPhase {
             },
             .NeedApproval(a) => {
                 match self {
-                    .Running(turn) => { return SubagentPhase::AwaitingApproval(ApprovalPause { turn: turn, approval: a.* }); },
+                    .Running(turn) => { return SubagentPhase::AwaitingApproval(ApprovalPause { turn, approval: a.* }); },
                     _ => {}
                 }
             },
@@ -991,7 +991,7 @@ impl HeldLease {
         if ttl_ms <= 0 {
             return reject(.Lease, 0, 0, .OutOfRange);
         }
-        HeldLease { key: key.to_string(), token: token, expires_ms: now_ms + ttl_ms }
+        HeldLease { key: key.to_string(), token, expires_ms: now_ms + ttl_ms }
     }
 
     pub fn renew(self, token: borg_types::LeaseToken, now_ms: i64, ttl_ms: i64) -> TransitionError!HeldLease {
@@ -1004,7 +1004,7 @@ impl HeldLease {
         if ttl_ms <= 0 {
             return reject(.Lease, 1, 1, .OutOfRange);
         }
-        HeldLease { key: self.key, token: token, expires_ms: now_ms + ttl_ms }
+        HeldLease { key: self.key, token, expires_ms: now_ms + ttl_ms }
     }
 
     // Guards a fenced write: the lease is unexpired and the store still names this token.

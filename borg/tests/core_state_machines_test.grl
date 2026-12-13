@@ -193,7 +193,7 @@ fn has_uuid(u: Uuid?) -> bool {
 fn uuid(n: u8) -> Uuid {
     mut bytes: [16]u8 = [0; 16];
     bytes[15] = n;
-    return Uuid { bytes: bytes };
+    return Uuid { bytes };
 }
 
 fn approval(n: u8) -> ApprovalId {
@@ -209,7 +209,7 @@ fn digest(n: u8) -> Digest {
 }
 
 fn key(idempotent: bool) -> EffectKey {
-    return EffectKey { seq: Seq(1), idempotent: idempotent };
+    return EffectKey { seq: Seq(1), idempotent };
 }
 
 fn limits() -> WorkerLimits {
@@ -217,11 +217,11 @@ fn limits() -> WorkerLimits {
 }
 
 fn tick(now_ms: i64, rss_bytes: u64) -> WorkerTick {
-    return WorkerTick { now_ms: now_ms, rss_bytes: rss_bytes, limits: limits() };
+    return WorkerTick { now_ms, rss_bytes, limits: limits() };
 }
 
 fn sub(expires_ms: i64) -> AuthGrant {
-    return AuthGrant { method: .Subscription, expires_ms: expires_ms };
+    return AuthGrant { method: .Subscription, expires_ms };
 }
 
 // Every (state, event) pair of the Turn machine against its legality table.
@@ -904,7 +904,7 @@ fn shot_of(s: &CaptureState) -> u32 {
 }
 
 fn burst(mode: CaptureMode, evdev: bool, frames: u32, end: BurstEnd) -> TransitionError!CaptureState {
-    mut s := CaptureState::Idle.next(&.Start(CaptureStart { mode: mode, held: true, evdev_release: evdev }))?;
+    mut s := CaptureState::Idle.next(&.Start(CaptureStart { mode, held: true, evdev_release: evdev }))?;
     for i in frames.u64() {
         s = s.next(&.Frame)?;
     }

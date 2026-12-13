@@ -165,12 +165,12 @@ fn claude_row(
         ModelCaps {
             model: wire.text(),
             thinking: !id.starts_with("claude-3-"),
-            adaptive: adaptive,
-            required: required,
+            adaptive,
+            required,
             efforts: claude_efforts(efforts),
-            default_out: default_out,
-            max_out: max_out,
-            fast: fast,
+            default_out,
+            max_out,
+            fast,
         }
     )
 }
@@ -677,7 +677,7 @@ pub enum ProviderEvent {
 }
 
 pub fn failure(class: HttpErrorClass, code: &[u8], message: &[u8]) -> ProviderEvent {
-    .ProviderError(ProviderFailure { class: class, code: code.text(), message: message.text() })
+    .ProviderError(ProviderFailure { class, code: code.text(), message: message.text() })
 }
 
 // A stream that ended before its protocol's completion rule held. Retryable.

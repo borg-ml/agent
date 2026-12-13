@@ -118,7 +118,7 @@ fn new_host() -> Host {
         ffi_crypto::borg_root_sign_cert(root.val, &server_pub, &mut cert, &mut cn);
         ffi_crypto::borg_psk_generate(psk.cptr_mut());
     }
-    return Host { identity: identity, root: root.val, root_pub: root_pub, cert: own(cert[..cn.val]), psk: psk, host_id: net_tunnel::identity_device_id(identity) };
+    return Host { identity, root: root.val, root_pub, cert: own(cert[..cn.val]), psk, host_id: net_tunnel::identity_device_id(identity) };
 }
 
 fn free_host(h: &Host) {
@@ -518,7 +518,7 @@ fn mini_req(addr: &[u8], cctx: u64, req: &[u8]) -> MiniReq {
     s := net_tunnel::TlsStream::client(tcp, cctx, b"127.0.0.1")!;
     mut conn := net_tunnel::Conn::new(s);
     conn.send(req);
-    return MiniReq { conn: conn, parser: net_http::HttpParser::response(), done: false, status: 0, body: u8[] };
+    return MiniReq { conn, parser: net_http::HttpParser::response(), done: false, status: 0, body: u8[] };
 }
 
 impl MiniReq {
@@ -775,7 +775,7 @@ fn mock_tls(name: &str, alpn: &[u8]) -> MockTls {
     cert_file := write_tmp(&cert_name, cert[..cn.val]);
     key_file := write_tmp(&key_name, key[..kn.val]);
     ctx := net_tunnel::tls_server_ctx(cert_file[..], key_file[..], alpn)!;
-    return MockTls { listener: net_tunnel::TcpListener::bind(b"127.0.0.1:0")!, ctx: ctx, cert_file: cert_file, key_file: key_file };
+    return MockTls { listener: net_tunnel::TcpListener::bind(b"127.0.0.1:0")!, ctx, cert_file, key_file };
 }
 
 fn mock_close(m: &mut MockTls) {

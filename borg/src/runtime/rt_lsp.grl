@@ -675,7 +675,7 @@ impl LspPool {
             Some(scope) => tool_lsp::discover_root(path.bytes(), scope.bytes(), false),
             None => tool_lsp::discover_root(path.bytes(), session_root, true)
         };
-        Document { path: path, spec: spec, root: root }
+        Document { path, spec, root }
     }
 
     // Finds or creates the slot for `doc`, recording the caller as an owner. A server that died
@@ -1120,7 +1120,7 @@ impl LspPool {
             policy = tool_lsp::LspPathPolicy::Unrestricted;
         }
         scope := policy.scope_key();
-        caller := Caller { owner: session_root.text(), policy: policy, scope: scope, borg_home: borg_home.text() };
+        caller := Caller { owner: session_root.text(), policy, scope, borg_home: borg_home.text() };
         started := tool_builtins::now_ms();
         outcome := self.run(name, args_json, &caller, session_root.bytes(), now_ms);
         elapsed := tool_builtins::now_ms() - started;

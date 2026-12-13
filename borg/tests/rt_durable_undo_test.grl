@@ -726,7 +726,7 @@ fn effects_crash(t: &mut Tally, st: &mut DurableStore, dir: &str) -> BorgError!(
         b""
     )?;
     reused := ProcessIdentity {
-        pid: pid,
+        pid,
         start_ticks: live.start_ticks + 1,
         boot_id: live.boot_id.bytes().text(),
     };

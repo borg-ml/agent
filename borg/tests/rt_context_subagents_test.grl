@@ -91,7 +91,7 @@ fn stored_session(st: u64, s: &borg_types::SessionId) -> StoredSession? {
     d.text()?;
     d.text()?;
     phase := d.text()?;
-    StoredSession { parent: parent, team_path: team, phase: phase }
+    StoredSession { parent, team_path: team, phase }
 }
 
 fn has_watch(v: &(borg_types::WatchId?), w: borg_types::WatchId) -> bool {

@@ -161,7 +161,7 @@ pub fn parse_url(url: &[u8]) -> NetError!Url {
     if (host.len() == 0) || (port == 0) || (port > 65535) {
         return net_error("bad_url", "URL has no host or an invalid port");
     }
-    Url { tls: tls, host: host, port: port, target: target }
+    Url { tls, host, port, target }
 }
 
 // `url` with its scheme and authority replaced by `base` (an endpoint override such as a local
@@ -321,7 +321,7 @@ impl HttpPool {
         if self.dns.len() >= MAX_DNS_ENTRIES {
             self.dns.remove(0);
         }
-        self.dns.push(DnsEntry { host: host.text(), addr: addr, expires_ms: now + DNS_TTL_MS });
+        self.dns.push(DnsEntry { host: host.text(), addr, expires_ms: now + DNS_TTL_MS });
         addr
     }
 
@@ -377,11 +377,11 @@ impl HttpPool {
             HttpPool::close_idle(oldest);
         }
         self.idle.push(IdleConn {
-            tls: tls,
+            tls,
             host: host.text(),
-            port: port,
-            fd: fd,
-            tls_handle: tls_handle,
+            port,
+            fd,
+            tls_handle,
             last_used_ms: now,
         });
     }
@@ -1071,10 +1071,10 @@ pub fn start_turn(
     limits: Limits
 ) -> TurnStream {
     TurnStream {
-        family: family,
-        request: request,
-        policy: policy,
-        limits: limits,
+        family,
+        request,
+        policy,
+        limits,
         conn: Connection::closed(),
         anthropic: prov_anthropic::Stream::new(),
         responses: prov_openai::ResponsesStream::new(),
@@ -2189,7 +2189,7 @@ fn spawn_with(argv: &string[], cwd: &[u8], envp: &u8[][], stderr_mode: u32) -> N
         proc.stderr_fd = -1;
     }
     Child {
-        proc: proc,
+        proc,
         lines: prov_types::LineFeed::new(),
         queue: string[],
         open: true,
@@ -2475,7 +2475,7 @@ pub fn spawn_acp(argv: &string[], cwd: &[u8], vendor: prov_acp::Vendor) -> NetEr
     keys := ["GEMINI_API_KEY".to_string(), "GOOGLE_API_KEY".to_string()];
     vals := ["".to_string(), "".to_string()];
     child := spawn_child_env(argv, cwd, &keys, &vals)?;
-    AcpProcess { child: child, client: prov_acp::AcpClient::new(vendor), raw_id: RAW_ID_BASE }
+    AcpProcess { child, client: prov_acp::AcpClient::new(vendor), raw_id: RAW_ID_BASE }
 }
 
 impl AcpProcess {

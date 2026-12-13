@@ -178,7 +178,7 @@ fn depth_of(path: &[u8]) -> u64 {
 impl SubagentSupervisor {
     // Registers (and persists) the `/root` session.
     pub fn new(store: u64, root: borg_types::SessionId, cwd: &str, provider: &str, model: &str) -> borg_types::BorgError!SubagentSupervisor {
-        mut sup := SubagentSupervisor { store: store, cwd: cwd.to_string(), provider: provider.to_string(), model: model.to_string(), director: root, director_epoch: 0, nodes: AgentNode[] };
+        mut sup := SubagentSupervisor { store, cwd: cwd.to_string(), provider: provider.to_string(), model: model.to_string(), director: root, director_epoch: 0, nodes: AgentNode[] };
         sup.persist_session(&root, None, ROOT_PATH.bytes())?;
         sup.nodes.push(AgentNode { session: root, parent: None, path: ROOT_PATH.to_string(), phase: .IdleReady });
         sup.persist_phase(0)?;
@@ -187,8 +187,8 @@ impl SubagentSupervisor {
 
     // Restores a persisted `/root` node into memory without rewriting SQLite.
     pub fn restore_root(store: u64, root: borg_types::SessionId, cwd: &str, provider: &str, model: &str, phase: borg_state_machines::SubagentPhase) -> SubagentSupervisor {
-        mut sup := SubagentSupervisor { store: store, cwd: cwd.to_string(), provider: provider.to_string(), model: model.to_string(), director: root, director_epoch: 0, nodes: AgentNode[] };
-        sup.nodes.push(AgentNode { session: root, parent: None, path: ROOT_PATH.to_string(), phase: phase });
+        mut sup := SubagentSupervisor { store, cwd: cwd.to_string(), provider: provider.to_string(), model: model.to_string(), director: root, director_epoch: 0, nodes: AgentNode[] };
+        sup.nodes.push(AgentNode { session: root, parent: None, path: ROOT_PATH.to_string(), phase });
         sup
     }
 
@@ -215,7 +215,7 @@ impl SubagentSupervisor {
         if self.index_of_session(&parent) == None || self.index_of_session(&session) != None || self.index_of(path.bytes()) != None {
             return false;
         }
-        self.nodes.push(AgentNode { session: session, parent: Some(parent), path: path.to_string(), phase: phase });
+        self.nodes.push(AgentNode { session, parent: Some(parent), path: path.to_string(), phase });
         true
     }
 
@@ -326,7 +326,7 @@ impl SubagentSupervisor {
         }
         parent := self.nodes[parent_index].session;
         self.persist_session(&session, Some(parent), path.bytes())?;
-        self.nodes.push(AgentNode { session: session, parent: Some(parent), path: path.to_string(), phase: .Starting });
+        self.nodes.push(AgentNode { session, parent: Some(parent), path: path.to_string(), phase: .Starting });
         self.persist_phase(self.nodes.len() - 1)?;
         path
     }
@@ -484,7 +484,7 @@ impl Goal {
         if has_budget == 1 {
             token_budget = Some(budget);
         }
-        Goal { goal_id: goal_id, session_id: session, objective: objective, status: status, token_budget: token_budget, updated_ms: updated }
+        Goal { goal_id, session_id: session, objective, status, token_budget, updated_ms: updated }
     }
 }
 
@@ -537,7 +537,7 @@ impl PlanSnapshot {
         for it in &self.items {
             items.push(PlanItem { id: it.id, content: it.content.to_string(), status: it.status });
         }
-        PlanSnapshot { revision: self.revision, items: items }
+        PlanSnapshot { revision: self.revision, items }
     }
 }
 
@@ -581,7 +581,7 @@ fn latest_payload(store: u64, session: &borg_types::SessionId, kind: u32) -> bor
 
 impl GoalPlanManager {
     pub fn new(store: u64) -> GoalPlanManager {
-        GoalPlanManager { store: store, goals: Goal[], plans: SessionPlan[] }
+        GoalPlanManager { store, goals: Goal[], plans: SessionPlan[] }
     }
 
     fn goal_index(&self, session: &borg_types::SessionId) -> u64? {
@@ -638,7 +638,7 @@ impl GoalPlanManager {
                 }
             }
         }
-        self.save_goal(Goal { goal_id: new_uuid(), session_id: session.*, objective: objective.to_string(), status: .Active, token_budget: token_budget, updated_ms: now_ms() })
+        self.save_goal(Goal { goal_id: new_uuid(), session_id: session.*, objective: objective.to_string(), status: .Active, token_budget, updated_ms: now_ms() })
     }
 
     // A Blocked (or Complete) goal returns to Active only with `authorize_resume`.
@@ -721,14 +721,14 @@ impl GoalPlanManager {
             d.i64() ?? return err(.Protocol, "plan", "corrupt plan record");
             id := borg_types::Uuid::parse(&id_text) ?? return err(.Protocol, "plan", "bad plan item id");
             status := PlanStatus::parse(&status_text) ?? return err(.Protocol, "plan", "bad plan status");
-            items.push(PlanItem { id: id, content: content, status: status });
+            items.push(PlanItem { id, content, status });
         }
         mut revision: u64 = 0;
         if let Some(raw) = latest_payload(self.store, session, EV_PLAN_REVISION)? {
             mut rd := rt_context::Dec::new(&raw);
             revision = rd.u64() ?? return err(.Protocol, "plan", "corrupt revision event");
         }
-        PlanSnapshot { revision: revision, items: items }
+        PlanSnapshot { revision, items }
     }
 
     // The session's ordered plan (from plan_items on first use).
@@ -738,7 +738,7 @@ impl GoalPlanManager {
         }
         plan := self.load_plan(session)?;
         out := plan.clone();
-        self.plans.push(SessionPlan { session: session.*, plan: plan });
+        self.plans.push(SessionPlan { session: session.*, plan });
         out
     }
 
@@ -779,7 +779,7 @@ impl GoalPlanManager {
                 }
                 id = given;
             }
-            next.push(PlanItem { id: id, content: input.content.to_string(), status: input.status });
+            next.push(PlanItem { id, content: input.content.to_string(), status: input.status });
         }
         sid := sid_text(session);
         for old in &current.items {
@@ -819,12 +819,12 @@ impl GoalPlanManager {
             _seq: u64 => {},
             e2: borg_types::BorgError => { return PlanError::Store(e2); }
         }
-        plan := PlanSnapshot { revision: revision, items: next };
+        plan := PlanSnapshot { revision, items: next };
         out := plan.clone();
         if let Some(i) = self.plan_index(session) {
             self.plans[i].plan = plan;
         } else {
-            self.plans.push(SessionPlan { session: session.*, plan: plan });
+            self.plans.push(SessionPlan { session: session.*, plan });
         }
         out
     }
@@ -904,7 +904,7 @@ impl TeamMessage {
             reply_to = Some(get_uuid(&mut d)?);
         }
         state := DeliveryState::from_u8(d.u8()?)?;
-        TeamMessage { message_id: id, from: borg_types::SessionId { uuid: from }, to: borg_types::SessionId { uuid: to }, body: body, wake: wake, delivery: delivery, reply_to: reply_to, state: state }
+        TeamMessage { message_id: id, from: borg_types::SessionId { uuid: from }, to: borg_types::SessionId { uuid: to }, body, wake, delivery, reply_to, state }
     }
 }
 
@@ -953,7 +953,7 @@ pub struct TeamBus {
 
 impl TeamBus {
     pub fn new(store: u64) -> TeamBus {
-        TeamBus { store: store, members: borg_types::SessionId[], messages: TeamMessage[] }
+        TeamBus { store, members: borg_types::SessionId[], messages: TeamMessage[] }
     }
 
     // Rebuilds the bus for `members` from their journals (messages and every state change).
@@ -1025,7 +1025,7 @@ impl TeamBus {
         if delivery == .Steer {
             state = .Delivered;
         }
-        msg := TeamMessage { message_id: new_uuid(), from: from, to: to, body: body.to_string(), wake: wake, delivery: delivery, reply_to: reply_to, state: state };
+        msg := TeamMessage { message_id: new_uuid(), from, to, body: body.to_string(), wake, delivery, reply_to, state };
         payload := msg.encode();
         rt_context::append_event(self.store, &to.uuid.format(), EV_TEAM_MESSAGE, &payload, true)?;
         id := msg.message_id;
@@ -1181,7 +1181,7 @@ pub struct WatcherHub {
 }
 
 fn wake(recipient: borg_types::SessionId, reason: WakeReason, detail: &str) -> WakeupNotification {
-    WakeupNotification { recipient: recipient, reason: reason, watch_id: None, subject: None, approval: None, message_id: None, detail: detail.to_string() }
+    WakeupNotification { recipient, reason, watch_id: None, subject: None, approval: None, message_id: None, detail: detail.to_string() }
 }
 
 impl WatcherHub {
@@ -1198,7 +1198,7 @@ impl WatcherHub {
         for _ in &watch.targets {
             settled.push(false);
         }
-        self.agents.push(AgentWatchState { watch: watch, settled: settled });
+        self.agents.push(AgentWatchState { watch, settled });
         id
     }
 
@@ -1221,7 +1221,7 @@ impl WatcherHub {
                         pending += 1;
                     }
                 }
-                out.push(WatchInfo { watch_id: a.watch.watch_id, owner_session: a.watch.owner_session, label: a.watch.label.to_string(), kind: .Agent, pending: pending });
+                out.push(WatchInfo { watch_id: a.watch.watch_id, owner_session: a.watch.owner_session, label: a.watch.label.to_string(), kind: .Agent, pending });
             }
         }
         for x in &self.externals {
@@ -1251,7 +1251,7 @@ impl WatcherHub {
     // Parks `owner` in wait_agent on `children`; it wakes on the first child to become idle,
     // exit or request approval, or on a wake=true message to `owner`.
     pub fn wait_agent(&mut self, owner: borg_types::SessionId, children: borg_types::SessionId[]) {
-        self.waiters.push(Waiter { owner: owner, children: children });
+        self.waiters.push(Waiter { owner, children });
     }
 
     pub fn is_waiting(&self, owner: &borg_types::SessionId) -> bool {

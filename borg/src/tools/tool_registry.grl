@@ -62,7 +62,7 @@ pub struct PermissionPolicy {
 
 impl PermissionPolicy {
     pub fn new(mode: PermissionMode, workspace_root: &[u8]) -> PermissionPolicy {
-        mut policy := PermissionPolicy { mode: mode, roots: string[], grants: string[] };
+        mut policy := PermissionPolicy { mode, roots: string[], grants: string[] };
         policy.add_root(workspace_root);
         policy
     }
@@ -531,7 +531,7 @@ pub fn verify_human_approval(
     verifier.confirmed.insert(key, expires);
     HumanConfirmationToken {
         action_hash: action_hash.*,
-        nonce: nonce,
+        nonce,
         expires_ms: expires,
         minted: Minted {},
     }

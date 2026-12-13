@@ -349,7 +349,7 @@ pub fn run_capture(argv: &u8[][], env_entries: &u8[][]?, max_out: u64, max_err: 
         stderr: err,
         state: st.state,
         code: st.code,
-        truncated: truncated
+        truncated
     });
 }
 
