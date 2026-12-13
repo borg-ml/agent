@@ -67,7 +67,11 @@ static int wsa_result(int rc) {
     return rc == SOCKET_ERROR ? fail(linux_error(WSAGetLastError())) : rc;
 }
 
+/* One identity function per pointer kind: Grail gives one C symbol one prototype. */
 __declspec(dllexport) uintptr_t borg_client_addr(const void *p) { return (uintptr_t)p; }
+__declspec(dllexport) uintptr_t borg_client_addr_mut(void *p) { return (uintptr_t)p; }
+__declspec(dllexport) uintptr_t borg_client_addr_str(const char *p) { return (uintptr_t)p; }
+__declspec(dllexport) uintptr_t borg_client_addr_slot(const void **p) { return (uintptr_t)p; }
 POSIX(memcpy);
 __declspec(dllexport) void *borg_memcpy(void *dst, const void *src, size_t n) { return memcpy(dst, src, n); }
 POSIX(memmove);

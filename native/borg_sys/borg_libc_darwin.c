@@ -21,7 +21,11 @@ enum {
     GRL_NOSIGNAL = 16384
 };
 
+/* One identity function per pointer kind: Grail gives one C symbol one prototype. */
 uintptr_t borg_client_addr(const void *p) { return (uintptr_t)p; }
+uintptr_t borg_client_addr_mut(void *p) { return (uintptr_t)p; }
+uintptr_t borg_client_addr_str(const char *p) { return (uintptr_t)p; }
+uintptr_t borg_client_addr_slot(const void **p) { return (uintptr_t)p; }
 
 /* Grail reads this value immediately after a failed call. Never change the
  * thread's native errno: C libraries and Grail's Darwin runtime use it too. */
