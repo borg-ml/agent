@@ -748,7 +748,7 @@ fn tls_io(rc: i32, n: u64) -> Io {
 // A TCP stream with optional TLS (`ssl` 0 = plaintext, e.g. behind a reverse proxy).
 pub struct TlsStream {
     pub tcp: TcpStream,
-    pub ssl: u64,
+    ssl: u64,
     pub ready: bool
 }
 
@@ -1798,7 +1798,7 @@ pub struct TunnelLink {
     upgrade: WsUpgrader,
     upgrading: bool,
     pub http_status: u64,
-    pub max_backlog: u64,
+    max_backlog: u64,
     pub closed: bool
 }
 
@@ -2091,7 +2091,7 @@ pub struct RelayHost {
     pub http_status: u64,
     pub keys: ServerKeys,
     pub chans: HostChan[],
-    pub max_backlog: u64,
+    max_backlog: u64,
     pub closed: bool
 }
 

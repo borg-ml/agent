@@ -147,25 +147,6 @@ pub fn message_badge_colors(accent: Color) -> Badge {
     return Badge { bg: bg, text: text };
 }
 
-// The one built-in theme (§1.3: no presets in 0.4.0) with its user-overridable tokens.
-pub struct Theme {
-    pub user_label_color: Color,
-    pub user_message_color: Color,
-    pub assistant_label_color: Color,
-    pub assistant_message_color: Color
-}
-
-impl Theme {
-    pub fn builtin() -> Theme {
-        return Theme {
-            user_label_color: USER_LABEL_BLUE,
-            user_message_color: USER_TEXT,
-            assistant_label_color: BORG_ORANGE,
-            assistant_message_color: Color::rgb(255, 255, 255)
-        };
-    }
-}
-
 // `#RRGGBB` → color, as the settings validator accepts it.
 pub fn parse_hex_color(text: &[u8]) -> Color? {
     if (text.len() != 7) || (text[0] != 35) {

@@ -54,7 +54,6 @@ pub struct UndoApplied {
     pub checkpoint_id: u64,
     pub turn: TurnId,
     pub files: u64,
-    pub forced: bool,
     pub state: UndoPointState
 }
 
@@ -438,7 +437,6 @@ fn apply(
             checkpoint_id: cp.checkpoint_id,
             turn: cp.turn,
             files: cp.files.len(),
-            forced: force,
             state: state,
         }
     )

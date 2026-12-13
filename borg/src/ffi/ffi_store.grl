@@ -76,12 +76,12 @@ pub @c struct BorgBlobInfo {
 pub @c struct BorgStoreStats {
     pub batches: u64,
     pub ops: u64,
-    pub barrier_batches: u64,
-    pub max_batch: u64,
-    pub busy_errors: u64,
+    barrier_batches: u64,
+    max_batch: u64,
+    busy_errors: u64,
     pub checkpoints: u64,
     pub fts_rows_indexed: u64,
-    pub fts_catalog_cursor: u64,
+    fts_catalog_cursor: u64,
     pub fts_errors: u64
 }
 

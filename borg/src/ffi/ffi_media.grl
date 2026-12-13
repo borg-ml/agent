@@ -104,10 +104,10 @@ pub @c struct BorgAudioLevel {
 
 // Energy VAD: the first four fields are configuration, the rest is state (borg_vad_init).
 pub @c struct BorgVad {
-    pub margin_db: f32,
-    pub min_speech_dbfs: f32,
+    margin_db: f32,
+    min_speech_dbfs: f32,
     pub attack_frames: u32,
-    pub hangover_frames: u32,
+    hangover_frames: u32,
     pub noise_floor_dbfs: f32,
     pub above: u32,
     pub hang: u32,
@@ -126,7 +126,7 @@ pub @c struct BorgDictRuntime {
     pub install_dir: [1024]u8,
     pub runtime_dir: [1024]u8,
     pub server_bin: [1024]u8,
-    pub cli_bin: [1024]u8,
+    cli_bin: [1024]u8,
     pub model_path: [1024]u8
 }
 
@@ -135,28 +135,28 @@ pub @c struct BorgDictResult {
     pub text: CMutPtr,
     pub http_status: i32,
     pub audio_ms: f64,
-    pub request_ms: f64,
-    pub total_ms: f64,
-    pub rtfx: f64
+    request_ms: f64,
+    total_ms: f64,
+    rtfx: f64
 }
 
 pub @c struct BorgCuaCaps {
     pub platform: i32,
     pub wayland: i32,
     pub x11: i32,
-    pub session_bus: i32,
-    pub atspi: i32,
-    pub uinput_writable: i32,
-    pub wtype: i32,
-    pub xdotool: i32,
+    session_bus: i32,
+    atspi: i32,
+    uinput_writable: i32,
+    wtype: i32,
+    xdotool: i32,
     pub borg_display: i32,
-    pub grim: i32,
-    pub slurp: i32,
-    pub dms: i32,
-    pub swiftc: i32,
-    pub screencapture: i32,
-    pub powershell: i32,
-    pub desktop_input: i32,
+    grim: i32,
+    slurp: i32,
+    dms: i32,
+    swiftc: i32,
+    screencapture: i32,
+    powershell: i32,
+    desktop_input: i32,
     pub private_display: i32,
     pub borg_display_path: [1024]u8,
     pub screenshot_backend: [16]u8

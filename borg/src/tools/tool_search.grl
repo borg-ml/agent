@@ -250,8 +250,8 @@ pub fn parse_choice(spelling: &[u8]) -> SearchError!Choice {
 pub struct SearchRequest {
     pub query: string,
     pub max_results: u64,
-    pub include_domains: string[],
-    pub exclude_domains: string[]
+    include_domains: string[],
+    exclude_domains: string[]
 }
 
 fn validate_domains(domains: &string[], field: &str) -> SearchError!() {

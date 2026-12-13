@@ -222,9 +222,8 @@ pub struct ToolRunRange {
 pub struct LineMeta {
     pub entry_idx: u64,
     pub is_code_gutter: bool,
-    pub is_wrapped_cont: bool,
     pub diff_kind: u8,
-    pub split_divider_col: u64,
+    split_divider_col: u64,
     pub content_start: u64,
     pub content_end: u64,
     pub has_elapsed_tail: bool
@@ -261,12 +260,11 @@ fn line_of(spans: tui_markdown::StyledSpan[]) -> tui_markdown::StyledLine {
 }
 
 fn text_meta(entry: u64, line: &tui_markdown::StyledLine) -> LineMeta {
-    return LineMeta { entry_idx: entry, is_code_gutter: false, is_wrapped_cont: false, diff_kind: 0, split_divider_col: 0, content_start: 0, content_end: line.width(), has_elapsed_tail: false };
+    return LineMeta { entry_idx: entry, is_code_gutter: false, diff_kind: 0, split_divider_col: 0, content_start: 0, content_end: line.width(), has_elapsed_tail: false };
 }
 
 fn info_meta(entry: u64, info: &tui_markdown::LineInfo, line: &tui_markdown::StyledLine) -> LineMeta {
     mut m := text_meta(entry, line);
-    m.is_wrapped_cont = info.cont;
     m.content_start = info.gutter;
     if info.kind == tui_markdown::LINE_CODE {
         m.is_code_gutter = info.gutter > 0;
@@ -812,7 +810,7 @@ impl Out {
     }
     fn blank(&mut self) {
         self.lines.push(tui_markdown::StyledLine::empty());
-        self.meta.push(LineMeta { entry_idx: NO_INDEX, is_code_gutter: false, is_wrapped_cont: false, diff_kind: 0, split_divider_col: 0, content_start: 0, content_end: 0, has_elapsed_tail: false });
+        self.meta.push(LineMeta { entry_idx: NO_INDEX, is_code_gutter: false, diff_kind: 0, split_divider_col: 0, content_start: 0, content_end: 0, has_elapsed_tail: false });
     }
 }
 
@@ -879,7 +877,7 @@ fn badge_header(label: &[u8], accent: tui_term::Color, bg: tui_term::Color) -> t
 }
 
 fn pad_meta(idx: u64) -> LineMeta {
-    return LineMeta { entry_idx: idx, is_code_gutter: false, is_wrapped_cont: false, diff_kind: 0, split_divider_col: 0, content_start: MESSAGE_PAD, content_end: MESSAGE_PAD, has_elapsed_tail: false };
+    return LineMeta { entry_idx: idx, is_code_gutter: false, diff_kind: 0, split_divider_col: 0, content_start: MESSAGE_PAD, content_end: MESSAGE_PAD, has_elapsed_tail: false };
 }
 
 fn push_painted(o: &mut Out, idx: u64, spans: tui_markdown::StyledSpan[], bg: tui_term::Color) {
@@ -1596,7 +1594,6 @@ fn message_rows(idx: u64, e: &RenderEntry, prefix: &[u8], width: u64, hovered: b
         mut line := line_of(clip_spans(&spans, avail.max(1)));
         mut m := text_meta(idx, &line);
         m.content_start = lead;
-        m.is_wrapped_cont = n > 0;
         if hovered {
             paint_bg(&mut line, tui_term::MESSAGE_HOVER_BG);
         }
@@ -2061,7 +2058,6 @@ fn card_text(o: &mut Out, idx: u64, text: &[u8], width: u64, style: tui_term::St
             if k > 0 {
                 m.content_start += hang;
             }
-            m.is_wrapped_cont = k > 0;
             o.push(tui_markdown::StyledLine { spans: tui_markdown_copy(&r.spans), fill: r.fill }, m);
         }
     }
@@ -2092,10 +2088,9 @@ fn notice_rows(o: &mut Out, idx: u64, e: &RenderEntry, width: u64) {
     for k, l in &line_ranges_of(&text) {
         mut rows := tui_markdown::StyledLine[];
         tui_markdown::wrap_spans(&tui_markdown::StyledSpan[span(l, tui_term::fg(color))], width, if k == 0 { &first } else { &cont }, &cont, tui_term::RESET, true, &mut rows);
-        for j, r in &rows {
+        for r in &rows {
             mut m := text_meta(idx, r);
             m.content_start = tui_term::text_width(&lead);
-            m.is_wrapped_cont = j > 0;
             o.push(tui_markdown::StyledLine { spans: tui_markdown_copy(&r.spans), fill: r.fill }, m);
         }
     }
@@ -2162,10 +2157,9 @@ fn plan_rows(o: &mut Out, idx: u64, e: &RenderEntry, width: u64) {
         cont := tui_markdown::StyledSpan[span(&spaces(5), tui_term::PLAIN)];
         mut rows := tui_markdown::StyledLine[];
         tui_markdown::wrap_spans(&tui_markdown::StyledSpan[span(&s.content, text)], width, &first_spans, &cont, tui_term::RESET, true, &mut rows);
-        for j, r in &rows {
+        for r in &rows {
             mut m := text_meta(idx, r);
             m.content_start = 5;
-            m.is_wrapped_cont = j > 0;
             o.push(tui_markdown::StyledLine { spans: tui_markdown_copy(&r.spans), fill: r.fill }, m);
         }
     }
@@ -2358,18 +2352,18 @@ fn render_card(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
 // and cached segment splicing without re-parsing unchanged markdown/diffs.
 pub struct SegmentSpan {
     pub seg_line_start: u64,
-    pub content_line_start: u64,
+    content_line_start: u64,
     pub line_end: u64,
     pub link_start: u64,
-    pub link_end: u64,
+    link_end: u64,
     pub row_start: u64,
     pub row_end: u64,
     pub run_start: u64,
-    pub run_end: u64,
+    run_end: u64,
     pub entry_start: u64,
-    pub entry_end: u64,
+    entry_end: u64,
     pub link_base: u32,
-    pub link_count: u32
+    link_count: u32
 }
 
 fn render_segment_into(o: &mut Out, entries: &RenderEntry[], i: u64, j: u64, op: &RenderOptions) {
@@ -2511,7 +2505,7 @@ pub fn splice_segment(dst: &mut RenderedTranscript, next_link: &mut u32, src: &R
     }
     if seg_line_start != 0 {
         dst.lines.push(tui_markdown::StyledLine::empty());
-        dst.meta.push(LineMeta { entry_idx: NO_INDEX, is_code_gutter: false, is_wrapped_cont: false, diff_kind: 0, split_divider_col: 0, content_start: 0, content_end: 0, has_elapsed_tail: false });
+        dst.meta.push(LineMeta { entry_idx: NO_INDEX, is_code_gutter: false, diff_kind: 0, split_divider_col: 0, content_start: 0, content_end: 0, has_elapsed_tail: false });
     }
     content_line_start := dst.lines.len();
     for k in sp.content_line_start..sp.line_end {

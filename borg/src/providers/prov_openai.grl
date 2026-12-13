@@ -868,7 +868,7 @@ pub struct ChatRoute {
     // The model's effort ladder; empty forwards a known level unchanged.
     pub efforts: string[],
     // Level sent when the turn names none, or none the ladder can rank.
-    pub default_effort: string,
+    default_effort: string,
     // Custom model variants, `{effort: {field: value}}`: the selected effort's fields are merged
     // over the body instead of the lane's reasoning field.
     pub variants: json::Value

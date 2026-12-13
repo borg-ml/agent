@@ -838,7 +838,7 @@ pub struct Child {
     pub out: u8[],
     pub err: u8[],
     pub out_eof: bool,
-    pub err_eof: bool,
+    err_eof: bool,
     pub exit_code: i64
 }
 
@@ -1286,7 +1286,7 @@ pub enum Classify: u8 {
 }
 
 pub struct HoldClassifier {
-    pub threshold_ms: u64,
+    threshold_ms: u64,
     pub started_ms: u64,
     pub result: Classify
 }
@@ -1327,11 +1327,11 @@ pub enum BurstStep: u8 {
 }
 
 pub struct Burst {
-    pub use_release: bool,
+    use_release: bool,
     pub interval_ms: u64,
     pub max_duration_ms: u64,
     pub started_ms: u64,
-    pub next_due_ms: u64,
+    next_due_ms: u64,
     pub frames: u64,
     pub released: bool,
     pub ipc_stop: bool,
@@ -1686,7 +1686,7 @@ pub struct Target {
     pub last_focus_at: string,
     pub activity_at: string,
     pub latest_prompt: string,
-    pub latest_response: string
+    latest_response: string
 }
 
 pub fn empty_target() -> Target {

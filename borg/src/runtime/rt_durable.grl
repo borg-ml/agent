@@ -1630,7 +1630,6 @@ pub struct RecoveredEffect {
     pub live: ProcessIdentity?,
     // The store's own (pid, start_ticks, boot_id) liveness verdict.
     pub store_alive: bool,
-    pub intent_seq: Seq,
     pub pre_snapshot: u8[]
 }
 
@@ -1719,7 +1718,6 @@ fn recover_one(rec: &[u8]) -> BorgError!RecoveredEffect {
         action: action,
         live: live,
         store_alive: alive,
-        intent_seq: Seq(intent_seq),
         pre_snapshot: pre,
     }
 }

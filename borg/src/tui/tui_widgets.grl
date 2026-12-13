@@ -356,7 +356,7 @@ pub struct TeamVisibleRow {
     pub mode: u8[],
     pub state_label: u8[],
     pub usage: u8[],
-    pub is_focused: bool,
+    is_focused: bool,
     pub is_waiting: bool,
     pub shortcut_idx: u64
 }
@@ -526,7 +526,7 @@ pub struct ActionGroupUi {
 
 // Per-segment metadata for incremental transcript rendering.
 pub struct RenderSegCache {
-    pub first_block_id: u64,
+    first_block_id: u64,
     pub key: u64,
     pub span: tui_render::SegmentSpan
 }
@@ -545,7 +545,6 @@ pub struct Model {
     pub header: Header,
     pub items: Item[],
     pub team: TeamRow[],
-    pub team_side: bool,
     pub approval: ApprovalPrompt?,
     pub pairing: PairingView,
     pub sessions: SessionRow[],
@@ -582,8 +581,8 @@ pub struct Model {
     // rendered entry, which entries run, and the selection row map.
     pub rendered: tui_render::RenderedTranscript,
     pub render_key: u64,
-    pub entry_items: u64[],
-    pub entry_running: bool[],
+    entry_items: u64[],
+    entry_running: bool[],
     pub sel_ranges: tui_select::SelectionRowRange[],
     pub run_views: RunUi[],
     pub action_group_views: ActionGroupUi[],
@@ -603,7 +602,7 @@ pub struct Model {
     pub scrollbar: Scrollbar,
     pub scrollbar_hover: bool,
     // The jump-to-bottom button as last drawn (the status row redraws when it toggles).
-    pub drawn_jump: bool,
+    drawn_jump: bool,
     // The open picker: modal under `OverlayModal::Chooser`; the slash and `@` popups are not.
     pub picker: tui_chrome::PickerState?,
     pub find: tui_chrome::ThreadFindState?,
@@ -645,24 +644,24 @@ pub struct Model {
     pub overflows: bool,
     // Pauses 1 s running-timer transcript rebuilds while active wheel/thumb scrolling is in flight.
     pub freeze_timers: bool,
-    pub frozen_timer_sec: u64,
+    frozen_timer_sec: u64,
     // Set when prepending older lazy-loaded history so `draw_transcript` preserves bottom distance.
     pub preserve_bottom_scroll: bool,
     // Incremental render segment spans and monotonic link counter matching `rendered`.
-    pub render_segs: RenderSegCache[],
-    pub render_next_link: u32,
+    render_segs: RenderSegCache[],
+    render_next_link: u32,
     // Pre-indexed running header rows and image row indices rebuilt by `ensure_rendered`.
-    pub running_rows: u64[],
-    pub image_rows: u64[],
+    running_rows: u64[],
+    image_rows: u64[],
     // Last drawn tooltip rect and hover target, so clearing/moving tooltips repaints only covered regions.
     pub last_tooltip_rect: tui_state::Rect,
-    pub last_tooltip_hover: tui_state::HoverTarget,
+    last_tooltip_hover: tui_state::HoverTarget,
     // Cached composer line wrap reused between `compute_layout` and `draw_composer_text`.
-    pub composer_cache_text: u8[],
-    pub composer_cache_cursor: u64,
-    pub composer_cache_w: u64,
-    pub composer_cache_valid: bool,
-    pub composer_cache: ComposerLayout,
+    composer_cache_text: u8[],
+    composer_cache_cursor: u64,
+    composer_cache_w: u64,
+    composer_cache_valid: bool,
+    composer_cache: ComposerLayout,
     pub pending_prompts: PendingPromptRow[],
     pub pending_expanded: bool,
     pub todo_status_expanded: bool
@@ -674,7 +673,6 @@ impl Model {
             header: Header { workspace: u8[], title: u8[], provider: u8[], model: u8[], context_used: 0, context_max: 0, sync: .Offline, rtt_ms: 0, outbox: 0 },
             items: Item[],
             team: TeamRow[],
-            team_side: true,
             approval: None,
             pairing: PairingView::empty(),
             sessions: SessionRow[],

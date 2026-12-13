@@ -504,10 +504,9 @@ pub struct ClaudeOAuth {
     access_token: string,
     refresh_token: string,
     pub expires_at_ms: u64,
-    pub refresh_expires_at_ms: u64,
+    refresh_expires_at_ms: u64,
     pub scopes: string[],
-    pub subscription_type: string,
-    pub rate_limit_tier: string,
+    subscription_type: string,
     // The account and organization the login is bound to (`borgClaudeSubscription`); "" before
     // the first verified profile.
     pub account_uuid: string,
@@ -561,7 +560,6 @@ fn parse_claude(doc: &json::Value, path: &[u8]) -> AuthError!ClaudeOAuth {
         refresh_expires_at_ms: number_of(o, "refreshTokenExpiresAt"),
         scopes: strings_of(o, "scopes"),
         subscription_type: prov_types::text_of(o, "subscriptionType"),
-        rate_limit_tier: prov_types::text_of(o, "rateLimitTier"),
         account_uuid: "".text(),
         organization_uuid: "".text(),
     };
@@ -642,8 +640,8 @@ pub struct TokenGrant {
     access_token: string,
     refresh_token: string,
     id_token: string,
-    pub expires_in_secs: u64,
-    pub refresh_expires_in_secs: u64,
+    expires_in_secs: u64,
+    refresh_expires_in_secs: u64,
     pub scope: string,
     // Claude names the login's account and organization in the exchange (`account.uuid`,
     // `organization.uuid`); "" when absent.
@@ -914,7 +912,7 @@ pub struct CodexAuth {
     api_key: string,
     pub has_tokens: bool,
     pub account_id: string,
-    pub plan_type: string,
+    plan_type: string,
     pub expires_at_ms: u64
 }
 
@@ -1580,7 +1578,7 @@ pub struct AuthManager {
     pub home: string,
     pub borg_home: string,
     pub codex_home: string,
-    pub data_home: string,
+    data_home: string,
     store: Store
 }
 

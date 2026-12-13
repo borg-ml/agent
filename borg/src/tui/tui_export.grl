@@ -142,16 +142,15 @@ pub struct ExportModalState {
     pub open: bool,
     pub options: ExportOptions,
     pub filename: u8[],
-    pub filename_cursor: u64,
-    pub filename_edited: bool,
+    filename_cursor: u64,
     pub focus: u64,
-    pub action_idx: u64,
+    action_idx: u64,
     pub hovered_focus: u64,
     pub hovered_action: u64,
     pub hovered_format: u64,
-    pub panel_rect: tui_chrome::Rect,
+    panel_rect: tui_chrome::Rect,
     pub hits: ExportModalHit[],
-    pub entry_count: u64,
+    entry_count: u64,
     pub error: u8[]
 }
 
@@ -162,7 +161,6 @@ impl ExportModalState {
             options: ExportOptions::defaults(),
             filename: u8[],
             filename_cursor: 0,
-            filename_edited: false,
             focus: FOCUS_ACTIONS,
             action_idx: ACTION_EXPORT,
             hovered_focus: NO_HIT,
@@ -180,7 +178,6 @@ impl ExportModalState {
         self.open = true;
         self.filename = default_filename(meta, self.options.format);
         self.filename_cursor = self.filename.len();
-        self.filename_edited = false;
         self.focus = FOCUS_ACTIONS;
         self.action_idx = ACTION_EXPORT;
         self.hovered_focus = NO_HIT;
@@ -1465,7 +1462,6 @@ fn insert_char(st: &mut ExportModalState, cp: u32) {
     next.append(&st.filename[pos..]);
     st.filename = next;
     st.filename_cursor = pos + encoded.len();
-    st.filename_edited = true;
     st.error = u8[];
 }
 
@@ -1601,7 +1597,6 @@ pub fn handle_key(st: &mut ExportModalState, ev: &tui_term::KeyEvent) -> ExportM
                 next.append(&st.filename[st.filename_cursor..]);
                 st.filename = next;
                 st.filename_cursor = start;
-                st.filename_edited = true;
                 st.error = u8[];
                 return .Redraw;
             }
@@ -1614,7 +1609,6 @@ pub fn handle_key(st: &mut ExportModalState, ev: &tui_term::KeyEvent) -> ExportM
                 next.append(&st.filename[..st.filename_cursor]);
                 next.append(&st.filename[end..]);
                 st.filename = next;
-                st.filename_edited = true;
                 st.error = u8[];
                 return .Redraw;
             }
@@ -1637,7 +1631,6 @@ pub fn handle_key(st: &mut ExportModalState, ev: &tui_term::KeyEvent) -> ExportM
                 if (cp == 117) && (st.focus == FOCUS_FILENAME) {
                     rem := st.filename[st.filename_cursor..].copy(); st.filename = rem;
                     st.filename_cursor = 0;
-                    st.filename_edited = true;
                     return .Redraw;
                 }
                 return .Idle;

@@ -690,7 +690,7 @@ fn exchange_claude_code(
 
 pub struct CodexDeviceLogin {
     pub user_code: string,
-    pub verification_url: string,
+    verification_url: string,
     device_auth_id: string,
     interval_ms: u64,
     next_poll_ms: u64,
@@ -1033,9 +1033,9 @@ pub fn fetch_antigravity_usage() -> prov_auth::AuthError!json::Value {
 // ---- Mistral Vibe browser sign-in (PKCE + poll + exchange -> Vibe subscription key) ----------
 
 pub struct MistralVibeLogin {
-    pub process_id: string,
-    pub sign_in_url: string,
-    pub poll_url: string,
+    process_id: string,
+    sign_in_url: string,
+    poll_url: string,
     code_verifier: string,
     pub account: string,
     pub interval_ms: u64,

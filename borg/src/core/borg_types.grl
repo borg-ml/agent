@@ -499,17 +499,16 @@ pub struct BorgError {
     pub message: string,
     // What the error is about: a config path, credential file, tool or provider id.
     pub subject: string,
-    pub provider: ProviderKind?,
-    pub retry_after_ms: u64?
+    pub provider: ProviderKind?
 }
 
 impl BorgError {
     pub fn new(kind: ErrorKind, message: &str) -> BorgError {
-        return BorgError { kind: kind, message: message.to_string(), subject: "".to_string(), provider: None, retry_after_ms: None };
+        return BorgError { kind: kind, message: message.to_string(), subject: "".to_string(), provider: None };
     }
 
     pub fn about(kind: ErrorKind, subject: &str, message: &str) -> BorgError {
-        return BorgError { kind: kind, message: message.to_string(), subject: subject.to_string(), provider: None, retry_after_ms: None };
+        return BorgError { kind: kind, message: message.to_string(), subject: subject.to_string(), provider: None };
     }
 
     pub fn retryable(&self) -> bool {

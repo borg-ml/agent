@@ -29,7 +29,7 @@ pub struct TomlEntry {
 // Leaf values in document order plus every table path a `[header]` declared.
 pub struct TomlDoc {
     pub entries: TomlEntry[],
-    pub tables: string[][]
+    tables: string[][]
 }
 
 pub struct TomlError {
@@ -775,9 +775,7 @@ pub struct ConfigField {
     pub kind: string,
     pub description: string?,
     pub required: bool,
-    pub secret: bool,
-    // The default as JSON text.
-    pub default_json: string?
+    pub secret: bool
 }
 
 pub struct McpServer {
@@ -798,9 +796,9 @@ pub struct Workflow {
 }
 
 pub struct NativeLibrary {
-    pub library: string,
+    library: string,
     pub sha256: string,
-    pub abi_version: i64
+    abi_version: i64
 }
 
 pub struct ApiTool {
@@ -826,7 +824,7 @@ pub struct Manifest {
     pub enabled: bool,
     pub runtime_access: RuntimeAccess,
     pub borg_version: string?,
-    pub required_capabilities: string[],
+    required_capabilities: string[],
     pub skill_roots: string[],
     pub dependencies: KeyValue[],
     pub config: ConfigField[],
@@ -1480,12 +1478,10 @@ fn parse_config(doc: &TomlDoc) -> ManifestError!ConfigField[] {
             && (kind != "array") {
             return merr(f"setting `{key}` has unsupported type `{kind}`");
         }
-        mut default_json: string? = None;
         if let Some(d) = doc.get(f"{base}.default".bytes()) {
             if !config_default_ok(&kind, d) {
                 return merr(f"setting `{key}` default must be {kind}");
             }
-            default_json = json::to_text(&toml_to_json(d));
         }
         config.push(
             ConfigField {
@@ -1494,7 +1490,6 @@ fn parse_config(doc: &TomlDoc) -> ManifestError!ConfigField[] {
                 description: opt_str(doc, f"{base}.description".bytes())?,
                 required: bool_or(doc, f"{base}.required".bytes(), false)?,
                 secret: bool_or(doc, f"{base}.secret".bytes(), false)?,
-                default_json: default_json,
             }
         );
     }

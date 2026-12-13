@@ -1778,8 +1778,8 @@ pub struct PendingUploadPrompt {
     pub queue: bool,
     pub steer: bool,
     pub blob_ids: u8[][],
-    pub finish_cmds: u8[][],
-    pub waiting_session: bool
+    finish_cmds: u8[][],
+    waiting_session: bool
 }
 
 pub const DOUBLE_CTRL_C_MS: u64 = 1000;
@@ -1818,7 +1818,7 @@ pub struct ImgRenderEntry {
     pub full_rows: u16,
     pub cell_w: u32,
     pub cell_h: u32,
-    pub kitty_id: u32,
+    kitty_id: u32,
     pub px_w: u32,
     pub px_h: u32,
     pub fit: tui_widgets::CellsFit,
@@ -1850,12 +1850,12 @@ pub struct SavedThread {
     pub run_views: tui_widgets::RunUi[],
     pub action_group_views: tui_widgets::ActionGroupUi[],
     pub older_blocks: CachedBlock[],
-    pub loaded_history_cap: u64,
+    loaded_history_cap: u64,
     pub turn_id: u64,
     pub turn_state: u16,
     pub turn_active: bool,
-    pub ended_turn_id: u64,
-    pub ended_block_id: u64,
+    ended_turn_id: u64,
+    ended_block_id: u64,
     pub scroll: u64,
     pub follow_tail: bool,
     pub model: u8[],
@@ -1890,7 +1890,7 @@ pub struct GitJob {
     pub out: u8[],
     pub err: u8[],
     pub started_ms: u64,
-    pub stage: u8,
+    stage: u8,
     pub subject: u8[]
 }
 
@@ -2074,47 +2074,46 @@ pub struct AppController {
     pub grid: tui_term::CellGrid,
     pub parser: tui_term::InputParser,
     pub wheel: tui_widgets::WheelEasing,
-    pub gesture: Gesture,
+    gesture: Gesture,
     // The pointer as last reported, and multi-click tracking.
     pub pointer_x: u16,
     pub pointer_y: u16,
-    pub last_click_ms: u64,
-    pub last_click_x: u16,
-    pub last_click_y: u16,
+    last_click_ms: u64,
+    last_click_x: u16,
+    last_click_y: u16,
     pub click_count: u8,
     // When the next selection-autoscroll step is due while a drag rests on an edge (0: none).
     pub autoscroll_ms: u64,
     pub session_id: u8[],
     pub turn_id: u64,
     pub turn_state: u16,
-    pub ended_turn_id: u64,
-    pub ended_block_id: u64,
+    ended_turn_id: u64,
+    ended_block_id: u64,
     // Commands for `borg_client_enqueue_command`, oldest first.
     pub outbox: Outgoing[],
     // A session to subscribe to through `borg_client_subscribe`.
     pub subscribe: u8[],
     // True whenever `session_id` or terminal focus changed and should be reported via FocusSession.
-    pub focus_dirty: bool,
+    focus_dirty: bool,
     // A prompt waiting for CreateSession's ack (and the CreateSession command id).
     launch_prompt: bool,
     pub pending_prompt: u8[],
     pub pending_create: u8[],
-    pub pending_uploads: PendingUploadPrompt[],
-    pub redo_stack: u8[][],
+    pending_uploads: PendingUploadPrompt[],
+    redo_stack: u8[][],
     // Image blob requests, in-flight downloads, and decoded-ready raw blob cache.
     pub img_proto: ffi_media::BorgImgProtocol,
-    pub pending_blobs: PendingBlob[],
+    pending_blobs: PendingBlob[],
     pub blob_rx: BlobRx[],
     pub blob_cache: BlobEntry[],
-    pub img_dirty: bool,
+    img_dirty: bool,
     // OSC 52 bytes to write after the next frame.
     pub clipboard: u8[],
     pub tmux: bool,
     pub quit: bool,
     pub redraws: u64,
-    pub bytes_out: u64,
     pub last_ctrl_c_ms: u64,
-    pub notice_until_ms: u64,
+    notice_until_ms: u64,
     pub now_ms: u64,
     // A live client handle (0 when headless) for cache refreshes.
     pub client: u64,
@@ -2127,16 +2126,16 @@ pub struct AppController {
     // When the running sign-in is polled next (0: no poll due).
     pub login_poll_ms: u64,
     // A `/usage` report is on its way; `reset_preview` when it is for `/usage reset`.
-    pub usage_pending: bool,
-    pub reset_preview: bool,
+    usage_pending: bool,
+    reset_preview: bool,
     // The banked reset `/usage reset confirm` spends.
     pub reset_pending: PendingReset?,
     // Next animation frame (spinner, running sweeps, ultrathink shimmer) at the refresh rate.
-    pub anim_next_ms: u64,
+    anim_next_ms: u64,
     // What the open model picker chooses (PICK_*).
-    pub picker_for: u8,
+    picker_for: u8,
     // Avoid spamming `models.refresh` before a reply returns.
-    pub catalog_refresh_sent: bool,
+    catalog_refresh_sent: bool,
     local_catalog_path: u8[],
     // A launch-screen choice made before Welcome. Send before settings.get or a CLI prompt.
     pending_default_model: u8[],
@@ -2148,9 +2147,9 @@ pub struct AppController {
     pub dict_model: u8[],
     pub recording_id: u8[],
     // Recording starts once an install begun from the microphone button finishes.
-    pub record_after_install: bool,
+    record_after_install: bool,
     // Copies also run the system clipboard command (OSC 52 always goes out); off when headless.
-    pub system_clipboard: bool,
+    system_clipboard: bool,
     // Composer drafts per cwd/session live here (empty: not kept); one is saved when due.
     pub draft_dir: u8[],
     pub draft_due_ms: u64,
@@ -2158,37 +2157,37 @@ pub struct AppController {
     pub git: tui_chrome::GitStatusCache,
     pub git_enabled: bool,
     // The DECSCUSR cursor shape last written (NO_SHAPE before the first frame).
-    pub cursor_sent: u64,
+    cursor_sent: u64,
     // The entry an Entry Actions picker acts on.
-    pub picker_entry: u64,
+    picker_entry: u64,
     // Pending path for `/export --editor` (or the modal's Open in $EDITOR button).
     pub pending_editor: u8[],
     pub pending_editor_cleanup: bool,
     // Root/host session vs focused subagent thread switching, plus team director metadata.
     pub root_session_id: u8[],
     pub director_session_id: u8[],
-    pub director_path: u8[],
+    director_path: u8[],
     pub director_epoch: u64,
-    pub saved_threads: SavedThread[],
+    saved_threads: SavedThread[],
     // Non-blocking background git actions (commit & push, push, pull).
     pub git_jobs: GitJob[],
     // True once Kitty graphics have been emitted to the terminal (cleared on redraw/scroll/overlay).
     pub kitty_drawn: bool,
     // Hash of last emitted Kitty image placement so streaming frames do not flash unchanged images.
-    pub last_kitty_key: u64,
+    last_kitty_key: u64,
     // Cached rendered image escapes / Kitty image IDs (bounded to 16 entries).
     pub img_cache: ImgRenderEntry[],
     image_hits: ImageHit[],
     pressed_image: u8[],
-    pub pending_image: u8[],
-    pub next_kitty_id: u32,
+    pending_image: u8[],
+    next_kitty_id: u32,
     // Set after wheel events so uncached images wait briefly for scroll motion to settle.
-    pub img_settle_ms: u64,
-    pub img_deferred: bool,
+    img_settle_ms: u64,
+    img_deferred: bool,
     // Older unloaded cached blocks on resume (oldest -> newest), paged in on scroll-up.
     pub older_blocks: CachedBlock[],
-    pub loaded_history_cap: u64,
-    pub batch_hydrating: bool,
+    loaded_history_cap: u64,
+    batch_hydrating: bool,
     // Preserves a draft (including image/paste attachments) cleared by the first Ctrl+C if a second Ctrl+C exits immediately.
     pub ctrl_c_cleared_draft: tui_select::DraftBundle?,
     // True once persisted prompt history has been loaded from `draft_dir`.
@@ -2196,16 +2195,16 @@ pub struct AppController {
     // True when `goal.get` was triggered explicitly by `/goal` so its reply opens the picker.
     pub goal_picker_requested: bool,
     // True when `plan.get`/`plan.add` was triggered explicitly by `/plan` (suppresses silent hydrate toasts).
-    pub plan_cmd_requested: bool,
+    plan_cmd_requested: bool,
     // Objective passed to `/goal <objective>` on the launch screen, sent once CreateSession acks.
     pub pending_goal: u8[],
     // Deadline (`now_ms` clock) to flush a pending lone legacy ESC even during streaming.
     pub esc_due_ms: u64,
     // Tracks idle<->composing transitions so typing does not redraw the status/footer every key.
-    pub composer_was_empty: bool,
+    composer_was_empty: bool,
     // Saved transcript scroll state while the fullscreen action inspector is open.
-    pub tool_return_scroll: u64,
-    pub tool_return_follow_tail: bool
+    tool_return_scroll: u64,
+    tool_return_follow_tail: bool
 }
 
 impl AppController {
@@ -2246,7 +2245,6 @@ impl AppController {
             tmux: false,
             quit: false,
             redraws: 0,
-            bytes_out: 0,
             last_ctrl_c_ms: 0,
             notice_until_ms: 0,
             now_ms: 0,
@@ -10192,9 +10190,7 @@ impl AppController {
             self.cursor_sent = shape;
             tui_term::push_cursor_shape(out, if shape == 1 { tui_term::CursorShape::Bar } else if shape == 2 { tui_term::CursorShape::Block } else { tui_term::CursorShape::Underline });
         }
-        n := out.len() - start;
-        self.bytes_out += n;
-        return n;
+        return out.len() - start;
     }
 
     fn animate_child_spinner(&self) -> bool {

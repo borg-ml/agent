@@ -15,7 +15,7 @@ pub struct QrCode {
     pub version: u64,
     pub size: u64,
     pub mask: u64,
-    pub dark: u8[]
+    dark: u8[]
 }
 
 impl QrCode {

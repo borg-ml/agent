@@ -212,7 +212,7 @@ pub struct PermissionRequest {
     pub title: string,
     pub raw_input: string,
     pub allow_option: string,
-    pub reject_option: string
+    reject_option: string
 }
 
 pub enum AcpEvent {

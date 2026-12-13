@@ -540,11 +540,11 @@ pub struct PeerRecord {
     pub display_name: string,
     pub relay_url: string,
     pub direct_addr: string,
-    pub root_sha256_hex: string,
-    pub psk_hex: string,
+    root_sha256_hex: string,
+    psk_hex: string,
     pub server_public_hex: string,
     pub role: string,
-    pub added_at_ms: u64
+    added_at_ms: u64
 }
 
 impl PeerRecord {
@@ -611,22 +611,22 @@ pub struct OutboxRow {
     pub from_participant: string,
     pub to_participant: string,
     pub peer_host_hex: string,
-    pub payload_json: string,
+    payload_json: string,
     pub delivery: string,
     pub wake: bool,
     pub reply_to: string,
     pub state: string,
     pub attempts: u64,
-    pub next_retry_ms: u64,
+    next_retry_ms: u64,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
-    pub last_error: string
+    last_error: string
 }
 
 pub struct LinkedReply {
     pub msg_id: string,
     pub from_participant: string,
-    pub received_at_ms: u64,
+    received_at_ms: u64,
     pub preview: string
 }
 
@@ -997,12 +997,12 @@ pub struct InstanceFilter {
     pub query: string,
     pub host_id: string,
     pub limit: u64,
-    pub include_stale: bool,
+    include_stale: bool,
     pub live: bool,
     pub running: bool,
     pub attached: bool,
     pub cwd: string,
-    pub include_exited: bool
+    include_exited: bool
 }
 
 impl InstanceFilter {

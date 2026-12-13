@@ -388,7 +388,6 @@ pub struct ToolSchema {
 // with are the ones every later turn sends.
 pub struct StaticPrefix {
     pub system_prompt: string,
-    pub project_instructions: string,
     pub tools: ToolSchema[],
     bytes: u8[],
     fingerprint: string
@@ -421,7 +420,6 @@ impl StaticPrefix {
         fingerprint := sha256::hex(&sha256::digest(&e.buf));
         StaticPrefix {
             system_prompt: system_prompt.to_string(),
-            project_instructions: project_instructions.to_string(),
             tools: sorted,
             bytes: e.buf,
             fingerprint: fingerprint
@@ -528,7 +526,7 @@ pub struct PromptProjector {
     pub compacted_through_seq: u64,
     // Highest journal seq applied to `history`.
     pub last_seq: u64,
-    pub max_tool_output_bytes: u64
+    max_tool_output_bytes: u64
 }
 
 impl PromptProjector {
@@ -773,7 +771,7 @@ impl PromptProjector {
         seq := append_event(store, session_id, EV_CONTEXT_MICROCOMPACT, &e.buf, true)?;
         self.apply_microcompact(&call_ids, seq);
         self.save_snapshot(store, session_id)?;
-        Some(MicrocompactResult { cleared: call_ids.len(), saved_tokens: saved, call_ids: call_ids })
+        Some(MicrocompactResult { cleared: call_ids.len(), saved_tokens: saved })
     }
 
     pub fn encode_snapshot(&self) -> u8[] {
@@ -901,8 +899,7 @@ pub struct CompactionCommit {
 
 pub struct MicrocompactResult {
     pub cleared: u64,
-    pub saved_tokens: u64,
-    pub call_ids: string[]
+    pub saved_tokens: u64
 }
 
 // ---- Journal access -----------------------------------------------------------------------------
@@ -993,10 +990,10 @@ pub struct TokenBudget {
     pub context_window: u64,
     pub reserve_output: u64,
     // Trigger ratios of the usable window, in percent.
-    pub soft_pct: u64,
-    pub hard_pct: u64,
+    soft_pct: u64,
+    hard_pct: u64,
     // Below this many context tokens a soft trigger is not worth a compaction.
-    pub min_compact_tokens: u64
+    min_compact_tokens: u64
 }
 
 impl TokenBudget {

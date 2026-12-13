@@ -76,8 +76,8 @@ pub struct ComposerState {
     // Index into `history` while recalling, with the unsent draft stashed.
     pub history_index: u64?,
     pub draft: u8[],
-    pub draft_markers: PasteMarker[],
-    pub draft_attachments: Attachment[],
+    draft_markers: PasteMarker[],
+    draft_attachments: Attachment[],
     // In text order.
     pub markers: PasteMarker[],
     pub attachments: Attachment[],
@@ -970,7 +970,7 @@ pub struct DictationSetup {
     pub accelerator: u8[],
     // From the mic button recording starts once enabled; from Settings it only configures.
     pub record: bool,
-    pub gpu: bool,
+    gpu: bool,
     // The icon set in use, highlighted when the icon step opens.
     pub icons: IconStyle
 }
@@ -1134,7 +1134,7 @@ pub struct ViewportState {
     // Drag-to-copy selection, anchored to transcript entries so it survives rewrap.
     pub selection: tui_select::TextSelection?,
     // Rebuilt by the renderer each frame; the last region pushed wins on overlap.
-    pub hit_map: HitRegion[]
+    hit_map: HitRegion[]
 }
 
 impl ViewportState {

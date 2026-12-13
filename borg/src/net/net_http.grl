@@ -768,7 +768,7 @@ pub struct SseParser {
     data: u8[],
     event: u8[],
     events: SseEvent[],
-    pub last_event_id: u8[],
+    last_event_id: u8[],
     pub retry_ms: u64?,
     // Bound on one line and on one event's accumulated data.
     pub max_line: u64,

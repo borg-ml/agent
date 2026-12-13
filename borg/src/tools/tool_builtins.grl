@@ -89,9 +89,9 @@ fn io_err(what: &[u8], rc: i64) -> ToolError {
 pub struct ToolContext {
     pub policy: tool_registry::PermissionPolicy,
     pub root: string,
-    pub max_read_bytes: u64,
-    pub exec_output_bytes: u64,
-    pub exec_timeout_ms: u64
+    max_read_bytes: u64,
+    exec_output_bytes: u64,
+    exec_timeout_ms: u64
 }
 
 // `root` must be an existing directory; it is canonicalized so symlinked roots (`/tmp` on macOS)
@@ -330,9 +330,9 @@ fn write_atomic(path: &string, data: &[u8], mode: u32) -> ToolError!() {
 pub struct ReadRequest {
     pub path: string,
     // 1-based first line; 0 means 1.
-    pub offset_line: u64,
+    offset_line: u64,
     // 0 means no line limit.
-    pub limit_lines: u64,
+    limit_lines: u64,
     // 0 means the context default.
     pub max_bytes: u64
 }
@@ -340,13 +340,13 @@ pub struct ReadRequest {
 pub struct ReadResult {
     pub path: string,
     pub content: string,
-    pub total_bytes: u64,
-    pub offset_line: u64,
+    total_bytes: u64,
+    offset_line: u64,
     pub lines: u64,
     pub truncated: bool,
-    pub binary: bool,
+    binary: bool,
     // The `offset_line` that continues a truncated read (0 when complete).
-    pub next_offset_line: u64
+    next_offset_line: u64
 }
 
 fn read_file(ctx: &ToolContext, req: &ReadRequest) -> ToolError!ReadResult {
@@ -430,7 +430,7 @@ pub struct WriteRequest {
 
 pub struct WriteResult {
     pub path: string,
-    pub bytes_written: u64,
+    bytes_written: u64,
     pub created: bool,
     pub sha256: string,
     pub capture: PreEditCapture
@@ -485,12 +485,12 @@ pub struct EditRequest {
     pub path: string,
     pub old_text: u8[],
     pub new_text: u8[],
-    pub replace_all: bool
+    replace_all: bool
 }
 
 pub struct EditResult {
     pub path: string,
-    pub replacements: u64,
+    replacements: u64,
     pub sha256: string,
     pub capture: PreEditCapture
 }

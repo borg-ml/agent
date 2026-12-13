@@ -450,7 +450,7 @@ pub struct PickerState {
     pub filter: u8[],
     // A filterable picker spends typed characters (digits included) on the filter; the others
     // keep OG's 1-9/0 number quick-select.
-    pub filterable: bool,
+    filterable: bool,
     // Option indices the filter admits, in display order.
     pub filtered: u64[],
     // Position of the selection in `filtered`.
@@ -462,7 +462,7 @@ pub struct PickerState {
     // The panel drawn last; a click inside it never dismisses the picker.
     pub frame: PickerHit,
     // List rows visible in the last draw (the PgUp/PgDn step).
-    pub page_rows: u64,
+    page_rows: u64,
     pub two_pane: bool
 }
 

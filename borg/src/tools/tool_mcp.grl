@@ -1218,7 +1218,7 @@ fn list_tools(conn: &mut McpServerConn) -> McpError!ListedTool[] {
 
 pub struct McpImage {
     pub media_type: string,
-    pub data_base64: string
+    data_base64: string
 }
 
 // A `tools/call` outcome: the result JSON with image blocks lifted into `images`, or (when !ok)

@@ -720,9 +720,8 @@ pub struct KnownDevice {
     pub psk: u8[],
     pub name: string,
     pub role: string,
-    pub push_provider: u64,
-    pub push_token: u8[],
-    pub push_app: string
+    push_provider: u64,
+    push_token: u8[]
 }
 
 fn device_dir(config_dir: &[u8]) -> u8[] {
@@ -2110,7 +2109,7 @@ pub struct Daemon {
     next_peer: u64,
     next_snap: u64,
     next_wait: u64,
-    pub stopping: bool,
+    stopping: bool,
     pub sigfd: i64,
     pub turns_completed: u64,
     // agent.toml (user overlaid by project).
@@ -2180,7 +2179,7 @@ pub struct Daemon {
     awake_mode: u64,
     awake_retry_ms: u64,
     // Disk-full resilience: memory-only fallback when journal/blob disk writes fail (ENOSPC/SQLITE_FULL).
-    pub disk_full: bool,
+    disk_full: bool,
     pub startup_memory_only: bool,
     disk_full_notified: u8[][],
     mem_cmd_seq: u64,
@@ -2795,12 +2794,11 @@ impl Daemon {
                 continue;
             }
             public := rebuild_public(&self.keys.public, r.suite_id, &id, &r.ed25519_pub, &r.mldsa_pub);
-            mut d := KnownDevice { device_id: id.copy(), public: public, psk: psk, name: r.name.bytes().text(), role: r.role.bytes().text(), push_provider: 0, push_token: u8[], push_app: "".to_string() };
+            mut d := KnownDevice { device_id: id.copy(), public: public, psk: psk, name: r.name.bytes().text(), role: r.role.bytes().text(), push_provider: 0, push_token: u8[] };
             if let Some(raw) = read_file(&push_path(&cfgdir, &id)) {
                 if let Some(v) = prov_types::parse_json(&raw) {
                     d.push_provider = jget_u64(&v, b"provider", 0);
                     d.push_token = jget_str(&v, b"token").bytes().copy();
-                    d.push_app = jget_str(&v, b"app_id");
                 }
             }
             self.devices.push(d);
@@ -2829,7 +2827,7 @@ impl Daemon {
         if !write_mode(&psk_path(&cfgdir, &id), psk, MODE_SECRET) {
             self.disk_full = true;
         }
-        dev := KnownDevice { device_id: id.copy(), public: own(public), psk: own(psk), name: name.text(), role: role.text(), push_provider: 0, push_token: u8[], push_app: "".to_string() };
+        dev := KnownDevice { device_id: id.copy(), public: own(public), psk: own(psk), name: name.text(), role: role.text(), push_provider: 0, push_token: u8[] };
         rec := device_record(&dev, &self.keys.root_pub);
         match self.store.upsert_device(&rec) {
             e: BorgError => {
@@ -5411,7 +5409,6 @@ impl Daemon {
             };
             self.devices[di].push_provider = m.provider().u16().u64();
             self.devices[di].push_token = own(m.token());
-            self.devices[di].push_app = m.app_id_bytes().text();
             text := json::to_text(&jobj(json::Member[jm("provider", jint(m.provider().u16().u64())), jm("token", jstr(m.token())), jm("app_id", jstr(m.app_id_bytes())), jm("sandbox", jbool(m.sandbox()))]));
             write_mode(&push_path(self.cfg.config_dir.bytes(), &dev), text.bytes(), MODE_SECRET);
             self.ack(i, &cmd, borg_proto::ACK_STATUS_ACCEPTED, 0, b"", 0, b"");

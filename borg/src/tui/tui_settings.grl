@@ -1657,7 +1657,7 @@ struct Pending {
 pub struct SettingsScreen {
     pub values: SettingsValues,
     // First run: the screen stays until some login exists.
-    pub sign_in_required: bool,
+    sign_in_required: bool,
     // Hit regions as last drawn, checked last first.
     pub hits: Hit[],
     section: u64,

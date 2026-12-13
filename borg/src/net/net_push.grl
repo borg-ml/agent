@@ -193,7 +193,7 @@ fn fcm_assertion(cfg: &FcmConfig, now_sec: u64) -> PushError!u8[] {
 pub struct FcmClient {
     pub cfg: FcmConfig,
     pub access_token: u8[],
-    pub expires_sec: u64
+    expires_sec: u64
 }
 
 impl FcmClient {
@@ -833,7 +833,7 @@ pub struct PushJob {
     pub status: u64,
     pub body: u8[],
     pub access_token: u8[],
-    pub access_expires_sec: u64
+    access_expires_sec: u64
 }
 
 fn copy_ep(e: &Endpoint) -> Endpoint {

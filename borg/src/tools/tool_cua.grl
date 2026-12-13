@@ -719,7 +719,7 @@ pub struct DisplayOptions {
     pub width: u32,
     pub height: u32,
     // "" or "auto" keeps borg-display's choice.
-    pub render_node: string,
+    render_node: string,
     // "" discovers the binary (discover_display_bin).
     pub bin: string,
     // "" uses $XDG_RUNTIME_DIR (or /tmp).
@@ -808,14 +808,12 @@ fn hex_id() -> string {
 // A running borg-display owned by this process.
 pub struct Sidecar {
     pub proc: ffi_sys::BorgProc,
-    pub display_id: string,
     pub runtime_dir: string,
     pub dir: string,
     pub control: string,
     pub wayland_display: string,
     pub width: i64,
     pub height: i64,
-    pub hardware: bool,
     running: bool
 }
 
@@ -907,14 +905,12 @@ pub fn start_display(opts: &DisplayOptions) -> CuaError!Sidecar {
     }
     Sidecar {
         proc: proc,
-        display_id: id,
         runtime_dir: runtime,
         dir: dir,
         control: arg_str(&ready, "control") ?? control,
         wayland_display: arg_str(&ready, "wayland_display") ?? socket,
         width: arg_i64(&ready, "width") ?? opts.width.i64(),
         height: arg_i64(&ready, "height") ?? opts.height.i64(),
-        hardware: arg_bool(&ready, "hardware"),
         running: true,
     }
 }
@@ -2106,7 +2102,7 @@ pub struct FittedPng {
     pub png: u8[],
     pub width: u32,
     pub height: u32,
-    pub downscaled: bool
+    downscaled: bool
 }
 
 fn png_size(data: &[u8]) -> (u32, u32) {

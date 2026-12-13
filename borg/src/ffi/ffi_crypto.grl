@@ -82,7 +82,7 @@ pub @c struct BorgFrameHeader {
 
 pub @c struct BorgDpopClaims {
     pub iat_ms: u64,
-    pub exp_ms: u64,
+    exp_ms: u64,
     pub device_id: [16]u8,
     pub host_id: [16]u8,
     pub jti: [16]u8,
