@@ -5,6 +5,15 @@ Git comparison.
 
 ## Unreleased (since 0.25.14)
 
+- Claude sessions no longer fail with "Input tag 'compaction' … does not match"
+  on the request after a server-side compaction: the compaction beta is now sent
+  whenever the history replays a compaction block.
+
+- Local, CI and release builds all use the Grail commit pinned in
+  `borg/.grail-toolchain`, now e37207af (0.6.0 plus 60 commits), instead
+  of 0.5.1 in CI and whatever `../grail` was at locally. `--version`
+  names that commit.
+
 - The daemon no longer runs out of file descriptors after many sessions.
   Each session kept its idle Python and Bun workers, three pipes apiece,
   until the daemon exited; after a few hundred sessions every command failed
