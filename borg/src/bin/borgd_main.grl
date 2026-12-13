@@ -25,6 +25,8 @@ extern "C" lib "c" as "sigaddset" fn c_sigaddset(set: CMutPtr, sig: i32) -> i32;
 extern "C" lib "c" as "pthread_sigmask" fn c_pthread_sigmask(how: i32, set: CPtr, old: CMutPtr) -> i32;
 extern "C" lib "c" as "signalfd" fn c_signalfd(fd: i32, set: CPtr, flags: i32) -> i32;
 extern "C" lib "c" as "execv" fn c_execv(path: CStr, argv: CPtr) -> i32;
+extern "C" lib "c" as "getrlimit" fn c_getrlimit(resource: i32, limit: CMutPtr) -> i32;
+extern "C" lib "c" as "setrlimit" fn c_setrlimit(resource: i32, limit: CPtr) -> i32;
 
 fn help() {
     v := rt_daemon::VERSION;
@@ -169,6 +171,37 @@ fn install_signals() -> i64 {
     fd.i64()
 }
 
+// Every session keeps runtime workers, tools and language servers on pipes. A dozen busy sessions
+// exhaust the usual soft limit of 1024 descriptors, after which every spawn fails with EMFILE.
+fn raise_soft_limit(resource: i32, cap: u64) {
+    // struct rlimit { rlim_t cur, max; } with 64-bit rlim_t on every POSIX target Borg builds.
+    mut limit := u8[0; 16];
+    unsafe {
+        if c_getrlimit(resource, limit.cptr_mut()) != 0 { return; }
+    }
+    mut cur: u64 = 0;
+    mut max: u64 = 0;
+    for i in 8 {
+        cur |= limit[i].u64() << (8 * i);
+        max |= limit[8 + i].u64() << (8 * i);
+    }
+    want := if max < cap { max } else { cap };
+    if cur >= want { return; }
+    for i in 8 { limit[i] = ((want >> (8 * i)) & 255).wrap_u8(); }
+    unsafe { _ := c_setrlimit(resource, limit.cptr()); }
+}
+
+@if target.os == .linux {
+    fn raise_fd_limit() { raise_soft_limit(7, 1048576); }
+}
+@if target.os == .macos {
+    // RLIMIT_NOFILE; setrlimit refuses more than OPEN_MAX even when the hard limit is unlimited.
+    fn raise_fd_limit() { raise_soft_limit(8, 10240); }
+}
+@if target.os == .windows {
+    fn raise_fd_limit() {}
+}
+
 fn resolve_self_exe(raw_argv: &string[]) -> string {
     // argv[0] can be a bare name or omit .exe. Use GetModuleFileNameW on Windows.
     if borg_paths::windows() { return borg_paths::slash(process::executable()).text(); }
@@ -271,6 +304,7 @@ fn start(given: Cli, raw_argv: &string[]) -> u64 {
         }
         cli.cfg.auto_update_borg = installed_borg_beside(cli.cfg.self_update_path.bytes());
     }
+    raise_fd_limit();
     sigfd := install_signals();
     mut d := match rt_daemon::Daemon::start(cli.cfg) {
         x: rt_daemon::Daemon => x,
