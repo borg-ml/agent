@@ -31,8 +31,6 @@ extern "C" lib "c" as "send" fn c_send(fd: i32, data: &[u8], flags: i32) -> i64;
 extern "C" lib "c" as "recv" fn c_recv(fd: i32, buffer: &mut [u8], flags: i32) -> i64;
 extern "C" lib "c" as "read" fn c_read(fd: i32, buffer: &mut [u8]) -> i64;
 extern "C" lib "c" as "write" fn c_write(fd: i32, data: &[u8]) -> i64;
-extern "C" lib "c" as "__errno_location" fn c_errno_location() -> CPtr;
-extern "C" lib "c" as "memcpy" fn c_memcpy(dst: CMutPtr, src: CPtr, count: u64) -> CMutPtr;
 
 // crates/borg-display/src/control.rs MAX_REQUEST, newline included.
 pub const MAX_REQUEST: u64 = 262144;
@@ -54,8 +52,6 @@ const MAX_LAUNCH_WAIT_MS: u64 = 10000;
 const POLLIN: u64 = 1;
 const POLLOUT: u64 = 4;
 const MSG_NOSIGNAL: i32 = 16384;
-const EINTR: u64 = 4;
-const EAGAIN: u64 = 11;
 const SIGKILL: i32 = 9;
 const SIGTERM: i32 = 15;
 const BTN_LEFT: u64 = 272;
@@ -122,14 +118,6 @@ impl CuaError {
 
 // ---------- descriptors ----------
 
-fn errno_now() -> u64 {
-    mut cell := u8[0; 4];
-    unsafe {
-        c_memcpy(cell.cptr_mut(), c_errno_location(), 4);
-    }
-    cell[0].u64() + 256 * cell[1].u64() + 65536 * cell[2].u64() + 16777216 * cell[3].u64()
-}
-
 fn now_ms() -> u64 {
     unsafe { ffi_sys::borg_mono_ms() }
 }
@@ -160,7 +148,7 @@ fn wait_fd(fd: i64, events: u64, deadline: u64) -> bool {
         if ready > 0 {
             return true;
         }
-        if (ready < 0) && (errno_now() != EINTR) {
+        if (ready < 0) && (ffi_sys::errno() != ffi_sys::EINTR) {
             return false;
         }
     }
@@ -219,8 +207,8 @@ fn read_line(
             return CuaError::Io(f"{what}: peer closed the connection");
         }
         if n < 0 {
-            e := errno_now();
-            if (e == EINTR) || (e == EAGAIN) {
+            e := ffi_sys::errno();
+            if (e == ffi_sys::EINTR) || (e == ffi_sys::EAGAIN) {
                 continue;
             }
             return CuaError::Io(f"{what}: read failed (errno {e})");
@@ -248,8 +236,8 @@ fn write_all(fd: i64, data: &[u8], deadline: u64, socket: bool) -> CuaError!() {
             }
         }
         if n < 0 {
-            e := errno_now();
-            if (e == EINTR) || (e == EAGAIN) {
+            e := ffi_sys::errno();
+            if (e == ffi_sys::EINTR) || (e == ffi_sys::EAGAIN) {
                 continue;
             }
             return CuaError::Io(f"write failed (errno {e})");
@@ -1742,7 +1730,7 @@ impl CuaClient {
                 break;
             }
             if n < 0 {
-                if errno_now() == EINTR {
+                if ffi_sys::errno() == ffi_sys::EINTR {
                     continue;
                 }
                 failure = Some(CuaError::Io("reading the clipboard failed".to_string()));

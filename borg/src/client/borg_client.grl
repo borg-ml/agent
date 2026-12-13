@@ -11,7 +11,7 @@ use sha256;
 
 extern "C" lib "c" fn getpid() -> i32;
 extern "C" lib "c" fn kill(pid: i32, sig: i32) -> i32;
-extern "C" lib "c" fn __errno_location() -> u64;
+extern "C" lib "c" fn __errno_location() -> CPtr;
 extern "C" lib "c" fn strlen(s: u64) -> u64;
 extern "C" lib "c" as "memcpy" fn memcpy_to_c(dst: u64, src: CPtr, n: u64) -> u64;
 extern "C" lib "c" as "memcpy" fn memcpy_from_c(dst: CMutPtr, src: u64, n: u64) -> u64;
@@ -510,13 +510,7 @@ fn def_u32(v: u32, d: u32) -> u32 {
 }
 
 fn get_errno() -> i32 {
-    unsafe {
-        p := __errno_location();
-        if p == 0 {
-            return 0;
-        }
-        return p.ptr<i32>().read();
-    }
+    unsafe { __errno_location().to_vec<i32>(1)[0] }
 }
 
 // ---- DB helpers ------------------------------------------------------------

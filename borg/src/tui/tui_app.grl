@@ -10647,7 +10647,6 @@ pub fn cstring(s: &[u8]) -> u8[] {
     // nonblocking only after connect, which can wait forever on a full backlog.
     extern "C" lib "c" as "socket" fn unix_socket(domain: i32, kind: i32, proto: i32) -> i32;
     extern "C" lib "c" as "connect" fn unix_connect(fd: i32, addr: CPtr, len: u32) -> i32;
-    extern "C" lib "c" as "__errno_location" fn unix_errno() -> u64;
 
     fn dial_local(path: &[u8]) -> (i32, bool) {
         if (path.len() == 0) || (path.len() >= 108) || path.find(b"\x00").is_some() {
@@ -10662,7 +10661,7 @@ pub fn cstring(s: &[u8]) -> u8[] {
             if unix_connect(fd, addr.cptr(), addr.len().u32()) == 0 {
                 return (fd, false);
             }
-            busy := unix_errno().ptr<i32>().read() == 11; // EAGAIN: listener exists; retry later
+            busy := ffi_sys::errno() == ffi_sys::EAGAIN; // the listener exists; retry later
             ffi_sys::borg_fd_close(fd.i64());
             return (-1, busy);
         }

@@ -61,7 +61,6 @@ extern "C" lib "c" as "sigaddset" fn c_sigaddset(set: CMutPtr, sig: i32) -> i32;
 extern "C" lib "c" as "pthread_sigmask" fn c_pthread_sigmask(how: i32, set: CPtr, old: CMutPtr) -> i32;
 extern "C" lib "c" as "signalfd" fn c_signalfd(fd: i32, set: CPtr, flags: i32) -> i32;
 extern "C" lib "c" as "localtime_r" fn c_localtime_r(t: CPtr, out: CMutPtr) -> CMutPtr;
-extern "C" lib "c" as "__errno_location" fn c_errno_location() -> CPtr;
 
 // ---------------------------------------------------------------- errors
 
@@ -675,15 +674,6 @@ fn cstr_of(s: &[u8]) -> u8[] {
     out
 }
 
-fn errno() -> i32 {
-    mut e: i32 = 0;
-    unsafe {
-        raw := c_errno_location().to_vec<u8>(4);
-        e = (raw[0].u32() | (raw[1].u32() << 8) | (raw[2].u32() << 16) | (raw[3].u32() << 24)).wrap_i32();
-    }
-    e
-}
-
 fn put_u64(v: &mut u8[], x: u64) {
     for i in 8 {
         v.push(((x >> (i * 8)) & 255).wrap_u8());
@@ -752,8 +742,8 @@ pub fn drain_fd(fd: i64, out: &mut u8[]) -> bool {
         }
         if n < 0 {
             // EAGAIN / EINTR leave the stream open; anything else is a dead pipe.
-            e := errno();
-            return (e != 11) && (e != 4);
+            e := ffi_sys::errno();
+            return (e != ffi_sys::EAGAIN) && (e != ffi_sys::EINTR);
         }
         for i in n.u64() {
             out.push(chunk[i]);

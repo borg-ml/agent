@@ -158,8 +158,18 @@ pub extern "C" lib "borg_sys" fn borg_keychain_delete(service: CStr, account: CS
 extern "C" lib "c" as "poll" fn c_sys_poll(fds: CMutPtr, count: u64, timeout: i32) -> i32;
 extern "C" lib "c" as "read" fn c_sys_read(fd: i32, buf: &mut [u8]) -> i64;
 extern "C" lib "c" as "write" fn c_sys_write(fd: i32, buf: &[u8]) -> i64;
-extern "C" lib "c" as "__errno_location" fn c_sys_errno() -> u64;
+// As lib/socket declares it: a C symbol has one prototype in a program.
+extern "C" lib "c" as "__errno_location" fn c_sys_errno() -> CPtr;
 extern "C" lib "c" as "signal" fn c_sys_signal(sig: i32, handler: u64) -> u64;
+
+pub const EINTR: i32 = 4;
+pub const EAGAIN: i32 = 11;
+pub const EINPROGRESS: i32 = 115;
+
+// The calling thread's errno.
+pub fn errno() -> i32 {
+    unsafe { c_sys_errno().to_vec<i32>(1)[0] }
+}
 
 pub struct CaptureOutput {
     pub stdout: u8[],
@@ -437,8 +447,8 @@ pub fn run_feed_stdin(argv: &u8[][], env_entries: &u8[][]?, stdin_data: &[u8]) -
             if n < 0 {
                 // Pipe space can change after POLLOUT. Retry EAGAIN/EINTR
                 // without resetting the timeout or spinning on a full pipe.
-                err := c_sys_errno().ptr<i32>().read();
-                if (err == 11) || (err == 4) {
+                err := errno();
+                if (err == EAGAIN) || (err == EINTR) {
                     c_sys_poll(pfd.cptr_mut(), 0, 1);
                     continue;
                 }

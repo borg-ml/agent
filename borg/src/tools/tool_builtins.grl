@@ -17,14 +17,10 @@ extern "C" blocking lib "c" as "poll" fn c_poll(fds: CMutPtr, count: u64, timeou
 extern "C" lib "c" as "read" fn c_read(fd: i32, buf: &mut [u8]) -> i64;
 extern "C" lib "c" as "write" fn c_write(fd: i32, buf: &[u8]) -> i64;
 extern "C" lib "c" as "kill" fn c_kill(pid: i32, sig: i32) -> i32;
-extern "C" lib "c" as "__errno_location" fn c_errno_location() -> CPtr;
 extern "C" lib "c" as "realpath" fn c_realpath(path: CStr, resolved: CMutPtr) -> u64;
-extern "C" lib "c" as "memcpy" fn c_memcpy(dst: CMutPtr, src: CPtr, count: u64) -> CMutPtr;
 
 const SIGTERM: i32 = 15;
 const SIGKILL: i32 = 9;
-const EAGAIN: u64 = 11;
-const EINTR: u64 = 4;
 
 const DEFAULT_READ_BYTES: u64 = 256 * 1024;
 const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
@@ -797,14 +793,6 @@ pub struct ProcOutput {
     pub pgid: i64
 }
 
-fn errno_now() -> u64 {
-    mut cell := u8[0; 4];
-    unsafe {
-        c_memcpy(cell.cptr_mut(), c_errno_location(), 4);
-    }
-    cell[0].u64() + 256 * cell[1].u64() + 65536 * cell[2].u64() + 16777216 * cell[3].u64()
-}
-
 // Non-blocking read of everything available on `fd`: appends up to `cap` bytes into `buf` and counts
 // the rest in `dropped`. Answers false at EOF or on a hard error.
 pub fn drain_fd(fd: i64, buf: &mut u8[], cap: u64, dropped: &mut u64) -> bool {
@@ -815,11 +803,11 @@ pub fn drain_fd(fd: i64, buf: &mut u8[], cap: u64, dropped: &mut u64) -> bool {
             return false;
         }
         if n < 0 {
-            e := errno_now();
-            if e == EINTR {
+            e := ffi_sys::errno();
+            if e == ffi_sys::EINTR {
                 continue;
             }
-            return e == EAGAIN;
+            return e == ffi_sys::EAGAIN;
         }
         for i in n.u64() {
             if buf.len() < cap {
@@ -840,8 +828,8 @@ pub fn write_all_fd(fd: i64, data: &[u8]) -> bool {
             off += n.u64();
             continue;
         }
-        e := errno_now();
-        if (e != EAGAIN) && (e != EINTR) {
+        e := ffi_sys::errno();
+        if (e != ffi_sys::EAGAIN) && (e != ffi_sys::EINTR) {
             return false;
         }
         wait_fds(&[fd], 4, 10);

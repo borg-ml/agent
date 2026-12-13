@@ -33,7 +33,6 @@ extern "C" lib "c" as "signal" fn c_signal(sig: i32, handler: u64) -> u64;
 extern "C" blocking lib "c" as "getaddrinfo" fn c_getaddrinfo(node: CPtr, service: CPtr, hints: CPtr, res: &mut ffi_tls::SizeOut) -> i32;
 extern "C" lib "c" as "freeaddrinfo" fn c_freeaddrinfo(res: u64);
 extern "C" lib "c" as "memcpy" fn c_memcpy_from(dst: CMutPtr, src: u64, n: u64) -> u64;
-extern "C" lib "c" as "__errno_location" fn c_errno_location() -> u64;
 
 const AF_INET: i32 = 2;
 const AF_INET6: i32 = 10;
@@ -48,9 +47,6 @@ const F_GETFL: i32 = 3;
 const F_SETFL: i32 = 4;
 const O_NONBLOCK: i64 = 2048;
 const AI_PASSIVE: u8 = 1;
-const EINTR: i32 = 4;
-const EAGAIN: i32 = 11;
-const EINPROGRESS: i32 = 115;
 const SIGPIPE: i32 = 13;
 
 pub const POLLIN: u64 = 1;
@@ -249,14 +245,6 @@ pub fn put_be32(out: &mut u8[], v: u64) {
 
 pub fn get_be32(b: &[u8]) -> u64 {
     (b[0].u64() << 24) | (b[1].u64() << 16) | (b[2].u64() << 8) | b[3].u64()
-}
-
-fn errno() -> i32 {
-    mut b := u8[0; 4];
-    unsafe {
-        c_memcpy_from(b.cptr_mut(), c_errno_location(), 4);
-    }
-    (b[0].u64() | (b[1].u64() << 8) | (b[2].u64() << 16) | (b[3].u64() << 24)).wrap_i32()
 }
 
 // A failed write to a closed peer must be an error return, never a process-killing signal.
@@ -495,7 +483,7 @@ impl TcpListener {
                 set_int_opt(fd, IPPROTO_TCP, TCP_NODELAY, 1);
                 return Some(TcpStream { fd });
             }
-            if errno() != EINTR {
+            if ffi_sys::errno() != ffi_sys::EINTR {
                 return None;
             }
         }
@@ -527,7 +515,7 @@ impl TcpStream {
         }
         set_int_opt(fd, IPPROTO_TCP, TCP_NODELAY, 1);
         rc := unsafe { c_connect(fd, sa.bytes.cptr(), sa.bytes.len().wrap_u32()) };
-        if (rc != 0) && (errno() != EINPROGRESS) {
+        if (rc != 0) && (ffi_sys::errno() != ffi_sys::EINPROGRESS) {
             close_fd(fd);
             return NetError::Connect;
         }
@@ -568,11 +556,11 @@ impl TcpStream {
             if n == 0 {
                 return io(.Eof, 0);
             }
-            e := errno();
-            if e == EAGAIN {
+            e := ffi_sys::errno();
+            if e == ffi_sys::EAGAIN {
                 return io(.WantRead, 0);
             }
-            if e != EINTR {
+            if e != ffi_sys::EINTR {
                 return io(.Error, 0);
             }
         }
@@ -584,11 +572,11 @@ impl TcpStream {
             if n >= 0 {
                 return io(.Ok, n.u64());
             }
-            e := errno();
-            if e == EAGAIN {
+            e := ffi_sys::errno();
+            if e == ffi_sys::EAGAIN {
                 return io(.WantWrite, 0);
             }
-            if e != EINTR {
+            if e != ffi_sys::EINTR {
                 return io(.Error, 0);
             }
         }
