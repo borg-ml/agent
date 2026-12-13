@@ -17458,6 +17458,7 @@ impl Daemon {
             jm("turn_state", jint(turn_state.u64())),
             jm("turn_id", jint(turn_id)),
             jm("session_id", if has_si { jstr(self.sessions[si_idx].key.bytes()) } else { jstr(b"") }),
+            jm("parent_session_id", if has_si && (self.sessions[si_idx].parent.len() > 0) { jstr(uuid_text(&self.sessions[si_idx].parent).bytes()) } else { jstr(b"") }),
             jm("billing_label", jstr(billing_label.bytes())),
             jm("team", team),
             jm("pending_prompts", if has_si { self.pending_prompts_json(si_idx) } else { json::Value::Array(json::Value[]) })

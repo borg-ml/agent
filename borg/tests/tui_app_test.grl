@@ -3897,6 +3897,25 @@ fn goal_plan_resume_and_run_header_regressions(st: &mut Stats) {
     type_str(&mut res, "/resume\r");
     frame(&mut res, 2000);
     check(st, "/resume hides subagents and shows root sessions", find_row(&res, "Root session").is_some() && find_row(&res, "Child worker").is_none() && find_row(&res, "Team child without list yet").is_none());
+    // Stale historical subagent in cache is pruned once authoritative top-level sessions.list arrives.
+    mut res_conn := connected_app(120, 40);
+    res_conn.model.cwd = "/home/u/agent".bytes().copy();
+    res_conn.model.sessions.push(srow(11, "Root session", "/home/u/agent", 5000));
+    res_conn.model.sessions.push(srow(14, "Stale cached subagent", "/home/u/agent", 8000));
+    type_str(&mut res_conn, "/resume\r");
+    sl_top := json::parse("[{\"session_id\":\"0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b\",\"parent_session_id\":\"\",\"title\":\"Root session\",\"cwd\":\"/home/u/agent\",\"model\":\"claude-opus-5-5\",\"latest_prompt\":\"hi\",\"latest_response\":\"hello\",\"updated_ms\":5000}]") ?? panic("json");
+    res_conn.on_rpc_reply("sessions.list", true, &sl_top);
+    frame(&mut res_conn, 2050);
+    check(st, "sessions.list prunes stale cached subagents from /resume", find_row(&res_conn, "Root session").is_some() && find_row(&res_conn, "Stale cached subagent").is_none());
+    // Direct `/resume <subagent-uuid>` and `borg resume <subagent-uuid>` (settings.get with parent_session_id) are blocked.
+    type_str(&mut res, "\x1b");
+    type_str(&mut res, "/resume 0c0c0c0c-0c0c-0c0c-0c0c-0c0c0c0c0c0c\r");
+    check(st, "/resume <subagent-uuid> refuses to switch into subagent", res.session_id.len() == 0);
+    mut direct_sub := connected_app(120, 40);
+    direct_sub.switch_session(&u8[12; 16]);
+    sub_settings := json::parse("{\"session_id\":\"0c0c0c0c-0c0c-0c0c-0c0c-0c0c0c0c0c0c\",\"parent_session_id\":\"0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b\",\"provider\":\"anthropic\",\"model\":\"claude-opus-5-5\"}") ?? panic("json");
+    direct_sub.on_rpc_reply("settings.get", true, &sub_settings);
+    check(st, "borg resume <subagent-uuid> rejects direct subagent session", direct_sub.session_id.len() == 0 && direct_sub.model.notice_warn);
 
     // 3. Paused goal freezes elapsed timer; launch screen `/goal <objective>` creates session.
     mut ga := connected_app(100, 30);

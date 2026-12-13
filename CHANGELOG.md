@@ -5,6 +5,15 @@ Git comparison.
 
 ## Unreleased (since 0.25.14)
 
+- `/resume` and `borg resume` no longer show or resume into subagent
+  sessions. The resume picker requests only top-level sessions from `borgd`
+  (shrinking the payload ~9x), prunes legacy cached subagents without
+  flashing them on open, defers `borg resume` until the top-level list
+  arrives, and refuses direct `/resume <uuid>` or `borg resume <uuid>`
+  targets that belong to a subagent (while team-drawer inspection remains
+  unchanged). Cached-block prompt extraction also skips validating
+  non-prompt blocks when hydrating large sessions.
+
 - `borgd` startup, streaming, and multi-session CPU usage are substantially
   faster: `block_append` mutates in place instead of recopying the entire
   message on every token, `drain_outq` drains in linear time, `find_session`

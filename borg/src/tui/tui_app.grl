@@ -2205,7 +2205,13 @@ pub struct AppController {
     composer_was_empty: bool,
     // Saved transcript scroll state while the fullscreen action inspector is open.
     tool_return_scroll: u64,
-    tool_return_follow_tail: bool
+    tool_return_follow_tail: bool,
+    // True once borgd's authoritative top-level `sessions.list` has pruned cached subagents.
+    sessions_synced: bool,
+    // True when an in-flight `sessions.list` RPC requested `include_subagents: false`.
+    sessions_list_top_only: bool,
+    // Deferred `borg resume` (latest top-level session) waiting for authoritative `sessions.list`.
+    pending_resume_latest: bool
 }
 
 impl AppController {
@@ -2307,7 +2313,10 @@ impl AppController {
             esc_due_ms: 0,
             composer_was_empty: true,
             tool_return_scroll: 0,
-            tool_return_follow_tail: true
+            tool_return_follow_tail: true,
+            sessions_synced: false,
+            sessions_list_top_only: false,
+            pending_resume_latest: false
         }
     }
 
@@ -3891,7 +3900,20 @@ impl AppController {
         } else if cmd == "/ultrafast" {
             self.ultrafast_command(&arg);
         } else if (cmd == "/resume") || (cmd == "/sessions") {
-            self.open_resume_picker();
+            if arg.len() != 0 {
+                match parse_uuid(&arg) {
+                    Some(sid) => { self.resume_session_id(&sid); },
+                    None => {
+                        self.open_resume_picker();
+                        match &mut self.model.picker {
+                            Some(p) => { p.set_filter(&arg); },
+                            None => {}
+                        }
+                    }
+                }
+            } else {
+                self.open_resume_picker();
+            }
         } else if cmd == "/new" {
             self.new_session(u8[]);
         } else if (cmd == "/dir") || (cmd == "/cd") {
@@ -4352,33 +4374,73 @@ impl AppController {
         self.show_picker(tui_chrome::PickerState::new(.CommandPalette, "Command palette", tui_chrome::command_palette_options()));
     }
 
-    pub fn open_resume_picker(&mut self) {
-        if self.client != 0 {
-            self.refresh_sessions(self.client);
+    fn is_subagent_id(&self, sid: &[u8]) -> bool {
+        for s in &self.model.sessions {
+            if (s.session_id == sid) && (s.parent_session_id.len() != 0) {
+                return true;
+            }
         }
-        // The latest responses come with borgd's session list (carrying parent_session_id so subagents are filtered out).
-        self.call_rpc("sessions.list", "{}");
+        for tm in &self.model.team {
+            if !tm.is_root && (tm.id == sid) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn resume_session_id(&mut self, sid: &[u8]) {
+        if self.is_subagent_id(sid) {
+            self.notice("Cannot resume a subagent session directly — resume its parent session instead", true);
+            return;
+        }
+        self.switch_session(sid);
+    }
+
+    fn resume_latest_top_level(&mut self) {
+        mut best: u64 = 0;
+        mut best_at: u64 = 0;
+        mut found := false;
+        for si, sr in &self.model.sessions {
+            if (sr.session_id.len() != 16) || (sr.parent_session_id.len() != 0) || self.is_subagent_id(&sr.session_id) {
+                continue;
+            }
+            if !found || (sr.updated_ms >= best_at) {
+                best = si;
+                best_at = sr.updated_ms;
+                found = true;
+            }
+        }
+        if found {
+            sid := self.model.sessions[best].session_id.copy();
+            self.switch_session(&sid);
+        }
+    }
+
+    fn request_top_level_sessions(&mut self) {
+        if self.call_rpc("sessions.list", "{\"include_subagents\":false}").len() != 0 {
+            self.sessions_list_top_only = true;
+        }
+    }
+
+    pub fn open_resume_picker(&mut self) {
+        // Request only top-level sessions so subagents are never shown and payload stays small.
+        self.request_top_level_sessions();
         self.show_picker(tui_chrome::PickerState::new(.Resume, "Resume session", self.resume_options()));
     }
 
     // Resume rows, most recent first: the current directory's sessions, then the rest (OG
     // sections). The focused session is left out.
     fn resume_options(&self) -> tui_chrome::PickerOption[] {
+        // While connected and waiting for borgd's first authoritative top-level sessions.list,
+        // hold off on showing unverified legacy client.db rows (which may include historical subagents).
+        if self.connected() && !self.sessions_synced && (self.client != 0) {
+            return tui_chrome::PickerOption[];
+        }
         now := self.wall_ms();
         mut order := u64[];
         for i in self.model.sessions.len() {
             s := &self.model.sessions[i];
-            if (s.session_id == self.session_id) || (s.parent_session_id.len() != 0) {
-                continue;
-            }
-            mut is_team_child := false;
-            for tm in &self.model.team {
-                if !tm.is_root && (tm.id == s.session_id) {
-                    is_team_child = true;
-                    break;
-                }
-            }
-            if is_team_child {
+            if (s.session_id == self.session_id) || (s.parent_session_id.len() != 0) || self.is_subagent_id(&s.session_id) {
                 continue;
             }
             if ((s.title.len() == 0) || (s.title == "New session")) && (s.prompt.len() == 0) && (s.response.len() == 0) && (s.state == tui_widgets::TURN_IDLE) {
@@ -4485,20 +4547,60 @@ impl AppController {
         self.model.sessions.len() - 1
     }
 
-    // borgd's `sessions.list`: the same sessions with their latest responses and parent ids.
+    // borgd's authoritative `sessions.list`: updates top-level sessions and prunes stale
+    // cached subagents/archived rows so `/resume` and `borg resume` never surface subagents.
     fn apply_session_list(&mut self, v: &json::Value) {
         items := v.as_array() ?? return;
+        mut kept_ids := u8[][];
         for it in items {
             id := parse_uuid(&text_of(it, "session_id")) ?? continue;
+            parent := text_of(it, "parent_session_id");
+            if parent.len() != 0 {
+                // If an explicit list included subagents, mark parent_session_id so they stay hidden.
+                k := self.session_row(&id);
+                self.model.sessions[k].parent_session_id = parent;
+                continue;
+            }
+            kept_ids.push(id.copy());
             k := self.session_row(&id);
             r := &mut self.model.sessions[k];
-            r.parent_session_id = text_of(it, "parent_session_id");
+            r.parent_session_id.clear();
             r.title = text_of(it, "title");
             r.cwd = text_of(it, "cwd");
             r.model = text_of(it, "model");
             r.prompt = text_of(it, "latest_prompt");
             r.response = text_of(it, "latest_response");
             r.updated_ms = opt_u64(it, "updated_ms") ?? r.updated_ms;
+        }
+        prune := self.sessions_list_top_only || (self.client != 0);
+        self.sessions_list_top_only = false;
+        if prune {
+            // Prune any cached row not in borgd's authoritative top-level list (e.g. historical
+            // subagents left over in client.db), keeping only rows already flagged with
+            // parent_session_id or the active session itself.
+            mut i: u64 = 0;
+            while i < self.model.sessions.len() {
+                sid := &self.model.sessions[i].session_id;
+                mut keep := (self.model.sessions[i].parent_session_id.len() != 0) || (sid == &self.session_id);
+                if !keep {
+                    for kid in &kept_ids {
+                        if kid == sid {
+                            keep = true;
+                            break;
+                        }
+                    }
+                }
+                if keep {
+                    i += 1;
+                } else {
+                    _ := self.model.sessions.remove(i);
+                }
+            }
+            self.sessions_synced = true;
+        }
+        if self.pending_resume_latest {
+            self.pending_resume_latest = false;
+            self.resume_latest_top_level();
         }
         self.refresh_resume_picker();
     }
@@ -4920,7 +5022,7 @@ impl AppController {
             }
         } else if kind == .Resume {
             match parse_uuid(&id) {
-                Some(sid) => { self.switch_session(&sid); },
+                Some(sid) => { self.resume_session_id(&sid); },
                 None => {}
             }
         } else if kind == .Model {
@@ -6642,6 +6744,17 @@ impl AppController {
         if (rep_sid.len() != 0) && (self.session_id.len() == 16) && (rep_sid != format_uuid(&self.session_id)) {
             return;
         }
+        parent_sid := text_of(v, "parent_session_id");
+        if (parent_sid.len() != 0) && (self.session_id.len() == 16) && !self.model.focused_subagent {
+            bad_sid := self.session_id.copy();
+            k := self.session_row(&bad_sid);
+            self.model.sessions[k].parent_session_id = parent_sid.copy();
+            self.new_session(b"");
+            mut msg := "Cannot resume a subagent session directly — resume its parent session ".bytes().copy();
+            msg.append(&parent_sid);
+            self.notice(&msg, true);
+            return;
+        }
         apply_settings_values(&mut self.model.settings.values, v);
         match v.get("dictation") {
             Some(d) => { self.apply_dictation(d); },
@@ -6826,6 +6939,9 @@ impl AppController {
         }
         params := self.settings_get_params();
         self.call_rpc("settings.get", &params);
+        if self.pending_resume_latest {
+            self.request_top_level_sessions();
+        }
         (tag, _) := tui_widgets::top_overlay(&self.state);
         if tag == 9 {
             self.call_rpc("usage.fetch", "{}");
@@ -9212,6 +9328,10 @@ impl AppController {
                 self.notice("Not sent — draft kept. Press Enter once connected.", true);
             }
             self.fail_rpcs("connection to borgd lost");
+            if !self.model.connecting && self.pending_resume_latest {
+                self.pending_resume_latest = false;
+                self.resume_latest_top_level();
+            }
         } else if t == ffi_client::BorgEventType::Welcome.u32() {
             self.model.connecting = false;
             self.model.header.sync = .Sync;
@@ -9877,9 +9997,12 @@ impl AppController {
 
     fn cached_block_prompt(bytes: &[u8]) -> u8[]? {
         m := borg_proto::Message::parse(bytes) ?? return None;
-        m.validate(borg_proto::DESC_RENDER_BLOCK) ?? return None;
         rb := borg_proto::RenderBlock { s: m.root() };
-        if rb.which() == borg_proto::RENDER_BLOCK_WHICH_SYSTEM_NOTICE {
+        if rb.which() != borg_proto::RENDER_BLOCK_WHICH_SYSTEM_NOTICE {
+            return None;
+        }
+        m.validate(borg_proto::DESC_RENDER_BLOCK) ?? return None;
+        {
             n := rb.system_notice();
             if n.code_bytes() == "user_prompt" {
                 t := n.text_bytes();
@@ -11644,20 +11767,12 @@ pub fn run(opts: RunOptions) -> i32 {
         app.refresh_sessions(opts.client);
         if opts.session_id.len() == 16 {
             app.switch_session(&opts.session_id);
-        } else if opts.resume_latest && (app.model.sessions.len() != 0) {
-            mut best: u64 = 0;
-            mut best_at: u64 = 0;
-            mut found := false;
-            for si, sr in &app.model.sessions {
-                if (sr.session_id.len() == 16) && (!found || (sr.updated_ms >= best_at)) {
-                    best = si;
-                    best_at = sr.updated_ms;
-                    found = true;
-                }
-            }
-            if found {
-                sid := app.model.sessions[best].session_id.copy();
-                app.switch_session(&sid);
+        } else if opts.resume_latest {
+            if opts.offline_reason.len() == 0 {
+                // Wait for borgd's top-level sessions.list so `borg resume` never resumes a subagent.
+                app.pending_resume_latest = true;
+            } else {
+                app.resume_latest_top_level();
             }
         }
         unsafe {
