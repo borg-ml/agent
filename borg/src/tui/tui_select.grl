@@ -4,6 +4,7 @@ use fs;
 use process;
 use tui_markdown;
 use tui_term;
+use net_http;
 
 // Drag-to-copy selection for the transcript and the composer, the clipboard (system command plus
 // OSC 52), paste classification into collapsed chips, and per-cwd/session composer drafts. Ported
@@ -1372,41 +1373,13 @@ pub fn apply_composer_selection_to_grid(grid: &mut tui_term::CellGrid, x: u16, y
 
 // ---- clipboard ----
 
-pub fn base64_encode(data: &[u8]) -> u8[] {
-    alphabet := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    mut out := u8[];
-    mut i: u64 = 0;
-    while i + 3 <= data.len() {
-        n := (data[i].u64() << 16) | (data[i + 1].u64() << 8) | data[i + 2].u64();
-        out.push(alphabet[(n >> 18) & 63]);
-        out.push(alphabet[(n >> 12) & 63]);
-        out.push(alphabet[(n >> 6) & 63]);
-        out.push(alphabet[n & 63]);
-        i += 3;
-    }
-    rest := data.len() - i;
-    if rest == 1 {
-        n := data[i].u64() << 16;
-        out.push(alphabet[(n >> 18) & 63]);
-        out.push(alphabet[(n >> 12) & 63]);
-        out.append("==");
-    } else if rest == 2 {
-        n := (data[i].u64() << 16) | (data[i + 1].u64() << 8);
-        out.push(alphabet[(n >> 18) & 63]);
-        out.push(alphabet[(n >> 12) & 63]);
-        out.push(alphabet[(n >> 6) & 63]);
-        out.push(b'=');
-    }
-    out
-}
-
 // `ESC ] 52 ; c ; BASE64 BEL` (wrapped in a DCS passthrough under tmux); None past
 // OSC52_MAX_RAW_BYTES, which terminals drop.
 pub fn osc52_sequence(text: &[u8], tmux: bool) -> u8[]? {
     if text.len() > OSC52_MAX_RAW_BYTES {
         return None;
     }
-    payload := base64_encode(text);
+    payload := net_http::base64_encode(text);
     mut out := u8[];
     if tmux {
         out.append("\x1bPtmux;\x1b\x1b]52;c;");

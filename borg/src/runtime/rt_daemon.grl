@@ -11489,13 +11489,13 @@ impl Daemon {
             mut attached := false;
             if attached_count < tool_codemode::MAX_CELL_IMAGES {
                 if (disp.out_width <= tool_builtins::DEFAULT_IMAGE_DIM) && (disp.out_height <= tool_builtins::DEFAULT_IMAGE_DIM) && (disp.png.len() <= tool_builtins::DEFAULT_IMAGE_BYTES) {
-                    b64 = tool_builtins::base64(&disp.png);
+                    b64 = net_http::base64_encode(&disp.png).text();
                     attached = true;
                     attached_count += 1;
                 } else {
                     match tool_builtins::inspect_image_bytes(disp.path.bytes().text(), &disp.png, 0, 0) {
                         scaled: tool_builtins::ImageInfo => {
-                            b64 = tool_builtins::base64(&scaled.png);
+                            b64 = net_http::base64_encode(&scaled.png).text();
                             attached = true;
                             attached_count += 1;
                         },
@@ -11594,11 +11594,11 @@ impl Daemon {
                     out_w = mods[i].out_width;
                     out_h = mods[i].out_height;
                     if i < tool_codemode::MAX_CELL_IMAGES {
-                        b64 = tool_builtins::base64(&mods[i].png);
+                        b64 = net_http::base64_encode(&mods[i].png).text();
                     }
                 } else if (disp.out_width <= tool_builtins::DEFAULT_IMAGE_DIM) && (disp.out_height <= tool_builtins::DEFAULT_IMAGE_DIM) && (disp.png.len() <= tool_builtins::DEFAULT_IMAGE_BYTES) {
                     if i < tool_codemode::MAX_CELL_IMAGES {
-                        b64 = tool_builtins::base64(&disp.png);
+                        b64 = net_http::base64_encode(&disp.png).text();
                     }
                 } else {
                     match tool_builtins::inspect_image_bytes(disp.path.bytes().text(), &disp.png, 0, 0) {
@@ -11606,7 +11606,7 @@ impl Daemon {
                             out_w = scaled.out_width;
                             out_h = scaled.out_height;
                             if i < tool_codemode::MAX_CELL_IMAGES {
-                                b64 = tool_builtins::base64(&scaled.png);
+                                b64 = net_http::base64_encode(&scaled.png).text();
                             }
                         },
                         e: tool_builtins::ToolError => { _ := e; }
@@ -11648,7 +11648,7 @@ impl Daemon {
         }
         for i in infos.len() {
             info := &infos[i];
-            b64 := if i < tool_codemode::MAX_CELL_IMAGES { tool_builtins::base64(&info.png) } else { "".to_string() };
+            b64 := if i < tool_codemode::MAX_CELL_IMAGES { net_http::base64_encode(&info.png).text() } else { "".to_string() };
             model_imgs.push(jobj(json::Member[
                 jm("media_type", jstr(b"image/png")),
                 jm("data", jstr(b64.bytes()))
@@ -16442,7 +16442,7 @@ impl Daemon {
             data := net_http::base64_decode(im.data_base64.bytes()) ?? continue;
             match tool_builtins::inspect_image_bytes(name.text(), &data, 0, 0) {
                 info: tool_builtins::ImageInfo => {
-                    imgs.push(jobj(json::Member[jm("media_type", jstr(b"image/png")), jm("data", jstr(tool_builtins::base64(&info.png).bytes()))]));
+                    imgs.push(jobj(json::Member[jm("media_type", jstr(b"image/png")), jm("data", jstr(net_http::base64_encode(&info.png).text().bytes()))]));
                 },
                 e: tool_builtins::ToolError => {}
             }

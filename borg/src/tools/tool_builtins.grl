@@ -8,6 +8,7 @@ module tool_builtins;
 use ffi_sys;
 use ffi_media;
 use tool_registry;
+use net_http;
 use json;
 use fs;
 use sha256;
@@ -1285,35 +1286,6 @@ fn fit(w: u64, h: u64, limit: u64) -> (u64, u64) {
     ((w * limit / long).max(1), (h * limit / long).max(1))
 }
 
-pub fn base64(data: &[u8]) -> string {
-    alphabet := b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    mut out := u8[];
-    mut i: u64 = 0;
-    while i + 3 <= data.len() {
-        n := (data[i].u64() << 16) | (data[i + 1].u64() << 8) | data[i + 2].u64();
-        out.push(alphabet[(n >> 18) & 63]);
-        out.push(alphabet[(n >> 12) & 63]);
-        out.push(alphabet[(n >> 6) & 63]);
-        out.push(alphabet[n & 63]);
-        i += 3;
-    }
-    rest := data.len() - i;
-    if rest == 1 {
-        n := data[i].u64() << 16;
-        out.push(alphabet[(n >> 18) & 63]);
-        out.push(alphabet[(n >> 12) & 63]);
-        out.push('=');
-        out.push('=');
-    } else if rest == 2 {
-        n := (data[i].u64() << 16) | (data[i + 1].u64() << 8);
-        out.push(alphabet[(n >> 18) & 63]);
-        out.push(alphabet[(n >> 12) & 63]);
-        out.push(alphabet[(n >> 6) & 63]);
-        out.push('=');
-    }
-    out.text()
-}
-
 // ---------- JSON dispatcher ----------
 
 // A dispatcher answer: `ok` with `result`, or not with `error` (the `host_result` shape). Mutating
@@ -1687,7 +1659,7 @@ fn do_image(ctx: &ToolContext, args: &json::Value) -> BuiltinReply {
                 put(&mut ms, "out_height", jint(info.out_height));
                 put(&mut ms, "resized", json::Value::Bool(info.resized));
                 put(&mut ms, "media_type", jstr(b"image/png"));
-                put(&mut ms, "png_base64", jstr(base64(&info.png).bytes()));
+                put(&mut ms, "png_base64", jstr(&net_http::base64_encode(&info.png)));
                 images.push(json::Value::Object(ms));
             },
             e: ToolError => {

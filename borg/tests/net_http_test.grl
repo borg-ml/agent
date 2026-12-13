@@ -331,6 +331,7 @@ fn hashes_and_accept_vector() {
     long := u8[0x61; 1000];
     assert(net_http::base64_encode(net_http::sha1(long[..])[..])[..] == b"KR6abGaZSUm1e6XmUDYemPw2sbo=");
     assert(net_http::ws_accept(b"dGhlIHNhbXBsZSBub25jZQ==")[..] == b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    assert((net_http::base64_encode(b"a")[..] == b"YQ==") && (net_http::base64_encode(b"ab")[..] == b"YWI="));
     for n in 7 {
         data := long[..n];
         enc := net_http::base64_encode(data);

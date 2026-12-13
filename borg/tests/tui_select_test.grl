@@ -475,7 +475,6 @@ fn clipboard(st: &mut Stats) {
     check_text(st, "osc52 plain", tui_select::osc52_sequence("hi", false), "\x1b]52;c;aGk=\x07");
     check_text(st, "osc52 tmux", tui_select::osc52_sequence("hi", true), "\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\");
     check(st, "osc52 too large", tui_select::osc52_sequence(&u8[97; 100001], false).is_none());
-    check(st, "base64 padding", (tui_select::base64_encode("a") == "YQ==") && (tui_select::base64_encode("ab") == "YWI=") && (tui_select::base64_encode("abc") == "YWJj"));
     mut env := process::environment();
     env.remove("WAYLAND_DISPLAY");
     env.remove("DISPLAY");

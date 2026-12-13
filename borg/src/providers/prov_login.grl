@@ -12,6 +12,7 @@ use host;
 use sha256;
 use ffi_sys;
 use net_http;
+use net_tunnel;
 use prov_types;
 use prov_auth;
 use prov_router;
@@ -75,20 +76,6 @@ fn paste_rejected() -> &'static str {
 
 // ---- Encoding --------------------------------------------------------------------------------
 
-fn b64url(data: &[u8]) -> string {
-    mut out := u8[];
-    for b in net_http::base64_encode(data) {
-        if b == '+' {
-            out.push('-');
-        } else if b == '/' {
-            out.push('_');
-        } else if b != '=' {
-            out.push(b);
-        }
-    }
-    out.text()
-}
-
 // 32 random bytes, base64url without padding (PKCE verifier and state).
 fn random_token() -> prov_auth::AuthError!string {
     mut buf := u8[0; 32];
@@ -96,12 +83,12 @@ fn random_token() -> prov_auth::AuthError!string {
     if rc != 0 {
         return prov_auth::AuthError::Io("Claude PKCE entropy unavailable".text());
     }
-    b64url(&buf)
+    net_tunnel::b64url(&buf).text()
 }
 
 // The S256 PKCE challenge of `verifier`.
 pub fn pkce_challenge(verifier: &[u8]) -> string {
-    b64url(&sha256::digest(verifier))
+    net_tunnel::b64url(&sha256::digest(verifier)).text()
 }
 
 // application/x-www-form-urlencoded as URL query builders write it: alphanumerics and `*-._`
