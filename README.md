@@ -66,6 +66,11 @@ upgrades when idle.
 
 ## Building and testing
 
+The Grail builds use the Grail commit pinned in `borg/.grail-toolchain`. On first use, Grail's
+`tools/toolchain.mjs` (from the `../grail` checkout) checks it out and builds it once under
+`~/.cache/grail/toolchains`. Set `GRAIL_HOME` to build with another Grail checkout instead. When a
+Grail upgrade needs code changes, bump the pin in the same commit (Grail `docs/toolchains.md`).
+
 ```bash
 # Build all 4 release binaries (`borg`, `borgd`, `borg-relay`, `borg-capture`)
 just bins
