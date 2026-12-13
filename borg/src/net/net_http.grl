@@ -261,7 +261,7 @@ pub struct HttpParser {
 
 impl HttpParser {
     fn new(request: bool) -> HttpParser {
-        return HttpParser {
+        HttpParser {
             request,
             state: .StartLine,
             buf: u8[],
@@ -279,7 +279,7 @@ impl HttpParser {
             max_head: DEFAULT_MAX_HEAD,
             max_headers: DEFAULT_MAX_HEADERS,
             max_body: DEFAULT_MAX_BODY,
-        };
+        }
     }
     pub fn request() -> HttpParser {
         HttpParser::new(true)
@@ -776,7 +776,7 @@ pub struct SseParser {
 
 impl SseParser {
     pub fn new() -> SseParser {
-        return SseParser {
+        SseParser {
             bom: 0,
             after_cr: false,
             line: u8[],
@@ -787,7 +787,7 @@ impl SseParser {
             retry_ms: None,
             max_line: DEFAULT_MAX_SSE_LINE,
             failed: false,
-        };
+        }
     }
 
     pub fn feed(&mut self, chunk: &[u8]) -> HttpError!() {
@@ -1273,7 +1273,7 @@ pub struct WsDecoder {
 
 impl WsDecoder {
     fn new(expect_masked: bool) -> WsDecoder {
-        return WsDecoder {
+        WsDecoder {
             expect_masked,
             buf: u8[],
             fragmenting: false,
@@ -1284,7 +1284,7 @@ impl WsDecoder {
             failed: false,
             max_frame: DEFAULT_MAX_WS_FRAME,
             max_message: DEFAULT_MAX_WS_FRAME,
-        };
+        }
     }
     // Decoder for frames sent by clients (must be masked).
     pub fn server() -> WsDecoder {

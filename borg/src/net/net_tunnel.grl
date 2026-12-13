@@ -1180,7 +1180,7 @@ fn unit(msg: &[u8]) -> u8[] {
 
 impl Tunnel {
     fn blank(server: bool) -> Tunnel {
-        return Tunnel {
+        Tunnel {
             server,
             state: .Handshaking,
             error: 0,
@@ -1204,7 +1204,7 @@ impl Tunnel {
             frames_rx: 0,
             rekeys: 0,
             rekey_pending: false,
-        };
+        }
     }
 
     // Client end; the ClientHello unit is queued immediately.

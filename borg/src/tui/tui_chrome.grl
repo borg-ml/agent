@@ -406,7 +406,7 @@ pub struct PickerOption {
 
 impl PickerOption {
     pub fn new(id: &[u8], label: &[u8], detail: &[u8]) -> PickerOption {
-        return PickerOption {
+        PickerOption {
             id: id.copy(),
             label: label.copy(),
             detail: detail.copy(),
@@ -416,7 +416,7 @@ impl PickerOption {
             provider: u8[],
             current: false,
             disabled: false
-        };
+        }
     }
 }
 
@@ -1242,7 +1242,7 @@ impl GitWorktreeStatus {
     }
 
     pub fn dup(&self) -> GitWorktreeStatus {
-        return GitWorktreeStatus {
+        GitWorktreeStatus {
             branch: self.branch.copy(),
             short_sha: self.short_sha.copy(),
             upstream: self.upstream.copy(),
@@ -1253,7 +1253,7 @@ impl GitWorktreeStatus {
             untracked: self.untracked,
             conflicted: self.conflicted,
             dirty: self.dirty
-        };
+        }
     }
 
     // The branch token: name plus `*` when the worktree has changes.
@@ -2176,7 +2176,7 @@ pub struct StatusInput {
 
 impl StatusInput {
     pub fn new() -> StatusInput {
-        return StatusInput {
+        StatusInput {
             state: .Ready,
             offline: false,
             pairing_required: false,
@@ -2220,7 +2220,7 @@ impl StatusInput {
             git_committing: false,
             git_pushing: false,
             git_pulling: false
-        };
+        }
     }
 
     pub fn is_hovered(&self, kind: PillKind) -> bool {

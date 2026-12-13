@@ -146,13 +146,13 @@ fn src_resolve(buf: &[u8], v: &MsgView, seg_in: u64, idx: u64) -> Resolved {
     if ((q & 7) != 2) || ((tag & 3) == 2) || (qseg >= v.seg_words.len()) {
         return Resolved { ok: false, err: borg_proto::Status::ERR_FORMAT, seg: 0, ptr: 0, at: 0 };
     }
-    return Resolved {
+    Resolved {
         ok: true,
         err: borg_proto::Status::OK,
         seg: qseg,
         ptr: tag,
         at: ((q & 0xffffffff) >> 3).i64()
-    };
+    }
 }
 
 struct Arena {

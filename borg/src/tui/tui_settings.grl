@@ -360,7 +360,7 @@ fn empty_lanes() -> LaneView[] {
 impl SettingsValues {
     // Borg's defaults, before the host reports anything.
     pub fn defaults() -> SettingsValues {
-        return SettingsValues {
+        SettingsValues {
             provider: u8[],
             model: u8[],
             effort: u8[],
@@ -425,7 +425,7 @@ impl SettingsValues {
             mcp_summary: u8[],
             remote_summary: u8[],
             utc_offset_s: 0
-        };
+        }
     }
 }
 
@@ -1793,7 +1793,7 @@ impl SettingsScreen {
         for _ in LANES {
             names.push(u8[]);
         }
-        return SettingsScreen {
+        SettingsScreen {
             values: SettingsValues::defaults(),
             sign_in_required: false,
             hits: Hit[],
@@ -1817,7 +1817,7 @@ impl SettingsScreen {
             lane_names: names,
             new_route: u8[],
             editor: ProviderEditor::closed()
-        };
+        }
     }
 
     // Opening the screen starts on the first section with nothing typed, drafted or armed.

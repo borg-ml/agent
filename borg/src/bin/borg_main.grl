@@ -939,7 +939,7 @@ struct OpenedClient {
 }
 
 fn open_err(why: u8[]) -> OpenedClient {
-    return OpenedClient {
+    OpenedClient {
         client: 0,
         host_id_hex: u8[],
         pair_relay_url: u8[],
@@ -948,7 +948,7 @@ fn open_err(why: u8[]) -> OpenedClient {
         pair_psk: u8[],
         from_pair_uri: false,
         reason: why
-    };
+    }
 }
 
 fn write_secret(dir: &[u8], name: &[u8], data: &[u8]) -> bool {
@@ -1149,7 +1149,7 @@ fn open_client(cli: &tui_app::Cli) -> OpenedClient {
         why.append(&ffi_client::strerror(rc));
         return open_err(why);
     }
-    return OpenedClient {
+    OpenedClient {
         client: out.val,
         host_id_hex,
         pair_relay_url,
@@ -1158,7 +1158,7 @@ fn open_client(cli: &tui_app::Cli) -> OpenedClient {
         pair_psk,
         from_pair_uri,
         reason: mem_fallback_reason
-    };
+    }
 }
 
 fn tui(cli: &tui_app::Cli, slash: &[u8]) -> u64 {

@@ -604,7 +604,7 @@ pub struct Capabilities {
 
 impl Capabilities {
     pub fn defaults() -> Capabilities {
-        return Capabilities {
+        Capabilities {
             multiplayer: true,
             subagents: true,
             autonomous_team: true,
@@ -613,12 +613,12 @@ impl Capabilities {
             cloud_sync: true,
             web_relay: true,
             claude_refusal_fallback: false
-        };
+        }
     }
 
     // `apply_dependency_intersection`: a dependent feature is only as available as its parent.
     pub fn effective(&self) -> Capabilities {
-        return Capabilities {
+        Capabilities {
             multiplayer: self.multiplayer,
             subagents: self.subagents,
             autonomous_team: self.autonomous_team && self.subagents,
@@ -627,7 +627,7 @@ impl Capabilities {
             cloud_sync: self.cloud_sync,
             web_relay: self.web_relay && self.cloud_sync,
             claude_refusal_fallback: self.claude_refusal_fallback
-        };
+        }
     }
 }
 
@@ -849,7 +849,7 @@ fn route_entries(node: &Toml, path: &str) -> borg_types::BorgError!RouteEntry[] 
 
 impl BorgConfig {
     pub fn defaults() -> BorgConfig {
-        return BorgConfig {
+        BorgConfig {
             capabilities: Capabilities::defaults(),
             prompt_append: "".to_string(),
             updates: UpdateConfig { auto_install: true, check_interval_hours: 24 },
@@ -864,7 +864,7 @@ impl BorgConfig {
             mcp_servers: [],
             lsp: LspSettings { enabled: true, idle_timeout_secs: 600 },
             custom_providers: []
-        };
+        }
     }
 
     pub fn parse(text: &str) -> borg_types::BorgError!BorgConfig {
@@ -935,7 +935,7 @@ impl BorgConfig {
         }
         scout_model := text_value(root, "scout", "model")? ?? "".to_string();
 
-        return BorgConfig {
+        BorgConfig {
             capabilities,
             prompt_append: text_value(root, "prompt", "append")? ?? "".to_string(),
             updates: UpdateConfig {
@@ -961,7 +961,7 @@ impl BorgConfig {
                 idle_timeout_secs: count(root, "lsp", "idle_timeout_secs", 600)?
             },
             custom_providers: custom_providers_from_toml(root)?
-        };
+        }
     }
 
     // Whether `[models] fallback` is a plain list of routes a settings screen may rewrite:
@@ -1272,7 +1272,7 @@ pub struct Preferences {
 
 impl Preferences {
     pub fn defaults() -> Preferences {
-        return Preferences {
+        Preferences {
             effort: "".to_string(),
             fast: false,
             ultrafast: false,
@@ -1304,7 +1304,7 @@ impl Preferences {
             sound: 0,
             keep_awake: 0,
             auto_copy: false
-        };
+        }
     }
 
     pub fn from_toml(root: &Toml) -> borg_types::BorgError!Preferences {
@@ -1320,7 +1320,7 @@ impl Preferences {
         }
         i := word_index(&["unicode", "ascii", "nerd"], &icons) ?? return wrong_type("icons", "unicode, ascii or nerd");
         icons = icon_word(i).to_string();
-        return Preferences {
+        Preferences {
             effort: lowered(&text_or(root, "", "effort", "")?),
             fast: flag(root, "", "fast", d.fast)?,
             ultrafast: flag(root, "", "ultrafast", d.ultrafast)?,
@@ -1352,7 +1352,7 @@ impl Preferences {
             sound: choice(root, "", "sound", &["off", "unfocused", "always"], d.sound)?,
             keep_awake: choice(root, "", "keep_awake", &["off", "on", "lid"], d.keep_awake)?,
             auto_copy: flag(root, "", "auto_copy", d.auto_copy)?
-        };
+        }
     }
 
     // The permission mode as the settings contract numbers it: 0 full access, 1 auto, 2 manual
@@ -1391,12 +1391,12 @@ impl DictationSettings {
     }
 
     pub fn from_toml(root: &Toml) -> borg_types::BorgError!DictationSettings {
-        return DictationSettings {
+        DictationSettings {
             enabled: flag(root, "dictation", "enabled", false)?,
             backend: text_or(root, "dictation", "backend", "")?,
             model: text_or(root, "dictation", "model", "")?,
             hotkey: text_or(root, "dictation", "hotkey", "")?
-        };
+        }
     }
 }
 
@@ -1669,13 +1669,13 @@ fn custom_model(node: &Toml, base: &str) -> borg_types::BorgError!CustomModel {
     if name.len() == 0 {
         name = owned(id.bytes());
     }
-    return CustomModel {
+    CustomModel {
         id,
         name,
         context_window: count(node, "", "context_window", 0)?,
         max_output: count(node, "", "max_output", 0)?,
         thinking: flag(node, "", "thinking", false)?
-    };
+    }
 }
 
 fn custom_provider(id: &str, node: &Toml) -> borg_types::BorgError!CustomProvider {
@@ -1725,7 +1725,7 @@ fn custom_provider(id: &str, node: &Toml) -> borg_types::BorgError!CustomProvide
     if name.len() == 0 {
         name = id.to_string();
     }
-    return CustomProvider {
+    CustomProvider {
         id: id.to_string(),
         name,
         base_url,
@@ -1733,7 +1733,7 @@ fn custom_provider(id: &str, node: &Toml) -> borg_types::BorgError!CustomProvide
         keys,
         active_key: text_value(node, "", "active_key")? ?? "".to_string(),
         models
-    };
+    }
 }
 
 fn custom_providers_from_toml(root: &Toml) -> borg_types::BorgError!CustomProvider[] {

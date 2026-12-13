@@ -223,7 +223,7 @@ pub fn launchd_plist_text(bin_path: &[u8], config_dir: &[u8]) -> string {
 
 // `list_instances`, `followup_task` and `get_message_status`.
 pub fn tool_schemas() -> rt_context::ToolSchema[] {
-    return rt_context::ToolSchema[
+    rt_context::ToolSchema[
         rt_context::ToolSchema {
             name: "list_instances".to_string(),
             description: "Discover Borg agent instances on this host and on paired peer hosts. live: the instance answers right now (a peer row is live only while its host's peer link is up); running: a turn is in progress; attached_viewers: windows open on it (attachment \"attached\"); stale: a peer row the newest directory sync no longer refreshes. Ranked attached UI, live, running, local, newest. Use participant:<id> with send_message or followup_task.".to_string(),
@@ -239,7 +239,7 @@ pub fn tool_schemas() -> rt_context::ToolSchema[] {
             description: "Delivery state of a message sent to a peer host (pending, relayed, admitted, acknowledged, failed or recalled) with its evidence and linked replies; include_message pages the body (at most 4000 characters per page).".to_string(),
             input_schema_json: "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"message_id\":{\"type\":\"string\"},\"include_message\":{\"type\":\"boolean\"},\"text_offset_chars\":{\"type\":\"integer\",\"minimum\":0},\"text_limit_chars\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":4000}},\"required\":[\"message_id\"]}".to_string()
         }
-    ];
+    ]
 }
 
 // ---- JSON helpers ---------------------------------------------------------------------------
@@ -543,7 +543,7 @@ pub struct PeerRecord {
 
 impl PeerRecord {
     pub fn copy(&self) -> PeerRecord {
-        return PeerRecord {
+        PeerRecord {
             host_id_hex: self.host_id_hex.bytes().text(),
             display_name: self.display_name.bytes().text(),
             relay_url: self.relay_url.bytes().text(),
@@ -553,7 +553,7 @@ impl PeerRecord {
             server_public_hex: self.server_public_hex.bytes().text(),
             role: self.role.bytes().text(),
             added_at_ms: self.added_at_ms
-        };
+        }
     }
 }
 
@@ -629,7 +629,7 @@ pub struct PeerStore {
 const OUTBOX_COLUMNS: string = "msg_id, from_participant, to_participant, peer_host_hex, payload_json, delivery, wake, reply_to, state, attempts, next_retry_ms, created_at_ms, updated_at_ms, last_error";
 
 fn outbox_row(st: &Stmt) -> OutboxRow {
-    return OutboxRow {
+    OutboxRow {
         msg_id: st.col_text(0),
         from_participant: st.col_text(1),
         to_participant: st.col_text(2),
@@ -644,7 +644,7 @@ fn outbox_row(st: &Stmt) -> OutboxRow {
         created_at_ms: st.col_u64(11),
         updated_at_ms: st.col_u64(12),
         last_error: st.col_text(13)
-    };
+    }
 }
 
 impl PeerStore {
@@ -919,7 +919,7 @@ pub struct Instance {
 
 impl Instance {
     pub fn copy(&self) -> Instance {
-        return Instance {
+        Instance {
             id: self.id.bytes().text(),
             display_name: self.display_name.bytes().text(),
             host_id: self.host_id.bytes().text(),
@@ -931,7 +931,7 @@ impl Instance {
             attached_viewers: self.attached_viewers,
             activity_at_ms: self.activity_at_ms,
             exited_at_ms: self.exited_at_ms
-        };
+        }
     }
 
     fn same(&self, o: &Instance) -> bool {
@@ -939,7 +939,7 @@ impl Instance {
     }
 
     fn wire(&self) -> json::Value {
-        return json::Value::Object(json::Member[
+        json::Value::Object(json::Member[
             jm("id", js(self.id.bytes())),
             jm("display_name", js(self.display_name.bytes())),
             jm("cwd", js(self.cwd.bytes())),
@@ -949,7 +949,7 @@ impl Instance {
             jm("attached_viewers", ju(self.attached_viewers)),
             jm("activity_at_ms", ju(self.activity_at_ms)),
             jm("exited_at_ms", ju(self.exited_at_ms))
-        ]);
+        ])
     }
 
     // A directory row from `host`; malformed rows are refused whole.
@@ -958,7 +958,7 @@ impl Instance {
         if !is_uuid_text(id.bytes()) {
             return None;
         }
-        return Some(Instance {
+        Some(Instance {
             id,
             display_name: field_text(v, b"display_name", 256) ?? return None,
             host_id: host.text(),
@@ -970,7 +970,7 @@ impl Instance {
             attached_viewers: field_u64(v, b"attached_viewers") ?? return None,
             activity_at_ms: field_u64(v, b"activity_at_ms") ?? return None,
             exited_at_ms: field_u64(v, b"exited_at_ms") ?? return None
-        });
+        })
     }
 }
 
@@ -1231,12 +1231,12 @@ impl PeerDirectory {
             ]));
         }
         shown := rows.len();
-        return json::Value::Object(json::Member[
+        json::Value::Object(json::Member[
             jm("total", ju(total)),
             jm("truncated", jb(total > shown)),
             jm("hidden_stale", ju(hidden_stale)),
             jm("instances", json::Value::Array(rows))
-        ]);
+        ])
     }
 }
 
@@ -1826,12 +1826,12 @@ impl PeerManager {
                 replayed += self.flush(li, now_ms)?;
             }
         }
-        return json::Value::Object(json::Member[
+        json::Value::Object(json::Member[
             jm("session_id", js(session_id)),
             jm("instances", ju(self.directory.len())),
             jm("inbox_synced", ju(asked)),
             jm("outbox_synced", ju(replayed))
-        ]);
+        ])
     }
 
     pub fn status_json(&self) -> json::Value {

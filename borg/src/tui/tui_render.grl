@@ -868,12 +868,12 @@ fn badge_header(label: &[u8], accent: tui_term::Color, bg: tui_term::Color) -> t
     mut t := u8[32];
     t.append(label);
     t.push(b' ');
-    return tui_markdown::StyledSpan[
+    tui_markdown::StyledSpan[
         span("  ", tui_term::Style { fg: tui_term::RESET, bg, attrs: 0 }),
         span("▌", tui_term::Style { fg: accent, bg: badge.bg, attrs: 0 }),
         span(&t, tui_term::Style { fg: badge.text, bg: badge.bg, attrs: tui_term::ATTR_BOLD }),
         span("▐", tui_term::Style { fg: accent, bg: badge.bg, attrs: 0 })
-    ];
+    ]
 }
 
 fn pad_meta(idx: u64) -> LineMeta {
@@ -2470,7 +2470,7 @@ pub fn append_segment(t: &mut RenderedTranscript, next_link: &mut u32, entries: 
     t.links = o.links;
     t.rows = o.rows;
     t.runs = o.runs;
-    return SegmentSpan {
+    SegmentSpan {
         seg_line_start,
         content_line_start: content_line_start.min(line_end),
         line_end,
@@ -2484,7 +2484,7 @@ pub fn append_segment(t: &mut RenderedTranscript, next_link: &mut u32, entries: 
         entry_end: entry_base + entries.len(),
         link_base,
         link_count
-    };
+    }
 }
 
 // Copies an already-rendered segment from `src` onto `dst`, rebasing rows, link ids and entry
@@ -2580,7 +2580,7 @@ pub fn splice_segment(dst: &mut RenderedTranscript, next_link: &mut u32, src: &R
         });
     }
     next_link.* = link_base + sp.link_count;
-    return SegmentSpan {
+    SegmentSpan {
         seg_line_start,
         content_line_start,
         line_end: dst.lines.len(),
@@ -2594,7 +2594,7 @@ pub fn splice_segment(dst: &mut RenderedTranscript, next_link: &mut u32, src: &R
         entry_end: new_entry_base + (sp.entry_end - sp.entry_start),
         link_base,
         link_count: sp.link_count
-    };
+    }
 }
 
 // Renders the whole transcript at `opts.width`. Consecutive tool entries form one run: a lone call

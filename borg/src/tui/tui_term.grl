@@ -583,12 +583,12 @@ pub struct Frame {
 
 impl Frame {
     pub fn new(cols: u16, rows: u16, fill: Cell) -> Frame {
-        return Frame {
+        Frame {
             cols,
             rows,
             cells: Cell[fill; cols.u64() * rows.u64()],
             cursor: CursorState { x: 0, y: 0, visible: false }
-        };
+        }
     }
 }
 
@@ -748,11 +748,11 @@ pub struct CellGrid {
 
 impl CellGrid {
     pub fn new(cols: u16, rows: u16) -> CellGrid {
-        return CellGrid {
+        CellGrid {
             prev: Frame::new(cols, rows, STALE),
             next: Frame::new(cols, rows, BLANK),
             dirty_rows: bool[true; rows.u64()]
-        };
+        }
     }
     pub fn cols(&self) -> u16 {
         self.next.cols

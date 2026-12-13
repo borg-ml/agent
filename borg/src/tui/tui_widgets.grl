@@ -201,7 +201,7 @@ pub struct Item {
 
 impl Item {
     pub fn new(kind: ItemKind, block_id: u64) -> Item {
-        return Item {
+        Item {
             kind,
             block_id,
             at_ms: 0,
@@ -223,7 +223,7 @@ impl Item {
             ref_id: u8[],
             level: 0,
             rev: 1
-        };
+        }
     }
 
     pub fn message(kind: ItemKind, block_id: u64, text: &[u8]) -> Item {
@@ -297,7 +297,7 @@ pub struct TeamRow {
 impl TeamRow {
     pub fn basic(id: u8[], name: u8[], model: u8[], state: u16, summary: u8[]) -> TeamRow {
         waiting := (state == TURN_AWAITING_INPUT) || (state == TURN_AWAITING_APPROVAL) || (summary == "waiting") || (summary == "parked_on_watchers") || (summary == "awaiting_approval");
-        return TeamRow {
+        TeamRow {
             id,
             name,
             model,
@@ -310,7 +310,7 @@ impl TeamRow {
             is_root: false,
             is_director: false,
             waiting
-        };
+        }
     }
 
     pub fn is_active(&self) -> bool {
@@ -652,7 +652,7 @@ pub struct Model {
 
 impl Model {
     pub fn new() -> Model {
-        return Model {
+        Model {
             header: Header { workspace: u8[], title: u8[], provider: u8[], model: u8[], context_used: 0, context_max: 0, sync: .Offline, rtt_ms: 0, outbox: 0 },
             items: Item[],
             team: TeamRow[],
@@ -754,7 +754,7 @@ impl Model {
             pending_prompts: PendingPromptRow[],
             pending_expanded: true,
             todo_status_expanded: false
-        };
+        }
     }
 
     // When to wake for the next shimmer frame; None unless an `ultrathink` animates.
@@ -2391,13 +2391,13 @@ fn compute_layout(cols: u16, rows: u16, s: &tui_state::TuiState, m: &mut Model) 
     pending_y := sub(avail_above, ph);
     transcript_h := if ph > 0 { pending_y } else if status_y >= 2 { status_y - 1 } else { status_y };
     tw := if m.overflows && (w > 4) { w - 2 } else { w };
-    return Layout {
+    Layout {
         cols, rows, launch: false, x0: x0.u16(), w: w.u16(),
         transcript_y: 0, transcript_h: transcript_h.u16(), text_w: tw.u16(),
         pending_y: pending_y.u16(), pending_h: ph.u16(),
         status_y: status_y.u16(), composer_x: x0.u16(), composer_w: w.u16(), composer_y: composer_y.u16(), composer_h: ch.u16(),
         footer_y: footer_y.u16(), footer_h: footer_h.u16(), hero_y: 0, controls_y: 0
-    };
+    }
 }
 
 // The composer's text cells: chat text sits between the pad rows after ` › `; the launch

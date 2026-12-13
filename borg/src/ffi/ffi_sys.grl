@@ -341,13 +341,13 @@ pub fn run_capture(argv: &u8[][], env_entries: &u8[][]?, max_out: u64, max_err: 
         unsafe { c_sys_poll(dummy.cptr_mut(), 0, 2); }
         spins += 1;
     }
-    return Some(CaptureOutput {
+    Some(CaptureOutput {
         stdout: out,
         stderr: err,
         state: st.state,
         code: st.code,
         truncated
-    });
+    })
 }
 
 // Runs `argv` feeding `stdin_data` directly into a blocking stdin pipe (with stdout/stderr

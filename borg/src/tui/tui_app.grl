@@ -908,7 +908,7 @@ fn account_view(a: &json::Value) -> tui_settings::AccountView {
         detail.append(&stale_error);
     }
     banked_count := opt_u64(u, "banked_count") ?? banked.len();
-    return tui_settings::AccountView {
+    tui_settings::AccountView {
         kind,
         name: text_of(a, "name"),
         active: opt_bool(a, "active") ?? false,
@@ -918,7 +918,7 @@ fn account_view(a: &json::Value) -> tui_settings::AccountView {
         banked_count,
         banked,
         detail
-    };
+    }
 }
 
 fn lane_view(l: &json::Value) -> tui_settings::LaneView {
@@ -993,7 +993,7 @@ fn custom_provider(p: &json::Value) -> tui_settings::CustomProvider {
         None => {}
     }
     stored := (opt_bool(p, "stored_key") ?? false) || (logins.len() != 0);
-    return tui_settings::CustomProvider {
+    tui_settings::CustomProvider {
         id: text_of(p, "id"),
         name: text_of(p, "name"),
         base_url: text_of(p, "base_url"),
@@ -1004,7 +1004,7 @@ fn custom_provider(p: &json::Value) -> tui_settings::CustomProvider {
         headers: object_text(p, "headers"),
         models,
         logins
-    };
+    }
 }
 
 // `accounts.list` (and the same members of `settings.get`): every lane's logins, by lane id,
@@ -2203,7 +2203,7 @@ pub struct AppController {
 
 impl AppController {
     pub fn new(cols: u16, rows: u16) -> AppController {
-        return AppController {
+        AppController {
             state: tui_state::TuiState::new(cols, rows),
             model: tui_widgets::Model::new(),
             grid: tui_term::CellGrid::new(cols, rows),
@@ -2298,7 +2298,7 @@ impl AppController {
             composer_was_empty: true,
             tool_return_scroll: 0,
             tool_return_follow_tail: true
-        };
+        }
     }
 
     // ---- notices and commands ----
@@ -3714,13 +3714,13 @@ impl AppController {
         for m in &self.state.composer.markers {
             markers.push(tui_select::DraftMarker { start: m.start, end: m.end, attachment: m.attachment });
         }
-        return tui_select::DraftBundle {
+        tui_select::DraftBundle {
             text: self.state.composer.text.copy(),
             attachments: atts,
             markers,
             next_image: self.state.composer.next_image,
             next_paste: self.state.composer.next_paste
-        };
+        }
     }
 
     fn restore_composer_draft(&mut self, b: tui_select::DraftBundle) {
@@ -8466,7 +8466,7 @@ impl AppController {
         if self.session_id.len() == 16 {
             sid = format_uuid(&self.session_id);
         }
-        return tui_export::ExportSessionMeta {
+        tui_export::ExportSessionMeta {
             session_id: sid,
             title: self.model.header.title.copy(),
             provider: self.model.header.provider.copy(),
@@ -8476,7 +8476,7 @@ impl AppController {
             exported_at: tui_export::now_utc_timestamp(),
             input_tokens: self.model.header.context_used,
             output_tokens: 0
-        };
+        }
     }
 
     pub fn export_command(&mut self, arg: &[u8]) {
@@ -10717,7 +10717,7 @@ pub struct ConnectTarget {
 }
 
 pub fn local_target(sock: &[u8]) -> ConnectTarget {
-    return ConnectTarget {
+    ConnectTarget {
         kind: .Local,
         tls: false,
         socket_path: sock.copy(),
@@ -10725,7 +10725,7 @@ pub fn local_target(sock: &[u8]) -> ConnectTarget {
         sni: u8[],
         authority: u8[],
         ws_path: u8[]
-    };
+    }
 }
 
 fn split_host_and_port(hostport: &[u8], default_port: u64, port_required: bool) -> (u8[], u8[], u64)? {
@@ -10881,7 +10881,7 @@ pub fn parse_connect_target(raw: &[u8], default_sock: &[u8], host_id_hex: &[u8])
             return None;
         }
     }
-    return Some(ConnectTarget {
+    Some(ConnectTarget {
         kind,
         tls,
         socket_path: u8[],
@@ -10889,7 +10889,7 @@ pub fn parse_connect_target(raw: &[u8], default_sock: &[u8], host_id_hex: &[u8])
         sni,
         authority,
         ws_path
-    });
+    })
 }
 
 // ---- the tty loop ----
@@ -11023,7 +11023,7 @@ impl Link {
                 }
             }
         }
-        return Link {
+        Link {
             client,
             target,
             tls_ctx: ctx,
@@ -11035,15 +11035,15 @@ impl Link {
             ws_dec: net_http::WsDecoder::client(),
             transport_up: false,
             gen: 0
-        };
+        }
     }
 
     fn route_id(&self) -> u32 {
-        return match self.target.kind {
+        match self.target.kind {
             .Local => ffi_client::BorgRoute::LocalIpc.u32(),
             .Direct => ffi_client::BorgRoute::DirectLan.u32(),
             .Relay => ffi_client::BorgRoute::ThinRelay.u32()
-        };
+        }
     }
 
     fn poll_fd(&self) -> i64 {

@@ -482,10 +482,10 @@ pub fn dense_rows(code: &QrCode) -> u8[][] {
 
 // `data` as Dense1x2 rows; empty when it does not fit a QR symbol.
 pub fn lines(data: &[u8]) -> u8[][] {
-    return match encode(data) {
+    match encode(data) {
         Some(code) => dense_rows(&code),
         None => u8[][]
-    };
+    }
 }
 
 // A QR code for a plain terminal (`borgd pair`): each row black on bright white, then a newline.

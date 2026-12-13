@@ -119,7 +119,7 @@ fn attaches(text: &[u8], at: u64) -> bool {
 
 impl ComposerState {
     pub fn new() -> ComposerState {
-        return ComposerState {
+        ComposerState {
             text: u8[],
             cursor: 0,
             history: u8[][],
@@ -133,7 +133,7 @@ impl ComposerState {
             next_paste: 1,
             preferred_column: None,
             undo: ComposerUndo::new()
-        };
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -764,7 +764,7 @@ pub struct ComposerUndo {
 
 impl ComposerUndo {
     pub fn new() -> ComposerUndo {
-        return ComposerUndo {
+        ComposerUndo {
             baseline: Snapshot { text: u8[], cursor: 0, markers: PasteMarker[], tokens: TokenRef[] },
             back: Snapshot[],
             forward: Snapshot[],
@@ -772,7 +772,7 @@ impl ComposerUndo {
             last_ms: 0,
             coalescing: false,
             pool: Attachment[]
-        };
+        }
     }
 
     fn remember(&mut self, a: &Attachment) {
@@ -1282,7 +1282,7 @@ pub struct TuiState {
 
 impl TuiState {
     pub fn new(cols: u16, rows: u16) -> TuiState {
-        return TuiState {
+        TuiState {
             composer: ComposerState::new(),
             composer_sel: tui_select::ComposerSelection::new(),
             viewport: ViewportState::new(cols, rows),
@@ -1290,7 +1290,7 @@ impl TuiState {
             hover: .None,
             pulse: StreamPulse::idle(),
             dirty: DirtyRegions { bits: DIRTY_FULL_REDRAW }
-        };
+        }
     }
 
     pub fn type_text(&mut self, s: &[u8]) {

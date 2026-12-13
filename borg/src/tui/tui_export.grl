@@ -44,25 +44,25 @@ pub struct ExportOptions {
 
 impl ExportOptions {
     pub fn defaults() -> ExportOptions {
-        return ExportOptions {
+        ExportOptions {
             format: .Markdown,
             include_thinking: true,
             include_tool_details: true,
             include_metadata: true,
             sanitize: false,
             open_without_saving: false
-        };
+        }
     }
 
     pub fn dup(&self) -> ExportOptions {
-        return ExportOptions {
+        ExportOptions {
             format: self.format,
             include_thinking: self.include_thinking,
             include_tool_details: self.include_tool_details,
             include_metadata: self.include_metadata,
             sanitize: self.sanitize,
             open_without_saving: self.open_without_saving
-        };
+        }
     }
 }
 
@@ -80,7 +80,7 @@ pub struct ExportSessionMeta {
 
 impl ExportSessionMeta {
     pub fn empty() -> ExportSessionMeta {
-        return ExportSessionMeta {
+        ExportSessionMeta {
             session_id: u8[],
             title: u8[],
             provider: u8[],
@@ -90,7 +90,7 @@ impl ExportSessionMeta {
             exported_at: u8[],
             input_tokens: 0,
             output_tokens: 0
-        };
+        }
     }
 }
 
@@ -155,7 +155,7 @@ pub struct ExportModalState {
 
 impl ExportModalState {
     pub fn new() -> ExportModalState {
-        return ExportModalState {
+        ExportModalState {
             open: false,
             options: ExportOptions::defaults(),
             filename: u8[],
@@ -169,7 +169,7 @@ impl ExportModalState {
             hits: ExportModalHit[],
             entry_count: 0,
             error: u8[]
-        };
+        }
     }
 
     // Opens the modal while remembering the user's previous export toggles.
