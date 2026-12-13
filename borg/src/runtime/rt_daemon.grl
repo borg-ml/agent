@@ -1049,9 +1049,12 @@ fn enc_protocol_error(code: u16, fatal: bool, message: &[u8], offending: u64) ->
 
 // ---- Runtime state ----------------------------------------------------------------------------
 
-const WIRE_LOCAL: u8 = 0;
-const WIRE_DIRECT: u8 = 1;
-const WIRE_RELAY: u8 = 2;
+// How a client reaches the daemon.
+enum Wire {
+    Local,
+    Direct,
+    Relay
+}
 
 struct Out {
     lane: u64,
@@ -1062,7 +1065,7 @@ struct Out {
 
 struct Peer {
     id: u64,
-    wire: u8,
+    wire: Wire,
     conn: net_tunnel::Conn,
     chan: u64,
     decided: bool,
@@ -1092,13 +1095,13 @@ fn dummy_conn() -> net_tunnel::Conn {
     c
 }
 
-fn new_peer(id: u64, wire: u8, conn: net_tunnel::Conn, chan: u64) -> Peer {
+fn new_peer(id: u64, wire: Wire, conn: net_tunnel::Conn, chan: u64) -> Peer {
     Peer {
         id: id,
         wire: wire,
         conn: conn,
         chan: chan,
-        decided: wire != WIRE_LOCAL,
+        decided: wire != Wire::Local,
         json: false,
         rx: u8[],
         has_tunnel: false,
@@ -1177,26 +1180,29 @@ struct ToolResult {
     is_error: bool
 }
 
-const PH_IDLE: u8 = 0;
-const PH_STREAM: u8 = 1;
-const PH_TOOLS: u8 = 2;
-const PH_APPROVAL: u8 = 3;
-const PH_ACP: u8 = 4;
-const PH_EXEC: u8 = 5;
-const PH_PYTHON: u8 = 6;
-const PH_WAIT_AGENT: u8 = 7;
-const PH_COMPACT: u8 = 8;
+// What a turn is doing between event-loop steps.
+enum Phase {
+    Idle,
+    Stream,
+    Tools,
+    Approval,
+    Acp,
+    Exec,
+    Python,
+    WaitAgent,
+    Compact
+}
 
-const COMPACT_MODE_NONE: u8 = 0;
-const COMPACT_MODE_CODEX_SERVER: u8 = 1;
-const COMPACT_MODE_IN_PLACE: u8 = 2;
-const COMPACT_MODE_TEXT_FOLD: u8 = 3;
-const COMPACT_MODE_ANTHROPIC_SERVER: u8 = 4;
-const COMPACT_MODE_ACP_NATIVE: u8 = 5;
+// How a running compaction shrinks the context (Off when none is running).
+enum CompactMode {
+    Off,
+    CodexServer,
+    InPlace,
+    TextFold,
+    AnthropicServer,
+    AcpNative
+}
 
-const BILLING_UNKNOWN: u8 = 0;
-const BILLING_SUBSCRIPTION: u8 = 1;
-const BILLING_API_KEY: u8 = 2;
 
 const IN_PLACE_COMPACTION_PROMPT: string = "Borg context compaction request, not a user message. Create an internal continuation checkpoint of the conversation above so work can resume seamlessly. Do not use tools, modify files, continue the task, or answer the user. Internal compaction requests are bookkeeping, not user requirements.\n\nCapture current state rather than chronology. Preserve: (1) Goal & Constraints: original objective, latest real user request, explicit approvals/denials, unresolved commitments, and which side requests are backlog vs active assignment; (2) Key Decisions & Rationale: important conclusions and why choices were made (preserving critical insights from prior reasoning); (3) Workspace & Files: exact file paths read/modified, key symbols, and uncommitted changes; (4) Verification & Blockers: exact error messages, failing/passing checks (distinguishing verified results from pending checks), and open blockers; (5) Resume Directive: the exact immediate next action to continue unfinished approved work (or explicit stop/blocker condition). Update and supersede prior summaries instead of copying them forward. Omit repeated standing repo/tool instructions, routine command logs, and large raw outputs (full transcript and cleared tool outputs remain queryable via history_index/query_history). Use terse bullets under Goal, Constraints, Decisions, Workspace, Verification, and Next steps. Aim for ~1,000 tokens, exceeding only when needed for critical continuation facts. Return only the checkpoint.";
 
@@ -1326,7 +1332,7 @@ struct AcpToolBlock {
 }
 
 struct CompactState {
-    mode: u8,
+    mode: CompactMode,
     split_index: u64,
     through_seq: u64,
     resume_stream: bool,
@@ -1349,7 +1355,7 @@ struct CacheState {
     last_volatile_note: string,
     last_http_req: prov_types::HttpRequest[],
     last_http_family: prov_router::Family,
-    last_http_billing: u8,
+    last_http_billing: prov_auth::Billing?,
     last_http_thinking_budget: bool,
     last_provider_ok_ms: u64,
     last_user_activity_ms: u64,
@@ -1367,7 +1373,7 @@ fn empty_cache_state() -> CacheState {
         last_volatile_note: "".to_string(),
         last_http_req: prov_types::HttpRequest[],
         last_http_family: .Anthropic,
-        last_http_billing: BILLING_UNKNOWN,
+        last_http_billing: None,
         last_http_thinking_budget: false,
         last_provider_ok_ms: 0,
         last_user_activity_ms: 0,
@@ -1378,14 +1384,17 @@ fn empty_cache_state() -> CacheState {
     }
 }
 
-const ACP_STAGE_NONE: u8 = 0;
-const ACP_STAGE_INIT: u8 = 1;
-const ACP_STAGE_WAIT_OLD_SESSION: u8 = 2;
-const ACP_STAGE_WAIT_OLD_MODEL: u8 = 3;
-const ACP_STAGE_SESSION: u8 = 4;
-const ACP_STAGE_MODE: u8 = 5;
-const ACP_STAGE_MODEL: u8 = 6;
-const ACP_STAGE_PROMPTED: u8 = 7;
+// How far an ACP turn's setup has got before its prompt is sent.
+enum AcpStage {
+    Idle,
+    Init,
+    WaitOldSession,
+    WaitOldModel,
+    Session,
+    Mode,
+    Model,
+    Prompted
+}
 
 const AUTO_UPDATE_FIRST_MS: u64 = 60000;
 
@@ -1420,7 +1429,7 @@ struct PendingMcpInput {
 struct Turn {
     active: bool,
     id: u64,
-    phase: u8,
+    phase: Phase,
     // True when this turn was initiated directly by a human prompt (not spawn_agent / team_message).
     user_direct: bool,
     stream: prov_router::TurnStream[],
@@ -1463,7 +1472,7 @@ struct Turn {
     thinking_ms: u64,
     // Non-preemptive steers (subagent/team/peer messages) queued until the active step ends.
     pending_steers: QueuedPrompt[],
-    // Active foreground non-blocking shell (`PH_EXEC`) or python cell (`PH_PYTHON`).
+    // Active foreground non-blocking shell (`Phase::Exec`) or python cell (`Phase::Python`).
     running_shell: BgShell[],
     running_cell: BgCell[],
     // Live tool-call cards emitted by an ACP agent during this turn.
@@ -1473,7 +1482,7 @@ struct Turn {
     // A preemptive ACP steer deferred until the currently executing ACP tool finishes.
     acp_steer_after_tool: bool,
     // Non-blocking ACP startup state machine (`ACP_STAGE_*`) and pending prompt payload.
-    acp_stage: u8,
+    acp_stage: AcpStage,
     acp_stage_deadline_ms: u64,
     acp_need_new_session: bool,
     acp_pending_text: string,
@@ -1486,7 +1495,7 @@ struct Turn {
     acp_cancel_deadline_ms: u64,
     // Cumulative usage snapshot seen so far in the active provider step (for delta accounting).
     step_usage: prov_types::UsageStats,
-    // Active non-blocking `wait_agent` park (`PH_WAIT_AGENT`).
+    // Active non-blocking `wait_agent` park (`Phase::WaitAgent`).
     wait_call_id: string,
     wait_block_id: u64,
     wait_started_ms: u64,
@@ -1508,7 +1517,7 @@ struct Turn {
     // Goal auto-continuation tracking for the active turn.
     is_goal_continuation: bool,
     ran_non_wait_tool: bool,
-    // Active non-blocking compaction state (`PH_COMPACT`).
+    // Active non-blocking compaction state (`Phase::Compact`).
     compact: CompactState
 }
 
@@ -1516,7 +1525,7 @@ fn idle_turn() -> Turn {
     Turn {
         active: false,
         id: 0,
-        phase: PH_IDLE,
+        phase: Phase::Idle,
         user_direct: false,
         stream: prov_router::TurnStream[],
         family: .Anthropic,
@@ -1552,7 +1561,7 @@ fn idle_turn() -> Turn {
         acp_tools: AcpToolBlock[],
         pending_mcp_inputs: PendingMcpInput[],
         acp_steer_after_tool: false,
-        acp_stage: ACP_STAGE_NONE,
+        acp_stage: AcpStage::Idle,
         acp_stage_deadline_ms: 0,
         acp_need_new_session: false,
         acp_pending_text: "".to_string(),
@@ -1579,7 +1588,7 @@ fn idle_turn() -> Turn {
         is_goal_continuation: false,
         ran_non_wait_tool: false,
         compact: CompactState {
-            mode: COMPACT_MODE_NONE,
+            mode: CompactMode::Off,
             split_index: 0,
             through_seq: 0,
             resume_stream: false,
@@ -2255,14 +2264,17 @@ pub struct Daemon {
     model_images: ModelImage[]
 }
 
-const WARM_INIT: u8 = 0;
-const WARM_SESSION: u8 = 1;
-const WARM_READY: u8 = 2;
-const WARM_MODEL: u8 = 3;
+// A pre-started ACP agent's progress towards a ready session.
+enum WarmState {
+    Init,
+    Session,
+    Ready,
+    Model
+}
 
 struct WarmAcp {
     proc: prov_router::AcpProcess,
-    state: u8,
+    state: WarmState,
     cwd: string,
     pending_cwd: string,
     full: bool,
@@ -3728,7 +3740,7 @@ impl Daemon {
         self.relay.online = false;
         self.relay.upgrading = false;
         for i in self.conns.len() {
-            if self.conns[i].wire == WIRE_RELAY {
+            if self.conns[i].wire == Wire::Relay {
                 self.conns[i].closed = true;
             }
         }
@@ -3749,7 +3761,7 @@ impl Daemon {
 
     fn relay_find(&self, chan: u64) -> u64? {
         for i, p in &self.conns {
-            if (p.wire == WIRE_RELAY) && (p.chan == chan) && !p.closed {
+            if (p.wire == Wire::Relay) && (p.chan == chan) && !p.closed {
                 return Some(i);
             }
         }
@@ -3786,7 +3798,7 @@ impl Daemon {
                 if parts[0] == b"open" {
                     id := self.next_peer;
                     self.next_peer += 1;
-                    self.conns.push(new_peer(id, WIRE_RELAY, dummy_conn(), chan));
+                    self.conns.push(new_peer(id, Wire::Relay, dummy_conn(), chan));
                 } else if parts[0] == b"close" {
                     if let Some(pi) = self.relay_find(chan) {
                         self.conns[pi].closed = true;
@@ -3844,7 +3856,7 @@ impl Daemon {
 
     fn busy(&self) -> bool {
         for s in &self.sessions {
-            if s.turn.active && ((s.turn.phase == PH_STREAM) || (s.turn.phase == PH_TOOLS) || (s.turn.phase == PH_ACP) || (s.turn.phase == PH_EXEC) || (s.turn.phase == PH_PYTHON) || (s.turn.phase == PH_COMPACT)) {
+            if s.turn.active && ((s.turn.phase == Phase::Stream) || (s.turn.phase == Phase::Tools) || (s.turn.phase == Phase::Acp) || (s.turn.phase == Phase::Exec) || (s.turn.phase == Phase::Python) || (s.turn.phase == Phase::Compact)) {
                 return true;
             }
         }
@@ -3892,7 +3904,7 @@ impl Daemon {
             }
         }
         for p in &self.conns {
-            if !p.closed && (p.wire != WIRE_RELAY) {
+            if !p.closed && (p.wire != Wire::Relay) {
                 fds.push(p.conn.fd());
                 ev.push(p.conn.events());
                 if p.conn.has_pending() {
@@ -3915,12 +3927,12 @@ impl Daemon {
             }
             if self.warm_acp[0].proc.has_queued() {
                 timeout = 0;
-            } else if self.warm_acp[0].state != WARM_READY {
+            } else if self.warm_acp[0].state != WarmState::Ready {
                 timeout = timeout.min(1000);
             }
         }
         for s in &self.sessions {
-            if s.turn.active && ((s.turn.phase == PH_ACP) || ((s.turn.phase == PH_COMPACT) && (s.turn.compact.mode == COMPACT_MODE_ACP_NATIVE))) && (s.acp.len() > 0) {
+            if s.turn.active && ((s.turn.phase == Phase::Acp) || ((s.turn.phase == Phase::Compact) && (s.turn.compact.mode == CompactMode::AcpNative))) && (s.acp.len() > 0) {
                 afd := s.acp[0].stdout_fd();
                 if afd >= 0 {
                     fds.push(afd);
@@ -3928,7 +3940,7 @@ impl Daemon {
                 }
                 if s.acp[0].has_queued() {
                     timeout = 0;
-                } else if (s.turn.acp_stage != ACP_STAGE_PROMPTED) && (s.turn.acp_stage != ACP_STAGE_NONE) && (s.turn.acp_stage_deadline_ms > 0) {
+                } else if (s.turn.acp_stage != AcpStage::Prompted) && (s.turn.acp_stage != AcpStage::Idle) && (s.turn.acp_stage_deadline_ms > 0) {
                     now := mono_ms();
                     rem := if s.turn.acp_stage_deadline_ms > now { s.turn.acp_stage_deadline_ms - now } else { 0 };
                     timeout = timeout.min(rem);
@@ -3938,12 +3950,12 @@ impl Daemon {
                     timeout = timeout.min(rem);
                 }
             }
-            if s.turn.active && (s.turn.phase == PH_WAIT_AGENT) && (s.turn.wait_deadline_ms > 0) {
+            if s.turn.active && (s.turn.phase == Phase::WaitAgent) && (s.turn.wait_deadline_ms > 0) {
                 now := mono_ms();
                 rem := if s.turn.wait_deadline_ms > now { s.turn.wait_deadline_ms - now } else { 0 };
                 timeout = timeout.min(rem);
             }
-            if s.turn.active && ((s.turn.phase == PH_STREAM) || (s.turn.phase == PH_COMPACT)) && (s.turn.stream.len() > 0) {
+            if s.turn.active && ((s.turn.phase == Phase::Stream) || (s.turn.phase == Phase::Compact)) && (s.turn.stream.len() > 0) {
                 sfd := s.turn.stream[0].poll_fd();
                 if sfd >= 0 {
                     fds.push(sfd);
@@ -4056,24 +4068,24 @@ impl Daemon {
             mut non_io := false;
             for s in &self.sessions {
                 if s.turn.active {
-                    if (s.turn.phase == PH_EXEC) || (s.turn.phase == PH_PYTHON) {
+                    if (s.turn.phase == Phase::Exec) || (s.turn.phase == Phase::Python) {
                         running_io = true;
-                    } else if s.turn.phase == PH_TOOLS {
+                    } else if s.turn.phase == Phase::Tools {
                         non_io = true;
-                    } else if s.turn.phase == PH_ACP {
-                        stage_due := (s.turn.acp_stage != ACP_STAGE_PROMPTED) && (s.turn.acp_stage != ACP_STAGE_NONE) && (s.turn.acp_stage_deadline_ms > 0) && (mono_ms() >= s.turn.acp_stage_deadline_ms);
+                    } else if s.turn.phase == Phase::Acp {
+                        stage_due := (s.turn.acp_stage != AcpStage::Prompted) && (s.turn.acp_stage != AcpStage::Idle) && (s.turn.acp_stage_deadline_ms > 0) && (mono_ms() >= s.turn.acp_stage_deadline_ms);
                         if (s.acp.len() == 0) || s.acp[0].has_queued() || stage_due || (s.turn.acp_cancelling && (s.turn.acp_cancel_deadline_ms > 0) && (mono_ms() >= s.turn.acp_cancel_deadline_ms)) {
                             non_io = true;
                         }
-                    } else if s.turn.phase == PH_WAIT_AGENT {
+                    } else if s.turn.phase == Phase::WaitAgent {
                         if (s.turn.wait_deadline_ms > 0) && (mono_ms() >= s.turn.wait_deadline_ms) {
                             non_io = true;
                         }
-                    } else if (s.turn.phase == PH_COMPACT) && (s.turn.compact.mode == COMPACT_MODE_ACP_NATIVE) {
+                    } else if (s.turn.phase == Phase::Compact) && (s.turn.compact.mode == CompactMode::AcpNative) {
                         if (s.acp.len() == 0) || s.acp[0].has_queued() {
                             non_io = true;
                         }
-                    } else if (s.turn.phase == PH_STREAM) || (s.turn.phase == PH_COMPACT) {
+                    } else if (s.turn.phase == Phase::Stream) || (s.turn.phase == Phase::Compact) {
                         if (s.turn.stream.len() == 0) || s.turn.stream[0].has_pending() {
                             non_io = true;
                         }
@@ -4442,7 +4454,7 @@ impl Daemon {
             conn := net_tunnel::Conn::new(net_tunnel::TlsStream::plain(net_tunnel::TcpStream { fd: fd.val.wrap_i32() }));
             id := self.next_peer;
             self.next_peer += 1;
-            self.conns.push(new_peer(id, WIRE_LOCAL, conn, 0));
+            self.conns.push(new_peer(id, Wire::Local, conn, 0));
         }
     }
 
@@ -4455,12 +4467,12 @@ impl Daemon {
             s := net_tunnel::TlsStream::server(tcp, self.tls_ctx) ?? continue;
             id := self.next_peer;
             self.next_peer += 1;
-            self.conns.push(new_peer(id, WIRE_DIRECT, net_tunnel::Conn::new(s), 0));
+            self.conns.push(new_peer(id, Wire::Direct, net_tunnel::Conn::new(s), 0));
         }
     }
 
     fn peer_io(&mut self, i: u64) {
-        if self.conns[i].closed || (self.conns[i].wire == WIRE_RELAY) {
+        if self.conns[i].closed || (self.conns[i].wire == Wire::Relay) {
             return;
         }
         self.conns[i].conn.pump();
@@ -4647,7 +4659,7 @@ impl Daemon {
                 }
             }
         }
-        if self.conns[i].wire == WIRE_RELAY {
+        if self.conns[i].wire == Wire::Relay {
             chan := self.conns[i].chan;
             for u in &units {
                 mut msg := u8[];
@@ -4678,7 +4690,7 @@ impl Daemon {
                 if p.id == self.dict_peer {
                     self.dict_cancel();
                 }
-                if p.wire == WIRE_RELAY {
+                if p.wire == Wire::Relay {
                     if (p.chan != 0) && self.relay.live && self.relay.online {
                         mut msg := own(b"close ");
                         push_dec(&mut msg, p.chan);
@@ -5899,7 +5911,7 @@ impl Daemon {
         // Defer transcript emission for human messages that cannot be admitted to the provider yet
         // (queued behind an active turn, or steering ACP / compaction) so they live cleanly in
         // Pending Input until admitted, can be recalled with Up, and never duplicate images.
-        defer_human := is_user_direct && self.sessions[si].turn.active && (!steer || !preempt || self.is_acp(si) || (self.sessions[si].turn.phase == PH_COMPACT));
+        defer_human := is_user_direct && self.sessions[si].turn.active && (!steer || !preempt || self.is_acp(si) || (self.sessions[si].turn.phase == Phase::Compact));
         mut ready_blobs := copy_strings(blobs);
         mut pass_emit := emit_blocks;
         if !defer_human {
@@ -6510,7 +6522,7 @@ impl Daemon {
             if self.acp_silent_compactor(si) && self.acp_can_native_compact(si) && (acp_used >= acp_limit) {
                 self.sessions[si].turn.compact.acp_resume_text = text.text();
                 self.sessions[si].turn.compact.acp_resume_images = acp_images;
-                if self.maybe_start_compaction(si, false, true, false) && (self.sessions[si].turn.phase == PH_COMPACT) {
+                if self.maybe_start_compaction(si, false, true, false) && (self.sessions[si].turn.phase == Phase::Compact) {
                     return;
                 }
                 acp_images = prov_types::ContentPart[];
@@ -6522,7 +6534,7 @@ impl Daemon {
             for ci in self.conns.len() {
                 self.flush_peer(ci);
             }
-            self.sessions[si].turn.phase = PH_ACP;
+            self.sessions[si].turn.phase = Phase::Acp;
             match self.acp_prompt_with_images(si, text, &acp_images) {
                 e: DaemonError => {
                     self.recover_turn(si, b"", e.message.bytes(), false, 0);
@@ -6986,12 +6998,12 @@ impl Daemon {
         self.sessions[si].cache.last_http_req.clear();
         self.sessions[si].cache.last_http_req.push(clone_http_request(&http));
         self.sessions[si].cache.last_http_family = family;
-        self.sessions[si].cache.last_http_billing = billing;
+        self.sessions[si].cache.last_http_billing = Some(billing);
         self.sessions[si].cache.last_http_thinking_budget = is_budget;
         (family, http)
     }
 
-    fn build_http_for_req(&mut self, si: u64, req: prov_types::TurnRequest) -> DaemonError!(prov_router::Family, prov_types::HttpRequest, u8, bool) {
+    fn build_http_for_req(&mut self, si: u64, req: prov_types::TurnRequest) -> DaemonError!(prov_router::Family, prov_types::HttpRequest, prov_auth::Billing, bool) {
         auth := self.auth()?;
         base := self.cfg.provider_base.bytes().copy();
         p := self.provider_id(si);
@@ -7009,7 +7021,7 @@ impl Daemon {
             }
             route.service_tier = prov_openai::service_tier(speed).to_string();
             route.turn_state = self.sessions[si].turn.codex_turn_state.bytes().text();
-            billing := if cred.billing == .Subscription { BILLING_SUBSCRIPTION } else { BILLING_API_KEY };
+            billing := cred.billing;
             if cred.billing == .Subscription {
                 route.baseline_effort = self.sessions[si].baseline_effort.bytes().text();
             }
@@ -7072,7 +7084,7 @@ impl Daemon {
                 mut http := prov_openai::build_responses_request(&wire_req, &rroute);
                 http.url = f"{api_base}/responses";
                 http.headers.push(prov_types::Header { name: "x-opencode-session".to_string(), value: wire_req.session_id.bytes().text() });
-                return (prov_router::Family::Responses, http, BILLING_API_KEY, false);
+                return (prov_router::Family::Responses, http, prov_auth::Billing::ApiKey, false);
             }
             if rec_api == "messages" {
                 aroute := prov_anthropic::Route {
@@ -7088,10 +7100,10 @@ impl Daemon {
                 is_budget := wire_req.thinking.mode.u8() == prov_types::ThinkingMode::Budget.u8();
                 mut http := prov_anthropic::build_request(&wire_req, &aroute);
                 http.headers.push(prov_types::Header { name: "x-opencode-session".to_string(), value: wire_req.session_id.bytes().text() });
-                return (prov_router::Family::Anthropic, http, BILLING_API_KEY, is_budget);
+                return (prov_router::Family::Anthropic, http, prov_auth::Billing::ApiKey, is_budget);
             }
             mut croute := prov_openai::chat_route(.OpenCodeGo, api_base.bytes(), key.bytes(), efforts);
-            return (prov_router::Family::Chat, prov_openai::build_chat_request(&wire_req, &croute), BILLING_API_KEY, false);
+            return (prov_router::Family::Chat, prov_openai::build_chat_request(&wire_req, &croute), prov_auth::Billing::ApiKey, false);
         }
         if let Some(lane) = chat_lane(p.bytes()) {
             mut key := "".to_string();
@@ -7124,7 +7136,7 @@ impl Daemon {
             if base.len() > 0 {
                 route.base_url = f"{base.text()}/v1";
             }
-            return (prov_router::Family::Chat, prov_openai::build_chat_request(&req, &route), BILLING_API_KEY, false);
+            return (prov_router::Family::Chat, prov_openai::build_chat_request(&req, &route), prov_auth::Billing::ApiKey, false);
         }
         for cp in &self.settings.custom_providers {
             if cp.id != p {
@@ -7138,20 +7150,20 @@ impl Daemon {
                 if base.len() > 0 {
                     http = prov_router::with_base(http, &base);
                 }
-                return (prov_router::Family::Anthropic, http, BILLING_API_KEY, is_budget);
+                return (prov_router::Family::Anthropic, http, prov_auth::Billing::ApiKey, is_budget);
             }
             mut route := prov_openai::chat_route(.Generic, cp.base_url.bytes(), key.bytes(), string[]);
             if base.len() > 0 {
                 route.base_url = f"{base.text()}/v1";
             }
-            return (prov_router::Family::Chat, prov_openai::build_chat_request(&req, &route), BILLING_API_KEY, false);
+            return (prov_router::Family::Chat, prov_openai::build_chat_request(&req, &route), prov_auth::Billing::ApiKey, false);
         }
         if (p == "claude") || (p == "anthropic") {
             cred := fresh_credential(&auth, .Claude, &base, now, "Claude")?;
             mut route := prov_router::anthropic_route(&cred) ?? return derr(b"Claude route");
             route.fast = fast || ultrafast;
             route.refusal_fallback = !self.sessions[si].is_scout && self.settings.capabilities.effective().claude_refusal_fallback;
-            billing := if cred.billing == .Subscription { BILLING_SUBSCRIPTION } else { BILLING_API_KEY };
+            billing := cred.billing;
             if cred.billing == .Subscription {
                 route.device_id = self.claude_device_id_cached(&auth);
                 route.account_uuid = self.claude_account_uuid_cached(&auth, &cred, &base);
@@ -7524,12 +7536,12 @@ impl Daemon {
         })
     }
 
-    fn launch_compaction_stream(&mut self, si: u64, mode: u8) -> bool {
+    fn launch_compaction_stream(&mut self, si: u64, mode: CompactMode) -> bool {
         self.ensure_frozen_prefix(si);
         split_idx := self.sessions[si].turn.compact.split_index;
         compact_rid := uuid_text(&new_uuid());
         mut req_opt: prov_types::TurnRequest? = None;
-        if mode == COMPACT_MODE_ANTHROPIC_SERVER {
+        if mode == CompactMode::AnthropicServer {
             p := self.provider_id(si);
             if (p != "claude") && (p != "anthropic") {
                 return false;
@@ -7565,17 +7577,17 @@ impl Daemon {
             limits.read_timeout_ms = 120000;
             policy := prov_router::RetryPolicy { max_attempts: 1, base_delay_ms: 0, max_delay_ms: 0, max_retry_after_ms: 0 };
             self.sessions[si].turn.family = .Anthropic;
-            self.sessions[si].turn.compact.mode = COMPACT_MODE_ANTHROPIC_SERVER;
+            self.sessions[si].turn.compact.mode = CompactMode::AnthropicServer;
             self.sessions[si].turn.compact.text = "".to_string();
             self.sessions[si].turn.compact.server.clear();
             self.sessions[si].turn.step_usage = prov_types::UsageStats { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0 };
             self.sessions[si].turn.stream.clear();
             self.sessions[si].turn.stream.push(prov_router::start_turn(.Anthropic, http, policy, limits));
-            self.sessions[si].turn.phase = PH_COMPACT;
+            self.sessions[si].turn.phase = Phase::Compact;
             self.sessions[si].turn.saw_done = false;
             return true;
         }
-        if mode == COMPACT_MODE_CODEX_SERVER {
+        if mode == CompactMode::CodexServer {
             mut msgs := self.history_slice(si, split_idx);
             if msgs.len() == 0 {
                 return false;
@@ -7584,7 +7596,7 @@ impl Daemon {
             trig_parts.push(.CompactionTrigger);
             msgs.push(prov_types::Message { role: .User, content: trig_parts });
             req_opt = Some(self.turn_request_with_messages(si, msgs, f"compact-srv-{compact_rid}"));
-        } else if mode == COMPACT_MODE_IN_PLACE {
+        } else if mode == CompactMode::InPlace {
             mut msgs := self.history_slice(si, split_idx);
             if msgs.len() == 0 {
                 return false;
@@ -7593,7 +7605,7 @@ impl Daemon {
             ask.push(.Text(IN_PLACE_COMPACTION_PROMPT.bytes().text()));
             msgs.push(prov_types::Message { role: .User, content: ask });
             req_opt = Some(self.turn_request_with_messages(si, msgs, f"compact-ip-{compact_rid}"));
-        } else if mode == COMPACT_MODE_TEXT_FOLD {
+        } else if mode == CompactMode::TextFold {
             win := self.session_context_window(si);
             max_bytes := (win / 2) * 3;
             transcript := self.render_compaction_transcript(si, split_idx, if max_bytes > 4096 { max_bytes } else { 4096 });
@@ -7618,9 +7630,9 @@ impl Daemon {
             return false;
         };
         match self.build_http_for_req(si, req) {
-            tup: (prov_router::Family, prov_types::HttpRequest, u8, bool) => {
+            tup: (prov_router::Family, prov_types::HttpRequest, prov_auth::Billing, bool) => {
                 (family, http, billing, _) := tup;
-                if (mode == COMPACT_MODE_CODEX_SERVER) && ((family != .Responses) || (billing != BILLING_SUBSCRIPTION)) {
+                if (mode == CompactMode::CodexServer) && ((family != .Responses) || (billing != prov_auth::Billing::Subscription)) {
                     return false;
                 }
                 mut limits := prov_router::default_limits();
@@ -7634,7 +7646,7 @@ impl Daemon {
                 self.sessions[si].turn.step_usage = prov_types::UsageStats { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0 };
                 self.sessions[si].turn.stream.clear();
                 self.sessions[si].turn.stream.push(prov_router::start_turn(family, http, policy, limits));
-                self.sessions[si].turn.phase = PH_COMPACT;
+                self.sessions[si].turn.phase = Phase::Compact;
                 self.sessions[si].turn.saw_done = false;
                 return true;
             },
@@ -7725,7 +7737,7 @@ impl Daemon {
                         self.sessions[si].acp_model = "".to_string();
                         if !was_active {
                             self.sessions[si].turn.active = false;
-                            self.sessions[si].turn.phase = PH_IDLE;
+                            self.sessions[si].turn.phase = Phase::Idle;
                         }
                         self.sessions[si].turn.compact.start_emitted = false;
                         turn := self.sessions[si].turn.id;
@@ -7737,8 +7749,8 @@ impl Daemon {
                     },
                     _ => {
                         self.sessions[si].acp.push(proc);
-                        self.sessions[si].turn.compact.mode = COMPACT_MODE_ACP_NATIVE;
-                        self.sessions[si].turn.phase = PH_COMPACT;
+                        self.sessions[si].turn.compact.mode = CompactMode::AcpNative;
+                        self.sessions[si].turn.phase = Phase::Compact;
                         self.sessions[si].turn.saw_done = false;
                         return true;
                     }
@@ -7783,7 +7795,7 @@ impl Daemon {
                 self.emit_compaction_started(si, used);
                 if !was_active {
                     self.sessions[si].turn.active = false;
-                    self.sessions[si].turn.phase = PH_IDLE;
+                    self.sessions[si].turn.phase = Phase::Idle;
                 }
                 ok := self.commit_server_compaction_item(si, split.index, through, api_item);
                 self.sessions[si].turn.compact.start_emitted = false;
@@ -7792,19 +7804,19 @@ impl Daemon {
                 }
                 return ok;
             }
-            launched = self.launch_compaction_stream(si, COMPACT_MODE_CODEX_SERVER);
+            launched = self.launch_compaction_stream(si, CompactMode::CodexServer);
         }
         if !launched && !bounded_only && ((prov == "claude") || (prov == "anthropic")) && (used >= 50000) {
             anth_srv := env::var("BORG_ANTHROPIC_SERVER_COMPACTION") ?? "".to_string();
             if (anth_srv != "0") && (anth_srv != "false") {
-                launched = self.launch_compaction_stream(si, COMPACT_MODE_ANTHROPIC_SERVER);
+                launched = self.launch_compaction_stream(si, CompactMode::AnthropicServer);
             }
         }
         if !launched && !bounded_only {
-            launched = self.launch_compaction_stream(si, COMPACT_MODE_IN_PLACE);
+            launched = self.launch_compaction_stream(si, CompactMode::InPlace);
         }
         if !launched {
-            launched = self.launch_compaction_stream(si, COMPACT_MODE_TEXT_FOLD);
+            launched = self.launch_compaction_stream(si, CompactMode::TextFold);
         }
         if launched {
             self.emit_compaction_started(si, used);
@@ -7813,7 +7825,7 @@ impl Daemon {
         self.emit_compaction_started(si, used);
         if !was_active {
             self.sessions[si].turn.active = false;
-            self.sessions[si].turn.phase = PH_IDLE;
+            self.sessions[si].turn.phase = Phase::Idle;
         }
         summary := self.rich_offline_summary(si, split.index);
         ok := self.commit_text_compaction(si, split.index, through, &summary, b"Compacted");
@@ -7834,7 +7846,7 @@ impl Daemon {
         started_ms := self.sessions[si].turn.compact.started_ms;
         self.retire_stream(si);
         mut committed := false;
-        if mode == COMPACT_MODE_ACP_NATIVE {
+        if mode == CompactMode::AcpNative {
             turn := self.sessions[si].turn.id;
             if ok {
                 if split_idx > 0 {
@@ -7879,10 +7891,10 @@ impl Daemon {
             }
         } else {
             if ok {
-                if ((mode == COMPACT_MODE_CODEX_SERVER) || (mode == COMPACT_MODE_ANTHROPIC_SERVER)) && (self.sessions[si].turn.compact.server.len() > 0) {
+                if ((mode == CompactMode::CodexServer) || (mode == CompactMode::AnthropicServer)) && (self.sessions[si].turn.compact.server.len() > 0) {
                     item := self.sessions[si].turn.compact.server.remove(0);
                     committed = self.commit_server_compaction_item(si, split_idx, through, item);
-                } else if mode != COMPACT_MODE_ANTHROPIC_SERVER {
+                } else if mode != CompactMode::AnthropicServer {
                     txt := self.sessions[si].turn.compact.text.bytes().trim().text();
                     if txt.len() > 0 {
                         committed = self.commit_text_compaction(si, split_idx, through, &txt, b"Compacted");
@@ -7890,10 +7902,10 @@ impl Daemon {
                 }
             }
             if !committed {
-                if ((mode == COMPACT_MODE_CODEX_SERVER) || (mode == COMPACT_MODE_ANTHROPIC_SERVER)) && self.launch_compaction_stream(si, COMPACT_MODE_IN_PLACE) {
+                if ((mode == CompactMode::CodexServer) || (mode == CompactMode::AnthropicServer)) && self.launch_compaction_stream(si, CompactMode::InPlace) {
                     return;
                 }
-                if ((mode == COMPACT_MODE_CODEX_SERVER) || (mode == COMPACT_MODE_ANTHROPIC_SERVER) || (mode == COMPACT_MODE_IN_PLACE)) && self.launch_compaction_stream(si, COMPACT_MODE_TEXT_FOLD) {
+                if ((mode == CompactMode::CodexServer) || (mode == CompactMode::AnthropicServer) || (mode == CompactMode::InPlace)) && self.launch_compaction_stream(si, CompactMode::TextFold) {
                     return;
                 }
                 if force_overflow {
@@ -7912,7 +7924,7 @@ impl Daemon {
         while self.sessions[si].turn.compact.acp_resume_images.len() > 0 {
             resume_acp_images.push(self.sessions[si].turn.compact.acp_resume_images.remove(0));
         }
-        self.sessions[si].turn.compact.mode = COMPACT_MODE_NONE;
+        self.sessions[si].turn.compact.mode = CompactMode::Off;
         self.sessions[si].turn.compact.text = "".to_string();
         self.sessions[si].turn.compact.server.clear();
         self.sessions[si].turn.compact.resume_stream = false;
@@ -7922,13 +7934,13 @@ impl Daemon {
         self.sessions[si].turn.compact.started_ms = 0;
         _ := err_code;
         if resume_stream {
-            if mode == COMPACT_MODE_ACP_NATIVE {
+            if mode == CompactMode::AcpNative {
                 // The prompt that triggered the pre-prompt `/compact` goes out now.
                 self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"");
                 for ci in self.conns.len() {
                     self.flush_peer(ci);
                 }
-                self.sessions[si].turn.phase = PH_ACP;
+                self.sessions[si].turn.phase = Phase::Acp;
                 match self.acp_prompt_with_images(si, resume_acp_text.bytes(), &resume_acp_images) {
                     e: DaemonError => {
                         self.recover_turn(si, b"", e.message.bytes(), false, 0);
@@ -7956,7 +7968,7 @@ impl Daemon {
                 self.sessions[si].queue.insert(0, qp);
             }
             self.sessions[si].turn.active = false;
-            self.sessions[si].turn.phase = PH_IDLE;
+            self.sessions[si].turn.phase = Phase::Idle;
             self.save_session_prefs(si);
             self.set_state(si, borg_proto::TURN_STATE_IDLE, b"");
             if let Some(next) = self.pop_next_queued_turn(si) {
@@ -7971,7 +7983,7 @@ impl Daemon {
     }
 
     fn step_compacting(&mut self, si: u64) {
-        if self.sessions[si].turn.compact.mode == COMPACT_MODE_ACP_NATIVE {
+        if self.sessions[si].turn.compact.mode == CompactMode::AcpNative {
             if self.sessions[si].acp.len() == 0 {
                 self.finish_compaction_phase(si, false, b"acp_missing", b"ACP agent closed during compaction");
                 return;
@@ -7982,7 +7994,7 @@ impl Daemon {
             match pumped {
                 events: prov_acp::AcpEvent[] => {
                     for ev in events {
-                        if !self.sessions[si].turn.active || (self.sessions[si].turn.phase != PH_COMPACT) {
+                        if !self.sessions[si].turn.active || (self.sessions[si].turn.phase != Phase::Compact) {
                             return;
                         }
                         match ev {
@@ -8030,7 +8042,7 @@ impl Daemon {
         events := stream.poll_step(&mut self.http_pool);
         self.sessions[si].turn.stream.push(stream);
         for ev in events {
-            if !self.sessions[si].turn.active || (self.sessions[si].turn.phase != PH_COMPACT) {
+            if !self.sessions[si].turn.active || (self.sessions[si].turn.phase != Phase::Compact) {
                 return;
             }
             match ev {
@@ -8064,7 +8076,7 @@ impl Daemon {
                 _ => {}
             }
         }
-        if self.sessions[si].turn.active && (self.sessions[si].turn.phase == PH_COMPACT) && (self.sessions[si].turn.stream.len() > 0) && self.sessions[si].turn.stream[0].finished() && !self.sessions[si].turn.saw_done {
+        if self.sessions[si].turn.active && (self.sessions[si].turn.phase == Phase::Compact) && (self.sessions[si].turn.stream.len() > 0) && self.sessions[si].turn.stream[0].finished() && !self.sessions[si].turn.saw_done {
             self.finish_compaction_phase(si, false, b"connection_lost", b"compaction stream ended early");
         }
     }
@@ -8079,7 +8091,7 @@ impl Daemon {
 
     fn open_stream_after(&mut self, si: u64, delay_ms: u64) {
         if (delay_ms == 0) && self.maybe_start_compaction(si, false, true, false) {
-            if self.sessions[si].turn.phase == PH_COMPACT {
+            if self.sessions[si].turn.phase == Phase::Compact {
                 return;
             }
         }
@@ -8106,7 +8118,7 @@ impl Daemon {
                 stream.defer_ms(delay_ms);
                 self.sessions[si].turn.last_stream_output_ms = 0;
                 self.sessions[si].turn.stream.push(stream);
-                self.sessions[si].turn.phase = PH_STREAM;
+                self.sessions[si].turn.phase = Phase::Stream;
                 self.sessions[si].turn.saw_done = false;
             },
             e: DaemonError => {
@@ -8148,11 +8160,11 @@ impl Daemon {
             return;
         }
         ph := self.sessions[si].turn.phase;
-        if ph == PH_COMPACT {
+        if ph == Phase::Compact {
             self.step_compacting(si);
             return;
         }
-        if ph == PH_STREAM {
+        if ph == Phase::Stream {
             if self.sessions[si].turn.stream.len() == 0 {
                 return;
             }
@@ -8181,15 +8193,15 @@ impl Daemon {
             } else {
                 self.check_stream_idle(si, progress, visible);
             }
-        } else if ph == PH_TOOLS {
+        } else if ph == Phase::Tools {
             self.run_next_tool(si);
-        } else if ph == PH_EXEC {
+        } else if ph == Phase::Exec {
             self.step_running_exec(si);
-        } else if ph == PH_PYTHON {
+        } else if ph == Phase::Python {
             self.step_running_python(si);
-        } else if ph == PH_ACP {
+        } else if ph == Phase::Acp {
             self.acp_pump(si);
-        } else if ph == PH_WAIT_AGENT {
+        } else if ph == Phase::WaitAgent {
             self.step_wait_agent(si);
         }
     }
@@ -8395,11 +8407,11 @@ impl Daemon {
             0
         };
         used := uncached + u.cache_read_tokens + u.cache_write_tokens;
-        is_acp_compact := (self.sessions[si].turn.phase == PH_COMPACT) && (self.sessions[si].turn.compact.mode == COMPACT_MODE_ACP_NATIVE);
-        if (used > 0) && ((self.sessions[si].turn.phase != PH_COMPACT) || is_acp_compact) {
+        is_acp_compact := (self.sessions[si].turn.phase == Phase::Compact) && (self.sessions[si].turn.compact.mode == CompactMode::AcpNative);
+        if (used > 0) && ((self.sessions[si].turn.phase != Phase::Compact) || is_acp_compact) {
             self.sessions[si].context_used = used;
             // An agent that compacts without saying so shows it as a sharp drop in its context.
-            if (self.sessions[si].turn.phase == PH_ACP) && self.acp_silent_compactor(si) {
+            if (self.sessions[si].turn.phase == Phase::Acp) && self.acp_silent_compactor(si) {
                 prev := self.sessions[si].acp_peak_context;
                 if (prev >= 80000) && (used * 2 <= prev) && (prev - used >= 40000) {
                     turn := self.sessions[si].turn.id;
@@ -8511,7 +8523,7 @@ impl Daemon {
         self.sessions[si].turn.retries = 0;
         self.sessions[si].turn.compacted = false;
         if use_tools {
-            self.sessions[si].turn.phase = PH_TOOLS;
+            self.sessions[si].turn.phase = Phase::Tools;
             self.sessions[si].turn.call_index = 0;
             self.sessions[si].turn.results.clear();
             self.sessions[si].turn.result_images.clear();
@@ -8535,7 +8547,7 @@ impl Daemon {
             self.sessions[si].turn.saw_done = false;
             self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"steered");
             if self.is_acp(si) {
-                self.sessions[si].turn.phase = PH_ACP;
+                self.sessions[si].turn.phase = Phase::Acp;
                 res := if was_acp_cancel && cancelled && (self.sessions[si].acp.len() > 0) {
                     self.acp_send_steer_with_images(si, combined.bytes(), &acp_images)
                 } else {
@@ -8594,7 +8606,7 @@ impl Daemon {
             self.sessions[si].turn.compacted = true;
             self.drop_step(si);
             if self.maybe_start_compaction(si, true, true, true) {
-                if self.sessions[si].turn.phase != PH_COMPACT {
+                if self.sessions[si].turn.phase != Phase::Compact {
                     self.open_stream_direct(si, 0);
                 }
                 return;
@@ -9040,7 +9052,7 @@ impl Daemon {
     }
 
     fn clear_acp_turn_state(&mut self, si: u64) {
-        self.sessions[si].turn.acp_stage = ACP_STAGE_NONE;
+        self.sessions[si].turn.acp_stage = AcpStage::Idle;
         self.sessions[si].turn.acp_stage_deadline_ms = 0;
         self.sessions[si].turn.acp_need_new_session = false;
         self.sessions[si].turn.acp_pending_text = "".to_string();
@@ -9056,7 +9068,7 @@ impl Daemon {
         }
         turn := self.sessions[si].turn.id;
         self.cancel_mcp_cells_for(si, why);
-        if (self.sessions[si].acp.len() > 0) && (self.sessions[si].acp[0].client.prompting() || ((self.sessions[si].turn.acp_stage != ACP_STAGE_NONE) && (self.sessions[si].turn.acp_stage != ACP_STAGE_PROMPTED))) {
+        if (self.sessions[si].acp.len() > 0) && (self.sessions[si].acp[0].client.prompting() || ((self.sessions[si].turn.acp_stage != AcpStage::Idle) && (self.sessions[si].turn.acp_stage != AcpStage::Prompted))) {
             mut proc := self.sessions[si].acp.remove(0);
             proc.send_cancel() ?? ();
             self.close_acp_async(&mut proc);
@@ -9082,7 +9094,7 @@ impl Daemon {
         self.commit_undo(si, turn);
         self.clear_acp_turn_state(si);
         self.sessions[si].turn.active = false;
-        self.sessions[si].turn.phase = PH_IDLE;
+        self.sessions[si].turn.phase = Phase::Idle;
         mut ai: u64 = 0;
         while ai < self.sessions[si].approvals.len() {
             if (self.sessions[si].approvals[ai].kind != 2) && (self.sessions[si].approvals[ai].turn == turn) {
@@ -9100,7 +9112,7 @@ impl Daemon {
         mut parent_was_waiting := false;
         if self.sessions[si].parent.len() > 0 {
             parent_was_waiting = match self.find_session(&self.sessions[si].parent) {
-                Some(pi) => self.sessions[pi].turn.active && (self.sessions[pi].turn.phase == PH_WAIT_AGENT),
+                Some(pi) => self.sessions[pi].turn.active && (self.sessions[pi].turn.phase == Phase::WaitAgent),
                 None => false
             };
             self.agent_event(si, borg_state_machines::SubagentEvent::TurnDone);
@@ -9291,7 +9303,7 @@ impl Daemon {
             QueuedPrompt[]
         };
         ph := self.sessions[si].turn.phase;
-        if (pending_human.len() > 0) && self.sessions[si].turn.active && ((ph == PH_EXEC) || (ph == PH_PYTHON) || ((ph == PH_ACP) && self.foreground_mcp_cell(si, 0).is_some())) {
+        if (pending_human.len() > 0) && self.sessions[si].turn.active && ((ph == Phase::Exec) || (ph == Phase::Python) || ((ph == Phase::Acp) && self.foreground_mcp_cell(si, 0).is_some())) {
             // Esc sends Pending Input; it need not kill Borg-owned work to admit the message.
             while pending_human.len() > 0 {
                 mut qp := pending_human.remove(0);
@@ -9318,8 +9330,8 @@ impl Daemon {
         has_pending := pending_human.len() > 0;
         notice_why := if has_pending { b"interrupted to send pending message" } else { why };
         notice_lvl := if has_pending { borg_proto::NOTICE_LEVEL_INFO } else { borg_proto::NOTICE_LEVEL_WARNING };
-        if self.sessions[si].turn.phase == PH_COMPACT {
-            was_acp_compact := self.sessions[si].turn.compact.mode == COMPACT_MODE_ACP_NATIVE;
+        if self.sessions[si].turn.phase == Phase::Compact {
+            was_acp_compact := self.sessions[si].turn.compact.mode == CompactMode::AcpNative;
             had_start := self.sessions[si].turn.compact.start_emitted;
             turn := self.sessions[si].turn.id;
             self.retire_stream(si);
@@ -9329,7 +9341,7 @@ impl Daemon {
                 self.close_acp_async(&mut proc);
                 self.sessions[si].acp_model = "".to_string();
             }
-            self.sessions[si].turn.compact.mode = COMPACT_MODE_NONE;
+            self.sessions[si].turn.compact.mode = CompactMode::Off;
             self.sessions[si].turn.compact.text = "".to_string();
             self.sessions[si].turn.compact.server.clear();
             self.sessions[si].turn.compact.start_emitted = false;
@@ -9341,7 +9353,7 @@ impl Daemon {
                 self.notice(si, turn, borg_proto::NOTICE_LEVEL_WARNING, b"Context compaction cancelled.", b"compaction_failed");
             }
             self.sessions[si].turn.active = false;
-            self.sessions[si].turn.phase = PH_IDLE;
+            self.sessions[si].turn.phase = Phase::Idle;
             self.set_state(si, borg_proto::TURN_STATE_CANCELLED, notice_why);
             if pending_human.len() > 0 {
                 self.start_turn_from_pending(si, &mut pending_human);
@@ -9367,7 +9379,7 @@ impl Daemon {
                 warm_full = self.sessions[si].access == .FullAccess;
             }
         }
-        if (self.sessions[si].turn.phase == PH_WAIT_AGENT) && (self.sessions[si].turn.wait_block_id != 0) {
+        if (self.sessions[si].turn.phase == Phase::WaitAgent) && (self.sessions[si].turn.wait_block_id != 0) {
             wcid := self.sessions[si].turn.wait_call_id.bytes().text();
             wbid := self.sessions[si].turn.wait_block_id;
             wdur := (mono_ms() - self.sessions[si].turn.wait_started_ms).min(4294967295).wrap_u32();
@@ -9458,7 +9470,7 @@ impl Daemon {
     }
 
     fn maybe_trigger_acp_steer_after_tool(&mut self, si: u64) -> bool {
-        if self.sessions[si].turn.active && self.sessions[si].turn.acp_steer_after_tool && self.has_pending_image_steers(si) && (self.sessions[si].turn.phase == PH_ACP) && (self.sessions[si].turn.acp_stage == ACP_STAGE_PROMPTED) && !self.sessions[si].turn.acp_cancelling && (self.sessions[si].approvals.len() == 0) && !self.has_non_wait_acp_tool(si) && self.foreground_mcp_cell(si, 0).is_none() {
+        if self.sessions[si].turn.active && self.sessions[si].turn.acp_steer_after_tool && self.has_pending_image_steers(si) && (self.sessions[si].turn.phase == Phase::Acp) && (self.sessions[si].turn.acp_stage == AcpStage::Prompted) && !self.sessions[si].turn.acp_cancelling && (self.sessions[si].approvals.len() == 0) && !self.has_non_wait_acp_tool(si) && self.foreground_mcp_cell(si, 0).is_none() {
             self.trigger_acp_cancel_for_steer(si);
             return true;
         }
@@ -9466,7 +9478,7 @@ impl Daemon {
     }
 
     fn step_wait_agent(&mut self, si: u64) {
-        if !self.sessions[si].turn.active || (self.sessions[si].turn.phase != PH_WAIT_AGENT) {
+        if !self.sessions[si].turn.active || (self.sessions[si].turn.phase != Phase::WaitAgent) {
             return;
         }
         if (self.sessions[si].turn.wait_deadline_ms > 0) && (mono_ms() >= self.sessions[si].turn.wait_deadline_ms) {
@@ -9534,13 +9546,13 @@ impl Daemon {
             return derr(b"no running foreground action to background");
         }
         ph := self.sessions[si].turn.phase;
-        if (ph == PH_EXEC) && (self.sessions[si].turn.running_shell.len() > 0) {
+        if (ph == Phase::Exec) && (self.sessions[si].turn.running_shell.len() > 0) {
             if (block_id != 0) && (self.sessions[si].turn.running_shell[0].block_id != block_id) {
                 return derr(b"that action is not the active foreground command");
             }
             (_, bid, sh_id) := self.background_running_shell(si, f"Command moved to background by {who} while it keeps running.".bytes());
             self.sessions[si].turn.call_index += 1;
-            self.sessions[si].turn.phase = PH_TOOLS;
+            self.sessions[si].turn.phase = Phase::Tools;
             return jobj(json::Member[
                 jm("backgrounded", jbool(true)),
                 jm("id", jstr(sh_id.bytes())),
@@ -9548,13 +9560,13 @@ impl Daemon {
                 jm("shells", self.shells_json(si))
             ]);
         }
-        if (ph == PH_PYTHON) && (self.sessions[si].turn.running_cell.len() > 0) {
+        if (ph == Phase::Python) && (self.sessions[si].turn.running_cell.len() > 0) {
             if (block_id != 0) && (self.sessions[si].turn.running_cell[0].block_id != block_id) {
                 return derr(b"that action is not the active foreground Python cell");
             }
             (_, bid, cell_id) := self.background_running_cell(si, f"Python cell moved to background by {who} while it keeps running.".bytes());
             self.sessions[si].turn.call_index += 1;
-            self.sessions[si].turn.phase = PH_TOOLS;
+            self.sessions[si].turn.phase = Phase::Tools;
             return jobj(json::Member[
                 jm("backgrounded", jbool(true)),
                 jm("id", jstr(cell_id.bytes())),
@@ -9562,7 +9574,7 @@ impl Daemon {
                 jm("shells", self.shells_json(si))
             ]);
         }
-        if ph == PH_ACP {
+        if ph == Phase::Acp {
             if let Some(k) = self.foreground_mcp_cell(si, block_id) {
                 (bid, id) := self.background_mcp_cell(si, k, f"Code Mode cell moved to background by {who}.".bytes());
                 return jobj(json::Member[
@@ -9587,8 +9599,8 @@ impl Daemon {
     fn apply_pending_steers(&mut self, si: u64) {
         turn := self.sessions[si].turn.id;
         ph := self.sessions[si].turn.phase;
-        if (ph == PH_ACP) || (self.is_acp(si) && (ph == PH_APPROVAL)) {
-            if ph == PH_ACP {
+        if (ph == Phase::Acp) || (self.is_acp(si) && (ph == Phase::Approval)) {
+            if ph == Phase::Acp {
                 mut detached := false;
                 while let Some(k) = self.foreground_mcp_cell(si, 0) {
                     self.background_mcp_cell(si, k, b"Moved to background so you can answer the user's new message.");
@@ -9603,7 +9615,7 @@ impl Daemon {
                 }
             }
             self.broadcast_pending_update(si);
-            if (self.sessions[si].acp.len() == 0) || (self.sessions[si].turn.phase == PH_APPROVAL) || (self.sessions[si].turn.acp_stage != ACP_STAGE_PROMPTED) || self.has_non_wait_acp_tool(si) {
+            if (self.sessions[si].acp.len() == 0) || (self.sessions[si].turn.phase == Phase::Approval) || (self.sessions[si].turn.acp_stage != AcpStage::Prompted) || self.has_non_wait_acp_tool(si) {
                 // Never cancel an actively executing non-wait ACP tool or pending approval on steer;
                 // MCP tool returns inject pending steers immediately and finish_step delivers any remainder.
                 self.sessions[si].turn.acp_steer_after_tool = true;
@@ -9614,7 +9626,7 @@ impl Daemon {
             self.trigger_acp_cancel_for_steer(si);
             return;
         }
-        if ph == PH_COMPACT {
+        if ph == Phase::Compact {
             self.broadcast_pending_update(si);
             return;
         }
@@ -9622,11 +9634,11 @@ impl Daemon {
         while self.sessions[si].turn.pending_steers.len() > 0 {
             batch.push(self.sessions[si].turn.pending_steers.remove(0));
         }
-        if ph == PH_STREAM {
+        if ph == Phase::Stream {
             self.close_step(si, false);
             self.retire_stream(si);
             self.sessions[si].turn.calls.clear();
-        } else if ph == PH_EXEC {
+        } else if ph == Phase::Exec {
             // Move the running command to the background instead of killing it.
             self.background_running_shell(si, b"Command moved to background so you can answer the user's new message while it keeps running.");
             n := self.sessions[si].turn.calls.len();
@@ -9637,7 +9649,7 @@ impl Daemon {
                 k += 1;
             }
             self.record_results(si);
-        } else if ph == PH_PYTHON {
+        } else if ph == Phase::Python {
             // Move the running Python cell to the background instead of killing it.
             self.background_running_cell(si, b"Python cell moved to background so you can answer the user's new message while it keeps running.");
             n := self.sessions[si].turn.calls.len();
@@ -9648,7 +9660,7 @@ impl Daemon {
                 k += 1;
             }
             self.record_results(si);
-        } else if ph == PH_WAIT_AGENT {
+        } else if ph == Phase::WaitAgent {
             if self.sessions[si].turn.wait_block_id != 0 {
                 wcid := self.sessions[si].turn.wait_call_id.bytes().text();
                 wbid := self.sessions[si].turn.wait_block_id;
@@ -9670,7 +9682,7 @@ impl Daemon {
                 k += 1;
             }
             self.record_results(si);
-        } else if (ph == PH_TOOLS) || (ph == PH_APPROVAL) {
+        } else if (ph == Phase::Tools) || (ph == Phase::Approval) {
             // Every announced call needs its result; unstarted calls are deferred cleanly.
             n := self.sessions[si].turn.calls.len();
             mut k := self.sessions[si].turn.results.len();
@@ -9924,7 +9936,7 @@ impl Daemon {
                     done: false
                 };
                 self.sessions[si].turn.running_shell.push(sh);
-                self.sessions[si].turn.phase = PH_EXEC;
+                self.sessions[si].turn.phase = Phase::Exec;
             },
             e: tool_builtins::ToolError => {
                 self.fail_exec_start(si, c, block, summary.bytes(), inp.bytes(), &mut handle, e.show());
@@ -10027,7 +10039,7 @@ impl Daemon {
 
     fn step_running_exec(&mut self, si: u64) {
         if self.sessions[si].turn.running_shell.len() == 0 {
-            self.sessions[si].turn.phase = PH_TOOLS;
+            self.sessions[si].turn.phase = Phase::Tools;
             return;
         }
         if !Daemon::poll_shell(&mut self.sessions[si].turn.running_shell[0], &mut self.reaping) {
@@ -10043,7 +10055,7 @@ impl Daemon {
             is_error: !ok
         });
         self.sessions[si].turn.call_index += 1;
-        self.sessions[si].turn.phase = PH_TOOLS;
+        self.sessions[si].turn.phase = Phase::Tools;
     }
 
     fn step_bg_shells(&mut self) {
@@ -10228,10 +10240,10 @@ impl Daemon {
         if detach {
             self.background_running_cell(si, b"Detached immediately (async: true).");
             self.sessions[si].turn.call_index += 1;
-            self.sessions[si].turn.phase = PH_TOOLS;
+            self.sessions[si].turn.phase = Phase::Tools;
             return;
         }
-        self.sessions[si].turn.phase = PH_PYTHON;
+        self.sessions[si].turn.phase = Phase::Python;
     }
 
     fn poll_cell_step(&mut self, si: u64, cell: &mut BgCell) -> bool {
@@ -10295,7 +10307,7 @@ impl Daemon {
 
     fn step_running_python(&mut self, si: u64) {
         if self.sessions[si].turn.running_cell.len() == 0 {
-            self.sessions[si].turn.phase = PH_TOOLS;
+            self.sessions[si].turn.phase = Phase::Tools;
             return;
         }
         mut cell := self.sessions[si].turn.running_cell.remove(0);
@@ -10310,7 +10322,7 @@ impl Daemon {
             if auto_bg {
                 self.background_running_cell(si, b"Auto-backgrounded after 10s; the cell keeps running.");
                 self.sessions[si].turn.call_index += 1;
-                self.sessions[si].turn.phase = PH_TOOLS;
+                self.sessions[si].turn.phase = Phase::Tools;
             }
             return;
         }
@@ -10339,7 +10351,7 @@ impl Daemon {
         self.return_code_worker(si, &fam, cell.temporary, cell.worker);
         self.sessions[si].turn.results.push(ToolResult { id: cell.call_id, content: rt_context::truncate_tool_output(&content, 1048576).content, is_error: !ok });
         self.sessions[si].turn.call_index += 1;
-        self.sessions[si].turn.phase = PH_TOOLS;
+        self.sessions[si].turn.phase = Phase::Tools;
     }
 
     fn step_bg_cells(&mut self) {
@@ -11005,7 +11017,7 @@ impl Daemon {
         direct := a.kind == 3;
         self.sessions[si].approvals.push(a);
         if !direct {
-            self.sessions[si].turn.phase = PH_APPROVAL;
+            self.sessions[si].turn.phase = Phase::Approval;
         }
         self.to_all(.ApprovalRequested, &payload);
         if !direct || !self.sessions[si].turn.active {
@@ -12225,7 +12237,7 @@ impl Daemon {
         if !s.turn.active {
             return false;
         }
-        if s.turn.phase == PH_WAIT_AGENT {
+        if s.turn.phase == Phase::WaitAgent {
             return true;
         }
         for cw in &s.cell_waits {
@@ -12466,7 +12478,7 @@ impl Daemon {
     fn handle_wakeups(&mut self, wakes: &rt_subagents::WakeupNotification[]) {
         for w in wakes {
             if let Some(oi) = self.find_session(w.recipient.uuid.as_slice()) {
-                if self.sessions[oi].turn.active && (self.sessions[oi].turn.phase == PH_WAIT_AGENT) {
+                if self.sessions[oi].turn.active && (self.sessions[oi].turn.phase == Phase::WaitAgent) {
                     self.finish_wait_agent(oi, false);
                 }
             }
@@ -12541,12 +12553,12 @@ impl Daemon {
         self.sessions[si].turn.wait_block_id = bid;
         self.sessions[si].turn.wait_started_ms = started;
         self.sessions[si].turn.wait_deadline_ms = started + timeout_ms;
-        self.sessions[si].turn.phase = PH_WAIT_AGENT;
+        self.sessions[si].turn.phase = Phase::WaitAgent;
         self.sync_wait_state(si);
     }
 
     fn finish_wait_agent(&mut self, si: u64, timed_out: bool) {
-        if !self.sessions[si].turn.active || (self.sessions[si].turn.phase != PH_WAIT_AGENT) {
+        if !self.sessions[si].turn.active || (self.sessions[si].turn.phase != Phase::WaitAgent) {
             return;
         }
         report := self.build_wait_agent_report(si, timed_out);
@@ -12563,7 +12575,7 @@ impl Daemon {
         self.sessions[si].turn.wait_deadline_ms = 0;
         self.sessions[si].turn.results.push(ToolResult { id: wcid, content: report, is_error: false });
         self.sessions[si].turn.call_index += 1;
-        self.sessions[si].turn.phase = PH_TOOLS;
+        self.sessions[si].turn.phase = Phase::Tools;
         self.sync_wait_state(si);
     }
 
@@ -12611,7 +12623,7 @@ impl Daemon {
                 return berr("send_message", &e);
             }
         };
-        was_waiting := self.sessions[to].turn.active && (self.sessions[to].turn.phase == PH_WAIT_AGENT);
+        was_waiting := self.sessions[to].turn.active && (self.sessions[to].turn.phase == Phase::WaitAgent);
         wakes := self.watchers.on_team_message(to_sid, id, wake);
         self.handle_wakeups(&wakes);
         id_str := id.format();
@@ -13981,7 +13993,7 @@ impl Daemon {
         a := self.sessions[si].approvals.remove(ai);
         if a.kind == 0 {
             if (self.sessions[si].turn.active) && (self.sessions[si].turn.id == a.turn) {
-                self.sessions[si].turn.phase = PH_TOOLS;
+                self.sessions[si].turn.phase = Phase::Tools;
                 self.set_state(si, borg_proto::TURN_STATE_RUNNING, if deny { b"denied" } else { b"approved" });
                 if deny {
                     self.sessions[si].turn.results.push(ToolResult { id: a.call.id.bytes().text(), content: "denied by the user".to_string(), is_error: true });
@@ -14003,7 +14015,7 @@ impl Daemon {
                 self.sessions[si].acp.push(proc);
             }
             if self.sessions[si].turn.active {
-                self.sessions[si].turn.phase = PH_ACP;
+                self.sessions[si].turn.phase = Phase::Acp;
                 self.set_state(si, borg_proto::TURN_STATE_RUNNING, b"");
             }
         } else {
@@ -14104,7 +14116,7 @@ impl Daemon {
     }
 
     pub fn warm_acp_ready(&self) -> bool {
-        (self.warm_acp.len() > 0) && (self.warm_acp[0].state == WARM_READY)
+        (self.warm_acp.len() > 0) && (self.warm_acp[0].state == WarmState::Ready)
     }
 
     fn close_warm_acp(&mut self) {
@@ -14132,16 +14144,16 @@ impl Daemon {
                     self.warm_acp[0].pending_cwd = "".to_string();
                     return;
                 }
-                if st == WARM_INIT {
+                if st == WarmState::Init {
                     self.warm_acp[0].cwd = target_cwd;
                     self.warm_acp[0].pending_cwd = "".to_string();
                     return;
                 }
-                if (st == WARM_SESSION) || (st == WARM_MODEL) {
+                if (st == WarmState::Session) || (st == WarmState::Model) {
                     self.warm_acp[0].pending_cwd = target_cwd;
                     return;
                 }
-                // WARM_READY for an older cwd: send a fast (~64ms) `session/new` on the warm proc.
+                // WarmState::Ready for an older cwd: send a fast (~64ms) `session/new` on the warm proc.
                 servers := prov_acp::McpServerSpec[];
                 prefix := static_prefix(&self.prefix_tools, &self.prefix_notes);
                 mut w := self.warm_acp.remove(0);
@@ -14154,7 +14166,7 @@ impl Daemon {
                         w.cwd = target_cwd;
                         w.pending_cwd = "".to_string();
                         w.acp_model = "".to_string();
-                        w.state = WARM_SESSION;
+                        w.state = WarmState::Session;
                         w.started_ms = mono_ms();
                         self.warm_acp.push(w);
                         return;
@@ -14181,7 +14193,7 @@ impl Daemon {
         }
         self.warm_acp.push(WarmAcp {
             proc: proc,
-            state: WARM_INIT,
+            state: WarmState::Init,
             cwd: target_cwd,
             pending_cwd: "".to_string(),
             full: full,
@@ -14196,7 +14208,7 @@ impl Daemon {
             return;
         }
         mut w := self.warm_acp.remove(0);
-        if (w.state != WARM_READY) && (mono_ms() >= w.started_ms + 25000) {
+        if (w.state != WarmState::Ready) && (mono_ms() >= w.started_ms + 25000) {
             self.close_acp_async(&mut w.proc);
             return;
         }
@@ -14207,13 +14219,13 @@ impl Daemon {
                 for ev in events {
                     match ev {
                         .SetupDone(m) => {
-                            if (w.state == WARM_INIT) && (m == "initialize") {
+                            if (w.state == WarmState::Init) && (m == "initialize") {
                                 cwd := w.cwd.bytes().text();
                                 if !self.warm_acp_new_session(&mut w, cwd) {
                                     ok = false;
                                     break;
                                 }
-                            } else if (w.state == WARM_SESSION) && (m == "session/new") {
+                            } else if (w.state == WarmState::Session) && (m == "session/new") {
                                 if (w.pending_cwd.len() > 0) && (w.pending_cwd != w.cwd) {
                                     next_cwd := w.pending_cwd.bytes().text();
                                     w.pending_cwd = "".to_string();
@@ -14233,24 +14245,24 @@ impl Daemon {
                                         match w.proc.client.set_model_effort(wm.bytes(), we.bytes()) {
                                             line: string => {
                                                 match w.proc.child.write_line(line.bytes()) {
-                                                    e: prov_router::NetError => { _ := e; w.state = WARM_READY; },
+                                                    e: prov_router::NetError => { _ := e; w.state = WarmState::Ready; },
                                                     _ => {
                                                         w.acp_model = want;
-                                                        w.state = WARM_MODEL;
+                                                        w.state = WarmState::Model;
                                                         w.started_ms = mono_ms();
                                                     }
                                                 }
                                             },
                                             e: prov_acp::AcpError => {
                                                 _ := e;
-                                                w.state = WARM_READY;
+                                                w.state = WarmState::Ready;
                                             }
                                         }
                                     } else {
-                                        w.state = WARM_READY;
+                                        w.state = WarmState::Ready;
                                     }
                                 }
-                            } else if (w.state == WARM_MODEL) && (m == "session/set_model") {
+                            } else if (w.state == WarmState::Model) && (m == "session/set_model") {
                                 if (w.pending_cwd.len() > 0) && (w.pending_cwd != w.cwd) {
                                     next_cwd := w.pending_cwd.bytes().text();
                                     w.pending_cwd = "".to_string();
@@ -14260,7 +14272,7 @@ impl Daemon {
                                         break;
                                     }
                                 } else {
-                                    w.state = WARM_READY;
+                                    w.state = WarmState::Ready;
                                 }
                             }
                         },
@@ -14300,7 +14312,7 @@ impl Daemon {
             _ => {}
         }
         w.cwd = cwd;
-        w.state = WARM_SESSION;
+        w.state = WarmState::Session;
         w.started_ms = mono_ms();
         true
     }
@@ -14466,7 +14478,7 @@ impl Daemon {
             },
             _ => {
                 self.sessions[si].acp.push(proc);
-                self.sessions[si].turn.acp_stage = ACP_STAGE_PROMPTED;
+                self.sessions[si].turn.acp_stage = AcpStage::Prompted;
                 self.sessions[si].turn.acp_stage_deadline_ms = 0;
             }
         }
@@ -14491,7 +14503,7 @@ impl Daemon {
                 self.sessions[si].acp.push(proc);
                 self.sessions[si].acp_peak_context = 0;
                 self.sessions[si].turn.acp_need_new_session = false;
-                self.sessions[si].turn.acp_stage = ACP_STAGE_SESSION;
+                self.sessions[si].turn.acp_stage = AcpStage::Session;
                 self.sessions[si].turn.acp_stage_deadline_ms = mono_ms() + 20000;
             }
         }
@@ -14514,7 +14526,7 @@ impl Daemon {
             };
             self.sessions[si].acp.push(proc);
             if wrote {
-                self.sessions[si].turn.acp_stage = ACP_STAGE_MODE;
+                self.sessions[si].turn.acp_stage = AcpStage::Mode;
                 self.sessions[si].turn.acp_stage_deadline_ms = mono_ms() + 5000;
                 return ();
             }
@@ -14541,7 +14553,7 @@ impl Daemon {
                     self.sessions[si].acp.push(proc);
                     if wrote {
                         self.sessions[si].turn.acp_pending_want_model = want;
-                        self.sessions[si].turn.acp_stage = ACP_STAGE_MODEL;
+                        self.sessions[si].turn.acp_stage = AcpStage::Model;
                         self.sessions[si].turn.acp_stage_deadline_ms = mono_ms() + 5000;
                         return ();
                     }
@@ -14558,13 +14570,13 @@ impl Daemon {
 
     // Moves a turn past a best-effort setup step (dropping the old model, setting the mode or the
     // model) that failed or timed out.
-    fn acp_skip_setup_step(&mut self, si: u64, st: u8) {
-        if st == ACP_STAGE_WAIT_OLD_MODEL {
+    fn acp_skip_setup_step(&mut self, si: u64, st: AcpStage) {
+        if st == AcpStage::WaitOldModel {
             self.sessions[si].acp_model = "".to_string();
         }
-        res := if st == ACP_STAGE_WAIT_OLD_MODEL {
+        res := if st == AcpStage::WaitOldModel {
             if self.sessions[si].turn.acp_need_new_session { self.acp_start_session(si) } else { self.acp_advance_after_session(si) }
-        } else if st == ACP_STAGE_MODE {
+        } else if st == AcpStage::Mode {
             self.acp_advance_after_mode(si)
         } else {
             self.acp_dispatch_prompt(si)
@@ -14608,7 +14620,7 @@ impl Daemon {
             },
             _ => {
                 self.sessions[si].acp.push(proc);
-                self.sessions[si].turn.acp_stage = ACP_STAGE_PROMPTED;
+                self.sessions[si].turn.acp_stage = AcpStage::Prompted;
                 self.sessions[si].turn.acp_stage_deadline_ms = 0;
                 self.sessions[si].turn.acp_pending_text = "".to_string();
                 self.sessions[si].turn.acp_pending_images.clear();
@@ -14787,24 +14799,24 @@ impl Daemon {
                     self.sessions[si].acp.push(w.proc);
                     self.sessions[si].acp_full = full;
                     self.sessions[si].acp_model = if need_sess { "".to_string() } else { w.acp_model };
-                    if w.state == WARM_INIT {
-                        self.sessions[si].turn.acp_stage = ACP_STAGE_INIT;
+                    if w.state == WarmState::Init {
+                        self.sessions[si].turn.acp_stage = AcpStage::Init;
                         self.sessions[si].turn.acp_stage_deadline_ms = mono_ms() + 20000;
                         return ();
                     }
-                    if w.state == WARM_SESSION {
+                    if w.state == WarmState::Session {
                         self.sessions[si].acp_model = "".to_string();
-                        self.sessions[si].turn.acp_stage = if need_sess { ACP_STAGE_WAIT_OLD_SESSION } else { ACP_STAGE_SESSION };
+                        self.sessions[si].turn.acp_stage = if need_sess { AcpStage::WaitOldSession } else { AcpStage::Session };
                         self.sessions[si].turn.acp_stage_deadline_ms = mono_ms() + 20000;
                         return ();
                     }
-                    if w.state == WARM_MODEL {
+                    if w.state == WarmState::Model {
                         self.sessions[si].turn.acp_need_new_session = need_sess;
-                        self.sessions[si].turn.acp_stage = ACP_STAGE_WAIT_OLD_MODEL;
+                        self.sessions[si].turn.acp_stage = AcpStage::WaitOldModel;
                         self.sessions[si].turn.acp_stage_deadline_ms = mono_ms() + 5000;
                         return ();
                     }
-                    // WARM_READY: start session/new if cwd/MCP differs, otherwise advance immediately.
+                    // WarmState::Ready: start session/new if cwd/MCP differs, otherwise advance immediately.
                     if need_sess {
                         return self.acp_start_session(si);
                     }
@@ -14829,7 +14841,7 @@ impl Daemon {
                 self.sessions[si].acp.push(proc);
                 self.sessions[si].acp_full = full;
                 self.sessions[si].acp_model = "".to_string();
-                self.sessions[si].turn.acp_stage = ACP_STAGE_INIT;
+                self.sessions[si].turn.acp_stage = AcpStage::Init;
                 self.sessions[si].turn.acp_stage_deadline_ms = mono_ms() + 20000;
                 return ();
             }
@@ -14840,21 +14852,21 @@ impl Daemon {
     fn on_acp_setup_done(&mut self, si: u64, method: &[u8]) {
         st := self.sessions[si].turn.acp_stage;
         mut res: DaemonError!() = ();
-        if (st == ACP_STAGE_INIT) && (method == b"initialize") {
+        if (st == AcpStage::Init) && (method == b"initialize") {
             res = self.acp_start_session(si);
-        } else if (st == ACP_STAGE_WAIT_OLD_SESSION) && (method == b"session/new") {
+        } else if (st == AcpStage::WaitOldSession) && (method == b"session/new") {
             res = self.acp_start_session(si);
-        } else if (st == ACP_STAGE_WAIT_OLD_MODEL) && (method == b"session/set_model") {
+        } else if (st == AcpStage::WaitOldModel) && (method == b"session/set_model") {
             if self.sessions[si].turn.acp_need_new_session {
                 res = self.acp_start_session(si);
             } else {
                 res = self.acp_advance_after_session(si);
             }
-        } else if (st == ACP_STAGE_SESSION) && (method == b"session/new") {
+        } else if (st == AcpStage::Session) && (method == b"session/new") {
             res = self.acp_advance_after_session(si);
-        } else if (st == ACP_STAGE_MODE) && (method == b"session/set_mode") {
+        } else if (st == AcpStage::Mode) && (method == b"session/set_mode") {
             res = self.acp_advance_after_mode(si);
-        } else if (st == ACP_STAGE_MODEL) && (method == b"session/set_model") {
+        } else if (st == AcpStage::Model) && (method == b"session/set_model") {
             self.sessions[si].acp_model = self.sessions[si].turn.acp_pending_want_model.bytes().text();
             res = self.acp_dispatch_prompt(si);
         }
@@ -14882,10 +14894,10 @@ impl Daemon {
                     }
                     self.on_acp_event(si, ev);
                 }
-                if self.sessions[si].turn.active && (self.sessions[si].turn.phase == PH_ACP) {
+                if self.sessions[si].turn.active && (self.sessions[si].turn.phase == Phase::Acp) {
                     st := self.sessions[si].turn.acp_stage;
-                    if (st != ACP_STAGE_PROMPTED) && (st != ACP_STAGE_NONE) && (self.sessions[si].turn.acp_stage_deadline_ms > 0) && (mono_ms() >= self.sessions[si].turn.acp_stage_deadline_ms) {
-                        if (st == ACP_STAGE_WAIT_OLD_MODEL) || (st == ACP_STAGE_MODE) || (st == ACP_STAGE_MODEL) {
+                    if (st != AcpStage::Prompted) && (st != AcpStage::Idle) && (self.sessions[si].turn.acp_stage_deadline_ms > 0) && (mono_ms() >= self.sessions[si].turn.acp_stage_deadline_ms) {
+                        if (st == AcpStage::WaitOldModel) || (st == AcpStage::Mode) || (st == AcpStage::Model) {
                             self.acp_skip_setup_step(si, st);
                         } else {
                             if self.sessions[si].acp.len() > 0 {
@@ -14898,12 +14910,12 @@ impl Daemon {
                         return;
                     }
                 }
-                if self.sessions[si].turn.active && (self.sessions[si].turn.phase == PH_ACP) && (self.sessions[si].turn.text_block != 0) && self.session_is_blocking_wait(si) && (mono_ms() >= self.sessions[si].turn.last_text_delta_ms + 1500) {
+                if self.sessions[si].turn.active && (self.sessions[si].turn.phase == Phase::Acp) && (self.sessions[si].turn.text_block != 0) && self.session_is_blocking_wait(si) && (mono_ms() >= self.sessions[si].turn.last_text_delta_ms + 1500) {
                     tid := self.sessions[si].turn.text_block;
                     self.block_commit(si, tid);
                     self.sessions[si].turn.text_block = 0;
                 }
-                if self.sessions[si].turn.active && (self.sessions[si].turn.phase == PH_ACP) && self.sessions[si].turn.acp_cancelling && (self.sessions[si].turn.acp_cancel_deadline_ms > 0) && (mono_ms() >= self.sessions[si].turn.acp_cancel_deadline_ms) {
+                if self.sessions[si].turn.active && (self.sessions[si].turn.phase == Phase::Acp) && self.sessions[si].turn.acp_cancelling && (self.sessions[si].turn.acp_cancel_deadline_ms > 0) && (mono_ms() >= self.sessions[si].turn.acp_cancel_deadline_ms) {
                     // The ACP agent did not answer `session/cancel` in time (e.g. hung child tool):
                     // reap the wedged process, settle partial output, and deliver the queued steer
                     // on a fresh ACP session without blocking borgd.
@@ -15132,7 +15144,7 @@ impl Daemon {
             if terminal {
                 self.maybe_trigger_acp_steer_after_tool(si);
             }
-            if self.has_pending_human_steers(si) && (self.sessions[si].turn.phase == PH_ACP) && (self.sessions[si].turn.acp_stage == ACP_STAGE_PROMPTED) && self.session_is_blocking_wait(si) && !self.has_non_wait_acp_tool(si) {
+            if self.has_pending_human_steers(si) && (self.sessions[si].turn.phase == Phase::Acp) && (self.sessions[si].turn.acp_stage == AcpStage::Prompted) && self.session_is_blocking_wait(si) && !self.has_non_wait_acp_tool(si) {
                 self.trigger_acp_cancel_for_steer(si);
             }
             return;
@@ -15192,7 +15204,7 @@ impl Daemon {
         if terminal {
             self.maybe_trigger_acp_steer_after_tool(si);
         }
-        if self.has_pending_human_steers(si) && (self.sessions[si].turn.phase == PH_ACP) && (self.sessions[si].turn.acp_stage == ACP_STAGE_PROMPTED) && self.session_is_blocking_wait(si) && !self.has_non_wait_acp_tool(si) {
+        if self.has_pending_human_steers(si) && (self.sessions[si].turn.phase == Phase::Acp) && (self.sessions[si].turn.acp_stage == AcpStage::Prompted) && self.session_is_blocking_wait(si) && !self.has_non_wait_acp_tool(si) {
             self.trigger_acp_cancel_for_steer(si);
         }
     }
@@ -15271,7 +15283,7 @@ impl Daemon {
             },
             .Provider(p) => {
                 st := self.sessions[si].turn.acp_stage;
-                if (st == ACP_STAGE_WAIT_OLD_MODEL) || (st == ACP_STAGE_MODE) || (st == ACP_STAGE_MODEL) {
+                if (st == AcpStage::WaitOldModel) || (st == AcpStage::Mode) || (st == AcpStage::Model) {
                     is_err := match &p {
                         .ProviderError(_) => true,
                         _ => false
@@ -15536,7 +15548,7 @@ impl Daemon {
             self.conns[i].conn.send(reply.bytes());
             return;
         }
-        if self.sessions[si].turn.active && (self.sessions[si].turn.phase == PH_ACP) && (self.sessions[si].turn.acp_cancelling || (self.sessions[si].turn.acp_steer_after_tool && self.has_pending_image_steers(si))) {
+        if self.sessions[si].turn.active && (self.sessions[si].turn.phase == Phase::Acp) && (self.sessions[si].turn.acp_cancelling || (self.sessions[si].turn.acp_steer_after_tool && self.has_pending_image_steers(si))) {
             self.maybe_trigger_acp_steer_after_tool(si);
             def_doc := jobj(json::Member[
                 jm("ok", jbool(false)),
@@ -15687,7 +15699,7 @@ impl Daemon {
                     continue;
                 }
             };
-            if self.sessions[si].turn.active && (self.sessions[si].turn.phase == PH_ACP) && (self.mcp_cells[k].turn_id == self.sessions[si].turn.id) && !self.mcp_cells[k].run.done {
+            if self.sessions[si].turn.active && (self.sessions[si].turn.phase == Phase::Acp) && (self.mcp_cells[k].turn_id == self.sessions[si].turn.id) && !self.mcp_cells[k].run.done {
                 if self.mcp_cells[k].acp_block_id == 0 {
                     bid := self.open_acp_runtime_exec_block(si);
                     self.mcp_cells[k].acp_block_id = bid;
@@ -15878,7 +15890,7 @@ impl Daemon {
             return self.status_json();
         }
         if method == b"daemon.update.force" {
-            if self.conns[i].wire != WIRE_LOCAL { return derr(b"local socket required"); }
+            if self.conns[i].wire != Wire::Local { return derr(b"local socket required"); }
             if self.update_exe.len() == 0 { return derr(b"daemon self-update is disabled"); }
             path := self.update_exe.bytes().copy();
             if stat_executable(&path).is_none() { return derr(b"replacement daemon is not executable"); }
@@ -16071,7 +16083,7 @@ impl Daemon {
                 None => jobj(json::Member[])
             };
             args_text := json::to_text(&args_v);
-            if (name != SEND_USER_MESSAGE_TOOL) && self.sessions[si].turn.active && (self.sessions[si].turn.phase == PH_ACP) && (self.sessions[si].turn.acp_cancelling || (self.sessions[si].turn.acp_steer_after_tool && self.has_pending_image_steers(si))) {
+            if (name != SEND_USER_MESSAGE_TOOL) && self.sessions[si].turn.active && (self.sessions[si].turn.phase == Phase::Acp) && (self.sessions[si].turn.acp_cancelling || (self.sessions[si].turn.acp_steer_after_tool && self.has_pending_image_steers(si))) {
                 self.maybe_trigger_acp_steer_after_tool(si);
                 def_doc := jobj(json::Member[
                     jm("ok", jbool(false)),
@@ -16320,7 +16332,7 @@ impl Daemon {
         self.bus.join(from_sid);
         self.bus.join(to_sid);
         delivery := if steer { rt_subagents::Delivery::Steer } else { rt_subagents::Delivery::Queue };
-        was_waiting := self.sessions[si].turn.active && (self.sessions[si].turn.phase == PH_WAIT_AGENT);
+        was_waiting := self.sessions[si].turn.active && (self.sessions[si].turn.phase == Phase::WaitAgent);
         mut bus_id := "".to_string();
         match self.bus.send_message(from_sid, to_sid, &m.text, m.wake, delivery, None) {
             id: Uuid => {
@@ -17900,14 +17912,14 @@ impl Daemon {
             override_raw = env::var("BORG_CACHE_WARM_DELAY_MS") ?? "".to_string();
         }
         override_delay := parse_u64_opt(override_raw.bytes()) ?? 0;
-        if (s.cache.last_http_family == .Anthropic) && (s.cache.last_http_billing == BILLING_SUBSCRIPTION) {
+        if (s.cache.last_http_family == .Anthropic) && (s.cache.last_http_billing == Some(prov_auth::Billing::Subscription)) {
             if (override_delay == 0) && (s.context_used < 4000) {
                 return (0, 0, 0, 0);
             }
             d := if override_delay > 0 { override_delay } else { 3240000 };
             return (d, 6900000, 3600000, 1);
         }
-        if (s.cache.last_http_family == .Responses) && (s.cache.last_http_billing == BILLING_SUBSCRIPTION) {
+        if (s.cache.last_http_family == .Responses) && (s.cache.last_http_billing == Some(prov_auth::Billing::Subscription)) {
             return (0, 0, 0, 0);
         }
         if (override_delay == 0) && (s.context_used < 8000) {
@@ -18033,7 +18045,7 @@ impl Daemon {
             active := self.sessions[si].turn.active;
             ph := self.sessions[si].turn.phase;
             mut should_warm := false;
-            if active && (ph != PH_STREAM) && (ph != PH_COMPACT) && (ph != PH_ACP) {
+            if active && (ph != Phase::Stream) && (ph != Phase::Compact) && (ph != Phase::Acp) {
                 if (since_ok >= delay_ms) && (since_act <= 3600000) {
                     should_warm = true;
                 }
