@@ -995,11 +995,10 @@ fn ensure_device_key(cfg: &[u8]) -> u8[] {
     path.push(b'/');
     path.append("device.key");
     path_c := tui_app::cstring(&path);
-    unsafe {
-        rc = ffi_sys::borg_fs_write_atomic(path_c.cstr(), &raw, 384);
-    }
     // Even if disk is full/read-only (ENOSPC), keep the generated key in memory for this run.
-    _ := rc;
+    unsafe {
+        ffi_sys::borg_fs_write_atomic(path_c.cstr(), &raw, 384);
+    }
     raw
 }
 

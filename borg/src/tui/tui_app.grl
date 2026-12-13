@@ -7478,7 +7478,6 @@ impl AppController {
                 }
                 self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT | tui_state::DIRTY_STATUS);
             } else if (self.model.hovered_entry != tui_render::NO_INDEX) || (self.model.hovered_link != 0) || (self.model.hovered_run != tui_render::NO_INDEX) || (self.model.hovered_action_group != tui_render::NO_INDEX) {
-                was_link := self.model.hovered_link != 0;
                 self.model.hovered_entry = tui_render::NO_INDEX;
                 self.model.hovered_link = 0;
                 self.model.hovered_run = tui_render::NO_INDEX;
@@ -7487,7 +7486,6 @@ impl AppController {
                     .Entry(_) | .Link(_) | .RunHeader(_) | .ActionGroupHeader(_) => { self.state.hover = .None; },
                     _ => {}
                 }
-                _ := was_link;
             }
         }
     }
@@ -7562,8 +7560,7 @@ impl AppController {
         tui_select::selection_point_from_viewport(&self.model.sel_ranges, &self.model.rendered.lines, lay.x0, lay.transcript_y, lay.text_w, lay.transcript_h.max(1), self.model.first_visible, x, y)
     }
 
-    fn in_transcript(&self, x: u16, y: u16) -> bool {
-        _ := x;
+    fn in_transcript(&self, y: u16) -> bool {
         lay := self.model.layout;
         !lay.launch && (y >= lay.transcript_y) && (y < lay.transcript_y + lay.transcript_h)
     }
@@ -7907,7 +7904,7 @@ impl AppController {
                 self.state.dirty.mark(tui_state::DIRTY_COMPOSER | tui_state::DIRTY_CURSOR);
             },
             _ => {
-                if !self.in_transcript(m.x, m.y) {
+                if !self.in_transcript(m.y) {
                     return;
                 }
                 self.clear_composer_selection();
@@ -8245,7 +8242,7 @@ impl AppController {
     // The wheel over an expanded run's viewport scrolls the run (up leaves its tail, reaching
     // the bottom follows it again); at either end the transcript scrolls instead.
     fn scroll_run_at(&mut self, x: u16, y: u16, up: bool) -> bool {
-        if !self.in_transcript(x, y) {
+        if !self.in_transcript(y) {
             return false;
         }
         row := self.model.first_visible + (y - self.model.layout.transcript_y).u64();
@@ -9312,8 +9309,7 @@ impl AppController {
         }
     }
 
-    fn can_adopt_live_activity(&self, block_id: u64) -> bool {
-        _ := block_id;
+    fn can_adopt_live_activity(&self) -> bool {
         self.turn_active() || (self.turn_state == tui_widgets::TURN_IDLE)
     }
 
@@ -9398,7 +9394,7 @@ impl AppController {
         if op == borg_proto::DELTA_OP_APPEND_TEXT {
             // L0 TurnStateChanged(Completed/Failed/Cancelled) can arrive before trailing L1 deltas
             // for the same turn; ignore trailing deltas on ended blocks, but always re-arm on new blocks.
-            active := self.can_adopt_live_activity(id);
+            active := self.can_adopt_live_activity();
             mut bg_tool := false;
             match self.model.find_block(id) {
                 Some(i) => {
@@ -9430,7 +9426,7 @@ impl AppController {
                 rb := d.block();
                 live_thinking := (rb.which() == borg_proto::RENDER_BLOCK_WHICH_THINKING) && !rb.thinking().collapsed() && !rb.thinking().has_duration_ms();
                 self.apply_block(&rb, id, self.wall_ms());
-                active := self.can_adopt_live_activity(id);
+                active := self.can_adopt_live_activity();
                 match self.model.find_block(id) {
                     Some(i) => {
                         if live_thinking && active {
@@ -9464,7 +9460,7 @@ impl AppController {
                     self.model.items[i].status = d.tool_status().u16();
                     self.model.items[i].touch();
                     fg_running := AppController::is_foreground_running_tool(&self.model.items[i]);
-                    if fg_running && !self.turn_active() && self.can_adopt_live_activity(id) {
+                    if fg_running && !self.turn_active() && self.can_adopt_live_activity() {
                         self.set_turn(self.turn_id, tui_widgets::TURN_RUNNING);
                     }
                     self.state.dirty.mark(tui_state::DIRTY_TRANSCRIPT);
@@ -11016,7 +11012,6 @@ impl Link {
             match net_tunnel::tls_client_ctx(ca_file, b"") {
                 h: u64 => { ctx = h; },
                 e: net_tunnel::NetError => {
-                    _ := e;
                     tls_err = "cannot create TLS client context (check --ca)".bytes().copy();
                 }
             }
@@ -11169,7 +11164,6 @@ impl Link {
             return match net_tunnel::TlsStream::client(tcp, self.tls_ctx, &self.target.sni) {
                 s: net_tunnel::TlsStream => Some(s),
                 e: net_tunnel::NetError => {
-                    _ := e;
                     None
                 }
             };
@@ -11240,7 +11234,6 @@ impl Link {
         key := match net_http::ws_key(&rnd) {
             k: u8[] => k,
             e: net_http::WsError => {
-                _ := e;
                 mut c := net_tunnel::Conn::pending(stream);
                 c.close();
                 self.fail(now);
@@ -11251,7 +11244,6 @@ impl Link {
         req := match ws_req {
             r: u8[] => r,
             e: net_tunnel::NetError => {
-                _ := e;
                 mut c := net_tunnel::Conn::pending(stream);
                 c.close();
                 self.fail(now);
@@ -11307,7 +11299,6 @@ impl Link {
         }
         match self.ws_dec.feed(data) {
             e: net_http::WsError => {
-                _ := e;
                 self.fail(now);
                 return;
             },

@@ -1060,7 +1060,6 @@ fn test_self_update_and_provider_infer(t: &mut Tally, mock: &str) {
     raw_sid := b"0123456789abcdef";
     match d.create_session(raw_sid, f"{root}/ws".bytes(), b"infer", b"", b"claude-opus-5-5") {
         si: u64 => {
-            _ := si;
             match d.store.get_session(&borg_types::SessionId { uuid: borg_types::Uuid::from_slice(raw_sid) ?? borg_types::Uuid::nil() }) {
                 info: rt_durable::SessionInfo => {
                     check(t, info.provider == "claude", &f"create_session inferred claude provider (got {info.provider})");

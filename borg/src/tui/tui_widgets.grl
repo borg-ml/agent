@@ -3643,9 +3643,6 @@ fn draw_approval(grid: &mut tui_term::CellGrid, m: &Model, s: &mut tui_state::Tu
     inner := (w.u64() - 4.min(w.u64())).max(1);
     mut detail := tui_markdown::StyledLine[];
     content := [sp(&a.detail, tui_term::fg(tui_term::GRAY))];
-    for l in a.detail.lines() {
-        _ := l;
-    }
     tui_markdown::wrap_spans(&content, inner, &tui_markdown::StyledSpan[], &tui_markdown::StyledSpan[], tui_term::RESET, true, &mut detail);
     detail_rows := detail.len().min(8);
     h := (detail_rows + 7).u16().min(rows);

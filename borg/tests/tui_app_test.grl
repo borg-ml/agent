@@ -613,8 +613,7 @@ fn mouse_tests(st: &mut Stats) {
     max := app.state.viewport.max_scroll();
     check(st, "long transcript scrolls", max > 100);
     // A burst of 32 wheel events is one queued, eased scroll.
-    for k in 32 {
-        _ := k;
+    for _ in 32 {
         app.handle_event(mouse(.ScrollUp, .None, 10, 10));
     }
     // 18-row viewport: ceil(18/8) = 3 lines per event. Default refresh_fps is 120 Hz (8 ms).
@@ -638,8 +637,7 @@ fn mouse_tests(st: &mut Stats) {
     check(st, "165 Hz wheel wakes at 6 ms", app.next_timeout(5000) == 6);
     app.wheel.cancel();
     app.model.settings.values.refresh_fps = 60;
-    for k in 10 {
-        _ := k;
+    for _ in 10 {
         app.handle_event(mouse(.ScrollDown, .None, 10, 10));
     }
     check(st, "60 Hz wheel wakes at 16 ms", app.next_timeout(5000) == 16);
@@ -648,8 +646,7 @@ fn mouse_tests(st: &mut Stats) {
     check(st, "60 Hz wheel steps at nominal 16 ms rate", b60 - app.state.viewport.scroll == 4);
     app.wheel.cancel();
     app.model.settings.values.refresh_fps = 120;
-    for k in 100 {
-        _ := k;
+    for _ in 100 {
         app.handle_event(mouse(.ScrollUp, .None, 10, 10));
     }
     check(st, "pending wheel lines capped at 160", app.wheel.remaining == tui_widgets::WHEEL_MAX_PENDING);
@@ -781,8 +778,7 @@ fn composer_selection(st: &mut Stats) {
     mut app := scenario(80, 24);
     frame(&mut app, 1000);
     type_str(&mut app, "hello world");
-    for k in 5 {
-        _ := k;
+    for _ in 5 {
         app.handle_event(key(.Left, tui_term::MOD_SHIFT));
     }
     frame(&mut app, 1001);
@@ -2368,7 +2364,6 @@ fn subagent_git_watchers_kitty(st: &mut Stats) {
     header(&mut app);
     root_id := tui_app::parse_uuid("00000000-0000-0000-0000-000000000001") ?? u8[1; 16];
     child1 := tui_app::parse_uuid("00000000-0000-0000-0000-000000000002") ?? u8[2; 16];
-    child2 := tui_app::parse_uuid("00000000-0000-0000-0000-000000000003") ?? u8[3; 16];
     app.switch_session(&root_id);
     app.model.items.push(tui_widgets::Item::message(.User, 10, "host main message"));
     mut sp_tool := tui_widgets::Item::tool(11, "spawn_agent", "worker1: audit store", tui_render::TOOL_SUCCEEDED);
@@ -2414,7 +2409,7 @@ fn subagent_git_watchers_kitty(st: &mut Stats) {
     app.run_slash("/main");
     frame(&mut app, 1060);
     check(st, "/main returns from subagent to host thread", !app.model.focused_subagent && (app.session_id == root_id));
-    // Expanding Inactive row reveals inactive child2.
+    // Expanding the Inactive row reveals the inactive old_scout.
     app.open_team_drawer(false);
     frame(&mut app, 1070);
     inact_r := find_row(&app, "Inactive · 1") ?? 0;
@@ -2423,7 +2418,6 @@ fn subagent_git_watchers_kitty(st: &mut Stats) {
     check(st, "clicking Inactive header expands inactive subagents",
         app.model.team_inactive_expanded && find_row(&app, "old_scout").is_some());
     app.close_team_menu();
-    _ := child2;
 
     // 2. Watchers and Shells popups.
     wval := json::parse("{\"watchers\":[{\"watch_id\":\"00000000-0000-0000-0000-000000000099\",\"label\":\"cargo test\",\"pending\":1,\"running\":true}]}".bytes()) ?? json::Value::Null;

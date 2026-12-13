@@ -1339,7 +1339,6 @@ impl TurnStream {
         tcp := match net_tunnel::TcpStream::open(host_port.bytes()) {
             s: net_tunnel::TcpStream => s,
             e: net_tunnel::NetError => {
-                _ := e;
                 return net_error("connect", &f"cannot connect to {url.host}:{url.port}");
             }
         };
@@ -1417,7 +1416,6 @@ impl TurnStream {
                         }
                     },
                     e: net_tunnel::NetError => {
-                        _ := e;
                         self.conn.close();
                         msg := f"connect: cannot connect to {self.url_host}:{self.url_port}";
                         self.schedule_retry_or_fail(0, 0, prov_types::connection_lost(&msg), &mut out);
@@ -1626,7 +1624,6 @@ impl TurnStream {
                             }
                         },
                         e: NetError => {
-                            _ := e;
                             retry_after := self.conn.header("retry-after");
                             status := self.status;
                             body := self.err_body.replace(u8[]);

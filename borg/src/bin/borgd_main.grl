@@ -277,8 +277,7 @@ fn reexec(exe: &[u8], raw_argv: &string[]) {
         }
     }
     le64(&mut ptrs, 0);
-    for attempt in 5 {
-        _ := attempt;
+    for _ in 5 {
         unsafe {
             c_execv(path_c.cstr(), ptrs.cptr());
         }

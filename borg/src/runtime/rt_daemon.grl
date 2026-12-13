@@ -4723,7 +4723,6 @@ impl Daemon {
             if !queued_l0 {
                 sent := match self.conns[i].tunnel.send(0, k, 0, payload.copy()) {
                     e: net_mux::MuxError => {
-                        _ := e;
                         false
                     },
                     _ => true
@@ -4925,7 +4924,6 @@ impl Daemon {
         match self.store.put_blob(data, mime) {
             h: string => { return h; },
             e: BorgError => {
-                _ := e;
                 self.mark_disk_full(si);
                 hex := net_tunnel::hex(&sha256(data)).text();
                 for mb in &self.mem_blobs {
@@ -4974,7 +4972,6 @@ impl Daemon {
         jseq := match rt_durable::commit_block_at(&self.store, &sid, TurnId(turn), BlockId(block_id), &self.sessions[si].blocks[bi].block, created_ms) {
             sq: Seq => sq,
             e: BorgError => {
-                _ := e;
                 failed = true;
                 Seq(0)
             }
@@ -5274,7 +5271,6 @@ impl Daemon {
                 return Some(r);
             },
             e: BorgError => {
-                _ := e;
                 self.mark_disk_full(Some(si));
                 for seen in &self.mem_cmds {
                     if seen == key {
@@ -7431,7 +7427,6 @@ impl Daemon {
                 return true;
             },
             e: BorgError => {
-                _ := e;
                 return false;
             }
         }
@@ -7452,7 +7447,6 @@ impl Daemon {
                 return true;
             },
             e: BorgError => {
-                _ := e;
                 return false;
             }
         }
@@ -7618,7 +7612,6 @@ impl Daemon {
                 return true;
             },
             e: DaemonError => {
-                _ := e;
                 return false;
             }
         }
@@ -7699,7 +7692,6 @@ impl Daemon {
                 sent := proc.prompt(b"/compact");
                 match sent {
                     e: prov_router::NetError => {
-                        _ := e;
                         self.close_acp_async(&mut proc);
                         self.sessions[si].acp_model = "".to_string();
                         if !was_active {
@@ -7803,7 +7795,7 @@ impl Daemon {
         ok
     }
 
-    fn finish_compaction_phase(&mut self, si: u64, ok: bool, err_code: &[u8], err_msg: &[u8]) {
+    fn finish_compaction_phase(&mut self, si: u64, ok: bool, err_msg: &[u8]) {
         mode := self.sessions[si].turn.compact.mode;
         split_idx := self.sessions[si].turn.compact.split_index;
         through := self.sessions[si].turn.compact.through_seq;
@@ -7899,7 +7891,6 @@ impl Daemon {
         self.sessions[si].turn.compact.start_emitted = false;
         self.sessions[si].turn.compact.before_tokens = 0;
         self.sessions[si].turn.compact.started_ms = 0;
-        _ := err_code;
         if resume_stream {
             if mode == CompactMode::AcpNative {
                 // The prompt that triggered the pre-prompt `/compact` goes out now.
@@ -7952,7 +7943,7 @@ impl Daemon {
     fn step_compacting(&mut self, si: u64) {
         if self.sessions[si].turn.compact.mode == CompactMode::AcpNative {
             if self.sessions[si].acp.len() == 0 {
-                self.finish_compaction_phase(si, false, b"acp_missing", b"ACP agent closed during compaction");
+                self.finish_compaction_phase(si, false, b"ACP agent closed during compaction");
                 return;
             }
             mut proc := self.sessions[si].acp.remove(0);
@@ -7972,15 +7963,15 @@ impl Daemon {
                                     },
                                     .TurnDone(_) => {
                                         self.sessions[si].turn.saw_done = true;
-                                        self.finish_compaction_phase(si, true, b"", b"");
+                                        self.finish_compaction_phase(si, true, b"");
                                         return;
                                     },
                                     .ProviderError(f) => {
-                                        self.finish_compaction_phase(si, false, f.code.bytes(), f.message.bytes());
+                                        self.finish_compaction_phase(si, false, f.message.bytes());
                                         return;
                                     },
                                     .RateLimited(r) => {
-                                        self.finish_compaction_phase(si, false, r.code.bytes(), r.message.bytes());
+                                        self.finish_compaction_phase(si, false, r.message.bytes());
                                         return;
                                     },
                                     _ => {}
@@ -7996,13 +7987,13 @@ impl Daemon {
                         self.close_acp_async(&mut dead);
                         self.sessions[si].acp_model = "".to_string();
                     }
-                    self.finish_compaction_phase(si, false, b"acp_error", e.message.bytes());
+                    self.finish_compaction_phase(si, false, e.message.bytes());
                 }
             }
             return;
         }
         if self.sessions[si].turn.stream.len() == 0 {
-            self.finish_compaction_phase(si, false, b"stream_missing", b"compaction stream closed");
+            self.finish_compaction_phase(si, false, b"compaction stream closed");
             return;
         }
         mut stream := self.sessions[si].turn.stream.remove(0);
@@ -8029,22 +8020,22 @@ impl Daemon {
                 },
                 .TurnDone(_) => {
                     self.sessions[si].turn.saw_done = true;
-                    self.finish_compaction_phase(si, true, b"", b"");
+                    self.finish_compaction_phase(si, true, b"");
                     return;
                 },
                 .ProviderError(f) => {
-                    self.finish_compaction_phase(si, false, f.code.bytes(), f.message.bytes());
+                    self.finish_compaction_phase(si, false, f.message.bytes());
                     return;
                 },
                 .RateLimited(r) => {
-                    self.finish_compaction_phase(si, false, r.code.bytes(), r.message.bytes());
+                    self.finish_compaction_phase(si, false, r.message.bytes());
                     return;
                 },
                 _ => {}
             }
         }
         if self.sessions[si].turn.active && (self.sessions[si].turn.phase == Phase::Compact) && (self.sessions[si].turn.stream.len() > 0) && self.sessions[si].turn.stream[0].finished() && !self.sessions[si].turn.saw_done {
-            self.finish_compaction_phase(si, false, b"connection_lost", b"compaction stream ended early");
+            self.finish_compaction_phase(si, false, b"compaction stream ended early");
         }
     }
 
@@ -14082,7 +14073,6 @@ impl Daemon {
                 mut w := self.warm_acp.remove(0);
                 match w.proc.start_new_session(target_cwd.bytes(), &servers, (prefix.system_prompt.bytes().text() + self.session_instructions(target_cwd.bytes())).bytes()) {
                     e: prov_router::NetError => {
-                        _ := e;
                         self.close_acp_async(&mut w.proc);
                     },
                     _ => {
@@ -14101,14 +14091,12 @@ impl Daemon {
         mut proc := match prov_router::spawn_acp(&argv, target_cwd.bytes(), prov_acp::antigravity()) {
             p: prov_router::AcpProcess => p,
             e: prov_router::NetError => {
-                _ := e;
                 self.warm_acp_unavailable = true;
                 return;
             }
         };
         match proc.start_initialize(f"borgd/{VERSION}".bytes()) {
             e: prov_router::NetError => {
-                _ := e;
                 self.close_acp_async(&mut proc);
                 return;
             },
@@ -14177,7 +14165,6 @@ impl Daemon {
                                                 }
                                             },
                                             e: prov_acp::AcpError => {
-                                                _ := e;
                                                 w.state = WarmState::Ready;
                                             }
                                         }
@@ -14218,7 +14205,6 @@ impl Daemon {
                 }
             },
             e: prov_router::NetError => {
-                _ := e;
                 self.close_acp_async(&mut w.proc);
             }
         }
@@ -15739,7 +15725,6 @@ impl Daemon {
         v := match json::parse(line) {
             x: json::Value => x,
             e: json::Error => {
-                _ := e;
                 return false;
             }
         };
@@ -19755,7 +19740,6 @@ fn drain_outq(p: &mut Peer) {
         o := p.outq.remove(i);
         sent := match p.tunnel.send(o.lane, o.kind, o.stream, o.payload.copy()) {
             e: net_mux::MuxError => {
-                _ := e;
                 false
             },
             _ => true
