@@ -901,7 +901,7 @@ impl SseFeed {
     }
     pub fn push(&mut self, chunk: &[u8], out: &mut SseFrame[]) {
         for b in chunk {
-            if b == 10 {
+            if b == b'\n' {
                 line := self.line.replace(u8[]);
                 self.take_line(&line, out);
             } else {
@@ -917,7 +917,7 @@ impl SseFeed {
     }
     fn take_line(&mut self, raw: &[u8], out: &mut SseFrame[]) {
         mut n := raw.len();
-        if (n > 0) && (raw[n - 1] == 13) {
+        if (n > 0) && (raw[n - 1] == b'\r') {
             n -= 1;
         }
         line := &raw[..n];
@@ -939,7 +939,7 @@ impl SseFeed {
         mut start := n;
         if colon < n {
             start = colon + 1;
-            if (start < n) && (line[start] == 32) {
+            if (start < n) && (line[start] == b' ') {
                 start += 1;
             }
         }
@@ -949,7 +949,7 @@ impl SseFeed {
             self.event.append(value);
         } else if field == "data" {
             if self.has_data {
-                self.data.push(10);
+                self.data.push(b'\n');
             }
             self.data.append(value);
             self.has_data = true;
@@ -978,10 +978,10 @@ impl LineFeed {
     }
     pub fn push(&mut self, chunk: &[u8], out: &mut string[]) {
         for b in chunk {
-            if b == 10 {
+            if b == b'\n' {
                 line := self.line.replace(u8[]);
                 mut n := line.len();
-                if (n > 0) && (line[n - 1] == 13) {
+                if (n > 0) && (line[n - 1] == b'\r') {
                     n -= 1;
                 }
                 if n > 0 {

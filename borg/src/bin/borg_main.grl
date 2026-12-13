@@ -66,12 +66,12 @@ fn until_nul(b: &[u8]) -> u8[] {
 }
 
 fn json_str(out: &mut u8[], s: &[u8]) {
-    out.push(34);
+    out.push(b'"');
     for c in s {
-        if (c == 34) || (c == 92) {
-            out.push(92);
+        if (c == b'"') || (c == b'\\') {
+            out.push(b'\\');
             out.push(c);
-        } else if c < 32 {
+        } else if c < b' ' {
             out.append("\\u00");
             out.push("0123456789abcdef".bytes()[(c >> 4).u64()]);
             out.push("0123456789abcdef".bytes()[(c & 15).u64()]);
@@ -79,7 +79,7 @@ fn json_str(out: &mut u8[], s: &[u8]) {
             out.push(c);
         }
     }
-    out.push(34);
+    out.push(b'"');
 }
 
 // ---- process spawning (borg_proc_spawn) ----
@@ -229,7 +229,7 @@ fn local_rpc_at(sock_path: &[u8], method: &[u8], params: json::Value, timeout_ms
     }
     mut s := net_tunnel::TcpStream { fd: fd.val.wrap_i32() };
     mut line := json::to_text(&json::Value::Object(json::Member[jm("id", json::Value::Int(1)), jm("method", js(method)), jm("params", params)])).bytes().copy();
-    line.push(10);
+    line.push(b'\n');
     mut off: u64 = 0;
     while off < line.len() {
         r := s.write(&line[off..]);
@@ -284,8 +284,8 @@ fn local_rpc(method: &[u8], params: json::Value) -> json::Value? {
 
 fn write_stdout_line(s: &[u8]) -> bool {
     mut buf := s.copy();
-    if (buf.len() == 0) || (buf[buf.len() - 1] != 10) {
-        buf.push(10);
+    if (buf.len() == 0) || (buf[buf.len() - 1] != b'\n') {
+        buf.push(b'\n');
     }
     mut rc: i32 = 0;
     unsafe {
@@ -348,7 +348,7 @@ fn agent_mcp() -> u64 {
                 break;
             };
             mut line := buf[0..nl].copy();
-            if (line.len() > 0) && (line[line.len() - 1] == 13) {
+            if (line.len() > 0) && (line[line.len() - 1] == b'\r') {
                 line.pop();
             }
             buf = buf[nl + 1..buf.len()].copy();
@@ -637,7 +637,7 @@ grok, muse or mistral-vibe.");
     }
     mut slash := "/login".bytes().copy();
     if lane.len() != 0 {
-        slash.push(32);
+        slash.push(b' ');
         slash.append(&lane);
     }
     return tui(cli, &slash);
@@ -710,7 +710,7 @@ fn pair(cli: &tui_app::Cli) -> u64 {
         tui_term::push_dec(&mut out, expires);
         out.append(",\"psk_wiped\":");
         out.append(if wiped { "true" } else { "false" });
-        out.push(125);
+        out.push(b'}');
         println(text(&out));
     } else {
         println(f"pairing URI v{version} (suite {suite})");
@@ -843,7 +843,7 @@ fn doctor(cli: &tui_app::Cli) -> u64 {
         out.append(",\"checks\":[");
         for i, c in &checks {
             if i != 0 {
-                out.push(44);
+                out.push(b',');
             }
             out.append("{\"name\":");
             json_str(&mut out, &c.name);
@@ -853,7 +853,7 @@ fn doctor(cli: &tui_app::Cli) -> u64 {
             out.append(if c.required { "true" } else { "false" });
             out.append(",\"detail\":");
             json_str(&mut out, &c.detail);
-            out.push(125);
+            out.push(b'}');
         }
         out.append("]}");
         println(text(&out));
@@ -943,7 +943,7 @@ fn vec_of(a: &[u8]) -> u8[] {
 
 fn read_file(dir: &[u8], name: &[u8]) -> u8[] {
     mut p := dir.copy();
-    p.push(47);
+    p.push(b'/');
     p.append(name);
     fs::read(&p) ?? u8[]
 }
@@ -974,7 +974,7 @@ fn open_err(why: u8[]) -> OpenedClient {
 
 fn write_secret(dir: &[u8], name: &[u8], data: &[u8]) -> bool {
     mut p := dir.copy();
-    p.push(47);
+    p.push(b'/');
     p.append(name);
     pc := tui_app::cstring(&p);
     mut rc: i32 = 0;
@@ -1019,7 +1019,7 @@ fn ensure_device_key(cfg: &[u8]) -> u8[] {
     }
     raw := priv_buf[0..n.val].copy();
     mut path := cfg.copy();
-    path.push(47);
+    path.push(b'/');
     path.append("device.key");
     path_c := tui_app::cstring(&path);
     unsafe {

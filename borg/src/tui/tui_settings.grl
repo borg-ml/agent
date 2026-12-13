@@ -699,7 +699,7 @@ fn has(hay: &[u8], needle: &[u8]) -> bool {
 fn lower(s: &[u8]) -> u8[] {
     mut out := s.copy();
     for i in out.len() {
-        if (out[i] >= 65) && (out[i] <= 90) {
+        if (out[i] >= b'A') && (out[i] <= b'Z') {
             out[i] = out[i] + 32;
         }
     }
@@ -773,12 +773,12 @@ fn when(unix_ms: u64, offset_s: i64, clock: bool) -> u8[] {
     mut out := u8[];
     if clock {
         out.append(&two(d.hour));
-        out.push(58);
+        out.push(b':');
         out.append(&two(d.minute));
         out.append(" on ");
     }
     out.append(&two(d.day));
-    out.push(32);
+    out.push(b' ');
     out.append(month(d.month));
     out
 }
@@ -837,7 +837,7 @@ pub fn local_when(at_ms: u64, now_ms: u64, offset_s: i64) -> string {
     } else {
         out = cat(&[&dec(d.day), " ".bytes(), month(d.month).bytes()]);
         if d.year != time::date_time_at(now, 0).year {
-            out.push(32);
+            out.push(b' ');
             out.append(&dec(d.year.max(0).u64()));
         }
     }
@@ -870,7 +870,7 @@ pub fn fmt_count(n: u64) -> string {
     mut out := u8[];
     for i, c in &raw {
         if (i > 0) && ((raw.len() - i) % 3 == 0) {
-            out.push(44);
+            out.push(b',');
         }
         out.push(c);
     }
@@ -880,7 +880,7 @@ pub fn fmt_count(n: u64) -> string {
 // The first letter upper-cased: `max` -> `Max`.
 pub fn title_case(s: &[u8]) -> string {
     mut out := s.copy();
-    if (out.len() != 0) && (out[0] >= 97) && (out[0] <= 122) {
+    if (out.len() != 0) && (out[0] >= b'a') && (out[0] <= b'z') {
         out[0] = out[0] - 32;
     }
     out.text()
@@ -894,19 +894,19 @@ pub fn valid_login_name(name: &[u8]) -> bool {
         return false;
     }
     first := name[0];
-    if !(((first >= 48) && (first <= 57)) || ((first >= 65) && (first <= 90)) || ((first >= 97) && (first <= 122))) {
+    if !(((first >= b'0') && (first <= b'9')) || ((first >= b'A') && (first <= b'Z')) || ((first >= b'a') && (first <= b'z'))) {
         return false;
     }
     for c in name {
-        if c == 32 {
+        if c == b' ' {
             continue;
         }
-        if (c < 33) || (c > 126) || (c == 47) || (c == 92) || (c == 58) || (c == 42) || (c == 63) || (c == 34) || (c == 60) || (c == 62) || (c == 124) {
+        if (c < b'!') || (c > b'~') || (c == b'/') || (c == b'\\') || (c == b':') || (c == b'*') || (c == b'?') || (c == b'"') || (c == b'<') || (c == b'>') || (c == b'|') {
             return false;
         }
     }
     last := name[name.len() - 1];
-    (last != 32) && (last != 46) && !has(name, "  ")
+    (last != b' ') && (last != b'.') && !has(name, "  ")
 }
 
 const NAME_RULE: string = "login name must be 1-40 printable ASCII characters starting with a letter or digit; path separators and the reserved \":*?<>|\" set are not allowed";
@@ -981,13 +981,13 @@ fn account_detail(a: &AccountView, offset_s: i64) -> u8[] {
                 text.append(" · ");
             }
             text.append(&w.label);
-            text.push(32);
+            text.push(b' ');
             text.append(&dec(left_percent(w)));
             text.append("% left");
             if w.resets_at_ms != 0 {
                 text.append(" (resets ");
                 text.append(&when(w.resets_at_ms, offset_s, true));
-                text.push(41);
+                text.push(b')');
             }
         }
     } else {
@@ -1005,7 +1005,7 @@ fn account_detail(a: &AccountView, offset_s: i64) -> u8[] {
         if soonest != 0 {
             text.append(" (next expires ");
             text.append(&when(soonest, offset_s, false));
-            text.push(41);
+            text.push(b')');
         }
     }
     if (a.detail.len() != 0) && !has(&text, &a.detail) {
@@ -1365,17 +1365,17 @@ fn detail_rows(v: &SettingsValues, lane: u64, typed_name: &[u8], confirm_remove:
                 if b.clears.len() != 0 {
                     desc.append(" Clears ");
                     desc.append(&join(&b.clears, " + "));
-                    desc.push(46);
+                    desc.push(b'.');
                 }
                 if b.expires_at_ms != 0 {
                     desc.append(" Expires ");
                     desc.append(&when(b.expires_at_ms, v.utc_offset_s, true));
-                    desc.push(46);
+                    desc.push(b'.');
                 }
                 if b.reason.len() != 0 {
                     desc.append(" Currently ");
                     desc.append(&b.reason);
-                    desc.push(46);
+                    desc.push(b'.');
                     reason = b.reason.copy();
                 }
             }
@@ -1733,7 +1733,7 @@ fn opens_key_replace(v: &SettingsValues, id: SettingId) -> bool {
 // The route checks a fallback entry must pass before it is written.
 fn route_error(spec: &[u8]) -> &'static str {
     for c in spec {
-        if (c == 32) || (c == 9) {
+        if (c == b' ') || (c == b'\t') {
             return "a route has no spaces";
         }
     }
@@ -1742,7 +1742,7 @@ fn route_error(spec: &[u8]) -> &'static str {
     }
     mut ats: u64 = 0;
     for c in spec {
-        if c == 64 {
+        if c == b'@' {
             ats += 1;
         }
     }
@@ -1758,7 +1758,7 @@ fn parse_num(s: &[u8]) -> u64? {
     }
     mut n: u64 = 0;
     for c in s {
-        if (c < 48) || (c > 57) {
+        if (c < b'0') || (c > b'9') {
             return None;
         }
         n = n * 10 + (c - 48).u64();
@@ -2778,8 +2778,8 @@ impl SettingsScreen {
         mut piece := u8[];
         if multiline {
             for c in text {
-                if (c == 10) || (c == 13) {
-                    piece.push(32);
+                if (c == b'\n') || (c == b'\r') {
+                    piece.push(b' ');
                 } else {
                     piece.push(c);
                 }
@@ -3555,7 +3555,7 @@ fn wrap(text: &[u8], width: u64) -> u8[][] {
             pw = tui_term::text_width(&piece);
         }
         if line_w != 0 {
-            line.push(32);
+            line.push(b' ');
             line_w += 1;
         }
         line.append(&piece);

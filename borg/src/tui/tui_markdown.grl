@@ -246,11 +246,11 @@ fn emit(content: &StyledSpan[], gs: &Glyph[], a: u64, b0: u64, first: &StyledSpa
 // ---- inline markdown ----
 
 fn is_punct(b: u8) -> bool {
-    ((b >= 33) && (b <= 47)) || ((b >= 58) && (b <= 64)) || ((b >= 91) && (b <= 96)) || ((b >= 123) && (b <= 126))
+    ((b >= b'!') && (b <= b'/')) || ((b >= b':') && (b <= b'@')) || ((b >= b'[') && (b <= b'`')) || ((b >= b'{') && (b <= b'~'))
 }
 
 fn is_alnum(b: u8) -> bool {
-    ((b >= 48) && (b <= 57)) || (((b | 32) >= 97) && ((b | 32) <= 122)) || (b >= 128)
+    ((b >= b'0') && (b <= b'9')) || (((b | 32) >= 97) && ((b | 32) <= 122)) || (b >= 128)
 }
 
 fn run_len(s: &[u8], at: u64, b: u8) -> u64 {
@@ -306,18 +306,18 @@ fn parse_inline(s: &[u8], base: tui_term::Style, links: &mut u8[][], link_base: 
     n := s.len();
     while i < n {
         b := s[i];
-        if (b == 92) && (i + 1 < n) && is_punct(s[i + 1]) {
+        if (b == b'\\') && (i + 1 < n) && is_punct(s[i + 1]) {
             o.buf.push(s[i + 1]);
             i += 2;
             continue;
         }
-        if b == 96 {
+        if b == b'`' {
             k := run_len(s, i, 96);
             ticks := s[i..i + k].copy();
             if let Some(close) = find_from(s, i + k, &ticks) {
                 mut lo := i + k;
                 mut hi := close;
-                if (hi - lo >= 2) && (s[lo] == 32) && (s[hi - 1] == 32) {
+                if (hi - lo >= 2) && (s[lo] == b' ') && (s[hi - 1] == b' ') {
                     lo += 1;
                     hi -= 1;
                 }
@@ -332,11 +332,11 @@ fn parse_inline(s: &[u8], base: tui_term::Style, links: &mut u8[][], link_base: 
             i += k;
             continue;
         }
-        if (b == 42) || (b == 95) {
+        if (b == b'*') || (b == b'_') {
             k := run_len(s, i, b);
             prev_alnum := (i > 0) && is_alnum(s[i - 1]);
             next_alnum := (i + k < n) && is_alnum(s[i + k]);
-            if (b == 95) && prev_alnum && next_alnum {
+            if (b == b'_') && prev_alnum && next_alnum {
                 o.buf.append(s[i..i + k]);
                 i += k;
                 continue;
@@ -344,14 +344,14 @@ fn parse_inline(s: &[u8], base: tui_term::Style, links: &mut u8[][], link_base: 
             mut used: u64 = 0;
             if k >= 2 {
                 delim := s[i..i + 2].copy();
-                if bold || (next_alnum || ((i + 2 < n) && (s[i + 2] != 32))) && find_from(s, i + 2, &delim).is_some() {
+                if bold || (next_alnum || ((i + 2 < n) && (s[i + 2] != b' '))) && find_from(s, i + 2, &delim).is_some() {
                     bold = !bold;
                     used = 2;
                 }
             }
             if (k - used >= 1) && (used < k) {
                 at := i + used;
-                if italic || ((at + 1 < n) && (s[at + 1] != 32) && find_from(s, at + 1, s[at..at + 1]).is_some()) {
+                if italic || ((at + 1 < n) && (s[at + 1] != b' ') && find_from(s, at + 1, s[at..at + 1]).is_some()) {
                     italic = !italic;
                     used += 1;
                 }
@@ -365,7 +365,7 @@ fn parse_inline(s: &[u8], base: tui_term::Style, links: &mut u8[][], link_base: 
             i += used;
             continue;
         }
-        if (b == 126) && (i + 1 < n) && (s[i + 1] == 126) {
+        if (b == b'~') && (i + 1 < n) && (s[i + 1] == b'~') {
             if strike || find_from(s, i + 2, "~~").is_some() {
                 strike = !strike;
                 o.set(emphasis(base, bold, italic, strike), 0);
@@ -373,7 +373,7 @@ fn parse_inline(s: &[u8], base: tui_term::Style, links: &mut u8[][], link_base: 
                 continue;
             }
         }
-        if b == 91 {
+        if b == b'[' {
             if let Some(close) = find_from(s, i + 1, "](") {
                 if let Some(end) = find_from(s, close + 2, ")") {
                     if s[i + 1..close].find("\n").is_none() {
@@ -390,7 +390,7 @@ fn parse_inline(s: &[u8], base: tui_term::Style, links: &mut u8[][], link_base: 
                 }
             }
         }
-        if (b == 60) && (i + 1 < n) && (s[i + 1..n].starts_with("http") || s[i + 1..n].starts_with("file:")) {
+        if (b == b'<') && (i + 1 < n) && (s[i + 1..n].starts_with("http") || s[i + 1..n].starts_with("file:")) {
             if let Some(end) = find_from(s, i + 1, ">") {
                 url := s[i + 1..end].copy();
                 links.push(url.copy());
@@ -456,10 +456,10 @@ pub enum Lang: u8 {
 pub fn lang_of(name: &[u8]) -> Lang {
     mut lo: u64 = 0;
     mut hi := name.len();
-    while (lo < hi) && ((name[lo] == 123) || (name[lo] == 46)) {
+    while (lo < hi) && ((name[lo] == b'{') || (name[lo] == b'.')) {
         lo += 1;
     }
-    while (hi > lo) && (name[hi - 1] == 125) {
+    while (hi > lo) && (name[hi - 1] == b'}') {
         hi -= 1;
     }
     l := name[lo..hi].to_lower();
@@ -516,7 +516,7 @@ fn builtin_types(lang: Lang) -> &'static [u8] {
 fn word_in(list: &[u8], word: &[u8]) -> bool {
     mut probe := u8[32];
     probe.append(word);
-    probe.push(32);
+    probe.push(b' ');
     list.find(&probe).is_some()
 }
 
@@ -528,15 +528,15 @@ fn is_keyword(lang: Lang, word: &[u8]) -> bool {
 }
 
 fn is_ident(b: u8) -> bool {
-    is_alnum(b) || (b == 95)
+    is_alnum(b) || (b == b'_')
 }
 
 fn is_punct_char(b: u8) -> bool {
-    (b == 40) || (b == 41) || (b == 123) || (b == 125) || (b == 91) || (b == 93) || (b == 60) || (b == 62) || (b == 59) || (b == 44) || (b == 46) || (b == 58) || (b == 61) || (b == 43) || (b == 45) || (b == 42) || (b == 47) || (b == 37) || (b == 38) || (b == 124) || (b == 94) || (b == 33) || (b == 63) || (b == 126)
+    (b == b'(') || (b == b')') || (b == b'{') || (b == b'}') || (b == b'[') || (b == b']') || (b == b'<') || (b == b'>') || (b == b';') || (b == b',') || (b == b'.') || (b == b':') || (b == b'=') || (b == b'+') || (b == b'-') || (b == b'*') || (b == b'/') || (b == b'%') || (b == b'&') || (b == b'|') || (b == b'^') || (b == b'!') || (b == b'?') || (b == b'~')
 }
 
 fn is_hex(b: u8) -> bool {
-    ((b >= 48) && (b <= 57)) || (((b | 32) >= 97) && ((b | 32) <= 102))
+    ((b >= b'0') && (b <= b'9')) || (((b | 32) >= 97) && ((b | 32) <= 102))
 }
 
 // Collects highlighted spans over one background, merging neighbours of the same style.
@@ -562,7 +562,7 @@ impl Hl {
 
 fn next_non_space(line: &[u8], from: u64) -> u8 {
     mut k := from;
-    while (k < line.len()) && ((line[k] == 32) || (line[k] == 9)) {
+    while (k < line.len()) && ((line[k] == b' ') || (line[k] == b'\t')) {
         k += 1;
     }
     if k < line.len() {
@@ -573,7 +573,7 @@ fn next_non_space(line: &[u8], from: u64) -> u8 {
 
 fn only_space_before(line: &[u8], at: u64) -> bool {
     for k in at {
-        if (line[k] != 32) && (line[k] != 9) {
+        if (line[k] != b' ') && (line[k] != b'\t') {
             return false;
         }
     }
@@ -633,7 +633,7 @@ pub fn highlight_line(line: &[u8], lang: Lang, bg: tui_term::Color, in_block: &m
         if i + 1 < n {
             nb = line[i + 1];
         }
-        if (c_like && (b == 47) && (nb == 47)) || (hash_comments && (b == 35) && ((i == 0) || (line[i - 1] == 32) || (line[i - 1] == 9))) || ((lang == .Sql) && (b == 45) && (nb == 45)) {
+        if (c_like && (b == b'/') && (nb == b'/')) || (hash_comments && (b == b'#') && ((i == 0) || (line[i - 1] == b' ') || (line[i - 1] == b'\t'))) || ((lang == .Sql) && (b == b'-') && (nb == b'-')) {
             h.add(line[i..n], tui_term::SYNTAX_COMMENT, tui_term::ATTR_ITALIC);
             return h.out;
         }
@@ -650,14 +650,14 @@ pub fn highlight_line(line: &[u8], lang: Lang, bg: tui_term::Color, in_block: &m
             continue;
         }
         // Attributes, decorators, preprocessor lines and shell variables.
-        if ((lang == .Rust) || (lang == .Grail)) && (b == 35) && ((nb == 91) || ((nb == 33) && (i + 2 < n) && (line[i + 2] == 91))) {
+        if ((lang == .Rust) || (lang == .Grail)) && (b == b'#') && ((nb == b'[') || ((nb == b'!') && (i + 2 < n) && (line[i + 2] == b'['))) {
             end := find_from(line, i, "]").map(|e| e + 1) ?? n;
             h.add(line[i..end], SYNTAX_MACRO, 0);
             i = end;
             first_word = false;
             continue;
         }
-        if (lang == .C) && (b == 35) && only_space_before(line, i) {
+        if (lang == .C) && (b == b'#') && only_space_before(line, i) {
             mut j := i + 1;
             while (j < n) && is_ident(line[j]) {
                 j += 1;
@@ -666,18 +666,18 @@ pub fn highlight_line(line: &[u8], lang: Lang, bg: tui_term::Color, in_block: &m
             i = j;
             continue;
         }
-        if ((lang == .Python) || (lang == .TypeScript) || (lang == .Grail) || (lang == .C)) && (b == 64) && (i + 1 < n) && is_ident(nb) {
+        if ((lang == .Python) || (lang == .TypeScript) || (lang == .Grail) || (lang == .C)) && (b == b'@') && (i + 1 < n) && is_ident(nb) {
             mut j := i + 1;
-            while (j < n) && (is_ident(line[j]) || (line[j] == 46)) {
+            while (j < n) && (is_ident(line[j]) || (line[j] == b'.')) {
                 j += 1;
             }
             h.add(line[i..j], SYNTAX_MACRO, 0);
             i = j;
             continue;
         }
-        if (lang == .Bash) && (b == 36) && (i + 1 < n) {
+        if (lang == .Bash) && (b == b'$') && (i + 1 < n) {
             mut j := i + 1;
-            if nb == 123 {
+            if nb == b'{' {
                 j = find_from(line, i, "}").map(|e| e + 1) ?? n;
             } else if is_ident(nb) {
                 while (j < n) && is_ident(line[j]) {
@@ -691,7 +691,7 @@ pub fn highlight_line(line: &[u8], lang: Lang, bg: tui_term::Color, in_block: &m
             first_word = false;
             continue;
         }
-        if (lang == .Css) && (b == 35) && (i + 1 < n) && is_hex(nb) && (find_from(line, i, "{").is_none()) {
+        if (lang == .Css) && (b == b'#') && (i + 1 < n) && is_hex(nb) && (find_from(line, i, "{").is_none()) {
             mut j := i + 1;
             while (j < n) && is_ident(line[j]) {
                 j += 1;
@@ -700,10 +700,10 @@ pub fn highlight_line(line: &[u8], lang: Lang, bg: tui_term::Color, in_block: &m
             i = j;
             continue;
         }
-        if (b == 34) || ((b == 39) && quote_ok(line, i, lang)) || ((b == 96) && ((lang == .TypeScript) || (lang == .Bash) || (lang == .Go))) {
+        if (b == b'"') || ((b == b'\'') && quote_ok(line, i, lang)) || ((b == b'`') && ((lang == .TypeScript) || (lang == .Bash) || (lang == .Go))) {
             mut j := i + 1;
             while (j < n) && (line[j] != b) {
-                if (line[j] == 92) && ((lang != .Bash) || (b == 34)) {
+                if (line[j] == b'\\') && ((lang != .Bash) || (b == b'"')) {
                     j += 1;
                 }
                 j += 1;
@@ -720,9 +720,9 @@ pub fn highlight_line(line: &[u8], lang: Lang, bg: tui_term::Color, in_block: &m
             first_word = false;
             continue;
         }
-        if (b >= 48) && (b <= 57) && ((i == 0) || !is_ident(line[i - 1])) {
+        if (b >= b'0') && (b <= b'9') && ((i == 0) || !is_ident(line[i - 1])) {
             mut j := i + 1;
-            while (j < n) && (is_ident(line[j]) || ((line[j] == 46) && (j + 1 < n) && (line[j + 1] >= 48) && (line[j + 1] <= 57))) {
+            while (j < n) && (is_ident(line[j]) || ((line[j] == b'.') && (j + 1 < n) && (line[j + 1] >= b'0') && (line[j + 1] <= b'9'))) {
                 j += 1;
             }
             h.add(line[i..j], tui_term::SYNTAX_NUMBER, 0);
@@ -730,9 +730,9 @@ pub fn highlight_line(line: &[u8], lang: Lang, bg: tui_term::Color, in_block: &m
             first_word = false;
             continue;
         }
-        if is_ident(b) || ((lang == .Css) && ((b == 45) || (b == 46)) && (i + 1 < n) && is_ident(nb) && ((i == 0) || !is_ident(line[i - 1]))) {
+        if is_ident(b) || ((lang == .Css) && ((b == b'-') || (b == b'.')) && (i + 1 < n) && is_ident(nb) && ((i == 0) || !is_ident(line[i - 1]))) {
             mut j := i + 1;
-            while (j < n) && (is_ident(line[j]) || (dash_idents && (line[j] == 45))) {
+            while (j < n) && (is_ident(line[j]) || (dash_idents && (line[j] == b'-'))) {
                 j += 1;
             }
             word := line[i..j];
@@ -741,7 +741,7 @@ pub fn highlight_line(line: &[u8], lang: Lang, bg: tui_term::Color, in_block: &m
             mut attrs: u16 = 0;
             mut end := j;
             if lang == .Html {
-                if in_tag && (i > 0) && ((line[i - 1] == 60) || (line[i - 1] == 47)) {
+                if in_tag && (i > 0) && ((line[i - 1] == b'<') || (line[i - 1] == b'/')) {
                     color = SYNTAX_TAG;
                 } else if in_tag {
                     color = tui_term::SYNTAX_NUMBER;
@@ -756,16 +756,16 @@ pub fn highlight_line(line: &[u8], lang: Lang, bg: tui_term::Color, in_block: &m
                 }
             } else if is_keyword(lang, word) {
                 color = tui_term::SYNTAX_KEYWORD;
-            } else if ((lang == .Rust) || (lang == .Grail)) && (j < n) && (line[j] == 33) && ((j + 1 >= n) || (line[j + 1] != 61)) {
+            } else if ((lang == .Rust) || (lang == .Grail)) && (j < n) && (line[j] == b'!') && ((j + 1 >= n) || (line[j + 1] != b'=')) {
                 color = SYNTAX_MACRO;
                 end = j + 1;
             } else if (lang == .Yaml) && (follow == 58) && (only_space_before(line, i) || line.trim_start().starts_with("- ")) {
                 color = SYNTAX_TAG;
             } else if (lang == .Toml) && (follow == 61) && only_space_before(line, i) {
                 color = SYNTAX_TAG;
-            } else if word_in(builtin_types(lang), word) || (typed && (b >= 65) && (b <= 90)) {
+            } else if word_in(builtin_types(lang), word) || (typed && (b >= b'A') && (b <= b'Z')) {
                 color = SYNTAX_TYPE;
-            } else if (j < n) && (line[j] == 40) {
+            } else if (j < n) && (line[j] == b'(') {
                 color = SYNTAX_FUNCTION;
             } else if (lang == .Bash) && first_word {
                 color = SYNTAX_FUNCTION;
@@ -776,14 +776,14 @@ pub fn highlight_line(line: &[u8], lang: Lang, bg: tui_term::Color, in_block: &m
             first_word = false;
             continue;
         }
-        if (lang == .Html) && (b == 60) {
+        if (lang == .Html) && (b == b'<') {
             in_tag = true;
-        } else if (lang == .Html) && (b == 62) {
+        } else if (lang == .Html) && (b == b'>') {
             in_tag = false;
         }
         if is_punct_char(b) {
             h.add(line[i..i + 1], SYNTAX_PUNCT, 0);
-            if (lang == .Bash) && ((b == 124) || (b == 59) || (b == 38)) {
+            if (lang == .Bash) && ((b == b'|') || (b == b';') || (b == b'&')) {
                 first_word = true;
             }
         } else {
@@ -841,20 +841,20 @@ fn markdown_syntax(line: &[u8], h: &mut Hl) {
     mut bold := false;
     while i < n {
         b := line[i];
-        if b == 96 {
+        if b == b'`' {
             if let Some(e) = find_from(line, i + 1, "`") {
                 h.add(line[i..e + 1], tui_term::SYNTAX_STRING, 0);
                 i = e + 1;
                 continue;
             }
         }
-        if (b == 42) && (i + 1 < n) && (line[i + 1] == 42) {
+        if (b == b'*') && (i + 1 < n) && (line[i + 1] == b'*') {
             bold = !bold;
             h.add(line[i..i + 2], SYNTAX_PUNCT, 0);
             i += 2;
             continue;
         }
-        if b == 91 {
+        if b == b'[' {
             if let Some(close) = find_from(line, i, "](") {
                 if let Some(end) = find_from(line, close, ")") {
                     h.add(line[i..close + 1], SYNTAX_FUNCTION, tui_term::ATTR_UNDERLINE);
@@ -883,7 +883,7 @@ fn quote_ok(line: &[u8], at: u64, lang: Lang) -> bool {
     }
     end := (at + 5).min(line.len());
     for k in at + 2..end {
-        if line[k] == 39 {
+        if line[k] == b'\'' {
             return true;
         }
     }
@@ -928,9 +928,9 @@ fn line_ranges(src: &[u8]) -> Range[] {
     mut start: u64 = 0;
     mut i: u64 = 0;
     while i <= src.len() {
-        if (i == src.len()) || (src[i] == 10) {
+        if (i == src.len()) || (src[i] == b'\n') {
             mut end := i;
-            if (end > start) && (src[end - 1] == 13) {
+            if (end > start) && (src[end - 1] == b'\r') {
                 end -= 1;
             }
             if (i < src.len()) || (start < src.len()) {
@@ -1047,7 +1047,7 @@ struct Hunk {
 
 fn parse_num(s: &[u8], at: &mut u64) -> u64 {
     mut v: u64 = 0;
-    while (at.* < s.len()) && (s[at.*] >= 48) && (s[at.*] <= 57) {
+    while (at.* < s.len()) && (s[at.*] >= b'0') && (s[at.*] <= b'9') {
         v = v * 10 + (s[at.*] - 48).u64();
         at.* += 1;
     }
@@ -1061,7 +1061,7 @@ fn parse_hunk(line: &[u8]) -> Hunk? {
     mut at: u64 = 4;
     old := parse_num(line, &mut at);
     mut old_n: u64 = 1;
-    if (at < line.len()) && (line[at] == 44) {
+    if (at < line.len()) && (line[at] == b',') {
         at += 1;
         old_n = parse_num(line, &mut at);
     }
@@ -1071,7 +1071,7 @@ fn parse_hunk(line: &[u8]) -> Hunk? {
     at += 2;
     new := parse_num(line, &mut at);
     mut new_n: u64 = 1;
-    if (at < line.len()) && (line[at] == 44) {
+    if (at < line.len()) && (line[at] == b',') {
         at += 1;
         new_n = parse_num(line, &mut at);
     }
@@ -1106,9 +1106,9 @@ fn file_header(l: &[u8]) -> u8[]? {
 fn extension_lang(path: &[u8]) -> Lang {
     mut dot := path.len();
     for i in path.len() {
-        if path[i] == 46 {
+        if path[i] == b'.' {
             dot = i;
-        } else if path[i] == 47 {
+        } else if path[i] == b'/' {
             dot = path.len();
         }
     }
@@ -1158,7 +1158,7 @@ pub fn render_diff(src: &[u8], width: u64, out: &mut StyledLine[]) {
             wrap_spans(&StyledSpan[span(l, muted)], width, &StyledSpan[], &StyledSpan[], tui_term::RESET, true, out);
             continue;
         }
-        if !in_hunk || (l.len() == 0) || (l[0] == 92) {
+        if !in_hunk || (l.len() == 0) || (l[0] == b'\\') {
             wrap_spans(&StyledSpan[span(l, muted)], width, &StyledSpan[], &StyledSpan[], tui_term::RESET, true, out);
             continue;
         }
@@ -1166,12 +1166,12 @@ pub fn render_diff(src: &[u8], width: u64, out: &mut StyledLine[]) {
         mut marker := span(" ", muted);
         mut old_col := spaces(w);
         mut new_col := spaces(w);
-        if l[0] == 43 {
+        if l[0] == b'+' {
             bg = tui_term::DIFF_ADDED_BG;
             marker = span("+", tui_term::Style { fg: tui_term::LIGHT_GREEN, bg: bg, attrs: tui_term::ATTR_BOLD });
             new_col = pad_num(new, w);
             new += 1;
-        } else if l[0] == 45 {
+        } else if l[0] == b'-' {
             bg = tui_term::DIFF_REMOVED_BG;
             marker = span("−", tui_term::Style { fg: tui_term::LIGHT_RED, bg: bg, attrs: tui_term::ATTR_BOLD });
             old_col = pad_num(old, w);
@@ -1187,7 +1187,7 @@ pub fn render_diff(src: &[u8], width: u64, out: &mut StyledLine[]) {
         mut cont := StyledSpan[];
         if has_hunks {
             mut g := old_col;
-            g.push(32);
+            g.push(b' ');
             g.append(&new_col);
             g.append(" │ ");
             first.push(span(&g, row_muted));
@@ -1255,7 +1255,7 @@ fn all_digits(s: &[u8]) -> bool {
         return false;
     }
     for b in s {
-        if (b < 48) || (b > 57) {
+        if (b < b'0') || (b > b'9') {
             return false;
         }
     }
@@ -1279,7 +1279,7 @@ fn hunk_starts(line: &[u8], old: &mut u64, new: &mut u64) -> bool {
     mut fields := u8[][];
     mut cur := u8[];
     for b in line {
-        if (b == 32) || (b == 9) {
+        if (b == b' ') || (b == b'\t') {
             if cur.len() != 0 {
                 fields.push(cur.replace(u8[]));
                 if fields.len() == 3 {
@@ -1418,7 +1418,7 @@ fn diff_fits_split_panes(src: &[u8], lines: &Range[], width: u64) -> bool {
         if l.starts_with("+++") || l.starts_with("---") || (l.len() == 0) {
             continue;
         }
-        if (l[0] == 43) || (l[0] == 45) || (l[0] == 32) {
+        if (l[0] == b'+') || (l[0] == b'-') || (l[0] == b' ') {
             if tui_term::text_width(l[1..l.len()]) > content {
                 return false;
             }
@@ -1630,7 +1630,7 @@ fn unified_diff_rows(src: &[u8], width: u64, lang0: Lang, compact: bool, out: &m
             marker_color = tui_term::DARK_GRAY;
         } else if show_numbers {
             prefix = diff_number(on, nw);
-            prefix.push(32);
+            prefix.push(b' ');
             prefix.append(&diff_number(nn2, nw));
             prefix.append(" │ ");
             cont = spaces(nw * 2 + 1);
@@ -1640,7 +1640,7 @@ fn unified_diff_rows(src: &[u8], width: u64, lang0: Lang, compact: bool, out: &m
         }
         if !(show_numbers && compact) {
             prefix.append(marker);
-            prefix.push(32);
+            prefix.push(b' ');
         }
         gutter_w := tui_term::text_width(&prefix);
         gutter := StyledSpan[span(&prefix, tui_term::Style { fg: marker_color, bg: bg, attrs: tui_term::ATTR_BOLD })];
@@ -1687,7 +1687,7 @@ fn split_pane(n: u64, marker: &[u8], text: &[u8], removed: bool, c: &mut SplitCt
     mut prefix := diff_number(n, c.nw);
     prefix.append(" │ ");
     prefix.append(marker);
-    prefix.push(32);
+    prefix.push(b' ');
     content_w := c.pane - c.pane.min(tui_term::text_width(&prefix));
     spans.push(span(&prefix, tui_term::Style { fg: color, bg: bg, attrs: tui_term::ATTR_BOLD }));
     mut src_spans := StyledSpan[];
@@ -1861,7 +1861,7 @@ struct JNode {
 }
 
 fn j_ws(s: &[u8], at: &mut u64) {
-    while (at.* < s.len()) && ((s[at.*] == 32) || (s[at.*] == 9) || (s[at.*] == 10) || (s[at.*] == 13)) {
+    while (at.* < s.len()) && ((s[at.*] == b' ') || (s[at.*] == b'\t') || (s[at.*] == b'\n') || (s[at.*] == b'\r')) {
         at.* += 1;
     }
 }
@@ -1874,7 +1874,7 @@ fn j_hex4(s: &[u8], at: u64) -> u32? {
     for k in 4 {
         b := s[at + k];
         mut d: u32 = 0;
-        if (b >= 48) && (b <= 57) {
+        if (b >= b'0') && (b <= b'9') {
             d = (b - 48).u32();
         } else if ((b | 32) >= 97) && ((b | 32) <= 102) {
             d = ((b | 32) - 87).u32();
@@ -1887,21 +1887,21 @@ fn j_hex4(s: &[u8], at: u64) -> u32? {
 }
 
 fn j_string(s: &[u8], at: &mut u64) -> u8[]? {
-    if (at.* >= s.len()) || (s[at.*] != 34) {
+    if (at.* >= s.len()) || (s[at.*] != b'"') {
         return None;
     }
     at.* += 1;
     mut out := u8[];
     while at.* < s.len() {
         b := s[at.*];
-        if b == 34 {
+        if b == b'"' {
             at.* += 1;
             return Some(out);
         }
-        if b < 32 {
+        if b < b' ' {
             return None;
         }
-        if b != 92 {
+        if b != b'\\' {
             out.push(b);
             at.* += 1;
             continue;
@@ -1911,24 +1911,24 @@ fn j_string(s: &[u8], at: &mut u64) -> u8[]? {
         }
         e := s[at.* + 1];
         at.* += 2;
-        if e == 110 {
-            out.push(10);
-        } else if e == 116 {
-            out.push(9);
-        } else if e == 114 {
-            out.push(13);
-        } else if e == 98 {
+        if e == b'n' {
+            out.push(b'\n');
+        } else if e == b't' {
+            out.push(b'\t');
+        } else if e == b'r' {
+            out.push(b'\r');
+        } else if e == b'b' {
             out.push(8);
-        } else if e == 102 {
+        } else if e == b'f' {
             out.push(12);
-        } else if (e == 34) || (e == 92) || (e == 47) {
+        } else if (e == b'"') || (e == b'\\') || (e == b'/') {
             out.push(e);
-        } else if e == 117 {
+        } else if e == b'u' {
             let Some(mut cp) = j_hex4(s, at.*) else {
                 return None;
             };
             at.* += 4;
-            if (cp >= 55296) && (cp < 56320) && (at.* + 6 <= s.len()) && (s[at.*] == 92) && (s[at.* + 1] == 117) {
+            if (cp >= 55296) && (cp < 56320) && (at.* + 6 <= s.len()) && (s[at.*] == b'\\') && (s[at.* + 1] == b'u') {
                 if let Some(lo) = j_hex4(s, at.* + 2) {
                     if (lo >= 56320) && (lo < 57344) {
                         cp = 65536 + ((cp - 55296) << 10) + (lo - 56320);
@@ -1953,8 +1953,8 @@ fn j_value(s: &[u8], at: &mut u64, depth: u64) -> JNode? {
         return None;
     }
     c := s[at.*];
-    if (c == 123) || (c == 91) {
-        obj := c == 123;
+    if (c == b'{') || (c == b'[') {
+        obj := c == b'{';
         at.* += 1;
         mut node := JNode { kind: J_ARR, text: u8[], keys: u8[][], items: JNode[] };
         if obj {
@@ -1973,7 +1973,7 @@ fn j_value(s: &[u8], at: &mut u64, depth: u64) -> JNode? {
                     return None;
                 };
                 j_ws(s, at);
-                if (at.* >= s.len()) || (s[at.*] != 58) {
+                if (at.* >= s.len()) || (s[at.*] != b':') {
                     return None;
                 }
                 at.* += 1;
@@ -1987,7 +1987,7 @@ fn j_value(s: &[u8], at: &mut u64, depth: u64) -> JNode? {
             if at.* >= s.len() {
                 return None;
             }
-            if s[at.*] == 44 {
+            if s[at.*] == b',' {
                 at.* += 1;
                 continue;
             }
@@ -1999,7 +1999,7 @@ fn j_value(s: &[u8], at: &mut u64, depth: u64) -> JNode? {
         }
         return None;
     }
-    if c == 34 {
+    if c == b'"' {
         let Some(t) = j_string(s, at) else {
             return None;
         };
@@ -2019,33 +2019,33 @@ fn j_value(s: &[u8], at: &mut u64, depth: u64) -> JNode? {
     }
     a := at.*;
     mut j := a;
-    if (j < s.len()) && (s[j] == 45) {
+    if (j < s.len()) && (s[j] == b'-') {
         j += 1;
     }
     d0 := j;
-    while (j < s.len()) && (s[j] >= 48) && (s[j] <= 57) {
+    while (j < s.len()) && (s[j] >= b'0') && (s[j] <= b'9') {
         j += 1;
     }
     if j == d0 {
         return None;
     }
-    if (j < s.len()) && (s[j] == 46) {
+    if (j < s.len()) && (s[j] == b'.') {
         j += 1;
         f0 := j;
-        while (j < s.len()) && (s[j] >= 48) && (s[j] <= 57) {
+        while (j < s.len()) && (s[j] >= b'0') && (s[j] <= b'9') {
             j += 1;
         }
         if j == f0 {
             return None;
         }
     }
-    if (j < s.len()) && ((s[j] == 101) || (s[j] == 69)) {
+    if (j < s.len()) && ((s[j] == b'e') || (s[j] == b'E')) {
         j += 1;
-        if (j < s.len()) && ((s[j] == 43) || (s[j] == 45)) {
+        if (j < s.len()) && ((s[j] == b'+') || (s[j] == b'-')) {
             j += 1;
         }
         e0 := j;
-        while (j < s.len()) && (s[j] >= 48) && (s[j] <= 57) {
+        while (j < s.len()) && (s[j] >= b'0') && (s[j] <= b'9') {
             j += 1;
         }
         if j == e0 {
@@ -2139,10 +2139,10 @@ fn json_entry(has_label: bool, label: &[u8], v: &JNode, indent: u64, width: u64,
         color = tui_term::DARK_GRAY;
     } else {
         for b in &v.text {
-            if b == 13 {
+            if b == b'\r' {
                 continue;
             }
-            if b == 9 {
+            if b == b'\t' {
                 text.append("    ");
             } else {
                 text.push(b);
@@ -2201,7 +2201,7 @@ pub fn bold_reasoning_thoughts(src: &[u8]) -> u8[][] {
     mut at: u64 = 0;
     n := src.len();
     while true {
-        while (at < n) && ((src[at] == 32) || (src[at] == 9) || (src[at] == 10) || (src[at] == 13)) {
+        while (at < n) && ((src[at] == b' ') || (src[at] == b'\t') || (src[at] == b'\n') || (src[at] == b'\r')) {
             at += 1;
         }
         if !src[at..n].starts_with("**") {
@@ -2233,7 +2233,7 @@ fn strip_bold_markers(s: &[u8]) -> u8[] {
     mut out := u8[];
     mut i: u64 = 0;
     while i < s.len() {
-        if (s[i] == 42) && (i + 1 < s.len()) && (s[i + 1] == 42) {
+        if (s[i] == b'*') && (i + 1 < s.len()) && (s[i + 1] == b'*') {
             i += 2;
             continue;
         }
@@ -2350,7 +2350,7 @@ impl ReasoningCache {
         }
         mut complete: u64 = 0;
         for k in src.len() {
-            if src[k] == 10 {
+            if src[k] == b'\n' {
                 complete = k + 1;
             }
         }
@@ -2435,7 +2435,7 @@ fn parsed_diagnostics(src: &[u8]) -> u8[][]? {
         } else {
             row.append("diagnostic");
         }
-        row.push(32);
+        row.push(b' ');
         mut line: u64 = 0;
         if let Some(l) = j_num_at(item, "range", "start", "line") {
             line = l + 1;
@@ -2445,7 +2445,7 @@ fn parsed_diagnostics(src: &[u8]) -> u8[][]? {
             col = c + 1;
         }
         tui_term::push_dec(&mut row, line);
-        row.push(58);
+        row.push(b':');
         tui_term::push_dec(&mut row, col);
         row.append("  ");
         mut message := u8[];
@@ -2458,8 +2458,8 @@ fn parsed_diagnostics(src: &[u8]) -> u8[][]? {
             message.append("language-server diagnostic");
         }
         for b in &message {
-            if b == 10 {
-                row.push(32);
+            if b == b'\n' {
+                row.push(b' ');
             } else {
                 row.push(b);
             }
@@ -2498,7 +2498,7 @@ pub fn diagnostic_lines(src: &[u8], width: u64) -> StyledLine[] {
         }
         mut g := u8[32];
         g.append(glyph);
-        g.push(32);
+        g.push(b' ');
         out.push(StyledLine { spans: StyledSpan[span(&g, tui_term::fg_attrs(color, tui_term::ATTR_BOLD)), span(&truncate_cells(raw, width - width.min(3)), tui_term::fg(color))], fill: tui_term::RESET });
     }
     out
@@ -2532,12 +2532,12 @@ fn table_cells(line: &[u8]) -> u8[][] {
     mut cur := u8[];
     mut i: u64 = 0;
     while i < t.len() {
-        if (t[i] == 92) && (i + 1 < t.len()) && (t[i + 1] == 124) {
-            cur.push(124);
+        if (t[i] == b'\\') && (i + 1 < t.len()) && (t[i + 1] == b'|') {
+            cur.push(b'|');
             i += 2;
             continue;
         }
-        if t[i] == 124 {
+        if t[i] == b'|' {
             out.push(cur.trim().copy());
             cur.clear();
         } else {
@@ -2559,12 +2559,12 @@ fn separator_aligns(line: &[u8]) -> Align[]? {
             return None;
         }
         for b in &c {
-            if (b != 45) && (b != 58) {
+            if (b != b'-') && (b != b':') {
                 return None;
             }
         }
-        left := c[0] == 58;
-        right := c[c.len() - 1] == 58;
+        left := c[0] == b':';
+        right := c[c.len() - 1] == b':';
         if left && right {
             out.push(.Center);
         } else if right {
@@ -2744,7 +2744,7 @@ impl Ctx {
 
 fn indent_of(l: &[u8]) -> u64 {
     mut i: u64 = 0;
-    while (i < l.len()) && (l[i] == 32) {
+    while (i < l.len()) && (l[i] == b' ') {
         i += 1;
     }
     i
@@ -2757,7 +2757,7 @@ fn is_blank(l: &[u8]) -> bool {
 // A fence (```` ``` ```` or `~~~`, three or more) and its length.
 fn fence_of(l: &[u8]) -> u64 {
     t := l[indent_of(l).min(3)..l.len()];
-    if (t.len() < 3) || ((t[0] != 96) && (t[0] != 126)) {
+    if (t.len() < 3) || ((t[0] != b'`') && (t[0] != b'~')) {
         return 0;
     }
     k := run_len(t, 0, t[0]);
@@ -2773,14 +2773,14 @@ fn is_rule(l: &[u8]) -> bool {
         return false;
     }
     c := t[0];
-    if (c != 45) && (c != 42) && (c != 95) {
+    if (c != b'-') && (c != b'*') && (c != b'_') {
         return false;
     }
     mut count: u64 = 0;
     for b in t {
         if b == c {
             count += 1;
-        } else if b != 32 {
+        } else if b != b' ' {
             return false;
         }
     }
@@ -2789,7 +2789,7 @@ fn is_rule(l: &[u8]) -> bool {
 
 fn heading_level(l: &[u8]) -> u64 {
     k := run_len(l, 0, 35);
-    if (k >= 1) && (k <= 6) && ((k == l.len()) || (l[k] == 32)) {
+    if (k >= 1) && (k <= 6) && ((k == l.len()) || (l[k] == b' ')) {
         return k;
     }
     0
@@ -2809,14 +2809,14 @@ fn list_item(l: &[u8]) -> Item? {
         return None;
     }
     c := l[ind];
-    if ((c == 45) || (c == 42) || (c == 43)) && (ind + 1 < l.len()) && (l[ind + 1] == 32) {
+    if ((c == b'-') || (c == b'*') || (c == b'+')) && (ind + 1 < l.len()) && (l[ind + 1] == b' ') {
         return Some(Item { indent: ind, content: ind + 2, number: 0, ordered: false });
     }
     mut j := ind;
-    while (j < l.len()) && (l[j] >= 48) && (l[j] <= 57) && (j - ind < 9) {
+    while (j < l.len()) && (l[j] >= b'0') && (l[j] <= b'9') && (j - ind < 9) {
         j += 1;
     }
-    if (j > ind) && (j + 1 < l.len()) && ((l[j] == 46) || (l[j] == 41)) && (l[j + 1] == 32) {
+    if (j > ind) && (j + 1 < l.len()) && ((l[j] == b'.') || (l[j] == b')')) && (l[j + 1] == b' ') {
         mut at := ind;
         num := parse_num(l, &mut at);
         return Some(Item { indent: ind, content: j + 2, number: num, ordered: true });
@@ -2827,10 +2827,10 @@ fn list_item(l: &[u8]) -> Item? {
 fn quote_depth(l: &[u8]) -> u64 {
     mut i := indent_of(l).min(3);
     mut depth: u64 = 0;
-    while (i < l.len()) && (l[i] == 62) {
+    while (i < l.len()) && (l[i] == b'>') {
         depth += 1;
         i += 1;
-        while (i < l.len()) && (l[i] == 32) {
+        while (i < l.len()) && (l[i] == b' ') {
             i += 1;
         }
     }
@@ -2839,9 +2839,9 @@ fn quote_depth(l: &[u8]) -> u64 {
 
 fn strip_quote(l: &[u8]) -> &[u8] {
     mut i := indent_of(l).min(3);
-    while (i < l.len()) && (l[i] == 62) {
+    while (i < l.len()) && (l[i] == b'>') {
         i += 1;
-        if (i < l.len()) && (l[i] == 32) {
+        if (i < l.len()) && (l[i] == b' ') {
             i += 1;
         }
     }
@@ -2860,9 +2860,9 @@ fn join_line(buf: &mut u8[], line: &[u8], keep_breaks: bool) {
             while buf.ends_with(" ") || buf.ends_with("\\") {
                 buf.pop();
             }
-            buf.push(10);
+            buf.push(b'\n');
         } else {
-            buf.push(32);
+            buf.push(b' ');
         }
     }
     buf.append(line.trim_start());
@@ -2894,7 +2894,7 @@ fn render_blocks(src: &[u8], ctx: &mut Ctx) {
             fc := l[indent_of(l)];
             info := l[indent_of(l) + fence..l.len()].trim();
             mut word_end: u64 = 0;
-            while (word_end < info.len()) && (info[word_end] != 32) {
+            while (word_end < info.len()) && (info[word_end] != b' ') {
                 word_end += 1;
             }
             mut name := info[0..word_end];
@@ -2911,7 +2911,7 @@ fn render_blocks(src: &[u8], ctx: &mut Ctx) {
                     break;
                 }
                 if body.len() != 0 || (j > i + 1) {
-                    body.push(10);
+                    body.push(b'\n');
                 }
                 body.append(bl);
                 j += 1;
@@ -2962,7 +2962,7 @@ fn render_blocks(src: &[u8], ctx: &mut Ctx) {
             }
             whole := l[level..l.len()].trim();
             mut end := whole.len();
-            while (end > 0) && (whole[end - 1] == 35) {
+            while (end > 0) && (whole[end - 1] == b'#') {
                 end -= 1;
             }
             text := whole[0..end];
@@ -3168,7 +3168,7 @@ impl MarkdownStream {
         mut at := self.stable_end;
         while at < s.len() {
             mut end := at;
-            while (end < s.len()) && (s[end] != 10) {
+            while (end < s.len()) && (s[end] != b'\n') {
                 end += 1;
             }
             if end == s.len() {

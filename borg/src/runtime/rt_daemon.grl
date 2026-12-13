@@ -245,10 +245,10 @@ fn base64_decoded_len(b64: &[u8]) -> u64 {
         return 0;
     }
     mut pad: u64 = 0;
-    if (n >= 1) && (b64[n - 1] == 61) {
+    if (n >= 1) && (b64[n - 1] == b'=') {
         pad += 1;
     }
-    if (n >= 2) && (b64[n - 2] == 61) {
+    if (n >= 2) && (b64[n - 2] == b'=') {
         pad += 1;
     }
     raw := (n / 4) * 3;
@@ -301,8 +301,8 @@ fn mkdir_p(path: &[u8]) -> bool {
 
 fn path_join(a: &[u8], b: &[u8]) -> u8[] {
     mut out := own(a);
-    if (out.len() > 0) && (out[out.len() - 1] != 47) {
-        out.push(47);
+    if (out.len() > 0) && (out[out.len() - 1] != b'/') {
+        out.push(b'/');
     }
     out.append(b);
     out
@@ -1786,7 +1786,7 @@ fn parse_endpoint(url: &[u8]) -> Endpoint? {
         port = 80;
     }
     mut end: u64 = 0;
-    while (end < rest.len()) && (rest[end] != 47) && (rest[end] != 63) {
+    while (end < rest.len()) && (rest[end] != b'/') && (rest[end] != b'?') {
         end += 1;
     }
     hostport := own(rest[..end]);
@@ -1802,7 +1802,7 @@ fn parse_endpoint(url: &[u8]) -> Endpoint? {
         }
     }
     mut addr := host.copy();
-    addr.push(58);
+    addr.push(b':');
     push_dec(&mut addr, port);
     Some(Endpoint { tls, host, port, addr })
 }
@@ -2548,7 +2548,7 @@ fn reset_cch_placeholder(buf: &mut u8[]) {
                 break;
             }
         }
-        if m && (buf[i + tag.len() + 5] == 59) {
+        if m && (buf[i + tag.len() + 5] == b';') {
             for k in 5 {
                 buf[i + tag.len() + k] = 48;
             }
@@ -2565,7 +2565,7 @@ fn parse_u64_opt(s: &[u8]) -> u64? {
     }
     mut n: u64 = 0;
     for b in t {
-        if (b < 48) || (b > 57) {
+        if (b < b'0') || (b > b'9') {
             return None;
         }
         n = n * 10 + (b - 48).u64();
@@ -3587,7 +3587,7 @@ impl Daemon {
         self.listen_fd = fd.val;
         self.pid_path = path_join(&dir, b"borgd.pid");
         mut pid := dec(self_pid()).bytes().copy();
-        pid.push(10);
+        pid.push(b'\n');
         write_mode(&self.pid_path, &pid, MODE_PUBLIC);
         ()
     }
@@ -3644,7 +3644,7 @@ impl Daemon {
         self.relay.addr = ep.addr.copy();
         self.relay.sni = ep.host.copy();
         mut auth := ep.host.copy();
-        auth.push(58);
+        auth.push(b':');
         push_dec(&mut auth, ep.port);
         self.relay.authority = auth;
         if ep.tls {
@@ -3723,7 +3723,7 @@ impl Daemon {
         ticket := self.current_ticket();
         mut msg := own(b"ticket ");
         if ticket.len() == 0 {
-            msg.push(45);
+            msg.push(b'-');
         } else {
             msg.append(&ticket);
         }
@@ -4496,7 +4496,7 @@ impl Daemon {
         self.conns[i].rx.append(data);
         if !self.conns[i].decided {
             rx := self.conns[i].rx.copy();
-            if rx[0] == 123 {
+            if rx[0] == b'{' {
                 if (rx.len() < 4) && !contains(&rx, b"\n") {
                     return;
                 }
@@ -6357,16 +6357,16 @@ impl Daemon {
     }
 
     fn detect_mime(bytes: &[u8]) -> string {
-        if (bytes.len() >= 8) && (bytes[0] == 137) && (bytes[1] == 80) && (bytes[2] == 78) && (bytes[3] == 71) {
+        if (bytes.len() >= 8) && (bytes[0] == 137) && (bytes[1] == b'P') && (bytes[2] == b'N') && (bytes[3] == b'G') {
             return "image/png".to_string();
         }
         if (bytes.len() >= 3) && (bytes[0] == 255) && (bytes[1] == 216) && (bytes[2] == 255) {
             return "image/jpeg".to_string();
         }
-        if (bytes.len() >= 4) && (bytes[0] == 71) && (bytes[1] == 73) && (bytes[2] == 70) && (bytes[3] == 56) {
+        if (bytes.len() >= 4) && (bytes[0] == b'G') && (bytes[1] == b'I') && (bytes[2] == b'F') && (bytes[3] == b'8') {
             return "image/gif".to_string();
         }
-        if (bytes.len() >= 12) && (bytes[0] == 82) && (bytes[1] == 73) && (bytes[2] == 70) && (bytes[3] == 70) && (bytes[8] == 87) && (bytes[9] == 69) && (bytes[10] == 66) && (bytes[11] == 80) {
+        if (bytes.len() >= 12) && (bytes[0] == b'R') && (bytes[1] == b'I') && (bytes[2] == b'F') && (bytes[3] == b'F') && (bytes[8] == b'W') && (bytes[9] == b'E') && (bytes[10] == b'B') && (bytes[11] == b'P') {
             return "image/webp".to_string();
         }
         "image/png".to_string()
@@ -8311,7 +8311,7 @@ impl Daemon {
     fn note_visible_text(&mut self, si: u64, text: &[u8]) {
         mut non_ws: u64 = 0;
         for b in text {
-            if b > 32 {
+            if b > b' ' {
                 non_ws += 1;
             }
         }
@@ -8940,7 +8940,7 @@ impl Daemon {
         s := spec.trim();
         mut at := s.len();
         for k, b in &s {
-            if b == 64 {
+            if b == b'@' {
                 at = k;
             }
         }
@@ -12222,7 +12222,7 @@ impl Daemon {
         mut tail := name;
         mut k: u64 = 0;
         while k + 1 < name.len() {
-            if (name[k] == 95) && (name[k + 1] == 95) {
+            if (name[k] == b'_') && (name[k + 1] == b'_') {
                 tail = name[k + 2..];
             }
             k += 1;
@@ -12691,7 +12691,7 @@ impl Daemon {
                 pb := a.path.bytes();
                 mut last := pb;
                 for k in pb.len() {
-                    if pb[k] == 47 {
+                    if pb[k] == b'/' {
                         last = pb[k + 1..];
                     }
                 }
@@ -12921,7 +12921,7 @@ impl Daemon {
         // Support `model@effort` shorthand in `model`.
         mut at_pos := mdl.len();
         for k, b in &mdl {
-            if b == 64 { at_pos = k; }
+            if b == b'@' { at_pos = k; }
         }
         if !is_scout && (at_pos < mdl.len()) {
             if eff.len() == 0 {
@@ -13075,7 +13075,7 @@ impl Daemon {
         spd := own(speed_in.trim().to_lower());
         mut at_pos := mdl.len();
         for k, b in &mdl {
-            if b == 64 { at_pos = k; }
+            if b == b'@' { at_pos = k; }
         }
         if at_pos < mdl.len() {
             if eff.len() == 0 {
@@ -15385,7 +15385,7 @@ impl Daemon {
         body := json::to_text(&jobj(json::Member[jm("platform", jstr(platform.bytes())), jm("token", jstr(&self.devices[dk].push_token)), jm("device", jstr(&net_tunnel::hex(&self.devices[dk].device_id))), jm("borg_wake", jstr(blob))]));
         hs := net_http::Header[net_tunnel::dpop_header(&self.dpop(wall_ms())), net_http::Header::new(b"Content-Type", b"application/json")];
         mut authority := ep.host.copy();
-        authority.push(58);
+        authority.push(b':');
         push_dec(&mut authority, ep.port);
         req := net_http::write_request(b"POST", b"/push/wake", &authority, &hs, body.bytes()) ?? return;
         mut pe := net_push::endpoint(&ep.host, ep.port);
@@ -15479,7 +15479,7 @@ impl Daemon {
 
     fn send_json_line_to_peer(&mut self, peer_id: u64, line: &[u8]) {
         mut buf := line.copy();
-        buf.push(10);
+        buf.push(b'\n');
         for k in self.conns.len() {
             if (self.conns[k].id == peer_id) && !self.conns[k].closed && self.conns[k].json {
                 self.conns[k].conn.send(&buf);
@@ -15782,7 +15782,7 @@ impl Daemon {
         loop {
             mut nl: u64? = None;
             for k, c in &self.conns[i].rx {
-                if c == 10 {
+                if c == b'\n' {
                     nl = Some(k);
                     break;
                 }
@@ -19296,10 +19296,10 @@ fn valid_antigravity_email(raw: &[u8]) -> string {
     mut at_count: u64 = 0;
     mut at_pos: u64 = 0;
     for k, b in &t {
-        if (b <= 32) || (b == 127) {
+        if (b <= b' ') || (b == 127) {
             return "".to_string();
         }
-        if b == 64 {
+        if b == b'@' {
             at_count += 1;
             at_pos = k;
         }
@@ -19880,14 +19880,14 @@ fn rel_display_path(cwd: &[u8], raw: &[u8]) -> string {
     }
     c0 := cwd.trim();
     mut clen := c0.len();
-    while (clen > 1) && (c0[clen - 1] == 47) {
+    while (clen > 1) && (c0[clen - 1] == b'/') {
         clen -= 1;
     }
     c := c0[0..clen];
     if (c.len() > 0) && (p == c) {
         return ".".to_string();
     }
-    if (c.len() > 0) && (p.len() > c.len()) && p.starts_with(c) && (p[c.len()] == 47) {
+    if (c.len() > 0) && (p.len() > c.len()) && p.starts_with(c) && (p[c.len()] == b'/') {
         p = p[c.len() + 1..p.len()];
     }
     p.text()
@@ -19948,7 +19948,7 @@ fn parse_dec_at(b: &[u8], start: u64) -> (u64, u64) {
     mut digits: u64 = 0;
     while i < b.len() {
         c := b[i];
-        if (c >= 48) && (c <= 57) {
+        if (c >= b'0') && (c <= b'9') {
             val = val.wrap_mul(10).wrap_add((c - 48).u64());
             digits += 1;
             i += 1;
@@ -19967,7 +19967,7 @@ fn parse_read_range_from_text(text: &[u8]) -> (u64?, u64?) {
             mut j := pos + 14 + da;
             if (j + 4 <= text.len()) && (text[j..j + 4] == b" to ") {
                 j += 4;
-            } else if (j < text.len()) && (text[j] == 45) {
+            } else if (j < text.len()) && (text[j] == b'-') {
                 j += 1;
             } else {
                 return (Some(a), None);
@@ -19985,9 +19985,9 @@ fn parse_read_range_from_text(text: &[u8]) -> (u64?, u64?) {
     mut numbered: u64 = 0;
     for raw in text.lines() {
         mut i: u64 = 0;
-        while (i < raw.len()) && (raw[i] == 32) { i += 1; }
+        while (i < raw.len()) && (raw[i] == b' ') { i += 1; }
         (num, d) := parse_dec_at(raw, i);
-        if (d > 0) && (num > 0) && (i + d < raw.len()) && ((raw[i + d] == 58) || (raw[i + d] == 124)) {
+        if (d > 0) && (num > 0) && (i + d < raw.len()) && ((raw[i + d] == b':') || (raw[i + d] == b'|')) {
             if first_n.is_none() {
                 first_n = Some(num);
             }
@@ -20023,11 +20023,11 @@ fn count_text_lines(s: &[u8]) -> u64 {
     }
     mut n: u64 = 0;
     for b in s {
-        if b == 10 {
+        if b == b'\n' {
             n += 1;
         }
     }
-    if s[s.len() - 1] != 10 {
+    if s[s.len() - 1] != b'\n' {
         n += 1;
     }
     n
@@ -20276,7 +20276,7 @@ fn unwrap_shell_cmd(cmd: &[u8]) -> string {
     } else if s.starts_with(b"sh -c ") {
         s = s[6..s.len()].trim();
     }
-    if (s.len() >= 2) && (((s[0] == 39) && (s[s.len() - 1] == 39)) || ((s[0] == 34) && (s[s.len() - 1] == 34))) {
+    if (s.len() >= 2) && (((s[0] == b'\'') && (s[s.len() - 1] == b'\'')) || ((s[0] == b'"') && (s[s.len() - 1] == b'"'))) {
         s = s[1..s.len() - 1].trim();
     }
     if s.starts_with(b"cd ") {
@@ -20305,7 +20305,7 @@ fn parse_test_counts(text: &[u8]) -> (u64, u64) {
     mut i: u64 = 0;
     while i < text.len() {
         c := text[i];
-        if (c >= 48) && (c <= 57) && ((i == 0) || (text[i - 1] < 48) || (text[i - 1] > 57)) {
+        if (c >= b'0') && (c <= b'9') && ((i == 0) || (text[i - 1] < b'0') || (text[i - 1] > b'9')) {
             (num, d) := parse_dec_at(text, i);
             j := i + d;
             if (j + 7 <= text.len()) && (text[j..j + 7] == b" passed") {
@@ -20343,7 +20343,7 @@ fn shell_outcome(cmd: &[u8], stdout: &[u8], stderr: &[u8], exit_code: i32?, time
     }
     mut combined := u8[];
     combined.append(stdout);
-    combined.push(10);
+    combined.push(b'\n');
     combined.append(stderr);
     (passed, failed) := parse_test_counts(&combined);
     if failed > 0 {
@@ -21174,12 +21174,12 @@ fn resolve_path(cwd: &[u8], path: &[u8]) -> u8[] {
 
 fn basename(path: &[u8]) -> u8[] {
     mut end := path.len();
-    while (end > 1) && (path[end - 1] == 47) {
+    while (end > 1) && (path[end - 1] == b'/') {
         end -= 1;
     }
     mut start: u64 = 0;
     for k in end {
-        if path[k] == 47 {
+        if path[k] == b'/' {
             start = k + 1;
         }
     }
@@ -21205,11 +21205,11 @@ fn is_valid_executable_header(data: &[u8]) -> bool {
         return false;
     }
     // ELF binary (`ELF`)
-    if (data[0] == 127) && (data[1] == 69) && (data[2] == 76) && (data[3] == 70) {
+    if (data[0] == 127) && (data[1] == b'E') && (data[2] == b'L') && (data[3] == b'F') {
         return true;
     }
     // Wrapper script (`#!`)
-    if (data[0] == 35) && (data[1] == 33) {
+    if (data[0] == b'#') && (data[1] == b'!') {
         return true;
     }
     // Mach-O 64-bit / universal (`0xcffaedfe`, `0xfeedfacf`, `0xcafebabe`)
@@ -21255,7 +21255,7 @@ pub fn infer_builtin_provider(model: &[u8]) -> string {
     }
     mut slash: u64 = 0;
     for k, b in &m {
-        if b == 47 {
+        if b == b'/' {
             slash = k;
             break;
         }
@@ -21321,7 +21321,7 @@ fn infer_provider_with_custom(customs: &borg_config::CustomProvider[], model: &[
     }
     for cp in customs {
         id := cp.id.bytes();
-        if (id.len() > 0) && trimmed.starts_with(id) && (trimmed.len() > id.len()) && (trimmed[id.len()] == 47) {
+        if (id.len() > 0) && trimmed.starts_with(id) && (trimmed.len() > id.len()) && (trimmed[id.len()] == b'/') {
             return cp.id.bytes().text();
         }
         for cm in &cp.models {

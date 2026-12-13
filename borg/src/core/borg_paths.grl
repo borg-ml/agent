@@ -14,7 +14,7 @@ pub fn slash(path: u8[]) -> u8[] {
     mut out := path;
     if windows() {
         for i in out.len() {
-            if out[i] == 92 { out[i] = 47; }
+            if out[i] == b'\\' { out[i] = 47; }
         }
     }
     out
@@ -23,9 +23,9 @@ pub fn slash(path: u8[]) -> u8[] {
 pub fn dir_of(path: &[u8]) -> u8[] {
     p := slash(path.copy());
     mut i := p.len();
-    while (i > 0) && (p[i - 1] != 47) { i -= 1; }
+    while (i > 0) && (p[i - 1] != b'/') { i -= 1; }
     if i == 0 { return b".".copy(); }
-    if (i == 1) || (windows() && (i == 3) && (p[1] == 58)) {
+    if (i == 1) || (windows() && (i == 3) && (p[1] == b':')) {
         return p[..i].copy();
     }
     p[..i - 1].copy()

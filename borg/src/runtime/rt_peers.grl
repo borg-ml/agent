@@ -146,23 +146,23 @@ pub fn parse_remote_toml(doc: &borg_config::Toml) -> RemoteConfig {
 fn systemd_quote(s: &[u8]) -> u8[] {
     mut out := u8[34];
     for c in s {
-        if (c == 34) || (c == 92) {
-            out.push(92);
+        if (c == b'"') || (c == b'\\') {
+            out.push(b'\\');
         }
         out.push(c);
     }
-    out.push(34);
+    out.push(b'"');
     out
 }
 
 fn xml_escape(s: &[u8]) -> u8[] {
     mut out := u8[];
     for c in s {
-        if c == 38 {
+        if c == b'&' {
             out.append(b"&amp;");
-        } else if c == 60 {
+        } else if c == b'<' {
             out.append(b"&lt;");
-        } else if c == 62 {
+        } else if c == b'>' {
             out.append(b"&gt;");
         } else {
             out.push(c);
@@ -299,7 +299,7 @@ fn field_u64(v: &json::Value, key: &[u8]) -> u64? {
 }
 
 fn is_hex_lower(c: u8) -> bool {
-    ((c >= 48) && (c <= 57)) || ((c >= 97) && (c <= 102))
+    ((c >= b'0') && (c <= b'9')) || ((c >= b'a') && (c <= b'f'))
 }
 
 // Canonical lowercase `8-4-4-4-12` UUID text.
@@ -309,7 +309,7 @@ fn is_uuid_text(s: &[u8]) -> bool {
     }
     for i, c in s {
         dash := (i == 8) || (i == 13) || (i == 18) || (i == 23);
-        if dash != (c == 45) {
+        if dash != (c == b'-') {
             return false;
         }
         if !dash && !is_hex_lower(c) {
@@ -336,7 +336,7 @@ fn uuid_text(raw: &[u8]) -> string {
     mut out := u8[];
     for i, c in &h {
         if (i == 8) || (i == 12) || (i == 16) || (i == 20) {
-            out.push(45);
+            out.push(b'-');
         }
         out.push(c);
     }
@@ -1394,7 +1394,7 @@ fn parse_endpoint(url: &[u8]) -> Endpoint? {
     }
     mut end := rest.len();
     for k in rest.len() {
-        if rest[k] == 47 {
+        if rest[k] == b'/' {
             end = k;
             break;
         }
@@ -1971,7 +1971,7 @@ impl PeerManager {
         if let Some(parts) = net_tunnel::split_host_port(ep.addr[..]) {
             (h, port) := parts;
             authority = h;
-            authority.push(58);
+            authority.push(b':');
             authority.append(port[..]);
         }
         match net_tunnel::TunnelLink::ws_client(conn, t, authority[..], path[..], &extra) {

@@ -271,10 +271,10 @@ fn since(now: u64, then: u64) -> u64 {
 fn trim_ows(s: &[u8]) -> &[u8] {
     mut lo: u64 = 0;
     mut hi := s.len();
-    while (lo < hi) && ((s[lo] == 32) || (s[lo] == 9)) {
+    while (lo < hi) && ((s[lo] == b' ') || (s[lo] == b'\t')) {
         lo += 1;
     }
-    while (hi > lo) && ((s[hi - 1] == 32) || (s[hi - 1] == 9)) {
+    while (hi > lo) && ((s[hi - 1] == b' ') || (s[hi - 1] == b'\t')) {
         hi -= 1;
     }
     s[lo..hi]
@@ -282,7 +282,7 @@ fn trim_ows(s: &[u8]) -> &[u8] {
 
 fn query_param<a>(query: &a [u8], key: &[u8]) -> (&a [u8])? {
     for part in query.split_byte(38) {
-        if (part.len() > key.len()) && (part[..key.len()] == key) && (part[key.len()] == 61) {
+        if (part.len() > key.len()) && (part[..key.len()] == key) && (part[key.len()] == b'=') {
             return Some(part[key.len() + 1..]);
         }
     }
@@ -590,7 +590,7 @@ impl RelayServer {
         target := self.conns[i].http.head.target.copy();
         mut cut := target.len();
         for k in target.len() {
-            if target[k] == 63 {
+            if target[k] == b'?' {
                 cut = k;
                 break;
             }
@@ -786,7 +786,7 @@ impl RelayServer {
         self.conns[i].device_id = device.copy();
         mut open := net_tunnel::own(b"open ");
         net_tunnel::push_dec(&mut open, chan);
-        open.push(32);
+        open.push(b' ');
         if paired {
             open.append(net_tunnel::hex(device[..])[..]);
         } else {

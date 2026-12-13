@@ -183,16 +183,16 @@ fn sha256_bytes(data: &[u8]) -> u8[] {
 }
 
 fn detect_image_mime(data: &[u8]) -> &'static str {
-    if (data.len() >= 8) && (data[0] == 137) && (data[1] == 80) && (data[2] == 78) && (data[3] == 71) {
+    if (data.len() >= 8) && (data[0] == 137) && (data[1] == b'P') && (data[2] == b'N') && (data[3] == b'G') {
         return "image/png";
     }
     if (data.len() >= 3) && (data[0] == 255) && (data[1] == 216) && (data[2] == 255) {
         return "image/jpeg";
     }
-    if (data.len() >= 4) && (data[0] == 71) && (data[1] == 73) && (data[2] == 70) && (data[3] == 56) {
+    if (data.len() >= 4) && (data[0] == b'G') && (data[1] == b'I') && (data[2] == b'F') && (data[3] == b'8') {
         return "image/gif";
     }
-    if (data.len() >= 12) && (data[0] == 82) && (data[1] == 73) && (data[2] == 70) && (data[3] == 70) && (data[8] == 87) && (data[9] == 69) && (data[10] == 66) && (data[11] == 80) {
+    if (data.len() >= 12) && (data[0] == b'R') && (data[1] == b'I') && (data[2] == b'F') && (data[3] == b'F') && (data[8] == b'W') && (data[9] == b'E') && (data[10] == b'B') && (data[11] == b'P') {
         return "image/webp";
     }
     "image/png"
@@ -388,7 +388,7 @@ fn parse_plan(payload: &[u8]) -> tui_widgets::PlanEntry[] {
         if l.starts_with("- ") {
             l = l[2..l.len()];
         }
-        if (l.len() < 3) || (l[0] != 91) || (l[2] != 93) {
+        if (l.len() < 3) || (l[0] != b'[') || (l[2] != b']') {
             if l.len() != 0 {
                 out.push(tui_widgets::PlanEntry { text: l.copy(), status: tui_render::PLAN_PENDING });
             }
@@ -582,7 +582,7 @@ fn item_from_block<a>(rb: &borg_proto::RenderBlock<a>, block_id: u64, at_ms: u64
             t.append(e.extension_id_bytes());
             t.append(" · ");
             t.append(e.widget_type_bytes());
-            t.push(93);
+            t.push(b']');
             it.text = t;
         }
     } else if w == borg_proto::RENDER_BLOCK_WHICH_SYSTEM_NOTICE {
@@ -1203,7 +1203,7 @@ pub fn pairing_card(uri: &[u8]) -> u8[] {
             d := tui_term::decode_utf8(&row, i);
             n := d.len.max(1);
             if d.cp == 9608 {
-                out.push(32);
+                out.push(b' ');
             } else if d.cp == 32 {
                 out.append("█");
             } else if d.cp == 9600 {
@@ -1215,7 +1215,7 @@ pub fn pairing_card(uri: &[u8]) -> u8[] {
             }
             i += n;
         }
-        out.push(10);
+        out.push(b'\n');
     }
     out.append(uri);
     out
@@ -1229,9 +1229,9 @@ fn usage_line(out: &mut u8[], width: u64, label: &[u8], value: &[u8]) {
     out.append(label);
     w := tui_term::text_width(label);
     for _ in width.max(w) - w {
-        out.push(32);
+        out.push(b' ');
     }
-    out.push(32);
+    out.push(b' ');
     out.append(value);
 }
 
@@ -1372,7 +1372,7 @@ fn usage_card(r: &json::Value, view: &tui_settings::LaneView, now_ms: u64, offse
     if opt_bool(r, "unsupported") ?? false {
         mut t := "Account limits are not exposed by ".bytes().copy();
         t.append(&label);
-        t.push(46);
+        t.push(b'.');
         usage_line(&mut out, 16, "Unavailable", &t);
     } else {
         plan := text_of(r, "plan");
@@ -1986,7 +1986,7 @@ fn last_nonempty_line(text: &[u8]) -> u8[] {
     mut last := u8[];
     mut start: u64 = 0;
     for i in text.len() + 1 {
-        if (i == text.len()) || (text[i] == 10) || (text[i] == 13) {
+        if (i == text.len()) || (text[i] == b'\n') || (text[i] == b'\r') {
             if i > start {
                 trimmed := text[start..i].trim();
                 if trimmed.len() != 0 {
@@ -2003,7 +2003,7 @@ fn fallback_commit_subject(names_out: &[u8]) -> u8[] {
     mut files := u8[][];
     mut start: u64 = 0;
     for i in names_out.len() + 1 {
-        if (i == names_out.len()) || (names_out[i] == 10) || (names_out[i] == 13) {
+        if (i == names_out.len()) || (names_out[i] == b'\n') || (names_out[i] == b'\r') {
             if i > start {
                 t := names_out[start..i].trim();
                 if t.len() != 0 {
@@ -2042,12 +2042,12 @@ fn format_tok_compact(n: u64) -> u8[] {
     mut out := u8[];
     if n >= 1000000 {
         tui_term::push_dec(&mut out, n / 1000000);
-        out.push(46);
+        out.push(b'.');
         tui_term::push_dec(&mut out, (n % 1000000) / 100000);
-        out.push(77);
+        out.push(b'M');
     } else if n >= 1000 {
         tui_term::push_dec(&mut out, n / 1000);
-        out.push(107);
+        out.push(b'k');
     } else {
         tui_term::push_dec(&mut out, n);
     }
@@ -2658,12 +2658,12 @@ impl AppController {
     // Splits `@<agent> <rest>` only when `<agent>` resolves to a live team member.
     fn split_agent_target(&self, arg: &[u8]) -> (u8[], u8[]) {
         trimmed := arg.trim();
-        if (trimmed.len() < 2) || (trimmed[0] != 64) {
+        if (trimmed.len() < 2) || (trimmed[0] != b'@') {
             return (u8[], trimmed.copy());
         }
         mut sp := trimmed.len();
         for k in 1..trimmed.len() {
-            if (trimmed[k] == 32) || (trimmed[k] == 9) {
+            if (trimmed[k] == b' ') || (trimmed[k] == b'\t') {
                 sp = k;
                 break;
             }
@@ -4832,7 +4832,7 @@ impl AppController {
             self.state.composer_sel.clear();
             if tui_chrome::slash_command_needs_argument(&id) {
                 mut t := id.copy();
-                t.push(32);
+                t.push(b' ');
                 self.state.type_text(&t);
                 self.edited(.Discrete);
             } else {
@@ -4853,7 +4853,7 @@ impl AppController {
         if kind == .CommandPalette {
             if tui_chrome::slash_command_needs_argument(&id) {
                 mut t := id.copy();
-                t.push(32);
+                t.push(b' ');
                 self.state.composer.clear();
                 self.state.type_text(&t);
                 self.edited(.Discrete);
@@ -4990,7 +4990,7 @@ impl AppController {
         self.state.composer.delete_range(start, c);
         mut t := "@".bytes().copy();
         t.append(path);
-        t.push(32);
+        t.push(b' ');
         self.state.type_text(&t);
         self.edited(.Discrete);
     }
@@ -5122,9 +5122,9 @@ impl AppController {
         mut norm := u8[];
         mut pi: u64 = 0;
         while pi < data.len() {
-            if data[pi] == 13 {
-                norm.push(10);
-                if (pi + 1 < data.len()) && (data[pi + 1] == 10) {
+            if data[pi] == b'\r' {
+                norm.push(b'\n');
+                if (pi + 1 < data.len()) && (data[pi + 1] == b'\n') {
                     pi += 2;
                 } else {
                     pi += 1;
@@ -5469,7 +5469,7 @@ impl AppController {
                     };
                     if id.len() != 0 {
                         if tui_chrome::slash_command_needs_argument(&id) {
-                            id.push(32);
+                            id.push(b' ');
                         }
                         self.state.composer.clear();
                         self.state.type_text(&id);
@@ -6317,11 +6317,11 @@ impl AppController {
             msg.append(": ");
             msg.append(&mdl);
             if eff.len() != 0 {
-                msg.push(32);
+                msg.push(b' ');
                 msg.append(&eff);
             }
             if (spd.len() != 0) && (spd != "standard") {
-                msg.push(32);
+                msg.push(b' ');
                 msg.append(&spd);
             }
             self.notice(&msg, false);
@@ -6516,7 +6516,7 @@ impl AppController {
                             line.append(" none");
                         }
                         for x in items {
-                            line.push(32);
+                            line.push(b' ');
                             line.append(&text_of(x, "id"));
                             if opt_bool(x, "active") ?? false {
                                 line.append(" ✓ ");
@@ -6543,7 +6543,7 @@ impl AppController {
             },
             None => {}
         }
-        line.push(32);
+        line.push(b' ');
         tui_term::push_dec(&mut line, skills);
         line.append(" skills");
         self.notice(&line, false);
@@ -7403,7 +7403,7 @@ impl AppController {
                                     line.append(" ✗");
                                     err := text_of(srv, "error");
                                     if err.len() != 0 {
-                                        line.push(32);
+                                        line.push(b' ');
                                         line.append(&err);
                                     }
                                 }
@@ -8917,16 +8917,16 @@ impl AppController {
                 need := slot.rows.u64();
                 while (pos < esc.len()) && (drawn < need) {
                     mut end := pos;
-                    while (end < esc.len()) && (esc[end] != 10) {
+                    while (end < esc.len()) && (esc[end] != b'\n') {
                         end += 1;
                     }
                     if src_row >= skip {
                         if end > pos {
                             out.append("\x1b[");
                             tui_term::push_dec(out, slot.y.u64() + drawn + 1);
-                            out.push(59);
+                            out.push(b';');
                             tui_term::push_dec(out, slot.x.u64() + 1);
-                            out.push(72);
+                            out.push(b'H');
                             out.append(&esc[pos..end]);
                         }
                         drawn += 1;
@@ -8937,9 +8937,9 @@ impl AppController {
             } else if (slot.skip_rows == 0) && (slot.rows == slot.full_rows) {
                 out.append("\x1b[");
                 tui_term::push_dec(out, slot.y.u64() + 1);
-                out.push(59);
+                out.push(b';');
                 tui_term::push_dec(out, slot.x.u64() + 1);
-                out.push(72);
+                out.push(b'H');
                 out.append(&self.img_cache[ci].esc);
             } else {
                 continue;
@@ -10339,7 +10339,7 @@ fn sub(a: u64, b: u64) -> u64 {
 }
 
 fn is_space(b: u8) -> bool {
-    (b == 32) || (b == 9) || (b == 10) || (b == 13)
+    (b == b' ') || (b == b'\t') || (b == b'\n') || (b == b'\r')
 }
 
 // Display column -> byte offset in a line of text.
@@ -10372,7 +10372,7 @@ fn mention_start(text: &[u8], cursor: u64) -> u64 {
 // The query of an `@mention` being typed at `cursor`, if the word there is one.
 fn mention_query(text: &[u8], cursor: u64) -> u8[]? {
     start := mention_start(text, cursor);
-    if (start < cursor) && (text[start] == 64) {
+    if (start < cursor) && (text[start] == b'@') {
         return Some(text[start + 1..cursor].copy());
     }
     None
@@ -10380,7 +10380,7 @@ fn mention_query(text: &[u8], cursor: u64) -> u8[]? {
 
 fn line_start(text: &[u8], at: u64) -> u64 {
     mut i := at.min(text.len());
-    while (i > 0) && (text[i - 1] != 10) {
+    while (i > 0) && (text[i - 1] != b'\n') {
         i -= 1;
     }
     i
@@ -10388,7 +10388,7 @@ fn line_start(text: &[u8], at: u64) -> u64 {
 
 fn line_end(text: &[u8], at: u64) -> u64 {
     mut i := at.min(text.len());
-    while (i < text.len()) && (text[i] != 10) {
+    while (i < text.len()) && (text[i] != b'\n') {
         i += 1;
     }
     i
@@ -10396,11 +10396,11 @@ fn line_end(text: &[u8], at: u64) -> u64 {
 
 fn basename(path: &[u8]) -> &[u8] {
     mut end := path.len();
-    while (end > 1) && (path[end - 1] == 47) {
+    while (end > 1) && (path[end - 1] == b'/') {
         end -= 1;
     }
     mut i := end;
-    while (i > 0) && (path[i - 1] != 47) {
+    while (i > 0) && (path[i - 1] != b'/') {
         i -= 1;
     }
     path[i..end]
@@ -10475,7 +10475,7 @@ pub fn format_uuid(id: &[u8]) -> u8[] {
     mut out := u8[];
     for i, c in &h {
         if (i == 8) || (i == 12) || (i == 16) || (i == 20) {
-            out.push(45);
+            out.push(b'-');
         }
         out.push(c);
     }
@@ -10744,7 +10744,7 @@ fn split_host_and_port(hostport: &[u8], default_port: u64, port_required: bool) 
     if hostport.len() == 0 {
         return None;
     }
-    if hostport[0] == 91 {
+    if hostport[0] == b'[' {
         // Bracketed IPv6 literal: `[::1]` or `[::1]:443`
         mut close: u64 = 0;
         for i, c in hostport {
@@ -10764,7 +10764,7 @@ fn split_host_and_port(hostport: &[u8], default_port: u64, port_required: bool) 
             }
             return Some((bracketed, sni, default_port));
         }
-        if hostport[close + 1] != 58 {
+        if hostport[close + 1] != b':' {
             return None;
         }
         p := net_tunnel::parse_dec(hostport[close + 2..hostport.len()]) ?? return None;
@@ -10863,13 +10863,13 @@ pub fn parse_connect_target(raw: &[u8], default_sock: &[u8], host_id_hex: &[u8])
         return None;
     }
     mut end: u64 = 0;
-    while (end < rest.len()) && (rest[end] != 47) && (rest[end] != 63) {
+    while (end < rest.len()) && (rest[end] != b'/') && (rest[end] != b'?') {
         end += 1;
     }
     hostport := rest[0..end];
     (host_addr, sni, port) := split_host_and_port(hostport, default_port, port_required) ?? return None;
     mut addr := host_addr.copy();
-    addr.push(58);
+    addr.push(b':');
     net_tunnel::push_dec(&mut addr, port);
     mut authority := addr.copy();
     mut ws_path := u8[];
@@ -10881,8 +10881,8 @@ pub fn parse_connect_target(raw: &[u8], default_sock: &[u8], host_id_hex: &[u8])
             }
             ws_path.append(b"/ws/client/");
             ws_path.append(host_id_hex);
-        } else if tail[0] == 63 {
-            ws_path.push(47);
+        } else if tail[0] == b'?' {
+            ws_path.push(b'/');
             ws_path.append(tail);
         } else {
             ws_path = tail.copy();
@@ -11494,7 +11494,7 @@ fn split_editor_argv(spec: &[u8], path: &[u8]) -> u8[][] {
     mut i: u64 = 0;
     while i < spec.len() {
         b := spec[i];
-        if (b == 32) || (b == 9) {
+        if (b == b' ') || (b == b'\t') {
             if cur.len() != 0 {
                 argv.push(cur);
                 cur = u8[];

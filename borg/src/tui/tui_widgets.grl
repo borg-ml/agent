@@ -42,7 +42,7 @@ fn dec(n: u64) -> u8[] {
 fn dec2(n: u64) -> u8[] {
     mut out := u8[];
     if n < 10 {
-        out.push(48);
+        out.push(b'0');
     }
     tui_term::push_dec(&mut out, n);
     out
@@ -118,7 +118,7 @@ pub fn hex(bytes: &[u8]) -> u8[] {
 pub fn fmt_hhmm(unix_ms: u64) -> u8[] {
     secs := unix_ms / 1000;
     mut out := dec2((secs / 3600) % 24);
-    out.push(58);
+    out.push(b':');
     out.append(&dec2((secs / 60) % 60));
     out
 }
@@ -832,9 +832,9 @@ fn looks_like_diff(s: &[u8]) -> bool {
 fn ext_of(path: &[u8]) -> u8[] {
     mut dot := path.len();
     for i in path.len() {
-        if path[i] == 46 {
+        if path[i] == b'.' {
             dot = i;
-        } else if path[i] == 47 {
+        } else if path[i] == b'/' {
             dot = path.len();
         }
     }
@@ -858,30 +858,30 @@ fn time_label(m: &Model, at_ms: u64) -> u8[] {
 // commands, JSON arguments, plain output.
 fn json_str_field(src: &[u8], key: &[u8]) -> u8[] {
     mut pat := u8[];
-    pat.push(34);
+    pat.push(b'"');
     pat.append(key);
     pat.append("\":");
     pos := src.find(&pat[..]) ?? return u8[];
     mut i := pos + pat.len();
-    while (i < src.len()) && ((src[i] == 32) || (src[i] == 9)) {
+    while (i < src.len()) && ((src[i] == b' ') || (src[i] == b'\t')) {
         i += 1;
     }
-    if (i >= src.len()) || (src[i] != 34) {
+    if (i >= src.len()) || (src[i] != b'"') {
         return u8[];
     }
     i += 1;
     mut out := u8[];
     while i < src.len() {
         b := src[i];
-        if b == 34 {
+        if b == b'"' {
             break;
         }
-        if (b == 92) && (i + 1 < src.len()) {
+        if (b == b'\\') && (i + 1 < src.len()) {
             n := src[i + 1];
             if n == 110 {
-                out.push(32);
+                out.push(b' ');
             } else if n == 116 {
-                out.push(32);
+                out.push(b' ');
             } else {
                 out.push(n);
             }
@@ -976,16 +976,16 @@ fn human_tool_name(raw: &[u8]) -> u8[] {
             mut out := u8[];
             mut cap_next := true;
             for b in src {
-                if b == 95 {
-                    if (out.len() != 0) && (out[out.len() - 1] != 32) {
-                        out.push(32);
+                if b == b'_' {
+                    if (out.len() != 0) && (out[out.len() - 1] != b' ') {
+                        out.push(b' ');
                     }
-                } else if cap_next && (b >= 97) && (b <= 122) {
+                } else if cap_next && (b >= b'a') && (b <= b'z') {
                     out.push(b - 32);
                     cap_next = false;
                 } else {
                     out.push(b);
-                    if b != 32 {
+                    if b != b' ' {
                         cap_next = false;
                     }
                 }
@@ -1005,10 +1005,10 @@ fn path_without_range(s: &[u8]) -> &[u8] {
     while i > 0 {
         i -= 1;
         b := head[i];
-        if b == 58 {
+        if b == b':' {
             return head[0..i];
         }
-        if ((b < 48) || (b > 57)) && (b != 45) {
+        if ((b < b'0') || (b > b'9')) && (b != b'-') {
             break;
         }
     }
@@ -1092,7 +1092,7 @@ fn looks_like_code_snippet(s: &[u8]) -> bool {
         return true;
     }
     for b in t {
-        if (b == 59) || (b == 10) || (b == 13) {
+        if (b == b';') || (b == b'\n') || (b == b'\r') {
             return true;
         }
     }
@@ -1109,7 +1109,7 @@ fn extract_call_first_str(code: &[u8], needle: &[u8]) -> u8[] {
     }
     mut rest := code[start..code.len()].trim();
     // Skip optional keyword arg like `path=` or `pattern=` or `query=`
-    if (rest.len() > 0) && (rest[0] != 34) && (rest[0] != 39) {
+    if (rest.len() > 0) && (rest[0] != b'"') && (rest[0] != b'\'') {
         if let Some(eq) = rest.find("=") {
             if eq < 20 {
                 rest = rest[eq + 1..rest.len()].trim();
@@ -1120,21 +1120,21 @@ fn extract_call_first_str(code: &[u8], needle: &[u8]) -> u8[] {
         return u8[];
     }
     q := rest[0];
-    if (q != 34) && (q != 39) {
+    if (q != b'"') && (q != b'\'') {
         return u8[];
     }
     mut out := u8[];
     mut k: u64 = 1;
     while (k < rest.len()) && (out.len() < 80) {
         b := rest[k];
-        if (b == 92) && (k + 1 < rest.len()) {
+        if (b == b'\\') && (k + 1 < rest.len()) {
             k += 2;
             continue;
         }
         if b == q {
             return out.trim().copy();
         }
-        if (b == 10) || (b == 13) {
+        if (b == b'\n') || (b == b'\r') {
             break;
         }
         out.push(b);
@@ -1195,7 +1195,7 @@ fn summarize_codemode_code(code: &[u8]) -> (u8[], u8[]) {
     mut pos: u64 = 0;
     while pos < t.len() {
         mut end := pos;
-        while (end < t.len()) && (t[end] != 10) && (t[end] != 13) {
+        while (end < t.len()) && (t[end] != b'\n') && (t[end] != b'\r') {
             end += 1;
         }
         ln := t[pos..end].trim();
@@ -1226,21 +1226,21 @@ fn extract_borg_exec_cmd(code: &[u8]) -> u8[] {
         return u8[];
     }
     q := rest[0];
-    if (q != 34) && (q != 39) {
+    if (q != b'"') && (q != b'\'') {
         return u8[];
     }
     mut out := u8[];
     mut k: u64 = 1;
     while (k < rest.len()) && (out.len() < 120) {
         b := rest[k];
-        if (b == 92) && (k + 1 < rest.len()) {
+        if (b == b'\\') && (k + 1 < rest.len()) {
             k += 2;
             continue;
         }
         if b == q {
             return out.trim().copy();
         }
-        if (b == 10) || (b == 13) {
+        if (b == b'\n') || (b == b'\r') {
             break;
         }
         out.push(b);
@@ -1300,7 +1300,7 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
         lang = "diff".bytes().copy();
         e := ext_of(&it.label);
         if e.len() != 0 {
-            lang.push(58);
+            lang.push(b':');
             lang.append(&e);
         }
     } else if !code_cell && looks_like_diff(&it.output) {
@@ -1309,14 +1309,14 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
         lang = "diff".bytes().copy();
         e := ext_of(path_without_range(&detail));
         if e.len() != 0 {
-            lang.push(58);
+            lang.push(b':');
             lang.append(&e);
         }
     } else if !code_cell && looks_like_diff(&it.input) {
         lang = "diff".bytes().copy();
         e := ext_of(path_without_range(&detail));
         if e.len() != 0 {
-            lang.push(58);
+            lang.push(b':');
             lang.append(&e);
         }
     } else if (lower == "python") || (lower == "runtime_exec") {
@@ -1385,7 +1385,7 @@ fn tool_view(it: &Item) -> tui_render::ToolCallView {
     if (outcome.len() == 0) && !running && it.has_exit && (it.exit_code != 0) {
         outcome = "exit ".bytes().copy();
         if it.exit_code < 0 {
-            outcome.push(45);
+            outcome.push(b'-');
             outcome.append(&dec((0 - it.exit_code.i64()).u64()));
         } else {
             outcome.append(&dec(it.exit_code.u64()));
@@ -2225,7 +2225,7 @@ pub fn composer_layout(text: &[u8], cursor: u64, w: u64) -> ComposerLayout {
         mut seg_start: u64 = 0;
         mut i: u64 = 0;
         while i < text.len() {
-            if text[i] == 10 {
+            if text[i] == b'\n' {
                 push_wrapped_line(text, seg_start, i, width, &mut lines, &mut starts);
                 i += 1;
                 seg_start = i;
@@ -2233,10 +2233,10 @@ pub fn composer_layout(text: &[u8], cursor: u64, w: u64) -> ComposerLayout {
                 i += 1;
             }
         }
-        if (seg_start < text.len()) || (text[text.len() - 1] == 10) {
+        if (seg_start < text.len()) || (text[text.len() - 1] == b'\n') {
             push_wrapped_line(text, seg_start, text.len(), width, &mut lines, &mut starts);
         }
-        if text[text.len() - 1] != 10 {
+        if text[text.len() - 1] != b'\n' {
             last := lines.len() - 1;
             if (starts[last] + lines[last].len() == text.len()) && (tui_term::text_width(&lines[last]) >= width) {
                 lines.push(u8[]);
@@ -2297,9 +2297,9 @@ fn pending_row_display(p: &PendingPromptRow) -> u8[] {
     mut out := p.text.trim().copy();
     if (p.image_count > 0) && out.find("[Image").is_none() {
         if out.len() != 0 {
-            out.push(32);
+            out.push(b' ');
         }
-        out.push(91);
+        out.push(b'[');
         tui_term::push_dec(&mut out, p.image_count);
         out.append(if p.image_count == 1 { " image]" } else { " images]" });
     }
@@ -2341,15 +2341,15 @@ fn pending_input_title(count: u64, expanded: bool, panel_w: u64) -> u8[] {
     mid.append(arrow);
     mid.append(" Pending Input · ");
     tui_term::push_dec(&mut mid, count);
-    mid.push(32);
+    mid.push(b' ');
     if tui_term::text_width(&mid) < panel_w {
         return mid;
     }
     mut short := " ".bytes().copy();
     short.append(arrow);
-    short.push(32);
+    short.push(b' ');
     tui_term::push_dec(&mut short, count);
-    short.push(32);
+    short.push(b' ');
     short
 }
 
@@ -2897,7 +2897,7 @@ pub fn status_input(m: &Model, s: &tui_state::TuiState) -> tui_chrome::StatusInp
                 if goal_ms != 0 {
                     el := tui_chrome::fmt_goal_elapsed(goal_ms);
                     if el.len() != 0 {
-                        gs.push(32);
+                        gs.push(b' ');
                         gs.append(&el);
                     }
                 }
@@ -4018,7 +4018,7 @@ fn draw_team(grid: &mut tui_term::CellGrid, m: &mut Model, s: &mut tui_state::Tu
         title.append(&dec(waiting));
         title.append(" waiting");
     }
-    title.push(32);
+    title.push(b' ');
     visible := build_visible_team_rows(m);
     mut nw: u64 = 5;
     mut mw: u64 = 5;
@@ -4319,7 +4319,7 @@ fn draw_dictation_setup_modal(grid: &mut tui_term::CellGrid, m: &Model, s: &mut 
     }
     mut title := " ".bytes().copy();
     title.append(d.title());
-    title.push(32);
+    title.push(b' ');
     hov := match s.hover {
         .DictationRow(i) => i.u64(),
         _ => tui_render::NO_INDEX
@@ -4751,7 +4751,7 @@ pub fn kitty_transmit_escape_px(data: &[u8], cols: u32, rows: u32, cell_w: u32, 
         }
         mut tx := ffi_media::take_buf(&mut buf);
         // `borg_img_encode_kitty` starts with `\x1b_Ga=T,...`; switch `a=T` -> `a=t` (transmit only).
-        if (tx.len() > 6) && (tx[0] == 27) && (tx[1] == 95) && (tx[2] == 71) && (tx[3] == 97) && (tx[4] == 61) && (tx[5] == 84) {
+        if (tx.len() > 6) && (tx[0] == 27) && (tx[1] == b'_') && (tx[2] == b'G') && (tx[3] == b'a') && (tx[4] == b'=') && (tx[5] == b'T') {
             tx[5] = 116;
         }
         return Some(KittyEncoded { tx, px_w: pw, px_h: ph });
@@ -4784,9 +4784,9 @@ pub fn kitty_place_escape_px_id(out: &mut u8[], x: u16, y: u16, image_id: u32, p
     }
     out.append("\x1b[");
     tui_term::push_dec(out, y.u64() + 1);
-    out.push(59);
+    out.push(b';');
     tui_term::push_dec(out, x.u64() + 1);
-    out.push(72);
+    out.push(b'H');
     out.append("\x1b_Ga=p,i=");
     tui_term::push_dec(out, image_id.u64());
     out.append(",p=");

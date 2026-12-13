@@ -64,7 +64,7 @@ pub fn worker_family(runtime: &[u8]) -> &'static str {
 fn bun_script_for(python_script: &[u8]) -> string {
     mut cut: u64 = 0;
     for i in python_script.len() {
-        if python_script[i] == 47 {
+        if python_script[i] == b'/' {
             cut = i + 1;
         }
     }
@@ -1627,7 +1627,7 @@ fn first_sentence(text: &[u8]) -> string {
     t := text.trim();
     mut end := t.len();
     for i in t.len() {
-        if (t[i] == 46) && (i + 1 < t.len()) && ((t[i + 1] == 32) || (t[i + 1] == 10)) {
+        if (t[i] == b'.') && (i + 1 < t.len()) && ((t[i + 1] == b' ') || (t[i + 1] == b'\n')) {
             end = i + 1;
             break;
         }
@@ -1644,7 +1644,7 @@ fn first_sentence(text: &[u8]) -> string {
 fn lower(b: &[u8]) -> u8[] {
     mut out := u8[];
     for c in b {
-        out.push(if (c >= 65) && (c <= 90) { c + 32 } else { c });
+        out.push(if (c >= b'A') && (c <= b'Z') { c + 32 } else { c });
     }
     out
 }
@@ -1658,7 +1658,7 @@ fn term_matches(text: &[u8], term: &[u8]) -> bool {
         return true;
     }
     n := term.len();
-    (n > 3) && (term[n - 1] == 115) && has(text, &term[0..n - 1])
+    (n > 3) && (term[n - 1] == b's') && has(text, &term[0..n - 1])
 }
 
 fn score(t: &rt_context::ToolSchema, term: &[u8]) -> u64 {
@@ -1686,7 +1686,7 @@ fn score(t: &rt_context::ToolSchema, term: &[u8]) -> u64 {
                 for c in m.key.bytes() {
                     fields.push(c);
                 }
-                fields.push(32);
+                fields.push(b' ');
             }
         }
     }
@@ -1706,7 +1706,7 @@ fn ranked(tools: &rt_context::ToolSchema[], query: &[u8]) -> Ranked[] {
     mut terms := u8[][];
     mut cur := u8[];
     for c in lower(query) {
-        alnum := ((c >= 97) && (c <= 122)) || ((c >= 48) && (c <= 57)) || (c >= 128);
+        alnum := ((c >= b'a') && (c <= b'z')) || ((c >= b'0') && (c <= b'9')) || (c >= 128);
         if alnum {
             cur.push(c);
         } else if cur.len() > 0 {

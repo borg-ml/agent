@@ -69,7 +69,7 @@ fn fit_width(s: &[u8], w: u64) -> u8[] {
 }
 
 fn lower(c: u8) -> u8 {
-    if (c >= 65) && (c <= 90) {
+    if (c >= b'A') && (c <= b'Z') {
         return c + 32;
     }
     c
@@ -77,7 +77,7 @@ fn lower(c: u8) -> u8 {
 
 fn has_upper(s: &[u8]) -> bool {
     for c in s {
-        if (c >= 65) && (c <= 90) {
+        if (c >= b'A') && (c <= b'Z') {
             return true;
         }
     }
@@ -88,7 +88,7 @@ fn has_upper(s: &[u8]) -> bool {
 fn fuzzy_matches(hay: &[u8], needle: &[u8]) -> bool {
     mut j: u64 = 0;
     for c in needle {
-        if c == 32 {
+        if c == b' ' {
             continue;
         }
         want := lower(c);
@@ -196,7 +196,7 @@ pub fn wrap_text(text: &[u8], width: u64) -> u8[][] {
                 lw = 0;
             }
             if lw > 0 {
-                line.push(32);
+                line.push(b' ');
                 lw += 1;
             }
             if ww <= w {
@@ -351,7 +351,7 @@ pub fn time_ago(ms: u64, now_ms: u64) -> u8[] {
 // `/home/u/agent` -> `~/agent`; the home itself is `~`; anything else is unchanged.
 pub fn shorten_home(path: &[u8], home: &[u8]) -> u8[] {
     mut h := home.len();
-    while (h > 1) && (home[h - 1] == 47) {
+    while (h > 1) && (home[h - 1] == b'/') {
         h -= 1;
     }
     if h == 0 {
@@ -361,7 +361,7 @@ pub fn shorten_home(path: &[u8], home: &[u8]) -> u8[] {
     if path == hh {
         return bytes_of("~");
     }
-    if (path.len() > h) && (path[0..h] == hh) && (path[h] == 47) {
+    if (path.len() > h) && (path[0..h] == hh) && (path[h] == b'/') {
         mut out := bytes_of("~");
         out.append(path[h..path.len()]);
         return out;
@@ -517,14 +517,14 @@ impl PickerState {
             mut start: u64 = 0;
             mut tokens: u64 = 0;
             while start < q.len() {
-                while (start < q.len()) && (q[start] == 32) {
+                while (start < q.len()) && (q[start] == b' ') {
                     start += 1;
                 }
                 if start >= q.len() {
                     break;
                 }
                 mut end := start;
-                while (end < q.len()) && (q[end] != 32) {
+                while (end < q.len()) && (q[end] != b' ') {
                     end += 1;
                 }
                 tok := q[start..end];
@@ -994,7 +994,7 @@ pub fn command_palette_options() -> PickerOption[] {
 pub fn slash_autocomplete_options(prefix: &[u8]) -> PickerOption[] {
     mut out := PickerOption[];
     p := prefix.trim();
-    if (p.len() == 0) || (p[0] != 47) || (p.split_whitespace().len() != 1) || (p.len() != prefix.trim_start().len()) {
+    if (p.len() == 0) || (p[0] != b'/') || (p.split_whitespace().len() != 1) || (p.len() != prefix.trim_start().len()) {
         return out;
     }
     for o in &slash_commands() {
@@ -1012,7 +1012,7 @@ fn skipped_dir(name: &[u8]) -> bool {
 fn base_name(path: &[u8]) -> &[u8] {
     mut b: u64 = 0;
     for i in path.len() {
-        if path[i] == 47 {
+        if path[i] == b'/' {
             b = i + 1;
         }
     }
@@ -1260,7 +1260,7 @@ impl GitWorktreeStatus {
     pub fn branch_label(&self) -> u8[] {
         mut out := self.branch.copy();
         if self.dirty {
-            out.push(42);
+            out.push(b'*');
         }
         out
     }
@@ -1322,7 +1322,7 @@ impl GitWorktreeStatus {
 fn parse_count(s: &[u8]) -> u64 {
     mut n: u64 = 0;
     for c in s {
-        if (c >= 48) && (c <= 57) {
+        if (c >= b'0') && (c <= b'9') {
             n = n * 10 + (c - 48).u64();
         }
     }
@@ -1360,10 +1360,10 @@ pub fn parse_porcelain_v2(out: &[u8]) -> GitWorktreeStatus? {
                 }
             }
         } else if (line.starts_with("1 ") || line.starts_with("2 ")) && (line.len() >= 4) {
-            if line[2] != 46 {
+            if line[2] != b'.' {
                 g.staged += 1;
             }
-            if line[3] != 46 {
+            if line[3] != b'.' {
                 g.unstaged += 1;
             }
         } else if line.starts_with("u ") {
@@ -1646,7 +1646,7 @@ impl ThreadFindState {
                 count_style = st(tui_term::LIGHT_RED, bg, 0);
             } else {
                 count = dec(self.current_match + 1);
-                count.push(47);
+                count.push(b'/');
                 count.append(&dec(self.matches.len()));
             }
         }
@@ -1709,7 +1709,7 @@ fn draw_heading(grid: &mut tui_term::CellGrid, x: u64, y: u64, w: u64, heading: 
     fill_row(grid, x, y, w, bg);
     mut text := bytes_of("  ");
     for c in heading {
-        if (c >= 97) && (c <= 122) {
+        if (c >= b'a') && (c <= b'z') {
             text.push(c - 32);
         } else {
             text.push(c);
@@ -2015,7 +2015,7 @@ fn draw_panel(grid: &mut tui_term::CellGrid, p: &mut PickerState, anchor_y: u64,
         }
         mut title := " ".bytes().copy();
         title.append(&fit_width(&p.header(), sub(w, 6)));
-        title.push(32);
+        title.push(b' ');
         grid.put_text((x + 2).u16(), y.u16(), (x + w - 1).u16(), &title, st(tui_term::TODO_ORANGE, bg, tui_term::ATTR_BOLD));
         content_h := sub(h, 2);
         inner_w := sub(w, 2);
@@ -2308,23 +2308,23 @@ fn fmt_elapsed(ms: u64) -> u8[] {
     mut out := u8[];
     if s < 60 {
         out.append(&dec(s));
-        out.push(115);
+        out.push(b's');
     } else if s < 3600 {
         out.append(&dec(s / 60));
         out.append("m ");
         if s % 60 < 10 {
-            out.push(48);
+            out.push(b'0');
         }
         out.append(&dec(s % 60));
-        out.push(115);
+        out.push(b's');
     } else {
         out.append(&dec(s / 3600));
         out.append("h ");
         if (s / 60) % 60 < 10 {
-            out.push(48);
+            out.push(b'0');
         }
         out.append(&dec((s / 60) % 60));
-        out.push(109);
+        out.push(b'm');
     }
     out
 }
@@ -2341,17 +2341,17 @@ pub fn fmt_goal_elapsed(ms: u64) -> u8[] {
     mut out := u8[];
     if days > 0 {
         out.append(&dec(days));
-        out.push(100);
+        out.push(b'd');
     }
     if (hours > 0) || (days > 0) {
-        if out.len() != 0 { out.push(32); }
+        if out.len() != 0 { out.push(b' '); }
         out.append(&dec(hours));
-        out.push(104);
+        out.push(b'h');
     }
     if (mins > 0) || (hours > 0) || (days > 0) {
-        if out.len() != 0 { out.push(32); }
+        if out.len() != 0 { out.push(b' '); }
         out.append(&dec(mins));
-        out.push(109);
+        out.push(b'm');
     }
     out
 }
@@ -2362,13 +2362,13 @@ fn fmt_tokens(n: u64) -> u8[] {
     if n >= 1000000 {
         out.append(&dec(n / 1000000));
         if (n % 1000000) >= 100000 {
-            out.push(46);
+            out.push(b'.');
             out.append(&dec((n % 1000000) / 100000));
         }
-        out.push(77);
+        out.push(b'M');
     } else if n >= 1000 {
         out.append(&dec(n / 1000));
-        out.push(107);
+        out.push(b'k');
     } else {
         out.append(&dec(n));
     }
@@ -2617,7 +2617,7 @@ fn status_seg(input: &StatusInput) -> Seg {
     } else {
         glyph.append(status_glyph(input.state == .Busy, input.spinner_frame, input.offline).bytes());
     }
-    glyph.push(32);
+    glyph.push(b' ');
     label := state_word(input.state);
     mut attrs: u16 = 0;
     if highlight {
@@ -2676,7 +2676,7 @@ fn agents_seg(input: &StatusInput) -> Seg {
     } else {
         glyph.append("●");
     }
-    glyph.push(32);
+    glyph.push(b' ');
     active_and_waiting := input.agents_running + input.agents_waiting;
     mut label := u8[];
     if input.agents_running > 0 {

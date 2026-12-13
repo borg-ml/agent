@@ -149,7 +149,7 @@ pub fn message_badge_colors(accent: Color) -> Badge {
 
 // `#RRGGBB` → color, as the settings validator accepts it.
 pub fn parse_hex_color(text: &[u8]) -> Color? {
-    if (text.len() != 7) || (text[0] != 35) {
+    if (text.len() != 7) || (text[0] != b'#') {
         return None;
     }
     mut v: [3]u8 = [0; 3];
@@ -162,7 +162,7 @@ pub fn parse_hex_color(text: &[u8]) -> Color? {
 }
 
 fn hex_digit(c: u8) -> u8? {
-    if (c >= 48) && (c <= 57) {
+    if (c >= b'0') && (c <= b'9') {
         return Some(c - 48);
     }
     l := c | 32;
@@ -431,9 +431,9 @@ pub fn push_mode(out: &mut u8[], m: Mode, enable: bool) {
     push_dec(out, n);
     // Hiding the cursor is the "enable" of its step, so its letters are inverted.
     if enable != (m == .HideCursor) {
-        out.push(104);
+        out.push(b'h');
     } else {
-        out.push(108);
+        out.push(b'l');
     }
 }
 
@@ -483,9 +483,9 @@ fn push_color(out: &mut u8[], c: Color, background: bool) {
             out.append("38;2;");
         }
         push_dec(out, c.r.u64());
-        out.push(59);
+        out.push(b';');
         push_dec(out, c.g.u64());
-        out.push(59);
+        out.push(b';');
         push_dec(out, c.b.u64());
     } else if c.kind == COLOR_ANSI {
         mut base: u64 = 30;
@@ -523,14 +523,14 @@ pub fn push_sgr_delta(out: &mut u8[], from: Style?, to: Style) {
     out.append("\x1b[");
     mut first := true;
     if reset {
-        out.push(48);
+        out.push(b'0');
         first = false;
     }
     added := to.attrs & ~base.attrs;
     for k in 8 {
         if (added & (1 << k).u16()) != 0 {
             if !first {
-                out.push(59);
+                out.push(b';');
             }
             push_dec(out, ATTR_CODES[k].u64());
             first = false;
@@ -538,18 +538,18 @@ pub fn push_sgr_delta(out: &mut u8[], from: Style?, to: Style) {
     }
     if (to.fg != base.fg) && !(reset && (to.fg.kind == COLOR_RESET)) {
         if !first {
-            out.push(59);
+            out.push(b';');
         }
         push_color(out, to.fg, false);
         first = false;
     }
     if (to.bg != base.bg) && !(reset && (to.bg.kind == COLOR_RESET)) {
         if !first {
-            out.push(59);
+            out.push(b';');
         }
         push_color(out, to.bg, true);
     }
-    out.push(109);
+    out.push(b'm');
 }
 
 // ---- double-buffered cell grid ----
@@ -582,9 +582,9 @@ impl Frame {
 fn push_cup(out: &mut u8[], x: u64, y: u64) {
     out.append("\x1b[");
     push_dec(out, y + 1);
-    out.push(59);
+    out.push(b';');
     push_dec(out, x + 1);
-    out.push(72);
+    out.push(b'H');
 }
 
 // Writes the bytes that turn the screen showing `prev` into `next`: each run of changed cells
@@ -829,7 +829,7 @@ impl CellGrid {
         n := text.len();
         while (i < n) && (cx < limit) {
             b := text[i];
-            if (b >= 32) && (b < 127) {
+            if (b >= b' ') && (b < 127) {
                 self.next.cells[row_base + cx] = Cell { codepoint: b.u32(), fg: style.fg, bg: style.bg, attrs: style.attrs, width: 1 };
                 cx += 1;
                 i += 1;
@@ -1057,10 +1057,10 @@ fn parse_one(s: &[u8], out: &mut TermEvent[]) -> u64 {
         return 0;
     }
     c := s[1];
-    if c == 91 {
+    if c == b'[' {
         return parse_csi(s, out);
     }
-    if c == 79 {
+    if c == b'O' {
         if s.len() < 3 {
             return 0;
         }
@@ -1077,7 +1077,7 @@ fn parse_one(s: &[u8], out: &mut TermEvent[]) -> u64 {
     }
     if c == 27 {
         // ESC ESC [ ... : Alt+CSI key (emitted by macOS/iTerm/tmux for Alt+Arrow).
-        if (s.len() >= 3) && (s[2] == 91) {
+        if (s.len() >= 3) && (s[2] == b'[') {
             used := parse_csi(s[1..s.len()], out);
             if used == 0 {
                 return 0;
@@ -1111,9 +1111,9 @@ fn parse_one(s: &[u8], out: &mut TermEvent[]) -> u64 {
 fn parse_plain(s: &[u8], at: u64, out: &mut TermEvent[]) -> u64 {
     b := s[at];
     mut k := key(.Char(b.u32()), 0);
-    if b == 13 {
+    if b == b'\r' {
         k.code = .Enter;
-    } else if b == 9 {
+    } else if b == b'\t' {
         k.code = .Tab;
     } else if b == 127 {
         k.code = .Backspace;
@@ -1121,7 +1121,7 @@ fn parse_plain(s: &[u8], at: u64, out: &mut TermEvent[]) -> u64 {
         k = key(.Char(32), MOD_CTRL);
     } else if b < 27 {
         k = key(.Char(96 + b.u32()), MOD_CTRL);
-    } else if b < 32 {
+    } else if b < b' ' {
         k = key(.Char(24 + b.u32()), MOD_CTRL);
     } else if b >= 128 {
         d := decode_utf8(s, at);
@@ -1144,13 +1144,13 @@ fn parse_plain(s: &[u8], at: u64, out: &mut TermEvent[]) -> u64 {
 }
 
 fn ss3_key(b: u8) -> KeyCode? {
-    if b == 65 { return Some(.Up); }
-    if b == 66 { return Some(.Down); }
-    if b == 67 { return Some(.Right); }
-    if b == 68 { return Some(.Left); }
-    if b == 72 { return Some(.Home); }
-    if b == 70 { return Some(.End); }
-    if (b >= 80) && (b <= 83) { return Some(.F(b - 79)); }
+    if b == b'A' { return Some(.Up); }
+    if b == b'B' { return Some(.Down); }
+    if b == b'C' { return Some(.Right); }
+    if b == b'D' { return Some(.Left); }
+    if b == b'H' { return Some(.Home); }
+    if b == b'F' { return Some(.End); }
+    if (b >= b'P') && (b <= b'S') { return Some(.F(b - 79)); }
     None
 }
 
@@ -1164,12 +1164,12 @@ fn parse_params(p: &[u8]) -> Param[] {
     mut out := Param[];
     mut cur := Param { v: [0; 3], subs: 1 };
     for b in p {
-        if b == 59 {
+        if b == b';' {
             out.push(cur);
             cur = Param { v: [0; 3], subs: 1 };
-        } else if b == 58 {
+        } else if b == b':' {
             cur.subs += 1;
-        } else if (b >= 48) && (b <= 57) && (cur.subs <= 3) {
+        } else if (b >= b'0') && (b <= b'9') && (cur.subs <= 3) {
             k := cur.subs - 1;
             cur.v[k] = cur.v[k] * 10 + (b - 48).u32();
         }
@@ -1198,7 +1198,7 @@ fn mods_of(ps: &Param[], index: u64) -> KeyEvent {
 
 fn parse_csi(s: &[u8], out: &mut TermEvent[]) -> u64 {
     mut j: u64 = 2;
-    while (j < s.len()) && (s[j] >= 32) && (s[j] <= 63) {
+    while (j < s.len()) && (s[j] >= b' ') && (s[j] <= b'?') {
         j += 1;
         if j > MAX_SEQUENCE {
             out.push(.Unknown(s[0..j].copy()));
@@ -1216,7 +1216,7 @@ fn parse_csi(s: &[u8], out: &mut TermEvent[]) -> u64 {
         return j;
     }
     p := s[2..j];
-    if (p.len() > 0) && (p[0] == 60) && ((fin == 77) || (fin == 109)) {
+    if (p.len() > 0) && (p[0] == b'<') && ((fin == 77) || (fin == 109)) {
         return push_or_unknown(sgr_mouse(p[1..p.len()], fin == 77), s, len, out);
     }
     if p.len() == 0 {
@@ -1233,7 +1233,7 @@ fn parse_csi(s: &[u8], out: &mut TermEvent[]) -> u64 {
             return len;
         }
     }
-    if (p.len() > 0) && ((p[0] < 48) || (p[0] > 59)) {
+    if (p.len() > 0) && ((p[0] < b'0') || (p[0] > b';')) {
         // Private replies (`CSI ? … u` flag reports, DA) are not input.
         out.push(.Unknown(s[0..len].copy()));
         return len;

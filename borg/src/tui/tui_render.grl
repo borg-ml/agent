@@ -360,7 +360,7 @@ fn line_ranges_of(src: &[u8]) -> u8[][] {
     mut out := u8[][];
     mut cur := u8[];
     for b in src {
-        if b == 10 {
+        if b == b'\n' {
             if cur.ends_with("\r") {
                 cur.pop();
             }
@@ -384,26 +384,26 @@ fn format_elapsed(ms: u64) -> u8[] {
     }
     if secs < 60 {
         tui_term::push_dec(&mut out, secs);
-        out.push(115);
+        out.push(b's');
         return out;
     }
     if secs < 3600 {
         tui_term::push_dec(&mut out, secs / 60);
         out.append("m ");
         if secs % 60 < 10 {
-            out.push(48);
+            out.push(b'0');
         }
         tui_term::push_dec(&mut out, secs % 60);
-        out.push(115);
+        out.push(b's');
         return out;
     }
     tui_term::push_dec(&mut out, secs / 3600);
     out.append("h ");
     if (secs % 3600) / 60 < 10 {
-        out.push(48);
+        out.push(b'0');
     }
     tui_term::push_dec(&mut out, (secs % 3600) / 60);
-    out.push(109);
+    out.push(b'm');
     out
 }
 
@@ -647,10 +647,10 @@ fn capitalize_first(s: &[u8]) -> u8[] {
     mut out := s.copy();
     for i in out.len() {
         b := out[i];
-        if b == 32 {
+        if b == b' ' {
             continue;
         }
-        if (b >= 97) && (b <= 122) {
+        if (b >= b'a') && (b <= b'z') {
             out[i] = b - 32;
         }
         break;
@@ -765,7 +765,7 @@ fn tool_lifecycle_label(name: &[u8], complete: bool) -> u8[] {
         mut out := u8[];
         out.append(if complete { done_form } else { run_form });
         if rest.len() != 0 {
-            out.push(32);
+            out.push(b' ');
             out.append(rest);
         }
         if !complete && !out.ends_with("…") {
@@ -867,7 +867,7 @@ fn badge_header(label: &[u8], accent: tui_term::Color, bg: tui_term::Color) -> t
     badge := tui_term::message_badge_colors(accent);
     mut t := u8[32];
     t.append(label);
-    t.push(32);
+    t.push(b' ');
     return tui_markdown::StyledSpan[
         span("  ", tui_term::Style { fg: tui_term::RESET, bg: bg, attrs: 0 }),
         span("▌", tui_term::Style { fg: accent, bg: badge.bg, attrs: 0 }),
@@ -900,7 +900,7 @@ fn attachment_rows(o: &mut Out, idx: u64, e: &RenderEntry, w: u64, bg: tui_term:
             chip.append(" ⎘ ");
         }
         chip.append(a);
-        chip.push(32);
+        chip.push(b' ');
         chip2 := truncate_cells(&chip, (w - w.min(MESSAGE_PAD * 2)).max(4));
         cw := tui_term::text_width(&chip2);
         if (used > MESSAGE_PAD) && (used + cw + 1 > w) {
@@ -1039,11 +1039,11 @@ pub fn thought_headline(text: &[u8]) -> u8[] {
     mut last_bold := u8[];
     mut i: u64 = 0;
     while i + 1 < window.len() {
-        if (window[i] == 42) && (window[i + 1] == 42) {
+        if (window[i] == b'*') && (window[i + 1] == b'*') {
             mut j := i + 2;
             mut found := false;
             while j + 1 < window.len() {
-                if (window[j] == 42) && (window[j + 1] == 42) {
+                if (window[j] == b'*') && (window[j + 1] == b'*') {
                     found = true;
                     break;
                 }
@@ -1067,7 +1067,7 @@ pub fn thought_headline(text: &[u8]) -> u8[] {
 
     // Trim trailing whitespace from window, then isolate the latest paragraph (after last `\n\n`).
     mut wend := window.len();
-    while (wend > 0) && ((window[wend - 1] == 32) || (window[wend - 1] == 9) || (window[wend - 1] == 10) || (window[wend - 1] == 13)) {
+    while (wend > 0) && ((window[wend - 1] == b' ') || (window[wend - 1] == b'\t') || (window[wend - 1] == b'\n') || (window[wend - 1] == b'\r')) {
         wend -= 1;
     }
     if wend == 0 {
@@ -1077,14 +1077,14 @@ pub fn thought_headline(text: &[u8]) -> u8[] {
     mut k := wend;
     while k >= 2 {
         k -= 1;
-        if (window[k] == 10) && (window[k - 1] == 10) {
+        if (window[k] == b'\n') && (window[k - 1] == b'\n') {
             cand := window[k + 1..wend].trim();
             if cand.len() != 0 {
                 pstart = k + 1;
                 break;
             }
             wend = k - 1;
-            while (wend > 0) && ((window[wend - 1] == 32) || (window[wend - 1] == 9) || (window[wend - 1] == 10) || (window[wend - 1] == 13)) {
+            while (wend > 0) && ((window[wend - 1] == b' ') || (window[wend - 1] == b'\t') || (window[wend - 1] == b'\n') || (window[wend - 1] == b'\r')) {
                 wend -= 1;
             }
             k = wend;
@@ -1099,12 +1099,12 @@ pub fn thought_headline(text: &[u8]) -> u8[] {
     mut collapsed := u8[];
     mut in_ws := false;
     for b in para {
-        if b == 42 {
+        if b == b'*' {
             continue;
         }
-        if (b == 32) || (b == 9) || (b == 10) || (b == 13) {
+        if (b == b' ') || (b == b'\t') || (b == b'\n') || (b == b'\r') {
             if !in_ws && (collapsed.len() != 0) {
-                collapsed.push(32);
+                collapsed.push(b' ');
                 in_ws = true;
             }
         } else {
@@ -1112,7 +1112,7 @@ pub fn thought_headline(text: &[u8]) -> u8[] {
             in_ws = false;
         }
     }
-    while (collapsed.len() > 0) && (collapsed[collapsed.len() - 1] == 32) {
+    while (collapsed.len() > 0) && (collapsed[collapsed.len() - 1] == b' ') {
         collapsed.pop();
     }
     if collapsed.len() == 0 {
@@ -1126,7 +1126,7 @@ pub fn thought_headline(text: &[u8]) -> u8[] {
     mut pos: u64 = 0;
     while pos < collapsed.len() {
         b := collapsed[pos];
-        if ((b == 46) || (b == 63) || (b == 33)) && (pos + 1 < collapsed.len()) && (collapsed[pos + 1] == 32) {
+        if ((b == b'.') || (b == b'?') || (b == b'!')) && (pos + 1 < collapsed.len()) && (collapsed[pos + 1] == b' ') {
             s_starts.push(st);
             s_ends.push(pos + 1);
             st = pos + 2;
@@ -1156,7 +1156,7 @@ pub fn thought_headline(text: &[u8]) -> u8[] {
     terminated := (last_b == 46) || (last_b == 63) || (last_b == 33);
     mut words: u64 = 1;
     for ch in last_slice {
-        if ch == 32 {
+        if ch == b' ' {
             words += 1;
         }
     }
@@ -1301,7 +1301,7 @@ fn tool_header(idx: u64, t: &ToolCallView, time: &[u8], nested: bool, prefix: &[
         spans.push(span(&ts, tui_term::fg(gutter_color)));
     }
     mut g := tool_glyph(t).copy();
-    g.push(32);
+    g.push(b' ');
     spans.push(span(&g, glyph_style));
     complete := !tool_running(t) && (t.status != TOOL_BACKGROUND);
     shown_name := tool_lifecycle_label(&t.name, complete);
@@ -1535,7 +1535,7 @@ fn message_sender_name(e: &RenderEntry) -> u8[] {
     }
     // An agent path names the agent by its last segment.
     mut cut := label.len();
-    while (cut > 0) && (label[cut - 1] != 47) {
+    while (cut > 0) && (label[cut - 1] != b'/') {
         cut -= 1;
     }
     if (cut > 0) && (cut < label.len()) {
@@ -1872,7 +1872,7 @@ fn render_run(o: &mut Out, entries: &RenderEntry[], a: u64, b: u64, opts: &Rende
             glabel := action_group_label_text(se);
             mut gcount := " (".bytes().copy();
             tui_term::push_dec(&mut gcount, g_end - k);
-            gcount.push(41);
+            gcount.push(b')');
             mut ghead := line_of(tui_markdown::StyledSpan[
                 span(gtri, tui_term::fg(tui_term::DARK_GRAY)),
                 span(&glabel, action_group_label_style(se)),
@@ -2020,7 +2020,7 @@ fn card_header(accent: tui_term::Color, title: &[u8], meta: &[u8]) -> tui_markdo
 // bullet, or after the column gap of a `Label    value` row. Unindented prose never hangs.
 fn card_hang(line: &[u8]) -> u64 {
     mut indent: u64 = 0;
-    while (indent < line.len()) && (line[indent] == 32) {
+    while (indent < line.len()) && (line[indent] == b' ') {
         indent += 1;
     }
     if indent == 0 {
@@ -2032,7 +2032,7 @@ fn card_hang(line: &[u8]) -> u64 {
     }
     if let Some(gap) = body.find("  ") {
         mut v := gap;
-        while (v < body.len()) && (body[v] == 32) {
+        while (v < body.len()) && (body[v] == b' ') {
             v += 1;
         }
         return indent + tui_term::text_width(body[0..gap]) + v - gap;
@@ -2077,7 +2077,7 @@ fn notice_rows(o: &mut Out, idx: u64, e: &RenderEntry, width: u64) {
         color = tui_term::LIGHT_RED;
         if e.label.len() != 0 {
             for k, b in &e.label {
-                text.push(if b == 95 { 32u8 } else if (k == 0) && (b >= 97) && (b <= 122) { b - 32 } else { b });
+                text.push(if b == b'_' { 32u8 } else if (k == 0) && (b >= b'a') && (b <= b'z') { b - 32 } else { b });
             }
             text.append(": ");
         }
@@ -2196,7 +2196,7 @@ fn render_card(o: &mut Out, idx: u64, e: &RenderEntry, opts: &RenderOptions) {
         if e.steps.len() != 0 {
             meta.append("  ");
             tui_term::push_dec(&mut meta, done);
-            meta.push(47);
+            meta.push(b'/');
             tui_term::push_dec(&mut meta, e.steps.len());
             meta.append(" completed");
         }

@@ -791,7 +791,7 @@ pub fn take_lines(buf: &mut u8[]) -> string[] {
     mut lines := string[];
     mut start: u64 = 0;
     for i, b in buf {
-        if b == 10 {
+        if b == b'\n' {
             lines.push(buf[start..i].to_text_lossy());
             start = i + 1;
         }
@@ -955,8 +955,8 @@ impl Child {
         }
         mut data := u8[];
         data.append(line);
-        if (data.len() == 0) || (data[data.len() - 1] != 10) {
-            data.push(10);
+        if (data.len() == 0) || (data[data.len() - 1] != b'\n') {
+            data.push(b'\n');
         }
         write_all(self.proc.stdin_fd, &data, 200)
     }
@@ -2256,7 +2256,7 @@ pub fn helper_path(name: &[u8], env_var: &[u8]) -> string {
 fn eprint_line(text: &[u8]) {
     mut data := u8[];
     data.append(text);
-    data.push(10);
+    data.push(b'\n');
     write_all(2, &data, 1000);
 }
 
@@ -2905,7 +2905,7 @@ impl Pending {
             for i, l in lines {
                 if i > 0 {
                     rest.append(l.bytes());
-                    rest.push(10);
+                    rest.push(b'\n');
                 }
             }
             rest.append(&self.buf);

@@ -249,13 +249,13 @@ fn triplet(v: &[u8]) -> u64[]? {
     mut n: u64 = 0;
     mut digits: u64 = 0;
     for c in v {
-        if c == 46 {
+        if c == b'.' {
             if digits == 0 { return None; }
             fields.push(n);
             digits = 0;
             n = 0;
         } else {
-            if (c < 48) || (c > 57) || (digits >= 9) || ((digits > 0) && (n == 0)) { return None; }
+            if (c < b'0') || (c > b'9') || (digits >= 9) || ((digits > 0) && (n == 0)) { return None; }
             n = (n * 10) + (c - 48).u64();
             digits += 1;
         }

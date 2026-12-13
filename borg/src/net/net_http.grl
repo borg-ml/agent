@@ -35,7 +35,7 @@ fn own(s: &[u8]) -> u8[] {
 }
 
 fn lower(c: u8) -> u8 {
-    if (c >= 65) && (c <= 90) {
+    if (c >= b'A') && (c <= b'Z') {
         return c + 32;
     }
     c
@@ -55,7 +55,7 @@ pub fn eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn is_ows(c: u8) -> bool {
-    (c == 32) || (c == 9)
+    (c == b' ') || (c == b'\t')
 }
 
 fn trim_ows<a>(s: &a [u8]) -> &a [u8] {
@@ -72,7 +72,7 @@ fn trim_ows<a>(s: &a [u8]) -> &a [u8] {
 
 // RFC 9110 tchar.
 fn is_tchar(c: u8) -> bool {
-    if ((c >= 48) && (c <= 57)) || ((c >= 65) && (c <= 90)) || ((c >= 97) && (c <= 122)) {
+    if ((c >= b'0') && (c <= b'9')) || ((c >= b'A') && (c <= b'Z')) || ((c >= b'a') && (c <= b'z')) {
         return true;
     }
     for t in b"!#$%&'*+-.^_`|~" {
@@ -98,7 +98,7 @@ fn is_token(s: &[u8]) -> bool {
 // Field values: visible ASCII, SP, HTAB and obs-text; no CR, LF, NUL or other controls.
 fn is_field_value(s: &[u8]) -> bool {
     for c in s {
-        if ((c < 32) && (c != 9)) || (c == 127) {
+        if ((c < b' ') && (c != b'\t')) || (c == 127) {
             return false;
         }
     }
@@ -111,7 +111,7 @@ fn is_target(s: &[u8]) -> bool {
         return false;
     }
     for c in s {
-        if (c <= 32) || (c == 127) {
+        if (c <= b' ') || (c == 127) {
             return false;
         }
     }
@@ -134,7 +134,7 @@ fn parse_dec(s: &[u8]) -> u64? {
     }
     mut v: u64 = 0;
     for c in s {
-        if (c < 48) || (c > 57) {
+        if (c < b'0') || (c > b'9') {
             return None;
         }
         v = v * 10 + (c - 48).u64();
@@ -143,7 +143,7 @@ fn parse_dec(s: &[u8]) -> u64? {
 }
 
 fn hex_val(c: u8) -> u64? {
-    if (c >= 48) && (c <= 57) {
+    if (c >= b'0') && (c <= b'9') {
         return Some((c - 48).u64());
     }
     l := lower(c);
@@ -361,7 +361,7 @@ impl HttpParser {
             i = self.pos;
         }
         n := self.buf.len();
-        while (i < n) && (self.buf[i] != 10) {
+        while (i < n) && (self.buf[i] != b'\n') {
             i += 1;
         }
         if i == n {
@@ -375,7 +375,7 @@ impl HttpParser {
             return err;
         }
         mut end := i;
-        if (end > self.pos) && (self.buf[end - 1] == 13) {
+        if (end > self.pos) && (self.buf[end - 1] == b'\r') {
             end -= 1;
         }
         self.line = self.buf[self.pos..end].copy();
@@ -525,7 +525,7 @@ impl HttpParser {
             return HttpError::Malformed;
         }
         mut colon: u64 = 0;
-        while (colon < line.len()) && (line[colon] != 58) {
+        while (colon < line.len()) && (line[colon] != b':') {
             colon += 1;
         }
         if (colon == line.len()) || !is_token(line[..colon]) {
@@ -645,7 +645,7 @@ fn chunk_size(line: &[u8]) -> u64? {
     if i == line.len() {
         return Some(size);
     }
-    if (line[i] != 59) || !is_field_value(line[i..]) {
+    if (line[i] != b';') || !is_field_value(line[i..]) {
         return None;
     }
     Some(size)
@@ -684,7 +684,7 @@ fn request_head(method: &[u8], target: &[u8], host: &[u8], headers: &Header[]) -
     }
     mut out := u8[];
     out.append(method);
-    out.push(32);
+    out.push(b' ');
     out.append(target);
     out.append(b" HTTP/1.1\r\n");
     push_header(&mut out, b"Host", host)?;
@@ -736,7 +736,7 @@ pub fn write_response(status: u64, reason: &[u8], headers: &Header[], body: &[u8
     }
     mut out := own(b"HTTP/1.1 ");
     push_dec(&mut out, status);
-    out.push(32);
+    out.push(b' ');
     out.append(reason);
     out.append(b"\r\n");
     push_user_headers(&mut out, headers)?;
@@ -821,15 +821,15 @@ impl SseParser {
     }
 
     fn byte(&mut self, c: u8) -> HttpError!() {
-        if c == 10 {
+        if c == b'\n' {
             if self.after_cr {
                 self.after_cr = false;
                 return ();
             }
             return self.end_line();
         }
-        self.after_cr = c == 13;
-        if c == 13 {
+        self.after_cr = c == b'\r';
+        if c == b'\r' {
             return self.end_line();
         }
         if self.line.len() >= self.max_line {
@@ -846,16 +846,16 @@ impl SseParser {
             self.dispatch();
             return ();
         }
-        if line[0] == 58 {
+        if line[0] == b':' {
             return ();
         }
         mut colon: u64 = 0;
-        while (colon < line.len()) && (line[colon] != 58) {
+        while (colon < line.len()) && (line[colon] != b':') {
             colon += 1;
         }
         name := line[..colon];
         mut value_at := colon + 1;
-        if (value_at < line.len()) && (line[value_at] == 32) {
+        if (value_at < line.len()) && (line[value_at] == b' ') {
             value_at += 1;
         }
         mut value := u8[];
@@ -868,7 +868,7 @@ impl SseParser {
                 return HttpError::LineTooLong;
             }
             self.data.append(value);
-            self.data.push(10);
+            self.data.push(b'\n');
         } else if name == b"event" {
             self.event = value;
         } else if name == b"id" {
@@ -904,7 +904,7 @@ fn all_digits(s: &[u8]) -> u64? {
     }
     mut v: u64 = 0;
     for c in s {
-        if (c < 48) || (c > 57) {
+        if (c < b'0') || (c > b'9') {
             return None;
         }
         v = v.wrap_mul(10).wrap_add((c - 48).u64());
@@ -1008,12 +1008,12 @@ pub fn base64_encode(data: &[u8]) -> u8[] {
         if left > 1 {
             out.push(alpha[(v >> 6) & 63]);
         } else {
-            out.push(61);
+            out.push(b'=');
         }
         if left > 2 {
             out.push(alpha[v & 63]);
         } else {
-            out.push(61);
+            out.push(b'=');
         }
         i += 3;
     }
@@ -1042,7 +1042,7 @@ pub fn base64_decode(text: &[u8]) -> u8[]? {
         mut v: u64 = 0;
         for k in 4 {
             c := text[i + k];
-            if (c == 61) && (i + 4 == n) && (k >= 2) {
+            if (c == b'=') && (i + 4 == n) && (k >= 2) {
                 pad += 1;
                 v = v << 6;
             } else {

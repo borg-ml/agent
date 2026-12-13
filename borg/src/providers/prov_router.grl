@@ -2323,7 +2323,7 @@ impl Child {
 
     pub fn write_line(&mut self, line: &[u8]) -> NetError!() {
         mut data := line.text().bytes().copy();
-        data.push(10);
+        data.push(b'\n');
         if host::write_fd(self.proc.stdin_fd.u64(), &data) != data.len() {
             return net_error("closed", "child stdin is closed");
         }

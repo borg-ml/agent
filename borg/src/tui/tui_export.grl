@@ -200,7 +200,7 @@ impl ExportModalState {
 
 fn push_u64(out: &mut u8[], val: u64) {
     if val == 0 {
-        out.push(48);
+        out.push(b'0');
         return;
     }
     mut n := val;
@@ -218,34 +218,34 @@ fn push_u64(out: &mut u8[], val: u64) {
 
 fn push_u64_pad2(out: &mut u8[], n: u64) {
     if n < 10 {
-        out.push(48);
+        out.push(b'0');
     }
     push_u64(out, n);
 }
 
 fn push_u64_pad4(out: &mut u8[], n: u64) {
     if n < 1000 {
-        out.push(48);
+        out.push(b'0');
     }
     if n < 100 {
-        out.push(48);
+        out.push(b'0');
     }
     if n < 10 {
-        out.push(48);
+        out.push(b'0');
     }
     push_u64(out, n);
 }
 
 fn is_ascii_space(b: u8) -> bool {
-    (b == 32) || (b == 9) || (b == 10) || (b == 13)
+    (b == b' ') || (b == b'\t') || (b == b'\n') || (b == b'\r')
 }
 
 fn is_ascii_alnum(b: u8) -> bool {
-    ((b >= 48) && (b <= 57)) || ((b >= 65) && (b <= 90)) || ((b >= 97) && (b <= 122))
+    ((b >= b'0') && (b <= b'9')) || ((b >= b'A') && (b <= b'Z')) || ((b >= b'a') && (b <= b'z'))
 }
 
 fn to_lower_ascii(b: u8) -> u8 {
-    if (b >= 65) && (b <= 90) {
+    if (b >= b'A') && (b <= b'Z') {
         return b + 32;
     }
     b
@@ -300,7 +300,7 @@ fn count_lines(s: &[u8]) -> u64 {
     }
     mut n: u64 = 1;
     for i in s.len() {
-        if (s[i] == 10) && (i + 1 < s.len()) {
+        if (s[i] == b'\n') && (i + 1 < s.len()) {
             n += 1;
         }
     }
@@ -340,15 +340,15 @@ pub fn format_utc_timestamp(unix_secs: u64) -> u8[] {
 
     mut out := u8[];
     push_u64_pad4(&mut out, y.u64());
-    out.push(45);
+    out.push(b'-');
     push_u64_pad2(&mut out, m);
-    out.push(45);
+    out.push(b'-');
     push_u64_pad2(&mut out, d);
-    out.push(32);
+    out.push(b' ');
     push_u64_pad2(&mut out, hh);
-    out.push(58);
+    out.push(b':');
     push_u64_pad2(&mut out, mm);
-    out.push(58);
+    out.push(b':');
     push_u64_pad2(&mut out, ss);
     out.append(" UTC".bytes());
     out
@@ -380,14 +380,14 @@ fn slugify(src: &[u8], max_len: u64) -> u8[] {
             out.push(to_lower_ascii(b));
             last_dash = false;
         } else if !last_dash && (out.len() > 0) {
-            out.push(45);
+            out.push(b'-');
             last_dash = true;
         }
         if out.len() >= max_len {
             break;
         }
     }
-    while (out.len() > 0) && (out[out.len() - 1] == 45) {
+    while (out.len() > 0) && (out[out.len() - 1] == b'-') {
         out.pop();
     }
     out
@@ -443,7 +443,7 @@ pub fn resolve_export_path(cwd: &[u8], filename: &[u8], open_without_saving: boo
         // Put unsaved editor buffers in /tmp using just the basename so the project cwd stays clean.
         mut base_start: u64 = 0;
         for i in target.len() {
-            if target[i] == 47 {
+            if target[i] == b'/' {
                 base_start = i + 1;
             }
         }
@@ -457,12 +457,12 @@ pub fn resolve_export_path(cwd: &[u8], filename: &[u8], open_without_saving: boo
         tmp.append(&base);
         return tmp;
     }
-    if target[0] == 47 {
+    if target[0] == b'/' {
         return target;
     }
-    if (target.len() >= 2) && (target[0] == 126) && (target[1] == 47) && (home_dir.len() > 0) {
+    if (target.len() >= 2) && (target[0] == b'~') && (target[1] == b'/') && (home_dir.len() > 0) {
         mut expanded := home_dir.copy();
-        if (expanded.len() > 0) && (expanded[expanded.len() - 1] == 47) {
+        if (expanded.len() > 0) && (expanded[expanded.len() - 1] == b'/') {
             expanded.pop();
         }
         expanded.append(&target[1..]);
@@ -481,7 +481,7 @@ pub fn write_export_file(path: &[u8], content: &[u8]) -> u8[] {
     // Create parent directory if present.
     mut last_slash := NO_HIT;
     for i in path.len() {
-        if path[i] == 47 {
+        if path[i] == b'/' {
             last_slash = i;
         }
     }
@@ -520,7 +520,7 @@ fn split_shell_tokens(raw: &[u8]) -> u8[][] {
         while i < n {
             b := raw[i];
             if quote != 0 {
-                if (b == 92) && (quote == 34) && (i + 1 < n) {
+                if (b == b'\\') && (quote == 34) && (i + 1 < n) {
                     i += 1;
                     tok.push(raw[i]);
                     i += 1;
@@ -537,12 +537,12 @@ fn split_shell_tokens(raw: &[u8]) -> u8[][] {
                 if is_ascii_space(b) {
                     break;
                 }
-                if (b == 34) || (b == 39) {
+                if (b == b'"') || (b == b'\'') {
                     quote = b;
                     i += 1;
                     continue;
                 }
-                if (b == 92) && (i + 1 < n) {
+                if (b == b'\\') && (i + 1 < n) {
                     i += 1;
                     tok.push(raw[i]);
                     i += 1;
@@ -622,7 +622,7 @@ pub fn parse_export_args(raw_args: &[u8], base_opts: &ExportOptions) -> ParsedEx
             }
             i += 1;
             path = tokens[i].copy();
-        } else if (t.len() > 0) && (t[0] == 45) {
+        } else if (t.len() > 0) && (t[0] == b'-') {
             mut err := "unknown /export option: ".bytes().copy();
             err.append(t);
             return ParsedExportCmd { mode: .Error, options: opts, path: u8[], error: err };
@@ -656,7 +656,7 @@ pub fn parse_export_args(raw_args: &[u8], base_opts: &ExportOptions) -> ParsedEx
 // ---- secret & path sanitization ----
 
 fn is_token_char(b: u8) -> bool {
-    is_ascii_alnum(b) || (b == 95) || (b == 45) || (b == 46) || (b == 47) || (b == 43) || (b == 61)
+    is_ascii_alnum(b) || (b == b'_') || (b == b'-') || (b == b'.') || (b == b'/') || (b == b'+') || (b == b'=')
 }
 
 fn secret_prefix_len(src: &[u8], at: u64) -> u64 {
@@ -678,7 +678,7 @@ fn secret_prefix_len(src: &[u8], at: u64) -> u64 {
 
 fn sanitize_text(src: &[u8], home_dir: &[u8]) -> u8[] {
     mut home_len := home_dir.len();
-    while (home_len > 1) && (home_dir[home_len - 1] == 47) {
+    while (home_len > 1) && (home_dir[home_len - 1] == b'/') {
         home_len -= 1;
     }
     clean_home := &home_dir[..home_len];
@@ -689,8 +689,8 @@ fn sanitize_text(src: &[u8], home_dir: &[u8]) -> u8[] {
         // 1. Replace home directory prefix with `~`.
         if (home_len > 1) && starts_with_bytes(&src[i..], clean_home) {
             after := i + home_len;
-            if (after == n) || (src[after] == 47) || is_ascii_space(src[after]) || (src[after] == 34) || (src[after] == 39) || (src[after] == 96) || (src[after] == 58) {
-                out.push(126);
+            if (after == n) || (src[after] == b'/') || is_ascii_space(src[after]) || (src[after] == b'"') || (src[after] == b'\'') || (src[after] == b'`') || (src[after] == b':') {
+                out.push(b'~');
                 i = after;
                 continue;
             }
@@ -698,7 +698,7 @@ fn sanitize_text(src: &[u8], home_dir: &[u8]) -> u8[] {
         // 2. Redact `Bearer <token>`.
         if (i + 7 < n) && bytes_eq_ci(&src[i..i + 7], "bearer ".bytes()) {
             mut j := i + 7;
-            while (j < n) && (src[j] == 32) {
+            while (j < n) && (src[j] == b' ') {
                 j += 1;
             }
             tok_start := j;
@@ -751,19 +751,19 @@ fn format_duration_ms(ms: u64) -> u8[] {
         mins := secs / 60;
         rem_s := secs % 60;
         push_u64(&mut out, mins);
-        out.push(109);
+        out.push(b'm');
         if rem_s > 0 {
             push_u64(&mut out, rem_s);
-            out.push(115);
+            out.push(b's');
         }
         return out;
     }
     push_u64(&mut out, secs);
     if (secs < 10) && (frac > 0) {
-        out.push(46);
+        out.push(b'.');
         push_u64(&mut out, frac);
     }
-    out.push(115);
+    out.push(b's');
     out
 }
 
@@ -814,7 +814,7 @@ fn push_fenced_block(out: &mut u8[], lang: &[u8], body: &[u8]) {
     mut max_run: u64 = 0;
     mut cur_run: u64 = 0;
     for i in body.len() {
-        if body[i] == 96 {
+        if body[i] == b'`' {
             cur_run += 1;
             if cur_run > max_run {
                 max_run = cur_run;
@@ -828,18 +828,18 @@ fn push_fenced_block(out: &mut u8[], lang: &[u8], body: &[u8]) {
         fence_len = max_run + 1;
     }
     for _ in fence_len {
-        out.push(96);
+        out.push(b'`');
     }
     out.append(lang);
-    out.push(10);
+    out.push(b'\n');
     out.append(body);
-    if (body.len() == 0) || (body[body.len() - 1] != 10) {
-        out.push(10);
+    if (body.len() == 0) || (body[body.len() - 1] != b'\n') {
+        out.push(b'\n');
     }
     for _ in fence_len {
-        out.push(96);
+        out.push(b'`');
     }
-    out.push(10);
+    out.push(b'\n');
 }
 
 fn push_blockquote(out: &mut u8[], body: &[u8]) {
@@ -850,11 +850,11 @@ fn push_blockquote(out: &mut u8[], body: &[u8]) {
     }
     while i < n {
         mut end := i;
-        while (end < n) && (body[end] != 10) {
+        while (end < n) && (body[end] != b'\n') {
             end += 1;
         }
         mut line := &body[i..end];
-        if (line.len() > 0) && (line[line.len() - 1] == 13) {
+        if (line.len() > 0) && (line[line.len() - 1] == b'\r') {
             line = &line[..line.len() - 1];
         }
         if line.len() == 0 {
@@ -862,7 +862,7 @@ fn push_blockquote(out: &mut u8[], body: &[u8]) {
         } else {
             out.append("> ".bytes());
             out.append(line);
-            out.push(10);
+            out.push(b'\n');
         }
         if end < n {
             i = end + 1;
@@ -974,9 +974,9 @@ pub fn format_markdown(entries: &[tui_render::RenderEntry], meta: &ExportSession
                             out.append(", ".bytes());
                         }
                         att := maybe_sanitize(&e.attachments[k], opts.sanitize, home_dir);
-                        out.push(96);
+                        out.push(b'`');
                         out.append(&att);
-                        out.push(96);
+                        out.push(b'`');
                     }
                     out.append("\n\n".bytes());
                 }
@@ -1030,7 +1030,7 @@ pub fn format_markdown(entries: &[tui_render::RenderEntry], meta: &ExportSession
                     continue;
                 }
                 if wrote_any {
-                    out.push(10);
+                    out.push(b'\n');
                 }
                 wrote_any = true;
                 dur := format_duration_ms(entry_elapsed_ms(e.started_ms, e.ended_ms));
@@ -1043,11 +1043,11 @@ pub fn format_markdown(entries: &[tui_render::RenderEntry], meta: &ExportSession
                 }
                 body := maybe_sanitize(&e.text, opts.sanitize, home_dir);
                 push_blockquote(&mut out, &body);
-                out.push(10);
+                out.push(b'\n');
             },
             .Tool => {
                 if wrote_any {
-                    out.push(10);
+                    out.push(b'\n');
                 }
                 wrote_any = true;
                 t := &e.tool;
@@ -1070,7 +1070,7 @@ pub fn format_markdown(entries: &[tui_render::RenderEntry], meta: &ExportSession
                         }
                         out.append(")".bytes());
                     }
-                    out.push(10);
+                    out.push(b'\n');
                     continue;
                 }
                 out.append("**Tool: `".bytes());
@@ -1089,7 +1089,7 @@ pub fn format_markdown(entries: &[tui_render::RenderEntry], meta: &ExportSession
                     }
                     out.append(")".bytes());
                 }
-                out.push(10);
+                out.push(b'\n');
                 body := maybe_sanitize(&t.body, opts.sanitize, home_dir);
                 output := maybe_sanitize(&t.output, opts.sanitize, home_dir);
                 if (body.len() > 0) || (output.len() > 0) {
@@ -1101,7 +1101,7 @@ pub fn format_markdown(entries: &[tui_render::RenderEntry], meta: &ExportSession
                     }
                     if output.len() > 0 {
                         if body.len() > 0 {
-                            out.push(10);
+                            out.push(b'\n');
                         }
                         out.append("**Output:**\n".bytes());
                         push_fenced_block(&mut out, "".bytes(), &output);
@@ -1111,7 +1111,7 @@ pub fn format_markdown(entries: &[tui_render::RenderEntry], meta: &ExportSession
             },
             .Plan => {
                 if wrote_any {
-                    out.push(10);
+                    out.push(b'\n');
                 }
                 wrote_any = true;
                 out.append("### Plan\n\n".bytes());
@@ -1119,12 +1119,12 @@ pub fn format_markdown(entries: &[tui_render::RenderEntry], meta: &ExportSession
                     out.append(&plan_checkbox(e.steps[k].status));
                     step_txt := maybe_sanitize(&e.steps[k].content, opts.sanitize, home_dir);
                     out.append(&step_txt);
-                    out.push(10);
+                    out.push(b'\n');
                 }
             },
             .Goal => {
                 if wrote_any {
-                    out.push(10);
+                    out.push(b'\n');
                 }
                 wrote_any = true;
                 out.append("### Goal (".bytes());
@@ -1132,21 +1132,21 @@ pub fn format_markdown(entries: &[tui_render::RenderEntry], meta: &ExportSession
                 out.append(")\n\n".bytes());
                 body := maybe_sanitize(&e.text, opts.sanitize, home_dir);
                 out.append(&body);
-                out.push(10);
+                out.push(b'\n');
             },
             .Compaction => {
                 if wrote_any {
-                    out.push(10);
+                    out.push(b'\n');
                 }
                 wrote_any = true;
                 out.append("### Compaction\n\n".bytes());
                 body := maybe_sanitize(&e.text, opts.sanitize, home_dir);
                 out.append(&body);
-                out.push(10);
+                out.push(b'\n');
             },
             .Subagent => {
                 if wrote_any {
-                    out.push(10);
+                    out.push(b'\n');
                 }
                 wrote_any = true;
                 out.append("### Subagent".bytes());
@@ -1154,7 +1154,7 @@ pub fn format_markdown(entries: &[tui_render::RenderEntry], meta: &ExportSession
                     lbl := maybe_sanitize(&e.label, opts.sanitize, home_dir);
                     out.append(": `".bytes());
                     out.append(&lbl);
-                    out.push(96);
+                    out.push(b'`');
                 }
                 if opts.include_metadata {
                     out.append(" (".bytes());
@@ -1164,11 +1164,11 @@ pub fn format_markdown(entries: &[tui_render::RenderEntry], meta: &ExportSession
                 out.append("\n\n".bytes());
                 body := maybe_sanitize(&e.text, opts.sanitize, home_dir);
                 out.append(&body);
-                out.push(10);
+                out.push(b'\n');
             },
             .Peer => {
                 if wrote_any {
-                    out.push(10);
+                    out.push(b'\n');
                 }
                 wrote_any = true;
                 out.append("### Peer".bytes());
@@ -1176,36 +1176,36 @@ pub fn format_markdown(entries: &[tui_render::RenderEntry], meta: &ExportSession
                     lbl := maybe_sanitize(&e.label, opts.sanitize, home_dir);
                     out.append(": `".bytes());
                     out.append(&lbl);
-                    out.push(96);
+                    out.push(b'`');
                 }
                 out.append("\n\n".bytes());
                 body := maybe_sanitize(&e.text, opts.sanitize, home_dir);
                 out.append(&body);
-                out.push(10);
+                out.push(b'\n');
             },
             .Notice => {
                 if wrote_any {
-                    out.push(10);
+                    out.push(b'\n');
                 }
                 wrote_any = true;
                 body := maybe_sanitize(&e.text, opts.sanitize, home_dir);
                 out.append("> **Note:** ".bytes());
                 out.append(&body);
-                out.push(10);
+                out.push(b'\n');
             },
             .Error => {
                 if wrote_any {
-                    out.push(10);
+                    out.push(b'\n');
                 }
                 wrote_any = true;
                 body := maybe_sanitize(&e.text, opts.sanitize, home_dir);
                 out.append("> **Error:** ".bytes());
                 out.append(&body);
-                out.push(10);
+                out.push(b'\n');
             },
             .Image => {
                 if wrote_any {
-                    out.push(10);
+                    out.push(b'\n');
                 }
                 wrote_any = true;
                 out.append("> **Image**".bytes());
@@ -1213,7 +1213,7 @@ pub fn format_markdown(entries: &[tui_render::RenderEntry], meta: &ExportSession
                     out.append(": ".bytes());
                     out.append(&maybe_sanitize(&e.text, opts.sanitize, home_dir));
                 }
-                out.push(10);
+                out.push(b'\n');
             }
         }
     }
@@ -1374,7 +1374,7 @@ pub fn format_json(entries: &[tui_render::RenderEntry], meta: &ExportSessionMeta
         jm("entries", json::Value::Array(arr))
     ]);
     mut out := json::to_pretty(&root).bytes().copy();
-    out.push(10);
+    out.push(b'\n');
     lines := count_lines(&out);
     bytes := out.len();
     ExportResult { content: out, lines, bytes }

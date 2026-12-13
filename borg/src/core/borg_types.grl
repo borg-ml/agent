@@ -43,13 +43,13 @@ fn fault(f: ParseFault, at: u64) -> ParseError {
 // ---- Hex --------------------------------------------------------------------------------------
 
 fn hex_value(c: u8) -> u8? {
-    if (c >= 48) && (c <= 57) {
+    if (c >= b'0') && (c <= b'9') {
         return Some(c - 48);
     }
-    if (c >= 97) && (c <= 102) {
+    if (c >= b'a') && (c <= b'f') {
         return Some(c - 87);
     }
-    if (c >= 65) && (c <= 70) {
+    if (c >= b'A') && (c <= b'F') {
         return Some(c - 55);
     }
     None
@@ -173,7 +173,7 @@ impl Uuid {
         mut out: u8[] = [];
         for i in 16 {
             if i == 4 || i == 6 || i == 8 || i == 10 {
-                out.push(45);
+                out.push(b'-');
             }
             push_hex(&mut out, self.bytes[i]);
         }
@@ -192,7 +192,7 @@ impl Uuid {
         mut i: u64 = 0;
         while i < 36 {
             if i == 8 || i == 13 || i == 18 || i == 23 {
-                if raw[i] != 45 {
+                if raw[i] != b'-' {
                     return fault(.Separator, i);
                 }
                 i += 1;

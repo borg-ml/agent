@@ -90,17 +90,17 @@ struct Flat {
 }
 
 fn is_bare(c: u8) -> bool {
-    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45
+    (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || c == b'_' || c == b'-'
 }
 
 fn hex_digit(c: u8) -> u64? {
-    if c >= 48 && c <= 57 {
+    if c >= b'0' && c <= b'9' {
         return Some((c - 48).u64());
     }
-    if c >= 97 && c <= 102 {
+    if c >= b'a' && c <= b'f' {
         return Some((c - 87).u64());
     }
-    if c >= 65 && c <= 70 {
+    if c >= b'A' && c <= b'F' {
         return Some((c - 55).u64());
     }
     None
@@ -149,7 +149,7 @@ impl Reader {
     }
 
     fn skip_spaces(&mut self) {
-        while self.pos < self.text.len() && (self.text[self.pos] == 32 || self.text[self.pos] == 9) {
+        while self.pos < self.text.len() && (self.text[self.pos] == b' ' || self.text[self.pos] == b'\t') {
             self.pos += 1;
         }
     }
@@ -158,10 +158,10 @@ impl Reader {
     fn skip_gaps(&mut self) {
         while self.pos < self.text.len() {
             c := self.text[self.pos];
-            if c == 32 || c == 9 || c == 10 || c == 13 {
+            if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
                 self.pos += 1;
-            } else if c == 35 {
-                while self.pos < self.text.len() && self.text[self.pos] != 10 {
+            } else if c == b'#' {
+                while self.pos < self.text.len() && self.text[self.pos] != b'\n' {
                     self.pos += 1;
                 }
             } else {
@@ -174,17 +174,17 @@ impl Reader {
     fn end_line(&mut self) -> TomlError!() {
         self.skip_spaces();
         c := self.peek() ?? return ();
-        if c == 35 {
-            while self.pos < self.text.len() && self.text[self.pos] != 10 {
+        if c == b'#' {
+            while self.pos < self.text.len() && self.text[self.pos] != b'\n' {
                 self.pos += 1;
             }
             return ();
         }
-        if c == 10 {
+        if c == b'\n' {
             self.pos += 1;
             return ();
         }
-        if c == 13 && self.pos + 1 < self.text.len() && self.text[self.pos + 1] == 10 {
+        if c == b'\r' && self.pos + 1 < self.text.len() && self.text[self.pos + 1] == b'\n' {
             self.pos += 2;
             return ();
         }
@@ -204,24 +204,26 @@ impl Reader {
                 self.pos += 1;
                 return out.text();
             }
-            if c == 10 || c == 13 {
+            if c == b'\n' || c == b'\r' {
                 return self.fail(.InvalidString);
             }
-            if c == 92 && quote == 34 {
+            if c == b'\\' && quote == b'"' {
                 self.pos += 1;
                 e := self.peek() ?? return self.fail(.UnexpectedEnd);
                 self.pos += 1;
                 match e {
-                    98 => { out.push(8); },
-                    116 => { out.push(9); },
-                    110 => { out.push(10); },
-                    102 => { out.push(12); },
-                    114 => { out.push(13); },
-                    34 => { out.push(34); },
-                    92 => { out.push(92); },
-                    117 => { self.unicode(&mut out, 4)?; },
-                    85 => { self.unicode(&mut out, 8)?; },
-                    _ => { return self.fail(.InvalidString); }
+                    b'b' => out.push(8),
+                    b't' => out.push(b'\t'),
+                    b'n' => out.push(b'\n'),
+                    b'f' => out.push(12),
+                    b'r' => out.push(b'\r'),
+                    b'"' => out.push(b'"'),
+                    b'\\' => out.push(b'\\'),
+                    b'u' => self.unicode(&mut out, 4)?,
+                    b'U' => self.unicode(&mut out, 8)?,
+                    _ => {
+                        return self.fail(.InvalidString);
+                    }
                 }
                 continue;
             }
@@ -250,7 +252,7 @@ impl Reader {
     fn key_segment(&mut self) -> TomlError!string {
         self.skip_spaces();
         c := self.peek() ?? return self.fail(.UnexpectedEnd);
-        if c == 34 || c == 39 {
+        if c == b'"' || c == b'\'' {
             return self.string();
         }
         start := self.pos;
@@ -283,12 +285,12 @@ impl Reader {
         start := self.pos;
         mut negative := false;
         c := self.text[self.pos];
-        if c == 43 || c == 45 {
-            negative = c == 45;
+        if c == b'+' || c == b'-' {
+            negative = c == b'-';
             self.pos += 1;
         }
         mut base: u64 = 10;
-        if self.pos + 1 < self.text.len() && self.text[self.pos] == 48 {
+        if self.pos + 1 < self.text.len() && self.text[self.pos] == b'0' {
             prefix := self.text[self.pos + 1];
             if prefix == 120 || prefix == 111 || prefix == 98 {
                 if start != self.pos {
@@ -309,7 +311,7 @@ impl Reader {
         mut last_underscore := false;
         while self.pos < self.text.len() {
             d := self.text[self.pos];
-            if d == 95 {
+            if d == b'_' {
                 if self.pos == digits_start || last_underscore {
                     return self.fail(.InvalidNumber);
                 }
@@ -331,12 +333,12 @@ impl Reader {
         if self.pos == digits_start || last_underscore {
             return self.fail(.InvalidNumber);
         }
-        if base == 10 && self.pos - digits_start > 1 && self.text[digits_start] == 48 {
+        if base == 10 && self.pos - digits_start > 1 && self.text[digits_start] == b'0' {
             return self.fail(.InvalidNumber);
         }
         // Floats, exponents, dates and times continue with one of `.eE:-`.
         next := self.peek() ?? 0;
-        if next == 46 || next == 101 || next == 69 || next == 58 || next == 45 {
+        if next == b'.' || next == b'e' || next == b'E' || next == b':' || next == b'-' {
             return self.fail(.Unsupported);
         }
         if negative {
@@ -372,10 +374,10 @@ impl Reader {
     fn value(&mut self) -> TomlError!Toml {
         self.skip_spaces();
         c := self.peek() ?? return self.fail(.UnexpectedEnd);
-        if c == 34 || c == 39 {
+        if c == b'"' || c == b'\'' {
             return Toml::Str(self.string()?);
         }
-        if c == 116 || c == 102 {
+        if c == b't' || c == b'f' {
             if self.word("true") {
                 return Toml::Bool(true);
             }
@@ -384,13 +386,13 @@ impl Reader {
             }
             return self.fail(.UnexpectedByte);
         }
-        if c == 91 {
+        if c == b'[' {
             return self.array();
         }
-        if c == 123 {
+        if c == b'{' {
             return self.inline_table();
         }
-        if c == 43 || c == 45 || (c >= 48 && c <= 57) {
+        if c == b'+' || c == b'-' || (c >= b'0' && c <= b'9') {
             return self.integer();
         }
         if self.word("inf") || self.word("nan") {
@@ -405,16 +407,16 @@ impl Reader {
         loop {
             self.skip_gaps();
             c := self.peek() ?? return self.fail(.UnexpectedEnd);
-            if c == 93 {
+            if c == b']' {
                 self.pos += 1;
                 return Toml::Arr(items);
             }
             items.push(self.value()?);
             self.skip_gaps();
             d := self.peek() ?? return self.fail(.UnexpectedEnd);
-            if d == 44 {
+            if d == b',' {
                 self.pos += 1;
-            } else if d != 93 {
+            } else if d != b']' {
                 return self.fail(.UnexpectedByte);
             }
         }
@@ -443,11 +445,11 @@ impl Reader {
             flats.push(Flat { path, value: v, header: false });
             self.skip_spaces();
             c := self.peek() ?? return self.fail(.UnexpectedEnd);
-            if c == 125 {
+            if c == b'}' {
                 self.pos += 1;
                 return assemble(&flats, &[]);
             }
-            if c != 44 {
+            if c != b',' {
                 return self.fail(.UnexpectedByte);
             }
             self.pos += 1;
@@ -514,7 +516,7 @@ pub fn parse_toml(text: &str) -> TomlError!Toml {
         r.skip_gaps();
         c := r.peek() ?? break;
         at := r.pos;
-        if c == 91 {
+        if c == b'[' {
             r.pos += 1;
             if r.peek() == Some(91) {
                 return r.fail(.Unsupported);
@@ -1650,7 +1652,7 @@ pub fn valid_provider_id(id: &str) -> bool {
         return false;
     }
     for c in raw {
-        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45) {
+        if !((c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || c == b'_' || c == b'-') {
             return false;
         }
     }
@@ -1808,23 +1810,23 @@ fn hex_nibble(n: u64) -> u8 {
 }
 
 fn push_quoted(out: &mut u8[], text: &str) {
-    out.push(34);
+    out.push(b'"');
     for c in text.bytes() {
-        if c == 34 {
+        if c == b'"' {
             out.append(b"\\\"");
-        } else if c == 92 {
+        } else if c == b'\\' {
             out.append(b"\\\\");
-        } else if c == 10 {
+        } else if c == b'\n' {
             out.append(b"\\n");
-        } else if c == 9 {
+        } else if c == b'\t' {
             out.append(b"\\t");
-        } else if c == 13 {
+        } else if c == b'\r' {
             out.append(b"\\r");
         } else if c == 8 {
             out.append(b"\\b");
         } else if c == 12 {
             out.append(b"\\f");
-        } else if c < 32 || c == 127 {
+        } else if c < b' ' || c == 127 {
             out.append(b"\\u00");
             out.push(hex_nibble((c >> 4).u64()));
             out.push(hex_nibble((c & 15).u64()));
@@ -1832,7 +1834,7 @@ fn push_quoted(out: &mut u8[], text: &str) {
             out.push(c);
         }
     }
-    out.push(34);
+    out.push(b'"');
 }
 
 fn push_value(out: &mut u8[], v: &Toml) {
@@ -1847,14 +1849,14 @@ fn push_value(out: &mut u8[], v: &Toml) {
             }
         },
         .Arr(items) => {
-            out.push(91);
+            out.push(b'[');
             for i, item in items {
                 if i > 0 {
                     out.append(b", ");
                 }
                 push_value(out, item);
             }
-            out.push(93);
+            out.push(b']');
         },
         .Table(entries) => {
             if entries.len() == 0 {
@@ -1886,12 +1888,12 @@ fn emit_table(out: &mut u8[], path: &string[], node: &Toml) {
             }
             if path.len() > 0 && (leaves > 0 || entries.len() == 0) {
                 if out.len() > 0 {
-                    out.push(10);
+                    out.push(b'\n');
                 }
-                out.push(91);
+                out.push(b'[');
                 for i, seg in path {
                     if i > 0 {
-                        out.push(46);
+                        out.push(b'.');
                     }
                     push_key(out, seg);
                 }
@@ -1902,7 +1904,7 @@ fn emit_table(out: &mut u8[], path: &string[], node: &Toml) {
                     push_key(out, &e.key);
                     out.append(b" = ");
                     push_value(out, &e.value);
-                    out.push(10);
+                    out.push(b'\n');
                 }
             }
             for e in entries {
@@ -2002,7 +2004,7 @@ fn parent_dir(path: &str) -> string {
     raw := path.bytes();
     mut end: u64 = 0;
     for i, c in raw {
-        if c == 47 {
+        if c == b'/' {
             end = i;
         }
     }

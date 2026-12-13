@@ -75,7 +75,7 @@ fn skip_newline(text: &[u8], cur: &mut Cursor) -> bool {
 fn skip_comment(text: &[u8], cur: &mut Cursor) -> TomlError!() {
     while (cur.pos < text.len()) && (text[cur.pos] != '\n') && !starts_at(text, cur.pos, b"\r\n") {
         c := text[cur.pos];
-        if (c < 32) && (c != '\t') {
+        if (c < b' ') && (c != '\t') {
             return terr(cur, "control character in comment");
         }
         cur.pos += 1;
@@ -212,7 +212,7 @@ fn parse_escape(text: &[u8], cur: &mut Cursor, out: &mut u8[]) -> TomlError!() {
 }
 
 fn string_char_ok(c: u8) -> bool {
-    ((c >= 32) && (c != 127)) || (c == '\t')
+    ((c >= b' ') && (c != 127)) || (c == '\t')
 }
 
 fn validated(bytes: u8[], cur: &Cursor) -> TomlError!string {

@@ -69,7 +69,7 @@ fn words(text: &[u8], width: u64) -> u8[][] {
             rows.push(row.replace(u8[]));
         }
         if row.len() != 0 {
-            row.push(32);
+            row.push(b' ');
         }
         row.append(word);
     }
@@ -93,7 +93,7 @@ fn tail(s: &[u8], width: u64) -> u8[] {
 // A word that ends a sentence (`.`, `,` or `)`) without that punctuation.
 fn without_trailing_punctuation(word: &[u8]) -> u8[] {
     mut end := word.len();
-    while (end > 0) && ((word[end - 1] == 46) || (word[end - 1] == 44) || (word[end - 1] == 41)) {
+    while (end > 0) && ((word[end - 1] == b'.') || (word[end - 1] == b',') || (word[end - 1] == b')')) {
         end -= 1;
     }
     word[0..end].copy()

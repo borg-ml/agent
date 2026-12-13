@@ -96,9 +96,9 @@ fn short_desc(s: &[u8], max_bytes: u64) -> string {
         if out.len() >= max_bytes {
             break;
         }
-        if (b == 10) || (b == 13) || (b == 9) || (b == 32) {
+        if (b == b'\n') || (b == b'\r') || (b == b'\t') || (b == b' ') {
             if !prev_space && (out.len() > 0) {
-                out.push(32);
+                out.push(b' ');
             }
             prev_space = true;
         } else {

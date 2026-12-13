@@ -412,7 +412,7 @@ impl ComposerState {
     // Ctrl+U / Super+Backspace: deletes from the start of the current logical line to the cursor.
     pub fn delete_line_back(&mut self) -> bool {
         mut start := self.cursor.min(self.text.len());
-        while (start > 0) && (self.text[start - 1] != 10) {
+        while (start > 0) && (self.text[start - 1] != b'\n') {
             start -= 1;
         }
         if start == self.cursor {
@@ -438,7 +438,7 @@ impl ComposerState {
         number := self.next_number(kind);
         mut label := (if kind == .Image { "[Image " } else { "[Pasted Text " }).bytes().copy();
         tui_term::push_dec(&mut label, number.u64());
-        label.push(93);
+        label.push(b']');
         self.push_token(kind, number, &label, data);
     }
 
@@ -693,7 +693,7 @@ impl ComposerState {
 }
 
 fn is_space(b: u8) -> bool {
-    (b == 32) || (b == 9) || (b == 10) || (b == 13)
+    (b == b' ') || (b == b'\t') || (b == b'\n') || (b == b'\r')
 }
 
 // ---- composer undo ----
@@ -929,9 +929,9 @@ impl IconStyle {
     pub fn preview(self) -> u8[] {
         mut out := (if self == .NerdFont { "Nerd Font " } else if self == .Ascii { "ASCII " } else { "Unicode " }).bytes().copy();
         out.append(self.dictation());
-        out.push(32);
+        out.push(b' ');
         out.append(self.settings());
-        out.push(32);
+        out.push(b' ');
         out.append(self.search());
         out
     }

@@ -1196,15 +1196,15 @@ pub fn valid_account_name(name: &[u8]) -> bool {
     }
     mut prev: u8 = 0;
     for b in name {
-        if (b < 32) || (b > 126) {
+        if (b < b' ') || (b > b'~') {
             return false;
         }
         if (b == '/')
-            || (b == 92)
+            || (b == b'\\')
             || (b == ':')
             || (b == '*')
             || (b == '?')
-            || (b == 34)
+            || (b == b'"')
             || (b == '<')
             || (b == '>')
             || (b == '|') {
@@ -1586,7 +1586,7 @@ fn is_hex_id(s: &[u8]) -> bool {
         return false;
     }
     for b in s {
-        ok := ((b >= 48) && (b <= 57)) || ((b >= 97) && (b <= 102)) || ((b >= 65) && (b <= 70));
+        ok := ((b >= b'0') && (b <= b'9')) || ((b >= b'a') && (b <= b'f')) || ((b >= b'A') && (b <= b'F'));
         if !ok {
             return false;
         }

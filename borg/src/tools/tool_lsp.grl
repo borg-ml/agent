@@ -686,7 +686,7 @@ fn unhex(c: u8) -> u8? {
 }
 
 fn uri_escaped(b: u8) -> bool {
-    (b <= 32) || (b >= 127) || (b == '"') || (b == '#') || (b == '<') || (b == '>') || (b == '?') || (b == '`') || (b == '{') || (b == '}') || (b == '%')
+    (b <= b' ') || (b >= 127) || (b == '"') || (b == '#') || (b == '<') || (b == '>') || (b == '?') || (b == '`') || (b == '{') || (b == '}') || (b == '%')
 }
 
 // `file://` + the absolute path, percent-encoding what a URI path segment may not hold.

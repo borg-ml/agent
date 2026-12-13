@@ -472,7 +472,7 @@ pub fn dense_rows(code: &QrCode) -> u8[][] {
             bottom := code.is_dark(x, y + 1);
             row.append(if top && bottom { "█" } else if top { "▀" } else if bottom { "▄" } else { " " });
         }
-        row.push(32);
+        row.push(b' ');
         rows.push(row);
         y += 2;
     }

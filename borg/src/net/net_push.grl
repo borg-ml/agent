@@ -94,7 +94,7 @@ fn valid_token(t: &[u8]) -> bool {
         return false;
     }
     for c in t {
-        ok := ((c >= 48) && (c <= 58)) || ((c >= 65) && (c <= 90)) || ((c >= 97) && (c <= 122)) || (c == 95) || (c == 45);
+        ok := ((c >= b'0') && (c <= b':')) || ((c >= b'A') && (c <= b'Z')) || ((c >= b'a') && (c <= b'z')) || (c == b'_') || (c == b'-');
         if !ok {
             return false;
         }
@@ -115,7 +115,7 @@ pub struct Endpoint {
 
 pub fn endpoint(host: &[u8], port: u64) -> Endpoint {
     mut addr := own(host);
-    addr.push(58);
+    addr.push(b':');
     net_tunnel::push_dec(&mut addr, port);
     Endpoint { addr, authority: own(host), sni: own(host), ca_file: u8[] }
 }
@@ -975,7 +975,7 @@ fn token_chars_ok(t: &[u8]) -> bool {
         return false;
     }
     for c in t {
-        if (c <= 32) || (c >= 127) || (c == 34) || (c == 92) {
+        if (c <= b' ') || (c >= 127) || (c == b'"') || (c == b'\\') {
             return false;
         }
     }

@@ -141,13 +141,13 @@ pub fn hex(data: &[u8]) -> u8[] {
 }
 
 fn hex_digit(c: u8) -> u64? {
-    if (c >= 48) && (c <= 57) {
+    if (c >= b'0') && (c <= b'9') {
         return Some((c - 48).u64());
     }
-    if (c >= 97) && (c <= 102) {
+    if (c >= b'a') && (c <= b'f') {
         return Some((c - 87).u64());
     }
-    if (c >= 65) && (c <= 70) {
+    if (c >= b'A') && (c <= b'F') {
         return Some((c - 55).u64());
     }
     None
@@ -200,19 +200,19 @@ pub fn b64url(data: &[u8]) -> u8[] {
 }
 
 fn b64url_value(c: u8) -> u64? {
-    if (c >= 65) && (c <= 90) {
+    if (c >= b'A') && (c <= b'Z') {
         return Some((c - 65).u64());
     }
-    if (c >= 97) && (c <= 122) {
+    if (c >= b'a') && (c <= b'z') {
         return Some((c - 71).u64());
     }
-    if (c >= 48) && (c <= 57) {
+    if (c >= b'0') && (c <= b'9') {
         return Some((c + 4).u64());
     }
-    if c == 45 {
+    if c == b'-' {
         return Some(62);
     }
-    if c == 95 {
+    if c == b'_' {
         return Some(63);
     }
     None
@@ -285,12 +285,12 @@ pub fn split_host_port(addr: &[u8]) -> (u8[], u8[])? {
     if addr.len() == 0 {
         return None;
     }
-    if addr[0] == 91 {
+    if addr[0] == b'[' {
         mut close: u64 = 0;
-        while (close < addr.len()) && (addr[close] != 93) {
+        while (close < addr.len()) && (addr[close] != b']') {
             close += 1;
         }
-        if (close + 2 > addr.len()) || (addr[close + 1] != 58) {
+        if (close + 2 > addr.len()) || (addr[close + 1] != b':') {
             return None;
         }
         return Some((own(addr[1..close]), own(addr[close + 2..])));
@@ -298,7 +298,7 @@ pub fn split_host_port(addr: &[u8]) -> (u8[], u8[])? {
     mut colon := addr.len();
     while colon > 0 {
         colon -= 1;
-        if addr[colon] == 58 {
+        if addr[colon] == b':' {
             return Some((own(addr[..colon]), own(addr[colon + 1..])));
         }
     }
@@ -2026,7 +2026,7 @@ fn authority(addr: &[u8], sni: &[u8]) -> u8[] {
     if sni.len() == 0 {
         out = host;
     }
-    out.push(58);
+    out.push(b':');
     out.append(port[..]);
     out
 }
@@ -2292,7 +2292,7 @@ pub fn parse_dec(s: &[u8]) -> u64? {
     }
     mut v: u64 = 0;
     for c in s {
-        if (c < 48) || (c > 57) {
+        if (c < b'0') || (c > b'9') {
             return None;
         }
         v = v * 10 + (c - 48).u64();
