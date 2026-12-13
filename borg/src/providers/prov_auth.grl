@@ -1142,9 +1142,6 @@ impl Credential {
     pub fn expose_secret(&self) -> string {
         self.secret.text()
     }
-    pub fn describe(&self) -> string {
-        f"{provider_name(self.provider)} via {billing_name(self.billing)} ({self.account}, {self.source})"
-    }
 }
 
 pub struct AccountInfo {
@@ -1154,17 +1151,6 @@ pub struct AccountInfo {
     pub active: bool,
     pub plan: string,
     pub status: string
-}
-
-pub struct ProviderReadiness {
-    pub provider: string,
-    pub ready: bool,
-    pub billing: string,
-    pub account: string,
-    pub plan: string,
-    pub status: string,
-    pub detail: string,
-    pub expires_at_ms: u64
 }
 
 // Valid account name: 1-40 printable ASCII, starts alphanumeric, none of `/\:*?"<>|`, no trailing
@@ -2535,77 +2521,6 @@ impl AuthManager {
         fs::exists(authority)
     }
 
-    // Secret-free readiness of every provider route.
-    pub fn readiness(&self, now: u64) -> ProviderReadiness[] {
-        mut out := ProviderReadiness[];
-        for p in Provider[.Claude, .OpenAI, .OpenCodeGo] {
-            match self.resolve(p, now) {
-                c: Credential => {
-                    mut plan := "".text();
-                    if (p == .Claude) && (c.billing == .Subscription) {
-                        plan = claude_plan(&self.claude_dir());
-                    } else if (p == .OpenAI) && (c.billing == .Subscription) {
-                        plan = codex_plan(&c.source);
-                    }
-                    out.push(
-                        ProviderReadiness {
-                            provider: provider_name(p).text(),
-                            ready: true,
-                            billing: billing_name(c.billing).text(),
-                            account: c.account.text(),
-                            plan,
-                            status: "ready".text(),
-                            detail: c.source.text(),
-                            expires_at_ms: c.expires_at_ms,
-                        }
-                    );
-                },
-                e: AuthError => {
-                    mut billing := "none".text();
-                    code := e.code();
-                    if (code == "subscription_expired")
-                        || (code == "refresh_required") {
-                        billing = "subscription".text();
-                    }
-                    out.push(
-                        ProviderReadiness {
-                            provider: provider_name(p).text(),
-                            ready: false,
-                            billing,
-                            account: "".text(),
-                            plan: "".text(),
-                            status: status_code(&e),
-                            detail: e.message(),
-                            expires_at_ms: 0,
-                        }
-                    );
-                }
-            }
-        }
-        out
-    }
-}
-
-fn claude_plan(dir: &[u8]) -> string {
-    match load_claude(dir) {
-        c: ClaudeOAuth => {
-            return c.subscription_type.text();
-        },
-        e: AuthError => {
-            return "".text();
-        }
-    }
-}
-
-fn codex_plan(file: &[u8]) -> string {
-    match load_codex(file) {
-        a: CodexAuth => {
-            return a.plan_type.text();
-        },
-        e: AuthError => {
-            return "".text();
-        }
-    }
 }
 
 fn status_code(e: &AuthError) -> string {
@@ -2636,25 +2551,3 @@ fn status_of(r: AuthError!()) -> string {
     }
 }
 
-// One line per provider; built only from `ProviderReadiness`, which never holds a secret.
-pub fn render_status(rows: &ProviderReadiness[]) -> string {
-    mut out := "".text();
-    for r in rows {
-        mut line := f"{r.provider}: {r.status}";
-        if r.billing != "none" {
-            line.append(&f" via {r.billing}");
-        }
-        if r.account.len() > 0 {
-            line.append(&f" [{r.account}]");
-        }
-        if r.plan.len() > 0 {
-            line.append(&f" plan={r.plan}");
-        }
-        if !r.ready && (r.detail.len() > 0) {
-            line.append(&f" - {r.detail}");
-        }
-        out.append(&line);
-        out.append("\n");
-    }
-    out
-}

@@ -752,20 +752,6 @@ fn auth_suite(t: &mut Suite, url: &[u8]) {
     go := m.resolve(.OpenCodeGo, now)!;
     t.eq(&go.expose_secret(), "oc-go-SECRET", "auth: OpenCode Go key");
 
-    status := prov_auth::render_status(&m.readiness(now));
-    t.check(
-        status.contains("claude: ready via subscription [default] plan=max"),
-        "auth: readiness claude"
-    );
-    t.check(
-        status.contains("openai: ready via subscription [default] plan=pro"),
-        "auth: readiness openai"
-    );
-    t.check(
-        !status.contains("SECRET") && !claude.describe().contains("SECRET"),
-        "auth: status never shows secrets"
-    );
-
     // Live OAuth route: the subscription bearer reaches the provider, never x-api-key.
     route := prov_router::anthropic_route(&claude)!;
     req := prov_router::with_base(prov_anthropic::build_request(&turn_request("hi"), &route), url);

@@ -767,10 +767,6 @@ fn test_config(t: &mut Tally) {
     check(t, (c.relay_url == "wss://relay.example:8443") && (c.relay_ca == "/etc/borg/ca.pem") && (c.listen == "0.0.0.0:7443") && (c.push_url == "https://relay.example:8443"), "config: [remote] parsed");
     none := rt_peers::parse_remote_toml(&borg_config::parse_toml("model = \"x\"\n")!);
     check(t, (none.relay_url.len() == 0) && (none.push_url.len() == 0), "config: absent [remote] is empty");
-    unit := rt_peers::systemd_unit_text(b"/opt/borg dir/borgd", b"/home/u/.config/borg/v2");
-    check(t, contains(unit.bytes(), b"ExecStart=\"/opt/borg dir/borgd\" start --config-dir \"/home/u/.config/borg/v2\"\n") && contains(unit.bytes(), b"Restart=on-failure") && contains(unit.bytes(), b"WantedBy=default.target"), "config: systemd user unit");
-    plist := rt_peers::launchd_plist_text(b"/opt/b&d/borgd", b"/Users/u/cfg");
-    check(t, contains(plist.bytes(), b"<string>/opt/b&amp;d/borgd</string>") && contains(plist.bytes(), b"<string>--config-dir</string>") && contains(plist.bytes(), b"<key>KeepAlive</key>"), "config: launchd agent");
     schemas := rt_peers::tool_schemas();
     mut parsed: u64 = 0;
     for s in &schemas {

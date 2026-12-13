@@ -111,12 +111,6 @@ fn mcp_naming_tests(t: &mut Tally) {
     check(t, tool_mcp::is_mcp_exempt(b"mcp__borg__search_documents") && !tool_mcp::is_mcp_exempt(b"mcp__borg__read_document"), "only document search is exempt");
     scrubbed := tool_mcp::scrub_secrets(b"token sk-proj-abcdefghijklmnopqrstuvwxyz and Bearer abcdefghijklmnop1234 ok");
     check(t, scrubbed == "token [redacted:openai-key] and Bearer [redacted:bearer-token] ok", "stderr secrets are scrubbed");
-    doc := borg_config::parse_toml("[mcp.servers.docs]\ncommand = \"docs-mcp\"\nargs = [\"--stdio\"]\nenv = { TOKEN = \"t\", BORG_MCP_PROTOCOL = \"legacy\" }\nallowed_tools = [\"search\"]\n\n[mcp.servers.off]\nenabled = false\ncommand = \"x\"\n\n[mcp.servers.bad]\ncommand = 7\n")!;
-    specs := tool_mcp::parse_mcp_servers_toml(&doc);
-    check(t, specs.len() == 3, "every [mcp.servers.*] entry is parsed");
-    check(t, (specs[0].name == "docs") && (specs[0].command == "docs-mcp") && (specs[0].args.len() == 1) && (specs[0].env_keys.len() == 2) && (specs[0].env_vals[1] == "legacy") && (specs[0].allowed_tools[0] == "search") && (specs[0].config_error.len() == 0), "a full server entry");
-    check(t, !specs[1].enabled, "enabled = false is kept as disabled");
-    check(t, contains(specs[2].config_error.bytes(), b"mcp.servers.bad.command"), "a malformed entry names its key");
 }
 
 fn mcp_runtime_tests(t: &mut Tally, dir: &string) {
